@@ -6149,6 +6149,7 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
                  ggml_backend_buffer_get_usage(node->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                  node->src[2] && node->src[2]->ne[0] * node->src[2]->ne[1] >= 2 * node->src[0]->ne[2]);
             if ((moe_grouped && node->src[2] && node->src[2]->ne[1] >= 128) || ggml_cuda_moe_ring_takes(ctx, cgraph, i) ||
+                    ggml_cuda_moe_ungated_f16_match(cgraph, i, cc) ||
                     ggml_cuda_moe_ungated_f16_host_match(cgraph, i, cc) || split_prefetched_prefill) {
                 use_cuda_graph = false;
             }
@@ -14592,6 +14593,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                     int covered = ggml_cuda_nemochonk_prefill_block(*cuda_ctx, cgraph, i);
                     if (covered <= 0) {
+                        // Rescue any intermediate ungated MoE nodes elided by graph_optimize before falling
+                        // through to hosted MoE so node->data is never nullptr.
+                        ggml_tensor * up_t = nullptr;
+                        int skip = 0;
+                        if (ggml_cuda_nemochonk_match_ungated_moe(cgraph, i, &up_t, nullptr, nullptr, &skip)) {
+                            for (int k = 0; k < skip; k++) {
+                                ggml_tensor * t = cgraph->nodes[i + k];
+                                if ((t->flags & (GGML_TENSOR_FLAG_ELIDED | GGML_TENSOR_FLAG_HALF)) &&
+                                        !ggml_cuda_elided_rescued(cuda_ctx, t)) {
+                                    ggml_cuda_elided_rescue(cuda_ctx, cgraph, i + k);
+                                }
+                            }
+                        }
                         covered = ggml_cuda_moe_hosted_block(*cuda_ctx, cgraph, i);
                     }
                     if (covered <= 0) {
@@ -15386,11 +15400,11 @@ static void ggml_cuda_add_mmq_scratch(ggml_backend_cuda_context * cuda_ctx, ggml
             const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
             const bool ungated_f16_node = node->op == GGML_OP_MUL_MAT_ID && !ggml_cuda_fusion_disabled() && (
                     ggml_cuda_moe_ungated_f16_match(cgraph, i, cc) ||
-                    ggml_cuda_moe_ungated_f16_host_match(cgraph, i, cc) ||
+                    ggml_cuda_nemochonk_prefill_host_active(cuda_ctx->device, cgraph, i) ||
                     (i >= 6 && (ggml_cuda_moe_ungated_f16_match(cgraph, i - 6, cc) ||
-                                ggml_cuda_moe_ungated_f16_host_match(cgraph, i - 6, cc))) ||
+                                ggml_cuda_nemochonk_prefill_host_active(cuda_ctx->device, cgraph, i - 6))) ||
                     (i >= 3 && (ggml_cuda_moe_ungated_f16_match(cgraph, i - 3, cc) ||
-                                ggml_cuda_moe_ungated_f16_host_match(cgraph, i - 3, cc))));
+                                ggml_cuda_nemochonk_prefill_host_active(cuda_ctx->device, cgraph, i - 3))));
             // nothing for a product of no rows (the last layer's of a batch with no output: 6.2 and 12.5 MiB reserved)
             need = (ungated_f16_node || ggml_nelements(node) == 0) ? 0 : ggml_cuda_mul_mat_scratch_size(node, cuda_ctx->device, key);
             // the gate of a prompt's MoE block whose summed down computes its rows apart: its scratch holds some of them
@@ -16449,7 +16463,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         if (!ggml_cuda_fusion_disabled()) {
             for (int i = 0; i + 3 < cgraph->n_nodes; i++) {
                 if (!ggml_cuda_moe_ungated_f16_match(cgraph, i, cc) &&
-                        !ggml_cuda_moe_ungated_f16_host_match(cgraph, i, cc)) {
+                        !ggml_cuda_nemochonk_prefill_host_active(cuda_ctx->device, cgraph, i)) {
                     continue;
                 }
                 ggml_tensor * up   = nullptr;

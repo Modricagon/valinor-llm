@@ -995,6 +995,16 @@ struct nemochonk_prefill_dev {
     size_t       h_cpu_out_cap    = 0;
     int32_t *    h_cpu_idx_pinned = nullptr;
     size_t       h_cpu_idx_cap    = 0;
+    cudaEvent_t  cpu_h2d_ev       = nullptr;
+    bool         cpu_h2d_armed    = false;
+
+    // Double-buffered pinned host staging for per-layer routing metadata (tiles, sorted_ids, xe_host)
+    // so compute_stream H2D copies never reference pageable thread_local vectors across async launches.
+    char *       h_meta_pinned[2] = { nullptr, nullptr };
+    size_t       h_meta_cap[2]    = { 0, 0 };
+    cudaEvent_t  meta_ev[2]       = { nullptr, nullptr };
+    bool         meta_ev_armed[2] = { false, false };
+    int          meta_slot        = 0;
 
     // Diagnostics / telemetry
     uint64_t     layers_run       = 0;
@@ -1047,6 +1057,11 @@ void nc_ensure_init(nemochonk_prefill_dev & st, int device) {
     CUDA_CHECK(cudaEventCreateWithFlags(&st.x_d2h_ev,        cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_moe_start,    cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&st.ev_moe_end,      cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&st.cpu_h2d_ev,      cudaEventDisableTiming));
+    for (int m = 0; m < 2; ++m) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&st.meta_ev[m],  cudaEventDisableTiming));
+        st.meta_ev_armed[m] = false;
+    }
     CUDA_CHECK(cudaStreamCreateWithFlags(&st.hoist_d2h_stream, cudaStreamNonBlocking));
     constexpr int64_t init_cap = 524288; // 2 MiB: covers up to 32,768 tokens x 16 experts (ub=32768 pinned)
     void * p = nullptr;
@@ -1059,8 +1074,42 @@ void nc_ensure_init(nemochonk_prefill_dev & st, int device) {
     st.init = true;
 }
 
-bool nc_ensure_cpu_split_bufs(nemochonk_prefill_dev & st, size_t need_x_floats, size_t need_out_floats, size_t need_idx) {
-    if (need_x_floats > st.h_cpu_x_cap) {
+bool nc_ensure_cpu_split_bufs(nemochonk_prefill_dev & st, int device, size_t need_x_floats, size_t need_out_floats, size_t need_idx) {
+    const bool grow_x   = need_x_floats > st.h_cpu_x_cap;
+    const bool grow_out = need_out_floats > st.h_cpu_out_cap;
+    const bool grow_idx = need_idx > st.h_cpu_idx_cap;
+    if (!grow_x && !grow_out && !grow_idx) {
+        return true;
+    }
+    // Never unmap pinned host buffers while CPU worker or async D2H/H2D streams may still access them.
+    if (st.cpu_worker) {
+        st.cpu_worker->wait();
+    }
+    ggml_cuda_set_device(device);
+    if (grow_x && st.h_cpu_x_pinned) {
+        if (st.hoist_used && st.hoist_d2h_stream) {
+            CUDA_CHECK(cudaStreamSynchronize(st.hoist_d2h_stream));
+            st.hoist_used = false;
+        }
+        if (st.compute_used && st.last_compute) {
+            CUDA_CHECK(cudaEventSynchronize(st.last_compute));
+            st.compute_used = false;
+        }
+        st.hoist_x_armed      = false;
+        st.hoist_x_before_ids = false;
+        st.hoist_x_ptr        = nullptr;
+    }
+    if ((grow_out && st.h_cpu_out_pinned) || (grow_idx && st.h_cpu_idx_pinned)) {
+        if (st.cpu_h2d_armed && st.cpu_h2d_ev) {
+            CUDA_CHECK(cudaEventSynchronize(st.cpu_h2d_ev));
+            st.cpu_h2d_armed = false;
+        }
+        if (st.compute_used && st.last_compute) {
+            CUDA_CHECK(cudaEventSynchronize(st.last_compute));
+            st.compute_used = false;
+        }
+    }
+    if (grow_x) {
         const size_t cap = std::max(need_x_floats, (size_t) 4096 * 768);
         void * p = nullptr;
         if (cudaHostAlloc(&p, cap * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
@@ -1071,7 +1120,7 @@ bool nc_ensure_cpu_split_bufs(nemochonk_prefill_dev & st, size_t need_x_floats, 
         st.h_cpu_x_pinned = (float *) p;
         st.h_cpu_x_cap    = cap;
     }
-    if (need_out_floats > st.h_cpu_out_cap) {
+    if (grow_out) {
         const size_t cap = std::max(need_out_floats, (size_t) 2048 * 768);
         void * p = nullptr;
         if (cudaHostAlloc(&p, cap * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
@@ -1082,7 +1131,7 @@ bool nc_ensure_cpu_split_bufs(nemochonk_prefill_dev & st, size_t need_x_floats, 
         st.h_cpu_out_pinned = (float *) p;
         st.h_cpu_out_cap    = cap;
     }
-    if (need_idx > st.h_cpu_idx_cap) {
+    if (grow_idx) {
         const size_t cap = std::max(need_idx, (size_t) 4096);
         void * p = nullptr;
         if (cudaHostAlloc(&p, cap * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
@@ -1094,6 +1143,30 @@ bool nc_ensure_cpu_split_bufs(nemochonk_prefill_dev & st, size_t need_x_floats, 
         st.h_cpu_idx_cap    = cap;
     }
     return true;
+}
+
+char * nc_acquire_meta_buf(nemochonk_prefill_dev & st, size_t need_bytes, int & out_slot) {
+    const int slot = st.meta_slot;
+    st.meta_slot ^= 1;
+    out_slot = slot;
+    if (st.meta_ev_armed[slot] && st.meta_ev[slot]) {
+        CUDA_CHECK(cudaEventSynchronize(st.meta_ev[slot]));
+        st.meta_ev_armed[slot] = false;
+    }
+    if (need_bytes > st.h_meta_cap[slot]) {
+        const size_t cap = std::max(need_bytes, (size_t) (1u << 20));
+        void * p = nullptr;
+        if (cudaHostAlloc(&p, cap, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        if (st.h_meta_pinned[slot]) {
+            (void) cudaFreeHost(st.h_meta_pinned[slot]);
+        }
+        st.h_meta_pinned[slot] = (char *) p;
+        st.h_meta_cap[slot]    = cap;
+    }
+    return st.h_meta_pinned[slot];
 }
 
 cudaStream_t nc_fallback_copy_stream(nemochonk_prefill_dev & st, int device) {
@@ -1166,7 +1239,7 @@ void ggml_cuda_nemochonk_prefill_hoist_notify(
             latent_opt && latent_opt->data &&
             latent_opt->type == GGML_TYPE_F32 && ggml_is_contiguous(latent_opt);
     const int64_t x_floats = want_x_d2h ? (latent_opt->ne[0] * latent_opt->ne[1]) : 0;
-    const bool do_x_d2h = want_x_d2h && x_floats > 0 && nc_ensure_cpu_split_bufs(st, (size_t) x_floats, 0, 0);
+    const bool do_x_d2h = want_x_d2h && x_floats > 0 && nc_ensure_cpu_split_bufs(st, ctx.device, (size_t) x_floats, 0, 0);
 
     if (do_x_d2h && x_first) {
         CUDA_CHECK(cudaMemcpyAsync(st.h_cpu_x_pinned, latent_opt->data,
@@ -1211,6 +1284,9 @@ void ggml_cuda_nemochonk_prefill_drain(int device, bool log_stats) {
     }
     std::lock_guard<std::mutex> lk(st.mu);
     ggml_cuda_set_device(device);
+    if (st.cpu_worker) {
+        st.cpu_worker->wait();
+    }
     if (st.copy_used && st.last_copy_stream) {
         CUDA_CHECK(cudaStreamSynchronize(st.last_copy_stream));
         st.copy_used = false;
@@ -1219,6 +1295,16 @@ void ggml_cuda_nemochonk_prefill_drain(int device, bool log_stats) {
     if (st.compute_used && st.last_compute) {
         CUDA_CHECK(cudaEventSynchronize(st.last_compute));
         st.compute_used = false;
+    }
+    if (st.cpu_h2d_armed && st.cpu_h2d_ev) {
+        CUDA_CHECK(cudaEventSynchronize(st.cpu_h2d_ev));
+        st.cpu_h2d_armed = false;
+    }
+    for (int m = 0; m < 2; ++m) {
+        if (st.meta_ev_armed[m] && st.meta_ev[m]) {
+            CUDA_CHECK(cudaEventSynchronize(st.meta_ev[m]));
+            st.meta_ev_armed[m] = false;
+        }
     }
     if (st.hoist_used && st.hoist_d2h_stream) {
         CUDA_CHECK(cudaStreamSynchronize(st.hoist_d2h_stream));
@@ -1349,6 +1435,10 @@ int ggml_cuda_nemochonk_prefill_exec(
         return a0 < b1 && b0 < a1;
     };
     if (overlaps(down, x) || overlaps(down, ids)) {
+        nemochonk_prefill_dev & st_clr = g_nc_dev[ctx.device];
+        st_clr.hoist_armed        = false;
+        st_clr.hoist_x_armed      = false;
+        st_clr.hoist_x_before_ids = false;
         return 0;
     }
 
@@ -1421,6 +1511,8 @@ int ggml_cuda_nemochonk_prefill_exec(
         CUDA_CHECK(cudaMemsetAsync(down->data, 0, ggml_nbytes(down), compute_stream));
     }
     if (owned_rows == 0) {
+        st.hoist_x_armed      = false;
+        st.hoist_x_before_ids = false;
         if (out_resident) *out_resident = 0;
         if (out_copied)   *out_copied   = 0;
         return skip_nodes;
@@ -1505,6 +1597,16 @@ int ggml_cuda_nemochonk_prefill_exec(
             st.t_pcie_us = pcie_ovr;
             st.pcie_calibrated = true;
         } else if (!st.pcie_calibrated && staging_base && staging_bytes >= exp_stage_bytes && copy_stream) {
+            // Ensure any previous layer reading staging_base has finished before writing calibration probes.
+            for (int b = 0; b < NC_MAX_RING_PARTS; ++b) {
+                if (st.part_used[b]) {
+                    CUDA_CHECK(cudaStreamWaitEvent(copy_stream, st.part_free[b], 0));
+                    st.part_used[b] = false;
+                }
+            }
+            if (st.compute_used && st.last_compute) {
+                CUDA_CHECK(cudaStreamWaitEvent(copy_stream, st.last_compute, 0));
+            }
             // Measure sustained multi-expert PCIe bandwidth (warmup + 8 back-to-back copies before 1 sync)
             // so cold single-transfer SDMA/TLB latency does not inflate t_pcie_us by 3-4x!
             const size_t one_bytes = std::min(exp_stage_bytes, up_bytes);
@@ -1614,7 +1716,7 @@ int ggml_cuda_nemochonk_prefill_exec(
         }
 
         if (n_cpu_exp > 0 && cpu_total_rows > 0 &&
-                nc_ensure_cpu_split_bufs(st, (size_t) n_tok * (size_t) E, (size_t) cpu_total_rows * (size_t) E, (size_t) cpu_total_rows)) {
+                nc_ensure_cpu_split_bufs(st, ctx.device, (size_t) n_tok * (size_t) E, (size_t) cpu_total_rows * (size_t) E, (size_t) cpu_total_rows)) {
             cpu_experts.assign(sorted_miss.begin(), sorted_miss.begin() + n_cpu_exp);
             gpu_miss_experts.assign(sorted_miss.begin() + n_cpu_exp, sorted_miss.end());
             std::sort(gpu_miss_experts.begin(), gpu_miss_experts.end());
@@ -1697,6 +1799,10 @@ int ggml_cuda_nemochonk_prefill_exec(
     double cpu_worker_us = 0.0;
     bool cpu_worker_submitted = false;
     auto launch_cpu_worker = [&](cudaEvent_t ev_wait) {
+        if (st.cpu_h2d_armed && st.cpu_h2d_ev) {
+            CUDA_CHECK(cudaEventSynchronize(st.cpu_h2d_ev));
+            st.cpu_h2d_armed = false;
+        }
         for (int64_t j = 0; j < cpu_total_rows; ++j) {
             st.h_cpu_idx_pinned[j] = cpu_row_ids[j];
         }
@@ -1915,9 +2021,24 @@ int ggml_cuda_nemochonk_prefill_exec(
     }
 
     if (!tiles.empty()) {
-        CUDA_CHECK(cudaMemcpyAsync(tiles_d, tiles.data(), tiles.size() * sizeof(ggml_cuda_moe_f16_tile), cudaMemcpyHostToDevice, compute_stream));
-        CUDA_CHECK(cudaMemcpyAsync(ids_d, sorted_ids.data(), sorted_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, compute_stream));
-        CUDA_CHECK(cudaMemcpyAsync(xe_d, xe_host.data(), xe_bytes, cudaMemcpyHostToDevice, compute_stream));
+        const size_t t_copy_b   = tiles.size() * sizeof(ggml_cuda_moe_f16_tile);
+        const size_t ids_copy_b = sorted_ids.size() * sizeof(int32_t);
+        const size_t meta_span  = (off_xe - off_t) + xe_bytes;
+        int meta_slot = 0;
+        char * meta_buf = nc_acquire_meta_buf(st, meta_span, meta_slot);
+        if (meta_buf) {
+            std::memcpy(meta_buf, tiles.data(), t_copy_b);
+            std::memcpy(meta_buf + (off_ids - off_t), sorted_ids.data(), ids_copy_b);
+            std::memcpy(meta_buf + (off_xe  - off_t), xe_host.data(),    xe_bytes);
+            CUDA_CHECK(cudaMemcpyAsync(tiles_d, meta_buf, meta_span, cudaMemcpyHostToDevice, compute_stream));
+            CUDA_CHECK(cudaEventRecord(st.meta_ev[meta_slot], compute_stream));
+            st.meta_ev_armed[meta_slot] = true;
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(tiles_d, tiles.data(), t_copy_b, cudaMemcpyHostToDevice, compute_stream));
+            CUDA_CHECK(cudaMemcpyAsync(ids_d, sorted_ids.data(), ids_copy_b, cudaMemcpyHostToDevice, compute_stream));
+            CUDA_CHECK(cudaMemcpyAsync(xe_d, xe_host.data(), xe_bytes, cudaMemcpyHostToDevice, compute_stream));
+            CUDA_CHECK(cudaStreamSynchronize(compute_stream));
+        }
         ggml_cuda_moe_ungated_f16_act((const float *) x->data, (int64_t) (x->nb[2] / sizeof(float)), x16_d, n_tok, E, compute_stream);
     }
 
@@ -2195,6 +2316,8 @@ int ggml_cuda_nemochonk_prefill_exec(
 
         CUDA_CHECK(cudaMemcpyAsync(cpu_out_d, st.h_cpu_out_pinned, cpu_out_b, cudaMemcpyHostToDevice, compute_stream));
         CUDA_CHECK(cudaMemcpyAsync(cpu_idx_d, st.h_cpu_idx_pinned, cpu_idx_b, cudaMemcpyHostToDevice, compute_stream));
+        CUDA_CHECK(cudaEventRecord(st.cpu_h2d_ev, compute_stream));
+        st.cpu_h2d_armed = true;
         k_moe_prefill_scatter<<<(unsigned) cpu_total_rows, 256, 0, compute_stream>>>(
                 cpu_out_d, cpu_idx_d, (float *) down->data, E, (int64_t) (down->nb[1] / sizeof(float)), (int) cpu_total_rows);
     }

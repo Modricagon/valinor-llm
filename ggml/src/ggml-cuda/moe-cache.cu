@@ -59,6 +59,11 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     return 0;
 }
 
+bool ggml_cuda_nemochonk_prefill_host_active(int logical_device, const ggml_cgraph * cgraph, int i) {
+    (void) logical_device; (void) cgraph; (void) i;
+    return false;
+}
+
 int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     (void) ctx; (void) cgraph; (void) i;
     return 0;
@@ -980,6 +985,7 @@ struct moe_cache_device {
     bool rewarm_armed = false;   // after a prefill: the restoration starts at the next pass's first hosted layer
     bool rewarm_bulk_pending = false;   // the restoration at once, handed to the fill worker (moe_cache_rewarm_bulk_locked)
     std::vector<std::pair<int, moe_cache_key>> rewarm_order;   // (pool, key), what the restoration brings back, in order
+    std::vector<std::pair<int, moe_cache_key>> promoted_rewarm; // hot streamed experts queued for next rewarm start
     size_t rewarm_next = 0;
     long long rewarm_restored = 0;
     bool lfu = false;   // session.config.lfu: an entry a loan evicts keeps its count (demand_count)
@@ -5337,13 +5343,16 @@ static void moe_cache_build_pending(
                 device.arena_off = true;
                 device.pin_off = false;
             }
-#if defined(_WIN32)
-            // When an explicit GGML_CUDA_MOE_ARENA_MB=N created arenas on Windows, keep all experts
-            // strictly inside the bounded arena rather than also pinning mapped file ranges.
+            // When an explicit GGML_CUDA_MOE_ARENA_MB=N created arenas (Linux or Windows), keep experts
+            // strictly inside the bounded arena rather than also pinning all mapped file ranges
+            // (unless GGML_CUDA_MOE_PIN=1 was explicitly requested).
             if (!device.arenas.empty()) {
-                device.pin_off = true;
+                const char * pin_env = getenv("GGML_CUDA_MOE_PIN");
+                const bool explicit_pin = pin_env && atoi(pin_env) > 0;
+                if (!explicit_pin) {
+                    device.pin_off = true;
+                }
             }
-#endif
         }
         if (!device.pin_off) {
             moe_cache_pin_experts(session, device);
@@ -6625,9 +6634,15 @@ static void moe_cache_rewarm_start_locked(moe_cache_session & session, moe_cache
         for (auto & pool_ptr : device.pools) {
             pool_ptr->rewarm.clear();
         }
+        device.promoted_rewarm.clear();
         return;
     }
     device.rewarm_order.clear();
+    if (!device.promoted_rewarm.empty()) {
+        device.rewarm_order.insert(device.rewarm_order.end(),
+                device.promoted_rewarm.begin(), device.promoted_rewarm.end());
+        device.promoted_rewarm.clear();
+    }
     device.rewarm_next = 0;
     device.renewed_demands = 0;
     const bool use_ranking = moe_cache_rewarm_from() != 1;
@@ -6796,11 +6811,14 @@ static void moe_cache_rewarm_bulk_locked(moe_cache_session & session, moe_cache_
         device.rewarm_next = 0;
         return;
     }
-    // the copies, the lock released (the entries are copying: nothing reads, evicts or moves them)
+    // the copies, the lock released (the entries are copying: nothing reads, evicts or moves them;
+    // mark inflight so concurrent borrow/lend/kv/trim waiters do not touch band_slab mid-DMA)
     std::vector<char *> dst(jobs.size());
     for (size_t i = 0; i < jobs.size(); i++) {
         dst[i] = moe_cache_slot_ptr(*device.pools[jobs[i].pool], jobs[i].slot);
     }
+    device.inflight = true;
+    device.inflight_rewarm = true;
     lock.unlock();
     ggml_cuda_set_device(device.logical);
     cudaStream_t st = device.fill_stream;
@@ -6855,6 +6873,8 @@ static void moe_cache_rewarm_bulk_locked(moe_cache_session & session, moe_cache_
         (void) cudaEventDestroy(ev);
     }
     lock.lock();
+    device.inflight = false;
+    device.inflight_rewarm = false;
     long long restored = 0;
     for (const moe_cache_job & j : jobs) {
         if (j.pool >= (int) device.pools.size()) {
@@ -7038,6 +7058,7 @@ static void moe_cache_invalidate_session(
     for (auto & device_ptr : session.devices) {
         // host weights are going away: a restoration must not queue a read of them again
         moe_cache_rewarm_stop_locked(*device_ptr);
+        device_ptr->promoted_rewarm.clear();
         moe_cache_cancel_queue_locked(*device_ptr, base, size, false);
     }
 
@@ -7134,14 +7155,23 @@ static size_t moe_cache_trim_session(
 
     std::unique_lock<std::mutex> dispatch_lock(selected->dispatch_mu);
     std::unique_lock<std::mutex> lock(session.mu);
+    if (!selected->band_loans.empty() || selected->kv_end_rows > 0) {
+        fprintf(stderr, "[moe-cache] CUDA%d trim refused: %zu compute band loan(s) / %lld KV rows still active\n",
+                selected->physical, selected->band_loans.size(), (long long) selected->kv_end_rows);
+        return 0;
+    }
     for (const auto & pool_ptr : selected->pools) {
-        if (pool_ptr->zone_lent) {
-            // the prefetch is using part of a slab: freeing it now would pull the
-            // memory from under the running prefill
-            fprintf(stderr, "[moe-cache] CUDA%d trim refused: a zone is lent to the prefetch\n", selected->physical);
+        if (pool_ptr->zone_lent || !pool_ptr->lent.empty()) {
+            // the prefetch or a compute buffer is using part of a slab: freeing it now would pull the
+            // memory from under the running graph
+            fprintf(stderr, "[moe-cache] CUDA%d trim refused: a zone or compute loan is still active\n", selected->physical);
             return 0;
         }
     }
+    // Stop any pregate window before waiting for in-flight fills and pregate bursts to drain.
+    selected->pregate_window = false;
+    selected->pg_cands.clear();
+    selected->pg_next = 0;
     // EXPERT SPLIT: the host memory of a card the others share stays (only its VRAM goes)
     for (const auto & d : session.devices) {
         selected->host_keep = selected->host_keep || (d.get() != selected && d->host_shared);
@@ -7150,7 +7180,7 @@ static size_t moe_cache_trim_session(
     moe_cache_cancel_queue_locked(*selected, nullptr, 0, true);
     session.cv.notify_all();
     session.idle_cv.wait(lock, [&] {
-        return !selected->inflight;
+        return !selected->inflight && !selected->pg_busy;
     });
 
     size_t freed = 0;
@@ -9449,8 +9479,12 @@ static void * moe_cache_borrow(void * opaque, void * backend, size_t bytes) {
                     bytes >> 20, left >> 20, largest >> 20);
             return nullptr;
         }
+        // PREGATE: borrowing moves/evicts slab entries: close any pregate window and wait for in-flight bursts
+        device->pregate_window = false;
+        device->pg_cands.clear();
+        device->pg_next = 0;
         session->idle_cv.wait(lock, [&] {
-            return device->queue.empty() && !device->inflight;
+            return device->queue.empty() && !device->inflight && !device->pg_busy;
         });
         if (device->dead.load()) {
             return nullptr;
@@ -9544,9 +9578,12 @@ static void * moe_cache_borrow(void * opaque, void * backend, size_t bytes) {
         return nullptr;
     }
 
-    // let the fills already decided land; nobody enqueues while we wait
+    // let the fills and pregate bursts already decided land; nobody enqueues while we wait
+    device->pregate_window = false;
+    device->pg_cands.clear();
+    device->pg_next = 0;
     session->idle_cv.wait(lock, [&] {
-        return device->queue.empty() && !device->inflight;
+        return device->queue.empty() && !device->inflight && !device->pg_busy;
     });
     if (device->dead.load()) {
         return nullptr;
@@ -9705,8 +9742,12 @@ static void * moe_cache_borrow_transient(void * opaque, int logical, size_t byte
                     device->physical, bytes >> 20, left >> 20, largest >> 20);
             return nullptr;
         }
+        // PREGATE: borrowing moves/evicts slab entries: close any pregate window and wait for in-flight bursts
+        device->pregate_window = false;
+        device->pg_cands.clear();
+        device->pg_next = 0;
         session->idle_cv.wait(lock, [&] {
-            return device->queue.empty() && !device->inflight;
+            return device->queue.empty() && !device->inflight && !device->pg_busy;
         });
         if (device->dead.load()) {
             return nullptr;
@@ -17231,7 +17272,11 @@ static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size
                 const uint32_t next_c = std::min<uint32_t>(fcap, (uint32_t) dem.count + 2u);
                 dem.count = (uint16_t) next_c;
                 if (min_freq != UINT32_MAX && (double) next_c > (double) min_freq * 1.10 + 1.0) {
-                    device->rewarm_order.insert(device->rewarm_order.begin(), { pi, h.first });
+                    const std::pair<int, moe_cache_key> entry{ pi, h.first };
+                    if (device->promoted_rewarm.size() < 256 &&
+                            std::find(device->promoted_rewarm.begin(), device->promoted_rewarm.end(), entry) == device->promoted_rewarm.end()) {
+                        device->promoted_rewarm.push_back(entry);
+                    }
                     device->rewarm_armed = true;
                 }
             }
@@ -20400,6 +20445,54 @@ static size_t moe_cache_ungated_prefill_zone_bytes(
     return ggml_cuda_nemochonk_prefill_zone_bytes(cc, up_w, down_w);
 }
 
+bool ggml_cuda_nemochonk_prefill_host_active(int logical_device, const ggml_cgraph * cgraph, int i) {
+    const int cc = ggml_cuda_info().devices[logical_device].cc;
+    if (!ggml_cuda_moe_ungated_f16_host_match(cgraph, i, cc)) {
+        return false;
+    }
+    ggml_tensor * up_t = nullptr;
+    ggml_tensor * dn_t = nullptr;
+    if (!ggml_cuda_nemochonk_match_ungated_moe(cgraph, i, &up_t, &dn_t, nullptr, nullptr)) {
+        return false;
+    }
+    const ggml_tensor * wu = up_t->src[0];
+    const ggml_tensor * wd = dn_t->src[0];
+    auto check_session = [&](moe_cache_session * s) -> int {
+        if (!s) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> lock(s->mu);
+        for (const auto & d : s->devices) {
+            if (d->logical != logical_device) {
+                continue;
+            }
+            if (d->pools_built && !d->arenas.empty() && !moe_cache_nc_arena_prefill_enabled(*s, wu, wd)) {
+                return -1;
+            }
+            if (moe_cache_layer_of(*d, wu->data) != nullptr || d->pools_built) {
+                return 1;
+            }
+        }
+        return 0;
+    };
+    if (!g_session_stack.empty() && g_session_stack.back().active) {
+        return check_session(g_session_stack.back().active) >= 0;
+    }
+    if (g_session_count.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> registry_lock(g_registry_mu);
+        for (moe_cache_session * s : g_sessions) {
+            const int r = check_session(s);
+            if (r < 0) {
+                return false;
+            }
+            if (r > 0) {
+                return true;
+            }
+        }
+    }
+    return true;
+}
+
 int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ggml_cuda_moe_ungated_f16_host_match(cgraph, i, cc)) {
@@ -21213,7 +21306,11 @@ int ggml_cuda_nemochonk_prefill_block(ggml_backend_cuda_context & ctx, ggml_cgra
                 const uint32_t score = std::min<uint32_t>(fcap, (uint32_t) dem.count + boost);
                 dem.count = (uint16_t) score;
                 if (min_freq != UINT32_MAX && (double) score > (double) min_freq * 1.10 + 1.0) {
-                    device->rewarm_order.insert(device->rewarm_order.begin(), { pi, key });
+                    const std::pair<int, moe_cache_key> entry{ pi, key };
+                    if (device->promoted_rewarm.size() < 256 &&
+                            std::find(device->promoted_rewarm.begin(), device->promoted_rewarm.end(), entry) == device->promoted_rewarm.end()) {
+                        device->promoted_rewarm.push_back(entry);
+                    }
                     device->rewarm_armed = true;
                     promoted++;
                 }

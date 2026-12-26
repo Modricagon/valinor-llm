@@ -6,6 +6,29 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-26 — Prefill Pinned-Metadata Staging, `moe-cache` Sync/Trim/Arena-Elision Hardening & Ungated-F16 Graph Guard (`v1.1.10`)
+
+- **Double-Buffered Pinned Metadata Staging & Sync-Before-Free/Overwrite in Ungated F16 Prefill (`ggml/src/ggml-cuda/moe-cache-nemochonk.cu`, `ggml/src/ggml-cuda/moe-f16.cu`):**
+  - Replaced pageable `thread_local std::vector` `cudaMemcpyAsync` transfers (`tiles`, `sorted_ids`, `xe_host`) in both `ggml_cuda_nemochonk_prefill_exec()` and `ggml_cuda_moe_ungated_f16()` with per-device double-buffered pinned host staging (`h_meta_pinned[2]` + `meta_ev[2]`) that packs all three tables into a single coalesced H2D DMA (with safe synchronous fallback if pinned allocation fails). Eliminates async pageable-H2D ROCclr mutation hazards where corrupted/zeroed `xe_d[e]` pointers could fault at `0x0 + offset` while speeding up prefill by +2–6%.
+  - Synchronized `cpu_worker`, `hoist_d2h_stream`, `last_compute`, and a new `cpu_h2d_ev` event before `cudaFreeHost` on buffer growth inside `nc_ensure_cpu_split_bufs()`, before overwriting `h_cpu_idx_pinned`/`h_cpu_out_pinned` in `launch_cpu_worker()`, and inside `ggml_cuda_nemochonk_prefill_drain()`.
+  - Synchronized live `part_free[b]` / `last_compute` before first-layer PCIe calibration writes `staging_base`, and cleared stale `hoist_armed` / `hoist_x_armed` flags on early returns (`overlaps`, `owned_rows == 0`).
+- **GPU-Resident Ungated F16 Graph-Capture Guard (`ggml/src/ggml-cuda/ggml-cuda.cu`):**
+  - Added `ggml_cuda_moe_ungated_f16_match(cgraph, i, cc)` alongside `ggml_cuda_moe_ungated_f16_host_match()` in `ggml_cuda_graph_check_compability()` so all-VRAM ungated F16 prefill paths (which synchronize the stream for routing D2H) are never captured into CUDA/HIP graphs while 100% of decode graphs remain captured.
+- **Arena-Aware Ungated Elision Parity, Fallthrough Rescue & `ring_promote` Preservation (`ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/moe-cache.{cu,cuh}`):**
+  - Added `ggml_cuda_nemochonk_prefill_host_active()` so `ggml_cuda_graph_optimize()` and `ggml_cuda_add_mmq_scratch()` match `ggml_cuda_nemochonk_prefill_block()`'s arena exclusion rules, eliminating unnecessary out-of-buffer `ggml_cuda_elided_rescue` allocations under `WIN_ARENA` / Linux `PARTIAL_ARENA`; also added a safety rescue loop before falling through to `ggml_cuda_moe_hosted_block()` whenever `ggml_cuda_nemochonk_prefill_block()` returns `<= 0`.
+  - Stored `GGML_CUDA_MOE_RING_PROMOTE=1` candidates (SwiGLU & NemoChonk rings) in a dedicated `moe_cache_device::promoted_rewarm` queue prepended inside `moe_cache_rewarm_start_locked()` instead of inserting into `rewarm_order` (which `rewarm_start_locked` immediately cleared).
+- **`moe-cache` Trim, Pregate-Borrow, Bulk-Rewarm `inflight`, and Linux Explicit-Arena `pin_off` Hardening (`ggml/src/ggml-cuda/moe-cache.cu`):**
+  - Refused `moe_cache_trim_session()` whenever `!selected->band_loans.empty()`, `selected->kv_end_rows > 0`, or any `pool->zone_lent || !pool->lent.empty()`, and closed `pregate_window` while waiting on `!selected->inflight && !selected->pg_busy` before freeing slabs.
+  - Closed `pregate_window` and waited on `queue.empty() && !inflight && !pg_busy` in `moe_cache_borrow()` (both banded and non-banded paths) and `moe_cache_borrow_transient()`, matching `moe_cache_lend()` and `moe_cache_kv_set_rows()`.
+  - Marked `device.inflight = true` / `device.inflight_rewarm = true` across the unlocked DMA section of `moe_cache_rewarm_bulk_locked()`.
+  - Removed the `#if defined(_WIN32)` guard on setting `device.pin_off = true` when explicit `GGML_CUDA_MOE_ARENA_MB=N` creates arenas (still honoring explicit `GGML_CUDA_MOE_PIN=1`), fixing Linux startup hangs caused by double-pinning all mmap experts on top of an explicit arena.
+- **Validated Dual-Host Sign-Off:**
+  - **CTest (`6/6 PASS` on both hosts):** `test-moe-ringzone`, `test-relu2-sparse-w2`, `test-valinor-autopilot`, `test-dev-reconfigure`, `test-cuda-q8-cublas-regressions`, and `test-tp-sync` (`2.78 s` Windows, `2.54 s` Linux CT121).
+  - **Linux CT121 (`gfx1100`, ROCm 10.2, 16,304 MiB balloon + `MXFP4_MOE + Q8_0 MTP`):** `PIN_ALL` `n2` + `RING_PROMOTE=1` (`104k` `3,369 t/s`, `52.4k` `3,450 t/s`, `22.9k` `3,403 t/s`, `45.9k` `3,519 t/s`, `rewarm` restored `194` entries from `5` evicted + `189` promoted, `0` rescues), `PIN_ALL` `n7` (`104k` `3,363 t/s`, `52.4k` `3,426 t/s`, `35.8k` `3,363 t/s`), Linux `PARTIAL_ARENA` 24 GiB without `GGML_CUDA_MOE_PIN=0` booted cleanly in `94.5 s` (`0` rescues, `0` double-pin hang), `0` new `dmesg` GPU faults; 2× RX 7900 XT TP=2 BetterBench `--quick` (`NemoChonk IQ3_XXS + DFlash2-Q4_0_Q8cb`) **40/40 decode · 32/32 prefill**: `209.1 t/s` decode, `3,560 / 4,089 / 4,559 / 4,076 t/s` (`p99 4,573 t/s`) prefill.
+  - **Windows 11 (`gfx1201` RX 9070 XT 16 GiB, ROCm 10.2):** `10/10 PASS` live validation (`Cascade-3 Q3_M` all-VRAM up to `5,948 t/s`, `NemoChonk IQ3_XXS` `13k/67k/83k` at `2,265–2,610 t/s`, `UD-IQ3_XXS` mixed-quant up to `998 t/s`, `WIN_ARENA` 16 GiB with `0` `elided_rescue`); BetterBench `--quick` **80/80 decode · 64/64 prefill** with faster prefill at every depth: `NemoChonk IQ3_XXS + DFlash2-Q8_0` **`111.7 t/s`** decode (up from `109.0`), **`1,387 / 1,652 / 1,699 / 1,783 t/s`** prefill (+2.2–5.5% vs `v1.1.9`); `Cascade-3 Q3_M + DFlash2-BF16` **`170.0 t/s`** decode, **`3,446 / 6,024 / 6,202 / 6,630 t/s`** prefill (+0.9–6.5% vs `v1.1.9`).
+
+---
+
 ## 2026-12-26 — Split-Prefetch `cgraph->uid` / CUDA-HIP Graph Safety (#19, #21), `vram_col_mxfp4` Prefill Guard & `Priority::High` Isolated `fill_stream` (`v1.1.9`)
 
 - **Rotating Split-Prefetch `cgraph->uid` Invalidation & Prefill Graph Capture Bypass — Issues #19 & #21 (`ggml/src/ggml-backend.cpp`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/moe-cache.{cu,cuh}`; reported by `@bvg9000` and `@WillTer`):**

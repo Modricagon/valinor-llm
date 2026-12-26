@@ -1823,6 +1823,60 @@ void ggml_cuda_moe_ungated_f16_run_tiles(
 #endif
 }
 
+#if defined(MOE_F16_HIP)
+namespace {
+
+struct ungated_meta_dev {
+    std::mutex  mu;
+    bool        init     = false;
+    char *      buf[2]   = { nullptr, nullptr };
+    size_t      cap[2]   = { 0, 0 };
+    cudaEvent_t ev[2]    = { nullptr, nullptr };
+    bool        armed[2] = { false, false };
+    int         slot     = 0;
+};
+
+static ungated_meta_dev g_ungated_meta[GGML_CUDA_MAX_DEVICES];
+
+static char * ungated_acquire_meta_buf(int device, size_t need_bytes, int & out_slot) {
+    ungated_meta_dev & st = g_ungated_meta[device];
+    if (!st.init) {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (!st.init) {
+            ggml_cuda_set_device(device);
+            for (int m = 0; m < 2; ++m) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&st.ev[m], cudaEventDisableTiming));
+                st.armed[m] = false;
+            }
+            st.init = true;
+        }
+    }
+    const int slot = st.slot;
+    st.slot ^= 1;
+    out_slot = slot;
+    if (st.armed[slot] && st.ev[slot]) {
+        CUDA_CHECK(cudaEventSynchronize(st.ev[slot]));
+        st.armed[slot] = false;
+    }
+    if (need_bytes > st.cap[slot]) {
+        const size_t cap = std::max(need_bytes, (size_t) (1u << 20));
+        void * p = nullptr;
+        if (cudaHostAlloc(&p, cap, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        if (st.buf[slot]) {
+            (void) cudaFreeHost(st.buf[slot]);
+        }
+        st.buf[slot] = (char *) p;
+        st.cap[slot] = cap;
+    }
+    return st.buf[slot];
+}
+
+} // namespace
+#endif
+
 int ggml_cuda_moe_ungated_f16(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
 #if defined(MOE_F16_HIP)
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -1943,9 +1997,24 @@ int ggml_cuda_moe_ungated_f16(ggml_backend_cuda_context & ctx, const ggml_cgraph
     int32_t *      ids_d   = (int32_t *) (base + off_ids);
     uint64_t *     xe_d    = (uint64_t *) (base + off_xe);
 
-    CUDA_CHECK(cudaMemcpyAsync(tiles_d, tiles.data(), t_bytes, cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(ids_d, sorted_ids.data(), ids_bytes, cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(xe_d, xe_host.data(), xe_bytes, cudaMemcpyHostToDevice, stream));
+    {
+        const size_t meta_span = (off_xe - off_t) + xe_bytes;
+        int meta_slot = 0;
+        char * meta_buf = ungated_acquire_meta_buf(ctx.device, meta_span, meta_slot);
+        if (meta_buf) {
+            std::memcpy(meta_buf, tiles.data(), t_bytes);
+            std::memcpy(meta_buf + (off_ids - off_t), sorted_ids.data(), ids_bytes);
+            std::memcpy(meta_buf + (off_xe  - off_t), xe_host.data(),    xe_bytes);
+            CUDA_CHECK(cudaMemcpyAsync(tiles_d, meta_buf, meta_span, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaEventRecord(g_ungated_meta[ctx.device].ev[meta_slot], stream));
+            g_ungated_meta[ctx.device].armed[meta_slot] = true;
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(tiles_d, tiles.data(), t_bytes, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(ids_d, sorted_ids.data(), ids_bytes, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(xe_d, xe_host.data(), xe_bytes, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+    }
 
     k_moe_f16_act<<<(unsigned) n_tok, 256, 0, stream>>>((const float *) x->data, (int64_t) (x->nb[2] / sizeof(float)), x16_d, E);
 
