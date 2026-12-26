@@ -145,6 +145,7 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `GGML_CUDA_MOE_PIN` | `1` | `1` | Register host expert memory with the GPU driver for zero-copy DMA (`0` disables). |
 | `GGML_CUDA_MOE_GPU_FAST` | `1` under `LLAMA_TP=1`, `0` on 1-GPU | `1` (TP=2 MoE) | Enable GPU-direct fast-path MoE execution when all active experts are cache hits. |
 | `GGML_CUDA_MOE_SHEXP_STREAM` | `0` | `0` (all GPUs & architectures) | Legacy side-stream shared-expert overlap (`0` = off; `5` disabled by default due to ROCm 10.2 HIP graph capture regression/deadlock). |
+| `GGML_CUDA_MOE_FILL_PRIORITY` | `high` (`low` if `GGML_CUDA_MOE_SHEXP_STREAM≠0`) | `high` | Hardware stream priority for `moe-cache`'s isolated background `fill_stream` (`high`/`greatest` = `greatest_priority` to avoid queue starvation behind normal-priority compute/spin kernels while keeping dedicated queue-pool isolation; `low`/`least` = `least_priority`). |
 | `GGML_CUDA_MOE_TAIL_SKIP` | `7` (`n_used ≤ 10`), `0` (`n_used > 10`) | `5` (512-expert Qwen3.8), `0` (`hy_v4_flash`) | Env equivalent of `--moe-tail-skip`. |
 | `GGML_CUDA_MOE_RING_PREFILL` | `900` (NVIDIA/auto) | `1024` / `512` / `256` (`hy_v4_flash`) | MiB budget for unpacked prefill expert ring in borrowed `moe-cache` zones (`0` disables). |
 | `GGML_CUDA_MOE_RING_LOOKAHEAD` | `0` | `1` (`hy_v4_flash`) | 1-layer-ahead unpacked prefill ring staging. |

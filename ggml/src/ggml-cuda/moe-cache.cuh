@@ -98,6 +98,8 @@ bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, siz
 // or its place in the prefetch slot), registered by the scheduler for the duration of its split; nullptr otherwise.
 // MMQ then reads each expert at its address (ggml_cuda_mul_mat_q).
 const uint64_t * ggml_cuda_moe_prefill_table(const void * w_data);
+// true while a per-split prefill pointer table is active on this thread (forbids CUDA/HIP graph reuse)
+bool ggml_cuda_moe_prefill_table_active();
 // the table MMQ reads for w_data's experts (nullptr: none); the scheduler's thread, around one split
 void ggml_cuda_moe_prefill_table_set(const void * w_data, const uint64_t * table);
 // ARENA, restoration of the prompt's experts (GGML_CUDA_MOE_ARENA_RESTORE=prompt): the device counters of the rows a

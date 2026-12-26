@@ -3620,7 +3620,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (split_prefill_table) {
                 ggml_moe_cache.prefill_table(prefetch_input_cpy->data, split_prefill_table);
             }
+            const uint64_t saved_split_uid = split->graph.uid;
+            if (split_prefetch_slot != -1) {
+                // prefetch_input_cpy->data (and optional split_prefill_table) temporarily points at
+                // a rotating prefetch slot or ring offset; clear uid so backends cannot skip pointer
+                // checks or replay a CUDA/HIP graph captured against a different slot.
+                split->graph.uid = 0;
+            }
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            split->graph.uid = saved_split_uid;
             if (split_prefill_table) {
                 ggml_moe_cache.prefill_table(NULL, NULL);
             }

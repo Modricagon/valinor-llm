@@ -2198,7 +2198,7 @@ static int moe_pregate_k() {
 static __global__ void k_moe_cache_queue_prime() {}
 
 #if defined(GGML_USE_HIP)
-// True when HIP honors stream priorities so a least-priority fill_stream gets its own hardware queue pool
+// True when HIP honors stream priorities so a high/low-priority fill_stream gets its own hardware queue pool
 // instead of sharing the normal-priority compute pool (ROCm 10.2 defaults DEBUG_HIP_IGNORE_STREAM_PRIORITY=1;
 // libggml-hip's constructor defaults it to 0 unless explicitly overridden by the user).
 static bool moe_hip_stream_priority_honored() {
@@ -2207,7 +2207,27 @@ static bool moe_hip_stream_priority_honored() {
 }
 #endif
 
-// Create the MoE cache fill stream on an isolated low-priority hardware queue (or HRX SDMA transfer queue)
+// Pick fill_stream priority: Priority::High (greatest_priority = -1) by default when GGML_CUDA_MOE_SHEXP_STREAM=0
+// so fill_stream owns a dedicated isolated hardware queue pool (preventing Valinor#12 shared-queue deadlocks)
+// WITHOUT priority-inversion starvation behind normal-priority compute/spin kernels on AMD MES/CP/WDDM.
+// When GGML_CUDA_MOE_SHEXP_STREAM!=0, stream 0 occupies Priority::High, so fill_stream uses least_priority.
+// Override via GGML_CUDA_MOE_FILL_PRIORITY=high|low.
+static int moe_cache_fill_stream_priority(int least_priority, int greatest_priority) {
+    const char * env = getenv("GGML_CUDA_MOE_FILL_PRIORITY");
+    if (env && *env) {
+        if (strcmp(env, "low") == 0 || strcmp(env, "least") == 0) {
+            return least_priority;
+        }
+        if (strcmp(env, "high") == 0 || strcmp(env, "greatest") == 0) {
+            return greatest_priority != 0 ? greatest_priority : least_priority;
+        }
+    }
+    const char * sx = getenv("GGML_CUDA_MOE_SHEXP_STREAM");
+    const bool shexp_on = sx && atoi(sx) != 0;
+    return (!shexp_on && greatest_priority != 0) ? greatest_priority : least_priority;
+}
+
+// Create the MoE cache fill stream on an isolated dedicated-priority hardware queue (or HRX SDMA transfer queue)
 // so fill_stream never shares an AQL compute queue with k_moe_split_wait / k_moe_hosted_enter (Valinor#12).
 static cudaError_t moe_cache_create_fill_stream(cudaStream_t * out, bool * transfer_out, bool * isolated_out) {
     if (transfer_out) {
@@ -2232,11 +2252,13 @@ static cudaError_t moe_cache_create_fill_stream(cudaStream_t * out, bool * trans
     int least_priority = 0;
     int greatest_priority = 0;
     if (cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) == cudaSuccess) {
-        if (cudaStreamCreateWithPriority(out, cudaStreamNonBlocking, least_priority) == cudaSuccess) {
+        const int target_priority = moe_cache_fill_stream_priority(least_priority, greatest_priority);
+        if (cudaStreamCreateWithPriority(out, cudaStreamNonBlocking, target_priority) == cudaSuccess) {
             if (isolated_out) {
 #if defined(GGML_USE_HIP)
-                // On ROCclr, Priority::Normal is 0 and Priority::Low is > 0 (1).
-                *isolated_out = (least_priority != 0) && moe_hip_stream_priority_honored();
+                // On ROCclr, Priority::High is -1, Priority::Normal is 0, Priority::Low is +1.
+                // Any non-zero priority owns its own dedicated hardware queue pool separate from Normal compute streams.
+                *isolated_out = (target_priority != 0) && moe_hip_stream_priority_honored();
 #else
                 *isolated_out = true;
 #endif
@@ -5329,7 +5351,8 @@ static void moe_cache_build_pending(
         // WP 3.1 (GGML_MOE_SPARSE_W2=1): when Linux direct load (device.pin_direct) replaced read-only mmap
         // ranges with writable anonymous RAM filled via O_DIRECT, repack ungated MXFP4 ffn_down_exps in-place
         // here BEFORE moe_cache_preload() copies experts to VRAM and BEFORE TP rank 1 wakes up.
-        if (device.pin_direct && getenv("GGML_MOE_SPARSE_W2") && atoi(getenv("GGML_MOE_SPARSE_W2")) != 0) {
+        if (device.pin_direct && ggml_cuda_nemochonk_prefill_f16_enabled() &&
+                getenv("GGML_MOE_SPARSE_W2") && atoi(getenv("GGML_MOE_SPARSE_W2")) != 0) {
             const int64_t t_rep0 = ggml_time_us();
             size_t n_rep_layers = 0, n_rep_experts = 0;
             const unsigned n_hw = std::max(1u, std::min<unsigned>(16u, std::thread::hardware_concurrency()));
@@ -8830,7 +8853,8 @@ static int moe_cache_prefill_residents(void * opaque, void * backend, const ggml
         return 0;
     }
     moe_cache_pool & pool = *device->pools[pool_index];
-    if (!pool.slab || pool.role_bytes[role] != w->nb[1]*w->ne[1] || pool.role_pad[role] < moe_cache_role_pad(w->type, w->ne[0])) {
+    if (!pool.slab || pool.role_bytes[role] != w->nb[1]*w->ne[1] || pool.role_pad[role] < moe_cache_role_pad(w->type, w->ne[0]) ||
+            (role == MOE_ROLE_DOWN && w->type == GGML_TYPE_MXFP4 && ggml_cuda_down_is_vram_col_mxfp4(w->data))) {
         device->prefill_streamed += n_expert;
         return 0;
     }
@@ -9010,6 +9034,10 @@ void ggml_cuda_moe_prefill_table_set(const void * w_data, const uint64_t * table
 
 const uint64_t * ggml_cuda_moe_prefill_table(const void * w_data) {
     return w_data && w_data == g_prefill_table_w ? g_prefill_table : nullptr;
+}
+
+bool ggml_cuda_moe_prefill_table_active() {
+    return g_prefill_table != nullptr;
 }
 
 // Lend up to n_zones zones of at least 'bytes' on the device of 'backend', one per pool.
@@ -13176,11 +13204,12 @@ static bool moe_split_enabled() {
             }
             int least_priority = 0;
             int greatest_priority = 0;
-            if (cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) != cudaSuccess || least_priority == 0) {
+            if (cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) != cudaSuccess ||
+                    moe_cache_fill_stream_priority(least_priority, greatest_priority) == 0) {
                 (void) cudaGetLastError();
-                GGML_LOG_WARN("[moe-cache] SPLIT off: device exposes no distinct low-priority stream pool "
-                              "(least_priority=%d), so fill_stream can share a hardware queue with compute "
-                              "(GGML_CUDA_MOE_SPLIT=1 forces it)\n", least_priority);
+                GGML_LOG_WARN("[moe-cache] SPLIT off: device exposes no distinct priority stream pool "
+                              "(least=%d, greatest=%d), so fill_stream can share a hardware queue with compute "
+                              "(GGML_CUDA_MOE_SPLIT=1 forces it)\n", least_priority, greatest_priority);
                 return false;
             }
         }

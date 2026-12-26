@@ -521,9 +521,10 @@ __attribute__((constructor)) static void ggml_hip_set_hw_queues() {
     // the shared expert on a second stream (GGML_CUDA_MOE_SHEXP_STREAM) takes the process from 6 to 9 compute queues, and
     // from 8 MES keeps the GPU busy while idle (MTP: a cap of 4 was not enough): 3 queues then.
     // 6, not 7: GPU_MAX_HW_QUEUES caps each priority pool independently in ROCclr (rocdevice.cpp). Because we now enable
-    // DEBUG_HIP_IGNORE_STREAM_PRIORITY=0 unconditionally below so fill_stream always owns a dedicated low-priority hardware
-    // queue, 6 normal queues + 1 low-priority fill_stream queue + 1 internal ROCr queue = 8 compute queues max, staying at
-    // the gfx1100 MES idle ceiling (Avalon#45, #67, #167, #178) while matching the 6 non-fill queues available before.
+    // DEBUG_HIP_IGNORE_STREAM_PRIORITY=0 unconditionally below so fill_stream always owns a dedicated priority hardware
+    // queue (High when SHEXP_STREAM=0, Low when SHEXP_STREAM!=0), 6 normal queues + 1 dedicated fill_stream queue + 1
+    // internal ROCr queue = 8 compute queues max, staying at the gfx1100 MES idle ceiling (Avalon#45, #67, #167, #178)
+    // while matching the 6 non-fill queues available before.
     const char * sx = getenv("GGML_CUDA_MOE_SHEXP_STREAM");
     const char * hw_queues = sx && atoi(sx) != 0 ? "3" : "6";
 #ifndef _WIN32
@@ -6139,10 +6140,16 @@ static bool ggml_cuda_graph_check_compability(ggml_backend_cuda_context & ctx, g
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
             // a prompt's MoE block by groups reads its experts' rows back to the host (GGML_CUDA_MOE_GROUPED, and
-            // the blocks the prefill ring takes: GGML_CUDA_MOE_RING_PREFILL)
+            // the blocks the prefill ring takes: GGML_CUDA_MOE_RING_PREFILL); split-prefetched prefill weights
+            // rotate across prefetch slots/rings (and optional prefill pointer tables), so never capture them
             static const bool moe_grouped = getenv("GGML_CUDA_MOE_GROUPED") && atoi(getenv("GGML_CUDA_MOE_GROUPED")) > 0;
+            const bool split_prefetched_prefill =
+                (node->src[0] && ggml_cuda_moe_prefill_table(node->src[0]->data) != nullptr) ||
+                (node->src[0] && node->src[0]->buffer &&
+                 ggml_backend_buffer_get_usage(node->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                 node->src[2] && node->src[2]->ne[0] * node->src[2]->ne[1] >= 2 * node->src[0]->ne[2]);
             if ((moe_grouped && node->src[2] && node->src[2]->ne[1] >= 128) || ggml_cuda_moe_ring_takes(ctx, cgraph, i) ||
-                    ggml_cuda_moe_ungated_f16_host_match(cgraph, i, cc)) {
+                    ggml_cuda_moe_ungated_f16_host_match(cgraph, i, cc) || split_prefetched_prefill) {
                 use_cuda_graph = false;
             }
             if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
@@ -14864,7 +14871,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled() && !ggml_cuda_q4k_planar_needs_host_stream_prefill(cuda_ctx->device, cgraph)) {
+    if (graph->is_enabled() && !ggml_cuda_moe_prefill_table_active() &&
+            !ggml_cuda_q4k_planar_needs_host_stream_prefill(cuda_ctx->device, cgraph)) {
         // a graph llama.cpp reused (same uid as the one captured) was found compatible then: its ~7000 nodes are not
         // walked again (~150 us of host time per verification step on an EPYC 7542, the GPU idle meanwhile)
         const bool same_graph = cgraph->uid != 0 && cgraph->uid == graph->uid;
