@@ -1,0 +1,1536 @@
+#include <doctest.h>
+
+#include "valinor/core/autopilot.hpp"
+#include "valinor/core/fault_injector.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <cmath>
+#include <filesystem>
+#include <numeric>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace valinor::core;
+
+namespace {
+
+constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+
+class MockEnv final : public IEnvProvider {
+public:
+    std::unordered_map<std::string, std::string> vars;
+    std::optional<std::string> get(std::string_view name) const override {
+        auto it = vars.find(std::string(name));
+        return it == vars.end() ? std::nullopt : std::optional<std::string>(it->second);
+    }
+};
+
+class MockHwProbe final : public IHwProbe {
+public:
+    explicit MockHwProbe(HardwareSnapshot snap) : snap_(std::move(snap)) {}
+    Result<HardwareSnapshot> probe(const IEnvProvider& env) const override {
+        HardwareSnapshot out = snap_;
+        out.gpus = apply_visible_devices_filter(snap_.gpus, env, out.hip_visible_explicit);
+        return out;
+    }
+
+private:
+    HardwareSnapshot snap_;
+};
+
+GpuDeviceInfo make_gpu(
+    int idx,
+    uint32_t gfx,
+    uint64_t total_mib,
+    uint64_t used_mib,
+    uint64_t budget_mib = 0,
+    bool accessible = true) {
+    GpuDeviceInfo g;
+    g.device_index       = idx;
+    g.rocm_ordinal       = idx;
+    g.gfx_target_version = gfx;
+    g.arch               = classify_gfx_version(gfx);
+    g.vram_total_mib     = total_mib;
+    g.vram_used_mib      = used_mib;
+    g.vram_free_mib      = total_mib > used_mib ? (total_mib - used_mib) : 0;
+    g.vram_budget_mib    = budget_mib;
+    g.render_accessible  = accessible;
+    g.is_unified         = is_unified_gfx_version(gfx);
+    g.is_discrete        = !g.is_unified && total_mib >= 7168;
+    g.is_free            = is_gpu_free_for_plan(g);
+    return g;
+}
+
+HardwareSnapshot make_hw(
+    bool is_windows,
+    uint64_t ram_total_gib,
+    uint64_t ram_avail_gib,
+    std::vector<GpuDeviceInfo> gpus,
+    uint64_t memd_credit_mib = 0) {
+    HardwareSnapshot hw;
+    hw.probed                   = true;
+    hw.is_windows               = is_windows;
+    hw.cpu_cores                = 16;
+    hw.ram_total_mib            = ram_total_gib * 1024ULL;
+    hw.ram_avail_mib            = ram_avail_gib * 1024ULL;
+    hw.memd_resident_credit_mib = memd_credit_mib;
+    hw.gpus                     = std::move(gpus);
+    return hw;
+}
+
+GgufModelSummary make_muse_q4k() {
+    GgufModelSummary m;
+    m.architecture          = "muse-glimmer";
+    m.block_count           = 52;
+    m.head_count            = 32;
+    m.head_count_kv         = 2;
+    m.context_length        = 262144;
+    m.dense_bytes           = 14900ULL * kMiB; // ~14.55 GiB
+    m.q4k_dense_bytes       = 13800ULL * kMiB;
+    m.total_tensor_bytes    = m.dense_bytes;
+    m.dominant_weight_quant = GgufQuantType::Q4_K;
+    m.header_hash           = 0x1111222233334444ULL;
+    return m;
+}
+
+GgufModelSummary make_cascade3_moe() {
+    GgufModelSummary m;
+    m.architecture          = "nemotron_h_moe";
+    m.block_count           = 52;
+    m.head_count            = 32;
+    m.head_count_kv         = 2;
+    m.expert_count          = 128;
+    m.expert_used_count     = 6;
+    m.context_length        = 262144;
+    m.dense_bytes           = 2400ULL * kMiB;
+    m.moe_expert_bytes      = 12800ULL * kMiB;
+    m.total_tensor_bytes    = m.dense_bytes + m.moe_expert_bytes;
+    m.dominant_weight_quant = GgufQuantType::IQ4_NL;
+    m.header_hash           = 0x2222333344445555ULL;
+    return m;
+}
+
+GgufModelSummary make_nemochonk_iq3() {
+    GgufModelSummary m;
+    m.architecture          = "nemochonk";
+    m.block_count           = 40;
+    m.head_count            = 32;
+    m.head_count_kv         = 1; // MQA
+    m.expert_count          = 128;
+    m.expert_used_count     = 6;
+    m.context_length        = 1048576;
+    m.dense_bytes           = 5200ULL * kMiB;
+    m.moe_expert_bytes      = 33690ULL * kMiB; // ~32.9 GiB
+    m.total_tensor_bytes    = m.dense_bytes + m.moe_expert_bytes;
+    m.dominant_weight_quant = GgufQuantType::IQ3_XXS;
+    m.header_hash           = 0x3333444455556666ULL;
+    return m;
+}
+
+GgufModelSummary make_nemochonk_mxfp4() {
+    auto m = make_nemochonk_iq3();
+    m.moe_expert_bytes      = 47000ULL * kMiB; // ~45.9 GiB
+    m.total_tensor_bytes    = m.dense_bytes + m.moe_expert_bytes;
+    m.dominant_weight_quant = GgufQuantType::MXFP4;
+    return m;
+}
+
+GgufModelSummary make_qwen4_35b() {
+    GgufModelSummary m;
+    m.architecture          = "qwen4exp";
+    m.block_count           = 40;
+    m.head_count            = 32;
+    m.head_count_kv         = 2;
+    m.expert_count          = 256;
+    m.expert_used_count     = 8;
+    m.context_length        = 1048576;
+    m.dense_bytes           = 2560ULL * kMiB;
+    m.moe_expert_bytes      = 31744ULL * kMiB; // ~31 GiB
+    m.total_tensor_bytes    = m.dense_bytes + m.moe_expert_bytes;
+    m.dominant_weight_quant = GgufQuantType::IQ4_K;
+    m.header_hash           = 0x4444555566667777ULL;
+    return m;
+}
+
+GgufModelSummary make_qwen38_125b() {
+    GgufModelSummary m;
+    m.architecture          = "qwen4exp";
+    m.block_count           = 48;
+    m.head_count            = 32;
+    m.head_count_kv         = 2;
+    m.expert_count          = 512;
+    m.expert_used_count     = 8;
+    m.context_length        = 1048576;
+    m.dense_bytes           = 5500ULL * kMiB;
+    m.moe_expert_bytes      = 49766ULL * kMiB; // ~48.6 GiB
+    m.ple_bytes             = 36659ULL * kMiB; // ~35.8 GiB
+    m.total_tensor_bytes    = m.dense_bytes + m.moe_expert_bytes + m.ple_bytes;
+    m.dominant_weight_quant = GgufQuantType::IQ4_KS;
+    m.header_hash           = 0x5555666677778888ULL;
+    return m;
+}
+
+GgufModelSummary make_hy4_220b() {
+    GgufModelSummary m;
+    m.architecture          = "hy_v4_flash";
+    m.block_count           = 42;
+    m.head_count            = 32;
+    m.head_count_kv         = 1;
+    m.expert_count          = 512;
+    m.expert_used_count     = 16;
+    m.context_length        = 262144;
+    m.dense_bytes           = 6656ULL * kMiB;
+    m.moe_expert_bytes      = 47104ULL * kMiB; // ~46.0 GiB
+    m.ple_bytes             = 33894ULL * kMiB; // ~33.1 GiB
+    m.total_tensor_bytes    = m.dense_bytes + m.moe_expert_bytes + m.ple_bytes;
+    m.dominant_weight_quant = GgufQuantType::IQ2_M;
+    m.header_hash           = 0x6666777788889999ULL;
+    return m;
+}
+
+GgufModelSummary make_dflash2_draft(uint64_t bytes = 1550ULL * kMiB) {
+    GgufModelSummary d;
+    d.architecture       = "dflash";
+    d.draft_kind         = DraftKind::DFlash2;
+    d.total_tensor_bytes = bytes;
+    d.header_hash        = 0xAAAA1111BBBB2222ULL;
+    return d;
+}
+
+GgufModelSummary make_dfly2_draft() {
+    GgufModelSummary d;
+    d.architecture       = "dflash";
+    d.draft_kind         = DraftKind::DFly2;
+    d.total_tensor_bytes = 463ULL * kMiB;
+    d.header_hash        = 0xCCCC3333DDDD4444ULL;
+    return d;
+}
+
+double sum_shard_weights(const AutopilotPlan& p) {
+    double s = 0.0;
+    for (const auto& r : p.ranks) s += r.shard_weight;
+    return s;
+}
+
+double sum_expert_pcts(const AutopilotPlan& p) {
+    double s = 0.0;
+    for (const auto& r : p.ranks) s += r.expert_pct;
+    return s;
+}
+
+} // namespace
+
+TEST_CASE("Autopilot matrix: 55+ synthetic hardware profiles across VRAM, RAM, N-GPU, cross-gen, UMA, Windows, and LXC") {
+    int profile_count = 0;
+
+    // =========================================================================
+    // Group A (Profiles 1-14): Single GPU VRAM tiers 8/12/16/20/24/32/48 GiB
+    // =========================================================================
+    {
+        // P1: 8 GiB RX 9060 XT + Qwen4-35B (2.5 GiB dense fits 8G guard!)
+        AutopilotInput in;
+        in.hw    = make_hw(false, 64, 58, {make_gpu(0, 120000, 8192, 512)});
+        in.model = make_qwen4_35b();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 1);
+        CHECK(p.n_ctx == 16384);
+        CHECK(p.n_batch == 2048);
+        ++profile_count;
+    }
+    {
+        // P2: 8 GiB RX 7600 + NemoChonk (5.2 GiB dense triggers 8 GiB OOM guard!)
+        AutopilotInput in;
+        in.hw    = make_hw(false, 64, 58, {make_gpu(0, 110002, 8192, 512)});
+        in.model = make_nemochonk_iq3();
+        auto p   = plan_autopilot(in);
+        CHECK_FALSE(p.supported);
+        CHECK(p.reject_reason.find("OOM guard") != std::string::npos);
+        ++profile_count;
+    }
+    {
+        // P3: 8 GiB RX 9060 + Muse Q4_K (14.5 GiB dense exceeds 8 GiB -> OOM guard)
+        AutopilotInput in;
+        in.hw    = make_hw(false, 32, 28, {make_gpu(0, 120000, 8192, 512)});
+        in.model = make_muse_q4k();
+        auto p   = plan_autopilot(in);
+        CHECK_FALSE(p.supported);
+        ++profile_count;
+    }
+    {
+        // P4: 12 GiB RX 7700 XT + Qwen4-35B
+        AutopilotInput in;
+        in.hw    = make_hw(false, 64, 58, {make_gpu(0, 110001, 12288, 512)});
+        in.model = make_qwen4_35b();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.n_ctx == 65536);
+        CHECK(p.n_batch == 4096);
+        ++profile_count;
+    }
+    {
+        // P5: 12 GiB RX 7700 XT + Cascade-3 MoE
+        AutopilotInput in;
+        in.hw    = make_hw(false, 64, 58, {make_gpu(0, 110001, 12288, 512)});
+        in.model = make_cascade3_moe();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.n_ctx == 131072);
+        ++profile_count;
+    }
+    {
+        // P6: 16 GiB Windows RX 9070 XT (WDDM budget 15,419 MiB) + Radeon 610M iGPU skip + Muse Q4_K + DFlash2
+        AutopilotInput in;
+        in.hw    = make_hw(true, 64, 56, {
+            make_gpu(0, 120001, 16384, 960, 15419),
+            make_gpu(1, 100306, 2048, 256, 1792), // 610M iGPU skipped!
+        });
+        in.model   = make_muse_q4k();
+        in.drafter = make_dflash2_draft();
+        auto p     = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 1);
+        CHECK(p.ranks[0].arch == GpuArch::Gfx12);
+        CHECK(p.host_arena_mode == HostArenaMode::DenseHostStream);
+        CHECK(p.host_stream_ffn_layers > 0);
+        CHECK(p.host_stream_ffn_layers <= 52);
+        CHECK(p.spec_skip_prefill_taps);
+        CHECK(p.draft_n_max == 15);
+        CHECK(p.n_ctx == 65536);
+        ++profile_count;
+    }
+    {
+        // P7: 16 GiB Linux RX 7800 XT + Qwen4-35B (single GPU)
+        AutopilotInput in;
+        in.hw    = make_hw(false, 64, 58, {make_gpu(0, 110001, 16384, 512)});
+        in.model = make_qwen4_35b();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.n_ctx == 131072);
+        CHECK(p.n_batch == 8192);
+        CHECK(p.host_arena_mode == HostArenaMode::LinuxPinAll);
+        ++profile_count;
+    }
+    {
+        // P8: 20 GiB Linux RX 7900 XT + Muse Q4_K + DFlash2 (fits FP16 KV at 131k!)
+        AutopilotInput in;
+        in.hw      = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256)});
+        in.model   = make_muse_q4k();
+        in.drafter = make_dflash2_draft(1550ULL * kMiB);
+        auto p     = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 1);
+        CHECK(p.kv_k_dtype == KvDtype::F16);
+        CHECK(p.kv_v_dtype == KvDtype::F16);
+        CHECK(p.n_ctx == 131072);
+        CHECK(p.host_arena_mode == HostArenaMode::AllVram);
+        ++profile_count;
+    }
+    {
+        // P9: 20 GiB RX 7900 XT + Cascade-3 all-VRAM single-GPU MoE fit!
+        AutopilotInput in;
+        in.hw    = make_hw(false, 64, 58, {make_gpu(0, 110000, 20480, 256)});
+        in.model = make_cascade3_moe();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.host_arena_mode == HostArenaMode::AllVram);
+        CHECK(p.n_ctx == 262144);
+        ++profile_count;
+    }
+    {
+        // P10: 20 GiB RX 7900 XT + Hy4.1-flash 220B + DFly2.1
+        AutopilotInput in;
+        in.hw      = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256)});
+        in.model   = make_hy4_220b();
+        in.drafter = make_dfly2_draft();
+        auto p     = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.n_ctx == 131072);
+        CHECK(p.kv_k_dtype == KvDtype::Q8);
+        CHECK(p.kv_v_dtype == KvDtype::Q8);
+        CHECK(p.moe_tail_skip == 0);
+        CHECK(p.draft_n_max == 7);
+        CHECK(p.ple_in_ram);
+        ++profile_count;
+    }
+    {
+        // P11: 24 GiB RX 7900 XTX + Muse Q4_K + DFlash2 (fits FP16 KV at 262k!)
+        AutopilotInput in;
+        in.hw      = make_hw(false, 128, 120, {make_gpu(0, 110000, 24576, 256)});
+        in.model   = make_muse_q4k();
+        in.drafter = make_dflash2_draft();
+        auto p     = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.kv_k_dtype == KvDtype::F16);
+        CHECK(p.kv_v_dtype == KvDtype::F16);
+        CHECK(p.n_ctx == 262144);
+        ++profile_count;
+    }
+    {
+        // P12: 24 GiB RX 7900 XTX + Hy4.1-flash 220B (262k ctx on 24G)
+        AutopilotInput in;
+        in.hw    = make_hw(false, 128, 120, {make_gpu(0, 110000, 24576, 256)});
+        in.model = make_hy4_220b();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.n_ctx == 262144);
+        ++profile_count;
+    }
+    {
+        // P13: 32 GiB Radeon AI PRO R9700 (gfx1201) + Qwen3.8 125B
+        AutopilotInput in;
+        in.hw    = make_hw(false, 128, 120, {make_gpu(0, 120001, 32768, 512)});
+        in.model = make_qwen38_125b();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.ranks[0].arch == GpuArch::Gfx12);
+        CHECK(p.n_ctx == 262144);
+        CHECK(p.n_batch == 32768);
+        CHECK(p.moe_tail_skip == 5);
+        ++profile_count;
+    }
+    {
+        // P14: 48 GiB Radeon PRO W7900 (gfx1100) + NemoChonk IQ3 (all-VRAM 48 GiB fits!)
+        AutopilotInput in;
+        in.hw    = make_hw(false, 128, 120, {make_gpu(0, 110000, 49152, 512)});
+        in.model = make_nemochonk_iq3();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.host_arena_mode == HostArenaMode::AllVram);
+        CHECK(p.n_ctx == 262144);
+        ++profile_count;
+    }
+
+    // =========================================================================
+    // Group B (Profiles 15-26): 2x Symmetric, 2x Mixed VRAM, Cross-Gen, 3x/4x TP
+    // =========================================================================
+    {
+        // P15: 2x RX 7900 XT (20+20G) Linux + Muse Q4_K + DFlash2 (BAR1 P2P, FP16 KV 262k)
+        AutopilotInput in;
+        in.hw      = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256), make_gpu(1, 110000, 20480, 256)});
+        in.model   = make_muse_q4k();
+        in.drafter = make_dflash2_draft();
+        auto p     = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 2);
+        CHECK_FALSE(p.is_cross_gen_tp);
+        CHECK(p.allreduce_transport == AllReduceTransport::Bar1P2p);
+        CHECK(p.kv_k_dtype == KvDtype::F16);
+        CHECK(p.n_ctx == 262144);
+        CHECK(sum_shard_weights(p) == doctest::Approx(1.0));
+        CHECK(sum_expert_pcts(p) == doctest::Approx(100.0));
+        // Rank 0 has slightly lower expert_pct than Rank 1 because Rank 0 hosts the drafter!
+        CHECK(p.ranks[0].expert_pct < p.ranks[1].expert_pct);
+        ++profile_count;
+    }
+    {
+        // P16: 2x RX 7900 XTX (24+24G) Linux + Qwen3.8 125B without draft (symmetric 50/50!)
+        AutopilotInput in;
+        in.hw    = make_hw(false, 128, 120, {make_gpu(0, 110000, 24576, 256), make_gpu(1, 110000, 24576, 256)});
+        in.model = make_qwen38_125b();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 2);
+        CHECK(p.ranks[0].expert_pct == doctest::Approx(50.0));
+        CHECK(p.ranks[1].expert_pct == doctest::Approx(50.0));
+        ++profile_count;
+    }
+    {
+        // P17: Mixed 7900 XT (20G, idx 0) + 7900 XTX (24G, idx 1), HIP_VISIBLE_DEVICES UNSET
+        // -> Autopilot auto-orders larger 24G XTX to Rank 0!
+        AutopilotInput in;
+        in.hw    = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256), make_gpu(1, 110000, 24576, 256)});
+        in.model = make_qwen38_125b();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 2);
+        CHECK(p.ranks[0].rocm_ordinal == 1); // 24G XTX promoted to Rank 0
+        CHECK(p.ranks[1].rocm_ordinal == 0);
+        CHECK(p.ranks[0].shard_weight > p.ranks[1].shard_weight);
+        CHECK(p.ranks[0].expert_pct > p.ranks[1].expert_pct);
+        ++profile_count;
+    }
+    {
+        // P18: Mixed 7900 XT (20G) + 7900 XTX (24G), HIP_VISIBLE_DEVICES="0,1" EXPLICIT
+        // -> Preserves user order (XT stays Rank 0, XTX Rank 1 gets larger expert_pct!)
+        MockEnv env;
+        env.vars["HIP_VISIBLE_DEVICES"] = "0,1";
+        MockHwProbe probe(make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256), make_gpu(1, 110000, 24576, 256)}));
+        AutopilotInput in;
+        in.hw    = probe.probe(env).value();
+        in.model = make_qwen38_125b();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.ranks[0].vram_total_mib == 20480); // User order preserved
+        CHECK(p.ranks[1].vram_total_mib == 24576);
+        CHECK(p.ranks[1].expert_pct > p.ranks[0].expert_pct);
+        ++profile_count;
+    }
+    {
+        // P19: Cross-Gen Heterogeneous TP: RX 9070 XT (gfx1201, 16G) + RX 7900 XT (gfx1100, 20G), no P2P
+        AutopilotInput in;
+        in.hw    = make_hw(false, 128, 120, {make_gpu(0, 120001, 16384, 256), make_gpu(1, 110000, 20480, 256)});
+        in.model = make_muse_q4k();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 2);
+        CHECK(p.is_cross_gen_tp);
+        CHECK(p.ranks[0].arch == GpuArch::Gfx11); // 20G 7900 XT ordered to Rank 0
+        CHECK(p.ranks[1].arch == GpuArch::Gfx12); // 16G 9070 XT on Rank 1
+        CHECK(p.allreduce_transport == AllReduceTransport::CoherentHost);
+        CHECK(p.ranks[0].shard_weight > p.ranks[1].shard_weight); // Higher BW + VRAM -> larger shard!
+        CHECK(sum_shard_weights(p) == doctest::Approx(1.0));
+        ++profile_count;
+    }
+    {
+        // P20: Cross-Gen TP with explicit calibration confirming P2P + custom measured bandwidths
+        AutopilotInput in;
+        in.hw    = make_hw(false, 128, 120, {make_gpu(0, 120001, 16384, 256), make_gpu(1, 110000, 20480, 256)});
+        in.model = make_muse_q4k();
+        HardwareCalibration cal;
+        cal.gpus = {
+            {0, GpuArch::Gfx12, 120001, 640.0, 24.0, true, true},
+            {1, GpuArch::Gfx11, 110000, 800.0, 24.0, true, true},
+        };
+        in.calibration = cal;
+        auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.is_cross_gen_tp);
+        CHECK(p.allreduce_transport == AllReduceTransport::Bar1P2p);
+        ++profile_count;
+    }
+    {
+        // P21: 3-GPU TP (3x RX 7900 XT) with n_head_kv = 2 < 3 -> automatic KV head replication!
+        AutopilotInput in;
+        in.hw    = make_hw(false, 128, 120, {
+            make_gpu(0, 110000, 20480, 256),
+            make_gpu(1, 110000, 20480, 256),
+            make_gpu(2, 110000, 20480, 256),
+        });
+        in.model = make_muse_q4k(); // head_count_kv == 2 < 3
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 3);
+        CHECK(p.allreduce_transport == AllReduceTransport::CoherentHost);
+        REQUIRE(p.ranks.size() == 3);
+        for (const auto& r : p.ranks) {
+            CHECK(r.kv_head_replicated);
+            CHECK(r.kv_heads_on_rank == 2);
+        }
+        CHECK(sum_shard_weights(p) == doctest::Approx(1.0));
+        CHECK(sum_expert_pcts(p) == doctest::Approx(100.0));
+        ++profile_count;
+    }
+    {
+        // P22: 4-GPU Heterogeneous Cross-Gen TP (7900 XTX + 7900 XT + 9070 XT + 9070)
+        // with generic llama model (n_head_kv = 8 >= 4 -> cleanly sharded 2/rank, NOT replicated!)
+        AutopilotInput in;
+        in.hw = make_hw(false, 256, 240, {
+            make_gpu(0, 120001, 16384, 256),
+            make_gpu(1, 110000, 24576, 256),
+            make_gpu(2, 110000, 20480, 256),
+            make_gpu(3, 120001, 16384, 512),
+        });
+        GgufModelSummary llama;
+        llama.architecture          = "llama";
+        llama.block_count           = 64;
+        llama.head_count            = 64;
+        llama.head_count_kv         = 8;
+        llama.dense_bytes           = 40ULL * kGiB;
+        llama.total_tensor_bytes    = llama.dense_bytes;
+        llama.dominant_weight_quant = GgufQuantType::Q4_K;
+        in.model = llama;
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 4);
+        CHECK(p.is_cross_gen_tp);
+        CHECK(p.ranks[0].vram_total_mib == 24576); // 7900 XTX auto-ranked 0
+        for (const auto& r : p.ranks) {
+            CHECK_FALSE(r.kv_head_replicated);
+            CHECK(r.kv_heads_on_rank == 2);
+        }
+        CHECK(sum_shard_weights(p) == doctest::Approx(1.0));
+        ++profile_count;
+    }
+    {
+        // P23: 2x Windows RX 9070 XT -> always CoherentHost on Windows
+        AutopilotInput in;
+        in.hw    = make_hw(true, 128, 110, {
+            make_gpu(0, 120001, 16384, 512, 15419),
+            make_gpu(1, 120001, 16384, 512, 15419),
+        });
+        in.model = make_muse_q4k();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 2);
+        CHECK(p.allreduce_transport == AllReduceTransport::CoherentHost);
+        ++profile_count;
+    }
+    {
+        // P24: --tp-same-gpu virtual 2-rank TP on 1x 24 GiB GPU
+        AutopilotInput in;
+        in.hw                    = make_hw(false, 64, 58, {make_gpu(0, 110000, 24576, 256)});
+        in.model                 = make_qwen4_35b();
+        in.overrides.tp_same_gpu = true;
+        auto p                   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.is_same_gpu_tp);
+        CHECK(p.world_size == 2);
+        CHECK(p.allreduce_transport == AllReduceTransport::CoherentHost);
+        CHECK(p.n_ctx == 16384);
+        CHECK(p.n_batch == 2048);
+        CHECK(p.ranks[0].virtual_same_gpu);
+        CHECK(p.ranks[1].virtual_same_gpu);
+        ++profile_count;
+    }
+    {
+        // P25: --tp-same-gpu-ranks 4 on 1x 48 GiB W7900
+        AutopilotInput in;
+        in.hw                          = make_hw(false, 128, 120, {make_gpu(0, 110000, 49152, 512)});
+        in.model                       = make_qwen4_35b();
+        in.overrides.tp_same_gpu       = true;
+        in.overrides.tp_same_gpu_ranks = 4;
+        auto p                         = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 4);
+        CHECK(p.ranks[0].kv_head_replicated);
+        ++profile_count;
+    }
+    {
+        // P26: 2x Linux TP with FaultInjector("p2p_unavailable") -> graceful CoherentHost fallback!
+        ScopedFault no_p2p(kFaultP2pUnavailable, Status::Error(ErrorCode::UnsupportedHardware, "no p2p"), true);
+        AutopilotInput in;
+        in.hw    = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256), make_gpu(1, 110000, 20480, 256)});
+        in.model = make_muse_q4k();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 2);
+        CHECK(p.allreduce_transport == AllReduceTransport::CoherentHost);
+        CHECK_FALSE(p.warnings.empty());
+        ++profile_count;
+    }
+
+    // =========================================================================
+    // Group C (Profiles 27-32): Strix Halo UMA, Busy GPU skip, LXC renderD skip
+    // =========================================================================
+    for (uint64_t uma_gb : {64ULL, 96ULL, 128ULL}) {
+        // P27-P29: Strix Halo gfx1151 UMA (64/96/128 GB)
+        AutopilotInput in;
+        in.hw    = make_hw(false, uma_gb, uma_gb - 6, {make_gpu(0, 110501, (uma_gb - 16) * 1024, 1024)});
+        in.model = make_qwen4_35b();
+        in.overrides.has_mmproj   = true;
+        in.overrides.mmproj_bytes = 1200ULL * kMiB;
+        auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.is_unified_apu);
+        CHECK(p.world_size == 1);
+        CHECK(p.vram_reserve_mib == 1536);
+        CHECK(p.arena_margin_mib >= 6144);
+        CHECK(p.cache_ram_mib <= 8192);
+        CHECK_FALSE(p.kv_host_sparse);
+        CHECK_FALSE(p.mmproj_lazy_gpu);
+        CHECK_FALSE(p.ubatch_fit_nkv);
+        ++profile_count;
+    }
+    {
+        // P30: Busy GPU 0 skipped -> falls back cleanly to GPU 1 single-GPU!
+        AutopilotInput in;
+        in.hw = make_hw(false, 128, 120, {
+            make_gpu(0, 110000, 20480, 12000), // Busy (only 8G free)
+            make_gpu(1, 110000, 20480, 512),   // Free
+        });
+        in.model = make_muse_q4k();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 1);
+        CHECK(p.ranks[0].rocm_ordinal == 1);
+        ++profile_count;
+    }
+    {
+        // P31: LXC container with renderD129 permission denied -> 1x GPU 0 only!
+        AutopilotInput in;
+        in.hw = make_hw(false, 128, 120, {
+            make_gpu(0, 110000, 20480, 256, 0, /*accessible=*/true),
+            make_gpu(1, 110000, 20480, 256, 0, /*accessible=*/false),
+        });
+        in.model = make_muse_q4k();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 1);
+        CHECK(p.ranks[0].rocm_ordinal == 0);
+        ++profile_count;
+    }
+    {
+        // P32: LXC container with ALL renderD nodes inaccessible -> clean rejection
+        AutopilotInput in;
+        in.hw = make_hw(false, 128, 120, {
+            make_gpu(0, 110000, 20480, 256, 0, /*accessible=*/false),
+        });
+        in.model = make_muse_q4k();
+        auto p   = plan_autopilot(in);
+        CHECK_FALSE(p.supported);
+        CHECK(p.reject_reason.find("renderD") != std::string::npos);
+        ++profile_count;
+    }
+
+    // =========================================================================
+    // Group D (Profiles 33-52): Smooth Proportional RAM Sweep 16..256 GB (Linux & Win)
+    // =========================================================================
+    const std::vector<std::pair<uint64_t, uint64_t>> ram_tiers = {
+        {16, 14}, {24, 22}, {32, 29}, {48, 44}, {64, 60},
+        {80, 74}, {96, 90}, {128, 120}, {192, 180}, {256, 240},
+    };
+
+    // P33-P42: Linux RAM sweep on Qwen3.8 125B (48.6 GiB experts + 35.8 GiB PLE)
+    int64_t prev_cram = -1;
+    for (const auto& [total_gb, avail_gb] : ram_tiers) {
+        AutopilotInput in;
+        in.hw    = make_hw(false, total_gb, avail_gb, {make_gpu(0, 110000, 20480, 256), make_gpu(1, 110000, 20480, 256)});
+        in.model = make_qwen38_125b();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.cache_disk_mib == 16384); // Default ON
+        CHECK((p.arena_margin_mib % 512) == 0);
+        CHECK((p.cache_ram_mib % 512) == 0);
+        if (total_gb <= 48) {
+            CHECK(p.host_arena_mode == HostArenaMode::LinuxPartialLru);
+            CHECK(p.cache_ram_mib == 0);
+            CHECK_FALSE(p.ple_in_ram);
+        } else if (total_gb >= 64 && total_gb <= 96) {
+            CHECK(p.host_arena_mode == HostArenaMode::LinuxPinAll);
+            CHECK_FALSE(p.ple_in_ram); // PLE disk-backed at 64-96 GB
+        } else {
+            CHECK(p.host_arena_mode == HostArenaMode::LinuxPinAll);
+            CHECK(p.ple_in_ram); // PLE fits in RAM at 128-256 GB!
+            CHECK(p.cache_ram_mib > 0);
+        }
+        if (total_gb >= 128) {
+            CHECK(p.cache_ram_mib >= prev_cram);
+            prev_cram = p.cache_ram_mib;
+        }
+        ++profile_count;
+    }
+
+    // P43-P52: Windows RAM sweep on NemoChonk MXFP4 (45.9 GiB experts)
+    for (const auto& [total_gb, avail_gb] : ram_tiers) {
+        AutopilotInput in;
+        in.hw    = make_hw(true, total_gb, avail_gb, {make_gpu(0, 120001, 16384, 512, 15419)});
+        in.model = make_nemochonk_mxfp4();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        if (total_gb <= 48) {
+            CHECK(p.host_arena_mode == HostArenaMode::WinDirectIoArena);
+            CHECK(p.cache_ram_mib == 0);
+        } else if (total_gb >= 64) {
+            CHECK(p.host_arena_mode == HostArenaMode::WinPageCache);
+        }
+        if (total_gb >= 80) {
+            CHECK(p.cache_ram_mib > 0);
+        }
+        ++profile_count;
+    }
+
+    // =========================================================================
+    // Group E (Profiles 53-62): Long-context knobs, Active Pressure, memd credit,
+    //                           Rejections (RDNA2, Legacy Quant, Unsupported Arch)
+    // =========================================================================
+    {
+        // P53: Active RAM pressure cushion (> 25% RAM already occupied under PARTIAL_ARENA)
+        AutopilotInput in_idle;
+        in_idle.hw    = make_hw(false, 64, 52, {make_gpu(0, 110000, 20480, 256)});
+        in_idle.model = make_qwen38_125b();
+        in_idle.model.moe_expert_bytes = 55ULL * kGiB; // Force PARTIAL
+        auto p_idle = plan_autopilot(in_idle);
+
+        AutopilotInput in_busy = in_idle;
+        in_busy.hw = make_hw(false, 128, 52, {make_gpu(0, 110000, 20480, 256)}); // 76/128 GB in use!
+        auto p_busy = plan_autopilot(in_busy);
+        REQUIRE(p_idle.supported);
+        REQUIRE(p_busy.supported);
+        CHECK(p_busy.arena_margin_mib > p_idle.arena_margin_mib);
+        ++profile_count;
+    }
+    {
+        // P54: valinor-memd resident credit rescues PIN_ALL when model is already held in memd RAM!
+        AutopilotInput in_no_credit;
+        in_no_credit.hw    = make_hw(false, 64, 24, {make_gpu(0, 110000, 20480, 256)}, /*memd_credit=*/0);
+        in_no_credit.model = make_qwen4_35b();
+        auto p_no = plan_autopilot(in_no_credit);
+        CHECK(p_no.host_arena_mode == HostArenaMode::LinuxPartialLru);
+
+        AutopilotInput in_credit = in_no_credit;
+        in_credit.hw.memd_resident_credit_mib = 35 * 1024; // 35 GiB held by valinor-memd
+        auto p_yes = plan_autopilot(in_credit);
+        CHECK(p_yes.host_arena_mode == HostArenaMode::LinuxPinAll);
+        ++profile_count;
+    }
+    {
+        // P55: Long-context knobs auto-enabled on 1x 16 GiB RX 9070 XT running Qwen4-35B @ 512k + DFlash2 + mmproj
+        AutopilotInput in;
+        in.hw    = make_hw(false, 128, 120, {make_gpu(0, 120001, 16384, 512)});
+        in.model = make_qwen4_35b();
+        in.drafter = make_dflash2_draft(600ULL * kMiB);
+        in.overrides.n_ctx        = 524288;
+        in.overrides.src_ctx      = SettingSource::Cli;
+        in.overrides.has_mmproj   = true;
+        in.overrides.mmproj_bytes = 1200ULL * kMiB;
+        auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.kv_host_sparse);
+        CHECK(p.ubatch_fit_nkv);
+        CHECK(p.spec_prefill_evict_tokens == 16384);
+        CHECK(p.spec_skip_prefill_taps);
+        CHECK(p.mmproj_lazy_gpu);
+        ++profile_count;
+    }
+    {
+        // P56: 2x 20 GiB TP @ 262k keeps kv_host_sparse OFF (fast VRAM decode!), enables @ 1M!
+        AutopilotInput in_262;
+        in_262.hw    = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256), make_gpu(1, 110000, 20480, 256)});
+        in_262.model = make_qwen4_35b();
+        auto p262 = plan_autopilot(in_262);
+        REQUIRE(p262.supported);
+        CHECK_FALSE(p262.kv_host_sparse);
+
+        AutopilotInput in_1m = in_262;
+        in_1m.overrides.n_ctx   = 1048576;
+        in_1m.overrides.src_ctx = SettingSource::Cli;
+        auto p1m = plan_autopilot(in_1m);
+        REQUIRE(p1m.supported);
+        CHECK(p1m.kv_host_sparse);
+
+        // 2x 24 GiB XTX @ 1M Qwen4-35B keeps kv_host_sparse OFF, while Qwen3.8-125B enables it!
+        AutopilotInput in_xtx_q4 = in_1m;
+        in_xtx_q4.hw = make_hw(false, 128, 120, {make_gpu(0, 110000, 24576, 256), make_gpu(1, 110000, 24576, 256)});
+        CHECK_FALSE(plan_autopilot(in_xtx_q4).kv_host_sparse);
+        AutopilotInput in_xtx_q38 = in_xtx_q4;
+        in_xtx_q38.model = make_qwen38_125b();
+        CHECK(plan_autopilot(in_xtx_q38).kv_host_sparse);
+        ++profile_count;
+    }
+    {
+        // P57: Pre-M5 RDNA 2 rejection (RX 6900 XT gfx1030)
+        AutopilotInput in;
+        in.hw    = make_hw(false, 64, 58, {make_gpu(0, 100300, 16384, 512)});
+        in.model = make_muse_q4k();
+        auto p   = plan_autopilot(in);
+        CHECK_FALSE(p.supported);
+        CHECK(p.reject_reason.find("RDNA 2") != std::string::npos);
+        ++profile_count;
+    }
+    {
+        // P58: Dropped legacy quant rejection (Q4_1 + F64)
+        AutopilotInput in;
+        in.hw    = make_hw(false, 64, 58, {make_gpu(0, 120001, 16384, 512)});
+        in.model = make_muse_q4k();
+        in.model.dropped_legacy_quants = {GgufQuantType::Q4_1, GgufQuantType::F64};
+        auto p = plan_autopilot(in);
+        CHECK_FALSE(p.supported);
+        CHECK(p.reject_reason.find("Q4_1") != std::string::npos);
+        CHECK(p.reject_reason.find("F64") != std::string::npos);
+        ++profile_count;
+    }
+    {
+        // P59: Unsupported architecture rejection
+        AutopilotInput in;
+        in.hw    = make_hw(false, 64, 58, {make_gpu(0, 120001, 16384, 512)});
+        in.model = make_muse_q4k();
+        in.model.architecture = "gpt2_legacy";
+        auto p = plan_autopilot(in);
+        CHECK_FALSE(p.supported);
+        CHECK(p.reject_reason.find("Unsupported model architecture") != std::string::npos);
+        ++profile_count;
+    }
+    {
+        // P60: Only 610M iGPU present -> clean rejection
+        AutopilotInput in;
+        in.hw    = make_hw(true, 64, 56, {make_gpu(0, 100306, 2048, 256)});
+        in.model = make_muse_q4k();
+        auto p   = plan_autopilot(in);
+        CHECK_FALSE(p.supported);
+        CHECK(p.reject_reason.find("integrated GPU") != std::string::npos);
+        ++profile_count;
+    }
+    {
+        // P61: All discrete GPUs busy -> clean rejection
+        AutopilotInput in;
+        in.hw    = make_hw(false, 64, 58, {make_gpu(0, 110000, 20480, 15000)});
+        in.model = make_muse_q4k();
+        auto p   = plan_autopilot(in);
+        CHECK_FALSE(p.supported);
+        CHECK(p.reject_reason.find("busy") != std::string::npos);
+        ++profile_count;
+    }
+    {
+        // P62: No AMD GPU at all -> clean rejection
+        AutopilotInput in;
+        in.hw    = make_hw(false, 64, 58, {});
+        in.model = make_muse_q4k();
+        auto p   = plan_autopilot(in);
+        CHECK_FALSE(p.supported);
+        ++profile_count;
+    }
+
+    CHECK(profile_count >= 55);
+}
+
+TEST_CASE("Autopilot strict precedence: CLI > Env > TunedProfile > Autopilot > Default, --valinor-auto off, and dry-run formatting") {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "valinor_test_autopilot_prec";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    RealFileSystem fs;
+    REQUIRE(fs.create_directories(tmp_dir).ok());
+
+    const auto hw    = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256), make_gpu(1, 110000, 20480, 256)});
+    const auto model = make_muse_q4k();
+    const auto draft = make_dflash2_draft();
+    const std::string sig = compute_hardware_signature(hw);
+
+    // Save a TunedProfile on disk
+    TunedProfile tp;
+    tp.hardware_signature  = sig;
+    tp.model_header_hash   = model.header_hash;
+    tp.drafter_header_hash = draft.header_hash;
+    tp.n_batch             = 6144;
+    tp.draft_n_max         = 11;
+    tp.tree_alpha          = 0.85;
+    tp.tree_min_p          = 0.015;
+    tp.shard_weights       = {0.55, 0.45};
+    tp.expert_pcts         = {46.0, 54.0};
+    const auto tp_path = tuned_profile_path(tmp_dir, sig);
+    REQUIRE(save_tuned_profile(tp_path, tp, &fs).ok());
+
+    // 1. TunedProfile beats Autopilot when neither CLI nor Env sets those knobs
+    {
+        AutopilotInput in;
+        in.hw         = hw;
+        in.model      = model;
+        in.drafter    = draft;
+        in.config_dir = tmp_dir;
+        auto p = plan_autopilot(in, &fs);
+        REQUIRE(p.supported);
+        CHECK(p.n_batch == 6144);
+        CHECK(p.src_batch == SettingSource::TunedProfile);
+        CHECK(p.draft_n_max == 11);
+        CHECK(p.src_draft_n_max == SettingSource::TunedProfile);
+        CHECK(p.tree_alpha == doctest::Approx(0.85));
+        CHECK(p.ranks[0].shard_weight == doctest::Approx(0.55));
+    }
+
+    // 2. Env beats TunedProfile; CLI beats Env!
+    {
+        MockEnv env;
+        env.vars["VALINOR_BATCH_SIZE"]  = "8192";
+        env.vars["VALINOR_DRAFT_N_MAX"] = "9";
+        env.vars["VALINOR_CTX_SIZE"]    = "65536";
+        env.vars["VALINOR_CACHE_DISK"]  = "4096";
+
+        const std::vector<std::string> cli_args = {
+            "--batch-size", "16384",
+            "--no-cache-disk",
+            "-ctk", "q6",
+            "-ctv=q4",
+            "--valinor-auto-dry-run",
+            "--loop-count", "3",
+        };
+        const UserOverrides ov = parse_user_overrides(cli_args, env);
+        CHECK(ov.dry_run);
+
+        AutopilotInput in;
+        in.hw         = hw;
+        in.model      = model;
+        in.drafter    = draft;
+        in.config_dir = tmp_dir;
+        in.overrides  = ov;
+        auto p = plan_autopilot(in, &fs);
+        REQUIRE(p.supported);
+
+        // CLI > Env > TunedProfile
+        CHECK(p.n_batch == 16384);
+        CHECK(p.src_batch == SettingSource::Cli);
+        CHECK(p.draft_n_max == 9);
+        CHECK(p.src_draft_n_max == SettingSource::Env);
+        CHECK(p.n_ctx == 65536);
+        CHECK(p.src_ctx == SettingSource::Env);
+        CHECK(p.cache_disk_mib == 0);
+        CHECK(p.src_cache_disk == SettingSource::Cli);
+        CHECK(p.kv_k_dtype == KvDtype::Q6);
+        CHECK(p.src_kv_k == SettingSource::Cli);
+        CHECK(p.kv_v_dtype == KvDtype::Q4);
+        CHECK(p.src_kv_v == SettingSource::Cli);
+        CHECK(p.loop_count == 3);
+
+        // Dry-run text and JSON formatting
+        const std::string text = format_autopilot_plan_text(p);
+        CHECK(text.find("Valinor Native Autopilot Plan") != std::string::npos);
+        CHECK(text.find("16384 (cli)") != std::string::npos);
+
+        const std::string json_str = format_autopilot_plan_json(p);
+        auto j = nlohmann::json::parse(json_str);
+        CHECK(j["engine"] == "valinor-native");
+        CHECK(j["world_size"] == 2);
+        CHECK(j["n_batch"] == 16384);
+        CHECK(j["ranks"].size() == 2);
+    }
+
+    // 3. --valinor-auto off and VALINOR_AUTO=0 bypass Autopilot cleanly
+    {
+        MockEnv env;
+        env.vars["VALINOR_AUTO"] = "0";
+        const auto ov = parse_user_overrides({}, env);
+        AutopilotInput in;
+        in.hw        = hw;
+        in.model     = model;
+        in.overrides = ov;
+        auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.autopilot_disabled);
+        CHECK_FALSE(p.active);
+        CHECK(p.world_size == 1);
+        CHECK(p.n_ctx == 8192);
+        CHECK(p.src_ctx == SettingSource::Default);
+    }
+    {
+        // CLI --valinor-auto on overrides env VALINOR_AUTO=0, while -sm layer forces single-GPU TP off
+        MockEnv env;
+        env.vars["VALINOR_AUTO"] = "0";
+        const auto ov = parse_user_overrides({"--valinor-auto=on", "-sm", "layer"}, env);
+        AutopilotInput in;
+        in.hw        = hw;
+        in.model     = model;
+        in.overrides = ov;
+        auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.active);
+        CHECK(p.world_size == 1);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST_CASE("Autopilot exhaustive CLI/Env parser, enum helpers, rescue nudge, drafter kinds, and edge branches") {
+    // 1. Enum string/parse helpers
+    CHECK(setting_source_name(SettingSource::Default) == "default");
+    CHECK(setting_source_name(SettingSource::Autopilot) == "autopilot");
+    CHECK(setting_source_name(SettingSource::TunedProfile) == "tuned-profile");
+    CHECK(setting_source_name(SettingSource::Env) == "env");
+    CHECK(setting_source_name(SettingSource::Cli) == "cli");
+    CHECK(setting_source_name(static_cast<SettingSource>(99)) == "default");
+
+    CHECK(kv_dtype_name(KvDtype::F16) == "f16");
+    CHECK(kv_dtype_name(KvDtype::Fp8) == "fp8");
+    CHECK(kv_dtype_name(KvDtype::Q8) == "q8");
+    CHECK(kv_dtype_name(KvDtype::Q6) == "q6");
+    CHECK(kv_dtype_name(KvDtype::Q5) == "q5");
+    CHECK(kv_dtype_name(KvDtype::Q4) == "q4");
+    CHECK(kv_dtype_name(static_cast<KvDtype>(99)) == "q8");
+
+    CHECK(parse_kv_dtype("f16").value() == KvDtype::F16);
+    CHECK(parse_kv_dtype("fp8").value() == KvDtype::Fp8);
+    CHECK(parse_kv_dtype("q8_0").value() == KvDtype::Q8);
+    CHECK(parse_kv_dtype("q6").value() == KvDtype::Q6);
+    CHECK(parse_kv_dtype("q5_0").value() == KvDtype::Q5);
+    CHECK(parse_kv_dtype("q4_0").value() == KvDtype::Q4);
+    CHECK_FALSE(parse_kv_dtype("invalid_kv").has_value());
+
+    CHECK(host_arena_mode_name(HostArenaMode::AllVram) == "ALL_VRAM");
+    CHECK(host_arena_mode_name(HostArenaMode::DenseHostStream) == "DENSE_HOST_STREAM");
+    CHECK(host_arena_mode_name(HostArenaMode::LinuxPinAll) == "LINUX_PIN_ALL");
+    CHECK(host_arena_mode_name(HostArenaMode::LinuxPartialLru) == "LINUX_PARTIAL_LRU");
+    CHECK(host_arena_mode_name(HostArenaMode::WinPageCache) == "WIN_PAGE_CACHE");
+    CHECK(host_arena_mode_name(HostArenaMode::WinDirectIoArena) == "WIN_DIRECT_IO_ARENA");
+    CHECK(host_arena_mode_name(static_cast<HostArenaMode>(99)) == "ALL_VRAM");
+
+    CHECK(allreduce_transport_name(AllReduceTransport::None) == "none");
+    CHECK(allreduce_transport_name(AllReduceTransport::Bar1P2p) == "bar1_p2p");
+    CHECK(allreduce_transport_name(AllReduceTransport::CoherentHost) == "coherent_host");
+    CHECK(allreduce_transport_name(static_cast<AllReduceTransport>(99)) == "none");
+
+    // 2. Exhaustive Env parsing (all VALINOR_* variables)
+    {
+        MockEnv env;
+        env.vars["VALINOR_TP"]                    = "1";
+        env.vars["VALINOR_TP_SIZE"]               = "2";
+        env.vars["VALINOR_TP_SAME_GPU"]           = "1";
+        env.vars["VALINOR_CTX_SIZE"]              = "32768";
+        env.vars["VALINOR_BATCH_SIZE"]            = "4096";
+        env.vars["VALINOR_UBATCH_SIZE"]           = "2048";
+        env.vars["VALINOR_KV_K"]                  = "fp8";
+        env.vars["VALINOR_KV_V"]                  = "q5";
+        env.vars["VALINOR_PARALLEL"]              = "4";
+        env.vars["VALINOR_ARENA_MARGIN_MB"]       = "3072";
+        env.vars["VALINOR_CACHE_RAM"]             = "8192";
+        env.vars["VALINOR_CACHE_DISK"]            = "4096";
+        env.vars["VALINOR_PLE_RAM"]               = "1";
+        env.vars["VALINOR_KV_HOST_SPARSE"]        = "1";
+        env.vars["VALINOR_UBATCH_FIT_NKV"]        = "1";
+        env.vars["VALINOR_SPEC_SKIP_PREFILL_TAPS"] = "1";
+        env.vars["VALINOR_SPEC_PREFILL_EVICT"]    = "8192";
+        env.vars["VALINOR_MMPROJ_LAZY_GPU"]       = "1";
+        env.vars["VALINOR_DRAFT_N_MAX"]           = "6";
+        env.vars["VALINOR_MOE_TAIL_SKIP"]         = "5";
+        env.vars["VALINOR_LOOP_COUNT"]            = "2";
+
+        const auto ov = parse_user_overrides({}, env);
+        CHECK(ov.tp_enabled.value() == true);
+        CHECK(ov.tp_world_size.value() == 2);
+        CHECK(ov.tp_same_gpu.value() == true);
+        CHECK(ov.n_ctx.value() == 32768);
+        CHECK(ov.n_batch.value() == 4096);
+        CHECK(ov.n_ubatch.value() == 2048);
+        CHECK(ov.kv_k_dtype.value() == KvDtype::Fp8);
+        CHECK(ov.kv_v_dtype.value() == KvDtype::Q5);
+        CHECK(ov.parallel_slots.value() == 4);
+        CHECK(ov.arena_margin_mib.value() == 3072);
+        CHECK(ov.cache_ram_mib.value() == 8192);
+        CHECK(ov.cache_disk_mib.value() == 4096);
+        CHECK(ov.ple_in_ram.value() == true);
+        CHECK(ov.kv_host_sparse.value() == true);
+        CHECK(ov.ubatch_fit_nkv.value() == true);
+        CHECK(ov.spec_skip_prefill_taps.value() == true);
+        CHECK(ov.spec_prefill_evict_tokens.value() == 8192);
+        CHECK(ov.mmproj_lazy_gpu.value() == true);
+        CHECK(ov.draft_n_max.value() == 6);
+        CHECK(ov.moe_tail_skip.value() == 5);
+        CHECK(ov.loop_count.value() == 2);
+    }
+
+    // 3. Exhaustive CLI flags (positive + negative toggles + invalid tokens ignored safely)
+    {
+        MockEnv empty_env;
+        const std::vector<std::string> args = {
+            "--valinor-auto", "off",
+            "--no-valinor-auto",
+            "--valinor-auto", "maybe",
+            "--valinor-auto-dry-run-json",
+            "--tp-size", "2",
+            "--tp-same-gpu",
+            "--tp-same-gpu-ranks", "3",
+            "-c", "16384",
+            "-b", "4096",
+            "-ub", "1024",
+            "-np", "2",
+            "--arena-margin-mib", "2048",
+            "--cache-ram", "4096",
+            "--cache-disk", "8192",
+            "--ple-ram", "--no-ple-ram",
+            "--kv-host-sparse", "--no-kv-host-sparse",
+            "--ubatch-fit-nkv", "--no-ubatch-fit-nkv",
+            "--spec-skip-prefill-taps", "--no-spec-skip-prefill-taps",
+            "--spec-prefill-evict", "4096",
+            "--mmproj-lazy-gpu", "--no-mmproj-lazy-gpu",
+            "--mmproj-gpu-ttl", "120",
+            "--spec-draft-n-max", "5",
+            "--moe-tail-skip", "3",
+            "--loop-count", "abc", // Invalid int ignored
+            "-c", "",              // Empty int ignored
+        };
+        const auto ov = parse_user_overrides(args, empty_env);
+        CHECK(ov.auto_enabled.value() == false);
+        CHECK(ov.dry_run_json);
+        CHECK(ov.tp_same_gpu_ranks.value() == 3);
+        CHECK(ov.n_ctx.value() == 16384);
+        CHECK(ov.n_ubatch.value() == 1024);
+        CHECK(ov.parallel_slots.value() == 2);
+        CHECK(ov.arena_margin_mib.value() == 2048);
+        CHECK(ov.cache_ram_mib.value() == 4096);
+        CHECK(ov.cache_disk_mib.value() == 8192);
+        CHECK(ov.ple_in_ram.value() == false);
+        CHECK(ov.kv_host_sparse.value() == false);
+        CHECK(ov.ubatch_fit_nkv.value() == false);
+        CHECK(ov.spec_skip_prefill_taps.value() == false);
+        CHECK(ov.spec_prefill_evict_tokens.value() == 4096);
+        CHECK(ov.mmproj_lazy_gpu.value() == false);
+        CHECK(ov.mmproj_gpu_ttl_sec.value() == 120);
+        CHECK(ov.draft_n_max.value() == 5);
+        CHECK(ov.moe_tail_skip.value() == 3);
+    }
+
+    // 4. Generalized -1024 MiB PIN_ALL rescue nudge (experts barely miss by 512 MiB)
+    {
+        AutopilotInput in;
+        // 48 GiB avail -> base_margin = floor_512(49152 * 0.085) = 4096 -> room = 45056 MiB
+        // Place experts at 45568 MiB (512 MiB over room, <= room + 1024) -> rescued to LINUX_PIN_ALL!
+        in.hw    = make_hw(false, 64, 48, {make_gpu(0, 110000, 20480, 256)});
+        in.model = make_nemochonk_iq3();
+        in.model.moe_expert_bytes = 45568ULL * kMiB;
+        auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.host_arena_mode == HostArenaMode::LinuxPinAll);
+        CHECK(p.arena_margin_mib == 3072);
+        CHECK_FALSE(p.notes.empty());
+    }
+
+    // 5. Ultra-low free RAM (< 8 GiB) margin scaling & Windows < 11 GiB reserve
+    {
+        AutopilotInput in;
+        in.hw    = make_hw(true, 16, 6, {make_gpu(0, 120000, 10240, 256, 9500)});
+        in.model = make_qwen4_35b();
+        auto p   = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.vram_reserve_mib == 1280);
+        CHECK(p.arena_margin_mib <= 2048);
+    }
+
+    // 6. Drafter kinds: MTP (NemoChonk=2, Qwen4=4), DSpine2=7, DFlash2 on Qwen3.8=6, parallel>1 on Muse=7
+    {
+        const auto hw = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256)});
+        GgufModelSummary mtp;
+        mtp.draft_kind = DraftKind::Mtp;
+        mtp.total_tensor_bytes = 512ULL * kMiB;
+
+        AutopilotInput in_nc;
+        in_nc.hw = hw; in_nc.model = make_nemochonk_iq3(); in_nc.drafter = mtp;
+        CHECK(plan_autopilot(in_nc).draft_n_max == 2);
+
+        AutopilotInput in_q4;
+        in_q4.hw = hw; in_q4.model = make_qwen4_35b(); in_q4.drafter = mtp;
+        CHECK(plan_autopilot(in_q4).draft_n_max == 4);
+
+        GgufModelSummary ds2;
+        ds2.draft_kind = DraftKind::DSpine2;
+        ds2.total_tensor_bytes = 512ULL * kMiB;
+        in_q4.drafter = ds2;
+        CHECK(plan_autopilot(in_q4).draft_n_max == 7);
+
+        AutopilotInput in_q38;
+        in_q38.hw = hw; in_q38.model = make_qwen38_125b(); in_q38.drafter = make_dflash2_draft(600ULL * kMiB);
+        CHECK(plan_autopilot(in_q38).draft_n_max == 6);
+
+        AutopilotInput in_muse_par;
+        in_muse_par.hw = hw; in_muse_par.model = make_muse_q4k(); in_muse_par.drafter = make_dflash2_draft();
+        in_muse_par.overrides.parallel_slots = 4;
+        CHECK(plan_autopilot(in_muse_par).draft_n_max == 7);
+    }
+
+    // 7. Calibration explicitly disabling P2P on 2x Linux TP + explicit --tp-size on --valinor-auto off
+    {
+        AutopilotInput in;
+        in.hw    = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256), make_gpu(1, 110000, 20480, 256)});
+        in.model = make_muse_q4k();
+        HardwareCalibration cal;
+        cal.gpus = {
+            {0, GpuArch::Gfx11, 110000, 800.0, 0.0, false, true},
+            {1, GpuArch::Gfx11, 110000, 800.0, 0.0, false, true},
+        };
+        in.calibration = cal;
+        auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.allreduce_transport == AllReduceTransport::CoherentHost);
+
+        // --valinor-auto off with explicit --tp-size 2 and VALINOR_TP=1
+        in.overrides.auto_enabled  = false;
+        in.overrides.tp_world_size = 2;
+        auto p_off = plan_autopilot(in);
+        CHECK(p_off.autopilot_disabled);
+        CHECK(p_off.world_size == 2);
+        CHECK(format_autopilot_plan_text(p_off).find("DISABLED") != std::string::npos);
+
+        in.overrides.tp_world_size.reset();
+        in.overrides.tp_enabled = true;
+        auto p_off_tp = plan_autopilot(in);
+        CHECK(p_off_tp.world_size == 2);
+    }
+
+    // 8. Format text on REJECTED plan + load_tuned_profile error branches + mismatched profile ignored
+    {
+        AutopilotInput bad_in;
+        bad_in.hw = make_hw(false, 64, 58, {});
+        bad_in.model = make_muse_q4k();
+        auto bad_p = plan_autopilot(bad_in);
+        CHECK(format_autopilot_plan_text(bad_p).find("REJECTED") != std::string::npos);
+
+        const auto tmp = std::filesystem::temp_directory_path() / "valinor_tp_err_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp, ec);
+        RealFileSystem fs;
+        REQUIRE(fs.create_directories(tmp).ok());
+        CHECK_FALSE(load_tuned_profile(tmp / "missing.json", &fs).ok());
+        const std::string bad_json = "{bad";
+        REQUIRE(fs.write_all(tmp / "bad.json", std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(bad_json.data()), bad_json.size())).ok());
+        CHECK_FALSE(load_tuned_profile(tmp / "bad.json", &fs).ok());
+
+        // Mismatched model hash tuned profile is safely ignored
+        AutopilotInput in;
+        in.hw    = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256)});
+        in.model = make_muse_q4k();
+        TunedProfile stale;
+        stale.hardware_signature = compute_hardware_signature(in.hw);
+        stale.model_header_hash  = 0xDEADBEEF;
+        stale.n_batch            = 12345;
+        in.tuned_profile         = stale;
+        auto p = plan_autopilot(in);
+        CHECK(p.n_batch != 12345);
+        // Full + minimal TunedProfile save/load round-trip (covers every optional JSON branch)
+        TunedProfile full_tp;
+        full_tp.hardware_signature  = compute_hardware_signature(in.hw);
+        full_tp.model_header_hash   = in.model.header_hash;
+        full_tp.n_batch             = 4096;
+        full_tp.n_ubatch            = 2048;
+        full_tp.draft_n_max         = 8;
+        full_tp.tree_alpha          = 0.75;
+        full_tp.tree_min_p          = 0.03;
+        full_tp.moe_tail_skip       = 4;
+        full_tp.shard_weights       = {1.0};
+        full_tp.expert_pcts         = {100.0};
+        REQUIRE(save_tuned_profile(tmp / "full.json", full_tp, &fs).ok());
+        auto loaded_full = load_tuned_profile(tmp / "full.json", &fs);
+        REQUIRE(loaded_full.ok());
+        CHECK(loaded_full.value().n_ubatch.value() == 2048);
+        CHECK(loaded_full.value().moe_tail_skip.value() == 4);
+
+        TunedProfile empty_tp;
+        empty_tp.hardware_signature = compute_hardware_signature(in.hw);
+        REQUIRE(save_tuned_profile(tmp / "empty.json", empty_tp, &fs).ok());
+        auto loaded_empty = load_tuned_profile(tmp / "empty.json", &fs);
+        REQUIRE(loaded_empty.ok());
+        CHECK_FALSE(loaded_empty.value().n_batch.has_value());
+
+        // Exercise CLI long flags, trailing missing-value flag, invalid kv, and KvDtype Fp8/Q6/Q5 sizing
+        MockEnv empty_env;
+        const auto ov_long = parse_user_overrides({
+            "--split-mode", "layer",
+            "--ctx-size", "32768",
+            "--ubatch-size", "2048",
+            "--cache-type-k", "fp8",
+            "--cache-type-v", "q6",
+            "--parallel", "2",
+            "--loop-count", "0",   // below min_val=1 -> ignored
+            "--batch-size",        // trailing flag with no value -> ignored
+        }, empty_env);
+        CHECK(ov_long.layer_split_explicit);
+        CHECK(ov_long.n_ctx.value() == 32768);
+        CHECK(ov_long.n_ubatch.value() == 2048);
+        CHECK(ov_long.kv_k_dtype.value() == KvDtype::Fp8);
+        CHECK(ov_long.kv_v_dtype.value() == KvDtype::Q6);
+        CHECK_FALSE(ov_long.n_batch.has_value());
+
+        AutopilotInput in_kv;
+        in_kv.hw    = make_hw(false, 128, 120, {make_gpu(0, 120001, 20480, 256)});
+        in_kv.model = make_cascade3_moe();
+        in_kv.overrides.kv_k_dtype = KvDtype::Fp8;
+        in_kv.overrides.kv_v_dtype = KvDtype::Q5;
+        auto p_kv = plan_autopilot(in_kv);
+        REQUIRE(p_kv.supported);
+        CHECK(p_kv.kv_k_dtype == KvDtype::Fp8);
+        CHECK(p_kv.kv_v_dtype == KvDtype::Q5);
+        CHECK(format_autopilot_plan_text(p_kv).find("fp8") != std::string::npos);
+
+        // Exercise format_autopilot_plan_text flags (CROSS-GEN, SAME-GPU, UNIFIED, replicated kv, notes, warnings)
+        {
+            AutopilotInput in_cg;
+            in_cg.hw = make_hw(false, 128, 120, {make_gpu(0, 120001, 16384, 256), make_gpu(1, 110000, 20480, 256)});
+            in_cg.model = make_muse_q4k();
+            in_cg.model.has_loop_metadata  = true;
+            in_cg.model.loop_default_count = 2;
+            ScopedFault no_p2p(kFaultP2pUnavailable, Status::Error(ErrorCode::UnsupportedHardware, "no p2p"), true);
+            auto p_cg = plan_autopilot(in_cg);
+            CHECK(p_cg.loop_count == 2);
+            const std::string t_cg = format_autopilot_plan_text(p_cg);
+            CHECK(t_cg.find("CROSS-GEN") != std::string::npos);
+            CHECK(t_cg.find("Warning:") != std::string::npos);
+
+            // Unknown arch GPU skipped cleanly
+            AutopilotInput in_unk;
+            in_unk.hw    = make_hw(false, 64, 58, {make_gpu(0, 90000, 16384, 256)});
+            in_unk.model = make_muse_q4k();
+            CHECK_FALSE(plan_autopilot(in_unk).supported);
+
+            // Same-GPU + Unified text labels & head_count_kv == 0
+            AutopilotInput in_sg;
+            in_sg.hw = make_hw(false, 64, 58, {make_gpu(0, 110000, 24576, 256)});
+            in_sg.model = make_qwen4_35b();
+            in_sg.model.head_count_kv = 0;
+            in_sg.overrides.tp_same_gpu = true;
+            CHECK(format_autopilot_plan_text(plan_autopilot(in_sg)).find("SAME-GPU") != std::string::npos);
+
+            AutopilotInput in_uma;
+            in_uma.hw = make_hw(false, 96, 90, {make_gpu(0, 110501, 65536, 1024)});
+            in_uma.model = make_qwen4_35b();
+            CHECK(format_autopilot_plan_text(plan_autopilot(in_uma)).find("UNIFIED APU") != std::string::npos);
+
+            // Generic dense model with non-standard head/key dims & default fs_ptr on load_tuned_profile
+            CHECK(load_tuned_profile(tmp / "full.json").ok());
+            CHECK(save_tuned_profile(tmp / "default_fs.json", empty_tp).ok());
+
+            // --valinor-auto off with every explicit override supplied (verifies manual passthrough)
+            MockEnv manual_env;
+            manual_env.vars["VALINOR_AUTO"]                  = "0";
+            manual_env.vars["VALINOR_CTX_SIZE"]              = "16384";
+            manual_env.vars["VALINOR_BATCH_SIZE"]            = "1024";
+            manual_env.vars["VALINOR_UBATCH_SIZE"]           = "512";
+            manual_env.vars["VALINOR_PARALLEL"]              = "2";
+            manual_env.vars["VALINOR_KV_K"]                  = "q6";
+            manual_env.vars["VALINOR_KV_V"]                  = "q5";
+            manual_env.vars["VALINOR_CACHE_RAM"]             = "2048";
+            manual_env.vars["VALINOR_CACHE_DISK"]            = "4096";
+            manual_env.vars["VALINOR_ARENA_MARGIN_MB"]       = "3072";
+            manual_env.vars["VALINOR_KV_HOST_SPARSE"]        = "1";
+            manual_env.vars["VALINOR_UBATCH_FIT_NKV"]        = "1";
+            manual_env.vars["VALINOR_SPEC_SKIP_PREFILL_TAPS"] = "1";
+            manual_env.vars["VALINOR_SPEC_PREFILL_EVICT"]    = "8192";
+            manual_env.vars["VALINOR_MMPROJ_LAZY_GPU"]       = "1";
+            manual_env.vars["VALINOR_DRAFT_N_MAX"]           = "5";
+            manual_env.vars["VALINOR_MOE_TAIL_SKIP"]         = "3";
+            AutopilotInput in_man;
+            in_man.hw        = make_hw(false, 64, 58, {make_gpu(0, 110000, 20480, 256)});
+            in_man.model     = make_muse_q4k();
+            in_man.overrides = parse_user_overrides({}, manual_env);
+            auto p_man       = plan_autopilot(in_man);
+            REQUIRE(p_man.supported);
+            CHECK(p_man.autopilot_disabled);
+            CHECK(p_man.n_ctx == 16384);
+            CHECK(p_man.src_ctx == SettingSource::Env);
+            CHECK(p_man.n_ubatch == 512);
+            CHECK(p_man.kv_k_dtype == KvDtype::Q6);
+            CHECK(p_man.kv_v_dtype == KvDtype::Q5);
+            CHECK(p_man.cache_ram_mib == 2048);
+            CHECK(p_man.spec_prefill_evict_tokens == 8192);
+            CHECK(p_man.moe_tail_skip == 3);
+
+            // Compact VRAM tiers: Hy4.1 on 16G/12G/8G, Cascade-3 on 8G, non-Q4K dense Muse on 12G/16G/20G, context_length clamp
+            {
+                auto hy_small = make_hy4_220b();
+                hy_small.dense_bytes = 3072ULL * kMiB; // Fits 8G/12G/16G dense guard
+                AutopilotInput i16{make_hw(false, 128, 120, {make_gpu(0, 120001, 16384, 512)}), hy_small, {}, {}, {}, {}, {}};
+                CHECK(plan_autopilot(i16).n_ctx == 65536);
+                AutopilotInput i12{make_hw(false, 128, 120, {make_gpu(0, 110001, 12288, 512)}), hy_small, {}, {}, {}, {}, {}};
+                CHECK(plan_autopilot(i12).n_ctx == 32768);
+                AutopilotInput i8{make_hw(false, 128, 120, {make_gpu(0, 120000, 8192, 512)}), hy_small, {}, {}, {}, {}, {}};
+                CHECK(plan_autopilot(i8).n_ctx == 16384);
+
+                AutopilotInput c8{make_hw(false, 64, 58, {make_gpu(0, 120000, 8192, 512)}), make_cascade3_moe(), {}, {}, {}, {}, {}};
+                CHECK(plan_autopilot(c8).n_ctx == 65536);
+
+                auto muse_iq3 = make_muse_q4k();
+                muse_iq3.dominant_weight_quant = GgufQuantType::IQ3_S;
+                muse_iq3.q4k_dense_bytes       = 0;
+                muse_iq3.dense_bytes           = 9500ULL * kMiB;
+                muse_iq3.total_tensor_bytes    = muse_iq3.dense_bytes;
+                AutopilotInput m12{make_hw(false, 64, 58, {make_gpu(0, 110001, 12288, 512)}), muse_iq3, {}, {}, {}, {}, {}};
+                CHECK(plan_autopilot(m12).n_ctx == 32768);
+                AutopilotInput m8{make_hw(false, 64, 58, {make_gpu(0, 120000, 8192, 512)}), muse_iq3, {}, {}, {}, {}, {}};
+                m8.model.dense_bytes = 6000ULL * kMiB;
+                CHECK(plan_autopilot(m8).n_ctx == 16384);
+
+                // context_length clamp (< auto_ctx)
+                AutopilotInput clamp_in{make_hw(false, 64, 58, {make_gpu(0, 110000, 24576, 256)}), muse_iq3, {}, {}, {}, {}, {}};
+                clamp_in.model.context_length = 4096;
+                CHECK(plan_autopilot(clamp_in).n_ctx == 4096);
+
+                // Equal-VRAM GPU tie-break ordering by bandwidth and gfx version
+                AutopilotInput tie_in;
+                tie_in.hw = make_hw(false, 128, 120, {
+                    make_gpu(0, 110001, 16384, 512), // 7800 XT 624 GB/s
+                    make_gpu(1, 120001, 16384, 512), // 9070 XT 640 GB/s (wins tie-break -> Rank 0!)
+                });
+                tie_in.model = make_muse_q4k();
+                auto p_tie = plan_autopilot(tie_in);
+                REQUIRE(p_tie.supported);
+                CHECK(p_tie.ranks[0].arch == GpuArch::Gfx12);
+
+                // Equal-VRAM + equal-BW tie-break ordering by gfx_target_version
+                AutopilotInput tie_gfx;
+                tie_gfx.hw = make_hw(false, 128, 120, {
+                    make_gpu(0, 110000, 16384, 512),
+                    make_gpu(1, 120001, 16384, 512),
+                });
+                HardwareCalibration eq_cal;
+                eq_cal.gpus = {
+                    {0, GpuArch::Gfx11, 110000, 700.0, 0.0, false, true},
+                    {1, GpuArch::Gfx12, 120001, 700.0, 0.0, false, true},
+                };
+                tie_gfx.calibration = eq_cal;
+                tie_gfx.model       = make_muse_q4k();
+                CHECK(plan_autopilot(tie_gfx).ranks[0].gfx_target_version == 120001);
+
+                // Calibration missing ordinal fallback + non-matching TunedProfile sig/drafter/zero-sum weights
+                HardwareCalibration partial_cal;
+                partial_cal.gpus = {{99, GpuArch::Gfx11, 110000, 999.0, 24.0, true, true}};
+                AutopilotInput cal_miss = tie_in;
+                cal_miss.calibration = partial_cal;
+                CHECK(plan_autopilot(cal_miss).supported);
+
+                TunedProfile bad_sig;
+                bad_sig.hardware_signature = "wrong_sig";
+                bad_sig.n_batch            = 7777;
+                cal_miss.tuned_profile     = bad_sig;
+                CHECK(plan_autopilot(cal_miss).n_batch != 7777);
+
+                TunedProfile zero_w;
+                zero_w.hardware_signature = compute_hardware_signature(tie_in.hw);
+                zero_w.model_header_hash  = tie_in.model.header_hash;
+                zero_w.shard_weights      = {0.0, 0.0};
+                zero_w.expert_pcts        = {0.0, 0.0};
+                cal_miss.tuned_profile    = zero_w;
+                CHECK(sum_shard_weights(plan_autopilot(cal_miss)) == doctest::Approx(1.0));
+
+                // Bad-typed TunedProfile fields ignored safely
+                const std::string typed_json =
+                    R"({"hardware_signature":"sig","n_batch":"str","tree_alpha":"str","shard_weights":["x",1.0],"expert_pcts":["y",100.0]})";
+                REQUIRE(fs.write_all(tmp / "typed.json", std::span<const uint8_t>(
+                    reinterpret_cast<const uint8_t*>(typed_json.data()), typed_json.size())).ok());
+                auto lt = load_tuned_profile(tmp / "typed.json", &fs);
+                REQUIRE(lt.ok());
+                CHECK_FALSE(lt.value().n_batch.has_value());
+                CHECK(lt.value().shard_weights.size() == 1);
+
+                // Remaining model batch/ctx tiers: 2x 16G Qwen4 (batch 16384), 10G Qwen4 (ctx 32768),
+                // 20G NemoChonk PIN_ALL (batch 16384), 20G non-Q4K Muse (ctx 131072), ram_total == 0 fallback,
+                // --valinor-auto off with n_head_kv < world_size, and invalid CLI/env edge tokens
+                AutopilotInput q4_2x16{make_hw(false, 128, 120, {make_gpu(0, 120001, 16384, 512), make_gpu(1, 120001, 16384, 512)}),
+                                       make_qwen4_35b(), {}, {}, {}, {}, {}};
+                CHECK(plan_autopilot(q4_2x16).n_batch == 16384);
+
+                AutopilotInput q4_10g{make_hw(false, 64, 58, {make_gpu(0, 120000, 10240, 512)}), make_qwen4_35b(), {}, {}, {}, {}, {}};
+                CHECK(plan_autopilot(q4_10g).n_ctx == 32768);
+
+                AutopilotInput nc_20g{make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256)}), make_nemochonk_iq3(), {}, {}, {}, {}, {}};
+                CHECK(plan_autopilot(nc_20g).n_batch == 16384);
+
+                auto muse_bf16 = muse_iq3;
+                muse_bf16.dense_bytes = 17200ULL * kMiB; // Fits 20G Q8/Q4 @ 131k (not FP16)
+                AutopilotInput m20{make_hw(false, 0, 64, {make_gpu(0, 110000, 20480, 256)}), muse_bf16, {}, {}, {}, {}, {}};
+                CHECK(plan_autopilot(m20).n_ctx == 131072);
+
+                // --valinor-auto off with 2 GPUs and MQA (n_head_kv = 1 < 2 -> replicated)
+                AutopilotInput off_mqa = nc_20g;
+                off_mqa.hw = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256), make_gpu(1, 110000, 20480, 256)});
+                off_mqa.overrides.auto_enabled  = false;
+                off_mqa.overrides.tp_world_size = 2;
+                auto p_off_mqa = plan_autopilot(off_mqa);
+                CHECK(p_off_mqa.ranks[0].kv_head_replicated);
+
+                // Invalid CLI/env tokens ignored cleanly
+                MockEnv bad_env;
+                bad_env.vars["VALINOR_KV_K"] = "nope";
+                bad_env.vars["VALINOR_KV_V"] = "nope";
+                const auto bad_ov = parse_user_overrides({
+                    "--tp-size=0", "--tp-same-gpu-ranks=1", "--split-mode=row",
+                    "--cache-type-k=nope", "--cache-type-v=nope", "--valinor-auto=0",
+                }, bad_env);
+                CHECK_FALSE(bad_ov.tp_world_size.has_value());
+                CHECK_FALSE(bad_ov.kv_k_dtype.has_value());
+                CHECK(bad_ov.auto_enabled.value() == false);
+
+                // Verify is_moe() when expert_count == 0 but moe_expert_bytes > 0
+                GgufModelSummary moe_by_bytes;
+                moe_by_bytes.moe_expert_bytes = 1024;
+                CHECK(moe_by_bytes.is_moe());
+            }
+        }
+
+        // Exercise save_tuned_profile FaultInjector disk full
+        {
+            ScopedFault df(kFaultDiskFull, Status::Error(ErrorCode::IoError, "disk full"), true);
+            CHECK_FALSE(save_tuned_profile(tmp / "sub" / "fail.json", empty_tp, &fs).ok());
+        }
+
+        std::filesystem::remove_all(tmp, ec);
+    }
+}
+

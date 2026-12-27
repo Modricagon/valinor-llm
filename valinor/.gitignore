@@ -1,0 +1,7 @@
+# Valinor Native standalone ignore rules
+/build*
+/.valinor-deps-cache/
+*.profraw
+*.profdata
+*.valcache
+__pycache__/

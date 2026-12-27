@@ -269,6 +269,13 @@ if (LLAMA_BUILD_MTMD AND NOT (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS))
     add_subdirectory(tools/mtmd)
 endif()
 
+# Opt-in unified release hook for standalone Valinor Native subtree (ADR-0002).
+# OFF by default so legacy builds remain 100% unaffected.
+option(VALINOR_BUILD_NATIVE "Build standalone Valinor Native subtree" OFF)
+if (VALINOR_BUILD_NATIVE)
+    add_subdirectory(valinor)
+endif()
+
 llama_apply_app_manifests()
 
 #

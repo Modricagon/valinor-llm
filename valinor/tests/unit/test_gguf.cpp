@@ -1,0 +1,775 @@
+#include <doctest.h>
+
+#include "valinor/core/fault_injector.hpp"
+#include "valinor/core/gguf.hpp"
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <vector>
+
+using namespace valinor::core;
+
+namespace {
+
+class GgufBuilder {
+public:
+    explicit GgufBuilder(uint32_t version = 3) : version_(version) {}
+
+    void add_kv_raw(const std::string& key, GgufValueType type, const std::vector<uint8_t>& payload) {
+        kvs_.push_back({key, static_cast<uint32_t>(type), payload});
+    }
+
+    void add_kv_raw_type(const std::string& key, uint32_t raw_type, const std::vector<uint8_t>& payload) {
+        kvs_.push_back({key, raw_type, payload});
+    }
+
+    template <typename T>
+    void add_scalar(const std::string& key, GgufValueType type, T val) {
+        std::vector<uint8_t> p(sizeof(T));
+        std::memcpy(p.data(), &val, sizeof(T));
+        add_kv_raw(key, type, p);
+    }
+
+    void add_bool(const std::string& key, bool v) {
+        add_kv_raw(key, GgufValueType::Bool, {static_cast<uint8_t>(v ? 1 : 0)});
+    }
+
+    void add_string(const std::string& key, const std::string& s) {
+        std::vector<uint8_t> p;
+        append_le<uint64_t>(p, s.size());
+        p.insert(p.end(), s.begin(), s.end());
+        add_kv_raw(key, GgufValueType::String, p);
+    }
+
+    void add_u32_array(const std::string& key, const std::vector<uint32_t>& vals) {
+        std::vector<uint8_t> p;
+        append_le<uint32_t>(p, static_cast<uint32_t>(GgufValueType::Uint32));
+        append_le<uint64_t>(p, vals.size());
+        for (uint32_t v : vals) append_le<uint32_t>(p, v);
+        add_kv_raw(key, GgufValueType::Array, p);
+    }
+
+    void add_u8_array(const std::string& key, const std::vector<uint8_t>& vals) {
+        std::vector<uint8_t> p;
+        append_le<uint32_t>(p, static_cast<uint32_t>(GgufValueType::Uint8));
+        append_le<uint64_t>(p, vals.size());
+        p.insert(p.end(), vals.begin(), vals.end());
+        add_kv_raw(key, GgufValueType::Array, p);
+    }
+
+    void add_u64_array(const std::string& key, const std::vector<uint64_t>& vals) {
+        std::vector<uint8_t> p;
+        append_le<uint32_t>(p, static_cast<uint32_t>(GgufValueType::Uint64));
+        append_le<uint64_t>(p, vals.size());
+        for (uint64_t v : vals) append_le<uint64_t>(p, v);
+        add_kv_raw(key, GgufValueType::Array, p);
+    }
+
+    void add_str_array(const std::string& key, const std::vector<std::string>& vals) {
+        std::vector<uint8_t> p;
+        append_le<uint32_t>(p, static_cast<uint32_t>(GgufValueType::String));
+        append_le<uint64_t>(p, vals.size());
+        for (const auto& s : vals) {
+            append_le<uint64_t>(p, s.size());
+            p.insert(p.end(), s.begin(), s.end());
+        }
+        add_kv_raw(key, GgufValueType::Array, p);
+    }
+
+    void add_nested_array(const std::string& key, const std::vector<std::vector<uint16_t>>& nested) {
+        std::vector<uint8_t> p;
+        append_le<uint32_t>(p, static_cast<uint32_t>(GgufValueType::Array));
+        append_le<uint64_t>(p, nested.size());
+        for (const auto& inner : nested) {
+            append_le<uint32_t>(p, static_cast<uint32_t>(GgufValueType::Uint16));
+            append_le<uint64_t>(p, inner.size());
+            for (uint16_t v : inner) append_le<uint16_t>(p, v);
+        }
+        add_kv_raw(key, GgufValueType::Array, p);
+    }
+
+    void add_deeply_nested_array(const std::string& key, uint32_t depth) {
+        std::vector<uint8_t> p;
+        for (uint32_t d = 0; d < depth; ++d) {
+            append_le<uint32_t>(p, static_cast<uint32_t>(GgufValueType::Array));
+            append_le<uint64_t>(p, 1);
+        }
+        append_le<uint32_t>(p, static_cast<uint32_t>(GgufValueType::Uint8));
+        append_le<uint64_t>(p, 1);
+        p.push_back(7);
+        add_kv_raw(key, GgufValueType::Array, p);
+    }
+
+    void add_tensor(const std::string& name, std::vector<uint64_t> dims, GgufQuantType qtype) {
+        tensors_.push_back({name, std::move(dims), static_cast<uint32_t>(qtype), 0, true, false, 0});
+    }
+
+    void add_tensor_raw(const std::string& name, std::vector<uint64_t> dims, uint32_t raw_type,
+                        uint64_t forced_bytes, bool custom_offset = false, uint64_t offset_val = 0) {
+        tensors_.push_back({name, std::move(dims), raw_type, forced_bytes, false, custom_offset, offset_val});
+    }
+
+    std::vector<uint8_t> build(uint32_t alignment = 32) const {
+        std::vector<uint8_t> out;
+        out.insert(out.end(), {'G', 'G', 'U', 'F'});
+        append_le<uint32_t>(out, version_);
+        append_le<uint64_t>(out, tensors_.size());
+        append_le<uint64_t>(out, kvs_.size());
+
+        for (const auto& kv : kvs_) {
+            append_le<uint64_t>(out, kv.key.size());
+            out.insert(out.end(), kv.key.begin(), kv.key.end());
+            append_le<uint32_t>(out, kv.raw_type);
+            out.insert(out.end(), kv.payload.begin(), kv.payload.end());
+        }
+
+        uint64_t data_cursor = 0;
+        for (const auto& t : tensors_) {
+            uint64_t sz = t.forced_bytes;
+            if (t.compute_size) {
+                auto r = compute_tensor_byte_size(static_cast<GgufQuantType>(t.raw_type), t.dims);
+                REQUIRE(r.ok());
+                sz = r.value();
+            }
+            const uint64_t off = t.custom_offset ? t.offset_val : data_cursor;
+
+            append_le<uint64_t>(out, t.name.size());
+            out.insert(out.end(), t.name.begin(), t.name.end());
+            append_le<uint32_t>(out, static_cast<uint32_t>(t.dims.size()));
+            for (uint64_t d : t.dims) append_le<uint64_t>(out, d);
+            append_le<uint32_t>(out, t.raw_type);
+            append_le<uint64_t>(out, off);
+
+            const uint64_t mask = static_cast<uint64_t>(alignment) - 1;
+            data_cursor = (data_cursor + sz + mask) & ~mask;
+        }
+
+        const uint64_t mask = static_cast<uint64_t>(alignment) - 1;
+        const size_t aligned_hdr = static_cast<size_t>((out.size() + mask) & ~mask);
+        out.resize(aligned_hdr + static_cast<size_t>(data_cursor), 0xAB);
+        return out;
+    }
+
+private:
+    template <typename T>
+    static void append_le(std::vector<uint8_t>& out, T val) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&val);
+        out.insert(out.end(), p, p + sizeof(T));
+    }
+
+    struct KvItem {
+        std::string          key;
+        uint32_t             raw_type = 0;
+        std::vector<uint8_t> payload;
+    };
+    struct TensorItem {
+        std::string           name;
+        std::vector<uint64_t> dims;
+        uint32_t              raw_type      = 0;
+        uint64_t              forced_bytes  = 0;
+        bool                  compute_size  = true;
+        bool                  custom_offset = false;
+        uint64_t              offset_val    = 0;
+    };
+
+    uint32_t                version_ = 3;
+    std::vector<KvItem>     kvs_;
+    std::vector<TensorItem> tensors_;
+};
+
+struct TempDirGuard {
+    std::filesystem::path dir;
+    explicit TempDirGuard(std::string name) {
+        dir = std::filesystem::temp_directory_path() / name;
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+} // namespace
+
+TEST_CASE("GGUF v2 and v3 reading with all 13 value types, conversions, and nested arrays") {
+    TempDirGuard tmp("valinor_test_gguf_types");
+    RealFileSystem fs;
+
+    CHECK(draft_kind_name(DraftKind::None) == "none");
+    CHECK(draft_kind_name(DraftKind::DFlash2) == "dflash2");
+    CHECK(draft_kind_name(DraftKind::DSpine) == "dspine");
+    CHECK(draft_kind_name(DraftKind::DSpine2) == "dspine2");
+    CHECK(draft_kind_name(DraftKind::DFly2) == "dfly2");
+    CHECK(draft_kind_name(DraftKind::Mtp) == "mtp");
+    CHECK(draft_kind_name(DraftKind::Other) == "other");
+    CHECK(draft_kind_name(static_cast<DraftKind>(99)) == "none");
+
+    for (uint32_t ver : {2u, 3u}) {
+        GgufBuilder b(ver);
+        b.add_scalar<uint8_t>("k.u8", GgufValueType::Uint8, 250);
+        b.add_scalar<int8_t>("k.i8_neg", GgufValueType::Int8, -42);
+        b.add_scalar<int8_t>("k.i8_pos", GgufValueType::Int8, 12);
+        b.add_scalar<uint16_t>("k.u16", GgufValueType::Uint16, 60000);
+        b.add_scalar<int16_t>("k.i16_neg", GgufValueType::Int16, -12345);
+        b.add_scalar<int16_t>("k.i16_pos", GgufValueType::Int16, 123);
+        b.add_scalar<uint32_t>("k.u32", GgufValueType::Uint32, 3000000000u);
+        b.add_scalar<int32_t>("k.i32_neg", GgufValueType::Int32, -987654321);
+        b.add_scalar<int32_t>("k.i32_pos", GgufValueType::Int32, 777);
+        b.add_scalar<float>("k.f32", GgufValueType::Float32, 3.25f);
+        b.add_bool("k.bool_t", true);
+        b.add_bool("k.bool_f", false);
+        b.add_string("k.str", "valinor-native-gguf");
+        b.add_string("k.empty_str", "");
+        b.add_scalar<uint64_t>("k.u64", GgufValueType::Uint64, 9000000000000ULL);
+        b.add_scalar<uint64_t>("k.u64_big", GgufValueType::Uint64, std::numeric_limits<uint64_t>::max());
+        b.add_scalar<int64_t>("k.i64_neg", GgufValueType::Int64, -9000000000000LL);
+        b.add_scalar<int64_t>("k.i64_pos", GgufValueType::Int64, 555);
+        b.add_scalar<double>("k.f64", GgufValueType::Float64, 2.718281828);
+        b.add_u8_array("k.arr_u8", {1, 2, 3});
+        b.add_u32_array("k.arr_u32", {1, 2, 3, 4});
+        b.add_u64_array("k.arr_u64", {100, 200, 300});
+        b.add_str_array("k.arr_str", {"alpha", "beta", "gamma"});
+        b.add_nested_array("k.arr_nested", {{10, 20}, {30}});
+        b.add_scalar<uint32_t>("general.alignment", GgufValueType::Uint32, 64);
+        b.add_tensor("blk.0.attn_q.weight", {256, 4}, GgufQuantType::Q4_K);
+
+        const auto p = tmp.dir / ("v" + std::to_string(ver) + ".gguf");
+        const auto bytes = b.build(64);
+        REQUIRE(fs.write_all(p, bytes).ok());
+
+        auto res = read_gguf_file(p);
+        REQUIRE(res.ok());
+        const auto& g = res.value();
+        CHECK(g.version == ver);
+        CHECK(g.alignment == 64);
+        CHECK((g.data_offset % 64) == 0);
+        CHECK(g.find_kv("missing.key") == nullptr);
+        CHECK(g.find_tensor("missing.tensor") == nullptr);
+
+        // Full value conversion matrix (as_uint, as_int, as_double, as_bool, as_string, as_array)
+        CHECK(g.find_kv("k.u8")->as_uint().value() == 250);
+        CHECK(g.find_kv("k.u8")->as_int().value() == 250);
+        CHECK(g.find_kv("k.u8")->as_double().value() == doctest::Approx(250.0));
+        CHECK_FALSE(g.find_kv("k.u8")->as_bool().has_value());
+        CHECK_FALSE(g.find_kv("k.u8")->as_string().has_value());
+        CHECK(g.find_kv("k.u8")->as_array() == nullptr);
+
+        CHECK(g.find_kv("k.i8_neg")->as_int().value() == -42);
+        CHECK_FALSE(g.find_kv("k.i8_neg")->as_uint().has_value());
+        CHECK(g.find_kv("k.i8_pos")->as_uint().value() == 12);
+        CHECK(g.find_kv("k.u16")->as_uint().value() == 60000);
+        CHECK(g.find_kv("k.u16")->as_int().value() == 60000);
+        CHECK(g.find_kv("k.i16_neg")->as_int().value() == -12345);
+        CHECK_FALSE(g.find_kv("k.i16_neg")->as_uint().has_value());
+        CHECK(g.find_kv("k.i16_pos")->as_uint().value() == 123);
+        CHECK(g.find_kv("k.u32")->as_uint().value() == 3000000000u);
+        CHECK(g.find_kv("k.u32")->as_int().value() == 3000000000LL);
+        CHECK(g.find_kv("k.i32_neg")->as_int().value() == -987654321);
+        CHECK_FALSE(g.find_kv("k.i32_neg")->as_uint().has_value());
+        CHECK(g.find_kv("k.i32_pos")->as_uint().value() == 777);
+        CHECK(g.find_kv("k.f32")->as_double().value() == doctest::Approx(3.25));
+        CHECK_FALSE(g.find_kv("k.f32")->as_uint().has_value());
+        CHECK_FALSE(g.find_kv("k.f32")->as_int().has_value());
+        CHECK(g.find_kv("k.bool_t")->as_bool().value() == true);
+        CHECK(g.find_kv("k.bool_f")->as_bool().value() == false);
+        CHECK_FALSE(g.find_kv("k.bool_t")->as_double().has_value());
+        CHECK(g.find_kv("k.str")->as_string().value() == "valinor-native-gguf");
+        CHECK(g.find_kv("k.empty_str")->as_string().value().empty());
+        CHECK(g.find_kv("k.u64")->as_uint().value() == 9000000000000ULL);
+        CHECK(g.find_kv("k.u64")->as_int().value() == 9000000000000LL);
+        CHECK_FALSE(g.find_kv("k.u64_big")->as_int().has_value());
+        CHECK(g.find_kv("k.i64_neg")->as_int().value() == -9000000000000LL);
+        CHECK_FALSE(g.find_kv("k.i64_neg")->as_uint().has_value());
+        CHECK(g.find_kv("k.i64_pos")->as_uint().value() == 555);
+        CHECK(g.find_kv("k.f64")->as_double().value() == doctest::Approx(2.718281828));
+
+        const auto* nested = g.find_kv("k.arr_nested")->as_array();
+        REQUIRE(nested != nullptr);
+        CHECK(nested->element_count == 2);
+        CHECK(nested->elements[0].as_array()->elements[1].as_uint().value() == 20);
+        CHECK(nested->elements[1].as_array()->elements[0].as_uint().value() == 30);
+
+        const auto* t = g.find_tensor("blk.0.attn_q.weight");
+        REQUIRE(t != nullptr);
+        CHECK(t->quant_type == GgufQuantType::Q4_K);
+        CHECK(t->byte_size == 4ULL * 144ULL);
+
+        // Skip-large-arrays path across u8, u32, u64, string, and nested arrays
+        GgufReadOptions skip_opts;
+        skip_opts.skip_large_arrays     = true;
+        skip_opts.large_array_threshold = 1;
+        auto skipped_res = read_gguf_file(p, skip_opts);
+        REQUIRE(skipped_res.ok());
+        CHECK(skipped_res.value().find_kv("k.arr_u8")->as_array()->skipped == true);
+        CHECK(skipped_res.value().find_kv("k.arr_u32")->as_array()->skipped == true);
+        CHECK(skipped_res.value().find_kv("k.arr_u64")->as_array()->skipped == true);
+        CHECK(skipped_res.value().find_kv("k.arr_str")->as_array()->skipped == true);
+        CHECK(skipped_res.value().find_kv("k.arr_nested")->as_array()->skipped == true);
+        CHECK(skipped_res.value().find_tensor("blk.0.attn_q.weight") != nullptr);
+    }
+}
+
+TEST_CASE("All 29 active Tier-A quant types (incl. IQ4_KS == 48) and 8 dropped legacy quants") {
+    CHECK(kActiveTierAQuants.size() == 29);
+    CHECK(kDroppedLegacyQuants.size() == 8);
+    CHECK(static_cast<uint32_t>(GgufQuantType::IQ4_KS) == 48);
+    CHECK(parse_quant_type_name("iq4_ks") == GgufQuantType::IQ4_KS);
+    CHECK(parse_quant_type_name("Q4_K") == GgufQuantType::Q4_K);
+    CHECK(parse_quant_type_name("NONEXISTENT") == GgufQuantType::Unknown);
+    CHECK(get_quant_type_info_raw(999).type == GgufQuantType::Unknown);
+
+    TempDirGuard tmp("valinor_test_gguf_quants");
+    RealFileSystem fs;
+
+    GgufBuilder b(3);
+    b.add_string("general.architecture", "muse-glimmer");
+    b.add_scalar<uint32_t>("muse-glimmer.block_count", GgufValueType::Uint32, 2);
+    for (auto q : kActiveTierAQuants) {
+        CHECK(is_active_tier_a_quant(q));
+        CHECK_FALSE(is_dropped_legacy_quant(q));
+        const auto info = get_quant_type_info(q);
+        CHECK(info.block_size > 0);
+        CHECK(info.block_bytes > 0);
+        b.add_tensor("w." + std::string(info.name), {256, 2}, q);
+    }
+    // Also add non-weight metadata tensor types (F32, I8, I16, I32, I64, Q8_1, Q8_K)
+    b.add_tensor("norm.f32", {256}, GgufQuantType::F32);
+    b.add_tensor("idx.i8", {256}, GgufQuantType::I8);
+    b.add_tensor("idx.i16", {256}, GgufQuantType::I16);
+    b.add_tensor("idx.i32", {256}, GgufQuantType::I32);
+    b.add_tensor("idx.i64", {256}, GgufQuantType::I64);
+    b.add_tensor("act.q8_1", {256}, GgufQuantType::Q8_1);
+    b.add_tensor("act.q8_k", {256}, GgufQuantType::Q8_K);
+
+    const auto p = tmp.dir / "all_tier_a.gguf";
+    REQUIRE(fs.write_all(p, b.build()).ok());
+
+    auto sum_res = read_gguf_summary(p);
+    REQUIRE(sum_res.ok());
+    const auto& sum = sum_res.value();
+    CHECK_FALSE(sum.has_dropped_legacy_quants());
+    CHECK_FALSE(sum.has_unknown_quant);
+    CHECK(sum.quant_tensor_counts.at(GgufQuantType::IQ4_KS) == 1);
+    CHECK(sum.quant_byte_counts.at(GgufQuantType::IQ4_KS) == 2ULL * 136ULL);
+
+    // Verify all 8 dropped legacy quants are classified and flagged in GgufModelSummary
+    GgufBuilder dropped_b(3);
+    dropped_b.add_string("general.architecture", "llama");
+    for (auto dq : kDroppedLegacyQuants) {
+        CHECK(is_dropped_legacy_quant(dq));
+        CHECK_FALSE(is_active_tier_a_quant(dq));
+        const auto info = get_quant_type_info(dq);
+        dropped_b.add_tensor("legacy." + std::string(info.name), {256, 1}, dq);
+    }
+    const auto dp = tmp.dir / "dropped_legacy.gguf";
+    REQUIRE(fs.write_all(dp, dropped_b.build()).ok());
+
+    auto dsum = read_gguf_summary(dp);
+    REQUIRE(dsum.ok());
+    CHECK(dsum.value().has_dropped_legacy_quants());
+    CHECK(dsum.value().dropped_legacy_quants.size() == 8);
+}
+
+TEST_CASE("Multi-shard GGUF discovery, summary extraction, looping, drafter metadata, and shard errors") {
+    TempDirGuard tmp("valinor_test_gguf_shards");
+    RealFileSystem fs;
+
+    GgufBuilder s1(3);
+    s1.add_string("general.architecture", "hy_v4_flash");
+    s1.add_string("general.name", "Synthetic-Hy4");
+    s1.add_scalar<uint32_t>("split.no", GgufValueType::Uint32, 0);
+    s1.add_scalar<uint32_t>("split.count", GgufValueType::Uint32, 3);
+    s1.add_scalar<uint32_t>("hy_v4_flash.block_count", GgufValueType::Uint32, 4);
+    s1.add_scalar<uint32_t>("hy_v4_flash.embedding_length", GgufValueType::Uint32, 512);
+    s1.add_scalar<uint32_t>("hy_v4_flash.attention.head_count", GgufValueType::Uint32, 8);
+    // Omit head_count_kv to verify fallback to head_count!
+    s1.add_scalar<uint32_t>("hy_v4_flash.expert_count", GgufValueType::Uint32, 16);
+    s1.add_scalar<uint32_t>("hy_v4_flash.expert_used_count", GgufValueType::Uint32, 2);
+    s1.add_scalar<uint32_t>("hy_v4_flash.attention.sliding_window", GgufValueType::Uint32, 512);
+    s1.add_scalar<float>("hy_v4_flash.rope.freq_base", GgufValueType::Float32, 1000000.0f);
+    s1.add_scalar<float>("hy_v4_flash.final_logit_softcapping", GgufValueType::Float32, 30.0f);
+    s1.add_scalar<uint32_t>("loop.start", GgufValueType::Uint32, 1);
+    s1.add_scalar<uint32_t>("loop.end", GgufValueType::Uint32, 3);
+    s1.add_scalar<uint32_t>("loop.count", GgufValueType::Uint32, 0); // Clamped to 1
+    s1.add_string("loop.kv_mode", "per_iter");
+    s1.add_tensor("token_embd.weight", {256, 1024}, GgufQuantType::Q8_0);
+    s1.add_tensor("blk.0.attn_q.weight", {256, 256}, GgufQuantType::Q4_K);
+
+    GgufBuilder s2(3);
+    s2.add_scalar<uint32_t>("split.no", GgufValueType::Uint32, 1);
+    s2.add_scalar<uint32_t>("split.count", GgufValueType::Uint32, 3);
+    s2.add_string("shard2.only_key", "found_on_s2");
+    s2.add_tensor("blk.0.ffn_exps_packed.weight", {256, 64, 4}, GgufQuantType::IQ4_KS);
+
+    GgufBuilder s3(3);
+    s3.add_scalar<uint32_t>("split.no", GgufValueType::Uint32, 2);
+    s3.add_scalar<uint32_t>("split.count", GgufValueType::Uint32, 3);
+    s3.add_tensor("per_layer_token_embd.weight", {256, 64}, GgufQuantType::Q4_0);
+    s3.add_tensor_raw("mystery.weight", {256}, 999u, 0); // Unknown quant type
+
+    const auto p1 = tmp.dir / "model-00001-of-00003.gguf";
+    const auto p2 = tmp.dir / "model-00002-of-00003.gguf";
+    const auto p3 = tmp.dir / "model-00003-of-00003.gguf";
+    REQUIRE(fs.write_all(p1, s1.build()).ok());
+    REQUIRE(fs.write_all(p2, s2.build()).ok());
+    REQUIRE(fs.write_all(p3, s3.build()).ok());
+
+    auto sh_res = read_gguf_sharded(p2);
+    REQUIRE(sh_res.ok());
+    CHECK(sh_res.value().shards.size() == 3);
+    CHECK(sh_res.value().tensors.size() == 5);
+    CHECK(sh_res.value().find_kv("shard2.only_key")->as_string().value() == "found_on_s2");
+    CHECK(sh_res.value().find_kv("absent.key") == nullptr);
+    CHECK(sh_res.value().find_tensor("absent.tensor") == nullptr);
+    CHECK(sh_res.value().find_tensor("blk.0.ffn_exps_packed.weight")->shard_index == 1);
+    CHECK(sh_res.value().find_tensor("per_layer_token_embd.weight")->shard_index == 2);
+
+    const auto sum = summarize_gguf_model(sh_res.value());
+    CHECK(sum.architecture == "hy_v4_flash");
+    CHECK(sum.head_count_kv == 8); // Fell back to head_count
+    CHECK(sum.shard_count == 3);
+    CHECK(sum.vocab_size == 1024);
+    CHECK(sum.is_moe());
+    CHECK(sum.has_unknown_quant);
+    CHECK(sum.dense_bytes > 0);
+    CHECK(sum.moe_expert_bytes > 0);
+    CHECK(sum.ple_bytes > 0);
+    CHECK(sum.q4k_dense_bytes > 0);
+    CHECK(sum.has_loop_metadata);
+    CHECK(sum.loop_default_count == 1);
+
+    // Shard error paths:
+    // 1. Missing shard
+    REQUIRE(fs.remove_file(p3));
+    CHECK(read_gguf_sharded(p1).error_code() == ErrorCode::NotFound);
+
+    // 2. split.no mismatch on shard 3
+    GgufBuilder s3_bad_no(3);
+    s3_bad_no.add_scalar<uint32_t>("split.no", GgufValueType::Uint32, 99);
+    s3_bad_no.add_scalar<uint32_t>("split.count", GgufValueType::Uint32, 3);
+    REQUIRE(fs.write_all(p3, s3_bad_no.build()).ok());
+    CHECK(read_gguf_sharded(p1).error_code() == ErrorCode::CorruptFormat);
+
+    // 3. Duplicate tensor across shards
+    GgufBuilder s3_dup(3);
+    s3_dup.add_scalar<uint32_t>("split.no", GgufValueType::Uint32, 2);
+    s3_dup.add_scalar<uint32_t>("split.count", GgufValueType::Uint32, 3);
+    s3_dup.add_tensor("blk.0.attn_q.weight", {256, 256}, GgufQuantType::Q4_K);
+    REQUIRE(fs.write_all(p3, s3_dup.build()).ok());
+    CHECK(read_gguf_sharded(p1).error_code() == ErrorCode::CorruptFormat);
+
+    // 4. Shards discovered by filename pattern even without split.count KV
+    GgufBuilder f1(3), f2(3);
+    f1.add_string("general.architecture", "llama");
+    f1.add_tensor("a", {256}, GgufQuantType::F32);
+    f2.add_tensor("b", {256}, GgufQuantType::F32);
+    const auto fp1 = tmp.dir / "nosplitkv-00001-of-00002.gguf";
+    const auto fp2 = tmp.dir / "nosplitkv-00002-of-00002.gguf";
+    REQUIRE(fs.write_all(fp1, f1.build()).ok());
+    REQUIRE(fs.write_all(fp2, f2.build()).ok());
+    auto inferred = read_gguf_sharded(fp1);
+    REQUIRE(inferred.ok());
+    CHECK(inferred.value().shards.size() == 2);
+
+    // 5. Invalid split.count == 0, mismatched filename total, and non-sharded filename with split.count > 1
+    {
+        GgufBuilder bad(3);
+        bad.add_scalar<uint32_t>("split.count", GgufValueType::Uint32, 0);
+        const auto bp = tmp.dir / "bad_sc0.gguf";
+        REQUIRE(fs.write_all(bp, bad.build()).ok());
+        CHECK(read_gguf_sharded(bp).error_code() == ErrorCode::CorruptFormat);
+    }
+    {
+        GgufBuilder bad(3);
+        bad.add_scalar<uint32_t>("split.count", GgufValueType::Uint32, 4);
+        const auto bp = tmp.dir / "mismatch-00001-of-00002.gguf";
+        REQUIRE(fs.write_all(bp, bad.build()).ok());
+        CHECK(read_gguf_sharded(bp).error_code() == ErrorCode::CorruptFormat);
+    }
+    {
+        GgufBuilder bad(3);
+        bad.add_scalar<uint32_t>("split.count", GgufValueType::Uint32, 2);
+        const auto bp = tmp.dir / "plain_name.gguf";
+        REQUIRE(fs.write_all(bp, bad.build()).ok());
+        CHECK(read_gguf_sharded(bp).error_code() == ErrorCode::CorruptFormat);
+    }
+    CHECK(read_gguf_summary(tmp.dir / "nonexistent.gguf").error_code() == ErrorCode::NotFound);
+
+    // Drafter detection: DFlash2, DSpine, DFly2, DSpine2, MTP
+    auto test_draft = [&](const std::string& fname, const GgufBuilder& db, DraftKind expected) {
+        const auto dp = tmp.dir / fname;
+        REQUIRE(fs.write_all(dp, db.build()).ok());
+        auto r = read_gguf_summary(dp);
+        REQUIRE(r.ok());
+        CHECK(r.value().draft_kind == expected);
+    };
+    {
+        GgufBuilder db(3);
+        db.add_string("general.architecture", "dflash");
+        db.add_u32_array("dflash.target_layers", {4, 12, 24});
+        test_draft("dflash2.gguf", db, DraftKind::DFlash2);
+    }
+    {
+        GgufBuilder db(3);
+        db.add_string("general.architecture", "dflash");
+        db.add_bool("dflash.attention.causal", true);
+        test_draft("dspine.gguf", db, DraftKind::DSpine);
+    }
+    {
+        GgufBuilder db(3);
+        db.add_string("general.architecture", "dflash");
+        db.add_string("dflash.kind", "dfly2");
+        db.add_bool("dfly.confidence_head", true);
+        test_draft("dfly2.gguf", db, DraftKind::DFly2);
+    }
+    {
+        GgufBuilder db(3);
+        db.add_string("general.architecture", "dspine2");
+        test_draft("dspine2.gguf", db, DraftKind::DSpine2);
+    }
+    {
+        GgufBuilder db(3);
+        db.add_string("general.architecture", "qwen4exp");
+        db.add_scalar<uint32_t>("qwen4exp.nextn_predict_layers", GgufValueType::Uint32, 1);
+        test_draft("mtp.gguf", db, DraftKind::Mtp);
+    }
+}
+
+TEST_CASE("GGUF corrupt, truncated, bad-magic, deep-nesting, and overflow rejection") {
+    TempDirGuard tmp("valinor_test_gguf_corrupt");
+    RealFileSystem fs;
+
+    auto write_and_fail = [&](const std::string& name, const std::vector<uint8_t>& bytes,
+                              ErrorCode expected, GgufReadOptions opts = {}) {
+        const auto p = tmp.dir / name;
+        REQUIRE(fs.write_all(p, bytes).ok());
+        auto r = read_gguf_file(p, opts);
+        CHECK_FALSE(r.ok());
+        CHECK(r.error_code() == expected);
+    };
+
+    // Too small / bad magic / unsupported version
+    write_and_fail("tiny.gguf", {'G', 'G', 'U', 'F'}, ErrorCode::CorruptFormat);
+    std::vector<uint8_t> bad_magic(32, 0);
+    bad_magic[0] = 'X';
+    write_and_fail("bad_magic.gguf", bad_magic, ErrorCode::CorruptFormat);
+
+    std::vector<uint8_t> ver1(32, 0);
+    std::memcpy(ver1.data(), "GGUF", 4);
+    uint32_t v = 1;
+    std::memcpy(ver1.data() + 4, &v, 4);
+    write_and_fail("ver1.gguf", ver1, ErrorCode::UnsupportedFormat);
+
+    // Absurd tensor count & KV count
+    std::vector<uint8_t> huge_nt(32, 0);
+    std::memcpy(huge_nt.data(), "GGUF", 4);
+    v = 3;
+    std::memcpy(huge_nt.data() + 4, &v, 4);
+    uint64_t big = 99'000'000ULL;
+    std::memcpy(huge_nt.data() + 8, &big, 8);
+    write_and_fail("huge_nt.gguf", huge_nt, ErrorCode::CorruptFormat);
+
+    std::vector<uint8_t> huge_kv(32, 0);
+    std::memcpy(huge_kv.data(), "GGUF", 4);
+    std::memcpy(huge_kv.data() + 4, &v, 4);
+    std::memcpy(huge_kv.data() + 16, &big, 8);
+    write_and_fail("huge_kv.gguf", huge_kv, ErrorCode::CorruptFormat);
+
+    // Invalid KV value type id (99)
+    {
+        GgufBuilder b(3);
+        b.add_kv_raw_type("bad.type", 99u, {0});
+        write_and_fail("bad_vtype.gguf", b.build(), ErrorCode::CorruptFormat);
+    }
+
+    // Corrupt string length exceeding file
+    {
+        GgufBuilder b(3);
+        std::vector<uint8_t> p(8);
+        uint64_t slen = 1000000ULL;
+        std::memcpy(p.data(), &slen, 8);
+        b.add_kv_raw("bad.str", GgufValueType::String, p);
+        write_and_fail("bad_str.gguf", b.build(), ErrorCode::CorruptFormat);
+    }
+
+    // Array count exceeding remaining bytes
+    {
+        GgufBuilder b(3);
+        std::vector<uint8_t> p(12);
+        uint32_t et = static_cast<uint32_t>(GgufValueType::Uint32);
+        uint64_t cnt = 1'000'000ULL;
+        std::memcpy(p.data(), &et, 4);
+        std::memcpy(p.data() + 4, &cnt, 8);
+        b.add_kv_raw("bad.arr", GgufValueType::Array, p);
+        write_and_fail("bad_arr.gguf", b.build(), ErrorCode::CorruptFormat);
+    }
+
+    // Deeply nested array (> kMaxArrayNestingDepth)
+    {
+        GgufBuilder b(3);
+        b.add_deeply_nested_array("deep.arr", 10);
+        write_and_fail("deep_arr.gguf", b.build(), ErrorCode::CorruptFormat);
+        GgufReadOptions skip_opts;
+        skip_opts.skip_large_arrays     = true;
+        skip_opts.large_array_threshold = 0;
+        write_and_fail("deep_arr_skip.gguf", b.build(), ErrorCode::CorruptFormat, skip_opts);
+    }
+
+    // Corrupt alignment (non-power-of-two = 48)
+    {
+        GgufBuilder b(3);
+        b.add_scalar<uint32_t>("general.alignment", GgufValueType::Uint32, 48);
+        write_and_fail("bad_align.gguf", b.build(), ErrorCode::CorruptFormat);
+    }
+
+    // Invalid bool byte = 2
+    {
+        GgufBuilder b(3);
+        b.add_kv_raw("bad.bool", GgufValueType::Bool, {2});
+        write_and_fail("bad_bool.gguf", b.build(), ErrorCode::CorruptFormat);
+    }
+
+    // Invalid tensor n_dims == 0 and n_dims == 5
+    {
+        GgufBuilder b(3);
+        b.add_tensor_raw("bad.dims0", {}, static_cast<uint32_t>(GgufQuantType::F32), 0);
+        write_and_fail("bad_ndims0.gguf", b.build(), ErrorCode::CorruptFormat);
+    }
+    {
+        GgufBuilder b(3);
+        b.add_tensor_raw("bad.dims5", {1, 1, 1, 1, 1}, static_cast<uint32_t>(GgufQuantType::F32), 0);
+        write_and_fail("bad_ndims5.gguf", b.build(), ErrorCode::CorruptFormat);
+    }
+
+    // Duplicate tensor inside single shard
+    {
+        GgufBuilder b(3);
+        b.add_tensor("dup.w", {256}, GgufQuantType::F32);
+        b.add_tensor("dup.w", {256}, GgufQuantType::F32);
+        write_and_fail("dup_local.gguf", b.build(), ErrorCode::CorruptFormat);
+    }
+
+    // Tensor offset overflow
+    {
+        GgufBuilder b(3);
+        b.add_tensor_raw("ov.w", {4}, static_cast<uint32_t>(GgufQuantType::F32), 16,
+                         /*custom_offset=*/true, std::numeric_limits<uint64_t>::max());
+        write_and_fail("off_ov.gguf", b.build(), ErrorCode::Overflow);
+    }
+
+    // Truncated header / data_offset past EOF / truncated tensor payload / byte-by-byte header truncation fuzz
+    {
+        GgufBuilder b(3);
+        b.add_string("general.architecture", "muse-glimmer");
+        b.add_scalar<uint32_t>("general.alignment", GgufValueType::Uint32, 4096);
+        b.add_str_array("k.strs", {"hello", "world", "valinor"});
+        b.add_u32_array("k.u32s", {1, 2, 3, 4});
+        b.add_nested_array("k.nest", {{1, 2}, {3, 4}});
+        b.add_tensor("w", {256, 4}, GgufQuantType::Q4_K);
+        const auto full = b.build(4096);
+
+        // Truncate at every single offset from 24 up to header+padding (< 4096) to verify zero crashes & clean errors!
+        for (size_t cut = 24; cut < 320; cut += 5) {
+            std::vector<uint8_t> part(full.begin(), full.begin() + static_cast<ptrdiff_t>(std::min(cut, full.size())));
+            write_and_fail("fuzz_" + std::to_string(cut) + ".gguf", part, ErrorCode::CorruptFormat);
+        }
+        // Truncate right after tensor table but before 4096-byte data_offset (tests data_offset > file_size)
+        {
+            std::vector<uint8_t> part(full.begin(), full.begin() + 3000);
+            write_and_fail("trunc_before_data_off.gguf", part, ErrorCode::CorruptFormat);
+        }
+        // Skip-mode truncation inside skipped string array
+        {
+            GgufReadOptions skip_opts;
+            skip_opts.skip_large_arrays     = true;
+            skip_opts.large_array_threshold = 1;
+            std::vector<uint8_t> part(full.begin(), full.begin() + 135);
+            write_and_fail("trunc_skip_arr.gguf", part, ErrorCode::CorruptFormat, skip_opts);
+        }
+        // Truncated tensor payload (cut inside the 576-byte Q4_K tensor after data_offset 4096)
+        {
+            auto bytes = full;
+            bytes.resize(4096 + 100);
+            write_and_fail("trunc_tensor.gguf", bytes, ErrorCode::CorruptFormat);
+
+            // With validate_tensor_bounds = false, header-only read succeeds cleanly!
+            GgufReadOptions no_bounds;
+            no_bounds.validate_tensor_bounds = false;
+            auto nb_res = read_gguf_file(tmp.dir / "trunc_tensor.gguf", no_bounds);
+            REQUIRE(nb_res.ok());
+            CHECK(nb_res.value().tensors.size() == 1);
+        }
+
+        // FaultInjector I/O read failure mid-parse
+        const auto p = tmp.dir / "io_fail.gguf";
+        REQUIRE(fs.write_all(p, full).ok());
+        ScopedFault f(kFaultIoReadFail, Status::Error(ErrorCode::IoError, "read fail"), false, 2, 1);
+        auto io_r = read_gguf_file(p);
+        CHECK_FALSE(io_r.ok());
+    }
+
+    // Non-divisible Q4_K tensor inside GGUF file fails cleanly
+    {
+        GgufBuilder b(3);
+        b.add_tensor_raw("bad.q4k", {100, 2}, static_cast<uint32_t>(GgufQuantType::Q4_K), 0);
+        write_and_fail("bad_q4k_dim.gguf", b.build(), ErrorCode::CorruptFormat);
+    }
+
+    // Shard filename parser edge cases + corrupt shard 2
+    {
+        GgufBuilder single(3);
+        single.add_string("general.architecture", "llama");
+        for (const std::string& weird : {"a-of-.gguf", "no-dash-of-00002.gguf", "m-abc-of-def.gguf",
+                                         "m-00000-of-00002.gguf", "m-00003-of-00002.gguf"}) {
+            const auto wp = tmp.dir / weird;
+            REQUIRE(fs.write_all(wp, single.build()).ok());
+            auto r = read_gguf_sharded(wp);
+            REQUIRE(r.ok());
+            CHECK(r.value().shards.size() == 1);
+        }
+        // Corrupt shard 2 inside valid 2-shard set
+        GgufBuilder s1(3);
+        s1.add_scalar<uint32_t>("split.no", GgufValueType::Uint32, 0);
+        s1.add_scalar<uint32_t>("split.count", GgufValueType::Uint32, 2);
+        const auto sp1 = tmp.dir / "corruptsh-00001-of-00002.gguf";
+        const auto sp2 = tmp.dir / "corruptsh-00002-of-00002.gguf";
+        REQUIRE(fs.write_all(sp1, s1.build()).ok());
+        REQUIRE(fs.write_all(sp2, std::vector<uint8_t>(32, 0xFF)).ok());
+        CHECK(read_gguf_sharded(sp1).error_code() == ErrorCode::CorruptFormat);
+    }
+
+    // compute_tensor_byte_size edge cases
+    CHECK(compute_tensor_byte_size(GgufQuantType::Unknown, std::array<uint64_t, 1>{32}).error_code() == ErrorCode::UnsupportedFormat);
+    CHECK(compute_tensor_byte_size(GgufQuantType::F32, std::span<const uint64_t>{}).error_code() == ErrorCode::CorruptFormat);
+    CHECK(compute_tensor_byte_size(GgufQuantType::F32, std::array<uint64_t, 1>{0}).value() == 0);
+    CHECK(compute_tensor_byte_size(GgufQuantType::Q4_K, std::array<uint64_t, 2>{100, 4}).error_code() == ErrorCode::CorruptFormat);
+    CHECK(compute_tensor_byte_size(GgufQuantType::F32, std::array<uint64_t, 1>{std::numeric_limits<uint64_t>::max()}).error_code() == ErrorCode::Overflow);
+    CHECK(compute_tensor_byte_size(GgufQuantType::F32, std::array<uint64_t, 3>{4, 1ULL << 40, 1ULL << 40}).error_code() == ErrorCode::Overflow);
+    CHECK(compute_tensor_byte_size(GgufQuantType::F32, std::array<uint64_t, 2>{1ULL << 40, 1ULL << 30}).error_code() == ErrorCode::Overflow);
+}
+
+TEST_CASE("Real Muse-Glimmer GGUF header read-only smoke test (skips gracefully if absent)") {
+    const std::filesystem::path muse_path =
+        R"(M:\pyroclast\Muse-Glimmer-1.5-30B-INT4\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf)";
+    RealFileSystem fs;
+    if (!fs.is_regular_file(muse_path)) {
+        MESSAGE("Skipping real Muse GGUF test (file not present on host): " << muse_path.string());
+        return;
+    }
+
+    auto sum_res = read_gguf_summary(muse_path);
+    REQUIRE(sum_res.ok());
+    const auto& sum = sum_res.value();
+    CHECK(sum.gguf_version == 3);
+    CHECK(sum.architecture == "muse-glimmer");
+    CHECK(sum.block_count == 52);
+    CHECK(sum.dominant_weight_quant == GgufQuantType::Q4_K);
+    CHECK(sum.dense_bytes > 10ULL * 1024 * 1024 * 1024);
+    CHECK_FALSE(sum.has_dropped_legacy_quants());
+    CHECK_FALSE(sum.is_moe());
+}
