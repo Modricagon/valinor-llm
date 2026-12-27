@@ -1,0 +1,147 @@
+#include "valinor/engine/kv/paged_kv_manager.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace valinor::engine::kv {
+
+core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
+    const PagedKvConfig& config,
+    uint32_t max_full_blocks_per_seq,
+    uint32_t max_write_slots,
+    runtime::VramArena& arena) {
+    if (auto st = config.validate(); !st.ok()) {
+        return st;
+    }
+    if (max_write_slots == 0u) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "KvPoolBuffers: max_write_slots must be > 0");
+    }
+
+    KvPoolBuffers out;
+    out.layers_.resize(config.n_layers);
+    out.max_full_blocks_per_seq_ = std::max<uint32_t>(1u, max_full_blocks_per_seq);
+    out.swa_ring_blocks_         = config.swa_ring_blocks();
+    out.max_write_slots_         = max_write_slots;
+
+    for (uint32_t l = 0u; l < config.n_layers; ++l) {
+        const bool          is_swa  = config.is_layer_swa(l);
+        const KvBackingMode backing = config.backing_for_layer(l);
+        const uint64_t      k_bytes = config.layer_k_pool_bytes(l);
+        const uint64_t      v_bytes = config.layer_v_pool_bytes(l);
+
+        auto& lp   = out.layers_[l];
+        lp.is_swa  = is_swa;
+        lp.backing = backing;
+        lp.k_bytes = k_bytes;
+        lp.v_bytes = v_bytes;
+
+        if (backing == KvBackingMode::HostMappedSparse) {
+            auto ks = arena.alloc_host_sparse_kv(k_bytes);
+            if (!ks.ok()) return ks.status();
+            auto vs = arena.alloc_host_sparse_kv(v_bytes);
+            if (!vs.ok()) return vs.status();
+            lp.k_pool_dev = ks.value().device_ptr;
+            lp.v_pool_dev = vs.value().device_ptr;
+        } else {
+            auto ks = arena.alloc_state_kv(k_bytes);
+            if (!ks.ok()) return ks.status();
+            auto vs = arena.alloc_state_kv(v_bytes);
+            if (!vs.ok()) return vs.status();
+            lp.k_pool_dev = ks.value().ptr;
+            lp.v_pool_dev = vs.value().ptr;
+        }
+    }
+
+    // Allocate fixed-address device block tables & write slots inside StateAndKv (static HIP Graph safe!)
+    const uint64_t full_bt_bytes = static_cast<uint64_t>(out.max_full_blocks_per_seq_) * sizeof(int32_t);
+    const uint64_t swa_bt_count  = std::max<uint32_t>(1u, out.swa_ring_blocks_);
+    const uint64_t swa_bt_bytes  = swa_bt_count * sizeof(int32_t);
+    const uint64_t wslots_bytes  = static_cast<uint64_t>(out.max_write_slots_) * sizeof(int32_t);
+
+    auto fbt = arena.alloc_state_kv(full_bt_bytes);
+    if (!fbt.ok()) return fbt.status();
+    auto sbt = arena.alloc_state_kv(swa_bt_bytes);
+    if (!sbt.ok()) return sbt.status();
+    auto ws  = arena.alloc_state_kv(wslots_bytes);
+    if (!ws.ok()) return ws.status();
+
+    out.full_bt_dev_     = fbt.value().as<int32_t>();
+    out.swa_bt_dev_      = sbt.value().as<int32_t>();
+    out.write_slots_dev_ = ws.value().as<int32_t>();
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    const size_t staging_bytes = static_cast<size_t>(full_bt_bytes + swa_bt_bytes + wslots_bytes);
+    auto pinned = runtime::HipPinnedBuffer::allocate(std::max<size_t>(staging_bytes, 64u));
+    if (!pinned.ok()) {
+        return pinned.status();
+    }
+    out.staging_pinned_ = std::move(pinned.value());
+#endif
+
+    return out;
+}
+
+core::Status KvPoolBuffers::upload_step_tables_async(
+    const runtime::HipStream& stream,
+    std::span<const int32_t> full_bt,
+    std::span<const int32_t> swa_bt,
+    std::span<const int32_t> write_slots) {
+    if (full_bt.size() > max_full_blocks_per_seq_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "upload_step_tables_async: full_bt exceeds capacity");
+    }
+    if (!swa_bt.empty() && swa_bt.size() > std::max<uint32_t>(1u, swa_ring_blocks_)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "upload_step_tables_async: swa_bt exceeds capacity");
+    }
+    if (write_slots.size() > max_write_slots_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "upload_step_tables_async: write_slots exceeds capacity");
+    }
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid() || !staging_pinned_.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "upload_step_tables_async: invalid stream or staging buffer");
+    }
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+
+    auto* base = staging_pinned_.host_as<int32_t>();
+    int32_t* h_full = base;
+    int32_t* h_swa  = h_full + max_full_blocks_per_seq_;
+    int32_t* h_ws   = h_swa + std::max<uint32_t>(1u, swa_ring_blocks_);
+
+    if (!full_bt.empty()) {
+        std::memcpy(h_full, full_bt.data(), full_bt.size() * sizeof(int32_t));
+        hipError_t err = hipMemcpyAsync(
+            full_bt_dev_, h_full, full_bt.size() * sizeof(int32_t),
+            hipMemcpyHostToDevice, stream.native_handle());
+        if (err != hipSuccess) {
+            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        }
+    }
+    if (!swa_bt.empty()) {
+        std::memcpy(h_swa, swa_bt.data(), swa_bt.size() * sizeof(int32_t));
+        hipError_t err = hipMemcpyAsync(
+            swa_bt_dev_, h_swa, swa_bt.size() * sizeof(int32_t),
+            hipMemcpyHostToDevice, stream.native_handle());
+        if (err != hipSuccess) {
+            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        }
+    }
+    if (!write_slots.empty()) {
+        std::memcpy(h_ws, write_slots.data(), write_slots.size() * sizeof(int32_t));
+        hipError_t err = hipMemcpyAsync(
+            write_slots_dev_, h_ws, write_slots.size() * sizeof(int32_t),
+            hipMemcpyHostToDevice, stream.native_handle());
+        if (err != hipSuccess) {
+            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        }
+    }
+    return core::Status::Ok();
+#else
+    (void)stream;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "KvPoolBuffers upload requires HIP");
+#endif
+}
+
+} // namespace valinor::engine::kv

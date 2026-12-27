@@ -1,0 +1,201 @@
+#pragma once
+
+#include "valinor/engine/blocks/attention_block.hpp"
+#include "valinor/engine/blocks/dense_ffn_block.hpp"
+#include "valinor/engine/blocks/lm_head_block.hpp"
+#include "valinor/engine/blocks/norm_block.hpp"
+#include "valinor/engine/kv/paged_kv_manager.hpp"
+#include "valinor/engine/kv/radix_prefix_tree.hpp"
+#include "valinor/engine/model_runner.hpp"
+#include "valinor/engine/runtime/graph_cache.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace valinor::engine::models {
+
+// ---------------------------------------------------------------------------
+// MuseGlimmerRunner — Static Clean-Room Runner for Muse-Glimmer-1.5 (ADR-0004, ADR-0008)
+//   - Streamed load-time repacking into per-rank VramArena::StaticWeights (zero peak VRAM bloat)
+//   - Arbitrary N-GPU TP sharding with calibrated asymmetric splits + KV-head replication
+//   - Paged Split-Scale KV (Full + SWA recycling) + Radix Prefix Tree reuse
+//   - Static StepParams HIP Graph capture for T=1 decode & T=16 verify + --no-graphs parity
+//   - Zero mid-loop hipMalloc/hipFree (HotLoopGuard enforced)
+//   - Day-1 LoopConfig, ILoRAHook, KvBackingMode, and drafter tap hooks
+// ---------------------------------------------------------------------------
+class MuseGlimmerRunner final : public IModelRunner {
+public:
+    MuseGlimmerRunner() = default;
+    ~MuseGlimmerRunner() override = default;
+
+    MuseGlimmerRunner(const MuseGlimmerRunner&) = delete;
+    MuseGlimmerRunner& operator=(const MuseGlimmerRunner&) = delete;
+
+    [[nodiscard]] core::Status load(const EngineLoadConfig& cfg) override;
+
+    [[nodiscard]] core::Result<StepOutput> prefill(const ForwardRequest& req) override;
+
+    [[nodiscard]] core::Result<StepOutput> decode_step(const ForwardRequest& req) override;
+
+    [[nodiscard]] core::Result<StepOutput> verify_tree(
+        uint32_t seq_id,
+        const DraftTree& tree,
+        const SamplingConfig& sampling,
+        bool capture_taps = false) override;
+
+    [[nodiscard]] core::Result<std::vector<float>> get_last_logits_f32() const override;
+
+    void reset_graphs() noexcept override;
+    void clear_kv() noexcept override;
+    void free_seq(uint32_t seq_id) noexcept override;
+    void set_graphs_enabled(bool enabled) noexcept override;
+
+    [[nodiscard]] const ModelSpec& spec() const noexcept override { return spec_; }
+    [[nodiscard]] RunnerTelemetry  telemetry() const noexcept override;
+
+    // Accessor for drafter integration (WP 1.7 DFlash2)
+    [[nodiscard]] const void* tap_buffer_dev(uint32_t rank, uint32_t tap_index) const noexcept;
+    [[nodiscard]] const kernels::WeightTensor& shared_lm_head(uint32_t rank) const noexcept;
+    [[nodiscard]] const kernels::WeightTensor& shared_token_embd(uint32_t rank) const noexcept;
+
+private:
+    struct LayerStep {
+        uint32_t layer_idx = 0;
+        uint32_t iter      = 0;
+        uint32_t kv_slot   = 0;
+    };
+
+    struct RankLayerState {
+        blocks::NormBlock      pre_attn_norm{};
+        blocks::AttentionBlock attn{};
+        blocks::NormBlock      post_attn_to_ffn{};
+        blocks::DenseFfnBlock  ffn{};
+        const float*           post_ffw_norm_w = nullptr;
+    };
+
+    struct RankState {
+        uint32_t                                rank            = 0;
+        int                                     device_id       = 0;
+        runtime::RankKvHeadAssignment           kv_assign{};
+        runtime::ShardRange                     ffn_shard{};
+        runtime::ShardRange                     vocab_shard{};
+        runtime::VramArena                      arena{};
+        kv::KvPoolBuffers                       kv_pools{};
+        runtime::StepParamsBuffer               step_params{};
+        runtime::GraphCache                     graph_cache{};
+
+        // Repacked model weights inside VramArena::StaticWeights
+        kernels::WeightTensor                   W_embd{};
+        const float*                            output_norm_w   = nullptr;
+        std::vector<RankLayerState>             layers;
+        blocks::LmHeadBlock                     lm_head{};
+
+        // Fixed-address ActivationScratch buffers (bound once into static HIP Graphs!)
+        float*                                  residual_f32    = nullptr; // [max_batch, H]
+        void*                                   h_norm_f16      = nullptr; // [max_batch, H]
+        void*                                   q_f16           = nullptr; // [max_batch, q_dim_local]
+        void*                                   k_f16           = nullptr; // [max_batch, kv_dim_local]
+        void*                                   v_f16           = nullptr; // [max_batch, kv_dim_local]
+        void*                                   gate_f16        = nullptr; // [max_batch, q_dim_local]
+        void*                                   attn_out_f16    = nullptr; // [max_batch, q_dim_local]
+        float*                                  sublayer_f32    = nullptr; // [max_batch, H] (W_o / W_down partial)
+        void*                                   ffn_hidden_f16  = nullptr; // [max_batch, ffn_local]
+        float*                                  logits_f32      = nullptr; // [max_lm_t, vocab_local]
+        void*                                   gemm_scratch    = nullptr;
+        size_t                                  gemm_scratch_b  = 0;
+        void*                                   fa2_scratch     = nullptr;
+        size_t                                  fa2_scratch_b   = 0;
+        void*                                   vtopk_scratch   = nullptr;
+        size_t                                  vtopk_scratch_b = 0;
+
+        // Drafter tap buffers [max_decode_t, H] FP16 per configured tap layer
+        std::vector<void*>                      tap_bufs_f16;
+
+        // Per-step dynamic metadata buffers (fixed static device ptrs + pinned staging)
+        int32_t*                                active_tokens_dev  = nullptr; // [max_batch]
+        int32_t*                                positions_dev      = nullptr; // [max_batch]
+        int32_t*                                tree_parent_dev    = nullptr; // [16]
+        uint32_t*                               tree_mask_dev      = nullptr; // [16]
+        float*                                  draft_probs_dev    = nullptr; // [16]
+        uint32_t*                               grammar_mask_dev   = nullptr; // [ceil(vocab/32)]
+        int32_t*                                history_tokens_dev = nullptr; // [max_ctx]
+        runtime::HipPinnedBuffer                meta_pinned{};
+
+        // Coherent mapped VTopK local rows [16] for zero-copy rank-0 merge
+        runtime::HipPinnedBuffer                vtopk_local_pinned{};
+        runtime::HipEvent                       vtopk_ready_event{};
+    };
+
+    struct SeqTokenHistory {
+        std::vector<int32_t> tokens;
+    };
+
+    [[nodiscard]] core::Status execute_forward_batch(
+        uint32_t seq_id,
+        std::span<const int32_t> tokens,
+        std::span<const int32_t> write_slots,
+        std::span<const int32_t> full_bt,
+        std::span<const int32_t> swa_bt,
+        uint32_t start_pos,
+        uint32_t n_kv_total,
+        const SamplingConfig& sampling,
+        bool use_static_graph,
+        bool run_lm_head,
+        bool is_tree_verify,
+        const DraftTree* tree_opt,
+        bool capture_taps,
+        std::span<const uint32_t> grammar_bitmask,
+        std::span<const int32_t> history_tokens,
+        StepOutput& out_step);
+
+    [[nodiscard]] core::Status record_single_gpu_forward(
+        RankState& rs,
+        uint32_t T,
+        uint32_t T_lm,
+        uint32_t pos_base,
+        uint32_t n_kv,
+        bool use_step_params,
+        bool run_lm_head,
+        bool is_tree_verify,
+        uint32_t n_tree_nodes,
+        bool capture_taps,
+        const SamplingConfig& sampling,
+        uint32_t history_len,
+        bool has_grammar_mask,
+        uint64_t step_seq);
+
+    [[nodiscard]] core::Status gather_full_logits_from_ranks(uint32_t T_lm);
+
+    bool                                        loaded_              = false;
+    EngineLoadConfig                            load_cfg_{};
+    ModelSpec                                   spec_{};
+    std::vector<LayerStep>                      schedule_;
+    std::unordered_map<uint32_t, uint32_t>      tap_layer_to_slot_;
+
+    runtime::TpWorld                            tp_world_{};
+    std::vector<RankState>                      ranks_;
+    kv::PagedKvManager                          kv_manager_{};
+    kv::RadixPrefixTree                         prefix_tree_{};
+    std::unordered_map<uint32_t, SeqTokenHistory> seq_tokens_;
+
+    // Rank-0 sampling & multi-rank VTopK merge handles
+    runtime::CoherentMailboxBuffer              mailbox_{};
+    runtime::HipPinnedBuffer                    vtopk_merged_pinned_{};
+    runtime::HipPinnedBuffer                    vtopk_ptr_table_pinned_{};
+    std::vector<float>                          last_logits_f32_;
+
+    uint64_t                                    prefill_tokens_total_ = 0;
+    uint64_t                                    decode_steps_total_   = 0;
+    uint64_t                                    prefix_reused_total_  = 0;
+    uint32_t                                    max_batch_tokens_     = 512u;
+    uint32_t                                    max_lm_tokens_        = 16u;
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    uint64_t                                    step_seq_             = 0;
+    uint32_t                                    max_full_blocks_seq_  = 256u;
+    uint32_t                                    grammar_mask_words_   = 0u;
+#endif
+};
+
+} // namespace valinor::engine::models

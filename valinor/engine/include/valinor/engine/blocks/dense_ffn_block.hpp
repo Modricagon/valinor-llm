@@ -1,0 +1,68 @@
+#pragma once
+
+#include "valinor/core/result.hpp"
+#include "valinor/engine/hooks.hpp"
+#include "valinor/engine/kernels/gemm.hpp"
+#include "valinor/engine/kernels/weight_tensor.hpp"
+#include "valinor/engine/runtime/hip_raii.hpp"
+#include "valinor/engine/runtime/tp_world.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace valinor::engine::blocks {
+
+// ---------------------------------------------------------------------------
+// DenseFfnBlock — Composable Fused SwiGLU + Row-Parallel W_down Block (ADR-0008)
+// ---------------------------------------------------------------------------
+struct DenseFfnWeights {
+    kernels::WeightTensor W_gate{}; // [ffn_local, H]
+    kernels::WeightTensor W_up{};   // [ffn_local, H]
+    kernels::WeightTensor W_down{}; // [H, ffn_local]
+};
+
+struct DenseFfnConfig {
+    uint32_t layer_idx      = 0;
+    uint32_t rank           = 0;
+    uint32_t hidden_size    = 0;
+    uint32_t ffn_local_size = 0;
+    uint32_t ffn_row_offset = 0;
+};
+
+class DenseFfnBlock {
+public:
+    DenseFfnBlock() noexcept = default;
+    DenseFfnBlock(const DenseFfnConfig& cfg, const DenseFfnWeights& weights) noexcept
+        : cfg_(cfg), weights_(weights) {}
+
+    [[nodiscard]] core::Status validate() const;
+
+    [[nodiscard]] size_t required_gemm_scratch_bytes(uint32_t T) const noexcept;
+
+    [[nodiscard]] core::Status forward_local(
+        const runtime::HipStream& stream,
+        const void* x_norm_f16,
+        void* ffn_hidden_f16,
+        float* out_partial_f32,
+        uint32_t T,
+        void* gemm_scratch,
+        size_t gemm_scratch_bytes,
+        ILoRAHook* lora_hook = nullptr) const;
+
+    [[nodiscard]] static core::Status allreduce_output(
+        runtime::TpWorld& tp_world,
+        std::span<float* const> rank_partials_f32,
+        uint32_t T,
+        uint32_t hidden_size);
+
+    [[nodiscard]] const DenseFfnConfig&  config() const noexcept { return cfg_; }
+    [[nodiscard]] const DenseFfnWeights& weights() const noexcept { return weights_; }
+    [[nodiscard]] bool                   has_local_work() const noexcept { return cfg_.ffn_local_size > 0u; }
+
+private:
+    DenseFfnConfig  cfg_{};
+    DenseFfnWeights weights_{};
+};
+
+} // namespace valinor::engine::blocks

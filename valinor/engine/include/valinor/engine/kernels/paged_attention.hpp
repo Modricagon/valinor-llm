@@ -36,6 +36,9 @@ struct PagedAttentionParams {
     uint32_t                   swa_ring_blocks  = 0;       // 0 = direct block_table[blk]; > 0 = block_table[blk % swa_ring_blocks]
     uint32_t                   max_n_kv_hint    = 0;       // Upper bound on n_kv for static HIP Graph split-KV sizing
     uint32_t                   num_splits_override = 0;    // Optional explicit split count (0 = automatic)
+    uint32_t                   gqa_ratio_override  = 0;    // Optional global GQA ratio for straddling TP ranks (0 = n_head_q / n_head_kv)
+    uint32_t                   gqa_q_offset        = 0;    // Global Q-head start offset on this TP rank (used when gqa_ratio_override > 0)
+    uint32_t                   gqa_kv_offset       = 0;    // Global KV-head start offset on this TP rank (used when gqa_ratio_override > 0)
     float                      scale            = 0.0f;    // <= 0 => defaults to 1.0f / sqrt(head_dim)
     bool                       causal           = true;    // True for causal LLM, false for non-causal DFlash2
     KvDtype                    k_dtype          = KvDtype::F16;

@@ -1,0 +1,1004 @@
+#include "toy_gguf_gen.hpp"
+
+#include "valinor/core/gguf.hpp"
+#include "valinor/core/sys_interfaces.hpp"
+#include "valinor/engine/kernels/quant_repack.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <unordered_map>
+
+namespace valinor::test_e2e {
+
+namespace {
+
+using namespace valinor::core;
+using namespace valinor::engine;
+using namespace valinor::engine::kernels;
+
+constexpr uint32_t kGgufMagicLE    = 0x46554747u; // "GGUF"
+constexpr uint32_t kGgufVersion3   = 3u;
+constexpr uint32_t kGgufAlignment  = 32u;
+
+uint64_t splitmix64(uint64_t& state) noexcept {
+    uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+// Deterministic well-conditioned pseudo-normal in ~[-2, 2] scaled by `stddev`
+float rand_scaled(uint64_t& rng, float stddev) noexcept {
+    // Sum of 4 uniforms (Irwin-Hall approximation to Gaussian, std = sqrt(4/12) = 0.57735)
+    float s = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t u = static_cast<uint32_t>(splitmix64(rng) >> 40);
+        s += (static_cast<float>(u) * (1.0f / 16777216.0f)) - 0.5f;
+    }
+    return s * (stddev * 1.7320508f);
+}
+
+inline void write_le16(uint8_t* p, uint16_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+
+void pack_k4_scales_mins(
+    const uint8_t sc[8],
+    const uint8_t m[8],
+    uint8_t out[12]) noexcept {
+    std::memset(out, 0, 12u);
+    for (int j = 0; j < 4; ++j) {
+        out[j]     = static_cast<uint8_t>(sc[j] & 63u);
+        out[j + 4] = static_cast<uint8_t>(m[j] & 63u);
+    }
+    for (int j = 4; j < 8; ++j) {
+        out[j + 4]  = static_cast<uint8_t>((sc[j] & 0x0Fu) | ((m[j] & 0x0Fu) << 4));
+        out[j - 4] |= static_cast<uint8_t>((sc[j] >> 4) << 6);
+        out[j]     |= static_cast<uint8_t>((m[j] >> 4) << 6);
+    }
+}
+
+void quantize_q4k_block(const float* src, uint8_t* dst) noexcept {
+    std::memset(dst, 0, 144u);
+    float sub_scales[8]{};
+    float sub_mins[8]{};
+    float max_sc  = 0.0f;
+    float max_min = 0.0f;
+
+    for (int sb = 0; sb < 8; ++sb) {
+        float mn = src[sb * 32];
+        float mx = src[sb * 32];
+        for (int i = 1; i < 32; ++i) {
+            mn = std::min(mn, src[sb * 32 + i]);
+            mx = std::max(mx, src[sb * 32 + i]);
+        }
+        const float min_pos = std::max(0.0f, -mn);
+        const float span    = std::max(mx + min_pos, 1e-8f);
+        sub_scales[sb]      = span / 15.0f;
+        sub_mins[sb]        = min_pos;
+        max_sc              = std::max(max_sc, sub_scales[sb]);
+        max_min             = std::max(max_min, sub_mins[sb]);
+    }
+
+    const float d    = (max_sc > 0.0f) ? (max_sc / 63.0f) : 0.0f;
+    const float dmin = (max_min > 0.0f) ? (max_min / 63.0f) : 0.0f;
+    const uint16_t d_h    = f32_to_f16(d);
+    const uint16_t dmin_h = f32_to_f16(dmin);
+    const float d_eff     = f16_to_f32(d_h);
+    const float dmin_eff  = f16_to_f32(dmin_h);
+
+    write_le16(dst + 0, d_h);
+    write_le16(dst + 2, dmin_h);
+
+    uint8_t sc[8]{};
+    uint8_t m[8]{};
+    for (int sb = 0; sb < 8; ++sb) {
+        sc[sb] = (d_eff > 0.0f)
+                     ? static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(sub_scales[sb] / d_eff)), 0, 63))
+                     : 0u;
+        m[sb]  = (dmin_eff > 0.0f)
+                     ? static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(sub_mins[sb] / dmin_eff)), 0, 63))
+                     : 0u;
+    }
+    pack_k4_scales_mins(sc, m, dst + 4);
+
+    uint8_t* qs = dst + 16;
+    for (int g = 0; g < 4; ++g) {
+        const float d1 = d_eff * static_cast<float>(sc[2 * g]);
+        const float m1 = dmin_eff * static_cast<float>(m[2 * g]);
+        const float d2 = d_eff * static_cast<float>(sc[2 * g + 1]);
+        const float m2 = dmin_eff * static_cast<float>(m[2 * g + 1]);
+        uint8_t* qg = qs + 32 * g;
+        for (int l = 0; l < 32; ++l) {
+            const float v1 = src[64 * g + l];
+            const float v2 = src[64 * g + 32 + l];
+            const uint8_t q1 = (d1 > 0.0f)
+                                   ? static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround((v1 + m1) / d1)), 0, 15))
+                                   : 0u;
+            const uint8_t q2 = (d2 > 0.0f)
+                                   ? static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround((v2 + m2) / d2)), 0, 15))
+                                   : 0u;
+            qg[l] = static_cast<uint8_t>(q1 | (q2 << 4));
+        }
+    }
+}
+
+void quantize_q5k_block(const float* src, uint8_t* dst) noexcept {
+    std::memset(dst, 0, 176u);
+    float sub_scales[8]{};
+    float sub_mins[8]{};
+    float max_sc  = 0.0f;
+    float max_min = 0.0f;
+
+    for (int sb = 0; sb < 8; ++sb) {
+        float mn = src[sb * 32];
+        float mx = src[sb * 32];
+        for (int i = 1; i < 32; ++i) {
+            mn = std::min(mn, src[sb * 32 + i]);
+            mx = std::max(mx, src[sb * 32 + i]);
+        }
+        const float min_pos = std::max(0.0f, -mn);
+        const float span    = std::max(mx + min_pos, 1e-8f);
+        sub_scales[sb]      = span / 31.0f;
+        sub_mins[sb]        = min_pos;
+        max_sc              = std::max(max_sc, sub_scales[sb]);
+        max_min             = std::max(max_min, sub_mins[sb]);
+    }
+
+    const uint16_t d_h    = f32_to_f16((max_sc > 0.0f) ? (max_sc / 63.0f) : 0.0f);
+    const uint16_t dmin_h = f32_to_f16((max_min > 0.0f) ? (max_min / 63.0f) : 0.0f);
+    const float d_eff     = f16_to_f32(d_h);
+    const float dmin_eff  = f16_to_f32(dmin_h);
+    write_le16(dst + 0, d_h);
+    write_le16(dst + 2, dmin_h);
+
+    uint8_t sc[8]{};
+    uint8_t m[8]{};
+    for (int sb = 0; sb < 8; ++sb) {
+        sc[sb] = (d_eff > 0.0f)
+                     ? static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(sub_scales[sb] / d_eff)), 0, 63))
+                     : 0u;
+        m[sb]  = (dmin_eff > 0.0f)
+                     ? static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(sub_mins[sb] / dmin_eff)), 0, 63))
+                     : 0u;
+    }
+    pack_k4_scales_mins(sc, m, dst + 4);
+
+    uint8_t* qh = dst + 16;
+    uint8_t* qs = dst + 48;
+    for (int g = 0; g < 4; ++g) {
+        const float d1 = d_eff * static_cast<float>(sc[2 * g]);
+        const float m1 = dmin_eff * static_cast<float>(m[2 * g]);
+        const float d2 = d_eff * static_cast<float>(sc[2 * g + 1]);
+        const float m2 = dmin_eff * static_cast<float>(m[2 * g + 1]);
+        uint8_t* qg = qs + 32 * g;
+        for (int l = 0; l < 32; ++l) {
+            const uint32_t q1 = (d1 > 0.0f)
+                                    ? static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround((src[64 * g + l] + m1) / d1)), 0, 31))
+                                    : 0u;
+            const uint32_t q2 = (d2 > 0.0f)
+                                    ? static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lround((src[64 * g + 32 + l] + m2) / d2)), 0, 31))
+                                    : 0u;
+            qg[l] = static_cast<uint8_t>((q1 & 0x0Fu) | ((q2 & 0x0Fu) << 4));
+            if (q1 & 16u) qh[l] |= static_cast<uint8_t>(1u << (2 * g));
+            if (q2 & 16u) qh[l] |= static_cast<uint8_t>(1u << (2 * g + 1));
+        }
+    }
+}
+
+void quantize_q6k_block(const float* src, uint8_t* dst) noexcept {
+    std::memset(dst, 0, 210u);
+    float sub_max[16]{};
+    float global_max = 0.0f;
+    for (int sb = 0; sb < 16; ++sb) {
+        float m = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            m = std::max(m, std::fabs(src[sb * 16 + i]));
+        }
+        sub_max[sb] = m;
+        global_max  = std::max(global_max, m);
+    }
+
+    const uint16_t d_h   = f32_to_f16((global_max > 0.0f) ? (global_max / (31.0f * 127.0f)) : 0.0f);
+    const float    d_eff = f16_to_f32(d_h);
+    write_le16(dst + 208, d_h);
+
+    auto* scales = reinterpret_cast<int8_t*>(dst + 192);
+    std::array<uint8_t, 256> u6{};
+    for (int sb = 0; sb < 16; ++sb) {
+        const int sc_i = (d_eff > 0.0f)
+                             ? std::clamp<int>(static_cast<int>(std::lround((sub_max[sb] / 31.0f) / d_eff)), 1, 127)
+                             : 0;
+        scales[sb] = static_cast<int8_t>(sc_i);
+        const float step = d_eff * static_cast<float>(sc_i);
+        for (int i = 0; i < 16; ++i) {
+            const int q = (step > 0.0f)
+                              ? std::clamp<int>(static_cast<int>(std::lround(src[sb * 16 + i] / step)) + 32, 0, 63)
+                              : 32;
+            u6[static_cast<size_t>(sb * 16 + i)] = static_cast<uint8_t>(q);
+        }
+    }
+
+    uint8_t* ql = dst;
+    uint8_t* qh = dst + 128;
+    for (int h = 0; h < 2; ++h) {
+        uint8_t* ql_p = ql + 64 * h;
+        uint8_t* qh_p = qh + 32 * h;
+        const int base = 128 * h;
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t q1 = u6[static_cast<size_t>(base + l + 0)];
+            const uint8_t q2 = u6[static_cast<size_t>(base + l + 32)];
+            const uint8_t q3 = u6[static_cast<size_t>(base + l + 64)];
+            const uint8_t q4 = u6[static_cast<size_t>(base + l + 96)];
+            ql_p[l]      = static_cast<uint8_t>((q1 & 0x0Fu) | ((q3 & 0x0Fu) << 4));
+            ql_p[l + 32] = static_cast<uint8_t>((q2 & 0x0Fu) | ((q4 & 0x0Fu) << 4));
+            qh_p[l]      = static_cast<uint8_t>(((q1 >> 4) & 3u) |
+                                                (((q2 >> 4) & 3u) << 2) |
+                                                (((q3 >> 4) & 3u) << 4) |
+                                                (((q4 >> 4) & 3u) << 6));
+        }
+    }
+}
+
+void quantize_q8_0_block(const float* src, uint8_t* dst) noexcept {
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        amax = std::max(amax, std::fabs(src[i]));
+    }
+    const uint16_t d_h   = f32_to_f16((amax > 0.0f) ? (amax / 127.0f) : 0.0f);
+    const float    d_eff = f16_to_f32(d_h);
+    write_le16(dst, d_h);
+    auto* qs = reinterpret_cast<int8_t*>(dst + 2);
+    for (int i = 0; i < 32; ++i) {
+        qs[i] = (d_eff > 0.0f)
+                    ? static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lround(src[i] / d_eff)), -127, 127))
+                    : 0;
+    }
+}
+
+std::vector<uint8_t> quantize_matrix(
+    QuantId quant,
+    uint32_t rows,
+    uint32_t cols,
+    const std::vector<float>& weights) {
+    const uint64_t row_b = raw_gguf_row_bytes(quant, cols);
+    std::vector<uint8_t> out(static_cast<size_t>(row_b * rows), 0u);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const float* src_row = weights.data() + static_cast<size_t>(r) * cols;
+        uint8_t*     dst_row = out.data() + static_cast<size_t>(r) * row_b;
+        switch (quant) {
+            case QuantId::Q4_K:
+                for (uint32_t b = 0u; b < cols / 256u; ++b) {
+                    quantize_q4k_block(src_row + b * 256u, dst_row + b * 144u);
+                }
+                break;
+            case QuantId::Q5_K:
+                for (uint32_t b = 0u; b < cols / 256u; ++b) {
+                    quantize_q5k_block(src_row + b * 256u, dst_row + b * 176u);
+                }
+                break;
+            case QuantId::Q6_K:
+                for (uint32_t b = 0u; b < cols / 256u; ++b) {
+                    quantize_q6k_block(src_row + b * 256u, dst_row + b * 210u);
+                }
+                break;
+            case QuantId::Q8_0:
+                for (uint32_t b = 0u; b < cols / 32u; ++b) {
+                    quantize_q8_0_block(src_row + b * 32u, dst_row + b * 34u);
+                }
+                break;
+            case QuantId::BF16:
+                for (uint32_t c = 0u; c < cols; ++c) {
+                    write_le16(dst_row + c * 2u, f32_to_bf16(src_row[c]));
+                }
+                break;
+            case QuantId::F16:
+                for (uint32_t c = 0u; c < cols; ++c) {
+                    write_le16(dst_row + c * 2u, f32_to_f16(src_row[c]));
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    return out;
+}
+
+class BinaryWriter {
+public:
+    template <typename T>
+    void write_le(T v) {
+        const size_t pos = buf_.size();
+        buf_.resize(pos + sizeof(T));
+        std::memcpy(buf_.data() + pos, &v, sizeof(T));
+    }
+
+    void write_string(std::string_view s) {
+        write_le<uint64_t>(s.size());
+        buf_.insert(buf_.end(), s.begin(), s.end());
+    }
+
+    void write_kv_string(std::string_view k, std::string_view v) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(GgufValueType::String));
+        write_string(v);
+        ++kv_count_;
+    }
+
+    void write_kv_u32(std::string_view k, uint32_t v) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(GgufValueType::Uint32));
+        write_le<uint32_t>(v);
+        ++kv_count_;
+    }
+
+    void write_kv_f32(std::string_view k, float v) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(GgufValueType::Float32));
+        write_le<float>(v);
+        ++kv_count_;
+    }
+
+    void write_kv_bool(std::string_view k, bool v) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(GgufValueType::Bool));
+        write_le<uint8_t>(v ? 1u : 0u);
+        ++kv_count_;
+    }
+
+    void write_kv_bool_array(std::string_view k, const std::vector<bool>& vals) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(GgufValueType::Array));
+        write_le<uint32_t>(static_cast<uint32_t>(GgufValueType::Bool));
+        write_le<uint64_t>(vals.size());
+        for (bool b : vals) {
+            write_le<uint8_t>(b ? 1u : 0u);
+        }
+        ++kv_count_;
+    }
+
+    void write_kv_string_array(std::string_view k, const std::vector<std::string>& vals) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(GgufValueType::Array));
+        write_le<uint32_t>(static_cast<uint32_t>(GgufValueType::String));
+        write_le<uint64_t>(vals.size());
+        for (const auto& s : vals) {
+            write_string(s);
+        }
+        ++kv_count_;
+    }
+
+    void pad_to(size_t align) {
+        const size_t rem = buf_.size() % align;
+        if (rem != 0u) {
+            buf_.resize(buf_.size() + (align - rem), 0u);
+        }
+    }
+
+    void append_bytes(std::span<const uint8_t> data) {
+        buf_.insert(buf_.end(), data.begin(), data.end());
+    }
+
+    std::vector<uint8_t>& bytes() noexcept { return buf_; }
+    uint64_t              kv_count() const noexcept { return kv_count_; }
+
+private:
+    std::vector<uint8_t> buf_;
+    uint64_t             kv_count_ = 0u;
+};
+
+struct StagedTensor {
+    std::string          name;
+    std::vector<uint64_t> dims;
+    GgufQuantType        qtype = GgufQuantType::F32;
+    std::vector<uint8_t> data;
+    uint64_t             rel_offset = 0u;
+};
+
+void rmsnorm_f64(const double* x, const float* w, double* out, uint32_t n, double eps) noexcept {
+    double ss = 0.0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        ss += x[i] * x[i];
+    }
+    const double inv = 1.0 / std::sqrt(ss / static_cast<double>(n) + eps);
+    for (uint32_t i = 0u; i < n; ++i) {
+        out[i] = (x[i] * inv) * static_cast<double>(w ? w[i] : 1.0f);
+    }
+}
+
+void apply_neox_rope_f64(double* vec, uint32_t rope_dim, uint32_t pos, double freq_base) noexcept {
+    const uint32_t half = rope_dim / 2u;
+    const double log_fb = std::log(freq_base);
+    const double inv_rd = -2.0 / static_cast<double>(rope_dim);
+    for (uint32_t i = 0u; i < half; ++i) {
+        const double inv_freq = std::exp(static_cast<double>(i) * inv_rd * log_fb);
+        const double theta    = static_cast<double>(pos) * inv_freq;
+        const double c        = std::cos(theta);
+        const double s        = std::sin(theta);
+        const double x0       = vec[i];
+        const double x1       = vec[i + half];
+        vec[i]                = x0 * c - x1 * s;
+        vec[i + half]         = x0 * s + x1 * c;
+    }
+}
+
+void matvec_f64(const float* W, const double* x, double* y, uint32_t N, uint32_t K) noexcept {
+    for (uint32_t n = 0u; n < N; ++n) {
+        const float* row = W + static_cast<size_t>(n) * K;
+        double acc = 0.0;
+        for (uint32_t k = 0u; k < K; ++k) {
+            acc += static_cast<double>(row[k]) * x[k];
+        }
+        y[n] = acc;
+    }
+}
+
+core::Result<std::vector<float>> load_matrix_f32_cpu(
+    const GgufShardedModel& gguf,
+    const IFileSystem& io,
+    std::string_view name,
+    uint32_t expected_rows,
+    uint32_t expected_cols) {
+    const auto* info = gguf.find_tensor(name);
+    if (info == nullptr) {
+        return Status::Error(ErrorCode::CorruptFormat, "CPU ref missing tensor: " + std::string(name));
+    }
+    auto bytes_res = io.read_range(
+        gguf.shards[info->shard_index].path, info->file_offset, static_cast<size_t>(info->byte_size));
+    if (!bytes_res.ok()) {
+        return bytes_res.status();
+    }
+    const auto& raw = bytes_res.value();
+
+    std::vector<float> out(static_cast<size_t>(expected_rows) * expected_cols, 0.0f);
+    if (info->quant_type == GgufQuantType::F32) {
+        std::memcpy(out.data(), raw.data(), out.size() * sizeof(float));
+        return out;
+    }
+    const QuantId q = quant_id_from_gguf(info->quant_type);
+    const uint64_t row_b = raw_gguf_row_bytes(q, expected_cols);
+    for (uint32_t r = 0u; r < expected_rows; ++r) {
+        auto row_span = std::span<const uint8_t>(raw.data() + static_cast<size_t>(r) * row_b, static_cast<size_t>(row_b));
+        auto dst_span = std::span<float>(out.data() + static_cast<size_t>(r) * expected_cols, expected_cols);
+        if (auto st = dequantize_gguf_row_f32(q, row_span, expected_cols, dst_span); !st.ok()) {
+            return st;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+core::Status write_toy_muse_gguf(
+    const std::filesystem::path& path,
+    const ToyMuseConfig& cfg) {
+    if (cfg.n_layers == 0u || cfg.hidden_size == 0u || (cfg.hidden_size % 256u) != 0u ||
+        cfg.ffn_size == 0u || (cfg.ffn_size % 256u) != 0u ||
+        cfg.n_head_q == 0u || cfg.n_head_kv == 0u || (cfg.n_head_q % cfg.n_head_kv) != 0u ||
+        cfg.head_dim == 0u || (cfg.head_dim % 32u) != 0u || cfg.vocab_size == 0u) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid ToyMuseConfig dimensions");
+    }
+
+    std::vector<bool> swp = cfg.sliding_window_pattern;
+    if (swp.size() != cfg.n_layers) {
+        swp.assign(cfg.n_layers, false);
+        for (uint32_t l = 0u; l < cfg.n_layers; ++l) {
+            swp[l] = (cfg.swa_window > 0u) && ((l % 4u) != 3u);
+        }
+    }
+
+    uint64_t rng = cfg.seed ? cfg.seed : 1ull;
+    const uint32_t H     = cfg.hidden_size;
+    const uint32_t FFN   = cfg.ffn_size;
+    const uint32_t Q_DIM = cfg.n_head_q * cfg.head_dim;
+    const uint32_t K_DIM = cfg.n_head_kv * cfg.head_dim;
+    const uint32_t V     = cfg.vocab_size;
+
+    std::vector<StagedTensor> tensors;
+
+    auto add_norm = [&](std::string name, uint32_t dim) {
+        StagedTensor t{};
+        t.name  = std::move(name);
+        t.dims  = {dim};
+        t.qtype = GgufQuantType::F32;
+        t.data.resize(static_cast<size_t>(dim) * sizeof(float));
+        std::vector<float> vals(dim);
+        for (uint32_t i = 0u; i < dim; ++i) {
+            vals[i] = 1.0f + rand_scaled(rng, 0.08f);
+        }
+        std::memcpy(t.data.data(), vals.data(), t.data.size());
+        tensors.push_back(std::move(t));
+    };
+
+    auto add_mat = [&](std::string name, uint32_t rows, uint32_t cols, QuantId quant, float scale_mult = 1.0f) {
+        // Ensure K-quants only used when cols % 256 == 0
+        if ((quant == QuantId::Q4_K || quant == QuantId::Q5_K || quant == QuantId::Q6_K) && (cols % 256u) != 0u) {
+            quant = QuantId::Q8_0;
+        }
+        std::vector<float> w(static_cast<size_t>(rows) * cols);
+        const float std_w = scale_mult / std::sqrt(static_cast<float>(cols));
+        for (size_t i = 0; i < w.size(); ++i) {
+            w[i] = rand_scaled(rng, std_w);
+        }
+        StagedTensor t{};
+        t.name  = std::move(name);
+        t.dims  = {cols, rows}; // GGUF [ne0 = cols, ne1 = rows]
+        t.qtype = quant_id_to_gguf(quant);
+        t.data  = quantize_matrix(quant, rows, cols, w);
+        tensors.push_back(std::move(t));
+    };
+
+    const QuantId embd_q = cfg.mixed_quants ? QuantId::Q8_0 : QuantId::Q4_K;
+    const QuantId lm_q   = cfg.mixed_quants ? QuantId::Q6_K : QuantId::Q4_K;
+
+    // Embeddings (unit-RMS token vectors with clear separation) & LM Head
+    add_mat("token_embd.weight", V, H, embd_q, 1.8f);
+    add_mat("output.weight", V, H, lm_q, 2.2f);
+    add_norm("output_norm.weight", H);
+
+    // Per-layer weights
+    for (uint32_t l = 0u; l < cfg.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        // In mixed_quants mode, deliberately mix all 6 M1 quants across QKVG & SwiGLU to exercise mixed-quant fusion!
+        const QuantId q_q  = cfg.mixed_quants ? ((l % 2u == 0u) ? QuantId::Q4_K : QuantId::Q5_K) : QuantId::Q4_K;
+        const QuantId q_k  = cfg.mixed_quants ? QuantId::Q8_0 : QuantId::Q4_K;
+        const QuantId q_v  = cfg.mixed_quants ? QuantId::BF16 : QuantId::Q4_K;
+        const QuantId q_g  = cfg.mixed_quants ? QuantId::F16  : QuantId::Q4_K;
+        const QuantId q_o  = cfg.mixed_quants ? ((l % 2u == 0u) ? QuantId::Q6_K : QuantId::Q4_K) : QuantId::Q4_K;
+        const QuantId q_fg = cfg.mixed_quants ? QuantId::Q4_K : QuantId::Q4_K;
+        const QuantId q_fu = cfg.mixed_quants ? ((l % 2u == 0u) ? QuantId::Q6_K : QuantId::Q5_K) : QuantId::Q4_K;
+        const QuantId q_fd = cfg.mixed_quants ? ((l % 2u == 0u) ? QuantId::Q8_0 : QuantId::BF16) : QuantId::Q4_K;
+
+        add_mat(p + "attn_q.weight", Q_DIM, H, q_q, 0.7f);
+        add_mat(p + "attn_k.weight", K_DIM, H, q_k, 0.7f);
+        add_mat(p + "attn_v.weight", K_DIM, H, q_v, 0.7f);
+        add_mat(p + "attn_gate.weight", Q_DIM, H, q_g, 0.7f);
+        add_mat(p + "attn_output.weight", H, Q_DIM, q_o, 0.5f);
+        add_mat(p + "ffn_gate.weight", FFN, H, q_fg, 0.6f);
+        add_mat(p + "ffn_up.weight", FFN, H, q_fu, 0.6f);
+        add_mat(p + "ffn_down.weight", H, FFN, q_fd, 0.5f);
+        add_norm(p + "attn_norm.weight", H);
+        add_norm(p + "ffn_norm.weight", H);
+        add_norm(p + "post_attention_norm.weight", H);
+        add_norm(p + "post_ffw_norm.weight", H);
+        add_norm(p + "attn_q_norm.weight", cfg.head_dim);
+        add_norm(p + "attn_k_norm.weight", cfg.head_dim);
+    }
+
+    // Compute aligned relative offsets for tensor data section
+    uint64_t rel_cursor = 0u;
+    for (auto& t : tensors) {
+        const uint64_t rem = rel_cursor % kGgufAlignment;
+        if (rem != 0u) {
+            rel_cursor += (kGgufAlignment - rem);
+        }
+        t.rel_offset = rel_cursor;
+        rel_cursor  += t.data.size();
+    }
+
+    // Build KV metadata section
+    BinaryWriter kv_writer;
+    kv_writer.write_kv_string("general.architecture", "muse-glimmer");
+    kv_writer.write_kv_string("general.name", cfg.mixed_quants ? "Toy-Muse-Mixed" : "Toy-Muse-Q4K");
+    kv_writer.write_kv_u32("general.alignment", kGgufAlignment);
+    kv_writer.write_kv_u32("general.file_type", cfg.mixed_quants ? 15u : 14u);
+
+    kv_writer.write_kv_u32("muse-glimmer.block_count", cfg.n_layers);
+    kv_writer.write_kv_u32("muse-glimmer.embedding_length", H);
+    kv_writer.write_kv_u32("muse-glimmer.feed_forward_length", FFN);
+    kv_writer.write_kv_u32("muse-glimmer.attention.head_count", cfg.n_head_q);
+    kv_writer.write_kv_u32("muse-glimmer.attention.head_count_kv", cfg.n_head_kv);
+    kv_writer.write_kv_u32("muse-glimmer.attention.key_length", cfg.head_dim);
+    kv_writer.write_kv_u32("muse-glimmer.attention.value_length", cfg.head_dim);
+    kv_writer.write_kv_u32("muse-glimmer.rope.dimension_count", cfg.head_dim);
+    kv_writer.write_kv_f32("muse-glimmer.rope.freq_base", cfg.rope_freq_base);
+    kv_writer.write_kv_f32("muse-glimmer.rope.freq_base_swa", cfg.rope_freq_base_swa);
+    kv_writer.write_kv_f32("muse-glimmer.attention.layer_norm_rms_epsilon", cfg.rms_eps);
+    kv_writer.write_kv_u32("muse-glimmer.attention.sliding_window", cfg.swa_window);
+    kv_writer.write_kv_bool_array("muse-glimmer.attention.sliding_window_pattern", swp);
+    kv_writer.write_kv_f32("muse-glimmer.logit_scale", cfg.logit_scale);
+    kv_writer.write_kv_f32("muse-glimmer.final_logit_softcapping", cfg.final_logit_softcap);
+    kv_writer.write_kv_u32("muse-glimmer.vocab_size", V);
+    kv_writer.write_kv_u32("muse-glimmer.context_length", cfg.context_length);
+
+    if (cfg.loop_metadata.has_value()) {
+        kv_writer.write_kv_u32("loop.start", cfg.loop_metadata->loop_start);
+        kv_writer.write_kv_u32("loop.end", cfg.loop_metadata->loop_end);
+        kv_writer.write_kv_u32("loop.count", cfg.loop_metadata->loop_count);
+        kv_writer.write_kv_string("loop.kv_mode", loop_kv_mode_name(cfg.loop_metadata->kv_mode));
+    }
+
+    // Minimal clean-room BPE tokenizer metadata
+    std::vector<std::string> vocab_tokens;
+    vocab_tokens.reserve(V);
+    for (uint32_t i = 0u; i < V; ++i) {
+        if (i == 0u) vocab_tokens.emplace_back("<|bos|>");
+        else if (i == 1u) vocab_tokens.emplace_back("<|eos|>");
+        else if (i < 97u) vocab_tokens.emplace_back(1, static_cast<char>(32 + (i - 2u)));
+        else vocab_tokens.emplace_back("tok_" + std::to_string(i));
+    }
+    kv_writer.write_kv_string("tokenizer.model", "gpt2");
+    kv_writer.write_kv_string("tokenizer.pre", "inkling2");
+    kv_writer.write_kv_string_array("tokenizer.tokens", vocab_tokens);
+    kv_writer.write_kv_string_array("tokenizer.merges", {"t h", "e r", "i n"});
+    kv_writer.write_kv_u32("tokenizer.bos_token_id", 0u);
+    kv_writer.write_kv_u32("tokenizer.eos_token_id", 1u);
+
+    // Assemble final GGUF v3 binary
+    BinaryWriter file;
+    file.write_le<uint32_t>(kGgufMagicLE);
+    file.write_le<uint32_t>(kGgufVersion3);
+    file.write_le<uint64_t>(tensors.size());
+    file.write_le<uint64_t>(kv_writer.kv_count());
+    file.append_bytes(kv_writer.bytes());
+
+    for (const auto& t : tensors) {
+        file.write_string(t.name);
+        file.write_le<uint32_t>(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) {
+            file.write_le<uint64_t>(d);
+        }
+        file.write_le<uint32_t>(static_cast<uint32_t>(t.qtype));
+        file.write_le<uint64_t>(t.rel_offset);
+    }
+
+    file.pad_to(kGgufAlignment);
+    const size_t data_base = file.bytes().size();
+    file.bytes().resize(data_base + static_cast<size_t>(rel_cursor), 0u);
+    for (const auto& t : tensors) {
+        std::memcpy(file.bytes().data() + data_base + t.rel_offset, t.data.data(), t.data.size());
+    }
+
+    RealFileSystem io;
+    return io.write_all(path, file.bytes());
+}
+
+core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
+    const std::filesystem::path& gguf_path,
+    std::span<const int32_t> tokens,
+    const std::optional<engine::LoopConfig>& loop_override,
+    engine::kernels::KvDtype kv_k_dtype,
+    engine::kernels::KvDtype kv_v_dtype) {
+    if (tokens.empty()) {
+        return Status::Error(ErrorCode::InvalidArgument, "CPU reference requires non-empty tokens");
+    }
+
+    RealFileSystem io;
+    GgufReadOptions opts{};
+    opts.skip_large_arrays      = true;
+    opts.large_array_threshold  = 1024u;
+    opts.validate_tensor_bounds = true;
+    auto gguf_res = read_gguf_sharded(gguf_path, opts, &io);
+    if (!gguf_res.ok()) {
+        return gguf_res.status();
+    }
+    const auto& gguf    = gguf_res.value();
+    const auto  summary = summarize_gguf_model(gguf);
+
+    const uint32_t n_layers = summary.block_count;
+    const uint32_t H        = summary.embedding_length;
+    const uint32_t FFN      = summary.feed_forward_length;
+    const uint32_t n_hq     = summary.head_count;
+    const uint32_t n_hkv    = summary.head_count_kv;
+    const uint32_t D        = summary.key_length ? summary.key_length : (H / n_hq);
+    const uint32_t rope_dim = summary.rope_dimension_count ? summary.rope_dimension_count : D;
+    const uint32_t V        = summary.vocab_size;
+    const uint32_t swa_win  = summary.sliding_window;
+    const double   eps      = summary.rms_norm_eps > 0.0 ? summary.rms_norm_eps : 1e-5;
+    const double   fb       = summary.rope_freq_base > 0.0 ? summary.rope_freq_base : 500000.0;
+    double         fb_swa   = fb;
+    if (const auto* fbs = gguf.find_kv("muse-glimmer.rope.freq_base_swa")) {
+        if (auto d = fbs->as_double(); d.has_value() && *d > 0.0) {
+            fb_swa = *d;
+        }
+    }
+    const double logit_scale = summary.logit_scale > 0.0 ? summary.logit_scale : 1.0;
+    const double softcap     = summary.final_logit_softcap > 0.0 ? summary.final_logit_softcap : 0.0;
+
+    std::vector<bool> swp(n_layers, swa_win > 0u);
+    if (const auto* kv_swp = gguf.find_kv("muse-glimmer.attention.sliding_window_pattern")) {
+        if (const auto* arr = kv_swp->as_array(); arr != nullptr && arr->elements.size() == n_layers) {
+            for (uint32_t l = 0u; l < n_layers; ++l) {
+                if (auto b = arr->elements[l].as_bool(); b.has_value()) {
+                    swp[l] = *b && (swa_win > 0u);
+                }
+            }
+        }
+    }
+
+    LoopConfig lcfg{};
+    if (loop_override.has_value()) {
+        lcfg = *loop_override;
+    } else if (summary.has_loop_metadata) {
+        lcfg.loop_start = summary.loop_start;
+        lcfg.loop_end   = summary.loop_end;
+        lcfg.loop_count = summary.loop_default_count;
+        if (auto m = parse_loop_kv_mode(summary.loop_kv_mode); m.has_value()) {
+            lcfg.kv_mode = *m;
+        }
+    }
+    if (auto st = lcfg.validate(n_layers); !st.ok()) {
+        return st;
+    }
+
+    struct Step { uint32_t layer; uint32_t iter; uint32_t kv_slot; };
+    std::vector<Step> schedule;
+    if (!lcfg.is_active()) {
+        for (uint32_t l = 0u; l < n_layers; ++l) {
+            schedule.push_back({l, 0u, l});
+        }
+    } else {
+        for (uint32_t l = 0u; l < lcfg.loop_start; ++l) {
+            schedule.push_back({l, 0u, lcfg.kv_slot_for(l, 0u, n_layers)});
+        }
+        for (uint32_t it = 0u; it < lcfg.loop_count; ++it) {
+            for (uint32_t l = lcfg.loop_start; l < lcfg.loop_end; ++l) {
+                schedule.push_back({l, it, lcfg.kv_slot_for(l, it, n_layers)});
+            }
+        }
+        for (uint32_t l = lcfg.loop_end; l < n_layers; ++l) {
+            schedule.push_back({l, 0u, lcfg.kv_slot_for(l, 0u, n_layers)});
+        }
+    }
+
+    // Load all dequantized matrices from GGUF
+    auto W_embd_r = load_matrix_f32_cpu(gguf, io, "token_embd.weight", V, H);
+    if (!W_embd_r.ok()) return W_embd_r.status();
+    const std::string lm_name = gguf.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
+    auto W_lm_r = load_matrix_f32_cpu(gguf, io, lm_name, V, H);
+    if (!W_lm_r.ok()) return W_lm_r.status();
+    auto out_norm_r = load_matrix_f32_cpu(gguf, io, "output_norm.weight", 1u, H);
+    if (!out_norm_r.ok()) return out_norm_r.status();
+
+    struct LayerW {
+        std::vector<float> attn_norm, post_attn_norm, ffn_norm, post_ffw_norm, q_norm, k_norm;
+        std::vector<float> Wq, Wk, Wv, Wgate, Wo, Wfg, Wfu, Wfd;
+        bool has_gate = false;
+    };
+    std::vector<LayerW> layers(n_layers);
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        auto& lw = layers[l];
+        auto r_an  = load_matrix_f32_cpu(gguf, io, p + "attn_norm.weight", 1u, H);
+        auto r_pan = load_matrix_f32_cpu(gguf, io, p + "post_attention_norm.weight", 1u, H);
+        auto r_fn  = load_matrix_f32_cpu(gguf, io, p + "ffn_norm.weight", 1u, H);
+        auto r_pfn = load_matrix_f32_cpu(gguf, io, p + "post_ffw_norm.weight", 1u, H);
+        auto r_qn  = load_matrix_f32_cpu(gguf, io, p + "attn_q_norm.weight", 1u, D);
+        auto r_kn  = load_matrix_f32_cpu(gguf, io, p + "attn_k_norm.weight", 1u, D);
+        auto r_wq  = load_matrix_f32_cpu(gguf, io, p + "attn_q.weight", n_hq * D, H);
+        auto r_wk  = load_matrix_f32_cpu(gguf, io, p + "attn_k.weight", n_hkv * D, H);
+        auto r_wv  = load_matrix_f32_cpu(gguf, io, p + "attn_v.weight", n_hkv * D, H);
+        auto r_wo  = load_matrix_f32_cpu(gguf, io, p + "attn_output.weight", H, n_hq * D);
+        auto r_fg  = load_matrix_f32_cpu(gguf, io, p + "ffn_gate.weight", FFN, H);
+        auto r_fu  = load_matrix_f32_cpu(gguf, io, p + "ffn_up.weight", FFN, H);
+        auto r_fd  = load_matrix_f32_cpu(gguf, io, p + "ffn_down.weight", H, FFN);
+        if (!r_an.ok() || !r_pan.ok() || !r_fn.ok() || !r_pfn.ok() || !r_qn.ok() || !r_kn.ok() ||
+            !r_wq.ok() || !r_wk.ok() || !r_wv.ok() || !r_wo.ok() || !r_fg.ok() || !r_fu.ok() || !r_fd.ok()) {
+            return Status::Error(ErrorCode::CorruptFormat, "CPU ref failed loading layer " + std::to_string(l));
+        }
+        lw.attn_norm      = std::move(r_an.value());
+        lw.post_attn_norm = std::move(r_pan.value());
+        lw.ffn_norm       = std::move(r_fn.value());
+        lw.post_ffw_norm  = std::move(r_pfn.value());
+        lw.q_norm         = std::move(r_qn.value());
+        lw.k_norm         = std::move(r_kn.value());
+        lw.Wq             = std::move(r_wq.value());
+        lw.Wk             = std::move(r_wk.value());
+        lw.Wv             = std::move(r_wv.value());
+        lw.Wo             = std::move(r_wo.value());
+        lw.Wfg            = std::move(r_fg.value());
+        lw.Wfu            = std::move(r_fu.value());
+        lw.Wfd            = std::move(r_fd.value());
+        if (gguf.find_tensor(p + "attn_gate.weight") != nullptr) {
+            auto r_wg = load_matrix_f32_cpu(gguf, io, p + "attn_gate.weight", n_hq * D, H);
+            if (!r_wg.ok()) return r_wg.status();
+            lw.Wgate    = std::move(r_wg.value());
+            lw.has_gate = true;
+        }
+    }
+
+    const uint32_t T         = static_cast<uint32_t>(tokens.size());
+    const uint32_t gqa_ratio = n_hq / n_hkv;
+    const double   attn_sc   = 1.0 / std::sqrt(static_cast<double>(D));
+    const uint32_t n_kv_slots = lcfg.total_kv_layer_slots(n_layers);
+
+    // Per-kv-slot K/V cache [kv_slot][t * n_hkv * D + h * D + d]
+    std::vector<std::vector<double>> k_cache(n_kv_slots, std::vector<double>(static_cast<size_t>(T) * n_hkv * D, 0.0));
+    std::vector<std::vector<double>> v_cache(n_kv_slots, std::vector<double>(static_cast<size_t>(T) * n_hkv * D, 0.0));
+
+    // Sequential token-by-token evaluation mirrors autoregressive decoding cleanly (including LoopKvMode::Shared!)
+    CpuReferenceOutput out{};
+    out.all_logits_f32.resize(static_cast<size_t>(T) * V, 0.0f);
+    out.argmax_per_pos.resize(T, -1);
+
+    std::vector<double> res(H), norm(H), q(n_hq * D), k(n_hkv * D), v(n_hkv * D), gate(n_hq * D);
+    std::vector<double> attn_out(n_hq * D), sub(H), sub_norm(H), ffn_g(FFN), ffn_u(FFN), ffn_h(FFN), logits(V);
+
+    for (uint32_t pos = 0u; pos < T; ++pos) {
+        const int32_t tid = tokens[pos];
+        if (tid < 0 || static_cast<uint32_t>(tid) >= V) {
+            return Status::Error(ErrorCode::InvalidArgument, "CPU ref token ID out of vocab range");
+        }
+        const float* emb = W_embd_r.value().data() + static_cast<size_t>(tid) * H;
+        for (uint32_t i = 0u; i < H; ++i) {
+            res[i] = static_cast<double>(emb[i]);
+        }
+
+        for (const auto& step : schedule) {
+            const auto& lw     = layers[step.layer];
+            const bool  is_swa = swp[step.layer];
+            const double cur_fb = is_swa ? fb_swa : fb;
+
+            // 1. Pre-attention norm
+            rmsnorm_f64(res.data(), lw.attn_norm.data(), norm.data(), H, eps);
+
+            // 2. Q, K, V, Gate projections
+            matvec_f64(lw.Wq.data(), norm.data(), q.data(), n_hq * D, H);
+            matvec_f64(lw.Wk.data(), norm.data(), k.data(), n_hkv * D, H);
+            matvec_f64(lw.Wv.data(), norm.data(), v.data(), n_hkv * D, H);
+            if (lw.has_gate) {
+                matvec_f64(lw.Wgate.data(), norm.data(), gate.data(), n_hq * D, H);
+            }
+
+            // 3. Per-head Q/K RMSNorm + NeoX RoPE + KV write
+            for (uint32_t h = 0u; h < n_hq; ++h) {
+                rmsnorm_f64(q.data() + h * D, lw.q_norm.data(), q.data() + h * D, D, eps);
+                apply_neox_rope_f64(q.data() + h * D, rope_dim, pos, cur_fb);
+            }
+            for (uint32_t h = 0u; h < n_hkv; ++h) {
+                rmsnorm_f64(k.data() + h * D, lw.k_norm.data(), k.data() + h * D, D, eps);
+                apply_neox_rope_f64(k.data() + h * D, rope_dim, pos, cur_fb);
+                const size_t off = (static_cast<size_t>(pos) * n_hkv + h) * D;
+                if (is_valid_kv_dtype(kv_k_dtype)) {
+                    std::vector<float> kf(D), kdq(D);
+                    for (uint32_t d = 0u; d < D; ++d) kf[d] = static_cast<float>(k[h * D + d]);
+                    std::vector<uint8_t> tmp(static_cast<size_t>(kv_block_bytes(kv_k_dtype, 1u, D)), 0u);
+                    (void)kv_quantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, kf, tmp);
+                    (void)kv_dequantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, tmp, kdq);
+                    for (uint32_t d = 0u; d < D; ++d) k_cache[step.kv_slot][off + d] = static_cast<double>(kdq[d]);
+                } else {
+                    std::memcpy(k_cache[step.kv_slot].data() + off, k.data() + h * D, D * sizeof(double));
+                }
+                if (is_valid_kv_dtype(kv_v_dtype)) {
+                    std::vector<float> vf(D), vdq(D);
+                    for (uint32_t d = 0u; d < D; ++d) vf[d] = static_cast<float>(v[h * D + d]);
+                    std::vector<uint8_t> tmp(static_cast<size_t>(kv_block_bytes(kv_v_dtype, 1u, D)), 0u);
+                    (void)kv_quantize_vec_cpu(kv_v_dtype, 1u, D, 0u, 0u, 0u, vf, tmp);
+                    (void)kv_dequantize_vec_cpu(kv_v_dtype, 1u, D, 0u, 0u, 0u, tmp, vdq);
+                    for (uint32_t d = 0u; d < D; ++d) v_cache[step.kv_slot][off + d] = static_cast<double>(vdq[d]);
+                } else {
+                    std::memcpy(v_cache[step.kv_slot].data() + off, v.data() + h * D, D * sizeof(double));
+                }
+            }
+
+            // 4. Causal + SWA Attention + fused sigmoid(Gate)
+            const uint32_t kv_start = (is_swa && pos >= swa_win) ? (pos - swa_win + 1u) : 0u;
+            const uint32_t kv_end   = pos + 1u;
+            std::vector<double> scores(kv_end - kv_start, 0.0);
+
+            for (uint32_t hq = 0u; hq < n_hq; ++hq) {
+                const uint32_t hkv = hq / gqa_ratio;
+                const double*  qh  = q.data() + hq * D;
+                double max_s = -std::numeric_limits<double>::infinity();
+                for (uint32_t p = kv_start; p < kv_end; ++p) {
+                    const double* kh = k_cache[step.kv_slot].data() + (static_cast<size_t>(p) * n_hkv + hkv) * D;
+                    double dot = 0.0;
+                    for (uint32_t d = 0u; d < D; ++d) {
+                        dot += qh[d] * kh[d];
+                    }
+                    const double sc = dot * attn_sc;
+                    scores[p - kv_start] = sc;
+                    if (sc > max_s) max_s = sc;
+                }
+                double sum_e = 0.0;
+                for (double& sc : scores) {
+                    sc = std::exp(sc - max_s);
+                    sum_e += sc;
+                }
+                double* oh = attn_out.data() + hq * D;
+                std::fill(oh, oh + D, 0.0);
+                for (uint32_t p = kv_start; p < kv_end; ++p) {
+                    const double w = scores[p - kv_start] / sum_e;
+                    const double* vh = v_cache[step.kv_slot].data() + (static_cast<size_t>(p) * n_hkv + hkv) * D;
+                    for (uint32_t d = 0u; d < D; ++d) {
+                        oh[d] += w * vh[d];
+                    }
+                }
+                if (lw.has_gate) {
+                    const double* gh = gate.data() + hq * D;
+                    for (uint32_t d = 0u; d < D; ++d) {
+                        const double sig = 1.0 / (1.0 + std::exp(-gh[d]));
+                        oh[d] *= sig;
+                    }
+                }
+            }
+
+            // 5. W_o + post_attention_norm + residual add
+            matvec_f64(lw.Wo.data(), attn_out.data(), sub.data(), H, n_hq * D);
+            rmsnorm_f64(sub.data(), lw.post_attn_norm.data(), sub_norm.data(), H, eps);
+            for (uint32_t i = 0u; i < H; ++i) {
+                res[i] += sub_norm[i];
+            }
+
+            // 6. FFN pre-norm + SwiGLU + W_down + post_ffw_norm + residual add
+            rmsnorm_f64(res.data(), lw.ffn_norm.data(), norm.data(), H, eps);
+            matvec_f64(lw.Wfg.data(), norm.data(), ffn_g.data(), FFN, H);
+            matvec_f64(lw.Wfu.data(), norm.data(), ffn_u.data(), FFN, H);
+            for (uint32_t i = 0u; i < FFN; ++i) {
+                const double g = ffn_g[i];
+                const double silu = g / (1.0 + std::exp(-g));
+                ffn_h[i] = silu * ffn_u[i];
+            }
+            matvec_f64(lw.Wfd.data(), ffn_h.data(), sub.data(), H, FFN);
+            rmsnorm_f64(sub.data(), lw.post_ffw_norm.data(), sub_norm.data(), H, eps);
+            for (uint32_t i = 0u; i < H; ++i) {
+                res[i] += sub_norm[i];
+            }
+        }
+
+        // 7. Output norm + LM head + logit_scale + softcap
+        rmsnorm_f64(res.data(), out_norm_r.value().data(), norm.data(), H, eps);
+        matvec_f64(W_lm_r.value().data(), norm.data(), logits.data(), V, H);
+
+        int32_t best_id = 0;
+        float   best_v  = -std::numeric_limits<float>::infinity();
+        float*  dst_row = out.all_logits_f32.data() + static_cast<size_t>(pos) * V;
+        for (uint32_t v_idx = 0u; v_idx < V; ++v_idx) {
+            double x = logits[v_idx] * logit_scale;
+            if (softcap > 0.0) {
+                x = softcap * std::tanh(x / softcap);
+            }
+            const float xf = static_cast<float>(x);
+            dst_row[v_idx] = xf;
+            if (xf > best_v) {
+                best_v  = xf;
+                best_id = static_cast<int32_t>(v_idx);
+            }
+        }
+        out.argmax_per_pos[pos] = best_id;
+    }
+
+    out.last_logits_f32.assign(
+        out.all_logits_f32.end() - static_cast<std::ptrdiff_t>(V),
+        out.all_logits_f32.end());
+    return out;
+}
+
+core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
+    const std::filesystem::path& gguf_path,
+    std::span<const int32_t> prompt_tokens,
+    uint32_t n_generate,
+    std::vector<float>* out_first_step_logits,
+    const std::optional<engine::LoopConfig>& loop_override,
+    engine::kernels::KvDtype kv_k_dtype,
+    engine::kernels::KvDtype kv_v_dtype) {
+    if (prompt_tokens.empty()) {
+        return Status::Error(ErrorCode::InvalidArgument, "CPU greedy reference requires non-empty prompt");
+    }
+    std::vector<int32_t> seq(prompt_tokens.begin(), prompt_tokens.end());
+    std::vector<int32_t> generated;
+    generated.reserve(n_generate);
+
+    for (uint32_t step = 0u; step < n_generate; ++step) {
+        auto fwd = muse_glimmer_cpu_reference_forward(gguf_path, seq, loop_override, kv_k_dtype, kv_v_dtype);
+        if (!fwd.ok()) {
+            return fwd.status();
+        }
+        if (step == 0u && out_first_step_logits != nullptr) {
+            *out_first_step_logits = fwd.value().last_logits_f32;
+        }
+        const int32_t next_tok = fwd.value().argmax_per_pos.back();
+        generated.push_back(next_tok);
+        seq.push_back(next_tok);
+    }
+    return generated;
+}
+
+} // namespace valinor::test_e2e

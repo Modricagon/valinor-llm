@@ -1,0 +1,107 @@
+#pragma once
+
+#include "valinor/core/result.hpp"
+#include "valinor/engine/kv/paged_kv_manager.hpp"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+namespace valinor::engine::kv {
+
+using BlockHashFn = std::function<uint64_t(std::span<const int32_t>)>;
+
+// Collision-resistant 64-bit SplitMix/FNV-1a block hash over BLOCK_SIZE=16 tokens (Zone 1).
+[[nodiscard]] uint64_t hash_token_block_16(std::span<const int32_t> tokens) noexcept;
+
+struct PrefixMatchResult {
+    uint32_t             matched_tokens      = 0;
+    std::vector<int32_t> full_block_ids;
+    std::vector<int32_t> swa_block_ids;         // Ring-indexed SWA block IDs if swa_tail_valid
+    uint32_t             swa_start_logical_blk = 0;
+    bool                 swa_tail_valid      = true;
+    uint32_t             swa_recompute_start = 0; // If !swa_tail_valid, token offset where SWA tail must recompute
+};
+
+struct RadixTreeStats {
+    size_t   cached_nodes         = 0;
+    uint64_t match_calls          = 0;
+    uint64_t matched_tokens_total = 0;
+    uint64_t hash_collisions_seen = 0;
+    uint64_t evictions            = 0;
+};
+
+// ---------------------------------------------------------------------------
+// RadixPrefixTree — Block-Aligned (BLOCK_SIZE=16) Prefix Sharing & LRU Eviction
+//   Pure C++20 Zone 1 logic with exact token array verification against hash collisions.
+// ---------------------------------------------------------------------------
+class RadixPrefixTree {
+public:
+    explicit RadixPrefixTree(
+        PagedKvManager* kv_manager = nullptr,
+        BlockHashFn hash_fn = {});
+
+    ~RadixPrefixTree();
+
+    RadixPrefixTree(const RadixPrefixTree&) = delete;
+    RadixPrefixTree& operator=(const RadixPrefixTree&) = delete;
+
+    void attach_kv_manager(PagedKvManager* kv_manager);
+
+    // Matches complete 16-token blocks of `tokens` from root.
+    // Never returns a false match even on identical 64-bit hashes (exact 16-token verification!).
+    // Respects SWA boundary cleanly: verifies SWA tail block generations for hybrid SWA models.
+    [[nodiscard]] PrefixMatchResult match_prefix(std::span<const int32_t> tokens);
+
+    // Inserts complete 16-token blocks of `tokens` mapped to `full_block_ids`.
+    // Optional `swa_block_table` (ring-indexed by logical_blk % swa_ring_blocks) records
+    // live SWA tail blocks + their generations for zero-recompute hybrid prefix reuse.
+    [[nodiscard]] core::Status insert_prefix(
+        std::span<const int32_t> tokens,
+        std::span<const int32_t> full_block_ids,
+        std::span<const int32_t> swa_block_table = {});
+
+    // Evicts up to `count` oldest unreferenced (active_refs == 0) leaf nodes in LRU order,
+    // releasing their cached marks back to PagedKvManager. Returns number of evicted blocks.
+    uint32_t evict_lru_blocks(uint32_t count);
+
+    // Invoked when PagedKvManager evicts a physical full block directly under pool pressure.
+    void on_block_evicted(int32_t full_block_id);
+
+    void clear();
+
+    [[nodiscard]] RadixTreeStats stats() const noexcept;
+    [[nodiscard]] size_t         cached_block_count() const noexcept { return node_count_; }
+
+private:
+    struct Node {
+        uint64_t                                          block_hash    = 0;
+        std::array<int32_t, kernels::kKvBlockSize>        tokens{};
+        int32_t                                           full_block_id = -1;
+        uint64_t                                          full_gen      = 0;
+        int32_t                                           swa_block_id  = -1;
+        uint64_t                                          swa_gen       = 0;
+        uint64_t                                          lru_tick      = 0;
+        Node*                                             parent        = nullptr;
+        // Bucketed by 64-bit hash so hash collisions coexist cleanly without clobbering!
+        std::unordered_map<uint64_t, std::vector<std::unique_ptr<Node>>> children;
+    };
+
+    void detach_and_unmark_subtree(Node* node, bool skip_unmark_id = false, int32_t already_evicted_id = -1);
+    void collect_evictable_leaves(Node* node, std::vector<Node*>& out) const;
+    void remove_node_from_parent(Node* node);
+
+    PagedKvManager*                       kv_manager_ = nullptr;
+    BlockHashFn                           hash_fn_;
+    std::unique_ptr<Node>                 root_;
+    std::unordered_map<int32_t, Node*>    block_to_node_;
+    size_t                                node_count_ = 0;
+    uint64_t                              tick_       = 1;
+    RadixTreeStats                        stats_{};
+};
+
+} // namespace valinor::engine::kv

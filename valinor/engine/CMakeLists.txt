@@ -1,7 +1,19 @@
 # valinor/engine — Clean-room GPU & model execution engine (ADR-0002, ADR-0003)
-# Links ONLY valinor::core and (when VALINOR_ENABLE_HIP=ON) valinor::amdhip64.
+# libvalinor_engine links ONLY valinor::core, header-only valinor::json, and
+# (when VALINOR_ENABLE_HIP=ON) valinor::amdhip64 — ZERO HTTP, ZERO UI.
 
 add_library(valinor_engine STATIC
+    src/hooks.cpp
+    src/kv/paged_kv_manager.cpp
+    src/kv/kv_pool_buffers.cpp
+    src/kv/radix_prefix_tree.cpp
+    src/blocks/norm_block.cpp
+    src/blocks/attention_block.cpp
+    src/blocks/dense_ffn_block.cpp
+    src/blocks/lm_head_block.cpp
+    src/model_runner.cpp
+    src/parity.cpp
+    src/models/muse_glimmer.cpp
     src/runtime/hip_raii.cpp
     src/runtime/vram_planner.cpp
     src/runtime/vram_allocator.cpp
@@ -31,6 +43,7 @@ target_link_libraries(valinor_engine
     PUBLIC
         valinor::core
     PRIVATE
+        valinor::json
         valinor::build_flags
 )
 
@@ -98,4 +111,22 @@ if(VALINOR_ENABLE_HIP)
 
     valinor_add_hip_sources(valinor_engine PRIVATE ${_valinor_hip_kernel_sources})
     message(STATUS "[Valinor] Enabled M1 QuantTrait TUs: ${_valinor_enabled_list_msg}")
+endif()
+
+# Thin CLI binary (valinor-engine): --valinor-auto-dry-run, greedy/sampling decode, --parity-check
+add_executable(valinor-engine
+    src/cli/main.cpp
+)
+
+target_link_libraries(valinor-engine
+    PRIVATE
+        valinor::engine
+        valinor::core
+        valinor::json
+        valinor::httplib
+        valinor::build_flags
+)
+
+if(WIN32)
+    target_link_libraries(valinor-engine PRIVATE ws2_32)
 endif()

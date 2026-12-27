@@ -1,0 +1,1999 @@
+#include "valinor/engine/models/muse_glimmer.hpp"
+
+#include "valinor/core/gguf.hpp"
+#include "valinor/core/log.hpp"
+#include "valinor/engine/kernels/fused_ops.hpp"
+#include "valinor/engine/kernels/gemm.hpp"
+#include "valinor/engine/kernels/paged_attention.hpp"
+#include "valinor/engine/kernels/quant_repack.hpp"
+#include "valinor/engine/kernels/tp_sampler.hpp"
+#include "valinor/engine/runtime/hip_raii.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <string>
+
+namespace valinor::engine::models {
+
+namespace {
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+
+constexpr uint32_t kGraphTagSingleDecode  = 1u;
+constexpr uint32_t kGraphTagSingleVerify  = 2u;
+constexpr uint32_t kGraphTagTpSegEmbed    = 100u;
+constexpr uint32_t kGraphTagTpSegAttnBase = 1000u;
+constexpr uint32_t kGraphTagTpSegFfnBase  = 2000u;
+constexpr uint32_t kGraphTagTpSegLmHead   = 3000u;
+
+bool ends_with(std::string_view str, std::string_view suffix) noexcept {
+    return str.size() >= suffix.size() &&
+           str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::optional<int32_t> find_token_id_by_suffix(
+    const core::GgufShardedModel& gguf,
+    std::string_view suffix) noexcept {
+    if (gguf.shards.empty()) {
+        return std::nullopt;
+    }
+    for (const auto& [k, v] : gguf.shards[0].kv) {
+        if (ends_with(k, suffix)) {
+            if (auto u = v.as_uint(); u.has_value()) {
+                return static_cast<int32_t>(*u);
+            }
+            if (auto i = v.as_int(); i.has_value()) {
+                return static_cast<int32_t>(*i);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+uint64_t align_up_256(uint64_t bytes) noexcept {
+    return (bytes + 255ull) & ~255ull;
+}
+
+bool is_col_slice_block_aligned(
+    kernels::QuantId quant,
+    uint32_t col_start,
+    uint32_t col_count) noexcept {
+    const uint32_t bs = kernels::gguf_quant_block_size(quant);
+    if (bs == 0u) {
+        return false;
+    }
+    return (col_start % bs == 0u) && (col_count % bs == 0u);
+}
+
+kernels::QuantId effective_col_slice_quant(
+    kernels::QuantId quant,
+    uint32_t col_start,
+    uint32_t col_count) noexcept {
+    if (is_col_slice_block_aligned(quant, col_start, col_count)) {
+        return quant;
+    }
+    // Exact sub-block fallback for tiny/asymmetric row-parallel slices (F16 preserves K-quant values losslessly)
+    return kernels::QuantId::F16;
+}
+
+core::Status read_tensor_bytes(
+    const core::GgufShardedModel& gguf,
+    const core::IFileSystem& io,
+    const core::GgufTensorInfo& info,
+    std::vector<uint8_t>& out_buf) {
+    if (info.shard_index >= gguf.shards.size()) {
+        return core::Status::Error(core::ErrorCode::CorruptFormat, "tensor shard_index out of range: " + info.name);
+    }
+    const auto& shard_path = gguf.shards[info.shard_index].path;
+    auto res = io.read_range(shard_path, info.file_offset, static_cast<size_t>(info.byte_size));
+    if (!res.ok()) {
+        return res.status();
+    }
+    out_buf = std::move(res.value());
+    if (out_buf.size() < info.byte_size) {
+        return core::Status::Error(core::ErrorCode::CorruptFormat, "short read for tensor: " + info.name);
+    }
+    return core::Status::Ok();
+}
+
+core::Status upload_bytes_to_device(
+    int device_id,
+    void* dst_dev,
+    const void* src_host,
+    size_t bytes) {
+    if (bytes == 0u) {
+        return core::Status::Ok();
+    }
+    auto guard = runtime::HipDeviceGuard::make(device_id);
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipError_t err = hipMemcpy(dst_dev, src_host, bytes, hipMemcpyHostToDevice);
+    if (err != hipSuccess) {
+        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+    }
+    return core::Status::Ok();
+}
+
+core::Result<const float*> load_norm_f32(
+    const core::GgufShardedModel& gguf,
+    const core::IFileSystem& io,
+    std::string_view tensor_name,
+    uint32_t expected_len,
+    bool required,
+    runtime::VramArena& arena,
+    int device_id,
+    std::vector<uint8_t>& raw_buf) {
+    const auto* info = gguf.find_tensor(tensor_name);
+    if (info == nullptr) {
+        if (required) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "missing required norm tensor: " + std::string(tensor_name));
+        }
+        return static_cast<const float*>(nullptr);
+    }
+    if (info->n_dims < 1u || info->dims[0] != expected_len) {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "norm tensor shape mismatch for " + std::string(tensor_name));
+    }
+    if (auto st = read_tensor_bytes(gguf, io, *info, raw_buf); !st.ok()) {
+        return st;
+    }
+
+    std::vector<float> f32(expected_len, 0.0f);
+    if (info->quant_type == core::GgufQuantType::F32) {
+        std::memcpy(f32.data(), raw_buf.data(), static_cast<size_t>(expected_len) * sizeof(float));
+    } else if (info->quant_type == core::GgufQuantType::F16) {
+        const auto* src = reinterpret_cast<const uint16_t*>(raw_buf.data());
+        for (uint32_t i = 0u; i < expected_len; ++i) {
+            f32[i] = kernels::f16_to_f32(src[i]);
+        }
+    } else if (info->quant_type == core::GgufQuantType::BF16) {
+        const auto* src = reinterpret_cast<const uint16_t*>(raw_buf.data());
+        for (uint32_t i = 0u; i < expected_len; ++i) {
+            f32[i] = kernels::bf16_to_f32(src[i]);
+        }
+    } else {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "unsupported norm tensor dtype for " + std::string(tensor_name));
+    }
+
+    const uint64_t bytes = static_cast<uint64_t>(expected_len) * sizeof(float);
+    auto slice = arena.alloc_static_weight(bytes);
+    if (!slice.ok()) {
+        return slice.status();
+    }
+    if (auto st = upload_bytes_to_device(device_id, slice.value().ptr, f32.data(), static_cast<size_t>(bytes));
+        !st.ok()) {
+        return st;
+    }
+    return static_cast<const float*>(slice.value().ptr);
+}
+
+core::Result<kernels::WeightTensor> load_row_sharded_matrix(
+    const core::GgufTensorInfo& info,
+    std::span<const uint8_t> raw_bytes,
+    uint32_t row_start,
+    uint32_t row_end,
+    uint32_t cols,
+    runtime::VramArena& arena,
+    int device_id,
+    std::vector<uint8_t>& repack_buf) {
+    const kernels::QuantId quant = kernels::quant_id_from_gguf(info.quant_type);
+    if (!kernels::is_m1_active_quant(quant) || !kernels::is_quant_compiled(quant)) {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "tensor '" + info.name + "' uses uncompiled/unsupported quant");
+    }
+    const uint32_t slice_rows = row_end - row_start;
+    if (slice_rows == 0u) {
+        return kernels::WeightTensor{};
+    }
+    const uint64_t out_bytes = kernels::repacked_matrix_bytes(quant, slice_rows, cols);
+    repack_buf.resize(static_cast<size_t>(out_bytes));
+    if (auto st = kernels::repack_gguf_rows_to_tile32x256(
+            quant, raw_bytes, row_start, row_end, cols, repack_buf); !st.ok()) {
+        return st;
+    }
+    auto slice = arena.alloc_static_weight(out_bytes);
+    if (!slice.ok()) {
+        return slice.status();
+    }
+    if (auto st = upload_bytes_to_device(device_id, slice.value().ptr, repack_buf.data(), static_cast<size_t>(out_bytes));
+        !st.ok()) {
+        return st;
+    }
+    return kernels::WeightTensor::make_repacked(slice.value().ptr, slice_rows, cols, quant);
+}
+
+core::Result<kernels::WeightTensor> load_col_sharded_matrix(
+    const core::GgufTensorInfo& info,
+    std::span<const uint8_t> raw_bytes,
+    uint32_t rows,
+    uint32_t col_start,
+    uint32_t col_end,
+    uint32_t total_cols,
+    runtime::VramArena& arena,
+    int device_id,
+    std::vector<uint8_t>& slice_raw_buf,
+    std::vector<uint8_t>& repack_buf) {
+    const kernels::QuantId src_quant = kernels::quant_id_from_gguf(info.quant_type);
+    if (!kernels::is_m1_active_quant(src_quant) || !kernels::is_quant_compiled(src_quant)) {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "tensor '" + info.name + "' uses uncompiled/unsupported quant");
+    }
+    const uint32_t col_count = col_end - col_start;
+    if (col_count == 0u) {
+        return kernels::WeightTensor{};
+    }
+
+    const uint64_t src_row_bytes = kernels::raw_gguf_row_bytes(src_quant, total_cols);
+    const kernels::QuantId eff_quant = effective_col_slice_quant(src_quant, col_start, col_count);
+
+    if (eff_quant == src_quant) {
+        // Fast zero-loss raw block-aligned column slice
+        const uint32_t bs          = kernels::gguf_quant_block_size(src_quant);
+        const uint32_t bb          = kernels::gguf_quant_block_bytes(src_quant);
+        const uint64_t byte_off    = static_cast<uint64_t>(col_start / bs) * bb;
+        const uint64_t slice_row_b = static_cast<uint64_t>(col_count / bs) * bb;
+        slice_raw_buf.resize(static_cast<size_t>(rows * slice_row_b));
+        for (uint32_t r = 0u; r < rows; ++r) {
+            std::memcpy(
+                slice_raw_buf.data() + static_cast<size_t>(r) * slice_row_b,
+                raw_bytes.data() + static_cast<size_t>(r) * src_row_bytes + byte_off,
+                static_cast<size_t>(slice_row_b));
+        }
+    } else {
+        // Exact sub-block column slice via FP32 dequant -> F16 lossless repack
+        if (!kernels::is_quant_compiled(kernels::QuantId::F16)) {
+            return core::Status::Error(
+                core::ErrorCode::UnsupportedFormat,
+                "F16 quant must be compiled for sub-block TP column slicing of " + info.name);
+        }
+        std::vector<float> row_f32(total_cols, 0.0f);
+        const uint64_t slice_row_b = static_cast<uint64_t>(col_count) * sizeof(uint16_t);
+        slice_raw_buf.resize(static_cast<size_t>(rows * slice_row_b));
+        for (uint32_t r = 0u; r < rows; ++r) {
+            auto row_span = raw_bytes.subspan(
+                static_cast<size_t>(r) * src_row_bytes,
+                static_cast<size_t>(src_row_bytes));
+            if (auto st = kernels::dequantize_gguf_row_f32(src_quant, row_span, total_cols, row_f32); !st.ok()) {
+                return st;
+            }
+            auto* dst_u16 = reinterpret_cast<uint16_t*>(
+                slice_raw_buf.data() + static_cast<size_t>(r) * slice_row_b);
+            for (uint32_t c = 0u; c < col_count; ++c) {
+                dst_u16[c] = kernels::f32_to_f16(row_f32[col_start + c]);
+            }
+        }
+    }
+
+    const uint64_t out_bytes = kernels::repacked_matrix_bytes(eff_quant, rows, col_count);
+    repack_buf.resize(static_cast<size_t>(out_bytes));
+    if (auto st = kernels::repack_gguf_rows_to_tile32x256(
+            eff_quant, slice_raw_buf, 0u, rows, col_count, repack_buf); !st.ok()) {
+        return st;
+    }
+    auto slice = arena.alloc_static_weight(out_bytes);
+    if (!slice.ok()) {
+        return slice.status();
+    }
+    if (auto st = upload_bytes_to_device(device_id, slice.value().ptr, repack_buf.data(), static_cast<size_t>(out_bytes));
+        !st.ok()) {
+        return st;
+    }
+    return kernels::WeightTensor::make_repacked(slice.value().ptr, rows, col_count, eff_quant);
+}
+
+#endif // VALINOR_HAS_HIP
+
+} // namespace
+
+core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)cfg;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "MuseGlimmerRunner::load requires VALINOR_ENABLE_HIP=ON");
+#else
+    if (auto st = cfg.world.validate(); !st.ok()) {
+        return st;
+    }
+
+    // 1. Read GGUF metadata & tensor directory (skip huge tokenizer string arrays)
+    core::RealFileSystem io;
+    core::GgufReadOptions read_opts{};
+    read_opts.skip_large_arrays      = true;
+    read_opts.large_array_threshold  = 1024u;
+    read_opts.validate_tensor_bounds = true;
+
+    auto gguf_res = core::read_gguf_sharded(cfg.model_path, read_opts, &io);
+    if (!gguf_res.ok()) {
+        return gguf_res.status();
+    }
+    const auto& gguf    = gguf_res.value();
+    const auto  summary = core::summarize_gguf_model(gguf);
+
+    if (summary.architecture != "muse-glimmer") {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "MuseGlimmerRunner expects architecture 'muse-glimmer', got '" + summary.architecture + "'");
+    }
+    if (summary.block_count == 0u || summary.embedding_length == 0u ||
+        summary.feed_forward_length == 0u || summary.head_count == 0u ||
+        summary.head_count_kv == 0u || summary.vocab_size == 0u) {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "MuseGlimmerRunner: GGUF missing required model dimensions");
+    }
+
+    // 2. Populate ModelSpec
+    ModelSpec sp{};
+    sp.architecture        = summary.architecture;
+    sp.model_name          = summary.model_name.empty() ? cfg.model_path.filename().string() : summary.model_name;
+    sp.n_layers            = summary.block_count;
+    sp.hidden_size         = summary.embedding_length;
+    sp.ffn_size            = summary.feed_forward_length;
+    sp.n_head_q            = summary.head_count;
+    sp.n_head_kv           = summary.head_count_kv;
+    sp.head_dim            = (summary.key_length > 0u) ? summary.key_length : (sp.hidden_size / sp.n_head_q);
+    sp.rope_dim            = (summary.rope_dimension_count > 0u) ? summary.rope_dimension_count : sp.head_dim;
+    sp.vocab_size          = summary.vocab_size;
+    sp.max_ctx             = (cfg.max_ctx > 0u) ? cfg.max_ctx
+                                                : std::min<uint32_t>(summary.context_length > 0u ? summary.context_length : 4096u, 32768u);
+    sp.swa_window          = summary.sliding_window;
+    sp.rms_eps             = (summary.rms_norm_eps > 0.0) ? static_cast<float>(summary.rms_norm_eps) : 1e-5f;
+    sp.rope_freq_base      = (summary.rope_freq_base > 0.0) ? static_cast<float>(summary.rope_freq_base) : 500000.0f;
+    sp.rope_freq_base_swa  = sp.rope_freq_base;
+    if (const auto* fbswa = gguf.find_kv("muse-glimmer.rope.freq_base_swa")) {
+        if (auto d = fbswa->as_double(); d.has_value() && *d > 0.0) {
+            sp.rope_freq_base_swa = static_cast<float>(*d);
+        }
+    }
+    sp.logit_scale         = (summary.logit_scale > 0.0) ? static_cast<float>(summary.logit_scale) : 1.0f;
+    sp.final_logit_softcap = (summary.final_logit_softcap > 0.0) ? static_cast<float>(summary.final_logit_softcap) : 0.0f;
+
+    sp.sliding_window_pattern.assign(sp.n_layers, sp.swa_window > 0u);
+    if (const auto* swp = gguf.find_kv("muse-glimmer.attention.sliding_window_pattern")) {
+        if (const auto* arr = swp->as_array(); arr != nullptr && arr->elements.size() == sp.n_layers) {
+            for (uint32_t l = 0u; l < sp.n_layers; ++l) {
+                if (auto b = arr->elements[l].as_bool(); b.has_value()) {
+                    sp.sliding_window_pattern[l] = *b && (sp.swa_window > 0u);
+                }
+            }
+        }
+    }
+
+    // Day-1 LoopConfig (GGUF metadata or explicit load override)
+    if (cfg.use_loop_override) {
+        sp.loop_config = cfg.loop_override;
+    } else if (summary.has_loop_metadata) {
+        sp.loop_config.loop_start = summary.loop_start;
+        sp.loop_config.loop_end   = summary.loop_end;
+        sp.loop_config.loop_count = summary.loop_default_count;
+        if (auto m = parse_loop_kv_mode(summary.loop_kv_mode); m.has_value()) {
+            sp.loop_config.kv_mode = *m;
+        }
+    }
+    if (auto st = sp.loop_config.validate(sp.n_layers); !st.ok()) {
+        return st;
+    }
+
+    if (auto bos = find_token_id_by_suffix(gguf, ".bos_token_id"); bos.has_value()) {
+        sp.bos_token_id = *bos;
+    }
+    if (auto eos = find_token_id_by_suffix(gguf, ".eos_token_id"); eos.has_value()) {
+        sp.eos_token_id = *eos;
+    }
+
+    // 3. Build linear layer execution schedule (zero overhead when loop_count == 1)
+    schedule_.clear();
+    if (!sp.loop_config.is_active()) {
+        schedule_.reserve(sp.n_layers);
+        for (uint32_t l = 0u; l < sp.n_layers; ++l) {
+            schedule_.push_back(LayerStep{l, 0u, l});
+        }
+    } else {
+        for (uint32_t l = 0u; l < sp.loop_config.loop_start; ++l) {
+            schedule_.push_back(LayerStep{l, 0u, sp.loop_config.kv_slot_for(l, 0u, sp.n_layers)});
+        }
+        for (uint32_t iter = 0u; iter < sp.loop_config.loop_count; ++iter) {
+            for (uint32_t l = sp.loop_config.loop_start; l < sp.loop_config.loop_end; ++l) {
+                schedule_.push_back(LayerStep{l, iter, sp.loop_config.kv_slot_for(l, iter, sp.n_layers)});
+            }
+        }
+        for (uint32_t l = sp.loop_config.loop_end; l < sp.n_layers; ++l) {
+            schedule_.push_back(LayerStep{l, 0u, sp.loop_config.kv_slot_for(l, 0u, sp.n_layers)});
+        }
+    }
+
+    // 4. Compute arbitrary-N TP head, FFN, and vocab sharding plans
+    const uint32_t world_size = cfg.world.world_size;
+    auto kv_map_res = runtime::compute_kv_head_mapping(sp.n_head_q, sp.n_head_kv, world_size);
+    if (!kv_map_res.ok()) {
+        return kv_map_res.status();
+    }
+    const auto& kv_map = kv_map_res.value();
+
+    const auto shard_weights = cfg.world.shard_weights();
+    const uint64_t ffn_align = (sp.ffn_size >= static_cast<uint64_t>(world_size) * 256ull) ? 256ull : 32ull;
+    auto ffn_shards_res = runtime::compute_calibrated_shards(sp.ffn_size, ffn_align, shard_weights);
+    if (!ffn_shards_res.ok()) {
+        return ffn_shards_res.status();
+    }
+    const auto& ffn_shards = ffn_shards_res.value();
+
+    const uint64_t vocab_align = (sp.vocab_size >= static_cast<uint64_t>(world_size) * 32ull) ? 32ull : 1ull;
+    auto vocab_shards_res = runtime::compute_calibrated_shards(sp.vocab_size, vocab_align, shard_weights);
+    if (!vocab_shards_res.ok()) {
+        return vocab_shards_res.status();
+    }
+    const auto& vocab_shards = vocab_shards_res.value();
+
+    // 5. Create TpWorld
+    max_batch_tokens_    = std::max<uint32_t>(16u, cfg.max_prefill_chunk);
+    max_lm_tokens_       = 16u;
+    max_full_blocks_seq_ = (sp.max_ctx + kernels::kKvBlockSize - 1u) / kernels::kKvBlockSize + 4u;
+    grammar_mask_words_  = (sp.vocab_size + 31u) / 32u;
+
+    runtime::TpWorldOptions tp_opts{};
+    tp_opts.max_allreduce_bytes = std::max<size_t>(
+        4ULL * 1024 * 1024,
+        static_cast<size_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float));
+    tp_opts.enable_p2p = true;
+    auto tp_res = runtime::TpWorld::create(cfg.world, tp_opts);
+    if (!tp_res.ok()) {
+        return tp_res.status();
+    }
+    tp_world_ = std::move(tp_res.value());
+
+    // 6. Build PagedKvConfig (shared logical manager across all ranks)
+    const uint32_t total_kv_slots = sp.loop_config.total_kv_layer_slots(sp.n_layers);
+    kv::PagedKvConfig kv_cfg{};
+    kv_cfg.n_layers   = total_kv_slots;
+    kv_cfg.n_head_kv  = sp.n_head_kv; // Per-rank pools override n_head_kv with local count below
+    kv_cfg.head_dim   = sp.head_dim;
+    kv_cfg.k_dtype    = cfg.kv_k_dtype;
+    kv_cfg.v_dtype    = cfg.kv_v_dtype;
+    kv_cfg.block_size = kernels::kKvBlockSize;
+    kv_cfg.swa_window = sp.swa_window;
+    kv_cfg.layer_is_swa.resize(total_kv_slots, false);
+    kv_cfg.layer_backing.assign(total_kv_slots, cfg.kv_backing);
+
+    for (const auto& step : schedule_) {
+        kv_cfg.layer_is_swa[step.kv_slot] = sp.sliding_window_pattern[step.layer_idx];
+    }
+    // Leave generous block slack for multi-turn RadixPrefixTree caching alongside active sequences
+    kv_cfg.total_full_blocks = kv_cfg.has_full_layers() ? (max_full_blocks_seq_ + 32u) : 0u;
+    const uint32_t swa_ring  = kv_cfg.swa_ring_blocks();
+    kv_cfg.total_swa_blocks  = (swa_ring > 0u) ? (swa_ring * 4u) : 0u;
+
+    auto kv_mgr_res = kv::PagedKvManager::create(kv_cfg);
+    if (!kv_mgr_res.ok()) {
+        return kv_mgr_res.status();
+    }
+    kv_manager_ = std::move(kv_mgr_res.value());
+    prefix_tree_.attach_kv_manager(&kv_manager_);
+
+    // Record drafter tap layers
+    tap_layer_to_slot_.clear();
+    for (uint32_t idx = 0u; idx < static_cast<uint32_t>(cfg.tap_layers.size()); ++idx) {
+        tap_layer_to_slot_[cfg.tap_layers[idx]] = idx;
+    }
+
+    // Verify required global tensors exist
+    const auto* embd_info = gguf.find_tensor("token_embd.weight");
+    if (embd_info == nullptr) {
+        return core::Status::Error(core::ErrorCode::CorruptFormat, "missing token_embd.weight");
+    }
+    const auto* lm_info = gguf.find_tensor("output.weight");
+    if (lm_info == nullptr) {
+        lm_info = embd_info; // Tied embeddings fallback
+    }
+
+    // 7. Compute exact per-rank VramZoneBudget and construct each rank's VramArena
+    ranks_.clear();
+    ranks_.resize(world_size);
+
+    for (uint32_t r = 0u; r < world_size; ++r) {
+        auto& rs       = ranks_[r];
+        rs.rank        = r;
+        rs.device_id   = cfg.world.ranks[r].device_id;
+        rs.kv_assign   = kv_map.ranks[r];
+        rs.ffn_shard   = ffn_shards[r];
+        rs.vocab_shard = vocab_shards[r];
+        rs.graph_cache = runtime::GraphCache(cfg.enable_graphs);
+        rs.layers.resize(sp.n_layers);
+
+        const uint32_t q_dim_local   = rs.kv_assign.q_head_count * sp.head_dim;
+        const uint32_t kv_dim_local  = rs.kv_assign.kv_head_count * sp.head_dim;
+        const uint32_t ffn_local     = static_cast<uint32_t>(rs.ffn_shard.count());
+        const uint32_t vocab_local   = static_cast<uint32_t>(rs.vocab_shard.count());
+
+        // StaticWeights exact sum
+        uint64_t static_b = 65536ull;
+        const auto embd_q = kernels::quant_id_from_gguf(embd_info->quant_type);
+        const auto lm_q   = kernels::quant_id_from_gguf(lm_info->quant_type);
+        static_b += align_up_256(kernels::repacked_matrix_bytes(embd_q, sp.vocab_size, sp.hidden_size));
+        static_b += align_up_256(static_cast<uint64_t>(sp.hidden_size) * sizeof(float)); // output_norm
+        if (vocab_local > 0u) {
+            static_b += align_up_256(kernels::repacked_matrix_bytes(lm_q, vocab_local, sp.hidden_size));
+        }
+
+        size_t max_gemm_scratch = 0u;
+        size_t max_fa2_scratch  = 0u;
+        if (vocab_local > 0u) {
+            for (uint32_t t_chk : {1u, 16u, max_batch_tokens_}) {
+                max_gemm_scratch = std::max(
+                    max_gemm_scratch,
+                    kernels::gemm_required_scratch_bytes(vocab_local, sp.hidden_size, t_chk));
+            }
+        }
+
+        for (uint32_t l = 0u; l < sp.n_layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            // 4 FP32 hidden norms + 2 FP32 head norms
+            static_b += 4ull * align_up_256(static_cast<uint64_t>(sp.hidden_size) * sizeof(float));
+            static_b += 2ull * align_up_256(static_cast<uint64_t>(sp.head_dim) * sizeof(float));
+
+            auto add_row_mat = [&](const std::string& name, uint32_t rows_l, uint32_t cols_l) -> core::Status {
+                const auto* ti = gguf.find_tensor(name);
+                if (ti == nullptr) {
+                    return core::Status::Error(core::ErrorCode::CorruptFormat, "missing tensor: " + name);
+                }
+                const auto q = kernels::quant_id_from_gguf(ti->quant_type);
+                if (!kernels::is_m1_active_quant(q)) {
+                    return core::Status::Error(core::ErrorCode::UnsupportedFormat, "unsupported quant on " + name);
+                }
+                if (rows_l > 0u) {
+                    static_b += align_up_256(kernels::repacked_matrix_bytes(q, rows_l, cols_l));
+                }
+                return core::Status::Ok();
+            };
+
+            if (auto st = add_row_mat(p + "attn_q.weight", q_dim_local, sp.hidden_size); !st.ok()) return st;
+            if (auto st = add_row_mat(p + "attn_k.weight", kv_dim_local, sp.hidden_size); !st.ok()) return st;
+            if (auto st = add_row_mat(p + "attn_v.weight", kv_dim_local, sp.hidden_size); !st.ok()) return st;
+            bool has_gate = false;
+            if (const auto* gi = gguf.find_tensor(p + "attn_gate.weight")) {
+                has_gate = true;
+                const auto gq = kernels::quant_id_from_gguf(gi->quant_type);
+                if (q_dim_local > 0u) {
+                    static_b += align_up_256(kernels::repacked_matrix_bytes(gq, q_dim_local, sp.hidden_size));
+                }
+            }
+            if (const auto* oi = gguf.find_tensor(p + "attn_output.weight")) {
+                if (q_dim_local > 0u) {
+                    const auto oq = effective_col_slice_quant(
+                        kernels::quant_id_from_gguf(oi->quant_type),
+                        rs.kv_assign.q_head_start * sp.head_dim,
+                        q_dim_local);
+                    static_b += align_up_256(kernels::repacked_matrix_bytes(oq, sp.hidden_size, q_dim_local));
+                }
+            } else {
+                return core::Status::Error(core::ErrorCode::CorruptFormat, "missing " + p + "attn_output.weight");
+            }
+
+            if (auto st = add_row_mat(p + "ffn_gate.weight", ffn_local, sp.hidden_size); !st.ok()) return st;
+            if (auto st = add_row_mat(p + "ffn_up.weight", ffn_local, sp.hidden_size); !st.ok()) return st;
+            if (const auto* di = gguf.find_tensor(p + "ffn_down.weight")) {
+                if (ffn_local > 0u) {
+                    const auto dq = effective_col_slice_quant(
+                        kernels::quant_id_from_gguf(di->quant_type),
+                        static_cast<uint32_t>(rs.ffn_shard.start),
+                        ffn_local);
+                    static_b += align_up_256(kernels::repacked_matrix_bytes(dq, sp.hidden_size, ffn_local));
+                }
+            } else {
+                return core::Status::Error(core::ErrorCode::CorruptFormat, "missing " + p + "ffn_down.weight");
+            }
+
+            for (uint32_t t_chk : {1u, 16u, max_batch_tokens_}) {
+                if (q_dim_local > 0u) {
+                    max_gemm_scratch = std::max(
+                        max_gemm_scratch,
+                        kernels::gemm_qkvg_required_scratch_bytes(
+                            q_dim_local, kv_dim_local, kv_dim_local, has_gate ? q_dim_local : 0u, sp.hidden_size, t_chk));
+                    max_gemm_scratch = std::max(
+                        max_gemm_scratch,
+                        kernels::gemm_required_scratch_bytes(sp.hidden_size, q_dim_local, t_chk));
+                }
+                if (ffn_local > 0u) {
+                    max_gemm_scratch = std::max(
+                        max_gemm_scratch,
+                        kernels::gemm_swiglu_required_scratch_bytes(ffn_local, sp.hidden_size, t_chk));
+                    max_gemm_scratch = std::max(
+                        max_gemm_scratch,
+                        kernels::gemm_required_scratch_bytes(sp.hidden_size, ffn_local, t_chk));
+                }
+            }
+            if (rs.kv_assign.q_head_count > 0u) {
+                for (uint32_t t_chk : {1u, 16u}) {
+                    const uint32_t hint = sp.sliding_window_pattern[l]
+                                              ? std::min(sp.max_ctx, sp.swa_window + t_chk)
+                                              : sp.max_ctx;
+                    max_fa2_scratch = std::max(
+                        max_fa2_scratch,
+                        kernels::paged_attention_required_scratch_bytes(
+                            t_chk, rs.kv_assign.q_head_count, sp.head_dim, hint));
+                }
+            }
+        }
+
+        // Per-rank KV pool config (uses local KV head count!)
+        kv::PagedKvConfig rank_kv_cfg = kv_cfg;
+        rank_kv_cfg.n_head_kv = std::max<uint32_t>(1u, rs.kv_assign.kv_head_count);
+        const uint64_t kv_tables_b =
+            align_up_256(static_cast<uint64_t>(max_full_blocks_seq_) * sizeof(int32_t)) +
+            align_up_256(static_cast<uint64_t>(std::max<uint32_t>(1u, swa_ring)) * sizeof(int32_t)) +
+            align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sizeof(int32_t));
+        const uint64_t state_kv_b   = rank_kv_cfg.total_vram_pool_bytes() + kv_tables_b + 65536ull;
+        const uint64_t host_kv_b    = rank_kv_cfg.total_host_mapped_pool_bytes() +
+                                      ((cfg.kv_backing == KvBackingMode::HostMappedSparse) ? 65536ull : 0ull);
+
+        const size_t vtopk_scratch = (vocab_local > 0u)
+                                         ? kernels::vtopk_local_required_scratch_bytes(max_lm_tokens_, vocab_local)
+                                         : 0u;
+        rs.gemm_scratch_b  = std::max<size_t>(max_gemm_scratch, 256u);
+        rs.fa2_scratch_b   = std::max<size_t>(max_fa2_scratch, 256u);
+        rs.vtopk_scratch_b = std::max<size_t>(vtopk_scratch, 256u);
+
+        uint64_t scratch_b = 1024ull * 1024ull;
+        scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float)); // residual
+        scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(uint16_t)); // h_norm
+        scratch_b += 3ull * align_up_256(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, q_dim_local) * sizeof(uint16_t)); // q, gate, attn_out
+        scratch_b += 2ull * align_up_256(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, kv_dim_local) * sizeof(uint16_t)); // k, v
+        scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float)); // sublayer_f32
+        scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, ffn_local) * sizeof(uint16_t)); // ffn_hidden
+        scratch_b += align_up_256(static_cast<uint64_t>(max_lm_tokens_) * std::max<uint32_t>(1u, vocab_local) * sizeof(float)); // logits
+        scratch_b += align_up_256(rs.gemm_scratch_b);
+        scratch_b += align_up_256(rs.fa2_scratch_b);
+        scratch_b += align_up_256(rs.vtopk_scratch_b);
+        scratch_b += static_cast<uint64_t>(cfg.tap_layers.size()) *
+                     align_up_256(static_cast<uint64_t>(max_lm_tokens_) * sp.hidden_size * sizeof(uint16_t));
+        // Per-step metadata arrays inside ActivationScratch
+        scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sizeof(int32_t)); // active_tokens
+        scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sizeof(int32_t)); // positions
+        scratch_b += align_up_256(16ull * sizeof(int32_t));                                    // tree_parent
+        scratch_b += align_up_256(16ull * sizeof(uint32_t));                                   // tree_mask
+        scratch_b += align_up_256(16ull * sizeof(float));                                      // draft_probs
+        scratch_b += align_up_256(static_cast<uint64_t>(std::max<uint32_t>(1u, grammar_mask_words_)) * sizeof(uint32_t));
+        scratch_b += align_up_256(static_cast<uint64_t>(std::max<uint32_t>(1u, sp.max_ctx)) * sizeof(int32_t));
+
+        constexpr uint64_t kDynamicPoolBytes = 2ull * 1024ull * 1024ull;
+        runtime::VramBudgetRequest breq{};
+        breq.static_weights_bytes     = static_b;
+        breq.state_and_kv_bytes       = state_kv_b;
+        breq.activation_scratch_bytes = scratch_b;
+        breq.min_dynamic_pool_bytes   = kDynamicPoolBytes;
+        breq.vram_reserve_bytes       = 256ull * 1024ull;
+        breq.total_vram_bytes         = static_b + state_kv_b + scratch_b + kDynamicPoolBytes + breq.vram_reserve_bytes + 65536ull;
+        breq.kv_backing_mode          = cfg.kv_backing;
+        breq.host_sparse_kv_bytes     = host_kv_b;
+
+        auto budget_res = runtime::VramZonePlanner::plan(breq);
+        if (!budget_res.ok()) {
+            return budget_res.status();
+        }
+        auto arena_res = runtime::VramArena::create(rs.device_id, budget_res.value());
+        if (!arena_res.ok()) {
+            return arena_res.status();
+        }
+        rs.arena = std::move(arena_res.value());
+
+        // Allocate KV pools & fixed-address block tables in StateAndKv
+        auto kv_bufs_res = kv::KvPoolBuffers::allocate(rank_kv_cfg, max_full_blocks_seq_, max_batch_tokens_, rs.arena);
+        if (!kv_bufs_res.ok()) {
+            return kv_bufs_res.status();
+        }
+        rs.kv_pools = std::move(kv_bufs_res.value());
+
+        // Reserve fixed-address decode/prefill activation buffers and lock decode scratch
+        auto alloc_s = [&](uint64_t bytes) -> core::Result<void*> {
+            auto sl = rs.arena.reserve_decode_scratch(std::max<uint64_t>(bytes, 256ull));
+            if (!sl.ok()) return sl.status();
+            return sl.value().ptr;
+        };
+
+        auto p_res   = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float));
+        auto p_hn    = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(uint16_t));
+        auto p_q     = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, q_dim_local) * sizeof(uint16_t));
+        auto p_k     = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, kv_dim_local) * sizeof(uint16_t));
+        auto p_v     = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, kv_dim_local) * sizeof(uint16_t));
+        auto p_g     = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, q_dim_local) * sizeof(uint16_t));
+        auto p_ao    = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, q_dim_local) * sizeof(uint16_t));
+        auto p_sub   = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float));
+        auto p_ffn   = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, ffn_local) * sizeof(uint16_t));
+        auto p_log   = alloc_s(static_cast<uint64_t>(max_lm_tokens_) * std::max<uint32_t>(1u, vocab_local) * sizeof(float));
+        auto p_gs    = alloc_s(rs.gemm_scratch_b);
+        auto p_fs    = alloc_s(rs.fa2_scratch_b);
+        auto p_vs    = alloc_s(rs.vtopk_scratch_b);
+        auto p_tok   = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * sizeof(int32_t));
+        auto p_pos   = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * sizeof(int32_t));
+        auto p_tp    = alloc_s(16ull * sizeof(int32_t));
+        auto p_tm    = alloc_s(16ull * sizeof(uint32_t));
+        auto p_dp    = alloc_s(16ull * sizeof(float));
+        auto p_gm    = alloc_s(static_cast<uint64_t>(std::max<uint32_t>(1u, grammar_mask_words_)) * sizeof(uint32_t));
+        auto p_hist  = alloc_s(static_cast<uint64_t>(std::max<uint32_t>(1u, sp.max_ctx)) * sizeof(int32_t));
+
+        if (!p_res.ok() || !p_hn.ok() || !p_q.ok() || !p_k.ok() || !p_v.ok() || !p_g.ok() ||
+            !p_ao.ok() || !p_sub.ok() || !p_ffn.ok() || !p_log.ok() || !p_gs.ok() || !p_fs.ok() ||
+            !p_vs.ok() || !p_tok.ok() || !p_pos.ok() || !p_tp.ok() || !p_tm.ok() || !p_dp.ok() ||
+            !p_gm.ok() || !p_hist.ok()) {
+            return core::Status::Error(core::ErrorCode::OutOfMemory, "failed to reserve ActivationScratch buffers");
+        }
+
+        rs.residual_f32       = static_cast<float*>(p_res.value());
+        rs.h_norm_f16         = p_hn.value();
+        rs.q_f16              = p_q.value();
+        rs.k_f16              = p_k.value();
+        rs.v_f16              = p_v.value();
+        rs.gate_f16           = p_g.value();
+        rs.attn_out_f16       = p_ao.value();
+        rs.sublayer_f32       = static_cast<float*>(p_sub.value());
+        rs.ffn_hidden_f16     = p_ffn.value();
+        rs.logits_f32         = static_cast<float*>(p_log.value());
+        rs.gemm_scratch       = p_gs.value();
+        rs.fa2_scratch        = p_fs.value();
+        rs.vtopk_scratch      = p_vs.value();
+        rs.active_tokens_dev  = static_cast<int32_t*>(p_tok.value());
+        rs.positions_dev      = static_cast<int32_t*>(p_pos.value());
+        rs.tree_parent_dev    = static_cast<int32_t*>(p_tp.value());
+        rs.tree_mask_dev      = static_cast<uint32_t*>(p_tm.value());
+        rs.draft_probs_dev    = static_cast<float*>(p_dp.value());
+        rs.grammar_mask_dev   = static_cast<uint32_t*>(p_gm.value());
+        rs.history_tokens_dev = static_cast<int32_t*>(p_hist.value());
+
+        rs.tap_bufs_f16.reserve(cfg.tap_layers.size());
+        for (size_t ti = 0; ti < cfg.tap_layers.size(); ++ti) {
+            auto pt = alloc_s(static_cast<uint64_t>(max_lm_tokens_) * sp.hidden_size * sizeof(uint16_t));
+            if (!pt.ok()) return pt.status();
+            rs.tap_bufs_f16.push_back(pt.value());
+        }
+        rs.arena.lock_decode_scratch();
+
+        auto sp_buf = runtime::StepParamsBuffer::create(rs.device_id, true);
+        if (!sp_buf.ok()) return sp_buf.status();
+        rs.step_params = std::move(sp_buf.value());
+
+        // Single pinned staging buffer for per-step metadata copies
+        const size_t meta_bytes =
+            static_cast<size_t>(max_batch_tokens_) * sizeof(int32_t) * 2u +
+            16u * (sizeof(int32_t) + sizeof(uint32_t) + sizeof(float)) +
+            static_cast<size_t>(std::max<uint32_t>(1u, grammar_mask_words_)) * sizeof(uint32_t) +
+            static_cast<size_t>(std::max<uint32_t>(1u, sp.max_ctx)) * sizeof(int32_t) + 256u;
+        auto meta_pin = runtime::HipPinnedBuffer::allocate(meta_bytes);
+        if (!meta_pin.ok()) return meta_pin.status();
+        rs.meta_pinned = std::move(meta_pin.value());
+
+        auto vt_pin = runtime::HipPinnedBuffer::allocate(
+            static_cast<size_t>(max_lm_tokens_) * sizeof(kernels::VTopKRow),
+            runtime::kCoherentPinnedMallocFlags);
+        if (!vt_pin.ok()) return vt_pin.status();
+        rs.vtopk_local_pinned = std::move(vt_pin.value());
+        {
+            auto* rows = rs.vtopk_local_pinned.host_as<kernels::VTopKRow>();
+            for (uint32_t ti = 0u; ti < max_lm_tokens_; ++ti) {
+                rows[ti] = kernels::VTopKRow{};
+            }
+        }
+
+        auto ev = runtime::HipEvent::create(rs.device_id, false);
+        if (!ev.ok()) return ev.status();
+        rs.vtopk_ready_event = std::move(ev.value());
+    }
+
+    // 8. Allocate Rank-0 coherent mailbox & VTopK merge staging
+    auto mb = runtime::CoherentMailboxBuffer::create();
+    if (!mb.ok()) return mb.status();
+    mailbox_ = std::move(mb.value());
+
+    auto vt_merged = runtime::HipPinnedBuffer::allocate(
+        static_cast<size_t>(max_lm_tokens_) * sizeof(kernels::VTopKRow),
+        runtime::kCoherentPinnedMallocFlags);
+    if (!vt_merged.ok()) return vt_merged.status();
+    vtopk_merged_pinned_ = std::move(vt_merged.value());
+
+    auto vt_ptrs = runtime::HipPinnedBuffer::allocate(
+        std::max<size_t>(64u, static_cast<size_t>(world_size) * sizeof(const kernels::VTopKRow*)),
+        runtime::kCoherentPinnedMallocFlags);
+    if (!vt_ptrs.ok()) return vt_ptrs.status();
+    vtopk_ptr_table_pinned_ = std::move(vt_ptrs.value());
+    {
+        auto** host_ptrs = vtopk_ptr_table_pinned_.host_as<const kernels::VTopKRow*>();
+        for (uint32_t r = 0u; r < world_size; ++r) {
+            host_ptrs[r] = ranks_[r].vtopk_local_pinned.device_as<const kernels::VTopKRow>();
+        }
+    }
+
+    // 9. Streamed load-time weight repacking (one tensor at a time -> ZERO peak VRAM bloat!)
+    std::vector<uint8_t> raw_buf;
+    std::vector<uint8_t> slice_buf;
+    std::vector<uint8_t> repack_buf;
+
+    // 9a. token_embd.weight (replicated across ranks for fast local embed lookup)
+    if (auto st = read_tensor_bytes(gguf, io, *embd_info, raw_buf); !st.ok()) return st;
+    for (uint32_t r = 0u; r < world_size; ++r) {
+        auto wt = load_row_sharded_matrix(
+            *embd_info, raw_buf, 0u, sp.vocab_size, sp.hidden_size,
+            ranks_[r].arena, ranks_[r].device_id, repack_buf);
+        if (!wt.ok()) return wt.status();
+        ranks_[r].W_embd = wt.value();
+    }
+
+    // 9b. output_norm.weight + split-row output.weight (LM head)
+    for (uint32_t r = 0u; r < world_size; ++r) {
+        auto on = load_norm_f32(gguf, io, "output_norm.weight", sp.hidden_size, true,
+                                ranks_[r].arena, ranks_[r].device_id, raw_buf);
+        if (!on.ok()) return on.status();
+        ranks_[r].output_norm_w = on.value();
+    }
+    if (auto st = read_tensor_bytes(gguf, io, *lm_info, raw_buf); !st.ok()) return st;
+    for (uint32_t r = 0u; r < world_size; ++r) {
+        auto& rs = ranks_[r];
+        auto wt = load_row_sharded_matrix(
+            *lm_info, raw_buf,
+            static_cast<uint32_t>(rs.vocab_shard.start),
+            static_cast<uint32_t>(rs.vocab_shard.end),
+            sp.hidden_size, rs.arena, rs.device_id, repack_buf);
+        if (!wt.ok()) return wt.status();
+
+        blocks::LmHeadConfig lcfg{};
+        lcfg.rank                = r;
+        lcfg.hidden_size         = sp.hidden_size;
+        lcfg.vocab_local         = static_cast<uint32_t>(rs.vocab_shard.count());
+        lcfg.vocab_offset        = static_cast<uint32_t>(rs.vocab_shard.start);
+        lcfg.vocab_total         = sp.vocab_size;
+        lcfg.rms_eps             = sp.rms_eps;
+        lcfg.logit_scale         = sp.logit_scale;
+        lcfg.final_logit_softcap = sp.final_logit_softcap;
+        lcfg.topk_k              = std::min<uint32_t>(kernels::kVTopKMaxK, std::max<uint32_t>(1u, lcfg.vocab_local));
+
+        blocks::LmHeadWeights lw{};
+        lw.output_norm_w_f32 = rs.output_norm_w;
+        lw.W_lm_head         = wt.value();
+        rs.lm_head           = blocks::LmHeadBlock(lcfg, lw);
+    }
+
+    // 9c. Per-layer weights streamed & TP-sliced directly into StaticWeights
+    for (uint32_t l = 0u; l < sp.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const bool is_swa   = sp.sliding_window_pattern[l];
+
+        // Load FP32 norms for all ranks
+        std::vector<const float*> attn_norms(world_size, nullptr);
+        std::vector<const float*> post_attn_norms(world_size, nullptr);
+        std::vector<const float*> ffn_norms(world_size, nullptr);
+        std::vector<const float*> post_ffw_norms(world_size, nullptr);
+        std::vector<const float*> q_norms(world_size, nullptr);
+        std::vector<const float*> k_norms(world_size, nullptr);
+
+        for (uint32_t r = 0u; r < world_size; ++r) {
+            auto an  = load_norm_f32(gguf, io, p + "attn_norm.weight", sp.hidden_size, true, ranks_[r].arena, ranks_[r].device_id, raw_buf);
+            auto pan = load_norm_f32(gguf, io, p + "post_attention_norm.weight", sp.hidden_size, false, ranks_[r].arena, ranks_[r].device_id, raw_buf);
+            auto fn  = load_norm_f32(gguf, io, p + "ffn_norm.weight", sp.hidden_size, true, ranks_[r].arena, ranks_[r].device_id, raw_buf);
+            auto pfn = load_norm_f32(gguf, io, p + "post_ffw_norm.weight", sp.hidden_size, false, ranks_[r].arena, ranks_[r].device_id, raw_buf);
+            auto qn  = load_norm_f32(gguf, io, p + "attn_q_norm.weight", sp.head_dim, false, ranks_[r].arena, ranks_[r].device_id, raw_buf);
+            auto kn  = load_norm_f32(gguf, io, p + "attn_k_norm.weight", sp.head_dim, false, ranks_[r].arena, ranks_[r].device_id, raw_buf);
+            if (!an.ok()) return an.status();
+            if (!pan.ok()) return pan.status();
+            if (!fn.ok()) return fn.status();
+            if (!pfn.ok()) return pfn.status();
+            if (!qn.ok()) return qn.status();
+            if (!kn.ok()) return kn.status();
+            attn_norms[r]      = an.value();
+            post_attn_norms[r] = pan.value();
+            ffn_norms[r]       = fn.value();
+            post_ffw_norms[r]  = pfn.value();
+            q_norms[r]         = qn.value();
+            k_norms[r]         = kn.value();
+        }
+
+        std::vector<blocks::AttentionBlockWeights> attn_w(world_size);
+        std::vector<blocks::DenseFfnWeights>       ffn_w(world_size);
+
+        // Stream Q
+        {
+            const auto* ti = gguf.find_tensor(p + "attn_q.weight");
+            if (auto st = read_tensor_bytes(gguf, io, *ti, raw_buf); !st.ok()) return st;
+            for (uint32_t r = 0u; r < world_size; ++r) {
+                const uint32_t r0 = ranks_[r].kv_assign.q_head_start * sp.head_dim;
+                const uint32_t r1 = r0 + ranks_[r].kv_assign.q_head_count * sp.head_dim;
+                auto wt = load_row_sharded_matrix(*ti, raw_buf, r0, r1, sp.hidden_size, ranks_[r].arena, ranks_[r].device_id, repack_buf);
+                if (!wt.ok()) return wt.status();
+                attn_w[r].W_q = wt.value();
+            }
+        }
+        // Stream K (supports KV-head replication when n_head_kv < world_size!)
+        {
+            const auto* ti = gguf.find_tensor(p + "attn_k.weight");
+            if (auto st = read_tensor_bytes(gguf, io, *ti, raw_buf); !st.ok()) return st;
+            for (uint32_t r = 0u; r < world_size; ++r) {
+                const uint32_t r0 = ranks_[r].kv_assign.kv_head_start * sp.head_dim;
+                const uint32_t r1 = r0 + ranks_[r].kv_assign.kv_head_count * sp.head_dim;
+                auto wt = load_row_sharded_matrix(*ti, raw_buf, r0, r1, sp.hidden_size, ranks_[r].arena, ranks_[r].device_id, repack_buf);
+                if (!wt.ok()) return wt.status();
+                attn_w[r].W_k = wt.value();
+            }
+        }
+        // Stream V
+        {
+            const auto* ti = gguf.find_tensor(p + "attn_v.weight");
+            if (auto st = read_tensor_bytes(gguf, io, *ti, raw_buf); !st.ok()) return st;
+            for (uint32_t r = 0u; r < world_size; ++r) {
+                const uint32_t r0 = ranks_[r].kv_assign.kv_head_start * sp.head_dim;
+                const uint32_t r1 = r0 + ranks_[r].kv_assign.kv_head_count * sp.head_dim;
+                auto wt = load_row_sharded_matrix(*ti, raw_buf, r0, r1, sp.hidden_size, ranks_[r].arena, ranks_[r].device_id, repack_buf);
+                if (!wt.ok()) return wt.status();
+                attn_w[r].W_v = wt.value();
+            }
+        }
+        // Stream optional attn_gate.weight
+        if (const auto* ti = gguf.find_tensor(p + "attn_gate.weight")) {
+            if (auto st = read_tensor_bytes(gguf, io, *ti, raw_buf); !st.ok()) return st;
+            for (uint32_t r = 0u; r < world_size; ++r) {
+                const uint32_t r0 = ranks_[r].kv_assign.q_head_start * sp.head_dim;
+                const uint32_t r1 = r0 + ranks_[r].kv_assign.q_head_count * sp.head_dim;
+                auto wt = load_row_sharded_matrix(*ti, raw_buf, r0, r1, sp.hidden_size, ranks_[r].arena, ranks_[r].device_id, repack_buf);
+                if (!wt.ok()) return wt.status();
+                attn_w[r].W_gate   = wt.value();
+                attn_w[r].has_gate = (r1 > r0);
+            }
+        }
+        // Stream attn_output.weight (row-parallel column shard)
+        {
+            const auto* ti = gguf.find_tensor(p + "attn_output.weight");
+            if (auto st = read_tensor_bytes(gguf, io, *ti, raw_buf); !st.ok()) return st;
+            const uint32_t total_q_dim = sp.n_head_q * sp.head_dim;
+            for (uint32_t r = 0u; r < world_size; ++r) {
+                const uint32_t c0 = ranks_[r].kv_assign.q_head_start * sp.head_dim;
+                const uint32_t c1 = c0 + ranks_[r].kv_assign.q_head_count * sp.head_dim;
+                auto wt = load_col_sharded_matrix(*ti, raw_buf, sp.hidden_size, c0, c1, total_q_dim,
+                                                  ranks_[r].arena, ranks_[r].device_id, slice_buf, repack_buf);
+                if (!wt.ok()) return wt.status();
+                attn_w[r].W_o = wt.value();
+            }
+        }
+        // Stream ffn_gate, ffn_up, ffn_down
+        {
+            const auto* ti = gguf.find_tensor(p + "ffn_gate.weight");
+            if (auto st = read_tensor_bytes(gguf, io, *ti, raw_buf); !st.ok()) return st;
+            for (uint32_t r = 0u; r < world_size; ++r) {
+                auto wt = load_row_sharded_matrix(
+                    *ti, raw_buf,
+                    static_cast<uint32_t>(ranks_[r].ffn_shard.start),
+                    static_cast<uint32_t>(ranks_[r].ffn_shard.end),
+                    sp.hidden_size, ranks_[r].arena, ranks_[r].device_id, repack_buf);
+                if (!wt.ok()) return wt.status();
+                ffn_w[r].W_gate = wt.value();
+            }
+        }
+        {
+            const auto* ti = gguf.find_tensor(p + "ffn_up.weight");
+            if (auto st = read_tensor_bytes(gguf, io, *ti, raw_buf); !st.ok()) return st;
+            for (uint32_t r = 0u; r < world_size; ++r) {
+                auto wt = load_row_sharded_matrix(
+                    *ti, raw_buf,
+                    static_cast<uint32_t>(ranks_[r].ffn_shard.start),
+                    static_cast<uint32_t>(ranks_[r].ffn_shard.end),
+                    sp.hidden_size, ranks_[r].arena, ranks_[r].device_id, repack_buf);
+                if (!wt.ok()) return wt.status();
+                ffn_w[r].W_up = wt.value();
+            }
+        }
+        {
+            const auto* ti = gguf.find_tensor(p + "ffn_down.weight");
+            if (auto st = read_tensor_bytes(gguf, io, *ti, raw_buf); !st.ok()) return st;
+            for (uint32_t r = 0u; r < world_size; ++r) {
+                auto wt = load_col_sharded_matrix(
+                    *ti, raw_buf, sp.hidden_size,
+                    static_cast<uint32_t>(ranks_[r].ffn_shard.start),
+                    static_cast<uint32_t>(ranks_[r].ffn_shard.end),
+                    sp.ffn_size, ranks_[r].arena, ranks_[r].device_id, slice_buf, repack_buf);
+                if (!wt.ok()) return wt.status();
+                ffn_w[r].W_down = wt.value();
+            }
+        }
+
+        // Bind composable blocks per rank
+        for (uint32_t r = 0u; r < world_size; ++r) {
+            auto& rs    = ranks_[r];
+            auto& layer = rs.layers[l];
+
+            attn_w[r].q_norm_w_f32 = q_norms[r];
+            attn_w[r].k_norm_w_f32 = k_norms[r];
+
+            layer.pre_attn_norm = blocks::NormBlock(blocks::NormBlockConfig{
+                nullptr, attn_norms[r], sp.hidden_size, sp.rms_eps});
+
+            blocks::AttentionBlockConfig acfg{};
+            acfg.layer_idx        = l;
+            acfg.rank             = r;
+            acfg.hidden_size      = sp.hidden_size;
+            acfg.n_head_q_local   = rs.kv_assign.q_head_count;
+            acfg.n_head_kv_local  = rs.kv_assign.kv_head_count;
+            acfg.q_head_start     = rs.kv_assign.q_head_start;
+            acfg.kv_head_start    = rs.kv_assign.kv_head_start;
+            acfg.gqa_ratio_global = kv_map.gqa_ratio;
+            acfg.head_dim         = sp.head_dim;
+            acfg.rope_dim         = sp.rope_dim;
+            acfg.swa_window       = is_swa ? sp.swa_window : 0u;
+            acfg.swa_ring_blocks  = is_swa ? swa_ring : 0u;
+            acfg.rms_eps          = sp.rms_eps;
+            acfg.freq_base        = is_swa ? sp.rope_freq_base_swa : sp.rope_freq_base;
+            acfg.freq_scale       = 1.0f;
+            acfg.attn_scale       = 0.0f; // 1 / sqrt(head_dim)
+            acfg.rope_mode        = kernels::RopeMode::NeoX;
+            acfg.k_dtype          = cfg.kv_k_dtype;
+            acfg.v_dtype          = cfg.kv_v_dtype;
+            acfg.causal           = true;
+            layer.attn            = blocks::AttentionBlock(acfg, attn_w[r]);
+
+            layer.post_attn_to_ffn = blocks::NormBlock(blocks::NormBlockConfig{
+                post_attn_norms[r], ffn_norms[r], sp.hidden_size, sp.rms_eps});
+
+            blocks::DenseFfnConfig fcfg{};
+            fcfg.layer_idx      = l;
+            fcfg.rank           = r;
+            fcfg.hidden_size    = sp.hidden_size;
+            fcfg.ffn_local_size = static_cast<uint32_t>(rs.ffn_shard.count());
+            fcfg.ffn_row_offset = static_cast<uint32_t>(rs.ffn_shard.start);
+            layer.ffn           = blocks::DenseFfnBlock(fcfg, ffn_w[r]);
+
+            layer.post_ffw_norm_w = post_ffw_norms[r];
+        }
+    }
+
+    spec_     = std::move(sp);
+    load_cfg_ = cfg;
+    loaded_   = true;
+    step_seq_ = 0u;
+    mailbox_.reset_seq(0u);
+    seq_tokens_.clear();
+    last_logits_f32_.clear();
+    return core::Status::Ok();
+#endif
+}
+
+core::Status MuseGlimmerRunner::record_single_gpu_forward(
+    RankState& rs,
+    uint32_t T,
+    uint32_t T_lm,
+    uint32_t pos_base,
+    uint32_t n_kv,
+    bool use_step_params,
+    bool run_lm_head,
+    bool is_tree_verify,
+    uint32_t n_tree_nodes,
+    bool capture_taps,
+    const SamplingConfig& sampling,
+    uint32_t history_len,
+    bool has_grammar_mask,
+    uint64_t step_seq) {
+    const auto& stream = tp_world_.stream(rs.rank);
+    const runtime::StepParams* sp_dev = use_step_params ? rs.step_params.device_ptr() : nullptr;
+
+    // 1. Token embedding lookup directly from RdnaTile32x256 -> FP32 residual
+    if (auto st = kernels::embed_lookup_repacked(
+            stream, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !st.ok()) {
+        return st;
+    }
+
+    // 2. Initial layer-0 pre-attention RMSNorm -> FP16
+    if (auto st = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
+            stream, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev); !st.ok()) {
+        return st;
+    }
+
+    blocks::AttentionScratchBuffers asc{};
+    asc.q_f16        = rs.q_f16;
+    asc.k_f16        = rs.k_f16;
+    asc.v_f16        = rs.v_f16;
+    asc.gate_f16     = rs.gate_f16;
+    asc.attn_out_f16 = rs.attn_out_f16;
+    asc.gemm_scratch = rs.gemm_scratch;
+    asc.gemm_bytes   = rs.gemm_scratch_b;
+    asc.fa2_scratch  = rs.fa2_scratch;
+    asc.fa2_bytes    = rs.fa2_scratch_b;
+
+    // 3. Static layer loop (supports Day-1 LoopConfig with zero overhead when loop_count == 1)
+    for (size_t s = 0; s < schedule_.size(); ++s) {
+        const auto& step  = schedule_[s];
+        const auto& layer = rs.layers[step.layer_idx];
+        const auto& kvp   = rs.kv_pools.layer(step.kv_slot);
+
+        blocks::AttentionForwardInputs ain{};
+        ain.x_norm_f16      = rs.h_norm_f16;
+        ain.out_partial_f32 = rs.sublayer_f32;
+        ain.k_pool_dev      = kvp.k_pool_dev;
+        ain.v_pool_dev      = kvp.v_pool_dev;
+        ain.step_params_dev = sp_dev;
+        ain.block_table_dev = kvp.is_swa ? rs.kv_pools.swa_block_table_dev()
+                                         : rs.kv_pools.full_block_table_dev();
+        ain.write_slots_dev = rs.kv_pools.write_slots_dev();
+        ain.positions_dev   = is_tree_verify ? rs.positions_dev : nullptr;
+        ain.tree_mask_dev   = is_tree_verify ? rs.tree_mask_dev : nullptr;
+        ain.T               = T;
+        ain.n_kv            = n_kv;
+        ain.pos_base        = pos_base;
+        // Identical max_n_kv_hint in graph & --no-graphs guarantees bit-identical split-KV reduction!
+        ain.max_n_kv_hint   = (T <= 16u) ? spec_.max_ctx : 0u;
+        ain.lora_hook       = load_cfg_.lora_hook;
+
+        if (auto st = layer.attn.forward_local(stream, ain, asc); !st.ok()) {
+            return st;
+        }
+
+        // M-Turn #1: post_attention_norm + residual + ffn_norm -> FP16
+        if (auto st = layer.post_attn_to_ffn.forward_m_turn(
+                stream, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T, sp_dev); !st.ok()) {
+            return st;
+        }
+
+        // Dense FFN: fused SwiGLU -> W_down
+        if (auto st = layer.ffn.forward_local(
+                stream, rs.h_norm_f16, rs.ffn_hidden_f16, rs.sublayer_f32, T,
+                rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook); !st.ok()) {
+            return st;
+        }
+
+        // M-Turn #2: post_ffw_norm + residual + optional drafter tap + next pre-norm (or output_norm!)
+        const float* next_pre_w = (s + 1u < schedule_.size())
+                                      ? rs.layers[schedule_[s + 1u].layer_idx].pre_attn_norm.config().pre_norm_w_f32
+                                      : rs.output_norm_w;
+        void* tap_f16 = nullptr;
+        if (T <= max_lm_tokens_) {
+            auto tap_it = tap_layer_to_slot_.find(step.layer_idx);
+            if (tap_it != tap_layer_to_slot_.end() &&
+                step.iter + 1u >= (spec_.loop_config.is_active() ? spec_.loop_config.loop_count : 1u)) {
+                tap_f16 = rs.tap_bufs_f16[tap_it->second];
+            }
+        }
+        blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
+            layer.post_ffw_norm_w, next_pre_w, spec_.hidden_size, spec_.rms_eps});
+        if (auto st = post_ffw_turn.forward_m_turn(
+                stream, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
+                sp_dev, tap_f16, nullptr, capture_taps); !st.ok()) {
+            return st;
+        }
+    }
+
+    if (!run_lm_head) {
+        return core::Status::Ok();
+    }
+
+    // 4. LM Head on final token (prefill) or all T tokens (decode/verify)
+    const size_t lm_tok_offset = (T > T_lm) ? static_cast<size_t>(T - T_lm) : 0u;
+    void* lm_in_f16 = static_cast<uint16_t*>(rs.h_norm_f16) + lm_tok_offset * spec_.hidden_size;
+
+    blocks::LmHeadLocalInputs lmin{};
+    lmin.residual_f32        = rs.residual_f32 + lm_tok_offset * spec_.hidden_size;
+    lmin.norm_f16_buf        = lm_in_f16;
+    lmin.logits_local_f32    = rs.logits_f32;
+    lmin.vtopk_local_dev     = rs.vtopk_local_pinned.device_as<kernels::VTopKRow>();
+    lmin.gemm_scratch        = rs.gemm_scratch;
+    lmin.gemm_scratch_bytes  = rs.gemm_scratch_b;
+    lmin.vtopk_scratch       = rs.vtopk_scratch;
+    lmin.vtopk_scratch_bytes = rs.vtopk_scratch_b;
+    lmin.step_params_dev     = sp_dev;
+    lmin.grammar_bitmask_dev = has_grammar_mask ? rs.grammar_mask_dev : nullptr;
+    lmin.T                   = T_lm;
+    lmin.skip_norm           = true; // Already fused into final layer's k_m_turn!
+    lmin.lora_hook           = load_cfg_.lora_hook;
+
+    if (auto st = rs.lm_head.forward_local_logits_and_vtopk(stream, lmin); !st.ok()) {
+        return st;
+    }
+
+    // 5. On-GPU DFS Rejection + Gumbel-Max Sampler -> CoherentMailbox (zero hipStreamSynchronize!)
+    kernels::DfsSampleParams sp{};
+    sp.vtopk_dev          = rs.vtopk_local_pinned.device_as<const kernels::VTopKRow>();
+    sp.draft_tokens_dev   = is_tree_verify ? rs.active_tokens_dev : nullptr;
+    sp.tree_parent_dev    = is_tree_verify ? rs.tree_parent_dev : nullptr;
+    sp.draft_probs_dev    = is_tree_verify ? rs.draft_probs_dev : nullptr;
+    sp.history_tokens_dev = (history_len > 0u) ? rs.history_tokens_dev : nullptr;
+    sp.step_params_dev    = sp_dev;
+    sp.mailbox_dev        = mailbox_.device_ptr();
+    sp.step_seq           = step_seq;
+    sp.T                  = T_lm;
+    sp.n_nodes            = is_tree_verify ? n_tree_nodes : 1u;
+    sp.history_len        = history_len;
+    sp.temperature        = sampling.temperature;
+    sp.top_k              = sampling.top_k;
+    sp.top_p              = sampling.top_p;
+    sp.min_p              = sampling.min_p;
+    sp.repeat_penalty     = sampling.repeat_penalty;
+    sp.presence_penalty   = sampling.presence_penalty;
+    sp.frequency_penalty  = sampling.frequency_penalty;
+    sp.rng_seed           = sampling.rng_seed;
+    sp.rng_counter        = sampling.rng_counter;
+
+    return blocks::LmHeadBlock::merge_ranks_and_sample(stream, nullptr, 1u, nullptr, sp);
+}
+
+core::Status MuseGlimmerRunner::gather_full_logits_from_ranks(uint32_t T_lm) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (T_lm == 0u) {
+        return core::Status::Ok();
+    }
+    last_logits_f32_.assign(spec_.vocab_size, 0.0f);
+    // Gather row 0 (for T_lm==1 or verify root) of final step logits
+    const size_t row_idx = 0u;
+    for (uint32_t r = 0u; r < tp_world_.world_size(); ++r) {
+        const auto& rs = ranks_[r];
+        const uint32_t v_local = static_cast<uint32_t>(rs.vocab_shard.count());
+        if (v_local == 0u) {
+            continue;
+        }
+        auto guard = runtime::HipDeviceGuard::make(rs.device_id);
+        if (!guard.ok()) {
+            return guard.status();
+        }
+        if (auto st = tp_world_.stream(r).synchronize(); !st.ok()) {
+            return st;
+        }
+        hipError_t err = hipMemcpy(
+            last_logits_f32_.data() + rs.vocab_shard.start,
+            rs.logits_f32 + row_idx * v_local,
+            static_cast<size_t>(v_local) * sizeof(float),
+            hipMemcpyDeviceToHost);
+        if (err != hipSuccess) {
+            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        }
+    }
+    return core::Status::Ok();
+#else
+    (void)T_lm;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
+#endif
+}
+
+core::Status MuseGlimmerRunner::execute_forward_batch(
+    uint32_t seq_id,
+    std::span<const int32_t> tokens,
+    std::span<const int32_t> write_slots,
+    std::span<const int32_t> full_bt,
+    std::span<const int32_t> swa_bt,
+    uint32_t start_pos,
+    uint32_t n_kv_total,
+    const SamplingConfig& sampling,
+    bool use_static_graph,
+    bool run_lm_head,
+    bool is_tree_verify,
+    const DraftTree* tree_opt,
+    bool capture_taps,
+    std::span<const uint32_t> grammar_bitmask,
+    std::span<const int32_t> history_tokens,
+    StepOutput& out_step) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)seq_id; (void)tokens; (void)write_slots; (void)full_bt; (void)swa_bt;
+    (void)start_pos; (void)n_kv_total; (void)sampling; (void)use_static_graph;
+    (void)run_lm_head; (void)is_tree_verify; (void)tree_opt; (void)capture_taps;
+    (void)grammar_bitmask; (void)history_tokens; (void)out_step;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
+#else
+    const uint32_t T            = static_cast<uint32_t>(tokens.size());
+    const uint32_t T_lm         = run_lm_head ? (is_tree_verify ? T : 1u) : 0u;
+    const uint32_t n_tree_nodes = (is_tree_verify && tree_opt != nullptr) ? tree_opt->n_nodes : 1u;
+    const uint64_t next_seq     = run_lm_head ? (++step_seq_) : step_seq_;
+    const bool     has_grammar  = !grammar_bitmask.empty();
+    const uint32_t hist_len     = static_cast<uint32_t>(std::min<size_t>(history_tokens.size(), spec_.max_ctx));
+    const bool     has_penalties =
+        (sampling.repeat_penalty != 1.0f) ||
+        (sampling.presence_penalty != 0.0f) ||
+        (sampling.frequency_penalty != 0.0f);
+
+    // 1. Upload per-step KV tables, token IDs, tree metadata, and StepParams across all ranks
+    if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+            auto& rs     = ranks_[r];
+            auto& stream = tp_world_.stream(r);
+            auto guard   = runtime::HipDeviceGuard::make(rs.device_id);
+            if (!guard.ok()) {
+                return guard.status();
+            }
+
+            if (auto u = rs.kv_pools.upload_step_tables_async(stream, full_bt, swa_bt, write_slots); !u.ok()) {
+                return u;
+            }
+
+            // Pack metadata into pinned staging and upload asynchronously
+            auto* cur_h = rs.meta_pinned.host_as<uint8_t>();
+
+            auto copy_h2d = [&](void* dst_dev, const void* src, size_t bytes) -> core::Status {
+                if (bytes == 0u) {
+                    return core::Status::Ok();
+                }
+                std::memcpy(cur_h, src, bytes);
+                hipError_t err = hipMemcpyAsync(
+                    dst_dev, cur_h, bytes, hipMemcpyHostToDevice, stream.native_handle());
+                cur_h += align_up_256(bytes);
+                if (err != hipSuccess) {
+                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                }
+                return core::Status::Ok();
+            };
+
+            if (auto c = copy_h2d(rs.active_tokens_dev, tokens.data(), T * sizeof(int32_t)); !c.ok()) return c;
+
+            if (is_tree_verify && tree_opt != nullptr) {
+                std::array<int32_t, DraftTree::kMaxNodes> pos_arr{};
+                for (uint32_t i = 0u; i < T; ++i) {
+                    pos_arr[i] = static_cast<int32_t>(start_pos + ((i < tree_opt->n_nodes) ? tree_opt->depths[i] : 0u));
+                }
+                if (auto c = copy_h2d(rs.positions_dev, pos_arr.data(), T * sizeof(int32_t)); !c.ok()) return c;
+                if (auto c = copy_h2d(rs.tree_parent_dev, tree_opt->parents.data(), T * sizeof(int32_t)); !c.ok()) return c;
+                if (auto c = copy_h2d(rs.tree_mask_dev, tree_opt->tree_masks.data(), T * sizeof(uint32_t)); !c.ok()) return c;
+                if (auto c = copy_h2d(rs.draft_probs_dev, tree_opt->draft_probs.data(), T * sizeof(float)); !c.ok()) return c;
+            }
+            if (has_grammar) {
+                const size_t gw = std::min<size_t>(grammar_bitmask.size(), grammar_mask_words_);
+                if (auto c = copy_h2d(rs.grammar_mask_dev, grammar_bitmask.data(), gw * sizeof(uint32_t)); !c.ok()) return c;
+            }
+            if (hist_len > 0u) {
+                if (auto c = copy_h2d(rs.history_tokens_dev, history_tokens.data(), hist_len * sizeof(int32_t)); !c.ok()) return c;
+            }
+
+            // Populate StepParams (static address read inside HIP Graphs!)
+            auto* sp = rs.step_params.host_ptr();
+            sp->step_seq           = next_seq;
+            sp->pos                = start_pos;
+            sp->n_kv               = n_kv_total;
+            sp->n_tokens           = T;
+            sp->n_slots            = 1u;
+            sp->seq_id             = seq_id;
+            sp->max_blocks_per_seq = max_full_blocks_seq_;
+            sp->swa_window         = spec_.swa_window;
+            sp->capture_taps       = capture_taps ? 1u : 0u;
+            sp->loop_count         = spec_.loop_config.loop_count;
+            sp->loop_iter          = 0u;
+            sp->temperature        = sampling.temperature;
+            sp->top_p              = sampling.top_p;
+            sp->min_p              = sampling.min_p;
+            sp->top_k              = sampling.top_k;
+            sp->rng_seed           = sampling.rng_seed;
+            sp->rng_counter        = sampling.rng_counter;
+            sp->use_grammar_mask   = has_grammar ? 1u : 0u;
+            sp->draft_n_nodes      = is_tree_verify ? n_tree_nodes : 1u;
+            sp->kv_block_table_dev = rs.kv_pools.full_block_table_dev();
+            sp->kv_write_slots_dev = rs.kv_pools.write_slots_dev();
+            sp->kv_seq_lens_dev    = nullptr;
+            sp->active_tokens_dev  = rs.active_tokens_dev;
+            sp->tree_parent_dev    = is_tree_verify ? rs.tree_parent_dev : nullptr;
+            sp->tree_mask_dev      = is_tree_verify ? rs.tree_mask_dev : nullptr;
+            sp->grammar_mask_dev   = has_grammar ? rs.grammar_mask_dev : nullptr;
+            sp->mailbox_dev        = mailbox_.device_ptr();
+
+            return rs.step_params.upload_async(stream);
+        }); !st.ok()) {
+        return st;
+    }
+
+    const uint32_t world_size = tp_world_.world_size();
+    const uint32_t graph_aux =
+        (has_grammar ? 1u : 0u) |
+        (has_penalties ? (2u | (hist_len << 2u)) : 0u);
+
+    // 2. Execute forward pass (N == 1 whole-model static HIP Graph vs N >= 2 per-segment static HIP Graphs)
+    if (world_size == 1u) {
+        auto& rs = ranks_[0];
+        if (use_static_graph && run_lm_head) {
+            const runtime::GraphKey key{
+                is_tree_verify ? kGraphTagSingleVerify : kGraphTagSingleDecode,
+                T,
+                graph_aux};
+            if (auto st = rs.graph_cache.execute_or_capture(
+                    key, tp_world_.stream(0), [&](runtime::HipStream&) {
+                        return record_single_gpu_forward(
+                            rs, T, T_lm, start_pos, n_kv_total,
+                            true, true, is_tree_verify, n_tree_nodes,
+                            capture_taps, sampling, hist_len, has_grammar, next_seq);
+                    }); !st.ok()) {
+                return st;
+            }
+        } else {
+            if (auto st = record_single_gpu_forward(
+                    rs, T, T_lm, start_pos, n_kv_total,
+                    true, run_lm_head, is_tree_verify, n_tree_nodes,
+                    capture_taps, sampling, hist_len, has_grammar, next_seq); !st.ok()) {
+                return st;
+            }
+        }
+    } else {
+        // Multi-rank arbitrary-N TP execution (physical BAR1 P2P, cross-gen CoherentHost, or --tp-same-gpu)
+        std::vector<float*> rank_sublayer_ptrs(world_size, nullptr);
+        for (uint32_t r = 0u; r < world_size; ++r) {
+            rank_sublayer_ptrs[r] = ranks_[r].sublayer_f32;
+        }
+
+        // Segment 0: embed lookup + layer-0 pre-norm
+        if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& rs = ranks_[r];
+                auto run_embed = [&](runtime::HipStream& s) -> core::Status {
+                    const auto* sp_dev = rs.step_params.device_ptr();
+                    if (auto e = kernels::embed_lookup_repacked(
+                            s, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
+                        return e;
+                    }
+                    return rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
+                        s, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev);
+                };
+                if (use_static_graph && run_lm_head) {
+                    const runtime::GraphKey key{kGraphTagTpSegEmbed, T, is_tree_verify ? 1u : 0u};
+                    return rs.graph_cache.execute_or_capture(key, tp_world_.stream(r), run_embed);
+                }
+                return run_embed(tp_world_.stream(r));
+            }); !st.ok()) {
+            return st;
+        }
+
+        // Per-layer Attention -> AllReduce -> M-Turn#1 + FFN -> AllReduce -> M-Turn#2
+        for (size_t s = 0; s < schedule_.size(); ++s) {
+            const auto& step = schedule_[s];
+
+            // Attention local forward per rank
+            if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+                    auto& rs = ranks_[r];
+                    auto run_attn = [&](runtime::HipStream& strm) -> core::Status {
+                        const auto& layer = rs.layers[step.layer_idx];
+                        const auto& kvp   = rs.kv_pools.layer(step.kv_slot);
+                        blocks::AttentionScratchBuffers asc{};
+                        asc.q_f16        = rs.q_f16;
+                        asc.k_f16        = rs.k_f16;
+                        asc.v_f16        = rs.v_f16;
+                        asc.gate_f16     = rs.gate_f16;
+                        asc.attn_out_f16 = rs.attn_out_f16;
+                        asc.gemm_scratch = rs.gemm_scratch;
+                        asc.gemm_bytes   = rs.gemm_scratch_b;
+                        asc.fa2_scratch  = rs.fa2_scratch;
+                        asc.fa2_bytes    = rs.fa2_scratch_b;
+
+                        blocks::AttentionForwardInputs ain{};
+                        ain.x_norm_f16      = rs.h_norm_f16;
+                        ain.out_partial_f32 = rs.sublayer_f32;
+                        ain.k_pool_dev      = kvp.k_pool_dev;
+                        ain.v_pool_dev      = kvp.v_pool_dev;
+                        ain.step_params_dev = rs.step_params.device_ptr();
+                        ain.block_table_dev = kvp.is_swa ? rs.kv_pools.swa_block_table_dev()
+                                                         : rs.kv_pools.full_block_table_dev();
+                        ain.write_slots_dev = rs.kv_pools.write_slots_dev();
+                        ain.positions_dev   = is_tree_verify ? rs.positions_dev : nullptr;
+                        ain.tree_mask_dev   = is_tree_verify ? rs.tree_mask_dev : nullptr;
+                        ain.T               = T;
+                        ain.n_kv            = n_kv_total;
+                        ain.pos_base        = start_pos;
+                        ain.max_n_kv_hint   = (T <= 16u) ? spec_.max_ctx : 0u;
+                        ain.lora_hook       = load_cfg_.lora_hook;
+                        return layer.attn.forward_local(strm, ain, asc);
+                    };
+                    if (use_static_graph && run_lm_head) {
+                        const runtime::GraphKey key{
+                            kGraphTagTpSegAttnBase + static_cast<uint32_t>(s),
+                            T,
+                            is_tree_verify ? 1u : 0u};
+                        return rs.graph_cache.execute_or_capture(key, tp_world_.stream(r), run_attn);
+                    }
+                    return run_attn(tp_world_.stream(r));
+                }); !st.ok()) {
+                return st;
+            }
+
+            // Deterministic Attention W_o AllReduce across all N ranks
+            if (auto st = blocks::AttentionBlock::allreduce_output(
+                    tp_world_, rank_sublayer_ptrs, T, spec_.hidden_size); !st.ok()) {
+                return st;
+            }
+
+            // M-Turn #1 + Dense FFN local forward per rank
+            if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+                    auto& rs = ranks_[r];
+                    auto run_ffn = [&](runtime::HipStream& strm) -> core::Status {
+                        const auto& layer  = rs.layers[step.layer_idx];
+                        const auto* sp_dev = rs.step_params.device_ptr();
+                        if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
+                                strm, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T, sp_dev); !mt.ok()) {
+                            return mt;
+                        }
+                        return layer.ffn.forward_local(
+                            strm, rs.h_norm_f16, rs.ffn_hidden_f16, rs.sublayer_f32, T,
+                            rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook);
+                    };
+                    if (use_static_graph && run_lm_head) {
+                        const runtime::GraphKey key{
+                            kGraphTagTpSegFfnBase + static_cast<uint32_t>(s),
+                            T,
+                            is_tree_verify ? 1u : 0u};
+                        return rs.graph_cache.execute_or_capture(key, tp_world_.stream(r), run_ffn);
+                    }
+                    return run_ffn(tp_world_.stream(r));
+                }); !st.ok()) {
+                return st;
+            }
+
+            // Deterministic FFN W_down AllReduce across all N ranks
+            if (auto st = blocks::DenseFfnBlock::allreduce_output(
+                    tp_world_, rank_sublayer_ptrs, T, spec_.hidden_size); !st.ok()) {
+                return st;
+            }
+
+            // M-Turn #2: post_ffw_norm + residual + optional tap + next pre-norm (or output_norm)
+            if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+                    auto& rs    = ranks_[r];
+                    auto& layer = rs.layers[step.layer_idx];
+                    const float* next_pre_w = (s + 1u < schedule_.size())
+                                                  ? rs.layers[schedule_[s + 1u].layer_idx].pre_attn_norm.config().pre_norm_w_f32
+                                                  : rs.output_norm_w;
+                    void* tap_f16 = nullptr;
+                    if (T <= max_lm_tokens_) {
+                        auto tap_it = tap_layer_to_slot_.find(step.layer_idx);
+                        if (tap_it != tap_layer_to_slot_.end() &&
+                            step.iter + 1u >= (spec_.loop_config.is_active() ? spec_.loop_config.loop_count : 1u)) {
+                            tap_f16 = rs.tap_bufs_f16[tap_it->second];
+                        }
+                    }
+                    blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
+                        layer.post_ffw_norm_w, next_pre_w, spec_.hidden_size, spec_.rms_eps});
+                    return post_ffw_turn.forward_m_turn(
+                        tp_world_.stream(r), rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
+                        rs.step_params.device_ptr(), tap_f16, nullptr, capture_taps);
+                }); !st.ok()) {
+                return st;
+            }
+        }
+
+        // Split-row LM Head + local VTopK on every rank -> rank-0 merge + GPU DFS sample
+        if (run_lm_head) {
+            const size_t lm_tok_offset = (T > T_lm) ? static_cast<size_t>(T - T_lm) : 0u;
+            if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+                    auto& rs = ranks_[r];
+                    auto run_lm = [&](runtime::HipStream& strm) -> core::Status {
+                        void* lm_in_f16 = static_cast<uint16_t*>(rs.h_norm_f16) + lm_tok_offset * spec_.hidden_size;
+                        blocks::LmHeadLocalInputs lmin{};
+                        lmin.residual_f32        = rs.residual_f32 + lm_tok_offset * spec_.hidden_size;
+                        lmin.norm_f16_buf        = lm_in_f16;
+                        lmin.logits_local_f32    = rs.logits_f32;
+                        lmin.vtopk_local_dev     = rs.vtopk_local_pinned.device_as<kernels::VTopKRow>();
+                        lmin.gemm_scratch        = rs.gemm_scratch;
+                        lmin.gemm_scratch_bytes  = rs.gemm_scratch_b;
+                        lmin.vtopk_scratch       = rs.vtopk_scratch;
+                        lmin.vtopk_scratch_bytes = rs.vtopk_scratch_b;
+                        lmin.step_params_dev     = rs.step_params.device_ptr();
+                        lmin.grammar_bitmask_dev = has_grammar ? rs.grammar_mask_dev : nullptr;
+                        lmin.T                   = T_lm;
+                        lmin.skip_norm           = true;
+                        lmin.lora_hook           = load_cfg_.lora_hook;
+                        return rs.lm_head.forward_local_logits_and_vtopk(strm, lmin);
+                    };
+                    if (use_static_graph) {
+                        const runtime::GraphKey key{kGraphTagTpSegLmHead, T_lm, graph_aux};
+                        if (auto g = rs.graph_cache.execute_or_capture(key, tp_world_.stream(r), run_lm); !g.ok()) {
+                            return g;
+                        }
+                    } else {
+                        if (auto g = run_lm(tp_world_.stream(r)); !g.ok()) {
+                            return g;
+                        }
+                    }
+                    return rs.vtopk_ready_event.record(tp_world_.stream(r));
+                }); !st.ok()) {
+                return st;
+            }
+
+            // Rank 0 waits on all ranks' coherent VTopK rows, merges, and runs GPU DFS sampler
+            auto& s0 = tp_world_.stream(0);
+            for (uint32_t r = 1u; r < world_size; ++r) {
+                if (auto ws = s0.wait(ranks_[r].vtopk_ready_event); !ws.ok()) {
+                    return ws;
+                }
+            }
+            kernels::DfsSampleParams sp{};
+            sp.vtopk_dev          = vtopk_merged_pinned_.device_as<const kernels::VTopKRow>();
+            sp.draft_tokens_dev   = is_tree_verify ? ranks_[0].active_tokens_dev : nullptr;
+            sp.tree_parent_dev    = is_tree_verify ? ranks_[0].tree_parent_dev : nullptr;
+            sp.draft_probs_dev    = is_tree_verify ? ranks_[0].draft_probs_dev : nullptr;
+            sp.history_tokens_dev = (hist_len > 0u) ? ranks_[0].history_tokens_dev : nullptr;
+            sp.step_params_dev    = ranks_[0].step_params.device_ptr();
+            sp.mailbox_dev        = mailbox_.device_ptr();
+            sp.step_seq           = next_seq;
+            sp.T                  = T_lm;
+            sp.n_nodes            = is_tree_verify ? n_tree_nodes : 1u;
+            sp.history_len        = hist_len;
+            sp.temperature        = sampling.temperature;
+            sp.top_k              = sampling.top_k;
+            sp.top_p              = sampling.top_p;
+            sp.min_p              = sampling.min_p;
+            sp.repeat_penalty     = sampling.repeat_penalty;
+            sp.presence_penalty   = sampling.presence_penalty;
+            sp.frequency_penalty  = sampling.frequency_penalty;
+            sp.rng_seed           = sampling.rng_seed;
+            sp.rng_counter        = sampling.rng_counter;
+
+            if (auto st = blocks::LmHeadBlock::merge_ranks_and_sample(
+                    s0,
+                    vtopk_ptr_table_pinned_.device_as<const kernels::VTopKRow* const>(),
+                    world_size,
+                    vtopk_merged_pinned_.device_as<kernels::VTopKRow>(),
+                    sp); !st.ok()) {
+                return st;
+            }
+        }
+    }
+
+    // 3. Synchronize / lock-free coherent mailbox readback
+    if (!run_lm_head) {
+        return tp_world_.synchronize_all();
+    }
+
+    if (auto ws = mailbox_.wait_for_seq(next_seq, std::chrono::milliseconds(15000), &tp_world_.stream(0)); !ws.ok()) {
+        return ws;
+    }
+
+    const auto* mb = mailbox_.host_ptr();
+    out_step.accepted_count = std::min<uint32_t>(mb->accepted_count, runtime::CoherentMailbox::kMaxAcceptedTokens);
+    for (uint32_t i = 0u; i < out_step.accepted_count; ++i) {
+        out_step.accepted_tokens[i] = mb->accepted_tokens[i];
+        out_step.accepted_slots[i]  = mb->accepted_slots[i];
+    }
+    out_step.next_token = (out_step.accepted_count > 0u)
+                              ? out_step.accepted_tokens[out_step.accepted_count - 1u]
+                              : mb->next_anchor_id;
+    out_step.step_seq   = next_seq;
+
+    // Optional raw full-vocab logit gather ONLY when explicitly enabled (--parity-check)
+    if (load_cfg_.capture_full_logits) {
+        if (auto st = gather_full_logits_from_ranks(T_lm); !st.ok()) {
+            return st;
+        }
+    }
+
+    return core::Status::Ok();
+#endif
+}
+
+core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
+    if (!loaded_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseGlimmerRunner not loaded");
+    }
+    if (req.tokens.empty()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "prefill: empty token sequence");
+    }
+    if (req.tokens.size() > spec_.max_ctx) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "prefill: prompt exceeds max_ctx");
+    }
+
+    if (kv_manager_.has_seq(req.seq_id)) {
+        (void)kv_manager_.free_seq(req.seq_id);
+        seq_tokens_.erase(req.seq_id);
+    }
+
+    const uint32_t total_len = static_cast<uint32_t>(req.tokens.size());
+    uint32_t prefix_matched  = 0u;
+
+    // 1. O(1) RadixPrefixTree matching (always leave at least 1 trailing token for LM head!)
+    if (req.use_prefix_cache && total_len > kernels::kKvBlockSize) {
+        auto match = prefix_tree_.match_prefix(req.tokens.subspan(0, total_len - 1u));
+        const bool can_reuse =
+            (match.matched_tokens > 0u) &&
+            (!kv_manager_.config().has_swa_layers() || match.swa_tail_valid);
+        if (can_reuse) {
+            if (auto st = kv_manager_.attach_prefix(
+                    req.seq_id,
+                    match.matched_tokens,
+                    match.full_block_ids,
+                    match.swa_block_ids,
+                    match.swa_start_logical_blk); st.ok()) {
+                prefix_matched        = match.matched_tokens;
+                prefix_reused_total_ += prefix_matched;
+            }
+        }
+    }
+
+    // 2. Chunked prefill of uncached suffix [prefix_matched, total_len) respecting SWA ring safety
+    StepOutput out{};
+    out.prefix_matched_tokens = prefix_matched;
+
+    uint32_t cursor = prefix_matched;
+    while (cursor < total_len) {
+        const uint32_t rem   = total_len - cursor;
+        const uint32_t chunk = kv_manager_.config().max_safe_prefill_chunk(
+            cursor, std::min<uint32_t>(max_batch_tokens_, rem));
+        const bool is_last_chunk = (cursor + chunk == total_len);
+
+        auto alloc = kv_manager_.allocate_slots(req.seq_id, chunk);
+        if (!alloc.ok()) {
+            return alloc.status();
+        }
+
+        if (auto st = execute_forward_batch(
+                req.seq_id,
+                req.tokens.subspan(cursor, chunk),
+                alloc.value().write_slots,
+                alloc.value().full_block_table,
+                alloc.value().swa_block_table,
+                alloc.value().start_pos,
+                alloc.value().new_len,
+                req.sampling,
+                false, // Direct async launches for prefill (ADR-0004)
+                is_last_chunk,
+                false,
+                nullptr,
+                req.capture_taps && is_last_chunk,
+                is_last_chunk ? req.grammar_bitmask : std::span<const uint32_t>{},
+                is_last_chunk ? req.history_tokens : std::span<const int32_t>{},
+                out); !st.ok()) {
+            return st;
+        }
+
+        cursor                += chunk;
+        out.prefilled_tokens  += chunk;
+        prefill_tokens_total_ += chunk;
+    }
+
+    out.seq_len_after = kv_manager_.seq_len(req.seq_id);
+
+    // 3. Track sequence token history and register complete 16-token blocks in RadixPrefixTree
+    auto& hist = seq_tokens_[req.seq_id];
+    hist.tokens.assign(req.tokens.begin(), req.tokens.end());
+    if (req.use_prefix_cache && hist.tokens.size() >= kernels::kKvBlockSize) {
+        (void)prefix_tree_.insert_prefix(
+            hist.tokens,
+            kv_manager_.full_block_table(req.seq_id),
+            kv_manager_.swa_block_table(req.seq_id));
+    }
+
+    return out;
+}
+
+core::Result<StepOutput> MuseGlimmerRunner::decode_step(const ForwardRequest& req) {
+    if (!loaded_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseGlimmerRunner not loaded");
+    }
+    if (req.tokens.size() != 1u) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "decode_step requires exactly 1 token");
+    }
+
+    // ADR-0005 hard invariant: ZERO hipMalloc / hipFree inside decode hot loop!
+    runtime::HotLoopGuard hot_guard;
+
+    const uint32_t cur_len = kv_manager_.seq_len(req.seq_id);
+    if (cur_len + 1u > spec_.max_ctx) {
+        return core::Status::Error(core::ErrorCode::OutOfMemory, "decode_step: sequence exceeded max_ctx");
+    }
+
+    auto alloc = kv_manager_.allocate_slots(req.seq_id, 1u);
+    if (!alloc.ok()) {
+        return alloc.status();
+    }
+
+    StepOutput out{};
+    if (auto st = execute_forward_batch(
+            req.seq_id,
+            req.tokens,
+            alloc.value().write_slots,
+            alloc.value().full_block_table,
+            alloc.value().swa_block_table,
+            alloc.value().start_pos,
+            alloc.value().new_len,
+            req.sampling,
+            true, // Static StepParams HIP Graph!
+            true,
+            false,
+            nullptr,
+            req.capture_taps,
+            req.grammar_bitmask,
+            req.history_tokens,
+            out); !st.ok()) {
+        return st;
+    }
+
+    out.prefilled_tokens = 1u;
+    out.seq_len_after    = alloc.value().new_len;
+    ++decode_steps_total_;
+
+    auto& hist = seq_tokens_[req.seq_id];
+    hist.tokens.push_back(req.tokens[0]);
+    if (req.use_prefix_cache && (hist.tokens.size() % kernels::kKvBlockSize) == 0u) {
+        (void)prefix_tree_.insert_prefix(
+            hist.tokens,
+            kv_manager_.full_block_table(req.seq_id),
+            kv_manager_.swa_block_table(req.seq_id));
+    }
+
+    return out;
+}
+
+core::Result<StepOutput> MuseGlimmerRunner::verify_tree(
+    uint32_t seq_id,
+    const DraftTree& tree,
+    const SamplingConfig& sampling,
+    bool capture_taps) {
+    if (!loaded_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseGlimmerRunner not loaded");
+    }
+
+    DraftTree validated = tree;
+    if (auto st = validated.finalize_and_validate(); !st.ok()) {
+        return st;
+    }
+
+    runtime::HotLoopGuard hot_guard;
+
+    const uint32_t T       = validated.pad_to;
+    const uint32_t cur_len = kv_manager_.seq_len(seq_id);
+    if (cur_len + T > spec_.max_ctx) {
+        return core::Status::Error(core::ErrorCode::OutOfMemory, "verify_tree: sequence exceeded max_ctx");
+    }
+
+    auto alloc = kv_manager_.allocate_slots(seq_id, T);
+    if (!alloc.ok()) {
+        return alloc.status();
+    }
+
+    const uint32_t base_pos = alloc.value().start_pos;
+    std::vector<int32_t> write_slots = alloc.value().write_slots;
+    for (uint32_t i = validated.n_nodes; i < T; ++i) {
+        write_slots[i] = -1; // Negative slot skips KV write for padded dummy nodes
+    }
+
+    StepOutput out{};
+    if (auto st = execute_forward_batch(
+            seq_id,
+            std::span<const int32_t>(validated.tokens.data(), T),
+            write_slots,
+            alloc.value().full_block_table,
+            alloc.value().swa_block_table,
+            base_pos,
+            base_pos + T,
+            sampling,
+            true, // Static T=16 verify HIP Graph!
+            true,
+            true,
+            &validated,
+            capture_taps,
+            {},
+            {},
+            out); !st.ok()) {
+        return st;
+    }
+
+    // Compact KV tail ONLY when a side branch was accepted (primary DFS spine == 0 launches!)
+    const std::span<const int32_t> acc_slots(out.accepted_slots.data(), out.accepted_count);
+    if (out.accepted_count > 0u && !kernels::kv_compact_tail_is_noop(acc_slots)) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+        if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& rs     = ranks_[r];
+                auto& stream = tp_world_.stream(r);
+                auto guard   = runtime::HipDeviceGuard::make(rs.device_id);
+                if (!guard.ok()) return guard.status();
+
+                auto* h_slots = rs.meta_pinned.host_as<int32_t>();
+                std::memcpy(h_slots, acc_slots.data(), acc_slots.size() * sizeof(int32_t));
+                hipError_t err = hipMemcpyAsync(
+                    rs.positions_dev, h_slots, acc_slots.size() * sizeof(int32_t),
+                    hipMemcpyHostToDevice, stream.native_handle());
+                if (err != hipSuccess) {
+                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                }
+
+                for (uint32_t l = 0u; l < rs.kv_pools.num_layers(); ++l) {
+                    const auto& kvp = rs.kv_pools.layer(l);
+                    kernels::KvCompactTailParams cp{};
+                    cp.k_pool             = kvp.k_pool_dev;
+                    cp.v_pool             = kvp.v_pool_dev;
+                    cp.block_table_dev    = kvp.is_swa ? rs.kv_pools.swa_block_table_dev()
+                                                       : rs.kv_pools.full_block_table_dev();
+                    cp.accepted_slots_dev = rs.positions_dev;
+                    cp.base_slot          = base_pos;
+                    cp.accepted_count     = out.accepted_count;
+                    cp.n_head_kv          = std::max<uint32_t>(1u, rs.kv_assign.kv_head_count);
+                    cp.head_dim           = spec_.head_dim;
+                    cp.swa_ring_blocks    = kvp.is_swa ? kv_manager_.config().swa_ring_blocks() : 0u;
+                    cp.k_dtype            = load_cfg_.kv_k_dtype;
+                    cp.v_dtype            = load_cfg_.kv_v_dtype;
+                    if (auto cs = kernels::launch_kv_compact_tail(stream, cp); !cs.ok()) {
+                        return cs;
+                    }
+                }
+                return stream.synchronize();
+            }); !st.ok()) {
+            return st;
+        }
+#endif
+    }
+
+    const uint32_t final_len = base_pos + out.accepted_count;
+    if (auto st = kv_manager_.truncate_seq(seq_id, final_len); !st.ok()) {
+        return st;
+    }
+
+    out.seq_len_after = final_len;
+    ++decode_steps_total_;
+    return out;
+}
+
+core::Result<std::vector<float>> MuseGlimmerRunner::get_last_logits_f32() const {
+    if (!loaded_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseGlimmerRunner not loaded");
+    }
+    if (!load_cfg_.capture_full_logits) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "full logit capture disabled (set EngineLoadConfig::capture_full_logits = true)");
+    }
+    return last_logits_f32_;
+}
+
+void MuseGlimmerRunner::reset_graphs() noexcept {
+    for (auto& rs : ranks_) {
+        rs.graph_cache.clear();
+    }
+}
+
+void MuseGlimmerRunner::clear_kv() noexcept {
+    prefix_tree_.clear();
+    kv_manager_.reset_all();
+    seq_tokens_.clear();
+}
+
+void MuseGlimmerRunner::free_seq(uint32_t seq_id) noexcept {
+    (void)kv_manager_.free_seq(seq_id);
+    seq_tokens_.erase(seq_id);
+}
+
+void MuseGlimmerRunner::set_graphs_enabled(bool enabled) noexcept {
+    load_cfg_.enable_graphs = enabled;
+    for (auto& rs : ranks_) {
+        rs.graph_cache.set_enabled(enabled);
+    }
+}
+
+RunnerTelemetry MuseGlimmerRunner::telemetry() const noexcept {
+    RunnerTelemetry t{};
+    t.prefill_tokens_total       = prefill_tokens_total_;
+    t.decode_steps_total         = decode_steps_total_;
+    t.prefix_reused_tokens_total = prefix_reused_total_;
+    t.swa_blocks_recycled_total  = kv_manager_.stats().swa_recycled_blocks;
+    t.hot_loop_violations        = runtime::HotLoopGuard::violation_count();
+    t.tp_allreduce               = tp_world_.allreduce_stats();
+    t.rank_vram.reserve(ranks_.size());
+    for (const auto& rs : ranks_) {
+        const auto gs = rs.graph_cache.stats();
+        t.graph_hits            += gs.hits;
+        t.graph_misses          += gs.misses;
+        t.graph_captures        += gs.captures;
+        t.graph_direct_launches += gs.direct_launches;
+        t.rank_vram.push_back(rs.arena.telemetry());
+    }
+    return t;
+}
+
+const void* MuseGlimmerRunner::tap_buffer_dev(uint32_t rank, uint32_t tap_index) const noexcept {
+    if (rank >= ranks_.size() || tap_index >= ranks_[rank].tap_bufs_f16.size()) {
+        return nullptr;
+    }
+    return ranks_[rank].tap_bufs_f16[tap_index];
+}
+
+const kernels::WeightTensor& MuseGlimmerRunner::shared_lm_head(uint32_t rank) const noexcept {
+    return ranks_.at(rank).lm_head.weights().W_lm_head;
+}
+
+const kernels::WeightTensor& MuseGlimmerRunner::shared_token_embd(uint32_t rank) const noexcept {
+    return ranks_.at(rank).W_embd;
+}
+
+} // namespace valinor::engine::models
+
+namespace valinor::engine {
+
+std::unique_ptr<IModelRunner> make_muse_glimmer_runner() {
+    return std::make_unique<models::MuseGlimmerRunner>();
+}
+
+} // namespace valinor::engine

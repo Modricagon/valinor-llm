@@ -1,0 +1,177 @@
+#pragma once
+
+#include "valinor/core/gguf.hpp"
+#include "valinor/core/result.hpp"
+#include "valinor/engine/hooks.hpp"
+#include "valinor/engine/kernels/kv_layout.hpp"
+#include "valinor/engine/runtime/step_params.hpp"
+#include "valinor/engine/runtime/tp_world.hpp"
+#include "valinor/engine/runtime/vram_allocator.hpp"
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace valinor::engine {
+
+// ---------------------------------------------------------------------------
+// Architecture-Agnostic Model Specification & Load/Forward Contracts (ADR-0004, ADR-0008)
+// ---------------------------------------------------------------------------
+struct ModelSpec {
+    std::string       architecture;
+    std::string       model_name;
+    uint32_t          n_layers            = 0;
+    uint32_t          hidden_size         = 0;
+    uint32_t          ffn_size            = 0;
+    uint32_t          n_head_q            = 0;
+    uint32_t          n_head_kv           = 0;
+    uint32_t          head_dim            = 0;
+    uint32_t          rope_dim            = 0;
+    uint32_t          vocab_size          = 0;
+    uint32_t          max_ctx             = 0;
+    uint32_t          swa_window          = 0;
+    std::vector<bool> sliding_window_pattern; // Length n_layers (true = SWA, false = Full)
+    float             rms_eps             = 1e-5f;
+    float             rope_freq_base      = 500000.0f;
+    float             rope_freq_base_swa  = 500000.0f;
+    float             logit_scale         = 1.0f;
+    float             final_logit_softcap = 0.0f;
+    LoopConfig        loop_config{};
+    int32_t           bos_token_id        = 0;
+    int32_t           eos_token_id        = 1;
+};
+
+struct SamplingConfig {
+    float    temperature       = 0.0f; // <= 0.0 => exact deterministic greedy
+    int32_t  top_k             = 0;
+    float    top_p             = 1.0f;
+    float    min_p             = 0.0f;
+    float    repeat_penalty    = 1.0f;
+    float    presence_penalty  = 0.0f;
+    float    frequency_penalty = 0.0f;
+    uint64_t rng_seed          = 0;
+    uint64_t rng_counter       = 0;
+};
+
+struct EngineLoadConfig {
+    std::filesystem::path model_path;
+    runtime::WorldConfig  world               = runtime::WorldConfig::single_gpu(0);
+    uint32_t              max_ctx             = 4096u;
+    uint32_t              max_prefill_chunk   = 512u;
+    kernels::KvDtype      kv_k_dtype          = kernels::KvDtype::F16;
+    kernels::KvDtype      kv_v_dtype          = kernels::KvDtype::F16;
+    KvBackingMode         kv_backing          = KvBackingMode::Vram;
+    bool                  enable_graphs       = true;
+    bool                  capture_full_logits = false; // Opt-in raw full-vocab gather ONLY for --parity-check
+    bool                  use_loop_override   = false;
+    LoopConfig            loop_override{};
+    std::vector<uint32_t> tap_layers;                  // Optional drafter hidden-state tap layers
+    ILoRAHook*            lora_hook           = nullptr;
+};
+
+struct ForwardRequest {
+    uint32_t                    seq_id           = 0;
+    std::span<const int32_t>    tokens;
+    SamplingConfig              sampling{};
+    bool                        capture_taps     = false;
+    bool                        use_prefix_cache = true;
+    std::span<const uint32_t>   grammar_bitmask;       // Optional packed allowed-token bitmask
+    std::span<const int32_t>    history_tokens;        // Optional recent tokens for penalties
+};
+
+struct StepOutput {
+    uint32_t                                                    accepted_count = 0;
+    std::array<int32_t, runtime::CoherentMailbox::kMaxAcceptedTokens> accepted_tokens{};
+    std::array<int32_t, runtime::CoherentMailbox::kMaxAcceptedTokens> accepted_slots{};
+    int32_t                                                     next_token            = -1;
+    uint32_t                                                    prefix_matched_tokens = 0;
+    uint32_t                                                    prefilled_tokens      = 0;
+    uint32_t                                                    seq_len_after         = 0;
+    uint64_t                                                    step_seq              = 0;
+};
+
+struct RunnerTelemetry {
+    uint64_t                           prefill_tokens_total      = 0;
+    uint64_t                           decode_steps_total        = 0;
+    uint64_t                           prefix_reused_tokens_total = 0;
+    uint64_t                           swa_blocks_recycled_total = 0;
+    uint64_t                           graph_hits                = 0;
+    uint64_t                           graph_misses              = 0;
+    uint64_t                           graph_captures            = 0;
+    uint64_t                           graph_direct_launches     = 0;
+    uint64_t                           hot_loop_violations       = 0;
+    runtime::TpAllReduceStats          tp_allreduce{};
+    std::vector<runtime::VramTelemetry> rank_vram;
+};
+
+// ---------------------------------------------------------------------------
+// IModelRunner — Explicit Static Model Runner Contract (ADR-0004, ADR-0008)
+// ---------------------------------------------------------------------------
+class IModelRunner {
+public:
+    virtual ~IModelRunner() = default;
+
+    [[nodiscard]] virtual core::Status load(const EngineLoadConfig& cfg) = 0;
+
+    [[nodiscard]] virtual core::Result<StepOutput> prefill(const ForwardRequest& req) = 0;
+
+    [[nodiscard]] virtual core::Result<StepOutput> decode_step(const ForwardRequest& req) = 0;
+
+    [[nodiscard]] virtual core::Result<StepOutput> verify_tree(
+        uint32_t seq_id,
+        const DraftTree& tree,
+        const SamplingConfig& sampling,
+        bool capture_taps = false) = 0;
+
+    [[nodiscard]] virtual core::Result<std::vector<float>> get_last_logits_f32() const = 0;
+
+    virtual void reset_graphs() noexcept = 0;
+    virtual void clear_kv() noexcept = 0;
+    virtual void free_seq(uint32_t seq_id) noexcept = 0;
+    virtual void set_graphs_enabled(bool enabled) noexcept = 0;
+
+    [[nodiscard]] virtual const ModelSpec& spec() const noexcept = 0;
+    [[nodiscard]] virtual RunnerTelemetry  telemetry() const noexcept = 0;
+};
+
+// ---------------------------------------------------------------------------
+// ModelRegistry — Maps GGUF general.architecture to Runner Factories (ADR-0008)
+// ---------------------------------------------------------------------------
+class ModelRegistry {
+public:
+    using RunnerFactory = std::function<std::unique_ptr<IModelRunner>()>;
+
+    ModelRegistry() = default;
+
+    static ModelRegistry& global();
+
+    [[nodiscard]] core::Status register_architecture(
+        std::string architecture,
+        RunnerFactory factory);
+
+    [[nodiscard]] bool has_architecture(std::string_view architecture) const noexcept;
+
+    [[nodiscard]] core::Result<std::unique_ptr<IModelRunner>> create_for_architecture(
+        std::string_view architecture) const;
+
+    [[nodiscard]] core::Result<std::unique_ptr<IModelRunner>> create_for_gguf(
+        const std::filesystem::path& model_path,
+        const core::IFileSystem* fs = nullptr) const;
+
+    [[nodiscard]] std::vector<std::string> supported_architectures() const;
+
+private:
+    std::unordered_map<std::string, RunnerFactory> factories_;
+};
+
+// Factory for the Muse-Glimmer runner (auto-registered in ModelRegistry::global()).
+[[nodiscard]] std::unique_ptr<IModelRunner> make_muse_glimmer_runner();
+
+} // namespace valinor::engine

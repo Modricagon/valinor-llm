@@ -1,0 +1,627 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest.h>
+
+#include "toy_gguf_gen.hpp"
+#include "valinor/core/gguf.hpp"
+#include "valinor/engine/hooks.hpp"
+#include "valinor/engine/model_runner.hpp"
+#include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/parity.hpp"
+#include "valinor/engine/runtime/hip_raii.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <numeric>
+#include <string>
+#include <vector>
+
+using namespace valinor::core;
+using namespace valinor::engine;
+using namespace valinor::engine::kernels;
+using namespace valinor::engine::runtime;
+using namespace valinor::test_e2e;
+
+namespace {
+
+int pick_gpu_device(GpuArch& out_arch) {
+    auto devs = query_hip_device_info();
+    REQUIRE_MESSAGE(devs.ok(), devs.status().to_string());
+    auto chosen = select_preferred_hip_device(devs.value());
+    REQUIRE_MESSAGE(chosen.ok(), chosen.status().to_string());
+    for (const auto& d : devs.value()) {
+        if (d.device_id == chosen.value()) {
+            out_arch = d.arch;
+            break;
+        }
+    }
+    return chosen.value();
+}
+
+std::filesystem::path e2e_temp_dir() {
+    auto dir = std::filesystem::temp_directory_path() / "valinor_e2e_wp16";
+    std::filesystem::create_directories(dir);
+    return dir;
+}
+
+struct GreedyRunResult {
+    std::vector<int32_t> tokens;
+    std::vector<float>   first_step_logits;
+    std::vector<float>   last_step_logits;
+    RunnerTelemetry      telemetry;
+};
+
+GreedyRunResult run_greedy_on_runner(
+    IModelRunner& runner,
+    uint32_t seq_id,
+    std::span<const int32_t> prompt,
+    uint32_t n_generate,
+    bool use_prefix_cache = true) {
+    GreedyRunResult res{};
+    SamplingConfig greedy{};
+    greedy.temperature = 0.0f;
+
+    ForwardRequest pre{};
+    pre.seq_id           = seq_id;
+    pre.tokens           = prompt;
+    pre.sampling         = greedy;
+    pre.use_prefix_cache = use_prefix_cache;
+
+    auto pre_out = runner.prefill(pre);
+    REQUIRE_MESSAGE(pre_out.ok(), pre_out.status().to_string());
+
+    auto lg0 = runner.get_last_logits_f32();
+    REQUIRE_MESSAGE(lg0.ok(), lg0.status().to_string());
+    res.first_step_logits = std::move(lg0.value());
+    res.last_step_logits  = res.first_step_logits;
+
+    if (n_generate > 0u) {
+        int32_t tok = pre_out.value().next_token;
+        res.tokens.push_back(tok);
+
+        for (uint32_t s = 1u; s < n_generate; ++s) {
+            ForwardRequest dec{};
+            dec.seq_id           = seq_id;
+            dec.tokens           = std::span<const int32_t>(&tok, 1u);
+            dec.sampling         = greedy;
+            dec.use_prefix_cache = use_prefix_cache;
+            auto dec_out         = runner.decode_step(dec);
+            REQUIRE_MESSAGE(dec_out.ok(), dec_out.status().to_string());
+            tok = dec_out.value().next_token;
+            res.tokens.push_back(tok);
+        }
+
+        auto lgn = runner.get_last_logits_f32();
+        REQUIRE_MESSAGE(lgn.ok(), lgn.status().to_string());
+        res.last_step_logits = std::move(lgn.value());
+    }
+    res.telemetry = runner.telemetry();
+    return res;
+}
+
+std::string quote_arg(const std::filesystem::path& p) {
+    return "\"" + p.string() + "\"";
+}
+
+int run_cli_cmd(const std::string& cmd) {
+#if defined(_WIN32)
+    const std::string wrapped = "\"" + cmd + "\"";
+    return std::system(wrapped.c_str());
+#else
+    return std::system(cmd.c_str());
+#endif
+}
+
+} // namespace
+
+TEST_CASE("WP1.6 Toy-Muse Q4_K & Mixed-Quant E2E: CPU FP64 Reference Parity (Prefill + 16-Step Greedy Decode)") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = e2e_temp_dir();
+
+    const std::vector<int32_t> prompt = {1, 7, 19, 42, 105, 200, 311, 55};
+
+    for (bool mixed : {false, true}) {
+        CAPTURE(mixed);
+        ToyMuseConfig tcfg{};
+        tcfg.mixed_quants = mixed;
+        tcfg.seed         = mixed ? 0xABCDEF123456ULL : 0x20261227ULL;
+
+        const auto gguf_path = dir / (mixed ? "toy_muse_mixed.gguf" : "toy_muse_q4k.gguf");
+        REQUIRE_MESSAGE(write_toy_muse_gguf(gguf_path, tcfg).ok(), "failed writing toy GGUF");
+
+        const uint64_t fsz = std::filesystem::file_size(gguf_path);
+        CHECK(fsz > 100'000ULL);
+        CHECK(fsz < 4'000'000ULL); // Compact ~1-2 MiB toy model!
+
+        // Exact FP64 CPU reference
+        std::vector<float> ref_logits0;
+        auto ref_toks = muse_glimmer_cpu_reference_greedy(gguf_path, prompt, 16u, &ref_logits0);
+        REQUIRE_MESSAGE(ref_toks.ok(), ref_toks.status().to_string());
+
+        // GPU MuseGlimmerRunner via ModelRegistry
+        auto runner_res = ModelRegistry::global().create_for_gguf(gguf_path);
+        REQUIRE_MESSAGE(runner_res.ok(), runner_res.status().to_string());
+        auto runner = std::move(runner_res.value());
+
+        EngineLoadConfig lcfg{};
+        lcfg.model_path          = gguf_path;
+        lcfg.world               = WorldConfig::single_gpu(dev, arch);
+        lcfg.max_ctx             = 256u;
+        lcfg.kv_k_dtype          = valinor::engine::kernels::KvDtype::F16;
+        lcfg.kv_v_dtype          = valinor::engine::kernels::KvDtype::F16;
+        lcfg.enable_graphs       = true;
+        lcfg.capture_full_logits = true;
+        REQUIRE_MESSAGE(runner->load(lcfg).ok(), "runner load failed");
+
+        HotLoopGuard::reset_violation_count();
+        auto gpu = run_greedy_on_runner(*runner, 0u, prompt, 16u);
+
+        ParitySample ref_s{"toy-ref", prompt, ref_toks.value(), ref_logits0};
+        ParitySample gpu_s{"toy-gpu", prompt, gpu.tokens, gpu.first_step_logits};
+        auto cmp = compare_parity(ref_s, gpu_s, ParityThresholds{0.05f, 0.999, true});
+        REQUIRE_MESSAGE(cmp.ok(), cmp.status().to_string());
+        INFO(cmp.value().summary);
+        CHECK(cmp.value().passed);
+        CHECK(gpu.tokens == ref_toks.value());
+        CHECK(gpu.telemetry.graph_captures >= 1u);
+        CHECK(gpu.telemetry.graph_hits >= 14u); // 15 decode steps: 1 capture + 14 hits!
+        CHECK(gpu.telemetry.hot_loop_violations == 0u);
+    }
+}
+
+TEST_CASE("WP1.6 Radix Prefix Reuse: Turn 2 Reuses Turn 1 Prefix Blocks With Zero Re-Prefill & Bit-Identical Logits") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = e2e_temp_dir() / "toy_muse_prefix.gguf";
+    REQUIRE(write_toy_muse_gguf(gguf_path, ToyMuseConfig{}).ok());
+
+    auto runner = make_muse_glimmer_runner();
+    EngineLoadConfig lcfg{};
+    lcfg.model_path          = gguf_path;
+    lcfg.world               = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx             = 256u;
+    lcfg.enable_graphs       = true;
+    lcfg.capture_full_logits = true;
+    REQUIRE(runner->load(lcfg).ok());
+
+    // Build Turn 1 (36 tokens: 2 full 16-token blocks + 4 tail tokens)
+    std::vector<int32_t> turn1(36);
+    for (size_t i = 0; i < turn1.size(); ++i) {
+        turn1[i] = static_cast<int32_t>((i * 13 + 5) % 500);
+    }
+    // Turn 2 shares exact first 32 tokens, diverges on last 4 tokens
+    std::vector<int32_t> turn2 = turn1;
+    turn2[32] = 77;
+    turn2[33] = 88;
+    turn2[34] = 99;
+    turn2[35] = 111;
+
+    // Fresh monolithic baseline of Turn 2 (T=36 prefill)
+    ForwardRequest base_req{};
+    base_req.seq_id           = 10u;
+    base_req.tokens           = turn2;
+    base_req.use_prefix_cache = false;
+    auto base_out = runner->prefill(base_req);
+    REQUIRE(base_out.ok());
+    auto base_logits = runner->get_last_logits_f32();
+    REQUIRE(base_logits.ok());
+    runner->clear_kv();
+
+    // Fresh same-shape baseline (Turn 2 with 20 new suffix tokens -> T=20 > 16 prefill kernel on BOTH)
+    std::vector<int32_t> turn2_long = turn1;
+    turn2_long.resize(52);
+    for (size_t i = 32; i < 52; ++i) {
+        turn2_long[i] = static_cast<int32_t>((i * 23 + 9) % 500);
+    }
+    ForwardRequest base_long_req{};
+    base_long_req.seq_id           = 11u;
+    base_long_req.tokens           = turn2_long;
+    base_long_req.use_prefix_cache = false;
+    auto base_long_out = runner->prefill(base_long_req);
+    REQUIRE(base_long_out.ok());
+    auto base_long_logits = runner->get_last_logits_f32();
+    REQUIRE(base_long_logits.ok());
+    runner->clear_kv();
+
+    // Now run Turn 1 with prefix cache enabled -> populates 2 cached prefix blocks (32 tokens)
+    ForwardRequest t1_req{};
+    t1_req.seq_id           = 1u;
+    t1_req.tokens           = turn1;
+    t1_req.use_prefix_cache = true;
+    auto t1_out = runner->prefill(t1_req);
+    REQUIRE(t1_out.ok());
+    CHECK(t1_out.value().prefix_matched_tokens == 0u);
+    CHECK(t1_out.value().prefilled_tokens == 36u);
+    runner->free_seq(1u); // Blocks remain cached in RadixPrefixTree!
+
+    // Now run Turn 2 (short 4-token suffix) -> MUST reuse all 32 shared tokens and prefill ONLY 4 tokens!
+    ForwardRequest t2_req{};
+    t2_req.seq_id           = 2u;
+    t2_req.tokens           = turn2;
+    t2_req.use_prefix_cache = true;
+    auto t2_out = runner->prefill(t2_req);
+    REQUIRE(t2_out.ok());
+    CHECK(t2_out.value().prefix_matched_tokens == 32u);
+    CHECK(t2_out.value().prefilled_tokens == 4u);
+    CHECK(t2_out.value().next_token == base_out.value().next_token);
+
+    auto t2_logits = runner->get_last_logits_f32();
+    REQUIRE(t2_logits.ok());
+    ParitySample b_s{"base", turn2, {base_out.value().next_token}, base_logits.value()};
+    ParitySample r_s{"reused", turn2, {t2_out.value().next_token}, t2_logits.value()};
+    auto cmp_short = compare_parity(b_s, r_s, ParityThresholds{0.01f, 0.9999, true});
+    REQUIRE(cmp_short.ok());
+    INFO(cmp_short.value().summary);
+    CHECK(cmp_short.value().passed);
+    runner->free_seq(2u);
+
+    // Now run Turn 2 long (20-token suffix -> same T > 16 prefill kernel as monolithic baseline):
+    // verifies cached prefix KV blocks produce bit-identical / exact prefill logits!
+    ForwardRequest t2l_req{};
+    t2l_req.seq_id           = 3u;
+    t2l_req.tokens           = turn2_long;
+    t2l_req.use_prefix_cache = true;
+    auto t2l_out = runner->prefill(t2l_req);
+    REQUIRE(t2l_out.ok());
+    CHECK(t2l_out.value().prefix_matched_tokens == 32u);
+    CHECK(t2l_out.value().prefilled_tokens == 20u);
+    CHECK(t2l_out.value().next_token == base_long_out.value().next_token);
+
+    auto t2l_logits = runner->get_last_logits_f32();
+    REQUIRE(t2l_logits.ok());
+    CHECK(std::memcmp(
+              t2l_logits.value().data(),
+              base_long_logits.value().data(),
+              t2l_logits.value().size() * sizeof(float)) == 0);
+    CHECK(runner->telemetry().prefix_reused_tokens_total == 64u);
+}
+
+TEST_CASE("WP1.6 SWA Window Wrap: > swa_window=32 Recycles Physical SWA Blocks & Matches FP64 CPU Reference") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = e2e_temp_dir() / "toy_muse_swa_wrap.gguf";
+
+    ToyMuseConfig tcfg{};
+    tcfg.swa_window = 32u; // Ring size = ceil(32/16) + 2 = 4 blocks = 64 slots
+    REQUIRE(write_toy_muse_gguf(gguf_path, tcfg).ok());
+
+    // 76-token prompt (> 64 ring capacity -> forces SWA block recycling!) + 8 decode steps = 84 tokens!
+    std::vector<int32_t> long_prompt(76);
+    for (size_t i = 0; i < long_prompt.size(); ++i) {
+        long_prompt[i] = static_cast<int32_t>((i * 17 + 3) % 500);
+    }
+
+    std::vector<float> ref_logits0;
+    auto ref_toks = muse_glimmer_cpu_reference_greedy(gguf_path, long_prompt, 8u, &ref_logits0);
+    REQUIRE_MESSAGE(ref_toks.ok(), ref_toks.status().to_string());
+
+    auto runner = make_muse_glimmer_runner();
+    EngineLoadConfig lcfg{};
+    lcfg.model_path          = gguf_path;
+    lcfg.world               = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx             = 256u;
+    lcfg.enable_graphs       = true;
+    lcfg.capture_full_logits = true;
+    REQUIRE(runner->load(lcfg).ok());
+
+    auto gpu = run_greedy_on_runner(*runner, 0u, long_prompt, 8u, false);
+    CHECK(gpu.telemetry.swa_blocks_recycled_total >= 1u);
+
+    ParitySample ref_s{"swa-ref", long_prompt, ref_toks.value(), ref_logits0};
+    ParitySample gpu_s{"swa-gpu", long_prompt, gpu.tokens, gpu.first_step_logits};
+    auto cmp = compare_parity(ref_s, gpu_s, ParityThresholds{0.05f, 0.999, true});
+    REQUIRE(cmp.ok());
+    INFO(cmp.value().summary);
+    CHECK(cmp.value().passed);
+    CHECK(gpu.tokens == ref_toks.value());
+}
+
+TEST_CASE("WP1.6 HIP Graph vs --no-graphs Bit-Exact Equivalence (memcmp==0) & 10x Bit-Determinism") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = e2e_temp_dir() / "toy_muse_det.gguf";
+    REQUIRE(write_toy_muse_gguf(gguf_path, ToyMuseConfig{}).ok());
+
+    const std::vector<int32_t> prompt = {2, 11, 29, 63, 128, 255};
+
+    auto runner = make_muse_glimmer_runner();
+    EngineLoadConfig lcfg{};
+    lcfg.model_path          = gguf_path;
+    lcfg.world               = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx             = 256u;
+    lcfg.enable_graphs       = true;
+    lcfg.capture_full_logits = true;
+    REQUIRE(runner->load(lcfg).ok());
+
+    // Run with HIP Graphs ON
+    auto with_graphs = run_greedy_on_runner(*runner, 0u, prompt, 12u, false);
+    CHECK(with_graphs.telemetry.graph_captures >= 1u);
+    CHECK(with_graphs.telemetry.graph_hits >= 10u);
+
+    // Run with --no-graphs on same runner
+    runner->clear_kv();
+    runner->set_graphs_enabled(false);
+    auto no_graphs = run_greedy_on_runner(*runner, 0u, prompt, 12u, false);
+
+    CHECK(with_graphs.tokens == no_graphs.tokens);
+    REQUIRE(with_graphs.last_step_logits.size() == no_graphs.last_step_logits.size());
+    CHECK(std::memcmp(
+              with_graphs.last_step_logits.data(),
+              no_graphs.last_step_logits.data(),
+              with_graphs.last_step_logits.size() * sizeof(float)) == 0);
+
+    // 10x back-to-back bit-determinism with HIP Graphs ON
+    runner->set_graphs_enabled(true);
+    for (int iter = 0; iter < 10; ++iter) {
+        runner->clear_kv();
+        auto run_i = run_greedy_on_runner(*runner, 0u, prompt, 8u, false);
+        CHECK(run_i.tokens.size() == 8u);
+        for (size_t k = 0; k < 8u; ++k) {
+            CHECK(run_i.tokens[k] == with_graphs.tokens[k]);
+        }
+        CHECK(std::memcmp(
+                  run_i.first_step_logits.data(),
+                  with_graphs.first_step_logits.data(),
+                  with_graphs.first_step_logits.size() * sizeof(float)) == 0);
+    }
+}
+
+TEST_CASE("WP1.6 --tp-same-gpu N={2,3,4} (KV Replication + Asymmetric Shards [0.6,0.4] & [0.5,0.3,0.2]) Matches N=1") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = e2e_temp_dir() / "toy_muse_tp.gguf";
+    REQUIRE(write_toy_muse_gguf(gguf_path, ToyMuseConfig{}).ok());
+
+    const std::vector<int32_t> prompt = {3, 15, 31, 64, 127, 250};
+
+    // N = 1 baseline
+    auto r1 = make_muse_glimmer_runner();
+    EngineLoadConfig cfg1{};
+    cfg1.model_path          = gguf_path;
+    cfg1.world               = WorldConfig::single_gpu(dev, arch);
+    cfg1.max_ctx             = 256u;
+    cfg1.enable_graphs       = true;
+    cfg1.capture_full_logits = true;
+    REQUIRE(r1->load(cfg1).ok());
+    auto base = run_greedy_on_runner(*r1, 0u, prompt, 12u, false);
+
+    struct TpCase {
+        const char*         label;
+        uint32_t            n_ranks;
+        std::vector<double> weights;
+    };
+    const std::vector<TpCase> cases = {
+        {"N=2 symmetric",           2u, {0.5, 0.5}},
+        {"N=2 asymmetric [0.6,0.4]", 2u, {0.6, 0.4}},
+        {"N=3 KV-rep [0.5,0.3,0.2]", 3u, {0.5, 0.3, 0.2}},
+        {"N=4 KV-rep symmetric",    4u, {0.25, 0.25, 0.25, 0.25}},
+    };
+
+    for (const auto& tc : cases) {
+        CAPTURE(tc.label);
+        auto rn = make_muse_glimmer_runner();
+        EngineLoadConfig cfgn = cfg1;
+        cfgn.world = WorldConfig::same_gpu_virtual_world(dev, tc.n_ranks, arch, tc.weights);
+        REQUIRE_MESSAGE(rn->load(cfgn).ok(), "TP runner load failed");
+
+        HotLoopGuard::reset_violation_count();
+        auto res = run_greedy_on_runner(*rn, 0u, prompt, 12u, false);
+
+        ParitySample ref_s{"n1", prompt, base.tokens, base.first_step_logits};
+        ParitySample tp_s{tc.label, prompt, res.tokens, res.first_step_logits};
+        auto cmp = compare_parity(ref_s, tp_s, ParityThresholds{0.05f, 0.999, true});
+        REQUIRE(cmp.ok());
+        INFO(cmp.value().summary);
+        CHECK(cmp.value().passed);
+        CHECK(res.tokens == base.tokens);
+        CHECK(res.telemetry.tp_allreduce.calls_total > 0u);
+        CHECK(res.telemetry.hot_loop_violations == 0u);
+    }
+}
+
+TEST_CASE("WP1.6 Day-1 LoopConfig (loop_count=2 on layers [1, 3)) Matches FP64 CPU Reference") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = e2e_temp_dir() / "toy_muse_loop.gguf";
+
+    LoopConfig lcfg_loop{};
+    lcfg_loop.loop_start = 1u;
+    lcfg_loop.loop_end   = 3u;
+    lcfg_loop.loop_count = 2u;
+    lcfg_loop.kv_mode    = LoopKvMode::PerIter;
+
+    ToyMuseConfig tcfg{};
+    tcfg.loop_metadata = lcfg_loop;
+    REQUIRE(write_toy_muse_gguf(gguf_path, tcfg).ok());
+
+    const std::vector<int32_t> prompt = {5, 12, 33, 77, 144};
+    std::vector<float> ref_logits0;
+    auto ref_toks = muse_glimmer_cpu_reference_greedy(gguf_path, prompt, 10u, &ref_logits0, lcfg_loop);
+    REQUIRE_MESSAGE(ref_toks.ok(), ref_toks.status().to_string());
+
+    auto runner = make_muse_glimmer_runner();
+    EngineLoadConfig lcfg{};
+    lcfg.model_path          = gguf_path;
+    lcfg.world               = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx             = 256u;
+    lcfg.enable_graphs       = true;
+    lcfg.capture_full_logits = true;
+    REQUIRE(runner->load(lcfg).ok());
+    CHECK(runner->spec().loop_config.is_active());
+    CHECK(runner->spec().loop_config.loop_count == 2u);
+
+    auto gpu = run_greedy_on_runner(*runner, 0u, prompt, 10u, false);
+    ParitySample ref_s{"loop-ref", prompt, ref_toks.value(), ref_logits0};
+    ParitySample gpu_s{"loop-gpu", prompt, gpu.tokens, gpu.first_step_logits};
+    auto cmp = compare_parity(ref_s, gpu_s, ParityThresholds{0.05f, 0.999, true});
+    REQUIRE(cmp.ok());
+    INFO(cmp.value().summary);
+    CHECK(cmp.value().passed);
+    CHECK(gpu.tokens == ref_toks.value());
+}
+
+TEST_CASE("WP1.6 Independent (K_T, V_T) End-to-End: (F16,F16), (Q8,Q8), (Q6,Q4)") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = e2e_temp_dir() / "toy_muse_kv_pairs.gguf";
+    REQUIRE(write_toy_muse_gguf(gguf_path, ToyMuseConfig{}).ok());
+
+    const std::vector<int32_t> prompt = {4, 18, 44, 92, 160, 210};
+    std::vector<float> ref_logits0;
+    auto ref_toks = muse_glimmer_cpu_reference_greedy(gguf_path, prompt, 8u, &ref_logits0);
+    REQUIRE(ref_toks.ok());
+
+    using EngineKvDtype = valinor::engine::kernels::KvDtype;
+    struct KvPair {
+        EngineKvDtype k;
+        EngineKvDtype v;
+        float         qref_max_diff;
+        double        qref_min_cos;
+        bool          require_exact_qref_tokens;
+    };
+    const std::vector<KvPair> pairs = {
+        {EngineKvDtype::F16, EngineKvDtype::F16, 0.05f, 0.999, true},
+        {EngineKvDtype::Q8,  EngineKvDtype::Q8,  0.05f, 0.999, true},
+        // 4-bit V quantization has 1/15 (~6.7%) bin step; 1e-4 FP16 vs FP64 activation boundary
+        // differences can cross a single 4-bit bin threshold while preserving cosine > 0.998 & argmax.
+        {EngineKvDtype::Q6,  EngineKvDtype::Q4,  0.25f, 0.998, false},
+    };
+
+    for (const auto& pair : pairs) {
+        CAPTURE(valinor::engine::kernels::kv_dtype_name(pair.k));
+        CAPTURE(valinor::engine::kernels::kv_dtype_name(pair.v));
+
+        // Exact quantized-KV CPU reference for (pair.k, pair.v)
+        std::vector<float> qref_logits0;
+        auto qref_toks = muse_glimmer_cpu_reference_greedy(
+            gguf_path, prompt, 8u, &qref_logits0, std::nullopt, pair.k, pair.v);
+        REQUIRE_MESSAGE(qref_toks.ok(), qref_toks.status().to_string());
+
+        auto runner = make_muse_glimmer_runner();
+        EngineLoadConfig lcfg{};
+        lcfg.model_path          = gguf_path;
+        lcfg.world               = WorldConfig::single_gpu(dev, arch);
+        lcfg.max_ctx             = 256u;
+        lcfg.kv_k_dtype          = pair.k;
+        lcfg.kv_v_dtype          = pair.v;
+        lcfg.enable_graphs       = true;
+        lcfg.capture_full_logits = true;
+        REQUIRE(runner->load(lcfg).ok());
+
+        auto gpu = run_greedy_on_runner(*runner, 0u, prompt, 8u, false);
+
+        // 1. Strict parity vs quantized-KV CPU reference
+        ParitySample qref_s{"kv-qref", prompt, qref_toks.value(), qref_logits0};
+        ParitySample gpu_s{"kv-gpu", prompt, gpu.tokens, gpu.first_step_logits};
+        auto cmp_q = compare_parity(
+            qref_s, gpu_s,
+            ParityThresholds{pair.qref_max_diff, pair.qref_min_cos, pair.require_exact_qref_tokens});
+        REQUIRE(cmp_q.ok());
+        INFO("vs quantized-KV CPU ref: " << cmp_q.value().summary);
+        CHECK(cmp_q.value().passed);
+        CHECK(cmp_q.value().argmax_match);
+
+        // 2. Quality check vs unquantized FP64 reference (exact argmax + high cosine similarity)
+        ParitySample ref_s{"kv-fp64-ref", prompt, ref_toks.value(), ref_logits0};
+        auto cmp_fp64 = compare_parity(ref_s, gpu_s, ParityThresholds{1.0f, 0.980, false});
+        REQUIRE(cmp_fp64.ok());
+        INFO("vs unquantized FP64 ref: " << cmp_fp64.value().summary);
+        CHECK(cmp_fp64.value().argmax_match);
+        CHECK(cmp_fp64.value().cosine_similarity >= 0.980);
+
+        // 3. Bit-exact HIP Graph vs --no-graphs equivalence for every (K_T, V_T) pair!
+        runner->clear_kv();
+        runner->set_graphs_enabled(false);
+        auto gpu_ng = run_greedy_on_runner(*runner, 0u, prompt, 8u, false);
+        CHECK(gpu.tokens == gpu_ng.tokens);
+        CHECK(std::memcmp(
+                  gpu.last_step_logits.data(),
+                  gpu_ng.last_step_logits.data(),
+                  gpu.last_step_logits.size() * sizeof(float)) == 0);
+    }
+}
+
+TEST_CASE("WP1.6 verify_tree (T=16 Padded Static Graph) Matches Autoregressive Greedy Tokens") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = e2e_temp_dir() / "toy_muse_verify.gguf";
+    REQUIRE(write_toy_muse_gguf(gguf_path, ToyMuseConfig{}).ok());
+
+    const std::vector<int32_t> prompt = {1, 9, 25, 60};
+    auto runner = make_muse_glimmer_runner();
+    EngineLoadConfig lcfg{};
+    lcfg.model_path          = gguf_path;
+    lcfg.world               = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx             = 256u;
+    lcfg.enable_graphs       = true;
+    lcfg.capture_full_logits = true;
+    REQUIRE(runner->load(lcfg).ok());
+
+    auto greedy = run_greedy_on_runner(*runner, 0u, prompt, 4u, false);
+    REQUIRE(greedy.tokens.size() == 4u);
+
+    // Re-prefill prompt, then submit a 4-node DFS chain padded to T=16 containing exact greedy tokens!
+    runner->clear_kv();
+    ForwardRequest pre{};
+    pre.seq_id           = 1u;
+    pre.tokens           = prompt;
+    pre.use_prefix_cache = false;
+    auto pre_out = runner->prefill(pre);
+    REQUIRE(pre_out.ok());
+    CHECK(pre_out.value().next_token == greedy.tokens[0]);
+
+    // Chain nodes: [greedy[0], greedy[1], greedy[2], 499 (intentional mismatch on leaf)]
+    const std::array<int32_t, 4> chain = {greedy.tokens[0], greedy.tokens[1], greedy.tokens[2], 499};
+    DraftTree tree = DraftTree::make_chain(chain, {}, 16u);
+    SamplingConfig samp{};
+    samp.temperature = 0.0f;
+
+    auto ver = runner->verify_tree(1u, tree, samp, false);
+    REQUIRE_MESSAGE(ver.ok(), ver.status().to_string());
+    // Must accept nodes 0->1->2 (producing greedy[1], greedy[2], greedy[3])!
+    CHECK(ver.value().accepted_count >= 3u);
+    CHECK(ver.value().accepted_tokens[0] == greedy.tokens[1]);
+    CHECK(ver.value().accepted_tokens[1] == greedy.tokens[2]);
+    CHECK(ver.value().accepted_tokens[2] == greedy.tokens[3]);
+}
+
+#if defined(VALINOR_ENGINE_BIN_PATH)
+TEST_CASE("WP1.6 valinor-engine CLI Round-Trip: --valinor-auto-dry-run & --parity-check") {
+    const std::filesystem::path cli_bin(VALINOR_ENGINE_BIN_PATH);
+    REQUIRE(std::filesystem::exists(cli_bin));
+
+    const auto dir       = e2e_temp_dir();
+    const auto gguf_path = dir / "toy_muse_cli.gguf";
+    const auto dump_path = dir / "toy_muse_cli_ref.json";
+    REQUIRE(write_toy_muse_gguf(gguf_path, ToyMuseConfig{}).ok());
+
+    // 1. --valinor-auto-dry-run (JSON) on toy GGUF
+    {
+        const std::string cmd = quote_arg(cli_bin) + " --valinor-auto-dry-run --json -m " + quote_arg(gguf_path);
+        const int rc = run_cli_cmd(cmd);
+        CHECK(rc == 0);
+    }
+
+    // 2. --dump-ref on 1x GPU -> --parity-check against dump with --no-graphs AND --tp-same-gpu 2!
+    {
+        const std::string cmd_dump = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
+                                     " --prompt-ids 1,2,3,4 --max-tokens 8 --dump-ref " + quote_arg(dump_path);
+        REQUIRE(run_cli_cmd(cmd_dump) == 0);
+        REQUIRE(std::filesystem::exists(dump_path));
+
+        const std::string cmd_par1 = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
+                                     " --no-graphs --parity-check --ref-file " + quote_arg(dump_path);
+        CHECK(run_cli_cmd(cmd_par1) == 0);
+
+        const std::string cmd_par2 = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
+                                     " --tp-same-gpu 2 --shard-weights 0.6,0.4 --parity-check --ref-file " + quote_arg(dump_path);
+        CHECK(run_cli_cmd(cmd_par2) == 0);
+    }
+}
+#endif

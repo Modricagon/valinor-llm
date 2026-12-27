@@ -1,0 +1,1159 @@
+#include <doctest.h>
+
+#include "valinor/core/fault_injector.hpp"
+#include "valinor/core/sys_interfaces.hpp"
+#include "valinor/engine/blocks/attention_block.hpp"
+#include "valinor/engine/blocks/dense_ffn_block.hpp"
+#include "valinor/engine/blocks/lm_head_block.hpp"
+#include "valinor/engine/blocks/norm_block.hpp"
+#include "valinor/engine/hooks.hpp"
+#include "valinor/engine/kv/paged_kv_manager.hpp"
+#include "valinor/engine/kv/radix_prefix_tree.hpp"
+#include "valinor/engine/model_runner.hpp"
+#include "valinor/engine/parity.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace valinor::core;
+using namespace valinor::engine;
+using namespace valinor::engine::blocks;
+using namespace valinor::engine::kernels;
+using namespace valinor::engine::kv;
+using namespace valinor::engine::runtime;
+
+namespace {
+
+class MemoryFs final : public IFileSystem {
+public:
+    bool exists(const std::filesystem::path& path) const override {
+        return files_.find(path.generic_string()) != files_.end();
+    }
+
+    bool is_regular_file(const std::filesystem::path& path) const override {
+        return exists(path);
+    }
+
+    Result<uint64_t> file_size(const std::filesystem::path& path) const override {
+        auto it = files_.find(path.generic_string());
+        if (it == files_.end()) {
+            return Status::Error(ErrorCode::NotFound, "not found");
+        }
+        return static_cast<uint64_t>(it->second.size());
+    }
+
+    Result<int64_t> mtime_ns(const std::filesystem::path& path) const override {
+        if (!exists(path)) {
+            return Status::Error(ErrorCode::NotFound, "not found");
+        }
+        return int64_t{1000};
+    }
+
+    Result<std::vector<uint8_t>> read_all(const std::filesystem::path& path) const override {
+        auto it = files_.find(path.generic_string());
+        if (it == files_.end()) {
+            return Status::Error(ErrorCode::NotFound, "not found");
+        }
+        return it->second;
+    }
+
+    Result<std::vector<uint8_t>> read_range(
+        const std::filesystem::path& path,
+        uint64_t offset,
+        size_t size) const override {
+        auto it = files_.find(path.generic_string());
+        if (it == files_.end()) {
+            return Status::Error(ErrorCode::NotFound, "not found");
+        }
+        if (offset >= it->second.size()) {
+            return std::vector<uint8_t>{};
+        }
+        const size_t avail = std::min<size_t>(size, it->second.size() - static_cast<size_t>(offset));
+        return std::vector<uint8_t>(
+            it->second.begin() + static_cast<std::ptrdiff_t>(offset),
+            it->second.begin() + static_cast<std::ptrdiff_t>(offset + avail));
+    }
+
+    Status write_all(
+        const std::filesystem::path& path,
+        std::span<const uint8_t> data) const override {
+        files_[path.generic_string()].assign(data.begin(), data.end());
+        return Status::Ok();
+    }
+
+    Status create_directories(const std::filesystem::path&) const override {
+        return Status::Ok();
+    }
+
+    bool remove_file(const std::filesystem::path& path) const override {
+        return files_.erase(path.generic_string()) > 0u;
+    }
+
+private:
+    mutable std::unordered_map<std::string, std::vector<uint8_t>> files_;
+};
+
+std::vector<int32_t> make_seq_tokens(int32_t start, size_t count) {
+    std::vector<int32_t> v(count);
+    std::iota(v.begin(), v.end(), start);
+    return v;
+}
+
+PagedKvConfig make_hybrid_kv_cfg(uint32_t full_blocks = 16u, uint32_t swa_blocks = 12u) {
+    PagedKvConfig cfg{};
+    cfg.n_layers               = 4u;
+    cfg.n_head_kv              = 2u;
+    cfg.head_dim               = 64u;
+    cfg.k_dtype                = valinor::engine::kernels::KvDtype::Q8;
+    cfg.v_dtype                = valinor::engine::kernels::KvDtype::Q4;
+    cfg.block_size             = kKvBlockSize;
+    cfg.total_full_blocks      = full_blocks;
+    cfg.total_swa_blocks       = swa_blocks;
+    cfg.swa_window             = 32u;
+    cfg.layer_is_swa           = {true, true, true, false};
+    cfg.layer_backing          = {KvBackingMode::Vram, KvBackingMode::Vram, KvBackingMode::Vram, KvBackingMode::HostMappedSparse};
+    return cfg;
+}
+
+template <typename T>
+void push_le(std::vector<uint8_t>& buf, T v) {
+    const size_t pos = buf.size();
+    buf.resize(pos + sizeof(T));
+    std::memcpy(buf.data() + pos, &v, sizeof(T));
+}
+
+void push_gguf_str(std::vector<uint8_t>& buf, std::string_view s) {
+    push_le<uint64_t>(buf, static_cast<uint64_t>(s.size()));
+    buf.insert(buf.end(), s.begin(), s.end());
+}
+
+std::vector<uint8_t> make_minimal_gguf_bytes(std::optional<std::string_view> arch) {
+    std::vector<uint8_t> buf;
+    buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+    push_le<uint32_t>(buf, 3u); // version 3
+    push_le<uint64_t>(buf, 0u); // n_tensors = 0
+    push_le<uint64_t>(buf, arch.has_value() ? 1u : 0u); // n_kv
+    if (arch.has_value()) {
+        push_gguf_str(buf, "general.architecture");
+        push_le<uint32_t>(buf, 8u); // GGUF_TYPE_STRING
+        push_gguf_str(buf, *arch);
+    }
+    const size_t aligned = (buf.size() + 31u) & ~size_t{31u};
+    buf.resize(aligned, 0u);
+    return buf;
+}
+
+} // namespace
+
+TEST_CASE("WP1.5 Day-1 hooks: LoopConfig, ProjectionKind, TreeConfig, DraftTree") {
+    // LoopKvMode strings & parsing
+    CHECK(loop_kv_mode_name(LoopKvMode::Shared) == "shared");
+    CHECK(loop_kv_mode_name(LoopKvMode::PerIter) == "per_iter");
+    CHECK(loop_kv_mode_name(static_cast<LoopKvMode>(99)) == "unknown");
+    CHECK(parse_loop_kv_mode("SHARED") == LoopKvMode::Shared);
+    CHECK(parse_loop_kv_mode("per_iter") == LoopKvMode::PerIter);
+    CHECK(parse_loop_kv_mode("per-iter") == LoopKvMode::PerIter);
+    CHECK(parse_loop_kv_mode("periter") == LoopKvMode::PerIter);
+    CHECK_FALSE(parse_loop_kv_mode("invalid").has_value());
+
+    // LoopConfig inactive (loop_count == 1) -> zero extra slots
+    LoopConfig lc{};
+    CHECK_FALSE(lc.is_active());
+    CHECK(lc.validate(4u).ok());
+    CHECK(lc.total_kv_layer_slots(4u) == 4u);
+    CHECK(lc.kv_slot_for(2u, 0u, 4u) == 2u);
+
+    // LoopConfig active Shared vs PerIter
+    LoopConfig lc_shared{1u, 3u, 3u, LoopKvMode::Shared};
+    CHECK(lc_shared.is_active());
+    CHECK(lc_shared.validate(4u).ok());
+    CHECK(lc_shared.total_kv_layer_slots(4u) == 4u);
+    CHECK(lc_shared.kv_slot_for(1u, 2u, 4u) == 1u);
+
+    LoopConfig lc_per{1u, 3u, 3u, LoopKvMode::PerIter};
+    CHECK(lc_per.validate(4u).ok());
+    CHECK(lc_per.total_kv_layer_slots(4u) == 8u); // 4 + (3-1)*2
+    CHECK(lc_per.total_kv_layer_slots(2u) == 2u); // loop_end > n_layers fallback
+    CHECK(lc_per.kv_slot_for(0u, 0u, 4u) == 0u);
+    CHECK(lc_per.kv_slot_for(0u, 1u, 4u) == 0u);  // layer_idx < loop_start
+    CHECK(lc_per.kv_slot_for(3u, 1u, 4u) == 3u);  // layer_idx >= loop_end
+    CHECK(lc_per.kv_slot_for(1u, 1u, 2u) == 1u);  // loop_end > n_layers
+    CHECK(lc_per.kv_slot_for(1u, 0u, 4u) == 1u);
+    CHECK(lc_per.kv_slot_for(1u, 1u, 4u) == 4u);
+    CHECK(lc_per.kv_slot_for(2u, 1u, 4u) == 5u);
+    CHECK(lc_per.kv_slot_for(1u, 2u, 4u) == 6u);
+    CHECK(lc_per.kv_slot_for(2u, 2u, 4u) == 7u);
+    CHECK(lc_per.kv_slot_for(2u, 99u, 4u) == 7u); // clamped to loop_count - 1
+    CHECK(lc_per.kv_slot_for(3u, 0u, 4u) == 3u);
+    CHECK_FALSE(LoopConfig{3u, 2u, 2u, LoopKvMode::Shared}.is_active()); // loop_end <= loop_start
+
+    // LoopConfig validation errors
+    CHECK_FALSE(LoopConfig{0u, 0u, 0u, LoopKvMode::Shared}.validate(4u).ok());
+    CHECK_FALSE(LoopConfig{0u, 2u, 2u, LoopKvMode::Shared}.validate(0u).ok());
+    CHECK_FALSE(LoopConfig{2u, 2u, 2u, LoopKvMode::Shared}.validate(4u).ok());
+    CHECK_FALSE(LoopConfig{1u, 5u, 2u, LoopKvMode::Shared}.validate(4u).ok());
+    CHECK_FALSE(LoopConfig{1u, 3u, 2u, static_cast<LoopKvMode>(77)}.validate(4u).ok());
+
+    // ProjectionKind names
+    CHECK(projection_kind_name(ProjectionKind::AttnQ) == "attn_q");
+    CHECK(projection_kind_name(ProjectionKind::AttnK) == "attn_k");
+    CHECK(projection_kind_name(ProjectionKind::AttnV) == "attn_v");
+    CHECK(projection_kind_name(ProjectionKind::AttnGate) == "attn_gate");
+    CHECK(projection_kind_name(ProjectionKind::AttnO) == "attn_output");
+    CHECK(projection_kind_name(ProjectionKind::FfnGate) == "ffn_gate");
+    CHECK(projection_kind_name(ProjectionKind::FfnUp) == "ffn_up");
+    CHECK(projection_kind_name(ProjectionKind::FfnDown) == "ffn_down");
+    CHECK(projection_kind_name(ProjectionKind::LmHead) == "lm_head");
+    CHECK(projection_kind_name(static_cast<ProjectionKind>(99)) == "unknown");
+
+    // TreeConfig validation
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(TreeConfig{}.validate().ok());
+    CHECK_FALSE(TreeConfig{qnan, 0.0f, 15u, 16u}.validate().ok());
+    CHECK_FALSE(TreeConfig{0.0f, 0.0f, 15u, 16u}.validate().ok());
+    CHECK_FALSE(TreeConfig{1.0f, qnan, 15u, 16u}.validate().ok());
+    CHECK_FALSE(TreeConfig{1.0f, -0.1f, 15u, 16u}.validate().ok());
+    CHECK_FALSE(TreeConfig{1.0f, 1.5f, 15u, 16u}.validate().ok());
+    CHECK_FALSE(TreeConfig{1.0f, 0.0f, 0u, 16u}.validate().ok());
+    CHECK_FALSE(TreeConfig{1.0f, 0.0f, 17u, 16u}.validate().ok());
+    CHECK_FALSE(TreeConfig{1.0f, 0.0f, 10u, 0u}.validate().ok());
+    CHECK_FALSE(TreeConfig{1.0f, 0.0f, 10u, 17u}.validate().ok());
+    CHECK_FALSE(TreeConfig{1.0f, 0.0f, 10u, 8u}.validate().ok());
+
+    // DraftTree chain (empty + explicit probs) & branching DFS masks + error checks
+    auto dt_empty = DraftTree::make_chain({}, {}, 16u);
+    CHECK(dt_empty.n_nodes == 0u);
+    CHECK(dt_empty.pad_to == 16u);
+
+    const std::array<int32_t, 4> chain = {10, 20, 30, 40};
+    const std::array<float, 2>   partial_probs = {0.9f, 0.5f};
+    auto dt = DraftTree::make_chain(chain, partial_probs, 16u);
+    CHECK(dt.n_nodes == 4u);
+    CHECK(dt.pad_to == 16u);
+    CHECK(dt.draft_probs[0] == doctest::Approx(0.9f));
+    CHECK(dt.draft_probs[1] == doctest::Approx(0.5f));
+    CHECK(dt.draft_probs[2] == doctest::Approx(1.0f));
+    CHECK(dt.depths[0] == 0u);
+    CHECK(dt.depths[3] == 3u);
+    CHECK(dt.tree_masks[0] == 0b0001u);
+    CHECK(dt.tree_masks[1] == 0b0011u);
+    CHECK(dt.tree_masks[2] == 0b0111u);
+    CHECK(dt.tree_masks[3] == 0b1111u);
+
+    // Branching DFS tree: 0 -> 1 -> 2, and 0 -> 3
+    DraftTree br{};
+    br.n_nodes     = 4u;
+    br.pad_to      = 8u;
+    br.parents     = {-1, 0, 1, 0};
+    br.draft_probs = {1.0f, 0.8f, 0.7f, 0.2f};
+    REQUIRE(br.finalize_and_validate().ok());
+    CHECK(br.depths[3] == 1u);
+    CHECK(br.tree_masks[3] == 0b1001u); // Ancestors: {0, 3}
+
+    // Invalid DraftTree cases
+    DraftTree bad{};
+    bad.n_nodes = 0u;
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+    bad.n_nodes = 17u;
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+    bad.n_nodes = 2u;
+    bad.pad_to  = 1u;
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+    bad.pad_to = 17u;
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+    bad.pad_to     = 4u;
+    bad.parents[0] = 0;
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+    bad.parents[0]     = -1;
+    bad.draft_probs[0] = qnan;
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+    bad.draft_probs[0] = -0.1f;
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+    bad.draft_probs[0] = 2.0f;
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+    bad.draft_probs[0] = 1.0f;
+    bad.parents[1]     = -1; // Negative non-root parent
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+    bad.parents[1]     = 1; // Self-parent violates strict DFS ordering
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+    bad.parents[1]     = 0;
+    bad.draft_probs[1] = qnan;
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+    bad.draft_probs[1] = -0.1f;
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+    bad.draft_probs[1] = 1.5f;
+    CHECK_FALSE(bad.finalize_and_validate().ok());
+}
+
+TEST_CASE("WP1.5 PagedKvConfig validation, hybrid geometry, and safe SWA chunking") {
+    auto cfg = make_hybrid_kv_cfg();
+    CHECK(cfg.validate().ok());
+    CHECK(cfg.has_full_layers());
+    CHECK(cfg.has_swa_layers());
+    CHECK(cfg.is_layer_swa(0u));
+    CHECK_FALSE(cfg.is_layer_swa(3u));
+    CHECK_FALSE(cfg.is_layer_swa(99u));
+    CHECK(cfg.backing_for_layer(0u) == KvBackingMode::Vram);
+    CHECK(cfg.backing_for_layer(3u) == KvBackingMode::HostMappedSparse);
+    CHECK(cfg.backing_for_layer(99u) == KvBackingMode::Vram);
+
+    // SWA window 32 -> ceil(32/16) + 2 = 4 blocks strictly!
+    CHECK(cfg.swa_ring_blocks() == 4u);
+    CHECK(cfg.max_safe_prefill_chunk(0u, 512u) == 64u);
+    CHECK(cfg.max_safe_prefill_chunk(64u, 512u) == 32u);
+    CHECK(cfg.max_safe_prefill_chunk(33u, 512u) == 31u);
+    CHECK(cfg.max_safe_prefill_chunk(0u, 0u) == 0u);
+    CHECK(cfg.total_vram_pool_bytes() > 0u);
+    CHECK(cfg.total_host_mapped_pool_bytes() > 0u);
+
+    // Full-only config (no SWA) & SWA-only config (no full layers)
+    PagedKvConfig full_only{};
+    full_only.n_layers          = 2u;
+    full_only.n_head_kv         = 2u;
+    full_only.head_dim          = 64u;
+    full_only.total_full_blocks = 8u;
+    CHECK(full_only.validate().ok());
+    CHECK(full_only.has_full_layers());
+    CHECK_FALSE(full_only.has_swa_layers());
+    CHECK(full_only.swa_ring_blocks() == 0u);
+    CHECK(full_only.max_safe_prefill_chunk(100u, 512u) == 512u);
+
+    PagedKvConfig swa_only{};
+    swa_only.n_layers         = 2u;
+    swa_only.n_head_kv        = 2u;
+    swa_only.head_dim         = 64u;
+    swa_only.total_swa_blocks = 8u;
+    swa_only.swa_window       = 32u;
+    swa_only.layer_is_swa     = {true, true};
+    CHECK(swa_only.validate().ok());
+    CHECK_FALSE(swa_only.has_full_layers());
+    CHECK(swa_only.has_swa_layers());
+
+    // Zero block_size fallback on helper geometry & swa_window == 0 edge
+    PagedKvConfig zero_bs = swa_only;
+    zero_bs.block_size = 0u;
+    CHECK(zero_bs.swa_ring_blocks() == 4u);
+    CHECK(zero_bs.max_safe_prefill_chunk(0u, 100u) == 64u);
+    PagedKvConfig zero_win = swa_only;
+    zero_win.swa_window = 0u;
+    CHECK(zero_win.swa_ring_blocks() == 0u);
+    // Degenerate huge start_pos vs swa_window
+    PagedKvConfig tiny_win = swa_only;
+    tiny_win.swa_window = 1024u; // ring = 66, still > start_pos, test normal chunking
+    CHECK(tiny_win.max_safe_prefill_chunk(0u, 512u) == 512u);
+
+    // Invalid configs
+    auto bad = cfg;
+    bad.n_layers = 0u;
+    CHECK_FALSE(bad.validate().ok());
+    CHECK_FALSE(PagedKvManager::create(bad).ok());
+    bad = cfg; bad.n_head_kv = 0u;
+    CHECK_FALSE(bad.validate().ok());
+    bad = cfg; bad.head_dim = 0u;
+    CHECK_FALSE(bad.validate().ok());
+    bad = cfg; bad.head_dim = 48u;
+    CHECK_FALSE(bad.validate().ok());
+    bad = cfg; bad.block_size = 8u;
+    CHECK_FALSE(bad.validate().ok());
+    bad = cfg; bad.k_dtype = valinor::engine::kernels::KvDtype::Unknown;
+    CHECK_FALSE(bad.validate().ok());
+    bad = cfg; bad.v_dtype = valinor::engine::kernels::KvDtype::Unknown;
+    CHECK_FALSE(bad.validate().ok());
+    bad = cfg; bad.layer_is_swa = {true};
+    CHECK_FALSE(bad.validate().ok());
+    bad = cfg; bad.layer_backing = {KvBackingMode::Vram};
+    CHECK_FALSE(bad.validate().ok());
+    bad = cfg; bad.total_full_blocks = 0u;
+    CHECK_FALSE(bad.validate().ok());
+    bad = cfg; bad.swa_window = 0u;
+    CHECK_FALSE(bad.validate().ok());
+    bad = cfg; bad.total_swa_blocks = 2u; // < swa_ring_blocks (4)
+    CHECK_FALSE(bad.validate().ok());
+}
+
+TEST_CASE("WP1.5 PagedKvManager: refcounts, LRU eviction, SWA recycling, truncate, OOM & FaultInjector") {
+    auto cfg = make_hybrid_kv_cfg(6u, 8u); // 6 full blocks, 8 SWA blocks (ring = 4)
+    auto mgr_res = PagedKvManager::create(cfg);
+    REQUIRE(mgr_res.ok());
+    auto& mgr = mgr_res.value();
+    CHECK(mgr.check_invariants());
+
+    // Low-level acquire / retain / release / cache / LRU eviction
+    auto b0 = mgr.acquire_block();
+    auto b1 = mgr.acquire_block();
+    REQUIRE(b0.ok());
+    REQUIRE(b1.ok());
+    CHECK(b0.value() == 0);
+    CHECK(b1.value() == 1);
+    CHECK(mgr.block_ref_count(0) == 1u);
+    REQUIRE(mgr.retain_block(0).ok());
+    CHECK(mgr.block_ref_count(0) == 2u);
+    REQUIRE(mgr.mark_block_cached(0).ok());
+    CHECK(mgr.is_block_cached(0));
+    REQUIRE(mgr.release_block(0).ok());
+    REQUIRE(mgr.release_block(0).ok());
+    CHECK(mgr.block_ref_count(0) == 0u);
+    // Block 0 stays cached (not free!) until evicted or unmarked
+    CHECK(mgr.stats().cached_full_blocks == 1u);
+    CHECK(mgr.stats().free_full_blocks == 4u);
+
+    // Exhaust remaining 4 free blocks -> next acquire must LRU-evict cached block 0!
+    // Also exercise callback returning victim_blk to free_list via unmark_block_cached!
+    std::vector<int32_t> held = {b1.value()};
+    for (int i = 0; i < 4; ++i) {
+        auto bx = mgr.acquire_block();
+        REQUIRE(bx.ok());
+        held.push_back(bx.value());
+    }
+    int32_t evicted_seen = -1;
+    mgr.set_full_block_evict_callback([&](int32_t id) {
+        evicted_seen = id;
+        (void)mgr.unmark_block_cached(id); // Pushes id into free_list; acquire_from_pool must cleanly remove it
+    });
+    auto ev_blk = mgr.acquire_block();
+    REQUIRE(ev_blk.ok());
+    CHECK(ev_blk.value() == 0);
+    CHECK(evicted_seen == 0);
+    CHECK(mgr.stats().full_evictions == 1u);
+    held.push_back(ev_blk.value());
+    CHECK(mgr.check_invariants());
+
+    // Now all 6 blocks actively referenced -> OOM!
+    auto oom = mgr.acquire_block();
+    CHECK_FALSE(oom.ok());
+    CHECK(oom.error_code() == ErrorCode::OutOfMemory);
+
+    // Invalid IDs (negative AND >= pool.size()) & double-release checks
+    CHECK_FALSE(mgr.retain_block(-1).ok());
+    CHECK_FALSE(mgr.retain_block(999).ok());
+    CHECK_FALSE(mgr.release_block(-1).ok());
+    CHECK_FALSE(mgr.release_block(999).ok());
+    CHECK_FALSE(mgr.mark_block_cached(-1).ok());
+    CHECK_FALSE(mgr.mark_block_cached(999).ok());
+    CHECK_FALSE(mgr.unmark_block_cached(-1).ok());
+    CHECK_FALSE(mgr.unmark_block_cached(999).ok());
+    CHECK(mgr.block_ref_count(-1) == 0u);
+    CHECK(mgr.block_ref_count(999) == 0u);
+    CHECK_FALSE(mgr.is_block_cached(-1));
+    CHECK_FALSE(mgr.is_block_cached(999));
+    CHECK(mgr.full_block_generation(-1) == 0u);
+    CHECK(mgr.full_block_generation(999) == 0u);
+
+    // Unknown sequence queries
+    CHECK(mgr.seq_len(999u) == 0u);
+    CHECK(mgr.full_block_table(999u).empty());
+    CHECK(mgr.swa_block_table(999u).empty());
+    CHECK_FALSE(mgr.allocate_slots(1u, 0u).ok());
+
+    mgr.set_full_block_evict_callback({});
+    for (int32_t b : held) {
+        REQUIRE(mgr.release_block(b).ok());
+    }
+    CHECK_FALSE(mgr.release_block(0).ok()); // active_refs already 0
+    CHECK_FALSE(mgr.retain_block(0).ok());  // cannot retain free block
+    CHECK_FALSE(mgr.mark_block_cached(0).ok());
+    CHECK(mgr.check_invariants());
+
+    // Sequence allocation + SWA recycling past swa_window = 32 (ring = 4 -> 64 tokens)
+    // First allocate 48 tokens (3 blocks, pre-wrap) and truncate to 10 -> exercises pre-wrap SWA slot release!
+    auto prewrap = mgr.allocate_slots(1u, 48u);
+    REQUIRE(prewrap.ok());
+    REQUIRE(mgr.truncate_seq(1u, 10u).ok());
+    CHECK(mgr.seq_len(1u) == 10u);
+    CHECK(mgr.stats().active_swa_blocks == 1u);
+    // Append 1 token inside existing block (10 -> 11: new_blocks == old_blocks path!)
+    auto intra = mgr.allocate_slots(1u, 1u);
+    REQUIRE(intra.ok());
+    CHECK(intra.value().newly_allocated_full_blocks == 0u);
+    CHECK(intra.value().newly_allocated_swa_blocks == 0u);
+    REQUIRE(mgr.free_seq(1u).ok());
+    CHECK(mgr.check_invariants());
+
+    // Allocate 96 tokens in 16-token chunks (6 full blocks, SWA strictly bounded at 4 blocks!)
+    for (uint32_t c = 0u; c < 6u; ++c) {
+        auto alloc = mgr.allocate_slots(1u, 16u);
+        REQUIRE(alloc.ok());
+        CHECK(alloc.value().start_pos == c * 16u);
+        CHECK(alloc.value().new_len == (c + 1u) * 16u);
+        CHECK(alloc.value().swa_block_table.size() == 4u);
+    }
+    CHECK(mgr.seq_len(1u) == 96u);
+    CHECK(mgr.full_block_table(1u).size() == 6u);
+    CHECK(mgr.swa_block_table(1u).size() == 4u);
+    // Blocks 4 and 5 wrapped around ring of 4 -> 2 SWA blocks recycled in place!
+    CHECK(mgr.stats().swa_recycled_blocks == 2u);
+    CHECK(mgr.stats().active_swa_blocks == 4u); // Strictly bounded by ceil(32/16)+2!
+    CHECK(mgr.check_invariants());
+
+    // Snapshot export hook
+    auto snap = mgr.export_seq_snapshot(1u);
+    REQUIRE(snap.ok());
+    CHECK(snap.value().seq_len == 96u);
+    CHECK(snap.value().full_block_table.size() == 6u);
+    CHECK(snap.value().swa_block_table.size() == 4u);
+    CHECK_FALSE(mgr.export_seq_snapshot(999u).ok());
+
+    // Truncate & free
+    CHECK_FALSE(mgr.truncate_seq(999u, 0u).ok());
+    CHECK_FALSE(mgr.truncate_seq(1u, 128u).ok());
+    REQUIRE(mgr.truncate_seq(1u, 48u).ok());
+    CHECK(mgr.seq_len(1u) == 48u);
+    CHECK(mgr.full_block_table(1u).size() == 3u);
+    REQUIRE(mgr.truncate_seq(1u, 48u).ok()); // No-op
+    REQUIRE(mgr.truncate_seq(1u, 0u).ok());
+    CHECK(mgr.stats().active_full_blocks == 0u);
+    CHECK(mgr.stats().active_swa_blocks == 0u);
+    REQUIRE(mgr.free_seq(1u).ok());
+    CHECK_FALSE(mgr.free_seq(1u).ok());
+    CHECK(mgr.check_invariants());
+
+    // Single-call multi-wrap allocate_slots (n_tokens = 80 > ring * 16 = 64 -> staged_this_call path!)
+    auto wrap_one = mgr.allocate_slots(10u, 80u);
+    REQUIRE(wrap_one.ok());
+    CHECK(wrap_one.value().swa_recycled_count == 1u);
+    REQUIRE(mgr.free_seq(10u).ok());
+    CHECK(mgr.check_invariants());
+
+    // Copy-on-recycle for shared SWA block + SWA LRU eviction + SWA OOM rollback!
+    auto s_cow = mgr.allocate_slots(20u, 64u); // Uses 4 full blocks, 4 SWA blocks
+    REQUIRE(s_cow.ok());
+    // Mark first SWA block cached (and also retain it so active_refs > 1) -> wrapping must CoW!
+    const int32_t first_swa = s_cow.value().swa_block_table[0];
+    REQUIRE(mgr.mark_swa_block_cached(first_swa).ok());
+    CHECK(mgr.stats().cached_swa_blocks == 1u);
+    REQUIRE(mgr.retain_swa_block(first_swa).ok());
+    auto s_cow2 = mgr.allocate_slots(20u, 16u); // Wraps ridx 0 -> CoW acquires a fresh SWA block!
+    REQUIRE(s_cow2.ok());
+    CHECK(s_cow2.value().swa_block_table[0] != first_swa);
+    REQUIRE(mgr.release_swa_block(first_swa).ok()); // Now active_refs == 0, still cached!
+    // Also test CoW when cached && !swa_free_.empty() with active_refs == 1
+    const int32_t second_swa = s_cow2.value().swa_block_table[1];
+    REQUIRE(mgr.mark_swa_block_cached(second_swa).ok());
+    auto s_cow3 = mgr.allocate_slots(20u, 16u); // Wraps ridx 1 -> CoW because cached && !swa_free_.empty()
+    REQUIRE(s_cow3.ok());
+    CHECK(s_cow3.value().swa_block_table[1] != second_swa);
+    REQUIRE(mgr.free_seq(20u).ok());
+
+    // Exhaust all SWA free blocks -> next acquire_swa_block must LRU-evict a cached unreferenced SWA block!
+    std::vector<int32_t> held_swa;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        auto sb_ev = mgr.acquire_swa_block();
+        REQUIRE(sb_ev.ok());
+        held_swa.push_back(sb_ev.value());
+    }
+    CHECK(mgr.stats().swa_evictions >= 1u);
+    // Now all 8 SWA blocks are actively referenced -> SWA OOM!
+    auto swa_oom = mgr.acquire_swa_block();
+    CHECK_FALSE(swa_oom.ok());
+    CHECK(swa_oom.error_code() == ErrorCode::OutOfMemory);
+    // Transactional rollback on SWA exhaustion inside allocate_slots (rolls back acquired Full blocks!)
+    auto rollback_swa = mgr.allocate_slots(30u, 32u);
+    CHECK_FALSE(rollback_swa.ok());
+    CHECK_FALSE(mgr.has_seq(30u));
+    CHECK(mgr.stats().free_full_blocks == 6u);
+    // Transactional rollback on CoW SWA exhaustion on existing sequence!
+    REQUIRE(mgr.release_swa_block(held_swa.back()).ok());
+    held_swa.pop_back();
+    REQUIRE(mgr.release_swa_block(held_swa.back()).ok());
+    held_swa.pop_back();
+    REQUIRE(mgr.release_swa_block(held_swa.back()).ok());
+    held_swa.pop_back();
+    REQUIRE(mgr.release_swa_block(held_swa.back()).ok());
+    held_swa.pop_back();
+    auto s_cow_oom = mgr.allocate_slots(31u, 64u); // Takes remaining 4 SWA blocks
+    REQUIRE(s_cow_oom.ok());
+    const int32_t pinned_swa = s_cow_oom.value().swa_block_table[0];
+    REQUIRE(mgr.retain_swa_block(pinned_swa).ok()); // Forces CoW on wrap, but 0 SWA free/cached!
+    auto s_cow_fail = mgr.allocate_slots(31u, 16u);
+    CHECK_FALSE(s_cow_fail.ok());
+    CHECK(mgr.seq_len(31u) == 64u); // Unchanged on transactional rollback!
+    REQUIRE(mgr.release_swa_block(pinned_swa).ok());
+    REQUIRE(mgr.free_seq(31u).ok());
+    for (int32_t b : held_swa) {
+        REQUIRE(mgr.release_swa_block(b).ok());
+    }
+    CHECK(mgr.check_invariants());
+
+    // FaultInjector OOM rollback check (transactional safety!)
+    {
+        ScopedFault f(kFaultKvBlockOom, Status::Error(ErrorCode::OutOfMemory, "injected kv oom"));
+        auto fail_alloc = mgr.allocate_slots(2u, 32u);
+        CHECK_FALSE(fail_alloc.ok());
+        CHECK_FALSE(mgr.has_seq(2u));
+        CHECK(mgr.stats().free_full_blocks == 6u);
+        CHECK(mgr.check_invariants());
+    }
+
+    // attach_prefix error paths (duplicate seq, unaligned, count mismatch, invalid full/SWA IDs)
+    auto a_ok = mgr.allocate_slots(40u, 16u);
+    REQUIRE(a_ok.ok());
+    const int32_t f0 = a_ok.value().full_block_table[0];
+    const int32_t s0 = a_ok.value().swa_block_table[0];
+    const std::array<int32_t, 1> f_valid = {f0};
+    const std::array<int32_t, 1> s_valid = {s0};
+    const std::array<int32_t, 5> s_too_big = {s0, s0, s0, s0, s0};
+    const std::array<int32_t, 1> neg_blk = {-1};
+    const std::array<int32_t, 1> oob_blk = {999};
+    const std::array<int32_t, 1> free_f  = {5};
+    const std::array<int32_t, 1> free_s  = {7};
+
+    CHECK_FALSE(mgr.attach_prefix(40u, 16u, f_valid, s_valid).ok()); // duplicate seq_id
+    CHECK_FALSE(mgr.attach_prefix(41u, 15u, f_valid, s_valid).ok()); // unaligned matched_tokens
+    CHECK_FALSE(mgr.attach_prefix(41u, 32u, f_valid, s_valid).ok()); // full_prefix_blocks mismatch
+    CHECK_FALSE(mgr.attach_prefix(41u, 16u, neg_blk, s_valid).ok()); // full blk < 0
+    CHECK_FALSE(mgr.attach_prefix(41u, 16u, oob_blk, s_valid).ok()); // full blk >= size
+    CHECK_FALSE(mgr.attach_prefix(41u, 16u, free_f,  s_valid).ok()); // full blk free
+    CHECK_FALSE(mgr.attach_prefix(41u, 16u, f_valid, s_too_big).ok()); // swa > ring
+    CHECK_FALSE(mgr.attach_prefix(41u, 16u, f_valid, neg_blk).ok()); // swa blk < 0
+    CHECK_FALSE(mgr.attach_prefix(41u, 16u, f_valid, oob_blk).ok()); // swa blk >= size
+    CHECK_FALSE(mgr.attach_prefix(41u, 16u, f_valid, free_s).ok());  // swa blk free
+    // Attach without SWA blocks (swa_prefix_blocks empty -> valid!)
+    REQUIRE(mgr.attach_prefix(41u, 16u, f_valid, {}).ok());
+    REQUIRE(mgr.free_seq(41u).ok());
+    REQUIRE(mgr.free_seq(40u).ok());
+
+    // Full-only manager (ring == 0): attach_prefix with non-empty SWA fails, allocate/truncate/free work
+    PagedKvConfig full_only_cfg{};
+    full_only_cfg.n_layers = 2u; full_only_cfg.n_head_kv = 2u; full_only_cfg.head_dim = 64u;
+    full_only_cfg.total_full_blocks = 4u;
+    auto fm_res = PagedKvManager::create(full_only_cfg);
+    REQUIRE(fm_res.ok());
+    auto& fm = fm_res.value();
+    auto fa = fm.allocate_slots(1u, 32u);
+    REQUIRE(fa.ok());
+    CHECK_FALSE(fm.attach_prefix(2u, 16u, std::span<const int32_t>(fa.value().full_block_table).subspan(0, 1), s_valid).ok());
+    REQUIRE(fm.attach_prefix(2u, 16u, std::span<const int32_t>(fa.value().full_block_table).subspan(0, 1), {}).ok());
+    REQUIRE(fm.truncate_seq(1u, 16u).ok());
+    REQUIRE(fm.free_seq(2u).ok());
+    REQUIRE(fm.free_seq(1u).ok());
+    CHECK(fm.check_invariants());
+
+    // SWA-only manager (has_full_layers == false)
+    PagedKvConfig swa_only_cfg{};
+    swa_only_cfg.n_layers = 2u; swa_only_cfg.n_head_kv = 2u; swa_only_cfg.head_dim = 64u;
+    swa_only_cfg.total_swa_blocks = 6u; swa_only_cfg.swa_window = 32u; swa_only_cfg.layer_is_swa = {true, true};
+    auto sm_res = PagedKvManager::create(swa_only_cfg);
+    REQUIRE(sm_res.ok());
+    auto& sm = sm_res.value();
+    auto sa = sm.allocate_slots(1u, 32u);
+    REQUIRE(sa.ok());
+    CHECK(sa.value().full_block_table.empty());
+    REQUIRE(sm.attach_prefix(2u, 16u, {}, std::span<const int32_t>(sa.value().swa_block_table).subspan(0, 1)).ok());
+    REQUIRE(sm.free_seq(2u).ok());
+    REQUIRE(sm.free_seq(1u).ok());
+    CHECK(sm.check_invariants());
+
+    // SWA low-level bounds & reset_all
+    auto sb = mgr.acquire_swa_block();
+    REQUIRE(sb.ok());
+    REQUIRE(mgr.retain_swa_block(sb.value()).ok());
+    CHECK(mgr.swa_block_ref_count(sb.value()) == 2u);
+    REQUIRE(mgr.mark_swa_block_cached(sb.value()).ok());
+    REQUIRE(mgr.unmark_swa_block_cached(sb.value()).ok());
+    REQUIRE(mgr.release_swa_block(sb.value()).ok());
+    REQUIRE(mgr.release_swa_block(sb.value()).ok());
+    CHECK_FALSE(mgr.release_swa_block(sb.value()).ok()); // active_refs already 0
+    CHECK_FALSE(mgr.retain_swa_block(sb.value()).ok());  // cannot retain free block
+    CHECK_FALSE(mgr.mark_swa_block_cached(sb.value()).ok()); // cannot cache free block
+    CHECK_FALSE(mgr.retain_swa_block(-1).ok());
+    CHECK_FALSE(mgr.retain_swa_block(999).ok());
+    CHECK_FALSE(mgr.release_swa_block(-1).ok());
+    CHECK_FALSE(mgr.release_swa_block(999).ok());
+    CHECK_FALSE(mgr.mark_swa_block_cached(-1).ok());
+    CHECK_FALSE(mgr.mark_swa_block_cached(999).ok());
+    CHECK_FALSE(mgr.unmark_swa_block_cached(-1).ok());
+    CHECK_FALSE(mgr.unmark_swa_block_cached(999).ok());
+    CHECK(mgr.swa_block_ref_count(-1) == 0u);
+    CHECK(mgr.swa_block_ref_count(999) == 0u);
+    CHECK(mgr.swa_block_generation(-1) == 0u);
+    CHECK(mgr.swa_block_generation(999) == 0u);
+    mgr.reset_all();
+    CHECK(mgr.check_invariants());
+}
+
+TEST_CASE("WP1.5 RadixPrefixTree: exact match, hash collision safety, SWA tail check & LRU leaf eviction") {
+    auto cfg = make_hybrid_kv_cfg(8u, 16u);
+    auto mgr_res = PagedKvManager::create(cfg);
+    REQUIRE(mgr_res.ok());
+    auto& mgr = mgr_res.value();
+
+    // Force identical 64-bit hashes for ALL blocks to prove exact 16-token verification prevents false reuse!
+    RadixPrefixTree tree(&mgr, [](std::span<const int32_t>) { return uint64_t{0xDEADBEEFULL}; });
+
+    // Turn 1: allocate 32 tokens (2 blocks)
+    const auto p1 = make_seq_tokens(100, 32);
+    auto a1 = mgr.allocate_slots(1u, 32u);
+    REQUIRE(a1.ok());
+    REQUIRE(tree.insert_prefix(p1, a1.value().full_block_table, a1.value().swa_block_table).ok());
+    CHECK(tree.cached_block_count() == 2u);
+
+    // Exact match returns 32 tokens + valid SWA tail
+    auto m1 = tree.match_prefix(p1);
+    CHECK(m1.matched_tokens == 32u);
+    CHECK(m1.full_block_ids == a1.value().full_block_table);
+    CHECK(m1.swa_tail_valid);
+    CHECK(m1.swa_block_ids.size() == 2u);
+
+    // Different tokens with IDENTICAL forced hash -> MUST NOT MATCH (0 matched tokens, collision recorded!)
+    const auto p2 = make_seq_tokens(500, 32);
+    auto m_col = tree.match_prefix(p2);
+    CHECK(m_col.matched_tokens == 0u);
+    CHECK(tree.stats().hash_collisions_seen >= 1u);
+
+    // Insert p2 under same colliding hash bucket -> both prefixes coexist cleanly!
+    auto a2 = mgr.allocate_slots(2u, 32u);
+    REQUIRE(a2.ok());
+    REQUIRE(tree.insert_prefix(p2, a2.value().full_block_table, a2.value().swa_block_table).ok());
+    CHECK(tree.cached_block_count() == 4u);
+    CHECK(tree.match_prefix(p1).matched_tokens == 32u);
+    CHECK(tree.match_prefix(p2).matched_tokens == 32u);
+
+    // Partial prefix match: first 16 tokens match p1, second 16 diverge
+    std::vector<int32_t> p3 = p1;
+    p3[20] = 9999;
+    auto m3 = tree.match_prefix(p3);
+    CHECK(m3.matched_tokens == 16u);
+    CHECK(m3.full_block_ids.size() == 1u);
+    CHECK(m3.full_block_ids[0] == a1.value().full_block_table[0]);
+
+    // Zero-copy prefix attach on seq 3
+    REQUIRE(mgr.attach_prefix(3u, m1.matched_tokens, m1.full_block_ids, m1.swa_block_ids, m1.swa_start_logical_blk).ok());
+    CHECK(mgr.block_ref_count(a1.value().full_block_table[0]) == 2u);
+    CHECK(mgr.seq_len(3u) == 32u);
+    CHECK(mgr.check_invariants());
+
+    // Free seq 1 and seq 2 -> p2 blocks become unreferenced (active_refs == 0) while p1 is still held by seq 3!
+    REQUIRE(mgr.free_seq(1u).ok());
+    REQUIRE(mgr.free_seq(2u).ok());
+
+    // Evicting 2 LRU blocks MUST evict p2's leaf-then-parent (never touching referenced p1 held by seq 3!)
+    const uint32_t evicted = tree.evict_lru_blocks(2u);
+    CHECK(evicted == 2u);
+    CHECK(tree.cached_block_count() == 2u);
+    CHECK(tree.match_prefix(p2).matched_tokens == 0u);
+    CHECK(tree.match_prefix(p1).matched_tokens == 32u);
+    CHECK(mgr.check_invariants());
+
+    // Free seq 3 -> now pool pressure triggers PagedKvManager -> RadixPrefixTree eviction callback!
+    REQUIRE(mgr.free_seq(3u).ok());
+    std::vector<int32_t> drain;
+    for (int i = 0; i < 8; ++i) {
+        auto b = mgr.acquire_block();
+        REQUIRE(b.ok());
+        drain.push_back(b.value());
+    }
+    CHECK(tree.cached_block_count() == 0u);
+    for (int32_t b : drain) {
+        REQUIRE(mgr.release_block(b).ok());
+    }
+    CHECK(mgr.check_invariants());
+
+    // Default hash function distributes distinct blocks
+    CHECK(hash_token_block_16(std::span<const int32_t>(p1).subspan(0, 16)) !=
+          hash_token_block_16(std::span<const int32_t>(p2).subspan(0, 16)));
+
+    // Extended RadixPrefixTree edge cases:
+    // 1. Short input (< 16 tokens), invalid full_block_ids length, invalid free full block ID
+    RadixPrefixTree default_tree(&mgr);
+    const std::vector<int32_t> short_toks = {1, 2, 3};
+    CHECK(default_tree.match_prefix(short_toks).matched_tokens == 0u);
+    CHECK(default_tree.insert_prefix(short_toks, {}).ok());
+    CHECK(default_tree.match_prefix(p1).matched_tokens == 0u); // hash miss at root
+    const std::array<int32_t, 1> too_short_ids = {0};
+    CHECK_FALSE(default_tree.insert_prefix(p1, too_short_ids).ok());
+    const std::array<int32_t, 2> free_ids = {0, 1};
+    CHECK_FALSE(default_tree.insert_prefix(p1, free_ids).ok()); // free block cannot be cached
+
+    // 2. Long prefix (> swa_window = 32 -> 80 tokens = 5 blocks > ring 4) + SWA refresh + stale SWA invalidation!
+    const auto long_p = make_seq_tokens(1000, 80);
+    auto al = mgr.allocate_slots(10u, 80u);
+    REQUIRE(al.ok());
+    REQUIRE(default_tree.insert_prefix(long_p, al.value().full_block_table, al.value().swa_block_table).ok());
+    auto ml = default_tree.match_prefix(long_p);
+    CHECK(ml.matched_tokens == 80u);
+    CHECK(ml.swa_tail_valid);
+    CHECK(ml.swa_start_logical_blk == 3u); // (80 - 32) / 16 = 3
+    CHECK(ml.swa_block_ids.size() == 2u);
+
+    // Re-insert identical prefix when SWA is already valid (no-op refresh)
+    REQUIRE(default_tree.insert_prefix(long_p, al.value().full_block_table, al.value().swa_block_table).ok());
+
+    // Evict while all nodes are actively referenced -> evicts 0!
+    CHECK(default_tree.evict_lru_blocks(2u) == 0u);
+    // on_block_evicted for unknown block ID -> safe no-op
+    default_tree.on_block_evicted(777);
+
+    // Externally recycle SWA block (simulating SWA ring wrap) -> match_prefix reports swa_tail_valid == false!
+    REQUIRE(mgr.free_seq(10u).ok());
+    // Acquire & release SWA blocks until the tail SWA block generation bumps!
+    const int32_t stale_swa_id = ml.swa_block_ids.back();
+    REQUIRE(mgr.unmark_swa_block_cached(stale_swa_id).ok());
+    std::vector<int32_t> bump_swa;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        auto b = mgr.acquire_swa_block();
+        if (!b.ok()) break;
+        bump_swa.push_back(b.value());
+    }
+    auto ml_stale = default_tree.match_prefix(long_p);
+    CHECK(ml_stale.matched_tokens == 80u);
+    CHECK_FALSE(ml_stale.swa_tail_valid);
+    CHECK(ml_stale.swa_recompute_start == 48u);
+
+    // Re-insert long_p with fresh valid SWA table -> refreshes stale SWA node binding!
+    REQUIRE(default_tree.insert_prefix(long_p, al.value().full_block_table, bump_swa).ok());
+    CHECK(default_tree.match_prefix(long_p).swa_tail_valid);
+    for (int32_t b : bump_swa) {
+        REQUIRE(mgr.release_swa_block(b).ok());
+    }
+
+    // Externally reset_all() on mgr bumps full_block_generation -> match_prefix detects stale full gen!
+    mgr.reset_all();
+    CHECK(default_tree.match_prefix(long_p).matched_tokens == 0u);
+
+    // 3. attach_kv_manager switching (mgr -> nullptr -> mgr) & standalone tree (kv_manager == nullptr)
+    default_tree.attach_kv_manager(nullptr);
+    CHECK(default_tree.cached_block_count() == 0u);
+    const std::array<int32_t, 2> standalone_ids = {10, 11};
+    const std::array<int32_t, 2> neg_full_ids   = {-1, -1};
+    REQUIRE(default_tree.insert_prefix(p1, standalone_ids).ok());
+    REQUIRE(default_tree.insert_prefix(p2, neg_full_ids).ok());
+    CHECK(default_tree.match_prefix(p1).matched_tokens == 32u);
+    CHECK(default_tree.match_prefix(p2).matched_tokens == 32u);
+    // Both p1 and p2 are unreferenced -> evict_lru_blocks compares lru_tick via std::min_element!
+    CHECK(default_tree.evict_lru_blocks(2u) == 2u);
+    default_tree.attach_kv_manager(&mgr);
+    CHECK(default_tree.cached_block_count() == 0u);
+
+    // 4. Full-only manager (no SWA) insert/match/clear path + partial SWA table with -1 entry
+    PagedKvConfig fo_cfg{};
+    fo_cfg.n_layers = 2u; fo_cfg.n_head_kv = 2u; fo_cfg.head_dim = 64u; fo_cfg.total_full_blocks = 4u;
+    auto fo_mgr = PagedKvManager::create(fo_cfg).value();
+    RadixPrefixTree fo_tree(&fo_mgr);
+    auto fo_a = fo_mgr.allocate_slots(1u, 32u);
+    REQUIRE(fo_a.ok());
+    REQUIRE(fo_tree.insert_prefix(p1, fo_a.value().full_block_table).ok());
+    CHECK(fo_tree.match_prefix(p1).matched_tokens == 32u);
+    fo_tree.clear();
+    CHECK(fo_tree.cached_block_count() == 0u);
+
+    // SWA block_table with -1 slot (uncached SWA slot -> node->swa_block_id remains -1 -> swa_tail_valid == false!)
+    auto a_neg_swa = mgr.allocate_slots(99u, 32u);
+    REQUIRE(a_neg_swa.ok());
+    const std::array<int32_t, 4> neg_swa_table = {-1, -1, -1, -1};
+    REQUIRE(default_tree.insert_prefix(p1, a_neg_swa.value().full_block_table, neg_swa_table).ok());
+    auto m_neg = default_tree.match_prefix(p1);
+    CHECK(m_neg.matched_tokens == 32u);
+    CHECK_FALSE(m_neg.swa_tail_valid);
+    // Re-insert p1 with real SWA table -> refreshes from swa_block_id < 0!
+    REQUIRE(default_tree.insert_prefix(p1, a_neg_swa.value().full_block_table, a_neg_swa.value().swa_block_table).ok());
+    CHECK(default_tree.match_prefix(p1).swa_tail_valid);
+    // Re-insert p1 with neg_swa_table (tests swa_blk < 0 branch on existing node)
+    REQUIRE(default_tree.insert_prefix(p1, a_neg_swa.value().full_block_table, neg_swa_table).ok());
+    REQUIRE(mgr.free_seq(99u).ok());
+    default_tree.clear();
+}
+
+TEST_CASE("WP1.5 Composable blocks validation & scratch sizing (Zone 1 CPU)") {
+    // NormBlock validation
+    NormBlock nb_bad(NormBlockConfig{nullptr, nullptr, 0u, 1e-5f});
+    CHECK_FALSE(nb_bad.validate().ok());
+    NormBlock nb_bad_eps(NormBlockConfig{nullptr, nullptr, 256u, 0.0f});
+    CHECK_FALSE(nb_bad_eps.validate().ok());
+    NormBlock nb_ok(NormBlockConfig{nullptr, nullptr, 256u, 1e-5f});
+    CHECK(nb_ok.validate().ok());
+
+    // Fake non-null pointer for pure geometry validation
+    const int dummy = 0;
+    const void* ptr = &dummy;
+
+    AttentionBlockConfig acfg{};
+    acfg.hidden_size      = 256u;
+    acfg.n_head_q_local   = 4u;
+    acfg.n_head_kv_local  = 2u;
+    acfg.gqa_ratio_global = 2u;
+    acfg.head_dim         = 64u;
+    acfg.swa_window       = 32u;
+
+    AttentionBlockWeights aw{};
+    aw.W_q      = WeightTensor::make_repacked(ptr, 256u, 256u, QuantId::Q4_K);
+    aw.W_k      = WeightTensor::make_repacked(ptr, 128u, 256u, QuantId::Q4_K);
+    aw.W_v      = WeightTensor::make_repacked(ptr, 128u, 256u, QuantId::Q4_K);
+    aw.W_gate   = WeightTensor::make_repacked(ptr, 256u, 256u, QuantId::Q4_K);
+    aw.W_o      = WeightTensor::make_repacked(ptr, 256u, 256u, QuantId::Q4_K);
+    aw.has_gate = true;
+
+    AttentionBlock ab(acfg, aw);
+    CHECK(ab.validate().ok());
+    CHECK(ab.has_local_work());
+    CHECK(ab.required_gemm_scratch_bytes(0u) == 0u);
+    CHECK(ab.required_fa2_scratch_bytes(0u, 1024u) == 0u);
+    (void)ab.required_gemm_scratch_bytes(1u);
+    (void)ab.required_fa2_scratch_bytes(1u, 1024u);
+
+    // Idle rank (n_head_q_local == 0) is valid
+    AttentionBlockConfig idle_acfg = acfg;
+    idle_acfg.n_head_q_local = 0u;
+    CHECK(AttentionBlock(idle_acfg, AttentionBlockWeights{}).validate().ok());
+    CHECK_FALSE(AttentionBlock(idle_acfg, AttentionBlockWeights{}).has_local_work());
+
+    // DenseFfnBlock validation & scratch sizing
+    DenseFfnConfig fcfg{0u, 0u, 256u, 512u, 0u};
+    DenseFfnWeights fw{};
+    fw.W_gate = WeightTensor::make_repacked(ptr, 512u, 256u, QuantId::Q4_K);
+    fw.W_up   = WeightTensor::make_repacked(ptr, 512u, 256u, QuantId::Q4_K);
+    fw.W_down = WeightTensor::make_repacked(ptr, 256u, 512u, QuantId::Q4_K);
+    DenseFfnBlock fb(fcfg, fw);
+    CHECK(fb.validate().ok());
+    CHECK(fb.required_gemm_scratch_bytes(0u) == 0u);
+    (void)fb.required_gemm_scratch_bytes(1u);
+
+    DenseFfnConfig bad_fcfg = fcfg;
+    bad_fcfg.hidden_size = 0u;
+    CHECK_FALSE(DenseFfnBlock(bad_fcfg, fw).validate().ok());
+
+    // LmHeadBlock validation & scratch sizing
+    LmHeadConfig lcfg{};
+    lcfg.hidden_size  = 256u;
+    lcfg.vocab_local  = 512u;
+    lcfg.vocab_offset = 0u;
+    lcfg.vocab_total  = 512u;
+    lcfg.topk_k       = 128u;
+    LmHeadWeights lw{};
+    lw.W_lm_head = WeightTensor::make_repacked(ptr, 512u, 256u, QuantId::Q4_K);
+    LmHeadBlock lb(lcfg, lw);
+    CHECK(lb.validate().ok());
+    CHECK(lb.required_gemm_scratch_bytes(0u) == 0u);
+    CHECK(lb.required_vtopk_scratch_bytes(0u) == 0u);
+    (void)lb.required_vtopk_scratch_bytes(1u);
+
+    LmHeadConfig bad_lcfg = lcfg;
+    bad_lcfg.vocab_offset = 400u;
+    CHECK_FALSE(LmHeadBlock(bad_lcfg, lw).validate().ok());
+    bad_lcfg = lcfg;
+    bad_lcfg.topk_k = 512u;
+    CHECK_FALSE(LmHeadBlock(bad_lcfg, lw).validate().ok());
+}
+
+TEST_CASE("WP1.6 ModelRegistry & Parity Comparison / Dump I/O (Zone 1 CPU)") {
+    // Global registry pre-registers muse-glimmer
+    CHECK(ModelRegistry::global().has_architecture("muse-glimmer"));
+    auto r = ModelRegistry::global().create_for_architecture("muse-glimmer");
+    REQUIRE(r.ok());
+    CHECK(r.value() != nullptr);
+    CHECK_FALSE(ModelRegistry::global().create_for_architecture("nonexistent-arch").ok());
+
+    auto archs = ModelRegistry::global().supported_architectures();
+    CHECK(std::find(archs.begin(), archs.end(), "muse-glimmer") != archs.end());
+
+    // Isolated registry error paths + create_for_gguf via MemoryFs
+    ModelRegistry local_reg;
+    CHECK_FALSE(local_reg.register_architecture("", []() { return make_muse_glimmer_runner(); }).ok());
+    CHECK_FALSE(local_reg.register_architecture("bad", nullptr).ok());
+    REQUIRE(local_reg.register_architecture("null_factory", []() -> std::unique_ptr<IModelRunner> { return nullptr; }).ok());
+    CHECK_FALSE(local_reg.create_for_architecture("null_factory").ok());
+
+    MemoryFs fs;
+    CHECK_FALSE(ModelRegistry::global().create_for_gguf("missing.gguf", &fs).ok());
+    REQUIRE(fs.write_all("no_arch.gguf", make_minimal_gguf_bytes(std::nullopt)).ok());
+    auto r_no_arch = ModelRegistry::global().create_for_gguf("no_arch.gguf", &fs);
+    CHECK_FALSE(r_no_arch.ok());
+    CHECK(r_no_arch.error_code() == ErrorCode::CorruptFormat);
+    REQUIRE(fs.write_all("muse.gguf", make_minimal_gguf_bytes("muse-glimmer")).ok());
+    auto r_gguf_ok = ModelRegistry::global().create_for_gguf("muse.gguf", &fs);
+    REQUIRE(r_gguf_ok.ok());
+    CHECK(r_gguf_ok.value() != nullptr);
+    REQUIRE(fs.write_all("other.gguf", make_minimal_gguf_bytes("unknown-family")).ok());
+    CHECK_FALSE(ModelRegistry::global().create_for_gguf("other.gguf", &fs).ok());
+
+    // Parity comparison: exact PASS, logit drift FAIL, cosine FAIL, token mismatch/length FAIL, zero-norm, NaN FAIL
+    ParitySample ref{};
+    ref.model_name        = "Toy-Muse";
+    ref.prompt_tokens     = {1, 2, 3, 4};
+    ref.generated_tokens  = {10, 20, 30, 40};
+    ref.first_step_logits = {0.5f, 2.5f, -1.0f, 0.25f};
+
+    ParitySample act = ref;
+    act.first_step_logits[0] += 0.002f;
+    auto ok_cmp = compare_parity(ref, act, ParityThresholds{0.05f, 0.999, true});
+    REQUIRE(ok_cmp.ok());
+    CHECK(ok_cmp.value().passed);
+    CHECK(ok_cmp.value().tokens_exact_match);
+    CHECK(ok_cmp.value().argmax_match);
+    CHECK(ok_cmp.value().cosine_similarity > 0.9999);
+
+    // Token count mismatch (prefix matches, lengths differ -> first_mismatch_index = min_toks)
+    ParitySample shorter = act;
+    shorter.generated_tokens.pop_back();
+    auto c_len = compare_parity(ref, shorter, ParityThresholds{0.05f, 0.999, true});
+    REQUIRE(c_len.ok());
+    CHECK_FALSE(c_len.value().passed);
+    CHECK(c_len.value().first_mismatch_index == 3u);
+
+    // Tokens-only comparison (no logits) and logits-only comparison (no tokens)
+    ParitySample toks_only = ref;
+    toks_only.first_step_logits.clear();
+    auto c_tok_only = compare_parity(toks_only, toks_only);
+    REQUIRE(c_tok_only.ok());
+    CHECK(c_tok_only.value().passed);
+    CHECK_FALSE(c_tok_only.value().logits_compared);
+    CHECK(compare_parity(ref, toks_only).value().passed); // ref has logits, act empty
+
+    ParitySample logits_only = ref;
+    logits_only.generated_tokens.clear();
+    CHECK(compare_parity(logits_only, logits_only).value().passed);
+
+    // Max-logit-diff fail and cosine-similarity fail
+    ParitySample big_diff = ref;
+    big_diff.first_step_logits[0] += 1.0f;
+    CHECK_FALSE(compare_parity(ref, big_diff, ParityThresholds{0.05f, 0.0, true}).value().passed);
+    ParitySample flipped = ref;
+    for (float& v : flipped.first_step_logits) v = -v;
+    CHECK_FALSE(compare_parity(ref, flipped, ParityThresholds{100.0f, 0.99, true}).value().passed);
+
+    // All-zero logits (denom == 0 -> exact 1.0 vs mismatch 0.0)
+    ParitySample zref = ref;
+    zref.first_step_logits = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto cz_eq = compare_parity(zref, zref);
+    REQUIRE(cz_eq.ok());
+    CHECK(cz_eq.value().cosine_similarity == doctest::Approx(1.0));
+    ParitySample zact = zref;
+    zact.first_step_logits[0] = 0.01f;
+    auto cz_neq = compare_parity(zref, zact, ParityThresholds{1.0f, 0.5, true});
+    REQUIRE(cz_neq.ok());
+    CHECK(cz_neq.value().cosine_similarity == doctest::Approx(0.0));
+    CHECK_FALSE(cz_neq.value().passed);
+
+    // Token mismatch -> FAIL when require_exact_tokens == true, PASS when false
+    ParitySample tok_bad = act;
+    tok_bad.generated_tokens[2] = 999;
+    auto c_tok_fail = compare_parity(ref, tok_bad, ParityThresholds{0.05f, 0.999, true});
+    REQUIRE(c_tok_fail.ok());
+    CHECK_FALSE(c_tok_fail.value().passed);
+    CHECK(c_tok_fail.value().first_mismatch_index == 2u);
+    auto c_tok_relaxed = compare_parity(ref, tok_bad, ParityThresholds{0.05f, 0.999, false});
+    REQUIRE(c_tok_relaxed.ok());
+    CHECK(c_tok_relaxed.value().passed);
+
+    // NaN logit in actual AND in reference -> FAIL
+    ParitySample nan_act = act;
+    nan_act.first_step_logits[1] = std::numeric_limits<float>::quiet_NaN();
+    auto c_nan = compare_parity(ref, nan_act);
+    REQUIRE(c_nan.ok());
+    CHECK_FALSE(c_nan.value().passed);
+    CHECK_FALSE(compare_parity(nan_act, act).value().passed);
+
+    // Invalid parity inputs
+    const float qnan_f = std::numeric_limits<float>::quiet_NaN();
+    CHECK_FALSE(compare_parity(ref, act, ParityThresholds{qnan_f, 0.99, true}).ok());
+    CHECK_FALSE(compare_parity(ref, act, ParityThresholds{-1.0f, 0.99, true}).ok());
+    CHECK_FALSE(compare_parity(ref, act, ParityThresholds{0.1f, std::numeric_limits<double>::quiet_NaN(), true}).ok());
+    CHECK_FALSE(compare_parity(ref, act, ParityThresholds{0.1f, -2.0, true}).ok());
+    CHECK_FALSE(compare_parity(ref, act, ParityThresholds{0.1f, 2.0, true}).ok());
+    CHECK_FALSE(compare_parity(ParitySample{}, act).ok());
+    ParitySample wrong_len = act;
+    wrong_len.first_step_logits.push_back(0.0f);
+    CHECK_FALSE(compare_parity(ref, wrong_len).ok());
+
+    // Round-trip save & load parity dump (JSON, .bin, .vpar, and empty-vector .bin via injected MemoryFs)
+    REQUIRE(save_parity_dump("dump.json", ref, &fs).ok());
+    auto loaded_json = load_parity_dump("dump.json", &fs);
+    REQUIRE(loaded_json.ok());
+    CHECK(loaded_json.value().model_name == ref.model_name);
+    CHECK(loaded_json.value().prompt_tokens == ref.prompt_tokens);
+    CHECK(loaded_json.value().generated_tokens == ref.generated_tokens);
+    CHECK(loaded_json.value().first_step_logits == ref.first_step_logits);
+
+    REQUIRE(save_parity_dump("dump.bin", ref, &fs).ok());
+    auto loaded_bin = load_parity_dump("dump.bin", &fs);
+    REQUIRE(loaded_bin.ok());
+    CHECK(loaded_bin.value().model_name == ref.model_name);
+    CHECK(loaded_bin.value().generated_tokens == ref.generated_tokens);
+    CHECK(loaded_bin.value().first_step_logits == ref.first_step_logits);
+
+    ParitySample empty_vecs{};
+    empty_vecs.model_name = "empty";
+    REQUIRE(save_parity_dump("empty.vpar", empty_vecs, &fs).ok());
+    auto loaded_vpar = load_parity_dump("empty.vpar", &fs);
+    REQUIRE(loaded_vpar.ok());
+    CHECK(loaded_vpar.value().model_name == "empty");
+    CHECK(loaded_vpar.value().prompt_tokens.empty());
+    CHECK(loaded_vpar.value().generated_tokens.empty());
+    CHECK(loaded_vpar.value().first_step_logits.empty());
+
+    // RealFileSystem default (fs == nullptr) round-trip in temp dir
+    const auto tmp_parity = std::filesystem::temp_directory_path() / "valinor_unit_parity_tmp.json";
+    REQUIRE(save_parity_dump(tmp_parity, ref, nullptr).ok());
+    auto loaded_real = load_parity_dump(tmp_parity, nullptr);
+    REQUIRE(loaded_real.ok());
+    CHECK(loaded_real.value().generated_tokens == ref.generated_tokens);
+    std::error_code ec;
+    std::filesystem::remove(tmp_parity, ec);
+
+    // Corrupt & truncated binary dump handling at every header/section boundary
+    auto full_bin = fs.read_all("dump.bin").value();
+    auto test_trunc = [&](size_t len) {
+        std::vector<uint8_t> sub(full_bin.begin(), full_bin.begin() + static_cast<std::ptrdiff_t>(len));
+        REQUIRE(fs.write_all("trunc.bin", sub).ok());
+        CHECK_FALSE(load_parity_dump("trunc.bin", &fs).ok());
+    };
+    test_trunc(8u);  // Missing name_len
+    test_trunc(14u); // Truncated inside model_name ("Toy-Muse" is 8 bytes at offset 12)
+    test_trunc(20u); // Missing n_prompt
+    test_trunc(26u); // Truncated inside prompt_tokens
+    test_trunc(40u); // Missing n_gen
+    test_trunc(46u); // Truncated inside generated_tokens
+    test_trunc(60u); // Missing n_logits
+    test_trunc(66u); // Truncated inside first_step_logits
+    // Wrong version in VPAR header
+    auto bad_ver = full_bin;
+    bad_ver[4] = 99u;
+    REQUIRE(fs.write_all("badver.bin", bad_ver).ok());
+    CHECK_FALSE(load_parity_dump("badver.bin", &fs).ok());
+
+    // Corrupt / short / non-object / partial JSON handling
+    const std::string short_bad = "[]";
+    REQUIRE(fs.write_all("arr.json", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(short_bad.data()), short_bad.size())).ok());
+    CHECK_FALSE(load_parity_dump("arr.json", &fs).ok());
+    const std::string empty_obj = "{}";
+    REQUIRE(fs.write_all("empty.json", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(empty_obj.data()), empty_obj.size())).ok());
+    CHECK(load_parity_dump("empty.json", &fs).ok());
+    const std::string wrong_types = R"({"model_name":1,"prompt_tokens":2,"generated_tokens":3,"first_step_logits":4})";
+    REQUIRE(fs.write_all("wt.json", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(wrong_types.data()), wrong_types.size())).ok());
+    CHECK(load_parity_dump("wt.json", &fs).ok());
+    const std::string bad_json = "{not valid";
+    REQUIRE(fs.write_all("bad.json", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bad_json.data()), bad_json.size())).ok());
+    CHECK_FALSE(load_parity_dump("bad.json", &fs).ok());
+    CHECK_FALSE(load_parity_dump("missing.json", &fs).ok());
+
+    // CSV parsers
+    auto tids = parse_token_id_csv("1, 2, 3, 42");
+    REQUIRE(tids.ok());
+    CHECK(tids.value() == std::vector<int32_t>{1, 2, 3, 42});
+    CHECK_FALSE(parse_token_id_csv("").ok());
+    CHECK_FALSE(parse_token_id_csv("1,,2").ok());
+    CHECK_FALSE(parse_token_id_csv("-5").ok());
+    CHECK_FALSE(parse_token_id_csv("12abc").ok());
+    CHECK_FALSE(parse_token_id_csv("9999999999999").ok()); // > INT32_MAX
+    CHECK_FALSE(parse_token_id_csv("abc").ok());
+
+    auto weights = parse_double_csv("0.6, 0.4");
+    REQUIRE(weights.ok());
+    REQUIRE(weights.value().size() == 2u);
+    CHECK(weights.value()[0] == doctest::Approx(0.6));
+    CHECK(weights.value()[1] == doctest::Approx(0.4));
+    CHECK_FALSE(parse_double_csv("").ok());
+    CHECK_FALSE(parse_double_csv("0.5,,0.5").ok());
+    CHECK_FALSE(parse_double_csv("-0.5,0.5").ok());
+    CHECK_FALSE(parse_double_csv("0.5xyz").ok());
+    CHECK_FALSE(parse_double_csv("nan").ok());
+    CHECK_FALSE(parse_double_csv("notanumber").ok());
+}

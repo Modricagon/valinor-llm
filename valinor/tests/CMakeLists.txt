@@ -14,6 +14,7 @@ add_executable(valinor-test-unit
     unit/test_runtime_cpu.cpp
     unit/test_quant_repack.cpp
     unit/test_kv_and_sampler_cpu.cpp
+    unit/test_kv_and_blocks_cpu.cpp
 )
 
 target_link_libraries(valinor-test-unit
@@ -33,7 +34,7 @@ if(WIN32 AND VALINOR_ENABLE_HIP AND HIP_BIN_INSTALL_DIR)
 endif()
 
 # ---------------------------------------------------------------------------
-# Layer 2 — GPU Runtime Verification Suite (valinor-test-runtime, HIP ON)
+# Layer 2 & 3 — GPU Runtime, Kernel Matrix & Synthetic Toy-Model E2E (HIP ON)
 # ---------------------------------------------------------------------------
 if(VALINOR_ENABLE_HIP)
     set(_test_hsaco_src "${CMAKE_CURRENT_SOURCE_DIR}/gpu/test_hsaco_module.hip")
@@ -164,6 +165,44 @@ if(VALINOR_ENABLE_HIP)
             --require-non-empty
             --input "$<TARGET_FILE:valinor_engine>"
             --input "$<TARGET_FILE:valinor-test-kernels-attn-sampler>"
+    )
+
+    # -----------------------------------------------------------------------
+    # Layer 3 — Synthetic 2 MiB Toy-Model End-to-End Suite (WP 1.6)
+    # -----------------------------------------------------------------------
+    add_executable(valinor-test-e2e
+        e2e/toy_gguf_gen.cpp
+        e2e/test_muse_e2e.cpp
+    )
+    add_dependencies(valinor-test-e2e valinor-engine)
+
+    target_link_libraries(valinor-test-e2e
+        PRIVATE
+            valinor::engine
+            valinor::core
+            valinor::doctest
+            valinor::build_flags
+    )
+    target_compile_definitions(valinor-test-e2e
+        PRIVATE
+            VALINOR_ENGINE_BIN_PATH="$<TARGET_FILE:valinor-engine>"
+    )
+
+    add_test(NAME valinor-test-e2e COMMAND valinor-test-e2e)
+    if(WIN32 AND HIP_BIN_INSTALL_DIR)
+        set_tests_properties(valinor-test-e2e PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+        )
+    endif()
+
+    add_test(
+        NAME check_zero_spill_e2e
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
+            ${_zspill_llvm_args}
+            --require-non-empty
+            --input "$<TARGET_FILE:valinor_engine>"
+            --input "$<TARGET_FILE:valinor-engine>"
+            --input "$<TARGET_FILE:valinor-test-e2e>"
     )
 endif()
 

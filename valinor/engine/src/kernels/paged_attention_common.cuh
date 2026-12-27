@@ -59,6 +59,9 @@ __global__ void k_paged_fa2_decode(
     uint32_t swa_window,
     uint32_t swa_ring_blocks,
     uint32_t num_splits,
+    uint32_t gqa_ratio_override,
+    uint32_t gqa_q_offset,
+    uint32_t gqa_kv_offset,
     float scale,
     uint32_t causal_flag) {
     __shared__ float q_lds[256];
@@ -73,8 +76,10 @@ __global__ void k_paged_fa2_decode(
     const uint32_t wave_id  = tid >> 5u;
     const uint32_t lane     = tid & 31u;
 
-    const uint32_t gqa_ratio = n_head_q / n_head_kv;
-    const uint32_t h_kv      = h_q / gqa_ratio;
+    const uint32_t gqa_ratio = (gqa_ratio_override > 0u) ? gqa_ratio_override : (n_head_q / n_head_kv);
+    const uint32_t h_kv      = (gqa_ratio_override > 0u)
+                                   ? ((gqa_q_offset + h_q) / gqa_ratio - gqa_kv_offset)
+                                   : (h_q / gqa_ratio);
     const uint32_t n_sub     = head_dim >> 5u;
     const size_t   q_off     = (static_cast<size_t>(t) * n_head_q + h_q) * head_dim;
 
@@ -279,6 +284,9 @@ __global__ void k_paged_fa2_prefill(
     uint32_t q_pos_base_fallback,
     uint32_t swa_window,
     uint32_t swa_ring_blocks,
+    uint32_t gqa_ratio_override,
+    uint32_t gqa_q_offset,
+    uint32_t gqa_kv_offset,
     float scale,
     uint32_t causal_flag) {
     __shared__ float kv_lds[kKvBlockSize][256];
@@ -292,8 +300,10 @@ __global__ void k_paged_fa2_prefill(
     const uint32_t t       = t_tile + wave_id;
     const bool     t_valid = (t < T);
 
-    const uint32_t gqa_ratio = n_head_q / n_head_kv;
-    const uint32_t h_kv      = h_q / gqa_ratio;
+    const uint32_t gqa_ratio = (gqa_ratio_override > 0u) ? gqa_ratio_override : (n_head_q / n_head_kv);
+    const uint32_t h_kv      = (gqa_ratio_override > 0u)
+                                   ? ((gqa_q_offset + h_q) / gqa_ratio - gqa_kv_offset)
+                                   : (h_q / gqa_ratio);
     const uint32_t n_sub     = head_dim >> 5u;
 
     const uint32_t  n_kv_dyn   = (step_params_dev != nullptr) ? step_params_dev->n_kv : n_kv_fallback;
@@ -506,6 +516,9 @@ inline core::Status launch_fa2_pair(
             params.swa_window,
             params.swa_ring_blocks,
             num_splits,
+            params.gqa_ratio_override,
+            params.gqa_q_offset,
+            params.gqa_kv_offset,
             eff_scale,
             params.causal ? 1u : 0u);
     } else {
@@ -533,6 +546,9 @@ inline core::Status launch_fa2_pair(
             params.q_pos_base,
             params.swa_window,
             params.swa_ring_blocks,
+            params.gqa_ratio_override,
+            params.gqa_q_offset,
+            params.gqa_kv_offset,
             eff_scale,
             params.causal ? 1u : 0u);
     }

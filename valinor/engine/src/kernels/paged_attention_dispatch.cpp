@@ -83,9 +83,20 @@ core::Status launch_paged_attention(
     if (params.T == 0u) {
         return core::Status::Ok();
     }
-    if (params.n_head_q == 0u || params.n_head_kv == 0u || (params.n_head_q % params.n_head_kv) != 0u ||
+    if (params.n_head_q == 0u || params.n_head_kv == 0u ||
         params.head_dim == 0u || (params.head_dim % kKvSubBlock) != 0u || params.head_dim > 256u) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: invalid head geometry");
+    }
+    if (params.gqa_ratio_override == 0u) {
+        if ((params.n_head_q % params.n_head_kv) != 0u) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: n_head_q not divisible by n_head_kv");
+        }
+    } else {
+        const uint32_t kv_first = params.gqa_q_offset / params.gqa_ratio_override;
+        const uint32_t kv_last  = (params.gqa_q_offset + params.n_head_q - 1u) / params.gqa_ratio_override;
+        if (kv_first < params.gqa_kv_offset || kv_last >= params.gqa_kv_offset + params.n_head_kv) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: straddling GQA offset out of range");
+        }
     }
     if (!is_valid_kv_dtype(params.k_dtype) || !is_valid_kv_dtype(params.v_dtype)) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: invalid K/V dtype");

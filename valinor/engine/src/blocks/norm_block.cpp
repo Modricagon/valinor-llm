@@ -1,0 +1,63 @@
+#include "valinor/engine/blocks/norm_block.hpp"
+
+namespace valinor::engine::blocks {
+
+core::Status NormBlock::validate() const {
+    if (cfg_.hidden_size == 0u) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "NormBlock: hidden_size must be > 0");
+    }
+    if (cfg_.rms_eps <= 0.0f) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "NormBlock: rms_eps must be > 0");
+    }
+    return core::Status::Ok();
+}
+
+core::Status NormBlock::forward_m_turn(
+    const runtime::HipStream& stream,
+    float* residual_f32,
+    const float* delta_f32,
+    void* norm_out_f16,
+    uint32_t T,
+    const runtime::StepParams* step_params_dev,
+    void* tap_out_f16,
+    float* tap_out_f32,
+    bool capture_taps_fallback) const {
+    if (auto st = validate(); !st.ok()) {
+        return st;
+    }
+    if (T == 0u) {
+        return core::Status::Ok();
+    }
+
+    kernels::MTurnParams p{};
+    p.residual_f32    = residual_f32;
+    p.delta_f32       = delta_f32;
+    p.post_norm_w_f32 = cfg_.post_norm_w_f32;
+    p.tap_out_f16     = tap_out_f16;
+    p.tap_out_f32     = tap_out_f32;
+    p.pre_norm_w_f32  = cfg_.pre_norm_w_f32;
+    p.norm_out_f16    = norm_out_f16;
+    p.step_params_dev = step_params_dev;
+    p.T               = T;
+    p.H               = cfg_.hidden_size;
+    p.rms_eps         = cfg_.rms_eps;
+    p.capture_taps    = capture_taps_fallback;
+    return kernels::launch_m_turn(stream, p);
+}
+
+core::Status NormBlock::forward_rmsnorm_to_f16(
+    const runtime::HipStream& stream,
+    const float* x_f32,
+    void* out_f16,
+    uint32_t T) const {
+    if (auto st = validate(); !st.ok()) {
+        return st;
+    }
+    if (T == 0u) {
+        return core::Status::Ok();
+    }
+    return kernels::launch_rmsnorm_f32_to_f16(
+        stream, x_f32, cfg_.pre_norm_w_f32, out_f16, T, cfg_.hidden_size, cfg_.rms_eps);
+}
+
+} // namespace valinor::engine::blocks
