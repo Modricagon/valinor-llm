@@ -8,6 +8,9 @@ add_library(valinor_engine STATIC
     src/runtime/graph_cache.cpp
     src/runtime/tp_planner.cpp
     src/runtime/tp_world.cpp
+    src/kernels/weight_tensor.cpp
+    src/kernels/quant_repack.cpp
+    src/kernels/gemm_dispatch.cpp
 )
 
 add_library(valinor::engine ALIAS valinor_engine)
@@ -15,6 +18,8 @@ add_library(valinor::engine ALIAS valinor_engine)
 target_include_directories(valinor_engine
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
 target_link_libraries(valinor_engine
@@ -31,7 +36,52 @@ endif()
 
 if(VALINOR_ENABLE_HIP)
     target_link_libraries(valinor_engine PUBLIC valinor::amdhip64)
-    valinor_add_hip_sources(valinor_engine PRIVATE
+
+    set(_valinor_m1_all_quants "Q4_K;Q5_K;Q6_K;Q8_0;BF16;F16")
+    string(TOUPPER "${VALINOR_QUANTS}" _valinor_quants_upper)
+    if(_valinor_quants_upper STREQUAL "ALL")
+        set(_valinor_enabled_quants ${_valinor_m1_all_quants})
+    else()
+        set(_valinor_enabled_quants ${_valinor_quants_upper})
+    endif()
+
+    set(_valinor_hip_kernel_sources
         src/runtime/tp_runtime_kernels.hip
+        src/kernels/splitk_reduce.hip
+        src/kernels/mixed_quant_fused.hip
     )
+
+    set(_valinor_enabled_list_msg "")
+    foreach(_q IN LISTS _valinor_enabled_quants)
+        if(_q STREQUAL "Q4_K")
+            target_compile_definitions(valinor_engine PRIVATE VALINOR_QUANT_ENABLE_Q4_K=1)
+            list(APPEND _valinor_hip_kernel_sources src/kernels/quants/q4k.hip)
+            list(APPEND _valinor_enabled_list_msg Q4_K)
+        elseif(_q STREQUAL "Q5_K")
+            target_compile_definitions(valinor_engine PRIVATE VALINOR_QUANT_ENABLE_Q5_K=1)
+            list(APPEND _valinor_hip_kernel_sources src/kernels/quants/q5k.hip)
+            list(APPEND _valinor_enabled_list_msg Q5_K)
+        elseif(_q STREQUAL "Q6_K")
+            target_compile_definitions(valinor_engine PRIVATE VALINOR_QUANT_ENABLE_Q6_K=1)
+            list(APPEND _valinor_hip_kernel_sources src/kernels/quants/q6k.hip)
+            list(APPEND _valinor_enabled_list_msg Q6_K)
+        elseif(_q STREQUAL "Q8_0")
+            target_compile_definitions(valinor_engine PRIVATE VALINOR_QUANT_ENABLE_Q8_0=1)
+            list(APPEND _valinor_hip_kernel_sources src/kernels/quants/q8_0.hip)
+            list(APPEND _valinor_enabled_list_msg Q8_0)
+        elseif(_q STREQUAL "BF16")
+            target_compile_definitions(valinor_engine PRIVATE VALINOR_QUANT_ENABLE_BF16=1)
+            list(APPEND _valinor_hip_kernel_sources src/kernels/quants/bf16.hip)
+            list(APPEND _valinor_enabled_list_msg BF16)
+        elseif(_q STREQUAL "F16")
+            target_compile_definitions(valinor_engine PRIVATE VALINOR_QUANT_ENABLE_F16=1)
+            list(APPEND _valinor_hip_kernel_sources src/kernels/quants/f16.hip)
+            list(APPEND _valinor_enabled_list_msg F16)
+        else()
+            message(FATAL_ERROR "Unknown or unimplemented M1 quant '${_q}' in VALINOR_QUANTS (supported: ALL or subset of ${_valinor_m1_all_quants})")
+        endif()
+    endforeach()
+
+    valinor_add_hip_sources(valinor_engine PRIVATE ${_valinor_hip_kernel_sources})
+    message(STATUS "[Valinor] Enabled M1 QuantTrait TUs: ${_valinor_enabled_list_msg}")
 endif()

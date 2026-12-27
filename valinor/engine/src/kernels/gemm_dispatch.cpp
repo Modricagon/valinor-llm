@@ -1,0 +1,444 @@
+#include "valinor/engine/kernels/gemm.hpp"
+#include "quant_registry.hpp"
+
+#include <algorithm>
+#include <cstdint>
+
+namespace valinor::engine::kernels {
+
+namespace {
+
+constexpr uint32_t kMaxAutoSplitK     = 16;
+constexpr uint32_t kMaxOverrideSplitK = 32;
+constexpr uint32_t kMinKTilesPerSplit = 4;
+
+uint64_t align_up_256_size(uint64_t bytes) noexcept {
+    return align_up_256(bytes);
+}
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+core::Status validate_single_gemm_args(
+    const runtime::HipStream& stream,
+    const WeightTensor& W,
+    const void* x_f16,
+    const void* y_out,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes,
+    uint32_t split_k_override,
+    uint32_t& out_split_k) {
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm: invalid HipStream");
+    }
+    if (!W.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm: invalid WeightTensor");
+    }
+    if (x_f16 == nullptr || y_out == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm: null activation/output pointer");
+    }
+    if (T == 0) {
+        out_split_k = 1;
+        return core::Status::Ok();
+    }
+    out_split_k = select_gemm_split_k(W.rows, W.cols, T, split_k_override);
+    const size_t req = gemm_required_scratch_bytes(W.rows, W.cols, T, split_k_override);
+    if (req > 0 && (scratch == nullptr || scratch_bytes < req)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm: insufficient split-K scratch buffer");
+    }
+    return core::Status::Ok();
+}
+#endif
+
+} // namespace
+
+namespace detail {
+
+const QuantKernelOps* find_quant_ops(QuantId quant) noexcept {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    switch (quant) {
+#if defined(VALINOR_QUANT_ENABLE_Q4_K) && VALINOR_QUANT_ENABLE_Q4_K
+        case QuantId::Q4_K: return get_quant_ops_q4k();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_K) && VALINOR_QUANT_ENABLE_Q5_K
+        case QuantId::Q5_K: return get_quant_ops_q5k();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q6_K) && VALINOR_QUANT_ENABLE_Q6_K
+        case QuantId::Q6_K: return get_quant_ops_q6k();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q8_0) && VALINOR_QUANT_ENABLE_Q8_0
+        case QuantId::Q8_0: return get_quant_ops_q8_0();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_BF16) && VALINOR_QUANT_ENABLE_BF16
+        case QuantId::BF16: return get_quant_ops_bf16();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_F16) && VALINOR_QUANT_ENABLE_F16
+        case QuantId::F16:  return get_quant_ops_f16();
+#endif
+        default:            return nullptr;
+    }
+#else
+    (void)quant;
+    return nullptr;
+#endif
+}
+
+} // namespace detail
+
+bool is_quant_compiled(QuantId quant) noexcept {
+    return detail::find_quant_ops(quant) != nullptr;
+}
+
+uint32_t select_gemm_split_k(
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    uint32_t split_k_override) noexcept {
+    if (N == 0 || K == 0 || T == 0 || T > 16u) {
+        return 1u;
+    }
+    const uint32_t n_col_tiles = static_cast<uint32_t>(align_up_256(K) / kTileCols);
+    if (n_col_tiles <= 1u) {
+        return 1u;
+    }
+
+    if (split_k_override > 0u) {
+        return std::min(split_k_override, std::min(n_col_tiles, kMaxOverrideSplitK));
+    }
+
+    const uint32_t n_row_tiles = static_cast<uint32_t>(align_up_32(N) / kTileRows);
+    const uint32_t target_wgs  = (T == 1u) ? 256u : 128u;
+    if (n_row_tiles >= target_wgs || n_col_tiles < (kMinKTilesPerSplit * 2u)) {
+        return 1u;
+    }
+
+    const uint32_t desired = (target_wgs + n_row_tiles - 1u) / n_row_tiles;
+    const uint32_t max_k   = std::min(n_col_tiles / kMinKTilesPerSplit, kMaxAutoSplitK);
+    return std::max<uint32_t>(1u, std::min(desired, max_k));
+}
+
+size_t gemm_required_scratch_bytes(
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    uint32_t split_k_override) noexcept {
+    if (N == 0 || K == 0 || T == 0) {
+        return 0;
+    }
+    const uint32_t split_k = select_gemm_split_k(N, K, T, split_k_override);
+    if (split_k <= 1u) {
+        return 0;
+    }
+    const uint64_t bytes =
+        static_cast<uint64_t>(split_k) * static_cast<uint64_t>(T) * static_cast<uint64_t>(N) * sizeof(float);
+    return static_cast<size_t>(align_up_256_size(bytes));
+}
+
+size_t gemm_swiglu_required_scratch_bytes(
+    uint32_t N,
+    uint32_t K,
+    uint32_t T) noexcept {
+    const size_t one_mat = gemm_required_scratch_bytes(N, K, T, 0);
+    return one_mat * 2u;
+}
+
+size_t gemm_qkvg_required_scratch_bytes(
+    uint32_t N_q,
+    uint32_t N_k,
+    uint32_t N_v,
+    uint32_t N_gate,
+    uint32_t K,
+    uint32_t T) noexcept {
+    if (K == 0 || T == 0) {
+        return 0;
+    }
+    const uint32_t total_n = N_q + N_k + N_v + N_gate;
+    if (total_n == 0) {
+        return 0;
+    }
+    const uint32_t split_k = select_gemm_split_k(total_n, K, T, 0);
+    if (split_k <= 1u) {
+        return 0;
+    }
+    auto mat_bytes = [&](uint32_t n) -> size_t {
+        if (n == 0) {
+            return 0;
+        }
+        const uint64_t b =
+            static_cast<uint64_t>(split_k) * static_cast<uint64_t>(T) * static_cast<uint64_t>(n) * sizeof(float);
+        return static_cast<size_t>(align_up_256_size(b));
+    };
+    return mat_bytes(N_q) + mat_bytes(N_k) + mat_bytes(N_v) + mat_bytes(N_gate);
+}
+
+core::Status gemm_f16_in_f32_out(
+    const runtime::HipStream& stream,
+    const WeightTensor& W,
+    const void* x_f16,
+    float* y_f32,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes,
+    bool accumulate,
+    uint32_t split_k_override) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    uint32_t split_k = 1u;
+    if (auto st = validate_single_gemm_args(
+            stream, W, x_f16, y_f32, T, scratch, scratch_bytes, split_k_override, split_k);
+        !st.ok()) {
+        return st;
+    }
+    if (T == 0) {
+        return core::Status::Ok();
+    }
+    const auto* ops = detail::find_quant_ops(W.quant);
+    if (ops == nullptr || ops->gemm_f32 == nullptr) {
+        return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_f16_in_f32_out: quant not compiled");
+    }
+    float* partials = (split_k > 1u) ? static_cast<float*>(scratch) : nullptr;
+    if (auto st = ops->gemm_f32(stream, W, x_f16, y_f32, T, partials, split_k, accumulate); !st.ok()) {
+        return st;
+    }
+    if (split_k > 1u) {
+        return detail::launch_splitk_reduce_f32(stream, partials, y_f32, T, W.rows, split_k, accumulate);
+    }
+    return core::Status::Ok();
+#else
+    (void)stream; (void)W; (void)x_f16; (void)y_f32; (void)T;
+    (void)scratch; (void)scratch_bytes; (void)accumulate; (void)split_k_override;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_f16_in_f32_out requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status gemm_f16_in_f16_out(
+    const runtime::HipStream& stream,
+    const WeightTensor& W,
+    const void* x_f16,
+    void* y_f16,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes,
+    bool accumulate,
+    uint32_t split_k_override) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    uint32_t split_k = 1u;
+    if (auto st = validate_single_gemm_args(
+            stream, W, x_f16, y_f16, T, scratch, scratch_bytes, split_k_override, split_k);
+        !st.ok()) {
+        return st;
+    }
+    if (T == 0) {
+        return core::Status::Ok();
+    }
+    const auto* ops = detail::find_quant_ops(W.quant);
+    if (ops == nullptr || ops->gemm_f16 == nullptr) {
+        return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_f16_in_f16_out: quant not compiled");
+    }
+    float* partials = (split_k > 1u) ? static_cast<float*>(scratch) : nullptr;
+    if (auto st = ops->gemm_f16(stream, W, x_f16, y_f16, T, partials, split_k, accumulate); !st.ok()) {
+        return st;
+    }
+    if (split_k > 1u) {
+        return detail::launch_splitk_reduce_f16(stream, partials, y_f16, T, W.rows, split_k, accumulate);
+    }
+    return core::Status::Ok();
+#else
+    (void)stream; (void)W; (void)x_f16; (void)y_f16; (void)T;
+    (void)scratch; (void)scratch_bytes; (void)accumulate; (void)split_k_override;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_f16_in_f16_out requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status gemm_swiglu_f16_in_f16_out(
+    const runtime::HipStream& stream,
+    const WeightTensor& W_gate,
+    const WeightTensor& W_up,
+    const void* x_f16,
+    void* y_f16,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid() || !W_gate.valid() || !W_up.valid() || x_f16 == nullptr || y_f16 == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_swiglu: invalid arguments");
+    }
+    if (W_gate.rows != W_up.rows || W_gate.cols != W_up.cols) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_swiglu: W_gate and W_up shapes mismatch");
+    }
+    if (T == 0) {
+        return core::Status::Ok();
+    }
+    if (!is_quant_compiled(W_gate.quant) || !is_quant_compiled(W_up.quant)) {
+        return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_swiglu: quant not compiled");
+    }
+
+    const uint32_t split_k = select_gemm_split_k(W_gate.rows, W_gate.cols, T, 0);
+    const size_t   req     = gemm_swiglu_required_scratch_bytes(W_gate.rows, W_gate.cols, T);
+    if (req > 0 && (scratch == nullptr || scratch_bytes < req)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_swiglu: insufficient scratch buffer");
+    }
+
+    float* partials = (split_k > 1u) ? static_cast<float*>(scratch) : nullptr;
+    core::Status st = core::Status::Ok();
+    if (W_gate.quant == W_up.quant) {
+        const auto* ops = detail::find_quant_ops(W_gate.quant);
+        st = ops->swiglu_f16(stream, W_gate, W_up, x_f16, y_f16, T, partials, split_k);
+    } else {
+        st = detail::launch_mixed_swiglu_f16(stream, W_gate, W_up, x_f16, y_f16, T, partials, split_k);
+    }
+    if (!st.ok()) {
+        return st;
+    }
+    if (split_k > 1u) {
+        const size_t one_mat_bytes = gemm_required_scratch_bytes(W_gate.rows, W_gate.cols, T, 0);
+        const auto*  partials_gate = partials;
+        const auto*  partials_up   = reinterpret_cast<const float*>(
+            reinterpret_cast<const uint8_t*>(partials) + one_mat_bytes);
+        return detail::launch_splitk_reduce_swiglu_f16(
+            stream, partials_gate, partials_up, y_f16, T, W_gate.rows, split_k);
+    }
+    return core::Status::Ok();
+#else
+    (void)stream; (void)W_gate; (void)W_up; (void)x_f16; (void)y_f16;
+    (void)T; (void)scratch; (void)scratch_bytes;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_swiglu requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status gemm_qkvg_f16_in_f16_out(
+    const runtime::HipStream& stream,
+    const WeightTensor& W_q,
+    const WeightTensor& W_k,
+    const WeightTensor& W_v,
+    const WeightTensor* W_gate_opt,
+    const void* x_f16,
+    void* y_q,
+    void* y_k,
+    void* y_v,
+    void* y_gate_opt,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid() || !W_q.valid() || !W_k.valid() || !W_v.valid() ||
+        x_f16 == nullptr || y_q == nullptr || y_k == nullptr || y_v == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_qkvg: invalid arguments");
+    }
+    const bool has_gate = (W_gate_opt != nullptr);
+    if (has_gate && (!W_gate_opt->valid() || y_gate_opt == nullptr)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_qkvg: invalid optional gate tensor/output");
+    }
+    const uint32_t K = W_q.cols;
+    if (W_k.cols != K || W_v.cols != K || (has_gate && W_gate_opt->cols != K)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_qkvg: K dimension mismatch");
+    }
+    if (T == 0) {
+        return core::Status::Ok();
+    }
+
+    const WeightTensor* weights[4] = {&W_q, &W_k, &W_v, W_gate_opt};
+    void*               outs[4]    = {y_q, y_k, y_v, y_gate_opt};
+    const uint32_t      n_mats     = has_gate ? 4u : 3u;
+
+    bool all_same_quant = true;
+    uint32_t total_n    = 0;
+    for (uint32_t m = 0; m < n_mats; ++m) {
+        if (!is_quant_compiled(weights[m]->quant)) {
+            return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_qkvg: quant not compiled");
+        }
+        if (weights[m]->quant != W_q.quant) {
+            all_same_quant = false;
+        }
+        total_n += weights[m]->rows;
+    }
+
+    const uint32_t n_gate  = has_gate ? W_gate_opt->rows : 0u;
+    const uint32_t split_k = select_gemm_split_k(total_n, K, T, 0);
+    const size_t   req     = gemm_qkvg_required_scratch_bytes(W_q.rows, W_k.rows, W_v.rows, n_gate, K, T);
+    if (req > 0 && (scratch == nullptr || scratch_bytes < req)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_qkvg: insufficient scratch buffer");
+    }
+
+    detail::QkvgLaunchPack pack{};
+    pack.n_mats      = n_mats;
+    pack.K           = K;
+    pack.n_col_tiles = static_cast<uint32_t>(align_up_256(K) / kTileCols);
+    pack.T           = T;
+    pack.split_k     = split_k;
+
+    auto* scratch_cursor = static_cast<uint8_t*>(scratch);
+    uint32_t dec_tile_off  = 0;
+    uint32_t pref_tile_off = 0;
+    for (uint32_t m = 0; m < n_mats; ++m) {
+        auto& d       = pack.mats[m];
+        d.data        = weights[m]->data;
+        d.y_out       = outs[m];
+        d.rows        = weights[m]->rows;
+        d.row_tiles   = weights[m]->tile_rows_count();
+        d.tile_stride = weights[m]->tile_byte_stride;
+        d.quant       = weights[m]->quant;
+        if (T <= 16u) {
+            d.tile_offset = dec_tile_off;
+            dec_tile_off += d.row_tiles;
+        } else {
+            const uint32_t pref_tiles = (d.rows + 63u) / 64u;
+            d.tile_offset = pref_tile_off;
+            pref_tile_off += pref_tiles;
+        }
+        if (split_k > 1u) {
+            d.partials = reinterpret_cast<float*>(scratch_cursor);
+            const uint64_t b =
+                static_cast<uint64_t>(split_k) * static_cast<uint64_t>(T) * static_cast<uint64_t>(d.rows) * sizeof(float);
+            scratch_cursor += static_cast<size_t>(align_up_256_size(b));
+        }
+    }
+    pack.total_row_tiles  = dec_tile_off;
+    pack.total_pref_tiles = pref_tile_off;
+
+    core::Status st = core::Status::Ok();
+    if (all_same_quant) {
+        const auto* ops = detail::find_quant_ops(W_q.quant);
+        st = ops->qkvg_f16(stream, pack, x_f16);
+    } else {
+        st = detail::launch_mixed_qkvg_f16(stream, pack, x_f16);
+    }
+    if (!st.ok()) {
+        return st;
+    }
+    if (split_k > 1u) {
+        return detail::launch_splitk_reduce_qkvg_f16(stream, pack);
+    }
+    return core::Status::Ok();
+#else
+    (void)stream; (void)W_q; (void)W_k; (void)W_v; (void)W_gate_opt;
+    (void)x_f16; (void)y_q; (void)y_k; (void)y_v; (void)y_gate_opt;
+    (void)T; (void)scratch; (void)scratch_bytes;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_qkvg requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status embed_lookup_repacked(
+    const runtime::HipStream& stream,
+    const WeightTensor& W_embd,
+    const int32_t* token_ids_dev,
+    uint32_t T,
+    float* out_f32,
+    float scale) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid() || !W_embd.valid() || token_ids_dev == nullptr || out_f32 == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "embed_lookup_repacked: invalid arguments");
+    }
+    if (T == 0) {
+        return core::Status::Ok();
+    }
+    const auto* ops = detail::find_quant_ops(W_embd.quant);
+    if (ops == nullptr || ops->embed_lookup == nullptr) {
+        return core::Status::Error(core::ErrorCode::UnsupportedFormat, "embed_lookup_repacked: quant not compiled");
+    }
+    return ops->embed_lookup(stream, W_embd, token_ids_dev, T, out_f32, scale);
+#else
+    (void)stream; (void)W_embd; (void)token_ids_dev; (void)T; (void)out_f32; (void)scale;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "embed_lookup_repacked requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+} // namespace valinor::engine::kernels

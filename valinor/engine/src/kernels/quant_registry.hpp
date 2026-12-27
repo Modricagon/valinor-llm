@@ -1,0 +1,157 @@
+#pragma once
+
+#include "valinor/core/result.hpp"
+#include "valinor/engine/kernels/weight_tensor.hpp"
+#include "valinor/engine/runtime/hip_raii.hpp"
+
+#include <cstdint>
+
+namespace valinor::engine::kernels::detail {
+
+// Descriptor for up to 4 matrices in a single-launch fused Q+K+V(+gate) projection.
+struct QkvgMatDesc {
+    const void* data        = nullptr;
+    void*       y_out       = nullptr;
+    float*      partials    = nullptr;
+    uint32_t    rows        = 0;
+    uint32_t    row_tiles   = 0;
+    uint32_t    tile_offset = 0; // Cumulative workgroup tile offset
+    uint32_t    tile_stride = 0; // Bytes per 32x256 tile
+    QuantId     quant       = QuantId::Unknown;
+};
+
+struct QkvgLaunchPack {
+    QkvgMatDesc mats[4]{};
+    uint32_t    n_mats           = 0;
+    uint32_t    total_row_tiles  = 0; // Used for decode (32-row tiles)
+    uint32_t    total_pref_tiles = 0; // Used for prefill (64-row tiles)
+    uint32_t    K                = 0;
+    uint32_t    n_col_tiles      = 0;
+    uint32_t    T                = 0;
+    uint32_t    split_k          = 1;
+};
+
+// Per-quant homogeneous kernel entry-point table (registered by each quants/<name>.hip TU).
+struct QuantKernelOps {
+    QuantId quant = QuantId::Unknown;
+
+    core::Status (*gemm_f32)(
+        const runtime::HipStream& stream,
+        const WeightTensor& W,
+        const void* x_f16,
+        float* y_f32,
+        uint32_t T,
+        float* scratch_partials,
+        uint32_t split_k,
+        bool accumulate) = nullptr;
+
+    core::Status (*gemm_f16)(
+        const runtime::HipStream& stream,
+        const WeightTensor& W,
+        const void* x_f16,
+        void* y_f16,
+        uint32_t T,
+        float* scratch_partials,
+        uint32_t split_k,
+        bool accumulate) = nullptr;
+
+    core::Status (*swiglu_f16)(
+        const runtime::HipStream& stream,
+        const WeightTensor& W_gate,
+        const WeightTensor& W_up,
+        const void* x_f16,
+        void* y_f16,
+        uint32_t T,
+        float* scratch_partials,
+        uint32_t split_k) = nullptr;
+
+    core::Status (*qkvg_f16)(
+        const runtime::HipStream& stream,
+        const QkvgLaunchPack& pack,
+        const void* x_f16) = nullptr;
+
+    core::Status (*embed_lookup)(
+        const runtime::HipStream& stream,
+        const WeightTensor& W_embd,
+        const int32_t* token_ids_dev,
+        uint32_t T,
+        float* out_f32,
+        float scale) = nullptr;
+};
+
+// Lookup compiled QuantKernelOps (returns nullptr when disabled or HIP OFF).
+[[nodiscard]] const QuantKernelOps* find_quant_ops(QuantId quant) noexcept;
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+
+// Deterministic fixed-order split-K reduction launchers (implemented in splitk_reduce.hip).
+[[nodiscard]] core::Status launch_splitk_reduce_f32(
+    const runtime::HipStream& stream,
+    const float* partials,
+    float* y_f32,
+    uint32_t T,
+    uint32_t N,
+    uint32_t split_k,
+    bool accumulate);
+
+[[nodiscard]] core::Status launch_splitk_reduce_f16(
+    const runtime::HipStream& stream,
+    const float* partials,
+    void* y_f16,
+    uint32_t T,
+    uint32_t N,
+    uint32_t split_k,
+    bool accumulate);
+
+[[nodiscard]] core::Status launch_splitk_reduce_swiglu_f16(
+    const runtime::HipStream& stream,
+    const float* partials_gate,
+    const float* partials_up,
+    void* y_f16,
+    uint32_t T,
+    uint32_t N,
+    uint32_t split_k);
+
+[[nodiscard]] core::Status launch_splitk_reduce_qkvg_f16(
+    const runtime::HipStream& stream,
+    const QkvgLaunchPack& pack);
+
+// Single-launch workgroup-uniform mixed-quant fused launchers (implemented in mixed_quant_fused.hip).
+[[nodiscard]] core::Status launch_mixed_swiglu_f16(
+    const runtime::HipStream& stream,
+    const WeightTensor& W_gate,
+    const WeightTensor& W_up,
+    const void* x_f16,
+    void* y_f16,
+    uint32_t T,
+    float* scratch_partials,
+    uint32_t split_k);
+
+[[nodiscard]] core::Status launch_mixed_qkvg_f16(
+    const runtime::HipStream& stream,
+    const QkvgLaunchPack& pack,
+    const void* x_f16);
+
+// Explicit per-TU getters (prevents static-library dead-stripping on Windows & Linux).
+#if defined(VALINOR_QUANT_ENABLE_Q4_K) && VALINOR_QUANT_ENABLE_Q4_K
+[[nodiscard]] const QuantKernelOps* get_quant_ops_q4k() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_K) && VALINOR_QUANT_ENABLE_Q5_K
+[[nodiscard]] const QuantKernelOps* get_quant_ops_q5k() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q6_K) && VALINOR_QUANT_ENABLE_Q6_K
+[[nodiscard]] const QuantKernelOps* get_quant_ops_q6k() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q8_0) && VALINOR_QUANT_ENABLE_Q8_0
+[[nodiscard]] const QuantKernelOps* get_quant_ops_q8_0() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_BF16) && VALINOR_QUANT_ENABLE_BF16
+[[nodiscard]] const QuantKernelOps* get_quant_ops_bf16() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_F16) && VALINOR_QUANT_ENABLE_F16
+[[nodiscard]] const QuantKernelOps* get_quant_ops_f16() noexcept;
+#endif
+
+#endif // VALINOR_HAS_HIP
+
+} // namespace valinor::engine::kernels::detail

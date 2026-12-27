@@ -1,0 +1,113 @@
+#pragma once
+
+#include "valinor/core/result.hpp"
+#include "valinor/engine/kernels/weight_tensor.hpp"
+#include "valinor/engine/runtime/hip_raii.hpp"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace valinor::engine::kernels {
+
+// Returns true when `quant` was compiled into the active GPU kernel registry
+// (honors -DVALINOR_QUANTS=ALL or semicolon-separated subset).
+[[nodiscard]] bool is_quant_compiled(QuantId quant) noexcept;
+
+// Pure-C++ deterministic split-K selector (Zone 1 testable).
+// For decode (T <= 16), chooses split_k in [1, min(n_col_tiles, 16)] (or honors
+// split_k_override clamped to [1, min(n_col_tiles, 32)]). For prefill (T > 16),
+// always returns 1.
+[[nodiscard]] uint32_t select_gemm_split_k(
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    uint32_t split_k_override = 0) noexcept;
+
+// Exact scratch size in bytes for deterministic split-K partials (allocated once
+// inside ActivationScratch; zero mid-run hipMalloc).
+[[nodiscard]] size_t gemm_required_scratch_bytes(
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    uint32_t split_k_override = 0) noexcept;
+
+// Exact scratch size in bytes for fused SwiGLU (gate + up partials when split_k > 1).
+[[nodiscard]] size_t gemm_swiglu_required_scratch_bytes(
+    uint32_t N,
+    uint32_t K,
+    uint32_t T) noexcept;
+
+// Exact scratch size in bytes for fused 3-mat (Q+K+V) or 4-mat (Q+K+V+gate) projection.
+[[nodiscard]] size_t gemm_qkvg_required_scratch_bytes(
+    uint32_t N_q,
+    uint32_t N_k,
+    uint32_t N_v,
+    uint32_t N_gate,
+    uint32_t K,
+    uint32_t T) noexcept;
+
+// Single-matrix quantized GEMM: Y[T, N] (FP32) = X[T, K] (FP16) @ W[N, K]^T (+ Y if accumulate).
+[[nodiscard]] core::Status gemm_f16_in_f32_out(
+    const runtime::HipStream& stream,
+    const WeightTensor& W,
+    const void* x_f16,
+    float* y_f32,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes,
+    bool accumulate = false,
+    uint32_t split_k_override = 0);
+
+// Single-matrix quantized GEMM: Y[T, N] (FP16) = X[T, K] (FP16) @ W[N, K]^T (+ Y if accumulate).
+[[nodiscard]] core::Status gemm_f16_in_f16_out(
+    const runtime::HipStream& stream,
+    const WeightTensor& W,
+    const void* x_f16,
+    void* y_f16,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes,
+    bool accumulate = false,
+    uint32_t split_k_override = 0);
+
+// Fused SwiGLU: Y[T, N] (FP16) = silu(X @ W_gate^T) * (X @ W_up^T).
+// Supports BOTH homogeneous fast path (W_gate.quant == W_up.quant) AND
+// workgroup-uniform mixed-quant single-launch fusion (W_gate.quant != W_up.quant).
+[[nodiscard]] core::Status gemm_swiglu_f16_in_f16_out(
+    const runtime::HipStream& stream,
+    const WeightTensor& W_gate,
+    const WeightTensor& W_up,
+    const void* x_f16,
+    void* y_f16,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes);
+
+// Fused 3-mat (Q+K+V) or 4-mat (Q+K+V+gate) single-launch projection.
+// Supports BOTH homogeneous fast path AND workgroup-uniform mixed-quant single-launch fusion.
+[[nodiscard]] core::Status gemm_qkvg_f16_in_f16_out(
+    const runtime::HipStream& stream,
+    const WeightTensor& W_q,
+    const WeightTensor& W_k,
+    const WeightTensor& W_v,
+    const WeightTensor* W_gate_opt,
+    const void* x_f16,
+    void* y_q,
+    void* y_k,
+    void* y_v,
+    void* y_gate_opt,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes);
+
+// Embedding lookup directly from RdnaTile32x256 repacked W_embd into FP32 residual stream:
+//   out_f32[t * K + k] = dequant(W_embd[token_ids_dev[t], k]) * scale
+[[nodiscard]] core::Status embed_lookup_repacked(
+    const runtime::HipStream& stream,
+    const WeightTensor& W_embd,
+    const int32_t* token_ids_dev,
+    uint32_t T,
+    float* out_f32,
+    float scale = 1.0f);
+
+} // namespace valinor::engine::kernels

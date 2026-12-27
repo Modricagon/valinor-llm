@@ -12,6 +12,7 @@ add_executable(valinor-test-unit
     unit/test_autopilot.cpp
     unit/test_valcache.cpp
     unit/test_runtime_cpu.cpp
+    unit/test_quant_repack.cpp
 )
 
 target_link_libraries(valinor-test-unit
@@ -102,6 +103,36 @@ if(VALINOR_ENABLE_HIP)
             --input "$<TARGET_FILE:valinor_engine>"
             --input "$<TARGET_FILE:valinor-test-runtime>"
             --input "${_test_hsaco_out}"
+    )
+
+    # -----------------------------------------------------------------------
+    # Layer 2 — Exhaustive QuantTrait<Q> GEMM Kernel Matrix (WP 1.4A)
+    # -----------------------------------------------------------------------
+    add_executable(valinor-test-kernels-gemm
+        gpu/test_kernels_gemm.cpp
+    )
+
+    target_link_libraries(valinor-test-kernels-gemm
+        PRIVATE
+            valinor::engine
+            valinor::doctest
+            valinor::build_flags
+    )
+
+    add_test(NAME valinor-test-kernels-gemm COMMAND valinor-test-kernels-gemm)
+    if(WIN32 AND HIP_BIN_INSTALL_DIR)
+        set_tests_properties(valinor-test-kernels-gemm PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+        )
+    endif()
+
+    add_test(
+        NAME check_zero_spill_kernels_gemm
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
+            ${_zspill_llvm_args}
+            --require-non-empty
+            --input "$<TARGET_FILE:valinor_engine>"
+            --input "$<TARGET_FILE:valinor-test-kernels-gemm>"
     )
 endif()
 
