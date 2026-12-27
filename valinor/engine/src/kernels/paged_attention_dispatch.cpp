@@ -1,0 +1,169 @@
+#include "valinor/engine/kernels/paged_attention.hpp"
+#include "paged_attention_internal.hpp"
+
+#include <algorithm>
+#include <cstdint>
+
+namespace valinor::engine::kernels {
+
+namespace {
+
+constexpr uint32_t kMaxAutoAttentionSplits     = 16u;
+constexpr uint32_t kMaxOverrideAttentionSplits = 32u;
+constexpr uint32_t kMinBlocksPerSplit          = 8u; // 128 tokens per split minimum
+
+inline uint64_t align_up_256_attn(uint64_t bytes) noexcept {
+    return (bytes + 255ull) & ~255ull;
+}
+
+} // namespace
+
+uint32_t select_paged_attention_splits(
+    uint32_t T,
+    uint32_t n_head_q,
+    uint32_t head_dim,
+    uint32_t n_kv_hint,
+    uint32_t num_splits_override) noexcept {
+    if (T == 0u || n_head_q == 0u || head_dim == 0u || T > 16u) {
+        return 1u;
+    }
+    if (num_splits_override > 0u) {
+        return std::min<uint32_t>(std::max<uint32_t>(1u, num_splits_override), kMaxOverrideAttentionSplits);
+    }
+    const uint32_t total_blocks = (n_kv_hint + kKvBlockSize - 1u) / kKvBlockSize;
+    if (total_blocks < (kMinBlocksPerSplit * 2u)) {
+        return 1u;
+    }
+    const uint32_t base_wgs   = T * n_head_q;
+    const uint32_t target_wgs = 256u;
+    if (base_wgs >= target_wgs) {
+        return 1u;
+    }
+    const uint32_t desired = (target_wgs + base_wgs - 1u) / base_wgs;
+    const uint32_t max_s   = std::min<uint32_t>(total_blocks / kMinBlocksPerSplit, kMaxAutoAttentionSplits);
+    return std::max<uint32_t>(1u, std::min<uint32_t>(desired, max_s));
+}
+
+size_t paged_attention_required_scratch_bytes(
+    uint32_t T,
+    uint32_t n_head_q,
+    uint32_t head_dim,
+    uint32_t n_kv_hint,
+    uint32_t num_splits_override) noexcept {
+    const uint32_t num_splits = select_paged_attention_splits(T, n_head_q, head_dim, n_kv_hint, num_splits_override);
+    if (num_splits <= 1u) {
+        return 0u;
+    }
+    const uint64_t slot_floats = static_cast<uint64_t>(head_dim) + 4ull; // [m, l, pad, pad, o[0..D-1]]
+    const uint64_t total_bytes =
+        static_cast<uint64_t>(T) *
+        static_cast<uint64_t>(n_head_q) *
+        static_cast<uint64_t>(num_splits) *
+        slot_floats *
+        sizeof(float);
+    return static_cast<size_t>(align_up_256_attn(total_bytes));
+}
+
+bool kv_compact_tail_is_noop(std::span<const int32_t> accepted_slots) noexcept {
+    for (size_t i = 0; i < accepted_slots.size(); ++i) {
+        if (accepted_slots[i] != static_cast<int32_t>(i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+core::Status launch_paged_attention(
+    const runtime::HipStream& stream,
+    const PagedAttentionParams& params) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: invalid HipStream");
+    }
+    if (params.T == 0u) {
+        return core::Status::Ok();
+    }
+    if (params.n_head_q == 0u || params.n_head_kv == 0u || (params.n_head_q % params.n_head_kv) != 0u ||
+        params.head_dim == 0u || (params.head_dim % kKvSubBlock) != 0u || params.head_dim > 256u) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: invalid head geometry");
+    }
+    if (!is_valid_kv_dtype(params.k_dtype) || !is_valid_kv_dtype(params.v_dtype)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: invalid K/V dtype");
+    }
+    if (params.q_f16 == nullptr || params.k_pool == nullptr || params.v_pool == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: null Q/K/V pointer");
+    }
+    if (params.out_f16 == nullptr && params.out_f32 == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: both out_f16 and out_f32 are null");
+    }
+    if (params.step_params_dev == nullptr && params.block_table_dev == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: missing block_table");
+    }
+
+    const uint32_t n_kv_hint  = std::max(params.n_kv, params.max_n_kv_hint);
+    const uint32_t num_splits = select_paged_attention_splits(
+        params.T, params.n_head_q, params.head_dim, n_kv_hint, params.num_splits_override);
+    const size_t req_scratch = paged_attention_required_scratch_bytes(
+        params.T, params.n_head_q, params.head_dim, n_kv_hint, params.num_splits_override);
+    if (req_scratch > 0u && (params.scratch == nullptr || params.scratch_bytes < req_scratch)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: insufficient split-KV scratch");
+    }
+
+    core::Status st = core::Status::Ok();
+    switch (params.k_dtype) {
+        case KvDtype::F16: st = detail::hip_launch_paged_fa2_k_f16(stream, params, num_splits); break;
+        case KvDtype::Fp8: st = detail::hip_launch_paged_fa2_k_fp8(stream, params, num_splits); break;
+        case KvDtype::Q8:  st = detail::hip_launch_paged_fa2_k_q8(stream, params, num_splits);  break;
+        case KvDtype::Q6:  st = detail::hip_launch_paged_fa2_k_q6(stream, params, num_splits);  break;
+        case KvDtype::Q5:  st = detail::hip_launch_paged_fa2_k_q5(stream, params, num_splits);  break;
+        case KvDtype::Q4:  st = detail::hip_launch_paged_fa2_k_q4(stream, params, num_splits);  break;
+        default:
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: unsupported k_dtype");
+    }
+    if (!st.ok()) {
+        return st;
+    }
+    if (params.T <= 16u && num_splits > 1u) {
+        return detail::hip_launch_paged_fa2_merge(stream, params, num_splits);
+    }
+    return core::Status::Ok();
+#else
+    (void)stream;
+    (void)params;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_paged_attention requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status launch_kv_compact_tail(
+    const runtime::HipStream& stream,
+    const KvCompactTailParams& params) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_kv_compact_tail: invalid HipStream");
+    }
+    if (params.accepted_count == 0u) {
+        return core::Status::Ok();
+    }
+    if (params.n_head_kv == 0u || params.head_dim == 0u || (params.head_dim % kKvSubBlock) != 0u || params.head_dim > 512u) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_kv_compact_tail: invalid head geometry");
+    }
+    if (!is_valid_kv_dtype(params.k_dtype) || !is_valid_kv_dtype(params.v_dtype)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_kv_compact_tail: invalid K/V dtype");
+    }
+    if (params.k_pool == nullptr || params.v_pool == nullptr ||
+        params.block_table_dev == nullptr || params.accepted_slots_dev == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_kv_compact_tail: null pointer argument");
+    }
+    return detail::hip_launch_kv_compact_tail(stream, params);
+#else
+    (void)stream;
+    (void)params;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_kv_compact_tail requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+} // namespace valinor::engine::kernels

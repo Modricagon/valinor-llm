@@ -13,6 +13,7 @@ add_executable(valinor-test-unit
     unit/test_valcache.cpp
     unit/test_runtime_cpu.cpp
     unit/test_quant_repack.cpp
+    unit/test_kv_and_sampler_cpu.cpp
 )
 
 target_link_libraries(valinor-test-unit
@@ -133,6 +134,36 @@ if(VALINOR_ENABLE_HIP)
             --require-non-empty
             --input "$<TARGET_FILE:valinor_engine>"
             --input "$<TARGET_FILE:valinor-test-kernels-gemm>"
+    )
+
+    # -----------------------------------------------------------------------
+    # Layer 2 — Exhaustive Attention, Fused Boundary, TP & GPU Sampler Suite (WP 1.4B)
+    # -----------------------------------------------------------------------
+    add_executable(valinor-test-kernels-attn-sampler
+        gpu/test_kernels_attn_sampler.cpp
+    )
+
+    target_link_libraries(valinor-test-kernels-attn-sampler
+        PRIVATE
+            valinor::engine
+            valinor::doctest
+            valinor::build_flags
+    )
+
+    add_test(NAME valinor-test-kernels-attn-sampler COMMAND valinor-test-kernels-attn-sampler)
+    if(WIN32 AND HIP_BIN_INSTALL_DIR)
+        set_tests_properties(valinor-test-kernels-attn-sampler PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+        )
+    endif()
+
+    add_test(
+        NAME check_zero_spill_kernels_attn
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
+            ${_zspill_llvm_args}
+            --require-non-empty
+            --input "$<TARGET_FILE:valinor_engine>"
+            --input "$<TARGET_FILE:valinor-test-kernels-attn-sampler>"
     )
 endif()
 

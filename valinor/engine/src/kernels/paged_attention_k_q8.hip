@@ -1,0 +1,12 @@
+#include "paged_attention_common.cuh"
+
+namespace valinor::engine::kernels::detail {
+
+core::Status hip_launch_paged_fa2_k_q8(
+    const runtime::HipStream& stream,
+    const PagedAttentionParams& params,
+    uint32_t num_splits) {
+    return fa2_dev::dispatch_fa2_for_k<KvDtype::Q8>(stream, params, num_splits);
+}
+
+} // namespace valinor::engine::kernels::detail

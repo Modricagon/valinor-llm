@@ -11,6 +11,11 @@ add_library(valinor_engine STATIC
     src/kernels/weight_tensor.cpp
     src/kernels/quant_repack.cpp
     src/kernels/gemm_dispatch.cpp
+    src/kernels/kv_layout.cpp
+    src/kernels/fused_ops_dispatch.cpp
+    src/kernels/paged_attention_dispatch.cpp
+    src/kernels/tp_sampler_dispatch.cpp
+    src/kernels/reference_cpu.cpp
 )
 
 add_library(valinor::engine ALIAS valinor_engine)
@@ -49,6 +54,15 @@ if(VALINOR_ENABLE_HIP)
         src/runtime/tp_runtime_kernels.hip
         src/kernels/splitk_reduce.hip
         src/kernels/mixed_quant_fused.hip
+        src/kernels/fused_ops.hip
+        src/kernels/paged_attention_k_f16.hip
+        src/kernels/paged_attention_k_fp8.hip
+        src/kernels/paged_attention_k_q8.hip
+        src/kernels/paged_attention_k_q6.hip
+        src/kernels/paged_attention_k_q5.hip
+        src/kernels/paged_attention_k_q4.hip
+        src/kernels/paged_attention_aux.hip
+        src/kernels/tp_sampler.hip
     )
 
     set(_valinor_enabled_list_msg "")
