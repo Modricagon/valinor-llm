@@ -114,6 +114,46 @@ core::Status GraphCache::execute_or_capture(
     return inserted_it->second->launch(stream);
 }
 
+core::Status GraphCache::capture_if_missing(
+    const GraphKey& key,
+    HipStream& stream,
+    const GraphRecordFn& record_fn) {
+    if (!record_fn) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "GraphCache record_fn is empty");
+    }
+    if (!graphs_enabled_ || !backend_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "GraphCache: graphs disabled or no backend");
+    }
+    if (entries_.find(key) != entries_.end()) {
+        return core::Status::Ok();
+    }
+    ++stats_.misses;
+    if (auto fault = core::FaultInjector::instance().check(kFaultGraphCaptureFail); !fault.ok()) {
+        ++stats_.capture_fallbacks;
+        return fault;
+    }
+    auto captured = backend_->capture(stream, record_fn);
+    if (!captured.ok()) {
+        ++stats_.capture_fallbacks;
+        return captured.status();
+    }
+    entries_.emplace(key, std::move(captured.value()));
+    ++stats_.captures;
+    stats_.cached_entries = entries_.size();
+    return core::Status::Ok();
+}
+
+core::Status GraphCache::launch_cached(
+    const GraphKey& key,
+    HipStream& stream) {
+    auto it = entries_.find(key);
+    if (it == entries_.end()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "GraphCache::launch_cached: key not found");
+    }
+    ++stats_.hits;
+    return it->second->launch(stream);
+}
+
 void GraphCache::clear() noexcept {
     entries_.clear();
     stats_.cached_entries = 0;

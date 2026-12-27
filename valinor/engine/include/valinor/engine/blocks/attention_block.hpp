@@ -81,9 +81,10 @@ struct AttentionForwardInputs {
     uint32_t                   T               = 0;
     uint32_t                   n_kv            = 0;       // Fallback when step_params_dev == nullptr
     uint32_t                   pos_base        = 0;       // Fallback when step_params_dev == nullptr
-    uint32_t                   max_n_kv_hint   = 0;       // Fixed hint for static HIP Graph parity
-    uint32_t                   split_k_override = 0;      // 0 = auto, >0 = explicit split-K override
-    ILoRAHook*                 lora_hook       = nullptr;
+    uint32_t                   max_n_kv_hint       = 0;   // Fixed hint for static HIP Graph parity
+    uint32_t                   split_k_override    = 0;   // 0 = auto, >0 = explicit split-K override
+    uint32_t                   fa2_splits_override = 0;   // 0 = auto, >0 = explicit Split-KV override
+    ILoRAHook*                 lora_hook           = nullptr;
     bench::RooflineProfiler*   profiler        = nullptr;
 };
 

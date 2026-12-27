@@ -445,11 +445,18 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
             : 1u;
     const uint32_t effective_max_tokens = std::min<uint32_t>(req.max_tokens, max_allowed_gen);
 
-    // 2. Optional per-request loop_count override (restored automatically on scope exit!)
+    // 2. Optional per-request loop_count override (restored automatically before notifying completion!)
     bool restored_loop = false;
     struct ScopeGuard {
         std::function<void()> fn;
-        ~ScopeGuard() { if (fn) fn(); }
+        void run_now() {
+            if (fn) {
+                auto f = std::move(fn);
+                fn = nullptr;
+                f();
+            }
+        }
+        ~ScopeGuard() { run_now(); }
     };
     ScopeGuard loop_guard{[&]() {
         if (restored_loop && runner_) {
@@ -458,13 +465,14 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
     }};
     if (req.loop_count_override.has_value() && *req.loop_count_override != rc_snap.loop_count) {
         if (auto st = runner_->set_loop_count(*req.loop_count_override); !st.ok()) {
+            loop_guard.run_now();
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, st}, true);
             return;
         }
         restored_loop = true;
     }
 
-    // 3. Optional XGrammar matcher compiled/cached once per schema (RAII detached on exit!)
+    // 3. Optional XGrammar matcher compiled/cached once per schema (RAII detached before notifying completion!)
     std::unique_ptr<engine::spec::GrammarMatcher> matcher;
     auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
     ScopeGuard grammar_guard{[&]() {
@@ -474,6 +482,8 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
     }};
     if (req.grammar_spec.has_value()) {
         if (!grammar_cache_.valid()) {
+            grammar_guard.run_now();
+            loop_guard.run_now();
             push_event(
                 job.ch,
                 StreamEvent{StreamEvent::Kind::Error, {}, {},
@@ -483,6 +493,8 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
         }
         auto m_res = grammar_cache_.create_matcher(*req.grammar_spec, false);
         if (!m_res.ok()) {
+            grammar_guard.run_now();
+            loop_guard.run_now();
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, m_res.status()}, true);
             return;
         }
@@ -634,6 +646,9 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
 
         auto gr = muse->generate(gopts);
         if (!gr.ok()) {
+            slot_cleanup.run_now();
+            grammar_guard.run_now();
+            loop_guard.run_now();
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, gr.status()}, true);
             return;
         }
@@ -649,6 +664,9 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
         pre.use_prefix_cache = true;
         auto pre_res         = runner_->prefill(pre);
         if (!pre_res.ok()) {
+            slot_cleanup.run_now();
+            grammar_guard.run_now();
+            loop_guard.run_now();
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, pre_res.status()}, true);
             return;
         }
@@ -667,6 +685,9 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
                 dec.use_prefix_cache     = true;
                 auto dr                  = runner_->decode_step(dec);
                 if (!dr.ok()) {
+                    slot_cleanup.run_now();
+                    grammar_guard.run_now();
+                    loop_guard.run_now();
                     push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, dr.status()}, true);
                     return;
                 }
@@ -720,6 +741,11 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
         }
     }
 
+    // Restore per-request runner/slot state BEFORE signaling Completed so callers
+    // waking on the terminal event observe a strict happens-before release edge.
+    slot_cleanup.run_now();
+    grammar_guard.run_now();
+    loop_guard.run_now();
     push_event(job.ch, StreamEvent{StreamEvent::Kind::Completed, {}, std::move(final_res), core::Status::Ok()}, true);
 }
 

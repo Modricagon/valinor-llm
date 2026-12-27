@@ -71,19 +71,41 @@ struct TraitQ4K {
         return c;
     }
 
+    using Half2 = _Float16 __attribute__((ext_vector_type(2)));
+
+    // Exact FP32-dequant -> packed FP16 conversion for 8 4-bit nibbles from one uint32_t.
+    // Preserves 100% WMMA-exact FP32 intermediate precision (zero tolerance drift).
+    __device__ static __forceinline__ void decode_u32_8_f16(
+        uint32_t w,
+        float ds,
+        float neg_dm,
+        _Float16* out8) {
+        const float v0 = fmaf(static_cast<float>(w & 0x0Fu), ds, neg_dm);
+        const float v1 = fmaf(static_cast<float>((w >> 4u) & 0x0Fu), ds, neg_dm);
+        const float v2 = fmaf(static_cast<float>((w >> 8u) & 0x0Fu), ds, neg_dm);
+        const float v3 = fmaf(static_cast<float>((w >> 12u) & 0x0Fu), ds, neg_dm);
+        const float v4 = fmaf(static_cast<float>((w >> 16u) & 0x0Fu), ds, neg_dm);
+        const float v5 = fmaf(static_cast<float>((w >> 20u) & 0x0Fu), ds, neg_dm);
+        const float v6 = fmaf(static_cast<float>((w >> 24u) & 0x0Fu), ds, neg_dm);
+        const float v7 = fmaf(static_cast<float>((w >> 28u) & 0x0Fu), ds, neg_dm);
+        out8[0] = static_cast<_Float16>(v0);
+        out8[1] = static_cast<_Float16>(v1);
+        out8[2] = static_cast<_Float16>(v2);
+        out8[3] = static_cast<_Float16>(v3);
+        out8[4] = static_cast<_Float16>(v4);
+        out8[5] = static_cast<_Float16>(v5);
+        out8[6] = static_cast<_Float16>(v6);
+        out8[7] = static_cast<_Float16>(v7);
+    }
+
     __device__ static __forceinline__ void decode_half16_f16(
         const Chunk32& c,
         uint32_t half_idx,
         _Float16 out[16]) {
         const uint32_t w0 = (half_idx == 0u) ? c.qs.x : c.qs.z;
         const uint32_t w1 = (half_idx == 0u) ? c.qs.y : c.qs.w;
-        #pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            const uint32_t q0 = (w0 >> (4u * i)) & 0x0Fu;
-            const uint32_t q1 = (w1 >> (4u * i)) & 0x0Fu;
-            out[i]      = static_cast<_Float16>(fmaf(static_cast<float>(q0), c.ds, c.neg_dm));
-            out[i + 8u] = static_cast<_Float16>(fmaf(static_cast<float>(q1), c.ds, c.neg_dm));
-        }
+        decode_u32_8_f16(w0, c.ds, c.neg_dm, out);
+        decode_u32_8_f16(w1, c.ds, c.neg_dm, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -99,13 +121,8 @@ struct TraitQ4K {
         float ds = 0.0f;
         float neg_dm = 0.0f;
         get_sb_scale_min(h, sb, ds, neg_dm);
-        #pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            const uint32_t q0 = (q.x >> (4u * i)) & 0x0Fu;
-            const uint32_t q1 = (q.y >> (4u * i)) & 0x0Fu;
-            out[i]      = static_cast<_Float16>(fmaf(static_cast<float>(q0), ds, neg_dm));
-            out[i + 8u] = static_cast<_Float16>(fmaf(static_cast<float>(q1), ds, neg_dm));
-        }
+        decode_u32_8_f16(q.x, ds, neg_dm, out);
+        decode_u32_8_f16(q.y, ds, neg_dm, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f32(

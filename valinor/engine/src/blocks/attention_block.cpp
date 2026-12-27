@@ -211,10 +211,11 @@ core::Status AttentionBlock::forward_local(
         fa2.q_pos_base      = in.pos_base;
         fa2.swa_window      = cfg_.swa_window;
         fa2.swa_ring_blocks = cfg_.swa_ring_blocks;
-        fa2.max_n_kv_hint   = (cfg_.swa_window > 0u && in.max_n_kv_hint > 0u)
-                                  ? std::min(in.max_n_kv_hint, cfg_.swa_window + in.T)
-                                  : in.max_n_kv_hint;
-        fa2.scale           = cfg_.attn_scale;
+        fa2.max_n_kv_hint       = (cfg_.swa_window > 0u && in.max_n_kv_hint > 0u)
+                                      ? std::min(in.max_n_kv_hint, cfg_.swa_window + in.T)
+                                      : in.max_n_kv_hint;
+        fa2.num_splits_override = in.fa2_splits_override;
+        fa2.scale               = cfg_.attn_scale;
         fa2.causal          = cfg_.causal;
         fa2.k_dtype         = cfg_.k_dtype;
         fa2.v_dtype         = cfg_.v_dtype;

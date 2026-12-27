@@ -171,18 +171,20 @@ core::Status cpu_reference_qkv_prep(
                 buf[d] = static_cast<float>(static_cast<double>(buf[d]) * inv_rms * static_cast<double>(norm_w[d]));
             }
         }
-        const uint32_t half_r = rdim / 2u;
-        for (uint32_t i = 0; i < half_r; ++i) {
-            const double inv_freq = std::exp(-2.0 * static_cast<double>(i) / static_cast<double>(rdim) * log_base);
-            const double theta    = static_cast<double>(rope_pos) * static_cast<double>(freq_scale) * inv_freq;
-            const double c        = std::cos(theta);
-            const double s        = std::sin(theta);
-            const uint32_t idx0   = (rope_mode == RopeMode::NeoX) ? i : (2u * i);
-            const uint32_t idx1   = (rope_mode == RopeMode::NeoX) ? (i + half_r) : (2u * i + 1u);
-            const double x0       = static_cast<double>(buf[idx0]);
-            const double x1       = static_cast<double>(buf[idx1]);
-            buf[idx0] = static_cast<float>(x0 * c - x1 * s);
-            buf[idx1] = static_cast<float>(x0 * s + x1 * c);
+        if (rope_mode != RopeMode::None) {
+            const uint32_t half_r = rdim / 2u;
+            for (uint32_t i = 0; i < half_r; ++i) {
+                const double inv_freq = std::exp(-2.0 * static_cast<double>(i) / static_cast<double>(rdim) * log_base);
+                const double theta    = static_cast<double>(rope_pos) * static_cast<double>(freq_scale) * inv_freq;
+                const double c        = std::cos(theta);
+                const double s        = std::sin(theta);
+                const uint32_t idx0   = (rope_mode == RopeMode::NeoX) ? i : (2u * i);
+                const uint32_t idx1   = (rope_mode == RopeMode::NeoX) ? (i + half_r) : (2u * i + 1u);
+                const double x0       = static_cast<double>(buf[idx0]);
+                const double x1       = static_cast<double>(buf[idx1]);
+                buf[idx0] = static_cast<float>(x0 * c - x1 * s);
+                buf[idx1] = static_cast<float>(x0 * s + x1 * c);
+            }
         }
     };
 

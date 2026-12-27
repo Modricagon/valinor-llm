@@ -30,16 +30,22 @@ namespace valinor::engine::kernels {
 struct MTurnParams {
     float*                     residual_f32     = nullptr; // [T, H] FP32 (in/out when delta != nullptr)
     const float*               delta_f32        = nullptr; // Optional [T, H] FP32 (nullptr on layer 0 pre-norm)
+    const float*               delta_peer_f32   = nullptr; // Optional [T, H] FP32 BAR1 P2P peer delta (fused TP=2 AllReduce!)
+    const void*                delta_peer_f16   = nullptr; // Optional [T, H] FP16 BAR1 P2P peer delta (2x less PCIe/uncached traffic!)
     const float*               post_norm_w_f32  = nullptr; // Optional [H] FP32 (e.g. Muse post_attention_norm / post_ffw_norm)
     void*                      tap_out_f16      = nullptr; // Optional [T, H] FP16 drafter tap output
     float*                     tap_out_f32      = nullptr; // Optional [T, H] FP32 drafter tap output
     const float*               pre_norm_w_f32   = nullptr; // Optional [H] FP32 (e.g. ffn_norm / attn_norm / output_norm)
     void*                      norm_out_f16     = nullptr; // Optional [T, H] FP16 output ready for QuantTrait<Q> GEMM
     const runtime::StepParams* step_params_dev  = nullptr; // Optional: reads capture_taps dynamically (static HIP Graph)
-    uint32_t                   T                = 0;
-    uint32_t                   H                = 0;
-    float                      rms_eps          = 1e-6f;
-    bool                       capture_taps     = false;   // Used when step_params_dev == nullptr
+    uint32_t                   T                           = 0;
+    uint32_t                   H                           = 0;
+    float                      rms_eps                     = 1e-6f;
+    bool                       capture_taps                = false;   // Used when step_params_dev == nullptr
+    bool                       normalize_residual_in_place = false;   // Weightless RMSNorm on residual (Muse embed_norm)
+    bool                       peer_first_order            = false;   // When delta_peer_f32 != nullptr: false => delta+peer, true => peer+delta
+    const uint64_t*            wait_signal_dev             = nullptr; // Optional uncached BAR1 signal to acquire-wait before reading delta_peer_f32
+    uint32_t                   wait_phase_id               = 0;       // Phase ID paired with StepParams.step_seq
 };
 
 [[nodiscard]] core::Status launch_m_turn(
@@ -55,6 +61,51 @@ struct MTurnParams {
     uint32_t T,
     uint32_t H,
     float rms_eps = 1e-6f);
+
+// Posted 128-bit BAR1 P2P write: copies `count` FP32 elements from local src_f32
+// into peer GPU's peer_dst_f32 (saturates PCIe Gen4/5 x16 posted write bandwidth!).
+[[nodiscard]] core::Status launch_push_peer_f32(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    float* peer_dst_f32,
+    uint64_t count);
+
+// Fused posted 128-bit BAR1 P2P write + system-scope atomic release signal on last WG
+// (eliminates 104 standalone signal kernel dispatches per TP=2 decode step!).
+[[nodiscard]] core::Status launch_push_peer_and_signal_f32(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    float* peer_dst_f32,
+    uint64_t count,
+    uint32_t* local_done_counter_dev,
+    uint64_t* peer_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id);
+
+// Fused FP32->FP16 128-bit BAR1 P2P write + system-scope atomic release signal (halves PCIe traffic!).
+[[nodiscard]] core::Status launch_push_peer_and_signal_f32_to_f16(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    void* peer_dst_f16,
+    uint64_t count,
+    uint32_t* local_done_counter_dev,
+    uint64_t* peer_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id);
+
+// System-scope BAR1 atomic peer signal / wait for whole-model TP=2 static HIP Graphs
+// (replaces 210 per-layer hipEventRecord/hipStreamWaitEvent/hipGraphLaunch driver calls!).
+[[nodiscard]] core::Status launch_signal_peer_u64(
+    const runtime::HipStream& stream,
+    uint64_t* peer_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id);
+
+[[nodiscard]] core::Status launch_wait_peer_signal_u64(
+    const runtime::HipStream& stream,
+    const uint64_t* local_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id);
 
 // Logit epilogue: for each element x in [T, vocab_local]:
 //   x = logit_scale * x;
@@ -73,6 +124,7 @@ struct MTurnParams {
 enum class RopeMode : uint8_t {
     NeoX        = 0, // Split-half: (i, i + rope_dim / 2)
     Interleaved = 1, // Adjacent pairs: (2i, 2i + 1)
+    None        = 2, // NoPE: skip rotary embedding completely (e.g. Muse global full-attention layers)
 };
 
 struct QkvPrepParams {

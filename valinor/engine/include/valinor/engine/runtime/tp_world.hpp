@@ -245,6 +245,11 @@ public:
     [[nodiscard]] const HipStream&        stream(uint32_t rank) const;
     [[nodiscard]] AllReduceStrategy       select_strategy(uint32_t n_tokens) const noexcept;
     [[nodiscard]] TpAllReduceStats        allreduce_stats() const noexcept { return stats_; }
+    void                                  record_fused_p2p_allreduce(uint64_t calls, uint64_t elems) noexcept {
+        stats_.calls_total    += calls;
+        stats_.calls_p2p      += calls;
+        stats_.total_elements += elems;
+    }
     [[nodiscard]] size_t                  staging_slot_bytes() const noexcept { return staging_slot_bytes_; }
 
 private:

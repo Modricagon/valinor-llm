@@ -4,6 +4,7 @@
 #include "valinor/core/gguf.hpp"
 #include "valinor/core/result.hpp"
 #include "valinor/engine/hooks.hpp"
+#include "valinor/engine/kernels/fused_ops.hpp"
 #include "valinor/engine/kernels/tp_sampler.hpp"
 #include "valinor/engine/kernels/weight_tensor.hpp"
 #include "valinor/engine/runtime/graph_cache.hpp"
@@ -55,11 +56,12 @@ struct DFlash2Spec {
     bool                  has_standalone_head = false;
     bool                  has_standalone_embd = false;
 
-    [[nodiscard]] core::Status validate() const;
-    [[nodiscard]] uint32_t     n_conv_groups() const noexcept {
+    [[nodiscard]] core::Status          validate() const;
+    [[nodiscard]] std::vector<uint32_t> resolved_tap_layers() const;
+    [[nodiscard]] uint32_t              n_conv_groups() const noexcept {
         return (conv_group_size > 0u) ? (hidden_size / conv_group_size) : 0u;
     }
-    [[nodiscard]] uint32_t     swa_ring_blocks() const noexcept;
+    [[nodiscard]] uint32_t              swa_ring_blocks() const noexcept;
 };
 
 [[nodiscard]] core::Result<DFlash2Spec> parse_dflash2_spec_from_gguf(
@@ -75,6 +77,7 @@ struct DFlash2Spec {
 // ---------------------------------------------------------------------------
 struct DFlash2DynConvParams {
     const float* stream0_f32    = nullptr; // [B, H] FP32 (e.g. residual stream)
+    const void*  stream0_f16    = nullptr; // Optional [B, H] FP16 stream0 input (takes precedence over stream0_f32)
     const float* stream1_f32    = nullptr; // Optional [B, H] FP32 (e.g. attn/ffn branch output)
     const float* conv_base_f32  = nullptr; // [2, 2, H] FP32 static base weights [stream][tap][c]
     const float* conv_delta_f32 = nullptr; // [B, 4 * n_groups] FP32 dynamic group deltas
@@ -138,17 +141,27 @@ struct DFlash2SelectorScoreParams {
 // ---------------------------------------------------------------------------
 // 3. DFlash2Drafter — Clean-Room GPU Block-Diffusion Drafter (ADR-0006)
 // ---------------------------------------------------------------------------
+struct DFlash2TpLmHeadRank {
+    int                       device_id    = 0;
+    kernels::WeightTensor     W_lm_head{};
+    uint32_t                  vocab_offset = 0u;
+    const runtime::HipStream* stream       = nullptr;
+};
+
 struct DFlash2LoadConfig {
     std::filesystem::path   draft_path;
     int                     device_id                  = 0;
     runtime::VramArena*     vram_arena                 = nullptr; // Optional target VramArena::DynamicPool to lease from
     kernels::WeightTensor   shared_token_embd{};                  // Borrowed target token_embd.weight (0 MiB dup VRAM!)
     kernels::WeightTensor   shared_lm_head{};                     // Borrowed target output.weight (0 MiB dup VRAM!)
+    std::vector<DFlash2TpLmHeadRank> tp_lm_head_ranks;            // Optional multi-rank split-row LM head for TP>=2!
     float                   lm_logit_scale             = 1.0f;
     float                   lm_logit_softcap           = 0.0f;
     bool                    selector_codebooks_in_vram = false;   // Default false: 0 MiB VRAM via HipPinnedBuffer!
     bool                    evict_for_prefill_enabled  = true;    // Keep pinned host weight shadow for DynamicPool eviction
     bool                    enable_graphs              = true;
+    kernels::RopeMode       rope_mode                  = kernels::RopeMode::NeoX;
+    bool                    apply_embed_norm           = false;
     std::vector<int32_t>    draft_to_target_vocab;                // Optional compact draft-vocab ID mapping
 };
 
@@ -183,7 +196,7 @@ public:
     void reset_state() noexcept override;
 
     [[nodiscard]] std::span<const uint32_t> target_tap_layers() const noexcept override {
-        return spec_.target_layers;
+        return resolved_tap_layers_;
     }
 
     [[nodiscard]] core::Status ingest_taps(
@@ -275,12 +288,29 @@ private:
     void bind_weight_pointers(uint8_t* base) noexcept;
     void bind_workspace_pointers(uint8_t* base) noexcept;
     [[nodiscard]] core::Status init_workspace_static_tables(const runtime::HipStream* stream_opt);
-    [[nodiscard]] core::Status record_draft_graph(const runtime::HipStream& stream, uint32_t B);
+    [[nodiscard]] core::Status record_draft_graph(const runtime::HipStream& stream, uint32_t B, bool include_head_tail = true);
+    [[nodiscard]] core::Status launch_tp_lm_head_and_selector(const runtime::HipStream& stream, uint32_t B);
+
+    struct TpPeerLmState {
+        int                       device_id       = 0;
+        kernels::WeightTensor     W_lm_head{};
+        uint32_t                  vocab_offset    = 0u;
+        const runtime::HipStream* stream          = nullptr;
+        runtime::HipDeviceBuffer  scratch_slab{};
+        void*                     hidden_f16_dev  = nullptr;
+        float*                    logits_f32_dev  = nullptr;
+        void*                     gemm_scratch    = nullptr;
+        size_t                    gemm_scratch_b  = 0u;
+        void*                     vtopk_scratch   = nullptr;
+        size_t                    vtopk_scratch_b = 0u;
+        runtime::HipEvent         done_event{};
+    };
 
     bool                          loaded_                 = false;
     bool                          evicted_                = false;
     DFlash2LoadConfig             cfg_{};
     DFlash2Spec                   spec_{};
+    std::vector<uint32_t>         resolved_tap_layers_;
 
     // DynamicPool leasing (either borrowing target's VramArena or using owned_arena_)
     runtime::VramArena            owned_arena_{};
@@ -334,6 +364,7 @@ private:
     float*                        res_a_f32_               = nullptr;
     float*                        res_b_f32_               = nullptr;
     void*                         h_norm_f16_              = nullptr;
+    void*                         h_conv_f16_              = nullptr;
     void*                         q_f16_                   = nullptr;
     void*                         k_f16_                   = nullptr;
     void*                         v_f16_                   = nullptr;
@@ -358,6 +389,16 @@ private:
     runtime::HipPinnedBuffer      ingest_meta_pinned_{};
     runtime::HipPinnedBuffer      bt_staging_pinned_{};
     runtime::GraphCache           graph_cache_{};
+
+    // Multi-rank TP>=2 split-row LM head state (0 MiB duplicate weight VRAM!)
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    bool                          tp_lm_active_            = false;
+    uint32_t                      tp_rank0_vocab_offset_   = 0u;
+#endif
+    std::vector<TpPeerLmState>    tp_peer_lm_ranks_;
+    runtime::HipEvent             tp_hidden_ready_event_{};
+    runtime::HipPinnedBuffer      tp_vtopk_partials_pinned_{};
+    runtime::HipPinnedBuffer      tp_vtopk_ptrs_pinned_{};
 
     uint32_t                      ctx_len_                 = 0u;
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP

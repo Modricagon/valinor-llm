@@ -28,8 +28,9 @@ struct PagedKvConfig {
     kernels::KvDtype                 v_dtype           = kernels::KvDtype::F16;
     uint32_t                         block_size        = kernels::kKvBlockSize; // 16
     uint32_t                         total_full_blocks = 0;
-    uint32_t                         total_swa_blocks  = 0;
-    uint32_t                         swa_window        = 0;
+    uint32_t                         total_swa_blocks      = 0;
+    uint32_t                         swa_window            = 0;
+    uint32_t                         swa_extra_ring_blocks = 0; // Extra ring headroom for large prefill chunks past swa_window
     std::vector<bool>                layer_is_swa;    // Empty => all full; else length n_layers
     std::vector<KvBackingMode>       layer_backing;   // Empty => all Vram; else length n_layers
 

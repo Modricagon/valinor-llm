@@ -5,6 +5,8 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 namespace valinor::engine::kernels {
 
@@ -503,43 +505,61 @@ core::Status repack_gguf_rows_to_tile32x256(
     const uint32_t n_col_tiles = static_cast<uint32_t>(align_up_256(cols) / kTileCols);
     const uint32_t tile_bytes  = repacked_tile_bytes(quant);
 
-    for (uint32_t rt = 0; rt < n_row_tiles; ++rt) {
-        const uint32_t local_row_base = rt * kTileRows;
-        const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, slice_rows - local_row_base);
+    auto repack_range = [&](uint32_t rt_begin, uint32_t rt_end) noexcept {
+        for (uint32_t rt = rt_begin; rt < rt_end; ++rt) {
+            const uint32_t local_row_base = rt * kTileRows;
+            const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, slice_rows - local_row_base);
 
-        for (uint32_t ct = 0; ct < n_col_tiles; ++ct) {
-            uint8_t* tile = dst_bytes.data() +
-                            (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
-            const uint32_t col_start = ct * kTileCols;
+            for (uint32_t ct = 0; ct < n_col_tiles; ++ct) {
+                uint8_t* tile = dst_bytes.data() +
+                                (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                const uint32_t col_start = ct * kTileCols;
 
-            for (uint32_t lane = 0; lane < valid_lanes; ++lane) {
-                const uint32_t src_row = row_start + local_row_base + lane;
-                const uint8_t* row_ptr = src_raw_bytes.data() + static_cast<size_t>(src_row) * row_bytes;
+                for (uint32_t lane = 0; lane < valid_lanes; ++lane) {
+                    const uint32_t src_row = row_start + local_row_base + lane;
+                    const uint8_t* row_ptr = src_raw_bytes.data() + static_cast<size_t>(src_row) * row_bytes;
 
-                switch (quant) {
-                    case QuantId::Q4_K:
-                        repack_row_into_tile_q4k(row_ptr + static_cast<size_t>(ct) * 144u, tile, lane);
-                        break;
-                    case QuantId::Q5_K:
-                        repack_row_into_tile_q5k(row_ptr + static_cast<size_t>(ct) * 176u, tile, lane);
-                        break;
-                    case QuantId::Q6_K:
-                        repack_row_into_tile_q6k(row_ptr + static_cast<size_t>(ct) * 210u, tile, lane);
-                        break;
-                    case QuantId::Q8_0:
-                        repack_row_into_tile_q8_0(row_ptr, col_start, cols, tile, lane);
-                        break;
-                    case QuantId::BF16:
-                    case QuantId::F16:
-                        repack_row_into_tile_16bit(row_ptr, col_start, cols, tile, lane);
-                        break;
-                    default:
-                        return core::Status::Error(
-                            core::ErrorCode::UnsupportedFormat,
-                            "repack_gguf_rows_to_tile32x256: unsupported quant");
+                    switch (quant) {
+                        case QuantId::Q4_K:
+                            repack_row_into_tile_q4k(row_ptr + static_cast<size_t>(ct) * 144u, tile, lane);
+                            break;
+                        case QuantId::Q5_K:
+                            repack_row_into_tile_q5k(row_ptr + static_cast<size_t>(ct) * 176u, tile, lane);
+                            break;
+                        case QuantId::Q6_K:
+                            repack_row_into_tile_q6k(row_ptr + static_cast<size_t>(ct) * 210u, tile, lane);
+                            break;
+                        case QuantId::Q8_0:
+                            repack_row_into_tile_q8_0(row_ptr, col_start, cols, tile, lane);
+                            break;
+                        case QuantId::BF16:
+                        case QuantId::F16:
+                            repack_row_into_tile_16bit(row_ptr, col_start, cols, tile, lane);
+                            break;
+                        default:
+                            break;
+                    }
                 }
             }
         }
+    };
+
+    const uint32_t hw_threads = std::max<uint32_t>(1u, std::min<uint32_t>(16u, std::thread::hardware_concurrency()));
+    if (n_row_tiles >= 64u && hw_threads > 1u) {
+        const uint32_t n_workers = std::min<uint32_t>(hw_threads, n_row_tiles / 16u);
+        std::vector<std::thread> workers;
+        workers.reserve(n_workers - 1u);
+        for (uint32_t w = 1u; w < n_workers; ++w) {
+            const uint32_t b = (w * n_row_tiles) / n_workers;
+            const uint32_t e = ((w + 1u) * n_row_tiles) / n_workers;
+            workers.emplace_back([&, b, e]() { repack_range(b, e); });
+        }
+        repack_range(0u, n_row_tiles / n_workers);
+        for (auto& th : workers) {
+            th.join();
+        }
+    } else {
+        repack_range(0u, n_row_tiles);
     }
 
     return core::Status::Ok();

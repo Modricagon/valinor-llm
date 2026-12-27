@@ -55,6 +55,7 @@ struct ServerCliOptions {
     std::optional<engine::kernels::KvDtype> kv_k;
     std::optional<engine::kernels::KvDtype> kv_v;
     bool                  no_graphs             = false;
+    std::optional<uint32_t> tp_world_size;
     uint32_t              tp_same_gpu           = 0u;
     std::string           api_key;
     std::filesystem::path api_key_file;
@@ -85,6 +86,7 @@ void print_usage() {
         << "  --valinor-auto <on|off>    Enable or disable Autopilot (default: on)\n"
         << "  --valinor-auto-dry-run     Print Autopilot hardware/memory plan and exit\n"
         << "  --no-graphs                Disable static HIP Graph capture\n"
+        << "  --tp <N>                   Physical N-GPU tensor parallel (1..N, overrides Autopilot)\n"
         << "  --tp-same-gpu [N]          Virtual N-rank TP on 1 GPU (default N=2)\n"
         << "  --api-key <key>            Require API key (Bearer or x-api-key)\n"
         << "  --api-key-file <path>      Live-watched file of named API keys\n"
@@ -165,6 +167,10 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             opts.dry_run_json = true;
         } else if (arg == "--no-graphs") {
             opts.no_graphs = true;
+        } else if (arg == "--tp") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.tp_world_size = static_cast<uint32_t>(std::stoul(std::string(*v)));
         } else if (arg == "--tp-same-gpu") {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 opts.tp_same_gpu = static_cast<uint32_t>(std::stoul(argv[++i]));
@@ -350,6 +356,14 @@ int main(int argc, char** argv) {
     float                    resolved_tree_alpha  = 0.7f;
     float                    resolved_tree_min_p  = 0.02f;
     uint32_t                 resolved_draft_n_max = opts.spec_draft_n_max;
+    uint32_t                 resolved_tp          = opts.tp_world_size.value_or(0u);
+    std::vector<double>      resolved_tp_weights;
+
+    if (!opts.tp_world_size.has_value()) {
+        if (auto vtp = env.get("VALINOR_TP"); vtp.has_value() && !vtp->empty()) {
+            resolved_tp = static_cast<uint32_t>(std::stoul(*vtp));
+        }
+    }
 
     if (opts.valinor_auto) {
         core::RealHwProbe probe;
@@ -380,6 +394,13 @@ int main(int argc, char** argv) {
                 if (plan.gemm_split_k > 0) {
                     resolved_split_k = static_cast<uint32_t>(plan.gemm_split_k);
                 }
+                if (resolved_tp == 0u && !plan.is_same_gpu_tp && plan.world_size >= 2) {
+                    resolved_tp = static_cast<uint32_t>(plan.world_size);
+                    resolved_tp_weights.reserve(plan.ranks.size());
+                    for (const auto& r : plan.ranks) {
+                        resolved_tp_weights.push_back(r.shard_weight);
+                    }
+                }
                 resolved_tree_alpha = static_cast<float>(plan.tree_alpha);
                 resolved_tree_min_p = static_cast<float>(plan.tree_min_p);
                 if (plan.draft_n_max > 0) {
@@ -403,8 +424,45 @@ int main(int argc, char** argv) {
     lcfg.kv_k_dtype    = resolved_kv_k;
     lcfg.kv_v_dtype    = resolved_kv_v;
     lcfg.enable_graphs = !opts.no_graphs;
+    int rank0_device_id = device_id;
     if (opts.tp_same_gpu >= 2u) {
         lcfg.world = engine::runtime::WorldConfig::same_gpu_virtual_world(device_id, opts.tp_same_gpu, gpu_arch);
+    } else if (resolved_tp >= 2u) {
+        std::vector<engine::runtime::HipDeviceInfo> wave32_devs;
+        for (const auto& d : devs.value()) {
+            if (d.wave32_valid) {
+                wave32_devs.push_back(d);
+            }
+        }
+        if (wave32_devs.size() >= resolved_tp) {
+            engine::runtime::WorldConfig wcfg{};
+            wcfg.rank             = 0u;
+            wcfg.world_size       = resolved_tp;
+            wcfg.same_gpu_virtual = false;
+            wcfg.ranks.reserve(resolved_tp);
+            const bool use_plan_w = (resolved_tp_weights.size() == resolved_tp);
+            for (uint32_t r = 0u; r < resolved_tp; ++r) {
+                const auto& d = wave32_devs[r];
+                engine::runtime::RankDeviceInfo rinfo{};
+                rinfo.rank               = r;
+                rinfo.device_id          = d.device_id;
+                rinfo.arch               = d.arch;
+                rinfo.gfx_target_version = d.gfx_target_version;
+                rinfo.vram_total_bytes   = d.vram_total_bytes;
+                rinfo.vram_free_bytes    = d.vram_free_bytes;
+                rinfo.bandwidth_gbps     = core::estimate_gpu_bandwidth_gbps(
+                    d.gfx_target_version, d.vram_total_bytes / (1024ull * 1024ull), d.is_unified);
+                rinfo.shard_weight       = use_plan_w ? resolved_tp_weights[r] : (1.0 / static_cast<double>(resolved_tp));
+                rinfo.is_unified         = d.is_unified;
+                rinfo.name               = d.name;
+                rinfo.pci_bus_id         = d.pci_bus_id;
+                wcfg.ranks.push_back(std::move(rinfo));
+            }
+            lcfg.world      = std::move(wcfg);
+            rank0_device_id = lcfg.world.ranks[0].device_id;
+        } else {
+            lcfg.world = engine::runtime::WorldConfig::single_gpu(device_id, gpu_arch);
+        }
     } else {
         lcfg.world = engine::runtime::WorldConfig::single_gpu(device_id, gpu_arch);
     }
@@ -418,7 +476,7 @@ int main(int argc, char** argv) {
             std::cerr << "[valinor-server] failed reading draft GGUF: " << dspec.status().to_string() << "\n";
             return 1;
         }
-        lcfg.tap_layers = dspec.value().target_layers;
+        lcfg.tap_layers = dspec.value().resolved_tap_layers();
         auto dyn_est = engine::spec::DFlash2Drafter::estimate_required_dynamic_pool_bytes(opts.draft_path);
         if (!dyn_est.ok()) {
             std::cerr << "[valinor-server] failed sizing drafter DynamicPool: " << dyn_est.status().to_string() << "\n";
@@ -448,12 +506,25 @@ int main(int argc, char** argv) {
             auto df = std::make_unique<engine::spec::DFlash2Drafter>();
             engine::spec::DFlash2LoadConfig dcfg{};
             dcfg.draft_path                = opts.draft_path;
-            dcfg.device_id                 = device_id;
+            dcfg.device_id                 = rank0_device_id;
             dcfg.vram_arena                = &muse->rank_arena(0u);
             dcfg.shared_token_embd         = muse->shared_token_embd(0u);
             dcfg.shared_lm_head            = muse->shared_lm_head(0u);
-            dcfg.lm_logit_scale            = muse->spec().logit_scale;
-            dcfg.lm_logit_softcap          = muse->spec().final_logit_softcap;
+            if (muse->world_size() >= 2u) {
+                dcfg.tp_lm_head_ranks.reserve(muse->world_size());
+                for (uint32_t r = 0u; r < muse->world_size(); ++r) {
+                    engine::spec::DFlash2TpLmHeadRank tr{};
+                    tr.device_id    = muse->rank_device_id(r);
+                    tr.W_lm_head    = muse->shared_lm_head(r);
+                    tr.vocab_offset = muse->shared_lm_head_vocab_offset(r);
+                    tr.stream       = &muse->rank_stream(r);
+                    dcfg.tp_lm_head_ranks.push_back(tr);
+                }
+            }
+            // DFlash2 applies the raw shared lm_head projection without target logit_scale/softcap,
+            // keeping unary logits on the exact same scale as the bilinear selector codebooks!
+            dcfg.lm_logit_scale            = 1.0f;
+            dcfg.lm_logit_softcap          = 0.0f;
             dcfg.evict_for_prefill_enabled = true;
             dcfg.enable_graphs             = !opts.no_graphs;
             if (auto st = df->load(dcfg); !st.ok()) {

@@ -363,7 +363,7 @@ __global__ void k_vtopk_block_pass(
     __shared__ float    s_val[512];
     __shared__ int32_t  s_id[512];
     __shared__ float    s_wave_f[kTpWaves];
-    __shared__ uint32_t s_wave_cnt[kTpWaves];
+    __shared__ uint32_t s_wave_cnt[2][kTpWaves];
 
     const uint32_t blk     = blockIdx.x;
     const uint32_t t       = blockIdx.y;
@@ -396,7 +396,7 @@ __global__ void k_vtopk_block_pass(
     }
     const float s_blk = block256_sum_det(s_thr, s_wave_f);
 
-    // Pass 2: Exact Top-K using threshold-filtered LDS staging + 512-elem bitonic merge
+    // Pass 2: Exact Top-K using fast initial 256-elem threshold + ping-pong barrier staging
     s_val[tid]        = -INFINITY;
     s_id[tid]         = INT_MAX;
     s_val[256u + tid] = -INFINITY;
@@ -408,7 +408,23 @@ __global__ void k_vtopk_block_pass(
     int32_t        thresh_id  = INT_MAX;
     uint32_t       staged     = 0u;
 
-    for (uint32_t base = c_start; base < c_end; base += kTpThreads) {
+    uint32_t base = c_start;
+    if (base < c_end) {
+        const uint32_t v = base + tid;
+        if (v < c_end) {
+            const float raw = row[v];
+            s_val[tid] = isnan(raw) ? -INFINITY : raw;
+            s_id[tid]  = static_cast<int32_t>(vocab_offset + v);
+        }
+        __syncthreads();
+        bitonic_sort_256_desc(s_val, s_id);
+        thresh_val = s_val[eff_k - 1u];
+        thresh_id  = s_id[eff_k - 1u];
+        base += kTpThreads;
+    }
+
+    uint32_t pp = 0u;
+    for (; base < c_end; base += kTpThreads, pp ^= 1u) {
         const uint32_t v   = base + tid;
         const bool     inb = (v < c_end);
         float          val = -INFINITY;
@@ -424,7 +440,7 @@ __global__ void k_vtopk_block_pass(
         const uint32_t wave_cnt = static_cast<uint32_t>(__popc(mask));
         const uint32_t lane_off = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
         if (lane == 0u) {
-            s_wave_cnt[wave_id] = wave_cnt;
+            s_wave_cnt[pp][wave_id] = wave_cnt;
         }
         __syncthreads();
 
@@ -433,11 +449,10 @@ __global__ void k_vtopk_block_pass(
         #pragma unroll
         for (uint32_t w = 0u; w < kTpWaves; ++w) {
             if (w < wave_id) {
-                wave_base += s_wave_cnt[w];
+                wave_base += s_wave_cnt[pp][w];
             }
-            batch_hits += s_wave_cnt[w];
+            batch_hits += s_wave_cnt[pp][w];
         }
-        __syncthreads();
 
         if (batch_hits == 0u) {
             continue;
@@ -501,20 +516,29 @@ __global__ void k_vtopk_reduce_blocks(
     VTopKRow* __restrict__ out_rows,
     uint32_t num_blocks,
     uint32_t k) {
-    __shared__ float   s_val[512];
-    __shared__ int32_t s_id[512];
+    __shared__ float    s_val[512];
+    __shared__ int32_t  s_id[512];
+    __shared__ uint32_t s_wave_cnt[2][kTpWaves];
 
-    const uint32_t t     = blockIdx.x;
-    const uint32_t tid   = threadIdx.x;
-    const uint32_t eff_k = (k < kVTopKMaxK) ? k : kVTopKMaxK;
+    const uint32_t t       = blockIdx.x;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t wave_id = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t eff_k   = (k < kVTopKMaxK) ? k : kVTopKMaxK;
 
-    s_val[tid] = -INFINITY;
-    s_id[tid]  = INT_MAX;
+    s_val[tid]        = -INFINITY;
+    s_id[tid]         = INT_MAX;
+    s_val[256u + tid] = -INFINITY;
+    s_id[256u + tid]  = INT_MAX;
     __syncthreads();
 
-    float    m_acc = -INFINITY;
-    float    s_acc = 0.0f;
+    float    m_acc       = -INFINITY;
+    float    s_acc       = 0.0f;
     uint32_t total_valid = 0u;
+    float    thresh_val  = -INFINITY;
+    int32_t  thresh_id   = INT_MAX;
+    uint32_t staged      = 0u;
+    uint32_t pp          = 0u;
 
     for (uint32_t b = 0u; b < num_blocks; ++b) {
         const VTopKRow& src = partials[static_cast<size_t>(t) * num_blocks + b];
@@ -532,10 +556,82 @@ __global__ void k_vtopk_reduce_blocks(
         }
         const uint32_t bk = (src.k < kVTopKMaxK) ? src.k : kVTopKMaxK;
         total_valid += bk;
+        if (bk == 0u) {
+            continue;
+        }
+
+        // Block 0 is already sorted descending -> seed s_val[0..255] & threshold with ZERO sorts!
+        if (b == 0u) {
+            if (tid < bk && src.ids[tid] >= 0) {
+                s_val[tid] = src.logits[tid];
+                s_id[tid]  = src.ids[tid];
+            }
+            __syncthreads();
+            thresh_val = s_val[eff_k - 1u];
+            thresh_id  = s_id[eff_k - 1u];
+            continue;
+        }
+
+        // Fast-skip: since src is sorted descending, if its #1 element cannot beat thresh, skip entire block!
+        const int32_t top_id = src.ids[0];
+        if (top_id < 0 || !vtopk_better_dev(src.logits[0], top_id, thresh_val, thresh_id)) {
+            continue;
+        }
+
+        float   val = -INFINITY;
+        int32_t gid = INT_MAX;
+        bool    hit = false;
         if (tid < bk && src.ids[tid] >= 0) {
-            s_val[256u + tid] = src.logits[tid];
-            s_id[256u + tid]  = src.ids[tid];
-        } else {
+            val = src.logits[tid];
+            gid = src.ids[tid];
+            hit = vtopk_better_dev(val, gid, thresh_val, thresh_id);
+        }
+
+        const uint32_t mask     = static_cast<uint32_t>(__ballot(hit));
+        const uint32_t wave_cnt = static_cast<uint32_t>(__popc(mask));
+        const uint32_t lane_off = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+        if (lane == 0u) {
+            s_wave_cnt[pp][wave_id] = wave_cnt;
+        }
+        __syncthreads();
+
+        uint32_t wave_base  = 0u;
+        uint32_t batch_hits = 0u;
+        #pragma unroll
+        for (uint32_t w = 0u; w < kTpWaves; ++w) {
+            if (w < wave_id) {
+                wave_base += s_wave_cnt[pp][w];
+            }
+            batch_hits += s_wave_cnt[pp][w];
+        }
+        pp ^= 1u;
+
+        if (batch_hits == 0u) {
+            continue;
+        }
+        if (staged + batch_hits > 256u) {
+            if (tid >= staged) {
+                s_val[256u + tid] = -INFINITY;
+                s_id[256u + tid]  = INT_MAX;
+            }
+            __syncthreads();
+            bitonic_sort_512_desc(s_val, s_id);
+            thresh_val = s_val[eff_k - 1u];
+            thresh_id  = s_id[eff_k - 1u];
+            staged     = 0u;
+            __syncthreads();
+        }
+        if (hit) {
+            const uint32_t pos = 256u + staged + wave_base + lane_off;
+            s_val[pos] = val;
+            s_id[pos]  = gid;
+        }
+        staged += batch_hits;
+        __syncthreads();
+    }
+
+    if (staged > 0u) {
+        if (tid >= staged) {
             s_val[256u + tid] = -INFINITY;
             s_id[256u + tid]  = INT_MAX;
         }

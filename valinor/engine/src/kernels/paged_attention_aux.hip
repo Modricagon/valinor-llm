@@ -49,27 +49,30 @@ __global__ void k_paged_fa2_merge(
     const size_t base_slot   = (static_cast<size_t>(t) * n_head_q + h_q) * num_splits;
     const size_t q_off       = (static_cast<size_t>(t) * n_head_q + h_q) * head_dim;
 
-    float m_global = -INFINITY;
-    for (uint32_t s = 0u; s < num_splits; ++s) {
-        const float* src = scratch_f32 + (base_slot + s) * slot_stride;
-        if (src[1] > 0.0f) {
-            m_global = fmaxf(m_global, src[0]);
-        }
-    }
+    const float ms_lane = (lane < num_splits) ? scratch_f32[(base_slot + lane) * slot_stride + 0u] : -INFINITY;
+    const float ls_lane = (lane < num_splits) ? scratch_f32[(base_slot + lane) * slot_stride + 1u] : 0.0f;
+    const float m_global = wave32_max((ls_lane > 0.0f) ? ms_lane : -INFINITY);
+    const float w_lane   = (ls_lane > 0.0f) ? expf(ms_lane - m_global) : 0.0f;
+    const float l_global = wave32_sum(ls_lane * w_lane);
 
     float o_acc[kMergeMaxSub];
     #pragma unroll
     for (uint32_t sb = 0u; sb < kMergeMaxSub; ++sb) {
         o_acc[sb] = 0.0f;
     }
-    float l_global = 0.0f;
 
     for (uint32_t s = 0u; s < num_splits; ++s) {
+        const float w = __shfl(w_lane, static_cast<int>(s));
+        if (w == 0.0f) {
+            continue;
+        }
         const float* src = scratch_f32 + (base_slot + s) * slot_stride;
-        const float  ls  = src[1];
-        if (ls > 0.0f) {
-            const float w = expf(src[0] - m_global);
-            l_global += ls * w;
+        if (n_sub == 4u) {
+            o_acc[0] = fmaf(src[4u + lane], w, o_acc[0]);
+            o_acc[1] = fmaf(src[4u + 32u + lane], w, o_acc[1]);
+            o_acc[2] = fmaf(src[4u + 64u + lane], w, o_acc[2]);
+            o_acc[3] = fmaf(src[4u + 96u + lane], w, o_acc[3]);
+        } else {
             #pragma unroll
             for (uint32_t sb = 0u; sb < kMergeMaxSub; ++sb) {
                 if (sb < n_sub) {

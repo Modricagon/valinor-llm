@@ -111,7 +111,7 @@ uint32_t PagedKvConfig::swa_ring_blocks() const noexcept {
         return 0u;
     }
     const uint32_t bs = (block_size > 0u) ? block_size : kernels::kKvBlockSize;
-    return ((swa_window + bs - 1u) / bs) + 2u;
+    return ((swa_window + bs - 1u) / bs) + 2u + swa_extra_ring_blocks;
 }
 
 uint32_t PagedKvConfig::max_safe_prefill_chunk(uint32_t start_pos, uint32_t max_chunk) const noexcept {

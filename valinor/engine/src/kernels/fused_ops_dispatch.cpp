@@ -44,6 +44,119 @@ core::Status launch_rmsnorm_f32_to_f16(
     return launch_m_turn(stream, p);
 }
 
+core::Status launch_push_peer_f32(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    float* peer_dst_f32,
+    uint64_t count) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_f32: invalid HipStream");
+    }
+    if (count == 0u) {
+        return core::Status::Ok();
+    }
+    if (src_f32 == nullptr || peer_dst_f32 == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_f32: null pointer");
+    }
+    return detail::hip_launch_push_peer_f32(stream, src_f32, peer_dst_f32, count);
+#else
+    (void)stream;
+    (void)src_f32;
+    (void)peer_dst_f32;
+    (void)count;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_push_peer_f32 requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status launch_push_peer_and_signal_f32(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    float* peer_dst_f32,
+    uint64_t count,
+    uint32_t* local_done_counter_dev,
+    uint64_t* peer_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid() || local_done_counter_dev == nullptr || peer_signal_dev == nullptr || step_params_dev == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_and_signal_f32: invalid argument");
+    }
+    if (count > 0u && (src_f32 == nullptr || peer_dst_f32 == nullptr)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_and_signal_f32: null buffer pointer");
+    }
+    return detail::hip_launch_push_peer_and_signal_f32(
+        stream, src_f32, peer_dst_f32, count, local_done_counter_dev, peer_signal_dev, step_params_dev, phase_id);
+#else
+    (void)stream; (void)src_f32; (void)peer_dst_f32; (void)count;
+    (void)local_done_counter_dev; (void)peer_signal_dev; (void)step_params_dev; (void)phase_id;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_push_peer_and_signal_f32 requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status launch_push_peer_and_signal_f32_to_f16(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    void* peer_dst_f16,
+    uint64_t count,
+    uint32_t* local_done_counter_dev,
+    uint64_t* peer_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid() || local_done_counter_dev == nullptr || peer_signal_dev == nullptr || step_params_dev == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_and_signal_f32_to_f16: invalid argument");
+    }
+    if (count > 0u && (src_f32 == nullptr || peer_dst_f16 == nullptr)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_and_signal_f32_to_f16: null buffer pointer");
+    }
+    return detail::hip_launch_push_peer_and_signal_f32_to_f16(
+        stream, src_f32, peer_dst_f16, count, local_done_counter_dev, peer_signal_dev, step_params_dev, phase_id);
+#else
+    (void)stream; (void)src_f32; (void)peer_dst_f16; (void)count;
+    (void)local_done_counter_dev; (void)peer_signal_dev; (void)step_params_dev; (void)phase_id;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_push_peer_and_signal_f32_to_f16 requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status launch_signal_peer_u64(
+    const runtime::HipStream& stream,
+    uint64_t* peer_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid() || peer_signal_dev == nullptr || step_params_dev == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_signal_peer_u64: invalid argument");
+    }
+    return detail::hip_launch_signal_peer_u64(stream, peer_signal_dev, step_params_dev, phase_id);
+#else
+    (void)stream; (void)peer_signal_dev; (void)step_params_dev; (void)phase_id;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "launch_signal_peer_u64 requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status launch_wait_peer_signal_u64(
+    const runtime::HipStream& stream,
+    const uint64_t* local_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid() || local_signal_dev == nullptr || step_params_dev == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_wait_peer_signal_u64: invalid argument");
+    }
+    return detail::hip_launch_wait_peer_signal_u64(stream, local_signal_dev, step_params_dev, phase_id);
+#else
+    (void)stream; (void)local_signal_dev; (void)step_params_dev; (void)phase_id;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "launch_wait_peer_signal_u64 requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 core::Status launch_logit_scale_softcap(
     const runtime::HipStream& stream,
     float* logits_f32,

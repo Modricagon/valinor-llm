@@ -40,7 +40,13 @@ public:
         const runtime::StepParams* step_params_dev = nullptr,
         void* tap_out_f16 = nullptr,
         float* tap_out_f32 = nullptr,
-        bool capture_taps_fallback = false) const;
+        bool capture_taps_fallback = false,
+        bool normalize_residual_in_place = false,
+        const float* delta_peer_f32 = nullptr,
+        bool peer_first_order = false,
+        const uint64_t* wait_signal_dev = nullptr,
+        uint32_t wait_phase_id = 0u,
+        const void* delta_peer_f16 = nullptr) const;
 
     // Standalone FP32 -> FP16 RMSNorm using pre_norm_w_f32.
     [[nodiscard]] core::Status forward_rmsnorm_to_f16(

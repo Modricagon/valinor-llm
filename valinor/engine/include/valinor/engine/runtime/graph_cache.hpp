@@ -83,6 +83,17 @@ public:
         HipStream& stream,
         const GraphRecordFn& record_fn);
 
+    // Two-phase capture + launch for synchronized multi-GPU whole-model graphs:
+    // captures & instantiates all ranks first without executing, then launches all ranks together.
+    [[nodiscard]] core::Status capture_if_missing(
+        const GraphKey& key,
+        HipStream& stream,
+        const GraphRecordFn& record_fn);
+
+    [[nodiscard]] core::Status launch_cached(
+        const GraphKey& key,
+        HipStream& stream);
+
     void clear() noexcept;
 
     void set_enabled(bool enabled) noexcept { graphs_enabled_ = enabled; }

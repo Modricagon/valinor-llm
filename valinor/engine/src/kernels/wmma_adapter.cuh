@@ -127,6 +127,65 @@ __device__ __forceinline__ WmmaFragAB wmma_load_frag_lds(
     return frag;
 }
 
+// Zero-branch fast 16x16 FP16 A-fragment loader when row_ptr is guaranteed valid and K % 256 == 0.
+__device__ __forceinline__ WmmaFragAB wmma_load_a_row_aligned(
+    const _Float16* __restrict__ row_ptr,
+    uint32_t k_base,
+    uint32_t lane) {
+    WmmaFragAB frag{};
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    const uint32_t k0  = k_base + ((lane >> 4u) << 3u);
+    const uint4    raw = *reinterpret_cast<const uint4*>(row_ptr + k0);
+    __builtin_memcpy(&frag, &raw, sizeof(WmmaFragAB));
+#else
+    (void)lane;
+    const uint4 raw0 = *reinterpret_cast<const uint4*>(row_ptr + k_base);
+    const uint4 raw1 = *reinterpret_cast<const uint4*>(row_ptr + k_base + 8u);
+    uint4 tmp[2] = {raw0, raw1};
+    __builtin_memcpy(&frag, tmp, sizeof(WmmaFragAB));
+#endif
+    return frag;
+}
+
+// Fast hoisted-pointer 16x16 FP16 A-fragment loader (zero 64-bit mul & zero scalar branch explosion in hot loops!).
+__device__ __forceinline__ WmmaFragAB wmma_load_a_row(
+    const _Float16* __restrict__ row_ptr,
+    uint32_t K,
+    uint32_t k_base,
+    uint32_t lane,
+    bool fast_k16) {
+    WmmaFragAB frag = wmma_zero_ab();
+    if (row_ptr == nullptr) {
+        return frag;
+    }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    const uint32_t k0 = k_base + ((lane >> 4u) << 3u);
+    if (fast_k16 && k0 + 8u <= K) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(row_ptr + k0);
+        __builtin_memcpy(&frag, &raw, sizeof(WmmaFragAB));
+    } else if (k0 < K) {
+        const uint32_t lim = (K - k0 < 8u) ? (K - k0) : 8u;
+        for (uint32_t i = 0; i < lim; ++i) {
+            frag[i] = row_ptr[k0 + i];
+        }
+    }
+#else
+    (void)lane;
+    if (fast_k16 && k_base + 16u <= K) {
+        const uint4 raw0 = *reinterpret_cast<const uint4*>(row_ptr + k_base);
+        const uint4 raw1 = *reinterpret_cast<const uint4*>(row_ptr + k_base + 8u);
+        uint4 tmp[2] = {raw0, raw1};
+        __builtin_memcpy(&frag, tmp, sizeof(WmmaFragAB));
+    } else if (k_base < K) {
+        const uint32_t lim = (K - k_base < 16u) ? (K - k_base) : 16u;
+        for (uint32_t i = 0; i < lim; ++i) {
+            frag[i] = row_ptr[k_base + i];
+        }
+    }
+#endif
+    return frag;
+}
+
 // Load a 16x16 FP16 A-fragment directly from global X[T, K] at k_base..k_base+15
 // (zero-padding any t >= T or k >= K).
 __device__ __forceinline__ WmmaFragAB wmma_load_a_global(
@@ -135,41 +194,9 @@ __device__ __forceinline__ WmmaFragAB wmma_load_a_global(
     uint32_t K,
     uint32_t k_base,
     uint32_t lane) {
-    WmmaFragAB frag = wmma_zero_ab();
     const uint32_t t = lane & 15u;
-    if (t >= T) {
-        return frag;
-    }
-    const _Float16* row_ptr = x_f16 + static_cast<size_t>(t) * K;
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
-    const uint32_t k0 = k_base + ((lane >> 4u) << 3u);
-    if (k0 + 8u <= K && ((K & 7u) == 0u)) {
-        const uint4 raw = *reinterpret_cast<const uint4*>(row_ptr + k0);
-        __builtin_memcpy(&frag, &raw, sizeof(WmmaFragAB));
-    } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            if (k0 + i < K) {
-                frag[i] = row_ptr[k0 + i];
-            }
-        }
-    }
-#else
-    if (k_base + 16u <= K && ((K & 7u) == 0u)) {
-        const uint4 raw0 = *reinterpret_cast<const uint4*>(row_ptr + k_base);
-        const uint4 raw1 = *reinterpret_cast<const uint4*>(row_ptr + k_base + 8u);
-        uint4 tmp[2] = {raw0, raw1};
-        __builtin_memcpy(&frag, tmp, sizeof(WmmaFragAB));
-    } else {
-        #pragma unroll
-        for (uint32_t i = 0; i < 16u; ++i) {
-            if (k_base + i < K) {
-                frag[i] = row_ptr[k_base + i];
-            }
-        }
-    }
-#endif
-    return frag;
+    const _Float16* row_ptr = (t < T) ? (x_f16 + static_cast<size_t>(t) * K) : nullptr;
+    return wmma_load_a_row(row_ptr, K, k_base, lane, ((K & 7u) == 0u));
 }
 
 // Register-direct Wave32 shuffle: given 16 decoded FP16 weights `w16[0..15]` for row `lane`

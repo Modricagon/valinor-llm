@@ -100,8 +100,8 @@ __device__ __forceinline__ void run_gemm_decode_t1_body(
     }
 }
 
-// T = 2..16 Register-Direct Wave32 WMMA decode body (2 waves = 64 threads, ZERO LDS for weights!).
-template <typename Trait, typename OutT>
+// T = 2..16 Register-Direct Wave32 WMMA decode body (4 waves = 128 threads, ZERO LDS for weights!).
+template <typename Trait, typename OutT, bool kAlignedK = false>
 __device__ __forceinline__ void run_gemm_decode_wmma_body(
     const uint8_t* __restrict__ w_data,
     const _Float16* __restrict__ x_f16,
@@ -115,7 +115,7 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
     uint32_t split_idx,
     uint32_t split_k,
     bool accumulate,
-    float lds_red[16][32]) {
+    float lds_red[3][16][32]) {
     const uint32_t wave_id = threadIdx.x >> 5u;
     const uint32_t lane    = threadIdx.x & 31u;
 
@@ -125,22 +125,34 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
     const uint8_t* row_tile_base =
         w_data + static_cast<size_t>(row_tile) * static_cast<size_t>(n_col_tiles) * Trait::kTileBytes;
 
+    const uint32_t  t_lane    = lane & 15u;
+    const uint32_t  t_clamped = (t_lane < T) ? t_lane : 0u;
+    const _Float16* x_row     = x_f16 + static_cast<size_t>(t_clamped) * K;
+    const bool      fast_k16  = ((K & 15u) == 0u);
+
     Float8 acc_top = wmma_zero_acc();
     Float8 acc_bot = wmma_zero_acc();
 
-    for (uint32_t kt = kt_begin + wave_id; kt < kt_end; kt += 2u) {
+    #pragma unroll 1
+    for (uint32_t kt = kt_begin + wave_id; kt < kt_end; kt += 4u) {
         const uint8_t* tile_ptr = row_tile_base + static_cast<size_t>(kt) * Trait::kTileBytes;
         const typename Trait::TileHeader hdr = Trait::load_header(tile_ptr, lane);
+        const uint32_t k_tile = kt * kTileCols;
 
-        #pragma unroll
+        #pragma unroll 1
         for (uint32_t sb = 0; sb < 8u; ++sb) {
             const typename Trait::Chunk32 c = Trait::load_chunk32(tile_ptr, hdr, lane, sb);
+            const uint32_t k_sb = k_tile + sb * 32u;
             #pragma unroll
             for (uint32_t h = 0; h < 2u; ++h) {
+                WmmaFragAB a_frag;
+                if constexpr (kAlignedK) {
+                    a_frag = wmma_load_a_row_aligned(x_row, k_sb + h * 16u, lane);
+                } else {
+                    a_frag = wmma_load_a_row(x_row, K, k_sb + h * 16u, lane, fast_k16);
+                }
                 _Float16 w16[16];
                 Trait::decode_half16_f16(c, h, w16);
-                const WmmaFragAB a_frag =
-                    wmma_load_a_global(x_f16, T, K, kt * kTileCols + sb * 32u + h * 16u, lane);
                 WmmaFragAB b_top{};
                 WmmaFragAB b_bot{};
                 wmma_build_b_pair_from_reg(w16, lane, b_top, b_bot);
@@ -151,12 +163,13 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
     }
 
     const uint32_t col = wmma_out_col(lane);
-    if (wave_id == 1u) {
+    if (wave_id > 0u) {
+        const uint32_t slot = wave_id - 1u;
         #pragma unroll
         for (uint32_t i = 0; i < 8u; ++i) {
             const uint32_t t = wmma_out_row(lane, i);
-            lds_red[t][col]       = acc_top[i];
-            lds_red[t][col + 16u] = acc_bot[i];
+            lds_red[slot][t][col]       = acc_top[i];
+            lds_red[slot][t][col + 16u] = acc_bot[i];
         }
     }
     __syncthreads();
@@ -168,8 +181,10 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
         for (uint32_t i = 0; i < 8u; ++i) {
             const uint32_t t = wmma_out_row(lane, i);
             if (t < T) {
-                const float v_top = acc_top[i] + lds_red[t][col];
-                const float v_bot = acc_bot[i] + lds_red[t][col + 16u];
+                const float v_top = (acc_top[i] + lds_red[0][t][col]) +
+                                    (lds_red[1][t][col] + lds_red[2][t][col]);
+                const float v_bot = (acc_bot[i] + lds_red[0][t][col + 16u]) +
+                                    (lds_red[1][t][col + 16u] + lds_red[2][t][col + 16u]);
                 if (row_top < N) {
                     if (split_k > 1u) {
                         partials[(static_cast<size_t>(split_idx) * T + t) * N + row_top] = v_top;
@@ -363,6 +378,533 @@ __device__ __forceinline__ void run_gemm_prefill_wmma_body(
     }
 }
 
+// Helper to cooperatively load a 128 x 32 FP16 tile of X into lds_x[128][40] with 256 threads (8 waves).
+__device__ __forceinline__ void coop_load_x_tile_128x32(
+    const _Float16* __restrict__ x_f16,
+    uint32_t T,
+    uint32_t K,
+    uint32_t t_base,
+    uint32_t k_base,
+    _Float16 lds_x[128][40]) {
+    // 256 threads load 128 * 32 = 4096 FP16 -> 16 FP16/thread (2 threads per row, 2 x uint4).
+    const uint32_t tx = threadIdx.x >> 1u;
+    const uint32_t kx = (threadIdx.x & 1u) * 16u;
+    const uint32_t gt = t_base + tx;
+    const uint32_t gk = k_base + kx;
+    if (gt < T && gk + 16u <= K && ((K & 7u) == 0u)) {
+        const _Float16* src = x_f16 + static_cast<size_t>(gt) * K + gk;
+        const uint4 v0 = *reinterpret_cast<const uint4*>(src);
+        const uint4 v1 = *reinterpret_cast<const uint4*>(src + 8u);
+        *reinterpret_cast<uint4*>(&lds_x[tx][kx])      = v0;
+        *reinterpret_cast<uint4*>(&lds_x[tx][kx + 8u]) = v1;
+    } else {
+        #pragma unroll
+        for (uint32_t i = 0; i < 16u; ++i) {
+            lds_x[tx][kx + i] = (gt < T && gk + i < K)
+                                    ? x_f16[static_cast<size_t>(gt) * K + gk + i]
+                                    : static_cast<_Float16>(0.0f);
+        }
+    }
+}
+
+// Helper to cooperatively load a 128 x 64 FP16 tile of X into lds_x[128][72] with 256 threads (8 waves).
+// Uses 8 contiguous lanes per row (8 x uint4 = 128B coalesced cache-line burst!) across 4 row passes!
+__device__ __forceinline__ void coop_load_x_tile_128x64(
+    const _Float16* __restrict__ x_f16,
+    uint32_t T,
+    uint32_t K,
+    uint32_t t_base,
+    uint32_t k_base,
+    _Float16 lds_x[128][72]) {
+    const uint32_t row_g = threadIdx.x >> 3u;       // 0..31
+    const uint32_t col_x = (threadIdx.x & 7u) * 8u; // 0, 8, 16, 24, 32, 40, 48, 56 (16B = uint4)
+    const uint32_t gk    = k_base + col_x;
+    if (t_base + 128u <= T && k_base + 64u <= K && ((K & 7u) == 0u)) {
+        const _Float16* base_p = x_f16 + static_cast<size_t>(t_base + row_g) * K + gk;
+        const size_t    str32  = static_cast<size_t>(32u) * K;
+        const uint4     v0     = *reinterpret_cast<const uint4*>(base_p);
+        const uint4     v1     = *reinterpret_cast<const uint4*>(base_p + str32);
+        *reinterpret_cast<uint4*>(&lds_x[row_g][col_x])       = v0;
+        *reinterpret_cast<uint4*>(&lds_x[row_g + 32u][col_x]) = v1;
+        const uint4     v2     = *reinterpret_cast<const uint4*>(base_p + str32 * 2u);
+        const uint4     v3     = *reinterpret_cast<const uint4*>(base_p + str32 * 3u);
+        *reinterpret_cast<uint4*>(&lds_x[row_g + 64u][col_x]) = v2;
+        *reinterpret_cast<uint4*>(&lds_x[row_g + 96u][col_x]) = v3;
+    } else {
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        #pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            const uint32_t tx = row_g + p * 32u;
+            const uint32_t gt = t_base + tx;
+            if (gt < T && gk + 8u <= K && ((K & 7u) == 0u)) {
+                *reinterpret_cast<uint4*>(&lds_x[tx][col_x]) =
+                    *reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(gt) * K + gk);
+            } else {
+                *reinterpret_cast<uint4*>(&lds_x[tx][col_x]) = z;
+                if (gt < T && gk < K) {
+                    const uint32_t lim = (K - gk < 8u) ? (K - gk) : 8u;
+                    const _Float16* src = x_f16 + static_cast<size_t>(gt) * K + gk;
+                    for (uint32_t i = 0; i < lim; ++i) {
+                        lds_x[tx][col_x + i] = src[i];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Helper to cooperatively decode a 64 x 64 weight tile into lds_w[64][72] with 256 threads (8 waves).
+// Maps 2 adjacent lanes to the 2 halves of each 32-col subblock so all 32 lanes read ONE contiguous 256B burst!
+template <typename Trait>
+__device__ __forceinline__ void coop_decode_w_tile_64x64(
+    const uint8_t* __restrict__ dec_tile_ptr,
+    const typename Trait::TileHeader& hdr,
+    bool valid_dec_rt,
+    uint32_t sb2,
+    uint32_t wave_id,
+    uint32_t lane,
+    _Float16 lds_w[64][72]) {
+    // wave_id >> 2 selects row tile 0..1 (32 rows each);
+    // (wave_id >> 1) & 1 selects subblock 0..1 (32 cols each);
+    // wave_id & 1 selects half of the 32 rows (rows 0..15 vs 16..31);
+    // lane >> 1 selects row within the 16-row half; lane & 1 selects chunk16 half (0..15 vs 16..31).
+    const uint32_t rt_idx   = wave_id >> 2u;
+    const uint32_t sb_off   = (wave_id >> 1u) & 1u;
+    const uint32_t tile_row = (wave_id & 1u) * 16u + (lane >> 1u);
+    const uint32_t col_half = lane & 1u;
+    const uint32_t lds_row  = rt_idx * 32u + tile_row;
+    const uint32_t lds_col  = sb_off * 32u + col_half * 16u;
+    if (valid_dec_rt) {
+        _Float16 w16[16];
+        Trait::decode_16_f16(dec_tile_ptr, hdr, tile_row, (sb2 * 2u + sb_off) * 2u + col_half, w16);
+        uint4 v0{};
+        uint4 v1{};
+        __builtin_memcpy(&v0, w16, 16u);
+        __builtin_memcpy(&v1, w16 + 8u, 16u);
+        *reinterpret_cast<uint4*>(&lds_w[lds_row][lds_col])      = v0;
+        *reinterpret_cast<uint4*>(&lds_w[lds_row][lds_col + 8u]) = v1;
+    } else {
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&lds_w[lds_row][lds_col])      = z;
+        *reinterpret_cast<uint4*>(&lds_w[lds_row][lds_col + 8u]) = z;
+    }
+}
+
+// High-throughput T > 64 Tiled LDS + Wave32 WMMA prefill body (BM=128, BN=64, BK=64, 8 waves = 256 threads).
+// Halves Q4_K dequants/FLOP & barriers vs BM=64, BK=32 while keeping identical 32 acc VGPRs/wave!
+template <typename Trait, typename OutT, bool kSiluMul = false>
+__device__ __forceinline__ void run_gemm_prefill_wmma_128_body(
+    const uint8_t* __restrict__ w_data,
+    const _Float16* __restrict__ x_f16,
+    OutT* __restrict__ y_out,
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    uint32_t n_row_tiles,
+    uint32_t n_col_tiles,
+    uint32_t pref_n_tile,
+    uint32_t pref_m_tile,
+    bool accumulate,
+    _Float16 lds_x[128][72],
+    _Float16 lds_w[64][72]) {
+    const uint32_t wave_id = threadIdx.x >> 5u;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t wave_m  = wave_id >> 1u; // 0..3: tokens 0..31, 32..63, 64..95, 96..127
+    const uint32_t wave_n  = wave_id & 1u;  // 0..1: rows   0..31, 32..63
+
+    const uint32_t t_base = pref_m_tile * 128u;
+    const uint32_t r_base = pref_n_tile * 64u;
+
+    const uint32_t dec_rt       = pref_n_tile * 2u + (wave_id >> 2u);
+    const bool     valid_dec_rt = (dec_rt < n_row_tiles);
+    const uint32_t dec_tile_row = (wave_id & 1u) * 16u + (lane >> 1u);
+
+    const bool wave_has_m0 = (t_base + wave_m * 32u < T);
+    const bool wave_has_m1 = (t_base + wave_m * 32u + 16u < T);
+
+    Float8 acc00 = wmma_zero_acc();
+    Float8 acc01 = wmma_zero_acc();
+    Float8 acc10 = wmma_zero_acc();
+    Float8 acc11 = wmma_zero_acc();
+
+    for (uint32_t ct = 0; ct < n_col_tiles; ++ct) {
+        const uint8_t* dec_tile_ptr =
+            valid_dec_rt
+                ? (w_data + (static_cast<size_t>(dec_rt) * n_col_tiles + ct) * Trait::kTileBytes)
+                : nullptr;
+        typename Trait::TileHeader hdr{};
+        if (valid_dec_rt) {
+            hdr = Trait::load_header(dec_tile_ptr, dec_tile_row);
+        }
+
+        #pragma unroll 1
+        for (uint32_t sb2 = 0; sb2 < 4u; ++sb2) {
+            coop_load_x_tile_128x64(x_f16, T, K, t_base, ct * kTileCols + sb2 * 64u, lds_x);
+            coop_decode_w_tile_64x64<Trait>(dec_tile_ptr, hdr, valid_dec_rt, sb2, wave_id, lane, lds_w);
+            __syncthreads();
+
+            if (wave_has_m0) {
+                if (wave_has_m1) {
+                    #pragma unroll
+                    for (uint32_t ks = 0; ks < 4u; ++ks) {
+                        const uint32_t k_off = ks * 16u;
+                        const WmmaFragAB a0 = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 72u, lane);
+                        const WmmaFragAB a1 = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][k_off], 72u, lane);
+                        const WmmaFragAB b0 = wmma_load_frag_lds(&lds_w[wave_n * 32u][k_off], 72u, lane);
+                        acc00 = wmma_f32_16x16x16_f16(a0, b0, acc00);
+                        acc10 = wmma_f32_16x16x16_f16(a1, b0, acc10);
+                        const WmmaFragAB b1 = wmma_load_frag_lds(&lds_w[wave_n * 32u + 16u][k_off], 72u, lane);
+                        acc01 = wmma_f32_16x16x16_f16(a0, b1, acc01);
+                        acc11 = wmma_f32_16x16x16_f16(a1, b1, acc11);
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint32_t ks = 0; ks < 4u; ++ks) {
+                        const uint32_t k_off = ks * 16u;
+                        const WmmaFragAB a0 = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 72u, lane);
+                        const WmmaFragAB b0 = wmma_load_frag_lds(&lds_w[wave_n * 32u][k_off], 72u, lane);
+                        acc00 = wmma_f32_16x16x16_f16(a0, b0, acc00);
+                        const WmmaFragAB b1 = wmma_load_frag_lds(&lds_w[wave_n * 32u + 16u][k_off], 72u, lane);
+                        acc01 = wmma_f32_16x16x16_f16(a0, b1, acc01);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const uint32_t col   = wmma_out_col(lane);
+    const uint32_t row0  = r_base + wave_n * 32u + col;
+    const uint32_t row1  = row0 + 16u;
+    const uint32_t t0_b  = t_base + wave_m * 32u;
+    const uint32_t t1_b  = t0_b + 16u;
+
+    auto emit_out = [&](size_t idx, float acc) {
+        if constexpr (kSiluMul) {
+            const float g = u16_f16_to_f32(y_out[idx]);
+            y_out[idx] = f32_to_u16_f16(silu_f32(g) * acc);
+        } else {
+            store_elem<OutT>(y_out, idx, acc, accumulate);
+        }
+    };
+
+    #pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const uint32_t rm  = wmma_out_row(lane, i);
+        const uint32_t gt0 = t0_b + rm;
+        const uint32_t gt1 = t1_b + rm;
+        if (gt0 < T) {
+            if (row0 < N) {
+                emit_out(static_cast<size_t>(gt0) * N + row0, acc00[i]);
+            }
+            if (row1 < N) {
+                emit_out(static_cast<size_t>(gt0) * N + row1, acc01[i]);
+            }
+        }
+        if (gt1 < T) {
+            if (row0 < N) {
+                emit_out(static_cast<size_t>(gt1) * N + row0, acc10[i]);
+            }
+            if (row1 < N) {
+                emit_out(static_cast<size_t>(gt1) * N + row1, acc11[i]);
+            }
+        }
+    }
+}
+
+template <typename Trait, typename OutT, bool kSiluMul = false>
+__launch_bounds__(256)
+__global__ void k_gemm_prefill_wmma_128(
+    const uint8_t* __restrict__ w_data,
+    const _Float16* __restrict__ x_f16,
+    OutT* __restrict__ y_out,
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    uint32_t n_row_tiles,
+    uint32_t n_col_tiles,
+    bool accumulate) {
+    __shared__ _Float16 lds_x[128][72];
+    __shared__ _Float16 lds_w[64][72];
+    run_gemm_prefill_wmma_128_body<Trait, OutT, kSiluMul>(
+        w_data, x_f16, y_out, N, K, T, n_row_tiles, n_col_tiles,
+        blockIdx.x, blockIdx.y, accumulate, lds_x, lds_w);
+}
+
+// High-throughput T > 128, N >= 128 Prefill GEMM body (BM=128, BN=128, BK=32, 8 waves = 256 threads, ONLY 20 KiB LDS!):
+//   - Halves global X traffic (128-row reuse per X load) and cuts LDS reads/WMMA by 25% (1.5 vs 2.0)!
+//   - 100% coalesced 4-lane/row X loads (64B/row) and 2-lane/row W loads (256B contiguous burst/wave)!
+template <typename Trait, typename OutT, bool kSiluMul = false>
+__device__ __forceinline__ void run_gemm_prefill_wmma_128x128_body(
+    const uint8_t* __restrict__ w_data,
+    const _Float16* __restrict__ x_f16,
+    OutT* __restrict__ y_out,
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    uint32_t n_row_tiles,
+    uint32_t n_col_tiles,
+    uint32_t pref_n_tile,
+    uint32_t pref_m_tile,
+    bool accumulate,
+    _Float16 lds_x[128][40],
+    _Float16 lds_w[128][40]) {
+    const uint32_t wave_id = threadIdx.x >> 5u;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t wave_m  = wave_id >> 1u; // 0..3: tokens 0..31, 32..63, 64..95, 96..127
+    const uint32_t wave_n  = wave_id & 1u;  // 0..1: rows   0..63, 64..127
+
+    const uint32_t t_base = pref_m_tile * 128u;
+    const uint32_t r_base = pref_n_tile * 128u;
+
+    const uint32_t rt_idx       = wave_id >> 1u; // 0..3: 4 row tiles = 128 output rows
+    const uint32_t dec_rt       = pref_n_tile * 4u + rt_idx;
+    const bool     valid_dec_rt = (dec_rt < n_row_tiles);
+    const uint32_t tile_row     = (wave_id & 1u) * 16u + (lane >> 1u);
+    const uint32_t col_half     = lane & 1u;
+    const uint32_t lds_w_row    = rt_idx * 32u + tile_row;
+    const uint32_t lds_w_col    = col_half * 16u;
+
+    const uint32_t x_row_g = threadIdx.x >> 2u;       // 0..63
+    const uint32_t x_col   = (threadIdx.x & 3u) * 8u; // 0, 8, 16, 24
+
+    Float8 acc00 = wmma_zero_acc();
+    Float8 acc01 = wmma_zero_acc();
+    Float8 acc02 = wmma_zero_acc();
+    Float8 acc03 = wmma_zero_acc();
+    Float8 acc10 = wmma_zero_acc();
+    Float8 acc11 = wmma_zero_acc();
+    Float8 acc12 = wmma_zero_acc();
+    Float8 acc13 = wmma_zero_acc();
+
+    const bool full_m   = (t_base + 128u <= T) && ((K & 7u) == 0u);
+    const bool fast_k256 = full_m && ((K & 255u) == 0u) && (n_col_tiles > 0u);
+
+    if (fast_k256) {
+        const _Float16* x_base0 = x_f16 + static_cast<size_t>(t_base + x_row_g) * K + x_col;
+        const _Float16* x_base1 = x_base0 + static_cast<size_t>(64u) * K;
+        uint4 xv0 = *reinterpret_cast<const uint4*>(x_base0);
+        uint4 xv1 = *reinterpret_cast<const uint4*>(x_base1);
+
+        for (uint32_t ct = 0; ct < n_col_tiles; ++ct) {
+            const uint8_t* dec_tile_ptr =
+                valid_dec_rt
+                    ? (w_data + (static_cast<size_t>(dec_rt) * n_col_tiles + ct) * Trait::kTileBytes)
+                    : nullptr;
+            typename Trait::TileHeader hdr{};
+            if (valid_dec_rt) {
+                hdr = Trait::load_header(dec_tile_ptr, tile_row);
+            }
+
+            #pragma unroll 1
+            for (uint32_t sb = 0; sb < 8u; ++sb) {
+                *reinterpret_cast<uint4*>(&lds_x[x_row_g][x_col])       = xv0;
+                *reinterpret_cast<uint4*>(&lds_x[x_row_g + 64u][x_col]) = xv1;
+
+                if (valid_dec_rt) {
+                    _Float16 w16[16];
+                    Trait::decode_16_f16(dec_tile_ptr, hdr, tile_row, sb * 2u + col_half, w16);
+                    uint4 v0{};
+                    uint4 v1{};
+                    __builtin_memcpy(&v0, w16, 16u);
+                    __builtin_memcpy(&v1, w16 + 8u, 16u);
+                    *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = v0;
+                    *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = v1;
+                } else {
+                    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = z;
+                    *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = z;
+                }
+                __syncthreads();
+
+                // Software-prefetch NEXT X tile across sb & ct boundaries overlapped with all 16 WMMAs!
+                const uint32_t k_next = ct * kTileCols + (sb + 1u) * 32u;
+                if (k_next < K) {
+                    xv0 = *reinterpret_cast<const uint4*>(x_base0 + k_next);
+                    xv1 = *reinterpret_cast<const uint4*>(x_base1 + k_next);
+                }
+
+                #pragma unroll
+                for (uint32_t ks = 0; ks < 2u; ++ks) {
+                    const uint32_t   k_off = ks * 16u;
+                    const WmmaFragAB a0    = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 40u, lane);
+                    const WmmaFragAB a1    = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][k_off], 40u, lane);
+                    WmmaFragAB       b     = wmma_load_frag_lds(&lds_w[wave_n * 64u + 0u][k_off], 40u, lane);
+                    acc00 = wmma_f32_16x16x16_f16(a0, b, acc00);
+                    acc10 = wmma_f32_16x16x16_f16(a1, b, acc10);
+                    b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 16u][k_off], 40u, lane);
+                    acc01 = wmma_f32_16x16x16_f16(a0, b, acc01);
+                    acc11 = wmma_f32_16x16x16_f16(a1, b, acc11);
+                    b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][k_off], 40u, lane);
+                    acc02 = wmma_f32_16x16x16_f16(a0, b, acc02);
+                    acc12 = wmma_f32_16x16x16_f16(a1, b, acc12);
+                    b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][k_off], 40u, lane);
+                    acc03 = wmma_f32_16x16x16_f16(a0, b, acc03);
+                    acc13 = wmma_f32_16x16x16_f16(a1, b, acc13);
+                }
+                __syncthreads();
+            }
+        }
+    } else {
+    for (uint32_t ct = 0; ct < n_col_tiles; ++ct) {
+        const uint8_t* dec_tile_ptr =
+            valid_dec_rt
+                ? (w_data + (static_cast<size_t>(dec_rt) * n_col_tiles + ct) * Trait::kTileBytes)
+                : nullptr;
+        typename Trait::TileHeader hdr{};
+        if (valid_dec_rt) {
+            hdr = Trait::load_header(dec_tile_ptr, tile_row);
+        }
+
+        #pragma unroll 1
+        for (uint32_t sb = 0; sb < 8u; ++sb) {
+            const uint32_t k_base = ct * kTileCols + sb * 32u;
+            const uint32_t gk     = k_base + x_col;
+            if (full_m && k_base + 32u <= K) {
+                const _Float16* base_p = x_f16 + static_cast<size_t>(t_base + x_row_g) * K + gk;
+                const uint4     v0     = *reinterpret_cast<const uint4*>(base_p);
+                const uint4     v1     = *reinterpret_cast<const uint4*>(base_p + static_cast<size_t>(64u) * K);
+                *reinterpret_cast<uint4*>(&lds_x[x_row_g][x_col])       = v0;
+                *reinterpret_cast<uint4*>(&lds_x[x_row_g + 64u][x_col]) = v1;
+            } else {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                #pragma unroll
+                for (uint32_t p = 0u; p < 2u; ++p) {
+                    const uint32_t tx = x_row_g + p * 64u;
+                    const uint32_t gt = t_base + tx;
+                    if (gt < T && gk + 8u <= K && ((K & 7u) == 0u)) {
+                        *reinterpret_cast<uint4*>(&lds_x[tx][x_col]) =
+                            *reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(gt) * K + gk);
+                    } else {
+                        *reinterpret_cast<uint4*>(&lds_x[tx][x_col]) = z;
+                        if (gt < T && gk < K) {
+                            const uint32_t lim = (K - gk < 8u) ? (K - gk) : 8u;
+                            const _Float16* src = x_f16 + static_cast<size_t>(gt) * K + gk;
+                            for (uint32_t i = 0; i < lim; ++i) {
+                                lds_x[tx][x_col + i] = src[i];
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (valid_dec_rt) {
+                _Float16 w16[16];
+                Trait::decode_16_f16(dec_tile_ptr, hdr, tile_row, sb * 2u + col_half, w16);
+                uint4 v0{};
+                uint4 v1{};
+                __builtin_memcpy(&v0, w16, 16u);
+                __builtin_memcpy(&v1, w16 + 8u, 16u);
+                *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = v0;
+                *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = v1;
+            } else {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = z;
+                *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = z;
+            }
+            __syncthreads();
+
+            const bool wave_has_m0 = (t_base + wave_m * 32u < T);
+            const bool wave_has_m1 = (t_base + wave_m * 32u + 16u < T);
+            if (wave_has_m0) {
+                if (wave_has_m1) {
+                    #pragma unroll
+                    for (uint32_t ks = 0; ks < 2u; ++ks) {
+                        const uint32_t   k_off = ks * 16u;
+                        const WmmaFragAB a0    = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 40u, lane);
+                        const WmmaFragAB a1    = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][k_off], 40u, lane);
+                        WmmaFragAB       b     = wmma_load_frag_lds(&lds_w[wave_n * 64u + 0u][k_off], 40u, lane);
+                        acc00 = wmma_f32_16x16x16_f16(a0, b, acc00);
+                        acc10 = wmma_f32_16x16x16_f16(a1, b, acc10);
+                        b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 16u][k_off], 40u, lane);
+                        acc01 = wmma_f32_16x16x16_f16(a0, b, acc01);
+                        acc11 = wmma_f32_16x16x16_f16(a1, b, acc11);
+                        b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][k_off], 40u, lane);
+                        acc02 = wmma_f32_16x16x16_f16(a0, b, acc02);
+                        acc12 = wmma_f32_16x16x16_f16(a1, b, acc12);
+                        b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][k_off], 40u, lane);
+                        acc03 = wmma_f32_16x16x16_f16(a0, b, acc03);
+                        acc13 = wmma_f32_16x16x16_f16(a1, b, acc13);
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint32_t ks = 0; ks < 2u; ++ks) {
+                        const uint32_t   k_off = ks * 16u;
+                        const WmmaFragAB a0    = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 40u, lane);
+                        WmmaFragAB       b     = wmma_load_frag_lds(&lds_w[wave_n * 64u + 0u][k_off], 40u, lane);
+                        acc00 = wmma_f32_16x16x16_f16(a0, b, acc00);
+                        b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 16u][k_off], 40u, lane);
+                        acc01 = wmma_f32_16x16x16_f16(a0, b, acc01);
+                        b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][k_off], 40u, lane);
+                        acc02 = wmma_f32_16x16x16_f16(a0, b, acc02);
+                        b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][k_off], 40u, lane);
+                        acc03 = wmma_f32_16x16x16_f16(a0, b, acc03);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    }
+
+    const uint32_t col  = wmma_out_col(lane);
+    const uint32_t row0 = r_base + wave_n * 64u + col;
+    const uint32_t row1 = row0 + 16u;
+    const uint32_t row2 = row0 + 32u;
+    const uint32_t row3 = row0 + 48u;
+    const uint32_t t0_b = t_base + wave_m * 32u;
+    const uint32_t t1_b = t0_b + 16u;
+
+    auto emit_out = [&](size_t idx, float acc) {
+        if constexpr (kSiluMul) {
+            const float g = u16_f16_to_f32(y_out[idx]);
+            y_out[idx] = f32_to_u16_f16(silu_f32(g) * acc);
+        } else {
+            store_elem<OutT>(y_out, idx, acc, accumulate);
+        }
+    };
+
+    #pragma unroll 1
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const uint32_t rm  = wmma_out_row(lane, i);
+        const uint32_t gt0 = t0_b + rm;
+        const uint32_t gt1 = t1_b + rm;
+        if (gt0 < T) {
+            const size_t base0 = static_cast<size_t>(gt0) * N;
+            if (row0 < N) emit_out(base0 + row0, acc00[i]);
+            if (row1 < N) emit_out(base0 + row1, acc01[i]);
+            if (row2 < N) emit_out(base0 + row2, acc02[i]);
+            if (row3 < N) emit_out(base0 + row3, acc03[i]);
+        }
+        if (gt1 < T) {
+            const size_t base1 = static_cast<size_t>(gt1) * N;
+            if (row0 < N) emit_out(base1 + row0, acc10[i]);
+            if (row1 < N) emit_out(base1 + row1, acc11[i]);
+            if (row2 < N) emit_out(base1 + row2, acc12[i]);
+            if (row3 < N) emit_out(base1 + row3, acc13[i]);
+        }
+    }
+}
+
+template <typename Trait, typename OutT, bool kSiluMul = false>
+__launch_bounds__(256)
+__global__ void k_gemm_prefill_wmma_128x128(
+    const uint8_t* __restrict__ w_data,
+    const _Float16* __restrict__ x_f16,
+    OutT* __restrict__ y_out,
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    uint32_t n_row_tiles,
+    uint32_t n_col_tiles,
+    bool accumulate) {
+    __shared__ _Float16 lds_x[128][40];
+    __shared__ _Float16 lds_w[128][40];
+    run_gemm_prefill_wmma_128x128_body<Trait, OutT, kSiluMul>(
+        w_data, x_f16, y_out, N, K, T, n_row_tiles, n_col_tiles,
+        blockIdx.x, blockIdx.y, accumulate, lds_x, lds_w);
+}
+
 // ---------------------------------------------------------------------------
 // Global Kernels — Single GEMM
 // ---------------------------------------------------------------------------
@@ -384,8 +926,8 @@ __global__ void k_gemm_decode_t1(
         blockIdx.x, blockIdx.y, split_k, accumulate, lds_red);
 }
 
-template <typename Trait, typename OutT>
-__launch_bounds__(64)
+template <typename Trait, typename OutT, bool kAlignedK = false>
+__launch_bounds__(128)
 __global__ void k_gemm_decode_wmma(
     const uint8_t* __restrict__ w_data,
     const _Float16* __restrict__ x_f16,
@@ -397,8 +939,8 @@ __global__ void k_gemm_decode_wmma(
     uint32_t n_col_tiles,
     uint32_t split_k,
     bool accumulate) {
-    __shared__ float lds_red[16][32];
-    run_gemm_decode_wmma_body<Trait, OutT>(
+    __shared__ float lds_red[3][16][32];
+    run_gemm_decode_wmma_body<Trait, OutT, kAlignedK>(
         w_data, x_f16, y_out, partials, N, K, T, n_col_tiles,
         blockIdx.x, blockIdx.y, split_k, accumulate, lds_red);
 }
@@ -483,8 +1025,12 @@ __global__ void k_swiglu_decode_t1(
     }
 }
 
-template <typename Trait>
-__launch_bounds__(64)
+// Wave-split fused SwiGLU decode WMMA:
+//   - Waves 0..1 compute W_gate (kt += 2), Waves 2..3 compute W_up (kt += 2)
+//   - Drops VGPRs from 135 -> ~80 and LDS from 12 KiB -> 4 KiB (2x occupancy!)
+//   - #pragma unroll 1 on sb keeps code < 500 asm lines (100% L0 I-cache hit!)
+template <typename Trait, bool kAlignedK = false>
+__launch_bounds__(128)
 __global__ void k_swiglu_decode_wmma(
     const uint8_t* __restrict__ w_gate,
     const uint8_t* __restrict__ w_up,
@@ -497,67 +1043,65 @@ __global__ void k_swiglu_decode_wmma(
     uint32_t T,
     uint32_t n_col_tiles,
     uint32_t split_k) {
-    __shared__ float lds_g[16][32];
-    __shared__ float lds_u[16][32];
+    __shared__ float lds_red[3][16][32]; // slot 0 = gate w1, slot 1 = up w2, slot 2 = up w3
 
     const uint32_t wave_id   = threadIdx.x >> 5u;
     const uint32_t lane      = threadIdx.x & 31u;
     const uint32_t row_tile  = blockIdx.x;
     const uint32_t split_idx = blockIdx.y;
 
-    const uint32_t kt_begin = (split_idx * n_col_tiles) / split_k;
-    const uint32_t kt_end   = ((split_idx + 1u) * n_col_tiles) / split_k;
+    const bool     is_up     = (wave_id >= 2u);
+    const uint32_t sub_w     = wave_id & 1u;
+    const uint32_t kt_begin  = (split_idx * n_col_tiles) / split_k;
+    const uint32_t kt_end    = ((split_idx + 1u) * n_col_tiles) / split_k;
 
-    const size_t rt_off = static_cast<size_t>(row_tile) * n_col_tiles * Trait::kTileBytes;
-    const uint8_t* gate_base = w_gate + rt_off;
-    const uint8_t* up_base   = w_up + rt_off;
+    const size_t   rt_off    = static_cast<size_t>(row_tile) * n_col_tiles * Trait::kTileBytes;
+    const uint8_t* w_base    = (is_up ? w_up : w_gate) + rt_off;
+    const uint32_t  t_lane    = lane & 15u;
+    const uint32_t  t_clamped = (t_lane < T) ? t_lane : 0u;
+    const _Float16* x_row     = x_f16 + static_cast<size_t>(t_clamped) * K;
+    const bool      fast_k16  = ((K & 15u) == 0u);
 
-    Float8 g_top = wmma_zero_acc();
-    Float8 g_bot = wmma_zero_acc();
-    Float8 u_top = wmma_zero_acc();
-    Float8 u_bot = wmma_zero_acc();
+    Float8 acc_top = wmma_zero_acc();
+    Float8 acc_bot = wmma_zero_acc();
 
-    for (uint32_t kt = kt_begin + wave_id; kt < kt_end; kt += 2u) {
-        const size_t t_off = static_cast<size_t>(kt) * Trait::kTileBytes;
-        const uint8_t* g_ptr = gate_base + t_off;
-        const uint8_t* u_ptr = up_base + t_off;
-        const typename Trait::TileHeader hg = Trait::load_header(g_ptr, lane);
-        const typename Trait::TileHeader hu = Trait::load_header(u_ptr, lane);
+    #pragma unroll 1
+    for (uint32_t kt = kt_begin + sub_w; kt < kt_end; kt += 2u) {
+        const uint8_t* tile_ptr = w_base + static_cast<size_t>(kt) * Trait::kTileBytes;
+        const typename Trait::TileHeader hdr = Trait::load_header(tile_ptr, lane);
+        const uint32_t k_tile = kt * kTileCols;
 
-        #pragma unroll
+        #pragma unroll 1
         for (uint32_t sb = 0; sb < 8u; ++sb) {
-            const typename Trait::Chunk32 cg = Trait::load_chunk32(g_ptr, hg, lane, sb);
-            const typename Trait::Chunk32 cu = Trait::load_chunk32(u_ptr, hu, lane, sb);
+            const typename Trait::Chunk32 c = Trait::load_chunk32(tile_ptr, hdr, lane, sb);
+            const uint32_t k_sb = k_tile + sb * 32u;
             #pragma unroll
             for (uint32_t h = 0; h < 2u; ++h) {
-                const WmmaFragAB a_frag =
-                    wmma_load_a_global(x_f16, T, K, kt * kTileCols + sb * 32u + h * 16u, lane);
+                WmmaFragAB a_frag;
+                if constexpr (kAlignedK) {
+                    a_frag = wmma_load_a_row_aligned(x_row, k_sb + h * 16u, lane);
+                } else {
+                    a_frag = wmma_load_a_row(x_row, K, k_sb + h * 16u, lane, fast_k16);
+                }
                 _Float16 w16[16];
+                Trait::decode_half16_f16(c, h, w16);
                 WmmaFragAB b_top{};
                 WmmaFragAB b_bot{};
-
-                Trait::decode_half16_f16(cg, h, w16);
                 wmma_build_b_pair_from_reg(w16, lane, b_top, b_bot);
-                g_top = wmma_f32_16x16x16_f16(a_frag, b_top, g_top);
-                g_bot = wmma_f32_16x16x16_f16(a_frag, b_bot, g_bot);
-
-                Trait::decode_half16_f16(cu, h, w16);
-                wmma_build_b_pair_from_reg(w16, lane, b_top, b_bot);
-                u_top = wmma_f32_16x16x16_f16(a_frag, b_top, u_top);
-                u_bot = wmma_f32_16x16x16_f16(a_frag, b_bot, u_bot);
+                acc_top = wmma_f32_16x16x16_f16(a_frag, b_top, acc_top);
+                acc_bot = wmma_f32_16x16x16_f16(a_frag, b_bot, acc_bot);
             }
         }
     }
 
     const uint32_t col = wmma_out_col(lane);
-    if (wave_id == 1u) {
+    if (wave_id > 0u) {
+        const uint32_t slot = wave_id - 1u;
         #pragma unroll
         for (uint32_t i = 0; i < 8u; ++i) {
             const uint32_t t = wmma_out_row(lane, i);
-            lds_g[t][col]       = g_top[i];
-            lds_g[t][col + 16u] = g_bot[i];
-            lds_u[t][col]       = u_top[i];
-            lds_u[t][col + 16u] = u_bot[i];
+            lds_red[slot][t][col]       = acc_top[i];
+            lds_red[slot][t][col + 16u] = acc_bot[i];
         }
     }
     __syncthreads();
@@ -569,10 +1113,10 @@ __global__ void k_swiglu_decode_wmma(
         for (uint32_t i = 0; i < 8u; ++i) {
             const uint32_t t = wmma_out_row(lane, i);
             if (t < T) {
-                const float vg_top = g_top[i] + lds_g[t][col];
-                const float vu_top = u_top[i] + lds_u[t][col];
-                const float vg_bot = g_bot[i] + lds_g[t][col + 16u];
-                const float vu_bot = u_bot[i] + lds_u[t][col + 16u];
+                const float vg_top = acc_top[i] + lds_red[0][t][col];
+                const float vu_top = lds_red[1][t][col] + lds_red[2][t][col];
+                const float vg_bot = acc_bot[i] + lds_red[0][t][col + 16u];
+                const float vu_bot = lds_red[1][t][col + 16u] + lds_red[2][t][col + 16u];
                 if (row_top < N) {
                     if (split_k > 1u) {
                         const size_t idx = (static_cast<size_t>(split_idx) * T + t) * N + row_top;
@@ -596,7 +1140,8 @@ __global__ void k_swiglu_decode_wmma(
     }
 }
 
-// Prefill fused homogeneous SwiGLU (BM=32, BN=64, BK=32, 4 waves = 128 threads, 7.5 KiB LDS, 32 acc VGPRs).
+// Prefill fused homogeneous SwiGLU (BM=64, BN=64, BK=32, 4 waves = 128 threads, 10 KiB LDS, 64 acc VGPRs).
+// Halves W_gate + W_up reads & Q4_K dequants vs BM=32!
 template <typename Trait>
 __launch_bounds__(128)
 __global__ void k_swiglu_prefill_wmma(
@@ -609,24 +1154,28 @@ __global__ void k_swiglu_prefill_wmma(
     uint32_t T,
     uint32_t n_row_tiles,
     uint32_t n_col_tiles) {
-    __shared__ _Float16 lds_x[32][40];
+    __shared__ _Float16 lds_x[64][40];
     __shared__ _Float16 lds_w[64][40];
 
     const uint32_t wave_id = threadIdx.x >> 5u;
     const uint32_t lane    = threadIdx.x & 31u;
-    const uint32_t wave_m  = wave_id >> 1u; // 0: tokens 0..15, 1: tokens 16..31
+    const uint32_t wave_m  = wave_id >> 1u; // 0: tokens 0..31, 1: tokens 32..63
     const uint32_t wave_n  = wave_id & 1u;  // 0: rows   0..31, 1: rows   32..63
 
-    const uint32_t t_base = blockIdx.y * 32u;
+    const uint32_t t_base = blockIdx.y * 64u;
     const uint32_t r_base = blockIdx.x * 64u;
 
     const uint32_t dec_rt       = blockIdx.x * 2u + (wave_id >> 1u);
     const bool     valid_dec_rt = (dec_rt < n_row_tiles);
 
-    Float8 acc_g0 = wmma_zero_acc();
-    Float8 acc_g1 = wmma_zero_acc();
-    Float8 acc_u0 = wmma_zero_acc();
-    Float8 acc_u1 = wmma_zero_acc();
+    Float8 acc_g00 = wmma_zero_acc();
+    Float8 acc_g01 = wmma_zero_acc();
+    Float8 acc_g10 = wmma_zero_acc();
+    Float8 acc_g11 = wmma_zero_acc();
+    Float8 acc_u00 = wmma_zero_acc();
+    Float8 acc_u01 = wmma_zero_acc();
+    Float8 acc_u10 = wmma_zero_acc();
+    Float8 acc_u11 = wmma_zero_acc();
 
     for (uint32_t ct = 0; ct < n_col_tiles; ++ct) {
         const size_t tile_off = (static_cast<size_t>(dec_rt) * n_col_tiles + ct) * Trait::kTileBytes;
@@ -641,19 +1190,22 @@ __global__ void k_swiglu_prefill_wmma(
 
         #pragma unroll 1
         for (uint32_t sb = 0; sb < 8u; ++sb) {
-            // Load X once, reuse for both gate and up!
-            coop_load_x_tile_32<32u>(x_f16, T, K, t_base, ct * kTileCols + sb * 32u, lds_x);
+            // Load 64x32 X tile once, reuse for BOTH gate and up!
+            coop_load_x_tile_32<64u>(x_f16, T, K, t_base, ct * kTileCols + sb * 32u, lds_x);
             coop_decode_w_tile_64x32<Trait>(g_ptr, hg, valid_dec_rt, sb, wave_id, lane, lds_w);
             __syncthreads();
 
             #pragma unroll
             for (uint32_t ks = 0; ks < 2u; ++ks) {
                 const uint32_t k_off = ks * 16u;
-                const WmmaFragAB a  = wmma_load_frag_lds(&lds_x[wave_m * 16u][k_off], 40u, lane);
+                const WmmaFragAB a0 = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 40u, lane);
+                const WmmaFragAB a1 = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][k_off], 40u, lane);
                 const WmmaFragAB b0 = wmma_load_frag_lds(&lds_w[wave_n * 32u][k_off], 40u, lane);
+                acc_g00 = wmma_f32_16x16x16_f16(a0, b0, acc_g00);
+                acc_g10 = wmma_f32_16x16x16_f16(a1, b0, acc_g10);
                 const WmmaFragAB b1 = wmma_load_frag_lds(&lds_w[wave_n * 32u + 16u][k_off], 40u, lane);
-                acc_g0 = wmma_f32_16x16x16_f16(a, b0, acc_g0);
-                acc_g1 = wmma_f32_16x16x16_f16(a, b1, acc_g1);
+                acc_g01 = wmma_f32_16x16x16_f16(a0, b1, acc_g01);
+                acc_g11 = wmma_f32_16x16x16_f16(a1, b1, acc_g11);
             }
             __syncthreads();
 
@@ -663,11 +1215,14 @@ __global__ void k_swiglu_prefill_wmma(
             #pragma unroll
             for (uint32_t ks = 0; ks < 2u; ++ks) {
                 const uint32_t k_off = ks * 16u;
-                const WmmaFragAB a  = wmma_load_frag_lds(&lds_x[wave_m * 16u][k_off], 40u, lane);
+                const WmmaFragAB a0 = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 40u, lane);
+                const WmmaFragAB a1 = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][k_off], 40u, lane);
                 const WmmaFragAB b0 = wmma_load_frag_lds(&lds_w[wave_n * 32u][k_off], 40u, lane);
+                acc_u00 = wmma_f32_16x16x16_f16(a0, b0, acc_u00);
+                acc_u10 = wmma_f32_16x16x16_f16(a1, b0, acc_u10);
                 const WmmaFragAB b1 = wmma_load_frag_lds(&lds_w[wave_n * 32u + 16u][k_off], 40u, lane);
-                acc_u0 = wmma_f32_16x16x16_f16(a, b0, acc_u0);
-                acc_u1 = wmma_f32_16x16x16_f16(a, b1, acc_u1);
+                acc_u01 = wmma_f32_16x16x16_f16(a0, b1, acc_u01);
+                acc_u11 = wmma_f32_16x16x16_f16(a1, b1, acc_u11);
             }
             __syncthreads();
         }
@@ -676,17 +1231,198 @@ __global__ void k_swiglu_prefill_wmma(
     const uint32_t col  = wmma_out_col(lane);
     const uint32_t row0 = r_base + wave_n * 32u + col;
     const uint32_t row1 = row0 + 16u;
-    const uint32_t t0_b = t_base + wave_m * 16u;
+    const uint32_t t0_b = t_base + wave_m * 32u;
+    const uint32_t t1_b = t0_b + 16u;
 
     #pragma unroll
     for (uint32_t i = 0; i < 8u; ++i) {
-        const uint32_t gt = t0_b + wmma_out_row(lane, i);
-        if (gt < T) {
+        const uint32_t rm  = wmma_out_row(lane, i);
+        const uint32_t gt0 = t0_b + rm;
+        const uint32_t gt1 = t1_b + rm;
+        if (gt0 < T) {
             if (row0 < N) {
-                y_f16[static_cast<size_t>(gt) * N + row0] = f32_to_u16_f16(silu_f32(acc_g0[i]) * acc_u0[i]);
+                y_f16[static_cast<size_t>(gt0) * N + row0] = f32_to_u16_f16(silu_f32(acc_g00[i]) * acc_u00[i]);
             }
             if (row1 < N) {
-                y_f16[static_cast<size_t>(gt) * N + row1] = f32_to_u16_f16(silu_f32(acc_g1[i]) * acc_u1[i]);
+                y_f16[static_cast<size_t>(gt0) * N + row1] = f32_to_u16_f16(silu_f32(acc_g01[i]) * acc_u01[i]);
+            }
+        }
+        if (gt1 < T) {
+            if (row0 < N) {
+                y_f16[static_cast<size_t>(gt1) * N + row0] = f32_to_u16_f16(silu_f32(acc_g10[i]) * acc_u10[i]);
+            }
+            if (row1 < N) {
+                y_f16[static_cast<size_t>(gt1) * N + row1] = f32_to_u16_f16(silu_f32(acc_g11[i]) * acc_u11[i]);
+            }
+        }
+    }
+}
+
+// High-throughput T > 64 wave-split fused SwiGLU (BM=64, BN=64, BK=64, 8 waves = 256 threads):
+//   - Waves 0..3 compute W_gate[64x64] (ONLY 4 Float8 = 32 acc VGPRs!), Waves 4..7 compute W_up[64x64]!
+//   - Drops VGPRs from 148 -> ~104 (2 WGs/CU = 16 waves/CU, 2x occupancy!), BN=64 halves X global reads,
+//     BK=64 halves barriers (4 iters/tile, 16 WMMAs/barrier!), and single uint4 load_chunk32 decodes 32 weights!
+template <typename Trait>
+__launch_bounds__(256)
+__global__ void k_swiglu_prefill_wmma_128(
+    const uint8_t* __restrict__ w_gate,
+    const uint8_t* __restrict__ w_up,
+    const _Float16* __restrict__ x_f16,
+    uint16_t* __restrict__ y_f16,
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    uint32_t n_row_tiles,
+    uint32_t n_col_tiles) {
+    union SwigluLds64 {
+        struct {
+            _Float16 lds_x[64][72];
+            _Float16 lds_wg[64][72];
+            _Float16 lds_wu[64][72];
+        } main;
+        float lds_up_out[64][64];
+    };
+    __shared__ SwigluLds64 smem;
+
+    const uint32_t wave_id = threadIdx.x >> 5u;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const bool     is_up   = (wave_id >= 4u);
+    const uint32_t sub_w   = wave_id & 3u;
+    const uint32_t wave_m  = sub_w >> 1u; // 0: tokens 0..31, 1: tokens 32..63
+    const uint32_t wave_n  = sub_w & 1u;  // 0: rows   0..31, 1: rows   32..63
+
+    const uint32_t t_base  = blockIdx.y * 64u;
+    const uint32_t r_base  = blockIdx.x * 64u;
+
+    const uint32_t dec_rt       = blockIdx.x * 2u + wave_m; // 2 row tiles = 64 rows
+    const bool     valid_dec_rt = (dec_rt < n_row_tiles);
+    const uint8_t* my_w_mat     = is_up ? w_up : w_gate;
+    auto&          my_lds_w     = is_up ? smem.main.lds_wu : smem.main.lds_wg;
+
+    Float8 acc00 = wmma_zero_acc();
+    Float8 acc01 = wmma_zero_acc();
+    Float8 acc10 = wmma_zero_acc();
+    Float8 acc11 = wmma_zero_acc();
+
+    for (uint32_t ct = 0; ct < n_col_tiles; ++ct) {
+        const size_t   tile_off = (static_cast<size_t>(dec_rt) * n_col_tiles + ct) * Trait::kTileBytes;
+        const uint8_t* w_ptr    = valid_dec_rt ? (my_w_mat + tile_off) : nullptr;
+        typename Trait::TileHeader hdr{};
+        if (valid_dec_rt) {
+            hdr = Trait::load_header(w_ptr, lane);
+        }
+
+        #pragma unroll 1
+        for (uint32_t sb2 = 0; sb2 < 4u; ++sb2) {
+            // 256 threads load 64x64 X tile -> 16 FP16/thread (4 threads/row, 2 x uint4)
+            const uint32_t tx = threadIdx.x >> 2u;
+            const uint32_t kx = (threadIdx.x & 3u) * 16u;
+            const uint32_t gt = t_base + tx;
+            const uint32_t gk = ct * kTileCols + sb2 * 64u + kx;
+            if (gt < T && gk + 16u <= K && ((K & 7u) == 0u)) {
+                const _Float16* src = x_f16 + static_cast<size_t>(gt) * K + gk;
+                *reinterpret_cast<uint4*>(&smem.main.lds_x[tx][kx])      = *reinterpret_cast<const uint4*>(src);
+                *reinterpret_cast<uint4*>(&smem.main.lds_x[tx][kx + 8u]) = *reinterpret_cast<const uint4*>(src + 8u);
+            } else {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&smem.main.lds_x[tx][kx])      = z;
+                *reinterpret_cast<uint4*>(&smem.main.lds_x[tx][kx + 8u]) = z;
+                if (gt < T && gk < K) {
+                    const uint32_t lim = (K - gk < 16u) ? (K - gk) : 16u;
+                    const _Float16* src = x_f16 + static_cast<size_t>(gt) * K + gk;
+                    for (uint32_t i = 0; i < lim; ++i) {
+                        smem.main.lds_x[tx][kx + i] = src[i];
+                    }
+                }
+            }
+
+            // Waves 0..3 decode W_gate[64][64], Waves 4..7 decode W_up[64][64] (single 128b load_chunk32!)
+            const uint32_t lds_row = wave_m * 32u + lane;
+            const uint32_t lds_col = wave_n * 32u;
+            if (valid_dec_rt) {
+                const typename Trait::Chunk32 c = Trait::load_chunk32(w_ptr, hdr, lane, sb2 * 2u + wave_n);
+                #pragma unroll
+                for (uint32_t h = 0; h < 2u; ++h) {
+                    _Float16 w16[16];
+                    Trait::decode_half16_f16(c, h, w16);
+                    uint4 v0{}, v1{};
+                    __builtin_memcpy(&v0, w16, 16u);
+                    __builtin_memcpy(&v1, w16 + 8u, 16u);
+                    *reinterpret_cast<uint4*>(&my_lds_w[lds_row][lds_col + h * 16u])      = v0;
+                    *reinterpret_cast<uint4*>(&my_lds_w[lds_row][lds_col + h * 16u + 8u]) = v1;
+                }
+            } else {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&my_lds_w[lds_row][lds_col + 0u])  = z;
+                *reinterpret_cast<uint4*>(&my_lds_w[lds_row][lds_col + 8u])  = z;
+                *reinterpret_cast<uint4*>(&my_lds_w[lds_row][lds_col + 16u]) = z;
+                *reinterpret_cast<uint4*>(&my_lds_w[lds_row][lds_col + 24u]) = z;
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (uint32_t ks = 0; ks < 4u; ++ks) {
+                const uint32_t k_off = ks * 16u;
+                const WmmaFragAB a0 = wmma_load_frag_lds(&smem.main.lds_x[wave_m * 32u][k_off], 72u, lane);
+                const WmmaFragAB a1 = wmma_load_frag_lds(&smem.main.lds_x[wave_m * 32u + 16u][k_off], 72u, lane);
+                const WmmaFragAB b0 = wmma_load_frag_lds(&my_lds_w[wave_n * 32u][k_off], 72u, lane);
+                acc00 = wmma_f32_16x16x16_f16(a0, b0, acc00);
+                acc10 = wmma_f32_16x16x16_f16(a1, b0, acc10);
+                const WmmaFragAB b1 = wmma_load_frag_lds(&my_lds_w[wave_n * 32u + 16u][k_off], 72u, lane);
+                acc01 = wmma_f32_16x16x16_f16(a0, b1, acc01);
+                acc11 = wmma_f32_16x16x16_f16(a1, b1, acc11);
+            }
+            __syncthreads();
+        }
+    }
+
+    const uint32_t col   = wmma_out_col(lane);
+    const uint32_t lm0_b = wave_m * 32u;
+    const uint32_t lm1_b = lm0_b + 16u;
+    const uint32_t lc0   = wave_n * 32u + col;
+    const uint32_t lc1   = lc0 + 16u;
+
+    if (is_up) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t rm = wmma_out_row(lane, i);
+            smem.lds_up_out[lm0_b + rm][lc0] = acc00[i];
+            smem.lds_up_out[lm0_b + rm][lc1] = acc01[i];
+            smem.lds_up_out[lm1_b + rm][lc0] = acc10[i];
+            smem.lds_up_out[lm1_b + rm][lc1] = acc11[i];
+        }
+    }
+    __syncthreads();
+
+    if (!is_up) {
+        const uint32_t row0 = r_base + lc0;
+        const uint32_t row1 = r_base + lc1;
+        const uint32_t t0_b = t_base + lm0_b;
+        const uint32_t t1_b = t_base + lm1_b;
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t rm  = wmma_out_row(lane, i);
+            const uint32_t gt0 = t0_b + rm;
+            const uint32_t gt1 = t1_b + rm;
+            if (gt0 < T) {
+                if (row0 < N) {
+                    y_f16[static_cast<size_t>(gt0) * N + row0] =
+                        f32_to_u16_f16(silu_f32(acc00[i]) * smem.lds_up_out[lm0_b + rm][lc0]);
+                }
+                if (row1 < N) {
+                    y_f16[static_cast<size_t>(gt0) * N + row1] =
+                        f32_to_u16_f16(silu_f32(acc01[i]) * smem.lds_up_out[lm0_b + rm][lc1]);
+                }
+            }
+            if (gt1 < T) {
+                if (row0 < N) {
+                    y_f16[static_cast<size_t>(gt1) * N + row0] =
+                        f32_to_u16_f16(silu_f32(acc10[i]) * smem.lds_up_out[lm1_b + rm][lc0]);
+                }
+                if (row1 < N) {
+                    y_f16[static_cast<size_t>(gt1) * N + row1] =
+                        f32_to_u16_f16(silu_f32(acc11[i]) * smem.lds_up_out[lm1_b + rm][lc1]);
+                }
             }
         }
     }
@@ -731,16 +1467,16 @@ __global__ void k_qkvg_decode_t1(
         lds_red);
 }
 
-template <typename Trait>
-__launch_bounds__(64)
+template <typename Trait, bool kAlignedK = false>
+__launch_bounds__(128)
 __global__ void k_qkvg_decode_wmma(
     detail::QkvgLaunchPack pack,
     const _Float16* __restrict__ x_f16) {
-    __shared__ float lds_red[16][32];
+    __shared__ float lds_red[3][16][32];
     const uint32_t mat_id     = select_qkvg_mat(pack, blockIdx.x);
     const auto&    mat        = pack.mats[mat_id];
     const uint32_t local_tile = blockIdx.x - mat.tile_offset;
-    run_gemm_decode_wmma_body<Trait, uint16_t>(
+    run_gemm_decode_wmma_body<Trait, uint16_t, kAlignedK>(
         static_cast<const uint8_t*>(mat.data),
         x_f16,
         static_cast<uint16_t*>(mat.y_out),
@@ -767,6 +1503,59 @@ __global__ void k_qkvg_prefill_wmma(
     const auto&    mat        = pack.mats[mat_id];
     const uint32_t local_tile = blockIdx.x - mat.tile_offset;
     run_gemm_prefill_wmma_body<Trait, uint16_t>(
+        static_cast<const uint8_t*>(mat.data),
+        x_f16,
+        static_cast<uint16_t*>(mat.y_out),
+        mat.rows,
+        pack.K,
+        pack.T,
+        mat.row_tiles,
+        pack.n_col_tiles,
+        local_tile,
+        blockIdx.y,
+        false,
+        lds_x,
+        lds_w);
+}
+
+template <typename Trait>
+__launch_bounds__(256)
+__global__ void k_qkvg_prefill_wmma_128(
+    detail::QkvgLaunchPack pack,
+    const _Float16* __restrict__ x_f16) {
+    __shared__ _Float16 lds_x[128][72];
+    __shared__ _Float16 lds_w[64][72];
+    const uint32_t mat_id     = select_qkvg_mat(pack, blockIdx.x);
+    const auto&    mat        = pack.mats[mat_id];
+    const uint32_t local_tile = blockIdx.x - mat.tile_offset;
+    run_gemm_prefill_wmma_128_body<Trait, uint16_t>(
+        static_cast<const uint8_t*>(mat.data),
+        x_f16,
+        static_cast<uint16_t*>(mat.y_out),
+        mat.rows,
+        pack.K,
+        pack.T,
+        mat.row_tiles,
+        pack.n_col_tiles,
+        local_tile,
+        blockIdx.y,
+        false,
+        lds_x,
+        lds_w);
+}
+
+template <typename Trait>
+__launch_bounds__(256)
+__global__ void k_qkvg_prefill_wmma_128x128(
+    detail::QkvgLaunchPack pack,
+    const _Float16* __restrict__ x_f16) {
+    __shared__ _Float16 lds_x[128][40];
+    __shared__ _Float16 lds_w[128][40];
+    const uint32_t tile64      = blockIdx.x << 1u;
+    const uint32_t mat_id      = select_qkvg_mat(pack, tile64);
+    const auto&    mat         = pack.mats[mat_id];
+    const uint32_t local_tile  = (tile64 - mat.tile_offset) >> 1u;
+    run_gemm_prefill_wmma_128x128_body<Trait, uint16_t>(
         static_cast<const uint8_t*>(mat.data),
         x_f16,
         static_cast<uint16_t*>(mat.y_out),
@@ -862,15 +1651,53 @@ core::Status launch_trait_gemm(
         return detail_launch::check_hip_launch("k_gemm_decode_t1");
     }
     if (T <= 16u) {
+        if ((W.cols & 255u) == 0u) {
+            hipLaunchKernelGGL(
+                (k_gemm_decode_wmma<Trait, OutT, true>),
+                dim3(n_row_tiles, split_k),
+                dim3(128u),
+                0,
+                stream.native_handle(),
+                w_ptr, x_ptr, y_out, scratch_partials,
+                W.rows, W.cols, T, n_col_tiles, split_k, accumulate);
+        } else {
+            hipLaunchKernelGGL(
+                (k_gemm_decode_wmma<Trait, OutT, false>),
+                dim3(n_row_tiles, split_k),
+                dim3(128u),
+                0,
+                stream.native_handle(),
+                w_ptr, x_ptr, y_out, scratch_partials,
+                W.rows, W.cols, T, n_col_tiles, split_k, accumulate);
+        }
+        return detail_launch::check_hip_launch("k_gemm_decode_wmma");
+    }
+    if (T > 64u) {
+        const uint32_t grid_y = (T + 127u) / 128u;
+        // Use BM=128, BN=128 when total WGs saturate all CUs (T > 256 or wide N > 8192 with T > 128);
+        // for T=65..128 (single pass!) and narrow T=129..256, BM=128, BN=64 doubles WG count & avoids tail cliffs!
+        if (W.rows >= 128u && (T > 256u || (T > 128u && W.rows > 8192u))) {
+            const uint32_t grid_x128 = (W.rows + 127u) / 128u;
+            hipLaunchKernelGGL(
+                (k_gemm_prefill_wmma_128x128<Trait, OutT>),
+                dim3(grid_x128, grid_y),
+                dim3(256u),
+                0,
+                stream.native_handle(),
+                w_ptr, x_ptr, y_out,
+                W.rows, W.cols, T, n_row_tiles, n_col_tiles, accumulate);
+            return detail_launch::check_hip_launch("k_gemm_prefill_wmma_128x128");
+        }
+        const uint32_t grid_x = (W.rows + 63u) / 64u;
         hipLaunchKernelGGL(
-            (k_gemm_decode_wmma<Trait, OutT>),
-            dim3(n_row_tiles, split_k),
-            dim3(64u),
+            (k_gemm_prefill_wmma_128<Trait, OutT>),
+            dim3(grid_x, grid_y),
+            dim3(256u),
             0,
             stream.native_handle(),
-            w_ptr, x_ptr, y_out, scratch_partials,
-            W.rows, W.cols, T, n_col_tiles, split_k, accumulate);
-        return detail_launch::check_hip_launch("k_gemm_decode_wmma");
+            w_ptr, x_ptr, y_out,
+            W.rows, W.cols, T, n_row_tiles, n_col_tiles, accumulate);
+        return detail_launch::check_hip_launch("k_gemm_prefill_wmma_128");
     }
     const uint32_t grid_x = (W.rows + 63u) / 64u;
     const uint32_t grid_y = (T + 63u) / 64u;
@@ -954,18 +1781,78 @@ core::Status launch_trait_swiglu_f16(
         return detail_launch::check_hip_launch("k_swiglu_decode_t1");
     }
     if (T <= 16u) {
-        hipLaunchKernelGGL(
-            (k_swiglu_decode_wmma<Trait>),
-            dim3(n_row_tiles, split_k),
-            dim3(64u),
-            0,
-            stream.native_handle(),
-            wg_ptr, wu_ptr, x_ptr, y_ptr, p_gate, p_up,
-            W_gate.rows, W_gate.cols, T, n_col_tiles, split_k);
+        if ((W_gate.cols & 255u) == 0u) {
+            hipLaunchKernelGGL(
+                (k_swiglu_decode_wmma<Trait, true>),
+                dim3(n_row_tiles, split_k),
+                dim3(128u),
+                0,
+                stream.native_handle(),
+                wg_ptr, wu_ptr, x_ptr, y_ptr, p_gate, p_up,
+                W_gate.rows, W_gate.cols, T, n_col_tiles, split_k);
+        } else {
+            hipLaunchKernelGGL(
+                (k_swiglu_decode_wmma<Trait, false>),
+                dim3(n_row_tiles, split_k),
+                dim3(128u),
+                0,
+                stream.native_handle(),
+                wg_ptr, wu_ptr, x_ptr, y_ptr, p_gate, p_up,
+                W_gate.rows, W_gate.cols, T, n_col_tiles, split_k);
+        }
         return detail_launch::check_hip_launch("k_swiglu_decode_wmma");
     }
+    if (T > 64u) {
+        const uint32_t grid_y = (T + 127u) / 128u;
+        if (W_gate.rows >= 128u && (T > 128u || W_gate.rows > 12288u)) {
+            // High-occupancy 2-pass BM=128, BN=128, BK=32 (20 KiB LDS, 2x less X traffic, 25% less LDS/WMMA!):
+            // For Muse 30B FFN (N=19968 -> 156 WGs even at grid_y=1!), 128x128 saturates 84 CUs in 1 pass!
+            const uint32_t grid_x128 = (W_gate.rows + 127u) / 128u;
+            hipLaunchKernelGGL(
+                (k_gemm_prefill_wmma_128x128<Trait, uint16_t, false>),
+                dim3(grid_x128, grid_y),
+                dim3(256u),
+                0,
+                stream.native_handle(),
+                wg_ptr, x_ptr, y_ptr,
+                W_gate.rows, W_gate.cols, T, n_row_tiles, n_col_tiles, false);
+            if (auto st = detail_launch::check_hip_launch("k_swiglu_prefill_gate_128x128"); !st.ok()) {
+                return st;
+            }
+            hipLaunchKernelGGL(
+                (k_gemm_prefill_wmma_128x128<Trait, uint16_t, true>),
+                dim3(grid_x128, grid_y),
+                dim3(256u),
+                0,
+                stream.native_handle(),
+                wu_ptr, x_ptr, y_ptr,
+                W_gate.rows, W_gate.cols, T, n_row_tiles, n_col_tiles, false);
+            return detail_launch::check_hip_launch("k_swiglu_prefill_up_silu_128x128");
+        }
+        const uint32_t grid_x = (W_gate.rows + 63u) / 64u;
+        hipLaunchKernelGGL(
+            (k_gemm_prefill_wmma_128<Trait, uint16_t, false>),
+            dim3(grid_x, grid_y),
+            dim3(256u),
+            0,
+            stream.native_handle(),
+            wg_ptr, x_ptr, y_ptr,
+            W_gate.rows, W_gate.cols, T, n_row_tiles, n_col_tiles, false);
+        if (auto st = detail_launch::check_hip_launch("k_swiglu_prefill_gate_128"); !st.ok()) {
+            return st;
+        }
+        hipLaunchKernelGGL(
+            (k_gemm_prefill_wmma_128<Trait, uint16_t, true>),
+            dim3(grid_x, grid_y),
+            dim3(256u),
+            0,
+            stream.native_handle(),
+            wu_ptr, x_ptr, y_ptr,
+            W_gate.rows, W_gate.cols, T, n_row_tiles, n_col_tiles, false);
+        return detail_launch::check_hip_launch("k_swiglu_prefill_up_silu_128");
+    }
     const uint32_t grid_x = (W_gate.rows + 63u) / 64u;
-    const uint32_t grid_y = (T + 31u) / 32u;
+    const uint32_t grid_y = (T + 63u) / 64u;
     hipLaunchKernelGGL(
         (k_swiglu_prefill_wmma<Trait>),
         dim3(grid_x, grid_y),
@@ -998,14 +1885,55 @@ core::Status launch_trait_qkvg_f16(
         return detail_launch::check_hip_launch("k_qkvg_decode_t1");
     }
     if (pack.T <= 16u) {
+        if ((pack.K & 255u) == 0u) {
+            hipLaunchKernelGGL(
+                (k_qkvg_decode_wmma<Trait, true>),
+                dim3(pack.total_row_tiles, pack.split_k),
+                dim3(128u),
+                0,
+                stream.native_handle(),
+                pack, x_ptr);
+        } else {
+            hipLaunchKernelGGL(
+                (k_qkvg_decode_wmma<Trait, false>),
+                dim3(pack.total_row_tiles, pack.split_k),
+                dim3(128u),
+                0,
+                stream.native_handle(),
+                pack, x_ptr);
+        }
+        return detail_launch::check_hip_launch("k_qkvg_decode_wmma");
+    }
+    if (pack.T > 64u) {
+        const uint32_t grid_y = (pack.T + 127u) / 128u;
+        if (pack.T > 256u && pack.total_pref_tiles >= 2u && ((pack.total_pref_tiles & 1u) == 0u)) {
+            bool all_even_128 = true;
+            for (uint32_t m = 0u; m < pack.n_mats; ++m) {
+                const uint32_t pt = (pack.mats[m].rows + 63u) / 64u;
+                if (((pack.mats[m].tile_offset & 1u) != 0u) || ((pt & 1u) != 0u)) {
+                    all_even_128 = false;
+                    break;
+                }
+            }
+            if (all_even_128) {
+                hipLaunchKernelGGL(
+                    (k_qkvg_prefill_wmma_128x128<Trait>),
+                    dim3(pack.total_pref_tiles >> 1u, grid_y),
+                    dim3(256u),
+                    0,
+                    stream.native_handle(),
+                    pack, x_ptr);
+                return detail_launch::check_hip_launch("k_qkvg_prefill_wmma_128x128");
+            }
+        }
         hipLaunchKernelGGL(
-            (k_qkvg_decode_wmma<Trait>),
-            dim3(pack.total_row_tiles, pack.split_k),
-            dim3(64u),
+            (k_qkvg_prefill_wmma_128<Trait>),
+            dim3(pack.total_pref_tiles, grid_y),
+            dim3(256u),
             0,
             stream.native_handle(),
             pack, x_ptr);
-        return detail_launch::check_hip_launch("k_qkvg_decode_wmma");
+        return detail_launch::check_hip_launch("k_qkvg_prefill_wmma_128");
     }
     const uint32_t grid_y = (pack.T + 63u) / 64u;
     hipLaunchKernelGGL(

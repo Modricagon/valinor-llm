@@ -676,7 +676,7 @@ HipDeviceBuffer& HipDeviceBuffer::operator=(HipDeviceBuffer&& other) noexcept {
     return *this;
 }
 
-core::Result<HipDeviceBuffer> HipDeviceBuffer::allocate(size_t size_bytes, int device_id) {
+core::Result<HipDeviceBuffer> HipDeviceBuffer::allocate(size_t size_bytes, int device_id, bool uncached) {
     if (HotLoopGuard::is_active()) {
         HotLoopGuard::record_violation("HipDeviceBuffer::allocate");
         return core::Status::Error(
@@ -700,15 +700,26 @@ core::Result<HipDeviceBuffer> HipDeviceBuffer::allocate(size_t size_bytes, int d
     }
 
     HipDeviceBuffer buf;
-    hipError_t err = hipMalloc(&buf.ptr_, size_bytes);
+    hipError_t err = hipSuccess;
+#if defined(hipDeviceMallocUncached)
+    if (uncached) {
+        err = hipExtMallocWithFlags(&buf.ptr_, size_bytes, hipDeviceMallocUncached);
+    } else {
+        err = hipMalloc(&buf.ptr_, size_bytes);
+    }
+#else
+    (void)uncached;
+    err = hipMalloc(&buf.ptr_, size_bytes);
+#endif
     if (err != hipSuccess) {
-        return hip_error_to_status(err, "hipMalloc");
+        return hip_error_to_status(err, uncached ? "hipExtMallocWithFlags" : "hipMalloc");
     }
     buf.size_bytes_ = size_bytes;
     buf.device_id_  = dev.value();
     return buf;
 #else
     (void)device_id;
+    (void)uncached;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP runtime disabled");
 #endif
 }

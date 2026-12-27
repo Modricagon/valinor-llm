@@ -21,7 +21,13 @@ core::Status NormBlock::forward_m_turn(
     const runtime::StepParams* step_params_dev,
     void* tap_out_f16,
     float* tap_out_f32,
-    bool capture_taps_fallback) const {
+    bool capture_taps_fallback,
+    bool normalize_residual_in_place,
+    const float* delta_peer_f32,
+    bool peer_first_order,
+    const uint64_t* wait_signal_dev,
+    uint32_t wait_phase_id,
+    const void* delta_peer_f16) const {
     if (auto st = validate(); !st.ok()) {
         return st;
     }
@@ -30,18 +36,24 @@ core::Status NormBlock::forward_m_turn(
     }
 
     kernels::MTurnParams p{};
-    p.residual_f32    = residual_f32;
-    p.delta_f32       = delta_f32;
-    p.post_norm_w_f32 = cfg_.post_norm_w_f32;
-    p.tap_out_f16     = tap_out_f16;
-    p.tap_out_f32     = tap_out_f32;
-    p.pre_norm_w_f32  = cfg_.pre_norm_w_f32;
-    p.norm_out_f16    = norm_out_f16;
-    p.step_params_dev = step_params_dev;
-    p.T               = T;
-    p.H               = cfg_.hidden_size;
-    p.rms_eps         = cfg_.rms_eps;
-    p.capture_taps    = capture_taps_fallback;
+    p.residual_f32                = residual_f32;
+    p.delta_f32                   = delta_f32;
+    p.delta_peer_f32              = delta_peer_f32;
+    p.delta_peer_f16              = delta_peer_f16;
+    p.post_norm_w_f32             = cfg_.post_norm_w_f32;
+    p.tap_out_f16                 = tap_out_f16;
+    p.tap_out_f32                 = tap_out_f32;
+    p.pre_norm_w_f32              = cfg_.pre_norm_w_f32;
+    p.norm_out_f16                = norm_out_f16;
+    p.step_params_dev             = step_params_dev;
+    p.T                           = T;
+    p.H                           = cfg_.hidden_size;
+    p.rms_eps                     = cfg_.rms_eps;
+    p.capture_taps                = capture_taps_fallback;
+    p.normalize_residual_in_place = normalize_residual_in_place;
+    p.peer_first_order            = peer_first_order;
+    p.wait_signal_dev             = wait_signal_dev;
+    p.wait_phase_id               = wait_phase_id;
     return kernels::launch_m_turn(stream, p);
 }
 

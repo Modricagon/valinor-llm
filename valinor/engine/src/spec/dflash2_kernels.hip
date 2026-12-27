@@ -46,7 +46,8 @@ __global__ void k_dflash2_concat_taps(
     uint16_t* __restrict__ out_concat_f16,
     uint32_t n_taps,
     uint32_t n_tokens,
-    uint32_t H) {
+    uint32_t H,
+    uint32_t token_offset) {
     const uint64_t total = static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(n_taps) * static_cast<uint64_t>(H);
     const uint64_t idx   = static_cast<uint64_t>(blockIdx.x) * kDFlashThreads + static_cast<uint64_t>(threadIdx.x);
     if (idx >= total) {
@@ -57,7 +58,7 @@ __global__ void k_dflash2_concat_taps(
     const uint32_t tap = static_cast<uint32_t>(rem % n_taps);
     const uint32_t t   = static_cast<uint32_t>(rem / n_taps);
 
-    const uint32_t src_t = (src_slots != nullptr) ? static_cast<uint32_t>(src_slots[t]) : t;
+    const uint32_t src_t = (src_slots != nullptr) ? static_cast<uint32_t>(src_slots[t]) : (token_offset + t);
     const uint16_t* src  = tap_ptrs[tap];
     out_concat_f16[idx]  = src[static_cast<size_t>(src_t) * H + h];
 }
@@ -90,6 +91,7 @@ __global__ void k_dflash2_assemble_block_tokens(
 __launch_bounds__(kDFlashThreads)
 __global__ void k_dflash2_dyn_conv(
     const float* __restrict__ stream0_f32,
+    const uint16_t* __restrict__ stream0_f16,
     const float* __restrict__ stream1_f32,
     const float* __restrict__ conv_base_f32,
     const float* __restrict__ conv_delta_f32,
@@ -115,8 +117,10 @@ __global__ void k_dflash2_dyn_conv(
     if (stream_mode == 0u || stream_mode == 2u) {
         const float w0 = conv_base_f32[static_cast<size_t>(0u) * H + c] + delta_row[0u * n_groups + g];
         const float w1 = conv_base_f32[static_cast<size_t>(1u) * H + c] + delta_row[1u * n_groups + g];
-        const float x0 = stream0_f32[cur_off];
-        const float x1 = (t > 0u) ? stream0_f32[prev_off] : 0.0f;
+        const float x0 = (stream0_f16 != nullptr) ? kv_u16_f16_to_f32(stream0_f16[cur_off]) : stream0_f32[cur_off];
+        const float x1 = (t > 0u)
+                             ? ((stream0_f16 != nullptr) ? kv_u16_f16_to_f32(stream0_f16[prev_off]) : stream0_f32[prev_off])
+                             : 0.0f;
         y += fmaf(w0, x0, w1 * x1);
     }
 
@@ -224,6 +228,103 @@ __global__ void k_dflash2_selector_score(
     }
 }
 
+// Fast LDS-cached bilinear scorer for K <= 16, R <= 256:
+//   - 1 WG (256 threads = 8 waves) per draft slot d: reads each pred/succ codebook row
+//     from host-mapped PCIe memory ONCE instead of 16x (16x fewer PCIe reads!),
+//     and computes bit-identical fmaf(pv * p_r, sv, acc) + wave32_sum across all K x K pairs.
+__launch_bounds__(256)
+__global__ void k_dflash2_selector_score_lds(
+    const kernels::VTopKRow* __restrict__ unary_vtopk,
+    const float* __restrict__ selector_proj_f32,
+    const uint16_t* __restrict__ pred_codebook,
+    const uint16_t* __restrict__ succ_codebook,
+    float* __restrict__ scores_out_f32,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    int32_t anchor_fallback,
+    uint32_t K,
+    uint32_t R,
+    uint32_t vocab_size,
+    uint32_t codebook_is_bf16) {
+    __shared__ float    s_p[256];
+    __shared__ float    s_pred[16][256];
+    __shared__ uint16_t s_succ[16][256];
+    __shared__ uint8_t  s_pred_ok[16];
+    __shared__ uint8_t  s_succ_ok[16];
+    __shared__ float    s_succ_logit[16];
+
+    const uint32_t d       = blockIdx.x;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t wave_id = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+
+    const float p_val = (tid < R) ? selector_proj_f32[static_cast<size_t>(d) * R + tid] : 0.0f;
+    s_p[tid] = p_val;
+
+    const kernels::VTopKRow& succ_row_vk = unary_vtopk[d];
+    for (uint32_t b = 0u; b < K; ++b) {
+        const int32_t tok_b = (b < succ_row_vk.k) ? succ_row_vk.ids[b] : -1;
+        const bool    ok    = (b < succ_row_vk.k) && (tok_b >= 0) && (static_cast<uint32_t>(tok_b) < vocab_size);
+        if (tid == 0u) {
+            s_succ_ok[b]    = ok ? 1u : 0u;
+            s_succ_logit[b] = ok ? succ_row_vk.logits[b] : -INFINITY;
+        }
+        if (ok && tid < R) {
+            s_succ[b][tid] = succ_codebook[static_cast<size_t>(tok_b) * R + tid];
+        }
+    }
+
+    const uint32_t n_pred = (d == 0u) ? 1u : K;
+    for (uint32_t a = 0u; a < K; ++a) {
+        int32_t tok_a = -1;
+        bool    ok    = false;
+        if (a < n_pred) {
+            if (d == 0u) {
+                tok_a = (step_params_dev != nullptr)
+                            ? static_cast<int32_t>(step_params_dev->seq_id)
+                            : anchor_fallback;
+                ok = (tok_a >= 0) && (static_cast<uint32_t>(tok_a) < vocab_size);
+            } else {
+                const kernels::VTopKRow& pred_row_vk = unary_vtopk[d - 1u];
+                if (a < pred_row_vk.k) {
+                    tok_a = pred_row_vk.ids[a];
+                    ok    = (tok_a >= 0) && (static_cast<uint32_t>(tok_a) < vocab_size);
+                }
+            }
+        }
+        if (tid == 0u) {
+            s_pred_ok[a] = ok ? 1u : 0u;
+        }
+        if (ok && tid < R) {
+            const float pv = decode_codebook_elem_dev(
+                pred_codebook[static_cast<size_t>(tok_a) * R + tid], codebook_is_bf16);
+            s_pred[a][tid] = pv * s_p[tid];
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t a = wave_id; a < K; a += 8u) {
+        const bool a_ok = (s_pred_ok[a] != 0u);
+        for (uint32_t b = 0u; b < K; ++b) {
+            const size_t out_idx = (static_cast<size_t>(d) * K + a) * K + b;
+            if (!a_ok || s_succ_ok[b] == 0u) {
+                if (lane == 0u) {
+                    scores_out_f32[out_idx] = -INFINITY;
+                }
+                continue;
+            }
+            float acc = 0.0f;
+            for (uint32_t r = lane; r < R; r += 32u) {
+                const float sv = decode_codebook_elem_dev(s_succ[b][r], codebook_is_bf16);
+                acc = fmaf(s_pred[a][r], sv, acc);
+            }
+            const float dot = wave32_sum(acc);
+            if (lane == 0u) {
+                scores_out_f32[out_idx] = s_succ_logit[b] + dot;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. k_dflash2_publish_ready — Lock-free coherent mailbox signal (zero hipStreamSynchronize)
 // ---------------------------------------------------------------------------
@@ -258,7 +359,8 @@ core::Status hip_launch_dflash2_concat_taps(
     uint16_t* out_concat_f16,
     uint32_t n_taps,
     uint32_t n_tokens,
-    uint32_t H) {
+    uint32_t H,
+    uint32_t token_offset) {
     auto guard = runtime::HipDeviceGuard::make(stream.device_id());
     if (!guard.ok()) {
         return guard.status();
@@ -276,7 +378,8 @@ core::Status hip_launch_dflash2_concat_taps(
         out_concat_f16,
         n_taps,
         n_tokens,
-        H);
+        H,
+        token_offset);
     return check_dflash_hip("k_dflash2_concat_taps");
 }
 
@@ -321,6 +424,7 @@ core::Status hip_launch_dflash2_dyn_conv(
         0,
         stream.native_handle(),
         params.stream0_f32,
+        static_cast<const uint16_t*>(params.stream0_f16),
         params.stream1_f32,
         params.conv_base_f32,
         params.conv_delta_f32,
@@ -339,6 +443,26 @@ core::Status hip_launch_dflash2_selector_score(
     auto guard = runtime::HipDeviceGuard::make(stream.device_id());
     if (!guard.ok()) {
         return guard.status();
+    }
+    if (params.top_k <= 16u && params.rank <= 256u) {
+        hipLaunchKernelGGL(
+            k_dflash2_selector_score_lds,
+            dim3(params.n_slots, 1u, 1u),
+            dim3(256u, 1u, 1u),
+            0,
+            stream.native_handle(),
+            params.unary_vtopk_dev,
+            params.selector_proj_f32,
+            params.pred_codebook_dev,
+            params.succ_codebook_dev,
+            params.scores_out_f32,
+            params.step_params_dev,
+            params.anchor_token,
+            params.top_k,
+            params.rank,
+            params.vocab_size,
+            params.codebook_is_bf16 ? 1u : 0u);
+        return check_dflash_hip("k_dflash2_selector_score_lds");
     }
     hipLaunchKernelGGL(
         k_dflash2_selector_score,

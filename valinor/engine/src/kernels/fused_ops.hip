@@ -39,35 +39,270 @@ __device__ __forceinline__ float block256_sum_deterministic(float val, float* s_
     return total;
 }
 
+__device__ __forceinline__ float read_delta_elem(
+    const float* __restrict__ delta_f32,
+    const float* __restrict__ delta_peer_f32,
+    const uint16_t* __restrict__ delta_peer_f16,
+    size_t idx,
+    bool peer_first) {
+    const float a = delta_f32[idx];
+    if (delta_peer_f16 != nullptr) {
+        const float b = kv_u16_f16_to_f32(delta_peer_f16[idx]);
+        return peer_first ? (b + a) : (a + b);
+    }
+    if (delta_peer_f32 == nullptr) {
+        return a;
+    }
+    const float b = delta_peer_f32[idx];
+    return peer_first ? (b + a) : (a + b);
+}
+
+__device__ __forceinline__ float4 read_delta_f4(
+    const float4* __restrict__ delta_f4,
+    const float4* __restrict__ delta_peer_f4,
+    const uint2* __restrict__ delta_peer_u2,
+    size_t idx4,
+    bool peer_first) {
+    const float4 a = delta_f4[idx4];
+    if (delta_peer_u2 != nullptr) {
+        const uint2 p  = delta_peer_u2[idx4];
+        const float bx = kv_u16_f16_to_f32(static_cast<uint16_t>(p.x & 0xFFFFu));
+        const float by = kv_u16_f16_to_f32(static_cast<uint16_t>(p.x >> 16u));
+        const float bz = kv_u16_f16_to_f32(static_cast<uint16_t>(p.y & 0xFFFFu));
+        const float bw = kv_u16_f16_to_f32(static_cast<uint16_t>(p.y >> 16u));
+        if (peer_first) {
+            return make_float4(bx + a.x, by + a.y, bz + a.z, bw + a.w);
+        }
+        return make_float4(a.x + bx, a.y + by, a.z + bz, a.w + bw);
+    }
+    if (delta_peer_f4 == nullptr) {
+        return a;
+    }
+    const float4 b = delta_peer_f4[idx4];
+    if (peer_first) {
+        return make_float4(b.x + a.x, b.y + a.y, b.z + a.z, b.w + a.w);
+    }
+    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
+__device__ __forceinline__ uint2 pack_f32x4_to_u16x4(float a, float b, float c, float d) {
+    const uint32_t lo = static_cast<uint32_t>(kv_f32_to_u16_f16(a)) |
+                        (static_cast<uint32_t>(kv_f32_to_u16_f16(b)) << 16u);
+    const uint32_t hi = static_cast<uint32_t>(kv_f32_to_u16_f16(c)) |
+                        (static_cast<uint32_t>(kv_f32_to_u16_f16(d)) << 16u);
+    return make_uint2(lo, hi);
+}
+
+// Fast vectorized LDS-cached k_m_turn for H <= 8192 && (H % 4 == 0):
+//   - 128-bit float4 global loads/stores, 64-bit uint2 FP16 stores
+//   - Single read of delta_f32 & optional BAR1 P2P delta_peer_f32
+//   - Single read + single write of residual_f32 (zero second global pass!)
+//   - Deterministic rank sum order (peer_first ? peer + local : local + peer)
+//   - Zero VGPR spills (~28 VGPRs, 32 KiB LDS)
 __launch_bounds__(kMTurnThreads)
-__global__ void k_m_turn(
+__global__ void k_m_turn_lds8k(
     float* __restrict__ residual_f32,
     const float* __restrict__ delta_f32,
+    const float* __restrict__ delta_peer_f32,
+    const uint16_t* __restrict__ delta_peer_f16,
     const float* __restrict__ post_norm_w_f32,
     uint16_t* __restrict__ tap_out_f16,
     float* __restrict__ tap_out_f32,
     const float* __restrict__ pre_norm_w_f32,
     uint16_t* __restrict__ norm_out_f16,
     const runtime::StepParams* __restrict__ step_params_dev,
+    const uint64_t* __restrict__ wait_signal_dev,
+    uint32_t wait_phase_id,
     uint32_t H,
     float rms_eps,
-    uint32_t capture_taps_flag) {
+    uint32_t mturn_flags) {
+    __shared__ float s_buf[8192];
     __shared__ float s_wave[kMTurnWaves];
 
     const uint32_t t       = blockIdx.x;
     const uint32_t tid     = threadIdx.x;
+    if (wait_signal_dev != nullptr && step_params_dev != nullptr) {
+        if (tid == 0u) {
+            const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(wait_phase_id);
+            while (__hip_atomic_load(
+                       const_cast<uint64_t*>(wait_signal_dev),
+                       __ATOMIC_ACQUIRE,
+                       __HIP_MEMORY_SCOPE_SYSTEM) < target) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_s_sleep(1);
+#endif
+            }
+        }
+        __syncthreads();
+    }
+    const uint32_t H4      = H >> 2u;
+    const size_t   row_off4 = static_cast<size_t>(t) * static_cast<size_t>(H4);
+    const float    inv_h   = 1.0f / static_cast<float>(H);
+
+    const bool do_tap = (step_params_dev != nullptr)
+                            ? (step_params_dev->capture_taps != 0u)
+                            : ((mturn_flags & 1u) != 0u);
+    const bool norm_res_in_place = (delta_f32 == nullptr) && ((mturn_flags & 2u) != 0u);
+    const bool peer_first        = ((mturn_flags & 4u) != 0u);
+
+    auto*       res4      = reinterpret_cast<float4*>(residual_f32) + row_off4;
+    const auto* del4      = (delta_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_f32) + row_off4) : nullptr;
+    const auto* peer4     = (delta_peer_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_peer_f32) + row_off4) : nullptr;
+    const auto* peer_u2   = (delta_peer_f16 != nullptr) ? (reinterpret_cast<const uint2*>(delta_peer_f16) + row_off4) : nullptr;
+    const auto* post_w4   = reinterpret_cast<const float4*>(post_norm_w_f32);
+    const auto* pre_w4    = reinterpret_cast<const float4*>(pre_norm_w_f32);
+    auto*       tap16_u2  = (tap_out_f16 != nullptr) ? (reinterpret_cast<uint2*>(tap_out_f16) + row_off4) : nullptr;
+    auto*       tap32_f4  = (tap_out_f32 != nullptr) ? (reinterpret_cast<float4*>(tap_out_f32) + row_off4) : nullptr;
+    auto*       norm16_u2 = (norm_out_f16 != nullptr) ? (reinterpret_cast<uint2*>(norm_out_f16) + row_off4) : nullptr;
+    auto*       s_buf4    = reinterpret_cast<float4*>(s_buf);
+
+    float inv_rms_post = 1.0f;
+    if (del4 != nullptr && post_w4 != nullptr) {
+        float ss = 0.0f;
+        for (uint32_t h4 = tid; h4 < H4; h4 += kMTurnThreads) {
+            const float4 d = read_delta_f4(del4, peer4, peer_u2, h4, peer_first);
+            s_buf4[h4] = d;
+            ss = fmaf(d.x, d.x, ss);
+            ss = fmaf(d.y, d.y, ss);
+            ss = fmaf(d.z, d.z, ss);
+            ss = fmaf(d.w, d.w, ss);
+        }
+        const float sum_ss = block256_sum_deterministic(ss, s_wave);
+        inv_rms_post = rsqrtf(sum_ss * inv_h + rms_eps);
+    }
+
+    const bool need_pre_norm = (norm16_u2 != nullptr) && (pre_w4 != nullptr);
+    const bool direct_f16    = (norm16_u2 != nullptr) && (pre_w4 == nullptr);
+    float      ss_pre        = 0.0f;
+
+    for (uint32_t h4 = tid; h4 < H4; h4 += kMTurnThreads) {
+        float4 r = res4[h4];
+        if (del4 != nullptr) {
+            float4 d = (post_w4 != nullptr) ? s_buf4[h4] : read_delta_f4(del4, peer4, peer_u2, h4, peer_first);
+            if (post_w4 != nullptr) {
+                const float4 pw = post_w4[h4];
+                d.x = (d.x * inv_rms_post) * pw.x;
+                d.y = (d.y * inv_rms_post) * pw.y;
+                d.z = (d.z * inv_rms_post) * pw.z;
+                d.w = (d.w * inv_rms_post) * pw.w;
+            }
+            r.x += d.x;
+            r.y += d.y;
+            r.z += d.z;
+            r.w += d.w;
+            res4[h4] = r;
+        }
+        if (do_tap && !norm_res_in_place) {
+            if (tap16_u2 != nullptr) {
+                tap16_u2[h4] = pack_f32x4_to_u16x4(r.x, r.y, r.z, r.w);
+            }
+            if (tap32_f4 != nullptr) {
+                tap32_f4[h4] = r;
+            }
+        }
+        if (need_pre_norm || norm_res_in_place) {
+            s_buf4[h4] = r;
+            ss_pre = fmaf(r.x, r.x, ss_pre);
+            ss_pre = fmaf(r.y, r.y, ss_pre);
+            ss_pre = fmaf(r.z, r.z, ss_pre);
+            ss_pre = fmaf(r.w, r.w, ss_pre);
+        } else if (direct_f16) {
+            norm16_u2[h4] = pack_f32x4_to_u16x4(r.x, r.y, r.z, r.w);
+        }
+    }
+
+    if (norm_res_in_place) {
+        const float mean_sq     = block256_sum_deterministic(ss_pre, s_wave) * inv_h;
+        const float inv_rms_emb = rsqrtf(mean_sq + rms_eps);
+        const float inv_rms_pre = rsqrtf(mean_sq * (inv_rms_emb * inv_rms_emb) + rms_eps);
+        for (uint32_t h4 = tid; h4 < H4; h4 += kMTurnThreads) {
+            const float4 r = s_buf4[h4];
+            const float4 rn = make_float4(
+                r.x * inv_rms_emb, r.y * inv_rms_emb, r.z * inv_rms_emb, r.w * inv_rms_emb);
+            res4[h4] = rn;
+            if (do_tap) {
+                if (tap16_u2 != nullptr) {
+                    tap16_u2[h4] = pack_f32x4_to_u16x4(rn.x, rn.y, rn.z, rn.w);
+                }
+                if (tap32_f4 != nullptr) {
+                    tap32_f4[h4] = rn;
+                }
+            }
+            if (need_pre_norm) {
+                const float4 pw = pre_w4[h4];
+                norm16_u2[h4] = pack_f32x4_to_u16x4(
+                    (rn.x * inv_rms_pre) * pw.x,
+                    (rn.y * inv_rms_pre) * pw.y,
+                    (rn.z * inv_rms_pre) * pw.z,
+                    (rn.w * inv_rms_pre) * pw.w);
+            } else if (direct_f16) {
+                norm16_u2[h4] = pack_f32x4_to_u16x4(rn.x, rn.y, rn.z, rn.w);
+            }
+        }
+    } else if (need_pre_norm) {
+        const float sum_pre     = block256_sum_deterministic(ss_pre, s_wave);
+        const float inv_rms_pre = rsqrtf(sum_pre * inv_h + rms_eps);
+        for (uint32_t h4 = tid; h4 < H4; h4 += kMTurnThreads) {
+            const float4 r  = s_buf4[h4];
+            const float4 pw = pre_w4[h4];
+            norm16_u2[h4] = pack_f32x4_to_u16x4(
+                (r.x * inv_rms_pre) * pw.x,
+                (r.y * inv_rms_pre) * pw.y,
+                (r.z * inv_rms_pre) * pw.z,
+                (r.w * inv_rms_pre) * pw.w);
+        }
+    }
+}
+
+__launch_bounds__(kMTurnThreads)
+__global__ void k_m_turn(
+    float* __restrict__ residual_f32,
+    const float* __restrict__ delta_f32,
+    const float* __restrict__ delta_peer_f32,
+    const uint16_t* __restrict__ delta_peer_f16,
+    const float* __restrict__ post_norm_w_f32,
+    uint16_t* __restrict__ tap_out_f16,
+    float* __restrict__ tap_out_f32,
+    const float* __restrict__ pre_norm_w_f32,
+    uint16_t* __restrict__ norm_out_f16,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    const uint64_t* __restrict__ wait_signal_dev,
+    uint32_t wait_phase_id,
+    uint32_t H,
+    float rms_eps,
+    uint32_t mturn_flags) {
+    __shared__ float s_wave[kMTurnWaves];
+
+    const uint32_t t       = blockIdx.x;
+    const uint32_t tid     = threadIdx.x;
+    if (wait_signal_dev != nullptr && step_params_dev != nullptr) {
+        if (tid == 0u) {
+            const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(wait_phase_id);
+            while (__hip_atomic_load(
+                       const_cast<uint64_t*>(wait_signal_dev),
+                       __ATOMIC_ACQUIRE,
+                       __HIP_MEMORY_SCOPE_SYSTEM) < target) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_s_sleep(1);
+#endif
+            }
+        }
+        __syncthreads();
+    }
     const size_t   row_off = static_cast<size_t>(t) * static_cast<size_t>(H);
     const float    inv_h   = 1.0f / static_cast<float>(H);
 
     const bool do_tap = (step_params_dev != nullptr)
                             ? (step_params_dev->capture_taps != 0u)
-                            : (capture_taps_flag != 0u);
+                            : ((mturn_flags & 1u) != 0u);
+    const bool norm_res_in_place = (delta_f32 == nullptr) && ((mturn_flags & 2u) != 0u);
+    const bool peer_first        = ((mturn_flags & 4u) != 0u);
 
     float inv_rms_post = 1.0f;
     if (delta_f32 != nullptr && post_norm_w_f32 != nullptr) {
         float ss = 0.0f;
         for (uint32_t h = tid; h < H; h += kMTurnThreads) {
-            const float d = delta_f32[row_off + h];
+            const float d = read_delta_elem(delta_f32, delta_peer_f32, delta_peer_f16, row_off + h, peer_first);
             ss = fmaf(d, d, ss);
         }
         const float sum_ss = block256_sum_deterministic(ss, s_wave);
@@ -81,14 +316,14 @@ __global__ void k_m_turn(
     for (uint32_t h = tid; h < H; h += kMTurnThreads) {
         float r = residual_f32[row_off + h];
         if (delta_f32 != nullptr) {
-            float d = delta_f32[row_off + h];
+            float d = read_delta_elem(delta_f32, delta_peer_f32, delta_peer_f16, row_off + h, peer_first);
             if (post_norm_w_f32 != nullptr) {
                 d = (d * inv_rms_post) * post_norm_w_f32[h];
             }
             r += d;
             residual_f32[row_off + h] = r;
         }
-        if (do_tap) {
+        if (do_tap && !norm_res_in_place) {
             if (tap_out_f16 != nullptr) {
                 tap_out_f16[row_off + h] = kv_f32_to_u16_f16(r);
             }
@@ -96,19 +331,197 @@ __global__ void k_m_turn(
                 tap_out_f32[row_off + h] = r;
             }
         }
-        if (need_pre_norm) {
+        if (need_pre_norm || norm_res_in_place) {
             ss_pre = fmaf(r, r, ss_pre);
         } else if (direct_f16) {
             norm_out_f16[row_off + h] = kv_f32_to_u16_f16(r);
         }
     }
 
-    if (need_pre_norm) {
+    if (norm_res_in_place) {
+        const float mean_sq     = block256_sum_deterministic(ss_pre, s_wave) * inv_h;
+        const float inv_rms_emb = rsqrtf(mean_sq + rms_eps);
+        const float inv_rms_pre = rsqrtf(mean_sq * (inv_rms_emb * inv_rms_emb) + rms_eps);
+        for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+            const float r_norm = residual_f32[row_off + h] * inv_rms_emb;
+            residual_f32[row_off + h] = r_norm;
+            if (do_tap) {
+                if (tap_out_f16 != nullptr) {
+                    tap_out_f16[row_off + h] = kv_f32_to_u16_f16(r_norm);
+                }
+                if (tap_out_f32 != nullptr) {
+                    tap_out_f32[row_off + h] = r_norm;
+                }
+            }
+            if (need_pre_norm) {
+                norm_out_f16[row_off + h] = kv_f32_to_u16_f16((r_norm * inv_rms_pre) * pre_norm_w_f32[h]);
+            } else if (direct_f16) {
+                norm_out_f16[row_off + h] = kv_f32_to_u16_f16(r_norm);
+            }
+        }
+    } else if (need_pre_norm) {
         const float sum_pre     = block256_sum_deterministic(ss_pre, s_wave);
         const float inv_rms_pre = rsqrtf(sum_pre * inv_h + rms_eps);
         for (uint32_t h = tid; h < H; h += kMTurnThreads) {
             const float r = residual_f32[row_off + h];
             norm_out_f16[row_off + h] = kv_f32_to_u16_f16((r * inv_rms_pre) * pre_norm_w_f32[h]);
+        }
+    }
+}
+
+__launch_bounds__(256)
+__global__ void k_push_peer_f32_vec4(
+    const float4* __restrict__ src4,
+    float4* __restrict__ peer_dst4,
+    uint64_t n4) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+    if (idx < n4) {
+        peer_dst4[idx] = src4[idx];
+    }
+}
+
+__launch_bounds__(256)
+__global__ void k_push_peer_f32_scalar(
+    const float* __restrict__ src,
+    float* __restrict__ peer_dst,
+    uint64_t n) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+    if (idx < n) {
+        peer_dst[idx] = src[idx];
+    }
+}
+
+__launch_bounds__(256)
+__global__ void k_push_peer_and_signal_f32_vec4(
+    const float4* __restrict__ src4,
+    float4* __restrict__ peer_dst4,
+    uint64_t n4,
+    uint32_t* __restrict__ local_done_counter,
+    uint64_t* __restrict__ peer_signal_dev,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    uint32_t phase_id) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+    if (idx < n4) {
+        peer_dst4[idx] = src4[idx];
+    }
+    // Every wave flushes its posted BAR1 writes to PCIe fabric BEFORE workgroup sync!
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        const uint32_t done = __hip_atomic_fetch_add(
+            local_done_counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (done == gridDim.x) {
+            __hip_atomic_store(local_done_counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(phase_id);
+            __hip_atomic_store(peer_signal_dev, target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+__launch_bounds__(256)
+__global__ void k_push_peer_and_signal_f32_scalar(
+    const float* __restrict__ src,
+    float* __restrict__ peer_dst,
+    uint64_t n,
+    uint32_t* __restrict__ local_done_counter,
+    uint64_t* __restrict__ peer_signal_dev,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    uint32_t phase_id) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+    if (idx < n) {
+        peer_dst[idx] = src[idx];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        const uint32_t done = __hip_atomic_fetch_add(
+            local_done_counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (done == gridDim.x) {
+            __hip_atomic_store(local_done_counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(phase_id);
+            __hip_atomic_store(peer_signal_dev, target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+__launch_bounds__(256)
+__global__ void k_push_peer_and_signal_f32_to_f16_vec8(
+    const float4* __restrict__ src4,
+    uint4* __restrict__ peer_dst_u4,
+    uint64_t n8,
+    uint32_t* __restrict__ local_done_counter,
+    uint64_t* __restrict__ peer_signal_dev,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    uint32_t phase_id) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+    if (idx < n8) {
+        const float4 a = src4[idx * 2ull];
+        const float4 b = src4[idx * 2ull + 1ull];
+        const uint2  p0 = pack_f32x4_to_u16x4(a.x, a.y, a.z, a.w);
+        const uint2  p1 = pack_f32x4_to_u16x4(b.x, b.y, b.z, b.w);
+        peer_dst_u4[idx] = make_uint4(p0.x, p0.y, p1.x, p1.y);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        const uint32_t done = __hip_atomic_fetch_add(
+            local_done_counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (done == gridDim.x) {
+            __hip_atomic_store(local_done_counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(phase_id);
+            __hip_atomic_store(peer_signal_dev, target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+__launch_bounds__(256)
+__global__ void k_push_peer_and_signal_f32_to_f16_scalar(
+    const float* __restrict__ src,
+    uint16_t* __restrict__ peer_dst,
+    uint64_t n,
+    uint32_t* __restrict__ local_done_counter,
+    uint64_t* __restrict__ peer_signal_dev,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    uint32_t phase_id) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+    if (idx < n) {
+        peer_dst[idx] = kv_f32_to_u16_f16(src[idx]);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        const uint32_t done = __hip_atomic_fetch_add(
+            local_done_counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (done == gridDim.x) {
+            __hip_atomic_store(local_done_counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(phase_id);
+            __hip_atomic_store(peer_signal_dev, target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+__launch_bounds__(32)
+__global__ void k_signal_peer_u64(
+    uint64_t* __restrict__ peer_signal_dev,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    uint32_t phase_id) {
+    if (threadIdx.x == 0u) {
+        const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(phase_id);
+        __hip_atomic_store(peer_signal_dev, target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+__launch_bounds__(32)
+__global__ void k_wait_peer_signal_u64(
+    uint64_t* __restrict__ local_signal_dev,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    uint32_t phase_id) {
+    if (threadIdx.x == 0u) {
+        const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(phase_id);
+        while (__hip_atomic_load(local_signal_dev, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < target) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_s_sleep(1);
+#endif
         }
     }
 }
@@ -192,20 +605,22 @@ __global__ void k_qkv_prep(
             }
         }
         __syncthreads();
-        for (uint32_t i = lane; i < half_r; i += 32u) {
-            const float inv_freq = expf(static_cast<float>(i) * inv_rd * log_freq_base);
-            const float theta    = static_cast<float>(rpos) * freq_scale * inv_freq;
-            float       s        = 0.0f;
-            float       c        = 0.0f;
-            sincosf(theta, &s, &c);
-            const uint32_t idx0 = (rope_mode_u32 == 0u) ? i : (i << 1u);
-            const uint32_t idx1 = (rope_mode_u32 == 0u) ? (i + half_r) : ((i << 1u) + 1u);
-            const float    x0   = smem[idx0];
-            const float    x1   = smem[idx1];
-            smem[idx0]          = x0 * c - x1 * s;
-            smem[idx1]          = x0 * s + x1 * c;
+        if (rope_mode_u32 != 2u) {
+            for (uint32_t i = lane; i < half_r; i += 32u) {
+                const float inv_freq = expf(static_cast<float>(i) * inv_rd * log_freq_base);
+                const float theta    = static_cast<float>(rpos) * freq_scale * inv_freq;
+                float       s        = 0.0f;
+                float       c        = 0.0f;
+                sincosf(theta, &s, &c);
+                const uint32_t idx0 = (rope_mode_u32 == 0u) ? i : (i << 1u);
+                const uint32_t idx1 = (rope_mode_u32 == 0u) ? (i + half_r) : ((i << 1u) + 1u);
+                const float    x0   = smem[idx0];
+                const float    x1   = smem[idx1];
+                smem[idx0]          = x0 * c - x1 * s;
+                smem[idx1]          = x0 * s + x1 * c;
+            }
+            __syncthreads();
         }
-        __syncthreads();
     };
 
     if (head_work < n_head_q) {
@@ -278,6 +693,55 @@ core::Status hip_launch_m_turn(
     if (!guard.ok()) {
         return guard.status();
     }
+    const uint32_t mturn_flags =
+        (params.capture_taps ? 1u : 0u) |
+        (params.normalize_residual_in_place ? 2u : 0u) |
+        (params.peer_first_order ? 4u : 0u);
+
+    auto aligned16 = [](const void* p) noexcept -> bool {
+        return (p == nullptr) || ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u);
+    };
+    auto aligned8 = [](const void* p) noexcept -> bool {
+        return (p == nullptr) || ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u);
+    };
+    const bool can_fast_lds8k =
+        (params.H <= 8192u) &&
+        ((params.H & 3u) == 0u) &&
+        aligned16(params.residual_f32) &&
+        aligned16(params.delta_f32) &&
+        aligned16(params.delta_peer_f32) &&
+        aligned8(params.delta_peer_f16) &&
+        aligned16(params.post_norm_w_f32) &&
+        aligned16(params.pre_norm_w_f32) &&
+        aligned16(params.tap_out_f32) &&
+        aligned8(params.tap_out_f16) &&
+        aligned8(params.norm_out_f16);
+
+    if (can_fast_lds8k) {
+        hipLaunchKernelGGL(
+            k_m_turn_lds8k,
+            dim3(params.T, 1u, 1u),
+            dim3(kMTurnThreads, 1u, 1u),
+            0,
+            stream.native_handle(),
+            params.residual_f32,
+            params.delta_f32,
+            params.delta_peer_f32,
+            static_cast<const uint16_t*>(params.delta_peer_f16),
+            params.post_norm_w_f32,
+            static_cast<uint16_t*>(params.tap_out_f16),
+            params.tap_out_f32,
+            params.pre_norm_w_f32,
+            static_cast<uint16_t*>(params.norm_out_f16),
+            params.step_params_dev,
+            params.wait_signal_dev,
+            params.wait_phase_id,
+            params.H,
+            params.rms_eps,
+            mturn_flags);
+        return check_hip_launch("k_m_turn_lds8k");
+    }
+
     hipLaunchKernelGGL(
         k_m_turn,
         dim3(params.T, 1u, 1u),
@@ -286,16 +750,209 @@ core::Status hip_launch_m_turn(
         stream.native_handle(),
         params.residual_f32,
         params.delta_f32,
+        params.delta_peer_f32,
+        static_cast<const uint16_t*>(params.delta_peer_f16),
         params.post_norm_w_f32,
         static_cast<uint16_t*>(params.tap_out_f16),
         params.tap_out_f32,
         params.pre_norm_w_f32,
         static_cast<uint16_t*>(params.norm_out_f16),
         params.step_params_dev,
+        params.wait_signal_dev,
+        params.wait_phase_id,
         params.H,
         params.rms_eps,
-        params.capture_taps ? 1u : 0u);
+        mturn_flags);
     return check_hip_launch("k_m_turn");
+}
+
+core::Status hip_launch_push_peer_f32(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    float* peer_dst_f32,
+    uint64_t count) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const bool aligned = ((count & 3ull) == 0ull) &&
+                         ((reinterpret_cast<uintptr_t>(src_f32) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(peer_dst_f32) & 15u) == 0u);
+    if (aligned) {
+        const uint64_t n4   = count >> 2u;
+        const uint32_t grid = static_cast<uint32_t>((n4 + 255ull) / 256ull);
+        hipLaunchKernelGGL(
+            k_push_peer_f32_vec4,
+            dim3(grid, 1u, 1u),
+            dim3(256u, 1u, 1u),
+            0,
+            stream.native_handle(),
+            reinterpret_cast<const float4*>(src_f32),
+            reinterpret_cast<float4*>(peer_dst_f32),
+            n4);
+        return check_hip_launch("k_push_peer_f32_vec4");
+    }
+    const uint32_t grid = static_cast<uint32_t>((count + 255ull) / 256ull);
+    hipLaunchKernelGGL(
+        k_push_peer_f32_scalar,
+        dim3(grid, 1u, 1u),
+        dim3(256u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        src_f32,
+        peer_dst_f32,
+        count);
+    return check_hip_launch("k_push_peer_f32_scalar");
+}
+
+core::Status hip_launch_push_peer_and_signal_f32(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    float* peer_dst_f32,
+    uint64_t count,
+    uint32_t* local_done_counter_dev,
+    uint64_t* peer_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id) {
+    if (count == 0u) {
+        return hip_launch_signal_peer_u64(stream, peer_signal_dev, step_params_dev, phase_id);
+    }
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const bool aligned = ((count & 3ull) == 0ull) &&
+                         ((reinterpret_cast<uintptr_t>(src_f32) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(peer_dst_f32) & 15u) == 0u);
+    if (aligned) {
+        const uint64_t n4   = count >> 2u;
+        const uint32_t grid = static_cast<uint32_t>((n4 + 255ull) / 256ull);
+        hipLaunchKernelGGL(
+            k_push_peer_and_signal_f32_vec4,
+            dim3(grid, 1u, 1u),
+            dim3(256u, 1u, 1u),
+            0,
+            stream.native_handle(),
+            reinterpret_cast<const float4*>(src_f32),
+            reinterpret_cast<float4*>(peer_dst_f32),
+            n4,
+            local_done_counter_dev,
+            peer_signal_dev,
+            step_params_dev,
+            phase_id);
+        return check_hip_launch("k_push_peer_and_signal_f32_vec4");
+    }
+    const uint32_t grid = static_cast<uint32_t>((count + 255ull) / 256ull);
+    hipLaunchKernelGGL(
+        k_push_peer_and_signal_f32_scalar,
+        dim3(grid, 1u, 1u),
+        dim3(256u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        src_f32,
+        peer_dst_f32,
+        count,
+        local_done_counter_dev,
+        peer_signal_dev,
+        step_params_dev,
+        phase_id);
+    return check_hip_launch("k_push_peer_and_signal_f32_scalar");
+}
+
+core::Status hip_launch_push_peer_and_signal_f32_to_f16(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    void* peer_dst_f16,
+    uint64_t count,
+    uint32_t* local_done_counter_dev,
+    uint64_t* peer_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id) {
+    if (count == 0u) {
+        return hip_launch_signal_peer_u64(stream, peer_signal_dev, step_params_dev, phase_id);
+    }
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const bool aligned = ((count & 7ull) == 0ull) &&
+                         ((reinterpret_cast<uintptr_t>(src_f32) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(peer_dst_f16) & 15u) == 0u);
+    if (aligned) {
+        const uint64_t n8   = count >> 3u;
+        const uint32_t grid = static_cast<uint32_t>((n8 + 255ull) / 256ull);
+        hipLaunchKernelGGL(
+            k_push_peer_and_signal_f32_to_f16_vec8,
+            dim3(grid, 1u, 1u),
+            dim3(256u, 1u, 1u),
+            0,
+            stream.native_handle(),
+            reinterpret_cast<const float4*>(src_f32),
+            reinterpret_cast<uint4*>(peer_dst_f16),
+            n8,
+            local_done_counter_dev,
+            peer_signal_dev,
+            step_params_dev,
+            phase_id);
+        return check_hip_launch("k_push_peer_and_signal_f32_to_f16_vec8");
+    }
+    const uint32_t grid = static_cast<uint32_t>((count + 255ull) / 256ull);
+    hipLaunchKernelGGL(
+        k_push_peer_and_signal_f32_to_f16_scalar,
+        dim3(grid, 1u, 1u),
+        dim3(256u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        src_f32,
+        static_cast<uint16_t*>(peer_dst_f16),
+        count,
+        local_done_counter_dev,
+        peer_signal_dev,
+        step_params_dev,
+        phase_id);
+    return check_hip_launch("k_push_peer_and_signal_f32_to_f16_scalar");
+}
+
+core::Status hip_launch_signal_peer_u64(
+    const runtime::HipStream& stream,
+    uint64_t* peer_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_signal_peer_u64,
+        dim3(1u, 1u, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        peer_signal_dev,
+        step_params_dev,
+        phase_id);
+    return check_hip_launch("k_signal_peer_u64");
+}
+
+core::Status hip_launch_wait_peer_signal_u64(
+    const runtime::HipStream& stream,
+    const uint64_t* local_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_wait_peer_signal_u64,
+        dim3(1u, 1u, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        const_cast<uint64_t*>(local_signal_dev),
+        step_params_dev,
+        phase_id);
+    return check_hip_launch("k_wait_peer_signal_u64");
 }
 
 core::Status hip_launch_logit_scale_softcap(

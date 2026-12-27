@@ -11,6 +11,44 @@ namespace valinor::engine::kernels::detail {
     const runtime::HipStream& stream,
     const MTurnParams& params);
 
+[[nodiscard]] core::Status hip_launch_push_peer_f32(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    float* peer_dst_f32,
+    uint64_t count);
+
+[[nodiscard]] core::Status hip_launch_push_peer_and_signal_f32(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    float* peer_dst_f32,
+    uint64_t count,
+    uint32_t* local_done_counter_dev,
+    uint64_t* peer_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id);
+
+[[nodiscard]] core::Status hip_launch_push_peer_and_signal_f32_to_f16(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    void* peer_dst_f16,
+    uint64_t count,
+    uint32_t* local_done_counter_dev,
+    uint64_t* peer_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id);
+
+[[nodiscard]] core::Status hip_launch_signal_peer_u64(
+    const runtime::HipStream& stream,
+    uint64_t* peer_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id);
+
+[[nodiscard]] core::Status hip_launch_wait_peer_signal_u64(
+    const runtime::HipStream& stream,
+    const uint64_t* local_signal_dev,
+    const runtime::StepParams* step_params_dev,
+    uint32_t phase_id);
+
 [[nodiscard]] core::Status hip_launch_logit_scale_softcap(
     const runtime::HipStream& stream,
     float* logits_f32,

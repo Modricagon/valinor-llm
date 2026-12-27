@@ -424,7 +424,7 @@ void rmsnorm_f64(const double* x, const float* w, double* out, uint32_t n, doubl
     }
 }
 
-void apply_neox_rope_f64(double* vec, uint32_t rope_dim, uint32_t pos, double freq_base) noexcept {
+void apply_interleaved_rope_f64(double* vec, uint32_t rope_dim, uint32_t pos, double freq_base) noexcept {
     const uint32_t half = rope_dim / 2u;
     const double log_fb = std::log(freq_base);
     const double inv_rd = -2.0 / static_cast<double>(rope_dim);
@@ -433,10 +433,10 @@ void apply_neox_rope_f64(double* vec, uint32_t rope_dim, uint32_t pos, double fr
         const double theta    = static_cast<double>(pos) * inv_freq;
         const double c        = std::cos(theta);
         const double s        = std::sin(theta);
-        const double x0       = vec[i];
-        const double x1       = vec[i + half];
-        vec[i]                = x0 * c - x1 * s;
-        vec[i + half]         = x0 * s + x1 * c;
+        const double x0       = vec[2u * i];
+        const double x1       = vec[2u * i + 1u];
+        vec[2u * i]           = x0 * c - x1 * s;
+        vec[2u * i + 1u]      = x0 * s + x1 * c;
     }
 }
 
@@ -1013,6 +1013,8 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
         for (uint32_t i = 0u; i < H; ++i) {
             res[i] = static_cast<double>(emb[i]);
         }
+        // Muse-Glimmer scaleless embed_norm (weightless RMSNorm on token embeddings before Layer 0)
+        rmsnorm_f64(res.data(), nullptr, res.data(), H, eps);
 
         for (const auto& step : schedule) {
             const auto& lw     = layers[step.layer];
@@ -1030,18 +1032,22 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
                 matvec_f64(lw.Wgate.data(), norm.data(), gate.data(), n_hq * D, H);
             }
 
-            // 3. Per-head Q/K RMSNorm + NeoX RoPE + KV write
+            // 3. Per-head Q/K RMSNorm + Interleaved RoPE on SWA layers (NoPE on Global layers) + KV write
             for (uint32_t h = 0u; h < n_hq; ++h) {
                 rmsnorm_f64(q.data() + h * D, lw.q_norm.data(), q.data() + h * D, D, eps);
-                apply_neox_rope_f64(q.data() + h * D, rope_dim, pos, cur_fb);
+                if (is_swa) {
+                    apply_interleaved_rope_f64(q.data() + h * D, rope_dim, pos, cur_fb);
+                }
             }
             for (uint32_t h = 0u; h < n_hkv; ++h) {
                 rmsnorm_f64(k.data() + h * D, lw.k_norm.data(), k.data() + h * D, D, eps);
-                apply_neox_rope_f64(k.data() + h * D, rope_dim, pos, cur_fb);
+                if (is_swa) {
+                    apply_interleaved_rope_f64(k.data() + h * D, rope_dim, pos, cur_fb);
+                }
                 const size_t off = (static_cast<size_t>(pos) * n_hkv + h) * D;
                 if (is_valid_kv_dtype(kv_k_dtype)) {
                     std::vector<float> kf(D), kdq(D);
-                    for (uint32_t d = 0u; d < D; ++d) kf[d] = static_cast<float>(k[h * D + d]);
+                    for (uint32_t d = 0u; d < D; ++d) kf[d] = f16_to_f32(f32_to_f16(static_cast<float>(k[h * D + d])));
                     std::vector<uint8_t> tmp(static_cast<size_t>(kv_block_bytes(kv_k_dtype, 1u, D)), 0u);
                     (void)kv_quantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, kf, tmp);
                     (void)kv_dequantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, tmp, kdq);
@@ -1051,7 +1057,7 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
                 }
                 if (is_valid_kv_dtype(kv_v_dtype)) {
                     std::vector<float> vf(D), vdq(D);
-                    for (uint32_t d = 0u; d < D; ++d) vf[d] = static_cast<float>(v[h * D + d]);
+                    for (uint32_t d = 0u; d < D; ++d) vf[d] = f16_to_f32(f32_to_f16(static_cast<float>(v[h * D + d])));
                     std::vector<uint8_t> tmp(static_cast<size_t>(kv_block_bytes(kv_v_dtype, 1u, D)), 0u);
                     (void)kv_quantize_vec_cpu(kv_v_dtype, 1u, D, 0u, 0u, 0u, vf, tmp);
                     (void)kv_dequantize_vec_cpu(kv_v_dtype, 1u, D, 0u, 0u, 0u, tmp, vdq);

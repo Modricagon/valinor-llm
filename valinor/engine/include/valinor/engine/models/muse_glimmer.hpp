@@ -96,6 +96,12 @@ public:
     [[nodiscard]] std::vector<const void*> tap_buffers_dev(uint32_t rank) const;
     [[nodiscard]] uint32_t num_tap_layers() const noexcept { return static_cast<uint32_t>(tap_layer_to_slot_.size()); }
     [[nodiscard]] const kernels::WeightTensor& shared_lm_head(uint32_t rank) const noexcept;
+    [[nodiscard]] uint32_t                     shared_lm_head_vocab_offset(uint32_t rank) const noexcept {
+        return ranks_.at(rank).lm_head.config().vocab_offset;
+    }
+    [[nodiscard]] int                          rank_device_id(uint32_t rank) const noexcept {
+        return ranks_.at(rank).device_id;
+    }
     [[nodiscard]] const kernels::WeightTensor& shared_token_embd(uint32_t rank) const noexcept;
     [[nodiscard]] runtime::VramArena&          rank_arena(uint32_t rank) { return ranks_.at(rank).arena; }
     [[nodiscard]] const runtime::HipStream&    rank_stream(uint32_t rank) const { return tp_world_.stream(rank); }
@@ -176,7 +182,10 @@ private:
         void*                                   v_f16           = nullptr; // [max_batch, kv_dim_local]
         void*                                   gate_f16        = nullptr; // [max_batch, q_dim_local]
         void*                                   attn_out_f16    = nullptr; // [max_batch, q_dim_local]
-        float*                                  sublayer_f32    = nullptr; // [max_batch, H] (W_o / W_down partial)
+        float*                                  sublayer_f32        = nullptr; // [max_batch, H] (W_o partial, or shared)
+        float*                                  sublayer_ffn_f32    = nullptr; // [max_batch, H] (W_down partial for race-free TP=2 P2P)
+        float*                                  peer_inbox_attn_f32 = nullptr; // [max_batch, H] (posted BAR1 write inbox for peer W_o)
+        float*                                  peer_inbox_ffn_f32  = nullptr; // [max_batch, H] (posted BAR1 write inbox for peer W_down)
         void*                                   ffn_hidden_f16  = nullptr; // [max_batch, ffn_local]
         float*                                  logits_f32      = nullptr; // [max_lm_t, vocab_local]
         void*                                   gemm_scratch    = nullptr;
@@ -204,6 +213,13 @@ private:
         // Coherent mapped VTopK local rows [16] for zero-copy rank-0 merge
         runtime::HipPinnedBuffer                vtopk_local_pinned{};
         runtime::HipEvent                       vtopk_ready_event{};
+        runtime::HipEvent                       tp_attn_ready_event{};
+        runtime::HipEvent                       tp_ffn_ready_event{};
+        runtime::HipDeviceBuffer                peer_inbox_attn_buf{};     // Uncached VRAM for BAR1 P2P coherency
+        runtime::HipDeviceBuffer                peer_inbox_ffn_buf{};      // Uncached VRAM for BAR1 P2P coherency
+        runtime::HipDeviceBuffer                peer_signal_buf{};         // Uncached VRAM for BAR1 P2P barrier
+        uint64_t*                               peer_signal_dev       = nullptr; // Alias into peer_signal_buf (offset 0)
+        uint32_t*                               push_done_counter_dev = nullptr; // Alias into peer_signal_buf (offset 64)
     };
 
     struct SeqTokenHistory {

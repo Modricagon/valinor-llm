@@ -15,12 +15,23 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -163,6 +174,12 @@ public:
     core::Status load(const engine::EngineLoadConfig&) override { return core::Status::Ok(); }
 
     core::Result<engine::StepOutput> prefill(const engine::ForwardRequest& req) override {
+        if (on_prefill_hook) {
+            on_prefill_hook();
+        }
+        if (fail_prefill) {
+            return core::Status::Error(core::ErrorCode::InternalError, "mock prefill failure");
+        }
         cursor_ = 0u;
         last_prompt.assign(req.tokens.begin(), req.tokens.end());
         engine::StepOutput out{};
@@ -172,6 +189,12 @@ public:
     }
 
     core::Result<engine::StepOutput> decode_step(const engine::ForwardRequest&) override {
+        if (on_decode_hook) {
+            on_decode_hook();
+        }
+        if (fail_decode) {
+            return core::Status::Error(core::ErrorCode::InternalError, "mock decode failure");
+        }
         engine::StepOutput out{};
         out.next_token = (cursor_ < scripted_.size()) ? scripted_[cursor_++] : 0;
         return out;
@@ -200,21 +223,51 @@ public:
     const engine::ModelSpec& spec() const noexcept override { return spec_; }
     engine::RunnerTelemetry  telemetry() const noexcept override {
         engine::RunnerTelemetry t{};
-        t.kv_blocks_used  = 2u;
-        t.kv_blocks_total = 64u;
+        t.kv_blocks_used       = 2u;
+        t.kv_blocks_total      = 64u;
+        t.spec_steps           = spec_steps_val;
+        t.spec_accepted_tokens = spec_accepted_val;
+        t.rank_vram            = mock_rank_vram;
         return t;
     }
 
-    std::vector<int32_t> scripted_;
-    size_t               cursor_            = 0u;
-    std::vector<int32_t> last_prompt;
-    engine::ModelSpec    spec_{};
-    bool                 graphs_enabled     = true;
-    uint32_t             loop_count         = 1u;
-    uint32_t             reset_graphs_calls = 0u;
-    uint32_t             clear_kv_calls     = 0u;
-    uint32_t             clear_prefix_calls = 0u;
-    uint32_t             free_seq_calls     = 0u;
+    std::vector<int32_t>                         scripted_;
+    size_t                                       cursor_            = 0u;
+    std::vector<int32_t>                         last_prompt;
+    engine::ModelSpec                            spec_{};
+    bool                                         graphs_enabled     = true;
+    uint32_t                                     loop_count         = 1u;
+    uint32_t                                     reset_graphs_calls = 0u;
+    uint32_t                                     clear_kv_calls     = 0u;
+    uint32_t                                     clear_prefix_calls = 0u;
+    uint32_t                                     free_seq_calls     = 0u;
+    bool                                         fail_prefill       = false;
+    bool                                         fail_decode        = false;
+    uint64_t                                     spec_steps_val     = 0u;
+    uint64_t                                     spec_accepted_val  = 0u;
+    std::vector<engine::runtime::VramTelemetry>  mock_rank_vram;
+    std::function<void()>                        on_prefill_hook;
+    std::function<void()>                        on_decode_hook;
+};
+
+class MockDrafter final : public engine::IDrafter {
+public:
+    std::span<const uint32_t> target_tap_layers() const noexcept override { return {}; }
+    void reset_state() noexcept override { ++reset_calls; }
+    core::Status propose_tree(
+        const engine::runtime::HipStream&, int32_t, const void*, const engine::TreeConfig&, engine::DraftTree&) override {
+        return core::Status::Ok();
+    }
+    core::Status commit_accepted(std::span<const int32_t>, std::span<const int32_t>) override {
+        return core::Status::Ok();
+    }
+    core::Status evict_for_prefill() override { return core::Status::Ok(); }
+    core::Status restore_after_prefill(const engine::runtime::HipStream&, engine::runtime::VramArena&) override {
+        return core::Status::Ok();
+    }
+    bool is_evicted() const noexcept override { return false; }
+
+    std::atomic<uint32_t> reset_calls{0u};
 };
 
 } // namespace
@@ -274,9 +327,9 @@ TEST_CASE("WP1.8: GPT-2 byte-unicode bijection and UTF-8 decoder edge cases") {
 TEST_CASE("WP1.8: Hand-written DFA UTF-8 pre-tokenizer (Inkling2 / Llama3 / Qwen2 / DefaultGpt2)") {
     CHECK(pretokenize_dfa("", PreTokenizerKind::Inkling2).empty());
 
-    // Inkling2 / Llama3: contractions (case-insensitive), 3-digit chunking, punct+newline, whitespace lookahead
+    // Llama3: standalone contractions (case-insensitive), 3-digit chunking, punct+newline, whitespace lookahead
     {
-        const auto p = pretokenize_dfa("Don't  stop! 1234567\n\n  hello'RE\t\t(foo)", PreTokenizerKind::Inkling2);
+        const auto p = pretokenize_dfa("Don't  stop! 1234567\n\n  hello'RE\t\t(foo)", PreTokenizerKind::Llama3);
         std::string joined;
         for (auto sv : p) joined.append(sv);
         CHECK(joined == "Don't  stop! 1234567\n\n  hello'RE\t\t(foo)");
@@ -290,6 +343,23 @@ TEST_CASE("WP1.8: Hand-written DFA UTF-8 pre-tokenizer (Inkling2 / Llama3 / Qwen
         CHECK(p[7] == "456");
         CHECK(p[8] == "7");
         CHECK(p[9] == "\n\n");
+    }
+
+    // Inkling2: attaches English contractions to the preceding word ("Don't", " It's", " we're")
+    {
+        const auto p = pretokenize_dfa("Don't stop! It's 2026 and we're ready.", PreTokenizerKind::Inkling2);
+        std::string joined;
+        for (auto sv : p) joined.append(sv);
+        CHECK(joined == "Don't stop! It's 2026 and we're ready.");
+        CHECK(p[0] == "Don't");
+        CHECK(p[1] == " stop");
+        CHECK(p[2] == "!");
+        CHECK(p[3] == " It's");
+        CHECK(p[4] == " ");
+        CHECK(p[5] == "202");
+        CHECK(p[6] == "6");
+        CHECK(p[7] == " and");
+        CHECK(p[8] == " we're");
     }
 
     // Qwen2: 1-digit chunking
@@ -1826,5 +1896,657 @@ TEST_CASE("WP1.8 Zone 1: ApiKeyStore, RuntimeConfigStore, MemdClient & Protocol 
             "<|eom|>");
         REQUIRE(dx.size() >= 1u);
         CHECK(dx[0].tool_call.name == "good_fn");
+    }
+}
+
+TEST_CASE("WP1.10B Zone 1: MemdClient POSIX loopback SCM_RIGHTS + wire edge cases") {
+    // Pure wire-protocol edge cases (Windows & Linux)
+    CHECK_FALSE(format_memd_open_request("/bad\rpath").ok());
+    CHECK_FALSE(format_memd_open_request(std::string_view("/bad\0path", 9u)).ok());
+    CHECK_FALSE(parse_memd_open_response("OK ").ok());
+    CHECK_FALSE(parse_memd_open_response("OK 123xyz").ok());
+
+    auto st_no_nl = parse_memd_status_response("OK badtotal\n /leading_space\n1024 \nFILE 2048 /ok.gguf");
+    REQUIRE(st_no_nl.ok());
+    CHECK(st_no_nl.value().files.size() == 1u);
+    CHECK(st_no_nl.value().total_resident_bytes == 2048u);
+
+    auto st_short = parse_memd_status_response("OK\n128 /a.gguf");
+    REQUIRE(st_short.ok());
+    CHECK(st_short.value().total_resident_bytes == 128u);
+
+    // Self-move assignment safety
+    {
+        MappedMemdFile self(-1, nullptr, 0u, "self");
+        MappedMemdFile* p_self = &self;
+        *p_self = std::move(self);
+        CHECK(self.path() == "self");
+    }
+
+#if defined(__linux__)
+    CHECK(MemdClient::is_supported_platform());
+
+    // Invalid path / socket length / connect failure branches
+    CHECK_FALSE(MemdClient::open_file("/tmp/nonexistent_valinor_memd.sock", "").ok());
+    CHECK_FALSE(MemdClient::open_file("", "/m.gguf").ok());
+    CHECK_FALSE(MemdClient::open_file(std::string(200u, 'a'), "/m.gguf").ok());
+    CHECK_FALSE(MemdClient::open_file("/tmp/nonexistent_valinor_memd_12345.sock", "/m.gguf").ok());
+    CHECK_FALSE(MemdClient::query_status("").ok());
+    CHECK_FALSE(MemdClient::query_status(std::string(200u, 'a')).ok());
+    CHECK_FALSE(MemdClient::query_status("/tmp/nonexistent_valinor_memd_12345.sock").ok());
+
+    // Real AF_UNIX loopback server testing SCM_RIGHTS fd passing, mmap, move/reset, & error modes
+    const std::string sock_path = "/tmp/valinor_test_memd_" + std::to_string(::getpid()) + ".sock";
+    ::unlink(sock_path.c_str());
+
+    const int listen_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(listen_fd >= 0);
+
+    struct ListenGuard {
+        int         fd;
+        std::string path;
+        ~ListenGuard() {
+            if (fd >= 0) ::close(fd);
+            ::unlink(path.c_str());
+        }
+    } lguard{listen_fd, sock_path};
+
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sock_path.data(), sock_path.size() + 1u);
+    REQUIRE(::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    REQUIRE(::listen(listen_fd, 16) == 0);
+
+    auto make_temp_fd = [](std::string_view payload) -> int {
+        char tmpl[] = "/tmp/valinor_memd_fd_XXXXXX";
+        const int fd = ::mkstemp(tmpl);
+        if (fd >= 0) {
+            ::unlink(tmpl);
+            if (!payload.empty()) {
+                (void)::write(fd, payload.data(), payload.size());
+                (void)::lseek(fd, 0, SEEK_SET);
+            }
+        }
+        return fd;
+    };
+
+    auto send_reply = [](int cfd, std::string_view text, int pass_fd) {
+        iovec iov{};
+        iov.iov_base = const_cast<char*>(text.data());
+        iov.iov_len  = text.size();
+        msghdr msg{};
+        msg.msg_iov    = &iov;
+        msg.msg_iovlen = 1u;
+        union {
+            char    buf[CMSG_SPACE(sizeof(int))];
+            cmsghdr align;
+        } cmsg_buf{};
+        if (pass_fd >= 0) {
+            msg.msg_control    = cmsg_buf.buf;
+            msg.msg_controllen = sizeof(cmsg_buf.buf);
+            cmsghdr* cm        = CMSG_FIRSTHDR(&msg);
+            cm->cmsg_level     = SOL_SOCKET;
+            cm->cmsg_type      = SCM_RIGHTS;
+            cm->cmsg_len       = CMSG_LEN(sizeof(int));
+            std::memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
+        }
+        (void)::sendmsg(cfd, &msg, MSG_NOSIGNAL);
+    };
+
+    // 10 deterministic scripted client connections on loopback server thread
+    std::thread srv([&]() {
+        for (int req_i = 0; req_i < 10; ++req_i) {
+            const int cfd = ::accept(listen_fd, nullptr, nullptr);
+            if (cfd < 0) break;
+            char req_buf[256]{};
+            const ssize_t n = ::recv(cfd, req_buf, sizeof(req_buf) - 1u, 0);
+            const std::string req_s(req_buf, n > 0 ? static_cast<size_t>(n) : 0u);
+            if (req_s.find("/close_eof") != std::string::npos) {
+                // Close immediately -> client recvmsg <= 0
+            } else if (req_s.find("/bad_reply_with_fd") != std::string::npos) {
+                const int fd = make_temp_fd("abc");
+                send_reply(cfd, "GARBAGE\n", fd);
+                if (fd >= 0) ::close(fd);
+            } else if (req_s.find("/err_with_fd") != std::string::npos) {
+                const int fd = make_temp_fd("abc");
+                send_reply(cfd, "ERR not cached\n", fd);
+                if (fd >= 0) ::close(fd);
+            } else if (req_s.find("/ok_no_fd") != std::string::npos) {
+                send_reply(cfd, "OK 16\n", -1);
+            } else if (req_s.find("/ok_zero_fd") != std::string::npos) {
+                const int fd = make_temp_fd("");
+                send_reply(cfd, "OK 0\n", fd);
+                if (fd >= 0) ::close(fd);
+            } else if (req_s.find("/ok_valid1") != std::string::npos) {
+                const int fd = make_temp_fd("VALINOR_MEMD_OK!");
+                send_reply(cfd, "OK 16\n", fd);
+                if (fd >= 0) ::close(fd);
+            } else if (req_s.find("/ok_valid2") != std::string::npos) {
+                const int fd = make_temp_fd("SECOND_MAPPED_FD");
+                send_reply(cfd, "OK 16\n", fd);
+                if (fd >= 0) ::close(fd);
+            } else if (req_s == "STATUS\n" && req_i == 7) {
+                const char* rep = "OK 4096\nFILE 4096 /models/muse.gguf\n";
+                (void)::send(cfd, rep, std::strlen(rep), MSG_NOSIGNAL);
+            } else if (req_s == "STATUS\n" && req_i == 8) {
+                const char* rep = "ERR busy\n";
+                (void)::send(cfd, rep, std::strlen(rep), MSG_NOSIGNAL);
+            } else if (req_s.find("/err_no_fd") != std::string::npos) {
+                send_reply(cfd, "ERR missing\n", -1);
+            }
+            ::close(cfd);
+        }
+    });
+
+    CHECK_FALSE(MemdClient::open_file(sock_path, "/close_eof").ok());          // 0
+    CHECK_FALSE(MemdClient::open_file(sock_path, "/bad_reply_with_fd").ok());  // 1
+    CHECK_FALSE(MemdClient::open_file(sock_path, "/err_with_fd").ok());        // 2
+    CHECK_FALSE(MemdClient::open_file(sock_path, "/ok_no_fd").ok());           // 3
+    CHECK_FALSE(MemdClient::open_file(sock_path, "/ok_zero_fd").ok());         // 4
+
+    auto m1 = MemdClient::open_file(sock_path, "/ok_valid1");                  // 5
+    REQUIRE(m1.ok());
+    CHECK(m1.value().valid());
+    CHECK(m1.value().size() == 16u);
+    CHECK(std::string_view(reinterpret_cast<const char*>(m1.value().data()), 16u) == "VALINOR_MEMD_OK!");
+
+    auto m2 = MemdClient::open_file(sock_path, "/ok_valid2");                  // 6
+    REQUIRE(m2.ok());
+    CHECK(m2.value().valid());
+    // Move-assign over an active mapping -> triggers munmap + close on old mapping cleanly!
+    m1.value() = std::move(m2.value());
+    CHECK(m1.value().valid());
+    CHECK_FALSE(m2.value().valid());
+    CHECK(std::string_view(reinterpret_cast<const char*>(m1.value().data()), 16u) == "SECOND_MAPPED_FD");
+    m1.value().reset();
+    CHECK_FALSE(m1.value().valid());
+
+    auto st_ok = MemdClient::query_status(sock_path);                          // 7
+    REQUIRE(st_ok.ok());
+    CHECK(st_ok.value().total_resident_bytes == 4096u);
+    REQUIRE(st_ok.value().files.size() == 1u);
+    CHECK(st_ok.value().files[0].path == "/models/muse.gguf");
+
+    CHECK_FALSE(MemdClient::query_status(sock_path).ok());                     // 8
+    CHECK_FALSE(MemdClient::open_file(sock_path, "/err_no_fd").ok());          // 9
+
+    srv.join();
+#endif
+}
+
+TEST_CASE("WP1.10B Zone 1: ServerScheduler exhaustive branches (null runner, drafter, grammar, errors, cancel)") {
+    // 1. Null runner + null runtime_config + empty model_id fallback
+    {
+        Tokenizer tok = make_test_bpe_tokenizer();
+        auto tmpl = ChatTemplateEngine::create("{{ bos_token }}", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl.ok());
+        SchedulerConfig scfg{};
+        scfg.enable_grammar_cache = false;
+        ServerScheduler null_sched(scfg, nullptr, nullptr, std::move(tok), std::move(tmpl.value()), nullptr, nullptr);
+        CHECK(null_sched.model_id() == "valinor-model");
+        CHECK(null_sched.architecture() == "unknown");
+        CHECK(null_sched.max_ctx() == 0u);
+        CHECK(null_sched.world_size() == 1u);
+
+        ReconfigureActions ra{};
+        ra.reset_metrics = true;
+        CHECK(null_sched.apply_reconfigure(ra).ok());
+
+        null_sched.start();
+        null_sched.start(); // Idempotent second start()
+        InferenceRequest r{};
+        r.protocol   = ApiProtocol::AnthropicMessages;
+        r.is_chat    = false;
+        r.raw_prompt = "hi";
+        CHECK_FALSE(null_sched.submit(r).wait_for_result().ok());
+        null_sched.stop();
+    }
+
+    // 2. Full scheduler with FakeClock, MockDrafter, auto_detect_parser, grammar cache,
+    //    ToolCall finish, prefill/decode errors, max_tokens=0, cancel pre-start/mid-decode, & stop() with queued job
+    {
+        Tokenizer tok = make_test_bpe_tokenizer();
+        const std::string tool_script =
+            " to=tool<|message|><atem:function_calls>"
+            "<atem:invoke name=\"ping\"><atem:parameter name=\"n\">1</atem:parameter></atem:invoke>"
+            "</atem:function_calls><|eom|><|eot|>";
+        auto tool_ids = tok.encode(tool_script, EncodeOptions{false, false, true});
+        REQUIRE(tool_ids.ok());
+
+        auto mock_runner = std::make_unique<MockRunner>(tool_ids.value());
+        MockRunner* raw_runner = mock_runner.get();
+        engine::runtime::VramTelemetry rvs{};
+        rvs.total_vram_used_bytes     = 1024u;
+        rvs.total_vram_capacity_bytes = 4096u;
+        raw_runner->mock_rank_vram.push_back(rvs);
+        raw_runner->spec_steps_val    = 10u;
+        raw_runner->spec_accepted_val = 40u;
+
+        auto mock_drafter = std::make_unique<MockDrafter>();
+        MockDrafter* raw_drafter = mock_drafter.get();
+
+        auto tmpl = ChatTemplateEngine::create("{{ bos_token }}<|start|>assistant to=", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl.ok());
+        RuntimeConfigStore rcfg;
+        rcfg.set_dev_reconfigure_enabled(true);
+        FakeClock clk;
+
+        SchedulerConfig scfg{};
+        scfg.model_id             = ""; // Auto-populates from runner_->spec().model_name
+        scfg.enable_grammar_cache = true;
+        scfg.auto_detect_parser   = true;
+
+        ServerScheduler sched(scfg, std::move(mock_runner), std::move(mock_drafter),
+                              std::move(tok), std::move(tmpl.value()), &rcfg, &clk);
+        CHECK(sched.model_id() == "mock-muse");
+        CHECK(sched.max_ctx() == 1024u);
+        sched.start();
+
+        // ToolCall streaming + explicit request_id & model + OpenAiResponses protocol
+        {
+            InferenceRequest req{};
+            req.protocol            = ApiProtocol::OpenAiResponses;
+            req.request_id          = "explicit-req-1";
+            req.model               = "explicit-model";
+            req.is_chat             = true;
+            req.stream              = true;
+            req.max_tokens          = 128u;
+            req.chat_input.messages = nlohmann::ordered_json::array({{{"role", "user"}, {"content", "ping"}}});
+            auto h = sched.submit(req);
+            bool saw_tool_delta = false;
+            bool done           = false;
+            StreamEvent ev{};
+            while (h.pop_event(ev)) {
+                if (ev.kind == StreamEvent::Kind::Delta && ev.delta.kind == DeltaKind::ToolCall) {
+                    saw_tool_delta = true;
+                } else if (ev.kind == StreamEvent::Kind::Completed) {
+                    done = true;
+                    CHECK(ev.result.request_id == "explicit-req-1");
+                    CHECK(ev.result.model == "explicit-model");
+                    CHECK(ev.result.finish_reason == "tool_calls");
+                    CHECK(ev.result.tool_calls.size() == 1u);
+                }
+            }
+            CHECK(saw_tool_delta);
+            CHECK(done);
+        }
+
+        // OpenAiResponses auto-id + valid grammar_spec + invalid grammar_spec
+        {
+            InferenceRequest r_gram_ok{};
+            r_gram_ok.protocol     = ApiProtocol::OpenAiResponses;
+            r_gram_ok.is_chat      = false;
+            r_gram_ok.raw_prompt   = "hi";
+            r_gram_ok.max_tokens   = 2u;
+            r_gram_ok.grammar_spec = engine::spec::GrammarSpec::json_builtin();
+            CHECK(sched.submit(r_gram_ok).wait_for_result().ok());
+
+            InferenceRequest r_gram_bad{};
+            r_gram_bad.protocol     = ApiProtocol::AnthropicMessages;
+            r_gram_bad.is_chat      = false;
+            r_gram_bad.raw_prompt   = "hi";
+            r_gram_bad.max_tokens   = 2u;
+            r_gram_bad.grammar_spec = engine::spec::GrammarSpec::ebnf("!!!invalid_ebnf$$$");
+            CHECK_FALSE(sched.submit(r_gram_bad).wait_for_result().ok());
+        }
+
+        // Reconfigure with clear_kv (resets drafter!) + profile_roofline_changed + reset_metrics underflow check
+        {
+            ReconfigureActions ra{};
+            ra.clear_kv                 = true;
+            ra.profile_roofline_changed = true;
+            ra.reset_metrics            = true;
+            REQUIRE(sched.apply_reconfigure(ra).ok());
+            CHECK(raw_drafter->reset_calls.load() >= 1u);
+
+            // Force spec counters lower than offset to exercise underflow guard in metrics_snapshot()
+            raw_runner->spec_steps_val    = 2u;
+            raw_runner->spec_accepted_val = 5u;
+            REQUIRE(sched.apply_reconfigure(ReconfigureActions{}).ok()); // Refreshes cached_tel_
+            const auto ms = sched.metrics_snapshot();
+            CHECK(ms.vram_used_bytes == 1024u);
+            CHECK(ms.vram_total_bytes == 4096u);
+            CHECK(ms.spec_steps_total == 2u);
+            CHECK(ms.spec_accepted_tokens_total == 5u);
+        }
+
+        // max_tokens == 0 -> t_first_ns == 0 & finish_reason == "stop"
+        {
+            InferenceRequest r0{};
+            r0.protocol   = ApiProtocol::OpenAiCompletions;
+            r0.is_chat    = false;
+            r0.raw_prompt = "hi";
+            r0.max_tokens = 0u;
+            auto res = sched.submit(r0).wait_for_result();
+            REQUIRE(res.ok());
+            CHECK(res.value().finish_reason == "stop");
+            CHECK(res.value().completion_tokens == 0u);
+        }
+
+        // Prefill error & decode error
+        {
+            raw_runner->fail_prefill = true;
+            InferenceRequest rp{};
+            rp.is_chat    = false;
+            rp.raw_prompt = "hi";
+            rp.max_tokens = 2u;
+            CHECK_FALSE(sched.submit(rp).wait_for_result().ok());
+            raw_runner->fail_prefill = false;
+
+            raw_runner->fail_decode = true;
+            CHECK_FALSE(sched.submit(rp).wait_for_result().ok());
+            raw_runner->fail_decode = false;
+        }
+
+        // Synchronized mid-decode cancel, pre-start cancel, & stop() with queued job (100% TSan-clean)
+        {
+            std::mutex              gate_mu;
+            std::condition_variable gate_cv;
+            bool                    entered_prefill = false;
+            bool                    release_prefill = false;
+            std::atomic<int>        decode_count{0};
+            std::atomic<JobHandle*> active_handle_ptr{nullptr};
+
+            raw_runner->on_prefill_hook = [&]() {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                entered_prefill = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&]() { return release_prefill; });
+            };
+            raw_runner->on_decode_hook = [&]() {
+                JobHandle* hp = active_handle_ptr.load(std::memory_order_acquire);
+                if (decode_count.fetch_add(1) == 0 && hp != nullptr) {
+                    hp->cancel();
+                }
+            };
+
+            InferenceRequest r_slow{};
+            r_slow.is_chat    = false;
+            r_slow.raw_prompt = "hi";
+            r_slow.max_tokens = 16u;
+            auto h1 = sched.submit(r_slow);
+            active_handle_ptr.store(&h1, std::memory_order_release);
+
+            // Wait until worker is inside h1's prefill
+            {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                gate_cv.wait(lk, [&]() { return entered_prefill; });
+            }
+
+            // Enqueue h2 and cancel it BEFORE worker picks it up -> hits pre-start cancel branch!
+            auto h2 = sched.submit(r_slow);
+            h2.cancel();
+
+            // Release h1 so it runs decode_step (cancels itself mid-decode!) and then processes cancelled h2
+            {
+                std::lock_guard<std::mutex> lk(gate_mu);
+                release_prefill = true;
+            }
+            gate_cv.notify_all();
+
+            CHECK(h1.wait_for_result().ok());
+            CHECK_FALSE(h2.wait_for_result().ok());
+
+            // Now test stop() draining a still-queued job cleanly (100% deterministic, zero sleep race)
+            entered_prefill = false;
+            release_prefill = false;
+            active_handle_ptr.store(nullptr, std::memory_order_release);
+            raw_runner->on_decode_hook = nullptr;
+            raw_runner->on_prefill_hook = [&]() {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                entered_prefill = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&]() { return release_prefill; });
+            };
+
+            auto h3 = sched.submit(r_slow);
+            {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                gate_cv.wait(lk, [&]() { return entered_prefill; });
+            }
+            auto h4 = sched.submit(r_slow);
+            std::thread releaser([&]() {
+                while (!h4.is_cancelled()) {
+                    std::this_thread::yield();
+                }
+                std::lock_guard<std::mutex> lk(gate_mu);
+                release_prefill = true;
+                gate_cv.notify_all();
+            });
+            sched.stop();
+            releaser.join();
+            CHECK_FALSE(h4.wait_for_result().ok());
+            (void)h3.wait_for_result();
+        }
+    }
+
+    // 3. Chat template error, empty prompt fallback (bos < 0 & bos >= 0), trailing partial UTF-8 flush, & raw vocab grammar cache
+    {
+        TokenizerSpec sp{};
+        sp.model         = TokenizerModel::SentencePiece;
+        sp.tokens        = {"a", "\xC3"}; // Incomplete 2-byte UTF-8 sequence to trigger detok.flush()!
+        sp.token_types   = {1, 1};
+        sp.bos_token_id  = -1;
+        sp.add_bos_token = false;
+        auto tok_res = Tokenizer::from_spec(std::move(sp));
+        REQUIRE(tok_res.ok());
+
+        auto bad_tmpl = ChatTemplateEngine::create("{{ raise_exception('render_boom') }}");
+        REQUIRE(bad_tmpl.ok());
+
+        auto mr = std::make_unique<MockRunner>(std::vector<int32_t>{1});
+        SchedulerConfig scfg{};
+        scfg.enable_grammar_cache = true;
+        ServerScheduler sched(scfg, std::move(mr), nullptr, std::move(tok_res.value()), std::move(bad_tmpl.value()), nullptr);
+        sched.start();
+
+        // Chat template render failure
+        InferenceRequest r_chat{};
+        r_chat.is_chat             = true;
+        r_chat.chat_input.messages = nlohmann::ordered_json::array({{{"role", "user"}, {"content", "hi"}}});
+        CHECK_FALSE(sched.submit(r_chat).wait_for_result().ok());
+
+        // Empty raw_prompt with add_bos=false & bos_token_id=-1 -> fallback token 0 + partial UTF-8 detok.flush()!
+        InferenceRequest r_empty{};
+        r_empty.is_chat    = false;
+        r_empty.raw_prompt = "";
+        r_empty.max_tokens = 1u;
+        auto res = sched.submit(r_empty).wait_for_result();
+        REQUIRE(res.ok());
+        CHECK(res.value().content == "\xEF\xBF\xBD");
+
+        sched.stop();
+    }
+}
+
+TEST_CASE("WP1.10B Zone 1: Tokenizer, ChatTemplate, OutputParser, ApiKeys & Reconfigure branch sweep") {
+    // 1. Tokenizer: primary GGUF wire namespace keys, all model/pre variants, <0x..> edge cases, contractions, invalid UTF-8
+    {
+        auto make_wire_kv = [](std::string model, std::string pre) {
+            static constexpr char kWireNs[4] = {'g', 'g', 'm', 'l'};
+            const std::string pfx = std::string("tokenizer.") + std::string(kWireNs, 4u) + ".";
+            core::GgufFile g{};
+            auto str_kv = [](std::string s) { return core::GgufValue{core::GgufValueType::String, std::move(s)}; };
+            auto i32_kv = [](int32_t x) { return core::GgufValue{core::GgufValueType::Int32, x}; };
+            g.kv[pfx + "model"]        = str_kv(std::move(model));
+            g.kv[pfx + "pre"]          = str_kv(std::move(pre));
+            g.kv[pfx + "bos_token_id"] = i32_kv(0);
+            g.kv[pfx + "eos_token_id"] = i32_kv(1);
+            core::GgufArray toks;
+            toks.element_type = core::GgufValueType::String;
+            for (const char* s : {"<s>", "</s>", "<|eom|>", "<|eot|>", "<0X0a>", "<0x1G>", "<0xG1>", "<0x123>", "<0x12", "a"}) {
+                toks.elements.push_back(str_kv(s));
+            }
+            toks.element_count     = toks.elements.size();
+            g.kv[pfx + "tokens"]   = core::GgufValue{core::GgufValueType::Array, toks};
+            return g;
+        };
+
+        auto t1 = Tokenizer::from_gguf_file(make_wire_kv("bpe", "inkling2"));
+        REQUIRE(t1.ok());
+        CHECK(t1.value().model_type() == TokenizerModel::ByteBpe);
+        CHECK(t1.value().pre_tokenizer() == PreTokenizerKind::Inkling2);
+        CHECK(t1.value().decode_token_bytes(4, false) == "\n");
+        CHECK(t1.value().is_eog(2, true));  // eom_token_id
+        CHECK(t1.value().is_eog(3, false)); // eot_token_id
+
+        auto t2 = Tokenizer::from_gguf_file(make_wire_kv("", "llama4"));
+        REQUIRE(t2.ok());
+        CHECK(t2.value().model_type() == TokenizerModel::ByteBpe);
+        CHECK(t2.value().pre_tokenizer() == PreTokenizerKind::Llama3);
+
+        auto t3 = Tokenizer::from_gguf_file(make_wire_kv("spm", "llama-bpe"));
+        REQUIRE(t3.ok());
+        CHECK(t3.value().model_type() == TokenizerModel::SentencePiece);
+        CHECK(t3.value().pre_tokenizer() == PreTokenizerKind::Llama3);
+
+        auto t4 = Tokenizer::from_gguf_file(make_wire_kv("unigram", "smaug-bpe"));
+        REQUIRE(t4.ok());
+        CHECK(t4.value().model_type() == TokenizerModel::SentencePiece);
+        CHECK(t4.value().pre_tokenizer() == PreTokenizerKind::Llama3);
+
+        auto t5 = Tokenizer::from_gguf_file(make_wire_kv("bpe", "deepseek-r1-qwen"));
+        REQUIRE(t5.ok());
+        CHECK(t5.value().model_type() == TokenizerModel::ByteBpe);
+        CHECK(t5.value().pre_tokenizer() == PreTokenizerKind::Qwen2);
+
+        // Contractions at end of string + uppercase + invalid UTF-8 sequences in pretokenize_dfa
+        for (const std::string& sample : {
+                 std::string("a'"),
+                 std::string("a'r"),
+                 std::string("a'v"),
+                 std::string("a'l"),
+                 std::string("I'S I'T I'M I'D WE'RE THEY'VE YOU'LL"),
+                 std::string("\xC2\x20\xE0\x80\x80\xED\xA0\x80\xE2\x82\x20\xF0\x80\x80\x80\xF4\x90\x80\x80\xF0\x9F\x98\x20\x80"),
+             }) {
+            const auto pcs = pretokenize_dfa(sample, PreTokenizerKind::Inkling2);
+            std::string joined;
+            for (auto sv : pcs) joined.append(sv);
+            CHECK(joined == sample);
+        }
+    }
+
+    // 2. ChatTemplateEngine: Muse ATEM detection, tools/reasoning_effort/response_format/epoch_override,
+    //    sameas spacing, {%- generation %} / {%- endgeneration -%}, fallback array content & object tool args
+    {
+        CHECK(preprocess_jinja_template("x   is sameas true {%- generation %}a{%- endgeneration -%}").find("a") != std::string::npos);
+
+        auto atem_t = ChatTemplateEngine::create(
+            "{{ bos_token }}<|start|>assistant to={{ reasoning_effort }}|{{ tools | length }}|{{ strftime_now('%Y') }}",
+            "<B>", "<E>");
+        REQUIRE(atem_t.ok());
+        CHECK(atem_t.value().recommended_parser_format() == ParserFormat::MuseAtem);
+
+        ChatTemplateInput ci{};
+        ci.messages = nlohmann::ordered_json::array({
+            {
+                {"role", "assistant"},
+                {"tool_calls", nlohmann::ordered_json::array({
+                    {{"id", "1"}, {"function", "not_obj"}},
+                    {{"id", "2"}, {"function", {{"name", "f"}, {"arguments", {{"x", 1}}}}}},
+                })},
+            },
+        });
+        ci.tools                  = nlohmann::ordered_json::array({{{"type", "function"}, {"function", {{"name", "f"}}}}});
+        ci.reasoning_effort       = "high";
+        ci.response_format        = {{"type", "json_object"}};
+        ci.epoch_seconds_override = 1704067200LL; // 2024-01-01T00:00:00Z
+        auto r = atem_t.value().render(ci);
+        REQUIRE(r.ok());
+        CHECK(r.value().find("to=high|1|2024") != std::string::npos);
+
+        // Fallback renderer with array content (including non-object & non-string parts) + missing content
+        auto fb = ChatTemplateEngine::create("", "", "");
+        REQUIRE(fb.ok());
+        ChatTemplateInput fci{};
+        fci.messages = nlohmann::ordered_json::array({
+            {{"role", "user"}},
+            {{"role", "user"}, {"content", nlohmann::ordered_json::array({
+                42, {{"no_text", 1}}, {{"text", 99}}, {{"text", "hello"}},
+            })}},
+        });
+        CHECK(fb.value().render(fci).value().find("hello") != std::string::npos);
+    }
+
+    // 3. OutputParser: lowercase hex, invalid entities, malformed ATEM XML/JSON, commentary-as-reasoning
+    {
+        CHECK(unescape_xml_entities("&#x1f600;&#x110000;&#x;&#9a;&#;&lt;&gt;&amp;&quot;&apos;") ==
+              "\xF0\x9F\x98\x80&#x110000;&#x;&#9a;&#;<>&\"'");
+
+        StreamingOutputParser p_comm(OutputParserConfig{ParserFormat::MuseAtem, 0u, false});
+        (void)p_comm.feed(" to=commentary<|message|>thinking");
+        CHECK(p_comm.in_reasoning());
+
+        StreamingOutputParser p_bad(OutputParserConfig{ParserFormat::MuseAtem});
+        const auto d_empty = p_bad.feed(" to=tool<|message|><|eom|>");
+        CHECK(d_empty.empty());
+        const auto d_bad_xml = p_bad.feed(
+            "<|start|>assistant to=tool<|message|><atem:function_calls>"
+            "<atem:invoke _name=\"skip\" name><atem:parameter name=\"a\">[1,2]</atem:parameter>"
+            "<atem:parameter name=\"b\">{bad</atem:parameter>"
+            "<atem:parameter name=\"c\">1E+2</atem:parameter>"
+            "<atem:parameter name=\"d\">unclosed"
+            "<atem:parameter name=\"e\""
+            "</atem:invoke><atem:invoke name=\"unclosed_hdr\"<|eom|>"
+            "<|start|>assistant to=tool<|message|>[1,2]<|eom|>"
+            "<|start|>assistant to=tool<|message|>{\"only_key\":1}<|eom|>");
+        CHECK(d_bad_xml.size() >= 1u);
+    }
+
+    // 4. ApiKeyStore: default clock/fs fallback, empty inline name, file deleted between checks
+    {
+        ApiKeyStore default_store;
+        default_store.set_inline_key("sk-def", "");
+        CHECK(default_store.auth_enabled());
+        CHECK(default_store.key_count() == 1u);
+        CHECK(default_store.authorize("Bearer sk-def", "").key_name == "default");
+        default_store.set_inline_key("", "");
+        CHECK_FALSE(default_store.auth_enabled());
+
+        FakeFs    fs;
+        FakeClock clk;
+        const std::filesystem::path kf = "/vanish.txt";
+        fs.put(kf, "k1:v1\n\n  \n", 10);
+        ApiKeyStore store(&fs, &clk);
+        REQUIRE(store.configure_key_file(kf, 0).ok());
+        fs.files.erase(kf.string()); // Disappears -> mtime_ns fails!
+        CHECK_FALSE(store.reload_if_changed(false).ok());
+    }
+
+    // 5. RuntimeConfigStore: all valid reasoning_effort values, unchanged fields, bool false env, bad action flags
+    {
+        RuntimeConfigStore store;
+        store.set_dev_reconfigure_enabled(true);
+        for (const char* eff : {"low", "medium", "high", "xhigh"}) {
+            REQUIRE(store.apply_json({{"reasoning_effort", eff}}).ok());
+        }
+        // Apply identical values to exercise false branch of != checks + false bool env
+        REQUIRE(store.apply_json({
+            {"no_graphs", false},
+            {"draft_n_max", 15},
+            {"tree_alpha", 0.7},
+            {"tree_min_p", 0.02},
+            {"loop_count", 1},
+            {"env", {{"OFF_FLAG", false}}},
+        }).ok());
+        CHECK(store.to_json()["env"]["OFF_FLAG"] == "0");
+
+        // All remaining invalid validation branches
+        for (const auto& bad : std::vector<nlohmann::json>{
+                 {{"reasoning_budget", "bad"}},
+                 {{"default_top_p", 1.5}},
+                 {{"default_top_k", "bad"}},
+                 {{"default_min_p", -0.1}},
+                 {{"draft_n_max", 0}},
+                 {{"tree_alpha", 1.5}},
+                 {{"tree_min_p", 1.5}},
+                 {{"decode_deadline_ms", "bad"}},
+                 {{"loop_count", "bad"}},
+                 {{"clear_kv", "yes"}},
+                 {{"clear_prompt_cache", 1}},
+                 {{"reset_metrics", 1}},
+             }) {
+            CHECK_FALSE(store.apply_json(bad).ok());
+        }
     }
 }

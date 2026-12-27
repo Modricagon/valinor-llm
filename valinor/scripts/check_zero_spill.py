@@ -394,6 +394,22 @@ test.hip:99:1: remark:     ScratchSize [bytes/lane/workitem]: 64 [-Rpass-analysi
     return 0
 
 
+BINARY_SUFFIXES = {".hsaco", ".co", ".o", ".obj", ".a", ".lib", ".so", ".dll", ".exe"}
+BINARY_MAGICS = (b"\x7fELF", b"MZ", b"!<arch>\n", BUNDLE_MAGIC, b"CCOB")
+
+
+def is_binary_object(path: pathlib.Path) -> bool:
+    """Detect ELF/PE/archive/HSACO/bundle files even when Linux executables have no suffix."""
+    if path.suffix.lower() in BINARY_SUFFIXES:
+        return True
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(32)
+    except OSError:
+        return False
+    return any(head.startswith(m) for m in BINARY_MAGICS)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Valinor ADR-0003 Zero-Spill Kernel Checker")
     parser.add_argument("--input", type=pathlib.Path, action="append", default=[], help="Log file or .hsaco/ELF binary to inspect")
@@ -415,7 +431,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not path.is_file():
             print(f"[check_zero_spill] ERROR: file not found: {path}", file=sys.stderr)
             return 2
-        if path.suffix.lower() in {".hsaco", ".co", ".o", ".obj", ".a", ".lib", ".so", ".dll", ".exe"}:
+        if is_binary_object(path):
             text = extract_code_object_metadata(path, args.llvm_bin)
         else:
             text = path.read_text(encoding="utf-8", errors="replace")

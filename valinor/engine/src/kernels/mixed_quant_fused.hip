@@ -512,11 +512,11 @@ __global__ void k_mixed_qkvg_decode_t1(
     }
 }
 
-__launch_bounds__(64)
+__launch_bounds__(128)
 __global__ void k_mixed_qkvg_decode_wmma(
     QkvgLaunchPack pack,
     const _Float16* __restrict__ x_f16) {
-    __shared__ float lds_red[16][32];
+    __shared__ float lds_red[3][16][32];
     const uint32_t mat_id     = select_qkvg_mat(pack, blockIdx.x);
     const auto&    mat        = pack.mats[mat_id];
     const uint32_t local_tile = blockIdx.x - mat.tile_offset;
@@ -695,7 +695,7 @@ core::Status launch_mixed_qkvg_f16(
         hipLaunchKernelGGL(
             k_mixed_qkvg_decode_wmma,
             dim3(pack.total_row_tiles, pack.split_k),
-            dim3(64u),
+            dim3(128u),
             0,
             stream.native_handle(),
             pack, x_ptr);

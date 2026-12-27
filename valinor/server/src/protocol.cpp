@@ -893,10 +893,11 @@ nlohmann::json format_models_json(
         {"object", "list"},
         {"data", nlohmann::json::array({
             nlohmann::json{
-                {"id",       std::string(model_id)},
-                {"object",   "model"},
-                {"created",  created_unix},
-                {"owned_by", "valinor-native"},
+                {"id",            std::string(model_id)},
+                {"object",        "model"},
+                {"created",       created_unix},
+                {"owned_by",      "valinor-native"},
+                {"max_model_len", max_ctx},
                 {"meta", {
                     {"architecture", std::string(architecture)},
                     {"context_length", max_ctx},

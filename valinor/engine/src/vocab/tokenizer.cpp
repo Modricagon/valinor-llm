@@ -385,8 +385,9 @@ std::vector<std::string_view> pretokenize_dfa(
     }
     pieces.reserve(text.size() / 4u + 4u);
 
-    const bool is_default = (kind == PreTokenizerKind::DefaultGpt2);
-    const bool case_ins   = !is_default;
+    const bool is_default  = (kind == PreTokenizerKind::DefaultGpt2);
+    const bool is_inkling2 = (kind == PreTokenizerKind::Inkling2);
+    const bool case_ins    = !is_default;
     const size_t max_num_chunk =
         (kind == PreTokenizerKind::Qwen2)
             ? 1u
@@ -395,17 +396,20 @@ std::vector<std::string_view> pretokenize_dfa(
     size_t pos = 0u;
     const size_t n = text.size();
     while (pos < n) {
-        // 1. Contractions ('s, 't, 're, 've, 'm, 'll, 'd)
-        if (const size_t clen = match_contraction_len(text, pos, case_ins); clen > 0u) {
-            pieces.push_back(text.substr(pos, clen));
-            pos += clen;
-            continue;
+        // 1. Standalone leading contractions ('s, 't, 're, 've, 'm, 'll, 'd)
+        if (!is_inkling2) {
+            if (const size_t clen = match_contraction_len(text, pos, case_ins); clen > 0u) {
+                pieces.push_back(text.substr(pos, clen));
+                pos += clen;
+                continue;
+            }
         }
 
         const auto d0      = decode_utf8_at(text, pos);
         const CharClass c0 = classify_cp(d0.codepoint, d0.valid);
 
         // 2. Letters: [^\r\n\p{L}\p{N}]?\p{L}+  (or ' '?\p{L}+ for default GPT-2)
+        //    Inkling2 attaches trailing English contractions ('s|'t|'re|'ve|'m|'ll|'d) to the word.
         if (c0 == CharClass::Letter) {
             size_t end = pos + d0.length;
             while (end < n) {
@@ -414,6 +418,9 @@ std::vector<std::string_view> pretokenize_dfa(
                     break;
                 }
                 end += dn.length;
+            }
+            if (is_inkling2) {
+                end += match_contraction_len(text, end, true);
             }
             pieces.push_back(text.substr(pos, end - pos));
             pos = end;
@@ -435,6 +442,9 @@ std::vector<std::string_view> pretokenize_dfa(
                         break;
                     }
                     end += dn.length;
+                }
+                if (is_inkling2) {
+                    end += match_contraction_len(text, end, true);
                 }
                 pieces.push_back(text.substr(pos, end - pos));
                 pos = end;

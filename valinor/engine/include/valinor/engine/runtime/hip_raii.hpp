@@ -235,7 +235,8 @@ public:
 
     [[nodiscard]] static core::Result<HipDeviceBuffer> allocate(
         size_t size_bytes,
-        int device_id = -1);
+        int device_id = -1,
+        bool uncached = false);
 
     [[nodiscard]] core::Status free();
 
