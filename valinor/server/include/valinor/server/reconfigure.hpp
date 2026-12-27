@@ -1,0 +1,68 @@
+#pragma once
+
+#include "valinor/core/result.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <map>
+#include <shared_mutex>
+#include <string>
+
+namespace valinor::server {
+
+// ---------------------------------------------------------------------------
+// Live Runtime Configuration & /dev/reconfigure Control Contract (ADR-0007, ADR-0009)
+//   - Opt-in via --enable-dev-reconfigure or VALINOR_DEV_RECONFIGURE=1 (403 when off)
+//   - Thread-safe atomic/epoch snapshot reads & validated live JSON mutations
+//   - Signals runner actions (reset_graphs, clear_kv, clear_prompt_cache, reset_metrics)
+// ---------------------------------------------------------------------------
+
+struct RuntimeConfigSnapshot {
+    bool        dev_reconfigure_enabled = false;
+    uint64_t    generation              = 0u;
+    bool        no_graphs               = false;
+    std::string reasoning_effort        = "high";
+    uint32_t    reasoning_budget        = 0u;
+    float       default_temp            = 0.7f;
+    float       default_top_p           = 0.95f;
+    int32_t     default_top_k           = 0;
+    float       default_min_p           = 0.0f;
+    uint32_t    draft_n_max             = 15u;
+    float       tree_alpha              = 0.7f;
+    float       tree_min_p              = 0.02f;
+    uint32_t    decode_deadline_ms      = 0u;
+    uint32_t    loop_count              = 1u;
+    bool        profile_roofline        = false;
+    std::map<std::string, std::string> env_overrides;
+};
+
+struct ReconfigureActions {
+    bool reset_graphs        = false;
+    bool clear_kv            = false;
+    bool clear_prompt_cache  = false;
+    bool reset_metrics       = false;
+    bool graphs_toggled      = false;
+    bool loop_count_changed  = false;
+    bool tree_config_changed = false;
+};
+
+class RuntimeConfigStore {
+public:
+    explicit RuntimeConfigStore(RuntimeConfigSnapshot initial = {});
+
+    [[nodiscard]] RuntimeConfigSnapshot snapshot() const;
+    void                                reset(RuntimeConfigSnapshot next);
+    [[nodiscard]] bool                  dev_reconfigure_enabled() const noexcept;
+    void                                set_dev_reconfigure_enabled(bool enabled) noexcept;
+
+    [[nodiscard]] nlohmann::json to_json() const;
+
+    [[nodiscard]] core::Result<ReconfigureActions> apply_json(const nlohmann::json& body);
+
+private:
+    mutable std::shared_mutex mu_;
+    RuntimeConfigSnapshot     cfg_{};
+};
+
+} // namespace valinor::server

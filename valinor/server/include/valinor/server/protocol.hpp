@@ -1,0 +1,185 @@
+#pragma once
+
+#include "valinor/core/result.hpp"
+#include "valinor/engine/spec/grammar_sampler.hpp"
+#include "valinor/server/chat_template.hpp"
+#include "valinor/server/output_parser.hpp"
+#include "valinor/server/reconfigure.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace valinor::server {
+
+// ---------------------------------------------------------------------------
+// Multi-Protocol Request/Response & Control-Plane Formatters (ADR-0007, ADR-0009)
+//   Pure C++20 Zone 1 logic backing:
+//     - OpenAI: /v1/models, /v1/completions, /v1/chat/completions
+//     - Anthropic: /v1/messages (thinking + tool_use + cache_control)
+//     - OpenAI Responses: /v1/responses (input items + text.format + reasoning)
+//     - Control Plane: /health, /metrics (Prometheus), /api/snapshot
+// ---------------------------------------------------------------------------
+
+enum class ApiProtocol : uint8_t {
+    OpenAiCompletions     = 0,
+    OpenAiChatCompletions = 1,
+    AnthropicMessages     = 2,
+    OpenAiResponses       = 3,
+};
+
+struct InferenceRequest {
+    ApiProtocol                                protocol                 = ApiProtocol::OpenAiChatCompletions;
+    std::string                                request_id;
+    std::string                                model;
+    std::string                                api_key_name             = "anonymous";
+    bool                                       stream                   = false;
+    bool                                       is_chat                  = true;
+    std::string                                raw_prompt;
+    std::vector<int32_t>                       raw_prompt_tokens;
+    ChatTemplateInput                          chat_input{};
+    bool                                       has_ephemeral_cache_hint = false;
+    bool                                       has_vision_inputs        = false;
+    uint32_t                                   max_tokens               = 256u;
+    engine::spec::ExtendedSamplingConfig       sampling{};
+    std::vector<std::string>                   stop_sequences;
+    std::optional<engine::spec::GrammarSpec>   grammar_spec;
+    uint32_t                                   reasoning_budget_tokens  = 0u;
+    std::optional<uint32_t>                    loop_count_override;
+    std::string                                tool_choice              = "auto";
+};
+
+struct TokenLogprobEntry {
+    std::string token;
+    int32_t     token_id = -1;
+    float       logprob  = 0.0f;
+    std::vector<std::pair<std::string, float>> top_alternatives;
+};
+
+struct InferenceResult {
+    std::string                    request_id;
+    std::string                    model;
+    int64_t                        created_unix         = 0;
+    std::string                    content;
+    std::string                    reasoning_content;
+    std::vector<ToolCallDelta>     tool_calls;
+    std::string                    finish_reason        = "stop"; // "stop" | "length" | "tool_calls"
+    uint32_t                       prompt_tokens        = 0u;
+    uint32_t                       completion_tokens    = 0u;
+    uint32_t                       prefix_cached_tokens = 0u;
+    double                         prompt_ms            = 0.0;
+    double                         predicted_ms         = 0.0;
+    std::vector<TokenLogprobEntry> logprobs;
+};
+
+enum class SlotPhase : uint8_t {
+    Idle    = 0,
+    Prefill = 1,
+    Decode  = 2,
+};
+
+[[nodiscard]] std::string_view slot_phase_name(SlotPhase phase) noexcept;
+
+struct SlotSnapshot {
+    uint32_t    slot_id          = 0u;
+    SlotPhase   phase            = SlotPhase::Idle;
+    std::string request_id;
+    std::string api_key_name;
+    uint32_t    prompt_tokens    = 0u;
+    uint32_t    prompt_processed = 0u;
+    uint32_t    generated_tokens = 0u;
+    double      prompt_tok_per_s = 0.0;
+    double      decode_tok_per_s = 0.0;
+    double      spec_tok_per_upd = 0.0;
+    bool        has_vision       = false;
+};
+
+struct ServerMetricsSnapshot {
+    std::string               model_id;
+    std::string               architecture;
+    uint32_t                  world_size                 = 1u;
+    uint64_t                  requests_total             = 0u;
+    uint64_t                  prompt_tokens_total        = 0u;
+    uint64_t                  generated_tokens_total     = 0u;
+    uint64_t                  spec_accepted_tokens_total = 0u;
+    uint64_t                  spec_steps_total           = 0u;
+    uint32_t                  kv_blocks_used             = 0u;
+    uint32_t                  kv_blocks_total            = 0u;
+    uint64_t                  vram_used_bytes            = 0u;
+    uint64_t                  vram_total_bytes           = 0u;
+    uint64_t                  ram_used_bytes             = 0u;
+    uint64_t                  prompt_cache_hits          = 0u;
+    uint64_t                  prompt_cache_entries       = 0u;
+    uint64_t                  prompt_cache_evictions     = 0u;
+    uint64_t                  ephemeral_cache_hints      = 0u;
+    uint64_t                  queued_requests            = 0u;
+    std::vector<SlotSnapshot> slots;
+};
+
+// --- Pure Request Parsers ---
+[[nodiscard]] core::Result<InferenceRequest> parse_openai_completions_request(
+    const nlohmann::json& body,
+    const RuntimeConfigSnapshot& defaults,
+    std::string_view default_model);
+
+[[nodiscard]] core::Result<InferenceRequest> parse_openai_chat_request(
+    const nlohmann::json& body,
+    const RuntimeConfigSnapshot& defaults,
+    std::string_view default_model);
+
+[[nodiscard]] core::Result<InferenceRequest> parse_anthropic_messages_request(
+    const nlohmann::json& body,
+    const RuntimeConfigSnapshot& defaults,
+    std::string_view default_model);
+
+[[nodiscard]] core::Result<InferenceRequest> parse_openai_responses_request(
+    const nlohmann::json& body,
+    const RuntimeConfigSnapshot& defaults,
+    std::string_view default_model);
+
+// --- Pure Non-Streaming Response Formatters ---
+[[nodiscard]] nlohmann::json format_openai_completions_json(const InferenceResult& res);
+[[nodiscard]] nlohmann::json format_openai_chat_json(const InferenceResult& res);
+[[nodiscard]] nlohmann::json format_anthropic_message_json(const InferenceResult& res);
+[[nodiscard]] nlohmann::json format_openai_responses_json(const InferenceResult& res);
+
+// --- Pure SSE Streaming Frame Formatters ---
+[[nodiscard]] std::string format_sse_data(const nlohmann::json& payload);
+[[nodiscard]] std::string format_sse_event(std::string_view event_name, const nlohmann::json& payload);
+[[nodiscard]] std::string format_openai_completion_chunk(
+    std::string_view request_id,
+    std::string_view model,
+    int64_t created_unix,
+    std::string_view text_delta,
+    const std::optional<std::string>& finish_reason = std::nullopt,
+    const InferenceResult* final_usage = nullptr);
+
+[[nodiscard]] std::string format_openai_chat_chunk(
+    std::string_view request_id,
+    std::string_view model,
+    int64_t created_unix,
+    const nlohmann::json& delta_obj,
+    const std::optional<std::string>& finish_reason = std::nullopt,
+    const InferenceResult* final_usage = nullptr);
+
+// --- Control-Plane Formatters ---
+[[nodiscard]] nlohmann::json format_health_json(
+    std::string_view model_id,
+    std::string_view architecture,
+    uint32_t world_size);
+
+[[nodiscard]] nlohmann::json format_models_json(
+    std::string_view model_id,
+    std::string_view architecture,
+    uint32_t max_ctx,
+    int64_t created_unix);
+
+[[nodiscard]] std::string format_prometheus_metrics(const ServerMetricsSnapshot& m);
+[[nodiscard]] nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m);
+[[nodiscard]] nlohmann::json format_error_json(std::string_view error_type, std::string_view message);
+
+} // namespace valinor::server

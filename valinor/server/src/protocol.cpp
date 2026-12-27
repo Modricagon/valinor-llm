@@ -1,0 +1,988 @@
+#include "valinor/server/protocol.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <sstream>
+#include <string>
+
+namespace valinor::server {
+
+namespace {
+
+nlohmann::ordered_json to_ordered(const nlohmann::json& j) {
+    return nlohmann::ordered_json::parse(j.dump());
+}
+
+void apply_default_sampling(
+    engine::spec::ExtendedSamplingConfig& dst,
+    const RuntimeConfigSnapshot& defaults) {
+    dst.base.temperature = defaults.default_temp;
+    dst.base.top_p       = defaults.default_top_p;
+    dst.base.top_k       = defaults.default_top_k;
+    dst.base.min_p       = defaults.default_min_p;
+}
+
+core::Status parse_common_sampling(
+    const nlohmann::json& body,
+    InferenceRequest& req) {
+    if (body.contains("temperature") && body["temperature"].is_number()) {
+        req.sampling.base.temperature = std::max(0.0f, body["temperature"].get<float>());
+    }
+    if (body.contains("top_p") && body["top_p"].is_number()) {
+        req.sampling.base.top_p = std::clamp(body["top_p"].get<float>(), 0.0f, 1.0f);
+    }
+    if (body.contains("top_k") && body["top_k"].is_number_integer()) {
+        req.sampling.base.top_k = std::max(0, body["top_k"].get<int32_t>());
+    }
+    if (body.contains("min_p") && body["min_p"].is_number()) {
+        req.sampling.base.min_p = std::clamp(body["min_p"].get<float>(), 0.0f, 1.0f);
+    }
+    if (body.contains("repeat_penalty") && body["repeat_penalty"].is_number()) {
+        req.sampling.base.repeat_penalty = std::max(0.1f, body["repeat_penalty"].get<float>());
+    }
+    if (body.contains("presence_penalty") && body["presence_penalty"].is_number()) {
+        req.sampling.base.presence_penalty = body["presence_penalty"].get<float>();
+    }
+    if (body.contains("frequency_penalty") && body["frequency_penalty"].is_number()) {
+        req.sampling.base.frequency_penalty = body["frequency_penalty"].get<float>();
+    }
+    if (body.contains("seed") && body["seed"].is_number_integer()) {
+        req.sampling.base.rng_seed = static_cast<uint64_t>(body["seed"].get<int64_t>());
+    }
+    if (body.contains("stream") && body["stream"].is_boolean()) {
+        req.stream = body["stream"].get<bool>();
+    }
+    if (body.contains("loop_count") && body["loop_count"].is_number_integer()) {
+        const int64_t lc = body["loop_count"].get<int64_t>();
+        if (lc < 1) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "loop_count must be >= 1");
+        }
+        req.loop_count_override = static_cast<uint32_t>(lc);
+    }
+    if (body.contains("logit_bias") && body["logit_bias"].is_object()) {
+        for (auto it = body["logit_bias"].begin(); it != body["logit_bias"].end(); ++it) {
+            if (!it.value().is_number()) continue;
+            try {
+                const int32_t tid = std::stoi(it.key());
+                req.sampling.logit_bias[tid] = it.value().get<float>();
+            } catch (...) {
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    "invalid token id in logit_bias: " + it.key());
+            }
+        }
+    }
+    if (body.contains("logprobs")) {
+        if (body["logprobs"].is_boolean() && body["logprobs"].get<bool>()) {
+            req.sampling.top_logprobs = std::max<uint32_t>(req.sampling.top_logprobs, 1u);
+        } else if (body["logprobs"].is_number_integer() && body["logprobs"].get<int64_t>() > 0) {
+            req.sampling.top_logprobs = static_cast<uint32_t>(
+                std::min<int64_t>(body["logprobs"].get<int64_t>(), 20));
+        }
+    }
+    if (body.contains("top_logprobs") && body["top_logprobs"].is_number_integer() &&
+        body["top_logprobs"].get<int64_t>() > 0) {
+        req.sampling.top_logprobs = static_cast<uint32_t>(
+            std::min<int64_t>(body["top_logprobs"].get<int64_t>(), 20));
+    }
+    if (body.contains("stop")) {
+        if (body["stop"].is_string()) {
+            const std::string s = body["stop"].get<std::string>();
+            if (!s.empty()) req.stop_sequences.push_back(s);
+        } else if (body["stop"].is_array()) {
+            for (const auto& item : body["stop"]) {
+                if (item.is_string()) {
+                    const std::string s = item.get<std::string>();
+                    if (!s.empty()) req.stop_sequences.push_back(s);
+                }
+            }
+        }
+    }
+    return core::Status::Ok();
+}
+
+core::Status parse_response_format_grammar(
+    const nlohmann::json& rf,
+    InferenceRequest& req) {
+    if (!rf.is_object()) {
+        return core::Status::Ok();
+    }
+    req.chat_input.response_format = to_ordered(rf);
+    const std::string type = rf.value("type", std::string{});
+    if (type == "json_object") {
+        req.grammar_spec = engine::spec::GrammarSpec::json_builtin();
+    } else if (type == "json_schema") {
+        const nlohmann::json* schema_obj = nullptr;
+        if (rf.contains("json_schema") && rf["json_schema"].is_object() &&
+            rf["json_schema"].contains("schema") && rf["json_schema"]["schema"].is_object()) {
+            schema_obj = &rf["json_schema"]["schema"];
+        } else if (rf.contains("schema") && rf["schema"].is_object()) {
+            schema_obj = &rf["schema"];
+        }
+        if (schema_obj == nullptr) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "response_format json_schema missing schema object");
+        }
+        req.grammar_spec = engine::spec::GrammarSpec::json_schema(schema_obj->dump());
+    }
+    return core::Status::Ok();
+}
+
+nlohmann::json build_timings_json(const InferenceResult& res) {
+    const double prompt_per_sec =
+        (res.prompt_ms > 0.0) ? (static_cast<double>(res.prompt_tokens) * 1000.0 / res.prompt_ms) : 0.0;
+    const double pred_per_sec =
+        (res.predicted_ms > 0.0) ? (static_cast<double>(res.completion_tokens) * 1000.0 / res.predicted_ms) : 0.0;
+    const double pred_per_tok_ms =
+        (res.completion_tokens > 0u) ? (res.predicted_ms / static_cast<double>(res.completion_tokens)) : 0.0;
+    return nlohmann::json{
+        {"cache_n",                res.prefix_cached_tokens},
+        {"prompt_n",               res.prompt_tokens},
+        {"prompt_ms",              res.prompt_ms},
+        {"prompt_per_second",      prompt_per_sec},
+        {"predicted_n",            res.completion_tokens},
+        {"predicted_ms",           res.predicted_ms},
+        {"predicted_per_token_ms", pred_per_tok_ms},
+        {"predicted_per_second",   pred_per_sec},
+    };
+}
+
+std::string map_anthropic_stop_reason(std::string_view finish_reason) {
+    if (finish_reason == "tool_calls") return "tool_use";
+    if (finish_reason == "length")     return "max_tokens";
+    return "end_turn";
+}
+
+} // namespace
+
+std::string_view slot_phase_name(SlotPhase phase) noexcept {
+    switch (phase) {
+        case SlotPhase::Idle:    return "idle";
+        case SlotPhase::Prefill: return "prefill";
+        case SlotPhase::Decode:  return "decode";
+    }
+    return "idle";
+}
+
+core::Result<InferenceRequest> parse_openai_completions_request(
+    const nlohmann::json& body,
+    const RuntimeConfigSnapshot& defaults,
+    std::string_view default_model) {
+    if (!body.is_object()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "request body must be a JSON object");
+    }
+    if (!body.contains("prompt")) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "missing required field: prompt");
+    }
+
+    InferenceRequest req{};
+    req.protocol = ApiProtocol::OpenAiCompletions;
+    req.is_chat  = false;
+    req.model    = body.value("model", std::string(default_model));
+    apply_default_sampling(req.sampling, defaults);
+
+    const auto& p = body["prompt"];
+    if (p.is_string()) {
+        req.raw_prompt = p.get<std::string>();
+    } else if (p.is_array() && !p.empty()) {
+        if (p[0].is_number_integer()) {
+            req.raw_prompt_tokens.reserve(p.size());
+            for (const auto& tok : p) {
+                if (!tok.is_number_integer()) {
+                    return core::Status::Error(core::ErrorCode::InvalidArgument, "prompt token array must contain integers");
+                }
+                req.raw_prompt_tokens.push_back(tok.get<int32_t>());
+            }
+        } else if (p[0].is_string()) {
+            req.raw_prompt = p[0].get<std::string>();
+        } else {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "unsupported prompt array element type");
+        }
+    } else {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "prompt must be a string or non-empty array");
+    }
+
+    if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
+        req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, body["max_tokens"].get<int64_t>()));
+    } else if (body.contains("n_predict") && body["n_predict"].is_number_integer()) {
+        req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, body["n_predict"].get<int64_t>()));
+    } else {
+        req.max_tokens = 128u;
+    }
+
+    if (auto st = parse_common_sampling(body, req); !st.ok()) {
+        return st;
+    }
+    if (body.contains("response_format")) {
+        if (auto st = parse_response_format_grammar(body["response_format"], req); !st.ok()) {
+            return st;
+        }
+    } else if (body.contains("json_schema") && body["json_schema"].is_object()) {
+        req.grammar_spec = engine::spec::GrammarSpec::json_schema(body["json_schema"].dump());
+    }
+
+    return req;
+}
+
+core::Result<InferenceRequest> parse_openai_chat_request(
+    const nlohmann::json& body,
+    const RuntimeConfigSnapshot& defaults,
+    std::string_view default_model) {
+    if (!body.is_object()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "request body must be a JSON object");
+    }
+    if (!body.contains("messages") || !body["messages"].is_array() || body["messages"].empty()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "messages must be a non-empty array");
+    }
+
+    InferenceRequest req{};
+    req.protocol                = ApiProtocol::OpenAiChatCompletions;
+    req.is_chat                 = true;
+    req.model                   = body.value("model", std::string(default_model));
+    req.reasoning_budget_tokens = defaults.reasoning_budget;
+    apply_default_sampling(req.sampling, defaults);
+
+    req.chat_input.messages              = to_ordered(body["messages"]);
+    req.chat_input.add_generation_prompt = true;
+    req.chat_input.reasoning_effort      = body.value("reasoning_effort", defaults.reasoning_effort);
+
+    if (body.contains("reasoning_budget") && body["reasoning_budget"].is_number_integer() &&
+        body["reasoning_budget"].get<int64_t>() >= 0) {
+        req.reasoning_budget_tokens = static_cast<uint32_t>(body["reasoning_budget"].get<int64_t>());
+    }
+    if (body.contains("tools") && body["tools"].is_array()) {
+        req.chat_input.tools = to_ordered(body["tools"]);
+    }
+    if (body.contains("tool_choice") && body["tool_choice"].is_string()) {
+        req.tool_choice = body["tool_choice"].get<std::string>();
+    }
+    if (body.contains("max_completion_tokens") && body["max_completion_tokens"].is_number_integer()) {
+        req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, body["max_completion_tokens"].get<int64_t>()));
+    } else if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
+        req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, body["max_tokens"].get<int64_t>()));
+    } else {
+        req.max_tokens = 256u;
+    }
+
+    if (auto st = parse_common_sampling(body, req); !st.ok()) {
+        return st;
+    }
+    if (body.contains("response_format")) {
+        if (auto st = parse_response_format_grammar(body["response_format"], req); !st.ok()) {
+            return st;
+        }
+    }
+    return req;
+}
+
+core::Result<InferenceRequest> parse_anthropic_messages_request(
+    const nlohmann::json& body,
+    const RuntimeConfigSnapshot& defaults,
+    std::string_view default_model) {
+    if (!body.is_object()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "request body must be a JSON object");
+    }
+    if (!body.contains("messages") || !body["messages"].is_array() || body["messages"].empty()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "messages must be a non-empty array");
+    }
+
+    InferenceRequest req{};
+    req.protocol                = ApiProtocol::AnthropicMessages;
+    req.is_chat                 = true;
+    req.model                   = body.value("model", std::string(default_model));
+    req.reasoning_budget_tokens = defaults.reasoning_budget;
+    apply_default_sampling(req.sampling, defaults);
+
+    if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
+        req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, body["max_tokens"].get<int64_t>()));
+    } else {
+        req.max_tokens = 256u;
+    }
+
+    nlohmann::ordered_json msgs = nlohmann::ordered_json::array();
+
+    // Translate Anthropic `system` (string OR array of blocks with cache_control)
+    if (body.contains("system")) {
+        const auto& sys = body["system"];
+        if (sys.is_string()) {
+            msgs.push_back(nlohmann::ordered_json{
+                {"role", "system"},
+                {"content", sys.get<std::string>()},
+            });
+        } else if (sys.is_array()) {
+            std::string combined;
+            for (const auto& blk : sys) {
+                if (!blk.is_object()) continue;
+                if (blk.contains("cache_control") && blk["cache_control"].is_object() &&
+                    blk["cache_control"].value("type", std::string{}) == "ephemeral") {
+                    req.has_ephemeral_cache_hint = true;
+                }
+                if (blk.contains("text") && blk["text"].is_string()) {
+                    if (!combined.empty()) combined += "\n\n";
+                    combined += blk["text"].get<std::string>();
+                }
+            }
+            if (!combined.empty()) {
+                msgs.push_back(nlohmann::ordered_json{
+                    {"role", "system"},
+                    {"content", combined},
+                });
+            }
+        }
+    }
+
+    // Translate Anthropic messages (text, thinking, tool_use, tool_result)
+    for (const auto& m : body["messages"]) {
+        if (!m.is_object()) continue;
+        const std::string role = m.value("role", std::string("user"));
+        if (!m.contains("content") || m["content"].is_string()) {
+            msgs.push_back(nlohmann::ordered_json{
+                {"role", role},
+                {"content", m.contains("content") ? m["content"].get<std::string>() : std::string{}},
+            });
+            continue;
+        }
+        if (!m["content"].is_array()) {
+            continue;
+        }
+
+        std::string text_accum;
+        std::string thinking_accum;
+        nlohmann::ordered_json tool_calls = nlohmann::ordered_json::array();
+        std::vector<nlohmann::ordered_json> tool_results;
+
+        for (const auto& blk : m["content"]) {
+            if (!blk.is_object()) continue;
+            if (blk.contains("cache_control") && blk["cache_control"].is_object() &&
+                blk["cache_control"].value("type", std::string{}) == "ephemeral") {
+                req.has_ephemeral_cache_hint = true;
+            }
+            const std::string btype = blk.value("type", std::string{});
+            if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
+                text_accum += blk["text"].get<std::string>();
+            } else if (btype == "thinking" && blk.contains("thinking") && blk["thinking"].is_string()) {
+                thinking_accum += blk["thinking"].get<std::string>();
+            } else if (btype == "tool_use") {
+                nlohmann::ordered_json input_obj =
+                    blk.contains("input") ? to_ordered(blk["input"]) : nlohmann::ordered_json::object();
+                tool_calls.push_back(nlohmann::ordered_json{
+                    {"id", blk.value("id", std::string("call_0"))},
+                    {"type", "function"},
+                    {"function", {
+                        {"name", blk.value("name", std::string{})},
+                        {"arguments", std::move(input_obj)},
+                    }},
+                });
+            } else if (btype == "tool_result") {
+                std::string result_text;
+                if (blk.contains("content")) {
+                    if (blk["content"].is_string()) {
+                        result_text = blk["content"].get<std::string>();
+                    } else if (blk["content"].is_array()) {
+                        for (const auto& part : blk["content"]) {
+                            if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                                result_text += part["text"].get<std::string>();
+                            }
+                        }
+                    } else {
+                        result_text = blk["content"].dump();
+                    }
+                }
+                tool_results.push_back(nlohmann::ordered_json{
+                    {"role", "tool"},
+                    {"tool_call_id", blk.value("tool_call_id", std::string{})},
+                    {"content", std::move(result_text)},
+                });
+            }
+        }
+
+        for (auto& tr : tool_results) {
+            msgs.push_back(std::move(tr));
+        }
+        if (!text_accum.empty() || !thinking_accum.empty() || !tool_calls.empty() || tool_results.empty()) {
+            nlohmann::ordered_json cm = nlohmann::ordered_json::object();
+            cm["role"]    = role;
+            cm["content"] = text_accum;
+            if (!thinking_accum.empty()) {
+                cm["reasoning_content"] = thinking_accum;
+            }
+            if (!tool_calls.empty()) {
+                cm["tool_calls"] = std::move(tool_calls);
+            }
+            msgs.push_back(std::move(cm));
+        }
+    }
+
+    req.chat_input.messages              = std::move(msgs);
+    req.chat_input.add_generation_prompt = true;
+    req.chat_input.reasoning_effort      = defaults.reasoning_effort;
+
+    // Translate Anthropic `tools` ({name, description, input_schema})
+    if (body.contains("tools") && body["tools"].is_array()) {
+        nlohmann::ordered_json tools = nlohmann::ordered_json::array();
+        for (const auto& t : body["tools"]) {
+            if (!t.is_object()) continue;
+            nlohmann::ordered_json params =
+                t.contains("input_schema") ? to_ordered(t["input_schema"]) : nlohmann::ordered_json::object();
+            tools.push_back(nlohmann::ordered_json{
+                {"type", "function"},
+                {"function", {
+                    {"name", t.value("name", std::string{})},
+                    {"description", t.value("description", std::string{})},
+                    {"parameters", std::move(params)},
+                }},
+            });
+        }
+        req.chat_input.tools = std::move(tools);
+    }
+
+    // Translate Anthropic `thinking: {"type":"enabled", "budget_tokens": N}`
+    if (body.contains("thinking") && body["thinking"].is_object()) {
+        const auto& th = body["thinking"];
+        const std::string ttype = th.value("type", std::string{});
+        if (ttype == "enabled") {
+            if (th.contains("budget_tokens") && th["budget_tokens"].is_number_integer() &&
+                th["budget_tokens"].get<int64_t>() > 0) {
+                req.reasoning_budget_tokens = static_cast<uint32_t>(th["budget_tokens"].get<int64_t>());
+                if (req.reasoning_budget_tokens <= 256u) {
+                    req.chat_input.reasoning_effort = "low";
+                } else if (req.reasoning_budget_tokens <= 1024u) {
+                    req.chat_input.reasoning_effort = "medium";
+                } else {
+                    req.chat_input.reasoning_effort = "high";
+                }
+            }
+        } else if (ttype == "disabled") {
+            req.chat_input.reasoning_effort = "low";
+            req.reasoning_budget_tokens     = 0u;
+        }
+    }
+
+    if (body.contains("stop_sequences") && body["stop_sequences"].is_array()) {
+        for (const auto& s : body["stop_sequences"]) {
+            if (s.is_string() && !s.get<std::string>().empty()) {
+                req.stop_sequences.push_back(s.get<std::string>());
+            }
+        }
+    }
+
+    if (auto st = parse_common_sampling(body, req); !st.ok()) {
+        return st;
+    }
+    return req;
+}
+
+core::Result<InferenceRequest> parse_openai_responses_request(
+    const nlohmann::json& body,
+    const RuntimeConfigSnapshot& defaults,
+    std::string_view default_model) {
+    if (!body.is_object()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "request body must be a JSON object");
+    }
+    if (!body.contains("input")) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "missing required field: input");
+    }
+
+    InferenceRequest req{};
+    req.protocol                = ApiProtocol::OpenAiResponses;
+    req.is_chat                 = true;
+    req.model                   = body.value("model", std::string(default_model));
+    req.reasoning_budget_tokens = defaults.reasoning_budget;
+    apply_default_sampling(req.sampling, defaults);
+
+    nlohmann::ordered_json msgs = nlohmann::ordered_json::array();
+    if (body.contains("instructions") && body["instructions"].is_string() &&
+        !body["instructions"].get<std::string>().empty()) {
+        msgs.push_back(nlohmann::ordered_json{
+            {"role", "system"},
+            {"content", body["instructions"].get<std::string>()},
+        });
+    }
+
+    const auto& inp = body["input"];
+    if (inp.is_string()) {
+        msgs.push_back(nlohmann::ordered_json{
+            {"role", "user"},
+            {"content", inp.get<std::string>()},
+        });
+    } else if (inp.is_array()) {
+        for (const auto& item : inp) {
+            if (item.is_string()) {
+                msgs.push_back(nlohmann::ordered_json{
+                    {"role", "user"},
+                    {"content", item.get<std::string>()},
+                });
+                continue;
+            }
+            if (!item.is_object()) continue;
+            const std::string itype = item.value("type", std::string("message"));
+            if (itype == "function_call_output") {
+                msgs.push_back(nlohmann::ordered_json{
+                    {"role", "tool"},
+                    {"tool_call_id", item.value("call_id", std::string{})},
+                    {"content", item.value("output", std::string{})},
+                });
+                continue;
+            }
+            const std::string role = item.value("role", std::string("user"));
+            std::string text;
+            if (item.contains("content")) {
+                if (item["content"].is_string()) {
+                    text = item["content"].get<std::string>();
+                } else if (item["content"].is_array()) {
+                    for (const auto& part : item["content"]) {
+                        if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                            text += part["text"].get<std::string>();
+                        }
+                    }
+                }
+            }
+            msgs.push_back(nlohmann::ordered_json{
+                {"role", role},
+                {"content", std::move(text)},
+            });
+        }
+    } else {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "input must be a string or array");
+    }
+
+    if (msgs.empty()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "responses input produced zero messages");
+    }
+
+    req.chat_input.messages              = std::move(msgs);
+    req.chat_input.add_generation_prompt = true;
+    req.chat_input.reasoning_effort      = defaults.reasoning_effort;
+
+    if (body.contains("reasoning") && body["reasoning"].is_object()) {
+        if (body["reasoning"].contains("effort") && body["reasoning"]["effort"].is_string()) {
+            req.chat_input.reasoning_effort = body["reasoning"]["effort"].get<std::string>();
+        }
+    }
+    if (body.contains("tools") && body["tools"].is_array()) {
+        nlohmann::ordered_json tools = nlohmann::ordered_json::array();
+        for (const auto& t : body["tools"]) {
+            if (!t.is_object()) continue;
+            if (t.contains("function") && t["function"].is_object()) {
+                tools.push_back(to_ordered(t));
+            } else {
+                tools.push_back(nlohmann::ordered_json{
+                    {"type", "function"},
+                    {"function", {
+                        {"name", t.value("name", std::string{})},
+                        {"description", t.value("description", std::string{})},
+                        {"parameters", t.contains("parameters") ? to_ordered(t["parameters"]) : nlohmann::ordered_json::object()},
+                    }},
+                });
+            }
+        }
+        req.chat_input.tools = std::move(tools);
+    }
+    if (body.contains("text") && body["text"].is_object() && body["text"].contains("format")) {
+        if (auto st = parse_response_format_grammar(body["text"]["format"], req); !st.ok()) {
+            return st;
+        }
+    }
+    if (body.contains("max_output_tokens") && body["max_output_tokens"].is_number_integer()) {
+        req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, body["max_output_tokens"].get<int64_t>()));
+    } else {
+        req.max_tokens = 256u;
+    }
+
+    if (auto st = parse_common_sampling(body, req); !st.ok()) {
+        return st;
+    }
+    return req;
+}
+
+nlohmann::json format_openai_completions_json(const InferenceResult& res) {
+    nlohmann::json choice{
+        {"text",          res.content},
+        {"index",         0},
+        {"finish_reason", res.finish_reason},
+    };
+    if (!res.logprobs.empty()) {
+        nlohmann::json tokens     = nlohmann::json::array();
+        nlohmann::json token_lps  = nlohmann::json::array();
+        nlohmann::json top_lps    = nlohmann::json::array();
+        for (const auto& lp : res.logprobs) {
+            tokens.push_back(lp.token);
+            token_lps.push_back(lp.logprob);
+            nlohmann::json top_map = nlohmann::json::object();
+            for (const auto& [alt_tok, alt_lp] : lp.top_alternatives) {
+                top_map[alt_tok] = alt_lp;
+            }
+            top_lps.push_back(std::move(top_map));
+        }
+        choice["logprobs"] = nlohmann::json{
+            {"tokens",        std::move(tokens)},
+            {"token_logprobs", std::move(token_lps)},
+            {"top_logprobs",  std::move(top_lps)},
+        };
+    } else {
+        choice["logprobs"] = nullptr;
+    }
+
+    return nlohmann::json{
+        {"id",      res.request_id},
+        {"object",  "text_completion"},
+        {"created", res.created_unix},
+        {"model",   res.model},
+        {"choices", nlohmann::json::array({std::move(choice)})},
+        {"usage", {
+            {"prompt_tokens",     res.prompt_tokens},
+            {"completion_tokens", res.completion_tokens},
+            {"total_tokens",      res.prompt_tokens + res.completion_tokens},
+        }},
+        {"timings", build_timings_json(res)},
+    };
+}
+
+nlohmann::json format_openai_chat_json(const InferenceResult& res) {
+    nlohmann::json msg{
+        {"role",    "assistant"},
+        {"content", res.content},
+    };
+    if (!res.reasoning_content.empty()) {
+        msg["reasoning_content"] = res.reasoning_content;
+    }
+    if (!res.tool_calls.empty()) {
+        nlohmann::json tcs = nlohmann::json::array();
+        for (const auto& tc : res.tool_calls) {
+            tcs.push_back(nlohmann::json{
+                {"id",   tc.id},
+                {"type", "function"},
+                {"function", {
+                    {"name",      tc.name},
+                    {"arguments", tc.arguments},
+                }},
+            });
+        }
+        msg["tool_calls"] = std::move(tcs);
+    }
+
+    nlohmann::json choice{
+        {"index",         0},
+        {"message",       std::move(msg)},
+        {"finish_reason", res.finish_reason},
+    };
+    if (!res.logprobs.empty()) {
+        nlohmann::json lp_arr = nlohmann::json::array();
+        for (const auto& lp : res.logprobs) {
+            nlohmann::json alts = nlohmann::json::array();
+            for (const auto& [alt_tok, alt_lp] : lp.top_alternatives) {
+                alts.push_back(nlohmann::json{{"token", alt_tok}, {"logprob", alt_lp}});
+            }
+            lp_arr.push_back(nlohmann::json{
+                {"token",        lp.token},
+                {"logprob",      lp.logprob},
+                {"top_logprobs", std::move(alts)},
+            });
+        }
+        choice["logprobs"] = nlohmann::json{{"content", std::move(lp_arr)}};
+    }
+
+    return nlohmann::json{
+        {"id",      res.request_id},
+        {"object",  "chat.completion"},
+        {"created", res.created_unix},
+        {"model",   res.model},
+        {"choices", nlohmann::json::array({std::move(choice)})},
+        {"usage", {
+            {"prompt_tokens",     res.prompt_tokens},
+            {"completion_tokens", res.completion_tokens},
+            {"total_tokens",      res.prompt_tokens + res.completion_tokens},
+        }},
+        {"timings", build_timings_json(res)},
+    };
+}
+
+nlohmann::json format_anthropic_message_json(const InferenceResult& res) {
+    nlohmann::json blocks = nlohmann::json::array();
+    if (!res.reasoning_content.empty()) {
+        blocks.push_back(nlohmann::json{
+            {"type",     "thinking"},
+            {"thinking", res.reasoning_content},
+        });
+    }
+    if (!res.content.empty() || (res.reasoning_content.empty() && res.tool_calls.empty())) {
+        blocks.push_back(nlohmann::json{
+            {"type", "text"},
+            {"text", res.content},
+        });
+    }
+    for (const auto& tc : res.tool_calls) {
+        auto parsed_args = nlohmann::json::parse(tc.arguments, nullptr, false);
+        if (parsed_args.is_discarded() || !parsed_args.is_object()) {
+            parsed_args = nlohmann::json::object();
+        }
+        blocks.push_back(nlohmann::json{
+            {"type",  "tool_use"},
+            {"id",    tc.id},
+            {"name",  tc.name},
+            {"input", std::move(parsed_args)},
+        });
+    }
+
+    return nlohmann::json{
+        {"id",            res.request_id},
+        {"type",          "message"},
+        {"role",          "assistant"},
+        {"model",         res.model},
+        {"content",       std::move(blocks)},
+        {"stop_reason",   map_anthropic_stop_reason(res.finish_reason)},
+        {"stop_sequence", nullptr},
+        {"usage", {
+            {"input_tokens",            res.prompt_tokens},
+            {"output_tokens",           res.completion_tokens},
+            {"cache_read_input_tokens", res.prefix_cached_tokens},
+        }},
+    };
+}
+
+nlohmann::json format_openai_responses_json(const InferenceResult& res) {
+    nlohmann::json output = nlohmann::json::array();
+    if (!res.reasoning_content.empty()) {
+        output.push_back(nlohmann::json{
+            {"id",      res.request_id + "_rsn"},
+            {"type",    "reasoning"},
+            {"summary", nlohmann::json::array({
+                nlohmann::json{{"type", "summary_text"}, {"text", res.reasoning_content}},
+            })},
+        });
+    }
+    if (!res.content.empty() || res.tool_calls.empty()) {
+        output.push_back(nlohmann::json{
+            {"id",     res.request_id + "_msg"},
+            {"type",   "message"},
+            {"role",   "assistant"},
+            {"status", "completed"},
+            {"content", nlohmann::json::array({
+                nlohmann::json{
+                    {"type",        "output_text"},
+                    {"text",        res.content},
+                    {"annotations", nlohmann::json::array()},
+                },
+            })},
+        });
+    }
+    for (const auto& tc : res.tool_calls) {
+        output.push_back(nlohmann::json{
+            {"id",        res.request_id + "_fc_" + std::to_string(tc.index)},
+            {"type",      "function_call"},
+            {"call_id",   tc.id},
+            {"name",      tc.name},
+            {"arguments", tc.arguments},
+            {"status",    "completed"},
+        });
+    }
+
+    return nlohmann::json{
+        {"id",          res.request_id},
+        {"object",      "response"},
+        {"created_at",  res.created_unix},
+        {"status",      "completed"},
+        {"model",       res.model},
+        {"output",      std::move(output)},
+        {"output_text", res.content},
+        {"usage", {
+            {"input_tokens",  res.prompt_tokens},
+            {"output_tokens", res.completion_tokens},
+            {"total_tokens",  res.prompt_tokens + res.completion_tokens},
+        }},
+    };
+}
+
+std::string format_sse_data(const nlohmann::json& payload) {
+    return "data: " + payload.dump() + "\n\n";
+}
+
+std::string format_sse_event(std::string_view event_name, const nlohmann::json& payload) {
+    std::string out;
+    out.append("event: ");
+    out.append(event_name);
+    out.append("\ndata: ");
+    out.append(payload.dump());
+    out.append("\n\n");
+    return out;
+}
+
+std::string format_openai_completion_chunk(
+    std::string_view request_id,
+    std::string_view model,
+    int64_t created_unix,
+    std::string_view text_delta,
+    const std::optional<std::string>& finish_reason,
+    const InferenceResult* final_usage) {
+    nlohmann::json j{
+        {"id",      std::string(request_id)},
+        {"object",  "text_completion"},
+        {"created", created_unix},
+        {"model",   std::string(model)},
+        {"choices", nlohmann::json::array({
+            nlohmann::json{
+                {"text",          std::string(text_delta)},
+                {"index",         0},
+                {"logprobs",      nullptr},
+                {"finish_reason", finish_reason.has_value() ? nlohmann::json(*finish_reason) : nlohmann::json(nullptr)},
+            },
+        })},
+    };
+    if (final_usage != nullptr) {
+        j["usage"] = nlohmann::json{
+            {"prompt_tokens",     final_usage->prompt_tokens},
+            {"completion_tokens", final_usage->completion_tokens},
+            {"total_tokens",      final_usage->prompt_tokens + final_usage->completion_tokens},
+        };
+        j["timings"] = build_timings_json(*final_usage);
+    }
+    return format_sse_data(j);
+}
+
+std::string format_openai_chat_chunk(
+    std::string_view request_id,
+    std::string_view model,
+    int64_t created_unix,
+    const nlohmann::json& delta_obj,
+    const std::optional<std::string>& finish_reason,
+    const InferenceResult* final_usage) {
+    nlohmann::json j{
+        {"id",      std::string(request_id)},
+        {"object",  "chat.completion.chunk"},
+        {"created", created_unix},
+        {"model",   std::string(model)},
+        {"choices", nlohmann::json::array({
+            nlohmann::json{
+                {"index",         0},
+                {"delta",         delta_obj},
+                {"finish_reason", finish_reason.has_value() ? nlohmann::json(*finish_reason) : nlohmann::json(nullptr)},
+            },
+        })},
+    };
+    if (final_usage != nullptr) {
+        j["usage"] = nlohmann::json{
+            {"prompt_tokens",     final_usage->prompt_tokens},
+            {"completion_tokens", final_usage->completion_tokens},
+            {"total_tokens",      final_usage->prompt_tokens + final_usage->completion_tokens},
+        };
+        j["timings"] = build_timings_json(*final_usage);
+    }
+    return format_sse_data(j);
+}
+
+nlohmann::json format_health_json(
+    std::string_view model_id,
+    std::string_view architecture,
+    uint32_t world_size) {
+    return nlohmann::json{
+        {"status",     "ok"},
+        {"engine",     "valinor-native"},
+        {"model",      std::string(model_id)},
+        {"arch",       std::string(architecture)},
+        {"world_size", world_size},
+    };
+}
+
+nlohmann::json format_models_json(
+    std::string_view model_id,
+    std::string_view architecture,
+    uint32_t max_ctx,
+    int64_t created_unix) {
+    return nlohmann::json{
+        {"object", "list"},
+        {"data", nlohmann::json::array({
+            nlohmann::json{
+                {"id",       std::string(model_id)},
+                {"object",   "model"},
+                {"created",  created_unix},
+                {"owned_by", "valinor-native"},
+                {"meta", {
+                    {"architecture", std::string(architecture)},
+                    {"context_length", max_ctx},
+                }},
+            },
+        })},
+    };
+}
+
+std::string format_prometheus_metrics(const ServerMetricsSnapshot& m) {
+    std::ostringstream oss;
+    oss << "# HELP valinor:engine_info Valinor Native engine metadata\n"
+        << "# TYPE valinor:engine_info gauge\n"
+        << "valinor:engine_info{engine=\"valinor-native\",arch=\"" << m.architecture
+        << "\",world_size=\"" << m.world_size << "\"} 1\n"
+        << "# TYPE valinor:requests_total counter\n"
+        << "valinor:requests_total " << m.requests_total << "\n"
+        << "# TYPE valinor:prompt_tokens_total counter\n"
+        << "valinor:prompt_tokens_total " << m.prompt_tokens_total << "\n"
+        << "# TYPE valinor:generated_tokens_total counter\n"
+        << "valinor:generated_tokens_total " << m.generated_tokens_total << "\n"
+        << "# TYPE valinor:spec_accepted_tokens_total counter\n"
+        << "valinor:spec_accepted_tokens_total " << m.spec_accepted_tokens_total << "\n"
+        << "# TYPE valinor:spec_steps_total counter\n"
+        << "valinor:spec_steps_total " << m.spec_steps_total << "\n"
+        << "# TYPE valinor:kv_blocks_used gauge\n"
+        << "valinor:kv_blocks_used " << m.kv_blocks_used << "\n"
+        << "# TYPE valinor:kv_blocks_total gauge\n"
+        << "valinor:kv_blocks_total " << m.kv_blocks_total << "\n"
+        << "# TYPE valinor:vram_used_bytes gauge\n"
+        << "valinor:vram_used_bytes " << m.vram_used_bytes << "\n"
+        << "# TYPE valinor:prompt_cache_hits_total counter\n"
+        << "valinor:prompt_cache_hits_total " << m.prompt_cache_hits << "\n"
+        << "# TYPE valinor:prompt_cache_entries gauge\n"
+        << "valinor:prompt_cache_entries " << m.prompt_cache_entries << "\n"
+        << "# TYPE valinor:prompt_cache_evictions_total counter\n"
+        << "valinor:prompt_cache_evictions_total " << m.prompt_cache_evictions << "\n"
+        << "# TYPE valinor:prompt_cache_ephemeral_hints_total counter\n"
+        << "valinor:prompt_cache_ephemeral_hints_total " << m.ephemeral_cache_hints << "\n";
+    return oss.str();
+}
+
+nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
+    nlohmann::json slots_arr = nlohmann::json::array();
+    for (const auto& s : m.slots) {
+        const double progress = (s.prompt_tokens > 0u)
+                                    ? std::min(1.0, static_cast<double>(s.prompt_processed) /
+                                                        static_cast<double>(s.prompt_tokens))
+                                    : 0.0;
+        slots_arr.push_back(nlohmann::json{
+            {"slot_id",          s.slot_id},
+            {"state",            std::string(slot_phase_name(s.phase))},
+            {"request_id",       s.request_id},
+            {"api_key",          s.api_key_name},
+            {"prompt_tokens",    s.prompt_tokens},
+            {"prompt_processed", s.prompt_processed},
+            {"prompt_progress",  progress},
+            {"generated_tokens", s.generated_tokens},
+            {"prompt_tok_per_s", s.prompt_tok_per_s},
+            {"decode_tok_per_s", s.decode_tok_per_s},
+            {"tok_per_upd",      s.spec_tok_per_upd},
+            {"vision",           s.has_vision},
+        });
+    }
+    return nlohmann::json{
+        {"engine",          "valinor-native"},
+        {"model",           m.model_id},
+        {"arch",            m.architecture},
+        {"world_size",      m.world_size},
+        {"queued_requests", m.queued_requests},
+        {"vram_used_bytes", m.vram_used_bytes},
+        {"vram_total_bytes", m.vram_total_bytes},
+        {"ram_used_bytes",  m.ram_used_bytes},
+        {"kv_blocks_used",  m.kv_blocks_used},
+        {"kv_blocks_total", m.kv_blocks_total},
+        {"slots",           std::move(slots_arr)},
+    };
+}
+
+nlohmann::json format_error_json(std::string_view error_type, std::string_view message) {
+    return nlohmann::json{
+        {"error", {
+            {"type",    std::string(error_type)},
+            {"message", std::string(message)},
+        }},
+    };
+}
+
+} // namespace valinor::server

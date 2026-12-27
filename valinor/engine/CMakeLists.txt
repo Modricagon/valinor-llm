@@ -32,6 +32,7 @@ add_library(valinor_engine STATIC
     src/spec/suffix_drafter.cpp
     src/spec/grammar_sampler.cpp
     src/spec/dflash2_drafter.cpp
+    src/vocab/tokenizer.cpp
 )
 
 add_library(valinor::engine ALIAS valinor_engine)

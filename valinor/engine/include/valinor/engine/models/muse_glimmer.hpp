@@ -58,11 +58,16 @@ public:
 
     void reset_graphs() noexcept override;
     void clear_kv() noexcept override;
+    void clear_prefix_cache() noexcept override;
     void free_seq(uint32_t seq_id) noexcept override;
     void set_graphs_enabled(bool enabled) noexcept override;
+    [[nodiscard]] core::Status set_loop_count(uint32_t loop_count) override;
 
     [[nodiscard]] const ModelSpec& spec() const noexcept override { return spec_; }
     [[nodiscard]] RunnerTelemetry  telemetry() const noexcept override;
+    [[nodiscard]] uint32_t         world_size() const noexcept override {
+        return std::max<uint32_t>(1u, static_cast<uint32_t>(ranks_.size()));
+    }
 
     // Speculative decoding, XGrammar & DynamicPool integration (WP 1.7)
     void set_drafter(IDrafter* drafter) noexcept { drafter_ = drafter; }
@@ -97,6 +102,8 @@ public:
         spec::ExtendedSamplingConfig sampling{};
         bool                         use_prefix_cache = true;
         bool                         stop_on_eos      = false;
+        std::function<bool(int32_t)> is_stop_token;
+        std::function<bool(int32_t, const spec::CpuSampleResult*)> on_token;
     };
 
     struct GenerateResult {
@@ -106,6 +113,7 @@ public:
         uint32_t                           prefilled_tokens      = 0u;
         bool                               stopped_on_grammar    = false;
         bool                               stopped_on_eos        = false;
+        bool                               stopped_by_callback   = false;
         bool                               used_cpu_fallback     = false;
     };
 

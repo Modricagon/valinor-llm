@@ -1,0 +1,807 @@
+#include "valinor/server/http_server.hpp"
+
+#include "valinor/server/protocol.hpp"
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+
+namespace valinor::server {
+
+namespace {
+
+int64_t current_epoch_sec(const core::IClock* clk) {
+    if (clk != nullptr) {
+        return clk->system_epoch_ns() / 1'000'000'000LL;
+    }
+    core::RealClock rc;
+    return rc.system_epoch_ns() / 1'000'000'000LL;
+}
+
+void set_json_response(httplib::Response& res, int status, const nlohmann::json& j) {
+    res.status = status;
+    res.set_content(j.dump(), "application/json; charset=utf-8");
+}
+
+void set_sse_headers(httplib::Response& res) {
+    res.set_header("Cache-Control", "no-cache");
+    res.set_header("X-Accel-Buffering", "no");
+}
+
+bool write_sse(httplib::DataSink& sink, const std::string& frame) {
+    if (frame.empty()) {
+        return true;
+    }
+    return sink.write(frame.data(), frame.size());
+}
+
+bool parse_json_body(const httplib::Request& req, httplib::Response& res, nlohmann::json& out) {
+    if (req.body.empty()) {
+        set_json_response(res, 400, format_error_json("invalid_request_error", "empty JSON request body"));
+        return false;
+    }
+    out = nlohmann::json::parse(req.body, nullptr, false);
+    if (out.is_discarded() || !out.is_object()) {
+        set_json_response(res, 400, format_error_json("invalid_request_error", "malformed JSON request body"));
+        return false;
+    }
+    return true;
+}
+
+bool check_auth(
+    ApiKeyStore* api_keys,
+    const httplib::Request& req,
+    httplib::Response& res,
+    std::string& out_key_name) {
+    if (api_keys == nullptr || !api_keys->auth_enabled()) {
+        out_key_name = "anonymous";
+        return true;
+    }
+    const auto auth = api_keys->authorize(
+        req.get_header_value("Authorization"),
+        req.get_header_value("x-api-key"));
+    if (!auth.allowed) {
+        set_json_response(res, 401, format_error_json("authentication_error", auth.error_message));
+        return false;
+    }
+    out_key_name = auth.key_name;
+    return true;
+}
+
+int status_to_http_code(core::ErrorCode code) noexcept {
+    switch (code) {
+        case core::ErrorCode::InvalidArgument:  return 400;
+        case core::ErrorCode::PermissionDenied: return 403;
+        case core::ErrorCode::NotFound:         return 404;
+        case core::ErrorCode::OutOfMemory:      return 503;
+        default:                                return 500;
+    }
+}
+
+} // namespace
+
+struct ValinorHttpServer::Impl {
+    httplib::Server   server;
+    std::thread       listen_thread;
+    std::atomic<bool> bound{false};
+    std::atomic<bool> started_async{false};
+};
+
+ValinorHttpServer::ValinorHttpServer(
+    HttpServerConfig cfg,
+    ServerScheduler* scheduler,
+    RuntimeConfigStore* runtime_config,
+    ApiKeyStore* api_keys,
+    const core::IClock* clock)
+    : cfg_(std::move(cfg)),
+      scheduler_(scheduler),
+      runtime_config_(runtime_config),
+      api_keys_(api_keys),
+      clock_(clock),
+      impl_(std::make_unique<Impl>()) {
+    const uint32_t pool_threads = std::max<uint32_t>(16u, cfg_.http_threads);
+    impl_->server.new_task_queue = [pool_threads]() {
+        return new httplib::ThreadPool(pool_threads);
+    };
+    impl_->server.set_read_timeout(60, 0);
+    impl_->server.set_write_timeout(120, 0);
+    impl_->server.set_keep_alive_max_count(100);
+    impl_->server.set_default_headers({
+        {"Access-Control-Allow-Origin", "*"},
+        {"Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, anthropic-version"},
+        {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"},
+    });
+    register_routes();
+}
+
+ValinorHttpServer::~ValinorHttpServer() {
+    stop();
+}
+
+void ValinorHttpServer::register_routes() {
+    auto& srv = impl_->server;
+
+    // CORS preflight handler
+    srv.Options(R"(.*)", [](const httplib::Request&, httplib::Response& res) {
+        res.status = 204;
+    });
+
+    // -----------------------------------------------------------------------
+    // Control Plane: GET /health (ALWAYS OPEN — no API key required!)
+    // -----------------------------------------------------------------------
+    srv.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
+        const std::string model = scheduler_ ? scheduler_->model_id() : "none";
+        const std::string arch  = scheduler_ ? scheduler_->architecture() : "unknown";
+        const uint32_t    ws    = scheduler_ ? scheduler_->world_size() : 1u;
+        set_json_response(res, 200, format_health_json(model, arch, ws));
+    });
+
+    // -----------------------------------------------------------------------
+    // Control Plane: GET /metrics (Prometheus text exposition)
+    // -----------------------------------------------------------------------
+    srv.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
+        const auto snap = scheduler_ ? scheduler_->metrics_snapshot() : ServerMetricsSnapshot{};
+        res.status      = 200;
+        res.set_content(format_prometheus_metrics(snap), "text/plain; version=0.0.4; charset=utf-8");
+    });
+
+    // -----------------------------------------------------------------------
+    // Control Plane: GET /api/snapshot (Launcher / Monitor live slot state)
+    // -----------------------------------------------------------------------
+    srv.Get("/api/snapshot", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string key_name;
+        if (!check_auth(api_keys_, req, res, key_name)) {
+            return;
+        }
+        const auto snap = scheduler_ ? scheduler_->metrics_snapshot() : ServerMetricsSnapshot{};
+        set_json_response(res, 200, format_snapshot_json(snap));
+    });
+
+    // -----------------------------------------------------------------------
+    // Control Plane: GET & POST /dev/reconfigure (403 when disabled!)
+    // -----------------------------------------------------------------------
+    srv.Get("/dev/reconfigure", [this](const httplib::Request&, httplib::Response& res) {
+        if (runtime_config_ == nullptr || !runtime_config_->dev_reconfigure_enabled()) {
+            set_json_response(
+                res,
+                403,
+                format_error_json(
+                    "feature_disabled",
+                    "/dev/reconfigure is disabled (enable via --enable-dev-reconfigure or VALINOR_DEV_RECONFIGURE=1)"));
+            return;
+        }
+        set_json_response(res, 200, runtime_config_->to_json());
+    });
+
+    srv.Post("/dev/reconfigure", [this](const httplib::Request& req, httplib::Response& res) {
+        if (runtime_config_ == nullptr || !runtime_config_->dev_reconfigure_enabled()) {
+            set_json_response(
+                res,
+                403,
+                format_error_json(
+                    "feature_disabled",
+                    "/dev/reconfigure is disabled (enable via --enable-dev-reconfigure or VALINOR_DEV_RECONFIGURE=1)"));
+            return;
+        }
+        nlohmann::json body;
+        if (!parse_json_body(req, res, body)) {
+            return;
+        }
+        auto act_res = runtime_config_->apply_json(body);
+        if (!act_res.ok()) {
+            const int code = status_to_http_code(act_res.error_code());
+            set_json_response(
+                res,
+                code,
+                format_error_json(
+                    code == 403 ? "feature_disabled" : "invalid_request_error",
+                    act_res.status().message));
+            return;
+        }
+        if (scheduler_ != nullptr) {
+            if (auto st = scheduler_->apply_reconfigure(act_res.value()); !st.ok()) {
+                set_json_response(res, status_to_http_code(st.code), format_error_json("reconfigure_error", st.message));
+                return;
+            }
+        }
+        nlohmann::json resp = runtime_config_->to_json();
+        resp["status"]      = "ok";
+        set_json_response(res, 200, resp);
+    });
+
+    // -----------------------------------------------------------------------
+    // OpenAI: GET /v1/models
+    // -----------------------------------------------------------------------
+    srv.Get("/v1/models", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string key_name;
+        if (!check_auth(api_keys_, req, res, key_name)) {
+            return;
+        }
+        const std::string model = scheduler_ ? scheduler_->model_id() : "none";
+        const std::string arch  = scheduler_ ? scheduler_->architecture() : "unknown";
+        const uint32_t    ctx   = scheduler_ ? scheduler_->max_ctx() : 0u;
+        set_json_response(res, 200, format_models_json(model, arch, ctx, current_epoch_sec(clock_)));
+    });
+
+    // -----------------------------------------------------------------------
+    // OpenAI: POST /v1/completions
+    // -----------------------------------------------------------------------
+    srv.Post("/v1/completions", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string key_name;
+        if (!check_auth(api_keys_, req, res, key_name)) {
+            return;
+        }
+        nlohmann::json body;
+        if (!parse_json_body(req, res, body)) {
+            return;
+        }
+        if (scheduler_ == nullptr) {
+            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            return;
+        }
+
+        const auto defaults = runtime_config_ ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
+        auto parsed = parse_openai_completions_request(body, defaults, scheduler_->model_id());
+        if (!parsed.ok()) {
+            set_json_response(res, 400, format_error_json("invalid_request_error", parsed.status().message));
+            return;
+        }
+        auto ireq         = std::move(parsed.value());
+        ireq.api_key_name = key_name;
+        const bool stream = ireq.stream;
+        const std::string model_name = ireq.model;
+        const int64_t created_ts     = current_epoch_sec(clock_);
+
+        auto handle = std::make_shared<JobHandle>(scheduler_->submit(std::move(ireq)));
+        if (!stream) {
+            auto r = handle->wait_for_result();
+            if (!r.ok()) {
+                set_json_response(res, status_to_http_code(r.error_code()), format_error_json("server_error", r.status().message));
+                return;
+            }
+            set_json_response(res, 200, format_openai_completions_json(r.value()));
+            return;
+        }
+
+        set_sse_headers(res);
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [handle, model_name, created_ts](size_t, httplib::DataSink& sink) mutable -> bool {
+                StreamEvent ev{};
+                while (handle->pop_event(ev)) {
+                    if (ev.kind == StreamEvent::Kind::Delta) {
+                        const std::string frame = format_openai_completion_chunk(
+                            "cmpl-stream", model_name, created_ts, ev.delta.text);
+                        if (!write_sse(sink, frame)) {
+                            handle->cancel();
+                            return false;
+                        }
+                    } else if (ev.kind == StreamEvent::Kind::Completed) {
+                        const std::string final_frame = format_openai_completion_chunk(
+                            ev.result.request_id,
+                            ev.result.model,
+                            ev.result.created_unix,
+                            "",
+                            ev.result.finish_reason,
+                            &ev.result);
+                        if (!write_sse(sink, final_frame) || !write_sse(sink, "data: [DONE]\n\n")) {
+                            handle->cancel();
+                            return false;
+                        }
+                        sink.done();
+                        return true;
+                    } else {
+                        const std::string err_frame = format_sse_data(
+                            format_error_json("server_error", ev.error.message));
+                        (void)write_sse(sink, err_frame);
+                        (void)write_sse(sink, "data: [DONE]\n\n");
+                        sink.done();
+                        return true;
+                    }
+                }
+                sink.done();
+                return true;
+            },
+            [handle](bool) { handle->cancel(); });
+    });
+
+    // -----------------------------------------------------------------------
+    // OpenAI: POST /v1/chat/completions
+    // -----------------------------------------------------------------------
+    srv.Post("/v1/chat/completions", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string key_name;
+        if (!check_auth(api_keys_, req, res, key_name)) {
+            return;
+        }
+        nlohmann::json body;
+        if (!parse_json_body(req, res, body)) {
+            return;
+        }
+        if (scheduler_ == nullptr) {
+            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            return;
+        }
+
+        const auto defaults = runtime_config_ ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
+        auto parsed = parse_openai_chat_request(body, defaults, scheduler_->model_id());
+        if (!parsed.ok()) {
+            set_json_response(res, 400, format_error_json("invalid_request_error", parsed.status().message));
+            return;
+        }
+        auto ireq         = std::move(parsed.value());
+        ireq.api_key_name = key_name;
+        const bool stream = ireq.stream;
+        const std::string model_name = ireq.model;
+        const int64_t created_ts     = current_epoch_sec(clock_);
+
+        auto handle = std::make_shared<JobHandle>(scheduler_->submit(std::move(ireq)));
+        if (!stream) {
+            auto r = handle->wait_for_result();
+            if (!r.ok()) {
+                set_json_response(res, status_to_http_code(r.error_code()), format_error_json("server_error", r.status().message));
+                return;
+            }
+            set_json_response(res, 200, format_openai_chat_json(r.value()));
+            return;
+        }
+
+        set_sse_headers(res);
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [handle, model_name, created_ts, sent_role = false](size_t, httplib::DataSink& sink) mutable -> bool {
+                if (!sent_role) {
+                    sent_role = true;
+                    const std::string role_frame = format_openai_chat_chunk(
+                        "chatcmpl-stream", model_name, created_ts, nlohmann::json{{"role", "assistant"}});
+                    if (!write_sse(sink, role_frame)) {
+                        handle->cancel();
+                        return false;
+                    }
+                }
+                StreamEvent ev{};
+                while (handle->pop_event(ev)) {
+                    if (ev.kind == StreamEvent::Kind::Delta) {
+                        nlohmann::json delta = nlohmann::json::object();
+                        if (ev.delta.kind == DeltaKind::Content) {
+                            delta["content"] = ev.delta.text;
+                        } else if (ev.delta.kind == DeltaKind::Reasoning) {
+                            delta["reasoning_content"] = ev.delta.text;
+                        } else if (ev.delta.kind == DeltaKind::ToolCall) {
+                            delta["tool_calls"] = nlohmann::json::array({
+                                nlohmann::json{
+                                    {"index", ev.delta.tool_call.index},
+                                    {"id",    ev.delta.tool_call.id},
+                                    {"type",  "function"},
+                                    {"function", {
+                                        {"name",      ev.delta.tool_call.name},
+                                        {"arguments", ev.delta.tool_call.arguments},
+                                    }},
+                                },
+                            });
+                        }
+                        const std::string frame = format_openai_chat_chunk(
+                            "chatcmpl-stream", model_name, created_ts, delta);
+                        if (!write_sse(sink, frame)) {
+                            handle->cancel();
+                            return false;
+                        }
+                    } else if (ev.kind == StreamEvent::Kind::Completed) {
+                        const std::string final_frame = format_openai_chat_chunk(
+                            ev.result.request_id,
+                            ev.result.model,
+                            ev.result.created_unix,
+                            nlohmann::json::object(),
+                            ev.result.finish_reason,
+                            &ev.result);
+                        if (!write_sse(sink, final_frame) || !write_sse(sink, "data: [DONE]\n\n")) {
+                            handle->cancel();
+                            return false;
+                        }
+                        sink.done();
+                        return true;
+                    } else {
+                        (void)write_sse(sink, format_sse_data(format_error_json("server_error", ev.error.message)));
+                        (void)write_sse(sink, "data: [DONE]\n\n");
+                        sink.done();
+                        return true;
+                    }
+                }
+                sink.done();
+                return true;
+            },
+            [handle](bool) { handle->cancel(); });
+    });
+
+    // -----------------------------------------------------------------------
+    // Anthropic: POST /v1/messages (ADR-0009)
+    // -----------------------------------------------------------------------
+    srv.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string key_name;
+        if (!check_auth(api_keys_, req, res, key_name)) {
+            return;
+        }
+        nlohmann::json body;
+        if (!parse_json_body(req, res, body)) {
+            return;
+        }
+        if (scheduler_ == nullptr) {
+            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            return;
+        }
+
+        const auto defaults = runtime_config_ ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
+        auto parsed = parse_anthropic_messages_request(body, defaults, scheduler_->model_id());
+        if (!parsed.ok()) {
+            set_json_response(res, 400, format_error_json("invalid_request_error", parsed.status().message));
+            return;
+        }
+        auto ireq         = std::move(parsed.value());
+        ireq.api_key_name = key_name;
+        const bool stream = ireq.stream;
+        const std::string model_name = ireq.model;
+
+        auto handle = std::make_shared<JobHandle>(scheduler_->submit(std::move(ireq)));
+        if (!stream) {
+            auto r = handle->wait_for_result();
+            if (!r.ok()) {
+                set_json_response(res, status_to_http_code(r.error_code()), format_error_json("server_error", r.status().message));
+                return;
+            }
+            set_json_response(res, 200, format_anthropic_message_json(r.value()));
+            return;
+        }
+
+        struct AnthropicStreamState {
+            bool        started          = false;
+            int         active_block_idx = -1;
+            int         next_block_idx   = 0;
+            std::string active_block_type; // "", "thinking", "text"
+        };
+        auto st = std::make_shared<AnthropicStreamState>();
+
+        set_sse_headers(res);
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [handle, st, model_name](size_t, httplib::DataSink& sink) mutable -> bool {
+                auto ensure_started = [&]() -> bool {
+                    if (st->started) return true;
+                    st->started = true;
+                    const nlohmann::json ms{
+                        {"type", "message_start"},
+                        {"message", {
+                            {"id",      "msg_valinor_stream"},
+                            {"type",    "message"},
+                            {"role",    "assistant"},
+                            {"model",   model_name},
+                            {"content", nlohmann::json::array()},
+                            {"stop_reason", nullptr},
+                            {"usage", {{"input_tokens", 0}, {"output_tokens", 0}}},
+                        }},
+                    };
+                    return write_sse(sink, format_sse_event("message_start", ms));
+                };
+                auto close_active_block = [&]() -> bool {
+                    if (st->active_block_idx < 0) return true;
+                    const nlohmann::json stop_ev{
+                        {"type",  "content_block_stop"},
+                        {"index", st->active_block_idx},
+                    };
+                    st->active_block_idx = -1;
+                    st->active_block_type.clear();
+                    return write_sse(sink, format_sse_event("content_block_stop", stop_ev));
+                };
+
+                if (!ensure_started()) {
+                    handle->cancel();
+                    return false;
+                }
+
+                StreamEvent ev{};
+                while (handle->pop_event(ev)) {
+                    if (ev.kind == StreamEvent::Kind::Delta) {
+                        if (ev.delta.kind == DeltaKind::Reasoning) {
+                            if (st->active_block_type != "thinking") {
+                                if (!close_active_block()) { handle->cancel(); return false; }
+                                st->active_block_idx  = st->next_block_idx++;
+                                st->active_block_type = "thinking";
+                                const nlohmann::json cbs{
+                                    {"type",  "content_block_start"},
+                                    {"index", st->active_block_idx},
+                                    {"content_block", {{"type", "thinking"}, {"thinking", ""}}},
+                                };
+                                if (!write_sse(sink, format_sse_event("content_block_start", cbs))) {
+                                    handle->cancel();
+                                    return false;
+                                }
+                            }
+                            const nlohmann::json cbd{
+                                {"type",  "content_block_delta"},
+                                {"index", st->active_block_idx},
+                                {"delta", {{"type", "thinking_delta"}, {"thinking", ev.delta.text}}},
+                            };
+                            if (!write_sse(sink, format_sse_event("content_block_delta", cbd))) {
+                                handle->cancel();
+                                return false;
+                            }
+                        } else if (ev.delta.kind == DeltaKind::Content) {
+                            if (st->active_block_type != "text") {
+                                if (!close_active_block()) { handle->cancel(); return false; }
+                                st->active_block_idx  = st->next_block_idx++;
+                                st->active_block_type = "text";
+                                const nlohmann::json cbs{
+                                    {"type",  "content_block_start"},
+                                    {"index", st->active_block_idx},
+                                    {"content_block", {{"type", "text"}, {"text", ""}}},
+                                };
+                                if (!write_sse(sink, format_sse_event("content_block_start", cbs))) {
+                                    handle->cancel();
+                                    return false;
+                                }
+                            }
+                            const nlohmann::json cbd{
+                                {"type",  "content_block_delta"},
+                                {"index", st->active_block_idx},
+                                {"delta", {{"type", "text_delta"}, {"text", ev.delta.text}}},
+                            };
+                            if (!write_sse(sink, format_sse_event("content_block_delta", cbd))) {
+                                handle->cancel();
+                                return false;
+                            }
+                        } else if (ev.delta.kind == DeltaKind::ToolCall) {
+                            if (!close_active_block()) { handle->cancel(); return false; }
+                            const int idx = st->next_block_idx++;
+                            const nlohmann::json cbs{
+                                {"type",  "content_block_start"},
+                                {"index", idx},
+                                {"content_block", {
+                                    {"type",  "tool_use"},
+                                    {"id",    ev.delta.tool_call.id},
+                                    {"name",  ev.delta.tool_call.name},
+                                    {"input", nlohmann::json::object()},
+                                }},
+                            };
+                            const nlohmann::json cbd{
+                                {"type",  "content_block_delta"},
+                                {"index", idx},
+                                {"delta", {
+                                    {"type",         "input_json_delta"},
+                                    {"partial_json", ev.delta.tool_call.arguments},
+                                }},
+                            };
+                            const nlohmann::json cb_stop{
+                                {"type",  "content_block_stop"},
+                                {"index", idx},
+                            };
+                            if (!write_sse(sink, format_sse_event("content_block_start", cbs)) ||
+                                !write_sse(sink, format_sse_event("content_block_delta", cbd)) ||
+                                !write_sse(sink, format_sse_event("content_block_stop", cb_stop))) {
+                                handle->cancel();
+                                return false;
+                            }
+                        }
+                    } else if (ev.kind == StreamEvent::Kind::Completed) {
+                        if (!close_active_block()) { handle->cancel(); return false; }
+                        const std::string stop_reason =
+                            (ev.result.finish_reason == "tool_calls")
+                                ? "tool_use"
+                                : ((ev.result.finish_reason == "length") ? "max_tokens" : "end_turn");
+                        const nlohmann::json md{
+                            {"type",  "message_delta"},
+                            {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
+                            {"usage", {
+                                {"input_tokens",            ev.result.prompt_tokens},
+                                {"output_tokens",           ev.result.completion_tokens},
+                                {"cache_read_input_tokens", ev.result.prefix_cached_tokens},
+                            }},
+                        };
+                        const nlohmann::json mstop{{"type", "message_stop"}};
+                        if (!write_sse(sink, format_sse_event("message_delta", md)) ||
+                            !write_sse(sink, format_sse_event("message_stop", mstop))) {
+                            handle->cancel();
+                            return false;
+                        }
+                        sink.done();
+                        return true;
+                    } else {
+                        (void)write_sse(sink, format_sse_event("error", format_error_json("server_error", ev.error.message)));
+                        sink.done();
+                        return true;
+                    }
+                }
+                sink.done();
+                return true;
+            },
+            [handle](bool) { handle->cancel(); });
+    });
+
+    // -----------------------------------------------------------------------
+    // OpenAI Responses API: POST /v1/responses (ADR-0009)
+    // -----------------------------------------------------------------------
+    srv.Post("/v1/responses", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string key_name;
+        if (!check_auth(api_keys_, req, res, key_name)) {
+            return;
+        }
+        nlohmann::json body;
+        if (!parse_json_body(req, res, body)) {
+            return;
+        }
+        if (scheduler_ == nullptr) {
+            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            return;
+        }
+
+        const auto defaults = runtime_config_ ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
+        auto parsed = parse_openai_responses_request(body, defaults, scheduler_->model_id());
+        if (!parsed.ok()) {
+            set_json_response(res, 400, format_error_json("invalid_request_error", parsed.status().message));
+            return;
+        }
+        auto ireq         = std::move(parsed.value());
+        ireq.api_key_name = key_name;
+        const bool stream = ireq.stream;
+        const std::string model_name = ireq.model;
+
+        auto handle = std::make_shared<JobHandle>(scheduler_->submit(std::move(ireq)));
+        if (!stream) {
+            auto r = handle->wait_for_result();
+            if (!r.ok()) {
+                set_json_response(res, status_to_http_code(r.error_code()), format_error_json("server_error", r.status().message));
+                return;
+            }
+            set_json_response(res, 200, format_openai_responses_json(r.value()));
+            return;
+        }
+
+        set_sse_headers(res);
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [handle, model_name, created_sent = false](size_t, httplib::DataSink& sink) mutable -> bool {
+                if (!created_sent) {
+                    created_sent = true;
+                    const nlohmann::json cr{
+                        {"type", "response.created"},
+                        {"response", {
+                            {"id",     "resp_valinor_stream"},
+                            {"object", "response"},
+                            {"status", "in_progress"},
+                            {"model",  model_name},
+                        }},
+                    };
+                    if (!write_sse(sink, format_sse_event("response.created", cr))) {
+                        handle->cancel();
+                        return false;
+                    }
+                }
+                StreamEvent ev{};
+                while (handle->pop_event(ev)) {
+                    if (ev.kind == StreamEvent::Kind::Delta) {
+                        if (ev.delta.kind == DeltaKind::Content) {
+                            const nlohmann::json d{
+                                {"type",  "response.output_text.delta"},
+                                {"delta", ev.delta.text},
+                            };
+                            if (!write_sse(sink, format_sse_event("response.output_text.delta", d))) {
+                                handle->cancel();
+                                return false;
+                            }
+                        } else if (ev.delta.kind == DeltaKind::Reasoning) {
+                            const nlohmann::json d{
+                                {"type",  "response.reasoning_summary_text.delta"},
+                                {"delta", ev.delta.text},
+                            };
+                            if (!write_sse(sink, format_sse_event("response.reasoning_summary_text.delta", d))) {
+                                handle->cancel();
+                                return false;
+                            }
+                        } else if (ev.delta.kind == DeltaKind::ToolCall) {
+                            const nlohmann::json d{
+                                {"type",      "response.function_call_arguments.done"},
+                                {"call_id",   ev.delta.tool_call.id},
+                                {"name",      ev.delta.tool_call.name},
+                                {"arguments", ev.delta.tool_call.arguments},
+                            };
+                            if (!write_sse(sink, format_sse_event("response.function_call_arguments.done", d))) {
+                                handle->cancel();
+                                return false;
+                            }
+                        }
+                    } else if (ev.kind == StreamEvent::Kind::Completed) {
+                        const nlohmann::json done_ev{
+                            {"type",     "response.completed"},
+                            {"response", format_openai_responses_json(ev.result)},
+                        };
+                        if (!write_sse(sink, format_sse_event("response.completed", done_ev))) {
+                            handle->cancel();
+                            return false;
+                        }
+                        sink.done();
+                        return true;
+                    } else {
+                        (void)write_sse(sink, format_sse_event("error", format_error_json("server_error", ev.error.message)));
+                        sink.done();
+                        return true;
+                    }
+                }
+                sink.done();
+                return true;
+            },
+            [handle](bool) { handle->cancel(); });
+    });
+}
+
+core::Result<int> ValinorHttpServer::bind() {
+    if (impl_->bound.load(std::memory_order_acquire)) {
+        return bound_port_;
+    }
+    if (cfg_.port == 0) {
+        const int port = impl_->server.bind_to_any_port(cfg_.host);
+        if (port <= 0) {
+            return core::Status::Error(
+                core::ErrorCode::IoError,
+                "failed to bind HTTP server to ephemeral port on " + cfg_.host);
+        }
+        bound_port_ = port;
+    } else {
+        if (!impl_->server.bind_to_port(cfg_.host, cfg_.port)) {
+            return core::Status::Error(
+                core::ErrorCode::IoError,
+                "failed to bind HTTP server on " + cfg_.host + ":" + std::to_string(cfg_.port));
+        }
+        bound_port_ = cfg_.port;
+    }
+    impl_->bound.store(true, std::memory_order_release);
+    return bound_port_;
+}
+
+core::Result<int> ValinorHttpServer::start_async() {
+    auto port_res = bind();
+    if (!port_res.ok()) {
+        return port_res.status();
+    }
+    if (!impl_->started_async.exchange(true, std::memory_order_acq_rel)) {
+        impl_->listen_thread = std::thread([this]() {
+            (void)impl_->server.listen_after_bind();
+        });
+        // Wait briefly until httplib's accept loop sets is_running()
+        for (int i = 0; i < 200 && !impl_->server.is_running(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    return bound_port_;
+}
+
+core::Status ValinorHttpServer::run_blocking() {
+    auto port_res = bind();
+    if (!port_res.ok()) {
+        return port_res.status();
+    }
+    if (!impl_->server.listen_after_bind()) {
+        return core::Status::Error(core::ErrorCode::IoError, "HTTP server listen loop terminated with error");
+    }
+    return core::Status::Ok();
+}
+
+void ValinorHttpServer::stop() {
+    if (!impl_) {
+        return;
+    }
+    impl_->server.stop();
+    if (impl_->listen_thread.joinable()) {
+        impl_->listen_thread.join();
+    }
+    impl_->started_async.store(false, std::memory_order_release);
+    impl_->bound.store(false, std::memory_order_release);
+}
+
+bool ValinorHttpServer::is_running() const noexcept {
+    return impl_ && impl_->server.is_running();
+}
+
+} // namespace valinor::server

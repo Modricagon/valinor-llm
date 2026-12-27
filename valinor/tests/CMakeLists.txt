@@ -16,12 +16,14 @@ add_executable(valinor-test-unit
     unit/test_kv_and_sampler_cpu.cpp
     unit/test_kv_and_blocks_cpu.cpp
     unit/test_spec_and_grammar_cpu.cpp
+    unit/test_tokenizer_and_server_cpu.cpp
 )
 
 target_link_libraries(valinor-test-unit
     PRIVATE
         valinor::core
         valinor::engine
+        valinor::server_core
         valinor::doctest
         valinor::json
         valinor::build_flags
@@ -243,6 +245,48 @@ if(VALINOR_ENABLE_HIP)
             --input "$<TARGET_FILE:valinor_engine>"
             --input "$<TARGET_FILE:valinor-engine>"
             --input "$<TARGET_FILE:valinor-test-spec-e2e>"
+    )
+
+    # -----------------------------------------------------------------------
+    # Layer 4 — Real Multi-Protocol HTTP/SSE Server Integration Suite (WP 1.8)
+    # -----------------------------------------------------------------------
+    add_executable(valinor-test-server
+        e2e/toy_gguf_gen.cpp
+        server/test_server_e2e.cpp
+    )
+    add_dependencies(valinor-test-server valinor-server)
+
+    target_include_directories(valinor-test-server
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+
+    target_link_libraries(valinor-test-server
+        PRIVATE
+            valinor::server_core
+            valinor::engine
+            valinor::core
+            valinor::httplib
+            valinor::json
+            valinor::doctest
+            valinor::build_flags
+    )
+
+    add_test(NAME valinor-test-server COMMAND valinor-test-server)
+    if(WIN32 AND HIP_BIN_INSTALL_DIR)
+        set_tests_properties(valinor-test-server PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+        )
+    endif()
+
+    add_test(
+        NAME check_zero_spill_server
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
+            ${_zspill_llvm_args}
+            --require-non-empty
+            --input "$<TARGET_FILE:valinor_engine>"
+            --input "$<TARGET_FILE:valinor-server>"
+            --input "$<TARGET_FILE:valinor-test-server>"
     )
 endif()
 

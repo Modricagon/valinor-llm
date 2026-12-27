@@ -1,0 +1,516 @@
+#include "valinor/core/autopilot.hpp"
+#include "valinor/core/gguf.hpp"
+#include "valinor/core/hw_probe.hpp"
+#include "valinor/core/log.hpp"
+#include "valinor/core/sys_interfaces.hpp"
+#include "valinor/engine/hooks.hpp"
+#include "valinor/engine/kernels/kv_layout.hpp"
+#include "valinor/engine/model_runner.hpp"
+#include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/runtime/hip_raii.hpp"
+#include "valinor/engine/spec/dflash2_drafter.hpp"
+#include "valinor/engine/spec/suffix_drafter.hpp"
+#include "valinor/engine/vocab/tokenizer.hpp"
+#include "valinor/server/api_keys.hpp"
+#include "valinor/server/chat_template.hpp"
+#include "valinor/server/http_server.hpp"
+#include "valinor/server/memd_client.hpp"
+#include "valinor/server/reconfigure.hpp"
+#include "valinor/server/scheduler.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using namespace valinor;
+
+server::ValinorHttpServer* g_active_server = nullptr;
+
+void signal_handler(int) {
+    if (g_active_server != nullptr) {
+        g_active_server->stop();
+    }
+}
+
+struct ServerCliOptions {
+    bool                  show_help             = false;
+    bool                  auto_dry_run          = false;
+    bool                  dry_run_json          = false;
+    bool                  valinor_auto          = true;
+    std::filesystem::path model_path;
+    std::filesystem::path draft_path;
+    std::string           host                  = "127.0.0.1";
+    int                   port                  = 9931;
+    std::optional<uint32_t> n_ctx;
+    std::optional<engine::kernels::KvDtype> kv_k;
+    std::optional<engine::kernels::KvDtype> kv_v;
+    bool                  no_graphs             = false;
+    uint32_t              tp_same_gpu           = 0u;
+    std::string           api_key;
+    std::filesystem::path api_key_file;
+    bool                  enable_dev_reconfigure = false;
+    bool                  suffix_draft          = false;
+    uint32_t              spec_draft_n_max      = 15u;
+    uint32_t              loop_count            = 1u;
+    bool                  no_webui              = true;
+    uint32_t              decode_deadline_ms    = 0u;
+};
+
+void print_usage() {
+    std::cout
+        << "Valinor Native Multi-Protocol Inference Server (valinor-server)\n"
+        << "Usage:\n"
+        << "  valinor-server --valinor-auto-dry-run [--json] -m <model.gguf> [-md <draft.gguf>]\n"
+        << "  valinor-server -m <model.gguf> [options]\n\n"
+        << "Options:\n"
+        << "  -m, --model <path>         Path to GGUF model file\n"
+        << "  -md, --draft-model <path>  Optional DFlash2 drafter GGUF\n"
+        << "  --host <addr>              Bind address (default: 127.0.0.1)\n"
+        << "  --port <port>              Listen port (default: 9931)\n"
+        << "  -c, --ctx-size <N>         Context window size\n"
+        << "  --kv-k, -ctk <dtype>       K cache dtype: f16|fp8|q8|q6|q5|q4\n"
+        << "  --kv-v, -ctv <dtype>       V cache dtype: f16|fp8|q8|q6|q5|q4\n"
+        << "  --valinor-auto <on|off>    Enable or disable Autopilot (default: on)\n"
+        << "  --valinor-auto-dry-run     Print Autopilot hardware/memory plan and exit\n"
+        << "  --no-graphs                Disable static HIP Graph capture\n"
+        << "  --tp-same-gpu [N]          Virtual N-rank TP on 1 GPU (default N=2)\n"
+        << "  --api-key <key>            Require API key (Bearer or x-api-key)\n"
+        << "  --api-key-file <path>      Live-watched file of named API keys\n"
+        << "  --enable-dev-reconfigure   Enable GET/POST /dev/reconfigure control endpoint\n"
+        << "  --suffix-draft             Enable always-on zero-VRAM suffix/n-gram drafter\n"
+        << "  --spec-draft-n-max <N>     Max speculative draft tree nodes (1..15, default: 15)\n"
+        << "  --loop-count <N>           Layer loop repetitions (default: 1)\n"
+        << "  --no-webui                 Disable built-in web UI\n"
+        << "  --decode-deadline-ms <ms>  Decode fairness deadline budget in ms\n";
+}
+
+bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::string>& raw_args, std::string& err) {
+    raw_args.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+        raw_args.emplace_back(argv[i]);
+    }
+
+    auto require_next = [&](int& i, std::string_view flag) -> std::optional<std::string_view> {
+        if (i + 1 >= argc) {
+            err = "missing value for " + std::string(flag);
+            return std::nullopt;
+        }
+        return std::string_view(argv[++i]);
+    };
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "-h" || arg == "--help") {
+            opts.show_help = true;
+            return true;
+        } else if (arg == "-m" || arg == "--model") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.model_path = std::filesystem::path(*v);
+        } else if (arg == "-md" || arg == "--draft-model") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.draft_path = std::filesystem::path(*v);
+        } else if (arg == "--host") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.host = std::string(*v);
+        } else if (arg == "--port") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.port = std::stoi(std::string(*v));
+        } else if (arg == "-c" || arg == "--ctx-size" || arg == "--ctx") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.n_ctx = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--kv-k" || arg == "-ctk") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            const auto dt = engine::kernels::parse_kv_dtype(*v);
+            if (!engine::kernels::is_valid_kv_dtype(dt)) {
+                err = "invalid --kv-k dtype: " + std::string(*v);
+                return false;
+            }
+            opts.kv_k = dt;
+        } else if (arg == "--kv-v" || arg == "-ctv") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            const auto dt = engine::kernels::parse_kv_dtype(*v);
+            if (!engine::kernels::is_valid_kv_dtype(dt)) {
+                err = "invalid --kv-v dtype: " + std::string(*v);
+                return false;
+            }
+            opts.kv_v = dt;
+        } else if (arg == "--valinor-auto") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.valinor_auto = (*v != "off" && *v != "0" && *v != "false");
+        } else if (arg == "--valinor-auto-dry-run") {
+            opts.auto_dry_run = true;
+        } else if (arg == "--json" || arg == "--valinor-auto-dry-run-json") {
+            opts.dry_run_json = true;
+        } else if (arg == "--no-graphs") {
+            opts.no_graphs = true;
+        } else if (arg == "--tp-same-gpu") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                opts.tp_same_gpu = static_cast<uint32_t>(std::stoul(argv[++i]));
+            } else {
+                opts.tp_same_gpu = 2u;
+            }
+        } else if (arg == "--api-key") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.api_key = std::string(*v);
+        } else if (arg == "--api-key-file") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.api_key_file = std::filesystem::path(*v);
+        } else if (arg == "--enable-dev-reconfigure") {
+            opts.enable_dev_reconfigure = true;
+        } else if (arg == "--suffix-draft") {
+            opts.suffix_draft = true;
+        } else if (arg == "--spec-draft-n-max") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.spec_draft_n_max = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--loop-count") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.loop_count = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--no-webui") {
+            opts.no_webui = true;
+        } else if (arg == "--decode-deadline-ms") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.decode_deadline_ms = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        }
+    }
+    return true;
+}
+
+engine::kernels::KvDtype map_core_kv_dtype(core::KvDtype dt) noexcept {
+    switch (dt) {
+        case core::KvDtype::F16: return engine::kernels::KvDtype::F16;
+        case core::KvDtype::Fp8: return engine::kernels::KvDtype::Fp8;
+        case core::KvDtype::Q8:  return engine::kernels::KvDtype::Q8;
+        case core::KvDtype::Q6:  return engine::kernels::KvDtype::Q6;
+        case core::KvDtype::Q5:  return engine::kernels::KvDtype::Q5;
+        case core::KvDtype::Q4:  return engine::kernels::KvDtype::Q4;
+    }
+    return engine::kernels::KvDtype::F16;
+}
+
+int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::string>& raw_args) {
+    if (opts.model_path.empty()) {
+        std::cerr << "[valinor-server] error: -m <model.gguf> is required for --valinor-auto-dry-run\n";
+        return 2;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    core::RealEnvProvider env;
+    core::RealHwProbe     probe;
+    auto hw_res = probe.probe(env);
+    if (!hw_res.ok()) {
+        std::cerr << "[valinor-server] hardware probe failed: " << hw_res.status().to_string() << "\n";
+        return 1;
+    }
+    auto model_res = core::read_gguf_summary(opts.model_path);
+    if (!model_res.ok()) {
+        std::cerr << "[valinor-server] failed reading model GGUF: " << model_res.status().to_string() << "\n";
+        return 1;
+    }
+
+    core::AutopilotInput inp{};
+    inp.hw        = std::move(hw_res.value());
+    inp.model     = std::move(model_res.value());
+    inp.overrides = core::parse_user_overrides(raw_args, env);
+
+    if (!opts.draft_path.empty()) {
+        auto dr = core::read_gguf_summary(opts.draft_path);
+        if (!dr.ok()) {
+            std::cerr << "[valinor-server] failed reading draft GGUF: " << dr.status().to_string() << "\n";
+            return 1;
+        }
+        inp.drafter = std::move(dr.value());
+    }
+
+    const auto plan = core::plan_autopilot(inp);
+    const auto t1   = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    if (opts.dry_run_json || inp.overrides.dry_run_json) {
+        std::cout << core::format_autopilot_plan_json(plan) << "\n";
+    } else {
+        std::cout << core::format_autopilot_plan_text(plan);
+        std::cout << "  dry_run_elapsed_ms : " << ms << "\n";
+    }
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    ServerCliOptions         opts{};
+    std::vector<std::string> raw_args;
+    std::string              parse_err;
+    if (!parse_args(argc, argv, opts, raw_args, parse_err)) {
+        std::cerr << "[valinor-server] argument error: " << parse_err << "\n";
+        return 2;
+    }
+    if (opts.show_help || argc == 1) {
+        print_usage();
+        return 0;
+    }
+    if (opts.auto_dry_run) {
+        return run_autopilot_dry_run(opts, raw_args);
+    }
+    if (opts.model_path.empty()) {
+        std::cerr << "[valinor-server] error: -m <model.gguf> is required\n";
+        return 2;
+    }
+
+    core::RealEnvProvider env;
+    if (!opts.enable_dev_reconfigure && env.get_bool("VALINOR_DEV_RECONFIGURE", false)) {
+        opts.enable_dev_reconfigure = true;
+    }
+
+    // Optional Linux valinor-memd status check for Autopilot resident-RAM awareness
+    if (auto memd_sock = env.get("VALINOR_MEMD_SOCK"); memd_sock.has_value() && !memd_sock->empty()) {
+        auto st = server::MemdClient::query_status(*memd_sock);
+        if (st.ok()) {
+            std::cout << "[valinor-server] valinor-memd active (" << st.value().files.size()
+                      << " file(s), " << (st.value().total_resident_bytes / (1024ull * 1024ull))
+                      << " MiB resident)\n";
+        }
+    }
+
+    // 1. Load clean-room DFA UTF-8 BPE tokenizer & Jinja chat template directly from GGUF
+    auto tok_res = engine::vocab::Tokenizer::load_from_gguf_path(opts.model_path);
+    if (!tok_res.ok()) {
+        std::cerr << "[valinor-server] failed loading tokenizer from GGUF: " << tok_res.status().to_string() << "\n";
+        return 1;
+    }
+    auto tokenizer = std::move(tok_res.value());
+
+    const std::string bos_str =
+        (tokenizer.bos_token_id() >= 0) ? std::string(tokenizer.token_text(tokenizer.bos_token_id())) : std::string{};
+    const std::string eos_str =
+        (tokenizer.eos_token_id() >= 0) ? std::string(tokenizer.token_text(tokenizer.eos_token_id())) : std::string{};
+    auto tmpl_res = server::ChatTemplateEngine::create(tokenizer.chat_template(), bos_str, eos_str);
+    if (!tmpl_res.ok()) {
+        std::cerr << "[valinor-server] warning: chat_template parse failed (" << tmpl_res.status().to_string()
+                  << "); falling back to ChatML\n";
+        tmpl_res = server::ChatTemplateEngine::create("", bos_str, eos_str);
+    }
+
+    // 2. Discover HIP GPU(s) & optionally consult Autopilot
+    auto devs = engine::runtime::query_hip_device_info();
+    if (!devs.ok()) {
+        std::cerr << "[valinor-server] HIP device query failed: " << devs.status().to_string() << "\n";
+        return 1;
+    }
+    auto pref = engine::runtime::select_preferred_hip_device(devs.value());
+    if (!pref.ok()) {
+        std::cerr << "[valinor-server] no supported Wave32 GPU found: " << pref.status().to_string() << "\n";
+        return 1;
+    }
+    const int device_id = pref.value();
+    core::GpuArch gpu_arch = core::GpuArch::Unknown;
+    for (const auto& d : devs.value()) {
+        if (d.device_id == device_id) {
+            gpu_arch = d.arch;
+            break;
+        }
+    }
+
+    uint32_t                 resolved_ctx  = opts.n_ctx.value_or(4096u);
+    engine::kernels::KvDtype resolved_kv_k = opts.kv_k.value_or(engine::kernels::KvDtype::F16);
+    engine::kernels::KvDtype resolved_kv_v = opts.kv_v.value_or(engine::kernels::KvDtype::F16);
+
+    if (opts.valinor_auto) {
+        core::RealHwProbe probe;
+        auto hw_res    = probe.probe(env);
+        auto model_sum = core::read_gguf_summary(opts.model_path);
+        if (hw_res.ok() && model_sum.ok()) {
+            core::AutopilotInput inp{};
+            inp.hw        = std::move(hw_res.value());
+            inp.model     = std::move(model_sum.value());
+            inp.overrides = core::parse_user_overrides(raw_args, env);
+            if (!opts.draft_path.empty()) {
+                if (auto dr = core::read_gguf_summary(opts.draft_path); dr.ok()) {
+                    inp.drafter = std::move(dr.value());
+                }
+            }
+            const auto plan = core::plan_autopilot(inp);
+            if (plan.active && plan.supported) {
+                if (!opts.n_ctx.has_value() && plan.n_ctx > 0) {
+                    resolved_ctx = static_cast<uint32_t>(plan.n_ctx);
+                }
+                if (!opts.kv_k.has_value()) {
+                    resolved_kv_k = map_core_kv_dtype(plan.kv_k_dtype);
+                }
+                if (!opts.kv_v.has_value()) {
+                    resolved_kv_v = map_core_kv_dtype(plan.kv_v_dtype);
+                }
+            }
+        }
+    }
+
+    // 3. Create & load model runner
+    auto runner_res = engine::ModelRegistry::global().create_for_gguf(opts.model_path);
+    if (!runner_res.ok()) {
+        std::cerr << "[valinor-server] model runner creation failed: " << runner_res.status().to_string() << "\n";
+        return 1;
+    }
+    auto runner = std::move(runner_res.value());
+
+    engine::EngineLoadConfig lcfg{};
+    lcfg.model_path    = opts.model_path;
+    lcfg.max_ctx       = resolved_ctx;
+    lcfg.kv_k_dtype    = resolved_kv_k;
+    lcfg.kv_v_dtype    = resolved_kv_v;
+    lcfg.enable_graphs = !opts.no_graphs;
+    if (opts.tp_same_gpu >= 2u) {
+        lcfg.world = engine::runtime::WorldConfig::same_gpu_virtual_world(device_id, opts.tp_same_gpu, gpu_arch);
+    } else {
+        lcfg.world = engine::runtime::WorldConfig::single_gpu(device_id, gpu_arch);
+    }
+    if (opts.loop_count > 1u) {
+        lcfg.use_loop_override        = true;
+        lcfg.loop_override.loop_count = opts.loop_count;
+    }
+    if (!opts.draft_path.empty()) {
+        auto dspec = engine::spec::read_dflash2_spec(opts.draft_path);
+        if (!dspec.ok()) {
+            std::cerr << "[valinor-server] failed reading draft GGUF: " << dspec.status().to_string() << "\n";
+            return 1;
+        }
+        lcfg.tap_layers = dspec.value().target_layers;
+        auto dyn_est = engine::spec::DFlash2Drafter::estimate_required_dynamic_pool_bytes(opts.draft_path);
+        if (!dyn_est.ok()) {
+            std::cerr << "[valinor-server] failed sizing drafter DynamicPool: " << dyn_est.status().to_string() << "\n";
+            return 1;
+        }
+        lcfg.dynamic_pool_bytes = std::max(lcfg.dynamic_pool_bytes, dyn_est.value());
+    }
+
+    if (auto st = runner->load(lcfg); !st.ok()) {
+        std::cerr << "[valinor-server] model load failed: " << st.to_string() << "\n";
+        return 1;
+    }
+
+    // 4. Optional DFlash2 / Suffix drafter attachment
+    std::unique_ptr<engine::IDrafter>            active_drafter;
+    std::unique_ptr<engine::spec::DFlash2Drafter> dflash_owner;
+    std::unique_ptr<engine::spec::SuffixDrafter>  suffix_owner;
+
+    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner.get())) {
+        if (!opts.draft_path.empty()) {
+            auto df = std::make_unique<engine::spec::DFlash2Drafter>();
+            engine::spec::DFlash2LoadConfig dcfg{};
+            dcfg.draft_path                = opts.draft_path;
+            dcfg.device_id                 = device_id;
+            dcfg.vram_arena                = &muse->rank_arena(0u);
+            dcfg.shared_token_embd         = muse->shared_token_embd(0u);
+            dcfg.shared_lm_head            = muse->shared_lm_head(0u);
+            dcfg.lm_logit_scale            = muse->spec().logit_scale;
+            dcfg.lm_logit_softcap          = muse->spec().final_logit_softcap;
+            dcfg.evict_for_prefill_enabled = true;
+            dcfg.enable_graphs             = !opts.no_graphs;
+            if (auto st = df->load(dcfg); !st.ok()) {
+                std::cerr << "[valinor-server] DFlash2 load failed: " << st.to_string() << "\n";
+                return 1;
+            }
+            dflash_owner = std::move(df);
+        }
+        if (opts.suffix_draft) {
+            auto sr = engine::spec::SuffixDrafter::create();
+            if (!sr.ok()) {
+                std::cerr << "[valinor-server] SuffixDrafter init failed: " << sr.status().to_string() << "\n";
+                return 1;
+            }
+            suffix_owner = std::make_unique<engine::spec::SuffixDrafter>(std::move(sr.value()));
+        }
+        if (dflash_owner && suffix_owner) {
+            active_drafter = std::make_unique<engine::spec::CompositeDrafter>(suffix_owner.get(), dflash_owner.get());
+        } else if (dflash_owner) {
+            active_drafter = std::move(dflash_owner);
+        } else if (suffix_owner) {
+            active_drafter = std::move(suffix_owner);
+        }
+    }
+
+    // 5. Configure RuntimeConfigStore, ApiKeyStore, ServerScheduler & ValinorHttpServer
+    server::RuntimeConfigSnapshot rcfg{};
+    rcfg.dev_reconfigure_enabled = opts.enable_dev_reconfigure;
+    rcfg.no_graphs               = opts.no_graphs;
+    rcfg.draft_n_max             = std::clamp<uint32_t>(opts.spec_draft_n_max, 1u, 15u);
+    rcfg.decode_deadline_ms      = opts.decode_deadline_ms;
+    rcfg.loop_count              = std::max<uint32_t>(1u, opts.loop_count);
+    server::RuntimeConfigStore runtime_store(rcfg);
+
+    server::ApiKeyStore api_keys;
+    if (!opts.api_key.empty()) {
+        api_keys.set_inline_key(opts.api_key, "cli");
+    }
+    if (!opts.api_key_file.empty()) {
+        if (auto st = api_keys.configure_key_file(opts.api_key_file); !st.ok()) {
+            std::cerr << "[valinor-server] failed loading --api-key-file: " << st.to_string() << "\n";
+            return 1;
+        }
+    }
+
+    server::SchedulerConfig scfg{};
+    scfg.model_id = runner->spec().model_name.empty() ? opts.model_path.stem().string() : runner->spec().model_name;
+    scfg.num_slots = 1u;
+
+    server::ServerScheduler scheduler(
+        scfg,
+        std::move(runner),
+        std::move(active_drafter),
+        std::move(tokenizer),
+        std::move(tmpl_res.value()),
+        &runtime_store);
+    scheduler.start();
+
+    server::HttpServerConfig hcfg{};
+    hcfg.host         = opts.host;
+    hcfg.port         = opts.port;
+    hcfg.enable_webui = !opts.no_webui;
+
+    server::ValinorHttpServer http_srv(hcfg, &scheduler, &runtime_store, &api_keys);
+    auto bind_res = http_srv.bind();
+    if (!bind_res.ok()) {
+        std::cerr << "[valinor-server] bind failed: " << bind_res.status().to_string() << "\n";
+        scheduler.stop();
+        return 1;
+    }
+
+    g_active_server = &http_srv;
+    std::signal(SIGINT, signal_handler);
+    std::signal(SIGTERM, signal_handler);
+
+    std::cout << "[valinor-server] engine=valinor-native model=" << scfg.model_id
+              << " arch=" << scheduler.architecture()
+              << " world_size=" << scheduler.world_size()
+              << " listening=http://" << hcfg.host << ":" << bind_res.value() << "\n";
+
+    auto run_st = http_srv.run_blocking();
+    g_active_server = nullptr;
+    scheduler.stop();
+
+    if (!run_st.ok()) {
+        std::cerr << "[valinor-server] stopped with error: " << run_st.to_string() << "\n";
+        return 1;
+    }
+    return 0;
+}

@@ -615,7 +615,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                 }
             }
             if (rs.kv_assign.q_head_count > 0u) {
-                for (uint32_t t_chk : {1u, 16u}) {
+                for (uint32_t t_chk = 1u; t_chk <= 16u; ++t_chk) {
                     const uint32_t hint = sp.sliding_window_pattern[l]
                                               ? std::min(sp.max_ctx, sp.swa_window + t_chk)
                                               : sp.max_ctx;
@@ -2189,6 +2189,16 @@ core::Result<MuseGlimmerRunner::GenerateResult> MuseGlimmerRunner::generate(cons
         return chosen;
     };
 
+    auto check_is_eos = [&](int32_t tok) -> bool {
+        if (!opts.stop_on_eos) {
+            return false;
+        }
+        if (opts.is_stop_token) {
+            return opts.is_stop_token(tok);
+        }
+        return tok == spec_.eos_token_id;
+    };
+
     auto first_r = sample_first_or_step(pre_res.value().next_token, opts.sampling.base.rng_counter, prefill_mask);
     if (!first_r.ok()) {
         return first_r.status();
@@ -2196,6 +2206,15 @@ core::Result<MuseGlimmerRunner::GenerateResult> MuseGlimmerRunner::generate(cons
     int32_t cur_tok = first_r.value();
     res.tokens.push_back(cur_tok);
     full_history.push_back(cur_tok);
+
+    if (opts.on_token) {
+        const spec::CpuSampleResult* detail =
+            use_cpu_fallback && !res.cpu_sample_details.empty() ? &res.cpu_sample_details.back() : nullptr;
+        if (!opts.on_token(cur_tok, detail)) {
+            res.stopped_by_callback = true;
+            return res;
+        }
+    }
 
     if (has_grammar && !grammar_matcher_->is_terminated()) {
         auto acc = grammar_matcher_->accept_token(cur_tok);
@@ -2207,7 +2226,7 @@ core::Result<MuseGlimmerRunner::GenerateResult> MuseGlimmerRunner::generate(cons
             return res;
         }
     }
-    if (opts.stop_on_eos && cur_tok == spec_.eos_token_id) {
+    if (check_is_eos(cur_tok)) {
         res.stopped_on_eos = true;
         return res;
     }
@@ -2245,7 +2264,12 @@ core::Result<MuseGlimmerRunner::GenerateResult> MuseGlimmerRunner::generate(cons
                 res.tokens.push_back(tok);
                 full_history.push_back(tok);
                 cur_tok = tok;
-                if (opts.stop_on_eos && tok == spec_.eos_token_id) {
+                if (opts.on_token && !opts.on_token(tok, nullptr)) {
+                    res.stopped_by_callback = true;
+                    stopped = true;
+                    break;
+                }
+                if (check_is_eos(tok)) {
                     res.stopped_on_eos = true;
                     stopped = true;
                     break;
@@ -2290,6 +2314,15 @@ core::Result<MuseGlimmerRunner::GenerateResult> MuseGlimmerRunner::generate(cons
             res.tokens.push_back(cur_tok);
             full_history.push_back(cur_tok);
 
+            if (opts.on_token) {
+                const spec::CpuSampleResult* detail =
+                    use_cpu_fallback && !res.cpu_sample_details.empty() ? &res.cpu_sample_details.back() : nullptr;
+                if (!opts.on_token(cur_tok, detail)) {
+                    res.stopped_by_callback = true;
+                    break;
+                }
+            }
+
             if (has_grammar && !grammar_matcher_->is_terminated()) {
                 auto acc = grammar_matcher_->accept_token(cur_tok);
                 if (!acc.ok()) {
@@ -2300,7 +2333,7 @@ core::Result<MuseGlimmerRunner::GenerateResult> MuseGlimmerRunner::generate(cons
                     break;
                 }
             }
-            if (opts.stop_on_eos && cur_tok == spec_.eos_token_id) {
+            if (check_is_eos(cur_tok)) {
                 res.stopped_on_eos = true;
                 break;
             }
@@ -2334,6 +2367,10 @@ void MuseGlimmerRunner::clear_kv() noexcept {
     seq_tokens_.clear();
 }
 
+void MuseGlimmerRunner::clear_prefix_cache() noexcept {
+    prefix_tree_.clear();
+}
+
 void MuseGlimmerRunner::free_seq(uint32_t seq_id) noexcept {
     (void)kv_manager_.free_seq(seq_id);
     seq_tokens_.erase(seq_id);
@@ -2346,18 +2383,75 @@ void MuseGlimmerRunner::set_graphs_enabled(bool enabled) noexcept {
     }
 }
 
+core::Status MuseGlimmerRunner::set_loop_count(uint32_t loop_count) {
+    if (loop_count == 0u) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "loop_count must be >= 1");
+    }
+    if (!loaded_) {
+        spec_.loop_config.loop_count = loop_count;
+        return core::Status::Ok();
+    }
+    LoopConfig next_cfg = spec_.loop_config;
+    next_cfg.loop_count = loop_count;
+    if (loop_count > 1u && next_cfg.loop_end <= next_cfg.loop_start) {
+        next_cfg.loop_start = 0u;
+        next_cfg.loop_end   = spec_.n_layers;
+        next_cfg.kv_mode    = LoopKvMode::Shared;
+    }
+    if (auto st = next_cfg.validate(spec_.n_layers); !st.ok()) {
+        return st;
+    }
+    const uint32_t needed_kv_slots = next_cfg.total_kv_layer_slots(spec_.n_layers);
+    if (!ranks_.empty() && needed_kv_slots > ranks_[0].kv_pools.num_layers()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "live loop_count increase exceeds allocated PerIter KV layer slots");
+    }
+
+    spec_.loop_config = next_cfg;
+    schedule_.clear();
+    if (!spec_.loop_config.is_active()) {
+        schedule_.reserve(spec_.n_layers);
+        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+            schedule_.push_back(LayerStep{l, 0u, l});
+        }
+    } else {
+        for (uint32_t l = 0u; l < spec_.loop_config.loop_start; ++l) {
+            schedule_.push_back(LayerStep{l, 0u, spec_.loop_config.kv_slot_for(l, 0u, spec_.n_layers)});
+        }
+        for (uint32_t iter = 0u; iter < spec_.loop_config.loop_count; ++iter) {
+            for (uint32_t l = spec_.loop_config.loop_start; l < spec_.loop_config.loop_end; ++l) {
+                schedule_.push_back(LayerStep{l, iter, spec_.loop_config.kv_slot_for(l, iter, spec_.n_layers)});
+            }
+        }
+        for (uint32_t l = spec_.loop_config.loop_end; l < spec_.n_layers; ++l) {
+            schedule_.push_back(LayerStep{l, 0u, spec_.loop_config.kv_slot_for(l, 0u, spec_.n_layers)});
+        }
+    }
+    reset_graphs();
+    return core::Status::Ok();
+}
+
 RunnerTelemetry MuseGlimmerRunner::telemetry() const noexcept {
     RunnerTelemetry t{};
+    const auto kvs = kv_manager_.stats();
+    const auto pts = prefix_tree_.stats();
     t.prefill_tokens_total       = prefill_tokens_total_;
     t.decode_steps_total         = decode_steps_total_;
     t.prefix_reused_tokens_total = prefix_reused_total_;
-    t.swa_blocks_recycled_total  = kv_manager_.stats().swa_recycled_blocks;
+    t.swa_blocks_recycled_total  = kvs.swa_recycled_blocks;
     t.hot_loop_violations        = runtime::HotLoopGuard::violation_count();
     t.spec_steps                 = spec_steps_;
     t.spec_accepted_tokens       = spec_accepted_tokens_;
     t.spec_spine_accepts         = spec_spine_accepts_;
     t.spec_side_branch_accepts   = spec_side_branch_accepts_;
     t.kv_compact_launches        = kv_compact_launches_;
+    t.kv_blocks_used             = kvs.active_full_blocks + kvs.cached_full_blocks +
+                                   kvs.active_swa_blocks + kvs.cached_swa_blocks;
+    t.kv_blocks_total            = kvs.total_full_blocks + kvs.total_swa_blocks;
+    t.prompt_cache_entries       = static_cast<uint64_t>(pts.cached_nodes);
+    t.prompt_cache_hits          = pts.matched_tokens_total;
+    t.prompt_cache_evictions     = pts.evictions;
     t.tp_allreduce               = tp_world_.allreduce_stats();
     t.rank_vram.reserve(ranks_.size());
     for (const auto& rs : ranks_) {

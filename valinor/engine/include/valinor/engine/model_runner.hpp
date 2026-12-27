@@ -115,6 +115,11 @@ struct RunnerTelemetry {
     uint64_t                           spec_spine_accepts        = 0; // Primary DFS spine -> k_kv_compact_tail skipped!
     uint64_t                           spec_side_branch_accepts  = 0; // Side branch -> k_kv_compact_tail invoked!
     uint64_t                           kv_compact_launches       = 0;
+    uint32_t                           kv_blocks_used            = 0;
+    uint32_t                           kv_blocks_total           = 0;
+    uint64_t                           prompt_cache_entries      = 0;
+    uint64_t                           prompt_cache_hits         = 0;
+    uint64_t                           prompt_cache_evictions    = 0;
     runtime::TpAllReduceStats          tp_allreduce{};
     std::vector<runtime::VramTelemetry> rank_vram;
 
@@ -158,11 +163,17 @@ public:
 
     virtual void reset_graphs() noexcept = 0;
     virtual void clear_kv() noexcept = 0;
+    virtual void clear_prefix_cache() noexcept {}
     virtual void free_seq(uint32_t seq_id) noexcept = 0;
     virtual void set_graphs_enabled(bool enabled) noexcept = 0;
+    [[nodiscard]] virtual core::Status set_loop_count(uint32_t loop_count) {
+        (void)loop_count;
+        return core::Status::Ok();
+    }
 
     [[nodiscard]] virtual const ModelSpec& spec() const noexcept = 0;
     [[nodiscard]] virtual RunnerTelemetry  telemetry() const noexcept = 0;
+    [[nodiscard]] virtual uint32_t         world_size() const noexcept { return 1u; }
 };
 
 // ---------------------------------------------------------------------------
