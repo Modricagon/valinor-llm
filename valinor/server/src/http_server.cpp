@@ -59,7 +59,7 @@ bool check_auth(
     const httplib::Request& req,
     httplib::Response& res,
     std::string& out_key_name) {
-    if (api_keys == nullptr || !api_keys->auth_enabled()) {
+    if (api_keys == nullptr) {
         out_key_name = "anonymous";
         return true;
     }
@@ -164,9 +164,13 @@ void ValinorHttpServer::register_routes() {
     });
 
     // -----------------------------------------------------------------------
-    // Control Plane: GET & POST /dev/reconfigure (403 when disabled!)
+    // Control Plane: GET & POST /dev/reconfigure (auth-checked + 403 when disabled!)
     // -----------------------------------------------------------------------
-    srv.Get("/dev/reconfigure", [this](const httplib::Request&, httplib::Response& res) {
+    srv.Get("/dev/reconfigure", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string key_name;
+        if (!check_auth(api_keys_, req, res, key_name)) {
+            return;
+        }
         if (runtime_config_ == nullptr || !runtime_config_->dev_reconfigure_enabled()) {
             set_json_response(
                 res,
@@ -188,6 +192,10 @@ void ValinorHttpServer::register_routes() {
     });
 
     srv.Post("/dev/reconfigure", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string key_name;
+        if (!check_auth(api_keys_, req, res, key_name)) {
+            return;
+        }
         if (runtime_config_ == nullptr || !runtime_config_->dev_reconfigure_enabled()) {
             set_json_response(
                 res,
@@ -200,6 +208,19 @@ void ValinorHttpServer::register_routes() {
         nlohmann::json body;
         if (!parse_json_body(req, res, body)) {
             return;
+        }
+        if (body.contains("wait")) {
+            if (!body["wait"].is_boolean()) {
+                set_json_response(res, 400, format_error_json("invalid_request_error", "wait must be boolean"));
+                return;
+            }
+            if (!body["wait"].get<bool>() && scheduler_ != nullptr && scheduler_->is_busy()) {
+                set_json_response(
+                    res,
+                    409,
+                    format_error_json("server_busy", "scheduler is busy; retry later or omit wait:false"));
+                return;
+            }
         }
         auto act_res = runtime_config_->apply_json(body);
         if (!act_res.ok()) {
@@ -285,14 +306,15 @@ void ValinorHttpServer::register_routes() {
         }
 
         set_sse_headers(res);
+        const std::string req_id = handle->request_id();
         res.set_chunked_content_provider(
             "text/event-stream",
-            [handle, model_name, created_ts](size_t, httplib::DataSink& sink) mutable -> bool {
+            [handle, req_id, model_name, created_ts](size_t, httplib::DataSink& sink) mutable -> bool {
                 StreamEvent ev{};
                 while (handle->pop_event(ev)) {
                     if (ev.kind == StreamEvent::Kind::Delta) {
                         const std::string frame = format_openai_completion_chunk(
-                            "cmpl-stream", model_name, created_ts, ev.delta.text);
+                            req_id, model_name, created_ts, ev.delta.text);
                         if (!write_sse(sink, frame)) {
                             handle->cancel();
                             return false;
@@ -367,13 +389,14 @@ void ValinorHttpServer::register_routes() {
         }
 
         set_sse_headers(res);
+        const std::string req_id = handle->request_id();
         res.set_chunked_content_provider(
             "text/event-stream",
-            [handle, model_name, created_ts, sent_role = false](size_t, httplib::DataSink& sink) mutable -> bool {
+            [handle, req_id, model_name, created_ts, sent_role = false](size_t, httplib::DataSink& sink) mutable -> bool {
                 if (!sent_role) {
                     sent_role = true;
                     const std::string role_frame = format_openai_chat_chunk(
-                        "chatcmpl-stream", model_name, created_ts, nlohmann::json{{"role", "assistant"}});
+                        req_id, model_name, created_ts, nlohmann::json{{"role", "assistant"}});
                     if (!write_sse(sink, role_frame)) {
                         handle->cancel();
                         return false;
@@ -401,7 +424,7 @@ void ValinorHttpServer::register_routes() {
                             });
                         }
                         const std::string frame = format_openai_chat_chunk(
-                            "chatcmpl-stream", model_name, created_ts, delta);
+                            req_id, model_name, created_ts, delta);
                         if (!write_sse(sink, frame)) {
                             handle->cancel();
                             return false;
@@ -481,16 +504,17 @@ void ValinorHttpServer::register_routes() {
         auto st = std::make_shared<AnthropicStreamState>();
 
         set_sse_headers(res);
+        const std::string req_id = handle->request_id();
         res.set_chunked_content_provider(
             "text/event-stream",
-            [handle, st, model_name](size_t, httplib::DataSink& sink) mutable -> bool {
+            [handle, st, req_id, model_name](size_t, httplib::DataSink& sink) mutable -> bool {
                 auto ensure_started = [&]() -> bool {
                     if (st->started) return true;
                     st->started = true;
                     const nlohmann::json ms{
                         {"type", "message_start"},
                         {"message", {
-                            {"id",      "msg_valinor_stream"},
+                            {"id",      req_id},
                             {"type",    "message"},
                             {"role",    "assistant"},
                             {"model",   model_name},
@@ -675,15 +699,16 @@ void ValinorHttpServer::register_routes() {
         }
 
         set_sse_headers(res);
+        const std::string req_id = handle->request_id();
         res.set_chunked_content_provider(
             "text/event-stream",
-            [handle, model_name, created_sent = false](size_t, httplib::DataSink& sink) mutable -> bool {
+            [handle, req_id, model_name, created_sent = false](size_t, httplib::DataSink& sink) mutable -> bool {
                 if (!created_sent) {
                     created_sent = true;
                     const nlohmann::json cr{
                         {"type", "response.created"},
                         {"response", {
-                            {"id",     "resp_valinor_stream"},
+                            {"id",     req_id},
                             {"object", "response"},
                             {"status", "in_progress"},
                             {"model",  model_name},

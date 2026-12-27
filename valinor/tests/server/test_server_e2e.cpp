@@ -470,21 +470,29 @@ TEST_CASE("WP1.8 Layer 4 E2E: Multi-protocol ValinorHttpServer + Toy-Muse + Toy-
     }
 
     // -----------------------------------------------------------------------
-    // 7. GET/POST /dev/reconfigure: 403 when disabled -> 200 live flip when enabled!
+    // 7. GET/POST /dev/reconfigure: 401 without auth (M3), 403 when disabled, 200 live flip when enabled!
     // -----------------------------------------------------------------------
     {
-        auto dis_get = cli.Get("/dev/reconfigure");
+        // M3: Unauthenticated requests MUST get 401 whenever API keys are active
+        auto unauth_get = cli.Get("/dev/reconfigure");
+        REQUIRE(unauth_get != nullptr);
+        CHECK(unauth_get->status == 401);
+        auto unauth_post = cli.Post("/dev/reconfigure", R"({"no_graphs":true})", "application/json");
+        REQUIRE(unauth_post != nullptr);
+        CHECK(unauth_post->status == 401);
+
+        auto dis_get = cli.Get("/dev/reconfigure", alice_auth);
         REQUIRE(dis_get != nullptr);
         CHECK(dis_get->status == 403);
         CHECK(nlohmann::json::parse(dis_get->body)["error"]["type"] == "feature_disabled");
 
-        auto dis_post = cli.Post("/dev/reconfigure", R"({"no_graphs":true})", "application/json");
+        auto dis_post = cli.Post("/dev/reconfigure", alice_auth, R"({"no_graphs":true})", "application/json");
         REQUIRE(dis_post != nullptr);
         CHECK(dis_post->status == 403);
 
         // Enable /dev/reconfigure and exercise live graph/KV/loop_count/draft_n_max updates
         srv->runtime_store.set_dev_reconfigure_enabled(true);
-        auto en_get = cli.Get("/dev/reconfigure");
+        auto en_get = cli.Get("/dev/reconfigure", alice_auth);
         REQUIRE(en_get != nullptr);
         CHECK(en_get->status == 200);
 
@@ -495,7 +503,7 @@ TEST_CASE("WP1.8 Layer 4 E2E: Multi-protocol ValinorHttpServer + Toy-Muse + Toy-
             {"loop_count", 2},
             {"draft_n_max", 6},
         };
-        auto en_post = cli.Post("/dev/reconfigure", reconf_body.dump(), "application/json");
+        auto en_post = cli.Post("/dev/reconfigure", alice_auth, reconf_body.dump(), "application/json");
         REQUIRE(en_post != nullptr);
         CHECK(en_post->status == 200);
         const auto rj = nlohmann::json::parse(en_post->body);
@@ -516,6 +524,7 @@ TEST_CASE("WP1.8 Layer 4 E2E: Multi-protocol ValinorHttpServer + Toy-Muse + Toy-
         // Restore graphs & loop_count=1
         auto restore = cli.Post(
             "/dev/reconfigure",
+            alice_auth,
             R"({"no_graphs":false,"loop_count":1,"draft_n_max":8})",
             "application/json");
         REQUIRE(restore != nullptr);

@@ -17,9 +17,10 @@ import dataclasses
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
-from typing import Dict, List, Optional, Sequence, Set
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 
 @dataclasses.dataclass(frozen=True)
@@ -194,6 +195,65 @@ def parse_any_resource_text(text: str) -> List[KernelResource]:
 
 
 BUNDLE_MAGIC = b"__CLANG_OFFLOAD_BUNDLE__"
+CCOB_MAGIC   = b"CCOB"
+
+
+def _parse_ccob_total_size(data: bytes, idx: int) -> Optional[int]:
+    """Validate a CCOB (Compressed Clang Offload Bundle) header at `idx`.
+
+    Returns the exact total bundle byte size for v2/v3 headers, 0 for v1
+    headers (variable size up to next bundle/EOF), or None if `idx` is not
+    a valid CCOB header.
+    """
+    rem = len(data) - idx
+    if rem < 12 or data[idx:idx + 4] != CCOB_MAGIC:
+        return None
+    version, method = struct.unpack_from("<HH", data, idx + 4)
+    if version not in (1, 2, 3) or method not in (0, 1):
+        return None
+    if version == 1:
+        uncomp_size = struct.unpack_from("<I", data, idx + 8)[0]
+        return 0 if uncomp_size > 0 else None
+    # Version 2/3 layout: magic(4) + version(2) + method(2) + total_size(8) + uncomp_size(8) + hash(8)
+    if rem < 32:
+        return None
+    total_size, uncomp_size = struct.unpack_from("<QQ", data, idx + 8)
+    if total_size <= 32 or total_size > rem or uncomp_size == 0:
+        return None
+    return int(total_size)
+
+
+def _find_bundle_spans(bundle_bytes: bytes) -> List[Tuple[int, int]]:
+    """Locate all uncompressed (__CLANG_OFFLOAD_BUNDLE__) and compressed (CCOB) bundle spans."""
+    raw_hits: List[Tuple[int, Optional[int]]] = []
+    pos = 0
+    n = len(bundle_bytes)
+    while pos < n:
+        idx_plain = bundle_bytes.find(BUNDLE_MAGIC, pos)
+        idx_ccob  = bundle_bytes.find(CCOB_MAGIC, pos)
+        if idx_plain == -1 and idx_ccob == -1:
+            break
+        if idx_plain != -1 and (idx_ccob == -1 or idx_plain < idx_ccob):
+            raw_hits.append((idx_plain, None))
+            pos = idx_plain + len(BUNDLE_MAGIC)
+        else:
+            ccob_sz = _parse_ccob_total_size(bundle_bytes, idx_ccob)
+            if ccob_sz is not None:
+                raw_hits.append((idx_ccob, ccob_sz if ccob_sz > 0 else None))
+                pos = idx_ccob + (ccob_sz if ccob_sz > 0 else len(CCOB_MAGIC))
+            else:
+                pos = idx_ccob + len(CCOB_MAGIC)
+
+    spans: List[Tuple[int, int]] = []
+    for i, (start, explicit_len) in enumerate(raw_hits):
+        next_start = raw_hits[i + 1][0] if i + 1 < len(raw_hits) else n
+        if explicit_len is not None:
+            end = min(start + explicit_len, next_start)
+        else:
+            end = next_start
+        if end > start:
+            spans.append((start, end))
+    return spans
 
 
 def _unbundle_and_read_notes(
@@ -202,22 +262,13 @@ def _unbundle_and_read_notes(
     readelf: str,
     tmp_dir: pathlib.Path,
 ) -> List[str]:
-    """Split one or more concatenated __CLANG_OFFLOAD_BUNDLE__ blobs and read AMDHSA notes."""
+    """Split concatenated __CLANG_OFFLOAD_BUNDLE__ and compressed CCOB blobs and read AMDHSA notes."""
     outputs: List[str] = []
-    offsets: List[int] = []
-    pos = 0
-    while True:
-        idx = bundle_bytes.find(BUNDLE_MAGIC, pos)
-        if idx == -1:
-            break
-        offsets.append(idx)
-        pos = idx + len(BUNDLE_MAGIC)
-
-    if not offsets:
+    spans = _find_bundle_spans(bundle_bytes)
+    if not spans:
         return outputs
 
-    for b_idx, start in enumerate(offsets):
-        end = offsets[b_idx + 1] if b_idx + 1 < len(offsets) else len(bundle_bytes)
+    for b_idx, (start, end) in enumerate(spans):
         chunk = bundle_bytes[start:end]
         chunk_path = tmp_dir / f"bundle_{b_idx}.bin"
         chunk_path.write_bytes(chunk)
@@ -282,7 +333,7 @@ def extract_code_object_metadata(binary_path: pathlib.Path, llvm_bin_dir: Option
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = pathlib.Path(tmp)
             raw_data = binary_path.read_bytes()
-            if raw_data.startswith(BUNDLE_MAGIC):
+            if raw_data.startswith(BUNDLE_MAGIC) or raw_data.startswith(CCOB_MAGIC):
                 outputs.extend(
                     _unbundle_and_read_notes(raw_data, bundler, readelf, tmp_dir)
                 )
@@ -301,7 +352,7 @@ def extract_code_object_metadata(binary_path: pathlib.Path, llvm_bin_dir: Option
                             _unbundle_and_read_notes(fatbin_path.read_bytes(), bundler, readelf, tmp_dir)
                         )
                         dumped = True
-                if not dumped and BUNDLE_MAGIC in raw_data:
+                if not dumped and (BUNDLE_MAGIC in raw_data or CCOB_MAGIC in raw_data):
                     outputs.extend(
                         _unbundle_and_read_notes(raw_data, bundler, readelf, tmp_dir)
                     )
@@ -390,7 +441,58 @@ test.hip:99:1: remark:     ScratchSize [bytes/lane/workitem]: 64 [-Rpass-analysi
     assert len(ak) == 2 and ak[0].private_segment_size == 0 and ak[1].private_segment_size == 16
     assert len(check_kernels(ak)) == 1
 
-    print("[check_zero_spill] self-test PASS (YAML, Rpass-analysis, AMDHSA asm)")
+    # M4: Verify compressed CCOB bundle span parsing & false-positive rejection
+    import zlib
+    plain_inner = BUNDLE_MAGIC + b"\x01\x00\x00\x00\x00\x00\x00\x00dummy-payload"
+    comp_payload = zlib.compress(plain_inner)
+    ccob_total = 32 + len(comp_payload)
+    ccob_blob = (
+        CCOB_MAGIC
+        + struct.pack("<HHQQQ", 3, 0, ccob_total, len(plain_inner), 0x123456789ABCDEF0)
+        + comp_payload
+    )
+    # Concatenate: false-positive CCOB noise + valid CCOB v3 + zero alignment padding + uncompressed bundle
+    fatbin = b"NOISE" + CCOB_MAGIC + b"\xff\xff\x09\x00" + b"\x00" * 16 + ccob_blob + (b"\x00" * 64) + plain_inner
+    spans = _find_bundle_spans(fatbin)
+    assert len(spans) == 2, f"Expected 2 valid bundle spans (CCOB + plain), got {spans}"
+    assert fatbin[spans[0][0]:spans[0][1]] == ccob_blob, "CCOB v3 span must exclude trailing zero padding"
+    assert fatbin[spans[1][0]:spans[1][1]] == plain_inner, "Plain bundle span mismatch"
+    # Verify real clang-offload-bundler unbundling of a valid zlib-compressed CCOB if bundler is on PATH
+    bundler_exe = shutil.which("clang-offload-bundler")
+    if bundler_exe:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            h_in = td_p / "host.o"
+            d_in = td_p / "dev.o"
+            b_out = td_p / "compressed.co"
+            h_in.write_bytes(b"host")
+            d_in.write_bytes(b"\x7fELF" + b"\x00" * 60)
+            mk = subprocess.run(
+                [
+                    bundler_exe, "--type=o",
+                    "--targets=host-x86_64-unknown-linux-gnu,hip-amdgcn-amd-amdhsa--gfx1100",
+                    f"--input={h_in}", f"--input={d_in}",
+                    f"--output={b_out}", "--compress",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            if mk.returncode == 0 and b_out.is_file():
+                b_bytes = b_out.read_bytes()
+                assert b_bytes.startswith(CCOB_MAGIC), "Expected CCOB magic from --compress"
+                padded_bytes = b_bytes + (b"\x00" * 128) + b_bytes
+                ccob_spans = _find_bundle_spans(padded_bytes)
+                assert len(ccob_spans) == 2 and ccob_spans[0][1] - ccob_spans[0][0] == len(b_bytes)
+                # Confirm bundler can list targets from the carved CCOB chunk
+                c0 = td_p / "carved0.bin"
+                c0.write_bytes(padded_bytes[ccob_spans[0][0]:ccob_spans[0][1]])
+                ls = subprocess.run(
+                    [bundler_exe, "--list", "--type=o", f"--input={c0}"],
+                    capture_output=True, text=True, check=False,
+                )
+                assert ls.returncode == 0 and "hip-amdgcn-amd-amdhsa--gfx1100" in ls.stdout
+
+    print("[check_zero_spill] self-test PASS (YAML, Rpass-analysis, AMDHSA asm, CCOB unbundling)")
     return 0
 
 

@@ -2,6 +2,7 @@
 
 #include "valinor/core/gguf.hpp"
 #include "valinor/core/result.hpp"
+#include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
 #include "valinor/engine/runtime/step_params.hpp"
@@ -169,6 +170,15 @@ public:
     [[nodiscard]] virtual core::Status set_loop_count(uint32_t loop_count) {
         (void)loop_count;
         return core::Status::Ok();
+    }
+
+    // Optional control-plane hooks (implemented by GPU runners and mock CPU runners)
+    virtual void set_drafter(IDrafter* /*drafter*/) noexcept {}
+    virtual void set_tree_config(const TreeConfig& /*cfg*/) noexcept {}
+    virtual void set_profile_roofline(bool /*enabled*/) {}
+    virtual void reset_roofline_profile() noexcept {}
+    [[nodiscard]] virtual std::optional<bench::RooflineSnapshot> roofline_snapshot() const {
+        return std::nullopt;
     }
 
     [[nodiscard]] virtual const ModelSpec& spec() const noexcept = 0;

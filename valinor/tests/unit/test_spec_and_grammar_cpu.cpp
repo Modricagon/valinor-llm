@@ -51,16 +51,23 @@ bool bitmask_allows(std::span<const uint32_t> mask, int32_t tok_id) {
 
 class StubNeuralDrafter final : public IDrafter {
 public:
-    std::vector<uint32_t> tap_layers = {0u, 2u};
-    bool                  evicted    = false;
-    uint32_t              propose_n  = 0u;
-    uint32_t              commit_n   = 0u;
-    uint32_t              ingest_n   = 0u;
-    uint32_t              prompt_n   = 0u;
-    uint32_t              reset_n    = 0u;
+    std::vector<uint32_t> tap_layers         = {0u, 2u};
+    bool                  evicted            = false;
+    bool                  fail_observe       = false;
+    bool                  fail_commit        = false;
+    bool                  graphs_enabled_val = true;
+    uint32_t              propose_n          = 0u;
+    uint32_t              commit_n           = 0u;
+    uint32_t              ingest_n           = 0u;
+    uint32_t              prompt_n           = 0u;
+    uint32_t              reset_n            = 0u;
+    uint32_t              reset_graphs_n     = 0u;
 
     void reset_state() noexcept override { ++reset_n; }
-    Status observe_prompt(std::span<const int32_t>) override { ++prompt_n; return Status::Ok(); }
+    Status observe_prompt(std::span<const int32_t>) override {
+        ++prompt_n;
+        return fail_observe ? Status::Error(ErrorCode::InternalError, "stub observe fail") : Status::Ok();
+    }
     Status ingest_taps(const HipStream&, const void* const*, uint32_t, uint32_t, const int32_t*) override {
         ++ingest_n;
         return Status::Ok();
@@ -74,12 +81,14 @@ public:
     }
     Status commit_accepted(std::span<const int32_t>, std::span<const int32_t>) override {
         ++commit_n;
-        return Status::Ok();
+        return fail_commit ? Status::Error(ErrorCode::InternalError, "stub commit fail") : Status::Ok();
     }
     Status evict_for_prefill() override { evicted = true; return Status::Ok(); }
     Status restore_after_prefill(const HipStream&, VramArena&) override { evicted = false; return Status::Ok(); }
     bool   is_evicted() const noexcept override { return evicted; }
     uint64_t resident_vram_bytes() const noexcept override { return evicted ? 0u : 4096u; }
+    void   set_graphs_enabled(bool enabled) noexcept override { graphs_enabled_val = enabled; }
+    void   reset_graphs() noexcept override { ++reset_graphs_n; }
 };
 
 } // namespace
@@ -376,6 +385,35 @@ TEST_CASE("WP1.7 CompositeDrafter: Suffix Fast-Path Override & Neural Fallback D
     CHECK_FALSE(comp.is_evicted());
     comp.reset_state();
     CHECK(neural.reset_n == 1u);
+
+    // Graph hook delegation to neural drafter (and null-safe no-op when neural == nullptr)
+    comp.set_graphs_enabled(false);
+    CHECK_FALSE(neural.graphs_enabled_val);
+    comp.set_graphs_enabled(true);
+    CHECK(neural.graphs_enabled_val);
+    comp.reset_graphs();
+    CHECK(neural.reset_graphs_n == 1u);
+
+    // Propagate neural observe_prompt & commit_accepted errors
+    neural.fail_observe = true;
+    CHECK_FALSE(comp.observe_prompt(prompt).ok());
+    neural.fail_observe = false;
+    neural.fail_commit  = true;
+    CHECK_FALSE(comp.commit_accepted(acc, {}).ok());
+    neural.fail_commit  = false;
+
+    // Suffix-only composite (neural == nullptr): no-match fallback builds 1-node root tree!
+    CompositeDrafter suffix_only(&sdr.value(), nullptr, CompositeDrafterConfig{4u, 2u});
+    suffix_only.set_graphs_enabled(false);
+    suffix_only.reset_graphs();
+    CHECK(suffix_only.target_tap_layers().empty());
+    CHECK(suffix_only.resident_vram_bytes() == 0u);
+    CHECK_FALSE(suffix_only.is_evicted());
+    CHECK(suffix_only.evict_for_prefill().ok());
+    CHECK(suffix_only.restore_after_prefill(dummy_stream, dummy_arena).ok());
+    REQUIRE(suffix_only.propose_tree(dummy_stream, 555, nullptr, tcfg, tree).ok());
+    CHECK(tree.n_nodes == 1u);
+    CHECK(tree.tokens[0] == 555);
 
     // Null composite rejected cleanly
     CompositeDrafter empty(nullptr, nullptr);

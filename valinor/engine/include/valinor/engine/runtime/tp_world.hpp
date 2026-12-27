@@ -30,6 +30,7 @@ struct RankDeviceInfo {
     uint32_t      gfx_target_version = 0;
     uint64_t      vram_total_bytes   = 0;
     uint64_t      vram_free_bytes    = 0;
+    uint64_t      vram_budget_bytes  = 0;
     double        bandwidth_gbps     = 0.0;
     double        shard_weight       = 1.0;
     bool          is_unified         = false;
@@ -60,6 +61,20 @@ struct WorldConfig {
     [[nodiscard]] static core::Result<WorldConfig> from_autopilot_plan(
         const core::AutopilotPlan& plan);
 };
+
+// Filters HIP devices for multi-GPU TP: keeps M1-supported Wave32 GPUs and excludes
+// small/integrated iGPUs whenever discrete GPUs are present (H2). When preserve_order
+// is false, orders larger-VRAM / faster discrete GPUs first (Rank 0).
+[[nodiscard]] std::vector<HipDeviceInfo> filter_tp_hip_devices(
+    std::span<const HipDeviceInfo> hip_devices,
+    bool preserve_order = false);
+
+// Maps an AutopilotPlan's ordered ranks (honoring plan.ranks[r].rocm_ordinal, PCI bus ID,
+// and sorted shard_weight) onto discovered HIP devices while excluding non-selected iGPUs (H2).
+[[nodiscard]] core::Result<WorldConfig> build_world_config_from_plan_and_hip_devices(
+    const core::AutopilotPlan& plan,
+    std::span<const core::GpuDeviceInfo> probed_gpus,
+    std::span<const HipDeviceInfo> hip_devices);
 
 // ---------------------------------------------------------------------------
 // Calibrated Asymmetric Row Sharding (Zone 1 Pure-C++)

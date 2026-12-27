@@ -156,6 +156,9 @@ public:
     [[nodiscard]] bool     is_evicted() const noexcept override;
     [[nodiscard]] uint64_t resident_vram_bytes() const noexcept override;
 
+    void set_graphs_enabled(bool enabled) noexcept override;
+    void reset_graphs() noexcept override;
+
     void set_suffix_enabled(bool enabled) noexcept { suffix_enabled_ = enabled; }
     [[nodiscard]] bool suffix_enabled() const noexcept { return suffix_enabled_; }
     [[nodiscard]] SuffixDrafter* suffix_drafter() const noexcept { return suffix_; }

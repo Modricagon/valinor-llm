@@ -19,6 +19,7 @@
 #include "valinor/server/scheduler.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -28,18 +29,17 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
 
 using namespace valinor;
 
-server::ValinorHttpServer* g_active_server = nullptr;
+volatile std::sig_atomic_t g_stop_requested = 0;
 
 void signal_handler(int) {
-    if (g_active_server != nullptr) {
-        g_active_server->stop();
-    }
+    g_stop_requested = 1;
 }
 
 struct ServerCliOptions {
@@ -60,8 +60,11 @@ struct ServerCliOptions {
     std::string           api_key;
     std::filesystem::path api_key_file;
     bool                  enable_dev_reconfigure = false;
-    bool                  suffix_draft          = false;
+    std::optional<bool>   suffix_draft_override;
+    std::optional<uint32_t> suffix_depth_override;
     uint32_t              spec_draft_n_max      = 15u;
+    std::optional<bool>   spec_skip_prefill_taps;
+    std::optional<uint32_t> spec_prefill_evict;
     uint32_t              loop_count            = 1u;
     bool                  no_webui              = true;
     uint32_t              decode_deadline_ms    = 0u;
@@ -91,8 +94,12 @@ void print_usage() {
         << "  --api-key <key>            Require API key (Bearer or x-api-key)\n"
         << "  --api-key-file <path>      Live-watched file of named API keys\n"
         << "  --enable-dev-reconfigure   Enable GET/POST /dev/reconfigure control endpoint\n"
-        << "  --suffix-draft             Enable always-on zero-VRAM suffix/n-gram drafter\n"
+        << "  --suffix-draft             Enable always-on zero-VRAM suffix/n-gram drafter (default: on)\n"
+        << "  --no-suffix-draft          Disable zero-VRAM suffix/n-gram drafter\n"
+        << "  --suffix-depth <N>         Max suffix draft continuation tokens (0 = off, default: 8)\n"
         << "  --spec-draft-n-max <N>     Max speculative draft tree nodes (1..15, default: 15)\n"
+        << "  --spec-skip-prefill-taps   Skip non-tail prefill drafter taps\n"
+        << "  --spec-prefill-evict <N>   Evict drafter lease during prefills >= N tokens\n"
         << "  --loop-count <N>           Layer loop repetitions (default: 1)\n"
         << "  --no-webui                 Disable built-in web UI\n"
         << "  --decode-deadline-ms <ms>  Decode fairness deadline budget in ms\n"
@@ -188,11 +195,27 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
         } else if (arg == "--enable-dev-reconfigure") {
             opts.enable_dev_reconfigure = true;
         } else if (arg == "--suffix-draft") {
-            opts.suffix_draft = true;
+            opts.suffix_draft_override = true;
+        } else if (arg == "--no-suffix-draft") {
+            opts.suffix_draft_override = false;
+        } else if (arg == "--suffix-depth") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            const uint32_t d = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            opts.suffix_depth_override = d;
+            opts.suffix_draft_override = (d > 0u);
         } else if (arg == "--spec-draft-n-max") {
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.spec_draft_n_max = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--spec-skip-prefill-taps") {
+            opts.spec_skip_prefill_taps = true;
+        } else if (arg == "--no-spec-skip-prefill-taps") {
+            opts.spec_skip_prefill_taps = false;
+        } else if (arg == "--spec-prefill-evict") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.spec_prefill_evict = static_cast<uint32_t>(std::stoul(std::string(*v)));
         } else if (arg == "--loop-count") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -349,15 +372,20 @@ int main(int argc, char** argv) {
         }
     }
 
-    uint32_t                 resolved_ctx         = opts.n_ctx.value_or(4096u);
-    engine::kernels::KvDtype resolved_kv_k        = opts.kv_k.value_or(engine::kernels::KvDtype::F16);
-    engine::kernels::KvDtype resolved_kv_v        = opts.kv_v.value_or(engine::kernels::KvDtype::F16);
-    uint32_t                 resolved_split_k     = 0u;
-    float                    resolved_tree_alpha  = 0.7f;
-    float                    resolved_tree_min_p  = 0.02f;
-    uint32_t                 resolved_draft_n_max = opts.spec_draft_n_max;
-    uint32_t                 resolved_tp          = opts.tp_world_size.value_or(0u);
-    std::vector<double>      resolved_tp_weights;
+    uint32_t                 resolved_ctx                = opts.n_ctx.value_or(4096u);
+    engine::kernels::KvDtype resolved_kv_k               = opts.kv_k.value_or(engine::kernels::KvDtype::F16);
+    engine::kernels::KvDtype resolved_kv_v               = opts.kv_v.value_or(engine::kernels::KvDtype::F16);
+    uint32_t                 resolved_split_k            = 0u;
+    float                    resolved_tree_alpha         = 0.7f;
+    float                    resolved_tree_min_p         = 0.02f;
+    uint32_t                 resolved_draft_n_max        = opts.spec_draft_n_max;
+    uint32_t                 resolved_tp                 = opts.tp_world_size.value_or(0u);
+    bool                     resolved_suffix_draft       = opts.suffix_draft_override.value_or(true);
+    uint32_t                 resolved_suffix_depth       = opts.suffix_depth_override.value_or(8u);
+    bool                     resolved_skip_prefill_taps  = opts.spec_skip_prefill_taps.value_or(false);
+    uint32_t                 resolved_spec_prefill_evict = opts.spec_prefill_evict.value_or(0u);
+    std::optional<core::AutopilotPlan> active_plan;
+    std::vector<core::GpuDeviceInfo>   probed_gpus;
 
     if (!opts.tp_world_size.has_value()) {
         if (auto vtp = env.get("VALINOR_TP"); vtp.has_value() && !vtp->empty()) {
@@ -370,6 +398,7 @@ int main(int argc, char** argv) {
         auto hw_res    = probe.probe(env);
         auto model_sum = core::read_gguf_summary(opts.model_path);
         if (hw_res.ok() && model_sum.ok()) {
+            probed_gpus = hw_res.value().gpus;
             core::AutopilotInput inp{};
             inp.hw         = std::move(hw_res.value());
             inp.model      = std::move(model_sum.value());
@@ -381,7 +410,15 @@ int main(int argc, char** argv) {
                 }
             }
             const auto plan = core::plan_autopilot(inp);
+            for (const auto& w : plan.warnings) {
+                std::cerr << "[valinor-server] warning: " << w << "\n";
+            }
+            if (!plan.supported && !plan.reject_reason.empty()) {
+                std::cerr << "[valinor-server] Autopilot rejected configuration: " << plan.reject_reason << "\n";
+                return 1;
+            }
             if (plan.active && plan.supported) {
+                active_plan = plan;
                 if (!opts.n_ctx.has_value() && plan.n_ctx > 0) {
                     resolved_ctx = static_cast<uint32_t>(plan.n_ctx);
                 }
@@ -396,15 +433,23 @@ int main(int argc, char** argv) {
                 }
                 if (resolved_tp == 0u && !plan.is_same_gpu_tp && plan.world_size >= 2) {
                     resolved_tp = static_cast<uint32_t>(plan.world_size);
-                    resolved_tp_weights.reserve(plan.ranks.size());
-                    for (const auto& r : plan.ranks) {
-                        resolved_tp_weights.push_back(r.shard_weight);
-                    }
                 }
                 resolved_tree_alpha = static_cast<float>(plan.tree_alpha);
                 resolved_tree_min_p = static_cast<float>(plan.tree_min_p);
                 if (plan.draft_n_max > 0) {
                     resolved_draft_n_max = static_cast<uint32_t>(plan.draft_n_max);
+                }
+                if (!opts.suffix_draft_override.has_value()) {
+                    resolved_suffix_draft = (plan.suffix_lookup_depth > 0);
+                }
+                if (!opts.suffix_depth_override.has_value() && plan.suffix_lookup_depth > 0) {
+                    resolved_suffix_depth = static_cast<uint32_t>(plan.suffix_lookup_depth);
+                }
+                if (!opts.spec_skip_prefill_taps.has_value()) {
+                    resolved_skip_prefill_taps = plan.spec_skip_prefill_taps;
+                }
+                if (!opts.spec_prefill_evict.has_value() && plan.spec_prefill_evict_tokens > 0) {
+                    resolved_spec_prefill_evict = static_cast<uint32_t>(plan.spec_prefill_evict_tokens);
                 }
             }
         }
@@ -419,30 +464,41 @@ int main(int argc, char** argv) {
     auto runner = std::move(runner_res.value());
 
     engine::EngineLoadConfig lcfg{};
-    lcfg.model_path    = opts.model_path;
-    lcfg.max_ctx       = resolved_ctx;
-    lcfg.kv_k_dtype    = resolved_kv_k;
-    lcfg.kv_v_dtype    = resolved_kv_v;
-    lcfg.enable_graphs = !opts.no_graphs;
+    lcfg.model_path                = opts.model_path;
+    lcfg.max_ctx                   = resolved_ctx;
+    lcfg.kv_k_dtype                = resolved_kv_k;
+    lcfg.kv_v_dtype                = resolved_kv_v;
+    lcfg.enable_graphs             = !opts.no_graphs;
+    lcfg.spec_skip_prefill_taps    = resolved_skip_prefill_taps;
+    lcfg.spec_prefill_evict_tokens = resolved_spec_prefill_evict;
     int rank0_device_id = device_id;
     if (opts.tp_same_gpu >= 2u) {
         lcfg.world = engine::runtime::WorldConfig::same_gpu_virtual_world(device_id, opts.tp_same_gpu, gpu_arch);
-    } else if (resolved_tp >= 2u) {
-        std::vector<engine::runtime::HipDeviceInfo> wave32_devs;
-        for (const auto& d : devs.value()) {
-            if (d.wave32_valid) {
-                wave32_devs.push_back(d);
-            }
+    } else if (active_plan.has_value() &&
+               !active_plan->is_same_gpu_tp &&
+               (resolved_tp == 0u || static_cast<uint32_t>(active_plan->world_size) == resolved_tp)) {
+        // H2: Honor Autopilot GPU ordering (plan.ranks[r].rocm_ordinal + PCI BDF) and
+        // discrete-GPU filtering so sorted shard_weights bind to the exact physical GPUs!
+        auto mapped = engine::runtime::build_world_config_from_plan_and_hip_devices(
+            *active_plan, probed_gpus, devs.value());
+        if (mapped.ok()) {
+            lcfg.world      = std::move(mapped.value());
+            rank0_device_id = lcfg.world.ranks[0].device_id;
+        } else {
+            lcfg.world = engine::runtime::WorldConfig::single_gpu(device_id, gpu_arch);
         }
-        if (wave32_devs.size() >= resolved_tp) {
+    } else if (resolved_tp >= 2u) {
+        const bool preserve_order =
+            env.is_set("HIP_VISIBLE_DEVICES") || env.is_set("ROCR_VISIBLE_DEVICES");
+        const auto tp_devs = engine::runtime::filter_tp_hip_devices(devs.value(), preserve_order);
+        if (tp_devs.size() >= resolved_tp) {
             engine::runtime::WorldConfig wcfg{};
             wcfg.rank             = 0u;
             wcfg.world_size       = resolved_tp;
             wcfg.same_gpu_virtual = false;
             wcfg.ranks.reserve(resolved_tp);
-            const bool use_plan_w = (resolved_tp_weights.size() == resolved_tp);
             for (uint32_t r = 0u; r < resolved_tp; ++r) {
-                const auto& d = wave32_devs[r];
+                const auto& d = tp_devs[r];
                 engine::runtime::RankDeviceInfo rinfo{};
                 rinfo.rank               = r;
                 rinfo.device_id          = d.device_id;
@@ -452,7 +508,7 @@ int main(int argc, char** argv) {
                 rinfo.vram_free_bytes    = d.vram_free_bytes;
                 rinfo.bandwidth_gbps     = core::estimate_gpu_bandwidth_gbps(
                     d.gfx_target_version, d.vram_total_bytes / (1024ull * 1024ull), d.is_unified);
-                rinfo.shard_weight       = use_plan_w ? resolved_tp_weights[r] : (1.0 / static_cast<double>(resolved_tp));
+                rinfo.shard_weight       = 1.0 / static_cast<double>(resolved_tp);
                 rinfo.is_unified         = d.is_unified;
                 rinfo.name               = d.name;
                 rinfo.pci_bus_id         = d.pci_bus_id;
@@ -533,8 +589,10 @@ int main(int argc, char** argv) {
             }
             dflash_owner = std::move(df);
         }
-        if (opts.suffix_draft) {
-            auto sr = engine::spec::SuffixDrafter::create();
+        if (resolved_suffix_draft && resolved_suffix_depth > 0u) {
+            engine::spec::SuffixDrafterConfig sdcfg{};
+            sdcfg.max_draft_len = std::min<uint32_t>(resolved_suffix_depth, engine::DraftTree::kMaxNodes - 1u);
+            auto sr = engine::spec::SuffixDrafter::create(sdcfg);
             if (!sr.ok()) {
                 std::cerr << "[valinor-server] SuffixDrafter init failed: " << sr.status().to_string() << "\n";
                 return 1;
@@ -599,17 +657,32 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    g_active_server = &http_srv;
+    g_stop_requested = 0;
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
+
+    std::atomic<bool> sig_monitor_done{false};
+    std::thread sig_monitor([&]() {
+        while (!sig_monitor_done.load(std::memory_order_acquire)) {
+            if (g_stop_requested != 0) {
+                http_srv.stop();
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    });
 
     std::cout << "[valinor-server] engine=valinor-native model=" << scfg.model_id
               << " arch=" << scheduler.architecture()
               << " world_size=" << scheduler.world_size()
+              << " suffix_draft=" << (resolved_suffix_draft ? "on" : "off")
               << " listening=http://" << hcfg.host << ":" << bind_res.value() << "\n";
 
     auto run_st = http_srv.run_blocking();
-    g_active_server = nullptr;
+    sig_monitor_done.store(true, std::memory_order_release);
+    if (sig_monitor.joinable()) {
+        sig_monitor.join();
+    }
     scheduler.stop();
 
     if (!run_st.ok()) {

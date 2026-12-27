@@ -71,11 +71,18 @@ public:
     }
 
     // Live Roofline Profiler & Auto-Tune live controls (WP 1.9 — zero overhead when disabled)
-    void set_profile_roofline(bool enabled);
+    void set_profile_roofline(bool enabled) override;
     [[nodiscard]] bool                           profile_roofline_enabled() const noexcept { return roofline_profiler_.is_enabled(); }
     [[nodiscard]] bench::RooflineProfiler&       roofline_profiler() noexcept { return roofline_profiler_; }
     [[nodiscard]] const bench::RooflineProfiler& roofline_profiler() const noexcept { return roofline_profiler_; }
-    void reset_roofline_profile() noexcept { roofline_profiler_.reset(); }
+    void reset_roofline_profile() noexcept override { roofline_profiler_.reset(); }
+    [[nodiscard]] std::optional<bench::RooflineSnapshot> roofline_snapshot() const override {
+        const auto snap = roofline_profiler_.snapshot();
+        if (snap.enabled || snap.total_ms > 0.0) {
+            return snap;
+        }
+        return std::nullopt;
+    }
 
     void set_gemm_split_k_override(uint32_t split_k) noexcept;
     [[nodiscard]] uint32_t gemm_split_k_override() const noexcept { return gemm_split_k_override_; }
@@ -84,9 +91,9 @@ public:
     [[nodiscard]] const EngineLoadConfig& load_config() const noexcept { return load_cfg_; }
 
     // Speculative decoding, XGrammar & DynamicPool integration (WP 1.7)
-    void set_drafter(IDrafter* drafter) noexcept { drafter_ = drafter; }
+    void set_drafter(IDrafter* drafter) noexcept override { drafter_ = drafter; }
     void set_grammar_matcher(spec::GrammarMatcher* grammar) noexcept { grammar_matcher_ = grammar; }
-    void set_tree_config(const TreeConfig& cfg) noexcept { tree_cfg_ = cfg; }
+    void set_tree_config(const TreeConfig& cfg) noexcept override { tree_cfg_ = cfg; }
 
     [[nodiscard]] IDrafter*             drafter() const noexcept { return drafter_; }
     [[nodiscard]] spec::GrammarMatcher* grammar_matcher() const noexcept { return grammar_matcher_; }

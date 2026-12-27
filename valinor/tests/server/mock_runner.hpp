@@ -1,0 +1,589 @@
+#pragma once
+
+#include "valinor/core/result.hpp"
+#include "valinor/engine/bench/roofline_profiler.hpp"
+#include "valinor/engine/hooks.hpp"
+#include "valinor/engine/model_runner.hpp"
+#include "valinor/engine/vocab/tokenizer.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace valinor::test_server {
+
+// ---------------------------------------------------------------------------
+// Deterministic CPU-Only MockDrafter (Zero HIP Dependencies — Zone 1 / Layer 4)
+// ---------------------------------------------------------------------------
+class MockDrafter final : public engine::IDrafter {
+public:
+    explicit MockDrafter(std::vector<int32_t> draft_chain = {})
+        : draft_chain_(std::move(draft_chain)) {}
+
+    void set_draft_chain(std::vector<int32_t> chain) {
+        std::lock_guard<std::mutex> lk(mu_);
+        draft_chain_ = std::move(chain);
+    }
+
+    void set_enabled(bool enabled) noexcept {
+        enabled_.store(enabled, std::memory_order_release);
+    }
+
+    void set_fail_propose(bool fail) noexcept {
+        fail_propose_.store(fail, std::memory_order_release);
+    }
+
+    [[nodiscard]] std::span<const uint32_t> target_tap_layers() const noexcept override {
+        return {};
+    }
+
+    void reset_state() noexcept override {
+        reset_state_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] core::Status observe_prompt(std::span<const int32_t> prompt_tokens) override {
+        observe_prompt_calls.fetch_add(1u, std::memory_order_relaxed);
+        last_prompt_len.store(static_cast<uint32_t>(prompt_tokens.size()), std::memory_order_relaxed);
+        return core::Status::Ok();
+    }
+
+    [[nodiscard]] core::Status propose_tree(
+        const engine::runtime::HipStream& /*stream*/,
+        int32_t anchor_token,
+        const void* /*tapped_hidden_dev*/,
+        const engine::TreeConfig& cfg,
+        engine::DraftTree& out_tree) override {
+        propose_calls.fetch_add(1u, std::memory_order_relaxed);
+        if (fail_propose_.load(std::memory_order_acquire)) {
+            return core::Status::Error(core::ErrorCode::InternalError, "mock propose fail");
+        }
+        std::vector<int32_t> chain;
+        chain.push_back(anchor_token);
+        if (enabled_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            const uint32_t max_add = (cfg.max_nodes > 1u) ? (cfg.max_nodes - 1u) : 0u;
+            const size_t   n_add   = std::min<size_t>(draft_chain_.size(), max_add);
+            for (size_t i = 0u; i < n_add; ++i) {
+                chain.push_back(draft_chain_[i]);
+            }
+        }
+        std::vector<float> probs(chain.size(), 0.9f);
+        probs[0] = 1.0f;
+        out_tree = engine::DraftTree::make_chain(chain, probs, cfg.pad_to);
+        return out_tree.finalize_and_validate();
+    }
+
+    [[nodiscard]] core::Status commit_accepted(
+        std::span<const int32_t> accepted_tokens,
+        std::span<const int32_t> /*accepted_slots*/) override {
+        commit_calls.fetch_add(1u, std::memory_order_relaxed);
+        committed_tokens_total.fetch_add(accepted_tokens.size(), std::memory_order_relaxed);
+        return core::Status::Ok();
+    }
+
+    [[nodiscard]] core::Status evict_for_prefill() override {
+        evicted_.store(true, std::memory_order_release);
+        return core::Status::Ok();
+    }
+
+    [[nodiscard]] core::Status restore_after_prefill(
+        const engine::runtime::HipStream& /*stream*/,
+        engine::runtime::VramArena& /*arena*/) override {
+        evicted_.store(false, std::memory_order_release);
+        return core::Status::Ok();
+    }
+
+    [[nodiscard]] bool     is_evicted() const noexcept override { return evicted_.load(std::memory_order_acquire); }
+    [[nodiscard]] uint64_t resident_vram_bytes() const noexcept override { return 0u; }
+
+    void set_graphs_enabled(bool enabled) noexcept override {
+        graphs_enabled.store(enabled, std::memory_order_release);
+    }
+
+    void reset_graphs() noexcept override {
+        reset_graphs_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    std::atomic<uint64_t> reset_state_calls{0u};
+    std::atomic<uint64_t> observe_prompt_calls{0u};
+    std::atomic<uint64_t> propose_calls{0u};
+    std::atomic<uint64_t> commit_calls{0u};
+    std::atomic<uint64_t> committed_tokens_total{0u};
+    std::atomic<uint64_t> reset_graphs_calls{0u};
+    std::atomic<uint32_t> last_prompt_len{0u};
+    std::atomic<bool>     graphs_enabled{true};
+
+private:
+    mutable std::mutex   mu_;
+    std::vector<int32_t> draft_chain_;
+    std::atomic<bool>    enabled_{true};
+    std::atomic<bool>    fail_propose_{false};
+    std::atomic<bool>    evicted_{false};
+};
+
+// ---------------------------------------------------------------------------
+// Deterministic CPU-Only MockModelRunner (Zero HIP Dependencies — Zone 1 / Layer 4)
+//   Implements the complete IModelRunner contract:
+//     - prefill, decode_step, verify_tree, verify_tree_with_constraints
+//     - XGrammar packed token-bitmask enforcement for real JSON Schema tests
+//     - Deterministic logits for CPU logprobs fallback
+//     - Multi-turn Radix prefix-cache matching
+//     - RooflineProfiler snapshot reporting, loop_count, graph & KV controls
+//     - Optional step delay & fault injection for busy/409, disconnect & error tests
+// ---------------------------------------------------------------------------
+class MockModelRunner final : public engine::IModelRunner {
+public:
+    explicit MockModelRunner(
+        uint32_t vocab_size = 512u,
+        uint32_t max_ctx = 2048u,
+        int32_t eos_token_id = 269) {
+        spec_.architecture = "muse-glimmer";
+        spec_.model_name   = "Mock-Muse-CPU";
+        spec_.n_layers     = 4u;
+        spec_.hidden_size  = 256u;
+        spec_.ffn_size     = 512u;
+        spec_.n_head_q     = 4u;
+        spec_.n_head_kv    = 2u;
+        spec_.head_dim     = 64u;
+        spec_.rope_dim     = 64u;
+        spec_.vocab_size   = vocab_size;
+        spec_.max_ctx      = max_ctx;
+        spec_.bos_token_id = 268;
+        spec_.eos_token_id = eos_token_id;
+        roofline_.set_peak_gddr_gbps(640.0);
+
+        engine::runtime::VramTelemetry vt{};
+        vt.total_vram_used_bytes     = 64ull * 1024ull * 1024ull;
+        vt.total_vram_capacity_bytes = 16384ull * 1024ull * 1024ull;
+        rank_vram_.push_back(vt);
+    }
+
+    void set_scripted_tokens(std::vector<int32_t> tokens) {
+        std::lock_guard<std::mutex> lk(mu_);
+        scripted_ = std::move(tokens);
+    }
+
+    void set_step_delay_ms(uint32_t ms) noexcept {
+        step_delay_ms_.store(ms, std::memory_order_release);
+    }
+
+    void set_fail_prefill(bool fail, core::ErrorCode code = core::ErrorCode::InternalError) noexcept {
+        fail_prefill_code_.store(static_cast<uint8_t>(code), std::memory_order_release);
+        fail_prefill_.store(fail, std::memory_order_release);
+    }
+
+    void set_fail_decode(bool fail) noexcept {
+        fail_decode_.store(fail, std::memory_order_release);
+    }
+
+    void set_fail_verify(bool fail) noexcept {
+        fail_verify_.store(fail, std::memory_order_release);
+    }
+
+    void set_fail_loop_count(bool fail) noexcept {
+        fail_loop_count_.store(fail, std::memory_order_release);
+    }
+
+    void set_fail_logits(bool fail) noexcept {
+        fail_logits_.store(fail, std::memory_order_release);
+    }
+
+    void set_prefill_hook(std::function<void()> hook) {
+        std::lock_guard<std::mutex> lk(mu_);
+        on_prefill_hook_ = std::move(hook);
+    }
+
+    [[nodiscard]] core::Status load(const engine::EngineLoadConfig& cfg) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        spec_.max_ctx = cfg.max_ctx;
+        graphs_enabled_.store(cfg.enable_graphs, std::memory_order_release);
+        return core::Status::Ok();
+    }
+
+    [[nodiscard]] core::Result<engine::StepOutput> prefill(const engine::ForwardRequest& req) override {
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            hook = on_prefill_hook_;
+        }
+        if (hook) {
+            hook();
+        }
+        if (fail_prefill_.load(std::memory_order_acquire)) {
+            const auto ec = static_cast<core::ErrorCode>(fail_prefill_code_.load(std::memory_order_acquire));
+            return core::Status::Error(ec, "mock prefill error");
+        }
+
+        const uint32_t delay = step_delay_ms_.load(std::memory_order_acquire);
+        if (delay > 0u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        cursor_ = 0u;
+
+        // Compute multi-turn prefix reuse against cached_prefix_ (at 16-token block granularity)
+        uint32_t matched = 0u;
+        if (req.use_prefix_cache && !cached_prefix_.empty()) {
+            const size_t common_lim = std::min(cached_prefix_.size(), req.tokens.size());
+            size_t       i          = 0u;
+            while (i < common_lim && cached_prefix_[i] == req.tokens[i]) {
+                ++i;
+            }
+            matched = static_cast<uint32_t>((i / 16u) * 16u);
+            if (matched > 0u) {
+                ++prompt_cache_hits_;
+                prefix_reused_total_ += matched;
+            }
+        }
+        if (req.use_prefix_cache && req.tokens.size() >= 16u) {
+            cached_prefix_.assign(req.tokens.begin(), req.tokens.end());
+            prompt_cache_entries_ = 1u;
+        }
+
+        const int32_t next_tok = pick_next_token_locked(req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
+        build_logits_locked(next_tok, req.grammar_bitmask);
+
+        if (roofline_.is_enabled()) {
+            roofline_.record_sample(engine::bench::Phase::Gemm, 0.25, 1024ull * 1024ull);
+            roofline_.record_sample(engine::bench::Phase::Attention, 0.10, 256ull * 1024ull);
+        }
+
+        prefill_tokens_total_ += req.tokens.size();
+        kv_blocks_used_        = static_cast<uint32_t>((req.tokens.size() + 15u) / 16u);
+
+        engine::StepOutput out{};
+        out.prefix_matched_tokens = matched;
+        out.prefilled_tokens      = static_cast<uint32_t>(req.tokens.size()) - matched;
+        out.seq_len_after         = static_cast<uint32_t>(req.tokens.size());
+        out.next_token            = next_tok;
+        out.step_seq              = ++step_seq_;
+        return out;
+    }
+
+    [[nodiscard]] core::Result<engine::StepOutput> decode_step(const engine::ForwardRequest& req) override {
+        if (fail_decode_.load(std::memory_order_acquire)) {
+            return core::Status::Error(core::ErrorCode::InternalError, "mock decode error");
+        }
+        const uint32_t delay = step_delay_ms_.load(std::memory_order_acquire);
+        if (delay > 0u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        const int32_t next_tok = pick_next_token_locked(req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
+        build_logits_locked(next_tok, req.grammar_bitmask);
+
+        if (roofline_.is_enabled()) {
+            roofline_.record_sample(engine::bench::Phase::Gemm, 0.05, 256ull * 1024ull);
+            roofline_.record_sample(engine::bench::Phase::Sample, 0.01, 4096ull);
+        }
+
+        ++decode_steps_total_;
+        engine::StepOutput out{};
+        out.prefilled_tokens = 1u;
+        out.next_token       = next_tok;
+        out.step_seq         = ++step_seq_;
+        return out;
+    }
+
+    [[nodiscard]] core::Result<engine::StepOutput> verify_tree(
+        uint32_t seq_id,
+        const engine::DraftTree& tree,
+        const engine::SamplingConfig& sampling,
+        bool capture_taps = false) override {
+        return verify_tree_with_constraints(seq_id, tree, sampling, capture_taps, {}, {});
+    }
+
+    [[nodiscard]] core::Result<engine::StepOutput> verify_tree_with_constraints(
+        uint32_t /*seq_id*/,
+        const engine::DraftTree& tree,
+        const engine::SamplingConfig& sampling,
+        bool /*capture_taps*/,
+        std::span<const uint32_t> grammar_bitmask,
+        std::span<const int32_t> /*history_tokens*/) override {
+        if (fail_verify_.load(std::memory_order_acquire)) {
+            return core::Status::Error(core::ErrorCode::InternalError, "mock verify error");
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint32_t mask_words = (spec_.vocab_size + 31u) / 32u;
+        auto node_mask = [&](uint32_t node_idx) -> std::span<const uint32_t> {
+            const size_t off = static_cast<size_t>(node_idx) * mask_words;
+            if (mask_words > 0u && grammar_bitmask.size() >= off + mask_words) {
+                return grammar_bitmask.subspan(off, mask_words);
+            }
+            return {};
+        };
+
+        // Deterministically accept matching spine nodes + 1 bonus token
+        engine::StepOutput out{};
+        uint32_t accepted = 0u;
+        for (uint32_t node = 0u; node < tree.n_nodes && accepted < engine::runtime::CoherentMailbox::kMaxAcceptedTokens; ++node) {
+            const int32_t target_tok = pick_next_token_locked(node_mask(node), sampling.rng_seed, sampling.rng_counter + node);
+            out.accepted_tokens[accepted] = target_tok;
+            out.accepted_slots[accepted]  = static_cast<int32_t>(node);
+            ++accepted;
+            if (node + 1u >= tree.n_nodes || tree.tokens[node + 1u] != target_tok) {
+                break;
+            }
+        }
+        out.accepted_count = accepted;
+        out.next_token     = (accepted > 0u) ? out.accepted_tokens[accepted - 1u] : spec_.eos_token_id;
+        out.step_seq       = ++step_seq_;
+        ++spec_steps_;
+        spec_accepted_tokens_ += accepted;
+        ++decode_steps_total_;
+        return out;
+    }
+
+    [[nodiscard]] core::Result<std::vector<float>> get_last_logits_f32() const override {
+        if (fail_logits_.load(std::memory_order_acquire)) {
+            return core::Status::Error(core::ErrorCode::InternalError, "mock logits fail");
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        return last_logits_;
+    }
+
+    void reset_graphs() noexcept override {
+        reset_graphs_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    void clear_kv() noexcept override {
+        std::lock_guard<std::mutex> lk(mu_);
+        cached_prefix_.clear();
+        prompt_cache_entries_ = 0u;
+        kv_blocks_used_       = 0u;
+        clear_kv_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    void clear_prefix_cache() noexcept override {
+        std::lock_guard<std::mutex> lk(mu_);
+        cached_prefix_.clear();
+        prompt_cache_entries_ = 0u;
+        clear_prefix_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    void free_seq(uint32_t) noexcept override {
+        free_seq_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    void set_graphs_enabled(bool enabled) noexcept override {
+        graphs_enabled_.store(enabled, std::memory_order_release);
+    }
+
+    [[nodiscard]] core::Status set_loop_count(uint32_t lc) override {
+        if (lc == 0u || fail_loop_count_.load(std::memory_order_acquire)) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "invalid loop_count");
+        }
+        loop_count.store(lc, std::memory_order_release);
+        return core::Status::Ok();
+    }
+
+    void set_drafter(engine::IDrafter* d) noexcept override {
+        drafter_attached.store(d != nullptr, std::memory_order_release);
+    }
+
+    void set_tree_config(const engine::TreeConfig& cfg) noexcept override {
+        std::lock_guard<std::mutex> lk(mu_);
+        last_tree_cfg_ = cfg;
+        tree_config_updates.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    void set_profile_roofline(bool enabled) override {
+        roofline_.set_enabled(enabled);
+    }
+
+    void reset_roofline_profile() noexcept override {
+        roofline_.reset();
+    }
+
+    [[nodiscard]] std::optional<engine::bench::RooflineSnapshot> roofline_snapshot() const override {
+        const auto s = roofline_.snapshot();
+        if (s.enabled || s.total_ms > 0.0) {
+            return s;
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] const engine::ModelSpec& spec() const noexcept override { return spec_; }
+
+    [[nodiscard]] engine::RunnerTelemetry telemetry() const noexcept override {
+        std::lock_guard<std::mutex> lk(mu_);
+        engine::RunnerTelemetry t{};
+        t.prefill_tokens_total       = prefill_tokens_total_;
+        t.decode_steps_total         = decode_steps_total_;
+        t.prefix_reused_tokens_total = prefix_reused_total_;
+        t.spec_steps                 = spec_steps_;
+        t.spec_accepted_tokens       = spec_accepted_tokens_;
+        t.kv_blocks_used             = kv_blocks_used_;
+        t.kv_blocks_total            = 128u;
+        t.prompt_cache_entries       = prompt_cache_entries_;
+        t.prompt_cache_hits          = prompt_cache_hits_;
+        t.rank_vram                  = rank_vram_;
+        return t;
+    }
+
+    [[nodiscard]] uint32_t world_size() const noexcept override { return 1u; }
+    [[nodiscard]] bool     graphs_enabled() const noexcept { return graphs_enabled_.load(std::memory_order_acquire); }
+
+    std::atomic<uint64_t> reset_graphs_calls{0u};
+    std::atomic<uint64_t> clear_kv_calls{0u};
+    std::atomic<uint64_t> clear_prefix_calls{0u};
+    std::atomic<uint64_t> free_seq_calls{0u};
+    std::atomic<uint32_t> loop_count{1u};
+    std::atomic<bool>     drafter_attached{false};
+    std::atomic<uint64_t> tree_config_updates{0u};
+
+private:
+    static bool bitmask_allows(std::span<const uint32_t> mask, int32_t tok_id) noexcept {
+        if (mask.empty()) {
+            return true;
+        }
+        if (tok_id < 0) {
+            return false;
+        }
+        const size_t word = static_cast<size_t>(tok_id) >> 5u;
+        const uint32_t bit = static_cast<uint32_t>(tok_id) & 31u;
+        if (word >= mask.size()) {
+            return false;
+        }
+        return ((mask[word] >> bit) & 1u) != 0u;
+    }
+
+    int32_t pick_next_token_locked(
+        std::span<const uint32_t> mask,
+        uint64_t seed,
+        uint64_t counter) {
+        if (cursor_ < scripted_.size()) {
+            const int32_t cand = scripted_[cursor_++];
+            if (bitmask_allows(mask, cand)) {
+                return cand;
+            }
+        }
+        if (!mask.empty()) {
+            // Deterministic scan preferring valid JSON / ASCII printable tokens allowed by XGrammar bitmask
+            std::vector<int32_t> allowed;
+            allowed.reserve(64u);
+            for (uint32_t tid = 0u; tid < spec_.vocab_size; ++tid) {
+                if (bitmask_allows(mask, static_cast<int32_t>(tid))) {
+                    allowed.push_back(static_cast<int32_t>(tid));
+                }
+            }
+            if (!allowed.empty()) {
+                // Prefer EOS when grammar allows termination so JSON finishes promptly
+                for (int32_t tid : allowed) {
+                    if (tid == spec_.eos_token_id) {
+                        return tid;
+                    }
+                }
+                const uint64_t mix = (seed * 6364136223846793005ULL + counter * 1442695040888963407ULL + 1u);
+                return allowed[static_cast<size_t>(mix % allowed.size())];
+            }
+        }
+        return spec_.eos_token_id;
+    }
+
+    void build_logits_locked(int32_t chosen_tok, std::span<const uint32_t> mask) {
+        last_logits_.assign(spec_.vocab_size, -6.0f);
+        if (chosen_tok >= 0 && static_cast<uint32_t>(chosen_tok) < spec_.vocab_size) {
+            last_logits_[static_cast<size_t>(chosen_tok)] = 8.0f;
+            if (static_cast<uint32_t>(chosen_tok + 1) < spec_.vocab_size &&
+                bitmask_allows(mask, chosen_tok + 1)) {
+                last_logits_[static_cast<size_t>(chosen_tok + 1)] = 3.0f;
+            }
+            if (chosen_tok > 0 && bitmask_allows(mask, chosen_tok - 1)) {
+                last_logits_[static_cast<size_t>(chosen_tok - 1)] = 2.0f;
+            }
+        }
+    }
+
+    engine::ModelSpec                     spec_{};
+    mutable std::mutex                    mu_;
+    std::vector<int32_t>                  scripted_;
+    size_t                                cursor_               = 0u;
+    std::vector<int32_t>                  cached_prefix_;
+    std::vector<float>                    last_logits_;
+    std::vector<engine::runtime::VramTelemetry> rank_vram_;
+    engine::TreeConfig                    last_tree_cfg_{};
+    engine::bench::RooflineProfiler       roofline_;
+    uint64_t                              prefill_tokens_total_ = 0u;
+    uint64_t                              decode_steps_total_   = 0u;
+    uint64_t                              prefix_reused_total_  = 0u;
+    uint64_t                              spec_steps_           = 0u;
+    uint64_t                              spec_accepted_tokens_ = 0u;
+    uint32_t                              kv_blocks_used_       = 0u;
+    uint64_t                              prompt_cache_entries_ = 0u;
+    uint64_t                              prompt_cache_hits_    = 0u;
+    uint64_t                              step_seq_             = 0u;
+    std::function<void()>                 on_prefill_hook_;
+
+    std::atomic<bool>                     graphs_enabled_{true};
+    std::atomic<uint32_t>                 step_delay_ms_{0u};
+    std::atomic<bool>                     fail_prefill_{false};
+    std::atomic<uint8_t>                  fail_prefill_code_{static_cast<uint8_t>(core::ErrorCode::InternalError)};
+    std::atomic<bool>                     fail_decode_{false};
+    std::atomic<bool>                     fail_verify_{false};
+    std::atomic<bool>                     fail_loop_count_{false};
+    std::atomic<bool>                     fail_logits_{false};
+};
+
+// Shared CPU byte-level BPE tokenizer builder (256 byte tokens + common merges + Muse ATEM specials)
+inline engine::vocab::Tokenizer make_cpu_server_tokenizer() {
+    using namespace engine::vocab;
+    TokenizerSpec spec{};
+    spec.model         = TokenizerModel::ByteBpe;
+    spec.pre_tokenizer = PreTokenizerKind::Inkling2;
+
+    for (int b = 0; b < 256; ++b) {
+        const char ch = static_cast<char>(b);
+        spec.tokens.push_back(gpt2_bytes_to_unicode(std::string_view(&ch, 1u)));
+        spec.token_types.push_back(static_cast<int32_t>(TokenType::Normal));
+    }
+
+    auto add_merged = [&](const std::string& a, const std::string& b) {
+        spec.tokens.push_back(a + b);
+        spec.token_types.push_back(static_cast<int32_t>(TokenType::Normal));
+        spec.merges.push_back(a + " " + b);
+    };
+    const std::string g_sp = gpt2_bytes_to_unicode(" ");
+    add_merged("h", "e");
+    add_merged("l", "l");
+    add_merged("he", "ll");
+    add_merged("hell", "o");
+    add_merged(g_sp, "w");
+    add_merged(g_sp + "w", "o");
+    add_merged(g_sp + "wo", "r");
+    add_merged(g_sp + "wor", "l");
+    add_merged(g_sp + "worl", "d");
+    add_merged("'", "s");
+    add_merged("1", "2");
+    add_merged("12", "3");
+
+    auto add_ctrl = [&](const std::string& s) -> int32_t {
+        const int32_t id = static_cast<int32_t>(spec.tokens.size());
+        spec.tokens.push_back(s);
+        spec.token_types.push_back(static_cast<int32_t>(TokenType::Control));
+        return id;
+    };
+    spec.bos_token_id     = add_ctrl("<|begin_of_text|>"); // 268
+    spec.eos_token_id     = add_ctrl("<|end_of_text|>");   // 269
+    spec.eom_token_id     = add_ctrl("<|eom|>");           // 270
+    spec.eot_token_id     = add_ctrl("<|eot|>");           // 271
+    (void)add_ctrl("<|start|>");                           // 272
+    (void)add_ctrl("<|message|>");                         // 273
+    spec.padding_token_id = add_ctrl("<|pad|>");           // 274
+    spec.add_bos_token    = true;
+
+    auto res = Tokenizer::from_spec(std::move(spec));
+    return std::move(res.value());
+}
+
+} // namespace valinor::test_server

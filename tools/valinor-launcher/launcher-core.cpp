@@ -1655,6 +1655,16 @@ NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(
         if (!dc.probed || darch != "dflash" || dc.dflash_causal) {
             el.addons_supported = false;
             addon_reason = "Valinor Native M1 currently supports non-causal DFlash2 drafters only. Using Valinor Classic.";
+        } else if (!dc.tensor_quants_checked || !dc.native_m1_quants_ok) {
+            el.addons_supported = false;
+            std::string dqlist;
+            for (size_t i = 0; i < dc.native_unsupported_quants.size(); ++i) {
+                if (i > 0) dqlist += ", ";
+                dqlist += dc.native_unsupported_quants[i];
+            }
+            addon_reason = "Selected DFlash2 drafter uses unsupported quant(s)" +
+                           (dqlist.empty() ? std::string("") : (" (" + dqlist + ")")) +
+                           "; Valinor Native M1 supports Q4_K, Q5_K, Q6_K, Q8_0, BF16, and F16 drafters. Using Valinor Classic.";
         }
     }
 
@@ -1734,16 +1744,33 @@ LaunchSpec ValinorLauncherCore::build_launch_spec_locked(const LauncherConfig & 
             spec.args.push_back("-c");
             spec.args.push_back(std::to_string(c.n_ctx));
         }
-        std::string ctk = "q8", ctv = "q4";
-        if (c.kv_preset == "q8_0 / q8_0") { ctk = "q8"; ctv = "q8"; }
-        else if (c.kv_preset == "f16 / f16") { ctk = "f16"; ctv = "f16"; }
-        spec.args.push_back("-ctk"); spec.args.push_back(ctk);
-        spec.args.push_back("-ctv"); spec.args.push_back(ctv);
+        // H3: Do NOT unconditionally force -ctk q8 -ctv q4 when Autopilot is enabled and
+        // kv_preset is still at the Classic default ("q8_0 / q4_0" / "Auto"); let Native
+        // Autopilot select f16/f16 on 20+ GiB GPUs and q8/q4 on tight 16 GiB GPUs!
+        if (!c.autopilot) {
+            std::string ctk = "q8", ctv = "q4";
+            if (c.kv_preset == "q8_0 / q8_0") { ctk = "q8"; ctv = "q8"; }
+            else if (c.kv_preset == "f16 / f16") { ctk = "f16"; ctv = "f16"; }
+            spec.args.push_back("-ctk"); spec.args.push_back(ctk);
+            spec.args.push_back("-ctv"); spec.args.push_back(ctv);
+        } else if (c.kv_preset == "q8_0 / q8_0") {
+            spec.args.push_back("-ctk"); spec.args.push_back("q8");
+            spec.args.push_back("-ctv"); spec.args.push_back("q8");
+        } else if (c.kv_preset == "f16 / f16") {
+            spec.args.push_back("-ctk"); spec.args.push_back("f16");
+            spec.args.push_back("-ctv"); spec.args.push_back("f16");
+        }
 
         if (c.env_disable_graphs == "1") {
             spec.args.push_back("--no-graphs");
         }
-        if (c.topology == 3) {
+        if (c.topology == 1) {
+            spec.args.push_back("--tp");
+            spec.args.push_back("1");
+        } else if (c.topology == 2) {
+            spec.args.push_back("--tp");
+            spec.args.push_back("2");
+        } else if (c.topology == 3) {
             spec.args.push_back("--tp-same-gpu");
             spec.args.push_back("2");
         }
@@ -1765,6 +1792,8 @@ LaunchSpec ValinorLauncherCore::build_launch_spec_locked(const LauncherConfig & 
         }
         if (c.topology == 1) {
             spec.env_overrides.push_back({ "VALINOR_TP", "0" });
+        } else if (c.topology == 2) {
+            spec.env_overrides.push_back({ "VALINOR_TP", "1" });
         }
 #if !defined(_WIN32)
         if (settings_.use_memd && !settings_.memd_socket.empty()) {

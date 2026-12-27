@@ -38,6 +38,38 @@ if(WIN32 AND VALINOR_ENABLE_HIP AND HIP_BIN_INSTALL_DIR)
 endif()
 
 # ---------------------------------------------------------------------------
+# Layer 4 (CPU-Only, Unconditional) — Multi-Protocol HTTP/SSE Server,
+# Auth Hot-Reload, /dev/reconfigure, XGrammar & 16-Stream Stress (B3)
+# Runs under Windows, Linux HIP, llvm-cov, ASan+UBSan, AND TSan!
+# ---------------------------------------------------------------------------
+add_executable(valinor-test-server-cpu
+    server/test_server_cpu.cpp
+)
+
+target_include_directories(valinor-test-server-cpu
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+target_link_libraries(valinor-test-server-cpu
+    PRIVATE
+        valinor::server_core
+        valinor::engine
+        valinor::core
+        valinor::httplib
+        valinor::json
+        valinor::doctest
+        valinor::build_flags
+)
+
+add_test(NAME valinor-test-server-cpu COMMAND valinor-test-server-cpu)
+if(WIN32 AND VALINOR_ENABLE_HIP AND HIP_BIN_INSTALL_DIR)
+    set_tests_properties(valinor-test-server-cpu PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+    )
+endif()
+
+# ---------------------------------------------------------------------------
 # Layer 2 & 3 — GPU Runtime, Kernel Matrix & Synthetic Toy-Model E2E (HIP ON)
 # ---------------------------------------------------------------------------
 if(VALINOR_ENABLE_HIP)

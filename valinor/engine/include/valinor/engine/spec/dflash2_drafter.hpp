@@ -226,8 +226,8 @@ public:
     [[nodiscard]] bool     is_evicted() const noexcept override { return evicted_; }
     [[nodiscard]] uint64_t resident_vram_bytes() const noexcept override;
 
-    void set_graphs_enabled(bool enabled) noexcept;
-    void reset_graphs() noexcept;
+    void set_graphs_enabled(bool enabled) noexcept override;
+    void reset_graphs() noexcept override;
 
     [[nodiscard]] const DFlash2Spec& spec() const noexcept { return spec_; }
     [[nodiscard]] DFlash2Stats       stats() const noexcept;

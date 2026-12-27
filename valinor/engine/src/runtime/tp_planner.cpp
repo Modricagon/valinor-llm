@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -184,6 +185,7 @@ core::Result<WorldConfig> WorldConfig::from_autopilot_plan(const core::Autopilot
         dst.gfx_target_version = src.gfx_target_version;
         dst.vram_total_bytes   = src.vram_total_mib * kBytesPerMib;
         dst.vram_free_bytes    = src.vram_free_mib * kBytesPerMib;
+        dst.vram_budget_bytes  = src.vram_budget_mib * kBytesPerMib;
         dst.bandwidth_gbps     = src.bandwidth_gbps;
         dst.shard_weight       = src.shard_weight;
         dst.is_unified         = plan.is_unified_apu;
@@ -192,6 +194,210 @@ core::Result<WorldConfig> WorldConfig::from_autopilot_plan(const core::Autopilot
 
     auto st = cfg.validate();
     if (!st.ok()) {
+        return st;
+    }
+    return cfg;
+}
+
+namespace {
+
+bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_discrete_hip_device(const HipDeviceInfo& d) noexcept {
+    return d.wave32_valid &&
+           core::is_m1_supported_gpu_arch(d.arch) &&
+           !d.is_integrated &&
+           !d.is_unified;
+}
+
+} // namespace
+
+std::vector<HipDeviceInfo> filter_tp_hip_devices(
+    std::span<const HipDeviceInfo> hip_devices,
+    bool preserve_order) {
+    std::vector<HipDeviceInfo> discrete;
+    std::vector<HipDeviceInfo> unified;
+    for (const auto& d : hip_devices) {
+        if (d.device_id < 0 || !d.wave32_valid || !core::is_m1_supported_gpu_arch(d.arch)) {
+            continue;
+        }
+        if (!d.is_integrated && !d.is_unified) {
+            discrete.push_back(d);
+        } else if (d.is_unified) {
+            unified.push_back(d);
+        }
+    }
+
+    std::vector<HipDeviceInfo> out = !discrete.empty() ? std::move(discrete) : std::move(unified);
+    if (!preserve_order && out.size() > 1u) {
+        std::stable_sort(out.begin(), out.end(), [](const HipDeviceInfo& a, const HipDeviceInfo& b) {
+            if (a.vram_free_bytes != b.vram_free_bytes) {
+                return a.vram_free_bytes > b.vram_free_bytes;
+            }
+            if (a.vram_total_bytes != b.vram_total_bytes) {
+                return a.vram_total_bytes > b.vram_total_bytes;
+            }
+            const double bw_a = core::estimate_gpu_bandwidth_gbps(
+                a.gfx_target_version, a.vram_total_bytes / kBytesPerMib, a.is_unified);
+            const double bw_b = core::estimate_gpu_bandwidth_gbps(
+                b.gfx_target_version, b.vram_total_bytes / kBytesPerMib, b.is_unified);
+            if (std::abs(bw_a - bw_b) > 1.0) {
+                return bw_a > bw_b;
+            }
+            return a.gfx_target_version > b.gfx_target_version;
+        });
+    }
+    return out;
+}
+
+core::Result<WorldConfig> build_world_config_from_plan_and_hip_devices(
+    const core::AutopilotPlan& plan,
+    std::span<const core::GpuDeviceInfo> probed_gpus,
+    std::span<const HipDeviceInfo> hip_devices) {
+    if (plan.world_size <= 0 || plan.ranks.size() != static_cast<size_t>(plan.world_size)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "AutopilotPlan has invalid world_size or rank list");
+    }
+
+    // Collect eligible HIP devices (exclude non-unified iGPUs whenever discrete GPUs exist).
+    std::vector<const HipDeviceInfo*> candidates;
+    bool has_discrete = false;
+    for (const auto& d : hip_devices) {
+        if (is_discrete_hip_device(d)) {
+            has_discrete = true;
+            break;
+        }
+    }
+    for (const auto& d : hip_devices) {
+        if (d.device_id < 0 || !d.wave32_valid || !core::is_m1_supported_gpu_arch(d.arch)) {
+            continue;
+        }
+        if (has_discrete && !plan.is_unified_apu && (d.is_integrated || d.is_unified)) {
+            continue;
+        }
+        if (!plan.is_unified_apu && d.is_integrated && !d.is_unified) {
+            continue;
+        }
+        candidates.push_back(&d);
+    }
+
+    if (candidates.empty()) {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedHardware,
+            "no compatible Wave32 HIP device matches AutopilotPlan");
+    }
+
+    WorldConfig cfg{};
+    cfg.rank             = 0u;
+    cfg.world_size       = static_cast<uint32_t>(plan.world_size);
+    cfg.same_gpu_virtual = plan.is_same_gpu_tp;
+    cfg.ranks.reserve(cfg.world_size);
+
+    std::vector<bool> used(candidates.size(), false);
+
+    for (uint32_t r = 0u; r < cfg.world_size; ++r) {
+        const auto& rp = plan.ranks[r];
+
+        // Look up probed PCI BDF for rp.rocm_ordinal (exact physical identity across DXGI/KFD/HIP).
+        std::string_view probed_bdf;
+        for (const auto& pg : probed_gpus) {
+            if (pg.rocm_ordinal == rp.rocm_ordinal) {
+                probed_bdf = pg.pci_bus_id;
+                break;
+            }
+        }
+
+        auto is_usable = [&](size_t idx) -> bool {
+            return plan.is_same_gpu_tp || !used[idx];
+        };
+
+        size_t match_idx = candidates.size();
+
+        // Priority 1: Exact PCI Bus-Device-Function match.
+        if (!probed_bdf.empty()) {
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                if (is_usable(i) && !candidates[i]->pci_bus_id.empty() &&
+                    ascii_iequals(candidates[i]->pci_bus_id, probed_bdf)) {
+                    match_idx = i;
+                    break;
+                }
+            }
+        }
+
+        // Priority 2: Direct HIP device_id == plan.ranks[r].rocm_ordinal with matching arch.
+        if (match_idx == candidates.size()) {
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                if (is_usable(i) && candidates[i]->device_id == rp.rocm_ordinal &&
+                    (rp.arch == core::GpuArch::Unknown || candidates[i]->arch == rp.arch)) {
+                    match_idx = i;
+                    break;
+                }
+            }
+        }
+
+        // Priority 3: Closest unused compatible device matching arch & total VRAM.
+        if (match_idx == candidates.size()) {
+            const uint64_t target_bytes = rp.vram_total_mib * kBytesPerMib;
+            uint64_t best_diff = std::numeric_limits<uint64_t>::max();
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                if (!is_usable(i)) {
+                    continue;
+                }
+                if (rp.arch != core::GpuArch::Unknown && candidates[i]->arch != rp.arch) {
+                    continue;
+                }
+                const uint64_t dv = candidates[i]->vram_total_bytes;
+                const uint64_t diff = (dv > target_bytes) ? (dv - target_bytes) : (target_bytes - dv);
+                if (diff < best_diff) {
+                    best_diff = diff;
+                    match_idx = i;
+                }
+            }
+        }
+
+        if (match_idx == candidates.size()) {
+            return core::Status::Error(
+                core::ErrorCode::NotFound,
+                "could not map Autopilot rank " + std::to_string(r) +
+                " (rocm_ordinal=" + std::to_string(rp.rocm_ordinal) + ") to a compatible HIP device");
+        }
+        used[match_idx] = true;
+        const HipDeviceInfo& hd = *candidates[match_idx];
+
+        RankDeviceInfo dst{};
+        dst.rank               = r;
+        dst.device_id          = hd.device_id;
+        dst.arch               = hd.arch;
+        dst.gfx_target_version = hd.gfx_target_version != 0u ? hd.gfx_target_version : rp.gfx_target_version;
+        dst.vram_total_bytes   = hd.vram_total_bytes > 0u ? hd.vram_total_bytes : (rp.vram_total_mib * kBytesPerMib);
+        dst.vram_free_bytes    = hd.vram_free_bytes > 0u ? hd.vram_free_bytes : (rp.vram_free_mib * kBytesPerMib);
+        dst.vram_budget_bytes  = rp.vram_budget_mib * kBytesPerMib;
+        dst.bandwidth_gbps     = rp.bandwidth_gbps > 0.0
+                                     ? rp.bandwidth_gbps
+                                     : core::estimate_gpu_bandwidth_gbps(
+                                           dst.gfx_target_version,
+                                           dst.vram_total_bytes / kBytesPerMib,
+                                           hd.is_unified);
+        dst.shard_weight       = rp.shard_weight;
+        dst.is_unified         = hd.is_unified || plan.is_unified_apu;
+        dst.name               = hd.name;
+        dst.pci_bus_id         = hd.pci_bus_id;
+        cfg.ranks.push_back(std::move(dst));
+    }
+
+    if (auto st = cfg.validate(); !st.ok()) {
         return st;
     }
     return cfg;

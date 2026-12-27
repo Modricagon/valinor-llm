@@ -3,7 +3,9 @@
 #include "valinor/core/calibration.hpp"
 #include "valinor/core/fault_injector.hpp"
 #include "valinor/core/gguf.hpp"
+#include "valinor/core/hw_probe.hpp"
 #include "valinor/core/log.hpp"
+#include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/kernels/fused_ops.hpp"
 #include "valinor/engine/kernels/gemm.hpp"
 #include "valinor/engine/kernels/paged_attention.hpp"
@@ -743,6 +745,105 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         if (!budget_res.ok()) {
             return budget_res.status();
         }
+
+        // ADR-0005 / H1 Hard Local-VRAM Pre-Allocation Guard:
+        // Never allow silent Windows WDDM Shared-VRAM spillover (or partial multi-rank OOM).
+        // On Windows, query real dedicated local free VRAM via DXGI/D3DKMT (probe_os_hardware),
+        // NEVER trusting WDDM-virtualized hipMemGetInfo!
+        {
+            const uint64_t tp_inbox_b =
+                (world_size == 2u)
+                    ? (2ull * static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float) + 256ull)
+                    : 0ull;
+            const uint64_t per_rank_need_b = breq.total_vram_bytes + tp_inbox_b;
+            const uint64_t same_dev_mult =
+                cfg.world.same_gpu_virtual ? static_cast<uint64_t>(world_size) : 1ull;
+            // Only evaluate the full virtual-world sum once on rank 0 (or each distinct physical rank)
+            const uint64_t check_need_b = (r == 0u || !cfg.world.same_gpu_virtual)
+                                              ? (per_rank_need_b * same_dev_mult)
+                                              : 0ull;
+            if (check_need_b > 0ull) {
+                uint64_t local_free_b   = 0ull;
+                uint64_t local_budget_b = 0ull;
+#if defined(_WIN32)
+                core::RealEnvProvider env;
+                auto hw_probe_res = core::probe_os_hardware(env);
+                if (hw_probe_res.ok() && !hw_probe_res.value().gpus.empty()) {
+                    std::string rank_bdf = cfg.world.ranks[r].pci_bus_id;
+                    if (rank_bdf.empty()) {
+                        char bdf_buf[64]{};
+                        if (hipDeviceGetPCIBusId(bdf_buf, static_cast<int>(sizeof(bdf_buf)), rs.device_id) == hipSuccess) {
+                            rank_bdf = bdf_buf;
+                        }
+                    }
+                    auto ieq = [](std::string_view a, std::string_view b) noexcept {
+                        if (a.size() != b.size()) return false;
+                        for (size_t i = 0; i < a.size(); ++i) {
+                            const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
+                            const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + 32) : b[i];
+                            if (ca != cb) return false;
+                        }
+                        return true;
+                    };
+                    const core::GpuDeviceInfo* matched = nullptr;
+                    if (!rank_bdf.empty()) {
+                        for (const auto& pg : hw_probe_res.value().gpus) {
+                            if (!pg.pci_bus_id.empty() && ieq(pg.pci_bus_id, rank_bdf)) {
+                                matched = &pg;
+                                break;
+                            }
+                        }
+                    }
+                    if (matched == nullptr) {
+                        for (const auto& pg : hw_probe_res.value().gpus) {
+                            if (pg.is_discrete || pg.is_unified) {
+                                matched = &pg;
+                                break;
+                            }
+                        }
+                    }
+                    if (matched != nullptr && matched->vram_total_mib > 0u) {
+                        const uint64_t safety_mib = (matched->vram_free_mib > 128u) ? 128u : 0u;
+                        local_free_b   = (matched->vram_free_mib - safety_mib) * 1024ull * 1024ull;
+                        local_budget_b = matched->vram_budget_mib * 1024ull * 1024ull;
+                    }
+                }
+#else
+                auto dg_chk = runtime::HipDeviceGuard::make(rs.device_id);
+                if (dg_chk.ok()) {
+                    size_t free_b = 0u, total_b = 0u;
+                    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u) {
+                        const uint64_t safety_b = (free_b > (64ull << 20u)) ? (64ull << 20u) : 0ull;
+                        local_free_b = static_cast<uint64_t>(free_b) - safety_b;
+                    }
+                }
+#endif
+                if (local_free_b > 0ull && check_need_b > local_free_b) {
+                    const uint64_t need_mib = (check_need_b + (1ull << 20u) - 1ull) >> 20u;
+                    const uint64_t free_mib = local_free_b >> 20u;
+                    return core::Status::Error(
+                        core::ErrorCode::OutOfMemory,
+                        "Local VRAM guard: required " + std::to_string(need_mib) +
+                        " MiB on GPU " + std::to_string(rs.device_id) +
+                        " exceeds available dedicated local VRAM (" + std::to_string(free_mib) +
+                        " MiB; refusing to spill into WDDM Shared system memory — lower --ctx-size, "
+                        "use -ctk q8 -ctv q4, or omit -md drafter; 16 GiB DENSE_HOST_STREAM arrives in M1B)");
+                }
+                if (local_budget_b > 0ull && check_need_b > local_budget_b) {
+                    const uint64_t need_mib = (check_need_b + (1ull << 20u) - 1ull) >> 20u;
+                    const uint64_t bud_mib  = local_budget_b >> 20u;
+                    core::log_printf(
+                        core::LogLevel::Warn,
+                        "muse_glimmer",
+                        "Allocation (%llu MiB) exceeds conservative WDDM local budget (%llu MiB) "
+                        "but fits inside physical dedicated VRAM (%llu MiB free)",
+                        static_cast<unsigned long long>(need_mib),
+                        static_cast<unsigned long long>(bud_mib),
+                        static_cast<unsigned long long>(local_free_b >> 20u));
+                }
+            }
+        }
+
         auto arena_res = runtime::VramArena::create(rs.device_id, budget_res.value());
         if (!arena_res.ok()) {
             return arena_res.status();
@@ -2754,28 +2855,65 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
         }
     }
 
-    // 2. Optional XGrammar per-node tree bitmask (filled in <100 us/node into pre-reserved buffer!)
-    std::span<const uint32_t> mask_span;
-    if (grammar_matcher_ != nullptr && grammar_matcher_->valid() && !grammar_matcher_->is_terminated()) {
-        const size_t words = grammar_matcher_->bitmask_words();
-        if (grammar_mask_scratch_.size() >= static_cast<size_t>(tree.pad_to) * words) {
-            if (auto st = grammar_matcher_->fill_draft_tree_bitmasks(tree, grammar_mask_scratch_); !st.ok()) {
-                return st;
-            }
-            mask_span = std::span<const uint32_t>(
-                grammar_mask_scratch_.data(),
-                static_cast<size_t>(tree.pad_to) * words);
-        }
-    }
-
-    // 3. Verify tree via T=16 static HIP Graph + GPU DFS rejection + CoherentMailbox
+    // 2. Fast T=1 decode fallback when drafter produced 0 continuations (e.g. always-on
+    //    SuffixDrafter miss without a neural drafter) so zero-VRAM suffix drafting adds
+    //    0.0 ms overhead instead of launching a padded T=16 verify graph!
     const bool capture_taps = !drafter_->target_tap_layers().empty() && !rank0_tap_ptrs_cache_.empty();
-    auto ver_res = verify_tree_with_constraints(
-        seq_id, tree, sampling, capture_taps, mask_span, history_tokens);
-    if (!ver_res.ok()) {
-        return ver_res.status();
+    StepOutput out{};
+
+    if (tree.n_nodes <= 1u && !capture_taps) {
+        std::span<const uint32_t> mask_1tok;
+        if (grammar_matcher_ != nullptr && grammar_matcher_->valid() && !grammar_matcher_->is_terminated()) {
+            const size_t words = grammar_matcher_->bitmask_words();
+            if (grammar_mask_scratch_.size() >= words) {
+                auto fm = grammar_matcher_->fill_next_token_bitmask(
+                    std::span<uint32_t>(grammar_mask_scratch_.data(), words));
+                if (!fm.ok()) {
+                    return fm.status();
+                }
+                mask_1tok = std::span<const uint32_t>(grammar_mask_scratch_.data(), words);
+            }
+        }
+
+        ForwardRequest dec_req{};
+        dec_req.seq_id           = seq_id;
+        dec_req.tokens           = std::span<const int32_t>(&anchor_token, 1u);
+        dec_req.sampling         = sampling;
+        dec_req.use_prefix_cache = true;
+        dec_req.grammar_bitmask  = mask_1tok;
+        dec_req.history_tokens   = history_tokens;
+
+        auto dec_res = decode_step(dec_req);
+        if (!dec_res.ok()) {
+            return dec_res.status();
+        }
+        out = std::move(dec_res.value());
+        out.accepted_count     = 1u;
+        out.accepted_tokens[0] = out.next_token;
+        out.accepted_slots[0]  = 0;
+    } else {
+        // 2b. Optional XGrammar per-node tree bitmask (filled in <100 us/node into pre-reserved buffer!)
+        std::span<const uint32_t> mask_span;
+        if (grammar_matcher_ != nullptr && grammar_matcher_->valid() && !grammar_matcher_->is_terminated()) {
+            const size_t words = grammar_matcher_->bitmask_words();
+            if (grammar_mask_scratch_.size() >= static_cast<size_t>(tree.pad_to) * words) {
+                if (auto st = grammar_matcher_->fill_draft_tree_bitmasks(tree, grammar_mask_scratch_); !st.ok()) {
+                    return st;
+                }
+                mask_span = std::span<const uint32_t>(
+                    grammar_mask_scratch_.data(),
+                    static_cast<size_t>(tree.pad_to) * words);
+            }
+        }
+
+        // 3. Verify tree via T=16 static HIP Graph + GPU DFS rejection + CoherentMailbox
+        auto ver_res = verify_tree_with_constraints(
+            seq_id, tree, sampling, capture_taps, mask_span, history_tokens);
+        if (!ver_res.ok()) {
+            return ver_res.status();
+        }
+        out = std::move(ver_res.value());
     }
-    StepOutput out = std::move(ver_res.value());
 
     // 4. Advance grammar matcher along accepted tokens (truncating cleanly at termination)
     if (grammar_matcher_ != nullptr && grammar_matcher_->valid()) {

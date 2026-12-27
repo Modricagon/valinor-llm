@@ -864,6 +864,43 @@ TEST_CASE("GraphCache capture, hits, --no-graphs, clear(), and fault fallback") 
     GraphCache direct_cache(/*graphs_enabled=*/true, nullptr);
     REQUIRE(direct_cache.execute_or_capture(k_decode1, dummy_stream, record).ok());
     CHECK(direct_cache.stats().direct_launches == 1);
+
+    // Explicit capture_if_missing + launch_cached API (including all error & fault paths)
+    {
+        auto b2_owned       = std::make_unique<MockGraphBackend>();
+        MockGraphBackend* b2 = b2_owned.get();
+        GraphCache c2(/*graphs_enabled=*/true, std::move(b2_owned));
+
+        CHECK(c2.capture_if_missing(k_decode1, dummy_stream, {}).code == ErrorCode::InvalidArgument);
+        CHECK(c2.launch_cached(k_decode1, dummy_stream).code == ErrorCode::InvalidArgument);
+
+        c2.set_enabled(false);
+        CHECK(c2.capture_if_missing(k_decode1, dummy_stream, record).code == ErrorCode::InvalidArgument);
+        c2.set_enabled(true);
+
+        // Null backend rejected by capture_if_missing
+        CHECK(direct_cache.capture_if_missing(k_decode1, dummy_stream, record).code == ErrorCode::InvalidArgument);
+
+        // FaultInjector failure returns error and increments capture_fallbacks
+        {
+            ScopedFault f(kFaultGraphCaptureFail, Status::Error(ErrorCode::InternalError, "sim fail"), false);
+            CHECK(c2.capture_if_missing(k_decode1, dummy_stream, record).code == ErrorCode::InternalError);
+            CHECK(c2.stats().capture_fallbacks == 1);
+        }
+
+        // Backend failure returns error and increments capture_fallbacks
+        b2->fail_next_capture = true;
+        CHECK(c2.capture_if_missing(k_decode1, dummy_stream, record).code == ErrorCode::InternalError);
+        CHECK(c2.stats().capture_fallbacks == 2);
+
+        // Clean capture, duplicate capture (fast Ok no-op), and launch_cached hit
+        REQUIRE(c2.capture_if_missing(k_decode1, dummy_stream, record).ok());
+        CHECK(c2.stats().captures == 1);
+        REQUIRE(c2.capture_if_missing(k_decode1, dummy_stream, record).ok());
+        CHECK(c2.stats().captures == 1);
+        REQUIRE(c2.launch_cached(k_decode1, dummy_stream).ok());
+        CHECK(c2.stats().hits == 1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -952,6 +989,202 @@ TEST_CASE("WorldConfig validation, cross-gen detection, and AutopilotPlan conver
     AutopilotPlan bad_plan{};
     bad_plan.world_size = 2;
     CHECK(WorldConfig::from_autopilot_plan(bad_plan).error_code() == ErrorCode::InvalidArgument);
+
+    // H2 Regression: Heterogeneous GPU ordering (plan.ranks[r].rocm_ordinal + PCI BDF) & iGPU filtering!
+    {
+        // Hardware has: iGPU 780M (HIP dev 0, integrated) + RX 7900 XT 20G (HIP dev 1) + RX 7900 XTX 24G (HIP dev 2)
+        HipDeviceInfo igpu{};
+        igpu.device_id          = 0;
+        igpu.name               = "AMD Radeon 780M";
+        igpu.gfx_target_version = 110003;
+        igpu.arch               = GpuArch::Gfx11;
+        igpu.vram_total_bytes   = 2048ULL * 1024 * 1024;
+        igpu.vram_free_bytes    = 1792ULL * 1024 * 1024;
+        igpu.pci_bus_id         = "0000:c4:00.0";
+        igpu.is_integrated      = true;
+        igpu.is_unified         = false;
+        igpu.wave32_valid       = true;
+
+        HipDeviceInfo xt{};
+        xt.device_id          = 1;
+        xt.name               = "AMD Radeon RX 7900 XT";
+        xt.gfx_target_version = 110000;
+        xt.arch               = GpuArch::Gfx11;
+        xt.vram_total_bytes   = 20480ULL * 1024 * 1024;
+        xt.vram_free_bytes    = 20000ULL * 1024 * 1024;
+        xt.pci_bus_id         = "0000:0a:00.0";
+        xt.is_integrated      = false;
+        xt.wave32_valid       = true;
+
+        HipDeviceInfo xtx{};
+        xtx.device_id          = 2;
+        xtx.name               = "AMD Radeon RX 7900 XTX";
+        xtx.gfx_target_version = 110000;
+        xtx.arch               = GpuArch::Gfx11;
+        xtx.vram_total_bytes   = 24576ULL * 1024 * 1024;
+        xtx.vram_free_bytes    = 24000ULL * 1024 * 1024;
+        xtx.pci_bus_id         = "0000:0b:00.0";
+        xtx.is_integrated      = false;
+        xtx.wave32_valid       = true;
+
+        std::vector<HipDeviceInfo> all_hip = {igpu, xt, xtx};
+
+        // 1. filter_tp_hip_devices excludes integrated 780M iGPU and sorts 7900 XTX (larger VRAM) to index 0!
+        auto filtered_sorted = filter_tp_hip_devices(all_hip, /*preserve_order=*/false);
+        REQUIRE(filtered_sorted.size() == 2u);
+        CHECK(filtered_sorted[0].device_id == 2); // 7900 XTX first!
+        CHECK(filtered_sorted[1].device_id == 1); // 7900 XT second!
+
+        auto filtered_preserved = filter_tp_hip_devices(all_hip, /*preserve_order=*/true);
+        REQUIRE(filtered_preserved.size() == 2u);
+        CHECK(filtered_preserved[0].device_id == 1); // Raw discrete order preserved
+        CHECK(filtered_preserved[1].device_id == 2);
+
+        // 2. AutopilotPlan sorts XTX (probed rocm_ordinal=5, PCI 0000:0B:00.0) to Rank 0 with weight 0.56
+        //    and XT (probed rocm_ordinal=3, PCI 0000:0A:00.0) to Rank 1 with weight 0.44.
+        //    PCI BDF mapping MUST bind Rank 0 -> HIP dev 2 (XTX, 0.56) and Rank 1 -> HIP dev 1 (XT, 0.44)!
+        GpuDeviceInfo pg_xt{};
+        pg_xt.rocm_ordinal   = 3;
+        pg_xt.pci_bus_id     = "0000:0A:00.0";
+        pg_xt.arch           = GpuArch::Gfx11;
+        pg_xt.vram_total_mib = 20480;
+        pg_xt.is_discrete    = true;
+
+        GpuDeviceInfo pg_xtx{};
+        pg_xtx.rocm_ordinal   = 5;
+        pg_xtx.pci_bus_id     = "0000:0B:00.0";
+        pg_xtx.arch           = GpuArch::Gfx11;
+        pg_xtx.vram_total_mib = 24576;
+        pg_xtx.is_discrete    = true;
+
+        AutopilotPlan het_plan{};
+        het_plan.world_size = 2;
+        RankPlan hr0{};
+        hr0.rank = 0; hr0.rocm_ordinal = 5; hr0.arch = GpuArch::Gfx11;
+        hr0.vram_total_mib = 24576; hr0.vram_free_mib = 24000; hr0.bandwidth_gbps = 960.0; hr0.shard_weight = 0.56;
+        RankPlan hr1{};
+        hr1.rank = 1; hr1.rocm_ordinal = 3; hr1.arch = GpuArch::Gfx11;
+        hr1.vram_total_mib = 20480; hr1.vram_free_mib = 20000; hr1.bandwidth_gbps = 800.0; hr1.shard_weight = 0.44;
+        het_plan.ranks = {hr0, hr1};
+
+        std::vector<GpuDeviceInfo> probed = {pg_xt, pg_xtx};
+        auto mapped = build_world_config_from_plan_and_hip_devices(het_plan, probed, all_hip);
+        REQUIRE(mapped.ok());
+        REQUIRE(mapped.value().ranks.size() == 2u);
+        CHECK(mapped.value().ranks[0].device_id == 2); // XTX!
+        CHECK(mapped.value().ranks[0].shard_weight == doctest::Approx(0.56));
+        CHECK(mapped.value().ranks[1].device_id == 1); // XT!
+        CHECK(mapped.value().ranks[1].shard_weight == doctest::Approx(0.44));
+
+        // 3. Direct rocm_ordinal fallback when PCI BDF is empty
+        AutopilotPlan ord_plan = het_plan;
+        ord_plan.ranks[0].rocm_ordinal = 2;
+        ord_plan.ranks[1].rocm_ordinal = 1;
+        auto mapped_ord = build_world_config_from_plan_and_hip_devices(ord_plan, {}, all_hip);
+        REQUIRE(mapped_ord.ok());
+        CHECK(mapped_ord.value().ranks[0].device_id == 2);
+        CHECK(mapped_ord.value().ranks[1].device_id == 1);
+
+        // 4. Unified Strix Halo APU selected cleanly when no discrete GPU exists
+        HipDeviceInfo strix{};
+        strix.device_id          = 0;
+        strix.gfx_target_version = 110501;
+        strix.arch               = GpuArch::Gfx11;
+        strix.vram_total_bytes   = 98304ULL * 1024 * 1024;
+        strix.is_integrated      = true;
+        strix.is_unified         = true;
+        strix.wave32_valid       = true;
+        auto strix_only = filter_tp_hip_devices(std::span<const HipDeviceInfo>(&strix, 1u), false);
+        REQUIRE(strix_only.size() == 1u);
+        CHECK(strix_only[0].is_unified);
+
+        // 5. Error paths: empty candidates & unmappable rank
+        CHECK(build_world_config_from_plan_and_hip_devices(bad_plan, {}, all_hip).error_code() == ErrorCode::InvalidArgument);
+        CHECK(build_world_config_from_plan_and_hip_devices(het_plan, {}, {}).error_code() == ErrorCode::UnsupportedHardware);
+        CHECK(build_world_config_from_plan_and_hip_devices(het_plan, {}, std::span<const HipDeviceInfo>(&xt, 1u)).error_code() == ErrorCode::NotFound);
+
+        // 6. Tiebreakers in filter_tp_hip_devices (VRAM, bandwidth, gfx_target_version, negative device_id)
+        //    + Priority-3 VRAM fallback, tiny <1 GiB exclusion, unified APU plan, and different-length BDF
+        HipDeviceInfo neg_dev = xt;
+        neg_dev.device_id     = -1;
+
+        HipDeviceInfo tiny_dev   = xt;
+        tiny_dev.device_id       = 9;
+        tiny_dev.vram_total_bytes = 512ULL * 1024 * 1024; // < 1 GiB
+        tiny_dev.pci_bus_id       = "00:09.0";            // shorter than "0000:0a:00.0"
+
+        HipDeviceInfo r9070{};
+        r9070.device_id          = 4;
+        r9070.gfx_target_version = 120001;
+        r9070.arch               = GpuArch::Gfx12;
+        r9070.vram_total_bytes   = 16384ULL * 1024 * 1024;
+        r9070.vram_free_bytes    = 15800ULL * 1024 * 1024;
+        r9070.pci_bus_id         = "0000:0c:00.0";
+        r9070.wave32_valid       = true;
+
+        HipDeviceInfo r7800{};
+        r7800.device_id          = 5;
+        r7800.gfx_target_version = 110001;
+        r7800.arch               = GpuArch::Gfx11;
+        r7800.vram_total_bytes   = 16384ULL * 1024 * 1024;
+        r7800.vram_free_bytes    = 15800ULL * 1024 * 1024;
+        r7800.pci_bus_id         = "0000:0d:00.0";
+        r7800.wave32_valid       = true;
+
+        HipDeviceInfo r7800_old  = r7800;
+        r7800_old.device_id      = 6;
+        r7800_old.gfx_target_version = 110000;
+        r7800_old.pci_bus_id     = "0000:0e:00.0";
+
+        HipDeviceInfo r7800_bigger_total  = r7800;
+        r7800_bigger_total.device_id      = 7;
+        r7800_bigger_total.vram_total_bytes = 18432ULL * 1024 * 1024; // same free_bytes (15800), bigger total than 16G!
+        r7800_bigger_total.pci_bus_id     = "0000:0f:00.0";
+
+        HipDeviceInfo bad_wave   = r7800;
+        bad_wave.device_id       = 8;
+        bad_wave.wave32_valid    = false;
+
+        std::vector<HipDeviceInfo> tie_devs = {
+            neg_dev, bad_wave, tiny_dev, r7800_old, r7800, r7800_bigger_total, r9070, xt
+        };
+        auto tie_sorted = filter_tp_hip_devices(tie_devs, /*preserve_order=*/false);
+        REQUIRE(tie_sorted.size() == 6u); // excludes neg_dev and bad_wave
+        CHECK(tie_sorted[0].device_id == 1); // xt (20 GiB free) first
+
+        // Priority-3 closest-VRAM fallback when rocm_ordinal & BDF don't match, plus tiny_dev exclusion
+        AutopilotPlan p3_plan{};
+        p3_plan.world_size = 2;
+        RankPlan p3_r0{};
+        p3_r0.rank = 0; p3_r0.rocm_ordinal = 77; p3_r0.arch = GpuArch::Gfx11;
+        p3_r0.vram_total_mib = 20480; p3_r0.vram_free_mib = 20000; p3_r0.shard_weight = 0.56;
+        RankPlan p3_r1{};
+        p3_r1.rank = 1; p3_r1.rocm_ordinal = 88; p3_r1.arch = GpuArch::Gfx12;
+        p3_r1.vram_total_mib = 16384; p3_r1.vram_free_mib = 15800; p3_r1.shard_weight = 0.44;
+        p3_plan.ranks = {p3_r0, p3_r1};
+
+        GpuDeviceInfo pg_mismatch{};
+        pg_mismatch.rocm_ordinal = 77;
+        pg_mismatch.pci_bus_id   = "short-bdf";
+        auto p3_mapped = build_world_config_from_plan_and_hip_devices(
+            p3_plan, std::span<const GpuDeviceInfo>(&pg_mismatch, 1u), tie_devs);
+        REQUIRE(p3_mapped.ok());
+        CHECK(p3_mapped.value().ranks[0].device_id == 1); // matched 20 GiB XT
+        CHECK(p3_mapped.value().ranks[1].device_id == 4); // matched 16 GiB Gfx12
+
+        // Unified APU plan selects Strix Halo cleanly
+        AutopilotPlan apu_plan{};
+        apu_plan.world_size     = 1;
+        apu_plan.is_unified_apu = true;
+        RankPlan apu_r0{};
+        apu_r0.rank = 0; apu_r0.rocm_ordinal = 0; apu_r0.arch = GpuArch::Gfx11;
+        apu_r0.vram_total_mib = 98304; apu_r0.vram_free_mib = 90000; apu_r0.shard_weight = 1.0;
+        apu_plan.ranks = {apu_r0};
+        auto apu_mapped = build_world_config_from_plan_and_hip_devices(
+            apu_plan, {}, std::span<const HipDeviceInfo>(&strix, 1u));
+        REQUIRE(apu_mapped.ok());
+        CHECK(apu_mapped.value().ranks[0].device_id == 0);
+    }
 }
 
 TEST_CASE("compute_calibrated_shards exhaustive matrix across N=1..8, asymmetric weights, and adversarial dims") {

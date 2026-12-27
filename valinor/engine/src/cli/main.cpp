@@ -732,15 +732,13 @@ int main(int argc, char** argv) {
             }
         }
         if (req_tp >= 2u) {
-            std::vector<engine::runtime::HipDeviceInfo> wave32_devs;
-            for (const auto& d : devs.value()) {
-                if (d.wave32_valid) {
-                    wave32_devs.push_back(d);
-                }
-            }
-            if (wave32_devs.size() < req_tp) {
+            core::RealEnvProvider env;
+            const bool preserve_order =
+                env.is_set("HIP_VISIBLE_DEVICES") || env.is_set("ROCR_VISIBLE_DEVICES");
+            const auto tp_devs = engine::runtime::filter_tp_hip_devices(devs.value(), preserve_order);
+            if (tp_devs.size() < req_tp) {
                 std::cerr << "[valinor-engine] requested --tp " << req_tp
-                          << " but only " << wave32_devs.size() << " supported Wave32 GPU(s) visible\n";
+                          << " but only " << tp_devs.size() << " supported discrete Wave32 GPU(s) visible\n";
                 return 1;
             }
             engine::runtime::WorldConfig wcfg{};
@@ -750,7 +748,7 @@ int main(int argc, char** argv) {
             wcfg.ranks.reserve(req_tp);
             const bool use_custom_w = (opts.shard_weights.size() == req_tp);
             for (uint32_t r = 0u; r < req_tp; ++r) {
-                const auto& d = wave32_devs[r];
+                const auto& d = tp_devs[r];
                 engine::runtime::RankDeviceInfo rinfo{};
                 rinfo.rank               = r;
                 rinfo.device_id          = d.device_id;

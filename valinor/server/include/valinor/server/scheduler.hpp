@@ -48,6 +48,7 @@ struct StreamEvent {
 class JobHandle {
 public:
     struct Channel {
+        std::string             request_id;
         std::mutex              mu;
         std::condition_variable cv;
         std::deque<StreamEvent> events;
@@ -56,6 +57,11 @@ public:
     };
 
     explicit JobHandle(std::shared_ptr<Channel> ch) noexcept : ch_(std::move(ch)) {}
+
+    [[nodiscard]] const std::string& request_id() const noexcept {
+        static const std::string kEmpty;
+        return ch_ ? ch_->request_id : kEmpty;
+    }
 
     // Pops next StreamEvent, blocking until available. Returns false once channel closes empty.
     [[nodiscard]] bool pop_event(StreamEvent& out);
@@ -105,6 +111,8 @@ public:
 
     // Synchronously applies /dev/reconfigure runner mutations on the worker thread (TSan-clean).
     [[nodiscard]] core::Status apply_reconfigure(const ReconfigureActions& actions);
+
+    [[nodiscard]] bool is_busy() const noexcept;
 
     [[nodiscard]] ServerMetricsSnapshot metrics_snapshot() const;
 
@@ -166,6 +174,7 @@ private:
     std::deque<std::shared_ptr<ControlOp>>    control_queue_;
     bool                                      running_        = false;
     bool                                      stop_requested_ = false;
+    std::atomic<bool>                         active_job_{false};
     std::thread                               worker_;
 
     // Metrics & live slot snapshot (protected by state_mu_)

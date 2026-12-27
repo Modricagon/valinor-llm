@@ -1,7 +1,6 @@
 #include "valinor/server/scheduler.hpp"
 
 #include "valinor/engine/models/muse_glimmer.hpp"
-#include "valinor/engine/spec/dflash2_drafter.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -115,19 +114,23 @@ ServerScheduler::ServerScheduler(
         slot_snapshots_[i].slot_id = i;
     }
 
-    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
+    if (runner_) {
         if (drafter_) {
-            muse->set_drafter(drafter_.get());
+            runner_->set_drafter(drafter_.get());
         }
         if (runtime_config_ != nullptr) {
             const auto rc = runtime_config_->snapshot();
-            muse->set_graphs_enabled(!rc.no_graphs);
+            runner_->set_graphs_enabled(!rc.no_graphs);
+            if (drafter_) {
+                drafter_->set_graphs_enabled(!rc.no_graphs);
+            }
             engine::TreeConfig tcfg{};
             tcfg.alpha     = rc.tree_alpha;
             tcfg.min_p     = rc.tree_min_p;
             tcfg.max_nodes = std::clamp<uint32_t>(rc.draft_n_max, 1u, engine::DraftTree::kMaxNodes);
             tcfg.pad_to    = engine::DraftTree::kMaxNodes;
-            muse->set_tree_config(tcfg);
+            runner_->set_tree_config(tcfg);
+            runner_->set_profile_roofline(rc.profile_roofline);
         }
     }
 
@@ -192,6 +195,7 @@ JobHandle ServerScheduler::submit(InferenceRequest req) {
         req.request_id = make_request_id(req.protocol, seq);
     }
     auto ch = std::make_shared<JobHandle::Channel>();
+    ch->request_id = req.request_id;
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
         if (!running_ || stop_requested_) {
@@ -230,6 +234,14 @@ core::Status ServerScheduler::apply_reconfigure(const ReconfigureActions& action
     std::unique_lock<std::mutex> dlk(op->done_mu);
     op->done_cv.wait(dlk, [&]() { return op->done; });
     return op->status;
+}
+
+bool ServerScheduler::is_busy() const noexcept {
+    if (active_job_.load(std::memory_order_acquire)) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lk(queue_mu_);
+    return !job_queue_.empty();
 }
 
 void ServerScheduler::push_event(
@@ -278,14 +290,14 @@ void ServerScheduler::execute_control(ControlOp& op) {
     if (runner_) {
         if (op.actions.graphs_toggled) {
             runner_->set_graphs_enabled(!rc.no_graphs);
-            if (auto* df = dynamic_cast<engine::spec::DFlash2Drafter*>(drafter_.get())) {
-                df->set_graphs_enabled(!rc.no_graphs);
+            if (drafter_) {
+                drafter_->set_graphs_enabled(!rc.no_graphs);
             }
         }
         if (op.actions.reset_graphs) {
             runner_->reset_graphs();
-            if (auto* df = dynamic_cast<engine::spec::DFlash2Drafter*>(drafter_.get())) {
-                df->reset_graphs();
+            if (drafter_) {
+                drafter_->reset_graphs();
             }
         }
         if (op.actions.clear_kv) {
@@ -297,28 +309,24 @@ void ServerScheduler::execute_control(ControlOp& op) {
             runner_->clear_prefix_cache();
         }
         if (op.actions.tree_config_changed) {
-            if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
-                engine::TreeConfig tcfg{};
-                tcfg.alpha     = rc.tree_alpha;
-                tcfg.min_p     = rc.tree_min_p;
-                tcfg.max_nodes = std::clamp<uint32_t>(rc.draft_n_max, 1u, engine::DraftTree::kMaxNodes);
-                tcfg.pad_to    = engine::DraftTree::kMaxNodes;
-                muse->set_tree_config(tcfg);
-            }
+            engine::TreeConfig tcfg{};
+            tcfg.alpha     = rc.tree_alpha;
+            tcfg.min_p     = rc.tree_min_p;
+            tcfg.max_nodes = std::clamp<uint32_t>(rc.draft_n_max, 1u, engine::DraftTree::kMaxNodes);
+            tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+            runner_->set_tree_config(tcfg);
         }
         if (op.actions.loop_count_changed) {
             st = runner_->set_loop_count(rc.loop_count);
         }
         if (op.actions.profile_roofline_changed) {
-            if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
-                muse->set_profile_roofline(rc.profile_roofline);
-            }
+            runner_->set_profile_roofline(rc.profile_roofline);
         }
     }
 
     if (op.actions.reset_metrics) {
-        if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
-            muse->reset_roofline_profile();
+        if (runner_) {
+            runner_->reset_roofline_profile();
         }
         const auto tel = runner_ ? runner_->telemetry() : engine::RunnerTelemetry{};
         std::lock_guard<std::mutex> lk(state_mu_);
@@ -369,7 +377,9 @@ void ServerScheduler::worker_loop() {
             continue;
         }
         if (has_job) {
+            active_job_.store(true, std::memory_order_release);
             execute_job(slots_[0], job);
+            active_job_.store(false, std::memory_order_release);
         }
     }
 }
@@ -547,7 +557,15 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
     int64_t       t_first_ns   = 0;
     bool          hit_stop_seq = false;
     bool          hit_eog      = false;
-    std::string   raw_accum;
+    std::string   stop_pending;
+
+    bool has_non_empty_stop = false;
+    for (const auto& s : req.stop_sequences) {
+        if (!s.empty()) {
+            has_non_empty_stop = true;
+            break;
+        }
+    }
 
     auto dispatch_deltas = [&](std::vector<OutputDelta>&& deltas) {
         for (auto& d : deltas) {
@@ -561,6 +579,68 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
             if (req.stream && !job.ch->cancelled.load(std::memory_order_acquire)) {
                 push_event(job.ch, StreamEvent{StreamEvent::Kind::Delta, std::move(d), {}, core::Status::Ok()}, false);
             }
+        }
+    };
+
+    // M5: Exact multi-token stop_sequences holdback buffer.
+    // Holds back any trailing suffix of `stop_pending` that matches a proper prefix of
+    // any configured stop sequence so partial stop tokens are NEVER leaked to SSE clients.
+    auto feed_with_stop_holdback = [&](std::string_view piece, bool is_final_flush) {
+        if (!has_non_empty_stop) {
+            if (!piece.empty()) {
+                dispatch_deltas(parser.feed(piece));
+            }
+            return;
+        }
+        if (!piece.empty()) {
+            stop_pending.append(piece.data(), piece.size());
+        }
+        if (stop_pending.empty()) {
+            return;
+        }
+
+        size_t earliest_match = std::string::npos;
+        for (const auto& stop : req.stop_sequences) {
+            if (stop.empty()) {
+                continue;
+            }
+            const size_t pos = stop_pending.find(stop);
+            if (pos != std::string::npos && (earliest_match == std::string::npos || pos < earliest_match)) {
+                earliest_match = pos;
+            }
+        }
+        if (earliest_match != std::string::npos) {
+            hit_stop_seq = true;
+            if (earliest_match > 0u) {
+                dispatch_deltas(parser.feed(std::string_view(stop_pending.data(), earliest_match)));
+            }
+            stop_pending.clear();
+            return;
+        }
+
+        if (is_final_flush) {
+            dispatch_deltas(parser.feed(stop_pending));
+            stop_pending.clear();
+            return;
+        }
+
+        size_t holdback = 0u;
+        for (const auto& stop : req.stop_sequences) {
+            if (stop.size() <= 1u) {
+                continue;
+            }
+            const size_t max_k = std::min(stop_pending.size(), stop.size() - 1u);
+            for (size_t k = max_k; k > holdback; --k) {
+                if (stop_pending.compare(stop_pending.size() - k, k, stop, 0u, k) == 0) {
+                    holdback = k;
+                    break;
+                }
+            }
+        }
+        const size_t safe_len = stop_pending.size() - holdback;
+        if (safe_len > 0u) {
+            dispatch_deltas(parser.feed(std::string_view(stop_pending.data(), safe_len)));
+            stop_pending.erase(0u, safe_len);
         }
     };
 
@@ -603,19 +683,7 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
         (void)parser.note_token_generated();
 
         if (!piece.empty()) {
-            raw_accum.append(piece);
-            if (!req.stop_sequences.empty()) {
-                for (const auto& stop : req.stop_sequences) {
-                    if (raw_accum.size() >= stop.size() &&
-                        raw_accum.find(stop) != std::string::npos) {
-                        hit_stop_seq = true;
-                        break;
-                    }
-                }
-            }
-            if (!hit_stop_seq) {
-                dispatch_deltas(parser.feed(piece));
-            }
+            feed_with_stop_holdback(piece, false);
         }
 
         const double dec_ms = static_cast<double>(now_ns - t_first_ns) / 1e6;
@@ -656,12 +724,37 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
         stopped_on_grammar             = gr.value().stopped_on_grammar;
         stopped_on_eos                 = gr.value().stopped_on_eos || hit_eog;
     } else {
-        // Generic IModelRunner path (also used by Zone 1 unit tests with fake CPU runners)
+        // Generic IModelRunner path (used by CPU mock runners & Zone 1/4 CPU server tests)
+        const bool has_grammar      = (matcher != nullptr && matcher->valid());
+        const bool use_cpu_fallback = req.sampling.requires_cpu_fallback();
+        std::vector<uint32_t> mask_buf;
+        std::span<const uint32_t> pre_mask;
+
+        if (has_grammar && !matcher->is_terminated()) {
+            mask_buf.assign(matcher->bitmask_words(), 0xFFFFFFFFu);
+            auto fm = matcher->fill_next_token_bitmask(mask_buf);
+            if (!fm.ok()) {
+                slot_cleanup.run_now();
+                grammar_guard.run_now();
+                loop_guard.run_now();
+                push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, fm.status()}, true);
+                return;
+            }
+            pre_mask = mask_buf;
+        }
+
+        if (drafter_) {
+            drafter_->reset_state();
+            (void)drafter_->observe_prompt(prompt_tokens);
+        }
+
         engine::ForwardRequest pre{};
         pre.seq_id           = slot.seq_id;
         pre.tokens           = prompt_tokens;
         pre.sampling         = req.sampling.base;
         pre.use_prefix_cache = true;
+        pre.grammar_bitmask  = pre_mask;
+        pre.history_tokens   = prompt_tokens;
         auto pre_res         = runner_->prefill(pre);
         if (!pre_res.ok()) {
             slot_cleanup.run_now();
@@ -672,37 +765,186 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
         }
         final_res.prefix_cached_tokens = pre_res.value().prefix_matched_tokens;
 
+        std::vector<int32_t> full_history(prompt_tokens.begin(), prompt_tokens.end());
+
+        auto sample_cpu_if_requested = [&](int32_t runner_tok, uint64_t rng_ctr, std::span<const uint32_t> gmask,
+                                           std::optional<engine::spec::CpuSampleResult>& out_detail) -> int32_t {
+            out_detail.reset();
+            if (!use_cpu_fallback) {
+                return runner_tok;
+            }
+            auto lg = runner_->get_last_logits_f32();
+            if (!lg.ok() || lg.value().empty()) {
+                return runner_tok;
+            }
+            auto ext             = req.sampling;
+            ext.base.rng_counter = rng_ctr;
+            auto sr              = engine::spec::CpuFallbackSampler::sample(lg.value(), ext, full_history, gmask);
+            if (!sr.ok()) {
+                return runner_tok;
+            }
+            out_detail = std::move(sr.value());
+            return out_detail->token_id;
+        };
+
         if (effective_max_tokens > 0u) {
-            int32_t cur_tok = pre_res.value().next_token;
-            bool keep_going = handle_token(cur_tok, nullptr);
-            uint64_t step   = 1u;
-            while (keep_going && final_res.completion_tokens < effective_max_tokens) {
-                engine::ForwardRequest dec{};
-                dec.seq_id               = slot.seq_id;
-                dec.tokens               = std::span<const int32_t>(&cur_tok, 1u);
-                dec.sampling             = req.sampling.base;
-                dec.sampling.rng_counter = req.sampling.base.rng_counter + step++;
-                dec.use_prefix_cache     = true;
-                auto dr                  = runner_->decode_step(dec);
-                if (!dr.ok()) {
+            std::optional<engine::spec::CpuSampleResult> detail;
+            int32_t cur_tok = sample_cpu_if_requested(
+                pre_res.value().next_token, req.sampling.base.rng_counter, pre_mask, detail);
+            full_history.push_back(cur_tok);
+            bool keep_going = handle_token(cur_tok, detail ? &(*detail) : nullptr);
+
+            if (keep_going && has_grammar && !matcher->is_terminated()) {
+                auto acc = matcher->accept_token(cur_tok);
+                if (!acc.ok()) {
                     slot_cleanup.run_now();
                     grammar_guard.run_now();
                     loop_guard.run_now();
-                    push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, dr.status()}, true);
+                    push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, acc.status()}, true);
                     return;
                 }
-                cur_tok    = dr.value().next_token;
-                keep_going = handle_token(cur_tok, nullptr);
+                if (matcher->is_terminated()) {
+                    stopped_on_grammar = true;
+                    keep_going         = false;
+                }
+            }
+            if (keep_going && drafter_ && !use_cpu_fallback) {
+                const int32_t s0 = 0;
+                (void)drafter_->commit_accepted(
+                    std::span<const int32_t>(&cur_tok, 1u),
+                    std::span<const int32_t>(&s0, 1u));
+            }
+
+            engine::TreeConfig tcfg{};
+            tcfg.alpha     = rc_snap.tree_alpha;
+            tcfg.min_p     = rc_snap.tree_min_p;
+            tcfg.max_nodes = std::clamp<uint32_t>(rc_snap.draft_n_max, 1u, engine::DraftTree::kMaxNodes);
+            tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+            const engine::runtime::HipStream dummy_stream{};
+
+            uint64_t step = 1u;
+            while (keep_going && final_res.completion_tokens < effective_max_tokens) {
+                engine::SamplingConfig step_samp = req.sampling.base;
+                step_samp.rng_counter            = req.sampling.base.rng_counter + step++;
+
+                bool used_spec = false;
+                if (drafter_ && !use_cpu_fallback) {
+                    engine::DraftTree tree{};
+                    if (drafter_->propose_tree(dummy_stream, cur_tok, nullptr, tcfg, tree).ok() &&
+                        tree.n_nodes > 1u) {
+                        used_spec = true;
+                        std::span<const uint32_t> tree_mask;
+                        if (has_grammar && !matcher->is_terminated()) {
+                            mask_buf.assign(static_cast<size_t>(tree.pad_to) * matcher->bitmask_words(), 0xFFFFFFFFu);
+                            if (matcher->fill_draft_tree_bitmasks(tree, mask_buf).ok()) {
+                                tree_mask = mask_buf;
+                            }
+                        }
+                        auto vr = runner_->verify_tree_with_constraints(
+                            slot.seq_id, tree, step_samp, false, tree_mask, full_history);
+                        if (!vr.ok()) {
+                            slot_cleanup.run_now();
+                            grammar_guard.run_now();
+                            loop_guard.run_now();
+                            push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, vr.status()}, true);
+                            return;
+                        }
+                        const auto& vout = vr.value();
+                        uint32_t committed = 0u;
+                        for (uint32_t ai = 0u; ai < vout.accepted_count && final_res.completion_tokens < effective_max_tokens; ++ai) {
+                            cur_tok = vout.accepted_tokens[ai];
+                            full_history.push_back(cur_tok);
+                            ++committed;
+                            keep_going = handle_token(cur_tok, nullptr);
+                            if (has_grammar && !matcher->is_terminated()) {
+                                auto acc = matcher->accept_token(cur_tok);
+                                if (!acc.ok()) {
+                                    slot_cleanup.run_now();
+                                    grammar_guard.run_now();
+                                    loop_guard.run_now();
+                                    push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, acc.status()}, true);
+                                    return;
+                                }
+                                if (matcher->is_terminated()) {
+                                    stopped_on_grammar = true;
+                                    keep_going         = false;
+                                }
+                            }
+                            if (!keep_going) {
+                                break;
+                            }
+                        }
+                        if (committed > 0u) {
+                            (void)drafter_->commit_accepted(
+                                std::span<const int32_t>(vout.accepted_tokens.data(), committed),
+                                std::span<const int32_t>(vout.accepted_slots.data(), committed));
+                        }
+                    }
+                }
+
+                if (!used_spec) {
+                    std::span<const uint32_t> step_mask;
+                    if (has_grammar && !matcher->is_terminated()) {
+                        mask_buf.assign(matcher->bitmask_words(), 0xFFFFFFFFu);
+                        auto fm = matcher->fill_next_token_bitmask(mask_buf);
+                        if (!fm.ok()) {
+                            slot_cleanup.run_now();
+                            grammar_guard.run_now();
+                            loop_guard.run_now();
+                            push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, fm.status()}, true);
+                            return;
+                        }
+                        step_mask = mask_buf;
+                    }
+                    engine::ForwardRequest dec{};
+                    dec.seq_id           = slot.seq_id;
+                    dec.tokens           = std::span<const int32_t>(&cur_tok, 1u);
+                    dec.sampling         = step_samp;
+                    dec.use_prefix_cache = true;
+                    dec.grammar_bitmask  = step_mask;
+                    dec.history_tokens   = full_history;
+                    auto dr              = runner_->decode_step(dec);
+                    if (!dr.ok()) {
+                        slot_cleanup.run_now();
+                        grammar_guard.run_now();
+                        loop_guard.run_now();
+                        push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, dr.status()}, true);
+                        return;
+                    }
+                    cur_tok = sample_cpu_if_requested(dr.value().next_token, step_samp.rng_counter, step_mask, detail);
+                    full_history.push_back(cur_tok);
+                    keep_going = handle_token(cur_tok, detail ? &(*detail) : nullptr);
+                    if (keep_going && has_grammar && !matcher->is_terminated()) {
+                        auto acc = matcher->accept_token(cur_tok);
+                        if (!acc.ok()) {
+                            slot_cleanup.run_now();
+                            grammar_guard.run_now();
+                            loop_guard.run_now();
+                            push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, acc.status()}, true);
+                            return;
+                        }
+                        if (matcher->is_terminated()) {
+                            stopped_on_grammar = true;
+                            keep_going         = false;
+                        }
+                    }
+                    if (keep_going && drafter_ && !use_cpu_fallback) {
+                        const int32_t s0 = 0;
+                        (void)drafter_->commit_accepted(
+                            std::span<const int32_t>(&cur_tok, 1u),
+                            std::span<const int32_t>(&s0, 1u));
+                    }
+                }
             }
             stopped_on_eos = hit_eog;
         }
     }
 
-    // Flush trailing UTF-8 / parser buffers
+    // Flush trailing UTF-8, stop-sequence holdback, & parser buffers
     if (!job.ch->cancelled.load(std::memory_order_acquire)) {
         const std::string tail = detok.flush();
-        if (!tail.empty() && !hit_stop_seq) {
-            dispatch_deltas(parser.feed(tail));
+        if (!hit_stop_seq) {
+            feed_with_stop_holdback(tail, true);
         }
         dispatch_deltas(parser.finish());
     }
@@ -784,11 +1026,8 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
             m.vram_total_bytes += rv.total_vram_capacity_bytes;
         }
     }
-    if (const auto* muse = dynamic_cast<const engine::models::MuseGlimmerRunner*>(runner_.get())) {
-        const auto rsnap = muse->roofline_profiler().snapshot();
-        if (rsnap.enabled || rsnap.total_ms > 0.0) {
-            m.roofline_profile = rsnap;
-        }
+    if (runner_) {
+        m.roofline_profile = runner_->roofline_snapshot();
     }
     return m;
 }

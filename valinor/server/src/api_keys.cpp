@@ -48,6 +48,7 @@ std::string_view extract_bearer_token(std::string_view auth_header) noexcept {
 std::vector<ApiKeyEntry> parse_api_key_file_text(std::string_view content) {
     std::vector<ApiKeyEntry> entries;
     uint32_t auto_idx = 1u;
+    std::string pending_comment_name;
 
     size_t pos = 0u;
     while (pos < content.size()) {
@@ -62,7 +63,19 @@ std::vector<ApiKeyEntry> parse_api_key_file_text(std::string_view content) {
         pos = (nl < content.size()) ? (nl + 1u) : content.size();
 
         line = trim_ws(line);
-        if (line.empty() || line.front() == '#') {
+        if (line.empty()) {
+            pending_comment_name.clear();
+            continue;
+        }
+        if (line.front() == '#') {
+            // L3: Preserve `# <name>` comment immediately preceding a bare `<key>` line
+            // (as emitted by valinor-launcher), ignoring generic banner comments.
+            const std::string_view cname = trim_ws(line.substr(1u));
+            if (cname.empty() || cname.starts_with("Valinor Managed API Keys")) {
+                pending_comment_name.clear();
+            } else {
+                pending_comment_name = std::string(cname);
+            }
             continue;
         }
 
@@ -73,6 +86,7 @@ std::vector<ApiKeyEntry> parse_api_key_file_text(std::string_view content) {
             line         = trim_ws(line.substr(0u, hash));
         }
         if (line.empty()) {
+            pending_comment_name.clear();
             continue;
         }
 
@@ -90,10 +104,13 @@ std::vector<ApiKeyEntry> parse_api_key_file_text(std::string_view content) {
             key = std::string(line);
             if (!comment_name.empty()) {
                 name = std::string(comment_name);
+            } else if (!pending_comment_name.empty()) {
+                name = std::move(pending_comment_name);
             } else {
                 name = "key_" + std::to_string(auto_idx++);
             }
         }
+        pending_comment_name.clear();
 
         entries.push_back(ApiKeyEntry{std::move(name), std::move(key)});
     }
@@ -107,7 +124,7 @@ void ApiKeyStore::set_inline_key(std::string key, std::string name) {
     std::unique_lock<std::shared_mutex> lk(mu_);
     inline_key_   = std::move(key);
     inline_name_  = name.empty() ? std::string("default") : std::move(name);
-    auth_enabled_ = !inline_key_.empty() || !key_file_path_.empty();
+    auth_enabled_ = !inline_key_.empty() || !file_keys_.empty();
 }
 
 core::Status ApiKeyStore::configure_key_file(
@@ -117,8 +134,12 @@ core::Status ApiKeyStore::configure_key_file(
         std::unique_lock<std::shared_mutex> lk(mu_);
         key_file_path_        = std::move(path);
         min_poll_interval_ns_ = std::max<int64_t>(0, min_poll_interval_ns);
-        auth_enabled_         = !inline_key_.empty() || !key_file_path_.empty();
+        file_keys_.clear();
+        auth_enabled_         = !inline_key_.empty();
         loaded_once_          = false;
+    }
+    if (key_file_path_.empty()) {
+        return core::Status::Ok();
     }
     auto res = reload_if_changed(true);
     return res.ok() ? core::Status::Ok() : res.status();
@@ -185,6 +206,7 @@ core::Result<bool> ApiKeyStore::reload_if_changed(bool force) {
     {
         std::unique_lock<std::shared_mutex> lk(mu_);
         file_keys_           = std::move(parsed);
+        auth_enabled_        = !inline_key_.empty() || !file_keys_.empty();
         last_mtime_ns_       = cur_mtime;
         last_file_size_      = cur_size;
         last_poll_steady_ns_ = now_ns;
@@ -197,12 +219,15 @@ core::Result<bool> ApiKeyStore::reload_if_changed(bool force) {
 AuthResult ApiKeyStore::authorize(
     std::string_view authorization_header,
     std::string_view x_api_key_header) {
-    if (!auth_enabled()) {
+    // B4: Always check file hot-reload BEFORE checking auth_enabled() so a comment-only
+    // open-access --api-key-file immediately enables auth when a key is added and
+    // cleanly reverts to open access when all keys are removed!
+    (void)reload_if_changed(false);
+
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    if (!auth_enabled_) {
         return AuthResult{true, "anonymous", {}};
     }
-
-    // Best-effort live hot-reload check on file-backed key stores
-    (void)reload_if_changed(false);
 
     std::string_view token = extract_bearer_token(authorization_header);
     if (token.empty()) {
@@ -212,7 +237,6 @@ AuthResult ApiKeyStore::authorize(
         return AuthResult{false, {}, "Missing API key (provide Authorization: Bearer <key> or x-api-key header)"};
     }
 
-    std::shared_lock<std::shared_mutex> lk(mu_);
     if (!inline_key_.empty() && constant_time_equals(token, inline_key_)) {
         return AuthResult{true, inline_name_, {}};
     }

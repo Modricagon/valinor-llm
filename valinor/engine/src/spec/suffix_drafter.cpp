@@ -398,4 +398,16 @@ uint64_t CompositeDrafter::resident_vram_bytes() const noexcept {
     return (neural_ != nullptr) ? neural_->resident_vram_bytes() : 0u;
 }
 
+void CompositeDrafter::set_graphs_enabled(bool enabled) noexcept {
+    if (neural_ != nullptr) {
+        neural_->set_graphs_enabled(enabled);
+    }
+}
+
+void CompositeDrafter::reset_graphs() noexcept {
+    if (neural_ != nullptr) {
+        neural_->reset_graphs();
+    }
+}
+
 } // namespace valinor::engine::spec

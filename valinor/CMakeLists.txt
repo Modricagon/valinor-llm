@@ -46,6 +46,7 @@ endif()
 # Build Options
 # ---------------------------------------------------------------------------
 option(VALINOR_ENABLE_HIP "Enable AMD ROCm/HIP GPU runtime (links amdhip64 only)" ${_valinor_hip_default})
+option(VALINOR_OFFLOAD_COMPRESS "Compress HIP offload code-object bundles (--offload-compress)" OFF)
 
 if(WIN32)
     set(_valinor_default_gpu_targets "gfx1201")
@@ -102,6 +103,9 @@ if(VALINOR_ENABLE_HIP)
         )
         if(VALINOR_ROCM_DEVICE_LIB_PATH)
             list(APPEND _hip_flags "--rocm-device-lib-path=${VALINOR_ROCM_DEVICE_LIB_PATH}")
+        endif()
+        if(VALINOR_OFFLOAD_COMPRESS)
+            list(APPEND _hip_flags "--offload-compress")
         endif()
         foreach(_arch IN LISTS VALINOR_GPU_TARGETS)
             list(APPEND _hip_flags "--offload-arch=${_arch}")

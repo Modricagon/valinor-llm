@@ -283,6 +283,8 @@ TEST_CASE("Autopilot matrix: 55+ synthetic hardware profiles across VRAM, RAM, N
     }
     {
         // P6: 16 GiB Windows RX 9070 XT (WDDM budget 15,419 MiB) + Radeon 610M iGPU skip + Muse Q4_K + DFlash2
+        // H1 Honest M1: NEVER falsely claim DENSE_HOST_STREAM enabled in M1 (arrives in M1B);
+        // disable drafter VRAM lease & cap context/KV strictly inside WDDM local budget (0 MiB Shared spill)!
         AutopilotInput in;
         in.hw    = make_hw(true, 64, 56, {
             make_gpu(0, 120001, 16384, 960, 15419),
@@ -294,12 +296,21 @@ TEST_CASE("Autopilot matrix: 55+ synthetic hardware profiles across VRAM, RAM, N
         REQUIRE(p.supported);
         CHECK(p.world_size == 1);
         CHECK(p.ranks[0].arch == GpuArch::Gfx12);
-        CHECK(p.host_arena_mode == HostArenaMode::DenseHostStream);
-        CHECK(p.host_stream_ffn_layers > 0);
-        CHECK(p.host_stream_ffn_layers <= 52);
-        CHECK(p.spec_skip_prefill_taps);
-        CHECK(p.draft_n_max == 15);
-        CHECK(p.n_ctx == 65536);
+        CHECK(p.host_arena_mode == HostArenaMode::AllVram);
+        CHECK(p.host_stream_ffn_layers == 0);
+        CHECK(p.draft_kind == DraftKind::None);
+        CHECK(p.draft_n_max == 0);
+        CHECK(p.kv_k_dtype == KvDtype::Q8);
+        CHECK(p.kv_v_dtype == KvDtype::Q4);
+        CHECK(p.n_ctx <= 32768);
+        CHECK(p.n_ctx >= 4096);
+        CHECK(p.n_batch == 512);
+        REQUIRE(!p.warnings.empty());
+        CHECK(p.warnings[0].find("Milestone 1B") != std::string::npos);
+        // Ensure zero false "Enabled DENSE_HOST_STREAM" notes
+        for (const auto& n : p.notes) {
+            CHECK(n.find("Enabled DENSE_HOST_STREAM") == std::string::npos);
+        }
         ++profile_count;
     }
     {
@@ -1504,6 +1515,36 @@ TEST_CASE("Autopilot exhaustive CLI/Env parser, enum helpers, rescue nudge, draf
                 off_mqa.overrides.tp_world_size = 2;
                 auto p_off_mqa = plan_autopilot(off_mqa);
                 CHECK(p_off_mqa.ranks[0].kv_head_replicated);
+
+                // L2 regression: --ctx, --tp, --kv-k, --kv-v, --no-suffix-draft CLI aliases
+                MockEnv empty_env;
+                const auto l2_ov = parse_user_overrides({
+                    "--ctx", "4096", "--tp", "2", "--kv-k", "f16", "--kv-v", "f16", "--no-suffix-draft",
+                }, empty_env);
+                REQUIRE(l2_ov.n_ctx.has_value());
+                CHECK(*l2_ov.n_ctx == 4096);
+                CHECK(l2_ov.src_ctx == SettingSource::Cli);
+                REQUIRE(l2_ov.tp_world_size.has_value());
+                CHECK(*l2_ov.tp_world_size == 2);
+                REQUIRE(l2_ov.kv_k_dtype.has_value());
+                CHECK(*l2_ov.kv_k_dtype == KvDtype::F16);
+                REQUIRE(l2_ov.kv_v_dtype.has_value());
+                CHECK(*l2_ov.kv_v_dtype == KvDtype::F16);
+                REQUIRE(l2_ov.suffix_lookup_depth.has_value());
+                CHECK(*l2_ov.suffix_lookup_depth == 0);
+
+                // H1 regression: tight Windows WDDM budget where even 4096 KV exceeds DXGI budget
+                // falls back cleanly to dedicated free VRAM with honest warning (0 false DENSE_HOST_STREAM)
+                {
+                    AutopilotInput tight_win;
+                    tight_win.hw    = make_hw(true, 64, 56, {make_gpu(0, 120001, 16384, 200, 14800)});
+                    tight_win.model = make_muse_q4k(); // 14,848 MiB dense (> 14,800 budget, < 16,184 free)
+                    auto pt = plan_autopilot(tight_win);
+                    REQUIRE(pt.supported);
+                    CHECK(pt.host_arena_mode == HostArenaMode::AllVram);
+                    CHECK(pt.n_ctx <= 65536);
+                    CHECK(!pt.warnings.empty());
+                }
 
                 // Invalid CLI/env tokens ignored cleanly
                 MockEnv bad_env;

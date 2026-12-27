@@ -73,6 +73,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         cmake -S "$REPO_ROOT/valinor" -B "$NATIVE_BUILD_DIR" \
             -DCMAKE_BUILD_TYPE=Release \
             -DVALINOR_ENABLE_HIP=ON \
+            -DVALINOR_OFFLOAD_COMPRESS=ON \
             -DVALINOR_BUILD_TESTS=OFF \
             -DVALINOR_GPU_TARGETS="$NATIVE_GPU_TARGETS" \
             -DCMAKE_PREFIX_PATH="$ROCM_PATH" \
@@ -110,6 +111,16 @@ if [ "$SKIP_NATIVE" -eq 0 ] && [ -f "$REPO_ROOT/valinor/CMakeLists.txt" ]; then
     elif [ "$SKIP_BUILD" -eq 0 ]; then
         echo "ERROR: missing built Valinor Native binary $NATIVE_ENG" >&2
         exit 1
+    fi
+
+    echo "==> Running Valinor Native ADR-0002 firewall & ADR-0003 zero-spill release gates..."
+    python3 "$REPO_ROOT/valinor/scripts/check_firewall.py" --root "$REPO_ROOT/valinor"
+    if [ -f "$STAGE_DIR/valinor-server" ] && [ -f "$STAGE_DIR/valinor-engine" ]; then
+        python3 "$REPO_ROOT/valinor/scripts/check_zero_spill.py" \
+            --llvm-bin "$ROCM_PATH/lib/llvm/bin" \
+            --require-non-empty \
+            --input "$STAGE_DIR/valinor-server" \
+            --input "$STAGE_DIR/valinor-engine"
     fi
 fi
 

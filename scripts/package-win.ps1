@@ -145,11 +145,14 @@ set "PATH=$RocmPath\bin;$RocmPath\lib\llvm\bin;$(Split-Path $NinjaExe);%PATH%"
 "$CmakeExe" -S "$NativeSourceDir" -B "$FullNativeBuildDir" -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DVALINOR_ENABLE_HIP=ON ^
+  -DVALINOR_OFFLOAD_COMPRESS=ON ^
   -DVALINOR_BUILD_TESTS=OFF ^
   -DVALINOR_GPU_TARGETS="$NativeGpuTargets" ^
   -DCMAKE_PREFIX_PATH="$RocmCmake" ^
   -DCMAKE_C_COMPILER="$ClangC" ^
-  -DCMAKE_CXX_COMPILER="$ClangCXX"
+  -DCMAKE_CXX_COMPILER="$ClangCXX" ^
+  -DCMAKE_C_FLAGS="-march=x86-64-v3" ^
+  -DCMAKE_CXX_FLAGS="-march=x86-64-v3"
 if errorlevel 1 exit /b 1
 "$CmakeExe" --build "$FullNativeBuildDir" --target valinor-server valinor-engine
 "@
@@ -205,6 +208,28 @@ if (-not $SkipNative -and $HasNativeTree) {
         } elseif (-not $SkipBuild) {
             throw "Missing built Valinor Native artifact: $($pair.Src)"
         }
+    }
+
+    $PythonExe = Find-Tool @('C:\Python314\python.exe', 'C:\Python312\python.exe', 'C:\Python311\python.exe') 'python'
+    if (-not $PythonExe) { throw "Python is required for Valinor Native firewall & zero-spill release gates." }
+    Write-Host "==> Running Valinor Native ADR-0002 firewall & ADR-0003 zero-spill release gates..."
+    & $PythonExe (Join-Path $NativeSourceDir "scripts\check_firewall.py") --root $NativeSourceDir
+    if ($LASTEXITCODE -ne 0) { throw "Valinor Native firewall gate failed (exit $LASTEXITCODE)" }
+    $StagedNativeSrv = Join-Path $StageDir "valinor-server.exe"
+    $StagedNativeEng = Join-Path $StageDir "valinor-engine.exe"
+    if ((Test-Path $StagedNativeSrv) -and (Test-Path $StagedNativeEng)) {
+        $LlvmBinDir = if ($RocmPath) { Join-Path $RocmPath "lib\llvm\bin" } else { "" }
+        $ZeroSpillArgs = @(
+            (Join-Path $NativeSourceDir "scripts\check_zero_spill.py"),
+            "--require-non-empty",
+            "--input", $StagedNativeSrv,
+            "--input", $StagedNativeEng
+        )
+        if ($LlvmBinDir -and (Test-Path $LlvmBinDir)) {
+            $ZeroSpillArgs += @("--llvm-bin", $LlvmBinDir)
+        }
+        & $PythonExe @ZeroSpillArgs
+        if ($LASTEXITCODE -ne 0) { throw "Valinor Native zero-spill gate failed (exit $LASTEXITCODE)" }
     }
 }
 

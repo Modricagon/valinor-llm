@@ -192,6 +192,9 @@ public:
     [[nodiscard]] virtual bool is_evicted() const noexcept = 0;
 
     [[nodiscard]] virtual uint64_t resident_vram_bytes() const noexcept { return 0u; }
+
+    virtual void set_graphs_enabled(bool /*enabled*/) noexcept {}
+    virtual void reset_graphs() noexcept {}
 };
 
 } // namespace valinor::engine
