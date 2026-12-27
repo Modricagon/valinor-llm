@@ -753,18 +753,21 @@ void ValinorLauncherCore::telemetry_loop() {
             push_hist(hist_disk_w_, sample.has_disk ? sample.disk_write_bps / 1e6 : 0.0);
         }
 
-        // Enrich active in-progress requests from llama-server's /api/snapshot when busy
-        // (gives immediate prompt/decode token counts & tok/s before 3s/100-tok log heartbeats).
+        // Poll /health & /api/snapshot while running to confirm active engine
+        // ("valinor-native" vs "classic") and enrich active in-progress slot telemetry.
         std::string snap_host;
         int         snap_port = 0;
         std::string snap_key;
+        bool        want_health_probe = false;
+        bool        want_snap_poll    = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (server_running_.load() && has_launched_cfg_ &&
-                !log_state_.listening_url.empty() && !log_state_.active_requests.empty()) {
-                snap_host = launched_cfg_.host;
-                snap_port = launched_cfg_.port;
-                snap_key  = launched_internal_api_key_;
+            if (server_running_.load() && has_launched_cfg_ && !log_state_.listening_url.empty()) {
+                snap_host         = launched_cfg_.host;
+                snap_port         = launched_cfg_.port;
+                snap_key          = launched_internal_api_key_;
+                want_health_probe = active_engine_.empty();
+                want_snap_poll    = !log_state_.active_requests.empty() || launched_engine_ == "valinor-native";
             }
         }
         if (snap_port > 0 && !stop_bg_.load()) {
@@ -772,11 +775,72 @@ void ValinorLauncherCore::telemetry_loop() {
             if (!snap_key.empty()) {
                 hdrs["Authorization"] = "Bearer " + snap_key;
             }
-            auto res = valinor_local_http_request("GET", snap_host, snap_port, "/api/snapshot", "", 1, hdrs);
-            if (res.ok && !res.body.empty()) {
-                try {
-                    json snap = json::parse(res.body);
-                    if (snap.contains("active_slots") && snap["active_slots"].is_array()) {
+            if (want_health_probe) {
+                auto hres = valinor_local_http_request("GET", snap_host, snap_port, "/health", "", 1, hdrs);
+                if (hres.ok && !hres.body.empty()) {
+                    try {
+                        json hj = json::parse(hres.body);
+                        const std::string eng = hj.value("engine", "");
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (!eng.empty()) {
+                            active_engine_ = eng;
+                        } else if (log_state_.detected_engine == "valinor-native") {
+                            active_engine_ = "valinor-native";
+                        } else {
+                            active_engine_ = "classic";
+                        }
+                    } catch (...) {}
+                }
+            }
+            if (want_snap_poll && !stop_bg_.load()) {
+                auto res = valinor_local_http_request("GET", snap_host, snap_port, "/api/snapshot", "", 1, hdrs);
+                if (res.ok && !res.body.empty()) {
+                    try {
+                        json snap = json::parse(res.body);
+                        if (snap.contains("engine") && snap["engine"].is_string()) {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            active_engine_ = snap["engine"].get<std::string>();
+                        }
+                        if (snap.contains("slots") && snap["slots"].is_array()) {
+                            // Valinor Native /api/snapshot slot format
+                            std::lock_guard<std::mutex> lk(mu_);
+                            bool any_dec = false, any_pre = false;
+                            double best_pp = 0.0, best_tg = 0.0, best_prog = 0.0;
+                            int best_gen = 0, best_ptok = 0;
+                            for (const auto & slot_j : snap["slots"]) {
+                                if (!slot_j.is_object()) continue;
+                                const std::string st = slot_j.value("state", "idle");
+                                if (st == "decode") {
+                                    any_dec = true;
+                                    best_tg  = std::max(best_tg,  slot_j.value("decode_tok_per_s", 0.0));
+                                    best_gen = std::max(best_gen, slot_j.value("generated_tokens", 0));
+                                } else if (st == "prefill") {
+                                    any_pre = true;
+                                    best_pp   = std::max(best_pp,   slot_j.value("prompt_tok_per_s", 0.0));
+                                    best_ptok = std::max(best_ptok, slot_j.value("prompt_processed", 0));
+                                    best_prog = std::max(best_prog, slot_j.value("prompt_progress", 0.0));
+                                }
+                            }
+                            if (any_dec) {
+                                log_state_.phase      = ValinorServerPhase::DECODING;
+                                log_state_.is_live_tg = true;
+                                log_state_.is_live_pp = false;
+                                if (best_tg > 0.0) log_state_.current_tg_tps = best_tg;
+                                if (best_gen > 0)  log_state_.live_gen_tokens = best_gen;
+                            } else if (any_pre) {
+                                log_state_.phase      = ValinorServerPhase::PREFILLING;
+                                log_state_.is_live_pp = true;
+                                log_state_.is_live_tg = false;
+                                if (best_pp > 0.0)   log_state_.current_pp_tps = best_pp;
+                                if (best_ptok > 0)   log_state_.live_prompt_tokens = best_ptok;
+                                if (best_prog > 0.0) log_state_.live_prompt_progress = best_prog;
+                            } else if (log_state_.phase == ValinorServerPhase::DECODING ||
+                                       log_state_.phase == ValinorServerPhase::PREFILLING) {
+                                log_state_.phase      = ValinorServerPhase::READY;
+                                log_state_.is_live_pp = false;
+                                log_state_.is_live_tg = false;
+                            }
+                        } else if (snap.contains("active_slots") && snap["active_slots"].is_array()) {
                         std::lock_guard<std::mutex> lk(mu_);
                         if (!log_state_.active_requests.empty()) {
                             bool any_dec = false;
@@ -876,7 +940,8 @@ void ValinorLauncherCore::telemetry_loop() {
                             }
                         }
                     }
-                } catch (...) {}
+                    } catch (...) {}
+                }
             }
         }
 
@@ -1231,6 +1296,10 @@ void ValinorLauncherCore::load_persisted_state() {
         if (root.contains("settings") && root["settings"].is_object()) {
             const auto & s = root["settings"];
             if (s.contains("theme") && s["theme"].is_string()) settings_.theme = s["theme"].get<std::string>();
+            if (s.contains("engine_mode") && s["engine_mode"].is_string()) {
+                const std::string em = to_lower_copy(s["engine_mode"].get<std::string>());
+                settings_.engine_mode = (em == "native") ? "native" : "classic";
+            }
             if (s.contains("rocm_dir") && s["rocm_dir"].is_string()) settings_.rocm_dir = s["rocm_dir"].get<std::string>();
             if (s.contains("update_repo") && s["update_repo"].is_string() && !s["update_repo"].get<std::string>().empty()) {
                 settings_.update_repo = s["update_repo"].get<std::string>();
@@ -1275,6 +1344,7 @@ void ValinorLauncherCore::save_persisted_state() {
         { "config", launcher_config_to_json(cfg_) },
         { "settings", {
             { "theme",              settings_.theme },
+            { "engine_mode",        settings_.engine_mode },
             { "rocm_dir",           settings_.rocm_dir },
             { "scan_dirs",          settings_.scan_dirs },
             { "update_repo",        settings_.update_repo },
@@ -1529,10 +1599,184 @@ std::string ValinorLauncherCore::format_hw_banner_locked() const {
 }
 
 // ============================================================================
+// Valinor Native (Developer Preview) Eligibility & Launch Spec (ADR-0002 / ADR-0008)
+// ============================================================================
+NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(const LauncherConfig & c) const {
+    NativeEngineEligibility el;
+    std::error_code ec;
+#if defined(_WIN32)
+    fs::path native_p = fs::u8path(valinor_get_exe_dir()) / "valinor-server.exe";
+    el.native_exe_path = native_p.u8string();
+#else
+    fs::path native_p = fs::path(valinor_get_exe_dir()) / "valinor-server";
+    el.native_exe_path = native_p.string();
+#endif
+    el.binary_present = fs::is_regular_file(native_p, ec);
+
+    // Check GPU architecture: RDNA 3 (gfx11xx) & RDNA 4 (gfx12xx) supported in M1;
+    // RDNA 2 (gfx103x) locks to Classic until Milestone 5 (ADR-0008).
+    bool saw_rdna34 = false;
+    bool saw_rdna2  = false;
+    for (const auto & g : hw_snap_.gpus) {
+        if (!g.is_discrete && !g.is_unified) continue;
+        if (g.arch == VALINOR_GPU_RDNA3 || g.arch == VALINOR_GPU_RDNA4) saw_rdna34 = true;
+        else if (g.arch == VALINOR_GPU_RDNA2) saw_rdna2 = true;
+    }
+    if (!saw_rdna34 && !saw_rdna2) {
+        for (const auto & g : hw_telem_.all_gpus) {
+            if (!g.is_amd || !g.is_discrete) continue;
+            const uint32_t d = g.device_id;
+            if ((d >= 0x7550 && d <= 0x75FF) || (d >= 0x7440 && d <= 0x74FF)) saw_rdna34 = true;
+            else if (d >= 0x73A0 && d <= 0x73FF) saw_rdna2 = true;
+        }
+    }
+    el.gpu_supported = saw_rdna34;
+
+    // Check selected model architecture (Muse-Glimmer-1.5 in M1)
+    const std::string arch_low = to_lower_copy(current_model_caps_.arch);
+    const bool has_model       = !c.model_path.empty() && current_model_caps_.probed;
+    el.model_supported         = has_model && (arch_low == "muse-glimmer" || arch_low == "muse_glimmer");
+
+    // Check M1 active quant set: Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16 (zero legacy/unsupported quants)
+    el.quant_supported = el.model_supported &&
+                         current_model_caps_.tensor_quants_checked &&
+                         current_model_caps_.native_m1_quants_ok;
+
+    // Check add-ons compatibility (M1: text-only + optional non-causal DFlash2)
+    el.addons_supported = true;
+    std::string addon_reason;
+    const bool has_mmproj = (!c.mmproj_path.empty() && c.mmproj_path != "__model_default__");
+    if (has_mmproj) {
+        el.addons_supported = false;
+        addon_reason = "Vision (--mmproj) is not yet enabled in Valinor Native M1. Clear Vision or use Valinor Classic.";
+    } else if (!c.draft_path.empty() && c.draft_path != "__model_default__") {
+        ValinorModelCaps dc = valinor_inspect_gguf_file(c.draft_path);
+        const std::string darch = to_lower_copy(dc.arch);
+        if (!dc.probed || darch != "dflash" || dc.dflash_causal) {
+            el.addons_supported = false;
+            addon_reason = "Valinor Native M1 currently supports non-causal DFlash2 drafters only. Using Valinor Classic.";
+        }
+    }
+
+    el.eligible = el.binary_present && el.gpu_supported && el.model_supported &&
+                  el.quant_supported && el.addons_supported;
+
+    if (!el.eligible) {
+        if (!el.binary_present) {
+            el.lock_reason = "Valinor Native binary (valinor-server) was not found alongside valinor-launcher. Install a unified release bundle to try Valinor Native (Developer Preview).";
+        } else if (!el.gpu_supported) {
+            if (saw_rdna2) {
+                el.lock_reason = "Valinor Native (Developer Preview) requires an AMD RDNA 3 (RX 7000) or RDNA 4 (RX 9000) GPU — RDNA 2 (gfx103x) support arrives in Milestone 5. Locked to Valinor Classic.";
+            } else {
+                el.lock_reason = "Valinor Native (Developer Preview) requires a compatible AMD RDNA 3/4 (gfx11/gfx12) GPU. Using Valinor Classic.";
+            }
+        } else if (!has_model) {
+            el.lock_reason = "Select a Muse-Glimmer-1.5 GGUF model (Q4_K/Q5_K/Q6_K/Q8_0/BF16/F16) to unlock Valinor Native (Developer Preview).";
+        } else if (!el.model_supported) {
+            el.lock_reason = "Valinor Native (Developer Preview) currently supports Muse-Glimmer-1.5 (Q4_K/Q5_K/Q6_K/Q8_0/BF16/F16) on RDNA 3/4 GPUs (selected model is '" +
+                             (current_model_caps_.arch.empty() ? "unknown" : current_model_caps_.arch) + "'). Using Valinor Classic.";
+        } else if (!el.quant_supported) {
+            std::string qlist;
+            for (size_t i = 0; i < current_model_caps_.native_unsupported_quants.size(); ++i) {
+                if (i > 0) qlist += ", ";
+                qlist += current_model_caps_.native_unsupported_quants[i];
+            }
+            el.lock_reason = "Valinor Native (Developer Preview) supports Q4_K, Q5_K, Q6_K, Q8_0, BF16, and F16 quants" +
+                             (qlist.empty() ? std::string(".") : (" (selected model contains " + qlist + ").")) +
+                             " Using Valinor Classic.";
+        } else if (!el.addons_supported) {
+            el.lock_reason = addon_reason;
+        }
+    }
+    return el;
+}
+
+std::string ValinorLauncherCore::effective_engine_locked(const LauncherConfig & c) const {
+    if (settings_.engine_mode == "native") {
+        auto el = evaluate_native_eligibility_locked(c);
+        if (el.eligible) {
+            return "valinor-native";
+        }
+    }
+    return "classic";
+}
+
+// ============================================================================
 // Launch Spec & Hot-Reload Diff Engine
 // ============================================================================
 LaunchSpec ValinorLauncherCore::build_launch_spec_locked(const LauncherConfig & c) const {
     LaunchSpec spec;
+    const std::string eff_engine = effective_engine_locked(c);
+    if (eff_engine == "valinor-native") {
+        auto el = evaluate_native_eligibility_locked(c);
+        spec.server_exe = el.native_exe_path;
+
+        if (!c.model_path.empty()) {
+            spec.args.push_back("-m");
+            spec.args.push_back(c.model_path);
+        }
+        if (!c.draft_path.empty() && c.draft_path != "__model_default__") {
+            spec.args.push_back("-md");
+            spec.args.push_back(c.draft_path);
+            if (c.draft_nmax != "Auto" && !c.draft_nmax.empty()) {
+                int dn = std::atoi(c.draft_nmax.c_str());
+                if (dn > 0) {
+                    spec.args.push_back("--spec-draft-n-max");
+                    spec.args.push_back(std::to_string(std::min(dn, 15)));
+                }
+            }
+        }
+        if (!c.autopilot) {
+            spec.args.push_back("--valinor-auto");
+            spec.args.push_back("off");
+        }
+        if (c.n_ctx > 0) {
+            spec.args.push_back("-c");
+            spec.args.push_back(std::to_string(c.n_ctx));
+        }
+        std::string ctk = "q8", ctv = "q4";
+        if (c.kv_preset == "q8_0 / q8_0") { ctk = "q8"; ctv = "q8"; }
+        else if (c.kv_preset == "f16 / f16") { ctk = "f16"; ctv = "f16"; }
+        spec.args.push_back("-ctk"); spec.args.push_back(ctk);
+        spec.args.push_back("-ctv"); spec.args.push_back(ctv);
+
+        if (c.env_disable_graphs == "1") {
+            spec.args.push_back("--no-graphs");
+        }
+        if (c.topology == 3) {
+            spec.args.push_back("--tp-same-gpu");
+            spec.args.push_back("2");
+        }
+        if (c.decode_deadline_ms >= 0) {
+            spec.args.push_back("--decode-deadline-ms");
+            spec.args.push_back(std::to_string(c.decode_deadline_ms));
+        }
+
+        spec.args.push_back("--host");
+        spec.args.push_back(c.host.empty() ? "127.0.0.1" : c.host);
+        spec.args.push_back("--port");
+        spec.args.push_back(std::to_string(c.port > 0 ? c.port : 18480));
+        spec.args.push_back("--api-key-file");
+        spec.args.push_back(get_active_api_key_file_path().u8string());
+
+        if (settings_.enable_hot_reload) {
+            spec.args.push_back("--enable-dev-reconfigure");
+            spec.env_overrides.push_back({ "VALINOR_DEV_RECONFIGURE", "1" });
+        }
+        if (c.topology == 1) {
+            spec.env_overrides.push_back({ "VALINOR_TP", "0" });
+        }
+#if !defined(_WIN32)
+        if (settings_.use_memd && !settings_.memd_socket.empty()) {
+            spec.env_overrides.push_back({ "VALINOR_MEMD_SOCK", settings_.memd_socket });
+        }
+#endif
+        if (!c.extra_args.empty()) {
+            split_extra_args(c.extra_args, spec.args);
+        }
+        return spec;
+    }
+
 #if defined(_WIN32)
     spec.server_exe = (fs::u8path(valinor_get_exe_dir()) / "llama-server.exe").u8string();
 #else
@@ -1732,6 +1976,7 @@ ConfigDiffSummary ValinorLauncherCore::compute_diff_locked() const {
     };
 
     // Cold-load fields (require server restart)
+    chk_cold("Inference Engine",  launched_engine_ != effective_engine_locked(b));
     chk_cold("Model",             a.model_path != b.model_path);
     chk_cold("Drafter",           a.draft_path != b.draft_path);
     chk_cold("Draft Vocab",       a.vocab_path != b.vocab_path);
@@ -1846,13 +2091,15 @@ json ValinorLauncherCore::start_server() {
 
         spec = build_launch_spec_locked(cfg_);
         if (!fs::is_regular_file(fs::u8path(spec.server_exe), ec)) {
-            return json { { "ok", false }, { "error", "llama-server binary not found at: " + spec.server_exe } };
+            return json { { "ok", false }, { "error", "Server binary not found at: " + spec.server_exe } };
         }
         rocm_dir_copy = rocm_detected_dir_;
 
         log_state_.reset_for_start();
-        launched_cfg_ = cfg_;
+        launched_cfg_    = cfg_;
         has_launched_cfg_ = true;
+        launched_engine_ = effective_engine_locked(cfg_);
+        active_engine_.clear();
         launched_api_keys_fingerprint_ = api_keys_fingerprint_locked();
         launched_internal_api_key_.clear();
         if (is_api_auth_active_locked()) {
@@ -1992,8 +2239,9 @@ json ValinorLauncherCore::start_server() {
         DWORD exit_code = 0;
         GetExitCodeProcess(h_proc, &exit_code);
         std::lock_guard<std::mutex> lk(mu_);
-        append_log_locked("[launcher] llama-server exited (code " + std::to_string(exit_code) + ")");
+        append_log_locked("[launcher] server exited (code " + std::to_string(exit_code) + ")");
         log_state_.mark_stopped();
+        active_engine_.clear();
         server_running_.store(false);
         has_launched_cfg_ = false;
         if (h_pipe_) { CloseHandle((HANDLE) h_pipe_); h_pipe_ = nullptr; }
@@ -2078,8 +2326,9 @@ json ValinorLauncherCore::start_server() {
         waitpid(pid, &status, 0);
         int code = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? (128 + WTERMSIG(status)) : -1);
         std::lock_guard<std::mutex> lk(mu_);
-        append_log_locked("[launcher] llama-server exited (code " + std::to_string(code) + ")");
+        append_log_locked("[launcher] server exited (code " + std::to_string(code) + ")");
         log_state_.mark_stopped();
+        active_engine_.clear();
         server_running_.store(false);
         has_launched_cfg_ = false;
         if (pipe_fd_ >= 0) { close(pipe_fd_); pipe_fd_ = -1; }
@@ -2155,6 +2404,44 @@ json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_ca
         auth_key = launched_internal_api_key_;
         new_cfg = cfg_;
 
+        if (launched_engine_ == "valinor-native") {
+            payload["clear_kv"]           = clear_kv;
+            payload["clear_prompt_cache"] = clear_prompt_cache;
+            payload["reset_metrics"]      = false;
+            if (launched_cfg_.env_disable_graphs != cfg_.env_disable_graphs) {
+                payload["no_graphs"]    = (cfg_.env_disable_graphs == "1");
+                payload["reset_graphs"] = true;
+            }
+            if (launched_cfg_.reasoning_effort != cfg_.reasoning_effort &&
+                (cfg_.reasoning_effort == "low" || cfg_.reasoning_effort == "medium" ||
+                 cfg_.reasoning_effort == "high" || cfg_.reasoning_effort == "xhigh")) {
+                payload["reasoning_effort"] = cfg_.reasoning_effort;
+            }
+            if (launched_cfg_.reasoning_budget != cfg_.reasoning_budget && cfg_.reasoning_budget >= 0) {
+                payload["reasoning_budget"] = cfg_.reasoning_budget;
+            }
+            if (launched_cfg_.decode_deadline_ms != cfg_.decode_deadline_ms && cfg_.decode_deadline_ms >= 0) {
+                payload["decode_deadline_ms"] = cfg_.decode_deadline_ms;
+            }
+            if (launched_cfg_.draft_nmax != cfg_.draft_nmax) {
+                int dn = (cfg_.draft_nmax == "Auto") ? 15 : std::clamp(std::atoi(cfg_.draft_nmax.c_str()), 1, 15);
+                payload["draft_n_max"] = dn;
+            }
+            auto set_f = [&](const char * k, const std::string & old_v, const std::string & new_v) {
+                std::string o = trim_copy(old_v), n = trim_copy(new_v);
+                if (o != n && !n.empty()) {
+                    char * endp = nullptr;
+                    double dv = std::strtod(n.c_str(), &endp);
+                    if (endp != n.c_str()) payload[k] = dv;
+                }
+            };
+            set_f("default_temp",  launched_cfg_.samp_temp,  cfg_.samp_temp);
+            set_f("default_top_p", launched_cfg_.samp_top_p, cfg_.samp_top_p);
+            set_f("default_min_p", launched_cfg_.samp_min_p, cfg_.samp_min_p);
+            if (trim_copy(launched_cfg_.samp_top_k) != trim_copy(cfg_.samp_top_k) && !trim_copy(cfg_.samp_top_k).empty()) {
+                payload["default_top_k"] = std::max(0, std::atoi(cfg_.samp_top_k.c_str()));
+            }
+        } else {
         payload["wait"]               = true;
         payload["clear_kv"]           = clear_kv;
         payload["clear_prompt_cache"] = clear_prompt_cache;
@@ -2218,6 +2505,7 @@ json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_ca
         add_samp_diff("seed",              launched_cfg_.samp_seed,              cfg_.samp_seed);
         if (!samp_obj.empty()) {
             payload["sampling"] = samp_obj;
+        }
         }
     }
 
@@ -2375,6 +2663,10 @@ json ValinorLauncherCore::update_settings(const json & patch) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (patch.contains("theme") && patch["theme"].is_string()) settings_.theme = patch["theme"].get<std::string>();
+        if (patch.contains("engine_mode") && patch["engine_mode"].is_string()) {
+            const std::string em = to_lower_copy(patch["engine_mode"].get<std::string>());
+            settings_.engine_mode = (em == "native") ? "native" : "classic";
+        }
         if (patch.contains("rocm_dir") && patch["rocm_dir"].is_string()) {
             settings_.rocm_dir = patch["rocm_dir"].get<std::string>();
             need_rocm = true;
@@ -2906,6 +3198,9 @@ static json model_caps_to_json(const ValinorModelCaps & c) {
         { "supports_reasoning_effort",   c.supports_reasoning_effort },
         { "supports_reasoning_preserve", c.supports_reasoning_preserve },
         { "reasoning_effort_levels",     c.reasoning_effort_levels },
+        { "tensor_quants_checked",       c.tensor_quants_checked },
+        { "native_m1_quants_ok",         c.native_m1_quants_ok },
+        { "native_unsupported_quants",   c.native_unsupported_quants },
     };
 }
 
@@ -2944,6 +3239,12 @@ json ValinorLauncherCore::get_full_state_json_unlocked() const {
             else if (d == 0x73AF || d == 0x73BF || d == 0x73DF || d == 0x73EF || d == 0x73FF) gpu_fam = "gfx103X";
         }
     }
+    const auto native_elig = evaluate_native_eligibility_locked(cfg_);
+    const std::string eff_engine = effective_engine_locked(cfg_);
+    const std::string live_engine = server_running_.load()
+        ? (!active_engine_.empty() ? active_engine_
+           : (!log_state_.detected_engine.empty() ? log_state_.detected_engine : launched_engine_))
+        : eff_engine;
     return json {
         { "platform",
 #if defined(_WIN32)
@@ -2972,6 +3273,18 @@ json ValinorLauncherCore::get_full_state_json_unlocked() const {
         { "server_running", server_running_.load() },
         { "phase",          valinor_phase_label(log_state_.phase) },
         { "listening_url",  log_state_.listening_url },
+        { "engine_mode",    settings_.engine_mode },
+        { "effective_engine", eff_engine },
+        { "active_engine",  live_engine },
+        { "native_eligibility", {
+            { "eligible",         native_elig.eligible },
+            { "binary_present",   native_elig.binary_present },
+            { "gpu_supported",    native_elig.gpu_supported },
+            { "model_supported",  native_elig.model_supported },
+            { "quant_supported",  native_elig.quant_supported },
+            { "addons_supported", native_elig.addons_supported },
+            { "lock_reason",      native_elig.lock_reason },
+        } },
         { "config",         launcher_config_to_json(cfg_) },
         { "model_caps",     model_caps_to_json(current_model_caps_) },
         { "default_vocab_path", (!cfg_.draft_path.empty() && cfg_.draft_path != "__model_default__")
@@ -3061,10 +3374,15 @@ json ValinorLauncherCore::get_telemetry_json() {
         return a;
     };
 
+    const std::string live_engine = server_running_.load()
+        ? (!active_engine_.empty() ? active_engine_
+           : (!log_state_.detected_engine.empty() ? log_state_.detected_engine : launched_engine_))
+        : effective_engine_locked(cfg_);
     return json {
         { "server_running",  server_running_.load() },
         { "phase",           valinor_phase_label(log_state_.phase) },
         { "listening_url",   log_state_.listening_url },
+        { "active_engine",   live_engine },
         { "last_error",      log_state_.last_error },
         { "models_revision", models_revision_ },
         { "models_scanning", models_scanning_ },
@@ -3191,8 +3509,19 @@ json ValinorLauncherCore::get_profiles_json() {
 
 json ValinorLauncherCore::get_settings_json() {
     std::lock_guard<std::mutex> lk(mu_);
+    const auto native_elig = evaluate_native_eligibility_locked(cfg_);
     return json {
         { "theme",              settings_.theme },
+        { "engine_mode",        settings_.engine_mode },
+        { "native_eligibility", {
+            { "eligible",         native_elig.eligible },
+            { "binary_present",   native_elig.binary_present },
+            { "gpu_supported",    native_elig.gpu_supported },
+            { "model_supported",  native_elig.model_supported },
+            { "quant_supported",  native_elig.quant_supported },
+            { "addons_supported", native_elig.addons_supported },
+            { "lock_reason",      native_elig.lock_reason },
+        } },
         { "rocm_dir",           settings_.rocm_dir },
         { "rocm_detected_dir",  rocm_detected_dir_ },
         { "rocm_available",     rocm_available_ },

@@ -200,7 +200,11 @@ core::Result<ReconfigureActions> RuntimeConfigStore::apply_json(const nlohmann::
         if (!body["profile_roofline"].is_boolean()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "profile_roofline must be boolean");
         }
-        next.profile_roofline = body["profile_roofline"].get<bool>();
+        const bool v = body["profile_roofline"].get<bool>();
+        if (v != next.profile_roofline) {
+            act.profile_roofline_changed = true;
+            next.profile_roofline        = v;
+        }
     }
     if (body.contains("env")) {
         if (!body["env"].is_object()) {

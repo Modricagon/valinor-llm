@@ -1,6 +1,7 @@
 #pragma once
 
 #include "valinor/core/result.hpp"
+#include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/gemm.hpp"
 #include "valinor/engine/kernels/weight_tensor.hpp"
@@ -38,7 +39,7 @@ public:
 
     [[nodiscard]] core::Status validate() const;
 
-    [[nodiscard]] size_t required_gemm_scratch_bytes(uint32_t T) const noexcept;
+    [[nodiscard]] size_t required_gemm_scratch_bytes(uint32_t T, uint32_t split_k_override = 0) const noexcept;
 
     [[nodiscard]] core::Status forward_local(
         const runtime::HipStream& stream,
@@ -48,7 +49,9 @@ public:
         uint32_t T,
         void* gemm_scratch,
         size_t gemm_scratch_bytes,
-        ILoRAHook* lora_hook = nullptr) const;
+        ILoRAHook* lora_hook = nullptr,
+        uint32_t split_k_override = 0,
+        bench::RooflineProfiler* profiler = nullptr) const;
 
     [[nodiscard]] static core::Status allreduce_output(
         runtime::TpWorld& tp_world,

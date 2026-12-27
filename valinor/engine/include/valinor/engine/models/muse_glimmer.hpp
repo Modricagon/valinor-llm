@@ -1,5 +1,6 @@
 #pragma once
 
+#include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/blocks/attention_block.hpp"
 #include "valinor/engine/blocks/dense_ffn_block.hpp"
 #include "valinor/engine/blocks/lm_head_block.hpp"
@@ -68,6 +69,19 @@ public:
     [[nodiscard]] uint32_t         world_size() const noexcept override {
         return std::max<uint32_t>(1u, static_cast<uint32_t>(ranks_.size()));
     }
+
+    // Live Roofline Profiler & Auto-Tune live controls (WP 1.9 — zero overhead when disabled)
+    void set_profile_roofline(bool enabled);
+    [[nodiscard]] bool                           profile_roofline_enabled() const noexcept { return roofline_profiler_.is_enabled(); }
+    [[nodiscard]] bench::RooflineProfiler&       roofline_profiler() noexcept { return roofline_profiler_; }
+    [[nodiscard]] const bench::RooflineProfiler& roofline_profiler() const noexcept { return roofline_profiler_; }
+    void reset_roofline_profile() noexcept { roofline_profiler_.reset(); }
+
+    void set_gemm_split_k_override(uint32_t split_k) noexcept;
+    [[nodiscard]] uint32_t gemm_split_k_override() const noexcept { return gemm_split_k_override_; }
+    [[nodiscard]] uint64_t total_active_weight_bytes() const noexcept { return total_active_weight_bytes_; }
+    [[nodiscard]] double   peak_gddr_bandwidth_gbps() const noexcept { return roofline_profiler_.peak_gddr_gbps(); }
+    [[nodiscard]] const EngineLoadConfig& load_config() const noexcept { return load_cfg_; }
 
     // Speculative decoding, XGrammar & DynamicPool integration (WP 1.7)
     void set_drafter(IDrafter* drafter) noexcept { drafter_ = drafter; }
@@ -265,6 +279,9 @@ private:
     IDrafter*                                   drafter_                  = nullptr;
     spec::GrammarMatcher*                       grammar_matcher_          = nullptr;
     TreeConfig                                  tree_cfg_{};
+    bench::RooflineProfiler                     roofline_profiler_{};
+    uint32_t                                    gemm_split_k_override_    = 0u;
+    uint64_t                                    total_active_weight_bytes_ = 0u;
     std::vector<uint32_t>                       grammar_mask_scratch_;
     std::vector<const void*>                    rank0_tap_ptrs_cache_;
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP

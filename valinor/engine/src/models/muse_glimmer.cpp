@@ -1,5 +1,6 @@
 #include "valinor/engine/models/muse_glimmer.hpp"
 
+#include "valinor/core/calibration.hpp"
 #include "valinor/core/gguf.hpp"
 #include "valinor/core/log.hpp"
 #include "valinor/engine/kernels/fused_ops.hpp"
@@ -531,9 +532,11 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         size_t max_fa2_scratch  = 0u;
         if (vocab_local > 0u) {
             for (uint32_t t_chk : {1u, 16u, max_batch_tokens_}) {
-                max_gemm_scratch = std::max(
-                    max_gemm_scratch,
-                    kernels::gemm_required_scratch_bytes(vocab_local, sp.hidden_size, t_chk));
+                for (uint32_t sk_chk : {0u, 4u}) {
+                    max_gemm_scratch = std::max(
+                        max_gemm_scratch,
+                        kernels::gemm_required_scratch_bytes(vocab_local, sp.hidden_size, t_chk, sk_chk));
+                }
             }
         }
 
@@ -596,22 +599,25 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             }
 
             for (uint32_t t_chk : {1u, 16u, max_batch_tokens_}) {
-                if (q_dim_local > 0u) {
-                    max_gemm_scratch = std::max(
-                        max_gemm_scratch,
-                        kernels::gemm_qkvg_required_scratch_bytes(
-                            q_dim_local, kv_dim_local, kv_dim_local, has_gate ? q_dim_local : 0u, sp.hidden_size, t_chk));
-                    max_gemm_scratch = std::max(
-                        max_gemm_scratch,
-                        kernels::gemm_required_scratch_bytes(sp.hidden_size, q_dim_local, t_chk));
-                }
-                if (ffn_local > 0u) {
-                    max_gemm_scratch = std::max(
-                        max_gemm_scratch,
-                        kernels::gemm_swiglu_required_scratch_bytes(ffn_local, sp.hidden_size, t_chk));
-                    max_gemm_scratch = std::max(
-                        max_gemm_scratch,
-                        kernels::gemm_required_scratch_bytes(sp.hidden_size, ffn_local, t_chk));
+                for (uint32_t sk_chk : {0u, 4u}) {
+                    if (q_dim_local > 0u) {
+                        max_gemm_scratch = std::max(
+                            max_gemm_scratch,
+                            kernels::gemm_qkvg_required_scratch_bytes(
+                                q_dim_local, kv_dim_local, kv_dim_local,
+                                has_gate ? q_dim_local : 0u, sp.hidden_size, t_chk, sk_chk));
+                        max_gemm_scratch = std::max(
+                            max_gemm_scratch,
+                            kernels::gemm_required_scratch_bytes(sp.hidden_size, q_dim_local, t_chk, sk_chk));
+                    }
+                    if (ffn_local > 0u) {
+                        max_gemm_scratch = std::max(
+                            max_gemm_scratch,
+                            kernels::gemm_swiglu_required_scratch_bytes(ffn_local, sp.hidden_size, t_chk, sk_chk));
+                        max_gemm_scratch = std::max(
+                            max_gemm_scratch,
+                            kernels::gemm_required_scratch_bytes(sp.hidden_size, ffn_local, t_chk, sk_chk));
+                    }
                 }
             }
             if (rs.kv_assign.q_head_count > 0u) {
@@ -1075,6 +1081,43 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             rank0_tap_ptrs_cache_.push_back(p);
         }
     }
+
+    // Compute exact active repacked weight bytes read per forward pass & aggregate peak GDDR BW
+    total_active_weight_bytes_ = 0u;
+    for (const auto& rs : ranks_) {
+        total_active_weight_bytes_ += rs.lm_head.weights().W_lm_head.total_bytes();
+        for (const auto& step : schedule_) {
+            const auto& layer = rs.layers[step.layer_idx];
+            const auto& aw    = layer.attn.weights();
+            const auto& fw    = layer.ffn.weights();
+            total_active_weight_bytes_ += aw.W_q.total_bytes() + aw.W_k.total_bytes() + aw.W_v.total_bytes() +
+                                          (aw.has_gate ? aw.W_gate.total_bytes() : 0u) + aw.W_o.total_bytes();
+            total_active_weight_bytes_ += fw.W_gate.total_bytes() + fw.W_up.total_bytes() + fw.W_down.total_bytes();
+        }
+    }
+    double total_peak_bw = 0.0;
+    if (auto dev_info = runtime::query_hip_device_info(); dev_info.ok()) {
+        for (const auto& rs : ranks_) {
+            double rank_bw = 0.0;
+            for (const auto& d : dev_info.value()) {
+                if (d.device_id == rs.device_id) {
+                    rank_bw = core::estimate_gpu_bandwidth_gbps(
+                        d.gfx_target_version, d.vram_total_bytes / (1024ull * 1024ull), d.is_unified);
+                    break;
+                }
+            }
+            total_peak_bw += (rank_bw > 0.0) ? rank_bw : 640.0;
+        }
+    } else {
+        total_peak_bw = 640.0 * static_cast<double>(std::max<size_t>(1u, ranks_.size()));
+    }
+    roofline_profiler_.set_peak_gddr_gbps(total_peak_bw);
+    if (roofline_profiler_.is_enabled() && !ranks_.empty()) {
+        const size_t needed_events = std::max<size_t>(
+            bench::RooflineProfiler::kDefaultGpuEventPoolSize,
+            schedule_.size() * 12u + 64u);
+        (void)roofline_profiler_.reserve_gpu_events(needed_events, ranks_[0].device_id);
+    }
     return core::Status::Ok();
 #endif
 }
@@ -1097,17 +1140,26 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
     uint64_t step_seq) {
     const auto& stream = tp_world_.stream(rs.rank);
     const runtime::StepParams* sp_dev = use_step_params ? rs.step_params.device_ptr() : nullptr;
+    bench::RooflineProfiler* prof = roofline_profiler_.is_enabled() ? &roofline_profiler_ : nullptr;
+    const uint64_t norm_bytes = static_cast<uint64_t>(T) * spec_.hidden_size * (sizeof(float) + sizeof(uint16_t));
 
     // 1. Token embedding lookup directly from RdnaTile32x256 -> FP32 residual
-    if (auto st = kernels::embed_lookup_repacked(
-            stream, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !st.ok()) {
-        return st;
+    {
+        bench::RooflineProfiler::ScopedGpuPhase p_emb(
+            prof, stream, bench::Phase::Other, static_cast<uint64_t>(T) * spec_.hidden_size * sizeof(float));
+        if (auto st = kernels::embed_lookup_repacked(
+                stream, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !st.ok()) {
+            return st;
+        }
     }
 
     // 2. Initial layer-0 pre-attention RMSNorm -> FP16
-    if (auto st = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
-            stream, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev); !st.ok()) {
-        return st;
+    {
+        bench::RooflineProfiler::ScopedGpuPhase p_norm(prof, stream, bench::Phase::Norm, norm_bytes);
+        if (auto st = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
+                stream, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev); !st.ok()) {
+            return st;
+        }
     }
 
     blocks::AttentionScratchBuffers asc{};
@@ -1142,23 +1194,29 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
         ain.n_kv            = n_kv;
         ain.pos_base        = pos_base;
         // Identical max_n_kv_hint in graph & --no-graphs guarantees bit-identical split-KV reduction!
-        ain.max_n_kv_hint   = (T <= 16u) ? spec_.max_ctx : 0u;
-        ain.lora_hook       = load_cfg_.lora_hook;
+        ain.max_n_kv_hint    = (T <= 16u) ? spec_.max_ctx : 0u;
+        ain.split_k_override = gemm_split_k_override_;
+        ain.lora_hook        = load_cfg_.lora_hook;
+        ain.profiler         = prof;
 
         if (auto st = layer.attn.forward_local(stream, ain, asc); !st.ok()) {
             return st;
         }
 
         // M-Turn #1: post_attention_norm + residual + ffn_norm -> FP16
-        if (auto st = layer.post_attn_to_ffn.forward_m_turn(
-                stream, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T, sp_dev); !st.ok()) {
-            return st;
+        {
+            bench::RooflineProfiler::ScopedGpuPhase p_norm(prof, stream, bench::Phase::Norm, norm_bytes * 2u);
+            if (auto st = layer.post_attn_to_ffn.forward_m_turn(
+                    stream, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T, sp_dev); !st.ok()) {
+                return st;
+            }
         }
 
         // Dense FFN: fused SwiGLU -> W_down
         if (auto st = layer.ffn.forward_local(
                 stream, rs.h_norm_f16, rs.ffn_hidden_f16, rs.sublayer_f32, T,
-                rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook); !st.ok()) {
+                rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook,
+                gemm_split_k_override_, prof); !st.ok()) {
             return st;
         }
 
@@ -1176,10 +1234,13 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
         }
         blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
             layer.post_ffw_norm_w, next_pre_w, spec_.hidden_size, spec_.rms_eps});
-        if (auto st = post_ffw_turn.forward_m_turn(
-                stream, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
-                sp_dev, tap_f16, nullptr, capture_taps); !st.ok()) {
-            return st;
+        {
+            bench::RooflineProfiler::ScopedGpuPhase p_norm(prof, stream, bench::Phase::Norm, norm_bytes * 2u);
+            if (auto st = post_ffw_turn.forward_m_turn(
+                    stream, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
+                    sp_dev, tap_f16, nullptr, capture_taps); !st.ok()) {
+                return st;
+            }
         }
     }
 
@@ -1205,7 +1266,9 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
     lmin.bitmask_stride_words = grammar_stride_words;
     lmin.T                    = T_lm;
     lmin.skip_norm           = true; // Already fused into final layer's k_m_turn!
+    lmin.split_k_override    = gemm_split_k_override_;
     lmin.lora_hook           = load_cfg_.lora_hook;
+    lmin.profiler            = prof;
 
     if (auto st = rs.lm_head.forward_local_logits_and_vtopk(stream, lmin); !st.ok()) {
         return st;
@@ -1234,6 +1297,8 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
     sp.rng_seed           = sampling.rng_seed;
     sp.rng_counter        = sampling.rng_counter;
 
+    bench::RooflineProfiler::ScopedGpuPhase p_samp(
+        prof, stream, bench::Phase::Sample, static_cast<uint64_t>(T_lm) * sizeof(kernels::VTopKRow));
     return blocks::LmHeadBlock::merge_ranks_and_sample(stream, nullptr, 1u, nullptr, sp);
 }
 
@@ -1404,7 +1469,9 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
     const uint32_t graph_aux =
         (has_grammar ? 1u : 0u) |
         ((grammar_stride_words > 0u) ? 2u : 0u);
-    const bool allow_static_graph = use_static_graph && run_lm_head && !has_penalties;
+    const bool profiling          = roofline_profiler_.is_enabled();
+    const bool allow_static_graph = use_static_graph && run_lm_head && !has_penalties && !profiling;
+    bench::RooflineProfiler* prof_ptr = profiling ? &roofline_profiler_ : nullptr;
 
     // 2. Execute forward pass (N == 1 whole-model static HIP Graph vs N >= 2 per-segment static HIP Graphs)
     if (world_size == 1u) {
@@ -1441,18 +1508,26 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
         }
 
         // Segment 0: embed lookup + layer-0 pre-norm
+        const uint64_t tp_norm_bytes = static_cast<uint64_t>(T) * spec_.hidden_size * (sizeof(float) + sizeof(uint16_t));
+        const uint64_t tp_p2p_bytes  = 2ull * static_cast<uint64_t>(T) * spec_.hidden_size * sizeof(float) * (world_size - 1u);
         if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
                 auto& rs = ranks_[r];
+                bench::RooflineProfiler* rprof = (r == 0u) ? prof_ptr : nullptr;
                 auto run_embed = [&](runtime::HipStream& s) -> core::Status {
                     const auto* sp_dev = rs.step_params.device_ptr();
-                    if (auto e = kernels::embed_lookup_repacked(
-                            s, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
-                        return e;
+                    {
+                        bench::RooflineProfiler::ScopedGpuPhase p_emb(
+                            rprof, s, bench::Phase::Other, static_cast<uint64_t>(T) * spec_.hidden_size * sizeof(float));
+                        if (auto e = kernels::embed_lookup_repacked(
+                                s, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
+                            return e;
+                        }
                     }
+                    bench::RooflineProfiler::ScopedGpuPhase p_norm(rprof, s, bench::Phase::Norm, tp_norm_bytes);
                     return rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
                         s, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev);
                 };
-                if (use_static_graph && run_lm_head) {
+                if (use_static_graph && run_lm_head && !profiling) {
                     const runtime::GraphKey key{kGraphTagTpSegEmbed, T, is_tree_verify ? 1u : 0u};
                     return rs.graph_cache.execute_or_capture(key, tp_world_.stream(r), run_embed);
                 }
@@ -1468,6 +1543,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             // Attention local forward per rank
             if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
                     auto& rs = ranks_[r];
+                    bench::RooflineProfiler* rprof = (r == 0u) ? prof_ptr : nullptr;
                     auto run_attn = [&](runtime::HipStream& strm) -> core::Status {
                         const auto& layer = rs.layers[step.layer_idx];
                         const auto& kvp   = rs.kv_pools.layer(step.kv_slot);
@@ -1483,24 +1559,26 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         asc.fa2_bytes    = rs.fa2_scratch_b;
 
                         blocks::AttentionForwardInputs ain{};
-                        ain.x_norm_f16      = rs.h_norm_f16;
-                        ain.out_partial_f32 = rs.sublayer_f32;
-                        ain.k_pool_dev      = kvp.k_pool_dev;
-                        ain.v_pool_dev      = kvp.v_pool_dev;
-                        ain.step_params_dev = rs.step_params.device_ptr();
-                        ain.block_table_dev = kvp.is_swa ? rs.kv_pools.swa_block_table_dev()
-                                                         : rs.kv_pools.full_block_table_dev();
-                        ain.write_slots_dev = rs.kv_pools.write_slots_dev();
-                        ain.positions_dev   = is_tree_verify ? rs.positions_dev : nullptr;
-                        ain.tree_mask_dev   = is_tree_verify ? rs.tree_mask_dev : nullptr;
-                        ain.T               = T;
-                        ain.n_kv            = n_kv_total;
-                        ain.pos_base        = start_pos;
-                        ain.max_n_kv_hint   = (T <= 16u) ? spec_.max_ctx : 0u;
-                        ain.lora_hook       = load_cfg_.lora_hook;
+                        ain.x_norm_f16       = rs.h_norm_f16;
+                        ain.out_partial_f32  = rs.sublayer_f32;
+                        ain.k_pool_dev       = kvp.k_pool_dev;
+                        ain.v_pool_dev       = kvp.v_pool_dev;
+                        ain.step_params_dev  = rs.step_params.device_ptr();
+                        ain.block_table_dev  = kvp.is_swa ? rs.kv_pools.swa_block_table_dev()
+                                                          : rs.kv_pools.full_block_table_dev();
+                        ain.write_slots_dev  = rs.kv_pools.write_slots_dev();
+                        ain.positions_dev    = is_tree_verify ? rs.positions_dev : nullptr;
+                        ain.tree_mask_dev    = is_tree_verify ? rs.tree_mask_dev : nullptr;
+                        ain.T                = T;
+                        ain.n_kv             = n_kv_total;
+                        ain.pos_base         = start_pos;
+                        ain.max_n_kv_hint    = (T <= 16u) ? spec_.max_ctx : 0u;
+                        ain.split_k_override = gemm_split_k_override_;
+                        ain.lora_hook        = load_cfg_.lora_hook;
+                        ain.profiler         = rprof;
                         return layer.attn.forward_local(strm, ain, asc);
                     };
-                    if (use_static_graph && run_lm_head) {
+                    if (use_static_graph && run_lm_head && !profiling) {
                         const runtime::GraphKey key{
                             kGraphTagTpSegAttnBase + static_cast<uint32_t>(s),
                             T,
@@ -1513,26 +1591,34 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             }
 
             // Deterministic Attention W_o AllReduce across all N ranks
-            if (auto st = blocks::AttentionBlock::allreduce_output(
-                    tp_world_, rank_sublayer_ptrs, T, spec_.hidden_size); !st.ok()) {
-                return st;
+            {
+                bench::RooflineProfiler::ScopedHostPhase p_tp(prof_ptr, bench::Phase::TpP2p, tp_p2p_bytes);
+                if (auto st = blocks::AttentionBlock::allreduce_output(
+                        tp_world_, rank_sublayer_ptrs, T, spec_.hidden_size); !st.ok()) {
+                    return st;
+                }
             }
 
             // M-Turn #1 + Dense FFN local forward per rank
             if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
                     auto& rs = ranks_[r];
+                    bench::RooflineProfiler* rprof = (r == 0u) ? prof_ptr : nullptr;
                     auto run_ffn = [&](runtime::HipStream& strm) -> core::Status {
                         const auto& layer  = rs.layers[step.layer_idx];
                         const auto* sp_dev = rs.step_params.device_ptr();
-                        if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
-                                strm, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T, sp_dev); !mt.ok()) {
-                            return mt;
+                        {
+                            bench::RooflineProfiler::ScopedGpuPhase p_norm(rprof, strm, bench::Phase::Norm, tp_norm_bytes * 2u);
+                            if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
+                                    strm, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T, sp_dev); !mt.ok()) {
+                                return mt;
+                            }
                         }
                         return layer.ffn.forward_local(
                             strm, rs.h_norm_f16, rs.ffn_hidden_f16, rs.sublayer_f32, T,
-                            rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook);
+                            rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook,
+                            gemm_split_k_override_, rprof);
                     };
-                    if (use_static_graph && run_lm_head) {
+                    if (use_static_graph && run_lm_head && !profiling) {
                         const runtime::GraphKey key{
                             kGraphTagTpSegFfnBase + static_cast<uint32_t>(s),
                             T,
@@ -1545,15 +1631,19 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             }
 
             // Deterministic FFN W_down AllReduce across all N ranks
-            if (auto st = blocks::DenseFfnBlock::allreduce_output(
-                    tp_world_, rank_sublayer_ptrs, T, spec_.hidden_size); !st.ok()) {
-                return st;
+            {
+                bench::RooflineProfiler::ScopedHostPhase p_tp(prof_ptr, bench::Phase::TpP2p, tp_p2p_bytes);
+                if (auto st = blocks::DenseFfnBlock::allreduce_output(
+                        tp_world_, rank_sublayer_ptrs, T, spec_.hidden_size); !st.ok()) {
+                    return st;
+                }
             }
 
             // M-Turn #2: post_ffw_norm + residual + optional tap + next pre-norm (or output_norm)
             if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
                     auto& rs    = ranks_[r];
                     auto& layer = rs.layers[step.layer_idx];
+                    bench::RooflineProfiler* rprof = (r == 0u) ? prof_ptr : nullptr;
                     const float* next_pre_w = (s + 1u < schedule_.size())
                                                   ? rs.layers[schedule_[s + 1u].layer_idx].pre_attn_norm.config().pre_norm_w_f32
                                                   : rs.output_norm_w;
@@ -1567,6 +1657,8 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     }
                     blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
                         layer.post_ffw_norm_w, next_pre_w, spec_.hidden_size, spec_.rms_eps});
+                    bench::RooflineProfiler::ScopedGpuPhase p_norm(
+                        rprof, tp_world_.stream(r), bench::Phase::Norm, tp_norm_bytes * 2u);
                     return post_ffw_turn.forward_m_turn(
                         tp_world_.stream(r), rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
                         rs.step_params.device_ptr(), tap_f16, nullptr, capture_taps);
@@ -1580,6 +1672,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             const size_t lm_tok_offset = (T > T_lm) ? static_cast<size_t>(T - T_lm) : 0u;
             if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
                     auto& rs = ranks_[r];
+                    bench::RooflineProfiler* rprof = (r == 0u) ? prof_ptr : nullptr;
                     auto run_lm = [&](runtime::HipStream& strm) -> core::Status {
                         void* lm_in_f16 = static_cast<uint16_t*>(rs.h_norm_f16) + lm_tok_offset * spec_.hidden_size;
                         blocks::LmHeadLocalInputs lmin{};
@@ -1596,10 +1689,12 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         lmin.bitmask_stride_words = grammar_stride_words;
                         lmin.T                    = T_lm;
                         lmin.skip_norm           = true;
+                        lmin.split_k_override    = gemm_split_k_override_;
                         lmin.lora_hook           = load_cfg_.lora_hook;
+                        lmin.profiler            = rprof;
                         return rs.lm_head.forward_local_logits_and_vtopk(strm, lmin);
                     };
-                    if (use_static_graph) {
+                    if (use_static_graph && !profiling) {
                         const runtime::GraphKey key{kGraphTagTpSegLmHead, T_lm, graph_aux};
                         if (auto g = rs.graph_cache.execute_or_capture(key, tp_world_.stream(r), run_lm); !g.ok()) {
                             return g;
@@ -1643,6 +1738,9 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             sp.rng_seed           = sampling.rng_seed;
             sp.rng_counter        = sampling.rng_counter;
 
+            bench::RooflineProfiler::ScopedGpuPhase p_samp(
+                prof_ptr, s0, bench::Phase::Sample,
+                static_cast<uint64_t>(T_lm) * world_size * sizeof(kernels::VTopKRow));
             if (auto st = blocks::LmHeadBlock::merge_ranks_and_sample(
                     s0,
                     vtopk_ptr_table_pinned_.device_as<const kernels::VTopKRow* const>(),
@@ -1656,11 +1754,18 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
 
     // 3. Synchronize / lock-free coherent mailbox readback
     if (!run_lm_head) {
-        return tp_world_.synchronize_all();
+        auto st = tp_world_.synchronize_all();
+        if (st.ok() && profiling) {
+            roofline_profiler_.flush_gpu_events();
+        }
+        return st;
     }
 
     if (auto ws = mailbox_.wait_for_seq(next_seq, std::chrono::milliseconds(15000), &tp_world_.stream(0)); !ws.ok()) {
         return ws;
+    }
+    if (profiling) {
+        roofline_profiler_.flush_gpu_events();
     }
 
     const auto* mb = mailbox_.host_ptr();
@@ -2050,9 +2155,13 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
 
     // 1. Propose DFS-ordered 15-node padded draft tree
     DraftTree tree{};
-    if (auto st = drafter_->propose_tree(
-            tp_world_.stream(0), anchor_token, nullptr, tree_cfg_, tree); !st.ok()) {
-        return st;
+    {
+        bench::RooflineProfiler::ScopedHostPhase p_draft(
+            &roofline_profiler_, bench::Phase::Draft, drafter_->resident_vram_bytes());
+        if (auto st = drafter_->propose_tree(
+                tp_world_.stream(0), anchor_token, nullptr, tree_cfg_, tree); !st.ok()) {
+            return st;
+        }
     }
 
     // 2. Optional XGrammar per-node tree bitmask (filled in <100 us/node into pre-reserved buffer!)
@@ -2380,6 +2489,24 @@ void MuseGlimmerRunner::set_graphs_enabled(bool enabled) noexcept {
     load_cfg_.enable_graphs = enabled;
     for (auto& rs : ranks_) {
         rs.graph_cache.set_enabled(enabled);
+    }
+}
+
+void MuseGlimmerRunner::set_profile_roofline(bool enabled) {
+    if (enabled && loaded_ && !ranks_.empty()) {
+        const size_t needed_events = std::max<size_t>(
+            bench::RooflineProfiler::kDefaultGpuEventPoolSize,
+            schedule_.size() * 12u + 64u);
+        (void)roofline_profiler_.reserve_gpu_events(needed_events, ranks_[0].device_id);
+    }
+    roofline_profiler_.set_enabled(enabled);
+}
+
+void MuseGlimmerRunner::set_gemm_split_k_override(uint32_t split_k) noexcept {
+    const uint32_t clamped = std::min<uint32_t>(split_k, 4u);
+    if (gemm_split_k_override_ != clamped) {
+        gemm_split_k_override_ = clamped;
+        reset_graphs();
     }
 }
 

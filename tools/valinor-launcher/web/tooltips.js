@@ -30,6 +30,11 @@ window.VALINOR_TOOLTIPS = {
     eli5: "Valinor's automatic co-pilot. It checks your AMD GPUs, free VRAM, RAM, and model header before launch and picks fast, crash-safe settings.",
     good: "Almost everyone! Leave ON unless you are manually benchmarking custom flags."
   },
+  engine_mode: {
+    title: "Inference Engine (Classic vs Valinor Native)",
+    eli5: "Lets you opt into Valinor Native (Developer Preview) — Valinor's clean-room C++20 + AMD RDNA 3/4 HIP engine built from scratch for maximum memory-bandwidth efficiency. Automatically locks to Valinor Classic for unsupported models, legacy quants, or RDNA 2 GPUs.",
+    good: "Muse-Glimmer-1.5 (Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16) on AMD RX 7000 (RDNA 3) or RX 9000 (RDNA 4) GPUs."
+  },
   ple_ram: {
     title: "PLE Table in RAM (LLAMA_PLE_RAM)",
     eli5: "Some models (like Qwen3.8) carry a huge lookup dictionary of word combos. Keeping it in RAM makes replies faster; leaving it on SSD saves ~36 GiB of RAM.",

@@ -136,8 +136,9 @@ size_t gemm_required_scratch_bytes(
 size_t gemm_swiglu_required_scratch_bytes(
     uint32_t N,
     uint32_t K,
-    uint32_t T) noexcept {
-    const size_t one_mat = gemm_required_scratch_bytes(N, K, T, 0);
+    uint32_t T,
+    uint32_t split_k_override) noexcept {
+    const size_t one_mat = gemm_required_scratch_bytes(N, K, T, split_k_override);
     return one_mat * 2u;
 }
 
@@ -147,7 +148,8 @@ size_t gemm_qkvg_required_scratch_bytes(
     uint32_t N_v,
     uint32_t N_gate,
     uint32_t K,
-    uint32_t T) noexcept {
+    uint32_t T,
+    uint32_t split_k_override) noexcept {
     if (K == 0 || T == 0) {
         return 0;
     }
@@ -155,7 +157,7 @@ size_t gemm_qkvg_required_scratch_bytes(
     if (total_n == 0) {
         return 0;
     }
-    const uint32_t split_k = select_gemm_split_k(total_n, K, T, 0);
+    const uint32_t split_k = select_gemm_split_k(total_n, K, T, split_k_override);
     if (split_k <= 1u) {
         return 0;
     }
@@ -256,7 +258,8 @@ core::Status gemm_swiglu_f16_in_f16_out(
     void* y_f16,
     uint32_t T,
     void* scratch,
-    size_t scratch_bytes) {
+    size_t scratch_bytes,
+    uint32_t split_k_override) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     if (!stream.valid() || !W_gate.valid() || !W_up.valid() || x_f16 == nullptr || y_f16 == nullptr) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_swiglu: invalid arguments");
@@ -271,8 +274,8 @@ core::Status gemm_swiglu_f16_in_f16_out(
         return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_swiglu: quant not compiled");
     }
 
-    const uint32_t split_k = select_gemm_split_k(W_gate.rows, W_gate.cols, T, 0);
-    const size_t   req     = gemm_swiglu_required_scratch_bytes(W_gate.rows, W_gate.cols, T);
+    const uint32_t split_k = select_gemm_split_k(W_gate.rows, W_gate.cols, T, split_k_override);
+    const size_t   req     = gemm_swiglu_required_scratch_bytes(W_gate.rows, W_gate.cols, T, split_k_override);
     if (req > 0 && (scratch == nullptr || scratch_bytes < req)) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_swiglu: insufficient scratch buffer");
     }
@@ -289,7 +292,7 @@ core::Status gemm_swiglu_f16_in_f16_out(
         return st;
     }
     if (split_k > 1u) {
-        const size_t one_mat_bytes = gemm_required_scratch_bytes(W_gate.rows, W_gate.cols, T, 0);
+        const size_t one_mat_bytes = gemm_required_scratch_bytes(W_gate.rows, W_gate.cols, T, split_k_override);
         const auto*  partials_gate = partials;
         const auto*  partials_up   = reinterpret_cast<const float*>(
             reinterpret_cast<const uint8_t*>(partials) + one_mat_bytes);
@@ -299,7 +302,7 @@ core::Status gemm_swiglu_f16_in_f16_out(
     return core::Status::Ok();
 #else
     (void)stream; (void)W_gate; (void)W_up; (void)x_f16; (void)y_f16;
-    (void)T; (void)scratch; (void)scratch_bytes;
+    (void)T; (void)scratch; (void)scratch_bytes; (void)split_k_override;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_swiglu requires VALINOR_ENABLE_HIP=ON");
 #endif
 }
@@ -317,7 +320,8 @@ core::Status gemm_qkvg_f16_in_f16_out(
     void* y_gate_opt,
     uint32_t T,
     void* scratch,
-    size_t scratch_bytes) {
+    size_t scratch_bytes,
+    uint32_t split_k_override) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     if (!stream.valid() || !W_q.valid() || !W_k.valid() || !W_v.valid() ||
         x_f16 == nullptr || y_q == nullptr || y_k == nullptr || y_v == nullptr) {
@@ -352,8 +356,8 @@ core::Status gemm_qkvg_f16_in_f16_out(
     }
 
     const uint32_t n_gate  = has_gate ? W_gate_opt->rows : 0u;
-    const uint32_t split_k = select_gemm_split_k(total_n, K, T, 0);
-    const size_t   req     = gemm_qkvg_required_scratch_bytes(W_q.rows, W_k.rows, W_v.rows, n_gate, K, T);
+    const uint32_t split_k = select_gemm_split_k(total_n, K, T, split_k_override);
+    const size_t   req     = gemm_qkvg_required_scratch_bytes(W_q.rows, W_k.rows, W_v.rows, n_gate, K, T, split_k_override);
     if (req > 0 && (scratch == nullptr || scratch_bytes < req)) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_qkvg: insufficient scratch buffer");
     }
@@ -411,7 +415,7 @@ core::Status gemm_qkvg_f16_in_f16_out(
 #else
     (void)stream; (void)W_q; (void)W_k; (void)W_v; (void)W_gate_opt;
     (void)x_f16; (void)y_q; (void)y_k; (void)y_v; (void)y_gate_opt;
-    (void)T; (void)scratch; (void)scratch_bytes;
+    (void)T; (void)scratch; (void)scratch_bytes; (void)split_k_override;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_qkvg requires VALINOR_ENABLE_HIP=ON");
 #endif
 }

@@ -77,6 +77,10 @@ public:
     [[nodiscard]] bool     is_evicted() const noexcept override { return false; }
     [[nodiscard]] uint64_t resident_vram_bytes() const noexcept override { return 0u; }
 
+    void set_max_draft_len(uint32_t max_len) noexcept {
+        cfg_.max_draft_len = (max_len < DraftTree::kMaxNodes) ? max_len : (DraftTree::kMaxNodes - 1u);
+    }
+
     [[nodiscard]] const SuffixDrafterConfig& config() const noexcept { return cfg_; }
     [[nodiscard]] SuffixDrafterStats         stats() const noexcept { return stats_; }
     [[nodiscard]] uint32_t                   history_size() const noexcept { return history_len_; }
@@ -152,13 +156,19 @@ public:
     [[nodiscard]] bool     is_evicted() const noexcept override;
     [[nodiscard]] uint64_t resident_vram_bytes() const noexcept override;
 
+    void set_suffix_enabled(bool enabled) noexcept { suffix_enabled_ = enabled; }
+    [[nodiscard]] bool suffix_enabled() const noexcept { return suffix_enabled_; }
+    [[nodiscard]] SuffixDrafter* suffix_drafter() const noexcept { return suffix_; }
+    [[nodiscard]] IDrafter*      neural_drafter() const noexcept { return neural_; }
+
     [[nodiscard]] CompositeDrafterStats stats() const noexcept { return stats_; }
 
 private:
-    SuffixDrafter*         suffix_ = nullptr;
-    IDrafter*              neural_ = nullptr;
+    SuffixDrafter*         suffix_         = nullptr;
+    IDrafter*              neural_         = nullptr;
     CompositeDrafterConfig cfg_{};
     CompositeDrafterStats  stats_{};
+    bool                   suffix_enabled_ = true;
 };
 
 } // namespace valinor::engine::spec

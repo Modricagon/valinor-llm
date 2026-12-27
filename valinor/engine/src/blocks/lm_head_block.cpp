@@ -24,11 +24,11 @@ core::Status LmHeadBlock::validate() const {
     return core::Status::Ok();
 }
 
-size_t LmHeadBlock::required_gemm_scratch_bytes(uint32_t T) const noexcept {
+size_t LmHeadBlock::required_gemm_scratch_bytes(uint32_t T, uint32_t split_k_override) const noexcept {
     if (!has_local_work() || T == 0u) {
         return 0u;
     }
-    return kernels::gemm_required_scratch_bytes(cfg_.vocab_local, cfg_.hidden_size, T);
+    return kernels::gemm_required_scratch_bytes(cfg_.vocab_local, cfg_.hidden_size, T, split_k_override);
 }
 
 size_t LmHeadBlock::required_vtopk_scratch_bytes(uint32_t T) const noexcept {
@@ -53,6 +53,9 @@ core::Status LmHeadBlock::forward_local_logits_and_vtopk(
         if (in.residual_f32 == nullptr || in.norm_f16_buf == nullptr) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "LmHeadBlock: null residual/norm buffer");
         }
+        bench::RooflineProfiler::ScopedGpuPhase prof(
+            in.profiler, stream, bench::Phase::Norm,
+            static_cast<uint64_t>(in.T) * cfg_.hidden_size * (sizeof(float) + sizeof(uint16_t)));
         if (auto st = kernels::launch_rmsnorm_f32_to_f16(
                 stream,
                 in.residual_f32,
@@ -66,16 +69,21 @@ core::Status LmHeadBlock::forward_local_logits_and_vtopk(
     }
 
     // 2. Split-row LM head GEMM -> FP32 local logits [T, vocab_local]
-    if (auto st = kernels::gemm_f16_in_f32_out(
-            stream,
-            weights_.W_lm_head,
-            in.norm_f16_buf,
-            in.logits_local_f32,
-            in.T,
-            in.gemm_scratch,
-            in.gemm_scratch_bytes,
-            false); !st.ok()) {
-        return st;
+    {
+        bench::RooflineProfiler::ScopedGpuPhase prof(
+            in.profiler, stream, bench::Phase::Gemm, weights_.W_lm_head.total_bytes());
+        if (auto st = kernels::gemm_f16_in_f32_out(
+                stream,
+                weights_.W_lm_head,
+                in.norm_f16_buf,
+                in.logits_local_f32,
+                in.T,
+                in.gemm_scratch,
+                in.gemm_scratch_bytes,
+                false,
+                in.split_k_override); !st.ok()) {
+            return st;
+        }
     }
 
     if (in.lora_hook != nullptr) {
@@ -118,6 +126,9 @@ core::Status LmHeadBlock::forward_local_logits_and_vtopk(
 
     // 5. Local exact Top-K + exact LSE (zero full-vocab D2H!)
     if (in.vtopk_local_dev != nullptr) {
+        bench::RooflineProfiler::ScopedGpuPhase prof(
+            in.profiler, stream, bench::Phase::Sample,
+            static_cast<uint64_t>(in.T) * cfg_.vocab_local * sizeof(float));
         kernels::VTopKLocalParams vp{};
         vp.logits_f32    = in.logits_local_f32;
         vp.out_rows_dev  = in.vtopk_local_dev;

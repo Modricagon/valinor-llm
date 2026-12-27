@@ -309,9 +309,17 @@ void ServerScheduler::execute_control(ControlOp& op) {
         if (op.actions.loop_count_changed) {
             st = runner_->set_loop_count(rc.loop_count);
         }
+        if (op.actions.profile_roofline_changed) {
+            if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
+                muse->set_profile_roofline(rc.profile_roofline);
+            }
+        }
     }
 
     if (op.actions.reset_metrics) {
+        if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
+            muse->reset_roofline_profile();
+        }
         const auto tel = runner_ ? runner_->telemetry() : engine::RunnerTelemetry{};
         std::lock_guard<std::mutex> lk(state_mu_);
         cached_tel_             = tel;
@@ -748,6 +756,12 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         for (const auto& rv : tel.rank_vram) {
             m.vram_used_bytes  += rv.total_vram_used_bytes;
             m.vram_total_bytes += rv.total_vram_capacity_bytes;
+        }
+    }
+    if (const auto* muse = dynamic_cast<const engine::models::MuseGlimmerRunner*>(runner_.get())) {
+        const auto rsnap = muse->roofline_profiler().snapshot();
+        if (rsnap.enabled || rsnap.total_ms > 0.0) {
+            m.roofline_profile = rsnap;
         }
     }
     return m;

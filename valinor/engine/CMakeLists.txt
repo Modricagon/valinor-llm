@@ -33,6 +33,11 @@ add_library(valinor_engine STATIC
     src/spec/grammar_sampler.cpp
     src/spec/dflash2_drafter.cpp
     src/vocab/tokenizer.cpp
+    src/bench/roofline_profiler.cpp
+    src/bench/bench_runner.cpp
+    src/bench/bench_runner_gpu.cpp
+    src/bench/auto_tuner.cpp
+    src/bench/auto_tuner_gpu.cpp
 )
 
 add_library(valinor::engine ALIAS valinor_engine)

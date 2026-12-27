@@ -94,6 +94,7 @@ void ValinorLogState::reset_for_start() {
     phase                = ValinorServerPhase::LOADING;
     listening_url.clear();
     last_error.clear();
+    detected_engine.clear();
     current_pp_tps       = 0.0;
     current_tg_tps       = 0.0;
     is_live_pp           = false;
@@ -130,6 +131,7 @@ void ValinorLogState::mark_stopped() {
     flush_pending();
     active_requests.clear();
     phase              = ValinorServerPhase::STOPPED;
+    detected_engine.clear();
     is_live_pp         = false;
     is_live_tg         = false;
     is_live_vision     = false;
@@ -170,8 +172,20 @@ bool ValinorLogState::flush_pending() {
 bool ValinorLogState::feed_line(const std::string & line, const std::string & hhmmss_now) {
     bool changed = false;
 
-    // 1. Server listening / model loaded
-    const size_t listen_pos = line.find("listening on http");
+    // 0. Detect Valinor Native engine tag from startup logs
+    if (line.find("engine=valinor-native") != std::string::npos ||
+        line.find("[valinor-server]") != std::string::npos) {
+        if (detected_engine != "valinor-native") {
+            detected_engine = "valinor-native";
+            changed = true;
+        }
+    }
+
+    // 1. Server listening / model loaded (both Classic llama-server and Native valinor-server)
+    size_t listen_pos = line.find("listening on http");
+    if (listen_pos == std::string::npos) {
+        listen_pos = line.find("listening=http");
+    }
     if (listen_pos != std::string::npos) {
         const size_t url_start = line.find("http", listen_pos);
         if (url_start != std::string::npos) {
@@ -192,6 +206,8 @@ bool ValinorLogState::feed_line(const std::string & line, const std::string & hh
     // 2. Fatal errors
     if (line.find("exiting due to") != std::string::npos ||
         line.find("failed to load model") != std::string::npos ||
+        line.find("model load failed") != std::string::npos ||
+        line.find("bind failed") != std::string::npos ||
         line.find("error: ") != std::string::npos) {
         last_error = line;
         changed = true;

@@ -1,0 +1,989 @@
+#include <doctest.h>
+
+#include "valinor/core/autopilot.hpp"
+#include "valinor/core/gguf.hpp"
+#include "valinor/core/hw_probe.hpp"
+#include "valinor/core/sys_interfaces.hpp"
+#include "valinor/engine/bench/auto_tuner.hpp"
+#include "valinor/engine/bench/bench_runner.hpp"
+#include "valinor/engine/bench/roofline_profiler.hpp"
+#include "valinor/engine/runtime/hip_raii.hpp"
+#include "valinor/engine/vocab/tokenizer.hpp"
+#include "valinor/server/protocol.hpp"
+#include "valinor/server/reconfigure.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using namespace valinor;
+using namespace valinor::core;
+using namespace valinor::engine::bench;
+
+class InMemoryEnv final : public IEnvProvider {
+public:
+    void set(std::string k, std::string v) { vars_[std::move(k)] = std::move(v); }
+    std::optional<std::string> get(std::string_view name) const override {
+        auto it = vars_.find(std::string(name));
+        return it == vars_.end() ? std::nullopt : std::optional<std::string>(it->second);
+    }
+private:
+    std::unordered_map<std::string, std::string> vars_;
+};
+
+class InMemoryFs final : public IFileSystem {
+public:
+    bool exists(const std::filesystem::path& p) const override {
+        return files_.find(p.generic_string()) != files_.end();
+    }
+    bool is_regular_file(const std::filesystem::path& p) const override {
+        return exists(p);
+    }
+    Result<uint64_t> file_size(const std::filesystem::path& p) const override {
+        auto it = files_.find(p.generic_string());
+        if (it == files_.end()) return Status::Error(ErrorCode::NotFound, "not found");
+        return static_cast<uint64_t>(it->second.size());
+    }
+    Result<int64_t> mtime_ns(const std::filesystem::path& p) const override {
+        if (!exists(p)) return Status::Error(ErrorCode::NotFound, "not found");
+        return int64_t{1000};
+    }
+    Result<std::vector<uint8_t>> read_all(const std::filesystem::path& p) const override {
+        auto it = files_.find(p.generic_string());
+        if (it == files_.end()) return Status::Error(ErrorCode::NotFound, "not found");
+        return it->second;
+    }
+    Result<std::vector<uint8_t>> read_range(
+        const std::filesystem::path& p, uint64_t offset, size_t size) const override {
+        auto it = files_.find(p.generic_string());
+        if (it == files_.end()) return Status::Error(ErrorCode::NotFound, "not found");
+        if (offset >= it->second.size()) return std::vector<uint8_t>{};
+        const size_t n = std::min(size, it->second.size() - static_cast<size_t>(offset));
+        return std::vector<uint8_t>(
+            it->second.begin() + static_cast<std::ptrdiff_t>(offset),
+            it->second.begin() + static_cast<std::ptrdiff_t>(offset + n));
+    }
+    Status write_all(const std::filesystem::path& p, std::span<const uint8_t> data) const override {
+        files_[p.generic_string()].assign(data.begin(), data.end());
+        return Status::Ok();
+    }
+    Status create_directories(const std::filesystem::path&) const override {
+        if (fail_writes) return Status::Error(ErrorCode::IoError, "simulated mkdir fail");
+        return Status::Ok();
+    }
+    bool remove_file(const std::filesystem::path& p) const override {
+        return files_.erase(p.generic_string()) > 0u;
+    }
+
+    bool fail_writes = false;
+
+    std::string read_text(const std::filesystem::path& p) const {
+        auto r = read_all(p);
+        if (!r.ok()) return {};
+        return std::string(reinterpret_cast<const char*>(r.value().data()), r.value().size());
+    }
+
+private:
+    mutable std::map<std::string, std::vector<uint8_t>> files_;
+};
+
+HardwareSnapshot make_rdna4_single_gpu_hw() {
+    HardwareSnapshot hw{};
+    hw.probed        = true;
+    hw.is_windows    = true;
+    hw.cpu_cores     = 16u;
+    hw.ram_total_mib = 65536u;
+    hw.ram_avail_mib = 48000u;
+    GpuDeviceInfo g{};
+    g.device_index       = 0;
+    g.rocm_ordinal       = 0;
+    g.gfx_target_version = 120001u;
+    g.arch               = classify_gfx_version(120001u);
+    g.name               = "Radeon RX 9070 XT";
+    g.is_discrete        = true;
+    g.render_accessible  = true;
+    g.vram_total_mib     = 16384u;
+    g.vram_used_mib      = 1024u;
+    g.vram_free_mib      = 15360u;
+    g.vram_budget_mib    = 15360u;
+    g.is_free            = is_gpu_free_for_plan(g);
+    hw.gpus.push_back(g);
+    return hw;
+}
+
+GgufModelSummary make_muse_summary(uint64_t header_hash = 0x1122334455667788ULL) {
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    GgufModelSummary m{};
+    m.architecture          = "muse-glimmer";
+    m.model_name            = "Muse-Glimmer-1.5-30B-Q4_K_M";
+    m.header_hash           = header_hash;
+    m.block_count           = 52u;
+    m.embedding_length      = 4096u;
+    m.head_count            = 32u;
+    m.head_count_kv         = 2u;
+    m.context_length        = 131072u;
+    m.vocab_size            = 131072u;
+    m.dense_bytes           = 14900ULL * kMiB;
+    m.q4k_dense_bytes       = 13800ULL * kMiB;
+    m.total_tensor_bytes    = m.dense_bytes;
+    m.dominant_weight_quant = GgufQuantType::Q4_K;
+    return m;
+}
+
+GgufModelSummary make_dflash2_summary(uint64_t header_hash = 0xAABBCCDDEEFF0011ULL) {
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    GgufModelSummary d{};
+    d.architecture          = "dflash2";
+    d.model_name            = "Muse-Glimmer-1.5-DFlash2-Q4_K_M";
+    d.header_hash           = header_hash;
+    d.draft_kind            = DraftKind::DFlash2;
+    d.block_count           = 5u;
+    d.embedding_length      = 4096u;
+    d.head_count            = 32u;
+    d.head_count_kv         = 2u;
+    d.vocab_size            = 131072u;
+    d.dense_bytes           = 1200ULL * kMiB;
+    d.total_tensor_bytes    = d.dense_bytes;
+    d.dominant_weight_quant = GgufQuantType::Q4_K;
+    return d;
+}
+
+} // namespace
+
+// ===========================================================================
+// 1. RooflineProfiler — Pure CPU Aggregation, Ring Wrap, Zero-Overhead & JSON
+// ===========================================================================
+TEST_CASE("WP1.9 CPU: RooflineProfiler Phase Names, Disabled Zero-Overhead & Stats") {
+    CHECK(phase_name(Phase::Gemm)      == "GEMM");
+    CHECK(phase_name(Phase::Attention) == "Attention");
+    CHECK(phase_name(Phase::Norm)      == "Norm");
+    CHECK(phase_name(Phase::TpP2p)     == "TP_P2P");
+    CHECK(phase_name(Phase::Draft)     == "Draft");
+    CHECK(phase_name(Phase::Sample)    == "Sample");
+    CHECK(phase_name(Phase::Other)     == "Other");
+    CHECK(phase_name(Phase::Count)     == "Other");
+
+    RooflineProfiler prof;
+    CHECK_FALSE(prof.is_enabled());
+    CHECK(prof.peak_gddr_gbps() == doctest::Approx(0.0));
+    CHECK(prof.gpu_event_capacity() == 0u);
+    CHECK(prof.pending_gpu_events() == 0u);
+
+    // Negative/zero peak bandwidth clamped to 0.
+    prof.set_peak_gddr_gbps(-100.0);
+    CHECK(prof.peak_gddr_gbps() == doctest::Approx(0.0));
+
+    // Disabled ScopedHostPhase & nullptr ScopedHostPhase record zero samples.
+    {
+        RooflineProfiler::ScopedHostPhase s_null(nullptr, Phase::Other, 1024u);
+        RooflineProfiler::ScopedHostPhase s_off(&prof, Phase::Gemm, 4096u);
+    }
+
+    // Disabled GPU phase helpers are safe zero-overhead no-ops.
+    engine::runtime::HipStream empty_stream;
+    CHECK(prof.begin_gpu_phase(empty_stream, Phase::Gemm, 1024u) == -1);
+    prof.end_gpu_phase(empty_stream, -1);
+    prof.flush_gpu_events();
+
+    auto snap_empty = prof.snapshot();
+    CHECK_FALSE(snap_empty.enabled);
+    CHECK(snap_empty.total_ms == doctest::Approx(0.0));
+    CHECK(snap_empty.phases[0].calls == 0u);
+
+    // Empty percentile helper edge cases.
+    std::vector<double> vals;
+    CHECK(compute_percentile_ms(vals, 50.0) == doctest::Approx(0.0));
+    vals = {3.5};
+    CHECK(compute_percentile_ms(vals, 50.0) == doctest::Approx(3.5));
+    vals = {1.0, 2.0, 3.0, 4.0, 5.0};
+    CHECK(compute_percentile_ms(vals, -5.0) == doctest::Approx(1.0));
+    CHECK(compute_percentile_ms(vals, 120.0) == doctest::Approx(5.0));
+    CHECK(compute_percentile_ms(vals, 50.0) == doctest::Approx(3.0));
+
+    // Enable profiler with 640 GB/s peak GDDR bandwidth.
+    prof.set_enabled(true);
+    prof.set_peak_gddr_gbps(640.0);
+    CHECK(prof.is_enabled());
+    CHECK(prof.peak_gddr_gbps() == doctest::Approx(640.0));
+
+    // Non-finite & negative durations ignored cleanly; Phase::Count clamps safely to Other.
+    prof.record_sample(Phase::Gemm, -1.0, 100u);
+    prof.record_sample(Phase::Gemm, std::numeric_limits<double>::quiet_NaN(), 100u);
+    prof.record_sample(Phase::Gemm, std::numeric_limits<double>::infinity(), 100u);
+    CHECK(prof.snapshot().total_ms == doctest::Approx(0.0));
+
+    // Out-of-range Phase::Count maps safely into Phase::Other bucket without UB.
+    prof.record_sample(Phase::Count, 0.25, 250u);
+    CHECK(prof.snapshot().phases[static_cast<size_t>(Phase::Other)].calls == 1u);
+    prof.reset();
+    CHECK(prof.snapshot().total_ms == doctest::Approx(0.0));
+
+    // Record known samples across multiple phases.
+    // 1.0 GB in 2.0 ms = 500 GB/s => 500/640 = 78.125% roofline.
+    constexpr uint64_t kOneGb = 1000000000ULL;
+    prof.record_sample(Phase::Gemm, 1.0, kOneGb / 2u);
+    prof.record_sample(Phase::Gemm, 3.0, kOneGb + kOneGb / 2u);
+    prof.record_sample(Phase::Attention, 0.5, 100000000ULL);
+    prof.record_sample(Phase::Norm, 0.25, 25000000ULL);
+    prof.record_sample(Phase::TpP2p, 0.15, 0u);
+    prof.record_sample(Phase::Draft, 0.80, 160000000ULL);
+    prof.record_sample(Phase::Sample, 0.30, 0u);
+
+    {
+        RooflineProfiler::ScopedHostPhase s_other(&prof, Phase::Other, 1000u);
+    }
+
+    const auto snap = prof.snapshot();
+    CHECK(snap.enabled);
+    CHECK(snap.peak_gddr_gbps == doctest::Approx(640.0));
+    CHECK(snap.total_ms >= 6.0);
+
+    const auto& gemm = snap.phases[static_cast<size_t>(Phase::Gemm)];
+    CHECK(gemm.calls == 2u);
+    CHECK(gemm.total_ms == doctest::Approx(4.0));
+    CHECK(gemm.min_ms == doctest::Approx(1.0));
+    CHECK(gemm.max_ms == doctest::Approx(3.0));
+    CHECK(gemm.p50_ms == doctest::Approx(2.0));
+    CHECK(gemm.theoretical_bytes == 2u * kOneGb);
+    CHECK(gemm.achieved_gbps == doctest::Approx(500.0).epsilon(0.001));
+    CHECK(gemm.roofline_pct == doctest::Approx(78.125).epsilon(0.001));
+    CHECK(gemm.share_pct > 50.0);
+
+    const auto& other = snap.phases[static_cast<size_t>(Phase::Other)];
+    CHECK(other.calls == 1u);
+    CHECK(other.theoretical_bytes == 1000u);
+
+    // Format text & JSON outputs and verify round-trip fields.
+    const std::string txt = prof.format_summary_text();
+    CHECK(txt.find("Valinor Live Roofline Profile") != std::string::npos);
+    CHECK(txt.find("GEMM") != std::string::npos);
+    CHECK(txt.find("Attention") != std::string::npos);
+    CHECK(txt.find("640.00 GB/s") != std::string::npos);
+
+    const auto j = nlohmann::json::parse(prof.to_json());
+    CHECK(j.at("enabled").get<bool>());
+    CHECK(j.at("peak_gddr_gbps").get<double>() == doctest::Approx(640.0));
+    CHECK(j.at("phases").at("GEMM").at("calls").get<uint64_t>() == 2u);
+    CHECK(j.at("phases").at("GEMM").at("achieved_gbps").get<double>() == doctest::Approx(500.0).epsilon(0.01));
+    CHECK(j.at("phases").at("GEMM").at("roofline_pct").get<double>() == doctest::Approx(78.125).epsilon(0.01));
+    CHECK(j.at("phases").at("Attention").at("calls").get<uint64_t>() == 1u);
+    CHECK(j.at("phases").at("Draft").at("calls").get<uint64_t>() == 1u);
+
+    // Ring buffer wrap (> kMaxStoredSamplesPerPhase) preserves exact call count & min/max.
+    prof.reset();
+    CHECK(prof.is_enabled());
+    CHECK(prof.peak_gddr_gbps() == doctest::Approx(640.0));
+    CHECK(prof.snapshot().total_ms == doctest::Approx(0.0));
+
+    for (uint32_t i = 0u; i < 4200u; ++i) {
+        const double ms = 0.5 + static_cast<double>(i % 100u) * 0.01;
+        prof.record_sample(Phase::Gemm, ms, 1000u);
+    }
+    const auto wrap_snap = prof.snapshot();
+    const auto& g2 = wrap_snap.phases[static_cast<size_t>(Phase::Gemm)];
+    CHECK(g2.calls == 4200u);
+    CHECK(g2.min_ms == doctest::Approx(0.5));
+    CHECK(g2.max_ms == doctest::Approx(1.49));
+    CHECK(g2.p50_ms >= 0.95);
+    CHECK(g2.p99_ms >= 1.45);
+}
+
+// ===========================================================================
+// 2. BenchRunner — Pure CPU Helpers, Clamping, Weighted Math & Markdown/JSON
+// ===========================================================================
+TEST_CASE("WP1.9 CPU: BenchRunner Prompts, Scales, Clamping & Weighted Summary") {
+    CHECK(bench_scale_name(BenchScale::Standard) == "standard");
+    CHECK(bench_scale_name(BenchScale::Quick)    == "quick");
+    CHECK(bench_scale_name(BenchScale::Toy)      == "toy");
+
+    CHECK(parse_bench_scale("standard") == BenchScale::Standard);
+    CHECK(parse_bench_scale("QUICK")    == BenchScale::Quick);
+    CHECK(parse_bench_scale("Toy")      == BenchScale::Toy);
+    CHECK_FALSE(parse_bench_scale("invalid").has_value());
+
+    const auto prompts = builtin_bench_prompts();
+    REQUIRE(prompts.size() == 5u);
+    CHECK(prompts[0].category == "code");
+    CHECK(prompts[1].category == "math");
+    CHECK(prompts[2].category == "json");
+    CHECK(prompts[3].category == "file_edit");
+    CHECK(prompts[4].category == "chat");
+    for (const auto& p : prompts) {
+        CHECK_FALSE(p.prompt_text.empty());
+        CHECK(p.weight > 0.0);
+    }
+
+    // CSV parsing (valid & invalid cases)
+    auto ok_csv = parse_prefill_lengths_csv("2048, 8192, 16384, 32768");
+    REQUIRE(ok_csv.ok());
+    CHECK(ok_csv.value() == std::vector<uint32_t>{2048u, 8192u, 16384u, 32768u});
+
+    CHECK_FALSE(parse_prefill_lengths_csv("").ok());
+    CHECK_FALSE(parse_prefill_lengths_csv("0,128").ok());
+    CHECK_FALSE(parse_prefill_lengths_csv("128,abc").ok());
+
+    // Prefill length resolution & clamping
+    BenchConfig cfg{};
+    cfg.scale = BenchScale::Standard;
+    CHECK(resolve_prefill_lengths(cfg, 65536u) == std::vector<uint32_t>{2048u, 8192u, 16384u, 32768u});
+    CHECK(resolve_prefill_lengths(cfg, 10000u) == std::vector<uint32_t>{2048u, 8192u});
+
+    // Small toy context clamps gracefully below max_ctx.
+    auto small_lens = resolve_prefill_lengths(cfg, 256u);
+    REQUIRE_FALSE(small_lens.empty());
+    for (uint32_t l : small_lens) {
+        CHECK(l < 256u);
+    }
+
+    // Toy scale default is {32, 64}.
+    cfg.scale = BenchScale::Toy;
+    CHECK(resolve_prefill_lengths(cfg, 256u) == std::vector<uint32_t>{32u, 64u});
+
+    // Explicit lengths exceeding max_ctx are dropped, sorted, and deduplicated.
+    cfg.prefill_lengths = {512u, 64u, 64u, 128u};
+    auto clamped = resolve_prefill_lengths(cfg, 200u);
+    CHECK(clamped == std::vector<uint32_t>{64u, 128u});
+
+    // Skip prefill sweep
+    cfg.skip_prefill_sweep = true;
+    CHECK(resolve_prefill_lengths(cfg, 65536u).empty());
+
+    // Decode token resolution (clamped to max_ctx - 32)
+    BenchConfig dcfg{};
+    dcfg.scale = BenchScale::Standard;
+    CHECK(resolve_decode_tokens(dcfg, 4096u) == 128u);
+    dcfg.scale = BenchScale::Quick;
+    CHECK(resolve_decode_tokens(dcfg, 4096u) == 64u);
+    dcfg.scale = BenchScale::Toy;
+    CHECK(resolve_decode_tokens(dcfg, 4096u) == 16u);
+    dcfg.decode_tokens_override = 200u;
+    CHECK(resolve_decode_tokens(dcfg, 128u) == 96u);
+
+    // Prompt encoding & cold prefill token builder
+    auto enc = encode_bench_prompt(nullptr, "hello world", 512u, 12u, 32u, 3u);
+    CHECK(enc.size() >= 12u);
+    CHECK(enc.size() <= 32u);
+    for (int32_t tid : enc) {
+        CHECK(tid >= 1);
+        CHECK(tid < 512);
+    }
+
+    auto pre1 = build_cold_prefill_tokens(64u, 512u);
+    auto pre2 = build_cold_prefill_tokens(64u, 512u);
+    CHECK(pre1 == pre2);
+    CHECK(pre1.size() == 64u);
+    CHECK(build_cold_prefill_tokens(0u, 512u).empty());
+
+    // Weighted summary math
+    CHECK(compute_weighted_bench_summary({}, 0u, 0.0).weighted_decode_tok_s == doctest::Approx(0.0));
+
+    std::vector<CategoryBenchResult> cats;
+    CategoryBenchResult c1{};
+    c1.category            = "code";
+    c1.weight              = 1.5;
+    c1.prompt_tokens       = 40u;
+    c1.generated_tokens    = 128u;
+    c1.updates             = 32u;
+    c1.ttft_ms             = 20.0;
+    c1.decode_ms           = 1000.0;
+    c1.decode_tok_s        = 128.0;
+    c1.tok_per_update      = 4.0;
+    c1.update_p50_ms       = 30.0;
+    c1.update_p99_ms       = 35.0;
+    c1.update_latencies_ms = {28.0, 30.0, 32.0, 35.0};
+    cats.push_back(c1);
+
+    CategoryBenchResult c2{};
+    c2.category            = "chat";
+    c2.weight              = 0.5;
+    c2.prompt_tokens       = 30u;
+    c2.generated_tokens    = 128u;
+    c2.updates             = 64u;
+    c2.ttft_ms             = 10.0;
+    c2.decode_ms           = 2000.0;
+    c2.decode_tok_s        = 64.0;
+    c2.tok_per_update      = 2.0;
+    c2.update_p50_ms       = 31.0;
+    c2.update_p99_ms       = 34.0;
+    c2.update_latencies_ms = {29.0, 31.0, 34.0};
+    cats.push_back(c2);
+
+    const uint64_t active_bytes = 16000000000ULL; // 16 GB per update
+    const auto sum = compute_weighted_bench_summary(cats, active_bytes, 640.0);
+    // Weighted tok/s = (128*1.5 + 64*0.5) / 2.0 = 112.0; overall tok/upd = 256 / 96 = 2.6667
+    CHECK(sum.weighted_decode_tok_s == doctest::Approx(112.0));
+    CHECK(sum.peak_decode_tok_s == doctest::Approx(128.0));
+    CHECK(sum.peak_category == "code");
+    CHECK(sum.weighted_tok_per_upd == doctest::Approx(256.0 / 96.0));
+    CHECK(sum.mean_ttft_ms == doctest::Approx(15.0));
+    CHECK(sum.total_generated_tokens == 256u);
+    CHECK(sum.total_updates == 96u);
+    // 96 updates * 16 GB / 3.0 s = 512 GB/s => 512 / 640 = 80.0%
+    CHECK(sum.achieved_gbps == doctest::Approx(512.0).epsilon(0.001));
+    CHECK(sum.roofline_pct == doctest::Approx(80.0).epsilon(0.001));
+
+    // Report formatting (Text, HARDWARE-REPORTS.md Markdown & JSON persistence)
+    BenchReport rep{};
+    rep.model_name          = "Muse-Glimmer-1.5-30B-Q4_K_M";
+    rep.architecture        = "muse-glimmer";
+    rep.hardware_label      = "RX 9070 XT 16 GiB (gfx1201)";
+    rep.quant_label         = "Q4_K_M";
+    rep.drafter_label       = "DFlash2";
+    rep.date_label          = "2026-12-27";
+    rep.scale               = BenchScale::Quick;
+    rep.world_size          = 1u;
+    rep.max_ctx             = 32768u;
+    rep.speculative_active  = true;
+    rep.active_weight_bytes = active_bytes;
+    rep.peak_gddr_gbps      = 640.0;
+    rep.categories          = cats;
+    rep.prefill             = {
+        {2048u,  400.0,  5120.0},
+        {8192u,  1700.0, 4818.8},
+        {16384u, 3600.0, 4551.1},
+        {32768u, 7800.0, 4201.0},
+    };
+    rep.summary = sum;
+
+    RooflineProfiler prof;
+    prof.set_enabled(true);
+    prof.set_peak_gddr_gbps(640.0);
+    prof.record_sample(Phase::Gemm, 10.0, 5000000000ULL);
+    prof.record_sample(Phase::Attention, 2.0, 400000000ULL);
+    rep.roofline = prof.snapshot();
+
+    const std::string text = format_bench_report_text(rep);
+    CHECK(text.find("Valinor Native Built-In Benchmark") != std::string::npos);
+    CHECK(text.find("112.0 tok/s") != std::string::npos);
+    CHECK(text.find("Valinor Live Roofline Profile") != std::string::npos);
+
+    const std::string md = format_bench_report_markdown(rep);
+    CHECK(md.find("| Hardware Config (GPU(s), RAM, PCIe Gen, CPU) | Quant(s) Tested | Decode (Weighted Avg / Peak) | Prefill (by Prompt Size) | Commit / Date |") != std::string::npos);
+    CHECK(md.find("RX 9070 XT 16 GiB (gfx1201)") != std::string::npos);
+    CHECK(md.find("`2k`: **5,120**") != std::string::npos);
+    CHECK(md.find("#### Per-Phase Roofline Breakdown") != std::string::npos);
+    CHECK(md.find("| GEMM |") != std::string::npos);
+
+    const std::string js = bench_report_to_json(rep);
+    const auto parsed = nlohmann::json::parse(js);
+    CHECK(parsed.at("engine").get<std::string>() == "valinor-native");
+    CHECK(parsed.at("categories").size() == 2u);
+    CHECK(parsed.at("prefill").size() == 4u);
+    CHECK(parsed.at("summary").at("weighted_decode_tok_s").get<double>() == doctest::Approx(112.0));
+    CHECK(parsed.at("roofline_profile").at("phases").at("GEMM").at("calls").get<uint64_t>() == 1u);
+
+    InMemoryFs mfs;
+    const std::filesystem::path out_p = "/tmp/bench_out.json";
+    CHECK(save_bench_report_json(out_p, rep, &mfs).ok());
+    const std::string rb = mfs.read_text(out_p);
+    REQUIRE_FALSE(rb.empty());
+    CHECK(nlohmann::json::parse(rb).at("model_name").get<std::string>() == rep.model_name);
+}
+
+// ===========================================================================
+// 3. AutoTuner — Coordinate Descent, Pruning, Sanity Guard, TP & Autopilot
+// ===========================================================================
+TEST_CASE("WP1.9 CPU: AutoTuner Coordinate Descent, Pruning, Sanity Guard & Autopilot Precedence") {
+    const auto hw    = make_rdna4_single_gpu_hw();
+    const auto model = make_muse_summary();
+    const auto draft = make_dflash2_summary();
+
+    // Compute exact hardware signature matching core::Autopilot.
+    AutopilotInput init_in{};
+    init_in.hw      = hw;
+    init_in.model   = model;
+    init_in.drafter = draft;
+    const auto base_plan = plan_autopilot(init_in);
+    REQUIRE(base_plan.supported);
+    REQUIRE_FALSE(base_plan.hardware_signature.empty());
+
+    AutoTuneConfig cfg{};
+    cfg.hardware_signature   = base_plan.hardware_signature;
+    cfg.model_header_hash    = model.header_hash;
+    cfg.drafter_header_hash  = draft.header_hash;
+    cfg.model_name           = model.model_name;
+    cfg.world_size           = 1u;
+    cfg.has_drafter          = true;
+    cfg.has_suffix_drafter   = true;
+    cfg.prune_drop_threshold = 0.25;
+    cfg.max_vram_bytes       = 15ULL * 1024ULL * 1024ULL * 1024ULL;
+    cfg.config_dir           = "/valinor_cfg";
+    cfg.baseline.gemm_split_k        = 0;
+    cfg.baseline.draft_n_max         = 7;
+    cfg.baseline.tree_alpha          = 0.7;
+    cfg.baseline.tree_min_p          = 0.02;
+    cfg.baseline.suffix_lookup_depth = 4;
+
+    const std::vector<int32_t> golden_tokens = {10, 20, 30, 40, 50, 60};
+
+    // Synthetic objective peaking at (split_k=2, draft_n_max=11, alpha=0.5, min_p=0.05, suffix=12).
+    // Also injects:
+    //  - NaN/non-finite rejection on split_k==4
+    //  - Greedy token mismatch rejection on draft_n_max==15
+    //  - Severe throughput drop (>25%) on tree_min_p==0.0 to exercise smart axis-tail pruning
+    //  - VRAM limit violation on suffix_lookup_depth==0
+    AutoTuneEvalFn eval = [&](const AutoTuneCandidate& c) -> AutoTuneProbeMetrics {
+        AutoTuneProbeMetrics m{};
+        m.greedy_tokens    = golden_tokens;
+        m.vram_used_bytes  = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+        m.vram_limit_bytes = cfg.max_vram_bytes;
+        m.outputs_finite   = true;
+        m.vram_safe        = true;
+        m.ttft_ms          = 18.0;
+
+        if (c.gemm_split_k == 4) {
+            m.outputs_finite = false;
+            m.decode_tok_s   = 250.0;
+            return m;
+        }
+        if (c.draft_n_max == 15) {
+            m.greedy_tokens[2] = 999; // Corrupt greedy output -> must be rejected!
+            m.decode_tok_s     = 300.0;
+            return m;
+        }
+        if (c.suffix_lookup_depth == 0) {
+            m.vram_used_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL; // Exceeds max_vram_bytes!
+            m.decode_tok_s    = 280.0;
+            return m;
+        }
+
+        double score = 100.0;
+        if (c.gemm_split_k == 2) score += 20.0;
+        else if (c.gemm_split_k == 1) score -= 5.0;
+
+        if (c.draft_n_max == 11) score += 25.0;
+        else if (c.draft_n_max == 4) score -= 10.0;
+
+        if (std::abs(c.tree_alpha - 0.5) < 1e-6) score += 10.0;
+        else if (std::abs(c.tree_alpha - 1.0) < 1e-6) score -= 8.0;
+
+        if (std::abs(c.tree_min_p - 0.0) < 1e-6) score *= 0.60; // >25% drop -> triggers prune on axis!
+        else if (std::abs(c.tree_min_p - 0.05) < 1e-6) score += 8.0;
+
+        if (c.suffix_lookup_depth == 12) score += 7.0;
+        else if (c.suffix_lookup_depth == 8) score += 3.0;
+
+        m.decode_tok_s   = score;
+        m.tok_per_update = 1.0 + static_cast<double>(c.draft_n_max) * 0.25;
+        m.p50_ms         = 1000.0 / score;
+        m.p99_ms         = m.p50_ms * 1.2;
+        return m;
+    };
+
+    // Custom grid order so 0.05 comes before 0.0 (avoiding pruning 0.05) and 0.01 comes after 0.0 (gets pruned!).
+    cfg.grid_tree_min_p = {0.02, 0.05, 0.0, 0.01};
+
+    InMemoryFs mfs;
+    auto res = run_auto_tune(cfg, eval, &mfs);
+    REQUIRE_MESSAGE(res.ok(), res.status().to_string());
+    const auto& rep = res.value();
+
+    CHECK(rep.disk_reloads == 0u);
+    CHECK(rep.trials_evaluated >= 8u);
+    CHECK(rep.trials_rejected >= 3u); // split_k=4 (NaN), draft_n_max=15 (mismatch), suffix=0 (VRAM)
+    CHECK(rep.trials_pruned >= 1u);   // tree_min_p=0.01 pruned after 0.0 dropped >25%
+    CHECK(rep.winner.candidate.gemm_split_k == 2);
+    CHECK(rep.winner.candidate.draft_n_max == 11);
+    CHECK(rep.winner.candidate.tree_alpha == doctest::Approx(0.5));
+    CHECK(rep.winner.candidate.tree_min_p == doctest::Approx(0.05));
+    CHECK(rep.winner.candidate.suffix_lookup_depth == 12);
+    CHECK(rep.speedup_pct == doctest::Approx(70.0).epsilon(0.01));
+
+    const auto expected_path = tuned_profile_path(
+        cfg.config_dir, cfg.hardware_signature, cfg.model_header_hash, cfg.drafter_header_hash);
+    CHECK(rep.saved_profile_path == expected_path);
+    CHECK(mfs.exists(expected_path));
+
+    // Verify ranked report formatting & JSON serialization.
+    const std::string txt = format_auto_tune_report_text(rep);
+    CHECK(txt.find("Valinor Native Live Auto-Tuner") != std::string::npos);
+    CHECK(txt.find("Disk Reloads: 0") != std::string::npos);
+    CHECK(txt.find("Winner:") != std::string::npos);
+    CHECK(txt.find("REJECT") != std::string::npos);
+
+    const auto j = nlohmann::json::parse(auto_tune_report_to_json(rep));
+    CHECK(j.at("disk_reloads").get<uint32_t>() == 0u);
+    CHECK(j.at("winner").at("candidate").at("draft_n_max").get<int32_t>() == 11);
+    CHECK(j.at("winner").at("candidate").at("gemm_split_k").get<int32_t>() == 2);
+    CHECK(j.at("trials_rejected").get<uint32_t>() >= 3u);
+
+    // -----------------------------------------------------------------------
+    // Verify Autopilot auto-loads saved profile AND enforces strict precedence:
+    //   CLI > Env > Tuned Profile > Autopilot > Default
+    // -----------------------------------------------------------------------
+    AutopilotInput ap_in{};
+    ap_in.hw         = hw;
+    ap_in.model      = model;
+    ap_in.drafter    = draft;
+    ap_in.config_dir = cfg.config_dir;
+
+    // 1) Pure Tuned Profile load (no env, no CLI)
+    const auto plan_tuned = plan_autopilot(ap_in, &mfs);
+    CHECK(plan_tuned.tuned_profile_applied);
+    CHECK(plan_tuned.tuned_profile_key == rep.profile_key);
+    CHECK(plan_tuned.draft_n_max == 11);
+    CHECK(plan_tuned.src_draft_n_max == SettingSource::TunedProfile);
+    CHECK(plan_tuned.tree_alpha == doctest::Approx(0.5));
+    CHECK(plan_tuned.src_tree_alpha == SettingSource::TunedProfile);
+    CHECK(plan_tuned.tree_min_p == doctest::Approx(0.05));
+    CHECK(plan_tuned.src_tree_min_p == SettingSource::TunedProfile);
+    CHECK(plan_tuned.suffix_lookup_depth == 12);
+    CHECK(plan_tuned.src_suffix_depth == SettingSource::TunedProfile);
+    CHECK(plan_tuned.gemm_split_k == 2);
+    CHECK(plan_tuned.src_gemm_split_k == SettingSource::TunedProfile);
+
+    const std::string ap_txt = format_autopilot_plan_text(plan_tuned);
+    CHECK(ap_txt.find("tuned_profile=" + rep.profile_key) != std::string::npos);
+    CHECK(ap_txt.find("tuned-profile") != std::string::npos);
+    const auto ap_json = nlohmann::json::parse(format_autopilot_plan_json(plan_tuned));
+    CHECK(ap_json.at("tuned_profile_applied").get<bool>());
+    CHECK(ap_json.at("gemm_split_k").get<int32_t>() == 2);
+    CHECK(ap_json.at("gemm_split_k_source").get<std::string>() == "tuned-profile");
+    CHECK(ap_json.at("suffix_lookup_depth").get<int32_t>() == 12);
+
+    // 2) Env overrides Tuned Profile, while non-overridden fields stay TunedProfile.
+    InMemoryEnv env;
+    env.set("VALINOR_DRAFT_N_MAX", "5");
+    env.set("VALINOR_GEMM_SPLIT_K", "1");
+    env.set("VALINOR_SUFFIX_DEPTH", "6");
+    env.set("VALINOR_TREE_ALPHA", "0.85");
+    env.set("VALINOR_TREE_MIN_P", "0.03");
+
+    ap_in.overrides = parse_user_overrides({"valinor-engine"}, env);
+    const auto plan_env = plan_autopilot(ap_in, &mfs);
+    CHECK(plan_env.tuned_profile_applied);
+    CHECK(plan_env.draft_n_max == 5);
+    CHECK(plan_env.src_draft_n_max == SettingSource::Env);
+    CHECK(plan_env.gemm_split_k == 1);
+    CHECK(plan_env.src_gemm_split_k == SettingSource::Env);
+    CHECK(plan_env.suffix_lookup_depth == 6);
+    CHECK(plan_env.src_suffix_depth == SettingSource::Env);
+    CHECK(plan_env.tree_alpha == doctest::Approx(0.85));
+    CHECK(plan_env.src_tree_alpha == SettingSource::Env);
+    CHECK(plan_env.tree_min_p == doctest::Approx(0.03));
+    CHECK(plan_env.src_tree_min_p == SettingSource::Env);
+
+    // 3) CLI overrides Env AND Tuned Profile!
+    ap_in.overrides = parse_user_overrides(
+        {"valinor-engine",
+         "--spec-draft-n-max", "9",
+         "--gemm-split-k", "3",
+         "--suffix-depth", "10",
+         "--tree-alpha", "0.6",
+         "--tree-min-p", "0.01"},
+        env);
+    const auto plan_cli = plan_autopilot(ap_in, &mfs);
+    CHECK(plan_cli.draft_n_max == 9);
+    CHECK(plan_cli.src_draft_n_max == SettingSource::Cli);
+    CHECK(plan_cli.gemm_split_k == 3);
+    CHECK(plan_cli.src_gemm_split_k == SettingSource::Cli);
+    CHECK(plan_cli.suffix_lookup_depth == 10);
+    CHECK(plan_cli.src_suffix_depth == SettingSource::Cli);
+    CHECK(plan_cli.tree_alpha == doctest::Approx(0.6));
+    CHECK(plan_cli.src_tree_alpha == SettingSource::Cli);
+    CHECK(plan_cli.tree_min_p == doctest::Approx(0.01));
+    CHECK(plan_cli.src_tree_min_p == SettingSource::Cli);
+}
+
+TEST_CASE("WP1.9 CPU: AutoTuner Multi-GPU TP Balance Sweep & Error Edge Cases") {
+    // Missing evaluator error
+    AutoTuneConfig cfg{};
+    cfg.hardware_signature = "2x-rdna3";
+    cfg.model_header_hash  = 0xCAFEBABEULL;
+    cfg.world_size         = 2u;
+    cfg.quick_mode         = true;
+    cfg.baseline.shard_weights = {0.5, 0.5};
+
+    CHECK_FALSE(run_auto_tune(cfg, AutoTuneEvalFn{}).ok());
+
+    // Failing baseline error (eval_error, non-finite, zero tok/s)
+    auto fail_err = run_auto_tune(cfg, [](const AutoTuneCandidate&) {
+        AutoTuneProbeMetrics m{};
+        m.eval_error = "simulated OOM";
+        return m;
+    });
+    CHECK_FALSE(fail_err.ok());
+
+    auto fail_nan = run_auto_tune(cfg, [](const AutoTuneCandidate&) {
+        AutoTuneProbeMetrics m{};
+        m.outputs_finite = false;
+        m.decode_tok_s   = 50.0;
+        return m;
+    });
+    CHECK_FALSE(fail_nan.ok());
+
+    // Multi-GPU asymmetric shard balance perturbation finds better 0.55/0.45 split.
+    AutoTuneEvalFn tp_eval = [](const AutoTuneCandidate& c) -> AutoTuneProbeMetrics {
+        AutoTuneProbeMetrics m{};
+        m.greedy_tokens = {1, 2, 3, 4};
+        double w0 = c.shard_weights.empty() ? 0.5 : c.shard_weights[0];
+        // Peak at w0 = 0.55
+        const double dist = std::abs(w0 - 0.55);
+        m.decode_tok_s    = 140.0 - dist * 200.0;
+        m.p50_ms          = 1000.0 / m.decode_tok_s;
+        m.p99_ms          = m.p50_ms * 1.1;
+        m.ttft_ms         = 12.0;
+        return m;
+    };
+
+    auto tp_res = run_auto_tune(cfg, tp_eval);
+    REQUIRE_MESSAGE(tp_res.ok(), tp_res.status().to_string());
+    REQUIRE(tp_res.value().winner.candidate.shard_weights.size() == 2u);
+    CHECK(tp_res.value().winner.candidate.shard_weights[0] == doctest::Approx(0.55).epsilon(0.01));
+    CHECK(tp_res.value().winner.candidate.shard_weights[1] == doctest::Approx(0.45).epsilon(0.01));
+    CHECK(tp_res.value().winner.candidate.compact_label().find("tp=") != std::string::npos);
+
+    // default_config_dir fallback hierarchy
+    InMemoryEnv env;
+    env.set("VALINOR_CONFIG_DIR", "/custom/valinor");
+    CHECK(default_config_dir(env) == std::filesystem::path("/custom/valinor"));
+
+    InMemoryEnv env_xdg;
+    env_xdg.set("XDG_CONFIG_HOME", "/home/u/.cfg");
+    CHECK(default_config_dir(env_xdg) == std::filesystem::path("/home/u/.cfg/valinor"));
+
+    InMemoryEnv env_empty;
+    CHECK(default_config_dir(env_empty) == std::filesystem::path(".valinor"));
+}
+
+// ===========================================================================
+// 4. Server Reconfigure & Snapshot Roofline Profiler Toggle (Pure CPU)
+// ===========================================================================
+TEST_CASE("WP1.9 CPU: /dev/reconfigure profile_roofline & /api/snapshot Roofline Field") {
+    server::RuntimeConfigStore store;
+    server::RuntimeConfigSnapshot init{};
+    init.dev_reconfigure_enabled = true;
+    store.reset(init);
+    CHECK_FALSE(store.snapshot().profile_roofline);
+
+    auto r1 = store.apply_json(nlohmann::json::parse(R"({"profile_roofline": true})"));
+    REQUIRE(r1.ok());
+    CHECK(r1.value().profile_roofline_changed);
+    CHECK(store.snapshot().profile_roofline);
+
+    // Setting same value does not re-trigger change flag.
+    auto r2 = store.apply_json(nlohmann::json::parse(R"({"profile_roofline": true})"));
+    REQUIRE(r2.ok());
+    CHECK_FALSE(r2.value().profile_roofline_changed);
+
+    // Turning off triggers change flag.
+    auto r3 = store.apply_json(nlohmann::json::parse(R"({"profile_roofline": false})"));
+    REQUIRE(r3.ok());
+    CHECK(r3.value().profile_roofline_changed);
+    CHECK_FALSE(store.snapshot().profile_roofline);
+
+    // Invalid type rejected cleanly.
+    CHECK_FALSE(store.apply_json(nlohmann::json::parse(R"({"profile_roofline": "yes"})")).ok());
+
+    // Snapshot JSON embeds roofline_profile object cleanly.
+    RooflineProfiler prof;
+    prof.set_enabled(true);
+    prof.set_peak_gddr_gbps(640.0);
+    prof.record_sample(Phase::Gemm, 4.5, 1000000000ULL);
+    server::ServerMetricsSnapshot snap{};
+    snap.model_id         = "toy-muse";
+    snap.roofline_profile = prof.snapshot();
+    const auto j = server::format_snapshot_json(snap);
+    CHECK(j.at("engine").get<std::string>() == "valinor-native");
+    CHECK(j.at("roofline_profile").at("enabled").get<bool>());
+    CHECK(j.at("roofline_profile").at("phases").at("GEMM").at("calls").get<int>() == 1);
+}
+
+// ===========================================================================
+// 5. Edge Cases & Branch Thoroughness (Roofline, Bench, AutoTuner, Autopilot)
+// ===========================================================================
+TEST_CASE("WP1.9 CPU: Edge Cases for Roofline, BenchRunner, AutoTuner & Autopilot") {
+    // 1. RooflineProfiler CPU event stubs, ScopedGpuPhase, disabled formatting & 0ms sample
+    RooflineProfiler prof;
+    CHECK(prof.reserve_gpu_events(16u, 0).ok());
+    CHECK(prof.format_summary_text().find("Enabled: no") != std::string::npos);
+
+    engine::runtime::HipStream empty_stream;
+    {
+        RooflineProfiler::ScopedGpuPhase g_off(&prof, empty_stream, Phase::Gemm, 64u);
+    }
+    prof.set_enabled(true);
+    {
+        RooflineProfiler::ScopedGpuPhase g_on(&prof, empty_stream, Phase::Gemm, 64u);
+    }
+    prof.record_sample(Phase::Gemm, 0.0, 1000u);
+    const auto s0 = prof.snapshot();
+    CHECK(s0.phases[static_cast<size_t>(Phase::Gemm)].achieved_gbps == doctest::Approx(0.0));
+
+    // 2. BenchRunner scale aliases, tiny max_ctx fallback, real tokenizer encoding, no-drafter Markdown & FS error
+    CHECK(parse_bench_scale("std")  == BenchScale::Standard);
+    CHECK(parse_bench_scale("fast") == BenchScale::Quick);
+    CHECK(parse_bench_scale("tiny") == BenchScale::Toy);
+
+    auto skip_empty = parse_prefill_lengths_csv("128,,256");
+    REQUIRE(skip_empty.ok());
+    CHECK(skip_empty.value() == std::vector<uint32_t>{128u, 256u});
+    CHECK_FALSE(parse_prefill_lengths_csv("-4").ok());
+    CHECK_FALSE(parse_prefill_lengths_csv("99999999999999999999999").ok());
+
+    BenchConfig tiny_cfg{};
+    tiny_cfg.prefill_lengths = {0u, 500u};
+    auto tiny_res = resolve_prefill_lengths(tiny_cfg, 16u);
+    CHECK_FALSE(tiny_res.empty());
+
+    BenchConfig tiny_def{};
+    tiny_def.scale = BenchScale::Standard;
+    auto tiny_def_res = resolve_prefill_lengths(tiny_def, 12u);
+    CHECK_FALSE(tiny_def_res.empty());
+
+    // Build a real 300-token tokenizer and encode + clamp prompt tokens.
+    engine::vocab::TokenizerSpec tspec{};
+    tspec.model         = engine::vocab::TokenizerModel::ByteBpe;
+    tspec.pre_tokenizer = engine::vocab::PreTokenizerKind::DefaultGpt2;
+    tspec.tokens.resize(300u);
+    for (uint32_t i = 0u; i < 300u; ++i) {
+        if (i == 0u) tspec.tokens[i] = "<bos>";
+        else if (i >= 32u && i < 127u) tspec.tokens[i] = std::string(1u, static_cast<char>(i));
+        else tspec.tokens[i] = "tok_" + std::to_string(i);
+    }
+    tspec.bos_token_id = 0;
+    auto tok_r = engine::vocab::Tokenizer::from_spec(std::move(tspec));
+    REQUIRE(tok_r.ok());
+    auto encoded = encode_bench_prompt(&tok_r.value(), "Write C++20 code for Valinor Native!", 100u, 8u, 10u, 1u);
+    CHECK(encoded.size() == 10u);
+    for (int32_t tid : encoded) {
+        CHECK(tid >= 0);
+        CHECK(tid < 100);
+    }
+
+    // No-drafter / empty-prefill / empty-labels report formatting + failing FS error propagation
+    BenchReport bare{};
+    bare.model_name         = "BareModel";
+    bare.architecture       = "muse-glimmer";
+    bare.max_ctx            = 1500u; // >=1024 and non-multiple of 1024 exercises format_ctx_label
+    bare.speculative_active = false;
+    CategoryBenchResult bc{};
+    bc.category         = "code";
+    bc.weight           = 0.0; // exercises non-positive weight fallback
+    bc.generated_tokens = 0u;
+    bc.updates          = 0u;  // exercises total_updates==0 & total_decode_ms==0
+    bc.decode_ms        = 0.0;
+    bc.decode_tok_s     = 50.0;
+    bare.categories.push_back(bc);
+    bare.summary = compute_weighted_bench_summary(bare.categories, 0u, 0.0);
+    bare.summary.peak_category.clear();
+    const std::string bare_md = format_bench_report_markdown(bare);
+    CHECK(bare_md.find("no drafter") != std::string::npos);
+    CHECK(bare_md.find("—") != std::string::npos);
+    CHECK(format_bench_report_text(bare).find("BareModel") != std::string::npos);
+
+    // Speculative active with empty drafter_label + tiny max_ctx decode clamping
+    bare.speculative_active = true;
+    bare.drafter_label.clear();
+    CHECK(format_bench_report_markdown(bare).find("Speculative") != std::string::npos);
+    CHECK(resolve_decode_tokens(tiny_def, 16u) >= 1u);
+
+    // Tokenizer with < 256 tokens and empty prompt fallback
+    engine::vocab::TokenizerSpec small_tspec{};
+    small_tspec.model         = engine::vocab::TokenizerModel::ByteBpe;
+    small_tspec.pre_tokenizer = engine::vocab::PreTokenizerKind::DefaultGpt2;
+    small_tspec.tokens        = {"<bos>", "a", "b", "c"};
+    auto small_tok = engine::vocab::Tokenizer::from_spec(std::move(small_tspec));
+    REQUIRE(small_tok.ok());
+    CHECK(encode_bench_prompt(&small_tok.value(), "abc", 64u, 8u, 16u, 0u).size() == 8u);
+    CHECK(encode_bench_prompt(&tok_r.value(), "", 100u, 8u, 16u, 0u).size() == 8u);
+
+    // Save with no parent path (relative filename) + failing FS error propagation
+    InMemoryFs ok_fs;
+    CHECK(save_bench_report_json("bare_out.json", bare, &ok_fs).ok());
+    InMemoryFs fail_fs;
+    fail_fs.fail_writes = true;
+    CHECK_FALSE(save_bench_report_json("/fail/out.json", bare, &fail_fs).ok());
+
+    // 3. AutoTuner edge cases: non-positive/NaN throughput/latency, vram_safe=false, custom grids, empty saved path
+    AutoTuneCandidate ca{}, cb{};
+    ca.shard_weights = {0.5, 0.5};
+    cb.shard_weights = {1.0};
+    CHECK_FALSE(ca == cb);
+
+    AutoTuneConfig at_cfg{};
+    at_cfg.hardware_signature = "2x-rdna4";
+    at_cfg.model_header_hash  = 0x123456ULL;
+    at_cfg.world_size         = 2u;
+    at_cfg.has_drafter        = true;
+    at_cfg.has_suffix_drafter = true;
+    at_cfg.quick_mode         = true;
+    at_cfg.max_vram_bytes     = 0u; // exercises vram_limit_bytes fallback
+    at_cfg.config_dir         = "/fail_at";
+
+    int call_idx = 0;
+    AutoTuneEvalFn edge_eval = [&](const AutoTuneCandidate&) -> AutoTuneProbeMetrics {
+        AutoTuneProbeMetrics m{};
+        m.greedy_tokens    = {1, 2, 3};
+        m.vram_used_bytes  = 1000u;
+        m.vram_limit_bytes = 2000u;
+        const int k = call_idx++;
+        if (k == 1) { m.decode_tok_s = std::numeric_limits<double>::quiet_NaN(); return m; }
+        if (k == 2) { m.decode_tok_s = 100.0; m.p50_ms = -1.0; return m; }
+        if (k == 3) { m.decode_tok_s = 100.0; m.p50_ms = 5.0; m.p99_ms = std::numeric_limits<double>::infinity(); return m; }
+        if (k == 4) { m.decode_tok_s = 100.0; m.vram_safe = false; return m; }
+        if (k == 5) { m.eval_error = "transient error"; return m; }
+        m.decode_tok_s = 100.0 + static_cast<double>(k);
+        m.p50_ms       = 5.0;
+        m.p99_ms       = 6.0;
+        return m;
+    };
+    // FS error propagates cleanly when persisting profile
+    CHECK_FALSE(run_auto_tune(at_cfg, edge_eval, &fail_fs).ok());
+
+    // Custom grids (quick_mode = false, no config_dir -> empty saved_profile_path formatting)
+    at_cfg.quick_mode        = false;
+    at_cfg.config_dir.clear();
+    at_cfg.world_size        = 1u;
+    at_cfg.grid_gemm_split_k = {0, 2};
+    at_cfg.grid_draft_n_max  = {7, 11};
+    at_cfg.grid_tree_alpha   = {0.7, 0.5};
+    at_cfg.grid_suffix_depth = {4, 8};
+    auto ok_def = run_auto_tune(at_cfg, [&](const AutoTuneCandidate&) {
+        AutoTuneProbeMetrics m{};
+        m.greedy_tokens = {1, 2};
+        m.decode_tok_s  = 100.0;
+        m.p50_ms        = 10.0;
+        m.p99_ms        = 11.0;
+        return m;
+    });
+    REQUIRE(ok_def.ok());
+    CHECK(ok_def.value().saved_profile_path.empty());
+    CHECK(format_auto_tune_report_text(ok_def.value()).find("Saved Profile:") == std::string::npos);
+
+    // 4. Autopilot default_config_dir LOCALAPPDATA/HOME + load_tuned_profile malformed JSON
+    InMemoryEnv env_la;
+    env_la.set("LOCALAPPDATA", "C:/Users/Test/AppData/Local");
+    CHECK(default_config_dir(env_la) == std::filesystem::path("C:/Users/Test/AppData/Local/Valinor"));
+
+    InMemoryEnv env_home;
+    env_home.set("HOME", "/home/alice");
+    CHECK(default_config_dir(env_home) == std::filesystem::path("/home/alice/.config/valinor"));
+
+    InMemoryEnv env_blanks;
+    env_blanks.set("VALINOR_CONFIG_DIR", "");
+    env_blanks.set("XDG_CONFIG_HOME", "");
+    env_blanks.set("LOCALAPPDATA", "");
+    env_blanks.set("HOME", "");
+    CHECK(default_config_dir(env_blanks) == std::filesystem::path(".valinor"));
+
+    InMemoryFs bad_fs;
+    const std::string bad_arr = "[]";
+    const std::string bad_obj = R"({"n_batch":1024})";
+    (void)bad_fs.write_all("/bad_arr.json", std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(bad_arr.data()), bad_arr.size()));
+    (void)bad_fs.write_all("/bad_obj.json", std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(bad_obj.data()), bad_obj.size()));
+    CHECK_FALSE(load_tuned_profile("/bad_arr.json", &bad_fs).ok());
+    CHECK_FALSE(load_tuned_profile("/bad_obj.json", &bad_fs).ok());
+}

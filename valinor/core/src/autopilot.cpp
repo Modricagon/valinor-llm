@@ -63,6 +63,20 @@ bool parse_i64_token(std::string_view s, int64_t& out) noexcept {
     return true;
 }
 
+bool parse_f64_token(std::string_view s, double& out) noexcept {
+    if (s.empty()) {
+        return false;
+    }
+    std::string tmp(s);
+    char* end = nullptr;
+    const double v = std::strtod(tmp.c_str(), &end);
+    if (end == tmp.c_str() || !std::isfinite(v)) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
 double kv_bytes_per_elem(KvDtype dt) noexcept {
     switch (dt) {
         case KvDtype::F16: return 2.0;
@@ -284,6 +298,15 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
             if (src) *src = SettingSource::Env;
         }
     };
+    auto env_f64 = [&](std::string_view name, std::optional<double>& dst, SettingSource& src) {
+        if (auto v = env.get(name); v.has_value()) {
+            double d = 0.0;
+            if (parse_f64_token(*v, d)) {
+                dst = d;
+                src = SettingSource::Env;
+            }
+        }
+    };
     auto env_kv = [&](std::string_view name, std::optional<KvDtype>& dst, SettingSource& src) {
         if (auto v = env.get(name); v.has_value()) {
             if (auto dt = parse_kv_dtype(*v); dt.has_value()) {
@@ -314,6 +337,10 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
     env_i32("VALINOR_SPEC_PREFILL_EVICT", ov.spec_prefill_evict_tokens, &ov.src_spec_evict);
     env_bool("VALINOR_MMPROJ_LAZY_GPU", ov.mmproj_lazy_gpu, &ov.src_mmproj_lazy);
     env_i32("VALINOR_DRAFT_N_MAX", ov.draft_n_max, &ov.src_draft_n_max);
+    env_f64("VALINOR_TREE_ALPHA", ov.tree_alpha, ov.src_tree_alpha);
+    env_f64("VALINOR_TREE_MIN_P", ov.tree_min_p, ov.src_tree_min_p);
+    env_i32("VALINOR_SUFFIX_DEPTH", ov.suffix_lookup_depth, &ov.src_suffix_depth);
+    env_i32("VALINOR_GEMM_SPLIT_K", ov.gemm_split_k, &ov.src_gemm_split_k);
     env_i32("VALINOR_MOE_TAIL_SKIP", ov.moe_tail_skip, &ov.src_tail_skip);
     env_i32("VALINOR_LOOP_COUNT", ov.loop_count);
 
@@ -355,6 +382,15 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
             if (auto n = take_i64(min_val); n.has_value()) {
                 dst = *n;
                 src = SettingSource::Cli;
+            }
+        };
+        auto cli_f64 = [&](double min_val, std::optional<double>& dst, SettingSource& src) {
+            if (auto v = take_value(); v.has_value()) {
+                double d = 0.0;
+                if (parse_f64_token(*v, d) && d >= min_val) {
+                    dst = d;
+                    src = SettingSource::Cli;
+                }
             }
         };
         auto cli_kv = [&](std::optional<KvDtype>& dst, SettingSource& src) {
@@ -443,6 +479,14 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
             cli_i32(0, ov.mmproj_gpu_ttl_sec);
         } else if (key == "--spec-draft-n-max") {
             cli_i32(0, ov.draft_n_max, &ov.src_draft_n_max);
+        } else if (key == "--tree-alpha") {
+            cli_f64(0.0, ov.tree_alpha, ov.src_tree_alpha);
+        } else if (key == "--tree-min-p") {
+            cli_f64(0.0, ov.tree_min_p, ov.src_tree_min_p);
+        } else if (key == "--suffix-depth") {
+            cli_i32(0, ov.suffix_lookup_depth, &ov.src_suffix_depth);
+        } else if (key == "--gemm-split-k") {
+            cli_i32(0, ov.gemm_split_k, &ov.src_gemm_split_k);
         } else if (key == "--moe-tail-skip") {
             cli_i32(0, ov.moe_tail_skip, &ov.src_tail_skip);
         } else if (key == "--loop-count") {
@@ -453,10 +497,46 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
     return ov;
 }
 
+std::string compute_tuned_profile_key(
+    const std::string& hardware_signature,
+    uint64_t model_header_hash,
+    uint64_t drafter_header_hash) {
+    std::ostringstream oss;
+    oss << hardware_signature
+        << "_m" << std::hex << std::setfill('0') << std::setw(16) << model_header_hash
+        << "_d" << std::setw(16) << drafter_header_hash;
+    return oss.str();
+}
+
 std::filesystem::path tuned_profile_path(
     const std::filesystem::path& config_dir,
     const std::string& hardware_signature) {
     return config_dir / "tuned-profiles" / (hardware_signature + ".json");
+}
+
+std::filesystem::path tuned_profile_path(
+    const std::filesystem::path& config_dir,
+    const std::string& hardware_signature,
+    uint64_t model_header_hash,
+    uint64_t drafter_header_hash) {
+    return config_dir / "tuned-profiles" /
+           (compute_tuned_profile_key(hardware_signature, model_header_hash, drafter_header_hash) + ".json");
+}
+
+std::filesystem::path default_config_dir(const IEnvProvider& env) {
+    if (auto v = env.get("VALINOR_CONFIG_DIR"); v.has_value() && !v->empty()) {
+        return std::filesystem::path(*v);
+    }
+    if (auto v = env.get("XDG_CONFIG_HOME"); v.has_value() && !v->empty()) {
+        return std::filesystem::path(*v) / "valinor";
+    }
+    if (auto v = env.get("LOCALAPPDATA"); v.has_value() && !v->empty()) {
+        return std::filesystem::path(*v) / "Valinor";
+    }
+    if (auto v = env.get("HOME"); v.has_value() && !v->empty()) {
+        return std::filesystem::path(*v) / ".config" / "valinor";
+    }
+    return std::filesystem::path(".valinor");
 }
 
 Result<TunedProfile> load_tuned_profile(
@@ -503,9 +583,15 @@ Result<TunedProfile> load_tuned_profile(
     read_opt_i32("draft_n_max", tp.draft_n_max);
     read_opt_f64("tree_alpha", tp.tree_alpha);
     read_opt_f64("tree_min_p", tp.tree_min_p);
+    read_opt_i32("suffix_lookup_depth", tp.suffix_lookup_depth);
+    read_opt_i32("gemm_split_k", tp.gemm_split_k);
     read_opt_i32("moe_tail_skip", tp.moe_tail_skip);
     read_vec_f64("shard_weights", tp.shard_weights);
     read_vec_f64("expert_pcts", tp.expert_pcts);
+    tp.model_name          = j.value("model_name", std::string{});
+    tp.baseline_decode_tps = j.value("baseline_decode_tps", 0.0);
+    tp.tuned_decode_tps    = j.value("tuned_decode_tps", 0.0);
+    tp.speedup_pct         = j.value("speedup_pct", 0.0);
     return tp;
 }
 
@@ -524,14 +610,20 @@ Status save_tuned_profile(
     j["hardware_signature"]  = profile.hardware_signature;
     j["model_header_hash"]   = profile.model_header_hash;
     j["drafter_header_hash"] = profile.drafter_header_hash;
-    if (profile.n_batch.has_value())       j["n_batch"]       = *profile.n_batch;
-    if (profile.n_ubatch.has_value())      j["n_ubatch"]      = *profile.n_ubatch;
-    if (profile.draft_n_max.has_value())   j["draft_n_max"]   = *profile.draft_n_max;
-    if (profile.tree_alpha.has_value())    j["tree_alpha"]    = *profile.tree_alpha;
-    if (profile.tree_min_p.has_value())    j["tree_min_p"]    = *profile.tree_min_p;
-    if (profile.moe_tail_skip.has_value()) j["moe_tail_skip"] = *profile.moe_tail_skip;
-    if (!profile.shard_weights.empty())    j["shard_weights"] = profile.shard_weights;
-    if (!profile.expert_pcts.empty())      j["expert_pcts"]   = profile.expert_pcts;
+    if (profile.n_batch.has_value())             j["n_batch"]             = *profile.n_batch;
+    if (profile.n_ubatch.has_value())            j["n_ubatch"]            = *profile.n_ubatch;
+    if (profile.draft_n_max.has_value())         j["draft_n_max"]         = *profile.draft_n_max;
+    if (profile.tree_alpha.has_value())          j["tree_alpha"]          = *profile.tree_alpha;
+    if (profile.tree_min_p.has_value())          j["tree_min_p"]          = *profile.tree_min_p;
+    if (profile.suffix_lookup_depth.has_value()) j["suffix_lookup_depth"] = *profile.suffix_lookup_depth;
+    if (profile.gemm_split_k.has_value())        j["gemm_split_k"]        = *profile.gemm_split_k;
+    if (profile.moe_tail_skip.has_value())       j["moe_tail_skip"]       = *profile.moe_tail_skip;
+    if (!profile.shard_weights.empty())          j["shard_weights"]       = profile.shard_weights;
+    if (!profile.expert_pcts.empty())            j["expert_pcts"]         = profile.expert_pcts;
+    if (!profile.model_name.empty())             j["model_name"]          = profile.model_name;
+    if (profile.baseline_decode_tps > 0.0)       j["baseline_decode_tps"] = profile.baseline_decode_tps;
+    if (profile.tuned_decode_tps > 0.0)          j["tuned_decode_tps"]    = profile.tuned_decode_tps;
+    if (profile.speedup_pct != 0.0)              j["speedup_pct"]         = profile.speedup_pct;
 
     const std::string text = j.dump(2);
     return fs.write_all(path, std::span<const uint8_t>(
@@ -679,6 +771,14 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         plan.src_mmproj_lazy       = ov.mmproj_lazy_gpu.has_value() ? ov.src_mmproj_lazy : SettingSource::Default;
         plan.draft_n_max           = ov.draft_n_max.value_or(0);
         plan.src_draft_n_max       = ov.draft_n_max.has_value() ? ov.src_draft_n_max : SettingSource::Default;
+        plan.tree_alpha            = ov.tree_alpha.value_or(0.7);
+        plan.src_tree_alpha        = ov.tree_alpha.has_value() ? ov.src_tree_alpha : SettingSource::Default;
+        plan.tree_min_p            = ov.tree_min_p.value_or(0.02);
+        plan.src_tree_min_p        = ov.tree_min_p.has_value() ? ov.src_tree_min_p : SettingSource::Default;
+        plan.suffix_lookup_depth   = ov.suffix_lookup_depth.value_or(0);
+        plan.src_suffix_depth      = ov.suffix_lookup_depth.has_value() ? ov.src_suffix_depth : SettingSource::Default;
+        plan.gemm_split_k          = ov.gemm_split_k.value_or(0);
+        plan.src_gemm_split_k      = ov.gemm_split_k.has_value() ? ov.src_gemm_split_k : SettingSource::Default;
         plan.moe_tail_skip         = ov.moe_tail_skip.value_or(0);
         plan.src_tail_skip         = ov.moe_tail_skip.has_value() ? ov.src_tail_skip : SettingSource::Default;
         plan.notes.push_back("Valinor Autopilot disabled via user override");
@@ -688,21 +788,27 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     plan.active    = true;
     plan.supported = true;
 
-    // 4. Optional Tuned Profile auto-load (matching hardware_signature + model_header_hash).
+    // 4. Optional Tuned Profile auto-load (keyed by hardware_signature + model_header_hash + drafter_header_hash,
+    //    with fallback to legacy hardware_signature.json).
+    const uint64_t draft_hash = input.drafter.has_value() ? input.drafter->header_hash : 0;
+    const std::string expected_profile_key =
+        compute_tuned_profile_key(plan.hardware_signature, model.header_hash, draft_hash);
     std::optional<TunedProfile> active_tuned = input.tuned_profile;
     if (!active_tuned.has_value() && !input.config_dir.empty()) {
-        const auto p = tuned_profile_path(input.config_dir, plan.hardware_signature);
         RealFileSystem real_fs;
         const IFileSystem& fs = fs_ptr ? *fs_ptr : real_fs;
-        if (fs.is_regular_file(p)) {
-            auto loaded = load_tuned_profile(p, &fs);
+        const auto exact_path = tuned_profile_path(
+            input.config_dir, plan.hardware_signature, model.header_hash, draft_hash);
+        const auto legacy_path = tuned_profile_path(input.config_dir, plan.hardware_signature);
+        const auto chosen_path = fs.is_regular_file(exact_path) ? exact_path : legacy_path;
+        if (fs.is_regular_file(chosen_path)) {
+            auto loaded = load_tuned_profile(chosen_path, &fs);
             if (loaded.ok()) {
                 active_tuned = std::move(loaded.value());
             }
         }
     }
     if (active_tuned.has_value()) {
-        const uint64_t draft_hash = input.drafter.has_value() ? input.drafter->header_hash : 0;
         const bool sig_ok   = (active_tuned->hardware_signature == plan.hardware_signature);
         const bool model_ok = (active_tuned->model_header_hash == 0 ||
                                active_tuned->model_header_hash == model.header_hash);
@@ -710,6 +816,10 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                                active_tuned->drafter_header_hash == draft_hash);
         if (!sig_ok || !model_ok || !draft_ok) {
             active_tuned.reset();
+        } else {
+            plan.tuned_profile_applied = true;
+            plan.tuned_profile_key     = expected_profile_key;
+            plan.notes.push_back("Applied tuned profile '" + expected_profile_key + "'");
         }
     }
 
@@ -1358,12 +1468,35 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         auto_draft_n = (model.architecture == "nemochonk") ? 2 : 4;
     }
 
-    const std::optional<int32_t> tuned_draft = active_tuned ? active_tuned->draft_n_max : std::nullopt;
+    auto resolve_f64 = [](const std::optional<double>& ov_v,
+                          SettingSource ov_src,
+                          const std::optional<double>& tuned_v,
+                          double auto_v,
+                          double& out_v,
+                          SettingSource& out_src) {
+        if (ov_v.has_value()) {
+            out_v   = *ov_v;
+            out_src = ov_src;
+        } else if (tuned_v.has_value()) {
+            out_v   = *tuned_v;
+            out_src = SettingSource::TunedProfile;
+        } else {
+            out_v   = auto_v;
+            out_src = SettingSource::Autopilot;
+        }
+    };
+
+    const std::optional<int32_t> tuned_draft  = active_tuned ? active_tuned->draft_n_max : std::nullopt;
+    const std::optional<double>  tuned_alpha  = active_tuned ? active_tuned->tree_alpha : std::nullopt;
+    const std::optional<double>  tuned_min_p  = active_tuned ? active_tuned->tree_min_p : std::nullopt;
+    const std::optional<int32_t> tuned_suffix = active_tuned ? active_tuned->suffix_lookup_depth : std::nullopt;
+    const std::optional<int32_t> tuned_splitk = active_tuned ? active_tuned->gemm_split_k : std::nullopt;
+
     resolve_i32(ov.draft_n_max, ov.src_draft_n_max, tuned_draft, auto_draft_n, plan.draft_n_max, plan.src_draft_n_max);
-    if (active_tuned.has_value()) {
-        if (active_tuned->tree_alpha.has_value()) plan.tree_alpha = *active_tuned->tree_alpha;
-        if (active_tuned->tree_min_p.has_value()) plan.tree_min_p = *active_tuned->tree_min_p;
-    }
+    resolve_f64(ov.tree_alpha, ov.src_tree_alpha, tuned_alpha, 0.7, plan.tree_alpha, plan.src_tree_alpha);
+    resolve_f64(ov.tree_min_p, ov.src_tree_min_p, tuned_min_p, 0.02, plan.tree_min_p, plan.src_tree_min_p);
+    resolve_i32(ov.suffix_lookup_depth, ov.src_suffix_depth, tuned_suffix, 8, plan.suffix_lookup_depth, plan.src_suffix_depth);
+    resolve_i32(ov.gemm_split_k, ov.src_gemm_split_k, tuned_splitk, 0, plan.gemm_split_k, plan.src_gemm_split_k);
 
     // MoE tail skip
     int32_t auto_tail_skip = 0;
@@ -1424,7 +1557,16 @@ std::string format_autopilot_plan_text(const AutopilotPlan& plan) {
         << ", spec_evict=" << plan.spec_prefill_evict_tokens
         << ", mmproj_lazy=" << (plan.mmproj_lazy_gpu ? "on" : "off") << "\n";
     oss << "Speculative:  kind=" << draft_kind_name(plan.draft_kind)
-        << " n_max=" << plan.draft_n_max << " (" << setting_source_name(plan.src_draft_n_max) << ")\n";
+        << " n_max=" << plan.draft_n_max << " (" << setting_source_name(plan.src_draft_n_max) << ")"
+        << " alpha=" << std::fixed << std::setprecision(2) << plan.tree_alpha
+        << " (" << setting_source_name(plan.src_tree_alpha) << ")"
+        << " min_p=" << std::setprecision(3) << plan.tree_min_p
+        << " (" << setting_source_name(plan.src_tree_min_p) << ")"
+        << " suffix=" << plan.suffix_lookup_depth
+        << " (" << setting_source_name(plan.src_suffix_depth) << ")\n";
+    oss << "Kernel:       gemm_split_k=" << plan.gemm_split_k
+        << " (" << setting_source_name(plan.src_gemm_split_k) << ")"
+        << " tuned_profile=" << (plan.tuned_profile_applied ? plan.tuned_profile_key : "none") << "\n";
     for (const auto& n : plan.notes) {
         oss << "Note:         " << n << "\n";
     }
@@ -1468,6 +1610,17 @@ std::string format_autopilot_plan_json(const AutopilotPlan& plan) {
     j["mmproj_lazy_gpu"]     = plan.mmproj_lazy_gpu;
     j["draft_kind"]          = std::string(draft_kind_name(plan.draft_kind));
     j["draft_n_max"]         = plan.draft_n_max;
+    j["draft_n_max_source"]  = std::string(setting_source_name(plan.src_draft_n_max));
+    j["tree_alpha"]          = plan.tree_alpha;
+    j["tree_alpha_source"]   = std::string(setting_source_name(plan.src_tree_alpha));
+    j["tree_min_p"]          = plan.tree_min_p;
+    j["tree_min_p_source"]   = std::string(setting_source_name(plan.src_tree_min_p));
+    j["suffix_lookup_depth"] = plan.suffix_lookup_depth;
+    j["suffix_depth_source"] = std::string(setting_source_name(plan.src_suffix_depth));
+    j["gemm_split_k"]        = plan.gemm_split_k;
+    j["gemm_split_k_source"] = std::string(setting_source_name(plan.src_gemm_split_k));
+    j["tuned_profile_applied"] = plan.tuned_profile_applied;
+    j["tuned_profile_key"]     = plan.tuned_profile_key;
     j["moe_tail_skip"]       = plan.moe_tail_skip;
     j["loop_count"]          = plan.loop_count;
     j["notes"]               = plan.notes;

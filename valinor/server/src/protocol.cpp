@@ -961,19 +961,24 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
             {"vision",           s.has_vision},
         });
     }
-    return nlohmann::json{
-        {"engine",          "valinor-native"},
-        {"model",           m.model_id},
-        {"arch",            m.architecture},
-        {"world_size",      m.world_size},
-        {"queued_requests", m.queued_requests},
-        {"vram_used_bytes", m.vram_used_bytes},
+    nlohmann::json out{
+        {"engine",           "valinor-native"},
+        {"model",            m.model_id},
+        {"arch",             m.architecture},
+        {"world_size",       m.world_size},
+        {"queued_requests",  m.queued_requests},
+        {"vram_used_bytes",  m.vram_used_bytes},
         {"vram_total_bytes", m.vram_total_bytes},
-        {"ram_used_bytes",  m.ram_used_bytes},
-        {"kv_blocks_used",  m.kv_blocks_used},
-        {"kv_blocks_total", m.kv_blocks_total},
-        {"slots",           std::move(slots_arr)},
+        {"ram_used_bytes",   m.ram_used_bytes},
+        {"kv_blocks_used",   m.kv_blocks_used},
+        {"kv_blocks_total",  m.kv_blocks_total},
+        {"slots",            std::move(slots_arr)},
     };
+    if (m.roofline_profile.has_value()) {
+        out["roofline_profile"] = nlohmann::json::parse(
+            engine::bench::format_roofline_json(*m.roofline_profile));
+    }
+    return out;
 }
 
 nlohmann::json format_error_json(std::string_view error_type, std::string_view message) {

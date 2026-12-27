@@ -56,6 +56,7 @@ struct ValinorLogState {
 
     std::string listening_url;
     std::string last_error;
+    std::string detected_engine; // "classic" or "valinor-native"
 
     // Live / most recent throughput readouts
     double current_pp_tps       = 0.0;

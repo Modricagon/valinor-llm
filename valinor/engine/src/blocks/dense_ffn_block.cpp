@@ -26,14 +26,14 @@ core::Status DenseFfnBlock::validate() const {
     return core::Status::Ok();
 }
 
-size_t DenseFfnBlock::required_gemm_scratch_bytes(uint32_t T) const noexcept {
+size_t DenseFfnBlock::required_gemm_scratch_bytes(uint32_t T, uint32_t split_k_override) const noexcept {
     if (!has_local_work() || T == 0u) {
         return 0u;
     }
     const size_t swiglu = kernels::gemm_swiglu_required_scratch_bytes(
-        cfg_.ffn_local_size, cfg_.hidden_size, T);
+        cfg_.ffn_local_size, cfg_.hidden_size, T, split_k_override);
     const size_t down   = kernels::gemm_required_scratch_bytes(
-        cfg_.hidden_size, cfg_.ffn_local_size, T);
+        cfg_.hidden_size, cfg_.ffn_local_size, T, split_k_override);
     return std::max(swiglu, down);
 }
 
@@ -45,7 +45,9 @@ core::Status DenseFfnBlock::forward_local(
     uint32_t T,
     void* gemm_scratch,
     size_t gemm_scratch_bytes,
-    ILoRAHook* lora_hook) const {
+    ILoRAHook* lora_hook,
+    uint32_t split_k_override,
+    bench::RooflineProfiler* profiler) const {
     if (auto st = validate(); !st.ok()) {
         return st;
     }
@@ -75,29 +77,39 @@ core::Status DenseFfnBlock::forward_local(
     }
 
     // 1. Fused SwiGLU (handles homogeneous fast path + workgroup-uniform mixed-quant fusion)
-    if (auto st = kernels::gemm_swiglu_f16_in_f16_out(
-            stream,
-            weights_.W_gate,
-            weights_.W_up,
-            x_norm_f16,
-            ffn_hidden_f16,
-            T,
-            gemm_scratch,
-            gemm_scratch_bytes); !st.ok()) {
-        return st;
+    {
+        const uint64_t swiglu_bytes = weights_.W_gate.total_bytes() + weights_.W_up.total_bytes();
+        bench::RooflineProfiler::ScopedGpuPhase prof(profiler, stream, bench::Phase::Gemm, swiglu_bytes);
+        if (auto st = kernels::gemm_swiglu_f16_in_f16_out(
+                stream,
+                weights_.W_gate,
+                weights_.W_up,
+                x_norm_f16,
+                ffn_hidden_f16,
+                T,
+                gemm_scratch,
+                gemm_scratch_bytes,
+                split_k_override); !st.ok()) {
+            return st;
+        }
     }
 
     // 2. Row-parallel W_down -> FP32 partial
-    if (auto st = kernels::gemm_f16_in_f32_out(
-            stream,
-            weights_.W_down,
-            ffn_hidden_f16,
-            out_partial_f32,
-            T,
-            gemm_scratch,
-            gemm_scratch_bytes,
-            false); !st.ok()) {
-        return st;
+    {
+        bench::RooflineProfiler::ScopedGpuPhase prof(
+            profiler, stream, bench::Phase::Gemm, weights_.W_down.total_bytes());
+        if (auto st = kernels::gemm_f16_in_f32_out(
+                stream,
+                weights_.W_down,
+                ffn_hidden_f16,
+                out_partial_f32,
+                T,
+                gemm_scratch,
+                gemm_scratch_bytes,
+                false,
+                split_k_override); !st.ok()) {
+            return st;
+        }
     }
 
     if (lora_hook != nullptr) {

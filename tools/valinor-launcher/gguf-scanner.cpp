@@ -140,7 +140,7 @@ static std::string classify_family_label(const std::string & arch, const std::st
     if (a == "dspine2") return "DSpine2 Drafter";
     if (a == "qwen4exp" || a == "qwen4") return "Qwen4 MoE";
     if (a == "nemochonk" || n.find("nemochonk") != std::string::npos) return "NemoChonk";
-    if (a == "muse_glimmer" || n.find("muse") != std::string::npos || n.find("glimmer") != std::string::npos) return "Muse-Glimmer";
+    if (a == "muse_glimmer" || a == "muse-glimmer" || n.find("muse") != std::string::npos || n.find("glimmer") != std::string::npos) return "Muse-Glimmer";
     if (a == "qwen3moe" || a == "qwen3next" || a == "qwen35moe") return "Qwen3 MoE";
     if (a == "qwen3" || a == "qwen35") return "Qwen3";
     if (a == "qwen2moe") return "Qwen2 MoE";
@@ -344,7 +344,7 @@ static bool gen_tags_compatible(const std::string & model_tag, const std::string
         else if (model_arch == "glm4" || model_arch == "glm4moe") mtag = "glm4";
         else if (model_arch == "gemma4") mtag = "gemma4";
         else if (model_arch == "gemma3") mtag = "gemma3";
-        else if (model_arch == "muse_glimmer") mtag = "muse_glimmer";
+        else if (model_arch == "muse_glimmer" || model_arch == "muse-glimmer") mtag = "muse_glimmer";
         else if (model_arch == "step35") mtag = "step3.5";
         else if (model_arch == "mimo2") mtag = "mimo2";
         else if (model_arch == "deepseek32") mtag = "deepseek3.2";
@@ -391,8 +391,8 @@ static bool projector_arch_compatible(const std::string & proj_type_raw, const s
     if (pt.find("gemma3") != std::string::npos) {
         return ma == "gemma3" || ma == "gemma3n";
     }
-    if (pt.find("muse_glimmer") != std::string::npos) {
-        return ma == "muse_glimmer";
+    if (pt.find("muse_glimmer") != std::string::npos || pt.find("muse-glimmer") != std::string::npos) {
+        return ma == "muse_glimmer" || ma == "muse-glimmer";
     }
     if (pt.find("ling3") != std::string::npos) {
         return ma.rfind("bailing", 0) == 0;
@@ -416,6 +416,57 @@ static bool is_qwen248k_model(const ValinorModelCaps & m) {
     if (m.vocab_size > 0 && m.vocab_size != 248320) return false;
     if (pre == "qwen4" || pre == "qwen35") return true;
     return a == "qwen4exp" || a == "qwen4" || a == "qwen35" || a == "qwen35moe";
+}
+
+// GGUF tensor type ID helpers for Valinor Native M1 active quant set (ADR-0008):
+// M1 active 2D weight quants: F16(1), Q8_0(8), Q4_K(12), Q5_K(13), Q6_K(14), BF16(30).
+// 1D norms/scalars also allow F32(0), I8(24), I16(25), I32(26), I64(27), F64(28).
+static bool is_native_m1_weight_quant(uint32_t ttype, uint32_t n_dims) {
+    if (ttype == 1 || ttype == 8 || ttype == 12 || ttype == 13 || ttype == 14 || ttype == 30) {
+        return true; // F16, Q8_0, Q4_K, Q5_K, Q6_K, BF16
+    }
+    if (ttype == 0) {
+        return true; // F32 norms / small dense biases
+    }
+    if (n_dims <= 1 && (ttype >= 24 && ttype <= 28)) {
+        return true; // 1D integer/f64 metadata tensors
+    }
+    return false;
+}
+
+static std::string gguf_quant_type_label(uint32_t ttype) {
+    switch (ttype) {
+        case 0:  return "F32";
+        case 1:  return "F16";
+        case 2:  return "Q4_0";
+        case 3:  return "Q4_1";
+        case 6:  return "Q5_0";
+        case 7:  return "Q5_1";
+        case 8:  return "Q8_0";
+        case 9:  return "Q8_1";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K";
+        case 12: return "Q4_K";
+        case 13: return "Q5_K";
+        case 14: return "Q6_K";
+        case 15: return "Q8_K";
+        case 16: return "IQ2_XXS";
+        case 17: return "IQ2_XS";
+        case 18: return "IQ3_XXS";
+        case 19: return "IQ1_S";
+        case 20: return "IQ4_NL";
+        case 21: return "IQ3_S";
+        case 22: return "IQ2_S";
+        case 23: return "IQ4_XS";
+        case 29: return "IQ1_M";
+        case 30: return "BF16";
+        case 34: return "TQ1_0";
+        case 35: return "TQ2_0";
+        case 39: return "MXFP4";
+        case 45: return "IQ4_K";
+        case 48: return "IQ4_KS";
+        default: return "TYPE_" + std::to_string(ttype);
+    }
 }
 
 } // namespace
@@ -575,6 +626,40 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
     }
 
     caps.nextn_predict_layers = nextn_predict_layers;
+
+    // Inspect GGUF tensor info table right after KV section (< 0.2 ms) to verify
+    // Valinor Native M1 active quant eligibility (Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16).
+    if (r.ok && n_tensors > 0 && n_tensors <= 100000ULL) {
+        std::set<std::string> unsupported_set;
+        bool table_ok = true;
+        for (uint64_t ti = 0; ti < n_tensors && r.ok; ++ti) {
+            std::string tname;
+            uint32_t n_dims = 0;
+            if (!r.read_str(tname, 1024) || !r.read_pod(n_dims) || n_dims > 8) {
+                table_ok = false;
+                break;
+            }
+            if (!r.skip((uint64_t) n_dims * sizeof(uint64_t))) {
+                table_ok = false;
+                break;
+            }
+            uint32_t ttype = 0;
+            uint64_t toffset = 0;
+            if (!r.read_pod(ttype) || !r.read_pod(toffset)) {
+                table_ok = false;
+                break;
+            }
+            if (!is_native_m1_weight_quant(ttype, n_dims)) {
+                unsupported_set.insert(gguf_quant_type_label(ttype));
+            }
+        }
+        if (table_ok) {
+            caps.tensor_quants_checked = true;
+            caps.native_unsupported_quants.assign(unsupported_set.begin(), unsupported_set.end());
+            caps.native_m1_quants_ok = caps.native_unsupported_quants.empty();
+        }
+    }
+
     // Skip standalone tokenizer-only GGUF stubs (e.g. *-vocab.gguf with 1 dummy layer)
     if (fname_low.find("-vocab.gguf") != std::string::npos ||
         fname_low.find("_vocab.gguf") != std::string::npos ||

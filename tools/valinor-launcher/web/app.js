@@ -352,6 +352,56 @@
     }
   }
 
+  function renderEngineUi(src) {
+    const st = src || STATE || {};
+    const elig = st.native_eligibility || (STATE && STATE.native_eligibility) || {};
+    const eligible = !!elig.eligible;
+    const lockReason = elig.lock_reason || '';
+    const prefMode = (st.engine_mode || (SETTINGS && SETTINGS.engine_mode) || 'classic') === 'native' ? 'native' : 'classic';
+    const activeEngine = st.active_engine || st.effective_engine || 'llama-classic';
+    const running = !!st.server_running;
+
+    const badge = $('engine-badge');
+    if (badge) {
+      const showNative = (activeEngine === 'valinor-native') && (running || (eligible && prefMode === 'native'));
+      badge.hidden = !showNative;
+      badge.textContent = running ? 'Native (Preview)' : 'Native Ready';
+      badge.title = running
+        ? 'Connected to Valinor Native clean-room RDNA 3/4 server (engine=valinor-native)'
+        : 'Valinor Native (Developer Preview) selected for next server start';
+    }
+
+    const syncSelect = (selId, hintId) => {
+      const sel = $(selId);
+      if (sel) {
+        const natOpt = sel.querySelector('option[value="native"]');
+        if (natOpt) {
+          natOpt.disabled = !eligible;
+          natOpt.title = eligible ? 'Clean-room C++20 + AMD RDNA 3/4 HIP engine' : lockReason;
+        }
+        sel.value = (eligible && prefMode === 'native') ? 'native' : 'classic';
+        sel.title = eligible
+          ? 'Switch between Valinor Classic (llama.cpp) and Valinor Native (Developer Preview)'
+          : lockReason;
+      }
+      const hint = $(hintId);
+      if (hint) {
+        if (!eligible) {
+          hint.textContent = lockReason || 'Locked to Valinor Classic for current model/GPU.';
+          hint.title = lockReason;
+        } else if (prefMode === 'native') {
+          hint.textContent = 'Using clean-room Valinor Native (Developer Preview) for Muse-Glimmer on RDNA 3/4.';
+          hint.title = '';
+        } else {
+          hint.textContent = 'Model & GPU are eligible for Valinor Native (Developer Preview).';
+          hint.title = '';
+        }
+      }
+    };
+    syncSelect('cfg-engine-mode', 'cfg-engine-hint');
+    syncSelect('set-engine-mode', 'set-engine-status');
+  }
+
   /* ---- Render Full Launcher State ---- */
   function renderState() {
     if (!STATE) return;
@@ -363,6 +413,7 @@
     $('status-pill').className = 'pill ' + (serverTransition === 'stopping' ? 'Loading' : phase);
     $('status-text').textContent = !rocmOk ? 'ROCm Missing' : phase;
     $('hw-banner').textContent = STATE.hw_banner || '';
+    renderEngineUi(STATE);
 
     updateStartStopButton(running, rocmOk);
 
@@ -577,7 +628,11 @@
         STATE.server_running = d.server_running;
         STATE.phase = d.phase;
         STATE.listening_url = d.listening_url;
+        if (d.active_engine) STATE.active_engine = d.active_engine;
+        if (d.effective_engine) STATE.effective_engine = d.effective_engine;
+        if (d.engine_mode) STATE.engine_mode = d.engine_mode;
       }
+      renderEngineUi(STATE || d);
       if (typeof d.models_revision === 'number' && d.models_revision !== lastModelsRev) {
         lastModelsRev = d.models_revision;
         api('/api/models').then(m => { MODELS = m; renderLocalModels(); }).catch(() => {});
@@ -895,6 +950,7 @@
     $('wrap-memd').hidden = (STATE && STATE.platform !== 'linux');
     $('set-use-memd').checked = !!SETTINGS.use_memd;
     $('set-memd-sock').value = SETTINGS.memd_socket || '/run/valinor-memd.sock';
+    renderEngineUi(STATE || SETTINGS);
     $('settings-foot-info').textContent = 'Config: ' + (SETTINGS.config_dir || '');
   }
 
@@ -1048,7 +1104,8 @@
     });
 
     $('btn-apply-restart').addEventListener('click', async () => {
-      showToast('Restarting llama-server with updated settings…');
+      const eng = (STATE && STATE.effective_engine === 'valinor-native') ? 'valinor-server (Native)' : 'llama-server';
+      showToast('Restarting ' + eng + ' with updated settings…');
       const r = await api('/api/server/restart', 'POST');
       if (!r.ok) showToast(r.error || 'Restart failed', true);
       STATE = await api('/api/state');
@@ -1519,8 +1576,26 @@
       showToast(r.ok ? 'ROCm detected!' : (r.rocm_error || 'Still missing'), !r.ok);
     });
 
+    const saveEngineMode = async (mode) => {
+      const next = (mode === 'native') ? 'native' : 'classic';
+      const r = await api('/api/settings', 'POST', { engine_mode: next });
+      if (r.settings) SETTINGS = r.settings;
+      if (r.state) STATE = r.state;
+      renderState();
+      renderSettingsModal();
+      const label = (STATE && STATE.effective_engine === 'valinor-native')
+        ? 'Valinor Native (Developer Preview)'
+        : 'Valinor Classic (llama.cpp)';
+      const suffix = (STATE && STATE.server_running && STATE.diff && STATE.diff.requires_restart)
+        ? ' — click Apply & Restart to switch live' : '';
+      showToast('Engine set to ' + label + suffix);
+    };
+    $('cfg-engine-mode').addEventListener('change', e => saveEngineMode(e.target.value));
+    $('set-engine-mode').addEventListener('change', e => saveEngineMode(e.target.value));
+
     const saveDev = async () => {
       const payload = {
+        engine_mode: $('set-engine-mode').value,
         enable_hot_reload: $('set-hot-reload').checked,
         use_memd: $('set-use-memd').checked,
         memd_socket: $('set-memd-sock').value.trim()

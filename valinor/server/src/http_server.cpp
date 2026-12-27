@@ -176,7 +176,15 @@ void ValinorHttpServer::register_routes() {
                     "/dev/reconfigure is disabled (enable via --enable-dev-reconfigure or VALINOR_DEV_RECONFIGURE=1)"));
             return;
         }
-        set_json_response(res, 200, runtime_config_->to_json());
+        nlohmann::json resp = runtime_config_->to_json();
+        if (scheduler_ != nullptr) {
+            const auto snap = scheduler_->metrics_snapshot();
+            if (snap.roofline_profile.has_value()) {
+                resp["roofline_profile"] = nlohmann::json::parse(
+                    engine::bench::format_roofline_json(*snap.roofline_profile));
+            }
+        }
+        set_json_response(res, 200, resp);
     });
 
     srv.Post("/dev/reconfigure", [this](const httplib::Request& req, httplib::Response& res) {
@@ -212,6 +220,13 @@ void ValinorHttpServer::register_routes() {
         }
         nlohmann::json resp = runtime_config_->to_json();
         resp["status"]      = "ok";
+        if (scheduler_ != nullptr) {
+            const auto snap = scheduler_->metrics_snapshot();
+            if (snap.roofline_profile.has_value()) {
+                resp["roofline_profile"] = nlohmann::json::parse(
+                    engine::bench::format_roofline_json(*snap.roofline_profile));
+            }
+        }
         set_json_response(res, 200, resp);
     });
 

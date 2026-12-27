@@ -337,7 +337,7 @@ core::Status CompositeDrafter::propose_tree(
             "CompositeDrafter has neither suffix nor neural drafter attached");
     }
 
-    if (suffix_ != nullptr) {
+    if (suffix_ != nullptr && suffix_enabled_ && suffix_->config().max_draft_len > 0u) {
         DraftTree suffix_tree{};
         if (auto st = suffix_->propose_tree(stream, anchor_token, nullptr, cfg, suffix_tree); !st.ok()) {
             return st;
@@ -351,6 +351,15 @@ core::Status CompositeDrafter::propose_tree(
             ++stats_.suffix_proposals;
             return core::Status::Ok();
         }
+    }
+    if (neural_ == nullptr) {
+        const int32_t root_tok = anchor_token;
+        const float   root_p   = 1.0f;
+        out_tree = DraftTree::make_chain(
+            std::span<const int32_t>(&root_tok, 1u),
+            std::span<const float>(&root_p, 1u),
+            cfg.pad_to);
+        return out_tree.finalize_and_validate();
     }
 
     ++stats_.neural_proposals;

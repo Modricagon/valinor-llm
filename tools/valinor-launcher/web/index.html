@@ -15,6 +15,7 @@
   <div class="brand-wrap">
     <div class="brand" id="brand"></div>
     <span class="pill" id="status-pill"><i></i><span id="status-text">Stopped</span></span>
+    <span class="tag hot-tag" id="engine-badge" hidden title="Running Valinor Native clean-room RDNA 3/4 inference engine">Native (Preview)</span>
     <span class="hw-sub" id="hw-banner">Detecting hardware…</span>
   </div>
   <div class="top-spacer"></div>
@@ -159,6 +160,17 @@
             <option value="1">Force RAM</option>
             <option value="2">Force Disk</option>
           </select>
+        </div>
+      </div>
+
+      <div class="cfg-top-row" id="wrap-engine-row" style="margin-top:6px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;width:100%">
+          <span class="field-lbl"><span class="name">Engine</span> <span class="tip-q" data-tip="engine_mode" tabindex="0">?</span></span>
+          <select id="cfg-engine-mode" style="min-width:230px;max-width:290px">
+            <option value="classic">Valinor Classic (llama.cpp)</option>
+            <option value="native">Valinor Native (Developer Preview)</option>
+          </select>
+          <small id="cfg-engine-hint" style="color:var(--mute);font-size:11.5px;flex:1;min-width:160px"></small>
         </div>
       </div>
 
@@ -777,10 +789,21 @@
 
       <div class="stab-pane" id="stab-dev" hidden>
         <div class="modal-section">
+          <h3>Inference Engine <span class="tag hot-tag">Developer Preview</span></h3>
+          <div class="cfg-field">
+            <div class="field-lbl"><span class="name">Engine Backend</span> <span class="tip-q" data-tip="engine_mode" tabindex="0">?</span></div>
+            <select id="set-engine-mode">
+              <option value="classic">Valinor Classic (llama.cpp)</option>
+              <option value="native">Valinor Native (Developer Preview)</option>
+            </select>
+            <small id="set-engine-status" style="color:var(--mute);margin-top:4px"></small>
+          </div>
+        </div>
+        <div class="modal-section">
           <h3>Hot Reload &amp; Rapid Development</h3>
           <label class="check-lbl">
             <input type="checkbox" id="set-hot-reload">
-            <span>Enable sub-second Hot Reload (sets VALINOR_DEV_RECONFIGURE=1 on spawned llama-server)</span>
+            <span>Enable sub-second Hot Reload (sets VALINOR_DEV_RECONFIGURE=1 on spawned server)</span>
           </label>
           <div id="wrap-memd" hidden style="display:flex;flex-direction:column;gap:8px;margin-top:6px;padding-top:8px;border-top:1px solid var(--line-soft)">
             <label class="check-lbl">

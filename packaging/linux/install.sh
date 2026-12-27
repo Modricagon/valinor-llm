@@ -44,7 +44,7 @@ if [ "$DO_UNINSTALL" -eq 1 ]; then
     echo "Removing Valinor installation from $DATA_DIR..."
     systemctl --user disable --now valinor-launcher.service 2>/dev/null || true
     rm -f "$SYSTEMD_USER_DIR/valinor-launcher.service"
-    rm -f "$BIN_DIR/valinor-launcher" "$BIN_DIR/valinor" "$BIN_DIR/valinor-server"
+    rm -f "$BIN_DIR/valinor-launcher" "$BIN_DIR/valinor" "$BIN_DIR/valinor-server" "$BIN_DIR/valinor-engine"
     rm -f "$APP_DIR/valinor-launcher.desktop" "$ICON_DIR/valinor.svg"
     rm -rf "$DATA_DIR/releases" "$DATA_DIR/current" "$DATA_DIR/previous" "$DATA_DIR/updates"
     echo "Valinor binaries removed. Your config/profiles in ${XDG_CONFIG_HOME:-$HOME/.config}/valinor were preserved."
@@ -123,6 +123,8 @@ mkdir -p "$REL_DIR"
 cp -a "$SRC_DIR"/. "$REL_DIR"/
 chmod +x "$REL_DIR/valinor-launcher"
 [ -f "$REL_DIR/llama-server" ] && chmod +x "$REL_DIR/llama-server"
+[ -f "$REL_DIR/valinor-server" ] && chmod +x "$REL_DIR/valinor-server"
+[ -f "$REL_DIR/valinor-engine" ] && chmod +x "$REL_DIR/valinor-engine"
 [ -f "$REL_DIR/valinor-memd" ] && chmod +x "$REL_DIR/valinor-memd"
 
 # Record previous link if upgrading
@@ -157,9 +159,28 @@ for d in "$DATA_DIR/rocm-10.2/lib" "\${ROCM_PATH:-}/lib" /opt/rocm-10.2/lib /opt
     fi
 done
 export LD_LIBRARY_PATH="\${ROCM_LIB:+\$ROCM_LIB:}$DATA_DIR/current\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+if [ "\${VALINOR_ENGINE:-classic}" = "native" ] && [ -x "$DATA_DIR/current/valinor-server" ]; then
+    exec "$DATA_DIR/current/valinor-server" "\$@"
+fi
 exec "$DATA_DIR/current/llama-server" "\$@"
 EOF
 chmod +x "$BIN_DIR/valinor-server"
+
+if [ -f "$REL_DIR/valinor-engine" ]; then
+    cat > "$BIN_DIR/valinor-engine" << EOF
+#!/usr/bin/env bash
+ROCM_LIB=""
+for d in "$DATA_DIR/rocm-10.2/lib" "\${ROCM_PATH:-}/lib" /opt/rocm-10.2/lib /opt/rocm/lib; do
+    if [ -d "\$d" ] && [ -e "\$d/libamdhip64.so.7" ]; then
+        ROCM_LIB="\$d"
+        break
+    fi
+done
+export LD_LIBRARY_PATH="\${ROCM_LIB:+\$ROCM_LIB:}$DATA_DIR/current\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+exec "$DATA_DIR/current/valinor-engine" "\$@"
+EOF
+    chmod +x "$BIN_DIR/valinor-engine"
+fi
 
 # Desktop entry & icon
 if [ -f "$REL_DIR/valinor.svg" ]; then
@@ -210,6 +231,7 @@ echo "  Launcher GUI:  $BIN_DIR/valinor-launcher  (also in your application menu
 echo "  Headless Web:  valinor-launcher --headless --ui-host 0.0.0.0 --ui-port 18479"
 echo "  CLI Updater:   valinor --check-update | valinor --update | valinor --rollback"
 echo "  Direct Server: valinor-server -m /path/to/model.gguf"
+echo "  Native Preview:VALINOR_ENGINE=native valinor-server -m /path/to/muse-glimmer.gguf"
 if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
     echo "  Note: Add '$BIN_DIR' to your PATH (e.g. export PATH=\"\$HOME/.local/bin:\$PATH\")"
 fi

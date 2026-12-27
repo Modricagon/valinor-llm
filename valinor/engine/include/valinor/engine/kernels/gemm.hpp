@@ -35,7 +35,8 @@ namespace valinor::engine::kernels {
 [[nodiscard]] size_t gemm_swiglu_required_scratch_bytes(
     uint32_t N,
     uint32_t K,
-    uint32_t T) noexcept;
+    uint32_t T,
+    uint32_t split_k_override = 0) noexcept;
 
 // Exact scratch size in bytes for fused 3-mat (Q+K+V) or 4-mat (Q+K+V+gate) projection.
 [[nodiscard]] size_t gemm_qkvg_required_scratch_bytes(
@@ -44,7 +45,8 @@ namespace valinor::engine::kernels {
     uint32_t N_v,
     uint32_t N_gate,
     uint32_t K,
-    uint32_t T) noexcept;
+    uint32_t T,
+    uint32_t split_k_override = 0) noexcept;
 
 // Single-matrix quantized GEMM: Y[T, N] (FP32) = X[T, K] (FP16) @ W[N, K]^T (+ Y if accumulate).
 [[nodiscard]] core::Status gemm_f16_in_f32_out(
@@ -81,7 +83,8 @@ namespace valinor::engine::kernels {
     void* y_f16,
     uint32_t T,
     void* scratch,
-    size_t scratch_bytes);
+    size_t scratch_bytes,
+    uint32_t split_k_override = 0);
 
 // Fused 3-mat (Q+K+V) or 4-mat (Q+K+V+gate) single-launch projection.
 // Supports BOTH homogeneous fast path AND workgroup-uniform mixed-quant single-launch fusion.
@@ -98,7 +101,8 @@ namespace valinor::engine::kernels {
     void* y_gate_opt,
     uint32_t T,
     void* scratch,
-    size_t scratch_bytes);
+    size_t scratch_bytes,
+    uint32_t split_k_override = 0);
 
 // Embedding lookup directly from RdnaTile32x256 repacked W_embd into FP32 residual stream:
 //   out_f32[t * K + k] = dequant(W_embd[token_ids_dev[t], k]) * scale

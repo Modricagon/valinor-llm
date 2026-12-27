@@ -89,9 +89,16 @@ struct TunedProfile {
     std::optional<int32_t>       draft_n_max;
     std::optional<double>        tree_alpha;
     std::optional<double>        tree_min_p;
+    std::optional<int32_t>       suffix_lookup_depth; // 0 = off, >0 = suffix max draft len
+    std::optional<int32_t>       gemm_split_k;        // 0 = auto, >0 = explicit split-K override
     std::optional<int32_t>       moe_tail_skip;
     std::vector<double>          shard_weights;
     std::vector<double>          expert_pcts;
+    // Informative provenance metadata persisted by AutoTuner (non-keying)
+    std::string                  model_name;
+    double                       baseline_decode_tps = 0.0;
+    double                       tuned_decode_tps    = 0.0;
+    double                       speedup_pct         = 0.0;
 };
 
 struct UserOverrides {
@@ -133,6 +140,10 @@ struct UserOverrides {
 
     // Speculative & MoE
     std::optional<int32_t>       draft_n_max;
+    std::optional<double>        tree_alpha;
+    std::optional<double>        tree_min_p;
+    std::optional<int32_t>       suffix_lookup_depth;
+    std::optional<int32_t>       gemm_split_k;
     std::optional<int32_t>       moe_tail_skip;
     std::optional<int32_t>       loop_count;
 
@@ -153,6 +164,10 @@ struct UserOverrides {
     SettingSource src_spec_evict  = SettingSource::Default;
     SettingSource src_mmproj_lazy = SettingSource::Default;
     SettingSource src_draft_n_max = SettingSource::Default;
+    SettingSource src_tree_alpha  = SettingSource::Default;
+    SettingSource src_tree_min_p  = SettingSource::Default;
+    SettingSource src_suffix_depth = SettingSource::Default;
+    SettingSource src_gemm_split_k = SettingSource::Default;
     SettingSource src_tail_skip   = SettingSource::Default;
     SettingSource src_parallel    = SettingSource::Default;
 };
@@ -214,13 +229,17 @@ struct AutopilotPlan {
     bool                             mmproj_lazy_gpu           = false;
     int32_t                          mmproj_gpu_ttl_sec        = 60;
 
-    // Speculative & MoE
+    // Speculative, Kernel & MoE
     DraftKind                        draft_kind           = DraftKind::None;
     int32_t                          draft_n_max          = 0;
     double                           tree_alpha           = 0.7;
     double                           tree_min_p           = 0.02;
+    int32_t                          suffix_lookup_depth  = 0;
+    int32_t                          gemm_split_k         = 0;
     int32_t                          moe_tail_skip        = 0;
     int32_t                          loop_count           = 1;
+    bool                             tuned_profile_applied = false;
+    std::string                      tuned_profile_key;
 
     // Effective provenance per resolved field
     SettingSource                    src_tp               = SettingSource::Default;
@@ -239,6 +258,10 @@ struct AutopilotPlan {
     SettingSource                    src_spec_evict       = SettingSource::Default;
     SettingSource                    src_mmproj_lazy      = SettingSource::Default;
     SettingSource                    src_draft_n_max      = SettingSource::Default;
+    SettingSource                    src_tree_alpha       = SettingSource::Default;
+    SettingSource                    src_tree_min_p       = SettingSource::Default;
+    SettingSource                    src_suffix_depth     = SettingSource::Default;
+    SettingSource                    src_gemm_split_k     = SettingSource::Default;
     SettingSource                    src_tail_skip        = SettingSource::Default;
     SettingSource                    src_parallel         = SettingSource::Default;
 };
@@ -247,9 +270,22 @@ struct AutopilotPlan {
     const std::vector<std::string>& args,
     const IEnvProvider& env);
 
+[[nodiscard]] std::string compute_tuned_profile_key(
+    const std::string& hardware_signature,
+    uint64_t model_header_hash,
+    uint64_t drafter_header_hash = 0);
+
 [[nodiscard]] std::filesystem::path tuned_profile_path(
     const std::filesystem::path& config_dir,
     const std::string& hardware_signature);
+
+[[nodiscard]] std::filesystem::path tuned_profile_path(
+    const std::filesystem::path& config_dir,
+    const std::string& hardware_signature,
+    uint64_t model_header_hash,
+    uint64_t drafter_header_hash = 0);
+
+[[nodiscard]] std::filesystem::path default_config_dir(const IEnvProvider& env);
 
 [[nodiscard]] Result<TunedProfile> load_tuned_profile(
     const std::filesystem::path& path,

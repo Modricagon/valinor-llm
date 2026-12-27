@@ -43,8 +43,9 @@ struct ReconfigureActions {
     bool clear_prompt_cache  = false;
     bool reset_metrics       = false;
     bool graphs_toggled      = false;
-    bool loop_count_changed  = false;
-    bool tree_config_changed = false;
+    bool loop_count_changed       = false;
+    bool tree_config_changed      = false;
+    bool profile_roofline_changed = false;
 };
 
 class RuntimeConfigStore {

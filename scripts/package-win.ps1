@@ -2,17 +2,21 @@
 .SYNOPSIS
     Build and package a Windows RDNA2+3+4 HIP release of Valinor (portable zip + Inno Setup .exe installer).
 .DESCRIPTION
-    Builds llama-server.exe, valinor-launcher.exe, and valinor-updater.exe targeting RDNA2+3+4
-    (gfx10-3-generic;gfx11-generic;gfx12-generic) with --offload-compress, stages all required DLLs
-    and draft-vocab files, creates dist\valinor-win-x64-hip.zip + .sha256, and runs Inno Setup (ISCC.exe)
-    if installed to build dist\Valinor-Setup-win-x64.exe + .sha256.
+    Builds Classic llama-server.exe, valinor-launcher.exe, and valinor-updater.exe targeting RDNA2+3+4
+    (gfx10-3-generic;gfx11-generic;gfx12-generic) with --offload-compress, plus standalone Valinor Native
+    valinor-server.exe and valinor-engine.exe targeting RDNA3+4 (gfx11-generic;gfx12-generic), stages all
+    required DLLs and draft-vocab files, creates dist\valinor-win-x64-hip.zip + .sha256, and runs Inno
+    Setup (ISCC.exe) if installed to build dist\Valinor-Setup-win-x64.exe + .sha256.
 #>
 param(
     [string]$RocmPath = "",
     [string]$GpuTargets = "gfx10-3-generic;gfx11-generic;gfx12-generic",
+    [string]$NativeGpuTargets = "gfx11-generic;gfx12-generic",
     [string]$BuildDir = "build-release-win",
+    [string]$NativeBuildDir = "build-release-win-native",
     [string]$OutDir = "dist",
     [switch]$SkipBuild,
+    [switch]$SkipNative,
     [switch]$SkipInstaller
 )
 
@@ -71,13 +75,17 @@ if ($GitExe) {
 }
 $ShortSha = if ($CommitSha.Length -gt 9) { $CommitSha.Substring(0, 9) } else { $CommitSha }
 Write-Host "=== Packaging Valinor Windows Release ($ShortSha) ==="
-Write-Host "  Repo:       $RepoRoot"
-Write-Host "  Targets:    $GpuTargets"
-Write-Host "  ROCm SDK:   $RocmPath"
+Write-Host "  Repo:            $RepoRoot"
+Write-Host "  Classic Targets: $GpuTargets"
+Write-Host "  Native Targets:  $NativeGpuTargets"
+Write-Host "  ROCm SDK:        $RocmPath"
 
-$FullBuildDir = Join-Path $RepoRoot $BuildDir
-$FullOutDir   = Join-Path $RepoRoot $OutDir
-$StageDir     = Join-Path $FullOutDir "stage-win"
+$FullBuildDir       = Join-Path $RepoRoot $BuildDir
+$FullNativeBuildDir = Join-Path $RepoRoot $NativeBuildDir
+$FullOutDir         = Join-Path $RepoRoot $OutDir
+$StageDir           = Join-Path $FullOutDir "stage-win"
+$NativeSourceDir    = Join-Path $RepoRoot "valinor"
+$HasNativeTree      = Test-Path (Join-Path $NativeSourceDir "CMakeLists.txt")
 
 if (-not $SkipBuild) {
     if (-not $CmakeExe -or -not $NinjaExe) { throw "CMake and Ninja are required." }
@@ -125,8 +133,32 @@ if errorlevel 1 exit /b 1
     $TmpBat = Join-Path $env:TEMP "valinor-build-win.bat"
     Set-Content -Path $TmpBat -Value $BatchScript -Encoding ASCII
     & cmd.exe /c $TmpBat
-    if ($LASTEXITCODE -ne 0) { throw "Windows build failed (exit $LASTEXITCODE)" }
+    if ($LASTEXITCODE -ne 0) { throw "Windows Classic build failed (exit $LASTEXITCODE)" }
     Remove-Item $TmpBat -ErrorAction SilentlyContinue
+
+    if (-not $SkipNative -and $HasNativeTree) {
+        Write-Host "==> Building standalone Valinor Native (valinor-server.exe + valinor-engine.exe)..."
+        $NativeBatch = @"
+@echo off
+call "$VcVars" >nul
+set "PATH=$RocmPath\bin;$RocmPath\lib\llvm\bin;$(Split-Path $NinjaExe);%PATH%"
+"$CmakeExe" -S "$NativeSourceDir" -B "$FullNativeBuildDir" -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DVALINOR_ENABLE_HIP=ON ^
+  -DVALINOR_BUILD_TESTS=OFF ^
+  -DVALINOR_GPU_TARGETS="$NativeGpuTargets" ^
+  -DCMAKE_PREFIX_PATH="$RocmCmake" ^
+  -DCMAKE_C_COMPILER="$ClangC" ^
+  -DCMAKE_CXX_COMPILER="$ClangCXX"
+if errorlevel 1 exit /b 1
+"$CmakeExe" --build "$FullNativeBuildDir" --target valinor-server valinor-engine
+"@
+        $TmpNativeBat = Join-Path $env:TEMP "valinor-build-win-native.bat"
+        Set-Content -Path $TmpNativeBat -Value $NativeBatch -Encoding ASCII
+        & cmd.exe /c $TmpNativeBat
+        if ($LASTEXITCODE -ne 0) { throw "Windows Valinor Native build failed (exit $LASTEXITCODE)" }
+        Remove-Item $TmpNativeBat -ErrorAction SilentlyContinue
+    }
 }
 
 # Stage release payload
@@ -160,6 +192,20 @@ foreach ($f in $RequiredFiles) {
     $src = Join-Path $BinDir $f
     if (-not (Test-Path $src)) { throw "Missing built artifact: $src" }
     Copy-Item $src (Join-Path $StageDir $f)
+}
+
+if (-not $SkipNative -and $HasNativeTree) {
+    $NativeBinPairs = @(
+        @{ Src = (Join-Path $FullNativeBuildDir "server\valinor-server.exe"); Dst = "valinor-server.exe" },
+        @{ Src = (Join-Path $FullNativeBuildDir "engine\valinor-engine.exe"); Dst = "valinor-engine.exe" }
+    )
+    foreach ($pair in $NativeBinPairs) {
+        if (Test-Path $pair.Src) {
+            Copy-Item $pair.Src (Join-Path $StageDir $pair.Dst)
+        } elseif (-not $SkipBuild) {
+            throw "Missing built Valinor Native artifact: $($pair.Src)"
+        }
+    }
 }
 
 # Verify no staged PE binary accidentally links MSVC's non-redistributable libomp140.x86_64.dll

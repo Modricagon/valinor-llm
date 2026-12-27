@@ -64,6 +64,8 @@ struct ServerCliOptions {
     uint32_t              loop_count            = 1u;
     bool                  no_webui              = true;
     uint32_t              decode_deadline_ms    = 0u;
+    bool                  profile_roofline      = false;
+    std::filesystem::path config_dir;
 };
 
 void print_usage() {
@@ -91,7 +93,9 @@ void print_usage() {
         << "  --spec-draft-n-max <N>     Max speculative draft tree nodes (1..15, default: 15)\n"
         << "  --loop-count <N>           Layer loop repetitions (default: 1)\n"
         << "  --no-webui                 Disable built-in web UI\n"
-        << "  --decode-deadline-ms <ms>  Decode fairness deadline budget in ms\n";
+        << "  --decode-deadline-ms <ms>  Decode fairness deadline budget in ms\n"
+        << "  --profile-roofline         Enable live per-phase Roofline Profiler\n"
+        << "  --config-dir <dir>         Override tuned-profiles config directory\n";
 }
 
 bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::string>& raw_args, std::string& err) {
@@ -193,6 +197,12 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.decode_deadline_ms = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--profile-roofline") {
+            opts.profile_roofline = true;
+        } else if (arg == "--config-dir") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.config_dir = std::filesystem::path(*v);
         }
     }
     return true;
@@ -230,9 +240,10 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
     }
 
     core::AutopilotInput inp{};
-    inp.hw        = std::move(hw_res.value());
-    inp.model     = std::move(model_res.value());
-    inp.overrides = core::parse_user_overrides(raw_args, env);
+    inp.hw         = std::move(hw_res.value());
+    inp.model      = std::move(model_res.value());
+    inp.overrides  = core::parse_user_overrides(raw_args, env);
+    inp.config_dir = opts.config_dir.empty() ? core::default_config_dir(env) : opts.config_dir;
 
     if (!opts.draft_path.empty()) {
         auto dr = core::read_gguf_summary(opts.draft_path);
@@ -332,9 +343,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    uint32_t                 resolved_ctx  = opts.n_ctx.value_or(4096u);
-    engine::kernels::KvDtype resolved_kv_k = opts.kv_k.value_or(engine::kernels::KvDtype::F16);
-    engine::kernels::KvDtype resolved_kv_v = opts.kv_v.value_or(engine::kernels::KvDtype::F16);
+    uint32_t                 resolved_ctx         = opts.n_ctx.value_or(4096u);
+    engine::kernels::KvDtype resolved_kv_k        = opts.kv_k.value_or(engine::kernels::KvDtype::F16);
+    engine::kernels::KvDtype resolved_kv_v        = opts.kv_v.value_or(engine::kernels::KvDtype::F16);
+    uint32_t                 resolved_split_k     = 0u;
+    float                    resolved_tree_alpha  = 0.7f;
+    float                    resolved_tree_min_p  = 0.02f;
+    uint32_t                 resolved_draft_n_max = opts.spec_draft_n_max;
 
     if (opts.valinor_auto) {
         core::RealHwProbe probe;
@@ -342,9 +357,10 @@ int main(int argc, char** argv) {
         auto model_sum = core::read_gguf_summary(opts.model_path);
         if (hw_res.ok() && model_sum.ok()) {
             core::AutopilotInput inp{};
-            inp.hw        = std::move(hw_res.value());
-            inp.model     = std::move(model_sum.value());
-            inp.overrides = core::parse_user_overrides(raw_args, env);
+            inp.hw         = std::move(hw_res.value());
+            inp.model      = std::move(model_sum.value());
+            inp.overrides  = core::parse_user_overrides(raw_args, env);
+            inp.config_dir = opts.config_dir.empty() ? core::default_config_dir(env) : opts.config_dir;
             if (!opts.draft_path.empty()) {
                 if (auto dr = core::read_gguf_summary(opts.draft_path); dr.ok()) {
                     inp.drafter = std::move(dr.value());
@@ -360,6 +376,14 @@ int main(int argc, char** argv) {
                 }
                 if (!opts.kv_v.has_value()) {
                     resolved_kv_v = map_core_kv_dtype(plan.kv_v_dtype);
+                }
+                if (plan.gemm_split_k > 0) {
+                    resolved_split_k = static_cast<uint32_t>(plan.gemm_split_k);
+                }
+                resolved_tree_alpha = static_cast<float>(plan.tree_alpha);
+                resolved_tree_min_p = static_cast<float>(plan.tree_min_p);
+                if (plan.draft_n_max > 0) {
+                    resolved_draft_n_max = static_cast<uint32_t>(plan.draft_n_max);
                 }
             }
         }
@@ -414,6 +438,12 @@ int main(int argc, char** argv) {
     std::unique_ptr<engine::spec::SuffixDrafter>  suffix_owner;
 
     if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner.get())) {
+        if (resolved_split_k > 0u) {
+            muse->set_gemm_split_k_override(resolved_split_k);
+        }
+        if (opts.profile_roofline) {
+            muse->set_profile_roofline(true);
+        }
         if (!opts.draft_path.empty()) {
             auto df = std::make_unique<engine::spec::DFlash2Drafter>();
             engine::spec::DFlash2LoadConfig dcfg{};
@@ -453,9 +483,12 @@ int main(int argc, char** argv) {
     server::RuntimeConfigSnapshot rcfg{};
     rcfg.dev_reconfigure_enabled = opts.enable_dev_reconfigure;
     rcfg.no_graphs               = opts.no_graphs;
-    rcfg.draft_n_max             = std::clamp<uint32_t>(opts.spec_draft_n_max, 1u, 15u);
+    rcfg.draft_n_max             = std::clamp<uint32_t>(resolved_draft_n_max, 1u, 15u);
+    rcfg.tree_alpha              = resolved_tree_alpha;
+    rcfg.tree_min_p              = resolved_tree_min_p;
     rcfg.decode_deadline_ms      = opts.decode_deadline_ms;
     rcfg.loop_count              = std::max<uint32_t>(1u, opts.loop_count);
+    rcfg.profile_roofline        = opts.profile_roofline;
     server::RuntimeConfigStore runtime_store(rcfg);
 
     server::ApiKeyStore api_keys;

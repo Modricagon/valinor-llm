@@ -37,7 +37,7 @@ core::Status AttentionBlock::validate() const {
     return core::Status::Ok();
 }
 
-size_t AttentionBlock::required_gemm_scratch_bytes(uint32_t T) const noexcept {
+size_t AttentionBlock::required_gemm_scratch_bytes(uint32_t T, uint32_t split_k_override) const noexcept {
     if (!has_local_work() || T == 0u) {
         return 0u;
     }
@@ -45,9 +45,9 @@ size_t AttentionBlock::required_gemm_scratch_bytes(uint32_t T) const noexcept {
     const uint32_t kv_dim = cfg_.n_head_kv_local * cfg_.head_dim;
     const uint32_t g_dim  = weights_.has_gate ? q_dim : 0u;
     const size_t   qkvg   = kernels::gemm_qkvg_required_scratch_bytes(
-        q_dim, kv_dim, kv_dim, g_dim, cfg_.hidden_size, T);
+        q_dim, kv_dim, kv_dim, g_dim, cfg_.hidden_size, T, split_k_override);
     const size_t   wo     = kernels::gemm_required_scratch_bytes(
-        cfg_.hidden_size, q_dim, T);
+        cfg_.hidden_size, q_dim, T, split_k_override);
     return std::max(qkvg, wo);
 }
 
@@ -101,21 +101,28 @@ core::Status AttentionBlock::forward_local(
     const kernels::WeightTensor* w_gate_opt = weights_.has_gate ? &weights_.W_gate : nullptr;
     void*                        y_gate_opt = weights_.has_gate ? scratch.gate_f16 : nullptr;
 
-    if (auto st = kernels::gemm_qkvg_f16_in_f16_out(
-            stream,
-            weights_.W_q,
-            weights_.W_k,
-            weights_.W_v,
-            w_gate_opt,
-            in.x_norm_f16,
-            scratch.q_f16,
-            scratch.k_f16,
-            scratch.v_f16,
-            y_gate_opt,
-            in.T,
-            scratch.gemm_scratch,
-            scratch.gemm_bytes); !st.ok()) {
-        return st;
+    {
+        const uint64_t qkvg_bytes = weights_.W_q.total_bytes() + weights_.W_k.total_bytes() +
+                                    weights_.W_v.total_bytes() +
+                                    (weights_.has_gate ? weights_.W_gate.total_bytes() : 0u);
+        bench::RooflineProfiler::ScopedGpuPhase prof(in.profiler, stream, bench::Phase::Gemm, qkvg_bytes);
+        if (auto st = kernels::gemm_qkvg_f16_in_f16_out(
+                stream,
+                weights_.W_q,
+                weights_.W_k,
+                weights_.W_v,
+                w_gate_opt,
+                in.x_norm_f16,
+                scratch.q_f16,
+                scratch.k_f16,
+                scratch.v_f16,
+                y_gate_opt,
+                in.T,
+                scratch.gemm_scratch,
+                scratch.gemm_bytes,
+                in.split_k_override); !st.ok()) {
+            return st;
+        }
     }
 
     // Optional Day-1 LoRA side-branch deltas (nullptr == zero cost)
@@ -175,66 +182,76 @@ core::Status AttentionBlock::forward_local(
     prep.rope_mode       = cfg_.rope_mode;
     prep.k_dtype         = cfg_.k_dtype;
     prep.v_dtype         = cfg_.v_dtype;
-    if (auto st = kernels::launch_qkv_prep(stream, prep); !st.ok()) {
-        return st;
-    }
+    {
+        const uint64_t eff_n_kv = std::max<uint64_t>(1u, in.n_kv > 0u ? in.n_kv : in.max_n_kv_hint);
+        const uint64_t kv_bytes = eff_n_kv * cfg_.n_head_kv_local * cfg_.head_dim * 2u;
+        bench::RooflineProfiler::ScopedGpuPhase prof(in.profiler, stream, bench::Phase::Attention, kv_bytes);
+        if (auto st = kernels::launch_qkv_prep(stream, prep); !st.ok()) {
+            return st;
+        }
 
-    // 3. Paged Split-Scale FlashAttention (+ fused sigmoid gate, SWA, DFS tree mask)
-    kernels::PagedAttentionParams fa2{};
-    fa2.q_f16           = scratch.q_f16;
-    fa2.k_pool          = in.k_pool_dev;
-    fa2.v_pool          = in.v_pool_dev;
-    fa2.gate_f16_opt    = y_gate_opt;
-    fa2.out_f16         = scratch.attn_out_f16;
-    fa2.out_f32         = nullptr;
-    fa2.step_params_dev = in.step_params_dev;
-    fa2.block_table_dev = in.block_table_dev;
-    fa2.tree_mask_dev   = in.tree_mask_dev;
-    fa2.scratch         = scratch.fa2_scratch;
-    fa2.scratch_bytes   = scratch.fa2_bytes;
-    fa2.T               = in.T;
-    fa2.n_head_q        = cfg_.n_head_q_local;
-    fa2.n_head_kv       = cfg_.n_head_kv_local;
-    fa2.head_dim        = cfg_.head_dim;
-    fa2.n_kv            = in.n_kv;
-    fa2.q_pos_base      = in.pos_base;
-    fa2.swa_window      = cfg_.swa_window;
-    fa2.swa_ring_blocks = cfg_.swa_ring_blocks;
-    fa2.max_n_kv_hint   = (cfg_.swa_window > 0u && in.max_n_kv_hint > 0u)
-                              ? std::min(in.max_n_kv_hint, cfg_.swa_window + in.T)
-                              : in.max_n_kv_hint;
-    fa2.scale           = cfg_.attn_scale;
-    fa2.causal          = cfg_.causal;
-    fa2.k_dtype         = cfg_.k_dtype;
-    fa2.v_dtype         = cfg_.v_dtype;
+        // 3. Paged Split-Scale FlashAttention (+ fused sigmoid gate, SWA, DFS tree mask)
+        kernels::PagedAttentionParams fa2{};
+        fa2.q_f16           = scratch.q_f16;
+        fa2.k_pool          = in.k_pool_dev;
+        fa2.v_pool          = in.v_pool_dev;
+        fa2.gate_f16_opt    = y_gate_opt;
+        fa2.out_f16         = scratch.attn_out_f16;
+        fa2.out_f32         = nullptr;
+        fa2.step_params_dev = in.step_params_dev;
+        fa2.block_table_dev = in.block_table_dev;
+        fa2.tree_mask_dev   = in.tree_mask_dev;
+        fa2.scratch         = scratch.fa2_scratch;
+        fa2.scratch_bytes   = scratch.fa2_bytes;
+        fa2.T               = in.T;
+        fa2.n_head_q        = cfg_.n_head_q_local;
+        fa2.n_head_kv       = cfg_.n_head_kv_local;
+        fa2.head_dim        = cfg_.head_dim;
+        fa2.n_kv            = in.n_kv;
+        fa2.q_pos_base      = in.pos_base;
+        fa2.swa_window      = cfg_.swa_window;
+        fa2.swa_ring_blocks = cfg_.swa_ring_blocks;
+        fa2.max_n_kv_hint   = (cfg_.swa_window > 0u && in.max_n_kv_hint > 0u)
+                                  ? std::min(in.max_n_kv_hint, cfg_.swa_window + in.T)
+                                  : in.max_n_kv_hint;
+        fa2.scale           = cfg_.attn_scale;
+        fa2.causal          = cfg_.causal;
+        fa2.k_dtype         = cfg_.k_dtype;
+        fa2.v_dtype         = cfg_.v_dtype;
 
-    // Enable exact straddling GQA mapping when a TP rank spans multiple KV heads non-uniformly
-    const bool aligned_gqa =
-        (cfg_.n_head_kv_local == 1u) ||
-        ((cfg_.n_head_q_local % cfg_.n_head_kv_local) == 0u &&
-         (cfg_.q_head_start % cfg_.gqa_ratio_global) == 0u &&
-         (cfg_.n_head_q_local / cfg_.n_head_kv_local) == cfg_.gqa_ratio_global);
-    if (!aligned_gqa) {
-        fa2.gqa_ratio_override = cfg_.gqa_ratio_global;
-        fa2.gqa_q_offset       = cfg_.q_head_start;
-        fa2.gqa_kv_offset      = cfg_.kv_head_start;
-    }
+        // Enable exact straddling GQA mapping when a TP rank spans multiple KV heads non-uniformly
+        const bool aligned_gqa =
+            (cfg_.n_head_kv_local == 1u) ||
+            ((cfg_.n_head_q_local % cfg_.n_head_kv_local) == 0u &&
+             (cfg_.q_head_start % cfg_.gqa_ratio_global) == 0u &&
+             (cfg_.n_head_q_local / cfg_.n_head_kv_local) == cfg_.gqa_ratio_global);
+        if (!aligned_gqa) {
+            fa2.gqa_ratio_override = cfg_.gqa_ratio_global;
+            fa2.gqa_q_offset       = cfg_.q_head_start;
+            fa2.gqa_kv_offset      = cfg_.kv_head_start;
+        }
 
-    if (auto st = kernels::launch_paged_attention(stream, fa2); !st.ok()) {
-        return st;
+        if (auto st = kernels::launch_paged_attention(stream, fa2); !st.ok()) {
+            return st;
+        }
     }
 
     // 4. Row-parallel output projection W_o -> FP32 partial
-    if (auto st = kernels::gemm_f16_in_f32_out(
-            stream,
-            weights_.W_o,
-            scratch.attn_out_f16,
-            in.out_partial_f32,
-            in.T,
-            scratch.gemm_scratch,
-            scratch.gemm_bytes,
-            false); !st.ok()) {
-        return st;
+    {
+        bench::RooflineProfiler::ScopedGpuPhase prof(
+            in.profiler, stream, bench::Phase::Gemm, weights_.W_o.total_bytes());
+        if (auto st = kernels::gemm_f16_in_f32_out(
+                stream,
+                weights_.W_o,
+                scratch.attn_out_f16,
+                in.out_partial_f32,
+                in.T,
+                scratch.gemm_scratch,
+                scratch.gemm_bytes,
+                false,
+                in.split_k_override); !st.ok()) {
+            return st;
+        }
     }
 
     if (in.lora_hook != nullptr) {

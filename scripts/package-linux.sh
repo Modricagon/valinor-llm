@@ -9,18 +9,24 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ROCM_PATH="${ROCM_PATH:-/opt/rocm-10.2}"
 GPU_TARGETS="${GPU_TARGETS:-gfx10-3-generic;gfx11-generic;gfx12-generic}"
+NATIVE_GPU_TARGETS="${NATIVE_GPU_TARGETS:-gfx11-generic;gfx12-generic}"
 BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build-release-linux}"
+NATIVE_BUILD_DIR="${NATIVE_BUILD_DIR:-$REPO_ROOT/build-release-linux-native}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/dist}"
 JOBS="${JOBS:-$(nproc)}"
 SKIP_BUILD=0
+SKIP_NATIVE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --rocm)       ROCM_PATH="$2"; shift 2 ;;
-        --targets)    GPU_TARGETS="$2"; shift 2 ;;
-        --build-dir)  BUILD_DIR="$2"; shift 2 ;;
-        --out-dir)    OUT_DIR="$2"; shift 2 ;;
-        --skip-build) SKIP_BUILD=1; shift ;;
+        --rocm)             ROCM_PATH="$2"; shift 2 ;;
+        --targets)          GPU_TARGETS="$2"; shift 2 ;;
+        --native-targets)   NATIVE_GPU_TARGETS="$2"; shift 2 ;;
+        --build-dir)        BUILD_DIR="$2"; shift 2 ;;
+        --native-build-dir) NATIVE_BUILD_DIR="$2"; shift 2 ;;
+        --out-dir)          OUT_DIR="$2"; shift 2 ;;
+        --skip-build)       SKIP_BUILD=1; shift ;;
+        --skip-native)      SKIP_NATIVE=1; shift ;;
         *) echo "Unknown arg: $1" >&2; exit 1 ;;
     esac
 done
@@ -29,9 +35,11 @@ COMMIT_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 SHORT_SHA="${COMMIT_SHA:0:9}"
 
 echo "=== Packaging Valinor Linux Release ($SHORT_SHA) ==="
-echo "  ROCm:    $ROCM_PATH"
-echo "  Targets: $GPU_TARGETS"
-echo "  Build:   $BUILD_DIR"
+echo "  ROCm:           $ROCM_PATH"
+echo "  Classic Targets:$GPU_TARGETS"
+echo "  Native Targets: $NATIVE_GPU_TARGETS"
+echo "  Build (Classic):$BUILD_DIR"
+echo "  Build (Native): $NATIVE_BUILD_DIR"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
     cmake -S "$REPO_ROOT" -B "$BUILD_DIR" \
@@ -55,6 +63,28 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         -DCMAKE_BUILD_RPATH='$ORIGIN'
 
     cmake --build "$BUILD_DIR" -j"$JOBS" --target llama-server valinor-launcher valinor-memd
+
+    if [ "$SKIP_NATIVE" -eq 0 ] && [ -f "$REPO_ROOT/valinor/CMakeLists.txt" ]; then
+        echo "==> Building standalone Valinor Native (valinor-server + valinor-engine)..."
+        NATIVE_CC="$ROCM_PATH/lib/llvm/bin/clang"
+        NATIVE_CXX="$ROCM_PATH/lib/llvm/bin/clang++"
+        [ -x "$NATIVE_CC" ]  || NATIVE_CC="$ROCM_PATH/bin/amdclang"
+        [ -x "$NATIVE_CXX" ] || NATIVE_CXX="$ROCM_PATH/bin/amdclang++"
+        cmake -S "$REPO_ROOT/valinor" -B "$NATIVE_BUILD_DIR" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVALINOR_ENABLE_HIP=ON \
+            -DVALINOR_BUILD_TESTS=OFF \
+            -DVALINOR_GPU_TARGETS="$NATIVE_GPU_TARGETS" \
+            -DCMAKE_PREFIX_PATH="$ROCM_PATH" \
+            -DCMAKE_C_COMPILER="$NATIVE_CC" \
+            -DCMAKE_CXX_COMPILER="$NATIVE_CXX" \
+            -DCMAKE_C_FLAGS="-march=x86-64" \
+            -DCMAKE_CXX_FLAGS="-march=x86-64" \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_RPATH='$ORIGIN'
+
+        cmake --build "$NATIVE_BUILD_DIR" -j"$JOBS" --target valinor-server valinor-engine
+    fi
 fi
 
 STAGE_DIR="$OUT_DIR/stage-linux"
@@ -65,6 +95,23 @@ BIN_DIR="$BUILD_DIR/bin"
 cp -a "$BIN_DIR/valinor-launcher" "$STAGE_DIR/"
 cp -a "$BIN_DIR/llama-server" "$STAGE_DIR/"
 [ -f "$BIN_DIR/valinor-memd" ] && cp -a "$BIN_DIR/valinor-memd" "$STAGE_DIR/"
+
+if [ "$SKIP_NATIVE" -eq 0 ] && [ -f "$REPO_ROOT/valinor/CMakeLists.txt" ]; then
+    NATIVE_SRV="$NATIVE_BUILD_DIR/server/valinor-server"
+    NATIVE_ENG="$NATIVE_BUILD_DIR/engine/valinor-engine"
+    if [ -f "$NATIVE_SRV" ]; then
+        cp -a "$NATIVE_SRV" "$STAGE_DIR/valinor-server"
+    elif [ "$SKIP_BUILD" -eq 0 ]; then
+        echo "ERROR: missing built Valinor Native binary $NATIVE_SRV" >&2
+        exit 1
+    fi
+    if [ -f "$NATIVE_ENG" ]; then
+        cp -a "$NATIVE_ENG" "$STAGE_DIR/valinor-engine"
+    elif [ "$SKIP_BUILD" -eq 0 ]; then
+        echo "ERROR: missing built Valinor Native binary $NATIVE_ENG" >&2
+        exit 1
+    fi
+fi
 
 # Copy all built Valinor/GGML/llama shared libraries (preserving SONAME symlinks)
 for lib in "$BIN_DIR"/libggml*.so* "$BIN_DIR"/libllama*.so* "$BIN_DIR"/libmtmd*.so*; do
@@ -101,7 +148,7 @@ if [ -n "$OBJDUMP_BIN" ]; then
 
     TMP_DIS="$(mktemp)"
     trap 'rm -f "$TMP_DIS"' EXIT
-    for bin in "$STAGE_DIR/llama-server" "$STAGE_DIR/valinor-launcher" "$STAGE_DIR/valinor-memd" "$STAGE_DIR"/libggml*.so* "$STAGE_DIR"/libllama*.so* "$STAGE_DIR"/libmtmd*.so*; do
+    for bin in "$STAGE_DIR/llama-server" "$STAGE_DIR/valinor-server" "$STAGE_DIR/valinor-engine" "$STAGE_DIR/valinor-launcher" "$STAGE_DIR/valinor-memd" "$STAGE_DIR"/libggml*.so* "$STAGE_DIR"/libllama*.so* "$STAGE_DIR"/libmtmd*.so*; do
         [ -f "$bin" ] && [ ! -L "$bin" ] || continue
         bname="$(basename "$bin")"
         BAN_RE="$PAT_NO_V3PLUS"

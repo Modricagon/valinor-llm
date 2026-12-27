@@ -1,6 +1,7 @@
 #pragma once
 
 #include "valinor/core/result.hpp"
+#include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/fused_ops.hpp"
 #include "valinor/engine/kernels/gemm.hpp"
@@ -51,7 +52,9 @@ struct LmHeadLocalInputs {
     uint32_t                   bitmask_stride_words = 0;
     uint32_t                   T                    = 1;
     bool                       skip_norm            = false;   // True when fused with last layer's k_m_turn
+    uint32_t                   split_k_override     = 0;
     ILoRAHook*                 lora_hook            = nullptr;
+    bench::RooflineProfiler*   profiler             = nullptr;
 };
 
 class LmHeadBlock {
@@ -62,7 +65,7 @@ public:
 
     [[nodiscard]] core::Status validate() const;
 
-    [[nodiscard]] size_t required_gemm_scratch_bytes(uint32_t T) const noexcept;
+    [[nodiscard]] size_t required_gemm_scratch_bytes(uint32_t T, uint32_t split_k_override = 0) const noexcept;
     [[nodiscard]] size_t required_vtopk_scratch_bytes(uint32_t T) const noexcept;
 
     // Runs optional output_norm -> W_lm_head -> optional LoRA -> logit_scale/softcap ->

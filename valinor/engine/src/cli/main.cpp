@@ -3,6 +3,9 @@
 #include "valinor/core/hw_probe.hpp"
 #include "valinor/core/log.hpp"
 #include "valinor/core/sys_interfaces.hpp"
+#include "valinor/engine/bench/auto_tuner.hpp"
+#include "valinor/engine/bench/bench_runner.hpp"
+#include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
 #include "valinor/engine/model_runner.hpp"
@@ -12,6 +15,7 @@
 #include "valinor/engine/spec/dflash2_drafter.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
 #include "valinor/engine/spec/suffix_drafter.hpp"
+#include "valinor/engine/vocab/tokenizer.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -63,9 +67,23 @@ struct CliOptions {
     uint32_t              spec_draft_n_max      = 15u;
     float                 tree_alpha            = 0.7f;
     float                 tree_min_p            = 0.02f;
+    uint32_t              suffix_depth          = 8u;
+    uint32_t              gemm_split_k          = 0u;
     std::string           json_schema_arg;
     uint32_t              spec_prefill_evict    = 0u;
     bool                  spec_skip_prefill_taps = false;
+
+    // Built-in Benchmark, Roofline Profiler & Live Auto-Tuner flags (WP 1.9)
+    bool                  run_bench             = false;
+    engine::bench::BenchScale bench_scale       = engine::bench::BenchScale::Standard;
+    uint32_t              bench_decode_tokens   = 0u;
+    std::vector<uint32_t> bench_prefill_lens;
+    std::filesystem::path bench_json_path;
+    bool                  profile_roofline      = false;
+    bool                  run_auto_tune         = false;
+    bool                  auto_tune_quick       = false;
+    std::filesystem::path auto_tune_dir;
+    std::filesystem::path auto_tune_json_path;
 
     // Parity verification flags
     bool                  parity_check      = false;
@@ -115,7 +133,20 @@ void print_usage() {
         << "  --ref-file <path>          Golden parity dump file (.json or .bin)\n"
         << "  --ref-server <url>         External OpenAI/completion reference server URL\n"
         << "  --max-logit-diff <f>       Max allowed absolute logit difference (default: 0.05)\n"
-        << "  --min-cosine <f>           Min allowed logit cosine similarity (default: 0.999)\n";
+        << "  --min-cosine <f>           Min allowed logit cosine similarity (default: 0.999)\n"
+        << "  --bench                    Run built-in 5-category decode + cold prefill benchmark\n"
+        << "  --bench-quick              Run quick built-in benchmark\n"
+        << "  --bench-scale <mode>       Benchmark scale: standard | quick | toy\n"
+        << "  --bench-decode-tokens <N>  Override generated tokens per benchmark category\n"
+        << "  --bench-prefill-lens <csv> Cold prefill lengths CSV (default: 2048,8192,16384,32768)\n"
+        << "  --bench-json <path>        Export machine-readable benchmark report JSON\n"
+        << "  --profile-roofline         Enable live per-phase GPU/host Roofline Profiler\n"
+        << "  --auto-tune                Run live coordinate-descent auto-tuner (0 disk reloads)\n"
+        << "  --auto-tune-quick          Use fast mini-probes during --auto-tune\n"
+        << "  --auto-tune-dir <dir>      Config directory for tuned-profiles/<sig>.json\n"
+        << "  --auto-tune-json <path>    Export machine-readable auto-tune report JSON\n"
+        << "  --config-dir <dir>         Alias for --auto-tune-dir (honored by --valinor-auto-dry-run)\n"
+        << "  --gemm-split-k <N>         Explicit GEMM split-K override (0 = auto, 1..4)\n";
 }
 
 bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string>& raw_args, std::string& err) {
@@ -286,6 +317,61 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             opts.spec_skip_prefill_taps = true;
         } else if (arg == "--allow-token-mismatch") {
             opts.thresholds.require_exact_tokens = false;
+        } else if (arg == "--bench") {
+            opts.run_bench = true;
+        } else if (arg == "--bench-quick") {
+            opts.run_bench   = true;
+            opts.bench_scale = engine::bench::BenchScale::Quick;
+        } else if (arg == "--bench-scale") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto sc = engine::bench::parse_bench_scale(*v);
+            if (!sc.has_value()) {
+                err = "invalid --bench-scale: " + std::string(*v);
+                return false;
+            }
+            opts.run_bench   = true;
+            opts.bench_scale = *sc;
+        } else if (arg == "--bench-decode-tokens") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.bench_decode_tokens = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--bench-prefill-lens") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto lens = engine::bench::parse_prefill_lengths_csv(*v);
+            if (!lens.ok()) {
+                err = lens.status().to_string();
+                return false;
+            }
+            opts.bench_prefill_lens = std::move(lens.value());
+        } else if (arg == "--bench-json") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.bench_json_path = std::filesystem::path(*v);
+        } else if (arg == "--profile-roofline") {
+            opts.profile_roofline = true;
+        } else if (arg == "--auto-tune") {
+            opts.run_auto_tune = true;
+        } else if (arg == "--auto-tune-quick") {
+            opts.run_auto_tune   = true;
+            opts.auto_tune_quick = true;
+        } else if (arg == "--auto-tune-dir" || arg == "--config-dir") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.auto_tune_dir = std::filesystem::path(*v);
+        } else if (arg == "--auto-tune-json") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.auto_tune_json_path = std::filesystem::path(*v);
+        } else if (arg == "--suffix-depth") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.suffix_depth = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--gemm-split-k") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.gemm_split_k = static_cast<uint32_t>(std::stoul(std::string(*v)));
         }
     }
     return true;
@@ -313,9 +399,10 @@ int run_autopilot_dry_run(const CliOptions& opts, const std::vector<std::string>
     }
 
     core::AutopilotInput inp{};
-    inp.hw        = std::move(hw_res.value());
-    inp.model     = std::move(model_res.value());
-    inp.overrides = core::parse_user_overrides(raw_args, env);
+    inp.hw         = std::move(hw_res.value());
+    inp.model      = std::move(model_res.value());
+    inp.overrides  = core::parse_user_overrides(raw_args, env);
+    inp.config_dir = opts.auto_tune_dir.empty() ? core::default_config_dir(env) : opts.auto_tune_dir;
 
     if (!opts.draft_path.empty()) {
         auto dr = core::read_gguf_summary(opts.draft_path);
@@ -675,8 +762,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        if (opts.suffix_draft) {
-            auto sdr = engine::spec::SuffixDrafter::create();
+        if (opts.suffix_draft || opts.run_auto_tune) {
+            engine::spec::SuffixDrafterConfig scfg{};
+            scfg.max_draft_len = std::clamp<uint32_t>(opts.suffix_depth, 1u, engine::DraftTree::kMaxNodes - 1u);
+            auto sdr = engine::spec::SuffixDrafter::create(scfg);
             if (!sdr.ok()) {
                 std::cerr << "[valinor-engine] SuffixDrafter init failed: " << sdr.status().to_string() << "\n";
                 return 1;
@@ -690,8 +779,15 @@ int main(int argc, char** argv) {
             muse->set_drafter(composite_drafter.get());
         } else if (dflash_drafter) {
             muse->set_drafter(dflash_drafter.get());
-        } else if (suffix_drafter) {
+        } else if (suffix_drafter && opts.suffix_draft) {
             muse->set_drafter(suffix_drafter.get());
+        }
+
+        if (opts.gemm_split_k > 0u) {
+            muse->set_gemm_split_k_override(opts.gemm_split_k);
+        }
+        if (opts.profile_roofline) {
+            muse->set_profile_roofline(true);
         }
 
         engine::TreeConfig tcfg{};
@@ -726,6 +822,132 @@ int main(int argc, char** argv) {
             grammar_matcher = std::make_unique<engine::spec::GrammarMatcher>(std::move(m_res.value()));
             muse->set_grammar_matcher(grammar_matcher.get());
         }
+    }
+
+    if (opts.run_auto_tune) {
+        if (muse == nullptr) {
+            std::cerr << "[valinor-engine] --auto-tune currently requires MuseGlimmerRunner\n";
+            return 1;
+        }
+        core::RealEnvProvider env;
+        core::RealHwProbe     probe;
+        std::string hw_sig = "unknown_hw";
+        if (auto hw_res = probe.probe(env); hw_res.ok()) {
+            hw_sig = core::compute_hardware_signature(hw_res.value());
+        }
+        uint64_t model_hash   = 0u;
+        uint64_t drafter_hash = 0u;
+        if (auto ms = core::read_gguf_summary(opts.model_path); ms.ok()) {
+            model_hash = ms.value().header_hash;
+        }
+        if (!opts.draft_path.empty()) {
+            if (auto ds = core::read_gguf_summary(opts.draft_path); ds.ok()) {
+                drafter_hash = ds.value().header_hash;
+            }
+        }
+
+        std::optional<engine::vocab::Tokenizer> tok_opt;
+        if (auto tr = engine::vocab::Tokenizer::load_from_gguf_path(opts.model_path); tr.ok()) {
+            tok_opt.emplace(std::move(tr.value()));
+        }
+
+        engine::bench::AutoTuneConfig acfg{};
+        acfg.hardware_signature     = hw_sig;
+        acfg.model_header_hash      = model_hash;
+        acfg.drafter_header_hash    = drafter_hash;
+        acfg.model_name             = muse->spec().model_name;
+        acfg.world_size             = muse->world_size();
+        acfg.has_drafter            = (muse->drafter() != nullptr);
+        acfg.has_suffix_drafter     = (suffix_drafter != nullptr && (composite_drafter != nullptr || opts.suffix_draft));
+        acfg.quick_mode             = opts.auto_tune_quick;
+        acfg.probe_decode_tokens    = opts.auto_tune_quick ? 12u : 24u;
+        acfg.probe_prompt_tokens    = opts.auto_tune_quick ? 12u : 16u;
+        acfg.config_dir             = opts.auto_tune_dir.empty() ? core::default_config_dir(env) : opts.auto_tune_dir;
+        acfg.baseline.draft_n_max   = static_cast<int32_t>(opts.spec_draft_n_max);
+        acfg.baseline.tree_alpha    = static_cast<double>(opts.tree_alpha);
+        acfg.baseline.tree_min_p    = static_cast<double>(opts.tree_min_p);
+        acfg.baseline.suffix_lookup_depth = static_cast<int32_t>(opts.suffix_depth);
+        acfg.baseline.gemm_split_k  = static_cast<int32_t>(opts.gemm_split_k);
+        acfg.baseline.shard_weights = lcfg.world.shard_weights();
+
+        auto eval_fn = engine::bench::make_live_runner_evaluator(
+            *muse, tok_opt ? &(*tok_opt) : nullptr, suffix_drafter.get(), composite_drafter.get(), acfg);
+        auto at_res = engine::bench::run_auto_tune(acfg, eval_fn);
+        if (!at_res.ok()) {
+            std::cerr << "[valinor-engine] --auto-tune failed: " << at_res.status().to_string() << "\n";
+            return 1;
+        }
+        engine::bench::apply_candidate_live(
+            *muse, suffix_drafter.get(), composite_drafter.get(), at_res.value().winner.candidate);
+        std::cout << engine::bench::format_auto_tune_report_text(at_res.value());
+        if (!opts.auto_tune_json_path.empty()) {
+            core::RealFileSystem io;
+            const std::string jtext = engine::bench::auto_tune_report_to_json(at_res.value());
+            if (auto st = io.write_all(
+                    opts.auto_tune_json_path,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(jtext.data()), jtext.size())); !st.ok()) {
+                std::cerr << "[valinor-engine] failed writing --auto-tune-json: " << st.to_string() << "\n";
+                return 1;
+            }
+        }
+        if (!opts.run_bench) {
+            return 0;
+        }
+    }
+
+    if (opts.run_bench) {
+        if (muse == nullptr) {
+            std::cerr << "[valinor-engine] --bench currently requires MuseGlimmerRunner\n";
+            return 1;
+        }
+        std::optional<engine::vocab::Tokenizer> tok_opt;
+        if (auto tr = engine::vocab::Tokenizer::load_from_gguf_path(opts.model_path); tr.ok()) {
+            tok_opt.emplace(std::move(tr.value()));
+        }
+
+        std::string gpu_label;
+        for (const auto& d : devs.value()) {
+            if (d.device_id == device_id) {
+                gpu_label = std::to_string(muse->world_size()) + "x " + d.name + " (" + d.gcn_arch_name + ")";
+                break;
+            }
+        }
+        std::string quant_label = "Native";
+        if (auto ms = core::read_gguf_summary(opts.model_path); ms.ok()) {
+            quant_label = std::string(core::get_quant_type_info(ms.value().dominant_weight_quant).name);
+        }
+        std::string drafter_label;
+        if (dflash_drafter && suffix_drafter) {
+            drafter_label = "DFlash2+Suffix";
+        } else if (dflash_drafter) {
+            drafter_label = "DFlash2";
+        } else if (suffix_drafter && opts.suffix_draft) {
+            drafter_label = "Suffix";
+        }
+
+        engine::bench::BenchConfig bcfg{};
+        bcfg.scale                  = opts.bench_scale;
+        bcfg.decode_tokens_override = opts.bench_decode_tokens;
+        bcfg.prefill_lengths        = opts.bench_prefill_lens;
+        bcfg.profile_roofline       = opts.profile_roofline;
+        bcfg.hardware_label         = gpu_label;
+        bcfg.quant_label            = quant_label;
+        bcfg.drafter_label          = drafter_label;
+
+        auto bres = engine::bench::run_benchmark(*muse, tok_opt ? &(*tok_opt) : nullptr, bcfg);
+        if (!bres.ok()) {
+            std::cerr << "[valinor-engine] --bench failed: " << bres.status().to_string() << "\n";
+            return 1;
+        }
+        std::cout << engine::bench::format_bench_report_text(bres.value()) << "\n";
+        std::cout << engine::bench::format_bench_report_markdown(bres.value()) << "\n";
+        if (!opts.bench_json_path.empty()) {
+            if (auto st = engine::bench::save_bench_report_json(opts.bench_json_path, bres.value()); !st.ok()) {
+                std::cerr << "[valinor-engine] failed saving --bench-json: " << st.to_string() << "\n";
+                return 1;
+            }
+        }
+        return 0;
     }
 
     engine::SamplingConfig sampling{};

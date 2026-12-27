@@ -41,6 +41,11 @@ struct ValinorModelCaps {
     bool                     supports_reasoning_effort   = false;
     bool                     supports_reasoning_preserve = false;
     std::vector<std::string> reasoning_effort_levels;     // e.g. ["low", "medium", "high"] or ["minimal","low","medium","high"]
+
+    // Valinor Native M1 quant eligibility (ADR-0008: Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16)
+    bool                     tensor_quants_checked       = false;
+    bool                     native_m1_quants_ok         = false;
+    std::vector<std::string> native_unsupported_quants;
 };
 
 struct ValinorLocalFileEntry {

@@ -488,6 +488,12 @@ bool valinor_download_and_apply_update(
     if (fs::exists(new_rel_dir / "llama-server", ec)) {
         chmod((new_rel_dir / "llama-server").c_str(), 0755);
     }
+    if (fs::exists(new_rel_dir / "valinor-server", ec)) {
+        chmod((new_rel_dir / "valinor-server").c_str(), 0755);
+    }
+    if (fs::exists(new_rel_dir / "valinor-engine", ec)) {
+        chmod((new_rel_dir / "valinor-engine").c_str(), 0755);
+    }
     if (fs::exists(new_rel_dir / "valinor-memd", ec)) {
         chmod((new_rel_dir / "valinor-memd").c_str(), 0755);
     }

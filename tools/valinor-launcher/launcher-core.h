@@ -87,6 +87,7 @@ struct LauncherConfig {
 
 struct LauncherAppSettings {
     std::string              theme                  = "classic";
+    std::string              engine_mode            = "classic"; // "classic" (default) | "native" (Developer Preview)
     std::string              rocm_dir;
     std::vector<std::string> scan_dirs;
     std::string              update_repo            = "chaples55/valinor-llm";
@@ -95,6 +96,17 @@ struct LauncherAppSettings {
     bool                     log_collapsed          = false;
     std::string              memd_socket;           // Linux optional valinor-memd socket path
     bool                     use_memd               = false;
+};
+
+struct NativeEngineEligibility {
+    bool        eligible         = false;
+    bool        binary_present   = false;
+    bool        gpu_supported    = false;
+    bool        model_supported  = false;
+    bool        quant_supported  = false;
+    bool        addons_supported = true;
+    std::string native_exe_path;
+    std::string lock_reason;
 };
 
 struct ApiKeyEntry {
@@ -205,6 +217,8 @@ private:
     LauncherConfig             launched_cfg_;
     bool                       has_launched_cfg_ = false;
     int                        launched_boot_draft_nmax_ = -1;
+    std::string                launched_engine_  = "classic";
+    std::string                active_engine_;   // Confirmed via /health or /api/snapshot ("classic" | "valinor-native")
     LauncherAppSettings        settings_;
     std::string                active_profile_;
     std::vector<std::string>   profile_names_;
@@ -278,6 +292,8 @@ private:
     void refresh_profile_list_locked();
     bool probe_rocm_locked(const std::string & manual_dir = "");
     void recompute_plan_locked(bool overwrite_fields);
+    NativeEngineEligibility evaluate_native_eligibility_locked(const LauncherConfig & c) const;
+    std::string effective_engine_locked(const LauncherConfig & c) const;
     LaunchSpec build_launch_spec_locked(const LauncherConfig & c) const;
     ConfigDiffSummary compute_diff_locked() const;
     std::string format_plan_summary_locked() const;

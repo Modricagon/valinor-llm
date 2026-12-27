@@ -1,6 +1,7 @@
 #pragma once
 
 #include "valinor/core/result.hpp"
+#include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
 #include "valinor/server/chat_template.hpp"
 #include "valinor/server/output_parser.hpp"
@@ -118,6 +119,7 @@ struct ServerMetricsSnapshot {
     uint64_t                  ephemeral_cache_hints      = 0u;
     uint64_t                  queued_requests            = 0u;
     std::vector<SlotSnapshot> slots;
+    std::optional<engine::bench::RooflineSnapshot> roofline_profile;
 };
 
 // --- Pure Request Parsers ---

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "valinor/core/result.hpp"
+#include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/fused_ops.hpp"
 #include "valinor/engine/kernels/gemm.hpp"
@@ -81,7 +82,9 @@ struct AttentionForwardInputs {
     uint32_t                   n_kv            = 0;       // Fallback when step_params_dev == nullptr
     uint32_t                   pos_base        = 0;       // Fallback when step_params_dev == nullptr
     uint32_t                   max_n_kv_hint   = 0;       // Fixed hint for static HIP Graph parity
+    uint32_t                   split_k_override = 0;      // 0 = auto, >0 = explicit split-K override
     ILoRAHook*                 lora_hook       = nullptr;
+    bench::RooflineProfiler*   profiler        = nullptr;
 };
 
 class AttentionBlock {
@@ -93,7 +96,7 @@ public:
     [[nodiscard]] core::Status validate() const;
 
     // Pure-C++ Zone 1 scratch size helpers.
-    [[nodiscard]] size_t required_gemm_scratch_bytes(uint32_t T) const noexcept;
+    [[nodiscard]] size_t required_gemm_scratch_bytes(uint32_t T, uint32_t split_k_override = 0) const noexcept;
     [[nodiscard]] size_t required_fa2_scratch_bytes(uint32_t T, uint32_t max_n_kv) const noexcept;
 
     // Executes local per-rank attention (QKVG -> qkv_prep -> PagedFA2 -> W_o -> optional LoRA).
