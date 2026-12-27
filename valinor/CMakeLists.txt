@@ -66,11 +66,56 @@ if(VALINOR_ENABLE_HIP)
     if(NOT hip_FOUND)
         find_package(hip CONFIG REQUIRED HINTS ${_valinor_hip_hints} PATH_SUFFIXES lib/cmake/hip)
     endif()
+
+    set(VALINOR_ROCM_ROOT "${HIP_PACKAGE_PREFIX_DIR}" CACHE PATH "Discovered ROCm/HIP SDK prefix")
+    set(VALINOR_ROCM_DEVICE_LIB_PATH "")
+    foreach(_bc_cand
+        "${VALINOR_ROCM_ROOT}/lib/llvm/amdgcn/bitcode"
+        "${VALINOR_ROCM_ROOT}/amdgcn/bitcode"
+        "${VALINOR_ROCM_ROOT}/llvm/amdgcn/bitcode")
+        if(EXISTS "${_bc_cand}/ockl.bc")
+            set(VALINOR_ROCM_DEVICE_LIB_PATH "${_bc_cand}")
+            break()
+        endif()
+    endforeach()
+
+    set(VALINOR_LLVM_BIN_DIR "")
+    foreach(_llvm_cand
+        "${VALINOR_ROCM_ROOT}/lib/llvm/bin"
+        "${VALINOR_ROCM_ROOT}/llvm/bin")
+        if(EXISTS "${_llvm_cand}")
+            set(VALINOR_LLVM_BIN_DIR "${_llvm_cand}")
+            break()
+        endif()
+    endforeach()
+
     add_library(valinor_amdhip64 INTERFACE)
     add_library(valinor::amdhip64 ALIAS valinor_amdhip64)
     target_link_libraries(valinor_amdhip64 INTERFACE hip::host)
     target_compile_definitions(valinor_amdhip64 INTERFACE VALINOR_HAS_HIP=1)
-    message(STATUS "[Valinor] HIP enabled (amdhip64 only); GPU targets: ${VALINOR_GPU_TARGETS}")
+
+    function(valinor_add_hip_sources target scope)
+        set(_hip_flags
+            -x hip
+            "--rocm-path=${VALINOR_ROCM_ROOT}"
+            -isystem "${VALINOR_ROCM_ROOT}/include"
+        )
+        if(VALINOR_ROCM_DEVICE_LIB_PATH)
+            list(APPEND _hip_flags "--rocm-device-lib-path=${VALINOR_ROCM_DEVICE_LIB_PATH}")
+        endif()
+        foreach(_arch IN LISTS VALINOR_GPU_TARGETS)
+            list(APPEND _hip_flags "--offload-arch=${_arch}")
+        endforeach()
+        foreach(_src IN LISTS ARGN)
+            set_source_files_properties("${_src}" PROPERTIES
+                LANGUAGE CXX
+                COMPILE_OPTIONS "${_hip_flags}"
+            )
+            target_sources(${target} ${scope} "${_src}")
+        endforeach()
+    endfunction()
+
+    message(STATUS "[Valinor] HIP enabled (amdhip64 only); ROCm: ${VALINOR_ROCM_ROOT}; GPU targets: ${VALINOR_GPU_TARGETS}")
 else()
     message(STATUS "[Valinor] HIP disabled (pure CPU host build)")
 endif()
@@ -218,6 +263,10 @@ target_include_directories(valinor_doctest SYSTEM INTERFACE "${doctest_SOURCE_DI
 add_library(valinor_json INTERFACE)
 add_library(valinor::json ALIAS valinor_json)
 target_include_directories(valinor_json SYSTEM INTERFACE "${nlohmann_json_SOURCE_DIR}/single_include")
+# ROCm 10.2 bundles an older nlohmann/json.hpp under <rocm>/include/nlohmann with the same
+# ABI namespace; prepend our pinned FetchContent header BEFORE any ROCm SYSTEM include dir
+# so every target under valinor/ sees a single consistent serializer layout (no ODR mismatch).
+include_directories(BEFORE SYSTEM "${nlohmann_json_SOURCE_DIR}/single_include")
 
 add_library(valinor_httplib INTERFACE)
 add_library(valinor::httplib ALIAS valinor_httplib)

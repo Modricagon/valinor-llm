@@ -45,8 +45,8 @@ YAML_LDS_RE  = re.compile(r'^\s*\.group_segment_fixed_size:\s*(\d+)\s*$')
 RPASS_FUNC_RE    = re.compile(r'Function Name:\s*([^\s\[\]]+)')
 RPASS_SCRATCH_RE = re.compile(r'ScratchSize(?:\s*\[[^\]]+\])?:\s*(\d+)')
 RPASS_VGPR_RE    = re.compile(r'VGPRs:\s*(\d+)')
-RPASS_SGPR_RE    = re.compile(r'SGPRs:\s*(\d+)')
-RPASS_LDS_RE     = re.compile(r'LDSByteSize(?:\s*\[[^\]]+\])?:\s*(\d+)')
+RPASS_SGPR_RE    = re.compile(r'(?:Total)?SGPRs:\s*(\d+)')
+RPASS_LDS_RE     = re.compile(r'(?:LDSByteSize|LDS Size)(?:\s*\[[^\]]+\])?:\s*(\d+)')
 
 # Matches objdump disassembly metadata headers (e.g., .amdhsa_private_segment_fixed_size 0)
 ASM_LABEL_RE = re.compile(r'^\s*\.amdhsa_kernel\s+([^\s]+)')
@@ -193,8 +193,73 @@ def parse_any_resource_text(text: str) -> List[KernelResource]:
     return list(seen.values())
 
 
+BUNDLE_MAGIC = b"__CLANG_OFFLOAD_BUNDLE__"
+
+
+def _unbundle_and_read_notes(
+    bundle_bytes: bytes,
+    bundler: str,
+    readelf: str,
+    tmp_dir: pathlib.Path,
+) -> List[str]:
+    """Split one or more concatenated __CLANG_OFFLOAD_BUNDLE__ blobs and read AMDHSA notes."""
+    outputs: List[str] = []
+    offsets: List[int] = []
+    pos = 0
+    while True:
+        idx = bundle_bytes.find(BUNDLE_MAGIC, pos)
+        if idx == -1:
+            break
+        offsets.append(idx)
+        pos = idx + len(BUNDLE_MAGIC)
+
+    if not offsets:
+        return outputs
+
+    for b_idx, start in enumerate(offsets):
+        end = offsets[b_idx + 1] if b_idx + 1 < len(offsets) else len(bundle_bytes)
+        chunk = bundle_bytes[start:end]
+        chunk_path = tmp_dir / f"bundle_{b_idx}.bin"
+        chunk_path.write_bytes(chunk)
+
+        lst = subprocess.run(
+            [bundler, "--list", "--type=o", f"--input={chunk_path}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        targets = [line.strip() for line in lst.stdout.splitlines() if "amdgcn" in line]
+        for t_idx, target in enumerate(targets):
+            out_hsaco = tmp_dir / f"bundle_{b_idx}_{t_idx}.hsaco"
+            unb = subprocess.run(
+                [
+                    bundler,
+                    "--unbundle",
+                    "--type=o",
+                    f"--targets={target}",
+                    f"--input={chunk_path}",
+                    f"--output={out_hsaco}",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if unb.returncode == 0 and out_hsaco.is_file() and out_hsaco.stat().st_size > 0:
+                notes = subprocess.run(
+                    [readelf, "--notes", str(out_hsaco)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if notes.stdout:
+                    outputs.append(notes.stdout)
+    return outputs
+
+
 def extract_code_object_metadata(binary_path: pathlib.Path, llvm_bin_dir: Optional[pathlib.Path] = None) -> str:
-    """Invoke llvm-readelf / llvm-objdump / clang-offload-bundler to dump AMDHSA metadata."""
+    """Invoke llvm-readelf / llvm-objdump / llvm-objcopy / clang-offload-bundler to dump AMDHSA metadata."""
+    import tempfile
+
     def find_tool(name: str) -> Optional[str]:
         if llvm_bin_dir is not None:
             for ext in ("", ".exe"):
@@ -205,10 +270,41 @@ def extract_code_object_metadata(binary_path: pathlib.Path, llvm_bin_dir: Option
 
     outputs: List[str] = []
     readelf = find_tool("llvm-readelf")
+    bundler = find_tool("clang-offload-bundler")
+    objcopy = find_tool("llvm-objcopy")
+
     if readelf:
         proc = subprocess.run([readelf, "--notes", str(binary_path)], capture_output=True, text=True, check=False)
         if proc.stdout:
             outputs.append(proc.stdout)
+
+    if not parse_amdhsa_yaml("\n".join(outputs)) and readelf and bundler:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            raw_data = binary_path.read_bytes()
+            if raw_data.startswith(BUNDLE_MAGIC):
+                outputs.extend(
+                    _unbundle_and_read_notes(raw_data, bundler, readelf, tmp_dir)
+                )
+            else:
+                dumped = False
+                if objcopy:
+                    fatbin_path = tmp_dir / "fatbin.bin"
+                    dump = subprocess.run(
+                        [objcopy, f"--dump-section=.hip_fatbin={fatbin_path}", str(binary_path)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if dump.returncode == 0 and fatbin_path.is_file() and fatbin_path.stat().st_size > 0:
+                        outputs.extend(
+                            _unbundle_and_read_notes(fatbin_path.read_bytes(), bundler, readelf, tmp_dir)
+                        )
+                        dumped = True
+                if not dumped and BUNDLE_MAGIC in raw_data:
+                    outputs.extend(
+                        _unbundle_and_read_notes(raw_data, bundler, readelf, tmp_dir)
+                    )
 
     objdump = find_tool("llvm-objdump")
     if objdump and not parse_amdhsa_yaml("\n".join(outputs)):
@@ -319,7 +415,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not path.is_file():
             print(f"[check_zero_spill] ERROR: file not found: {path}", file=sys.stderr)
             return 2
-        if path.suffix.lower() in {".hsaco", ".co", ".o", ".so", ".dll", ".exe"}:
+        if path.suffix.lower() in {".hsaco", ".co", ".o", ".obj", ".a", ".lib", ".so", ".dll", ".exe"}:
             text = extract_code_object_metadata(path, args.llvm_bin)
         else:
             text = path.read_text(encoding="utf-8", errors="replace")

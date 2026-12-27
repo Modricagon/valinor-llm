@@ -11,17 +11,99 @@ add_executable(valinor-test-unit
     unit/test_calibration.cpp
     unit/test_autopilot.cpp
     unit/test_valcache.cpp
+    unit/test_runtime_cpu.cpp
 )
 
 target_link_libraries(valinor-test-unit
     PRIVATE
         valinor::core
+        valinor::engine
         valinor::doctest
         valinor::json
         valinor::build_flags
 )
 
 add_test(NAME valinor-test-unit COMMAND valinor-test-unit)
+if(WIN32 AND VALINOR_ENABLE_HIP AND HIP_BIN_INSTALL_DIR)
+    set_tests_properties(valinor-test-unit PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+    )
+endif()
+
+# ---------------------------------------------------------------------------
+# Layer 2 — GPU Runtime Verification Suite (valinor-test-runtime, HIP ON)
+# ---------------------------------------------------------------------------
+if(VALINOR_ENABLE_HIP)
+    set(_test_hsaco_src "${CMAKE_CURRENT_SOURCE_DIR}/gpu/test_hsaco_module.hip")
+    set(_test_hsaco_out "${CMAKE_CURRENT_BINARY_DIR}/test_hsaco_module.hsaco")
+
+    set(_hsaco_arch_flags "")
+    foreach(_arch IN LISTS VALINOR_GPU_TARGETS)
+        list(APPEND _hsaco_arch_flags "--offload-arch=${_arch}")
+    endforeach()
+    set(_hsaco_bc_flags "")
+    if(VALINOR_ROCM_DEVICE_LIB_PATH)
+        list(APPEND _hsaco_bc_flags "--rocm-device-lib-path=${VALINOR_ROCM_DEVICE_LIB_PATH}")
+    endif()
+
+    add_custom_command(
+        OUTPUT "${_test_hsaco_out}"
+        COMMAND "${CMAKE_CXX_COMPILER}"
+            -x hip
+            --offload-device-only
+            -O3
+            "--rocm-path=${VALINOR_ROCM_ROOT}"
+            -isystem "${VALINOR_ROCM_ROOT}/include"
+            ${_hsaco_bc_flags}
+            ${_hsaco_arch_flags}
+            "${_test_hsaco_src}"
+            -o "${_test_hsaco_out}"
+        DEPENDS "${_test_hsaco_src}"
+        COMMENT "[Valinor] Compiling Tier-3 test .hsaco code object (${VALINOR_GPU_TARGETS})"
+        VERBATIM
+    )
+    add_custom_target(valinor_test_hsaco DEPENDS "${_test_hsaco_out}")
+
+    add_executable(valinor-test-runtime
+        gpu/test_runtime_gpu.cpp
+    )
+    valinor_add_hip_sources(valinor-test-runtime PRIVATE
+        gpu/test_runtime_gpu_kernels.hip
+    )
+    add_dependencies(valinor-test-runtime valinor_test_hsaco)
+
+    target_link_libraries(valinor-test-runtime
+        PRIVATE
+            valinor::engine
+            valinor::doctest
+            valinor::build_flags
+    )
+    target_compile_definitions(valinor-test-runtime
+        PRIVATE
+            VALINOR_TEST_HSACO_PATH="${_test_hsaco_out}"
+    )
+
+    add_test(NAME valinor-test-runtime COMMAND valinor-test-runtime)
+    if(WIN32 AND HIP_BIN_INSTALL_DIR)
+        set_tests_properties(valinor-test-runtime PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+        )
+    endif()
+
+    set(_zspill_llvm_args "")
+    if(VALINOR_LLVM_BIN_DIR)
+        list(APPEND _zspill_llvm_args --llvm-bin "${VALINOR_LLVM_BIN_DIR}")
+    endif()
+    add_test(
+        NAME check_zero_spill_runtime
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
+            ${_zspill_llvm_args}
+            --require-non-empty
+            --input "$<TARGET_FILE:valinor_engine>"
+            --input "$<TARGET_FILE:valinor-test-runtime>"
+            --input "${_test_hsaco_out}"
+    )
+endif()
 
 # ---------------------------------------------------------------------------
 # Third-Party Pinned Dependency Smoke Test (verifies all 6 FetchContent deps)
