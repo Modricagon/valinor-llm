@@ -28,6 +28,10 @@ add_library(valinor_engine STATIC
     src/kernels/paged_attention_dispatch.cpp
     src/kernels/tp_sampler_dispatch.cpp
     src/kernels/reference_cpu.cpp
+    src/spec/tree_builder.cpp
+    src/spec/suffix_drafter.cpp
+    src/spec/grammar_sampler.cpp
+    src/spec/dflash2_drafter.cpp
 )
 
 add_library(valinor::engine ALIAS valinor_engine)
@@ -44,6 +48,7 @@ target_link_libraries(valinor_engine
         valinor::core
     PRIVATE
         valinor::json
+        valinor::xgrammar
         valinor::build_flags
 )
 
@@ -76,6 +81,7 @@ if(VALINOR_ENABLE_HIP)
         src/kernels/paged_attention_k_q4.hip
         src/kernels/paged_attention_aux.hip
         src/kernels/tp_sampler.hip
+        src/spec/dflash2_kernels.hip
     )
 
     set(_valinor_enabled_list_msg "")

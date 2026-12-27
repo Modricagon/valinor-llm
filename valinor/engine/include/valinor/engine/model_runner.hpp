@@ -74,6 +74,9 @@ struct EngineLoadConfig {
     LoopConfig            loop_override{};
     std::vector<uint32_t> tap_layers;                  // Optional drafter hidden-state tap layers
     ILoRAHook*            lora_hook           = nullptr;
+    uint64_t              dynamic_pool_bytes  = 2ull * 1024ull * 1024ull; // Borrowable DynamicPool slab (drafter/vision/MoE)
+    bool                  spec_skip_prefill_taps     = false; // Skip k_m_turn taps on non-tail prefill chunks
+    uint32_t              spec_prefill_evict_tokens  = 0u;    // >0: evict drafter DynamicLease during prefills >= N tokens
 };
 
 struct ForwardRequest {
@@ -107,8 +110,19 @@ struct RunnerTelemetry {
     uint64_t                           graph_captures            = 0;
     uint64_t                           graph_direct_launches     = 0;
     uint64_t                           hot_loop_violations       = 0;
+    uint64_t                           spec_steps                = 0;
+    uint64_t                           spec_accepted_tokens      = 0;
+    uint64_t                           spec_spine_accepts        = 0; // Primary DFS spine -> k_kv_compact_tail skipped!
+    uint64_t                           spec_side_branch_accepts  = 0; // Side branch -> k_kv_compact_tail invoked!
+    uint64_t                           kv_compact_launches       = 0;
     runtime::TpAllReduceStats          tp_allreduce{};
     std::vector<runtime::VramTelemetry> rank_vram;
+
+    [[nodiscard]] double spec_tok_per_update() const noexcept {
+        return (spec_steps > 0u)
+                   ? (static_cast<double>(spec_accepted_tokens) / static_cast<double>(spec_steps))
+                   : 0.0;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -129,6 +143,16 @@ public:
         const DraftTree& tree,
         const SamplingConfig& sampling,
         bool capture_taps = false) = 0;
+
+    [[nodiscard]] virtual core::Result<StepOutput> verify_tree_with_constraints(
+        uint32_t seq_id,
+        const DraftTree& tree,
+        const SamplingConfig& sampling,
+        bool capture_taps,
+        std::span<const uint32_t> /*grammar_bitmask*/,
+        std::span<const int32_t> /*history_tokens*/) {
+        return verify_tree(seq_id, tree, sampling, capture_taps);
+    }
 
     [[nodiscard]] virtual core::Result<std::vector<float>> get_last_logits_f32() const = 0;
 

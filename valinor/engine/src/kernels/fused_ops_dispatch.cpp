@@ -85,7 +85,7 @@ core::Status launch_qkv_prep(
     if (params.T == 0u) {
         return core::Status::Ok();
     }
-    if (params.n_head_q == 0u || params.n_head_kv == 0u ||
+    if (params.n_head_kv == 0u ||
         params.head_dim == 0u || (params.head_dim % kKvSubBlock) != 0u || params.head_dim > 512u) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep: invalid head geometry");
     }
@@ -96,9 +96,12 @@ core::Status launch_qkv_prep(
     if (rdim > params.head_dim || (rdim & 1u) != 0u) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep: invalid rope_dim");
     }
-    if (params.q_in_f16 == nullptr || params.k_in_f16 == nullptr || params.v_in_f16 == nullptr ||
-        params.q_out_f16 == nullptr || params.k_pool == nullptr || params.v_pool == nullptr) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep: null tensor or KV pool pointer");
+    if (params.n_head_q > 0u && (params.q_in_f16 == nullptr || params.q_out_f16 == nullptr)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep: null Q tensor pointer");
+    }
+    if (params.k_in_f16 == nullptr || params.v_in_f16 == nullptr ||
+        params.k_pool == nullptr || params.v_pool == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep: null KV tensor or KV pool pointer");
     }
     if (params.step_params_dev == nullptr && params.block_table_dev == nullptr) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep: missing block_table");

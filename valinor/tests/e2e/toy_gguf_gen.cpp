@@ -364,6 +364,17 @@ public:
         ++kv_count_;
     }
 
+    void write_kv_u32_array(std::string_view k, const std::vector<uint32_t>& vals) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(GgufValueType::Array));
+        write_le<uint32_t>(static_cast<uint32_t>(GgufValueType::Uint32));
+        write_le<uint64_t>(vals.size());
+        for (uint32_t u : vals) {
+            write_le<uint32_t>(u);
+        }
+        ++kv_count_;
+    }
+
     void write_kv_string_array(std::string_view k, const std::vector<std::string>& vals) {
         write_string(k);
         write_le<uint32_t>(static_cast<uint32_t>(GgufValueType::Array));
@@ -616,14 +627,7 @@ core::Status write_toy_muse_gguf(
     }
 
     // Minimal clean-room BPE tokenizer metadata
-    std::vector<std::string> vocab_tokens;
-    vocab_tokens.reserve(V);
-    for (uint32_t i = 0u; i < V; ++i) {
-        if (i == 0u) vocab_tokens.emplace_back("<|bos|>");
-        else if (i == 1u) vocab_tokens.emplace_back("<|eos|>");
-        else if (i < 97u) vocab_tokens.emplace_back(1, static_cast<char>(32 + (i - 2u)));
-        else vocab_tokens.emplace_back("tok_" + std::to_string(i));
-    }
+    const std::vector<std::string> vocab_tokens = toy_muse_vocab(V);
     kv_writer.write_kv_string("tokenizer.model", "gpt2");
     kv_writer.write_kv_string("tokenizer.pre", "inkling2");
     kv_writer.write_kv_string_array("tokenizer.tokens", vocab_tokens);
@@ -632,6 +636,185 @@ core::Status write_toy_muse_gguf(
     kv_writer.write_kv_u32("tokenizer.eos_token_id", 1u);
 
     // Assemble final GGUF v3 binary
+    BinaryWriter file;
+    file.write_le<uint32_t>(kGgufMagicLE);
+    file.write_le<uint32_t>(kGgufVersion3);
+    file.write_le<uint64_t>(tensors.size());
+    file.write_le<uint64_t>(kv_writer.kv_count());
+    file.append_bytes(kv_writer.bytes());
+
+    for (const auto& t : tensors) {
+        file.write_string(t.name);
+        file.write_le<uint32_t>(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) {
+            file.write_le<uint64_t>(d);
+        }
+        file.write_le<uint32_t>(static_cast<uint32_t>(t.qtype));
+        file.write_le<uint64_t>(t.rel_offset);
+    }
+
+    file.pad_to(kGgufAlignment);
+    const size_t data_base = file.bytes().size();
+    file.bytes().resize(data_base + static_cast<size_t>(rel_cursor), 0u);
+    for (const auto& t : tensors) {
+        std::memcpy(file.bytes().data() + data_base + t.rel_offset, t.data.data(), t.data.size());
+    }
+
+    RealFileSystem io;
+    return io.write_all(path, file.bytes());
+}
+
+std::vector<std::string> toy_muse_vocab(uint32_t vocab_size) {
+    std::vector<std::string> vocab_tokens;
+    vocab_tokens.reserve(vocab_size);
+    for (uint32_t i = 0u; i < vocab_size; ++i) {
+        if (i == 0u) vocab_tokens.emplace_back("<|bos|>");
+        else if (i == 1u) vocab_tokens.emplace_back("<|eos|>");
+        else if (i < 97u) vocab_tokens.emplace_back(1, static_cast<char>(32 + (i - 2u)));
+        else vocab_tokens.emplace_back("tok_" + std::to_string(i));
+    }
+    return vocab_tokens;
+}
+
+core::Status write_toy_dflash2_gguf(
+    const std::filesystem::path& path,
+    const ToyDFlash2Config& cfg) {
+    if (cfg.n_layers == 0u || cfg.hidden_size == 0u || (cfg.hidden_size % 256u) != 0u ||
+        cfg.ffn_size == 0u || (cfg.ffn_size % 256u) != 0u ||
+        cfg.n_head_q == 0u || cfg.n_head_kv == 0u || (cfg.n_head_q % cfg.n_head_kv) != 0u ||
+        cfg.head_dim == 0u || (cfg.head_dim % 32u) != 0u || cfg.vocab_size == 0u ||
+        cfg.target_layers.empty() || cfg.conv_group_size == 0u ||
+        (cfg.hidden_size % cfg.conv_group_size) != 0u || cfg.selector_rank == 0u) {
+        return Status::Error(ErrorCode::InvalidArgument, "invalid ToyDFlash2Config dimensions");
+    }
+
+    uint64_t rng = cfg.seed ? cfg.seed : 1ull;
+    const uint32_t H      = cfg.hidden_size;
+    const uint32_t FFN    = cfg.ffn_size;
+    const uint32_t Q_DIM  = cfg.n_head_q * cfg.head_dim;
+    const uint32_t K_DIM  = cfg.n_head_kv * cfg.head_dim;
+    const uint32_t V      = cfg.vocab_size;
+    const uint32_t R      = cfg.selector_rank;
+    const uint32_t n_taps = static_cast<uint32_t>(cfg.target_layers.size());
+    const uint32_t n_grp  = H / cfg.conv_group_size;
+
+    std::vector<StagedTensor> tensors;
+
+    auto add_norm = [&](std::string name, uint32_t dim) {
+        StagedTensor t{};
+        t.name  = std::move(name);
+        t.dims  = {dim};
+        t.qtype = GgufQuantType::F32;
+        t.data.resize(static_cast<size_t>(dim) * sizeof(float));
+        std::vector<float> vals(dim);
+        for (uint32_t i = 0u; i < dim; ++i) {
+            vals[i] = 1.0f + rand_scaled(rng, 0.08f);
+        }
+        std::memcpy(t.data.data(), vals.data(), t.data.size());
+        tensors.push_back(std::move(t));
+    };
+
+    auto add_conv_base = [&](std::string name) {
+        StagedTensor t{};
+        t.name  = std::move(name);
+        t.dims  = {H, 2u, 2u};
+        t.qtype = GgufQuantType::F32;
+        std::vector<float> vals(static_cast<size_t>(4u) * H, 0.0f);
+        for (uint32_t c = 0u; c < H; ++c) {
+            vals[0u * H + c] = 0.85f + rand_scaled(rng, 0.05f); // stream 0, tap 0 (residual cur)
+            vals[1u * H + c] = rand_scaled(rng, 0.05f);         // stream 0, tap 1 (residual prev)
+            vals[2u * H + c] = 0.35f + rand_scaled(rng, 0.05f); // stream 1, tap 0 (branch cur)
+            vals[3u * H + c] = rand_scaled(rng, 0.05f);         // stream 1, tap 1 (branch prev)
+        }
+        t.data.resize(vals.size() * sizeof(float));
+        std::memcpy(t.data.data(), vals.data(), t.data.size());
+        tensors.push_back(std::move(t));
+    };
+
+    auto add_mat = [&](std::string name, uint32_t rows, uint32_t cols, QuantId quant, float scale_mult = 1.0f) {
+        if ((quant == QuantId::Q4_K || quant == QuantId::Q5_K || quant == QuantId::Q6_K) && (cols % 256u) != 0u) {
+            quant = QuantId::Q8_0;
+        }
+        std::vector<float> w(static_cast<size_t>(rows) * cols);
+        const float std_w = scale_mult / std::sqrt(static_cast<float>(cols));
+        for (size_t i = 0; i < w.size(); ++i) {
+            w[i] = rand_scaled(rng, std_w);
+        }
+        StagedTensor t{};
+        t.name  = std::move(name);
+        t.dims  = {cols, rows};
+        t.qtype = quant_id_to_gguf(quant);
+        t.data  = quantize_matrix(quant, rows, cols, w);
+        tensors.push_back(std::move(t));
+    };
+
+    const QuantId cb_q = cfg.use_f16_codebooks ? QuantId::F16 : QuantId::BF16;
+
+    // Context projection, norms, and bilinear selector weights
+    add_mat("fc.weight", H, n_taps * H, QuantId::Q4_K, 0.7f);
+    add_norm("enc.output_norm.weight", H);
+    add_norm("output_norm.weight", H);
+    add_mat("selector_hidden.weight", R, H, QuantId::BF16, 0.5f);
+    add_mat("selector_predecessor.weight", V, R, cb_q, 0.5f);
+    add_mat("selector_successor.weight", V, R, cb_q, 0.5f);
+
+    for (uint32_t l = 0u; l < cfg.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_norm(p + "attn_norm.weight", H);
+        add_norm(p + "attn_q_norm.weight", cfg.head_dim);
+        add_norm(p + "attn_k_norm.weight", cfg.head_dim);
+        add_mat(p + "attn_q.weight", Q_DIM, H, QuantId::Q4_K, 0.7f);
+        add_mat(p + "attn_k.weight", K_DIM, H, QuantId::Q4_K, 0.7f);
+        add_mat(p + "attn_v.weight", K_DIM, H, QuantId::Q4_K, 0.7f);
+        add_mat(p + "attn_output.weight", H, Q_DIM, QuantId::Q4_K, 0.5f);
+        add_conv_base(p + "attn_conv_base");
+        add_mat(p + "attn_conv_proj.weight", 4u * n_grp, H, QuantId::BF16, 0.2f);
+
+        add_norm(p + "ffn_norm.weight", H);
+        add_mat(p + "ffn_gate.weight", FFN, H, QuantId::Q4_K, 0.6f);
+        add_mat(p + "ffn_up.weight", FFN, H, QuantId::Q4_K, 0.6f);
+        add_mat(p + "ffn_down.weight", H, FFN, QuantId::Q4_K, 0.5f);
+        add_conv_base(p + "ffn_conv_base");
+        add_mat(p + "ffn_conv_proj.weight", 4u * n_grp, H, QuantId::BF16, 0.2f);
+    }
+
+    uint64_t rel_cursor = 0u;
+    for (auto& t : tensors) {
+        const uint64_t rem = rel_cursor % kGgufAlignment;
+        if (rem != 0u) {
+            rel_cursor += (kGgufAlignment - rem);
+        }
+        t.rel_offset = rel_cursor;
+        rel_cursor  += t.data.size();
+    }
+
+    std::vector<bool> swp(cfg.n_layers, true);
+    BinaryWriter kv_writer;
+    kv_writer.write_kv_string("general.architecture", "dflash");
+    kv_writer.write_kv_string("general.name", "Toy-DFlash2-Q4K");
+    kv_writer.write_kv_u32("general.alignment", kGgufAlignment);
+    kv_writer.write_kv_u32("general.file_type", 15u);
+
+    kv_writer.write_kv_u32("dflash.block_count", cfg.n_layers);
+    kv_writer.write_kv_u32("dflash.embedding_length", H);
+    kv_writer.write_kv_u32("dflash.feed_forward_length", FFN);
+    kv_writer.write_kv_u32("dflash.attention.head_count", cfg.n_head_q);
+    kv_writer.write_kv_u32("dflash.attention.head_count_kv", cfg.n_head_kv);
+    kv_writer.write_kv_bool("dflash.attention.causal", false);
+    kv_writer.write_kv_u32("dflash.attention.key_length", cfg.head_dim);
+    kv_writer.write_kv_u32("dflash.attention.value_length", cfg.head_dim);
+    kv_writer.write_kv_u32("dflash.attention.sliding_window", cfg.sliding_window);
+    kv_writer.write_kv_bool_array("dflash.attention.sliding_window_pattern", swp);
+    kv_writer.write_kv_f32("dflash.rope.freq_base", cfg.rope_freq_base);
+    kv_writer.write_kv_f32("dflash.attention.layer_norm_rms_epsilon", cfg.rms_eps);
+    kv_writer.write_kv_u32("dflash.block_size", cfg.block_size);
+    kv_writer.write_kv_u32("dflash.conv_kernel_size", cfg.conv_kernel_size);
+    kv_writer.write_kv_u32("dflash.conv_group_size", cfg.conv_group_size);
+    kv_writer.write_kv_u32("dflash.selector_rank", R);
+    kv_writer.write_kv_u32("dflash.selector_top_k", cfg.selector_top_k);
+    kv_writer.write_kv_u32_array("dflash.target_layers", cfg.target_layers);
+    kv_writer.write_kv_u32("tokenizer.mask_token_id", cfg.mask_token_id);
+
     BinaryWriter file;
     file.write_le<uint32_t>(kGgufMagicLE);
     file.write_le<uint32_t>(kGgufVersion3);

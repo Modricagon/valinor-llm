@@ -15,6 +15,7 @@ add_executable(valinor-test-unit
     unit/test_quant_repack.cpp
     unit/test_kv_and_sampler_cpu.cpp
     unit/test_kv_and_blocks_cpu.cpp
+    unit/test_spec_and_grammar_cpu.cpp
 )
 
 target_link_libraries(valinor-test-unit
@@ -203,6 +204,45 @@ if(VALINOR_ENABLE_HIP)
             --input "$<TARGET_FILE:valinor_engine>"
             --input "$<TARGET_FILE:valinor-engine>"
             --input "$<TARGET_FILE:valinor-test-e2e>"
+    )
+
+    # -----------------------------------------------------------------------
+    # Layer 2 & 3 — Speculative Decoding (DFlash2 + Suffix) & XGrammar E2E (WP 1.7)
+    # -----------------------------------------------------------------------
+    add_executable(valinor-test-spec-e2e
+        e2e/toy_gguf_gen.cpp
+        e2e/test_spec_e2e.cpp
+    )
+    add_dependencies(valinor-test-spec-e2e valinor-engine)
+
+    target_link_libraries(valinor-test-spec-e2e
+        PRIVATE
+            valinor::engine
+            valinor::core
+            valinor::json
+            valinor::doctest
+            valinor::build_flags
+    )
+    target_compile_definitions(valinor-test-spec-e2e
+        PRIVATE
+            VALINOR_ENGINE_BIN_PATH="$<TARGET_FILE:valinor-engine>"
+    )
+
+    add_test(NAME valinor-test-spec-e2e COMMAND valinor-test-spec-e2e)
+    if(WIN32 AND HIP_BIN_INSTALL_DIR)
+        set_tests_properties(valinor-test-spec-e2e PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+        )
+    endif()
+
+    add_test(
+        NAME check_zero_spill_spec
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
+            ${_zspill_llvm_args}
+            --require-non-empty
+            --input "$<TARGET_FILE:valinor_engine>"
+            --input "$<TARGET_FILE:valinor-engine>"
+            --input "$<TARGET_FILE:valinor-test-spec-e2e>"
     )
 endif()
 

@@ -39,10 +39,40 @@ struct CpuReferenceOutput {
     std::vector<int32_t> argmax_per_pos;  // [T]
 };
 
+struct ToyDFlash2Config {
+    uint32_t              n_layers         = 2u;
+    uint32_t              hidden_size      = 256u;
+    uint32_t              ffn_size         = 512u;
+    uint32_t              n_head_q         = 4u;
+    uint32_t              n_head_kv        = 2u;
+    uint32_t              head_dim         = 64u;
+    uint32_t              vocab_size       = 512u;
+    uint32_t              sliding_window   = 256u;
+    uint32_t              block_size       = 16u;
+    uint32_t              conv_kernel_size = 2u;
+    uint32_t              conv_group_size  = 16u;
+    uint32_t              selector_rank    = 32u;
+    uint32_t              selector_top_k   = 8u;
+    std::vector<uint32_t> target_layers    = {0u, 2u};
+    uint32_t              mask_token_id    = 511u;
+    float                 rms_eps          = 1e-5f;
+    float                 rope_freq_base   = 500000.0f;
+    bool                  use_f16_codebooks = false; // false => BF16 (matching real Muse DFlash2), true => F16
+    uint64_t              seed             = 0xDF1A542ULL;
+};
+
 // Clean-room GGUF v3 binary writer emitting a ~1–2 MiB valid muse-glimmer model file.
 [[nodiscard]] core::Status write_toy_muse_gguf(
     const std::filesystem::path& path,
     const ToyMuseConfig& cfg = {});
+
+// Clean-room GGUF v3 binary writer emitting a ~512 KiB valid DFlash2 drafter matching ToyMuseConfig.
+[[nodiscard]] core::Status write_toy_dflash2_gguf(
+    const std::filesystem::path& path,
+    const ToyDFlash2Config& cfg = {});
+
+// Returns the exact vocabulary token strings embedded in write_toy_muse_gguf (printable ASCII on IDs 2..96).
+[[nodiscard]] std::vector<std::string> toy_muse_vocab(uint32_t vocab_size = 512u);
 
 // Pure C++20 FP64-accumulated CPU reference forward pass reading exact quantized weights
 // directly from the GGUF file (verifying end-to-end GPU output against ground truth).

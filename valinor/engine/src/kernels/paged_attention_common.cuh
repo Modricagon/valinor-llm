@@ -98,10 +98,13 @@ __global__ void k_paged_fa2_decode(
                                      ? tree_mask_override
                                      : ((step_params_dev != nullptr) ? step_params_dev->tree_mask_dev : nullptr);
 
-    const uint32_t q_pos      = q_base_dyn + t;
     const bool     has_tree   = (tmask != nullptr);
     const uint32_t n_prefix   = (has_tree && n_kv_dyn >= T) ? (n_kv_dyn - T) : 0u;
     const uint32_t tmask_bits = has_tree ? tmask[t] : 0u;
+    const uint32_t q_depth    = (has_tree && tmask_bits != 0u)
+                                    ? (static_cast<uint32_t>(__popc(tmask_bits)) - 1u)
+                                    : t;
+    const uint32_t q_pos      = q_base_dyn + q_depth;
 
     const uint32_t kv_end = (!has_tree && (causal_flag != 0u))
                                 ? ((q_pos + 1u < n_kv_dyn) ? (q_pos + 1u) : n_kv_dyn)
@@ -348,7 +351,10 @@ __global__ void k_paged_fa2_prefill(
                                ? ((tile_kv_end + kKvBlockSize - 1u) / kKvBlockSize)
                                : b_min;
 
-    const uint32_t q_pos    = q_base_dyn + t;
+    const uint32_t q_depth  = (has_tree && tmask_bits != 0u)
+                                  ? (static_cast<uint32_t>(__popc(tmask_bits)) - 1u)
+                                  : t;
+    const uint32_t q_pos    = q_base_dyn + q_depth;
     const uint32_t kv_start = (swa_window > 0u && q_pos >= swa_window) ? (q_pos - swa_window + 1u) : 0u;
     const uint32_t kv_end   = (!has_tree && (causal_flag != 0u))
                                   ? ((q_pos + 1u < n_kv_dyn) ? (q_pos + 1u) : n_kv_dyn)

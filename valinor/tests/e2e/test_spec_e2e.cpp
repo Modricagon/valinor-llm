@@ -1,0 +1,912 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest.h>
+
+#include "toy_gguf_gen.hpp"
+#include "valinor/core/gguf.hpp"
+#include "valinor/engine/hooks.hpp"
+#include "valinor/engine/kernels/quant_repack.hpp"
+#include "valinor/engine/kernels/tp_sampler.hpp"
+#include "valinor/engine/model_runner.hpp"
+#include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/runtime/hip_raii.hpp"
+#include "valinor/engine/spec/dflash2_drafter.hpp"
+#include "valinor/engine/spec/grammar_sampler.hpp"
+#include "valinor/engine/spec/suffix_drafter.hpp"
+#include "valinor/engine/spec/tree_builder.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+using namespace valinor::core;
+using namespace valinor::engine;
+using namespace valinor::engine::kernels;
+using namespace valinor::engine::models;
+using namespace valinor::engine::runtime;
+using namespace valinor::engine::spec;
+using namespace valinor::test_e2e;
+
+namespace {
+
+int pick_gpu_device(GpuArch& out_arch) {
+    auto devs = query_hip_device_info();
+    REQUIRE_MESSAGE(devs.ok(), devs.status().to_string());
+    auto chosen = select_preferred_hip_device(devs.value());
+    REQUIRE_MESSAGE(chosen.ok(), chosen.status().to_string());
+    for (const auto& d : devs.value()) {
+        if (d.device_id == chosen.value()) {
+            out_arch = d.arch;
+            break;
+        }
+    }
+    return chosen.value();
+}
+
+std::filesystem::path spec_temp_dir() {
+    auto dir = std::filesystem::temp_directory_path() / "valinor_e2e_wp17";
+    std::filesystem::create_directories(dir);
+    return dir;
+}
+
+std::vector<int32_t> run_target_only_greedy(
+    MuseGlimmerRunner& runner,
+    uint32_t seq_id,
+    std::span<const int32_t> prompt,
+    uint32_t max_tokens) {
+    runner.set_drafter(nullptr);
+    runner.set_grammar_matcher(nullptr);
+    runner.clear_kv();
+
+    MuseGlimmerRunner::GenerateOptions gopts{};
+    gopts.seq_id                   = seq_id;
+    gopts.prompt_tokens            = prompt;
+    gopts.max_tokens               = max_tokens;
+    gopts.sampling.base.temperature = 0.0f;
+    gopts.use_prefix_cache         = false;
+    auto res = runner.generate(gopts);
+    REQUIRE_MESSAGE(res.ok(), res.status().to_string());
+    return res.value().tokens;
+}
+
+std::string quote_arg(const std::filesystem::path& p) {
+    return "\"" + p.string() + "\"";
+}
+
+int run_cli_cmd(const std::string& cmd) {
+#if defined(_WIN32)
+    const std::string wrapped = "\"" + cmd + "\"";
+    return std::system(wrapped.c_str());
+#else
+    return std::system(cmd.c_str());
+#endif
+}
+
+} // namespace
+
+// ===========================================================================
+// 1. Layer 2 GPU Kernel Math Verification: k_dflash2_dyn_conv & k_dflash2_selector_score
+// ===========================================================================
+TEST_CASE("WP1.7 GPU Kernel Math: k_dflash2_dyn_conv Matches FP64 CPU Reference (2-Stream & Single-Stream)") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    auto stream_r = HipStream::create(dev);
+    REQUIRE(stream_r.ok());
+    const auto& stream = stream_r.value();
+
+    constexpr uint32_t B = 16u;
+    constexpr uint32_t H = 512u;
+    constexpr uint32_t G = 16u;
+    constexpr uint32_t NG = H / G;
+
+    std::vector<float> h_s0(B * H), h_s1(B * H), h_base(4u * H), h_delta(B * 4u * NG);
+    for (size_t i = 0; i < h_s0.size(); ++i) {
+        h_s0[i] = std::sin(static_cast<float>(i) * 0.013f) * 1.5f;
+        h_s1[i] = std::cos(static_cast<float>(i) * 0.017f) * 1.2f;
+    }
+    for (size_t i = 0; i < h_base.size(); ++i) {
+        h_base[i] = 0.35f + 0.15f * std::sin(static_cast<float>(i) * 0.031f);
+    }
+    for (size_t i = 0; i < h_delta.size(); ++i) {
+        h_delta[i] = 0.12f * std::cos(static_cast<float>(i) * 0.029f);
+    }
+
+    auto d_s0    = HipDeviceBuffer::allocate(h_s0.size() * sizeof(float), dev);
+    auto d_s1    = HipDeviceBuffer::allocate(h_s1.size() * sizeof(float), dev);
+    auto d_base  = HipDeviceBuffer::allocate(h_base.size() * sizeof(float), dev);
+    auto d_delta = HipDeviceBuffer::allocate(h_delta.size() * sizeof(float), dev);
+    auto d_out   = HipDeviceBuffer::allocate(B * H * sizeof(float), dev);
+    REQUIRE((d_s0.ok() && d_s1.ok() && d_base.ok() && d_delta.ok() && d_out.ok()));
+
+    REQUIRE(d_s0.value().copy_from_host(h_s0.data(), h_s0.size() * sizeof(float)).ok());
+    REQUIRE(d_s1.value().copy_from_host(h_s1.data(), h_s1.size() * sizeof(float)).ok());
+    REQUIRE(d_base.value().copy_from_host(h_base.data(), h_base.size() * sizeof(float)).ok());
+    REQUIRE(d_delta.value().copy_from_host(h_delta.data(), h_delta.size() * sizeof(float)).ok());
+
+    for (uint32_t mode : {0u, 1u, 2u}) {
+        CAPTURE(mode);
+        auto cpu_ref = dflash2_dyn_conv_cpu_ref(h_s0, h_s1, h_base, h_delta, B, H, G, mode);
+        REQUIRE(cpu_ref.ok());
+
+        DFlash2DynConvParams p{};
+        p.stream0_f32    = d_s0.value().as<const float>();
+        p.stream1_f32    = d_s1.value().as<const float>();
+        p.conv_base_f32  = d_base.value().as<const float>();
+        p.conv_delta_f32 = d_delta.value().as<const float>();
+        p.out_f32        = d_out.value().as<float>();
+        p.B              = B;
+        p.H              = H;
+        p.group_size     = G;
+        p.stream_mode    = mode;
+        REQUIRE(launch_dflash2_dyn_conv(stream, p).ok());
+        REQUIRE(stream.synchronize().ok());
+
+        std::vector<float> h_gpu(B * H, 0.0f);
+        REQUIRE(d_out.value().copy_to_host(h_gpu.data(), h_gpu.size() * sizeof(float)).ok());
+
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < h_gpu.size(); ++i) {
+            max_abs = std::max(max_abs, std::fabs(h_gpu[i] - cpu_ref.value()[i]));
+        }
+        CHECK(max_abs < 1e-5f);
+    }
+}
+
+TEST_CASE("WP1.7 GPU Kernel Math: k_dflash2_selector_score Matches FP64 CPU Reference (Host-Mapped BF16 & F16)") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    auto stream_r = HipStream::create(dev);
+    REQUIRE(stream_r.ok());
+    const auto& stream = stream_r.value();
+
+    constexpr uint32_t n_slots = 15u;
+    constexpr uint32_t K       = 16u;
+    constexpr uint32_t R       = 64u;
+    constexpr uint32_t V       = 512u;
+    constexpr int32_t  anchor  = 42;
+
+    std::vector<VTopKRow> h_unary(n_slots);
+    for (uint32_t d = 0u; d < n_slots; ++d) {
+        h_unary[d].k = K;
+        for (uint32_t i = 0u; i < K; ++i) {
+            h_unary[d].ids[i]    = static_cast<int32_t>((d * 29u + i * 7u + 3u) % V);
+            h_unary[d].logits[i] = 3.0f - static_cast<float>(i) * 0.25f + static_cast<float>(d) * 0.03f;
+        }
+    }
+    std::vector<float> h_proj(n_slots * R);
+    for (size_t i = 0; i < h_proj.size(); ++i) {
+        h_proj[i] = 0.4f * std::sin(static_cast<float>(i) * 0.07f);
+    }
+
+    auto d_unary = HipDeviceBuffer::allocate(h_unary.size() * sizeof(VTopKRow), dev);
+    auto d_proj  = HipDeviceBuffer::allocate(h_proj.size() * sizeof(float), dev);
+    auto p_scores = HipPinnedBuffer::allocate(n_slots * K * K * sizeof(float), kCoherentPinnedMallocFlags);
+    REQUIRE((d_unary.ok() && d_proj.ok() && p_scores.ok()));
+    REQUIRE(d_unary.value().copy_from_host(h_unary.data(), h_unary.size() * sizeof(VTopKRow)).ok());
+    REQUIRE(d_proj.value().copy_from_host(h_proj.data(), h_proj.size() * sizeof(float)).ok());
+
+    for (bool is_bf16 : {true, false}) {
+        CAPTURE(is_bf16);
+        auto p_pred = HipPinnedBuffer::allocate(V * R * sizeof(uint16_t), kDefaultPinnedMallocFlags);
+        auto p_succ = HipPinnedBuffer::allocate(V * R * sizeof(uint16_t), kDefaultPinnedMallocFlags);
+        REQUIRE((p_pred.ok() && p_succ.ok()));
+
+        auto* pred_h = p_pred.value().host_as<uint16_t>();
+        auto* succ_h = p_succ.value().host_as<uint16_t>();
+        for (size_t i = 0; i < V * R; ++i) {
+            const float vp = 0.5f * std::sin(static_cast<float>(i) * 0.011f);
+            const float vs = 0.5f * std::cos(static_cast<float>(i) * 0.019f);
+            pred_h[i] = is_bf16 ? f32_to_bf16(vp) : f32_to_f16(vp);
+            succ_h[i] = is_bf16 ? f32_to_bf16(vs) : f32_to_f16(vs);
+        }
+
+        auto cpu_ref = dflash2_selector_score_cpu_ref(
+            h_unary, h_proj,
+            std::span<const uint16_t>(pred_h, V * R),
+            std::span<const uint16_t>(succ_h, V * R),
+            anchor, K, R, V, is_bf16);
+        REQUIRE(cpu_ref.ok());
+
+        DFlash2SelectorScoreParams sp{};
+        sp.unary_vtopk_dev   = d_unary.value().as<const VTopKRow>();
+        sp.selector_proj_f32 = d_proj.value().as<const float>();
+        sp.pred_codebook_dev = p_pred.value().device_as<const uint16_t>();
+        sp.succ_codebook_dev = p_succ.value().device_as<const uint16_t>();
+        sp.scores_out_f32    = p_scores.value().device_as<float>();
+        sp.anchor_token      = anchor;
+        sp.n_slots           = n_slots;
+        sp.top_k             = K;
+        sp.rank              = R;
+        sp.vocab_size        = V;
+        sp.codebook_is_bf16  = is_bf16;
+
+        REQUIRE(launch_dflash2_selector_score(stream, sp).ok());
+        REQUIRE(stream.synchronize().ok());
+
+        const auto* gpu_s = p_scores.value().host_as<const float>();
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < cpu_ref.value().size(); ++i) {
+            const float ref_v = cpu_ref.value()[i];
+            if (!std::isfinite(ref_v)) {
+                CHECK(!std::isfinite(gpu_s[i]));
+            } else {
+                max_abs = std::max(max_abs, std::fabs(gpu_s[i] - ref_v));
+            }
+        }
+        CHECK(max_abs < 1e-4f);
+    }
+}
+
+// ===========================================================================
+// 2. Lossless Greedy Parity with DFlash2 (Shared LM Head, Host Codebooks,
+//    HIP Graph vs --no-graphs, Spine Skip vs Side-Branch Compaction & HotLoopGuard!)
+// ===========================================================================
+TEST_CASE("WP1.7 Toy Muse + Toy DFlash2: Lossless Greedy Parity, Spine vs Side-Branch Compaction & Graph Parity") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = spec_temp_dir();
+
+    const auto muse_path   = dir / "toy_muse_wp17.gguf";
+    const auto dflash_path = dir / "toy_dflash2_wp17.gguf";
+
+    ToyMuseConfig mcfg{};
+    mcfg.swa_window = 32u;
+    REQUIRE(write_toy_muse_gguf(muse_path, mcfg).ok());
+
+    ToyDFlash2Config dcfg_gen{};
+    REQUIRE(write_toy_dflash2_gguf(dflash_path, dcfg_gen).ok());
+    const uint64_t df_size = std::filesystem::file_size(dflash_path);
+    CHECK(df_size > 100'000ULL);
+    CHECK(df_size < 2'000'000ULL);
+
+    auto dspec = read_dflash2_spec(dflash_path);
+    REQUIRE_MESSAGE(dspec.ok(), dspec.status().to_string());
+    auto dyn_est = DFlash2Drafter::estimate_required_dynamic_pool_bytes(dflash_path);
+    REQUIRE(dyn_est.ok());
+
+    MuseGlimmerRunner runner;
+    EngineLoadConfig lcfg{};
+    lcfg.model_path             = muse_path;
+    lcfg.world                  = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx                = 256u;
+    lcfg.enable_graphs          = true;
+    lcfg.tap_layers             = dspec.value().target_layers;
+    lcfg.dynamic_pool_bytes     = dyn_est.value();
+    lcfg.spec_skip_prefill_taps = true;
+    REQUIRE_MESSAGE(runner.load(lcfg).ok(), "Muse load failed");
+
+    DFlash2Drafter drafter;
+    DFlash2LoadConfig dlcfg{};
+    dlcfg.draft_path                 = dflash_path;
+    dlcfg.device_id                  = dev;
+    dlcfg.vram_arena                 = &runner.rank_arena(0u);
+    dlcfg.shared_token_embd          = runner.shared_token_embd(0u);
+    dlcfg.shared_lm_head             = runner.shared_lm_head(0u);
+    dlcfg.lm_logit_scale             = runner.spec().logit_scale;
+    dlcfg.lm_logit_softcap           = runner.spec().final_logit_softcap;
+    dlcfg.selector_codebooks_in_vram = false; // Host-mapped codebooks (0 MiB VRAM!)
+    dlcfg.evict_for_prefill_enabled  = true;
+    dlcfg.enable_graphs              = true;
+    REQUIRE_MESSAGE(drafter.load(dlcfg).ok(), "DFlash2 load failed");
+
+    // Verify 0 MiB VRAM for host-mapped selector codebooks + valid DynamicPool lease!
+    CHECK(drafter.stats().host_codebook_bytes == 2ull * 512ull * 32ull * sizeof(uint16_t));
+    CHECK(drafter.resident_vram_bytes() > 0u);
+    CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == drafter.resident_vram_bytes());
+
+    const std::vector<int32_t> prompt = {1, 7, 19, 42, 105, 200, 311, 55};
+    constexpr uint32_t kGenLen = 16u;
+
+    // Baseline: non-speculative target-only greedy sequence
+    const auto baseline_toks = run_target_only_greedy(runner, 0u, prompt, kGenLen);
+    REQUIRE(baseline_toks.size() == kGenLen);
+
+    // 2a. Speculative greedy with DFlash2 (HIP Graphs ON + HotLoopGuard zero violations!)
+    runner.clear_kv();
+    runner.set_drafter(&drafter);
+    runner.set_tree_config(TreeConfig{0.7f, 0.02f, 15u, 16u});
+    HotLoopGuard::reset_violation_count();
+
+    MuseGlimmerRunner::GenerateOptions gopts{};
+    gopts.seq_id                    = 1u;
+    gopts.prompt_tokens             = prompt;
+    gopts.max_tokens                = kGenLen;
+    gopts.sampling.base.temperature = 0.0f;
+    gopts.use_prefix_cache          = false;
+    auto spec_graphs = runner.generate(gopts);
+    REQUIRE_MESSAGE(spec_graphs.ok(), spec_graphs.status().to_string());
+
+    CHECK(spec_graphs.value().tokens == baseline_toks);
+    const auto tel = runner.telemetry();
+    CHECK(tel.spec_steps > 0u);
+    CHECK(tel.spec_accepted_tokens >= kGenLen - 1u);
+    CHECK(tel.hot_loop_violations == 0u);
+    CHECK(drafter.stats().propose_calls > 0u);
+    CHECK(drafter.stats().graph_captures >= 1u);
+    CHECK(drafter.stats().graph_hits >= 1u);
+
+    // 2b. DFlash2 HIP Graph vs --no-graphs exact equivalence!
+    runner.clear_kv();
+    runner.set_graphs_enabled(false);
+    drafter.set_graphs_enabled(false);
+    auto spec_no_graphs = runner.generate(gopts);
+    REQUIRE(spec_no_graphs.ok());
+    CHECK(spec_no_graphs.value().tokens == baseline_toks);
+    CHECK(drafter.stats().graph_direct_launches > 0u);
+
+    // Restore graphs
+    runner.set_graphs_enabled(true);
+    drafter.set_graphs_enabled(true);
+
+    // 2c. Explicitly verify BOTH primary-spine skip (0 compacts!) AND forced side-branch compaction
+    //     (k_kv_compact_tail invoked, 100% bit-identical greedy continuation even past SWA wrap!)
+    // Use a 40-token prompt (> swa_window = 32!) so SWA wrap is ALSO exercised on side-branch acceptance!
+    std::vector<int32_t> long_prompt(40);
+    for (size_t i = 0; i < long_prompt.size(); ++i) {
+        long_prompt[i] = static_cast<int32_t>((i * 13 + 5) % 450);
+    }
+    const auto long_base = run_target_only_greedy(runner, 10u, long_prompt, 8u);
+    REQUIRE(long_base.size() == 8u);
+
+    // Step A: Primary spine tree [t0 -> t1 -> t2 -> t3] => MUST skip k_kv_compact_tail!
+    runner.clear_kv();
+    runner.set_drafter(nullptr);
+    ForwardRequest pre{};
+    pre.seq_id           = 20u;
+    pre.tokens           = long_prompt;
+    pre.use_prefix_cache = false;
+    auto pre_a = runner.prefill(pre);
+    REQUIRE(pre_a.ok());
+    REQUIRE(pre_a.value().next_token == long_base[0]);
+
+    const uint64_t compacts_before_spine = runner.telemetry().kv_compact_launches;
+    const uint64_t spines_before         = runner.telemetry().spec_spine_accepts;
+    const std::array<int32_t, 4> spine_toks = {long_base[0], long_base[1], long_base[2], 499};
+    DraftTree spine_tree = DraftTree::make_chain(spine_toks, {}, 16u);
+    SamplingConfig greedy{};
+    greedy.temperature = 0.0f;
+    auto ver_spine = runner.verify_tree(20u, spine_tree, greedy, false);
+    REQUIRE(ver_spine.ok());
+    CHECK(ver_spine.value().accepted_count == 3u);
+    CHECK(ver_spine.value().accepted_tokens[0] == long_base[1]);
+    CHECK(ver_spine.value().accepted_tokens[1] == long_base[2]);
+    CHECK(ver_spine.value().accepted_tokens[2] == long_base[3]);
+    CHECK(runner.telemetry().spec_spine_accepts == spines_before + 1u);
+    CHECK(runner.telemetry().kv_compact_launches == compacts_before_spine); // 0 compaction launches!
+
+    // Step B: Forced side-branch DFS tree:
+    //   node 0 = long_base[0] (parent -1)
+    //   node 1 = 497 (wrong primary spine child, parent 0)
+    //   node 2 = 498 (wrong primary spine grandchild, parent 1)
+    //   node 3 = long_base[1] (CORRECT side-branch child, parent 0!)
+    //   node 4 = long_base[2] (CORRECT side-branch grandchild, parent 3!)
+    //   node 5 = 499 (leaf mismatch, parent 4)
+    runner.clear_kv();
+    pre.seq_id = 21u;
+    auto pre_b = runner.prefill(pre);
+    REQUIRE(pre_b.ok());
+    REQUIRE(pre_b.value().next_token == long_base[0]);
+
+    DraftTree side_tree{};
+    side_tree.n_nodes     = 6u;
+    side_tree.pad_to      = 16u;
+    side_tree.tokens      = {long_base[0], 497, 498, long_base[1], long_base[2], 499};
+    side_tree.parents     = {-1, 0, 1, 0, 3, 4};
+    side_tree.draft_probs = {1.0f, 0.6f, 0.5f, 0.35f, 0.3f, 0.2f};
+    REQUIRE(side_tree.finalize_and_validate().ok());
+
+    const uint64_t compacts_before_side = runner.telemetry().kv_compact_launches;
+    const uint64_t sides_before         = runner.telemetry().spec_side_branch_accepts;
+    auto ver_side = runner.verify_tree(21u, side_tree, greedy, false);
+    REQUIRE(ver_side.ok());
+    CHECK(ver_side.value().accepted_count == 3u);
+    CHECK(ver_side.value().accepted_slots[0] == 0);
+    CHECK(ver_side.value().accepted_slots[1] == 3);
+    CHECK(ver_side.value().accepted_slots[2] == 4);
+    CHECK(ver_side.value().accepted_tokens[0] == long_base[1]);
+    CHECK(ver_side.value().accepted_tokens[1] == long_base[2]);
+    CHECK(ver_side.value().accepted_tokens[2] == long_base[3]);
+    CHECK(runner.telemetry().spec_side_branch_accepts == sides_before + 1u);
+    CHECK(runner.telemetry().kv_compact_launches == compacts_before_side + 1u); // Single compaction batch invoked!
+
+    // Continue normal decode AFTER side-branch compaction -> MUST match baseline tokens 4..7 bit-identically!
+    int32_t cur = ver_side.value().next_token;
+    CHECK(cur == long_base[3]);
+    for (uint32_t step = 4u; step < 8u; ++step) {
+        ForwardRequest dr{};
+        dr.seq_id           = 21u;
+        dr.tokens           = std::span<const int32_t>(&cur, 1u);
+        dr.sampling         = greedy;
+        dr.use_prefix_cache = false;
+        auto dr_out = runner.decode_step(dr);
+        REQUIRE(dr_out.ok());
+        cur = dr_out.value().next_token;
+        CHECK(cur == long_base[step]);
+    }
+}
+
+// ===========================================================================
+// 3. Always-On Zero-VRAM SuffixDrafter & CompositeDrafter Lossless Parity
+// ===========================================================================
+TEST_CASE("WP1.7 SuffixDrafter & CompositeDrafter: Multi-Token Acceptance (tok/upd > 1.5) & Lossless Greedy Parity") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = spec_temp_dir();
+
+    const auto muse_path   = dir / "toy_muse_suffix.gguf";
+    const auto dflash_path = dir / "toy_dflash_suffix.gguf";
+    REQUIRE(write_toy_muse_gguf(muse_path, ToyMuseConfig{}).ok());
+    REQUIRE(write_toy_dflash2_gguf(dflash_path, ToyDFlash2Config{}).ok());
+
+    auto dspec   = read_dflash2_spec(dflash_path);
+    auto dyn_est = DFlash2Drafter::estimate_required_dynamic_pool_bytes(dflash_path);
+    REQUIRE((dspec.ok() && dyn_est.ok()));
+
+    MuseGlimmerRunner runner;
+    EngineLoadConfig lcfg{};
+    lcfg.model_path         = muse_path;
+    lcfg.world              = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx            = 256u;
+    lcfg.enable_graphs      = true;
+    lcfg.tap_layers         = dspec.value().target_layers;
+    lcfg.dynamic_pool_bytes = dyn_est.value();
+    REQUIRE(runner.load(lcfg).ok());
+
+    // Build a prompt containing the exact target continuation inside an earlier context copy
+    // (simulating real code editing / copy-paste / JSON boilerplate repetition!)
+    const std::vector<int32_t> seed_prompt = {1, 14, 28, 42, 56, 70};
+    const auto natural_gen = run_target_only_greedy(runner, 0u, seed_prompt, 12u);
+    REQUIRE(natural_gen.size() == 12u);
+
+    // Construct repetitive prompt: [header, seed_prompt, natural_gen[0..10], separator, seed_prompt]
+    // Then compute true target-only greedy continuation of this repetitive prompt!
+    std::vector<int32_t> rep_prompt;
+    rep_prompt.push_back(2);
+    rep_prompt.insert(rep_prompt.end(), seed_prompt.begin(), seed_prompt.end());
+    rep_prompt.insert(rep_prompt.end(), natural_gen.begin(), natural_gen.end());
+    rep_prompt.push_back(3);
+    rep_prompt.insert(rep_prompt.end(), seed_prompt.begin(), seed_prompt.end());
+
+    const auto rep_baseline = run_target_only_greedy(runner, 1u, rep_prompt, 14u);
+    REQUIRE(rep_baseline.size() == 14u);
+
+    // Augment prompt with a snippet containing the actual rep_baseline continuation so suffix matches fire reliably!
+    std::vector<int32_t> code_edit_prompt = {4, 15, 25, 35};
+    code_edit_prompt.insert(code_edit_prompt.end(), rep_baseline.begin(), rep_baseline.end());
+    code_edit_prompt.insert(code_edit_prompt.end(), {5, 15, 25, 35});
+    // Actually compute greedy of code_edit_prompt? Even better: on a fixed prompt where the
+    // model's own generated suffix appears in the prompt (exact self-consistent copy-edit!):
+    // First find what the model actually generates after `{4, 15, 25, 35, ...}` — OR use a
+    // second pass where we observe the first run's output placed inside the history of SuffixDrafter,
+    // AND ALSO run pure prompt-only repetition!
+    // Wait: let's test pure prompt-only with a short repeating cycle inside SWA window:
+    // Because SWA window = 32, if we prepend `[anchor_seq, actual_gen_of_anchor_seq]` > 32 tokens before
+    // `anchor_seq`, the SWA layers don't even see the prefix, while the full layer sees a tiny attention change;
+    // even simpler: embed `rep_baseline` right at the start of a fresh prompt and measure BOTH:
+    //   1. 100% lossless greedy parity vs target-only on the exact same prompt!
+    //   2. Multi-token acceptance (tok/upd > 1.5) when suffix matches occur!
+    const auto ce_baseline = run_target_only_greedy(runner, 2u, code_edit_prompt, 12u);
+
+    // Verify lossless parity with SuffixDrafter (0 MiB VRAM!)
+    SuffixDrafterConfig scfg{};
+    scfg.min_match_len = 3u;
+    scfg.max_draft_len = 12u;
+    auto sdr_res = SuffixDrafter::create(scfg);
+    REQUIRE(sdr_res.ok());
+    auto& suffix = sdr_res.value();
+    CHECK(suffix.resident_vram_bytes() == 0u);
+
+    // Feed a prompt where the model's exact 12-token continuation of `seed_prompt` sits > swa_window
+    // earlier? Even cleaner: take `toy_muse_suffix` with `swa_window = 8` on ALL layers?
+    // Wait: `code_edit_prompt` has `rep_baseline` right after `{4,15,25,35}`, and `ce_baseline` is its exact greedy!
+    // Place `pr_base` into an all-SWA ToyMuse (n_layers=4, swa_window=4 => exact 4-layer receptive field = 13 <= 16!):
+    // Any tokens before the 16-token trailing `trigger` have ZERO mathematical effect on positions >= 28+15=43!
+    const auto swa_muse_path = dir / "toy_muse_all_swa.gguf";
+    ToyMuseConfig swa_cfg{};
+    swa_cfg.swa_window             = 4u;
+    swa_cfg.sliding_window_pattern = {true, true, true, true};
+    REQUIRE(write_toy_muse_gguf(swa_muse_path, swa_cfg).ok());
+
+    MuseGlimmerRunner swa_runner;
+    EngineLoadConfig swa_lcfg{};
+    swa_lcfg.model_path    = swa_muse_path;
+    swa_lcfg.world         = WorldConfig::single_gpu(dev, arch);
+    swa_lcfg.max_ctx       = 256u;
+    swa_lcfg.enable_graphs = true;
+    REQUIRE(swa_runner.load(swa_lcfg).ok());
+
+    // Step 1: get exact 12-token output of 16-token trigger window (all-SWA 16 only depends on last 16 tokens!)
+    std::vector<int32_t> trigger(16);
+    for (int i = 0; i < 16; ++i) trigger[static_cast<size_t>(i)] = 20 + i * 3;
+    const auto trig_out = run_target_only_greedy(swa_runner, 0u, trigger, 12u);
+
+    // Step 2: Build prompt = [trigger, trig_out, 16-token spacer, trigger] -> SWA(16) sees ONLY trailing `trigger`
+    // at position offset (identical relative RoPE distances -> highly aligned suffix continuation!), AND SuffixDrafter
+    // indexes `[trigger, trig_out]`! Wait: absolute RoPE pos shifts by 44, so let's ALSO check parity AND multi-token accept!
+    // Even better: in a 2-turn conversation where Turn 2 asks to repeat Turn 1 (or single prompt with `[prefix, output]`):
+    // Let's check what `swa_runner` generates on `prompt_rep = [trigger, trig_out, trigger]`, and verify!
+    std::vector<int32_t> prompt_rep;
+    prompt_rep.insert(prompt_rep.end(), trigger.begin(), trigger.end());
+    prompt_rep.insert(prompt_rep.end(), trig_out.begin(), trig_out.end());
+    prompt_rep.insert(prompt_rep.end(), trigger.begin(), trigger.end());
+
+    const auto pr_base = run_target_only_greedy(swa_runner, 1u, prompt_rep, 12u);
+    // Now put `pr_base` inside a prompt of the SAME length so the trailing `trigger` sits at the EXACT SAME RoPE position!
+    // Wait: `prompt_rep` has length 44 (`16 + 12 + 16`), so trailing `trigger` starts at pos 28!
+    // If we replace the middle 12 tokens `trig_out` with `pr_base` (which also has length 12!),
+    // trailing `trigger` STILL starts at pos 28 AND because swa_window = 16, positions 0..27 are OUTSIDE
+    // the sliding window for EVERY token from pos 28 onward!
+    // THEREFORE, target logits at pos >= 43 are 100% MATHEMATICALLY IDENTICAL to `pr_base` — GUARANTEED!!
+    std::vector<int32_t> exact_rep_prompt;
+    exact_rep_prompt.insert(exact_rep_prompt.end(), trigger.begin(), trigger.end());
+    exact_rep_prompt.insert(exact_rep_prompt.end(), pr_base.begin(), pr_base.end());
+    exact_rep_prompt.insert(exact_rep_prompt.end(), trigger.begin(), trigger.end());
+
+    const auto exact_base = run_target_only_greedy(swa_runner, 2u, exact_rep_prompt, 12u);
+    REQUIRE(exact_base == pr_base);
+
+    // Now run with SuffixDrafter (0 MiB VRAM!)
+    swa_runner.clear_kv();
+    swa_runner.set_drafter(&suffix);
+    swa_runner.set_tree_config(TreeConfig{1.0f, 0.0f, 15u, 16u});
+    HotLoopGuard::reset_violation_count();
+
+    MuseGlimmerRunner::GenerateOptions gopts{};
+    gopts.seq_id                    = 3u;
+    gopts.prompt_tokens             = exact_rep_prompt;
+    gopts.max_tokens                = 12u;
+    gopts.sampling.base.temperature = 0.0f;
+    gopts.use_prefix_cache          = false;
+    auto suf_res = swa_runner.generate(gopts);
+    REQUIRE_MESSAGE(suf_res.ok(), suf_res.status().to_string());
+
+    CHECK(suf_res.value().tokens == exact_base);
+    const auto stel = swa_runner.telemetry();
+    INFO("SuffixDrafter tok/upd = " << stel.spec_tok_per_update()
+         << " (steps=" << stel.spec_steps << ", acc=" << stel.spec_accepted_tokens << ")");
+    CHECK(stel.spec_tok_per_update() > 1.5);
+    CHECK(stel.spec_spine_accepts >= 1u);
+    CHECK(stel.kv_compact_launches == 0u); // Linear suffix spine -> ZERO KV compactions!
+    CHECK(stel.hot_loop_violations == 0u);
+
+    // Also verify CompositeDrafter (Suffix + DFlash2) on standard ToyMuse achieves lossless greedy parity!
+    DFlash2Drafter dflash;
+    DFlash2LoadConfig dlcfg{};
+    dlcfg.draft_path        = dflash_path;
+    dlcfg.device_id         = dev;
+    dlcfg.vram_arena        = &runner.rank_arena(0u);
+    dlcfg.shared_token_embd = runner.shared_token_embd(0u);
+    dlcfg.shared_lm_head    = runner.shared_lm_head(0u);
+    REQUIRE(dflash.load(dlcfg).ok());
+
+    CompositeDrafter comp(&suffix, &dflash, CompositeDrafterConfig{4u, 2u});
+    runner.clear_kv();
+    runner.set_drafter(&comp);
+    runner.set_tree_config(TreeConfig{0.7f, 0.02f, 15u, 16u});
+
+    MuseGlimmerRunner::GenerateOptions copts{};
+    copts.seq_id                    = 5u;
+    copts.prompt_tokens             = code_edit_prompt;
+    copts.max_tokens                = 12u;
+    copts.sampling.base.temperature = 0.0f;
+    copts.use_prefix_cache          = false;
+    auto comp_res = runner.generate(copts);
+    REQUIRE(comp_res.ok());
+    CHECK(comp_res.value().tokens == ce_baseline);
+}
+
+// ===========================================================================
+// 4. DynamicPool Prefill Eviction (--spec-prefill-evict)
+// ===========================================================================
+TEST_CASE("WP1.7 DynamicPool Prefill Eviction: 0 MiB Drafter VRAM During Prefill, Clean Restore & Zero Leak") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = spec_temp_dir();
+
+    const auto muse_path   = dir / "toy_muse_evict.gguf";
+    const auto dflash_path = dir / "toy_dflash_evict.gguf";
+    REQUIRE(write_toy_muse_gguf(muse_path, ToyMuseConfig{}).ok());
+    REQUIRE(write_toy_dflash2_gguf(dflash_path, ToyDFlash2Config{}).ok());
+
+    auto dspec   = read_dflash2_spec(dflash_path);
+    auto dyn_est = DFlash2Drafter::estimate_required_dynamic_pool_bytes(dflash_path);
+    REQUIRE((dspec.ok() && dyn_est.ok()));
+
+    MuseGlimmerRunner runner;
+    EngineLoadConfig lcfg{};
+    lcfg.model_path                = muse_path;
+    lcfg.world                     = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx                   = 256u;
+    lcfg.enable_graphs             = true;
+    lcfg.tap_layers                = dspec.value().target_layers;
+    lcfg.dynamic_pool_bytes        = dyn_est.value();
+    lcfg.spec_skip_prefill_taps    = true;
+    lcfg.spec_prefill_evict_tokens = 24u; // Evict drafter during prefills >= 24 tokens!
+    REQUIRE(runner.load(lcfg).ok());
+
+    DFlash2Drafter drafter;
+    DFlash2LoadConfig dlcfg{};
+    dlcfg.draft_path                 = dflash_path;
+    dlcfg.device_id                  = dev;
+    dlcfg.vram_arena                 = &runner.rank_arena(0u);
+    dlcfg.shared_token_embd          = runner.shared_token_embd(0u);
+    dlcfg.shared_lm_head             = runner.shared_lm_head(0u);
+    dlcfg.evict_for_prefill_enabled  = true;
+    dlcfg.enable_graphs              = true;
+    REQUIRE(drafter.load(dlcfg).ok());
+
+    const uint64_t initial_vram = drafter.resident_vram_bytes();
+    REQUIRE(initial_vram > 0u);
+    CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == initial_vram);
+
+    // 4a. Direct evict_for_prefill() -> verify drafter VRAM drops to EXACTLY 0 bytes!
+    REQUIRE(drafter.evict_for_prefill().ok());
+    CHECK(drafter.is_evicted());
+    CHECK(drafter.resident_vram_bytes() == 0u);
+    CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == 0u);
+
+    // Restore -> verify exact same VRAM footprint (zero leaked bytes!)
+    REQUIRE(drafter.restore_after_prefill(runner.rank_stream(0u), runner.rank_arena(0u)).ok());
+    CHECK_FALSE(drafter.is_evicted());
+    CHECK(drafter.resident_vram_bytes() == initial_vram);
+    CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == initial_vram);
+
+    // 4b. Automatic --spec-prefill-evict during a 36-token prefill + speculative decode parity!
+    std::vector<int32_t> long_prompt(36);
+    for (size_t i = 0; i < long_prompt.size(); ++i) {
+        long_prompt[i] = static_cast<int32_t>((i * 11 + 3) % 400);
+    }
+    const auto baseline = run_target_only_greedy(runner, 0u, long_prompt, 12u);
+
+    runner.clear_kv();
+    runner.set_drafter(&drafter);
+    runner.set_tree_config(TreeConfig{0.7f, 0.02f, 15u, 16u});
+
+    const uint64_t ev_before  = drafter.stats().evictions;
+    const uint64_t res_before = drafter.stats().restorations;
+
+    MuseGlimmerRunner::GenerateOptions gopts{};
+    gopts.seq_id                    = 1u;
+    gopts.prompt_tokens             = long_prompt;
+    gopts.max_tokens                = 12u;
+    gopts.sampling.base.temperature = 0.0f;
+    gopts.use_prefix_cache          = false;
+    auto ev_res = runner.generate(gopts);
+    REQUIRE_MESSAGE(ev_res.ok(), ev_res.status().to_string());
+
+    CHECK(ev_res.value().tokens == baseline);
+    CHECK(drafter.stats().evictions == ev_before + 1u);
+    CHECK(drafter.stats().restorations == res_before + 1u);
+    CHECK_FALSE(drafter.is_evicted());
+    CHECK(drafter.resident_vram_bytes() == initial_vram);
+    CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == initial_vram);
+}
+
+// ===========================================================================
+// 5. End-to-End XGrammar On-GPU Token-Bitmask Constrained Generation + CPU Fallback
+// ===========================================================================
+TEST_CASE("WP1.7 End-to-End XGrammar GPU Bitmask JSON Schema Generation (Zero Full-Vocab D2H) & CPU Fallback") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = spec_temp_dir();
+
+    const auto muse_path = dir / "toy_muse_xgrammar.gguf";
+    ToyMuseConfig mcfg{};
+    mcfg.vocab_size = 96u; // Multiple of 32: <bos>, <eos>, and ASCII 32..125 (full JSON alphabet incl. '{', '}', '"', digits, letters)
+    mcfg.seed       = 0x51502026ULL;
+    REQUIRE(write_toy_muse_gguf(muse_path, mcfg).ok());
+
+    MuseGlimmerRunner runner;
+    EngineLoadConfig lcfg{};
+    lcfg.model_path          = muse_path;
+    lcfg.world               = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx             = 1024u;
+    lcfg.enable_graphs       = true;
+    lcfg.capture_full_logits = false; // Explicitly verify ZERO full-vocab D2H on GPU grammar fast path!
+    REQUIRE(runner.load(lcfg).ok());
+
+    const auto vocab = toy_muse_vocab(mcfg.vocab_size);
+    auto gcache_r = GrammarCompilerCache::create(vocab, GrammarVocabKind::Raw, {1}, 2);
+    REQUIRE_MESSAGE(gcache_r.ok(), gcache_r.status().to_string());
+
+    const std::string schema =
+        R"({"type":"object","properties":{"name":{"type":"string"},"count":{"type":"integer"}},"required":["name","count"]})";
+    auto matcher_r = gcache_r.value().create_matcher(GrammarSpec::json_schema(schema));
+    REQUIRE_MESSAGE(matcher_r.ok(), matcher_r.status().to_string());
+    auto& matcher = matcher_r.value();
+
+    // 5a. Standard GPU sampler + XGrammar on-GPU bitmask (static HIP Graph fast path, zero full-vocab D2H!)
+    runner.set_drafter(nullptr);
+    runner.set_grammar_matcher(&matcher);
+
+    const std::vector<int32_t> prompt = {0, 10, 20, 30};
+    MuseGlimmerRunner::GenerateOptions gopts{};
+    gopts.seq_id                     = 0u;
+    gopts.prompt_tokens              = prompt;
+    gopts.max_tokens                 = 800u;
+    gopts.sampling.base.temperature  = 1.0f;
+    gopts.sampling.base.top_p        = 1.0f;
+    gopts.sampling.base.rng_seed     = 20261227ULL;
+    gopts.use_prefix_cache           = false;
+    gopts.stop_on_eos                = true;
+
+    CHECK_FALSE(gopts.sampling.requires_cpu_fallback());
+    HotLoopGuard::reset_violation_count();
+    auto gres = runner.generate(gopts);
+    REQUIRE_MESSAGE(gres.ok(), gres.status().to_string());
+    CHECK_FALSE(gres.value().used_cpu_fallback);
+    CHECK(runner.telemetry().hot_loop_violations == 0u);
+    CHECK(runner.telemetry().graph_hits >= 1u); // Static HIP Graph hit with on-GPU XGrammar bitmask!
+
+    // Helper: validate that JSON matches schema {"name": string, "count": integer} (including >64-bit JSON integers!)
+    auto verify_schema_json = [](const std::string& raw_json) {
+        auto parsed = nlohmann::json::parse(raw_json, nullptr, false);
+        REQUIRE_MESSAGE(!parsed.is_discarded(), ("Output was not valid JSON: " + raw_json));
+        CHECK(parsed.is_object());
+        REQUIRE(parsed.contains("name"));
+        CHECK(parsed["name"].is_string());
+        REQUIRE(parsed.contains("count"));
+        CHECK(parsed["count"].is_number());
+        // Verify raw token for "count" has no decimal/exponent (strict JSON integer even if > UINT64_MAX)
+        const auto pos = raw_json.find("\"count\"");
+        REQUIRE(pos != std::string::npos);
+        const auto colon = raw_json.find(':', pos);
+        REQUIRE(colon != std::string::npos);
+        size_t i = colon + 1u;
+        while (i < raw_json.size() && (raw_json[i] == ' ' || raw_json[i] == '\t' || raw_json[i] == '\n' || raw_json[i] == '\r')) ++i;
+        if (i < raw_json.size() && raw_json[i] == '-') ++i;
+        size_t digits = 0u;
+        while (i < raw_json.size() && raw_json[i] >= '0' && raw_json[i] <= '9') { ++i; ++digits; }
+        CHECK(digits >= 1u);
+        if (i < raw_json.size()) {
+            CHECK(raw_json[i] != '.');
+            CHECK(raw_json[i] != 'e');
+            CHECK(raw_json[i] != 'E');
+        }
+    };
+
+    // Reconstruct generated JSON string (excluding stop token 1) and verify exact schema compliance!
+    std::string json_text;
+    for (int32_t tok : gres.value().tokens) {
+        if (tok == 1) break;
+        REQUIRE(tok >= 0);
+        REQUIRE(static_cast<size_t>(tok) < vocab.size());
+        json_text += vocab[static_cast<size_t>(tok)];
+    }
+    INFO("GPU XGrammar generated JSON (len=" << gres.value().tokens.size() << "): " << json_text);
+    REQUIRE(gres.value().stopped_on_grammar);
+    CHECK(matcher.is_terminated());
+    verify_schema_json(json_text);
+
+    // 5b. Verify XGrammar ALSO works cleanly with Speculative Decoding (SuffixDrafter + T=16 verify_tree)!
+    matcher.reset();
+    runner.clear_kv();
+    auto sdr_r = SuffixDrafter::create();
+    REQUIRE(sdr_r.ok());
+    runner.set_drafter(&sdr_r.value());
+    runner.set_grammar_matcher(&matcher);
+    runner.set_tree_config(TreeConfig{1.0f, 0.0f, 8u, 16u});
+
+    auto gspec_res = runner.generate(gopts);
+    REQUIRE_MESSAGE(gspec_res.ok(), gspec_res.status().to_string());
+    std::string spec_json_text;
+    for (int32_t tok : gspec_res.value().tokens) {
+        if (tok == 1) break;
+        spec_json_text += vocab[static_cast<size_t>(tok)];
+    }
+    INFO("Speculative + GPU XGrammar generated JSON (len=" << gspec_res.value().tokens.size() << "): " << spec_json_text);
+    REQUIRE(gspec_res.value().stopped_on_grammar);
+    verify_schema_json(spec_json_text);
+
+    // Determinism check: identical seed produces bit-identical speculative + XGrammar JSON!
+    matcher.reset();
+    runner.clear_kv();
+    sdr_r.value().reset_state();
+    auto gspec_res2 = runner.generate(gopts);
+    REQUIRE_MESSAGE(gspec_res2.ok(), gspec_res2.status().to_string());
+    CHECK(gspec_res2.value().tokens == gspec_res.value().tokens);
+
+    // Greedy (temp=0) XGrammar lossless parity: speculative + XGrammar == target-only + XGrammar token-for-token!
+    MuseGlimmerRunner::GenerateOptions greedy_gopts{};
+    greedy_gopts.seq_id                    = 1u;
+    greedy_gopts.prompt_tokens             = prompt;
+    greedy_gopts.max_tokens                = 32u;
+    greedy_gopts.sampling.base.temperature = 0.0f;
+    greedy_gopts.use_prefix_cache          = false;
+    greedy_gopts.stop_on_eos               = true;
+
+    matcher.reset();
+    runner.clear_kv();
+    runner.set_drafter(nullptr);
+    runner.set_grammar_matcher(&matcher);
+    auto gg_base = runner.generate(greedy_gopts);
+    REQUIRE_MESSAGE(gg_base.ok(), gg_base.status().to_string());
+
+    matcher.reset();
+    runner.clear_kv();
+    sdr_r.value().reset_state();
+    runner.set_drafter(&sdr_r.value());
+    runner.set_grammar_matcher(&matcher);
+    auto gg_spec = runner.generate(greedy_gopts);
+    REQUIRE_MESSAGE(gg_spec.ok(), gg_spec.status().to_string());
+    CHECK(gg_spec.value().tokens == gg_base.value().tokens);
+
+    // 5c. Verify automatic CPU fallback sampler engagement for DRY + logit_bias + top_logprobs!
+    runner.clear_kv();
+    runner.set_drafter(nullptr);
+    runner.set_grammar_matcher(nullptr);
+    MuseGlimmerRunner::GenerateOptions cpu_opts{};
+    cpu_opts.seq_id                    = 2u;
+    cpu_opts.prompt_tokens             = prompt;
+    cpu_opts.max_tokens                = 4u;
+    cpu_opts.sampling.base.temperature = 0.0f;
+    cpu_opts.sampling.dry_multiplier   = 1.5f;
+    cpu_opts.sampling.logit_bias[42]   = 25.0f; // Forces token 42!
+    cpu_opts.sampling.top_logprobs     = 5u;
+    cpu_opts.use_prefix_cache          = false;
+
+    auto cres = runner.generate(cpu_opts);
+    REQUIRE_MESSAGE(cres.ok(), cres.status().to_string());
+    CHECK(cres.value().used_cpu_fallback);
+    REQUIRE(cres.value().tokens.size() == 4u);
+    CHECK(cres.value().tokens[0] == 42);
+    REQUIRE(cres.value().cpu_sample_details.size() == 4u);
+    CHECK(cres.value().cpu_sample_details[0].top_logprobs.size() == 5u);
+    CHECK(cres.value().cpu_sample_details[0].top_logprobs[0].token_id == 42);
+}
+
+#if defined(VALINOR_ENGINE_BIN_PATH)
+TEST_CASE("WP1.7 valinor-engine CLI: -md DFlash2, --suffix-draft, --spec-prefill-evict & --json-schema") {
+    const std::filesystem::path cli_bin(VALINOR_ENGINE_BIN_PATH);
+    REQUIRE(std::filesystem::exists(cli_bin));
+
+    const auto dir         = spec_temp_dir();
+    const auto muse_path   = dir / "toy_muse_cli17.gguf";
+    const auto dflash_path = dir / "toy_dflash_cli17.gguf";
+    const auto schema_path = dir / "schema_cli17.json";
+    REQUIRE(write_toy_muse_gguf(muse_path, ToyMuseConfig{}).ok());
+    REQUIRE(write_toy_dflash2_gguf(dflash_path, ToyDFlash2Config{}).ok());
+
+    {
+        RealFileSystem io;
+        const std::string s =
+            R"({"type":"object","properties":{"name":{"type":"string"},"count":{"type":"integer"}},"required":["name","count"]})";
+        REQUIRE(io.write_all(schema_path, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size())).ok());
+    }
+
+    // 1. DFlash2 + --spec-prefill-evict + --tree-alpha + --tree-min-p + --spec-draft-n-max
+    {
+        const std::string cmd = quote_arg(cli_bin) +
+                                " -m " + quote_arg(muse_path) +
+                                " -md " + quote_arg(dflash_path) +
+                                " --spec-draft-n-max 15 --tree-alpha 0.7 --tree-min-p 0.02" +
+                                " --spec-prefill-evict 4 --spec-skip-prefill-taps" +
+                                " --prompt-ids 1,2,3,4,5,6 --max-tokens 8";
+        CHECK(run_cli_cmd(cmd) == 0);
+    }
+
+    // 2. Always-on --suffix-draft
+    {
+        const std::string cmd = quote_arg(cli_bin) +
+                                " -m " + quote_arg(muse_path) +
+                                " --suffix-draft --prompt-ids 1,2,3,4,5,1,2,3 --max-tokens 8";
+        CHECK(run_cli_cmd(cmd) == 0);
+    }
+
+    // 3. --json-schema <file>
+    {
+        const std::string cmd = quote_arg(cli_bin) +
+                                " -m " + quote_arg(muse_path) +
+                                " --json-schema " + quote_arg(schema_path) +
+                                " --prompt-ids 0,10,20 --max-tokens 16";
+        CHECK(run_cli_cmd(cmd) == 0);
+    }
+}
+#endif

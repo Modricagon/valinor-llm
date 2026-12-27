@@ -8,6 +8,7 @@
 #include "valinor/engine/kv/radix_prefix_tree.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/runtime/graph_cache.hpp"
+#include "valinor/engine/spec/grammar_sampler.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -45,6 +46,14 @@ public:
         const SamplingConfig& sampling,
         bool capture_taps = false) override;
 
+    [[nodiscard]] core::Result<StepOutput> verify_tree_with_constraints(
+        uint32_t seq_id,
+        const DraftTree& tree,
+        const SamplingConfig& sampling,
+        bool capture_taps,
+        std::span<const uint32_t> grammar_bitmask,
+        std::span<const int32_t> history_tokens) override;
+
     [[nodiscard]] core::Result<std::vector<float>> get_last_logits_f32() const override;
 
     void reset_graphs() noexcept override;
@@ -55,10 +64,55 @@ public:
     [[nodiscard]] const ModelSpec& spec() const noexcept override { return spec_; }
     [[nodiscard]] RunnerTelemetry  telemetry() const noexcept override;
 
-    // Accessor for drafter integration (WP 1.7 DFlash2)
+    // Speculative decoding, XGrammar & DynamicPool integration (WP 1.7)
+    void set_drafter(IDrafter* drafter) noexcept { drafter_ = drafter; }
+    void set_grammar_matcher(spec::GrammarMatcher* grammar) noexcept { grammar_matcher_ = grammar; }
+    void set_tree_config(const TreeConfig& cfg) noexcept { tree_cfg_ = cfg; }
+
+    [[nodiscard]] IDrafter*             drafter() const noexcept { return drafter_; }
+    [[nodiscard]] spec::GrammarMatcher* grammar_matcher() const noexcept { return grammar_matcher_; }
+    [[nodiscard]] const TreeConfig&     tree_config() const noexcept { return tree_cfg_; }
+
     [[nodiscard]] const void* tap_buffer_dev(uint32_t rank, uint32_t tap_index) const noexcept;
+    [[nodiscard]] std::vector<const void*> tap_buffers_dev(uint32_t rank) const;
+    [[nodiscard]] uint32_t num_tap_layers() const noexcept { return static_cast<uint32_t>(tap_layer_to_slot_.size()); }
     [[nodiscard]] const kernels::WeightTensor& shared_lm_head(uint32_t rank) const noexcept;
     [[nodiscard]] const kernels::WeightTensor& shared_token_embd(uint32_t rank) const noexcept;
+    [[nodiscard]] runtime::VramArena&          rank_arena(uint32_t rank) { return ranks_.at(rank).arena; }
+    [[nodiscard]] const runtime::HipStream&    rank_stream(uint32_t rank) const { return tp_world_.stream(rank); }
+
+    // Executes one complete speculative step inside HotLoopGuard:
+    //   propose_tree -> optional XGrammar tree mask -> verify_tree(T=16 static HIP Graph) ->
+    //   skip/invoke k_kv_compact_tail -> ingest_taps -> commit_accepted.
+    [[nodiscard]] core::Result<StepOutput> speculative_step(
+        uint32_t seq_id,
+        int32_t anchor_token,
+        const SamplingConfig& sampling,
+        std::span<const int32_t> history_tokens = {});
+
+    struct GenerateOptions {
+        uint32_t                     seq_id           = 0u;
+        std::span<const int32_t>     prompt_tokens;
+        uint32_t                     max_tokens       = 16u;
+        spec::ExtendedSamplingConfig sampling{};
+        bool                         use_prefix_cache = true;
+        bool                         stop_on_eos      = false;
+    };
+
+    struct GenerateResult {
+        std::vector<int32_t>               tokens;
+        std::vector<spec::CpuSampleResult> cpu_sample_details;
+        uint32_t                           prefix_matched_tokens = 0u;
+        uint32_t                           prefilled_tokens      = 0u;
+        bool                               stopped_on_grammar    = false;
+        bool                               stopped_on_eos        = false;
+        bool                               used_cpu_fallback     = false;
+    };
+
+    // High-level end-to-end generation supporting standard GPU decode, speculative decoding
+    // (DFlash2 / Suffix / Composite), XGrammar GPU bitmask, --spec-prefill-evict, and
+    // automatic CpuFallbackSampler routing (DRY/XTC/logit_bias/logprobs).
+    [[nodiscard]] core::Result<GenerateResult> generate(const GenerateOptions& opts);
 
 private:
     struct LayerStep {
@@ -119,9 +173,11 @@ private:
         int32_t*                                tree_parent_dev    = nullptr; // [16]
         uint32_t*                               tree_mask_dev      = nullptr; // [16]
         float*                                  draft_probs_dev    = nullptr; // [16]
-        uint32_t*                               grammar_mask_dev   = nullptr; // [ceil(vocab/32)]
+        uint32_t*                               grammar_mask_dev   = nullptr; // [max_lm_t * ceil(vocab/32)]
         int32_t*                                history_tokens_dev = nullptr; // [max_ctx]
+        int32_t*                                compact_slots_dev  = nullptr; // [16] dedicated async compact slots
         runtime::HipPinnedBuffer                meta_pinned{};
+        runtime::HipPinnedBuffer                compact_slots_pinned{};       // Dedicated 64B pinned staging (zero sync!)
 
         // Coherent mapped VTopK local rows [16] for zero-copy rank-0 merge
         runtime::HipPinnedBuffer                vtopk_local_pinned{};
@@ -164,6 +220,7 @@ private:
         const SamplingConfig& sampling,
         uint32_t history_len,
         bool has_grammar_mask,
+        uint32_t grammar_stride_words,
         uint64_t step_seq);
 
     [[nodiscard]] core::Status gather_full_logits_from_ranks(uint32_t T_lm);
@@ -186,11 +243,22 @@ private:
     runtime::HipPinnedBuffer                    vtopk_ptr_table_pinned_{};
     std::vector<float>                          last_logits_f32_;
 
-    uint64_t                                    prefill_tokens_total_ = 0;
-    uint64_t                                    decode_steps_total_   = 0;
-    uint64_t                                    prefix_reused_total_  = 0;
-    uint32_t                                    max_batch_tokens_     = 512u;
-    uint32_t                                    max_lm_tokens_        = 16u;
+    uint64_t                                    prefill_tokens_total_     = 0;
+    uint64_t                                    decode_steps_total_       = 0;
+    uint64_t                                    prefix_reused_total_      = 0;
+    uint64_t                                    spec_steps_               = 0;
+    uint64_t                                    spec_accepted_tokens_     = 0;
+    uint64_t                                    spec_spine_accepts_       = 0;
+    uint64_t                                    spec_side_branch_accepts_ = 0;
+    uint64_t                                    kv_compact_launches_      = 0;
+    uint32_t                                    max_batch_tokens_         = 512u;
+    uint32_t                                    max_lm_tokens_            = 16u;
+
+    IDrafter*                                   drafter_                  = nullptr;
+    spec::GrammarMatcher*                       grammar_matcher_          = nullptr;
+    TreeConfig                                  tree_cfg_{};
+    std::vector<uint32_t>                       grammar_mask_scratch_;
+    std::vector<const void*>                    rank0_tap_ptrs_cache_;
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     uint64_t                                    step_seq_             = 0;
     uint32_t                                    max_full_blocks_seq_  = 256u;

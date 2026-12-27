@@ -6,8 +6,12 @@
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
 #include "valinor/engine/model_runner.hpp"
+#include "valinor/engine/models/muse_glimmer.hpp"
 #include "valinor/engine/parity.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
+#include "valinor/engine/spec/dflash2_drafter.hpp"
+#include "valinor/engine/spec/grammar_sampler.hpp"
+#include "valinor/engine/spec/suffix_drafter.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -18,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -53,6 +58,15 @@ struct CliOptions {
     std::optional<uint32_t> loop_end;
     engine::LoopKvMode    loop_kv_mode      = engine::LoopKvMode::Shared;
 
+    // Speculative decoding & XGrammar flags (WP 1.7)
+    bool                  suffix_draft          = false;
+    uint32_t              spec_draft_n_max      = 15u;
+    float                 tree_alpha            = 0.7f;
+    float                 tree_min_p            = 0.02f;
+    std::string           json_schema_arg;
+    uint32_t              spec_prefill_evict    = 0u;
+    bool                  spec_skip_prefill_taps = false;
+
     // Parity verification flags
     bool                  parity_check      = false;
     std::filesystem::path ref_file;
@@ -69,7 +83,14 @@ void print_usage() {
         << "  valinor-engine -m <model.gguf> [options]\n\n"
         << "Options:\n"
         << "  -m, --model <path>         Path to GGUF model file\n"
-        << "  -md, --draft-model <path>  Optional drafter GGUF (for Autopilot dry-run)\n"
+        << "  -md, --draft-model <path>  Optional DFlash2 drafter GGUF\n"
+        << "  --suffix-draft             Enable always-on zero-VRAM suffix/n-gram drafter\n"
+        << "  --spec-draft-n-max <N>     Max draft tree nodes (1..15, default: 15)\n"
+        << "  --tree-alpha <f>           Speculative DFS tree depth discount alpha (default: 0.7)\n"
+        << "  --tree-min-p <f>           Speculative DFS tree min-p pruning threshold (default: 0.02)\n"
+        << "  --spec-prefill-evict <N>   Evict drafter DynamicPool lease during prefills >= N tokens\n"
+        << "  --spec-skip-prefill-taps   Skip hidden-state taps on non-tail prefill chunks\n"
+        << "  --json-schema <file|str>   Constrain generation on GPU via XGrammar JSON Schema\n"
         << "  --valinor-auto-dry-run     Run pre-HIP hardware probe + Autopilot (~20 ms) and exit\n"
         << "  --json                     Emit Autopilot dry-run output as JSON\n"
         << "  --ctx <N>                  Context length (default: 4096)\n"
@@ -239,6 +260,30 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.thresholds.min_cosine = std::stod(std::string(*v));
+        } else if (arg == "--suffix-draft") {
+            opts.suffix_draft = true;
+        } else if (arg == "--spec-draft-n-max") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.spec_draft_n_max = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--tree-alpha") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.tree_alpha = std::stof(std::string(*v));
+        } else if (arg == "--tree-min-p") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.tree_min_p = std::stof(std::string(*v));
+        } else if (arg == "--json-schema") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.json_schema_arg = std::string(*v);
+        } else if (arg == "--spec-prefill-evict") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.spec_prefill_evict = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--spec-skip-prefill-taps") {
+            opts.spec_skip_prefill_taps = true;
         } else if (arg == "--allow-token-mismatch") {
             opts.thresholds.require_exact_tokens = false;
         }
@@ -357,15 +402,86 @@ core::Result<engine::ParitySample> fetch_ref_from_server(
     return ref;
 }
 
+core::Result<std::vector<std::string>> load_vocab_tokens_from_gguf(const std::filesystem::path& model_path) {
+    core::RealFileSystem io;
+    core::GgufReadOptions opts{};
+    opts.skip_large_arrays      = false;
+    opts.validate_tensor_bounds = false;
+    auto gguf_res = core::read_gguf_sharded(model_path, opts, &io);
+    if (!gguf_res.ok()) {
+        return gguf_res.status();
+    }
+    const auto& gguf = gguf_res.value();
+    if (!gguf.shards.empty()) {
+        for (const auto& [k, v] : gguf.shards[0].kv) {
+            if (k.size() >= 7u && k.compare(k.size() - 7u, 7u, ".tokens") == 0) {
+                if (const auto* arr = v.as_array(); arr != nullptr && !arr->elements.empty()) {
+                    std::vector<std::string> vocab;
+                    vocab.reserve(arr->elements.size());
+                    for (const auto& elem : arr->elements) {
+                        if (auto sv = elem.as_string(); sv.has_value()) {
+                            vocab.emplace_back(*sv);
+                        } else {
+                            vocab.emplace_back();
+                        }
+                    }
+                    return vocab;
+                }
+            }
+        }
+    }
+    return core::Status::Error(core::ErrorCode::NotFound, "GGUF missing tokenizer .tokens array");
+}
+
+std::string resolve_json_schema_text(const std::string& arg) {
+    std::error_code ec;
+    const std::filesystem::path p(arg);
+    if (std::filesystem::exists(p, ec) && std::filesystem::is_regular_file(p, ec)) {
+        std::ifstream ifs(p, std::ios::binary);
+        if (ifs) {
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            return oss.str();
+        }
+    }
+    return arg;
+}
+
 core::Result<engine::ParitySample> run_generation(
     engine::IModelRunner& runner,
     std::span<const int32_t> prompt_ids,
     uint32_t max_tokens,
     const engine::SamplingConfig& sampling,
-    bool capture_logits) {
+    bool capture_logits,
+    bool use_muse_high_level) {
     engine::ParitySample out{};
     out.model_name = runner.spec().model_name;
     out.prompt_tokens.assign(prompt_ids.begin(), prompt_ids.end());
+
+    if (use_muse_high_level) {
+        auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(&runner);
+        if (muse != nullptr) {
+            engine::models::MuseGlimmerRunner::GenerateOptions gopts{};
+            gopts.seq_id           = 0u;
+            gopts.prompt_tokens    = prompt_ids;
+            gopts.max_tokens       = max_tokens;
+            gopts.sampling.base    = sampling;
+            gopts.use_prefix_cache = true;
+            gopts.stop_on_eos      = (muse->grammar_matcher() != nullptr);
+            auto gr = muse->generate(gopts);
+            if (!gr.ok()) {
+                return gr.status();
+            }
+            out.generated_tokens = std::move(gr.value().tokens);
+            if (capture_logits) {
+                auto lg = runner.get_last_logits_f32();
+                if (lg.ok()) {
+                    out.first_step_logits = std::move(lg.value());
+                }
+            }
+            return out;
+        }
+    }
 
     engine::ForwardRequest pre_req{};
     pre_req.seq_id           = 0u;
@@ -487,12 +603,29 @@ int main(int argc, char** argv) {
     auto runner = std::move(runner_res.value());
 
     engine::EngineLoadConfig lcfg{};
-    lcfg.model_path          = opts.model_path;
-    lcfg.max_ctx             = opts.n_ctx;
-    lcfg.kv_k_dtype          = opts.kv_k;
-    lcfg.kv_v_dtype          = opts.kv_v;
-    lcfg.enable_graphs       = !opts.no_graphs;
-    lcfg.capture_full_logits = opts.parity_check || !opts.dump_ref_file.empty();
+    lcfg.model_path                = opts.model_path;
+    lcfg.max_ctx                   = opts.n_ctx;
+    lcfg.kv_k_dtype                = opts.kv_k;
+    lcfg.kv_v_dtype                = opts.kv_v;
+    lcfg.enable_graphs             = !opts.no_graphs;
+    lcfg.capture_full_logits       = opts.parity_check || !opts.dump_ref_file.empty();
+    lcfg.spec_skip_prefill_taps    = opts.spec_skip_prefill_taps;
+    lcfg.spec_prefill_evict_tokens = opts.spec_prefill_evict;
+
+    if (!opts.draft_path.empty()) {
+        auto dspec = engine::spec::read_dflash2_spec(opts.draft_path);
+        if (!dspec.ok()) {
+            std::cerr << "[valinor-engine] failed reading draft GGUF spec: " << dspec.status().to_string() << "\n";
+            return 1;
+        }
+        lcfg.tap_layers = dspec.value().target_layers;
+        auto dyn_est = engine::spec::DFlash2Drafter::estimate_required_dynamic_pool_bytes(opts.draft_path);
+        if (!dyn_est.ok()) {
+            std::cerr << "[valinor-engine] failed sizing drafter DynamicPool: " << dyn_est.status().to_string() << "\n";
+            return 1;
+        }
+        lcfg.dynamic_pool_bytes = std::max(lcfg.dynamic_pool_bytes, dyn_est.value());
+    }
 
     if (opts.tp_same_gpu >= 2u) {
         lcfg.world = engine::runtime::WorldConfig::same_gpu_virtual_world(
@@ -514,6 +647,87 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Optional DFlash2 / Suffix / Composite drafter & XGrammar JSON Schema setup
+    std::unique_ptr<engine::spec::DFlash2Drafter>   dflash_drafter;
+    std::unique_ptr<engine::spec::SuffixDrafter>    suffix_drafter;
+    std::unique_ptr<engine::spec::CompositeDrafter> composite_drafter;
+    std::unique_ptr<engine::spec::GrammarCompilerCache> grammar_cache;
+    std::unique_ptr<engine::spec::GrammarMatcher>       grammar_matcher;
+
+    auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner.get());
+    const bool want_high_level = (!opts.draft_path.empty() || opts.suffix_draft || !opts.json_schema_arg.empty());
+
+    if (muse != nullptr) {
+        if (!opts.draft_path.empty()) {
+            dflash_drafter = std::make_unique<engine::spec::DFlash2Drafter>();
+            engine::spec::DFlash2LoadConfig dcfg{};
+            dcfg.draft_path                = opts.draft_path;
+            dcfg.device_id                 = device_id;
+            dcfg.vram_arena                = &muse->rank_arena(0u);
+            dcfg.shared_token_embd         = muse->shared_token_embd(0u);
+            dcfg.shared_lm_head            = muse->shared_lm_head(0u);
+            dcfg.lm_logit_scale            = muse->spec().logit_scale;
+            dcfg.lm_logit_softcap          = muse->spec().final_logit_softcap;
+            dcfg.evict_for_prefill_enabled = true;
+            dcfg.enable_graphs             = !opts.no_graphs;
+            if (auto st = dflash_drafter->load(dcfg); !st.ok()) {
+                std::cerr << "[valinor-engine] DFlash2 load failed: " << st.to_string() << "\n";
+                return 1;
+            }
+        }
+        if (opts.suffix_draft) {
+            auto sdr = engine::spec::SuffixDrafter::create();
+            if (!sdr.ok()) {
+                std::cerr << "[valinor-engine] SuffixDrafter init failed: " << sdr.status().to_string() << "\n";
+                return 1;
+            }
+            suffix_drafter = std::make_unique<engine::spec::SuffixDrafter>(std::move(sdr.value()));
+        }
+
+        if (dflash_drafter && suffix_drafter) {
+            composite_drafter = std::make_unique<engine::spec::CompositeDrafter>(
+                suffix_drafter.get(), dflash_drafter.get());
+            muse->set_drafter(composite_drafter.get());
+        } else if (dflash_drafter) {
+            muse->set_drafter(dflash_drafter.get());
+        } else if (suffix_drafter) {
+            muse->set_drafter(suffix_drafter.get());
+        }
+
+        engine::TreeConfig tcfg{};
+        tcfg.alpha     = opts.tree_alpha;
+        tcfg.min_p     = opts.tree_min_p;
+        tcfg.max_nodes = std::clamp<uint32_t>(opts.spec_draft_n_max, 1u, engine::DraftTree::kMaxNodes);
+        tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+        muse->set_tree_config(tcfg);
+
+        if (!opts.json_schema_arg.empty()) {
+            auto vocab_res = load_vocab_tokens_from_gguf(opts.model_path);
+            if (!vocab_res.ok()) {
+                std::cerr << "[valinor-engine] --json-schema failed reading vocab: "
+                          << vocab_res.status().to_string() << "\n";
+                return 1;
+            }
+            auto cache_res = engine::spec::GrammarCompilerCache::create(
+                vocab_res.value(),
+                engine::spec::GrammarVocabKind::Raw,
+                {muse->spec().eos_token_id});
+            if (!cache_res.ok()) {
+                std::cerr << "[valinor-engine] XGrammar init failed: " << cache_res.status().to_string() << "\n";
+                return 1;
+            }
+            grammar_cache = std::make_unique<engine::spec::GrammarCompilerCache>(std::move(cache_res.value()));
+            const std::string schema_str = resolve_json_schema_text(opts.json_schema_arg);
+            auto m_res = grammar_cache->create_matcher(engine::spec::GrammarSpec::json_schema(schema_str));
+            if (!m_res.ok()) {
+                std::cerr << "[valinor-engine] XGrammar schema compile failed: " << m_res.status().to_string() << "\n";
+                return 1;
+            }
+            grammar_matcher = std::make_unique<engine::spec::GrammarMatcher>(std::move(m_res.value()));
+            muse->set_grammar_matcher(grammar_matcher.get());
+        }
+    }
+
     engine::SamplingConfig sampling{};
     sampling.temperature = (opts.parity_check || !opts.dump_ref_file.empty()) ? 0.0f : opts.temperature;
     sampling.top_k       = opts.top_k;
@@ -522,7 +736,7 @@ int main(int argc, char** argv) {
     sampling.rng_seed    = opts.seed;
 
     auto gen_res = run_generation(
-        *runner, opts.prompt_ids, opts.max_tokens, sampling, lcfg.capture_full_logits);
+        *runner, opts.prompt_ids, opts.max_tokens, sampling, lcfg.capture_full_logits, want_high_level);
     if (!gen_res.ok()) {
         std::cerr << "[valinor-engine] generation failed: " << gen_res.status().to_string() << "\n";
         return 1;
@@ -578,6 +792,15 @@ int main(int argc, char** argv) {
     std::cout << " | graphs(hits=" << tel.graph_hits
               << ",cap=" << tel.graph_captures
               << ",direct=" << tel.graph_direct_launches
-              << ") hot_loop_violations=" << tel.hot_loop_violations << "\n";
+              << ") hot_loop_violations=" << tel.hot_loop_violations;
+    if (tel.spec_steps > 0u) {
+        std::cout << " | spec(steps=" << tel.spec_steps
+                  << ",acc=" << tel.spec_accepted_tokens
+                  << ",tok_per_upd=" << tel.spec_tok_per_update()
+                  << ",spine=" << tel.spec_spine_accepts
+                  << ",side=" << tel.spec_side_branch_accepts
+                  << ",compacts=" << tel.kv_compact_launches << ")";
+    }
+    std::cout << "\n";
     return 0;
 }

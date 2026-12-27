@@ -156,6 +156,22 @@ public:
 
     [[nodiscard]] virtual std::span<const uint32_t> target_tap_layers() const noexcept = 0;
 
+    // Optional prompt/tap lifecycle hooks (default no-op for stateless or non-tap drafters).
+    virtual void reset_state() noexcept {}
+
+    [[nodiscard]] virtual core::Status observe_prompt(std::span<const int32_t> /*prompt_tokens*/) {
+        return core::Status::Ok();
+    }
+
+    [[nodiscard]] virtual core::Status ingest_taps(
+        const runtime::HipStream& /*stream*/,
+        const void* const* /*tap_ptrs_dev*/,
+        uint32_t /*n_taps*/,
+        uint32_t /*n_tokens*/,
+        const int32_t* /*accepted_slots_opt*/ = nullptr) {
+        return core::Status::Ok();
+    }
+
     [[nodiscard]] virtual core::Status propose_tree(
         const runtime::HipStream& stream,
         int32_t anchor_token,
@@ -174,6 +190,8 @@ public:
         runtime::VramArena& arena) = 0;
 
     [[nodiscard]] virtual bool is_evicted() const noexcept = 0;
+
+    [[nodiscard]] virtual uint64_t resident_vram_bytes() const noexcept { return 0u; }
 };
 
 } // namespace valinor::engine
