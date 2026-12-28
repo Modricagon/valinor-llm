@@ -9,7 +9,8 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
     const PagedKvConfig& config,
     uint32_t max_full_blocks_per_seq,
     uint32_t max_write_slots,
-    runtime::VramArena& arena) {
+    runtime::VramArena& arena,
+    uint32_t max_parallel_slots) {
     if (auto st = config.validate(); !st.ok()) {
         return st;
     }
@@ -22,6 +23,7 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
     out.max_full_blocks_per_seq_ = std::max<uint32_t>(1u, max_full_blocks_per_seq);
     out.swa_ring_blocks_         = config.swa_ring_blocks();
     out.max_write_slots_         = max_write_slots;
+    out.max_parallel_slots_      = std::clamp<uint32_t>(max_parallel_slots, 1u, 32u);
 
     for (uint32_t l = 0u; l < config.n_layers; ++l) {
         const bool          is_swa  = config.is_layer_swa(l);
@@ -69,6 +71,20 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
     out.swa_bt_dev_      = sbt.value().as<int32_t>();
     out.write_slots_dev_ = ws.value().as<int32_t>();
 
+    if (out.max_parallel_slots_ > 1u) {
+        const uint64_t bfull_bytes = full_bt_bytes * static_cast<uint64_t>(out.max_parallel_slots_);
+        const uint64_t bswa_bytes  = swa_bt_bytes * static_cast<uint64_t>(out.max_parallel_slots_);
+        auto bfbt = arena.alloc_state_kv(bfull_bytes);
+        if (!bfbt.ok()) return bfbt.status();
+        auto bsbt = arena.alloc_state_kv(bswa_bytes);
+        if (!bsbt.ok()) return bsbt.status();
+        out.batch_full_bt_dev_ = bfbt.value().as<int32_t>();
+        out.batch_swa_bt_dev_  = bsbt.value().as<int32_t>();
+    } else {
+        out.batch_full_bt_dev_ = out.full_bt_dev_;
+        out.batch_swa_bt_dev_  = out.swa_bt_dev_;
+    }
+
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     const size_t staging_bytes = static_cast<size_t>(full_bt_bytes + swa_bt_bytes + wslots_bytes);
     auto pinned = runtime::HipPinnedBuffer::allocate(std::max<size_t>(staging_bytes, 64u));
@@ -76,6 +92,14 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
         return pinned.status();
     }
     out.staging_pinned_ = std::move(pinned.value());
+
+    const size_t batch_staging_bytes =
+        static_cast<size_t>((full_bt_bytes + swa_bt_bytes) * static_cast<uint64_t>(out.max_parallel_slots_));
+    auto bpinned = runtime::HipPinnedBuffer::allocate(std::max<size_t>(batch_staging_bytes, 64u));
+    if (!bpinned.ok()) {
+        return bpinned.status();
+    }
+    out.batch_staging_pinned_ = std::move(bpinned.value());
 #endif
 
     return out;
@@ -141,6 +165,58 @@ core::Status KvPoolBuffers::upload_step_tables_async(
 #else
     (void)stream;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "KvPoolBuffers upload requires HIP");
+#endif
+}
+
+core::Status KvPoolBuffers::upload_batch_tables_async(
+    const runtime::HipStream& stream,
+    std::span<const int32_t> packed_full_bt,
+    std::span<const int32_t> packed_swa_bt) {
+    const size_t full_cap = static_cast<size_t>(max_full_blocks_per_seq_) * static_cast<size_t>(max_parallel_slots_);
+    const size_t swa_cap  = static_cast<size_t>(std::max<uint32_t>(1u, swa_ring_blocks_)) *
+                            static_cast<size_t>(max_parallel_slots_);
+    if (packed_full_bt.size() > full_cap) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "upload_batch_tables_async: full_bt exceeds capacity");
+    }
+    if (packed_swa_bt.size() > swa_cap) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "upload_batch_tables_async: swa_bt exceeds capacity");
+    }
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid() || !batch_staging_pinned_.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "upload_batch_tables_async: invalid stream or staging buffer");
+    }
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+
+    auto* base      = batch_staging_pinned_.host_as<int32_t>();
+    int32_t* h_full = base;
+    int32_t* h_swa  = h_full + full_cap;
+
+    if (!packed_full_bt.empty()) {
+        std::memcpy(h_full, packed_full_bt.data(), packed_full_bt.size() * sizeof(int32_t));
+        hipError_t err = hipMemcpyAsync(
+            batch_full_bt_dev_, h_full, packed_full_bt.size() * sizeof(int32_t),
+            hipMemcpyHostToDevice, stream.native_handle());
+        if (err != hipSuccess) {
+            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        }
+    }
+    if (!packed_swa_bt.empty()) {
+        std::memcpy(h_swa, packed_swa_bt.data(), packed_swa_bt.size() * sizeof(int32_t));
+        hipError_t err = hipMemcpyAsync(
+            batch_swa_bt_dev_, h_swa, packed_swa_bt.size() * sizeof(int32_t),
+            hipMemcpyHostToDevice, stream.native_handle());
+        if (err != hipSuccess) {
+            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        }
+    }
+    return core::Status::Ok();
+#else
+    (void)stream;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "KvPoolBuffers batch upload requires HIP");
 #endif
 }
 

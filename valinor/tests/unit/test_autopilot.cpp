@@ -1213,7 +1213,7 @@ TEST_CASE("Autopilot exhaustive CLI/Env parser, enum helpers, rescue nudge, draf
         AutopilotInput in_muse_par;
         in_muse_par.hw = hw; in_muse_par.model = make_muse_q4k(); in_muse_par.drafter = make_dflash2_draft();
         in_muse_par.overrides.parallel_slots = 4;
-        CHECK(plan_autopilot(in_muse_par).draft_n_max == 7);
+        CHECK(plan_autopilot(in_muse_par).draft_n_max == 15);
     }
 
     // 7. Calibration explicitly disabling P2P on 2x Linux TP + explicit --tp-size on --valinor-auto off

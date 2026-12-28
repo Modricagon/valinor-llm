@@ -4,6 +4,7 @@ add_library(valinor_core STATIC
     src/sys_interfaces.cpp
     src/gguf.cpp
     src/hw_probe.cpp
+    src/health_guard.cpp
     src/calibration.cpp
     src/autopilot.cpp
     src/valcache.cpp

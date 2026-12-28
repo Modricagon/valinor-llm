@@ -1,5 +1,6 @@
 #include "valinor/core/autopilot.hpp"
 #include "valinor/core/gguf.hpp"
+#include "valinor/core/health_guard.hpp"
 #include "valinor/core/hw_probe.hpp"
 #include "valinor/core/log.hpp"
 #include "valinor/core/sys_interfaces.hpp"
@@ -73,7 +74,12 @@ struct ServerCliOptions {
     engine::DenseStreamDecodeMode dense_stream_decode = engine::DenseStreamDecodeMode::Auto;
     uint32_t              loop_count            = 1u;
     bool                  no_webui              = true;
-    uint32_t              decode_deadline_ms    = 0u;
+    std::optional<uint32_t> parallel_slots;
+    std::optional<uint32_t> decode_deadline_ms;
+    double                thermal_soft_c        = 88.0;
+    double                thermal_hard_c        = 95.0;
+    uint32_t              thermal_cooldown_ms   = 25u;
+    bool                  no_health_guard       = false;
     bool                  profile_roofline      = false;
     std::filesystem::path config_dir;
 };
@@ -119,7 +125,12 @@ void print_usage() {
         << "  -ub, --ubatch-size <N>     Max prefill micro-batch size\n"
         << "  --loop-count <N>           Layer loop repetitions (default: 1)\n"
         << "  --no-webui                 Disable built-in web UI\n"
-        << "  --decode-deadline-ms <ms>  Decode fairness deadline budget in ms\n"
+        << "  -np, --parallel <N>        Number of concurrent decode slots (1..32, default: 1)\n"
+        << "  --decode-deadline-ms <ms>  Prefill/decode interleaving deadline budget (default: 50 when -np > 1)\n"
+        << "  --thermal-soft-c <degC>    Thermal soft-throttle threshold in Celsius (default: 88)\n"
+        << "  --thermal-hard-c <degC>    Thermal critical-throttle threshold in Celsius (default: 95)\n"
+        << "  --thermal-cooldown-ms <ms> Cooldown pacing in Critical thermal/VRAM state (default: 25)\n"
+        << "  --no-health-guard          Disable thermal/VRAM self-protection guardrails\n"
         << "  --profile-roofline         Enable live per-phase Roofline Profiler\n"
         << "  --config-dir <dir>         Override tuned-profiles config directory\n";
 }
@@ -270,10 +281,31 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             opts.loop_count = static_cast<uint32_t>(std::stoul(std::string(*v)));
         } else if (arg == "--no-webui") {
             opts.no_webui = true;
+        } else if (arg == "-np" || arg == "--parallel") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.parallel_slots = std::clamp<uint32_t>(
+                static_cast<uint32_t>(std::stoul(std::string(*v))),
+                1u,
+                engine::runtime::kMaxParallelSlots);
         } else if (arg == "--decode-deadline-ms") {
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.decode_deadline_ms = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--thermal-soft-c") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.thermal_soft_c = std::stod(std::string(*v));
+        } else if (arg == "--thermal-hard-c") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.thermal_hard_c = std::stod(std::string(*v));
+        } else if (arg == "--thermal-cooldown-ms") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.thermal_cooldown_ms = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--no-health-guard") {
+            opts.no_health_guard = true;
         } else if (arg == "--profile-roofline") {
             opts.profile_roofline = true;
         } else if (arg == "--config-dir") {
@@ -439,6 +471,7 @@ int main(int argc, char** argv) {
     uint32_t                 resolved_spec_prefill_evict = opts.spec_prefill_evict.value_or(0u);
     bool                     resolved_host_embed         = opts.host_embed.value_or(false);
     uint32_t                 resolved_overflow_ffn       = opts.overflow_ffn_layers.value_or(0u);
+    uint32_t                 resolved_parallel           = opts.parallel_slots.value_or(1u);
     std::optional<core::AutopilotPlan> active_plan;
     std::vector<core::GpuDeviceInfo>   probed_gpus;
     auto model_summary_res = core::read_gguf_summary(opts.model_path);
@@ -525,6 +558,10 @@ int main(int argc, char** argv) {
                 if (!opts.overflow_ffn_layers.has_value()) {
                     resolved_overflow_ffn = plan.host_stream_ffn_layers;
                 }
+                if (!opts.parallel_slots.has_value() && plan.parallel_slots > 0) {
+                    resolved_parallel = std::clamp<uint32_t>(
+                        static_cast<uint32_t>(plan.parallel_slots), 1u, engine::runtime::kMaxParallelSlots);
+                }
                 if (const auto orig_draft = opts.draft_path;
                     core::apply_autopilot_draft_decision(plan, opts.draft_path)) {
                     std::cerr << "[valinor-server] Autopilot disabled drafter for local-VRAM fit; ignoring -md "
@@ -560,6 +597,7 @@ int main(int argc, char** argv) {
     lcfg.model_path                = opts.model_path;
     lcfg.max_ctx                   = resolved_ctx;
     lcfg.max_prefill_chunk         = resolved_ubatch;
+    lcfg.max_parallel_slots        = resolved_parallel;
     lcfg.kv_k_dtype                = resolved_kv_k;
     lcfg.kv_v_dtype                = resolved_kv_v;
     lcfg.enable_graphs             = !opts.no_graphs;
@@ -720,14 +758,17 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 5. Configure RuntimeConfigStore, ApiKeyStore, ServerScheduler & ValinorHttpServer
+    const uint32_t resolved_decode_deadline_ms =
+        opts.decode_deadline_ms.value_or(resolved_parallel > 1u ? 50u : 0u);
+
+    // 5. Configure RuntimeConfigStore, ApiKeyStore, SystemHealthGuard, ServerScheduler & ValinorHttpServer
     server::RuntimeConfigSnapshot rcfg{};
     rcfg.dev_reconfigure_enabled = opts.enable_dev_reconfigure;
     rcfg.no_graphs               = opts.no_graphs;
     rcfg.draft_n_max             = std::clamp<uint32_t>(resolved_draft_n_max, 1u, 15u);
     rcfg.tree_alpha              = resolved_tree_alpha;
     rcfg.tree_min_p              = resolved_tree_min_p;
-    rcfg.decode_deadline_ms      = opts.decode_deadline_ms;
+    rcfg.decode_deadline_ms      = resolved_decode_deadline_ms;
     rcfg.loop_count              = std::max<uint32_t>(1u, opts.loop_count);
     rcfg.profile_roofline        = opts.profile_roofline;
     server::RuntimeConfigStore runtime_store(rcfg);
@@ -743,9 +784,16 @@ int main(int argc, char** argv) {
         }
     }
 
+    core::HealthGuardConfig hg_cfg{};
+    hg_cfg.enabled              = !opts.no_health_guard;
+    hg_cfg.thermal_soft_c       = opts.thermal_soft_c;
+    hg_cfg.thermal_hard_c       = opts.thermal_hard_c;
+    hg_cfg.critical_cooldown_ms = opts.thermal_cooldown_ms;
+    auto health_guard = std::make_shared<core::SystemHealthGuard>(hg_cfg);
+
     server::SchedulerConfig scfg{};
-    scfg.model_id = runner->spec().model_name.empty() ? opts.model_path.stem().string() : runner->spec().model_name;
-    scfg.num_slots = 1u;
+    scfg.model_id  = runner->spec().model_name.empty() ? opts.model_path.stem().string() : runner->spec().model_name;
+    scfg.num_slots = resolved_parallel;
 
     server::ServerScheduler scheduler(
         scfg,
@@ -753,12 +801,16 @@ int main(int argc, char** argv) {
         std::move(active_drafter),
         std::move(tokenizer),
         std::move(tmpl_res.value()),
-        &runtime_store);
+        &runtime_store,
+        nullptr,
+        health_guard,
+        &api_keys);
     scheduler.start();
 
     server::HttpServerConfig hcfg{};
     hcfg.host         = opts.host;
     hcfg.port         = opts.port;
+    hcfg.http_threads = std::max<uint32_t>(32u, resolved_parallel * 4u);
     hcfg.enable_webui = !opts.no_webui;
 
     server::ValinorHttpServer http_srv(hcfg, &scheduler, &runtime_store, &api_keys);
@@ -787,6 +839,8 @@ int main(int argc, char** argv) {
     std::cout << "[valinor-server] engine=valinor-native model=" << scfg.model_id
               << " arch=" << scheduler.architecture()
               << " world_size=" << scheduler.world_size()
+              << " parallel=" << scfg.num_slots
+              << " decode_deadline_ms=" << resolved_decode_deadline_ms
               << " suffix_draft=" << (resolved_suffix_draft ? "on" : "off")
               << " listening=http://" << hcfg.host << ":" << bind_res.value() << "\n";
 

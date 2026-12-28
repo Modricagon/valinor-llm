@@ -501,8 +501,15 @@ core::Result<SlotAllocationResult> PagedKvManager::allocate_slots(
     std::vector<std::pair<uint32_t, int32_t>> acquired_swa; // (ring_idx, new_blk)
     std::vector<int32_t> released_swa_on_cow;
     std::vector<int32_t> recycled_swa_in_place;
+    std::vector<BlockCopyOp> cow_copies;
+    int32_t cow_full_old = -1;
+    int32_t cow_full_new = -1;
+    uint32_t cow_full_lb = 0;
 
     auto rollback = [&]() {
+        if (cow_full_new >= 0) {
+            (void)release_block(cow_full_new);
+        }
         for (int32_t b : acquired_full) {
             (void)release_block(b);
         }
@@ -514,6 +521,44 @@ core::Result<SlotAllocationResult> PagedKvManager::allocate_slots(
             seqs_.erase(it);
         }
     };
+
+    // Mid-block Copy-on-Write when diverging inside a shared or cached partial tail block.
+    const uint32_t tail_valid = old_len % config_.block_size;
+    if (old_len > 0u && tail_valid != 0u) {
+        const uint32_t tail_lb = old_len / config_.block_size;
+        if (config_.has_full_layers() && tail_lb < seq.full_blocks.size()) {
+            const int32_t cur_full = seq.full_blocks[tail_lb];
+            const auto& meta = full_pool_[static_cast<size_t>(cur_full)];
+            if (meta.active_refs > 1u || meta.cached) {
+                auto blk = acquire_block();
+                if (!blk.ok()) {
+                    rollback();
+                    return blk.status();
+                }
+                cow_full_old = cur_full;
+                cow_full_new = blk.value();
+                cow_full_lb  = tail_lb;
+                cow_copies.push_back(BlockCopyOp{cur_full, cow_full_new, tail_valid, false});
+            }
+        }
+        if (ring > 0u) {
+            const uint32_t tail_ridx = tail_lb % ring;
+            const int32_t  cur_swa   = seq.swa_blocks[tail_ridx];
+            if (cur_swa >= 0) {
+                const auto& meta = swa_pool_[static_cast<size_t>(cur_swa)];
+                if (meta.active_refs > 1u || meta.cached) {
+                    auto blk = acquire_swa_block();
+                    if (!blk.ok()) {
+                        rollback();
+                        return blk.status();
+                    }
+                    acquired_swa.emplace_back(tail_ridx, blk.value());
+                    released_swa_on_cow.push_back(cur_swa);
+                    cow_copies.push_back(BlockCopyOp{cur_swa, blk.value(), tail_valid, true});
+                }
+            }
+        }
+    }
 
     // Acquire required new Full blocks
     if (config_.has_full_layers() && new_blocks > seq.full_blocks.size()) {
@@ -574,6 +619,10 @@ core::Result<SlotAllocationResult> PagedKvManager::allocate_slots(
     }
 
     // Commit transactional updates
+    if (cow_full_new >= 0) {
+        seq.full_blocks[cow_full_lb] = cow_full_new;
+        (void)release_block(cow_full_old);
+    }
     for (int32_t b : acquired_full) {
         seq.full_blocks.push_back(b);
     }
@@ -602,10 +651,32 @@ core::Result<SlotAllocationResult> PagedKvManager::allocate_slots(
     }
     out.full_block_table            = seq.full_blocks;
     out.swa_block_table             = seq.swa_blocks;
-    out.newly_allocated_full_blocks = static_cast<uint32_t>(acquired_full.size());
+    out.cow_copies                  = std::move(cow_copies);
+    out.newly_allocated_full_blocks = static_cast<uint32_t>(acquired_full.size()) + (cow_full_new >= 0 ? 1u : 0u);
     out.newly_allocated_swa_blocks  = static_cast<uint32_t>(acquired_swa.size());
     out.swa_recycled_count          = static_cast<uint32_t>(recycled_swa_in_place.size());
     return out;
+}
+
+core::Status PagedKvManager::fork_seq(uint32_t src_seq_id, uint32_t dst_seq_id) {
+    auto it = seqs_.find(src_seq_id);
+    if (it == seqs_.end()) {
+        return core::Status::Error(core::ErrorCode::NotFound, "fork_seq: unknown src_seq_id");
+    }
+    if (seqs_.find(dst_seq_id) != seqs_.end()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "fork_seq: dst_seq_id already exists");
+    }
+    SeqState dst = it->second;
+    for (int32_t blk : dst.full_blocks) {
+        (void)retain_block(blk);
+    }
+    for (int32_t blk : dst.swa_blocks) {
+        if (blk >= 0) {
+            (void)retain_swa_block(blk);
+        }
+    }
+    seqs_.emplace(dst_seq_id, std::move(dst));
+    return core::Status::Ok();
 }
 
 core::Status PagedKvManager::truncate_seq(uint32_t seq_id, uint32_t new_len) {
@@ -667,6 +738,26 @@ core::Status PagedKvManager::free_seq(uint32_t seq_id) {
     }
     seqs_.erase(it);
     return core::Status::Ok();
+}
+
+uint32_t PagedKvManager::reclaimable_full_blocks() const noexcept {
+    uint32_t count = static_cast<uint32_t>(full_free_.size());
+    for (const auto& m : full_pool_) {
+        if (m.active_refs == 0u && m.cached && !m.in_free) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint32_t PagedKvManager::reclaimable_swa_blocks() const noexcept {
+    uint32_t count = static_cast<uint32_t>(swa_free_.size());
+    for (const auto& m : swa_pool_) {
+        if (m.active_refs == 0u && m.cached && !m.in_free) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 void PagedKvManager::reset_all() noexcept {

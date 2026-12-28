@@ -61,6 +61,10 @@ namespace valinor::engine::kernels::detail {
     const runtime::HipStream& stream,
     const QkvPrepParams& params);
 
+[[nodiscard]] core::Status hip_launch_qkv_prep_batched(
+    const runtime::HipStream& stream,
+    const QkvPrepBatchedParams& params);
+
 #endif
 
 } // namespace valinor::engine::kernels::detail

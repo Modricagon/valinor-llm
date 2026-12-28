@@ -67,6 +67,54 @@ struct PagedAttentionParams {
     const PagedAttentionParams& params);
 
 // ---------------------------------------------------------------------------
+// Batched Multi-Slot Paged Decode FlashAttention (B = 1..32, Static HIP Graph Ready)
+// ---------------------------------------------------------------------------
+struct PagedAttentionBatchedParams {
+    const void*                     q_f16               = nullptr; // [B, n_head_q, head_dim] FP16
+    const void*                     k_pool              = nullptr; // Paged K pool (k_dtype)
+    const void*                     v_pool              = nullptr; // Paged V pool (v_dtype)
+    const void*                     gate_f16_opt        = nullptr; // Optional [B, n_head_q, head_dim] FP16
+    void*                           out_f16             = nullptr; // Optional [B, n_head_q, head_dim] FP16
+    float*                          out_f32             = nullptr; // Optional [B, n_head_q, head_dim] FP32
+    const runtime::BatchStepParams* batch_params_dev    = nullptr; // Device BatchStepParams (positions, seq_lens, block tables)
+    void*                           scratch             = nullptr; // Deterministic split-KV partial buffer
+    size_t                          scratch_bytes       = 0;
+    uint32_t                        B                   = 0;       // Active batch size (1..32)
+    uint32_t                        n_head_q            = 0;
+    uint32_t                        n_head_kv           = 0;
+    uint32_t                        head_dim            = 0;       // Multiple of 32, <= 256
+    uint32_t                        swa_window          = 0;       // 0 = full attention; > 0 = sliding window
+    uint32_t                        swa_ring_blocks     = 0;       // 0 = full table; > 0 = SWA ring table modulo
+    uint32_t                        max_n_kv_hint       = 0;       // Upper bound on seq_len for split-KV sizing
+    uint32_t                        num_splits_override = 0;       // Optional explicit split count (0 = automatic)
+    uint32_t                        gqa_ratio_override  = 0;
+    uint32_t                        gqa_q_offset        = 0;
+    uint32_t                        gqa_kv_offset       = 0;
+    float                           scale               = 0.0f;    // <= 0 => 1.0f / sqrt(head_dim)
+    bool                            causal              = true;
+    KvDtype                         k_dtype             = KvDtype::F16;
+    KvDtype                         v_dtype             = KvDtype::F16;
+};
+
+[[nodiscard]] uint32_t select_paged_attention_batched_splits(
+    uint32_t B,
+    uint32_t n_head_q,
+    uint32_t head_dim,
+    uint32_t max_n_kv_hint,
+    uint32_t num_splits_override = 0) noexcept;
+
+[[nodiscard]] size_t paged_attention_batched_required_scratch_bytes(
+    uint32_t B,
+    uint32_t n_head_q,
+    uint32_t head_dim,
+    uint32_t max_n_kv_hint,
+    uint32_t num_splits_override = 0) noexcept;
+
+[[nodiscard]] core::Status launch_paged_attention_batched(
+    const runtime::HipStream& stream,
+    const PagedAttentionBatchedParams& params);
+
+// ---------------------------------------------------------------------------
 // k_kv_compact_tail — Single-Launch DFS Side-Branch KV Compaction (ADR-0006)
 //
 // Given base_slot and strictly ascending accepted_slots[0..accepted_count-1],
@@ -121,5 +169,22 @@ struct KvCompactTailBatchedParams {
 [[nodiscard]] core::Status launch_kv_compact_tail_batched(
     const runtime::HipStream& stream,
     const KvCompactTailBatchedParams& params);
+
+// Mid-block Copy-on-Write partial physical KV block copy (copies tokens [0..valid_tokens) from src_block to dst_block).
+struct KvCopyBlockPartialParams {
+    void*    k_pool       = nullptr;
+    void*    v_pool       = nullptr;
+    uint32_t src_block    = 0;
+    uint32_t dst_block    = 0;
+    uint32_t valid_tokens = 0; // 1..kKvBlockSize
+    uint32_t n_head_kv    = 0;
+    uint32_t head_dim     = 0;
+    KvDtype  k_dtype      = KvDtype::F16;
+    KvDtype  v_dtype      = KvDtype::F16;
+};
+
+[[nodiscard]] core::Status launch_kv_copy_block_partial(
+    const runtime::HipStream& stream,
+    const KvCopyBlockPartialParams& params);
 
 } // namespace valinor::engine::kernels

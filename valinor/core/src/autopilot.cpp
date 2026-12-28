@@ -111,7 +111,7 @@ double estimate_kv_per_rank_mib(
     }
     if (model.architecture == "muse-glimmer") {
         const double head_div = (model.head_count_kv >= static_cast<uint32_t>(world_size)) ? tp_div : 1.0;
-        return (1480.0 / head_div) * ctx_scale * ratio + (48.0 / head_div);
+        return (1480.0 / head_div) * ctx_scale * ratio + (48.0 / head_div) * par;
     }
     if (model.architecture == "nemotron_h_moe") {
         const double head_div = (model.head_count_kv >= static_cast<uint32_t>(world_size)) ? tp_div : 1.0;
@@ -1199,7 +1199,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     }
 
     // 7. Parallel slots & context / KV dtype sizing.
-    plan.parallel_slots = ov.parallel_slots.value_or(1);
+    plan.parallel_slots = std::clamp<int32_t>(ov.parallel_slots.value_or(1), 1, 32);
     plan.src_parallel   = ov.parallel_slots.has_value() ? ov.src_parallel : SettingSource::Autopilot;
 
     // Determine default KV dtype & context length.
@@ -1727,7 +1727,9 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     int32_t auto_draft_n = 0;
     if (plan.draft_kind == DraftKind::DFlash2) {
         if (model.architecture == "muse-glimmer") {
-            auto_draft_n = (plan.parallel_slots == 1) ? 15 : 7;
+            // WP 1B.3 ServerScheduler dynamically adapts active draft_n_max by live active slots
+            // (full 15 when S==1, scaling down to 0 when S>=2 batched decode takes over).
+            auto_draft_n = 15;
         } else if (model.architecture == "qwen4exp" && model.expert_count >= 512) {
             auto_draft_n = 6;
         } else {

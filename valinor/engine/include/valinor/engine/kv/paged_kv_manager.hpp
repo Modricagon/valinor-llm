@@ -52,15 +52,23 @@ struct PagedKvConfig {
     [[nodiscard]] uint64_t total_host_mapped_pool_bytes(uint64_t align = runtime::kDefaultVramAlignment) const noexcept;
 };
 
+struct BlockCopyOp {
+    int32_t  src_block    = -1;
+    int32_t  dst_block    = -1;
+    uint32_t valid_tokens = 0; // Tokens [0..valid_tokens) to preserve in dst_block
+    bool     is_swa       = false;
+};
+
 struct SlotAllocationResult {
-    uint32_t             start_pos                  = 0;
-    uint32_t             new_len                    = 0;
-    std::vector<int32_t> write_slots;
-    std::vector<int32_t> full_block_table;
-    std::vector<int32_t> swa_block_table;
-    uint32_t             newly_allocated_full_blocks = 0;
-    uint32_t             newly_allocated_swa_blocks  = 0;
-    uint32_t             swa_recycled_count          = 0;
+    uint32_t                 start_pos                  = 0;
+    uint32_t                 new_len                    = 0;
+    std::vector<int32_t>     write_slots;
+    std::vector<int32_t>     full_block_table;
+    std::vector<int32_t>     swa_block_table;
+    std::vector<BlockCopyOp> cow_copies;
+    uint32_t                 newly_allocated_full_blocks = 0;
+    uint32_t                 newly_allocated_swa_blocks  = 0;
+    uint32_t                 swa_recycled_count          = 0;
 };
 
 // Serializable block-table snapshot hook (ready for M1B --cache-ram / --cache-disk).
@@ -132,8 +140,15 @@ public:
         uint32_t seq_id,
         uint32_t n_tokens);
 
+    // Fork an existing sequence into a new seq_id sharing all physical blocks via refcounting (CoW on write).
+    [[nodiscard]] core::Status fork_seq(uint32_t src_seq_id, uint32_t dst_seq_id);
+
     [[nodiscard]] core::Status truncate_seq(uint32_t seq_id, uint32_t new_len);
     [[nodiscard]] core::Status free_seq(uint32_t seq_id);
+
+    // Free blocks plus unreferenced cached blocks that can be evicted cleanly without OOM.
+    [[nodiscard]] uint32_t reclaimable_full_blocks() const noexcept;
+    [[nodiscard]] uint32_t reclaimable_swa_blocks() const noexcept;
 
     // Clear all sequences and cached marks, returning every physical block to free lists.
     void reset_all() noexcept;
@@ -214,7 +229,8 @@ public:
         const PagedKvConfig& config,
         uint32_t max_full_blocks_per_seq,
         uint32_t max_write_slots,
-        runtime::VramArena& arena);
+        runtime::VramArena& arena,
+        uint32_t max_parallel_slots = 1u);
 
     // Async H2D update of static device block tables & write slots (HotLoopGuard-safe!).
     [[nodiscard]] core::Status upload_step_tables_async(
@@ -223,24 +239,37 @@ public:
         std::span<const int32_t> swa_bt,
         std::span<const int32_t> write_slots);
 
+    // Async H2D update of packed multi-slot block tables for batched decode (HotLoopGuard-safe!).
+    [[nodiscard]] core::Status upload_batch_tables_async(
+        const runtime::HipStream& stream,
+        std::span<const int32_t> packed_full_bt,
+        std::span<const int32_t> packed_swa_bt);
+
     [[nodiscard]] const KvLayerPoolPtrs& layer(uint32_t layer_idx) const { return layers_.at(layer_idx); }
     [[nodiscard]] uint32_t               num_layers() const noexcept { return static_cast<uint32_t>(layers_.size()); }
     [[nodiscard]] int32_t*               full_block_table_dev() const noexcept { return full_bt_dev_; }
     [[nodiscard]] int32_t*               swa_block_table_dev() const noexcept { return swa_bt_dev_; }
+    [[nodiscard]] int32_t*               batch_full_block_tables_dev() const noexcept { return batch_full_bt_dev_; }
+    [[nodiscard]] int32_t*               batch_swa_block_tables_dev() const noexcept { return batch_swa_bt_dev_; }
     [[nodiscard]] int32_t*               write_slots_dev() const noexcept { return write_slots_dev_; }
     [[nodiscard]] uint32_t               max_full_blocks_per_seq() const noexcept { return max_full_blocks_per_seq_; }
     [[nodiscard]] uint32_t               swa_ring_blocks() const noexcept { return swa_ring_blocks_; }
     [[nodiscard]] uint32_t               max_write_slots() const noexcept { return max_write_slots_; }
+    [[nodiscard]] uint32_t               max_parallel_slots() const noexcept { return max_parallel_slots_; }
 
 private:
     std::vector<KvLayerPoolPtrs> layers_;
     int32_t*                     full_bt_dev_             = nullptr;
     int32_t*                     swa_bt_dev_              = nullptr;
+    int32_t*                     batch_full_bt_dev_       = nullptr;
+    int32_t*                     batch_swa_bt_dev_        = nullptr;
     int32_t*                     write_slots_dev_         = nullptr;
     runtime::HipPinnedBuffer     staging_pinned_;
+    runtime::HipPinnedBuffer     batch_staging_pinned_;
     uint32_t                     max_full_blocks_per_seq_ = 0;
     uint32_t                     swa_ring_blocks_         = 0;
     uint32_t                     max_write_slots_         = 0;
+    uint32_t                     max_parallel_slots_      = 1;
 };
 
 } // namespace valinor::engine::kv

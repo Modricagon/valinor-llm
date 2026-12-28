@@ -88,6 +88,20 @@ struct AttentionForwardInputs {
     bench::RooflineProfiler*   profiler        = nullptr;
 };
 
+struct AttentionBatchedForwardInputs {
+    const void*                     x_norm_f16          = nullptr; // [B, H] FP16
+    float*                          out_partial_f32     = nullptr; // [B, H] FP32
+    void*                           k_pool_dev          = nullptr;
+    void*                           v_pool_dev          = nullptr;
+    const runtime::BatchStepParams* batch_params_dev    = nullptr;
+    uint32_t                        B                   = 0;       // 1..32
+    uint32_t                        max_n_kv_hint       = 0;       // Fixed hint for static HIP Graph split-KV
+    uint32_t                        split_k_override    = 0;
+    uint32_t                        fa2_splits_override = 0;
+    ILoRAHook*                      lora_hook           = nullptr;
+    bench::RooflineProfiler*        profiler            = nullptr;
+};
+
 class AttentionBlock {
 public:
     AttentionBlock() noexcept = default;
@@ -99,11 +113,18 @@ public:
     // Pure-C++ Zone 1 scratch size helpers.
     [[nodiscard]] size_t required_gemm_scratch_bytes(uint32_t T, uint32_t split_k_override = 0) const noexcept;
     [[nodiscard]] size_t required_fa2_scratch_bytes(uint32_t T, uint32_t max_n_kv) const noexcept;
+    [[nodiscard]] size_t required_fa2_batched_scratch_bytes(uint32_t B, uint32_t max_n_kv) const noexcept;
 
     // Executes local per-rank attention (QKVG -> qkv_prep -> PagedFA2 -> W_o -> optional LoRA).
     [[nodiscard]] core::Status forward_local(
         const runtime::HipStream& stream,
         const AttentionForwardInputs& in,
+        const AttentionScratchBuffers& scratch) const;
+
+    // Executes local per-rank batched multi-slot decode attention (B = 1..32) in 1 forward pass.
+    [[nodiscard]] core::Status forward_local_batched(
+        const runtime::HipStream& stream,
+        const AttentionBatchedForwardInputs& in,
         const AttentionScratchBuffers& scratch) const;
 
     // Deterministic TP AllReduce across ranks for row-parallel W_o output partials.

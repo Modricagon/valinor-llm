@@ -770,3 +770,164 @@ TEST_CASE("WP 1B.2 DENSE_HOST_STREAM (host_embed + overflow_ffn_layers): Bit-Exa
         CHECK(runner_1slot.telemetry().hot_loop_violations == 0u);
     }
 }
+
+TEST_CASE("WP1B.3 Multi-Slot Batched Decode (B=4, B=8): Exact Greedy Parity vs S=1 on 1x & --tp-same-gpu 2, HIP Graph vs --no-graphs, HotLoopGuard=0 & prefill_slice") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = e2e_temp_dir() / "toy_muse_batch_decode.gguf";
+
+    ToyMuseConfig mcfg{};
+    mcfg.swa_window = 32u;
+    REQUIRE(write_toy_muse_gguf(gguf_path, mcfg).ok());
+
+    // Build 8 heterogeneous prompts (some sharing a 20-token prefix, others distinct lengths across SWA & Full boundaries!)
+    std::vector<std::vector<int32_t>> prompts(8u);
+    std::vector<int32_t> shared_pfx(20u);
+    for (size_t i = 0; i < shared_pfx.size(); ++i) {
+        shared_pfx[i] = static_cast<int32_t>((i * 13u + 5u) % 450u);
+    }
+    for (size_t s = 0u; s < 8u; ++s) {
+        if (s < 4u) {
+            prompts[s] = shared_pfx;
+            for (size_t k = 0u; k < (s + 1u) * 3u; ++k) {
+                prompts[s].push_back(static_cast<int32_t>((s * 41u + k * 23u + 11u) % 450u));
+            }
+        } else {
+            const size_t len = 10u + (s - 4u) * 15u; // 10, 25, 40, 55 (exceeds swa_window=32!)
+            prompts[s].resize(len);
+            for (size_t k = 0u; k < len; ++k) {
+                prompts[s][k] = static_cast<int32_t>((s * 53u + k * 29u + 13u) % 450u);
+            }
+        }
+    }
+
+    constexpr uint32_t kGenSteps = 12u;
+
+    // 1. Solo S=1 ground-truth reference tokens for all 8 prompts
+    std::vector<std::vector<int32_t>> s1_ref(8u);
+    {
+        auto solo = make_muse_glimmer_runner();
+        EngineLoadConfig lcfg{};
+        lcfg.model_path          = gguf_path;
+        lcfg.world               = WorldConfig::single_gpu(dev, arch);
+        lcfg.max_ctx             = 512u;
+        lcfg.max_parallel_slots  = 1u;
+        lcfg.enable_graphs       = true;
+        lcfg.capture_full_logits = true;
+        REQUIRE(solo->load(lcfg).ok());
+
+        for (size_t s = 0u; s < 8u; ++s) {
+            solo->clear_kv();
+            auto res = run_greedy_on_runner(*solo, 0u, prompts[s], kGenSteps, false);
+            REQUIRE(res.tokens.size() == kGenSteps);
+            s1_ref[s] = std::move(res.tokens);
+        }
+    }
+
+    // Helper: run batched decode across B prompts and verify EXACT greedy token parity vs s1_ref!
+    auto run_batched_parity = [&](uint32_t n_ranks, uint32_t B, bool enable_graphs, bool use_prefill_slice) {
+        CAPTURE(n_ranks);
+        CAPTURE(B);
+        CAPTURE(enable_graphs);
+        CAPTURE(use_prefill_slice);
+
+        auto runner = make_muse_glimmer_runner();
+        EngineLoadConfig lcfg{};
+        lcfg.model_path = gguf_path;
+        const std::array<double, 2> w2 = {0.5, 0.5};
+        lcfg.world = (n_ranks == 1u)
+                         ? WorldConfig::single_gpu(dev, arch)
+                         : WorldConfig::same_gpu_virtual_world(dev, n_ranks, arch, w2);
+        lcfg.max_ctx            = 1024u;
+        lcfg.max_parallel_slots = 8u;
+        lcfg.enable_graphs      = enable_graphs;
+        REQUIRE(runner->load(lcfg).ok());
+
+        SamplingConfig greedy{};
+        greedy.temperature = 0.0f;
+
+        std::vector<std::vector<int32_t>> got(B);
+        std::vector<int32_t> cur_tok(B, 0);
+
+        // Prefill all B sequences into concurrent slots 0..B-1 (exercising shared prefix & prefill_slice!)
+        for (uint32_t b = 0u; b < B; ++b) {
+            if (use_prefill_slice && prompts[b].size() > 8u) {
+                const auto& p = prompts[b];
+                uint32_t off = 0u;
+                while (off < p.size()) {
+                    PrefillSliceRequest sr{};
+                    sr.seq_id             = b;
+                    sr.full_prompt_tokens = p;
+                    sr.cursor             = off;
+                    sr.max_slice_tokens   = 8u;
+                    sr.sampling           = greedy;
+                    sr.use_prefix_cache   = false;
+                    auto sout = runner->prefill_slice(sr);
+                    REQUIRE_MESSAGE(sout.ok(), sout.status().to_string());
+                    off = sout.value().new_cursor;
+                    if (sout.value().completed) {
+                        cur_tok[b] = sout.value().next_token;
+                        got[b].push_back(cur_tok[b]);
+                        break;
+                    }
+                }
+            } else {
+                ForwardRequest pre{};
+                pre.seq_id           = b;
+                pre.tokens           = prompts[b];
+                pre.sampling         = greedy;
+                pre.use_prefix_cache = (b < 4u); // Exercise RadixPrefixTree sharing across slots 0..3!
+                auto pout = runner->prefill(pre);
+                REQUIRE_MESSAGE(pout.ok(), pout.status().to_string());
+                cur_tok[b] = pout.value().next_token;
+                got[b].push_back(cur_tok[b]);
+            }
+        }
+
+        // Batched decode loop with HotLoopGuard armed (ZERO mid-loop hipMalloc/hipFree!)
+        HotLoopGuard::reset_violation_count();
+        for (uint32_t step = 1u; step < kGenSteps; ++step) {
+            std::vector<BatchDecodeItem> items;
+            items.reserve(B);
+            for (uint32_t b = 0u; b < B; ++b) {
+                BatchDecodeItem item{};
+                item.seq_id   = b;
+                item.token_id = cur_tok[b];
+                item.sampling = greedy;
+                items.push_back(item);
+            }
+            BatchDecodeRequest breq{items};
+            auto bout = runner->decode_batch(breq);
+            REQUIRE_MESSAGE(bout.ok(), bout.status().to_string());
+            REQUIRE(bout.value().next_tokens.size() == B);
+            for (uint32_t b = 0u; b < B; ++b) {
+                cur_tok[b] = bout.value().next_tokens[b];
+                got[b].push_back(cur_tok[b]);
+            }
+        }
+
+        const auto tel = runner->telemetry();
+        CHECK(tel.hot_loop_violations == 0u);
+        CHECK(tel.batched_decode_steps_total == kGenSteps - 1u);
+        if (enable_graphs && n_ranks == 1u) {
+            CHECK(tel.graph_captures >= 1u);
+            CHECK(tel.graph_hits >= kGenSteps - 2u);
+        }
+
+        for (uint32_t b = 0u; b < B; ++b) {
+            CHECK_MESSAGE(got[b] == s1_ref[b], "Greedy batch parity mismatch for slot " << b);
+            runner->free_seq(b);
+        }
+    };
+
+    // 1x GPU: B=4 (graphs ON & OFF + prefill_slice), B=8 (graphs ON & OFF)
+    run_batched_parity(/*n_ranks=*/1u, /*B=*/4u, /*enable_graphs=*/true,  /*use_prefill_slice=*/true);
+    run_batched_parity(/*n_ranks=*/1u, /*B=*/4u, /*enable_graphs=*/false, /*use_prefill_slice=*/false);
+    run_batched_parity(/*n_ranks=*/1u, /*B=*/8u, /*enable_graphs=*/true,  /*use_prefill_slice=*/false);
+    run_batched_parity(/*n_ranks=*/1u, /*B=*/8u, /*enable_graphs=*/false, /*use_prefill_slice=*/false);
+
+    // --tp-same-gpu N=2: B=4 & B=8 (graphs ON & OFF)
+    run_batched_parity(/*n_ranks=*/2u, /*B=*/4u, /*enable_graphs=*/true,  /*use_prefill_slice=*/false);
+    run_batched_parity(/*n_ranks=*/2u, /*B=*/8u, /*enable_graphs=*/true,  /*use_prefill_slice=*/false);
+    run_batched_parity(/*n_ranks=*/2u, /*B=*/4u, /*enable_graphs=*/false, /*use_prefill_slice=*/false);
+}

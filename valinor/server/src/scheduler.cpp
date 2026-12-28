@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <utility>
 
 namespace valinor::server {
@@ -37,6 +38,55 @@ int64_t now_epoch_sec(const core::IClock* clk) {
 }
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// Pure Zone 1 Scheduling Policies
+// ---------------------------------------------------------------------------
+uint32_t compute_adaptive_draft_n_max(
+    uint32_t base_n_max,
+    uint32_t active_decode_slots,
+    uint32_t pressure_cap,
+    const AdaptiveDraftCurve& curve) noexcept {
+    if (base_n_max == 0u || pressure_cap == 0u || active_decode_slots == 0u) {
+        return 0u;
+    }
+    uint32_t slot_cap = 0u;
+    if (active_decode_slots == 1u) {
+        slot_cap = std::min<uint32_t>(base_n_max, curve.single_slot_max);
+    } else if (active_decode_slots == 2u) {
+        slot_cap = std::min<uint32_t>(base_n_max, curve.two_slot_max);
+    } else {
+        slot_cap = std::min<uint32_t>(base_n_max, curve.high_concurrency_max);
+    }
+    return std::min<uint32_t>(slot_cap, pressure_cap);
+}
+
+size_t select_next_queued_job_index(
+    std::span<const QueueCandidateInfo> candidates,
+    int64_t now_ns,
+    int64_t aging_step_ns) noexcept {
+    if (candidates.empty()) {
+        return 0u;
+    }
+    size_t  best_idx   = 0u;
+    int64_t best_score = std::numeric_limits<int64_t>::min();
+    int64_t best_enq   = std::numeric_limits<int64_t>::max();
+
+    for (size_t i = 0u; i < candidates.size(); ++i) {
+        const auto&   c       = candidates[i];
+        const int64_t wait_ns = (now_ns > c.enqueue_ns) ? (now_ns - c.enqueue_ns) : 0LL;
+        const int64_t boost   = (aging_step_ns > 0LL)
+                                    ? std::min<int64_t>(4LL, wait_ns / aging_step_ns)
+                                    : 0LL;
+        const int64_t score   = static_cast<int64_t>(c.priority) + boost;
+        if (score > best_score || (score == best_score && c.enqueue_ns < best_enq)) {
+            best_score = score;
+            best_enq   = c.enqueue_ns;
+            best_idx   = i;
+        }
+    }
+    return best_idx;
+}
 
 // ---------------------------------------------------------------------------
 // JobHandle
@@ -87,25 +137,33 @@ ServerScheduler::ServerScheduler(
     engine::vocab::Tokenizer tokenizer,
     ChatTemplateEngine chat_template,
     RuntimeConfigStore* runtime_config,
-    const core::IClock* clock)
+    const core::IClock* clock,
+    std::shared_ptr<core::SystemHealthGuard> health_guard,
+    const ApiKeyStore* api_keys)
     : cfg_(std::move(cfg)),
       runner_(std::move(runner)),
       drafter_(std::move(drafter)),
       tokenizer_(std::move(tokenizer)),
       chat_template_(std::move(chat_template)),
       runtime_config_(runtime_config),
-      clock_(clock) {
+      clock_(clock),
+      health_guard_(std::move(health_guard)),
+      api_keys_(api_keys) {
     if (cfg_.model_id.empty() && runner_) {
         cfg_.model_id = runner_->spec().model_name;
     }
     if (cfg_.model_id.empty()) {
         cfg_.model_id = "valinor-model";
     }
+    cfg_.num_slots = std::clamp<uint32_t>(cfg_.num_slots, 1u, engine::runtime::kMaxParallelSlots);
+    if (cfg_.interleave_prefill_chunk == 0u) {
+        cfg_.interleave_prefill_chunk = 256u;
+    }
     parser_format_ = cfg_.auto_detect_parser
                          ? chat_template_.recommended_parser_format()
                          : cfg_.forced_parser_format;
 
-    const uint32_t n_slots = std::max<uint32_t>(1u, cfg_.num_slots);
+    const uint32_t n_slots = cfg_.num_slots;
     slots_.resize(n_slots);
     slot_snapshots_.resize(n_slots);
     for (uint32_t i = 0u; i < n_slots; ++i) {
@@ -130,6 +188,7 @@ ServerScheduler::ServerScheduler(
             tcfg.max_nodes = std::clamp<uint32_t>(rc.draft_n_max, 1u, engine::DraftTree::kMaxNodes);
             tcfg.pad_to    = engine::DraftTree::kMaxNodes;
             runner_->set_tree_config(tcfg);
+            last_applied_tree_n_ = tcfg.max_nodes;
             runner_->set_profile_roofline(rc.profile_roofline);
         }
     }
@@ -168,7 +227,6 @@ void ServerScheduler::stop() {
             return;
         }
         stop_requested_ = true;
-        // Cancel any queued jobs cleanly
         for (auto& j : job_queue_) {
             j.ch->cancelled.store(true, std::memory_order_release);
             push_event(
@@ -196,6 +254,7 @@ JobHandle ServerScheduler::submit(InferenceRequest req) {
     }
     auto ch = std::make_shared<JobHandle::Channel>();
     ch->request_id = req.request_id;
+    const int64_t enq_ns = now_steady_ns(clock_);
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
         if (!running_ || stop_requested_) {
@@ -206,7 +265,7 @@ JobHandle ServerScheduler::submit(InferenceRequest req) {
                 true);
             return JobHandle(std::move(ch));
         }
-        job_queue_.push_back(QueuedJob{std::move(req), ch});
+        job_queue_.push_back(QueuedJob{std::move(req), ch, enq_ns});
     }
     queue_cv_.notify_one();
     return JobHandle(std::move(ch));
@@ -237,7 +296,7 @@ core::Status ServerScheduler::apply_reconfigure(const ReconfigureActions& action
 }
 
 bool ServerScheduler::is_busy() const noexcept {
-    if (active_job_.load(std::memory_order_acquire)) {
+    if (active_slot_count_.load(std::memory_order_acquire) > 0u) {
         return true;
     }
     std::lock_guard<std::mutex> lk(queue_mu_);
@@ -283,115 +342,271 @@ void ServerScheduler::refresh_cached_telemetry() {
     cached_tel_ = tel;
 }
 
-void ServerScheduler::execute_control(ControlOp& op) {
-    core::Status st = core::Status::Ok();
-    const auto rc = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
-
-    if (runner_) {
-        if (op.actions.graphs_toggled) {
-            runner_->set_graphs_enabled(!rc.no_graphs);
-            if (drafter_) {
-                drafter_->set_graphs_enabled(!rc.no_graphs);
-            }
-        }
-        if (op.actions.reset_graphs) {
-            runner_->reset_graphs();
-            if (drafter_) {
-                drafter_->reset_graphs();
-            }
-        }
-        if (op.actions.clear_kv) {
-            runner_->clear_kv();
-            if (drafter_) {
-                drafter_->reset_state();
-            }
-        } else if (op.actions.clear_prompt_cache) {
-            runner_->clear_prefix_cache();
-        }
-        if (op.actions.tree_config_changed) {
-            engine::TreeConfig tcfg{};
-            tcfg.alpha     = rc.tree_alpha;
-            tcfg.min_p     = rc.tree_min_p;
-            tcfg.max_nodes = std::clamp<uint32_t>(rc.draft_n_max, 1u, engine::DraftTree::kMaxNodes);
-            tcfg.pad_to    = engine::DraftTree::kMaxNodes;
-            runner_->set_tree_config(tcfg);
-        }
-        if (op.actions.loop_count_changed) {
-            st = runner_->set_loop_count(rc.loop_count);
-        }
-        if (op.actions.profile_roofline_changed) {
-            runner_->set_profile_roofline(rc.profile_roofline);
+uint32_t ServerScheduler::count_active_slots() const noexcept {
+    uint32_t n = 0u;
+    for (const auto& s : slots_) {
+        if (s.phase != SlotPhase::Idle) {
+            ++n;
         }
     }
-
-    if (op.actions.reset_metrics) {
-        if (runner_) {
-            runner_->reset_roofline_profile();
-        }
-        const auto tel = runner_ ? runner_->telemetry() : engine::RunnerTelemetry{};
-        std::lock_guard<std::mutex> lk(state_mu_);
-        cached_tel_             = tel;
-        requests_total_         = 0u;
-        prompt_tokens_total_    = 0u;
-        generated_tokens_total_ = 0u;
-        ephemeral_cache_hints_  = 0u;
-        spec_steps_offset_      = tel.spec_steps;
-        spec_accepted_offset_   = tel.spec_accepted_tokens;
-    } else {
-        refresh_cached_telemetry();
-    }
-
-    {
-        std::lock_guard<std::mutex> dlk(op.done_mu);
-        op.status = std::move(st);
-        op.done   = true;
-    }
-    op.done_cv.notify_all();
+    return n;
 }
 
-void ServerScheduler::worker_loop() {
-    while (true) {
-        std::shared_ptr<ControlOp> ctrl;
-        QueuedJob                  job;
-        bool                       has_job = false;
+void ServerScheduler::reset_slot_idle(SlotContext& slot) {
+    if (slot.restored_loop && runner_) {
+        (void)runner_->set_loop_count(slot.restored_loop_base);
+    }
+    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
+        if (slot.matcher && muse->grammar_matcher() == slot.matcher.get()) {
+            muse->set_grammar_matcher(nullptr);
+        }
+    }
+    if (runner_) {
+        runner_->free_seq(slot.seq_id);
+    }
+    if (drafter_owner_seq_id_ == slot.seq_id) {
+        drafter_owner_seq_id_ = 0u;
+    }
+    slot.phase                = SlotPhase::Idle;
+    slot.request_id.clear();
+    slot.api_key_name.clear();
+    slot.prompt_tokens        = 0u;
+    slot.prompt_processed     = 0u;
+    slot.generated_tokens     = 0u;
+    slot.prompt_tok_per_s     = 0.0;
+    slot.decode_tok_per_s     = 0.0;
+    slot.spec_tok_per_upd     = 0.0;
+    slot.has_vision           = false;
+    slot.req                  = InferenceRequest{};
+    slot.ch.reset();
+    slot.prompt_tokens_vec.clear();
+    slot.prompt_cursor        = 0u;
+    slot.effective_max_tokens = 0u;
+    slot.seq_len_current      = 0u;
+    slot.full_history.clear();
+    slot.cur_tok              = -1;
+    slot.decode_step_counter  = 0u;
+    slot.use_cpu_fallback     = false;
+    slot.has_non_empty_stop   = false;
+    slot.hit_stop_seq         = false;
+    slot.hit_eog              = false;
+    slot.stopped_on_grammar   = false;
+    slot.restored_loop        = false;
+    slot.stop_pending.clear();
+    slot.parser.reset();
+    slot.detok.reset();
+    slot.matcher.reset();
+    slot.mask_buf.clear();
+    slot.final_res            = InferenceResult{};
+    slot.t_start_ns           = 0;
+    slot.t_first_ns           = 0;
+    update_slot_snapshot(slot);
+    active_slot_count_.store(count_active_slots(), std::memory_order_release);
+}
 
-        {
-            std::unique_lock<std::mutex> lk(queue_mu_);
-            queue_cv_.wait(lk, [&]() {
-                return stop_requested_ || !control_queue_.empty() || !job_queue_.empty();
-            });
-            if (!control_queue_.empty()) {
-                ctrl = std::move(control_queue_.front());
-                control_queue_.pop_front();
-            } else if (!job_queue_.empty()) {
-                job = std::move(job_queue_.front());
-                job_queue_.pop_front();
-                has_job = true;
-            } else if (stop_requested_) {
+void ServerScheduler::fail_slot(SlotContext& slot, core::Status err) {
+    auto ch = slot.ch;
+    reset_slot_idle(slot);
+    if (ch) {
+        push_event(ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, std::move(err)}, true);
+    }
+}
+
+void ServerScheduler::dispatch_slot_deltas(SlotContext& slot, std::vector<OutputDelta>&& deltas) {
+    for (auto& d : deltas) {
+        if (d.kind == DeltaKind::Content) {
+            slot.final_res.content.append(d.text);
+        } else if (d.kind == DeltaKind::Reasoning) {
+            slot.final_res.reasoning_content.append(d.text);
+        } else if (d.kind == DeltaKind::ToolCall) {
+            slot.final_res.tool_calls.push_back(d.tool_call);
+        }
+        if (slot.req.stream && slot.ch && !slot.ch->cancelled.load(std::memory_order_acquire)) {
+            push_event(slot.ch, StreamEvent{StreamEvent::Kind::Delta, std::move(d), {}, core::Status::Ok()}, false);
+        }
+    }
+}
+
+void ServerScheduler::feed_slot_stop_holdback(SlotContext& slot, std::string_view piece, bool is_final_flush) {
+    if (!slot.has_non_empty_stop) {
+        if (!piece.empty()) {
+            dispatch_slot_deltas(slot, slot.parser->feed(piece));
+        }
+        return;
+    }
+    if (!piece.empty()) {
+        slot.stop_pending.append(piece.data(), piece.size());
+    }
+    if (slot.stop_pending.empty()) {
+        return;
+    }
+
+    size_t earliest_match = std::string::npos;
+    for (const auto& stop : slot.req.stop_sequences) {
+        if (stop.empty()) {
+            continue;
+        }
+        const size_t pos = slot.stop_pending.find(stop);
+        if (pos != std::string::npos && (earliest_match == std::string::npos || pos < earliest_match)) {
+            earliest_match = pos;
+        }
+    }
+    if (earliest_match != std::string::npos) {
+        slot.hit_stop_seq = true;
+        if (earliest_match > 0u) {
+            dispatch_slot_deltas(slot, slot.parser->feed(std::string_view(slot.stop_pending.data(), earliest_match)));
+        }
+        slot.stop_pending.clear();
+        return;
+    }
+
+    if (is_final_flush) {
+        dispatch_slot_deltas(slot, slot.parser->feed(slot.stop_pending));
+        slot.stop_pending.clear();
+        return;
+    }
+
+    size_t holdback = 0u;
+    for (const auto& stop : slot.req.stop_sequences) {
+        if (stop.size() <= 1u) {
+            continue;
+        }
+        const size_t max_k = std::min(slot.stop_pending.size(), stop.size() - 1u);
+        for (size_t k = max_k; k > holdback; --k) {
+            if (slot.stop_pending.compare(slot.stop_pending.size() - k, k, stop, 0u, k) == 0) {
+                holdback = k;
                 break;
             }
         }
-
-        if (ctrl) {
-            execute_control(*ctrl);
-            continue;
-        }
-        if (has_job) {
-            active_job_.store(true, std::memory_order_release);
-            execute_job(slots_[0], job);
-            active_job_.store(false, std::memory_order_release);
-        }
+    }
+    const size_t safe_len = slot.stop_pending.size() - holdback;
+    if (safe_len > 0u) {
+        dispatch_slot_deltas(slot, slot.parser->feed(std::string_view(slot.stop_pending.data(), safe_len)));
+        slot.stop_pending.erase(0u, safe_len);
     }
 }
 
-void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
+bool ServerScheduler::handle_slot_token(
+    SlotContext& slot,
+    int32_t tok_id,
+    const engine::spec::CpuSampleResult* cpu_detail) {
+    if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const int64_t now_ns = now_steady_ns(clock_);
+    if (slot.t_first_ns == 0) {
+        slot.t_first_ns          = now_ns;
+        slot.phase               = SlotPhase::Decode;
+        slot.prompt_processed    = slot.prompt_tokens;
+        slot.final_res.prompt_ms = static_cast<double>(slot.t_first_ns - slot.t_start_ns) / 1e6;
+        if (slot.final_res.prompt_ms > 0.0) {
+            slot.prompt_tok_per_s = static_cast<double>(slot.prompt_tokens) * 1000.0 / slot.final_res.prompt_ms;
+        }
+    }
+
+    if (tokenizer_.is_eog(tok_id, false)) {
+        slot.hit_eog = true;
+        return false;
+    }
+
+    ++slot.final_res.completion_tokens;
+    slot.generated_tokens = slot.final_res.completion_tokens;
+
+    if (cpu_detail != nullptr) {
+        TokenLogprobEntry lpe{};
+        lpe.token    = tokenizer_.decode_token_bytes(tok_id, false);
+        lpe.token_id = tok_id;
+        lpe.logprob  = cpu_detail->chosen_logprob;
+        for (const auto& alt : cpu_detail->top_logprobs) {
+            lpe.top_alternatives.emplace_back(tokenizer_.decode_token_bytes(alt.token_id, false), alt.logprob);
+        }
+        slot.final_res.logprobs.push_back(std::move(lpe));
+    }
+
+    const bool skip_special = (slot.effective_parser_fmt == ParserFormat::Plain);
+    std::string piece       = slot.detok->push_token(tok_id, skip_special);
+    (void)slot.parser->note_token_generated();
+
+    if (!piece.empty()) {
+        feed_slot_stop_holdback(slot, piece, false);
+    }
+
+    const double dec_ms = static_cast<double>(now_ns - slot.t_first_ns) / 1e6;
+    if (dec_ms > 0.0 && slot.final_res.completion_tokens > 0u) {
+        slot.decode_tok_per_s = static_cast<double>(slot.final_res.completion_tokens) * 1000.0 / dec_ms;
+    }
+    if ((slot.final_res.completion_tokens & 3u) == 1u) {
+        update_slot_snapshot(slot);
+    }
+
+    return !slot.hit_stop_seq && (slot.final_res.completion_tokens < slot.effective_max_tokens);
+}
+
+void ServerScheduler::finish_slot_ok(SlotContext& slot) {
+    if (slot.ch && !slot.ch->cancelled.load(std::memory_order_acquire)) {
+        const std::string tail = slot.detok ? slot.detok->flush() : std::string{};
+        if (!slot.hit_stop_seq) {
+            feed_slot_stop_holdback(slot, tail, true);
+        }
+        if (slot.parser) {
+            dispatch_slot_deltas(slot, slot.parser->finish());
+        }
+    }
+
+    const int64_t t_end_ns = now_steady_ns(clock_);
+    if (slot.t_first_ns == 0) {
+        slot.final_res.prompt_ms    = static_cast<double>(t_end_ns - slot.t_start_ns) / 1e6;
+        slot.final_res.predicted_ms = 0.0;
+    } else {
+        slot.final_res.predicted_ms = static_cast<double>(t_end_ns - slot.t_first_ns) / 1e6;
+    }
+
+    if (!slot.final_res.tool_calls.empty()) {
+        slot.final_res.finish_reason = "tool_calls";
+    } else if (slot.hit_eog || slot.stopped_on_grammar || slot.hit_stop_seq) {
+        slot.final_res.finish_reason = "stop";
+    } else if (slot.final_res.completion_tokens >= slot.effective_max_tokens && slot.effective_max_tokens > 0u) {
+        slot.final_res.finish_reason = "length";
+    } else {
+        slot.final_res.finish_reason = "stop";
+    }
+
+    const uint32_t prompt_toks = slot.final_res.prompt_tokens;
+    const uint32_t gen_toks    = slot.final_res.completion_tokens;
+    const bool     ephem_hint  = slot.req.has_ephemeral_cache_hint;
+    const uint32_t sid         = slot.slot_id;
+    auto           ch          = slot.ch;
+    InferenceResult result     = std::move(slot.final_res);
+
+    {
+        const auto tel = runner_ ? runner_->telemetry() : engine::RunnerTelemetry{};
+        std::lock_guard<std::mutex> lk(state_mu_);
+        cached_tel_ = tel;
+        ++requests_total_;
+        prompt_tokens_total_    += prompt_toks;
+        generated_tokens_total_ += gen_toks;
+        if (ephem_hint) {
+            ++ephemeral_cache_hints_;
+        }
+        if (sid < slot_snapshots_.size()) {
+            slot_snapshots_[sid].spec_tok_per_upd = tel.spec_tok_per_update();
+        }
+    }
+
+    reset_slot_idle(slot);
+    if (ch) {
+        push_event(ch, StreamEvent{StreamEvent::Kind::Completed, {}, std::move(result), core::Status::Ok()}, true);
+    }
+}
+
+bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const RuntimeConfigSnapshot& rc) {
     if (job.ch->cancelled.load(std::memory_order_acquire)) {
         push_event(
             job.ch,
             StreamEvent{StreamEvent::Kind::Error, {}, {},
                         core::Status::Error(core::ErrorCode::InternalError, "request cancelled before start")},
             true);
-        return;
+        return false;
     }
     if (!runner_) {
         push_event(
@@ -399,24 +614,21 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
             StreamEvent{StreamEvent::Kind::Error, {}, {},
                         core::Status::Error(core::ErrorCode::InternalError, "no model runner loaded")},
             true);
-        return;
+        return false;
     }
 
-    const auto rc_snap = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
-    const auto& req    = job.req;
-
-    // 1. Render chat prompt (if chat) & tokenize
+    const auto& req = job.req;
     std::vector<int32_t> prompt_tokens;
     if (req.is_chat) {
         auto rendered = chat_template_.render(req.chat_input);
         if (!rendered.ok()) {
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, rendered.status()}, true);
-            return;
+            return false;
         }
         auto tok_res = tokenizer_.encode_prompt(rendered.value(), true);
         if (!tok_res.ok()) {
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, tok_res.status()}, true);
-            return;
+            return false;
         }
         prompt_tokens = std::move(tok_res.value());
     } else if (!req.raw_prompt_tokens.empty()) {
@@ -425,7 +637,7 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
         auto tok_res = tokenizer_.encode_prompt(req.raw_prompt, true);
         if (!tok_res.ok()) {
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, tok_res.status()}, true);
-            return;
+            return false;
         }
         prompt_tokens = std::move(tok_res.value());
     }
@@ -445,550 +657,868 @@ void ServerScheduler::execute_job(SlotContext& slot, QueuedJob& job) {
                             "prompt length (" + std::to_string(prompt_tokens.size()) +
                             ") exceeds context limit (" + std::to_string(max_ctx_limit) + ")")},
             true);
-        return;
+        return false;
     }
 
-    // Clamp max_tokens to remaining context window
-    const uint32_t max_allowed_gen =
-        (max_ctx_limit > prompt_tokens.size())
-            ? static_cast<uint32_t>(max_ctx_limit - prompt_tokens.size())
-            : 1u;
-    const uint32_t effective_max_tokens = std::min<uint32_t>(req.max_tokens, max_allowed_gen);
-
-    // 2. Optional per-request loop_count override (restored automatically before notifying completion!)
     bool restored_loop = false;
-    struct ScopeGuard {
-        std::function<void()> fn;
-        void run_now() {
-            if (fn) {
-                auto f = std::move(fn);
-                fn = nullptr;
-                f();
-            }
-        }
-        ~ScopeGuard() { run_now(); }
-    };
-    ScopeGuard loop_guard{[&]() {
-        if (restored_loop && runner_) {
-            (void)runner_->set_loop_count(rc_snap.loop_count);
-        }
-    }};
-    if (req.loop_count_override.has_value() && *req.loop_count_override != rc_snap.loop_count) {
+    if (req.loop_count_override.has_value() && *req.loop_count_override != rc.loop_count) {
         if (auto st = runner_->set_loop_count(*req.loop_count_override); !st.ok()) {
-            loop_guard.run_now();
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, st}, true);
-            return;
+            return false;
         }
         restored_loop = true;
     }
 
-    // 3. Optional XGrammar matcher compiled/cached once per schema (RAII detached before notifying completion!)
     std::unique_ptr<engine::spec::GrammarMatcher> matcher;
-    auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
-    ScopeGuard grammar_guard{[&]() {
-        if (muse != nullptr) {
-            muse->set_grammar_matcher(nullptr);
-        }
-    }};
     if (req.grammar_spec.has_value()) {
         if (!grammar_cache_.valid()) {
-            grammar_guard.run_now();
-            loop_guard.run_now();
+            if (restored_loop) {
+                (void)runner_->set_loop_count(rc.loop_count);
+            }
             push_event(
                 job.ch,
                 StreamEvent{StreamEvent::Kind::Error, {}, {},
                             core::Status::Error(core::ErrorCode::InternalError, "XGrammar cache not initialized")},
                 true);
-            return;
+            return false;
         }
         auto m_res = grammar_cache_.create_matcher(*req.grammar_spec, false);
         if (!m_res.ok()) {
-            grammar_guard.run_now();
-            loop_guard.run_now();
+            if (restored_loop) {
+                (void)runner_->set_loop_count(rc.loop_count);
+            }
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, m_res.status()}, true);
-            return;
+            return false;
         }
         matcher = std::make_unique<engine::spec::GrammarMatcher>(std::move(m_res.value()));
-        if (muse != nullptr) {
-            muse->set_grammar_matcher(matcher.get());
-        }
     }
 
-    // 4. Mark slot active (Prefill) & prepare detokenizer + streaming parser
-    slot.phase            = SlotPhase::Prefill;
-    slot.request_id       = req.request_id;
-    slot.api_key_name     = req.api_key_name;
-    slot.prompt_tokens    = static_cast<uint32_t>(prompt_tokens.size());
-    slot.prompt_processed = 0u;
-    slot.generated_tokens = 0u;
-    slot.prompt_tok_per_s = 0.0;
-    slot.decode_tok_per_s = 0.0;
-    slot.has_vision       = req.has_vision_inputs;
-    update_slot_snapshot(slot);
+    const uint32_t max_allowed_gen =
+        (max_ctx_limit > prompt_tokens.size())
+            ? static_cast<uint32_t>(max_ctx_limit - prompt_tokens.size())
+            : 1u;
 
-    ScopeGuard slot_cleanup{[&]() {
-        if (runner_) {
-            runner_->free_seq(slot.seq_id);
-        }
-        slot.phase            = SlotPhase::Idle;
-        slot.request_id.clear();
-        slot.api_key_name.clear();
-        slot.prompt_tokens    = 0u;
-        slot.prompt_processed = 0u;
-        slot.generated_tokens = 0u;
-        slot.has_vision       = false;
-        update_slot_snapshot(slot);
-    }};
-
-    // For grammar-constrained outputs or raw completions, use Plain pass-through parser.
-    OutputParserConfig pcfg{};
-    pcfg.format                  = (req.is_chat && !req.grammar_spec.has_value()) ? parser_format_ : ParserFormat::Plain;
-    pcfg.reasoning_budget_tokens = req.reasoning_budget_tokens;
-    StreamingOutputParser               parser(pcfg);
-    engine::vocab::StreamingDetokenizer detok(&tokenizer_);
-
-    InferenceResult final_res{};
-    final_res.request_id    = req.request_id;
-    final_res.model         = req.model.empty() ? cfg_.model_id : req.model;
-    final_res.created_unix  = now_epoch_sec(clock_);
-    final_res.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
-
-    const int64_t t_start_ns   = now_steady_ns(clock_);
-    int64_t       t_first_ns   = 0;
-    bool          hit_stop_seq = false;
-    bool          hit_eog      = false;
-    std::string   stop_pending;
-
-    bool has_non_empty_stop = false;
-    for (const auto& s : req.stop_sequences) {
+    slot.phase                = SlotPhase::Prefill;
+    slot.request_id           = req.request_id;
+    slot.api_key_name         = req.api_key_name;
+    slot.prompt_tokens        = static_cast<uint32_t>(prompt_tokens.size());
+    slot.prompt_processed     = 0u;
+    slot.generated_tokens     = 0u;
+    slot.prompt_tok_per_s     = 0.0;
+    slot.decode_tok_per_s     = 0.0;
+    slot.has_vision           = req.has_vision_inputs;
+    slot.req                  = std::move(job.req);
+    slot.ch                   = std::move(job.ch);
+    slot.prompt_tokens_vec    = std::move(prompt_tokens);
+    slot.prompt_cursor        = 0u;
+    slot.effective_max_tokens = std::min<uint32_t>(slot.req.max_tokens, max_allowed_gen);
+    slot.seq_len_current      = 0u;
+    slot.full_history.assign(slot.prompt_tokens_vec.begin(), slot.prompt_tokens_vec.end());
+    slot.cur_tok              = -1;
+    slot.decode_step_counter  = 0u;
+    slot.use_cpu_fallback     = slot.req.sampling.requires_cpu_fallback();
+    slot.has_non_empty_stop   = false;
+    for (const auto& s : slot.req.stop_sequences) {
         if (!s.empty()) {
-            has_non_empty_stop = true;
+            slot.has_non_empty_stop = true;
+            break;
+        }
+    }
+    slot.hit_stop_seq         = false;
+    slot.hit_eog              = false;
+    slot.stopped_on_grammar   = false;
+    slot.restored_loop        = restored_loop;
+    slot.restored_loop_base   = rc.loop_count;
+    slot.stop_pending.clear();
+    slot.effective_parser_fmt = (slot.req.is_chat && !slot.req.grammar_spec.has_value())
+                                    ? parser_format_
+                                    : ParserFormat::Plain;
+
+    OutputParserConfig pcfg{};
+    pcfg.format                  = slot.effective_parser_fmt;
+    pcfg.reasoning_budget_tokens = slot.req.reasoning_budget_tokens;
+    slot.parser                  = std::make_unique<StreamingOutputParser>(pcfg);
+    slot.detok                   = std::make_unique<engine::vocab::StreamingDetokenizer>(&tokenizer_);
+    slot.matcher                 = std::move(matcher);
+    slot.mask_buf.clear();
+
+    slot.final_res               = InferenceResult{};
+    slot.final_res.request_id    = slot.req.request_id;
+    slot.final_res.model         = slot.req.model.empty() ? cfg_.model_id : slot.req.model;
+    slot.final_res.created_unix  = now_epoch_sec(clock_);
+    slot.final_res.prompt_tokens = slot.prompt_tokens;
+    slot.t_start_ns              = now_steady_ns(clock_);
+    slot.t_first_ns              = 0;
+
+    update_slot_snapshot(slot);
+    active_slot_count_.store(count_active_slots(), std::memory_order_release);
+    return true;
+}
+
+void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_t max_allowed_slots) {
+    const uint32_t cap = std::min<uint32_t>(cfg_.num_slots, std::max<uint32_t>(1u, max_allowed_slots));
+
+    bool active_has_loop_override = false;
+    for (const auto& s : slots_) {
+        if (s.phase != SlotPhase::Idle && s.restored_loop) {
+            active_has_loop_override = true;
             break;
         }
     }
 
-    auto dispatch_deltas = [&](std::vector<OutputDelta>&& deltas) {
-        for (auto& d : deltas) {
-            if (d.kind == DeltaKind::Content) {
-                final_res.content.append(d.text);
-            } else if (d.kind == DeltaKind::Reasoning) {
-                final_res.reasoning_content.append(d.text);
-            } else if (d.kind == DeltaKind::ToolCall) {
-                final_res.tool_calls.push_back(d.tool_call);
-            }
-            if (req.stream && !job.ch->cancelled.load(std::memory_order_acquire)) {
-                push_event(job.ch, StreamEvent{StreamEvent::Kind::Delta, std::move(d), {}, core::Status::Ok()}, false);
-            }
-        }
-    };
-
-    // M5: Exact multi-token stop_sequences holdback buffer.
-    // Holds back any trailing suffix of `stop_pending` that matches a proper prefix of
-    // any configured stop sequence so partial stop tokens are NEVER leaked to SSE clients.
-    auto feed_with_stop_holdback = [&](std::string_view piece, bool is_final_flush) {
-        if (!has_non_empty_stop) {
-            if (!piece.empty()) {
-                dispatch_deltas(parser.feed(piece));
-            }
-            return;
-        }
-        if (!piece.empty()) {
-            stop_pending.append(piece.data(), piece.size());
-        }
-        if (stop_pending.empty()) {
-            return;
+    while (count_active_slots() < cap) {
+        if (active_has_loop_override) {
+            break;
         }
 
-        size_t earliest_match = std::string::npos;
-        for (const auto& stop : req.stop_sequences) {
-            if (stop.empty()) {
-                continue;
-            }
-            const size_t pos = stop_pending.find(stop);
-            if (pos != std::string::npos && (earliest_match == std::string::npos || pos < earliest_match)) {
-                earliest_match = pos;
-            }
-        }
-        if (earliest_match != std::string::npos) {
-            hit_stop_seq = true;
-            if (earliest_match > 0u) {
-                dispatch_deltas(parser.feed(std::string_view(stop_pending.data(), earliest_match)));
-            }
-            stop_pending.clear();
-            return;
-        }
-
-        if (is_final_flush) {
-            dispatch_deltas(parser.feed(stop_pending));
-            stop_pending.clear();
-            return;
-        }
-
-        size_t holdback = 0u;
-        for (const auto& stop : req.stop_sequences) {
-            if (stop.size() <= 1u) {
-                continue;
-            }
-            const size_t max_k = std::min(stop_pending.size(), stop.size() - 1u);
-            for (size_t k = max_k; k > holdback; --k) {
-                if (stop_pending.compare(stop_pending.size() - k, k, stop, 0u, k) == 0) {
-                    holdback = k;
+        // KV block admission guard: when slots are already active and KV pool is tight, defer new admissions
+        // cleanly until an active slot finishes rather than risking mid-generation KV OOM.
+        const uint32_t active_now = count_active_slots();
+        if (active_now > 0u && runner_) {
+            const auto tel = runner_->telemetry();
+            if (tel.kv_blocks_total > 0u) {
+                const uint32_t avail_blocks =
+                    (tel.kv_blocks_reclaimable > 0u)
+                        ? tel.kv_blocks_reclaimable
+                        : ((tel.kv_blocks_total > tel.kv_blocks_used)
+                               ? (tel.kv_blocks_total - tel.kv_blocks_used)
+                               : 0u);
+                if (avail_blocks < 4u) {
                     break;
                 }
             }
         }
-        const size_t safe_len = stop_pending.size() - holdback;
-        if (safe_len > 0u) {
-            dispatch_deltas(parser.feed(std::string_view(stop_pending.data(), safe_len)));
-            stop_pending.erase(0u, safe_len);
-        }
-    };
 
-    auto handle_token = [&](int32_t tok_id, const engine::spec::CpuSampleResult* cpu_detail) -> bool {
-        if (job.ch->cancelled.load(std::memory_order_acquire)) {
-            return false;
-        }
-        const int64_t now_ns = now_steady_ns(clock_);
-        if (t_first_ns == 0) {
-            t_first_ns            = now_ns;
-            slot.phase            = SlotPhase::Decode;
-            slot.prompt_processed = slot.prompt_tokens;
-            final_res.prompt_ms   = static_cast<double>(t_first_ns - t_start_ns) / 1e6;
-            if (final_res.prompt_ms > 0.0) {
-                slot.prompt_tok_per_s = static_cast<double>(slot.prompt_tokens) * 1000.0 / final_res.prompt_ms;
+        SlotContext* idle_slot = nullptr;
+        for (auto& s : slots_) {
+            if (s.phase == SlotPhase::Idle) {
+                idle_slot = &s;
+                break;
             }
         }
-
-        if (tokenizer_.is_eog(tok_id, false)) {
-            hit_eog = true;
-            return false;
+        if (idle_slot == nullptr) {
+            break;
         }
 
-        ++final_res.completion_tokens;
-        slot.generated_tokens = final_res.completion_tokens;
-
-        if (cpu_detail != nullptr) {
-            TokenLogprobEntry lpe{};
-            lpe.token    = tokenizer_.decode_token_bytes(tok_id, false);
-            lpe.token_id = tok_id;
-            lpe.logprob  = cpu_detail->chosen_logprob;
-            for (const auto& alt : cpu_detail->top_logprobs) {
-                lpe.top_alternatives.emplace_back(tokenizer_.decode_token_bytes(alt.token_id, false), alt.logprob);
+        QueuedJob picked{};
+        bool      found = false;
+        {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            if (job_queue_.empty()) {
+                break;
             }
-            final_res.logprobs.push_back(std::move(lpe));
+            std::vector<QueueCandidateInfo> cands;
+            cands.reserve(job_queue_.size());
+            for (const auto& qj : job_queue_) {
+                cands.push_back(QueueCandidateInfo{qj.req.priority, qj.enqueue_ns});
+            }
+            const size_t idx = select_next_queued_job_index(
+                cands, now_steady_ns(clock_), cfg_.priority_aging_step_ns);
+
+            const auto& cand_job = job_queue_[idx];
+            if (cand_job.req.loop_count_override.has_value() &&
+                *cand_job.req.loop_count_override != rc.loop_count &&
+                active_now > 0u) {
+                break;
+            }
+
+            picked = std::move(job_queue_[idx]);
+            job_queue_.erase(job_queue_.begin() + static_cast<ptrdiff_t>(idx));
+            found = true;
+        }
+        if (!found) {
+            break;
         }
 
-        const bool skip_special = (pcfg.format == ParserFormat::Plain);
-        std::string piece       = detok.push_token(tok_id, skip_special);
-        (void)parser.note_token_generated();
-
-        if (!piece.empty()) {
-            feed_with_stop_holdback(piece, false);
+        if (try_start_slot(*idle_slot, picked, rc)) {
+            if (idle_slot->restored_loop) {
+                active_has_loop_override = true;
+            }
         }
+    }
+}
 
-        const double dec_ms = static_cast<double>(now_ns - t_first_ns) / 1e6;
-        if (dec_ms > 0.0 && final_res.completion_tokens > 0u) {
-            slot.decode_tok_per_s = static_cast<double>(final_res.completion_tokens) * 1000.0 / dec_ms;
-        }
-        if ((final_res.completion_tokens & 3u) == 1u) {
-            update_slot_snapshot(slot);
-        }
+void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slice, uint32_t slice_tokens) {
+    if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
+        reset_slot_idle(slot);
+        return;
+    }
 
-        return !hit_stop_seq;
-    };
+    const bool has_grammar = (slot.matcher && slot.matcher->valid());
+    std::span<const uint32_t> pre_mask;
+    const uint32_t total_len = static_cast<uint32_t>(slot.prompt_tokens_vec.size());
+    const bool will_finish_this_call =
+        !use_bounded_slice || slice_tokens == 0u || (slot.prompt_cursor + slice_tokens >= total_len);
 
-    // 5. Execute via MuseGlimmerRunner::generate (full GPU/spec/XGrammar/CPU-fallback) or generic IModelRunner
-    bool stopped_on_grammar = false;
-    bool stopped_on_eos     = false;
-
-    if (muse != nullptr) {
-        engine::models::MuseGlimmerRunner::GenerateOptions gopts{};
-        gopts.seq_id           = slot.seq_id;
-        gopts.prompt_tokens    = prompt_tokens;
-        gopts.max_tokens       = effective_max_tokens;
-        gopts.sampling         = req.sampling;
-        gopts.use_prefix_cache = true;
-        gopts.stop_on_eos      = true;
-        gopts.is_stop_token    = [&](int32_t tid) { return tokenizer_.is_eog(tid, false); };
-        gopts.on_token         = handle_token;
-
-        auto gr = muse->generate(gopts);
-        if (!gr.ok()) {
-            slot_cleanup.run_now();
-            grammar_guard.run_now();
-            loop_guard.run_now();
-            push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, gr.status()}, true);
+    if (will_finish_this_call && has_grammar && !slot.matcher->is_terminated()) {
+        slot.mask_buf.assign(slot.matcher->bitmask_words(), 0xFFFFFFFFu);
+        auto fm = slot.matcher->fill_next_token_bitmask(slot.mask_buf);
+        if (!fm.ok()) {
+            fail_slot(slot, fm.status());
             return;
         }
-        final_res.prefix_cached_tokens = gr.value().prefix_matched_tokens;
-        stopped_on_grammar             = gr.value().stopped_on_grammar;
-        stopped_on_eos                 = gr.value().stopped_on_eos || hit_eog;
-    } else {
-        // Generic IModelRunner path (used by CPU mock runners & Zone 1/4 CPU server tests)
-        const bool has_grammar      = (matcher != nullptr && matcher->valid());
-        const bool use_cpu_fallback = req.sampling.requires_cpu_fallback();
-        std::vector<uint32_t> mask_buf;
-        std::span<const uint32_t> pre_mask;
+        pre_mask = slot.mask_buf;
+    }
 
-        if (has_grammar && !matcher->is_terminated()) {
-            mask_buf.assign(matcher->bitmask_words(), 0xFFFFFFFFu);
-            auto fm = matcher->fill_next_token_bitmask(mask_buf);
-            if (!fm.ok()) {
-                slot_cleanup.run_now();
-                grammar_guard.run_now();
-                loop_guard.run_now();
-                push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, fm.status()}, true);
-                return;
-            }
-            pre_mask = mask_buf;
-        }
+    const bool solo_slot = (count_active_slots() == 1u);
+    const bool attach_drafter =
+        solo_slot && !use_bounded_slice && (drafter_ != nullptr) && !slot.use_cpu_fallback;
+    auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
 
-        if (drafter_) {
+    bool     completed   = false;
+    int32_t  first_tok   = -1;
+    uint32_t matched_tok = 0u;
+    uint32_t seq_after   = 0u;
+
+    if (!use_bounded_slice && slot.prompt_cursor == 0u) {
+        if (drafter_ != nullptr && muse == nullptr && attach_drafter) {
             drafter_->reset_state();
-            (void)drafter_->observe_prompt(prompt_tokens);
+            (void)drafter_->observe_prompt(slot.prompt_tokens_vec);
         }
-
         engine::ForwardRequest pre{};
         pre.seq_id           = slot.seq_id;
-        pre.tokens           = prompt_tokens;
-        pre.sampling         = req.sampling.base;
+        pre.tokens           = slot.prompt_tokens_vec;
+        pre.sampling         = slot.req.sampling.base;
+        pre.capture_taps     = attach_drafter;
         pre.use_prefix_cache = true;
         pre.grammar_bitmask  = pre_mask;
-        pre.history_tokens   = prompt_tokens;
-        auto pre_res         = runner_->prefill(pre);
+        pre.history_tokens   = slot.prompt_tokens_vec;
+
+        auto pre_res = runner_->prefill(pre);
         if (!pre_res.ok()) {
-            slot_cleanup.run_now();
-            grammar_guard.run_now();
-            loop_guard.run_now();
-            push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, pre_res.status()}, true);
+            fail_slot(slot, pre_res.status());
             return;
         }
-        final_res.prefix_cached_tokens = pre_res.value().prefix_matched_tokens;
+        completed             = true;
+        first_tok             = pre_res.value().next_token;
+        matched_tok           = pre_res.value().prefix_matched_tokens;
+        seq_after             = pre_res.value().seq_len_after;
+        slot.prompt_cursor    = total_len;
+        slot.prompt_processed = total_len;
+    } else {
+        engine::PrefillSliceRequest sreq{};
+        sreq.seq_id             = slot.seq_id;
+        sreq.full_prompt_tokens = slot.prompt_tokens_vec;
+        sreq.cursor             = slot.prompt_cursor;
+        sreq.max_slice_tokens   = use_bounded_slice ? slice_tokens : 0u;
+        sreq.sampling           = slot.req.sampling.base;
+        sreq.capture_taps       = attach_drafter;
+        sreq.use_prefix_cache   = true;
+        sreq.grammar_bitmask    = pre_mask;
+        sreq.history_tokens     = slot.prompt_tokens_vec;
 
-        std::vector<int32_t> full_history(prompt_tokens.begin(), prompt_tokens.end());
+        auto sres = runner_->prefill_slice(sreq);
+        if (!sres.ok()) {
+            fail_slot(slot, sres.status());
+            return;
+        }
+        completed             = sres.value().completed;
+        first_tok             = sres.value().next_token;
+        matched_tok           = sres.value().prefix_matched_tokens;
+        seq_after             = sres.value().seq_len_after;
+        slot.prompt_cursor    = sres.value().new_cursor;
+        slot.prompt_processed = slot.prompt_cursor;
+    }
 
-        auto sample_cpu_if_requested = [&](int32_t runner_tok, uint64_t rng_ctr, std::span<const uint32_t> gmask,
-                                           std::optional<engine::spec::CpuSampleResult>& out_detail) -> int32_t {
-            out_detail.reset();
-            if (!use_cpu_fallback) {
-                return runner_tok;
+    if (matched_tok > 0u) {
+        slot.final_res.prefix_cached_tokens = matched_tok;
+    }
+    slot.seq_len_current = seq_after;
+
+    if (!completed) {
+        update_slot_snapshot(slot);
+        return;
+    }
+
+    if (attach_drafter) {
+        drafter_owner_seq_id_ = slot.seq_id;
+    } else if (drafter_owner_seq_id_ == slot.seq_id) {
+        drafter_owner_seq_id_ = 0u;
+    }
+
+    if (slot.effective_max_tokens == 0u) {
+        finish_slot_ok(slot);
+        return;
+    }
+
+    // Optional CPU fallback sampling for first emitted token
+    std::optional<engine::spec::CpuSampleResult> detail;
+    int32_t chosen_tok = first_tok;
+    if (slot.use_cpu_fallback) {
+        core::Result<std::vector<float>> lg =
+            (muse != nullptr) ? muse->fetch_current_logits_f32(1u) : runner_->get_last_logits_f32();
+        if (lg.ok() && !lg.value().empty()) {
+            auto ext             = slot.req.sampling;
+            ext.base.rng_counter = slot.req.sampling.base.rng_counter;
+            auto sr = engine::spec::CpuFallbackSampler::sample(lg.value(), ext, slot.full_history, pre_mask);
+            if (sr.ok()) {
+                detail     = std::move(sr.value());
+                chosen_tok = detail->token_id;
             }
-            auto lg = runner_->get_last_logits_f32();
-            if (!lg.ok() || lg.value().empty()) {
-                return runner_tok;
-            }
-            auto ext             = req.sampling;
-            ext.base.rng_counter = rng_ctr;
-            auto sr              = engine::spec::CpuFallbackSampler::sample(lg.value(), ext, full_history, gmask);
-            if (!sr.ok()) {
-                return runner_tok;
-            }
-            out_detail = std::move(sr.value());
-            return out_detail->token_id;
-        };
+        }
+    }
 
-        if (effective_max_tokens > 0u) {
-            std::optional<engine::spec::CpuSampleResult> detail;
-            int32_t cur_tok = sample_cpu_if_requested(
-                pre_res.value().next_token, req.sampling.base.rng_counter, pre_mask, detail);
-            full_history.push_back(cur_tok);
-            bool keep_going = handle_token(cur_tok, detail ? &(*detail) : nullptr);
+    slot.cur_tok = chosen_tok;
+    slot.full_history.push_back(chosen_tok);
+    slot.phase = SlotPhase::Decode;
+    bool keep_going = handle_slot_token(slot, chosen_tok, detail ? &(*detail) : nullptr);
 
-            if (keep_going && has_grammar && !matcher->is_terminated()) {
-                auto acc = matcher->accept_token(cur_tok);
-                if (!acc.ok()) {
-                    slot_cleanup.run_now();
-                    grammar_guard.run_now();
-                    loop_guard.run_now();
-                    push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, acc.status()}, true);
+    if (keep_going && has_grammar && !slot.matcher->is_terminated()) {
+        auto acc = slot.matcher->accept_token(chosen_tok);
+        if (!acc.ok()) {
+            fail_slot(slot, acc.status());
+            return;
+        }
+        if (slot.matcher->is_terminated()) {
+            slot.stopped_on_grammar = true;
+            keep_going              = false;
+        }
+    }
+
+    if (keep_going && attach_drafter && drafter_ != nullptr && drafter_owner_seq_id_ == slot.seq_id) {
+        const int32_t s0 = 0;
+        (void)drafter_->commit_accepted(
+            std::span<const int32_t>(&chosen_tok, 1u),
+            std::span<const int32_t>(&s0, 1u));
+    }
+
+    update_slot_snapshot(slot);
+    if (!keep_going) {
+        finish_slot_ok(slot);
+    }
+}
+
+void ServerScheduler::step_decode_slots(
+    const std::vector<uint32_t>& decode_indices,
+    const RuntimeConfigSnapshot& rc,
+    uint32_t effective_draft_n_max) {
+    if (decode_indices.empty()) {
+        return;
+    }
+
+    auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
+    const uint32_t max_ctx_limit = runner_->spec().max_ctx;
+
+    // Solo decode fast path: preserves 100% of single-slot DFlash2 / Suffix speculative speed!
+    if (decode_indices.size() == 1u) {
+        auto& slot = slots_[decode_indices[0]];
+        if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
+            reset_slot_idle(slot);
+            return;
+        }
+
+        const bool has_grammar = (slot.matcher && slot.matcher->valid());
+        ++slot.decode_step_counter;
+        engine::SamplingConfig step_samp = slot.req.sampling.base;
+        step_samp.rng_counter            = slot.req.sampling.base.rng_counter + slot.decode_step_counter;
+
+        const bool can_spec =
+            (drafter_ != nullptr) &&
+            !slot.use_cpu_fallback &&
+            (effective_draft_n_max > 0u) &&
+            (drafter_owner_seq_id_ == slot.seq_id) &&
+            (max_ctx_limit == 0u || slot.seq_len_current + engine::DraftTree::kMaxNodes <= max_ctx_limit);
+
+        if (can_spec) {
+            const uint32_t target_nodes = std::clamp<uint32_t>(
+                effective_draft_n_max, 1u, engine::DraftTree::kMaxNodes);
+            if (target_nodes != last_applied_tree_n_) {
+                engine::TreeConfig tcfg{};
+                tcfg.alpha     = rc.tree_alpha;
+                tcfg.min_p     = rc.tree_min_p;
+                tcfg.max_nodes = target_nodes;
+                tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+                runner_->set_tree_config(tcfg);
+                last_applied_tree_n_ = target_nodes;
+            }
+
+            if (muse != nullptr) {
+                muse->set_grammar_matcher(has_grammar ? slot.matcher.get() : nullptr);
+                auto sp_res = muse->speculative_step(slot.seq_id, slot.cur_tok, step_samp, slot.full_history);
+                muse->set_grammar_matcher(nullptr);
+                if (!sp_res.ok()) {
+                    fail_slot(slot, sp_res.status());
                     return;
                 }
-                if (matcher->is_terminated()) {
-                    stopped_on_grammar = true;
-                    keep_going         = false;
+                const auto& out = sp_res.value();
+                slot.seq_len_current = out.seq_len_after;
+                bool keep_going = true;
+                for (uint32_t ai = 0u; ai < out.accepted_count; ++ai) {
+                    const int32_t tok = out.accepted_tokens[ai];
+                    slot.cur_tok = tok;
+                    slot.full_history.push_back(tok);
+                    keep_going = handle_slot_token(slot, tok, nullptr);
+                    if (!keep_going) {
+                        break;
+                    }
                 }
-            }
-            if (keep_going && drafter_ && !use_cpu_fallback) {
-                const int32_t s0 = 0;
-                (void)drafter_->commit_accepted(
-                    std::span<const int32_t>(&cur_tok, 1u),
-                    std::span<const int32_t>(&s0, 1u));
+                if (has_grammar && slot.matcher->is_terminated()) {
+                    slot.stopped_on_grammar = true;
+                    keep_going              = false;
+                }
+                if (!keep_going) {
+                    finish_slot_ok(slot);
+                }
+                return;
             }
 
+            // Generic / mock runner speculative path
             engine::TreeConfig tcfg{};
-            tcfg.alpha     = rc_snap.tree_alpha;
-            tcfg.min_p     = rc_snap.tree_min_p;
-            tcfg.max_nodes = std::clamp<uint32_t>(rc_snap.draft_n_max, 1u, engine::DraftTree::kMaxNodes);
+            tcfg.alpha     = rc.tree_alpha;
+            tcfg.min_p     = rc.tree_min_p;
+            tcfg.max_nodes = target_nodes;
             tcfg.pad_to    = engine::DraftTree::kMaxNodes;
             const engine::runtime::HipStream dummy_stream{};
-
-            uint64_t step = 1u;
-            while (keep_going && final_res.completion_tokens < effective_max_tokens) {
-                engine::SamplingConfig step_samp = req.sampling.base;
-                step_samp.rng_counter            = req.sampling.base.rng_counter + step++;
-
-                bool used_spec = false;
-                if (drafter_ && !use_cpu_fallback) {
-                    engine::DraftTree tree{};
-                    if (drafter_->propose_tree(dummy_stream, cur_tok, nullptr, tcfg, tree).ok() &&
-                        tree.n_nodes > 1u) {
-                        used_spec = true;
-                        std::span<const uint32_t> tree_mask;
-                        if (has_grammar && !matcher->is_terminated()) {
-                            mask_buf.assign(static_cast<size_t>(tree.pad_to) * matcher->bitmask_words(), 0xFFFFFFFFu);
-                            if (matcher->fill_draft_tree_bitmasks(tree, mask_buf).ok()) {
-                                tree_mask = mask_buf;
-                            }
-                        }
-                        auto vr = runner_->verify_tree_with_constraints(
-                            slot.seq_id, tree, step_samp, false, tree_mask, full_history);
-                        if (!vr.ok()) {
-                            slot_cleanup.run_now();
-                            grammar_guard.run_now();
-                            loop_guard.run_now();
-                            push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, vr.status()}, true);
-                            return;
-                        }
-                        const auto& vout = vr.value();
-                        uint32_t committed = 0u;
-                        for (uint32_t ai = 0u; ai < vout.accepted_count && final_res.completion_tokens < effective_max_tokens; ++ai) {
-                            cur_tok = vout.accepted_tokens[ai];
-                            full_history.push_back(cur_tok);
-                            ++committed;
-                            keep_going = handle_token(cur_tok, nullptr);
-                            if (has_grammar && !matcher->is_terminated()) {
-                                auto acc = matcher->accept_token(cur_tok);
-                                if (!acc.ok()) {
-                                    slot_cleanup.run_now();
-                                    grammar_guard.run_now();
-                                    loop_guard.run_now();
-                                    push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, acc.status()}, true);
-                                    return;
-                                }
-                                if (matcher->is_terminated()) {
-                                    stopped_on_grammar = true;
-                                    keep_going         = false;
-                                }
-                            }
-                            if (!keep_going) {
-                                break;
-                            }
-                        }
-                        if (committed > 0u) {
-                            (void)drafter_->commit_accepted(
-                                std::span<const int32_t>(vout.accepted_tokens.data(), committed),
-                                std::span<const int32_t>(vout.accepted_slots.data(), committed));
-                        }
+            engine::DraftTree tree{};
+            if (drafter_->propose_tree(dummy_stream, slot.cur_tok, nullptr, tcfg, tree).ok() &&
+                tree.n_nodes > 1u) {
+                std::span<const uint32_t> tree_mask;
+                if (has_grammar && !slot.matcher->is_terminated()) {
+                    slot.mask_buf.assign(static_cast<size_t>(tree.pad_to) * slot.matcher->bitmask_words(), 0xFFFFFFFFu);
+                    if (slot.matcher->fill_draft_tree_bitmasks(tree, slot.mask_buf).ok()) {
+                        tree_mask = slot.mask_buf;
                     }
                 }
-
-                if (!used_spec) {
-                    std::span<const uint32_t> step_mask;
-                    if (has_grammar && !matcher->is_terminated()) {
-                        mask_buf.assign(matcher->bitmask_words(), 0xFFFFFFFFu);
-                        auto fm = matcher->fill_next_token_bitmask(mask_buf);
-                        if (!fm.ok()) {
-                            slot_cleanup.run_now();
-                            grammar_guard.run_now();
-                            loop_guard.run_now();
-                            push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, fm.status()}, true);
-                            return;
-                        }
-                        step_mask = mask_buf;
-                    }
-                    engine::ForwardRequest dec{};
-                    dec.seq_id           = slot.seq_id;
-                    dec.tokens           = std::span<const int32_t>(&cur_tok, 1u);
-                    dec.sampling         = step_samp;
-                    dec.use_prefix_cache = true;
-                    dec.grammar_bitmask  = step_mask;
-                    dec.history_tokens   = full_history;
-                    auto dr              = runner_->decode_step(dec);
-                    if (!dr.ok()) {
-                        slot_cleanup.run_now();
-                        grammar_guard.run_now();
-                        loop_guard.run_now();
-                        push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, dr.status()}, true);
-                        return;
-                    }
-                    cur_tok = sample_cpu_if_requested(dr.value().next_token, step_samp.rng_counter, step_mask, detail);
-                    full_history.push_back(cur_tok);
-                    keep_going = handle_token(cur_tok, detail ? &(*detail) : nullptr);
-                    if (keep_going && has_grammar && !matcher->is_terminated()) {
-                        auto acc = matcher->accept_token(cur_tok);
+                auto vr = runner_->verify_tree_with_constraints(
+                    slot.seq_id, tree, step_samp, false, tree_mask, slot.full_history);
+                if (!vr.ok()) {
+                    fail_slot(slot, vr.status());
+                    return;
+                }
+                const auto& vout = vr.value();
+                slot.seq_len_current = vout.seq_len_after;
+                uint32_t committed = 0u;
+                bool keep_going    = true;
+                for (uint32_t ai = 0u; ai < vout.accepted_count; ++ai) {
+                    const int32_t tok = vout.accepted_tokens[ai];
+                    slot.cur_tok = tok;
+                    slot.full_history.push_back(tok);
+                    ++committed;
+                    keep_going = handle_slot_token(slot, tok, nullptr);
+                    if (has_grammar && !slot.matcher->is_terminated()) {
+                        auto acc = slot.matcher->accept_token(tok);
                         if (!acc.ok()) {
-                            slot_cleanup.run_now();
-                            grammar_guard.run_now();
-                            loop_guard.run_now();
-                            push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, acc.status()}, true);
+                            fail_slot(slot, acc.status());
                             return;
                         }
-                        if (matcher->is_terminated()) {
-                            stopped_on_grammar = true;
-                            keep_going         = false;
+                        if (slot.matcher->is_terminated()) {
+                            slot.stopped_on_grammar = true;
+                            keep_going              = false;
                         }
                     }
-                    if (keep_going && drafter_ && !use_cpu_fallback) {
-                        const int32_t s0 = 0;
-                        (void)drafter_->commit_accepted(
-                            std::span<const int32_t>(&cur_tok, 1u),
-                            std::span<const int32_t>(&s0, 1u));
+                    if (!keep_going) {
+                        break;
+                    }
+                }
+                if (committed > 0u) {
+                    (void)drafter_->commit_accepted(
+                        std::span<const int32_t>(vout.accepted_tokens.data(), committed),
+                        std::span<const int32_t>(vout.accepted_slots.data(), committed));
+                }
+                if (!keep_going) {
+                    finish_slot_ok(slot);
+                }
+                return;
+            }
+        }
+
+        // Single-slot standard decode_step (no drafter, CPU fallback, or adaptive n_max == 0)
+        std::span<const uint32_t> step_mask;
+        if (has_grammar && !slot.matcher->is_terminated()) {
+            slot.mask_buf.assign(slot.matcher->bitmask_words(), 0xFFFFFFFFu);
+            auto fm = slot.matcher->fill_next_token_bitmask(slot.mask_buf);
+            if (!fm.ok()) {
+                fail_slot(slot, fm.status());
+                return;
+            }
+            step_mask = slot.mask_buf;
+        }
+        engine::ForwardRequest dec{};
+        dec.seq_id           = slot.seq_id;
+        const int32_t in_tok = slot.cur_tok;
+        dec.tokens           = std::span<const int32_t>(&in_tok, 1u);
+        dec.sampling         = step_samp;
+        dec.use_prefix_cache = true;
+        dec.grammar_bitmask  = step_mask;
+        dec.history_tokens   = slot.full_history;
+        auto dr = runner_->decode_step(dec);
+        if (!dr.ok()) {
+            fail_slot(slot, dr.status());
+            return;
+        }
+        slot.seq_len_current = dr.value().seq_len_after;
+
+        std::optional<engine::spec::CpuSampleResult> detail;
+        int32_t chosen_tok = dr.value().next_token;
+        if (slot.use_cpu_fallback) {
+            core::Result<std::vector<float>> lg =
+                (muse != nullptr) ? muse->fetch_current_logits_f32(1u) : runner_->get_last_logits_f32();
+            if (lg.ok() && !lg.value().empty()) {
+                auto ext             = slot.req.sampling;
+                ext.base.rng_counter = step_samp.rng_counter;
+                auto sr = engine::spec::CpuFallbackSampler::sample(lg.value(), ext, slot.full_history, step_mask);
+                if (sr.ok()) {
+                    detail     = std::move(sr.value());
+                    chosen_tok = detail->token_id;
+                }
+            }
+        }
+
+        slot.cur_tok = chosen_tok;
+        slot.full_history.push_back(chosen_tok);
+        bool keep_going = handle_slot_token(slot, chosen_tok, detail ? &(*detail) : nullptr);
+        if (keep_going && has_grammar && !slot.matcher->is_terminated()) {
+            auto acc = slot.matcher->accept_token(chosen_tok);
+            if (!acc.ok()) {
+                fail_slot(slot, acc.status());
+                return;
+            }
+            if (slot.matcher->is_terminated()) {
+                slot.stopped_on_grammar = true;
+                keep_going              = false;
+            }
+        }
+        if (keep_going && drafter_ != nullptr && !slot.use_cpu_fallback && drafter_owner_seq_id_ == slot.seq_id) {
+            const int32_t s0 = 0;
+            (void)drafter_->commit_accepted(
+                std::span<const int32_t>(&chosen_tok, 1u),
+                std::span<const int32_t>(&s0, 1u));
+        }
+        if (!keep_going) {
+            finish_slot_ok(slot);
+        }
+        return;
+    }
+
+    // Multi-slot batched decode path (B >= 2): invalidate single-slot stateful drafter ownership
+    // and execute all GPU-batchable decode slots in ONE single GPU forward pass!
+    drafter_owner_seq_id_ = 0u;
+
+    std::vector<uint32_t> gpu_batch_indices;
+    std::vector<uint32_t> cpu_fallback_indices;
+    gpu_batch_indices.reserve(decode_indices.size());
+
+    for (uint32_t sidx : decode_indices) {
+        auto& slot = slots_[sidx];
+        if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
+            reset_slot_idle(slot);
+            continue;
+        }
+        if (slot.use_cpu_fallback) {
+            cpu_fallback_indices.push_back(sidx);
+        } else {
+            gpu_batch_indices.push_back(sidx);
+        }
+    }
+
+    if (!gpu_batch_indices.empty()) {
+        std::vector<engine::BatchDecodeItem> items;
+        std::vector<uint32_t>                valid_indices;
+        items.reserve(gpu_batch_indices.size());
+        valid_indices.reserve(gpu_batch_indices.size());
+
+        for (uint32_t sidx : gpu_batch_indices) {
+            auto& slot = slots_[sidx];
+            const bool has_grammar = (slot.matcher && slot.matcher->valid());
+            std::span<const uint32_t> slot_mask;
+            if (has_grammar && !slot.matcher->is_terminated()) {
+                slot.mask_buf.assign(slot.matcher->bitmask_words(), 0xFFFFFFFFu);
+                auto fm = slot.matcher->fill_next_token_bitmask(slot.mask_buf);
+                if (!fm.ok()) {
+                    fail_slot(slot, fm.status());
+                    continue;
+                }
+                slot_mask = slot.mask_buf;
+            }
+            ++slot.decode_step_counter;
+            engine::BatchDecodeItem item{};
+            item.seq_id               = slot.seq_id;
+            item.token_id             = slot.cur_tok;
+            item.sampling             = slot.req.sampling.base;
+            item.sampling.rng_counter = slot.req.sampling.base.rng_counter + slot.decode_step_counter;
+            item.grammar_bitmask      = slot_mask;
+            item.history_tokens       = slot.full_history;
+            items.push_back(item);
+            valid_indices.push_back(sidx);
+        }
+
+        if (!items.empty()) {
+            engine::BatchDecodeRequest breq{};
+            breq.items = items;
+            auto bres = runner_->decode_batch(breq);
+            if (!bres.ok()) {
+                for (uint32_t sidx : valid_indices) {
+                    fail_slot(slots_[sidx], bres.status());
+                }
+            } else {
+                const auto& bout = bres.value();
+                for (size_t bi = 0u; bi < valid_indices.size(); ++bi) {
+                    auto& slot = slots_[valid_indices[bi]];
+                    if (bi >= bout.next_tokens.size()) {
+                        fail_slot(slot, core::Status::Error(core::ErrorCode::InternalError, "decode_batch short output"));
+                        continue;
+                    }
+                    const int32_t tok = bout.next_tokens[bi];
+                    if (bi < bout.seq_lens_after.size()) {
+                        slot.seq_len_current = bout.seq_lens_after[bi];
+                    }
+                    slot.cur_tok = tok;
+                    slot.full_history.push_back(tok);
+                    bool keep_going = handle_slot_token(slot, tok, nullptr);
+                    const bool has_grammar = (slot.matcher && slot.matcher->valid());
+                    if (keep_going && has_grammar && !slot.matcher->is_terminated()) {
+                        auto acc = slot.matcher->accept_token(tok);
+                        if (!acc.ok()) {
+                            fail_slot(slot, acc.status());
+                            continue;
+                        }
+                        if (slot.matcher->is_terminated()) {
+                            slot.stopped_on_grammar = true;
+                            keep_going              = false;
+                        }
+                    }
+                    if (!keep_going) {
+                        finish_slot_ok(slot);
                     }
                 }
             }
-            stopped_on_eos = hit_eog;
         }
     }
 
-    // Flush trailing UTF-8, stop-sequence holdback, & parser buffers
-    if (!job.ch->cancelled.load(std::memory_order_acquire)) {
-        const std::string tail = detok.flush();
-        if (!hit_stop_seq) {
-            feed_with_stop_holdback(tail, true);
+    // Handle any rare CPU-fallback slots individually without blocking GPU batching of sibling slots
+    for (uint32_t sidx : cpu_fallback_indices) {
+        std::vector<uint32_t> single{sidx};
+        step_decode_slots(single, rc, 0u);
+    }
+}
+
+void ServerScheduler::execute_control(ControlOp& op) {
+    core::Status st = core::Status::Ok();
+    const auto rc = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
+
+    if (runner_) {
+        if (op.actions.graphs_toggled) {
+            runner_->set_graphs_enabled(!rc.no_graphs);
+            if (drafter_) {
+                drafter_->set_graphs_enabled(!rc.no_graphs);
+            }
         }
-        dispatch_deltas(parser.finish());
+        if (op.actions.reset_graphs) {
+            runner_->reset_graphs();
+            if (drafter_) {
+                drafter_->reset_graphs();
+            }
+        }
+        if (op.actions.clear_kv) {
+            runner_->clear_kv();
+            drafter_owner_seq_id_ = 0u;
+            if (drafter_) {
+                drafter_->reset_state();
+            }
+        } else if (op.actions.clear_prompt_cache) {
+            runner_->clear_prefix_cache();
+        }
+        if (op.actions.tree_config_changed) {
+            engine::TreeConfig tcfg{};
+            tcfg.alpha     = rc.tree_alpha;
+            tcfg.min_p     = rc.tree_min_p;
+            tcfg.max_nodes = std::clamp<uint32_t>(rc.draft_n_max, 1u, engine::DraftTree::kMaxNodes);
+            tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+            runner_->set_tree_config(tcfg);
+            last_applied_tree_n_ = tcfg.max_nodes;
+        }
+        if (op.actions.loop_count_changed) {
+            st = runner_->set_loop_count(rc.loop_count);
+        }
+        if (op.actions.profile_roofline_changed) {
+            runner_->set_profile_roofline(rc.profile_roofline);
+        }
     }
 
-    const int64_t t_end_ns = now_steady_ns(clock_);
-    if (t_first_ns == 0) {
-        final_res.prompt_ms    = static_cast<double>(t_end_ns - t_start_ns) / 1e6;
-        final_res.predicted_ms = 0.0;
-    } else {
-        final_res.predicted_ms = static_cast<double>(t_end_ns - t_first_ns) / 1e6;
-    }
-
-    if (!final_res.tool_calls.empty()) {
-        final_res.finish_reason = "tool_calls";
-    } else if (stopped_on_eos || stopped_on_grammar || hit_stop_seq) {
-        final_res.finish_reason = "stop";
-    } else if (final_res.completion_tokens >= effective_max_tokens && effective_max_tokens > 0u) {
-        final_res.finish_reason = "length";
-    } else {
-        final_res.finish_reason = "stop";
-    }
-
-    // Update Prometheus counters cleanly
-    {
-        const auto tel = runner_->telemetry();
+    if (op.actions.reset_metrics) {
+        if (runner_) {
+            runner_->reset_roofline_profile();
+        }
+        const auto tel = runner_ ? runner_->telemetry() : engine::RunnerTelemetry{};
         std::lock_guard<std::mutex> lk(state_mu_);
-        cached_tel_ = tel;
-        ++requests_total_;
-        prompt_tokens_total_    += final_res.prompt_tokens;
-        generated_tokens_total_ += final_res.completion_tokens;
-        if (req.has_ephemeral_cache_hint) {
-            ++ephemeral_cache_hints_;
-        }
-        if (!slot_snapshots_.empty()) {
-            slot_snapshots_[slot.slot_id].spec_tok_per_upd = tel.spec_tok_per_update();
-        }
+        cached_tel_                = tel;
+        requests_total_            = 0u;
+        prompt_tokens_total_       = 0u;
+        generated_tokens_total_    = 0u;
+        ephemeral_cache_hints_     = 0u;
+        prefill_interleaves_total_ = 0u;
+        spec_steps_offset_         = tel.spec_steps;
+        spec_accepted_offset_      = tel.spec_accepted_tokens;
+        batched_decode_offset_     = tel.batched_decode_steps_total;
+    } else {
+        refresh_cached_telemetry();
     }
 
-    // Restore per-request runner/slot state BEFORE signaling Completed so callers
-    // waking on the terminal event observe a strict happens-before release edge.
-    slot_cleanup.run_now();
-    grammar_guard.run_now();
-    loop_guard.run_now();
-    push_event(job.ch, StreamEvent{StreamEvent::Kind::Completed, {}, std::move(final_res), core::Status::Ok()}, true);
+    {
+        std::lock_guard<std::mutex> dlk(op.done_mu);
+        op.status = std::move(st);
+        op.done   = true;
+    }
+    op.done_cv.notify_all();
+}
+
+void ServerScheduler::worker_loop() {
+    while (true) {
+        std::shared_ptr<ControlOp> ctrl;
+        const bool has_active = (count_active_slots() > 0u);
+
+        {
+            std::unique_lock<std::mutex> lk(queue_mu_);
+            if (!has_active) {
+                queue_cv_.wait(lk, [&]() {
+                    return stop_requested_ || !control_queue_.empty() || !job_queue_.empty();
+                });
+            }
+            if (!control_queue_.empty()) {
+                const auto& front = control_queue_.front();
+                const bool destructive = front->actions.clear_kv || front->actions.loop_count_changed;
+                if (!has_active || !destructive) {
+                    ctrl = std::move(control_queue_.front());
+                    control_queue_.pop_front();
+                }
+            }
+            if (stop_requested_ && !ctrl && !has_active && job_queue_.empty()) {
+                break;
+            }
+        }
+
+        if (ctrl) {
+            execute_control(*ctrl);
+            continue;
+        }
+
+        if (stop_requested_) {
+            for (auto& s : slots_) {
+                if (s.phase != SlotPhase::Idle) {
+                    fail_slot(s, core::Status::Error(core::ErrorCode::InternalError, "server shutting down"));
+                }
+            }
+            break;
+        }
+
+        const auto rc = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
+
+        // 1. Evaluate Thermal & VRAM SystemHealthGuard
+        core::HealthDecision health_dec{};
+        health_dec.max_active_slots = cfg_.num_slots;
+        health_dec.draft_n_max_cap  = rc.draft_n_max;
+        if (health_guard_) {
+            health_dec = health_guard_->evaluate(cfg_.num_slots, rc.draft_n_max);
+            std::lock_guard<std::mutex> lk(state_mu_);
+            cached_health_ = health_dec;
+        }
+
+        // 2. Admit highest-priority eligible queued jobs into idle slots
+        admit_queued_jobs(rc, health_dec.max_active_slots);
+
+        // 3. Classify active slots into Prefill vs Decode (reaping cancelled slots immediately)
+        std::vector<uint32_t> prefill_indices;
+        std::vector<uint32_t> decode_indices;
+        prefill_indices.reserve(slots_.size());
+        decode_indices.reserve(slots_.size());
+
+        for (auto& s : slots_) {
+            if (s.phase == SlotPhase::Idle) {
+                continue;
+            }
+            if (!s.ch || s.ch->cancelled.load(std::memory_order_acquire)) {
+                reset_slot_idle(s);
+                continue;
+            }
+            if (s.phase == SlotPhase::Prefill) {
+                prefill_indices.push_back(s.slot_id);
+            } else {
+                decode_indices.push_back(s.slot_id);
+            }
+        }
+
+        if (prefill_indices.empty() && decode_indices.empty()) {
+            continue;
+        }
+
+        // 4. Chunked Prefill + Decode Interleaving (--decode-deadline-ms)
+        if (!prefill_indices.empty()) {
+            const bool has_decoding      = !decode_indices.empty();
+            const uint32_t deadline_ms   = rc.decode_deadline_ms;
+            const int64_t  deadline_ns   = static_cast<int64_t>(deadline_ms) * 1'000'000LL;
+            const int64_t  now_ns        = now_steady_ns(clock_);
+            const bool     deadline_past = has_decoding && (deadline_ms > 0u) &&
+                                           (last_decode_tick_ns_ > 0) &&
+                                           ((now_ns - last_decode_tick_ns_) >= deadline_ns);
+
+            if (!deadline_past) {
+                const uint32_t p_slot_id = prefill_indices[prefill_rr_cursor_ % prefill_indices.size()];
+                ++prefill_rr_cursor_;
+                const bool use_bounded_slice = has_decoding && (deadline_ms > 0u);
+                if (use_bounded_slice) {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    ++prefill_interleaves_total_;
+                }
+                step_prefill_slot(slots_[p_slot_id], use_bounded_slice, cfg_.interleave_prefill_chunk);
+            }
+        }
+
+        // 5. Re-collect decode slots (includes any slot that just finished prefill OR wait: if a slot
+        //    just finished prefill and emitted its first token, existing decode slots still need their tick!)
+        if (!decode_indices.empty()) {
+            std::vector<uint32_t> active_decode;
+            active_decode.reserve(decode_indices.size());
+            for (uint32_t sidx : decode_indices) {
+                if (slots_[sidx].phase == SlotPhase::Decode) {
+                    active_decode.push_back(sidx);
+                }
+            }
+            const uint32_t eff_n_max = compute_adaptive_draft_n_max(
+                rc.draft_n_max,
+                static_cast<uint32_t>(active_decode.size()),
+                health_dec.draft_n_max_cap,
+                cfg_.adaptive_draft_curve);
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                active_draft_n_max_ = eff_n_max;
+            }
+            if (!active_decode.empty()) {
+                step_decode_slots(active_decode, rc, eff_n_max);
+                last_decode_tick_ns_ = now_steady_ns(clock_);
+                refresh_cached_telemetry();
+            }
+        } else {
+            // Update active_draft_n_max telemetry cleanly even while only prefilling
+            const uint32_t n_dec_after = [&]() {
+                uint32_t c = 0u;
+                for (const auto& s : slots_) {
+                    if (s.phase == SlotPhase::Decode) ++c;
+                }
+                return c;
+            }();
+            const uint32_t eff_n_max = compute_adaptive_draft_n_max(
+                rc.draft_n_max,
+                std::max<uint32_t>(1u, n_dec_after),
+                health_dec.draft_n_max_cap,
+                cfg_.adaptive_draft_curve);
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                active_draft_n_max_ = eff_n_max;
+            }
+            if (n_dec_after > 0u) {
+                last_decode_tick_ns_ = now_steady_ns(clock_);
+            }
+        }
+
+        // 6. Optional thermal/VRAM critical cool-down pacing (interruptible on stop)
+        if (health_dec.cooldown_ms > 0u) {
+            std::unique_lock<std::mutex> lk(queue_mu_);
+            queue_cv_.wait_for(
+                lk,
+                std::chrono::milliseconds(health_dec.cooldown_ms),
+                [&]() { return stop_requested_; });
+        }
+    }
 }
 
 ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
@@ -996,6 +1526,12 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
     m.model_id     = cfg_.model_id;
     m.architecture = architecture();
     m.world_size   = world_size();
+    if (runtime_config_ != nullptr) {
+        m.decode_deadline_ms = runtime_config_->snapshot().decode_deadline_ms;
+    }
+    if (api_keys_ != nullptr) {
+        m.quota_rejections_total = api_keys_->quota_rejections_total();
+    }
 
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
@@ -1003,11 +1539,33 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
     }
     {
         std::lock_guard<std::mutex> lk(state_mu_);
-        m.requests_total         = requests_total_;
-        m.prompt_tokens_total    = prompt_tokens_total_;
-        m.generated_tokens_total = generated_tokens_total_;
-        m.ephemeral_cache_hints  = ephemeral_cache_hints_;
-        m.slots                  = slot_snapshots_;
+        m.requests_total            = requests_total_;
+        m.prompt_tokens_total       = prompt_tokens_total_;
+        m.generated_tokens_total    = generated_tokens_total_;
+        m.ephemeral_cache_hints     = ephemeral_cache_hints_;
+        m.prefill_interleaves_total = prefill_interleaves_total_;
+        m.active_draft_n_max        = active_draft_n_max_;
+        m.slots                     = slot_snapshots_;
+
+        uint32_t act = 0u;
+        double   agg_tps = 0.0;
+        for (const auto& s : slot_snapshots_) {
+            if (s.phase != SlotPhase::Idle) {
+                ++act;
+                if (s.phase == SlotPhase::Decode) {
+                    agg_tps += s.decode_tok_per_s;
+                }
+            }
+        }
+        m.active_slots               = act;
+        m.aggregate_decode_tok_per_s = agg_tps;
+
+        m.thermal_throttle_level  = cached_health_.level;
+        m.thermal_throttle_active = cached_health_.throttled();
+        m.max_temp_c              = cached_health_.last_reading.max_temp_c;
+        m.temp_available          = cached_health_.last_reading.temp_available;
+        m.vram_pressure_ratio     = cached_health_.last_reading.vram_pressure_ratio;
+        m.vram_pressure_available = cached_health_.last_reading.vram_available;
 
         const auto& tel = cached_tel_;
         m.spec_steps_total = (tel.spec_steps >= spec_steps_offset_)
@@ -1016,6 +1574,9 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         m.spec_accepted_tokens_total = (tel.spec_accepted_tokens >= spec_accepted_offset_)
                                            ? (tel.spec_accepted_tokens - spec_accepted_offset_)
                                            : tel.spec_accepted_tokens;
+        m.batched_decode_steps_total = (tel.batched_decode_steps_total >= batched_decode_offset_)
+                                           ? (tel.batched_decode_steps_total - batched_decode_offset_)
+                                           : tel.batched_decode_steps_total;
         m.kv_blocks_used         = tel.kv_blocks_used;
         m.kv_blocks_total        = tel.kv_blocks_total;
         m.prompt_cache_hits      = tel.prompt_cache_hits;

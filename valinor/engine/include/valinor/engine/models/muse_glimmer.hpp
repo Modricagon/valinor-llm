@@ -39,7 +39,11 @@ public:
 
     [[nodiscard]] core::Result<StepOutput> prefill(const ForwardRequest& req) override;
 
+    [[nodiscard]] core::Result<PrefillSliceOutput> prefill_slice(const PrefillSliceRequest& req) override;
+
     [[nodiscard]] core::Result<StepOutput> decode_step(const ForwardRequest& req) override;
+
+    [[nodiscard]] core::Result<BatchDecodeOutput> decode_batch(const BatchDecodeRequest& req) override;
 
     [[nodiscard]] core::Result<StepOutput> verify_tree(
         uint32_t seq_id,
@@ -56,6 +60,14 @@ public:
         std::span<const int32_t> history_tokens) override;
 
     [[nodiscard]] core::Result<std::vector<float>> get_last_logits_f32() const override;
+
+    // On-demand full-vocab logit gather for per-slot CpuFallbackSampler (DRY/XTC/logit_bias/logprobs).
+    [[nodiscard]] core::Result<std::vector<float>> fetch_current_logits_f32(uint32_t T_lm = 1u) {
+        if (auto st = gather_full_logits_from_ranks(T_lm); !st.ok()) {
+            return st;
+        }
+        return last_logits_f32_;
+    }
 
     void reset_graphs() noexcept override;
     void clear_kv() noexcept override;
@@ -196,6 +208,7 @@ private:
         runtime::VramArena                      arena{};
         kv::KvPoolBuffers                       kv_pools{};
         runtime::StepParamsBuffer               step_params{};
+        runtime::BatchStepParamsBuffer          batch_step_params{};
         runtime::GraphCache                     graph_cache{};
 
         // Repacked model weights inside VramArena::StaticWeights
@@ -238,6 +251,7 @@ private:
         int32_t*                                history_tokens_dev = nullptr; // [max_ctx]
         int32_t*                                compact_slots_dev  = nullptr; // [16] dedicated async compact slots
         kernels::KvCompactLayerDesc*            compact_layers_dev = nullptr; // [n_layers] static layer descriptors for 1-launch compaction
+        runtime::BatchSlotSampleMeta*           batch_sample_meta_dev = nullptr; // [kMaxParallelSlots] per-slot sampling metadata
         runtime::HipPinnedBuffer                meta_pinned{};
         runtime::HipPinnedBuffer                compact_slots_pinned{};       // Dedicated 64B pinned staging (zero sync!)
 
@@ -336,6 +350,11 @@ private:
     [[nodiscard]] core::Status pre_prefetch_overflow_ffn_for_decode(RankState& rs);
 
     [[nodiscard]] core::Status gather_full_logits_from_ranks(uint32_t T_lm);
+    [[nodiscard]] core::Status apply_kv_cow_copies(std::span<const kv::BlockCopyOp> copies);
+    [[nodiscard]] core::Status record_single_gpu_batch_decode(
+        RankState& rs,
+        uint32_t B,
+        uint32_t max_n_kv_hint);
 
     bool                                        loaded_              = false;
     EngineLoadConfig                            load_cfg_{};
@@ -351,6 +370,7 @@ private:
 
     // Rank-0 sampling & multi-rank VTopK merge handles
     runtime::CoherentMailboxBuffer              mailbox_{};
+    runtime::BatchDecodeMailboxBuffer           batch_mailbox_{};
     runtime::HipPinnedBuffer                    host_embd_pinned_{}; // Shared GPU-mapped pinned token_embd.weight (--host-embed)
     runtime::HipPinnedBuffer                    vtopk_merged_pinned_{};
     runtime::HipPinnedBuffer                    vtopk_ptr_table_pinned_{};
@@ -358,6 +378,7 @@ private:
 
     uint64_t                                    prefill_tokens_total_      = 0;
     uint64_t                                    decode_steps_total_        = 0;
+    uint64_t                                    batched_decode_steps_total_ = 0;
     uint64_t                                    prefix_reused_total_       = 0;
     uint64_t                                    spec_steps_                = 0;
     uint64_t                                    spec_accepted_tokens_      = 0;
@@ -374,6 +395,13 @@ private:
     runtime::PrefillScratchConfig               prefill_scratch_cfg_{};
     uint32_t                                    max_batch_tokens_          = 512u;
     uint32_t                                    max_lm_tokens_             = 16u;
+    uint32_t                                    max_parallel_slots_        = 1u;
+    std::vector<int32_t>                        batch_tokens_host_;
+    std::vector<int32_t>                        batch_full_bt_host_;
+    std::vector<int32_t>                        batch_swa_bt_host_;
+    std::vector<int32_t>                        batch_history_host_;
+    std::vector<uint32_t>                       batch_grammar_host_;
+    std::vector<runtime::BatchSlotSampleMeta>   batch_sample_meta_host_;
 
     IDrafter*                                   drafter_                  = nullptr;
     spec::GrammarMatcher*                       grammar_matcher_          = nullptr;

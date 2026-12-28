@@ -102,6 +102,19 @@ struct GrammarBitmaskParams {
     const runtime::HipStream& stream,
     const GrammarBitmaskParams& params);
 
+struct GrammarBitmaskBatchedParams {
+    float*                          logits_f32       = nullptr; // [B, vocab_local] FP32
+    const runtime::BatchStepParams* batch_params_dev = nullptr; // Reads sample_meta_dev[b] & grammar_masks_dev
+    uint32_t                        B                = 0;       // 1..32
+    uint32_t                        vocab_local      = 0;
+    uint32_t                        vocab_offset     = 0;
+    uint32_t                        vocab_total      = 0;       // 0 => vocab_offset + vocab_local
+};
+
+[[nodiscard]] core::Status launch_apply_grammar_bitmask_batched(
+    const runtime::HipStream& stream,
+    const GrammarBitmaskBatchedParams& params);
+
 // ---------------------------------------------------------------------------
 // 3. tp_vtopk — Split-Row Exact Top-K (K <= 256) + Exact LSE + Max Logit
 // ---------------------------------------------------------------------------
@@ -181,5 +194,21 @@ struct DfsSampleParams {
 [[nodiscard]] core::Status launch_gpu_dfs_reject_sample(
     const runtime::HipStream& stream,
     const DfsSampleParams& params);
+
+// ---------------------------------------------------------------------------
+// 5. k_gpu_batch_sample — Single-Workgroup On-GPU Batched Multi-Slot Sampler (B = 1..32)
+//    Applies per-slot penalties, temperature, top_k/min_p/top_p, Philox Gumbel-Max,
+//    and publishes all B sampled tokens to BatchDecodeMailbox (zero hipStreamSynchronize!)
+// ---------------------------------------------------------------------------
+struct BatchSampleParams {
+    const VTopKRow*                 vtopk_dev        = nullptr; // [B] merged global Top-K + LSE per slot
+    const runtime::BatchStepParams* batch_params_dev = nullptr; // Device BatchStepParams (step_seq, sample_meta_dev, history_tokens_dev, mailbox_dev)
+    runtime::BatchDecodeMailbox*    mailbox_dev      = nullptr; // Optional override (falls back to batch_params_dev->mailbox_dev)
+    uint32_t                        B                = 1;       // Active batch size (1..32)
+};
+
+[[nodiscard]] core::Status launch_gpu_batch_sample(
+    const runtime::HipStream& stream,
+    const BatchSampleParams& params);
 
 } // namespace valinor::engine::kernels

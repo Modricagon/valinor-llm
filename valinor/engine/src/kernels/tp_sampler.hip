@@ -349,6 +349,73 @@ __global__ void k_apply_grammar_bitmask(
     }
 }
 
+__launch_bounds__(kTpThreads)
+__global__ void k_apply_grammar_bitmask_batched(
+    float* __restrict__ logits_f32,
+    const runtime::BatchStepParams* __restrict__ batch_params_dev,
+    uint32_t vocab_local,
+    uint32_t vocab_offset,
+    uint32_t vocab_total) {
+    __shared__ uint32_t s_wave_or[kTpWaves];
+
+    if (batch_params_dev == nullptr ||
+        batch_params_dev->sample_meta_dev == nullptr ||
+        batch_params_dev->grammar_masks_dev == nullptr) {
+        return;
+    }
+
+    const uint32_t b = blockIdx.x;
+    const runtime::BatchSlotSampleMeta& meta = batch_params_dev->sample_meta_dev[b];
+    if (meta.use_grammar_mask == 0u) {
+        return;
+    }
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t wave_id = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+
+    const uint32_t* mask_row  = batch_params_dev->grammar_masks_dev + meta.grammar_offset_u32;
+    const uint32_t  eff_total = (vocab_total > 0u) ? vocab_total : (vocab_offset + vocab_local);
+    const uint32_t  n_words   = (eff_total + 31u) >> 5u;
+    const uint32_t  rem_bits  = eff_total & 31u;
+
+    uint32_t local_or = 0u;
+    for (uint32_t w = tid; w < n_words; w += kTpThreads) {
+        uint32_t word = mask_row[w];
+        if (rem_bits > 0u && w + 1u == n_words) {
+            word &= ((1u << rem_bits) - 1u);
+        }
+        local_or |= word;
+    }
+    local_or |= __shfl_xor(local_or, 16);
+    local_or |= __shfl_xor(local_or, 8);
+    local_or |= __shfl_xor(local_or, 4);
+    local_or |= __shfl_xor(local_or, 2);
+    local_or |= __shfl_xor(local_or, 1);
+    if (lane == 0u) {
+        s_wave_or[wave_id] = local_or;
+    }
+    __syncthreads();
+
+    uint32_t any_allowed = 0u;
+    #pragma unroll
+    for (uint32_t w = 0u; w < kTpWaves; ++w) {
+        any_allowed |= s_wave_or[w];
+    }
+    if (any_allowed == 0u) {
+        return;
+    }
+
+    float* row = logits_f32 + static_cast<size_t>(b) * vocab_local;
+    for (uint32_t v = tid; v < vocab_local; v += kTpThreads) {
+        const uint32_t gtok = vocab_offset + v;
+        const uint32_t word = mask_row[gtok >> 5u];
+        if (((word >> (gtok & 31u)) & 1u) == 0u) {
+            row[v] = -INFINITY;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3a. k_vtopk_block_pass — Exact per-chunk Top-K (K <= 256) + Exact (max, sum_exp)
 // ---------------------------------------------------------------------------
@@ -1049,6 +1116,206 @@ __global__ void k_gpu_dfs_reject_sample(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 5. k_gpu_batch_sample — Single-Workgroup On-GPU Batched Multi-Slot Sampler
+// ---------------------------------------------------------------------------
+__launch_bounds__(kTpThreads)
+__global__ void k_gpu_batch_sample(
+    const VTopKRow* __restrict__ vtopk_rows,
+    const runtime::BatchStepParams* __restrict__ batch_params_dev,
+    runtime::BatchDecodeMailbox* __restrict__ mailbox_override,
+    uint32_t B) {
+    __shared__ float    s_logits[256];
+    __shared__ int32_t  s_ids[256];
+    __shared__ float    s_probs[256];
+    __shared__ float    s_wave_f[kTpWaves];
+    __shared__ int32_t  s_wave_i[kTpWaves];
+    __shared__ uint32_t s_kept;
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t wave_id = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+
+    const runtime::BatchSlotSampleMeta* metas = batch_params_dev->sample_meta_dev;
+    const int32_t* all_history                = batch_params_dev->history_tokens_dev;
+    runtime::BatchDecodeMailbox* mailbox      = (mailbox_override != nullptr)
+                                                    ? mailbox_override
+                                                    : batch_params_dev->mailbox_dev;
+    const uint64_t step_seq = batch_params_dev->step_seq;
+    const uint32_t eff_b    = (B <= runtime::kMaxParallelSlots) ? B : runtime::kMaxParallelSlots;
+
+    for (uint32_t b = 0u; b < eff_b; ++b) {
+        const VTopKRow& row = vtopk_rows[b];
+        const uint32_t  K   = (row.k < kVTopKMaxK) ? row.k : kVTopKMaxK;
+        if (K == 0u) {
+            if (tid == 0u && mailbox != nullptr) {
+                mailbox->sampled_tokens[b] = -1;
+            }
+            __syncthreads();
+            continue;
+        }
+
+        const float    temperature       = (metas != nullptr) ? metas[b].temperature : 0.0f;
+        const int32_t  top_k             = (metas != nullptr) ? metas[b].top_k : 0;
+        const float    top_p             = (metas != nullptr) ? metas[b].top_p : 1.0f;
+        const float    min_p             = (metas != nullptr) ? metas[b].min_p : 0.0f;
+        const float    repeat_penalty    = (metas != nullptr) ? metas[b].repeat_penalty : 1.0f;
+        const float    frequency_penalty = (metas != nullptr) ? metas[b].frequency_penalty : 0.0f;
+        const float    presence_penalty  = (metas != nullptr) ? metas[b].presence_penalty : 0.0f;
+        const uint32_t history_off       = (metas != nullptr) ? metas[b].history_offset : 0u;
+        const uint32_t history_len       = (metas != nullptr) ? metas[b].history_len : 0u;
+        const uint64_t rng_seed          = (metas != nullptr) ? metas[b].rng_seed : 0u;
+        const uint64_t rng_counter       = (metas != nullptr) ? metas[b].rng_counter : 0u;
+
+        const bool has_penalties =
+            (repeat_penalty != 1.0f) || (presence_penalty != 0.0f) || (frequency_penalty != 0.0f);
+
+        float   logit = -INFINITY;
+        int32_t tok   = INT_MAX;
+        if (tid < K) {
+            logit = row.logits[tid];
+            tok   = row.ids[tid];
+            if (has_penalties && tok >= 0 && isfinite(logit) && all_history != nullptr && history_len > 0u) {
+                const int32_t* hist = all_history + history_off;
+                uint32_t cnt = 0u;
+                for (uint32_t h = 0u; h < history_len; ++h) {
+                    if (hist[h] == tok) {
+                        ++cnt;
+                    }
+                }
+                if (cnt > 0u) {
+                    if (repeat_penalty != 1.0f) {
+                        logit = (logit > 0.0f) ? (logit / repeat_penalty) : (logit * repeat_penalty);
+                    }
+                    logit -= presence_penalty + frequency_penalty * static_cast<float>(cnt);
+                }
+            }
+        }
+        s_logits[tid] = logit;
+        s_ids[tid]    = tok;
+        __syncthreads();
+
+        if (has_penalties) {
+            bitonic_sort_256_desc(s_logits, s_ids);
+        }
+
+        if (temperature <= 0.0f) {
+            if (tid == 0u && mailbox != nullptr) {
+                mailbox->sampled_tokens[b] = s_ids[0];
+            }
+            __syncthreads();
+            continue;
+        }
+
+        const uint32_t active_k = (top_k > 0 && static_cast<uint32_t>(top_k) < K)
+                                      ? static_cast<uint32_t>(top_k)
+                                      : K;
+        const bool use_exact_lse =
+            !has_penalties && (temperature == 1.0f) && (top_k <= 0) &&
+            (top_p >= 1.0f) && (min_p <= 0.0f) && isfinite(row.lse);
+
+        float p_val = 0.0f;
+        if (use_exact_lse) {
+            if (tid < active_k && isfinite(s_logits[tid])) {
+                p_val = expf(s_logits[tid] - row.lse);
+            }
+            s_probs[tid] = p_val;
+            __syncthreads();
+        } else {
+            const float inv_t = 1.0f / temperature;
+            const float max_s = s_logits[0] * inv_t;
+            float       w     = 0.0f;
+            if (tid < active_k && isfinite(s_logits[tid])) {
+                w = expf(s_logits[tid] * inv_t - max_s);
+            }
+            const float sum_w   = block256_sum_det(w, s_wave_f);
+            const float inv_sum = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+            p_val               = w * inv_sum;
+            s_probs[tid]        = p_val;
+            __syncthreads();
+        }
+
+        if (tid == 0u) {
+            uint32_t kept = active_k;
+            if (min_p > 0.0f && kept > 1u) {
+                const float thresh = min_p * s_probs[0];
+                uint32_t    m      = 1u;
+                while (m < kept && s_probs[m] >= thresh) {
+                    ++m;
+                }
+                kept = m;
+            }
+            if (top_p > 0.0f && top_p < 1.0f && kept > 1u) {
+                float    cum = 0.0f;
+                uint32_t m   = 0u;
+                while (m < kept) {
+                    cum += s_probs[m];
+                    ++m;
+                    if (cum >= top_p) {
+                        break;
+                    }
+                }
+                kept = (m > 0u) ? m : 1u;
+            }
+            s_kept = kept;
+        }
+        __syncthreads();
+
+        const uint32_t kept = s_kept;
+        if (!use_exact_lse) {
+            const float pk       = (tid < kept) ? s_probs[tid] : 0.0f;
+            const float sum_kept = block256_sum_det(pk, s_wave_f);
+            const float inv_kept = (sum_kept > 0.0f) ? (1.0f / sum_kept) : 0.0f;
+            s_probs[tid]         = pk * inv_kept;
+            __syncthreads();
+        }
+
+        float   g_score = -INFINITY;
+        int32_t g_id    = INT_MAX;
+        if (tid < kept) {
+            const float p_use = s_probs[tid];
+            if (p_use > 0.0f) {
+                const float u = philox_uniform_f32_dev(rng_seed, rng_counter, 1024u + tid);
+                g_score       = logf(p_use) - logf(-logf(u));
+                g_id          = s_ids[tid];
+            }
+        }
+
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float   peer_s  = __shfl_xor(g_score, offset);
+            const int32_t peer_id = __shfl_xor(g_id, offset);
+            if (vtopk_better_dev(peer_s, peer_id, g_score, g_id)) {
+                g_score = peer_s;
+                g_id    = peer_id;
+            }
+        }
+        if (lane == 0u) {
+            s_wave_f[wave_id] = g_score;
+            s_wave_i[wave_id] = g_id;
+        }
+        __syncthreads();
+
+        if (tid == 0u && mailbox != nullptr) {
+            float   best_s  = -INFINITY;
+            int32_t best_id = s_ids[0];
+            #pragma unroll
+            for (uint32_t w = 0u; w < kTpWaves; ++w) {
+                if (vtopk_better_dev(s_wave_f[w], s_wave_i[w], best_s, best_id)) {
+                    best_s  = s_wave_f[w];
+                    best_id = s_wave_i[w];
+                }
+            }
+            mailbox->sampled_tokens[b] = best_id;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u && mailbox != nullptr) {
+        runtime::batch_mailbox_publish_device(mailbox, step_seq, eff_b, 0u);
+    }
+}
+
 core::Status check_tp_launch(const char* name) {
     const hipError_t err = hipGetLastError();
     if (err == hipSuccess) {
@@ -1131,6 +1398,27 @@ core::Status hip_launch_apply_grammar_bitmask(
         params.vocab_total,
         params.bitmask_stride_words);
     return check_tp_launch("k_apply_grammar_bitmask");
+}
+
+core::Status hip_launch_apply_grammar_bitmask_batched(
+    const runtime::HipStream& stream,
+    const GrammarBitmaskBatchedParams& params) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_apply_grammar_bitmask_batched,
+        dim3(params.B, 1u, 1u),
+        dim3(kTpThreads, 1u, 1u),
+        0,
+        stream.native_handle(),
+        params.logits_f32,
+        params.batch_params_dev,
+        params.vocab_local,
+        params.vocab_offset,
+        params.vocab_total);
+    return check_tp_launch("k_apply_grammar_bitmask_batched");
 }
 
 core::Status hip_launch_tp_vtopk_local(
@@ -1227,6 +1515,26 @@ core::Status hip_launch_gpu_dfs_reject_sample(
         params.rng_seed,
         params.rng_counter);
     return check_tp_launch("k_gpu_dfs_reject_sample");
+}
+
+core::Status hip_launch_gpu_batch_sample(
+    const runtime::HipStream& stream,
+    const BatchSampleParams& params) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_gpu_batch_sample,
+        dim3(1u, 1u, 1u),
+        dim3(kTpThreads, 1u, 1u),
+        0,
+        stream.native_handle(),
+        params.vtopk_dev,
+        params.batch_params_dev,
+        params.mailbox_dev,
+        params.B);
+    return check_tp_launch("k_gpu_batch_sample");
 }
 
 } // namespace valinor::engine::kernels::detail

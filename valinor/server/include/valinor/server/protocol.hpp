@@ -1,8 +1,10 @@
 #pragma once
 
+#include "valinor/core/health_guard.hpp"
 #include "valinor/core/result.hpp"
 #include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
+#include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
 #include "valinor/server/output_parser.hpp"
 #include "valinor/server/reconfigure.hpp"
@@ -38,6 +40,7 @@ struct InferenceRequest {
     std::string                                request_id;
     std::string                                model;
     std::string                                api_key_name             = "anonymous";
+    ApiKeyPriority                             priority                 = ApiKeyPriority::Normal;
     bool                                       stream                   = false;
     bool                                       is_chat                  = true;
     std::string                                raw_prompt;
@@ -118,6 +121,19 @@ struct ServerMetricsSnapshot {
     uint64_t                  prompt_cache_evictions     = 0u;
     uint64_t                  ephemeral_cache_hints      = 0u;
     uint64_t                  queued_requests            = 0u;
+    uint32_t                  active_slots               = 0u;
+    uint32_t                  active_draft_n_max         = 0u;
+    uint32_t                  decode_deadline_ms         = 0u;
+    double                    aggregate_decode_tok_per_s = 0.0;
+    core::ThrottleLevel       thermal_throttle_level     = core::ThrottleLevel::Normal;
+    bool                      thermal_throttle_active    = false;
+    double                    max_temp_c                 = 0.0;
+    bool                      temp_available             = false;
+    double                    vram_pressure_ratio        = 0.0;
+    bool                      vram_pressure_available    = false;
+    uint64_t                  quota_rejections_total     = 0u;
+    uint64_t                  batched_decode_steps_total = 0u;
+    uint64_t                  prefill_interleaves_total  = 0u;
     std::vector<SlotSnapshot> slots;
     std::optional<engine::bench::RooflineSnapshot> roofline_profile;
 };

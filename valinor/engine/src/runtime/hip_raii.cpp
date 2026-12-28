@@ -1394,4 +1394,56 @@ core::Status StepParamsBuffer::upload_async(const HipStream& stream) {
     return device_.copy_from_host_async(pinned_.host_ptr(), sizeof(StepParams), stream, 0);
 }
 
+core::Result<BatchDecodeMailboxBuffer> BatchDecodeMailboxBuffer::create() {
+    auto pinned = HipPinnedBuffer::allocate(sizeof(BatchDecodeMailbox), kCoherentPinnedMallocFlags);
+    if (!pinned.ok()) {
+        return pinned.status();
+    }
+    BatchDecodeMailboxBuffer out;
+    out.buf_ = std::move(pinned.value());
+    std::memset(out.buf_.host_ptr(), 0, sizeof(BatchDecodeMailbox));
+    return out;
+}
+
+core::Status BatchDecodeMailboxBuffer::wait_for_seq(
+    uint64_t target_seq,
+    std::chrono::milliseconds timeout,
+    const HipStream* flush_stream) const noexcept {
+    if (flush_stream != nullptr) {
+        flush_stream->flush();
+    }
+    return batch_mailbox_wait_for_seq(host_ptr(), target_seq, timeout);
+}
+
+core::Result<BatchStepParamsBuffer> BatchStepParamsBuffer::create(
+    int device_id,
+    bool allocate_static_device_copy) {
+    auto pinned = HipPinnedBuffer::allocate(sizeof(BatchStepParams));
+    if (!pinned.ok()) {
+        return pinned.status();
+    }
+    BatchStepParamsBuffer out;
+    out.pinned_ = std::move(pinned.value());
+    *out.pinned_.host_as<BatchStepParams>() = BatchStepParams{};
+
+    if (allocate_static_device_copy) {
+        auto dev = HipDeviceBuffer::allocate(sizeof(BatchStepParams), device_id);
+        if (!dev.ok()) {
+            return dev.status();
+        }
+        out.device_ = std::move(dev.value());
+    }
+    return out;
+}
+
+core::Status BatchStepParamsBuffer::upload_async(const HipStream& stream) {
+    if (!pinned_.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "BatchStepParamsBuffer not initialized");
+    }
+    if (!device_.valid()) {
+        return core::Status::Ok();
+    }
+    return device_.copy_from_host_async(pinned_.host_ptr(), sizeof(BatchStepParams), stream, 0);
+}
+
 } // namespace valinor::engine::runtime

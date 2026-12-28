@@ -159,4 +159,32 @@ struct QkvPrepParams {
     const runtime::HipStream& stream,
     const QkvPrepParams& params);
 
+struct QkvPrepBatchedParams {
+    const void*                     q_in_f16         = nullptr; // [B, n_head_q, head_dim] FP16 (may alias q_out_f16)
+    const void*                     k_in_f16         = nullptr; // [B, n_head_kv, head_dim] FP16
+    const void*                     v_in_f16         = nullptr; // [B, n_head_kv, head_dim] FP16
+    void*                           q_out_f16        = nullptr; // [B, n_head_q, head_dim] FP16
+    void*                           k_pool           = nullptr; // Paged K pool (k_dtype)
+    void*                           v_pool           = nullptr; // Paged V pool (v_dtype)
+    const float*                    q_norm_w_f32     = nullptr; // Optional [head_dim] FP32
+    const float*                    k_norm_w_f32     = nullptr; // Optional [head_dim] FP32
+    const runtime::BatchStepParams* batch_params_dev = nullptr; // Device BatchStepParams (positions, write pages/offsets)
+    uint32_t                        B                = 0;       // Active batch size (1..32)
+    uint32_t                        n_head_q         = 0;
+    uint32_t                        n_head_kv        = 0;
+    uint32_t                        head_dim         = 0;       // Multiple of 32, <= 512
+    uint32_t                        rope_dim         = 0;       // Even, <= head_dim (0 => head_dim)
+    bool                            is_swa           = false;   // Selects swa_write_pages vs full_write_pages
+    float                           rms_eps          = 1e-6f;
+    float                           freq_base        = 10000.0f;
+    float                           freq_scale       = 1.0f;
+    RopeMode                        rope_mode        = RopeMode::NeoX;
+    KvDtype                         k_dtype          = KvDtype::F16;
+    KvDtype                         v_dtype          = KvDtype::F16;
+};
+
+[[nodiscard]] core::Status launch_qkv_prep_batched(
+    const runtime::HipStream& stream,
+    const QkvPrepBatchedParams& params);
+
 } // namespace valinor::engine::kernels

@@ -88,6 +88,7 @@ struct EngineLoadConfig {
     runtime::WorldConfig  world               = runtime::WorldConfig::single_gpu(0);
     uint32_t              max_ctx             = 4096u;
     uint32_t              max_prefill_chunk   = 512u;
+    uint32_t              max_parallel_slots  = 1u; // Pre-allocated concurrent slots in [1, 32] (ZERO mid-loop hipMalloc!)
     kernels::KvDtype      kv_k_dtype          = kernels::KvDtype::F16;
     kernels::KvDtype      kv_v_dtype          = kernels::KvDtype::F16;
     KvBackingMode         kv_backing          = KvBackingMode::Vram;
@@ -127,6 +128,46 @@ struct StepOutput {
     uint64_t                                                    step_seq              = 0;
 };
 
+struct BatchDecodeItem {
+    uint32_t                  seq_id   = 0;
+    int32_t                   token_id = 0;
+    SamplingConfig            sampling{};
+    std::span<const uint32_t> grammar_bitmask; // Optional per-slot allowed-token bitmask
+    std::span<const int32_t>  history_tokens;  // Optional per-slot recent tokens for penalties
+};
+
+struct BatchDecodeRequest {
+    std::span<const BatchDecodeItem> items;
+};
+
+struct BatchDecodeOutput {
+    std::vector<int32_t>  next_tokens;
+    std::vector<uint32_t> seq_lens_after;
+    uint64_t              step_seq = 0;
+};
+
+struct PrefillSliceRequest {
+    uint32_t                  seq_id           = 0;
+    std::span<const int32_t>  full_prompt_tokens;
+    uint32_t                  cursor           = 0;    // Starting token index into full_prompt_tokens
+    uint32_t                  max_slice_tokens = 512u; // 0 => full remaining prompt
+    SamplingConfig            sampling{};
+    bool                      capture_taps     = false;
+    bool                      use_prefix_cache = true;
+    std::span<const uint32_t> grammar_bitmask;
+    std::span<const int32_t>  history_tokens;
+};
+
+struct PrefillSliceOutput {
+    uint32_t new_cursor            = 0;
+    uint32_t prefix_matched_tokens = 0;
+    uint32_t prefilled_tokens      = 0;
+    bool     completed             = false;
+    int32_t  next_token            = -1;
+    uint32_t seq_len_after         = 0;
+    uint64_t step_seq              = 0;
+};
+
 struct RunnerTelemetry {
     uint64_t                           prefill_tokens_total      = 0;
     uint64_t                           decode_steps_total        = 0;
@@ -144,6 +185,8 @@ struct RunnerTelemetry {
     uint64_t                           kv_compact_launches       = 0;
     uint32_t                           kv_blocks_used            = 0;
     uint32_t                           kv_blocks_total           = 0;
+    uint32_t                           kv_blocks_reclaimable     = 0;
+    uint64_t                           batched_decode_steps_total = 0;
     uint64_t                           prompt_cache_entries      = 0;
     uint64_t                           prompt_cache_hits         = 0;
     uint64_t                           prompt_cache_evictions    = 0;
@@ -179,6 +222,62 @@ public:
     [[nodiscard]] virtual core::Result<StepOutput> prefill(const ForwardRequest& req) = 0;
 
     [[nodiscard]] virtual core::Result<StepOutput> decode_step(const ForwardRequest& req) = 0;
+
+    // Batched multi-slot decode across B = 1..32 sequences in a single forward pass.
+    // Default implementation provides a clean sequential fallback for CPU/mock runners.
+    [[nodiscard]] virtual core::Result<BatchDecodeOutput> decode_batch(const BatchDecodeRequest& req) {
+        BatchDecodeOutput out;
+        out.next_tokens.reserve(req.items.size());
+        out.seq_lens_after.reserve(req.items.size());
+        for (const auto& item : req.items) {
+            ForwardRequest f{};
+            f.seq_id           = item.seq_id;
+            const int32_t tok  = item.token_id;
+            f.tokens           = std::span<const int32_t>(&tok, 1);
+            f.sampling         = item.sampling;
+            f.capture_taps     = false;
+            f.use_prefix_cache = false;
+            f.grammar_bitmask  = item.grammar_bitmask;
+            f.history_tokens   = item.history_tokens;
+            auto step = decode_step(f);
+            if (!step.ok()) {
+                return step.status();
+            }
+            out.next_tokens.push_back(step.value().next_token);
+            out.seq_lens_after.push_back(step.value().seq_len_after);
+            out.step_seq = step.value().step_seq;
+        }
+        return out;
+    }
+
+    // Bounded chunked prefill slice for prefill/decode interleaving (--decode-deadline-ms).
+    // Default implementation executes full prefill in one call; GPU runners override for true chunked slicing.
+    [[nodiscard]] virtual core::Result<PrefillSliceOutput> prefill_slice(const PrefillSliceRequest& req) {
+        if (req.full_prompt_tokens.empty()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "prefill_slice: empty prompt");
+        }
+        ForwardRequest f{};
+        f.seq_id           = req.seq_id;
+        f.tokens           = req.full_prompt_tokens;
+        f.sampling         = req.sampling;
+        f.capture_taps     = req.capture_taps;
+        f.use_prefix_cache = req.use_prefix_cache;
+        f.grammar_bitmask  = req.grammar_bitmask;
+        f.history_tokens   = req.history_tokens;
+        auto res = prefill(f);
+        if (!res.ok()) {
+            return res.status();
+        }
+        PrefillSliceOutput out{};
+        out.new_cursor            = static_cast<uint32_t>(req.full_prompt_tokens.size());
+        out.prefix_matched_tokens = res.value().prefix_matched_tokens;
+        out.prefilled_tokens      = res.value().prefilled_tokens;
+        out.completed             = true;
+        out.next_token            = res.value().next_token;
+        out.seq_len_after         = res.value().seq_len_after;
+        out.step_seq              = res.value().step_seq;
+        return out;
+    }
 
     [[nodiscard]] virtual core::Result<StepOutput> verify_tree(
         uint32_t seq_id,

@@ -97,6 +97,32 @@ core::Status launch_apply_grammar_bitmask(
 #endif
 }
 
+core::Status launch_apply_grammar_bitmask_batched(
+    const runtime::HipStream& stream,
+    const GrammarBitmaskBatchedParams& params) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_apply_grammar_bitmask_batched: invalid HipStream");
+    }
+    if (params.B == 0u || params.vocab_local == 0u) {
+        return core::Status::Ok();
+    }
+    if (params.B > runtime::kMaxParallelSlots) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_apply_grammar_bitmask_batched: B exceeds kMaxParallelSlots");
+    }
+    if (params.logits_f32 == nullptr || params.batch_params_dev == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_apply_grammar_bitmask_batched: null pointer");
+    }
+    return detail::hip_launch_apply_grammar_bitmask_batched(stream, params);
+#else
+    (void)stream;
+    (void)params;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_apply_grammar_bitmask_batched requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 core::Status launch_tp_vtopk_local(
     const runtime::HipStream& stream,
     const VTopKLocalParams& params) {
@@ -177,6 +203,29 @@ core::Status launch_gpu_dfs_reject_sample(
     return core::Status::Error(
         core::ErrorCode::UnsupportedHardware,
         "launch_gpu_dfs_reject_sample requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status launch_gpu_batch_sample(
+    const runtime::HipStream& stream,
+    const BatchSampleParams& params) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_gpu_batch_sample: invalid HipStream");
+    }
+    if (params.B == 0u || params.B > runtime::kMaxParallelSlots) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_gpu_batch_sample: B must be in [1, 32]");
+    }
+    if (params.vtopk_dev == nullptr || params.batch_params_dev == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_gpu_batch_sample: null vtopk_dev or batch_params_dev");
+    }
+    return detail::hip_launch_gpu_batch_sample(stream, params);
+#else
+    (void)stream;
+    (void)params;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_gpu_batch_sample requires VALINOR_ENABLE_HIP=ON");
 #endif
 }
 

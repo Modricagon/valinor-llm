@@ -67,7 +67,10 @@ struct LiveTestServer {
     }
 };
 
-std::unique_ptr<LiveTestServer> start_toy_muse_server(const std::string& tag) {
+std::unique_ptr<LiveTestServer> start_toy_muse_server(
+    const std::string& tag,
+    uint32_t num_slots = 1u,
+    uint32_t decode_deadline_ms = 0u) {
     auto srv      = std::make_unique<LiveTestServer>();
     srv->temp_dir = make_temp_dir(tag);
     srv->model_path = srv->temp_dir / "toy_muse.gguf";
@@ -122,7 +125,8 @@ std::unique_ptr<LiveTestServer> start_toy_muse_server(const std::string& tag) {
     engine::EngineLoadConfig lcfg{};
     lcfg.model_path         = srv->model_path;
     lcfg.world              = engine::runtime::WorldConfig::single_gpu(dev_id, arch);
-    lcfg.max_ctx            = 1024u;
+    lcfg.max_ctx            = 1024u * std::max<uint32_t>(1u, num_slots > 1u ? 2u : 1u);
+    lcfg.max_parallel_slots = num_slots;
     lcfg.kv_k_dtype         = engine::kernels::KvDtype::F16;
     lcfg.kv_v_dtype         = engine::kernels::KvDtype::F16;
     lcfg.enable_graphs      = true;
@@ -156,6 +160,7 @@ std::unique_ptr<LiveTestServer> start_toy_muse_server(const std::string& tag) {
     rc.dev_reconfigure_enabled = false;
     rc.default_temp            = 0.0f;
     rc.draft_n_max             = 8u;
+    rc.decode_deadline_ms      = decode_deadline_ms;
     srv->runtime_store.reset(rc);
 
     // Seed initial API key file
@@ -164,7 +169,7 @@ std::unique_ptr<LiveTestServer> start_toy_muse_server(const std::string& tag) {
 
     SchedulerConfig scfg{};
     scfg.model_id             = "Toy-Muse-Q4K";
-    scfg.num_slots            = 1u;
+    scfg.num_slots            = num_slots;
     scfg.enable_grammar_cache = true;
     srv->scheduler = std::make_unique<ServerScheduler>(
         scfg,
@@ -671,4 +676,103 @@ TEST_CASE("WP1.8 Layer 4 E2E: Multi-protocol ValinorHttpServer + Toy-Muse + Toy-
         }
         CHECK(drained);
     }
+}
+
+TEST_CASE("WP1B.3 Layer 4 GPU E2E: Live --parallel 8 Multi-Slot HTTP/SSE Server With Exact Greedy Parity vs S=1") {
+    auto srv = start_toy_muse_server("parallel8", /*num_slots=*/8u, /*decode_deadline_ms=*/20u);
+    const httplib::Headers auth = {{"Authorization", "Bearer sk-alice-e2e-key"}};
+
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // 1. Capture deterministic S=1 baseline text for 8 distinct prompts (draft_n_max=0 T=1 AND draft_n_max=8 T=16)
+    constexpr int kSlots = 8;
+    std::vector<std::string> prompts(kSlots);
+    std::vector<std::string> solo_draft(kSlots);
+    std::vector<std::string> solo_nodraft(kSlots);
+    for (int i = 0; i < kSlots; ++i) {
+        prompts[i] = "Beta-" + std::to_string(i * 29 + 13) + " Valinor clean-room batched decode slot check";
+        const nlohmann::json body{
+            {"model", "Toy-Muse-Q4K"},
+            {"prompt", prompts[i]},
+            {"max_tokens", 10},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto r = cli.Post("/v1/completions", auth, body.dump(), "application/json");
+        REQUIRE(r != nullptr);
+        REQUIRE(r->status == 200);
+        solo_draft[i] = nlohmann::json::parse(r->body)["choices"][0]["text"].get<std::string>();
+    }
+    {
+        auto rc = srv->runtime_store.snapshot();
+        rc.draft_n_max = 0u;
+        srv->runtime_store.reset(rc);
+        for (int i = 0; i < kSlots; ++i) {
+            const nlohmann::json body{
+                {"model", "Toy-Muse-Q4K"},
+                {"prompt", prompts[i]},
+                {"max_tokens", 10},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r = cli.Post("/v1/completions", auth, body.dump(), "application/json");
+            REQUIRE(r != nullptr);
+            REQUIRE(r->status == 200);
+            solo_nodraft[i] = nlohmann::json::parse(r->body)["choices"][0]["text"].get<std::string>();
+            INFO("slot=", i, " solo_draft=", solo_draft[i], " solo_nodraft=", solo_nodraft[i]);
+            CHECK(solo_nodraft[i] == solo_draft[i]);
+        }
+        rc.draft_n_max = 8u;
+        srv->runtime_store.reset(rc);
+    }
+
+    // 2. Fire all 8 prompts simultaneously over streaming SSE & non-streaming HTTP!
+    std::vector<std::string> concurrent_outputs(kSlots);
+    std::atomic<int> ok_count{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kSlots);
+    for (int i = 0; i < kSlots; ++i) {
+        threads.emplace_back([&, i]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            c.set_connection_timeout(10);
+            c.set_read_timeout(30);
+            const nlohmann::json body{
+                {"model", "Toy-Muse-Q4K"},
+                {"prompt", prompts[i]},
+                {"max_tokens", 10},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r = c.Post("/v1/completions", auth, body.dump(), "application/json");
+            if (r && r->status == 200) {
+                concurrent_outputs[i] = nlohmann::json::parse(r->body)["choices"][0]["text"].get<std::string>();
+                ok_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    CHECK(ok_count.load() == kSlots);
+
+    // Every slot's greedy output MUST match its solo S=1 baseline!
+    for (int i = 0; i < kSlots; ++i) {
+        INFO("slot=", i, " solo_draft=", solo_draft[i], " solo_nodraft=", solo_nodraft[i], " conc=", concurrent_outputs[i]);
+        CHECK_MESSAGE(concurrent_outputs[i] == solo_nodraft[i], "Greedy parity mismatch on concurrent slot " << i);
+    }
+
+    // Verify /api/snapshot reports 8 slots & /metrics exposes WP 1B.3 gauges/counters
+    auto snap = cli.Get("/api/snapshot", auth);
+    REQUIRE(snap != nullptr);
+    CHECK(snap->status == 200);
+    const auto sj = nlohmann::json::parse(snap->body);
+    CHECK(sj["slots"].size() == 8u);
+
+    auto met = cli.Get("/metrics");
+    REQUIRE(met != nullptr);
+    CHECK(met->status == 200);
+    CHECK(met->body.find("valinor_active_slots ") != std::string::npos);
+    CHECK(met->body.find("valinor_batched_decode_steps_total ") != std::string::npos);
 }

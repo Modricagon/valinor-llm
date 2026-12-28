@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace valinor::test_server {
@@ -200,6 +201,19 @@ public:
         on_prefill_hook_ = std::move(hook);
     }
 
+    void set_kv_block_override(uint32_t used, uint32_t total, uint32_t reclaimable) {
+        std::lock_guard<std::mutex> lk(mu_);
+        kv_override_active_      = true;
+        kv_used_override_        = used;
+        kv_total_override_       = total;
+        kv_reclaimable_override_ = reclaimable;
+    }
+
+    void clear_kv_block_override() {
+        std::lock_guard<std::mutex> lk(mu_);
+        kv_override_active_ = false;
+    }
+
     [[nodiscard]] core::Status load(const engine::EngineLoadConfig& cfg) override {
         std::lock_guard<std::mutex> lk(mu_);
         spec_.max_ctx = cfg.max_ctx;
@@ -227,7 +241,8 @@ public:
         }
 
         std::lock_guard<std::mutex> lk(mu_);
-        cursor_ = 0u;
+        seq_cursors_[req.seq_id] = 0u;
+        seq_lens_[req.seq_id]    = static_cast<uint32_t>(req.tokens.size());
 
         // Compute multi-turn prefix reuse against cached_prefix_ (at 16-token block granularity)
         uint32_t matched = 0u;
@@ -248,7 +263,7 @@ public:
             prompt_cache_entries_ = 1u;
         }
 
-        const int32_t next_tok = pick_next_token_locked(req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
+        const int32_t next_tok = pick_next_token_locked(req.seq_id, req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
         build_logits_locked(next_tok, req.grammar_bitmask);
 
         if (roofline_.is_enabled()) {
@@ -268,6 +283,81 @@ public:
         return out;
     }
 
+    [[nodiscard]] core::Result<engine::PrefillSliceOutput> prefill_slice(
+        const engine::PrefillSliceRequest& req) override {
+        prefill_slice_calls.fetch_add(1u, std::memory_order_relaxed);
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            hook = on_prefill_hook_;
+        }
+        if (hook) {
+            hook();
+        }
+        if (fail_prefill_.load(std::memory_order_acquire)) {
+            const auto ec = static_cast<core::ErrorCode>(fail_prefill_code_.load(std::memory_order_acquire));
+            return core::Status::Error(ec, "mock prefill error");
+        }
+        const uint32_t delay = step_delay_ms_.load(std::memory_order_acquire);
+        if (delay > 0u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint32_t total_len = static_cast<uint32_t>(req.full_prompt_tokens.size());
+        uint32_t cur = std::min(req.cursor, total_len);
+        uint32_t matched = 0u;
+        if (cur == 0u) {
+            seq_cursors_[req.seq_id] = 0u;
+            seq_lens_[req.seq_id]    = 0u;
+            if (req.use_prefix_cache && !cached_prefix_.empty()) {
+                const size_t common_lim = std::min(cached_prefix_.size(), req.full_prompt_tokens.size());
+                size_t i = 0u;
+                while (i < common_lim && cached_prefix_[i] == req.full_prompt_tokens[i]) {
+                    ++i;
+                }
+                matched = static_cast<uint32_t>((i / 16u) * 16u);
+                if (matched >= total_len && total_len > 0u) {
+                    matched = ((total_len - 1u) / 16u) * 16u;
+                }
+                if (matched > 0u) {
+                    ++prompt_cache_hits_;
+                    prefix_reused_total_ += matched;
+                    cur = matched;
+                    seq_lens_[req.seq_id] = matched;
+                }
+            }
+        }
+        const uint32_t rem = (total_len > cur) ? (total_len - cur) : 0u;
+        const uint32_t take = (req.max_slice_tokens == 0u || rem <= req.max_slice_tokens)
+                                  ? rem
+                                  : req.max_slice_tokens;
+        const uint32_t new_cur = cur + take;
+        seq_lens_[req.seq_id] = new_cur;
+        prefill_tokens_total_ += take;
+
+        const bool completed = (new_cur >= total_len);
+        if (completed && req.use_prefix_cache && req.full_prompt_tokens.size() >= 16u) {
+            cached_prefix_.assign(req.full_prompt_tokens.begin(), req.full_prompt_tokens.end());
+            prompt_cache_entries_ = 1u;
+        }
+
+        engine::PrefillSliceOutput out{};
+        out.new_cursor            = new_cur;
+        out.prefix_matched_tokens = matched;
+        out.prefilled_tokens      = take;
+        out.completed             = completed;
+        out.seq_len_after         = new_cur;
+        if (completed) {
+            const int32_t next_tok = pick_next_token_locked(
+                req.seq_id, req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
+            build_logits_locked(next_tok, req.grammar_bitmask);
+            out.next_token = next_tok;
+            out.step_seq   = ++step_seq_;
+        }
+        return out;
+    }
+
     [[nodiscard]] core::Result<engine::StepOutput> decode_step(const engine::ForwardRequest& req) override {
         if (fail_decode_.load(std::memory_order_acquire)) {
             return core::Status::Error(core::ErrorCode::InternalError, "mock decode error");
@@ -278,7 +368,7 @@ public:
         }
 
         std::lock_guard<std::mutex> lk(mu_);
-        const int32_t next_tok = pick_next_token_locked(req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
+        const int32_t next_tok = pick_next_token_locked(req.seq_id, req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
         build_logits_locked(next_tok, req.grammar_bitmask);
 
         if (roofline_.is_enabled()) {
@@ -294,6 +384,39 @@ public:
         return out;
     }
 
+    [[nodiscard]] core::Result<engine::BatchDecodeOutput> decode_batch(
+        const engine::BatchDecodeRequest& req) override {
+        if (fail_decode_.load(std::memory_order_acquire)) {
+            return core::Status::Error(core::ErrorCode::InternalError, "mock decode error");
+        }
+        const uint32_t delay = step_delay_ms_.load(std::memory_order_acquire);
+        if (delay > 0u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        }
+
+        const uint32_t bsz = static_cast<uint32_t>(req.items.size());
+        decode_batch_calls.fetch_add(1u, std::memory_order_relaxed);
+        uint32_t prev_max = max_batch_seen.load(std::memory_order_relaxed);
+        while (bsz > prev_max && !max_batch_seen.compare_exchange_weak(prev_max, bsz)) {}
+
+        std::lock_guard<std::mutex> lk(mu_);
+        engine::BatchDecodeOutput out{};
+        out.next_tokens.reserve(req.items.size());
+        out.seq_lens_after.reserve(req.items.size());
+        for (const auto& item : req.items) {
+            const int32_t next_tok = pick_next_token_locked(
+                item.seq_id, item.grammar_bitmask, item.sampling.rng_seed, item.sampling.rng_counter);
+            build_logits_locked(next_tok, item.grammar_bitmask);
+            out.next_tokens.push_back(next_tok);
+            const uint32_t new_len = ++seq_lens_[item.seq_id];
+            out.seq_lens_after.push_back(new_len);
+        }
+        ++batched_decode_steps_total_;
+        decode_steps_total_ += req.items.size();
+        out.step_seq = ++step_seq_;
+        return out;
+    }
+
     [[nodiscard]] core::Result<engine::StepOutput> verify_tree(
         uint32_t seq_id,
         const engine::DraftTree& tree,
@@ -303,7 +426,7 @@ public:
     }
 
     [[nodiscard]] core::Result<engine::StepOutput> verify_tree_with_constraints(
-        uint32_t /*seq_id*/,
+        uint32_t seq_id,
         const engine::DraftTree& tree,
         const engine::SamplingConfig& sampling,
         bool /*capture_taps*/,
@@ -327,7 +450,7 @@ public:
         engine::StepOutput out{};
         uint32_t accepted = 0u;
         for (uint32_t node = 0u; node < tree.n_nodes && accepted < engine::runtime::CoherentMailbox::kMaxAcceptedTokens; ++node) {
-            const int32_t target_tok = pick_next_token_locked(node_mask(node), sampling.rng_seed, sampling.rng_counter + node);
+            const int32_t target_tok = pick_next_token_locked(seq_id, node_mask(node), sampling.rng_seed, sampling.rng_counter + node);
             out.accepted_tokens[accepted] = target_tok;
             out.accepted_slots[accepted]  = static_cast<int32_t>(node);
             ++accepted;
@@ -359,6 +482,8 @@ public:
     void clear_kv() noexcept override {
         std::lock_guard<std::mutex> lk(mu_);
         cached_prefix_.clear();
+        seq_cursors_.clear();
+        seq_lens_.clear();
         prompt_cache_entries_ = 0u;
         kv_blocks_used_       = 0u;
         clear_kv_calls.fetch_add(1u, std::memory_order_relaxed);
@@ -371,7 +496,12 @@ public:
         clear_prefix_calls.fetch_add(1u, std::memory_order_relaxed);
     }
 
-    void free_seq(uint32_t) noexcept override {
+    void free_seq(uint32_t seq_id) noexcept override {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            seq_cursors_.erase(seq_id);
+            seq_lens_.erase(seq_id);
+        }
         free_seq_calls.fetch_add(1u, std::memory_order_relaxed);
     }
 
@@ -420,11 +550,19 @@ public:
         engine::RunnerTelemetry t{};
         t.prefill_tokens_total       = prefill_tokens_total_;
         t.decode_steps_total         = decode_steps_total_;
+        t.batched_decode_steps_total = batched_decode_steps_total_;
         t.prefix_reused_tokens_total = prefix_reused_total_;
         t.spec_steps                 = spec_steps_;
         t.spec_accepted_tokens       = spec_accepted_tokens_;
-        t.kv_blocks_used             = kv_blocks_used_;
-        t.kv_blocks_total            = 128u;
+        if (kv_override_active_) {
+            t.kv_blocks_used        = kv_used_override_;
+            t.kv_blocks_total       = kv_total_override_;
+            t.kv_blocks_reclaimable = kv_reclaimable_override_;
+        } else {
+            t.kv_blocks_used        = kv_blocks_used_;
+            t.kv_blocks_total       = 128u;
+            t.kv_blocks_reclaimable = (128u > kv_blocks_used_) ? (128u - kv_blocks_used_) : 0u;
+        }
         t.prompt_cache_entries       = prompt_cache_entries_;
         t.prompt_cache_hits          = prompt_cache_hits_;
         t.rank_vram                  = rank_vram_;
@@ -438,6 +576,9 @@ public:
     std::atomic<uint64_t> clear_kv_calls{0u};
     std::atomic<uint64_t> clear_prefix_calls{0u};
     std::atomic<uint64_t> free_seq_calls{0u};
+    std::atomic<uint64_t> prefill_slice_calls{0u};
+    std::atomic<uint64_t> decode_batch_calls{0u};
+    std::atomic<uint32_t> max_batch_seen{0u};
     std::atomic<uint32_t> loop_count{1u};
     std::atomic<bool>     drafter_attached{false};
     std::atomic<uint64_t> tree_config_updates{0u};
@@ -459,11 +600,13 @@ private:
     }
 
     int32_t pick_next_token_locked(
+        uint32_t seq_id,
         std::span<const uint32_t> mask,
         uint64_t seed,
         uint64_t counter) {
-        if (cursor_ < scripted_.size()) {
-            const int32_t cand = scripted_[cursor_++];
+        size_t& cur = seq_cursors_[seq_id];
+        if (cur < scripted_.size()) {
+            const int32_t cand = scripted_[cur++];
             if (bitmask_allows(mask, cand)) {
                 return cand;
             }
@@ -508,18 +651,24 @@ private:
     engine::ModelSpec                     spec_{};
     mutable std::mutex                    mu_;
     std::vector<int32_t>                  scripted_;
-    size_t                                cursor_               = 0u;
+    std::unordered_map<uint32_t, size_t>  seq_cursors_;
+    std::unordered_map<uint32_t, uint32_t> seq_lens_;
     std::vector<int32_t>                  cached_prefix_;
     std::vector<float>                    last_logits_;
     std::vector<engine::runtime::VramTelemetry> rank_vram_;
     engine::TreeConfig                    last_tree_cfg_{};
     engine::bench::RooflineProfiler       roofline_;
-    uint64_t                              prefill_tokens_total_ = 0u;
-    uint64_t                              decode_steps_total_   = 0u;
-    uint64_t                              prefix_reused_total_  = 0u;
-    uint64_t                              spec_steps_           = 0u;
-    uint64_t                              spec_accepted_tokens_ = 0u;
-    uint32_t                              kv_blocks_used_       = 0u;
+    uint64_t                              prefill_tokens_total_       = 0u;
+    uint64_t                              decode_steps_total_         = 0u;
+    uint64_t                              batched_decode_steps_total_ = 0u;
+    uint64_t                              prefix_reused_total_        = 0u;
+    uint64_t                              spec_steps_                 = 0u;
+    uint64_t                              spec_accepted_tokens_       = 0u;
+    uint32_t                              kv_blocks_used_             = 0u;
+    bool                                  kv_override_active_         = false;
+    uint32_t                              kv_used_override_           = 0u;
+    uint32_t                              kv_total_override_          = 128u;
+    uint32_t                              kv_reclaimable_override_    = 128u;
     uint64_t                              prompt_cache_entries_ = 0u;
     uint64_t                              prompt_cache_hits_    = 0u;
     uint64_t                              step_seq_             = 0u;

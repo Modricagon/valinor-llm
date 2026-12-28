@@ -1687,3 +1687,518 @@ TEST_CASE("GPU: gated k_paged_fa2_prefill_wmma_128x32 is bit-exact deterministic
         baseline.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kSpot0) * nHQ * D), baseline.end());
     CHECK(max_abs_diff_f16(got_spot, ref_spot_f16) < 8e-3f);
 }
+
+// ===========================================================================
+// WP 1B.3 Batched Multi-Slot Kernels (B = 1..32, All 36 (K_T, V_T) Pairs, Zero-Spill)
+// ===========================================================================
+TEST_CASE("WP1B.3 GPU: k_qkv_prep_batched + k_paged_fa2_decode_batched across B={1,2,4,8,16,32} & all 36 (K_T, V_T) pairs") {
+    const int dev_id = pick_gpu_device();
+    auto stream_res  = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream_res.ok());
+    HipStream& stream = stream_res.value();
+
+    uint32_t rng = 0x1B30ABCDu;
+
+    // A) Sweep B = {1, 2, 4, 8, 16, 32} with heterogeneous per-slot seq_lens, gated output,
+    //    both Full (with split-KV) and SWA ring, testing k_qkv_prep_batched + k_paged_fa2_decode_batched end-to-end!
+    for (const uint32_t B : {1u, 2u, 4u, 8u, 16u, 32u}) {
+        CAPTURE(B);
+        constexpr uint32_t nHQ  = 8u;
+        constexpr uint32_t nHKV = 2u;
+        constexpr uint32_t D    = 128u;
+        constexpr uint32_t kMaxBlksPerSeq = 12u; // Up to 192 tokens per slot
+
+        std::vector<uint32_t> seq_lens(B);
+        uint32_t total_phys_blocks = 0u;
+        uint32_t max_len = 0u;
+        for (uint32_t b = 0u; b < B; ++b) {
+            // Heterogeneous lengths spanning partial & multi-block boundaries
+            seq_lens[b] = 17u + ((b * 23u) % 140u);
+            max_len     = std::max(max_len, seq_lens[b]);
+            total_phys_blocks += (seq_lens[b] + kKvBlockSize - 1u) / kKvBlockSize;
+        }
+        const std::vector<int32_t> shuffled = make_shuffled_block_table(total_phys_blocks, 0x5100u + B);
+        std::vector<int32_t> packed_bt(static_cast<size_t>(B) * kMaxBlksPerSeq, -1);
+
+        const uint64_t k_blk_bytes = kv_block_bytes(KvDtype::F16, nHKV, D);
+        const uint64_t v_blk_bytes = kv_block_bytes(KvDtype::F16, nHKV, D);
+        std::vector<uint8_t> h_k_pool(static_cast<size_t>(k_blk_bytes * total_phys_blocks), 0u);
+        std::vector<uint8_t> h_v_pool(static_cast<size_t>(v_blk_bytes * total_phys_blocks), 0u);
+
+        auto bsp_res = BatchStepParamsBuffer::create(dev_id, true);
+        REQUIRE(bsp_res.ok());
+        BatchStepParamsBuffer& bsp = bsp_res.value();
+        BatchStepParams* hp = bsp.host_ptr();
+        *hp = BatchStepParams{};
+        hp->batch_size         = B;
+        hp->max_blocks_per_seq = kMaxBlksPerSeq;
+        hp->full_bt_stride     = kMaxBlksPerSeq;
+        hp->max_seq_len        = max_len;
+
+        std::vector<uint16_t> h_q_in(static_cast<size_t>(B) * nHQ * D);
+        std::vector<uint16_t> h_k_in(static_cast<size_t>(B) * nHKV * D);
+        std::vector<uint16_t> h_v_in(static_cast<size_t>(B) * nHKV * D);
+        std::vector<uint16_t> h_gate(static_cast<size_t>(B) * nHQ * D);
+        std::vector<float>    h_qn(D), h_kn(D);
+        for (float& w : h_qn) w = 0.8f + rand_f32(rng, 0.3f);
+        for (float& w : h_kn) w = 0.9f + rand_f32(rng, 0.3f);
+        for (auto& x : h_q_in) x = f32_to_f16(rand_f32(rng, 1.0f));
+        for (auto& x : h_k_in) x = f32_to_f16(rand_f32(rng, 1.0f));
+        for (auto& x : h_v_in) x = f32_to_f16(rand_f32(rng, 1.0f));
+        for (auto& x : h_gate) x = f32_to_f16(rand_f32(rng, 1.5f));
+
+        // Populate prefix tokens [0..seq_lens[b]-2] in host KV pool, leaving last slot for k_qkv_prep_batched!
+        uint32_t next_shuf = 0u;
+        std::vector<float> tmp(D);
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t n_blks = (seq_lens[b] + kKvBlockSize - 1u) / kKvBlockSize;
+            for (uint32_t lb = 0u; lb < n_blks; ++lb) {
+                packed_bt[static_cast<size_t>(b) * kMaxBlksPerSeq + lb] = shuffled[next_shuf++];
+            }
+            for (uint32_t pos = 0u; pos + 1u < seq_lens[b]; ++pos) {
+                const uint32_t p_blk = static_cast<uint32_t>(
+                    packed_bt[static_cast<size_t>(b) * kMaxBlksPerSeq + (pos / kKvBlockSize)]);
+                const uint32_t tok_in = pos % kKvBlockSize;
+                for (uint32_t h = 0u; h < nHKV; ++h) {
+                    for (uint32_t d = 0u; d < D; ++d) tmp[d] = rand_f32(rng, 1.2f);
+                    REQUIRE(kv_quantize_vec_cpu(KvDtype::F16, nHKV, D, p_blk, h, tok_in, tmp, h_k_pool).ok());
+                    for (uint32_t d = 0u; d < D; ++d) tmp[d] = rand_f32(rng, 1.2f);
+                    REQUIRE(kv_quantize_vec_cpu(KvDtype::F16, nHKV, D, p_blk, h, tok_in, tmp, h_v_pool).ok());
+                }
+            }
+            const uint32_t last_pos = seq_lens[b] - 1u;
+            hp->positions[b]        = last_pos;
+            hp->seq_lens[b]         = seq_lens[b];
+            hp->full_write_pages[b] = packed_bt[static_cast<size_t>(b) * kMaxBlksPerSeq + (last_pos / kKvBlockSize)];
+            hp->kv_write_offsets[b] = last_pos % kKvBlockSize;
+            hp->full_bt_offsets[b]  = b * kMaxBlksPerSeq;
+        }
+
+        auto d_bt     = upload_vec(dev_id, packed_bt);
+        auto d_k_pool = upload_vec(dev_id, h_k_pool);
+        auto d_v_pool = upload_vec(dev_id, h_v_pool);
+        auto d_q_in   = upload_vec(dev_id, h_q_in);
+        auto d_k_in   = upload_vec(dev_id, h_k_in);
+        auto d_v_in   = upload_vec(dev_id, h_v_in);
+        auto d_gate   = upload_vec(dev_id, h_gate);
+        auto d_qn     = upload_vec(dev_id, h_qn);
+        auto d_kn     = upload_vec(dev_id, h_kn);
+        auto d_q_out  = HipDeviceBuffer::allocate(h_q_in.size() * sizeof(uint16_t), dev_id).value();
+        auto d_a_out  = HipDeviceBuffer::allocate(h_q_in.size() * sizeof(float), dev_id).value();
+
+        const uint32_t n_splits = (B <= 4u) ? 2u : 1u;
+        const size_t scratch_b  = paged_attention_batched_required_scratch_bytes(B, nHQ, D, max_len, n_splits);
+        auto d_scratch = HipDeviceBuffer::allocate(std::max<size_t>(scratch_b, 256u), dev_id).value();
+
+        hp->full_block_tables_dev = d_bt.as<int32_t>();
+        hp->num_splits_full       = n_splits;
+        REQUIRE(bsp.upload_async(stream).ok());
+
+        QkvPrepBatchedParams qp{};
+        qp.q_in_f16         = d_q_in.data();
+        qp.k_in_f16         = d_k_in.data();
+        qp.v_in_f16         = d_v_in.data();
+        qp.q_out_f16        = d_q_out.data();
+        qp.k_pool           = d_k_pool.data();
+        qp.v_pool           = d_v_pool.data();
+        qp.q_norm_w_f32     = d_qn.as<float>();
+        qp.k_norm_w_f32     = d_kn.as<float>();
+        qp.batch_params_dev = bsp.device_ptr();
+        qp.B                = B;
+        qp.n_head_q         = nHQ;
+        qp.n_head_kv        = nHKV;
+        qp.head_dim         = D;
+        qp.rope_dim         = D;
+        qp.is_swa           = false;
+        qp.rope_mode        = RopeMode::NeoX;
+        qp.k_dtype          = KvDtype::F16;
+        qp.v_dtype          = KvDtype::F16;
+        REQUIRE(launch_qkv_prep_batched(stream, qp).ok());
+
+        PagedAttentionBatchedParams ap{};
+        ap.q_f16               = d_q_out.data();
+        ap.k_pool              = d_k_pool.data();
+        ap.v_pool              = d_v_pool.data();
+        ap.gate_f16_opt        = d_gate.data();
+        ap.out_f32             = d_a_out.as<float>();
+        ap.batch_params_dev    = bsp.device_ptr();
+        ap.scratch             = d_scratch.data();
+        ap.scratch_bytes       = scratch_b;
+        ap.B                   = B;
+        ap.n_head_q            = nHQ;
+        ap.n_head_kv           = nHKV;
+        ap.head_dim            = D;
+        ap.max_n_kv_hint       = max_len;
+        ap.num_splits_override = n_splits;
+        ap.causal              = true;
+        ap.k_dtype             = KvDtype::F16;
+        ap.v_dtype             = KvDtype::F16;
+        REQUIRE(launch_paged_attention_batched(stream, ap).ok());
+        REQUIRE(stream.synchronize().ok());
+
+        // Compare EVERY slot b in 0..B-1 against CPU reference!
+        const auto gpu_q_out = download_vec<uint16_t>(d_q_out, h_q_in.size());
+        const auto gpu_k_end = download_vec<uint8_t>(d_k_pool, h_k_pool.size());
+        const auto gpu_v_end = download_vec<uint8_t>(d_v_pool, h_v_pool.size());
+        const auto gpu_a_out = download_vec<float>(d_a_out, h_q_in.size());
+
+        for (uint32_t b = 0u; b < B; ++b) {
+            const size_t q_off = static_cast<size_t>(b) * nHQ * D;
+            const size_t k_off = static_cast<size_t>(b) * nHKV * D;
+            std::vector<uint16_t> q_row(h_q_in.begin() + static_cast<ptrdiff_t>(q_off),
+                                        h_q_in.begin() + static_cast<ptrdiff_t>(q_off + nHQ * D));
+            std::vector<uint16_t> k_row(h_k_in.begin() + static_cast<ptrdiff_t>(k_off),
+                                        h_k_in.begin() + static_cast<ptrdiff_t>(k_off + nHKV * D));
+            std::vector<uint16_t> v_row(h_v_in.begin() + static_cast<ptrdiff_t>(k_off),
+                                        h_v_in.begin() + static_cast<ptrdiff_t>(k_off + nHKV * D));
+            std::vector<uint16_t> g_row(h_gate.begin() + static_cast<ptrdiff_t>(q_off),
+                                        h_gate.begin() + static_cast<ptrdiff_t>(q_off + nHQ * D));
+            std::vector<uint16_t> ref_q_out(nHQ * D, 0u);
+            std::vector<int32_t> bt_row(
+                packed_bt.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(b) * kMaxBlksPerSeq),
+                packed_bt.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(b + 1u) * kMaxBlksPerSeq));
+            const int32_t wslot = static_cast<int32_t>(seq_lens[b] - 1u);
+
+            REQUIRE(cpu_reference_qkv_prep(
+                        q_row, k_row, v_row, ref_q_out, h_k_pool, h_v_pool,
+                        h_qn, h_kn, bt_row,
+                        std::span<const int32_t>(&wslot, 1u), {},
+                        1u, nHQ, nHKV, D, D, seq_lens[b] - 1u, 0u,
+                        1e-6f, 10000.0f, 1.0f, RopeMode::NeoX, KvDtype::F16, KvDtype::F16).ok());
+
+            CHECK(max_abs_diff_f16(
+                      std::span<const uint16_t>(gpu_q_out.data() + q_off, nHQ * D), ref_q_out) < 6e-3f);
+
+            std::vector<float> ref_a(nHQ * D, 0.0f);
+            REQUIRE(cpu_reference_paged_attention(
+                        ref_q_out, h_k_pool, h_v_pool, g_row, bt_row, {},
+                        1u, nHQ, nHKV, D, seq_lens[b], seq_lens[b] - 1u, 0u, 0u, 0.0f, true,
+                        KvDtype::F16, KvDtype::F16, ref_a).ok());
+            CHECK(max_abs_diff_f32(
+                      std::span<const float>(gpu_a_out.data() + q_off, nHQ * D), ref_a) < 4e-3f);
+        }
+        CHECK(gpu_k_end.size() == h_k_pool.size());
+        CHECK(gpu_v_end.size() == h_v_pool.size());
+    }
+
+    // B) Exhaustive ALL 36 (K_T, V_T) pairs on k_paged_fa2_decode_batched at B = 4 (with SWA ring!)
+    {
+        constexpr uint32_t B       = 4u;
+        constexpr uint32_t nHQ     = 8u;
+        constexpr uint32_t nHKV    = 2u;
+        constexpr uint32_t D       = 128u;
+        constexpr uint32_t kSwaWin = 48u;
+        constexpr uint32_t kRing   = 5u;
+        const std::array<uint32_t, B> lens = {19u, 45u, 73u, 110u};
+
+        const std::array<KvDtype, 6> dtypes = {
+            KvDtype::F16, KvDtype::Fp8, KvDtype::Q8, KvDtype::Q6, KvDtype::Q5, KvDtype::Q4
+        };
+
+        std::vector<uint16_t> h_q(B * nHQ * D);
+        for (auto& x : h_q) x = f32_to_f16(rand_f32(rng, 1.0f));
+        auto d_q   = upload_vec(dev_id, h_q);
+        auto d_out = HipDeviceBuffer::allocate(B * nHQ * D * sizeof(float), dev_id).value();
+
+        auto bsp_res = BatchStepParamsBuffer::create(dev_id, true);
+        REQUIRE(bsp_res.ok());
+        BatchStepParamsBuffer& bsp = bsp_res.value();
+
+        for (KvDtype kt : dtypes) {
+            for (KvDtype vt : dtypes) {
+                CAPTURE(kv_dtype_name(kt));
+                CAPTURE(kv_dtype_name(vt));
+
+                const uint32_t total_phys = B * kRing;
+                const auto shuf = make_shuffled_block_table(total_phys, 0x9900u + static_cast<uint32_t>(kt) * 17u + static_cast<uint32_t>(vt));
+                const uint64_t k_bb = kv_block_bytes(kt, nHKV, D);
+                const uint64_t v_bb = kv_block_bytes(vt, nHKV, D);
+                std::vector<uint8_t> h_k(static_cast<size_t>(k_bb * total_phys), 0u);
+                std::vector<uint8_t> h_v(static_cast<size_t>(v_bb * total_phys), 0u);
+
+                std::vector<float> tmp(D);
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const uint32_t start_p = (lens[b] > kSwaWin) ? (lens[b] - kSwaWin) : 0u;
+                    for (uint32_t pos = start_p; pos < lens[b]; ++pos) {
+                        const uint32_t p_blk = static_cast<uint32_t>(shuf[b * kRing + ((pos / kKvBlockSize) % kRing)]);
+                        const uint32_t tok_in = pos % kKvBlockSize;
+                        for (uint32_t h = 0u; h < nHKV; ++h) {
+                            for (uint32_t d = 0u; d < D; ++d) tmp[d] = rand_f32(rng, 1.2f);
+                            REQUIRE(kv_quantize_vec_cpu(kt, nHKV, D, p_blk, h, tok_in, tmp, h_k).ok());
+                            for (uint32_t d = 0u; d < D; ++d) tmp[d] = rand_f32(rng, 1.2f);
+                            REQUIRE(kv_quantize_vec_cpu(vt, nHKV, D, p_blk, h, tok_in, tmp, h_v).ok());
+                        }
+                    }
+                }
+
+                auto d_bt = upload_vec(dev_id, shuf);
+                auto d_k  = upload_vec(dev_id, h_k);
+                auto d_v  = upload_vec(dev_id, h_v);
+
+                BatchStepParams* hp = bsp.host_ptr();
+                *hp = BatchStepParams{};
+                hp->batch_size           = B;
+                hp->swa_ring_blocks      = kRing;
+                hp->swa_window           = kSwaWin;
+                hp->swa_bt_stride        = kRing;
+                hp->swa_block_tables_dev = d_bt.as<int32_t>();
+                hp->max_seq_len          = 110u;
+                hp->num_splits_swa       = 1u;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    hp->positions[b]      = lens[b] - 1u;
+                    hp->seq_lens[b]       = lens[b];
+                    hp->swa_bt_offsets[b] = b * kRing;
+                }
+                REQUIRE(bsp.upload_async(stream).ok());
+
+                PagedAttentionBatchedParams p{};
+                p.q_f16               = d_q.data();
+                p.k_pool              = d_k.data();
+                p.v_pool              = d_v.data();
+                p.out_f32             = d_out.as<float>();
+                p.batch_params_dev    = bsp.device_ptr();
+                p.B                   = B;
+                p.n_head_q            = nHQ;
+                p.n_head_kv           = nHKV;
+                p.head_dim            = D;
+                p.swa_window          = kSwaWin;
+                p.swa_ring_blocks     = kRing;
+                p.max_n_kv_hint       = 110u;
+                p.num_splits_override = 1u;
+                p.causal              = true;
+                p.k_dtype             = kt;
+                p.v_dtype             = vt;
+                REQUIRE(launch_paged_attention_batched(stream, p).ok());
+                REQUIRE(stream.synchronize().ok());
+
+                const auto gpu_out = download_vec<float>(d_out, B * nHQ * D);
+                for (uint32_t b = 0u; b < B; ++b) {
+                    std::vector<uint16_t> q_row(
+                        h_q.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(b) * nHQ * D),
+                        h_q.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(b + 1u) * nHQ * D));
+                    std::vector<int32_t> bt_row(
+                        shuf.begin() + static_cast<ptrdiff_t>(b * kRing),
+                        shuf.begin() + static_cast<ptrdiff_t>((b + 1u) * kRing));
+                    std::vector<float> ref(nHQ * D, 0.0f);
+                    REQUIRE(cpu_reference_paged_attention(
+                                q_row, h_k, h_v, {}, bt_row, {},
+                                1u, nHQ, nHKV, D, lens[b], lens[b] - 1u, kSwaWin, kRing, 0.0f, true,
+                                kt, vt, ref).ok());
+                    CHECK(max_abs_diff_f32(
+                              std::span<const float>(gpu_out.data() + static_cast<size_t>(b) * nHQ * D, nHQ * D),
+                              ref) < 2e-3f);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("WP1B.3 GPU: k_kv_copy_block_partial bit-exact mid-block CoW across all 6 KV dtypes") {
+    const int dev_id = pick_gpu_device();
+    auto stream_res  = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream_res.ok());
+    HipStream& stream = stream_res.value();
+
+    constexpr uint32_t nHKV = 2u;
+    constexpr uint32_t D    = 128u;
+    const std::array<KvDtype, 6> dtypes = {
+        KvDtype::F16, KvDtype::Fp8, KvDtype::Q8, KvDtype::Q6, KvDtype::Q5, KvDtype::Q4
+    };
+
+    uint32_t rng = 0xC0FC0Fu;
+    for (KvDtype dt : dtypes) {
+        CAPTURE(kv_dtype_name(dt));
+        const uint64_t blk_b = kv_block_bytes(dt, nHKV, D);
+        std::vector<uint8_t> h_k(static_cast<size_t>(blk_b * 2u), 0u);
+        std::vector<uint8_t> h_v(static_cast<size_t>(blk_b * 2u), 0u);
+
+        std::vector<float> tmp(D);
+        for (uint32_t t = 0u; t < kKvBlockSize; ++t) {
+            for (uint32_t h = 0u; h < nHKV; ++h) {
+                for (uint32_t d = 0u; d < D; ++d) tmp[d] = rand_f32(rng, 2.0f);
+                REQUIRE(kv_quantize_vec_cpu(dt, nHKV, D, 0u, h, t, tmp, h_k).ok());
+                for (uint32_t d = 0u; d < D; ++d) tmp[d] = rand_f32(rng, 2.0f);
+                REQUIRE(kv_quantize_vec_cpu(dt, nHKV, D, 0u, h, t, tmp, h_v).ok());
+            }
+        }
+
+        for (uint32_t valid : {1u, 7u, 15u, 16u}) {
+            auto d_k = upload_vec(dev_id, h_k);
+            auto d_v = upload_vec(dev_id, h_v);
+
+            KvCopyBlockPartialParams p{};
+            p.k_pool       = d_k.data();
+            p.v_pool       = d_v.data();
+            p.src_block    = 0u;
+            p.dst_block    = 1u;
+            p.valid_tokens = valid;
+            p.n_head_kv    = nHKV;
+            p.head_dim     = D;
+            p.k_dtype      = dt;
+            p.v_dtype      = dt;
+            REQUIRE(launch_kv_copy_block_partial(stream, p).ok());
+            REQUIRE(stream.synchronize().ok());
+
+            const auto got_k = download_vec<uint8_t>(d_k, h_k.size());
+            const auto got_v = download_vec<uint8_t>(d_v, h_v.size());
+
+            // Dequantize [0..valid) in block 1 and verify bit-identical float output vs block 0!
+            for (uint32_t t = 0u; t < valid; ++t) {
+                for (uint32_t h = 0u; h < nHKV; ++h) {
+                    std::vector<float> src_k(D), dst_k(D), src_v(D), dst_v(D);
+                    REQUIRE(kv_dequantize_vec_cpu(dt, nHKV, D, 0u, h, t, got_k, src_k).ok());
+                    REQUIRE(kv_dequantize_vec_cpu(dt, nHKV, D, 1u, h, t, got_k, dst_k).ok());
+                    REQUIRE(kv_dequantize_vec_cpu(dt, nHKV, D, 0u, h, t, got_v, src_v).ok());
+                    REQUIRE(kv_dequantize_vec_cpu(dt, nHKV, D, 1u, h, t, got_v, dst_v).ok());
+                    CHECK(std::memcmp(src_k.data(), dst_k.data(), D * sizeof(float)) == 0);
+                    CHECK(std::memcmp(src_v.data(), dst_v.data(), D * sizeof(float)) == 0);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("WP1B.3 GPU: k_apply_grammar_bitmask_batched + k_gpu_batch_sample (B={1,4,8,16,32}) matches S=1 DFS sampler bit-exactly") {
+    const int dev_id = pick_gpu_device();
+    auto stream_res  = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream_res.ok());
+    HipStream& stream = stream_res.value();
+
+    constexpr uint32_t kV         = 4096u;
+    constexpr uint32_t kMaskWords = (kV + 31u) / 32u;
+    uint32_t rng = 0x5A11B300u;
+
+    for (const uint32_t B : {1u, 4u, 8u, 16u, 32u}) {
+        CAPTURE(B);
+        std::vector<float> h_logits(static_cast<size_t>(B) * kV);
+        for (float& x : h_logits) x = rand_f32(rng, 5.0f);
+
+        std::vector<uint32_t> h_masks(static_cast<size_t>(B) * kMaskWords, 0xFFFFFFFFu);
+        std::vector<int32_t>  h_hist;
+        std::vector<BatchSlotSampleMeta> h_meta(B);
+
+        for (uint32_t b = 0u; b < B; ++b) {
+            auto& m = h_meta[b];
+            if (b % 3u == 0u) {
+                m.temperature = 0.0f; // Exact greedy
+            } else if (b % 3u == 1u) {
+                m.temperature       = 0.85f;
+                m.top_k             = 32;
+                m.top_p             = 0.90f;
+                m.min_p             = 0.05f;
+                m.repeat_penalty    = 1.15f;
+                m.frequency_penalty = 0.1f;
+                m.presence_penalty  = 0.2f;
+                m.rng_seed          = 0x1000ULL + b;
+                m.rng_counter       = 7ULL + b;
+            } else {
+                m.temperature      = 0.7f;
+                m.top_k            = 16;
+                m.use_grammar_mask = 1u;
+                m.grammar_offset_u32 = b * kMaskWords;
+                m.rng_seed         = 0x2000ULL + b;
+                m.rng_counter      = 3ULL + b;
+                // Allow only tokens [128..191] for grammar-constrained slots!
+                std::fill(
+                    h_masks.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(b) * kMaskWords),
+                    h_masks.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(b + 1u) * kMaskWords),
+                    0u);
+                h_masks[static_cast<size_t>(b) * kMaskWords + 4u] = 0xFFFFFFFFu; // tokens 128..159
+                h_masks[static_cast<size_t>(b) * kMaskWords + 5u] = 0xFFFFFFFFu; // tokens 160..191
+            }
+            m.history_offset = static_cast<uint32_t>(h_hist.size());
+            m.history_len    = 4u;
+            for (int k = 0; k < 4; ++k) {
+                h_hist.push_back(static_cast<int32_t>((b * 17u + k * 5u) % kV));
+            }
+        }
+
+        auto d_logits = upload_vec(dev_id, h_logits);
+        auto d_masks  = upload_vec(dev_id, h_masks);
+        auto d_meta   = upload_vec(dev_id, h_meta);
+        auto d_hist   = upload_vec(dev_id, h_hist);
+        auto d_vtopk  = HipDeviceBuffer::allocate(static_cast<size_t>(B) * sizeof(VTopKRow), dev_id).value();
+        const size_t vt_scratch_b = vtopk_local_required_scratch_bytes(B, kV);
+        auto d_vt_scr = HipDeviceBuffer::allocate(std::max<size_t>(vt_scratch_b, 256u), dev_id).value();
+
+        auto bsp_res = BatchStepParamsBuffer::create(dev_id, true);
+        REQUIRE(bsp_res.ok());
+        BatchStepParamsBuffer& bsp = bsp_res.value();
+
+        auto bmb_res = BatchDecodeMailboxBuffer::create();
+        REQUIRE(bmb_res.ok());
+        BatchDecodeMailboxBuffer& bmb = bmb_res.value();
+
+        BatchStepParams* hp = bsp.host_ptr();
+        *hp = BatchStepParams{};
+        hp->step_seq           = 1u;
+        hp->batch_size         = B;
+        hp->sample_meta_dev    = d_meta.as<BatchSlotSampleMeta>();
+        hp->history_tokens_dev = d_hist.as<int32_t>();
+        hp->grammar_masks_dev  = d_masks.as<uint32_t>();
+        hp->mailbox_dev        = bmb.device_ptr();
+        REQUIRE(bsp.upload_async(stream).ok());
+
+        GrammarBitmaskBatchedParams gp{};
+        gp.logits_f32       = d_logits.as<float>();
+        gp.batch_params_dev = bsp.device_ptr();
+        gp.B                = B;
+        gp.vocab_local      = kV;
+        gp.vocab_offset     = 0u;
+        gp.vocab_total      = kV;
+        REQUIRE(launch_apply_grammar_bitmask_batched(stream, gp).ok());
+
+        VTopKLocalParams vp{};
+        vp.logits_f32    = d_logits.as<float>();
+        vp.out_rows_dev  = d_vtopk.as<VTopKRow>();
+        vp.scratch       = d_vt_scr.data();
+        vp.scratch_bytes = vt_scratch_b;
+        vp.T             = B;
+        vp.vocab_local   = kV;
+        vp.vocab_offset  = 0u;
+        vp.k             = 128u;
+        REQUIRE(launch_tp_vtopk_local(stream, vp).ok());
+
+        BatchSampleParams sp{};
+        sp.vtopk_dev        = d_vtopk.as<const VTopKRow>();
+        sp.batch_params_dev = bsp.device_ptr();
+        sp.B                = B;
+        REQUIRE(launch_gpu_batch_sample(stream, sp).ok());
+        REQUIRE(bmb.wait_for_seq(1u, std::chrono::milliseconds(5000), &stream).ok());
+        REQUIRE(stream.synchronize().ok());
+
+        // Compare EVERY slot b against S=1 launch_gpu_dfs_reject_sample bit-for-bit!
+        auto s1_mb = CoherentMailboxBuffer::create().value();
+        for (uint32_t b = 0u; b < B; ++b) {
+            const auto& m = h_meta[b];
+            const int32_t got_tok = bmb.host_ptr()->sampled_tokens[b];
+            if (m.use_grammar_mask != 0u) {
+                CHECK(got_tok >= 128);
+                CHECK(got_tok <= 191);
+            }
+
+            DfsSampleParams dp{};
+            dp.vtopk_dev          = d_vtopk.as<const VTopKRow>() + b;
+            dp.history_tokens_dev = d_hist.as<const int32_t>() + m.history_offset;
+            dp.mailbox_dev        = s1_mb.device_ptr();
+            dp.step_seq           = static_cast<uint64_t>(b) + 1u;
+            dp.T                  = 1u;
+            dp.n_nodes            = 1u;
+            dp.history_len        = m.history_len;
+            dp.temperature        = m.temperature;
+            dp.top_k              = m.top_k;
+            dp.top_p              = m.top_p;
+            dp.min_p              = m.min_p;
+            dp.repeat_penalty     = m.repeat_penalty;
+            dp.presence_penalty   = m.presence_penalty;
+            dp.frequency_penalty  = m.frequency_penalty;
+            dp.rng_seed           = m.rng_seed;
+            dp.rng_counter        = m.rng_counter;
+            REQUIRE(launch_gpu_dfs_reject_sample(stream, dp).ok());
+            REQUIRE(s1_mb.wait_for_seq(dp.step_seq, std::chrono::milliseconds(5000), &stream).ok());
+            CHECK_MESSAGE(
+                got_tok == s1_mb.host_ptr()->accepted_tokens[0],
+                "Batch sampler mismatch at B=" << B << " slot=" << b);
+        }
+    }
+}

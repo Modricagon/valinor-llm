@@ -15,6 +15,10 @@ namespace valinor::engine::kernels::detail {
     const runtime::HipStream& stream,
     const GrammarBitmaskParams& params);
 
+[[nodiscard]] core::Status hip_launch_apply_grammar_bitmask_batched(
+    const runtime::HipStream& stream,
+    const GrammarBitmaskBatchedParams& params);
+
 [[nodiscard]] core::Status hip_launch_tp_vtopk_local(
     const runtime::HipStream& stream,
     const VTopKLocalParams& params,
@@ -27,6 +31,10 @@ namespace valinor::engine::kernels::detail {
 [[nodiscard]] core::Status hip_launch_gpu_dfs_reject_sample(
     const runtime::HipStream& stream,
     const DfsSampleParams& params);
+
+[[nodiscard]] core::Status hip_launch_gpu_batch_sample(
+    const runtime::HipStream& stream,
+    const BatchSampleParams& params);
 
 #endif
 

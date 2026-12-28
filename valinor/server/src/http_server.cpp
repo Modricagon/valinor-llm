@@ -58,20 +58,64 @@ bool check_auth(
     ApiKeyStore* api_keys,
     const httplib::Request& req,
     httplib::Response& res,
-    std::string& out_key_name) {
+    AuthResult& out_auth) {
     if (api_keys == nullptr) {
-        out_key_name = "anonymous";
+        out_auth = AuthResult{true, "anonymous", {}, ApiKeyQuota{}};
         return true;
     }
-    const auto auth = api_keys->authorize(
+    out_auth = api_keys->authorize(
         req.get_header_value("Authorization"),
         req.get_header_value("x-api-key"));
-    if (!auth.allowed) {
-        set_json_response(res, 401, format_error_json("authentication_error", auth.error_message));
+    if (!out_auth.allowed) {
+        set_json_response(res, 401, format_error_json("authentication_error", out_auth.error_message));
         return false;
     }
-    out_key_name = auth.key_name;
     return true;
+}
+
+class QuotaLease {
+public:
+    QuotaLease(ApiKeyStore* store, std::string key_name, uint64_t reserved_tokens, bool active)
+        : store_(store), key_name_(std::move(key_name)), reserved_(reserved_tokens), active_(active) {}
+
+    ~QuotaLease() { release(0u); }
+
+    QuotaLease(const QuotaLease&) = delete;
+    QuotaLease& operator=(const QuotaLease&) = delete;
+
+    void release(uint64_t actual_tokens) noexcept {
+        bool expected = true;
+        if (active_.compare_exchange_strong(expected, false, std::memory_order_acq_rel) && store_ != nullptr) {
+            store_->release_request(key_name_, actual_tokens, reserved_);
+        }
+    }
+
+private:
+    ApiKeyStore*      store_    = nullptr;
+    std::string       key_name_;
+    uint64_t          reserved_ = 0u;
+    std::atomic<bool> active_{false};
+};
+
+std::shared_ptr<QuotaLease> check_and_acquire_quota(
+    ApiKeyStore* api_keys,
+    const AuthResult& auth,
+    uint64_t estimated_tokens,
+    httplib::Response& res,
+    bool& allowed_out) {
+    allowed_out = true;
+    if (api_keys == nullptr ||
+        (auth.quota.max_concurrent == 0u && auth.quota.rpm == 0u && auth.quota.tpm == 0u)) {
+        return std::make_shared<QuotaLease>(nullptr, auth.key_name, 0u, false);
+    }
+    const auto qres = api_keys->try_acquire_request(auth.key_name, auth.quota, estimated_tokens);
+    if (!qres.allowed) {
+        allowed_out = false;
+        res.set_header("Retry-After", std::to_string(std::max<uint32_t>(1u, qres.retry_after_sec)));
+        set_json_response(res, 429, format_error_json("rate_limit_error", qres.reason));
+        return nullptr;
+    }
+    return std::make_shared<QuotaLease>(api_keys, auth.key_name, estimated_tokens, true);
 }
 
 int status_to_http_code(core::ErrorCode code) noexcept {
@@ -105,7 +149,7 @@ ValinorHttpServer::ValinorHttpServer(
       api_keys_(api_keys),
       clock_(clock),
       impl_(std::make_unique<Impl>()) {
-    const uint32_t pool_threads = std::max<uint32_t>(16u, cfg_.http_threads);
+    const uint32_t pool_threads = std::max<uint32_t>(32u, cfg_.http_threads);
     impl_->server.new_task_queue = [pool_threads]() {
         return new httplib::ThreadPool(pool_threads);
     };
@@ -156,8 +200,8 @@ void ValinorHttpServer::register_routes() {
     // Control Plane: GET /api/snapshot (Launcher / Monitor live slot state)
     // -----------------------------------------------------------------------
     srv.Get("/api/snapshot", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string key_name;
-        if (!check_auth(api_keys_, req, res, key_name)) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
             return;
         }
         const auto snap = scheduler_ ? scheduler_->metrics_snapshot() : ServerMetricsSnapshot{};
@@ -168,8 +212,8 @@ void ValinorHttpServer::register_routes() {
     // Control Plane: GET & POST /dev/reconfigure (auth-checked + 403 when disabled!)
     // -----------------------------------------------------------------------
     srv.Get("/dev/reconfigure", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string key_name;
-        if (!check_auth(api_keys_, req, res, key_name)) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
             return;
         }
         if (runtime_config_ == nullptr || !runtime_config_->dev_reconfigure_enabled()) {
@@ -193,8 +237,8 @@ void ValinorHttpServer::register_routes() {
     });
 
     srv.Post("/dev/reconfigure", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string key_name;
-        if (!check_auth(api_keys_, req, res, key_name)) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
             return;
         }
         if (runtime_config_ == nullptr || !runtime_config_->dev_reconfigure_enabled()) {
@@ -256,8 +300,8 @@ void ValinorHttpServer::register_routes() {
     // OpenAI: GET /v1/models
     // -----------------------------------------------------------------------
     srv.Get("/v1/models", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string key_name;
-        if (!check_auth(api_keys_, req, res, key_name)) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
             return;
         }
         const std::string model = scheduler_ ? scheduler_->model_id() : "none";
@@ -270,8 +314,8 @@ void ValinorHttpServer::register_routes() {
     // OpenAI: POST /v1/completions
     // -----------------------------------------------------------------------
     srv.Post("/v1/completions", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string key_name;
-        if (!check_auth(api_keys_, req, res, key_name)) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
             return;
         }
         nlohmann::json body;
@@ -290,7 +334,13 @@ void ValinorHttpServer::register_routes() {
             return;
         }
         auto ireq         = std::move(parsed.value());
-        ireq.api_key_name = key_name;
+        ireq.api_key_name = auth.key_name;
+        ireq.priority     = auth.quota.priority;
+        bool quota_ok     = true;
+        auto lease        = check_and_acquire_quota(api_keys_, auth, ireq.max_tokens, res, quota_ok);
+        if (!quota_ok) {
+            return;
+        }
         const bool stream = ireq.stream;
         const std::string model_name = ireq.model;
         const int64_t created_ts     = current_epoch_sec(clock_);
@@ -299,9 +349,11 @@ void ValinorHttpServer::register_routes() {
         if (!stream) {
             auto r = handle->wait_for_result();
             if (!r.ok()) {
+                lease->release(0u);
                 set_json_response(res, status_to_http_code(r.error_code()), format_error_json("server_error", r.status().message));
                 return;
             }
+            lease->release(static_cast<uint64_t>(r.value().prompt_tokens) + r.value().completion_tokens);
             set_json_response(res, 200, format_openai_completions_json(r.value()));
             return;
         }
@@ -310,7 +362,7 @@ void ValinorHttpServer::register_routes() {
         const std::string req_id = handle->request_id();
         res.set_chunked_content_provider(
             "text/event-stream",
-            [handle, req_id, model_name, created_ts](size_t, httplib::DataSink& sink) mutable -> bool {
+            [handle, lease, req_id, model_name, created_ts](size_t, httplib::DataSink& sink) mutable -> bool {
                 StreamEvent ev{};
                 while (handle->pop_event(ev)) {
                     if (ev.kind == StreamEvent::Kind::Delta) {
@@ -318,9 +370,11 @@ void ValinorHttpServer::register_routes() {
                             req_id, model_name, created_ts, ev.delta.text);
                         if (!write_sse(sink, frame)) {
                             handle->cancel();
+                            lease->release(0u);
                             return false;
                         }
                     } else if (ev.kind == StreamEvent::Kind::Completed) {
+                        lease->release(static_cast<uint64_t>(ev.result.prompt_tokens) + ev.result.completion_tokens);
                         const std::string final_frame = format_openai_completion_chunk(
                             ev.result.request_id,
                             ev.result.model,
@@ -335,6 +389,7 @@ void ValinorHttpServer::register_routes() {
                         sink.done();
                         return true;
                     } else {
+                        lease->release(0u);
                         const std::string err_frame = format_sse_data(
                             format_error_json("server_error", ev.error.message));
                         (void)write_sse(sink, err_frame);
@@ -343,18 +398,22 @@ void ValinorHttpServer::register_routes() {
                         return true;
                     }
                 }
+                lease->release(0u);
                 sink.done();
                 return true;
             },
-            [handle](bool) { handle->cancel(); });
+            [handle, lease](bool) {
+                handle->cancel();
+                lease->release(0u);
+            });
     });
 
     // -----------------------------------------------------------------------
     // OpenAI: POST /v1/chat/completions
     // -----------------------------------------------------------------------
     srv.Post("/v1/chat/completions", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string key_name;
-        if (!check_auth(api_keys_, req, res, key_name)) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
             return;
         }
         nlohmann::json body;
@@ -373,7 +432,13 @@ void ValinorHttpServer::register_routes() {
             return;
         }
         auto ireq         = std::move(parsed.value());
-        ireq.api_key_name = key_name;
+        ireq.api_key_name = auth.key_name;
+        ireq.priority     = auth.quota.priority;
+        bool quota_ok     = true;
+        auto lease        = check_and_acquire_quota(api_keys_, auth, ireq.max_tokens, res, quota_ok);
+        if (!quota_ok) {
+            return;
+        }
         const bool stream = ireq.stream;
         const std::string model_name = ireq.model;
         const int64_t created_ts     = current_epoch_sec(clock_);
@@ -382,9 +447,11 @@ void ValinorHttpServer::register_routes() {
         if (!stream) {
             auto r = handle->wait_for_result();
             if (!r.ok()) {
+                lease->release(0u);
                 set_json_response(res, status_to_http_code(r.error_code()), format_error_json("server_error", r.status().message));
                 return;
             }
+            lease->release(static_cast<uint64_t>(r.value().prompt_tokens) + r.value().completion_tokens);
             set_json_response(res, 200, format_openai_chat_json(r.value()));
             return;
         }
@@ -393,13 +460,14 @@ void ValinorHttpServer::register_routes() {
         const std::string req_id = handle->request_id();
         res.set_chunked_content_provider(
             "text/event-stream",
-            [handle, req_id, model_name, created_ts, sent_role = false](size_t, httplib::DataSink& sink) mutable -> bool {
+            [handle, lease, req_id, model_name, created_ts, sent_role = false](size_t, httplib::DataSink& sink) mutable -> bool {
                 if (!sent_role) {
                     sent_role = true;
                     const std::string role_frame = format_openai_chat_chunk(
                         req_id, model_name, created_ts, nlohmann::json{{"role", "assistant"}});
                     if (!write_sse(sink, role_frame)) {
                         handle->cancel();
+                        lease->release(0u);
                         return false;
                     }
                 }
@@ -428,9 +496,11 @@ void ValinorHttpServer::register_routes() {
                             req_id, model_name, created_ts, delta);
                         if (!write_sse(sink, frame)) {
                             handle->cancel();
+                            lease->release(0u);
                             return false;
                         }
                     } else if (ev.kind == StreamEvent::Kind::Completed) {
+                        lease->release(static_cast<uint64_t>(ev.result.prompt_tokens) + ev.result.completion_tokens);
                         const std::string final_frame = format_openai_chat_chunk(
                             ev.result.request_id,
                             ev.result.model,
@@ -445,24 +515,29 @@ void ValinorHttpServer::register_routes() {
                         sink.done();
                         return true;
                     } else {
+                        lease->release(0u);
                         (void)write_sse(sink, format_sse_data(format_error_json("server_error", ev.error.message)));
                         (void)write_sse(sink, "data: [DONE]\n\n");
                         sink.done();
                         return true;
                     }
                 }
+                lease->release(0u);
                 sink.done();
                 return true;
             },
-            [handle](bool) { handle->cancel(); });
+            [handle, lease](bool) {
+                handle->cancel();
+                lease->release(0u);
+            });
     });
 
     // -----------------------------------------------------------------------
     // Anthropic: POST /v1/messages (ADR-0009)
     // -----------------------------------------------------------------------
     srv.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string key_name;
-        if (!check_auth(api_keys_, req, res, key_name)) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
             return;
         }
         nlohmann::json body;
@@ -481,7 +556,13 @@ void ValinorHttpServer::register_routes() {
             return;
         }
         auto ireq         = std::move(parsed.value());
-        ireq.api_key_name = key_name;
+        ireq.api_key_name = auth.key_name;
+        ireq.priority     = auth.quota.priority;
+        bool quota_ok     = true;
+        auto lease        = check_and_acquire_quota(api_keys_, auth, ireq.max_tokens, res, quota_ok);
+        if (!quota_ok) {
+            return;
+        }
         const bool stream = ireq.stream;
         const std::string model_name = ireq.model;
 
@@ -489,9 +570,11 @@ void ValinorHttpServer::register_routes() {
         if (!stream) {
             auto r = handle->wait_for_result();
             if (!r.ok()) {
+                lease->release(0u);
                 set_json_response(res, status_to_http_code(r.error_code()), format_error_json("server_error", r.status().message));
                 return;
             }
+            lease->release(static_cast<uint64_t>(r.value().prompt_tokens) + r.value().completion_tokens);
             set_json_response(res, 200, format_anthropic_message_json(r.value()));
             return;
         }
@@ -508,7 +591,7 @@ void ValinorHttpServer::register_routes() {
         const std::string req_id = handle->request_id();
         res.set_chunked_content_provider(
             "text/event-stream",
-            [handle, st, req_id, model_name](size_t, httplib::DataSink& sink) mutable -> bool {
+            [handle, lease, st, req_id, model_name](size_t, httplib::DataSink& sink) mutable -> bool {
                 auto ensure_started = [&]() -> bool {
                     if (st->started) return true;
                     st->started = true;
@@ -539,6 +622,7 @@ void ValinorHttpServer::register_routes() {
 
                 if (!ensure_started()) {
                     handle->cancel();
+                    lease->release(0u);
                     return false;
                 }
 
@@ -547,7 +631,7 @@ void ValinorHttpServer::register_routes() {
                     if (ev.kind == StreamEvent::Kind::Delta) {
                         if (ev.delta.kind == DeltaKind::Reasoning) {
                             if (st->active_block_type != "thinking") {
-                                if (!close_active_block()) { handle->cancel(); return false; }
+                                if (!close_active_block()) { handle->cancel(); lease->release(0u); return false; }
                                 st->active_block_idx  = st->next_block_idx++;
                                 st->active_block_type = "thinking";
                                 const nlohmann::json cbs{
@@ -557,6 +641,7 @@ void ValinorHttpServer::register_routes() {
                                 };
                                 if (!write_sse(sink, format_sse_event("content_block_start", cbs))) {
                                     handle->cancel();
+                                    lease->release(0u);
                                     return false;
                                 }
                             }
@@ -567,11 +652,12 @@ void ValinorHttpServer::register_routes() {
                             };
                             if (!write_sse(sink, format_sse_event("content_block_delta", cbd))) {
                                 handle->cancel();
+                                lease->release(0u);
                                 return false;
                             }
                         } else if (ev.delta.kind == DeltaKind::Content) {
                             if (st->active_block_type != "text") {
-                                if (!close_active_block()) { handle->cancel(); return false; }
+                                if (!close_active_block()) { handle->cancel(); lease->release(0u); return false; }
                                 st->active_block_idx  = st->next_block_idx++;
                                 st->active_block_type = "text";
                                 const nlohmann::json cbs{
@@ -581,6 +667,7 @@ void ValinorHttpServer::register_routes() {
                                 };
                                 if (!write_sse(sink, format_sse_event("content_block_start", cbs))) {
                                     handle->cancel();
+                                    lease->release(0u);
                                     return false;
                                 }
                             }
@@ -591,10 +678,11 @@ void ValinorHttpServer::register_routes() {
                             };
                             if (!write_sse(sink, format_sse_event("content_block_delta", cbd))) {
                                 handle->cancel();
+                                lease->release(0u);
                                 return false;
                             }
                         } else if (ev.delta.kind == DeltaKind::ToolCall) {
-                            if (!close_active_block()) { handle->cancel(); return false; }
+                            if (!close_active_block()) { handle->cancel(); lease->release(0u); return false; }
                             const int idx = st->next_block_idx++;
                             const nlohmann::json cbs{
                                 {"type",  "content_block_start"},
@@ -622,10 +710,12 @@ void ValinorHttpServer::register_routes() {
                                 !write_sse(sink, format_sse_event("content_block_delta", cbd)) ||
                                 !write_sse(sink, format_sse_event("content_block_stop", cb_stop))) {
                                 handle->cancel();
+                                lease->release(0u);
                                 return false;
                             }
                         }
                     } else if (ev.kind == StreamEvent::Kind::Completed) {
+                        lease->release(static_cast<uint64_t>(ev.result.prompt_tokens) + ev.result.completion_tokens);
                         if (!close_active_block()) { handle->cancel(); return false; }
                         const std::string stop_reason =
                             (ev.result.finish_reason == "tool_calls")
@@ -649,23 +739,28 @@ void ValinorHttpServer::register_routes() {
                         sink.done();
                         return true;
                     } else {
+                        lease->release(0u);
                         (void)write_sse(sink, format_sse_event("error", format_error_json("server_error", ev.error.message)));
                         sink.done();
                         return true;
                     }
                 }
+                lease->release(0u);
                 sink.done();
                 return true;
             },
-            [handle](bool) { handle->cancel(); });
+            [handle, lease](bool) {
+                handle->cancel();
+                lease->release(0u);
+            });
     });
 
     // -----------------------------------------------------------------------
     // OpenAI Responses API: POST /v1/responses (ADR-0009)
     // -----------------------------------------------------------------------
     srv.Post("/v1/responses", [this](const httplib::Request& req, httplib::Response& res) {
-        std::string key_name;
-        if (!check_auth(api_keys_, req, res, key_name)) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
             return;
         }
         nlohmann::json body;
@@ -684,7 +779,13 @@ void ValinorHttpServer::register_routes() {
             return;
         }
         auto ireq         = std::move(parsed.value());
-        ireq.api_key_name = key_name;
+        ireq.api_key_name = auth.key_name;
+        ireq.priority     = auth.quota.priority;
+        bool quota_ok     = true;
+        auto lease        = check_and_acquire_quota(api_keys_, auth, ireq.max_tokens, res, quota_ok);
+        if (!quota_ok) {
+            return;
+        }
         const bool stream = ireq.stream;
         const std::string model_name = ireq.model;
 
@@ -692,9 +793,11 @@ void ValinorHttpServer::register_routes() {
         if (!stream) {
             auto r = handle->wait_for_result();
             if (!r.ok()) {
+                lease->release(0u);
                 set_json_response(res, status_to_http_code(r.error_code()), format_error_json("server_error", r.status().message));
                 return;
             }
+            lease->release(static_cast<uint64_t>(r.value().prompt_tokens) + r.value().completion_tokens);
             set_json_response(res, 200, format_openai_responses_json(r.value()));
             return;
         }
@@ -703,7 +806,7 @@ void ValinorHttpServer::register_routes() {
         const std::string req_id = handle->request_id();
         res.set_chunked_content_provider(
             "text/event-stream",
-            [handle, req_id, model_name, created_sent = false](size_t, httplib::DataSink& sink) mutable -> bool {
+            [handle, lease, req_id, model_name, created_sent = false](size_t, httplib::DataSink& sink) mutable -> bool {
                 if (!created_sent) {
                     created_sent = true;
                     const nlohmann::json cr{
@@ -717,6 +820,7 @@ void ValinorHttpServer::register_routes() {
                     };
                     if (!write_sse(sink, format_sse_event("response.created", cr))) {
                         handle->cancel();
+                        lease->release(0u);
                         return false;
                     }
                 }
@@ -730,6 +834,7 @@ void ValinorHttpServer::register_routes() {
                             };
                             if (!write_sse(sink, format_sse_event("response.output_text.delta", d))) {
                                 handle->cancel();
+                                lease->release(0u);
                                 return false;
                             }
                         } else if (ev.delta.kind == DeltaKind::Reasoning) {
@@ -739,6 +844,7 @@ void ValinorHttpServer::register_routes() {
                             };
                             if (!write_sse(sink, format_sse_event("response.reasoning_summary_text.delta", d))) {
                                 handle->cancel();
+                                lease->release(0u);
                                 return false;
                             }
                         } else if (ev.delta.kind == DeltaKind::ToolCall) {
@@ -750,10 +856,12 @@ void ValinorHttpServer::register_routes() {
                             };
                             if (!write_sse(sink, format_sse_event("response.function_call_arguments.done", d))) {
                                 handle->cancel();
+                                lease->release(0u);
                                 return false;
                             }
                         }
                     } else if (ev.kind == StreamEvent::Kind::Completed) {
+                        lease->release(static_cast<uint64_t>(ev.result.prompt_tokens) + ev.result.completion_tokens);
                         const nlohmann::json done_ev{
                             {"type",     "response.completed"},
                             {"response", format_openai_responses_json(ev.result)},
@@ -765,15 +873,20 @@ void ValinorHttpServer::register_routes() {
                         sink.done();
                         return true;
                     } else {
+                        lease->release(0u);
                         (void)write_sse(sink, format_sse_event("error", format_error_json("server_error", ev.error.message)));
                         sink.done();
                         return true;
                     }
                 }
+                lease->release(0u);
                 sink.done();
                 return true;
             },
-            [handle](bool) { handle->cancel(); });
+            [handle, lease](bool) {
+                handle->cancel();
+                lease->release(0u);
+            });
     });
 }
 

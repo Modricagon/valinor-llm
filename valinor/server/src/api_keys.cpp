@@ -2,11 +2,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <mutex>
 
 namespace valinor::server {
 
 namespace {
+
+constexpr int64_t kQuotaWindowNs = 60'000'000'000LL;
+constexpr int64_t kNsPerSec      = 1'000'000'000LL;
 
 std::string_view trim_ws(std::string_view sv) noexcept {
     while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
@@ -16,6 +20,34 @@ std::string_view trim_ws(std::string_view sv) noexcept {
         sv.remove_suffix(1u);
     }
     return sv;
+}
+
+std::string to_lower_ascii(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (unsigned char c : sv) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+bool parse_u64_strict(std::string_view sv, uint64_t& out) noexcept {
+    if (sv.empty()) {
+        return false;
+    }
+    uint64_t acc = 0u;
+    for (unsigned char c : sv) {
+        if (!std::isdigit(c)) {
+            return false;
+        }
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (acc > (UINT64_MAX - d) / 10u) {
+            return false;
+        }
+        acc = acc * 10u + d;
+    }
+    out = acc;
+    return true;
 }
 
 bool constant_time_equals(std::string_view a, std::string_view b) noexcept {
@@ -43,12 +75,101 @@ std::string_view extract_bearer_token(std::string_view auth_header) noexcept {
     return trim_ws(h.substr(kBearer.size()));
 }
 
+void parse_comment_metadata(std::string_view comment, std::string& label_out, ApiKeyQuota& quota_out) {
+    label_out.clear();
+    size_t pos = 0u;
+    while (pos < comment.size()) {
+        while (pos < comment.size() && std::isspace(static_cast<unsigned char>(comment[pos]))) {
+            ++pos;
+        }
+        if (pos >= comment.size()) {
+            break;
+        }
+        size_t end = pos;
+        while (end < comment.size() && !std::isspace(static_cast<unsigned char>(comment[end]))) {
+            ++end;
+        }
+        const std::string_view tok = comment.substr(pos, end - pos);
+        pos = end;
+
+        bool matched_meta = false;
+        if (const size_t eq = tok.find('='); eq != std::string_view::npos && eq > 0u && eq + 1u < tok.size()) {
+            const std::string key = to_lower_ascii(tok.substr(0u, eq));
+            const std::string_view val = tok.substr(eq + 1u);
+            if (key == "priority") {
+                if (auto pr = parse_api_key_priority(val); pr.has_value()) {
+                    quota_out.priority = *pr;
+                    matched_meta       = true;
+                }
+            } else if (key == "max_concurrent") {
+                uint64_t n = 0u;
+                if (parse_u64_strict(val, n)) {
+                    quota_out.max_concurrent = static_cast<uint32_t>(std::min<uint64_t>(n, UINT32_MAX));
+                    matched_meta             = true;
+                }
+            } else if (key == "rpm") {
+                uint64_t n = 0u;
+                if (parse_u64_strict(val, n)) {
+                    quota_out.rpm = static_cast<uint32_t>(std::min<uint64_t>(n, UINT32_MAX));
+                    matched_meta  = true;
+                }
+            } else if (key == "tpm") {
+                uint64_t n = 0u;
+                if (parse_u64_strict(val, n)) {
+                    quota_out.tpm = n;
+                    matched_meta  = true;
+                }
+            }
+        }
+
+        if (!matched_meta) {
+            if (!label_out.empty()) {
+                label_out.push_back(' ');
+            }
+            label_out.append(tok.data(), tok.size());
+        }
+    }
+}
+
+uint32_t compute_retry_after_sec(int64_t oldest_ns, int64_t now_ns) noexcept {
+    const int64_t expire_ns = oldest_ns + kQuotaWindowNs;
+    if (expire_ns <= now_ns) {
+        return 1u;
+    }
+    const int64_t rem_ns = expire_ns - now_ns;
+    const int64_t secs   = (rem_ns + kNsPerSec - 1LL) / kNsPerSec;
+    return static_cast<uint32_t>(std::max<int64_t>(1LL, secs));
+}
+
 } // namespace
+
+std::string_view api_key_priority_name(ApiKeyPriority priority) noexcept {
+    switch (priority) {
+        case ApiKeyPriority::Low:    return "low";
+        case ApiKeyPriority::Normal: return "normal";
+        case ApiKeyPriority::High:   return "high";
+    }
+    return "normal";
+}
+
+std::optional<ApiKeyPriority> parse_api_key_priority(std::string_view text) noexcept {
+    const std::string low = to_lower_ascii(trim_ws(text));
+    if (low == "low" || low == "0") {
+        return ApiKeyPriority::Low;
+    }
+    if (low == "normal" || low == "default" || low == "1") {
+        return ApiKeyPriority::Normal;
+    }
+    if (low == "high" || low == "2") {
+        return ApiKeyPriority::High;
+    }
+    return std::nullopt;
+}
 
 std::vector<ApiKeyEntry> parse_api_key_file_text(std::string_view content) {
     std::vector<ApiKeyEntry> entries;
     uint32_t auto_idx = 1u;
-    std::string pending_comment_name;
+    std::string pending_comment_text;
 
     size_t pos = 0u;
     while (pos < content.size()) {
@@ -64,30 +185,43 @@ std::vector<ApiKeyEntry> parse_api_key_file_text(std::string_view content) {
 
         line = trim_ws(line);
         if (line.empty()) {
-            pending_comment_name.clear();
+            pending_comment_text.clear();
             continue;
         }
         if (line.front() == '#') {
-            // L3: Preserve `# <name>` comment immediately preceding a bare `<key>` line
+            // Preserve `# <name> [priority=...]` comment immediately preceding a bare `<key>` line
             // (as emitted by valinor-launcher), ignoring generic banner comments.
             const std::string_view cname = trim_ws(line.substr(1u));
             if (cname.empty() || cname.starts_with("Valinor Managed API Keys")) {
-                pending_comment_name.clear();
+                pending_comment_text.clear();
             } else {
-                pending_comment_name = std::string(cname);
+                pending_comment_text = std::string(cname);
             }
             continue;
         }
 
-        // Check for trailing `# comment` (also used as name in `<key> # <name>`)
-        std::string_view comment_name;
+        // Check for trailing `# comment` (label and/or optional quota key=value tokens)
+        std::string_view inline_comment;
         if (const size_t hash = line.find('#'); hash != std::string_view::npos) {
-            comment_name = trim_ws(line.substr(hash + 1u));
-            line         = trim_ws(line.substr(0u, hash));
+            inline_comment = trim_ws(line.substr(hash + 1u));
+            line           = trim_ws(line.substr(0u, hash));
         }
         if (line.empty()) {
-            pending_comment_name.clear();
+            pending_comment_text.clear();
             continue;
+        }
+
+        ApiKeyQuota quota{};
+        std::string parsed_label;
+        if (!pending_comment_text.empty()) {
+            parse_comment_metadata(pending_comment_text, parsed_label, quota);
+        }
+        if (!inline_comment.empty()) {
+            std::string inline_label;
+            parse_comment_metadata(inline_comment, inline_label, quota);
+            if (!inline_label.empty()) {
+                parsed_label = std::move(inline_label);
+            }
         }
 
         std::string name;
@@ -102,17 +236,15 @@ std::vector<ApiKeyEntry> parse_api_key_file_text(std::string_view content) {
         }
         if (key.empty()) {
             key = std::string(line);
-            if (!comment_name.empty()) {
-                name = std::string(comment_name);
-            } else if (!pending_comment_name.empty()) {
-                name = std::move(pending_comment_name);
+            if (!parsed_label.empty()) {
+                name = std::move(parsed_label);
             } else {
                 name = "key_" + std::to_string(auto_idx++);
             }
         }
-        pending_comment_name.clear();
+        pending_comment_text.clear();
 
-        entries.push_back(ApiKeyEntry{std::move(name), std::move(key)});
+        entries.push_back(ApiKeyEntry{std::move(name), std::move(key), quota});
     }
     return entries;
 }
@@ -120,10 +252,11 @@ std::vector<ApiKeyEntry> parse_api_key_file_text(std::string_view content) {
 ApiKeyStore::ApiKeyStore(const core::IFileSystem* fs, const core::IClock* clock)
     : fs_(fs), clock_(clock) {}
 
-void ApiKeyStore::set_inline_key(std::string key, std::string name) {
+void ApiKeyStore::set_inline_key(std::string key, std::string name, ApiKeyQuota quota) {
     std::unique_lock<std::shared_mutex> lk(mu_);
     inline_key_   = std::move(key);
     inline_name_  = name.empty() ? std::string("default") : std::move(name);
+    inline_quota_ = quota;
     auth_enabled_ = !inline_key_.empty() || !file_keys_.empty();
 }
 
@@ -219,14 +352,14 @@ core::Result<bool> ApiKeyStore::reload_if_changed(bool force) {
 AuthResult ApiKeyStore::authorize(
     std::string_view authorization_header,
     std::string_view x_api_key_header) {
-    // B4: Always check file hot-reload BEFORE checking auth_enabled() so a comment-only
+    // Always check file hot-reload BEFORE checking auth_enabled() so a comment-only
     // open-access --api-key-file immediately enables auth when a key is added and
-    // cleanly reverts to open access when all keys are removed!
+    // cleanly reverts to open access when all keys are removed.
     (void)reload_if_changed(false);
 
     std::shared_lock<std::shared_mutex> lk(mu_);
     if (!auth_enabled_) {
-        return AuthResult{true, "anonymous", {}};
+        return AuthResult{true, "anonymous", {}, ApiKeyQuota{}};
     }
 
     std::string_view token = extract_bearer_token(authorization_header);
@@ -234,18 +367,114 @@ AuthResult ApiKeyStore::authorize(
         token = trim_ws(x_api_key_header);
     }
     if (token.empty()) {
-        return AuthResult{false, {}, "Missing API key (provide Authorization: Bearer <key> or x-api-key header)"};
+        return AuthResult{false, {}, "Missing API key (provide Authorization: Bearer <key> or x-api-key header)", {}};
     }
 
     if (!inline_key_.empty() && constant_time_equals(token, inline_key_)) {
-        return AuthResult{true, inline_name_, {}};
+        return AuthResult{true, inline_name_, {}, inline_quota_};
     }
     for (const auto& entry : file_keys_) {
         if (constant_time_equals(token, entry.key)) {
-            return AuthResult{true, entry.name, {}};
+            return AuthResult{true, entry.name, {}, entry.quota};
         }
     }
-    return AuthResult{false, {}, "Invalid API key"};
+    return AuthResult{false, {}, "Invalid API key", {}};
+}
+
+QuotaCheckResult ApiKeyStore::try_acquire_request(
+    const std::string& key_name,
+    const ApiKeyQuota& quota,
+    uint64_t estimated_tokens) {
+    if (quota.max_concurrent == 0u && quota.rpm == 0u && quota.tpm == 0u) {
+        return QuotaCheckResult{true, 0u, {}};
+    }
+
+    core::RealClock real_clock;
+    const core::IClock& clk = clock_ ? *clock_ : real_clock;
+    const int64_t now_ns    = clk.steady_ns();
+    const int64_t cutoff_ns = now_ns - kQuotaWindowNs;
+
+    std::lock_guard<std::mutex> lk(quota_mu_);
+    auto& st = usage_by_key_[key_name];
+
+    while (!st.req_timestamps_ns.empty() && st.req_timestamps_ns.front() <= cutoff_ns) {
+        st.req_timestamps_ns.pop_front();
+    }
+    while (!st.token_events.empty() && st.token_events.front().first <= cutoff_ns) {
+        const uint64_t expired = st.token_events.front().second;
+        st.window_tokens = (st.window_tokens >= expired) ? (st.window_tokens - expired) : 0u;
+        st.token_events.pop_front();
+    }
+
+    if (quota.max_concurrent > 0u && st.active_requests >= quota.max_concurrent) {
+        quota_rejections_total_.fetch_add(1u, std::memory_order_relaxed);
+        return QuotaCheckResult{
+            false,
+            1u,
+            "API key '" + key_name + "' exceeded max_concurrent limit (" +
+                std::to_string(quota.max_concurrent) + ")",
+        };
+    }
+    if (quota.rpm > 0u && st.req_timestamps_ns.size() >= quota.rpm) {
+        quota_rejections_total_.fetch_add(1u, std::memory_order_relaxed);
+        const uint32_t retry_s = compute_retry_after_sec(st.req_timestamps_ns.front(), now_ns);
+        return QuotaCheckResult{
+            false,
+            retry_s,
+            "API key '" + key_name + "' exceeded rpm rate limit (" +
+                std::to_string(quota.rpm) + " req/min)",
+        };
+    }
+    if (quota.tpm > 0u) {
+        const uint64_t used_now = st.window_tokens + st.in_flight_tokens;
+        const bool over_tpm =
+            (used_now >= quota.tpm) ||
+            (used_now > 0u && (used_now + estimated_tokens) > quota.tpm);
+        if (over_tpm) {
+            quota_rejections_total_.fetch_add(1u, std::memory_order_relaxed);
+            const uint32_t retry_s =
+                !st.token_events.empty()
+                    ? compute_retry_after_sec(st.token_events.front().first, now_ns)
+                    : 1u;
+            return QuotaCheckResult{
+                false,
+                retry_s,
+                "API key '" + key_name + "' exceeded tpm token rate limit (" +
+                    std::to_string(quota.tpm) + " tok/min)",
+            };
+        }
+    }
+
+    ++st.active_requests;
+    st.req_timestamps_ns.push_back(now_ns);
+    st.in_flight_tokens += estimated_tokens;
+    return QuotaCheckResult{true, 0u, {}};
+}
+
+void ApiKeyStore::release_request(
+    const std::string& key_name,
+    uint64_t actual_tokens,
+    uint64_t reserved_tokens) {
+    core::RealClock real_clock;
+    const core::IClock& clk = clock_ ? *clock_ : real_clock;
+    const int64_t now_ns    = clk.steady_ns();
+
+    std::lock_guard<std::mutex> lk(quota_mu_);
+    auto it = usage_by_key_.find(key_name);
+    if (it == usage_by_key_.end()) {
+        return;
+    }
+    auto& st = it->second;
+    if (st.active_requests > 0u) {
+        --st.active_requests;
+    }
+    st.in_flight_tokens = (st.in_flight_tokens >= reserved_tokens)
+                              ? (st.in_flight_tokens - reserved_tokens)
+                              : 0u;
+    if (actual_tokens > 0u) {
+        st.token_events.emplace_back(now_ns, actual_tokens);
+        st.window_tokens += actual_tokens;
+    }
 }
 
 bool ApiKeyStore::auth_enabled() const noexcept {

@@ -223,6 +223,62 @@ __global__ void k_kv_compact_tail_batched(
         v_dtype_u32);
 }
 
+// Mid-block Copy-on-Write partial KV block copy: copies tokens [0..valid_tokens) from src_block -> dst_block.
+// Grid: (n_head_kv, 2, 1), Block: (32, 1, 1).
+__launch_bounds__(32)
+__global__ void k_kv_copy_block_partial(
+    uint8_t* __restrict__ k_pool,
+    uint8_t* __restrict__ v_pool,
+    uint32_t src_block,
+    uint32_t dst_block,
+    uint32_t valid_tokens,
+    uint32_t n_head_kv,
+    uint32_t head_dim,
+    uint32_t k_dtype_u32,
+    uint32_t v_dtype_u32) {
+    const uint32_t h_kv = blockIdx.x;
+    const bool     is_v = (blockIdx.y != 0u);
+    const uint32_t lane = threadIdx.x;
+
+    uint8_t*       pool  = is_v ? v_pool : k_pool;
+    const KvDtype  dtype = static_cast<KvDtype>(is_v ? v_dtype_u32 : k_dtype_u32);
+    const uint32_t lo_b  = kv_tok_lo_bytes_dev(dtype, head_dim);
+    const uint32_t hi_b  = kv_tok_hi_bytes_dev(dtype, head_dim);
+    const uint32_t sc_b  = kv_tok_scale_bytes_dev(dtype, head_dim);
+    const uint32_t lo_sl = kKvBlockSize * lo_b;
+    const uint32_t pl_sl = lo_sl + kKvBlockSize * hi_b;
+
+    const uint8_t* src_hb = pool + kv_head_base_offset_dev(dtype, n_head_kv, head_dim, src_block, h_kv);
+    uint8_t*       dst_hb = pool + kv_head_base_offset_dev(dtype, n_head_kv, head_dim, dst_block, h_kv);
+
+    for (uint32_t tok = 0u; tok < valid_tokens; ++tok) {
+        const uint32_t* src_lo_u32 = reinterpret_cast<const uint32_t*>(src_hb + static_cast<size_t>(tok) * lo_b);
+        uint32_t*       dst_lo_u32 = reinterpret_cast<uint32_t*>(dst_hb + static_cast<size_t>(tok) * lo_b);
+        const uint32_t  lo_words   = lo_b >> 2u;
+        for (uint32_t w = lane; w < lo_words; w += 32u) {
+            dst_lo_u32[w] = src_lo_u32[w];
+        }
+
+        if (hi_b > 0u) {
+            const uint32_t* src_hi_u32 = reinterpret_cast<const uint32_t*>(src_hb + lo_sl + static_cast<size_t>(tok) * hi_b);
+            uint32_t*       dst_hi_u32 = reinterpret_cast<uint32_t*>(dst_hb + lo_sl + static_cast<size_t>(tok) * hi_b);
+            const uint32_t  hi_words   = hi_b >> 2u;
+            for (uint32_t w = lane; w < hi_words; w += 32u) {
+                dst_hi_u32[w] = src_hi_u32[w];
+            }
+        }
+
+        if (sc_b > 0u) {
+            const uint16_t* src_sc_u16 = reinterpret_cast<const uint16_t*>(src_hb + pl_sl + static_cast<size_t>(tok) * sc_b);
+            uint16_t*       dst_sc_u16 = reinterpret_cast<uint16_t*>(dst_hb + pl_sl + static_cast<size_t>(tok) * sc_b);
+            const uint32_t  sc_halves  = sc_b >> 1u;
+            for (uint32_t h = lane; h < sc_halves; h += 32u) {
+                dst_sc_u16[h] = src_sc_u16[h];
+            }
+        }
+    }
+}
+
 core::Status check_hip_aux(const char* name) {
     const hipError_t err = hipGetLastError();
     if (err == hipSuccess) {
@@ -247,6 +303,30 @@ core::Status hip_launch_paged_fa2_merge(
     hipLaunchKernelGGL(
         k_paged_fa2_merge,
         dim3(params.n_head_q, params.T, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        static_cast<const float*>(params.scratch),
+        static_cast<const uint16_t*>(params.gate_f16_opt),
+        static_cast<uint16_t*>(params.out_f16),
+        params.out_f32,
+        params.n_head_q,
+        params.head_dim,
+        num_splits);
+    return check_hip_aux("k_paged_fa2_merge");
+}
+
+core::Status hip_launch_paged_fa2_merge_batched(
+    const runtime::HipStream& stream,
+    const PagedAttentionBatchedParams& params,
+    uint32_t num_splits) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_paged_fa2_merge,
+        dim3(params.n_head_q, params.B, 1u),
         dim3(32u, 1u, 1u),
         0,
         stream.native_handle(),
@@ -309,6 +389,31 @@ core::Status hip_launch_kv_compact_tail_batched(
         static_cast<uint32_t>(params.k_dtype),
         static_cast<uint32_t>(params.v_dtype));
     return check_hip_aux("k_kv_compact_tail_batched");
+}
+
+core::Status hip_launch_kv_copy_block_partial(
+    const runtime::HipStream& stream,
+    const KvCopyBlockPartialParams& params) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_kv_copy_block_partial,
+        dim3(params.n_head_kv, 2u, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        static_cast<uint8_t*>(params.k_pool),
+        static_cast<uint8_t*>(params.v_pool),
+        params.src_block,
+        params.dst_block,
+        params.valid_tokens,
+        params.n_head_kv,
+        params.head_dim,
+        static_cast<uint32_t>(params.k_dtype),
+        static_cast<uint32_t>(params.v_dtype));
+    return check_hip_aux("k_kv_copy_block_partial");
 }
 
 } // namespace valinor::engine::kernels::detail

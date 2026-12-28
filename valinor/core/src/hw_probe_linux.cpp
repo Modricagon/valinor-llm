@@ -1,4 +1,5 @@
 #include "valinor/core/hw_probe.hpp"
+#include "valinor/core/health_guard.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -271,6 +272,113 @@ Result<HardwareSnapshot> probe_os_hardware(const IEnvProvider& env) {
 #endif
 
     return hw;
+}
+
+Result<HealthReading> probe_os_health() {
+    HealthReading out{};
+#if defined(__linux__)
+    auto inspect_drm_device = [&](const std::string& sys_dev) {
+        const uint32_t vendor = parse_hex_u32_file(sys_dev + "/vendor");
+        if (vendor != 0x1002u) {
+            return;
+        }
+
+        uint64_t vram_total = 0;
+        uint64_t vram_used  = 0;
+        if (parse_u64_file(sys_dev + "/mem_info_vram_total", vram_total) && vram_total > 0 &&
+            parse_u64_file(sys_dev + "/mem_info_vram_used", vram_used)) {
+            const double ratio = std::clamp(
+                static_cast<double>(vram_used) / static_cast<double>(vram_total), 0.0, 1.0);
+            if (!out.vram_available || ratio > out.vram_pressure_ratio) {
+                out.vram_available      = true;
+                out.vram_pressure_ratio = ratio;
+                out.vram_used_mib       = vram_used / kBytesPerMib;
+                out.vram_budget_mib     = vram_total / kBytesPerMib;
+            }
+        }
+
+        const std::string hwmon_root = sys_dev + "/hwmon";
+        ScopedDir hdir(opendir(hwmon_root.c_str()));
+        if (!hdir) {
+            return;
+        }
+        struct dirent* hent = nullptr;
+        while ((hent = readdir(hdir.get())) != nullptr) {
+            if (std::strncmp(hent->d_name, "hwmon", 5) != 0) {
+                continue;
+            }
+            const std::string hpath = hwmon_root + "/" + hent->d_name;
+            ScopedDir tdir(opendir(hpath.c_str()));
+            if (!tdir) {
+                continue;
+            }
+            struct dirent* tent = nullptr;
+            while ((tent = readdir(tdir.get())) != nullptr) {
+                const std::string fname(tent->d_name);
+                if (fname.size() > 10 &&
+                    fname.compare(0, 4, "temp") == 0 &&
+                    fname.compare(fname.size() - 6, 6, "_input") == 0) {
+                    uint64_t milli_c = 0;
+                    if (parse_u64_file(hpath + "/" + fname, milli_c)) {
+                        double temp_c = static_cast<double>(milli_c) / 1000.0;
+                        if (temp_c > 0.0 && temp_c < 150.0) {
+                            // AMD RDNA junction/hotspot & GDDR6 mem sensors run ~15C higher than edge
+                            // (TJMax 105-110C vs edge 88-95C); normalize them to edge-equivalent thermal margin.
+                            const std::string label_path =
+                                hpath + "/" + fname.substr(0, fname.size() - 6) + "_label";
+                            std::string label;
+                            if (std::ifstream lf(label_path); lf && std::getline(lf, label)) {
+                                while (!label.empty() &&
+                                       (label.back() == '\r' || label.back() == '\n' ||
+                                        label.back() == ' ' || label.back() == '\t')) {
+                                    label.pop_back();
+                                }
+                            }
+                            if (label == "junction" || label == "mem") {
+                                temp_c = std::max(0.0, temp_c - 15.0);
+                            }
+                            if (!out.temp_available || temp_c > out.max_temp_c) {
+                                out.temp_available = true;
+                                out.max_temp_c     = temp_c;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    bool found_render = false;
+    ScopedDir drm_dir(opendir("/sys/class/drm"));
+    if (drm_dir) {
+        struct dirent* ent = nullptr;
+        while ((ent = readdir(drm_dir.get())) != nullptr) {
+            if (std::strncmp(ent->d_name, "renderD", 7) != 0) {
+                continue;
+            }
+            const std::string dev_node = std::string("/dev/dri/") + ent->d_name;
+            if (access(dev_node.c_str(), R_OK | W_OK) != 0) {
+                continue;
+            }
+            found_render = true;
+            inspect_drm_device(std::string("/sys/class/drm/") + ent->d_name + "/device");
+        }
+    }
+    if (!found_render) {
+        ScopedDir card_dir(opendir("/sys/class/drm"));
+        if (card_dir) {
+            struct dirent* ent = nullptr;
+            while ((ent = readdir(card_dir.get())) != nullptr) {
+                if (std::strncmp(ent->d_name, "card", 4) != 0 ||
+                    std::strchr(ent->d_name, '-') != nullptr) {
+                    continue;
+                }
+                inspect_drm_device(std::string("/sys/class/drm/") + ent->d_name + "/device");
+            }
+        }
+    }
+#endif
+    return out;
 }
 
 } // namespace valinor::core

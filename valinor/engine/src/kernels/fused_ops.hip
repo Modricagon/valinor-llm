@@ -682,6 +682,116 @@ __global__ void k_qkv_prep(
     }
 }
 
+__launch_bounds__(32)
+__global__ void k_qkv_prep_batched(
+    const uint16_t* __restrict__ q_in_f16,
+    const uint16_t* __restrict__ k_in_f16,
+    const uint16_t* __restrict__ v_in_f16,
+    uint16_t* __restrict__ q_out_f16,
+    uint8_t* __restrict__ k_pool,
+    uint8_t* __restrict__ v_pool,
+    const float* __restrict__ q_norm_w_f32,
+    const float* __restrict__ k_norm_w_f32,
+    const runtime::BatchStepParams* __restrict__ batch_params_dev,
+    uint32_t n_head_q,
+    uint32_t n_head_kv,
+    uint32_t head_dim,
+    uint32_t rope_dim,
+    uint32_t is_swa_u32,
+    float rms_eps,
+    float log_freq_base,
+    float freq_scale,
+    uint32_t rope_mode_u32,
+    uint32_t k_dtype_u32,
+    uint32_t v_dtype_u32) {
+    __shared__ float smem[512];
+
+    const uint32_t lane      = threadIdx.x; // 0..31 (single Wave32)
+    const uint32_t head_work = blockIdx.x;
+    const uint32_t b         = blockIdx.y;
+
+    const uint32_t rpos   = batch_params_dev->positions[b];
+    const uint32_t n_sub  = head_dim >> 5u;
+    const uint32_t half_r = rope_dim >> 1u;
+    const float    inv_rd = -2.0f / static_cast<float>(rope_dim);
+
+    auto apply_norm_and_rope_smem = [&](const float* norm_w) {
+        if (norm_w != nullptr) {
+            float ss = 0.0f;
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                const float x = smem[d];
+                ss = fmaf(x, x, ss);
+            }
+            const float inv_rms = rsqrtf(wave32_sum(ss) / static_cast<float>(head_dim) + rms_eps);
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                smem[d] = (smem[d] * inv_rms) * norm_w[d];
+            }
+        }
+        __syncthreads();
+        if (rope_mode_u32 != 2u) {
+            for (uint32_t i = lane; i < half_r; i += 32u) {
+                const float inv_freq = expf(static_cast<float>(i) * inv_rd * log_freq_base);
+                const float theta    = static_cast<float>(rpos) * freq_scale * inv_freq;
+                float       s        = 0.0f;
+                float       c        = 0.0f;
+                sincosf(theta, &s, &c);
+                const uint32_t idx0 = (rope_mode_u32 == 0u) ? i : (i << 1u);
+                const uint32_t idx1 = (rope_mode_u32 == 0u) ? (i + half_r) : ((i << 1u) + 1u);
+                const float    x0   = smem[idx0];
+                const float    x1   = smem[idx1];
+                smem[idx0]          = x0 * c - x1 * s;
+                smem[idx1]          = x0 * s + x1 * c;
+            }
+            __syncthreads();
+        }
+    };
+
+    if (head_work < n_head_q) {
+        const uint32_t h_q  = head_work;
+        const size_t   base = (static_cast<size_t>(b) * n_head_q + h_q) * head_dim;
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            smem[d] = kv_u16_f16_to_f32(q_in_f16[base + d]);
+        }
+        apply_norm_and_rope_smem(q_norm_w_f32);
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            q_out_f16[base + d] = kv_f32_to_u16_f16(smem[d]);
+        }
+        return;
+    }
+
+    const int32_t phys_blk_i = (is_swa_u32 != 0u)
+                                   ? batch_params_dev->swa_write_pages[b]
+                                   : batch_params_dev->full_write_pages[b];
+    if (phys_blk_i < 0) {
+        return;
+    }
+    const uint32_t phys_blk   = static_cast<uint32_t>(phys_blk_i);
+    const uint32_t tok_in_blk = batch_params_dev->kv_write_offsets[b];
+
+    if (head_work < n_head_q + n_head_kv) {
+        const uint32_t h_kv  = head_work - n_head_q;
+        const size_t   base  = (static_cast<size_t>(b) * n_head_kv + h_kv) * head_dim;
+        const KvDtype  ktype = static_cast<KvDtype>(k_dtype_u32);
+        for (uint32_t d = lane; d < head_dim; d += 32u) {
+            smem[d] = kv_u16_f16_to_f32(k_in_f16[base + d]);
+        }
+        apply_norm_and_rope_smem(k_norm_w_f32);
+        uint8_t* k_head_base = k_pool + kv_head_base_offset_dev(ktype, n_head_kv, head_dim, phys_blk, h_kv);
+        for (uint32_t sb = 0u; sb < n_sub; ++sb) {
+            kv_quantize_subblock_wave32_dev(ktype, k_head_base, head_dim, tok_in_blk, sb, lane, smem[(sb << 5u) + lane]);
+        }
+    } else {
+        const uint32_t h_kv  = head_work - n_head_q - n_head_kv;
+        const size_t   base  = (static_cast<size_t>(b) * n_head_kv + h_kv) * head_dim;
+        const KvDtype  vtype = static_cast<KvDtype>(v_dtype_u32);
+        uint8_t*       v_head_base = v_pool + kv_head_base_offset_dev(vtype, n_head_kv, head_dim, phys_blk, h_kv);
+        for (uint32_t sb = 0u; sb < n_sub; ++sb) {
+            const float v_val = kv_u16_f16_to_f32(v_in_f16[base + (sb << 5u) + lane]);
+            kv_quantize_subblock_wave32_dev(vtype, v_head_base, head_dim, tok_in_blk, sb, lane, v_val);
+        }
+    }
+}
+
 core::Status check_hip_launch(const char* name) {
     const hipError_t err = hipGetLastError();
     if (err == hipSuccess) {
@@ -1031,6 +1141,45 @@ core::Status hip_launch_qkv_prep(
         static_cast<uint32_t>(params.k_dtype),
         static_cast<uint32_t>(params.v_dtype));
     return check_hip_launch("k_qkv_prep");
+}
+
+core::Status hip_launch_qkv_prep_batched(
+    const runtime::HipStream& stream,
+    const QkvPrepBatchedParams& params) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const uint32_t rdim          = (params.rope_dim == 0u) ? params.head_dim : params.rope_dim;
+    const uint32_t total_heads   = params.n_head_q + 2u * params.n_head_kv;
+    const float    log_freq_base = std::log(params.freq_base);
+    hipLaunchKernelGGL(
+        k_qkv_prep_batched,
+        dim3(total_heads, params.B, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        static_cast<const uint16_t*>(params.q_in_f16),
+        static_cast<const uint16_t*>(params.k_in_f16),
+        static_cast<const uint16_t*>(params.v_in_f16),
+        static_cast<uint16_t*>(params.q_out_f16),
+        static_cast<uint8_t*>(params.k_pool),
+        static_cast<uint8_t*>(params.v_pool),
+        params.q_norm_w_f32,
+        params.k_norm_w_f32,
+        params.batch_params_dev,
+        params.n_head_q,
+        params.n_head_kv,
+        params.head_dim,
+        rdim,
+        params.is_swa ? 1u : 0u,
+        params.rms_eps,
+        log_freq_base,
+        params.freq_scale,
+        static_cast<uint32_t>(params.rope_mode),
+        static_cast<uint32_t>(params.k_dtype),
+        static_cast<uint32_t>(params.v_dtype));
+    return check_hip_launch("k_qkv_prep_batched");
 }
 
 } // namespace valinor::engine::kernels::detail

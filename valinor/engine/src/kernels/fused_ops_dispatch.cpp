@@ -227,4 +227,44 @@ core::Status launch_qkv_prep(
 #endif
 }
 
+core::Status launch_qkv_prep_batched(
+    const runtime::HipStream& stream,
+    const QkvPrepBatchedParams& params) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep_batched: invalid HipStream");
+    }
+    if (params.B == 0u) {
+        return core::Status::Ok();
+    }
+    if (params.B > runtime::kMaxParallelSlots) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep_batched: B exceeds kMaxParallelSlots");
+    }
+    if (params.n_head_kv == 0u ||
+        params.head_dim == 0u || (params.head_dim % kKvSubBlock) != 0u || params.head_dim > 512u) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep_batched: invalid head geometry");
+    }
+    if (!is_valid_kv_dtype(params.k_dtype) || !is_valid_kv_dtype(params.v_dtype)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep_batched: invalid K/V dtype");
+    }
+    const uint32_t rdim = (params.rope_dim == 0u) ? params.head_dim : params.rope_dim;
+    if (rdim > params.head_dim || (rdim & 1u) != 0u) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep_batched: invalid rope_dim");
+    }
+    if (params.n_head_q > 0u && (params.q_in_f16 == nullptr || params.q_out_f16 == nullptr)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep_batched: null Q tensor pointer");
+    }
+    if (params.k_in_f16 == nullptr || params.v_in_f16 == nullptr ||
+        params.k_pool == nullptr || params.v_pool == nullptr ||
+        params.batch_params_dev == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_qkv_prep_batched: null KV/batch pointer");
+    }
+    return detail::hip_launch_qkv_prep_batched(stream, params);
+#else
+    (void)stream;
+    (void)params;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "launch_qkv_prep_batched requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 } // namespace valinor::engine::kernels

@@ -109,7 +109,18 @@ core::Status LmHeadBlock::forward_local_logits_and_vtopk(
     }
 
     // 4. Optional GPU grammar allowed-token bitmask (ADR-0006, split-row TP ready)
-    if (in.grammar_bitmask_dev != nullptr || in.step_params_dev != nullptr) {
+    if (in.batch_params_dev != nullptr) {
+        kernels::GrammarBitmaskBatchedParams gbp{};
+        gbp.logits_f32       = in.logits_local_f32;
+        gbp.batch_params_dev = in.batch_params_dev;
+        gbp.B                = in.T;
+        gbp.vocab_local      = cfg_.vocab_local;
+        gbp.vocab_offset     = cfg_.vocab_offset;
+        gbp.vocab_total      = cfg_.vocab_total;
+        if (auto st = kernels::launch_apply_grammar_bitmask_batched(stream, gbp); !st.ok()) {
+            return st;
+        }
+    } else if (in.grammar_bitmask_dev != nullptr || in.step_params_dev != nullptr) {
         kernels::GrammarBitmaskParams gbp{};
         gbp.logits_f32           = in.logits_local_f32;
         gbp.bitmask_dev          = in.grammar_bitmask_dev;
@@ -176,6 +187,38 @@ core::Status LmHeadBlock::merge_ranks_and_sample(
     }
 
     return kernels::launch_gpu_dfs_reject_sample(stream, eff);
+}
+
+core::Status LmHeadBlock::merge_ranks_and_sample_batch(
+    const runtime::HipStream& stream,
+    const kernels::VTopKRow* const* rank_vtopk_ptrs_dev,
+    uint32_t world_size,
+    kernels::VTopKRow* merged_vtopk_dev,
+    const kernels::BatchSampleParams& sample_params) {
+    if (sample_params.B == 0u) {
+        return core::Status::Ok();
+    }
+
+    kernels::BatchSampleParams eff = sample_params;
+    if (world_size > 1u) {
+        if (rank_vtopk_ptrs_dev == nullptr || merged_vtopk_dev == nullptr) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "LmHeadBlock::merge_ranks_and_sample_batch: null merge pointers for world_size > 1");
+        }
+        kernels::VTopKMergeRanksParams mp{};
+        mp.rank_rows_dev = rank_vtopk_ptrs_dev;
+        mp.out_rows_dev  = merged_vtopk_dev;
+        mp.world_size    = world_size;
+        mp.T             = sample_params.B;
+        mp.k             = kernels::kVTopKMaxK;
+        if (auto st = kernels::launch_tp_vtopk_merge_ranks(stream, mp); !st.ok()) {
+            return st;
+        }
+        eff.vtopk_dev = merged_vtopk_dev;
+    }
+
+    return kernels::launch_gpu_batch_sample(stream, eff);
 }
 
 } // namespace valinor::engine::blocks

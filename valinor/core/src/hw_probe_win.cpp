@@ -1,4 +1,5 @@
 #include "valinor/core/hw_probe.hpp"
+#include "valinor/core/health_guard.hpp"
 
 #include <windows.h>
 #include <winternl.h>
@@ -302,6 +303,63 @@ Result<HardwareSnapshot> probe_os_hardware(const IEnvProvider& env) {
 
     hw.gpus = apply_visible_devices_filter(all_gpus, env, hw.hip_visible_explicit);
     return hw;
+}
+
+Result<HealthReading> probe_os_health() {
+    HealthReading out{};
+
+    ScopedHModule h_dxgi(LoadLibraryA("dxgi.dll"));
+    if (!h_dxgi) {
+        return out;
+    }
+
+    using CreateDxgiFn = HRESULT (WINAPI *)(REFIID, void**);
+    auto p_create = reinterpret_cast<CreateDxgiFn>(GetProcAddress(h_dxgi.get(), "CreateDXGIFactory1"));
+    ScopedComPtr<IDXGIFactory1> fac;
+    if (!p_create || FAILED(p_create(kIidDxgiFactory1, reinterpret_cast<void**>(fac.put()))) || !fac) {
+        return out;
+    }
+
+    for (UINT i = 0;; ++i) {
+        ScopedComPtr<IDXGIAdapter1> ad;
+        if (fac->EnumAdapters1(i, ad.put()) == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        if (!ad) {
+            continue;
+        }
+
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(ad->GetDesc1(&desc))) {
+            continue;
+        }
+        if (desc.VendorId != 0x1002 || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            continue;
+        }
+        if (desc.DedicatedVideoMemory < kMinDiscreteVramMib * kBytesPerMib) {
+            continue;
+        }
+
+        ScopedComPtr<IDXGIAdapter3> ad3;
+        if (SUCCEEDED(ad->QueryInterface(kIidDxgiAdapter3, reinterpret_cast<void**>(ad3.put()))) && ad3) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+            if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi)) &&
+                vmi.Budget > 0) {
+                const double ratio = std::clamp(
+                    static_cast<double>(vmi.CurrentUsage) / static_cast<double>(vmi.Budget),
+                    0.0,
+                    1.0);
+                if (!out.vram_available || ratio > out.vram_pressure_ratio) {
+                    out.vram_available      = true;
+                    out.vram_pressure_ratio = ratio;
+                    out.vram_used_mib       = static_cast<uint64_t>(vmi.CurrentUsage / kBytesPerMib);
+                    out.vram_budget_mib     = static_cast<uint64_t>(vmi.Budget / kBytesPerMib);
+                }
+            }
+        }
+    }
+
+    return out;
 }
 
 } // namespace valinor::core

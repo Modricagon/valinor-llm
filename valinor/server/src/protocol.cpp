@@ -936,7 +936,25 @@ std::string format_prometheus_metrics(const ServerMetricsSnapshot& m) {
         << "# TYPE valinor:prompt_cache_evictions_total counter\n"
         << "valinor:prompt_cache_evictions_total " << m.prompt_cache_evictions << "\n"
         << "# TYPE valinor:prompt_cache_ephemeral_hints_total counter\n"
-        << "valinor:prompt_cache_ephemeral_hints_total " << m.ephemeral_cache_hints << "\n";
+        << "valinor:prompt_cache_ephemeral_hints_total " << m.ephemeral_cache_hints << "\n"
+        << "# TYPE valinor_active_slots gauge\n"
+        << "valinor_active_slots " << m.active_slots << "\n"
+        << "# TYPE valinor_queued_requests gauge\n"
+        << "valinor_queued_requests " << m.queued_requests << "\n"
+        << "# TYPE valinor_active_draft_n_max gauge\n"
+        << "valinor_active_draft_n_max " << m.active_draft_n_max << "\n"
+        << "# TYPE valinor_thermal_throttle_active gauge\n"
+        << "valinor_thermal_throttle_active " << (m.thermal_throttle_active ? 1 : 0) << "\n"
+        << "# TYPE valinor_thermal_max_temp_celsius gauge\n"
+        << "valinor_thermal_max_temp_celsius " << m.max_temp_c << "\n"
+        << "# TYPE valinor_vram_pressure_ratio gauge\n"
+        << "valinor_vram_pressure_ratio " << m.vram_pressure_ratio << "\n"
+        << "# TYPE valinor_quota_rejections_total counter\n"
+        << "valinor_quota_rejections_total " << m.quota_rejections_total << "\n"
+        << "# TYPE valinor_batched_decode_steps_total counter\n"
+        << "valinor_batched_decode_steps_total " << m.batched_decode_steps_total << "\n"
+        << "# TYPE valinor_prefill_interleaves_total counter\n"
+        << "valinor_prefill_interleaves_total " << m.prefill_interleaves_total << "\n";
     return oss.str();
 }
 
@@ -963,17 +981,30 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
         });
     }
     nlohmann::json out{
-        {"engine",           "valinor-native"},
-        {"model",            m.model_id},
-        {"arch",             m.architecture},
-        {"world_size",       m.world_size},
-        {"queued_requests",  m.queued_requests},
-        {"vram_used_bytes",  m.vram_used_bytes},
-        {"vram_total_bytes", m.vram_total_bytes},
-        {"ram_used_bytes",   m.ram_used_bytes},
-        {"kv_blocks_used",   m.kv_blocks_used},
-        {"kv_blocks_total",  m.kv_blocks_total},
-        {"slots",            std::move(slots_arr)},
+        {"engine",                     "valinor-native"},
+        {"model",                      m.model_id},
+        {"arch",                       m.architecture},
+        {"world_size",                 m.world_size},
+        {"active_slots",               m.active_slots},
+        {"queued_requests",            m.queued_requests},
+        {"active_draft_n_max",         m.active_draft_n_max},
+        {"decode_deadline_ms",         m.decode_deadline_ms},
+        {"aggregate_decode_tok_per_s", m.aggregate_decode_tok_per_s},
+        {"throttle_state",             std::string(core::throttle_level_name(m.thermal_throttle_level))},
+        {"thermal_throttle_active",    m.thermal_throttle_active},
+        {"max_temp_c",                 m.max_temp_c},
+        {"temp_available",             m.temp_available},
+        {"vram_pressure_ratio",        m.vram_pressure_ratio},
+        {"vram_pressure_available",    m.vram_pressure_available},
+        {"quota_rejections_total",     m.quota_rejections_total},
+        {"batched_decode_steps_total", m.batched_decode_steps_total},
+        {"prefill_interleaves_total",  m.prefill_interleaves_total},
+        {"vram_used_bytes",            m.vram_used_bytes},
+        {"vram_total_bytes",           m.vram_total_bytes},
+        {"ram_used_bytes",             m.ram_used_bytes},
+        {"kv_blocks_used",             m.kv_blocks_used},
+        {"kv_blocks_total",            m.kv_blocks_total},
+        {"slots",                      std::move(slots_arr)},
     };
     if (m.roofline_profile.has_value()) {
         out["roofline_profile"] = nlohmann::json::parse(

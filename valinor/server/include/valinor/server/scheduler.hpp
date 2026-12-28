@@ -1,11 +1,13 @@
 #pragma once
 
+#include "valinor/core/health_guard.hpp"
 #include "valinor/core/result.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
 #include "valinor/engine/vocab/tokenizer.hpp"
+#include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
 #include "valinor/server/output_parser.hpp"
 #include "valinor/server/protocol.hpp"
@@ -18,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,11 +28,38 @@
 namespace valinor::server {
 
 // ---------------------------------------------------------------------------
-// Slot-Indexed ServerScheduler (ADR-0007, TSan-Clean)
-//   - SlotContext[] array (S = 1 active slot in M1, ready for M1B --parallel N)
-//   - FIFO queue + dedicated worker thread (single-owner GPU execution = 0 data races)
-//   - Per-request atomic cancellation (immediate abort on SSE client disconnect)
-//   - O(1) Radix prefix reuse across turns, XGrammar GPU bitmasks, live /dev/reconfigure
+// Pure Zone 1 Scheduling & Concurrency-Adaptive Speculative Policies
+// ---------------------------------------------------------------------------
+struct AdaptiveDraftCurve {
+    uint32_t single_slot_max      = 15u; // S == 1: full DFlash2 speed
+    uint32_t two_slot_max         = 0u;  // S == 2: 0 => pure batched decode (or configurable e.g. 7)
+    uint32_t high_concurrency_max = 0u;  // S >= 3: pure batched decode (highest aggregate t/s & lowest p99 ITL)
+};
+
+[[nodiscard]] uint32_t compute_adaptive_draft_n_max(
+    uint32_t base_n_max,
+    uint32_t active_decode_slots,
+    uint32_t pressure_cap,
+    const AdaptiveDraftCurve& curve = {}) noexcept;
+
+struct QueueCandidateInfo {
+    ApiKeyPriority priority   = ApiKeyPriority::Normal;
+    int64_t        enqueue_ns = 0;
+};
+
+// Priority-lane admission selector with deterministic anti-starvation aging.
+[[nodiscard]] size_t select_next_queued_job_index(
+    std::span<const QueueCandidateInfo> candidates,
+    int64_t now_ns,
+    int64_t aging_step_ns = 5'000'000'000LL) noexcept;
+
+// ---------------------------------------------------------------------------
+// Continuous-Batching Slot-Indexed ServerScheduler (ADR-0007, ADR-0009, TSan-Clean)
+//   - SlotContext[S] array (S = 1..32 concurrent slots, --parallel / -np)
+//   - Priority-lane admission + anti-starvation aging + KV budget admission guard
+//   - --decode-deadline-ms prefill/decode interleaving (hot-reloadable via /dev/reconfigure)
+//   - Concurrency-adaptive speculative n_max & Thermal/VRAM SystemHealthGuard
+//   - Dedicated single-worker owner for GPU execution (0 data races under TSan)
 // ---------------------------------------------------------------------------
 
 struct StreamEvent {
@@ -81,11 +111,14 @@ private:
 };
 
 struct SchedulerConfig {
-    std::string model_id;
-    uint32_t    num_slots              = 1u; // S = 1 in M1
-    bool        enable_grammar_cache   = true;
-    ParserFormat forced_parser_format  = ParserFormat::Plain;
-    bool        auto_detect_parser     = true;
+    std::string        model_id;
+    uint32_t           num_slots                = 1u;   // Clamped [1, 32]
+    uint32_t           interleave_prefill_chunk = 256u; // Bounded prefill slice when interleaving with active decode
+    int64_t            priority_aging_step_ns   = 5'000'000'000LL;
+    AdaptiveDraftCurve adaptive_draft_curve{};
+    bool               enable_grammar_cache     = true;
+    ParserFormat       forced_parser_format     = ParserFormat::Plain;
+    bool               auto_detect_parser       = true;
 };
 
 class ServerScheduler {
@@ -97,7 +130,9 @@ public:
         engine::vocab::Tokenizer tokenizer,
         ChatTemplateEngine chat_template,
         RuntimeConfigStore* runtime_config,
-        const core::IClock* clock = nullptr);
+        const core::IClock* clock = nullptr,
+        std::shared_ptr<core::SystemHealthGuard> health_guard = nullptr,
+        const ApiKeyStore* api_keys = nullptr);
 
     ~ServerScheduler();
 
@@ -120,6 +155,7 @@ public:
     [[nodiscard]] std::string architecture() const;
     [[nodiscard]] uint32_t    max_ctx() const noexcept;
     [[nodiscard]] uint32_t    world_size() const noexcept;
+    [[nodiscard]] uint32_t    num_slots() const noexcept { return static_cast<uint32_t>(slots_.size()); }
 
 private:
     struct SlotContext {
@@ -135,11 +171,39 @@ private:
         double      decode_tok_per_s = 0.0;
         double      spec_tok_per_upd = 0.0;
         bool        has_vision       = false;
+
+        // Per-slot continuous-batching execution state (owned exclusively by worker thread)
+        InferenceRequest                                   req{};
+        std::shared_ptr<JobHandle::Channel>                ch;
+        std::vector<int32_t>                               prompt_tokens_vec;
+        uint32_t                                           prompt_cursor        = 0u;
+        uint32_t                                           effective_max_tokens = 0u;
+        uint32_t                                           seq_len_current      = 0u;
+        std::vector<int32_t>                               full_history;
+        int32_t                                            cur_tok              = -1;
+        uint64_t                                           decode_step_counter  = 0u;
+        bool                                               use_cpu_fallback     = false;
+        bool                                               has_non_empty_stop   = false;
+        bool                                               hit_stop_seq         = false;
+        bool                                               hit_eog              = false;
+        bool                                               stopped_on_grammar   = false;
+        bool                                               restored_loop        = false;
+        uint32_t                                           restored_loop_base   = 1u;
+        std::string                                        stop_pending;
+        ParserFormat                                       effective_parser_fmt = ParserFormat::Plain;
+        std::unique_ptr<StreamingOutputParser>             parser;
+        std::unique_ptr<engine::vocab::StreamingDetokenizer> detok;
+        std::unique_ptr<engine::spec::GrammarMatcher>      matcher;
+        std::vector<uint32_t>                              mask_buf;
+        InferenceResult                                    final_res{};
+        int64_t                                            t_start_ns           = 0;
+        int64_t                                            t_first_ns           = 0;
     };
 
     struct QueuedJob {
-        InferenceRequest                   req;
+        InferenceRequest                    req;
         std::shared_ptr<JobHandle::Channel> ch;
+        int64_t                             enqueue_ns = 0;
     };
 
     struct ControlOp {
@@ -152,7 +216,23 @@ private:
 
     void worker_loop();
     void execute_control(ControlOp& op);
-    void execute_job(SlotContext& slot, QueuedJob& job);
+    void admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_t max_allowed_slots);
+    bool try_start_slot(SlotContext& slot, QueuedJob& job, const RuntimeConfigSnapshot& rc);
+    void step_prefill_slot(SlotContext& slot, bool use_bounded_slice, uint32_t slice_tokens);
+    void step_decode_slots(
+        const std::vector<uint32_t>& decode_indices,
+        const RuntimeConfigSnapshot& rc,
+        uint32_t effective_draft_n_max);
+    bool handle_slot_token(
+        SlotContext& slot,
+        int32_t tok_id,
+        const engine::spec::CpuSampleResult* cpu_detail);
+    void dispatch_slot_deltas(SlotContext& slot, std::vector<OutputDelta>&& deltas);
+    void feed_slot_stop_holdback(SlotContext& slot, std::string_view piece, bool is_final_flush);
+    void finish_slot_ok(SlotContext& slot);
+    void fail_slot(SlotContext& slot, core::Status err);
+    void reset_slot_idle(SlotContext& slot);
+    uint32_t count_active_slots() const noexcept;
     void push_event(const std::shared_ptr<JobHandle::Channel>& ch, StreamEvent ev, bool close_after);
     void update_slot_snapshot(const SlotContext& slot);
     void refresh_cached_telemetry();
@@ -165,28 +245,39 @@ private:
     engine::spec::GrammarCompilerCache        grammar_cache_;
     RuntimeConfigStore*                       runtime_config_ = nullptr;
     const core::IClock*                       clock_          = nullptr;
+    std::shared_ptr<core::SystemHealthGuard>  health_guard_;
+    const ApiKeyStore*                        api_keys_       = nullptr;
     ParserFormat                              parser_format_  = ParserFormat::Plain;
 
     std::vector<SlotContext>                  slots_;
+    uint32_t                                  drafter_owner_seq_id_  = 0u;
+    uint32_t                                  last_applied_tree_n_   = 0u;
+    uint32_t                                  prefill_rr_cursor_     = 0u;
+    int64_t                                   last_decode_tick_ns_   = 0;
+
     mutable std::mutex                        queue_mu_;
     std::condition_variable                   queue_cv_;
     std::deque<QueuedJob>                     job_queue_;
     std::deque<std::shared_ptr<ControlOp>>    control_queue_;
     bool                                      running_        = false;
     bool                                      stop_requested_ = false;
-    std::atomic<bool>                         active_job_{false};
+    std::atomic<uint32_t>                     active_slot_count_{0u};
     std::thread                               worker_;
 
     // Metrics & live slot snapshot (protected by state_mu_)
     mutable std::mutex                        state_mu_;
     std::vector<SlotSnapshot>                 slot_snapshots_;
     engine::RunnerTelemetry                   cached_tel_{};
-    uint64_t                                  requests_total_         = 0u;
-    uint64_t                                  prompt_tokens_total_    = 0u;
-    uint64_t                                  generated_tokens_total_ = 0u;
-    uint64_t                                  ephemeral_cache_hints_  = 0u;
-    uint64_t                                  spec_steps_offset_      = 0u;
-    uint64_t                                  spec_accepted_offset_   = 0u;
+    core::HealthDecision                      cached_health_{};
+    uint32_t                                  active_draft_n_max_         = 0u;
+    uint64_t                                  requests_total_             = 0u;
+    uint64_t                                  prompt_tokens_total_        = 0u;
+    uint64_t                                  generated_tokens_total_     = 0u;
+    uint64_t                                  ephemeral_cache_hints_      = 0u;
+    uint64_t                                  prefill_interleaves_total_  = 0u;
+    uint64_t                                  spec_steps_offset_          = 0u;
+    uint64_t                                  spec_accepted_offset_       = 0u;
+    uint64_t                                  batched_decode_offset_      = 0u;
     std::atomic<uint64_t>                     next_req_seq_{1u};
 };
 

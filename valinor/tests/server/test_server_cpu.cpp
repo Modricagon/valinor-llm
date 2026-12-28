@@ -3,6 +3,7 @@
 
 #include "server/mock_runner.hpp"
 
+#include "valinor/core/health_guard.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
@@ -76,15 +77,16 @@ std::vector<nlohmann::json> parse_sse_json_frames(const std::string& body) {
 }
 
 struct CpuTestServer {
-    std::filesystem::path              temp_dir;
-    std::filesystem::path              key_file;
-    RuntimeConfigStore                 runtime_store;
-    ApiKeyStore                        api_keys;
-    MockModelRunner*                   runner_raw  = nullptr;
-    MockDrafter*                       drafter_raw = nullptr;
-    std::unique_ptr<ServerScheduler>   scheduler;
-    std::unique_ptr<ValinorHttpServer> http;
-    int                                port = -1;
+    std::filesystem::path                    temp_dir;
+    std::filesystem::path                    key_file;
+    RuntimeConfigStore                       runtime_store;
+    std::unique_ptr<ApiKeyStore>             api_keys;
+    std::shared_ptr<core::SystemHealthGuard> health_guard;
+    MockModelRunner*                         runner_raw  = nullptr;
+    MockDrafter*                             drafter_raw = nullptr;
+    std::unique_ptr<ServerScheduler>         scheduler;
+    std::unique_ptr<ValinorHttpServer>       http;
+    int                                      port = -1;
 
     ~CpuTestServer() {
         if (http) http->stop();
@@ -94,17 +96,29 @@ struct CpuTestServer {
     }
 };
 
-std::unique_ptr<CpuTestServer> start_cpu_server(
+struct CpuServerStartOptions {
+    bool                                     attach_drafter           = false;
+    bool                                     enable_grammar           = true;
+    uint32_t                                 num_slots                = 1u;
+    uint32_t                                 decode_deadline_ms       = 0u;
+    uint32_t                                 interleave_prefill_chunk = 256u;
+    int64_t                                  priority_aging_step_ns   = 5'000'000'000LL;
+    const core::IClock*                      clock                    = nullptr;
+    std::shared_ptr<core::SystemHealthGuard> health_guard;
+    std::string                              initial_key_file_content =
+        "# Valinor Managed API Keys (open access - authentication disabled)\n";
+};
+
+std::unique_ptr<CpuTestServer> start_cpu_server_opts(
     const std::string& tag,
-    bool attach_drafter = false,
-    bool enable_grammar = true,
-    const std::string& initial_key_file_content =
-        "# Valinor Managed API Keys (open access - authentication disabled)\n") {
+    const CpuServerStartOptions& opts) {
     auto srv      = std::make_unique<CpuTestServer>();
     srv->temp_dir = make_temp_dir(tag);
     srv->key_file = srv->temp_dir / "api-keys.active.txt";
-    write_text_file(srv->key_file, initial_key_file_content);
-    REQUIRE(srv->api_keys.configure_key_file(srv->key_file, 0).ok());
+    write_text_file(srv->key_file, opts.initial_key_file_content);
+    srv->api_keys = std::make_unique<ApiKeyStore>(nullptr, opts.clock);
+    REQUIRE(srv->api_keys->configure_key_file(srv->key_file, 0).ok());
+    srv->health_guard = opts.health_guard;
 
     auto tok = make_cpu_server_tokenizer();
     const uint32_t vocab_sz = static_cast<uint32_t>(tok.vocab_size());
@@ -114,7 +128,7 @@ std::unique_ptr<CpuTestServer> start_cpu_server(
     srv->runner_raw = runner.get();
 
     std::unique_ptr<engine::IDrafter> drafter;
-    if (attach_drafter) {
+    if (opts.attach_drafter) {
         auto md = std::make_unique<MockDrafter>();
         srv->drafter_raw = md.get();
         drafter          = std::move(md);
@@ -127,14 +141,17 @@ std::unique_ptr<CpuTestServer> start_cpu_server(
     rc.dev_reconfigure_enabled = false;
     rc.default_temp            = 0.0f;
     rc.draft_n_max             = 8u;
+    rc.decode_deadline_ms      = opts.decode_deadline_ms;
     srv->runtime_store.reset(rc);
 
     SchedulerConfig scfg{};
-    scfg.model_id             = "Mock-Muse-CPU";
-    scfg.num_slots            = 1u;
-    scfg.enable_grammar_cache = enable_grammar;
-    scfg.auto_detect_parser   = false;
-    scfg.forced_parser_format = ParserFormat::MuseAtem;
+    scfg.model_id                 = "Mock-Muse-CPU";
+    scfg.num_slots                = opts.num_slots;
+    scfg.interleave_prefill_chunk = opts.interleave_prefill_chunk;
+    scfg.priority_aging_step_ns   = opts.priority_aging_step_ns;
+    scfg.enable_grammar_cache     = opts.enable_grammar;
+    scfg.auto_detect_parser       = false;
+    scfg.forced_parser_format     = ParserFormat::MuseAtem;
 
     srv->scheduler = std::make_unique<ServerScheduler>(
         scfg,
@@ -142,7 +159,10 @@ std::unique_ptr<CpuTestServer> start_cpu_server(
         std::move(drafter),
         std::move(tok),
         std::move(tmpl_res.value()),
-        &srv->runtime_store);
+        &srv->runtime_store,
+        opts.clock,
+        srv->health_guard,
+        srv->api_keys.get());
     srv->scheduler->start();
 
     HttpServerConfig hcfg{};
@@ -150,7 +170,7 @@ std::unique_ptr<CpuTestServer> start_cpu_server(
     hcfg.port         = 0;
     hcfg.http_threads = 32u;
     srv->http = std::make_unique<ValinorHttpServer>(
-        hcfg, srv->scheduler.get(), &srv->runtime_store, &srv->api_keys);
+        hcfg, srv->scheduler.get(), &srv->runtime_store, srv->api_keys.get(), opts.clock);
 
     auto p_res = srv->http->start_async();
     REQUIRE(p_res.ok());
@@ -159,6 +179,19 @@ std::unique_ptr<CpuTestServer> start_cpu_server(
     CHECK(srv->http->bound_port() == srv->port);
     CHECK(srv->http->is_running());
     return srv;
+}
+
+std::unique_ptr<CpuTestServer> start_cpu_server(
+    const std::string& tag,
+    bool attach_drafter = false,
+    bool enable_grammar = true,
+    const std::string& initial_key_file_content =
+        "# Valinor Managed API Keys (open access - authentication disabled)\n") {
+    CpuServerStartOptions opts{};
+    opts.attach_drafter           = attach_drafter;
+    opts.enable_grammar           = enable_grammar;
+    opts.initial_key_file_content = initial_key_file_content;
+    return start_cpu_server_opts(tag, opts);
 }
 
 std::vector<int32_t> encode_script(const std::string& text) {
@@ -177,7 +210,7 @@ TEST_CASE("B3/B4/L3/M3: Open-Access Comment-Only --api-key-file, Hot-Add/Hot-Rev
     cli.set_read_timeout(30);
 
     // 1. B4 regression: comment-only --api-key-file MUST be open access (HTTP 200, NOT 401!)
-    CHECK_FALSE(srv->api_keys.auth_enabled());
+    CHECK_FALSE(srv->api_keys->auth_enabled());
     {
         auto h = cli.Get("/health");
         REQUIRE(h != nullptr);
@@ -239,7 +272,7 @@ TEST_CASE("B3/B4/L3/M3: Open-Access Comment-Only --api-key-file, Hot-Add/Hot-Rev
         // Auth works with both Bearer and x-api-key, and L3 parses Launcher name "Chris Laptop"!
         CHECK(cli.Get("/v1/models", laptop_bearer)->status == 200);
         CHECK(cli.Get("/v1/models", laptop_xkey)->status == 200);
-        CHECK(srv->api_keys.authorize("Bearer sk-laptop-live-123", "").key_name == "Chris Laptop");
+        CHECK(srv->api_keys->authorize("Bearer sk-laptop-live-123", "").key_name == "Chris Laptop");
 
         // M3: authenticated /dev/reconfigure still returns 403 while feature disabled
         CHECK(cli.Get("/dev/reconfigure", laptop_bearer)->status == 403);
@@ -263,7 +296,7 @@ TEST_CASE("B3/B4/L3/M3: Open-Access Comment-Only --api-key-file, Hot-Add/Hot-Rev
         auto s_open = cli.Get("/api/snapshot");
         REQUIRE(s_open != nullptr);
         CHECK(s_open->status == 200);
-        CHECK_FALSE(srv->api_keys.auth_enabled());
+        CHECK_FALSE(srv->api_keys->auth_enabled());
     }
 }
 
@@ -1118,5 +1151,557 @@ TEST_CASE("B3: Scheduler & HTTP Server Error/Edge Branches (Spec+Grammar, Stop F
         REQUIRE(again.ok());
         CHECK(again.value() == srv->port);
         CHECK(srv->http->is_running());
+    }
+}
+
+TEST_CASE("WP1B.3: Multi-Slot --parallel 8 Continuous Batching, 16-Stream SSE & Mid-Stream Disconnects (TSan/ASan)") {
+    CpuServerStartOptions opts{};
+    opts.num_slots          = 8u;
+    opts.decode_deadline_ms = 25u;
+    opts.attach_drafter     = true;
+    auto srv = start_cpu_server_opts("multi_slot_8", opts);
+    srv->runner_raw->set_scripted_tokens(
+        encode_script(" to=user<|message|>hello world hello world hello world hello world<|eot|>"));
+    srv->runner_raw->set_step_delay_ms(3u);
+
+    constexpr int kNumStreams = 16;
+    std::atomic<int> ok_streams{0};
+    std::atomic<int> disconnected_streams{0};
+    std::atomic<bool> saw_multi_active{false};
+    std::atomic<bool> stop_poller{false};
+
+    std::thread poller([&]() {
+        httplib::Client pc("127.0.0.1", srv->port);
+        pc.set_connection_timeout(5);
+        pc.set_read_timeout(5);
+        while (!stop_poller.load(std::memory_order_acquire)) {
+            auto s = pc.Get("/api/snapshot");
+            if (s && s->status == 200) {
+                const auto j = nlohmann::json::parse(s->body, nullptr, false);
+                if (!j.is_discarded() && j.contains("active_slots") && j["active_slots"].get<uint32_t>() >= 2u) {
+                    saw_multi_active.store(true, std::memory_order_release);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
+    std::vector<std::thread> threads;
+    threads.reserve(kNumStreams);
+    for (int i = 0; i < kNumStreams; ++i) {
+        threads.emplace_back([&, i]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            c.set_connection_timeout(10);
+            c.set_read_timeout(30);
+
+            if (i == 3 || i == 9 || i == 14) {
+                httplib::Request req;
+                req.method = "POST";
+                req.path   = "/v1/chat/completions";
+                req.body   = nlohmann::json{
+                    {"model", "Mock-Muse-CPU"},
+                    {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Cancel " + std::to_string(i)}}})},
+                    {"max_tokens", 32},
+                    {"stream", true},
+                }.dump();
+                req.set_header("Content-Type", "application/json");
+                int chunks = 0;
+                req.content_receiver = [&](const char*, size_t, uint64_t, uint64_t) -> bool {
+                    return (++chunks) < 2;
+                };
+                (void)c.send(req);
+                disconnected_streams.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+
+            if (i % 4 == 0) {
+                auto r = c.Post(
+                    "/v1/chat/completions",
+                    R"({"model":"Mock-Muse-CPU","messages":[{"role":"user","content":"Chat batch"}],"max_tokens":16,"stream":true})",
+                    "application/json");
+                if (r && r->status == 200 && r->body.find("data: [DONE]\n\n") != std::string::npos) {
+                    ok_streams.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else if (i % 4 == 1) {
+                auto r = c.Post(
+                    "/v1/completions",
+                    R"({"model":"Mock-Muse-CPU","prompt":"Cmpl batch","max_tokens":14,"stream":true})",
+                    "application/json");
+                if (r && r->status == 200 && r->body.find("data: [DONE]\n\n") != std::string::npos) {
+                    ok_streams.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else if (i % 4 == 2) {
+                auto r = c.Post(
+                    "/v1/messages",
+                    R"({"model":"Mock-Muse-CPU","max_tokens":14,"messages":[{"role":"user","content":"Anth batch"}],"stream":true})",
+                    "application/json");
+                if (r && r->status == 200 && r->body.find("event: message_stop\n") != std::string::npos) {
+                    ok_streams.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                auto r = c.Post(
+                    "/v1/responses",
+                    R"({"model":"Mock-Muse-CPU","input":"Resp batch","max_output_tokens":14,"stream":true})",
+                    "application/json");
+                if (r && r->status == 200 && r->body.find("event: response.completed\n") != std::string::npos) {
+                    ok_streams.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+
+    for (auto& t : threads) {
+        t.join();
+    }
+    stop_poller.store(true, std::memory_order_release);
+    poller.join();
+
+    CHECK(disconnected_streams.load() == 3);
+    CHECK(ok_streams.load() == kNumStreams - 3);
+    CHECK(srv->runner_raw->decode_batch_calls.load() > 0u);
+    CHECK(srv->runner_raw->max_batch_seen.load() >= 2u);
+    CHECK(saw_multi_active.load());
+
+    httplib::Client cli("127.0.0.1", srv->port);
+    auto met = cli.Get("/metrics");
+    REQUIRE(met != nullptr);
+    CHECK(met->status == 200);
+    CHECK(met->body.find("valinor_active_slots ") != std::string::npos);
+    CHECK(met->body.find("valinor_queued_requests ") != std::string::npos);
+    CHECK(met->body.find("valinor_batched_decode_steps_total ") != std::string::npos);
+    CHECK(met->body.find("valinor_thermal_throttle_active ") != std::string::npos);
+    CHECK(met->body.find("valinor_vram_pressure_ratio ") != std::string::npos);
+    CHECK(met->body.find("valinor_quota_rejections_total ") != std::string::npos);
+
+    auto snap = cli.Get("/api/snapshot");
+    REQUIRE(snap != nullptr);
+    CHECK(snap->status == 200);
+    const auto sj = nlohmann::json::parse(snap->body);
+    CHECK(sj["slots"].size() == 8u);
+    CHECK(sj["batched_decode_steps_total"].get<uint64_t>() > 0u);
+}
+
+TEST_CASE("WP1B.3: Per-API-Key Priority Lanes, HTTP 429 Quotas (max_concurrent/rpm/tpm) & Anti-Starvation") {
+    struct AtomicTestClock final : public core::IClock {
+        std::atomic<int64_t> steady{1'000'000'000LL};
+        std::atomic<int64_t> epoch{1'772'000'000'000'000'000LL};
+        int64_t steady_ns() const override { return steady.load(std::memory_order_acquire); }
+        int64_t system_epoch_ns() const override { return epoch.load(std::memory_order_acquire); }
+        void advance_sec(int64_t s) {
+            steady.fetch_add(s * 1'000'000'000LL, std::memory_order_acq_rel);
+            epoch.fetch_add(s * 1'000'000'000LL, std::memory_order_acq_rel);
+        }
+    };
+    AtomicTestClock clk;
+
+    CpuServerStartOptions opts{};
+    opts.num_slots = 1u; // Single slot makes priority ordering & max_concurrent 100% deterministic
+    opts.clock     = &clk;
+    opts.initial_key_file_content =
+        "sk-high # vip priority=high max_concurrent=1 rpm=2 tpm=100\n"
+        "sk-low  # batch priority=low max_concurrent=4 rpm=100 tpm=100000\n";
+    auto srv = start_cpu_server_opts("quotas_prio", opts);
+    srv->runner_raw->set_scripted_tokens(encode_script("hello<|end_of_text|>"));
+
+    const httplib::Headers vip_hdr = {{"Authorization", "Bearer sk-high"}};
+    const httplib::Headers low_hdr = {{"Authorization", "Bearer sk-low"}};
+
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // 1. max_concurrent=1 -> second overlapping request gets HTTP 429 + Retry-After!
+    {
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool in_prefill  = false;
+        bool release_req = false;
+        srv->runner_raw->set_prefill_hook([&]() {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            in_prefill = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lk, [&]() { return release_req; });
+        });
+
+        std::thread holder([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            c.set_connection_timeout(10);
+            c.set_read_timeout(30);
+            auto r = c.Post("/v1/completions", vip_hdr, R"({"prompt":"hold","max_tokens":4})", "application/json");
+            REQUIRE(r != nullptr);
+            CHECK(r->status == 200);
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&]() { return in_prefill; });
+        }
+
+        // Second concurrent request on vip key -> 429 across all endpoints!
+        auto r429_c = cli.Post("/v1/completions", vip_hdr, R"({"prompt":"blocked","max_tokens":4})", "application/json");
+        REQUIRE(r429_c != nullptr);
+        CHECK(r429_c->status == 429);
+        CHECK(r429_c->has_header("Retry-After"));
+        CHECK(nlohmann::json::parse(r429_c->body)["error"]["type"] == "rate_limit_error");
+
+        auto r429_chat = cli.Post(
+            "/v1/chat/completions", vip_hdr,
+            R"({"messages":[{"role":"user","content":"blocked"}],"max_tokens":4})", "application/json");
+        REQUIRE(r429_chat != nullptr);
+        CHECK(r429_chat->status == 429);
+
+        auto r429_anth = cli.Post(
+            "/v1/messages", {{"x-api-key", "sk-high"}},
+            R"({"max_tokens":4,"messages":[{"role":"user","content":"blocked"}]})", "application/json");
+        REQUIRE(r429_anth != nullptr);
+        CHECK(r429_anth->status == 429);
+
+        auto r429_resp = cli.Post(
+            "/v1/responses", vip_hdr, R"({"input":"blocked","max_output_tokens":4})", "application/json");
+        REQUIRE(r429_resp != nullptr);
+        CHECK(r429_resp->status == 429);
+
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release_req = true;
+        }
+        gate_cv.notify_all();
+        holder.join();
+        srv->runner_raw->set_prefill_hook(nullptr);
+    }
+
+    // 2. rpm=2 -> 2nd request succeeds, 3rd request within 60s gets 429, advancing clock 61s succeeds again!
+    {
+        auto r2 = cli.Post("/v1/completions", vip_hdr, R"({"prompt":"second","max_tokens":4})", "application/json");
+        REQUIRE(r2 != nullptr);
+        CHECK(r2->status == 200);
+
+        auto r3 = cli.Post("/v1/completions", vip_hdr, R"({"prompt":"third","max_tokens":4})", "application/json");
+        REQUIRE(r3 != nullptr);
+        CHECK(r3->status == 429);
+        CHECK(r3->has_header("Retry-After"));
+
+        clk.advance_sec(61);
+        auto r4 = cli.Post("/v1/completions", vip_hdr, R"({"prompt":"after window","max_tokens":4})", "application/json");
+        REQUIRE(r4 != nullptr);
+        CHECK(r4->status == 200);
+
+        // Verify Prometheus counter incremented
+        auto met = cli.Get("/metrics");
+        REQUIRE(met != nullptr);
+        CHECK(met->body.find("valinor_quota_rejections_total ") != std::string::npos);
+        CHECK(srv->api_keys->quota_rejections_total() >= 5u);
+    }
+
+    // 3. Priority lane admission: while slot 0 is occupied, enqueue Low then High -> High executes BEFORE Low!
+    {
+        clk.advance_sec(61);
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool in_first_prefill = false;
+        bool release_first    = false;
+        std::vector<std::string> exec_order;
+        std::mutex order_mu;
+
+        srv->runner_raw->set_prefill_hook([&]() {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            if (!in_first_prefill) {
+                in_first_prefill = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&]() { return release_first; });
+            }
+        });
+
+        std::thread t_hold([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            (void)c.Post("/v1/completions", low_hdr, R"({"prompt":"holder","max_tokens":2})", "application/json");
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&]() { return in_first_prefill; });
+        }
+
+        // Submit Low first, wait until queued_requests >= 1, then submit High, wait until queued_requests >= 2
+        std::thread t_low([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            auto r = c.Post("/v1/completions", low_hdr, R"({"prompt":"low_job","max_tokens":2})", "application/json");
+            REQUIRE(r != nullptr);
+            CHECK(r->status == 200);
+            std::lock_guard<std::mutex> lk(order_mu);
+            exec_order.push_back("low");
+        });
+        for (int k = 0; k < 100; ++k) {
+            if (srv->scheduler->metrics_snapshot().queued_requests >= 1u) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+
+        std::thread t_high([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            auto r = c.Post("/v1/completions", vip_hdr, R"({"prompt":"high_job","max_tokens":2})", "application/json");
+            REQUIRE(r != nullptr);
+            CHECK(r->status == 200);
+            std::lock_guard<std::mutex> lk(order_mu);
+            exec_order.push_back("high");
+        });
+        for (int k = 0; k < 100; ++k) {
+            if (srv->scheduler->metrics_snapshot().queued_requests >= 2u) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+
+        srv->runner_raw->set_step_delay_ms(5u);
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release_first = true;
+        }
+        gate_cv.notify_all();
+
+        t_hold.join();
+        t_low.join();
+        t_high.join();
+        srv->runner_raw->set_prefill_hook(nullptr);
+        srv->runner_raw->set_step_delay_ms(0u);
+
+        REQUIRE(exec_order.size() == 2u);
+        CHECK(exec_order[0] == "high");
+        CHECK(exec_order[1] == "low");
+    }
+}
+
+TEST_CASE("WP1B.3: --decode-deadline-ms Prefill/Decode Interleaving, SystemHealthGuard Throttling & KV Deferral") {
+    struct MutableHealthSensor final : public core::IHealthSensor {
+        std::mutex          mu;
+        core::HealthReading reading{70.0, true, 0.50, true, 8000u, 16000u};
+        core::Result<core::HealthReading> read() override {
+            std::lock_guard<std::mutex> lk(mu);
+            return reading;
+        }
+        void set(double temp_c, double vram_ratio) {
+            std::lock_guard<std::mutex> lk(mu);
+            reading.max_temp_c          = temp_c;
+            reading.vram_pressure_ratio = vram_ratio;
+        }
+    };
+    auto sensor = std::make_shared<MutableHealthSensor>();
+    core::HealthGuardConfig hcfg{};
+    hcfg.enabled              = true;
+    hcfg.thermal_soft_c       = 88.0;
+    hcfg.thermal_hard_c       = 95.0;
+    hcfg.critical_cooldown_ms = 1u;
+    hcfg.poll_interval_ms     = 0u; // Always evaluate immediately in test
+    auto guard = std::make_shared<core::SystemHealthGuard>(hcfg, sensor);
+
+    CpuServerStartOptions opts{};
+    opts.num_slots                = 4u;
+    opts.decode_deadline_ms       = 10u;
+    opts.interleave_prefill_chunk = 32u; // 300-char prompt takes multiple slices -> interleaves with active decode!
+    opts.attach_drafter           = true;
+    opts.health_guard             = guard;
+    auto srv = start_cpu_server_opts("interleave_health", opts);
+    srv->runtime_store.set_dev_reconfigure_enabled(true);
+    srv->runner_raw->set_scripted_tokens(
+        encode_script(" to=user<|message|>hello world hello world hello world hello world hello world<|eot|>"));
+
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // 1. Prefill/Decode interleaving under --decode-deadline-ms
+    {
+        srv->runner_raw->set_step_delay_ms(4u);
+        std::atomic<bool> decode_ok{false};
+        std::atomic<bool> prefill_ok{false};
+
+        std::thread t_dec([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            c.set_connection_timeout(10);
+            c.set_read_timeout(30);
+            auto r = c.Post(
+                "/v1/completions",
+                R"({"prompt":"short","max_tokens":24,"stream":true})",
+                "application/json");
+            if (r && r->status == 200 && r->body.find("data: [DONE]\n\n") != std::string::npos) {
+                decode_ok.store(true);
+            }
+        });
+
+        // Give slot 0 a moment to enter Decode phase before submitting long prompt
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+        std::thread t_pre([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            c.set_connection_timeout(10);
+            c.set_read_timeout(30);
+            const std::string long_prompt(300u, 'x');
+            const nlohmann::json body{{"prompt", long_prompt}, {"max_tokens", 8}, {"stream", false}};
+            auto r = c.Post("/v1/completions", body.dump(), "application/json");
+            if (r && r->status == 200) {
+                prefill_ok.store(true);
+            }
+        });
+
+        t_dec.join();
+        t_pre.join();
+        srv->runner_raw->set_step_delay_ms(0u);
+
+        CHECK(decode_ok.load());
+        CHECK(prefill_ok.load());
+        CHECK(srv->runner_raw->prefill_slice_calls.load() >= 2u);
+        CHECK(srv->scheduler->metrics_snapshot().prefill_interleaves_total >= 1u);
+
+        // Hot-reload decode_deadline_ms via /dev/reconfigure
+        auto rc_res = cli.Post("/dev/reconfigure", R"({"decode_deadline_ms":35})", "application/json");
+        REQUIRE(rc_res != nullptr);
+        CHECK(rc_res->status == 200);
+        auto rc_get = cli.Get("/dev/reconfigure");
+        REQUIRE(rc_get != nullptr);
+        CHECK(nlohmann::json::parse(rc_get->body)["decode_deadline_ms"] == 35);
+    }
+
+    // 2. SystemHealthGuard Warm & Critical transitions reflected in /metrics & /api/snapshot
+    {
+        sensor->set(90.0, 0.50); // Warm!
+        auto rw = cli.Post("/v1/completions", R"({"prompt":"warm","max_tokens":4})", "application/json");
+        REQUIRE(rw != nullptr);
+        CHECK(rw->status == 200);
+        auto snap_w = nlohmann::json::parse(cli.Get("/api/snapshot")->body);
+        CHECK(snap_w["throttle_state"] == "warm");
+        CHECK(snap_w["thermal_throttle_active"] == true);
+        CHECK(snap_w["active_draft_n_max"].get<uint32_t>() <= 4u);
+
+        sensor->set(97.0, 0.50); // Critical!
+        auto rc = cli.Post("/v1/completions", R"({"prompt":"crit","max_tokens":4})", "application/json");
+        REQUIRE(rc != nullptr);
+        CHECK(rc->status == 200);
+        auto snap_c = nlohmann::json::parse(cli.Get("/api/snapshot")->body);
+        CHECK(snap_c["throttle_state"] == "critical");
+        CHECK(snap_c["active_draft_n_max"].get<uint32_t>() == 0u);
+
+        auto met_c = cli.Get("/metrics");
+        REQUIRE(met_c != nullptr);
+        CHECK(met_c->body.find("valinor_thermal_throttle_active 1") != std::string::npos);
+
+        // Cool back down -> recovers to normal
+        sensor->set(72.0, 0.40);
+        auto rn = cli.Post("/v1/completions", R"({"prompt":"cool","max_tokens":4})", "application/json");
+        REQUIRE(rn != nullptr);
+        CHECK(rn->status == 200);
+        auto snap_n = nlohmann::json::parse(cli.Get("/api/snapshot")->body);
+        CHECK(snap_n["throttle_state"] == "normal");
+        CHECK(snap_n["thermal_throttle_active"] == false);
+    }
+
+    // 3. KV block admission deferral: when pool is tight and 1 slot is active, new request waits cleanly instead of OOM
+    {
+        srv->runner_raw->set_kv_block_override(/*used=*/126u, /*total=*/128u, /*reclaimable=*/1u);
+        srv->runner_raw->set_step_delay_ms(3u);
+
+        std::atomic<int> ok_kv{0};
+        std::thread t1([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            auto r = c.Post("/v1/completions", R"({"prompt":"kv1","max_tokens":6})", "application/json");
+            if (r && r->status == 200) ok_kv.fetch_add(1);
+        });
+        std::thread t2([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            auto r = c.Post("/v1/completions", R"({"prompt":"kv2","max_tokens":6})", "application/json");
+            if (r && r->status == 200) ok_kv.fetch_add(1);
+        });
+        t1.join();
+        t2.join();
+        srv->runner_raw->clear_kv_block_override();
+        srv->runner_raw->set_step_delay_ms(0u);
+        CHECK(ok_kv.load() == 2);
+    }
+
+    // 4. Batched multi-slot mixed GPU XGrammar JSON Schema + concurrent CPU logprobs fallback + batched decode/prefill_slice errors
+    {
+        srv->runner_raw->set_scripted_tokens(encode_script(R"({"ok":true})"));
+        srv->runner_raw->set_step_delay_ms(4u);
+
+        const nlohmann::json schema_chat{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Return JSON"}}})},
+            {"max_tokens", 64},
+            {"temperature", 0.0},
+            {"response_format", {
+                {"type", "json_schema"},
+                {"json_schema", {
+                    {"name", "ok_obj"},
+                    {"schema", {
+                        {"type", "object"},
+                        {"properties", {{"ok", {{"type", "boolean"}}}}},
+                        {"required", nlohmann::json::array({"ok"})},
+                        {"additionalProperties", false},
+                    }},
+                }},
+            }},
+        };
+        const nlohmann::json lp_cmpl{
+            {"model", "Mock-Muse-CPU"},
+            {"prompt", "Logprobs concurrent"},
+            {"max_tokens", 8},
+            {"temperature", 0.0},
+            {"logprobs", 2},
+        };
+
+        std::atomic<int> mixed_ok{0};
+        std::thread tg1([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            auto r = c.Post("/v1/chat/completions", schema_chat.dump(), "application/json");
+            if (r && r->status == 200) {
+                const auto j = nlohmann::json::parse(r->body);
+                const auto parsed = nlohmann::json::parse(j["choices"][0]["message"]["content"].get<std::string>(), nullptr, false);
+                if (!parsed.is_discarded() && parsed["ok"].is_boolean()) mixed_ok.fetch_add(1);
+            }
+        });
+        std::thread tg2([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            auto r = c.Post("/v1/chat/completions", schema_chat.dump(), "application/json");
+            if (r && r->status == 200) {
+                const auto j = nlohmann::json::parse(r->body);
+                const auto parsed = nlohmann::json::parse(j["choices"][0]["message"]["content"].get<std::string>(), nullptr, false);
+                if (!parsed.is_discarded() && parsed["ok"].is_boolean()) mixed_ok.fetch_add(1);
+            }
+        });
+        std::thread tlp([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            auto r = c.Post("/v1/completions", lp_cmpl.dump(), "application/json");
+            if (r && r->status == 200) {
+                const auto j = nlohmann::json::parse(r->body);
+                if (j["choices"][0]["logprobs"].is_object()) mixed_ok.fetch_add(1);
+            }
+        });
+        tg1.join();
+        tg2.join();
+        tlp.join();
+        CHECK(mixed_ok.load() == 3);
+
+        // Batched decode_batch failure propagates cleanly to all active slots
+        srv->runner_raw->set_scripted_tokens(encode_script("hello world hello world hello world"));
+        srv->runner_raw->set_fail_decode(true);
+        std::atomic<int> err500{0};
+        std::thread tf1([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            auto r = c.Post("/v1/completions", R"({"prompt":"err1","max_tokens":8})", "application/json");
+            if (r && r->status == 500) err500.fetch_add(1);
+        });
+        std::thread tf2([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            auto r = c.Post("/v1/completions", R"({"prompt":"err2","max_tokens":8})", "application/json");
+            if (r && r->status == 500) err500.fetch_add(1);
+        });
+        tf1.join();
+        tf2.join();
+        srv->runner_raw->set_fail_decode(false);
+        CHECK(err500.load() == 2);
+
+        // prefill_slice failure propagates cleanly
+        srv->runner_raw->set_fail_prefill(true);
+        const std::string long_p(120u, 'q');
+        const nlohmann::json pfail_body{{"prompt", long_p}, {"max_tokens", 4}};
+        auto rpfail = cli.Post("/v1/completions", pfail_body.dump(), "application/json");
+        REQUIRE(rpfail != nullptr);
+        CHECK(rpfail->status == 500);
+        srv->runner_raw->set_fail_prefill(false);
+        srv->runner_raw->set_step_delay_ms(0u);
     }
 }
