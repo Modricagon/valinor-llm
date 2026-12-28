@@ -265,6 +265,247 @@ TEST_CASE("WP1B.3 Zone 1: SystemHealthGuard thermal & VRAM hysteresis, caching, 
     CHECK(dr.max_active_slots >= 1u);
 }
 
+TEST_CASE("M1B BUG-1A/1B Zone 1: WDDM Budget, Linux Static VramArena Baseline & AMD hwmon Thermal Offsets") {
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+
+    // -----------------------------------------------------------------------
+    // 1. BUG-1B: AMD RDNA hwmon sensor offset calibration (edge=0, junction/hotspot=-17, mem=-20)
+    // -----------------------------------------------------------------------
+    CHECK(normalize_amd_hwmon_temp_c(87.0, "edge") == doctest::Approx(87.0));
+    CHECK(normalize_amd_hwmon_temp_c(88.0, "edge") == doctest::Approx(88.0));
+    CHECK(normalize_amd_hwmon_temp_c(95.0, "edge") == doctest::Approx(95.0));
+    CHECK(normalize_amd_hwmon_temp_c(104.0, "junction") == doctest::Approx(87.0));
+    CHECK(normalize_amd_hwmon_temp_c(105.0, "junction") == doctest::Approx(88.0));
+    CHECK(normalize_amd_hwmon_temp_c(112.0, "hotspot") == doctest::Approx(95.0));
+    CHECK(normalize_amd_hwmon_temp_c(106.0, "mem") == doctest::Approx(86.0));
+    CHECK(normalize_amd_hwmon_temp_c(108.0, "mem") == doctest::Approx(88.0));
+    CHECK(normalize_amd_hwmon_temp_c(109.0, "mem") == doctest::Approx(89.0));
+    CHECK(normalize_amd_hwmon_temp_c(115.0, "mem") == doctest::Approx(95.0));
+    CHECK(normalize_amd_hwmon_temp_c(10.0, "mem") == doctest::Approx(0.0));
+    CHECK(normalize_amd_hwmon_temp_c(std::numeric_limits<double>::quiet_NaN(), "mem") == doctest::Approx(0.0));
+
+    // Verify calibrated GDDR6 mem & junction temperatures against SystemHealthGuard thresholds
+    {
+        auto sensor = std::make_shared<FakeHealthSensor>();
+        auto clock  = std::make_shared<TestClock>();
+        HealthGuardConfig cfg{};
+        cfg.poll_interval_ms = 0u;
+        SystemHealthGuard guard(cfg, sensor, clock);
+
+        // 106 C GDDR6 mem -> 86 C edge-equivalent (< 88 C) -> Normal, full draft_n_max=15!
+        HealthReading r_mem_ok{};
+        r_mem_ok.temp_available = true;
+        r_mem_ok.max_temp_c     = normalize_amd_hwmon_temp_c(106.0, "mem");
+        auto d1 = guard.apply_reading(r_mem_ok, 4u, 15u);
+        CHECK(d1.level == ThrottleLevel::Normal);
+        CHECK(d1.draft_n_max_cap == 15u);
+
+        // 109 C GDDR6 mem -> 89 C edge-equivalent (>= 88 C) -> Warm, halved draft_n_max=7!
+        HealthReading r_mem_warm{};
+        r_mem_warm.temp_available = true;
+        r_mem_warm.max_temp_c     = normalize_amd_hwmon_temp_c(109.0, "mem");
+        auto d2 = guard.apply_reading(r_mem_warm, 4u, 15u);
+        CHECK(d2.level == ThrottleLevel::Warm);
+        CHECK(d2.draft_n_max_cap == 7u);
+
+        // 115 C GDDR6 mem -> 95 C edge-equivalent (>= 95 C) -> Critical, draft_n_max=0!
+        HealthReading r_mem_crit{};
+        r_mem_crit.temp_available = true;
+        r_mem_crit.max_temp_c     = normalize_amd_hwmon_temp_c(115.0, "mem");
+        auto d3 = guard.apply_reading(r_mem_crit, 4u, 15u);
+        CHECK(d3.level == ThrottleLevel::Critical);
+        CHECK(d3.draft_n_max_cap == 0u);
+
+        // Cool back down to 100 C mem -> 80 C (< 83 C) -> Normal
+        HealthReading r_mem_cool{};
+        r_mem_cool.temp_available = true;
+        r_mem_cool.max_temp_c     = normalize_amd_hwmon_temp_c(100.0, "mem");
+        CHECK(guard.apply_reading(r_mem_cool, 4u, 15u).level == ThrottleLevel::Normal);
+
+        // 104 C junction -> 87 C Normal; 105 C junction -> 88 C Warm; 112 C hotspot -> 95 C Critical
+        HealthReading r_junc{};
+        r_junc.temp_available = true;
+        r_junc.max_temp_c     = normalize_amd_hwmon_temp_c(104.0, "junction");
+        CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Normal);
+        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(105.0, "junction");
+        CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Warm);
+        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(112.0, "hotspot");
+        CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Critical);
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. BUG-1A Case 1: Windows DXGI WDDM Local Budget (is_wddm_budget = true)
+    // -----------------------------------------------------------------------
+    {
+        auto sensor = std::make_shared<FakeHealthSensor>();
+        auto clock  = std::make_shared<TestClock>();
+        HealthGuardConfig cfg{};
+        cfg.poll_interval_ms = 0u;
+        SystemHealthGuard guard(cfg, sensor, clock);
+
+        const uint64_t budget = 15419ULL * kMiB; // Exact RX 9070 XT DXGI Local Budget
+
+        auto make_wddm = [&](double pct) {
+            HealthReading r{};
+            r.vram_available   = true;
+            r.is_wddm_budget   = true;
+            r.vram_total_bytes = budget;
+            r.vram_used_bytes  = static_cast<uint64_t>(static_cast<double>(budget) * pct);
+            return r;
+        };
+
+        // 98.5% DENSE_HOST_STREAM (0 MiB WDDM spill) -> strictly Normal, full n_max=15, 0 cooldown!
+        auto d985 = guard.apply_reading(make_wddm(0.985), 4u, 15u);
+        CHECK(d985.level == ThrottleLevel::Normal);
+        CHECK(d985.draft_n_max_cap == 15u);
+        CHECK(d985.cooldown_ms == 0u);
+        CHECK(d985.last_reading.vram_pressure_ratio == doctest::Approx(0.0));
+        CHECK(d985.last_reading.vram_used_bytes > 15100ULL * kMiB);
+        CHECK(d985.last_reading.vram_total_bytes == budget);
+        CHECK(d985.last_reading.vram_budget_mib == 15419u);
+
+        // 100.0% exact budget boundary -> still Normal!
+        auto d100 = guard.apply_reading(make_wddm(1.00), 4u, 15u);
+        CHECK(d100.level == ThrottleLevel::Normal);
+        CHECK(d100.last_reading.vram_pressure_ratio == doctest::Approx(0.0));
+
+        // 101.5% oversubscription (> 1.01) -> Warm!
+        auto d1015 = guard.apply_reading(make_wddm(1.015), 4u, 15u);
+        CHECK(d1015.level == ThrottleLevel::Warm);
+        CHECK(d1015.draft_n_max_cap == 7u);
+        CHECK(d1015.last_reading.vram_pressure_ratio == doctest::Approx(1.015).epsilon(0.002));
+
+        // 103.5% oversubscription (> 1.03) -> Critical!
+        auto d1035 = guard.apply_reading(make_wddm(1.035), 4u, 15u);
+        CHECK(d1035.level == ThrottleLevel::Critical);
+        CHECK(d1035.draft_n_max_cap == 0u);
+        CHECK(d1035.cooldown_ms == 25u);
+
+        // Hysteresis: 101.5% stays Critical, 100.5% steps down to Warm, <= 100.0% recovers to Normal!
+        CHECK(guard.apply_reading(make_wddm(1.015), 4u, 15u).level == ThrottleLevel::Critical);
+        CHECK(guard.apply_reading(make_wddm(1.005), 4u, 15u).level == ThrottleLevel::Warm);
+        auto d_rec = guard.apply_reading(make_wddm(1.00), 4u, 15u);
+        CHECK(d_rec.level == ThrottleLevel::Normal);
+        CHECK(d_rec.draft_n_max_cap == 15u);
+        CHECK(d_rec.last_reading.vram_pressure_ratio == doctest::Approx(0.0));
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. BUG-1A Case 2: Linux Static VramArena Baseline + External Growth Detection
+    // -----------------------------------------------------------------------
+    {
+        auto sensor = std::make_shared<FakeHealthSensor>();
+        auto clock  = std::make_shared<TestClock>();
+        HealthGuardConfig cfg{};
+        cfg.poll_interval_ms = 0u;
+        SystemHealthGuard guard(cfg, sensor, clock);
+
+        const uint64_t total_20g    = 20480ULL * kMiB;
+        const uint64_t static_arena = 19948ULL * kMiB; // 97.4% pre-allocated RX 7900 XT
+
+        // capture_baseline_vram_bytes reads sensor (bytes path & MiB fallback & error path)
+        sensor->reading = HealthReading{};
+        sensor->reading.vram_available   = true;
+        sensor->reading.vram_used_bytes  = static_arena;
+        sensor->reading.vram_total_bytes = total_20g;
+        const uint64_t captured = guard.capture_baseline_vram_bytes(1024ULL * kMiB);
+        CHECK(captured == static_arena);
+        CHECK(guard.baseline_vram_bytes() == static_arena);
+
+        // At 97.4% static reservation -> strictly Normal, full n_max=15, 0 pressure!
+        auto d_base = guard.evaluate(4u, 15u, true);
+        CHECK(d_base.level == ThrottleLevel::Normal);
+        CHECK(d_base.draft_n_max_cap == 15u);
+        CHECK(d_base.last_reading.vram_pressure_ratio == doctest::Approx(0.0));
+
+        // Small +64 MiB runtime fluctuation (<= 128 MiB slack) -> still Normal!
+        sensor->reading.vram_used_bytes = static_arena + 64ULL * kMiB;
+        CHECK(guard.evaluate(4u, 15u, true).level == ThrottleLevel::Normal);
+
+        // External +200 MiB growth (> 128 MiB slack, ratio ~98.4% >= 97%) -> Critical!
+        sensor->reading.vram_used_bytes = static_arena + 200ULL * kMiB;
+        auto d_ext = guard.evaluate(4u, 15u, true);
+        CHECK(d_ext.level == ThrottleLevel::Critical);
+        CHECK(d_ext.draft_n_max_cap == 0u);
+        CHECK(d_ext.last_reading.vram_pressure_ratio > 0.98);
+
+        // External process exits -> drops back to static baseline -> recovers cleanly to Normal!
+        sensor->reading.vram_used_bytes = static_arena;
+        auto d_back = guard.evaluate(4u, 15u, true);
+        CHECK(d_back.level == ThrottleLevel::Normal);
+        CHECK(d_back.draft_n_max_cap == 15u);
+
+        // MiB-only capture fallback & zero-bytes-with-MiB ratio derivation
+        sensor->reading = HealthReading{};
+        sensor->reading.vram_available  = true;
+        sensor->reading.vram_used_mib   = 18800u; // ~91.8%
+        sensor->reading.vram_budget_mib = 20480u;
+        CHECK(guard.capture_baseline_vram_bytes(0u) == 18800ULL * kMiB);
+        sensor->reading.vram_used_mib   = 19200u; // +400 MiB > 128 MiB slack, 93.75% >= 92% -> Warm!
+        CHECK(guard.evaluate(4u, 15u, true).level == ThrottleLevel::Warm);
+
+        // Sensor error during capture preserves min_baseline_bytes cleanly
+        sensor->fail_next = true;
+        CHECK(guard.capture_baseline_vram_bytes(512ULL * kMiB) == 512ULL * kMiB);
+        sensor->fail_next = false;
+
+        // Reset baseline to 0 (unload_model) -> reverts to Case 3 raw thresholds
+        guard.set_baseline_vram_bytes(0u);
+        CHECK(guard.baseline_vram_bytes() == 0u);
+        sensor->reading = HealthReading{};
+        sensor->reading.vram_available   = true;
+        sensor->reading.vram_used_bytes  = static_arena;
+        sensor->reading.vram_total_bytes = total_20g;
+        CHECK(guard.evaluate(4u, 15u, true).level == ThrottleLevel::Critical);
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. BUG-3 Zone 1: RuntimeConfigStore enable_prompt_cache & Protocol cache_prompt parsing
+    // -----------------------------------------------------------------------
+    {
+        RuntimeConfigStore store;
+        store.set_dev_reconfigure_enabled(true);
+        CHECK(store.snapshot().enable_prompt_cache == true);
+        CHECK(store.to_json()["enable_prompt_cache"] == true);
+
+        CHECK_FALSE(store.apply_json({{"enable_prompt_cache", "yes"}}).ok());
+        REQUIRE(store.apply_json({{"enable_prompt_cache", false}}).ok());
+        CHECK(store.snapshot().enable_prompt_cache == false);
+        CHECK(store.to_json()["enable_prompt_cache"] == false);
+        REQUIRE(store.apply_json({{"enable_prompt_cache", true}}).ok());
+        CHECK(store.snapshot().enable_prompt_cache == true);
+
+        const RuntimeConfigSnapshot defs = store.snapshot();
+        auto r_cmpl = parse_openai_completions_request(
+            {{"prompt", "hi"}, {"cache_prompt", false}}, defs, "m");
+        REQUIRE(r_cmpl.ok());
+        CHECK(r_cmpl.value().cache_prompt == false);
+
+        auto r_chat = parse_openai_chat_request(
+            {{"messages", {{{"role", "user"}, {"content", "hi"}}}}, {"cache_prompt", false}}, defs, "m");
+        REQUIRE(r_chat.ok());
+        CHECK(r_chat.value().cache_prompt == false);
+
+        auto r_anth = parse_anthropic_messages_request(
+            {{"messages", {{{"role", "user"}, {"content", "hi"}}}}, {"cache_prompt", false}}, defs, "m");
+        REQUIRE(r_anth.ok());
+        CHECK(r_anth.value().cache_prompt == false);
+
+        auto r_resp = parse_openai_responses_request(
+            {{"input", "hi"}, {"cache_prompt", false}}, defs, "m");
+        REQUIRE(r_resp.ok());
+        CHECK(r_resp.value().cache_prompt == false);
+
+        auto r_null = parse_openai_completions_request(
+            {{"prompt", "hi"}, {"cache_prompt", nullptr}}, defs, "m");
+        REQUIRE(r_null.ok());
+        CHECK(r_null.value().cache_prompt == true);
+
+        CHECK_FALSE(parse_openai_completions_request(
+            {{"prompt", "hi"}, {"cache_prompt", "nope"}}, defs, "m").ok());
+    }
+}
+
 // ===========================================================================
 // 2. ApiKeyStore Priority Lanes, Metadata Parsing & Sliding-Window Quotas
 // ===========================================================================

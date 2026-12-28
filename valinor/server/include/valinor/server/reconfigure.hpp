@@ -35,6 +35,7 @@ struct RuntimeConfigSnapshot {
     uint32_t    loop_count              = 1u;
     uint32_t    idle_unload_sec         = 0u;
     bool        auto_reload_on_request  = true;
+    bool        enable_prompt_cache     = true;
     bool        profile_roofline        = false;
     std::map<std::string, std::string> env_overrides;
 };

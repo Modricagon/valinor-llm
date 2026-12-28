@@ -104,6 +104,7 @@ struct CpuServerStartOptions {
     bool                                     start_unloaded           = false;
     bool                                     attach_drafter           = false;
     bool                                     enable_grammar           = true;
+    bool                                     enable_prompt_cache      = true;
     bool                                     dev_reconfigure_enabled  = false;
     bool                                     enable_webui             = true;
     uint32_t                                 num_slots                = 1u;
@@ -171,6 +172,7 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
     rc.decode_deadline_ms      = opts.decode_deadline_ms;
     rc.idle_unload_sec         = opts.idle_unload_sec;
     rc.auto_reload_on_request  = opts.auto_reload_on_request;
+    rc.enable_prompt_cache     = opts.enable_prompt_cache;
     srv->runtime_store.reset(rc);
 
     SchedulerConfig scfg{};
@@ -182,6 +184,7 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
     scfg.interleave_prefill_chunk = opts.interleave_prefill_chunk;
     scfg.priority_aging_step_ns   = opts.priority_aging_step_ns;
     scfg.enable_grammar_cache     = opts.enable_grammar;
+    scfg.enable_prompt_cache      = opts.enable_prompt_cache;
     scfg.auto_detect_parser       = false;
     scfg.forced_parser_format     = ParserFormat::MuseAtem;
     scfg.idle_unload_sec          = opts.idle_unload_sec;
@@ -3007,5 +3010,336 @@ TEST_CASE("WP1B.6 Server CPU: Monitor Web UI, --no-webui, One-Click Bench/AutoTu
 
         std::error_code ec_w;
         std::filesystem::remove_all(work_dir, ec_w);
+    }
+}
+
+TEST_CASE("M1B Regressions: Post-Completion D2H Export Ordering, Zero-Export Cold Mode, --no-cache-prompt, cache_prompt:false & HealthGuard Baseline") {
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+
+    // -----------------------------------------------------------------------
+    // 1. BUG-2: export_prefix_kv MUST NEVER run before first token emission (TTFT)
+    //    AND MUST run after Completed is pushed so RAM/Disk parking still works!
+    // -----------------------------------------------------------------------
+    {
+        const auto disk_dir = make_temp_dir("m1b_export_order");
+        ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes     = 16ULL * kMiB;
+        ccfg.disk_enabled         = true;
+        ccfg.disk_budget_bytes    = 64ULL * kMiB;
+        ccfg.disk_dir             = disk_dir;
+        ccfg.prompt_learn_enabled = true;
+        ccfg.learned_prefixes_path = disk_dir / "learned-prefixes.json";
+        auto cm = std::make_shared<ConversationCacheManager>(ccfg);
+
+        CpuServerStartOptions sopts{};
+        sopts.conversation_cache = cm;
+        auto srv = start_cpu_server_opts("m1b_export_order_srv", sopts);
+        CHECK(cm->is_parking_enabled());
+
+        srv->runner_raw->set_scripted_tokens(
+            encode_script("hello world hello world hello world hello world<|end_of_text|>"));
+        srv->runner_raw->set_step_delay_ms(4u);
+
+        std::atomic<bool> saw_first_token{false};
+        std::atomic<bool> export_called_before_first_token{false};
+        std::atomic<uint64_t> export_count_at_first_token{999u};
+
+        srv->runner_raw->set_export_prefix_hook([&]() {
+            if (!saw_first_token.load(std::memory_order_acquire)) {
+                export_called_before_first_token.store(true, std::memory_order_release);
+            }
+        });
+
+        std::string long_prompt;
+        for (int i = 0; i < 12; ++i) {
+            long_prompt += "Verify zero synchronous D2H export inside prefill TTFT! ";
+        }
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(30);
+
+        httplib::Request req;
+        req.method = "POST";
+        req.path   = "/v1/completions";
+        req.body   = nlohmann::json{
+            {"model", "Mock-Muse-CPU"},
+            {"prompt", long_prompt},
+            {"max_tokens", 20},
+            {"temperature", 0.0},
+            {"stream", true},
+        }.dump();
+        req.set_header("Content-Type", "application/json");
+
+        std::string full_sse;
+        req.content_receiver = [&](const char* data, size_t len, uint64_t, uint64_t) -> bool {
+            full_sse.append(data, len);
+            if (!saw_first_token.load(std::memory_order_acquire)) {
+                const auto frames = parse_sse_json_frames(full_sse);
+                for (const auto& f : frames) {
+                    if (f.contains("choices") && !f["choices"].empty() &&
+                        !f["choices"][0]["text"].get<std::string>().empty()) {
+                        export_count_at_first_token.store(
+                            srv->runner_raw->export_prefix_calls.load(std::memory_order_acquire),
+                            std::memory_order_release);
+                        saw_first_token.store(true, std::memory_order_release);
+                        break;
+                    }
+                }
+            }
+            return true;
+        };
+
+        auto res = cli.send(req);
+        REQUIRE(res != nullptr);
+        CHECK(res->status == 200);
+        CHECK(saw_first_token.load());
+        // ZERO export_prefix_kv calls before token 0 was streamed!
+        CHECK(export_count_at_first_token.load() == 0u);
+        CHECK_FALSE(export_called_before_first_token.load());
+
+        // Wait briefly for post-Completed parking + reset_slot_idle to finish on worker thread
+        for (int i = 0; i < 200 && srv->scheduler->is_busy(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK_FALSE(srv->scheduler->is_busy());
+        CHECK(srv->runner_raw->export_prefix_calls.load() >= 1u);
+        REQUIRE(cm->flush_disk(5000u));
+        CHECK(cm->stats().ram_entries >= 1u);
+        CHECK(cm->stats().disk_entries >= 1u);
+
+        srv->http->stop();
+        srv->scheduler->stop();
+        std::error_code ec;
+        std::filesystem::remove_all(disk_dir, ec);
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. BUG-2: When --cache-ram 0 AND --no-cache-disk (!is_parking_enabled()),
+    //    export_prefix_kv MUST incur literally ZERO calls!
+    // -----------------------------------------------------------------------
+    {
+        ConversationCacheConfig cold_cfg{};
+        cold_cfg.ram_budget_bytes     = 0u;
+        cold_cfg.disk_enabled         = false;
+        cold_cfg.disk_budget_bytes    = 0u;
+        cold_cfg.prompt_learn_enabled = false;
+        auto cm = std::make_shared<ConversationCacheManager>(cold_cfg);
+
+        CpuServerStartOptions sopts{};
+        sopts.conversation_cache = cm;
+        auto srv = start_cpu_server_opts("m1b_zero_export", sopts);
+        CHECK_FALSE(cm->is_parking_enabled());
+        srv->runner_raw->set_scripted_tokens(encode_script("hello world<|end_of_text|>"));
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        std::string long_prompt;
+        for (int i = 0; i < 12; ++i) {
+            long_prompt += "Cold mode disables all D2H prefix exports cleanly. ";
+        }
+        auto r = cli.Post(
+            "/v1/completions",
+            nlohmann::json{{"prompt", long_prompt}, {"max_tokens", 8}, {"temperature", 0.0}}.dump(),
+            "application/json");
+        REQUIRE(r != nullptr);
+        CHECK(r->status == 200);
+        for (int i = 0; i < 100 && srv->scheduler->is_busy(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(srv->runner_raw->export_prefix_calls.load() == 0u);
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. BUG-3: Per-request "cache_prompt": false (all 4 APIs), --no-cache-prompt,
+    //    and /dev/reconfigure enable_prompt_cache while keeping default caching ON!
+    // -----------------------------------------------------------------------
+    {
+        ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes     = 16ULL * kMiB;
+        ccfg.disk_enabled         = false;
+        ccfg.prompt_learn_enabled = false;
+        auto cm = std::make_shared<ConversationCacheManager>(ccfg);
+
+        CpuServerStartOptions sopts{};
+        sopts.enable_prompt_cache     = true;
+        sopts.dev_reconfigure_enabled = true;
+        sopts.conversation_cache      = cm;
+        auto srv = start_cpu_server_opts("m1b_cache_prompt_req", sopts);
+        srv->runner_raw->set_scripted_tokens(encode_script("hello<|end_of_text|>"));
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        std::string long_p;
+        for (int i = 0; i < 12; ++i) {
+            long_p += "Shared prefix benchmark prompt testing honest cold prefill! ";
+        }
+
+        // Prime Radix + RAM caches on Turn 1 (default cache_prompt=true)
+        auto r1 = cli.Post(
+            "/v1/completions",
+            nlohmann::json{{"prompt", long_p}, {"max_tokens", 4}, {"temperature", 0.0}}.dump(),
+            "application/json");
+        REQUIRE(r1 != nullptr);
+        CHECK(r1->status == 200);
+        CHECK(nlohmann::json::parse(r1->body)["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
+
+        // Turn 2 with "cache_prompt": false -> MUST prefill 100% cold (cached_tokens == 0)!
+        auto r2_cold = cli.Post(
+            "/v1/completions",
+            nlohmann::json{{"prompt", long_p}, {"max_tokens", 4}, {"temperature", 0.0}, {"cache_prompt", false}}.dump(),
+            "application/json");
+        REQUIRE(r2_cold != nullptr);
+        CHECK(r2_cold->status == 200);
+        CHECK(nlohmann::json::parse(r2_cold->body)["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
+
+        // Turn 3 with default omitted -> MUST honestly report cached_tokens > 0!
+        auto r3_warm = cli.Post(
+            "/v1/completions",
+            nlohmann::json{{"prompt", long_p}, {"max_tokens", 4}, {"temperature", 0.0}}.dump(),
+            "application/json");
+        REQUIRE(r3_warm != nullptr);
+        CHECK(r3_warm->status == 200);
+        CHECK(nlohmann::json::parse(r3_warm->body)["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() >= 32u);
+
+        // Invalid cache_prompt type -> HTTP 400
+        CHECK(cli.Post("/v1/completions", R"({"prompt":"hi","cache_prompt":"bad"})", "application/json")->status == 400);
+
+        // Prime chat/messages/responses & verify per-request "cache_prompt": false across all 3 chat protocols!
+        const nlohmann::json chat_prime{
+            {"messages", {{{"role", "system"}, {"content", long_p}}, {{"role", "user"}, {"content", "Q1"}}}},
+            {"max_tokens", 4},
+            {"temperature", 0.0},
+        };
+        REQUIRE(cli.Post("/v1/chat/completions", chat_prime.dump(), "application/json")->status == 200);
+
+        nlohmann::json chat_cold = chat_prime;
+        chat_cold["cache_prompt"] = false;
+        auto rc_cold = cli.Post("/v1/chat/completions", chat_cold.dump(), "application/json");
+        REQUIRE(rc_cold != nullptr);
+        CHECK(rc_cold->status == 200);
+        CHECK(nlohmann::json::parse(rc_cold->body)["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
+
+        const nlohmann::json anth_cold{
+            {"system", long_p},
+            {"messages", {{{"role", "user"}, {"content", "Q1"}}}},
+            {"max_tokens", 4},
+            {"temperature", 0.0},
+            {"cache_prompt", false},
+        };
+        auto ra_cold = cli.Post("/v1/messages", anth_cold.dump(), "application/json");
+        REQUIRE(ra_cold != nullptr);
+        CHECK(ra_cold->status == 200);
+        CHECK(nlohmann::json::parse(ra_cold->body)["usage"]["cache_read_input_tokens"] == 0);
+
+        const nlohmann::json resp_cold{
+            {"instructions", long_p},
+            {"input", "Q1"},
+            {"max_output_tokens", 4},
+            {"temperature", 0.0},
+            {"cache_prompt", false},
+        };
+        auto rr_cold = cli.Post("/v1/responses", resp_cold.dump(), "application/json");
+        REQUIRE(rr_cold != nullptr);
+        CHECK(rr_cold->status == 200);
+        CHECK(nlohmann::json::parse(rr_cold->body)["usage"]["input_tokens_details"]["cached_tokens"] == 0);
+
+        // Hot-reload disable via /dev/reconfigure {"enable_prompt_cache": false} -> cold even without request flag!
+        REQUIRE(cli.Post("/dev/reconfigure", R"({"enable_prompt_cache":false})", "application/json")->status == 200);
+        auto r_hot_cold = cli.Post(
+            "/v1/completions",
+            nlohmann::json{{"prompt", long_p}, {"max_tokens", 4}, {"temperature", 0.0}}.dump(),
+            "application/json");
+        REQUIRE(r_hot_cold != nullptr);
+        CHECK(r_hot_cold->status == 200);
+        CHECK(nlohmann::json::parse(r_hot_cold->body)["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
+
+        // Server constructed with --no-cache-prompt (enable_prompt_cache = false)
+        CpuServerStartOptions nocache_opts{};
+        nocache_opts.enable_prompt_cache = false;
+        auto nc_srv = start_cpu_server_opts("m1b_no_cache_prompt_cli", nocache_opts);
+        nc_srv->runner_raw->set_scripted_tokens(encode_script("hello<|end_of_text|>"));
+        httplib::Client nc_cli("127.0.0.1", nc_srv->port);
+
+        auto nc1 = nc_cli.Post(
+            "/v1/completions",
+            nlohmann::json{{"prompt", long_p}, {"max_tokens", 4}, {"temperature", 0.0}}.dump(),
+            "application/json");
+        auto nc2 = nc_cli.Post(
+            "/v1/completions",
+            nlohmann::json{{"prompt", long_p}, {"max_tokens", 4}, {"temperature", 0.0}}.dump(),
+            "application/json");
+        REQUIRE(nc1 != nullptr);
+        REQUIRE(nc2 != nullptr);
+        CHECK(nc1->status == 200);
+        CHECK(nc2->status == 200);
+        CHECK(nlohmann::json::parse(nc1->body)["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
+        CHECK(nlohmann::json::parse(nc2->body)["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. BUG-1A: ServerScheduler sets SystemHealthGuard baseline on load & resets to 0 on unload!
+    // -----------------------------------------------------------------------
+    {
+        struct VramSensor final : public core::IHealthSensor {
+            std::mutex          mu;
+            core::HealthReading reading{};
+            core::Result<core::HealthReading> read() override {
+                std::lock_guard<std::mutex> lk(mu);
+                return reading;
+            }
+            void set_used_bytes(uint64_t b) {
+                std::lock_guard<std::mutex> lk(mu);
+                reading.vram_used_bytes = b;
+                reading.vram_used_mib   = b / (1024ULL * 1024ULL);
+            }
+        };
+        auto sensor = std::make_shared<VramSensor>();
+        sensor->reading.temp_available   = true;
+        sensor->reading.max_temp_c       = 66.0;
+        sensor->reading.vram_available   = true;
+        sensor->reading.vram_used_bytes  = 19968ULL * kMiB; // 97.5% pre-allocated 20 GiB card
+        sensor->reading.vram_total_bytes = 20480ULL * kMiB;
+        sensor->reading.vram_used_mib    = 19968u;
+        sensor->reading.vram_budget_mib  = 20480u;
+        sensor->reading.is_wddm_budget   = false;
+
+        core::HealthGuardConfig hcfg{};
+        hcfg.poll_interval_ms     = 0u;
+        hcfg.critical_cooldown_ms = 1u;
+        auto guard = std::make_shared<core::SystemHealthGuard>(hcfg, sensor);
+
+        CpuServerStartOptions sopts{};
+        sopts.health_guard = guard;
+        auto srv = start_cpu_server_opts("m1b_health_baseline", sopts);
+        srv->runner_raw->set_scripted_tokens(encode_script("hello<|end_of_text|>"));
+
+        httplib::Client cli("127.0.0.1", srv->port);
+
+        // Immediately after load: 97.5% static VramArena MUST be Normal with full draft_n_max!
+        auto s0 = nlohmann::json::parse(cli.Get("/api/snapshot")->body);
+        CHECK(s0["throttle_state"] == "normal");
+        CHECK(s0["thermal_throttle_active"] == false);
+        CHECK(s0["active_draft_n_max"].get<uint32_t>() == 8u);
+        CHECK(s0["vram_pressure_ratio"].get<double>() == doctest::Approx(0.0));
+        CHECK(s0["vram_baseline_bytes"].get<uint64_t>() == 19968ULL * kMiB);
+        CHECK(s0["os_vram_used_bytes"].get<uint64_t>() == 19968ULL * kMiB);
+        CHECK(s0["os_vram_total_bytes"].get<uint64_t>() == 20480ULL * kMiB);
+
+        // External +200 MiB growth (> 128 MiB slack, 98.5% >= 97%) -> triggers Critical!
+        sensor->set_used_bytes(20168ULL * kMiB);
+        REQUIRE(cli.Post("/v1/completions", R"({"prompt":"hi","max_tokens":2})", "application/json")->status == 200);
+        auto s1 = nlohmann::json::parse(cli.Get("/api/snapshot")->body);
+        CHECK(s1["throttle_state"] == "critical");
+        CHECK(s1["active_draft_n_max"].get<uint32_t>() == 0u);
+
+        // External memory freed -> returns to Normal!
+        sensor->set_used_bytes(19968ULL * kMiB);
+        REQUIRE(cli.Post("/v1/completions", R"({"prompt":"hi","max_tokens":2})", "application/json")->status == 200);
+        auto s2 = nlohmann::json::parse(cli.Get("/api/snapshot")->body);
+        CHECK(s2["throttle_state"] == "normal");
+        CHECK(s2["active_draft_n_max"].get<uint32_t>() == 8u);
+
+        // Unload model -> resets baseline_vram_bytes to 0!
+        REQUIRE(cli.Post("/api/models/unload", "{}", "application/json")->status == 200);
+        CHECK(guard->baseline_vram_bytes() == 0u);
     }
 }

@@ -294,6 +294,9 @@ Result<HealthReading> probe_os_health() {
                 out.vram_pressure_ratio = ratio;
                 out.vram_used_mib       = vram_used / kBytesPerMib;
                 out.vram_budget_mib     = vram_total / kBytesPerMib;
+                out.vram_used_bytes     = vram_used;
+                out.vram_total_bytes    = vram_total;
+                out.is_wddm_budget      = false;
             }
         }
 
@@ -322,8 +325,8 @@ Result<HealthReading> probe_os_health() {
                     if (parse_u64_file(hpath + "/" + fname, milli_c)) {
                         double temp_c = static_cast<double>(milli_c) / 1000.0;
                         if (temp_c > 0.0 && temp_c < 150.0) {
-                            // AMD RDNA junction/hotspot & GDDR6 mem sensors run ~15C higher than edge
-                            // (TJMax 105-110C vs edge 88-95C); normalize them to edge-equivalent thermal margin.
+                            // Calibrate AMD RDNA hwmon sensors to edge-equivalent thermal margin
+                            // (edge: 0 C, junction/hotspot: -17 C [soft 105 C], mem: -20 C [soft 108 C]).
                             const std::string label_path =
                                 hpath + "/" + fname.substr(0, fname.size() - 6) + "_label";
                             std::string label;
@@ -334,9 +337,7 @@ Result<HealthReading> probe_os_health() {
                                     label.pop_back();
                                 }
                             }
-                            if (label == "junction" || label == "mem") {
-                                temp_c = std::max(0.0, temp_c - 15.0);
-                            }
+                            temp_c = normalize_amd_hwmon_temp_c(temp_c, label);
                             if (!out.temp_available || temp_c > out.max_temp_c) {
                                 out.temp_available = true;
                                 out.max_temp_c     = temp_c;

@@ -387,6 +387,9 @@ ServerScheduler::ServerScheduler(
         if (!cfg_.auto_reload_on_request) {
             snap.auto_reload_on_request = false;
         }
+        if (!cfg_.enable_prompt_cache) {
+            snap.enable_prompt_cache = false;
+        }
         runtime_config_->reset(std::move(snap));
     }
 
@@ -480,14 +483,42 @@ void ServerScheduler::install_active_model_locked_or_worker(
 
     rebuild_grammar_cache_for_tokenizer();
 
+    const bool prompt_cache_on =
+        (runtime_config_ != nullptr) ? runtime_config_->snapshot().enable_prompt_cache : cfg_.enable_prompt_cache;
     if (sync_cache_manager && cache_manager_ != nullptr && runner_) {
         (void)cache_manager_->initialize(runner_->kv_cache_fingerprint());
         cache_manager_->start();
-        (void)cache_manager_->prewarm_learned_prefixes(*runner_);
+        if (prompt_cache_on) {
+            (void)cache_manager_->prewarm_learned_prefixes(*runner_);
+        }
     }
 
     sync_cached_model_state();
     refresh_cached_telemetry();
+
+    if (runner_) {
+        const uint32_t base_n_max =
+            (runtime_config_ != nullptr) ? runtime_config_->snapshot().draft_n_max : 0u;
+        if (health_guard_) {
+            uint64_t max_rank_used = 0u;
+            const auto tel = runner_->telemetry();
+            for (const auto& rv : tel.rank_vram) {
+                max_rank_used = std::max<uint64_t>(max_rank_used, rv.total_vram_used_bytes);
+            }
+            (void)health_guard_->capture_baseline_vram_bytes(max_rank_used);
+            const auto dec = health_guard_->evaluate(cfg_.num_slots, base_n_max, /*force_poll=*/true);
+            const uint32_t init_n_max = compute_adaptive_draft_n_max(
+                base_n_max, 1u, dec.draft_n_max_cap, cfg_.adaptive_draft_curve);
+            std::lock_guard<std::mutex> lk(state_mu_);
+            cached_health_      = dec;
+            active_draft_n_max_ = init_n_max;
+        } else {
+            const uint32_t init_n_max = compute_adaptive_draft_n_max(
+                base_n_max, 1u, base_n_max, cfg_.adaptive_draft_curve);
+            std::lock_guard<std::mutex> lk(state_mu_);
+            active_draft_n_max_ = init_n_max;
+        }
+    }
 }
 
 void ServerScheduler::sync_cached_model_state() {
@@ -528,19 +559,41 @@ void ServerScheduler::sync_cached_model_state() {
     }
 }
 
-void ServerScheduler::park_slot_tail_kv(SlotContext& slot) {
-    if (slot.restored_loop || !slot.slot_image_spans.empty() || cache_manager_ == nullptr || runner_ == nullptr) {
+void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
+    if (!slot.should_park_on_finish || !slot.allow_prompt_cache ||
+        slot.restored_loop || !slot.slot_image_spans.empty() ||
+        cache_manager_ == nullptr || !cache_manager_->is_parking_enabled() || runner_ == nullptr) {
         return;
     }
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
+
+    // 1. Export & persist promoted learned system-prompt prefix (pinned = true)
+    uint32_t promoted_tokens = 0u;
+    if (slot.pending_learned_prefix_tokens >= kBs &&
+        slot.pending_learned_prefix_tokens <= slot.prompt_tokens_vec.size()) {
+        const std::span<const int32_t> pspan(
+            slot.prompt_tokens_vec.data(), slot.pending_learned_prefix_tokens);
+        if (auto snap = runner_->export_prefix_kv(slot.seq_id, pspan); snap.ok()) {
+            cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
+            promoted_tokens = slot.pending_learned_prefix_tokens;
+        }
+    }
+
+    // 2. Export & park block-aligned conversation KV (full history if decoded past prompt blocks, else prompt)
     const uint32_t seq_len = std::min<uint32_t>(
         slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
     const uint32_t l_full   = (seq_len / kBs) * kBs;
     const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
-    if (l_full > l_prompt) {
-        const std::span<const int32_t> fspan(slot.full_history.data(), l_full);
-        if (!cache_manager_->has_exact_prefix(fspan)) {
-            if (auto snap = runner_->export_prefix_kv(slot.seq_id, fspan); snap.ok()) {
+
+    const bool     use_full    = (l_full > l_prompt);
+    const uint32_t target_len  = use_full ? l_full : l_prompt;
+    if (target_len >= kBs && target_len != promoted_tokens) {
+        const std::span<const int32_t> target_span =
+            use_full
+                ? std::span<const int32_t>(slot.full_history.data(), l_full)
+                : std::span<const int32_t>(slot.prompt_tokens_vec.data(), l_prompt);
+        if (!cache_manager_->has_exact_prefix(target_span)) {
+            if (auto snap = runner_->export_prefix_kv(slot.seq_id, target_span); snap.ok()) {
                 cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
             }
         }
@@ -563,7 +616,9 @@ void ServerScheduler::start() {
             (void)cache_manager_->initialize(runner_->kv_cache_fingerprint());
         }
         cache_manager_->start();
-        if (runner_) {
+        const bool prompt_cache_on =
+            (runtime_config_ != nullptr) ? runtime_config_->snapshot().enable_prompt_cache : cfg_.enable_prompt_cache;
+        if (runner_ && prompt_cache_on) {
             (void)cache_manager_->prewarm_learned_prefixes(*runner_);
         }
         refresh_cached_telemetry();
@@ -883,6 +938,9 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
     slot.hit_eog              = false;
     slot.stopped_on_grammar   = false;
     slot.restored_loop        = false;
+    slot.allow_prompt_cache   = true;
+    slot.pending_learned_prefix_tokens = 0u;
+    slot.should_park_on_finish = false;
     slot.stop_pending.clear();
     slot.parser.reset();
     slot.detok.reset();
@@ -897,7 +955,7 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
 
 void ServerScheduler::fail_slot(SlotContext& slot, core::Status err) {
     auto ch = slot.ch;
-    park_slot_tail_kv(slot);
+    park_slot_kv_on_finish(slot);
     reset_slot_idle(slot);
     if (ch) {
         push_event(ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, std::move(err)}, true);
@@ -1070,10 +1128,22 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
     auto           ch          = slot.ch;
     InferenceResult result     = std::move(slot.final_res);
 
+    // Restore per-request loop_count override BEFORE flushing Completed (instant CPU write;
+    // preserves happens-before for callers inspecting runner/status immediately on completion).
+    if (slot.restored_loop && runner_) {
+        (void)runner_->set_loop_count(slot.restored_loop_base);
+        slot.restored_loop = false;
+        std::lock_guard<std::mutex> lk(state_mu_);
+        cached_loop_config_       = runner_->spec().loop_config;
+        cached_loop_count_active_ = runner_->spec().loop_config.loop_count;
+    }
+
+    last_activity_ns_ = now_steady_ns(clock_);
     {
         const auto tel = runner_ ? runner_->telemetry() : engine::RunnerTelemetry{};
         std::lock_guard<std::mutex> lk(state_mu_);
-        cached_tel_ = tel;
+        cached_tel_              = tel;
+        cached_last_activity_ns_ = last_activity_ns_;
         ++requests_total_;
         prompt_tokens_total_    += prompt_toks;
         generated_tokens_total_ += gen_toks;
@@ -1085,18 +1155,14 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
         }
     }
 
-    // Park completed multi-turn conversation KV blocks beyond the prompt prefix before freeing seq_id
-    park_slot_tail_kv(slot);
-    last_activity_ns_ = now_steady_ns(clock_);
-    {
-        std::lock_guard<std::mutex> lk(state_mu_);
-        cached_last_activity_ns_ = last_activity_ns_;
-    }
-
-    reset_slot_idle(slot);
+    // Flush Completed/[DONE] to the HTTP client FIRST so D2H KV parking adds ZERO latency to TTFT/response!
     if (ch) {
         push_event(ch, StreamEvent{StreamEvent::Kind::Completed, {}, std::move(result), core::Status::Ok()}, true);
     }
+
+    // Export & park learned system-prompt prefixes and conversation KV BEFORE freeing seq_id!
+    park_slot_kv_on_finish(slot);
+    reset_slot_idle(slot);
 }
 
 bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const RuntimeConfigSnapshot& rc) {
@@ -1287,6 +1353,12 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     slot.stopped_on_grammar   = false;
     slot.restored_loop        = restored_loop;
     slot.restored_loop_base   = rc.loop_count;
+    const bool server_cache_on =
+        (runtime_config_ != nullptr) ? rc.enable_prompt_cache : cfg_.enable_prompt_cache;
+    slot.allow_prompt_cache =
+        server_cache_on && slot.req.cache_prompt && !slot.restored_loop && slot.slot_image_spans.empty();
+    slot.pending_learned_prefix_tokens = 0u;
+    slot.should_park_on_finish         = false;
     slot.stop_pending.clear();
     slot.effective_parser_fmt = (slot.req.is_chat && !slot.req.grammar_spec.has_value())
                                     ? parser_format_
@@ -1448,7 +1520,7 @@ void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_
 
 void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slice, uint32_t slice_tokens) {
     if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
-        park_slot_tail_kv(slot);
+        park_slot_kv_on_finish(slot);
         reset_slot_idle(slot);
         return;
     }
@@ -1480,9 +1552,9 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     uint32_t seq_after   = 0u;
 
     // Tier 2 (RAM) -> Tier 3 (Disk) KV prefix restoration BEFORE prefill runs!
-    // Skip KV prefix restoration when a per-request custom loop_count override is active OR
-    // when multimodal image embeddings are present (different images share identical <|patch|> IDs).
-    const bool allow_prefix_cache = !slot.restored_loop && slot.slot_image_spans.empty();
+    // Skip KV prefix restoration when prompt caching is disabled (--no-cache-prompt / cache_prompt: false),
+    // when a per-request custom loop_count override is active, OR when multimodal images are present.
+    const bool allow_prefix_cache = slot.allow_prompt_cache;
     if (allow_prefix_cache && slot.prompt_cursor == 0u && cache_manager_ != nullptr && runner_ != nullptr &&
         slot.prompt_tokens_vec.size() > engine::kernels::kKvBlockSize) {
         constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
@@ -1620,12 +1692,16 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
 }
 
 void ServerScheduler::on_slot_prefill_complete(SlotContext& slot) {
-    if (slot.restored_loop || !slot.slot_image_spans.empty() || cache_manager_ == nullptr || runner_ == nullptr || slot.prompt_tokens_vec.empty()) {
+    slot.pending_learned_prefix_tokens = 0u;
+    slot.should_park_on_finish         = false;
+    if (!slot.allow_prompt_cache || slot.restored_loop || !slot.slot_image_spans.empty() ||
+        cache_manager_ == nullptr || !cache_manager_->is_parking_enabled() ||
+        runner_ == nullptr || slot.prompt_tokens_vec.empty()) {
         return;
     }
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
 
-    // 1. Automatic shared system-prompt learning & promotion (ADR-0009)
+    // 1. Pure-CPU shared system-prompt learning & VRAM Radix pin metadata (ZERO GPU D2H inside TTFT!)
     const auto learn = cache_manager_->observe_prompt(
         slot.prompt_tokens_vec, slot.req.has_ephemeral_cache_hint);
     for (const auto& [old_key, old_toks] : learn.unpinned_evictions) {
@@ -1633,27 +1709,15 @@ void ServerScheduler::on_slot_prefill_complete(SlotContext& slot) {
         cache_manager_->unpin_prefix_key(old_key);
     }
 
-    uint32_t promoted_tokens = 0u;
     if (learn.should_promote_pin && learn.promote_prefix_tokens >= kBs &&
         learn.promote_prefix_tokens <= slot.prompt_tokens_vec.size()) {
         const std::span<const int32_t> pspan(slot.prompt_tokens_vec.data(), learn.promote_prefix_tokens);
-        if (auto snap = runner_->export_prefix_kv(slot.seq_id, pspan); snap.ok()) {
-            (void)runner_->pin_vram_prefix(pspan);
-            cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
-            promoted_tokens = learn.promote_prefix_tokens;
-        }
+        (void)runner_->pin_vram_prefix(pspan);
+        slot.pending_learned_prefix_tokens = learn.promote_prefix_tokens;
     }
 
-    // 2. Park block-aligned conversation prompt prefix into RAM + async Disk queue
-    const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
-    if (l_prompt >= kBs && l_prompt != promoted_tokens) {
-        const std::span<const int32_t> pspan(slot.prompt_tokens_vec.data(), l_prompt);
-        if (!cache_manager_->has_exact_prefix(pspan)) {
-            if (auto snap = runner_->export_prefix_kv(slot.seq_id, pspan); snap.ok()) {
-                cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
-            }
-        }
-    }
+    // 2. Defer ALL GPU D2H export_prefix_kv() calls until finish_slot_ok() AFTER [DONE] is flushed!
+    slot.should_park_on_finish = true;
 }
 
 void ServerScheduler::step_decode_slots(
@@ -1671,7 +1735,7 @@ void ServerScheduler::step_decode_slots(
     if (decode_indices.size() == 1u) {
         auto& slot = slots_[decode_indices[0]];
         if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
-            park_slot_tail_kv(slot);
+            park_slot_kv_on_finish(slot);
             reset_slot_idle(slot);
             return;
         }
@@ -1807,7 +1871,7 @@ void ServerScheduler::step_decode_slots(
         const int32_t in_tok = slot.cur_tok;
         dec.tokens           = std::span<const int32_t>(&in_tok, 1u);
         dec.sampling         = step_samp;
-        dec.use_prefix_cache = true;
+        dec.use_prefix_cache = slot.allow_prompt_cache;
         dec.grammar_bitmask  = step_mask;
         dec.history_tokens   = slot.full_history;
         auto dr = runner_->decode_step(dec);
@@ -1870,7 +1934,7 @@ void ServerScheduler::step_decode_slots(
     for (uint32_t sidx : decode_indices) {
         auto& slot = slots_[sidx];
         if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
-            park_slot_tail_kv(slot);
+            park_slot_kv_on_finish(slot);
             reset_slot_idle(slot);
             continue;
         }
@@ -1908,6 +1972,7 @@ void ServerScheduler::step_decode_slots(
             item.sampling.rng_counter = slot.req.sampling.base.rng_counter + slot.decode_step_counter;
             item.grammar_bitmask      = slot_mask;
             item.history_tokens       = slot.full_history;
+            item.use_prefix_cache     = slot.allow_prompt_cache;
             items.push_back(item);
             valid_indices.push_back(sidx);
         }
@@ -1992,6 +2057,13 @@ void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
     }
     vision_encoder_.reset();
     runner_.reset();
+    if (health_guard_) {
+        health_guard_->set_baseline_vram_bytes(0u);
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        active_draft_n_max_ = 0u;
+    }
     grammar_cache_ = engine::spec::GrammarCompilerCache{};
     tokenizer_     = engine::vocab::Tokenizer{};
     chat_template_ = ChatTemplateEngine{};
@@ -2643,6 +2715,9 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         m.temp_available          = cached_health_.last_reading.temp_available;
         m.vram_pressure_ratio     = cached_health_.last_reading.vram_pressure_ratio;
         m.vram_pressure_available = cached_health_.last_reading.vram_available;
+        m.os_vram_used_bytes      = cached_health_.last_reading.vram_used_bytes;
+        m.os_vram_total_bytes     = cached_health_.last_reading.vram_total_bytes;
+        m.vram_baseline_bytes     = health_guard_ ? health_guard_->baseline_vram_bytes() : 0u;
 
         const auto& tel = cached_tel_;
         m.spec_steps_total = (tel.spec_steps >= spec_steps_offset_)

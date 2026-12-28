@@ -345,15 +345,16 @@ Result<HealthReading> probe_os_health() {
             DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
             if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi)) &&
                 vmi.Budget > 0) {
-                const double ratio = std::clamp(
-                    static_cast<double>(vmi.CurrentUsage) / static_cast<double>(vmi.Budget),
-                    0.0,
-                    1.0);
+                const double ratio =
+                    static_cast<double>(vmi.CurrentUsage) / static_cast<double>(vmi.Budget);
                 if (!out.vram_available || ratio > out.vram_pressure_ratio) {
                     out.vram_available      = true;
                     out.vram_pressure_ratio = ratio;
                     out.vram_used_mib       = static_cast<uint64_t>(vmi.CurrentUsage / kBytesPerMib);
                     out.vram_budget_mib     = static_cast<uint64_t>(vmi.Budget / kBytesPerMib);
+                    out.vram_used_bytes     = static_cast<uint64_t>(vmi.CurrentUsage);
+                    out.vram_total_bytes    = static_cast<uint64_t>(vmi.Budget);
+                    out.is_wddm_budget      = true;
                 }
             }
         }

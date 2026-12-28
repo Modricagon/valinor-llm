@@ -5265,7 +5265,7 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
 
         auto& hist = seq_tokens_[req.items[b].seq_id];
         hist.tokens.push_back(req.items[b].token_id);
-        if ((hist.tokens.size() % kernels::kKvBlockSize) == 0u) {
+        if (req.items[b].use_prefix_cache && (hist.tokens.size() % kernels::kKvBlockSize) == 0u) {
             (void)prefix_tree_.insert_prefix(
                 hist.tokens,
                 kv_manager_.full_block_table(req.items[b].seq_id),

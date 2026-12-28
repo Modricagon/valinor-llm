@@ -144,11 +144,12 @@ struct StepOutput {
 };
 
 struct BatchDecodeItem {
-    uint32_t                  seq_id   = 0;
-    int32_t                   token_id = 0;
+    uint32_t                  seq_id           = 0;
+    int32_t                   token_id         = 0;
     SamplingConfig            sampling{};
     std::span<const uint32_t> grammar_bitmask; // Optional per-slot allowed-token bitmask
     std::span<const int32_t>  history_tokens;  // Optional per-slot recent tokens for penalties
+    bool                      use_prefix_cache = true;
 };
 
 struct BatchDecodeRequest {

@@ -54,6 +54,12 @@ core::Status parse_common_sampling(
     if (body.contains("stream") && body["stream"].is_boolean()) {
         req.stream = body["stream"].get<bool>();
     }
+    if (body.contains("cache_prompt") && !body["cache_prompt"].is_null()) {
+        if (!body["cache_prompt"].is_boolean()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "cache_prompt must be boolean");
+        }
+        req.cache_prompt = body["cache_prompt"].get<bool>();
+    }
     if (body.contains("loop_count") && !body["loop_count"].is_null()) {
         if (!body["loop_count"].is_number_integer() || body["loop_count"].get<int64_t>() < 1) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "loop_count must be >= 1");
@@ -1325,6 +1331,9 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
         {"temp_available",             m.temp_available},
         {"vram_pressure_ratio",        m.vram_pressure_ratio},
         {"vram_pressure_available",    m.vram_pressure_available},
+        {"os_vram_used_bytes",         m.os_vram_used_bytes},
+        {"os_vram_total_bytes",        m.os_vram_total_bytes},
+        {"vram_baseline_bytes",        m.vram_baseline_bytes},
         {"quota_rejections_total",     m.quota_rejections_total},
         {"batched_decode_steps_total", m.batched_decode_steps_total},
         {"prefill_interleaves_total",  m.prefill_interleaves_total},

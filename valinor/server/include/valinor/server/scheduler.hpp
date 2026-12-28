@@ -169,6 +169,7 @@ struct SchedulerConfig {
     int64_t            priority_aging_step_ns   = 5'000'000'000LL;
     AdaptiveDraftCurve adaptive_draft_curve{};
     bool               enable_grammar_cache     = true;
+    bool               enable_prompt_cache      = true;
     ParserFormat       forced_parser_format     = ParserFormat::Plain;
     bool               auto_detect_parser       = true;
     uint32_t           idle_unload_sec          = 0u;
@@ -264,6 +265,9 @@ private:
         bool                                               stopped_on_grammar   = false;
         bool                                               restored_loop        = false;
         uint32_t                                           restored_loop_base   = 1u;
+        bool                                               allow_prompt_cache   = true;
+        uint32_t                                           pending_learned_prefix_tokens = 0u;
+        bool                                               should_park_on_finish = false;
         std::string                                        stop_pending;
         ParserFormat                                       effective_parser_fmt = ParserFormat::Plain;
         std::unique_ptr<StreamingOutputParser>             parser;
@@ -316,7 +320,7 @@ private:
         std::string loop_adapter_path,
         bool sync_cache_manager);
     void rebuild_grammar_cache_for_tokenizer();
-    void park_slot_tail_kv(SlotContext& slot);
+    void park_slot_kv_on_finish(SlotContext& slot);
     void sync_cached_model_state();
     [[nodiscard]] core::Status enqueue_control_and_wait(std::shared_ptr<ControlOp> op);
     void admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_t max_allowed_slots);

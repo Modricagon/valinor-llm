@@ -15,6 +15,19 @@ std::string_view throttle_level_name(ThrottleLevel level) noexcept {
     return "normal";
 }
 
+double normalize_amd_hwmon_temp_c(double raw_temp_c, std::string_view label) noexcept {
+    if (!std::isfinite(raw_temp_c)) {
+        return 0.0;
+    }
+    double offset_c = 0.0;
+    if (label == "mem") {
+        offset_c = 20.0; // GDDR6 Tjmax ~110 C -> soft 108 C / hard 115 C
+    } else if (label == "junction" || label == "hotspot") {
+        offset_c = 17.0; // RDNA junction/hotspot Tjmax ~110 C -> soft 105 C / hard 112 C
+    }
+    return std::max(0.0, raw_temp_c - offset_c);
+}
+
 Result<HealthReading> RealHealthSensor::read() {
     return probe_os_health();
 }
@@ -32,6 +45,29 @@ void SystemHealthGuard::update_config(const HealthGuardConfig& cfg) noexcept {
     if (!cfg_.enabled) {
         level_ = ThrottleLevel::Normal;
     }
+}
+
+void SystemHealthGuard::set_baseline_vram_bytes(uint64_t bytes) noexcept {
+    baseline_vram_bytes_.store(bytes, std::memory_order_release);
+}
+
+uint64_t SystemHealthGuard::baseline_vram_bytes() const noexcept {
+    return baseline_vram_bytes_.load(std::memory_order_acquire);
+}
+
+uint64_t SystemHealthGuard::capture_baseline_vram_bytes(uint64_t min_baseline_bytes) {
+    uint64_t baseline = min_baseline_bytes;
+    auto res = sensor_->read();
+    if (res.ok() && res.value().vram_available) {
+        constexpr uint64_t kBytesPerMib = 1024ULL * 1024ULL;
+        const uint64_t reading_bytes =
+            (res.value().vram_used_bytes > 0u)
+                ? res.value().vram_used_bytes
+                : (res.value().vram_used_mib * kBytesPerMib);
+        baseline = std::max<uint64_t>(baseline, reading_bytes);
+    }
+    set_baseline_vram_bytes(baseline);
+    return baseline;
 }
 
 HealthDecision SystemHealthGuard::make_decision(
@@ -65,17 +101,90 @@ HealthDecision SystemHealthGuard::apply_reading(
     const HealthReading& reading,
     uint32_t configured_slots,
     uint32_t base_draft_n_max) {
+    constexpr uint64_t kBytesPerMib = 1024ULL * 1024ULL;
+
     last_reading_ = reading;
+    double raw_ratio = 0.0;
     if (last_reading_.vram_available) {
-        if (!std::isfinite(last_reading_.vram_pressure_ratio)) {
-            last_reading_.vram_pressure_ratio = 0.0;
-        } else {
-            last_reading_.vram_pressure_ratio = std::clamp(last_reading_.vram_pressure_ratio, 0.0, 1.0);
+        if (last_reading_.vram_used_bytes == 0u && last_reading_.vram_used_mib > 0u) {
+            last_reading_.vram_used_bytes = last_reading_.vram_used_mib * kBytesPerMib;
+        } else if (last_reading_.vram_used_mib == 0u && last_reading_.vram_used_bytes > 0u) {
+            last_reading_.vram_used_mib = last_reading_.vram_used_bytes / kBytesPerMib;
+        }
+        if (last_reading_.vram_total_bytes == 0u && last_reading_.vram_budget_mib > 0u) {
+            last_reading_.vram_total_bytes = last_reading_.vram_budget_mib * kBytesPerMib;
+        } else if (last_reading_.vram_budget_mib == 0u && last_reading_.vram_total_bytes > 0u) {
+            last_reading_.vram_budget_mib = last_reading_.vram_total_bytes / kBytesPerMib;
+        }
+
+        if (reading.vram_total_bytes > 0u) {
+            raw_ratio = static_cast<double>(last_reading_.vram_used_bytes) /
+                        static_cast<double>(last_reading_.vram_total_bytes);
+        } else if (std::isfinite(reading.vram_pressure_ratio) && reading.vram_pressure_ratio > 0.0) {
+            raw_ratio = reading.vram_pressure_ratio;
+        } else if (last_reading_.vram_total_bytes > 0u) {
+            raw_ratio = static_cast<double>(last_reading_.vram_used_bytes) /
+                        static_cast<double>(last_reading_.vram_total_bytes);
         }
     }
     if (last_reading_.temp_available && !std::isfinite(last_reading_.max_temp_c)) {
         last_reading_.temp_available = false;
         last_reading_.max_temp_c     = 0.0;
+    }
+
+    const double v_soft = std::clamp(cfg_.vram_soft_ratio, 0.0, 1.0);
+    const double v_hard = std::clamp(cfg_.vram_hard_ratio, v_soft, 1.0);
+    const double v_rec  = std::clamp(cfg_.vram_recover_ratio, 0.0, v_soft);
+
+    const double w_rec  = std::max(0.0, cfg_.wddm_recover_ratio);
+    const double w_soft = std::max(w_rec, cfg_.wddm_soft_ratio);
+    const double w_hard = std::max(w_soft, cfg_.wddm_hard_ratio);
+
+    const uint64_t baseline = baseline_vram_bytes_.load(std::memory_order_acquire);
+
+    bool vram_crit       = false;
+    bool vram_warm       = false;
+    bool vram_below_soft = true;
+    bool vram_cool       = true;
+
+    if (last_reading_.vram_available) {
+        if (last_reading_.is_wddm_budget) {
+            // Case 1 (Windows DXGI Local Budget): <= Budget (ratio <= 1.00) is strictly zero-spill normal!
+            // Throttle only on genuine WDDM budget oversubscription (> 1.01 Warm, > 1.03 Critical).
+            if (raw_ratio <= w_rec) {
+                last_reading_.vram_pressure_ratio = 0.0;
+            } else {
+                last_reading_.vram_pressure_ratio = raw_ratio;
+                vram_crit       = (raw_ratio >= w_hard);
+                vram_warm       = (raw_ratio >= w_soft);
+                vram_below_soft = (raw_ratio < w_soft);
+                vram_cool       = false;
+            }
+        } else if (baseline > 0u) {
+            // Case 2 (Linux / non-WDDM with static VramArena baseline): static pre-allocation is normal;
+            // throttle only when usage grows > slack (128 MiB) above baseline AND crosses ratio thresholds.
+            const bool unexpected_growth =
+                (last_reading_.vram_used_bytes > baseline) &&
+                ((last_reading_.vram_used_bytes - baseline) > cfg_.baseline_growth_slack_bytes);
+            if (!unexpected_growth) {
+                last_reading_.vram_pressure_ratio = 0.0;
+            } else {
+                const double eff = std::clamp(raw_ratio, 0.0, 1.0);
+                last_reading_.vram_pressure_ratio = eff;
+                vram_crit       = (eff >= v_hard);
+                vram_warm       = (eff >= v_soft);
+                vram_below_soft = (eff < v_soft);
+                vram_cool       = (eff < v_rec);
+            }
+        } else {
+            // Case 3 (Standby / baseline == 0): standard raw ratio hysteresis thresholds.
+            const double eff = std::clamp(raw_ratio, 0.0, 1.0);
+            last_reading_.vram_pressure_ratio = eff;
+            vram_crit       = (eff >= v_hard);
+            vram_warm       = (eff >= v_soft);
+            vram_below_soft = (eff < v_soft);
+            vram_cool       = (eff < v_rec);
+        }
     }
 
     if (!cfg_.enabled) {
@@ -88,17 +197,9 @@ HealthDecision SystemHealthGuard::apply_reading(
     const double hard_c = std::max(soft_c, cfg_.thermal_hard_c);
     const double hyst_c = std::clamp(cfg_.thermal_hysteresis_c, 0.0, soft_c);
 
-    const double v_soft = std::clamp(cfg_.vram_soft_ratio, 0.0, 1.0);
-    const double v_hard = std::clamp(cfg_.vram_hard_ratio, v_soft, 1.0);
-    const double v_rec  = std::clamp(cfg_.vram_recover_ratio, 0.0, v_soft);
-
     const bool temp_crit = last_reading_.temp_available && (last_reading_.max_temp_c >= hard_c);
-    const bool vram_crit = last_reading_.vram_available && (last_reading_.vram_pressure_ratio >= v_hard);
     const bool temp_warm = last_reading_.temp_available && (last_reading_.max_temp_c >= soft_c);
-    const bool vram_warm = last_reading_.vram_available && (last_reading_.vram_pressure_ratio >= v_soft);
-
     const bool temp_cool = !last_reading_.temp_available || (last_reading_.max_temp_c < (soft_c - hyst_c));
-    const bool vram_cool = !last_reading_.vram_available || (last_reading_.vram_pressure_ratio < v_rec);
 
     if (temp_crit || vram_crit) {
         level_ = ThrottleLevel::Critical;
@@ -108,8 +209,6 @@ HealthDecision SystemHealthGuard::apply_reading(
         } else {
             const bool temp_below_crit = !last_reading_.temp_available ||
                                          (last_reading_.max_temp_c < (hard_c - hyst_c));
-            const bool vram_below_soft = !last_reading_.vram_available ||
-                                         (last_reading_.vram_pressure_ratio < v_soft);
             if (temp_below_crit && vram_below_soft) {
                 level_ = ThrottleLevel::Warm;
             }

@@ -378,6 +378,9 @@ public:
 
     [[nodiscard]] ConversationCacheStats stats() const;
     [[nodiscard]] bool                   is_initialized() const noexcept { return initialized_; }
+    [[nodiscard]] bool                   is_parking_enabled() const noexcept {
+        return initialized_ && (cfg_.ram_budget_bytes > 0u || disk_store_.enabled());
+    }
     [[nodiscard]] const ConversationCacheConfig& config() const noexcept { return cfg_; }
 
 private:

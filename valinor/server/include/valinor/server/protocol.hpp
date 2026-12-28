@@ -48,6 +48,7 @@ struct InferenceRequest {
     std::vector<int32_t>                       raw_prompt_tokens;
     ChatTemplateInput                          chat_input{};
     bool                                       has_ephemeral_cache_hint = false;
+    bool                                       cache_prompt             = true;
     bool                                       has_vision_inputs        = false;
     std::vector<std::vector<uint8_t>>          images;
     uint32_t                                   max_tokens               = 256u;
@@ -186,6 +187,9 @@ struct ServerMetricsSnapshot {
     bool                      temp_available             = false;
     double                    vram_pressure_ratio        = 0.0;
     bool                      vram_pressure_available    = false;
+    uint64_t                  os_vram_used_bytes         = 0u;
+    uint64_t                  os_vram_total_bytes        = 0u;
+    uint64_t                  vram_baseline_bytes        = 0u;
     uint64_t                  quota_rejections_total     = 0u;
     uint64_t                  batched_decode_steps_total = 0u;
     uint64_t                  prefill_interleaves_total  = 0u;

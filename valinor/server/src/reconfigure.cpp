@@ -64,6 +64,7 @@ nlohmann::json RuntimeConfigStore::to_json() const {
         {"loop_count",             s.loop_count},
         {"idle_unload_sec",        s.idle_unload_sec},
         {"auto_reload_on_request", s.auto_reload_on_request},
+        {"enable_prompt_cache",    s.enable_prompt_cache},
         {"profile_roofline",       s.profile_roofline},
         {"env",                std::move(env_j)},
     };
@@ -222,6 +223,12 @@ core::Result<ReconfigureActions> RuntimeConfigStore::apply_json(const nlohmann::
             act.idle_unload_changed     = true;
             next.auto_reload_on_request = v;
         }
+    }
+    if (body.contains("enable_prompt_cache")) {
+        if (!body["enable_prompt_cache"].is_boolean()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "enable_prompt_cache must be boolean");
+        }
+        next.enable_prompt_cache = body["enable_prompt_cache"].get<bool>();
     }
     if (body.contains("profile_roofline")) {
         if (!body["profile_roofline"].is_boolean()) {

@@ -101,6 +101,7 @@ struct ServerCliOptions {
     std::optional<int64_t> cache_ram_mib;
     std::optional<int64_t> cache_disk_mib;
     std::filesystem::path cache_disk_dir;
+    bool                  cache_prompt          = true;
     bool                  prompt_learn          = true;
     uint32_t              prompt_learn_min_tokens = 256u;
     uint32_t              prompt_learn_min_hits   = 2u;
@@ -176,6 +177,8 @@ void print_usage() {
         << "  --cache-disk <MiB>         Persistent .valkv disk cache cap in MiB (default: 16384, <= 15% free disk)\n"
         << "  --no-cache-disk            Disable persistent .valkv disk conversation parking\n"
         << "  --cache-disk-dir <path>    Override .valkv disk cache directory (default: <data_dir>/kv-cache)\n"
+        << "  --cache-prompt             Enable KV prefix prompt caching (VRAM/RAM/Disk, default: on)\n"
+        << "  --no-cache-prompt          Disable KV prefix prompt caching for cold benchmarking\n"
         << "  --prompt-learn             Enable automatic shared system-prompt learning & pre-warm (default: on)\n"
         << "  --no-prompt-learn          Disable automatic system-prompt learning\n"
         << "  --prompt-learn-min-tokens <N> Minimum shared prefix tokens to learn (default: 256)\n"
@@ -430,6 +433,10 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.cache_disk_dir = std::filesystem::path(*v);
+        } else if (arg == "--cache-prompt") {
+            opts.cache_prompt = true;
+        } else if (arg == "--no-cache-prompt") {
+            opts.cache_prompt = false;
         } else if (arg == "--prompt-learn") {
             opts.prompt_learn = true;
         } else if (arg == "--no-prompt-learn") {
@@ -1110,6 +1117,7 @@ int main(int argc, char** argv) {
                                        : std::max<uint32_t>(1u, opts.loop_count.value_or(1u));
     rcfg.idle_unload_sec         = opts.idle_unload_sec;
     rcfg.auto_reload_on_request  = opts.auto_reload_on_request;
+    rcfg.enable_prompt_cache     = opts.cache_prompt;
     rcfg.profile_roofline        = opts.profile_roofline;
     server::RuntimeConfigStore runtime_store(rcfg);
 
@@ -1153,7 +1161,8 @@ int main(int argc, char** argv) {
         ccfg.disk_enabled            = (init_meta.resolved_cache_disk_mib > 0);
         ccfg.disk_budget_bytes       = static_cast<uint64_t>(std::max<int64_t>(0, init_meta.resolved_cache_disk_mib)) * 1024ull * 1024ull;
         ccfg.disk_dir                = disk_dir;
-        ccfg.prompt_learn_enabled    = opts.prompt_learn && (ccfg.ram_budget_bytes > 0u || ccfg.disk_enabled);
+        ccfg.prompt_learn_enabled    = opts.cache_prompt && opts.prompt_learn &&
+                                       (ccfg.ram_budget_bytes > 0u || ccfg.disk_enabled);
         ccfg.learned_prefixes_path   = learned_path;
         ccfg.prompt_learn_min_tokens = opts.prompt_learn_min_tokens;
         ccfg.prompt_learn_min_hits   = opts.prompt_learn_min_hits;
@@ -1191,6 +1200,7 @@ int main(int argc, char** argv) {
     scfg.config_dir             = opts.config_dir.empty() ? core::default_config_dir(env) : opts.config_dir;
     scfg.initial_load_spec      = init_spec;
     scfg.num_slots              = resolved_parallel;
+    scfg.enable_prompt_cache    = opts.cache_prompt;
     scfg.idle_unload_sec        = opts.idle_unload_sec;
     scfg.auto_reload_on_request = opts.auto_reload_on_request;
 
@@ -1251,6 +1261,7 @@ int main(int argc, char** argv) {
               << " suffix_draft=" << (init_meta.resolved_suffix_draft ? "on" : "off")
               << " cache_ram_mib=" << (init_snap.cache_ram_budget_bytes / (1024ull * 1024ull))
               << " cache_disk_mib=" << (init_snap.cache_disk_budget_bytes / (1024ull * 1024ull))
+              << " cache_prompt=" << (opts.cache_prompt ? "on" : "off")
               << " prewarmed=" << init_snap.learned_prefixes_prewarmed
               << " vision=" << (init_snap.vision_loaded ? "loaded" : "none")
               << " webui=" << (hcfg.enable_webui ? "on" : "off")

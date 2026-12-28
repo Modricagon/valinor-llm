@@ -252,6 +252,11 @@ public:
         on_prefill_hook_ = std::move(hook);
     }
 
+    void set_export_prefix_hook(std::function<void()> hook) {
+        std::lock_guard<std::mutex> lk(mu_);
+        on_export_prefix_hook_ = std::move(hook);
+    }
+
     void set_kv_block_override(uint32_t used, uint32_t total, uint32_t reclaimable) {
         std::lock_guard<std::mutex> lk(mu_);
         kv_override_active_      = true;
@@ -425,8 +430,10 @@ public:
         }
 
         ++decode_steps_total_;
+        const uint32_t new_len = ++seq_lens_[req.seq_id];
         engine::StepOutput out{};
         out.prefilled_tokens = 1u;
+        out.seq_len_after    = new_len;
         out.next_token       = next_tok;
         out.step_seq         = ++step_seq_;
         return out;
@@ -571,6 +578,14 @@ public:
         const size_t aligned = (tokens.size() / 16u) * 16u;
         if (aligned == 0u) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "mock export: shorter than 16 tokens");
+        }
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            hook = on_export_prefix_hook_;
+        }
+        if (hook) {
+            hook();
         }
         std::lock_guard<std::mutex> lk(mu_);
         export_prefix_calls.fetch_add(1u, std::memory_order_relaxed);
@@ -859,6 +874,7 @@ private:
     uint64_t                              prompt_cache_hits_    = 0u;
     uint64_t                              step_seq_             = 0u;
     std::function<void()>                 on_prefill_hook_;
+    std::function<void()>                 on_export_prefix_hook_;
 
     std::atomic<bool>                     graphs_enabled_{true};
     std::atomic<uint32_t>                 step_delay_ms_{0u};
