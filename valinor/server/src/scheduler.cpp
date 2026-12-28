@@ -684,24 +684,29 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
         }
     }
 
-    // 2. Export & park block-aligned conversation KV (full history if decoded past prompt blocks, else prompt)
+    // 2. Export & park block-aligned conversation KV:
+    //    Park the prompt boundary (l_prompt) when distinct from promoted_tokens so SWA models
+    //    preserve the intact prompt SWA tail for prompt replay & thinking-stripped follow-up
+    //    turns, and also park full history (l_full) whenever decode advanced past l_prompt for
+    //    exact assistant-continuation turns.
     const uint32_t seq_len = std::min<uint32_t>(
         slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
     const uint32_t l_full   = (seq_len / kBs) * kBs;
     const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
 
-    const bool     use_full    = (l_full > l_prompt);
-    const uint32_t target_len  = use_full ? l_full : l_prompt;
-    if (target_len >= kBs && target_len != promoted_tokens) {
-        const std::span<const int32_t> target_span =
-            use_full
-                ? std::span<const int32_t>(slot.full_history.data(), l_full)
-                : std::span<const int32_t>(slot.prompt_tokens_vec.data(), l_prompt);
+    auto park_if_new = [&](std::span<const int32_t> target_span) {
         if (!cache_manager_->has_exact_prefix(target_span)) {
             if (auto snap = runner_->export_prefix_kv(slot.seq_id, target_span); snap.ok()) {
                 cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
             }
         }
+    };
+
+    if (l_prompt >= kBs && l_prompt != promoted_tokens) {
+        park_if_new(std::span<const int32_t>(slot.prompt_tokens_vec.data(), l_prompt));
+    }
+    if (l_full > l_prompt) {
+        park_if_new(std::span<const int32_t>(slot.full_history.data(), l_full));
     }
 }
 

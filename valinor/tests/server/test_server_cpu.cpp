@@ -5488,3 +5488,188 @@ TEST_CASE("Server CPU: Pre-TTFT hidden-header probing, DFS trie, and zero-drafte
         sched.stop();
     }
 }
+
+TEST_CASE("Server CPU: SWA --cache-disk preserves prompt SWA tail across decode ring slide & restart") {
+    const auto tok = make_cpu_server_tokenizer();
+    REQUIRE(tok.valid());
+
+    // Build a deterministic prompt that encodes to exactly 2,137 tokens (1 BOS + 2,136 unmerged bytes)
+    // so l_prompt = 2,128 (133 blocks, SWA tail [69..132] for swa_window=1024).
+    const std::string unit = "abcd5678"; // No BPE merge pairs in make_cpu_server_tokenizer()
+    std::string prompt_2136;
+    prompt_2136.reserve(2136u);
+    while (prompt_2136.size() < 2136u) {
+        prompt_2136 += unit;
+    }
+    REQUIRE(prompt_2136.size() == 2136u);
+
+    engine::vocab::EncodeOptions eo{};
+    eo.add_bos       = true;
+    eo.add_eos       = false;
+    eo.parse_special = false;
+    const auto enc_prompt = tok.encode(prompt_2136, eo);
+    REQUIRE(enc_prompt.ok());
+    REQUIRE(enc_prompt.value().size() == 2137u);
+
+    // 64 generated tokens slide the SWA ring from start block 69 (2128 tok) to 73 (2192 tok).
+    std::string gen_64;
+    gen_64.reserve(64u);
+    for (size_t i = 0u; i < 8u; ++i) {
+        gen_64 += "pqst6789"; // 8 unmerged bytes x 8 = 64 tokens
+    }
+    engine::vocab::EncodeOptions eo_gen{};
+    eo_gen.add_bos       = false;
+    eo_gen.add_eos       = false;
+    eo_gen.parse_special = false;
+    const auto enc_gen = tok.encode(gen_64, eo_gen);
+    REQUIRE(enc_gen.ok());
+    REQUIRE(enc_gen.value().size() == 64u);
+    std::vector<int32_t> scripted_64 = enc_gen.value();
+    scripted_64.push_back(tok.eos_token_id());
+
+    const auto swa_disk_dir = make_temp_dir("swa_park_restart_disk");
+    auto make_cfg = [&]() {
+        ConversationCacheConfig cfg{};
+        cfg.ram_budget_bytes     = 64ull * 1024ull * 1024ull;
+        cfg.ram_oom_margin_bytes = 0u;
+        cfg.disk_enabled         = true;
+        cfg.disk_budget_bytes    = 128ull * 1024ull * 1024ull;
+        cfg.disk_dir             = swa_disk_dir;
+        cfg.prompt_learn_enabled = false;
+        return cfg;
+    };
+
+    // Session 1: Prefill 2,137 tokens + generate 64 tokens (sliding SWA ring from blk 69 -> 73),
+    // then stop cleanly so both l_prompt (2128, swa_start=69) and l_full (2192, swa_start=73)
+    // are flushed to --cache-disk-dir.
+    {
+        auto cm1 = std::make_shared<ConversationCacheManager>(make_cfg());
+        auto runner1 = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), /*max_ctx=*/4096u, tok.eos_token_id());
+        auto* raw_runner1 = runner1.get();
+        raw_runner1->set_model_identity("Mock-Muse-SWA", "muse-glimmer");
+        raw_runner1->set_swa_window(1024u);
+        raw_runner1->set_scripted_tokens(scripted_64);
+
+        auto tmpl1 = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl1.ok());
+
+        SchedulerConfig sc1{};
+        sc1.model_id  = "Mock-Muse-SWA";
+        sc1.num_slots = 1u;
+        RuntimeConfigStore rcs1;
+        ServerScheduler sched1(
+            sc1, std::move(runner1), nullptr, tok, std::move(tmpl1.value()), &rcs1, nullptr, nullptr, nullptr, cm1);
+        sched1.start();
+
+        InferenceRequest req1{};
+        req1.request_id  = "swa-cold-1";
+        req1.is_chat     = false;
+        req1.raw_prompt  = prompt_2136;
+        req1.max_tokens  = 64u;
+        req1.sampling.base.temperature = 0.0f;
+        auto res1 = sched1.submit(std::move(req1)).wait_for_result();
+        REQUIRE(res1.ok());
+        CHECK(res1.value().prompt_tokens == 2137u);
+        CHECK(res1.value().completion_tokens == 64u);
+        CHECK(res1.value().prefix_cached_tokens == 0u);
+
+        // Wait for post-[DONE] parking & verify both prompt (2128, blk 69) and full (2192, blk 73) exported
+        sched1.stop();
+        const auto exports = raw_runner1->exported_prefix_snapshots();
+        bool saw_prompt_69 = false;
+        bool saw_full_73   = false;
+        for (const auto& [tok_len, swa_start] : exports) {
+            if (tok_len == 2128u && swa_start == 69u) {
+                saw_prompt_69 = true;
+            }
+            if (tok_len == 2192u && swa_start == 73u) {
+                saw_full_73 = true;
+            }
+        }
+        CHECK(saw_prompt_69);
+        CHECK(saw_full_73);
+        CHECK(cm1->stats().disk_entries == 2u);
+    }
+
+    // Session 2: Restart brand-new ServerScheduler + fresh MockModelRunner (empty VRAM & RAM)
+    // against the same --cache-disk-dir and replay the 2,137-token prompt.
+    // Must restore l_prompt (2128, swa_start=69) from disk -> cached_tokens == 2128, disk_hits_total >= 1!
+    {
+        auto cm2 = std::make_shared<ConversationCacheManager>(make_cfg());
+        auto runner2 = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), /*max_ctx=*/4096u, tok.eos_token_id());
+        auto* raw_runner2 = runner2.get();
+        raw_runner2->set_model_identity("Mock-Muse-SWA", "muse-glimmer");
+        raw_runner2->set_swa_window(1024u);
+        raw_runner2->set_scripted_tokens(scripted_64);
+
+        auto tmpl2 = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl2.ok());
+
+        SchedulerConfig sc2{};
+        sc2.model_id  = "Mock-Muse-SWA";
+        sc2.num_slots = 1u;
+        RuntimeConfigStore rcs2;
+        ServerScheduler sched2(
+            sc2, std::move(runner2), nullptr, tok, std::move(tmpl2.value()), &rcs2, nullptr, nullptr, nullptr, cm2);
+        sched2.start();
+
+        CHECK(cm2->stats().disk_entries == 2u);
+
+        InferenceRequest req2{};
+        req2.request_id  = "swa-warm-replay";
+        req2.is_chat     = false;
+        req2.raw_prompt  = prompt_2136;
+        req2.max_tokens  = 64u;
+        req2.sampling.base.temperature = 0.0f;
+        auto res2 = sched2.submit(std::move(req2)).wait_for_result();
+        REQUIRE(res2.ok());
+        CHECK(res2.value().prompt_tokens == 2137u);
+        CHECK(res2.value().prefix_cached_tokens == 2128u);
+        CHECK(raw_runner2->last_prefilled_tokens.load() == 9u);
+        CHECK(cm2->stats().disk_hits_total >= 1u);
+
+        sched2.stop();
+    }
+
+    // Session 3: Verify exact assistant-continuation turn after restart also restores l_full (2192, swa_start=73)!
+    {
+        auto cm3 = std::make_shared<ConversationCacheManager>(make_cfg());
+        auto runner3 = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), /*max_ctx=*/4096u, tok.eos_token_id());
+        auto* raw_runner3 = runner3.get();
+        raw_runner3->set_model_identity("Mock-Muse-SWA", "muse-glimmer");
+        raw_runner3->set_swa_window(1024u);
+        raw_runner3->set_scripted_tokens(scripted_64);
+
+        auto tmpl3 = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl3.ok());
+
+        SchedulerConfig sc3{};
+        sc3.model_id  = "Mock-Muse-SWA";
+        sc3.num_slots = 1u;
+        RuntimeConfigStore rcs3;
+        ServerScheduler sched3(
+            sc3, std::move(runner3), nullptr, tok, std::move(tmpl3.value()), &rcs3, nullptr, nullptr, nullptr, cm3);
+        sched3.start();
+
+        InferenceRequest req3{};
+        req3.request_id  = "swa-warm-continuation";
+        req3.is_chat     = false;
+        req3.raw_prompt  = prompt_2136 + gen_64 + "abcd5678";
+        req3.max_tokens  = 8u;
+        req3.sampling.base.temperature = 0.0f;
+        auto res3 = sched3.submit(std::move(req3)).wait_for_result();
+        REQUIRE(res3.ok());
+        CHECK(res3.value().prompt_tokens == 2209u);
+        CHECK(res3.value().prefix_cached_tokens == 2192u);
+        CHECK(raw_runner3->last_prefilled_tokens.load() == 17u);
+        CHECK(cm3->stats().disk_hits_total >= 1u);
+
+        sched3.stop();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(swa_disk_dir, ec);
+}

@@ -200,6 +200,16 @@ public:
         spec_.hidden_size = h;
     }
 
+    void set_swa_window(uint32_t swa_window) {
+        std::lock_guard<std::mutex> lk(mu_);
+        kv_fp_.swa_window = swa_window;
+    }
+
+    [[nodiscard]] std::vector<std::pair<uint32_t, uint32_t>> exported_prefix_snapshots() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return exported_prefix_snapshots_;
+    }
+
     void set_loop_config(engine::LoopConfig lc) {
         std::lock_guard<std::mutex> lk(mu_);
         spec_.loop_config = lc;
@@ -658,8 +668,17 @@ public:
         snap.fingerprint           = kv_fp_;
         snap.tokens.assign(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(aligned));
         snap.num_full_blocks       = static_cast<uint32_t>(aligned / 16u);
-        snap.num_swa_blocks        = 0u;
-        snap.swa_start_logical_blk = 0u;
+        if (kv_fp_.swa_window > 0u) {
+            const uint32_t first_tok =
+                (aligned > kv_fp_.swa_window) ? static_cast<uint32_t>(aligned - kv_fp_.swa_window) : 0u;
+            snap.swa_start_logical_blk = first_tok / 16u;
+            snap.num_swa_blocks        = snap.num_full_blocks - snap.swa_start_logical_blk;
+        } else {
+            snap.num_swa_blocks        = 0u;
+            snap.swa_start_logical_blk = 0u;
+        }
+        exported_prefix_snapshots_.emplace_back(
+            static_cast<uint32_t>(aligned), snap.swa_start_logical_blk);
         // Deterministic 64 bytes per KV block derived from token IDs
         std::vector<uint8_t> blob(static_cast<size_t>(snap.num_full_blocks) * 64u, 0u);
         for (size_t i = 0u; i < snap.tokens.size(); ++i) {
@@ -921,6 +940,7 @@ private:
     std::unordered_map<uint32_t, uint32_t>             seq_lens_;
     std::unordered_map<uint32_t, std::vector<int32_t>> seq_tokens_;
     std::vector<std::pair<std::vector<int32_t>, bool>> vram_prefixes_;
+    std::vector<std::pair<uint32_t, uint32_t>>         exported_prefix_snapshots_;
     engine::kv::KvCacheFingerprint                     kv_fp_{};
     std::vector<float>                    last_logits_;
     std::vector<engine::runtime::VramTelemetry> rank_vram_;
