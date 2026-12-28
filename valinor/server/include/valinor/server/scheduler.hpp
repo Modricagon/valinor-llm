@@ -186,7 +186,8 @@ struct PreTtftHeaderCandidates {
     ParserFormat format);
 
 // Merges all probed header sequences rooted at `anchor_token` into a DFS-ordered DraftTree
-// (primary spine = thinking/self header, side branches = user/commentary; draft_probs = 1.0f).
+// (primary spine = thinking/self header, side branches = user/commentary; uniform valid sibling
+// draft_probs = 1.0f / sibling_count so Leviathan-Chen rejection sampling is exact for temperature > 0).
 [[nodiscard]] engine::DraftTree build_pre_ttft_header_tree(
     int32_t anchor_token,
     const PreTtftHeaderCandidates& candidates,

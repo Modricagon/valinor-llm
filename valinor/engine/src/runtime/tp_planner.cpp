@@ -689,6 +689,97 @@ void cpu_allreduce_sum_fp16(
     }
 }
 
+TpQ8SlabLayout compute_tp_q8_slab_layout(uint64_t count) noexcept {
+    TpQ8SlabLayout layout{};
+    layout.count = count;
+    if (count == 0u) {
+        return layout;
+    }
+    auto align16 = [](uint64_t v) noexcept -> uint64_t {
+        return (v + 15ull) & ~15ull;
+    };
+    layout.n_blocks      = (count + static_cast<uint64_t>(kTpQ8BlockSize) - 1ull) /
+                           static_cast<uint64_t>(kTpQ8BlockSize);
+    layout.quants_offset = 0u;
+    layout.scales_offset = align16(count);
+    layout.total_bytes   = align16(layout.scales_offset + layout.n_blocks * sizeof(uint16_t));
+    return layout;
+}
+
+bool should_use_tp_q8_allreduce(
+    uint32_t world_size,
+    uint32_t n_tokens,
+    uint32_t threshold) noexcept {
+    return (world_size >= 2u) && (threshold > 0u) && (n_tokens >= threshold);
+}
+
+void cpu_quantize_q8_slab(
+    const float* src,
+    int8_t* dst_q,
+    uint16_t* dst_scales,
+    size_t count) noexcept {
+    if (count == 0u || src == nullptr || dst_q == nullptr || dst_scales == nullptr) {
+        return;
+    }
+    const size_t n_blocks = (count + kTpQ8BlockSize - 1u) / kTpQ8BlockSize;
+    for (size_t b = 0u; b < n_blocks; ++b) {
+        const size_t base = b * kTpQ8BlockSize;
+        const size_t end  = std::min(base + static_cast<size_t>(kTpQ8BlockSize), count);
+        float absmax = 0.0f;
+        for (size_t i = base; i < end; ++i) {
+            const float ax = std::fabs(src[i]);
+            if (std::isfinite(ax) && ax > absmax) {
+                absmax = ax;
+            }
+        }
+        const float    raw_scale = std::min(absmax * (1.0f / 127.0f), 65504.0f);
+        const uint16_t s_u16     = fp32_to_fp16_bits(raw_scale);
+        const float    s_f32     = fp16_bits_to_fp32(s_u16);
+        const float    inv_s     = (s_f32 > 0.0f) ? (1.0f / s_f32) : 0.0f;
+        dst_scales[b] = s_u16;
+        for (size_t i = base; i < end; ++i) {
+            const float x = std::isfinite(src[i]) ? src[i] : 0.0f;
+            const float q = std::nearbyint(x * inv_s);
+            const float c = std::clamp(q, -127.0f, 127.0f);
+            dst_q[i] = static_cast<int8_t>(static_cast<int32_t>(c));
+        }
+    }
+}
+
+void cpu_dequantize_q8_slab(
+    const int8_t* src_q,
+    const uint16_t* src_scales,
+    float* dst,
+    size_t count) noexcept {
+    if (count == 0u || src_q == nullptr || src_scales == nullptr || dst == nullptr) {
+        return;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const float s = fp16_bits_to_fp32(src_scales[i >> 5u]);
+        dst[i] = static_cast<float>(src_q[i]) * s;
+    }
+}
+
+void cpu_allreduce_sum_q8_slabs(
+    std::span<const int8_t* const> q_inputs,
+    std::span<const uint16_t* const> scale_inputs,
+    float* out,
+    size_t count) noexcept {
+    const size_t n_ranks = std::min(q_inputs.size(), scale_inputs.size());
+    if (count == 0u || out == nullptr || n_ranks == 0u) {
+        return;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const size_t blk = i >> 5u;
+        float acc = 0.0f;
+        for (size_t r = 0u; r < n_ranks; ++r) {
+            const float s = fp16_bits_to_fp32(scale_inputs[r][blk]);
+            acc += static_cast<float>(q_inputs[r][i]) * s;
+        }
+        out[i] = acc;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TpBarrier — Generation-counted atomic barrier (TSan-clean)
 // ---------------------------------------------------------------------------

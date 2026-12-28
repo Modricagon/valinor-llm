@@ -383,16 +383,18 @@ engine::DraftTree build_pre_ttft_header_tree(
     tree.draft_probs.fill(1.0f);
 
     uint32_t out_n = 0u;
-    auto emit_dfs = [&](auto& self, uint32_t trie_idx, int32_t parent_slot) -> void {
+    auto emit_dfs = [&](auto& self, uint32_t trie_idx, int32_t parent_slot, float node_prob) -> void {
         const uint32_t my_slot = out_n++;
         tree.tokens[my_slot]      = trie[trie_idx].tok;
         tree.parents[my_slot]     = parent_slot;
-        tree.draft_probs[my_slot] = 1.0f;
+        tree.draft_probs[my_slot] = node_prob;
+        const size_t n_children = trie[trie_idx].children.size();
+        const float child_prob  = (n_children > 1u) ? (1.0f / static_cast<float>(n_children)) : 1.0f;
         for (uint32_t child : trie[trie_idx].children) {
-            self(self, child, static_cast<int32_t>(my_slot));
+            self(self, child, static_cast<int32_t>(my_slot), child_prob);
         }
     };
-    emit_dfs(emit_dfs, 0u, -1);
+    emit_dfs(emit_dfs, 0u, -1, 1.0f);
 
     tree.n_nodes = out_n;
     tree.pad_to  = std::clamp<uint32_t>(pad_to, out_n, engine::DraftTree::kMaxNodes);

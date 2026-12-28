@@ -53,6 +53,7 @@ struct CliOptions {
     bool                  no_graphs         = false;
     uint32_t              tp_world_size     = 0u; // 0 = default (1 GPU unless VALINOR_TP set), >=1 = explicit physical TP
     uint32_t              tp_same_gpu       = 0u;
+    std::optional<uint32_t> tp_q8_prefill_threshold;
     std::vector<double>   shard_weights;
     std::vector<int32_t>  prompt_ids;
     uint32_t              max_tokens        = 16u;
@@ -141,6 +142,7 @@ void print_usage() {
         << "  --no-graphs                Disable static HIP Graph capture\n"
         << "  --tp <N>                   Physical N-GPU tensor parallel (1..N, or env VALINOR_TP)\n"
         << "  --tp-same-gpu <N>          Virtual N-rank TP on 1 GPU (N >= 2)\n"
+        << "  --tp-q8-prefill-threshold <T> Token threshold for Q8 prefill AllReduce (default: 64, 0=off)\n"
         << "  --shard-weights <csv>      Calibrated asymmetric TP weights (e.g. 0.6,0.4)\n"
         << "  --prompt-ids <csv>         Comma-separated prompt token IDs (e.g. 1,2,3,4)\n"
         << "  --max-tokens <N>           Tokens to generate (default: 16)\n"
@@ -251,6 +253,10 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.tp_same_gpu = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--tp-q8-prefill-threshold") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.tp_q8_prefill_threshold = static_cast<uint32_t>(std::stoul(std::string(*v)));
         } else if (arg == "--shard-weights") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -837,6 +843,15 @@ int main(int argc, char** argv) {
     lcfg.ubatch_fit_nkv           = opts.ubatch_fit_nkv.value_or(false);
     lcfg.spec_skip_prefill_taps   = opts.spec_skip_prefill_taps.value_or(false);
     lcfg.spec_prefill_evict_tokens = opts.spec_prefill_evict.value_or(0u);
+    {
+        core::RealEnvProvider env_q8;
+        if (opts.tp_q8_prefill_threshold.has_value()) {
+            lcfg.tp_q8_prefill_threshold = *opts.tp_q8_prefill_threshold;
+        } else if (env_q8.is_set("VALINOR_TP_Q8_PREFILL_THRESHOLD")) {
+            const int64_t ev = env_q8.get_int("VALINOR_TP_Q8_PREFILL_THRESHOLD", 64);
+            lcfg.tp_q8_prefill_threshold = static_cast<uint32_t>(std::max<int64_t>(0, ev));
+        }
+    }
 
     auto model_sum = core::read_gguf_summary(opts.model_path);
     std::optional<core::AutopilotPlan> active_plan;
@@ -888,6 +903,9 @@ int main(int argc, char** argv) {
                 }
                 if (!opts.spec_prefill_evict.has_value() && plan.spec_prefill_evict_tokens > 0) {
                     lcfg.spec_prefill_evict_tokens = static_cast<uint32_t>(plan.spec_prefill_evict_tokens);
+                }
+                if (!opts.tp_q8_prefill_threshold.has_value()) {
+                    lcfg.tp_q8_prefill_threshold = static_cast<uint32_t>(std::max<int32_t>(0, plan.tp_q8_prefill_threshold));
                 }
                 if (const auto orig_draft = opts.draft_path;
                     core::apply_autopilot_draft_decision(plan, opts.draft_path)) {
@@ -1190,8 +1208,9 @@ int main(int argc, char** argv) {
         acfg.baseline.tree_alpha    = static_cast<double>(opts.tree_alpha);
         acfg.baseline.tree_min_p    = static_cast<double>(opts.tree_min_p);
         acfg.baseline.suffix_lookup_depth = static_cast<int32_t>(opts.suffix_depth);
-        acfg.baseline.gemm_split_k  = static_cast<int32_t>(opts.gemm_split_k);
-        acfg.baseline.shard_weights = lcfg.world.shard_weights();
+        acfg.baseline.gemm_split_k            = static_cast<int32_t>(opts.gemm_split_k);
+        acfg.baseline.tp_q8_prefill_threshold = static_cast<int32_t>(muse->tp_q8_prefill_threshold());
+        acfg.baseline.shard_weights           = lcfg.world.shard_weights();
 
         auto eval_fn = engine::bench::make_live_runner_evaluator(
             *muse, tok_opt ? &(*tok_opt) : nullptr, suffix_drafter.get(), composite_drafter.get(), acfg);

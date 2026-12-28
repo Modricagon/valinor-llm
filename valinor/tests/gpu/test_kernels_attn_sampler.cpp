@@ -10,6 +10,7 @@
 #include "valinor/engine/runtime/graph_cache.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
 #include "valinor/engine/runtime/step_params.hpp"
+#include "valinor/engine/runtime/tp_world.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,7 +22,8 @@
 #include <numeric>
 #include <vector>
 
-using namespace valinor::core;
+using valinor::core::ErrorCode;
+using valinor::core::Status;
 using namespace valinor::engine::kernels;
 using namespace valinor::engine::runtime;
 
@@ -2440,5 +2442,247 @@ TEST_CASE("GPU: Pillar-2 decode regressions (32-tok dsplit FA2 D=128, VTopK T=16
             h_q, fx.h_k_pool, fx.h_v_pool, {}, fx.block_table, {},
             T, nHQ, nHKV, D, nKV, nPrefix, 0u, 0u, 0.0f, true, KvDtype::Q8, KvDtype::Q4, ref).ok());
         CHECK(max_abs_diff_f32(download_vec<float>(d_out, T * nHQ * D), ref) < 3e-3f);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. WP1C.1 — Fused Block-32 Q8 Quant+Push & Symmetric Q8 M-Turn Matrix
+// ---------------------------------------------------------------------------
+TEST_CASE("GPU: WP1C.1 k_q8_quant_and_push_peer & k_m_turn_q8 matrix (bit-identical Rank 0 == Rank 1, tight error bounds)") {
+    const int dev_id = pick_gpu_device();
+    auto stream_res  = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream_res.ok());
+    HipStream& stream = stream_res.value();
+
+    // 1. Invalid argument validation
+    {
+        PushPeerQ8Params bad{};
+        CHECK(launch_push_peer_q8(stream, bad).ok()); // count == 0 -> safe no-op
+        float dummy_f = 0.0f;
+        bad.count = 32u;
+        CHECK_FALSE(launch_push_peer_q8(stream, bad).ok()); // null src_f32
+        bad.src_f32 = &dummy_f;
+        CHECK_FALSE(launch_push_peer_q8(stream, bad).ok()); // neither local nor peer dst
+        bad.local_dst_q = reinterpret_cast<int8_t*>(&dummy_f);
+        CHECK_FALSE(launch_push_peer_q8(stream, bad).ok()); // missing local_dst_scales
+
+        MTurnParams bad_m{};
+        bad_m.residual_f32   = &dummy_f;
+        bad_m.delta_f32      = &dummy_f;
+        bad_m.pre_norm_w_f32 = &dummy_f;
+        bad_m.norm_out_f16   = &dummy_f;
+        bad_m.delta_local_q8 = reinterpret_cast<const int8_t*>(&dummy_f); // incomplete Q8 quadruple
+        bad_m.T              = 4u;
+        bad_m.H              = 256u;
+        CHECK_FALSE(launch_m_turn(stream, bad_m).ok());
+    }
+
+    // 2. Shape matrix: T in {1, 63, 64, 65, 128, 512, 2048} x H in {256, 4096, 6656} + scalar fallback H=257
+    struct ShapeCase {
+        uint32_t T;
+        uint32_t H;
+        uint32_t max_grid_wgs;
+        bool     include_zero_and_outlier;
+    };
+    const std::vector<ShapeCase> cases = {
+        {1u,    256u,  0u,  false},
+        {63u,   256u,  0u,  true},
+        {64u,   256u,  16u, false},
+        {65u,   256u,  0u,  false},
+        {128u,  256u,  0u,  false},
+        {512u,  256u,  0u,  false},
+        {2048u, 256u,  0u,  false},
+        {64u,   4096u, 0u,  false},
+        {64u,   6656u, 0u,  true},
+        {128u,  6656u, 32u, false},
+        {512u,  6656u, 0u,  false},
+        {2048u, 6656u, 0u,  false},
+        {16u,   257u,  0u,  true},  // Scalar fallback k_m_turn_q8 (H % 4 != 0)
+    };
+
+    for (const auto& sc : cases) {
+        CAPTURE(sc.T);
+        CAPTURE(sc.H);
+        const size_t N   = static_cast<size_t>(sc.T) * sc.H;
+        const auto   lay = compute_tp_q8_slab_layout(N);
+
+        uint32_t rng = 0x1C01BEEFu ^ (sc.T * 131u) ^ (sc.H * 17u);
+        std::vector<float> h_res_init(N), h_d0(N), h_d1(N), h_post_w(sc.H), h_pre_w(sc.H);
+        for (size_t i = 0u; i < N; ++i) {
+            h_res_init[i] = rand_f32(rng, 2.0f);
+            h_d0[i]       = rand_f32(rng, 2.5f);
+            h_d1[i]       = rand_f32(rng, 2.5f);
+        }
+        if (sc.include_zero_and_outlier && sc.T >= 4u) {
+            // Row 0: exact all-zero row
+            std::fill(h_d0.begin(), h_d0.begin() + sc.H, 0.0f);
+            std::fill(h_d1.begin(), h_d1.begin() + sc.H, 0.0f);
+            // Row 1: extreme outlier element inside block 0
+            h_d0[sc.H + 3u] = 50000.0f;
+            h_d1[sc.H + 3u] = -49995.0f;
+        }
+        for (uint32_t h = 0u; h < sc.H; ++h) {
+            h_post_w[h] = 0.85f + 0.3f * (static_cast<float>(h % 13u) / 12.0f);
+            h_pre_w[h]  = 0.90f + 0.2f * (static_cast<float>(h % 11u) / 10.0f);
+        }
+
+        auto d_res0   = upload_vec(dev_id, h_res_init);
+        auto d_res1   = upload_vec(dev_id, h_res_init);
+        auto d_res_fp = upload_vec(dev_id, h_res_init);
+        auto d_d0     = upload_vec(dev_id, h_d0);
+        auto d_d1     = upload_vec(dev_id, h_d1);
+        auto d_post_w = upload_vec(dev_id, h_post_w);
+        auto d_pre_w  = upload_vec(dev_id, h_pre_w);
+        auto d_norm0  = HipDeviceBuffer::allocate(N * sizeof(uint16_t), dev_id).value();
+        auto d_norm1  = HipDeviceBuffer::allocate(N * sizeof(uint16_t), dev_id).value();
+        auto d_norm_f = HipDeviceBuffer::allocate(N * sizeof(uint16_t), dev_id).value();
+
+        // Local + Peer Q8 slabs for both ranks
+        auto d_loc0  = HipDeviceBuffer::allocate(lay.total_bytes, dev_id).value();
+        auto d_peer0 = HipDeviceBuffer::allocate(lay.total_bytes, dev_id).value();
+        auto d_loc1  = HipDeviceBuffer::allocate(lay.total_bytes, dev_id).value();
+        auto d_peer1 = HipDeviceBuffer::allocate(lay.total_bytes, dev_id).value();
+
+        auto q_ptr = [](HipDeviceBuffer& b) { return b.as<int8_t>(); };
+        auto s_ptr = [&](HipDeviceBuffer& b) {
+            return reinterpret_cast<uint16_t*>(b.as<uint8_t>() + lay.scales_offset);
+        };
+
+        // Rank 0 pushes to local0 + peer1; Rank 1 pushes to local1 + peer0
+        PushPeerQ8Params pp0{};
+        pp0.src_f32          = d_d0.as<float>();
+        pp0.local_dst_q      = q_ptr(d_loc0);
+        pp0.local_dst_scales = s_ptr(d_loc0);
+        pp0.peer_dst_q       = q_ptr(d_peer1);
+        pp0.peer_dst_scales  = s_ptr(d_peer1);
+        pp0.count            = N;
+        pp0.max_grid_wgs     = sc.max_grid_wgs;
+        REQUIRE(launch_push_peer_q8(stream, pp0).ok());
+
+        PushPeerQ8Params pp1{};
+        pp1.src_f32          = d_d1.as<float>();
+        pp1.local_dst_q      = q_ptr(d_loc1);
+        pp1.local_dst_scales = s_ptr(d_loc1);
+        pp1.peer_dst_q       = q_ptr(d_peer0);
+        pp1.peer_dst_scales  = s_ptr(d_peer0);
+        pp1.count            = N;
+        pp1.max_grid_wgs     = sc.max_grid_wgs;
+        REQUIRE(launch_push_peer_q8(stream, pp1).ok());
+
+        // Verify local_q == peer_q copy AND matches CPU reference on small/medium shapes
+        if (N <= 65536u) {
+            REQUIRE(stream.synchronize().ok());
+            const auto slab0_loc  = download_vec<uint8_t>(d_loc0, lay.total_bytes);
+            const auto slab0_peer = download_vec<uint8_t>(d_peer1, lay.total_bytes);
+            CHECK(std::memcmp(slab0_loc.data(), slab0_peer.data(), N) == 0);
+            CHECK(std::memcmp(slab0_loc.data() + lay.scales_offset,
+                              slab0_peer.data() + lay.scales_offset,
+                              lay.n_blocks * sizeof(uint16_t)) == 0);
+
+            std::vector<int8_t>   cpu_q(N);
+            std::vector<uint16_t> cpu_s(lay.n_blocks);
+            cpu_quantize_q8_slab(h_d0.data(), cpu_q.data(), cpu_s.data(), N);
+            const uint16_t* gpu_s = reinterpret_cast<const uint16_t*>(slab0_loc.data() + lay.scales_offset);
+            const int8_t*   gpu_q = reinterpret_cast<const int8_t*>(slab0_loc.data());
+            for (size_t b = 0u; b < lay.n_blocks; ++b) {
+                CHECK(gpu_s[b] == cpu_s[b]);
+            }
+            for (size_t i = 0u; i < N; ++i) {
+                CHECK(std::abs(static_cast<int>(gpu_q[i]) - static_cast<int>(cpu_q[i])) <= 1);
+            }
+        }
+
+        // Launch symmetric Q8 M-turn on Rank 0 (peer_first=false) and Rank 1 (peer_first=true)
+        MTurnParams m0{};
+        m0.residual_f32          = d_res0.as<float>();
+        m0.delta_f32             = d_d0.as<float>();
+        m0.delta_local_q8        = q_ptr(d_loc0);
+        m0.delta_local_q8_scales = s_ptr(d_loc0);
+        m0.delta_peer_q8         = q_ptr(d_peer0);
+        m0.delta_peer_q8_scales  = s_ptr(d_peer0);
+        m0.post_norm_w_f32       = d_post_w.as<float>();
+        m0.pre_norm_w_f32        = d_pre_w.as<float>();
+        m0.norm_out_f16          = d_norm0.data();
+        m0.T                     = sc.T;
+        m0.H                     = sc.H;
+        m0.rms_eps               = 1e-5f;
+        m0.peer_first_order      = false;
+
+        MTurnParams m1           = m0;
+        m1.residual_f32          = d_res1.as<float>();
+        m1.delta_f32             = d_d1.as<float>();
+        m1.delta_local_q8        = q_ptr(d_loc1);
+        m1.delta_local_q8_scales = s_ptr(d_loc1);
+        m1.delta_peer_q8         = q_ptr(d_peer1);
+        m1.delta_peer_q8_scales  = s_ptr(d_peer1);
+        m1.norm_out_f16          = d_norm1.data();
+        m1.peer_first_order      = true;
+
+        // Exact FP32 baseline M-turn
+        MTurnParams mf{};
+        mf.residual_f32     = d_res_fp.as<float>();
+        mf.delta_f32        = d_d0.as<float>();
+        mf.delta_peer_f32   = d_d1.as<float>();
+        mf.post_norm_w_f32  = d_post_w.as<float>();
+        mf.pre_norm_w_f32   = d_pre_w.as<float>();
+        mf.norm_out_f16     = d_norm_f.data();
+        mf.T                = sc.T;
+        mf.H                = sc.H;
+        mf.rms_eps          = 1e-5f;
+        mf.peer_first_order = false;
+
+        REQUIRE(launch_m_turn(stream, m0).ok());
+        REQUIRE(launch_m_turn(stream, m1).ok());
+        REQUIRE(launch_m_turn(stream, mf).ok());
+        REQUIRE(stream.synchronize().ok());
+
+        const auto out_r0  = download_vec<float>(d_res0, N);
+        const auto out_r1  = download_vec<float>(d_res1, N);
+        const auto out_rfp = download_vec<float>(d_res_fp, N);
+        const auto out_n0  = download_vec<uint16_t>(d_norm0, N);
+        const auto out_n1  = download_vec<uint16_t>(d_norm1, N);
+        const auto out_nfp = download_vec<uint16_t>(d_norm_f, N);
+
+        // STRICT bit-identical symmetry across Rank 0 and Rank 1!
+        REQUIRE(std::memcmp(out_r0.data(), out_r1.data(), N * sizeof(float)) == 0);
+        REQUIRE(std::memcmp(out_n0.data(), out_n1.data(), N * sizeof(uint16_t)) == 0);
+
+        // Numerical accuracy vs exact FP32 baseline (skipping intentional extreme-outlier row 1)
+        double sq_err_res = 0.0, sq_ref_res = 0.0;
+        double sq_err_nrm = 0.0, sq_ref_nrm = 0.0;
+        size_t checked = 0u;
+        for (uint32_t t = 0u; t < sc.T; ++t) {
+            if (sc.include_zero_and_outlier && t == 1u) {
+                for (uint32_t h = 0u; h < sc.H; ++h) {
+                    REQUIRE(std::isfinite(out_r0[static_cast<size_t>(t) * sc.H + h]));
+                }
+                continue;
+            }
+            for (uint32_t h = 0u; h < sc.H; ++h) {
+                const size_t idx = static_cast<size_t>(t) * sc.H + h;
+                REQUIRE(std::isfinite(out_r0[idx]));
+                const double er = static_cast<double>(out_r0[idx]) - static_cast<double>(out_rfp[idx]);
+                const double rr = static_cast<double>(out_rfp[idx]);
+                sq_err_res += er * er;
+                sq_ref_res += rr * rr;
+
+                const double en = static_cast<double>(f16_to_f32(out_n0[idx])) -
+                                  static_cast<double>(f16_to_f32(out_nfp[idx]));
+                const double rn = static_cast<double>(f16_to_f32(out_nfp[idx]));
+                sq_err_nrm += en * en;
+                sq_ref_nrm += rn * rn;
+                ++checked;
+            }
+        }
+        if (checked > 0u) {
+            const double rmse_res = std::sqrt(sq_err_res / static_cast<double>(checked));
+            const double rel_res  = std::sqrt(sq_err_res / std::max(sq_ref_res, 1e-12));
+            const double rel_nrm  = std::sqrt(sq_err_nrm / std::max(sq_ref_nrm, 1e-12));
+            INFO("T=" << sc.T << " H=" << sc.H << " rmse_res=" << rmse_res
+                 << " rel_res=" << rel_res << " rel_nrm=" << rel_nrm);
+            CHECK(rmse_res < 1e-2);
+            CHECK(rel_res < 1.5e-2);
+            CHECK(rel_nrm < 1.5e-2);
+        }
     }
 }

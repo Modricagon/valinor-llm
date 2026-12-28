@@ -113,6 +113,7 @@ struct EngineLoadConfig {
     bool                  ubatch_fit_nkv             = false; // Dynamically fit prefill ubatch to live n_kv bucket
     bool                  spec_skip_prefill_taps     = false; // Skip k_m_turn taps on non-tail prefill chunks
     uint32_t              spec_prefill_evict_tokens  = 0u;    // >0: evict drafter DynamicLease during prefills >= N tokens
+    uint32_t              tp_q8_prefill_threshold    = 64u;   // >=N tokens uses symmetric Q8 prefill AllReduce (0 = disabled)
 };
 
 struct ImageEmbeddingSpan {

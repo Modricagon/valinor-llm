@@ -1859,3 +1859,103 @@ TEST_CASE("WP 1B.2 Autopilot DENSE_HOST_STREAM, dynamic prefill reclamation & CL
     }
 }
 
+TEST_CASE("WP1C.1 CPU: Autopilot tp_q8_prefill_threshold strict precedence (CLI > Env > TunedProfile > Default) & auto-off") {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "valinor_test_autopilot_q8tp";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    RealFileSystem fs;
+    REQUIRE(fs.create_directories(tmp_dir).ok());
+
+    const auto hw    = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256), make_gpu(1, 110000, 20480, 256)});
+    const auto model = make_muse_q4k();
+    const std::string sig = compute_hardware_signature(hw);
+
+    // 1. Default = 64
+    {
+        AutopilotInput in;
+        in.hw    = hw;
+        in.model = model;
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.tp_q8_prefill_threshold == 64);
+        CHECK(p.src_tp_q8_prefill_threshold == SettingSource::Autopilot);
+        const std::string txt = format_autopilot_plan_text(p);
+        CHECK(txt.find("tp_q8_prefill=64 (autopilot)") != std::string::npos);
+        const auto j = nlohmann::json::parse(format_autopilot_plan_json(p));
+        CHECK(j.at("tp_q8_prefill_threshold").get<int32_t>() == 64);
+        CHECK(j.at("tp_q8_prefill_threshold_source").get<std::string>() == "autopilot");
+    }
+
+    // 2. TunedProfile overrides default
+    TunedProfile tp{};
+    tp.hardware_signature      = sig;
+    tp.model_header_hash       = model.header_hash;
+    tp.tp_q8_prefill_threshold = 128;
+    const auto tp_path = tuned_profile_path(tmp_dir, sig, model.header_hash, 0u);
+    REQUIRE(save_tuned_profile(tp_path, tp, &fs).ok());
+    auto loaded = load_tuned_profile(tp_path, &fs);
+    REQUIRE(loaded.ok());
+    CHECK(loaded.value().tp_q8_prefill_threshold.has_value());
+    CHECK(*loaded.value().tp_q8_prefill_threshold == 128);
+
+    {
+        AutopilotInput in;
+        in.hw         = hw;
+        in.model      = model;
+        in.config_dir = tmp_dir;
+        const auto p  = plan_autopilot(in, &fs);
+        REQUIRE(p.supported);
+        CHECK(p.tp_q8_prefill_threshold == 128);
+        CHECK(p.src_tp_q8_prefill_threshold == SettingSource::TunedProfile);
+    }
+
+    // 3. Env overrides TunedProfile
+    MockEnv env;
+    env.vars["VALINOR_TP_Q8_PREFILL_THRESHOLD"] = "256";
+    {
+        AutopilotInput in;
+        in.hw         = hw;
+        in.model      = model;
+        in.config_dir = tmp_dir;
+        in.overrides  = parse_user_overrides({}, env);
+        CHECK(in.overrides.tp_q8_prefill_threshold.value() == 256);
+        CHECK(in.overrides.src_tp_q8_prefill_threshold == SettingSource::Env);
+        const auto p = plan_autopilot(in, &fs);
+        REQUIRE(p.supported);
+        CHECK(p.tp_q8_prefill_threshold == 256);
+        CHECK(p.src_tp_q8_prefill_threshold == SettingSource::Env);
+    }
+
+    // 4. CLI overrides Env and TunedProfile (including 0 = disabled kill switch & = syntax)
+    {
+        AutopilotInput in;
+        in.hw         = hw;
+        in.model      = model;
+        in.config_dir = tmp_dir;
+        in.overrides  = parse_user_overrides({"--tp-q8-prefill-threshold", "0"}, env);
+        CHECK(in.overrides.tp_q8_prefill_threshold.value() == 0);
+        CHECK(in.overrides.src_tp_q8_prefill_threshold == SettingSource::Cli);
+        const auto p = plan_autopilot(in, &fs);
+        REQUIRE(p.supported);
+        CHECK(p.tp_q8_prefill_threshold == 0);
+        CHECK(p.src_tp_q8_prefill_threshold == SettingSource::Cli);
+    }
+
+    // 5. --valinor-auto off still honors explicit --tp-q8-prefill-threshold
+    {
+        MockEnv off_env;
+        off_env.vars["VALINOR_AUTO"] = "0";
+        AutopilotInput in;
+        in.hw        = hw;
+        in.model     = model;
+        in.overrides = parse_user_overrides({"--tp-q8-prefill-threshold=96"}, off_env);
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.autopilot_disabled);
+        CHECK(p.tp_q8_prefill_threshold == 96);
+        CHECK(p.src_tp_q8_prefill_threshold == SettingSource::Cli);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+

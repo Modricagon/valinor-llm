@@ -122,6 +122,8 @@ public:
 
     void set_gemm_split_k_override(uint32_t split_k) noexcept;
     [[nodiscard]] uint32_t gemm_split_k_override() const noexcept { return gemm_split_k_override_; }
+    void set_tp_q8_prefill_threshold(uint32_t threshold) noexcept { tp_q8_prefill_threshold_ = threshold; }
+    [[nodiscard]] uint32_t tp_q8_prefill_threshold() const noexcept { return tp_q8_prefill_threshold_; }
     [[nodiscard]] uint64_t total_active_weight_bytes() const noexcept { return total_active_weight_bytes_; }
     [[nodiscard]] double   peak_gddr_bandwidth_gbps() const noexcept { return roofline_profiler_.peak_gddr_gbps(); }
     [[nodiscard]] const EngineLoadConfig& load_config() const noexcept { return load_cfg_; }
@@ -295,6 +297,7 @@ private:
         void*                                   attn_out_f16    = nullptr; // [max_batch, q_dim_local]
         float*                                  sublayer_f32        = nullptr; // [max_batch, H] (W_o partial, or shared)
         float*                                  sublayer_ffn_f32    = nullptr; // [max_batch, H] (W_down partial for race-free TP=2 P2P)
+        void*                                   local_q8_slab_dev   = nullptr; // [max_batch * H] symmetric Q8 local slab (TP=2 prefill)
         float*                                  peer_inbox_attn_f32 = nullptr; // [max_batch, H] (posted BAR1 write inbox for peer W_o)
         float*                                  peer_inbox_ffn_f32  = nullptr; // [max_batch, H] (posted BAR1 write inbox for peer W_down)
         void*                                   ffn_hidden_f16  = nullptr; // [max_batch, ffn_local]
@@ -507,6 +510,7 @@ private:
     TreeConfig                                  tree_cfg_{};
     bench::RooflineProfiler                     roofline_profiler_{};
     uint32_t                                    gemm_split_k_override_    = 0u;
+    uint32_t                                    tp_q8_prefill_threshold_  = 64u;
     uint64_t                                    total_active_weight_bytes_ = 0u;
     std::vector<uint32_t>                       grammar_mask_scratch_;
     void clear_pending_taps() noexcept {

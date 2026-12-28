@@ -200,6 +200,10 @@ core::Status KvPoolBuffers::upload_batch_tables_async(
     if (!stream.valid() || !batch_staging_pinned_.valid()) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "upload_batch_tables_async: invalid stream or staging buffer");
     }
+    // Defense-in-depth (LOW-R2-2): unconditionally invalidate single-slot dirty-tracking shadow cache
+    // (when max_parallel_slots_ == 1, batch_full_bt_dev_ / batch_swa_bt_dev_ alias full_bt_dev_ / swa_bt_dev_).
+    cached_full_bt_len_ = 0u;
+    cached_swa_bt_len_  = 0u;
     auto guard = runtime::HipDeviceGuard::make(stream.device_id());
     if (!guard.ok()) {
         return guard.status();

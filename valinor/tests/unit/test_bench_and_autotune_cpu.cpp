@@ -987,3 +987,76 @@ TEST_CASE("WP1.9 CPU: Edge Cases for Roofline, BenchRunner, AutoTuner & Autopilo
     CHECK_FALSE(load_tuned_profile("/bad_arr.json", &bad_fs).ok());
     CHECK_FALSE(load_tuned_profile("/bad_obj.json", &bad_fs).ok());
 }
+
+TEST_CASE("WP1C.1 CPU: AutoTuner tp_q8_prefill_threshold sweep ({0,64,128,256}), TTFT tie-break & TunedProfile round-trip") {
+    InMemoryFs fs;
+
+    // 1. Full mode default sweep {0, 64, 128, 256}: decode_tok_s & p50_ms identical,
+    //    TTFT lowest at tp_q8_prefill_threshold == 128 -> tie-breaker selects 128!
+    AutoTuneConfig cfg{};
+    cfg.hardware_signature = "2x-rx7900xt";
+    cfg.model_header_hash  = 0x7900CAFEULL;
+    cfg.world_size         = 2u;
+    cfg.quick_mode         = false;
+    cfg.config_dir         = "/q8_tune";
+    cfg.baseline.shard_weights           = {0.5, 0.5};
+    cfg.baseline.tp_q8_prefill_threshold = 64;
+
+    std::vector<int32_t> seen_thresholds;
+    AutoTuneEvalFn eval = [&](const AutoTuneCandidate& c) -> AutoTuneProbeMetrics {
+        seen_thresholds.push_back(c.tp_q8_prefill_threshold);
+        AutoTuneProbeMetrics m{};
+        m.greedy_tokens  = {7, 8, 9};
+        m.decode_tok_s   = 285.0;
+        m.p50_ms         = 19.5;
+        m.p99_ms         = 21.0;
+        m.tok_per_update = 5.5;
+        // Simulate lower prefill TTFT when Q8 threshold == 128
+        if (c.tp_q8_prefill_threshold == 0)        m.ttft_ms = 1120.0;
+        else if (c.tp_q8_prefill_threshold == 64)  m.ttft_ms = 860.0;
+        else if (c.tp_q8_prefill_threshold == 128) m.ttft_ms = 810.0;
+        else                                       m.ttft_ms = 890.0;
+        return m;
+    };
+
+    auto res = run_auto_tune(cfg, eval, &fs);
+    REQUIRE_MESSAGE(res.ok(), res.status().to_string());
+    const auto& rep = res.value();
+
+    // Verify full default grid {0, 64, 128, 256} was swept
+    for (int32_t expected_t : {0, 64, 128, 256}) {
+        CHECK(std::find(seen_thresholds.begin(), seen_thresholds.end(), expected_t) != seen_thresholds.end());
+    }
+    CHECK(rep.winner.candidate.tp_q8_prefill_threshold == 128);
+    CHECK(rep.winner.metrics.ttft_ms == doctest::Approx(810.0));
+    CHECK(rep.winner.candidate.compact_label().find("q8tp=128") != std::string::npos);
+    REQUIRE(rep.profile.tp_q8_prefill_threshold.has_value());
+    CHECK(*rep.profile.tp_q8_prefill_threshold == 128);
+
+    // JSON report includes tp_q8_prefill_threshold
+    const auto j = nlohmann::json::parse(auto_tune_report_to_json(rep));
+    CHECK(j.at("winner").at("candidate").at("tp_q8_prefill_threshold").get<int32_t>() == 128);
+
+    // Persisted TunedProfile loads back with tp_q8_prefill_threshold == 128
+    auto loaded = load_tuned_profile(rep.saved_profile_path, &fs);
+    REQUIRE(loaded.ok());
+    REQUIRE(loaded.value().tp_q8_prefill_threshold.has_value());
+    CHECK(*loaded.value().tp_q8_prefill_threshold == 128);
+
+    // 2. Custom grid override + quick mode
+    AutoTuneConfig custom_cfg = cfg;
+    custom_cfg.quick_mode                   = true;
+    custom_cfg.config_dir.clear();
+    custom_cfg.grid_tp_q8_prefill_threshold = {0, 32, 96};
+    auto res2 = run_auto_tune(custom_cfg, [](const AutoTuneCandidate& c) {
+        AutoTuneProbeMetrics m{};
+        m.greedy_tokens = {1, 2};
+        m.decode_tok_s  = 200.0;
+        m.p50_ms        = 20.0;
+        m.p99_ms        = 22.0;
+        m.ttft_ms       = (c.tp_q8_prefill_threshold == 96) ? 750.0 : 900.0;
+        return m;
+    });
+    REQUIRE(res2.ok());
+    CHECK(res2.value().winner.candidate.tp_q8_prefill_threshold == 96);
+}

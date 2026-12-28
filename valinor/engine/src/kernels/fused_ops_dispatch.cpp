@@ -16,6 +16,14 @@ core::Status launch_m_turn(
     if (params.residual_f32 == nullptr) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_m_turn: residual_f32 is null");
     }
+    const bool any_q8 = (params.delta_local_q8 != nullptr || params.delta_local_q8_scales != nullptr ||
+                         params.delta_peer_q8 != nullptr || params.delta_peer_q8_scales != nullptr);
+    if (any_q8 && (params.delta_local_q8 == nullptr || params.delta_local_q8_scales == nullptr ||
+                   params.delta_peer_q8 == nullptr || params.delta_peer_q8_scales == nullptr)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "launch_m_turn: Q8 peer AllReduce requires all 4 delta_{local,peer}_q8{_scales} pointers");
+    }
     return detail::hip_launch_m_turn(stream, params);
 #else
     (void)stream;
@@ -68,6 +76,40 @@ core::Status launch_push_peer_f32(
     return core::Status::Error(
         core::ErrorCode::UnsupportedHardware,
         "launch_push_peer_f32 requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status launch_push_peer_q8(
+    const runtime::HipStream& stream,
+    const PushPeerQ8Params& params) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_q8: invalid HipStream");
+    }
+    if (params.count == 0u) {
+        return core::Status::Ok();
+    }
+    if (params.src_f32 == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_q8: null src_f32");
+    }
+    const bool has_local = (params.local_dst_q != nullptr || params.local_dst_scales != nullptr);
+    const bool has_peer  = (params.peer_dst_q != nullptr || params.peer_dst_scales != nullptr);
+    if (!has_local && !has_peer) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_q8: no destination buffer");
+    }
+    if (has_local && (params.local_dst_q == nullptr || params.local_dst_scales == nullptr)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_q8: incomplete local_dst pair");
+    }
+    if (has_peer && (params.peer_dst_q == nullptr || params.peer_dst_scales == nullptr)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_q8: incomplete peer_dst pair");
+    }
+    return detail::hip_launch_push_peer_q8(stream, params);
+#else
+    (void)stream;
+    (void)params;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_push_peer_q8 requires VALINOR_ENABLE_HIP=ON");
 #endif
 }
 

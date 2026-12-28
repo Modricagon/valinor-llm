@@ -46,7 +46,11 @@ public:
         bool peer_first_order = false,
         const uint64_t* wait_signal_dev = nullptr,
         uint32_t wait_phase_id = 0u,
-        const void* delta_peer_f16 = nullptr) const;
+        const void* delta_peer_f16 = nullptr,
+        const int8_t* delta_local_q8 = nullptr,
+        const uint16_t* delta_local_q8_scales = nullptr,
+        const int8_t* delta_peer_q8 = nullptr,
+        const uint16_t* delta_peer_q8_scales = nullptr) const;
 
     // Standalone FP32 -> FP16 RMSNorm using pre_norm_w_f32.
     [[nodiscard]] core::Status forward_rmsnorm_to_f16(

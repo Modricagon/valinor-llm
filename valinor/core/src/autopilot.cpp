@@ -414,6 +414,7 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
     env_f64("VALINOR_TREE_MIN_P", ov.tree_min_p, ov.src_tree_min_p);
     env_i32("VALINOR_SUFFIX_DEPTH", ov.suffix_lookup_depth, &ov.src_suffix_depth);
     env_i32("VALINOR_GEMM_SPLIT_K", ov.gemm_split_k, &ov.src_gemm_split_k);
+    env_i32("VALINOR_TP_Q8_PREFILL_THRESHOLD", ov.tp_q8_prefill_threshold, &ov.src_tp_q8_prefill_threshold);
     env_i32("VALINOR_MOE_TAIL_SKIP", ov.moe_tail_skip, &ov.src_tail_skip);
     env_i32("VALINOR_LOOP_COUNT", ov.loop_count);
 
@@ -577,6 +578,8 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
             ov.src_suffix_depth    = SettingSource::Cli;
         } else if (key == "--gemm-split-k") {
             cli_i32(0, ov.gemm_split_k, &ov.src_gemm_split_k);
+        } else if (key == "--tp-q8-prefill-threshold") {
+            cli_i32(0, ov.tp_q8_prefill_threshold, &ov.src_tp_q8_prefill_threshold);
         } else if (key == "--moe-tail-skip") {
             cli_i32(0, ov.moe_tail_skip, &ov.src_tail_skip);
         } else if (key == "--loop-count") {
@@ -691,6 +694,7 @@ Result<TunedProfile> load_tuned_profile(
     read_opt_f64("tree_min_p", tp.tree_min_p);
     read_opt_i32("suffix_lookup_depth", tp.suffix_lookup_depth);
     read_opt_i32("gemm_split_k", tp.gemm_split_k);
+    read_opt_i32("tp_q8_prefill_threshold", tp.tp_q8_prefill_threshold);
     read_opt_i32("moe_tail_skip", tp.moe_tail_skip);
     read_vec_f64("shard_weights", tp.shard_weights);
     read_vec_f64("expert_pcts", tp.expert_pcts);
@@ -723,6 +727,7 @@ Status save_tuned_profile(
     if (profile.tree_min_p.has_value())          j["tree_min_p"]          = *profile.tree_min_p;
     if (profile.suffix_lookup_depth.has_value()) j["suffix_lookup_depth"] = *profile.suffix_lookup_depth;
     if (profile.gemm_split_k.has_value())        j["gemm_split_k"]        = *profile.gemm_split_k;
+    if (profile.tp_q8_prefill_threshold.has_value()) j["tp_q8_prefill_threshold"] = *profile.tp_q8_prefill_threshold;
     if (profile.moe_tail_skip.has_value())       j["moe_tail_skip"]       = *profile.moe_tail_skip;
     if (!profile.shard_weights.empty())          j["shard_weights"]       = profile.shard_weights;
     if (!profile.expert_pcts.empty())            j["expert_pcts"]         = profile.expert_pcts;
@@ -885,6 +890,10 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         plan.src_suffix_depth      = ov.suffix_lookup_depth.has_value() ? ov.src_suffix_depth : SettingSource::Default;
         plan.gemm_split_k          = ov.gemm_split_k.value_or(0);
         plan.src_gemm_split_k      = ov.gemm_split_k.has_value() ? ov.src_gemm_split_k : SettingSource::Default;
+        plan.tp_q8_prefill_threshold     = ov.tp_q8_prefill_threshold.value_or(64);
+        plan.src_tp_q8_prefill_threshold = ov.tp_q8_prefill_threshold.has_value()
+                                               ? ov.src_tp_q8_prefill_threshold
+                                               : SettingSource::Default;
         plan.moe_tail_skip         = ov.moe_tail_skip.value_or(0);
         plan.src_tail_skip         = ov.moe_tail_skip.has_value() ? ov.src_tail_skip : SettingSource::Default;
         plan.host_embed            = ov.host_embed.value_or(false);
@@ -1786,12 +1795,15 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     const std::optional<double>  tuned_min_p  = active_tuned ? active_tuned->tree_min_p : std::nullopt;
     const std::optional<int32_t> tuned_suffix = active_tuned ? active_tuned->suffix_lookup_depth : std::nullopt;
     const std::optional<int32_t> tuned_splitk = active_tuned ? active_tuned->gemm_split_k : std::nullopt;
+    const std::optional<int32_t> tuned_tp_q8  = active_tuned ? active_tuned->tp_q8_prefill_threshold : std::nullopt;
 
     resolve_i32(ov.draft_n_max, ov.src_draft_n_max, tuned_draft, auto_draft_n, plan.draft_n_max, plan.src_draft_n_max);
     resolve_f64(ov.tree_alpha, ov.src_tree_alpha, tuned_alpha, 0.7, plan.tree_alpha, plan.src_tree_alpha);
     resolve_f64(ov.tree_min_p, ov.src_tree_min_p, tuned_min_p, 0.02, plan.tree_min_p, plan.src_tree_min_p);
     resolve_i32(ov.suffix_lookup_depth, ov.src_suffix_depth, tuned_suffix, 8, plan.suffix_lookup_depth, plan.src_suffix_depth);
     resolve_i32(ov.gemm_split_k, ov.src_gemm_split_k, tuned_splitk, 0, plan.gemm_split_k, plan.src_gemm_split_k);
+    resolve_i32(ov.tp_q8_prefill_threshold, ov.src_tp_q8_prefill_threshold, tuned_tp_q8, 64,
+                plan.tp_q8_prefill_threshold, plan.src_tp_q8_prefill_threshold);
 
     // MoE tail skip
     int32_t auto_tail_skip = 0;
@@ -1865,6 +1877,8 @@ std::string format_autopilot_plan_text(const AutopilotPlan& plan) {
         << " (" << setting_source_name(plan.src_suffix_depth) << ")\n";
     oss << "Kernel:       gemm_split_k=" << plan.gemm_split_k
         << " (" << setting_source_name(plan.src_gemm_split_k) << ")"
+        << " tp_q8_prefill=" << plan.tp_q8_prefill_threshold
+        << " (" << setting_source_name(plan.src_tp_q8_prefill_threshold) << ")"
         << " tuned_profile=" << (plan.tuned_profile_applied ? plan.tuned_profile_key : "none") << "\n";
     for (const auto& n : plan.notes) {
         oss << "Note:         " << n << "\n";
@@ -1920,6 +1934,8 @@ std::string format_autopilot_plan_json(const AutopilotPlan& plan) {
     j["suffix_depth_source"] = std::string(setting_source_name(plan.src_suffix_depth));
     j["gemm_split_k"]        = plan.gemm_split_k;
     j["gemm_split_k_source"] = std::string(setting_source_name(plan.src_gemm_split_k));
+    j["tp_q8_prefill_threshold"]        = plan.tp_q8_prefill_threshold;
+    j["tp_q8_prefill_threshold_source"] = std::string(setting_source_name(plan.src_tp_q8_prefill_threshold));
     j["tuned_profile_applied"] = plan.tuned_profile_applied;
     j["tuned_profile_key"]     = plan.tuned_profile_key;
     j["moe_tail_skip"]       = plan.moe_tail_skip;

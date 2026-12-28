@@ -5249,10 +5249,29 @@ TEST_CASE("Server CPU: Pre-TTFT hidden-header probing, DFS trie, and zero-drafte
         CHECK(tree.pad_to == engine::DraftTree::kMaxNodes);
         CHECK(tree.tokens[0] == sp_anchor);
         CHECK(tree.parents[0] == -1);
+        CHECK(tree.draft_probs[0] == doctest::Approx(1.0f));
+        std::array<uint32_t, engine::DraftTree::kMaxNodes> child_counts{};
         for (uint32_t i = 1u; i < tree.n_nodes; ++i) {
             CHECK(tree.parents[i] >= 0);
             CHECK(static_cast<uint32_t>(tree.parents[i]) < i);
-            CHECK(tree.draft_probs[i] == doctest::Approx(1.0f));
+            child_counts[static_cast<size_t>(tree.parents[i])] += 1u;
+        }
+        std::array<float, engine::DraftTree::kMaxNodes> child_prob_sums{};
+        bool saw_multi_sibling = false;
+        for (uint32_t i = 1u; i < tree.n_nodes; ++i) {
+            const uint32_t p = static_cast<uint32_t>(tree.parents[i]);
+            const uint32_t n_sib = child_counts[p];
+            if (n_sib > 1u) {
+                saw_multi_sibling = true;
+            }
+            CHECK(tree.draft_probs[i] == doctest::Approx(1.0f / static_cast<float>(n_sib)));
+            child_prob_sums[p] += tree.draft_probs[i];
+        }
+        CHECK(saw_multi_sibling);
+        for (uint32_t p = 0u; p < tree.n_nodes; ++p) {
+            if (child_counts[p] > 0u) {
+                CHECK(child_prob_sums[p] == doctest::Approx(1.0f));
+            }
         }
 
         // Non-matching anchor returns a single-root tree (n_nodes == 1 -> skipped by scheduler)

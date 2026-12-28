@@ -142,10 +142,45 @@ enum class AllReduceStrategy : uint8_t {
     bool allow_cross_gen_p2p = false) noexcept;
 
 // ---------------------------------------------------------------------------
-// Deterministic IEEE-754 FP16/FP32 Reference Reduction Helpers (Zone 1)
+// Deterministic IEEE-754 FP16/FP32 & Symmetric Q8 Slab Reduction Helpers (Zone 1)
 // ---------------------------------------------------------------------------
+inline constexpr uint32_t kTpQ8BlockSize = 32u;
+
+struct TpQ8SlabLayout {
+    uint64_t count         = 0;
+    uint64_t n_blocks      = 0;
+    uint64_t quants_offset = 0;
+    uint64_t scales_offset = 0;
+    uint64_t total_bytes   = 0;
+};
+
+[[nodiscard]] TpQ8SlabLayout compute_tp_q8_slab_layout(uint64_t count) noexcept;
+
+[[nodiscard]] bool should_use_tp_q8_allreduce(
+    uint32_t world_size,
+    uint32_t n_tokens,
+    uint32_t threshold) noexcept;
+
 [[nodiscard]] float    fp16_bits_to_fp32(uint16_t h) noexcept;
 [[nodiscard]] uint16_t fp32_to_fp16_bits(float f) noexcept;
+
+void cpu_quantize_q8_slab(
+    const float* src,
+    int8_t* dst_q,
+    uint16_t* dst_scales,
+    size_t count) noexcept;
+
+void cpu_dequantize_q8_slab(
+    const int8_t* src_q,
+    const uint16_t* src_scales,
+    float* dst,
+    size_t count) noexcept;
+
+void cpu_allreduce_sum_q8_slabs(
+    std::span<const int8_t* const> q_inputs,
+    std::span<const uint16_t* const> scale_inputs,
+    float* out,
+    size_t count) noexcept;
 
 void cpu_allreduce_sum_fp32(
     std::span<const float* const> inputs,
@@ -221,6 +256,7 @@ struct TpAllReduceStats {
     uint64_t calls_total         = 0;
     uint64_t calls_p2p           = 0;
     uint64_t calls_coherent_host = 0;
+    uint64_t calls_q8            = 0;
     uint64_t total_elements      = 0;
 };
 
@@ -250,6 +286,11 @@ public:
         size_t count,
         uint32_t n_tokens = 1);
 
+    [[nodiscard]] core::Status allreduce_sum_q8(
+        std::span<float* const> rank_dev_ptrs,
+        size_t count,
+        uint32_t n_tokens = 1);
+
     [[nodiscard]] core::Status synchronize_all();
 
     [[nodiscard]] const WorldConfig&      config() const noexcept { return config_; }
@@ -260,9 +301,15 @@ public:
     [[nodiscard]] const HipStream&        stream(uint32_t rank) const;
     [[nodiscard]] AllReduceStrategy       select_strategy(uint32_t n_tokens) const noexcept;
     [[nodiscard]] TpAllReduceStats        allreduce_stats() const noexcept { return stats_; }
-    void                                  record_fused_p2p_allreduce(uint64_t calls, uint64_t elems) noexcept {
+    void                                  record_fused_p2p_allreduce(
+        uint64_t calls,
+        uint64_t elems,
+        bool is_q8 = false) noexcept {
         stats_.calls_total    += calls;
         stats_.calls_p2p      += calls;
+        if (is_q8) {
+            stats_.calls_q8   += calls;
+        }
         stats_.total_elements += elems;
     }
     [[nodiscard]] size_t                  staging_slot_bytes() const noexcept { return staging_slot_bytes_; }
@@ -297,6 +344,21 @@ namespace detail {
     const uint16_t* const* peer_ptrs_dev,
     uint32_t world_size,
     uint16_t* out_dev,
+    uint32_t count,
+    const HipStream& stream);
+
+[[nodiscard]] core::Status launch_tp_q8_quantize(
+    const float* src_f32_dev,
+    int8_t* dst_q_dev,
+    uint16_t* dst_scales_dev,
+    uint32_t count,
+    const HipStream& stream);
+
+[[nodiscard]] core::Status launch_tp_allreduce_sum_q8_to_f32(
+    const int8_t* const* peer_q_ptrs_dev,
+    const uint16_t* const* peer_scale_ptrs_dev,
+    uint32_t world_size,
+    float* out_f32_dev,
     uint32_t count,
     const HipStream& stream);
 

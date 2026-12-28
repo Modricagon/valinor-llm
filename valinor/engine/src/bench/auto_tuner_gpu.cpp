@@ -24,6 +24,7 @@ void apply_candidate_live(
     runner.set_tree_config(tcfg);
 
     runner.set_gemm_split_k_override(static_cast<uint32_t>(std::max<int32_t>(0, cand.gemm_split_k)));
+    runner.set_tp_q8_prefill_threshold(static_cast<uint32_t>(std::max<int32_t>(0, cand.tp_q8_prefill_threshold)));
 
     if (suffix_drafter != nullptr) {
         const uint32_t depth = static_cast<uint32_t>(std::max<int32_t>(0, cand.suffix_lookup_depth));

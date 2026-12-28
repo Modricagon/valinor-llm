@@ -711,3 +711,133 @@ TEST_CASE("GPU: --tp-same-gpu N={2,3,4} symmetric & asymmetric shards, P2P vs Co
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 7. WP1C.1 — TpWorld::allreduce_sum_q8 across N={2,3,4}, P2P vs CoherentHost,
+//    Multi-Chunk Staging, Zero-Row/Outlier Safety & HotLoopGuard == 0
+// ---------------------------------------------------------------------------
+TEST_CASE("GPU: WP1C.1 TpWorld::allreduce_sum_q8 N={2,3,4} P2P vs CoherentHost bit-identical & tight RMSE") {
+    FaultInjector::instance().clear_all();
+    HotLoopGuard::reset_violation_count();
+    const int dev_id = pick_gpu_device();
+
+    struct Q8Scenario {
+        uint32_t world_size;
+        uint32_t n_tokens;
+        uint32_t hidden;
+        uint64_t max_ar_bytes;
+    };
+    const std::vector<Q8Scenario> scenarios = {
+        {2u, 64u,  256u,  1ULL << 20},
+        {2u, 128u, 6656u, 2ULL << 20},
+        {3u, 64u,  256u,  1ULL << 20},
+        {4u, 64u,  256u,  4096u}, // Multi-chunk Q8 staging stress on N=4!
+    };
+
+    for (const auto& sc : scenarios) {
+        CAPTURE(sc.world_size);
+        CAPTURE(sc.n_tokens);
+        CAPTURE(sc.hidden);
+        const size_t count = static_cast<size_t>(sc.n_tokens) * sc.hidden;
+
+        // Deterministic per-rank FP32 partials + exact FP32 reference
+        std::vector<std::vector<float>> h_partials(sc.world_size, std::vector<float>(count, 0.0f));
+        std::vector<float> ref_f32(count, 0.0f);
+        for (uint32_t r = 0u; r < sc.world_size; ++r) {
+            for (size_t i = 0u; i < count; ++i) {
+                const float v = std::sin(static_cast<float>(i * 7u + r * 31u) * 0.013f) * 1.5f +
+                                std::cos(static_cast<float>(i * 3u + r * 17u) * 0.029f) * 1.0f;
+                h_partials[r][i] = (i < sc.hidden) ? 0.0f : v; // Row 0 exact zeros!
+                ref_f32[i] += h_partials[r][i];
+            }
+        }
+
+        std::vector<float> p2p_baseline;
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool force_no_p2p = (mode == 1);
+            std::unique_ptr<ScopedFault> p2p_fault;
+            if (force_no_p2p) {
+                p2p_fault = std::make_unique<ScopedFault>(
+                    kFaultP2pUnavailable,
+                    Status::Error(ErrorCode::UnsupportedHardware, "sim p2p unavailable"),
+                    true);
+            }
+
+            WorldConfig wcfg = WorldConfig::same_gpu_virtual_world(dev_id, sc.world_size, GpuArch::Unknown);
+            TpWorldOptions opts{};
+            opts.max_allreduce_bytes = sc.max_ar_bytes;
+            opts.enable_p2p          = true;
+
+            auto world_res = TpWorld::create(wcfg, opts);
+            REQUIRE_MESSAGE(world_res.ok(), world_res.status().to_string());
+            TpWorld world = std::move(world_res.value());
+
+            std::vector<HipDeviceBuffer> dev_bufs;
+            std::vector<float*>          dev_ptrs(sc.world_size, nullptr);
+            dev_bufs.reserve(sc.world_size);
+            for (uint32_t r = 0u; r < sc.world_size; ++r) {
+                auto b = HipDeviceBuffer::allocate(count * sizeof(float), dev_id);
+                REQUIRE(b.ok());
+                dev_ptrs[r] = b.value().as<float>();
+                dev_bufs.push_back(std::move(b.value()));
+            }
+
+            // Validation error checks before hot loop
+            CHECK_FALSE(world.allreduce_sum_q8({}, count, sc.n_tokens).ok());
+            CHECK(world.allreduce_sum_q8(dev_ptrs, 0u, sc.n_tokens).ok());
+
+            std::vector<float> first_run;
+            constexpr int kRepeats = 3;
+            {
+                HotLoopGuard hot;
+                for (int rep = 0; rep < kRepeats; ++rep) {
+                    for (uint32_t r = 0u; r < sc.world_size; ++r) {
+                        REQUIRE(dev_bufs[r].copy_from_host_async(
+                            h_partials[r].data(), count * sizeof(float), world.stream(r)).ok());
+                    }
+                    REQUIRE(world.allreduce_sum_q8(dev_ptrs, count, sc.n_tokens).ok());
+                    REQUIRE(world.synchronize_all().ok());
+
+                    std::vector<float> got(count);
+                    for (uint32_t r = 0u; r < sc.world_size; ++r) {
+                        auto dg = HipDeviceGuard::make(dev_id);
+                        REQUIRE(dg.ok());
+                        REQUIRE(hipMemcpy(got.data(), dev_ptrs[r], count * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+                        if (rep == 0 && r == 0u) {
+                            first_run = got;
+                            double sq_err = 0.0, sq_ref = 0.0;
+                            for (size_t i = 0u; i < count; ++i) {
+                                REQUIRE(std::isfinite(got[i]));
+                                if (i < sc.hidden) {
+                                    CHECK(got[i] == 0.0f);
+                                }
+                                const double d = static_cast<double>(got[i]) - static_cast<double>(ref_f32[i]);
+                                sq_err += d * d;
+                                sq_ref += static_cast<double>(ref_f32[i]) * ref_f32[i];
+                            }
+                            const double rmse = std::sqrt(sq_err / static_cast<double>(count));
+                            const double rel  = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
+                            INFO("N=" << sc.world_size << " mode=" << mode << " rmse=" << rmse << " rel=" << rel);
+                            CHECK(rmse < 1.5e-2);
+                            CHECK(rel < 1.5e-2);
+                        } else {
+                            // Strictly bit-identical across ALL ranks and ALL repeats!
+                            REQUIRE(std::memcmp(got.data(), first_run.data(), count * sizeof(float)) == 0);
+                        }
+                    }
+                }
+                CHECK(HotLoopGuard::violation_count() == 0);
+            }
+
+            const auto st = world.allreduce_stats();
+            CHECK(st.calls_q8 == static_cast<uint64_t>(kRepeats));
+            if (force_no_p2p) {
+                CHECK(st.calls_coherent_host == static_cast<uint64_t>(kRepeats));
+                REQUIRE(std::memcmp(first_run.data(), p2p_baseline.data(), count * sizeof(float)) == 0);
+            } else {
+                CHECK(st.calls_p2p == static_cast<uint64_t>(kRepeats));
+                p2p_baseline = first_run;
+            }
+        }
+    }
+}

@@ -91,6 +91,7 @@ struct TunedProfile {
     std::optional<double>        tree_min_p;
     std::optional<int32_t>       suffix_lookup_depth; // 0 = off, >0 = suffix max draft len
     std::optional<int32_t>       gemm_split_k;        // 0 = auto, >0 = explicit split-K override
+    std::optional<int32_t>       tp_q8_prefill_threshold; // 0 = off, >0 = Q8 prefill AllReduce threshold T
     std::optional<int32_t>       moe_tail_skip;
     std::vector<double>          shard_weights;
     std::vector<double>          expert_pcts;
@@ -149,6 +150,7 @@ struct UserOverrides {
     std::optional<double>        tree_min_p;
     std::optional<int32_t>       suffix_lookup_depth;
     std::optional<int32_t>       gemm_split_k;
+    std::optional<int32_t>       tp_q8_prefill_threshold;
     std::optional<int32_t>       moe_tail_skip;
     std::optional<int32_t>       loop_count;
 
@@ -173,6 +175,7 @@ struct UserOverrides {
     SettingSource src_tree_min_p  = SettingSource::Default;
     SettingSource src_suffix_depth = SettingSource::Default;
     SettingSource src_gemm_split_k = SettingSource::Default;
+    SettingSource src_tp_q8_prefill_threshold = SettingSource::Default;
     SettingSource src_tail_skip   = SettingSource::Default;
     SettingSource src_parallel    = SettingSource::Default;
     SettingSource src_dense_host_stream = SettingSource::Default;
@@ -246,6 +249,7 @@ struct AutopilotPlan {
     double                           tree_min_p           = 0.02;
     int32_t                          suffix_lookup_depth  = 0;
     int32_t                          gemm_split_k         = 0;
+    int32_t                          tp_q8_prefill_threshold = 64;
     int32_t                          moe_tail_skip        = 0;
     int32_t                          loop_count           = 1;
     bool                             tuned_profile_applied = false;
@@ -272,6 +276,7 @@ struct AutopilotPlan {
     SettingSource                    src_tree_min_p       = SettingSource::Default;
     SettingSource                    src_suffix_depth     = SettingSource::Default;
     SettingSource                    src_gemm_split_k     = SettingSource::Default;
+    SettingSource                    src_tp_q8_prefill_threshold = SettingSource::Default;
     SettingSource                    src_tail_skip        = SettingSource::Default;
     SettingSource                    src_parallel         = SettingSource::Default;
     SettingSource                    src_dense_host_stream = SettingSource::Default;

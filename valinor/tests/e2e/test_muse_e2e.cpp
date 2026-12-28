@@ -6,6 +6,7 @@
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
 #include "valinor/engine/kv/kv_snapshot.hpp"
+#include "valinor/engine/kv/paged_kv_manager.hpp"
 #include "valinor/engine/loop_adapter.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/models/muse_glimmer.hpp"
@@ -1632,4 +1633,166 @@ TEST_CASE("WP1B.6 GPU E2E: MuseVisionEncoder Lazy GPU DynamicPool Lease, TTL 0-M
         diff_1x_tp2 = std::max(diff_1x_tp2, std::fabs(mm_logits.value()[i] - tp2_logits.value()[i]));
     }
     CHECK(diff_1x_tp2 < 0.05f);
+}
+
+TEST_CASE("WP1C.1 GPU E2E: Toy Muse --tp-same-gpu N={2,3} Q8 Prefill AllReduce Parity, HotLoopGuard==0, LOW-R2-1 & LOW-R2-2") {
+    HotLoopGuard::reset_violation_count();
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = e2e_temp_dir();
+
+    ToyMuseConfig mcfg{};
+    mcfg.n_layers    = 4u;
+    mcfg.hidden_size = 256u;
+    mcfg.ffn_size    = 512u;
+    mcfg.n_head_q    = 4u;
+    mcfg.n_head_kv   = 2u;
+    mcfg.head_dim    = 64u;
+    mcfg.vocab_size  = 512u;
+    const auto model_gguf = dir / "toy_muse_wp1c1_q8.gguf";
+    REQUIRE(write_toy_muse_gguf(model_gguf, mcfg).ok());
+
+    // 72-token prompt (> default Q8 threshold 64) so Q8 prefill AllReduce engages cleanly!
+    std::vector<int32_t> long_prompt(72u);
+    for (size_t i = 0u; i < long_prompt.size(); ++i) {
+        long_prompt[i] = static_cast<int32_t>((i * 7u + 3u) % mcfg.vocab_size);
+    }
+
+    // 1. --tp-same-gpu N=2 & N=3: Q8 ON (threshold=64) vs Q8 OFF (threshold=0) greedy parity + HotLoopGuard==0
+    for (const uint32_t world_size : {2u, 3u}) {
+        CAPTURE(world_size);
+        auto runner_ptr = make_muse_glimmer_runner();
+        auto* muse      = dynamic_cast<models::MuseGlimmerRunner*>(runner_ptr.get());
+        REQUIRE(muse != nullptr);
+
+        EngineLoadConfig lcfg{};
+        lcfg.model_path              = model_gguf;
+        lcfg.world                   = WorldConfig::same_gpu_virtual_world(dev, world_size, arch);
+        lcfg.max_ctx                 = 256u;
+        lcfg.enable_graphs           = true;
+        lcfg.capture_full_logits     = true;
+        lcfg.tp_q8_prefill_threshold = 0u; // Start with Q8 OFF
+        REQUIRE_MESSAGE(muse->load(lcfg).ok(), "load toy muse for WP1C.1 Q8 test");
+        CHECK(muse->tp_q8_prefill_threshold() == 0u);
+
+        const auto run_off = run_greedy_on_runner(*muse, 1u, long_prompt, 8u, false);
+        CHECK(run_off.telemetry.tp_allreduce.calls_q8 == 0u);
+
+        // Live toggle Q8 prefill threshold to 64 (0 disk reload!) + HotLoopGuard == 0!
+        muse->clear_kv();
+        muse->set_tp_q8_prefill_threshold(64u);
+        CHECK(muse->tp_q8_prefill_threshold() == 64u);
+
+        GreedyRunResult run_on{};
+        {
+            HotLoopGuard hot;
+            run_on = run_greedy_on_runner(*muse, 2u, long_prompt, 8u, false);
+            CHECK(HotLoopGuard::violation_count() == 0u);
+        }
+
+        CHECK(run_on.telemetry.tp_allreduce.calls_q8 > 0u);
+        CHECK(run_on.tokens == run_off.tokens);
+
+        REQUIRE(run_on.first_step_logits.size() == run_off.first_step_logits.size());
+        double sq_err = 0.0, sq_ref = 0.0;
+        for (size_t i = 0u; i < run_off.first_step_logits.size(); ++i) {
+            REQUIRE(std::isfinite(run_on.first_step_logits[i]));
+            const double d = static_cast<double>(run_on.first_step_logits[i]) -
+                             static_cast<double>(run_off.first_step_logits[i]);
+            sq_err += d * d;
+            sq_ref += static_cast<double>(run_off.first_step_logits[i]) * run_off.first_step_logits[i];
+        }
+        const double rel_l2 = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
+        INFO("world_size=" << world_size << " Q8 vs exact first-step logit rel_l2=" << rel_l2);
+        CHECK(rel_l2 < 5e-2);
+
+        // 2. [LOW-R2-1] speculative_header_step with multi-sibling tree & temperature > 0
+        if (world_size == 2u) {
+            muse->clear_kv();
+            ForwardRequest pre{};
+            pre.seq_id = 3u;
+            pre.tokens = std::span<const int32_t>(long_prompt).subspan(0, 8);
+            pre.sampling.temperature = 0.0f;
+            pre.use_prefix_cache = false;
+            auto pre_res = muse->prefill(pre);
+            REQUIRE(pre_res.ok());
+
+            // Deliberately pass unnormalized sibling probs {1.0, 1.0, 1.0} under temp > 0 to test
+            // defense-in-depth sibling normalization inside speculative_header_step!
+            DraftTree tree{};
+            tree.n_nodes        = 3u;
+            tree.pad_to         = 4u;
+            tree.tokens[0]      = pre_res.value().next_token;
+            tree.tokens[1]      = (pre_res.value().next_token + 1) % static_cast<int32_t>(mcfg.vocab_size);
+            tree.tokens[2]      = (pre_res.value().next_token + 2) % static_cast<int32_t>(mcfg.vocab_size);
+            tree.parents[0]     = -1;
+            tree.parents[1]     = 0;
+            tree.parents[2]     = 0;
+            tree.draft_probs[0] = 1.0f;
+            tree.draft_probs[1] = 1.0f;
+            tree.draft_probs[2] = 1.0f;
+
+            SamplingConfig stoch{};
+            stoch.temperature = 0.7f;
+            stoch.top_p       = 0.95f;
+            stoch.rng_seed    = 42ull;
+            {
+                HotLoopGuard hot;
+                auto hres = muse->speculative_header_step(3u, tree, stoch);
+                REQUIRE_MESSAGE(hres.ok(), hres.status().to_string());
+                CHECK(hres.value().accepted_tokens.size() >= 1u);
+                CHECK(HotLoopGuard::violation_count() == 0u);
+            }
+        }
+    }
+
+    // 3. [LOW-R2-2] KvPoolBuffers::upload_batch_tables_async unconditionally invalidates
+    //    single-slot shadow cache even when max_parallel_slots == 1!
+    {
+        auto stream_res = HipStream::create(dev, StreamKind::PrimaryCompute);
+        REQUIRE(stream_res.ok());
+        HipStream& stream = stream_res.value();
+
+        kv::PagedKvConfig kv_cfg{};
+        kv_cfg.n_layers          = 2u;
+        kv_cfg.n_head_kv         = 2u;
+        kv_cfg.head_dim          = 64u;
+        kv_cfg.total_full_blocks = 8u;
+        kv_cfg.total_swa_blocks  = 8u;
+        kv_cfg.swa_window        = 32u;
+        kv_cfg.layer_is_swa      = {false, true};
+
+        VramZoneBudget zb{};
+        zb.state_and_kv_bytes       = 8ull << 20u;
+        zb.activation_scratch_bytes = 2ull << 20u;
+        auto arena_res = VramArena::create(dev, zb);
+        REQUIRE(arena_res.ok());
+
+        auto kvb_res = kv::KvPoolBuffers::allocate(kv_cfg, 4u, 8u, arena_res.value(), /*max_parallel_slots=*/1u);
+        REQUIRE(kvb_res.ok());
+        auto& kvb = kvb_res.value();
+
+        const std::array<int32_t, 4> orig_full = {1, 2, 3, 4};
+        const std::array<int32_t, 4> orig_swa  = {5, 6, 7, 0};
+        const std::array<int32_t, 4> alt_full  = {7, 6, 5, 4};
+        const std::array<int32_t, 4> alt_swa   = {0, 1, 2, 3};
+        const std::array<int32_t, 1> ws        = {0};
+
+        // Populate single-slot shadow cache with orig_full / orig_swa
+        REQUIRE(kvb.upload_step_tables_async(stream, orig_full, orig_swa, ws).ok());
+        // Overwrite aliased device buffers via upload_batch_tables_async
+        REQUIRE(kvb.upload_batch_tables_async(stream, alt_full, alt_swa).ok());
+        // Re-upload orig_full / orig_swa: MUST NOT be skipped by stale shadow cache!
+        REQUIRE(kvb.upload_step_tables_async(stream, orig_full, orig_swa, ws).ok());
+        REQUIRE(stream.synchronize().ok());
+
+        std::array<int32_t, 4> got_full{};
+        std::array<int32_t, 4> got_swa{};
+        auto dg = HipDeviceGuard::make(dev);
+        REQUIRE(dg.ok());
+        REQUIRE(hipMemcpy(got_full.data(), kvb.full_block_table_dev(), sizeof(got_full), hipMemcpyDeviceToHost) == hipSuccess);
+        REQUIRE(hipMemcpy(got_swa.data(), kvb.swa_block_table_dev(), sizeof(got_swa), hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(got_full == orig_full);
+        CHECK(got_swa == orig_swa);
+    }
 }

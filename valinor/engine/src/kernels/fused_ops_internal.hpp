@@ -17,6 +17,10 @@ namespace valinor::engine::kernels::detail {
     float* peer_dst_f32,
     uint64_t count);
 
+[[nodiscard]] core::Status hip_launch_push_peer_q8(
+    const runtime::HipStream& stream,
+    const PushPeerQ8Params& params);
+
 [[nodiscard]] core::Status hip_launch_push_peer_and_signal_f32(
     const runtime::HipStream& stream,
     const float* src_f32,

@@ -65,6 +65,7 @@ struct ServerCliOptions {
     bool                  no_graphs             = false;
     std::optional<uint32_t> tp_world_size;
     uint32_t              tp_same_gpu           = 0u;
+    std::optional<uint32_t> tp_q8_prefill_threshold;
     std::string           api_key;
     std::filesystem::path api_key_file;
     bool                  enable_dev_reconfigure = false;
@@ -137,6 +138,7 @@ void print_usage() {
         << "  --no-graphs                Disable static HIP Graph capture\n"
         << "  --tp <N>                   Physical N-GPU tensor parallel (1..N, overrides Autopilot)\n"
         << "  --tp-same-gpu [N]          Virtual N-rank TP on 1 GPU (default N=2)\n"
+        << "  --tp-q8-prefill-threshold <T> Token threshold for Q8 prefill AllReduce (default: 64, 0=off)\n"
         << "  --api-key <key>            Require API key (Bearer or x-api-key)\n"
         << "  --api-key-file <path>      Live-watched file of named API keys\n"
         << "  --enable-dev-reconfigure   Enable GET/POST /dev/reconfigure control endpoint\n"
@@ -302,6 +304,10 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             } else {
                 opts.tp_same_gpu = 2u;
             }
+        } else if (arg == "--tp-q8-prefill-threshold") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.tp_q8_prefill_threshold = static_cast<uint32_t>(std::stoul(std::string(*v)));
         } else if (arg == "--api-key") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -639,6 +645,10 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     engine::kernels::KvDtype resolved_kv_k               = spec_kv_k.value_or(base_opts.kv_k.value_or(engine::kernels::KvDtype::F16));
     engine::kernels::KvDtype resolved_kv_v               = spec_kv_v.value_or(base_opts.kv_v.value_or(engine::kernels::KvDtype::F16));
     uint32_t                 resolved_split_k            = 0u;
+    uint32_t                 resolved_tp_q8_threshold    = base_opts.tp_q8_prefill_threshold.value_or(
+        env.is_set("VALINOR_TP_Q8_PREFILL_THRESHOLD")
+            ? static_cast<uint32_t>(std::max<int64_t>(0, env.get_int("VALINOR_TP_Q8_PREFILL_THRESHOLD", 64)))
+            : 64u);
     float                    resolved_tree_alpha         = 0.7f;
     float                    resolved_tree_min_p         = 0.02f;
     uint32_t                 resolved_draft_n_max        = base_opts.spec_draft_n_max;
@@ -719,6 +729,9 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                 }
                 if (plan.gemm_split_k > 0) {
                     resolved_split_k = static_cast<uint32_t>(plan.gemm_split_k);
+                }
+                if (!base_opts.tp_q8_prefill_threshold.has_value()) {
+                    resolved_tp_q8_threshold = static_cast<uint32_t>(std::max<int32_t>(0, plan.tp_q8_prefill_threshold));
                 }
                 if (resolved_tp == 0u && !plan.is_same_gpu_tp && plan.world_size >= 2) {
                     resolved_tp = static_cast<uint32_t>(plan.world_size);
@@ -803,6 +816,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     lcfg.ubatch_fit_nkv            = resolved_ubatch_fit_nkv;
     lcfg.spec_skip_prefill_taps    = resolved_skip_prefill_taps;
     lcfg.spec_prefill_evict_tokens = resolved_spec_prefill_evict;
+    lcfg.tp_q8_prefill_threshold   = resolved_tp_q8_threshold;
     lcfg.loop_adapter_path         = loop_adapter_path;
     lcfg.loop_start_override       = spec.loop_start;
     lcfg.loop_end_override         = spec.loop_end;

@@ -487,14 +487,16 @@ core::Status AttentionBlock::allreduce_output(
     runtime::TpWorld& tp_world,
     std::span<float* const> rank_partials_f32,
     uint32_t T,
-    uint32_t hidden_size) {
+    uint32_t hidden_size,
+    uint32_t q8_prefill_threshold) {
     if (tp_world.world_size() <= 1u || T == 0u || hidden_size == 0u) {
         return core::Status::Ok();
     }
-    return tp_world.allreduce_sum_fp32(
-        rank_partials_f32,
-        static_cast<size_t>(T) * static_cast<size_t>(hidden_size),
-        T);
+    const size_t count = static_cast<size_t>(T) * static_cast<size_t>(hidden_size);
+    if (runtime::should_use_tp_q8_allreduce(tp_world.world_size(), T, q8_prefill_threshold)) {
+        return tp_world.allreduce_sum_q8(rank_partials_f32, count, T);
+    }
+    return tp_world.allreduce_sum_fp32(rank_partials_f32, count, T);
 }
 
 } // namespace valinor::engine::blocks

@@ -1170,8 +1170,14 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         scratch_b += 3ull * align_up_256(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, q_dim_local) * sizeof(uint16_t)); // q, gate, attn_out
         scratch_b += 2ull * align_up_256(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, kv_dim_local) * sizeof(uint16_t)); // k, v
         scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float)); // sublayer_f32
+        const uint64_t tp_q8_max_slab_b =
+            (world_size == 2u)
+                ? align_up_256(runtime::compute_tp_q8_slab_layout(
+                      static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size).total_bytes)
+                : 0ull;
         if (world_size == 2u) {
             scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float)); // sublayer_ffn
+            scratch_b += tp_q8_max_slab_b; // local_q8_slab_dev
         }
         scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, ffn_local) * sizeof(uint16_t)); // ffn_hidden
         scratch_b += align_up_256(static_cast<uint64_t>(max_lm_tokens_) * std::max<uint32_t>(1u, vocab_local) * sizeof(float)); // logits
@@ -1224,9 +1230,12 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         // On Windows, query real dedicated local free VRAM via DXGI/D3DKMT (probe_os_hardware),
         // NEVER trusting WDDM-virtualized hipMemGetInfo!
         {
+            const uint64_t tp_inbox_single_b = std::max<uint64_t>(
+                static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float),
+                tp_q8_max_slab_b);
             const uint64_t tp_inbox_b =
                 (world_size == 2u)
-                    ? (2ull * static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float) + 256ull)
+                    ? (2ull * tp_inbox_single_b + 256ull)
                     : 0ull;
             const uint64_t per_rank_need_b = breq.total_vram_bytes + tp_inbox_b;
             const uint64_t same_dev_mult =
@@ -1352,6 +1361,9 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         auto p_sub_f = (world_size == 2u)
                            ? alloc_s(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float))
                            : core::Result<void*>(static_cast<void*>(nullptr));
+        auto p_lq8   = (world_size == 2u)
+                           ? alloc_s(tp_q8_max_slab_b)
+                           : core::Result<void*>(static_cast<void*>(nullptr));
         auto p_ffn   = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, ffn_local) * sizeof(uint16_t));
         auto p_log   = alloc_s(static_cast<uint64_t>(max_lm_tokens_) * std::max<uint32_t>(1u, vocab_local) * sizeof(float));
         auto p_gs    = alloc_s(rs.gemm_scratch_b);
@@ -1370,7 +1382,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             static_cast<uint64_t>(runtime::kMaxParallelSlots) * sizeof(runtime::BatchSlotSampleMeta));
 
         if (!p_res.ok() || !p_lent.ok() || !p_hn.ok() || !p_q.ok() || !p_k.ok() || !p_v.ok() || !p_g.ok() ||
-            !p_ao.ok() || !p_sub.ok() || !p_sub_f.ok() || !p_ffn.ok() || !p_log.ok() || !p_gs.ok() || !p_fs.ok() ||
+            !p_ao.ok() || !p_sub.ok() || !p_sub_f.ok() || !p_lq8.ok() || !p_ffn.ok() || !p_log.ok() || !p_gs.ok() || !p_fs.ok() ||
             !p_vs.ok() || !p_vmeta.ok() ||
             !p_gm.ok() || !p_hist.ok() || !p_cs.ok() || !p_cl.ok() || !p_bsm.ok()) {
             return core::Status::Error(core::ErrorCode::OutOfMemory, "failed to reserve ActivationScratch buffers");
@@ -1386,8 +1398,11 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         rs.attn_out_f16        = p_ao.value();
         rs.sublayer_f32        = static_cast<float*>(p_sub.value());
         rs.sublayer_ffn_f32    = (world_size == 2u) ? static_cast<float*>(p_sub_f.value()) : rs.sublayer_f32;
+        rs.local_q8_slab_dev   = (world_size == 2u) ? p_lq8.value() : nullptr;
         if (world_size == 2u) {
-            const size_t inbox_bytes = static_cast<size_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float);
+            const size_t inbox_bytes = static_cast<size_t>(std::max<uint64_t>(
+                static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float),
+                tp_q8_max_slab_b));
             auto in_a_buf = runtime::HipDeviceBuffer::allocate(inbox_bytes, rs.device_id, /*uncached=*/true);
             auto in_f_buf = runtime::HipDeviceBuffer::allocate(inbox_bytes, rs.device_id, /*uncached=*/true);
             auto sig_buf  = runtime::HipDeviceBuffer::allocate(256u, rs.device_id, /*uncached=*/true);
@@ -2019,6 +2034,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     load_cfg_              = cfg;
     load_cfg_.overflow_ffn_layers = eff_overflow_ffn;
     load_cfg_.max_parallel_slots  = max_parallel_slots_;
+    tp_q8_prefill_threshold_      = cfg.tp_q8_prefill_threshold;
     loaded_   = true;
     rebuild_kv_fingerprint();
     step_seq_ = 0u;
@@ -3159,6 +3175,8 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             (world_size == 2u) &&
             (tp_world_.select_strategy(T) == runtime::AllReduceStrategy::Bar1P2pDirect) &&
             core::FaultInjector::instance().check(runtime::kFaultP2pUnavailable).ok();
+        const bool use_tp_q8 =
+            runtime::should_use_tp_q8_allreduce(world_size, T, tp_q8_prefill_threshold_);
 
         if (use_fused_tp2_p2p) {
             // Ultra-low-latency GPU-pipelined TP=2 Fused BAR1 P2P path:
@@ -3379,6 +3397,16 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                 }
             }
             if (!launched_whole_tp2) {
+            const uint64_t tp_elems = static_cast<uint64_t>(T) * spec_.hidden_size;
+            const auto q8_layout    = runtime::compute_tp_q8_slab_layout(tp_elems);
+            auto q8_q_ptr = [&](void* base) noexcept -> int8_t* {
+                return reinterpret_cast<int8_t*>(static_cast<uint8_t*>(base) + q8_layout.quants_offset);
+            };
+            auto q8_s_ptr = [&](void* base) noexcept -> uint16_t* {
+                return reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(base) + q8_layout.scales_offset);
+            };
+            const uint32_t q8_seg_aux = seg_aux | (use_tp_q8 ? 32u : 0u);
+
             auto launch_attn_for_rank = [&](uint32_t r, size_t s) -> core::Status {
                 auto& rs   = ranks_[r];
                 auto& strm = tp_world_.stream(r);
@@ -3419,12 +3447,23 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         }
                         blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
                             prev_layer.post_ffw_norm_w, next_pre_w, spec_.hidden_size, spec_.rms_eps});
-                        // Peer's FFN partial was already pushed via posted BAR1 write into LOCAL peer_inbox_ffn_f32!
-                        if (auto mt = post_ffw_turn.forward_m_turn(
-                                st, rs.residual_f32, rs.sublayer_ffn_f32, rs.h_norm_f16, T,
-                                sp_dev, tap_f16, nullptr, capture_taps, false,
-                                rs.peer_inbox_ffn_f32, (r == 1u)); !mt.ok()) {
-                            return mt;
+                        // Peer's FFN partial was already pushed via posted BAR1 write into LOCAL peer_inbox_ffn!
+                        if (use_tp_q8) {
+                            if (auto mt = post_ffw_turn.forward_m_turn(
+                                    st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
+                                    sp_dev, tap_f16, nullptr, capture_taps, false,
+                                    nullptr, (r == 1u), nullptr, 0u, nullptr,
+                                    q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
+                                    q8_q_ptr(rs.peer_inbox_ffn_f32), q8_s_ptr(rs.peer_inbox_ffn_f32)); !mt.ok()) {
+                                return mt;
+                            }
+                        } else {
+                            if (auto mt = post_ffw_turn.forward_m_turn(
+                                    st, rs.residual_f32, rs.sublayer_ffn_f32, rs.h_norm_f16, T,
+                                    sp_dev, tap_f16, nullptr, capture_taps, false,
+                                    rs.peer_inbox_ffn_f32, (r == 1u)); !mt.ok()) {
+                                return mt;
+                            }
                         }
                     }
 
@@ -3469,15 +3508,25 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     if (auto ast = layer.attn.forward_local(st, ain, asc); !ast.ok()) {
                         return ast;
                     }
+                    if (use_tp_q8) {
+                        // Single-launch symmetric Q8 quantize + 128-bit coalesced full-duplex BAR1 P2P push (3.76x less PCIe traffic!)
+                        kernels::PushPeerQ8Params qp{};
+                        qp.src_f32          = rs.sublayer_f32;
+                        qp.local_dst_q      = q8_q_ptr(rs.local_q8_slab_dev);
+                        qp.local_dst_scales = q8_s_ptr(rs.local_q8_slab_dev);
+                        qp.peer_dst_q       = q8_q_ptr(ranks_[1u - r].peer_inbox_attn_f32);
+                        qp.peer_dst_scales  = q8_s_ptr(ranks_[1u - r].peer_inbox_attn_f32);
+                        qp.count            = tp_elems;
+                        return kernels::launch_push_peer_q8(st, qp);
+                    }
                     // Posted 128-bit BAR1 P2P write directly into peer GPU's local inbox (~5.8us @ T=16)!
                     return kernels::launch_push_peer_f32(
-                        st, rs.sublayer_f32, ranks_[1u - r].peer_inbox_attn_f32,
-                        static_cast<uint64_t>(T) * spec_.hidden_size);
+                        st, rs.sublayer_f32, ranks_[1u - r].peer_inbox_attn_f32, tp_elems);
                 };
 
                 if (graph_ok) {
                     const runtime::GraphKey key{
-                        kGraphTagTpP2pAttnBase + static_cast<uint32_t>(s), T, seg_aux};
+                        kGraphTagTpP2pAttnBase + static_cast<uint32_t>(s), T, q8_seg_aux};
                     if (auto g = rs.graph_cache.execute_or_capture(key, strm, body); !g.ok()) {
                         return g;
                     }
@@ -3500,12 +3549,23 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                 auto body = [&](runtime::HipStream& st) -> core::Status {
                     const auto& layer  = rs.layers[step.layer_idx];
                     const auto* sp_dev = rs.step_params.device_ptr();
-                    // Peer's Attn partial was already pushed via posted BAR1 write into LOCAL peer_inbox_attn_f32!
-                    if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
-                            st, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
-                            sp_dev, nullptr, nullptr, false, false,
-                            rs.peer_inbox_attn_f32, (r == 1u)); !mt.ok()) {
-                        return mt;
+                    // Peer's Attn partial was already pushed via posted BAR1 write into LOCAL peer_inbox_attn!
+                    if (use_tp_q8) {
+                        if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
+                                st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
+                                sp_dev, nullptr, nullptr, false, false,
+                                nullptr, (r == 1u), nullptr, 0u, nullptr,
+                                q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
+                                q8_q_ptr(rs.peer_inbox_attn_f32), q8_s_ptr(rs.peer_inbox_attn_f32)); !mt.ok()) {
+                            return mt;
+                        }
+                    } else {
+                        if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
+                                st, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
+                                sp_dev, nullptr, nullptr, false, false,
+                                rs.peer_inbox_attn_f32, (r == 1u)); !mt.ok()) {
+                            return mt;
+                        }
                     }
                     if (auto fst = layer.ffn.forward_local(
                             st, rs.h_norm_f16, rs.ffn_hidden_f16, rs.sublayer_ffn_f32, T,
@@ -3513,15 +3573,24 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             gemm_split_k_override_, rprof); !fst.ok()) {
                         return fst;
                     }
+                    if (use_tp_q8) {
+                        kernels::PushPeerQ8Params qp{};
+                        qp.src_f32          = rs.sublayer_ffn_f32;
+                        qp.local_dst_q      = q8_q_ptr(rs.local_q8_slab_dev);
+                        qp.local_dst_scales = q8_s_ptr(rs.local_q8_slab_dev);
+                        qp.peer_dst_q       = q8_q_ptr(ranks_[1u - r].peer_inbox_ffn_f32);
+                        qp.peer_dst_scales  = q8_s_ptr(ranks_[1u - r].peer_inbox_ffn_f32);
+                        qp.count            = tp_elems;
+                        return kernels::launch_push_peer_q8(st, qp);
+                    }
                     // Posted 128-bit BAR1 P2P write directly into peer GPU's local inbox (~5.8us @ T=16)!
                     return kernels::launch_push_peer_f32(
-                        st, rs.sublayer_ffn_f32, ranks_[1u - r].peer_inbox_ffn_f32,
-                        static_cast<uint64_t>(T) * spec_.hidden_size);
+                        st, rs.sublayer_ffn_f32, ranks_[1u - r].peer_inbox_ffn_f32, tp_elems);
                 };
 
                 if (graph_ok) {
                     const runtime::GraphKey key{
-                        kGraphTagTpP2pFfnBase + static_cast<uint32_t>(s), T, seg_aux};
+                        kGraphTagTpP2pFfnBase + static_cast<uint32_t>(s), T, q8_seg_aux};
                     if (auto g = rs.graph_cache.execute_or_capture(key, strm, body); !g.ok()) {
                         return g;
                     }
@@ -3589,11 +3658,22 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     }
                     blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
                         last_layer.post_ffw_norm_w, rs.output_norm_w, spec_.hidden_size, spec_.rms_eps});
-                    if (auto mt = post_ffw_turn.forward_m_turn(
-                            st, rs.residual_f32, rs.sublayer_ffn_f32, rs.h_norm_f16, T,
-                            rs.step_params.device_ptr(), tap_f16, nullptr, capture_taps, false,
-                            rs.peer_inbox_ffn_f32, (r == 1u)); !mt.ok()) {
-                        return mt;
+                    if (use_tp_q8) {
+                        if (auto mt = post_ffw_turn.forward_m_turn(
+                                st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
+                                rs.step_params.device_ptr(), tap_f16, nullptr, capture_taps, false,
+                                nullptr, (r == 1u), nullptr, 0u, nullptr,
+                                q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
+                                q8_q_ptr(rs.peer_inbox_ffn_f32), q8_s_ptr(rs.peer_inbox_ffn_f32)); !mt.ok()) {
+                            return mt;
+                        }
+                    } else {
+                        if (auto mt = post_ffw_turn.forward_m_turn(
+                                st, rs.residual_f32, rs.sublayer_ffn_f32, rs.h_norm_f16, T,
+                                rs.step_params.device_ptr(), tap_f16, nullptr, capture_taps, false,
+                                rs.peer_inbox_ffn_f32, (r == 1u)); !mt.ok()) {
+                            return mt;
+                        }
                     }
                     if (!run_lm_head) {
                         return core::Status::Ok();
@@ -3621,7 +3701,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                 };
 
                 if (graph_ok) {
-                    const runtime::GraphKey key{kGraphTagTpP2pFinalM2Lm, T_lm, graph_aux};
+                    const runtime::GraphKey key{kGraphTagTpP2pFinalM2Lm, T_lm, graph_aux | (use_tp_q8 ? 32u : 0u)};
                     if (auto g = rs.graph_cache.execute_or_capture(key, strm, run_final); !g.ok()) {
                         return g;
                     }
@@ -3640,7 +3720,8 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
 
             tp_world_.record_fused_p2p_allreduce(
                 static_cast<uint64_t>(schedule_.size()) * 2ull,
-                static_cast<uint64_t>(schedule_.size()) * 2ull * static_cast<uint64_t>(T) * spec_.hidden_size);
+                static_cast<uint64_t>(schedule_.size()) * 2ull * static_cast<uint64_t>(T) * spec_.hidden_size,
+                !launched_whole_tp2 && use_tp_q8);
 
             if (run_lm_head) {
                 auto& s0 = tp_world_.stream(0);
@@ -3779,7 +3860,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             {
                 bench::RooflineProfiler::ScopedHostPhase p_tp(prof_ptr, bench::Phase::TpP2p, tp_p2p_bytes);
                 if (auto st = blocks::AttentionBlock::allreduce_output(
-                        tp_world_, rank_sublayer_ptrs, T, spec_.hidden_size); !st.ok()) {
+                        tp_world_, rank_sublayer_ptrs, T, spec_.hidden_size, tp_q8_prefill_threshold_); !st.ok()) {
                     return st;
                 }
             }
@@ -3819,7 +3900,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             {
                 bench::RooflineProfiler::ScopedHostPhase p_tp(prof_ptr, bench::Phase::TpP2p, tp_p2p_bytes);
                 if (auto st = blocks::DenseFfnBlock::allreduce_output(
-                        tp_world_, rank_sublayer_ptrs, T, spec_.hidden_size); !st.ok()) {
+                        tp_world_, rank_sublayer_ptrs, T, spec_.hidden_size, tp_q8_prefill_threshold_); !st.ok()) {
                     return st;
                 }
             }
@@ -5698,6 +5779,31 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_header_step(
     DraftTree validated = header_tree;
     if (auto st = validated.finalize_and_validate(); !st.ok()) {
         return st;
+    }
+
+    // Defense-in-depth (LOW-R2-1): ensure every parent's sibling draft_probs form a valid
+    // sub-distribution (sum <= 1.0f) under temperature > 0 so Leviathan-Chen rejection sampling
+    // remains mathematically exact for any multi-sibling fallback header tree.
+    if (sampling.temperature > 0.0f && validated.n_nodes > 1u) {
+        for (uint32_t p = 0u; p < validated.n_nodes; ++p) {
+            uint32_t sib_count = 0u;
+            float    sib_sum   = 0.0f;
+            for (uint32_t c = p + 1u; c < validated.n_nodes; ++c) {
+                if (validated.parents[c] == static_cast<int32_t>(p)) {
+                    ++sib_count;
+                    sib_sum += (validated.draft_probs[c] > 0.0f) ? validated.draft_probs[c] : 1.0f;
+                }
+            }
+            if (sib_count > 1u && sib_sum > 1.0f + 1e-5f) {
+                const float inv = 1.0f / sib_sum;
+                for (uint32_t c = p + 1u; c < validated.n_nodes; ++c) {
+                    if (validated.parents[c] == static_cast<int32_t>(p)) {
+                        const float raw_q = (validated.draft_probs[c] > 0.0f) ? validated.draft_probs[c] : 1.0f;
+                        validated.draft_probs[c] = raw_q * inv;
+                    }
+                }
+            }
+        }
     }
 
     runtime::HotLoopGuard hot_guard;

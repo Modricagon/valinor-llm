@@ -32,6 +32,10 @@ struct MTurnParams {
     const float*               delta_f32        = nullptr; // Optional [T, H] FP32 (nullptr on layer 0 pre-norm)
     const float*               delta_peer_f32   = nullptr; // Optional [T, H] FP32 BAR1 P2P peer delta (fused TP=2 AllReduce!)
     const void*                delta_peer_f16   = nullptr; // Optional [T, H] FP16 BAR1 P2P peer delta (2x less PCIe/uncached traffic!)
+    const int8_t*              delta_local_q8        = nullptr; // Optional [T, H] INT8 local symmetric Q8 partial
+    const uint16_t*            delta_local_q8_scales = nullptr; // Optional [ceil(T*H/32)] FP16 scales for delta_local_q8
+    const int8_t*              delta_peer_q8         = nullptr; // Optional [T, H] INT8 BAR1 P2P peer Q8 partial (3.76x less PCIe!)
+    const uint16_t*            delta_peer_q8_scales  = nullptr; // Optional [ceil(T*H/32)] FP16 scales for delta_peer_q8
     const float*               post_norm_w_f32  = nullptr; // Optional [H] FP32 (e.g. Muse post_attention_norm / post_ffw_norm)
     void*                      tap_out_f16      = nullptr; // Optional [T, H] FP16 drafter tap output
     float*                     tap_out_f32      = nullptr; // Optional [T, H] FP32 drafter tap output
@@ -69,6 +73,22 @@ struct MTurnParams {
     const float* src_f32,
     float* peer_dst_f32,
     uint64_t count);
+
+// Single-launch symmetric per-32-element subblock INT8 + FP16-scale quantize + coalesced
+// 128-bit posted BAR1 P2P write (3.76x less PCIe traffic than FP32, bit-identical r0 == r1!).
+struct PushPeerQ8Params {
+    const float* src_f32          = nullptr; // Local [count] FP32 partial
+    int8_t*      local_dst_q      = nullptr; // Optional local cached INT8 [count]
+    uint16_t*    local_dst_scales = nullptr; // Optional local cached FP16 scales [ceil(count/32)]
+    int8_t*      peer_dst_q       = nullptr; // Optional peer BAR1 INT8 [count]
+    uint16_t*    peer_dst_scales  = nullptr; // Optional peer BAR1 FP16 scales [ceil(count/32)]
+    uint64_t     count            = 0;
+    uint32_t     max_grid_wgs     = 0;       // 0 = full grid; >0 = capped persistent grid for stream overlap
+};
+
+[[nodiscard]] core::Status launch_push_peer_q8(
+    const runtime::HipStream& stream,
+    const PushPeerQ8Params& params);
 
 // Fused posted 128-bit BAR1 P2P write + system-scope atomic release signal on last WG
 // (eliminates 104 standalone signal kernel dispatches per TP=2 decode step!).

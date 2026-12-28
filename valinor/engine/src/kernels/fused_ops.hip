@@ -150,6 +150,45 @@ __device__ __forceinline__ uint2 pack_f32x4_to_u16x4(float a, float b, float c, 
     return make_uint2(lo, hi);
 }
 
+__device__ __forceinline__ float read_delta_q8_elem(
+    const int8_t* __restrict__ local_q,
+    const uint16_t* __restrict__ local_scales,
+    const int8_t* __restrict__ peer_q,
+    const uint16_t* __restrict__ peer_scales,
+    size_t idx,
+    bool peer_first) {
+    const size_t sb = idx >> 5u;
+    const float  a  = static_cast<float>(local_q[idx]) * kv_u16_f16_to_f32(local_scales[sb]);
+    const float  b  = static_cast<float>(peer_q[idx])  * kv_u16_f16_to_f32(peer_scales[sb]);
+    return peer_first ? (b + a) : (a + b);
+}
+
+__device__ __forceinline__ float4 read_delta_q8_f4(
+    const uint32_t* __restrict__ local_q_u32,
+    const uint16_t* __restrict__ local_scales,
+    const uint32_t* __restrict__ peer_q_u32,
+    const uint16_t* __restrict__ peer_scales,
+    size_t idx4,
+    bool peer_first) {
+    const size_t   sb = idx4 >> 3u;
+    const uint32_t lq = local_q_u32[idx4];
+    const float    ls = kv_u16_f16_to_f32(local_scales[sb]);
+    const uint32_t pq = peer_q_u32[idx4];
+    const float    ps = kv_u16_f16_to_f32(peer_scales[sb]);
+    const float ax = static_cast<float>(static_cast<int8_t>(lq & 0xFFu)) * ls;
+    const float ay = static_cast<float>(static_cast<int8_t>((lq >> 8u) & 0xFFu)) * ls;
+    const float az = static_cast<float>(static_cast<int8_t>((lq >> 16u) & 0xFFu)) * ls;
+    const float aw = static_cast<float>(static_cast<int8_t>((lq >> 24u) & 0xFFu)) * ls;
+    const float bx = static_cast<float>(static_cast<int8_t>(pq & 0xFFu)) * ps;
+    const float by = static_cast<float>(static_cast<int8_t>((pq >> 8u) & 0xFFu)) * ps;
+    const float bz = static_cast<float>(static_cast<int8_t>((pq >> 16u) & 0xFFu)) * ps;
+    const float bw = static_cast<float>(static_cast<int8_t>((pq >> 24u) & 0xFFu)) * ps;
+    if (peer_first) {
+        return make_float4(bx + ax, by + ay, bz + az, bw + aw);
+    }
+    return make_float4(ax + bx, ay + by, az + bz, aw + bw);
+}
+
 // Ultra-fast 512-thread register-cached k_m_turn for H <= 8192 && (H % 4 == 0):
 //   - 16 waves/WG (100% CU wave saturation on small T=1..16 decode), ZERO LDS data buffer (only 128 B wave sums!)
 //   - Holds up to 4 x float4 (16 floats/thread = 8192 floats/WG) purely in VGPRs -> ZERO LDS round-trip & 0 spills!
@@ -600,6 +639,375 @@ __global__ void k_m_turn(
         for (uint32_t h = tid; h < H; h += kMTurnThreads) {
             const float r = residual_f32[row_off + h];
             norm_out_f16[row_off + h] = kv_f32_to_u16_f16((r * inv_rms_pre) * pre_norm_w_f32[h]);
+        }
+    }
+}
+
+// Q8-fused register-cached k_m_turn for H <= 8192 && (H % 4 == 0):
+// Symmetrically dequantizes local_q8 + peer_q8 in deterministic rank order (r0 == r1 bit-identical!)
+// and fuses post-norm + residual add + optional tap + pre-norm -> FP16 in ONE single launch!
+__launch_bounds__(kMTurnRegThreads)
+__global__ void k_m_turn_reg8k_q8(
+    float* __restrict__ residual_f32,
+    const uint32_t* __restrict__ local_q_u32,
+    const uint16_t* __restrict__ local_scales,
+    const uint32_t* __restrict__ peer_q_u32,
+    const uint16_t* __restrict__ peer_scales,
+    const float* __restrict__ post_norm_w_f32,
+    uint16_t* __restrict__ tap_out_f16,
+    float* __restrict__ tap_out_f32,
+    const float* __restrict__ pre_norm_w_f32,
+    uint16_t* __restrict__ norm_out_f16,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    uint32_t H,
+    float rms_eps,
+    uint32_t mturn_flags) {
+    __shared__ float s_wave_post[kMTurnRegWaves];
+    __shared__ float s_wave_pre[kMTurnRegWaves];
+
+    const uint32_t t        = blockIdx.x;
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t H4       = H >> 2u;
+    const size_t   row_off4 = static_cast<size_t>(t) * static_cast<size_t>(H4);
+    const float    inv_h    = 1.0f / static_cast<float>(H);
+
+    const bool do_tap = (step_params_dev != nullptr)
+                            ? (step_params_dev->capture_taps != 0u)
+                            : ((mturn_flags & 1u) != 0u);
+    const bool peer_first = ((mturn_flags & 4u) != 0u);
+
+    auto*       res4      = reinterpret_cast<float4*>(residual_f32) + row_off4;
+    const auto* post_w4   = reinterpret_cast<const float4*>(post_norm_w_f32);
+    const auto* pre_w4    = reinterpret_cast<const float4*>(pre_norm_w_f32);
+    auto*       tap16_u2  = (tap_out_f16 != nullptr) ? (reinterpret_cast<uint2*>(tap_out_f16) + row_off4) : nullptr;
+    auto*       tap32_f4  = (tap_out_f32 != nullptr) ? (reinterpret_cast<float4*>(tap_out_f32) + row_off4) : nullptr;
+    auto*       norm16_u2 = (norm_out_f16 != nullptr) ? (reinterpret_cast<uint2*>(norm_out_f16) + row_off4) : nullptr;
+
+    float4 reg[4];
+    float inv_rms_post = 1.0f;
+    if (post_w4 != nullptr) {
+        float ss = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t h4 = tid + k * kMTurnRegThreads;
+            if (h4 < H4) {
+                const float4 d = read_delta_q8_f4(
+                    local_q_u32, local_scales, peer_q_u32, peer_scales, row_off4 + h4, peer_first);
+                reg[k] = d;
+                ss = fmaf(d.x, d.x, ss);
+                ss = fmaf(d.y, d.y, ss);
+                ss = fmaf(d.z, d.z, ss);
+                ss = fmaf(d.w, d.w, ss);
+            }
+        }
+        const float sum_ss = block512_sum_once(ss, s_wave_post);
+        inv_rms_post = rsqrtf(sum_ss * inv_h + rms_eps);
+    }
+
+    const bool need_pre_norm = (norm16_u2 != nullptr) && (pre_w4 != nullptr);
+    const bool direct_f16    = (norm16_u2 != nullptr) && (pre_w4 == nullptr);
+    float      ss_pre        = 0.0f;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const uint32_t h4 = tid + k * kMTurnRegThreads;
+        if (h4 < H4) {
+            float4 r = res4[h4];
+            float4 d = (post_w4 != nullptr)
+                           ? reg[k]
+                           : read_delta_q8_f4(
+                                 local_q_u32, local_scales, peer_q_u32, peer_scales, row_off4 + h4, peer_first);
+            if (post_w4 != nullptr) {
+                const float4 pw = post_w4[h4];
+                d.x = (d.x * inv_rms_post) * pw.x;
+                d.y = (d.y * inv_rms_post) * pw.y;
+                d.z = (d.z * inv_rms_post) * pw.z;
+                d.w = (d.w * inv_rms_post) * pw.w;
+            }
+            r.x += d.x;
+            r.y += d.y;
+            r.z += d.z;
+            r.w += d.w;
+            res4[h4] = r;
+
+            if (do_tap) {
+                if (tap16_u2 != nullptr) {
+                    tap16_u2[h4] = pack_f32x4_to_u16x4(r.x, r.y, r.z, r.w);
+                }
+                if (tap32_f4 != nullptr) {
+                    tap32_f4[h4] = r;
+                }
+            }
+            if (need_pre_norm) {
+                reg[k] = r;
+                ss_pre = fmaf(r.x, r.x, ss_pre);
+                ss_pre = fmaf(r.y, r.y, ss_pre);
+                ss_pre = fmaf(r.z, r.z, ss_pre);
+                ss_pre = fmaf(r.w, r.w, ss_pre);
+            } else if (direct_f16) {
+                norm16_u2[h4] = pack_f32x4_to_u16x4(r.x, r.y, r.z, r.w);
+            }
+        }
+    }
+
+    if (need_pre_norm) {
+        const float sum_pre     = block512_sum_once(ss_pre, s_wave_pre);
+        const float inv_rms_pre = rsqrtf(sum_pre * inv_h + rms_eps);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t h4 = tid + k * kMTurnRegThreads;
+            if (h4 < H4) {
+                const float4 r  = reg[k];
+                const float4 pw = pre_w4[h4];
+                norm16_u2[h4] = pack_f32x4_to_u16x4(
+                    (r.x * inv_rms_pre) * pw.x,
+                    (r.y * inv_rms_pre) * pw.y,
+                    (r.z * inv_rms_pre) * pw.z,
+                    (r.w * inv_rms_pre) * pw.w);
+            }
+        }
+    }
+}
+
+__launch_bounds__(kMTurnThreads)
+__global__ void k_m_turn_q8(
+    float* __restrict__ residual_f32,
+    const int8_t* __restrict__ local_q,
+    const uint16_t* __restrict__ local_scales,
+    const int8_t* __restrict__ peer_q,
+    const uint16_t* __restrict__ peer_scales,
+    const float* __restrict__ post_norm_w_f32,
+    uint16_t* __restrict__ tap_out_f16,
+    float* __restrict__ tap_out_f32,
+    const float* __restrict__ pre_norm_w_f32,
+    uint16_t* __restrict__ norm_out_f16,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    uint32_t H,
+    float rms_eps,
+    uint32_t mturn_flags) {
+    __shared__ float s_wave[kMTurnWaves];
+
+    const uint32_t t       = blockIdx.x;
+    const uint32_t tid     = threadIdx.x;
+    const size_t   row_off = static_cast<size_t>(t) * static_cast<size_t>(H);
+    const float    inv_h   = 1.0f / static_cast<float>(H);
+
+    const bool do_tap = (step_params_dev != nullptr)
+                            ? (step_params_dev->capture_taps != 0u)
+                            : ((mturn_flags & 1u) != 0u);
+    const bool peer_first = ((mturn_flags & 4u) != 0u);
+
+    float inv_rms_post = 1.0f;
+    if (post_norm_w_f32 != nullptr) {
+        float ss = 0.0f;
+        for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+            const float d = read_delta_q8_elem(local_q, local_scales, peer_q, peer_scales, row_off + h, peer_first);
+            ss = fmaf(d, d, ss);
+        }
+        const float sum_ss = block256_sum_deterministic(ss, s_wave);
+        inv_rms_post = rsqrtf(sum_ss * inv_h + rms_eps);
+    }
+
+    const bool need_pre_norm = (norm_out_f16 != nullptr) && (pre_norm_w_f32 != nullptr);
+    const bool direct_f16    = (norm_out_f16 != nullptr) && (pre_norm_w_f32 == nullptr);
+    float      ss_pre        = 0.0f;
+
+    for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+        float r = residual_f32[row_off + h];
+        float d = read_delta_q8_elem(local_q, local_scales, peer_q, peer_scales, row_off + h, peer_first);
+        if (post_norm_w_f32 != nullptr) {
+            d = (d * inv_rms_post) * post_norm_w_f32[h];
+        }
+        r += d;
+        residual_f32[row_off + h] = r;
+        if (do_tap) {
+            if (tap_out_f16 != nullptr) {
+                tap_out_f16[row_off + h] = kv_f32_to_u16_f16(r);
+            }
+            if (tap_out_f32 != nullptr) {
+                tap_out_f32[row_off + h] = r;
+            }
+        }
+        if (need_pre_norm) {
+            ss_pre = fmaf(r, r, ss_pre);
+        } else if (direct_f16) {
+            norm_out_f16[row_off + h] = kv_f32_to_u16_f16(r);
+        }
+    }
+
+    if (need_pre_norm) {
+        const float sum_pre     = block256_sum_deterministic(ss_pre, s_wave);
+        const float inv_rms_pre = rsqrtf(sum_pre * inv_h + rms_eps);
+        for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+            const float r = residual_f32[row_off + h];
+            norm_out_f16[row_off + h] = kv_f32_to_u16_f16((r * inv_rms_pre) * pre_norm_w_f32[h]);
+        }
+    }
+}
+
+// Single-launch symmetric per-32-element Q8 quantize + 100% coalesced 128-bit BAR1 P2P push:
+//   - 256 threads (8 Wave32s) process 4,096 elements (128 subblocks) per WG tile
+//   - Zero-LDS Wave32 __shfl_xor absmax reduction; 4.25 KiB LDS stages 256x uint4 + 16x uint4 scales
+//   - Saturates full-duplex PCIe BAR1 posted write bursts at 1.0625 B/elem (3.76x less than FP32!)
+__launch_bounds__(256)
+__global__ void k_q8_quant_and_push_peer(
+    const float* __restrict__ src_f32,
+    int8_t* __restrict__ local_dst_q,
+    uint16_t* __restrict__ local_dst_scales,
+    int8_t* __restrict__ peer_dst_q,
+    uint16_t* __restrict__ peer_dst_scales,
+    uint64_t count,
+    uint32_t vec16_flags) {
+    __shared__ alignas(16) uint32_t s_q_u32[1024];
+    __shared__ alignas(16) uint16_t s_sc[128];
+
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t wave_id  = tid >> 5u;
+    const uint32_t lane     = tid & 31u;
+    const uint64_t total_wg = (count + 4095ull) >> 12u;
+    const bool local_vec16  = ((vec16_flags & 1u) != 0u);
+    const bool peer_vec16   = ((vec16_flags & 2u) != 0u);
+
+    for (uint64_t wg = blockIdx.x; wg < total_wg; wg += gridDim.x) {
+        const uint64_t wg_elem_base = wg << 12u;
+        const uint64_t wg_sb_base   = wg << 7u;
+        const bool     full_wg      = (wg_elem_base + 4096ull <= count);
+
+        #pragma unroll
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            const uint32_t sb_local  = (wave_id << 4u) + k;
+            const uint64_t sb_global = wg_sb_base + sb_local;
+            const uint64_t sb_elem0  = sb_global << 5u;
+            if (full_wg || (sb_elem0 < count)) {
+                const uint64_t elem   = sb_elem0 + lane;
+                const float    raw    = (full_wg || (elem < count)) ? src_f32[elem] : 0.0f;
+                const float    x      = isfinite(raw) ? raw : 0.0f;
+                const float    absmax = wave32_max(fabsf(x));
+                const float    raw_s  = fminf(absmax * (1.0f / 127.0f), 65504.0f);
+                const uint16_t su     = kv_f32_to_u16_f16(raw_s);
+                const float    sf     = kv_u16_f16_to_f32(su);
+                const float    inv_s  = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+                const float    qf     = fminf(fmaxf(rintf(x * inv_s), -127.0f), 127.0f);
+                const uint32_t b0     = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(static_cast<int32_t>(qf))));
+                const uint32_t b1     = __shfl_down(b0, 1);
+                const uint32_t b2     = __shfl_down(b0, 2);
+                const uint32_t b3     = __shfl_down(b0, 3);
+                if ((lane & 3u) == 0u) {
+                    s_q_u32[(sb_local << 3u) | (lane >> 2u)] =
+                        b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+                }
+                if (lane == 0u) {
+                    s_sc[sb_local] = su;
+                }
+            }
+        }
+
+        mturn_lds_barrier();
+
+        if (full_wg) {
+            const uint4    qv     = reinterpret_cast<const uint4*>(s_q_u32)[tid];
+            const uint64_t q_u4_i = (wg_elem_base >> 4u) + tid;
+            if (local_dst_q != nullptr) {
+                if (local_vec16) {
+                    reinterpret_cast<uint4*>(local_dst_q)[q_u4_i] = qv;
+                } else {
+                    const uint64_t dst_b = wg_elem_base + static_cast<uint64_t>(tid) * 16ull;
+                    const int8_t*  src_b = reinterpret_cast<const int8_t*>(s_q_u32) + static_cast<size_t>(tid) * 16u;
+                    #pragma unroll
+                    for (uint32_t bi = 0u; bi < 16u; ++bi) {
+                        local_dst_q[dst_b + bi] = src_b[bi];
+                    }
+                }
+            }
+            if (peer_dst_q != nullptr) {
+                if (peer_vec16) {
+                    reinterpret_cast<uint4*>(peer_dst_q)[q_u4_i] = qv;
+                } else {
+                    const uint64_t dst_b = wg_elem_base + static_cast<uint64_t>(tid) * 16ull;
+                    const int8_t*  src_b = reinterpret_cast<const int8_t*>(s_q_u32) + static_cast<size_t>(tid) * 16u;
+                    #pragma unroll
+                    for (uint32_t bi = 0u; bi < 16u; ++bi) {
+                        peer_dst_q[dst_b + bi] = src_b[bi];
+                    }
+                }
+            }
+            if (tid < 16u) {
+                const uint4    sv      = reinterpret_cast<const uint4*>(s_sc)[tid];
+                const uint64_t sc_u4_i = (wg_sb_base >> 3u) + tid;
+                if (local_dst_scales != nullptr) {
+                    if (local_vec16) {
+                        reinterpret_cast<uint4*>(local_dst_scales)[sc_u4_i] = sv;
+                    } else {
+                        #pragma unroll
+                        for (uint32_t si = 0u; si < 8u; ++si) {
+                            local_dst_scales[wg_sb_base + tid * 8u + si] = s_sc[tid * 8u + si];
+                        }
+                    }
+                }
+                if (peer_dst_scales != nullptr) {
+                    if (peer_vec16) {
+                        reinterpret_cast<uint4*>(peer_dst_scales)[sc_u4_i] = sv;
+                    } else {
+                        #pragma unroll
+                        for (uint32_t si = 0u; si < 8u; ++si) {
+                            peer_dst_scales[wg_sb_base + tid * 8u + si] = s_sc[tid * 8u + si];
+                        }
+                    }
+                }
+            }
+        } else {
+            const uint32_t rem_elems = static_cast<uint32_t>(count - wg_elem_base);
+            const uint32_t rem_sbs   = (rem_elems + 31u) >> 5u;
+            const uint32_t rem_u4    = rem_elems >> 4u;
+            if (tid < rem_u4) {
+                const uint4    qv     = reinterpret_cast<const uint4*>(s_q_u32)[tid];
+                const uint64_t q_u4_i = (wg_elem_base >> 4u) + tid;
+                if (local_dst_q != nullptr) {
+                    if (local_vec16) {
+                        reinterpret_cast<uint4*>(local_dst_q)[q_u4_i] = qv;
+                    } else {
+                        const uint64_t dst_b = wg_elem_base + static_cast<uint64_t>(tid) * 16ull;
+                        const int8_t*  src_b = reinterpret_cast<const int8_t*>(s_q_u32) + static_cast<size_t>(tid) * 16u;
+                        for (uint32_t bi = 0u; bi < 16u; ++bi) {
+                            local_dst_q[dst_b + bi] = src_b[bi];
+                        }
+                    }
+                }
+                if (peer_dst_q != nullptr) {
+                    if (peer_vec16) {
+                        reinterpret_cast<uint4*>(peer_dst_q)[q_u4_i] = qv;
+                    } else {
+                        const uint64_t dst_b = wg_elem_base + static_cast<uint64_t>(tid) * 16ull;
+                        const int8_t*  src_b = reinterpret_cast<const int8_t*>(s_q_u32) + static_cast<size_t>(tid) * 16u;
+                        for (uint32_t bi = 0u; bi < 16u; ++bi) {
+                            peer_dst_q[dst_b + bi] = src_b[bi];
+                        }
+                    }
+                }
+            }
+            const uint32_t tail_off = rem_u4 << 4u;
+            if (tail_off + tid < rem_elems) {
+                const int8_t val = reinterpret_cast<const int8_t*>(s_q_u32)[tail_off + tid];
+                if (local_dst_q != nullptr) {
+                    local_dst_q[wg_elem_base + tail_off + tid] = val;
+                }
+                if (peer_dst_q != nullptr) {
+                    peer_dst_q[wg_elem_base + tail_off + tid] = val;
+                }
+            }
+            if (tid < rem_sbs) {
+                const uint16_t sv = s_sc[tid];
+                if (local_dst_scales != nullptr) {
+                    local_dst_scales[wg_sb_base + tid] = sv;
+                }
+                if (peer_dst_scales != nullptr) {
+                    peer_dst_scales[wg_sb_base + tid] = sv;
+                }
+            }
+        }
+
+        if (wg + gridDim.x < total_wg) {
+            mturn_lds_barrier();
         }
     }
 }
@@ -1321,6 +1729,68 @@ core::Status hip_launch_m_turn(
     auto aligned8 = [](const void* p) noexcept -> bool {
         return (p == nullptr) || ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u);
     };
+    auto aligned4 = [](const void* p) noexcept -> bool {
+        return (p == nullptr) || ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u);
+    };
+
+    if (params.delta_local_q8 != nullptr && params.delta_peer_q8 != nullptr) {
+        const bool can_fast_q8 =
+            (params.H <= kMTurnRegMaxH) &&
+            ((params.H & 3u) == 0u) &&
+            aligned16(params.residual_f32) &&
+            aligned4(params.delta_local_q8) &&
+            aligned4(params.delta_peer_q8) &&
+            aligned16(params.post_norm_w_f32) &&
+            aligned16(params.pre_norm_w_f32) &&
+            aligned16(params.tap_out_f32) &&
+            aligned8(params.tap_out_f16) &&
+            aligned8(params.norm_out_f16);
+        if (can_fast_q8) {
+            hipLaunchKernelGGL(
+                k_m_turn_reg8k_q8,
+                dim3(params.T, 1u, 1u),
+                dim3(kMTurnRegThreads, 1u, 1u),
+                0,
+                stream.native_handle(),
+                params.residual_f32,
+                reinterpret_cast<const uint32_t*>(params.delta_local_q8),
+                params.delta_local_q8_scales,
+                reinterpret_cast<const uint32_t*>(params.delta_peer_q8),
+                params.delta_peer_q8_scales,
+                params.post_norm_w_f32,
+                static_cast<uint16_t*>(params.tap_out_f16),
+                params.tap_out_f32,
+                params.pre_norm_w_f32,
+                static_cast<uint16_t*>(params.norm_out_f16),
+                params.step_params_dev,
+                params.H,
+                params.rms_eps,
+                mturn_flags);
+            return check_hip_launch("k_m_turn_reg8k_q8");
+        }
+        hipLaunchKernelGGL(
+            k_m_turn_q8,
+            dim3(params.T, 1u, 1u),
+            dim3(kMTurnThreads, 1u, 1u),
+            0,
+            stream.native_handle(),
+            params.residual_f32,
+            params.delta_local_q8,
+            params.delta_local_q8_scales,
+            params.delta_peer_q8,
+            params.delta_peer_q8_scales,
+            params.post_norm_w_f32,
+            static_cast<uint16_t*>(params.tap_out_f16),
+            params.tap_out_f32,
+            params.pre_norm_w_f32,
+            static_cast<uint16_t*>(params.norm_out_f16),
+            params.step_params_dev,
+            params.H,
+            params.rms_eps,
+            mturn_flags);
+        return check_hip_launch("k_m_turn_q8");
+    }
+
     const bool can_fast_reg8k =
         (params.H <= kMTurnRegMaxH) &&
         ((params.H & 3u) == 0u) &&
@@ -1458,6 +1928,47 @@ core::Status hip_launch_push_peer_f32(
         peer_dst_f32,
         count);
     return check_hip_launch("k_push_peer_f32_scalar");
+}
+
+core::Status hip_launch_push_peer_q8(
+    const runtime::HipStream& stream,
+    const PushPeerQ8Params& params) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const uint64_t total_wgs = (params.count + 4095ull) >> 12u;
+    uint64_t       grid64    = total_wgs;
+    if (params.max_grid_wgs > 0u && grid64 > static_cast<uint64_t>(params.max_grid_wgs)) {
+        grid64 = static_cast<uint64_t>(params.max_grid_wgs);
+    }
+    if (grid64 > 65535ull) {
+        grid64 = 65535ull;
+    }
+    const bool local_vec16 =
+        (params.local_dst_q == nullptr) ||
+        (((reinterpret_cast<uintptr_t>(params.local_dst_q) & 15u) == 0u) &&
+         ((reinterpret_cast<uintptr_t>(params.local_dst_scales) & 15u) == 0u));
+    const bool peer_vec16 =
+        (params.peer_dst_q == nullptr) ||
+        (((reinterpret_cast<uintptr_t>(params.peer_dst_q) & 15u) == 0u) &&
+         ((reinterpret_cast<uintptr_t>(params.peer_dst_scales) & 15u) == 0u));
+    const uint32_t vec16_flags = (local_vec16 ? 1u : 0u) | (peer_vec16 ? 2u : 0u);
+
+    hipLaunchKernelGGL(
+        k_q8_quant_and_push_peer,
+        dim3(static_cast<uint32_t>(grid64), 1u, 1u),
+        dim3(256u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        params.src_f32,
+        params.local_dst_q,
+        params.local_dst_scales,
+        params.peer_dst_q,
+        params.peer_dst_scales,
+        params.count,
+        vec16_flags);
+    return check_hip_launch("k_q8_quant_and_push_peer");
 }
 
 core::Status hip_launch_push_peer_and_signal_f32(

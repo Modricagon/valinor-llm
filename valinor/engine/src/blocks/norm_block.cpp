@@ -27,7 +27,11 @@ core::Status NormBlock::forward_m_turn(
     bool peer_first_order,
     const uint64_t* wait_signal_dev,
     uint32_t wait_phase_id,
-    const void* delta_peer_f16) const {
+    const void* delta_peer_f16,
+    const int8_t* delta_local_q8,
+    const uint16_t* delta_local_q8_scales,
+    const int8_t* delta_peer_q8,
+    const uint16_t* delta_peer_q8_scales) const {
     if (auto st = validate(); !st.ok()) {
         return st;
     }
@@ -40,6 +44,10 @@ core::Status NormBlock::forward_m_turn(
     p.delta_f32                   = delta_f32;
     p.delta_peer_f32              = delta_peer_f32;
     p.delta_peer_f16              = delta_peer_f16;
+    p.delta_local_q8              = delta_local_q8;
+    p.delta_local_q8_scales       = delta_local_q8_scales;
+    p.delta_peer_q8               = delta_peer_q8;
+    p.delta_peer_q8_scales        = delta_peer_q8_scales;
     p.post_norm_w_f32             = cfg_.post_norm_w_f32;
     p.tap_out_f16                 = tap_out_f16;
     p.tap_out_f32                 = tap_out_f32;

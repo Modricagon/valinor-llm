@@ -1588,3 +1588,123 @@ TEST_CASE("Deterministic IEEE-754 FP16 conversion and CPU AllReduce reference") 
         CHECK(fp16_bits_to_fp32(hout[i]) == fout[i]);
     }
 }
+
+TEST_CASE("WP1C.1 CPU: TP Q8 slab layout, threshold gate, and symmetric block-32 quantize/dequantize/allreduce") {
+    // 1. Slab layout alignment & exact Muse 2048x6656 geometry
+    const auto empty_layout = compute_tp_q8_slab_layout(0u);
+    CHECK(empty_layout.count == 0u);
+    CHECK(empty_layout.n_blocks == 0u);
+    CHECK(empty_layout.quants_offset == 0u);
+    CHECK(empty_layout.scales_offset == 0u);
+    CHECK(empty_layout.total_bytes == 0u);
+
+    for (const uint64_t n : {1ull, 15ull, 16ull, 31ull, 32ull, 33ull, 64ull, 2048ull * 6656ull}) {
+        const auto lay = compute_tp_q8_slab_layout(n);
+        CHECK(lay.count == n);
+        CHECK(lay.n_blocks == (n + kTpQ8BlockSize - 1ull) / kTpQ8BlockSize);
+        CHECK(lay.quants_offset == 0u);
+        CHECK((lay.scales_offset % 16u) == 0u);
+        CHECK(lay.scales_offset >= n);
+        CHECK((lay.total_bytes % 16u) == 0u);
+        CHECK(lay.total_bytes >= lay.scales_offset + lay.n_blocks * sizeof(uint16_t));
+    }
+    // 2048 * 6656 * 1.0625 = 14,483,456 B (3.76x smaller than FP32 54.5 MB!)
+    const auto muse_lay = compute_tp_q8_slab_layout(2048ull * 6656ull);
+    CHECK(muse_lay.total_bytes == 14483456ull);
+
+    // 2. Threshold gate
+    CHECK_FALSE(should_use_tp_q8_allreduce(1u, 2048u, 64u));
+    CHECK_FALSE(should_use_tp_q8_allreduce(2u, 2048u, 0u));
+    CHECK_FALSE(should_use_tp_q8_allreduce(2u, 63u, 64u));
+    CHECK(should_use_tp_q8_allreduce(2u, 64u, 64u));
+    CHECK(should_use_tp_q8_allreduce(4u, 65u, 64u));
+
+    // 3. Null / zero-count guards are safe no-ops
+    float dummy_f = 1.0f;
+    int8_t dummy_q = 0;
+    uint16_t dummy_s = 0u;
+    cpu_quantize_q8_slab(nullptr, &dummy_q, &dummy_s, 32u);
+    cpu_quantize_q8_slab(&dummy_f, nullptr, &dummy_s, 32u);
+    cpu_quantize_q8_slab(&dummy_f, &dummy_q, nullptr, 32u);
+    cpu_quantize_q8_slab(&dummy_f, &dummy_q, &dummy_s, 0u);
+    cpu_dequantize_q8_slab(nullptr, &dummy_s, &dummy_f, 32u);
+    cpu_dequantize_q8_slab(&dummy_q, nullptr, &dummy_f, 32u);
+    cpu_dequantize_q8_slab(&dummy_q, &dummy_s, nullptr, 32u);
+    cpu_dequantize_q8_slab(&dummy_q, &dummy_s, &dummy_f, 0u);
+    cpu_allreduce_sum_q8_slabs({}, {}, &dummy_f, 32u);
+    const int8_t* qp1[1] = {&dummy_q};
+    const uint16_t* sp1[1] = {&dummy_s};
+    cpu_allreduce_sum_q8_slabs(qp1, sp1, nullptr, 32u);
+    cpu_allreduce_sum_q8_slabs(qp1, sp1, &dummy_f, 0u);
+
+    // 4. Adversarial blocks: zero block, subnormal block, normal block, outlier/NaN/Inf block, non-multiple of 32 tail
+    const size_t N = 32u * 4u + 13u; // 141 elems (5 blocks)
+    std::vector<float> src0(N, 0.0f);
+    std::vector<float> src1(N, 0.0f);
+    // Block 0: all zeros on src0, tiny subnormals on src1
+    for (size_t i = 0u; i < 32u; ++i) {
+        src0[i] = 0.0f;
+        src1[i] = (i % 2u == 0u) ? 1e-12f : -1e-12f;
+    }
+    // Block 1: normal activations [-3.5, +3.5]
+    for (size_t i = 32u; i < 64u; ++i) {
+        const float t = static_cast<float>(i - 32u);
+        src0[i] = std::sin(t * 0.37f) * 3.2f;
+        src1[i] = std::cos(t * 0.29f) * 2.8f;
+    }
+    // Block 2: extreme outlier + NaN + Inf sanitization
+    for (size_t i = 64u; i < 96u; ++i) {
+        src0[i] = (i == 64u) ? 1e8f : ((i == 65u) ? std::numeric_limits<float>::quiet_NaN()
+                                                  : ((i == 66u) ? std::numeric_limits<float>::infinity() : 100.0f));
+        src1[i] = (i == 64u) ? -1e8f : -50.0f;
+    }
+    // Block 3 + Tail Block 4: standard mixed signal
+    for (size_t i = 96u; i < N; ++i) {
+        const float t = static_cast<float>(i);
+        src0[i] = std::sin(t * 0.13f) * 1.75f;
+        src1[i] = std::cos(t * 0.17f) * 1.50f;
+    }
+
+    const auto lay = compute_tp_q8_slab_layout(N);
+    std::vector<int8_t> q0(N), q1(N);
+    std::vector<uint16_t> s0(lay.n_blocks), s1(lay.n_blocks);
+    cpu_quantize_q8_slab(src0.data(), q0.data(), s0.data(), N);
+    cpu_quantize_q8_slab(src1.data(), q1.data(), s1.data(), N);
+
+    // Block 0: exact zero & tiny underflow produce scale 0 and finite zeros
+    CHECK(s0[0] == 0u);
+    CHECK(s1[0] == 0u);
+    std::vector<float> dq0(N), dq1(N);
+    cpu_dequantize_q8_slab(q0.data(), s0.data(), dq0.data(), N);
+    cpu_dequantize_q8_slab(q1.data(), s1.data(), dq1.data(), N);
+    for (size_t i = 0u; i < N; ++i) {
+        CHECK(std::isfinite(dq0[i]));
+        CHECK(std::isfinite(dq1[i]));
+    }
+    // Sanitized NaN/Inf in block 2 produced 0
+    CHECK(q0[65] == 0);
+    CHECK(q0[66] == 0);
+
+    // Sum Q8 slabs in fixed rank order and verify tight RMSE & relative error on normal + tail blocks
+    std::vector<float> ar_q8(N, 0.0f);
+    const int8_t* qptrs[2]    = {q0.data(), q1.data()};
+    const uint16_t* sptrs[2]  = {s0.data(), s1.data()};
+    cpu_allreduce_sum_q8_slabs(qptrs, sptrs, ar_q8.data(), N);
+
+    double sq_err = 0.0;
+    double sq_ref = 0.0;
+    size_t checked = 0u;
+    for (size_t i = 32u; i < N; ++i) {
+        if (i >= 64u && i < 96u) continue; // skip intentional 1e8/NaN/Inf block
+        const float exact = src0[i] + src1[i];
+        const float diff  = ar_q8[i] - exact;
+        sq_err += static_cast<double>(diff) * diff;
+        sq_ref += static_cast<double>(exact) * exact;
+        ++checked;
+        CHECK(ar_q8[i] == doctest::Approx(dq0[i] + dq1[i]).epsilon(1e-6));
+    }
+    const double rmse     = std::sqrt(sq_err / static_cast<double>(checked));
+    const double rel_l2   = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
+    CHECK(rmse < 2e-2);
+    CHECK(rel_l2 < 1e-2);
+}

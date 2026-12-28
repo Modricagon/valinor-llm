@@ -98,6 +98,7 @@ bool AutoTuneCandidate::operator==(const AutoTuneCandidate& o) const noexcept {
     if (draft_n_max != o.draft_n_max ||
         suffix_lookup_depth != o.suffix_lookup_depth ||
         gemm_split_k != o.gemm_split_k ||
+        tp_q8_prefill_threshold != o.tp_q8_prefill_threshold ||
         !approx_eq(tree_alpha, o.tree_alpha) ||
         !approx_eq(tree_min_p, o.tree_min_p) ||
         shard_weights.size() != o.shard_weights.size()) {
@@ -120,6 +121,7 @@ std::string AutoTuneCandidate::compact_label() const {
         << " suf=" << suffix_lookup_depth
         << " sk=" << gemm_split_k;
     if (shard_weights.size() >= 2u) {
+        oss << " q8tp=" << tp_q8_prefill_threshold;
         oss << " tp=[";
         for (size_t i = 0u; i < shard_weights.size(); ++i) {
             if (i > 0u) oss << ',';
@@ -148,8 +150,11 @@ core::TunedProfile build_tuned_profile(
     if (cfg.has_suffix_drafter) {
         prof.suffix_lookup_depth = winner.candidate.suffix_lookup_depth;
     }
-    if (cfg.world_size >= 2u && winner.candidate.shard_weights.size() == cfg.world_size) {
-        prof.shard_weights = winner.candidate.shard_weights;
+    if (cfg.world_size >= 2u) {
+        prof.tp_q8_prefill_threshold = winner.candidate.tp_q8_prefill_threshold;
+        if (winner.candidate.shard_weights.size() == cfg.world_size) {
+            prof.shard_weights = winner.candidate.shard_weights;
+        }
     }
     prof.baseline_decode_tps = baseline.metrics.decode_tok_s;
     prof.tuned_decode_tps    = winner.metrics.decode_tok_s;
@@ -229,7 +234,11 @@ core::Result<AutoTuneReport> run_auto_tune(
             return true;
         }
         if (std::abs(a.metrics.decode_tok_s - b.metrics.decode_tok_s) <= b.metrics.decode_tok_s * 0.0001) {
-            return a.metrics.p50_ms < b.metrics.p50_ms;
+            const double p50_tol = std::max(1e-6, std::abs(b.metrics.p50_ms) * 0.0001);
+            if (std::abs(a.metrics.p50_ms - b.metrics.p50_ms) > p50_tol) {
+                return a.metrics.p50_ms < b.metrics.p50_ms;
+            }
+            return a.metrics.ttft_ms < b.metrics.ttft_ms;
         }
         return false;
     };
@@ -346,7 +355,7 @@ core::Result<AutoTuneReport> run_auto_tune(
         sweep_axis("suffix_depth", cands);
     }
 
-    // 5. Axis 6: Asymmetric N-GPU TP shard balance (when world_size >= 2)
+    // 5. Axis 6: Asymmetric N-GPU TP shard balance & Q8 prefill AllReduce threshold (when world_size >= 2)
     if (cfg.world_size >= 2u) {
         const auto shard_grid = build_tp_shard_candidates(best.candidate.shard_weights, cfg.world_size);
         std::vector<AutoTuneCandidate> cands;
@@ -356,6 +365,18 @@ core::Result<AutoTuneReport> run_auto_tune(
             cands.push_back(std::move(c));
         }
         sweep_axis("tp_shard_balance", cands);
+
+        const std::vector<int32_t> q8_grid = !cfg.grid_tp_q8_prefill_threshold.empty()
+                                                 ? cfg.grid_tp_q8_prefill_threshold
+                                                 : (cfg.quick_mode ? std::vector<int32_t>{0, 64, 128}
+                                                                   : std::vector<int32_t>{0, 64, 128, 256});
+        std::vector<AutoTuneCandidate> q8_cands;
+        for (int32_t thresh : q8_grid) {
+            auto c = best.candidate;
+            c.tp_q8_prefill_threshold = thresh;
+            q8_cands.push_back(std::move(c));
+        }
+        sweep_axis("tp_q8_prefill_threshold", q8_cands);
     }
 
     // Compute per-trial speedup vs baseline and sort ranked report
@@ -377,7 +398,10 @@ core::Result<AutoTuneReport> run_auto_tune(
                              if (std::abs(a.metrics.decode_tok_s - b.metrics.decode_tok_s) > 1e-6) {
                                  return a.metrics.decode_tok_s > b.metrics.decode_tok_s;
                              }
-                             return a.metrics.p50_ms < b.metrics.p50_ms;
+                             if (std::abs(a.metrics.p50_ms - b.metrics.p50_ms) > 1e-6) {
+                                 return a.metrics.p50_ms < b.metrics.p50_ms;
+                             }
+                             return a.metrics.ttft_ms < b.metrics.ttft_ms;
                          }
                          return a.trial_index < b.trial_index;
                      });
@@ -478,6 +502,7 @@ std::string auto_tune_report_to_json(const AutoTuneReport& r) {
                 {"tree_min_p", t.candidate.tree_min_p},
                 {"suffix_lookup_depth", t.candidate.suffix_lookup_depth},
                 {"gemm_split_k", t.candidate.gemm_split_k},
+                {"tp_q8_prefill_threshold", t.candidate.tp_q8_prefill_threshold},
                 {"shard_weights", t.candidate.shard_weights},
             }},
         };

@@ -70,7 +70,8 @@ public:
         runtime::TpWorld& tp_world,
         std::span<float* const> rank_partials_f32,
         uint32_t T,
-        uint32_t hidden_size);
+        uint32_t hidden_size,
+        uint32_t q8_prefill_threshold = 0u);
 
     [[nodiscard]] const DenseFfnConfig&  config() const noexcept { return cfg_; }
     [[nodiscard]] const DenseFfnWeights& weights() const noexcept { return weights_; }

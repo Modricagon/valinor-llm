@@ -29,8 +29,9 @@ struct AutoTuneCandidate {
     int32_t             draft_n_max         = 15;
     double              tree_alpha          = 0.7;
     double              tree_min_p          = 0.02;
-    int32_t             suffix_lookup_depth = 8;
-    int32_t             gemm_split_k        = 0;
+    int32_t             suffix_lookup_depth     = 8;
+    int32_t             gemm_split_k            = 0;
+    int32_t             tp_q8_prefill_threshold = 64;
     std::vector<double> shard_weights;
 
     [[nodiscard]] bool operator==(const AutoTuneCandidate& o) const noexcept;
@@ -83,6 +84,7 @@ struct AutoTuneConfig {
     std::vector<double>   grid_tree_min_p;
     std::vector<int32_t>  grid_suffix_depth;
     std::vector<int32_t>  grid_gemm_split_k;
+    std::vector<int32_t>  grid_tp_q8_prefill_threshold;
 };
 
 struct AutoTuneReport {
