@@ -61,6 +61,50 @@ void RadixPrefixTree::attach_kv_manager(PagedKvManager* kv_manager) {
     }
 }
 
+RadixPrefixTree::Node* RadixPrefixTree::find_exact_child(
+    Node* parent,
+    std::span<const int32_t> blk_span,
+    uint64_t* collisions) const noexcept {
+    constexpr uint32_t kBs = kernels::kKvBlockSize;
+    const uint64_t     h   = hash_fn_(blk_span);
+    auto it = parent->children.find(h);
+    if (it == parent->children.end()) {
+        return nullptr;
+    }
+    for (const auto& cand_ptr : it->second) {
+        if (std::memcmp(cand_ptr->tokens.data(), blk_span.data(), kBs * sizeof(int32_t)) == 0) {
+            return cand_ptr.get();
+        }
+        if (collisions != nullptr) {
+            ++(*collisions);
+        }
+    }
+    return nullptr;
+}
+
+bool RadixPrefixTree::find_exact_path(
+    std::span<const int32_t> tokens,
+    std::vector<Node*>& out_path) const {
+    constexpr uint32_t kBs = kernels::kKvBlockSize;
+    const uint32_t n_blocks = static_cast<uint32_t>(tokens.size() / kBs);
+    if (n_blocks == 0u) {
+        return false;
+    }
+    out_path.clear();
+    out_path.reserve(n_blocks);
+    Node* cur = root_.get();
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        const auto blk_span = tokens.subspan(static_cast<size_t>(b) * kBs, kBs);
+        Node* found = find_exact_child(cur, blk_span);
+        if (found == nullptr) {
+            return false;
+        }
+        out_path.push_back(found);
+        cur = found;
+    }
+    return true;
+}
+
 PrefixMatchResult RadixPrefixTree::match_prefix(std::span<const int32_t> tokens) {
     ++stats_.match_calls;
 
@@ -77,22 +121,7 @@ PrefixMatchResult RadixPrefixTree::match_prefix(std::span<const int32_t> tokens)
     Node* cur = root_.get();
     for (uint32_t b = 0u; b < n_blocks; ++b) {
         const auto blk_span = tokens.subspan(static_cast<size_t>(b) * kBs, kBs);
-        const uint64_t h    = hash_fn_(blk_span);
-        auto it = cur->children.find(h);
-        if (it == cur->children.end()) {
-            break;
-        }
-
-        Node* found = nullptr;
-        for (const auto& cand_ptr : it->second) {
-            const bool exact_eq =
-                std::memcmp(cand_ptr->tokens.data(), blk_span.data(), kBs * sizeof(int32_t)) == 0;
-            if (exact_eq) {
-                found = cand_ptr.get();
-                break;
-            }
-            ++stats_.hash_collisions_seen;
-        }
+        Node* found = find_exact_child(cur, blk_span, &stats_.hash_collisions_seen);
         if (found == nullptr) {
             break;
         }
@@ -144,6 +173,104 @@ PrefixMatchResult RadixPrefixTree::match_prefix(std::span<const int32_t> tokens)
     return res;
 }
 
+uint32_t RadixPrefixTree::peek_prefix_match_tokens(std::span<const int32_t> tokens) const noexcept {
+    constexpr uint32_t kBs = kernels::kKvBlockSize;
+    const uint32_t n_blocks = static_cast<uint32_t>(tokens.size() / kBs);
+    if (n_blocks == 0u) {
+        return 0u;
+    }
+
+    std::vector<const Node*> matched_nodes;
+    matched_nodes.reserve(n_blocks);
+
+    Node* cur = root_.get();
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        const auto blk_span = tokens.subspan(static_cast<size_t>(b) * kBs, kBs);
+        Node* found = find_exact_child(cur, blk_span);
+        if (found == nullptr) {
+            break;
+        }
+        if (kv_manager_ != nullptr && found->full_block_id >= 0 &&
+            kv_manager_->full_block_generation(found->full_block_id) != found->full_gen) {
+            break;
+        }
+        matched_nodes.push_back(found);
+        cur = found;
+    }
+
+    const uint32_t matched_tokens = static_cast<uint32_t>(matched_nodes.size()) * kBs;
+    if (matched_tokens == 0u) {
+        return 0u;
+    }
+    if (kv_manager_ != nullptr && kv_manager_->config().has_swa_layers()) {
+        const uint32_t swa_win   = kv_manager_->config().swa_window;
+        const uint32_t first_tok = (matched_tokens > swa_win) ? (matched_tokens - swa_win) : 0u;
+        const uint32_t first_blk = first_tok / kBs;
+        for (size_t b = first_blk; b < matched_nodes.size(); ++b) {
+            const Node* node = matched_nodes[b];
+            if (node->swa_block_id < 0 ||
+                kv_manager_->swa_block_generation(node->swa_block_id) != node->swa_gen) {
+                return 0u;
+            }
+        }
+    }
+    return matched_tokens;
+}
+
+core::Status RadixPrefixTree::pin_prefix(std::span<const int32_t> tokens) {
+    std::vector<Node*> path;
+    if (!find_exact_path(tokens, path)) {
+        return core::Status::Error(core::ErrorCode::NotFound, "pin_prefix: prefix not present in tree");
+    }
+    if (path.back()->pinned_leaf) {
+        return core::Status::Ok();
+    }
+
+    path.back()->pinned_leaf = true;
+    ++pinned_prefix_count_;
+    for (Node* n : path) {
+        if (n->pin_refs == 0u && kv_manager_ != nullptr) {
+            if (n->full_block_id >= 0) {
+                (void)kv_manager_->pin_block(n->full_block_id);
+            }
+            if (n->swa_block_id >= 0 &&
+                kv_manager_->swa_block_generation(n->swa_block_id) == n->swa_gen) {
+                (void)kv_manager_->pin_swa_block(n->swa_block_id);
+            }
+        }
+        ++n->pin_refs;
+    }
+    return core::Status::Ok();
+}
+
+core::Status RadixPrefixTree::unpin_prefix(std::span<const int32_t> tokens) {
+    std::vector<Node*> path;
+    if (!find_exact_path(tokens, path) || !path.back()->pinned_leaf) {
+        return core::Status::Ok();
+    }
+
+    path.back()->pinned_leaf = false;
+    --pinned_prefix_count_;
+    for (Node* n : path) {
+        --n->pin_refs;
+        if (n->pin_refs == 0u && kv_manager_ != nullptr) {
+            if (n->full_block_id >= 0) {
+                (void)kv_manager_->unpin_block(n->full_block_id);
+            }
+            if (n->swa_block_id >= 0 &&
+                kv_manager_->swa_block_generation(n->swa_block_id) == n->swa_gen) {
+                (void)kv_manager_->unpin_swa_block(n->swa_block_id);
+            }
+        }
+    }
+    return core::Status::Ok();
+}
+
+bool RadixPrefixTree::is_prefix_pinned(std::span<const int32_t> tokens) const noexcept {
+    std::vector<Node*> path;
+    return find_exact_path(tokens, path) && path.back()->pinned_leaf;
+}
+
 core::Status RadixPrefixTree::insert_prefix(
     std::span<const int32_t> tokens,
     std::span<const int32_t> full_block_ids,
@@ -189,6 +316,9 @@ core::Status RadixPrefixTree::insert_prefix(
                         found->swa_block_id = swa_blk;
                         found->swa_gen      = new_gen;
                         (void)kv_manager_->mark_swa_block_cached(swa_blk);
+                        if (found->pin_refs > 0u) {
+                            (void)kv_manager_->pin_swa_block(swa_blk);
+                        }
                     }
                 }
             }
@@ -247,6 +377,9 @@ void RadixPrefixTree::detach_and_unmark_subtree(
     node->children.clear();
 
     if (node != root_.get()) {
+        if (node->pinned_leaf && pinned_prefix_count_ > 0u) {
+            --pinned_prefix_count_;
+        }
         if (node->full_block_id >= 0) {
             auto bit = block_to_node_.find(node->full_block_id);
             if (bit != block_to_node_.end() && bit->second == node) {
@@ -274,7 +407,7 @@ void RadixPrefixTree::collect_evictable_leaves(Node* node, std::vector<Node*>& o
             collect_evictable_leaves(child.get(), out);
         }
     }
-    if (!has_children && node != root_.get()) {
+    if (!has_children && node != root_.get() && node->pin_refs == 0u) {
         const bool unreferenced = (kv_manager_ == nullptr) ||
                                   (node->full_block_id < 0) ||
                                   (kv_manager_->block_ref_count(node->full_block_id) == 0u);
@@ -335,7 +468,8 @@ void RadixPrefixTree::on_block_evicted(int32_t full_block_id) {
 void RadixPrefixTree::clear() {
     detach_and_unmark_subtree(root_.get());
     block_to_node_.clear();
-    node_count_ = 0u;
+    node_count_          = 0u;
+    pinned_prefix_count_ = 0u;
 }
 
 RadixTreeStats RadixPrefixTree::stats() const noexcept {

@@ -4,6 +4,7 @@
 #include "toy_gguf_gen.hpp"
 #include "valinor/core/gguf.hpp"
 #include "valinor/engine/hooks.hpp"
+#include "valinor/engine/kv/kv_snapshot.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/models/muse_glimmer.hpp"
 #include "valinor/engine/parity.hpp"
@@ -930,4 +931,153 @@ TEST_CASE("WP1B.3 Multi-Slot Batched Decode (B=4, B=8): Exact Greedy Parity vs S
     run_batched_parity(/*n_ranks=*/2u, /*B=*/4u, /*enable_graphs=*/true,  /*use_prefill_slice=*/false);
     run_batched_parity(/*n_ranks=*/2u, /*B=*/8u, /*enable_graphs=*/true,  /*use_prefill_slice=*/false);
     run_batched_parity(/*n_ranks=*/2u, /*B=*/4u, /*enable_graphs=*/false, /*use_prefill_slice=*/false);
+}
+
+TEST_CASE("WP1B.4 GPU KV Export -> Clear -> Import Exact Greedy Parity (1x & --tp-same-gpu 2, F16/F16 & Q8/Q4, SWA)") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = e2e_temp_dir() / "toy_muse_kv_snapshot.gguf";
+
+    ToyMuseConfig tcfg{};
+    tcfg.swa_window = 32u; // Exercises BOTH Full-Attention AND wrapped SWA tail blocks!
+    REQUIRE(write_toy_muse_gguf(gguf_path, tcfg).ok());
+
+    // 52-token prompt (> swa_window=32 -> SWA ring wraps; 3 complete 16-token blocks = 48 + 4 tail tokens)
+    std::vector<int32_t> prompt(52u);
+    for (size_t i = 0u; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<int32_t>((i * 19 + 7) % 500);
+    }
+
+    using KDt = kernels::KvDtype;
+    struct SnapshotCase {
+        const char*  label;
+        uint32_t     n_ranks;
+        KDt          k_dt;
+        KDt          v_dt;
+    };
+    const std::vector<SnapshotCase> cases = {
+        {"1x F16/F16 + SWA",           1u, KDt::F16, KDt::F16},
+        {"1x Q8/Q4 + SWA",             1u, KDt::Q8,  KDt::Q4},
+        {"TP=2 same-gpu F16/F16 + SWA", 2u, KDt::F16, KDt::F16},
+        {"TP=2 same-gpu Q8/Q4 + SWA",   2u, KDt::Q8,  KDt::Q4},
+    };
+
+    for (const auto& sc : cases) {
+        CAPTURE(sc.label);
+        auto runner = make_muse_glimmer_runner();
+        EngineLoadConfig lcfg{};
+        lcfg.model_path          = gguf_path;
+        lcfg.world               = (sc.n_ranks == 1u)
+                                       ? WorldConfig::single_gpu(dev, arch)
+                                       : WorldConfig::same_gpu_virtual_world(dev, sc.n_ranks, arch);
+        lcfg.max_ctx             = 256u;
+        lcfg.kv_k_dtype          = sc.k_dt;
+        lcfg.kv_v_dtype          = sc.v_dt;
+        lcfg.enable_graphs       = true;
+        lcfg.capture_full_logits = true;
+        REQUIRE_MESSAGE(runner->load(lcfg).ok(), "runner load failed");
+
+        // 1. Cold baseline: prefill(52) + 8 greedy tokens
+        SamplingConfig greedy{};
+        greedy.temperature = 0.0f;
+
+        ForwardRequest pre_cold{};
+        pre_cold.seq_id           = 1u;
+        pre_cold.tokens           = prompt;
+        pre_cold.sampling         = greedy;
+        pre_cold.use_prefix_cache = true;
+        auto cold_pre = runner->prefill(pre_cold);
+        REQUIRE_MESSAGE(cold_pre.ok(), cold_pre.status().to_string());
+        CHECK(cold_pre.value().prefix_matched_tokens == 0u);
+        CHECK(cold_pre.value().prefilled_tokens == 52u);
+
+        // Export 48-token prefix KV snapshot across all ranks inside HotLoopGuard (ZERO mid-loop hipMalloc!)
+        HotLoopGuard::reset_violation_count();
+        kv::KvPrefixSnapshot exported_snap{};
+        {
+            HotLoopGuard guard;
+            auto exp_res = runner->export_prefix_kv(1u, std::span<const int32_t>(prompt.data(), 48u));
+            REQUIRE_MESSAGE(exp_res.ok(), exp_res.status().to_string());
+            exported_snap = std::move(exp_res.value());
+        }
+        CHECK(HotLoopGuard::violation_count() == 0u);
+        CHECK(exported_snap.tokens.size() == 48u);
+        CHECK(exported_snap.num_full_blocks == 3u);
+        CHECK(exported_snap.num_swa_blocks >= 2u);
+        CHECK(exported_snap.rank_payloads.size() == sc.n_ranks);
+
+        // Finish cold 8-token greedy generation baseline
+        std::vector<int32_t> cold_tokens;
+        int32_t tok = cold_pre.value().next_token;
+        cold_tokens.push_back(tok);
+        for (uint32_t step = 1u; step < 8u; ++step) {
+            ForwardRequest dec{};
+            dec.seq_id   = 1u;
+            dec.tokens   = std::span<const int32_t>(&tok, 1u);
+            dec.sampling = greedy;
+            auto dout    = runner->decode_step(dec);
+            REQUIRE_MESSAGE(dout.ok(), dout.status().to_string());
+            tok = dout.value().next_token;
+            cold_tokens.push_back(tok);
+        }
+
+        // 2. Round-trip through cryptographic .valkv binary serialization!
+        auto bin = kv::serialize_valkv(exported_snap, /*pinned=*/true, /*last_access=*/1770000000LL);
+        REQUIRE(bin.ok());
+        const auto fp = runner->kv_cache_fingerprint();
+        auto restored_res = kv::deserialize_valkv(bin.value(), &fp);
+        REQUIRE_MESSAGE(restored_res.ok(), restored_res.status().to_string());
+
+        // 3. Completely wipe VRAM KV & RadixPrefixTree!
+        runner->clear_kv();
+        runner->clear_prefix_cache();
+        CHECK(runner->match_vram_prefix_tokens(prompt) == 0u);
+
+        // Verify wrong-fingerprint snapshot is strictly rejected!
+        auto bad_snap = restored_res.value();
+        bad_snap.fingerprint.kv_k_dtype = (sc.k_dt == KDt::F16) ? KDt::Q8 : KDt::F16;
+        CHECK_FALSE(runner->import_prefix_kv(bad_snap, false).ok());
+
+        // 4. Import snapshot back into fresh VRAM pages (pinned in RadixPrefixTree) inside HotLoopGuard!
+        HotLoopGuard::reset_violation_count();
+        {
+            HotLoopGuard guard;
+            auto imp_st = runner->import_prefix_kv(restored_res.value(), /*pin_in_radix=*/true);
+            REQUIRE_MESSAGE(imp_st.ok(), imp_st.to_string());
+        }
+        CHECK(HotLoopGuard::violation_count() == 0u);
+        CHECK(runner->match_vram_prefix_tokens(prompt) == 48u);
+
+        // 5. Prefill(52) + 8 greedy decode steps -> MUST reuse all 48 cached prefix tokens (0 re-prefill!)
+        //    and match cold_tokens with 100% BIT-EXACT greedy parity!
+        ForwardRequest pre_warm{};
+        pre_warm.seq_id           = 2u;
+        pre_warm.tokens           = prompt;
+        pre_warm.sampling         = greedy;
+        pre_warm.use_prefix_cache = true;
+        auto warm_pre = runner->prefill(pre_warm);
+        REQUIRE_MESSAGE(warm_pre.ok(), warm_pre.status().to_string());
+        CHECK(warm_pre.value().prefix_matched_tokens == 48u);
+        CHECK(warm_pre.value().prefilled_tokens == 4u);
+
+        std::vector<int32_t> warm_tokens;
+        tok = warm_pre.value().next_token;
+        warm_tokens.push_back(tok);
+        for (uint32_t step = 1u; step < 8u; ++step) {
+            ForwardRequest dec{};
+            dec.seq_id   = 2u;
+            dec.tokens   = std::span<const int32_t>(&tok, 1u);
+            dec.sampling = greedy;
+            auto dout    = runner->decode_step(dec);
+            REQUIRE_MESSAGE(dout.ok(), dout.status().to_string());
+            tok = dout.value().next_token;
+            warm_tokens.push_back(tok);
+        }
+
+        CHECK_MESSAGE(warm_tokens == cold_tokens, "Restored KV snapshot greedy mismatch for " << sc.label);
+
+        // Unpin cleanly & verify clear works
+        CHECK(runner->unpin_vram_prefix(std::span<const int32_t>(prompt.data(), 48u)).ok());
+        runner->free_seq(2u);
+    }
 }

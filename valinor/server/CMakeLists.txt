@@ -7,6 +7,7 @@ add_library(valinor_server_core STATIC
     src/api_keys.cpp
     src/reconfigure.cpp
     src/memd_client.cpp
+    src/conversation_cache.cpp
     src/protocol.cpp
     src/scheduler.cpp
     src/http_server.cpp

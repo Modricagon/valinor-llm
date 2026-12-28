@@ -1,8 +1,10 @@
 #pragma once
 
 #include "valinor/core/result.hpp"
+#include "valinor/core/sha256.hpp"
 #include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/hooks.hpp"
+#include "valinor/engine/kv/kv_snapshot.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/vocab/tokenizer.hpp"
 
@@ -164,6 +166,19 @@ public:
         vt.total_vram_used_bytes     = 64ull * 1024ull * 1024ull;
         vt.total_vram_capacity_bytes = 16384ull * 1024ull * 1024ull;
         rank_vram_.push_back(vt);
+
+        kv_fp_.model_fingerprint    = core::Sha256::hash_hex("Mock-Muse-CPU-v1");
+        kv_fp_.architecture         = spec_.architecture;
+        kv_fp_.n_layers             = spec_.n_layers;
+        kv_fp_.n_head_kv            = spec_.n_head_kv;
+        kv_fp_.head_dim             = spec_.head_dim;
+        kv_fp_.block_size           = engine::kernels::kKvBlockSize;
+        kv_fp_.swa_window           = 0u;
+        kv_fp_.kv_k_dtype           = engine::kernels::KvDtype::F16;
+        kv_fp_.kv_v_dtype           = engine::kernels::KvDtype::F16;
+        kv_fp_.world_size           = 1u;
+        kv_fp_.tp_shard_hash        = core::Sha256::hash_hex("mock-tp-1");
+        kv_fp_.cache_format_version = engine::kv::kValkvFormatVersion;
     }
 
     void set_scripted_tokens(std::vector<int32_t> tokens) {
@@ -243,24 +258,20 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         seq_cursors_[req.seq_id] = 0u;
         seq_lens_[req.seq_id]    = static_cast<uint32_t>(req.tokens.size());
+        seq_tokens_[req.seq_id].assign(req.tokens.begin(), req.tokens.end());
 
-        // Compute multi-turn prefix reuse against cached_prefix_ (at 16-token block granularity)
+        // Compute multi-turn prefix reuse against vram_prefixes_ (at 16-token block granularity)
         uint32_t matched = 0u;
-        if (req.use_prefix_cache && !cached_prefix_.empty()) {
-            const size_t common_lim = std::min(cached_prefix_.size(), req.tokens.size());
-            size_t       i          = 0u;
-            while (i < common_lim && cached_prefix_[i] == req.tokens[i]) {
-                ++i;
-            }
-            matched = static_cast<uint32_t>((i / 16u) * 16u);
+        if (req.use_prefix_cache) {
+            matched = match_vram_prefix_locked(req.tokens);
             if (matched > 0u) {
                 ++prompt_cache_hits_;
                 prefix_reused_total_ += matched;
             }
         }
         if (req.use_prefix_cache && req.tokens.size() >= 16u) {
-            cached_prefix_.assign(req.tokens.begin(), req.tokens.end());
-            prompt_cache_entries_ = 1u;
+            const size_t aligned = (req.tokens.size() / 16u) * 16u;
+            insert_vram_prefix_locked(req.tokens.subspan(0u, aligned), false);
         }
 
         const int32_t next_tok = pick_next_token_locked(req.seq_id, req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
@@ -273,6 +284,8 @@ public:
 
         prefill_tokens_total_ += req.tokens.size();
         kv_blocks_used_        = static_cast<uint32_t>((req.tokens.size() + 15u) / 16u);
+        last_prefilled_tokens.store(static_cast<uint32_t>(req.tokens.size()) - matched, std::memory_order_release);
+        last_prefix_matched.store(matched, std::memory_order_release);
 
         engine::StepOutput out{};
         out.prefix_matched_tokens = matched;
@@ -310,16 +323,9 @@ public:
         if (cur == 0u) {
             seq_cursors_[req.seq_id] = 0u;
             seq_lens_[req.seq_id]    = 0u;
-            if (req.use_prefix_cache && !cached_prefix_.empty()) {
-                const size_t common_lim = std::min(cached_prefix_.size(), req.full_prompt_tokens.size());
-                size_t i = 0u;
-                while (i < common_lim && cached_prefix_[i] == req.full_prompt_tokens[i]) {
-                    ++i;
-                }
-                matched = static_cast<uint32_t>((i / 16u) * 16u);
-                if (matched >= total_len && total_len > 0u) {
-                    matched = ((total_len - 1u) / 16u) * 16u;
-                }
+            seq_tokens_[req.seq_id].assign(req.full_prompt_tokens.begin(), req.full_prompt_tokens.end());
+            if (req.use_prefix_cache) {
+                matched = match_vram_prefix_locked(req.full_prompt_tokens);
                 if (matched > 0u) {
                     ++prompt_cache_hits_;
                     prefix_reused_total_ += matched;
@@ -338,8 +344,8 @@ public:
 
         const bool completed = (new_cur >= total_len);
         if (completed && req.use_prefix_cache && req.full_prompt_tokens.size() >= 16u) {
-            cached_prefix_.assign(req.full_prompt_tokens.begin(), req.full_prompt_tokens.end());
-            prompt_cache_entries_ = 1u;
+            const size_t aligned = (req.full_prompt_tokens.size() / 16u) * 16u;
+            insert_vram_prefix_locked(req.full_prompt_tokens.subspan(0u, aligned), false);
         }
 
         engine::PrefillSliceOutput out{};
@@ -481,9 +487,10 @@ public:
 
     void clear_kv() noexcept override {
         std::lock_guard<std::mutex> lk(mu_);
-        cached_prefix_.clear();
+        vram_prefixes_.clear();
         seq_cursors_.clear();
         seq_lens_.clear();
+        seq_tokens_.clear();
         prompt_cache_entries_ = 0u;
         kv_blocks_used_       = 0u;
         clear_kv_calls.fetch_add(1u, std::memory_order_relaxed);
@@ -491,7 +498,7 @@ public:
 
     void clear_prefix_cache() noexcept override {
         std::lock_guard<std::mutex> lk(mu_);
-        cached_prefix_.clear();
+        vram_prefixes_.clear();
         prompt_cache_entries_ = 0u;
         clear_prefix_calls.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -501,8 +508,84 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             seq_cursors_.erase(seq_id);
             seq_lens_.erase(seq_id);
+            seq_tokens_.erase(seq_id);
         }
         free_seq_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] engine::kv::KvCacheFingerprint kv_cache_fingerprint() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return kv_fp_;
+    }
+
+    [[nodiscard]] uint32_t match_vram_prefix_tokens(std::span<const int32_t> tokens) const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return match_vram_prefix_locked(tokens);
+    }
+
+    [[nodiscard]] core::Result<engine::kv::KvPrefixSnapshot> export_prefix_kv(
+        uint32_t /*seq_id*/,
+        std::span<const int32_t> tokens) override {
+        const size_t aligned = (tokens.size() / 16u) * 16u;
+        if (aligned == 0u) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "mock export: shorter than 16 tokens");
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        export_prefix_calls.fetch_add(1u, std::memory_order_relaxed);
+        engine::kv::KvPrefixSnapshot snap{};
+        snap.fingerprint           = kv_fp_;
+        snap.tokens.assign(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(aligned));
+        snap.num_full_blocks       = static_cast<uint32_t>(aligned / 16u);
+        snap.num_swa_blocks        = 0u;
+        snap.swa_start_logical_blk = 0u;
+        // Deterministic 64 bytes per KV block derived from token IDs
+        std::vector<uint8_t> blob(static_cast<size_t>(snap.num_full_blocks) * 64u, 0u);
+        for (size_t i = 0u; i < snap.tokens.size(); ++i) {
+            const uint32_t t = static_cast<uint32_t>(snap.tokens[i]);
+            blob[i * 4u + 0u] = static_cast<uint8_t>(t & 0xFFu);
+            blob[i * 4u + 1u] = static_cast<uint8_t>((t >> 8u) & 0xFFu);
+            blob[i * 4u + 2u] = static_cast<uint8_t>((t >> 16u) & 0xFFu);
+            blob[i * 4u + 3u] = static_cast<uint8_t>((t >> 24u) & 0xFFu);
+        }
+        snap.rank_payloads.push_back(std::move(blob));
+        return snap;
+    }
+
+    [[nodiscard]] core::Status import_prefix_kv(
+        const engine::kv::KvPrefixSnapshot& snap,
+        bool pin_in_radix = false) override {
+        if (auto st = snap.validate(); !st.ok()) {
+            return st;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (snap.fingerprint != kv_fp_) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "mock import: fingerprint mismatch");
+        }
+        insert_vram_prefix_locked(snap.tokens, pin_in_radix);
+        import_prefix_calls.fetch_add(1u, std::memory_order_relaxed);
+        return core::Status::Ok();
+    }
+
+    [[nodiscard]] core::Status pin_vram_prefix(std::span<const int32_t> tokens) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t aligned = (tokens.size() / 16u) * 16u;
+        if (aligned == 0u) {
+            return core::Status::Ok();
+        }
+        insert_vram_prefix_locked(tokens.subspan(0u, aligned), true);
+        pin_vram_calls.fetch_add(1u, std::memory_order_relaxed);
+        return core::Status::Ok();
+    }
+
+    [[nodiscard]] core::Status unpin_vram_prefix(std::span<const int32_t> tokens) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t aligned = (tokens.size() / 16u) * 16u;
+        for (auto& [toks, pinned] : vram_prefixes_) {
+            if (toks.size() == aligned && std::equal(toks.begin(), toks.end(), tokens.begin())) {
+                pinned = false;
+            }
+        }
+        return core::Status::Ok();
     }
 
     void set_graphs_enabled(bool enabled) noexcept override {
@@ -582,8 +665,51 @@ public:
     std::atomic<uint32_t> loop_count{1u};
     std::atomic<bool>     drafter_attached{false};
     std::atomic<uint64_t> tree_config_updates{0u};
+    std::atomic<uint64_t> export_prefix_calls{0u};
+    std::atomic<uint64_t> import_prefix_calls{0u};
+    std::atomic<uint64_t> pin_vram_calls{0u};
+    std::atomic<uint32_t> last_prefilled_tokens{0u};
+    std::atomic<uint32_t> last_prefix_matched{0u};
 
 private:
+    uint32_t match_vram_prefix_locked(std::span<const int32_t> tokens) const noexcept {
+        if (tokens.size() <= 16u || vram_prefixes_.empty()) {
+            return 0u;
+        }
+        uint32_t best = 0u;
+        for (const auto& [cached, pinned] : vram_prefixes_) {
+            (void)pinned;
+            const size_t lim = std::min(cached.size(), tokens.size());
+            size_t i = 0u;
+            while (i < lim && cached[i] == tokens[i]) {
+                ++i;
+            }
+            uint32_t m = static_cast<uint32_t>((i / 16u) * 16u);
+            if (m == tokens.size() && m >= 16u) {
+                m -= 16u;
+            }
+            if (m > best) {
+                best = m;
+            }
+        }
+        return best;
+    }
+
+    void insert_vram_prefix_locked(std::span<const int32_t> aligned_tokens, bool pinned) {
+        if (aligned_tokens.size() < 16u) {
+            return;
+        }
+        for (auto& [toks, p] : vram_prefixes_) {
+            if (toks.size() == aligned_tokens.size() &&
+                std::equal(toks.begin(), toks.end(), aligned_tokens.begin())) {
+                p = p || pinned;
+                return;
+            }
+        }
+        vram_prefixes_.emplace_back(
+            std::vector<int32_t>(aligned_tokens.begin(), aligned_tokens.end()), pinned);
+        prompt_cache_entries_ = static_cast<uint64_t>(vram_prefixes_.size());
+    }
     static bool bitmask_allows(std::span<const uint32_t> mask, int32_t tok_id) noexcept {
         if (mask.empty()) {
             return true;
@@ -651,9 +777,11 @@ private:
     engine::ModelSpec                     spec_{};
     mutable std::mutex                    mu_;
     std::vector<int32_t>                  scripted_;
-    std::unordered_map<uint32_t, size_t>  seq_cursors_;
-    std::unordered_map<uint32_t, uint32_t> seq_lens_;
-    std::vector<int32_t>                  cached_prefix_;
+    std::unordered_map<uint32_t, size_t>               seq_cursors_;
+    std::unordered_map<uint32_t, uint32_t>             seq_lens_;
+    std::unordered_map<uint32_t, std::vector<int32_t>> seq_tokens_;
+    std::vector<std::pair<std::vector<int32_t>, bool>> vram_prefixes_;
+    engine::kv::KvCacheFingerprint                     kv_fp_{};
     std::vector<float>                    last_logits_;
     std::vector<engine::runtime::VramTelemetry> rank_vram_;
     engine::TreeConfig                    last_tree_cfg_{};

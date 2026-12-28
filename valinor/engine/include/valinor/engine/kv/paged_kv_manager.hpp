@@ -115,8 +115,11 @@ public:
     [[nodiscard]] core::Status          release_block(int32_t block_id);
     [[nodiscard]] core::Status          mark_block_cached(int32_t block_id);
     [[nodiscard]] core::Status          unmark_block_cached(int32_t block_id);
+    [[nodiscard]] core::Status          pin_block(int32_t block_id);
+    [[nodiscard]] core::Status          unpin_block(int32_t block_id);
     [[nodiscard]] uint32_t              block_ref_count(int32_t block_id) const noexcept;
     [[nodiscard]] bool                  is_block_cached(int32_t block_id) const noexcept;
+    [[nodiscard]] bool                  is_block_pinned(int32_t block_id) const noexcept;
     [[nodiscard]] uint64_t              full_block_generation(int32_t block_id) const noexcept;
 
     // --- Low-level SWA-pool ref-counted block primitives ---
@@ -125,7 +128,10 @@ public:
     [[nodiscard]] core::Status          release_swa_block(int32_t block_id);
     [[nodiscard]] core::Status          mark_swa_block_cached(int32_t block_id);
     [[nodiscard]] core::Status          unmark_swa_block_cached(int32_t block_id);
+    [[nodiscard]] core::Status          pin_swa_block(int32_t block_id);
+    [[nodiscard]] core::Status          unpin_swa_block(int32_t block_id);
     [[nodiscard]] uint32_t              swa_block_ref_count(int32_t block_id) const noexcept;
+    [[nodiscard]] bool                  is_swa_block_pinned(int32_t block_id) const noexcept;
     [[nodiscard]] uint64_t              swa_block_generation(int32_t block_id) const noexcept;
 
     // --- Sequence lifecycle & O(1) prefix sharing ---
@@ -166,6 +172,7 @@ public:
 private:
     struct BlockMeta {
         uint32_t active_refs = 0;
+        uint32_t pin_refs    = 0;
         bool     cached      = false;
         bool     in_free     = true;
         uint64_t lru_tick    = 0;

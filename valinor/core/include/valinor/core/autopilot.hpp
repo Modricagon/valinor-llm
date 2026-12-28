@@ -318,6 +318,7 @@ struct ParsedTpEnv {
     uint64_t drafter_header_hash = 0);
 
 [[nodiscard]] std::filesystem::path default_config_dir(const IEnvProvider& env);
+[[nodiscard]] std::filesystem::path default_data_dir(const IEnvProvider& env);
 
 [[nodiscard]] Result<TunedProfile> load_tuned_profile(
     const std::filesystem::path& path,

@@ -9,6 +9,7 @@
 #include "valinor/engine/vocab/tokenizer.hpp"
 #include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
+#include "valinor/server/conversation_cache.hpp"
 #include "valinor/server/output_parser.hpp"
 #include "valinor/server/protocol.hpp"
 #include "valinor/server/reconfigure.hpp"
@@ -132,7 +133,8 @@ public:
         RuntimeConfigStore* runtime_config,
         const core::IClock* clock = nullptr,
         std::shared_ptr<core::SystemHealthGuard> health_guard = nullptr,
-        const ApiKeyStore* api_keys = nullptr);
+        const ApiKeyStore* api_keys = nullptr,
+        std::shared_ptr<ConversationCacheManager> conversation_cache = nullptr);
 
     ~ServerScheduler();
 
@@ -219,6 +221,7 @@ private:
     void admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_t max_allowed_slots);
     bool try_start_slot(SlotContext& slot, QueuedJob& job, const RuntimeConfigSnapshot& rc);
     void step_prefill_slot(SlotContext& slot, bool use_bounded_slice, uint32_t slice_tokens);
+    void on_slot_prefill_complete(SlotContext& slot);
     void step_decode_slots(
         const std::vector<uint32_t>& decode_indices,
         const RuntimeConfigSnapshot& rc,
@@ -247,6 +250,7 @@ private:
     const core::IClock*                       clock_          = nullptr;
     std::shared_ptr<core::SystemHealthGuard>  health_guard_;
     const ApiKeyStore*                        api_keys_       = nullptr;
+    std::shared_ptr<ConversationCacheManager> cache_manager_;
     ParserFormat                              parser_format_  = ParserFormat::Plain;
 
     std::vector<SlotContext>                  slots_;

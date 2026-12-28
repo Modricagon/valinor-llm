@@ -7,6 +7,7 @@
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
+#include "valinor/server/conversation_cache.hpp"
 #include "valinor/server/http_server.hpp"
 #include "valinor/server/protocol.hpp"
 #include "valinor/server/reconfigure.hpp"
@@ -82,6 +83,7 @@ struct CpuTestServer {
     RuntimeConfigStore                       runtime_store;
     std::unique_ptr<ApiKeyStore>             api_keys;
     std::shared_ptr<core::SystemHealthGuard> health_guard;
+    std::shared_ptr<ConversationCacheManager> conversation_cache;
     MockModelRunner*                         runner_raw  = nullptr;
     MockDrafter*                             drafter_raw = nullptr;
     std::unique_ptr<ServerScheduler>         scheduler;
@@ -105,6 +107,7 @@ struct CpuServerStartOptions {
     int64_t                                  priority_aging_step_ns   = 5'000'000'000LL;
     const core::IClock*                      clock                    = nullptr;
     std::shared_ptr<core::SystemHealthGuard> health_guard;
+    std::shared_ptr<ConversationCacheManager> conversation_cache;
     std::string                              initial_key_file_content =
         "# Valinor Managed API Keys (open access - authentication disabled)\n";
 };
@@ -118,7 +121,8 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
     write_text_file(srv->key_file, opts.initial_key_file_content);
     srv->api_keys = std::make_unique<ApiKeyStore>(nullptr, opts.clock);
     REQUIRE(srv->api_keys->configure_key_file(srv->key_file, 0).ok());
-    srv->health_guard = opts.health_guard;
+    srv->health_guard       = opts.health_guard;
+    srv->conversation_cache = opts.conversation_cache;
 
     auto tok = make_cpu_server_tokenizer();
     const uint32_t vocab_sz = static_cast<uint32_t>(tok.vocab_size());
@@ -162,7 +166,8 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
         &srv->runtime_store,
         opts.clock,
         srv->health_guard,
-        srv->api_keys.get());
+        srv->api_keys.get(),
+        srv->conversation_cache);
     srv->scheduler->start();
 
     HttpServerConfig hcfg{};
@@ -1704,4 +1709,220 @@ TEST_CASE("WP1B.3: --decode-deadline-ms Prefill/Decode Interleaving, SystemHealt
         srv->runner_raw->set_fail_prefill(false);
         srv->runner_raw->set_step_delay_ms(0u);
     }
+}
+
+TEST_CASE("WP1B.4 Server CPU: Persistent --cache-disk Restart (0 Re-Prefill), Hermes Learning Pre-Warm & TSan Stress") {
+    const auto shared_disk_dir = make_temp_dir("wp1b4_disk_persist");
+    const auto learned_json    = shared_disk_dir / "learned-prefixes.json";
+
+    auto make_cache_cfg = [&]() {
+        ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes        = 32ull * 1024ull * 1024ull;
+        ccfg.disk_enabled            = true;
+        ccfg.disk_budget_bytes       = 128ull * 1024ull * 1024ull;
+        ccfg.disk_dir                = shared_disk_dir;
+        ccfg.prompt_learn_enabled    = true;
+        ccfg.learned_prefixes_path   = learned_json;
+        ccfg.prompt_learn_min_tokens = 256u;
+        ccfg.prompt_learn_min_hits   = 2u;
+        ccfg.prompt_learn_max_pinned = 4u;
+        return ccfg;
+    };
+
+    // Build a deterministic ~380-token Hermes system prompt (> 256 threshold, << 2048 max_ctx)
+    std::string hermes_sys;
+    for (int i = 0; i < 6; ++i) {
+        hermes_sys += "HermesAgentRule#" + std::to_string(i) + ": verify clean-room C++20 GPU invariants. ";
+    }
+
+    // -----------------------------------------------------------------------
+    // Session 1: Cold conversation + Hermes Conv A & Conv B -> parks on disk & pins shared system prompt!
+    // -----------------------------------------------------------------------
+    uint32_t expected_conv_cached = 0u;
+    {
+        auto cm = std::make_shared<ConversationCacheManager>(make_cache_cfg());
+        CpuServerStartOptions sopts{};
+        sopts.num_slots          = 4u;
+        sopts.conversation_cache = cm;
+        auto srv = start_cpu_server_opts("wp1b4_s1", sopts);
+        srv->runner_raw->set_scripted_tokens(encode_script("hello world<|end_of_text|>"));
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(30);
+
+        // 1a. Cold ~340-token prompt via /v1/completions -> parked to RAM + Disk
+        const std::string cold_prompt = hermes_sys + " Standalone parking question alpha?";
+        const nlohmann::json comp_req{
+            {"model", "Mock-Muse-CPU"},
+            {"prompt", cold_prompt},
+            {"max_tokens", 8},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto r_cold = cli.Post("/v1/completions", comp_req.dump(), "application/json");
+        REQUIRE(r_cold != nullptr);
+        CHECK(r_cold->status == 200);
+        const auto jc = nlohmann::json::parse(r_cold->body);
+        const uint32_t cold_ptok = jc["usage"]["prompt_tokens"].get<uint32_t>();
+        CHECK(cold_ptok >= 288u);
+        CHECK(jc["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() == 0u);
+        expected_conv_cached = ((cold_ptok - 1u) / 16u) * 16u;
+
+        // 1b. Hermes Conv A (system + Q_A) & Conv B (same system + Q_B) -> learns & pins shared system prompt!
+        const nlohmann::json chat_a{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({
+                {{"role", "system"}, {"content", hermes_sys}},
+                {{"role", "user"}, {"content", "Question A about paged attention blocks?"}},
+            })},
+            {"max_tokens", 8},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        const nlohmann::json chat_b{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({
+                {{"role", "system"}, {"content", hermes_sys}},
+                {{"role", "user"}, {"content", "Question B about speculative decoding trees?"}},
+            })},
+            {"max_tokens", 8},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto ra = cli.Post("/v1/chat/completions", chat_a.dump(), "application/json");
+        REQUIRE(ra != nullptr);
+        CHECK(ra->status == 200);
+
+        auto rb = cli.Post("/v1/chat/completions", chat_b.dump(), "application/json");
+        REQUIRE(rb != nullptr);
+        CHECK(rb->status == 200);
+
+        // Verify learned-prefixes.json persisted & pinned on hit #2!
+        REQUIRE(cm->flush_disk(5000u));
+        CHECK(std::filesystem::exists(learned_json));
+        auto met1 = cli.Get("/metrics");
+        REQUIRE(met1 != nullptr);
+        CHECK(met1->status == 200);
+        CHECK(met1->body.find("valinor_learned_prefixes_pinned 1\n") != std::string::npos);
+
+        // Clean server stop flushes all pending .valkv disk writes!
+        srv->http->stop();
+        srv->scheduler->stop();
+    }
+
+    // -----------------------------------------------------------------------
+    // Session 2: BRAND NEW ServerScheduler + fresh MockModelRunner (empty VRAM & RAM!)
+    //   1. Startup pre-warm immediately loads pinned Hermes system prompt into VRAM + RAM
+    //   2. Fresh Conv C hits pre-warmed VRAM with 0 system-prompt re-prefill!
+    //   3. Exact replay of cold_prompt restores from --cache-disk with 0 cached-prefix re-prefill!
+    //   4. 8 concurrent clients across 4 slots stress RAM/Disk async writer under TSan!
+    // -----------------------------------------------------------------------
+    {
+        auto cm2 = std::make_shared<ConversationCacheManager>(make_cache_cfg());
+        CpuServerStartOptions sopts{};
+        sopts.num_slots          = 4u;
+        sopts.conversation_cache = cm2;
+        auto srv2 = start_cpu_server_opts("wp1b4_s2", sopts);
+        srv2->runner_raw->set_scripted_tokens(encode_script("hello world<|end_of_text|>"));
+
+        httplib::Client cli("127.0.0.1", srv2->port);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(30);
+
+        // Verify startup pre-warm already populated VRAM BEFORE the first request!
+        auto snap_init = cli.Get("/api/snapshot");
+        REQUIRE(snap_init != nullptr);
+        CHECK(snap_init->status == 200);
+        const auto sji = nlohmann::json::parse(snap_init->body);
+        CHECK(sji["learned_prefixes_pinned"].get<uint64_t>() >= 1u);
+        CHECK(sji["learned_prefixes_prewarmed"].get<uint64_t>() >= 1u);
+        CHECK(sji["cache_disk_entries"].get<uint64_t>() >= 2u);
+        CHECK(srv2->runner_raw->import_prefix_calls.load() >= 1u);
+
+        // 2a. Fresh Conversation C (same Hermes system prompt + brand-new User Question C!)
+        //     Must hit pre-warmed VRAM directly with 0 system-prompt re-prefill!
+        const nlohmann::json chat_c{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({
+                {{"role", "system"}, {"content", hermes_sys}},
+                {{"role", "user"}, {"content", "Brand new question C after cold server restart!"}},
+            })},
+            {"max_tokens", 8},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto rc = cli.Post("/v1/chat/completions", chat_c.dump(), "application/json");
+        REQUIRE(rc != nullptr);
+        CHECK(rc->status == 200);
+        const auto jrc = nlohmann::json::parse(rc->body);
+        CHECK(jrc["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() >= 256u);
+
+        // 2b. Exact replay of Session 1's cold_prompt -> restores parked KV from --cache-disk!
+        const std::string cold_prompt = hermes_sys + " Standalone parking question alpha?";
+        const nlohmann::json replay_req{
+            {"model", "Mock-Muse-CPU"},
+            {"prompt", cold_prompt},
+            {"max_tokens", 8},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto r_warm = cli.Post("/v1/completions", replay_req.dump(), "application/json");
+        REQUIRE(r_warm != nullptr);
+        CHECK(r_warm->status == 200);
+        const auto jrw = nlohmann::json::parse(r_warm->body);
+        CHECK(jrw["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() == expected_conv_cached);
+        CHECK(srv2->runner_raw->last_prefilled_tokens.load() ==
+              jrw["usage"]["prompt_tokens"].get<uint32_t>() - expected_conv_cached);
+
+        // Verify /metrics & /api/snapshot expose disk hits + learned prefix hits!
+        auto met2 = cli.Get("/metrics");
+        REQUIRE(met2 != nullptr);
+        CHECK(met2->status == 200);
+        CHECK(met2->body.find("valinor_cache_disk_hits_total ") != std::string::npos);
+        CHECK(met2->body.find("valinor_learned_prefixes_prewarmed 1\n") != std::string::npos);
+        CHECK(met2->body.find("valinor_learned_prefix_hits_total ") != std::string::npos);
+
+        auto snap2 = cli.Get("/api/snapshot");
+        REQUIRE(snap2 != nullptr);
+        const auto sj2 = nlohmann::json::parse(snap2->body);
+        CHECK(sj2["cache_disk_hits_total"].get<uint64_t>() >= 1u);
+        CHECK(sj2["learned_prefix_hits_total"].get<uint64_t>() >= 1u);
+
+        // 2c. Concurrent 8-thread stress across 4 slots + active RAM/Disk async writer (TSan clean!)
+        std::atomic<int> conc_ok{0};
+        std::vector<std::thread> workers;
+        workers.reserve(8u);
+        for (int i = 0; i < 8; ++i) {
+            workers.emplace_back([&, i]() {
+                httplib::Client c("127.0.0.1", srv2->port);
+                c.set_connection_timeout(10);
+                c.set_read_timeout(30);
+                const nlohmann::json creq{
+                    {"model", "Mock-Muse-CPU"},
+                    {"messages", nlohmann::json::array({
+                        {{"role", "system"}, {"content", hermes_sys}},
+                        {{"role", "user"}, {"content", "Concurrent turn #" + std::to_string(i) + " payload"}},
+                    })},
+                    {"max_tokens", 10},
+                    {"temperature", 0.0},
+                    {"stream", false},
+                };
+                auto r = c.Post("/v1/chat/completions", creq.dump(), "application/json");
+                if (r && r->status == 200) {
+                    const auto jr = nlohmann::json::parse(r->body);
+                    if (jr["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() >= 256u) {
+                        conc_ok.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& t : workers) {
+            t.join();
+        }
+        CHECK(conc_ok.load() == 8);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(shared_disk_dir, ec);
 }

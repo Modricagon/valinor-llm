@@ -5,6 +5,7 @@
 #include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
+#include "valinor/engine/kv/kv_snapshot.hpp"
 #include "valinor/engine/runtime/step_params.hpp"
 #include "valinor/engine/runtime/tp_world.hpp"
 #include "valinor/engine/runtime/vram_allocator.hpp"
@@ -314,6 +315,30 @@ public:
     virtual void reset_roofline_profile() noexcept {}
     [[nodiscard]] virtual std::optional<bench::RooflineSnapshot> roofline_snapshot() const {
         return std::nullopt;
+    }
+
+    // Block-level KV snapshot export/import for --cache-ram, --cache-disk & prompt learning (WP 1B.4).
+    [[nodiscard]] virtual kv::KvCacheFingerprint kv_cache_fingerprint() const {
+        return kv::KvCacheFingerprint{};
+    }
+    [[nodiscard]] virtual uint32_t match_vram_prefix_tokens(std::span<const int32_t> /*tokens*/) const {
+        return 0u;
+    }
+    [[nodiscard]] virtual core::Result<kv::KvPrefixSnapshot> export_prefix_kv(
+        uint32_t /*seq_id*/,
+        std::span<const int32_t> /*tokens*/) {
+        return core::Status::Error(core::ErrorCode::UnsupportedFormat, "export_prefix_kv not implemented");
+    }
+    [[nodiscard]] virtual core::Status import_prefix_kv(
+        const kv::KvPrefixSnapshot& /*snap*/,
+        bool /*pin_in_radix*/ = false) {
+        return core::Status::Error(core::ErrorCode::UnsupportedFormat, "import_prefix_kv not implemented");
+    }
+    [[nodiscard]] virtual core::Status pin_vram_prefix(std::span<const int32_t> /*tokens*/) {
+        return core::Status::Ok();
+    }
+    [[nodiscard]] virtual core::Status unpin_vram_prefix(std::span<const int32_t> /*tokens*/) {
+        return core::Status::Ok();
     }
 
     [[nodiscard]] virtual const ModelSpec& spec() const noexcept = 0;

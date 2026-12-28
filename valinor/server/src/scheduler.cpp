@@ -139,7 +139,8 @@ ServerScheduler::ServerScheduler(
     RuntimeConfigStore* runtime_config,
     const core::IClock* clock,
     std::shared_ptr<core::SystemHealthGuard> health_guard,
-    const ApiKeyStore* api_keys)
+    const ApiKeyStore* api_keys,
+    std::shared_ptr<ConversationCacheManager> conversation_cache)
     : cfg_(std::move(cfg)),
       runner_(std::move(runner)),
       drafter_(std::move(drafter)),
@@ -148,7 +149,8 @@ ServerScheduler::ServerScheduler(
       runtime_config_(runtime_config),
       clock_(clock),
       health_guard_(std::move(health_guard)),
-      api_keys_(api_keys) {
+      api_keys_(api_keys),
+      cache_manager_(std::move(conversation_cache)) {
     if (cfg_.model_id.empty() && runner_) {
         cfg_.model_id = runner_->spec().model_name;
     }
@@ -211,6 +213,22 @@ ServerScheduler::~ServerScheduler() {
 }
 
 void ServerScheduler::start() {
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        if (running_) {
+            return;
+        }
+    }
+    if (cache_manager_ != nullptr) {
+        if (!cache_manager_->is_initialized() && runner_) {
+            (void)cache_manager_->initialize(runner_->kv_cache_fingerprint());
+        }
+        cache_manager_->start();
+        if (runner_) {
+            (void)cache_manager_->prewarm_learned_prefixes(*runner_);
+        }
+        refresh_cached_telemetry();
+    }
     std::lock_guard<std::mutex> lk(queue_mu_);
     if (running_) {
         return;
@@ -240,6 +258,9 @@ void ServerScheduler::stop() {
     queue_cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
+    }
+    if (cache_manager_ != nullptr) {
+        cache_manager_->stop();
     }
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
@@ -406,6 +427,23 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
 
 void ServerScheduler::fail_slot(SlotContext& slot, core::Status err) {
     auto ch = slot.ch;
+    // Park completed multi-turn conversation KV blocks beyond the prompt prefix before freeing seq_id
+    if (cache_manager_ != nullptr && runner_ != nullptr) {
+        constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
+        const uint32_t seq_len = std::min<uint32_t>(
+            slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
+        const uint32_t l_full   = (seq_len / kBs) * kBs;
+        const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
+        if (l_full > l_prompt) {
+            const std::span<const int32_t> fspan(slot.full_history.data(), l_full);
+            if (!cache_manager_->has_exact_prefix(fspan)) {
+                if (auto snap = runner_->export_prefix_kv(slot.seq_id, fspan); snap.ok()) {
+                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
+                }
+            }
+        }
+    }
+
     reset_slot_idle(slot);
     if (ch) {
         push_event(ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, std::move(err)}, true);
@@ -590,6 +628,23 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
         }
         if (sid < slot_snapshots_.size()) {
             slot_snapshots_[sid].spec_tok_per_upd = tel.spec_tok_per_update();
+        }
+    }
+
+    // Park completed multi-turn conversation KV blocks beyond the prompt prefix before freeing seq_id
+    if (cache_manager_ != nullptr && runner_ != nullptr) {
+        constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
+        const uint32_t seq_len = std::min<uint32_t>(
+            slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
+        const uint32_t l_full   = (seq_len / kBs) * kBs;
+        const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
+        if (l_full > l_prompt) {
+            const std::span<const int32_t> fspan(slot.full_history.data(), l_full);
+            if (!cache_manager_->has_exact_prefix(fspan)) {
+                if (auto snap = runner_->export_prefix_kv(slot.seq_id, fspan); snap.ok()) {
+                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
+                }
+            }
         }
     }
 
@@ -840,7 +895,24 @@ void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_
 
 void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slice, uint32_t slice_tokens) {
     if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
-        reset_slot_idle(slot);
+        // Park completed multi-turn conversation KV blocks beyond the prompt prefix before freeing seq_id
+    if (cache_manager_ != nullptr && runner_ != nullptr) {
+        constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
+        const uint32_t seq_len = std::min<uint32_t>(
+            slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
+        const uint32_t l_full   = (seq_len / kBs) * kBs;
+        const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
+        if (l_full > l_prompt) {
+            const std::span<const int32_t> fspan(slot.full_history.data(), l_full);
+            if (!cache_manager_->has_exact_prefix(fspan)) {
+                if (auto snap = runner_->export_prefix_kv(slot.seq_id, fspan); snap.ok()) {
+                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
+                }
+            }
+        }
+    }
+
+    reset_slot_idle(slot);
         return;
     }
 
@@ -869,6 +941,21 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     int32_t  first_tok   = -1;
     uint32_t matched_tok = 0u;
     uint32_t seq_after   = 0u;
+
+    // Tier 2 (RAM) -> Tier 3 (Disk) KV prefix restoration BEFORE prefill runs!
+    if (slot.prompt_cursor == 0u && cache_manager_ != nullptr && runner_ != nullptr &&
+        slot.prompt_tokens_vec.size() > engine::kernels::kKvBlockSize) {
+        constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
+        const uint32_t vram_matched = runner_->match_vram_prefix_tokens(slot.prompt_tokens_vec);
+        const uint32_t max_usable =
+            static_cast<uint32_t>(((slot.prompt_tokens_vec.size() - 1u) / kBs) * kBs);
+        if (vram_matched < max_usable) {
+            if (auto restored = cache_manager_->lookup_best_prefix(slot.prompt_tokens_vec, vram_matched);
+                restored.has_value()) {
+                (void)runner_->import_prefix_kv(restored->snapshot, restored->pinned);
+            }
+        }
+    }
 
     if (!use_bounded_slice && slot.prompt_cursor == 0u) {
         if (drafter_ != nullptr && muse == nullptr && attach_drafter) {
@@ -930,6 +1017,8 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         return;
     }
 
+    on_slot_prefill_complete(slot);
+
     if (attach_drafter) {
         drafter_owner_seq_id_ = slot.seq_id;
     } else if (drafter_owner_seq_id_ == slot.seq_id) {
@@ -988,6 +1077,43 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     }
 }
 
+void ServerScheduler::on_slot_prefill_complete(SlotContext& slot) {
+    if (cache_manager_ == nullptr || runner_ == nullptr || slot.prompt_tokens_vec.empty()) {
+        return;
+    }
+    constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
+
+    // 1. Automatic shared system-prompt learning & promotion (ADR-0009)
+    const auto learn = cache_manager_->observe_prompt(
+        slot.prompt_tokens_vec, slot.req.has_ephemeral_cache_hint);
+    for (const auto& [old_key, old_toks] : learn.unpinned_evictions) {
+        (void)runner_->unpin_vram_prefix(old_toks);
+        cache_manager_->unpin_prefix_key(old_key);
+    }
+
+    uint32_t promoted_tokens = 0u;
+    if (learn.should_promote_pin && learn.promote_prefix_tokens >= kBs &&
+        learn.promote_prefix_tokens <= slot.prompt_tokens_vec.size()) {
+        const std::span<const int32_t> pspan(slot.prompt_tokens_vec.data(), learn.promote_prefix_tokens);
+        if (auto snap = runner_->export_prefix_kv(slot.seq_id, pspan); snap.ok()) {
+            (void)runner_->pin_vram_prefix(pspan);
+            cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
+            promoted_tokens = learn.promote_prefix_tokens;
+        }
+    }
+
+    // 2. Park block-aligned conversation prompt prefix into RAM + async Disk queue
+    const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
+    if (l_prompt >= kBs && l_prompt != promoted_tokens) {
+        const std::span<const int32_t> pspan(slot.prompt_tokens_vec.data(), l_prompt);
+        if (!cache_manager_->has_exact_prefix(pspan)) {
+            if (auto snap = runner_->export_prefix_kv(slot.seq_id, pspan); snap.ok()) {
+                cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
+            }
+        }
+    }
+}
+
 void ServerScheduler::step_decode_slots(
     const std::vector<uint32_t>& decode_indices,
     const RuntimeConfigSnapshot& rc,
@@ -1003,7 +1129,24 @@ void ServerScheduler::step_decode_slots(
     if (decode_indices.size() == 1u) {
         auto& slot = slots_[decode_indices[0]];
         if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
-            reset_slot_idle(slot);
+            // Park completed multi-turn conversation KV blocks beyond the prompt prefix before freeing seq_id
+    if (cache_manager_ != nullptr && runner_ != nullptr) {
+        constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
+        const uint32_t seq_len = std::min<uint32_t>(
+            slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
+        const uint32_t l_full   = (seq_len / kBs) * kBs;
+        const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
+        if (l_full > l_prompt) {
+            const std::span<const int32_t> fspan(slot.full_history.data(), l_full);
+            if (!cache_manager_->has_exact_prefix(fspan)) {
+                if (auto snap = runner_->export_prefix_kv(slot.seq_id, fspan); snap.ok()) {
+                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
+                }
+            }
+        }
+    }
+
+    reset_slot_idle(slot);
             return;
         }
 
@@ -1201,7 +1344,24 @@ void ServerScheduler::step_decode_slots(
     for (uint32_t sidx : decode_indices) {
         auto& slot = slots_[sidx];
         if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
-            reset_slot_idle(slot);
+            // Park completed multi-turn conversation KV blocks beyond the prompt prefix before freeing seq_id
+    if (cache_manager_ != nullptr && runner_ != nullptr) {
+        constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
+        const uint32_t seq_len = std::min<uint32_t>(
+            slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
+        const uint32_t l_full   = (seq_len / kBs) * kBs;
+        const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
+        if (l_full > l_prompt) {
+            const std::span<const int32_t> fspan(slot.full_history.data(), l_full);
+            if (!cache_manager_->has_exact_prefix(fspan)) {
+                if (auto snap = runner_->export_prefix_kv(slot.seq_id, fspan); snap.ok()) {
+                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
+                }
+            }
+        }
+    }
+
+    reset_slot_idle(slot);
             continue;
         }
         if (slot.use_cpu_fallback) {
@@ -1589,6 +1749,25 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
     }
     if (runner_) {
         m.roofline_profile = runner_->roofline_snapshot();
+    }
+    if (cache_manager_ != nullptr) {
+        const auto cs = cache_manager_->stats();
+        m.ram_used_bytes                   = cs.ram_used_bytes;
+        m.cache_ram_used_bytes             = cs.ram_used_bytes;
+        m.cache_ram_budget_bytes           = cs.ram_budget_bytes;
+        m.cache_ram_entries                = cs.ram_entries;
+        m.cache_ram_hits_total             = cs.ram_hits_total;
+        m.cache_ram_evictions_total        = cs.ram_evictions_total;
+        m.cache_disk_used_bytes            = cs.disk_used_bytes;
+        m.cache_disk_budget_bytes          = cs.disk_budget_bytes;
+        m.cache_disk_entries               = cs.disk_entries;
+        m.cache_disk_hits_total            = cs.disk_hits_total;
+        m.cache_disk_writes_bytes_total    = cs.disk_writes_bytes_total;
+        m.cache_disk_evictions_total       = cs.disk_evictions_total;
+        m.cache_disk_corrupt_skipped_total = cs.disk_corrupt_skipped_total;
+        m.learned_prefixes_pinned          = cs.learned_prefixes_pinned;
+        m.learned_prefixes_prewarmed       = cs.learned_prefixes_prewarmed;
+        m.learned_prefix_hits_total        = cs.learned_prefix_hits_total;
     }
     return m;
 }

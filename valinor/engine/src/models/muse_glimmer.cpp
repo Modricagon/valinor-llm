@@ -5,6 +5,7 @@
 #include "valinor/core/gguf.hpp"
 #include "valinor/core/hw_probe.hpp"
 #include "valinor/core/log.hpp"
+#include "valinor/core/sha256.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/kernels/fused_ops.hpp"
 #include "valinor/engine/kernels/gemm.hpp"
@@ -1187,6 +1188,16 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         if (!cs_pin.ok()) return cs_pin.status();
         rs.compact_slots_pinned = std::move(cs_pin.value());
 
+        {
+            const uint64_t k_blk_b = kernels::kv_block_bytes(kv_cfg.k_dtype, rs.kv_assign.kv_head_count, sp.head_dim);
+            const uint64_t v_blk_b = kernels::kv_block_bytes(kv_cfg.v_dtype, rs.kv_assign.kv_head_count, sp.head_dim);
+            const size_t   xfer_b  = static_cast<size_t>(
+                std::max<uint64_t>(2ull * 1024ull * 1024ull, (k_blk_b + v_blk_b) * 16ull));
+            auto xfer_pin = runtime::HipPinnedBuffer::allocate(xfer_b);
+            if (!xfer_pin.ok()) return xfer_pin.status();
+            rs.kv_xfer_pinned_ = std::move(xfer_pin.value());
+        }
+
         auto vt_pin = runtime::HipPinnedBuffer::allocate(
             static_cast<size_t>(max_lm_tokens_) * sizeof(kernels::VTopKRow),
             runtime::kCoherentPinnedMallocFlags);
@@ -1581,11 +1592,41 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         }
     }
 
+    // Compute deterministic SHA-256 model fingerprint from GGUF metadata & tensor directory
+    {
+        core::Sha256 mh;
+        mh.update_u64_le(summary.header_hash);
+        mh.update(summary.architecture);
+        mh.update(summary.model_name);
+        mh.update_u64_le(summary.total_tensor_bytes);
+        mh.update_u64_le(summary.primary_file_size);
+        mh.update_u32_le(summary.block_count);
+        mh.update_u32_le(summary.embedding_length);
+        mh.update_u32_le(summary.feed_forward_length);
+        mh.update_u32_le(summary.head_count);
+        mh.update_u32_le(summary.head_count_kv);
+        mh.update_u32_le(summary.vocab_size);
+        for (const auto& shard : gguf.shards) {
+            mh.update_u64_le(shard.file_size);
+            mh.update_u64_le(static_cast<uint64_t>(shard.tensors.size()));
+            const size_t n_sample = std::min<size_t>(shard.tensors.size(), 64u);
+            for (size_t ti = 0u; ti < n_sample; ++ti) {
+                const auto& t = shard.tensors[ti];
+                mh.update(t.name);
+                mh.update_u32_le(static_cast<uint32_t>(t.quant_type));
+                mh.update_u64_le(t.file_offset);
+                mh.update_u64_le(t.byte_size);
+            }
+        }
+        model_fingerprint_sha256_ = mh.hex();
+    }
+
     spec_     = std::move(sp);
     load_cfg_ = cfg;
     load_cfg_.overflow_ffn_layers = eff_overflow_ffn;
     load_cfg_.max_parallel_slots  = max_parallel_slots_;
     loaded_   = true;
+    rebuild_kv_fingerprint();
     step_seq_ = 0u;
     batched_decode_steps_total_  = 0u;
     dense_stream_h2d_bytes_      = 0u;
@@ -5331,7 +5372,482 @@ core::Status MuseGlimmerRunner::set_loop_count(uint32_t loop_count) {
         }
     }
     reset_graphs();
+    rebuild_kv_fingerprint();
     return core::Status::Ok();
+}
+
+void MuseGlimmerRunner::rebuild_kv_fingerprint() {
+    kv::KvCacheFingerprint fp{};
+    fp.model_fingerprint    = model_fingerprint_sha256_;
+    fp.architecture         = spec_.architecture;
+    fp.n_layers             = kv_manager_.config().n_layers;
+    fp.n_head_kv            = spec_.n_head_kv;
+    fp.head_dim             = spec_.head_dim;
+    fp.block_size           = kv_manager_.config().block_size;
+    fp.swa_window           = kv_manager_.config().has_swa_layers() ? kv_manager_.config().swa_window : 0u;
+    fp.kv_k_dtype           = kv_manager_.config().k_dtype;
+    fp.kv_v_dtype           = kv_manager_.config().v_dtype;
+    fp.world_size           = std::max<uint32_t>(1u, static_cast<uint32_t>(ranks_.size()));
+    fp.cache_format_version = kv::kValkvFormatVersion;
+
+    core::Sha256 th;
+    th.update_u32_le(fp.world_size);
+    th.update_u32_le(spec_.loop_config.loop_start);
+    th.update_u32_le(spec_.loop_config.loop_end);
+    th.update_u32_le(spec_.loop_config.loop_count);
+    th.update_u8(static_cast<uint8_t>(spec_.loop_config.kv_mode));
+    for (uint32_t l = 0u; l < kv_manager_.config().n_layers; ++l) {
+        th.update_u8(kv_manager_.config().is_layer_swa(l) ? 1u : 0u);
+    }
+    for (const auto& rs : ranks_) {
+        th.update_u32_le(rs.kv_assign.kv_head_start);
+        th.update_u32_le(rs.kv_assign.kv_head_count);
+        th.update_u32_le(rs.kv_assign.q_head_start);
+        th.update_u32_le(rs.kv_assign.q_head_count);
+    }
+    uint32_t fbits = 0u;
+    std::memcpy(&fbits, &spec_.rope_freq_base, sizeof(uint32_t));
+    th.update_u32_le(fbits);
+    std::memcpy(&fbits, &spec_.rope_freq_base_swa, sizeof(uint32_t));
+    th.update_u32_le(fbits);
+    std::memcpy(&fbits, &spec_.rms_eps, sizeof(uint32_t));
+    th.update_u32_le(fbits);
+    fp.tp_shard_hash = th.hex();
+    kv_fingerprint_  = std::move(fp);
+}
+
+uint32_t MuseGlimmerRunner::match_vram_prefix_tokens(std::span<const int32_t> tokens) const {
+    if (!loaded_ || tokens.size() <= kernels::kKvBlockSize) {
+        return 0u;
+    }
+    return prefix_tree_.peek_prefix_match_tokens(tokens.subspan(0u, tokens.size() - 1u));
+}
+
+core::Status MuseGlimmerRunner::pin_vram_prefix(std::span<const int32_t> tokens) {
+    if (!loaded_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseGlimmerRunner not loaded");
+    }
+    return prefix_tree_.pin_prefix(tokens);
+}
+
+core::Status MuseGlimmerRunner::unpin_vram_prefix(std::span<const int32_t> tokens) {
+    if (!loaded_) {
+        return core::Status::Ok();
+    }
+    return prefix_tree_.unpin_prefix(tokens);
+}
+
+core::Result<kv::KvPrefixSnapshot> MuseGlimmerRunner::export_prefix_kv(
+    uint32_t seq_id,
+    std::span<const int32_t> tokens) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)seq_id;
+    (void)tokens;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "MuseGlimmerRunner::export_prefix_kv requires VALINOR_ENABLE_HIP=ON");
+#else
+    if (!loaded_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseGlimmerRunner not loaded");
+    }
+    const uint32_t aligned_tokens =
+        static_cast<uint32_t>((tokens.size() / kernels::kKvBlockSize) * kernels::kKvBlockSize);
+    if (aligned_tokens == 0u) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "export_prefix_kv: token span shorter than one KV block (16)");
+    }
+
+    const uint32_t n_full_blocks = aligned_tokens / kernels::kKvBlockSize;
+    const auto&    kv_cfg        = kv_manager_.config();
+    const bool     has_full      = kv_cfg.has_full_layers();
+    const bool     has_swa       = kv_cfg.has_swa_layers();
+    const uint32_t ring          = kv_cfg.swa_ring_blocks();
+
+    std::vector<int32_t> full_ids;
+    std::vector<int32_t> swa_ids;
+    uint32_t             swa_start_blk = 0u;
+    bool                 resolved      = false;
+
+    // Source 1: active sequence `seq_id` (if its token history starts with tokens[0..aligned_tokens))
+    auto hist_it = seq_tokens_.find(seq_id);
+    if (kv_manager_.has_seq(seq_id) && hist_it != seq_tokens_.end() &&
+        hist_it->second.tokens.size() >= aligned_tokens &&
+        std::memcmp(hist_it->second.tokens.data(), tokens.data(), aligned_tokens * sizeof(int32_t)) == 0) {
+        const uint32_t seq_len          = kv_manager_.seq_len(seq_id);
+        const uint32_t total_seq_blocks = (seq_len + kernels::kKvBlockSize - 1u) / kernels::kKvBlockSize;
+        const auto     fbt              = kv_manager_.full_block_table(seq_id);
+        const auto     sbt              = kv_manager_.swa_block_table(seq_id);
+
+        if (seq_len >= aligned_tokens && (!has_full || fbt.size() >= n_full_blocks)) {
+            if (!has_swa) {
+                if (has_full) {
+                    full_ids.assign(fbt.begin(), fbt.begin() + static_cast<std::ptrdiff_t>(n_full_blocks));
+                }
+                resolved = true;
+            } else if (ring > 0u && sbt.size() == ring) {
+                const uint32_t swa_win   = kv_cfg.swa_window;
+                const uint32_t first_tok = (aligned_tokens > swa_win) ? (aligned_tokens - swa_win) : 0u;
+                const uint32_t first_blk = first_tok / kernels::kKvBlockSize;
+                // Include 1 extra preceding SWA block when still intact so exact-length replays
+                // (which leave 1 trailing token for LM head) also enjoy 100% valid SWA tail!
+                const uint32_t cand_start =
+                    (first_blk > 0u &&
+                     (first_blk - 1u) + ring >= total_seq_blocks &&
+                     (n_full_blocks - (first_blk - 1u)) <= ring)
+                        ? (first_blk - 1u)
+                        : first_blk;
+                if (cand_start + ring >= total_seq_blocks && (n_full_blocks - cand_start) <= ring) {
+                    bool all_valid = true;
+                    swa_ids.clear();
+                    swa_ids.reserve(n_full_blocks - cand_start);
+                    for (uint32_t b = cand_start; b < n_full_blocks; ++b) {
+                        const int32_t pb = sbt[b % ring];
+                        if (pb < 0) {
+                            all_valid = false;
+                            break;
+                        }
+                        swa_ids.push_back(pb);
+                    }
+                    if (all_valid) {
+                        swa_start_blk = cand_start;
+                        if (has_full) {
+                            full_ids.assign(fbt.begin(), fbt.begin() + static_cast<std::ptrdiff_t>(n_full_blocks));
+                        }
+                        resolved = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Source 2: RadixPrefixTree fallback (works even after free_seq or SWA ring advance on seq_id)
+    if (!resolved) {
+        auto match = prefix_tree_.match_prefix(tokens.subspan(0u, aligned_tokens));
+        if (match.matched_tokens == aligned_tokens && (!has_swa || match.swa_tail_valid)) {
+            if (has_full) {
+                full_ids = std::move(match.full_block_ids);
+            }
+            if (has_swa) {
+                swa_start_blk = match.swa_start_logical_blk;
+                swa_ids       = std::move(match.swa_block_ids);
+            }
+            resolved = true;
+        }
+    }
+
+    if (!resolved) {
+        return core::Status::Error(
+            core::ErrorCode::NotFound,
+            "export_prefix_kv: requested prefix blocks are not resident in active sequence or radix tree");
+    }
+
+    kv::KvPrefixSnapshot snap{};
+    snap.fingerprint           = kv_fingerprint_;
+    snap.tokens.assign(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(aligned_tokens));
+    snap.swa_start_logical_blk = has_swa ? swa_start_blk : 0u;
+    snap.num_full_blocks       = n_full_blocks;
+    snap.num_swa_blocks        = has_swa ? static_cast<uint32_t>(swa_ids.size()) : 0u;
+    snap.rank_payloads.resize(ranks_.size());
+
+    struct StagedCopy {
+        size_t pinned_off = 0u;
+        size_t blob_off   = 0u;
+        size_t bytes      = 0u;
+    };
+
+    for (size_t r = 0u; r < ranks_.size(); ++r) {
+        auto& rs = ranks_[r];
+        auto  dg = runtime::HipDeviceGuard::make(rs.device_id);
+        if (!dg.ok()) {
+            return dg.status();
+        }
+        const uint64_t k_blk_b = kernels::kv_block_bytes(kv_cfg.k_dtype, rs.kv_assign.kv_head_count, spec_.head_dim);
+        const uint64_t v_blk_b = kernels::kv_block_bytes(kv_cfg.v_dtype, rs.kv_assign.kv_head_count, spec_.head_dim);
+
+        uint64_t rank_total_b = 0u;
+        for (uint32_t l = 0u; l < rs.kv_pools.num_layers(); ++l) {
+            const uint32_t nb = rs.kv_pools.layer(l).is_swa ? snap.num_swa_blocks : snap.num_full_blocks;
+            rank_total_b += static_cast<uint64_t>(nb) * (k_blk_b + v_blk_b);
+        }
+        auto& blob = snap.rank_payloads[r];
+        blob.resize(static_cast<size_t>(rank_total_b));
+
+        const size_t pin_cap  = rs.kv_xfer_pinned_.size_bytes();
+        auto*        pin_base = rs.kv_xfer_pinned_.host_as<uint8_t>();
+        hipStream_t  stream   = tp_world_.stream(static_cast<uint32_t>(r)).native_handle();
+
+        std::vector<StagedCopy> staged;
+        staged.reserve(64u);
+        size_t pin_used = 0u;
+
+        auto flush_d2h = [&]() -> core::Status {
+            if (staged.empty()) {
+                return core::Status::Ok();
+            }
+            hipError_t serr = hipStreamSynchronize(stream);
+            if (serr != hipSuccess) {
+                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(serr));
+            }
+            for (const auto& sc : staged) {
+                std::memcpy(blob.data() + sc.blob_off, pin_base + sc.pinned_off, sc.bytes);
+            }
+            staged.clear();
+            pin_used = 0u;
+            return core::Status::Ok();
+        };
+
+        auto enqueue_pool_d2h = [&](const void* pool_dev, uint64_t blk_bytes,
+                                    std::span<const int32_t> blk_ids, size_t& blob_cursor) -> core::Status {
+            const auto* dev_u8 = static_cast<const uint8_t*>(pool_dev);
+            size_t      idx    = 0u;
+            while (idx < blk_ids.size()) {
+                // Coalesce contiguous physical blocks into one DMA burst bounded by pin_cap
+                size_t run_end = idx + 1u;
+                while (run_end < blk_ids.size() &&
+                       blk_ids[run_end] == blk_ids[run_end - 1u] + 1 &&
+                       static_cast<uint64_t>(run_end - idx + 1u) * blk_bytes <= pin_cap) {
+                    ++run_end;
+                }
+                const size_t run_bytes = static_cast<size_t>(static_cast<uint64_t>(run_end - idx) * blk_bytes);
+                if (pin_used + run_bytes > pin_cap) {
+                    if (auto st = flush_d2h(); !st.ok()) {
+                        return st;
+                    }
+                }
+                const uint64_t dev_off = static_cast<uint64_t>(blk_ids[idx]) * blk_bytes;
+                hipError_t     cerr    = hipMemcpyAsync(
+                    pin_base + pin_used, dev_u8 + dev_off, run_bytes, hipMemcpyDeviceToHost, stream);
+                if (cerr != hipSuccess) {
+                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(cerr));
+                }
+                staged.push_back(StagedCopy{pin_used, blob_cursor, run_bytes});
+                pin_used    += run_bytes;
+                blob_cursor += run_bytes;
+                idx          = run_end;
+            }
+            return core::Status::Ok();
+        };
+
+        size_t blob_cursor = 0u;
+        for (uint32_t l = 0u; l < rs.kv_pools.num_layers(); ++l) {
+            const auto& lp  = rs.kv_pools.layer(l);
+            const auto  ids = lp.is_swa ? std::span<const int32_t>(swa_ids)
+                                        : std::span<const int32_t>(full_ids);
+            if (auto st = enqueue_pool_d2h(lp.k_pool_dev, k_blk_b, ids, blob_cursor); !st.ok()) {
+                return st;
+            }
+            if (auto st = enqueue_pool_d2h(lp.v_pool_dev, v_blk_b, ids, blob_cursor); !st.ok()) {
+                return st;
+            }
+        }
+        if (auto st = flush_d2h(); !st.ok()) {
+            return st;
+        }
+    }
+
+    return snap;
+#endif
+}
+
+core::Status MuseGlimmerRunner::import_prefix_kv(
+    const kv::KvPrefixSnapshot& snap,
+    bool pin_in_radix) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)snap;
+    (void)pin_in_radix;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "MuseGlimmerRunner::import_prefix_kv requires VALINOR_ENABLE_HIP=ON");
+#else
+    if (!loaded_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseGlimmerRunner not loaded");
+    }
+    if (auto st = snap.validate(); !st.ok()) {
+        return st;
+    }
+    if (snap.fingerprint != kv_fingerprint_) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "import_prefix_kv: snapshot fingerprint does not match loaded runner");
+    }
+
+    const auto&    kv_cfg   = kv_manager_.config();
+    const bool     has_full = kv_cfg.has_full_layers();
+    const bool     has_swa  = kv_cfg.has_swa_layers();
+    const uint32_t ring     = kv_cfg.swa_ring_blocks();
+
+    if (has_swa && snap.num_swa_blocks > ring) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "import_prefix_kv: snapshot num_swa_blocks exceeds SWA ring capacity");
+    }
+    if (snap.rank_payloads.size() != ranks_.size()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "import_prefix_kv: rank_payloads count mismatch");
+    }
+    for (size_t r = 0u; r < ranks_.size(); ++r) {
+        const auto&    rs      = ranks_[r];
+        const uint64_t k_blk_b = kernels::kv_block_bytes(kv_cfg.k_dtype, rs.kv_assign.kv_head_count, spec_.head_dim);
+        const uint64_t v_blk_b = kernels::kv_block_bytes(kv_cfg.v_dtype, rs.kv_assign.kv_head_count, spec_.head_dim);
+        uint64_t       exp_b   = 0u;
+        for (uint32_t l = 0u; l < rs.kv_pools.num_layers(); ++l) {
+            const uint32_t nb = rs.kv_pools.layer(l).is_swa ? snap.num_swa_blocks : snap.num_full_blocks;
+            exp_b += static_cast<uint64_t>(nb) * (k_blk_b + v_blk_b);
+        }
+        if (snap.rank_payloads[r].size() != exp_b) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "import_prefix_kv: rank payload byte length mismatch");
+        }
+    }
+
+    // Fast path: already 100% resident in VRAM RadixPrefixTree with valid SWA tail!
+    if (prefix_tree_.peek_prefix_match_tokens(snap.tokens) == snap.tokens.size()) {
+        if (pin_in_radix) {
+            (void)prefix_tree_.pin_prefix(snap.tokens);
+        }
+        return core::Status::Ok();
+    }
+
+    // Transactional physical block acquisition (zero leaks on OOM!)
+    std::vector<int32_t> full_ids;
+    std::vector<int32_t> swa_ids;
+    auto release_temp_refs = [&]() {
+        for (int32_t b : full_ids) {
+            (void)kv_manager_.release_block(b);
+        }
+        for (int32_t b : swa_ids) {
+            (void)kv_manager_.release_swa_block(b);
+        }
+    };
+
+    if (has_full) {
+        full_ids.reserve(snap.num_full_blocks);
+        for (uint32_t i = 0u; i < snap.num_full_blocks; ++i) {
+            auto blk = kv_manager_.acquire_block();
+            if (!blk.ok()) {
+                release_temp_refs();
+                return blk.status();
+            }
+            full_ids.push_back(blk.value());
+        }
+    }
+    if (has_swa) {
+        swa_ids.reserve(snap.num_swa_blocks);
+        for (uint32_t i = 0u; i < snap.num_swa_blocks; ++i) {
+            auto blk = kv_manager_.acquire_swa_block();
+            if (!blk.ok()) {
+                release_temp_refs();
+                return blk.status();
+            }
+            swa_ids.push_back(blk.value());
+        }
+    }
+
+    // Upload per-rank K+V pages via hipMemcpyAsync H2D using pre-allocated pinned staging (0 mid-loop hipMalloc!)
+    for (size_t r = 0u; r < ranks_.size(); ++r) {
+        auto& rs = ranks_[r];
+        auto  dg = runtime::HipDeviceGuard::make(rs.device_id);
+        if (!dg.ok()) {
+            release_temp_refs();
+            return dg.status();
+        }
+        const uint64_t k_blk_b  = kernels::kv_block_bytes(kv_cfg.k_dtype, rs.kv_assign.kv_head_count, spec_.head_dim);
+        const uint64_t v_blk_b  = kernels::kv_block_bytes(kv_cfg.v_dtype, rs.kv_assign.kv_head_count, spec_.head_dim);
+        const auto&    blob     = snap.rank_payloads[r];
+        const size_t   pin_cap  = rs.kv_xfer_pinned_.size_bytes();
+        auto*          pin_base = rs.kv_xfer_pinned_.host_as<uint8_t>();
+        hipStream_t    stream   = tp_world_.stream(static_cast<uint32_t>(r)).native_handle();
+        size_t         pin_used = 0u;
+
+        auto flush_h2d = [&]() -> core::Status {
+            if (pin_used == 0u) {
+                return core::Status::Ok();
+            }
+            hipError_t serr = hipStreamSynchronize(stream);
+            if (serr != hipSuccess) {
+                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(serr));
+            }
+            pin_used = 0u;
+            return core::Status::Ok();
+        };
+
+        auto enqueue_pool_h2d = [&](void* pool_dev, uint64_t blk_bytes,
+                                    std::span<const int32_t> blk_ids, size_t& blob_cursor) -> core::Status {
+            auto*  dev_u8 = static_cast<uint8_t*>(pool_dev);
+            size_t idx    = 0u;
+            while (idx < blk_ids.size()) {
+                size_t run_end = idx + 1u;
+                while (run_end < blk_ids.size() &&
+                       blk_ids[run_end] == blk_ids[run_end - 1u] + 1 &&
+                       static_cast<uint64_t>(run_end - idx + 1u) * blk_bytes <= pin_cap) {
+                    ++run_end;
+                }
+                const size_t run_bytes = static_cast<size_t>(static_cast<uint64_t>(run_end - idx) * blk_bytes);
+                if (pin_used + run_bytes > pin_cap) {
+                    if (auto st = flush_h2d(); !st.ok()) {
+                        return st;
+                    }
+                }
+                std::memcpy(pin_base + pin_used, blob.data() + blob_cursor, run_bytes);
+                const uint64_t dev_off = static_cast<uint64_t>(blk_ids[idx]) * blk_bytes;
+                hipError_t     cerr    = hipMemcpyAsync(
+                    dev_u8 + dev_off, pin_base + pin_used, run_bytes, hipMemcpyHostToDevice, stream);
+                if (cerr != hipSuccess) {
+                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(cerr));
+                }
+                pin_used    += run_bytes;
+                blob_cursor += run_bytes;
+                idx          = run_end;
+            }
+            return core::Status::Ok();
+        };
+
+        size_t blob_cursor = 0u;
+        for (uint32_t l = 0u; l < rs.kv_pools.num_layers(); ++l) {
+            const auto& lp  = rs.kv_pools.layer(l);
+            const auto  ids = lp.is_swa ? std::span<const int32_t>(swa_ids)
+                                        : std::span<const int32_t>(full_ids);
+            if (auto st = enqueue_pool_h2d(lp.k_pool_dev, k_blk_b, ids, blob_cursor); !st.ok()) {
+                release_temp_refs();
+                return st;
+            }
+            if (auto st = enqueue_pool_h2d(lp.v_pool_dev, v_blk_b, ids, blob_cursor); !st.ok()) {
+                release_temp_refs();
+                return st;
+            }
+        }
+        if (auto st = flush_h2d(); !st.ok()) {
+            release_temp_refs();
+            return st;
+        }
+    }
+
+    // Build ring-indexed SWA table and register directly into RadixPrefixTree
+    std::vector<int32_t> swa_bt;
+    if (has_swa && ring > 0u) {
+        swa_bt.assign(ring, -1);
+        for (uint32_t i = 0u; i < snap.num_swa_blocks; ++i) {
+            swa_bt[(snap.swa_start_logical_blk + i) % ring] = swa_ids[i];
+        }
+    }
+    const std::vector<int32_t> full_arg = has_full ? full_ids : std::vector<int32_t>(snap.num_full_blocks, -1);
+    core::Status ins_st = prefix_tree_.insert_prefix(snap.tokens, full_arg, swa_bt);
+
+    // Release temporary active_refs: blocks attached to RadixPrefixTree stay cached;
+    // any duplicate ancestor blocks return immediately to free lists!
+    release_temp_refs();
+
+    if (!ins_st.ok()) {
+        return ins_st;
+    }
+    if (pin_in_radix) {
+        (void)prefix_tree_.pin_prefix(snap.tokens);
+    }
+    return core::Status::Ok();
+#endif
 }
 
 RunnerTelemetry MuseGlimmerRunner::telemetry() const noexcept {

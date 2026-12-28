@@ -6,6 +6,7 @@ add_library(valinor_engine STATIC
     src/hooks.cpp
     src/kv/paged_kv_manager.cpp
     src/kv/kv_pool_buffers.cpp
+    src/kv/kv_snapshot.cpp
     src/kv/radix_prefix_tree.cpp
     src/blocks/norm_block.cpp
     src/blocks/attention_block.cpp

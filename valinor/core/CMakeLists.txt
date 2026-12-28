@@ -2,6 +2,7 @@ add_library(valinor_core STATIC
     src/log.cpp
     src/fault_injector.cpp
     src/sys_interfaces.cpp
+    src/sha256.cpp
     src/gguf.cpp
     src/hw_probe.cpp
     src/health_guard.cpp

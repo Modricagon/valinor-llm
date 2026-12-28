@@ -207,6 +207,7 @@ core::Result<int32_t> PagedKvManager::acquire_from_pool(
         free_list.pop_back();
         auto& meta       = pool[static_cast<size_t>(blk)];
         meta.active_refs = 1u;
+        meta.pin_refs    = 0u;
         meta.in_free     = false;
         meta.cached      = false;
         meta.lru_tick    = ++tick_;
@@ -214,12 +215,12 @@ core::Result<int32_t> PagedKvManager::acquire_from_pool(
         return blk;
     }
 
-    // Free list empty: find LRU unreferenced cached block to evict.
+    // Free list empty: find LRU unreferenced, unpinned cached block to evict.
     int32_t  victim_blk  = -1;
     uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
     for (size_t i = 0; i < pool.size(); ++i) {
         const auto& meta = pool[i];
-        if (meta.active_refs == 0u && meta.cached && !meta.in_free) {
+        if (meta.active_refs == 0u && meta.cached && !meta.in_free && meta.pin_refs == 0u) {
             if (meta.lru_tick < oldest_tick) {
                 oldest_tick = meta.lru_tick;
                 victim_blk  = static_cast<int32_t>(i);
@@ -320,11 +321,35 @@ core::Status PagedKvManager::unmark_block_cached(int32_t block_id) {
     if (block_id < 0 || static_cast<size_t>(block_id) >= full_pool_.size()) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "unmark_block_cached: block_id out of range");
     }
-    auto& meta = full_pool_[static_cast<size_t>(block_id)];
-    meta.cached = false;
+    auto& meta    = full_pool_[static_cast<size_t>(block_id)];
+    meta.cached   = false;
+    meta.pin_refs = 0u;
     if (meta.active_refs == 0u && !meta.in_free) {
         meta.in_free = true;
         full_free_.push_back(block_id);
+    }
+    return core::Status::Ok();
+}
+
+core::Status PagedKvManager::pin_block(int32_t block_id) {
+    if (block_id < 0 || static_cast<size_t>(block_id) >= full_pool_.size()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "pin_block: block_id out of range");
+    }
+    auto& meta = full_pool_[static_cast<size_t>(block_id)];
+    if (meta.in_free) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "pin_block: cannot pin free block");
+    }
+    ++meta.pin_refs;
+    return core::Status::Ok();
+}
+
+core::Status PagedKvManager::unpin_block(int32_t block_id) {
+    if (block_id < 0 || static_cast<size_t>(block_id) >= full_pool_.size()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "unpin_block: block_id out of range");
+    }
+    auto& meta = full_pool_[static_cast<size_t>(block_id)];
+    if (meta.pin_refs > 0u) {
+        --meta.pin_refs;
     }
     return core::Status::Ok();
 }
@@ -341,6 +366,13 @@ bool PagedKvManager::is_block_cached(int32_t block_id) const noexcept {
         return false;
     }
     return full_pool_[static_cast<size_t>(block_id)].cached;
+}
+
+bool PagedKvManager::is_block_pinned(int32_t block_id) const noexcept {
+    if (block_id < 0 || static_cast<size_t>(block_id) >= full_pool_.size()) {
+        return false;
+    }
+    return full_pool_[static_cast<size_t>(block_id)].pin_refs > 0u;
 }
 
 uint64_t PagedKvManager::full_block_generation(int32_t block_id) const noexcept {
@@ -396,11 +428,35 @@ core::Status PagedKvManager::unmark_swa_block_cached(int32_t block_id) {
     if (block_id < 0 || static_cast<size_t>(block_id) >= swa_pool_.size()) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "unmark_swa_block_cached: block_id out of range");
     }
-    auto& meta = swa_pool_[static_cast<size_t>(block_id)];
-    meta.cached = false;
+    auto& meta    = swa_pool_[static_cast<size_t>(block_id)];
+    meta.cached   = false;
+    meta.pin_refs = 0u;
     if (meta.active_refs == 0u && !meta.in_free) {
         meta.in_free = true;
         swa_free_.push_back(block_id);
+    }
+    return core::Status::Ok();
+}
+
+core::Status PagedKvManager::pin_swa_block(int32_t block_id) {
+    if (block_id < 0 || static_cast<size_t>(block_id) >= swa_pool_.size()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "pin_swa_block: block_id out of range");
+    }
+    auto& meta = swa_pool_[static_cast<size_t>(block_id)];
+    if (meta.in_free) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "pin_swa_block: cannot pin free block");
+    }
+    ++meta.pin_refs;
+    return core::Status::Ok();
+}
+
+core::Status PagedKvManager::unpin_swa_block(int32_t block_id) {
+    if (block_id < 0 || static_cast<size_t>(block_id) >= swa_pool_.size()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "unpin_swa_block: block_id out of range");
+    }
+    auto& meta = swa_pool_[static_cast<size_t>(block_id)];
+    if (meta.pin_refs > 0u) {
+        --meta.pin_refs;
     }
     return core::Status::Ok();
 }
@@ -410,6 +466,13 @@ uint32_t PagedKvManager::swa_block_ref_count(int32_t block_id) const noexcept {
         return 0u;
     }
     return swa_pool_[static_cast<size_t>(block_id)].active_refs;
+}
+
+bool PagedKvManager::is_swa_block_pinned(int32_t block_id) const noexcept {
+    if (block_id < 0 || static_cast<size_t>(block_id) >= swa_pool_.size()) {
+        return false;
+    }
+    return swa_pool_[static_cast<size_t>(block_id)].pin_refs > 0u;
 }
 
 uint64_t PagedKvManager::swa_block_generation(int32_t block_id) const noexcept {
@@ -601,7 +664,7 @@ core::Result<SlotAllocationResult> PagedKvManager::allocate_slots(
             } else {
                 // Recycling existing SWA ring slot!
                 const auto& meta = swa_pool_[static_cast<size_t>(cur)];
-                if (meta.active_refs > 1u || (meta.cached && !swa_free_.empty())) {
+                if (meta.active_refs > 1u || meta.pin_refs > 0u || (meta.cached && !swa_free_.empty())) {
                     // Copy-on-recycle: preserve shared or cached prefix SWA block cleanly
                     auto blk = acquire_swa_block();
                     if (!blk.ok()) {
@@ -743,7 +806,7 @@ core::Status PagedKvManager::free_seq(uint32_t seq_id) {
 uint32_t PagedKvManager::reclaimable_full_blocks() const noexcept {
     uint32_t count = static_cast<uint32_t>(full_free_.size());
     for (const auto& m : full_pool_) {
-        if (m.active_refs == 0u && m.cached && !m.in_free) {
+        if (m.active_refs == 0u && m.cached && !m.in_free && m.pin_refs == 0u) {
             ++count;
         }
     }
@@ -753,7 +816,7 @@ uint32_t PagedKvManager::reclaimable_full_blocks() const noexcept {
 uint32_t PagedKvManager::reclaimable_swa_blocks() const noexcept {
     uint32_t count = static_cast<uint32_t>(swa_free_.size());
     for (const auto& m : swa_pool_) {
-        if (m.active_refs == 0u && m.cached && !m.in_free) {
+        if (m.active_refs == 0u && m.cached && !m.in_free && m.pin_refs == 0u) {
             ++count;
         }
     }
@@ -767,6 +830,7 @@ void PagedKvManager::reset_all() noexcept {
         const uint32_t idx = i - 1u;
         auto& meta         = full_pool_[idx];
         meta.active_refs   = 0u;
+        meta.pin_refs      = 0u;
         meta.cached        = false;
         meta.in_free       = true;
         meta.lru_tick      = 0u;
@@ -778,6 +842,7 @@ void PagedKvManager::reset_all() noexcept {
         const uint32_t idx = i - 1u;
         auto& meta         = swa_pool_[idx];
         meta.active_refs   = 0u;
+        meta.pin_refs      = 0u;
         meta.cached        = false;
         meta.in_free       = true;
         meta.lru_tick      = 0u;

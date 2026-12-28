@@ -134,6 +134,24 @@ struct ServerMetricsSnapshot {
     uint64_t                  quota_rejections_total     = 0u;
     uint64_t                  batched_decode_steps_total = 0u;
     uint64_t                  prefill_interleaves_total  = 0u;
+
+    // Tiered RAM/Disk KV cache & System Prompt Learning telemetry (WP 1B.4 / ADR-0009)
+    uint64_t                  cache_ram_used_bytes             = 0u;
+    uint64_t                  cache_ram_budget_bytes           = 0u;
+    uint64_t                  cache_ram_entries                = 0u;
+    uint64_t                  cache_ram_hits_total             = 0u;
+    uint64_t                  cache_ram_evictions_total        = 0u;
+    uint64_t                  cache_disk_used_bytes            = 0u;
+    uint64_t                  cache_disk_budget_bytes          = 0u;
+    uint64_t                  cache_disk_entries               = 0u;
+    uint64_t                  cache_disk_hits_total            = 0u;
+    uint64_t                  cache_disk_writes_bytes_total    = 0u;
+    uint64_t                  cache_disk_evictions_total       = 0u;
+    uint64_t                  cache_disk_corrupt_skipped_total = 0u;
+    uint64_t                  learned_prefixes_pinned          = 0u;
+    uint64_t                  learned_prefixes_prewarmed       = 0u;
+    uint64_t                  learned_prefix_hits_total        = 0u;
+
     std::vector<SlotSnapshot> slots;
     std::optional<engine::bench::RooflineSnapshot> roofline_profile;
 };

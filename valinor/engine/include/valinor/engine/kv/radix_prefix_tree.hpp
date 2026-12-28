@@ -57,6 +57,17 @@ public:
     // Respects SWA boundary cleanly: verifies SWA tail block generations for hybrid SWA models.
     [[nodiscard]] PrefixMatchResult match_prefix(std::span<const int32_t> tokens);
 
+    // Side-effect-free read-only probe of how many complete 16-token prefix blocks (with valid SWA tail)
+    // are currently hot in VRAM without mutating stats or LRU timestamps.
+    [[nodiscard]] uint32_t peek_prefix_match_tokens(std::span<const int32_t> tokens) const noexcept;
+
+    // Pins / unpins all blocks along an exact block-aligned prefix currently stored in the tree
+    // so evict_lru_blocks() and PagedKvManager eviction skip them (idempotent per exact prefix).
+    [[nodiscard]] core::Status pin_prefix(std::span<const int32_t> tokens);
+    [[nodiscard]] core::Status unpin_prefix(std::span<const int32_t> tokens);
+    [[nodiscard]] bool         is_prefix_pinned(std::span<const int32_t> tokens) const noexcept;
+    [[nodiscard]] size_t       pinned_prefix_count() const noexcept { return pinned_prefix_count_; }
+
     // Inserts complete 16-token blocks of `tokens` mapped to `full_block_ids`.
     // Optional `swa_block_table` (ring-indexed by logical_blk % swa_ring_blocks) records
     // live SWA tail blocks + their generations for zero-recompute hybrid prefix reuse.
@@ -86,11 +97,18 @@ private:
         int32_t                                           swa_block_id  = -1;
         uint64_t                                          swa_gen       = 0;
         uint64_t                                          lru_tick      = 0;
+        uint32_t                                          pin_refs      = 0;
+        bool                                              pinned_leaf   = false;
         Node*                                             parent        = nullptr;
         // Bucketed by 64-bit hash so hash collisions coexist cleanly without clobbering!
         std::unordered_map<uint64_t, std::vector<std::unique_ptr<Node>>> children;
     };
 
+    Node* find_exact_child(
+        Node* parent,
+        std::span<const int32_t> blk_span,
+        uint64_t* collisions = nullptr) const noexcept;
+    bool find_exact_path(std::span<const int32_t> tokens, std::vector<Node*>& out_path) const;
     void detach_and_unmark_subtree(Node* node, bool skip_unmark_id = false, int32_t already_evicted_id = -1);
     void collect_evictable_leaves(Node* node, std::vector<Node*>& out) const;
     void remove_node_from_parent(Node* node);
@@ -99,8 +117,9 @@ private:
     BlockHashFn                           hash_fn_;
     std::unique_ptr<Node>                 root_;
     std::unordered_map<int32_t, Node*>    block_to_node_;
-    size_t                                node_count_ = 0;
-    uint64_t                              tick_       = 1;
+    size_t                                node_count_          = 0;
+    size_t                                pinned_prefix_count_ = 0;
+    uint64_t                              tick_                = 1;
     RadixTreeStats                        stats_{};
 };
 

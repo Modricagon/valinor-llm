@@ -19,6 +19,7 @@ add_executable(valinor-test-unit
     unit/test_tokenizer_and_server_cpu.cpp
     unit/test_bench_and_autotune_cpu.cpp
     unit/test_concurrency_and_guards.cpp
+    unit/test_cache_and_learning.cpp
 )
 
 target_link_libraries(valinor-test-unit

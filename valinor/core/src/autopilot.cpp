@@ -526,6 +526,9 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
             cli_i64(0, ov.arena_margin_mib, ov.src_margin);
         } else if (key == "--cache-ram") {
             cli_i64(0, ov.cache_ram_mib, ov.src_cache_ram);
+        } else if (key == "--no-cache-ram") {
+            ov.cache_ram_mib = 0;
+            ov.src_cache_ram = SettingSource::Cli;
         } else if (key == "--cache-disk") {
             cli_i64(0, ov.cache_disk_mib, ov.src_cache_disk);
         } else if (key == "--no-cache-disk") {
@@ -622,6 +625,22 @@ std::filesystem::path default_config_dir(const IEnvProvider& env) {
     }
     if (auto v = env.get("HOME"); v.has_value() && !v->empty()) {
         return std::filesystem::path(*v) / ".config" / "valinor";
+    }
+    return std::filesystem::path(".valinor");
+}
+
+std::filesystem::path default_data_dir(const IEnvProvider& env) {
+    if (auto v = env.get("VALINOR_DATA_DIR"); v.has_value() && !v->empty()) {
+        return std::filesystem::path(*v);
+    }
+    if (auto v = env.get("XDG_DATA_HOME"); v.has_value() && !v->empty()) {
+        return std::filesystem::path(*v) / "valinor";
+    }
+    if (auto v = env.get("LOCALAPPDATA"); v.has_value() && !v->empty()) {
+        return std::filesystem::path(*v) / "Valinor";
+    }
+    if (auto v = env.get("HOME"); v.has_value() && !v->empty()) {
+        return std::filesystem::path(*v) / ".local" / "share" / "valinor";
     }
     return std::filesystem::path(".valinor");
 }

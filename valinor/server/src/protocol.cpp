@@ -631,9 +631,10 @@ nlohmann::json format_openai_completions_json(const InferenceResult& res) {
         {"model",   res.model},
         {"choices", nlohmann::json::array({std::move(choice)})},
         {"usage", {
-            {"prompt_tokens",     res.prompt_tokens},
-            {"completion_tokens", res.completion_tokens},
-            {"total_tokens",      res.prompt_tokens + res.completion_tokens},
+            {"prompt_tokens",         res.prompt_tokens},
+            {"completion_tokens",     res.completion_tokens},
+            {"total_tokens",          res.prompt_tokens + res.completion_tokens},
+            {"prompt_tokens_details", {{"cached_tokens", res.prefix_cached_tokens}}},
         }},
         {"timings", build_timings_json(res)},
     };
@@ -690,9 +691,10 @@ nlohmann::json format_openai_chat_json(const InferenceResult& res) {
         {"model",   res.model},
         {"choices", nlohmann::json::array({std::move(choice)})},
         {"usage", {
-            {"prompt_tokens",     res.prompt_tokens},
-            {"completion_tokens", res.completion_tokens},
-            {"total_tokens",      res.prompt_tokens + res.completion_tokens},
+            {"prompt_tokens",         res.prompt_tokens},
+            {"completion_tokens",     res.completion_tokens},
+            {"total_tokens",          res.prompt_tokens + res.completion_tokens},
+            {"prompt_tokens_details", {{"cached_tokens", res.prefix_cached_tokens}}},
         }},
         {"timings", build_timings_json(res)},
     };
@@ -787,9 +789,10 @@ nlohmann::json format_openai_responses_json(const InferenceResult& res) {
         {"output",      std::move(output)},
         {"output_text", res.content},
         {"usage", {
-            {"input_tokens",  res.prompt_tokens},
-            {"output_tokens", res.completion_tokens},
-            {"total_tokens",  res.prompt_tokens + res.completion_tokens},
+            {"input_tokens",         res.prompt_tokens},
+            {"output_tokens",        res.completion_tokens},
+            {"total_tokens",         res.prompt_tokens + res.completion_tokens},
+            {"input_tokens_details", {{"cached_tokens", res.prefix_cached_tokens}}},
         }},
     };
 }
@@ -831,9 +834,10 @@ std::string format_openai_completion_chunk(
     };
     if (final_usage != nullptr) {
         j["usage"] = nlohmann::json{
-            {"prompt_tokens",     final_usage->prompt_tokens},
-            {"completion_tokens", final_usage->completion_tokens},
-            {"total_tokens",      final_usage->prompt_tokens + final_usage->completion_tokens},
+            {"prompt_tokens",         final_usage->prompt_tokens},
+            {"completion_tokens",     final_usage->completion_tokens},
+            {"total_tokens",          final_usage->prompt_tokens + final_usage->completion_tokens},
+            {"prompt_tokens_details", {{"cached_tokens", final_usage->prefix_cached_tokens}}},
         };
         j["timings"] = build_timings_json(*final_usage);
     }
@@ -862,9 +866,10 @@ std::string format_openai_chat_chunk(
     };
     if (final_usage != nullptr) {
         j["usage"] = nlohmann::json{
-            {"prompt_tokens",     final_usage->prompt_tokens},
-            {"completion_tokens", final_usage->completion_tokens},
-            {"total_tokens",      final_usage->prompt_tokens + final_usage->completion_tokens},
+            {"prompt_tokens",         final_usage->prompt_tokens},
+            {"completion_tokens",     final_usage->completion_tokens},
+            {"total_tokens",          final_usage->prompt_tokens + final_usage->completion_tokens},
+            {"prompt_tokens_details", {{"cached_tokens", final_usage->prefix_cached_tokens}}},
         };
         j["timings"] = build_timings_json(*final_usage);
     }
@@ -954,7 +959,37 @@ std::string format_prometheus_metrics(const ServerMetricsSnapshot& m) {
         << "# TYPE valinor_batched_decode_steps_total counter\n"
         << "valinor_batched_decode_steps_total " << m.batched_decode_steps_total << "\n"
         << "# TYPE valinor_prefill_interleaves_total counter\n"
-        << "valinor_prefill_interleaves_total " << m.prefill_interleaves_total << "\n";
+        << "valinor_prefill_interleaves_total " << m.prefill_interleaves_total << "\n"
+        << "# TYPE valinor_cache_ram_used_bytes gauge\n"
+        << "valinor_cache_ram_used_bytes " << m.cache_ram_used_bytes << "\n"
+        << "# TYPE valinor_cache_ram_budget_bytes gauge\n"
+        << "valinor_cache_ram_budget_bytes " << m.cache_ram_budget_bytes << "\n"
+        << "# TYPE valinor_cache_ram_entries gauge\n"
+        << "valinor_cache_ram_entries " << m.cache_ram_entries << "\n"
+        << "# TYPE valinor_cache_ram_hits_total counter\n"
+        << "valinor_cache_ram_hits_total " << m.cache_ram_hits_total << "\n"
+        << "# TYPE valinor_cache_ram_evictions_total counter\n"
+        << "valinor_cache_ram_evictions_total " << m.cache_ram_evictions_total << "\n"
+        << "# TYPE valinor_cache_disk_used_bytes gauge\n"
+        << "valinor_cache_disk_used_bytes " << m.cache_disk_used_bytes << "\n"
+        << "# TYPE valinor_cache_disk_budget_bytes gauge\n"
+        << "valinor_cache_disk_budget_bytes " << m.cache_disk_budget_bytes << "\n"
+        << "# TYPE valinor_cache_disk_entries gauge\n"
+        << "valinor_cache_disk_entries " << m.cache_disk_entries << "\n"
+        << "# TYPE valinor_cache_disk_hits_total counter\n"
+        << "valinor_cache_disk_hits_total " << m.cache_disk_hits_total << "\n"
+        << "# TYPE valinor_cache_disk_writes_bytes_total counter\n"
+        << "valinor_cache_disk_writes_bytes_total " << m.cache_disk_writes_bytes_total << "\n"
+        << "# TYPE valinor_cache_disk_evictions_total counter\n"
+        << "valinor_cache_disk_evictions_total " << m.cache_disk_evictions_total << "\n"
+        << "# TYPE valinor_cache_disk_corrupt_skipped_total counter\n"
+        << "valinor_cache_disk_corrupt_skipped_total " << m.cache_disk_corrupt_skipped_total << "\n"
+        << "# TYPE valinor_learned_prefixes_pinned gauge\n"
+        << "valinor_learned_prefixes_pinned " << m.learned_prefixes_pinned << "\n"
+        << "# TYPE valinor_learned_prefixes_prewarmed gauge\n"
+        << "valinor_learned_prefixes_prewarmed " << m.learned_prefixes_prewarmed << "\n"
+        << "# TYPE valinor_learned_prefix_hits_total counter\n"
+        << "valinor_learned_prefix_hits_total " << m.learned_prefix_hits_total << "\n";
     return oss.str();
 }
 
@@ -1001,8 +1036,23 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
         {"prefill_interleaves_total",  m.prefill_interleaves_total},
         {"vram_used_bytes",            m.vram_used_bytes},
         {"vram_total_bytes",           m.vram_total_bytes},
-        {"ram_used_bytes",             m.ram_used_bytes},
-        {"kv_blocks_used",             m.kv_blocks_used},
+        {"ram_used_bytes",                  m.ram_used_bytes},
+        {"cache_ram_used_bytes",            m.cache_ram_used_bytes},
+        {"cache_ram_budget_bytes",          m.cache_ram_budget_bytes},
+        {"cache_ram_entries",               m.cache_ram_entries},
+        {"cache_ram_hits_total",            m.cache_ram_hits_total},
+        {"cache_ram_evictions_total",       m.cache_ram_evictions_total},
+        {"cache_disk_used_bytes",           m.cache_disk_used_bytes},
+        {"cache_disk_budget_bytes",         m.cache_disk_budget_bytes},
+        {"cache_disk_entries",              m.cache_disk_entries},
+        {"cache_disk_hits_total",           m.cache_disk_hits_total},
+        {"cache_disk_writes_bytes_total",   m.cache_disk_writes_bytes_total},
+        {"cache_disk_evictions_total",      m.cache_disk_evictions_total},
+        {"cache_disk_corrupt_skipped_total", m.cache_disk_corrupt_skipped_total},
+        {"learned_prefixes_pinned",         m.learned_prefixes_pinned},
+        {"learned_prefixes_prewarmed",      m.learned_prefixes_prewarmed},
+        {"learned_prefix_hits_total",       m.learned_prefix_hits_total},
+        {"kv_blocks_used",                  m.kv_blocks_used},
         {"kv_blocks_total",            m.kv_blocks_total},
         {"slots",                      std::move(slots_arr)},
     };

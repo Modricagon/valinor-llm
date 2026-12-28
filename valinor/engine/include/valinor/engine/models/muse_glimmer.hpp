@@ -76,6 +76,18 @@ public:
     void set_graphs_enabled(bool enabled) noexcept override;
     [[nodiscard]] core::Status set_loop_count(uint32_t loop_count) override;
 
+    // Block-level KV snapshot export/import for --cache-ram, --cache-disk & prompt learning (WP 1B.4).
+    [[nodiscard]] kv::KvCacheFingerprint kv_cache_fingerprint() const override { return kv_fingerprint_; }
+    [[nodiscard]] uint32_t match_vram_prefix_tokens(std::span<const int32_t> tokens) const override;
+    [[nodiscard]] core::Result<kv::KvPrefixSnapshot> export_prefix_kv(
+        uint32_t seq_id,
+        std::span<const int32_t> tokens) override;
+    [[nodiscard]] core::Status import_prefix_kv(
+        const kv::KvPrefixSnapshot& snap,
+        bool pin_in_radix = false) override;
+    [[nodiscard]] core::Status pin_vram_prefix(std::span<const int32_t> tokens) override;
+    [[nodiscard]] core::Status unpin_vram_prefix(std::span<const int32_t> tokens) override;
+
     [[nodiscard]] const ModelSpec& spec() const noexcept override { return spec_; }
     [[nodiscard]] RunnerTelemetry  telemetry() const noexcept override;
     [[nodiscard]] uint32_t         world_size() const noexcept override {
@@ -254,6 +266,7 @@ private:
         runtime::BatchSlotSampleMeta*           batch_sample_meta_dev = nullptr; // [kMaxParallelSlots] per-slot sampling metadata
         runtime::HipPinnedBuffer                meta_pinned{};
         runtime::HipPinnedBuffer                compact_slots_pinned{};       // Dedicated 64B pinned staging (zero sync!)
+        runtime::HipPinnedBuffer                kv_xfer_pinned_{};            // Pre-allocated KV snapshot D2H/H2D staging (0 mid-loop hipMalloc!)
 
         // Coherent mapped VTopK local rows [16] for zero-copy rank-0 merge
         runtime::HipPinnedBuffer                vtopk_local_pinned{};
@@ -351,6 +364,7 @@ private:
 
     [[nodiscard]] core::Status gather_full_logits_from_ranks(uint32_t T_lm);
     [[nodiscard]] core::Status apply_kv_cow_copies(std::span<const kv::BlockCopyOp> copies);
+    void                       rebuild_kv_fingerprint();
     [[nodiscard]] core::Status record_single_gpu_batch_decode(
         RankState& rs,
         uint32_t B,
@@ -366,6 +380,8 @@ private:
     std::vector<RankState>                      ranks_;
     kv::PagedKvManager                          kv_manager_{};
     kv::RadixPrefixTree                         prefix_tree_{};
+    kv::KvCacheFingerprint                      kv_fingerprint_{};
+    std::string                                 model_fingerprint_sha256_;
     std::unordered_map<uint32_t, SeqTokenHistory> seq_tokens_;
 
     // Rank-0 sampling & multi-rank VTopK merge handles

@@ -14,6 +14,7 @@
 #include "valinor/engine/vocab/tokenizer.hpp"
 #include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
+#include "valinor/server/conversation_cache.hpp"
 #include "valinor/server/http_server.hpp"
 #include "valinor/server/memd_client.hpp"
 #include "valinor/server/reconfigure.hpp"
@@ -82,6 +83,13 @@ struct ServerCliOptions {
     bool                  no_health_guard       = false;
     bool                  profile_roofline      = false;
     std::filesystem::path config_dir;
+    std::optional<int64_t> cache_ram_mib;
+    std::optional<int64_t> cache_disk_mib;
+    std::filesystem::path cache_disk_dir;
+    bool                  prompt_learn          = true;
+    uint32_t              prompt_learn_min_tokens = 256u;
+    uint32_t              prompt_learn_min_hits   = 2u;
+    uint32_t              prompt_learn_max_pinned = 8u;
 };
 
 void print_usage() {
@@ -132,7 +140,17 @@ void print_usage() {
         << "  --thermal-cooldown-ms <ms> Cooldown pacing in Critical thermal/VRAM state (default: 25)\n"
         << "  --no-health-guard          Disable thermal/VRAM self-protection guardrails\n"
         << "  --profile-roofline         Enable live per-phase Roofline Profiler\n"
-        << "  --config-dir <dir>         Override tuned-profiles config directory\n";
+        << "  --config-dir <dir>         Override tuned-profiles config directory\n"
+        << "  --cache-ram <MiB>          Host RAM KV cache budget in MiB (0 disables, auto-sized by Autopilot)\n"
+        << "  --no-cache-ram             Disable Host RAM KV cache pool\n"
+        << "  --cache-disk <MiB>         Persistent .valkv disk cache cap in MiB (default: 16384, <= 15% free disk)\n"
+        << "  --no-cache-disk            Disable persistent .valkv disk conversation parking\n"
+        << "  --cache-disk-dir <path>    Override .valkv disk cache directory (default: <data_dir>/kv-cache)\n"
+        << "  --prompt-learn             Enable automatic shared system-prompt learning & pre-warm (default: on)\n"
+        << "  --no-prompt-learn          Disable automatic system-prompt learning\n"
+        << "  --prompt-learn-min-tokens <N> Minimum shared prefix tokens to learn (default: 256)\n"
+        << "  --prompt-learn-min-hits <N>   Minimum shared prefix hits before pinning (default: 2)\n"
+        << "  --prompt-learn-max-pinned <N> Maximum pinned learned prefixes per model (default: 8)\n";
 }
 
 bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::string>& raw_args, std::string& err) {
@@ -312,6 +330,38 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.config_dir = std::filesystem::path(*v);
+        } else if (arg == "--cache-ram") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.cache_ram_mib = std::max<int64_t>(0, std::stoll(std::string(*v)));
+        } else if (arg == "--no-cache-ram") {
+            opts.cache_ram_mib = 0;
+        } else if (arg == "--cache-disk") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.cache_disk_mib = std::max<int64_t>(0, std::stoll(std::string(*v)));
+        } else if (arg == "--no-cache-disk") {
+            opts.cache_disk_mib = 0;
+        } else if (arg == "--cache-disk-dir") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.cache_disk_dir = std::filesystem::path(*v);
+        } else if (arg == "--prompt-learn") {
+            opts.prompt_learn = true;
+        } else if (arg == "--no-prompt-learn") {
+            opts.prompt_learn = false;
+        } else if (arg == "--prompt-learn-min-tokens") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.prompt_learn_min_tokens = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--prompt-learn-min-hits") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.prompt_learn_min_hits = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--prompt-learn-max-pinned") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.prompt_learn_max_pinned = static_cast<uint32_t>(std::stoul(std::string(*v)));
         } else {
             err = "unrecognized option: " + std::string(arg);
             return false;
@@ -472,6 +522,10 @@ int main(int argc, char** argv) {
     bool                     resolved_host_embed         = opts.host_embed.value_or(false);
     uint32_t                 resolved_overflow_ffn       = opts.overflow_ffn_layers.value_or(0u);
     uint32_t                 resolved_parallel           = opts.parallel_slots.value_or(1u);
+    int64_t                  resolved_cache_ram_mib      = opts.cache_ram_mib.value_or(
+        env.is_set("VALINOR_CACHE_RAM") ? std::max<int64_t>(0, env.get_int("VALINOR_CACHE_RAM", 0)) : 0);
+    int64_t                  resolved_cache_disk_mib     = opts.cache_disk_mib.value_or(
+        env.is_set("VALINOR_CACHE_DISK") ? std::max<int64_t>(0, env.get_int("VALINOR_CACHE_DISK", 16384)) : 16384);
     std::optional<core::AutopilotPlan> active_plan;
     std::vector<core::GpuDeviceInfo>   probed_gpus;
     auto model_summary_res = core::read_gguf_summary(opts.model_path);
@@ -561,6 +615,12 @@ int main(int argc, char** argv) {
                 if (!opts.parallel_slots.has_value() && plan.parallel_slots > 0) {
                     resolved_parallel = std::clamp<uint32_t>(
                         static_cast<uint32_t>(plan.parallel_slots), 1u, engine::runtime::kMaxParallelSlots);
+                }
+                if (!opts.cache_ram_mib.has_value()) {
+                    resolved_cache_ram_mib = std::max<int64_t>(0, plan.cache_ram_mib);
+                }
+                if (!opts.cache_disk_mib.has_value()) {
+                    resolved_cache_disk_mib = std::max<int64_t>(0, plan.cache_disk_mib);
                 }
                 if (const auto orig_draft = opts.draft_path;
                     core::apply_autopilot_draft_decision(plan, opts.draft_path)) {
@@ -791,6 +851,43 @@ int main(int argc, char** argv) {
     hg_cfg.critical_cooldown_ms = opts.thermal_cooldown_ms;
     auto health_guard = std::make_shared<core::SystemHealthGuard>(hg_cfg);
 
+    // Tiered RAM/Disk KV Conversation Cache + System Prompt Learning (WP 1B.4 / ADR-0009)
+    std::shared_ptr<server::ConversationCacheManager> conv_cache;
+    {
+        const auto data_dir = core::default_data_dir(env);
+        std::filesystem::path disk_dir = opts.cache_disk_dir;
+        if (disk_dir.empty()) {
+            if (auto env_dir = env.get("VALINOR_CACHE_DISK_DIR"); env_dir.has_value() && !env_dir->empty()) {
+                disk_dir = std::filesystem::path(*env_dir);
+            } else {
+                disk_dir = data_dir / "kv-cache";
+            }
+        }
+        const std::filesystem::path learned_path =
+            !opts.cache_disk_dir.empty()
+                ? (opts.cache_disk_dir / "learned-prefixes.json")
+                : (data_dir / "learned-prefixes.json");
+
+        server::ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes        = static_cast<uint64_t>(std::max<int64_t>(0, resolved_cache_ram_mib)) * 1024ull * 1024ull;
+        ccfg.disk_enabled            = (resolved_cache_disk_mib > 0);
+        ccfg.disk_budget_bytes       = static_cast<uint64_t>(std::max<int64_t>(0, resolved_cache_disk_mib)) * 1024ull * 1024ull;
+        ccfg.disk_dir                = disk_dir;
+        ccfg.prompt_learn_enabled    = opts.prompt_learn && (ccfg.ram_budget_bytes > 0u || ccfg.disk_enabled);
+        ccfg.learned_prefixes_path   = learned_path;
+        ccfg.prompt_learn_min_tokens = opts.prompt_learn_min_tokens;
+        ccfg.prompt_learn_min_hits   = opts.prompt_learn_min_hits;
+        ccfg.prompt_learn_max_pinned = opts.prompt_learn_max_pinned;
+
+        auto cm = std::make_shared<server::ConversationCacheManager>(ccfg);
+        if (auto cst = cm->initialize(runner->kv_cache_fingerprint()); !cst.ok()) {
+            std::cerr << "[valinor-server] warning: conversation cache init failed ("
+                      << cst.to_string() << "); continuing without RAM/disk KV cache\n";
+        } else {
+            conv_cache = std::move(cm);
+        }
+    }
+
     server::SchedulerConfig scfg{};
     scfg.model_id  = runner->spec().model_name.empty() ? opts.model_path.stem().string() : runner->spec().model_name;
     scfg.num_slots = resolved_parallel;
@@ -804,7 +901,8 @@ int main(int argc, char** argv) {
         &runtime_store,
         nullptr,
         health_guard,
-        &api_keys);
+        &api_keys,
+        conv_cache);
     scheduler.start();
 
     server::HttpServerConfig hcfg{};
@@ -836,12 +934,16 @@ int main(int argc, char** argv) {
         }
     });
 
+    const auto init_snap = scheduler.metrics_snapshot();
     std::cout << "[valinor-server] engine=valinor-native model=" << scfg.model_id
               << " arch=" << scheduler.architecture()
               << " world_size=" << scheduler.world_size()
               << " parallel=" << scfg.num_slots
               << " decode_deadline_ms=" << resolved_decode_deadline_ms
               << " suffix_draft=" << (resolved_suffix_draft ? "on" : "off")
+              << " cache_ram_mib=" << (init_snap.cache_ram_budget_bytes / (1024ull * 1024ull))
+              << " cache_disk_mib=" << (init_snap.cache_disk_budget_bytes / (1024ull * 1024ull))
+              << " prewarmed=" << init_snap.learned_prefixes_prewarmed
               << " listening=http://" << hcfg.host << ":" << bind_res.value() << "\n";
 
     auto run_st = http_srv.run_blocking();
