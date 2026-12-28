@@ -133,18 +133,9 @@ if(VALINOR_ENABLE_HIP)
     if(VALINOR_LLVM_BIN_DIR)
         list(APPEND _zspill_llvm_args --llvm-bin "${VALINOR_LLVM_BIN_DIR}")
     endif()
-    add_test(
-        NAME check_zero_spill_runtime
-        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
-            ${_zspill_llvm_args}
-            --require-non-empty
-            --input "$<TARGET_FILE:valinor_engine>"
-            --input "$<TARGET_FILE:valinor-test-runtime>"
-            --input "${_test_hsaco_out}"
-    )
 
     # -----------------------------------------------------------------------
-    # Layer 2 — Exhaustive QuantTrait<Q> GEMM Kernel Matrix (WP 1.4A)
+    # Layer 2 — Exhaustive QuantTrait<Q> GEMM Kernel Matrix (WP 1.4A / 1B.1)
     # -----------------------------------------------------------------------
     add_executable(valinor-test-kernels-gemm
         gpu/test_kernels_gemm.cpp
@@ -163,15 +154,6 @@ if(VALINOR_ENABLE_HIP)
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
         )
     endif()
-
-    add_test(
-        NAME check_zero_spill_kernels_gemm
-        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
-            ${_zspill_llvm_args}
-            --require-non-empty
-            --input "$<TARGET_FILE:valinor_engine>"
-            --input "$<TARGET_FILE:valinor-test-kernels-gemm>"
-    )
 
     # -----------------------------------------------------------------------
     # Layer 2 — Exhaustive Attention, Fused Boundary, TP & GPU Sampler Suite (WP 1.4B)
@@ -193,15 +175,6 @@ if(VALINOR_ENABLE_HIP)
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
         )
     endif()
-
-    add_test(
-        NAME check_zero_spill_kernels_attn
-        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
-            ${_zspill_llvm_args}
-            --require-non-empty
-            --input "$<TARGET_FILE:valinor_engine>"
-            --input "$<TARGET_FILE:valinor-test-kernels-attn-sampler>"
-    )
 
     # -----------------------------------------------------------------------
     # Layer 3 — Synthetic 2 MiB Toy-Model End-to-End Suite (WP 1.6)
@@ -231,16 +204,6 @@ if(VALINOR_ENABLE_HIP)
         )
     endif()
 
-    add_test(
-        NAME check_zero_spill_e2e
-        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
-            ${_zspill_llvm_args}
-            --require-non-empty
-            --input "$<TARGET_FILE:valinor_engine>"
-            --input "$<TARGET_FILE:valinor-engine>"
-            --input "$<TARGET_FILE:valinor-test-e2e>"
-    )
-
     # -----------------------------------------------------------------------
     # Layer 2 & 3 — Speculative Decoding (DFlash2 + Suffix) & XGrammar E2E (WP 1.7)
     # -----------------------------------------------------------------------
@@ -269,16 +232,6 @@ if(VALINOR_ENABLE_HIP)
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
         )
     endif()
-
-    add_test(
-        NAME check_zero_spill_spec
-        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
-            ${_zspill_llvm_args}
-            --require-non-empty
-            --input "$<TARGET_FILE:valinor_engine>"
-            --input "$<TARGET_FILE:valinor-engine>"
-            --input "$<TARGET_FILE:valinor-test-spec-e2e>"
-    )
 
     # -----------------------------------------------------------------------
     # Layer 4 — Real Multi-Protocol HTTP/SSE Server Integration Suite (WP 1.8)
@@ -312,16 +265,6 @@ if(VALINOR_ENABLE_HIP)
         )
     endif()
 
-    add_test(
-        NAME check_zero_spill_server
-        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
-            ${_zspill_llvm_args}
-            --require-non-empty
-            --input "$<TARGET_FILE:valinor_engine>"
-            --input "$<TARGET_FILE:valinor-server>"
-            --input "$<TARGET_FILE:valinor-test-server>"
-    )
-
     # -----------------------------------------------------------------------
     # Layer 3 — Built-In Benchmark, Roofline Profiler & Live Auto-Tuner E2E (WP 1.9)
     # -----------------------------------------------------------------------
@@ -353,13 +296,23 @@ if(VALINOR_ENABLE_HIP)
         )
     endif()
 
+    # Consolidated ADR-0003 Zero-Spill Check across all compiled libraries, binaries, .hsaco, and GPU tests.
+    # Deduplicates shared offload bundles across inputs while verifying EVERY unique compiled kernel once.
     add_test(
-        NAME check_zero_spill_bench
+        NAME check_zero_spill_all
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py"
             ${_zspill_llvm_args}
             --require-non-empty
             --input "$<TARGET_FILE:valinor_engine>"
             --input "$<TARGET_FILE:valinor-engine>"
+            --input "$<TARGET_FILE:valinor-server>"
+            --input "${_test_hsaco_out}"
+            --input "$<TARGET_FILE:valinor-test-runtime>"
+            --input "$<TARGET_FILE:valinor-test-kernels-gemm>"
+            --input "$<TARGET_FILE:valinor-test-kernels-attn-sampler>"
+            --input "$<TARGET_FILE:valinor-test-e2e>"
+            --input "$<TARGET_FILE:valinor-test-spec-e2e>"
+            --input "$<TARGET_FILE:valinor-test-server>"
             --input "$<TARGET_FILE:valinor-test-bench-e2e>"
     )
 endif()

@@ -71,8 +71,8 @@ enum class GgufQuantType : uint32_t {
     NVFP4   = 40,
     Q1_0    = 41, // Dropped legacy
     Q2_0    = 42,
-    IQ3_KS  = 43,
-    IQ3_K   = 44,
+    IQ3_K   = 43,
+    IQ3_KS  = 44,
     IQ4_K   = 45,
     IQ5_K   = 46,
     IQ6_K   = 47,
@@ -83,6 +83,8 @@ enum class GgufQuantType : uint32_t {
     Unknown = 0xFFFFFFFFu,
 };
 
+static_assert(static_cast<uint32_t>(GgufQuantType::IQ3_K) == 43,
+              "IQ3_K must carry canonical GGUF wire ID 43");
 static_assert(static_cast<uint32_t>(GgufQuantType::IQ4_KS) == 48,
               "IQ4_KS must carry canonical GGUF wire ID 48");
 

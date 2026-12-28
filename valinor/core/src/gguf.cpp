@@ -450,12 +450,12 @@ QuantTypeInfo get_quant_type_info(GgufQuantType type) noexcept {
         case GgufQuantType::NVFP4:   return {type, "NVFP4",   64,  36,  0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::Q1_0:    return {type, "Q1_0",    128, 18,  0, QuantSupportClass::DroppedLegacy};
         case GgufQuantType::Q2_0:    return {type, "Q2_0",    64,  18,  0, QuantSupportClass::ActiveTierA};
-        case GgufQuantType::IQ3_KS:  return {type, "IQ3_KS",  256, 102, 0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::IQ3_K:   return {type, "IQ3_K",   256, 110, 0, QuantSupportClass::ActiveTierA};
+        case GgufQuantType::IQ3_KS:  return {type, "IQ3_KS",  256, 104, 0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::IQ4_K:   return {type, "IQ4_K",   256, 144, 0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::IQ5_K:   return {type, "IQ5_K",   256, 176, 0, QuantSupportClass::ActiveTierA};
-        case GgufQuantType::IQ6_K:   return {type, "IQ6_K",   256, 210, 0, QuantSupportClass::ActiveTierA};
-        case GgufQuantType::IQ4_KS:  return {type, "IQ4_KS",  256, 136, 0, QuantSupportClass::ActiveTierA};
+        case GgufQuantType::IQ6_K:   return {type, "IQ6_K",   256, 212, 0, QuantSupportClass::ActiveTierA};
+        case GgufQuantType::IQ4_KS:  return {type, "IQ4_KS",  256, 140, 0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::FP8:     return {type, "FP8",     1,   1,   0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::IQ2_M:   return {type, "IQ2_M",   256, 86,  0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::IQ3_XS:  return {type, "IQ3_XS",  256, 104, 0, QuantSupportClass::ActiveTierA};

@@ -13,7 +13,10 @@ Fails with non-zero exit code if ANY checked hot-path kernel has
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import dataclasses
+import hashlib
+import os
 import pathlib
 import re
 import shutil
@@ -261,15 +264,29 @@ def _unbundle_and_read_notes(
     bundler: str,
     readelf: str,
     tmp_dir: pathlib.Path,
+    seen_hashes: Optional[Set[bytes]] = None,
 ) -> List[str]:
     """Split concatenated __CLANG_OFFLOAD_BUNDLE__ and compressed CCOB blobs and read AMDHSA notes."""
-    outputs: List[str] = []
     spans = _find_bundle_spans(bundle_bytes)
     if not spans:
-        return outputs
+        return []
 
+    unique_chunks: List[Tuple[int, bytes]] = []
     for b_idx, (start, end) in enumerate(spans):
         chunk = bundle_bytes[start:end]
+        if seen_hashes is not None:
+            digest = hashlib.blake2b(chunk, digest_size=16).digest()
+            if digest in seen_hashes:
+                continue
+            seen_hashes.add(digest)
+        unique_chunks.append((b_idx, chunk))
+
+    if not unique_chunks:
+        return []
+
+    def process_chunk(item: Tuple[int, bytes]) -> List[str]:
+        b_idx, chunk = item
+        local_out: List[str] = []
         chunk_path = tmp_dir / f"bundle_{b_idx}.bin"
         chunk_path.write_bytes(chunk)
 
@@ -303,11 +320,26 @@ def _unbundle_and_read_notes(
                     check=False,
                 )
                 if notes.stdout:
-                    outputs.append(notes.stdout)
+                    local_out.append(notes.stdout)
+        return local_out
+
+    outputs: List[str] = []
+    max_workers = min(len(unique_chunks), max(1, min(8, os.cpu_count() or 4)))
+    if max_workers <= 1:
+        for item in unique_chunks:
+            outputs.extend(process_chunk(item))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for res in pool.map(process_chunk, unique_chunks):
+                outputs.extend(res)
     return outputs
 
 
-def extract_code_object_metadata(binary_path: pathlib.Path, llvm_bin_dir: Optional[pathlib.Path] = None) -> str:
+def extract_code_object_metadata(
+    binary_path: pathlib.Path,
+    llvm_bin_dir: Optional[pathlib.Path] = None,
+    seen_hashes: Optional[Set[bytes]] = None,
+) -> str:
     """Invoke llvm-readelf / llvm-objdump / llvm-objcopy / clang-offload-bundler to dump AMDHSA metadata."""
     import tempfile
 
@@ -324,7 +356,7 @@ def extract_code_object_metadata(binary_path: pathlib.Path, llvm_bin_dir: Option
     bundler = find_tool("clang-offload-bundler")
     objcopy = find_tool("llvm-objcopy")
 
-    if readelf:
+    if readelf and binary_path.suffix.lower() not in {".lib", ".a", ".exe", ".dll"}:
         proc = subprocess.run([readelf, "--notes", str(binary_path)], capture_output=True, text=True, check=False)
         if proc.stdout:
             outputs.append(proc.stdout)
@@ -335,11 +367,11 @@ def extract_code_object_metadata(binary_path: pathlib.Path, llvm_bin_dir: Option
             raw_data = binary_path.read_bytes()
             if raw_data.startswith(BUNDLE_MAGIC) or raw_data.startswith(CCOB_MAGIC):
                 outputs.extend(
-                    _unbundle_and_read_notes(raw_data, bundler, readelf, tmp_dir)
+                    _unbundle_and_read_notes(raw_data, bundler, readelf, tmp_dir, seen_hashes)
                 )
             else:
                 dumped = False
-                if objcopy:
+                if objcopy and binary_path.suffix.lower() not in {".lib", ".a"}:
                     fatbin_path = tmp_dir / "fatbin.bin"
                     dump = subprocess.run(
                         [objcopy, f"--dump-section=.hip_fatbin={fatbin_path}", str(binary_path)],
@@ -349,16 +381,16 @@ def extract_code_object_metadata(binary_path: pathlib.Path, llvm_bin_dir: Option
                     )
                     if dump.returncode == 0 and fatbin_path.is_file() and fatbin_path.stat().st_size > 0:
                         outputs.extend(
-                            _unbundle_and_read_notes(fatbin_path.read_bytes(), bundler, readelf, tmp_dir)
+                            _unbundle_and_read_notes(fatbin_path.read_bytes(), bundler, readelf, tmp_dir, seen_hashes)
                         )
                         dumped = True
                 if not dumped and (BUNDLE_MAGIC in raw_data or CCOB_MAGIC in raw_data):
                     outputs.extend(
-                        _unbundle_and_read_notes(raw_data, bundler, readelf, tmp_dir)
+                        _unbundle_and_read_notes(raw_data, bundler, readelf, tmp_dir, seen_hashes)
                     )
 
     objdump = find_tool("llvm-objdump")
-    if objdump and not parse_amdhsa_yaml("\n".join(outputs)):
+    if objdump and not outputs and binary_path.suffix.lower() not in {".lib", ".a", ".exe", ".dll"}:
         proc = subprocess.run([objdump, "-s", "-j", ".note", str(binary_path)], capture_output=True, text=True, check=False)
         if proc.stdout:
             outputs.append(proc.stdout)
@@ -528,16 +560,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.input:
         parser.error("provide at least one --input or --self-test")
 
-    all_kernels: List[KernelResource] = []
+    seen_hashes: Set[bytes] = set()
+    by_name: Dict[str, KernelResource] = {}
     for path in args.input:
         if not path.is_file():
             print(f"[check_zero_spill] ERROR: file not found: {path}", file=sys.stderr)
             return 2
         if is_binary_object(path):
-            text = extract_code_object_metadata(path, args.llvm_bin)
+            text = extract_code_object_metadata(path, args.llvm_bin, seen_hashes)
         else:
             text = path.read_text(encoding="utf-8", errors="replace")
-        all_kernels.extend(parse_any_resource_text(text))
+        for res in parse_any_resource_text(text):
+            prev = by_name.get(res.name)
+            if prev is None or res.private_segment_size > prev.private_segment_size:
+                by_name[res.name] = res
+
+    all_kernels = list(by_name.values())
 
     if args.require_non_empty and not all_kernels:
         print("[check_zero_spill] FAIL: no AMDGPU kernel metadata found", file=sys.stderr)

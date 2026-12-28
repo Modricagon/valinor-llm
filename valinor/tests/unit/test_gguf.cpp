@@ -317,7 +317,13 @@ TEST_CASE("GGUF v2 and v3 reading with all 13 value types, conversions, and nest
 TEST_CASE("All 29 active Tier-A quant types (incl. IQ4_KS == 48) and 8 dropped legacy quants") {
     CHECK(kActiveTierAQuants.size() == 29);
     CHECK(kDroppedLegacyQuants.size() == 8);
+    CHECK(static_cast<uint32_t>(GgufQuantType::IQ3_K) == 43);
+    CHECK(static_cast<uint32_t>(GgufQuantType::IQ3_KS) == 44);
     CHECK(static_cast<uint32_t>(GgufQuantType::IQ4_KS) == 48);
+    CHECK(get_quant_type_info(GgufQuantType::IQ3_K).block_bytes == 110);
+    CHECK(get_quant_type_info(GgufQuantType::IQ3_KS).block_bytes == 104);
+    CHECK(get_quant_type_info(GgufQuantType::IQ6_K).block_bytes == 212);
+    CHECK(get_quant_type_info(GgufQuantType::IQ4_KS).block_bytes == 140);
     CHECK(parse_quant_type_name("iq4_ks") == GgufQuantType::IQ4_KS);
     CHECK(parse_quant_type_name("Q4_K") == GgufQuantType::Q4_K);
     CHECK(parse_quant_type_name("NONEXISTENT") == GgufQuantType::Unknown);
@@ -355,7 +361,7 @@ TEST_CASE("All 29 active Tier-A quant types (incl. IQ4_KS == 48) and 8 dropped l
     CHECK_FALSE(sum.has_dropped_legacy_quants());
     CHECK_FALSE(sum.has_unknown_quant);
     CHECK(sum.quant_tensor_counts.at(GgufQuantType::IQ4_KS) == 1);
-    CHECK(sum.quant_byte_counts.at(GgufQuantType::IQ4_KS) == 2ULL * 136ULL);
+    CHECK(sum.quant_byte_counts.at(GgufQuantType::IQ4_KS) == 2ULL * 140ULL);
 
     // Verify all 8 dropped legacy quants are classified and flagged in GgufModelSummary
     GgufBuilder dropped_b(3);

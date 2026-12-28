@@ -175,6 +175,51 @@ struct QuantKernelOps {
 #if defined(VALINOR_QUANT_ENABLE_FP8) && VALINOR_QUANT_ENABLE_FP8
 [[nodiscard]] const QuantKernelOps* get_quant_ops_fp8() noexcept;
 #endif
+#if defined(VALINOR_QUANT_ENABLE_IQ2_XXS) && VALINOR_QUANT_ENABLE_IQ2_XXS
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq2_xxs() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ2_XS) && VALINOR_QUANT_ENABLE_IQ2_XS
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq2_xs() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ2_S) && VALINOR_QUANT_ENABLE_IQ2_S
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq2_s() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ2_M) && VALINOR_QUANT_ENABLE_IQ2_M
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq2_m() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ3_XXS) && VALINOR_QUANT_ENABLE_IQ3_XXS
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq3_xxs() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ3_XS) && VALINOR_QUANT_ENABLE_IQ3_XS
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq3_xs() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ3_S) && VALINOR_QUANT_ENABLE_IQ3_S
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq3_s() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ3_K) && VALINOR_QUANT_ENABLE_IQ3_K
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq3_k() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ3_KS) && VALINOR_QUANT_ENABLE_IQ3_KS
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq3_ks() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ4_NL) && VALINOR_QUANT_ENABLE_IQ4_NL
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq4_nl() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ4_XS) && VALINOR_QUANT_ENABLE_IQ4_XS
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq4_xs() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ4_K) && VALINOR_QUANT_ENABLE_IQ4_K
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq4_k() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ4_KS) && VALINOR_QUANT_ENABLE_IQ4_KS
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq4_ks() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ5_K) && VALINOR_QUANT_ENABLE_IQ5_K
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq5_k() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ6_K) && VALINOR_QUANT_ENABLE_IQ6_K
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq6_k() noexcept;
+#endif
 
 #endif // VALINOR_HAS_HIP
 

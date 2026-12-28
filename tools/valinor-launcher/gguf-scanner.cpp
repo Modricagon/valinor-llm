@@ -418,18 +418,52 @@ static bool is_qwen248k_model(const ValinorModelCaps & m) {
     return a == "qwen4exp" || a == "qwen4" || a == "qwen35" || a == "qwen35moe";
 }
 
-// GGUF tensor type ID helpers for Valinor Native M1 active quant set (ADR-0008):
-// M1 active 2D weight quants: F16(1), Q8_0(8), Q4_K(12), Q5_K(13), Q6_K(14), BF16(30).
-// 1D norms/scalars also allow F32(0), I8(24), I16(25), I32(26), I64(27), F64(28).
-static bool is_native_m1_weight_quant(uint32_t ttype, uint32_t n_dims) {
-    if (ttype == 1 || ttype == 8 || ttype == 12 || ttype == 13 || ttype == 14 || ttype == 30) {
-        return true; // F16, Q8_0, Q4_K, Q5_K, Q6_K, BF16
+// GGUF tensor type ID helpers for Valinor Native complete 29-quant Active Modern Tier-A matrix (ADR-0008):
+// Active Tier-A 29 quants: F16(1), Q4_0(2), Q5_0(6), Q8_0(8), Q2_K(10), Q3_K(11), Q4_K(12), Q5_K(13),
+// Q6_K(14), IQ2_XXS(16), IQ2_XS(17), IQ3_XXS(18), IQ4_NL(20), IQ3_S(21), IQ2_S(22), IQ4_XS(23), BF16(30),
+// MXFP4(39), NVFP4(40), Q2_0(42), IQ3_K(43), IQ3_KS(44), IQ4_K(45), IQ5_K(46), IQ6_K(47), IQ4_KS(48),
+// FP8(49), IQ2_M(50), IQ3_XS(51).
+// Explicitly rejected dropped legacy quants: Q4_1(3), Q5_1(7), IQ1_S(19), F64(28), IQ1_M(29), TQ1_0(34),
+// TQ2_0(35), Q1_0(41).
+// Non-weight tensors: F32(0) norms/biases, plus 1D integer metadata tensors I8(24), I16(25), I32(26), I64(27).
+static bool is_native_tier_a_weight_quant(uint32_t ttype, uint32_t n_dims) {
+    switch (ttype) {
+        case 0:  // F32 norms / small dense biases
+        case 1:  // F16
+        case 2:  // Q4_0
+        case 6:  // Q5_0
+        case 8:  // Q8_0
+        case 10: // Q2_K
+        case 11: // Q3_K
+        case 12: // Q4_K
+        case 13: // Q5_K
+        case 14: // Q6_K
+        case 16: // IQ2_XXS
+        case 17: // IQ2_XS
+        case 18: // IQ3_XXS
+        case 20: // IQ4_NL
+        case 21: // IQ3_S
+        case 22: // IQ2_S
+        case 23: // IQ4_XS
+        case 30: // BF16
+        case 39: // MXFP4
+        case 40: // NVFP4
+        case 42: // Q2_0
+        case 43: // IQ3_K
+        case 44: // IQ3_KS
+        case 45: // IQ4_K
+        case 46: // IQ5_K
+        case 47: // IQ6_K
+        case 48: // IQ4_KS
+        case 49: // FP8
+        case 50: // IQ2_M
+        case 51: // IQ3_XS
+            return true;
+        default:
+            break;
     }
-    if (ttype == 0) {
-        return true; // F32 norms / small dense biases
-    }
-    if (n_dims <= 1 && (ttype >= 24 && ttype <= 28)) {
-        return true; // 1D integer/f64 metadata tensors
+    if (n_dims <= 1 && (ttype >= 24 && ttype <= 27)) {
+        return true; // 1D integer metadata tensors (I8, I16, I32, I64); F64(28) remains rejected
     }
     return false;
 }
@@ -458,13 +492,28 @@ static std::string gguf_quant_type_label(uint32_t ttype) {
         case 21: return "IQ3_S";
         case 22: return "IQ2_S";
         case 23: return "IQ4_XS";
+        case 24: return "I8";
+        case 25: return "I16";
+        case 26: return "I32";
+        case 27: return "I64";
+        case 28: return "F64";
         case 29: return "IQ1_M";
         case 30: return "BF16";
         case 34: return "TQ1_0";
         case 35: return "TQ2_0";
         case 39: return "MXFP4";
+        case 40: return "NVFP4";
+        case 41: return "Q1_0";
+        case 42: return "Q2_0";
+        case 43: return "IQ3_K";
+        case 44: return "IQ3_KS";
         case 45: return "IQ4_K";
+        case 46: return "IQ5_K";
+        case 47: return "IQ6_K";
         case 48: return "IQ4_KS";
+        case 49: return "FP8";
+        case 50: return "IQ2_M";
+        case 51: return "IQ3_XS";
         default: return "TYPE_" + std::to_string(ttype);
     }
 }
@@ -628,7 +677,7 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
     caps.nextn_predict_layers = nextn_predict_layers;
 
     // Inspect GGUF tensor info table right after KV section (< 0.2 ms) to verify
-    // Valinor Native M1 active quant eligibility (Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16).
+    // Valinor Native complete 29-quant Active Modern Tier-A eligibility (ADR-0008).
     if (r.ok && n_tensors > 0 && n_tensors <= 100000ULL) {
         std::set<std::string> unsupported_set;
         bool table_ok = true;
@@ -649,7 +698,7 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
                 table_ok = false;
                 break;
             }
-            if (!is_native_m1_weight_quant(ttype, n_dims)) {
+            if (!is_native_tier_a_weight_quant(ttype, n_dims)) {
                 unsupported_set.insert(gguf_quant_type_label(ttype));
             }
         }

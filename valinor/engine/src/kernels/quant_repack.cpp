@@ -1,5 +1,6 @@
 #include "valinor/engine/kernels/quant_repack.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
+#include "kernels/quants/iq_tables.hpp"
 
 #include <algorithm>
 #include <array>
@@ -637,6 +638,573 @@ void repack_row_into_tile_16bit(
     }
 }
 
+// ---------------------------------------------------------------------------
+// WP 1B.1B — Clean-Room IQ* Reference Dequantizers & 32x256 Tile Repackers
+// ---------------------------------------------------------------------------
+inline void unpack_u6_16(const uint8_t scales[12], uint8_t out_sc[16]) noexcept {
+    const uint32_t w0 = read_le32(scales + 0u);
+    const uint32_t w1 = read_le32(scales + 4u);
+    const uint32_t w2 = read_le32(scales + 8u);
+    const uint32_t words[4] = {
+        (w0 & 0x0F0F0F0Fu) | ((w2 & 0x03030303u) << 4u),
+        (w1 & 0x0F0F0F0Fu) | (((w2 >> 2u) & 0x03030303u) << 4u),
+        ((w0 >> 4u) & 0x0F0F0F0Fu) | (((w2 >> 4u) & 0x03030303u) << 4u),
+        ((w1 >> 4u) & 0x0F0F0F0Fu) | (((w2 >> 6u) & 0x03030303u) << 4u),
+    };
+    for (uint32_t i = 0; i < 16u; ++i) {
+        out_sc[i] = static_cast<uint8_t>((words[i >> 2u] >> ((i & 3u) * 8u)) & 0x3Fu);
+    }
+}
+
+void dequant_iq2_xxs_block(const uint8_t* blk, float* dst) noexcept {
+    const float d = f16_to_f32(read_le16(blk));
+    for (uint32_t ib32 = 0; ib32 < 8u; ++ib32) {
+        const uint32_t aux0 = read_le32(blk + 2u + ib32 * 8u);
+        const uint32_t aux1 = read_le32(blk + 6u + ib32 * 8u);
+        const float    db   = d * (0.5f + static_cast<float>(aux1 >> 28u)) * 0.25f;
+        for (uint32_t l = 0; l < 4u; ++l) {
+            const uint64_t g     = iq_tables::kGridIq2Xxs[(aux0 >> (8u * l)) & 0xFFu];
+            const uint8_t  signs = iq_tables::ksigns_iq2xs((aux1 >> (7u * l)) & 0x7Fu);
+            float*         out   = dst + ib32 * 32u + l * 8u;
+            for (uint32_t j = 0; j < 8u; ++j) {
+                const float mag = static_cast<float>((g >> (8u * j)) & 0xFFu);
+                out[j] = db * mag * ((signs & (1u << j)) ? -1.0f : 1.0f);
+            }
+        }
+    }
+}
+
+void dequant_iq2_xs_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d      = f16_to_f32(read_le16(blk));
+    const uint8_t* qs     = blk + 2u;
+    const uint8_t* scales = blk + 66u;
+    for (uint32_t ib32 = 0; ib32 < 8u; ++ib32) {
+        const float db0 = d * (0.5f + static_cast<float>(scales[ib32] & 0x0Fu)) * 0.25f;
+        const float db1 = d * (0.5f + static_cast<float>(scales[ib32] >> 4u)) * 0.25f;
+        for (uint32_t l = 0; l < 4u; ++l) {
+            const float    db    = (l < 2u) ? db0 : db1;
+            const uint16_t word  = read_le16(qs + ib32 * 8u + l * 2u);
+            const uint64_t g     = iq_tables::kGridIq2Xs[word & 511u];
+            const uint8_t  signs = iq_tables::ksigns_iq2xs(word >> 9u);
+            float*         out   = dst + ib32 * 32u + l * 8u;
+            for (uint32_t j = 0; j < 8u; ++j) {
+                const float mag = static_cast<float>((g >> (8u * j)) & 0xFFu);
+                out[j] = db * mag * ((signs & (1u << j)) ? -1.0f : 1.0f);
+            }
+        }
+    }
+}
+
+void dequant_iq2_s_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d          = f16_to_f32(read_le16(blk));
+    const uint8_t* qs_lo      = blk + 2u;
+    const uint8_t* signs_base = blk + 34u;
+    const uint8_t* qh         = blk + 66u;
+    const uint8_t* scales     = blk + 74u;
+    for (uint32_t ib32 = 0; ib32 < 8u; ++ib32) {
+        const float db0 = d * (0.5f + static_cast<float>(scales[ib32] & 0x0Fu)) * 0.25f;
+        const float db1 = d * (0.5f + static_cast<float>(scales[ib32] >> 4u)) * 0.25f;
+        for (uint32_t l = 0; l < 4u; ++l) {
+            const float    db  = (l < 2u) ? db0 : db1;
+            const uint32_t idx = static_cast<uint32_t>(qs_lo[ib32 * 4u + l]) |
+                                 (((static_cast<uint32_t>(qh[ib32]) >> (2u * l)) & 3u) << 8u);
+            const uint64_t g   = iq_tables::kGridIq2S[idx];
+            const uint8_t  s   = signs_base[ib32 * 4u + l];
+            float*         out = dst + ib32 * 32u + l * 8u;
+            for (uint32_t j = 0; j < 8u; ++j) {
+                const float mag = static_cast<float>((g >> (8u * j)) & 0xFFu);
+                out[j] = db * mag * ((s & (1u << j)) ? -1.0f : 1.0f);
+            }
+        }
+    }
+}
+
+void dequant_iq2_m_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d          = f16_to_f32(read_le16(blk));
+    const uint8_t* qs_lo      = blk + 2u;
+    const uint8_t* signs_base = blk + 34u;
+    const uint8_t* qh         = blk + 66u;
+    uint8_t        sc6[16];
+    unpack_u6_16(blk + 74u, sc6);
+    for (uint32_t ib32 = 0; ib32 < 8u; ++ib32) {
+        const float db0 = d * (0.5f + static_cast<float>(sc6[2u * ib32])) * 0.125f;
+        const float db1 = d * (0.5f + static_cast<float>(sc6[2u * ib32 + 1u])) * 0.125f;
+        for (uint32_t l = 0; l < 4u; ++l) {
+            const float    db  = (l < 2u) ? db0 : db1;
+            const uint32_t idx = static_cast<uint32_t>(qs_lo[ib32 * 4u + l]) |
+                                 (((static_cast<uint32_t>(qh[ib32]) >> (2u * l)) & 3u) << 8u);
+            const uint64_t g   = iq_tables::kGridIq2S[idx];
+            const uint8_t  s   = signs_base[ib32 * 4u + l];
+            float*         out = dst + ib32 * 32u + l * 8u;
+            for (uint32_t j = 0; j < 8u; ++j) {
+                const float mag = static_cast<float>((g >> (8u * j)) & 0xFFu);
+                out[j] = db * mag * ((s & (1u << j)) ? -1.0f : 1.0f);
+            }
+        }
+    }
+}
+
+void dequant_iq3_xxs_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d        = f16_to_f32(read_le16(blk));
+    const uint8_t* qs       = blk + 2u;
+    const uint8_t* aux_base = blk + 66u;
+    for (uint32_t ib32 = 0; ib32 < 8u; ++ib32) {
+        const uint32_t aux32 = read_le32(aux_base + ib32 * 4u);
+        const float    db    = d * (0.5f + static_cast<float>(aux32 >> 28u)) * 0.5f;
+        for (uint32_t l = 0; l < 4u; ++l) {
+            const uint32_t g1    = iq_tables::kGridIq3Xxs[qs[ib32 * 8u + 2u * l]];
+            const uint32_t g2    = iq_tables::kGridIq3Xxs[qs[ib32 * 8u + 2u * l + 1u]];
+            const uint8_t  signs = iq_tables::ksigns_iq2xs((aux32 >> (7u * l)) & 0x7Fu);
+            float*         out   = dst + ib32 * 32u + l * 8u;
+            for (uint32_t j = 0; j < 4u; ++j) {
+                out[j]      = db * static_cast<float>((g1 >> (8u * j)) & 0xFFu) * ((signs & (1u << j)) ? -1.0f : 1.0f);
+                out[j + 4u] = db * static_cast<float>((g2 >> (8u * j)) & 0xFFu) * ((signs & (1u << (j + 4u))) ? -1.0f : 1.0f);
+            }
+        }
+    }
+}
+
+void dequant_iq3_s_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d      = f16_to_f32(read_le16(blk));
+    const uint8_t* qs     = blk + 2u;
+    const uint8_t* qh     = blk + 66u;
+    const uint8_t* signs  = blk + 74u;
+    const uint8_t* scales = blk + 106u;
+    for (uint32_t ib32 = 0; ib32 < 8u; ++ib32) {
+        const uint32_t sc4  = ((ib32 & 1u) == 0u) ? (scales[ib32 >> 1u] & 0x0Fu) : (scales[ib32 >> 1u] >> 4u);
+        const float    db   = d * static_cast<float>(1u + 2u * sc4);
+        const uint32_t qh_b = qh[ib32];
+        for (uint32_t l = 0; l < 4u; ++l) {
+            const uint32_t idx1 = static_cast<uint32_t>(qs[ib32 * 8u + 2u * l]) |
+                                  (((qh_b >> (2u * l)) & 1u) << 8u);
+            const uint32_t idx2 = static_cast<uint32_t>(qs[ib32 * 8u + 2u * l + 1u]) |
+                                  (((qh_b >> (2u * l + 1u)) & 1u) << 8u);
+            const uint32_t g1   = iq_tables::kGridIq3S[idx1];
+            const uint32_t g2   = iq_tables::kGridIq3S[idx2];
+            const uint8_t  s    = signs[ib32 * 4u + l];
+            float*         out  = dst + ib32 * 32u + l * 8u;
+            for (uint32_t j = 0; j < 4u; ++j) {
+                out[j]      = db * static_cast<float>((g1 >> (8u * j)) & 0xFFu) * ((s & (1u << j)) ? -1.0f : 1.0f);
+                out[j + 4u] = db * static_cast<float>((g2 >> (8u * j)) & 0xFFu) * ((s & (1u << (j + 4u))) ? -1.0f : 1.0f);
+            }
+        }
+    }
+}
+
+void dequant_iq3_k_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d        = f16_to_f32(read_le16(blk + 0u));
+    const uint16_t extra    = read_le16(blk + 2u);
+    const uint16_t scales_h = read_le16(blk + 4u);
+    const uint8_t* scales_l = blk + 6u;
+    const uint8_t* qs       = blk + 14u;
+    const uint8_t* qh       = blk + 78u;
+    for (uint32_t ib32 = 0; ib32 < 8u; ++ib32) {
+        const uint8_t* qs_ptr  = qs + 32u * (ib32 >> 2u);
+        const uint32_t shift_l = 2u * (ib32 & 3u);
+        const uint32_t shift_h = ib32;
+        for (uint32_t h = 0; h < 2u; ++h) {
+            const uint32_t ib   = 2u * ib32 + h;
+            const uint32_t mag  = (scales_l[ib32] >> (4u * h)) & 0x0Fu;
+            const int32_t  sign = ((scales_h >> ib) & 1u) ? -1 : 1;
+            const float    dl   = d * static_cast<float>(static_cast<int32_t>(2u * mag + 1u) * sign);
+            const int8_t*  lut  = ((extra >> ib) & 1u) ? (iq_tables::kValuesIq3Nl + 8) : iq_tables::kValuesIq3Nl;
+            for (uint32_t j = 16u * h; j < 16u * h + 16u; ++j) {
+                const uint32_t q = ((qs_ptr[j] >> shift_l) & 3u) | (((qh[j] >> shift_h) & 1u) << 2u);
+                dst[ib32 * 32u + j] = dl * static_cast<float>(lut[q]);
+            }
+        }
+    }
+}
+
+void dequant_iq3_ks_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d      = f16_to_f32(read_le16(blk + 0u));
+    const uint16_t extra  = read_le16(blk + 2u);
+    const uint8_t* scales = blk + 4u;
+    const uint8_t* qs     = blk + 8u;
+    const uint8_t* qh     = blk + 72u;
+    for (uint32_t ib32 = 0; ib32 < 8u; ++ib32) {
+        const uint8_t* qs_ptr  = qs + 32u * (ib32 >> 2u);
+        const uint32_t shift_l = 2u * (ib32 & 3u);
+        const uint32_t shift_h = ib32;
+        const int32_t  ls      = static_cast<int32_t>(((scales[ib32 & 3u] >> (4u * (ib32 >> 2u))) & 0x0Fu) |
+                                                      (((extra >> ib32) & 1u) << 4u)) - 16;
+        const float    dl      = d * static_cast<float>(ls);
+        const int8_t*  lut     = ((extra >> (8u + ib32)) & 1u) ? (iq_tables::kValuesIq3Nl + 8) : iq_tables::kValuesIq3Nl;
+        for (uint32_t j = 0; j < 32u; ++j) {
+            const uint32_t q = ((qs_ptr[j] >> shift_l) & 3u) | (((qh[j] >> shift_h) & 1u) << 2u);
+            dst[ib32 * 32u + j] = dl * static_cast<float>(lut[q]);
+        }
+    }
+}
+
+void dequant_iq4_nl_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d  = f16_to_f32(read_le16(blk));
+    const uint8_t* qs = blk + 2u;
+    for (uint32_t j = 0; j < 16u; ++j) {
+        dst[j]       = d * static_cast<float>(iq_tables::kValuesIq4Nl[qs[j] & 0x0Fu]);
+        dst[j + 16u] = d * static_cast<float>(iq_tables::kValuesIq4Nl[qs[j] >> 4u]);
+    }
+}
+
+void dequant_iq4_xs_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d        = f16_to_f32(read_le16(blk));
+    const uint16_t scales_h = read_le16(blk + 2u);
+    const uint8_t* scales_l = blk + 4u;
+    const uint8_t* qs       = blk + 8u;
+    for (uint32_t ib = 0; ib < 8u; ++ib) {
+        const uint32_t ls = ((scales_l[ib >> 1u] >> (4u * (ib & 1u))) & 0x0Fu) |
+                            (((scales_h >> (2u * ib)) & 3u) << 4u);
+        const float dl = d * static_cast<float>(static_cast<int32_t>(ls) - 32);
+        for (uint32_t j = 0; j < 16u; ++j) {
+            dst[ib * 32u + j]       = dl * static_cast<float>(iq_tables::kValuesIq4Nl[qs[ib * 16u + j] & 0x0Fu]);
+            dst[ib * 32u + j + 16u] = dl * static_cast<float>(iq_tables::kValuesIq4Nl[qs[ib * 16u + j] >> 4u]);
+        }
+    }
+}
+
+void dequant_iq4_k_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d        = f16_to_f32(read_le16(blk));
+    const uint16_t extra    = read_le16(blk + 2u);
+    const uint8_t* scales_h = blk + 4u;
+    const uint8_t* scales_l = blk + 8u;
+    const uint8_t* qs       = blk + 16u;
+    for (uint32_t ib = 0; ib < 8u; ++ib) {
+        const uint32_t sh   = scales_h[ib >> 1u] >> (4u * (ib & 1u));
+        const int32_t  ls1  = static_cast<int32_t>((scales_l[ib] & 0x0Fu) | ((sh << 4u) & 0x30u)) - 32;
+        const int32_t  ls2  = static_cast<int32_t>((scales_l[ib] >> 4u) | ((sh << 2u) & 0x30u)) - 32;
+        const float    dl1  = d * static_cast<float>(ls1);
+        const float    dl2  = d * static_cast<float>(ls2);
+        const int8_t*  lut1 = ((extra >> (2u * ib)) & 1u) ? (iq_tables::kValuesIq4K + 16) : iq_tables::kValuesIq4K;
+        const int8_t*  lut2 = ((extra >> (2u * ib + 1u)) & 1u) ? (iq_tables::kValuesIq4K + 16) : iq_tables::kValuesIq4K;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            dst[ib * 32u + j]       = dl1 * static_cast<float>(lut1[qs[ib * 16u + j] & 0x0Fu]);
+            dst[ib * 32u + j + 16u] = dl2 * static_cast<float>(lut2[qs[ib * 16u + j] >> 4u]);
+        }
+    }
+}
+
+void dequant_iq4_ks_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d      = std::bit_cast<float>(read_le32(blk));
+    const uint8_t* scales = blk + 4u;
+    const uint8_t* qs     = blk + 12u;
+    for (uint32_t ib = 0; ib < 8u; ++ib) {
+        const uint8_t sb  = scales[ib];
+        const int8_t* lut = (sb & 1u) ? (iq_tables::kValuesIq4K + 16) : iq_tables::kValuesIq4K;
+        const int32_t ls  = static_cast<int32_t>(sb & 254u) - 127;
+        const float   dl  = d * static_cast<float>(ls);
+        for (uint32_t j = 0; j < 16u; ++j) {
+            dst[ib * 32u + j]       = dl * static_cast<float>(lut[qs[ib * 16u + j] & 0x0Fu]);
+            dst[ib * 32u + j + 16u] = dl * static_cast<float>(lut[qs[ib * 16u + j] >> 4u]);
+        }
+    }
+}
+
+void dequant_iq5_k_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d        = f16_to_f32(read_le16(blk));
+    const uint16_t extra    = read_le16(blk + 2u);
+    const uint8_t* scales_h = blk + 4u;
+    const uint8_t* scales_l = blk + 8u;
+    const uint8_t* qs       = blk + 16u;
+    const uint8_t* qh       = blk + 144u;
+    for (uint32_t ib64 = 0; ib64 < 4u; ++ib64) {
+        const uint32_t sh   = scales_h[ib64];
+        const int32_t  ls1  = static_cast<int32_t>((scales_l[2u * ib64] & 0x0Fu) | ((sh << 4u) & 0x30u)) - 32;
+        const int32_t  ls2  = static_cast<int32_t>((scales_l[2u * ib64] >> 4u) | ((sh << 2u) & 0x30u)) - 32;
+        const int32_t  ls3  = static_cast<int32_t>((scales_l[2u * ib64 + 1u] & 0x0Fu) | ((sh >> 0u) & 0x30u)) - 32;
+        const int32_t  ls4  = static_cast<int32_t>((scales_l[2u * ib64 + 1u] >> 4u) | ((sh >> 2u) & 0x30u)) - 32;
+        const float    dl1  = d * static_cast<float>(ls1);
+        const float    dl2  = d * static_cast<float>(ls2);
+        const float    dl3  = d * static_cast<float>(ls3);
+        const float    dl4  = d * static_cast<float>(ls4);
+        const int8_t*  lut1 = ((extra >> (4u * ib64 + 0u)) & 1u) ? (iq_tables::kValuesIq5Nl + 32) : iq_tables::kValuesIq5Nl;
+        const int8_t*  lut2 = ((extra >> (4u * ib64 + 1u)) & 1u) ? (iq_tables::kValuesIq5Nl + 32) : iq_tables::kValuesIq5Nl;
+        const int8_t*  lut3 = ((extra >> (4u * ib64 + 2u)) & 1u) ? (iq_tables::kValuesIq5Nl + 32) : iq_tables::kValuesIq5Nl;
+        const int8_t*  lut4 = ((extra >> (4u * ib64 + 3u)) & 1u) ? (iq_tables::kValuesIq5Nl + 32) : iq_tables::kValuesIq5Nl;
+        const uint32_t shift  = 2u * ib64;
+        const uint8_t* qs_ptr = qs + 32u * ib64;
+        float*         out    = dst + 64u * ib64;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            const uint32_t q1 = (qs_ptr[j] & 0x0Fu) | (((qh[j] >> shift) & 1u) << 4u);
+            const uint32_t q2 = (qs_ptr[j + 16u] & 0x0Fu) | (((qh[j + 16u] >> shift) & 1u) << 4u);
+            const uint32_t q3 = (qs_ptr[j] >> 4u) | (((qh[j] >> shift) & 2u) << 3u);
+            const uint32_t q4 = (qs_ptr[j + 16u] >> 4u) | (((qh[j + 16u] >> shift) & 2u) << 3u);
+            out[j + 0u]  = dl1 * static_cast<float>(lut1[q1]);
+            out[j + 16u] = dl2 * static_cast<float>(lut2[q2]);
+            out[j + 32u] = dl3 * static_cast<float>(lut3[q3]);
+            out[j + 48u] = dl4 * static_cast<float>(lut4[q4]);
+        }
+    }
+}
+
+void dequant_iq6_k_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d      = f16_to_f32(read_le16(blk));
+    const uint16_t extra  = read_le16(blk + 2u);
+    const auto*    scales = reinterpret_cast<const int8_t*>(blk + 4u);
+    const uint8_t* qs     = blk + 20u;
+    const uint8_t* qh     = blk + 148u;
+    for (uint32_t ib64 = 0; ib64 < 4u; ++ib64) {
+        const float    dl1    = d * static_cast<float>(scales[4u * ib64 + 0u]);
+        const float    dl2    = d * static_cast<float>(scales[4u * ib64 + 1u]);
+        const float    dl3    = d * static_cast<float>(scales[4u * ib64 + 2u]);
+        const float    dl4    = d * static_cast<float>(scales[4u * ib64 + 3u]);
+        const int8_t*  lut1   = ((extra >> (4u * ib64 + 0u)) & 1u) ? (iq_tables::kValuesIq6Nl + 64) : iq_tables::kValuesIq6Nl;
+        const int8_t*  lut2   = ((extra >> (4u * ib64 + 1u)) & 1u) ? (iq_tables::kValuesIq6Nl + 64) : iq_tables::kValuesIq6Nl;
+        const int8_t*  lut3   = ((extra >> (4u * ib64 + 2u)) & 1u) ? (iq_tables::kValuesIq6Nl + 64) : iq_tables::kValuesIq6Nl;
+        const int8_t*  lut4   = ((extra >> (4u * ib64 + 3u)) & 1u) ? (iq_tables::kValuesIq6Nl + 64) : iq_tables::kValuesIq6Nl;
+        const uint8_t* qh_ptr = qh + 32u * (ib64 >> 1u);
+        const uint32_t shift  = 4u * (ib64 & 1u);
+        const uint8_t* qs_ptr = qs + 32u * ib64;
+        float*         out    = dst + 64u * ib64;
+        for (uint32_t j = 0; j < 16u; ++j) {
+            const uint32_t q1 = (qs_ptr[j] & 0x0Fu) | (((qh_ptr[j] >> shift) & 0x03u) << 4u);
+            const uint32_t q2 = (qs_ptr[j + 16u] & 0x0Fu) | (((qh_ptr[j + 16u] >> shift) & 0x03u) << 4u);
+            const uint32_t q3 = (qs_ptr[j] >> 4u) | (((qh_ptr[j] >> shift) & 0x0Cu) << 2u);
+            const uint32_t q4 = (qs_ptr[j + 16u] >> 4u) | (((qh_ptr[j + 16u] >> shift) & 0x0Cu) << 2u);
+            out[j + 0u]  = dl1 * static_cast<float>(lut1[q1]);
+            out[j + 16u] = dl2 * static_cast<float>(lut2[q2]);
+            out[j + 32u] = dl3 * static_cast<float>(lut3[q3]);
+            out[j + 48u] = dl4 * static_cast<float>(lut4[q4]);
+        }
+    }
+}
+
+void repack_row_into_tile_iq2_xxs(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (128B): 32 x float d
+    // Payload (2048B @ 128): 8 sub-blocks x 32 lanes x 8B [aux0, aux1]
+    const float d = f16_to_f32(read_le16(blk));
+    write_le32(tile + lane * 4u, std::bit_cast<uint32_t>(d));
+    uint8_t* payload = tile + 128u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        std::memcpy(payload + (sb * 32u + lane) * 8u, blk + 2u + sb * 8u, 8u);
+    }
+}
+
+void repack_row_into_tile_iq2_xs(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (384B): 32 x float d (128B) + 32 x 8B scales (256B)
+    // Payload (2048B @ 384): 8 sub-blocks x 32 lanes x 8B (4 x uint16 qs)
+    const float d = f16_to_f32(read_le16(blk));
+    write_le32(tile + lane * 4u, std::bit_cast<uint32_t>(d));
+    std::memcpy(tile + 128u + lane * 8u, blk + 66u, 8u);
+    uint8_t* payload = tile + 384u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        std::memcpy(payload + (sb * 32u + lane) * 8u, blk + 2u + sb * 8u, 8u);
+    }
+}
+
+void repack_row_into_tile_iq2_s(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (384B): 32 x float d (128B) + 32 x 8B scales (256B)
+    // Payload (2304B @ 384): qs_lo[8][32]x4B (1024B) + signs[8][32]x4B (1024B) + qh[8][32]x1B (256B)
+    const float d = f16_to_f32(read_le16(blk));
+    write_le32(tile + lane * 4u, std::bit_cast<uint32_t>(d));
+    std::memcpy(tile + 128u + lane * 8u, blk + 74u, 8u);
+    uint8_t* qs_lo_slab = tile + 384u;
+    uint8_t* signs_slab = tile + 384u + 1024u;
+    uint8_t* qh_slab    = tile + 384u + 2048u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        std::memcpy(qs_lo_slab + (sb * 32u + lane) * 4u, blk + 2u + sb * 4u, 4u);
+        std::memcpy(signs_slab + (sb * 32u + lane) * 4u, blk + 34u + sb * 4u, 4u);
+        qh_slab[sb * 32u + lane] = blk[66u + sb];
+    }
+}
+
+void repack_row_into_tile_iq2_m(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (512B): 32 x 16B [d_f16 (2B), 0 (2B), scales[12] (12B)]
+    // Payload (2304B @ 512): qs_lo[8][32]x4B (1024B) + signs[8][32]x4B (1024B) + qh[8][32]x1B (256B)
+    uint8_t* hdr = tile + lane * 16u;
+    hdr[0] = blk[0];
+    hdr[1] = blk[1];
+    hdr[2] = 0u;
+    hdr[3] = 0u;
+    std::memcpy(hdr + 4u, blk + 74u, 12u);
+    uint8_t* qs_lo_slab = tile + 512u;
+    uint8_t* signs_slab = tile + 512u + 1024u;
+    uint8_t* qh_slab    = tile + 512u + 2048u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        std::memcpy(qs_lo_slab + (sb * 32u + lane) * 4u, blk + 2u + sb * 4u, 4u);
+        std::memcpy(signs_slab + (sb * 32u + lane) * 4u, blk + 34u + sb * 4u, 4u);
+        qh_slab[sb * 32u + lane] = blk[66u + sb];
+    }
+}
+
+void repack_row_into_tile_iq3_xxs(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (128B): 32 x float d
+    // Payload (3072B @ 128): qs[8][32]x8B (2048B) + aux32[8][32]x4B (1024B)
+    const float d = f16_to_f32(read_le16(blk));
+    write_le32(tile + lane * 4u, std::bit_cast<uint32_t>(d));
+    uint8_t* qs_slab  = tile + 128u;
+    uint8_t* aux_slab = tile + 128u + 2048u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        std::memcpy(qs_slab + (sb * 32u + lane) * 8u, blk + 2u + sb * 8u, 8u);
+        std::memcpy(aux_slab + (sb * 32u + lane) * 4u, blk + 66u + sb * 4u, 4u);
+    }
+}
+
+void repack_row_into_tile_iq3_s(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (256B): 32 x 8B [float d (4B), scales[4] (4B)]
+    // Payload (3328B @ 256): qs[8][32]x8B (2048B) + signs[8][32]x4B (1024B) + qh[8][32]x1B (256B)
+    const float d = f16_to_f32(read_le16(blk));
+    write_le32(tile + lane * 8u, std::bit_cast<uint32_t>(d));
+    std::memcpy(tile + lane * 8u + 4u, blk + 106u, 4u);
+    uint8_t* qs_slab    = tile + 256u;
+    uint8_t* signs_slab = tile + 256u + 2048u;
+    uint8_t* qh_slab    = tile + 256u + 3072u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        std::memcpy(qs_slab + (sb * 32u + lane) * 8u, blk + 2u + sb * 8u, 8u);
+        std::memcpy(signs_slab + (sb * 32u + lane) * 4u, blk + 74u + sb * 4u, 4u);
+        qh_slab[sb * 32u + lane] = blk[66u + sb];
+    }
+}
+
+// Helper to pack 2-bit qs[64] + 1-bit qh[32] (shared by IQ3_K and IQ3_KS/IQ3_XS) into
+// linear-K ql_slab[8][32]x8B (2048B) + qh_slab[8][32]x4B (1024B).
+inline void pack_iq3k_payload_linear(
+    const uint8_t* qs,
+    const uint8_t* qh,
+    uint8_t* ql_slab,
+    uint8_t* qh_slab,
+    uint32_t lane) noexcept {
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        const uint8_t* qs_ptr  = qs + 32u * (sb >> 2u);
+        const uint32_t shift_l = 2u * (sb & 3u);
+        uint32_t       w0      = 0u;
+        uint32_t       w1      = 0u;
+        uint32_t       hm      = 0u;
+        for (uint32_t l = 0; l < 16u; ++l) {
+            w0 |= ((static_cast<uint32_t>(qs_ptr[l] >> shift_l) & 3u) << (2u * l));
+            w1 |= ((static_cast<uint32_t>(qs_ptr[16u + l] >> shift_l) & 3u) << (2u * l));
+            hm |= (((static_cast<uint32_t>(qh[l]) >> sb) & 1u) << l);
+            hm |= (((static_cast<uint32_t>(qh[16u + l]) >> sb) & 1u) << (16u + l));
+        }
+        uint8_t* dst_ql = ql_slab + (sb * 32u + lane) * 8u;
+        write_le32(dst_ql + 0u, w0);
+        write_le32(dst_ql + 4u, w1);
+        write_le32(qh_slab + (sb * 32u + lane) * 4u, hm);
+    }
+}
+
+void repack_row_into_tile_iq3_k(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (512B): 32 x 16B [d_f16 (2B), extra (2B), scales_h (2B), pad (2B), scales_l[8] (8B)]
+    // Payload (3072B @ 512): ql_slab[8][32]x8B (2048B) + qh_slab[8][32]x4B (1024B)
+    uint8_t* hdr = tile + lane * 16u;
+    std::memcpy(hdr + 0u, blk + 0u, 6u);
+    hdr[6] = 0u;
+    hdr[7] = 0u;
+    std::memcpy(hdr + 8u, blk + 6u, 8u);
+    pack_iq3k_payload_linear(blk + 14u, blk + 78u, tile + 512u, tile + 512u + 2048u, lane);
+}
+
+void repack_row_into_tile_iq3_ks(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (256B): 32 x 8B [d_f16 (2B), extra (2B), scales[4] (4B)]
+    // Payload (3072B @ 256): ql_slab[8][32]x8B (2048B) + qh_slab[8][32]x4B (1024B)
+    std::memcpy(tile + lane * 8u, blk, 8u);
+    pack_iq3k_payload_linear(blk + 8u, blk + 72u, tile + 256u, tile + 256u + 2048u, lane);
+}
+
+void repack_row_into_tile_iq4_nl(
+    const uint8_t* row_src,
+    uint32_t col_start,
+    uint32_t cols,
+    uint8_t* tile,
+    uint32_t lane) noexcept {
+    // Identical layout to Q4_0: Header (512B = 8 x f16 d), Payload (4096B @ 512 = linear-K nibbles)
+    repack_row_into_tile_q4_0(row_src, col_start, cols, tile, lane);
+}
+
+void repack_row_into_tile_iq4_xs(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (256B): 32 x 8B [d_f16 (2B), scales_h (2B), scales_l[4] (4B)]
+    // Payload (4096B @ 256): 8 sub-blocks x 32 lanes x 16B (linear-K nibbles)
+    std::memcpy(tile + lane * 8u, blk, 8u);
+    uint8_t* payload = tile + 256u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        pack_split32_nibbles_linear(blk + 8u + sb * 16u, payload + (sb * 32u + lane) * 16u);
+    }
+}
+
+void repack_row_into_tile_iq4_k(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (512B): 32 x 16B [d_f16 (2B), extra (2B), scales_h[4] (4B), scales_l[8] (8B)]
+    // Payload (4096B @ 512): 8 sub-blocks x 32 lanes x 16B (linear-K nibbles)
+    std::memcpy(tile + lane * 16u, blk, 16u);
+    uint8_t* payload = tile + 512u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        pack_split32_nibbles_linear(blk + 16u + sb * 16u, payload + (sb * 32u + lane) * 16u);
+    }
+}
+
+void repack_row_into_tile_iq4_ks(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (384B): 32 x float32 d (128B) + 32 x 8B scales (256B)
+    // Payload (4096B @ 384): 8 sub-blocks x 32 lanes x 16B (linear-K nibbles)
+    std::memcpy(tile + lane * 4u, blk + 0u, 4u);
+    std::memcpy(tile + 128u + lane * 8u, blk + 4u, 8u);
+    uint8_t* payload = tile + 384u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        pack_split32_nibbles_linear(blk + 12u + sb * 16u, payload + (sb * 32u + lane) * 16u);
+    }
+}
+
+void repack_row_into_tile_iq5_k(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (512B): 32 x 16B [d_f16 (2B), extra (2B), scales_h[4] (4B), scales_l[8] (8B)]
+    // Payload (5120B @ 512): qs_slab[8][32]x16B (4096B) + qh_slab[8][32]x4B (1024B)
+    std::memcpy(tile + lane * 16u, blk, 16u);
+    const uint8_t* qs      = blk + 16u;
+    const uint8_t* qh      = blk + 144u;
+    uint8_t*       qs_slab = tile + 512u;
+    uint8_t*       qh_slab = tile + 512u + 4096u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        const uint32_t ib64   = sb >> 1u;
+        const bool     is_hi  = (sb & 1u) != 0u;
+        const uint8_t* qs_ptr = qs + 32u * ib64;
+        uint8_t*       dst_q  = qs_slab + (sb * 32u + lane) * 16u;
+        for (uint32_t i = 0; i < 16u; ++i) {
+            const uint8_t q0 = is_hi ? static_cast<uint8_t>(qs_ptr[2u * i] >> 4u)
+                                     : static_cast<uint8_t>(qs_ptr[2u * i] & 0x0Fu);
+            const uint8_t q1 = is_hi ? static_cast<uint8_t>(qs_ptr[2u * i + 1u] >> 4u)
+                                     : static_cast<uint8_t>(qs_ptr[2u * i + 1u] & 0x0Fu);
+            dst_q[i] = static_cast<uint8_t>(q0 | (q1 << 4u));
+        }
+        uint32_t mask = 0u;
+        for (uint32_t l = 0; l < 32u; ++l) {
+            const uint32_t bit = (static_cast<uint32_t>(qh[l]) >> sb) & 1u;
+            mask |= (bit << l);
+        }
+        write_le32(qh_slab + (sb * 32u + lane) * 4u, mask);
+    }
+}
+
+void repack_row_into_tile_iq6_k(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header (640B): 32 x 4B [d_f16 (2B), extra (2B)] (128B) + 32 x 16B int8 scales (512B)
+    // Payload (6144B @ 640): ql_slab[8][32]x16B (4096B) + qh_slab[8][32]x8B (2048B)
+    std::memcpy(tile + lane * 4u, blk + 0u, 4u);
+    std::memcpy(tile + 128u + lane * 16u, blk + 4u, 16u);
+    const uint8_t* qs      = blk + 20u;
+    const uint8_t* qh      = blk + 148u;
+    uint8_t*       ql_slab = tile + 640u;
+    uint8_t*       qh_slab = tile + 640u + 4096u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        const uint32_t ib64   = sb >> 1u;
+        const bool     is_hi  = (sb & 1u) != 0u;
+        const uint8_t* qs_ptr = qs + 32u * ib64;
+        const uint8_t* qh_ptr = qh + 32u * (ib64 >> 1u);
+        const uint32_t qh_sh  = 4u * (ib64 & 1u) + (is_hi ? 2u : 0u);
+        uint8_t*       dst_ql = ql_slab + (sb * 32u + lane) * 16u;
+        for (uint32_t i = 0; i < 16u; ++i) {
+            const uint8_t lo0 = is_hi ? static_cast<uint8_t>(qs_ptr[2u * i] >> 4u)
+                                      : static_cast<uint8_t>(qs_ptr[2u * i] & 0x0Fu);
+            const uint8_t lo1 = is_hi ? static_cast<uint8_t>(qs_ptr[2u * i + 1u] >> 4u)
+                                      : static_cast<uint8_t>(qs_ptr[2u * i + 1u] & 0x0Fu);
+            dst_ql[i] = static_cast<uint8_t>(lo0 | (lo1 << 4u));
+        }
+        uint32_t w0 = 0u;
+        uint32_t w1 = 0u;
+        for (uint32_t i = 0; i < 16u; ++i) {
+            w0 |= ((static_cast<uint32_t>(qh_ptr[i] >> qh_sh) & 3u) << (2u * i));
+            w1 |= ((static_cast<uint32_t>(qh_ptr[16u + i] >> qh_sh) & 3u) << (2u * i));
+        }
+        uint8_t* dst_qh = qh_slab + (sb * 32u + lane) * 8u;
+        write_le32(dst_qh + 0u, w0);
+        write_le32(dst_qh + 4u, w1);
+    }
+}
+
 } // namespace
 
 float f16_to_f32(uint16_t bits) noexcept {
@@ -884,6 +1452,105 @@ core::Status dequantize_gguf_row_f32(
             }
             return core::Status::Ok();
         }
+        case QuantId::IQ2_XXS: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq2_xxs_block(src + static_cast<size_t>(b) * 66u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ2_XS: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq2_xs_block(src + static_cast<size_t>(b) * 74u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ2_S: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq2_s_block(src + static_cast<size_t>(b) * 82u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ2_M: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq2_m_block(src + static_cast<size_t>(b) * 86u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ3_XXS: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq3_xxs_block(src + static_cast<size_t>(b) * 98u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ3_S: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq3_s_block(src + static_cast<size_t>(b) * 110u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ3_K: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq3_k_block(src + static_cast<size_t>(b) * 110u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ3_KS:
+        case QuantId::IQ3_XS: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq3_ks_block(src + static_cast<size_t>(b) * 104u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ4_NL: {
+            const uint32_t n_blocks = cols / 32u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq4_nl_block(src + static_cast<size_t>(b) * 18u, dst + static_cast<size_t>(b) * 32u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ4_XS: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq4_xs_block(src + static_cast<size_t>(b) * 136u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ4_K: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq4_k_block(src + static_cast<size_t>(b) * 144u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ4_KS: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq4_ks_block(src + static_cast<size_t>(b) * 140u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ5_K: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq5_k_block(src + static_cast<size_t>(b) * 176u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::IQ6_K: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_iq6_k_block(src + static_cast<size_t>(b) * 212u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
         default:
             return core::Status::Error(
                 core::ErrorCode::UnsupportedFormat,
@@ -992,6 +1659,49 @@ core::Status repack_gguf_rows_to_tile32x256(
                             break;
                         case QuantId::FP8:
                             repack_row_into_tile_fp8(row_ptr, col_start, cols, tile, lane);
+                            break;
+                        case QuantId::IQ2_XXS:
+                            repack_row_into_tile_iq2_xxs(row_ptr + static_cast<size_t>(ct) * 66u, tile, lane);
+                            break;
+                        case QuantId::IQ2_XS:
+                            repack_row_into_tile_iq2_xs(row_ptr + static_cast<size_t>(ct) * 74u, tile, lane);
+                            break;
+                        case QuantId::IQ2_S:
+                            repack_row_into_tile_iq2_s(row_ptr + static_cast<size_t>(ct) * 82u, tile, lane);
+                            break;
+                        case QuantId::IQ2_M:
+                            repack_row_into_tile_iq2_m(row_ptr + static_cast<size_t>(ct) * 86u, tile, lane);
+                            break;
+                        case QuantId::IQ3_XXS:
+                            repack_row_into_tile_iq3_xxs(row_ptr + static_cast<size_t>(ct) * 98u, tile, lane);
+                            break;
+                        case QuantId::IQ3_S:
+                            repack_row_into_tile_iq3_s(row_ptr + static_cast<size_t>(ct) * 110u, tile, lane);
+                            break;
+                        case QuantId::IQ3_K:
+                            repack_row_into_tile_iq3_k(row_ptr + static_cast<size_t>(ct) * 110u, tile, lane);
+                            break;
+                        case QuantId::IQ3_KS:
+                        case QuantId::IQ3_XS:
+                            repack_row_into_tile_iq3_ks(row_ptr + static_cast<size_t>(ct) * 104u, tile, lane);
+                            break;
+                        case QuantId::IQ4_NL:
+                            repack_row_into_tile_iq4_nl(row_ptr, col_start, cols, tile, lane);
+                            break;
+                        case QuantId::IQ4_XS:
+                            repack_row_into_tile_iq4_xs(row_ptr + static_cast<size_t>(ct) * 136u, tile, lane);
+                            break;
+                        case QuantId::IQ4_K:
+                            repack_row_into_tile_iq4_k(row_ptr + static_cast<size_t>(ct) * 144u, tile, lane);
+                            break;
+                        case QuantId::IQ4_KS:
+                            repack_row_into_tile_iq4_ks(row_ptr + static_cast<size_t>(ct) * 140u, tile, lane);
+                            break;
+                        case QuantId::IQ5_K:
+                            repack_row_into_tile_iq5_k(row_ptr + static_cast<size_t>(ct) * 176u, tile, lane);
+                            break;
+                        case QuantId::IQ6_K:
+                            repack_row_into_tile_iq6_k(row_ptr + static_cast<size_t>(ct) * 212u, tile, lane);
                             break;
                         default:
                             break;
@@ -1349,6 +2059,423 @@ core::Status dequantize_tile32x256_row_f32(
                         const uint32_t k = col_start + c * 16u + i;
                         if (k < cols) {
                             dst_f32[k] = fp8_e4m3_to_f32(src[i]);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ2_XXS: {
+                const float    d       = std::bit_cast<float>(read_le32(tile + lane * 4u));
+                const uint8_t* payload = tile + 128u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const uint8_t* src  = payload + (sb * 32u + lane) * 8u;
+                    const uint32_t aux0 = read_le32(src + 0u);
+                    const uint32_t aux1 = read_le32(src + 4u);
+                    const float    db   = d * (0.5f + static_cast<float>(aux1 >> 28u)) * 0.25f;
+                    for (uint32_t l = 0; l < 4u; ++l) {
+                        const uint64_t g     = iq_tables::kGridIq2Xxs[(aux0 >> (8u * l)) & 0xFFu];
+                        const uint8_t  signs = iq_tables::ksigns_iq2xs((aux1 >> (7u * l)) & 0x7Fu);
+                        for (uint32_t j = 0; j < 8u; ++j) {
+                            const uint32_t k = col_start + sb * 32u + l * 8u + j;
+                            if (k < cols) {
+                                const float mag = static_cast<float>((g >> (8u * j)) & 0xFFu);
+                                dst_f32[k] = db * mag * ((signs & (1u << j)) ? -1.0f : 1.0f);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ2_XS: {
+                const float    d       = std::bit_cast<float>(read_le32(tile + lane * 4u));
+                const uint8_t* scales  = tile + 128u + lane * 8u;
+                const uint8_t* payload = tile + 384u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const float    db0 = d * (0.5f + static_cast<float>(scales[sb] & 0x0Fu)) * 0.25f;
+                    const float    db1 = d * (0.5f + static_cast<float>(scales[sb] >> 4u)) * 0.25f;
+                    const uint8_t* src = payload + (sb * 32u + lane) * 8u;
+                    for (uint32_t l = 0; l < 4u; ++l) {
+                        const float    db    = (l < 2u) ? db0 : db1;
+                        const uint16_t word  = read_le16(src + l * 2u);
+                        const uint64_t g     = iq_tables::kGridIq2Xs[word & 511u];
+                        const uint8_t  signs = iq_tables::ksigns_iq2xs(word >> 9u);
+                        for (uint32_t j = 0; j < 8u; ++j) {
+                            const uint32_t k = col_start + sb * 32u + l * 8u + j;
+                            if (k < cols) {
+                                const float mag = static_cast<float>((g >> (8u * j)) & 0xFFu);
+                                dst_f32[k] = db * mag * ((signs & (1u << j)) ? -1.0f : 1.0f);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ2_S: {
+                const float    d          = std::bit_cast<float>(read_le32(tile + lane * 4u));
+                const uint8_t* scales     = tile + 128u + lane * 8u;
+                const uint8_t* qs_lo_slab = tile + 384u;
+                const uint8_t* signs_slab = tile + 384u + 1024u;
+                const uint8_t* qh_slab    = tile + 384u + 2048u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const float    db0 = d * (0.5f + static_cast<float>(scales[sb] & 0x0Fu)) * 0.25f;
+                    const float    db1 = d * (0.5f + static_cast<float>(scales[sb] >> 4u)) * 0.25f;
+                    const uint8_t* ql  = qs_lo_slab + (sb * 32u + lane) * 4u;
+                    const uint8_t* sg  = signs_slab + (sb * 32u + lane) * 4u;
+                    const uint8_t  qhb = qh_slab[sb * 32u + lane];
+                    for (uint32_t l = 0; l < 4u; ++l) {
+                        const float    db  = (l < 2u) ? db0 : db1;
+                        const uint32_t idx = static_cast<uint32_t>(ql[l]) |
+                                             (((static_cast<uint32_t>(qhb) >> (2u * l)) & 3u) << 8u);
+                        const uint64_t g   = iq_tables::kGridIq2S[idx];
+                        const uint8_t  s   = sg[l];
+                        for (uint32_t j = 0; j < 8u; ++j) {
+                            const uint32_t k = col_start + sb * 32u + l * 8u + j;
+                            if (k < cols) {
+                                const float mag = static_cast<float>((g >> (8u * j)) & 0xFFu);
+                                dst_f32[k] = db * mag * ((s & (1u << j)) ? -1.0f : 1.0f);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ2_M: {
+                const uint8_t* hdr = tile + lane * 16u;
+                const float    d   = f16_to_f32(read_le16(hdr));
+                uint8_t        sc6[16];
+                unpack_u6_16(hdr + 4u, sc6);
+                const uint8_t* qs_lo_slab = tile + 512u;
+                const uint8_t* signs_slab = tile + 512u + 1024u;
+                const uint8_t* qh_slab    = tile + 512u + 2048u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const float    db0 = d * (0.5f + static_cast<float>(sc6[2u * sb])) * 0.125f;
+                    const float    db1 = d * (0.5f + static_cast<float>(sc6[2u * sb + 1u])) * 0.125f;
+                    const uint8_t* ql  = qs_lo_slab + (sb * 32u + lane) * 4u;
+                    const uint8_t* sg  = signs_slab + (sb * 32u + lane) * 4u;
+                    const uint8_t  qhb = qh_slab[sb * 32u + lane];
+                    for (uint32_t l = 0; l < 4u; ++l) {
+                        const float    db  = (l < 2u) ? db0 : db1;
+                        const uint32_t idx = static_cast<uint32_t>(ql[l]) |
+                                             (((static_cast<uint32_t>(qhb) >> (2u * l)) & 3u) << 8u);
+                        const uint64_t g   = iq_tables::kGridIq2S[idx];
+                        const uint8_t  s   = sg[l];
+                        for (uint32_t j = 0; j < 8u; ++j) {
+                            const uint32_t k = col_start + sb * 32u + l * 8u + j;
+                            if (k < cols) {
+                                const float mag = static_cast<float>((g >> (8u * j)) & 0xFFu);
+                                dst_f32[k] = db * mag * ((s & (1u << j)) ? -1.0f : 1.0f);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ3_XXS: {
+                const float    d        = std::bit_cast<float>(read_le32(tile + lane * 4u));
+                const uint8_t* qs_slab  = tile + 128u;
+                const uint8_t* aux_slab = tile + 128u + 2048u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const uint8_t* qs    = qs_slab + (sb * 32u + lane) * 8u;
+                    const uint32_t aux32 = read_le32(aux_slab + (sb * 32u + lane) * 4u);
+                    const float    db    = d * (0.5f + static_cast<float>(aux32 >> 28u)) * 0.5f;
+                    for (uint32_t l = 0; l < 4u; ++l) {
+                        const uint32_t g1    = iq_tables::kGridIq3Xxs[qs[2u * l]];
+                        const uint32_t g2    = iq_tables::kGridIq3Xxs[qs[2u * l + 1u]];
+                        const uint8_t  signs = iq_tables::ksigns_iq2xs((aux32 >> (7u * l)) & 0x7Fu);
+                        for (uint32_t j = 0; j < 4u; ++j) {
+                            const uint32_t k0 = col_start + sb * 32u + l * 8u + j;
+                            if (k0 < cols) {
+                                dst_f32[k0] = db * static_cast<float>((g1 >> (8u * j)) & 0xFFu) *
+                                              ((signs & (1u << j)) ? -1.0f : 1.0f);
+                            }
+                            const uint32_t k1 = k0 + 4u;
+                            if (k1 < cols) {
+                                dst_f32[k1] = db * static_cast<float>((g2 >> (8u * j)) & 0xFFu) *
+                                              ((signs & (1u << (j + 4u))) ? -1.0f : 1.0f);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ3_S: {
+                const float    d          = std::bit_cast<float>(read_le32(tile + lane * 8u));
+                const uint8_t* scales     = tile + lane * 8u + 4u;
+                const uint8_t* qs_slab    = tile + 256u;
+                const uint8_t* signs_slab = tile + 256u + 2048u;
+                const uint8_t* qh_slab    = tile + 256u + 3072u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const uint32_t sc4  = ((sb & 1u) == 0u) ? (scales[sb >> 1u] & 0x0Fu) : (scales[sb >> 1u] >> 4u);
+                    const float    db   = d * static_cast<float>(1u + 2u * sc4);
+                    const uint8_t* qs   = qs_slab + (sb * 32u + lane) * 8u;
+                    const uint8_t* sg   = signs_slab + (sb * 32u + lane) * 4u;
+                    const uint32_t qh_b = qh_slab[sb * 32u + lane];
+                    for (uint32_t l = 0; l < 4u; ++l) {
+                        const uint32_t idx1 = static_cast<uint32_t>(qs[2u * l]) |
+                                              (((qh_b >> (2u * l)) & 1u) << 8u);
+                        const uint32_t idx2 = static_cast<uint32_t>(qs[2u * l + 1u]) |
+                                              (((qh_b >> (2u * l + 1u)) & 1u) << 8u);
+                        const uint32_t g1   = iq_tables::kGridIq3S[idx1];
+                        const uint32_t g2   = iq_tables::kGridIq3S[idx2];
+                        const uint8_t  s    = sg[l];
+                        for (uint32_t j = 0; j < 4u; ++j) {
+                            const uint32_t k0 = col_start + sb * 32u + l * 8u + j;
+                            if (k0 < cols) {
+                                dst_f32[k0] = db * static_cast<float>((g1 >> (8u * j)) & 0xFFu) *
+                                              ((s & (1u << j)) ? -1.0f : 1.0f);
+                            }
+                            const uint32_t k1 = k0 + 4u;
+                            if (k1 < cols) {
+                                dst_f32[k1] = db * static_cast<float>((g2 >> (8u * j)) & 0xFFu) *
+                                              ((s & (1u << (j + 4u))) ? -1.0f : 1.0f);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ3_K: {
+                const uint8_t* hdr      = tile + lane * 16u;
+                const float    d        = f16_to_f32(read_le16(hdr + 0u));
+                const uint16_t extra    = read_le16(hdr + 2u);
+                const uint16_t scales_h = read_le16(hdr + 4u);
+                const uint8_t* scales_l = hdr + 8u;
+                const uint8_t* ql_slab  = tile + 512u;
+                const uint8_t* qh_slab  = tile + 512u + 2048u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const uint8_t* src = ql_slab + (sb * 32u + lane) * 8u;
+                    const uint32_t w0  = read_le32(src + 0u);
+                    const uint32_t w1  = read_le32(src + 4u);
+                    const uint32_t hm  = read_le32(qh_slab + (sb * 32u + lane) * 4u);
+                    const uint32_t ib0 = 2u * sb;
+                    const uint32_t ib1 = 2u * sb + 1u;
+                    const float    dl0 = d * static_cast<float>(
+                                                 static_cast<int32_t>(2u * (scales_l[sb] & 0x0Fu) + 1u) *
+                                                 (((scales_h >> ib0) & 1u) ? -1 : 1));
+                    const float    dl1 = d * static_cast<float>(
+                                                 static_cast<int32_t>(2u * (scales_l[sb] >> 4u) + 1u) *
+                                                 (((scales_h >> ib1) & 1u) ? -1 : 1));
+                    const int8_t*  lut0 = ((extra >> ib0) & 1u) ? (iq_tables::kValuesIq3Nl + 8) : iq_tables::kValuesIq3Nl;
+                    const int8_t*  lut1 = ((extra >> ib1) & 1u) ? (iq_tables::kValuesIq3Nl + 8) : iq_tables::kValuesIq3Nl;
+                    for (uint32_t l = 0; l < 16u; ++l) {
+                        const uint32_t k0 = col_start + sb * 32u + l;
+                        if (k0 < cols) {
+                            const uint32_t q0 = ((w0 >> (2u * l)) & 3u) | (((hm >> l) & 1u) << 2u);
+                            dst_f32[k0] = dl0 * static_cast<float>(lut0[q0]);
+                        }
+                        const uint32_t k1 = k0 + 16u;
+                        if (k1 < cols) {
+                            const uint32_t q1 = ((w1 >> (2u * l)) & 3u) | (((hm >> (16u + l)) & 1u) << 2u);
+                            dst_f32[k1] = dl1 * static_cast<float>(lut1[q1]);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ3_KS:
+            case QuantId::IQ3_XS: {
+                const uint8_t* hdr     = tile + lane * 8u;
+                const float    d       = f16_to_f32(read_le16(hdr + 0u));
+                const uint16_t extra   = read_le16(hdr + 2u);
+                const uint8_t* scales  = hdr + 4u;
+                const uint8_t* ql_slab = tile + 256u;
+                const uint8_t* qh_slab = tile + 256u + 2048u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const int32_t  ls  = static_cast<int32_t>(((scales[sb & 3u] >> (4u * (sb >> 2u))) & 0x0Fu) |
+                                                              (((extra >> sb) & 1u) << 4u)) - 16;
+                    const float    dl  = d * static_cast<float>(ls);
+                    const int8_t*  lut = ((extra >> (8u + sb)) & 1u) ? (iq_tables::kValuesIq3Nl + 8) : iq_tables::kValuesIq3Nl;
+                    const uint8_t* src = ql_slab + (sb * 32u + lane) * 8u;
+                    const uint32_t w0  = read_le32(src + 0u);
+                    const uint32_t w1  = read_le32(src + 4u);
+                    const uint32_t hm  = read_le32(qh_slab + (sb * 32u + lane) * 4u);
+                    for (uint32_t l = 0; l < 16u; ++l) {
+                        const uint32_t k0 = col_start + sb * 32u + l;
+                        if (k0 < cols) {
+                            const uint32_t q0 = ((w0 >> (2u * l)) & 3u) | (((hm >> l) & 1u) << 2u);
+                            dst_f32[k0] = dl * static_cast<float>(lut[q0]);
+                        }
+                        const uint32_t k1 = k0 + 16u;
+                        if (k1 < cols) {
+                            const uint32_t q1 = ((w1 >> (2u * l)) & 3u) | (((hm >> (16u + l)) & 1u) << 2u);
+                            dst_f32[k1] = dl * static_cast<float>(lut[q1]);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ4_NL: {
+                const uint8_t* hdr     = tile + lane * 16u;
+                const uint8_t* payload = tile + 512u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const float    d   = f16_to_f32(read_le16(hdr + 2u * sb));
+                    const uint8_t* src = payload + (sb * 32u + lane) * 16u;
+                    for (uint32_t i = 0; i < 16u; ++i) {
+                        const uint32_t k0 = col_start + sb * 32u + 2u * i;
+                        if (k0 < cols) {
+                            dst_f32[k0] = d * static_cast<float>(iq_tables::kValuesIq4Nl[src[i] & 0x0Fu]);
+                        }
+                        if (k0 + 1u < cols) {
+                            dst_f32[k0 + 1u] = d * static_cast<float>(iq_tables::kValuesIq4Nl[src[i] >> 4u]);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ4_XS: {
+                const uint8_t* hdr      = tile + lane * 8u;
+                const float    d        = f16_to_f32(read_le16(hdr));
+                const uint16_t scales_h = read_le16(hdr + 2u);
+                const uint8_t* scales_l = hdr + 4u;
+                const uint8_t* payload  = tile + 256u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const uint32_t ls  = ((scales_l[sb >> 1u] >> (4u * (sb & 1u))) & 0x0Fu) |
+                                         (((scales_h >> (2u * sb)) & 3u) << 4u);
+                    const float    dl  = d * static_cast<float>(static_cast<int32_t>(ls) - 32);
+                    const uint8_t* src = payload + (sb * 32u + lane) * 16u;
+                    for (uint32_t i = 0; i < 16u; ++i) {
+                        const uint32_t k0 = col_start + sb * 32u + 2u * i;
+                        if (k0 < cols) {
+                            dst_f32[k0] = dl * static_cast<float>(iq_tables::kValuesIq4Nl[src[i] & 0x0Fu]);
+                        }
+                        if (k0 + 1u < cols) {
+                            dst_f32[k0 + 1u] = dl * static_cast<float>(iq_tables::kValuesIq4Nl[src[i] >> 4u]);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ4_K: {
+                const uint8_t* hdr      = tile + lane * 16u;
+                const float    d        = f16_to_f32(read_le16(hdr));
+                const uint16_t extra    = read_le16(hdr + 2u);
+                const uint8_t* scales_h = hdr + 4u;
+                const uint8_t* scales_l = hdr + 8u;
+                const uint8_t* payload  = tile + 512u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const uint32_t sh   = scales_h[sb >> 1u] >> (4u * (sb & 1u));
+                    const int32_t  ls1  = static_cast<int32_t>((scales_l[sb] & 0x0Fu) | ((sh << 4u) & 0x30u)) - 32;
+                    const int32_t  ls2  = static_cast<int32_t>((scales_l[sb] >> 4u) | ((sh << 2u) & 0x30u)) - 32;
+                    const float    dl1  = d * static_cast<float>(ls1);
+                    const float    dl2  = d * static_cast<float>(ls2);
+                    const int8_t*  lut1 = ((extra >> (2u * sb)) & 1u) ? (iq_tables::kValuesIq4K + 16) : iq_tables::kValuesIq4K;
+                    const int8_t*  lut2 = ((extra >> (2u * sb + 1u)) & 1u) ? (iq_tables::kValuesIq4K + 16) : iq_tables::kValuesIq4K;
+                    const uint8_t* src  = payload + (sb * 32u + lane) * 16u;
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        const uint32_t k0 = col_start + sb * 32u + 2u * i;
+                        if (k0 < cols) {
+                            dst_f32[k0] = dl1 * static_cast<float>(lut1[src[i] & 0x0Fu]);
+                        }
+                        if (k0 + 1u < cols) {
+                            dst_f32[k0 + 1u] = dl1 * static_cast<float>(lut1[src[i] >> 4u]);
+                        }
+                        const uint32_t k1 = col_start + sb * 32u + 16u + 2u * i;
+                        if (k1 < cols) {
+                            dst_f32[k1] = dl2 * static_cast<float>(lut2[src[8u + i] & 0x0Fu]);
+                        }
+                        if (k1 + 1u < cols) {
+                            dst_f32[k1 + 1u] = dl2 * static_cast<float>(lut2[src[8u + i] >> 4u]);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ4_KS: {
+                const float    d       = std::bit_cast<float>(read_le32(tile + lane * 4u));
+                const uint8_t* scales  = tile + 128u + lane * 8u;
+                const uint8_t* payload = tile + 384u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const uint8_t  scb = scales[sb];
+                    const int8_t*  lut = (scb & 1u) ? (iq_tables::kValuesIq4K + 16) : iq_tables::kValuesIq4K;
+                    const int32_t  ls  = static_cast<int32_t>(scb & 254u) - 127;
+                    const float    dl  = d * static_cast<float>(ls);
+                    const uint8_t* src = payload + (sb * 32u + lane) * 16u;
+                    for (uint32_t i = 0; i < 16u; ++i) {
+                        const uint32_t k0 = col_start + sb * 32u + 2u * i;
+                        if (k0 < cols) {
+                            dst_f32[k0] = dl * static_cast<float>(lut[src[i] & 0x0Fu]);
+                        }
+                        if (k0 + 1u < cols) {
+                            dst_f32[k0 + 1u] = dl * static_cast<float>(lut[src[i] >> 4u]);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ5_K: {
+                const uint8_t* hdr      = tile + lane * 16u;
+                const float    d        = f16_to_f32(read_le16(hdr));
+                const uint16_t extra    = read_le16(hdr + 2u);
+                const uint8_t* scales_h = hdr + 4u;
+                const uint8_t* scales_l = hdr + 8u;
+                const uint8_t* qs_slab  = tile + 512u;
+                const uint8_t* qh_slab  = tile + 512u + 4096u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const uint32_t sh      = scales_h[sb >> 1u] >> (4u * (sb & 1u));
+                    const int32_t  ls1     = static_cast<int32_t>((scales_l[sb] & 0x0Fu) | ((sh << 4u) & 0x30u)) - 32;
+                    const int32_t  ls2     = static_cast<int32_t>((scales_l[sb] >> 4u) | ((sh << 2u) & 0x30u)) - 32;
+                    const float    dl1     = d * static_cast<float>(ls1);
+                    const float    dl2     = d * static_cast<float>(ls2);
+                    const int8_t*  lut1    = ((extra >> (2u * sb)) & 1u) ? (iq_tables::kValuesIq5Nl + 32) : iq_tables::kValuesIq5Nl;
+                    const int8_t*  lut2    = ((extra >> (2u * sb + 1u)) & 1u) ? (iq_tables::kValuesIq5Nl + 32) : iq_tables::kValuesIq5Nl;
+                    const uint8_t* src_q   = qs_slab + (sb * 32u + lane) * 16u;
+                    const uint32_t qh_mask = read_le32(qh_slab + (sb * 32u + lane) * 4u);
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        const uint32_t l0 = 2u * i;
+                        const uint32_t l1 = l0 + 1u;
+                        const uint32_t q0 = (src_q[i] & 0x0Fu) | (((qh_mask >> l0) & 1u) << 4u);
+                        const uint32_t q1 = (src_q[i] >> 4u) | (((qh_mask >> l1) & 1u) << 4u);
+                        const uint32_t k0 = col_start + sb * 32u + l0;
+                        if (k0 < cols) {
+                            dst_f32[k0] = dl1 * static_cast<float>(lut1[q0]);
+                        }
+                        if (k0 + 1u < cols) {
+                            dst_f32[k0 + 1u] = dl1 * static_cast<float>(lut1[q1]);
+                        }
+                        const uint32_t h0 = 16u + l0;
+                        const uint32_t h1 = h0 + 1u;
+                        const uint32_t q2 = (src_q[8u + i] & 0x0Fu) | (((qh_mask >> h0) & 1u) << 4u);
+                        const uint32_t q3 = (src_q[8u + i] >> 4u) | (((qh_mask >> h1) & 1u) << 4u);
+                        const uint32_t k1 = col_start + sb * 32u + h0;
+                        if (k1 < cols) {
+                            dst_f32[k1] = dl2 * static_cast<float>(lut2[q2]);
+                        }
+                        if (k1 + 1u < cols) {
+                            dst_f32[k1 + 1u] = dl2 * static_cast<float>(lut2[q3]);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ6_K: {
+                const uint8_t* hdr     = tile + lane * 4u;
+                const float    d       = f16_to_f32(read_le16(hdr));
+                const uint16_t extra   = read_le16(hdr + 2u);
+                const auto*    scales  = reinterpret_cast<const int8_t*>(tile + 128u + lane * 16u);
+                const uint8_t* ql_slab = tile + 640u;
+                const uint8_t* qh_slab = tile + 640u + 4096u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const float    dl1  = d * static_cast<float>(scales[2u * sb]);
+                    const float    dl2  = d * static_cast<float>(scales[2u * sb + 1u]);
+                    const int8_t*  lut1 = ((extra >> (2u * sb)) & 1u) ? (iq_tables::kValuesIq6Nl + 64) : iq_tables::kValuesIq6Nl;
+                    const int8_t*  lut2 = ((extra >> (2u * sb + 1u)) & 1u) ? (iq_tables::kValuesIq6Nl + 64) : iq_tables::kValuesIq6Nl;
+                    const uint8_t* ql_p = ql_slab + (sb * 32u + lane) * 16u;
+                    const uint32_t qh0  = read_le32(qh_slab + (sb * 32u + lane) * 8u);
+                    const uint32_t qh1  = read_le32(qh_slab + (sb * 32u + lane) * 8u + 4u);
+                    for (uint32_t i = 0; i < 16u; ++i) {
+                        const uint8_t  b0 = ql_p[i >> 1u];
+                        const uint32_t lo0 = ((i & 1u) == 0u) ? (b0 & 0x0Fu) : (b0 >> 4u);
+                        const uint32_t hi0 = (qh0 >> (2u * i)) & 3u;
+                        const uint32_t k0  = col_start + sb * 32u + i;
+                        if (k0 < cols) {
+                            dst_f32[k0] = dl1 * static_cast<float>(lut1[lo0 | (hi0 << 4u)]);
+                        }
+                        const uint8_t  b1 = ql_p[8u + (i >> 1u)];
+                        const uint32_t lo1 = ((i & 1u) == 0u) ? (b1 & 0x0Fu) : (b1 >> 4u);
+                        const uint32_t hi1 = (qh1 >> (2u * i)) & 3u;
+                        const uint32_t k1  = k0 + 16u;
+                        if (k1 < cols) {
+                            dst_f32[k1] = dl2 * static_cast<float>(lut2[lo1 | (hi1 << 4u)]);
                         }
                     }
                 }

@@ -61,22 +61,16 @@ inline constexpr std::array<QuantId, 6> kM1ActiveQuants = {
     QuantId::F16,
 };
 
-// All 14 currently implemented Tier-A QuantTrait<Q> plugins (M1 6 + WP 1B.1A 8).
-inline constexpr std::array<QuantId, 14> kImplementedQuants = {
-    QuantId::Q4_K,
-    QuantId::Q5_K,
-    QuantId::Q6_K,
-    QuantId::Q8_0,
-    QuantId::BF16,
-    QuantId::F16,
-    QuantId::Q2_K,
-    QuantId::Q3_K,
-    QuantId::Q2_0,
-    QuantId::Q4_0,
-    QuantId::Q5_0,
-    QuantId::MXFP4,
-    QuantId::NVFP4,
-    QuantId::FP8,
+// All 29 implemented Tier-A QuantTrait<Q> plugins (M1 6 + WP 1B.1A 8 + WP 1B.1B 15 IQ).
+inline constexpr std::array<QuantId, kNumActiveTierAQuants> kImplementedQuants = {
+    QuantId::Q4_K,    QuantId::Q5_K,    QuantId::Q6_K,    QuantId::Q8_0,
+    QuantId::BF16,    QuantId::F16,     QuantId::Q2_K,    QuantId::Q3_K,
+    QuantId::Q2_0,    QuantId::Q4_0,    QuantId::Q5_0,    QuantId::MXFP4,
+    QuantId::NVFP4,   QuantId::FP8,     QuantId::IQ2_XXS, QuantId::IQ2_XS,
+    QuantId::IQ2_S,   QuantId::IQ2_M,   QuantId::IQ3_XXS, QuantId::IQ3_XS,
+    QuantId::IQ3_S,   QuantId::IQ3_K,   QuantId::IQ3_KS,  QuantId::IQ4_NL,
+    QuantId::IQ4_XS,  QuantId::IQ4_K,   QuantId::IQ4_KS,  QuantId::IQ5_K,
+    QuantId::IQ6_K,
 };
 
 inline constexpr std::array<QuantId, kNumActiveTierAQuants> kAllTierAQuantIds = {

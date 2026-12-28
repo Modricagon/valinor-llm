@@ -17,8 +17,7 @@ namespace valinor::engine::kernels {
 [[nodiscard]] float    e8m0_to_f32_half(uint8_t e) noexcept;
 [[nodiscard]] float    ue4m3_to_f32_half(uint8_t bits) noexcept;
 
-// Clean-room exact reference dequantizer for one raw GGUF row across all implemented Tier-A quants
-// (Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16, Q2_K, Q3_K, Q2_0, Q4_0, Q5_0, MXFP4, NVFP4, FP8).
+// Clean-room exact reference dequantizer for one raw GGUF row across all 29 active Tier-A quants.
 [[nodiscard]] core::Status dequantize_gguf_row_f32(
     QuantId quant,
     std::span<const uint8_t> src_row_bytes,

@@ -96,7 +96,52 @@ const QuantKernelOps* find_quant_ops(QuantId quant) noexcept {
         case QuantId::NVFP4: return get_quant_ops_nvfp4();
 #endif
 #if defined(VALINOR_QUANT_ENABLE_FP8) && VALINOR_QUANT_ENABLE_FP8
-        case QuantId::FP8:   return get_quant_ops_fp8();
+        case QuantId::FP8:     return get_quant_ops_fp8();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ2_XXS) && VALINOR_QUANT_ENABLE_IQ2_XXS
+        case QuantId::IQ2_XXS: return get_quant_ops_iq2_xxs();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ2_XS) && VALINOR_QUANT_ENABLE_IQ2_XS
+        case QuantId::IQ2_XS:  return get_quant_ops_iq2_xs();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ2_S) && VALINOR_QUANT_ENABLE_IQ2_S
+        case QuantId::IQ2_S:   return get_quant_ops_iq2_s();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ2_M) && VALINOR_QUANT_ENABLE_IQ2_M
+        case QuantId::IQ2_M:   return get_quant_ops_iq2_m();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ3_XXS) && VALINOR_QUANT_ENABLE_IQ3_XXS
+        case QuantId::IQ3_XXS: return get_quant_ops_iq3_xxs();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ3_XS) && VALINOR_QUANT_ENABLE_IQ3_XS
+        case QuantId::IQ3_XS:  return get_quant_ops_iq3_xs();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ3_S) && VALINOR_QUANT_ENABLE_IQ3_S
+        case QuantId::IQ3_S:   return get_quant_ops_iq3_s();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ3_K) && VALINOR_QUANT_ENABLE_IQ3_K
+        case QuantId::IQ3_K:   return get_quant_ops_iq3_k();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ3_KS) && VALINOR_QUANT_ENABLE_IQ3_KS
+        case QuantId::IQ3_KS:  return get_quant_ops_iq3_ks();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ4_NL) && VALINOR_QUANT_ENABLE_IQ4_NL
+        case QuantId::IQ4_NL:  return get_quant_ops_iq4_nl();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ4_XS) && VALINOR_QUANT_ENABLE_IQ4_XS
+        case QuantId::IQ4_XS:  return get_quant_ops_iq4_xs();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ4_K) && VALINOR_QUANT_ENABLE_IQ4_K
+        case QuantId::IQ4_K:   return get_quant_ops_iq4_k();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ4_KS) && VALINOR_QUANT_ENABLE_IQ4_KS
+        case QuantId::IQ4_KS:  return get_quant_ops_iq4_ks();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ5_K) && VALINOR_QUANT_ENABLE_IQ5_K
+        case QuantId::IQ5_K:   return get_quant_ops_iq5_k();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ6_K) && VALINOR_QUANT_ENABLE_IQ6_K
+        case QuantId::IQ6_K:   return get_quant_ops_iq6_k();
 #endif
         default:             return nullptr;
     }

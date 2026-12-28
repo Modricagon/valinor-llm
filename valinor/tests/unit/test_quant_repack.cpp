@@ -22,6 +22,13 @@ inline void put_le16(uint8_t* p, uint16_t v) noexcept {
     p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
 }
 
+inline void put_le32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
 // Deterministic pseudo-random byte generator (xorshift32).
 uint32_t next_rng(uint32_t& s) noexcept {
     s ^= s << 13u;
@@ -202,6 +209,57 @@ std::vector<uint8_t> make_synthetic_gguf_matrix(
                 }
                 break;
             }
+            case QuantId::IQ2_XXS:
+            case QuantId::IQ2_XS:
+            case QuantId::IQ2_S:
+            case QuantId::IQ2_M:
+            case QuantId::IQ3_XXS:
+            case QuantId::IQ3_XS:
+            case QuantId::IQ3_S:
+            case QuantId::IQ3_K:
+            case QuantId::IQ3_KS:
+            case QuantId::IQ4_XS:
+            case QuantId::IQ4_K:
+            case QuantId::IQ5_K:
+            case QuantId::IQ6_K: {
+                const uint32_t blk_bytes = gguf_quant_block_bytes(quant);
+                const uint32_t nb        = cols / 256u;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = row + static_cast<size_t>(b) * blk_bytes;
+                    const float d = (static_cast<int>(next_rng(rng) % 19u) - 9) * 0.004f + 0.002f;
+                    put_le16(blk + 0, f32_to_f16(d));
+                    for (uint32_t i = 2; i < blk_bytes; ++i) {
+                        blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ4_NL: {
+                const uint32_t nb = cols / 32u;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = row + static_cast<size_t>(b) * 18u;
+                    const float d = (static_cast<int>(next_rng(rng) % 19u) - 9) * 0.005f + 0.002f;
+                    put_le16(blk + 0, f32_to_f16(d));
+                    for (uint32_t i = 2; i < 18u; ++i) {
+                        blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                    }
+                }
+                break;
+            }
+            case QuantId::IQ4_KS: {
+                const uint32_t nb = cols / 256u;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = row + static_cast<size_t>(b) * 140u;
+                    const float d = (static_cast<int>(next_rng(rng) % 19u) - 9) * 0.0005f + 0.00025f;
+                    uint32_t dbits = 0u;
+                    std::memcpy(&dbits, &d, sizeof(float));
+                    put_le32(blk + 0, dbits);
+                    for (uint32_t i = 4; i < 140u; ++i) {
+                        blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                    }
+                }
+                break;
+            }
             default:
                 FAIL("unexpected quant in make_synthetic_gguf_matrix");
                 break;
@@ -273,8 +331,11 @@ TEST_CASE("WeightTensor: 29 active Tier-A QuantId mappings, 128B tile alignment,
         CHECK(is_m1_active_quant(q));
     }
     CHECK_FALSE(is_implemented_quant(QuantId::Unknown));
-    CHECK_FALSE(is_implemented_quant(QuantId::IQ4_KS));
+    CHECK(kImplementedQuants.size() == 29u);
     for (QuantId q : kImplementedQuants) {
+        CHECK(is_implemented_quant(q));
+    }
+    for (QuantId q : kAllTierAQuantIds) {
         CHECK(is_implemented_quant(q));
     }
 
@@ -282,21 +343,36 @@ TEST_CASE("WeightTensor: 29 active Tier-A QuantId mappings, 128B tile alignment,
     CHECK(weight_layout_name(WeightLayout::RdnaTile32x256) == "RdnaTile32x256");
     CHECK(weight_layout_name(static_cast<WeightLayout>(99)) == "Unknown");
 
-    // Exact byte checks for all 14 implemented Tier-A quants (6 M1 + 8 WP 1B.1A)
-    CHECK(repacked_tile_bytes(QuantId::Q4_K)  == 4608u);
-    CHECK(repacked_tile_bytes(QuantId::Q5_K)  == 5632u);
-    CHECK(repacked_tile_bytes(QuantId::Q6_K)  == 6784u);
-    CHECK(repacked_tile_bytes(QuantId::Q8_0)  == 8704u);
-    CHECK(repacked_tile_bytes(QuantId::BF16)  == 16384u);
-    CHECK(repacked_tile_bytes(QuantId::F16)   == 16384u);
-    CHECK(repacked_tile_bytes(QuantId::Q2_K)  == 2688u);
-    CHECK(repacked_tile_bytes(QuantId::Q3_K)  == 3584u);
-    CHECK(repacked_tile_bytes(QuantId::Q2_0)  == 2304u);
-    CHECK(repacked_tile_bytes(QuantId::Q4_0)  == 4608u);
-    CHECK(repacked_tile_bytes(QuantId::Q5_0)  == 5632u);
-    CHECK(repacked_tile_bytes(QuantId::MXFP4) == 4352u);
-    CHECK(repacked_tile_bytes(QuantId::NVFP4) == 4608u);
-    CHECK(repacked_tile_bytes(QuantId::FP8)   == 8192u);
+    // Exact byte checks for ALL 29 implemented Tier-A quants (6 M1 + 8 WP 1B.1A + 15 WP 1B.1B)
+    CHECK(repacked_tile_bytes(QuantId::Q4_K)    == 4608u);
+    CHECK(repacked_tile_bytes(QuantId::Q5_K)    == 5632u);
+    CHECK(repacked_tile_bytes(QuantId::Q6_K)    == 6784u);
+    CHECK(repacked_tile_bytes(QuantId::Q8_0)    == 8704u);
+    CHECK(repacked_tile_bytes(QuantId::BF16)    == 16384u);
+    CHECK(repacked_tile_bytes(QuantId::F16)     == 16384u);
+    CHECK(repacked_tile_bytes(QuantId::Q2_K)    == 2688u);
+    CHECK(repacked_tile_bytes(QuantId::Q3_K)    == 3584u);
+    CHECK(repacked_tile_bytes(QuantId::Q2_0)    == 2304u);
+    CHECK(repacked_tile_bytes(QuantId::Q4_0)    == 4608u);
+    CHECK(repacked_tile_bytes(QuantId::Q5_0)    == 5632u);
+    CHECK(repacked_tile_bytes(QuantId::MXFP4)   == 4352u);
+    CHECK(repacked_tile_bytes(QuantId::NVFP4)   == 4608u);
+    CHECK(repacked_tile_bytes(QuantId::FP8)     == 8192u);
+    CHECK(repacked_tile_bytes(QuantId::IQ2_XXS) == 2176u);
+    CHECK(repacked_tile_bytes(QuantId::IQ2_XS)  == 2432u);
+    CHECK(repacked_tile_bytes(QuantId::IQ2_S)   == 2688u);
+    CHECK(repacked_tile_bytes(QuantId::IQ2_M)   == 2816u);
+    CHECK(repacked_tile_bytes(QuantId::IQ3_XXS) == 3200u);
+    CHECK(repacked_tile_bytes(QuantId::IQ3_XS)  == 3328u);
+    CHECK(repacked_tile_bytes(QuantId::IQ3_S)   == 3584u);
+    CHECK(repacked_tile_bytes(QuantId::IQ3_K)   == 3584u);
+    CHECK(repacked_tile_bytes(QuantId::IQ3_KS)  == 3328u);
+    CHECK(repacked_tile_bytes(QuantId::IQ4_NL)  == 4608u);
+    CHECK(repacked_tile_bytes(QuantId::IQ4_XS)  == 4352u);
+    CHECK(repacked_tile_bytes(QuantId::IQ4_K)   == 4608u);
+    CHECK(repacked_tile_bytes(QuantId::IQ4_KS)  == 4480u);
+    CHECK(repacked_tile_bytes(QuantId::IQ5_K)   == 5632u);
+    CHECK(repacked_tile_bytes(QuantId::IQ6_K)   == 6784u);
     CHECK(repacked_tile_bytes(QuantId::Unknown) == 0u);
     CHECK(gguf_quant_block_size(QuantId::Unknown) == 0u);
     CHECK(gguf_quant_block_bytes(QuantId::Unknown) == 0u);
@@ -715,6 +791,214 @@ TEST_CASE("QuantRepack: hand-verified GGUF block math for Q4_K, Q5_K, Q6_K, Q8_0
         CHECK(out[8] == 448.0f);
         CHECK(out[9] == -448.0f);
     }
+
+    // --- WP 1B.1B: Hand-verified GGUF block math for IQ4_NL, IQ4_XS, IQ4_K, IQ4_KS, IQ5_K, IQ6_K, IQ3_K, IQ3_KS, IQ2_XXS, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_S ---
+    // IQ4_NL: 32 elems, f16 d + split-half nibbles indexing kvalues_iq4nl[16]
+    {
+        static constexpr int8_t kIq4Nl[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        std::vector<uint8_t> blk(18, 0u);
+        put_le16(blk.data(), f32_to_f16(0.25f));
+        for (int i = 0; i < 16; ++i) {
+            blk[2 + i] = static_cast<uint8_t>((i & 0x0Fu) | (((15 - i) & 0x0Fu) << 4u));
+        }
+        std::vector<float> out(32, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ4_NL, blk, 32, out).ok());
+        for (int i = 0; i < 16; ++i) {
+            CHECK(out[i]      == 0.25f * static_cast<float>(kIq4Nl[i]));
+            CHECK(out[16 + i] == 0.25f * static_cast<float>(kIq4Nl[15 - i]));
+        }
+    }
+
+    // IQ4_XS: 256 elems, f16 d + scales_h(u16) + scales_l[4] + 8x16B split-half nibbles
+    {
+        static constexpr int8_t kIq4Nl[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        std::vector<uint8_t> blk(136, 0u);
+        put_le16(blk.data(), f32_to_f16(0.125f));
+        const uint8_t ls_raw[8] = {0, 15, 31, 32, 33, 47, 55, 63};
+        uint16_t sh = 0u;
+        for (int sb = 0; sb < 8; ++sb) {
+            sh |= static_cast<uint16_t>(((ls_raw[sb] >> 4u) & 3u) << (2 * sb));
+            if ((sb & 1) == 0) {
+                blk[4 + sb / 2] = static_cast<uint8_t>(ls_raw[sb] & 0x0Fu);
+            } else {
+                blk[4 + sb / 2] |= static_cast<uint8_t>((ls_raw[sb] & 0x0Fu) << 4u);
+            }
+        }
+        put_le16(blk.data() + 2, sh);
+        for (int i = 0; i < 128; ++i) {
+            blk[8 + i] = static_cast<uint8_t>(((i * 3) & 0x0Fu) | (((i * 7 + 1) & 0x0Fu) << 4u));
+        }
+        std::vector<float> out(256, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ4_XS, blk, 256, out).ok());
+        for (int sb = 0; sb < 8; ++sb) {
+            const float dl = 0.125f * static_cast<float>(static_cast<int>(ls_raw[sb]) - 32);
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t b = blk[8 + sb * 16 + j];
+                CHECK(out[sb * 32 + j]      == dl * static_cast<float>(kIq4Nl[b & 0x0Fu]));
+                CHECK(out[sb * 32 + 16 + j] == dl * static_cast<float>(kIq4Nl[b >> 4u]));
+            }
+        }
+    }
+
+    // IQ4_KS (wire ID 48, 140 B, f32 d at offset 0, shift flag in scb & 1)
+    {
+        static constexpr int8_t kIq4Nl[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        std::vector<uint8_t> blk(140, 0u);
+        const float d_f32 = 0.015625f;
+        uint32_t dbits = 0u;
+        std::memcpy(&dbits, &d_f32, sizeof(float));
+        put_le32(blk.data(), dbits);
+        const uint8_t scales[8] = {0u, 1u, 126u, 127u, 128u, 129u, 254u, 255u};
+        for (int sb = 0; sb < 8; ++sb) blk[4 + sb] = scales[sb];
+        for (int i = 0; i < 128; ++i) blk[12 + i] = static_cast<uint8_t>((i & 0x0Fu) | (((15 - (i & 0x0Fu)) & 0x0Fu) << 4u));
+        std::vector<float> out(256, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ4_KS, blk, 256, out).ok());
+        for (int sb = 0; sb < 8; ++sb) {
+            const int   shift = (scales[sb] & 1u) ? 4 : 0;
+            const float dl    = d_f32 * static_cast<float>(static_cast<int>(scales[sb] & 254u) - 127);
+            const uint8_t* qs = blk.data() + 12 + 16 * sb;
+            for (int j = 0; j < 16; ++j) {
+                CHECK(out[sb * 32 + j]      == dl * static_cast<float>(kIq4Nl[qs[j] & 0x0Fu] + shift));
+                CHECK(out[sb * 32 + 16 + j] == dl * static_cast<float>(kIq4Nl[qs[j] >> 4u] + shift));
+            }
+        }
+    }
+
+    // IQ4_K, IQ5_K, IQ6_K: verify shift flag (+4, +2, +1) and sub-block ordering
+    {
+        // IQ4_K: d=0.25, extra=0xAAAA (odd sub-blocks shifted +4), scales_h=0, scales_l=0x53 -> ls1=3-32=-29, ls2=5-32=-27
+        std::vector<uint8_t> blk(144, 0u);
+        put_le16(blk.data() + 0, f32_to_f16(0.25f));
+        put_le16(blk.data() + 2, 0xAAAAu);
+        for (int i = 0; i < 8; ++i) blk[8 + i] = 0x53u;
+        blk[16] = 0xF0u; // ib=0, j=0: elem 0 -> q=0 (unshifted=-127), elem 16 -> q=15 (shifted=113+4=117)
+        blk[32] = 0x0Fu; // ib=1, j=0: elem 32 -> q=15 (unshifted=113), elem 48 -> q=0 (shifted=-127+4=-123)
+        std::vector<float> out(256, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ4_K, blk, 256, out).ok());
+        CHECK(out[0]  == 0.25f * (-29.0f) * (-127.0f));
+        CHECK(out[16] == 0.25f * (-27.0f) * (117.0f));
+        CHECK(out[32] == 0.25f * (-29.0f) * (113.0f));
+        CHECK(out[48] == 0.25f * (-27.0f) * (-123.0f));
+
+        // IQ5_K: offset 0: d, 2: extra, 4: scales_h[4], 8: scales_l[8], 16: qs[128], 144: qh[32]
+        std::vector<uint8_t> b5(176, 0u);
+        put_le16(b5.data() + 0, f32_to_f16(0.25f));
+        put_le16(b5.data() + 2, 0x0002u); // sb16=1 shifted +2
+        b5[8]   = 0x21u;                  // ls1=1-32=-31, ls2=2-32=-30
+        b5[16]  = 0x00u;                  // qs[0] lo=0
+        b5[32]  = 0x00u;                  // qs[16] lo=0 -> elem 16 q=0 shifted (-126 + 2 = -124)
+        b5[144] = 0x01u;                  // qh[0] bit 0 = 1 -> elem 0 gets +16 -> q=16 (-1)
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ5_K, b5, 256, out).ok());
+        CHECK(out[0]  == 0.25f * (-31.0f) * (-1.0f));
+        CHECK(out[16] == 0.25f * (-30.0f) * (-124.0f));
+
+        // IQ6_K: d=0.5, extra=0x0002 (sb16=1 shifted +1), scales[0]=-3, scales[1]=+4
+        std::vector<uint8_t> b6(212, 0u);
+        put_le16(b6.data() + 0, f32_to_f16(0.5f));
+        put_le16(b6.data() + 2, 0x0002u);
+        b6[4] = static_cast<uint8_t>(static_cast<int8_t>(-3));
+        b6[5] = static_cast<uint8_t>(static_cast<int8_t>(4));
+        b6[20]      = 0x00u; // elem 0 lo=0
+        b6[148]     = 0x02u; // elem 0 hi=2 -> idx=32 (-2)
+        b6[20 + 16] = 0x01u; // elem 16 lo=1, hi=0 -> idx=1 shifted (-121 + 1 = -120)
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ6_K, b6, 256, out).ok());
+        CHECK(out[0]  == 0.5f * (-3.0f) * (-2.0f));
+        CHECK(out[16] == 0.5f * (4.0f)  * (-120.0f));
+    }
+
+    // IQ3_K (wire ID 43, 110 B: 0:d, 2:extra, 4:scales_h, 6:scales_l[8], 14:qs[64], 78:qh[32])
+    // & IQ3_KS / IQ3_XS (104 B: 0:d, 2:extra, 4:scales[4], 8:qs[64], 72:qh[32])
+    {
+        std::vector<uint8_t> b3k(110, 0u);
+        put_le16(b3k.data() + 0, f32_to_f16(0.25f));
+        put_le16(b3k.data() + 2, 0x0001u); // extra bit 0 = 1 (sb16=0 shifted +4)
+        put_le16(b3k.data() + 4, 0x0001u); // scales_h bit 0 = 1 (sb16=0 negative)
+        b3k[6]       = 0x12u;              // scales_l[0]: lo=2 (-> 5, neg -> -5), hi=1 (-> 3, pos -> +3)
+        b3k[14]      = 0x00u;              // qs[0]=0 -> elem 0 has q=0 (shifted -63+4 = -59)
+        b3k[14 + 16] = 0x01u;              // qs[16]=1 -> elem 16 has q=1 (unshifted -40)
+        std::vector<float> out(256, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ3_K, b3k, 256, out).ok());
+        CHECK(out[0]  == 0.25f * (-5.0f) * (-59.0f));
+        CHECK(out[16] == 0.25f * (3.0f)  * (-40.0f));
+
+        std::vector<uint8_t> b3ks(104, 0u);
+        put_le16(b3ks.data() + 0, f32_to_f16(0.5f));
+        put_le16(b3ks.data() + 2, 0x0101u); // bit0=1 (sb0 scale +16), bit8=1 (sb0 shifted +4)
+        b3ks[4] = 0x03u;                    // sb0 lo4=3 -> ls = (3|16) - 16 = +3
+        b3ks[8] = 0x02u;                    // qs[0]=2 -> elem 0 q=2 shifted (-23 + 4 = -19)
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ3_KS, b3ks, 256, out).ok());
+        CHECK(out[0] == 0.5f * 3.0f * (-19.0f));
+        std::vector<float> out_xs(256, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ3_XS, b3ks, 256, out_xs).ok());
+        CHECK(std::memcmp(out.data(), out_xs.data(), 256 * sizeof(float)) == 0);
+    }
+
+    // IQ2_XXS, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_S: verify grid[0] & sign/scale math
+    {
+        std::vector<float> out(256, 0.0f);
+        // IQ2_XXS: grid[0] = all 8 bytes = 0x08 (8.0); d=1.0, scale4=3 -> db = 1.0 * 3.5 * 0.25 = 0.875; sign7=1 -> bit0=1, bit7=1 (even parity!)
+        std::vector<uint8_t> b2xxs(66, 0u);
+        put_le16(b2xxs.data(), f32_to_f16(1.0f));
+        put_le32(b2xxs.data() + 6, (3u << 28u) | 1u);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ2_XXS, b2xxs, 256, out).ok());
+        CHECK(out[0] == -0.875f * 8.0f);
+        CHECK(out[1] ==  0.875f * 8.0f);
+        CHECK(out[7] == -0.875f * 8.0f); // Even parity sets bit 7!
+
+        // IQ2_XS: grid[0] = all 8; d=1.0, scale[0]=0x21 (sc0=1 -> db0=0.375, sc1=2 -> db1=0.625)
+        std::vector<uint8_t> b2xs(74, 0u);
+        put_le16(b2xs.data(), f32_to_f16(1.0f));
+        b2xs[66] = 0x21u;
+        put_le16(b2xs.data() + 2, static_cast<uint16_t>(1u << 9u)); // sign7=1 -> bits 0 and 7 negative
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ2_XS, b2xs, 256, out).ok());
+        CHECK(out[0]  == -0.375f * 8.0f);
+        CHECK(out[7]  == -0.375f * 8.0f);
+        CHECK(out[16] ==  0.625f * 8.0f);
+
+        // IQ2_S & IQ2_M: grid[0] = all 0x08 (8.0) in iq2s_grid[0]
+        std::vector<uint8_t> b2s(82, 0u);
+        put_le16(b2s.data(), f32_to_f16(1.0f));
+        b2s[34] = 0x05u; // signs for l=0: bits 0 and 2 negative
+        b2s[74] = 0x42u; // sc0=2 -> db0=0.625, sc1=4 -> db1=1.125
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ2_S, b2s, 256, out).ok());
+        CHECK(out[0]  == -0.625f * 8.0f);
+        CHECK(out[1]  ==  0.625f * 8.0f);
+        CHECK(out[2]  == -0.625f * 8.0f);
+        CHECK(out[16] ==  1.125f * 8.0f);
+
+        std::vector<uint8_t> b2m(86, 0u);
+        put_le16(b2m.data(), f32_to_f16(1.0f));
+        b2m[34] = 0x01u; // elem 0 negative
+        b2m[74] = 0x03u; // sc6[0] lo4=3
+        b2m[82] = 0x01u; // sc6[0] hi2=1 -> sc6[0] = 3 | 16 = 19 -> db0 = 19.5 * 0.125 = 2.4375
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ2_M, b2m, 256, out).ok());
+        CHECK(out[0] == -2.4375f * 8.0f);
+        CHECK(out[1] ==  2.4375f * 8.0f);
+
+        // IQ3_XXS: grid[0] = 0x04040404 (4 bytes of 4); d=1.0, scale4=2 -> db = 2.5 * 0.5 = 1.25 -> 1.25 * 4 = 5.0
+        std::vector<uint8_t> b3xxs(98, 0u);
+        put_le16(b3xxs.data(), f32_to_f16(1.0f));
+        put_le32(b3xxs.data() + 66, (2u << 28u) | 1u); // sign7=1 -> bits 0 & 7 negative
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ3_XXS, b3xxs, 256, out).ok());
+        CHECK(out[0] == -5.0f);
+        CHECK(out[1] ==  5.0f);
+        CHECK(out[7] == -5.0f);
+
+        // IQ3_S: grid[0] = 0x01010101 (4 bytes of 1); d=0.5, scale[0] lo4=3 -> db = 0.5 * (1 + 6) = 3.5
+        std::vector<uint8_t> b3s(110, 0u);
+        put_le16(b3s.data(), f32_to_f16(0.5f));
+        b3s[74]  = 0x02u; // sign bit 1 negative
+        b3s[106] = 0x03u; // sc4=3
+        REQUIRE(dequantize_gguf_row_f32(QuantId::IQ3_S, b3s, 256, out).ok());
+        CHECK(out[0] ==  3.5f);
+        CHECK(out[1] == -3.5f);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -750,6 +1034,23 @@ TEST_CASE("QuantRepack: bit-exact tile32x256 round-trip, partial tails, and TP r
         {QuantId::FP8,   37,   320, 4,    36},
         {QuantId::FP8,   13,   271, 2,    13},  // Odd non-power-of-two K
         {QuantId::MXFP4, 2688, 512, 1024, 1536},
+        // WP 1B.1B: ALL 15 IQ* Tier-A quants -> 29/29 complete matrix
+        {QuantId::IQ2_XXS, 37,   512, 7,    35},
+        {QuantId::IQ2_XS,  37,   512, 5,    34},
+        {QuantId::IQ2_S,   37,   512, 3,    36},
+        {QuantId::IQ2_M,   37,   512, 9,    37},
+        {QuantId::IQ3_XXS, 37,   512, 6,    35},
+        {QuantId::IQ3_XS,  37,   512, 4,    33},
+        {QuantId::IQ3_S,   37,   512, 8,    36},
+        {QuantId::IQ3_K,   37,   512, 2,    35},
+        {QuantId::IQ3_KS,  37,   512, 10,   37},
+        {QuantId::IQ4_NL,  37,   320, 5,    37},  // 32-elem block partial col tile!
+        {QuantId::IQ4_XS,  37,   512, 7,    36},
+        {QuantId::IQ4_K,   37,   512, 4,    35},
+        {QuantId::IQ4_KS,  37,   512, 11,   37},
+        {QuantId::IQ4_KS,  2688, 512, 1024, 1536},
+        {QuantId::IQ5_K,   37,   512, 6,    34},
+        {QuantId::IQ6_K,   37,   512, 8,    37},
     };
 
     uint32_t seed = 101u;
@@ -821,7 +1122,7 @@ TEST_CASE("QuantRepack & GemmDispatch: error validation, split-K selection, and 
     std::vector<float>   fout(16, 0.0f);
 
     // dequantize_gguf_row_f32 errors
-    CHECK(dequantize_gguf_row_f32(QuantId::IQ4_KS, tiny, 256, fout).code == ErrorCode::UnsupportedFormat);
+    CHECK(dequantize_gguf_row_f32(QuantId::Unknown, tiny, 256, fout).code == ErrorCode::UnsupportedFormat);
     CHECK(dequantize_gguf_row_f32(QuantId::Q4_K, tiny, 0, fout).code == ErrorCode::InvalidArgument);
     CHECK(dequantize_gguf_row_f32(QuantId::Q4_K, tiny, 128, fout).code == ErrorCode::InvalidArgument);
     CHECK(dequantize_gguf_row_f32(QuantId::Q4_K, tiny, 256, fout).code == ErrorCode::InvalidArgument);
@@ -829,7 +1130,7 @@ TEST_CASE("QuantRepack & GemmDispatch: error validation, split-K selection, and 
     CHECK(dequantize_gguf_row_f32(QuantId::Q4_K, full_q4k_row, 256, fout).code == ErrorCode::InvalidArgument);
 
     // repack_gguf_rows_to_tile32x256 errors & empty slice
-    CHECK(repack_gguf_rows_to_tile32x256(QuantId::IQ4_KS, full_q4k_row, 0, 1, 256, tiny).code == ErrorCode::UnsupportedFormat);
+    CHECK(repack_gguf_rows_to_tile32x256(QuantId::Unknown, full_q4k_row, 0, 1, 256, tiny).code == ErrorCode::UnsupportedFormat);
     CHECK(repack_gguf_rows_to_tile32x256(QuantId::Q4_K, full_q4k_row, 2, 1, 256, tiny).code == ErrorCode::InvalidArgument);
     CHECK(repack_gguf_rows_to_tile32x256(QuantId::Q4_K, full_q4k_row, 0, 1, 0, tiny).code == ErrorCode::InvalidArgument);
     CHECK(repack_gguf_rows_to_tile32x256(QuantId::Q4_K, full_q4k_row, 0, 1, 128, tiny).code == ErrorCode::InvalidArgument);
@@ -838,7 +1139,7 @@ TEST_CASE("QuantRepack & GemmDispatch: error validation, split-K selection, and 
     CHECK(repack_gguf_rows_to_tile32x256(QuantId::Q4_K, full_q4k_row, 0, 1, 256, tiny).code == ErrorCode::InvalidArgument);
 
     // dequantize_tile32x256_row_f32 errors
-    CHECK(dequantize_tile32x256_row_f32(QuantId::IQ4_KS, tiny, 1, 256, 0, fout).code == ErrorCode::UnsupportedFormat);
+    CHECK(dequantize_tile32x256_row_f32(QuantId::Unknown, tiny, 1, 256, 0, fout).code == ErrorCode::UnsupportedFormat);
     CHECK(dequantize_tile32x256_row_f32(QuantId::Q4_K, tiny, 0, 256, 0, fout).code == ErrorCode::InvalidArgument);
     CHECK(dequantize_tile32x256_row_f32(QuantId::Q4_K, tiny, 4, 256, 4, fout).code == ErrorCode::InvalidArgument);
     CHECK(dequantize_tile32x256_row_f32(QuantId::Q4_K, tiny, 4, 256, 0, fout).code == ErrorCode::InvalidArgument);
@@ -867,11 +1168,12 @@ TEST_CASE("QuantRepack & GemmDispatch: error validation, split-K selection, and 
     CHECK(gemm_qkvg_required_scratch_bytes(256, 128, 128, 64, 6656, 1) > 0u);
     CHECK(gemm_qkvg_required_scratch_bytes(256, 128, 128, 0, 6656, 1) > 0u);
 
-    // Check is_quant_compiled matches VALINOR_HAS_HIP
+    // Check is_quant_compiled matches VALINOR_HAS_HIP for ALL 29/29 active Tier-A quants
     CHECK_FALSE(is_quant_compiled(QuantId::Unknown));
-    CHECK_FALSE(is_quant_compiled(QuantId::IQ4_KS));
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
-    CHECK(is_quant_compiled(QuantId::Q4_K));
+    for (QuantId q : kImplementedQuants) {
+        CHECK(is_quant_compiled(q));
+    }
 #else
     for (QuantId q : kImplementedQuants) {
         CHECK_FALSE(is_quant_compiled(q));
