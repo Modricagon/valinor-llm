@@ -8,7 +8,9 @@
 
 namespace valinor::engine::kernels::detail {
 
-// Descriptor for up to 4 matrices in a single-launch fused Q+K+V(+gate) projection.
+// Descriptor for up to 12 matrices in a single-launch fused Q+K+V(+gate) / multi-KV projection.
+inline constexpr uint32_t kMaxQkvgMats = 12u;
+
 struct QkvgMatDesc {
     const void* data        = nullptr;
     void*       y_out       = nullptr;
@@ -21,7 +23,7 @@ struct QkvgMatDesc {
 };
 
 struct QkvgLaunchPack {
-    QkvgMatDesc mats[4]{};
+    QkvgMatDesc mats[kMaxQkvgMats]{};
     uint32_t    n_mats           = 0;
     uint32_t    total_row_tiles  = 0; // Used for decode (32-row tiles)
     uint32_t    total_pref_tiles = 0; // Used for prefill (64-row tiles)

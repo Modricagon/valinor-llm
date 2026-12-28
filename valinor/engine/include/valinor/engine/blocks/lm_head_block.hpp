@@ -52,8 +52,9 @@ struct LmHeadLocalInputs {
     const uint32_t*                 grammar_bitmask_dev  = nullptr;
     uint32_t                   bitmask_stride_words = 0;
     uint32_t                   T                    = 1;
-    bool                       skip_norm            = false;   // True when fused with last layer's k_m_turn
-    uint32_t                   split_k_override     = 0;
+    bool                       skip_norm              = false; // True when fused with last layer's k_m_turn
+    bool                       preserve_scaled_logits = false; // True when caller reads raw logits_local_f32 (e.g. --parity-check / CPU fallback)
+    uint32_t                   split_k_override       = 0;
     ILoRAHook*                 lora_hook            = nullptr;
     bench::RooflineProfiler*   profiler             = nullptr;
 };

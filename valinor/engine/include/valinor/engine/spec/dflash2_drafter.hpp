@@ -292,7 +292,19 @@ private:
     void bind_weight_pointers(uint8_t* base) noexcept;
     void bind_workspace_pointers(uint8_t* base) noexcept;
     [[nodiscard]] core::Status init_workspace_static_tables(const runtime::HipStream* stream_opt);
-    [[nodiscard]] core::Status record_draft_graph(const runtime::HipStream& stream, uint32_t B, bool include_head_tail = true);
+    [[nodiscard]] core::Status record_ingest_chunk(
+        const runtime::HipStream& stream,
+        const uint16_t* const* tap_table_dev,
+        const int32_t* slots_dev,
+        const runtime::StepParams* sp_dev,
+        uint32_t chunk,
+        uint32_t cursor,
+        uint32_t pos_base);
+    [[nodiscard]] core::Status record_draft_graph(
+        const runtime::HipStream& stream,
+        uint32_t B,
+        bool include_head_tail = true,
+        bool short_kv = false);
     [[nodiscard]] core::Status launch_tp_lm_head_and_selector(const runtime::HipStream& stream, uint32_t B);
 
     struct TpPeerLmState {
@@ -387,10 +399,14 @@ private:
 
     // Static StepParams, CoherentMailbox, pinned readback & HIP Graph cache
     runtime::StepParamsBuffer     step_params_{};
+    runtime::StepParamsBuffer     ingest_step_params_{};
     runtime::CoherentMailboxBuffer mailbox_{};
     runtime::HipPinnedBuffer      unary_vtopk_pinned_{};
     runtime::HipPinnedBuffer      selector_scores_pinned_{};
     runtime::HipPinnedBuffer      ingest_meta_pinned_{};
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    uint32_t                      ingest_meta_slot_        = 0u;
+#endif
     runtime::HipPinnedBuffer      bt_staging_pinned_{};
     runtime::GraphCache           graph_cache_{};
 
@@ -412,6 +428,7 @@ private:
     uint64_t                      ctx_tokens_ingested_     = 0u;
     uint64_t                      evictions_               = 0u;
     uint64_t                      restorations_            = 0u;
+    std::vector<CandidateSlot>    candidate_slots_scratch_;
 };
 #endif // !defined(__HIP_DEVICE_COMPILE__)
 

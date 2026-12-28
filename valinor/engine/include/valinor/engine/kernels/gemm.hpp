@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace valinor::engine::kernels {
 
@@ -38,12 +39,22 @@ namespace valinor::engine::kernels {
     uint32_t T,
     uint32_t split_k_override = 0) noexcept;
 
+// Maximum number of shared-input matrices fused in a single gemm_multi_f16_in_f16_out launch.
+inline constexpr uint32_t kMaxMultiGemmMats = 12u;
+
 // Exact scratch size in bytes for fused 3-mat (Q+K+V) or 4-mat (Q+K+V+gate) projection.
 [[nodiscard]] size_t gemm_qkvg_required_scratch_bytes(
     uint32_t N_q,
     uint32_t N_k,
     uint32_t N_v,
     uint32_t N_gate,
+    uint32_t K,
+    uint32_t T,
+    uint32_t split_k_override = 0) noexcept;
+
+// Exact scratch size in bytes for fused multi-matrix projection (up to kMaxMultiGemmMats matrices).
+[[nodiscard]] size_t gemm_multi_required_scratch_bytes(
+    std::span<const uint32_t> rows_list,
     uint32_t K,
     uint32_t T,
     uint32_t split_k_override = 0) noexcept;
@@ -99,6 +110,18 @@ namespace valinor::engine::kernels {
     void* y_k,
     void* y_v,
     void* y_gate_opt,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes,
+    uint32_t split_k_override = 0);
+
+// Fused multi-matrix single-launch projection (1..kMaxMultiGemmMats matrices sharing X[T, K] FP16).
+// Supports BOTH homogeneous fast path AND workgroup-uniform mixed-quant single-launch fusion.
+[[nodiscard]] core::Status gemm_multi_f16_in_f16_out(
+    const runtime::HipStream& stream,
+    std::span<const WeightTensor* const> weights,
+    const void* x_f16,
+    std::span<void* const> outs,
     uint32_t T,
     void* scratch,
     size_t scratch_bytes,

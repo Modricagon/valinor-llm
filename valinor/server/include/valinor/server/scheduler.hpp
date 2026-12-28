@@ -176,6 +176,22 @@ struct SchedulerConfig {
     bool               auto_reload_on_request   = true;
 };
 
+struct PreTtftHeaderCandidates {
+    std::vector<std::vector<int32_t>> sequences;
+};
+
+// Dynamically probes hidden parser-header token sequences from the loaded Tokenizer (0 hardcoded IDs!).
+[[nodiscard]] PreTtftHeaderCandidates probe_pre_ttft_header_candidates(
+    const engine::vocab::Tokenizer& tokenizer,
+    ParserFormat format);
+
+// Merges all probed header sequences rooted at `anchor_token` into a DFS-ordered DraftTree
+// (primary spine = thinking/self header, side branches = user/commentary; draft_probs = 1.0f).
+[[nodiscard]] engine::DraftTree build_pre_ttft_header_tree(
+    int32_t anchor_token,
+    const PreTtftHeaderCandidates& candidates,
+    uint32_t pad_to = engine::DraftTree::kMaxNodes);
+
 class ServerScheduler {
 public:
     ServerScheduler(
@@ -263,6 +279,7 @@ private:
         bool                                               hit_stop_seq         = false;
         bool                                               hit_eog              = false;
         bool                                               stopped_on_grammar   = false;
+        bool                                               has_emitted_visible_sse = false;
         bool                                               restored_loop        = false;
         uint32_t                                           restored_loop_base   = 1u;
         bool                                               allow_prompt_cache   = true;
@@ -361,6 +378,7 @@ private:
     const ApiKeyStore*                        api_keys_       = nullptr;
     std::shared_ptr<ConversationCacheManager> cache_manager_;
     ParserFormat                              parser_format_  = ParserFormat::Plain;
+    PreTtftHeaderCandidates                   pre_ttft_header_candidates_{};
 
     // Worker-owned hot-swap & idle-TTL tracking
     bool                                      ever_loaded_      = false;

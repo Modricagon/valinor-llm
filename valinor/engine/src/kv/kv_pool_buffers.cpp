@@ -135,21 +135,35 @@ core::Status KvPoolBuffers::upload_step_tables_async(
     int32_t* h_ws   = h_swa + std::max<uint32_t>(1u, swa_ring_blocks_);
 
     if (!full_bt.empty()) {
-        std::memcpy(h_full, full_bt.data(), full_bt.size() * sizeof(int32_t));
-        hipError_t err = hipMemcpyAsync(
-            full_bt_dev_, h_full, full_bt.size() * sizeof(int32_t),
-            hipMemcpyHostToDevice, stream.native_handle());
-        if (err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        const size_t bytes = full_bt.size() * sizeof(int32_t);
+        const bool   same  = (cached_full_bt_len_ == full_bt.size()) &&
+                             (std::memcmp(h_full, full_bt.data(), bytes) == 0);
+        if (!same) {
+            std::memcpy(h_full, full_bt.data(), bytes);
+            hipError_t err = hipMemcpyAsync(
+                full_bt_dev_, h_full, bytes,
+                hipMemcpyHostToDevice, stream.native_handle());
+            if (err != hipSuccess) {
+                cached_full_bt_len_ = 0u;
+                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            }
+            cached_full_bt_len_ = full_bt.size();
         }
     }
     if (!swa_bt.empty()) {
-        std::memcpy(h_swa, swa_bt.data(), swa_bt.size() * sizeof(int32_t));
-        hipError_t err = hipMemcpyAsync(
-            swa_bt_dev_, h_swa, swa_bt.size() * sizeof(int32_t),
-            hipMemcpyHostToDevice, stream.native_handle());
-        if (err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        const size_t bytes = swa_bt.size() * sizeof(int32_t);
+        const bool   same  = (cached_swa_bt_len_ == swa_bt.size()) &&
+                             (std::memcmp(h_swa, swa_bt.data(), bytes) == 0);
+        if (!same) {
+            std::memcpy(h_swa, swa_bt.data(), bytes);
+            hipError_t err = hipMemcpyAsync(
+                swa_bt_dev_, h_swa, bytes,
+                hipMemcpyHostToDevice, stream.native_handle());
+            if (err != hipSuccess) {
+                cached_swa_bt_len_ = 0u;
+                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            }
+            cached_swa_bt_len_ = swa_bt.size();
         }
     }
     if (!write_slots.empty()) {

@@ -20,7 +20,8 @@ namespace valinor::engine::spec {
 namespace {
 
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
-constexpr uint32_t kDFlashGraphTag  = 7701u;
+constexpr uint32_t kDFlashGraphTag       = 7701u;
+constexpr uint32_t kDFlashIngestGraphTag = 7702u;
 #endif
 constexpr uint32_t kMaxIngestTokens = 512u;
 
@@ -588,10 +589,18 @@ core::Result<uint64_t> DFlash2Drafter::estimate_required_dynamic_pool_bytes(
     const uint32_t max_t  = std::max<uint32_t>(B, kMaxIngestTokens);
     const uint32_t eff_v  = std::max<uint32_t>(sp.vocab_size, 512u);
 
-    size_t g_scr = kernels::gemm_required_scratch_bytes(H, n_taps * H, B);
+    const uint32_t dec_t = std::max<uint32_t>(B, 16u);
+    size_t g_scr = kernels::gemm_required_scratch_bytes(H, n_taps * H, dec_t);
     g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(H, n_taps * H, max_t));
-    g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(KV_DIM, H, B));
+    g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(KV_DIM, H, dec_t));
     g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(KV_DIM, H, max_t));
+    g_scr = std::max(g_scr, kernels::gemm_qkvg_required_scratch_bytes(KV_DIM, KV_DIM, KV_DIM, KV_DIM, H, dec_t));
+    g_scr = std::max(g_scr, kernels::gemm_qkvg_required_scratch_bytes(KV_DIM, KV_DIM, KV_DIM, 0u, H, dec_t));
+    {
+        const uint32_t max_kv_mats = std::min<uint32_t>(sp.n_layers * 2u, kernels::kMaxMultiGemmMats);
+        std::vector<uint32_t> kv_rows(max_kv_mats, KV_DIM);
+        g_scr = std::max(g_scr, kernels::gemm_multi_required_scratch_bytes(kv_rows, H, dec_t));
+    }
     g_scr = std::max(g_scr, kernels::gemm_qkvg_required_scratch_bytes(Q_DIM, KV_DIM, KV_DIM, 0u, H, B));
     g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(H, Q_DIM, B));
     g_scr = std::max(g_scr, kernels::gemm_swiglu_required_scratch_bytes(FFN, H, B));
@@ -904,10 +913,18 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
     const uint32_t lm_rows = standalone_head_span_.present
                                  ? standalone_head_span_.rows
                                  : cfg_.shared_lm_head.rows;
-    size_t g_scr = kernels::gemm_required_scratch_bytes(H, n_taps * H, B);
+    const uint32_t dec_t = std::max<uint32_t>(B, 16u);
+    size_t g_scr = kernels::gemm_required_scratch_bytes(H, n_taps * H, dec_t);
     g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(H, n_taps * H, max_t));
-    g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(KV_DIM, H, B));
+    g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(KV_DIM, H, dec_t));
     g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(KV_DIM, H, max_t));
+    g_scr = std::max(g_scr, kernels::gemm_qkvg_required_scratch_bytes(KV_DIM, KV_DIM, KV_DIM, KV_DIM, H, dec_t));
+    g_scr = std::max(g_scr, kernels::gemm_qkvg_required_scratch_bytes(KV_DIM, KV_DIM, KV_DIM, 0u, H, dec_t));
+    {
+        const uint32_t max_kv_mats = std::min<uint32_t>(spec_.n_layers * 2u, kernels::kMaxMultiGemmMats);
+        std::vector<uint32_t> kv_rows(max_kv_mats, KV_DIM);
+        g_scr = std::max(g_scr, kernels::gemm_multi_required_scratch_bytes(kv_rows, H, dec_t));
+    }
     g_scr = std::max(g_scr, kernels::gemm_qkvg_required_scratch_bytes(Q_DIM, KV_DIM, KV_DIM, 0u, H, B));
     g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(H, Q_DIM, B));
     g_scr = std::max(g_scr, kernels::gemm_swiglu_required_scratch_bytes(FFN, H, B));
@@ -1090,6 +1107,10 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
     if (!sp_buf.ok()) return sp_buf.status();
     step_params_ = std::move(sp_buf.value());
 
+    auto isp_buf = runtime::StepParamsBuffer::create(cfg_.device_id, true);
+    if (!isp_buf.ok()) return isp_buf.status();
+    ingest_step_params_ = std::move(isp_buf.value());
+
     auto mb = runtime::CoherentMailboxBuffer::create();
     if (!mb.ok()) return mb.status();
     mailbox_ = std::move(mb.value());
@@ -1109,8 +1130,16 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
     if (!sc_pin.ok()) return sc_pin.status();
     selector_scores_pinned_ = std::move(sc_pin.value());
 
+    // Layout of ingest_meta_pinned_ (spatially disjoint so back-to-back multi-chunk prefill taps
+    // and single-chunk header/decode taps NEVER clobber each other while queued asynchronously!):
+    //   Region A [0, 2048): 2-slot ping-pong (1024B/slot) for fast n_tokens <= 16 ingest:
+    //     [+0..255]: accepted_slots, [+256..511]: tap_ptrs, [+512..1023]: StepParams staging
+    //   Region B [2048, im_bytes): multi-chunk n_tokens > 16 ingest tap_table + slots staging
+    static_assert(sizeof(runtime::StepParams) <= 512u, "StepParams exceeds fast ingest staging slot");
+    constexpr size_t kMultiIngestMetaOffset = 2048u;
     const size_t im_bytes = std::max<size_t>(
         4096u,
+        kMultiIngestMetaOffset +
         static_cast<size_t>(swa_ring_blocks_) * sizeof(int32_t) +
         static_cast<size_t>(n_taps) * sizeof(const uint16_t*) +
         static_cast<size_t>(kMaxIngestTokens) * sizeof(int32_t) + 256u);
@@ -1218,6 +1247,156 @@ void DFlash2Drafter::reset_state() noexcept {
     ctx_len_ = 0u;
 }
 
+core::Status DFlash2Drafter::record_ingest_chunk(
+    const runtime::HipStream& stream,
+    const uint16_t* const* tap_table_dev,
+    const int32_t* slots_dev,
+    const runtime::StepParams* sp_dev,
+    uint32_t chunk,
+    uint32_t cursor,
+    uint32_t pos_base) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)stream; (void)tap_table_dev; (void)slots_dev; (void)sp_dev;
+    (void)chunk; (void)cursor; (void)pos_base;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
+#else
+    const uint32_t H      = spec_.hidden_size;
+    const uint32_t n_taps = static_cast<uint32_t>(spec_.target_layers.size());
+    const uint32_t KV_DIM = spec_.n_head_kv * spec_.head_dim;
+
+    // 1. Concatenate tapped hidden states -> concat_taps_f16 [chunk, n_taps * H]
+    if (auto st = detail::hip_launch_dflash2_concat_taps(
+            stream, tap_table_dev, slots_dev,
+            static_cast<uint16_t*>(concat_taps_f16_), n_taps, chunk, H, cursor, sp_dev); !st.ok()) {
+        return st;
+    }
+
+    // 2. Context projection: ctx = RMSNorm(fc.weight @ concat, enc.output_norm)
+    if (auto st = kernels::gemm_f16_in_f32_out(
+            stream, W_fc_, concat_taps_f16_, ctx_f32_, chunk, gemm_scratch_, gemm_scratch_b_, false); !st.ok()) {
+        return st;
+    }
+    if (auto st = kernels::launch_rmsnorm_f32_to_f16(
+            stream, ctx_f32_, enc_output_norm_w_, ctx_norm_f16_, chunk, H, spec_.rms_eps); !st.ok()) {
+        return st;
+    }
+
+    // 3. Project context K & V into every draft layer's sliding-window KV ring!
+    // When all layers' K/V fit inside k_f16_/v_f16_ (always true for chunk <= 16 decode updates!),
+    // fuse up to kMaxMultiGemmMats (12) projections into ONE launch (5 layers = 10 mats -> 1 launch!).
+    const bool can_pack_kv =
+        (chunk <= 16u) && (spec_.n_layers >= 2u) &&
+        (static_cast<uint64_t>(spec_.n_layers) * chunk <= kMaxIngestTokens);
+    if (can_pack_kv) {
+        const size_t slice_elems = static_cast<size_t>(chunk) * KV_DIM;
+        auto* k_base = static_cast<uint16_t*>(k_f16_);
+        auto* v_base = static_cast<uint16_t*>(v_f16_);
+
+        std::vector<const kernels::WeightTensor*> weights;
+        std::vector<void*>                        outs;
+        weights.reserve(static_cast<size_t>(spec_.n_layers) * 2u);
+        outs.reserve(static_cast<size_t>(spec_.n_layers) * 2u);
+        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+            weights.push_back(&layers_[l].W_k);
+            outs.push_back(k_base + static_cast<size_t>(l) * slice_elems);
+            weights.push_back(&layers_[l].W_v);
+            outs.push_back(v_base + static_cast<size_t>(l) * slice_elems);
+        }
+        size_t m = 0u;
+        while (m < weights.size()) {
+            const size_t batch = std::min<size_t>(weights.size() - m, kernels::kMaxMultiGemmMats);
+            if (batch >= 2u) {
+                if (auto st = kernels::gemm_multi_f16_in_f16_out(
+                        stream,
+                        std::span<const kernels::WeightTensor* const>(weights.data() + m, batch),
+                        ctx_norm_f16_,
+                        std::span<void* const>(outs.data() + m, batch),
+                        chunk, gemm_scratch_, gemm_scratch_b_); !st.ok()) {
+                    return st;
+                }
+                m += batch;
+            } else {
+                if (auto st = kernels::gemm_f16_in_f16_out(
+                        stream, *weights[m], ctx_norm_f16_, outs[m], chunk,
+                        gemm_scratch_, gemm_scratch_b_, false); !st.ok()) {
+                    return st;
+                }
+                m += 1u;
+            }
+        }
+
+        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+            const auto& layer = layers_[l];
+            kernels::QkvPrepParams qp{};
+            qp.q_in_f16        = nullptr;
+            qp.q_out_f16       = nullptr;
+            qp.k_in_f16        = k_base + static_cast<size_t>(l) * slice_elems;
+            qp.v_in_f16        = v_base + static_cast<size_t>(l) * slice_elems;
+            qp.k_pool          = layer.k_pool_dev;
+            qp.v_pool          = layer.v_pool_dev;
+            qp.k_norm_w_f32    = layer.k_norm_w;
+            qp.step_params_dev = sp_dev;
+            qp.block_table_dev = bt_dev_;
+            qp.T               = chunk;
+            qp.n_head_q        = 0u;
+            qp.n_head_kv       = spec_.n_head_kv;
+            qp.head_dim        = spec_.head_dim;
+            qp.rope_dim        = spec_.rope_dim;
+            qp.pos_base        = pos_base;
+            qp.swa_ring_blocks = swa_ring_blocks_;
+            qp.rms_eps         = spec_.rms_eps;
+            qp.freq_base       = spec_.rope_freq_base;
+            qp.rope_mode       = cfg_.rope_mode;
+            qp.k_dtype         = kernels::KvDtype::F16;
+            qp.v_dtype         = kernels::KvDtype::F16;
+            if (auto st = kernels::launch_qkv_prep(stream, qp); !st.ok()) {
+                return st;
+            }
+        }
+        return core::Status::Ok();
+    }
+
+    for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+        const auto& layer = layers_[l];
+        if (auto st = kernels::gemm_f16_in_f16_out(
+                stream, layer.W_k, ctx_norm_f16_, k_f16_, chunk, gemm_scratch_, gemm_scratch_b_, false); !st.ok()) {
+            return st;
+        }
+        if (auto st = kernels::gemm_f16_in_f16_out(
+                stream, layer.W_v, ctx_norm_f16_, v_f16_, chunk, gemm_scratch_, gemm_scratch_b_, false); !st.ok()) {
+            return st;
+        }
+
+        kernels::QkvPrepParams qp{};
+        qp.q_in_f16        = nullptr;
+        qp.q_out_f16       = nullptr;
+        qp.k_in_f16        = k_f16_;
+        qp.v_in_f16        = v_f16_;
+        qp.k_pool          = layer.k_pool_dev;
+        qp.v_pool          = layer.v_pool_dev;
+        qp.k_norm_w_f32    = layer.k_norm_w;
+        qp.step_params_dev = sp_dev;
+        qp.block_table_dev = bt_dev_;
+        qp.T               = chunk;
+        qp.n_head_q        = 0u; // KV-only context injection!
+        qp.n_head_kv       = spec_.n_head_kv;
+        qp.head_dim        = spec_.head_dim;
+        qp.rope_dim        = spec_.rope_dim;
+        qp.pos_base        = pos_base;
+        qp.swa_ring_blocks = swa_ring_blocks_;
+        qp.rms_eps         = spec_.rms_eps;
+        qp.freq_base       = spec_.rope_freq_base;
+        qp.rope_mode       = cfg_.rope_mode;
+        qp.k_dtype         = kernels::KvDtype::F16;
+        qp.v_dtype         = kernels::KvDtype::F16;
+        if (auto st = kernels::launch_qkv_prep(stream, qp); !st.ok()) {
+            return st;
+        }
+    }
+    return core::Status::Ok();
+#endif
+}
+
 core::Status DFlash2Drafter::ingest_taps(
     const runtime::HipStream& stream,
     const void* const* tap_ptrs_dev,
@@ -1243,22 +1422,95 @@ core::Status DFlash2Drafter::ingest_taps(
         return guard.status();
     }
 
-    // Write tap pointer table into coherent mapped pinned buffer (GPU reads directly!)
-    auto* tap_table_h = ingest_meta_pinned_.host_as<const uint16_t*>();
+    // Fast static HIP-Graphed path for single-chunk decode/verify updates (n_tokens <= 16):
+    // Packs slots[0..chunk-1] (+0), tap_ptrs[0..n_taps-1] (+256), and StepParams (+512) into a
+    // 2-slot ping-pong staging region [0, 2048) completely disjoint from multi-chunk [2048, ...)!
+    const size_t ptrs_bytes = static_cast<size_t>(n_taps) * sizeof(const uint16_t*);
+    const size_t max_dev_bytes = static_cast<size_t>(kMaxIngestTokens) * sizeof(int32_t);
+    if (n_tokens <= 16u && (256u + ptrs_bytes) <= max_dev_bytes) {
+        constexpr size_t kFastSlotStride = 1024u;
+        const size_t host_off = (ingest_meta_slot_ & 1u) * kFastSlotStride;
+        ingest_meta_slot_ ^= 1u;
+        uint8_t* meta_h = ingest_meta_pinned_.host_as<uint8_t>() + host_off;
+
+        if (accepted_slots_opt != nullptr) {
+            std::memcpy(meta_h, accepted_slots_opt, static_cast<size_t>(n_tokens) * sizeof(int32_t));
+        }
+        auto* ptrs_h = reinterpret_cast<const uint16_t**>(meta_h + 256u);
+        for (uint32_t i = 0u; i < n_taps; ++i) {
+            ptrs_h[i] = static_cast<const uint16_t*>(tap_ptrs_dev[i]);
+        }
+        hipError_t err = hipMemcpyAsync(
+            ingest_slots_dev_, meta_h, 256u + ptrs_bytes,
+            hipMemcpyHostToDevice, stream.native_handle());
+        if (err != hipSuccess) {
+            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        }
+
+        // Stage StepParams into THIS ping-pong host slot (+512) so back-to-back async ingest_taps()
+        // calls (e.g. deferred prefill taps <= 16 immediately followed by header taps) NEVER race!
+        auto* isp = reinterpret_cast<runtime::StepParams*>(meta_h + 512u);
+        *isp = runtime::StepParams{};
+        isp->pos                = ctx_len_;
+        isp->n_kv               = ctx_len_ + n_tokens;
+        isp->n_tokens           = n_tokens;
+        isp->swa_window         = spec_.sliding_window;
+        isp->kv_block_table_dev = bt_dev_;
+        isp->kv_write_slots_dev = nullptr;
+        isp->tree_mask_dev      = nullptr;
+        hipError_t sp_err = hipMemcpyAsync(
+            ingest_step_params_.device_ptr(), isp, sizeof(runtime::StepParams),
+            hipMemcpyHostToDevice, stream.native_handle());
+        if (sp_err != hipSuccess) {
+            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(sp_err));
+        }
+
+        const auto* const* tap_table_dev = reinterpret_cast<const uint16_t* const*>(
+            reinterpret_cast<const uint8_t*>(ingest_slots_dev_) + 256u);
+        const int32_t* slots_dev = (accepted_slots_opt != nullptr) ? ingest_slots_dev_ : nullptr;
+
+        auto& mutable_stream = const_cast<runtime::HipStream&>(stream);
+        // Unify all multi-token accepted counts (2..16) into ONE static T_exec=16 graph (WMMA pads
+        // to 16 internally anyway, and k_dflash2_concat_taps/k_qkv_prep read sp_dev->n_tokens!):
+        // eliminates ~148 us per-count HIP Graph capture stalls during speculative decoding!
+        const uint32_t T_exec = (n_tokens == 1u) ? 1u : 16u;
+        const runtime::GraphKey key{
+            kDFlashIngestGraphTag,
+            T_exec,
+            (accepted_slots_opt != nullptr) ? 1u : 0u};
+        if (auto st = graph_cache_.execute_or_capture(
+                key, mutable_stream, [&](runtime::HipStream& s) {
+                    return record_ingest_chunk(
+                        s, tap_table_dev, slots_dev, ingest_step_params_.device_ptr(),
+                        T_exec, 0u, ctx_len_);
+                }); !st.ok()) {
+            return st;
+        }
+        ctx_len_             += n_tokens;
+        ctx_tokens_ingested_ += n_tokens;
+        return core::Status::Ok();
+    }
+
+    // Multi-chunk prefill tap ingestion (n_tokens > 16): write tap pointer table into dedicated
+    // disjoint Region B [2048, ...) so a subsequent fast-path ingest_taps() queued on the same
+    // stream NEVER overwrites tap_table_dev while k_dflash2_concat_taps is still in flight!
+    constexpr size_t kMultiIngestMetaOffset = 2048u;
+    auto* multi_base_h   = ingest_meta_pinned_.host_as<uint8_t>() + kMultiIngestMetaOffset;
+    auto* multi_base_dev = ingest_meta_pinned_.device_as<uint8_t>() + kMultiIngestMetaOffset;
+    auto* tap_table_h    = reinterpret_cast<const uint16_t**>(multi_base_h);
     for (uint32_t i = 0u; i < n_taps; ++i) {
         tap_table_h[i] = static_cast<const uint16_t*>(tap_ptrs_dev[i]);
     }
-    const auto* const* tap_table_dev = ingest_meta_pinned_.device_as<const uint16_t*>();
+    const auto* const* tap_table_dev = reinterpret_cast<const uint16_t* const*>(multi_base_dev);
 
-    const uint32_t H = spec_.hidden_size;
-    uint32_t cursor  = 0u;
+    uint32_t cursor = 0u;
     while (cursor < n_tokens) {
         const uint32_t chunk = std::min<uint32_t>(kMaxIngestTokens, n_tokens - cursor);
 
         const int32_t* slots_dev = nullptr;
         if (accepted_slots_opt != nullptr) {
             auto* slots_h = reinterpret_cast<int32_t*>(
-                ingest_meta_pinned_.host_as<uint8_t>() + align_up_256_u64(static_cast<uint64_t>(n_taps) * sizeof(const uint16_t*)));
+                multi_base_h + align_up_256_u64(static_cast<uint64_t>(n_taps) * sizeof(const uint16_t*)));
             std::memcpy(slots_h, accepted_slots_opt + cursor, static_cast<size_t>(chunk) * sizeof(int32_t));
             hipError_t err = hipMemcpyAsync(
                 ingest_slots_dev_, slots_h, static_cast<size_t>(chunk) * sizeof(int32_t),
@@ -1269,59 +1521,9 @@ core::Status DFlash2Drafter::ingest_taps(
             slots_dev = ingest_slots_dev_;
         }
 
-        // 1. Concatenate tapped hidden states -> concat_taps_f16 [chunk, n_taps * H]
-        if (auto st = detail::hip_launch_dflash2_concat_taps(
-                stream, tap_table_dev, slots_dev,
-                static_cast<uint16_t*>(concat_taps_f16_), n_taps, chunk, H, cursor); !st.ok()) {
+        if (auto st = record_ingest_chunk(
+                stream, tap_table_dev, slots_dev, nullptr, chunk, cursor, ctx_len_); !st.ok()) {
             return st;
-        }
-
-        // 2. Context projection: ctx = RMSNorm(fc.weight @ concat, enc.output_norm)
-        if (auto st = kernels::gemm_f16_in_f32_out(
-                stream, W_fc_, concat_taps_f16_, ctx_f32_, chunk, gemm_scratch_, gemm_scratch_b_, false); !st.ok()) {
-            return st;
-        }
-        if (auto st = kernels::launch_rmsnorm_f32_to_f16(
-                stream, ctx_f32_, enc_output_norm_w_, ctx_norm_f16_, chunk, H, spec_.rms_eps); !st.ok()) {
-            return st;
-        }
-
-        // 3. Project context K & V into every draft layer's sliding-window KV ring!
-        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
-            const auto& layer = layers_[l];
-            if (auto st = kernels::gemm_f16_in_f16_out(
-                    stream, layer.W_k, ctx_norm_f16_, k_f16_, chunk, gemm_scratch_, gemm_scratch_b_, false); !st.ok()) {
-                return st;
-            }
-            if (auto st = kernels::gemm_f16_in_f16_out(
-                    stream, layer.W_v, ctx_norm_f16_, v_f16_, chunk, gemm_scratch_, gemm_scratch_b_, false); !st.ok()) {
-                return st;
-            }
-
-            kernels::QkvPrepParams qp{};
-            qp.q_in_f16        = nullptr;
-            qp.q_out_f16       = nullptr;
-            qp.k_in_f16        = k_f16_;
-            qp.v_in_f16        = v_f16_;
-            qp.k_pool          = layer.k_pool_dev;
-            qp.v_pool          = layer.v_pool_dev;
-            qp.k_norm_w_f32    = layer.k_norm_w;
-            qp.block_table_dev = bt_dev_;
-            qp.T               = chunk;
-            qp.n_head_q        = 0u; // KV-only context injection!
-            qp.n_head_kv       = spec_.n_head_kv;
-            qp.head_dim        = spec_.head_dim;
-            qp.rope_dim        = spec_.rope_dim;
-            qp.pos_base        = ctx_len_;
-            qp.swa_ring_blocks = swa_ring_blocks_;
-            qp.rms_eps         = spec_.rms_eps;
-            qp.freq_base       = spec_.rope_freq_base;
-            qp.rope_mode       = cfg_.rope_mode;
-            qp.k_dtype         = kernels::KvDtype::F16;
-            qp.v_dtype         = kernels::KvDtype::F16;
-            if (auto st = kernels::launch_qkv_prep(stream, qp); !st.ok()) {
-                return st;
-            }
         }
 
         ctx_len_             += chunk;
@@ -1336,9 +1538,10 @@ core::Status DFlash2Drafter::ingest_taps(
 core::Status DFlash2Drafter::record_draft_graph(
     const runtime::HipStream& stream,
     uint32_t B,
-    bool include_head_tail) {
+    bool include_head_tail,
+    bool short_kv) {
 #if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
-    (void)stream; (void)B; (void)include_head_tail;
+    (void)stream; (void)B; (void)include_head_tail; (void)short_kv;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
 #else
     const runtime::StepParams* sp_dev = step_params_.device_ptr();
@@ -1450,7 +1653,7 @@ core::Status DFlash2Drafter::record_draft_graph(
         ap.swa_window      = spec_.sliding_window;
         ap.swa_ring_blocks = swa_ring_blocks_;
         ap.max_n_kv_hint       = spec_.sliding_window + B;
-        ap.num_splits_override = dflash_wmma_fa2_splits(spec_);
+        ap.num_splits_override = short_kv ? 1u : dflash_wmma_fa2_splits(spec_);
         ap.causal              = spec_.causal; // false for DFlash2!
         ap.k_dtype         = kernels::KvDtype::F16;
         ap.v_dtype         = kernels::KvDtype::F16;
@@ -1592,6 +1795,7 @@ core::Status DFlash2Drafter::record_draft_graph(
     vp.vocab_local   = lm_vocab;
     vp.vocab_offset  = 0u;
     vp.k             = std::min<uint32_t>(spec_.selector_top_k, lm_vocab);
+    vp.skip_lse      = true;
     if (auto st = kernels::launch_tp_vtopk_local(stream, vp); !st.ok()) {
         return st;
     }
@@ -1691,6 +1895,7 @@ core::Status DFlash2Drafter::launch_tp_lm_head_and_selector(
         pvp.vocab_local   = peer.W_lm_head.rows;
         pvp.vocab_offset  = peer.vocab_offset;
         pvp.k             = std::min<uint32_t>(spec_.selector_top_k, peer.W_lm_head.rows);
+        pvp.skip_lse      = true;
         if (auto st = kernels::launch_tp_vtopk_local(*peer.stream, pvp); !st.ok()) {
             return st;
         }
@@ -1724,6 +1929,7 @@ core::Status DFlash2Drafter::launch_tp_lm_head_and_selector(
     vp0.vocab_local   = lm_vocab0;
     vp0.vocab_offset  = tp_rank0_vocab_offset_;
     vp0.k             = std::min<uint32_t>(spec_.selector_top_k, lm_vocab0);
+    vp0.skip_lse      = true;
     if (auto st = kernels::launch_tp_vtopk_local(stream, vp0); !st.ok()) {
         return st;
     }
@@ -1827,11 +2033,14 @@ core::Status DFlash2Drafter::propose_tree(
 
     // Replay or capture static DFlash2 HIP Graph (honoring --no-graphs toggle!)
     auto& mutable_stream = const_cast<runtime::HipStream&>(stream);
-    const uint32_t g_aux = (spec_.has_selector ? 1u : 0u) | (tp_lm_active_ ? 2u : 0u);
+    const bool     short_kv = (B >= 8u && B <= 16u && (ctx_len_ + B) <= 192u);
+    const uint32_t g_aux    = (spec_.has_selector ? 1u : 0u) |
+                              (tp_lm_active_ ? 2u : 0u) |
+                              (short_kv ? 4u : 0u);
     const runtime::GraphKey key{kDFlashGraphTag, B, g_aux};
     if (auto st = graph_cache_.execute_or_capture(
             key, mutable_stream, [&](runtime::HipStream& s) {
-                return record_draft_graph(s, B, !tp_lm_active_);
+                return record_draft_graph(s, B, !tp_lm_active_, short_kv);
             }); !st.ok()) {
         return st;
     }
@@ -1849,7 +2058,10 @@ core::Status DFlash2Drafter::propose_tree(
     // Assemble CandidateSlots from coherent pinned unary_vtopk + optional draft->target vocab remap
     const auto* unary_rows = unary_vtopk_pinned_.host_as<const kernels::VTopKRow>();
     const uint32_t K       = spec_.selector_top_k;
-    std::vector<CandidateSlot> slots(n_draft);
+    if (candidate_slots_scratch_.size() < n_draft) {
+        candidate_slots_scratch_.resize(n_draft);
+    }
+    auto& slots = candidate_slots_scratch_;
     for (uint32_t d = 0u; d < n_draft; ++d) {
         const auto& row = unary_rows[d];
         const uint32_t eff_k = std::min<uint32_t>(row.k, K);
@@ -1872,7 +2084,8 @@ core::Status DFlash2Drafter::propose_tree(
             static_cast<size_t>(n_draft) * K * K);
     }
 
-    auto tree_res = build_dfs_draft_tree(anchor_token, slots, scores_span, K, cfg);
+    auto tree_res = build_dfs_draft_tree(
+        anchor_token, std::span<const CandidateSlot>(slots.data(), n_draft), scores_span, K, cfg);
     if (!tree_res.ok()) {
         return tree_res.status();
     }

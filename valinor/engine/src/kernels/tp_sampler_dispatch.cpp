@@ -139,10 +139,16 @@ core::Status launch_tp_vtopk_local(
     if (params.logits_f32 == nullptr || params.out_rows_dev == nullptr) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_tp_vtopk_local: null pointer");
     }
-    const uint32_t num_blocks = select_vtopk_num_blocks(params.vocab_local);
-    const size_t   req        = vtopk_local_required_scratch_bytes(params.T, params.vocab_local);
+    uint32_t num_blocks = select_vtopk_num_blocks(params.vocab_local);
+    const size_t   req  = vtopk_local_required_scratch_bytes(params.T, params.vocab_local);
     if (req > 0u && (params.scratch == nullptr || params.scratch_bytes < req)) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_tp_vtopk_local: insufficient scratch");
+    }
+    // For multi-token speculative batches (T >= 8), 16 blocks/token yields 128..256 WGs
+    // (3 full waves across 84 CUs for Pass 1) while STILL hitting the 256-slot single-sort
+    // fast path on DFlash2 k=16 (16 * 16 = 256 <= 256)!
+    if (params.T >= 8u && num_blocks > 16u) {
+        num_blocks = 16u;
     }
     return detail::hip_launch_tp_vtopk_local(stream, params, num_blocks);
 #else

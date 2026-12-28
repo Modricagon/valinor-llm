@@ -1154,6 +1154,8 @@ TEST_CASE("QuantRepack & GemmDispatch: error validation, split-K selection, and 
     CHECK(select_gemm_split_k(256, 1024, 1) == 1u);    // Small K (4 tiles) -> auto split_k = 1
     CHECK(select_gemm_split_k(256, 6656, 1) > 1u);     // Small N, big K -> auto split_k > 1
     CHECK(select_gemm_split_k(256, 6656, 16) > 1u);    // Decode WMMA T=16 -> auto split_k > 1
+    CHECK(select_gemm_split_k(1664, 6656, 16) == 1u);  // Medium-N (52 row tiles) -> 8w split_k = 1
+    CHECK(select_gemm_split_k(832, 6656, 16) == 13u);  // Small-N (26 row tiles, 26 col tiles) -> exact half_k = 13
     CHECK(select_gemm_split_k(256, 1024, 1, 4) == 4u); // Explicit override
     CHECK(select_gemm_split_k(256, 1024, 1, 99) == 4u);// Clamped to n_col_tiles
 
@@ -1167,6 +1169,15 @@ TEST_CASE("QuantRepack & GemmDispatch: error validation, split-K selection, and 
     CHECK(gemm_qkvg_required_scratch_bytes(4096, 4096, 4096, 4096, 6656, 1) == 0u);
     CHECK(gemm_qkvg_required_scratch_bytes(256, 128, 128, 64, 6656, 1) > 0u);
     CHECK(gemm_qkvg_required_scratch_bytes(256, 128, 128, 0, 6656, 1) > 0u);
+    {
+        const std::array<uint32_t, 13> too_many = {64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64};
+        const std::array<uint32_t, 10> ten_1024 = {1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024};
+        const std::array<uint32_t, 6>  six_64   = {64, 64, 0, 64, 64, 64};
+        CHECK(gemm_multi_required_scratch_bytes({}, 6656, 1) == 0u);
+        CHECK(gemm_multi_required_scratch_bytes(too_many, 6656, 1) == 0u);
+        CHECK(gemm_multi_required_scratch_bytes(ten_1024, 6656, 16) == 0u);
+        CHECK(gemm_multi_required_scratch_bytes(six_64, 6656, 1) > 0u);
+    }
 
     // Check is_quant_compiled matches VALINOR_HAS_HIP for ALL 29/29 active Tier-A quants
     CHECK_FALSE(is_quant_compiled(QuantId::Unknown));
@@ -1184,10 +1195,13 @@ TEST_CASE("QuantRepack & GemmDispatch: error validation, split-K selection, and 
     float dummy_out[4] = {};
     int32_t dummy_ids[1] = {0};
     WeightTensor w = WeightTensor::make_repacked(dummy_buf, 32, 256, QuantId::Q4_K);
+    const WeightTensor* w_arr[2] = {&w, &w};
+    void* out_arr[2] = {dummy_out, dummy_out};
     CHECK(gemm_f16_in_f32_out(dummy_stream, w, dummy_buf, dummy_out, 1, nullptr, 0).code == ErrorCode::UnsupportedHardware);
     CHECK(gemm_f16_in_f16_out(dummy_stream, w, dummy_buf, dummy_out, 1, nullptr, 0).code == ErrorCode::UnsupportedHardware);
     CHECK(gemm_swiglu_f16_in_f16_out(dummy_stream, w, w, dummy_buf, dummy_out, 1, nullptr, 0).code == ErrorCode::UnsupportedHardware);
     CHECK(gemm_qkvg_f16_in_f16_out(dummy_stream, w, w, w, &w, dummy_buf, dummy_out, dummy_out, dummy_out, dummy_out, 1, nullptr, 0).code == ErrorCode::UnsupportedHardware);
+    CHECK(gemm_multi_f16_in_f16_out(dummy_stream, w_arr, dummy_buf, out_arr, 1, nullptr, 0).code == ErrorCode::UnsupportedHardware);
     CHECK(embed_lookup_repacked(dummy_stream, w, dummy_ids, 1, dummy_out, 1.0f).code == ErrorCode::UnsupportedHardware);
 #endif
 }

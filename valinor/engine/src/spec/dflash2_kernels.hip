@@ -44,6 +44,7 @@ __global__ void k_dflash2_concat_taps(
     const uint16_t* const* __restrict__ tap_ptrs,
     const int32_t* __restrict__ src_slots,
     uint16_t* __restrict__ out_concat_f16,
+    const runtime::StepParams* __restrict__ step_params_dev,
     uint32_t n_taps,
     uint32_t n_tokens,
     uint32_t H,
@@ -58,6 +59,12 @@ __global__ void k_dflash2_concat_taps(
     const uint32_t tap = static_cast<uint32_t>(rem % n_taps);
     const uint32_t t   = static_cast<uint32_t>(rem / n_taps);
 
+    const uint32_t active_n =
+        (step_params_dev != nullptr && step_params_dev->n_tokens > 0u) ? step_params_dev->n_tokens : n_tokens;
+    if (t >= active_n) {
+        out_concat_f16[idx] = 0u;
+        return;
+    }
     const uint32_t src_t = (src_slots != nullptr) ? static_cast<uint32_t>(src_slots[t]) : (token_offset + t);
     const uint16_t* src  = tap_ptrs[tap];
     out_concat_f16[idx]  = src[static_cast<size_t>(src_t) * H + h];
@@ -259,22 +266,34 @@ __global__ void k_dflash2_selector_score_lds(
 
     const float p_val = (tid < R) ? selector_proj_f32[static_cast<size_t>(d) * R + tid] : 0.0f;
     s_p[tid] = p_val;
+    __syncthreads();
 
     const kernels::VTopKRow& succ_row_vk = unary_vtopk[d];
-    for (uint32_t b = 0u; b < K; ++b) {
+    // 8 waves cooperatively load up to 8 codebook rows in parallel (8x PCIe MLP for host-mapped codebooks!)
+    for (uint32_t b = wave_id; b < K; b += 8u) {
         const int32_t tok_b = (b < succ_row_vk.k) ? succ_row_vk.ids[b] : -1;
         const bool    ok    = (b < succ_row_vk.k) && (tok_b >= 0) && (static_cast<uint32_t>(tok_b) < vocab_size);
-        if (tid == 0u) {
+        if (lane == 0u) {
             s_succ_ok[b]    = ok ? 1u : 0u;
             s_succ_logit[b] = ok ? succ_row_vk.logits[b] : -INFINITY;
         }
-        if (ok && tid < R) {
-            s_succ[b][tid] = succ_codebook[static_cast<size_t>(tok_b) * R + tid];
+        if (ok) {
+            const uint16_t* row_src = succ_codebook + static_cast<size_t>(tok_b) * R;
+            if ((R & 7u) == 0u) {
+                const uint32_t r8 = R >> 3u;
+                for (uint32_t i = lane; i < r8; i += 32u) {
+                    reinterpret_cast<uint4*>(&s_succ[b][0])[i] = reinterpret_cast<const uint4*>(row_src)[i];
+                }
+            } else {
+                for (uint32_t r = lane; r < R; r += 32u) {
+                    s_succ[b][r] = row_src[r];
+                }
+            }
         }
     }
 
     const uint32_t n_pred = (d == 0u) ? 1u : K;
-    for (uint32_t a = 0u; a < K; ++a) {
+    for (uint32_t a = wave_id; a < K; a += 8u) {
         int32_t tok_a = -1;
         bool    ok    = false;
         if (a < n_pred) {
@@ -291,13 +310,31 @@ __global__ void k_dflash2_selector_score_lds(
                 }
             }
         }
-        if (tid == 0u) {
+        if (lane == 0u) {
             s_pred_ok[a] = ok ? 1u : 0u;
         }
-        if (ok && tid < R) {
-            const float pv = decode_codebook_elem_dev(
-                pred_codebook[static_cast<size_t>(tok_a) * R + tid], codebook_is_bf16);
-            s_pred[a][tid] = pv * s_p[tid];
+        if (ok) {
+            const uint16_t* row_src = pred_codebook + static_cast<size_t>(tok_a) * R;
+            if ((R & 7u) == 0u) {
+                const uint32_t r8 = R >> 3u;
+                for (uint32_t i = lane; i < r8; i += 32u) {
+                    const uint4 raw = reinterpret_cast<const uint4*>(row_src)[i];
+                    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+                    const uint32_t r0 = i * 8u;
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        const float pv0 = decode_codebook_elem_dev(static_cast<uint16_t>(words[j] & 0xFFFFu), codebook_is_bf16);
+                        const float pv1 = decode_codebook_elem_dev(static_cast<uint16_t>(words[j] >> 16u), codebook_is_bf16);
+                        s_pred[a][r0 + j * 2u + 0u] = pv0 * s_p[r0 + j * 2u + 0u];
+                        s_pred[a][r0 + j * 2u + 1u] = pv1 * s_p[r0 + j * 2u + 1u];
+                    }
+                }
+            } else {
+                for (uint32_t r = lane; r < R; r += 32u) {
+                    const float pv = decode_codebook_elem_dev(row_src[r], codebook_is_bf16);
+                    s_pred[a][r] = pv * s_p[r];
+                }
+            }
         }
     }
     __syncthreads();
@@ -360,7 +397,8 @@ core::Status hip_launch_dflash2_concat_taps(
     uint32_t n_taps,
     uint32_t n_tokens,
     uint32_t H,
-    uint32_t token_offset) {
+    uint32_t token_offset,
+    const runtime::StepParams* step_params_dev) {
     auto guard = runtime::HipDeviceGuard::make(stream.device_id());
     if (!guard.ok()) {
         return guard.status();
@@ -376,6 +414,7 @@ core::Status hip_launch_dflash2_concat_taps(
         tap_ptrs_dev,
         src_slots_dev,
         out_concat_f16,
+        step_params_dev,
         n_taps,
         n_tokens,
         H,

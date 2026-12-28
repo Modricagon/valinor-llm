@@ -975,6 +975,20 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             dcfg.lm_logit_softcap          = 0.0f;
             dcfg.evict_for_prefill_enabled = true;
             dcfg.enable_graphs             = !base_opts.no_graphs;
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP && !defined(_WIN32)
+            // Promote selector codebooks (~395 MiB) into VRAM ONLY when the target fits natively
+            // (zero DENSE_HOST_STREAM overflow) and >= 576 MiB free VRAM remains on rank 0.
+            if (lcfg.overflow_ffn_layers == 0u && !lcfg.host_embed && !lcfg.world.same_gpu_virtual) {
+                auto dg = engine::runtime::HipDeviceGuard::make(rank0_device_id);
+                if (dg.ok()) {
+                    size_t free_b = 0u, total_b = 0u;
+                    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+                        free_b >= 576ull * 1024ull * 1024ull) {
+                        dcfg.selector_codebooks_in_vram = true;
+                    }
+                }
+            }
+#endif
             if (auto st = df->load(dcfg); !st.ok()) {
                 return st;
             }

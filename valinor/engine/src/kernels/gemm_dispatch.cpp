@@ -175,14 +175,29 @@ uint32_t select_gemm_split_k(
     }
 
     const uint32_t n_row_tiles = static_cast<uint32_t>(align_up_32(N) / kTileRows);
-    const uint32_t target_wgs  = (T == 1u) ? 256u : 128u; // T=1 benefits from 256 WGs; T=2..16 WMMA saturates CUs at >=128 tiles without split-K partials!
+    const uint32_t target_wgs  = (T == 1u) ? 256u : ((n_row_tiles <= 32u) ? 256u : 128u);
+    const uint32_t min_k_tiles = (T >= 2u && n_row_tiles <= 32u && n_col_tiles >= 16u) ? 2u : kMinKTilesPerSplit;
+    // For medium-N matrices (e.g. DFlash2 BF16 conv_proj rt=52, N=1664), 8-wave split_k=1 hits
+    // 692 GB/s with ZERO split-K reduce launch/scratch overhead (beating sk=13 2w by ~16%)!
+    if (T >= 2u && n_row_tiles > 32u && n_row_tiles < target_wgs && n_col_tiles >= 16u) {
+        return 1u;
+    }
     if (n_row_tiles >= target_wgs || n_col_tiles < (kMinKTilesPerSplit * 2u)) {
         return 1u;
     }
 
     const uint32_t desired = (target_wgs + n_row_tiles - 1u) / n_row_tiles;
-    const uint32_t max_k   = std::min(n_col_tiles / kMinKTilesPerSplit, kMaxAutoSplitK);
-    return std::max<uint32_t>(1u, std::min(desired, max_k));
+    const uint32_t max_k   = std::min(n_col_tiles / min_k_tiles, kMaxAutoSplitK);
+    uint32_t       best_k  = std::max<uint32_t>(1u, std::min(desired, max_k));
+    // For tiny-N matrices (e.g. DFlash2 conv_proj [832,6656] / selector [512,6656]), prefer an exact
+    // 2-tile-per-split divisor (split_k = n_col_tiles / 2 <= kMaxAutoSplitK) so 2-wave WGs have 0% tail!
+    if (min_k_tiles == 2u && (n_col_tiles & 1u) == 0u) {
+        const uint32_t half_k = n_col_tiles >> 1u;
+        if (half_k >= best_k && half_k <= kMaxAutoSplitK) {
+            best_k = half_k;
+        }
+    }
+    return best_k;
 }
 
 size_t gemm_required_scratch_bytes(
@@ -211,6 +226,37 @@ size_t gemm_swiglu_required_scratch_bytes(
     return one_mat * 2u;
 }
 
+size_t gemm_multi_required_scratch_bytes(
+    std::span<const uint32_t> rows_list,
+    uint32_t K,
+    uint32_t T,
+    uint32_t split_k_override) noexcept {
+    if (K == 0 || T == 0 || rows_list.empty() || rows_list.size() > kMaxMultiGemmMats) {
+        return 0;
+    }
+    uint32_t total_n = 0u;
+    for (uint32_t n : rows_list) {
+        total_n += n;
+    }
+    if (total_n == 0u) {
+        return 0;
+    }
+    const uint32_t split_k = select_gemm_split_k(total_n, K, T, split_k_override);
+    if (split_k <= 1u) {
+        return 0;
+    }
+    size_t total_bytes = 0u;
+    for (uint32_t n : rows_list) {
+        if (n == 0u) {
+            continue;
+        }
+        const uint64_t b =
+            static_cast<uint64_t>(split_k) * static_cast<uint64_t>(T) * static_cast<uint64_t>(n) * sizeof(float);
+        total_bytes += static_cast<size_t>(align_up_256_size(b));
+    }
+    return total_bytes;
+}
+
 size_t gemm_qkvg_required_scratch_bytes(
     uint32_t N_q,
     uint32_t N_k,
@@ -219,26 +265,8 @@ size_t gemm_qkvg_required_scratch_bytes(
     uint32_t K,
     uint32_t T,
     uint32_t split_k_override) noexcept {
-    if (K == 0 || T == 0) {
-        return 0;
-    }
-    const uint32_t total_n = N_q + N_k + N_v + N_gate;
-    if (total_n == 0) {
-        return 0;
-    }
-    const uint32_t split_k = select_gemm_split_k(total_n, K, T, split_k_override);
-    if (split_k <= 1u) {
-        return 0;
-    }
-    auto mat_bytes = [&](uint32_t n) -> size_t {
-        if (n == 0) {
-            return 0;
-        }
-        const uint64_t b =
-            static_cast<uint64_t>(split_k) * static_cast<uint64_t>(T) * static_cast<uint64_t>(n) * sizeof(float);
-        return static_cast<size_t>(align_up_256_size(b));
-    };
-    return mat_bytes(N_q) + mat_bytes(N_k) + mat_bytes(N_v) + mat_bytes(N_gate);
+    const uint32_t rows[4] = {N_q, N_k, N_v, N_gate};
+    return gemm_multi_required_scratch_bytes(rows, K, T, split_k_override);
 }
 
 core::Status gemm_f16_in_f32_out(
@@ -376,59 +404,53 @@ core::Status gemm_swiglu_f16_in_f16_out(
 #endif
 }
 
-core::Status gemm_qkvg_f16_in_f16_out(
+core::Status gemm_multi_f16_in_f16_out(
     const runtime::HipStream& stream,
-    const WeightTensor& W_q,
-    const WeightTensor& W_k,
-    const WeightTensor& W_v,
-    const WeightTensor* W_gate_opt,
+    std::span<const WeightTensor* const> weights,
     const void* x_f16,
-    void* y_q,
-    void* y_k,
-    void* y_v,
-    void* y_gate_opt,
+    std::span<void* const> outs,
     uint32_t T,
     void* scratch,
     size_t scratch_bytes,
     uint32_t split_k_override) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
-    if (!stream.valid() || !W_q.valid() || !W_k.valid() || !W_v.valid() ||
-        x_f16 == nullptr || y_q == nullptr || y_k == nullptr || y_v == nullptr) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_qkvg: invalid arguments");
+    const uint32_t n_mats = static_cast<uint32_t>(weights.size());
+    if (!stream.valid() || x_f16 == nullptr || n_mats == 0u ||
+        n_mats > detail::kMaxQkvgMats || outs.size() != weights.size()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_multi: invalid arguments");
     }
-    const bool has_gate = (W_gate_opt != nullptr);
-    if (has_gate && (!W_gate_opt->valid() || y_gate_opt == nullptr)) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_qkvg: invalid optional gate tensor/output");
+    if (weights[0] == nullptr || !weights[0]->valid() || outs[0] == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_multi: invalid matrix 0");
     }
-    const uint32_t K = W_q.cols;
-    if (W_k.cols != K || W_v.cols != K || (has_gate && W_gate_opt->cols != K)) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_qkvg: K dimension mismatch");
+    const uint32_t K = weights[0]->cols;
+    uint32_t rows_arr[detail::kMaxQkvgMats]{};
+    bool     all_same_quant = true;
+    uint32_t total_n        = 0u;
+    for (uint32_t m = 0u; m < n_mats; ++m) {
+        if (weights[m] == nullptr || !weights[m]->valid() || outs[m] == nullptr) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_multi: null/invalid weight or output");
+        }
+        if (weights[m]->cols != K) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_multi: K dimension mismatch");
+        }
+        if (!is_quant_compiled(weights[m]->quant)) {
+            return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_multi: quant not compiled");
+        }
+        if (weights[m]->quant != weights[0]->quant) {
+            all_same_quant = false;
+        }
+        rows_arr[m] = weights[m]->rows;
+        total_n    += weights[m]->rows;
     }
-    if (T == 0) {
+    if (T == 0u) {
         return core::Status::Ok();
     }
 
-    const WeightTensor* weights[4] = {&W_q, &W_k, &W_v, W_gate_opt};
-    void*               outs[4]    = {y_q, y_k, y_v, y_gate_opt};
-    const uint32_t      n_mats     = has_gate ? 4u : 3u;
-
-    bool all_same_quant = true;
-    uint32_t total_n    = 0;
-    for (uint32_t m = 0; m < n_mats; ++m) {
-        if (!is_quant_compiled(weights[m]->quant)) {
-            return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_qkvg: quant not compiled");
-        }
-        if (weights[m]->quant != W_q.quant) {
-            all_same_quant = false;
-        }
-        total_n += weights[m]->rows;
-    }
-
-    const uint32_t n_gate  = has_gate ? W_gate_opt->rows : 0u;
     const uint32_t split_k = select_gemm_split_k(total_n, K, T, split_k_override);
-    const size_t   req     = gemm_qkvg_required_scratch_bytes(W_q.rows, W_k.rows, W_v.rows, n_gate, K, T, split_k_override);
-    if (req > 0 && (scratch == nullptr || scratch_bytes < req)) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_qkvg: insufficient scratch buffer");
+    const size_t   req     = gemm_multi_required_scratch_bytes(
+        std::span<const uint32_t>(rows_arr, n_mats), K, T, split_k_override);
+    if (req > 0u && (scratch == nullptr || scratch_bytes < req)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_multi: insufficient scratch buffer");
     }
 
     detail::QkvgLaunchPack pack{};
@@ -439,9 +461,9 @@ core::Status gemm_qkvg_f16_in_f16_out(
     pack.split_k     = split_k;
 
     auto* scratch_cursor = static_cast<uint8_t*>(scratch);
-    uint32_t dec_tile_off  = 0;
-    uint32_t pref_tile_off = 0;
-    for (uint32_t m = 0; m < n_mats; ++m) {
+    uint32_t dec_tile_off  = 0u;
+    uint32_t pref_tile_off = 0u;
+    for (uint32_t m = 0u; m < n_mats; ++m) {
         auto& d       = pack.mats[m];
         d.data        = weights[m]->data;
         d.y_out       = outs[m];
@@ -469,7 +491,7 @@ core::Status gemm_qkvg_f16_in_f16_out(
 
     core::Status st = core::Status::Ok();
     if (all_same_quant) {
-        const auto* ops = detail::find_quant_ops(W_q.quant);
+        const auto* ops = detail::find_quant_ops(weights[0]->quant);
         st = ops->qkvg_f16(stream, pack, x_f16);
     } else {
         st = detail::launch_mixed_qkvg_f16(stream, pack, x_f16);
@@ -481,6 +503,42 @@ core::Status gemm_qkvg_f16_in_f16_out(
         return detail::launch_splitk_reduce_qkvg_f16(stream, pack);
     }
     return core::Status::Ok();
+#else
+    (void)stream; (void)weights; (void)x_f16; (void)outs;
+    (void)T; (void)scratch; (void)scratch_bytes; (void)split_k_override;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_multi requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status gemm_qkvg_f16_in_f16_out(
+    const runtime::HipStream& stream,
+    const WeightTensor& W_q,
+    const WeightTensor& W_k,
+    const WeightTensor& W_v,
+    const WeightTensor* W_gate_opt,
+    const void* x_f16,
+    void* y_q,
+    void* y_k,
+    void* y_v,
+    void* y_gate_opt,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes,
+    uint32_t split_k_override) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    const bool has_gate = (W_gate_opt != nullptr);
+    const WeightTensor* weights[4] = {&W_q, &W_k, &W_v, W_gate_opt};
+    void*               outs[4]    = {y_q, y_k, y_v, y_gate_opt};
+    const size_t        n_mats     = has_gate ? 4u : 3u;
+    return gemm_multi_f16_in_f16_out(
+        stream,
+        std::span<const WeightTensor* const>(weights, n_mats),
+        x_f16,
+        std::span<void* const>(outs, n_mats),
+        T,
+        scratch,
+        scratch_bytes,
+        split_k_override);
 #else
     (void)stream; (void)W_q; (void)W_k; (void)W_v; (void)W_gate_opt;
     (void)x_f16; (void)y_q; (void)y_k; (void)y_v; (void)y_gate_opt;

@@ -296,6 +296,110 @@ size_t select_next_queued_job_index(
     return best_idx;
 }
 
+PreTtftHeaderCandidates probe_pre_ttft_header_candidates(
+    const engine::vocab::Tokenizer& tokenizer,
+    ParserFormat format) {
+    PreTtftHeaderCandidates out{};
+    if (!tokenizer.valid() || format == ParserFormat::Plain) {
+        return out;
+    }
+
+    engine::vocab::EncodeOptions enc_opts{};
+    enc_opts.add_bos       = false;
+    enc_opts.add_eos       = false;
+    enc_opts.parse_special = true;
+
+    auto add_seq = [&](std::string_view text) {
+        auto enc = tokenizer.encode(text, enc_opts);
+        if (!enc.ok() || enc.value().size() < 2u || enc.value().size() > engine::DraftTree::kMaxNodes) {
+            return;
+        }
+        if (std::find(out.sequences.begin(), out.sequences.end(), enc.value()) == out.sequences.end()) {
+            out.sequences.push_back(std::move(enc.value()));
+        }
+    };
+
+    if (format == ParserFormat::MuseAtem) {
+        // Priority order: thinking/self header first so primary DFS spine skips KV compaction!
+        constexpr std::array<std::string_view, 7> kMuseHeaders = {
+            " to=self<|message|>",
+            " to=user<|message|>",
+            " to=commentary<|message|>",
+            "to=self<|message|>",
+            "to=user<|message|>",
+            "<|start|>assistant to=self<|message|>",
+            "<|start|>assistant to=user<|message|>",
+        };
+        for (std::string_view h : kMuseHeaders) {
+            add_seq(h);
+        }
+    } else if (format == ParserFormat::GenericThink) {
+        add_seq("<think>\n");
+        add_seq("<think>");
+    }
+    return out;
+}
+
+engine::DraftTree build_pre_ttft_header_tree(
+    int32_t anchor_token,
+    const PreTtftHeaderCandidates& candidates,
+    uint32_t pad_to) {
+    struct TrieNode {
+        int32_t               tok = 0;
+        std::vector<uint32_t> children;
+    };
+
+    std::vector<TrieNode> trie;
+    trie.push_back(TrieNode{anchor_token, {}});
+
+    for (const auto& seq : candidates.sequences) {
+        if (seq.size() < 2u || seq[0] != anchor_token) {
+            continue;
+        }
+        uint32_t cur = 0u;
+        for (size_t i = 1u; i < seq.size(); ++i) {
+            const int32_t tok = seq[i];
+            uint32_t next_idx = static_cast<uint32_t>(trie.size());
+            for (uint32_t child : trie[cur].children) {
+                if (trie[child].tok == tok) {
+                    next_idx = child;
+                    break;
+                }
+            }
+            if (next_idx == static_cast<uint32_t>(trie.size())) {
+                if (trie.size() >= engine::DraftTree::kMaxNodes) {
+                    break;
+                }
+                trie.push_back(TrieNode{tok, {}});
+                trie[cur].children.push_back(next_idx);
+            }
+            cur = next_idx;
+        }
+    }
+
+    engine::DraftTree tree{};
+    tree.tokens.fill(0);
+    tree.parents.fill(-1);
+    tree.draft_probs.fill(1.0f);
+
+    uint32_t out_n = 0u;
+    auto emit_dfs = [&](auto& self, uint32_t trie_idx, int32_t parent_slot) -> void {
+        const uint32_t my_slot = out_n++;
+        tree.tokens[my_slot]      = trie[trie_idx].tok;
+        tree.parents[my_slot]     = parent_slot;
+        tree.draft_probs[my_slot] = 1.0f;
+        for (uint32_t child : trie[trie_idx].children) {
+            self(self, child, static_cast<int32_t>(my_slot));
+        }
+    };
+    emit_dfs(emit_dfs, 0u, -1);
+
+    tree.n_nodes = out_n;
+    tree.pad_to  = std::clamp<uint32_t>(pad_to, out_n, engine::DraftTree::kMaxNodes);
+    (void)tree.finalize_and_validate();
+    return tree;
+}
+
 // ---------------------------------------------------------------------------
 // JobHandle
 // ---------------------------------------------------------------------------
@@ -458,6 +562,7 @@ void ServerScheduler::install_active_model_locked_or_worker(
     parser_format_         = cfg_.auto_detect_parser
                                  ? chat_template_.recommended_parser_format()
                                  : cfg_.forced_parser_format;
+    pre_ttft_header_candidates_ = probe_pre_ttft_header_candidates(tokenizer_, parser_format_);
 
     if (runner_) {
         if (drafter_) {
@@ -937,6 +1042,7 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
     slot.hit_stop_seq         = false;
     slot.hit_eog              = false;
     slot.stopped_on_grammar   = false;
+    slot.has_emitted_visible_sse = false;
     slot.restored_loop        = false;
     slot.allow_prompt_cache   = true;
     slot.pending_learned_prefix_tokens = 0u;
@@ -966,10 +1072,17 @@ void ServerScheduler::dispatch_slot_deltas(SlotContext& slot, std::vector<Output
     for (auto& d : deltas) {
         if (d.kind == DeltaKind::Content) {
             slot.final_res.content.append(d.text);
+            if (!d.text.empty()) {
+                slot.has_emitted_visible_sse = true;
+            }
         } else if (d.kind == DeltaKind::Reasoning) {
             slot.final_res.reasoning_content.append(d.text);
+            if (!d.text.empty()) {
+                slot.has_emitted_visible_sse = true;
+            }
         } else if (d.kind == DeltaKind::ToolCall) {
             slot.final_res.tool_calls.push_back(d.tool_call);
+            slot.has_emitted_visible_sse = true;
         }
         if (slot.req.stream && slot.ch && !slot.ch->cancelled.load(std::memory_order_acquire)) {
             push_event(slot.ch, StreamEvent{StreamEvent::Kind::Delta, std::move(d), {}, core::Status::Ok()}, false);
@@ -1355,6 +1468,7 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     slot.hit_stop_seq         = false;
     slot.hit_eog              = false;
     slot.stopped_on_grammar   = false;
+    slot.has_emitted_visible_sse = false;
     slot.restored_loop        = restored_loop;
     slot.restored_loop_base   = rc.loop_count;
     const bool server_cache_on =
@@ -1574,20 +1688,32 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         }
     }
 
+    std::span<const int32_t> fused_hdr_span{};
+    if (slot.effective_parser_fmt != ParserFormat::Plain &&
+        !pre_ttft_header_candidates_.sequences.empty() &&
+        !slot.use_cpu_fallback && !has_grammar &&
+        slot.effective_max_tokens > pre_ttft_header_candidates_.sequences[0].size()) {
+        fused_hdr_span = pre_ttft_header_candidates_.sequences[0];
+    }
+
+    uint32_t accepted_count = 0u;
+    std::array<int32_t, engine::runtime::CoherentMailbox::kMaxAcceptedTokens> accepted_tokens{};
+
     if (!use_bounded_slice && slot.prompt_cursor == 0u) {
         if (drafter_ != nullptr && muse == nullptr && attach_drafter) {
             drafter_->reset_state();
             (void)drafter_->observe_prompt(slot.prompt_tokens_vec);
         }
         engine::ForwardRequest pre{};
-        pre.seq_id           = slot.seq_id;
-        pre.tokens           = slot.prompt_tokens_vec;
-        pre.sampling         = slot.req.sampling.base;
-        pre.capture_taps     = attach_drafter;
-        pre.use_prefix_cache = allow_prefix_cache;
-        pre.grammar_bitmask  = pre_mask;
-        pre.history_tokens   = slot.prompt_tokens_vec;
-        pre.image_embeddings = slot.slot_image_spans;
+        pre.seq_id                    = slot.seq_id;
+        pre.tokens                    = slot.prompt_tokens_vec;
+        pre.sampling                  = slot.req.sampling.base;
+        pre.capture_taps              = attach_drafter;
+        pre.use_prefix_cache          = allow_prefix_cache;
+        pre.grammar_bitmask           = pre_mask;
+        pre.history_tokens            = slot.prompt_tokens_vec;
+        pre.image_embeddings          = slot.slot_image_spans;
+        pre.speculative_header_tokens = fused_hdr_span;
 
         auto pre_res = runner_->prefill(pre);
         if (!pre_res.ok()) {
@@ -1596,22 +1722,25 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         }
         completed             = true;
         first_tok             = pre_res.value().next_token;
+        accepted_count        = pre_res.value().accepted_count;
+        accepted_tokens       = pre_res.value().accepted_tokens;
         matched_tok           = pre_res.value().prefix_matched_tokens;
         seq_after             = pre_res.value().seq_len_after;
         slot.prompt_cursor    = total_len;
         slot.prompt_processed = total_len;
     } else {
         engine::PrefillSliceRequest sreq{};
-        sreq.seq_id             = slot.seq_id;
-        sreq.full_prompt_tokens = slot.prompt_tokens_vec;
-        sreq.cursor             = slot.prompt_cursor;
-        sreq.max_slice_tokens   = use_bounded_slice ? slice_tokens : 0u;
-        sreq.sampling           = slot.req.sampling.base;
-        sreq.capture_taps       = attach_drafter;
-        sreq.use_prefix_cache   = allow_prefix_cache;
-        sreq.grammar_bitmask    = pre_mask;
-        sreq.history_tokens     = slot.prompt_tokens_vec;
-        sreq.image_embeddings   = slot.slot_image_spans;
+        sreq.seq_id                    = slot.seq_id;
+        sreq.full_prompt_tokens        = slot.prompt_tokens_vec;
+        sreq.cursor                    = slot.prompt_cursor;
+        sreq.max_slice_tokens          = use_bounded_slice ? slice_tokens : 0u;
+        sreq.sampling                  = slot.req.sampling.base;
+        sreq.capture_taps              = attach_drafter;
+        sreq.use_prefix_cache          = allow_prefix_cache;
+        sreq.grammar_bitmask           = pre_mask;
+        sreq.history_tokens            = slot.prompt_tokens_vec;
+        sreq.image_embeddings          = slot.slot_image_spans;
+        sreq.speculative_header_tokens = fused_hdr_span;
 
         auto sres = runner_->prefill_slice(sreq);
         if (!sres.ok()) {
@@ -1620,6 +1749,8 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         }
         completed             = sres.value().completed;
         first_tok             = sres.value().next_token;
+        accepted_count        = sres.value().accepted_count;
+        accepted_tokens       = sres.value().accepted_tokens;
         matched_tok           = sres.value().prefix_matched_tokens;
         seq_after             = sres.value().seq_len_after;
         slot.prompt_cursor    = sres.value().new_cursor;
@@ -1666,13 +1797,27 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         }
     }
 
-    slot.cur_tok = chosen_tok;
-    slot.full_history.push_back(chosen_tok);
+    if (slot.use_cpu_fallback || accepted_count == 0u) {
+        accepted_count     = 1u;
+        accepted_tokens[0] = chosen_tok;
+    }
+
     slot.phase = SlotPhase::Decode;
-    bool keep_going = handle_slot_token(slot, chosen_tok, detail ? &(*detail) : nullptr);
+    bool     keep_going = true;
+    uint32_t emitted    = 0u;
+    for (uint32_t ai = 0u; ai < accepted_count; ++ai) {
+        const int32_t tok = accepted_tokens[ai];
+        slot.cur_tok      = tok;
+        slot.full_history.push_back(tok);
+        ++emitted;
+        keep_going = handle_slot_token(slot, tok, (ai == 0u && detail) ? &(*detail) : nullptr);
+        if (!keep_going) {
+            break;
+        }
+    }
 
     if (keep_going && has_grammar && !slot.matcher->is_terminated()) {
-        auto acc = slot.matcher->accept_token(chosen_tok);
+        auto acc = slot.matcher->accept_token(slot.cur_tok);
         if (!acc.ok()) {
             fail_slot(slot, acc.status());
             return;
@@ -1684,10 +1829,13 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     }
 
     if (keep_going && attach_drafter && drafter_ != nullptr && drafter_owner_seq_id_ == slot.seq_id) {
-        const int32_t s0 = 0;
+        std::array<int32_t, engine::runtime::CoherentMailbox::kMaxAcceptedTokens> slots_arr{};
+        for (uint32_t ai = 0u; ai < emitted; ++ai) {
+            slots_arr[ai] = static_cast<int32_t>(ai);
+        }
         (void)drafter_->commit_accepted(
-            std::span<const int32_t>(&chosen_tok, 1u),
-            std::span<const int32_t>(&s0, 1u));
+            std::span<const int32_t>(accepted_tokens.data(), emitted),
+            std::span<const int32_t>(slots_arr.data(), emitted));
     }
 
     update_slot_snapshot(slot);
@@ -1758,6 +1906,43 @@ void ServerScheduler::step_decode_slots(
             (max_ctx_limit == 0u || slot.seq_len_current + engine::DraftTree::kMaxNodes <= max_ctx_limit);
 
         if (can_spec) {
+            // Pre-TTFT zero-drafter hidden-header fast path:
+            // When the parser suppressed initial channel-header token(s) (0 visible SSE deltas
+            // emitted yet) and the runner has deferred drafter restore / prompt-tail tap work,
+            // verify the remaining header tokens + first visible token in ONE lightweight target
+            // pass BEFORE running restore_after_prefill() + ingest_taps(2048)!
+            if (!slot.has_emitted_visible_sse &&
+                slot.generated_tokens <= 4u &&
+                !has_grammar &&
+                runner_->can_run_pre_ttft_header_step(slot.seq_id)) {
+                const auto hdr_tree = build_pre_ttft_header_tree(
+                    slot.cur_tok, pre_ttft_header_candidates_, engine::DraftTree::kMaxNodes);
+                if (hdr_tree.n_nodes > 1u) {
+                    auto h_res = runner_->speculative_header_step(
+                        slot.seq_id, hdr_tree, step_samp, slot.full_history);
+                    if (!h_res.ok()) {
+                        fail_slot(slot, h_res.status());
+                        return;
+                    }
+                    const auto& out = h_res.value();
+                    slot.seq_len_current = out.seq_len_after;
+                    bool keep_going = true;
+                    for (uint32_t ai = 0u; ai < out.accepted_count; ++ai) {
+                        const int32_t tok = out.accepted_tokens[ai];
+                        slot.cur_tok = tok;
+                        slot.full_history.push_back(tok);
+                        keep_going = handle_slot_token(slot, tok, nullptr);
+                        if (!keep_going) {
+                            break;
+                        }
+                    }
+                    if (!keep_going) {
+                        finish_slot_ok(slot);
+                    }
+                    return;
+                }
+            }
+
             const uint32_t target_nodes = std::clamp<uint32_t>(
                 effective_draft_n_max, 1u, engine::DraftTree::kMaxNodes);
             if (target_nodes != last_applied_tree_n_) {
@@ -2072,6 +2257,7 @@ void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
     grammar_cache_ = engine::spec::GrammarCompilerCache{};
     tokenizer_     = engine::vocab::Tokenizer{};
     chat_template_ = ChatTemplateEngine{};
+    pre_ttft_header_candidates_.sequences.clear();
 
     idle_unloaded_ = is_idle_unload;
     if (is_idle_unload) {

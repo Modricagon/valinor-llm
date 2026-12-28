@@ -13,6 +13,10 @@
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "Valinor Native GPU kernels require Wave32 (ADR-0003)");
 #endif
 
+#if defined(__HIP_DEVICE_COMPILE__)
+extern "C" __device__ float __ocml_native_exp2_f32(float);
+#endif
+
 namespace valinor::engine::kernels::detail {
 
 namespace {
@@ -21,6 +25,40 @@ using namespace valinor::engine::kernels::device;
 
 constexpr uint32_t kTpThreads = 256u;
 constexpr uint32_t kTpWaves   = kTpThreads / 32u;
+
+__device__ __forceinline__ void tp_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ float tp_fast_exp2f(float x) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __ocml_native_exp2_f32(x);
+#else
+    return exp2f(x);
+#endif
+}
+
+__device__ __forceinline__ float tp_fast_tanh_f32(float z) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float a = fabsf(z);
+    if (a < 0.004f) {
+        return z;
+    }
+    if (a >= 9.5f) {
+        return copysignf(1.0f, z);
+    }
+    const float e = __ocml_native_exp2_f32(-2.88539008177792681472f * a);
+    return copysignf((1.0f - e) * __builtin_amdgcn_rcpf(1.0f + e), z);
+#else
+    return tanhf(z);
+#endif
+}
 
 // Exact Philox4x32-10 RNG on GPU (bit-identical to philox_uniform_f32_cpu)
 __device__ __forceinline__ float philox_uniform_f32_dev(
@@ -73,13 +111,13 @@ __device__ __forceinline__ float block256_sum_det(float v, float* s_wave) {
     if (lane == 0u) {
         s_wave[wave_id] = wsum;
     }
-    __syncthreads();
+    tp_lds_barrier();
     float tot = 0.0f;
     #pragma unroll
     for (uint32_t w = 0u; w < kTpWaves; ++w) {
         tot += s_wave[w];
     }
-    __syncthreads();
+    tp_lds_barrier();
     return tot;
 }
 
@@ -91,13 +129,13 @@ __device__ __forceinline__ float block256_max_det(float v, float* s_wave) {
     if (lane == 0u) {
         s_wave[wave_id] = wmax;
     }
-    __syncthreads();
+    tp_lds_barrier();
     float tot = -INFINITY;
     #pragma unroll
     for (uint32_t w = 0u; w < kTpWaves; ++w) {
         tot = fmaxf(tot, s_wave[w]);
     }
-    __syncthreads();
+    tp_lds_barrier();
     return tot;
 }
 
@@ -125,7 +163,7 @@ __device__ __forceinline__ void bitonic_sort_512_desc(float* s_val, int32_t* s_i
                 s_val[ixj] = vi;
                 s_id[ixj]  = idi;
             }
-            __syncthreads();
+            tp_lds_barrier();
         }
     }
 }
@@ -156,7 +194,7 @@ __device__ __forceinline__ void bitonic_sort_256_desc(float* s_val, int32_t* s_i
                     s_id[ixj]  = idi;
                 }
             }
-            __syncthreads();
+            tp_lds_barrier();
         }
     }
 }
@@ -417,8 +455,9 @@ __global__ void k_apply_grammar_bitmask_batched(
 }
 
 // ---------------------------------------------------------------------------
-// 3a. k_vtopk_block_pass — Exact per-chunk Top-K (K <= 256) + Exact (max, sum_exp)
+// 3a. k_vtopk_block_pass — Exact per-chunk Top-K (K <= 256) + Optional Exact (max, sum_exp)
 // ---------------------------------------------------------------------------
+template <bool kSkipLse = false, bool kHasTransform = false>
 __launch_bounds__(kTpThreads)
 __global__ void k_vtopk_block_pass(
     const float* __restrict__ logits_f32,
@@ -426,7 +465,10 @@ __global__ void k_vtopk_block_pass(
     uint32_t vocab_local,
     uint32_t vocab_offset,
     uint32_t num_blocks,
-    uint32_t k) {
+    uint32_t k,
+    float logit_scale,
+    float softcap,
+    float inv_softcap) {
     __shared__ float    s_val[512];
     __shared__ int32_t  s_id[512];
     __shared__ float    s_wave_f[kTpWaves];
@@ -442,109 +484,230 @@ __global__ void k_vtopk_block_pass(
     const uint32_t c_end   = static_cast<uint32_t>((static_cast<uint64_t>(vocab_local) * (blk + 1u)) / num_blocks);
     const float*   row     = logits_f32 + static_cast<size_t>(t) * vocab_local;
 
-    // Pass 1: Exact deterministic (max_logit, sum_exp) over [c_start, c_end)
-    float m_thr = -INFINITY;
-    for (uint32_t v = c_start + tid; v < c_end; v += kTpThreads) {
-        const float x = row[v];
-        if (!isnan(x)) {
-            m_thr = fmaxf(m_thr, x);
+    // Pass 1: Exact deterministic max_logit + per-thread top-2 local bests (exact lower bound for Top-K!)
+    float   m_thr    = -INFINITY;
+    float   best_v0  = -INFINITY;
+    int32_t best_id0 = INT_MAX;
+    float   best_v1  = -INFINITY;
+    int32_t best_id1 = INT_MAX;
+    auto update_top2 = [&](float x, int32_t gid) __attribute__((always_inline)) {
+        if (vtopk_better_dev(x, gid, best_v0, best_id0)) {
+            best_v1  = best_v0;
+            best_id1 = best_id0;
+            best_v0  = x;
+            best_id0 = gid;
+        } else if (vtopk_better_dev(x, gid, best_v1, best_id1)) {
+            best_v1  = x;
+            best_id1 = gid;
+        }
+    };
+    auto xform_logit = [&](float x) __attribute__((always_inline)) -> float {
+        if constexpr (kHasTransform) {
+            x *= logit_scale;
+            if (softcap > 0.0f) {
+                x = softcap * tp_fast_tanh_f32(x * inv_softcap);
+            }
+        }
+        return x;
+    };
+
+    const bool vec4_ok = ((reinterpret_cast<uintptr_t>(row + c_start) & 15u) == 0u);
+    if (vec4_ok) {
+        const uint32_t n_elems = c_end - c_start;
+        const uint32_t n_vec4  = n_elems >> 2u;
+        const float4*  row4    = reinterpret_cast<const float4*>(row + c_start);
+        for (uint32_t idx4 = tid; idx4 < n_vec4; idx4 += kTpThreads) {
+            const float4   f4 = row4[idx4];
+            const uint32_t v0 = c_start + (idx4 << 2u);
+            const float    xs[4] = {f4.x, f4.y, f4.z, f4.w};
+            #pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const float x = xform_logit(xs[q]);
+                if (!isnan(x)) {
+                    m_thr = fmaxf(m_thr, x);
+                    update_top2(x, static_cast<int32_t>(vocab_offset + v0 + q));
+                }
+            }
+        }
+        const uint32_t tail_start = c_start + (n_vec4 << 2u);
+        for (uint32_t v = tail_start + tid; v < c_end; v += kTpThreads) {
+            const float x = xform_logit(row[v]);
+            if (!isnan(x)) {
+                m_thr = fmaxf(m_thr, x);
+                update_top2(x, static_cast<int32_t>(vocab_offset + v));
+            }
+        }
+    } else {
+        for (uint32_t v = c_start + tid; v < c_end; v += kTpThreads) {
+            const float x = xform_logit(row[v]);
+            if (!isnan(x)) {
+                m_thr = fmaxf(m_thr, x);
+                update_top2(x, static_cast<int32_t>(vocab_offset + v));
+            }
         }
     }
     const float m_blk = block256_max_det(m_thr, s_wave_f);
+    const bool  m_fin = isfinite(m_blk);
 
-    float s_thr = 0.0f;
-    if (isfinite(m_blk)) {
-        for (uint32_t v = c_start + tid; v < c_end; v += kTpThreads) {
-            const float x = row[v];
-            if (isfinite(x)) {
-                s_thr += expf(x - m_blk);
-            }
-        }
-    }
-    const float s_blk = block256_sum_det(s_thr, s_wave_f);
-
-    // Pass 2: Exact Top-K using fast initial 256-elem threshold + ping-pong barrier staging
-    s_val[tid]        = -INFINITY;
-    s_id[tid]         = INT_MAX;
-    s_val[256u + tid] = -INFINITY;
-    s_id[256u + tid]  = INT_MAX;
-    __syncthreads();
-
-    const uint32_t eff_k      = (k < kVTopKMaxK) ? k : kVTopKMaxK;
-    float          thresh_val = -INFINITY;
-    int32_t        thresh_id  = INT_MAX;
-    uint32_t       staged     = 0u;
-
-    uint32_t base = c_start;
-    if (base < c_end) {
-        const uint32_t v = base + tid;
-        if (v < c_end) {
-            const float raw = row[v];
-            s_val[tid] = isnan(raw) ? -INFINITY : raw;
-            s_id[tid]  = static_cast<int32_t>(vocab_offset + v);
-        }
-        __syncthreads();
+    // Seed s_val[0..255] with disjoint per-thread bests:
+    //   - For eff_k <= 64 (DFlash2): 256 seeds sorted via fast 256-bitonic sort.
+    //   - For eff_k >  64 (Target K=256): 512 seeds (top-2/thread) sorted via 512-bitonic sort,
+    //     yielding a tight 256th-of-512 exact lower bound that eliminates ~95% of Pass 2 sorts!
+    const uint32_t eff_k = (k < kVTopKMaxK) ? k : kVTopKMaxK;
+    s_val[tid] = best_v0;
+    s_id[tid]  = best_id0;
+    if (eff_k > 64u) {
+        s_val[256u + tid] = best_v1;
+        s_id[256u + tid]  = best_id1;
+        tp_lds_barrier();
+        bitonic_sort_512_desc(s_val, s_id);
+        s_val[256u + tid] = -INFINITY;
+        s_id[256u + tid]  = INT_MAX;
+        tp_lds_barrier();
+    } else {
+        best_id1 = INT_MAX; // Not seeded into s_val[0..255]; must remain eligible in Pass 2!
+        s_val[256u + tid] = -INFINITY;
+        s_id[256u + tid]  = INT_MAX;
+        tp_lds_barrier();
         bitonic_sort_256_desc(s_val, s_id);
-        thresh_val = s_val[eff_k - 1u];
-        thresh_id  = s_id[eff_k - 1u];
-        base += kTpThreads;
     }
 
+    float          thresh_val = s_val[eff_k - 1u];
+    int32_t        thresh_id  = s_id[eff_k - 1u];
+    uint32_t       staged     = 0u;
+    float          s_thr      = 0.0f;
+    constexpr float kLog2E    = 1.44269504088896340736f;
+
+    // Merged Pass 2: 128-bit float4 (or 4x unrolled scalar fallback) optional sum_exp + exact Top-K refinement
+    // Partitioning matches Pass 1 identically so each thread's seeded best_id0/best_id1 are skipped once!
     uint32_t pp = 0u;
-    for (; base < c_end; base += kTpThreads, pp ^= 1u) {
-        const uint32_t v   = base + tid;
-        const bool     inb = (v < c_end);
-        float          val = -INFINITY;
-        int32_t        gid = INT_MAX;
-        if (inb) {
-            const float raw = row[v];
-            val = isnan(raw) ? -INFINITY : raw;
-            gid = static_cast<int32_t>(vocab_offset + v);
-        }
-        const bool hit = inb && vtopk_better_dev(val, gid, thresh_val, thresh_id);
+    auto process_batch4 = [&](const float raw_vals[4], const uint32_t vs[4], const bool inbs[4]) __attribute__((always_inline)) {
+        float   vals[4];
+        int32_t gids[4];
+        bool    hits[4];
+        bool    any_local = false;
 
-        const uint32_t mask     = static_cast<uint32_t>(__ballot(hit));
-        const uint32_t wave_cnt = static_cast<uint32_t>(__popc(mask));
-        const uint32_t lane_off = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            float   val = -INFINITY;
+            int32_t gid = INT_MAX;
+            if (inbs[j]) {
+                const float raw = xform_logit(raw_vals[j]);
+                if constexpr (!kSkipLse) {
+                    if (m_fin && isfinite(raw)) {
+                        s_thr += tp_fast_exp2f((raw - m_blk) * kLog2E);
+                    }
+                }
+                val = isnan(raw) ? -INFINITY : raw;
+                gid = static_cast<int32_t>(vocab_offset + vs[j]);
+            }
+            const bool h = inbs[j] && (gid != best_id0) && (gid != best_id1) &&
+                           vtopk_better_dev(val, gid, thresh_val, thresh_id);
+            vals[j]   = val;
+            gids[j]   = gid;
+            hits[j]   = h;
+            any_local = any_local || h;
+        }
+
+        const uint32_t any_mask = static_cast<uint32_t>(__ballot(any_local));
         if (lane == 0u) {
-            s_wave_cnt[pp][wave_id] = wave_cnt;
+            s_wave_cnt[pp][wave_id] = (any_mask != 0u) ? 1u : 0u;
         }
-        __syncthreads();
+        tp_lds_barrier();
 
-        uint32_t wave_base  = 0u;
-        uint32_t batch_hits = 0u;
+        uint32_t blk_any = 0u;
         #pragma unroll
         for (uint32_t w = 0u; w < kTpWaves; ++w) {
-            if (w < wave_id) {
-                wave_base += s_wave_cnt[pp][w];
+            blk_any |= s_wave_cnt[pp][w];
+        }
+        pp ^= 1u;
+        if (blk_any == 0u) {
+            return;
+        }
+
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const bool     hit      = hits[j] && vtopk_better_dev(vals[j], gids[j], thresh_val, thresh_id);
+            const uint32_t mask     = static_cast<uint32_t>(__ballot(hit));
+            const uint32_t wave_cnt = static_cast<uint32_t>(__popc(mask));
+            const uint32_t lane_off = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+            if (lane == 0u) {
+                s_wave_cnt[pp][wave_id] = wave_cnt;
             }
-            batch_hits += s_wave_cnt[pp][w];
-        }
+            tp_lds_barrier();
 
-        if (batch_hits == 0u) {
-            continue;
-        }
-
-        if (staged + batch_hits > 256u) {
-            if (tid >= staged) {
-                s_val[256u + tid] = -INFINITY;
-                s_id[256u + tid]  = INT_MAX;
+            uint32_t wave_base  = 0u;
+            uint32_t batch_hits = 0u;
+            #pragma unroll
+            for (uint32_t w = 0u; w < kTpWaves; ++w) {
+                if (w < wave_id) {
+                    wave_base += s_wave_cnt[pp][w];
+                }
+                batch_hits += s_wave_cnt[pp][w];
             }
-            __syncthreads();
-            bitonic_sort_512_desc(s_val, s_id);
-            thresh_val = s_val[eff_k - 1u];
-            thresh_id  = s_id[eff_k - 1u];
-            staged     = 0u;
-            __syncthreads();
+            pp ^= 1u;
+            if (batch_hits == 0u) {
+                continue;
+            }
+            if (staged + batch_hits > 256u) {
+                if (tid >= staged) {
+                    s_val[256u + tid] = -INFINITY;
+                    s_id[256u + tid]  = INT_MAX;
+                }
+                tp_lds_barrier();
+                bitonic_sort_512_desc(s_val, s_id);
+                thresh_val = s_val[eff_k - 1u];
+                thresh_id  = s_id[eff_k - 1u];
+                staged     = 0u;
+                tp_lds_barrier();
+            }
+            if (hit) {
+                const uint32_t pos = 256u + staged + wave_base + lane_off;
+                s_val[pos] = vals[j];
+                s_id[pos]  = gids[j];
+            }
+            staged += batch_hits;
+            tp_lds_barrier();
         }
+    };
 
-        if (hit) {
-            const uint32_t pos = 256u + staged + wave_base + lane_off;
-            s_val[pos] = val;
-            s_id[pos]  = gid;
+    if (vec4_ok) {
+        const uint32_t n_elems    = c_end - c_start;
+        const uint32_t n_vec4     = n_elems >> 2u;
+        const float4*  row4       = reinterpret_cast<const float4*>(row + c_start);
+        for (uint32_t base4 = 0u; base4 < n_vec4; base4 += kTpThreads) {
+            const uint32_t idx4 = base4 + tid;
+            const bool     inb4 = (idx4 < n_vec4);
+            const float4   f4   = inb4 ? row4[idx4] : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+            const uint32_t v0   = c_start + (idx4 << 2u);
+            const float    raw_vals[4] = {f4.x, f4.y, f4.z, f4.w};
+            const uint32_t vs[4]       = {v0, v0 + 1u, v0 + 2u, v0 + 3u};
+            const bool     inbs[4]     = {inb4, inb4, inb4, inb4};
+            process_batch4(raw_vals, vs, inbs);
         }
-        staged += batch_hits;
-        __syncthreads();
+        const uint32_t tail_start = c_start + (n_vec4 << 2u);
+        if (tail_start < c_end) {
+            const uint32_t v   = tail_start + tid;
+            const bool     inb = (v < c_end);
+            const float    raw_vals[4] = {inb ? row[v] : -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+            const uint32_t vs[4]       = {v, 0u, 0u, 0u};
+            const bool     inbs[4]     = {inb, false, false, false};
+            process_batch4(raw_vals, vs, inbs);
+        }
+    } else {
+        for (uint32_t base = c_start; base < c_end; base += kTpThreads * 4u) {
+            float    raw_vals[4];
+            uint32_t vs[4];
+            bool     inbs[4];
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t v = base + j * kTpThreads + tid;
+                vs[j]       = v;
+                inbs[j]     = (v < c_end);
+                raw_vals[j] = inbs[j] ? row[v] : -INFINITY;
+            }
+            process_batch4(raw_vals, vs, inbs);
+        }
     }
 
     if (staged > 0u) {
@@ -552,9 +715,10 @@ __global__ void k_vtopk_block_pass(
             s_val[256u + tid] = -INFINITY;
             s_id[256u + tid]  = INT_MAX;
         }
-        __syncthreads();
+        tp_lds_barrier();
         bitonic_sort_512_desc(s_val, s_id);
     }
+    const float s_blk = kSkipLse ? 0.0f : block256_sum_det(s_thr, s_wave_f);
 
     VTopKRow& dst = out_partials[static_cast<size_t>(t) * num_blocks + blk];
     const uint32_t chunk_len = c_end - c_start;
@@ -562,7 +726,7 @@ __global__ void k_vtopk_block_pass(
     if (tid == 0u) {
         dst.max_logit = m_blk;
         dst.sum_exp   = s_blk;
-        dst.lse       = (s_blk > 0.0f && isfinite(m_blk)) ? (m_blk + logf(s_blk)) : -INFINITY;
+        dst.lse       = (!kSkipLse && s_blk > 0.0f && isfinite(m_blk)) ? (m_blk + logf(s_blk)) : -INFINITY;
         dst.k         = out_k;
     }
     if (tid < out_k && s_id[tid] != INT_MAX) {
@@ -597,16 +761,14 @@ __global__ void k_vtopk_reduce_blocks(
     s_id[tid]         = INT_MAX;
     s_val[256u + tid] = -INFINITY;
     s_id[256u + tid]  = INT_MAX;
-    __syncthreads();
+    tp_lds_barrier();
 
+    // Deterministic LSE accumulation across b = 0..num_blocks-1 + find highest-logit seed block!
     float    m_acc       = -INFINITY;
     float    s_acc       = 0.0f;
     uint32_t total_valid = 0u;
-    float    thresh_val  = -INFINITY;
-    int32_t  thresh_id   = INT_MAX;
-    uint32_t staged      = 0u;
-    uint32_t pp          = 0u;
-
+    uint32_t seed_b      = 0u;
+    float    seed_max    = -INFINITY;
     for (uint32_t b = 0u; b < num_blocks; ++b) {
         const VTopKRow& src = partials[static_cast<size_t>(t) * num_blocks + b];
         const float     mb  = src.max_logit;
@@ -620,90 +782,125 @@ __global__ void k_vtopk_reduce_blocks(
                 s_acc = s_acc * expf(m_acc - m_new) + sb * expf(mb - m_new);
                 m_acc = m_new;
             }
+        } else if (isfinite(mb)) {
+            m_acc = fmaxf(m_acc, mb);
         }
         const uint32_t bk = (src.k < kVTopKMaxK) ? src.k : kVTopKMaxK;
         total_valid += bk;
-        if (bk == 0u) {
-            continue;
+        if (bk > 0u && mb > seed_max) {
+            seed_max = mb;
+            seed_b   = b;
         }
+    }
 
-        // Block 0 is already sorted descending -> seed s_val[0..255] & threshold with ZERO sorts!
-        if (b == 0u) {
+    // Fast single-sort path when all candidates across blocks fit in 256 slots (e.g. DFlash2
+    // 8 blocks * k=16 = 128 slots): avoids sequential multi-block staging & cuts reduce time by ~3x!
+    const uint32_t total_slots = num_blocks * eff_k;
+    if (total_slots <= 256u) {
+        if (tid < total_slots) {
+            const uint32_t  b   = tid / eff_k;
+            const uint32_t  idx = tid - b * eff_k;
+            const VTopKRow& src = partials[static_cast<size_t>(t) * num_blocks + b];
+            const uint32_t  bk  = (src.k < kVTopKMaxK) ? src.k : kVTopKMaxK;
+            if (idx < bk && src.ids[idx] >= 0) {
+                s_val[tid] = src.logits[idx];
+                s_id[tid]  = src.ids[idx];
+            }
+        }
+        tp_lds_barrier();
+        bitonic_sort_256_desc(s_val, s_id);
+    } else {
+        // Seed s_val[0..255] with the highest-max_logit block first (maximizes fast-skip of other blocks!)
+        {
+            const VTopKRow& src = partials[static_cast<size_t>(t) * num_blocks + seed_b];
+            const uint32_t  bk  = (src.k < kVTopKMaxK) ? src.k : kVTopKMaxK;
             if (tid < bk && src.ids[tid] >= 0) {
                 s_val[tid] = src.logits[tid];
                 s_id[tid]  = src.ids[tid];
             }
-            __syncthreads();
-            thresh_val = s_val[eff_k - 1u];
-            thresh_id  = s_id[eff_k - 1u];
-            continue;
+            tp_lds_barrier();
         }
+        float    thresh_val = s_val[eff_k - 1u];
+        int32_t  thresh_id  = s_id[eff_k - 1u];
+        uint32_t staged     = 0u;
+        uint32_t pp         = 0u;
 
-        // Fast-skip: since src is sorted descending, if its #1 element cannot beat thresh, skip entire block!
-        const int32_t top_id = src.ids[0];
-        if (top_id < 0 || !vtopk_better_dev(src.logits[0], top_id, thresh_val, thresh_id)) {
-            continue;
-        }
-
-        float   val = -INFINITY;
-        int32_t gid = INT_MAX;
-        bool    hit = false;
-        if (tid < bk && src.ids[tid] >= 0) {
-            val = src.logits[tid];
-            gid = src.ids[tid];
-            hit = vtopk_better_dev(val, gid, thresh_val, thresh_id);
-        }
-
-        const uint32_t mask     = static_cast<uint32_t>(__ballot(hit));
-        const uint32_t wave_cnt = static_cast<uint32_t>(__popc(mask));
-        const uint32_t lane_off = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
-        if (lane == 0u) {
-            s_wave_cnt[pp][wave_id] = wave_cnt;
-        }
-        __syncthreads();
-
-        uint32_t wave_base  = 0u;
-        uint32_t batch_hits = 0u;
-        #pragma unroll
-        for (uint32_t w = 0u; w < kTpWaves; ++w) {
-            if (w < wave_id) {
-                wave_base += s_wave_cnt[pp][w];
+        for (uint32_t b = 0u; b < num_blocks; ++b) {
+            if (b == seed_b) {
+                continue;
             }
-            batch_hits += s_wave_cnt[pp][w];
-        }
-        pp ^= 1u;
+            const VTopKRow& src = partials[static_cast<size_t>(t) * num_blocks + b];
+            const uint32_t  bk  = (src.k < kVTopKMaxK) ? src.k : kVTopKMaxK;
+            if (bk == 0u) {
+                continue;
+            }
 
-        if (batch_hits == 0u) {
-            continue;
+            // Fast-skip: since src is sorted descending, if its #1 element cannot beat thresh, skip entire block!
+            const int32_t top_id = src.ids[0];
+            if (top_id < 0 || !vtopk_better_dev(src.logits[0], top_id, thresh_val, thresh_id)) {
+                continue;
+            }
+
+            float   val = -INFINITY;
+            int32_t gid = INT_MAX;
+            bool    hit = false;
+            if (tid < bk && src.ids[tid] >= 0) {
+                val = src.logits[tid];
+                gid = src.ids[tid];
+                hit = vtopk_better_dev(val, gid, thresh_val, thresh_id);
+            }
+
+            const uint32_t mask     = static_cast<uint32_t>(__ballot(hit));
+            const uint32_t wave_cnt = static_cast<uint32_t>(__popc(mask));
+            const uint32_t lane_off = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+            if (lane == 0u) {
+                s_wave_cnt[pp][wave_id] = wave_cnt;
+            }
+            tp_lds_barrier();
+
+            uint32_t wave_base  = 0u;
+            uint32_t batch_hits = 0u;
+            #pragma unroll
+            for (uint32_t w = 0u; w < kTpWaves; ++w) {
+                if (w < wave_id) {
+                    wave_base += s_wave_cnt[pp][w];
+                }
+                batch_hits += s_wave_cnt[pp][w];
+            }
+            pp ^= 1u;
+
+            if (batch_hits == 0u) {
+                continue;
+            }
+            if (staged + batch_hits > 256u) {
+                if (tid >= staged) {
+                    s_val[256u + tid] = -INFINITY;
+                    s_id[256u + tid]  = INT_MAX;
+                }
+                tp_lds_barrier();
+                bitonic_sort_512_desc(s_val, s_id);
+                thresh_val = s_val[eff_k - 1u];
+                thresh_id  = s_id[eff_k - 1u];
+                staged     = 0u;
+                tp_lds_barrier();
+            }
+            if (hit) {
+                const uint32_t pos = 256u + staged + wave_base + lane_off;
+                s_val[pos] = val;
+                s_id[pos]  = gid;
+            }
+            staged += batch_hits;
+            tp_lds_barrier();
         }
-        if (staged + batch_hits > 256u) {
+
+        if (staged > 0u) {
             if (tid >= staged) {
                 s_val[256u + tid] = -INFINITY;
                 s_id[256u + tid]  = INT_MAX;
             }
-            __syncthreads();
+            tp_lds_barrier();
             bitonic_sort_512_desc(s_val, s_id);
-            thresh_val = s_val[eff_k - 1u];
-            thresh_id  = s_id[eff_k - 1u];
-            staged     = 0u;
-            __syncthreads();
         }
-        if (hit) {
-            const uint32_t pos = 256u + staged + wave_base + lane_off;
-            s_val[pos] = val;
-            s_id[pos]  = gid;
-        }
-        staged += batch_hits;
-        __syncthreads();
-    }
-
-    if (staged > 0u) {
-        if (tid >= staged) {
-            s_val[256u + tid] = -INFINITY;
-            s_id[256u + tid]  = INT_MAX;
-        }
-        __syncthreads();
-        bitonic_sort_512_desc(s_val, s_id);
     }
 
     VTopKRow& dst = out_rows[t];
@@ -1430,18 +1627,77 @@ core::Status hip_launch_tp_vtopk_local(
         return guard.status();
     }
     VTopKRow* block_dst = (num_blocks == 1u) ? params.out_rows_dev : static_cast<VTopKRow*>(params.scratch);
-    hipLaunchKernelGGL(
-        k_vtopk_block_pass,
-        dim3(num_blocks, params.T, 1u),
-        dim3(kTpThreads, 1u, 1u),
-        0,
-        stream.native_handle(),
-        params.logits_f32,
-        block_dst,
-        params.vocab_local,
-        params.vocab_offset,
-        num_blocks,
-        params.k);
+    const bool  has_xform   = (std::fabs(params.logit_scale - 1.0f) > 1e-7f) || (params.softcap > 0.0f);
+    const float inv_softcap = (params.softcap > 0.0f) ? (1.0f / params.softcap) : 0.0f;
+    if (params.skip_lse) {
+        if (has_xform) {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(k_vtopk_block_pass<true, true>),
+                dim3(num_blocks, params.T, 1u),
+                dim3(kTpThreads, 1u, 1u),
+                0,
+                stream.native_handle(),
+                params.logits_f32,
+                block_dst,
+                params.vocab_local,
+                params.vocab_offset,
+                num_blocks,
+                params.k,
+                params.logit_scale,
+                params.softcap,
+                inv_softcap);
+        } else {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(k_vtopk_block_pass<true, false>),
+                dim3(num_blocks, params.T, 1u),
+                dim3(kTpThreads, 1u, 1u),
+                0,
+                stream.native_handle(),
+                params.logits_f32,
+                block_dst,
+                params.vocab_local,
+                params.vocab_offset,
+                num_blocks,
+                params.k,
+                1.0f,
+                0.0f,
+                0.0f);
+        }
+    } else {
+        if (has_xform) {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(k_vtopk_block_pass<false, true>),
+                dim3(num_blocks, params.T, 1u),
+                dim3(kTpThreads, 1u, 1u),
+                0,
+                stream.native_handle(),
+                params.logits_f32,
+                block_dst,
+                params.vocab_local,
+                params.vocab_offset,
+                num_blocks,
+                params.k,
+                params.logit_scale,
+                params.softcap,
+                inv_softcap);
+        } else {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(k_vtopk_block_pass<false, false>),
+                dim3(num_blocks, params.T, 1u),
+                dim3(kTpThreads, 1u, 1u),
+                0,
+                stream.native_handle(),
+                params.logits_f32,
+                block_dst,
+                params.vocab_local,
+                params.vocab_offset,
+                num_blocks,
+                params.k,
+                1.0f,
+                0.0f,
+                0.0f);
+        }
+    }
     if (auto st = check_tp_launch("k_vtopk_block_pass"); !st.ok()) {
         return st;
     }

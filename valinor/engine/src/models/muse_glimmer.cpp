@@ -1181,6 +1181,10 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         const uint32_t tap_cap_tokens = (r == 0u) ? max_batch_tokens_ : max_lm_tokens_;
         scratch_b += static_cast<uint64_t>(cfg.tap_layers.size()) *
                      align_up_256(static_cast<uint64_t>(tap_cap_tokens) * sp.hidden_size * sizeof(uint16_t));
+        if (r == 0u) {
+            scratch_b += static_cast<uint64_t>(cfg.tap_layers.size()) *
+                         align_up_256(static_cast<uint64_t>(max_lm_tokens_) * sp.hidden_size * sizeof(uint16_t));
+        }
         // Per-step metadata arrays inside ActivationScratch
         scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sizeof(int32_t)); // active_tokens
         scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sizeof(int32_t)); // positions
@@ -1353,11 +1357,9 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         auto p_gs    = alloc_s(rs.gemm_scratch_b);
         auto p_fs    = alloc_s(rs.fa2_scratch_b);
         auto p_vs    = alloc_s(rs.vtopk_scratch_b);
-        auto p_tok   = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * sizeof(int32_t));
-        auto p_pos   = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * sizeof(int32_t));
-        auto p_tp    = alloc_s(16ull * sizeof(int32_t));
-        auto p_tm    = alloc_s(16ull * sizeof(uint32_t));
-        auto p_dp    = alloc_s(16ull * sizeof(float));
+        // Allocate verify metadata + active_tokens contiguously in ONE 256B-aligned slab so
+        // speculative verify_tree uploads all 5 arrays in a SINGLE hipMemcpyAsync (instead of 5 blits!).
+        auto p_vmeta = alloc_s(1024ull + static_cast<uint64_t>(max_batch_tokens_) * sizeof(int32_t));
         auto p_gm    = alloc_s(static_cast<uint64_t>(max_lm_tokens_) * std::max<uint32_t>(1u, grammar_mask_words_) * sizeof(uint32_t));
         auto p_hist  = alloc_s(static_cast<uint64_t>(std::max<uint32_t>(1u, sp.max_ctx)) * sizeof(int32_t));
         auto p_cs    = alloc_s(16ull * sizeof(int32_t));
@@ -1369,7 +1371,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
 
         if (!p_res.ok() || !p_lent.ok() || !p_hn.ok() || !p_q.ok() || !p_k.ok() || !p_v.ok() || !p_g.ok() ||
             !p_ao.ok() || !p_sub.ok() || !p_sub_f.ok() || !p_ffn.ok() || !p_log.ok() || !p_gs.ok() || !p_fs.ok() ||
-            !p_vs.ok() || !p_tok.ok() || !p_pos.ok() || !p_tp.ok() || !p_tm.ok() || !p_dp.ok() ||
+            !p_vs.ok() || !p_vmeta.ok() ||
             !p_gm.ok() || !p_hist.ok() || !p_cs.ok() || !p_cl.ok() || !p_bsm.ok()) {
             return core::Status::Error(core::ErrorCode::OutOfMemory, "failed to reserve ActivationScratch buffers");
         }
@@ -1411,11 +1413,12 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         rs.gemm_scratch       = p_gs.value();
         rs.fa2_scratch        = p_fs.value();
         rs.vtopk_scratch      = p_vs.value();
-        rs.active_tokens_dev  = static_cast<int32_t*>(p_tok.value());
-        rs.positions_dev      = static_cast<int32_t*>(p_pos.value());
-        rs.tree_parent_dev    = static_cast<int32_t*>(p_tp.value());
-        rs.tree_mask_dev      = static_cast<uint32_t*>(p_tm.value());
-        rs.draft_probs_dev    = static_cast<float*>(p_dp.value());
+        auto* vmeta_base      = static_cast<uint8_t*>(p_vmeta.value());
+        rs.positions_dev      = reinterpret_cast<int32_t*>(vmeta_base + 0u);
+        rs.tree_parent_dev    = reinterpret_cast<int32_t*>(vmeta_base + 256u);
+        rs.tree_mask_dev      = reinterpret_cast<uint32_t*>(vmeta_base + 512u);
+        rs.draft_probs_dev    = reinterpret_cast<float*>(vmeta_base + 768u);
+        rs.active_tokens_dev  = reinterpret_cast<int32_t*>(vmeta_base + 1024u);
         rs.grammar_mask_dev   = static_cast<uint32_t*>(p_gm.value());
         rs.history_tokens_dev = static_cast<int32_t*>(p_hist.value());
         rs.compact_slots_dev     = static_cast<int32_t*>(p_cs.value());
@@ -1450,6 +1453,14 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             auto pt = alloc_s(static_cast<uint64_t>(tap_cap_tokens) * sp.hidden_size * sizeof(uint16_t));
             if (!pt.ok()) return pt.status();
             rs.tap_bufs_f16.push_back(pt.value());
+        }
+        if (r == 0u) {
+            rs.header_tap_bufs_f16.reserve(cfg.tap_layers.size());
+            for (size_t ti = 0; ti < cfg.tap_layers.size(); ++ti) {
+                auto pt = alloc_s(static_cast<uint64_t>(max_lm_tokens_) * sp.hidden_size * sizeof(uint16_t));
+                if (!pt.ok()) return pt.status();
+                rs.header_tap_bufs_f16.push_back(pt.value());
+            }
         }
         rs.arena.lock_decode_scratch();
 
@@ -2019,9 +2030,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     last_prefill_nkv_bucket_     = 0u;
     last_prefill_fitted_ubatch_  = 0u;
     spec_prefill_evict_cycles_   = 0u;
-    pending_prefill_tap_tokens_  = 0u;
-    pending_prefill_tap_seq_id_  = 0u;
-    pending_drafter_restore_     = false;
+    clear_pending_taps();
     if (!ranks_.empty()) {
         prefill_scratch_cfg_ = runtime::build_dense_prefill_scratch_config(
             spec_.hidden_size,
@@ -2045,10 +2054,15 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         static_cast<size_t>(max_lm_tokens_) * std::max<size_t>(1u, grammar_mask_words_),
         0xFFFFFFFFu);
     rank0_tap_ptrs_cache_.clear();
+    rank0_header_tap_ptrs_cache_.clear();
     if (!ranks_.empty()) {
         rank0_tap_ptrs_cache_.reserve(ranks_[0].tap_bufs_f16.size());
         for (void* p : ranks_[0].tap_bufs_f16) {
             rank0_tap_ptrs_cache_.push_back(p);
+        }
+        rank0_header_tap_ptrs_cache_.reserve(ranks_[0].header_tap_bufs_f16.size());
+        for (void* p : ranks_[0].header_tap_bufs_f16) {
+            rank0_header_tap_ptrs_cache_.push_back(p);
         }
     }
 
@@ -2173,7 +2187,8 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
     uint32_t history_len,
     bool has_grammar_mask,
     uint32_t grammar_stride_words,
-    uint64_t step_seq) {
+    uint64_t step_seq,
+    bool use_header_tap_bufs) {
     const auto& stream = tp_world_.stream(rs.rank);
     const runtime::StepParams* sp_dev = use_step_params ? rs.step_params.device_ptr() : nullptr;
     bench::RooflineProfiler* prof = roofline_profiler_.is_enabled() ? &roofline_profiler_ : nullptr;
@@ -2233,10 +2248,15 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
         ain.n_kv            = n_kv;
         ain.pos_base        = pos_base;
         // Identical max_n_kv_hint in graph & --no-graphs guarantees bit-identical split-KV reduction!
+        // For short KV (<= 512), 1-split 1-head/WG k_paged_fa2_decode_wmma (32 WGs x 4 waves) eliminates
+        // k_paged_fa2_merge + inter-kernel barrier across all 52 layers (keyed into graph_aux bit 3!).
+        const bool short_kv_fa2 = (T >= 8u && T <= 16u && n_kv <= 192u);
         ain.max_n_kv_hint       = (T <= 16u) ? spec_.max_ctx : 0u;
         ain.split_k_override    = gemm_split_k_override_;
-        ain.fa2_splits_override = select_wmma_fa2_splits(
-            T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+        ain.fa2_splits_override = short_kv_fa2
+                                      ? 1u
+                                      : select_wmma_fa2_splits(
+                                            T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler         = prof;
 
@@ -2274,7 +2294,10 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
             auto tap_it = tap_layer_to_slot_.find(step.layer_idx);
             if (tap_it != tap_layer_to_slot_.end() &&
                 step.iter + 1u >= (spec_.loop_config.is_active() ? spec_.loop_config.loop_count : 1u)) {
-                tap_f16 = rs.tap_bufs_f16[tap_it->second];
+                const bool use_hdr = use_header_tap_bufs && (T <= max_lm_tokens_) &&
+                                     (tap_it->second < rs.header_tap_bufs_f16.size());
+                tap_f16 = use_hdr ? rs.header_tap_bufs_f16[tap_it->second]
+                                  : rs.tap_bufs_f16[tap_it->second];
             }
         }
         blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
@@ -2309,9 +2332,11 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
     lmin.step_params_dev      = sp_dev;
     lmin.grammar_bitmask_dev  = has_grammar_mask ? rs.grammar_mask_dev : nullptr;
     lmin.bitmask_stride_words = grammar_stride_words;
-    lmin.T                    = T_lm;
-    lmin.skip_norm           = true; // Already fused into final layer's k_m_turn!
-    lmin.split_k_override    = gemm_split_k_override_;
+    const bool verify_sample = is_tree_verify || (n_tree_nodes > 1u);
+    lmin.T                      = T_lm;
+    lmin.skip_norm              = true; // Already fused into final layer's k_m_turn!
+    lmin.preserve_scaled_logits = load_cfg_.capture_full_logits || !verify_sample;
+    lmin.split_k_override       = gemm_split_k_override_;
     lmin.lora_hook           = load_cfg_.lora_hook;
     lmin.profiler            = prof;
 
@@ -2322,15 +2347,15 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
     // 5. On-GPU DFS Rejection + Gumbel-Max Sampler -> CoherentMailbox (zero hipStreamSynchronize!)
     kernels::DfsSampleParams sp{};
     sp.vtopk_dev          = rs.vtopk_local_pinned.device_as<const kernels::VTopKRow>();
-    sp.draft_tokens_dev   = is_tree_verify ? rs.active_tokens_dev : nullptr;
-    sp.tree_parent_dev    = is_tree_verify ? rs.tree_parent_dev : nullptr;
-    sp.draft_probs_dev    = is_tree_verify ? rs.draft_probs_dev : nullptr;
+    sp.draft_tokens_dev   = verify_sample ? (rs.active_tokens_dev + lm_tok_offset) : nullptr;
+    sp.tree_parent_dev    = verify_sample ? rs.tree_parent_dev : nullptr;
+    sp.draft_probs_dev    = verify_sample ? rs.draft_probs_dev : nullptr;
     sp.history_tokens_dev = (history_len > 0u) ? rs.history_tokens_dev : nullptr;
     sp.step_params_dev    = sp_dev;
     sp.mailbox_dev        = mailbox_.device_ptr();
     sp.step_seq           = step_seq;
     sp.T                  = T_lm;
-    sp.n_nodes            = is_tree_verify ? n_tree_nodes : 1u;
+    sp.n_nodes            = verify_sample ? n_tree_nodes : 1u;
     sp.history_len        = history_len;
     sp.temperature        = sampling.temperature;
     sp.top_k              = sampling.top_k;
@@ -2528,12 +2553,13 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
     bool has_grammar_mask,
     uint32_t grammar_stride_words,
     uint32_t graph_aux,
-    uint64_t step_seq) {
+    uint64_t step_seq,
+    bool use_header_tap_bufs) {
 #if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
     (void)rs; (void)T; (void)T_lm; (void)pos_base; (void)n_kv; (void)allow_static_graph;
     (void)run_lm_head; (void)is_tree_verify; (void)n_tree_nodes; (void)capture_taps;
     (void)sampling; (void)history_len; (void)has_grammar_mask; (void)grammar_stride_words;
-    (void)graph_aux; (void)step_seq;
+    (void)graph_aux; (void)step_seq; (void)use_header_tap_bufs;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
 #else
     auto dg = runtime::HipDeviceGuard::make(rs.device_id);
@@ -2614,7 +2640,10 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
             auto tap_it = tap_layer_to_slot_.find(step.layer_idx);
             if (tap_it != tap_layer_to_slot_.end() &&
                 step.iter + 1u >= (spec_.loop_config.is_active() ? spec_.loop_config.loop_count : 1u)) {
-                tap_f16 = rs.tap_bufs_f16[tap_it->second];
+                const bool use_hdr = use_header_tap_bufs && (T <= max_lm_tokens_) &&
+                                     (tap_it->second < rs.header_tap_bufs_f16.size());
+                tap_f16 = use_hdr ? rs.header_tap_bufs_f16[tap_it->second]
+                                  : rs.tap_bufs_f16[tap_it->second];
             }
         }
         blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
@@ -2644,10 +2673,13 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
         ain.T                   = T;
         ain.n_kv                = n_kv;
         ain.pos_base            = pos_base;
+        const bool short_kv_fa2 = (T >= 8u && T <= 16u && n_kv <= 192u);
         ain.max_n_kv_hint       = (T <= 16u) ? spec_.max_ctx : 0u;
         ain.split_k_override    = gemm_split_k_override_;
-        ain.fa2_splits_override = select_wmma_fa2_splits(
-            T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+        ain.fa2_splits_override = short_kv_fa2
+                                      ? 1u
+                                      : select_wmma_fa2_splits(
+                                            T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
 
@@ -2663,7 +2695,11 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
             st, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T, sp_dev);
     };
 
-    const uint32_t seg_verify_aux = (is_tree_verify ? 1u : 0u) | ((n_slots & 3u) << 1u);
+    const bool     short_kv_seg   = (T >= 8u && T <= 16u && n_kv <= 192u);
+    const uint32_t seg_verify_aux = (is_tree_verify ? 1u : 0u) |
+                                    ((n_slots & 3u) << 1u) |
+                                    (short_kv_seg ? 8u : 0u) |
+                                    (use_header_tap_bufs ? 16u : 0u);
 
     // Execute K overlapped segments: [Pre-segment k] -> wait(dma_done[slot]) -> [FFN k] -> record(compute_done[slot]) -> H2D(k + n_slots)
     for (uint32_t k = 0u; k < K; ++k) {
@@ -2811,9 +2847,11 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
         lmin.step_params_dev      = sp_dev;
         lmin.grammar_bitmask_dev  = has_grammar_mask ? rs.grammar_mask_dev : nullptr;
         lmin.bitmask_stride_words = grammar_stride_words;
-        lmin.T                    = T_lm;
-        lmin.skip_norm            = true;
-        lmin.split_k_override     = gemm_split_k_override_;
+        const bool verify_sample = is_tree_verify || (n_tree_nodes > 1u);
+        lmin.T                      = T_lm;
+        lmin.skip_norm              = true;
+        lmin.preserve_scaled_logits = load_cfg_.capture_full_logits || !verify_sample;
+        lmin.split_k_override       = gemm_split_k_override_;
         lmin.lora_hook            = load_cfg_.lora_hook;
         lmin.profiler             = prof;
 
@@ -2823,15 +2861,15 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
 
         kernels::DfsSampleParams sp{};
         sp.vtopk_dev          = rs.vtopk_local_pinned.device_as<const kernels::VTopKRow>();
-        sp.draft_tokens_dev   = is_tree_verify ? rs.active_tokens_dev : nullptr;
-        sp.tree_parent_dev    = is_tree_verify ? rs.tree_parent_dev : nullptr;
-        sp.draft_probs_dev    = is_tree_verify ? rs.draft_probs_dev : nullptr;
+        sp.draft_tokens_dev   = verify_sample ? (rs.active_tokens_dev + lm_tok_offset) : nullptr;
+        sp.tree_parent_dev    = verify_sample ? rs.tree_parent_dev : nullptr;
+        sp.draft_probs_dev    = verify_sample ? rs.draft_probs_dev : nullptr;
         sp.history_tokens_dev = (history_len > 0u) ? rs.history_tokens_dev : nullptr;
         sp.step_params_dev    = sp_dev;
         sp.mailbox_dev        = mailbox_.device_ptr();
         sp.step_seq           = step_seq;
         sp.T                  = T_lm;
-        sp.n_nodes            = is_tree_verify ? n_tree_nodes : 1u;
+        sp.n_nodes            = verify_sample ? n_tree_nodes : 1u;
         sp.history_len        = history_len;
         sp.temperature        = sampling.temperature;
         sp.top_k              = sampling.top_k;
@@ -2912,17 +2950,21 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
     bool capture_taps,
     std::span<const uint32_t> grammar_bitmask,
     std::span<const int32_t> history_tokens,
-    StepOutput& out_step) {
+    StepOutput& out_step,
+    bool use_header_tap_bufs) {
 #if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
     (void)seq_id; (void)tokens; (void)write_slots; (void)full_bt; (void)swa_bt;
     (void)start_pos; (void)n_kv_total; (void)sampling; (void)use_static_graph;
     (void)run_lm_head; (void)is_tree_verify; (void)tree_opt; (void)capture_taps;
-    (void)grammar_bitmask; (void)history_tokens; (void)out_step;
+    (void)grammar_bitmask; (void)history_tokens; (void)out_step; (void)use_header_tap_bufs;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
 #else
-    const uint32_t T            = static_cast<uint32_t>(tokens.size());
-    const uint32_t T_lm         = run_lm_head ? (is_tree_verify ? T : 1u) : 0u;
-    const uint32_t n_tree_nodes = (is_tree_verify && tree_opt != nullptr) ? tree_opt->n_nodes : 1u;
+    const uint32_t T              = static_cast<uint32_t>(tokens.size());
+    const bool     has_tail_chain = (!is_tree_verify && run_lm_head && tree_opt != nullptr &&
+                                     tree_opt->n_nodes > 1u && tree_opt->n_nodes <= T);
+    const bool     verify_sample  = is_tree_verify || has_tail_chain;
+    const uint32_t T_lm           = run_lm_head ? (is_tree_verify ? T : (has_tail_chain ? tree_opt->n_nodes : 1u)) : 0u;
+    const uint32_t n_tree_nodes   = (verify_sample && tree_opt != nullptr) ? tree_opt->n_nodes : 1u;
     const uint64_t next_seq     = run_lm_head ? (++step_seq_) : step_seq_;
     const bool     has_grammar  = !grammar_bitmask.empty();
     const uint32_t hist_len     = static_cast<uint32_t>(std::min<size_t>(history_tokens.size(), spec_.max_ctx));
@@ -2971,24 +3013,38 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                 return core::Status::Ok();
             };
 
-            if (auto c = copy_h2d(rs.active_tokens_dev, tokens.data(), T * sizeof(int32_t)); !c.ok()) return c;
-
             if (is_tree_verify && tree_opt != nullptr) {
+                // Single contiguous 1024 + T*4 byte H2D upload (collapses 5 copyBuffer blits -> 1!)
                 std::array<int32_t, DraftTree::kMaxNodes> pos_arr{};
                 for (uint32_t i = 0u; i < T; ++i) {
                     pos_arr[i] = static_cast<int32_t>(start_pos + ((i < tree_opt->n_nodes) ? tree_opt->depths[i] : 0u));
                 }
-                if (auto c = copy_h2d(rs.positions_dev, pos_arr.data(), T * sizeof(int32_t)); !c.ok()) return c;
-                if (auto c = copy_h2d(rs.tree_parent_dev, tree_opt->parents.data(), T * sizeof(int32_t)); !c.ok()) return c;
-                if (auto c = copy_h2d(rs.tree_mask_dev, tree_opt->tree_masks.data(), T * sizeof(uint32_t)); !c.ok()) return c;
-                if (auto c = copy_h2d(rs.draft_probs_dev, tree_opt->draft_probs.data(), T * sizeof(float)); !c.ok()) return c;
+                const size_t tok_bytes = T * sizeof(int32_t);
+                std::memcpy(cur_h + 0u,    pos_arr.data(),               tok_bytes);
+                std::memcpy(cur_h + 256u,  tree_opt->parents.data(),     tok_bytes);
+                std::memcpy(cur_h + 512u,  tree_opt->tree_masks.data(),  T * sizeof(uint32_t));
+                std::memcpy(cur_h + 768u,  tree_opt->draft_probs.data(), T * sizeof(float));
+                std::memcpy(cur_h + 1024u, tokens.data(),                tok_bytes);
+                const size_t packed_bytes = 1024u + tok_bytes;
+                hipError_t err = hipMemcpyAsync(
+                    rs.positions_dev, cur_h, packed_bytes, hipMemcpyHostToDevice, stream.native_handle());
+                cur_h += align_up_256(packed_bytes);
+                if (err != hipSuccess) {
+                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                }
+            } else {
+                if (auto c = copy_h2d(rs.active_tokens_dev, tokens.data(), T * sizeof(int32_t)); !c.ok()) return c;
+                if (has_tail_chain) {
+                    if (auto c = copy_h2d(rs.tree_parent_dev, tree_opt->parents.data(), n_tree_nodes * sizeof(int32_t)); !c.ok()) return c;
+                    if (auto c = copy_h2d(rs.draft_probs_dev, tree_opt->draft_probs.data(), n_tree_nodes * sizeof(float)); !c.ok()) return c;
+                }
             }
             if (has_grammar) {
                 const size_t max_gw = static_cast<size_t>(max_lm_tokens_) * grammar_mask_words_;
                 const size_t gw     = std::min<size_t>(grammar_bitmask.size(), max_gw);
                 if (auto c = copy_h2d(rs.grammar_mask_dev, grammar_bitmask.data(), gw * sizeof(uint32_t)); !c.ok()) return c;
             }
-            if (hist_len > 0u) {
+            if (hist_len > 0u && has_penalties) {
                 if (auto c = copy_h2d(rs.history_tokens_dev, history_tokens.data(), hist_len * sizeof(int32_t)); !c.ok()) return c;
             }
 
@@ -3012,12 +3068,12 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             sp->rng_seed           = sampling.rng_seed;
             sp->rng_counter        = sampling.rng_counter;
             sp->use_grammar_mask   = has_grammar ? 1u : 0u;
-            sp->draft_n_nodes      = is_tree_verify ? n_tree_nodes : 1u;
+            sp->draft_n_nodes      = verify_sample ? n_tree_nodes : 1u;
             sp->kv_block_table_dev = rs.kv_pools.full_block_table_dev();
             sp->kv_write_slots_dev = rs.kv_pools.write_slots_dev();
             sp->kv_seq_lens_dev    = nullptr;
             sp->active_tokens_dev  = rs.active_tokens_dev;
-            sp->tree_parent_dev    = is_tree_verify ? rs.tree_parent_dev : nullptr;
+            sp->tree_parent_dev    = verify_sample ? rs.tree_parent_dev : nullptr;
             sp->tree_mask_dev      = is_tree_verify ? rs.tree_mask_dev : nullptr;
             sp->grammar_mask_dev   = has_grammar ? rs.grammar_mask_dev : nullptr;
             sp->mailbox_dev        = mailbox_.device_ptr();
@@ -3042,9 +3098,12 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
          grammar_bitmask.size() >= static_cast<size_t>(T_lm) * grammar_mask_words_)
             ? grammar_mask_words_
             : 0u;
+    const bool short_kv_fa2 = (T >= 8u && T <= 16u && n_kv_total <= 192u);
     const uint32_t graph_aux =
         (has_grammar ? 1u : 0u) |
-        ((grammar_stride_words > 0u) ? 2u : 0u);
+        ((grammar_stride_words > 0u) ? 2u : 0u) |
+        (short_kv_fa2 ? 8u : 0u) |
+        (use_header_tap_bufs ? 16u : 0u);
     const bool profiling          = roofline_profiler_.is_enabled();
     const bool allow_static_graph =
         use_static_graph && run_lm_head && !has_penalties && !profiling && active_image_embeddings_.empty();
@@ -3064,7 +3123,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     rs, T, T_lm, start_pos, n_kv_total,
                     allow_static_graph, run_lm_head, is_tree_verify, n_tree_nodes,
                     capture_taps, sampling, hist_len, has_grammar,
-                    grammar_stride_words, graph_aux, next_seq); !st.ok()) {
+                    grammar_stride_words, graph_aux, next_seq, use_header_tap_bufs); !st.ok()) {
                 return st;
             }
         } else if (allow_static_graph) {
@@ -3078,7 +3137,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             rs, T, T_lm, start_pos, n_kv_total,
                             true, true, is_tree_verify, n_tree_nodes,
                             capture_taps, sampling, hist_len, has_grammar,
-                            grammar_stride_words, next_seq);
+                            grammar_stride_words, next_seq, use_header_tap_bufs);
                     }); !st.ok()) {
                 return st;
             }
@@ -3087,7 +3146,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     rs, T, T_lm, start_pos, n_kv_total,
                     true, run_lm_head, is_tree_verify, n_tree_nodes,
                     capture_taps, sampling, hist_len, has_grammar,
-                    grammar_stride_words, next_seq); !st.ok()) {
+                    grammar_stride_words, next_seq, use_header_tap_bufs); !st.ok()) {
                 return st;
             }
         }
@@ -3108,7 +3167,10 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             //   - When !graph_ok (prefill / --no-graphs / profiling): per-layer posted BAR1 P2P with HipEvents.
             const bool graph_ok =
                 use_static_graph && run_lm_head && !profiling && !has_penalties && active_image_embeddings_.empty();
-            const uint32_t seg_aux = is_tree_verify ? 1u : 0u;
+            const uint32_t seg_aux =
+                (is_tree_verify ? 1u : 0u) |
+                (short_kv_fa2 ? 8u : 0u) |
+                (use_header_tap_bufs ? 16u : 0u);
             const size_t lm_tok_offset = (T > T_lm) ? static_cast<size_t>(T - T_lm) : 0u;
 
             bool launched_whole_tp2 = false;
@@ -3177,8 +3239,10 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             ain.pos_base            = start_pos;
                             ain.max_n_kv_hint       = spec_.max_ctx;
                             ain.split_k_override    = gemm_split_k_override_;
-                            ain.fa2_splits_override = select_wmma_fa2_splits(
-                                T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+                            ain.fa2_splits_override = short_kv_fa2
+                                                          ? 1u
+                                                          : select_wmma_fa2_splits(
+                                                                T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
                             ain.lora_hook           = load_cfg_.lora_hook;
                             ain.profiler            = nullptr;
                             if (auto lcst = emit_loop_conditioning_before_step(rs, st, s, T); !lcst.ok()) {
@@ -3250,7 +3314,10 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                 auto tap_it = tap_layer_to_slot_.find(step.layer_idx);
                                 if (tap_it != tap_layer_to_slot_.end() &&
                                     step.iter + 1u >= (spec_.loop_config.is_active() ? spec_.loop_config.loop_count : 1u)) {
-                                    tap_f16 = rs.tap_bufs_f16[tap_it->second];
+                                    const bool use_hdr = use_header_tap_bufs && (r == 0u) && (T <= max_lm_tokens_) &&
+                                                         (tap_it->second < rs.header_tap_bufs_f16.size());
+                                    tap_f16 = use_hdr ? rs.header_tap_bufs_f16[tap_it->second]
+                                                      : rs.tap_bufs_f16[tap_it->second];
                                 }
                             }
                             blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
@@ -3279,9 +3346,10 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         lmin.step_params_dev      = sp_dev;
                         lmin.grammar_bitmask_dev  = has_grammar ? rs.grammar_mask_dev : nullptr;
                         lmin.bitmask_stride_words = grammar_stride_words;
-                        lmin.T                    = T_lm;
-                        lmin.skip_norm            = true;
-                        lmin.split_k_override     = gemm_split_k_override_;
+                        lmin.T                      = T_lm;
+                        lmin.skip_norm              = true;
+                        lmin.preserve_scaled_logits = load_cfg_.capture_full_logits || !verify_sample;
+                        lmin.split_k_override       = gemm_split_k_override_;
                         lmin.lora_hook            = load_cfg_.lora_hook;
                         lmin.profiler             = nullptr;
                         return rs.lm_head.forward_local_logits_and_vtopk(st, lmin);
@@ -3343,7 +3411,10 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             auto tap_it = tap_layer_to_slot_.find(prev_step.layer_idx);
                             if (tap_it != tap_layer_to_slot_.end() &&
                                 prev_step.iter + 1u >= (spec_.loop_config.is_active() ? spec_.loop_config.loop_count : 1u)) {
-                                tap_f16 = rs.tap_bufs_f16[tap_it->second];
+                                const bool use_hdr = use_header_tap_bufs && (r == 0u) && (T <= max_lm_tokens_) &&
+                                                     (tap_it->second < rs.header_tap_bufs_f16.size());
+                                tap_f16 = use_hdr ? rs.header_tap_bufs_f16[tap_it->second]
+                                                  : rs.tap_bufs_f16[tap_it->second];
                             }
                         }
                         blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
@@ -3386,8 +3457,10 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     ain.pos_base         = start_pos;
                     ain.max_n_kv_hint       = (T <= 16u) ? spec_.max_ctx : 0u;
                     ain.split_k_override    = gemm_split_k_override_;
-                    ain.fa2_splits_override = select_wmma_fa2_splits(
-                        T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+                    ain.fa2_splits_override = short_kv_fa2
+                                                  ? 1u
+                                                  : select_wmma_fa2_splits(
+                                                        T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
                     ain.lora_hook           = load_cfg_.lora_hook;
                     ain.profiler         = rprof;
                     if (auto lcst = emit_loop_conditioning_before_step(rs, st, s, T); !lcst.ok()) {
@@ -3508,7 +3581,10 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         auto tap_it = tap_layer_to_slot_.find(last_step.layer_idx);
                         if (tap_it != tap_layer_to_slot_.end() &&
                             last_step.iter + 1u >= (spec_.loop_config.is_active() ? spec_.loop_config.loop_count : 1u)) {
-                            tap_f16 = rs.tap_bufs_f16[tap_it->second];
+                            const bool use_hdr = use_header_tap_bufs && (r == 0u) && (T <= max_lm_tokens_) &&
+                                                 (tap_it->second < rs.header_tap_bufs_f16.size());
+                            tap_f16 = use_hdr ? rs.header_tap_bufs_f16[tap_it->second]
+                                              : rs.tap_bufs_f16[tap_it->second];
                         }
                     }
                     blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
@@ -3535,9 +3611,10 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     lmin.step_params_dev      = rs.step_params.device_ptr();
                     lmin.grammar_bitmask_dev  = has_grammar ? rs.grammar_mask_dev : nullptr;
                     lmin.bitmask_stride_words = grammar_stride_words;
-                    lmin.T                    = T_lm;
-                    lmin.skip_norm            = true;
-                    lmin.split_k_override     = gemm_split_k_override_;
+                    lmin.T                      = T_lm;
+                    lmin.skip_norm              = true;
+                    lmin.preserve_scaled_logits = load_cfg_.capture_full_logits || !verify_sample;
+                    lmin.split_k_override       = gemm_split_k_override_;
                     lmin.lora_hook            = load_cfg_.lora_hook;
                     lmin.profiler             = rprof;
                     return rs.lm_head.forward_local_logits_and_vtopk(st, lmin);
@@ -3572,15 +3649,15 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                 }
                 kernels::DfsSampleParams sp{};
                 sp.vtopk_dev          = vtopk_merged_pinned_.device_as<const kernels::VTopKRow>();
-                sp.draft_tokens_dev   = is_tree_verify ? ranks_[0].active_tokens_dev : nullptr;
-                sp.tree_parent_dev    = is_tree_verify ? ranks_[0].tree_parent_dev : nullptr;
-                sp.draft_probs_dev    = is_tree_verify ? ranks_[0].draft_probs_dev : nullptr;
+                sp.draft_tokens_dev   = verify_sample ? (ranks_[0].active_tokens_dev + lm_tok_offset) : nullptr;
+                sp.tree_parent_dev    = verify_sample ? ranks_[0].tree_parent_dev : nullptr;
+                sp.draft_probs_dev    = verify_sample ? ranks_[0].draft_probs_dev : nullptr;
                 sp.history_tokens_dev = (hist_len > 0u) ? ranks_[0].history_tokens_dev : nullptr;
                 sp.step_params_dev    = ranks_[0].step_params.device_ptr();
                 sp.mailbox_dev        = mailbox_.device_ptr();
                 sp.step_seq           = next_seq;
                 sp.T                  = T_lm;
-                sp.n_nodes            = is_tree_verify ? n_tree_nodes : 1u;
+                sp.n_nodes            = verify_sample ? n_tree_nodes : 1u;
                 sp.history_len        = hist_len;
                 sp.temperature        = sampling.temperature;
                 sp.top_k              = sampling.top_k;
@@ -3675,8 +3752,10 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         ain.pos_base         = start_pos;
                         ain.max_n_kv_hint       = (T <= 16u) ? spec_.max_ctx : 0u;
                         ain.split_k_override    = gemm_split_k_override_;
-                        ain.fa2_splits_override = select_wmma_fa2_splits(
-                            T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+                        ain.fa2_splits_override = short_kv_fa2
+                                                      ? 1u
+                                                      : select_wmma_fa2_splits(
+                                                            T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
                         ain.lora_hook           = load_cfg_.lora_hook;
                         ain.profiler         = rprof;
                         if (auto lcst = emit_loop_conditioning_before_step(rs, strm, s, T); !lcst.ok()) {
@@ -3688,7 +3767,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         const runtime::GraphKey key{
                             kGraphTagTpSegAttnBase + static_cast<uint32_t>(s),
                             T,
-                            is_tree_verify ? 1u : 0u};
+                            (is_tree_verify ? 1u : 0u) | (short_kv_fa2 ? 8u : 0u)};
                         return rs.graph_cache.execute_or_capture(key, tp_world_.stream(r), run_attn);
                     }
                     return run_attn(tp_world_.stream(r));
@@ -3759,7 +3838,10 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         auto tap_it = tap_layer_to_slot_.find(step.layer_idx);
                         if (tap_it != tap_layer_to_slot_.end() &&
                             step.iter + 1u >= (spec_.loop_config.is_active() ? spec_.loop_config.loop_count : 1u)) {
-                            tap_f16 = rs.tap_bufs_f16[tap_it->second];
+                            const bool use_hdr = use_header_tap_bufs && (r == 0u) && (T <= max_lm_tokens_) &&
+                                                 (tap_it->second < rs.header_tap_bufs_f16.size());
+                            tap_f16 = use_hdr ? rs.header_tap_bufs_f16[tap_it->second]
+                                              : rs.tap_bufs_f16[tap_it->second];
                         }
                     }
                     blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
@@ -3794,11 +3876,12 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         lmin.step_params_dev      = rs.step_params.device_ptr();
                         lmin.grammar_bitmask_dev  = has_grammar ? rs.grammar_mask_dev : nullptr;
                         lmin.bitmask_stride_words = grammar_stride_words;
-                        lmin.T                    = T_lm;
-                        lmin.skip_norm           = true;
-                        lmin.split_k_override    = gemm_split_k_override_;
-                        lmin.lora_hook           = load_cfg_.lora_hook;
-                        lmin.profiler            = rprof;
+                        lmin.T                      = T_lm;
+                        lmin.skip_norm              = true;
+                        lmin.preserve_scaled_logits = load_cfg_.capture_full_logits || !verify_sample;
+                        lmin.split_k_override       = gemm_split_k_override_;
+                        lmin.lora_hook              = load_cfg_.lora_hook;
+                        lmin.profiler               = rprof;
                         return rs.lm_head.forward_local_logits_and_vtopk(strm, lmin);
                     };
                     if (use_static_graph && !profiling) {
@@ -3825,15 +3908,15 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             }
             kernels::DfsSampleParams sp{};
             sp.vtopk_dev          = vtopk_merged_pinned_.device_as<const kernels::VTopKRow>();
-            sp.draft_tokens_dev   = is_tree_verify ? ranks_[0].active_tokens_dev : nullptr;
-            sp.tree_parent_dev    = is_tree_verify ? ranks_[0].tree_parent_dev : nullptr;
-            sp.draft_probs_dev    = is_tree_verify ? ranks_[0].draft_probs_dev : nullptr;
+            sp.draft_tokens_dev   = verify_sample ? (ranks_[0].active_tokens_dev + lm_tok_offset) : nullptr;
+            sp.tree_parent_dev    = verify_sample ? ranks_[0].tree_parent_dev : nullptr;
+            sp.draft_probs_dev    = verify_sample ? ranks_[0].draft_probs_dev : nullptr;
             sp.history_tokens_dev = (hist_len > 0u) ? ranks_[0].history_tokens_dev : nullptr;
             sp.step_params_dev    = ranks_[0].step_params.device_ptr();
             sp.mailbox_dev        = mailbox_.device_ptr();
             sp.step_seq           = next_seq;
             sp.T                  = T_lm;
-            sp.n_nodes            = is_tree_verify ? n_tree_nodes : 1u;
+            sp.n_nodes            = verify_sample ? n_tree_nodes : 1u;
             sp.history_len        = hist_len;
             sp.temperature        = sampling.temperature;
             sp.top_k              = sampling.top_k;
@@ -4121,6 +4204,8 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
 
     pending_prefill_tap_tokens_ = 0u;
     pending_prefill_tap_seq_id_ = 0u;
+    pending_header_tap_count_   = 0u;
+    pending_header_tap_seq_id_  = 0u;
 
     const bool use_drafter = req.capture_taps && (drafter_ != nullptr);
     const bool drafter_wants_taps =
@@ -4143,6 +4228,15 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
     const uint32_t drafter_win =
         use_drafter ? std::max<uint32_t>(1u, drafter_->tap_tail_window()) : 2048u;
     const uint32_t uncached = total_len - prefix_matched;
+    const uint32_t hdr_len = static_cast<uint32_t>(req.speculative_header_tokens.size());
+    const bool can_fuse_hdr =
+        (hdr_len > 0u) &&
+        (hdr_len < DraftTree::kMaxNodes) &&
+        (hdr_len + 1u <= max_lm_tokens_) &&
+        req.grammar_bitmask.empty() &&
+        !load_cfg_.capture_full_logits &&
+        (total_len + hdr_len <= spec_.max_ctx) &&
+        (max_batch_tokens_ > hdr_len);
     uint32_t tail_len = 0u;
     if (do_evict && uncached > 1u) {
         // Real long prompts (> drafter_win, e.g. >= 16K) capture only the final drafter_win (2048) tail;
@@ -4152,6 +4246,11 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
                        : std::min<uint32_t>(max_lm_tokens_, std::max<uint32_t>(1u, uncached / 2u));
     } else if (want_tail_taps) {
         tail_len = std::min<uint32_t>(uncached, drafter_win);
+    }
+    if (can_fuse_hdr && tail_len > 0u && uncached > max_batch_tokens_) {
+        // Reserve hdr_len slots inside the final tail chunk so causal header verification
+        // piggybacks on the final prefill pass with ZERO extra chunks or forward passes!
+        tail_len = std::min<uint32_t>(tail_len, max_batch_tokens_ - hdr_len);
     }
     const uint32_t tail_start = total_len - tail_len;
 
@@ -4167,6 +4266,7 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
     }
 
     uint32_t cursor = prefix_matched;
+    uint32_t verified_hdr_count = 0u;
     while (cursor < total_len) {
         const bool in_tail     = (tail_len > 0u) && (cursor >= tail_start);
         const uint32_t rem_seg = (!in_tail && tail_len > 0u) ? (tail_start - cursor) : (total_len - cursor);
@@ -4184,14 +4284,19 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
         const uint32_t chunk         = kv_manager_.config().max_safe_prefill_chunk(
             cursor, std::min<uint32_t>(max_lim, rem_seg));
         const bool is_last_chunk     = (cursor + chunk == total_len);
+        const bool use_fused_hdr     =
+            is_last_chunk && can_fuse_hdr &&
+            (chunk + hdr_len <= max_lim) &&
+            (kv_manager_.config().max_safe_prefill_chunk(cursor, chunk + hdr_len) == chunk + hdr_len);
+        const uint32_t exec_chunk    = use_fused_hdr ? (chunk + hdr_len) : chunk;
         const bool skip_non_tail_tap = !in_tail && (load_cfg_.spec_skip_prefill_taps || do_evict);
         const bool capture_this_chunk =
-            want_tail_taps && !skip_non_tail_tap && (chunk <= max_batch_tokens_);
+            want_tail_taps && !skip_non_tail_tap && (exec_chunk <= max_batch_tokens_);
         if (want_tail_taps && skip_non_tail_tap) {
             ++prefill_taps_skipped_chunks_;
         }
 
-        auto alloc = kv_manager_.allocate_slots(req.seq_id, chunk);
+        auto alloc = kv_manager_.allocate_slots(req.seq_id, exec_chunk);
         if (!alloc.ok()) {
             return alloc.status();
         }
@@ -4210,9 +4315,37 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
         active_image_embeddings_    = req.image_embeddings;
         active_chunk_prompt_offset_ = cursor;
 
+        std::vector<int32_t> fused_tokens;
+        DraftTree            hdr_chain{};
+        std::span<const int32_t> exec_tokens = req.tokens.subspan(cursor, chunk);
+        const DraftTree*         tail_tree   = nullptr;
+        if (use_fused_hdr) {
+            fused_tokens.reserve(exec_chunk);
+            fused_tokens.insert(fused_tokens.end(), exec_tokens.begin(), exec_tokens.end());
+            fused_tokens.insert(
+                fused_tokens.end(),
+                req.speculative_header_tokens.begin(),
+                req.speculative_header_tokens.end());
+            exec_tokens = fused_tokens;
+
+            hdr_chain.n_nodes        = hdr_len + 1u;
+            hdr_chain.pad_to         = hdr_len + 1u;
+            hdr_chain.tokens[0]      = req.tokens[total_len - 1u];
+            hdr_chain.parents[0]     = -1;
+            hdr_chain.depths[0]      = 0u;
+            hdr_chain.draft_probs[0] = 1.0f;
+            for (uint32_t hi = 0u; hi < hdr_len; ++hi) {
+                hdr_chain.tokens[hi + 1u]      = req.speculative_header_tokens[hi];
+                hdr_chain.parents[hi + 1u]     = static_cast<int32_t>(hi);
+                hdr_chain.depths[hi + 1u]      = hi + 1u;
+                hdr_chain.draft_probs[hi + 1u] = 1.0f;
+            }
+            tail_tree = &hdr_chain;
+        }
+
         if (auto st = execute_forward_batch(
                 req.seq_id,
-                req.tokens.subspan(cursor, chunk),
+                exec_tokens,
                 alloc.value().write_slots,
                 alloc.value().full_block_table,
                 alloc.value().swa_block_table,
@@ -4222,12 +4355,26 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
                 false, // Direct async launches for prefill (ADR-0004)
                 is_last_chunk,
                 false,
-                nullptr,
+                tail_tree,
                 capture_this_chunk,
                 is_last_chunk ? req.grammar_bitmask : std::span<const uint32_t>{},
                 is_last_chunk ? req.history_tokens : std::span<const int32_t>{},
                 out); !st.ok()) {
             return st;
+        }
+
+        uint32_t chunk_tap_tokens = chunk;
+        if (use_fused_hdr) {
+            verified_hdr_count = (out.accepted_count > 1u)
+                                     ? std::min<uint32_t>(out.accepted_count - 1u, hdr_len)
+                                     : 0u;
+            const uint32_t final_kv_len = total_len + verified_hdr_count;
+            if (final_kv_len < total_len + hdr_len) {
+                if (auto tr = kv_manager_.truncate_seq(req.seq_id, final_kv_len); !tr.ok()) {
+                    return tr;
+                }
+            }
+            chunk_tap_tokens = chunk + verified_hdr_count;
         }
 
         if (capture_this_chunk && drafter_wants_taps) {
@@ -4252,8 +4399,8 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
             } else {
                 // Defer final chunk's restore_after_prefill() + ingest_taps() out of prefill() TTFT:
                 // rank0_tap_ptrs_cache_ lives in dedicated ActivationScratch buffers and remains intact
-                // until the very first speculative_step() consumes it AFTER token #0 streams to client!
-                pending_prefill_tap_tokens_ = chunk;
+                // until the very first speculative_step() consumes it AFTER the first visible token streams!
+                pending_prefill_tap_tokens_ = chunk_tap_tokens;
                 pending_prefill_tap_seq_id_ = req.seq_id;
                 pending_drafter_restore_    = drafter_->is_evicted();
             }
@@ -4271,6 +4418,9 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
     // 3. Track sequence token history and register complete 16-token blocks in RadixPrefixTree
     auto& hist = seq_tokens_[req.seq_id];
     hist.tokens.assign(req.tokens.begin(), req.tokens.end());
+    for (uint32_t hi = 0u; hi < verified_hdr_count; ++hi) {
+        hist.tokens.push_back(req.speculative_header_tokens[hi]);
+    }
     if (allow_prefix_cache && hist.tokens.size() >= kernels::kKvBlockSize) {
         (void)prefix_tree_.insert_prefix(
             hist.tokens,
@@ -4307,6 +4457,8 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
     if (cursor == 0u) {
         pending_prefill_tap_tokens_ = 0u;
         pending_prefill_tap_seq_id_ = 0u;
+        pending_header_tap_count_   = 0u;
+        pending_header_tap_seq_id_  = 0u;
         if (kv_manager_.has_seq(req.seq_id)) {
             (void)kv_manager_.free_seq(req.seq_id);
             seq_tokens_.erase(req.seq_id);
@@ -4341,7 +4493,17 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
     const uint32_t slice_cap = (req.max_slice_tokens > 0u)
                                    ? std::min<uint32_t>(remaining, req.max_slice_tokens)
                                    : remaining;
-    uint32_t consumed = 0u;
+    const uint32_t hdr_len = static_cast<uint32_t>(req.speculative_header_tokens.size());
+    const bool can_fuse_hdr =
+        (hdr_len > 0u) &&
+        (hdr_len < DraftTree::kMaxNodes) &&
+        (hdr_len + 1u <= max_lm_tokens_) &&
+        req.grammar_bitmask.empty() &&
+        !load_cfg_.capture_full_logits &&
+        (total_len + hdr_len <= spec_.max_ctx) &&
+        (max_batch_tokens_ > hdr_len);
+    uint32_t consumed           = 0u;
+    uint32_t verified_hdr_count = 0u;
     StepOutput step_out{};
 
     while (consumed < slice_cap) {
@@ -4360,9 +4522,14 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
         const uint32_t chunk = kv_manager_.config().max_safe_prefill_chunk(
             cursor, std::min<uint32_t>(max_lim, rem_slice));
         const bool is_last_overall = (cursor + chunk == total_len);
-        const bool capture_chunk   = req.capture_taps && !rank0_tap_ptrs_cache_.empty() && (chunk <= max_batch_tokens_);
+        const bool use_fused_hdr   =
+            is_last_overall && can_fuse_hdr &&
+            (chunk + hdr_len <= max_lim) &&
+            (kv_manager_.config().max_safe_prefill_chunk(cursor, chunk + hdr_len) == chunk + hdr_len);
+        const uint32_t exec_chunk  = use_fused_hdr ? (chunk + hdr_len) : chunk;
+        const bool capture_chunk   = req.capture_taps && !rank0_tap_ptrs_cache_.empty() && (exec_chunk <= max_batch_tokens_);
 
-        auto alloc = kv_manager_.allocate_slots(req.seq_id, chunk);
+        auto alloc = kv_manager_.allocate_slots(req.seq_id, exec_chunk);
         if (!alloc.ok()) {
             return alloc.status();
         }
@@ -4381,9 +4548,37 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
         active_image_embeddings_    = req.image_embeddings;
         active_chunk_prompt_offset_ = cursor;
 
+        std::vector<int32_t> fused_tokens;
+        DraftTree            hdr_chain{};
+        std::span<const int32_t> exec_tokens = req.full_prompt_tokens.subspan(cursor, chunk);
+        const DraftTree*         tail_tree   = nullptr;
+        if (use_fused_hdr) {
+            fused_tokens.reserve(exec_chunk);
+            fused_tokens.insert(fused_tokens.end(), exec_tokens.begin(), exec_tokens.end());
+            fused_tokens.insert(
+                fused_tokens.end(),
+                req.speculative_header_tokens.begin(),
+                req.speculative_header_tokens.end());
+            exec_tokens = fused_tokens;
+
+            hdr_chain.n_nodes        = hdr_len + 1u;
+            hdr_chain.pad_to         = hdr_len + 1u;
+            hdr_chain.tokens[0]      = req.full_prompt_tokens[total_len - 1u];
+            hdr_chain.parents[0]     = -1;
+            hdr_chain.depths[0]      = 0u;
+            hdr_chain.draft_probs[0] = 1.0f;
+            for (uint32_t hi = 0u; hi < hdr_len; ++hi) {
+                hdr_chain.tokens[hi + 1u]      = req.speculative_header_tokens[hi];
+                hdr_chain.parents[hi + 1u]     = static_cast<int32_t>(hi);
+                hdr_chain.depths[hi + 1u]      = hi + 1u;
+                hdr_chain.draft_probs[hi + 1u] = 1.0f;
+            }
+            tail_tree = &hdr_chain;
+        }
+
         if (auto st = execute_forward_batch(
                 req.seq_id,
-                req.full_prompt_tokens.subspan(cursor, chunk),
+                exec_tokens,
                 alloc.value().write_slots,
                 alloc.value().full_block_table,
                 alloc.value().swa_block_table,
@@ -4393,12 +4588,26 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
                 false,
                 is_last_overall,
                 false,
-                nullptr,
+                tail_tree,
                 capture_chunk,
                 is_last_overall ? req.grammar_bitmask : std::span<const uint32_t>{},
                 is_last_overall ? req.history_tokens : std::span<const int32_t>{},
                 step_out); !st.ok()) {
             return st;
+        }
+
+        uint32_t chunk_tap_tokens = chunk;
+        if (use_fused_hdr) {
+            verified_hdr_count = (step_out.accepted_count > 1u)
+                                     ? std::min<uint32_t>(step_out.accepted_count - 1u, hdr_len)
+                                     : 0u;
+            const uint32_t final_kv_len = total_len + verified_hdr_count;
+            if (final_kv_len < total_len + hdr_len) {
+                if (auto tr = kv_manager_.truncate_seq(req.seq_id, final_kv_len); !tr.ok()) {
+                    return tr;
+                }
+            }
+            chunk_tap_tokens = chunk + verified_hdr_count;
         }
 
         if (capture_chunk && drafter_wants_taps) {
@@ -4420,7 +4629,7 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
                     return st;
                 }
             } else {
-                pending_prefill_tap_tokens_ = chunk;
+                pending_prefill_tap_tokens_ = chunk_tap_tokens;
                 pending_prefill_tap_seq_id_ = req.seq_id;
                 pending_drafter_restore_    = drafter_->is_evicted();
             }
@@ -4437,11 +4646,16 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
     out.completed     = (cursor == total_len);
 
     if (out.completed) {
-        out.next_token = step_out.next_token;
-        out.step_seq   = step_out.step_seq;
+        out.next_token      = step_out.next_token;
+        out.accepted_count  = step_out.accepted_count;
+        out.accepted_tokens = step_out.accepted_tokens;
+        out.step_seq        = step_out.step_seq;
 
         auto& hist = seq_tokens_[req.seq_id];
         hist.tokens.assign(req.full_prompt_tokens.begin(), req.full_prompt_tokens.end());
+        for (uint32_t hi = 0u; hi < verified_hdr_count; ++hi) {
+            hist.tokens.push_back(req.speculative_header_tokens[hi]);
+        }
         if (allow_prefix_cache && hist.tokens.size() >= kernels::kKvBlockSize) {
             (void)prefix_tree_.insert_prefix(
                 hist.tokens,
@@ -4476,14 +4690,12 @@ core::Result<StepOutput> MuseGlimmerRunner::decode_step(const ForwardRequest& re
         return cow;
     }
 
-    // Unconditionally invalidate any deferred prefill taps before advancing target KV on a
-    // single-token decode step (e.g. HealthGuard throttle draft_n_max==0 or CPU fallback).
+    // Unconditionally invalidate any deferred prefill or pre-TTFT header taps before advancing
+    // target KV on a single-token decode step (e.g. HealthGuard throttle draft_n_max==0 or CPU fallback).
     // If a neural drafter (tap-bearing, e.g. DFlash2) is attached and taps were pending or not
     // captured here, reset drafter KV state so resuming speculation later never desynchronizes!
-    const bool had_pending_taps = (pending_prefill_tap_tokens_ > 0u);
-    pending_prefill_tap_tokens_ = 0u;
-    pending_prefill_tap_seq_id_ = 0u;
-    pending_drafter_restore_    = false;
+    const bool had_pending_taps = (pending_prefill_tap_tokens_ > 0u) || (pending_header_tap_count_ > 0u);
+    clear_pending_taps();
     if (drafter_ != nullptr && !drafter_->target_tap_layers().empty() &&
         (had_pending_taps || !req.capture_taps)) {
         drafter_->reset_state();
@@ -4554,10 +4766,8 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
     }
 
     // Batched non-speculative decode advances sequence KV without updating drafter taps:
-    // unconditionally clear deferred prefill taps and reset drafter KV state to prevent desync!
-    pending_prefill_tap_tokens_ = 0u;
-    pending_prefill_tap_seq_id_ = 0u;
-    pending_drafter_restore_    = false;
+    // unconditionally clear deferred prefill/header taps and reset drafter KV state to prevent desync!
+    clear_pending_taps();
     if (drafter_ != nullptr) {
         drafter_->reset_state();
     }
@@ -5388,9 +5598,7 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
         write_slots[i] = -1; // Negative slot skips KV write for padded dummy nodes
     }
 
-    pending_prefill_tap_tokens_ = 0u;
-    pending_prefill_tap_seq_id_ = 0u;
-    pending_drafter_restore_    = false;
+    clear_pending_taps();
     StepOutput out{};
     if (auto st = execute_forward_batch(
             seq_id,
@@ -5478,6 +5686,138 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
     return out;
 }
 
+core::Result<StepOutput> MuseGlimmerRunner::speculative_header_step(
+    uint32_t seq_id,
+    const DraftTree& header_tree,
+    const SamplingConfig& sampling,
+    std::span<const int32_t> history_tokens) {
+    if (!loaded_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseGlimmerRunner not loaded");
+    }
+
+    DraftTree validated = header_tree;
+    if (auto st = validated.finalize_and_validate(); !st.ok()) {
+        return st;
+    }
+
+    runtime::HotLoopGuard hot_guard;
+
+    const uint32_t T       = validated.pad_to;
+    const uint32_t cur_len = kv_manager_.seq_len(seq_id);
+    if (cur_len + T > spec_.max_ctx) {
+        return core::Status::Error(
+            core::ErrorCode::OutOfMemory, "speculative_header_step: sequence exceeded max_ctx");
+    }
+
+    auto alloc = kv_manager_.allocate_slots(seq_id, T);
+    if (!alloc.ok()) {
+        return alloc.status();
+    }
+    if (auto cow = apply_kv_cow_copies(alloc.value().cow_copies); !cow.ok()) {
+        return cow;
+    }
+
+    const uint32_t base_pos = alloc.value().start_pos;
+    std::vector<int32_t> write_slots = alloc.value().write_slots;
+    for (uint32_t i = validated.n_nodes; i < T; ++i) {
+        write_slots[i] = -1;
+    }
+
+    // Keep deferred prefill taps (`tap_bufs_f16`) and `pending_drafter_restore_` 100% untouched!
+    // Capture this header pass's taps into dedicated secondary `header_tap_bufs_f16` so the next
+    // speculative_step() ingests [prefill_taps, header_taps] in exact sequential order.
+    const bool capture_hdr_taps = !rank0_header_tap_ptrs_cache_.empty();
+    StepOutput out{};
+    if (auto st = execute_forward_batch(
+            seq_id,
+            std::span<const int32_t>(validated.tokens.data(), T),
+            write_slots,
+            alloc.value().full_block_table,
+            alloc.value().swa_block_table,
+            base_pos,
+            base_pos + T,
+            sampling,
+            true,
+            true,
+            true,
+            &validated,
+            capture_hdr_taps,
+            {},
+            history_tokens,
+            out,
+            /*use_header_tap_bufs=*/true); !st.ok()) {
+        (void)kv_manager_.truncate_seq(seq_id, cur_len);
+        return st;
+    }
+
+    const std::span<const int32_t> acc_slots(out.accepted_slots.data(), out.accepted_count);
+    const bool is_spine = kernels::kv_compact_tail_is_noop(acc_slots);
+    ++spec_steps_;
+    spec_accepted_tokens_ += out.accepted_count;
+
+    if (out.accepted_count > 0u && is_spine) {
+        ++spec_spine_accepts_;
+    } else if (out.accepted_count > 0u) {
+        ++spec_side_branch_accepts_;
+        ++kv_compact_launches_;
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+        if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& rs     = ranks_[r];
+                auto& stream = tp_world_.stream(r);
+                auto guard   = runtime::HipDeviceGuard::make(rs.device_id);
+                if (!guard.ok()) return guard.status();
+
+                auto* h_slots = rs.compact_slots_pinned.host_as<int32_t>();
+                std::memcpy(h_slots, acc_slots.data(), acc_slots.size() * sizeof(int32_t));
+                hipError_t err = hipMemcpyAsync(
+                    rs.compact_slots_dev, h_slots, acc_slots.size() * sizeof(int32_t),
+                    hipMemcpyHostToDevice, stream.native_handle());
+                if (err != hipSuccess) {
+                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                }
+
+                kernels::KvCompactTailBatchedParams bcp{};
+                bcp.layers_dev         = rs.compact_layers_dev;
+                bcp.accepted_slots_dev = rs.compact_slots_dev;
+                bcp.n_layers           = static_cast<uint32_t>(rs.kv_pools.num_layers());
+                bcp.base_slot          = base_pos;
+                bcp.accepted_count     = out.accepted_count;
+                bcp.n_head_kv          = std::max<uint32_t>(1u, rs.kv_assign.kv_head_count);
+                bcp.head_dim           = spec_.head_dim;
+                bcp.k_dtype            = load_cfg_.kv_k_dtype;
+                bcp.v_dtype            = load_cfg_.kv_v_dtype;
+                return kernels::launch_kv_compact_tail_batched(stream, bcp);
+            }); !st.ok()) {
+            return st;
+        }
+#endif
+    }
+
+    const uint32_t final_len = base_pos + out.accepted_count;
+    if (auto st = kv_manager_.truncate_seq(seq_id, final_len); !st.ok()) {
+        return st;
+    }
+
+    auto& hist = seq_tokens_[seq_id];
+    for (uint32_t i = 0u; i < out.accepted_count; ++i) {
+        const int32_t slot = out.accepted_slots[i];
+        if (slot >= 0 && static_cast<uint32_t>(slot) < validated.n_nodes) {
+            hist.tokens.push_back(validated.tokens[static_cast<size_t>(slot)]);
+        }
+    }
+
+    if (out.accepted_count > 0u) {
+        pending_header_tap_count_       = out.accepted_count;
+        pending_header_tap_seq_id_      = seq_id;
+        pending_header_tap_slots_       = out.accepted_slots;
+        pending_header_accepted_tokens_ = out.accepted_tokens;
+    }
+
+    out.seq_len_after = final_len;
+    ++decode_steps_total_;
+    return out;
+}
+
 core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
     uint32_t seq_id,
     int32_t anchor_token,
@@ -5493,7 +5833,7 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
     runtime::HotLoopGuard hot_guard;
 
     // 0a. Deferred drafter restoration & final-chunk prompt tap ingestion (moved out of prefill() TTFT!):
-    //     Runs lazily on the very first speculative_step() AFTER token #0 has already been streamed!
+    //     Runs lazily on the very first speculative_step() AFTER visible token #0 has already streamed!
     if (pending_drafter_restore_ || drafter_->is_evicted()) {
         if (!ranks_.empty() && !ranks_[0].overflow_ffn_meta.empty()) {
             // Release staging lease cleanly so DFlash2 restores contiguously with 0 fragmentation & 0 leaked VRAM!
@@ -5516,6 +5856,32 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
                     static_cast<uint32_t>(rank0_tap_ptrs_cache_.size()),
                     tap_toks,
                     nullptr); !st.ok()) {
+                return st;
+            }
+        }
+    }
+    // 0b. Immediately follow prefill taps with any deferred pre-TTFT header-step taps in exact order!
+    if (pending_header_tap_count_ > 0u) {
+        const uint32_t hdr_cnt = pending_header_tap_count_;
+        const uint32_t hdr_seq = pending_header_tap_seq_id_;
+        const auto     hdr_sl  = pending_header_tap_slots_;
+        const auto     hdr_tok = pending_header_accepted_tokens_;
+        pending_header_tap_count_  = 0u;
+        pending_header_tap_seq_id_ = 0u;
+        if (hdr_seq == seq_id) {
+            if (!drafter_->target_tap_layers().empty() && !rank0_header_tap_ptrs_cache_.empty()) {
+                if (auto st = drafter_->ingest_taps(
+                        tp_world_.stream(0),
+                        rank0_header_tap_ptrs_cache_.data(),
+                        static_cast<uint32_t>(rank0_header_tap_ptrs_cache_.size()),
+                        hdr_cnt,
+                        hdr_sl.data()); !st.ok()) {
+                    return st;
+                }
+            }
+            if (auto st = drafter_->commit_accepted(
+                    std::span<const int32_t>(hdr_tok.data(), hdr_cnt),
+                    std::span<const int32_t>(hdr_sl.data(), hdr_cnt)); !st.ok()) {
                 return st;
             }
         }
@@ -5891,9 +6257,7 @@ void MuseGlimmerRunner::clear_kv() noexcept {
     prefix_tree_.clear();
     kv_manager_.reset_all();
     seq_tokens_.clear();
-    pending_prefill_tap_tokens_ = 0u;
-    pending_prefill_tap_seq_id_ = 0u;
-    pending_drafter_restore_    = false;
+    clear_pending_taps();
 }
 
 void MuseGlimmerRunner::clear_prefix_cache() noexcept {
@@ -5907,6 +6271,10 @@ void MuseGlimmerRunner::free_seq(uint32_t seq_id) noexcept {
         pending_prefill_tap_tokens_ = 0u;
         pending_prefill_tap_seq_id_ = 0u;
         pending_drafter_restore_    = false;
+    }
+    if (pending_header_tap_seq_id_ == seq_id) {
+        pending_header_tap_count_  = 0u;
+        pending_header_tap_seq_id_ = 0u;
     }
 }
 

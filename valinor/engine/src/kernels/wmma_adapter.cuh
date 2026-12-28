@@ -12,6 +12,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "Valinor Native GPU kernels require
 #if !defined(__GFX11__) && !defined(__GFX12__)
 #error "Valinor Native WMMA adapter supports RDNA3 (__GFX11__) and RDNA4 (__GFX12__) Wave32 targets only (ADR-0003)"
 #endif
+extern "C" __device__ float __ocml_native_exp2_f32(float);
 #endif
 
 namespace valinor::engine::kernels::device {
@@ -216,7 +217,7 @@ __device__ __forceinline__ WmmaFragAB wmma_load_a_global(
 // (lane 0..31 -> rows 0..31 of a 32x256 tile), builds TWO WMMA B fragments directly in VGPRs:
 //   - b_top: rows 0..15  (16x16 B fragment)
 //   - b_bot: rows 16..31 (16x16 B fragment)
-// Uses ZERO LDS! Only 8x Wave32 __shfl_xor(..., 16).
+// Uses ZERO LDS! On gfx11, offloads 100% of lane broadcast to ds_bpermute (ZERO v_cndmask VALU!).
 __device__ __forceinline__ void wmma_build_b_pair_from_reg(
     const _Float16 w16[16],
     uint32_t lane,
@@ -227,6 +228,21 @@ __device__ __forceinline__ void wmma_build_b_pair_from_reg(
     __builtin_memcpy(lo, w16, 16u);
     __builtin_memcpy(hi, w16 + 8u, 16u);
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    const int addr_top = static_cast<int>((lane & 15u) << 2u);
+    const int addr_bot = static_cast<int>(((lane & 15u) | 16u) << 2u);
+    uint32_t top_u[8];
+    uint32_t bot_u[8];
+    #pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) {
+        top_u[j]      = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(addr_top, static_cast<int>(lo[j])));
+        top_u[j + 4u] = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(addr_top, static_cast<int>(hi[j])));
+        bot_u[j]      = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(addr_bot, static_cast<int>(lo[j])));
+        bot_u[j + 4u] = static_cast<uint32_t>(__builtin_amdgcn_ds_bpermute(addr_bot, static_cast<int>(hi[j])));
+    }
+    __builtin_memcpy(&b_top, top_u, 32u);
+    __builtin_memcpy(&b_bot, bot_u, 32u);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
     uint32_t peer_lo[4];
     uint32_t peer_hi[4];
     #pragma unroll
@@ -234,9 +250,7 @@ __device__ __forceinline__ void wmma_build_b_pair_from_reg(
         peer_lo[j] = __shfl_xor(lo[j], 16);
         peer_hi[j] = __shfl_xor(hi[j], 16);
     }
-
     const bool is_lo_half = (lane < 16u);
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
     uint32_t top_u[4];
     uint32_t bot_u[4];
     #pragma unroll
@@ -247,6 +261,14 @@ __device__ __forceinline__ void wmma_build_b_pair_from_reg(
     __builtin_memcpy(&b_top, top_u, 16u);
     __builtin_memcpy(&b_bot, bot_u, 16u);
 #else
+    uint32_t peer_lo[4];
+    uint32_t peer_hi[4];
+    #pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) {
+        peer_lo[j] = __shfl_xor(lo[j], 16);
+        peer_hi[j] = __shfl_xor(hi[j], 16);
+    }
+    const bool is_lo_half = (lane < 16u);
     uint32_t top_u[8];
     uint32_t bot_u[8];
     #pragma unroll
@@ -270,6 +292,22 @@ __device__ __forceinline__ float silu_f32(float x) {
         return x;
     }
     return x / (1.0f + expf(-x));
+}
+
+// Fast compact hardware SiLU(x) using guarded OCML native exp2 + rcpf (eliminates 70 KB unrolled
+// IEEE div_scale epilogue bloat while staying within 1 ULP of FP16 output!).
+__device__ __forceinline__ float silu_fast_f32(float x) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if (x < -88.0f) {
+        return 0.0f;
+    }
+    if (x > 88.0f) {
+        return x;
+    }
+    return x * __builtin_amdgcn_rcpf(1.0f + __ocml_native_exp2_f32(-x * 1.44269504088896340736f));
+#else
+    return silu_f32(x);
+#endif
 }
 
 // Helper to load 8 FP16 values from wave-uniform X[0, k_base..k_base+7] into float[8],

@@ -277,6 +277,10 @@ private:
     uint32_t                     swa_ring_blocks_         = 0;
     uint32_t                     max_write_slots_         = 0;
     uint32_t                     max_parallel_slots_      = 1;
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    size_t                       cached_full_bt_len_      = 0;
+    size_t                       cached_swa_bt_len_       = 0;
+#endif
 };
 
 } // namespace valinor::engine::kv

@@ -13,6 +13,35 @@ namespace {
 constexpr uint32_t kReduceThreads = 256u;
 
 __launch_bounds__(kReduceThreads)
+__global__ void k_splitk_reduce_f32_vec4(
+    const float4* __restrict__ partials4,
+    float4* __restrict__ y_f4,
+    uint32_t total_elems4,
+    uint32_t split_k,
+    bool accumulate) {
+    const uint32_t idx = blockIdx.x * kReduceThreads + threadIdx.x;
+    if (idx >= total_elems4) {
+        return;
+    }
+    float4 sum = partials4[idx];
+    for (uint32_t s = 1u; s < split_k; ++s) {
+        const float4 p = partials4[static_cast<size_t>(s) * total_elems4 + idx];
+        sum.x += p.x;
+        sum.y += p.y;
+        sum.z += p.z;
+        sum.w += p.w;
+    }
+    if (accumulate) {
+        const float4 prev = y_f4[idx];
+        sum.x += prev.x;
+        sum.y += prev.y;
+        sum.z += prev.z;
+        sum.w += prev.w;
+    }
+    y_f4[idx] = sum;
+}
+
+__launch_bounds__(kReduceThreads)
 __global__ void k_splitk_reduce_f32(
     const float* __restrict__ partials,
     float* __restrict__ y_f32,
@@ -77,6 +106,34 @@ __global__ void k_splitk_reduce_swiglu_f16(
 }
 
 __launch_bounds__(kReduceThreads)
+__global__ void k_splitk_reduce_qkvg_f16_vec4(QkvgLaunchPack pack) {
+    const uint32_t mat_id = blockIdx.y;
+    if (mat_id >= pack.n_mats) {
+        return;
+    }
+    const auto& mat = pack.mats[mat_id];
+    const uint32_t total_elems4 = (pack.T * mat.rows) >> 2u;
+    const uint32_t idx = blockIdx.x * kReduceThreads + threadIdx.x;
+    if (idx >= total_elems4) {
+        return;
+    }
+    const auto* partials4 = reinterpret_cast<const float4*>(mat.partials);
+    float4 sum = partials4[idx];
+    for (uint32_t s = 1u; s < pack.split_k; ++s) {
+        const float4 p = partials4[static_cast<size_t>(s) * total_elems4 + idx];
+        sum.x += p.x;
+        sum.y += p.y;
+        sum.z += p.z;
+        sum.w += p.w;
+    }
+    const uint32_t lo = static_cast<uint32_t>(device::f32_to_u16_f16(sum.x)) |
+                        (static_cast<uint32_t>(device::f32_to_u16_f16(sum.y)) << 16u);
+    const uint32_t hi = static_cast<uint32_t>(device::f32_to_u16_f16(sum.z)) |
+                        (static_cast<uint32_t>(device::f32_to_u16_f16(sum.w)) << 16u);
+    reinterpret_cast<uint2*>(mat.y_out)[idx] = make_uint2(lo, hi);
+}
+
+__launch_bounds__(kReduceThreads)
 __global__ void k_splitk_reduce_qkvg_f16(QkvgLaunchPack pack) {
     const uint32_t mat_id = blockIdx.y;
     if (mat_id >= pack.n_mats) {
@@ -121,6 +178,24 @@ core::Status launch_splitk_reduce_f32(
         return guard.status();
     }
     const uint32_t total = T * N;
+    const bool aligned4 =
+        ((total & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(partials) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(y_f32) & 15u) == 0u);
+    if (aligned4) {
+        const uint32_t total4 = total >> 2u;
+        const uint32_t grid4  = (total4 + kReduceThreads - 1u) / kReduceThreads;
+        hipLaunchKernelGGL(
+            k_splitk_reduce_f32_vec4,
+            dim3(grid4),
+            dim3(kReduceThreads),
+            0,
+            stream.native_handle(),
+            reinterpret_cast<const float4*>(partials),
+            reinterpret_cast<float4*>(y_f32),
+            total4, split_k, accumulate);
+        return check_err("k_splitk_reduce_f32_vec4");
+    }
     const uint32_t grid  = (total + kReduceThreads - 1u) / kReduceThreads;
     hipLaunchKernelGGL(
         k_splitk_reduce_f32,
@@ -188,11 +263,29 @@ core::Status launch_splitk_reduce_qkvg_f16(
         return guard.status();
     }
     uint32_t max_elems = 0;
+    bool all_aligned4 = true;
     for (uint32_t m = 0; m < pack.n_mats; ++m) {
         const uint32_t e = pack.T * pack.mats[m].rows;
         if (e > max_elems) {
             max_elems = e;
         }
+        if (((e & 3u) != 0u) ||
+            ((reinterpret_cast<uintptr_t>(pack.mats[m].partials) & 15u) != 0u) ||
+            ((reinterpret_cast<uintptr_t>(pack.mats[m].y_out) & 7u) != 0u)) {
+            all_aligned4 = false;
+        }
+    }
+    if (all_aligned4) {
+        const uint32_t max_elems4 = max_elems >> 2u;
+        const uint32_t grid_x4    = (max_elems4 + kReduceThreads - 1u) / kReduceThreads;
+        hipLaunchKernelGGL(
+            k_splitk_reduce_qkvg_f16_vec4,
+            dim3(grid_x4, pack.n_mats),
+            dim3(kReduceThreads),
+            0,
+            stream.native_handle(),
+            pack);
+        return check_err("k_splitk_reduce_qkvg_f16_vec4");
     }
     const uint32_t grid_x = (max_elems + kReduceThreads - 1u) / kReduceThreads;
     hipLaunchKernelGGL(

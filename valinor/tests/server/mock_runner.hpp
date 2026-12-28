@@ -247,6 +247,18 @@ public:
         fail_verify_.store(fail, std::memory_order_release);
     }
 
+    void set_enable_pre_ttft_header_step(bool enable) noexcept {
+        enable_header_step_.store(enable, std::memory_order_release);
+    }
+
+    void set_enable_fused_prefill_header(bool enable) noexcept {
+        enable_fused_prefill_header_.store(enable, std::memory_order_release);
+    }
+
+    void set_fail_header_step(bool fail) noexcept {
+        fail_header_step_.store(fail, std::memory_order_release);
+    }
+
     void set_fail_loop_count(bool fail) noexcept {
         fail_loop_count_.store(fail, std::memory_order_release);
     }
@@ -348,6 +360,23 @@ public:
         out.prefilled_tokens      = static_cast<uint32_t>(req.tokens.size()) - matched;
         out.seq_len_after         = static_cast<uint32_t>(req.tokens.size());
         out.next_token            = next_tok;
+        out.accepted_count        = 1u;
+        out.accepted_tokens[0]    = next_tok;
+        if (enable_fused_prefill_header_.load(std::memory_order_acquire) &&
+            !req.speculative_header_tokens.empty()) {
+            int32_t cur_t = next_tok;
+            for (size_t hi = 0u; hi < req.speculative_header_tokens.size() &&
+                                 out.accepted_count < engine::runtime::CoherentMailbox::kMaxAcceptedTokens; ++hi) {
+                if (cur_t != req.speculative_header_tokens[hi]) {
+                    break;
+                }
+                ++seq_lens_[req.seq_id];
+                out.seq_len_after = seq_lens_[req.seq_id];
+                cur_t = pick_next_token_locked(req.seq_id, req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
+                out.accepted_tokens[out.accepted_count++] = cur_t;
+                out.next_token = cur_t;
+            }
+        }
         out.step_seq              = ++step_seq_;
         return out;
     }
@@ -529,6 +558,30 @@ public:
         spec_accepted_tokens_ += accepted;
         ++decode_steps_total_;
         return out;
+    }
+
+    [[nodiscard]] bool can_run_pre_ttft_header_step(uint32_t seq_id) const noexcept override {
+        if (!enable_header_step_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        return header_step_done_seqs_.find(seq_id) == header_step_done_seqs_.end();
+    }
+
+    [[nodiscard]] core::Result<engine::StepOutput> speculative_header_step(
+        uint32_t seq_id,
+        const engine::DraftTree& header_tree,
+        const engine::SamplingConfig& sampling,
+        std::span<const int32_t> history_tokens) override {
+        header_step_calls.fetch_add(1u, std::memory_order_relaxed);
+        if (fail_header_step_.load(std::memory_order_acquire)) {
+            return core::Status::Error(core::ErrorCode::InternalError, "mock header step error");
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            header_step_done_seqs_[seq_id] = true;
+        }
+        return verify_tree_with_constraints(seq_id, header_tree, sampling, false, {}, history_tokens);
     }
 
     [[nodiscard]] core::Result<std::vector<float>> get_last_logits_f32() const override {
@@ -749,6 +802,7 @@ public:
     std::atomic<bool>     last_prefill_capture_taps{false};
     std::atomic<uint32_t> last_image_embedding_spans{0u};
     std::atomic<uint32_t> last_image_tokens_total{0u};
+    std::atomic<uint64_t> header_step_calls{0u};
 
 private:
     uint32_t match_vram_prefix_locked(std::span<const int32_t> tokens) const noexcept {
@@ -899,6 +953,10 @@ private:
     std::atomic<bool>                     fail_verify_{false};
     std::atomic<bool>                     fail_loop_count_{false};
     std::atomic<bool>                     fail_logits_{false};
+    std::atomic<bool>                     enable_header_step_{false};
+    std::atomic<bool>                     enable_fused_prefill_header_{false};
+    std::atomic<bool>                     fail_header_step_{false};
+    std::unordered_map<uint32_t, bool>    header_step_done_seqs_;
 };
 
 // Shared CPU byte-level BPE tokenizer builder (256 byte tokens + common merges + Muse ATEM specials)

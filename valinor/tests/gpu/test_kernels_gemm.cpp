@@ -1464,3 +1464,60 @@ TEST_CASE("GPU: Muse-Glimmer Q4_K throughput sanity benchmark (N=19968, K=6656, 
     bench_t(16,  5, 40);
     bench_t(512, 3, 15);
 }
+
+TEST_CASE("GPU: gemm_multi_f16_in_f16_out fuses 10 Q4_K matrices in 1 launch (DFlash2 ingest_taps parity)") {
+    const int dev_id = pick_gpu_device();
+    auto stream = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream.ok());
+
+    constexpr uint32_t kMats = 10u;
+    constexpr uint32_t N     = 128u;
+    constexpr uint32_t K     = 512u;
+    constexpr uint32_t T     = 6u;
+
+    const auto h_x = make_synthetic_x_f16(T, K, 0x5A17C0DEu);
+    auto d_x = HipDeviceBuffer::allocate(h_x.size() * sizeof(uint16_t), dev_id).value();
+    REQUIRE(d_x.copy_from_host(h_x.data(), h_x.size() * sizeof(uint16_t)).ok());
+
+    std::vector<SyntheticMatrix> mats;
+    std::vector<HipDeviceBuffer> d_outs_multi;
+    std::vector<HipDeviceBuffer> d_outs_ref;
+    mats.reserve(kMats);
+    d_outs_multi.reserve(kMats);
+    d_outs_ref.reserve(kMats);
+
+    for (uint32_t m = 0u; m < kMats; ++m) {
+        mats.push_back(create_synthetic_matrix(dev_id, QuantId::Q4_K, N, K, 1001u + m * 37u));
+        d_outs_multi.push_back(HipDeviceBuffer::allocate(static_cast<size_t>(T) * N * sizeof(uint16_t), dev_id).value());
+        d_outs_ref.push_back(HipDeviceBuffer::allocate(static_cast<size_t>(T) * N * sizeof(uint16_t), dev_id).value());
+    }
+
+    auto scratch = HipDeviceBuffer::allocate(4ULL << 20, dev_id).value();
+    std::array<const WeightTensor*, kMats> w_ptrs{};
+    std::array<void*, kMats>               out_ptrs{};
+    for (uint32_t m = 0u; m < kMats; ++m) {
+        w_ptrs[m]   = &mats[m].tensor;
+        out_ptrs[m] = d_outs_multi[m].data();
+    }
+
+    REQUIRE(gemm_multi_f16_in_f16_out(
+        stream.value(), w_ptrs, d_x.data(), out_ptrs, T, scratch.data(), scratch.size_bytes()).ok());
+    for (uint32_t m = 0u; m < kMats; ++m) {
+        REQUIRE(gemm_f16_in_f16_out(
+            stream.value(), mats[m].tensor, d_x.data(), d_outs_ref[m].data(),
+            T, scratch.data(), scratch.size_bytes(), false).ok());
+    }
+    REQUIRE(stream.value().synchronize().ok());
+
+    std::vector<uint16_t> got(static_cast<size_t>(T) * N);
+    std::vector<uint16_t> ref(static_cast<size_t>(T) * N);
+    for (uint32_t m = 0u; m < kMats; ++m) {
+        REQUIRE(d_outs_multi[m].copy_to_host(got.data(), got.size() * sizeof(uint16_t)).ok());
+        REQUIRE(d_outs_ref[m].copy_to_host(ref.data(), ref.size() * sizeof(uint16_t)).ok());
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < got.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(f16_to_f32(got[i]) - f16_to_f32(ref[i])));
+        }
+        CHECK(max_diff < 5e-3f);
+    }
+}

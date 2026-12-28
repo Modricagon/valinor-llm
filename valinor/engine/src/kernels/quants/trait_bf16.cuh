@@ -17,13 +17,31 @@ struct TraitBF16 {
         uint32_t unused;
     };
 
+    using U32x4 = uint32_t __attribute__((ext_vector_type(4)));
+
     struct Chunk32 {
         const uint4* slab;
         uint32_t     lane;
         uint32_t     sb;
+        bool         use_nt;
     };
 
+    __device__ static __forceinline__ uint4 load_u4_nt(const uint4* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const U32x4 v = __builtin_nontemporal_load(reinterpret_cast<const U32x4*>(p));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+        return *p;
+#endif
+    }
+
     __device__ static __forceinline__ TileHeader load_header(
+        const uint8_t* __restrict__,
+        uint32_t) {
+        return TileHeader{0u};
+    }
+
+    __device__ static __forceinline__ TileHeader load_header_nt(
         const uint8_t* __restrict__,
         uint32_t) {
         return TileHeader{0u};
@@ -34,7 +52,15 @@ struct TraitBF16 {
         const TileHeader&,
         uint32_t lane,
         uint32_t sb) {
-        return Chunk32{reinterpret_cast<const uint4*>(tile_ptr), lane, sb};
+        return Chunk32{reinterpret_cast<const uint4*>(tile_ptr), lane, sb, false};
+    }
+
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader&,
+        uint32_t lane,
+        uint32_t sb) {
+        return Chunk32{reinterpret_cast<const uint4*>(tile_ptr), lane, sb, true};
     }
 
     __device__ static __forceinline__ void decode_u4_bf16_f16(
@@ -55,8 +81,8 @@ struct TraitBF16 {
         uint32_t half_idx,
         _Float16 out[16]) {
         const uint32_t c8 = c.sb * 4u + half_idx * 2u;
-        const uint4 raw0 = c.slab[c8 * 32u + c.lane];
-        const uint4 raw1 = c.slab[(c8 + 1u) * 32u + c.lane];
+        const uint4 raw0 = c.use_nt ? load_u4_nt(c.slab + c8 * 32u + c.lane) : c.slab[c8 * 32u + c.lane];
+        const uint4 raw1 = c.use_nt ? load_u4_nt(c.slab + (c8 + 1u) * 32u + c.lane) : c.slab[(c8 + 1u) * 32u + c.lane];
         decode_u4_bf16_f16(raw0, out);
         decode_u4_bf16_f16(raw1, out + 8u);
     }

@@ -72,6 +72,22 @@ void compute_softmax_probs(
     }
 }
 
+constexpr uint32_t kMaxFrontierEdges = DraftTree::kMaxNodes * kMaxSelectorTopK;
+
+struct FixedFrontier {
+    std::array<CandidateEdge, kMaxFrontierEdges> data{};
+    uint32_t                                     size = 0u;
+
+    void push_back(const CandidateEdge& e) noexcept {
+        data[size++] = e;
+    }
+};
+
+struct FixedChildren {
+    std::array<std::array<uint32_t, DraftTree::kMaxNodes>, DraftTree::kMaxNodes> items{};
+    std::array<uint32_t, DraftTree::kMaxNodes>                                   counts{};
+};
+
 void push_children_for_node(
     uint32_t parent_idx,
     const ExpansionNode& parent_node,
@@ -79,7 +95,7 @@ void push_children_for_node(
     std::span<const float> transition_scores,
     uint32_t transition_stride_k,
     const TreeConfig& cfg,
-    std::vector<CandidateEdge>& frontier) {
+    FixedFrontier& frontier) {
     const uint32_t slot_idx = parent_node.depth;
     if (slot_idx >= slots.size()) {
         return;
@@ -141,16 +157,17 @@ void push_children_for_node(
 void dfs_emit_preorder(
     uint32_t old_idx,
     int32_t new_parent,
-    const std::vector<ExpansionNode>& nodes,
-    const std::vector<std::vector<uint32_t>>& children,
+    const std::array<ExpansionNode, DraftTree::kMaxNodes>& nodes,
+    const FixedChildren& children,
     DraftTree& out_tree) noexcept {
     const uint32_t new_idx = out_tree.n_nodes++;
     out_tree.tokens[new_idx]      = nodes[old_idx].token_id;
     out_tree.parents[new_idx]     = new_parent;
     out_tree.draft_probs[new_idx] = nodes[old_idx].cond_prob;
 
-    for (uint32_t child_old : children[old_idx]) {
-        dfs_emit_preorder(child_old, static_cast<int32_t>(new_idx), nodes, children, out_tree);
+    const uint32_t n_ch = children.counts[old_idx];
+    for (uint32_t ci = 0u; ci < n_ch; ++ci) {
+        dfs_emit_preorder(children.items[old_idx][ci], static_cast<int32_t>(new_idx), nodes, children, out_tree);
     }
 }
 
@@ -200,28 +217,33 @@ core::Result<DraftTree> build_dfs_draft_tree(
         }
     }
 
-    // 1. Best-first expansion from root node 0 (anchor_token) up to cfg.max_nodes
-    std::vector<ExpansionNode> nodes;
-    nodes.reserve(cfg.max_nodes);
-    nodes.push_back(ExpansionNode{anchor_token, -1, 0u, 0u, 1.0f, 1.0f});
+    // 1. Zero-heap-allocation best-first expansion from root node 0 (anchor_token) up to cfg.max_nodes
+    std::array<ExpansionNode, DraftTree::kMaxNodes> nodes{};
+    uint32_t n_nodes = 1u;
+    nodes[0] = ExpansionNode{anchor_token, -1, 0u, 0u, 1.0f, 1.0f};
 
-    std::vector<std::vector<uint32_t>> children(cfg.max_nodes);
-    std::vector<CandidateEdge> frontier;
-    frontier.reserve(64u);
+    FixedChildren children{};
+    FixedFrontier frontier{};
 
     if (cfg.max_nodes > 1u && !slots.empty()) {
         push_children_for_node(0u, nodes[0], slots, transition_scores, transition_stride_k, cfg, frontier);
     }
 
-    while (nodes.size() < cfg.max_nodes && !frontier.empty()) {
-        auto best_it = std::min_element(frontier.begin(), frontier.end(), edge_better);
-        const CandidateEdge best = *best_it;
-        frontier.erase(best_it);
+    while (n_nodes < cfg.max_nodes && frontier.size > 0u) {
+        uint32_t best_i = 0u;
+        for (uint32_t fi = 1u; fi < frontier.size; ++fi) {
+            if (edge_better(frontier.data[fi], frontier.data[best_i])) {
+                best_i = fi;
+            }
+        }
+        const CandidateEdge best = frontier.data[best_i];
+        frontier.data[best_i] = frontier.data[--frontier.size];
 
         // Deduplicate sibling token IDs under the same parent
         bool duplicate = false;
-        for (uint32_t existing : children[best.parent_idx]) {
-            if (nodes[existing].token_id == best.token_id) {
+        const uint32_t p_cnt = children.counts[best.parent_idx];
+        for (uint32_t ci = 0u; ci < p_cnt; ++ci) {
+            if (nodes[children.items[best.parent_idx][ci]].token_id == best.token_id) {
                 duplicate = true;
                 break;
             }
@@ -230,25 +252,27 @@ core::Result<DraftTree> build_dfs_draft_tree(
             continue;
         }
 
-        const uint32_t new_idx = static_cast<uint32_t>(nodes.size());
-        nodes.push_back(ExpansionNode{
+        const uint32_t new_idx = n_nodes++;
+        nodes[new_idx] = ExpansionNode{
             best.token_id,
             static_cast<int32_t>(best.parent_idx),
             best.depth,
             best.cand_idx,
             best.cond_prob,
-            best.priority});
-        children[best.parent_idx].push_back(new_idx);
+            best.priority};
+        children.items[best.parent_idx][children.counts[best.parent_idx]++] = new_idx;
 
-        if (nodes.size() < cfg.max_nodes) {
+        if (n_nodes < cfg.max_nodes) {
             push_children_for_node(new_idx, nodes[new_idx], slots, transition_scores, transition_stride_k, cfg, frontier);
         }
     }
 
     // 2. Sort each node's children descending by (cond_prob, priority, -token_id)
     //    so pre-order DFS places the primary spine in contiguous slots 0, 1, ..., k!
-    for (uint32_t i = 0u; i < static_cast<uint32_t>(nodes.size()); ++i) {
-        std::sort(children[i].begin(), children[i].end(), [&](uint32_t a, uint32_t b) {
+    for (uint32_t i = 0u; i < n_nodes; ++i) {
+        auto* ch_beg = children.items[i].data();
+        auto* ch_end = ch_beg + children.counts[i];
+        std::sort(ch_beg, ch_end, [&](uint32_t a, uint32_t b) {
             if (nodes[a].cond_prob != nodes[b].cond_prob) {
                 return nodes[a].cond_prob > nodes[b].cond_prob;
             }

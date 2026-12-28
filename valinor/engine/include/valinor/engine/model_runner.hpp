@@ -127,9 +127,10 @@ struct ForwardRequest {
     SamplingConfig                     sampling{};
     bool                               capture_taps     = false;
     bool                               use_prefix_cache = true;
-    std::span<const uint32_t>          grammar_bitmask;       // Optional packed allowed-token bitmask
-    std::span<const int32_t>           history_tokens;        // Optional recent tokens for penalties
-    std::span<const ImageEmbeddingSpan> image_embeddings;     // Optional multimodal FP16 embeddings (prefill)
+    std::span<const uint32_t>          grammar_bitmask;            // Optional packed allowed-token bitmask
+    std::span<const int32_t>           history_tokens;             // Optional recent tokens for penalties
+    std::span<const ImageEmbeddingSpan> image_embeddings;          // Optional multimodal FP16 embeddings (prefill)
+    std::span<const int32_t>           speculative_header_tokens;  // Optional pre-TTFT hidden header chain verified causally in final prefill chunk
 };
 
 struct StepOutput {
@@ -172,7 +173,8 @@ struct PrefillSliceRequest {
     bool                               use_prefix_cache = true;
     std::span<const uint32_t>          grammar_bitmask;
     std::span<const int32_t>           history_tokens;
-    std::span<const ImageEmbeddingSpan> image_embeddings;     // Optional multimodal FP16 embeddings
+    std::span<const ImageEmbeddingSpan> image_embeddings;          // Optional multimodal FP16 embeddings
+    std::span<const int32_t>           speculative_header_tokens;  // Optional pre-TTFT hidden header chain verified causally in final chunk
 };
 
 struct PrefillSliceOutput {
@@ -181,6 +183,8 @@ struct PrefillSliceOutput {
     uint32_t prefilled_tokens      = 0;
     bool     completed             = false;
     int32_t  next_token            = -1;
+    uint32_t accepted_count        = 0;
+    std::array<int32_t, runtime::CoherentMailbox::kMaxAcceptedTokens> accepted_tokens{};
     uint32_t seq_len_after         = 0;
     uint64_t step_seq              = 0;
 };
@@ -332,6 +336,21 @@ public:
     virtual void reset_roofline_profile() noexcept {}
     [[nodiscard]] virtual std::optional<bench::RooflineSnapshot> roofline_snapshot() const {
         return std::nullopt;
+    }
+
+    // Optional zero-drafter pre-TTFT speculative verification for hidden parser headers:
+    // verifies a compact header tree while keeping deferred prefill taps & drafter restore
+    // untouched until the first visible token streams.
+    [[nodiscard]] virtual bool can_run_pre_ttft_header_step(uint32_t /*seq_id*/) const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual core::Result<StepOutput> speculative_header_step(
+        uint32_t /*seq_id*/,
+        const DraftTree& /*header_tree*/,
+        const SamplingConfig& /*sampling*/,
+        std::span<const int32_t> /*history_tokens*/ = {}) {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedHardware, "speculative_header_step not implemented");
     }
 
     // Block-level KV snapshot export/import for --cache-ram, --cache-disk & prompt learning (WP 1B.4).

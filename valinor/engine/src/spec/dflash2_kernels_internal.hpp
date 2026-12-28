@@ -17,7 +17,8 @@ namespace valinor::engine::spec::detail {
     uint32_t n_taps,
     uint32_t n_tokens,
     uint32_t H,
-    uint32_t token_offset = 0u);
+    uint32_t token_offset = 0u,
+    const runtime::StepParams* step_params_dev = nullptr);
 
 [[nodiscard]] core::Status hip_launch_dflash2_assemble_block_tokens(
     const runtime::HipStream& stream,

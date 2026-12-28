@@ -128,10 +128,8 @@ public:
 
     // Speculative decoding, XGrammar & DynamicPool integration (WP 1.7)
     void set_drafter(IDrafter* drafter) noexcept override {
-        drafter_                    = drafter;
-        pending_prefill_tap_tokens_ = 0u;
-        pending_prefill_tap_seq_id_ = 0u;
-        pending_drafter_restore_    = false;
+        drafter_ = drafter;
+        clear_pending_taps();
     }
     void set_grammar_matcher(spec::GrammarMatcher* grammar) noexcept { grammar_matcher_ = grammar; }
     void set_tree_config(const TreeConfig& cfg) noexcept override { tree_cfg_ = cfg; }
@@ -140,7 +138,20 @@ public:
     [[nodiscard]] spec::GrammarMatcher* grammar_matcher() const noexcept { return grammar_matcher_; }
     [[nodiscard]] const TreeConfig&     tree_config() const noexcept { return tree_cfg_; }
     [[nodiscard]] uint32_t              pending_prefill_tap_tokens() const noexcept { return pending_prefill_tap_tokens_; }
+    [[nodiscard]] uint32_t              pending_header_tap_count() const noexcept { return pending_header_tap_count_; }
     [[nodiscard]] bool                  pending_drafter_restore() const noexcept { return pending_drafter_restore_; }
+    [[nodiscard]] bool                  has_pending_prefill_taps(uint32_t seq_id) const noexcept {
+        return pending_prefill_tap_tokens_ > 0u && pending_prefill_tap_seq_id_ == seq_id;
+    }
+    [[nodiscard]] bool                  has_pending_header_taps(uint32_t seq_id) const noexcept {
+        return pending_header_tap_count_ > 0u && pending_header_tap_seq_id_ == seq_id;
+    }
+    [[nodiscard]] bool                  has_deferred_drafter_work(uint32_t seq_id) const noexcept {
+        return has_pending_prefill_taps(seq_id) || pending_drafter_restore_;
+    }
+    [[nodiscard]] bool                  can_run_pre_ttft_header_step(uint32_t seq_id) const noexcept override {
+        return has_deferred_drafter_work(seq_id) && !has_pending_header_taps(seq_id);
+    }
 
     [[nodiscard]] const void* tap_buffer_dev(uint32_t rank, uint32_t tap_index) const noexcept;
     [[nodiscard]] std::vector<const void*> tap_buffers_dev(uint32_t rank) const;
@@ -177,6 +188,15 @@ public:
         int32_t anchor_token,
         const SamplingConfig& sampling,
         std::span<const int32_t> history_tokens = {});
+
+    // Lightweight zero-drafter pre-TTFT speculative verification for hidden parser headers:
+    // verifies `header_tree` in ONE compact target pass while keeping deferred prefill taps
+    // (`tap_bufs_f16`) and drafter restoration untouched until the first visible token streams!
+    [[nodiscard]] core::Result<StepOutput> speculative_header_step(
+        uint32_t seq_id,
+        const DraftTree& header_tree,
+        const SamplingConfig& sampling,
+        std::span<const int32_t> history_tokens = {}) override;
 
     struct GenerateOptions {
         uint32_t                     seq_id           = 0u;
@@ -288,6 +308,8 @@ private:
 
         // Drafter tap buffers [max_decode_t, H] FP16 per configured tap layer
         std::vector<void*>                      tap_bufs_f16;
+        // Secondary pre-TTFT header tap buffers [max_lm_t, H] FP16 (rank 0 only, ~1 MiB total)
+        std::vector<void*>                      header_tap_bufs_f16;
 
         // Per-step dynamic metadata buffers (fixed static device ptrs + pinned staging)
         int32_t*                                active_tokens_dev  = nullptr; // [max_batch]
@@ -355,7 +377,8 @@ private:
         bool capture_taps,
         std::span<const uint32_t> grammar_bitmask,
         std::span<const int32_t> history_tokens,
-        StepOutput& out_step);
+        StepOutput& out_step,
+        bool use_header_tap_bufs = false);
 
     [[nodiscard]] core::Status record_single_gpu_forward(
         RankState& rs,
@@ -372,7 +395,8 @@ private:
         uint32_t history_len,
         bool has_grammar_mask,
         uint32_t grammar_stride_words,
-        uint64_t step_seq);
+        uint64_t step_seq,
+        bool use_header_tap_bufs = false);
 
     [[nodiscard]] core::Status execute_single_gpu_staged_forward(
         RankState& rs,
@@ -390,7 +414,8 @@ private:
         bool has_grammar_mask,
         uint32_t grammar_stride_words,
         uint32_t graph_aux,
-        uint64_t step_seq);
+        uint64_t step_seq,
+        bool use_header_tap_bufs = false);
 
     [[nodiscard]] bool         use_async_staging_for_decode() const noexcept;
     void                       ensure_staging_lease(RankState& rs) noexcept;
@@ -484,9 +509,22 @@ private:
     uint32_t                                    gemm_split_k_override_    = 0u;
     uint64_t                                    total_active_weight_bytes_ = 0u;
     std::vector<uint32_t>                       grammar_mask_scratch_;
+    void clear_pending_taps() noexcept {
+        pending_prefill_tap_tokens_ = 0u;
+        pending_prefill_tap_seq_id_ = 0u;
+        pending_header_tap_count_   = 0u;
+        pending_header_tap_seq_id_  = 0u;
+        pending_drafter_restore_    = false;
+    }
+
     std::vector<const void*>                    rank0_tap_ptrs_cache_;
+    std::vector<const void*>                    rank0_header_tap_ptrs_cache_;
     uint32_t                                    pending_prefill_tap_tokens_ = 0u;
     uint32_t                                    pending_prefill_tap_seq_id_ = 0u;
+    uint32_t                                    pending_header_tap_count_   = 0u;
+    uint32_t                                    pending_header_tap_seq_id_  = 0u;
+    std::array<int32_t, DraftTree::kMaxNodes>   pending_header_tap_slots_{};
+    std::array<int32_t, DraftTree::kMaxNodes>   pending_header_accepted_tokens_{};
     bool                                        pending_drafter_restore_    = false;
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     uint64_t                                    step_seq_             = 0;

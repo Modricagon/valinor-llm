@@ -2202,3 +2202,243 @@ TEST_CASE("WP1B.3 GPU: k_apply_grammar_bitmask_batched + k_gpu_batch_sample (B={
         }
     }
 }
+
+TEST_CASE("GPU: Pillar-2 decode regressions (32-tok dsplit FA2 D=128, VTopK T=16 top-2 seed & skip_lse, float4 logit_softcap)") {
+    const int dev_id = pick_gpu_device();
+    auto stream_res  = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream_res.ok());
+    HipStream& stream = stream_res.value();
+
+    uint32_t rng = 0x20261228u;
+
+    // 1. k_paged_fa2_decode_wmma_dsplit (T=16, D=128, num_splits=1, n_kv=85: 2+ full interior pairs + odd tail + tree + gate)
+    {
+        constexpr uint32_t T       = 16u;
+        constexpr uint32_t nHQ     = 8u;
+        constexpr uint32_t nHKV    = 2u;
+        constexpr uint32_t D       = 128u;
+        constexpr uint32_t nPrefix = 69u; // 4 full interior blocks (2 pairs) + 1 boundary block + tree block = 85 KV!
+        constexpr uint32_t nKV     = nPrefix + T;
+
+        auto fx = build_paged_kv_fixture(dev_id, nKV, nHKV, D, KvDtype::F16, KvDtype::F16, 0xD512u);
+        std::vector<uint16_t> h_q(T * nHQ * D), h_gate(T * nHQ * D);
+        for (size_t i = 0; i < T * nHQ * D; ++i) {
+            h_q[i]    = f32_to_f16(rand_f32(rng, 1.0f));
+            h_gate[i] = f32_to_f16(rand_f32(rng, 2.0f));
+        }
+        auto d_q    = upload_vec(dev_id, h_q);
+        auto d_gate = upload_vec(dev_id, h_gate);
+        auto d_out  = HipDeviceBuffer::allocate(T * nHQ * D * sizeof(float), dev_id).value();
+
+        const std::vector<int32_t> parents = {-1, 0, 1, 2, 3, 2, 5, 1, 7, 8, 0, 10, 11, 10, 13, -2};
+        std::vector<uint32_t> tmask(T, 0u);
+        for (uint32_t i = 0u; i < 15u; ++i) {
+            int32_t cur = static_cast<int32_t>(i);
+            while (cur >= 0) {
+                tmask[i] |= (1u << static_cast<uint32_t>(cur));
+                cur = parents[static_cast<size_t>(cur)];
+            }
+        }
+        tmask[15] = 0u;
+        auto d_tmask = upload_vec(dev_id, tmask);
+
+        auto sp = StepParamsBuffer::create(dev_id, true).value();
+        sp.host_ptr()->n_kv               = nKV;
+        sp.host_ptr()->pos                = nPrefix;
+        sp.host_ptr()->draft_n_nodes      = 15u;
+        sp.host_ptr()->kv_block_table_dev = fx.d_bt.as<int32_t>();
+        sp.host_ptr()->tree_mask_dev      = d_tmask.as<uint32_t>();
+        REQUIRE(sp.upload_async(stream).ok());
+
+        PagedAttentionParams p{};
+        p.q_f16           = d_q.data();
+        p.k_pool          = fx.d_k_pool.data();
+        p.v_pool          = fx.d_v_pool.data();
+        p.gate_f16_opt    = d_gate.data();
+        p.out_f32         = d_out.as<float>();
+        p.step_params_dev = sp.device_ptr();
+        p.T               = T;
+        p.n_head_q        = nHQ;
+        p.n_head_kv       = nHKV;
+        p.head_dim        = D;
+        p.n_kv            = nKV;
+        p.q_pos_base      = nPrefix;
+        p.causal          = true;
+        p.k_dtype         = KvDtype::F16;
+        p.v_dtype         = KvDtype::F16;
+        REQUIRE(launch_paged_attention(stream, p).ok());
+        REQUIRE(stream.synchronize().ok());
+
+        std::vector<float> ref(T * nHQ * D, 0.0f);
+        REQUIRE(cpu_reference_paged_attention(
+            h_q, fx.h_k_pool, fx.h_v_pool, h_gate, fx.block_table, tmask,
+            T, nHQ, nHKV, D, nKV, nPrefix, 0u, 0u, 0.0f, true, KvDtype::F16, KvDtype::F16, ref).ok());
+        CHECK(max_abs_diff_f32(download_vec<float>(d_out, T * nHQ * D), ref) < 2e-3f);
+    }
+
+    // 2. VTopK T=16 (16-block clamp) with k=256 (top-2/thread seed) & k=16 + skip_lse={false, true}
+    {
+        constexpr uint32_t T = 16u;
+        constexpr uint32_t V = 65541u; // Non-multiple of 4 tail coverage + multi-block T>=8 clamp!
+        std::vector<float> h_logits(static_cast<size_t>(T) * V);
+        for (size_t i = 0; i < h_logits.size(); ++i) {
+            h_logits[i] = rand_f32(rng, 12.0f);
+        }
+        for (uint32_t t = 0u; t < T; ++t) {
+            float* row = h_logits.data() + static_cast<size_t>(t) * V;
+            row[7]     = 22.0f;
+            row[32768] = 22.0f;
+            row[V - 1] = 24.0f + static_cast<float>(t) * 0.25f;
+        }
+        auto d_logits = upload_vec(dev_id, h_logits);
+        auto d_out    = HipDeviceBuffer::allocate(T * sizeof(VTopKRow), dev_id).value();
+        const size_t sc_b = vtopk_local_required_scratch_bytes(T, V);
+        auto d_sc     = HipDeviceBuffer::allocate(sc_b, dev_id).value();
+
+        for (uint32_t K : {16u, 256u}) {
+            for (bool skip_lse : {false, true}) {
+                CAPTURE(K);
+                CAPTURE(skip_lse);
+                VTopKLocalParams vp{};
+                vp.logits_f32    = d_logits.as<float>();
+                vp.out_rows_dev  = d_out.as<VTopKRow>();
+                vp.scratch       = d_sc.data();
+                vp.scratch_bytes = sc_b;
+                vp.T             = T;
+                vp.vocab_local   = V;
+                vp.vocab_offset  = 0u;
+                vp.k             = K;
+                vp.skip_lse      = skip_lse;
+                REQUIRE(launch_tp_vtopk_local(stream, vp).ok());
+                REQUIRE(stream.synchronize().ok());
+
+                const auto gpu = download_vec<VTopKRow>(d_out, T);
+                for (uint32_t t = 0u; t < T; ++t) {
+                    const auto ref = cpu_reference_vtopk_local_row(
+                        std::span<const float>(h_logits.data() + static_cast<size_t>(t) * V, V), 0u, K);
+                    CHECK(gpu[t].k == K);
+                    CHECK(gpu[t].max_logit == ref.max_logit);
+                    if (!skip_lse) {
+                        CHECK(gpu[t].lse == doctest::Approx(ref.lse).epsilon(1e-4f));
+                    }
+                    for (uint32_t i = 0u; i < K; ++i) {
+                        CHECK(gpu[t].ids[i] == ref.ids[i]);
+                        CHECK(gpu[t].logits[i] == ref.logits[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Vectorized float4 k_logit_scale_softcap with fast_tanh_f32 across all regimes + tail
+    //    AND fused logit_scale+softcap inside k_vtopk_block_pass parity check!
+    {
+        constexpr uint32_t T = 3u;
+        constexpr uint32_t V = 1027u;
+        std::vector<float> h_in(T * V);
+        for (float& x : h_in) x = rand_f32(rng, 40.0f);
+        // Pin exact boundary regimes for fast_tanh_f32 (|z| < 0.004, mid, |z| >= 9.5, +/-500)
+        h_in[0] = 0.0f;
+        h_in[1] = 0.001f * 40.0f;
+        h_in[2] = -0.003f * 40.0f;
+        h_in[3] = 0.004f * 40.0f;
+        h_in[4] = 9.5f * 40.0f;
+        h_in[5] = -9.5f * 40.0f;
+        h_in[6] = 500.0f;
+        h_in[7] = -500.0f;
+        auto d_raw = upload_vec(dev_id, h_in);
+        auto d_buf = upload_vec(dev_id, h_in);
+        REQUIRE(launch_logit_scale_softcap(stream, d_buf.as<float>(), T, V, 0.75f, 30.0f).ok());
+        REQUIRE(stream.synchronize().ok());
+        std::vector<float> ref(T * V);
+        for (size_t i = 0; i < h_in.size(); ++i) {
+            ref[i] = 30.0f * std::tanh((h_in[i] * 0.75f) / 30.0f);
+        }
+        CHECK(max_abs_diff_f32(download_vec<float>(d_buf, T * V), ref) < 1e-5f);
+
+        // Verify fused scale+softcap in launch_tp_vtopk_local matches standalone softcap + vtopk!
+        auto d_out_fused = HipDeviceBuffer::allocate(T * sizeof(VTopKRow), dev_id).value();
+        auto d_out_ref   = HipDeviceBuffer::allocate(T * sizeof(VTopKRow), dev_id).value();
+        const size_t sc_b = std::max<size_t>(256u, vtopk_local_required_scratch_bytes(T, V));
+        auto d_sc = HipDeviceBuffer::allocate(sc_b, dev_id).value();
+
+        VTopKLocalParams vp_f{};
+        vp_f.logits_f32    = d_raw.as<float>();
+        vp_f.out_rows_dev  = d_out_fused.as<VTopKRow>();
+        vp_f.scratch       = d_sc.data();
+        vp_f.scratch_bytes = sc_b;
+        vp_f.T             = T;
+        vp_f.vocab_local   = V;
+        vp_f.vocab_offset  = 0u;
+        vp_f.k             = 64u;
+        vp_f.logit_scale   = 0.75f;
+        vp_f.softcap       = 30.0f;
+        REQUIRE(launch_tp_vtopk_local(stream, vp_f).ok());
+
+        VTopKLocalParams vp_r = vp_f;
+        vp_r.logits_f32   = d_buf.as<float>();
+        vp_r.out_rows_dev = d_out_ref.as<VTopKRow>();
+        vp_r.logit_scale  = 1.0f;
+        vp_r.softcap      = 0.0f;
+        REQUIRE(launch_tp_vtopk_local(stream, vp_r).ok());
+        REQUIRE(stream.synchronize().ok());
+
+        const auto got_f = download_vec<VTopKRow>(d_out_fused, T);
+        const auto got_r = download_vec<VTopKRow>(d_out_ref, T);
+        for (uint32_t t = 0u; t < T; ++t) {
+            CHECK(got_f[t].k == got_r[t].k);
+            CHECK(got_f[t].max_logit == doctest::Approx(got_r[t].max_logit).epsilon(1e-5f));
+            CHECK(got_f[t].lse == doctest::Approx(got_r[t].lse).epsilon(1e-4f));
+            for (uint32_t i = 0u; i < got_r[t].k; ++i) {
+                CHECK(got_f[t].ids[i] == got_r[t].ids[i]);
+                CHECK(got_f[t].logits[i] == doctest::Approx(got_r[t].logits[i]).epsilon(1e-5f));
+            }
+        }
+    }
+
+    // 4. Vectorized kFastCompactKv128 (Q8/Q4) path inside k_paged_fa2_decode_wmma_dsplit (T=16, D=128)
+    {
+        constexpr uint32_t T       = 16u;
+        constexpr uint32_t nHQ     = 8u;
+        constexpr uint32_t nHKV    = 2u;
+        constexpr uint32_t D       = 128u;
+        constexpr uint32_t nKV     = 96u;
+        constexpr uint32_t nPrefix = nKV - T;
+
+        auto fx = build_paged_kv_fixture(dev_id, nKV, nHKV, D, KvDtype::Q8, KvDtype::Q4, 0xD584u);
+        std::vector<uint16_t> h_q(T * nHQ * D);
+        for (uint16_t& v : h_q) v = f32_to_f16(rand_f32(rng, 0.7f));
+        auto d_q   = upload_vec(dev_id, h_q);
+        auto d_out = HipDeviceBuffer::allocate(T * nHQ * D * sizeof(float), dev_id).value();
+
+        auto sp = StepParamsBuffer::create(dev_id, true).value();
+        sp.host_ptr()->n_kv               = nKV;
+        sp.host_ptr()->pos                = nPrefix;
+        sp.host_ptr()->kv_block_table_dev = fx.d_bt.as<int32_t>();
+        REQUIRE(sp.upload_async(stream).ok());
+
+        PagedAttentionParams p{};
+        p.q_f16           = d_q.data();
+        p.k_pool          = fx.d_k_pool.data();
+        p.v_pool          = fx.d_v_pool.data();
+        p.out_f32         = d_out.as<float>();
+        p.step_params_dev = sp.device_ptr();
+        p.T               = T;
+        p.n_head_q        = nHQ;
+        p.n_head_kv       = nHKV;
+        p.head_dim        = D;
+        p.n_kv            = nKV;
+        p.q_pos_base      = nPrefix;
+        p.causal          = true;
+        p.k_dtype         = KvDtype::Q8;
+        p.v_dtype         = KvDtype::Q4;
+        REQUIRE(launch_paged_attention(stream, p).ok());
+        REQUIRE(stream.synchronize().ok());
+
+        std::vector<float> ref(T * nHQ * D, 0.0f);
+        REQUIRE(cpu_reference_paged_attention(
+            h_q, fx.h_k_pool, fx.h_v_pool, {}, fx.block_table, {},
+            T, nHQ, nHKV, D, nKV, nPrefix, 0u, 0u, 0.0f, true, KvDtype::Q8, KvDtype::Q4, ref).ok());
+        CHECK(max_abs_diff_f32(download_vec<float>(d_out, T * nHQ * D), ref) < 3e-3f);
+    }
+}

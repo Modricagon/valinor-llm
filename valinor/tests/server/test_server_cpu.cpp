@@ -5223,3 +5223,268 @@ TEST_CASE("M1B Audit BLOCKER-1: Scheduler Deep Branch Coverage (Regex Grammar Te
         std::filesystem::remove_all(cdir, ec);
     }
 }
+
+TEST_CASE("Server CPU: Pre-TTFT hidden-header probing, DFS trie, and zero-drafter speculative_header_step") {
+    const auto tok = make_cpu_server_tokenizer();
+    REQUIRE(tok.valid());
+
+    // 1. probe_pre_ttft_header_candidates across Plain, Invalid, GenericThink, and MuseAtem
+    {
+        engine::vocab::Tokenizer empty_tok{};
+        CHECK(probe_pre_ttft_header_candidates(empty_tok, ParserFormat::MuseAtem).sequences.empty());
+        CHECK(probe_pre_ttft_header_candidates(tok, ParserFormat::Plain).sequences.empty());
+
+        const auto think_cands = probe_pre_ttft_header_candidates(tok, ParserFormat::GenericThink);
+        REQUIRE(think_cands.sequences.size() >= 2u);
+
+        const auto muse_cands = probe_pre_ttft_header_candidates(tok, ParserFormat::MuseAtem);
+        REQUIRE(muse_cands.sequences.size() >= 5u);
+
+        // Primary anchor from " to=self<|message|>" merges BOTH " to=self<|message|>" (primary spine)
+        // and " to=user<|message|>" (side branch) into a single strictly valid DFS DraftTree!
+        const int32_t sp_anchor = muse_cands.sequences[0][0];
+        const auto tree = build_pre_ttft_header_tree(sp_anchor, muse_cands, engine::DraftTree::kMaxNodes);
+        CHECK(tree.n_nodes > muse_cands.sequences[0].size());
+        CHECK(tree.n_nodes <= engine::DraftTree::kMaxNodes);
+        CHECK(tree.pad_to == engine::DraftTree::kMaxNodes);
+        CHECK(tree.tokens[0] == sp_anchor);
+        CHECK(tree.parents[0] == -1);
+        for (uint32_t i = 1u; i < tree.n_nodes; ++i) {
+            CHECK(tree.parents[i] >= 0);
+            CHECK(static_cast<uint32_t>(tree.parents[i]) < i);
+            CHECK(tree.draft_probs[i] == doctest::Approx(1.0f));
+        }
+
+        // Non-matching anchor returns a single-root tree (n_nodes == 1 -> skipped by scheduler)
+        const auto miss_tree = build_pre_ttft_header_tree(999999, muse_cands, 8u);
+        CHECK(miss_tree.n_nodes == 1u);
+        CHECK(miss_tree.pad_to == 8u);
+
+        // Adversarial duplicate & >kMaxNodes candidate clamping
+        PreTtftHeaderCandidates adv{};
+        adv.sequences.push_back({10});                         // too short (< 2) -> skipped
+        adv.sequences.push_back({10, 20, 30, 40});             // primary
+        adv.sequences.push_back({10, 20, 30, 40});             // exact dup -> deduped in trie
+        for (int32_t branch = 1; branch <= 20; ++branch) {
+            adv.sequences.push_back({10, 100 + branch, 200 + branch});
+        }
+        const auto capped = build_pre_ttft_header_tree(10, adv, 16u);
+        CHECK(capped.n_nodes == engine::DraftTree::kMaxNodes);
+        CHECK(capped.pad_to == engine::DraftTree::kMaxNodes);
+    }
+
+    // 2. End-to-end ServerScheduler pre-TTFT hidden-header fast path (ZERO fake empty SSE deltas!)
+    auto encode_str = [&](std::string_view s) {
+        engine::vocab::EncodeOptions eo{};
+        eo.add_bos       = false;
+        eo.add_eos       = false;
+        eo.parse_special = true;
+        auto r = tok.encode(s, eo);
+        REQUIRE(r.ok());
+        return r.value();
+    };
+    const std::string muse_tpl =
+        "{% for m in messages %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|end|>{% endfor %}"
+        "{% if add_generation_prompt %}<|start|>assistant{% endif %}";
+    // Make ChatTemplateEngine detect MuseAtem via "<|start|>assistant to="
+    const std::string muse_atem_tpl =
+        "{% if false %}<|start|>assistant to={% endif %}" + muse_tpl;
+
+    // 2a. Happy path: prefill emits " " (first token of " to=self<|message|>"), header step accepts
+    //     remaining hidden header tokens + first visible reasoning token BEFORE drafter_->propose_tree!
+    {
+        auto runner = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), 512u, tok.eos_token_id());
+        auto* raw_runner = runner.get();
+        raw_runner->set_enable_pre_ttft_header_step(true);
+        raw_runner->set_scripted_tokens(
+            encode_str(" to=self<|message|>hello world<|eom|><|start|>assistant to=user<|message|>123<|end_of_text|>"));
+
+        auto drafter = std::make_unique<MockDrafter>(encode_str(" world"));
+        auto* raw_drafter = drafter.get();
+
+        auto tmpl = ChatTemplateEngine::create(muse_atem_tpl, "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl.ok());
+        REQUIRE(tmpl.value().recommended_parser_format() == ParserFormat::MuseAtem);
+
+        SchedulerConfig sc{};
+        sc.model_id  = "PreTtftMuse";
+        sc.num_slots = 1u;
+        RuntimeConfigStore rcs;
+        ServerScheduler sched(sc, std::move(runner), std::move(drafter), tok, std::move(tmpl.value()), &rcs);
+        sched.start();
+
+        InferenceRequest req{};
+        req.request_id = "pre-ttft-ok";
+        req.is_chat    = true;
+        req.stream     = true;
+        req.max_tokens = 64u;
+        req.chat_input.messages = nlohmann::json::array({{{"role", "user"}, {"content", "hi"}}});
+        req.chat_input.add_generation_prompt = true;
+
+        auto handle = sched.submit(std::move(req));
+        std::vector<OutputDelta> streamed_deltas;
+        InferenceResult res{};
+        StreamEvent ev{};
+        while (handle.pop_event(ev)) {
+            if (ev.kind == StreamEvent::Kind::Delta) {
+                streamed_deltas.push_back(ev.delta);
+            } else if (ev.kind == StreamEvent::Kind::Completed) {
+                res = std::move(ev.result);
+            }
+        }
+        CHECK(raw_runner->header_step_calls.load() == 1u);
+        CHECK(raw_drafter->propose_calls.load() >= 1u);
+        CHECK_FALSE(streamed_deltas.empty());
+        // Strictly ZERO fake empty SSE deltas emitted!
+        for (const auto& d : streamed_deltas) {
+            if (d.kind == DeltaKind::Content || d.kind == DeltaKind::Reasoning) {
+                CHECK_FALSE(d.text.empty());
+            }
+        }
+        CHECK(res.reasoning_content.find("hello") != std::string::npos);
+        CHECK(res.content.find("123") != std::string::npos);
+        sched.stop();
+    }
+
+    // 2b. Early-stop inside speculative_header_step (EOG right after header -> finish_slot_ok!)
+    {
+        auto runner = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), 512u, tok.eos_token_id());
+        auto* raw_runner = runner.get();
+        raw_runner->set_enable_pre_ttft_header_step(true);
+        raw_runner->set_scripted_tokens(encode_str(" to=self<|message|><|end_of_text|>"));
+
+        auto drafter = std::make_unique<MockDrafter>();
+        auto tmpl = ChatTemplateEngine::create(muse_atem_tpl, "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl.ok());
+        SchedulerConfig sc{};
+        sc.model_id  = "PreTtftEog";
+        sc.num_slots = 1u;
+        RuntimeConfigStore rcs;
+        ServerScheduler sched(sc, std::move(runner), std::move(drafter), tok, std::move(tmpl.value()), &rcs);
+        sched.start();
+
+        InferenceRequest req{};
+        req.request_id = "pre-ttft-eog";
+        req.is_chat    = true;
+        req.max_tokens = 32u;
+        req.chat_input.messages = nlohmann::json::array({{{"role", "user"}, {"content", "hi"}}});
+        req.chat_input.add_generation_prompt = true;
+        auto res = sched.submit(std::move(req)).wait_for_result();
+        REQUIRE(res.ok());
+        CHECK(raw_runner->header_step_calls.load() == 1u);
+        sched.stop();
+    }
+
+    // 2c. Failure inside speculative_header_step -> cleanly fails slot without hanging
+    {
+        auto runner = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), 512u, tok.eos_token_id());
+        auto* raw_runner = runner.get();
+        raw_runner->set_enable_pre_ttft_header_step(true);
+        raw_runner->set_fail_header_step(true);
+        raw_runner->set_scripted_tokens(encode_str(" to=self<|message|>hello<|end_of_text|>"));
+
+        auto drafter = std::make_unique<MockDrafter>();
+        auto tmpl = ChatTemplateEngine::create(muse_atem_tpl, "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl.ok());
+        SchedulerConfig sc{};
+        sc.model_id  = "PreTtftErr";
+        sc.num_slots = 1u;
+        RuntimeConfigStore rcs;
+        ServerScheduler sched(sc, std::move(runner), std::move(drafter), tok, std::move(tmpl.value()), &rcs);
+        sched.start();
+
+        InferenceRequest req{};
+        req.request_id = "pre-ttft-err";
+        req.is_chat    = true;
+        req.max_tokens = 32u;
+        req.chat_input.messages = nlohmann::json::array({{{"role", "user"}, {"content", "hi"}}});
+        req.chat_input.add_generation_prompt = true;
+        auto res = sched.submit(std::move(req)).wait_for_result();
+        CHECK_FALSE(res.ok());
+        CHECK(raw_runner->header_step_calls.load() == 1u);
+        sched.stop();
+    }
+
+    // 2d. Fused prefill speculative header verification: verifies entire hidden header + first visible
+    //     token inside prefill() itself with ZERO separate speculative_header_step() forward pass!
+    {
+        auto runner = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), 512u, tok.eos_token_id());
+        auto* raw_runner = runner.get();
+        raw_runner->set_enable_pre_ttft_header_step(true);
+        raw_runner->set_enable_fused_prefill_header(true);
+        raw_runner->set_scripted_tokens(
+            encode_str(" to=self<|message|>hello world<|eom|><|start|>assistant to=user<|message|>123<|end_of_text|>"));
+
+        auto drafter = std::make_unique<MockDrafter>(encode_str(" world"));
+        auto tmpl = ChatTemplateEngine::create(muse_atem_tpl, "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl.ok());
+
+        SchedulerConfig sc{};
+        sc.model_id  = "PreTtftFusedOk";
+        sc.num_slots = 1u;
+        RuntimeConfigStore rcs;
+        ServerScheduler sched(sc, std::move(runner), std::move(drafter), tok, std::move(tmpl.value()), &rcs);
+        sched.start();
+
+        InferenceRequest req{};
+        req.request_id = "pre-ttft-fused-ok";
+        req.is_chat    = true;
+        req.stream     = true;
+        req.max_tokens = 64u;
+        req.chat_input.messages = nlohmann::json::array({{{"role", "user"}, {"content", "hi"}}});
+        req.chat_input.add_generation_prompt = true;
+
+        auto handle = sched.submit(std::move(req));
+        std::vector<OutputDelta> streamed_deltas;
+        InferenceResult res{};
+        StreamEvent ev{};
+        while (handle.pop_event(ev)) {
+            if (ev.kind == StreamEvent::Kind::Delta) {
+                streamed_deltas.push_back(ev.delta);
+            } else if (ev.kind == StreamEvent::Kind::Completed) {
+                res = std::move(ev.result);
+            }
+        }
+        CHECK(raw_runner->header_step_calls.load() == 0u);
+        CHECK_FALSE(streamed_deltas.empty());
+        CHECK(res.reasoning_content.find("hello") != std::string::npos);
+        CHECK(res.content.find("123") != std::string::npos);
+        sched.stop();
+    }
+
+    // 2e. Fused prefill speculative header early stop (EOG immediately after hidden header)
+    {
+        auto runner = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), 512u, tok.eos_token_id());
+        auto* raw_runner = runner.get();
+        raw_runner->set_enable_fused_prefill_header(true);
+        raw_runner->set_scripted_tokens(encode_str(" to=self<|message|><|end_of_text|>"));
+
+        auto drafter = std::make_unique<MockDrafter>();
+        auto tmpl = ChatTemplateEngine::create(muse_atem_tpl, "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl.ok());
+
+        SchedulerConfig sc{};
+        sc.model_id  = "PreTtftFusedEog";
+        sc.num_slots = 1u;
+        RuntimeConfigStore rcs;
+        ServerScheduler sched(sc, std::move(runner), std::move(drafter), tok, std::move(tmpl.value()), &rcs);
+        sched.start();
+
+        InferenceRequest req{};
+        req.request_id = "pre-ttft-fused-eog";
+        req.is_chat    = true;
+        req.max_tokens = 32u;
+        req.chat_input.messages = nlohmann::json::array({{{"role", "user"}, {"content", "hi"}}});
+        req.chat_input.add_generation_prompt = true;
+
+        auto res = sched.submit(std::move(req)).wait_for_result();
+        REQUIRE(res.ok());
+        CHECK(raw_runner->header_step_calls.load() == 0u);
+        sched.stop();
+    }
+}

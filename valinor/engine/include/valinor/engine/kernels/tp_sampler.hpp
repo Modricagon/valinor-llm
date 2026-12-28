@@ -146,6 +146,9 @@ struct VTopKLocalParams {
     uint32_t     vocab_local  = 0;
     uint32_t     vocab_offset = 0;       // Global token ID of local col 0
     uint32_t     k            = 128;     // Requested Top-K in [1, kVTopKMaxK]
+    bool         skip_lse     = false;   // Skip exp2f/LSE when caller only needs exact Top-K (e.g. DFlash2)
+    float        logit_scale  = 1.0f;    // Optional fused logit scale before Top-K/LSE (1.0f = identity)
+    float        softcap      = 0.0f;    // Optional fused tanh softcap before Top-K/LSE (<= 0.0f = disabled)
 };
 
 [[nodiscard]] core::Status launch_tp_vtopk_local(

@@ -1218,3 +1218,290 @@ TEST_CASE("WP 1B.2 Toy Muse + DFlash2 under DENSE_HOST_STREAM: Bit-Exact Specula
         CHECK(tel.spec_steps > 0u);
     }
 }
+
+TEST_CASE("E2E GPU: Pre-TTFT speculative_header_step preserves prefill taps, aligns DFlash2, and clears on HIGH-3 fallback") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto temp_dir = spec_temp_dir();
+
+    const auto muse_path   = temp_dir / "toy_muse_hdr.gguf";
+    const auto dflash_path = temp_dir / "toy_dflash_hdr.gguf";
+    REQUIRE(write_toy_muse_gguf(muse_path, ToyMuseConfig{}).ok());
+    REQUIRE(write_toy_dflash2_gguf(dflash_path, ToyDFlash2Config{}).ok());
+
+    auto dspec   = read_dflash2_spec(dflash_path);
+    auto dyn_est = DFlash2Drafter::estimate_required_dynamic_pool_bytes(dflash_path);
+    REQUIRE((dspec.ok() && dyn_est.ok()));
+
+    const std::vector<int32_t> prompt = {5, 11, 17, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73};
+    constexpr uint32_t kGenLen = 16u;
+
+    // 1. Target-only greedy reference
+    MuseGlimmerRunner ref_runner;
+    EngineLoadConfig ref_cfg{};
+    ref_cfg.model_path    = muse_path;
+    ref_cfg.world         = WorldConfig::single_gpu(dev, arch);
+    ref_cfg.max_ctx       = 256u;
+    ref_cfg.enable_graphs = true;
+    REQUIRE(ref_runner.load(ref_cfg).ok());
+    const auto baseline = run_target_only_greedy(ref_runner, 0u, prompt, kGenLen);
+    REQUIRE(baseline.size() == kGenLen);
+
+    // 2. MuseGlimmerRunner + DFlash2: prefill() -> speculative_header_step() -> speculative_step() loop
+    MuseGlimmerRunner runner;
+    EngineLoadConfig lcfg{};
+    lcfg.model_path         = muse_path;
+    lcfg.world              = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx            = 256u;
+    lcfg.max_prefill_chunk  = 64u;
+    lcfg.enable_graphs      = true;
+    lcfg.tap_layers         = dspec.value().target_layers;
+    lcfg.dynamic_pool_bytes = dyn_est.value() + (4ULL * 1024ULL * 1024ULL);
+    REQUIRE(runner.load(lcfg).ok());
+
+    DFlash2Drafter drafter;
+    DFlash2LoadConfig dlcfg{};
+    dlcfg.draft_path                 = dflash_path;
+    dlcfg.device_id                  = dev;
+    dlcfg.vram_arena                 = &runner.rank_arena(0u);
+    dlcfg.shared_token_embd          = runner.shared_token_embd(0u);
+    dlcfg.shared_lm_head             = runner.shared_lm_head(0u);
+    dlcfg.selector_codebooks_in_vram = false;
+    dlcfg.evict_for_prefill_enabled  = true;
+    dlcfg.enable_graphs              = true;
+    REQUIRE(drafter.load(dlcfg).ok());
+    runner.set_drafter(&drafter);
+    runner.set_tree_config(TreeConfig{0.7f, 0.02f, 15u, 16u});
+
+    SamplingConfig greedy{};
+    greedy.temperature = 0.0f;
+
+    ForwardRequest pre{};
+    pre.seq_id           = 7u;
+    pre.tokens           = prompt;
+    pre.sampling         = greedy;
+    pre.capture_taps     = true;
+    pre.use_prefix_cache = false;
+    auto pre_res = runner.prefill(pre);
+    REQUIRE(pre_res.ok());
+    REQUIRE(runner.has_pending_prefill_taps(7u));
+    REQUIRE_FALSE(runner.has_pending_header_taps(7u));
+    REQUIRE(runner.can_run_pre_ttft_header_step(7u));
+
+    std::vector<int32_t> generated;
+    generated.push_back(pre_res.value().next_token);
+    REQUIRE(generated[0] == baseline[0]);
+
+    // Build a header tree matching the exact next 2 tokens from baseline (+ 1 side branch)
+    DraftTree hdr_tree{};
+    hdr_tree.tokens.fill(0);
+    hdr_tree.parents.fill(-1);
+    hdr_tree.draft_probs.fill(1.0f);
+    hdr_tree.tokens[0] = baseline[0]; hdr_tree.parents[0] = -1;
+    hdr_tree.tokens[1] = baseline[1]; hdr_tree.parents[1] = 0;
+    hdr_tree.tokens[2] = baseline[2]; hdr_tree.parents[2] = 1;
+    hdr_tree.tokens[3] = (baseline[1] + 1) % 256; hdr_tree.parents[3] = 0;
+    hdr_tree.n_nodes = 4u;
+    hdr_tree.pad_to  = DraftTree::kMaxNodes;
+    REQUIRE(hdr_tree.finalize_and_validate().ok());
+
+    HotLoopGuard::reset_violation_count();
+    auto hdr_res = runner.speculative_header_step(7u, hdr_tree, greedy);
+    REQUIRE_MESSAGE(hdr_res.ok(), hdr_res.status().to_string());
+    // Must accept baseline[1], baseline[2], AND bonus baseline[3] in ONE shot (accepted_count == 3)!
+    CHECK(hdr_res.value().accepted_count == 3u);
+    for (uint32_t i = 0u; i < hdr_res.value().accepted_count; ++i) {
+        generated.push_back(hdr_res.value().accepted_tokens[i]);
+    }
+    // Deferred prefill taps MUST remain untouched AND header taps MUST now be pending!
+    CHECK(runner.has_pending_prefill_taps(7u));
+    CHECK(runner.has_pending_header_taps(7u));
+    CHECK(runner.pending_header_tap_count() == hdr_res.value().accepted_count);
+    CHECK_FALSE(runner.can_run_pre_ttft_header_step(7u));
+
+    // Following speculative_step() must flush BOTH prefill taps AND header taps in sequential order!
+    while (generated.size() < kGenLen) {
+        auto sp_res = runner.speculative_step(7u, generated.back(), greedy);
+        REQUIRE_MESSAGE(sp_res.ok(), sp_res.status().to_string());
+        CHECK_FALSE(runner.has_pending_prefill_taps(7u));
+        CHECK_FALSE(runner.has_pending_header_taps(7u));
+        for (uint32_t i = 0u; i < sp_res.value().accepted_count && generated.size() < kGenLen; ++i) {
+            generated.push_back(sp_res.value().accepted_tokens[i]);
+        }
+    }
+    CHECK(generated == baseline);
+    CHECK(runner.telemetry().hot_loop_violations == 0u);
+
+    // 3. Long-prompt (> 16 tokens) prefill -> speculative_header_step() -> speculative_step():
+    //    Regression test for DFlash2Drafter::ingest_taps() Region B (n_tokens > 16) immediately
+    //    followed by Region A (n_tokens <= 16) on the same stream with ZERO sync!
+    {
+        const std::vector<int32_t> long_prompt = {
+            5, 11, 17, 23, 29, 31, 37, 41, 43, 47, 53, 59,
+            61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109};
+        const auto long_base = run_target_only_greedy(ref_runner, 1u, long_prompt, kGenLen);
+        REQUIRE(long_base.size() == kGenLen);
+
+        runner.free_seq(7u);
+        ForwardRequest lpre{};
+        lpre.seq_id           = 8u;
+        lpre.tokens           = long_prompt;
+        lpre.sampling         = greedy;
+        lpre.capture_taps     = true;
+        lpre.use_prefix_cache = false;
+        auto lpre_res = runner.prefill(lpre);
+        REQUIRE(lpre_res.ok());
+        REQUIRE(lpre_res.value().next_token == long_base[0]);
+        REQUIRE(runner.can_run_pre_ttft_header_step(8u));
+
+        DraftTree lhdr{};
+        lhdr.tokens.fill(0);
+        lhdr.parents.fill(-1);
+        lhdr.draft_probs.fill(1.0f);
+        lhdr.tokens[0] = long_base[0]; lhdr.parents[0] = -1;
+        lhdr.tokens[1] = long_base[1]; lhdr.parents[1] = 0;
+        lhdr.tokens[2] = long_base[2]; lhdr.parents[2] = 1;
+        lhdr.n_nodes   = 3u;
+        lhdr.pad_to    = DraftTree::kMaxNodes;
+        REQUIRE(lhdr.finalize_and_validate().ok());
+
+        auto lhdr_res = runner.speculative_header_step(8u, lhdr, greedy);
+        REQUIRE_MESSAGE(lhdr_res.ok(), lhdr_res.status().to_string());
+        CHECK(lhdr_res.value().accepted_count == 3u);
+
+        std::vector<int32_t> lgen;
+        lgen.push_back(lpre_res.value().next_token);
+        for (uint32_t i = 0u; i < lhdr_res.value().accepted_count; ++i) {
+            lgen.push_back(lhdr_res.value().accepted_tokens[i]);
+        }
+        while (lgen.size() < kGenLen) {
+            auto sp_res = runner.speculative_step(8u, lgen.back(), greedy);
+            REQUIRE_MESSAGE(sp_res.ok(), sp_res.status().to_string());
+            for (uint32_t i = 0u; i < sp_res.value().accepted_count && lgen.size() < kGenLen; ++i) {
+                lgen.push_back(sp_res.value().accepted_tokens[i]);
+            }
+        }
+        CHECK(lgen == long_base);
+        runner.free_seq(8u);
+    }
+
+    // 4. [HIGH-3] Safety: non-speculative decode_step() & free_seq() MUST unconditionally clear header taps!
+    runner.free_seq(7u);
+    auto pre2 = runner.prefill(pre);
+    REQUIRE(pre2.ok());
+    auto hdr2 = runner.speculative_header_step(7u, hdr_tree, greedy);
+    REQUIRE(hdr2.ok());
+    REQUIRE(runner.has_pending_prefill_taps(7u));
+    REQUIRE(runner.has_pending_header_taps(7u));
+
+    const int32_t next_in = hdr2.value().accepted_tokens[hdr2.value().accepted_count - 1u];
+    ForwardRequest dec{};
+    dec.seq_id       = 7u;
+    dec.tokens       = std::span<const int32_t>(&next_in, 1u);
+    dec.sampling     = greedy;
+    dec.capture_taps = false;
+    REQUIRE(runner.decode_step(dec).ok());
+    CHECK_FALSE(runner.has_pending_prefill_taps(7u));
+    CHECK_FALSE(runner.has_pending_header_taps(7u));
+    CHECK(runner.pending_header_tap_count() == 0u);
+
+    // And free_seq() clears pending header taps too
+    runner.free_seq(7u);
+    REQUIRE(runner.prefill(pre).ok());
+    REQUIRE(runner.speculative_header_step(7u, hdr_tree, greedy).ok());
+    REQUIRE(runner.has_pending_header_taps(7u));
+    runner.free_seq(7u);
+    CHECK_FALSE(runner.has_pending_prefill_taps(7u));
+    CHECK_FALSE(runner.has_pending_header_taps(7u));
+
+    // 5. Fused causal speculative header verification inside prefill() & prefill_slice():
+    //    (a) Exact-match header -> accepts all 3 header tokens + bonus token #3 directly in prefill()!
+    //    (b) Partial-mismatch header -> accepts verified prefix, truncates KV & taps cleanly, exact parity!
+    //    (c) Multi-slice prefill_slice() with fused header -> exact greedy parity!
+    {
+        const std::array<int32_t, 3> exact_hdr = {baseline[0], baseline[1], baseline[2]};
+        ForwardRequest fpre{};
+        fpre.seq_id                    = 9u;
+        fpre.tokens                    = prompt;
+        fpre.sampling                  = greedy;
+        fpre.capture_taps              = true;
+        fpre.use_prefix_cache          = false;
+        fpre.speculative_header_tokens = exact_hdr;
+        auto fres = runner.prefill(fpre);
+        REQUIRE_MESSAGE(fres.ok(), fres.status().to_string());
+        CHECK(fres.value().accepted_count == 4u);
+        CHECK(fres.value().seq_len_after == prompt.size() + 3u);
+        CHECK(runner.pending_prefill_tap_tokens() == prompt.size() + 3u);
+
+        std::vector<int32_t> fgen;
+        for (uint32_t i = 0u; i < fres.value().accepted_count; ++i) {
+            fgen.push_back(fres.value().accepted_tokens[i]);
+        }
+        while (fgen.size() < kGenLen) {
+            auto sp_res = runner.speculative_step(9u, fgen.back(), greedy);
+            REQUIRE_MESSAGE(sp_res.ok(), sp_res.status().to_string());
+            for (uint32_t i = 0u; i < sp_res.value().accepted_count && fgen.size() < kGenLen; ++i) {
+                fgen.push_back(sp_res.value().accepted_tokens[i]);
+            }
+        }
+        CHECK(fgen == baseline);
+        runner.free_seq(9u);
+
+        // (b) Partial mismatch at index 1 -> must accept {baseline[0], baseline[1]} and truncate KV to prompt.size()+1!
+        const std::array<int32_t, 3> mismatch_hdr = {baseline[0], (baseline[1] + 1) % 256, baseline[2]};
+        fpre.seq_id                    = 10u;
+        fpre.speculative_header_tokens = mismatch_hdr;
+        auto mres = runner.prefill(fpre);
+        REQUIRE_MESSAGE(mres.ok(), mres.status().to_string());
+        CHECK(mres.value().accepted_count == 2u);
+        CHECK(mres.value().seq_len_after == prompt.size() + 1u);
+        CHECK(runner.pending_prefill_tap_tokens() == prompt.size() + 1u);
+
+        std::vector<int32_t> mgen;
+        for (uint32_t i = 0u; i < mres.value().accepted_count; ++i) {
+            mgen.push_back(mres.value().accepted_tokens[i]);
+        }
+        while (mgen.size() < kGenLen) {
+            auto sp_res = runner.speculative_step(10u, mgen.back(), greedy);
+            REQUIRE_MESSAGE(sp_res.ok(), sp_res.status().to_string());
+            for (uint32_t i = 0u; i < sp_res.value().accepted_count && mgen.size() < kGenLen; ++i) {
+                mgen.push_back(sp_res.value().accepted_tokens[i]);
+            }
+        }
+        CHECK(mgen == baseline);
+        runner.free_seq(10u);
+
+        // (c) prefill_slice() with fused header -> exact greedy parity!
+        PrefillSliceRequest sreq{};
+        sreq.seq_id                    = 11u;
+        sreq.full_prompt_tokens        = prompt;
+        sreq.cursor                    = 0u;
+        sreq.max_slice_tokens          = 4u;
+        sreq.sampling                  = greedy;
+        sreq.capture_taps              = true;
+        sreq.use_prefix_cache          = false;
+        sreq.speculative_header_tokens = exact_hdr;
+        PrefillSliceOutput sout{};
+        while (!sout.completed) {
+            auto sr = runner.prefill_slice(sreq);
+            REQUIRE_MESSAGE(sr.ok(), sr.status().to_string());
+            sout = sr.value();
+            sreq.cursor = sout.new_cursor;
+        }
+        CHECK(sout.accepted_count == 4u);
+        CHECK(sout.seq_len_after == prompt.size() + 3u);
+        std::vector<int32_t> sgen;
+        for (uint32_t i = 0u; i < sout.accepted_count; ++i) {
+            sgen.push_back(sout.accepted_tokens[i]);
+        }
+        while (sgen.size() < kGenLen) {
+            auto sp_res = runner.speculative_step(11u, sgen.back(), greedy);
+            REQUIRE_MESSAGE(sp_res.ok(), sp_res.status().to_string());
+            for (uint32_t i = 0u; i < sp_res.value().accepted_count && sgen.size() < kGenLen; ++i) {
+                sgen.push_back(sp_res.value().accepted_tokens[i]);
+            }
+        }
+        CHECK(sgen == baseline);
+        runner.free_seq(11u);
+    }
+}

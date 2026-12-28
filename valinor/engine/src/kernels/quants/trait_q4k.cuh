@@ -22,16 +22,49 @@ struct TraitQ4K {
         uint32_t m_hi;  // 4 x uint8 mins[4..7]
     };
 
+    using U32x4 = uint32_t __attribute__((ext_vector_type(4)));
+    using Half2 = _Float16 __attribute__((ext_vector_type(2)));
+
     struct Chunk32 {
         uint4 qs;
         float ds;
         float neg_dm;
     };
 
-    __device__ static __forceinline__ TileHeader load_header(
+    __device__ static __forceinline__ uint4 load_u4_nt(const uint4* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const U32x4 v = __builtin_nontemporal_load(reinterpret_cast<const U32x4*>(p));
+        return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+        return *p;
+#endif
+    }
+
+    __device__ static __forceinline__ uint4 load_raw_header_nt(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
-        const uint4 raw = reinterpret_cast<const uint4*>(tile_ptr)[lane];
+        return load_u4_nt(reinterpret_cast<const uint4*>(tile_ptr) + lane);
+    }
+
+    __device__ static __forceinline__ uint4 load_raw_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t sb) {
+        const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
+        return load_u4_nt(payload + sb * 32u + lane);
+    }
+
+    __device__ static __forceinline__ Chunk32 make_chunk32(
+        const uint4& qs,
+        const TileHeader& h,
+        uint32_t sb) {
+        Chunk32 c{};
+        c.qs = qs;
+        get_sb_scale_min(h, sb, c.ds, c.neg_dm);
+        return c;
+    }
+
+    __device__ static __forceinline__ TileHeader unpack_header(const uint4& raw) {
         TileHeader h{};
         h.d        = u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
         h.neg_dmin = -u16_f16_to_f32(static_cast<uint16_t>(raw.x >> 16u));
@@ -43,6 +76,18 @@ struct TraitQ4K {
         h.sc_hi = (w3 & 0x0F0F0F0Fu) | ((w1 >> 2u) & 0x30303030u);
         h.m_hi  = ((w3 >> 4u) & 0x0F0F0F0Fu) | ((w2 >> 2u) & 0x30303030u);
         return h;
+    }
+
+    __device__ static __forceinline__ TileHeader load_header(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return unpack_header(reinterpret_cast<const uint4*>(tile_ptr)[lane]);
+    }
+
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return unpack_header(load_u4_nt(reinterpret_cast<const uint4*>(tile_ptr) + lane));
     }
 
     __device__ static __forceinline__ void get_sb_scale_min(
@@ -64,14 +109,24 @@ struct TraitQ4K {
         const TileHeader& h,
         uint32_t lane,
         uint32_t sb) {
-        Chunk32 c{};
         const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
+        Chunk32 c{};
         c.qs = payload[sb * 32u + lane];
         get_sb_scale_min(h, sb, c.ds, c.neg_dm);
         return c;
     }
 
-    using Half2 = _Float16 __attribute__((ext_vector_type(2)));
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t sb) {
+        const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
+        Chunk32 c{};
+        c.qs = load_u4_nt(payload + sb * 32u + lane);
+        get_sb_scale_min(h, sb, c.ds, c.neg_dm);
+        return c;
+    }
 
     struct Raw16 {
         uint2 q{};
@@ -87,13 +142,40 @@ struct TraitQ4K {
         return Raw16{payload_u2[(sb * 32u + lane) * 2u + half_idx]};
     }
 
-    // Exact FP32-dequant -> packed FP16 conversion for 8 4-bit nibbles from one uint32_t.
-    // Preserves 100% WMMA-exact FP32 intermediate precision (zero tolerance drift).
+    // Bit-exact FP32-dequant -> packed FP16 conversion for 8 4-bit nibbles from one uint32_t.
+    // On gfx11/gfx12: packs nibble pairs into exact IEEE-754 FP16 via v_and_or_b32 (0x64006400u),
+    // extracts exact integer [0..15] pairs via v_pk_add_f16 / v_pk_fma_f16 (0.0 ULP error!),
+    // then executes native FP32-precision v_fma_mixlo_f16 / v_fma_mixhi_f16(n, ds, neg_dm).
+    // 100% bit-identical to scalar FP32 fmaf() (zero tolerance drift) while eliminating all
+    // 8x v_bfe_u32 + 8x v_cvt_f32_u32 instructions!
     __device__ static __forceinline__ void decode_u32_8_f16(
         uint32_t w,
         float ds,
         float neg_dm,
         _Float16* out8) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+        auto to_h2 = [](uint32_t bits) __attribute__((always_inline)) -> Half2 {
+            Half2 h{};
+            __builtin_memcpy(&h, &bits, 4u);
+            return h;
+        };
+        const Half2 kNeg1024 = {static_cast<_Float16>(-1024.0f), static_cast<_Float16>(-1024.0f)};
+        const Half2 kDiv16   = {static_cast<_Float16>(0.0625f),  static_cast<_Float16>(0.0625f)};
+        const Half2 kNeg64   = {static_cast<_Float16>(-64.0f),   static_cast<_Float16>(-64.0f)};
+        const uint32_t w_hi  = w >> 8u;
+        const Half2 n04 = to_h2((w    & 0x000F000Fu) | 0x64006400u) + kNeg1024;
+        const Half2 n15 = __builtin_elementwise_fma(to_h2((w    & 0x00F000F0u) | 0x64006400u), kDiv16, kNeg64);
+        const Half2 n26 = to_h2((w_hi & 0x000F000Fu) | 0x64006400u) + kNeg1024;
+        const Half2 n37 = __builtin_elementwise_fma(to_h2((w_hi & 0x00F000F0u) | 0x64006400u), kDiv16, kNeg64);
+        out8[0] = static_cast<_Float16>(fmaf(static_cast<float>(n04[0]), ds, neg_dm));
+        out8[1] = static_cast<_Float16>(fmaf(static_cast<float>(n15[0]), ds, neg_dm));
+        out8[2] = static_cast<_Float16>(fmaf(static_cast<float>(n26[0]), ds, neg_dm));
+        out8[3] = static_cast<_Float16>(fmaf(static_cast<float>(n37[0]), ds, neg_dm));
+        out8[4] = static_cast<_Float16>(fmaf(static_cast<float>(n04[1]), ds, neg_dm));
+        out8[5] = static_cast<_Float16>(fmaf(static_cast<float>(n15[1]), ds, neg_dm));
+        out8[6] = static_cast<_Float16>(fmaf(static_cast<float>(n26[1]), ds, neg_dm));
+        out8[7] = static_cast<_Float16>(fmaf(static_cast<float>(n37[1]), ds, neg_dm));
+#else
         const float v0 = fmaf(static_cast<float>(w & 0x0Fu), ds, neg_dm);
         const float v1 = fmaf(static_cast<float>((w >> 4u) & 0x0Fu), ds, neg_dm);
         const float v2 = fmaf(static_cast<float>((w >> 8u) & 0x0Fu), ds, neg_dm);
@@ -110,6 +192,7 @@ struct TraitQ4K {
         out8[5] = static_cast<_Float16>(v5);
         out8[6] = static_cast<_Float16>(v6);
         out8[7] = static_cast<_Float16>(v7);
+#endif
     }
 
     __device__ static __forceinline__ void decode_raw_16_f16(

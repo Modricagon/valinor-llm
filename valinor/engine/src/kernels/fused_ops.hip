@@ -12,14 +12,64 @@
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "Valinor Native GPU kernels require Wave32 (ADR-0003)");
 #endif
 
+#if defined(__HIP_DEVICE_COMPILE__)
+extern "C" __device__ float __ocml_native_exp2_f32(float);
+#endif
+
 namespace valinor::engine::kernels::detail {
 
 namespace {
 
 using namespace valinor::engine::kernels::device;
 
-constexpr uint32_t kMTurnThreads = 256u;
-constexpr uint32_t kMTurnWaves   = kMTurnThreads / 32u;
+constexpr uint32_t kMTurnThreads    = 256u;
+constexpr uint32_t kMTurnWaves      = kMTurnThreads / 32u;
+constexpr uint32_t kMTurnRegThreads = 512u;
+constexpr uint32_t kMTurnRegWaves   = kMTurnRegThreads / 32u;
+constexpr uint32_t kMTurnRegMaxH    = 8192u;
+
+__device__ __forceinline__ void mturn_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ void qkv_wave_lds_fence() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ float qkv_fast_exp2f(float x) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __ocml_native_exp2_f32(x);
+#else
+    return exp2f(x);
+#endif
+}
+
+__device__ __forceinline__ float block512_sum_once(float val, float* s_wave) {
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t wave_id = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+    const float    wsum    = wave32_sum(val);
+    if (lane == 0u) {
+        s_wave[wave_id] = wsum;
+    }
+    mturn_lds_barrier();
+    float total = 0.0f;
+    #pragma unroll
+    for (uint32_t w = 0u; w < kMTurnRegWaves; ++w) {
+        total += s_wave[w];
+    }
+    return total;
+}
 
 __device__ __forceinline__ float block256_sum_deterministic(float val, float* s_wave) {
     const uint32_t tid     = threadIdx.x;
@@ -98,6 +148,182 @@ __device__ __forceinline__ uint2 pack_f32x4_to_u16x4(float a, float b, float c, 
     const uint32_t hi = static_cast<uint32_t>(kv_f32_to_u16_f16(c)) |
                         (static_cast<uint32_t>(kv_f32_to_u16_f16(d)) << 16u);
     return make_uint2(lo, hi);
+}
+
+// Ultra-fast 512-thread register-cached k_m_turn for H <= 8192 && (H % 4 == 0):
+//   - 16 waves/WG (100% CU wave saturation on small T=1..16 decode), ZERO LDS data buffer (only 128 B wave sums!)
+//   - Holds up to 4 x float4 (16 floats/thread = 8192 floats/WG) purely in VGPRs -> ZERO LDS round-trip & 0 spills!
+//   - Separate s_wave_post / s_wave_pre slots cut barrier count in half (1 lds_barrier per RMSNorm instead of 2 __syncthreads!)
+__launch_bounds__(kMTurnRegThreads)
+__global__ void k_m_turn_reg8k(
+    float* __restrict__ residual_f32,
+    const float* __restrict__ delta_f32,
+    const float* __restrict__ delta_peer_f32,
+    const uint16_t* __restrict__ delta_peer_f16,
+    const float* __restrict__ post_norm_w_f32,
+    uint16_t* __restrict__ tap_out_f16,
+    float* __restrict__ tap_out_f32,
+    const float* __restrict__ pre_norm_w_f32,
+    uint16_t* __restrict__ norm_out_f16,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    const uint64_t* __restrict__ wait_signal_dev,
+    uint32_t wait_phase_id,
+    uint32_t H,
+    float rms_eps,
+    uint32_t mturn_flags) {
+    __shared__ float s_wave_post[kMTurnRegWaves];
+    __shared__ float s_wave_pre[kMTurnRegWaves];
+
+    const uint32_t t   = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (wait_signal_dev != nullptr && step_params_dev != nullptr) {
+        if (tid == 0u) {
+            const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(wait_phase_id);
+            while (__hip_atomic_load(
+                       const_cast<uint64_t*>(wait_signal_dev),
+                       __ATOMIC_ACQUIRE,
+                       __HIP_MEMORY_SCOPE_SYSTEM) < target) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_s_sleep(1);
+#endif
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t H4       = H >> 2u;
+    const size_t   row_off4 = static_cast<size_t>(t) * static_cast<size_t>(H4);
+    const float    inv_h    = 1.0f / static_cast<float>(H);
+
+    const bool do_tap = (step_params_dev != nullptr)
+                            ? (step_params_dev->capture_taps != 0u)
+                            : ((mturn_flags & 1u) != 0u);
+    const bool norm_res_in_place = (delta_f32 == nullptr) && ((mturn_flags & 2u) != 0u);
+    const bool peer_first        = ((mturn_flags & 4u) != 0u);
+
+    auto*       res4      = reinterpret_cast<float4*>(residual_f32) + row_off4;
+    const auto* del4      = (delta_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_f32) + row_off4) : nullptr;
+    const auto* peer4     = (delta_peer_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_peer_f32) + row_off4) : nullptr;
+    const auto* peer_u2   = (delta_peer_f16 != nullptr) ? (reinterpret_cast<const uint2*>(delta_peer_f16) + row_off4) : nullptr;
+    const auto* post_w4   = reinterpret_cast<const float4*>(post_norm_w_f32);
+    const auto* pre_w4    = reinterpret_cast<const float4*>(pre_norm_w_f32);
+    auto*       tap16_u2  = (tap_out_f16 != nullptr) ? (reinterpret_cast<uint2*>(tap_out_f16) + row_off4) : nullptr;
+    auto*       tap32_f4  = (tap_out_f32 != nullptr) ? (reinterpret_cast<float4*>(tap_out_f32) + row_off4) : nullptr;
+    auto*       norm16_u2 = (norm_out_f16 != nullptr) ? (reinterpret_cast<uint2*>(norm_out_f16) + row_off4) : nullptr;
+
+    float4 reg[4];
+    float inv_rms_post = 1.0f;
+    if (del4 != nullptr && post_w4 != nullptr) {
+        float ss = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t h4 = tid + k * kMTurnRegThreads;
+            if (h4 < H4) {
+                const float4 d = read_delta_f4(del4, peer4, peer_u2, h4, peer_first);
+                reg[k] = d;
+                ss = fmaf(d.x, d.x, ss);
+                ss = fmaf(d.y, d.y, ss);
+                ss = fmaf(d.z, d.z, ss);
+                ss = fmaf(d.w, d.w, ss);
+            }
+        }
+        const float sum_ss = block512_sum_once(ss, s_wave_post);
+        inv_rms_post = rsqrtf(sum_ss * inv_h + rms_eps);
+    }
+
+    const bool need_pre_norm = (norm16_u2 != nullptr) && (pre_w4 != nullptr);
+    const bool direct_f16    = (norm16_u2 != nullptr) && (pre_w4 == nullptr);
+    float      ss_pre        = 0.0f;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const uint32_t h4 = tid + k * kMTurnRegThreads;
+        if (h4 < H4) {
+            float4 r = res4[h4];
+            if (del4 != nullptr) {
+                float4 d = (post_w4 != nullptr) ? reg[k] : read_delta_f4(del4, peer4, peer_u2, h4, peer_first);
+                if (post_w4 != nullptr) {
+                    const float4 pw = post_w4[h4];
+                    d.x = (d.x * inv_rms_post) * pw.x;
+                    d.y = (d.y * inv_rms_post) * pw.y;
+                    d.z = (d.z * inv_rms_post) * pw.z;
+                    d.w = (d.w * inv_rms_post) * pw.w;
+                }
+                r.x += d.x;
+                r.y += d.y;
+                r.z += d.z;
+                r.w += d.w;
+                res4[h4] = r;
+            }
+            if (do_tap && !norm_res_in_place) {
+                if (tap16_u2 != nullptr) {
+                    tap16_u2[h4] = pack_f32x4_to_u16x4(r.x, r.y, r.z, r.w);
+                }
+                if (tap32_f4 != nullptr) {
+                    tap32_f4[h4] = r;
+                }
+            }
+            if (need_pre_norm || norm_res_in_place) {
+                reg[k] = r;
+                ss_pre = fmaf(r.x, r.x, ss_pre);
+                ss_pre = fmaf(r.y, r.y, ss_pre);
+                ss_pre = fmaf(r.z, r.z, ss_pre);
+                ss_pre = fmaf(r.w, r.w, ss_pre);
+            } else if (direct_f16) {
+                norm16_u2[h4] = pack_f32x4_to_u16x4(r.x, r.y, r.z, r.w);
+            }
+        }
+    }
+
+    if (norm_res_in_place) {
+        const float mean_sq     = block512_sum_once(ss_pre, s_wave_pre) * inv_h;
+        const float inv_rms_emb = rsqrtf(mean_sq + rms_eps);
+        const float inv_rms_pre = rsqrtf(mean_sq * (inv_rms_emb * inv_rms_emb) + rms_eps);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t h4 = tid + k * kMTurnRegThreads;
+            if (h4 < H4) {
+                const float4 r  = reg[k];
+                const float4 rn = make_float4(
+                    r.x * inv_rms_emb, r.y * inv_rms_emb, r.z * inv_rms_emb, r.w * inv_rms_emb);
+                res4[h4] = rn;
+                if (do_tap) {
+                    if (tap16_u2 != nullptr) {
+                        tap16_u2[h4] = pack_f32x4_to_u16x4(rn.x, rn.y, rn.z, rn.w);
+                    }
+                    if (tap32_f4 != nullptr) {
+                        tap32_f4[h4] = rn;
+                    }
+                }
+                if (need_pre_norm) {
+                    const float4 pw = pre_w4[h4];
+                    norm16_u2[h4] = pack_f32x4_to_u16x4(
+                        (rn.x * inv_rms_pre) * pw.x,
+                        (rn.y * inv_rms_pre) * pw.y,
+                        (rn.z * inv_rms_pre) * pw.z,
+                        (rn.w * inv_rms_pre) * pw.w);
+                } else if (direct_f16) {
+                    norm16_u2[h4] = pack_f32x4_to_u16x4(rn.x, rn.y, rn.z, rn.w);
+                }
+            }
+        }
+    } else if (need_pre_norm) {
+        const float sum_pre     = block512_sum_once(ss_pre, s_wave_pre);
+        const float inv_rms_pre = rsqrtf(sum_pre * inv_h + rms_eps);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t h4 = tid + k * kMTurnRegThreads;
+            if (h4 < H4) {
+                const float4 r  = reg[k];
+                const float4 pw = pre_w4[h4];
+                norm16_u2[h4] = pack_f32x4_to_u16x4(
+                    (r.x * inv_rms_pre) * pw.x,
+                    (r.y * inv_rms_pre) * pw.y,
+                    (r.z * inv_rms_pre) * pw.z,
+                    (r.w * inv_rms_pre) * pw.w);
+            }
+        }
+    }
 }
 
 // Fast vectorized LDS-cached k_m_turn for H <= 8160 && (H % 4 == 0):
@@ -535,21 +761,55 @@ __global__ void k_wait_peer_signal_u64(
     }
 }
 
+// Fast compiler-guarded hardware tanh(z) using OCML native exp2 + rcpf (< 3e-7 max error,
+// 0 inline transcendental asm, 0 VALUTransUseHazard, ~3x faster than 45-inst libm tanhf).
+__device__ __forceinline__ float fast_tanh_f32(float z) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float a = fabsf(z);
+    if (a < 0.004f) {
+        return z;
+    }
+    if (a >= 9.5f) {
+        return copysignf(1.0f, z);
+    }
+    const float e = __ocml_native_exp2_f32(-2.88539008177792681472f * a);
+    return copysignf((1.0f - e) * __builtin_amdgcn_rcpf(1.0f + e), z);
+#else
+    return tanhf(z);
+#endif
+}
+
 __launch_bounds__(256)
 __global__ void k_logit_scale_softcap(
     float* __restrict__ logits_f32,
     uint64_t total_elems,
     float logit_scale,
-    float softcap) {
-    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
-    if (idx >= total_elems) {
+    float softcap,
+    float inv_softcap) {
+    const uint64_t vec_idx = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+    const uint64_t base    = vec_idx << 2u;
+    if (((reinterpret_cast<uintptr_t>(logits_f32) & 15u) == 0u) && (base + 4ull <= total_elems)) {
+        float4 v = reinterpret_cast<const float4*>(logits_f32)[vec_idx];
+        v.x *= logit_scale;
+        v.y *= logit_scale;
+        v.z *= logit_scale;
+        v.w *= logit_scale;
+        if (softcap > 0.0f) {
+            v.x = softcap * fast_tanh_f32(v.x * inv_softcap);
+            v.y = softcap * fast_tanh_f32(v.y * inv_softcap);
+            v.z = softcap * fast_tanh_f32(v.z * inv_softcap);
+            v.w = softcap * fast_tanh_f32(v.w * inv_softcap);
+        }
+        reinterpret_cast<float4*>(logits_f32)[vec_idx] = v;
         return;
     }
-    float x = logits_f32[idx] * logit_scale;
-    if (softcap > 0.0f) {
-        x = softcap * tanhf(x / softcap);
+    for (uint64_t idx = base; idx < total_elems; ++idx) {
+        float x = logits_f32[idx] * logit_scale;
+        if (softcap > 0.0f) {
+            x = softcap * fast_tanh_f32(x * inv_softcap);
+        }
+        logits_f32[idx] = x;
     }
-    logits_f32[idx] = x;
 }
 
 __launch_bounds__(32)
@@ -587,6 +847,9 @@ __global__ void k_qkv_prep(
     const uint32_t lane      = threadIdx.x; // 0..31 (single Wave32)
     const uint32_t head_work = blockIdx.x;
     const uint32_t t         = blockIdx.y;
+    if (step_params_dev != nullptr && step_params_dev->n_tokens > 0u && t >= step_params_dev->n_tokens) {
+        return;
+    }
 
     const int32_t* bt = (block_table_override != nullptr)
                             ? block_table_override
@@ -601,9 +864,10 @@ __global__ void k_qkv_prep(
                              ? positions_dev[t]
                              : ((slot >= 0) ? slot : static_cast<int32_t>(base_pos + t));
 
-    const uint32_t n_sub  = head_dim >> 5u;
-    const uint32_t half_r = rope_dim >> 1u;
-    const float    inv_rd = -2.0f / static_cast<float>(rope_dim);
+    const uint32_t n_sub       = head_dim >> 5u;
+    const uint32_t half_r      = rope_dim >> 1u;
+    const float    inv_rd      = -2.0f / static_cast<float>(rope_dim);
+    const float    inv_rd_log2 = inv_rd * log_freq_base * 1.44269504088896340736f;
 
     auto apply_norm_and_rope_smem = [&](const float* norm_w) {
         if (norm_w != nullptr) {
@@ -617,16 +881,16 @@ __global__ void k_qkv_prep(
                 smem[d] = (smem[d] * inv_rms) * norm_w[d];
             }
         }
-        __syncthreads();
+        qkv_wave_lds_fence();
         if (rope_mode_u32 != 2u) {
             for (uint32_t i = lane; i < half_r; i += 32u) {
-                float inv_freq = expf(static_cast<float>(i) * inv_rd * log_freq_base);
+                float inv_freq = qkv_fast_exp2f(static_cast<float>(i) * inv_rd_log2);
                 if (rope_freqs_f32 != nullptr) {
                     inv_freq /= rope_freqs_f32[i];
                 }
                 const float theta = static_cast<float>(rpos) * freq_scale * inv_freq;
-                float       s        = 0.0f;
-                float       c        = 0.0f;
+                float       s     = 0.0f;
+                float       c     = 0.0f;
                 sincosf(theta, &s, &c);
                 const uint32_t idx0 = (rope_mode_u32 == 0u) ? i : (i << 1u);
                 const uint32_t idx1 = (rope_mode_u32 == 0u) ? (i + half_r) : ((i << 1u) + 1u);
@@ -635,7 +899,7 @@ __global__ void k_qkv_prep(
                 smem[idx0]          = x0 * c - x1 * s;
                 smem[idx1]          = x0 * s + x1 * c;
             }
-            __syncthreads();
+            qkv_wave_lds_fence();
         }
     };
 
@@ -644,16 +908,28 @@ __global__ void k_qkv_prep(
         const uint32_t h_q       = head_work;
         const size_t   base      = (static_cast<size_t>(t) * n_head_q + h_q) * head_dim;
         const size_t   bias_base = static_cast<size_t>(h_q) * head_dim;
-        for (uint32_t d = lane; d < head_dim; d += 32u) {
-            float val = kv_u16_f16_to_f32(q_in_f16[base + d]);
-            if (q_bias_f32 != nullptr) {
-                val += q_bias_f32[bias_base + d];
+        if (head_dim == 128u && q_bias_f32 == nullptr) {
+            const uint2 raw = reinterpret_cast<const uint2*>(q_in_f16 + base)[lane];
+            const uint32_t d0 = lane * 4u;
+            smem[d0 + 0u] = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
+            smem[d0 + 1u] = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.x >> 16u));
+            smem[d0 + 2u] = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.y & 0xFFFFu));
+            smem[d0 + 3u] = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.y >> 16u));
+            apply_norm_and_rope_smem(q_norm_w_f32);
+            reinterpret_cast<uint2*>(q_out_f16 + base)[lane] = pack_f32x4_to_u16x4(
+                smem[d0 + 0u], smem[d0 + 1u], smem[d0 + 2u], smem[d0 + 3u]);
+        } else {
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                float val = kv_u16_f16_to_f32(q_in_f16[base + d]);
+                if (q_bias_f32 != nullptr) {
+                    val += q_bias_f32[bias_base + d];
+                }
+                smem[d] = val;
             }
-            smem[d] = val;
-        }
-        apply_norm_and_rope_smem(q_norm_w_f32);
-        for (uint32_t d = lane; d < head_dim; d += 32u) {
-            q_out_f16[base + d] = kv_f32_to_u16_f16(smem[d]);
+            apply_norm_and_rope_smem(q_norm_w_f32);
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                q_out_f16[base + d] = kv_f32_to_u16_f16(smem[d]);
+            }
         }
         return;
     }
@@ -700,6 +976,184 @@ __global__ void k_qkv_prep(
                 v_val += v_bias_f32[bias_base + d];
             }
             kv_quantize_subblock_wave32_dev(vtype, v_head_base, head_dim, tok_in_blk, sb, lane, v_val);
+        }
+    }
+}
+
+// Fast 4-head/WG (128 threads = 4 independent Wave32s) QKV prep for head_dim == 128:
+// Cuts grid launch count by 4x (768 -> 192 WGs) and uses 64-bit uint2 loads/stores for Q, K, and V!
+__launch_bounds__(128)
+__global__ void k_qkv_prep_4w128(
+    const uint16_t* __restrict__ q_in_f16,
+    const uint16_t* __restrict__ k_in_f16,
+    const uint16_t* __restrict__ v_in_f16,
+    uint16_t* __restrict__ q_out_f16,
+    uint8_t* __restrict__ k_pool,
+    uint8_t* __restrict__ v_pool,
+    const float* __restrict__ q_norm_w_f32,
+    const float* __restrict__ k_norm_w_f32,
+    const float* __restrict__ q_bias_f32,
+    const float* __restrict__ k_bias_f32,
+    const float* __restrict__ v_bias_f32,
+    const float* __restrict__ rope_freqs_f32,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    const int32_t* __restrict__ block_table_override,
+    const int32_t* __restrict__ write_slots_override,
+    const int32_t* __restrict__ positions_dev,
+    uint32_t n_head_q,
+    uint32_t n_head_kv,
+    uint32_t total_heads,
+    uint32_t rope_dim,
+    uint32_t pos_base_fallback,
+    uint32_t swa_ring_blocks,
+    float rms_eps,
+    float log_freq_base,
+    float freq_scale,
+    uint32_t rope_mode_u32,
+    uint32_t k_dtype_u32,
+    uint32_t v_dtype_u32) {
+    __shared__ float smem_all[4][136];
+
+    const uint32_t wave_id   = threadIdx.x >> 5u;
+    const uint32_t lane      = threadIdx.x & 31u;
+    const uint32_t head_work = blockIdx.x * 4u + wave_id;
+    const uint32_t t         = blockIdx.y;
+    if (head_work >= total_heads) {
+        return;
+    }
+    if (step_params_dev != nullptr && step_params_dev->n_tokens > 0u && t >= step_params_dev->n_tokens) {
+        return;
+    }
+
+    float* smem = smem_all[wave_id];
+
+    const int32_t* bt = (block_table_override != nullptr)
+                            ? block_table_override
+                            : ((step_params_dev != nullptr) ? step_params_dev->kv_block_table_dev : nullptr);
+    const int32_t* wslots = (write_slots_override != nullptr)
+                                ? write_slots_override
+                                : ((step_params_dev != nullptr) ? step_params_dev->kv_write_slots_dev : nullptr);
+    const uint32_t base_pos = (step_params_dev != nullptr) ? step_params_dev->pos : pos_base_fallback;
+
+    const int32_t slot = (wslots != nullptr) ? wslots[t] : static_cast<int32_t>(base_pos + t);
+    const int32_t rpos = (positions_dev != nullptr)
+                             ? positions_dev[t]
+                             : ((slot >= 0) ? slot : static_cast<int32_t>(base_pos + t));
+
+    const uint32_t half_r      = rope_dim >> 1u;
+    const float    inv_rd_log2 = (-2.0f / static_cast<float>(rope_dim)) * log_freq_base * 1.44269504088896340736f;
+
+    auto apply_norm_and_rope_128 = [&](const float* norm_w) __attribute__((always_inline)) {
+        if (norm_w != nullptr) {
+            float ss = 0.0f;
+            #pragma unroll
+            for (uint32_t sb = 0u; sb < 4u; ++sb) {
+                const float x = smem[sb * 32u + lane];
+                ss = fmaf(x, x, ss);
+            }
+            const float inv_rms = rsqrtf(wave32_sum(ss) * (1.0f / 128.0f) + rms_eps);
+            #pragma unroll
+            for (uint32_t sb = 0u; sb < 4u; ++sb) {
+                const uint32_t d = sb * 32u + lane;
+                smem[d] = (smem[d] * inv_rms) * norm_w[d];
+            }
+        }
+        qkv_wave_lds_fence();
+        if (rope_mode_u32 != 2u) {
+            for (uint32_t i = lane; i < half_r; i += 32u) {
+                float inv_freq = qkv_fast_exp2f(static_cast<float>(i) * inv_rd_log2);
+                if (rope_freqs_f32 != nullptr) {
+                    inv_freq /= rope_freqs_f32[i];
+                }
+                const float theta = static_cast<float>(rpos) * freq_scale * inv_freq;
+                float       s     = 0.0f;
+                float       c     = 0.0f;
+                sincosf(theta, &s, &c);
+                const uint32_t idx0 = (rope_mode_u32 == 0u) ? i : (i << 1u);
+                const uint32_t idx1 = (rope_mode_u32 == 0u) ? (i + half_r) : ((i << 1u) + 1u);
+                const float    x0   = smem[idx0];
+                const float    x1   = smem[idx1];
+                smem[idx0]          = x0 * c - x1 * s;
+                smem[idx1]          = x0 * s + x1 * c;
+            }
+            qkv_wave_lds_fence();
+        }
+    };
+
+    const uint32_t d0 = lane * 4u;
+    if (head_work < n_head_q) {
+        const uint32_t h_q       = head_work;
+        const size_t   base      = (static_cast<size_t>(t) * n_head_q + h_q) * 128u;
+        const uint2    raw       = reinterpret_cast<const uint2*>(q_in_f16 + base)[lane];
+        float v0 = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
+        float v1 = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.x >> 16u));
+        float v2 = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.y & 0xFFFFu));
+        float v3 = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.y >> 16u));
+        if (q_bias_f32 != nullptr) {
+            const float4 b4 = reinterpret_cast<const float4*>(q_bias_f32 + static_cast<size_t>(h_q) * 128u)[lane];
+            v0 += b4.x; v1 += b4.y; v2 += b4.z; v3 += b4.w;
+        }
+        smem[d0 + 0u] = v0; smem[d0 + 1u] = v1; smem[d0 + 2u] = v2; smem[d0 + 3u] = v3;
+        apply_norm_and_rope_128(q_norm_w_f32);
+        reinterpret_cast<uint2*>(q_out_f16 + base)[lane] = pack_f32x4_to_u16x4(
+            smem[d0 + 0u], smem[d0 + 1u], smem[d0 + 2u], smem[d0 + 3u]);
+        return;
+    }
+
+    if (slot < 0) {
+        return;
+    }
+
+    const uint32_t u_slot      = static_cast<uint32_t>(slot);
+    const uint32_t logical_blk = u_slot / kKvBlockSize;
+    const uint32_t tok_in_blk  = u_slot % kKvBlockSize;
+    const uint32_t bt_idx      = (swa_ring_blocks > 0u) ? (logical_blk % swa_ring_blocks) : logical_blk;
+    const uint32_t phys_blk    = static_cast<uint32_t>(bt[bt_idx]);
+
+    if (head_work < n_head_q + n_head_kv) {
+        const uint32_t h_kv  = head_work - n_head_q;
+        const size_t   base  = (static_cast<size_t>(t) * n_head_kv + h_kv) * 128u;
+        const KvDtype  ktype = static_cast<KvDtype>(k_dtype_u32);
+        const uint2    raw   = reinterpret_cast<const uint2*>(k_in_f16 + base)[lane];
+        float v0 = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
+        float v1 = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.x >> 16u));
+        float v2 = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.y & 0xFFFFu));
+        float v3 = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.y >> 16u));
+        if (k_bias_f32 != nullptr) {
+            const float4 b4 = reinterpret_cast<const float4*>(k_bias_f32 + static_cast<size_t>(h_kv) * 128u)[lane];
+            v0 += b4.x; v1 += b4.y; v2 += b4.z; v3 += b4.w;
+        }
+        smem[d0 + 0u] = v0; smem[d0 + 1u] = v1; smem[d0 + 2u] = v2; smem[d0 + 3u] = v3;
+        apply_norm_and_rope_128(k_norm_w_f32);
+        uint8_t* k_head_base = k_pool + kv_head_base_offset_dev(ktype, n_head_kv, 128u, phys_blk, h_kv);
+        if (ktype == KvDtype::F16) {
+            reinterpret_cast<uint2*>(k_head_base + static_cast<size_t>(tok_in_blk) * 256u)[lane] =
+                pack_f32x4_to_u16x4(smem[d0 + 0u], smem[d0 + 1u], smem[d0 + 2u], smem[d0 + 3u]);
+        } else {
+            #pragma unroll
+            for (uint32_t sb = 0u; sb < 4u; ++sb) {
+                kv_quantize_subblock_wave32_dev(ktype, k_head_base, 128u, tok_in_blk, sb, lane, smem[(sb << 5u) + lane]);
+            }
+        }
+    } else {
+        const uint32_t h_kv  = head_work - n_head_q - n_head_kv;
+        const size_t   base  = (static_cast<size_t>(t) * n_head_kv + h_kv) * 128u;
+        const KvDtype  vtype = static_cast<KvDtype>(v_dtype_u32);
+        uint8_t* v_head_base = v_pool + kv_head_base_offset_dev(vtype, n_head_kv, 128u, phys_blk, h_kv);
+        if (vtype == KvDtype::F16 && v_bias_f32 == nullptr) {
+            // Direct 64-bit F16 copy from V projection straight into paged V pool (0 FP32 conversion!)
+            reinterpret_cast<uint2*>(v_head_base + static_cast<size_t>(tok_in_blk) * 256u)[lane] =
+                reinterpret_cast<const uint2*>(v_in_f16 + base)[lane];
+        } else {
+            #pragma unroll
+            for (uint32_t sb = 0u; sb < 4u; ++sb) {
+                const uint32_t d = (sb << 5u) + lane;
+                float v_val = kv_u16_f16_to_f32(v_in_f16[base + d]);
+                if (v_bias_f32 != nullptr) {
+                    v_val += v_bias_f32[static_cast<size_t>(h_kv) * 128u + d];
+                }
+                kv_quantize_subblock_wave32_dev(vtype, v_head_base, 128u, tok_in_blk, sb, lane, v_val);
+            }
         }
     }
 }
@@ -867,6 +1321,44 @@ core::Status hip_launch_m_turn(
     auto aligned8 = [](const void* p) noexcept -> bool {
         return (p == nullptr) || ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u);
     };
+    const bool can_fast_reg8k =
+        (params.H <= kMTurnRegMaxH) &&
+        ((params.H & 3u) == 0u) &&
+        aligned16(params.residual_f32) &&
+        aligned16(params.delta_f32) &&
+        aligned16(params.delta_peer_f32) &&
+        aligned8(params.delta_peer_f16) &&
+        aligned16(params.post_norm_w_f32) &&
+        aligned16(params.pre_norm_w_f32) &&
+        aligned16(params.tap_out_f32) &&
+        aligned8(params.tap_out_f16) &&
+        aligned8(params.norm_out_f16);
+
+    if (can_fast_reg8k) {
+        hipLaunchKernelGGL(
+            k_m_turn_reg8k,
+            dim3(params.T, 1u, 1u),
+            dim3(kMTurnRegThreads, 1u, 1u),
+            0,
+            stream.native_handle(),
+            params.residual_f32,
+            params.delta_f32,
+            params.delta_peer_f32,
+            static_cast<const uint16_t*>(params.delta_peer_f16),
+            params.post_norm_w_f32,
+            static_cast<uint16_t*>(params.tap_out_f16),
+            params.tap_out_f32,
+            params.pre_norm_w_f32,
+            static_cast<uint16_t*>(params.norm_out_f16),
+            params.step_params_dev,
+            params.wait_signal_dev,
+            params.wait_phase_id,
+            params.H,
+            params.rms_eps,
+            mturn_flags);
+        return check_hip_launch("k_m_turn_reg8k");
+    }
+
     const bool can_fast_lds8k =
         (params.H <= kMTurnFastMaxH) &&
         ((params.H & 3u) == 0u) &&
@@ -1129,8 +1621,10 @@ core::Status hip_launch_logit_scale_softcap(
     if (!guard.ok()) {
         return guard.status();
     }
-    const uint64_t total = static_cast<uint64_t>(T) * static_cast<uint64_t>(vocab_local);
-    const uint32_t grid  = static_cast<uint32_t>((total + 255ull) / 256ull);
+    const uint64_t total       = static_cast<uint64_t>(T) * static_cast<uint64_t>(vocab_local);
+    const uint64_t total_vec4  = (total + 3ull) >> 2u;
+    const uint32_t grid        = static_cast<uint32_t>((total_vec4 + 255ull) / 256ull);
+    const float    inv_softcap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     hipLaunchKernelGGL(
         k_logit_scale_softcap,
         dim3(grid, 1u, 1u),
@@ -1140,7 +1634,8 @@ core::Status hip_launch_logit_scale_softcap(
         logits_f32,
         total,
         logit_scale,
-        softcap);
+        softcap,
+        inv_softcap);
     return check_hip_launch("k_logit_scale_softcap");
 }
 
@@ -1154,6 +1649,44 @@ core::Status hip_launch_qkv_prep(
     const uint32_t rdim          = (params.rope_dim == 0u) ? params.head_dim : params.rope_dim;
     const uint32_t total_heads   = params.n_head_q + 2u * params.n_head_kv;
     const float    log_freq_base = std::log(params.freq_base);
+    if (params.head_dim == 128u && total_heads >= 4u) {
+        const uint32_t grid_x = (total_heads + 3u) >> 2u;
+        hipLaunchKernelGGL(
+            k_qkv_prep_4w128,
+            dim3(grid_x, params.T, 1u),
+            dim3(128u, 1u, 1u),
+            0,
+            stream.native_handle(),
+            static_cast<const uint16_t*>(params.q_in_f16),
+            static_cast<const uint16_t*>(params.k_in_f16),
+            static_cast<const uint16_t*>(params.v_in_f16),
+            static_cast<uint16_t*>(params.q_out_f16),
+            static_cast<uint8_t*>(params.k_pool),
+            static_cast<uint8_t*>(params.v_pool),
+            params.q_norm_w_f32,
+            params.k_norm_w_f32,
+            params.q_bias_f32,
+            params.k_bias_f32,
+            params.v_bias_f32,
+            params.rope_freqs_f32,
+            params.step_params_dev,
+            params.block_table_dev,
+            params.write_slots_dev,
+            params.positions_dev,
+            params.n_head_q,
+            params.n_head_kv,
+            total_heads,
+            rdim,
+            params.pos_base,
+            params.swa_ring_blocks,
+            params.rms_eps,
+            log_freq_base,
+            params.freq_scale,
+            static_cast<uint32_t>(params.rope_mode),
+            static_cast<uint32_t>(params.k_dtype),
+            static_cast<uint32_t>(params.v_dtype));
+        return check_hip_launch("k_qkv_prep_4w128");
+    }
     hipLaunchKernelGGL(
         k_qkv_prep,
         dim3(total_heads, params.T, 1u),
