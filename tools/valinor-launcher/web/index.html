@@ -581,6 +581,35 @@
             </div>
           </div>
         </div>
+        <div class="modal-section">
+          <h3>Native Looping Models, Adapters &amp; Hot-Swap Lifecycle</h3>
+          <div class="cfg-grid">
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Loop Adapter GGUF</span> <span class="tip-q" data-tip="loop_adapter_path" tabindex="0">?</span></div>
+              <input type="text" id="cfg-loop-adapter" placeholder="Optional path to --loop-adapter .gguf">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Loop Count (--loop-count)</span> <span class="tag hot-tag">⚡</span> <span class="tip-q" data-tip="loop_count" tabindex="0">?</span></div>
+              <input type="number" id="cfg-loop-count" min="0" max="16" value="0" placeholder="0 = Auto/Model">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Loop Start Layer</span> <span class="tip-q" data-tip="loop_start" tabindex="0">?</span></div>
+              <input type="number" id="cfg-loop-start" min="-1" max="256" value="-1" placeholder="-1 = Auto">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Loop End Layer</span> <span class="tip-q" data-tip="loop_end" tabindex="0">?</span></div>
+              <input type="number" id="cfg-loop-end" min="-1" max="256" value="-1" placeholder="-1 = Auto">
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Loop KV Mode</span> <span class="tip-q" data-tip="loop_kv_mode" tabindex="0">?</span></div>
+              <select id="cfg-loop-kv-mode"><option value="auto">Auto</option><option value="shared">Shared</option><option value="per_iter">Per-Iteration</option></select>
+            </div>
+            <div class="cfg-field">
+              <div class="field-lbl"><span class="name">Idle Unload TTL (sec)</span> <span class="tag hot-tag">⚡</span> <span class="tip-q" data-tip="idle_unload_sec" tabindex="0">?</span></div>
+              <input type="number" id="cfg-idle-unload-sec" min="0" max="86400" value="0" placeholder="0 = Off">
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="atab-pane" id="atab-kernels" hidden>

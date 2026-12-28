@@ -36,6 +36,11 @@ void RuntimeConfigStore::set_dev_reconfigure_enabled(bool enabled) noexcept {
     cfg_.dev_reconfigure_enabled = enabled;
 }
 
+void RuntimeConfigStore::set_loop_count_silent(uint32_t loop_count) noexcept {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    cfg_.loop_count = (loop_count > 0u) ? loop_count : 1u;
+}
+
 nlohmann::json RuntimeConfigStore::to_json() const {
     const auto s = snapshot();
     nlohmann::json env_j = nlohmann::json::object();
@@ -55,9 +60,11 @@ nlohmann::json RuntimeConfigStore::to_json() const {
         {"draft_n_max",        s.draft_n_max},
         {"tree_alpha",         s.tree_alpha},
         {"tree_min_p",         s.tree_min_p},
-        {"decode_deadline_ms", s.decode_deadline_ms},
-        {"loop_count",         s.loop_count},
-        {"profile_roofline",   s.profile_roofline},
+        {"decode_deadline_ms",     s.decode_deadline_ms},
+        {"loop_count",             s.loop_count},
+        {"idle_unload_sec",        s.idle_unload_sec},
+        {"auto_reload_on_request", s.auto_reload_on_request},
+        {"profile_roofline",       s.profile_roofline},
         {"env",                std::move(env_j)},
     };
 }
@@ -194,6 +201,26 @@ core::Result<ReconfigureActions> RuntimeConfigStore::apply_json(const nlohmann::
         if (v != next.loop_count) {
             act.loop_count_changed = true;
             next.loop_count        = v;
+        }
+    }
+    if (body.contains("idle_unload_sec")) {
+        if (!body["idle_unload_sec"].is_number_integer() || body["idle_unload_sec"].get<int64_t>() < 0) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "idle_unload_sec must be >= 0 integer");
+        }
+        const uint32_t v = static_cast<uint32_t>(body["idle_unload_sec"].get<int64_t>());
+        if (v != next.idle_unload_sec) {
+            act.idle_unload_changed = true;
+            next.idle_unload_sec    = v;
+        }
+    }
+    if (body.contains("auto_reload_on_request")) {
+        if (!body["auto_reload_on_request"].is_boolean()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "auto_reload_on_request must be boolean");
+        }
+        const bool v = body["auto_reload_on_request"].get<bool>();
+        if (v != next.auto_reload_on_request) {
+            act.idle_unload_changed     = true;
+            next.auto_reload_on_request = v;
         }
     }
     if (body.contains("profile_roofline")) {

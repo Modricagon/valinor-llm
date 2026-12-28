@@ -2159,10 +2159,11 @@ TEST_CASE("WP1.10B Zone 1: ServerScheduler exhaustive branches (null runner, dra
         SchedulerConfig scfg{};
         scfg.enable_grammar_cache = false;
         ServerScheduler null_sched(scfg, nullptr, nullptr, std::move(tok), std::move(tmpl.value()), nullptr, nullptr);
-        CHECK(null_sched.model_id() == "valinor-model");
-        CHECK(null_sched.architecture() == "unknown");
+        CHECK_FALSE(null_sched.is_model_loaded());
+        CHECK(null_sched.model_id().empty());
+        CHECK(null_sched.architecture() == "none");
         CHECK(null_sched.max_ctx() == 0u);
-        CHECK(null_sched.world_size() == 1u);
+        CHECK(null_sched.world_size() == 0u);
 
         ReconfigureActions ra{};
         ra.reset_metrics = true;

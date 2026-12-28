@@ -525,6 +525,7 @@ json launcher_config_to_json(const LauncherConfig & c) {
         { "draft_path",           c.draft_path },
         { "vocab_path",           c.vocab_path },
         { "mmproj_path",          c.mmproj_path },
+        { "loop_adapter_path",    c.loop_adapter_path },
         { "autopilot",            c.autopilot },
         { "ple_ram",              c.ple_ram },
         { "n_ctx",                c.n_ctx },
@@ -554,6 +555,11 @@ json launcher_config_to_json(const LauncherConfig & c) {
         { "moe_tail_skip",        c.moe_tail_skip },
         { "cpu_moe",              c.cpu_moe },
         { "decode_deadline_ms",   c.decode_deadline_ms },
+        { "loop_count",           c.loop_count },
+        { "loop_start",           c.loop_start },
+        { "loop_end",             c.loop_end },
+        { "loop_kv_mode",         c.loop_kv_mode },
+        { "idle_unload_sec",      c.idle_unload_sec },
         { "mlock",                  c.mlock },
         { "no_mmap",                c.no_mmap },
         { "samp_temp",              c.samp_temp },
@@ -586,6 +592,7 @@ void launcher_config_apply_patch(LauncherConfig & c, const json & j) {
     gs("draft_path", c.draft_path);
     gs("vocab_path", c.vocab_path);
     gs("mmproj_path", c.mmproj_path);
+    gs("loop_adapter_path", c.loop_adapter_path);
     gb("autopilot", c.autopilot);
     gi("ple_ram", c.ple_ram);
     gi("n_ctx", c.n_ctx);
@@ -615,6 +622,11 @@ void launcher_config_apply_patch(LauncherConfig & c, const json & j) {
     gi("moe_tail_skip", c.moe_tail_skip);
     gs("cpu_moe", c.cpu_moe);
     gi("decode_deadline_ms", c.decode_deadline_ms);
+    gi("loop_count", c.loop_count);
+    gi("loop_start", c.loop_start);
+    gi("loop_end", c.loop_end);
+    gs("loop_kv_mode", c.loop_kv_mode);
+    gi("idle_unload_sec", c.idle_unload_sec);
     gb("mlock", c.mlock);
     gb("no_mmap", c.no_mmap);
     gs("samp_temp", c.samp_temp);
@@ -800,6 +812,14 @@ void ValinorLauncherCore::telemetry_loop() {
                         if (snap.contains("engine") && snap["engine"].is_string()) {
                             std::lock_guard<std::mutex> lk(mu_);
                             active_engine_ = snap["engine"].get<std::string>();
+                            if (snap.contains("loop_count") && snap["loop_count"].is_number_integer()) {
+                                active_loop_count_ = std::max(1, snap["loop_count"].get<int>());
+                            }
+                            if (snap.contains("model_loaded") && snap["model_loaded"].is_boolean()) {
+                                active_model_loaded_ = snap["model_loaded"].get<bool>();
+                            } else if (snap.contains("loaded") && snap["loaded"].is_boolean()) {
+                                active_model_loaded_ = snap["loaded"].get<bool>();
+                            }
                         }
                         if (snap.contains("slots") && snap["slots"].is_array()) {
                             // Valinor Native /api/snapshot slot format
@@ -1778,6 +1798,30 @@ LaunchSpec ValinorLauncherCore::build_launch_spec_locked(const LauncherConfig & 
             spec.args.push_back("--decode-deadline-ms");
             spec.args.push_back(std::to_string(c.decode_deadline_ms));
         }
+        if (!c.loop_adapter_path.empty()) {
+            spec.args.push_back("--loop-adapter");
+            spec.args.push_back(c.loop_adapter_path);
+        }
+        if (c.loop_count >= 1) {
+            spec.args.push_back("--loop-count");
+            spec.args.push_back(std::to_string(c.loop_count));
+        }
+        if (c.loop_start >= 0) {
+            spec.args.push_back("--loop-start");
+            spec.args.push_back(std::to_string(c.loop_start));
+        }
+        if (c.loop_end > 0) {
+            spec.args.push_back("--loop-end");
+            spec.args.push_back(std::to_string(c.loop_end));
+        }
+        if (c.loop_kv_mode == "shared" || c.loop_kv_mode == "per_iter") {
+            spec.args.push_back("--loop-kv-mode");
+            spec.args.push_back(c.loop_kv_mode);
+        }
+        if (c.idle_unload_sec > 0) {
+            spec.args.push_back("--idle-unload-sec");
+            spec.args.push_back(std::to_string(c.idle_unload_sec));
+        }
 
         spec.args.push_back("--host");
         spec.args.push_back(c.host.empty() ? "127.0.0.1" : c.host);
@@ -2010,6 +2054,10 @@ ConfigDiffSummary ValinorLauncherCore::compute_diff_locked() const {
     chk_cold("Drafter",           a.draft_path != b.draft_path);
     chk_cold("Draft Vocab",       a.vocab_path != b.vocab_path);
     chk_cold("Vision (mmproj)",   a.mmproj_path != b.mmproj_path);
+    chk_cold("Loop Adapter",      a.loop_adapter_path != b.loop_adapter_path);
+    chk_cold("Loop Start",        a.loop_start != b.loop_start);
+    chk_cold("Loop End",          a.loop_end != b.loop_end);
+    chk_cold("Loop KV Mode",      a.loop_kv_mode != b.loop_kv_mode);
     chk_cold("Autopilot",         a.autopilot != b.autopilot);
     chk_cold("PLE in RAM",        a.ple_ram != b.ple_ram);
     chk_cold("Context (-c)",      a.n_ctx != b.n_ctx);
@@ -2060,6 +2108,8 @@ ConfigDiffSummary ValinorLauncherCore::compute_diff_locked() const {
     chk_hot("Thinking Budget",   a.reasoning_budget != b.reasoning_budget);
     chk_hot("Preserve Thinking", a.reasoning_preserve != b.reasoning_preserve);
     chk_hot("Decode Deadline",   a.decode_deadline_ms != b.decode_deadline_ms);
+    chk_hot("Loop Count",        a.loop_count != b.loop_count);
+    chk_hot("Idle Unload TTL",   a.idle_unload_sec != b.idle_unload_sec);
     chk_hot("Temperature",       trim_copy(a.samp_temp) != trim_copy(b.samp_temp));
     chk_hot("Top-P",             trim_copy(a.samp_top_p) != trim_copy(b.samp_top_p));
     chk_hot("Top-K",             trim_copy(a.samp_top_k) != trim_copy(b.samp_top_k));
@@ -2451,6 +2501,12 @@ json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_ca
             }
             if (launched_cfg_.decode_deadline_ms != cfg_.decode_deadline_ms && cfg_.decode_deadline_ms >= 0) {
                 payload["decode_deadline_ms"] = cfg_.decode_deadline_ms;
+            }
+            if (launched_cfg_.loop_count != cfg_.loop_count) {
+                payload["loop_count"] = std::max(1, cfg_.loop_count);
+            }
+            if (launched_cfg_.idle_unload_sec != cfg_.idle_unload_sec) {
+                payload["idle_unload_sec"] = std::max(0, cfg_.idle_unload_sec);
             }
             if (launched_cfg_.draft_nmax != cfg_.draft_nmax) {
                 int dn = (cfg_.draft_nmax == "Auto") ? 15 : std::clamp(std::atoi(cfg_.draft_nmax.c_str()), 1, 15);
@@ -3303,8 +3359,10 @@ json ValinorLauncherCore::get_full_state_json_unlocked() const {
         { "phase",          valinor_phase_label(log_state_.phase) },
         { "listening_url",  log_state_.listening_url },
         { "engine_mode",    settings_.engine_mode },
-        { "effective_engine", eff_engine },
-        { "active_engine",  live_engine },
+        { "effective_engine",    eff_engine },
+        { "active_engine",       live_engine },
+        { "active_loop_count",   active_loop_count_ },
+        { "active_model_loaded", server_running_.load() ? active_model_loaded_ : false },
         { "native_eligibility", {
             { "eligible",         native_elig.eligible },
             { "binary_present",   native_elig.binary_present },

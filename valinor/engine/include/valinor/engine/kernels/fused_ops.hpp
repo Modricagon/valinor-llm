@@ -187,4 +187,34 @@ struct QkvPrepBatchedParams {
     const runtime::HipStream& stream,
     const QkvPrepBatchedParams& params);
 
+// ---------------------------------------------------------------------------
+// k_loop_iter_condition — Zero-Spill Wave32 Per-Iteration Looping Adapter Kernel
+//   Fuses optional entry save, residual input mixing, per-iter RMSNorm, per-iter
+//   residual scaling, low-rank down/up residual adapter, and next-layer pre-norm!
+// ---------------------------------------------------------------------------
+struct LoopIterConditionParams {
+    float*       residual_f32    = nullptr; // [T, H] FP32 (in/out)
+    float*       save_entry_f32  = nullptr; // Optional [T, H] FP32: saves residual_f32 before conditioning
+    const float* entry_f32       = nullptr; // Optional [T, H] FP32: loop-entry residual for input mixing
+    float*       scratch_x_f32   = nullptr; // Required [T, H] FP32 when down_w/up_w low-rank adapter active
+    const float* mix_vec_f32     = nullptr; // Optional [H] FP32 per-channel input mix alpha
+    float        mix_scalar      = 0.0f;    // Scalar input mix alpha (used when mix_vec_f32 == nullptr)
+    const float* iter_norm_w_f32 = nullptr; // Optional [H] FP32 per-iteration RMSNorm gain
+    const float* scale_vec_f32   = nullptr; // Optional [H] FP32 per-channel residual scale
+    float        scale_scalar    = 1.0f;    // Scalar residual scale (used when scale_vec_f32 == nullptr)
+    const float* down_w_f32      = nullptr; // Optional [rank, H] FP32 low-rank down projection
+    const float* up_w_f32        = nullptr; // Optional [H, rank] FP32 low-rank up projection
+    uint32_t     rank            = 0u;      // Low-rank dim (0 => disabled)
+    const float* pre_norm_w_f32  = nullptr; // Optional [H] FP32 next-layer pre-attn RMSNorm weight
+    void*        norm_out_f16    = nullptr; // Optional [T, H] FP16 re-normalized output for next Attention
+    uint32_t     T               = 0u;
+    uint32_t     H               = 0u;
+    float        rms_eps         = 1e-5f;
+    float        iter_rms_eps    = 1e-5f;
+};
+
+[[nodiscard]] core::Status launch_loop_iter_condition(
+    const runtime::HipStream& stream,
+    const LoopIterConditionParams& params);
+
 } // namespace valinor::engine::kernels

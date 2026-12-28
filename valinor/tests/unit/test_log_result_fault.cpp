@@ -97,7 +97,14 @@ TEST_CASE("Status and Result<T> value/error ergonomics across all ErrorCodes") {
     CHECK(error_code_name(ErrorCode::StaleCache) == "StaleCache");
     CHECK(error_code_name(ErrorCode::InjectedFault) == "InjectedFault");
     CHECK(error_code_name(ErrorCode::InternalError) == "InternalError");
+    CHECK(error_code_name(ErrorCode::Cancelled) == "Cancelled");
+    CHECK(error_code_name(ErrorCode::ServiceUnavailable) == "ServiceUnavailable");
     CHECK(error_code_name(static_cast<ErrorCode>(999)) == "Unknown");
+
+    Status canc = Status::Cancelled("aborted");
+    CHECK_FALSE(canc.ok());
+    CHECK(canc.code == ErrorCode::Cancelled);
+    CHECK(canc.to_string() == "Cancelled: aborted");
 
     Status ok = Status::Ok();
     CHECK(ok.ok());

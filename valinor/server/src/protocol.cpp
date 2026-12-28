@@ -52,12 +52,23 @@ core::Status parse_common_sampling(
     if (body.contains("stream") && body["stream"].is_boolean()) {
         req.stream = body["stream"].get<bool>();
     }
-    if (body.contains("loop_count") && body["loop_count"].is_number_integer()) {
-        const int64_t lc = body["loop_count"].get<int64_t>();
-        if (lc < 1) {
+    if (body.contains("loop_count") && !body["loop_count"].is_null()) {
+        if (!body["loop_count"].is_number_integer() || body["loop_count"].get<int64_t>() < 1) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "loop_count must be >= 1");
         }
-        req.loop_count_override = static_cast<uint32_t>(lc);
+        req.loop_count_override = static_cast<uint32_t>(body["loop_count"].get<int64_t>());
+    }
+    if (body.contains("valinor") && !body["valinor"].is_null()) {
+        if (!body["valinor"].is_object()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "valinor extension must be a JSON object");
+        }
+        const auto& vext = body["valinor"];
+        if (vext.contains("loop_count") && !vext["loop_count"].is_null()) {
+            if (!vext["loop_count"].is_number_integer() || vext["loop_count"].get<int64_t>() < 1) {
+                return core::Status::Error(core::ErrorCode::InvalidArgument, "valinor.loop_count must be >= 1");
+            }
+            req.loop_count_override = static_cast<uint32_t>(vext["loop_count"].get<int64_t>());
+        }
     }
     if (body.contains("logit_bias") && body["logit_bias"].is_object()) {
         for (auto it = body["logit_bias"].begin(); it != body["logit_bias"].end(); ++it) {
@@ -155,6 +166,14 @@ std::string map_anthropic_stop_reason(std::string_view finish_reason) {
 }
 
 } // namespace
+
+std::string_view model_state_name(ModelState state) noexcept {
+    switch (state) {
+        case ModelState::Unloaded: return "unloaded";
+        case ModelState::Loaded:   return "loaded";
+    }
+    return "unloaded";
+}
 
 std::string_view slot_phase_name(SlotPhase phase) noexcept {
     switch (phase) {
@@ -876,16 +895,130 @@ std::string format_openai_chat_chunk(
     return format_sse_data(j);
 }
 
+core::Result<ModelLoadSpec> parse_model_load_spec(const nlohmann::json& body) {
+    if (!body.is_object()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "model load body must be a JSON object");
+    }
+    ModelLoadSpec spec{};
+    if (body.contains("model")) {
+        if (!body["model"].is_string()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "model must be a string path");
+        }
+        spec.model_path = body["model"].get<std::string>();
+    }
+    if (spec.model_path.empty()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "model path is required");
+    }
+    if (body.contains("draft_model") && !body["draft_model"].is_null()) {
+        if (!body["draft_model"].is_string()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "draft_model must be a string path");
+        }
+        spec.draft_model_path = body["draft_model"].get<std::string>();
+    }
+    if (body.contains("loop_adapter") && !body["loop_adapter"].is_null()) {
+        if (!body["loop_adapter"].is_string()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "loop_adapter must be a string path");
+        }
+        spec.loop_adapter_path = body["loop_adapter"].get<std::string>();
+    }
+
+    auto read_opt_u32 = [&](const char* key, int64_t min_val, std::optional<uint32_t>& dst) -> core::Status {
+        if (!body.contains(key) || body[key].is_null()) {
+            return core::Status::Ok();
+        }
+        if (!body[key].is_number_integer() || body[key].get<int64_t>() < min_val) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                std::string(key) + " must be integer >= " + std::to_string(min_val));
+        }
+        dst = static_cast<uint32_t>(body[key].get<int64_t>());
+        return core::Status::Ok();
+    };
+
+    if (auto st = read_opt_u32("loop_count", 1, spec.loop_count); !st.ok()) return st;
+    if (auto st = read_opt_u32("loop_start", 0, spec.loop_start); !st.ok()) return st;
+    if (auto st = read_opt_u32("loop_end", 0, spec.loop_end); !st.ok()) return st;
+    if (auto st = read_opt_u32("loop_max_count", 1, spec.loop_max_count); !st.ok()) return st;
+    if (auto st = read_opt_u32("ctx", 64, spec.ctx); !st.ok()) return st;
+    if (auto st = read_opt_u32("tp", 1, spec.tp); !st.ok()) return st;
+    if (auto st = read_opt_u32("parallel", 1, spec.parallel); !st.ok()) return st;
+    if (auto st = read_opt_u32("idle_unload_sec", 0, spec.idle_unload_sec); !st.ok()) return st;
+
+    if (body.contains("loop_kv_mode") && !body["loop_kv_mode"].is_null()) {
+        if (!body["loop_kv_mode"].is_string()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "loop_kv_mode must be a string");
+        }
+        auto m = engine::parse_loop_kv_mode(body["loop_kv_mode"].get<std::string>());
+        if (!m.has_value()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "invalid loop_kv_mode");
+        }
+        spec.loop_kv_mode = *m;
+    }
+    if (body.contains("kv_k") && !body["kv_k"].is_null()) {
+        if (!body["kv_k"].is_string()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "kv_k must be a string");
+        }
+        spec.kv_k = body["kv_k"].get<std::string>();
+    }
+    if (body.contains("kv_v") && !body["kv_v"].is_null()) {
+        if (!body["kv_v"].is_string()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "kv_v must be a string");
+        }
+        spec.kv_v = body["kv_v"].get<std::string>();
+    }
+    if (body.contains("force")) {
+        if (!body["force"].is_boolean()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "force must be boolean");
+        }
+        spec.force = body["force"].get<bool>();
+    }
+    return spec;
+}
+
+nlohmann::json format_model_status_json(const ModelStatusSnapshot& st) {
+    return nlohmann::json{
+        {"state",                  std::string(model_state_name(st.state))},
+        {"model_loaded",           st.model_loaded},
+        {"loaded",                 st.model_loaded},
+        {"idle_unloaded",          st.idle_unloaded},
+        {"model_id",               st.model_id},
+        {"model_path",             st.model_path},
+        {"draft_model_path",       st.draft_model_path},
+        {"loop_adapter_path",      st.loop_adapter_path},
+        {"architecture",           st.architecture},
+        {"world_size",             st.world_size},
+        {"loop_config", {
+            {"loop_start",      st.loop_config.loop_start},
+            {"loop_end",        st.loop_config.loop_end},
+            {"loop_count",      st.loop_config.loop_count},
+            {"max_loop_count",  st.loop_config.effective_max_loop_count()},
+            {"kv_mode",         std::string(engine::loop_kv_mode_name(st.loop_config.kv_mode))},
+            {"input_mix_alpha", st.loop_config.input_mix_alpha},
+            {"halt_threshold",  st.loop_config.halt_threshold},
+            {"active",          st.loop_config.is_active()},
+        }},
+        {"idle_unload_sec",        st.idle_unload_sec},
+        {"auto_reload_on_request", st.auto_reload_on_request},
+        {"idle_seconds",           st.idle_seconds},
+        {"hot_swap_count",         st.hot_swap_count},
+        {"idle_unload_count",      st.idle_unload_count},
+        {"auto_reload_count",      st.auto_reload_count},
+        {"vram_used_bytes",        st.vram_used_bytes},
+    };
+}
+
 nlohmann::json format_health_json(
     std::string_view model_id,
     std::string_view architecture,
-    uint32_t world_size) {
+    uint32_t world_size,
+    bool model_loaded) {
     return nlohmann::json{
-        {"status",     "ok"},
-        {"engine",     "valinor-native"},
-        {"model",      std::string(model_id)},
-        {"arch",       std::string(architecture)},
-        {"world_size", world_size},
+        {"status",       "ok"},
+        {"engine",       "valinor-native"},
+        {"model_loaded", model_loaded},
+        {"model",        std::string(model_id)},
+        {"arch",         std::string(architecture)},
+        {"world_size",   world_size},
     };
 }
 
@@ -893,22 +1026,25 @@ nlohmann::json format_models_json(
     std::string_view model_id,
     std::string_view architecture,
     uint32_t max_ctx,
-    int64_t created_unix) {
+    int64_t created_unix,
+    bool model_loaded) {
+    nlohmann::json data = nlohmann::json::array();
+    if (model_loaded && !model_id.empty()) {
+        data.push_back(nlohmann::json{
+            {"id",            std::string(model_id)},
+            {"object",        "model"},
+            {"created",       created_unix},
+            {"owned_by",      "valinor-native"},
+            {"max_model_len", max_ctx},
+            {"meta", {
+                {"architecture", std::string(architecture)},
+                {"context_length", max_ctx},
+            }},
+        });
+    }
     return nlohmann::json{
         {"object", "list"},
-        {"data", nlohmann::json::array({
-            nlohmann::json{
-                {"id",            std::string(model_id)},
-                {"object",        "model"},
-                {"created",       created_unix},
-                {"owned_by",      "valinor-native"},
-                {"max_model_len", max_ctx},
-                {"meta", {
-                    {"architecture", std::string(architecture)},
-                    {"context_length", max_ctx},
-                }},
-            },
-        })},
+        {"data",   std::move(data)},
     };
 }
 
@@ -989,7 +1125,17 @@ std::string format_prometheus_metrics(const ServerMetricsSnapshot& m) {
         << "# TYPE valinor_learned_prefixes_prewarmed gauge\n"
         << "valinor_learned_prefixes_prewarmed " << m.learned_prefixes_prewarmed << "\n"
         << "# TYPE valinor_learned_prefix_hits_total counter\n"
-        << "valinor_learned_prefix_hits_total " << m.learned_prefix_hits_total << "\n";
+        << "valinor_learned_prefix_hits_total " << m.learned_prefix_hits_total << "\n"
+        << "# TYPE valinor_model_loaded gauge\n"
+        << "valinor_model_loaded " << (m.model_loaded ? 1 : 0) << "\n"
+        << "# TYPE valinor_model_hotswaps_total counter\n"
+        << "valinor_model_hotswaps_total " << m.hot_swap_count << "\n"
+        << "# TYPE valinor_model_idle_unloads_total counter\n"
+        << "valinor_model_idle_unloads_total " << m.idle_unload_count << "\n"
+        << "# TYPE valinor_model_auto_reloads_total counter\n"
+        << "valinor_model_auto_reloads_total " << m.auto_reload_count << "\n"
+        << "# TYPE valinor_loop_count_active gauge\n"
+        << "valinor_loop_count_active " << m.loop_count_active << "\n";
     return oss.str();
 }
 
@@ -1017,9 +1163,15 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
     }
     nlohmann::json out{
         {"engine",                     "valinor-native"},
+        {"loaded",                     m.model_loaded},
+        {"model_loaded",               m.model_loaded},
         {"model",                      m.model_id},
         {"arch",                       m.architecture},
         {"world_size",                 m.world_size},
+        {"loop_count",                 m.loop_count_active},
+        {"hot_swap_count",             m.hot_swap_count},
+        {"idle_unload_count",          m.idle_unload_count},
+        {"auto_reload_count",          m.auto_reload_count},
         {"active_slots",               m.active_slots},
         {"queued_requests",            m.queued_requests},
         {"active_draft_n_max",         m.active_draft_n_max},

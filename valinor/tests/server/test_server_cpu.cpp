@@ -99,15 +99,21 @@ struct CpuTestServer {
 };
 
 struct CpuServerStartOptions {
+    bool                                     start_unloaded           = false;
     bool                                     attach_drafter           = false;
     bool                                     enable_grammar           = true;
+    bool                                     dev_reconfigure_enabled  = false;
     uint32_t                                 num_slots                = 1u;
     uint32_t                                 decode_deadline_ms       = 0u;
     uint32_t                                 interleave_prefill_chunk = 256u;
+    uint32_t                                 idle_unload_sec          = 0u;
+    bool                                     auto_reload_on_request   = true;
+    std::string                              model_path;
     int64_t                                  priority_aging_step_ns   = 5'000'000'000LL;
     const core::IClock*                      clock                    = nullptr;
     std::shared_ptr<core::SystemHealthGuard> health_guard;
     std::shared_ptr<ConversationCacheManager> conversation_cache;
+    ModelLoaderFn                            model_loader;
     std::string                              initial_key_file_content =
         "# Valinor Managed API Keys (open access - authentication disabled)\n";
 };
@@ -124,50 +130,63 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
     srv->health_guard       = opts.health_guard;
     srv->conversation_cache = opts.conversation_cache;
 
-    auto tok = make_cpu_server_tokenizer();
-    const uint32_t vocab_sz = static_cast<uint32_t>(tok.vocab_size());
-    const int32_t  eos_id   = tok.eos_token_id();
-
-    auto runner = std::make_unique<MockModelRunner>(vocab_sz, 2048u, eos_id);
-    srv->runner_raw = runner.get();
-
+    engine::vocab::Tokenizer          tok;
+    ChatTemplateEngine                tmpl;
+    std::unique_ptr<MockModelRunner>  runner;
     std::unique_ptr<engine::IDrafter> drafter;
-    if (opts.attach_drafter) {
-        auto md = std::make_unique<MockDrafter>();
-        srv->drafter_raw = md.get();
-        drafter          = std::move(md);
+
+    if (!opts.start_unloaded) {
+        tok = make_cpu_server_tokenizer();
+        const uint32_t vocab_sz = static_cast<uint32_t>(tok.vocab_size());
+        const int32_t  eos_id   = tok.eos_token_id();
+
+        runner = std::make_unique<MockModelRunner>(vocab_sz, 2048u, eos_id);
+        srv->runner_raw = runner.get();
+
+        if (opts.attach_drafter) {
+            auto md = std::make_unique<MockDrafter>();
+            srv->drafter_raw = md.get();
+            drafter          = std::move(md);
+        }
+
+        auto tmpl_res = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl_res.ok());
+        tmpl = std::move(tmpl_res.value());
     }
 
-    auto tmpl_res = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
-    REQUIRE(tmpl_res.ok());
-
     RuntimeConfigSnapshot rc{};
-    rc.dev_reconfigure_enabled = false;
+    rc.dev_reconfigure_enabled = opts.dev_reconfigure_enabled;
     rc.default_temp            = 0.0f;
     rc.draft_n_max             = 8u;
     rc.decode_deadline_ms      = opts.decode_deadline_ms;
+    rc.idle_unload_sec         = opts.idle_unload_sec;
+    rc.auto_reload_on_request  = opts.auto_reload_on_request;
     srv->runtime_store.reset(rc);
 
     SchedulerConfig scfg{};
-    scfg.model_id                 = "Mock-Muse-CPU";
+    scfg.model_id                 = opts.start_unloaded ? "" : "Mock-Muse-CPU";
+    scfg.model_path               = opts.model_path;
     scfg.num_slots                = opts.num_slots;
     scfg.interleave_prefill_chunk = opts.interleave_prefill_chunk;
     scfg.priority_aging_step_ns   = opts.priority_aging_step_ns;
     scfg.enable_grammar_cache     = opts.enable_grammar;
     scfg.auto_detect_parser       = false;
     scfg.forced_parser_format     = ParserFormat::MuseAtem;
+    scfg.idle_unload_sec          = opts.idle_unload_sec;
+    scfg.auto_reload_on_request   = opts.auto_reload_on_request;
 
     srv->scheduler = std::make_unique<ServerScheduler>(
         scfg,
         std::move(runner),
         std::move(drafter),
         std::move(tok),
-        std::move(tmpl_res.value()),
+        std::move(tmpl),
         &srv->runtime_store,
         opts.clock,
         srv->health_guard,
         srv->api_keys.get(),
-        srv->conversation_cache);
+        srv->conversation_cache,
+        opts.model_loader);
     srv->scheduler->start();
 
     HttpServerConfig hcfg{};
@@ -1925,4 +1944,659 @@ TEST_CASE("WP1B.4 Server CPU: Persistent --cache-disk Restart (0 Re-Prefill), He
 
     std::error_code ec;
     std::filesystem::remove_all(shared_disk_dir, ec);
+}
+
+TEST_CASE("WP1B.5: Zero-Restart Model Hot-Swap, Standby Mode, Auth, Error Rollback & Force Unload") {
+    std::atomic<int> live_runners{0};
+    std::atomic<int> max_overlap_runners{0};
+    std::atomic<int> load_calls{0};
+    std::mutex       ptr_mu;
+    MockModelRunner* latest_runner = nullptr;
+
+    auto make_loader = [&]() -> ModelLoaderFn {
+        return [&](const ModelLoadSpec& spec) -> core::Result<LoadedModelBundle> {
+            load_calls.fetch_add(1, std::memory_order_relaxed);
+            if (spec.model_path == "/nonexistent/missing.gguf") {
+                return core::Status::Error(core::ErrorCode::NotFound, "model file not found");
+            }
+            if (spec.model_path == "/oom/giant.gguf") {
+                return core::Status::Error(core::ErrorCode::OutOfMemory, "simulated VRAM OOM");
+            }
+            if (spec.model_path == "/corrupt/bad.gguf") {
+                return core::Status::Error(core::ErrorCode::CorruptFormat, "corrupt GGUF header");
+            }
+            if (spec.model_path == "/null/bug.gguf") {
+                return LoadedModelBundle{}; // Null runner safety check
+            }
+
+            // CRITICAL 0-PEAK-OVERLAP INVARIANT: previous runner MUST already be destroyed!
+            CHECK(live_runners.load(std::memory_order_acquire) == 0);
+
+            auto tok = make_cpu_server_tokenizer();
+            auto tmpl = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+            REQUIRE(tmpl.ok());
+
+            auto r = std::make_unique<MockModelRunner>(
+                static_cast<uint32_t>(tok.vocab_size()),
+                spec.ctx.value_or(2048u),
+                tok.eos_token_id());
+            const int cur_live = live_runners.fetch_add(1, std::memory_order_acq_rel) + 1;
+            int prev_max = max_overlap_runners.load(std::memory_order_acquire);
+            while (cur_live > prev_max && !max_overlap_runners.compare_exchange_weak(prev_max, cur_live)) {}
+            r->set_on_destroy([&]() {
+                live_runners.fetch_sub(1, std::memory_order_acq_rel);
+            });
+
+            const std::string tag = (spec.model_path.find("model_b") != std::string::npos) ? "Model-B" : "Model-A";
+            r->set_model_identity(tag, "muse-glimmer");
+            engine::LoopConfig lc{};
+            lc.loop_start     = spec.loop_start.value_or(1u);
+            lc.loop_end       = spec.loop_end.value_or(3u);
+            lc.loop_count     = spec.loop_count.value_or(1u);
+            lc.max_loop_count = spec.loop_max_count.value_or(4u);
+            lc.kv_mode        = spec.loop_kv_mode.value_or(engine::LoopKvMode::Shared);
+            r->set_loop_config(lc);
+            r->set_scripted_tokens(encode_script(tag == "Model-B" ? "world<|end_of_text|>" : "hello<|end_of_text|>"));
+
+            {
+                std::lock_guard<std::mutex> lk(ptr_mu);
+                latest_runner = r.get();
+            }
+
+            LoadedModelBundle b{};
+            b.runner            = std::move(r);
+            b.tokenizer         = std::move(tok);
+            b.chat_template     = std::move(tmpl.value());
+            b.model_id          = tag;
+            b.model_path        = spec.model_path;
+            b.draft_model_path  = spec.draft_model_path;
+            b.loop_adapter_path = spec.loop_adapter_path;
+            b.load_options      = spec;
+            return b;
+        };
+    };
+
+    CpuServerStartOptions opts{};
+    opts.start_unloaded          = true;
+    opts.dev_reconfigure_enabled = true;
+    opts.num_slots               = 2u;
+    opts.model_loader            = make_loader();
+    opts.initial_key_file_content = "sk-admin # admin\n";
+    auto srv = start_cpu_server_opts("wp1b5_hotswap", opts);
+
+    const httplib::Headers auth = {{"Authorization", "Bearer sk-admin"}};
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // 1. Standby mode: /health open & model_loaded=false, /v1/models empty, inference -> 503 model_unloaded
+    {
+        auto h = cli.Get("/health");
+        REQUIRE(h != nullptr);
+        CHECK(h->status == 200);
+        const auto hj = nlohmann::json::parse(h->body);
+        CHECK(hj["status"] == "ok");
+        CHECK(hj["model_loaded"] == false);
+
+        // Auth enforcement on control endpoints
+        CHECK(cli.Get("/api/models/status")->status == 401);
+        CHECK(cli.Post("/api/models/load", R"({"model":"/a.gguf"})", "application/json")->status == 401);
+        CHECK(cli.Post("/api/models/unload", "{}", "application/json")->status == 401);
+
+        auto st = cli.Get("/api/models/status", auth);
+        REQUIRE(st != nullptr);
+        CHECK(st->status == 200);
+        const auto stj = nlohmann::json::parse(st->body);
+        CHECK(stj["state"] == "unloaded");
+        CHECK(stj["model_loaded"] == false);
+        CHECK(stj["vram_used_bytes"].get<uint64_t>() == 0u);
+
+        auto mlist = cli.Get("/v1/models", auth);
+        REQUIRE(mlist != nullptr);
+        CHECK(mlist->status == 200);
+        CHECK(nlohmann::json::parse(mlist->body)["data"].empty());
+
+        auto snap = cli.Get("/api/snapshot", auth);
+        REQUIRE(snap != nullptr);
+        CHECK(nlohmann::json::parse(snap->body)["loaded"] == false);
+
+        auto inf = cli.Post("/v1/completions", auth, R"({"prompt":"hi","max_tokens":4})", "application/json");
+        REQUIRE(inf != nullptr);
+        CHECK(inf->status == 503);
+        CHECK(nlohmann::json::parse(inf->body)["error"]["type"] == "model_unloaded");
+
+        auto met = cli.Get("/metrics");
+        REQUIRE(met != nullptr);
+        CHECK(met->body.find("valinor_model_loaded 0\n") != std::string::npos);
+    }
+
+    // 2. Validation & error rollback checks on POST /api/models/load & /api/models/unload
+    {
+        CHECK(cli.Post("/api/models/load", auth, "", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/load", auth, "{}", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":123})", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":"/a","draft_model":9})", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":"/a","loop_adapter":9})", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":"/a","loop_count":0})", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":"/a","loop_kv_mode":"bogus"})", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":"/a","loop_kv_mode":5})", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":"/a","kv_k":5})", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":"/a","kv_v":5})", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":"/a","force":"yes"})", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/unload", auth, "not json", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/unload", auth, R"({"force":"yes"})", "application/json")->status == 400);
+
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":"/nonexistent/missing.gguf"})", "application/json")->status == 404);
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":"/oom/giant.gguf"})", "application/json")->status == 507);
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":"/corrupt/bad.gguf"})", "application/json")->status == 400);
+        CHECK(cli.Post("/api/models/load", auth, R"({"model":"/null/bug.gguf"})", "application/json")->status == 500);
+        CHECK(live_runners.load() == 0);
+        CHECK_FALSE(srv->scheduler->is_model_loaded());
+    }
+
+    // 3. Load Model A -> Infer -> Hot-Swap to Model B (0 peak overlap!) -> Infer -> Unload
+    {
+        const nlohmann::json load_a{
+            {"model", "/models/model_a.gguf"},
+            {"draft_model", "/models/draft_a.gguf"},
+            {"loop_adapter", "/models/loop_a.gguf"},
+            {"loop_count", 2},
+            {"loop_start", 1},
+            {"loop_end", 3},
+            {"loop_max_count", 4},
+            {"loop_kv_mode", "per_iter"},
+            {"ctx", 4096},
+            {"tp", 1},
+            {"parallel", 2},
+            {"kv_k", "f16"},
+            {"kv_v", "f16"},
+        };
+        auto ra = cli.Post("/api/models/load", auth, load_a.dump(), "application/json");
+        REQUIRE(ra != nullptr);
+        CHECK(ra->status == 200);
+        const auto raj = nlohmann::json::parse(ra->body);
+        CHECK(raj["state"] == "loaded");
+        CHECK(raj["model_loaded"] == true);
+        CHECK(raj["model_id"] == "Model-A");
+        CHECK(raj["loop_adapter_path"] == "/models/loop_a.gguf");
+        CHECK(raj["loop_config"]["loop_count"] == 2);
+        CHECK(raj["loop_config"]["kv_mode"] == "per_iter");
+        CHECK(raj["vram_used_bytes"].get<uint64_t>() > 0u);
+        CHECK(live_runners.load() == 1);
+
+        auto inf_a = cli.Post("/v1/completions", auth, R"({"prompt":"hi","max_tokens":8})", "application/json");
+        REQUIRE(inf_a != nullptr);
+        CHECK(inf_a->status == 200);
+        CHECK(nlohmann::json::parse(inf_a->body)["choices"][0]["text"] == "hello");
+
+        // Hot-swap directly from Model A -> Model B!
+        auto rb = cli.Post("/api/models/load", auth, R"({"model":"/models/model_b.gguf","loop_count":1})", "application/json");
+        REQUIRE(rb != nullptr);
+        CHECK(rb->status == 200);
+        const auto rbj = nlohmann::json::parse(rb->body);
+        CHECK(rbj["model_id"] == "Model-B");
+        CHECK(rbj["hot_swap_count"].get<uint64_t>() == 1u);
+        CHECK(max_overlap_runners.load() == 1); // ZERO overlap!
+
+        auto inf_b = cli.Post("/v1/completions", auth, R"({"prompt":"hi","max_tokens":8})", "application/json");
+        REQUIRE(inf_b != nullptr);
+        CHECK(inf_b->status == 200);
+        CHECK(nlohmann::json::parse(inf_b->body)["choices"][0]["text"] == "world");
+
+        auto met = cli.Get("/metrics");
+        REQUIRE(met != nullptr);
+        CHECK(met->body.find("valinor_model_loaded 1\n") != std::string::npos);
+        CHECK(met->body.find("valinor_model_hotswaps_total 1\n") != std::string::npos);
+        CHECK(met->body.find("valinor_loop_count_active 1\n") != std::string::npos);
+    }
+
+    // 4. POST /api/models/unload (force=true) cancels in-flight SSE stream cleanly with Status::Cancelled!
+    {
+        MockModelRunner* cur_r = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(ptr_mu);
+            cur_r = latest_runner;
+        }
+        REQUIRE(cur_r != nullptr);
+        cur_r->set_step_delay_ms(35u);
+        cur_r->set_scripted_tokens(encode_script("hello world hello world hello world hello world<|end_of_text|>"));
+
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool in_prefill = false;
+        cur_r->set_prefill_hook([&]() {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            in_prefill = true;
+            gate_cv.notify_all();
+        });
+
+        std::string sse_body;
+        std::thread sse_t([&]() {
+            httplib::Client c("127.0.0.1", srv->port);
+            c.set_connection_timeout(10);
+            c.set_read_timeout(30);
+            auto r = c.Post(
+                "/v1/chat/completions", auth,
+                R"({"messages":[{"role":"user","content":"long"}],"max_tokens":32,"stream":true})",
+                "application/json");
+            if (r) sse_body = r->body;
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&]() { return in_prefill; });
+        }
+
+        auto unl = cli.Post("/api/models/unload", auth, R"({"force":true})", "application/json");
+        REQUIRE(unl != nullptr);
+        CHECK(unl->status == 200);
+        const auto uj = nlohmann::json::parse(unl->body);
+        CHECK(uj["status"] == "unloaded");
+        CHECK(uj["model_loaded"] == false);
+        CHECK(uj["vram_used_bytes"].get<uint64_t>() == 0u);
+        CHECK(live_runners.load() == 0);
+
+        sse_t.join();
+        CHECK(sse_body.find("cancelled") != std::string::npos);
+    }
+
+    // 5. Load fails cleanly after model is already loaded (OOM leaves state Unloaded, 0 leaks)
+    {
+        REQUIRE(cli.Post("/api/models/load", auth, R"({"model":"/models/model_a.gguf"})", "application/json")->status == 200);
+        CHECK(live_runners.load() == 1);
+        auto fail_swap = cli.Post("/api/models/load", auth, R"({"model":"/oom/giant.gguf"})", "application/json");
+        REQUIRE(fail_swap != nullptr);
+        CHECK(fail_swap->status == 507);
+        CHECK(live_runners.load() == 0);
+        CHECK_FALSE(srv->scheduler->is_model_loaded());
+    }
+}
+
+TEST_CASE("WP1B.5: Idle Unload TTL (Fake Clock), Transparent Auto-Reload & Concurrent Hot-Swap Stress") {
+    struct FakeClock final : public core::IClock {
+        std::atomic<int64_t> steady{10'000'000'000LL};
+        std::atomic<int64_t> epoch{1'773'000'000'000'000'000LL};
+        int64_t steady_ns() const override { return steady.load(std::memory_order_acquire); }
+        int64_t system_epoch_ns() const override { return epoch.load(std::memory_order_acquire); }
+        void advance_sec(int64_t s) {
+            steady.fetch_add(s * 1'000'000'000LL, std::memory_order_acq_rel);
+            epoch.fetch_add(s * 1'000'000'000LL, std::memory_order_acq_rel);
+        }
+    };
+    FakeClock clk;
+
+    std::atomic<int> live_runners{0};
+    std::atomic<bool> fail_next_load{false};
+
+    ModelLoaderFn loader = [&](const ModelLoadSpec& spec) -> core::Result<LoadedModelBundle> {
+        if (fail_next_load.exchange(false, std::memory_order_acq_rel)) {
+            return core::Status::Error(core::ErrorCode::OutOfMemory, "transient reload OOM");
+        }
+        auto tok  = make_cpu_server_tokenizer();
+        auto tmpl = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl.ok());
+        auto r = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), 2048u, tok.eos_token_id());
+        live_runners.fetch_add(1, std::memory_order_acq_rel);
+        r->set_on_destroy([&]() { live_runners.fetch_sub(1, std::memory_order_acq_rel); });
+        r->set_model_identity("Idle-Model", "muse-glimmer");
+        r->set_scripted_tokens(encode_script("hello<|end_of_text|>"));
+
+        LoadedModelBundle b{};
+        b.runner       = std::move(r);
+        b.tokenizer    = std::move(tok);
+        b.chat_template = std::move(tmpl.value());
+        b.model_id     = "Idle-Model";
+        b.model_path   = spec.model_path;
+        b.load_options = spec;
+        return b;
+    };
+
+    CpuServerStartOptions opts{};
+    opts.start_unloaded          = true;
+    opts.dev_reconfigure_enabled = true;
+    opts.idle_unload_sec         = 30u;
+    opts.auto_reload_on_request  = true;
+    opts.num_slots               = 4u;
+    opts.clock                   = &clk;
+    opts.model_loader            = loader;
+    auto srv = start_cpu_server_opts("wp1b5_idle_ttl", opts);
+
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // Load initial model with idle_unload_sec=30
+    REQUIRE(cli.Post("/api/models/load", R"({"model":"/models/idle.gguf","idle_unload_sec":30})", "application/json")->status == 200);
+    CHECK(live_runners.load() == 1);
+
+    // Advance 20s (< 30s TTL): stays loaded and reports idle_seconds >= 20
+    clk.advance_sec(20);
+    srv->scheduler->trigger_idle_check();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    {
+        auto st = cli.Get("/api/models/status");
+        REQUIRE(st != nullptr);
+        const auto j = nlohmann::json::parse(st->body);
+        CHECK(j["model_loaded"] == true);
+        CHECK(j["idle_seconds"].get<double>() >= 20.0);
+    }
+
+    // Advance 15s (total 35s >= 30s TTL): automatically unloads to 0 MiB VRAM!
+    clk.advance_sec(15);
+    srv->scheduler->trigger_idle_check();
+    for (int i = 0; i < 100 && srv->scheduler->is_model_loaded(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK_FALSE(srv->scheduler->is_model_loaded());
+    CHECK(live_runners.load() == 0);
+    {
+        auto st = cli.Get("/api/models/status");
+        REQUIRE(st != nullptr);
+        const auto j = nlohmann::json::parse(st->body);
+        CHECK(j["state"] == "unloaded");
+        CHECK(j["idle_unloaded"] == true);
+        CHECK(j["idle_unload_count"].get<uint64_t>() == 1u);
+        CHECK(j["vram_used_bytes"].get<uint64_t>() == 0u);
+    }
+
+    // Failed auto-reload returns 503/error cleanly while keeping idle_unloaded=true for next retry
+    fail_next_load.store(true, std::memory_order_release);
+    auto r_fail = cli.Post("/v1/completions", R"({"prompt":"wake fail","max_tokens":4})", "application/json");
+    REQUIRE(r_fail != nullptr);
+    CHECK(r_fail->status == 503);
+
+    // Next request transparently auto-reloads model and returns 200!
+    auto r_ok = cli.Post("/v1/completions", R"({"prompt":"wake ok","max_tokens":4})", "application/json");
+    REQUIRE(r_ok != nullptr);
+    CHECK(r_ok->status == 200);
+    CHECK(nlohmann::json::parse(r_ok->body)["choices"][0]["text"] == "hello");
+    CHECK(srv->scheduler->is_model_loaded());
+    CHECK(live_runners.load() == 1);
+
+    auto met = cli.Get("/metrics");
+    REQUIRE(met != nullptr);
+    CHECK(met->body.find("valinor_model_idle_unloads_total 1\n") != std::string::npos);
+    CHECK(met->body.find("valinor_model_auto_reloads_total 1\n") != std::string::npos);
+
+    // Reconfigure idle_unload_sec=10 and auto_reload_on_request=false (plus validation errors)
+    CHECK(cli.Post("/dev/reconfigure", R"({"idle_unload_sec":-1})", "application/json")->status == 400);
+    CHECK(cli.Post("/dev/reconfigure", R"({"auto_reload_on_request":"nope"})", "application/json")->status == 400);
+    auto rc_res = cli.Post("/dev/reconfigure", R"({"idle_unload_sec":10,"auto_reload_on_request":false})", "application/json");
+    REQUIRE(rc_res != nullptr);
+    CHECK(rc_res->status == 200);
+
+    clk.advance_sec(15);
+    srv->scheduler->trigger_idle_check();
+    for (int i = 0; i < 100 && srv->scheduler->is_model_loaded(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK_FALSE(srv->scheduler->is_model_loaded());
+
+    // With auto_reload_on_request=false, inference returns 503 model_unloaded
+    auto r_503 = cli.Post("/v1/completions", R"({"prompt":"no reload","max_tokens":4})", "application/json");
+    REQUIRE(r_503 != nullptr);
+    CHECK(r_503->status == 503);
+    CHECK(nlohmann::json::parse(r_503->body)["error"]["type"] == "model_unloaded");
+
+    // Disable idle unload and run concurrent load/infer/status stress under TSan!
+    REQUIRE(cli.Post("/dev/reconfigure", R"({"idle_unload_sec":0,"auto_reload_on_request":true})", "application/json")->status == 200);
+    REQUIRE(cli.Post("/api/models/load", R"({"model":"/models/stress.gguf"})", "application/json")->status == 200);
+
+    std::atomic<bool> stop_stress{false};
+    std::atomic<int>  status_reads{0};
+    std::atomic<int>  infer_completed{0};
+    std::thread reader([&]() {
+        httplib::Client c("127.0.0.1", srv->port);
+        while (!stop_stress.load(std::memory_order_acquire)) {
+            if (auto r = c.Get("/api/models/status"); r && r->status == 200) {
+                status_reads.fetch_add(1, std::memory_order_relaxed);
+            }
+            (void)c.Get("/health");
+            (void)c.Get("/metrics");
+            (void)c.Get("/api/snapshot");
+        }
+    });
+    std::thread infer_t([&]() {
+        httplib::Client c("127.0.0.1", srv->port);
+        for (int i = 0; i < 6; ++i) {
+            auto r = c.Post("/v1/completions", R"({"prompt":"stress","max_tokens":4})", "application/json");
+            if (r && (r->status == 200 || r->status == 503)) {
+                infer_completed.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    std::thread swap_t([&]() {
+        httplib::Client c("127.0.0.1", srv->port);
+        for (int i = 0; i < 3; ++i) {
+            (void)c.Post("/api/models/load", R"({"model":"/models/stress_swap.gguf"})", "application/json");
+        }
+    });
+    infer_t.join();
+    swap_t.join();
+    stop_stress.store(true, std::memory_order_release);
+    reader.join();
+    CHECK(status_reads.load() > 0);
+    CHECK(infer_completed.load() == 6);
+}
+
+TEST_CASE("WP1B.5: Live --loop-count across /dev/reconfigure, Per-Request API (4 protocols) & KV Isolation") {
+    const auto cache_dir = make_temp_dir("wp1b5_loop_kv_iso");
+    ConversationCacheConfig ccfg{};
+    ccfg.ram_budget_bytes     = 8ull * 1024ull * 1024ull;
+    ccfg.disk_enabled         = false;
+    ccfg.prompt_learn_enabled = false;
+    auto cm = std::make_shared<ConversationCacheManager>(ccfg);
+
+    CpuServerStartOptions opts{};
+    opts.dev_reconfigure_enabled = true;
+    opts.num_slots               = 2u;
+    opts.conversation_cache      = cm;
+    auto srv = start_cpu_server_opts("wp1b5_loop_api", opts);
+
+    engine::LoopConfig lc{};
+    lc.loop_start     = 1u;
+    lc.loop_end       = 3u;
+    lc.loop_count     = 1u;
+    lc.max_loop_count = 3u;
+    lc.kv_mode        = engine::LoopKvMode::Shared;
+    srv->runner_raw->set_loop_config(lc);
+    srv->runner_raw->set_scripted_tokens_for_loop(1u, encode_script("hello<|end_of_text|>"));
+    srv->runner_raw->set_scripted_tokens_for_loop(2u, encode_script("world<|end_of_text|>"));
+    srv->runner_raw->set_scripted_tokens_for_loop(3u, encode_script("123<|end_of_text|>"));
+
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // Build > 32 token prompt so KV prefix caching would trigger if not properly isolated!
+    std::string long_prompt;
+    for (int i = 0; i < 20; ++i) long_prompt += "hello world 123 ";
+
+    // 1. Default loop_count=1 caches prefix under loop_count=1
+    {
+        const nlohmann::json body{{"prompt", long_prompt}, {"max_tokens", 8}, {"temperature", 0.0}};
+        auto r1 = cli.Post("/v1/completions", body.dump(), "application/json");
+        REQUIRE(r1 != nullptr);
+        CHECK(r1->status == 200);
+        CHECK(nlohmann::json::parse(r1->body)["choices"][0]["text"] == "hello");
+    }
+
+    // 2. Per-request top-level "loop_count": 2 on /v1/completions -> produces loop-2 output,
+    //    does NOT cross-contaminate KV prefix cache (cached_tokens == 0), and restores loop_count=1 afterwards!
+    {
+        const nlohmann::json body{{"prompt", long_prompt}, {"max_tokens", 8}, {"temperature", 0.0}, {"loop_count", 2}};
+        auto r2 = cli.Post("/v1/completions", body.dump(), "application/json");
+        REQUIRE(r2 != nullptr);
+        CHECK(r2->status == 200);
+        const auto j2 = nlohmann::json::parse(r2->body);
+        CHECK(j2["choices"][0]["text"] == "world");
+        CHECK(j2["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() == 0u);
+        CHECK(srv->runner_raw->loop_count.load() == 1u); // Restored!
+    }
+
+    // 3. Per-request "valinor": {"loop_count": 3} across /v1/chat/completions, /v1/messages, /v1/responses
+    {
+        const nlohmann::json chat_b{
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "loop test"}}})},
+            {"max_tokens", 8},
+            {"valinor", {{"loop_count", 3}}},
+        };
+        auto rc = cli.Post("/v1/chat/completions", chat_b.dump(), "application/json");
+        REQUIRE(rc != nullptr);
+        CHECK(rc->status == 200);
+        CHECK(nlohmann::json::parse(rc->body)["choices"][0]["message"]["content"] == "123");
+
+        const nlohmann::json anth_b{
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "loop test"}}})},
+            {"max_tokens", 8},
+            {"valinor", {{"loop_count", 2}}},
+        };
+        auto ra = cli.Post("/v1/messages", anth_b.dump(), "application/json");
+        REQUIRE(ra != nullptr);
+        CHECK(ra->status == 200);
+        CHECK(nlohmann::json::parse(ra->body)["content"][0]["text"] == "world");
+
+        const nlohmann::json resp_b{
+            {"input", "loop test"},
+            {"max_output_tokens", 8},
+            {"loop_count", 3},
+        };
+        auto rr = cli.Post("/v1/responses", resp_b.dump(), "application/json");
+        REQUIRE(rr != nullptr);
+        CHECK(rr->status == 200);
+        CHECK(nlohmann::json::parse(rr->body)["output_text"] == "123");
+    }
+
+    // 4. Invalid loop_count parsing errors -> HTTP 400
+    CHECK(cli.Post("/v1/completions", R"({"prompt":"x","loop_count":0})", "application/json")->status == 400);
+    CHECK(cli.Post("/v1/completions", R"({"prompt":"x","valinor":"bad"})", "application/json")->status == 400);
+    CHECK(cli.Post("/v1/completions", R"({"prompt":"x","valinor":{"loop_count":0}})", "application/json")->status == 400);
+
+    // 5. POST /dev/reconfigure {"loop_count": 2} updates live default, invalid > max_loop_count rolls back cleanly!
+    {
+        auto rc2 = cli.Post("/dev/reconfigure", R"({"loop_count":2})", "application/json");
+        REQUIRE(rc2 != nullptr);
+        CHECK(rc2->status == 200);
+        CHECK(nlohmann::json::parse(rc2->body)["loop_count"] == 2);
+
+        auto met = cli.Get("/metrics");
+        REQUIRE(met != nullptr);
+        CHECK(met->body.find("valinor_loop_count_active 2\n") != std::string::npos);
+
+        // Request without explicit loop_count now runs at loop_count=2
+        auto r_def2 = cli.Post("/v1/completions", R"({"prompt":"hi","max_tokens":8})", "application/json");
+        REQUIRE(r_def2 != nullptr);
+        CHECK(r_def2->status == 200);
+        CHECK(nlohmann::json::parse(r_def2->body)["choices"][0]["text"] == "world");
+
+        // Request exceeding max_loop_count (3) -> 400 and RuntimeConfigStore rolls back to 2!
+        auto rc_bad = cli.Post("/dev/reconfigure", R"({"loop_count":9})", "application/json");
+        REQUIRE(rc_bad != nullptr);
+        CHECK(rc_bad->status == 400);
+        auto rc_get = cli.Get("/dev/reconfigure");
+        REQUIRE(rc_get != nullptr);
+        CHECK(nlohmann::json::parse(rc_get->body)["loop_count"] == 2);
+    }
+
+    // 6. ModelLoadSpec parser & hot-swap HTTP error status codes (400/404/507) + ConversationCache hot-swap rebind
+    {
+        CHECK_FALSE(parse_model_load_spec(nlohmann::json::array()).ok());
+        CHECK_FALSE(parse_model_load_spec(nlohmann::json::object()).ok());
+        CHECK_FALSE(parse_model_load_spec(nlohmann::json{{"model", "/m.gguf"}, {"loop_count", 0}}).ok());
+        CHECK_FALSE(parse_model_load_spec(nlohmann::json{{"model", "/m.gguf"}, {"loop_start", -1}}).ok());
+        CHECK_FALSE(parse_model_load_spec(nlohmann::json{{"model", "/m.gguf"}, {"loop_end", -1}}).ok());
+        CHECK_FALSE(parse_model_load_spec(nlohmann::json{{"model", "/m.gguf"}, {"loop_max_count", 0}}).ok());
+        CHECK_FALSE(parse_model_load_spec(nlohmann::json{{"model", "/m.gguf"}, {"loop_kv_mode", "bogus"}}).ok());
+        CHECK_FALSE(parse_model_load_spec(nlohmann::json{{"model", "/m.gguf"}, {"ctx", 0}}).ok());
+        CHECK_FALSE(parse_model_load_spec(nlohmann::json{{"model", "/m.gguf"}, {"tp", 0}}).ok());
+        CHECK_FALSE(parse_model_load_spec(nlohmann::json{{"model", "/m.gguf"}, {"parallel", 0}}).ok());
+        CHECK_FALSE(parse_model_load_spec(nlohmann::json{{"model", "/m.gguf"}, {"idle_unload_sec", -5}}).ok());
+
+        auto full_spec = parse_model_load_spec(nlohmann::json{
+            {"model", "/m.gguf"},
+            {"draft_model", "/d.gguf"},
+            {"loop_adapter", "/a.gguf"},
+            {"loop_count", 2},
+            {"loop_start", 1},
+            {"loop_end", 3},
+            {"loop_max_count", 4},
+            {"loop_kv_mode", "per_iter"},
+            {"ctx", 4096},
+            {"tp", 2},
+            {"parallel", 4},
+            {"kv_k", "q8"},
+            {"kv_v", "q4"},
+            {"idle_unload_sec", 60},
+            {"force", true},
+        });
+        REQUIRE(full_spec.ok());
+        CHECK(full_spec.value().ctx == 4096u);
+        CHECK(full_spec.value().tp == 2u);
+        CHECK(full_spec.value().parallel == 4u);
+        CHECK(full_spec.value().idle_unload_sec == 60u);
+        CHECK(full_spec.value().force);
+
+        // Hot-swap HTTP error status mappings (404 FileNotFound, 507 OutOfMemory) + ConversationCache rebind on load/unload!
+        const auto cache_dir2 = make_temp_dir("wp1b5_hotswap_cache");
+        ConversationCacheConfig ccfg2{};
+        ccfg2.ram_budget_bytes     = 4ull * 1024ull * 1024ull;
+        ccfg2.disk_enabled         = false;
+        ccfg2.prompt_learn_enabled = false;
+        auto cm2 = std::make_shared<ConversationCacheManager>(ccfg2);
+
+        CpuServerStartOptions hs_opts{};
+        hs_opts.start_unloaded     = true;
+        hs_opts.conversation_cache = cm2;
+        hs_opts.idle_unload_sec    = 30u;
+        hs_opts.auto_reload_on_request = false;
+        hs_opts.model_loader = [](const ModelLoadSpec& spec) -> core::Result<LoadedModelBundle> {
+            if (spec.model_path == "/oom.gguf") {
+                return core::Status::Error(core::ErrorCode::OutOfMemory, "insufficient VRAM");
+            }
+            if (spec.model_path == "/missing.gguf") {
+                return core::Status::Error(core::ErrorCode::NotFound, "model file not found");
+            }
+            if (spec.model_path == "/null_runner.gguf") {
+                return LoadedModelBundle{};
+            }
+            auto runner = std::make_unique<MockModelRunner>();
+            runner->set_model_identity("SwapModel", "muse-glimmer");
+            runner->set_scripted_tokens(encode_script("hello<|end_of_text|>"));
+            auto tmpl = ChatTemplateEngine::create("{{ bos_token }}", "<|begin_of_text|>", "<|end_of_text|>");
+            LoadedModelBundle b{};
+            b.runner        = std::move(runner);
+            b.tokenizer     = make_cpu_server_tokenizer();
+            b.chat_template = std::move(tmpl.value());
+            b.model_path    = spec.model_path;
+            return b;
+        };
+        auto hs_srv = start_cpu_server_opts("wp1b5_hs_errors", hs_opts);
+        httplib::Client hs_cli("127.0.0.1", hs_srv->port);
+        hs_cli.set_connection_timeout(10);
+        hs_cli.set_read_timeout(30);
+
+        CHECK(hs_cli.Post("/api/models/load", R"({"model":"/oom.gguf"})", "application/json")->status == 507);
+        CHECK(hs_cli.Post("/api/models/load", R"({"model":"/missing.gguf"})", "application/json")->status == 404);
+        CHECK(hs_cli.Post("/api/models/load", R"({"model":"/null_runner.gguf"})", "application/json")->status == 500);
+        CHECK(hs_cli.Post("/api/models/load", "not-json", "application/json")->status == 400);
+        CHECK(hs_cli.Post("/api/models/unload", "not-json", "application/json")->status == 400);
+
+        // Load with ConversationCache attached -> exercises cache_manager initialize/start/prewarm & detach_model!
+        auto ok_ld = hs_cli.Post("/api/models/load", R"({"model":"/ok.gguf","idle_unload_sec":120})", "application/json");
+        REQUIRE(ok_ld != nullptr);
+        CHECK(ok_ld->status == 200);
+        CHECK(nlohmann::json::parse(ok_ld->body)["idle_unload_sec"] == 120);
+
+        // Empty body POST /api/models/unload works cleanly
+        auto ok_un = hs_cli.Post("/api/models/unload", "", "application/json");
+        REQUIRE(ok_un != nullptr);
+        CHECK(ok_un->status == 200);
+
+        std::error_code ec2;
+        std::filesystem::remove_all(cache_dir2, ec2);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(cache_dir, ec);
 }

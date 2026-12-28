@@ -7,6 +7,7 @@
 #include "valinor/engine/blocks/norm_block.hpp"
 #include "valinor/engine/kv/paged_kv_manager.hpp"
 #include "valinor/engine/kv/radix_prefix_tree.hpp"
+#include "valinor/engine/loop_adapter.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/runtime/graph_cache.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
@@ -30,7 +31,7 @@ namespace valinor::engine::models {
 class MuseGlimmerRunner final : public IModelRunner {
 public:
     MuseGlimmerRunner() = default;
-    ~MuseGlimmerRunner() override = default;
+    ~MuseGlimmerRunner() override;
 
     MuseGlimmerRunner(const MuseGlimmerRunner&) = delete;
     MuseGlimmerRunner& operator=(const MuseGlimmerRunner&) = delete;
@@ -89,6 +90,7 @@ public:
     [[nodiscard]] core::Status unpin_vram_prefix(std::span<const int32_t> tokens) override;
 
     [[nodiscard]] const ModelSpec& spec() const noexcept override { return spec_; }
+    [[nodiscard]] const LoopAdapter& loop_adapter() const noexcept { return loop_adapter_; }
     [[nodiscard]] RunnerTelemetry  telemetry() const noexcept override;
     [[nodiscard]] uint32_t         world_size() const noexcept override {
         return std::max<uint32_t>(1u, static_cast<uint32_t>(ranks_.size()));
@@ -201,6 +203,20 @@ private:
         const float*           post_ffw_norm_w = nullptr;
     };
 
+    struct RankLoopIterWeights {
+        bool         present          = false;
+        bool         has_input_mix    = false;
+        float        input_mix_scalar = 0.0f;
+        const float* input_mix_vec    = nullptr;
+        bool         has_scale        = false;
+        float        scale_scalar     = 1.0f;
+        const float* scale_vec        = nullptr;
+        const float* norm_weight      = nullptr;
+        uint32_t     low_rank         = 0u;
+        const float* down_weight      = nullptr;
+        const float* up_weight        = nullptr;
+    };
+
     struct OverflowFfnMeta {
         uint32_t                layer_idx    = 0u;
         uint64_t                host_offset  = 0u; // Byte offset into host_ffn_pinned_
@@ -227,10 +243,12 @@ private:
         kernels::WeightTensor                   W_embd{};
         const float*                            output_norm_w   = nullptr;
         std::vector<RankLayerState>             layers;
+        std::vector<RankLoopIterWeights>        loop_iters;
         blocks::LmHeadBlock                     lm_head{};
 
         // Fixed-address ActivationScratch buffers (bound once into static HIP Graphs!)
         float*                                  residual_f32    = nullptr; // [max_batch, H]
+        float*                                  loop_entry_f32  = nullptr; // Optional [max_batch, H] when loop input mixing active
         void*                                   h_norm_f16      = nullptr; // [max_batch, H]
         void*                                   q_f16           = nullptr; // [max_batch, q_dim_local]
         void*                                   k_f16           = nullptr; // [max_batch, kv_dim_local]
@@ -364,7 +382,15 @@ private:
 
     [[nodiscard]] core::Status gather_full_logits_from_ranks(uint32_t T_lm);
     [[nodiscard]] core::Status apply_kv_cow_copies(std::span<const kv::BlockCopyOp> copies);
+    void                       rebuild_schedule();
     void                       rebuild_kv_fingerprint();
+    void                       recompute_active_weight_bytes() noexcept;
+    [[nodiscard]] bool         needs_loop_conditioning_before_step(size_t s) const noexcept;
+    [[nodiscard]] core::Status emit_loop_conditioning_before_step(
+        RankState& rs,
+        const runtime::HipStream& stream,
+        size_t s,
+        uint32_t T);
     [[nodiscard]] core::Status record_single_gpu_batch_decode(
         RankState& rs,
         uint32_t B,
@@ -373,6 +399,9 @@ private:
     bool                                        loaded_              = false;
     EngineLoadConfig                            load_cfg_{};
     ModelSpec                                   spec_{};
+    LoopAdapter                                 loop_adapter_{};
+    bool                                        needs_loop_entry_save_ = false;
+    uint64_t                                    loop_adapter_hash_     = 0u;
     std::vector<LayerStep>                      schedule_;
     std::unordered_map<uint32_t, uint32_t>      tap_layer_to_slot_;
 

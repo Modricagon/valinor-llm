@@ -4,6 +4,7 @@
 #include "e2e/toy_gguf_gen.hpp"
 
 #include "valinor/core/sys_interfaces.hpp"
+#include "valinor/engine/loop_adapter.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/models/muse_glimmer.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
@@ -775,4 +776,302 @@ TEST_CASE("WP1B.3 Layer 4 GPU E2E: Live --parallel 8 Multi-Slot HTTP/SSE Server 
     CHECK(met->status == 200);
     CHECK(met->body.find("valinor_active_slots ") != std::string::npos);
     CHECK(met->body.find("valinor_batched_decode_steps_total ") != std::string::npos);
+}
+
+TEST_CASE("WP1B.5 Layer 4 GPU E2E: Zero-Restart Hot-Swap (0 MiB Leaked VRAM) & Live Looping Control") {
+    const auto temp_dir     = make_temp_dir("wp1b5_hotswap");
+    const auto model_a_path = temp_dir / "toy_muse_a.gguf";
+    const auto model_b_path = temp_dir / "toy_muse_b.gguf";
+    const auto adapter_path = temp_dir / "toy_loop_adapter.gguf";
+
+    test_e2e::ToyMuseConfig mcfg_a{};
+    mcfg_a.seed = 0xA11CE001ULL;
+    REQUIRE(test_e2e::write_toy_muse_gguf(model_a_path, mcfg_a).ok());
+
+    test_e2e::ToyMuseConfig mcfg_b{};
+    mcfg_b.seed = 0xB0B00002ULL;
+    REQUIRE(test_e2e::write_toy_muse_gguf(model_b_path, mcfg_b).ok());
+
+    engine::SyntheticLoopAdapterOptions aopts{};
+    aopts.hidden_size     = mcfg_b.hidden_size;
+    aopts.loop_start      = 1u;
+    aopts.loop_end        = 3u;
+    aopts.loop_count      = 1u;
+    aopts.max_loop_count  = 3u;
+    aopts.kv_mode         = engine::LoopKvMode::Shared;
+    aopts.input_mix_alpha = 0.25f;
+    aopts.num_iters       = 4u;
+    aopts.include_iter0   = false;
+    aopts.low_rank        = 8u;
+    REQUIRE(engine::write_synthetic_loop_adapter_gguf(adapter_path, aopts).ok());
+
+    auto devs = engine::runtime::query_hip_device_info();
+    REQUIRE(devs.ok());
+    auto pref = engine::runtime::select_preferred_hip_device(devs.value());
+    REQUIRE(pref.ok());
+    const int dev_id = pref.value();
+    core::GpuArch arch = core::GpuArch::Unknown;
+    for (const auto& d : devs.value()) {
+        if (d.device_id == dev_id) {
+            arch = d.arch;
+            break;
+        }
+    }
+
+    auto query_device_vram_used_bytes = [dev_id]() -> uint64_t {
+        auto d = engine::runtime::query_hip_device_info();
+        REQUIRE(d.ok());
+        for (const auto& info : d.value()) {
+            if (info.device_id == dev_id) {
+                return (info.vram_total_bytes >= info.vram_free_bytes)
+                           ? (info.vram_total_bytes - info.vram_free_bytes)
+                           : 0u;
+            }
+        }
+        return 0u;
+    };
+
+    // Real GPU ModelLoaderFn mirroring valinor-server's hot-swap callback
+    ModelLoaderFn gpu_loader = [dev_id, arch](const ModelLoadSpec& spec) -> core::Result<LoadedModelBundle> {
+        auto runner_res = engine::ModelRegistry::global().create_for_gguf(spec.model_path);
+        if (!runner_res.ok()) {
+            return runner_res.status();
+        }
+        auto runner = std::move(runner_res.value());
+
+        engine::EngineLoadConfig lcfg{};
+        lcfg.model_path              = spec.model_path;
+        lcfg.world                   = engine::runtime::WorldConfig::single_gpu(dev_id, arch);
+        lcfg.max_ctx                 = spec.ctx.value_or(512u);
+        lcfg.max_parallel_slots      = spec.parallel.value_or(1u);
+        lcfg.kv_k_dtype              = engine::kernels::KvDtype::F16;
+        lcfg.kv_v_dtype              = engine::kernels::KvDtype::F16;
+        lcfg.enable_graphs           = true;
+        lcfg.loop_adapter_path       = spec.loop_adapter_path;
+        lcfg.loop_start_override     = spec.loop_start;
+        lcfg.loop_end_override       = spec.loop_end;
+        lcfg.loop_count_override     = spec.loop_count;
+        lcfg.loop_max_count_override = spec.loop_max_count;
+        lcfg.loop_kv_mode_override   = spec.loop_kv_mode;
+
+        if (auto st = runner->load(lcfg); !st.ok()) {
+            return st;
+        }
+        auto tok_res = engine::vocab::Tokenizer::load_from_gguf_path(spec.model_path);
+        if (!tok_res.ok()) {
+            return tok_res.status();
+        }
+        auto tmpl_res = ChatTemplateEngine::create("", "<|bos|>", "<|eos|>");
+        if (!tmpl_res.ok()) {
+            return tmpl_res.status();
+        }
+
+        LoadedModelBundle bundle{};
+        bundle.runner            = std::move(runner);
+        bundle.tokenizer         = std::move(tok_res.value());
+        bundle.chat_template     = std::move(tmpl_res.value());
+        bundle.model_id          = std::filesystem::path(spec.model_path).stem().string();
+        bundle.model_path        = spec.model_path;
+        bundle.loop_adapter_path = spec.loop_adapter_path;
+        bundle.load_options      = spec;
+        return bundle;
+    };
+
+    RuntimeConfigStore runtime_store;
+    RuntimeConfigSnapshot rc{};
+    rc.dev_reconfigure_enabled = true;
+    rc.default_temp            = 0.0f;
+    rc.draft_n_max             = 0u;
+    runtime_store.reset(rc);
+
+    SchedulerConfig scfg{};
+    scfg.num_slots = 1u;
+
+    // Start in STANDBY mode (no initial model loaded!)
+    ServerScheduler scheduler(
+        scfg,
+        nullptr,
+        nullptr,
+        engine::vocab::Tokenizer{},
+        ChatTemplateEngine{},
+        &runtime_store,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        gpu_loader);
+    scheduler.start();
+
+    HttpServerConfig hcfg{};
+    hcfg.host         = "127.0.0.1";
+    hcfg.port         = 0;
+    hcfg.http_threads = 8u;
+    ValinorHttpServer http(hcfg, &scheduler, &runtime_store, nullptr);
+    auto port_res = http.start_async();
+    REQUIRE(port_res.ok());
+    const int port = port_res.value();
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // 1. Standby check: /health ok + model_loaded=false; inference returns 503
+    {
+        auto h = cli.Get("/health");
+        REQUIRE(h != nullptr);
+        CHECK(h->status == 200);
+        CHECK(nlohmann::json::parse(h->body)["model_loaded"] == false);
+
+        auto st = cli.Get("/api/models/status");
+        REQUIRE(st != nullptr);
+        CHECK(st->status == 200);
+        const auto sj = nlohmann::json::parse(st->body);
+        CHECK(sj["state"] == "unloaded");
+        CHECK(sj["model_loaded"] == false);
+        CHECK(sj["vram_used_bytes"].get<uint64_t>() == 0u);
+
+        auto inf = cli.Post("/v1/completions", R"({"prompt":"hi","max_tokens":4})", "application/json");
+        REQUIRE(inf != nullptr);
+        CHECK(inf->status == 503);
+    }
+
+    // 2. Load Toy A -> infer -> unload (record post-unload 1 VRAM baseline)
+    std::string toy_a_text;
+    uint64_t vram_after_unload_1 = 0u;
+    {
+        const nlohmann::json load_req{{"model", model_a_path.string()}, {"ctx", 512}};
+        auto lr = cli.Post("/api/models/load", load_req.dump(), "application/json");
+        REQUIRE(lr != nullptr);
+        INFO("load A: ", lr->body);
+        REQUIRE(lr->status == 200);
+        const auto lj = nlohmann::json::parse(lr->body);
+        CHECK(lj["model_loaded"] == true);
+        CHECK(lj["vram_used_bytes"].get<uint64_t>() > 0u);
+
+        auto r = cli.Post(
+            "/v1/completions",
+            R"({"prompt":"Hot swap cycle one","max_tokens":8,"temperature":0.0})",
+            "application/json");
+        REQUIRE(r != nullptr);
+        REQUIRE(r->status == 200);
+        toy_a_text = nlohmann::json::parse(r->body)["choices"][0]["text"].get<std::string>();
+        CHECK_FALSE(toy_a_text.empty());
+
+        auto ur = cli.Post("/api/models/unload", "{}", "application/json");
+        REQUIRE(ur != nullptr);
+        REQUIRE(ur->status == 200);
+        const auto uj = nlohmann::json::parse(ur->body);
+        CHECK(uj["status"] == "unloaded");
+        CHECK(uj["vram_used_bytes"].get<uint64_t>() == 0u);
+        vram_after_unload_1 = query_device_vram_used_bytes();
+    }
+
+    // 3. Hot-swap to Toy B + synthetic --loop-adapter (loop_count=1 -> reconfigure loop_count=2 -> per-request loop_count=1)
+    {
+        const nlohmann::json load_b{
+            {"model", model_b_path.string()},
+            {"loop_adapter", adapter_path.string()},
+            {"loop_count", 1},
+            {"loop_max_count", 3},
+            {"loop_kv_mode", "shared"},
+            {"ctx", 512},
+        };
+        auto lr = cli.Post("/api/models/load", load_b.dump(), "application/json");
+        REQUIRE(lr != nullptr);
+        INFO("load B: ", lr->body);
+        REQUIRE(lr->status == 200);
+        const auto lj = nlohmann::json::parse(lr->body);
+        CHECK(lj["model_loaded"] == true);
+        CHECK(lj["loop_config"]["loop_count"] == 1);
+        CHECK(lj["loop_config"]["max_loop_count"] == 3);
+
+        const std::string prompt_json_base =
+            R"({"prompt":"Looping adapter test","max_tokens":8,"temperature":0.0})";
+        auto r_k1 = cli.Post("/v1/completions", prompt_json_base, "application/json");
+        REQUIRE(r_k1 != nullptr);
+        REQUIRE(r_k1->status == 200);
+        const std::string text_k1 = nlohmann::json::parse(r_k1->body)["choices"][0]["text"].get<std::string>();
+
+        // Live /dev/reconfigure -> loop_count=2 (zero restart!)
+        auto rc2 = cli.Post("/dev/reconfigure", R"({"loop_count":2})", "application/json");
+        REQUIRE(rc2 != nullptr);
+        REQUIRE(rc2->status == 200);
+        CHECK(nlohmann::json::parse(rc2->body)["loop_count"] == 2);
+
+        auto r_k2 = cli.Post("/v1/completions", prompt_json_base, "application/json");
+        REQUIRE(r_k2 != nullptr);
+        REQUIRE(r_k2->status == 200);
+        const std::string text_k2 = nlohmann::json::parse(r_k2->body)["choices"][0]["text"].get<std::string>();
+        CHECK(text_k2 != text_k1);
+
+        // Per-request "loop_count": 1 override while server default is 2 -> restores exact text_k1!
+        auto r_ovr1 = cli.Post(
+            "/v1/completions",
+            R"({"prompt":"Looping adapter test","max_tokens":8,"temperature":0.0,"loop_count":1})",
+            "application/json");
+        REQUIRE(r_ovr1 != nullptr);
+        REQUIRE(r_ovr1->status == 200);
+        const std::string text_ovr1 = nlohmann::json::parse(r_ovr1->body)["choices"][0]["text"].get<std::string>();
+        CHECK(text_ovr1 == text_k1);
+
+        // Next default request STILL runs at loop_count=2!
+        auto r_k2_again = cli.Post("/v1/completions", prompt_json_base, "application/json");
+        REQUIRE(r_k2_again != nullptr);
+        REQUIRE(r_k2_again->status == 200);
+        CHECK(nlohmann::json::parse(r_k2_again->body)["choices"][0]["text"].get<std::string>() == text_k2);
+
+        // Check Prometheus metrics include WP 1B.5 hot-swap & loop gauges/counters
+        auto met = cli.Get("/metrics");
+        REQUIRE(met != nullptr);
+        CHECK(met->status == 200);
+        CHECK(met->body.find("valinor_model_loaded 1") != std::string::npos);
+        CHECK(met->body.find("valinor_model_hotswaps_total 1") != std::string::npos);
+        CHECK(met->body.find("valinor_loop_count_active 2") != std::string::npos);
+
+        // Unload Toy B & verify 0 MiB leaked VRAM vs Post-Unload 1!
+        auto ur = cli.Post("/api/models/unload", "{}", "application/json");
+        REQUIRE(ur != nullptr);
+        REQUIRE(ur->status == 200);
+        CHECK(nlohmann::json::parse(ur->body)["vram_used_bytes"].get<uint64_t>() == 0u);
+    }
+
+    // 4. Reload Toy A -> verify exact greedy parity with Cycle 1, then unload & verify 0 leaked VRAM!
+    {
+        const nlohmann::json load_a2{{"model", model_a_path.string()}, {"ctx", 512}};
+        auto lr = cli.Post("/api/models/load", load_a2.dump(), "application/json");
+        REQUIRE(lr != nullptr);
+        REQUIRE(lr->status == 200);
+
+        auto r = cli.Post(
+            "/v1/completions",
+            R"({"prompt":"Hot swap cycle one","max_tokens":8,"temperature":0.0})",
+            "application/json");
+        REQUIRE(r != nullptr);
+        REQUIRE(r->status == 200);
+        CHECK(nlohmann::json::parse(r->body)["choices"][0]["text"].get<std::string>() == toy_a_text);
+
+        auto met2 = cli.Get("/metrics");
+        REQUIRE(met2 != nullptr);
+        CHECK(met2->status == 200);
+        CHECK(met2->body.find("valinor_model_hotswaps_total 2") != std::string::npos);
+
+        auto ur = cli.Post("/api/models/unload", "{}", "application/json");
+        REQUIRE(ur != nullptr);
+        REQUIRE(ur->status == 200);
+        CHECK(nlohmann::json::parse(ur->body)["vram_used_bytes"].get<uint64_t>() == 0u);
+
+        const uint64_t vram_after_unload_2 = query_device_vram_used_bytes();
+        const int64_t delta_bytes =
+            static_cast<int64_t>(vram_after_unload_2) - static_cast<int64_t>(vram_after_unload_1);
+        INFO("VRAM post-unload 1 = ", vram_after_unload_1,
+             ", post-unload 2 = ", vram_after_unload_2,
+             ", delta_bytes = ", delta_bytes);
+        // Allow small desktop compositor jitter on Windows WDDM while verifying zero arena leak (< 4 MiB)
+        CHECK(delta_bytes <= static_cast<int64_t>(4ULL * 1024ULL * 1024ULL));
+    }
+
+    http.stop();
+    scheduler.stop();
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
 }

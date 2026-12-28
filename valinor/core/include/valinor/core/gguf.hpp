@@ -217,9 +217,23 @@ enum class DraftKind : uint8_t {
 
 [[nodiscard]] std::string_view draft_kind_name(DraftKind kind) noexcept;
 
+struct GgufLoopMetadata {
+    bool        present          = false;
+    uint32_t    start            = 0;
+    uint32_t    end              = 0;
+    uint32_t    count            = 1;
+    uint32_t    max_count        = 1;
+    std::string kv_mode;         // Canonicalized: "shared" or "per_iter" (empty if unset)
+    bool        has_input_mixing = false;
+    float       input_mixing     = 0.0f;
+    uint32_t    conditioning_dim = 0;
+    float       halt_threshold   = 0.0f;
+};
+
 struct GgufModelSummary {
     std::string                        architecture;
     std::string                        model_name;
+    std::string                        general_type;
     uint32_t                           file_type             = 0;
     uint32_t                           gguf_version          = 0;
     uint32_t                           shard_count           = 1;
@@ -247,12 +261,13 @@ struct GgufModelSummary {
     double   attn_logit_softcap     = 0.0;
     double   rms_norm_eps           = 0.0;
 
-    // Day-1 looping metadata hook (ADR-0009)
-    bool        has_loop_metadata  = false;
-    uint32_t    loop_start         = 0;
-    uint32_t    loop_end           = 0;
-    uint32_t    loop_default_count = 1;
-    std::string loop_kv_mode;
+    // Day-1 + Full Native Looping Models/Adapters metadata (ADR-0009, WP 1B.5)
+    GgufLoopMetadata loop{};
+    bool             has_loop_metadata  = false;
+    uint32_t         loop_start         = 0;
+    uint32_t         loop_end           = 0;
+    uint32_t         loop_default_count = 1;
+    std::string      loop_kv_mode;
 
     // Drafter metadata
     DraftKind             draft_kind = DraftKind::None;

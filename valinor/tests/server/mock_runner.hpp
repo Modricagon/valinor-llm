@@ -181,9 +181,40 @@ public:
         kv_fp_.cache_format_version = engine::kv::kValkvFormatVersion;
     }
 
+    ~MockModelRunner() override {
+        if (on_destroy_) {
+            on_destroy_();
+        }
+    }
+
+    void set_model_identity(std::string name, std::string arch = "muse-glimmer") {
+        std::lock_guard<std::mutex> lk(mu_);
+        spec_.model_name         = std::move(name);
+        spec_.architecture       = std::move(arch);
+        kv_fp_.model_fingerprint = core::Sha256::hash_hex(spec_.model_name + ":" + spec_.architecture);
+        kv_fp_.architecture      = spec_.architecture;
+    }
+
+    void set_loop_config(engine::LoopConfig lc) {
+        std::lock_guard<std::mutex> lk(mu_);
+        spec_.loop_config = lc;
+        loop_count.store(lc.loop_count, std::memory_order_release);
+        kv_fp_.tp_shard_hash = core::Sha256::hash_hex("mock-tp-1-lc-" + std::to_string(lc.loop_count));
+    }
+
+    void set_on_destroy(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        on_destroy_ = std::move(cb);
+    }
+
     void set_scripted_tokens(std::vector<int32_t> tokens) {
         std::lock_guard<std::mutex> lk(mu_);
         scripted_ = std::move(tokens);
+    }
+
+    void set_scripted_tokens_for_loop(uint32_t lc, std::vector<int32_t> tokens) {
+        std::lock_guard<std::mutex> lk(mu_);
+        scripted_by_loop_[lc] = std::move(tokens);
     }
 
     void set_step_delay_ms(uint32_t ms) noexcept {
@@ -596,6 +627,13 @@ public:
         if (lc == 0u || fail_loop_count_.load(std::memory_order_acquire)) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "invalid loop_count");
         }
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint32_t max_lc = spec_.loop_config.effective_max_loop_count();
+        if (lc > max_lc) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "loop_count exceeds max_loop_count");
+        }
+        spec_.loop_config.loop_count = lc;
+        kv_fp_.tp_shard_hash = core::Sha256::hash_hex("mock-tp-1-lc-" + std::to_string(lc));
         loop_count.store(lc, std::memory_order_release);
         return core::Status::Ok();
     }
@@ -731,8 +769,13 @@ private:
         uint64_t seed,
         uint64_t counter) {
         size_t& cur = seq_cursors_[seq_id];
-        if (cur < scripted_.size()) {
-            const int32_t cand = scripted_[cur++];
+        const uint32_t cur_lc = loop_count.load(std::memory_order_acquire);
+        const auto& active_script = [&]() -> const std::vector<int32_t>& {
+            auto it = scripted_by_loop_.find(cur_lc);
+            return (it != scripted_by_loop_.end()) ? it->second : scripted_;
+        }();
+        if (cur < active_script.size()) {
+            const int32_t cand = active_script[cur++];
             if (bitmask_allows(mask, cand)) {
                 return cand;
             }
@@ -777,6 +820,8 @@ private:
     engine::ModelSpec                     spec_{};
     mutable std::mutex                    mu_;
     std::vector<int32_t>                  scripted_;
+    std::unordered_map<uint32_t, std::vector<int32_t>> scripted_by_loop_;
+    std::function<void()>                 on_destroy_;
     std::unordered_map<uint32_t, size_t>               seq_cursors_;
     std::unordered_map<uint32_t, uint32_t>             seq_lens_;
     std::unordered_map<uint32_t, std::vector<int32_t>> seq_tokens_;

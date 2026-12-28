@@ -623,7 +623,13 @@ core::Status write_toy_muse_gguf(
         kv_writer.write_kv_u32("loop.start", cfg.loop_metadata->loop_start);
         kv_writer.write_kv_u32("loop.end", cfg.loop_metadata->loop_end);
         kv_writer.write_kv_u32("loop.count", cfg.loop_metadata->loop_count);
+        if (cfg.loop_metadata->max_loop_count > 0u) {
+            kv_writer.write_kv_u32("loop.max_count", cfg.loop_metadata->max_loop_count);
+        }
         kv_writer.write_kv_string("loop.kv_mode", loop_kv_mode_name(cfg.loop_metadata->kv_mode));
+        if (cfg.loop_metadata->input_mix_alpha > 0.0f) {
+            kv_writer.write_kv_f32("loop.input_mix_alpha", cfg.loop_metadata->input_mix_alpha);
+        }
     }
 
     // Minimal clean-room BPE tokenizer metadata
@@ -848,7 +854,8 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
     std::span<const int32_t> tokens,
     const std::optional<engine::LoopConfig>& loop_override,
     engine::kernels::KvDtype kv_k_dtype,
-    engine::kernels::KvDtype kv_v_dtype) {
+    engine::kernels::KvDtype kv_v_dtype,
+    const engine::LoopAdapter* loop_adapter) {
     if (tokens.empty()) {
         return Status::Error(ErrorCode::InvalidArgument, "CPU reference requires non-empty tokens");
     }
@@ -899,13 +906,23 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
     LoopConfig lcfg{};
     if (loop_override.has_value()) {
         lcfg = *loop_override;
-    } else if (summary.has_loop_metadata) {
-        lcfg.loop_start = summary.loop_start;
-        lcfg.loop_end   = summary.loop_end;
-        lcfg.loop_count = summary.loop_default_count;
-        if (auto m = parse_loop_kv_mode(summary.loop_kv_mode); m.has_value()) {
+    } else if (summary.loop.present) {
+        lcfg.loop_start      = summary.loop.start;
+        lcfg.loop_end        = summary.loop.end;
+        lcfg.loop_count      = summary.loop.count;
+        lcfg.max_loop_count  = summary.loop.max_count;
+        lcfg.input_mix_alpha = summary.loop.has_input_mixing ? summary.loop.input_mixing : 0.0f;
+        lcfg.halt_threshold  = summary.loop.halt_threshold;
+        if (auto m = parse_loop_kv_mode(summary.loop.kv_mode); m.has_value()) {
             lcfg.kv_mode = *m;
         }
+    }
+    if (!loop_override.has_value() && loop_adapter != nullptr && loop_adapter->valid()) {
+        auto merged = loop_adapter->resolve_loop_config(lcfg, n_layers);
+        if (!merged.ok()) {
+            return merged.status();
+        }
+        lcfg = merged.value();
     }
     if (auto st = lcfg.validate(n_layers); !st.ok()) {
         return st;
@@ -987,22 +1004,27 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
         }
     }
 
-    const uint32_t T         = static_cast<uint32_t>(tokens.size());
-    const uint32_t gqa_ratio = n_hq / n_hkv;
-    const double   attn_sc   = 1.0 / std::sqrt(static_cast<double>(D));
+    const uint32_t T          = static_cast<uint32_t>(tokens.size());
+    const uint32_t gqa_ratio  = n_hq / n_hkv;
+    const double   attn_sc    = 1.0 / std::sqrt(static_cast<double>(D));
     const uint32_t n_kv_slots = lcfg.total_kv_layer_slots(n_layers);
 
     // Per-kv-slot K/V cache [kv_slot][t * n_hkv * D + h * D + d]
     std::vector<std::vector<double>> k_cache(n_kv_slots, std::vector<double>(static_cast<size_t>(T) * n_hkv * D, 0.0));
     std::vector<std::vector<double>> v_cache(n_kv_slots, std::vector<double>(static_cast<size_t>(T) * n_hkv * D, 0.0));
 
-    // Sequential token-by-token evaluation mirrors autoregressive decoding cleanly (including LoopKvMode::Shared!)
+    // Layer-major chunk evaluation matches GPU prefill(T) identically for BOTH PerIter & Shared KV modes!
     CpuReferenceOutput out{};
     out.all_logits_f32.resize(static_cast<size_t>(T) * V, 0.0f);
     out.argmax_per_pos.resize(T, -1);
 
-    std::vector<double> res(H), norm(H), q(n_hq * D), k(n_hkv * D), v(n_hkv * D), gate(n_hq * D);
-    std::vector<double> attn_out(n_hq * D), sub(H), sub_norm(H), ffn_g(FFN), ffn_u(FFN), ffn_h(FFN), logits(V);
+    std::vector<std::vector<double>> res_all(T, std::vector<double>(H, 0.0));
+    std::vector<std::vector<float>>  loop_entry_all(T, std::vector<float>(H, 0.0f));
+    std::vector<float>               loop_res_f32(H, 0.0f);
+    std::vector<double>              norm(H), q(n_hq * D), k(n_hkv * D), v(n_hkv * D), gate(n_hq * D);
+    std::vector<double>              attn_out(n_hq * D), sub(H), sub_norm(H), ffn_g(FFN), ffn_u(FFN), ffn_h(FFN), logits(V);
+    std::vector<std::vector<double>> q_chunk(T, std::vector<double>(n_hq * D, 0.0));
+    std::vector<std::vector<double>> gate_chunk(T, std::vector<double>(n_hq * D, 0.0));
 
     for (uint32_t pos = 0u; pos < T; ++pos) {
         const int32_t tid = tokens[pos];
@@ -1011,32 +1033,64 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
         }
         const float* emb = W_embd_r.value().data() + static_cast<size_t>(tid) * H;
         for (uint32_t i = 0u; i < H; ++i) {
-            res[i] = static_cast<double>(emb[i]);
+            res_all[pos][i] = static_cast<double>(emb[i]);
         }
         // Muse-Glimmer scaleless embed_norm (weightless RMSNorm on token embeddings before Layer 0)
-        rmsnorm_f64(res.data(), nullptr, res.data(), H, eps);
+        rmsnorm_f64(res_all[pos].data(), nullptr, res_all[pos].data(), H, eps);
+    }
 
-        for (const auto& step : schedule) {
-            const auto& lw     = layers[step.layer];
-            const bool  is_swa = swp[step.layer];
-            const double cur_fb = is_swa ? fb_swa : fb;
+    for (const auto& step : schedule) {
+        const auto&  lw     = layers[step.layer];
+        const bool   is_swa = swp[step.layer];
+        const double cur_fb = is_swa ? fb_swa : fb;
 
-            // 1. Pre-attention norm
+        // Pass 1 across chunk: loop conditioning + pre-norm + QKV/Gate + RoPE + KV cache write
+        for (uint32_t pos = 0u; pos < T; ++pos) {
+            auto& res = res_all[pos];
+
+            if (lcfg.loop_end > lcfg.loop_start && step.layer == lcfg.loop_start) {
+                if (step.iter == 0u) {
+                    for (uint32_t i = 0u; i < H; ++i) {
+                        loop_entry_all[pos][i] = static_cast<float>(res[i]);
+                    }
+                }
+                const bool adapter_has = (loop_adapter != nullptr && loop_adapter->has_iter(step.iter));
+                const bool adapter_mix =
+                    (loop_adapter != nullptr && loop_adapter->valid() && step.iter >= 1u &&
+                     loop_adapter->spec().input_mix_alpha > 0.0f);
+                const bool scalar_mix = (!adapter_has && !adapter_mix && step.iter >= 1u && lcfg.input_mix_alpha > 0.0f);
+                if (adapter_has || adapter_mix) {
+                    for (uint32_t i = 0u; i < H; ++i) {
+                        loop_res_f32[i] = static_cast<float>(res[i]);
+                    }
+                    if (auto st = loop_adapter->apply_iter_cpu_f32(
+                            step.iter, loop_res_f32, loop_entry_all[pos], 1u, static_cast<float>(eps));
+                        !st.ok()) {
+                        return st;
+                    }
+                    for (uint32_t i = 0u; i < H; ++i) {
+                        res[i] = static_cast<double>(loop_res_f32[i]);
+                    }
+                } else if (scalar_mix) {
+                    const double a = static_cast<double>(lcfg.input_mix_alpha);
+                    for (uint32_t i = 0u; i < H; ++i) {
+                        res[i] = (1.0 - a) * res[i] + a * static_cast<double>(loop_entry_all[pos][i]);
+                    }
+                }
+            }
+
             rmsnorm_f64(res.data(), lw.attn_norm.data(), norm.data(), H, eps);
-
-            // 2. Q, K, V, Gate projections
-            matvec_f64(lw.Wq.data(), norm.data(), q.data(), n_hq * D, H);
+            matvec_f64(lw.Wq.data(), norm.data(), q_chunk[pos].data(), n_hq * D, H);
             matvec_f64(lw.Wk.data(), norm.data(), k.data(), n_hkv * D, H);
             matvec_f64(lw.Wv.data(), norm.data(), v.data(), n_hkv * D, H);
             if (lw.has_gate) {
-                matvec_f64(lw.Wgate.data(), norm.data(), gate.data(), n_hq * D, H);
+                matvec_f64(lw.Wgate.data(), norm.data(), gate_chunk[pos].data(), n_hq * D, H);
             }
 
-            // 3. Per-head Q/K RMSNorm + Interleaved RoPE on SWA layers (NoPE on Global layers) + KV write
             for (uint32_t h = 0u; h < n_hq; ++h) {
-                rmsnorm_f64(q.data() + h * D, lw.q_norm.data(), q.data() + h * D, D, eps);
+                rmsnorm_f64(q_chunk[pos].data() + h * D, lw.q_norm.data(), q_chunk[pos].data() + h * D, D, eps);
                 if (is_swa) {
-                    apply_interleaved_rope_f64(q.data() + h * D, rope_dim, pos, cur_fb);
+                    apply_interleaved_rope_f64(q_chunk[pos].data() + h * D, rope_dim, pos, cur_fb);
                 }
             }
             for (uint32_t h = 0u; h < n_hkv; ++h) {
@@ -1066,15 +1120,18 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
                     std::memcpy(v_cache[step.kv_slot].data() + off, v.data() + h * D, D * sizeof(double));
                 }
             }
+        }
 
-            // 4. Causal + SWA Attention + fused sigmoid(Gate)
+        // Pass 2 across chunk: causal SWA attention + W_o + FFN
+        for (uint32_t pos = 0u; pos < T; ++pos) {
+            auto& res = res_all[pos];
             const uint32_t kv_start = (is_swa && pos >= swa_win) ? (pos - swa_win + 1u) : 0u;
             const uint32_t kv_end   = pos + 1u;
             std::vector<double> scores(kv_end - kv_start, 0.0);
 
             for (uint32_t hq = 0u; hq < n_hq; ++hq) {
                 const uint32_t hkv = hq / gqa_ratio;
-                const double*  qh  = q.data() + hq * D;
+                const double*  qh  = q_chunk[pos].data() + hq * D;
                 double max_s = -std::numeric_limits<double>::infinity();
                 for (uint32_t p = kv_start; p < kv_end; ++p) {
                     const double* kh = k_cache[step.kv_slot].data() + (static_cast<size_t>(p) * n_hkv + hkv) * D;
@@ -1101,7 +1158,7 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
                     }
                 }
                 if (lw.has_gate) {
-                    const double* gh = gate.data() + hq * D;
+                    const double* gh = gate_chunk[pos].data() + hq * D;
                     for (uint32_t d = 0u; d < D; ++d) {
                         const double sig = 1.0 / (1.0 + std::exp(-gh[d]));
                         oh[d] *= sig;
@@ -1109,14 +1166,12 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
                 }
             }
 
-            // 5. W_o + post_attention_norm + residual add
             matvec_f64(lw.Wo.data(), attn_out.data(), sub.data(), H, n_hq * D);
             rmsnorm_f64(sub.data(), lw.post_attn_norm.data(), sub_norm.data(), H, eps);
             for (uint32_t i = 0u; i < H; ++i) {
                 res[i] += sub_norm[i];
             }
 
-            // 6. FFN pre-norm + SwiGLU + W_down + post_ffw_norm + residual add
             rmsnorm_f64(res.data(), lw.ffn_norm.data(), norm.data(), H, eps);
             matvec_f64(lw.Wfg.data(), norm.data(), ffn_g.data(), FFN, H);
             matvec_f64(lw.Wfu.data(), norm.data(), ffn_u.data(), FFN, H);
@@ -1131,9 +1186,10 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
                 res[i] += sub_norm[i];
             }
         }
+    }
 
-        // 7. Output norm + LM head + logit_scale + softcap
-        rmsnorm_f64(res.data(), out_norm_r.value().data(), norm.data(), H, eps);
+    for (uint32_t pos = 0u; pos < T; ++pos) {
+        rmsnorm_f64(res_all[pos].data(), out_norm_r.value().data(), norm.data(), H, eps);
         matvec_f64(W_lm_r.value().data(), norm.data(), logits.data(), V, H);
 
         int32_t best_id = 0;
@@ -1167,25 +1223,383 @@ core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
     std::vector<float>* out_first_step_logits,
     const std::optional<engine::LoopConfig>& loop_override,
     engine::kernels::KvDtype kv_k_dtype,
-    engine::kernels::KvDtype kv_v_dtype) {
+    engine::kernels::KvDtype kv_v_dtype,
+    const engine::LoopAdapter* loop_adapter) {
     if (prompt_tokens.empty()) {
         return Status::Error(ErrorCode::InvalidArgument, "CPU greedy reference requires non-empty prompt");
     }
-    std::vector<int32_t> seq(prompt_tokens.begin(), prompt_tokens.end());
+
+    RealFileSystem io;
+    GgufReadOptions opts{};
+    opts.skip_large_arrays      = true;
+    opts.large_array_threshold  = 1024u;
+    opts.validate_tensor_bounds = true;
+    auto gguf_res = read_gguf_sharded(gguf_path, opts, &io);
+    if (!gguf_res.ok()) {
+        return gguf_res.status();
+    }
+    const auto& gguf    = gguf_res.value();
+    const auto  summary = summarize_gguf_model(gguf);
+
+    const uint32_t n_layers = summary.block_count;
+    const uint32_t H        = summary.embedding_length;
+    const uint32_t FFN      = summary.feed_forward_length;
+    const uint32_t n_hq     = summary.head_count;
+    const uint32_t n_hkv    = summary.head_count_kv;
+    const uint32_t D        = summary.key_length ? summary.key_length : (H / n_hq);
+    const uint32_t rope_dim = summary.rope_dimension_count ? summary.rope_dimension_count : D;
+    const uint32_t V        = summary.vocab_size;
+    const uint32_t swa_win  = summary.sliding_window;
+    const double   eps      = summary.rms_norm_eps > 0.0 ? summary.rms_norm_eps : 1e-5;
+    const double   fb       = summary.rope_freq_base > 0.0 ? summary.rope_freq_base : 500000.0;
+    double         fb_swa   = fb;
+    if (const auto* fbs = gguf.find_kv("muse-glimmer.rope.freq_base_swa")) {
+        if (auto d = fbs->as_double(); d.has_value() && *d > 0.0) {
+            fb_swa = *d;
+        }
+    }
+    const double logit_scale = summary.logit_scale > 0.0 ? summary.logit_scale : 1.0;
+    const double softcap     = summary.final_logit_softcap > 0.0 ? summary.final_logit_softcap : 0.0;
+
+    std::vector<bool> swp(n_layers, swa_win > 0u);
+    if (const auto* kv_swp = gguf.find_kv("muse-glimmer.attention.sliding_window_pattern")) {
+        if (const auto* arr = kv_swp->as_array(); arr != nullptr && arr->elements.size() == n_layers) {
+            for (uint32_t l = 0u; l < n_layers; ++l) {
+                if (auto b = arr->elements[l].as_bool(); b.has_value()) {
+                    swp[l] = *b && (swa_win > 0u);
+                }
+            }
+        }
+    }
+
+    LoopConfig lcfg{};
+    if (loop_override.has_value()) {
+        lcfg = *loop_override;
+    } else if (summary.loop.present) {
+        lcfg.loop_start      = summary.loop.start;
+        lcfg.loop_end        = summary.loop.end;
+        lcfg.loop_count      = summary.loop.count;
+        lcfg.max_loop_count  = summary.loop.max_count;
+        lcfg.input_mix_alpha = summary.loop.has_input_mixing ? summary.loop.input_mixing : 0.0f;
+        lcfg.halt_threshold  = summary.loop.halt_threshold;
+        if (auto m = parse_loop_kv_mode(summary.loop.kv_mode); m.has_value()) {
+            lcfg.kv_mode = *m;
+        }
+    }
+    if (!loop_override.has_value() && loop_adapter != nullptr && loop_adapter->valid()) {
+        auto merged = loop_adapter->resolve_loop_config(lcfg, n_layers);
+        if (!merged.ok()) {
+            return merged.status();
+        }
+        lcfg = merged.value();
+    }
+    if (auto st = lcfg.validate(n_layers); !st.ok()) {
+        return st;
+    }
+
+    struct Step { uint32_t layer; uint32_t iter; uint32_t kv_slot; };
+    std::vector<Step> schedule;
+    if (!lcfg.is_active()) {
+        for (uint32_t l = 0u; l < n_layers; ++l) {
+            schedule.push_back({l, 0u, l});
+        }
+    } else {
+        for (uint32_t l = 0u; l < lcfg.loop_start; ++l) {
+            schedule.push_back({l, 0u, lcfg.kv_slot_for(l, 0u, n_layers)});
+        }
+        for (uint32_t it = 0u; it < lcfg.loop_count; ++it) {
+            for (uint32_t l = lcfg.loop_start; l < lcfg.loop_end; ++l) {
+                schedule.push_back({l, it, lcfg.kv_slot_for(l, it, n_layers)});
+            }
+        }
+        for (uint32_t l = lcfg.loop_end; l < n_layers; ++l) {
+            schedule.push_back({l, 0u, lcfg.kv_slot_for(l, 0u, n_layers)});
+        }
+    }
+
+    auto W_embd_r = load_matrix_f32_cpu(gguf, io, "token_embd.weight", V, H);
+    if (!W_embd_r.ok()) return W_embd_r.status();
+    const std::string lm_name = gguf.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
+    auto W_lm_r = load_matrix_f32_cpu(gguf, io, lm_name, V, H);
+    if (!W_lm_r.ok()) return W_lm_r.status();
+    auto out_norm_r = load_matrix_f32_cpu(gguf, io, "output_norm.weight", 1u, H);
+    if (!out_norm_r.ok()) return out_norm_r.status();
+
+    struct LayerW {
+        std::vector<float> attn_norm, post_attn_norm, ffn_norm, post_ffw_norm, q_norm, k_norm;
+        std::vector<float> Wq, Wk, Wv, Wgate, Wo, Wfg, Wfu, Wfd;
+        bool has_gate = false;
+    };
+    std::vector<LayerW> layers(n_layers);
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        auto& lw = layers[l];
+        auto r_an  = load_matrix_f32_cpu(gguf, io, p + "attn_norm.weight", 1u, H);
+        auto r_pan = load_matrix_f32_cpu(gguf, io, p + "post_attention_norm.weight", 1u, H);
+        auto r_fn  = load_matrix_f32_cpu(gguf, io, p + "ffn_norm.weight", 1u, H);
+        auto r_pfn = load_matrix_f32_cpu(gguf, io, p + "post_ffw_norm.weight", 1u, H);
+        auto r_qn  = load_matrix_f32_cpu(gguf, io, p + "attn_q_norm.weight", 1u, D);
+        auto r_kn  = load_matrix_f32_cpu(gguf, io, p + "attn_k_norm.weight", 1u, D);
+        auto r_wq  = load_matrix_f32_cpu(gguf, io, p + "attn_q.weight", n_hq * D, H);
+        auto r_wk  = load_matrix_f32_cpu(gguf, io, p + "attn_k.weight", n_hkv * D, H);
+        auto r_wv  = load_matrix_f32_cpu(gguf, io, p + "attn_v.weight", n_hkv * D, H);
+        auto r_wo  = load_matrix_f32_cpu(gguf, io, p + "attn_output.weight", H, n_hq * D);
+        auto r_fg  = load_matrix_f32_cpu(gguf, io, p + "ffn_gate.weight", FFN, H);
+        auto r_fu  = load_matrix_f32_cpu(gguf, io, p + "ffn_up.weight", FFN, H);
+        auto r_fd  = load_matrix_f32_cpu(gguf, io, p + "ffn_down.weight", H, FFN);
+        if (!r_an.ok() || !r_pan.ok() || !r_fn.ok() || !r_pfn.ok() || !r_qn.ok() || !r_kn.ok() ||
+            !r_wq.ok() || !r_wk.ok() || !r_wv.ok() || !r_wo.ok() || !r_fg.ok() || !r_fu.ok() || !r_fd.ok()) {
+            return Status::Error(ErrorCode::CorruptFormat, "CPU ref failed loading layer " + std::to_string(l));
+        }
+        lw.attn_norm      = std::move(r_an.value());
+        lw.post_attn_norm = std::move(r_pan.value());
+        lw.ffn_norm       = std::move(r_fn.value());
+        lw.post_ffw_norm  = std::move(r_pfn.value());
+        lw.q_norm         = std::move(r_qn.value());
+        lw.k_norm         = std::move(r_kn.value());
+        lw.Wq             = std::move(r_wq.value());
+        lw.Wk             = std::move(r_wk.value());
+        lw.Wv             = std::move(r_wv.value());
+        lw.Wo             = std::move(r_wo.value());
+        lw.Wfg            = std::move(r_fg.value());
+        lw.Wfu            = std::move(r_fu.value());
+        lw.Wfd            = std::move(r_fd.value());
+        if (gguf.find_tensor(p + "attn_gate.weight") != nullptr) {
+            auto r_wg = load_matrix_f32_cpu(gguf, io, p + "attn_gate.weight", n_hq * D, H);
+            if (!r_wg.ok()) return r_wg.status();
+            lw.Wgate    = std::move(r_wg.value());
+            lw.has_gate = true;
+        }
+    }
+
+    const uint32_t P          = static_cast<uint32_t>(prompt_tokens.size());
+    const uint32_t max_len    = P + n_generate;
+    const uint32_t gqa_ratio  = n_hq / n_hkv;
+    const double   attn_sc    = 1.0 / std::sqrt(static_cast<double>(D));
+    const uint32_t n_kv_slots = lcfg.total_kv_layer_slots(n_layers);
+
+    std::vector<std::vector<double>> k_cache(n_kv_slots, std::vector<double>(static_cast<size_t>(max_len) * n_hkv * D, 0.0));
+    std::vector<std::vector<double>> v_cache(n_kv_slots, std::vector<double>(static_cast<size_t>(max_len) * n_hkv * D, 0.0));
+
+    std::vector<float>  loop_res_f32(H, 0.0f);
+    std::vector<double> norm(H), k(n_hkv * D), v(n_hkv * D), attn_out(n_hq * D), sub(H), sub_norm(H);
+    std::vector<double> ffn_g(FFN), ffn_u(FFN), ffn_h(FFN), logits(V);
+
+    auto run_chunk = [&](std::span<const int32_t> chunk, uint32_t start_pos, std::vector<float>* out_last_logits)
+        -> core::Result<int32_t> {
+        const uint32_t C = static_cast<uint32_t>(chunk.size());
+        std::vector<std::vector<double>> res_all(C, std::vector<double>(H, 0.0));
+        std::vector<std::vector<float>>  loop_entry_all(C, std::vector<float>(H, 0.0f));
+        std::vector<std::vector<double>> q_chunk(C, std::vector<double>(n_hq * D, 0.0));
+        std::vector<std::vector<double>> gate_chunk(C, std::vector<double>(n_hq * D, 0.0));
+
+        for (uint32_t ci = 0u; ci < C; ++ci) {
+            const int32_t tid = chunk[ci];
+            if (tid < 0 || static_cast<uint32_t>(tid) >= V) {
+                return Status::Error(ErrorCode::InvalidArgument, "CPU ref token ID out of vocab range");
+            }
+            const float* emb = W_embd_r.value().data() + static_cast<size_t>(tid) * H;
+            for (uint32_t i = 0u; i < H; ++i) {
+                res_all[ci][i] = static_cast<double>(emb[i]);
+            }
+            rmsnorm_f64(res_all[ci].data(), nullptr, res_all[ci].data(), H, eps);
+        }
+
+        for (const auto& step : schedule) {
+            const auto&  lw     = layers[step.layer];
+            const bool   is_swa = swp[step.layer];
+            const double cur_fb = is_swa ? fb_swa : fb;
+
+            for (uint32_t ci = 0u; ci < C; ++ci) {
+                const uint32_t pos = start_pos + ci;
+                auto& res = res_all[ci];
+
+                if (lcfg.loop_end > lcfg.loop_start && step.layer == lcfg.loop_start) {
+                    if (step.iter == 0u) {
+                        for (uint32_t i = 0u; i < H; ++i) {
+                            loop_entry_all[ci][i] = static_cast<float>(res[i]);
+                        }
+                    }
+                    const bool adapter_has = (loop_adapter != nullptr && loop_adapter->has_iter(step.iter));
+                    const bool adapter_mix =
+                        (loop_adapter != nullptr && loop_adapter->valid() && step.iter >= 1u &&
+                         loop_adapter->spec().input_mix_alpha > 0.0f);
+                    const bool scalar_mix =
+                        (!adapter_has && !adapter_mix && step.iter >= 1u && lcfg.input_mix_alpha > 0.0f);
+                    if (adapter_has || adapter_mix) {
+                        for (uint32_t i = 0u; i < H; ++i) {
+                            loop_res_f32[i] = static_cast<float>(res[i]);
+                        }
+                        if (auto st = loop_adapter->apply_iter_cpu_f32(
+                                step.iter, loop_res_f32, loop_entry_all[ci], 1u, static_cast<float>(eps));
+                            !st.ok()) {
+                            return st;
+                        }
+                        for (uint32_t i = 0u; i < H; ++i) {
+                            res[i] = static_cast<double>(loop_res_f32[i]);
+                        }
+                    } else if (scalar_mix) {
+                        const double a = static_cast<double>(lcfg.input_mix_alpha);
+                        for (uint32_t i = 0u; i < H; ++i) {
+                            res[i] = (1.0 - a) * res[i] + a * static_cast<double>(loop_entry_all[ci][i]);
+                        }
+                    }
+                }
+
+                rmsnorm_f64(res.data(), lw.attn_norm.data(), norm.data(), H, eps);
+                matvec_f64(lw.Wq.data(), norm.data(), q_chunk[ci].data(), n_hq * D, H);
+                matvec_f64(lw.Wk.data(), norm.data(), k.data(), n_hkv * D, H);
+                matvec_f64(lw.Wv.data(), norm.data(), v.data(), n_hkv * D, H);
+                if (lw.has_gate) {
+                    matvec_f64(lw.Wgate.data(), norm.data(), gate_chunk[ci].data(), n_hq * D, H);
+                }
+                for (uint32_t h = 0u; h < n_hq; ++h) {
+                    rmsnorm_f64(q_chunk[ci].data() + h * D, lw.q_norm.data(), q_chunk[ci].data() + h * D, D, eps);
+                    if (is_swa) {
+                        apply_interleaved_rope_f64(q_chunk[ci].data() + h * D, rope_dim, pos, cur_fb);
+                    }
+                }
+                for (uint32_t h = 0u; h < n_hkv; ++h) {
+                    rmsnorm_f64(k.data() + h * D, lw.k_norm.data(), k.data() + h * D, D, eps);
+                    if (is_swa) {
+                        apply_interleaved_rope_f64(k.data() + h * D, rope_dim, pos, cur_fb);
+                    }
+                    const size_t off = (static_cast<size_t>(pos) * n_hkv + h) * D;
+                    if (is_valid_kv_dtype(kv_k_dtype)) {
+                        std::vector<float> kf(D), kdq(D);
+                        for (uint32_t d = 0u; d < D; ++d) kf[d] = f16_to_f32(f32_to_f16(static_cast<float>(k[h * D + d])));
+                        std::vector<uint8_t> tmp(static_cast<size_t>(kv_block_bytes(kv_k_dtype, 1u, D)), 0u);
+                        (void)kv_quantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, kf, tmp);
+                        (void)kv_dequantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, tmp, kdq);
+                        for (uint32_t d = 0u; d < D; ++d) k_cache[step.kv_slot][off + d] = static_cast<double>(kdq[d]);
+                    } else {
+                        std::memcpy(k_cache[step.kv_slot].data() + off, k.data() + h * D, D * sizeof(double));
+                    }
+                    if (is_valid_kv_dtype(kv_v_dtype)) {
+                        std::vector<float> vf(D), vdq(D);
+                        for (uint32_t d = 0u; d < D; ++d) vf[d] = f16_to_f32(f32_to_f16(static_cast<float>(v[h * D + d])));
+                        std::vector<uint8_t> tmp(static_cast<size_t>(kv_block_bytes(kv_v_dtype, 1u, D)), 0u);
+                        (void)kv_quantize_vec_cpu(kv_v_dtype, 1u, D, 0u, 0u, 0u, vf, tmp);
+                        (void)kv_dequantize_vec_cpu(kv_v_dtype, 1u, D, 0u, 0u, 0u, tmp, vdq);
+                        for (uint32_t d = 0u; d < D; ++d) v_cache[step.kv_slot][off + d] = static_cast<double>(vdq[d]);
+                    } else {
+                        std::memcpy(v_cache[step.kv_slot].data() + off, v.data() + h * D, D * sizeof(double));
+                    }
+                }
+            }
+
+            for (uint32_t ci = 0u; ci < C; ++ci) {
+                const uint32_t pos = start_pos + ci;
+                auto& res = res_all[ci];
+                const uint32_t kv_start = (is_swa && pos >= swa_win) ? (pos - swa_win + 1u) : 0u;
+                const uint32_t kv_end   = pos + 1u;
+                std::vector<double> scores(kv_end - kv_start, 0.0);
+
+                for (uint32_t hq = 0u; hq < n_hq; ++hq) {
+                    const uint32_t hkv = hq / gqa_ratio;
+                    const double*  qh  = q_chunk[ci].data() + hq * D;
+                    double max_s = -std::numeric_limits<double>::infinity();
+                    for (uint32_t p = kv_start; p < kv_end; ++p) {
+                        const double* kh = k_cache[step.kv_slot].data() + (static_cast<size_t>(p) * n_hkv + hkv) * D;
+                        double dot = 0.0;
+                        for (uint32_t d = 0u; d < D; ++d) {
+                            dot += qh[d] * kh[d];
+                        }
+                        const double sc = dot * attn_sc;
+                        scores[p - kv_start] = sc;
+                        if (sc > max_s) max_s = sc;
+                    }
+                    double sum_e = 0.0;
+                    for (double& sc : scores) {
+                        sc = std::exp(sc - max_s);
+                        sum_e += sc;
+                    }
+                    double* oh = attn_out.data() + hq * D;
+                    std::fill(oh, oh + D, 0.0);
+                    for (uint32_t p = kv_start; p < kv_end; ++p) {
+                        const double w = scores[p - kv_start] / sum_e;
+                        const double* vh = v_cache[step.kv_slot].data() + (static_cast<size_t>(p) * n_hkv + hkv) * D;
+                        for (uint32_t d = 0u; d < D; ++d) {
+                            oh[d] += w * vh[d];
+                        }
+                    }
+                    if (lw.has_gate) {
+                        const double* gh = gate_chunk[ci].data() + hq * D;
+                        for (uint32_t d = 0u; d < D; ++d) {
+                            const double sig = 1.0 / (1.0 + std::exp(-gh[d]));
+                            oh[d] *= sig;
+                        }
+                    }
+                }
+
+                matvec_f64(lw.Wo.data(), attn_out.data(), sub.data(), H, n_hq * D);
+                rmsnorm_f64(sub.data(), lw.post_attn_norm.data(), sub_norm.data(), H, eps);
+                for (uint32_t i = 0u; i < H; ++i) {
+                    res[i] += sub_norm[i];
+                }
+
+                rmsnorm_f64(res.data(), lw.ffn_norm.data(), norm.data(), H, eps);
+                matvec_f64(lw.Wfg.data(), norm.data(), ffn_g.data(), FFN, H);
+                matvec_f64(lw.Wfu.data(), norm.data(), ffn_u.data(), FFN, H);
+                for (uint32_t i = 0u; i < FFN; ++i) {
+                    const double g = ffn_g[i];
+                    const double silu = g / (1.0 + std::exp(-g));
+                    ffn_h[i] = silu * ffn_u[i];
+                }
+                matvec_f64(lw.Wfd.data(), ffn_h.data(), sub.data(), H, FFN);
+                rmsnorm_f64(sub.data(), lw.post_ffw_norm.data(), sub_norm.data(), H, eps);
+                for (uint32_t i = 0u; i < H; ++i) {
+                    res[i] += sub_norm[i];
+                }
+            }
+        }
+
+        rmsnorm_f64(res_all.back().data(), out_norm_r.value().data(), norm.data(), H, eps);
+        matvec_f64(W_lm_r.value().data(), norm.data(), logits.data(), V, H);
+        int32_t best_id = 0;
+        float   best_v  = -std::numeric_limits<float>::infinity();
+        if (out_last_logits != nullptr) {
+            out_last_logits->resize(V);
+        }
+        for (uint32_t v_idx = 0u; v_idx < V; ++v_idx) {
+            double x = logits[v_idx] * logit_scale;
+            if (softcap > 0.0) {
+                x = softcap * std::tanh(x / softcap);
+            }
+            const float xf = static_cast<float>(x);
+            if (out_last_logits != nullptr) {
+                (*out_last_logits)[v_idx] = xf;
+            }
+            if (xf > best_v) {
+                best_v  = xf;
+                best_id = static_cast<int32_t>(v_idx);
+            }
+        }
+        return best_id;
+    };
+
     std::vector<int32_t> generated;
     generated.reserve(n_generate);
+    if (n_generate == 0u) {
+        return generated;
+    }
 
-    for (uint32_t step = 0u; step < n_generate; ++step) {
-        auto fwd = muse_glimmer_cpu_reference_forward(gguf_path, seq, loop_override, kv_k_dtype, kv_v_dtype);
-        if (!fwd.ok()) {
-            return fwd.status();
+    // Step 0: layer-major prefill of entire prompt (matches GPU prefill(prompt) for both PerIter & Shared!)
+    auto pre_tok = run_chunk(prompt_tokens, 0u, out_first_step_logits);
+    if (!pre_tok.ok()) {
+        return pre_tok.status();
+    }
+    int32_t cur_tok = pre_tok.value();
+    generated.push_back(cur_tok);
+
+    // Steps 1..n_generate-1: autoregressive single-token decode steps (matches GPU decode_step!)
+    for (uint32_t step = 1u; step < n_generate; ++step) {
+        auto dec_tok = run_chunk(std::span<const int32_t>(&cur_tok, 1u), P + step - 1u, nullptr);
+        if (!dec_tok.ok()) {
+            return dec_tok.status();
         }
-        if (step == 0u && out_first_step_logits != nullptr) {
-            *out_first_step_logits = fwd.value().last_logits_f32;
-        }
-        const int32_t next_tok = fwd.value().argmax_per_pos.back();
-        generated.push_back(next_tok);
-        seq.push_back(next_tok);
+        cur_tok = dec_tok.value();
+        generated.push_back(cur_tok);
     }
     return generated;
 }

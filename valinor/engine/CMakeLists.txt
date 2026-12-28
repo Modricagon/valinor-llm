@@ -4,6 +4,7 @@
 
 add_library(valinor_engine STATIC
     src/hooks.cpp
+    src/loop_adapter.cpp
     src/kv/paged_kv_manager.cpp
     src/kv/kv_pool_buffers.cpp
     src/kv/kv_snapshot.cpp

@@ -33,6 +33,8 @@ struct RuntimeConfigSnapshot {
     float       tree_min_p              = 0.02f;
     uint32_t    decode_deadline_ms      = 0u;
     uint32_t    loop_count              = 1u;
+    uint32_t    idle_unload_sec         = 0u;
+    bool        auto_reload_on_request  = true;
     bool        profile_roofline        = false;
     std::map<std::string, std::string> env_overrides;
 };
@@ -44,6 +46,7 @@ struct ReconfigureActions {
     bool reset_metrics       = false;
     bool graphs_toggled      = false;
     bool loop_count_changed       = false;
+    bool idle_unload_changed      = false;
     bool tree_config_changed      = false;
     bool profile_roofline_changed = false;
 };
@@ -56,6 +59,7 @@ public:
     void                                reset(RuntimeConfigSnapshot next);
     [[nodiscard]] bool                  dev_reconfigure_enabled() const noexcept;
     void                                set_dev_reconfigure_enabled(bool enabled) noexcept;
+    void                                set_loop_count_silent(uint32_t loop_count) noexcept;
 
     [[nodiscard]] nlohmann::json to_json() const;
 

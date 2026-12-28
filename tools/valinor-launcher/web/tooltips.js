@@ -191,6 +191,38 @@ window.VALINOR_TOOLTIPS = {
     good: "200 ms for multi-user servers (--parallel > 1); 0 for single-user max throughput. Hot-reloadable live!",
     hot: true
   },
+  loop_adapter_path: {
+    title: "Looping Adapter (--loop-adapter)",
+    eli5: "Optional standalone GGUF adapter file supplying per-iteration scaling, norm, and low-rank residual conditioning for Valinor Native looping models.",
+    good: "Leave blank for standard non-looped models; set a compatible adapter .gguf path for looped inference."
+  },
+  loop_count: {
+    title: "Loop Count (--loop-count)",
+    eli5: "Number of recurrent passes through the model's looped layer range. 0 uses the model/adapter default; 1 runs standard single-pass inference with zero overhead.",
+    good: "Hot-reloadable live via /dev/reconfigure on Valinor Native without restarting the server!",
+    hot: true
+  },
+  loop_start: {
+    title: "Loop Start Layer (--loop-start)",
+    eli5: "First transformer block index included in the repeated layer loop (-1 uses the model/adapter default).",
+    good: "Leave -1 for models with embedded loop.* GGUF metadata."
+  },
+  loop_end: {
+    title: "Loop End Layer (--loop-end)",
+    eli5: "Exclusive end layer index of the repeated layer loop (-1 uses the model/adapter default).",
+    good: "Leave -1 for models with embedded loop.* GGUF metadata."
+  },
+  loop_kv_mode: {
+    title: "Loop KV Mode (--loop-kv-mode)",
+    eli5: "Controls whether loop iterations share KV cache slots (shared) or use dedicated KV slots per iteration (per_iter).",
+    good: "Auto uses the GGUF/adapter setting; shared saves VRAM and supports live loop_count increases up to max_loop_count."
+  },
+  idle_unload_sec: {
+    title: "Idle Unload TTL (--idle-unload-sec)",
+    eli5: "Automatically unloads the model to 0 MiB VRAM after N idle seconds and transparently reloads it on the next request.",
+    good: "0 disables idle unload; e.g. 300 frees VRAM after 5 minutes of inactivity. Hot-reloadable live!",
+    hot: true
+  },
   mlock: {
     title: "Memory Lock (--mlock)",
     eli5: "Tells the operating system 'never swap this model out to the hard drive/pagefile'.",

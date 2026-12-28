@@ -1182,4 +1182,172 @@ core::Status hip_launch_qkv_prep_batched(
     return check_hip_launch("k_qkv_prep_batched");
 }
 
+namespace {
+
+constexpr uint32_t kLoopRankTile = 64u;
+
+__launch_bounds__(kMTurnThreads)
+__global__ void k_loop_iter_condition(
+    float* __restrict__ residual_f32,
+    float* __restrict__ save_entry_f32,
+    const float* __restrict__ entry_f32,
+    float* __restrict__ scratch_x_f32,
+    const float* __restrict__ mix_vec_f32,
+    float mix_scalar,
+    const float* __restrict__ iter_norm_w_f32,
+    const float* __restrict__ scale_vec_f32,
+    float scale_scalar,
+    const float* __restrict__ down_w_f32,
+    const float* __restrict__ up_w_f32,
+    uint32_t rank,
+    const float* __restrict__ pre_norm_w_f32,
+    uint16_t* __restrict__ norm_out_f16,
+    uint32_t H,
+    float rms_eps,
+    float iter_rms_eps) {
+    __shared__ float s_wave[kMTurnWaves];
+    __shared__ float s_z[kLoopRankTile];
+
+    const uint32_t t       = blockIdx.x;
+    const uint32_t tid     = threadIdx.x;
+    const size_t   row_off = static_cast<size_t>(t) * static_cast<size_t>(H);
+    const float    inv_h   = 1.0f / static_cast<float>(H);
+
+    // 1. Optional loop-entry snapshot before iter 0 conditioning
+    if (save_entry_f32 != nullptr) {
+        for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+            save_entry_f32[row_off + h] = residual_f32[row_off + h];
+        }
+        __syncthreads();
+    }
+
+    // 2. Optional residual input mixing: x = (1 - a) * x + a * entry
+    if (entry_f32 != nullptr && (mix_vec_f32 != nullptr || mix_scalar != 0.0f)) {
+        for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+            const float a = (mix_vec_f32 != nullptr) ? mix_vec_f32[h] : mix_scalar;
+            const float x = residual_f32[row_off + h];
+            const float e = entry_f32[row_off + h];
+            residual_f32[row_off + h] = fmaf(a, e - x, x);
+        }
+        __syncthreads();
+    }
+
+    // 3. Optional per-iteration RMSNorm gain
+    if (iter_norm_w_f32 != nullptr) {
+        float ss = 0.0f;
+        for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+            const float x = residual_f32[row_off + h];
+            ss = fmaf(x, x, ss);
+        }
+        const float sum_ss  = block256_sum_deterministic(ss, s_wave);
+        const float inv_rms = rsqrtf(sum_ss * inv_h + iter_rms_eps);
+        for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+            residual_f32[row_off + h] = (residual_f32[row_off + h] * inv_rms) * iter_norm_w_f32[h];
+        }
+        __syncthreads();
+    }
+
+    // 4. Optional per-iteration residual scaling
+    if (scale_vec_f32 != nullptr || scale_scalar != 1.0f) {
+        for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+            const float sc = (scale_vec_f32 != nullptr) ? scale_vec_f32[h] : scale_scalar;
+            residual_f32[row_off + h] *= sc;
+        }
+        __syncthreads();
+    }
+
+    // 5. Optional per-iteration low-rank residual adapter: x += up(down(x))
+    if (down_w_f32 != nullptr && up_w_f32 != nullptr && scratch_x_f32 != nullptr && rank > 0u) {
+        for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+            scratch_x_f32[row_off + h] = residual_f32[row_off + h];
+        }
+        __syncthreads();
+
+        const uint32_t wave_id = tid >> 5u;
+        const uint32_t lane    = tid & 31u;
+        for (uint32_t r0 = 0u; r0 < rank; r0 += kLoopRankTile) {
+            const uint32_t tile_r = (rank - r0 < kLoopRankTile) ? (rank - r0) : kLoopRankTile;
+            for (uint32_t dr = wave_id; dr < tile_r; dr += kMTurnWaves) {
+                const uint32_t r = r0 + dr;
+                const float* drow = down_w_f32 + static_cast<size_t>(r) * static_cast<size_t>(H);
+                float acc = 0.0f;
+                for (uint32_t h = lane; h < H; h += 32u) {
+                    acc = fmaf(drow[h], scratch_x_f32[row_off + h], acc);
+                }
+                const float sum = wave32_sum(acc);
+                if (lane == 0u) {
+                    s_z[dr] = sum;
+                }
+            }
+            __syncthreads();
+
+            for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+                const float* urow = up_w_f32 + static_cast<size_t>(h) * static_cast<size_t>(rank) + r0;
+                float delta = 0.0f;
+                for (uint32_t dr = 0u; dr < tile_r; ++dr) {
+                    delta = fmaf(urow[dr], s_z[dr], delta);
+                }
+                residual_f32[row_off + h] += delta;
+            }
+            __syncthreads();
+        }
+    }
+
+    // 6. Optional fused pre-attention RMSNorm -> FP16 for next looped layer
+    if (norm_out_f16 != nullptr) {
+        if (pre_norm_w_f32 != nullptr) {
+            float ss_pre = 0.0f;
+            for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+                const float x = residual_f32[row_off + h];
+                ss_pre = fmaf(x, x, ss_pre);
+            }
+            const float sum_pre     = block256_sum_deterministic(ss_pre, s_wave);
+            const float inv_rms_pre = rsqrtf(sum_pre * inv_h + rms_eps);
+            for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+                const float x = residual_f32[row_off + h];
+                norm_out_f16[row_off + h] = kv_f32_to_u16_f16((x * inv_rms_pre) * pre_norm_w_f32[h]);
+            }
+        } else {
+            for (uint32_t h = tid; h < H; h += kMTurnThreads) {
+                norm_out_f16[row_off + h] = kv_f32_to_u16_f16(residual_f32[row_off + h]);
+            }
+        }
+    }
+}
+
+} // namespace
+
+core::Status hip_launch_loop_iter_condition(
+    const runtime::HipStream& stream,
+    const LoopIterConditionParams& params) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_loop_iter_condition,
+        dim3(params.T, 1u, 1u),
+        dim3(kMTurnThreads, 1u, 1u),
+        0,
+        stream.native_handle(),
+        params.residual_f32,
+        params.save_entry_f32,
+        params.entry_f32,
+        params.scratch_x_f32,
+        params.mix_vec_f32,
+        params.mix_scalar,
+        params.iter_norm_w_f32,
+        params.scale_vec_f32,
+        params.scale_scalar,
+        params.down_w_f32,
+        params.up_w_f32,
+        params.rank,
+        params.pre_norm_w_f32,
+        static_cast<uint16_t*>(params.norm_out_f16),
+        params.H,
+        params.rms_eps,
+        params.iter_rms_eps);
+    return check_hip_launch("k_loop_iter_condition");
+}
+
 } // namespace valinor::engine::kernels::detail

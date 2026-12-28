@@ -111,8 +111,27 @@ private:
     std::shared_ptr<Channel> ch_;
 };
 
+struct LoadedModelBundle {
+    std::unique_ptr<engine::IModelRunner> runner;
+    std::unique_ptr<engine::IDrafter>     drafter;
+    std::shared_ptr<void>                 aux_owner; // Optional helper owners (destroyed after drafter, before runner)
+    engine::vocab::Tokenizer              tokenizer;
+    ChatTemplateEngine                    chat_template;
+    std::string                           model_id;
+    std::string                           model_path;
+    std::string                           draft_model_path;
+    std::string                           loop_adapter_path;
+    ModelLoadSpec                         load_options{};
+};
+
+using ModelLoaderFn = std::function<core::Result<LoadedModelBundle>(const ModelLoadSpec&)>;
+
 struct SchedulerConfig {
     std::string        model_id;
+    std::string        model_path;
+    std::string        draft_model_path;
+    std::string        loop_adapter_path;
+    ModelLoadSpec      initial_load_spec{};
     uint32_t           num_slots                = 1u;   // Clamped [1, 32]
     uint32_t           interleave_prefill_chunk = 256u; // Bounded prefill slice when interleaving with active decode
     int64_t            priority_aging_step_ns   = 5'000'000'000LL;
@@ -120,6 +139,8 @@ struct SchedulerConfig {
     bool               enable_grammar_cache     = true;
     ParserFormat       forced_parser_format     = ParserFormat::Plain;
     bool               auto_detect_parser       = true;
+    uint32_t           idle_unload_sec          = 0u;
+    bool               auto_reload_on_request   = true;
 };
 
 class ServerScheduler {
@@ -134,7 +155,9 @@ public:
         const core::IClock* clock = nullptr,
         std::shared_ptr<core::SystemHealthGuard> health_guard = nullptr,
         const ApiKeyStore* api_keys = nullptr,
-        std::shared_ptr<ConversationCacheManager> conversation_cache = nullptr);
+        std::shared_ptr<ConversationCacheManager> conversation_cache = nullptr,
+        ModelLoaderFn model_loader = {},
+        std::shared_ptr<void> initial_aux_owner = nullptr);
 
     ~ServerScheduler();
 
@@ -149,11 +172,20 @@ public:
     // Synchronously applies /dev/reconfigure runner mutations on the worker thread (TSan-clean).
     [[nodiscard]] core::Status apply_reconfigure(const ReconfigureActions& actions);
 
-    [[nodiscard]] bool is_busy() const noexcept;
+    // Zero-restart model hot-swap (executed exclusively on the worker thread; 0 data races).
+    [[nodiscard]] core::Status load_model(const ModelLoadSpec& spec);
+    [[nodiscard]] core::Status unload_model(bool force = false);
 
+    // Wakes worker thread immediately to evaluate idle unload TTL (useful with injectable fake IClock).
+    void trigger_idle_check() noexcept;
+
+    [[nodiscard]] bool is_busy() const noexcept;
+    [[nodiscard]] bool is_model_loaded() const noexcept;
+
+    [[nodiscard]] ModelStatusSnapshot   model_status() const;
     [[nodiscard]] ServerMetricsSnapshot metrics_snapshot() const;
 
-    [[nodiscard]] std::string model_id() const { return cfg_.model_id; }
+    [[nodiscard]] std::string model_id() const;
     [[nodiscard]] std::string architecture() const;
     [[nodiscard]] uint32_t    max_ctx() const noexcept;
     [[nodiscard]] uint32_t    world_size() const noexcept;
@@ -209,7 +241,16 @@ private:
     };
 
     struct ControlOp {
+        enum class Kind : uint8_t {
+            Reconfigure = 0,
+            LoadModel   = 1,
+            UnloadModel = 2,
+        };
+
+        Kind                    kind  = Kind::Reconfigure;
         ReconfigureActions      actions{};
+        ModelLoadSpec           load_spec{};
+        bool                    force = false;
         std::mutex              done_mu;
         std::condition_variable done_cv;
         bool                    done   = false;
@@ -218,6 +259,18 @@ private:
 
     void worker_loop();
     void execute_control(ControlOp& op);
+    [[nodiscard]] core::Status load_model_on_worker(const ModelLoadSpec& spec, bool is_auto_reload);
+    void unload_model_on_worker(bool force, bool is_idle_unload);
+    void install_active_model_locked_or_worker(
+        std::string model_id,
+        std::string model_path,
+        std::string draft_model_path,
+        std::string loop_adapter_path,
+        bool sync_cache_manager);
+    void rebuild_grammar_cache_for_tokenizer();
+    void park_slot_tail_kv(SlotContext& slot);
+    void sync_cached_model_state();
+    [[nodiscard]] core::Status enqueue_control_and_wait(std::shared_ptr<ControlOp> op);
     void admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_t max_allowed_slots);
     bool try_start_slot(SlotContext& slot, QueuedJob& job, const RuntimeConfigSnapshot& rc);
     void step_prefill_slot(SlotContext& slot, bool use_bounded_slice, uint32_t slice_tokens);
@@ -241,17 +294,26 @@ private:
     void refresh_cached_telemetry();
 
     SchedulerConfig                           cfg_{};
-    std::unique_ptr<engine::IModelRunner>     runner_;
-    std::unique_ptr<engine::IDrafter>         drafter_;
+    // Strict member destruction order: drafter_ -> aux_owner_ -> runner_ -> grammar_cache_ -> tokenizer_
     engine::vocab::Tokenizer                  tokenizer_;
     ChatTemplateEngine                        chat_template_;
     engine::spec::GrammarCompilerCache        grammar_cache_;
+    std::unique_ptr<engine::IModelRunner>     runner_;
+    std::shared_ptr<void>                     aux_owner_;
+    std::unique_ptr<engine::IDrafter>         drafter_;
+    ModelLoaderFn                             model_loader_;
     RuntimeConfigStore*                       runtime_config_ = nullptr;
     const core::IClock*                       clock_          = nullptr;
     std::shared_ptr<core::SystemHealthGuard>  health_guard_;
     const ApiKeyStore*                        api_keys_       = nullptr;
     std::shared_ptr<ConversationCacheManager> cache_manager_;
     ParserFormat                              parser_format_  = ParserFormat::Plain;
+
+    // Worker-owned hot-swap & idle-TTL tracking
+    bool                                      ever_loaded_      = false;
+    bool                                      idle_unloaded_    = false;
+    ModelLoadSpec                             last_load_spec_{};
+    int64_t                                   last_activity_ns_ = 0;
 
     std::vector<SlotContext>                  slots_;
     uint32_t                                  drafter_owner_seq_id_  = 0u;
@@ -263,13 +325,30 @@ private:
     std::condition_variable                   queue_cv_;
     std::deque<QueuedJob>                     job_queue_;
     std::deque<std::shared_ptr<ControlOp>>    control_queue_;
-    bool                                      running_        = false;
-    bool                                      stop_requested_ = false;
+    bool                                      running_              = false;
+    bool                                      stop_requested_       = false;
+    bool                                      idle_check_requested_ = false;
     std::atomic<uint32_t>                     active_slot_count_{0u};
     std::thread                               worker_;
 
-    // Metrics & live slot snapshot (protected by state_mu_)
+    // Metrics, cached model metadata & live slot snapshot (protected by state_mu_; ZERO unsynchronized runner_ reads!)
     mutable std::mutex                        state_mu_;
+    ModelState                                cached_model_state_        = ModelState::Unloaded;
+    bool                                      cached_idle_unloaded_      = false;
+    std::string                               cached_model_id_;
+    std::string                               cached_model_path_;
+    std::string                               cached_draft_model_path_;
+    std::string                               cached_loop_adapter_path_;
+    std::string                               cached_architecture_       = "none";
+    uint32_t                                  cached_max_ctx_            = 0u;
+    uint32_t                                  cached_world_size_         = 0u;
+    engine::LoopConfig                        cached_loop_config_{};
+    uint32_t                                  cached_loop_count_active_  = 1u;
+    int64_t                                   cached_last_activity_ns_   = 0;
+    uint64_t                                  hot_swap_count_            = 0u;
+    uint64_t                                  idle_unload_count_         = 0u;
+    uint64_t                                  auto_reload_count_         = 0u;
+    std::optional<engine::bench::RooflineSnapshot> cached_roofline_;
     std::vector<SlotSnapshot>                 slot_snapshots_;
     engine::RunnerTelemetry                   cached_tel_{};
     core::HealthDecision                      cached_health_{};

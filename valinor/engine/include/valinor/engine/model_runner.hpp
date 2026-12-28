@@ -97,6 +97,12 @@ struct EngineLoadConfig {
     bool                  capture_full_logits = false; // Opt-in raw full-vocab gather ONLY for --parity-check
     bool                  use_loop_override   = false;
     LoopConfig            loop_override{};
+    std::filesystem::path loop_adapter_path;           // Optional standalone --loop-adapter GGUF
+    std::optional<uint32_t>   loop_start_override;     // Optional partial override (merges with GGUF/adapter metadata)
+    std::optional<uint32_t>   loop_end_override;
+    std::optional<uint32_t>   loop_count_override;
+    std::optional<uint32_t>   loop_max_count_override;
+    std::optional<LoopKvMode> loop_kv_mode_override;
     std::vector<uint32_t> tap_layers;                  // Optional drafter hidden-state tap layers
     ILoRAHook*            lora_hook           = nullptr;
     uint64_t              dynamic_pool_bytes  = 2ull * 1024ull * 1024ull; // Borrowable DynamicPool slab (drafter/vision/staging)

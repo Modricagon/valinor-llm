@@ -23,6 +23,8 @@ enum class ErrorCode : uint32_t {
     StaleCache          = 10,
     InjectedFault       = 11,
     InternalError       = 12,
+    Cancelled           = 13,
+    ServiceUnavailable  = 14,
 };
 
 [[nodiscard]] inline std::string_view error_code_name(ErrorCode code) noexcept {
@@ -40,6 +42,8 @@ enum class ErrorCode : uint32_t {
         case ErrorCode::StaleCache:          return "StaleCache";
         case ErrorCode::InjectedFault:       return "InjectedFault";
         case ErrorCode::InternalError:       return "InternalError";
+        case ErrorCode::Cancelled:           return "Cancelled";
+        case ErrorCode::ServiceUnavailable:  return "ServiceUnavailable";
     }
     return "Unknown";
 }
@@ -55,6 +59,9 @@ struct Status {
     [[nodiscard]] static Status Error(ErrorCode c, std::string msg) {
         assert(c != ErrorCode::Ok);
         return Status{c, std::move(msg)};
+    }
+    [[nodiscard]] static Status Cancelled(std::string msg = "cancelled") {
+        return Status{ErrorCode::Cancelled, std::move(msg)};
     }
 
     [[nodiscard]] std::string to_string() const {

@@ -29,19 +29,35 @@ enum class LoopKvMode : uint8_t {
 [[nodiscard]] std::optional<LoopKvMode> parse_loop_kv_mode(std::string_view name) noexcept;
 
 struct LoopConfig {
-    uint32_t   loop_start = 0;
-    uint32_t   loop_end   = 0;
-    uint32_t   loop_count = 1;
-    LoopKvMode kv_mode    = LoopKvMode::Shared;
+    uint32_t   loop_start      = 0;
+    uint32_t   loop_end        = 0;
+    uint32_t   loop_count      = 1;
+    LoopKvMode kv_mode         = LoopKvMode::Shared;
+    uint32_t   max_loop_count  = 0; // 0 => derived: Shared ? max(8, loop_count) : loop_count
+    float      input_mix_alpha = 0.0f;
+    float      halt_threshold  = 0.0f;
 
     [[nodiscard]] bool is_active() const noexcept {
         return loop_count > 1u && loop_end > loop_start;
     }
 
+    [[nodiscard]] uint32_t effective_max_loop_count() const noexcept {
+        if (max_loop_count > 0u) {
+            return (max_loop_count >= loop_count) ? max_loop_count : loop_count;
+        }
+        if (kv_mode == LoopKvMode::Shared) {
+            return (loop_count > 8u) ? loop_count : 8u;
+        }
+        return (loop_count > 1u) ? loop_count : 1u;
+    }
+
     [[nodiscard]] core::Status validate(uint32_t n_layers) const;
 
-    // Returns total KV layer slots needed across the model (equals n_layers when Shared or inactive).
+    // Returns active KV layer slots needed for current loop_count (equals n_layers when Shared or inactive).
     [[nodiscard]] uint32_t total_kv_layer_slots(uint32_t n_layers) const noexcept;
+
+    // Returns maximum KV layer slots to allocate at load time (honors max_loop_count in PerIter mode).
+    [[nodiscard]] uint32_t max_kv_layer_slots(uint32_t n_layers) const noexcept;
 
     // Maps (layer_idx, iter) to its KV layer slot index in [0, total_kv_layer_slots(n_layers)).
     [[nodiscard]] uint32_t kv_slot_for(

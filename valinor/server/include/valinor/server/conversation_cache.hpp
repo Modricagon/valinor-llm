@@ -352,6 +352,7 @@ public:
     ConversationCacheManager& operator=(const ConversationCacheManager&) = delete;
 
     [[nodiscard]] core::Status initialize(const engine::kv::KvCacheFingerprint& fp);
+    void                       detach_model();
     void                       start();
     void                       stop();
     bool                       flush_disk(uint32_t timeout_ms = 5000u);

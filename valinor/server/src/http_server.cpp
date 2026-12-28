@@ -118,13 +118,31 @@ std::shared_ptr<QuotaLease> check_and_acquire_quota(
     return std::make_shared<QuotaLease>(api_keys, auth.key_name, estimated_tokens, true);
 }
 
-int status_to_http_code(core::ErrorCode code) noexcept {
+int status_to_http_code(core::ErrorCode code, bool for_model_load = false) noexcept {
     switch (code) {
-        case core::ErrorCode::InvalidArgument:  return 400;
-        case core::ErrorCode::PermissionDenied: return 403;
-        case core::ErrorCode::NotFound:         return 404;
-        case core::ErrorCode::OutOfMemory:      return 503;
-        default:                                return 500;
+        case core::ErrorCode::InvalidArgument:
+        case core::ErrorCode::CorruptFormat:
+        case core::ErrorCode::UnsupportedFormat:  return 400;
+        case core::ErrorCode::PermissionDenied:   return 403;
+        case core::ErrorCode::NotFound:           return 404;
+        case core::ErrorCode::OutOfMemory:        return for_model_load ? 507 : 503;
+        case core::ErrorCode::ServiceUnavailable: return 503;
+        case core::ErrorCode::Cancelled:          return 503;
+        default:                                  return 500;
+    }
+}
+
+std::string_view status_to_error_type(core::ErrorCode code) noexcept {
+    switch (code) {
+        case core::ErrorCode::InvalidArgument:
+        case core::ErrorCode::CorruptFormat:
+        case core::ErrorCode::UnsupportedFormat:  return "invalid_request_error";
+        case core::ErrorCode::PermissionDenied:   return "permission_denied";
+        case core::ErrorCode::NotFound:           return "not_found";
+        case core::ErrorCode::OutOfMemory:        return "out_of_memory";
+        case core::ErrorCode::ServiceUnavailable: return "model_unloaded";
+        case core::ErrorCode::Cancelled:          return "cancelled";
+        default:                                  return "server_error";
     }
 }
 
@@ -181,10 +199,87 @@ void ValinorHttpServer::register_routes() {
     // Control Plane: GET /health (ALWAYS OPEN — no API key required!)
     // -----------------------------------------------------------------------
     srv.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
-        const std::string model = scheduler_ ? scheduler_->model_id() : "none";
-        const std::string arch  = scheduler_ ? scheduler_->architecture() : "unknown";
-        const uint32_t    ws    = scheduler_ ? scheduler_->world_size() : 1u;
-        set_json_response(res, 200, format_health_json(model, arch, ws));
+        const bool        loaded = scheduler_ ? scheduler_->is_model_loaded() : false;
+        const std::string model  = scheduler_ ? scheduler_->model_id() : "";
+        const std::string arch   = scheduler_ ? scheduler_->architecture() : "none";
+        const uint32_t    ws     = scheduler_ ? scheduler_->world_size() : 0u;
+        set_json_response(res, 200, format_health_json(model, arch, ws, loaded));
+    });
+
+    // -----------------------------------------------------------------------
+    // Control Plane: GET /api/models/status, POST /api/models/load, POST /api/models/unload
+    // -----------------------------------------------------------------------
+    srv.Get("/api/models/status", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        const auto st = scheduler_ ? scheduler_->model_status() : ModelStatusSnapshot{};
+        set_json_response(res, 200, format_model_status_json(st));
+    });
+
+    srv.Post("/api/models/load", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        if (scheduler_ == nullptr) {
+            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            return;
+        }
+        nlohmann::json body;
+        if (!parse_json_body(req, res, body)) {
+            return;
+        }
+        auto spec_res = parse_model_load_spec(body);
+        if (!spec_res.ok()) {
+            set_json_response(res, 400, format_error_json("invalid_request_error", spec_res.status().message));
+            return;
+        }
+        if (auto st = scheduler_->load_model(spec_res.value()); !st.ok()) {
+            const int http_code = status_to_http_code(st.code, /*for_model_load=*/true);
+            set_json_response(res, http_code, format_error_json(status_to_error_type(st.code), st.message));
+            return;
+        }
+        auto resp = format_model_status_json(scheduler_->model_status());
+        resp["status"] = "loaded";
+        set_json_response(res, 200, resp);
+    });
+
+    srv.Post("/api/models/unload", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        if (scheduler_ == nullptr) {
+            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            return;
+        }
+        bool force = false;
+        if (!req.body.empty()) {
+            nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
+            if (body.is_discarded() || !body.is_object()) {
+                set_json_response(res, 400, format_error_json("invalid_request_error", "malformed JSON request body"));
+                return;
+            }
+            if (body.contains("force")) {
+                if (!body["force"].is_boolean()) {
+                    set_json_response(res, 400, format_error_json("invalid_request_error", "force must be boolean"));
+                    return;
+                }
+                force = body["force"].get<bool>();
+            }
+        }
+        if (auto st = scheduler_->unload_model(force); !st.ok()) {
+            set_json_response(res, status_to_http_code(st.code), format_error_json(status_to_error_type(st.code), st.message));
+            return;
+        }
+        const auto mstat = scheduler_->model_status();
+        set_json_response(res, 200, nlohmann::json{
+            {"status",          "unloaded"},
+            {"model_loaded",    mstat.model_loaded},
+            {"vram_used_bytes", mstat.vram_used_bytes},
+        });
     });
 
     // -----------------------------------------------------------------------
@@ -304,10 +399,11 @@ void ValinorHttpServer::register_routes() {
         if (!check_auth(api_keys_, req, res, auth)) {
             return;
         }
-        const std::string model = scheduler_ ? scheduler_->model_id() : "none";
-        const std::string arch  = scheduler_ ? scheduler_->architecture() : "unknown";
-        const uint32_t    ctx   = scheduler_ ? scheduler_->max_ctx() : 0u;
-        set_json_response(res, 200, format_models_json(model, arch, ctx, current_epoch_sec(clock_)));
+        const bool        loaded = scheduler_ ? scheduler_->is_model_loaded() : false;
+        const std::string model  = scheduler_ ? scheduler_->model_id() : "";
+        const std::string arch   = scheduler_ ? scheduler_->architecture() : "none";
+        const uint32_t    ctx    = scheduler_ ? scheduler_->max_ctx() : 0u;
+        set_json_response(res, 200, format_models_json(model, arch, ctx, current_epoch_sec(clock_), loaded));
     });
 
     // -----------------------------------------------------------------------
@@ -350,7 +446,10 @@ void ValinorHttpServer::register_routes() {
             auto r = handle->wait_for_result();
             if (!r.ok()) {
                 lease->release(0u);
-                set_json_response(res, status_to_http_code(r.error_code()), format_error_json("server_error", r.status().message));
+                set_json_response(
+                    res,
+                    status_to_http_code(r.error_code()),
+                    format_error_json(status_to_error_type(r.error_code()), r.status().message));
                 return;
             }
             lease->release(static_cast<uint64_t>(r.value().prompt_tokens) + r.value().completion_tokens);
@@ -391,7 +490,7 @@ void ValinorHttpServer::register_routes() {
                     } else {
                         lease->release(0u);
                         const std::string err_frame = format_sse_data(
-                            format_error_json("server_error", ev.error.message));
+                            format_error_json(status_to_error_type(ev.error.code), ev.error.message));
                         (void)write_sse(sink, err_frame);
                         (void)write_sse(sink, "data: [DONE]\n\n");
                         sink.done();
@@ -448,7 +547,10 @@ void ValinorHttpServer::register_routes() {
             auto r = handle->wait_for_result();
             if (!r.ok()) {
                 lease->release(0u);
-                set_json_response(res, status_to_http_code(r.error_code()), format_error_json("server_error", r.status().message));
+                set_json_response(
+                    res,
+                    status_to_http_code(r.error_code()),
+                    format_error_json(status_to_error_type(r.error_code()), r.status().message));
                 return;
             }
             lease->release(static_cast<uint64_t>(r.value().prompt_tokens) + r.value().completion_tokens);
@@ -516,7 +618,9 @@ void ValinorHttpServer::register_routes() {
                         return true;
                     } else {
                         lease->release(0u);
-                        (void)write_sse(sink, format_sse_data(format_error_json("server_error", ev.error.message)));
+                        (void)write_sse(
+                            sink,
+                            format_sse_data(format_error_json(status_to_error_type(ev.error.code), ev.error.message)));
                         (void)write_sse(sink, "data: [DONE]\n\n");
                         sink.done();
                         return true;
@@ -571,7 +675,10 @@ void ValinorHttpServer::register_routes() {
             auto r = handle->wait_for_result();
             if (!r.ok()) {
                 lease->release(0u);
-                set_json_response(res, status_to_http_code(r.error_code()), format_error_json("server_error", r.status().message));
+                set_json_response(
+                    res,
+                    status_to_http_code(r.error_code()),
+                    format_error_json(status_to_error_type(r.error_code()), r.status().message));
                 return;
             }
             lease->release(static_cast<uint64_t>(r.value().prompt_tokens) + r.value().completion_tokens);
@@ -740,7 +847,9 @@ void ValinorHttpServer::register_routes() {
                         return true;
                     } else {
                         lease->release(0u);
-                        (void)write_sse(sink, format_sse_event("error", format_error_json("server_error", ev.error.message)));
+                        (void)write_sse(
+                            sink,
+                            format_sse_event("error", format_error_json(status_to_error_type(ev.error.code), ev.error.message)));
                         sink.done();
                         return true;
                     }
@@ -794,7 +903,10 @@ void ValinorHttpServer::register_routes() {
             auto r = handle->wait_for_result();
             if (!r.ok()) {
                 lease->release(0u);
-                set_json_response(res, status_to_http_code(r.error_code()), format_error_json("server_error", r.status().message));
+                set_json_response(
+                    res,
+                    status_to_http_code(r.error_code()),
+                    format_error_json(status_to_error_type(r.error_code()), r.status().message));
                 return;
             }
             lease->release(static_cast<uint64_t>(r.value().prompt_tokens) + r.value().completion_tokens);
@@ -874,7 +986,9 @@ void ValinorHttpServer::register_routes() {
                         return true;
                     } else {
                         lease->release(0u);
-                        (void)write_sse(sink, format_sse_event("error", format_error_json("server_error", ev.error.message)));
+                        (void)write_sse(
+                            sink,
+                            format_sse_event("error", format_error_json(status_to_error_type(ev.error.code), ev.error.message)));
                         sink.done();
                         return true;
                     }

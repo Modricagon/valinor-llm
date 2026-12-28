@@ -5,6 +5,7 @@
 #include "valinor/core/gguf.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kv/kv_snapshot.hpp"
+#include "valinor/engine/loop_adapter.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/models/muse_glimmer.hpp"
 #include "valinor/engine/parity.hpp"
@@ -1080,4 +1081,252 @@ TEST_CASE("WP1B.4 GPU KV Export -> Clear -> Import Exact Greedy Parity (1x & --t
         CHECK(runner->unpin_vram_prefix(std::span<const int32_t>(prompt.data(), 48u)).ok());
         runner->free_seq(2u);
     }
+}
+
+TEST_CASE("WP1B.5 GPU Looping Models, Synthetic --loop-adapter, PerIter vs Shared, TP=2, Live set_loop_count & CLI") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = e2e_temp_dir();
+
+    const auto base_gguf    = dir / "toy_muse_wp1b5_base.gguf";
+    const auto adapter_gguf = dir / "toy_muse_wp1b5_adapter.gguf";
+    const auto emb_loop_gguf = dir / "toy_muse_wp1b5_embedded_loop.gguf";
+
+    ToyMuseConfig mcfg{};
+    mcfg.seed = 0x1B502026ULL;
+    REQUIRE_MESSAGE(write_toy_muse_gguf(base_gguf, mcfg).ok(), "failed writing base toy GGUF");
+
+    SyntheticLoopAdapterOptions aopts{};
+    aopts.hidden_size     = mcfg.hidden_size;
+    aopts.loop_start      = 1u;
+    aopts.loop_end        = 3u;
+    aopts.loop_count      = 1u;
+    aopts.max_loop_count  = 3u;
+    aopts.kv_mode         = LoopKvMode::Shared;
+    aopts.input_mix_alpha = 0.25f;
+    aopts.num_iters       = 4u;
+    aopts.include_iter0   = false;
+    aopts.include_norm    = true;
+    aopts.include_scale   = true;
+    aopts.low_rank        = 8u;
+    aopts.vector_mix      = true;
+    aopts.vector_scale    = true;
+    aopts.seed            = 0x100B1B5ULL;
+    REQUIRE_MESSAGE(write_synthetic_loop_adapter_gguf(adapter_gguf, aopts).ok(), "failed writing loop adapter GGUF");
+
+    auto adapter_res = LoopAdapter::load_from_gguf(adapter_gguf, mcfg.hidden_size, mcfg.n_layers);
+    REQUIRE_MESSAGE(adapter_res.ok(), adapter_res.status().to_string());
+    const auto& adapter = adapter_res.value();
+
+    const std::vector<int32_t> prompt = {5, 12, 33, 77, 144, 211};
+    constexpr uint32_t kGen = 8u;
+
+    // 1. Standard non-looped 1x baseline (must match loop_count=1 with adapter bit-for-bit!)
+    GreedyRunResult std_base{};
+    {
+        auto r = make_muse_glimmer_runner();
+        EngineLoadConfig lcfg{};
+        lcfg.model_path          = base_gguf;
+        lcfg.world               = WorldConfig::single_gpu(dev, arch);
+        lcfg.max_ctx             = 256u;
+        lcfg.enable_graphs       = true;
+        lcfg.capture_full_logits = true;
+        REQUIRE(r->load(lcfg).ok());
+        std_base = run_greedy_on_runner(*r, 0u, prompt, kGen, false);
+    }
+
+    // 2. Test both Shared & PerIter across 1x and --tp-same-gpu 2 with live set_loop_count(1 -> 2 -> 3 -> 1)
+    struct LoopRunCase {
+        std::string label;
+        LoopKvMode  kv_mode;
+        uint32_t    n_ranks;
+    };
+    const std::vector<LoopRunCase> cases = {
+        {"1x Shared + adapter",  LoopKvMode::Shared,  1u},
+        {"1x PerIter + adapter", LoopKvMode::PerIter, 1u},
+        {"TP=2 Shared + adapter", LoopKvMode::Shared,  2u},
+        {"TP=2 PerIter + adapter", LoopKvMode::PerIter, 2u},
+    };
+
+    for (const auto& tc : cases) {
+        CAPTURE(tc.label);
+        auto runner = make_muse_glimmer_runner();
+        EngineLoadConfig lcfg{};
+        lcfg.model_path              = base_gguf;
+        lcfg.world                   = (tc.n_ranks == 1u)
+                                           ? WorldConfig::single_gpu(dev, arch)
+                                           : WorldConfig::same_gpu_virtual_world(dev, tc.n_ranks, arch);
+        lcfg.max_ctx                 = 256u;
+        lcfg.enable_graphs           = true;
+        lcfg.capture_full_logits     = true;
+        lcfg.loop_adapter_path       = adapter_gguf;
+        lcfg.loop_count_override     = 1u;
+        lcfg.loop_max_count_override = 3u;
+        lcfg.loop_kv_mode_override   = tc.kv_mode;
+        REQUIRE_MESSAGE(runner->load(lcfg).ok(), "runner load with loop adapter failed");
+        CHECK(runner->spec().loop_config.loop_start == 1u);
+        CHECK(runner->spec().loop_config.loop_end == 3u);
+        CHECK(runner->spec().loop_config.loop_count == 1u);
+        CHECK(runner->spec().loop_config.effective_max_loop_count() == 3u);
+        CHECK(runner->spec().loop_config.kv_mode == tc.kv_mode);
+
+        // loop_count=1 with no iter.0 weights -> ZERO perturbation vs standard non-looped Muse!
+        HotLoopGuard::reset_violation_count();
+        auto run_k1 = run_greedy_on_runner(*runner, 0u, prompt, kGen, false);
+        CHECK(run_k1.telemetry.hot_loop_violations == 0u);
+        CHECK(run_k1.tokens == std_base.tokens);
+        if (tc.n_ranks == 1u) {
+            CHECK(std::memcmp(
+                      run_k1.first_step_logits.data(),
+                      std_base.first_step_logits.data(),
+                      std_base.first_step_logits.size() * sizeof(float)) == 0);
+        }
+
+        // Live switch to loop_count=2 (no reload!)
+        REQUIRE(runner->set_loop_count(2u).ok());
+        CHECK(runner->spec().loop_config.loop_count == 2u);
+        runner->clear_kv();
+
+        LoopConfig ref_lcfg2 = runner->spec().loop_config;
+        std::vector<float> ref_logits_k2;
+        auto ref_toks_k2 = muse_glimmer_cpu_reference_greedy(
+            base_gguf, prompt, kGen, &ref_logits_k2, ref_lcfg2,
+            kernels::KvDtype::Unknown, kernels::KvDtype::Unknown, &adapter);
+        REQUIRE_MESSAGE(ref_toks_k2.ok(), ref_toks_k2.status().to_string());
+
+        HotLoopGuard::reset_violation_count();
+        auto run_k2 = run_greedy_on_runner(*runner, 0u, prompt, kGen, false);
+        CHECK(run_k2.telemetry.hot_loop_violations == 0u);
+        CHECK(run_k2.telemetry.graph_captures >= 1u);
+        CHECK(run_k2.telemetry.graph_hits >= kGen - 2u);
+        CHECK(run_k2.tokens == ref_toks_k2.value());
+        {
+            ParitySample ref_s{"loop2-ref", prompt, ref_toks_k2.value(), ref_logits_k2};
+            ParitySample gpu_s{"loop2-gpu", prompt, run_k2.tokens, run_k2.first_step_logits};
+            auto cmp = compare_parity(ref_s, gpu_s, ParityThresholds{0.05f, 0.999, true});
+            REQUIRE(cmp.ok());
+            INFO(cmp.value().summary);
+            CHECK(cmp.value().passed);
+        }
+        // Distinct logits from loop_count=1
+        float diff_1_vs_2 = 0.0f;
+        for (size_t i = 0u; i < run_k1.first_step_logits.size(); ++i) {
+            diff_1_vs_2 = std::max(diff_1_vs_2, std::fabs(run_k2.first_step_logits[i] - run_k1.first_step_logits[i]));
+        }
+        CHECK(diff_1_vs_2 > 0.05f);
+
+        // HIP Graph vs --no-graphs bit-exact parity at loop_count=2!
+        runner->clear_kv();
+        runner->set_graphs_enabled(false);
+        auto run_k2_ng = run_greedy_on_runner(*runner, 0u, prompt, kGen, false);
+        CHECK(run_k2_ng.tokens == run_k2.tokens);
+        CHECK(std::memcmp(
+                  run_k2_ng.last_step_logits.data(),
+                  run_k2.last_step_logits.data(),
+                  run_k2.last_step_logits.size() * sizeof(float)) == 0);
+        runner->set_graphs_enabled(true);
+
+        // Live switch to loop_count=3 (no reload!)
+        REQUIRE(runner->set_loop_count(3u).ok());
+        CHECK(runner->spec().loop_config.loop_count == 3u);
+        runner->clear_kv();
+
+        LoopConfig ref_lcfg3 = runner->spec().loop_config;
+        std::vector<float> ref_logits_k3;
+        auto ref_toks_k3 = muse_glimmer_cpu_reference_greedy(
+            base_gguf, prompt, kGen, &ref_logits_k3, ref_lcfg3,
+            kernels::KvDtype::Unknown, kernels::KvDtype::Unknown, &adapter);
+        REQUIRE_MESSAGE(ref_toks_k3.ok(), ref_toks_k3.status().to_string());
+
+        HotLoopGuard::reset_violation_count();
+        auto run_k3 = run_greedy_on_runner(*runner, 0u, prompt, kGen, false);
+        CHECK(run_k3.telemetry.hot_loop_violations == 0u);
+        CHECK(run_k3.tokens == ref_toks_k3.value());
+        {
+            ParitySample ref_s{"loop3-ref", prompt, ref_toks_k3.value(), ref_logits_k3};
+            ParitySample gpu_s{"loop3-gpu", prompt, run_k3.tokens, run_k3.first_step_logits};
+            auto cmp = compare_parity(ref_s, gpu_s, ParityThresholds{0.05f, 0.999, true});
+            REQUIRE(cmp.ok());
+            INFO(cmp.value().summary);
+            CHECK(cmp.value().passed);
+        }
+        float diff_2_vs_3 = 0.0f;
+        for (size_t i = 0u; i < run_k2.first_step_logits.size(); ++i) {
+            diff_2_vs_3 = std::max(diff_2_vs_3, std::fabs(run_k3.first_step_logits[i] - run_k2.first_step_logits[i]));
+        }
+        CHECK(diff_2_vs_3 > 0.05f);
+
+        // Bounds check: reject 0 and > max_loop_count (4)
+        CHECK(runner->set_loop_count(0u).code == ErrorCode::InvalidArgument);
+        CHECK(runner->set_loop_count(4u).code == ErrorCode::InvalidArgument);
+        CHECK(runner->spec().loop_config.loop_count == 3u);
+
+        // Live switch back to loop_count=1 -> exact standard Muse restored!
+        REQUIRE(runner->set_loop_count(1u).ok());
+        runner->clear_kv();
+        auto run_back = run_greedy_on_runner(*runner, 0u, prompt, kGen, false);
+        CHECK(run_back.tokens == std_base.tokens);
+    }
+
+    // 3. Embedded GGUF loop.* metadata with input_mix_alpha & max_loop_count (no external adapter)
+    {
+        LoopConfig emb_lc{};
+        emb_lc.loop_start      = 1u;
+        emb_lc.loop_end        = 3u;
+        emb_lc.loop_count      = 2u;
+        emb_lc.max_loop_count  = 3u;
+        emb_lc.kv_mode         = LoopKvMode::PerIter;
+        emb_lc.input_mix_alpha = 0.20f;
+
+        ToyMuseConfig emb_cfg = mcfg;
+        emb_cfg.loop_metadata = emb_lc;
+        REQUIRE(write_toy_muse_gguf(emb_loop_gguf, emb_cfg).ok());
+
+        std::vector<float> ref_logits;
+        auto ref_toks = muse_glimmer_cpu_reference_greedy(emb_loop_gguf, prompt, kGen, &ref_logits);
+        REQUIRE_MESSAGE(ref_toks.ok(), ref_toks.status().to_string());
+
+        auto runner = make_muse_glimmer_runner();
+        EngineLoadConfig lcfg{};
+        lcfg.model_path          = emb_loop_gguf;
+        lcfg.world               = WorldConfig::single_gpu(dev, arch);
+        lcfg.max_ctx             = 256u;
+        lcfg.enable_graphs       = true;
+        lcfg.capture_full_logits = true;
+        REQUIRE(runner->load(lcfg).ok());
+        CHECK(runner->spec().loop_config.loop_count == 2u);
+        CHECK(runner->spec().loop_config.effective_max_loop_count() == 3u);
+        CHECK(runner->spec().loop_config.input_mix_alpha == doctest::Approx(0.20f));
+
+        auto gpu = run_greedy_on_runner(*runner, 0u, prompt, kGen, false);
+        ParitySample ref_s{"emb-loop-ref", prompt, ref_toks.value(), ref_logits};
+        ParitySample gpu_s{"emb-loop-gpu", prompt, gpu.tokens, gpu.first_step_logits};
+        auto cmp = compare_parity(ref_s, gpu_s, ParityThresholds{0.05f, 0.999, true});
+        REQUIRE(cmp.ok());
+        INFO(cmp.value().summary);
+        CHECK(cmp.value().passed);
+        CHECK(gpu.tokens == ref_toks.value());
+    }
+
+#if defined(VALINOR_ENGINE_BIN_PATH)
+    // 4. valinor-engine CLI round-trip with --loop-adapter & --loop-count 2
+    {
+        const std::filesystem::path cli_bin(VALINOR_ENGINE_BIN_PATH);
+        REQUIRE(std::filesystem::exists(cli_bin));
+        const auto dump_path = dir / "toy_muse_wp1b5_loop_ref.json";
+
+        const std::string cmd_dump = quote_arg(cli_bin) + " -m " + quote_arg(base_gguf) +
+                                     " --loop-adapter " + quote_arg(adapter_gguf) +
+                                     " --loop-count 2 --prompt-ids 5,12,33,77,144 --max-tokens 6 --dump-ref " +
+                                     quote_arg(dump_path);
+        REQUIRE(run_cli_cmd(cmd_dump) == 0);
+        REQUIRE(std::filesystem::exists(dump_path));
+
+        const std::string cmd_par = quote_arg(cli_bin) + " -m " + quote_arg(base_gguf) +
+                                    " --loop-adapter " + quote_arg(adapter_gguf) +
+                                    " --loop-count 2 --no-graphs --parity-check --require-logits --ref-file " +
+                                    quote_arg(dump_path);
+        CHECK(run_cli_cmd(cmd_par) == 0);
+    }
+#endif
 }

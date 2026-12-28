@@ -7,8 +7,11 @@
 #include "valinor/engine/blocks/lm_head_block.hpp"
 #include "valinor/engine/blocks/norm_block.hpp"
 #include "valinor/engine/hooks.hpp"
+#include "valinor/engine/kernels/fused_ops.hpp"
+#include "valinor/engine/kernels/quant_repack.hpp"
 #include "valinor/engine/kv/paged_kv_manager.hpp"
 #include "valinor/engine/kv/radix_prefix_tree.hpp"
+#include "valinor/engine/loop_adapter.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/parity.hpp"
 
@@ -163,6 +166,9 @@ TEST_CASE("WP1.5 Day-1 hooks: LoopConfig, ProjectionKind, TreeConfig, DraftTree"
     CHECK(parse_loop_kv_mode("per_iter") == LoopKvMode::PerIter);
     CHECK(parse_loop_kv_mode("per-iter") == LoopKvMode::PerIter);
     CHECK(parse_loop_kv_mode("periter") == LoopKvMode::PerIter);
+    CHECK(parse_loop_kv_mode("per_loop") == LoopKvMode::PerIter);
+    CHECK(parse_loop_kv_mode("per-loop") == LoopKvMode::PerIter);
+    CHECK(parse_loop_kv_mode("perloop") == LoopKvMode::PerIter);
     CHECK_FALSE(parse_loop_kv_mode("invalid").has_value());
 
     // LoopConfig inactive (loop_count == 1) -> zero extra slots
@@ -196,12 +202,38 @@ TEST_CASE("WP1.5 Day-1 hooks: LoopConfig, ProjectionKind, TreeConfig, DraftTree"
     CHECK(lc_per.kv_slot_for(3u, 0u, 4u) == 3u);
     CHECK_FALSE(LoopConfig{3u, 2u, 2u, LoopKvMode::Shared}.is_active()); // loop_end <= loop_start
 
-    // LoopConfig validation errors
+    // LoopConfig validation errors & max_loop_count / max_kv_layer_slots
     CHECK_FALSE(LoopConfig{0u, 0u, 0u, LoopKvMode::Shared}.validate(4u).ok());
     CHECK_FALSE(LoopConfig{0u, 2u, 2u, LoopKvMode::Shared}.validate(0u).ok());
     CHECK_FALSE(LoopConfig{2u, 2u, 2u, LoopKvMode::Shared}.validate(4u).ok());
     CHECK_FALSE(LoopConfig{1u, 5u, 2u, LoopKvMode::Shared}.validate(4u).ok());
     CHECK_FALSE(LoopConfig{1u, 3u, 2u, static_cast<LoopKvMode>(77)}.validate(4u).ok());
+
+    {
+        LoopConfig per_pre{1u, 3u, 1u, LoopKvMode::PerIter, 4u, 0.25f, 0.5f};
+        CHECK(per_pre.validate(4u).ok());
+        CHECK(per_pre.effective_max_loop_count() == 4u);
+        CHECK(per_pre.total_kv_layer_slots(4u) == 4u);
+        CHECK(per_pre.max_kv_layer_slots(4u) == 10u); // 4 + (4 - 1) * 2
+        CHECK(per_pre.max_kv_layer_slots(2u) == 2u);  // loop_end > n_layers fallback
+
+        LoopConfig shared_def{1u, 3u, 1u, LoopKvMode::Shared, 0u, 0.0f, 0.0f};
+        CHECK(shared_def.effective_max_loop_count() == 8u);
+        CHECK(shared_def.max_kv_layer_slots(4u) == 4u);
+
+        LoopConfig bad_max{1u, 3u, 3u, LoopKvMode::Shared, 2u, 0.0f, 0.0f};
+        CHECK_FALSE(bad_max.validate(4u).ok());
+        CHECK(bad_max.effective_max_loop_count() == 3u);
+
+        LoopConfig bad_mix{1u, 3u, 2u, LoopKvMode::Shared, 4u, 1.5f, 0.0f};
+        CHECK_FALSE(bad_mix.validate(4u).ok());
+        LoopConfig bad_mix_neg{1u, 3u, 2u, LoopKvMode::Shared, 4u, -0.1f, 0.0f};
+        CHECK_FALSE(bad_mix_neg.validate(4u).ok());
+        LoopConfig bad_halt{1u, 3u, 2u, LoopKvMode::Shared, 4u, 0.0f, 1.2f};
+        CHECK_FALSE(bad_halt.validate(4u).ok());
+        LoopConfig bad_range_lc1{3u, 2u, 1u, LoopKvMode::Shared, 4u, 0.0f, 0.0f};
+        CHECK_FALSE(bad_range_lc1.validate(4u).ok());
+    }
 
     // ProjectionKind names
     CHECK(projection_kind_name(ProjectionKind::AttnQ) == "attn_q");
@@ -1287,5 +1319,615 @@ TEST_CASE("WP1.6 ModelRegistry & Parity Comparison / Dump I/O (Zone 1 CPU)") {
         valinor::engine::runtime::HipStream dummy_stream{};
         valinor::engine::kernels::KvCompactTailBatchedParams bp{};
         CHECK_FALSE(valinor::engine::kernels::launch_kv_compact_tail_batched(dummy_stream, bp).ok());
+    }
+}
+
+namespace {
+
+// Minimal GGUF v3 binary builder for LoopAdapter Zone 1 tests (F32 / F16 / BF16 / Q4_K)
+struct MiniAdapterGguf {
+    struct Kv {
+        std::string          key;
+        uint32_t             vtype = 0u;
+        std::vector<uint8_t> payload;
+    };
+    struct Tensor {
+        std::string           name;
+        std::vector<uint64_t> dims;
+        GgufQuantType         qtype = GgufQuantType::F32;
+        std::vector<uint8_t>  bytes;
+    };
+    std::vector<Kv>     kvs;
+    std::vector<Tensor> tensors;
+
+    static void append_u32(std::vector<uint8_t>& b, uint32_t v) {
+        const size_t p = b.size();
+        b.resize(p + 4u);
+        std::memcpy(b.data() + p, &v, 4u);
+    }
+    static void append_u64(std::vector<uint8_t>& b, uint64_t v) {
+        const size_t p = b.size();
+        b.resize(p + 8u);
+        std::memcpy(b.data() + p, &v, 8u);
+    }
+    static void append_str(std::vector<uint8_t>& b, std::string_view s) {
+        append_u64(b, s.size());
+        b.insert(b.end(), s.begin(), s.end());
+    }
+    void add_str(std::string k, std::string_view v) {
+        std::vector<uint8_t> p;
+        append_str(p, v);
+        kvs.push_back(Kv{std::move(k), static_cast<uint32_t>(GgufValueType::String), std::move(p)});
+    }
+    void add_u32(std::string k, uint32_t v) {
+        std::vector<uint8_t> p;
+        append_u32(p, v);
+        kvs.push_back(Kv{std::move(k), static_cast<uint32_t>(GgufValueType::Uint32), std::move(p)});
+    }
+    void add_f32(std::string k, float v) {
+        std::vector<uint8_t> p(4u);
+        std::memcpy(p.data(), &v, 4u);
+        kvs.push_back(Kv{std::move(k), static_cast<uint32_t>(GgufValueType::Float32), std::move(p)});
+    }
+    void add_bool(std::string k, bool v) {
+        kvs.push_back(Kv{std::move(k), static_cast<uint32_t>(GgufValueType::Bool), {static_cast<uint8_t>(v ? 1 : 0)}});
+    }
+    void add_tensor_f32(std::string name, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> raw(vals.size() * sizeof(float));
+        std::memcpy(raw.data(), vals.data(), raw.size());
+        tensors.push_back(Tensor{std::move(name), std::move(dims), GgufQuantType::F32, std::move(raw)});
+    }
+    void add_tensor_u16(std::string name, std::vector<uint64_t> dims, GgufQuantType qt, const std::vector<uint16_t>& vals) {
+        std::vector<uint8_t> raw(vals.size() * sizeof(uint16_t));
+        std::memcpy(raw.data(), vals.data(), raw.size());
+        tensors.push_back(Tensor{std::move(name), std::move(dims), qt, std::move(raw)});
+    }
+    std::vector<uint8_t> build() const {
+        std::vector<uint8_t> out;
+        out.insert(out.end(), {'G', 'G', 'U', 'F'});
+        append_u32(out, 3u);
+        append_u64(out, tensors.size());
+        append_u64(out, kvs.size());
+        for (const auto& kv : kvs) {
+            append_str(out, kv.key);
+            append_u32(out, kv.vtype);
+            out.insert(out.end(), kv.payload.begin(), kv.payload.end());
+        }
+        uint64_t off = 0u;
+        std::vector<uint64_t> offs;
+        for (const auto& t : tensors) {
+            off = (off + 31ull) & ~31ull;
+            offs.push_back(off);
+            append_str(out, t.name);
+            append_u32(out, static_cast<uint32_t>(t.dims.size()));
+            for (uint64_t d : t.dims) append_u64(out, d);
+            append_u32(out, static_cast<uint32_t>(t.qtype));
+            append_u64(out, off);
+            off += t.bytes.size();
+        }
+        const size_t base = (out.size() + 31u) & ~size_t{31u};
+        out.resize(base + static_cast<size_t>(off), 0u);
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            if (!tensors[i].bytes.empty()) {
+                std::memcpy(out.data() + base + offs[i], tensors[i].bytes.data(), tensors[i].bytes.size());
+            }
+        }
+        return out;
+    }
+};
+
+} // namespace
+
+TEST_CASE("WP1B.5 LoopAdapter GGUF parsing, validation, CPU reference & synthetic writer") {
+    MemoryFs fs;
+
+    // 1. Synthetic writer + full round-trip load (vector_mix=false, vector_scale=true, low_rank=4, include_iter0=true)
+    SyntheticLoopAdapterOptions sopts{};
+    sopts.hidden_size     = 16u;
+    sopts.loop_start      = 1u;
+    sopts.loop_end        = 3u;
+    sopts.loop_count      = 2u;
+    sopts.max_loop_count  = 4u;
+    sopts.kv_mode         = LoopKvMode::PerIter;
+    sopts.input_mix_alpha = 0.25f;
+    sopts.halt_threshold  = 0.75f;
+    sopts.num_iters       = 3u;
+    sopts.include_iter0   = true;
+    sopts.include_norm    = true;
+    sopts.include_scale   = true;
+    sopts.low_rank        = 4u;
+    sopts.vector_mix      = false;
+    sopts.vector_scale    = true;
+    REQUIRE(write_synthetic_loop_adapter_gguf("syn_a.gguf", sopts, &fs).ok());
+
+    auto ad_res = LoopAdapter::load_from_gguf("syn_a.gguf", 16u, 4u, &fs);
+    REQUIRE_MESSAGE(ad_res.ok(), ad_res.status().to_string());
+    const auto& ad = ad_res.value();
+    CHECK(ad.valid());
+    CHECK(ad.has_iter(0u));
+    CHECK(ad.has_iter(1u));
+    CHECK(ad.has_iter(2u));
+    CHECK_FALSE(ad.has_iter(3u));
+    CHECK(ad.uses_input_mix());
+    CHECK(ad.required_vram_bytes() > 0u);
+    CHECK(ad.spec().loop_start == 1u);
+    CHECK(ad.spec().loop_end == 3u);
+    CHECK(ad.spec().loop_count == 2u);
+    CHECK(ad.spec().max_loop_count == 4u);
+    CHECK(ad.spec().kv_mode == LoopKvMode::PerIter);
+    CHECK(ad.spec().input_mix_alpha == doctest::Approx(0.25f));
+    CHECK(ad.spec().halt_threshold == doctest::Approx(0.75f));
+
+    // Resolve loop config (model + adapter + overrides)
+    LoopConfig model_lc{};
+    auto resolved = ad.resolve_loop_config(model_lc, 4u);
+    REQUIRE(resolved.ok());
+    CHECK(resolved.value().loop_start == 1u);
+    CHECK(resolved.value().loop_end == 3u);
+    CHECK(resolved.value().loop_count == 2u);
+    CHECK(resolved.value().max_loop_count == 4u);
+    CHECK(resolved.value().kv_mode == LoopKvMode::PerIter);
+
+    auto resolved_ov = ad.resolve_loop_config(model_lc, 4u, 0u, 4u, 3u, 5u, LoopKvMode::Shared);
+    REQUIRE(resolved_ov.ok());
+    CHECK(resolved_ov.value().loop_start == 0u);
+    CHECK(resolved_ov.value().loop_end == 4u);
+    CHECK(resolved_ov.value().loop_count == 3u);
+    CHECK(resolved_ov.value().max_loop_count == 5u);
+    CHECK(resolved_ov.value().kv_mode == LoopKvMode::Shared);
+
+    // Invalid resolve_loop_config (count_override=0, bad end)
+    CHECK_FALSE(ad.resolve_loop_config(model_lc, 4u, std::nullopt, std::nullopt, 0u).ok());
+    CHECK_FALSE(ad.resolve_loop_config(model_lc, 4u, 2u, 1u, 2u).ok());
+
+    // Empty/unloaded LoopAdapter default behavior & resolve_loop_config
+    LoopAdapter empty_ad{};
+    CHECK_FALSE(empty_ad.valid());
+    CHECK_FALSE(empty_ad.uses_input_mix());
+    CHECK(empty_ad.required_vram_bytes() == 0u);
+    std::vector<float> dummy_res(16u, 1.0f);
+    CHECK(empty_ad.apply_iter_cpu_f32(1u, dummy_res, dummy_res, 1u, 1e-5f).ok());
+    auto empty_res = empty_ad.resolve_loop_config(model_lc, 4u, std::nullopt, std::nullopt, 2u);
+    REQUIRE(empty_res.ok());
+    CHECK(empty_res.value().loop_start == 0u);
+    CHECK(empty_res.value().loop_end == 4u);
+    CHECK(empty_res.value().loop_count == 2u);
+
+    // CPU reference apply_iter_cpu_f32 verification + error checks
+    std::vector<float> entry(32u), res(32u);
+    for (size_t i = 0; i < 32u; ++i) {
+        entry[i] = 0.25f + 0.05f * static_cast<float>(i);
+        res[i]   = -0.5f + 0.08f * static_cast<float>(i);
+    }
+    const std::vector<float> res_before = res;
+    REQUIRE(ad.apply_iter_cpu_f32(1u, res, entry, 2u, 1e-5f).ok());
+    CHECK(res != res_before);
+    CHECK_FALSE(ad.apply_iter_cpu_f32(1u, std::span<float>(res.data(), 8u), entry, 2u, 1e-5f).ok()); // residual too small
+    CHECK_FALSE(ad.apply_iter_cpu_f32(1u, res, std::span<const float>(entry.data(), 8u), 2u, 1e-5f).ok()); // entry too small
+
+    // 2. Second synthetic variant (vector_mix=true, vector_scale=false, include_iter0=false, low_rank=0)
+    SyntheticLoopAdapterOptions sopts2 = sopts;
+    sopts2.include_iter0   = false;
+    sopts2.vector_mix      = true;
+    sopts2.vector_scale    = false;
+    sopts2.include_norm    = false;
+    sopts2.low_rank        = 0u;
+    sopts2.kv_mode         = LoopKvMode::Shared;
+    REQUIRE(write_synthetic_loop_adapter_gguf("syn_b.gguf", sopts2, &fs).ok());
+    auto ad2_res = LoopAdapter::load_from_gguf("syn_b.gguf", 16u, 4u, &fs);
+    REQUIRE(ad2_res.ok());
+    CHECK_FALSE(ad2_res.value().has_iter(0u));
+    CHECK(ad2_res.value().has_iter(1u));
+    // iter 0 is a no-op when !has_iter(0)
+    std::vector<float> r0 = res_before;
+    REQUIRE(ad2_res.value().apply_iter_cpu_f32(0u, r0, {}, 2u, 1e-5f).ok());
+    CHECK(r0 == res_before);
+    // iter 5 (beyond iters.size()) still applies global input_mix_alpha when > 0
+    std::vector<float> r5 = res_before;
+    REQUIRE(ad2_res.value().apply_iter_cpu_f32(5u, r5, entry, 2u, 1e-5f).ok());
+    CHECK(r5 != res_before);
+
+    // Invalid synthetic writer args
+    SyntheticLoopAdapterOptions bad_sopts = sopts;
+    bad_sopts.hidden_size = 0u;
+    CHECK_FALSE(write_synthetic_loop_adapter_gguf("bad.gguf", bad_sopts, &fs).ok());
+
+    // 3. F16 & BF16 tensors + bool loop.input_mixing + loop.rms_eps + ignored non-iter tensor
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_str("general.architecture", "muse-glimmer");
+        g.add_u32("muse-glimmer.embedding_length", 8u);
+        g.add_bool("loop.input_mixing", true);
+        g.add_f32("loop.rms_eps", 1e-4f);
+        std::vector<uint16_t> f16_scale(8u, f32_to_f16(1.5f));
+        std::vector<uint16_t> bf16_norm(8u, 0x3F80u); // 1.0 in BF16
+        g.add_tensor_u16("loop.iter.1.scale", {8u}, GgufQuantType::F16, f16_scale);
+        g.add_tensor_u16("loop.iter.1.norm.weight", {8u}, GgufQuantType::BF16, bf16_norm);
+        g.add_tensor_f32("unrelated.tensor", {8u}, std::vector<float>(8u, 1.0f));
+        g.add_tensor_f32("loop.iter.abc.scale", {8u}, std::vector<float>(8u, 1.0f));
+        g.add_tensor_f32("loop.iter.1.unknown_suffix", {8u}, std::vector<float>(8u, 1.0f));
+        REQUIRE(fs.write_all("f16_bf16.gguf", g.build()).ok());
+        auto r = LoopAdapter::load_from_gguf("f16_bf16.gguf", 8u, 4u, &fs);
+        REQUIRE_MESSAGE(r.ok(), r.status().to_string());
+        CHECK(r.value().spec().input_mix_alpha == doctest::Approx(1.0f));
+        CHECK(r.value().spec().rms_eps == doctest::Approx(1e-4f));
+    }
+
+    // 4. Exhaustive validation error paths
+    CHECK_FALSE(LoopAdapter::load_from_gguf("syn_a.gguf", 0u, 4u, &fs).ok());
+    CHECK_FALSE(LoopAdapter::load_from_gguf("syn_a.gguf", 16u, 0u, &fs).ok());
+    CHECK_FALSE(LoopAdapter::load_from_gguf("missing.gguf", 16u, 4u, &fs).ok());
+    CHECK_FALSE(LoopAdapter::load_from_gguf("syn_a.gguf", 32u, 4u, &fs).ok()); // hidden_size mismatch
+
+    auto check_bad_gguf = [&](const std::string& name, const MiniAdapterGguf& g, uint32_t H = 8u, uint32_t L = 4u) {
+        REQUIRE(fs.write_all(name, g.build()).ok());
+        CHECK_FALSE(LoopAdapter::load_from_gguf(name, H, L, &fs).ok());
+    };
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "model"); // Not adapter and no loop.* keys
+        check_bad_gguf("not_adapter.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_u32("loop.count", 0u);
+        check_bad_gguf("lc0.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_u32("loop.start", 3u);
+        g.add_u32("loop.end", 2u);
+        check_bad_gguf("bad_range.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_u32("loop.end", 9u);
+        check_bad_gguf("bad_end.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_u32("loop.start", 9u);
+        check_bad_gguf("bad_start.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_u32("loop.kv_mode", 1u); // Non-string
+        check_bad_gguf("bad_kvm_type.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_str("loop.kv_mode", "bogus");
+        check_bad_gguf("bad_kvm_val.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_f32("loop.input_mix_alpha", 2.0f);
+        check_bad_gguf("bad_alpha.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_f32("loop.input_mixing", -0.5f);
+        check_bad_gguf("bad_mix2.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_f32("loop.halt_threshold", 1.5f);
+        check_bad_gguf("bad_halt.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_f32("loop.rms_eps", 0.0f);
+        check_bad_gguf("bad_eps.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_tensor_f32("loop.iter.99.scale", {1u}, {1.0f}); // Exceeds kMaxLoopAdapterIters
+        check_bad_gguf("bad_iter_idx.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_tensor_f32("loop.iter.1.input_mix", {4u}, std::vector<float>(4u, 0.5f)); // Wrong dim
+        check_bad_gguf("bad_mix_dim.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_tensor_f32("loop.iter.1.scale", {4u}, std::vector<float>(4u, 1.0f)); // Wrong dim
+        check_bad_gguf("bad_scale_dim.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_tensor_f32("loop.iter.1.norm.weight", {4u}, std::vector<float>(4u, 1.0f)); // Wrong dim
+        check_bad_gguf("bad_norm_dim.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_tensor_f32("loop.iter.1.down.weight", {4u, 2u}, std::vector<float>(8u, 0.1f)); // Wrong dim[0]
+        check_bad_gguf("bad_down_dim.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_tensor_f32("loop.iter.1.up.weight", {2u, 4u}, std::vector<float>(8u, 0.1f)); // Wrong dim[1]
+        check_bad_gguf("bad_up_dim.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_tensor_f32("loop.iter.1.down.weight", {8u, 2u}, std::vector<float>(16u, 0.1f)); // Missing up.weight
+        check_bad_gguf("unpaired_down.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.add_tensor_f32("loop.iter.1.down.weight", {8u, 2u}, std::vector<float>(16u, 0.1f));
+        g.add_tensor_f32("loop.iter.1.up.weight", {4u, 8u}, std::vector<float>(32u, 0.1f)); // Rank mismatch 2 vs 4
+        check_bad_gguf("rank_mismatch.gguf", g);
+    }
+    {
+        MiniAdapterGguf g;
+        g.add_str("general.type", "adapter");
+        g.tensors.push_back(MiniAdapterGguf::Tensor{"loop.iter.1.scale", {256u}, GgufQuantType::Q4_K, std::vector<uint8_t>(144u, 0u)});
+        check_bad_gguf("unsupported_q4k.gguf", g, 256u, 4u);
+    }
+
+    // 5. Additional LoopAdapter branch coverage: vector_mix + scalar_scale + no_norm + no_low_rank +
+    //    uses_input_mix false/true + Shared count_override > max_loop_count + float loop.input_mixing + parent dir creation
+    {
+        SyntheticLoopAdapterOptions vo{};
+        vo.hidden_size     = 16u;
+        vo.loop_start      = 1u;
+        vo.loop_end        = 3u;
+        vo.loop_count      = 2u;
+        vo.max_loop_count  = 2u;
+        vo.kv_mode         = LoopKvMode::Shared;
+        vo.input_mix_alpha = 0.15f;
+        vo.halt_threshold  = 0.0f;
+        vo.num_iters       = 3u;
+        vo.include_iter0   = false;
+        vo.include_norm    = false;
+        vo.include_scale   = true;
+        vo.low_rank        = 0u;
+        vo.vector_mix      = true;
+        vo.vector_scale    = false;
+        REQUIRE(write_synthetic_loop_adapter_gguf("subdir/syn_vec_mix.gguf", vo, &fs).ok());
+        auto va_res = LoopAdapter::load_from_gguf("subdir/syn_vec_mix.gguf", 16u, 4u, &fs);
+        REQUIRE(va_res.ok());
+        const auto& va = va_res.value();
+        CHECK(va.uses_input_mix());
+        CHECK(va.required_vram_bytes() > 0u);
+        std::vector<float> res16(16u, 1.0f);
+        const std::vector<float> ent16(16u, 2.0f);
+        CHECK(va.apply_iter_cpu_f32(1u, res16, ent16, 1u, 1e-5f).ok());
+        // Per-iter input_mix tensor WITHOUT global loop.input_mix_alpha -> exercises uses_input_mix() loop!
+        MiniAdapterGguf g_per_mix;
+        g_per_mix.add_str("general.type", "adapter");
+        g_per_mix.add_tensor_f32("loop.iter.1.input_mix", {1u}, {0.25f});
+        REQUIRE(fs.write_all("per_iter_mix_only.gguf", g_per_mix.build()).ok());
+        auto pm_res = LoopAdapter::load_from_gguf("per_iter_mix_only.gguf", 8u, 4u, &fs);
+        REQUIRE(pm_res.ok());
+        CHECK(pm_res.value().uses_input_mix());
+        // Shared mode with count_override > max_loop_count auto-raises max_loop_count!
+        auto rc_shared = va.resolve_loop_config(LoopConfig{}, 4u, std::nullopt, std::nullopt, 5u);
+        REQUIRE(rc_shared.ok());
+        CHECK(rc_shared.value().loop_count == 5u);
+        CHECK(rc_shared.value().max_loop_count == 5u);
+
+        // Minimal adapter: no input_mix, no norm, no scale, no loop.start/end/count/kv_mode -> uses_input_mix() == false
+        MiniAdapterGguf gm;
+        gm.add_str("general.type", "adapter");
+        gm.add_f32("loop.input_mixing", 0.0f);
+        gm.add_f32("loop.rms_eps", 1e-6f);
+        gm.add_tensor_f32("loop.iter.1.scale", {1u}, {1.25f});
+        REQUIRE(fs.write_all("minimal_no_mix.gguf", gm.build()).ok());
+        auto mn_res = LoopAdapter::load_from_gguf("minimal_no_mix.gguf", 8u, 4u, &fs);
+        REQUIRE(mn_res.ok());
+        CHECK_FALSE(mn_res.value().uses_input_mix());
+        std::vector<float> r8(8u, 2.0f);
+        CHECK(mn_res.value().apply_iter_cpu_f32(1u, r8, {}, 1u, 1e-5f).ok());
+        CHECK(r8[0] == doctest::Approx(2.5f));
+        // Empty entry_f32 when mix active returns InvalidArgument
+        CHECK_FALSE(va.apply_iter_cpu_f32(1u, res16, {}, 1u, 1e-5f).ok());
+        // apply_iter_cpu_f32 on iter with neither weights nor mix is no-op Ok
+        CHECK(mn_res.value().apply_iter_cpu_f32(0u, r8, {}, 1u, 1e-5f).ok());
+        // resolve_loop_config inheriting all fields from model_loop_cfg when adapter leaves them unset
+        LoopConfig model_lc{};
+        model_lc.loop_start = 1u; model_lc.loop_end = 3u; model_lc.loop_count = 2u; model_lc.kv_mode = LoopKvMode::PerIter;
+        auto inherited = mn_res.value().resolve_loop_config(model_lc, 4u);
+        REQUIRE(inherited.ok());
+        CHECK(inherited.value().loop_start == 1u);
+        CHECK(inherited.value().loop_end == 3u);
+        CHECK(inherited.value().loop_count == 2u);
+
+        // Float loop.input_mixing = 0.35f + invalid synthetic options
+        MiniAdapterGguf gf;
+        gf.add_str("general.type", "adapter");
+        gf.add_f32("loop.input_mixing", 0.35f);
+        REQUIRE(fs.write_all("float_mix.gguf", gf.build()).ok());
+        auto gf_res = LoopAdapter::load_from_gguf("float_mix.gguf", 8u, 4u, &fs);
+        REQUIRE(gf_res.ok());
+        CHECK(gf_res.value().spec().input_mix_alpha == doctest::Approx(0.35f));
+
+        SyntheticLoopAdapterOptions bad_so{};
+        bad_so.hidden_size = 0u;
+        CHECK_FALSE(write_synthetic_loop_adapter_gguf("bad1.gguf", bad_so, &fs).ok());
+        bad_so.hidden_size = 16u; bad_so.loop_count = 0u;
+        CHECK_FALSE(write_synthetic_loop_adapter_gguf("bad2.gguf", bad_so, &fs).ok());
+        bad_so.loop_count = 1u; bad_so.loop_start = 3u; bad_so.loop_end = 2u;
+        CHECK_FALSE(write_synthetic_loop_adapter_gguf("bad3.gguf", bad_so, &fs).ok());
+
+        // Additional bad tensor/meta branches: unknown iter tensor, bad iter suffix, non-2D down/up, negative alpha/halt
+        MiniAdapterGguf ge1;
+        ge1.add_str("general.type", "adapter");
+        ge1.add_u32("loop.end", 0u);
+        check_bad_gguf("end0.gguf", ge1);
+
+        MiniAdapterGguf ge2;
+        ge2.add_str("general.type", "adapter");
+        ge2.add_f32("loop.input_mix_alpha", -0.1f);
+        check_bad_gguf("neg_alpha.gguf", ge2);
+
+        MiniAdapterGguf ge3;
+        ge3.add_str("general.type", "adapter");
+        ge3.add_f32("loop.halt_threshold", -0.1f);
+        check_bad_gguf("neg_halt.gguf", ge3);
+
+        MiniAdapterGguf ge4;
+        ge4.add_str("general.type", "adapter");
+        ge4.add_tensor_f32("loop.iter.1.down.weight", {8u}, std::vector<float>(8u, 0.1f)); // 1D instead of 2D
+        check_bad_gguf("down_1d.gguf", ge4);
+
+        MiniAdapterGguf ge5;
+        ge5.add_str("general.type", "adapter");
+        ge5.add_tensor_f32("loop.iter.1.up.weight", {8u}, std::vector<float>(8u, 0.1f)); // 1D instead of 2D
+        check_bad_gguf("up_1d.gguf", ge5);
+
+        MiniAdapterGguf ge6;
+        ge6.add_str("general.type", "adapter");
+        ge6.add_tensor_f32("loop.iter.1.up.weight", {2u, 8u}, std::vector<float>(16u, 0.1f)); // Unpaired up without down
+        check_bad_gguf("unpaired_up.gguf", ge6);
+
+        MiniAdapterGguf ge7;
+        ge7.add_str("general.type", "adapter");
+        ge7.add_bool("loop.input_mixing", false);
+        ge7.add_tensor_f32("other.weight", {1u}, {1.0f});              // Non-loop tensor ignored
+        ge7.add_tensor_f32("loop.iter.1", {1u}, {1.0f});               // Missing second dot ignored
+        ge7.add_tensor_f32("loop.iter..scale", {1u}, {1.0f});          // Empty index ignored
+        ge7.add_tensor_f32("loop.iter.1234567.scale", {1u}, {1.0f});   // Index > 6 digits ignored
+        ge7.add_tensor_f32("loop.iter.1.", {1u}, {1.0f});              // Empty suffix ignored
+        ge7.add_tensor_f32("loop.iter.abc.scale", {1u}, {1.0f});       // Non-numeric iter idx ignored
+        ge7.add_tensor_f32("loop.iter.1.unknown_suffix", {1u}, {1.0f}); // Unknown suffix ignored
+        REQUIRE(fs.write_all("ign_extra.gguf", ge7.build()).ok());
+        auto ge7_res = LoopAdapter::load_from_gguf("ign_extra.gguf", 8u, 4u, &fs);
+        CHECK(ge7_res.ok());
+
+        // Adapter without general.type (recognized purely via loop.* keys) + loop_end > n_layers + bad types/NaNs
+        MiniAdapterGguf ge8;
+        ge8.add_u32("loop.start", 1u);
+        ge8.add_u32("loop.end", 3u);
+        ge8.add_u32("loop.count", 2u);
+        REQUIRE(fs.write_all("no_general_type.gguf", ge8.build()).ok());
+        CHECK(LoopAdapter::load_from_gguf("no_general_type.gguf", 8u, 4u, &fs).ok());
+
+        MiniAdapterGguf ge9;
+        ge9.add_str("general.type", "adapter");
+        ge9.add_u32("loop.start", 1u);
+        ge9.add_u32("loop.end", 9u);
+        check_bad_gguf("start_lt_end_gt_layers.gguf", ge9);
+
+        MiniAdapterGguf ge10;
+        ge10.add_str("general.type", "adapter");
+        ge10.add_str("loop.input_mix_alpha", "not_a_number");
+        check_bad_gguf("str_alpha.gguf", ge10);
+
+        MiniAdapterGguf ge11;
+        ge11.add_str("general.type", "adapter");
+        ge11.add_f32("loop.input_mix_alpha", std::numeric_limits<float>::quiet_NaN());
+        check_bad_gguf("nan_alpha.gguf", ge11);
+
+        MiniAdapterGguf ge12;
+        ge12.add_str("general.type", "adapter");
+        ge12.add_str("loop.input_mixing", "not_a_number");
+        check_bad_gguf("str_mix2.gguf", ge12);
+
+        MiniAdapterGguf ge13;
+        ge13.add_str("general.type", "adapter");
+        ge13.add_f32("loop.input_mixing", 2.0f);
+        check_bad_gguf("gt1_mix2.gguf", ge13);
+
+        MiniAdapterGguf ge14;
+        ge14.add_str("general.type", "adapter");
+        ge14.add_str("loop.halt_threshold", "not_a_number");
+        check_bad_gguf("str_halt.gguf", ge14);
+
+        MiniAdapterGguf ge15;
+        ge15.add_str("general.type", "adapter");
+        ge15.add_f32("loop.halt_threshold", std::numeric_limits<float>::quiet_NaN());
+        check_bad_gguf("nan_halt.gguf", ge15);
+
+        MiniAdapterGguf ge16;
+        ge16.add_str("general.type", "adapter");
+        ge16.add_str("loop.rms_eps", "not_a_number");
+        check_bad_gguf("str_eps.gguf", ge16);
+
+        MiniAdapterGguf ge17;
+        ge17.add_str("general.type", "adapter");
+        ge17.add_f32("loop.rms_eps", std::numeric_limits<float>::quiet_NaN());
+        check_bad_gguf("nan_eps.gguf", ge17);
+
+        MiniAdapterGguf ge18;
+        ge18.add_str("general.type", "adapter");
+        ge18.add_tensor_f32("loop.iter.1.input_mix", {4u, 2u}, std::vector<float>(8u, 0.1f)); // 2D input_mix
+        check_bad_gguf("mix_2d.gguf", ge18);
+
+        MiniAdapterGguf ge19;
+        ge19.add_str("general.type", "adapter");
+        ge19.add_tensor_f32("loop.iter.1.scale", {4u, 2u}, std::vector<float>(8u, 0.1f)); // 2D scale
+        check_bad_gguf("scale_2d.gguf", ge19);
+
+        MiniAdapterGguf ge20;
+        ge20.add_str("general.type", "adapter");
+        ge20.add_tensor_f32("loop.iter.1.norm.weight", {4u, 2u}, std::vector<float>(8u, 0.1f)); // 2D norm
+        check_bad_gguf("norm_2d.gguf", ge20);
+
+        MiniAdapterGguf ge21;
+        ge21.add_str("general.type", "adapter");
+        ge21.tensors.push_back(MiniAdapterGguf::Tensor{"loop.iter.1.input_mix", {256u}, GgufQuantType::Q4_K, std::vector<uint8_t>(144u, 0u)});
+        check_bad_gguf("q4k_mix.gguf", ge21, 256u, 4u);
+
+        MiniAdapterGguf ge22;
+        ge22.add_str("general.type", "adapter");
+        ge22.tensors.push_back(MiniAdapterGguf::Tensor{"loop.iter.1.norm.weight", {256u}, GgufQuantType::Q4_K, std::vector<uint8_t>(144u, 0u)});
+        check_bad_gguf("q4k_norm.gguf", ge22, 256u, 4u);
+
+        MiniAdapterGguf ge23;
+        ge23.add_str("general.type", "adapter");
+        ge23.tensors.push_back(MiniAdapterGguf::Tensor{"loop.iter.1.down.weight", {256u, 2u}, GgufQuantType::Q4_K, std::vector<uint8_t>(288u, 0u)});
+        check_bad_gguf("q4k_down.gguf", ge23, 256u, 4u);
+
+        MiniAdapterGguf ge24;
+        ge24.add_str("general.type", "adapter");
+        ge24.tensors.push_back(MiniAdapterGguf::Tensor{"loop.iter.1.up.weight", {256u, 256u}, GgufQuantType::Q4_K, std::vector<uint8_t>(256u * 144u, 0u)});
+        check_bad_gguf("q4k_up.gguf", ge24, 256u, 4u);
+
+        // Real filesystem default path (fs == nullptr) round-trip
+        const auto disk_tmp = std::filesystem::temp_directory_path() / "valinor_wp1b5_adapter_disk_cov.gguf";
+        REQUIRE(write_synthetic_loop_adapter_gguf(disk_tmp, vo, nullptr).ok());
+        CHECK(LoopAdapter::load_from_gguf(disk_tmp, 16u, 4u, nullptr).ok());
+        std::error_code rm_ec;
+        std::filesystem::remove(disk_tmp, rm_ec);
+    }
+
+    // 6. launch_loop_iter_condition Zone 1 dispatch validation
+    {
+        HipStream dummy_stream{};
+        LoopIterConditionParams p{};
+        CHECK_FALSE(launch_loop_iter_condition(dummy_stream, p).ok()); // null residual / T=0 / H=0
+        float f_dummy = 0.0f;
+        p.residual_f32 = &f_dummy;
+        p.T = 1u;
+        p.H = 16u;
+        p.down_w_f32 = &f_dummy;
+        p.up_w_f32   = &f_dummy;
+        p.rank       = 4u;
+        CHECK_FALSE(launch_loop_iter_condition(dummy_stream, p).ok()); // missing scratch_x_f32
+        p.scratch_x_f32 = &f_dummy;
+        p.mix_vec_f32   = &f_dummy;
+        CHECK_FALSE(launch_loop_iter_condition(dummy_stream, p).ok()); // missing entry_f32 when mix active
     }
 }

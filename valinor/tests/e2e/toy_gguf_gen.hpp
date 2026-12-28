@@ -3,6 +3,7 @@
 #include "valinor/core/result.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
+#include "valinor/engine/loop_adapter.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -82,7 +83,8 @@ struct ToyDFlash2Config {
     std::span<const int32_t> tokens,
     const std::optional<engine::LoopConfig>& loop_override = std::nullopt,
     engine::kernels::KvDtype kv_k_dtype = engine::kernels::KvDtype::Unknown,
-    engine::kernels::KvDtype kv_v_dtype = engine::kernels::KvDtype::Unknown);
+    engine::kernels::KvDtype kv_v_dtype = engine::kernels::KvDtype::Unknown,
+    const engine::LoopAdapter* loop_adapter = nullptr);
 
 // Autoregressive greedy decode using the exact FP64 CPU reference.
 [[nodiscard]] core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
@@ -92,6 +94,7 @@ struct ToyDFlash2Config {
     std::vector<float>* out_first_step_logits = nullptr,
     const std::optional<engine::LoopConfig>& loop_override = std::nullopt,
     engine::kernels::KvDtype kv_k_dtype = engine::kernels::KvDtype::Unknown,
-    engine::kernels::KvDtype kv_v_dtype = engine::kernels::KvDtype::Unknown);
+    engine::kernels::KvDtype kv_v_dtype = engine::kernels::KvDtype::Unknown,
+    const engine::LoopAdapter* loop_adapter = nullptr);
 
 } // namespace valinor::test_e2e

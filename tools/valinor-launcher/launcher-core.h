@@ -23,6 +23,7 @@ struct LauncherConfig {
     std::string draft_path;
     std::string vocab_path;
     std::string mmproj_path;
+    std::string loop_adapter_path;
 
     // Core settings (main panel)
     bool        autopilot   = true;
@@ -60,6 +61,11 @@ struct LauncherConfig {
     int         moe_tail_skip        = -1;     // -1=Auto, 0=Off, 1..16
     std::string cpu_moe              = "auto"; // "auto", "on", "off"
     int         decode_deadline_ms   = -1;     // -1=Auto, 0=Off, >0 ms (hot-reloadable!)
+    int         loop_count           = 0;      // 0=Auto/Model default, >=1 explicit (hot-reloadable!)
+    int         loop_start           = -1;     // -1=Auto, >=0 explicit start layer
+    int         loop_end             = -1;     // -1=Auto, >0 explicit end layer (exclusive)
+    std::string loop_kv_mode         = "auto"; // "auto", "shared", "per_iter"
+    int         idle_unload_sec      = 0;      // 0=Off, >0 auto-unload idle TTL seconds (hot-reloadable!)
     bool        mlock                = false;
     bool        no_mmap              = false;
 
@@ -219,6 +225,8 @@ private:
     int                        launched_boot_draft_nmax_ = -1;
     std::string                launched_engine_  = "classic";
     std::string                active_engine_;   // Confirmed via /health or /api/snapshot ("classic" | "valinor-native")
+    int                        active_loop_count_   = 1;
+    bool                       active_model_loaded_ = false;
     LauncherAppSettings        settings_;
     std::string                active_profile_;
     std::vector<std::string>   profile_names_;

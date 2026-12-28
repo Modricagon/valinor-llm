@@ -546,6 +546,131 @@ TEST_CASE("Multi-shard GGUF discovery, summary extraction, looping, drafter meta
     }
 }
 
+TEST_CASE("WP1B.5 GgufLoopMetadata: canonical loop.* and Dory2-style <arch>.* fallback keys") {
+    TempDirGuard tmp("valinor_test_gguf_loop_meta");
+    RealFileSystem fs;
+
+    // 1. Architecture-prefixed Dory2-style keys (<arch>.num_loops, recurrent_kv_cache_mode="per_loop", etc.)
+    {
+        GgufBuilder b(3);
+        b.add_string("general.architecture", "dory2");
+        b.add_string("general.type", "model");
+        b.add_scalar<uint32_t>("dory2.block_count", GgufValueType::Uint32, 16);
+        b.add_scalar<uint32_t>("dory2.embedding_length", GgufValueType::Uint32, 2048);
+        b.add_scalar<uint32_t>("dory2.loop_start", GgufValueType::Uint32, 4);
+        b.add_scalar<uint32_t>("dory2.loop_end", GgufValueType::Uint32, 12);
+        b.add_scalar<uint32_t>("dory2.num_loops", GgufValueType::Uint32, 3);
+        b.add_scalar<uint32_t>("dory2.loop_conditioning.max_loops", GgufValueType::Uint32, 6);
+        b.add_string("dory2.recurrent_kv_cache_mode", "per_loop");
+        b.add_bool("dory2.loop_input_mixing", true);
+        b.add_scalar<uint32_t>("dory2.loop_conditioning.dim", GgufValueType::Uint32, 128);
+        b.add_scalar<float>("dory2.loop_halt_threshold", GgufValueType::Float32, 0.85f);
+
+        const auto p = tmp.dir / "dory2_loop.gguf";
+        REQUIRE(fs.write_all(p, b.build()).ok());
+        auto sum_res = read_gguf_summary(p);
+        REQUIRE(sum_res.ok());
+        const auto& s = sum_res.value();
+        CHECK(s.general_type == "model");
+        CHECK(s.has_loop_metadata);
+        CHECK(s.loop.present);
+        CHECK(s.loop.start == 4u);
+        CHECK(s.loop.end == 12u);
+        CHECK(s.loop.count == 3u);
+        CHECK(s.loop.max_count == 6u);
+        CHECK(s.loop.kv_mode == "per_iter");
+        CHECK(s.loop.has_input_mixing);
+        CHECK(s.loop.input_mixing == doctest::Approx(1.0f));
+        CHECK(s.loop.conditioning_dim == 128u);
+        CHECK(s.loop.halt_threshold == doctest::Approx(0.85f));
+        // Mirrored legacy summary fields stay in sync
+        CHECK(s.loop_start == 4u);
+        CHECK(s.loop_end == 12u);
+        CHECK(s.loop_default_count == 3u);
+        CHECK(s.loop_kv_mode == "per_iter");
+    }
+
+    // 2. Canonical loop.* keys take precedence over <arch>.* + float input_mixing + shared mode
+    {
+        GgufBuilder b(3);
+        b.add_string("general.architecture", "muse-glimmer");
+        b.add_string("general.type", "adapter");
+        b.add_scalar<uint32_t>("muse-glimmer.num_loops", GgufValueType::Uint32, 2);
+        b.add_scalar<uint32_t>("muse-glimmer.max_loops", GgufValueType::Uint32, 4);
+        b.add_string("muse-glimmer.loop_kv_mode", "per-loop");
+        b.add_scalar<uint32_t>("muse-glimmer.loop_conditioning_dim", GgufValueType::Uint32, 32);
+        b.add_scalar<uint32_t>("loop.start", GgufValueType::Uint32, 24);
+        b.add_scalar<uint32_t>("loop.end", GgufValueType::Uint32, 28);
+        b.add_scalar<uint32_t>("loop.count", GgufValueType::Uint32, 4);
+        b.add_scalar<uint32_t>("loop.max_count", GgufValueType::Uint32, 8);
+        b.add_string("loop.kv_mode", "SHARED");
+        b.add_scalar<float>("loop.input_mixing", GgufValueType::Float32, 0.35f);
+        b.add_scalar<uint32_t>("loop.conditioning_dim", GgufValueType::Uint32, 64);
+        b.add_scalar<float>("loop.halt_threshold", GgufValueType::Float32, 0.5f);
+
+        const auto p = tmp.dir / "canon_loop.gguf";
+        REQUIRE(fs.write_all(p, b.build()).ok());
+        auto sum_res = read_gguf_summary(p);
+        REQUIRE(sum_res.ok());
+        const auto& s = sum_res.value();
+        CHECK(s.general_type == "adapter");
+        CHECK(s.loop.present);
+        CHECK(s.loop.start == 24u);
+        CHECK(s.loop.end == 28u);
+        CHECK(s.loop.count == 4u);
+        CHECK(s.loop.max_count == 8u);
+        CHECK(s.loop.kv_mode == "shared");
+        CHECK(s.loop.has_input_mixing);
+        CHECK(s.loop.input_mixing == doctest::Approx(0.35f));
+        CHECK(s.loop.conditioning_dim == 64u);
+        CHECK(s.loop.halt_threshold == doctest::Approx(0.5f));
+    }
+
+    // 3. Fallback when only <arch>.num_loops & <arch>.block_count present (defaults loop range to [0, block_count))
+    //    and <arch>.loop_input_mixing float + <arch>.loop_kv_mode + <arch>.max_loops
+    {
+        GgufBuilder b(3);
+        b.add_string("general.architecture", "dory2");
+        b.add_scalar<uint32_t>("dory2.block_count", GgufValueType::Uint32, 8);
+        b.add_scalar<uint32_t>("dory2.num_loops", GgufValueType::Uint32, 2);
+        b.add_scalar<uint32_t>("dory2.max_loops", GgufValueType::Uint32, 5);
+        b.add_string("dory2.loop_kv_mode", "shared");
+        b.add_scalar<float>("dory2.loop_input_mixing", GgufValueType::Float32, 0.2f);
+        b.add_scalar<uint32_t>("dory2.loop_conditioning_dim", GgufValueType::Uint32, 16);
+
+        const auto p = tmp.dir / "dory2_minimal.gguf";
+        REQUIRE(fs.write_all(p, b.build()).ok());
+        auto sum_res = read_gguf_summary(p);
+        REQUIRE(sum_res.ok());
+        const auto& s = sum_res.value();
+        CHECK(s.loop.present);
+        CHECK(s.loop.start == 0u);
+        CHECK(s.loop.end == 8u);
+        CHECK(s.loop.count == 2u);
+        CHECK(s.loop.max_count == 5u);
+        CHECK(s.loop.kv_mode == "shared");
+        CHECK(s.loop.has_input_mixing);
+        CHECK(s.loop.input_mixing == doctest::Approx(0.2f));
+        CHECK(s.loop.conditioning_dim == 16u);
+    }
+
+    // 4. Canonical bool loop.input_mixing = false & unknown kv_mode fallback
+    {
+        GgufBuilder b(3);
+        b.add_string("general.architecture", "llama");
+        b.add_bool("loop.input_mixing", false);
+        b.add_string("loop.kv_mode", "custom_mode");
+        const auto p = tmp.dir / "canon_bool_false.gguf";
+        REQUIRE(fs.write_all(p, b.build()).ok());
+        auto sum_res = read_gguf_summary(p);
+        REQUIRE(sum_res.ok());
+        CHECK(sum_res.value().loop.present);
+        CHECK_FALSE(sum_res.value().loop.has_input_mixing);
+        CHECK(sum_res.value().loop.input_mixing == doctest::Approx(0.0f));
+        CHECK(sum_res.value().loop.kv_mode == "custom_mode");
+    }
+}
+
 TEST_CASE("GGUF corrupt, truncated, bad-magic, deep-nesting, and overflow rejection") {
     TempDirGuard tmp("valinor_test_gguf_corrupt");
     RealFileSystem fs;

@@ -1175,13 +1175,24 @@ ConversationCacheManager::~ConversationCacheManager() {
 }
 
 core::Status ConversationCacheManager::initialize(const engine::kv::KvCacheFingerprint& fp) {
+    ram_pool_.clear();
+    prewarmed_count_.store(0u, std::memory_order_release);
     fp_ = fp;
     if (auto st = disk_store_.initialize(fp_); !st.ok()) {
+        initialized_ = false;
         return st;
     }
     (void)learner_.load(fp_);
     initialized_ = true;
     return core::Status::Ok();
+}
+
+void ConversationCacheManager::detach_model() {
+    (void)disk_store_.flush(cfg_.disk_flush_timeout_ms);
+    ram_pool_.clear();
+    prewarmed_count_.store(0u, std::memory_order_release);
+    fp_          = {};
+    initialized_ = false;
 }
 
 void ConversationCacheManager::start() {

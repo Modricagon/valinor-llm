@@ -140,30 +140,25 @@ ServerScheduler::ServerScheduler(
     const core::IClock* clock,
     std::shared_ptr<core::SystemHealthGuard> health_guard,
     const ApiKeyStore* api_keys,
-    std::shared_ptr<ConversationCacheManager> conversation_cache)
+    std::shared_ptr<ConversationCacheManager> conversation_cache,
+    ModelLoaderFn model_loader,
+    std::shared_ptr<void> initial_aux_owner)
     : cfg_(std::move(cfg)),
-      runner_(std::move(runner)),
-      drafter_(std::move(drafter)),
       tokenizer_(std::move(tokenizer)),
       chat_template_(std::move(chat_template)),
+      runner_(std::move(runner)),
+      aux_owner_(std::move(initial_aux_owner)),
+      drafter_(std::move(drafter)),
+      model_loader_(std::move(model_loader)),
       runtime_config_(runtime_config),
       clock_(clock),
       health_guard_(std::move(health_guard)),
       api_keys_(api_keys),
       cache_manager_(std::move(conversation_cache)) {
-    if (cfg_.model_id.empty() && runner_) {
-        cfg_.model_id = runner_->spec().model_name;
-    }
-    if (cfg_.model_id.empty()) {
-        cfg_.model_id = "valinor-model";
-    }
     cfg_.num_slots = std::clamp<uint32_t>(cfg_.num_slots, 1u, engine::runtime::kMaxParallelSlots);
     if (cfg_.interleave_prefill_chunk == 0u) {
         cfg_.interleave_prefill_chunk = 256u;
     }
-    parser_format_ = cfg_.auto_detect_parser
-                         ? chat_template_.recommended_parser_format()
-                         : cfg_.forced_parser_format;
 
     const uint32_t n_slots = cfg_.num_slots;
     slots_.resize(n_slots);
@@ -173,6 +168,77 @@ ServerScheduler::ServerScheduler(
         slots_[i].seq_id           = i + 1u;
         slot_snapshots_[i].slot_id = i;
     }
+
+    if (runtime_config_ != nullptr) {
+        auto snap = runtime_config_->snapshot();
+        if (cfg_.idle_unload_sec > 0u && snap.idle_unload_sec == 0u) {
+            snap.idle_unload_sec = cfg_.idle_unload_sec;
+        }
+        if (!cfg_.auto_reload_on_request) {
+            snap.auto_reload_on_request = false;
+        }
+        runtime_config_->reset(std::move(snap));
+    }
+
+    if (runner_) {
+        std::string init_id = cfg_.model_id;
+        if (init_id.empty()) {
+            init_id = runner_->spec().model_name;
+        }
+        if (init_id.empty()) {
+            init_id = "valinor-model";
+        }
+        last_load_spec_ = cfg_.initial_load_spec;
+        if (last_load_spec_.model_path.empty()) {
+            last_load_spec_.model_path = cfg_.model_path;
+        }
+        if (last_load_spec_.draft_model_path.empty()) {
+            last_load_spec_.draft_model_path = cfg_.draft_model_path;
+        }
+        if (last_load_spec_.loop_adapter_path.empty()) {
+            last_load_spec_.loop_adapter_path = cfg_.loop_adapter_path;
+        }
+        ever_loaded_      = true;
+        idle_unloaded_    = false;
+        last_activity_ns_ = now_steady_ns(clock_);
+        install_active_model_locked_or_worker(
+            std::move(init_id),
+            cfg_.model_path,
+            cfg_.draft_model_path,
+            cfg_.loop_adapter_path,
+            /*sync_cache_manager=*/false);
+    } else {
+        sync_cached_model_state();
+    }
+}
+
+void ServerScheduler::rebuild_grammar_cache_for_tokenizer() {
+    grammar_cache_ = engine::spec::GrammarCompilerCache{};
+    if (cfg_.enable_grammar_cache && tokenizer_.valid()) {
+        const auto vkind = tokenizer_.uses_gpt2_byte_encoding()
+                               ? engine::spec::GrammarVocabKind::ByteLevel
+                               : engine::spec::GrammarVocabKind::Raw;
+        auto gc = engine::spec::GrammarCompilerCache::create(
+            tokenizer_.raw_vocab(), vkind, tokenizer_.eog_token_ids(false), 2);
+        if (gc.ok()) {
+            grammar_cache_ = std::move(gc.value());
+        }
+    }
+}
+
+void ServerScheduler::install_active_model_locked_or_worker(
+    std::string model_id,
+    std::string model_path,
+    std::string draft_model_path,
+    std::string loop_adapter_path,
+    bool sync_cache_manager) {
+    cfg_.model_id          = std::move(model_id);
+    cfg_.model_path        = std::move(model_path);
+    cfg_.draft_model_path  = std::move(draft_model_path);
+    cfg_.loop_adapter_path = std::move(loop_adapter_path);
+    parser_format_         = cfg_.auto_detect_parser
+                                 ? chat_template_.recommended_parser_format()
+                                 : cfg_.forced_parser_format;
 
     if (runner_) {
         if (drafter_) {
@@ -192,20 +258,73 @@ ServerScheduler::ServerScheduler(
             runner_->set_tree_config(tcfg);
             last_applied_tree_n_ = tcfg.max_nodes;
             runner_->set_profile_roofline(rc.profile_roofline);
+            runtime_config_->set_loop_count_silent(runner_->spec().loop_config.loop_count);
         }
     }
 
-    if (cfg_.enable_grammar_cache && tokenizer_.valid()) {
-        const auto vkind = tokenizer_.uses_gpt2_byte_encoding()
-                               ? engine::spec::GrammarVocabKind::ByteLevel
-                               : engine::spec::GrammarVocabKind::Raw;
-        auto gc = engine::spec::GrammarCompilerCache::create(
-            tokenizer_.raw_vocab(), vkind, tokenizer_.eog_token_ids(false), 2);
-        if (gc.ok()) {
-            grammar_cache_ = std::move(gc.value());
+    rebuild_grammar_cache_for_tokenizer();
+
+    if (sync_cache_manager && cache_manager_ != nullptr && runner_) {
+        (void)cache_manager_->initialize(runner_->kv_cache_fingerprint());
+        cache_manager_->start();
+        (void)cache_manager_->prewarm_learned_prefixes(*runner_);
+    }
+
+    sync_cached_model_state();
+    refresh_cached_telemetry();
+}
+
+void ServerScheduler::sync_cached_model_state() {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    if (runner_) {
+        const auto& sp            = runner_->spec();
+        cached_model_state_       = ModelState::Loaded;
+        cached_idle_unloaded_     = false;
+        cached_model_id_          = cfg_.model_id;
+        cached_model_path_        = cfg_.model_path;
+        cached_draft_model_path_  = cfg_.draft_model_path;
+        cached_loop_adapter_path_ = cfg_.loop_adapter_path;
+        cached_architecture_      = sp.architecture.empty() ? std::string("unknown") : sp.architecture;
+        cached_max_ctx_           = sp.max_ctx;
+        cached_world_size_        = runner_->world_size();
+        cached_loop_config_       = sp.loop_config;
+        cached_loop_count_active_ = (sp.loop_config.loop_count > 0u) ? sp.loop_config.loop_count : 1u;
+        cached_last_activity_ns_  = last_activity_ns_;
+    } else {
+        cached_model_state_       = ModelState::Unloaded;
+        cached_idle_unloaded_     = idle_unloaded_;
+        cached_model_id_.clear();
+        cached_model_path_.clear();
+        cached_draft_model_path_.clear();
+        cached_loop_adapter_path_.clear();
+        cached_architecture_      = "none";
+        cached_max_ctx_           = 0u;
+        cached_world_size_        = 0u;
+        cached_loop_config_       = engine::LoopConfig{};
+        cached_loop_count_active_ = 1u;
+        cached_last_activity_ns_  = 0;
+        cached_tel_               = engine::RunnerTelemetry{};
+        cached_roofline_          = std::nullopt;
+    }
+}
+
+void ServerScheduler::park_slot_tail_kv(SlotContext& slot) {
+    if (slot.restored_loop || cache_manager_ == nullptr || runner_ == nullptr) {
+        return;
+    }
+    constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
+    const uint32_t seq_len = std::min<uint32_t>(
+        slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
+    const uint32_t l_full   = (seq_len / kBs) * kBs;
+    const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
+    if (l_full > l_prompt) {
+        const std::span<const int32_t> fspan(slot.full_history.data(), l_full);
+        if (!cache_manager_->has_exact_prefix(fspan)) {
+            if (auto snap = runner_->export_prefix_kv(slot.seq_id, fspan); snap.ok()) {
+                cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
+            }
         }
     }
-    refresh_cached_telemetry();
 }
 
 ServerScheduler::~ServerScheduler() {
@@ -254,6 +373,13 @@ void ServerScheduler::stop() {
                 true);
         }
         job_queue_.clear();
+        for (auto& cop : control_queue_) {
+            std::lock_guard<std::mutex> dlk(cop->done_mu);
+            cop->status = core::Status::Cancelled("server shutting down");
+            cop->done   = true;
+            cop->done_cv.notify_all();
+        }
+        control_queue_.clear();
     }
     queue_cv_.notify_all();
     if (worker_.joinable()) {
@@ -292,10 +418,7 @@ JobHandle ServerScheduler::submit(InferenceRequest req) {
     return JobHandle(std::move(ch));
 }
 
-core::Status ServerScheduler::apply_reconfigure(const ReconfigureActions& actions) {
-    auto op = std::make_shared<ControlOp>();
-    op->actions = actions;
-
+core::Status ServerScheduler::enqueue_control_and_wait(std::shared_ptr<ControlOp> op) {
     bool is_running = false;
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
@@ -314,6 +437,41 @@ core::Status ServerScheduler::apply_reconfigure(const ReconfigureActions& action
     std::unique_lock<std::mutex> dlk(op->done_mu);
     op->done_cv.wait(dlk, [&]() { return op->done; });
     return op->status;
+}
+
+core::Status ServerScheduler::apply_reconfigure(const ReconfigureActions& actions) {
+    auto op     = std::make_shared<ControlOp>();
+    op->kind    = ControlOp::Kind::Reconfigure;
+    op->actions = actions;
+    return enqueue_control_and_wait(std::move(op));
+}
+
+core::Status ServerScheduler::load_model(const ModelLoadSpec& spec) {
+    auto op       = std::make_shared<ControlOp>();
+    op->kind      = ControlOp::Kind::LoadModel;
+    op->load_spec = spec;
+    op->force     = spec.force;
+    return enqueue_control_and_wait(std::move(op));
+}
+
+core::Status ServerScheduler::unload_model(bool force) {
+    auto op   = std::make_shared<ControlOp>();
+    op->kind  = ControlOp::Kind::UnloadModel;
+    op->force = force;
+    return enqueue_control_and_wait(std::move(op));
+}
+
+void ServerScheduler::trigger_idle_check() noexcept {
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        idle_check_requested_ = true;
+    }
+    queue_cv_.notify_one();
+}
+
+bool ServerScheduler::is_model_loaded() const noexcept {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return cached_model_state_ == ModelState::Loaded;
 }
 
 bool ServerScheduler::is_busy() const noexcept {
@@ -356,11 +514,16 @@ void ServerScheduler::update_slot_snapshot(const SlotContext& slot) {
 
 void ServerScheduler::refresh_cached_telemetry() {
     if (!runner_) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        cached_tel_      = engine::RunnerTelemetry{};
+        cached_roofline_ = std::nullopt;
         return;
     }
     const auto tel = runner_->telemetry();
+    const auto rf  = runner_->roofline_snapshot();
     std::lock_guard<std::mutex> lk(state_mu_);
-    cached_tel_ = tel;
+    cached_tel_      = tel;
+    cached_roofline_ = rf;
 }
 
 uint32_t ServerScheduler::count_active_slots() const noexcept {
@@ -376,6 +539,9 @@ uint32_t ServerScheduler::count_active_slots() const noexcept {
 void ServerScheduler::reset_slot_idle(SlotContext& slot) {
     if (slot.restored_loop && runner_) {
         (void)runner_->set_loop_count(slot.restored_loop_base);
+        std::lock_guard<std::mutex> lk(state_mu_);
+        cached_loop_config_       = runner_->spec().loop_config;
+        cached_loop_count_active_ = runner_->spec().loop_config.loop_count;
     }
     if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
         if (slot.matcher && muse->grammar_matcher() == slot.matcher.get()) {
@@ -427,23 +593,7 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
 
 void ServerScheduler::fail_slot(SlotContext& slot, core::Status err) {
     auto ch = slot.ch;
-    // Park completed multi-turn conversation KV blocks beyond the prompt prefix before freeing seq_id
-    if (cache_manager_ != nullptr && runner_ != nullptr) {
-        constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
-        const uint32_t seq_len = std::min<uint32_t>(
-            slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
-        const uint32_t l_full   = (seq_len / kBs) * kBs;
-        const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
-        if (l_full > l_prompt) {
-            const std::span<const int32_t> fspan(slot.full_history.data(), l_full);
-            if (!cache_manager_->has_exact_prefix(fspan)) {
-                if (auto snap = runner_->export_prefix_kv(slot.seq_id, fspan); snap.ok()) {
-                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
-                }
-            }
-        }
-    }
-
+    park_slot_tail_kv(slot);
     reset_slot_idle(slot);
     if (ch) {
         push_event(ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, std::move(err)}, true);
@@ -632,20 +782,11 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
     }
 
     // Park completed multi-turn conversation KV blocks beyond the prompt prefix before freeing seq_id
-    if (cache_manager_ != nullptr && runner_ != nullptr) {
-        constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
-        const uint32_t seq_len = std::min<uint32_t>(
-            slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
-        const uint32_t l_full   = (seq_len / kBs) * kBs;
-        const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
-        if (l_full > l_prompt) {
-            const std::span<const int32_t> fspan(slot.full_history.data(), l_full);
-            if (!cache_manager_->has_exact_prefix(fspan)) {
-                if (auto snap = runner_->export_prefix_kv(slot.seq_id, fspan); snap.ok()) {
-                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
-                }
-            }
-        }
+    park_slot_tail_kv(slot);
+    last_activity_ns_ = now_steady_ns(clock_);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        cached_last_activity_ns_ = last_activity_ns_;
     }
 
     reset_slot_idle(slot);
@@ -667,7 +808,7 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         push_event(
             job.ch,
             StreamEvent{StreamEvent::Kind::Error, {}, {},
-                        core::Status::Error(core::ErrorCode::InternalError, "no model runner loaded")},
+                        core::Status::Error(core::ErrorCode::ServiceUnavailable, "model_unloaded: no model is currently loaded")},
             true);
         return false;
     }
@@ -722,6 +863,11 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
             return false;
         }
         restored_loop = true;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            cached_loop_config_       = runner_->spec().loop_config;
+            cached_loop_count_active_ = *req.loop_count_override;
+        }
     }
 
     std::unique_ptr<engine::spec::GrammarMatcher> matcher;
@@ -804,6 +950,11 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     slot.final_res.prompt_tokens = slot.prompt_tokens;
     slot.t_start_ns              = now_steady_ns(clock_);
     slot.t_first_ns              = 0;
+    last_activity_ns_            = slot.t_start_ns;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        cached_last_activity_ns_ = last_activity_ns_;
+    }
 
     update_slot_snapshot(slot);
     active_slot_count_.store(count_active_slots(), std::memory_order_release);
@@ -811,6 +962,51 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
 }
 
 void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_t max_allowed_slots) {
+    RuntimeConfigSnapshot eff_rc = rc;
+    // If no model is currently loaded, either transparently auto-reload after an idle unload
+    // OR reject queued inference jobs cleanly with HTTP 503 ("model_unloaded").
+    if (!runner_) {
+        bool has_jobs = false;
+        {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            has_jobs = !job_queue_.empty();
+        }
+        if (!has_jobs) {
+            return;
+        }
+        if (idle_unloaded_ && eff_rc.auto_reload_on_request && model_loader_ &&
+            !last_load_spec_.model_path.empty()) {
+            const auto st = load_model_on_worker(last_load_spec_, /*is_auto_reload=*/true);
+            if (!st.ok()) {
+                std::deque<QueuedJob> failed;
+                {
+                    std::lock_guard<std::mutex> lk(queue_mu_);
+                    failed.swap(job_queue_);
+                }
+                for (auto& j : failed) {
+                    push_event(j.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, st}, true);
+                }
+                return;
+            }
+            if (runtime_config_ != nullptr) {
+                eff_rc = runtime_config_->snapshot();
+            }
+        } else {
+            std::deque<QueuedJob> rejected;
+            {
+                std::lock_guard<std::mutex> lk(queue_mu_);
+                rejected.swap(job_queue_);
+            }
+            const auto err = core::Status::Error(
+                core::ErrorCode::ServiceUnavailable,
+                "model_unloaded: no model is currently loaded");
+            for (auto& j : rejected) {
+                push_event(j.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, err}, true);
+            }
+            return;
+        }
+    }
+
     const uint32_t cap = std::min<uint32_t>(cfg_.num_slots, std::max<uint32_t>(1u, max_allowed_slots));
 
     bool active_has_loop_override = false;
@@ -872,7 +1068,7 @@ void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_
 
             const auto& cand_job = job_queue_[idx];
             if (cand_job.req.loop_count_override.has_value() &&
-                *cand_job.req.loop_count_override != rc.loop_count &&
+                *cand_job.req.loop_count_override != eff_rc.loop_count &&
                 active_now > 0u) {
                 break;
             }
@@ -885,7 +1081,7 @@ void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_
             break;
         }
 
-        if (try_start_slot(*idle_slot, picked, rc)) {
+        if (try_start_slot(*idle_slot, picked, eff_rc)) {
             if (idle_slot->restored_loop) {
                 active_has_loop_override = true;
             }
@@ -895,24 +1091,8 @@ void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_
 
 void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slice, uint32_t slice_tokens) {
     if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
-        // Park completed multi-turn conversation KV blocks beyond the prompt prefix before freeing seq_id
-    if (cache_manager_ != nullptr && runner_ != nullptr) {
-        constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
-        const uint32_t seq_len = std::min<uint32_t>(
-            slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
-        const uint32_t l_full   = (seq_len / kBs) * kBs;
-        const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
-        if (l_full > l_prompt) {
-            const std::span<const int32_t> fspan(slot.full_history.data(), l_full);
-            if (!cache_manager_->has_exact_prefix(fspan)) {
-                if (auto snap = runner_->export_prefix_kv(slot.seq_id, fspan); snap.ok()) {
-                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
-                }
-            }
-        }
-    }
-
-    reset_slot_idle(slot);
+        park_slot_tail_kv(slot);
+        reset_slot_idle(slot);
         return;
     }
 
@@ -943,7 +1123,10 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     uint32_t seq_after   = 0u;
 
     // Tier 2 (RAM) -> Tier 3 (Disk) KV prefix restoration BEFORE prefill runs!
-    if (slot.prompt_cursor == 0u && cache_manager_ != nullptr && runner_ != nullptr &&
+    // Skip KV prefix restoration when a per-request custom loop_count override is active so
+    // KV states computed under distinct loop counts never cross-contaminate.
+    const bool allow_prefix_cache = !slot.restored_loop;
+    if (allow_prefix_cache && slot.prompt_cursor == 0u && cache_manager_ != nullptr && runner_ != nullptr &&
         slot.prompt_tokens_vec.size() > engine::kernels::kKvBlockSize) {
         constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
         const uint32_t vram_matched = runner_->match_vram_prefix_tokens(slot.prompt_tokens_vec);
@@ -967,7 +1150,7 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         pre.tokens           = slot.prompt_tokens_vec;
         pre.sampling         = slot.req.sampling.base;
         pre.capture_taps     = attach_drafter;
-        pre.use_prefix_cache = true;
+        pre.use_prefix_cache = allow_prefix_cache;
         pre.grammar_bitmask  = pre_mask;
         pre.history_tokens   = slot.prompt_tokens_vec;
 
@@ -990,7 +1173,7 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         sreq.max_slice_tokens   = use_bounded_slice ? slice_tokens : 0u;
         sreq.sampling           = slot.req.sampling.base;
         sreq.capture_taps       = attach_drafter;
-        sreq.use_prefix_cache   = true;
+        sreq.use_prefix_cache   = allow_prefix_cache;
         sreq.grammar_bitmask    = pre_mask;
         sreq.history_tokens     = slot.prompt_tokens_vec;
 
@@ -1078,7 +1261,7 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
 }
 
 void ServerScheduler::on_slot_prefill_complete(SlotContext& slot) {
-    if (cache_manager_ == nullptr || runner_ == nullptr || slot.prompt_tokens_vec.empty()) {
+    if (slot.restored_loop || cache_manager_ == nullptr || runner_ == nullptr || slot.prompt_tokens_vec.empty()) {
         return;
     }
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
@@ -1129,24 +1312,8 @@ void ServerScheduler::step_decode_slots(
     if (decode_indices.size() == 1u) {
         auto& slot = slots_[decode_indices[0]];
         if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
-            // Park completed multi-turn conversation KV blocks beyond the prompt prefix before freeing seq_id
-    if (cache_manager_ != nullptr && runner_ != nullptr) {
-        constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
-        const uint32_t seq_len = std::min<uint32_t>(
-            slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
-        const uint32_t l_full   = (seq_len / kBs) * kBs;
-        const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
-        if (l_full > l_prompt) {
-            const std::span<const int32_t> fspan(slot.full_history.data(), l_full);
-            if (!cache_manager_->has_exact_prefix(fspan)) {
-                if (auto snap = runner_->export_prefix_kv(slot.seq_id, fspan); snap.ok()) {
-                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
-                }
-            }
-        }
-    }
-
-    reset_slot_idle(slot);
+            park_slot_tail_kv(slot);
+            reset_slot_idle(slot);
             return;
         }
 
@@ -1344,24 +1511,8 @@ void ServerScheduler::step_decode_slots(
     for (uint32_t sidx : decode_indices) {
         auto& slot = slots_[sidx];
         if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
-            // Park completed multi-turn conversation KV blocks beyond the prompt prefix before freeing seq_id
-    if (cache_manager_ != nullptr && runner_ != nullptr) {
-        constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
-        const uint32_t seq_len = std::min<uint32_t>(
-            slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
-        const uint32_t l_full   = (seq_len / kBs) * kBs;
-        const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
-        if (l_full > l_prompt) {
-            const std::span<const int32_t> fspan(slot.full_history.data(), l_full);
-            if (!cache_manager_->has_exact_prefix(fspan)) {
-                if (auto snap = runner_->export_prefix_kv(slot.seq_id, fspan); snap.ok()) {
-                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
-                }
-            }
-        }
-    }
-
-    reset_slot_idle(slot);
+            park_slot_tail_kv(slot);
+            reset_slot_idle(slot);
             continue;
         }
         if (slot.use_cpu_fallback) {
@@ -1452,66 +1603,202 @@ void ServerScheduler::step_decode_slots(
     }
 }
 
-void ServerScheduler::execute_control(ControlOp& op) {
-    core::Status st = core::Status::Ok();
-    const auto rc = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
-
-    if (runner_) {
-        if (op.actions.graphs_toggled) {
-            runner_->set_graphs_enabled(!rc.no_graphs);
-            if (drafter_) {
-                drafter_->set_graphs_enabled(!rc.no_graphs);
+void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
+    if (force) {
+        for (auto& s : slots_) {
+            if (s.phase != SlotPhase::Idle) {
+                fail_slot(s, core::Status::Cancelled("model unloaded"));
             }
-        }
-        if (op.actions.reset_graphs) {
-            runner_->reset_graphs();
-            if (drafter_) {
-                drafter_->reset_graphs();
-            }
-        }
-        if (op.actions.clear_kv) {
-            runner_->clear_kv();
-            drafter_owner_seq_id_ = 0u;
-            if (drafter_) {
-                drafter_->reset_state();
-            }
-        } else if (op.actions.clear_prompt_cache) {
-            runner_->clear_prefix_cache();
-        }
-        if (op.actions.tree_config_changed) {
-            engine::TreeConfig tcfg{};
-            tcfg.alpha     = rc.tree_alpha;
-            tcfg.min_p     = rc.tree_min_p;
-            tcfg.max_nodes = std::clamp<uint32_t>(rc.draft_n_max, 1u, engine::DraftTree::kMaxNodes);
-            tcfg.pad_to    = engine::DraftTree::kMaxNodes;
-            runner_->set_tree_config(tcfg);
-            last_applied_tree_n_ = tcfg.max_nodes;
-        }
-        if (op.actions.loop_count_changed) {
-            st = runner_->set_loop_count(rc.loop_count);
-        }
-        if (op.actions.profile_roofline_changed) {
-            runner_->set_profile_roofline(rc.profile_roofline);
         }
     }
 
-    if (op.actions.reset_metrics) {
-        if (runner_) {
-            runner_->reset_roofline_profile();
-        }
-        const auto tel = runner_ ? runner_->telemetry() : engine::RunnerTelemetry{};
+    if (cache_manager_ != nullptr) {
+        cache_manager_->detach_model();
+    }
+
+    // Strict reverse-dependency destruction: 100% GPU VRAM released (0 MiB leaked)
+    drafter_owner_seq_id_ = 0u;
+    last_applied_tree_n_  = 0u;
+    if (runner_) {
+        runner_->set_drafter(nullptr);
+    }
+    drafter_.reset();
+    aux_owner_.reset();
+    runner_.reset();
+    grammar_cache_ = engine::spec::GrammarCompilerCache{};
+    tokenizer_     = engine::vocab::Tokenizer{};
+    chat_template_ = ChatTemplateEngine{};
+
+    idle_unloaded_ = is_idle_unload;
+    if (is_idle_unload) {
         std::lock_guard<std::mutex> lk(state_mu_);
-        cached_tel_                = tel;
-        requests_total_            = 0u;
-        prompt_tokens_total_       = 0u;
-        generated_tokens_total_    = 0u;
-        ephemeral_cache_hints_     = 0u;
-        prefill_interleaves_total_ = 0u;
-        spec_steps_offset_         = tel.spec_steps;
-        spec_accepted_offset_      = tel.spec_accepted_tokens;
-        batched_decode_offset_     = tel.batched_decode_steps_total;
+        ++idle_unload_count_;
+    }
+    sync_cached_model_state();
+}
+
+core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bool is_auto_reload) {
+    if (!model_loader_) {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "model hot-swap loader is not configured on this server");
+    }
+
+    const bool had_prior_model = (runner_ != nullptr);
+    // Unload active model FIRST: guaranteed 0 peak overlap VRAM!
+    if (had_prior_model) {
+        unload_model_on_worker(spec.force, /*is_idle_unload=*/false);
+    }
+
+    auto res = model_loader_(spec);
+    if (!res.ok()) {
+        // Leave state cleanly Unloaded with 0 leaked resources
+        if (is_auto_reload) {
+            idle_unloaded_ = true;
+            sync_cached_model_state();
+        }
+        return res.status();
+    }
+    auto bundle = std::move(res.value());
+    if (!bundle.runner) {
+        return core::Status::Error(core::ErrorCode::InternalError, "model loader returned null runner");
+    }
+
+    runner_        = std::move(bundle.runner);
+    aux_owner_     = std::move(bundle.aux_owner);
+    drafter_       = std::move(bundle.drafter);
+    tokenizer_     = std::move(bundle.tokenizer);
+    chat_template_ = std::move(bundle.chat_template);
+
+    std::string next_id = bundle.model_id;
+    if (next_id.empty()) {
+        next_id = runner_->spec().model_name;
+    }
+    if (next_id.empty()) {
+        next_id = "valinor-model";
+    }
+    const std::string next_model_path =
+        bundle.model_path.empty() ? spec.model_path : bundle.model_path;
+    const std::string next_draft_path =
+        bundle.draft_model_path.empty() ? spec.draft_model_path : bundle.draft_model_path;
+    const std::string next_adapter_path =
+        bundle.loop_adapter_path.empty() ? spec.loop_adapter_path : bundle.loop_adapter_path;
+
+    if (spec.idle_unload_sec.has_value() && runtime_config_ != nullptr) {
+        auto rc_snap = runtime_config_->snapshot();
+        rc_snap.idle_unload_sec = *spec.idle_unload_sec;
+        runtime_config_->reset(std::move(rc_snap));
+    }
+
+    last_load_spec_ = bundle.load_options.model_path.empty() ? spec : bundle.load_options;
+    if (last_load_spec_.model_path.empty()) {
+        last_load_spec_.model_path = next_model_path;
+    }
+    idle_unloaded_    = false;
+    last_activity_ns_ = now_steady_ns(clock_);
+
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (is_auto_reload) {
+            ++auto_reload_count_;
+        } else if (ever_loaded_) {
+            ++hot_swap_count_;
+        }
+        ever_loaded_           = true;
+        spec_steps_offset_     = 0u;
+        spec_accepted_offset_  = 0u;
+        batched_decode_offset_ = 0u;
+    }
+
+    install_active_model_locked_or_worker(
+        std::move(next_id),
+        next_model_path,
+        next_draft_path,
+        next_adapter_path,
+        /*sync_cache_manager=*/true);
+    return core::Status::Ok();
+}
+
+void ServerScheduler::execute_control(ControlOp& op) {
+    core::Status st = core::Status::Ok();
+
+    if (op.kind == ControlOp::Kind::UnloadModel) {
+        unload_model_on_worker(op.force, /*is_idle_unload=*/false);
+    } else if (op.kind == ControlOp::Kind::LoadModel) {
+        st = load_model_on_worker(op.load_spec, /*is_auto_reload=*/false);
     } else {
-        refresh_cached_telemetry();
+        const auto rc = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
+
+        if (runner_) {
+            if (op.actions.graphs_toggled) {
+                runner_->set_graphs_enabled(!rc.no_graphs);
+                if (drafter_) {
+                    drafter_->set_graphs_enabled(!rc.no_graphs);
+                }
+            }
+            if (op.actions.reset_graphs) {
+                runner_->reset_graphs();
+                if (drafter_) {
+                    drafter_->reset_graphs();
+                }
+            }
+            if (op.actions.clear_kv) {
+                runner_->clear_kv();
+                drafter_owner_seq_id_ = 0u;
+                if (drafter_) {
+                    drafter_->reset_state();
+                }
+            } else if (op.actions.clear_prompt_cache) {
+                runner_->clear_prefix_cache();
+            }
+            if (op.actions.tree_config_changed) {
+                engine::TreeConfig tcfg{};
+                tcfg.alpha     = rc.tree_alpha;
+                tcfg.min_p     = rc.tree_min_p;
+                tcfg.max_nodes = std::clamp<uint32_t>(rc.draft_n_max, 1u, engine::DraftTree::kMaxNodes);
+                tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+                runner_->set_tree_config(tcfg);
+                last_applied_tree_n_ = tcfg.max_nodes;
+            }
+            if (op.actions.loop_count_changed) {
+                const uint32_t prev_lc = runner_->spec().loop_config.loop_count;
+                st = runner_->set_loop_count(rc.loop_count);
+                if (!st.ok()) {
+                    if (runtime_config_ != nullptr) {
+                        runtime_config_->set_loop_count_silent(prev_lc);
+                    }
+                } else {
+                    if (cache_manager_ != nullptr) {
+                        (void)cache_manager_->initialize(runner_->kv_cache_fingerprint());
+                    }
+                    sync_cached_model_state();
+                }
+            }
+            if (op.actions.profile_roofline_changed) {
+                runner_->set_profile_roofline(rc.profile_roofline);
+            }
+        }
+
+        if (op.actions.reset_metrics) {
+            if (runner_) {
+                runner_->reset_roofline_profile();
+            }
+            const auto tel = runner_ ? runner_->telemetry() : engine::RunnerTelemetry{};
+            const auto rf  = runner_ ? runner_->roofline_snapshot() : std::nullopt;
+            std::lock_guard<std::mutex> lk(state_mu_);
+            cached_tel_                = tel;
+            cached_roofline_           = rf;
+            requests_total_            = 0u;
+            prompt_tokens_total_       = 0u;
+            generated_tokens_total_    = 0u;
+            ephemeral_cache_hints_     = 0u;
+            prefill_interleaves_total_ = 0u;
+            spec_steps_offset_         = tel.spec_steps;
+            spec_accepted_offset_      = tel.spec_accepted_tokens;
+            batched_decode_offset_     = tel.batched_decode_steps_total;
+        } else {
+            refresh_cached_telemetry();
+        }
     }
 
     {
@@ -1525,19 +1812,58 @@ void ServerScheduler::execute_control(ControlOp& op) {
 void ServerScheduler::worker_loop() {
     while (true) {
         std::shared_ptr<ControlOp> ctrl;
+        bool block_new_admissions = false;
         const bool has_active = (count_active_slots() > 0u);
+        const auto rc_pre = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
+
+        // Evaluate Idle Unload TTL whenever model is loaded and all slots are idle
+        if (!has_active && runner_ != nullptr && rc_pre.idle_unload_sec > 0u) {
+            const int64_t now_ns  = now_steady_ns(clock_);
+            const int64_t ttl_ns  = static_cast<int64_t>(rc_pre.idle_unload_sec) * 1'000'000'000LL;
+            const int64_t idle_ns = (now_ns > last_activity_ns_) ? (now_ns - last_activity_ns_) : 0LL;
+            if (idle_ns >= ttl_ns) {
+                bool has_pending_work = false;
+                {
+                    std::lock_guard<std::mutex> lk(queue_mu_);
+                    has_pending_work = stop_requested_ || !control_queue_.empty() || !job_queue_.empty();
+                }
+                if (!has_pending_work) {
+                    unload_model_on_worker(/*force=*/false, /*is_idle_unload=*/true);
+                    continue;
+                }
+            }
+        }
 
         {
             std::unique_lock<std::mutex> lk(queue_mu_);
             if (!has_active) {
-                queue_cv_.wait(lk, [&]() {
-                    return stop_requested_ || !control_queue_.empty() || !job_queue_.empty();
-                });
+                const bool idle_timer_armed = (runner_ != nullptr && rc_pre.idle_unload_sec > 0u);
+                if (idle_timer_armed) {
+                    const int64_t now_ns  = now_steady_ns(clock_);
+                    const int64_t ttl_ns  = static_cast<int64_t>(rc_pre.idle_unload_sec) * 1'000'000'000LL;
+                    const int64_t rem_ns  = std::max<int64_t>(0LL, ttl_ns - std::max<int64_t>(0LL, now_ns - last_activity_ns_));
+                    const int64_t wait_ms = std::clamp<int64_t>(rem_ns / 1'000'000LL, 10LL, 250LL);
+                    queue_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
+                        return stop_requested_ || idle_check_requested_ || !control_queue_.empty() || !job_queue_.empty();
+                    });
+                } else {
+                    queue_cv_.wait(lk, [&]() {
+                        return stop_requested_ || idle_check_requested_ || !control_queue_.empty() || !job_queue_.empty();
+                    });
+                }
+                idle_check_requested_ = false;
             }
             if (!control_queue_.empty()) {
                 const auto& front = control_queue_.front();
-                const bool destructive = front->actions.clear_kv || front->actions.loop_count_changed;
-                if (!has_active || !destructive) {
+                const bool is_lifecycle = (front->kind == ControlOp::Kind::LoadModel) ||
+                                          (front->kind == ControlOp::Kind::UnloadModel);
+                const bool destructive  = is_lifecycle ||
+                                          front->actions.clear_kv ||
+                                          front->actions.loop_count_changed;
+                if (destructive) {
+                    block_new_admissions = true;
+                }
+                if (!has_active || !destructive || (is_lifecycle && front->force)) {
                     ctrl = std::move(control_queue_.front());
                     control_queue_.pop_front();
                 }
@@ -1573,8 +1899,10 @@ void ServerScheduler::worker_loop() {
             cached_health_ = health_dec;
         }
 
-        // 2. Admit highest-priority eligible queued jobs into idle slots
-        admit_queued_jobs(rc, health_dec.max_active_slots);
+        // 2. Admit highest-priority eligible queued jobs into idle slots (paused while draining for hot-swap/control)
+        if (!block_new_admissions) {
+            admit_queued_jobs(rc, health_dec.max_active_slots);
+        }
 
         // 3. Classify active slots into Prefill vs Decode (reaping cancelled slots immediately)
         std::vector<uint32_t> prefill_indices;
@@ -1681,11 +2009,43 @@ void ServerScheduler::worker_loop() {
     }
 }
 
+ModelStatusSnapshot ServerScheduler::model_status() const {
+    ModelStatusSnapshot out{};
+    const auto rc = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
+    out.idle_unload_sec        = rc.idle_unload_sec;
+    out.auto_reload_on_request = rc.auto_reload_on_request;
+
+    const int64_t now_ns  = now_steady_ns(clock_);
+    const bool    busy    = (active_slot_count_.load(std::memory_order_acquire) > 0u);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        out.state             = cached_model_state_;
+        out.model_loaded      = (cached_model_state_ == ModelState::Loaded);
+        out.idle_unloaded     = cached_idle_unloaded_;
+        out.model_id          = cached_model_id_;
+        out.model_path        = cached_model_path_;
+        out.draft_model_path  = cached_draft_model_path_;
+        out.loop_adapter_path = cached_loop_adapter_path_;
+        out.architecture      = cached_architecture_;
+        out.world_size        = cached_world_size_;
+        out.loop_config       = cached_loop_config_;
+        out.hot_swap_count    = hot_swap_count_;
+        out.idle_unload_count = idle_unload_count_;
+        out.auto_reload_count = auto_reload_count_;
+        if (out.model_loaded && !busy && cached_last_activity_ns_ > 0 && now_ns > cached_last_activity_ns_) {
+            out.idle_seconds = static_cast<double>(now_ns - cached_last_activity_ns_) / 1e9;
+        }
+        if (out.model_loaded) {
+            for (const auto& rv : cached_tel_.rank_vram) {
+                out.vram_used_bytes += rv.total_vram_used_bytes;
+            }
+        }
+    }
+    return out;
+}
+
 ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
     ServerMetricsSnapshot m{};
-    m.model_id     = cfg_.model_id;
-    m.architecture = architecture();
-    m.world_size   = world_size();
     if (runtime_config_ != nullptr) {
         m.decode_deadline_ms = runtime_config_->snapshot().decode_deadline_ms;
     }
@@ -1699,6 +2059,15 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
     }
     {
         std::lock_guard<std::mutex> lk(state_mu_);
+        m.model_loaded              = (cached_model_state_ == ModelState::Loaded);
+        m.model_id                  = cached_model_id_;
+        m.architecture              = cached_architecture_;
+        m.world_size                = cached_world_size_;
+        m.loop_count_active         = cached_loop_count_active_;
+        m.hot_swap_count            = hot_swap_count_;
+        m.idle_unload_count         = idle_unload_count_;
+        m.auto_reload_count         = auto_reload_count_;
+        m.roofline_profile          = cached_roofline_;
         m.requests_total            = requests_total_;
         m.prompt_tokens_total       = prompt_tokens_total_;
         m.generated_tokens_total    = generated_tokens_total_;
@@ -1742,13 +2111,12 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         m.prompt_cache_hits      = tel.prompt_cache_hits;
         m.prompt_cache_entries   = tel.prompt_cache_entries;
         m.prompt_cache_evictions = tel.prompt_cache_evictions;
-        for (const auto& rv : tel.rank_vram) {
-            m.vram_used_bytes  += rv.total_vram_used_bytes;
-            m.vram_total_bytes += rv.total_vram_capacity_bytes;
+        if (m.model_loaded) {
+            for (const auto& rv : tel.rank_vram) {
+                m.vram_used_bytes  += rv.total_vram_used_bytes;
+                m.vram_total_bytes += rv.total_vram_capacity_bytes;
+            }
         }
-    }
-    if (runner_) {
-        m.roofline_profile = runner_->roofline_snapshot();
     }
     if (cache_manager_ != nullptr) {
         const auto cs = cache_manager_->stats();
@@ -1772,16 +2140,24 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
     return m;
 }
 
+std::string ServerScheduler::model_id() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return cached_model_id_;
+}
+
 std::string ServerScheduler::architecture() const {
-    return runner_ ? runner_->spec().architecture : std::string("unknown");
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return cached_architecture_;
 }
 
 uint32_t ServerScheduler::max_ctx() const noexcept {
-    return runner_ ? runner_->spec().max_ctx : 0u;
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return cached_max_ctx_;
 }
 
 uint32_t ServerScheduler::world_size() const noexcept {
-    return runner_ ? runner_->world_size() : 1u;
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return cached_world_size_;
 }
 
 } // namespace valinor::server

@@ -45,6 +45,7 @@ struct CliOptions {
     bool                  valinor_auto      = true;
     std::filesystem::path model_path;
     std::filesystem::path draft_path;
+    std::filesystem::path loop_adapter_path;
     std::optional<uint32_t> n_ctx;
     std::optional<uint32_t> n_ubatch;
     std::optional<engine::kernels::KvDtype> kv_k;
@@ -60,10 +61,11 @@ struct CliOptions {
     float                 top_p             = 1.0f;
     float                 min_p             = 0.0f;
     uint64_t              seed              = 42u;
-    uint32_t              loop_count        = 1u;
-    std::optional<uint32_t> loop_start;
-    std::optional<uint32_t> loop_end;
-    engine::LoopKvMode    loop_kv_mode      = engine::LoopKvMode::Shared;
+    std::optional<uint32_t>            loop_count;
+    std::optional<uint32_t>            loop_start;
+    std::optional<uint32_t>            loop_end;
+    std::optional<uint32_t>            loop_max_count;
+    std::optional<engine::LoopKvMode>  loop_kv_mode;
 
     // DENSE_HOST_STREAM & dynamic prefill reclamation flags (WP 1B.2)
     std::optional<bool>     dense_host_stream;
@@ -147,7 +149,9 @@ void print_usage() {
         << "  --top-p <f>                Top-P nucleus filter\n"
         << "  --min-p <f>                Min-P filter\n"
         << "  --seed <u64>               Deterministic Philox RNG seed\n"
-        << "  --loop-count <N>           Layer loop repetitions (default: 1)\n"
+        << "  --loop-adapter <path>      Optional standalone looping adapter GGUF\n"
+        << "  --loop-count <N>           Layer loop repetitions (default: model/adapter or 1)\n"
+        << "  --loop-max-count <N>       Max pre-allocated loop iterations (PerIter/Shared)\n"
         << "  --loop-start <L>           Loop start layer index\n"
         << "  --loop-end <L>             Loop end layer index (exclusive)\n"
         << "  --loop-kv-mode <mode>      shared | per_iter (default: shared)\n"
@@ -289,10 +293,18 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.seed = std::stoull(std::string(*v));
+        } else if (arg == "--loop-adapter") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.loop_adapter_path = std::filesystem::path(*v);
         } else if (arg == "--loop-count") {
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.loop_count = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--loop-max-count") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.loop_max_count = static_cast<uint32_t>(std::stoul(std::string(*v)));
         } else if (arg == "--loop-start") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -978,13 +990,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (opts.loop_count > 1u) {
-        lcfg.use_loop_override         = true;
-        lcfg.loop_override.loop_count  = opts.loop_count;
-        lcfg.loop_override.loop_start  = opts.loop_start.value_or(0u);
-        lcfg.loop_override.loop_end    = opts.loop_end.value_or(0u);
-        lcfg.loop_override.kv_mode     = opts.loop_kv_mode;
-    }
+    lcfg.loop_adapter_path       = opts.loop_adapter_path;
+    lcfg.loop_start_override     = opts.loop_start;
+    lcfg.loop_end_override       = opts.loop_end;
+    lcfg.loop_count_override     = opts.loop_count;
+    lcfg.loop_max_count_override = opts.loop_max_count;
+    lcfg.loop_kv_mode_override   = opts.loop_kv_mode;
 
     // Size DynamicPool accurately for DFlash2 + 2-slot ping-pong staging when DENSE_HOST_STREAM is active
     uint64_t staging_2slot_bytes = 0u;

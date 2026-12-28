@@ -33,7 +33,8 @@ std::optional<LoopKvMode> parse_loop_kv_mode(std::string_view name) noexcept {
     if (low == "shared") {
         return LoopKvMode::Shared;
     }
-    if (low == "per_iter" || low == "per-iter" || low == "periter") {
+    if (low == "per_iter" || low == "per-iter" || low == "periter" ||
+        low == "per_loop" || low == "per-loop" || low == "perloop") {
         return LoopKvMode::PerIter;
     }
     return std::nullopt;
@@ -43,7 +44,19 @@ core::Status LoopConfig::validate(uint32_t n_layers) const {
     if (loop_count == 0u) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "LoopConfig::loop_count must be >= 1");
     }
-    if (loop_count == 1u) {
+    if (kv_mode != LoopKvMode::Shared && kv_mode != LoopKvMode::PerIter) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "LoopConfig invalid kv_mode");
+    }
+    if (max_loop_count > 0u && loop_count > max_loop_count) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "LoopConfig::loop_count exceeds max_loop_count");
+    }
+    if (!std::isfinite(input_mix_alpha) || input_mix_alpha < 0.0f || input_mix_alpha > 1.0f) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "LoopConfig::input_mix_alpha must be in [0, 1]");
+    }
+    if (!std::isfinite(halt_threshold) || halt_threshold < 0.0f || halt_threshold > 1.0f) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "LoopConfig::halt_threshold must be in [0, 1]");
+    }
+    if (loop_count == 1u && loop_start == 0u && loop_end == 0u) {
         return core::Status::Ok();
     }
     if (n_layers == 0u) {
@@ -54,9 +67,6 @@ core::Status LoopConfig::validate(uint32_t n_layers) const {
             core::ErrorCode::InvalidArgument,
             "LoopConfig range [loop_start, loop_end) out of layer bounds");
     }
-    if (kv_mode != LoopKvMode::Shared && kv_mode != LoopKvMode::PerIter) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "LoopConfig invalid kv_mode");
-    }
     return core::Status::Ok();
 }
 
@@ -66,6 +76,15 @@ uint32_t LoopConfig::total_kv_layer_slots(uint32_t n_layers) const noexcept {
     }
     const uint32_t looped_span = loop_end - loop_start;
     return n_layers + (loop_count - 1u) * looped_span;
+}
+
+uint32_t LoopConfig::max_kv_layer_slots(uint32_t n_layers) const noexcept {
+    const uint32_t eff_max = effective_max_loop_count();
+    if (eff_max <= 1u || kv_mode == LoopKvMode::Shared || loop_end <= loop_start || loop_end > n_layers) {
+        return n_layers;
+    }
+    const uint32_t looped_span = loop_end - loop_start;
+    return n_layers + (eff_max - 1u) * looped_span;
 }
 
 uint32_t LoopConfig::kv_slot_for(

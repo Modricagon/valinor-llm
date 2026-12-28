@@ -3,6 +3,7 @@
 #include "valinor/core/health_guard.hpp"
 #include "valinor/core/result.hpp"
 #include "valinor/engine/bench/roofline_profiler.hpp"
+#include "valinor/engine/hooks.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
 #include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
@@ -102,10 +103,60 @@ struct SlotSnapshot {
     bool        has_vision       = false;
 };
 
+enum class ModelState : uint8_t {
+    Unloaded = 0,
+    Loaded   = 1,
+};
+
+[[nodiscard]] std::string_view model_state_name(ModelState state) noexcept;
+
+struct ModelLoadSpec {
+    std::string                      model_path;
+    std::string                      draft_model_path;
+    std::string                      loop_adapter_path;
+    std::optional<uint32_t>          loop_count;
+    std::optional<uint32_t>          loop_start;
+    std::optional<uint32_t>          loop_end;
+    std::optional<uint32_t>          loop_max_count;
+    std::optional<engine::LoopKvMode> loop_kv_mode;
+    std::optional<uint32_t>          ctx;
+    std::optional<uint32_t>          tp;
+    std::optional<uint32_t>          parallel;
+    std::optional<std::string>       kv_k;
+    std::optional<std::string>       kv_v;
+    std::optional<uint32_t>          idle_unload_sec;
+    bool                             force = false;
+};
+
+struct ModelStatusSnapshot {
+    ModelState         state                  = ModelState::Unloaded;
+    bool               model_loaded           = false;
+    bool               idle_unloaded          = false;
+    std::string        model_id;
+    std::string        model_path;
+    std::string        draft_model_path;
+    std::string        loop_adapter_path;
+    std::string        architecture;
+    uint32_t           world_size             = 0u;
+    engine::LoopConfig loop_config{};
+    uint32_t           idle_unload_sec        = 0u;
+    bool               auto_reload_on_request = true;
+    double             idle_seconds           = 0.0;
+    uint64_t           hot_swap_count         = 0u;
+    uint64_t           idle_unload_count      = 0u;
+    uint64_t           auto_reload_count      = 0u;
+    uint64_t           vram_used_bytes        = 0u;
+};
+
 struct ServerMetricsSnapshot {
+    bool                      model_loaded               = true;
     std::string               model_id;
     std::string               architecture;
     uint32_t                  world_size                 = 1u;
+    uint32_t                  loop_count_active          = 1u;
+    uint64_t                  hot_swap_count             = 0u;
+    uint64_t                  idle_unload_count          = 0u;
+    uint64_t                  auto_reload_count          = 0u;
     uint64_t                  requests_total             = 0u;
     uint64_t                  prompt_tokens_total        = 0u;
     uint64_t                  generated_tokens_total     = 0u;
@@ -202,17 +253,22 @@ struct ServerMetricsSnapshot {
     const std::optional<std::string>& finish_reason = std::nullopt,
     const InferenceResult* final_usage = nullptr);
 
-// --- Control-Plane Formatters ---
+// --- Control-Plane Parsers & Formatters ---
+[[nodiscard]] core::Result<ModelLoadSpec> parse_model_load_spec(const nlohmann::json& body);
+[[nodiscard]] nlohmann::json              format_model_status_json(const ModelStatusSnapshot& st);
+
 [[nodiscard]] nlohmann::json format_health_json(
     std::string_view model_id,
     std::string_view architecture,
-    uint32_t world_size);
+    uint32_t world_size,
+    bool model_loaded = true);
 
 [[nodiscard]] nlohmann::json format_models_json(
     std::string_view model_id,
     std::string_view architecture,
     uint32_t max_ctx,
-    int64_t created_unix);
+    int64_t created_unix,
+    bool model_loaded = true);
 
 [[nodiscard]] std::string format_prometheus_metrics(const ServerMetricsSnapshot& m);
 [[nodiscard]] nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m);

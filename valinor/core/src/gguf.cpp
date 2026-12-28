@@ -967,6 +967,7 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
 
     read_str("general.architecture", s.architecture);
     read_str("general.name", s.model_name);
+    read_str("general.type", s.general_type);
     read_u32("general.file_type", s.file_type);
 
     if (!s.architecture.empty()) {
@@ -994,16 +995,112 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
         read_f64(p + "attention.layer_norm_rms_epsilon", s.rms_norm_eps);
     }
 
-    // Looping metadata (ADR-0009 Day-1 hook)
-    if (read_u32("loop.start", s.loop_start) || read_u32("loop.end", s.loop_end) ||
-        read_u32("loop.count", s.loop_default_count)) {
-        s.has_loop_metadata = true;
-        read_u32("loop.start", s.loop_start);
-        read_u32("loop.end", s.loop_end);
-        read_u32("loop.count", s.loop_default_count);
-        read_str("loop.kv_mode", s.loop_kv_mode);
-        if (s.loop_default_count == 0) {
-            s.loop_default_count = 1;
+    // Full Native Looping Models & Looping Adapters metadata (ADR-0009, WP 1B.5):
+    // Supports canonical `loop.*` keys AND architecture-prefixed fallback keys (e.g. Dory2-style `<arch>.num_loops`).
+    {
+        auto normalize_kv_mode = [](std::string_view raw) -> std::string {
+            std::string low;
+            low.reserve(raw.size());
+            for (unsigned char c : raw) {
+                low.push_back(static_cast<char>(std::tolower(c)));
+            }
+            if (low == "per_loop" || low == "per-loop" || low == "perloop" ||
+                low == "per_iter" || low == "per-iter" || low == "periter") {
+                return "per_iter";
+            }
+            if (low == "shared") {
+                return "shared";
+            }
+            return low;
+        };
+        auto read_mixing = [&](std::string_view key, bool& has_mix, float& mix_val) -> bool {
+            if (const auto* v = model.find_kv(key)) {
+                if (auto b = v->as_bool(); b.has_value()) {
+                    has_mix = *b;
+                    mix_val = *b ? 1.0f : 0.0f;
+                    return true;
+                }
+                if (auto d = v->as_double(); d.has_value()) {
+                    mix_val = static_cast<float>(*d);
+                    has_mix = (mix_val != 0.0f);
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const std::string ap = s.architecture.empty() ? std::string{} : (s.architecture + ".");
+        bool any_loop_kv = false;
+
+        if (read_u32("loop.start", s.loop.start)) {
+            any_loop_kv = true;
+        } else if (!ap.empty() && read_u32(ap + "loop_start", s.loop.start)) {
+            any_loop_kv = true;
+        }
+
+        if (read_u32("loop.end", s.loop.end)) {
+            any_loop_kv = true;
+        } else if (!ap.empty() && read_u32(ap + "loop_end", s.loop.end)) {
+            any_loop_kv = true;
+        }
+
+        if (read_u32("loop.count", s.loop.count)) {
+            any_loop_kv = true;
+        } else if (!ap.empty() && read_u32(ap + "num_loops", s.loop.count)) {
+            any_loop_kv = true;
+        }
+
+        if (read_u32("loop.max_count", s.loop.max_count)) {
+            any_loop_kv = true;
+        } else if (!ap.empty() &&
+                   (read_u32(ap + "loop_conditioning.max_loops", s.loop.max_count) ||
+                    read_u32(ap + "max_loops", s.loop.max_count))) {
+            any_loop_kv = true;
+        }
+
+        std::string raw_kv_mode;
+        if (read_str("loop.kv_mode", raw_kv_mode) ||
+            (!ap.empty() && (read_str(ap + "recurrent_kv_cache_mode", raw_kv_mode) ||
+                             read_str(ap + "loop_kv_mode", raw_kv_mode)))) {
+            any_loop_kv    = true;
+            s.loop.kv_mode = normalize_kv_mode(raw_kv_mode);
+        }
+
+        if (read_mixing("loop.input_mixing", s.loop.has_input_mixing, s.loop.input_mixing) ||
+            read_mixing("loop.input_mix_alpha", s.loop.has_input_mixing, s.loop.input_mixing) ||
+            (!ap.empty() && read_mixing(ap + "loop_input_mixing", s.loop.has_input_mixing, s.loop.input_mixing))) {
+            any_loop_kv = true;
+        }
+
+        if (read_u32("loop.conditioning_dim", s.loop.conditioning_dim) ||
+            (!ap.empty() && (read_u32(ap + "loop_conditioning_dim", s.loop.conditioning_dim) ||
+                             read_u32(ap + "loop_conditioning.dim", s.loop.conditioning_dim)))) {
+            any_loop_kv = true;
+        }
+
+        double halt_d = 0.0;
+        if (read_f64("loop.halt_threshold", halt_d) ||
+            (!ap.empty() && read_f64(ap + "loop_halt_threshold", halt_d))) {
+            any_loop_kv           = true;
+            s.loop.halt_threshold = static_cast<float>(halt_d);
+        }
+
+        if (any_loop_kv) {
+            s.loop.present = true;
+            if (s.loop.count == 0u) {
+                s.loop.count = 1u;
+            }
+            if (s.loop.end == 0u && s.block_count > s.loop.start && s.loop.count > 1u) {
+                s.loop.end = s.block_count;
+            }
+            if (s.loop.max_count < s.loop.count) {
+                s.loop.max_count = s.loop.count;
+            }
+            s.has_loop_metadata  = true;
+            s.loop_start         = s.loop.start;
+            s.loop_end           = s.loop.end;
+            s.loop_default_count = s.loop.count;
+            s.loop_kv_mode       = s.loop.kv_mode;
         }
     }
 

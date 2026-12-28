@@ -267,4 +267,33 @@ core::Status launch_qkv_prep_batched(
 #endif
 }
 
+core::Status launch_loop_iter_condition(
+    const runtime::HipStream& stream,
+    const LoopIterConditionParams& params) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_loop_iter_condition: invalid HipStream");
+    }
+    if (params.T == 0u || params.H == 0u) {
+        return core::Status::Ok();
+    }
+    if (params.residual_f32 == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_loop_iter_condition: residual_f32 is null");
+    }
+    if (params.rank > 0u &&
+        (params.down_w_f32 == nullptr || params.up_w_f32 == nullptr || params.scratch_x_f32 == nullptr)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "launch_loop_iter_condition: low-rank adapter requires down_w, up_w, and scratch_x");
+    }
+    return detail::hip_launch_loop_iter_condition(stream, params);
+#else
+    (void)stream;
+    (void)params;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_loop_iter_condition requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 } // namespace valinor::engine::kernels

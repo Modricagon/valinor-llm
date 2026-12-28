@@ -426,6 +426,135 @@ core::Result<kernels::WeightTensor> repack_col_sharded_to_host(
 
 } // namespace
 
+MuseGlimmerRunner::~MuseGlimmerRunner() {
+    if (loaded_) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+        (void)tp_world_.synchronize_all();
+        for (auto& rs : ranks_) {
+            if (rs.dma_stream_.valid()) {
+                (void)rs.dma_stream_.synchronize();
+            }
+            rs.graph_cache.clear();
+            release_staging_lease(rs);
+        }
+#endif
+    }
+}
+
+void MuseGlimmerRunner::rebuild_schedule() {
+    schedule_.clear();
+    if (!spec_.loop_config.is_active()) {
+        schedule_.reserve(spec_.n_layers);
+        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+            schedule_.push_back(LayerStep{l, 0u, l});
+        }
+        return;
+    }
+    for (uint32_t l = 0u; l < spec_.loop_config.loop_start; ++l) {
+        schedule_.push_back(LayerStep{l, 0u, spec_.loop_config.kv_slot_for(l, 0u, spec_.n_layers)});
+    }
+    for (uint32_t iter = 0u; iter < spec_.loop_config.loop_count; ++iter) {
+        for (uint32_t l = spec_.loop_config.loop_start; l < spec_.loop_config.loop_end; ++l) {
+            schedule_.push_back(LayerStep{l, iter, spec_.loop_config.kv_slot_for(l, iter, spec_.n_layers)});
+        }
+    }
+    for (uint32_t l = spec_.loop_config.loop_end; l < spec_.n_layers; ++l) {
+        schedule_.push_back(LayerStep{l, 0u, spec_.loop_config.kv_slot_for(l, 0u, spec_.n_layers)});
+    }
+}
+
+void MuseGlimmerRunner::recompute_active_weight_bytes() noexcept {
+    total_active_weight_bytes_ = 0u;
+    for (const auto& rs : ranks_) {
+        total_active_weight_bytes_ += rs.lm_head.weights().W_lm_head.total_bytes();
+        for (const auto& step : schedule_) {
+            const auto& layer = rs.layers[step.layer_idx];
+            const auto& aw    = layer.attn.weights();
+            const auto& fw    = layer.ffn.weights();
+            total_active_weight_bytes_ += aw.W_q.total_bytes() + aw.W_k.total_bytes() + aw.W_v.total_bytes() +
+                                          (aw.has_gate ? aw.W_gate.total_bytes() : 0u) + aw.W_o.total_bytes();
+            total_active_weight_bytes_ += fw.W_gate.total_bytes() + fw.W_up.total_bytes() + fw.W_down.total_bytes();
+        }
+    }
+}
+
+bool MuseGlimmerRunner::needs_loop_conditioning_before_step(size_t s) const noexcept {
+    if (s >= schedule_.size()) {
+        return false;
+    }
+    const auto& step = schedule_[s];
+    const auto& lc   = spec_.loop_config;
+    if (lc.loop_end <= lc.loop_start || step.layer_idx != lc.loop_start) {
+        return false;
+    }
+    const bool has_iw = loop_adapter_.has_iter(step.iter);
+    if (step.iter == 0u) {
+        return has_iw || (lc.is_active() && needs_loop_entry_save_);
+    }
+    return has_iw || (lc.input_mix_alpha > 0.0f);
+}
+
+core::Status MuseGlimmerRunner::emit_loop_conditioning_before_step(
+    RankState& rs,
+    const runtime::HipStream& stream,
+    size_t s,
+    uint32_t T) {
+    if (!needs_loop_conditioning_before_step(s)) {
+        return core::Status::Ok();
+    }
+    const auto& step  = schedule_[s];
+    const auto& layer = rs.layers[step.layer_idx];
+    const bool has_iw = (step.iter < rs.loop_iters.size()) && rs.loop_iters[step.iter].present;
+    const bool do_save = (step.iter == 0u) && needs_loop_entry_save_ &&
+                         spec_.loop_config.is_active() && (rs.loop_entry_f32 != nullptr);
+    const bool do_mix = (has_iw && rs.loop_iters[step.iter].has_input_mix) ||
+                        (step.iter >= 1u && spec_.loop_config.input_mix_alpha > 0.0f);
+    const bool do_cond = has_iw || do_mix;
+    if (!do_save && !do_cond) {
+        return core::Status::Ok();
+    }
+
+    kernels::LoopIterConditionParams p{};
+    p.residual_f32   = rs.residual_f32;
+    p.save_entry_f32 = do_save ? rs.loop_entry_f32 : nullptr;
+    p.T              = T;
+    p.H              = spec_.hidden_size;
+    p.rms_eps        = spec_.rms_eps;
+    p.iter_rms_eps   = (loop_adapter_.valid() && loop_adapter_.spec().rms_eps > 0.0f)
+                           ? loop_adapter_.spec().rms_eps
+                           : spec_.rms_eps;
+
+    if (do_mix) {
+        p.entry_f32 = rs.loop_entry_f32;
+        if (has_iw && rs.loop_iters[step.iter].has_input_mix) {
+            p.mix_vec_f32 = rs.loop_iters[step.iter].input_mix_vec;
+            p.mix_scalar  = rs.loop_iters[step.iter].input_mix_scalar;
+        } else {
+            p.mix_scalar = spec_.loop_config.input_mix_alpha;
+        }
+    }
+    if (has_iw) {
+        const auto& iw = rs.loop_iters[step.iter];
+        p.iter_norm_w_f32 = iw.norm_weight;
+        if (iw.has_scale) {
+            p.scale_vec_f32 = iw.scale_vec;
+            p.scale_scalar  = iw.scale_scalar;
+        }
+        if (iw.low_rank > 0u && iw.down_weight != nullptr && iw.up_weight != nullptr) {
+            p.down_w_f32    = iw.down_weight;
+            p.up_w_f32      = iw.up_weight;
+            p.rank          = iw.low_rank;
+            p.scratch_x_f32 = rs.sublayer_f32; // Unused immediately before Attention!
+        }
+    }
+    if (do_cond) {
+        p.pre_norm_w_f32 = layer.pre_attn_norm.config().pre_norm_w_f32;
+        p.norm_out_f16   = rs.h_norm_f16;
+    }
+
+    return kernels::launch_loop_iter_condition(stream, p);
+}
+
 core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
 #if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
     (void)cfg;
@@ -501,20 +630,77 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         }
     }
 
-    // Day-1 LoopConfig (GGUF metadata or explicit load override)
-    if (cfg.use_loop_override) {
-        sp.loop_config = cfg.loop_override;
-    } else if (summary.has_loop_metadata) {
-        sp.loop_config.loop_start = summary.loop_start;
-        sp.loop_config.loop_end   = summary.loop_end;
-        sp.loop_config.loop_count = summary.loop_default_count;
-        if (auto m = parse_loop_kv_mode(summary.loop_kv_mode); m.has_value()) {
-            sp.loop_config.kv_mode = *m;
+    // Day-1 Native Looping Models & Looping Adapters (GGUF metadata + optional --loop-adapter + CLI overrides)
+    LoopConfig model_loop_cfg{};
+    if (summary.loop.present || summary.has_loop_metadata) {
+        model_loop_cfg.loop_start      = summary.loop.start;
+        model_loop_cfg.loop_end        = summary.loop.end;
+        model_loop_cfg.loop_count      = (summary.loop.count > 0u) ? summary.loop.count : 1u;
+        model_loop_cfg.max_loop_count  = summary.loop.max_count;
+        model_loop_cfg.input_mix_alpha = summary.loop.has_input_mixing ? summary.loop.input_mixing : 0.0f;
+        model_loop_cfg.halt_threshold  = summary.loop.halt_threshold;
+        if (auto m = parse_loop_kv_mode(summary.loop.kv_mode); m.has_value()) {
+            model_loop_cfg.kv_mode = *m;
         }
+    }
+
+    LoopAdapter loaded_adapter{};
+    if (!cfg.loop_adapter_path.empty()) {
+        auto ad_res = LoopAdapter::load_from_gguf(
+            cfg.loop_adapter_path, sp.hidden_size, sp.n_layers, &io);
+        if (!ad_res.ok()) {
+            return ad_res.status();
+        }
+        loaded_adapter = std::move(ad_res.value());
+    }
+
+    if (cfg.use_loop_override) {
+        // Legacy full LoopConfig override; still merge adapter conditioning & optional partial fields
+        std::optional<uint32_t> s_ov = cfg.loop_start_override;
+        std::optional<uint32_t> e_ov = cfg.loop_end_override;
+        std::optional<uint32_t> c_ov = cfg.loop_count_override;
+        std::optional<uint32_t> m_ov = cfg.loop_max_count_override;
+        std::optional<LoopKvMode> kv_ov = cfg.loop_kv_mode_override;
+        if (!s_ov.has_value() && cfg.loop_override.loop_end > cfg.loop_override.loop_start) {
+            s_ov = cfg.loop_override.loop_start;
+            e_ov = cfg.loop_override.loop_end;
+        }
+        if (!c_ov.has_value()) c_ov = cfg.loop_override.loop_count;
+        if (!m_ov.has_value() && cfg.loop_override.max_loop_count > 0u) {
+            m_ov = cfg.loop_override.max_loop_count;
+        }
+        if (!kv_ov.has_value()) kv_ov = cfg.loop_override.kv_mode;
+
+        LoopConfig base_cfg = model_loop_cfg;
+        if (cfg.loop_override.input_mix_alpha > 0.0f) {
+            base_cfg.input_mix_alpha = cfg.loop_override.input_mix_alpha;
+        }
+        if (cfg.loop_override.halt_threshold > 0.0f) {
+            base_cfg.halt_threshold = cfg.loop_override.halt_threshold;
+        }
+        auto resolved = loaded_adapter.resolve_loop_config(
+            base_cfg, sp.n_layers, s_ov, e_ov, c_ov, m_ov, kv_ov);
+        if (!resolved.ok()) {
+            return resolved.status();
+        }
+        sp.loop_config = resolved.value();
+    } else {
+        auto resolved = loaded_adapter.resolve_loop_config(
+            model_loop_cfg, sp.n_layers,
+            cfg.loop_start_override, cfg.loop_end_override,
+            cfg.loop_count_override, cfg.loop_max_count_override,
+            cfg.loop_kv_mode_override);
+        if (!resolved.ok()) {
+            return resolved.status();
+        }
+        sp.loop_config = resolved.value();
     }
     if (auto st = sp.loop_config.validate(sp.n_layers); !st.ok()) {
         return st;
     }
+
+    const bool needs_loop_entry_save =
+        (sp.loop_config.input_mix_alpha > 0.0f) || loaded_adapter.uses_input_mix();
 
     if (auto bos = find_token_id_by_suffix(gguf, ".bos_token_id"); bos.has_value()) {
         sp.bos_token_id = *bos;
@@ -610,8 +796,8 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     }
     tp_world_ = std::move(tp_res.value());
 
-    // 6. Build PagedKvConfig (shared logical manager across all ranks)
-    const uint32_t total_kv_slots = sp.loop_config.total_kv_layer_slots(sp.n_layers);
+    // 6. Build PagedKvConfig (shared logical manager across all ranks; pre-allocates PerIter max_loop_count slots!)
+    const uint32_t total_kv_slots = sp.loop_config.max_kv_layer_slots(sp.n_layers);
     kv::PagedKvConfig kv_cfg{};
     kv_cfg.n_layers   = total_kv_slots;
     kv_cfg.n_head_kv  = sp.n_head_kv; // Per-rank pools override n_head_kv with local count below
@@ -623,8 +809,20 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     kv_cfg.layer_is_swa.resize(total_kv_slots, false);
     kv_cfg.layer_backing.assign(total_kv_slots, cfg.kv_backing);
 
-    for (const auto& step : schedule_) {
-        kv_cfg.layer_is_swa[step.kv_slot] = sp.sliding_window_pattern[step.layer_idx];
+    for (uint32_t l = 0u; l < sp.n_layers; ++l) {
+        kv_cfg.layer_is_swa[l] = sp.sliding_window_pattern[l];
+    }
+    if (sp.loop_config.kv_mode == LoopKvMode::PerIter &&
+        sp.loop_config.loop_end > sp.loop_config.loop_start) {
+        const uint32_t eff_max = sp.loop_config.effective_max_loop_count();
+        for (uint32_t iter = 1u; iter < eff_max; ++iter) {
+            for (uint32_t l = sp.loop_config.loop_start; l < sp.loop_config.loop_end; ++l) {
+                const uint32_t slot = sp.loop_config.kv_slot_for(l, iter, sp.n_layers);
+                if (slot < total_kv_slots) {
+                    kv_cfg.layer_is_swa[slot] = sp.sliding_window_pattern[l];
+                }
+            }
+        }
     }
     // Leave generous block slack for multi-turn RadixPrefixTree caching alongside active sequences
     if (max_parallel_slots_ == 1u) {
@@ -705,6 +903,10 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             static_b += align_up_256(kernels::repacked_matrix_bytes(embd_q, sp.vocab_size, sp.hidden_size));
         }
         static_b += align_up_256(static_cast<uint64_t>(sp.hidden_size) * sizeof(float)); // output_norm
+        if (loaded_adapter.valid()) {
+            static_b += align_up_256(loaded_adapter.required_vram_bytes()) +
+                        static_cast<uint64_t>(loaded_adapter.spec().iters.size()) * 2048ull;
+        }
         if (vocab_local > 0u) {
             static_b += align_up_256(kernels::repacked_matrix_bytes(lm_q, vocab_local, sp.hidden_size));
         }
@@ -884,6 +1086,9 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
 
         uint64_t scratch_b = 1024ull * 1024ull;
         scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float)); // residual
+        if (needs_loop_entry_save) {
+            scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float)); // loop_entry_f32
+        }
         scratch_b += align_up_256(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(uint16_t)); // h_norm
         scratch_b += 3ull * align_up_256(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, q_dim_local) * sizeof(uint16_t)); // q, gate, attn_out
         scratch_b += 2ull * align_up_256(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, kv_dim_local) * sizeof(uint16_t)); // k, v
@@ -1051,6 +1256,9 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         };
 
         auto p_res   = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float));
+        auto p_lent  = needs_loop_entry_save
+                           ? alloc_s(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(float))
+                           : core::Result<void*>(static_cast<void*>(nullptr));
         auto p_hn    = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * sp.hidden_size * sizeof(uint16_t));
         auto p_q     = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, q_dim_local) * sizeof(uint16_t));
         auto p_k     = alloc_s(static_cast<uint64_t>(max_batch_tokens_) * std::max<uint32_t>(1u, kv_dim_local) * sizeof(uint16_t));
@@ -1080,7 +1288,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         auto p_bsm   = alloc_s(
             static_cast<uint64_t>(runtime::kMaxParallelSlots) * sizeof(runtime::BatchSlotSampleMeta));
 
-        if (!p_res.ok() || !p_hn.ok() || !p_q.ok() || !p_k.ok() || !p_v.ok() || !p_g.ok() ||
+        if (!p_res.ok() || !p_lent.ok() || !p_hn.ok() || !p_q.ok() || !p_k.ok() || !p_v.ok() || !p_g.ok() ||
             !p_ao.ok() || !p_sub.ok() || !p_sub_f.ok() || !p_ffn.ok() || !p_log.ok() || !p_gs.ok() || !p_fs.ok() ||
             !p_vs.ok() || !p_tok.ok() || !p_pos.ok() || !p_tp.ok() || !p_tm.ok() || !p_dp.ok() ||
             !p_gm.ok() || !p_hist.ok() || !p_cs.ok() || !p_cl.ok() || !p_bsm.ok()) {
@@ -1088,6 +1296,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         }
 
         rs.residual_f32        = static_cast<float*>(p_res.value());
+        rs.loop_entry_f32      = static_cast<float*>(p_lent.value());
         rs.h_norm_f16          = p_hn.value();
         rs.q_f16               = p_q.value();
         rs.k_f16               = p_k.value();
@@ -1592,6 +1801,62 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         }
     }
 
+    // Upload optional LoopAdapter per-iteration conditioning weights ONCE into StaticWeights (0 mid-loop hipMalloc!)
+    if (loaded_adapter.valid()) {
+        const auto& aspec = loaded_adapter.spec();
+        for (uint32_t r = 0u; r < world_size; ++r) {
+            auto& rs = ranks_[r];
+            rs.loop_iters.resize(aspec.iters.size());
+            auto upload_vec = [&](const std::vector<float>& host_v) -> core::Result<const float*> {
+                if (host_v.empty()) {
+                    return static_cast<const float*>(nullptr);
+                }
+                const uint64_t bytes = static_cast<uint64_t>(host_v.size()) * sizeof(float);
+                auto sl = rs.arena.alloc_static_weight(bytes);
+                if (!sl.ok()) return sl.status();
+                if (auto st = upload_bytes_to_device(
+                        rs.device_id, sl.value().ptr, host_v.data(), static_cast<size_t>(bytes)); !st.ok()) {
+                    return st;
+                }
+                return static_cast<const float*>(sl.value().ptr);
+            };
+            for (size_t k = 0; k < aspec.iters.size(); ++k) {
+                const auto& hi = aspec.iters[k];
+                auto& di       = rs.loop_iters[k];
+                di.present          = hi.present;
+                di.has_input_mix    = hi.has_input_mix;
+                di.input_mix_scalar = hi.input_mix_scalar;
+                di.has_scale        = hi.has_scale;
+                di.scale_scalar     = hi.scale_scalar;
+                di.low_rank         = hi.low_rank;
+                if (!hi.present) {
+                    continue;
+                }
+                auto mv = upload_vec(hi.input_mix_vec);
+                if (!mv.ok()) return mv.status();
+                di.input_mix_vec = mv.value();
+
+                auto sv = upload_vec(hi.scale_vec);
+                if (!sv.ok()) return sv.status();
+                di.scale_vec = sv.value();
+
+                auto nv = upload_vec(hi.norm_weight);
+                if (!nv.ok()) return nv.status();
+                di.norm_weight = nv.value();
+
+                if (hi.has_low_rank()) {
+                    auto dv = upload_vec(hi.down_weight);
+                    if (!dv.ok()) return dv.status();
+                    di.down_weight = dv.value();
+
+                    auto uv = upload_vec(hi.up_weight);
+                    if (!uv.ok()) return uv.status();
+                    di.up_weight = uv.value();
+                }
+            }
+        }
+    }
+
     // Compute deterministic SHA-256 model fingerprint from GGUF metadata & tensor directory
     {
         core::Sha256 mh;
@@ -1621,8 +1886,11 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         model_fingerprint_sha256_ = mh.hex();
     }
 
-    spec_     = std::move(sp);
-    load_cfg_ = cfg;
+    spec_                  = std::move(sp);
+    loop_adapter_          = std::move(loaded_adapter);
+    needs_loop_entry_save_ = needs_loop_entry_save;
+    loop_adapter_hash_     = loop_adapter_.valid() ? loop_adapter_.spec().header_hash : 0u;
+    load_cfg_              = cfg;
     load_cfg_.overflow_ffn_layers = eff_overflow_ffn;
     load_cfg_.max_parallel_slots  = max_parallel_slots_;
     loaded_   = true;
@@ -1667,18 +1935,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     }
 
     // Compute exact active repacked weight bytes read per forward pass & aggregate peak GDDR BW
-    total_active_weight_bytes_ = 0u;
-    for (const auto& rs : ranks_) {
-        total_active_weight_bytes_ += rs.lm_head.weights().W_lm_head.total_bytes();
-        for (const auto& step : schedule_) {
-            const auto& layer = rs.layers[step.layer_idx];
-            const auto& aw    = layer.attn.weights();
-            const auto& fw    = layer.ffn.weights();
-            total_active_weight_bytes_ += aw.W_q.total_bytes() + aw.W_k.total_bytes() + aw.W_v.total_bytes() +
-                                          (aw.has_gate ? aw.W_gate.total_bytes() : 0u) + aw.W_o.total_bytes();
-            total_active_weight_bytes_ += fw.W_gate.total_bytes() + fw.W_up.total_bytes() + fw.W_down.total_bytes();
-        }
-    }
+    recompute_active_weight_bytes();
     double total_peak_bw = 0.0;
     if (auto dev_info = runtime::query_hip_device_info(); dev_info.ok()) {
         for (const auto& rs : ranks_) {
@@ -1784,6 +2041,10 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
             T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler         = prof;
+
+        if (auto st = emit_loop_conditioning_before_step(rs, stream, s, T); !st.ok()) {
+            return st;
+        }
 
         if (auto st = layer.attn.forward_local(stream, ain, asc); !st.ok()) {
             return st;
@@ -2191,6 +2452,10 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
             T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
+
+        if (auto lcst = emit_loop_conditioning_before_step(rs, st, s, T); !lcst.ok()) {
+            return lcst;
+        }
 
         if (auto ast = layer.attn.forward_local(st, ain, asc); !ast.ok()) {
             return ast;
@@ -2713,6 +2978,9 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                 T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
                             ain.lora_hook           = load_cfg_.lora_hook;
                             ain.profiler            = nullptr;
+                            if (auto lcst = emit_loop_conditioning_before_step(rs, st, s, T); !lcst.ok()) {
+                                return lcst;
+                            }
                             if (auto ast = layer.attn.forward_local(st, ain, asc); !ast.ok()) {
                                 return ast;
                             }
@@ -2916,6 +3184,9 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
                     ain.lora_hook           = load_cfg_.lora_hook;
                     ain.profiler         = rprof;
+                    if (auto lcst = emit_loop_conditioning_before_step(rs, st, s, T); !lcst.ok()) {
+                        return lcst;
+                    }
                     if (auto ast = layer.attn.forward_local(st, ain, asc); !ast.ok()) {
                         return ast;
                     }
@@ -3199,6 +3470,9 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
                         ain.lora_hook           = load_cfg_.lora_hook;
                         ain.profiler         = rprof;
+                        if (auto lcst = emit_loop_conditioning_before_step(rs, strm, s, T); !lcst.ok()) {
+                            return lcst;
+                        }
                         return layer.attn.forward_local(strm, ain, asc);
                     };
                     if (use_static_graph && run_lm_head && !profiling) {
@@ -3520,6 +3794,10 @@ core::Status MuseGlimmerRunner::record_single_gpu_batch_decode(
         ain.fa2_splits_override = 0u;
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
+
+        if (auto st = emit_loop_conditioning_before_step(rs, stream, s, B); !st.ok()) {
+            return st;
+        }
 
         if (auto st = layer.attn.forward_local_batched(stream, ain, asc); !st.ok()) {
             return st;
@@ -4309,6 +4587,9 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                             ain.fa2_splits_override = 0u;
                             ain.lora_hook           = load_cfg_.lora_hook;
                             ain.profiler            = nullptr;
+                            if (auto lcst = emit_loop_conditioning_before_step(rs, st, s, B); !lcst.ok()) {
+                                return lcst;
+                            }
                             if (auto ast = layer.attn.forward_local_batched(st, ain, asc); !ast.ok()) {
                                 return ast;
                             }
@@ -4483,6 +4764,9 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                         ain.split_k_override    = gemm_split_k_override_;
                         ain.lora_hook           = load_cfg_.lora_hook;
                         ain.profiler            = (r == 0u) ? prof_ptr : nullptr;
+                        if (auto lcst = emit_loop_conditioning_before_step(rs, st, s, B); !lcst.ok()) {
+                            rollback_kv(); return lcst;
+                        }
                         if (auto ast = layer.attn.forward_local_batched(st, ain, asc); !ast.ok()) {
                             rollback_kv(); return ast;
                         }
@@ -4636,6 +4920,9 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                         ain.split_k_override = gemm_split_k_override_;
                         ain.lora_hook        = load_cfg_.lora_hook;
                         ain.profiler         = (r == 0u) ? prof_ptr : nullptr;
+                        if (auto lcst = emit_loop_conditioning_before_step(rs, strm, s, B); !lcst.ok()) {
+                            return lcst;
+                        }
                         return layer.attn.forward_local_batched(strm, ain, asc);
                     }); !st.ok()) {
                     rollback_kv(); return st;
@@ -5329,6 +5616,17 @@ core::Status MuseGlimmerRunner::set_loop_count(uint32_t loop_count) {
         spec_.loop_config.loop_count = loop_count;
         return core::Status::Ok();
     }
+    const uint32_t max_allowed = spec_.loop_config.effective_max_loop_count();
+    if (loop_count > max_allowed) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "loop_count (" + std::to_string(loop_count) +
+                ") exceeds max_loop_count (" + std::to_string(max_allowed) + ")");
+    }
+    if (loop_count == spec_.loop_config.loop_count) {
+        return core::Status::Ok();
+    }
+
     LoopConfig next_cfg = spec_.loop_config;
     next_cfg.loop_count = loop_count;
     if (loop_count > 1u && next_cfg.loop_end <= next_cfg.loop_start) {
@@ -5347,25 +5645,9 @@ core::Status MuseGlimmerRunner::set_loop_count(uint32_t loop_count) {
     }
 
     spec_.loop_config = next_cfg;
-    schedule_.clear();
-    if (!spec_.loop_config.is_active()) {
-        schedule_.reserve(spec_.n_layers);
-        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
-            schedule_.push_back(LayerStep{l, 0u, l});
-        }
-    } else {
-        for (uint32_t l = 0u; l < spec_.loop_config.loop_start; ++l) {
-            schedule_.push_back(LayerStep{l, 0u, spec_.loop_config.kv_slot_for(l, 0u, spec_.n_layers)});
-        }
-        for (uint32_t iter = 0u; iter < spec_.loop_config.loop_count; ++iter) {
-            for (uint32_t l = spec_.loop_config.loop_start; l < spec_.loop_config.loop_end; ++l) {
-                schedule_.push_back(LayerStep{l, iter, spec_.loop_config.kv_slot_for(l, iter, spec_.n_layers)});
-            }
-        }
-        for (uint32_t l = spec_.loop_config.loop_end; l < spec_.n_layers; ++l) {
-            schedule_.push_back(LayerStep{l, 0u, spec_.loop_config.kv_slot_for(l, 0u, spec_.n_layers)});
-        }
-    }
+    rebuild_schedule();
+    recompute_active_weight_bytes();
+    clear_prefix_cache();
     for (auto& rs : ranks_) {
         if (rs.prefetched_first_ov_) {
             release_staging_lease(rs);
@@ -5396,6 +5678,12 @@ void MuseGlimmerRunner::rebuild_kv_fingerprint() {
     th.update_u32_le(spec_.loop_config.loop_end);
     th.update_u32_le(spec_.loop_config.loop_count);
     th.update_u8(static_cast<uint8_t>(spec_.loop_config.kv_mode));
+    th.update_u64_le(loop_adapter_hash_);
+    {
+        uint32_t mix_bits = 0u;
+        std::memcpy(&mix_bits, &spec_.loop_config.input_mix_alpha, sizeof(uint32_t));
+        th.update_u32_le(mix_bits);
+    }
     for (uint32_t l = 0u; l < kv_manager_.config().n_layers; ++l) {
         th.update_u8(kv_manager_.config().is_layer_swa(l) ? 1u : 0u);
     }

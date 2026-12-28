@@ -546,6 +546,12 @@
     setSelectValue('cfg-moe-tail-skip', c.moe_tail_skip);
     setSelectValue('cfg-cpu-moe', c.cpu_moe);
     setSelectValue('cfg-deadline', c.decode_deadline_ms);
+    if (document.activeElement !== $('cfg-loop-adapter') && $('cfg-loop-adapter')) $('cfg-loop-adapter').value = c.loop_adapter_path || '';
+    if (document.activeElement !== $('cfg-loop-count') && $('cfg-loop-count')) $('cfg-loop-count').value = c.loop_count ?? 0;
+    if (document.activeElement !== $('cfg-loop-start') && $('cfg-loop-start')) $('cfg-loop-start').value = c.loop_start ?? -1;
+    if (document.activeElement !== $('cfg-loop-end') && $('cfg-loop-end')) $('cfg-loop-end').value = c.loop_end ?? -1;
+    if ($('cfg-loop-kv-mode')) setSelectValue('cfg-loop-kv-mode', c.loop_kv_mode || 'auto');
+    if (document.activeElement !== $('cfg-idle-unload-sec') && $('cfg-idle-unload-sec')) $('cfg-idle-unload-sec').value = c.idle_unload_sec ?? 0;
     $('cfg-mlock').checked = !!c.mlock;
     $('cfg-no-mmap').checked = !!c.no_mmap;
 
@@ -1357,6 +1363,12 @@
     $('cfg-moe-tail-skip').addEventListener('change',  e => patchConfig({ moe_tail_skip: Number(e.target.value) }));
     $('cfg-cpu-moe').addEventListener('change',        e => patchConfig({ cpu_moe: e.target.value }));
     $('cfg-deadline').addEventListener('change',       e => patchConfig({ decode_deadline_ms: Number(e.target.value) }, { recompute: false }));
+    if ($('cfg-loop-adapter'))    $('cfg-loop-adapter').addEventListener('change',    e => patchConfig({ loop_adapter_path: e.target.value.trim() }, { recompute: false }));
+    if ($('cfg-loop-count'))      $('cfg-loop-count').addEventListener('change',      e => patchConfig({ loop_count: Math.max(0, Number(e.target.value) || 0) }, { recompute: false }));
+    if ($('cfg-loop-start'))      $('cfg-loop-start').addEventListener('change',      e => patchConfig({ loop_start: Number(e.target.value) }, { recompute: false }));
+    if ($('cfg-loop-end'))        $('cfg-loop-end').addEventListener('change',        e => patchConfig({ loop_end: Number(e.target.value) }, { recompute: false }));
+    if ($('cfg-loop-kv-mode'))    $('cfg-loop-kv-mode').addEventListener('change',    e => patchConfig({ loop_kv_mode: e.target.value }, { recompute: false }));
+    if ($('cfg-idle-unload-sec')) $('cfg-idle-unload-sec').addEventListener('change', e => patchConfig({ idle_unload_sec: Math.max(0, Number(e.target.value) || 0) }, { recompute: false }));
     $('cfg-mlock').addEventListener('change',          e => patchConfig({ mlock: e.target.checked }, { recompute: false }));
     $('cfg-no-mmap').addEventListener('change',        e => patchConfig({ no_mmap: e.target.checked }, { recompute: false }));
 
