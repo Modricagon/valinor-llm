@@ -96,4 +96,30 @@ struct KvCompactTailParams {
     const runtime::HipStream& stream,
     const KvCompactTailParams& params);
 
+struct KvCompactLayerDesc {
+    void*          k_pool          = nullptr;
+    void*          v_pool          = nullptr;
+    const int32_t* block_table_dev = nullptr;
+    uint32_t       swa_ring_blocks = 0;
+    uint32_t       reserved        = 0;
+};
+
+struct KvCompactTailBatchedParams {
+    const KvCompactLayerDesc* layers_dev         = nullptr; // [n_layers] device descriptor table
+    const int32_t*            accepted_slots_dev = nullptr; // [accepted_count] ascending offsets >= 0
+    uint32_t                  n_layers           = 0;
+    uint32_t                  base_slot          = 0;
+    uint32_t                  accepted_count     = 0;
+    uint32_t                  n_head_kv          = 0;
+    uint32_t                  head_dim           = 0;
+    KvDtype                   k_dtype            = KvDtype::F16;
+    KvDtype                   v_dtype            = KvDtype::F16;
+};
+
+// Single-launch multi-layer DFS side-branch KV compaction (grid.z = n_layers).
+// Replaces N_layers serial micro-launches with one parallel GPU dispatch (~15 us total).
+[[nodiscard]] core::Status launch_kv_compact_tail_batched(
+    const runtime::HipStream& stream,
+    const KvCompactTailBatchedParams& params);
+
 } // namespace valinor::engine::kernels

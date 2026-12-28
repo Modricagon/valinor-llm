@@ -57,7 +57,11 @@ core::Result<ParityComparisonResult> compare_parity(
     if (!std::isfinite(thresholds.min_cosine) || thresholds.min_cosine < -1.0 || thresholds.min_cosine > 1.0) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "ParityThresholds::min_cosine must be in [-1, 1]");
     }
-    if (reference.generated_tokens.empty() && reference.first_step_logits.empty()) {
+    if (!std::isfinite(thresholds.max_top_logprob_diff) || thresholds.max_top_logprob_diff < 0.0f) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "ParityThresholds::max_top_logprob_diff must be >= 0");
+    }
+    if (reference.generated_tokens.empty() && reference.first_step_logits.empty() &&
+        reference.first_step_top_logprobs.empty()) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "ParitySample reference is empty");
     }
 
@@ -79,7 +83,7 @@ core::Result<ParityComparisonResult> compare_parity(
     }
     res.tokens_exact_match = tok_ok;
 
-    // 2. Compare first-step logits when present in both samples
+    // 2. Compare first-step full logits (or fallback to top-K logprobs when reference comes from HTTP /completion)
     bool logits_ok = true;
     if (!reference.first_step_logits.empty() && !actual.first_step_logits.empty()) {
         if (reference.first_step_logits.size() != actual.first_step_logits.size()) {
@@ -89,7 +93,9 @@ core::Result<ParityComparisonResult> compare_parity(
                 std::to_string(reference.first_step_logits.size()) + " vs " +
                 std::to_string(actual.first_step_logits.size()) + ")");
         }
+        const size_t n = reference.first_step_logits.size();
         res.logits_compared = true;
+        res.checked_logits  = n;
         res.ref_argmax      = compute_argmax(reference.first_step_logits);
         res.actual_argmax   = compute_argmax(actual.first_step_logits);
         res.argmax_match    = (res.ref_argmax == res.actual_argmax);
@@ -101,7 +107,6 @@ core::Result<ParityComparisonResult> compare_parity(
         float  max_d   = 0.0f;
         bool   any_nan = false;
 
-        const size_t n = reference.first_step_logits.size();
         for (size_t i = 0; i < n; ++i) {
             const float a = reference.first_step_logits[i];
             const float b = actual.first_step_logits[i];
@@ -132,6 +137,84 @@ core::Result<ParityComparisonResult> compare_parity(
             logits_ok = (res.max_abs_logit_diff <= thresholds.max_logit_diff) &&
                         (res.cosine_similarity >= thresholds.min_cosine);
         }
+    } else if (!reference.first_step_top_logprobs.empty() && !actual.first_step_logits.empty()) {
+        const size_t vocab = actual.first_step_logits.size();
+        bool         any_nan = false;
+        float        max_v   = -std::numeric_limits<float>::infinity();
+        for (float v : actual.first_step_logits) {
+            if (!std::isfinite(v)) {
+                any_nan = true;
+                break;
+            }
+            if (v > max_v) {
+                max_v = v;
+            }
+        }
+
+        res.top_logprobs_compared = true;
+        res.checked_top_logprobs  = reference.first_step_top_logprobs.size();
+        res.actual_argmax         = compute_argmax(actual.first_step_logits);
+
+        double log_z = 0.0;
+        if (!any_nan) {
+            double sum_exp = 0.0;
+            for (float v : actual.first_step_logits) {
+                sum_exp += std::exp(static_cast<double>(v - max_v));
+            }
+            log_z = static_cast<double>(max_v) + std::log(sum_exp);
+        }
+
+        int32_t best_ref_id    = reference.first_step_top_logprobs[0].token_id;
+        float   best_ref_lp    = -std::numeric_limits<float>::infinity();
+        double  sum_abs        = 0.0;
+        float   max_d          = 0.0f;
+        bool    all_entries_ok = true;
+
+        for (const auto& entry : reference.first_step_top_logprobs) {
+            if (entry.token_id < 0 || static_cast<size_t>(entry.token_id) >= vocab) {
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    "ParitySample top_logprobs token_id out of vocab range");
+            }
+            if (!std::isfinite(entry.logprob)) {
+                any_nan = true;
+                break;
+            }
+            if (entry.logprob > best_ref_lp) {
+                best_ref_lp = entry.logprob;
+                best_ref_id = entry.token_id;
+            }
+            if (!any_nan) {
+                const double act_lp = static_cast<double>(actual.first_step_logits[static_cast<size_t>(entry.token_id)]) - log_z;
+                const float  diff   = static_cast<float>(std::fabs(act_lp - static_cast<double>(entry.logprob)));
+                // Significant tokens (logprob >= -6.0, p >= 0.25%) must satisfy strict max_top_logprob_diff;
+                // deep-tail tokens (p < 0.25%) allow 2x logprob margin across FP32 vs FP16 implementations.
+                const float  entry_limit = (entry.logprob < -6.0f)
+                                               ? (2.0f * thresholds.max_top_logprob_diff)
+                                               : thresholds.max_top_logprob_diff;
+                if (diff > entry_limit) {
+                    all_entries_ok = false;
+                }
+                if (diff > max_d) {
+                    max_d = diff;
+                }
+                sum_abs += static_cast<double>(diff);
+            }
+        }
+
+        res.ref_argmax   = best_ref_id;
+        res.argmax_match = (res.ref_argmax == res.actual_argmax);
+        if (any_nan) {
+            res.max_abs_logprob_diff  = std::numeric_limits<float>::infinity();
+            res.mean_abs_logprob_diff = std::numeric_limits<float>::infinity();
+            logits_ok                 = false;
+        } else {
+            res.max_abs_logprob_diff  = max_d;
+            res.mean_abs_logprob_diff = static_cast<float>(sum_abs / static_cast<double>(res.checked_top_logprobs));
+            logits_ok                 = res.argmax_match && all_entries_ok;
+        }
+    } else if (thresholds.require_logits) {
+        logits_ok = false;
     }
 
     const bool token_gate = !thresholds.require_exact_tokens || res.tokens_exact_match;
@@ -145,10 +228,18 @@ core::Result<ParityComparisonResult> compare_parity(
         oss << " first_mismatch=" << res.first_mismatch_index;
     }
     if (res.logits_compared) {
-        oss << " | max_logit_diff=" << res.max_abs_logit_diff
+        oss << " | checked_logits=" << res.checked_logits
+            << " max_logit_diff=" << res.max_abs_logit_diff
             << " mean_logit_diff=" << res.mean_abs_logit_diff
             << " cosine=" << res.cosine_similarity
             << " argmax=" << res.actual_argmax << "/" << res.ref_argmax;
+    } else if (res.top_logprobs_compared) {
+        oss << " | checked_top_logprobs=" << res.checked_top_logprobs
+            << " max_logprob_diff=" << res.max_abs_logprob_diff
+            << " mean_logprob_diff=" << res.mean_abs_logprob_diff
+            << " argmax=" << res.actual_argmax << "/" << res.ref_argmax;
+    } else {
+        oss << " | checked_logits=0 (" << (thresholds.require_logits ? "REQUIRED_MISSING" : "SKIPPED") << ")";
     }
     res.summary = oss.str();
     return res;
@@ -193,6 +284,13 @@ core::Status save_parity_dump(
     j["prompt_tokens"]     = sample.prompt_tokens;
     j["generated_tokens"]  = sample.generated_tokens;
     j["first_step_logits"] = sample.first_step_logits;
+    if (!sample.first_step_top_logprobs.empty()) {
+        nlohmann::json tlp = nlohmann::json::array();
+        for (const auto& e : sample.first_step_top_logprobs) {
+            tlp.push_back({{"id", e.token_id}, {"logprob", e.logprob}});
+        }
+        j["first_step_top_logprobs"] = std::move(tlp);
+    }
     const std::string text = j.dump(2);
     return io.write_all(
         path,
@@ -276,6 +374,30 @@ core::Result<ParitySample> load_parity_dump(
     }
     if (j.contains("first_step_logits") && j["first_step_logits"].is_array()) {
         out.first_step_logits = j["first_step_logits"].get<std::vector<float>>();
+    }
+    auto parse_top_logprobs = [&](const nlohmann::json& arr) {
+        if (!arr.is_array()) {
+            return;
+        }
+        for (const auto& item : arr) {
+            if (item.is_object() &&
+                item.contains("id") && item["id"].is_number_integer() &&
+                item.contains("logprob") && item["logprob"].is_number()) {
+                out.first_step_top_logprobs.push_back(TopLogprobEntry{
+                    item["id"].get<int32_t>(),
+                    item["logprob"].get<float>(),
+                });
+            }
+        }
+    };
+    if (j.contains("first_step_top_logprobs")) {
+        parse_top_logprobs(j["first_step_top_logprobs"]);
+    } else if (j.contains("completion_probabilities") &&
+               j["completion_probabilities"].is_array() &&
+               !j["completion_probabilities"].empty() &&
+               j["completion_probabilities"][0].is_object() &&
+               j["completion_probabilities"][0].contains("top_logprobs")) {
+        parse_top_logprobs(j["completion_probabilities"][0]["top_logprobs"]);
     }
     return out;
 }

@@ -106,7 +106,7 @@ uint32_t select_gemm_split_k(
     }
 
     const uint32_t n_row_tiles = static_cast<uint32_t>(align_up_32(N) / kTileRows);
-    const uint32_t target_wgs  = 336u; // Saturates 84-CU RDNA3 (4+ WGs/CU) & 64-CU RDNA4 without tail wave stall
+    const uint32_t target_wgs  = (T == 1u) ? 256u : 128u; // T=1 benefits from 256 WGs; T=2..16 WMMA saturates CUs at >=128 tiles without split-K partials!
     if (n_row_tiles >= target_wgs || n_col_tiles < (kMinKTilesPerSplit * 2u)) {
         return 1u;
     }

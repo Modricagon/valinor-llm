@@ -105,8 +105,7 @@ __global__ void k_paged_fa2_merge(
 // Single-launch DFS side-branch KV tail compaction (ADR-0006)
 // Grid: (n_head_kv, 2) where blockIdx.y == 0 compacts K pool and blockIdx.y == 1 compacts V pool.
 // Each Wave32 copies ascending accepted slots i = 0..accepted_count-1 in lockstep across BLOCK_SIZE=16 boundaries.
-__launch_bounds__(32)
-__global__ void k_kv_compact_tail(
+__device__ __forceinline__ void kv_compact_tail_body(
     uint8_t* __restrict__ k_pool,
     uint8_t* __restrict__ v_pool,
     const int32_t* __restrict__ block_table,
@@ -180,6 +179,50 @@ __global__ void k_kv_compact_tail(
     }
 }
 
+__launch_bounds__(32)
+__global__ void k_kv_compact_tail(
+    uint8_t* __restrict__ k_pool,
+    uint8_t* __restrict__ v_pool,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ accepted_slots,
+    uint32_t base_slot,
+    uint32_t accepted_count,
+    uint32_t n_head_kv,
+    uint32_t head_dim,
+    uint32_t swa_ring_blocks,
+    uint32_t k_dtype_u32,
+    uint32_t v_dtype_u32) {
+    kv_compact_tail_body(
+        k_pool, v_pool, block_table, accepted_slots, base_slot, accepted_count,
+        n_head_kv, head_dim, swa_ring_blocks, k_dtype_u32, v_dtype_u32);
+}
+
+// Single-launch batched multi-layer DFS side-branch KV compaction: grid = (n_head_kv, 2, n_layers).
+__launch_bounds__(32)
+__global__ void k_kv_compact_tail_batched(
+    const KvCompactLayerDesc* __restrict__ layers,
+    const int32_t* __restrict__ accepted_slots,
+    uint32_t base_slot,
+    uint32_t accepted_count,
+    uint32_t n_head_kv,
+    uint32_t head_dim,
+    uint32_t k_dtype_u32,
+    uint32_t v_dtype_u32) {
+    const KvCompactLayerDesc& desc = layers[blockIdx.z];
+    kv_compact_tail_body(
+        static_cast<uint8_t*>(desc.k_pool),
+        static_cast<uint8_t*>(desc.v_pool),
+        desc.block_table_dev,
+        accepted_slots,
+        base_slot,
+        accepted_count,
+        n_head_kv,
+        head_dim,
+        desc.swa_ring_blocks,
+        k_dtype_u32,
+        v_dtype_u32);
+}
+
 core::Status check_hip_aux(const char* name) {
     const hipError_t err = hipGetLastError();
     if (err == hipSuccess) {
@@ -242,6 +285,30 @@ core::Status hip_launch_kv_compact_tail(
         static_cast<uint32_t>(params.k_dtype),
         static_cast<uint32_t>(params.v_dtype));
     return check_hip_aux("k_kv_compact_tail");
+}
+
+core::Status hip_launch_kv_compact_tail_batched(
+    const runtime::HipStream& stream,
+    const KvCompactTailBatchedParams& params) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_kv_compact_tail_batched,
+        dim3(params.n_head_kv, 2u, params.n_layers),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        params.layers_dev,
+        params.accepted_slots_dev,
+        params.base_slot,
+        params.accepted_count,
+        params.n_head_kv,
+        params.head_dim,
+        static_cast<uint32_t>(params.k_dtype),
+        static_cast<uint32_t>(params.v_dtype));
+    return check_hip_aux("k_kv_compact_tail_batched");
 }
 
 } // namespace valinor::engine::kernels::detail

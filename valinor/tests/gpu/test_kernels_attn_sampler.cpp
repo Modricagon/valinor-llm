@@ -1447,3 +1447,243 @@ TEST_CASE("GPU: HIP Graph vs --no-graphs bit-exact equivalence (memcmp == 0) acr
             "CoherentMailbox mismatch at replay " << step);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Regression M6: TP=2 FP16 peer-exchange symmetry in k_m_turn (bit-identical Rank 0 vs Rank 1)
+// ---------------------------------------------------------------------------
+TEST_CASE("GPU: k_m_turn TP=2 FP16 peer exchange is bit-identical across Rank 0 and Rank 1 (M6)") {
+    const int dev_id = pick_gpu_device();
+    auto stream_res  = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream_res.ok());
+    HipStream& stream = stream_res.value();
+
+    // Test both fast LDS vectorized path (H=6656, H%4==0) and scalar fallback path (H=257)
+    for (const uint32_t H : {6656u, 257u}) {
+        const uint32_t T = 16u;
+        const size_t   N = static_cast<size_t>(T) * H;
+
+        uint32_t rng = 0x51A7BEEFu ^ H;
+        std::vector<float>    h_res_init(N);
+        std::vector<float>    h_d0(N);
+        std::vector<float>    h_d1(N);
+        std::vector<uint16_t> h_d0_f16(N);
+        std::vector<uint16_t> h_d1_f16(N);
+        std::vector<float>    h_post_w(H);
+        std::vector<float>    h_pre_w(H);
+
+        for (size_t i = 0; i < N; ++i) {
+            // Deliberately non-FP16-representable FP32 values to expose any asymmetric rounding
+            h_res_init[i] = rand_f32(rng, 4.0f) + 0.000137f;
+            h_d0[i]       = rand_f32(rng, 5.0f) + 0.000319f;
+            h_d1[i]       = rand_f32(rng, 5.0f) - 0.000271f;
+            h_d0_f16[i]   = f32_to_f16(h_d0[i]);
+            h_d1_f16[i]   = f32_to_f16(h_d1[i]);
+        }
+        for (uint32_t h = 0; h < H; ++h) {
+            h_post_w[h] = 0.8f + 0.4f * (static_cast<float>(h % 17u) / 16.0f);
+            h_pre_w[h]  = 0.9f + 0.2f * (static_cast<float>(h % 13u) / 12.0f);
+        }
+
+        auto d_res0   = upload_vec(dev_id, h_res_init);
+        auto d_res1   = upload_vec(dev_id, h_res_init);
+        auto d_d0     = upload_vec(dev_id, h_d0);
+        auto d_d1     = upload_vec(dev_id, h_d1);
+        auto d_d0_f16 = upload_vec(dev_id, h_d0_f16);
+        auto d_d1_f16 = upload_vec(dev_id, h_d1_f16);
+        auto d_post_w = upload_vec(dev_id, h_post_w);
+        auto d_pre_w  = upload_vec(dev_id, h_pre_w);
+        auto d_norm0  = HipDeviceBuffer::allocate(N * sizeof(uint16_t), dev_id).value();
+        auto d_norm1  = HipDeviceBuffer::allocate(N * sizeof(uint16_t), dev_id).value();
+
+        // Test both with post_norm_w_f32 (Muse path) and without post_norm_w_f32
+        for (const bool with_post_norm : {true, false}) {
+            REQUIRE(d_res0.copy_from_host(h_res_init.data(), N * sizeof(float)).ok());
+            REQUIRE(d_res1.copy_from_host(h_res_init.data(), N * sizeof(float)).ok());
+
+            MTurnParams p0{};
+            p0.residual_f32     = d_res0.as<float>();
+            p0.delta_f32        = d_d0.as<float>();
+            p0.delta_peer_f16   = d_d1_f16.data();
+            p0.post_norm_w_f32  = with_post_norm ? d_post_w.as<float>() : nullptr;
+            p0.pre_norm_w_f32   = d_pre_w.as<float>();
+            p0.norm_out_f16     = d_norm0.data();
+            p0.T                = T;
+            p0.H                = H;
+            p0.rms_eps          = 1e-5f;
+            p0.peer_first_order = false; // Rank 0: fp16(r0) + fp16(r1)
+
+            MTurnParams p1      = p0;
+            p1.residual_f32     = d_res1.as<float>();
+            p1.delta_f32        = d_d1.as<float>();
+            p1.delta_peer_f16   = d_d0_f16.data();
+            p1.norm_out_f16     = d_norm1.data();
+            p1.peer_first_order = true;  // Rank 1: fp16(r0) + fp16(r1)
+
+            REQUIRE(launch_m_turn(stream, p0).ok());
+            REQUIRE(launch_m_turn(stream, p1).ok());
+            REQUIRE(stream.synchronize().ok());
+
+            const auto out_res0  = download_vec<float>(d_res0, N);
+            const auto out_res1  = download_vec<float>(d_res1, N);
+            const auto out_norm0 = download_vec<uint16_t>(d_norm0, N);
+            const auto out_norm1 = download_vec<uint16_t>(d_norm1, N);
+
+            CHECK_MESSAGE(
+                std::memcmp(out_res0.data(), out_res1.data(), N * sizeof(float)) == 0,
+                "Rank 0 vs Rank 1 residual diverged for H=" << H << " post_norm=" << with_post_norm);
+            CHECK_MESSAGE(
+                std::memcmp(out_norm0.data(), out_norm1.data(), N * sizeof(uint16_t)) == 0,
+                "Rank 0 vs Rank 1 norm_out_f16 diverged for H=" << H << " post_norm=" << with_post_norm);
+        }
+    }
+}
+
+TEST_CASE("GPU: k_kv_compact_tail_batched compacts multi-layer Full+SWA pools in one launch matching CPU reference") {
+    const int dev_id = pick_gpu_device();
+    auto stream_res  = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream_res.ok());
+    HipStream& stream = stream_res.value();
+
+    constexpr uint32_t kNumLayers = 4u;
+    constexpr uint32_t kHeadKv    = 2u;
+    constexpr uint32_t kHeadDim   = 128u;
+    constexpr uint32_t kBaseSlot  = 14u; // Spans BLOCK_SIZE=16 boundary!
+    constexpr uint32_t kNKv       = kBaseSlot + 16u;
+    constexpr uint32_t kSwaRing   = 2u;
+
+    const std::vector<int32_t> accepted_slots = {0, 3, 5, 8, 12};
+    auto d_acc = upload_vec(dev_id, accepted_slots);
+
+    std::vector<PagedKvFixture>     fixtures;
+    std::vector<KvCompactLayerDesc> h_descs(kNumLayers);
+    fixtures.reserve(kNumLayers);
+
+    for (uint32_t l = 0u; l < kNumLayers; ++l) {
+        const bool is_swa = (l % 2u == 1u);
+        fixtures.push_back(build_paged_kv_fixture(
+            dev_id, kNKv, kHeadKv, kHeadDim, KvDtype::F16, KvDtype::F16, 0xD100u + l));
+        auto& fx = fixtures.back();
+
+        h_descs[l].k_pool          = fx.d_k_pool.data();
+        h_descs[l].v_pool          = fx.d_v_pool.data();
+        h_descs[l].block_table_dev = fx.d_bt.as<const int32_t>();
+        h_descs[l].swa_ring_blocks = is_swa ? kSwaRing : 0u;
+
+        REQUIRE(cpu_reference_kv_compact_tail(
+                    fx.h_k_pool, fx.h_v_pool, fx.block_table,
+                    accepted_slots, kBaseSlot, kHeadKv, kHeadDim,
+                    is_swa ? kSwaRing : 0u, KvDtype::F16, KvDtype::F16)
+                    .ok());
+    }
+
+    auto d_descs = upload_vec(dev_id, h_descs);
+
+    KvCompactTailBatchedParams p{};
+    p.layers_dev         = d_descs.as<const KvCompactLayerDesc>();
+    p.accepted_slots_dev = d_acc.as<const int32_t>();
+    p.n_layers           = kNumLayers;
+    p.base_slot          = kBaseSlot;
+    p.accepted_count     = static_cast<uint32_t>(accepted_slots.size());
+    p.n_head_kv          = kHeadKv;
+    p.head_dim           = kHeadDim;
+    p.k_dtype            = KvDtype::F16;
+    p.v_dtype            = KvDtype::F16;
+    REQUIRE(launch_kv_compact_tail_batched(stream, p).ok());
+    REQUIRE(stream.synchronize().ok());
+
+    for (uint32_t l = 0u; l < kNumLayers; ++l) {
+        const auto& fx    = fixtures[l];
+        const auto  got_k = download_vec<uint8_t>(fx.d_k_pool, fx.h_k_pool.size());
+        const auto  got_v = download_vec<uint8_t>(fx.d_v_pool, fx.h_v_pool.size());
+        CHECK(std::memcmp(got_k.data(), fx.h_k_pool.data(), fx.h_k_pool.size()) == 0);
+        CHECK(std::memcmp(got_v.data(), fx.h_v_pool.data(), fx.h_v_pool.size()) == 0);
+    }
+
+    // No-op & error branches
+    KvCompactTailBatchedParams noop_p = p;
+    noop_p.accepted_count = 0u;
+    CHECK(launch_kv_compact_tail_batched(stream, noop_p).ok());
+    KvCompactTailBatchedParams bad_p = p;
+    bad_p.layers_dev = nullptr;
+    CHECK_FALSE(launch_kv_compact_tail_batched(stream, bad_p).ok());
+}
+
+TEST_CASE("GPU: gated k_paged_fa2_prefill_wmma_128x32 is bit-exact deterministic across repeated launches (GFX11 TRANS hazard regression)") {
+    const int dev_id = pick_gpu_device();
+    auto stream_res  = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream_res.ok());
+    HipStream& stream = stream_res.value();
+
+    constexpr uint32_t T    = 512u; // Exercises BM=128, BN=32 WMMA prefill kernel (4 T-tiles x 16 heads = 64 WGs)
+    constexpr uint32_t nHQ  = 16u;
+    constexpr uint32_t nHKV = 2u;
+    constexpr uint32_t D    = 128u;
+    constexpr uint32_t nKV  = T;
+
+    uint32_t rng = 0xFA212832u;
+    auto fx = build_paged_kv_fixture(dev_id, nKV, nHKV, D, KvDtype::F16, KvDtype::F16, 0xFA20u);
+
+    const size_t n_elems = static_cast<size_t>(T) * nHQ * D;
+    std::vector<uint16_t> h_q(n_elems);
+    std::vector<uint16_t> h_gate(n_elems);
+    for (size_t i = 0; i < n_elems; ++i) {
+        h_q[i]    = f32_to_f16(rand_f32(rng, 1.5f));
+        // Realistic negative-skewed gate logits [-6.0, +2.0] that heavily exercise sigmoid(gate) in the epilogue
+        h_gate[i] = f32_to_f16(-2.0f + rand_f32(rng, 4.0f));
+    }
+
+    auto d_q    = upload_vec(dev_id, h_q);
+    auto d_gate = upload_vec(dev_id, h_gate);
+    auto d_out  = HipDeviceBuffer::allocate(n_elems * sizeof(uint16_t), dev_id).value();
+
+    PagedAttentionParams p{};
+    p.q_f16           = d_q.data();
+    p.k_pool          = fx.d_k_pool.data();
+    p.v_pool          = fx.d_v_pool.data();
+    p.gate_f16_opt    = d_gate.data();
+    p.out_f16         = d_out.data();
+    p.block_table_dev = fx.d_bt.as<int32_t>();
+    p.T               = T;
+    p.n_head_q        = nHQ;
+    p.n_head_kv       = nHKV;
+    p.head_dim        = D;
+    p.n_kv            = nKV;
+    p.q_pos_base      = 0u;
+    p.causal          = true;
+    p.k_dtype         = KvDtype::F16;
+    p.v_dtype         = KvDtype::F16;
+
+    REQUIRE(launch_paged_attention(stream, p).ok());
+    REQUIRE(stream.synchronize().ok());
+    const auto baseline = download_vec<uint16_t>(d_out, n_elems);
+
+    // 16 back-to-back launches must be 100% bit-identical (catches GFX11 VALUTransUseHazard corruption)
+    for (int iter = 0; iter < 16; ++iter) {
+        REQUIRE(launch_paged_attention(stream, p).ok());
+        REQUIRE(stream.synchronize().ok());
+        const auto cur = download_vec<uint16_t>(d_out, n_elems);
+        REQUIRE_MESSAGE(
+            std::memcmp(cur.data(), baseline.data(), n_elems * sizeof(uint16_t)) == 0,
+            "Gated FA2 128x32 non-deterministic on iteration " << iter);
+    }
+
+    // Spot-check numerical accuracy of the last 8 tokens (longest causal prefix = 512 KV tokens) against CPU reference
+    constexpr uint32_t kSpotT = 8u;
+    constexpr uint32_t kSpot0 = T - kSpotT;
+    std::vector<uint16_t> spot_q(
+        h_q.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kSpot0) * nHQ * D), h_q.end());
+    std::vector<uint16_t> spot_g(
+        h_gate.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kSpot0) * nHQ * D), h_gate.end());
+    std::vector<float> ref_spot(static_cast<size_t>(kSpotT) * nHQ * D, 0.0f);
+    REQUIRE(cpu_reference_paged_attention(
+                spot_q, fx.h_k_pool, fx.h_v_pool, spot_g, fx.block_table, {},
+                kSpotT, nHQ, nHKV, D, nKV, kSpot0, 0u, 0u, 0.0f, true, KvDtype::F16, KvDtype::F16, ref_spot)
+                .ok());
+    std::vector<uint16_t> ref_spot_f16(ref_spot.size());
+    for (size_t i = 0; i < ref_spot.size(); ++i) {
+        ref_spot_f16[i] = f32_to_f16(ref_spot[i]);
+    }
+    std::vector<uint16_t> got_spot(
+        baseline.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kSpot0) * nHQ * D), baseline.end());
+    CHECK(max_abs_diff_f16(got_spot, ref_spot_f16) < 8e-3f);
+}

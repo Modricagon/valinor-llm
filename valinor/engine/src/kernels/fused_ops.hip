@@ -47,8 +47,11 @@ __device__ __forceinline__ float read_delta_elem(
     bool peer_first) {
     const float a = delta_f32[idx];
     if (delta_peer_f16 != nullptr) {
-        const float b = kv_u16_f16_to_f32(delta_peer_f16[idx]);
-        return peer_first ? (b + a) : (a + b);
+        // Round local partial to FP16 identically to peer so Rank 0 (r0 + r1) and Rank 1 (r0 + r1)
+        // produce bit-identical post-AllReduce residuals across all layers (M6).
+        const float a16 = kv_u16_f16_to_f32(kv_f32_to_u16_f16(a));
+        const float b16 = kv_u16_f16_to_f32(delta_peer_f16[idx]);
+        return peer_first ? (b16 + a16) : (a16 + b16);
     }
     if (delta_peer_f32 == nullptr) {
         return a;
@@ -65,15 +68,19 @@ __device__ __forceinline__ float4 read_delta_f4(
     bool peer_first) {
     const float4 a = delta_f4[idx4];
     if (delta_peer_u2 != nullptr) {
+        const float ax = kv_u16_f16_to_f32(kv_f32_to_u16_f16(a.x));
+        const float ay = kv_u16_f16_to_f32(kv_f32_to_u16_f16(a.y));
+        const float az = kv_u16_f16_to_f32(kv_f32_to_u16_f16(a.z));
+        const float aw = kv_u16_f16_to_f32(kv_f32_to_u16_f16(a.w));
         const uint2 p  = delta_peer_u2[idx4];
         const float bx = kv_u16_f16_to_f32(static_cast<uint16_t>(p.x & 0xFFFFu));
         const float by = kv_u16_f16_to_f32(static_cast<uint16_t>(p.x >> 16u));
         const float bz = kv_u16_f16_to_f32(static_cast<uint16_t>(p.y & 0xFFFFu));
         const float bw = kv_u16_f16_to_f32(static_cast<uint16_t>(p.y >> 16u));
         if (peer_first) {
-            return make_float4(bx + a.x, by + a.y, bz + a.z, bw + a.w);
+            return make_float4(bx + ax, by + ay, bz + az, bw + aw);
         }
-        return make_float4(a.x + bx, a.y + by, a.z + bz, a.w + bw);
+        return make_float4(ax + bx, ay + by, az + bz, aw + bw);
     }
     if (delta_peer_f4 == nullptr) {
         return a;
@@ -93,12 +100,14 @@ __device__ __forceinline__ uint2 pack_f32x4_to_u16x4(float a, float b, float c, 
     return make_uint2(lo, hi);
 }
 
-// Fast vectorized LDS-cached k_m_turn for H <= 8192 && (H % 4 == 0):
+// Fast vectorized LDS-cached k_m_turn for H <= 8160 && (H % 4 == 0):
 //   - 128-bit float4 global loads/stores, 64-bit uint2 FP16 stores
-//   - Single read of delta_f32 & optional BAR1 P2P delta_peer_f32
+//   - Single read of delta_f32 & optional BAR1 P2P delta_peer_f32/f16
 //   - Single read + single write of residual_f32 (zero second global pass!)
 //   - Deterministic rank sum order (peer_first ? peer + local : local + peer)
-//   - Zero VGPR spills (~28 VGPRs, 32 KiB LDS)
+//   - Zero VGPR spills (~22 VGPRs, 32,672 B LDS <= 32 KiB -> 2 WGs/CU on RDNA3/4!)
+constexpr uint32_t kMTurnFastMaxH = 8160u;
+
 __launch_bounds__(kMTurnThreads)
 __global__ void k_m_turn_lds8k(
     float* __restrict__ residual_f32,
@@ -116,7 +125,7 @@ __global__ void k_m_turn_lds8k(
     uint32_t H,
     float rms_eps,
     uint32_t mturn_flags) {
-    __shared__ float s_buf[8192];
+    __shared__ float s_buf[kMTurnFastMaxH];
     __shared__ float s_wave[kMTurnWaves];
 
     const uint32_t t       = blockIdx.x;
@@ -705,7 +714,7 @@ core::Status hip_launch_m_turn(
         return (p == nullptr) || ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u);
     };
     const bool can_fast_lds8k =
-        (params.H <= 8192u) &&
+        (params.H <= kMTurnFastMaxH) &&
         ((params.H & 3u) == 0u) &&
         aligned16(params.residual_f32) &&
         aligned16(params.delta_f32) &&

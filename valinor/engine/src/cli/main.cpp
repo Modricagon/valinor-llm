@@ -136,6 +136,8 @@ void print_usage() {
         << "  --ref-server <url>         External OpenAI/completion reference server URL\n"
         << "  --max-logit-diff <f>       Max allowed absolute logit difference (default: 0.05)\n"
         << "  --min-cosine <f>           Min allowed logit cosine similarity (default: 0.999)\n"
+        << "  --require-logits           Fail --parity-check if ref lacks logits/top_logprobs\n"
+        << "  --max-top-logprob-diff <f> Max allowed |logprob| diff for top-K logprobs (default: 0.5)\n"
         << "  --bench                    Run built-in 5-category decode + cold prefill benchmark\n"
         << "  --bench-quick              Run quick built-in benchmark\n"
         << "  --bench-scale <mode>       Benchmark scale: standard | quick | toy\n"
@@ -297,6 +299,12 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.thresholds.min_cosine = std::stod(std::string(*v));
+        } else if (arg == "--require-logits") {
+            opts.thresholds.require_logits = true;
+        } else if (arg == "--max-top-logprob-diff") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.thresholds.max_top_logprob_diff = std::stof(std::string(*v));
         } else if (arg == "--suffix-draft") {
             opts.suffix_draft = true;
         } else if (arg == "--spec-draft-n-max") {
@@ -456,11 +464,12 @@ core::Result<engine::ParitySample> fetch_ref_from_server(
     cli.set_read_timeout(60);
 
     nlohmann::json body;
-    body["prompt"]      = std::vector<int32_t>(prompt_ids.begin(), prompt_ids.end());
-    body["n_predict"]   = max_tokens;
-    body["temperature"] = 0.0;
-    body["top_k"]       = 1;
+    body["prompt"]        = std::vector<int32_t>(prompt_ids.begin(), prompt_ids.end());
+    body["n_predict"]     = max_tokens;
+    body["temperature"]   = 0.0;
+    body["top_k"]         = 1;
     body["return_tokens"] = true;
+    body["n_probs"]       = 16;
 
     auto res = cli.Post("/completion", body.dump(), "application/json");
     if (!res) {
@@ -491,6 +500,23 @@ core::Result<engine::ParitySample> fetch_ref_from_server(
     }
     if (j.contains("first_step_logits") && j["first_step_logits"].is_array()) {
         ref.first_step_logits = j["first_step_logits"].get<std::vector<float>>();
+    }
+    if (j.contains("completion_probabilities") &&
+        j["completion_probabilities"].is_array() &&
+        !j["completion_probabilities"].empty() &&
+        j["completion_probabilities"][0].is_object() &&
+        j["completion_probabilities"][0].contains("top_logprobs") &&
+        j["completion_probabilities"][0]["top_logprobs"].is_array()) {
+        for (const auto& item : j["completion_probabilities"][0]["top_logprobs"]) {
+            if (item.is_object() &&
+                item.contains("id") && item["id"].is_number_integer() &&
+                item.contains("logprob") && item["logprob"].is_number()) {
+                ref.first_step_top_logprobs.push_back(engine::TopLogprobEntry{
+                    item["id"].get<int32_t>(),
+                    item["logprob"].get<float>(),
+                });
+            }
+        }
     }
     return ref;
 }
@@ -561,12 +587,25 @@ core::Result<engine::ParitySample> run_generation(
             gopts.sampling.base    = sampling;
             gopts.use_prefix_cache = true;
             gopts.stop_on_eos      = (muse->grammar_matcher() != nullptr);
+            if (capture_logits) {
+                // Capture step-0 (prefill) logits on the very first emitted token before any
+                // speculative verify_tree / decode_step overwrites last_logits_f32_!
+                gopts.on_token = [&](int32_t, const engine::spec::CpuSampleResult*) -> bool {
+                    if (out.first_step_logits.empty()) {
+                        auto lg = runner.get_last_logits_f32();
+                        if (lg.ok()) {
+                            out.first_step_logits = std::move(lg.value());
+                        }
+                    }
+                    return true;
+                };
+            }
             auto gr = muse->generate(gopts);
             if (!gr.ok()) {
                 return gr.status();
             }
             out.generated_tokens = std::move(gr.value().tokens);
-            if (capture_logits) {
+            if (capture_logits && out.first_step_logits.empty()) {
                 auto lg = runner.get_last_logits_f32();
                 if (lg.ok()) {
                     out.first_step_logits = std::move(lg.value());

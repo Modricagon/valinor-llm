@@ -112,6 +112,7 @@ ValinorHttpServer::ValinorHttpServer(
     impl_->server.set_read_timeout(60, 0);
     impl_->server.set_write_timeout(120, 0);
     impl_->server.set_keep_alive_max_count(100);
+    impl_->server.set_tcp_nodelay(true);
     impl_->server.set_default_headers({
         {"Access-Control-Allow-Origin", "*"},
         {"Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, anthropic-version"},

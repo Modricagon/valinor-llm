@@ -248,12 +248,19 @@ __device__ __forceinline__ void wmma_build_b_pair_from_reg(
 #endif
 }
 
-// Safe SiLU(x) = x / (1 + exp(-x)) in FP32.
+// Safe fast SiLU(x) = x / (1 + exp(-x)) in FP32 using native LLVM hardware v_exp_f32 + v_rcp_f32.
 __device__ __forceinline__ float silu_f32(float x) {
     if (x < -88.0f) {
         return 0.0f;
     }
+    if (x > 88.0f) {
+        return x;
+    }
+#if defined(__HIP_DEVICE_COMPILE__)
+    return x / (1.0f + __expf(-x));
+#else
     return x / (1.0f + expf(-x));
+#endif
 }
 
 // Helper to load 8 FP16 values from wave-uniform X[0, k_base..k_base+7] into float[8],

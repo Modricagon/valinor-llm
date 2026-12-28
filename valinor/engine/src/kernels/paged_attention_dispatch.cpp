@@ -177,4 +177,27 @@ core::Status launch_kv_compact_tail(
 #endif
 }
 
+core::Status launch_kv_compact_tail_batched(
+    const runtime::HipStream& stream,
+    const KvCompactTailBatchedParams& params) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid() || params.n_head_kv == 0u || params.head_dim == 0u ||
+        (params.head_dim % kKvSubBlock) != 0u || params.head_dim > 512u ||
+        !is_valid_kv_dtype(params.k_dtype) || !is_valid_kv_dtype(params.v_dtype) ||
+        params.layers_dev == nullptr || params.accepted_slots_dev == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_kv_compact_tail_batched: invalid argument");
+    }
+    if (params.accepted_count == 0u || params.n_layers == 0u) {
+        return core::Status::Ok();
+    }
+    return detail::hip_launch_kv_compact_tail_batched(stream, params);
+#else
+    (void)stream;
+    (void)params;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_kv_compact_tail_batched requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 } // namespace valinor::engine::kernels

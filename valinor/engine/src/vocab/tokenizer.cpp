@@ -597,11 +597,27 @@ core::Result<Tokenizer> Tokenizer::from_spec(TokenizerSpec spec) {
     }
 
     // Detect GPT-2 byte-unicode encoding (presence of U+0120 'Ġ' = \xC4\xA0 or U+010A 'Ċ' = \xC4\x8A)
+    tok.gpt2_byte_tid_.fill(-1);
     if (tok.model_ == TokenizerModel::ByteBpe) {
         const bool has_gpt2_space = tok.token_to_id_.contains("\xC4\xA0");
         const bool has_gpt2_nl    = tok.token_to_id_.contains("\xC4\x8A");
         const bool has_raw_space  = tok.token_to_id_.contains(" ");
         tok.uses_gpt2_byte_encoding_ = has_gpt2_space || has_gpt2_nl || !has_raw_space;
+        if (tok.uses_gpt2_byte_encoding_) {
+            const auto& tbl = gpt2_tables();
+            for (uint32_t b = 0u; b < 256u; ++b) {
+                const uint8_t len = tbl.byte_utf8_len[b];
+                const std::string key(&tbl.byte_utf8_buf[b * 2u], len);
+                const auto it = tok.token_to_id_.find(key);
+                if (it != tok.token_to_id_.end()) {
+                    tok.gpt2_byte_tid_[b] = it->second;
+                } else if (tok.byte_fallback_ids_[b] >= 0) {
+                    tok.gpt2_byte_tid_[b] = tok.byte_fallback_ids_[b];
+                } else if (tok.unk_token_id_ >= 0) {
+                    tok.gpt2_byte_tid_[b] = tok.unk_token_id_;
+                }
+            }
+        }
     } else {
         tok.uses_gpt2_byte_encoding_ = false;
     }
@@ -830,7 +846,6 @@ void Tokenizer::encode_bpe_piece(std::string_view piece, std::vector<int32_t>& o
     if (piece.empty()) {
         return;
     }
-    const std::string encoded = uses_gpt2_byte_encoding_ ? gpt2_bytes_to_unicode(piece) : std::string(piece);
 
     struct Sym {
         int32_t id    = -1;
@@ -840,33 +855,47 @@ void Tokenizer::encode_bpe_piece(std::string_view piece, std::vector<int32_t>& o
     };
 
     std::vector<Sym> syms;
-    syms.reserve(encoded.size());
+    syms.reserve(piece.size());
 
-    size_t pos = 0u;
-    while (pos < encoded.size()) {
-        const auto d = decode_utf8_at(encoded, pos);
-        const size_t len = std::max<size_t>(1u, d.length);
-        const std::string cp_str(encoded.substr(pos, len));
-        auto it = token_to_id_.find(cp_str);
-        int32_t tid = -1;
-        if (it != token_to_id_.end()) {
-            tid = it->second;
-        } else {
-            const uint8_t raw_b = static_cast<uint8_t>(encoded[pos]);
-            if (byte_fallback_ids_[raw_b] >= 0) {
-                tid = byte_fallback_ids_[raw_b];
-            } else if (unk_token_id_ >= 0) {
-                tid = unk_token_id_;
+    if (uses_gpt2_byte_encoding_) {
+        // Direct O(1) lookup per raw byte using precomputed gpt2_byte_tid_ (zero heap strings!).
+        for (unsigned char raw_b : piece) {
+            const int32_t tid = gpt2_byte_tid_[raw_b];
+            if (tid >= 0) {
+                const int32_t idx = static_cast<int32_t>(syms.size());
+                if (!syms.empty()) {
+                    syms.back().next = idx;
+                }
+                syms.push_back(Sym{tid, idx - 1, -1, true});
             }
         }
-        if (tid >= 0) {
-            const int32_t idx = static_cast<int32_t>(syms.size());
-            if (!syms.empty()) {
-                syms.back().next = idx;
+    } else {
+        size_t pos = 0u;
+        while (pos < piece.size()) {
+            const auto d = decode_utf8_at(piece, pos);
+            const size_t len = std::max<size_t>(1u, d.length);
+            const std::string cp_str(piece.substr(pos, len));
+            auto it = token_to_id_.find(cp_str);
+            int32_t tid = -1;
+            if (it != token_to_id_.end()) {
+                tid = it->second;
+            } else {
+                const uint8_t raw_b = static_cast<uint8_t>(piece[pos]);
+                if (byte_fallback_ids_[raw_b] >= 0) {
+                    tid = byte_fallback_ids_[raw_b];
+                } else if (unk_token_id_ >= 0) {
+                    tid = unk_token_id_;
+                }
             }
-            syms.push_back(Sym{tid, idx - 1, -1, true});
+            if (tid >= 0) {
+                const int32_t idx = static_cast<int32_t>(syms.size());
+                if (!syms.empty()) {
+                    syms.back().next = idx;
+                }
+                syms.push_back(Sym{tid, idx - 1, -1, true});
+            }
+            pos += len;
         }
-        pos += len;
     }
 
     if (syms.empty()) {
@@ -1027,8 +1056,30 @@ core::Result<std::vector<int32_t>> Tokenizer::encode(
             return;
         }
         const auto pieces = pretokenize_dfa(plain, pre_tokenizer_);
-        for (std::string_view p : pieces) {
-            encode_bpe_piece(p, ids);
+        if (pieces.size() >= 64u) {
+            // Exact per-call piece memoization (100% bit-identical BPE, eliminates redundant merges on long prompts!)
+            std::unordered_map<std::string_view, std::pair<size_t, size_t>> memo;
+            memo.reserve(std::min<size_t>(pieces.size(), 4096u));
+            for (std::string_view p : pieces) {
+                const auto it = memo.find(p);
+                if (it != memo.end()) {
+                    const size_t off = it->second.first;
+                    const size_t cnt = it->second.second;
+                    const size_t cur = ids.size();
+                    ids.resize(cur + cnt);
+                    for (size_t j = 0u; j < cnt; ++j) {
+                        ids[cur + j] = ids[off + j];
+                    }
+                } else {
+                    const size_t before = ids.size();
+                    encode_bpe_piece(p, ids);
+                    memo.emplace(p, std::make_pair(before, ids.size() - before));
+                }
+            }
+        } else {
+            for (std::string_view p : pieces) {
+                encode_bpe_piece(p, ids);
+            }
         }
     };
 

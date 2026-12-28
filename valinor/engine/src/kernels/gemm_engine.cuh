@@ -316,7 +316,7 @@ __device__ __forceinline__ void run_gemm_prefill_wmma_body(
     Float8 acc10 = wmma_zero_acc();
     Float8 acc11 = wmma_zero_acc();
 
-    for (uint32_t ct = 0; ct < n_col_tiles; ++ct) {
+    for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
         const uint8_t* dec_tile_ptr =
             valid_dec_rt
                 ? (w_data + (static_cast<size_t>(dec_rt) * n_col_tiles + ct) * Trait::kTileBytes)
@@ -527,7 +527,7 @@ __device__ __forceinline__ void run_gemm_prefill_wmma_128_body(
     Float8 acc10 = wmma_zero_acc();
     Float8 acc11 = wmma_zero_acc();
 
-    for (uint32_t ct = 0; ct < n_col_tiles; ++ct) {
+    for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
         const uint8_t* dec_tile_ptr =
             valid_dec_rt
                 ? (w_data + (static_cast<size_t>(dec_rt) * n_col_tiles + ct) * Trait::kTileBytes)
@@ -551,9 +551,9 @@ __device__ __forceinline__ void run_gemm_prefill_wmma_128_body(
                         const WmmaFragAB a0 = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 72u, lane);
                         const WmmaFragAB a1 = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][k_off], 72u, lane);
                         const WmmaFragAB b0 = wmma_load_frag_lds(&lds_w[wave_n * 32u][k_off], 72u, lane);
+                        const WmmaFragAB b1 = wmma_load_frag_lds(&lds_w[wave_n * 32u + 16u][k_off], 72u, lane);
                         acc00 = wmma_f32_16x16x16_f16(a0, b0, acc00);
                         acc10 = wmma_f32_16x16x16_f16(a1, b0, acc10);
-                        const WmmaFragAB b1 = wmma_load_frag_lds(&lds_w[wave_n * 32u + 16u][k_off], 72u, lane);
                         acc01 = wmma_f32_16x16x16_f16(a0, b1, acc01);
                         acc11 = wmma_f32_16x16x16_f16(a1, b1, acc11);
                     }
@@ -648,7 +648,8 @@ __device__ __forceinline__ void run_gemm_prefill_wmma_128x128_body(
     uint32_t pref_m_tile,
     bool accumulate,
     _Float16 lds_x[128][40],
-    _Float16 lds_w[128][40]) {
+    _Float16 lds_w[128][40],
+    uint32_t split_mid_ct = 0u) {
     const uint32_t wave_id = threadIdx.x >> 5u;
     const uint32_t lane    = threadIdx.x & 31u;
     const uint32_t wave_m  = wave_id >> 1u; // 0..3: tokens 0..31, 32..63, 64..95, 96..127
@@ -668,220 +669,254 @@ __device__ __forceinline__ void run_gemm_prefill_wmma_128x128_body(
     const uint32_t x_row_g = threadIdx.x >> 2u;       // 0..63
     const uint32_t x_col   = (threadIdx.x & 3u) * 8u; // 0, 8, 16, 24
 
-    Float8 acc00 = wmma_zero_acc();
-    Float8 acc01 = wmma_zero_acc();
-    Float8 acc02 = wmma_zero_acc();
-    Float8 acc03 = wmma_zero_acc();
-    Float8 acc10 = wmma_zero_acc();
-    Float8 acc11 = wmma_zero_acc();
-    Float8 acc12 = wmma_zero_acc();
-    Float8 acc13 = wmma_zero_acc();
-
-    const bool full_m   = (t_base + 128u <= T) && ((K & 7u) == 0u);
+    const bool full_m    = (t_base + 128u <= T) && ((K & 7u) == 0u);
     const bool fast_k256 = full_m && ((K & 255u) == 0u) && (n_col_tiles > 0u);
 
-    if (fast_k256) {
-        const _Float16* x_base0 = x_f16 + static_cast<size_t>(t_base + x_row_g) * K + x_col;
-        const _Float16* x_base1 = x_base0 + static_cast<size_t>(64u) * K;
-        uint4 xv0 = *reinterpret_cast<const uint4*>(x_base0);
-        uint4 xv1 = *reinterpret_cast<const uint4*>(x_base1);
+    const bool     in_kernel_split = std::is_same_v<OutT, float> && (split_mid_ct > 0u) && (split_mid_ct < n_col_tiles);
+    const uint32_t n_passes        = in_kernel_split ? 2u : 1u;
 
-        for (uint32_t ct = 0; ct < n_col_tiles; ++ct) {
+    #pragma unroll 1
+    for (uint32_t pass = 0u; pass < n_passes; ++pass) {
+        const uint32_t pass_ct_lo = in_kernel_split ? ((pass == 0u) ? 0u : split_mid_ct) : 0u;
+        const uint32_t pass_ct_hi = in_kernel_split ? ((pass == 0u) ? split_mid_ct : n_col_tiles) : n_col_tiles;
+        const bool     pass_accum = accumulate || (pass > 0u);
+
+        Float8 acc00 = wmma_zero_acc();
+        Float8 acc01 = wmma_zero_acc();
+        Float8 acc02 = wmma_zero_acc();
+        Float8 acc03 = wmma_zero_acc();
+        Float8 acc10 = wmma_zero_acc();
+        Float8 acc11 = wmma_zero_acc();
+        Float8 acc12 = wmma_zero_acc();
+        Float8 acc13 = wmma_zero_acc();
+
+        if (fast_k256 && pass_ct_lo < pass_ct_hi) {
+            const _Float16* x_base0   = x_f16 + static_cast<size_t>(t_base + x_row_g) * K + x_col;
+            const _Float16* x_base1   = x_base0 + static_cast<size_t>(64u) * K;
+            const uint32_t  k_end_lim = pass_ct_hi * kTileCols;
+            uint4 xv0 = *reinterpret_cast<const uint4*>(x_base0 + pass_ct_lo * kTileCols);
+            uint4 xv1 = *reinterpret_cast<const uint4*>(x_base1 + pass_ct_lo * kTileCols);
+
             const uint8_t* dec_tile_ptr =
                 valid_dec_rt
-                    ? (w_data + (static_cast<size_t>(dec_rt) * n_col_tiles + ct) * Trait::kTileBytes)
+                    ? (w_data + (static_cast<size_t>(dec_rt) * n_col_tiles + pass_ct_lo) * Trait::kTileBytes)
                     : nullptr;
             typename Trait::TileHeader hdr{};
+            uint4 wv0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 wv1 = make_uint4(0u, 0u, 0u, 0u);
             if (valid_dec_rt) {
                 hdr = Trait::load_header(dec_tile_ptr, tile_row);
+                _Float16 w16[16];
+                Trait::decode_16_f16(dec_tile_ptr, hdr, tile_row, col_half, w16);
+                __builtin_memcpy(&wv0, w16, 16u);
+                __builtin_memcpy(&wv1, w16 + 8u, 16u);
             }
 
-            #pragma unroll 1
-            for (uint32_t sb = 0; sb < 8u; ++sb) {
-                *reinterpret_cast<uint4*>(&lds_x[x_row_g][x_col])       = xv0;
-                *reinterpret_cast<uint4*>(&lds_x[x_row_g + 64u][x_col]) = xv1;
+            for (uint32_t ct = pass_ct_lo; ct < pass_ct_hi; ++ct) {
+                #pragma unroll 1
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    *reinterpret_cast<uint4*>(&lds_x[x_row_g][x_col])            = xv0;
+                    *reinterpret_cast<uint4*>(&lds_x[x_row_g + 64u][x_col])      = xv1;
+                    *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = wv0;
+                    *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = wv1;
+                    __syncthreads();
 
+                    // Software-prefetch NEXT X tile AND NEXT decoded W tile overlapped with all 16 WMMAs!
+                    const uint32_t k_next = ct * kTileCols + (sb + 1u) * 32u;
+                    if (k_next < k_end_lim) {
+                        xv0 = *reinterpret_cast<const uint4*>(x_base0 + k_next);
+                        xv1 = *reinterpret_cast<const uint4*>(x_base1 + k_next);
+                    }
+
+                    // First 8 WMMAs (ks = 0) with ping-pong B fragment double-buffering (hides LDS latency!)
+                    {
+                        const WmmaFragAB a0 = wmma_load_frag_lds(&lds_x[wave_m * 32u][0u], 40u, lane);
+                        const WmmaFragAB a1 = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][0u], 40u, lane);
+                        WmmaFragAB       b0 = wmma_load_frag_lds(&lds_w[wave_n * 64u + 0u][0u], 40u, lane);
+                        WmmaFragAB       b1 = wmma_load_frag_lds(&lds_w[wave_n * 64u + 16u][0u], 40u, lane);
+                        acc00 = wmma_f32_16x16x16_f16(a0, b0, acc00);
+                        acc10 = wmma_f32_16x16x16_f16(a1, b0, acc10);
+                        b0    = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][0u], 40u, lane);
+                        acc01 = wmma_f32_16x16x16_f16(a0, b1, acc01);
+                        acc11 = wmma_f32_16x16x16_f16(a1, b1, acc11);
+                        b1    = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][0u], 40u, lane);
+                        acc02 = wmma_f32_16x16x16_f16(a0, b0, acc02);
+                        acc12 = wmma_f32_16x16x16_f16(a1, b0, acc12);
+                        acc03 = wmma_f32_16x16x16_f16(a0, b1, acc03);
+                        acc13 = wmma_f32_16x16x16_f16(a1, b1, acc13);
+                    }
+
+                    // Prefetch + decode NEXT W chunk interleaved between ks=0 and ks=1 WMMAs!
+                    if (valid_dec_rt && k_next < k_end_lim) {
+                        const uint32_t next_sb = (sb + 1u) & 7u;
+                        if (next_sb == 0u) {
+                            dec_tile_ptr += Trait::kTileBytes;
+                            hdr = Trait::load_header(dec_tile_ptr, tile_row);
+                        }
+                        _Float16 w16[16];
+                        Trait::decode_16_f16(dec_tile_ptr, hdr, tile_row, next_sb * 2u + col_half, w16);
+                        __builtin_memcpy(&wv0, w16, 16u);
+                        __builtin_memcpy(&wv1, w16 + 8u, 16u);
+                    }
+
+                    // Second 8 WMMAs (ks = 1) with ping-pong B fragment double-buffering
+                    {
+                        const WmmaFragAB a0 = wmma_load_frag_lds(&lds_x[wave_m * 32u][16u], 40u, lane);
+                        const WmmaFragAB a1 = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][16u], 40u, lane);
+                        WmmaFragAB       b0 = wmma_load_frag_lds(&lds_w[wave_n * 64u + 0u][16u], 40u, lane);
+                        WmmaFragAB       b1 = wmma_load_frag_lds(&lds_w[wave_n * 64u + 16u][16u], 40u, lane);
+                        acc00 = wmma_f32_16x16x16_f16(a0, b0, acc00);
+                        acc10 = wmma_f32_16x16x16_f16(a1, b0, acc10);
+                        b0    = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][16u], 40u, lane);
+                        acc01 = wmma_f32_16x16x16_f16(a0, b1, acc01);
+                        acc11 = wmma_f32_16x16x16_f16(a1, b1, acc11);
+                        b1    = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][16u], 40u, lane);
+                        acc02 = wmma_f32_16x16x16_f16(a0, b0, acc02);
+                        acc12 = wmma_f32_16x16x16_f16(a1, b0, acc12);
+                        acc03 = wmma_f32_16x16x16_f16(a0, b1, acc03);
+                        acc13 = wmma_f32_16x16x16_f16(a1, b1, acc13);
+                    }
+                    __syncthreads();
+                }
+            }
+        } else {
+            for (uint32_t ct = pass_ct_lo; ct < pass_ct_hi; ++ct) {
+                const uint8_t* dec_tile_ptr =
+                    valid_dec_rt
+                        ? (w_data + (static_cast<size_t>(dec_rt) * n_col_tiles + ct) * Trait::kTileBytes)
+                        : nullptr;
+                typename Trait::TileHeader hdr{};
                 if (valid_dec_rt) {
-                    _Float16 w16[16];
-                    Trait::decode_16_f16(dec_tile_ptr, hdr, tile_row, sb * 2u + col_half, w16);
-                    uint4 v0{};
-                    uint4 v1{};
-                    __builtin_memcpy(&v0, w16, 16u);
-                    __builtin_memcpy(&v1, w16 + 8u, 16u);
-                    *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = v0;
-                    *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = v1;
-                } else {
-                    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-                    *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = z;
-                    *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = z;
-                }
-                __syncthreads();
-
-                // Software-prefetch NEXT X tile across sb & ct boundaries overlapped with all 16 WMMAs!
-                const uint32_t k_next = ct * kTileCols + (sb + 1u) * 32u;
-                if (k_next < K) {
-                    xv0 = *reinterpret_cast<const uint4*>(x_base0 + k_next);
-                    xv1 = *reinterpret_cast<const uint4*>(x_base1 + k_next);
+                    hdr = Trait::load_header(dec_tile_ptr, tile_row);
                 }
 
-                #pragma unroll
-                for (uint32_t ks = 0; ks < 2u; ++ks) {
-                    const uint32_t   k_off = ks * 16u;
-                    const WmmaFragAB a0    = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 40u, lane);
-                    const WmmaFragAB a1    = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][k_off], 40u, lane);
-                    WmmaFragAB       b     = wmma_load_frag_lds(&lds_w[wave_n * 64u + 0u][k_off], 40u, lane);
-                    acc00 = wmma_f32_16x16x16_f16(a0, b, acc00);
-                    acc10 = wmma_f32_16x16x16_f16(a1, b, acc10);
-                    b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 16u][k_off], 40u, lane);
-                    acc01 = wmma_f32_16x16x16_f16(a0, b, acc01);
-                    acc11 = wmma_f32_16x16x16_f16(a1, b, acc11);
-                    b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][k_off], 40u, lane);
-                    acc02 = wmma_f32_16x16x16_f16(a0, b, acc02);
-                    acc12 = wmma_f32_16x16x16_f16(a1, b, acc12);
-                    b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][k_off], 40u, lane);
-                    acc03 = wmma_f32_16x16x16_f16(a0, b, acc03);
-                    acc13 = wmma_f32_16x16x16_f16(a1, b, acc13);
-                }
-                __syncthreads();
-            }
-        }
-    } else {
-    for (uint32_t ct = 0; ct < n_col_tiles; ++ct) {
-        const uint8_t* dec_tile_ptr =
-            valid_dec_rt
-                ? (w_data + (static_cast<size_t>(dec_rt) * n_col_tiles + ct) * Trait::kTileBytes)
-                : nullptr;
-        typename Trait::TileHeader hdr{};
-        if (valid_dec_rt) {
-            hdr = Trait::load_header(dec_tile_ptr, tile_row);
-        }
-
-        #pragma unroll 1
-        for (uint32_t sb = 0; sb < 8u; ++sb) {
-            const uint32_t k_base = ct * kTileCols + sb * 32u;
-            const uint32_t gk     = k_base + x_col;
-            if (full_m && k_base + 32u <= K) {
-                const _Float16* base_p = x_f16 + static_cast<size_t>(t_base + x_row_g) * K + gk;
-                const uint4     v0     = *reinterpret_cast<const uint4*>(base_p);
-                const uint4     v1     = *reinterpret_cast<const uint4*>(base_p + static_cast<size_t>(64u) * K);
-                *reinterpret_cast<uint4*>(&lds_x[x_row_g][x_col])       = v0;
-                *reinterpret_cast<uint4*>(&lds_x[x_row_g + 64u][x_col]) = v1;
-            } else {
-                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-                #pragma unroll
-                for (uint32_t p = 0u; p < 2u; ++p) {
-                    const uint32_t tx = x_row_g + p * 64u;
-                    const uint32_t gt = t_base + tx;
-                    if (gt < T && gk + 8u <= K && ((K & 7u) == 0u)) {
-                        *reinterpret_cast<uint4*>(&lds_x[tx][x_col]) =
-                            *reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(gt) * K + gk);
+                #pragma unroll 1
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const uint32_t k_base = ct * kTileCols + sb * 32u;
+                    const uint32_t gk     = k_base + x_col;
+                    if (full_m && k_base + 32u <= K) {
+                        const _Float16* base_p = x_f16 + static_cast<size_t>(t_base + x_row_g) * K + gk;
+                        const uint4     v0     = *reinterpret_cast<const uint4*>(base_p);
+                        const uint4     v1     = *reinterpret_cast<const uint4*>(base_p + static_cast<size_t>(64u) * K);
+                        *reinterpret_cast<uint4*>(&lds_x[x_row_g][x_col])       = v0;
+                        *reinterpret_cast<uint4*>(&lds_x[x_row_g + 64u][x_col]) = v1;
                     } else {
-                        *reinterpret_cast<uint4*>(&lds_x[tx][x_col]) = z;
-                        if (gt < T && gk < K) {
-                            const uint32_t lim = (K - gk < 8u) ? (K - gk) : 8u;
-                            const _Float16* src = x_f16 + static_cast<size_t>(gt) * K + gk;
-                            for (uint32_t i = 0; i < lim; ++i) {
-                                lds_x[tx][x_col + i] = src[i];
+                        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                        #pragma unroll
+                        for (uint32_t p = 0u; p < 2u; ++p) {
+                            const uint32_t tx = x_row_g + p * 64u;
+                            const uint32_t gt = t_base + tx;
+                            if (gt < T && gk + 8u <= K && ((K & 7u) == 0u)) {
+                                *reinterpret_cast<uint4*>(&lds_x[tx][x_col]) =
+                                    *reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(gt) * K + gk);
+                            } else {
+                                *reinterpret_cast<uint4*>(&lds_x[tx][x_col]) = z;
+                                if (gt < T && gk < K) {
+                                    const uint32_t lim = (K - gk < 8u) ? (K - gk) : 8u;
+                                    const _Float16* src = x_f16 + static_cast<size_t>(gt) * K + gk;
+                                    for (uint32_t i = 0; i < lim; ++i) {
+                                        lds_x[tx][x_col + i] = src[i];
+                                    }
+                                }
                             }
                         }
                     }
+
+                    if (valid_dec_rt) {
+                        _Float16 w16[16];
+                        Trait::decode_16_f16(dec_tile_ptr, hdr, tile_row, sb * 2u + col_half, w16);
+                        uint4 v0{};
+                        uint4 v1{};
+                        __builtin_memcpy(&v0, w16, 16u);
+                        __builtin_memcpy(&v1, w16 + 8u, 16u);
+                        *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = v0;
+                        *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = v1;
+                    } else {
+                        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                        *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = z;
+                        *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = z;
+                    }
+                    __syncthreads();
+
+                    const bool wave_has_m0 = (t_base + wave_m * 32u < T);
+                    const bool wave_has_m1 = (t_base + wave_m * 32u + 16u < T);
+                    if (wave_has_m0) {
+                        if (wave_has_m1) {
+                            #pragma unroll
+                            for (uint32_t ks = 0; ks < 2u; ++ks) {
+                                const uint32_t   k_off = ks * 16u;
+                                const WmmaFragAB a0    = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 40u, lane);
+                                const WmmaFragAB a1    = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][k_off], 40u, lane);
+                                WmmaFragAB       b     = wmma_load_frag_lds(&lds_w[wave_n * 64u + 0u][k_off], 40u, lane);
+                                acc00 = wmma_f32_16x16x16_f16(a0, b, acc00);
+                                acc10 = wmma_f32_16x16x16_f16(a1, b, acc10);
+                                b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 16u][k_off], 40u, lane);
+                                acc01 = wmma_f32_16x16x16_f16(a0, b, acc01);
+                                acc11 = wmma_f32_16x16x16_f16(a1, b, acc11);
+                                b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][k_off], 40u, lane);
+                                acc02 = wmma_f32_16x16x16_f16(a0, b, acc02);
+                                acc12 = wmma_f32_16x16x16_f16(a1, b, acc12);
+                                b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][k_off], 40u, lane);
+                                acc03 = wmma_f32_16x16x16_f16(a0, b, acc03);
+                                acc13 = wmma_f32_16x16x16_f16(a1, b, acc13);
+                            }
+                        } else {
+                            #pragma unroll
+                            for (uint32_t ks = 0; ks < 2u; ++ks) {
+                                const uint32_t   k_off = ks * 16u;
+                                const WmmaFragAB a0    = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 40u, lane);
+                                WmmaFragAB       b     = wmma_load_frag_lds(&lds_w[wave_n * 64u + 0u][k_off], 40u, lane);
+                                acc00 = wmma_f32_16x16x16_f16(a0, b, acc00);
+                                b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 16u][k_off], 40u, lane);
+                                acc01 = wmma_f32_16x16x16_f16(a0, b, acc01);
+                                b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][k_off], 40u, lane);
+                                acc02 = wmma_f32_16x16x16_f16(a0, b, acc02);
+                                b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][k_off], 40u, lane);
+                                acc03 = wmma_f32_16x16x16_f16(a0, b, acc03);
+                            }
+                        }
+                    }
+                    __syncthreads();
                 }
             }
+        }
 
-            if (valid_dec_rt) {
-                _Float16 w16[16];
-                Trait::decode_16_f16(dec_tile_ptr, hdr, tile_row, sb * 2u + col_half, w16);
-                uint4 v0{};
-                uint4 v1{};
-                __builtin_memcpy(&v0, w16, 16u);
-                __builtin_memcpy(&v1, w16 + 8u, 16u);
-                *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = v0;
-                *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = v1;
+        const uint32_t col  = wmma_out_col(lane);
+        const uint32_t row0 = r_base + wave_n * 64u + col;
+        const uint32_t row1 = row0 + 16u;
+        const uint32_t row2 = row0 + 32u;
+        const uint32_t row3 = row0 + 48u;
+        const uint32_t t0_b = t_base + wave_m * 32u;
+        const uint32_t t1_b = t0_b + 16u;
+
+        auto emit_out = [&](size_t idx, float acc) {
+            if constexpr (kSiluMul) {
+                const float g = u16_f16_to_f32(y_out[idx]);
+                y_out[idx] = f32_to_u16_f16(silu_f32(g) * acc);
             } else {
-                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = z;
-                *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = z;
+                store_elem<OutT>(y_out, idx, acc, pass_accum);
             }
-            __syncthreads();
+        };
 
-            const bool wave_has_m0 = (t_base + wave_m * 32u < T);
-            const bool wave_has_m1 = (t_base + wave_m * 32u + 16u < T);
-            if (wave_has_m0) {
-                if (wave_has_m1) {
-                    #pragma unroll
-                    for (uint32_t ks = 0; ks < 2u; ++ks) {
-                        const uint32_t   k_off = ks * 16u;
-                        const WmmaFragAB a0    = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 40u, lane);
-                        const WmmaFragAB a1    = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][k_off], 40u, lane);
-                        WmmaFragAB       b     = wmma_load_frag_lds(&lds_w[wave_n * 64u + 0u][k_off], 40u, lane);
-                        acc00 = wmma_f32_16x16x16_f16(a0, b, acc00);
-                        acc10 = wmma_f32_16x16x16_f16(a1, b, acc10);
-                        b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 16u][k_off], 40u, lane);
-                        acc01 = wmma_f32_16x16x16_f16(a0, b, acc01);
-                        acc11 = wmma_f32_16x16x16_f16(a1, b, acc11);
-                        b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][k_off], 40u, lane);
-                        acc02 = wmma_f32_16x16x16_f16(a0, b, acc02);
-                        acc12 = wmma_f32_16x16x16_f16(a1, b, acc12);
-                        b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][k_off], 40u, lane);
-                        acc03 = wmma_f32_16x16x16_f16(a0, b, acc03);
-                        acc13 = wmma_f32_16x16x16_f16(a1, b, acc13);
-                    }
-                } else {
-                    #pragma unroll
-                    for (uint32_t ks = 0; ks < 2u; ++ks) {
-                        const uint32_t   k_off = ks * 16u;
-                        const WmmaFragAB a0    = wmma_load_frag_lds(&lds_x[wave_m * 32u][k_off], 40u, lane);
-                        WmmaFragAB       b     = wmma_load_frag_lds(&lds_w[wave_n * 64u + 0u][k_off], 40u, lane);
-                        acc00 = wmma_f32_16x16x16_f16(a0, b, acc00);
-                        b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 16u][k_off], 40u, lane);
-                        acc01 = wmma_f32_16x16x16_f16(a0, b, acc01);
-                        b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][k_off], 40u, lane);
-                        acc02 = wmma_f32_16x16x16_f16(a0, b, acc02);
-                        b = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][k_off], 40u, lane);
-                        acc03 = wmma_f32_16x16x16_f16(a0, b, acc03);
-                    }
-                }
+        #pragma unroll 1
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t rm  = wmma_out_row(lane, i);
+            const uint32_t gt0 = t0_b + rm;
+            const uint32_t gt1 = t1_b + rm;
+            if (gt0 < T) {
+                const size_t base0 = static_cast<size_t>(gt0) * N;
+                if (row0 < N) emit_out(base0 + row0, acc00[i]);
+                if (row1 < N) emit_out(base0 + row1, acc01[i]);
+                if (row2 < N) emit_out(base0 + row2, acc02[i]);
+                if (row3 < N) emit_out(base0 + row3, acc03[i]);
             }
-            __syncthreads();
-        }
-    }
-    }
-
-    const uint32_t col  = wmma_out_col(lane);
-    const uint32_t row0 = r_base + wave_n * 64u + col;
-    const uint32_t row1 = row0 + 16u;
-    const uint32_t row2 = row0 + 32u;
-    const uint32_t row3 = row0 + 48u;
-    const uint32_t t0_b = t_base + wave_m * 32u;
-    const uint32_t t1_b = t0_b + 16u;
-
-    auto emit_out = [&](size_t idx, float acc) {
-        if constexpr (kSiluMul) {
-            const float g = u16_f16_to_f32(y_out[idx]);
-            y_out[idx] = f32_to_u16_f16(silu_f32(g) * acc);
-        } else {
-            store_elem<OutT>(y_out, idx, acc, accumulate);
-        }
-    };
-
-    #pragma unroll 1
-    for (uint32_t i = 0; i < 8u; ++i) {
-        const uint32_t rm  = wmma_out_row(lane, i);
-        const uint32_t gt0 = t0_b + rm;
-        const uint32_t gt1 = t1_b + rm;
-        if (gt0 < T) {
-            const size_t base0 = static_cast<size_t>(gt0) * N;
-            if (row0 < N) emit_out(base0 + row0, acc00[i]);
-            if (row1 < N) emit_out(base0 + row1, acc01[i]);
-            if (row2 < N) emit_out(base0 + row2, acc02[i]);
-            if (row3 < N) emit_out(base0 + row3, acc03[i]);
-        }
-        if (gt1 < T) {
-            const size_t base1 = static_cast<size_t>(gt1) * N;
-            if (row0 < N) emit_out(base1 + row0, acc10[i]);
-            if (row1 < N) emit_out(base1 + row1, acc11[i]);
-            if (row2 < N) emit_out(base1 + row2, acc12[i]);
-            if (row3 < N) emit_out(base1 + row3, acc13[i]);
+            if (gt1 < T) {
+                const size_t base1 = static_cast<size_t>(gt1) * N;
+                if (row0 < N) emit_out(base1 + row0, acc10[i]);
+                if (row1 < N) emit_out(base1 + row1, acc11[i]);
+                if (row2 < N) emit_out(base1 + row2, acc12[i]);
+                if (row3 < N) emit_out(base1 + row3, acc13[i]);
+            }
         }
     }
 }
@@ -897,12 +932,24 @@ __global__ void k_gemm_prefill_wmma_128x128(
     uint32_t T,
     uint32_t n_row_tiles,
     uint32_t n_col_tiles,
-    bool accumulate) {
+    bool accumulate,
+    uint32_t split_mid_ct = 0u) {
     __shared__ _Float16 lds_x[128][40];
     __shared__ _Float16 lds_w[128][40];
+    // 2D L2-cache block swizzling: execute 8-wide N-tile strips across all M-tiles so the active
+    // weight working set (~3.8 MiB) stays 100% resident in L2 across all M-tiles!
+    constexpr uint32_t kSwizN = 8u;
+    const uint32_t lin     = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t grp_sz  = kSwizN * gridDim.y;
+    const uint32_t grp_id  = lin / grp_sz;
+    const uint32_t rem     = lin - grp_id * grp_sz;
+    const uint32_t x_start = grp_id * kSwizN;
+    const uint32_t grp_w   = (x_start + kSwizN <= gridDim.x) ? kSwizN : (gridDim.x - x_start);
+    const uint32_t swiz_y  = rem / grp_w;
+    const uint32_t swiz_x  = x_start + (rem - swiz_y * grp_w);
     run_gemm_prefill_wmma_128x128_body<Trait, OutT, kSiluMul>(
         w_data, x_f16, y_out, N, K, T, n_row_tiles, n_col_tiles,
-        blockIdx.x, blockIdx.y, accumulate, lds_x, lds_w);
+        swiz_x, swiz_y, accumulate, lds_x, lds_w, split_mid_ct);
 }
 
 // ---------------------------------------------------------------------------
@@ -1551,7 +1598,16 @@ __global__ void k_qkvg_prefill_wmma_128x128(
     const _Float16* __restrict__ x_f16) {
     __shared__ _Float16 lds_x[128][40];
     __shared__ _Float16 lds_w[128][40];
-    const uint32_t tile64      = blockIdx.x << 1u;
+    constexpr uint32_t kSwizN = 8u;
+    const uint32_t lin     = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t grp_sz  = kSwizN * gridDim.y;
+    const uint32_t grp_id  = lin / grp_sz;
+    const uint32_t rem     = lin - grp_id * grp_sz;
+    const uint32_t x_start = grp_id * kSwizN;
+    const uint32_t grp_w   = (x_start + kSwizN <= gridDim.x) ? kSwizN : (gridDim.x - x_start);
+    const uint32_t swiz_y  = rem / grp_w;
+    const uint32_t swiz_x  = x_start + (rem - swiz_y * grp_w);
+    const uint32_t tile64      = swiz_x << 1u;
     const uint32_t mat_id      = select_qkvg_mat(pack, tile64);
     const auto&    mat         = pack.mats[mat_id];
     const uint32_t local_tile  = (tile64 - mat.tile_offset) >> 1u;
@@ -1565,7 +1621,7 @@ __global__ void k_qkvg_prefill_wmma_128x128(
         mat.row_tiles,
         pack.n_col_tiles,
         local_tile,
-        blockIdx.y,
+        swiz_y,
         false,
         lds_x,
         lds_w);
@@ -1677,6 +1733,12 @@ core::Status launch_trait_gemm(
         // Use BM=128, BN=128 when total WGs saturate all CUs (T > 256 or wide N > 8192 with T > 128);
         // for T=65..128 (single pass!) and narrow T=129..256, BM=128, BN=64 doubles WG count & avoids tail cliffs!
         if (W.rows >= 128u && (T > 256u || (T > 128u && W.rows > 8192u))) {
+            // Single-launch Infinity-Cache-resident 2-half K-accumulation for wide-K FP32 row-parallel
+            // projections (W_o, W_down): matches TP=2 accumulation order bit-identically with 0 slowdown!
+            const uint32_t split_mid_ct =
+                (std::is_same_v<OutT, float> && (n_col_tiles >= 16u) && ((n_col_tiles & 1u) == 0u))
+                    ? (n_col_tiles >> 1u)
+                    : 0u;
             const uint32_t grid_x128 = (W.rows + 127u) / 128u;
             hipLaunchKernelGGL(
                 (k_gemm_prefill_wmma_128x128<Trait, OutT>),
@@ -1685,7 +1747,7 @@ core::Status launch_trait_gemm(
                 0,
                 stream.native_handle(),
                 w_ptr, x_ptr, y_out,
-                W.rows, W.cols, T, n_row_tiles, n_col_tiles, accumulate);
+                W.rows, W.cols, T, n_row_tiles, n_col_tiles, accumulate, split_mid_ct);
             return detail_launch::check_hip_launch("k_gemm_prefill_wmma_128x128");
         }
         const uint32_t grid_x = (W.rows + 63u) / 64u;

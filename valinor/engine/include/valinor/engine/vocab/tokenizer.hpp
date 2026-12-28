@@ -170,6 +170,7 @@ private:
     std::unordered_map<std::string, int32_t>    token_to_id_;
     std::unordered_map<uint64_t, MergeEntry>    merge_ranks_;
     std::array<int32_t, 256>                    byte_fallback_ids_{};
+    std::array<int32_t, 256>                    gpt2_byte_tid_{};
     std::array<uint8_t, 256>                    special_first_byte_{};
     std::vector<TrieNode>                       special_trie_;
     std::unordered_set<int32_t>                 eog_ids_;

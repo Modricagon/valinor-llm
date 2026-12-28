@@ -16,17 +16,25 @@ namespace valinor::engine {
 // Deterministic Golden Parity Dump & Comparison Logic (Zone 1 Pure C++20)
 //   Used by valinor-engine --parity-check and valinor-test-e2e (ADR-0009, ADR-0010).
 // ---------------------------------------------------------------------------
+struct TopLogprobEntry {
+    int32_t token_id = -1;
+    float   logprob  = 0.0f;
+};
+
 struct ParitySample {
-    std::string          model_name;
-    std::vector<int32_t> prompt_tokens;
-    std::vector<int32_t> generated_tokens;
-    std::vector<float>   first_step_logits;
+    std::string                  model_name              = {};
+    std::vector<int32_t>         prompt_tokens           = {};
+    std::vector<int32_t>         generated_tokens        = {};
+    std::vector<float>           first_step_logits       = {};
+    std::vector<TopLogprobEntry> first_step_top_logprobs = {};
 };
 
 struct ParityThresholds {
     float  max_logit_diff       = 5e-2f;
     double min_cosine           = 0.999;
     bool   require_exact_tokens = true;
+    bool   require_logits       = false;
+    float  max_top_logprob_diff = 0.5f;
 };
 
 struct ParityComparisonResult {
@@ -35,12 +43,17 @@ struct ParityComparisonResult {
     size_t      first_mismatch_index  = static_cast<size_t>(-1);
     bool        tokens_exact_match    = false;
     bool        logits_compared       = false;
+    size_t      checked_logits        = 0;
+    bool        top_logprobs_compared = false;
+    size_t      checked_top_logprobs  = 0;
     bool        argmax_match          = true;
     int32_t     ref_argmax            = -1;
     int32_t     actual_argmax         = -1;
     float       max_abs_logit_diff    = 0.0f;
     float       mean_abs_logit_diff   = 0.0f;
     double      cosine_similarity     = 1.0;
+    float       max_abs_logprob_diff  = 0.0f;
+    float       mean_abs_logprob_diff = 0.0f;
     std::string summary;
 };
 

@@ -214,6 +214,7 @@ private:
         uint32_t*                               grammar_mask_dev   = nullptr; // [max_lm_t * ceil(vocab/32)]
         int32_t*                                history_tokens_dev = nullptr; // [max_ctx]
         int32_t*                                compact_slots_dev  = nullptr; // [16] dedicated async compact slots
+        kernels::KvCompactLayerDesc*            compact_layers_dev = nullptr; // [n_layers] static layer descriptors for 1-launch compaction
         runtime::HipPinnedBuffer                meta_pinned{};
         runtime::HipPinnedBuffer                compact_slots_pinned{};       // Dedicated 64B pinned staging (zero sync!)
 
@@ -222,6 +223,8 @@ private:
         runtime::HipEvent                       vtopk_ready_event{};
         runtime::HipEvent                       tp_attn_ready_event{};
         runtime::HipEvent                       tp_ffn_ready_event{};
+        runtime::HipEvent                       meta_upload_done_event{};
+        bool                                    meta_upload_pending   = false;
         runtime::HipDeviceBuffer                peer_inbox_attn_buf{};     // Uncached VRAM for BAR1 P2P coherency
         runtime::HipDeviceBuffer                peer_inbox_ffn_buf{};      // Uncached VRAM for BAR1 P2P coherency
         runtime::HipDeviceBuffer                peer_signal_buf{};         // Uncached VRAM for BAR1 P2P barrier

@@ -616,11 +616,11 @@ TEST_CASE("WP1.6 valinor-engine CLI Round-Trip: --valinor-auto-dry-run & --parit
         REQUIRE(std::filesystem::exists(dump_path));
 
         const std::string cmd_par1 = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
-                                     " --no-graphs --parity-check --ref-file " + quote_arg(dump_path);
+                                     " --no-graphs --parity-check --require-logits --ref-file " + quote_arg(dump_path);
         CHECK(run_cli_cmd(cmd_par1) == 0);
 
         const std::string cmd_par2 = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
-                                     " --tp-same-gpu 2 --shard-weights 0.6,0.4 --parity-check --ref-file " + quote_arg(dump_path);
+                                     " --tp-same-gpu 2 --shard-weights 0.6,0.4 --parity-check --require-logits --ref-file " + quote_arg(dump_path);
         CHECK(run_cli_cmd(cmd_par2) == 0);
     }
 }

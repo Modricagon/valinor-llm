@@ -1005,7 +1005,132 @@ TEST_CASE("WP1.6 ModelRegistry & Parity Comparison / Dump I/O (Zone 1 CPU)") {
     REQUIRE(c_tok_only.ok());
     CHECK(c_tok_only.value().passed);
     CHECK_FALSE(c_tok_only.value().logits_compared);
+    CHECK(c_tok_only.value().checked_logits == 0u);
+    CHECK(c_tok_only.value().summary.find("SKIPPED") != std::string::npos);
     CHECK(compare_parity(ref, toks_only).value().passed); // ref has logits, act empty
+
+    // --require-logits MUST fail when reference or actual lacks logits/top_logprobs (B1)
+    ParityThresholds req_logits_th{};
+    req_logits_th.require_logits = true;
+    auto c_req_missing = compare_parity(toks_only, act, req_logits_th);
+    REQUIRE(c_req_missing.ok());
+    CHECK_FALSE(c_req_missing.value().passed);
+    CHECK(c_req_missing.value().checked_logits == 0u);
+    CHECK(c_req_missing.value().summary.find("REQUIRED_MISSING") != std::string::npos);
+    auto c_req_ok = compare_parity(ref, act, req_logits_th);
+    REQUIRE(c_req_ok.ok());
+    CHECK(c_req_ok.value().passed);
+    CHECK(c_req_ok.value().checked_logits == ref.first_step_logits.size());
+
+    // Top-K logprobs comparison (cross-engine reference JSON format) + error/edge branches
+    // For ref.first_step_logits = {0.5, 2.5, -1.0, 0.25}, compute exact log_softmax
+    {
+        double sum_e = 0.0;
+        for (float v : ref.first_step_logits) sum_e += std::exp(static_cast<double>(v - 2.5f));
+        const double lz = 2.5 + std::log(sum_e);
+
+        ParitySample tlp_ref = toks_only;
+        tlp_ref.first_step_top_logprobs = {
+            TopLogprobEntry{1, static_cast<float>(2.5 - lz)},
+            TopLogprobEntry{0, static_cast<float>(0.5 - lz)},
+            TopLogprobEntry{3, static_cast<float>(0.25 - lz)},
+        };
+        auto c_tlp_ok = compare_parity(tlp_ref, act, req_logits_th);
+        REQUIRE(c_tlp_ok.ok());
+        CHECK(c_tlp_ok.value().passed);
+        CHECK(c_tlp_ok.value().top_logprobs_compared);
+        CHECK(c_tlp_ok.value().checked_top_logprobs == 3u);
+        CHECK(c_tlp_ok.value().argmax_match);
+        CHECK(c_tlp_ok.value().max_abs_logprob_diff < 0.01f);
+        CHECK(c_tlp_ok.value().summary.find("checked_top_logprobs=3") != std::string::npos);
+
+        // Top-logprobs diff exceeds threshold -> FAIL
+        ParitySample tlp_drift = tlp_ref;
+        tlp_drift.first_step_top_logprobs[1].logprob -= 1.0f;
+        auto c_tlp_drift = compare_parity(tlp_drift, act, req_logits_th);
+        REQUIRE(c_tlp_drift.ok());
+        CHECK_FALSE(c_tlp_drift.value().passed);
+
+        // Deep-tail token (logprob < -6.0, p < 0.25%) allows 2x logprob margin, fails above 2x
+        ParitySample act_tail = act;
+        act_tail.first_step_logits = {0.5f, 12.0f, 3.0f, 2.5f};
+        double sum_tail = 0.0;
+        for (float v : act_tail.first_step_logits) sum_tail += std::exp(static_cast<double>(v - 12.0f));
+        const double lz_tail = 12.0 + std::log(sum_tail);
+        ParitySample ref_tail = toks_only;
+        ref_tail.first_step_top_logprobs = {
+            TopLogprobEntry{1, static_cast<float>(12.0 - lz_tail)},
+            TopLogprobEntry{0, static_cast<float>(0.5 - lz_tail + 0.6)}, // deep-tail (< -6.0): diff 0.6 <= 2*0.5 -> PASS
+        };
+        auto c_tail_ok = compare_parity(ref_tail, act_tail, req_logits_th);
+        REQUIRE(c_tail_ok.ok());
+        CHECK(c_tail_ok.value().passed);
+        ref_tail.first_step_top_logprobs[1].logprob += 0.8f; // diff 1.4 > 2*0.5 -> FAIL
+        auto c_tail_fail = compare_parity(ref_tail, act_tail, req_logits_th);
+        REQUIRE(c_tail_fail.ok());
+        CHECK_FALSE(c_tail_fail.value().passed);
+
+        // Top-logprobs argmax mismatch -> FAIL
+        ParitySample tlp_wrong_arg = tlp_ref;
+        tlp_wrong_arg.first_step_top_logprobs[0].logprob = -5.0f;
+        tlp_wrong_arg.first_step_top_logprobs[1].logprob = -0.1f;
+        auto c_tlp_arg = compare_parity(tlp_wrong_arg, act, ParityThresholds{0.05f, 0.999, true, true, 10.0f});
+        REQUIRE(c_tlp_arg.ok());
+        CHECK_FALSE(c_tlp_arg.value().argmax_match);
+        CHECK_FALSE(c_tlp_arg.value().passed);
+
+        // Top-logprobs NaN in actual or reference -> FAIL
+        ParitySample act_nan_lp = act;
+        act_nan_lp.first_step_logits[2] = std::numeric_limits<float>::quiet_NaN();
+        auto c_tlp_act_nan = compare_parity(tlp_ref, act_nan_lp, req_logits_th);
+        REQUIRE(c_tlp_act_nan.ok());
+        CHECK_FALSE(c_tlp_act_nan.value().passed);
+
+        ParitySample ref_nan_lp = tlp_ref;
+        ref_nan_lp.first_step_top_logprobs[0].logprob = std::numeric_limits<float>::quiet_NaN();
+        auto c_tlp_ref_nan = compare_parity(ref_nan_lp, act, req_logits_th);
+        REQUIRE(c_tlp_ref_nan.ok());
+        CHECK_FALSE(c_tlp_ref_nan.value().passed);
+
+        // Top-logprobs token_id out of vocab range -> InvalidArgument
+        ParitySample tlp_oob = tlp_ref;
+        tlp_oob.first_step_top_logprobs[0].token_id = 999;
+        CHECK_FALSE(compare_parity(tlp_oob, act, req_logits_th).ok());
+        tlp_oob.first_step_top_logprobs[0].token_id = -1;
+        CHECK_FALSE(compare_parity(tlp_oob, act, req_logits_th).ok());
+
+        // Invalid max_top_logprob_diff threshold
+        CHECK_FALSE(compare_parity(tlp_ref, act, ParityThresholds{0.05f, 0.999, true, true, -0.1f}).ok());
+        CHECK_FALSE(compare_parity(tlp_ref, act, ParityThresholds{0.05f, 0.999, true, true, std::numeric_limits<float>::quiet_NaN()}).ok());
+
+        // Top-logprobs only (no generated tokens) is non-empty reference
+        ParitySample tlp_only = tlp_ref;
+        tlp_only.generated_tokens.clear();
+        CHECK(compare_parity(tlp_only, act, ParityThresholds{0.05f, 0.999, false, true, 0.5f}).value().passed);
+
+        // Round-trip save & load JSON with first_step_top_logprobs AND legacy completion_probabilities format!
+        REQUIRE(save_parity_dump("tlp.json", tlp_ref, &fs).ok());
+        auto loaded_tlp = load_parity_dump("tlp.json", &fs);
+        REQUIRE(loaded_tlp.ok());
+        REQUIRE(loaded_tlp.value().first_step_top_logprobs.size() == 3u);
+        CHECK(loaded_tlp.value().first_step_top_logprobs[0].token_id == 1);
+
+        const std::string legacy_cp =
+            R"({"model_name":"legacy","prompt_tokens":[1],"generated_tokens":[10],"first_step_logits":[],)"
+            R"("completion_probabilities":[{"id":10,"top_logprobs":[{"id":1,"logprob":-0.25},{"id":0,"logprob":-2.25},"bad",{"id":"x","logprob":0}]}]})";
+        REQUIRE(fs.write_all("legacy_cp.json", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(legacy_cp.data()), legacy_cp.size())).ok());
+        auto loaded_leg = load_parity_dump("legacy_cp.json", &fs);
+        REQUIRE(loaded_leg.ok());
+        REQUIRE(loaded_leg.value().first_step_top_logprobs.size() == 2u);
+        CHECK(loaded_leg.value().first_step_top_logprobs[0].token_id == 1);
+        CHECK(loaded_leg.value().first_step_top_logprobs[1].token_id == 0);
+
+        const std::string bad_tlp = R"({"first_step_top_logprobs": 123})";
+        REQUIRE(fs.write_all("bad_tlp.json", std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bad_tlp.data()), bad_tlp.size())).ok());
+        auto loaded_bad_tlp = load_parity_dump("bad_tlp.json", &fs);
+        REQUIRE(loaded_bad_tlp.ok());
+        CHECK(loaded_bad_tlp.value().first_step_top_logprobs.empty());
+    }
 
     ParitySample logits_only = ref;
     logits_only.generated_tokens.clear();
@@ -1156,4 +1281,11 @@ TEST_CASE("WP1.6 ModelRegistry & Parity Comparison / Dump I/O (Zone 1 CPU)") {
     CHECK_FALSE(parse_double_csv("0.5xyz").ok());
     CHECK_FALSE(parse_double_csv("nan").ok());
     CHECK_FALSE(parse_double_csv("notanumber").ok());
+
+    // launch_kv_compact_tail_batched Zone 1 CPU stub / validation check
+    {
+        valinor::engine::runtime::HipStream dummy_stream{};
+        valinor::engine::kernels::KvCompactTailBatchedParams bp{};
+        CHECK_FALSE(valinor::engine::kernels::launch_kv_compact_tail_batched(dummy_stream, bp).ok());
+    }
 }

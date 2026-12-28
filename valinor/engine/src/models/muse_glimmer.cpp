@@ -463,7 +463,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
 
     // 5. Create TpWorld
     max_batch_tokens_    = std::max<uint32_t>(16u, cfg.max_prefill_chunk);
-    if (cfg.max_prefill_chunk == 512u && sp.n_layers >= 32u) {
+    if (cfg.max_prefill_chunk == 512u && sp.n_layers >= 32u && !cfg.world.same_gpu_virtual) {
         bool bump_to_1024 = (world_size >= 2u);
         if (!bump_to_1024) {
             auto dg0 = runtime::HipDeviceGuard::make(cfg.world.ranks[0].device_id);
@@ -476,9 +476,9 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             }
         }
         if (bump_to_1024) {
-            // 1408 = 11 * 128: aligns 128x32 FA2 (352 WGs = 2.79 waves = 93% full on 42 WGPs)
-            // while keeping FFN activations (~54 MiB) comfortably inside the 80 MiB Infinity Cache!
-            max_batch_tokens_ = 1408u;
+            // 2048 = 16 * 128: exact divisor of 2k/8k/16k/32k prefills (0 tail chunks!), cuts
+            // repeated weight passes by 33%, and pairs with 8-wide L2 block swizzling for 16x L2 weight reuse!
+            max_batch_tokens_ = 2048u;
         }
     }
     max_lm_tokens_       = 16u;
@@ -729,6 +729,9 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         scratch_b += align_up_256(static_cast<uint64_t>(max_lm_tokens_) * std::max<uint32_t>(1u, grammar_mask_words_) * sizeof(uint32_t));
         scratch_b += align_up_256(static_cast<uint64_t>(std::max<uint32_t>(1u, sp.max_ctx)) * sizeof(int32_t));
         scratch_b += align_up_256(16ull * sizeof(int32_t)); // compact_slots_dev
+        scratch_b += align_up_256(
+            static_cast<uint64_t>(std::max<uint32_t>(1u, total_kv_slots)) *
+            sizeof(kernels::KvCompactLayerDesc)); // compact_layers_dev
 
         const uint64_t dyn_pool_bytes = std::max<uint64_t>(2ull * 1024ull * 1024ull, cfg.dynamic_pool_bytes);
         runtime::VramBudgetRequest breq{};
@@ -888,11 +891,14 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         auto p_gm    = alloc_s(static_cast<uint64_t>(max_lm_tokens_) * std::max<uint32_t>(1u, grammar_mask_words_) * sizeof(uint32_t));
         auto p_hist  = alloc_s(static_cast<uint64_t>(std::max<uint32_t>(1u, sp.max_ctx)) * sizeof(int32_t));
         auto p_cs    = alloc_s(16ull * sizeof(int32_t));
+        auto p_cl    = alloc_s(
+            static_cast<uint64_t>(std::max<size_t>(1u, rs.kv_pools.num_layers())) *
+            sizeof(kernels::KvCompactLayerDesc));
 
         if (!p_res.ok() || !p_hn.ok() || !p_q.ok() || !p_k.ok() || !p_v.ok() || !p_g.ok() ||
             !p_ao.ok() || !p_sub.ok() || !p_sub_f.ok() || !p_ffn.ok() || !p_log.ok() || !p_gs.ok() || !p_fs.ok() ||
             !p_vs.ok() || !p_tok.ok() || !p_pos.ok() || !p_tp.ok() || !p_tm.ok() || !p_dp.ok() ||
-            !p_gm.ok() || !p_hist.ok() || !p_cs.ok()) {
+            !p_gm.ok() || !p_hist.ok() || !p_cs.ok() || !p_cl.ok()) {
             return core::Status::Error(core::ErrorCode::OutOfMemory, "failed to reserve ActivationScratch buffers");
         }
 
@@ -940,6 +946,30 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         rs.grammar_mask_dev   = static_cast<uint32_t*>(p_gm.value());
         rs.history_tokens_dev = static_cast<int32_t*>(p_hist.value());
         rs.compact_slots_dev  = static_cast<int32_t*>(p_cs.value());
+        rs.compact_layers_dev = static_cast<kernels::KvCompactLayerDesc*>(p_cl.value());
+        if (rs.kv_pools.num_layers() > 0u) {
+            std::vector<kernels::KvCompactLayerDesc> layer_descs(rs.kv_pools.num_layers());
+            const uint32_t swa_ring = kv_manager_.config().swa_ring_blocks();
+            for (uint32_t l = 0u; l < rs.kv_pools.num_layers(); ++l) {
+                const auto& kvp = rs.kv_pools.layer(l);
+                layer_descs[l].k_pool          = kvp.k_pool_dev;
+                layer_descs[l].v_pool          = kvp.v_pool_dev;
+                layer_descs[l].block_table_dev = kvp.is_swa ? rs.kv_pools.swa_block_table_dev()
+                                                            : rs.kv_pools.full_block_table_dev();
+                layer_descs[l].swa_ring_blocks = kvp.is_swa ? swa_ring : 0u;
+                layer_descs[l].reserved        = 0u;
+            }
+            auto dg = runtime::HipDeviceGuard::make(rs.device_id);
+            if (!dg.ok()) return dg.status();
+            hipError_t cerr = hipMemcpy(
+                rs.compact_layers_dev,
+                layer_descs.data(),
+                layer_descs.size() * sizeof(kernels::KvCompactLayerDesc),
+                hipMemcpyHostToDevice);
+            if (cerr != hipSuccess) {
+                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(cerr));
+            }
+        }
 
         rs.tap_bufs_f16.reserve(cfg.tap_layers.size());
         for (size_t ti = 0; ti < cfg.tap_layers.size(); ++ti) {
@@ -990,6 +1020,11 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         auto ev_f = runtime::HipEvent::create(rs.device_id, false);
         if (!ev_f.ok()) return ev_f.status();
         rs.tp_ffn_ready_event = std::move(ev_f.value());
+
+        auto ev_m = runtime::HipEvent::create(rs.device_id, false);
+        if (!ev_m.ok()) return ev_m.status();
+        rs.meta_upload_done_event = std::move(ev_m.value());
+        rs.meta_upload_pending    = false;
     }
 
     // 8. Allocate Rank-0 coherent mailbox & VTopK merge staging
@@ -1574,6 +1609,16 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                 return guard.status();
             }
 
+            // Prevent multi-chunk prefill from overwriting single-buffered pinned staging
+            // (kv_pools, meta_pinned, step_params) before the previous chunk's H2D DMA finishes!
+            // Zero-bubble pipelined: waits only on the prior chunk's DMA event, never its compute!
+            if (rs.meta_upload_pending) {
+                if (auto sync_st = rs.meta_upload_done_event.synchronize(); !sync_st.ok()) {
+                    return sync_st;
+                }
+                rs.meta_upload_pending = false;
+            }
+
             if (auto u = rs.kv_pools.upload_step_tables_async(stream, full_bt, swa_bt, write_slots); !u.ok()) {
                 return u;
             }
@@ -1646,7 +1691,16 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             sp->grammar_mask_dev   = has_grammar ? rs.grammar_mask_dev : nullptr;
             sp->mailbox_dev        = mailbox_.device_ptr();
 
-            return rs.step_params.upload_async(stream);
+            if (auto sp_st = rs.step_params.upload_async(stream); !sp_st.ok()) {
+                return sp_st;
+            }
+            if (!run_lm_head) {
+                if (auto rec_st = rs.meta_upload_done_event.record(stream); !rec_st.ok()) {
+                    return rec_st;
+                }
+                rs.meta_upload_pending = true;
+            }
+            return core::Status::Ok();
         }); !st.ok()) {
         return st;
     }
@@ -2785,24 +2839,18 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
                     return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
                 }
 
-                for (uint32_t l = 0u; l < rs.kv_pools.num_layers(); ++l) {
-                    const auto& kvp = rs.kv_pools.layer(l);
-                    kernels::KvCompactTailParams cp{};
-                    cp.k_pool             = kvp.k_pool_dev;
-                    cp.v_pool             = kvp.v_pool_dev;
-                    cp.block_table_dev    = kvp.is_swa ? rs.kv_pools.swa_block_table_dev()
-                                                       : rs.kv_pools.full_block_table_dev();
-                    cp.accepted_slots_dev = rs.compact_slots_dev;
-                    cp.base_slot          = base_pos;
-                    cp.accepted_count     = out.accepted_count;
-                    cp.n_head_kv          = std::max<uint32_t>(1u, rs.kv_assign.kv_head_count);
-                    cp.head_dim           = spec_.head_dim;
-                    cp.swa_ring_blocks    = kvp.is_swa ? kv_manager_.config().swa_ring_blocks() : 0u;
-                    cp.k_dtype            = load_cfg_.kv_k_dtype;
-                    cp.v_dtype            = load_cfg_.kv_v_dtype;
-                    if (auto cs = kernels::launch_kv_compact_tail(stream, cp); !cs.ok()) {
-                        return cs;
-                    }
+                kernels::KvCompactTailBatchedParams bcp{};
+                bcp.layers_dev         = rs.compact_layers_dev;
+                bcp.accepted_slots_dev = rs.compact_slots_dev;
+                bcp.n_layers           = static_cast<uint32_t>(rs.kv_pools.num_layers());
+                bcp.base_slot          = base_pos;
+                bcp.accepted_count     = out.accepted_count;
+                bcp.n_head_kv          = std::max<uint32_t>(1u, rs.kv_assign.kv_head_count);
+                bcp.head_dim           = spec_.head_dim;
+                bcp.k_dtype            = load_cfg_.kv_k_dtype;
+                bcp.v_dtype            = load_cfg_.kv_v_dtype;
+                if (auto cs = kernels::launch_kv_compact_tail_batched(stream, bcp); !cs.ok()) {
+                    return cs;
                 }
                 return core::Status::Ok(); // Pure async FIFO stream ordering (ZERO hipStreamSynchronize!)
             }); !st.ok()) {

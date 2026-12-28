@@ -2625,4 +2625,26 @@ TEST_CASE("WP1.10B Zone 1: Tokenizer, ChatTemplate, OutputParser, ApiKeys & Reco
             CHECK_FALSE(store.apply_json(bad).ok());
         }
     }
+
+    // 6. Long-prompt BPE piece memoization (>= 64 pieces) must match single-piece encoding bit-identically
+    {
+        auto tok = make_test_bpe_tokenizer();
+        const EncodeOptions no_bos{false, false, false};
+        const std::string unit = "\nhello world 123";
+        auto short_ids = tok.encode(unit, no_bos);
+        REQUIRE(short_ids.ok());
+
+        std::string long_text;
+        for (int i = 0; i < 40; ++i) {
+            long_text += unit;
+        }
+        auto long_ids = tok.encode(long_text, no_bos);
+        REQUIRE(long_ids.ok());
+        REQUIRE(long_ids.value().size() == short_ids.value().size() * 40u);
+        for (size_t i = 0; i < 40u; ++i) {
+            for (size_t j = 0; j < short_ids.value().size(); ++j) {
+                CHECK(long_ids.value()[i * short_ids.value().size() + j] == short_ids.value()[j]);
+            }
+        }
+    }
 }

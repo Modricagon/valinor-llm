@@ -46,6 +46,10 @@ namespace valinor::engine::kernels::detail {
     const runtime::HipStream& stream,
     const KvCompactTailParams& params);
 
+[[nodiscard]] core::Status hip_launch_kv_compact_tail_batched(
+    const runtime::HipStream& stream,
+    const KvCompactTailBatchedParams& params);
+
 #endif
 
 } // namespace valinor::engine::kernels::detail
