@@ -327,6 +327,7 @@ public:
         kv_blocks_used_        = static_cast<uint32_t>((req.tokens.size() + 15u) / 16u);
         last_prefilled_tokens.store(static_cast<uint32_t>(req.tokens.size()) - matched, std::memory_order_release);
         last_prefix_matched.store(matched, std::memory_order_release);
+        last_prefill_capture_taps.store(req.capture_taps, std::memory_order_release);
         uint32_t vis_toks = 0u;
         for (const auto& sp : req.image_embeddings) {
             vis_toks += sp.n_tokens;
@@ -734,6 +735,7 @@ public:
     std::atomic<uint64_t> pin_vram_calls{0u};
     std::atomic<uint32_t> last_prefilled_tokens{0u};
     std::atomic<uint32_t> last_prefix_matched{0u};
+    std::atomic<bool>     last_prefill_capture_taps{false};
     std::atomic<uint32_t> last_image_embedding_spans{0u};
     std::atomic<uint32_t> last_image_tokens_total{0u};
 

@@ -38,6 +38,19 @@ __device__ __forceinline__ WmmaFragAB wmma_zero_ab() {
     return z;
 }
 
+// Workgroup-scoped LDS-only barrier (ZERO global L0/L1 cache invalidation, ZERO stall on
+// read-only global prefetches!). Use ONLY when waves communicate solely via __shared__ LDS
+// and all global memory inputs are read-only across the barrier.
+__device__ __forceinline__ void lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 // Execute Wave32 16x16x16 FP16 -> FP32 WMMA: D = A * B + C.
 // A is 16x16 (M x K), B is 16x16 (K x N), C/D is 16x16 (M x N).
 __device__ __forceinline__ Float8 wmma_f32_16x16x16_f16(
@@ -248,7 +261,7 @@ __device__ __forceinline__ void wmma_build_b_pair_from_reg(
 #endif
 }
 
-// Safe fast SiLU(x) = x / (1 + exp(-x)) in FP32 using native LLVM hardware v_exp_f32 + v_rcp_f32.
+// Safe SiLU(x) = x / (1 + exp(-x)) in IEEE FP32.
 __device__ __forceinline__ float silu_f32(float x) {
     if (x < -88.0f) {
         return 0.0f;
@@ -256,11 +269,7 @@ __device__ __forceinline__ float silu_f32(float x) {
     if (x > 88.0f) {
         return x;
     }
-#if defined(__HIP_DEVICE_COMPILE__)
-    return x / (1.0f + __expf(-x));
-#else
     return x / (1.0f + expf(-x));
-#endif
 }
 
 // Helper to load 8 FP16 values from wave-uniform X[0, k_base..k_base+7] into float[8],

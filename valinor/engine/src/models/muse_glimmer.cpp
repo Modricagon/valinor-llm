@@ -2019,6 +2019,9 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     last_prefill_nkv_bucket_     = 0u;
     last_prefill_fitted_ubatch_  = 0u;
     spec_prefill_evict_cycles_   = 0u;
+    pending_prefill_tap_tokens_  = 0u;
+    pending_prefill_tap_seq_id_  = 0u;
+    pending_drafter_restore_     = false;
     if (!ranks_.empty()) {
         prefill_scratch_cfg_ = runtime::build_dense_prefill_scratch_config(
             spec_.hidden_size,
@@ -4116,17 +4119,21 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
     StepOutput out{};
     out.prefix_matched_tokens = prefix_matched;
 
+    pending_prefill_tap_tokens_ = 0u;
+    pending_prefill_tap_seq_id_ = 0u;
+
+    const bool use_drafter = req.capture_taps && (drafter_ != nullptr);
     const bool drafter_wants_taps =
-        (drafter_ != nullptr) && !drafter_->target_tap_layers().empty() && !rank0_tap_ptrs_cache_.empty();
+        use_drafter && !drafter_->target_tap_layers().empty() && !rank0_tap_ptrs_cache_.empty();
     const bool want_tail_taps =
-        !rank0_tap_ptrs_cache_.empty() && (req.capture_taps || drafter_wants_taps);
+        !rank0_tap_ptrs_cache_.empty() && req.capture_taps;
     const bool do_evict =
-        (drafter_ != nullptr) &&
+        use_drafter &&
         (load_cfg_.spec_prefill_evict_tokens > 0u) &&
         (total_len >= load_cfg_.spec_prefill_evict_tokens) &&
         !drafter_->is_evicted();
 
-    if (drafter_ != nullptr) {
+    if (use_drafter) {
         drafter_->reset_state();
         if (auto st = drafter_->observe_prompt(req.tokens); !st.ok()) {
             return st;
@@ -4134,11 +4141,11 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
     }
 
     const uint32_t drafter_win =
-        (drafter_ != nullptr) ? std::max<uint32_t>(1u, drafter_->tap_tail_window()) : 2048u;
+        use_drafter ? std::max<uint32_t>(1u, drafter_->tap_tail_window()) : 2048u;
     const uint32_t uncached = total_len - prefix_matched;
     uint32_t tail_len = 0u;
     if (do_evict && uncached > 1u) {
-        // Real long prompts (> drafter_win, e.g. >= 16K) restore right before the final drafter_win (2048) tail;
+        // Real long prompts (> drafter_win, e.g. >= 16K) capture only the final drafter_win (2048) tail;
         // compact toy prompts (<= drafter_win) keep a clean prefix/tail split so eviction always executes.
         tail_len = (uncached > drafter_win)
                        ? drafter_win
@@ -4161,16 +4168,6 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
 
     uint32_t cursor = prefix_matched;
     while (cursor < total_len) {
-        if (do_evict && cursor == tail_start && drafter_->is_evicted()) {
-            if (!ranks_.empty() && !ranks_[0].overflow_ffn_meta.empty()) {
-                // Release staging lease cleanly so DFlash2 restores contiguously with 0 fragmentation & 0 leaked VRAM!
-                release_staging_lease(ranks_[0]);
-            }
-            if (auto st = drafter_->restore_after_prefill(tp_world_.stream(0), ranks_[0].arena); !st.ok()) {
-                return st;
-            }
-        }
-
         const bool in_tail     = (tail_len > 0u) && (cursor >= tail_start);
         const uint32_t rem_seg = (!in_tail && tail_len > 0u) ? (tail_start - cursor) : (total_len - cursor);
         uint32_t max_lim       = max_batch_tokens_;
@@ -4233,19 +4230,40 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
             return st;
         }
 
-        if (capture_this_chunk && drafter_ != nullptr && drafter_wants_taps) {
-            if (auto st = drafter_->ingest_taps(
-                    tp_world_.stream(0),
-                    rank0_tap_ptrs_cache_.data(),
-                    static_cast<uint32_t>(rank0_tap_ptrs_cache_.size()),
-                    chunk,
-                    nullptr); !st.ok()) {
-                return st;
+        if (capture_this_chunk && drafter_wants_taps) {
+            if (!is_last_chunk) {
+                // Multi-chunk tail: ingest earlier tail chunks before the next chunk overwrites tap_bufs_f16!
+                if (drafter_->is_evicted()) {
+                    if (!ranks_.empty() && !ranks_[0].overflow_ffn_meta.empty()) {
+                        release_staging_lease(ranks_[0]);
+                    }
+                    if (auto st = drafter_->restore_after_prefill(tp_world_.stream(0), ranks_[0].arena); !st.ok()) {
+                        return st;
+                    }
+                }
+                if (auto st = drafter_->ingest_taps(
+                        tp_world_.stream(0),
+                        rank0_tap_ptrs_cache_.data(),
+                        static_cast<uint32_t>(rank0_tap_ptrs_cache_.size()),
+                        chunk,
+                        nullptr); !st.ok()) {
+                    return st;
+                }
+            } else {
+                // Defer final chunk's restore_after_prefill() + ingest_taps() out of prefill() TTFT:
+                // rank0_tap_ptrs_cache_ lives in dedicated ActivationScratch buffers and remains intact
+                // until the very first speculative_step() consumes it AFTER token #0 streams to client!
+                pending_prefill_tap_tokens_ = chunk;
+                pending_prefill_tap_seq_id_ = req.seq_id;
+                pending_drafter_restore_    = drafter_->is_evicted();
             }
         }
         cursor                += chunk;
         out.prefilled_tokens  += chunk;
         prefill_tokens_total_ += chunk;
+    }
+    if (use_drafter && drafter_->is_evicted()) {
+        pending_drafter_restore_ = true;
     }
 
     out.seq_len_after = kv_manager_.seq_len(req.seq_id);
@@ -4287,6 +4305,8 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
         !drafter_->target_tap_layers().empty() && !rank0_tap_ptrs_cache_.empty();
 
     if (cursor == 0u) {
+        pending_prefill_tap_tokens_ = 0u;
+        pending_prefill_tap_seq_id_ = 0u;
         if (kv_manager_.has_seq(req.seq_id)) {
             (void)kv_manager_.free_seq(req.seq_id);
             seq_tokens_.erase(req.seq_id);
@@ -4382,13 +4402,27 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
         }
 
         if (capture_chunk && drafter_wants_taps) {
-            if (auto st = drafter_->ingest_taps(
-                    tp_world_.stream(0),
-                    rank0_tap_ptrs_cache_.data(),
-                    static_cast<uint32_t>(rank0_tap_ptrs_cache_.size()),
-                    chunk,
-                    nullptr); !st.ok()) {
-                return st;
+            if (!is_last_overall) {
+                if (drafter_->is_evicted()) {
+                    if (!ranks_.empty() && !ranks_[0].overflow_ffn_meta.empty()) {
+                        release_staging_lease(ranks_[0]);
+                    }
+                    if (auto st = drafter_->restore_after_prefill(tp_world_.stream(0), ranks_[0].arena); !st.ok()) {
+                        return st;
+                    }
+                }
+                if (auto st = drafter_->ingest_taps(
+                        tp_world_.stream(0),
+                        rank0_tap_ptrs_cache_.data(),
+                        static_cast<uint32_t>(rank0_tap_ptrs_cache_.size()),
+                        chunk,
+                        nullptr); !st.ok()) {
+                    return st;
+                }
+            } else {
+                pending_prefill_tap_tokens_ = chunk;
+                pending_prefill_tap_seq_id_ = req.seq_id;
+                pending_drafter_restore_    = drafter_->is_evicted();
             }
         }
 
@@ -4440,6 +4474,11 @@ core::Result<StepOutput> MuseGlimmerRunner::decode_step(const ForwardRequest& re
     }
     if (auto cow = apply_kv_cow_copies(alloc.value().cow_copies); !cow.ok()) {
         return cow;
+    }
+
+    if (req.capture_taps) {
+        pending_prefill_tap_tokens_ = 0u;
+        pending_prefill_tap_seq_id_ = 0u;
     }
 
     StepOutput out{};
@@ -5332,6 +5371,10 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
         write_slots[i] = -1; // Negative slot skips KV write for padded dummy nodes
     }
 
+    if (capture_taps) {
+        pending_prefill_tap_tokens_ = 0u;
+        pending_prefill_tap_seq_id_ = 0u;
+    }
     StepOutput out{};
     if (auto st = execute_forward_batch(
             seq_id,
@@ -5432,6 +5475,35 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
     }
 
     runtime::HotLoopGuard hot_guard;
+
+    // 0a. Deferred drafter restoration & final-chunk prompt tap ingestion (moved out of prefill() TTFT!):
+    //     Runs lazily on the very first speculative_step() AFTER token #0 has already been streamed!
+    if (pending_drafter_restore_ || drafter_->is_evicted()) {
+        if (!ranks_.empty() && !ranks_[0].overflow_ffn_meta.empty()) {
+            // Release staging lease cleanly so DFlash2 restores contiguously with 0 fragmentation & 0 leaked VRAM!
+            release_staging_lease(ranks_[0]);
+        }
+        if (auto st = drafter_->restore_after_prefill(tp_world_.stream(0), ranks_[0].arena); !st.ok()) {
+            return st;
+        }
+        pending_drafter_restore_ = false;
+    }
+    if (pending_prefill_tap_tokens_ > 0u) {
+        const uint32_t tap_toks = pending_prefill_tap_tokens_;
+        const uint32_t tap_seq  = pending_prefill_tap_seq_id_;
+        pending_prefill_tap_tokens_ = 0u;
+        pending_prefill_tap_seq_id_ = 0u;
+        if (tap_seq == seq_id && !drafter_->target_tap_layers().empty() && !rank0_tap_ptrs_cache_.empty()) {
+            if (auto st = drafter_->ingest_taps(
+                    tp_world_.stream(0),
+                    rank0_tap_ptrs_cache_.data(),
+                    static_cast<uint32_t>(rank0_tap_ptrs_cache_.size()),
+                    tap_toks,
+                    nullptr); !st.ok()) {
+                return st;
+            }
+        }
+    }
 
     // 0. DENSE_HOST_STREAM AsyncStaging optimization: overlap initial overflow FFN H2D DMA on the
     //    SDMA engine concurrently with DFlash2 drafter propose_tree (~5.5 ms hides 1+ full overflow layer!).
@@ -5585,11 +5657,13 @@ core::Result<MuseGlimmerRunner::GenerateResult> MuseGlimmerRunner::generate(cons
         prefill_mask = std::span<const uint32_t>(grammar_mask_scratch_.data(), words);
     }
 
-    // 2. Prefill prompt (with optional --spec-prefill-evict & prompt-tail tap ingestion)
+    // 2. Prefill prompt (with optional --spec-prefill-evict & deferred prompt-tail tap ingestion)
+    const bool use_speculative = (drafter_ != nullptr) && !use_cpu_fallback && (opts.max_tokens > 1u);
     ForwardRequest pre_req{};
     pre_req.seq_id           = opts.seq_id;
     pre_req.tokens           = opts.prompt_tokens;
     pre_req.sampling         = opts.sampling.base;
+    pre_req.capture_taps     = use_speculative;
     pre_req.use_prefix_cache = opts.use_prefix_cache;
     pre_req.grammar_bitmask  = prefill_mask;
     pre_req.history_tokens   = opts.prompt_tokens;
@@ -5667,7 +5741,7 @@ core::Result<MuseGlimmerRunner::GenerateResult> MuseGlimmerRunner::generate(cons
         res.stopped_on_eos = true;
         return res;
     }
-    if (drafter_ != nullptr && !use_cpu_fallback) {
+    if (use_speculative) {
         const int32_t s0 = 0;
         if (auto st = drafter_->commit_accepted(
                 std::span<const int32_t>(&cur_tok, 1u),
@@ -5678,7 +5752,6 @@ core::Result<MuseGlimmerRunner::GenerateResult> MuseGlimmerRunner::generate(cons
 
     // 3. Steady decode loop (speculative when drafter attached & not CPU-fallback; else T=1 GPU/CPU)
     uint64_t step_idx = 1u;
-    const bool use_speculative = (drafter_ != nullptr) && !use_cpu_fallback;
 
     while (res.tokens.size() < opts.max_tokens) {
         SamplingConfig step_samp = opts.sampling.base;
@@ -5802,6 +5875,9 @@ void MuseGlimmerRunner::clear_kv() noexcept {
     prefix_tree_.clear();
     kv_manager_.reset_all();
     seq_tokens_.clear();
+    pending_prefill_tap_tokens_ = 0u;
+    pending_prefill_tap_seq_id_ = 0u;
+    pending_drafter_restore_    = false;
 }
 
 void MuseGlimmerRunner::clear_prefix_cache() noexcept {
@@ -5811,6 +5887,11 @@ void MuseGlimmerRunner::clear_prefix_cache() noexcept {
 void MuseGlimmerRunner::free_seq(uint32_t seq_id) noexcept {
     (void)kv_manager_.free_seq(seq_id);
     seq_tokens_.erase(seq_id);
+    if (pending_prefill_tap_seq_id_ == seq_id) {
+        pending_prefill_tap_tokens_ = 0u;
+        pending_prefill_tap_seq_id_ = 0u;
+        pending_drafter_restore_    = false;
+    }
 }
 
 void MuseGlimmerRunner::set_graphs_enabled(bool enabled) noexcept {

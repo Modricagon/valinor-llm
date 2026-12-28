@@ -89,6 +89,7 @@ AutoTuneEvalFn make_live_runner_evaluator(
             pre_req.seq_id           = seq_id;
             pre_req.tokens           = probe_prompts[p_idx];
             pre_req.sampling         = greedy;
+            pre_req.capture_taps     = (runner.drafter() != nullptr);
             pre_req.use_prefix_cache = false;
 
             const auto tp0 = std::chrono::steady_clock::now();

@@ -269,68 +269,94 @@ TEST_CASE("M1B BUG-1A/1B Zone 1: WDDM Budget, Linux Static VramArena Baseline & 
     constexpr uint64_t kMiB = 1024ULL * 1024ULL;
 
     // -----------------------------------------------------------------------
-    // 1. BUG-1B: AMD RDNA hwmon sensor offset calibration (edge=0, junction/hotspot=-17, mem=-20)
+    // 1. BUG-1B: AMD RDNA3/4 hwmon sensor offset calibration (edge=0, junction/hotspot=-20, mem=-20)
+    //    Default thresholds: thermal_soft_c=92 C, thermal_hard_c=98 C (hysteresis=5 C)
+    //    -> edge: soft 92 C / hard 98 C; junction/hotspot/mem: soft 112 C / hard 118 C.
     // -----------------------------------------------------------------------
-    CHECK(normalize_amd_hwmon_temp_c(87.0, "edge") == doctest::Approx(87.0));
-    CHECK(normalize_amd_hwmon_temp_c(88.0, "edge") == doctest::Approx(88.0));
-    CHECK(normalize_amd_hwmon_temp_c(95.0, "edge") == doctest::Approx(95.0));
-    CHECK(normalize_amd_hwmon_temp_c(104.0, "junction") == doctest::Approx(87.0));
-    CHECK(normalize_amd_hwmon_temp_c(105.0, "junction") == doctest::Approx(88.0));
-    CHECK(normalize_amd_hwmon_temp_c(112.0, "hotspot") == doctest::Approx(95.0));
-    CHECK(normalize_amd_hwmon_temp_c(106.0, "mem") == doctest::Approx(86.0));
+    CHECK(normalize_amd_hwmon_temp_c(91.0, "edge") == doctest::Approx(91.0));
+    CHECK(normalize_amd_hwmon_temp_c(92.0, "edge") == doctest::Approx(92.0));
+    CHECK(normalize_amd_hwmon_temp_c(98.0, "edge") == doctest::Approx(98.0));
+    CHECK(normalize_amd_hwmon_temp_c(109.0, "junction") == doctest::Approx(89.0));
+    CHECK(normalize_amd_hwmon_temp_c(112.0, "junction") == doctest::Approx(92.0));
+    CHECK(normalize_amd_hwmon_temp_c(118.0, "hotspot") == doctest::Approx(98.0));
     CHECK(normalize_amd_hwmon_temp_c(108.0, "mem") == doctest::Approx(88.0));
-    CHECK(normalize_amd_hwmon_temp_c(109.0, "mem") == doctest::Approx(89.0));
-    CHECK(normalize_amd_hwmon_temp_c(115.0, "mem") == doctest::Approx(95.0));
+    CHECK(normalize_amd_hwmon_temp_c(112.0, "mem") == doctest::Approx(92.0));
+    CHECK(normalize_amd_hwmon_temp_c(118.0, "mem") == doctest::Approx(98.0));
     CHECK(normalize_amd_hwmon_temp_c(10.0, "mem") == doctest::Approx(0.0));
     CHECK(normalize_amd_hwmon_temp_c(std::numeric_limits<double>::quiet_NaN(), "mem") == doctest::Approx(0.0));
 
-    // Verify calibrated GDDR6 mem & junction temperatures against SystemHealthGuard thresholds
+    // Verify calibrated AMD RDNA3/4 junction, mem & edge temperatures against default SystemHealthGuard thresholds
     {
         auto sensor = std::make_shared<FakeHealthSensor>();
         auto clock  = std::make_shared<TestClock>();
         HealthGuardConfig cfg{};
+        CHECK(cfg.thermal_soft_c == doctest::Approx(92.0));
+        CHECK(cfg.thermal_hard_c == doctest::Approx(98.0));
         cfg.poll_interval_ms = 0u;
         SystemHealthGuard guard(cfg, sensor, clock);
 
-        // 106 C GDDR6 mem -> 86 C edge-equivalent (< 88 C) -> Normal, full draft_n_max=15!
-        HealthReading r_mem_ok{};
-        r_mem_ok.temp_available = true;
-        r_mem_ok.max_temp_c     = normalize_amd_hwmon_temp_c(106.0, "mem");
-        auto d1 = guard.apply_reading(r_mem_ok, 4u, 15u);
-        CHECK(d1.level == ThrottleLevel::Normal);
-        CHECK(d1.draft_n_max_cap == 15u);
+        // Healthy sustained RDNA3/4 boost: 109 C junction (89 C norm) & 108 C mem (88 C norm) stay Normal, full n_max=15!
+        HealthReading r_ok{};
+        r_ok.temp_available = true;
+        r_ok.max_temp_c     = normalize_amd_hwmon_temp_c(109.0, "junction");
+        auto d_junc_ok = guard.apply_reading(r_ok, 4u, 15u);
+        CHECK(d_junc_ok.level == ThrottleLevel::Normal);
+        CHECK(d_junc_ok.draft_n_max_cap == 15u);
 
-        // 109 C GDDR6 mem -> 89 C edge-equivalent (>= 88 C) -> Warm, halved draft_n_max=7!
+        r_ok.max_temp_c = normalize_amd_hwmon_temp_c(108.0, "mem");
+        auto d_mem_ok = guard.apply_reading(r_ok, 4u, 15u);
+        CHECK(d_mem_ok.level == ThrottleLevel::Normal);
+        CHECK(d_mem_ok.draft_n_max_cap == 15u);
+
+        r_ok.max_temp_c = normalize_amd_hwmon_temp_c(91.0, "edge");
+        CHECK(guard.apply_reading(r_ok, 4u, 15u).level == ThrottleLevel::Normal);
+
+        // Genuine >= 112 C GDDR6 mem -> 92 C norm -> Warm, halved draft_n_max=7!
         HealthReading r_mem_warm{};
         r_mem_warm.temp_available = true;
-        r_mem_warm.max_temp_c     = normalize_amd_hwmon_temp_c(109.0, "mem");
+        r_mem_warm.max_temp_c     = normalize_amd_hwmon_temp_c(112.0, "mem");
         auto d2 = guard.apply_reading(r_mem_warm, 4u, 15u);
         CHECK(d2.level == ThrottleLevel::Warm);
         CHECK(d2.draft_n_max_cap == 7u);
 
-        // 115 C GDDR6 mem -> 95 C edge-equivalent (>= 95 C) -> Critical, draft_n_max=0!
+        // Genuine >= 118 C GDDR6 mem -> 98 C norm -> Critical, draft_n_max=0!
         HealthReading r_mem_crit{};
         r_mem_crit.temp_available = true;
-        r_mem_crit.max_temp_c     = normalize_amd_hwmon_temp_c(115.0, "mem");
+        r_mem_crit.max_temp_c     = normalize_amd_hwmon_temp_c(118.0, "mem");
         auto d3 = guard.apply_reading(r_mem_crit, 4u, 15u);
         CHECK(d3.level == ThrottleLevel::Critical);
         CHECK(d3.draft_n_max_cap == 0u);
 
-        // Cool back down to 100 C mem -> 80 C (< 83 C) -> Normal
-        HealthReading r_mem_cool{};
-        r_mem_cool.temp_available = true;
-        r_mem_cool.max_temp_c     = normalize_amd_hwmon_temp_c(100.0, "mem");
-        CHECK(guard.apply_reading(r_mem_cool, 4u, 15u).level == ThrottleLevel::Normal);
+        // Hysteresis recovery: 114 C mem (94 C >= 98-5) stays Critical; 112 C (92 C < 93) steps to Warm;
+        // 108 C (88 C >= 92-5) stays Warm; 106 C (86 C < 87) recovers to Normal!
+        r_mem_crit.max_temp_c = normalize_amd_hwmon_temp_c(114.0, "mem");
+        CHECK(guard.apply_reading(r_mem_crit, 4u, 15u).level == ThrottleLevel::Critical);
+        r_mem_crit.max_temp_c = normalize_amd_hwmon_temp_c(112.0, "mem");
+        CHECK(guard.apply_reading(r_mem_crit, 4u, 15u).level == ThrottleLevel::Warm);
+        r_mem_crit.max_temp_c = normalize_amd_hwmon_temp_c(108.0, "mem");
+        CHECK(guard.apply_reading(r_mem_crit, 4u, 15u).level == ThrottleLevel::Warm);
+        r_mem_crit.max_temp_c = normalize_amd_hwmon_temp_c(106.0, "mem");
+        CHECK(guard.apply_reading(r_mem_crit, 4u, 15u).level == ThrottleLevel::Normal);
 
-        // 104 C junction -> 87 C Normal; 105 C junction -> 88 C Warm; 112 C hotspot -> 95 C Critical
+        // Junction/hotspot & edge thresholds with hysteresis
         HealthReading r_junc{};
         r_junc.temp_available = true;
-        r_junc.max_temp_c     = normalize_amd_hwmon_temp_c(104.0, "junction");
+        r_junc.max_temp_c     = normalize_amd_hwmon_temp_c(111.0, "junction");
         CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Normal);
-        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(105.0, "junction");
+        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(112.0, "junction");
         CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Warm);
-        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(112.0, "hotspot");
+        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(118.0, "hotspot");
         CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Critical);
+        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(106.0, "junction");
+        CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Normal);
+
+        // Edge >= 92 C -> Warm, >= 98 C -> Critical, < 87 C -> Normal
+        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(92.0, "edge");
+        CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Warm);
+        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(98.0, "edge");
+        CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Critical);
+        r_junc.max_temp_c = normalize_amd_hwmon_temp_c(86.0, "edge");
+        CHECK(guard.apply_reading(r_junc, 4u, 15u).level == ThrottleLevel::Normal);
     }
 
     // -----------------------------------------------------------------------

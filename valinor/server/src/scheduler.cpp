@@ -1543,7 +1543,8 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
 
     const bool solo_slot = (count_active_slots() == 1u);
     const bool attach_drafter =
-        solo_slot && !use_bounded_slice && (drafter_ != nullptr) && !slot.use_cpu_fallback;
+        solo_slot && !use_bounded_slice && (drafter_ != nullptr) &&
+        !slot.use_cpu_fallback && (slot.effective_max_tokens > 1u);
     auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
 
     bool     completed   = false;

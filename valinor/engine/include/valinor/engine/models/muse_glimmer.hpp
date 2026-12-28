@@ -127,13 +127,20 @@ public:
     [[nodiscard]] const EngineLoadConfig& load_config() const noexcept { return load_cfg_; }
 
     // Speculative decoding, XGrammar & DynamicPool integration (WP 1.7)
-    void set_drafter(IDrafter* drafter) noexcept override { drafter_ = drafter; }
+    void set_drafter(IDrafter* drafter) noexcept override {
+        drafter_                    = drafter;
+        pending_prefill_tap_tokens_ = 0u;
+        pending_prefill_tap_seq_id_ = 0u;
+        pending_drafter_restore_    = false;
+    }
     void set_grammar_matcher(spec::GrammarMatcher* grammar) noexcept { grammar_matcher_ = grammar; }
     void set_tree_config(const TreeConfig& cfg) noexcept override { tree_cfg_ = cfg; }
 
     [[nodiscard]] IDrafter*             drafter() const noexcept { return drafter_; }
     [[nodiscard]] spec::GrammarMatcher* grammar_matcher() const noexcept { return grammar_matcher_; }
     [[nodiscard]] const TreeConfig&     tree_config() const noexcept { return tree_cfg_; }
+    [[nodiscard]] uint32_t              pending_prefill_tap_tokens() const noexcept { return pending_prefill_tap_tokens_; }
+    [[nodiscard]] bool                  pending_drafter_restore() const noexcept { return pending_drafter_restore_; }
 
     [[nodiscard]] const void* tap_buffer_dev(uint32_t rank, uint32_t tap_index) const noexcept;
     [[nodiscard]] std::vector<const void*> tap_buffers_dev(uint32_t rank) const;
@@ -478,6 +485,9 @@ private:
     uint64_t                                    total_active_weight_bytes_ = 0u;
     std::vector<uint32_t>                       grammar_mask_scratch_;
     std::vector<const void*>                    rank0_tap_ptrs_cache_;
+    uint32_t                                    pending_prefill_tap_tokens_ = 0u;
+    uint32_t                                    pending_prefill_tap_seq_id_ = 0u;
+    bool                                        pending_drafter_restore_    = false;
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     uint64_t                                    step_seq_             = 0;
     uint32_t                                    max_full_blocks_seq_  = 256u;

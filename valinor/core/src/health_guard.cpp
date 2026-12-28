@@ -21,9 +21,9 @@ double normalize_amd_hwmon_temp_c(double raw_temp_c, std::string_view label) noe
     }
     double offset_c = 0.0;
     if (label == "mem") {
-        offset_c = 20.0; // GDDR6 Tjmax ~110 C -> soft 108 C / hard 115 C
+        offset_c = 20.0; // GDDR6 Tjmax ~110 C -> soft 112 C / hard 118 C
     } else if (label == "junction" || label == "hotspot") {
-        offset_c = 17.0; // RDNA junction/hotspot Tjmax ~110 C -> soft 105 C / hard 112 C
+        offset_c = 20.0; // RDNA3/4 boosts up to 110 C junction by design -> soft 112 C / hard 118 C
     }
     return std::max(0.0, raw_temp_c - offset_c);
 }

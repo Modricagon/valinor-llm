@@ -73,6 +73,20 @@ struct TraitQ4K {
 
     using Half2 = _Float16 __attribute__((ext_vector_type(2)));
 
+    struct Raw16 {
+        uint2 q{};
+    };
+
+    __device__ static __forceinline__ Raw16 prefetch_raw_16(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t half_idx = chunk16 & 1u;
+        const auto* payload_u2  = reinterpret_cast<const uint2*>(tile_ptr + kHeaderBytes);
+        return Raw16{payload_u2[(sb * 32u + lane) * 2u + half_idx]};
+    }
+
     // Exact FP32-dequant -> packed FP16 conversion for 8 4-bit nibbles from one uint32_t.
     // Preserves 100% WMMA-exact FP32 intermediate precision (zero tolerance drift).
     __device__ static __forceinline__ void decode_u32_8_f16(
@@ -96,6 +110,18 @@ struct TraitQ4K {
         out8[5] = static_cast<_Float16>(v5);
         out8[6] = static_cast<_Float16>(v6);
         out8[7] = static_cast<_Float16>(v7);
+    }
+
+    __device__ static __forceinline__ void decode_raw_16_f16(
+        const Raw16& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        _Float16 out[16]) {
+        float ds     = 0.0f;
+        float neg_dm = 0.0f;
+        get_sb_scale_min(h, chunk16 >> 1u, ds, neg_dm);
+        decode_u32_8_f16(raw.q.x, ds, neg_dm, out);
+        decode_u32_8_f16(raw.q.y, ds, neg_dm, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_half16_f16(

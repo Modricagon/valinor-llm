@@ -19,9 +19,9 @@ enum class ThrottleLevel : uint8_t {
 [[nodiscard]] std::string_view throttle_level_name(ThrottleLevel level) noexcept;
 
 // Normalize AMD RDNA hwmon temperature readings to edge-equivalent Celsius margin:
-//   edge:               0 C  (soft 88 C, hard 95 C)
-//   junction / hotspot: -17 C (soft 105 C, hard 112 C)
-//   mem (GDDR6):        -20 C (soft 108 C, hard 115 C)
+//   edge:               0 C  (soft 92 C, hard 98 C)
+//   junction / hotspot: -20 C (soft 112 C, hard 118 C)
+//   mem (GDDR6):        -20 C (soft 112 C, hard 118 C)
 [[nodiscard]] double normalize_amd_hwmon_temp_c(double raw_temp_c, std::string_view label) noexcept;
 
 struct HealthReading {
@@ -38,8 +38,8 @@ struct HealthReading {
 
 struct HealthGuardConfig {
     bool     enabled                     = true;
-    double   thermal_soft_c              = 88.0;
-    double   thermal_hard_c              = 95.0;
+    double   thermal_soft_c              = 92.0;
+    double   thermal_hard_c              = 98.0;
     double   thermal_hysteresis_c        = 5.0;
     double   vram_soft_ratio             = 0.92;
     double   vram_hard_ratio             = 0.97;

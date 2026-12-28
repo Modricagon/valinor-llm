@@ -1546,6 +1546,29 @@ TEST_CASE("WP1B.3: --decode-deadline-ms Prefill/Decode Interleaving, SystemHealt
     cli.set_connection_timeout(10);
     cli.set_read_timeout(30);
 
+    // 0. Pure prefill request (max_tokens == 1) MUST skip drafter attachment & tap capture!
+    {
+        const uint64_t obs_before = srv->drafter_raw->observe_prompt_calls.load();
+        auto r1 = cli.Post(
+            "/v1/completions",
+            R"({"prompt":"prefill only check","max_tokens":1,"stream":false})",
+            "application/json");
+        REQUIRE(r1 != nullptr);
+        CHECK(r1->status == 200);
+        CHECK(srv->drafter_raw->observe_prompt_calls.load() == obs_before);
+        CHECK_FALSE(srv->runner_raw->last_prefill_capture_taps.load());
+
+        // Contrast: max_tokens > 1 attaches drafter normally and enables tap capture
+        auto r2 = cli.Post(
+            "/v1/completions",
+            R"({"prompt":"decode check","max_tokens":4,"stream":false})",
+            "application/json");
+        REQUIRE(r2 != nullptr);
+        CHECK(r2->status == 200);
+        CHECK(srv->drafter_raw->observe_prompt_calls.load() == obs_before + 1u);
+        CHECK(srv->runner_raw->last_prefill_capture_taps.load());
+    }
+
     // 1. Prefill/Decode interleaving under --decode-deadline-ms
     {
         srv->runner_raw->set_step_delay_ms(4u);

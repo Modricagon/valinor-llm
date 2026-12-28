@@ -49,6 +49,7 @@ core::Result<BenchReport> run_benchmark(
         pre_req.seq_id           = 900u;
         pre_req.tokens           = wp;
         pre_req.sampling         = greedy;
+        pre_req.capture_taps     = (runner.drafter() != nullptr);
         pre_req.use_prefix_cache = false;
         auto pr = runner.prefill(pre_req);
         if (!pr.ok()) {
@@ -118,6 +119,7 @@ core::Result<BenchReport> run_benchmark(
         pre_req.seq_id           = seq_id;
         pre_req.tokens           = prompt_ids;
         pre_req.sampling         = greedy;
+        pre_req.capture_taps     = (runner.drafter() != nullptr);
         pre_req.use_prefix_cache = false;
 
         const auto t_pre0 = std::chrono::steady_clock::now();
@@ -217,6 +219,7 @@ core::Result<BenchReport> run_benchmark(
         pre_req.seq_id           = static_cast<uint32_t>(200u + i);
         pre_req.tokens           = ptoks;
         pre_req.sampling         = greedy;
+        pre_req.capture_taps     = false; // Pure cold prefill sweep (no decode step)
         pre_req.use_prefix_cache = false;
 
         const auto t0 = std::chrono::steady_clock::now();

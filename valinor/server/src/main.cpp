@@ -92,8 +92,8 @@ struct ServerCliOptions {
     uint64_t              vision_cache_ram_mib  = 512u;
     std::optional<uint32_t> parallel_slots;
     std::optional<uint32_t> decode_deadline_ms;
-    double                thermal_soft_c        = 88.0;
-    double                thermal_hard_c        = 95.0;
+    double                thermal_soft_c        = 92.0;
+    double                thermal_hard_c        = 98.0;
     uint32_t              thermal_cooldown_ms   = 25u;
     bool                  no_health_guard       = false;
     bool                  profile_roofline      = false;
@@ -166,8 +166,8 @@ void print_usage() {
         << "  --no-webui                 Disable built-in web UI\n"
         << "  -np, --parallel <N>        Number of concurrent decode slots (1..32, default: 1)\n"
         << "  --decode-deadline-ms <ms>  Prefill/decode interleaving deadline budget (default: 50 when -np > 1)\n"
-        << "  --thermal-soft-c <degC>    Thermal soft-throttle threshold in Celsius (default: 88)\n"
-        << "  --thermal-hard-c <degC>    Thermal critical-throttle threshold in Celsius (default: 95)\n"
+        << "  --thermal-soft-c <degC>    Thermal soft-throttle threshold in Celsius (default: 92)\n"
+        << "  --thermal-hard-c <degC>    Thermal critical-throttle threshold in Celsius (default: 98)\n"
         << "  --thermal-cooldown-ms <ms> Cooldown pacing in Critical thermal/VRAM state (default: 25)\n"
         << "  --no-health-guard          Disable thermal/VRAM self-protection guardrails\n"
         << "  --profile-roofline         Enable live per-phase Roofline Profiler\n"

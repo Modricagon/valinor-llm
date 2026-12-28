@@ -685,8 +685,76 @@ TEST_CASE("WP1.7 DynamicPool Prefill Eviction: 0 MiB Drafter VRAM During Prefill
     CHECK(drafter.stats().evictions == ev_before + 1u);
     CHECK(drafter.stats().restorations == res_before + 1u);
     CHECK_FALSE(drafter.is_evicted());
+    CHECK(runner.pending_prefill_tap_tokens() == 0u);
+    CHECK_FALSE(runner.pending_drafter_restore());
     CHECK(drafter.resident_vram_bytes() == initial_vram);
     CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == initial_vram);
+
+    // 4c. Explicitly verify deferred restore + deferred ingest_taps stay OUT of prefill() TTFT
+    //     and execute lazily on the very first speculative_step() (0 HotLoopGuard violations)!
+    {
+        runner.clear_kv();
+        const uint64_t ev0  = drafter.stats().evictions;
+        const uint64_t res0 = drafter.stats().restorations;
+        const uint64_t ing0 = drafter.stats().context_tokens_ingested;
+
+        ForwardRequest pre_req{};
+        pre_req.seq_id           = 2u;
+        pre_req.tokens           = long_prompt;
+        pre_req.sampling.temperature = 0.0f;
+        pre_req.capture_taps     = true;
+        pre_req.use_prefix_cache = false;
+        auto pre_r = runner.prefill(pre_req);
+        REQUIRE_MESSAGE(pre_r.ok(), pre_r.status().to_string());
+        CHECK(pre_r.value().next_token == baseline[0]);
+
+        // Immediately after prefill() returns token #0: drafter MUST still be evicted & taps deferred!
+        CHECK(drafter.stats().evictions == ev0 + 1u);
+        CHECK(drafter.stats().restorations == res0);
+        CHECK(drafter.is_evicted());
+        CHECK(drafter.resident_vram_bytes() == 0u);
+        CHECK(drafter.stats().context_tokens_ingested == ing0);
+        CHECK(runner.pending_prefill_tap_tokens() > 0u);
+        CHECK(runner.pending_drafter_restore());
+
+        // First speculative_step() lazily restores drafter + ingests deferred taps with 0 HotLoopGuard violations!
+        HotLoopGuard::reset_violation_count();
+        SamplingConfig greedy{};
+        greedy.temperature = 0.0f;
+        auto sp_r = runner.speculative_step(2u, baseline[0], greedy);
+        REQUIRE_MESSAGE(sp_r.ok(), sp_r.status().to_string());
+        CHECK(runner.telemetry().hot_loop_violations == 0u);
+        CHECK(drafter.stats().restorations == res0 + 1u);
+        CHECK_FALSE(drafter.is_evicted());
+        CHECK(drafter.stats().context_tokens_ingested > ing0);
+        CHECK(runner.pending_prefill_tap_tokens() == 0u);
+        CHECK_FALSE(runner.pending_drafter_restore());
+        CHECK(sp_r.value().accepted_count >= 1u);
+        CHECK(sp_r.value().accepted_tokens[0] == baseline[1]);
+        CHECK(drafter.resident_vram_bytes() == initial_vram);
+        CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == initial_vram);
+
+        // 4d. Pure prefill (capture_taps == false, e.g. max_tokens == 1) MUST skip drafter evict/ingest completely!
+        runner.clear_kv();
+        const uint64_t ev1  = drafter.stats().evictions;
+        const uint64_t res1 = drafter.stats().restorations;
+        const uint64_t ing1 = drafter.stats().context_tokens_ingested;
+        ForwardRequest pre_only{};
+        pre_only.seq_id           = 3u;
+        pre_only.tokens           = long_prompt;
+        pre_only.sampling.temperature = 0.0f;
+        pre_only.capture_taps     = false;
+        pre_only.use_prefix_cache = false;
+        auto pre_only_r = runner.prefill(pre_only);
+        REQUIRE(pre_only_r.ok());
+        CHECK(pre_only_r.value().next_token == baseline[0]);
+        CHECK(drafter.stats().evictions == ev1);
+        CHECK(drafter.stats().restorations == res1);
+        CHECK(drafter.stats().context_tokens_ingested == ing1);
+        CHECK_FALSE(drafter.is_evicted());
+        CHECK(runner.pending_prefill_tap_tokens() == 0u);
+        CHECK_FALSE(runner.pending_drafter_restore());
+    }
 }
 
 // ===========================================================================
@@ -1019,7 +1087,9 @@ TEST_CASE("WP 1B.2 Toy Muse + DFlash2 under DENSE_HOST_STREAM: Bit-Exact Specula
         const auto tel = runner.telemetry();
         CHECK(tel.host_embed_active);
         CHECK(tel.overflow_ffn_layer_count == 2u);
-        CHECK(tel.dense_staging_slots == 2u);
+        // After deferred drafter restore on step 1, AsyncStaging re-acquires 2 ping-pong slots for decode while
+        // DirectMapped keeps the staging lease released (0 unused staging VRAM during host-mapped decode!).
+        CHECK(tel.dense_staging_slots == (mode == DenseStreamDecodeMode::AsyncStaging ? 2u : 0u));
         CHECK(tel.prefill_taps_skipped_chunks >= 2u);
         CHECK(tel.ubatch_fit_invocations >= 2u);
         CHECK(tel.spec_prefill_evict_cycles == 2u);
