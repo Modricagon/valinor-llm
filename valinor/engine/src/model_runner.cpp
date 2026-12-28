@@ -10,6 +10,11 @@ ModelRegistry& ModelRegistry::global() {
         (void)r.register_architecture("muse-glimmer", []() {
             return make_muse_glimmer_runner();
         });
+        for (const char* dense_arch : {"llama", "qwen2", "qwen3", "mistral"}) {
+            (void)r.register_architecture(dense_arch, []() {
+                return make_standard_dense_runner();
+            });
+        }
         return r;
     }();
     return reg;

@@ -16,6 +16,7 @@ add_library(valinor_engine STATIC
     src/model_runner.cpp
     src/parity.cpp
     src/models/muse_glimmer.cpp
+    src/models/standard_dense.cpp
     src/runtime/hip_raii.cpp
     src/runtime/vram_planner.cpp
     src/runtime/vram_allocator.cpp
@@ -41,6 +42,9 @@ add_library(valinor_engine STATIC
     src/bench/bench_runner_gpu.cpp
     src/bench/auto_tuner.cpp
     src/bench/auto_tuner_gpu.cpp
+    src/vision/image_preprocess.cpp
+    src/vision/vision_cache.cpp
+    src/vision/muse_vision.cpp
 )
 
 add_library(valinor::engine ALIAS valinor_engine)
@@ -58,6 +62,7 @@ target_link_libraries(valinor_engine
     PRIVATE
         valinor::json
         valinor::xgrammar
+        valinor::stb_impl
         valinor::build_flags
 )
 
@@ -92,6 +97,7 @@ if(VALINOR_ENABLE_HIP)
         src/kernels/paged_attention_aux.hip
         src/kernels/tp_sampler.hip
         src/spec/dflash2_kernels.hip
+        src/vision/muse_vision_kernels.hip
     )
 
     set(_valinor_enabled_list_msg "")

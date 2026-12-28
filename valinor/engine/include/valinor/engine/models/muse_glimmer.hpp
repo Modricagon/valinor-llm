@@ -28,10 +28,20 @@ namespace valinor::engine::models {
 //   - Zero mid-loop hipMalloc/hipFree (HotLoopGuard enforced)
 //   - Day-1 LoopConfig, ILoRAHook, KvBackingMode, and drafter tap hooks
 // ---------------------------------------------------------------------------
-class MuseGlimmerRunner final : public IModelRunner {
+class MuseGlimmerRunner : public IModelRunner {
 public:
     MuseGlimmerRunner() = default;
     ~MuseGlimmerRunner() override;
+
+protected:
+    enum class DenseArchFlavor : uint8_t {
+        MuseGlimmer   = 0,
+        StandardDense = 1,
+    };
+
+    explicit MuseGlimmerRunner(DenseArchFlavor flavor) noexcept : flavor_(flavor) {}
+
+public:
 
     MuseGlimmerRunner(const MuseGlimmerRunner&) = delete;
     MuseGlimmerRunner& operator=(const MuseGlimmerRunner&) = delete;
@@ -242,6 +252,7 @@ private:
         // Repacked model weights inside VramArena::StaticWeights
         kernels::WeightTensor                   W_embd{};
         const float*                            output_norm_w   = nullptr;
+        const float*                            rope_freqs_f32  = nullptr;
         std::vector<RankLayerState>             layers;
         std::vector<RankLoopIterWeights>        loop_iters;
         blocks::LmHeadBlock                     lm_head{};
@@ -396,7 +407,18 @@ private:
         uint32_t B,
         uint32_t max_n_kv_hint);
 
+    [[nodiscard]] core::Status inject_image_embeddings_after_lookup(
+        RankState& rs,
+        const runtime::HipStream& stream,
+        uint32_t T);
+    [[nodiscard]] bool uses_muse_embed_norm() const noexcept {
+        return flavor_ == DenseArchFlavor::MuseGlimmer;
+    }
+
+    DenseArchFlavor                             flavor_              = DenseArchFlavor::MuseGlimmer;
     bool                                        loaded_              = false;
+    std::span<const ImageEmbeddingSpan>         active_image_embeddings_{};
+    uint32_t                                    active_chunk_prompt_offset_ = 0u;
     EngineLoadConfig                            load_cfg_{};
     ModelSpec                                   spec_{};
     LoopAdapter                                 loop_adapter_{};

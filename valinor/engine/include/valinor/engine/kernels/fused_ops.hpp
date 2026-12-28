@@ -136,6 +136,10 @@ struct QkvPrepParams {
     void*                      v_pool          = nullptr; // Paged V pool (v_dtype)
     const float*               q_norm_w_f32    = nullptr; // Optional [head_dim] FP32 per-head Q RMSNorm
     const float*               k_norm_w_f32    = nullptr; // Optional [head_dim] FP32 per-head K RMSNorm
+    const float*               q_bias_f32      = nullptr; // Optional [n_head_q * head_dim] FP32 Q projection bias
+    const float*               k_bias_f32      = nullptr; // Optional [n_head_kv * head_dim] FP32 K projection bias
+    const float*               v_bias_f32      = nullptr; // Optional [n_head_kv * head_dim] FP32 V projection bias
+    const float*               rope_freqs_f32  = nullptr; // Optional [rope_dim / 2] FP32 per-freq RoPE divisors (Llama-3.2)
     const runtime::StepParams* step_params_dev = nullptr; // Optional: reads pos, kv_block_table_dev, kv_write_slots_dev
     const int32_t*             block_table_dev = nullptr; // Fallback (or override) logical->physical block map
     const int32_t*             write_slots_dev = nullptr; // Optional [T] KV write slots (negative slot skips KV write)
@@ -168,6 +172,10 @@ struct QkvPrepBatchedParams {
     void*                           v_pool           = nullptr; // Paged V pool (v_dtype)
     const float*                    q_norm_w_f32     = nullptr; // Optional [head_dim] FP32
     const float*                    k_norm_w_f32     = nullptr; // Optional [head_dim] FP32
+    const float*                    q_bias_f32       = nullptr; // Optional [n_head_q * head_dim] FP32
+    const float*                    k_bias_f32       = nullptr; // Optional [n_head_kv * head_dim] FP32
+    const float*                    v_bias_f32       = nullptr; // Optional [n_head_kv * head_dim] FP32
+    const float*                    rope_freqs_f32   = nullptr; // Optional [rope_dim / 2] FP32 per-freq RoPE divisors
     const runtime::BatchStepParams* batch_params_dev = nullptr; // Device BatchStepParams (positions, write pages/offsets)
     uint32_t                        B                = 0;       // Active batch size (1..32)
     uint32_t                        n_head_q         = 0;

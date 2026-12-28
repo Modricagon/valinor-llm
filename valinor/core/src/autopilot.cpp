@@ -1520,18 +1520,19 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     plan.arena_margin_mib = eff_margin;
 
     // 9. Long-context & prefill reclamation knobs (guarded so they never force PARTIAL streaming).
-    // --mmproj-lazy-gpu
+    // --mmproj-lazy-gpu (default ON on discrete GPUs when host RAM comfortably fits; OFF on Strix Halo UMA)
     const int64_t mmproj_mib = static_cast<int64_t>((ov.mmproj_bytes + kBytesPerMib - 1) / kBytesPerMib);
     bool auto_mmproj_lazy = false;
-    if (ov.has_mmproj && model.is_moe() && !plan.is_unified_apu && !is_partial_streaming) {
-        const int64_t needed = static_cast<int64_t>(std::ceil(moe_mib)) + mmproj_mib + eff_margin + 2048;
+    if (ov.has_mmproj && !plan.is_unified_apu && !is_partial_streaming) {
+        const int64_t base_host_mib = model.is_moe() ? static_cast<int64_t>(std::ceil(moe_mib)) : 0;
+        const int64_t needed = base_host_mib + mmproj_mib + eff_margin + 2048;
         if (needed <= host_avail_after_extras) {
             auto_mmproj_lazy = true;
         }
     }
     plan.mmproj_lazy_gpu    = ov.mmproj_lazy_gpu.value_or(auto_mmproj_lazy);
     plan.src_mmproj_lazy    = ov.mmproj_lazy_gpu.has_value() ? ov.src_mmproj_lazy : SettingSource::Autopilot;
-    plan.mmproj_gpu_ttl_sec = ov.mmproj_gpu_ttl_sec.value_or(60);
+    plan.mmproj_gpu_ttl_sec = ov.mmproj_gpu_ttl_sec.value_or(30);
     if (plan.mmproj_lazy_gpu) {
         host_avail_after_extras = std::max<int64_t>(0, host_avail_after_extras - mmproj_mib);
     }

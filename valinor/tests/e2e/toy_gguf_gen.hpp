@@ -62,10 +62,55 @@ struct ToyDFlash2Config {
     uint64_t              seed             = 0xDF1A542ULL;
 };
 
+struct ToyStandardDenseConfig {
+    std::string architecture     = "llama"; // "llama" | "qwen2" | "qwen3" | "mistral"
+    uint32_t    n_layers         = 2u;
+    uint32_t    hidden_size      = 256u;
+    uint32_t    ffn_size         = 512u;
+    uint32_t    n_head_q         = 4u;
+    uint32_t    n_head_kv        = 2u;
+    uint32_t    head_dim         = 64u;
+    uint32_t    vocab_size       = 512u;
+    uint32_t    context_length   = 1024u;
+    float       rms_eps          = 1e-5f;
+    float       rope_freq_base   = 500000.0f;
+    bool        tied_embeddings  = false;
+    bool        with_rope_freqs  = false;
+    bool        with_qkv_bias    = false;
+    bool        with_qk_norm     = false;
+    uint64_t    seed             = 0x57DA2D1B6ULL;
+};
+
+struct ToyMuseMmprojConfig {
+    uint32_t n_layers           = 2u;
+    uint32_t hidden_size        = 256u;
+    uint32_t ffn_size           = 512u;
+    uint32_t n_heads            = 4u;
+    uint32_t patch_size         = 14u;
+    uint32_t image_size         = 56u;
+    uint32_t spatial_merge_size = 2u;
+    uint32_t pos_emb_side       = 2u;
+    uint32_t mm0_out            = 256u;
+    uint32_t mm1_out            = 256u;
+    uint32_t projection_dim     = 256u;
+    float    layer_norm_eps     = 1e-5f;
+    uint64_t seed               = 0x71510A1B6ULL;
+};
+
 // Clean-room GGUF v3 binary writer emitting a ~1–2 MiB valid muse-glimmer model file.
 [[nodiscard]] core::Status write_toy_muse_gguf(
     const std::filesystem::path& path,
     const ToyMuseConfig& cfg = {});
+
+// Clean-room GGUF v3 binary writer emitting a valid standard dense model (llama/qwen2/qwen3/mistral).
+[[nodiscard]] core::Status write_toy_standard_dense_gguf(
+    const std::filesystem::path& path,
+    const ToyStandardDenseConfig& cfg = {});
+
+// Clean-room GGUF v3 binary writer emitting a valid Muse-1.5 vision projector (mmproj).
+[[nodiscard]] core::Status write_toy_muse_mmproj_gguf(
+    const std::filesystem::path& path,
+    const ToyMuseMmprojConfig& cfg = {});
 
 // Clean-room GGUF v3 binary writer emitting a ~512 KiB valid DFlash2 drafter matching ToyMuseConfig.
 [[nodiscard]] core::Status write_toy_dflash2_gguf(

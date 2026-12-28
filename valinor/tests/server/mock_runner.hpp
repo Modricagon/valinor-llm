@@ -195,6 +195,11 @@ public:
         kv_fp_.architecture      = spec_.architecture;
     }
 
+    void set_hidden_size(uint32_t h) {
+        std::lock_guard<std::mutex> lk(mu_);
+        spec_.hidden_size = h;
+    }
+
     void set_loop_config(engine::LoopConfig lc) {
         std::lock_guard<std::mutex> lk(mu_);
         spec_.loop_config = lc;
@@ -317,6 +322,12 @@ public:
         kv_blocks_used_        = static_cast<uint32_t>((req.tokens.size() + 15u) / 16u);
         last_prefilled_tokens.store(static_cast<uint32_t>(req.tokens.size()) - matched, std::memory_order_release);
         last_prefix_matched.store(matched, std::memory_order_release);
+        uint32_t vis_toks = 0u;
+        for (const auto& sp : req.image_embeddings) {
+            vis_toks += sp.n_tokens;
+        }
+        last_image_embedding_spans.store(static_cast<uint32_t>(req.image_embeddings.size()), std::memory_order_release);
+        last_image_tokens_total.store(vis_toks, std::memory_order_release);
 
         engine::StepOutput out{};
         out.prefix_matched_tokens = matched;
@@ -708,6 +719,8 @@ public:
     std::atomic<uint64_t> pin_vram_calls{0u};
     std::atomic<uint32_t> last_prefilled_tokens{0u};
     std::atomic<uint32_t> last_prefix_matched{0u};
+    std::atomic<uint32_t> last_image_embedding_spans{0u};
+    std::atomic<uint32_t> last_image_tokens_total{0u};
 
 private:
     uint32_t match_vram_prefix_locked(std::span<const int32_t> tokens) const noexcept {

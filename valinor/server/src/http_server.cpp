@@ -1,5 +1,6 @@
 #include "valinor/server/http_server.hpp"
 
+#include "valinor/monitor/assets.hpp"
 #include "valinor/server/protocol.hpp"
 
 #include <httplib.h>
@@ -196,6 +197,27 @@ void ValinorHttpServer::register_routes() {
     });
 
     // -----------------------------------------------------------------------
+    // Unified Zero-NPM Monitor Web UI (enabled by default; opt-out --no-webui)
+    // -----------------------------------------------------------------------
+    if (cfg_.enable_webui) {
+        srv.Get("/", [](const httplib::Request&, httplib::Response& res) {
+            const auto html = monitor::index_html();
+            res.status = 200;
+            res.set_content(html.data(), html.size(), "text/html; charset=utf-8");
+        });
+        srv.Get("/monitor/app.js", [](const httplib::Request&, httplib::Response& res) {
+            const auto js = monitor::app_js();
+            res.status = 200;
+            res.set_content(js.data(), js.size(), "application/javascript; charset=utf-8");
+        });
+        srv.Get("/monitor/style.css", [](const httplib::Request&, httplib::Response& res) {
+            const auto css = monitor::style_css();
+            res.status = 200;
+            res.set_content(css.data(), css.size(), "text/css; charset=utf-8");
+        });
+    }
+
+    // -----------------------------------------------------------------------
     // Control Plane: GET /health (ALWAYS OPEN — no API key required!)
     // -----------------------------------------------------------------------
     srv.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
@@ -301,6 +323,131 @@ void ValinorHttpServer::register_routes() {
         }
         const auto snap = scheduler_ ? scheduler_->metrics_snapshot() : ServerMetricsSnapshot{};
         set_json_response(res, 200, format_snapshot_json(snap));
+    });
+
+    // -----------------------------------------------------------------------
+    // Control Plane: One-Click Benchmark & Auto-Tune (POST/GET /api/bench/*, /api/autotune/*)
+    // -----------------------------------------------------------------------
+    srv.Post("/api/bench/run", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        if (scheduler_ == nullptr) {
+            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            return;
+        }
+        engine::bench::BenchConfig bcfg{};
+        bcfg.scale = engine::bench::BenchScale::Quick;
+        if (!req.body.empty()) {
+            nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
+            if (body.is_discarded() || !body.is_object()) {
+                set_json_response(res, 400, format_error_json("invalid_request_error", "malformed JSON request body"));
+                return;
+            }
+            if (body.contains("scale") && body["scale"].is_string()) {
+                auto sc = engine::bench::parse_bench_scale(body["scale"].get<std::string>());
+                if (!sc.has_value()) {
+                    set_json_response(res, 400, format_error_json("invalid_request_error", "invalid bench scale (expected toy|quick|standard)"));
+                    return;
+                }
+                bcfg.scale = *sc;
+            }
+            if (body.contains("decode_tokens") && body["decode_tokens"].is_number_integer() &&
+                body["decode_tokens"].get<int64_t>() > 0) {
+                bcfg.decode_tokens_override = static_cast<uint32_t>(body["decode_tokens"].get<int64_t>());
+            }
+            if (body.contains("skip_prefill_sweep") && body["skip_prefill_sweep"].is_boolean()) {
+                bcfg.skip_prefill_sweep = body["skip_prefill_sweep"].get<bool>();
+            }
+        }
+        if (auto st = scheduler_->start_benchmark(std::move(bcfg)); !st.ok()) {
+            const int code = (st.code == core::ErrorCode::InvalidArgument) ? 409 : status_to_http_code(st.code);
+            set_json_response(res, code, format_error_json(code == 409 ? "server_busy" : status_to_error_type(st.code), st.message));
+            return;
+        }
+        const auto bs = scheduler_->benchmark_status();
+        set_json_response(res, 202, nlohmann::json{
+            {"status", std::string(async_task_state_name(bs.state))},
+            {"run_id", bs.run_id},
+        });
+    });
+
+    srv.Get("/api/bench/status", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        const auto bs = scheduler_ ? scheduler_->benchmark_status() : BenchJobStatus{};
+        nlohmann::json out{
+            {"status", std::string(async_task_state_name(bs.state))},
+            {"run_id", bs.run_id},
+        };
+        if (bs.state == AsyncTaskState::Completed) {
+            auto rep = nlohmann::json::parse(bs.report_json, nullptr, false);
+            out["report"]   = rep.is_discarded() ? nlohmann::json::object() : std::move(rep);
+            out["markdown"] = bs.markdown;
+        } else if (bs.state == AsyncTaskState::Failed) {
+            out["error"] = bs.error;
+        }
+        set_json_response(res, 200, out);
+    });
+
+    srv.Post("/api/autotune/run", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        if (scheduler_ == nullptr) {
+            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            return;
+        }
+        engine::bench::AutoTuneConfig tcfg{};
+        tcfg.quick_mode = true;
+        if (!req.body.empty()) {
+            nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
+            if (body.is_discarded() || !body.is_object()) {
+                set_json_response(res, 400, format_error_json("invalid_request_error", "malformed JSON request body"));
+                return;
+            }
+            if (body.contains("quick") && body["quick"].is_boolean()) {
+                tcfg.quick_mode = body["quick"].get<bool>();
+            }
+            if (body.contains("probe_decode_tokens") && body["probe_decode_tokens"].is_number_integer() &&
+                body["probe_decode_tokens"].get<int64_t>() > 0) {
+                tcfg.probe_decode_tokens = static_cast<uint32_t>(body["probe_decode_tokens"].get<int64_t>());
+            }
+        }
+        if (auto st = scheduler_->start_auto_tune(std::move(tcfg)); !st.ok()) {
+            const int code = (st.code == core::ErrorCode::InvalidArgument) ? 409 : status_to_http_code(st.code);
+            set_json_response(res, code, format_error_json(code == 409 ? "server_busy" : status_to_error_type(st.code), st.message));
+            return;
+        }
+        const auto ts = scheduler_->auto_tune_status();
+        set_json_response(res, 202, nlohmann::json{
+            {"status", std::string(async_task_state_name(ts.state))},
+            {"run_id", ts.run_id},
+        });
+    });
+
+    srv.Get("/api/autotune/status", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        const auto ts = scheduler_ ? scheduler_->auto_tune_status() : AutoTuneJobStatus{};
+        nlohmann::json out{
+            {"status", std::string(async_task_state_name(ts.state))},
+            {"run_id", ts.run_id},
+        };
+        if (ts.state == AsyncTaskState::Completed) {
+            auto rep = nlohmann::json::parse(ts.report_json, nullptr, false);
+            out["report"]             = rep.is_discarded() ? nlohmann::json::object() : std::move(rep);
+            out["saved_profile_path"] = ts.saved_profile_path;
+        } else if (ts.state == AsyncTaskState::Failed) {
+            out["error"] = ts.error;
+        }
+        set_json_response(res, 200, out);
     });
 
     // -----------------------------------------------------------------------

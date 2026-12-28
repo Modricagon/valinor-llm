@@ -28,9 +28,13 @@ struct AttentionBlockWeights {
     kernels::WeightTensor W_v{};
     kernels::WeightTensor W_gate{};       // Optional (has_gate == true on Muse-Glimmer)
     kernels::WeightTensor W_o{};          // Row-parallel [H, n_head_q_local * head_dim]
-    const float*          q_norm_w_f32 = nullptr; // Optional [head_dim] per-head Q RMSNorm
-    const float*          k_norm_w_f32 = nullptr; // Optional [head_dim] per-head K RMSNorm
-    bool                  has_gate     = false;
+    const float*          q_norm_w_f32   = nullptr; // Optional [head_dim] per-head Q RMSNorm
+    const float*          k_norm_w_f32   = nullptr; // Optional [head_dim] per-head K RMSNorm
+    const float*          q_bias_f32     = nullptr; // Optional [n_head_q_local * head_dim] FP32 Q bias
+    const float*          k_bias_f32     = nullptr; // Optional [n_head_kv_local * head_dim] FP32 K bias
+    const float*          v_bias_f32     = nullptr; // Optional [n_head_kv_local * head_dim] FP32 V bias
+    const float*          rope_freqs_f32 = nullptr; // Optional [rope_dim / 2] FP32 RoPE frequency divisors
+    bool                  has_gate       = false;
 };
 
 struct AttentionBlockConfig {

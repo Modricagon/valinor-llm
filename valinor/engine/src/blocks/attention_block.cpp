@@ -176,6 +176,10 @@ core::Status AttentionBlock::forward_local(
     prep.v_pool          = in.v_pool_dev;
     prep.q_norm_w_f32    = weights_.q_norm_w_f32;
     prep.k_norm_w_f32    = weights_.k_norm_w_f32;
+    prep.q_bias_f32      = weights_.q_bias_f32;
+    prep.k_bias_f32      = weights_.k_bias_f32;
+    prep.v_bias_f32      = weights_.v_bias_f32;
+    prep.rope_freqs_f32  = weights_.rope_freqs_f32;
     prep.step_params_dev = in.step_params_dev;
     prep.block_table_dev = in.block_table_dev;
     prep.write_slots_dev = in.write_slots_dev;
@@ -382,6 +386,10 @@ core::Status AttentionBlock::forward_local_batched(
     prep.v_pool           = in.v_pool_dev;
     prep.q_norm_w_f32     = weights_.q_norm_w_f32;
     prep.k_norm_w_f32     = weights_.k_norm_w_f32;
+    prep.q_bias_f32       = weights_.q_bias_f32;
+    prep.k_bias_f32       = weights_.k_bias_f32;
+    prep.v_bias_f32       = weights_.v_bias_f32;
+    prep.rope_freqs_f32   = weights_.rope_freqs_f32;
     prep.batch_params_dev = in.batch_params_dev;
     prep.B                = in.B;
     prep.n_head_q         = cfg_.n_head_q_local;

@@ -11,6 +11,7 @@
 #include "valinor/engine/runtime/hip_raii.hpp"
 #include "valinor/engine/spec/dflash2_drafter.hpp"
 #include "valinor/engine/spec/suffix_drafter.hpp"
+#include "valinor/engine/vision/muse_vision.hpp"
 #include "valinor/engine/vocab/tokenizer.hpp"
 #include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
@@ -53,6 +54,7 @@ struct ServerCliOptions {
     bool                  allow_unloaded        = false;
     std::filesystem::path model_path;
     std::filesystem::path draft_path;
+    std::filesystem::path mmproj_path;
     std::filesystem::path loop_adapter_path;
     std::string           host                  = "127.0.0.1";
     int                   port                  = 9931;
@@ -83,7 +85,11 @@ struct ServerCliOptions {
     std::optional<engine::LoopKvMode>  loop_kv_mode;
     uint32_t              idle_unload_sec       = 0u;
     bool                  auto_reload_on_request = true;
-    bool                  no_webui              = true;
+    bool                  no_webui              = false;
+    std::optional<bool>   mmproj_lazy_gpu;
+    std::optional<uint32_t> mmproj_gpu_ttl_sec;
+    bool                  mmproj_offload        = true;
+    uint64_t              vision_cache_ram_mib  = 512u;
     std::optional<uint32_t> parallel_slots;
     std::optional<uint32_t> decode_deadline_ms;
     double                thermal_soft_c        = 88.0;
@@ -110,6 +116,12 @@ void print_usage() {
         << "Options:\n"
         << "  -m, --model <path>         Path to GGUF model file\n"
         << "  -md, --draft-model <path>  Optional DFlash2 drafter GGUF\n"
+        << "  --mmproj <path>            Optional multimodal vision projector GGUF\n"
+        << "  --mmproj-lazy-gpu          Keep vision projector in RAM until image arrives (default: on)\n"
+        << "  --no-mmproj-lazy-gpu       Keep vision projector permanently resident in VRAM\n"
+        << "  --mmproj-gpu-ttl <SEC>     Seconds before lazy vision GPU lease releases to 0 MiB (default: 30)\n"
+        << "  --no-mmproj-offload        Run vision projector on CPU instead of GPU\n"
+        << "  --vision-cache-ram <MiB>   SHA-256 multi-turn vision embedding RAM cache cap (default: 512, 0=off)\n"
         << "  --no-initial-model         Start server in standby mode without loading a model\n"
         << "  --allow-unloaded           Allow starting without -m (standby mode for /api/models/load)\n"
         << "  --idle-unload-sec <N>      Auto-unload model after N idle seconds (0 = off)\n"
@@ -198,6 +210,24 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.draft_path = std::filesystem::path(*v);
+        } else if (arg == "--mmproj") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.mmproj_path = std::filesystem::path(*v);
+        } else if (arg == "--mmproj-lazy-gpu") {
+            opts.mmproj_lazy_gpu = true;
+        } else if (arg == "--no-mmproj-lazy-gpu") {
+            opts.mmproj_lazy_gpu = false;
+        } else if (arg == "--mmproj-gpu-ttl") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.mmproj_gpu_ttl_sec = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--no-mmproj-offload") {
+            opts.mmproj_offload = false;
+        } else if (arg == "--vision-cache-ram") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.vision_cache_ram_mib = static_cast<uint64_t>(std::stoull(std::string(*v)));
         } else if (arg == "--no-initial-model") {
             opts.no_initial_model = true;
             opts.allow_unloaded   = true;
@@ -469,6 +499,11 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
         }
         inp.drafter = std::move(dr.value());
     }
+    if (!opts.mmproj_path.empty()) {
+        std::error_code ec;
+        inp.overrides.has_mmproj   = true;
+        inp.overrides.mmproj_bytes = std::filesystem::file_size(opts.mmproj_path, ec);
+    }
 
     const auto plan = core::plan_autopilot(inp);
     const auto t1   = std::chrono::steady_clock::now();
@@ -517,6 +552,12 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         !spec.draft_model_path.empty() ? std::filesystem::path(spec.draft_model_path) : std::filesystem::path{};
     if (!draft_path.empty() && !std::filesystem::exists(draft_path, ec)) {
         return core::Status::Error(core::ErrorCode::NotFound, "draft model file not found: " + spec.draft_model_path);
+    }
+
+    std::filesystem::path mmproj_path =
+        !spec.mmproj_path.empty() ? std::filesystem::path(spec.mmproj_path) : std::filesystem::path{};
+    if (!mmproj_path.empty() && !std::filesystem::exists(mmproj_path, ec)) {
+        return core::Status::Error(core::ErrorCode::NotFound, "mmproj file not found: " + spec.mmproj_path);
     }
 
     std::filesystem::path loop_adapter_path =
@@ -641,6 +682,10 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                 if (auto dr = core::read_gguf_summary(draft_path); dr.ok()) {
                     inp.drafter = std::move(dr.value());
                 }
+            }
+            if (!mmproj_path.empty()) {
+                inp.overrides.has_mmproj   = true;
+                inp.overrides.mmproj_bytes = std::filesystem::file_size(mmproj_path, ec);
             }
             const auto plan = core::plan_autopilot(inp);
             for (const auto& w : plan.warnings) {
@@ -834,9 +879,57 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         staging_2slot_bytes = 2ull * ((per_rank_b + 255ull) & ~255ull) + (2ull << 20u);
     }
     lcfg.dynamic_pool_bytes = std::max<uint64_t>(lcfg.dynamic_pool_bytes, drafter_dyn_bytes + staging_2slot_bytes);
+    if (!mmproj_path.empty() && base_opts.mmproj_offload) {
+        auto vis_est = engine::vision::MuseVisionEncoder::estimate_required_dynamic_pool_bytes(mmproj_path);
+        if (!vis_est.ok()) {
+            return vis_est.status();
+        }
+        uint64_t vis_extra = vis_est.value();
+        // Bound Rank-0 vision DynamicPool safely against available VRAM headroom so tight GPUs
+        // gracefully fall back to layer-streaming mode (~256 MiB) instead of OOMing on load.
+        const uint64_t r0_free = (!lcfg.world.ranks.empty() && lcfg.world.ranks[0].vram_free_bytes > 0u)
+                                     ? lcfg.world.ranks[0].vram_free_bytes
+                                     : 0u;
+        if (r0_free > 0u && vis_extra > r0_free / 2u) {
+            vis_extra = std::min<uint64_t>(vis_extra, 320ull * 1024ull * 1024ull);
+        }
+        lcfg.rank0_dynamic_pool_extra_bytes = vis_extra;
+    }
 
     if (auto st = runner->load(lcfg); !st.ok()) {
         return st;
+    }
+
+    // 3b. Optional clean-room Muse Vision Encoder (--mmproj, --mmproj-lazy-gpu, --mmproj-gpu-ttl)
+    std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder;
+    if (!mmproj_path.empty()) {
+        const bool resolved_lazy =
+            base_opts.mmproj_lazy_gpu.value_or(active_plan.has_value() ? active_plan->mmproj_lazy_gpu : true);
+        const uint32_t resolved_ttl =
+            base_opts.mmproj_gpu_ttl_sec.value_or(
+                active_plan.has_value() ? static_cast<uint32_t>(std::max(0, active_plan->mmproj_gpu_ttl_sec)) : 30u);
+
+        auto vis = std::make_shared<engine::vision::MuseVisionEncoder>();
+        engine::vision::MuseVisionConfig vcfg{};
+        vcfg.mmproj_path     = mmproj_path;
+        vcfg.lazy_gpu        = resolved_lazy;
+        vcfg.gpu_ttl_sec     = resolved_ttl;
+        vcfg.offload_to_gpu  = base_opts.mmproj_offload;
+        vcfg.cache_ram_bytes = base_opts.vision_cache_ram_mib * 1024ull * 1024ull;
+        if (auto vst = vis->load(vcfg); !vst.ok()) {
+            return vst;
+        }
+        if (!resolved_lazy && base_opts.mmproj_offload) {
+            if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner.get())) {
+                if (muse->world_size() >= 1u && muse->rank_arena(0u).device_id() >= 0) {
+                    if (auto lst = vis->acquire_gpu_lease(muse->rank_arena(0u)); !lst.ok()) {
+                        std::cerr << "[valinor-server] warning: eager vision GPU lease failed ("
+                                  << lst.to_string() << "); falling back to lazy/CPU vision\n";
+                    }
+                }
+            }
+        }
+        vision_encoder = std::move(vis);
     }
 
     // 4. Optional DFlash2 / Suffix drafter attachment (strict lifetime ownership via aux_owner!)
@@ -916,9 +1009,11 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     bundle.model_id          = runner->spec().model_name.empty() ? model_path.stem().string() : runner->spec().model_name;
     bundle.model_path        = model_path.string();
     bundle.draft_model_path  = draft_path.string();
+    bundle.mmproj_path       = mmproj_path.string();
     bundle.loop_adapter_path = loop_adapter_path.string();
     bundle.load_options      = spec;
     bundle.runner            = std::move(runner);
+    bundle.vision_encoder    = std::move(vision_encoder);
     bundle.aux_owner         = std::move(aux_owners);
     bundle.drafter           = std::move(active_drafter);
     bundle.tokenizer         = std::move(tokenizer);
@@ -977,6 +1072,7 @@ int main(int argc, char** argv) {
     server::ModelLoadSpec init_spec{};
     init_spec.model_path        = opts.model_path.string();
     init_spec.draft_model_path  = opts.draft_path.string();
+    init_spec.mmproj_path       = opts.mmproj_path.string();
     init_spec.loop_adapter_path = opts.loop_adapter_path.string();
     init_spec.loop_count        = opts.loop_count;
     init_spec.loop_start        = opts.loop_start;
@@ -1090,7 +1186,9 @@ int main(int argc, char** argv) {
     scfg.model_id               = init_bundle.model_id;
     scfg.model_path             = init_bundle.model_path;
     scfg.draft_model_path       = init_bundle.draft_model_path;
+    scfg.mmproj_path            = init_bundle.mmproj_path;
     scfg.loop_adapter_path      = init_bundle.loop_adapter_path;
+    scfg.config_dir             = opts.config_dir.empty() ? core::default_config_dir(env) : opts.config_dir;
     scfg.initial_load_spec      = init_spec;
     scfg.num_slots              = resolved_parallel;
     scfg.idle_unload_sec        = opts.idle_unload_sec;
@@ -1108,7 +1206,8 @@ int main(int argc, char** argv) {
         &api_keys,
         conv_cache,
         std::move(model_loader),
-        std::move(init_bundle.aux_owner));
+        std::move(init_bundle.aux_owner),
+        std::move(init_bundle.vision_encoder));
     scheduler.start();
 
     server::HttpServerConfig hcfg{};
@@ -1153,6 +1252,8 @@ int main(int argc, char** argv) {
               << " cache_ram_mib=" << (init_snap.cache_ram_budget_bytes / (1024ull * 1024ull))
               << " cache_disk_mib=" << (init_snap.cache_disk_budget_bytes / (1024ull * 1024ull))
               << " prewarmed=" << init_snap.learned_prefixes_prewarmed
+              << " vision=" << (init_snap.vision_loaded ? "loaded" : "none")
+              << " webui=" << (hcfg.enable_webui ? "on" : "off")
               << " listening=http://" << hcfg.host << ":" << bind_res.value() << "\n";
 
     auto run_st = http_srv.run_blocking();

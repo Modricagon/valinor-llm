@@ -1,4 +1,5 @@
 #include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/models/standard_dense.hpp"
 
 #include "valinor/core/calibration.hpp"
 #include "valinor/core/fault_injector.hpp"
@@ -195,6 +196,64 @@ core::Result<const float*> load_norm_f32(
     }
 
     const uint64_t bytes = static_cast<uint64_t>(expected_len) * sizeof(float);
+    auto slice = arena.alloc_static_weight(bytes);
+    if (!slice.ok()) {
+        return slice.status();
+    }
+    if (auto st = upload_bytes_to_device(device_id, slice.value().ptr, f32.data(), static_cast<size_t>(bytes));
+        !st.ok()) {
+        return st;
+    }
+    return static_cast<const float*>(slice.value().ptr);
+}
+
+core::Result<const float*> load_f32_slice(
+    const core::GgufShardedModel& gguf,
+    const core::IFileSystem& io,
+    std::string_view tensor_name,
+    uint32_t expected_total_len,
+    uint32_t slice_offset,
+    uint32_t slice_len,
+    runtime::VramArena& arena,
+    int device_id,
+    std::vector<uint8_t>& raw_buf) {
+    const auto* info = gguf.find_tensor(tensor_name);
+    if (info == nullptr || slice_len == 0u) {
+        return static_cast<const float*>(nullptr);
+    }
+    if (info->n_dims < 1u || info->dims[0] != expected_total_len ||
+        static_cast<uint64_t>(slice_offset) + slice_len > expected_total_len) {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "bias/vector tensor shape mismatch for " + std::string(tensor_name));
+    }
+    if (auto st = read_tensor_bytes(gguf, io, *info, raw_buf); !st.ok()) {
+        return st;
+    }
+
+    std::vector<float> f32(slice_len, 0.0f);
+    if (info->quant_type == core::GgufQuantType::F32) {
+        std::memcpy(
+            f32.data(),
+            raw_buf.data() + static_cast<size_t>(slice_offset) * sizeof(float),
+            static_cast<size_t>(slice_len) * sizeof(float));
+    } else if (info->quant_type == core::GgufQuantType::F16) {
+        const auto* src = reinterpret_cast<const uint16_t*>(raw_buf.data()) + slice_offset;
+        for (uint32_t i = 0u; i < slice_len; ++i) {
+            f32[i] = kernels::f16_to_f32(src[i]);
+        }
+    } else if (info->quant_type == core::GgufQuantType::BF16) {
+        const auto* src = reinterpret_cast<const uint16_t*>(raw_buf.data()) + slice_offset;
+        for (uint32_t i = 0u; i < slice_len; ++i) {
+            f32[i] = kernels::bf16_to_f32(src[i]);
+        }
+    } else {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "unsupported bias/vector tensor dtype for " + std::string(tensor_name));
+    }
+
+    const uint64_t bytes = static_cast<uint64_t>(slice_len) * sizeof(float);
     auto slice = arena.alloc_static_weight(bytes);
     if (!slice.ok()) {
         return slice.status();
@@ -580,10 +639,16 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     const auto& gguf    = gguf_res.value();
     const auto  summary = core::summarize_gguf_model(gguf);
 
-    if (summary.architecture != "muse-glimmer") {
+    const bool arch_ok =
+        (flavor_ == DenseArchFlavor::StandardDense)
+            ? is_standard_dense_architecture(summary.architecture)
+            : (summary.architecture == "muse-glimmer");
+    if (!arch_ok) {
+        const std::string expected_str =
+            (flavor_ == DenseArchFlavor::StandardDense) ? "llama/qwen2/qwen3/mistral" : "muse-glimmer";
         return core::Status::Error(
             core::ErrorCode::UnsupportedFormat,
-            "MuseGlimmerRunner expects architecture 'muse-glimmer', got '" + summary.architecture + "'");
+            "DenseRunner expects architecture '" + expected_str + "', got '" + summary.architecture + "'");
     }
     if (summary.block_count == 0u || summary.embedding_length == 0u ||
         summary.feed_forward_length == 0u || summary.head_count == 0u ||
@@ -903,6 +968,9 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             static_b += align_up_256(kernels::repacked_matrix_bytes(embd_q, sp.vocab_size, sp.hidden_size));
         }
         static_b += align_up_256(static_cast<uint64_t>(sp.hidden_size) * sizeof(float)); // output_norm
+        if (gguf.find_tensor("rope_freqs.weight") != nullptr) {
+            static_b += align_up_256(static_cast<uint64_t>(sp.rope_dim / 2u) * sizeof(float));
+        }
         if (loaded_adapter.valid()) {
             static_b += align_up_256(loaded_adapter.required_vram_bytes()) +
                         static_cast<uint64_t>(loaded_adapter.spec().iters.size()) * 2048ull;
@@ -925,9 +993,18 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
 
         for (uint32_t l = 0u; l < sp.n_layers; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
-            // 4 FP32 hidden norms + 2 FP32 head norms
+            // 4 FP32 hidden norms + 2 FP32 head norms + optional Q/K/V biases
             static_b += 4ull * align_up_256(static_cast<uint64_t>(sp.hidden_size) * sizeof(float));
             static_b += 2ull * align_up_256(static_cast<uint64_t>(sp.head_dim) * sizeof(float));
+            if (gguf.find_tensor(p + "attn_q.bias") != nullptr && q_dim_local > 0u) {
+                static_b += align_up_256(static_cast<uint64_t>(q_dim_local) * sizeof(float));
+            }
+            if (gguf.find_tensor(p + "attn_k.bias") != nullptr && kv_dim_local > 0u) {
+                static_b += align_up_256(static_cast<uint64_t>(kv_dim_local) * sizeof(float));
+            }
+            if (gguf.find_tensor(p + "attn_v.bias") != nullptr && kv_dim_local > 0u) {
+                static_b += align_up_256(static_cast<uint64_t>(kv_dim_local) * sizeof(float));
+            }
 
             auto add_row_mat = [&](const std::string& name, uint32_t rows_l, uint32_t cols_l, uint64_t& dst_sum) -> core::Status {
                 const auto* ti = gguf.find_tensor(name);
@@ -1120,7 +1197,9 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             static_cast<uint64_t>(runtime::kMaxParallelSlots) *
             sizeof(runtime::BatchSlotSampleMeta)); // batch_sample_meta_dev
 
-        const uint64_t dyn_pool_bytes = std::max<uint64_t>(2ull * 1024ull * 1024ull, cfg.dynamic_pool_bytes);
+        const uint64_t rank_dyn_req =
+            cfg.dynamic_pool_bytes + ((r == 0u) ? cfg.rank0_dynamic_pool_extra_bytes : 0ull);
+        const uint64_t dyn_pool_bytes = std::max<uint64_t>(2ull * 1024ull * 1024ull, rank_dyn_req);
         runtime::VramBudgetRequest breq{};
         breq.static_weights_bytes     = static_b;
         breq.state_and_kv_bytes       = state_kv_b;
@@ -1529,12 +1608,17 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         }
     }
 
-    // 9b. output_norm.weight + split-row output.weight (LM head)
+    // 9b. output_norm.weight + optional rope_freqs.weight + split-row output.weight (LM head)
     for (uint32_t r = 0u; r < world_size; ++r) {
         auto on = load_norm_f32(gguf, io, "output_norm.weight", sp.hidden_size, true,
                                 ranks_[r].arena, ranks_[r].device_id, raw_buf);
         if (!on.ok()) return on.status();
         ranks_[r].output_norm_w = on.value();
+
+        auto rf = load_norm_f32(gguf, io, "rope_freqs.weight", sp.rope_dim / 2u, false,
+                                ranks_[r].arena, ranks_[r].device_id, raw_buf);
+        if (!rf.ok()) return rf.status();
+        ranks_[r].rope_freqs_f32 = rf.value();
     }
     if (auto st = read_tensor_bytes(gguf, io, *lm_info, raw_buf); !st.ok()) return st;
     for (uint32_t r = 0u; r < world_size; ++r) {
@@ -1575,6 +1659,12 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         std::vector<const float*> post_ffw_norms(world_size, nullptr);
         std::vector<const float*> q_norms(world_size, nullptr);
         std::vector<const float*> k_norms(world_size, nullptr);
+        std::vector<const float*> q_biases(world_size, nullptr);
+        std::vector<const float*> k_biases(world_size, nullptr);
+        std::vector<const float*> v_biases(world_size, nullptr);
+
+        const uint32_t total_q_dim_l  = sp.n_head_q * sp.head_dim;
+        const uint32_t total_kv_dim_l = sp.n_head_kv * sp.head_dim;
 
         for (uint32_t r = 0u; r < world_size; ++r) {
             auto an  = load_norm_f32(gguf, io, p + "attn_norm.weight", sp.hidden_size, true, ranks_[r].arena, ranks_[r].device_id, raw_buf);
@@ -1583,18 +1673,39 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             auto pfn = load_norm_f32(gguf, io, p + "post_ffw_norm.weight", sp.hidden_size, false, ranks_[r].arena, ranks_[r].device_id, raw_buf);
             auto qn  = load_norm_f32(gguf, io, p + "attn_q_norm.weight", sp.head_dim, false, ranks_[r].arena, ranks_[r].device_id, raw_buf);
             auto kn  = load_norm_f32(gguf, io, p + "attn_k_norm.weight", sp.head_dim, false, ranks_[r].arena, ranks_[r].device_id, raw_buf);
+            auto qb  = load_f32_slice(
+                gguf, io, p + "attn_q.bias", total_q_dim_l,
+                ranks_[r].kv_assign.q_head_start * sp.head_dim,
+                ranks_[r].kv_assign.q_head_count * sp.head_dim,
+                ranks_[r].arena, ranks_[r].device_id, raw_buf);
+            auto kb  = load_f32_slice(
+                gguf, io, p + "attn_k.bias", total_kv_dim_l,
+                ranks_[r].kv_assign.kv_head_start * sp.head_dim,
+                ranks_[r].kv_assign.kv_head_count * sp.head_dim,
+                ranks_[r].arena, ranks_[r].device_id, raw_buf);
+            auto vb  = load_f32_slice(
+                gguf, io, p + "attn_v.bias", total_kv_dim_l,
+                ranks_[r].kv_assign.kv_head_start * sp.head_dim,
+                ranks_[r].kv_assign.kv_head_count * sp.head_dim,
+                ranks_[r].arena, ranks_[r].device_id, raw_buf);
             if (!an.ok()) return an.status();
             if (!pan.ok()) return pan.status();
             if (!fn.ok()) return fn.status();
             if (!pfn.ok()) return pfn.status();
             if (!qn.ok()) return qn.status();
             if (!kn.ok()) return kn.status();
+            if (!qb.ok()) return qb.status();
+            if (!kb.ok()) return kb.status();
+            if (!vb.ok()) return vb.status();
             attn_norms[r]      = an.value();
             post_attn_norms[r] = pan.value();
             ffn_norms[r]       = fn.value();
             post_ffw_norms[r]  = pfn.value();
             q_norms[r]         = qn.value();
             k_norms[r]         = kn.value();
+            q_biases[r]        = qb.value();
+            k_biases[r]        = kb.value();
+            v_biases[r]        = vb.value();
         }
 
         std::vector<blocks::AttentionBlockWeights> attn_w(world_size);
@@ -1757,8 +1868,12 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             auto& rs    = ranks_[r];
             auto& layer = rs.layers[l];
 
-            attn_w[r].q_norm_w_f32 = q_norms[r];
-            attn_w[r].k_norm_w_f32 = k_norms[r];
+            attn_w[r].q_norm_w_f32   = q_norms[r];
+            attn_w[r].k_norm_w_f32   = k_norms[r];
+            attn_w[r].q_bias_f32     = q_biases[r];
+            attn_w[r].k_bias_f32     = k_biases[r];
+            attn_w[r].v_bias_f32     = v_biases[r];
+            attn_w[r].rope_freqs_f32 = rs.rope_freqs_f32;
 
             layer.pre_attn_norm = blocks::NormBlock(blocks::NormBlockConfig{
                 nullptr, attn_norms[r], sp.hidden_size, sp.rms_eps});
@@ -1780,7 +1895,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             acfg.freq_base        = is_swa ? sp.rope_freq_base_swa : sp.rope_freq_base;
             acfg.freq_scale       = 1.0f;
             acfg.attn_scale       = 0.0f; // 1 / sqrt(head_dim)
-            acfg.rope_mode        = is_swa ? kernels::RopeMode::Interleaved : kernels::RopeMode::None;
+            acfg.rope_mode        = default_rope_mode_for_architecture(sp.architecture, is_swa);
             acfg.k_dtype          = cfg.kv_k_dtype;
             acfg.v_dtype          = cfg.kv_v_dtype;
             acfg.causal           = true;
@@ -1963,6 +2078,83 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
 #endif
 }
 
+core::Status MuseGlimmerRunner::inject_image_embeddings_after_lookup(
+    RankState& rs,
+    const runtime::HipStream& stream,
+    uint32_t T) {
+    if (active_image_embeddings_.empty() || T == 0u) {
+        return core::Status::Ok();
+    }
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)rs; (void)stream;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "vision embedding injection requires HIP");
+#else
+    const uint32_t H = spec_.hidden_size;
+    const uint32_t chunk_start = active_chunk_prompt_offset_;
+    const uint32_t chunk_end   = chunk_start + T;
+    const size_t   row_bytes   = static_cast<size_t>(H) * sizeof(float);
+    const uint32_t cap_rows    = static_cast<uint32_t>(rs.kv_xfer_pinned_.size_bytes() / row_bytes);
+    if (cap_rows == 0u) {
+        return core::Status::Error(core::ErrorCode::OutOfMemory, "vision staging buffer too small for hidden_size");
+    }
+
+    auto dg = runtime::HipDeviceGuard::make(rs.device_id);
+    if (!dg.ok()) {
+        return dg.status();
+    }
+    // Wait for embed_lookup_repacked on this stream before overwriting vision rows.
+    if (auto st = stream.synchronize(); !st.ok()) {
+        return st;
+    }
+
+    float* host_stage = rs.kv_xfer_pinned_.host_as<float>();
+    for (const auto& img : active_image_embeddings_) {
+        if (img.n_tokens == 0u) {
+            continue;
+        }
+        const size_t expected_elems = static_cast<size_t>(img.n_tokens) * H;
+        if (img.fp16_data.size() < expected_elems) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "ImageEmbeddingSpan::fp16_data smaller than n_tokens * hidden_size");
+        }
+        const uint32_t img_start = img.token_offset;
+        const uint32_t img_end   = img_start + img.n_tokens;
+        const uint32_t ov_start  = std::max(chunk_start, img_start);
+        const uint32_t ov_end    = std::min(chunk_end, img_end);
+        if (ov_start >= ov_end) {
+            continue;
+        }
+
+        uint32_t cur = ov_start;
+        while (cur < ov_end) {
+            const uint32_t batch_rows = std::min<uint32_t>(ov_end - cur, cap_rows);
+            const uint32_t img_row0   = cur - img_start;
+            const uint32_t local_row0 = cur - chunk_start;
+            const uint16_t* src_f16   = img.fp16_data.data() + static_cast<size_t>(img_row0) * H;
+            const size_t n_elems      = static_cast<size_t>(batch_rows) * H;
+            for (size_t i = 0u; i < n_elems; ++i) {
+                host_stage[i] = kernels::f16_to_f32(src_f16[i]);
+            }
+            const hipError_t cerr = hipMemcpyAsync(
+                rs.residual_f32 + static_cast<size_t>(local_row0) * H,
+                host_stage,
+                n_elems * sizeof(float),
+                hipMemcpyHostToDevice,
+                stream.native_handle());
+            if (cerr != hipSuccess) {
+                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(cerr));
+            }
+            if (auto st = stream.synchronize(); !st.ok()) {
+                return st;
+            }
+            cur += batch_rows;
+        }
+    }
+    return core::Status::Ok();
+#endif
+}
+
 core::Status MuseGlimmerRunner::record_single_gpu_forward(
     RankState& rs,
     uint32_t T,
@@ -1992,13 +2184,16 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
                 stream, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !st.ok()) {
             return st;
         }
+        if (auto st = inject_image_embeddings_after_lookup(rs, stream, T); !st.ok()) {
+            return st;
+        }
     }
 
-    // 2. Initial Muse scaleless embed_norm (in-place residual RMSNorm) + layer-0 pre-attention RMSNorm -> FP16
+    // 2. Initial Muse scaleless embed_norm (Muse-only) + layer-0 pre-attention RMSNorm -> FP16
     {
         bench::RooflineProfiler::ScopedGpuPhase p_norm(prof, stream, bench::Phase::Norm, norm_bytes);
         if (auto st = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
-                stream, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, true); !st.ok()) {
+                stream, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm()); !st.ok()) {
             return st;
         }
     }
@@ -2482,11 +2677,14 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
                             st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
                         return e;
                     }
+                    if (auto vi = inject_image_embeddings_after_lookup(rs, st, T); !vi.ok()) {
+                        return vi;
+                    }
                 }
                 {
                     bench::RooflineProfiler::ScopedGpuPhase p_norm(prof, st, bench::Phase::Norm, norm_bytes);
                     if (auto n = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
-                            st, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, true); !n.ok()) {
+                            st, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm()); !n.ok()) {
                         return n;
                     }
                 }
@@ -2845,7 +3043,8 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
         (has_grammar ? 1u : 0u) |
         ((grammar_stride_words > 0u) ? 2u : 0u);
     const bool profiling          = roofline_profiler_.is_enabled();
-    const bool allow_static_graph = use_static_graph && run_lm_head && !has_penalties && !profiling;
+    const bool allow_static_graph =
+        use_static_graph && run_lm_head && !has_penalties && !profiling && active_image_embeddings_.empty();
     bench::RooflineProfiler* prof_ptr = profiling ? &roofline_profiler_ : nullptr;
 
     // 2. Execute forward pass (N == 1 whole-model static HIP Graph / DENSE_HOST_STREAM ping-pong vs N >= 2 TP)
@@ -2904,7 +3103,8 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             //   - When graph_ok (T <= 16 decode/verify): captures ONE WHOLE-MODEL static HIP Graph per GPU
             //     using hardware BAR1 atomic signal barriers (2 hipGraphLaunch calls total instead of 210!).
             //   - When !graph_ok (prefill / --no-graphs / profiling): per-layer posted BAR1 P2P with HipEvents.
-            const bool graph_ok = use_static_graph && run_lm_head && !profiling && !has_penalties;
+            const bool graph_ok =
+                use_static_graph && run_lm_head && !profiling && !has_penalties && active_image_embeddings_.empty();
             const uint32_t seg_aux = is_tree_verify ? 1u : 0u;
             const size_t lm_tok_offset = (T > T_lm) ? static_cast<size_t>(T - T_lm) : 0u;
 
@@ -2937,7 +3137,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             return e;
                         }
                         if (auto n = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
-                                st, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, true); !n.ok()) {
+                                st, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm()); !n.ok()) {
                             return n;
                         }
 
@@ -3123,8 +3323,11 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                 st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
                             return e;
                         }
+                        if (auto vi = inject_image_embeddings_after_lookup(rs, st, T); !vi.ok()) {
+                            return vi;
+                        }
                         if (auto n = rs.layers[step.layer_idx].pre_attn_norm.forward_m_turn(
-                                st, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, true); !n.ok()) {
+                                st, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm()); !n.ok()) {
                             return n;
                         }
                     } else {
@@ -3414,10 +3617,13 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                 s, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
                             return e;
                         }
+                        if (auto vi = inject_image_embeddings_after_lookup(rs, s, T); !vi.ok()) {
+                            return vi;
+                        }
                     }
                     bench::RooflineProfiler::ScopedGpuPhase p_norm(rprof, s, bench::Phase::Norm, tp_norm_bytes);
                     return rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
-                        s, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, true);
+                        s, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm());
                 };
                 if (use_static_graph && run_lm_head && !profiling) {
                     const runtime::GraphKey key{kGraphTagTpSegEmbed, T, is_tree_verify ? 1u : 0u};
@@ -3756,11 +3962,11 @@ core::Status MuseGlimmerRunner::record_single_gpu_batch_decode(
         }
     }
 
-    // 2. Initial Muse scaleless embed_norm + layer-0 pre-attention RMSNorm -> FP16 [B, H]
+    // 2. Initial Muse scaleless embed_norm (Muse-only) + layer-0 pre-attention RMSNorm -> FP16 [B, H]
     {
         bench::RooflineProfiler::ScopedGpuPhase p_norm(prof, stream, bench::Phase::Norm, norm_bytes);
         if (auto st = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
-                stream, rs.residual_f32, nullptr, rs.h_norm_f16, B, sp_dev, nullptr, nullptr, false, true); !st.ok()) {
+                stream, rs.residual_f32, nullptr, rs.h_norm_f16, B, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm()); !st.ok()) {
             return st;
         }
     }
@@ -3884,9 +4090,10 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
 
     const uint32_t total_len = static_cast<uint32_t>(req.tokens.size());
     uint32_t prefix_matched  = 0u;
+    const bool allow_prefix_cache = req.use_prefix_cache && req.image_embeddings.empty();
 
     // 1. O(1) RadixPrefixTree matching (always leave at least 1 trailing token for LM head!)
-    if (req.use_prefix_cache && total_len > kernels::kKvBlockSize) {
+    if (allow_prefix_cache && total_len > kernels::kKvBlockSize) {
         auto match = prefix_tree_.match_prefix(req.tokens.subspan(0, total_len - 1u));
         const bool can_reuse =
             (match.matched_tokens > 0u) &&
@@ -3995,6 +4202,17 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
             return cow;
         }
 
+        struct ImageSpanGuard {
+            std::span<const ImageEmbeddingSpan>& dst;
+            uint32_t&                            off;
+            ~ImageSpanGuard() noexcept {
+                dst = {};
+                off = 0u;
+            }
+        } img_guard{active_image_embeddings_, active_chunk_prompt_offset_};
+        active_image_embeddings_    = req.image_embeddings;
+        active_chunk_prompt_offset_ = cursor;
+
         if (auto st = execute_forward_batch(
                 req.seq_id,
                 req.tokens.subspan(cursor, chunk),
@@ -4035,7 +4253,7 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
     // 3. Track sequence token history and register complete 16-token blocks in RadixPrefixTree
     auto& hist = seq_tokens_[req.seq_id];
     hist.tokens.assign(req.tokens.begin(), req.tokens.end());
-    if (req.use_prefix_cache && hist.tokens.size() >= kernels::kKvBlockSize) {
+    if (allow_prefix_cache && hist.tokens.size() >= kernels::kKvBlockSize) {
         (void)prefix_tree_.insert_prefix(
             hist.tokens,
             kv_manager_.full_block_table(req.seq_id),
@@ -4062,6 +4280,7 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
 
     PrefillSliceOutput out{};
     uint32_t cursor = req.cursor;
+    const bool allow_prefix_cache = req.use_prefix_cache && req.image_embeddings.empty();
 
     const bool drafter_wants_taps =
         req.capture_taps && (drafter_ != nullptr) &&
@@ -4072,7 +4291,7 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
             (void)kv_manager_.free_seq(req.seq_id);
             seq_tokens_.erase(req.seq_id);
         }
-        if (req.use_prefix_cache && total_len > kernels::kKvBlockSize) {
+        if (allow_prefix_cache && total_len > kernels::kKvBlockSize) {
             auto match = prefix_tree_.match_prefix(req.full_prompt_tokens.subspan(0, total_len - 1u));
             const bool can_reuse =
                 (match.matched_tokens > 0u) &&
@@ -4131,6 +4350,17 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
             return cow;
         }
 
+        struct ImageSpanGuard {
+            std::span<const ImageEmbeddingSpan>& dst;
+            uint32_t&                            off;
+            ~ImageSpanGuard() noexcept {
+                dst = {};
+                off = 0u;
+            }
+        } img_guard{active_image_embeddings_, active_chunk_prompt_offset_};
+        active_image_embeddings_    = req.image_embeddings;
+        active_chunk_prompt_offset_ = cursor;
+
         if (auto st = execute_forward_batch(
                 req.seq_id,
                 req.full_prompt_tokens.subspan(cursor, chunk),
@@ -4178,7 +4408,7 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
 
         auto& hist = seq_tokens_[req.seq_id];
         hist.tokens.assign(req.full_prompt_tokens.begin(), req.full_prompt_tokens.end());
-        if (req.use_prefix_cache && hist.tokens.size() >= kernels::kKvBlockSize) {
+        if (allow_prefix_cache && hist.tokens.size() >= kernels::kKvBlockSize) {
             (void)prefix_tree_.insert_prefix(
                 hist.tokens,
                 kv_manager_.full_block_table(req.seq_id),
@@ -4555,7 +4785,7 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                             return e;
                         }
                         if (auto n = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
-                                st, rs.residual_f32, nullptr, rs.h_norm_f16, B, sp_dev, nullptr, nullptr, false, true); !n.ok()) {
+                                st, rs.residual_f32, nullptr, rs.h_norm_f16, B, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm()); !n.ok()) {
                             return n;
                         }
 
@@ -4732,7 +4962,7 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                                 rollback_kv(); return e;
                             }
                             if (auto n = rs.layers[step.layer_idx].pre_attn_norm.forward_m_turn(
-                                    st, rs.residual_f32, nullptr, rs.h_norm_f16, B, sp_dev, nullptr, nullptr, false, true); !n.ok()) {
+                                    st, rs.residual_f32, nullptr, rs.h_norm_f16, B, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm()); !n.ok()) {
                                 rollback_kv(); return n;
                             }
                         } else {
@@ -4894,7 +5124,7 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                     }
                     return rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
                         strm, rs.residual_f32, nullptr, rs.h_norm_f16, B,
-                        rs.step_params.device_ptr(), nullptr, nullptr, false, true);
+                        rs.step_params.device_ptr(), nullptr, nullptr, false, uses_muse_embed_norm());
                 }); !st.ok()) {
                 rollback_kv(); return st;
             }

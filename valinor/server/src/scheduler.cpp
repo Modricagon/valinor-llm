@@ -1,9 +1,11 @@
 #include "valinor/server/scheduler.hpp"
 
 #include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/spec/suffix_drafter.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <utility>
 
@@ -37,7 +39,213 @@ int64_t now_epoch_sec(const core::IClock* clk) {
     return rc.system_epoch_ns() / 1'000'000'000LL;
 }
 
+void expand_vision_prompt_tokens(
+    const engine::vocab::Tokenizer& tokenizer,
+    const std::vector<int32_t>& raw_tokens,
+    const std::vector<std::shared_ptr<const engine::vision::CachedVisionEmbedding>>& embeds,
+    std::vector<int32_t>& out_tokens,
+    std::vector<engine::ImageEmbeddingSpan>& out_spans) {
+    out_tokens.clear();
+    out_spans.clear();
+    if (embeds.empty()) {
+        out_tokens = raw_tokens;
+        return;
+    }
+
+    const int32_t patch_id     = tokenizer.find_token_id("<|patch|>");
+    const int32_t img_start_id = tokenizer.find_token_id("<|image_start|>");
+    const int32_t img_end_id   = tokenizer.find_token_id("<|image_end|>");
+    const int32_t fill_tok     = (patch_id >= 0) ? patch_id
+                                                 : ((tokenizer.bos_token_id() >= 0) ? tokenizer.bos_token_id() : 0);
+
+    size_t extra_tokens = 0u;
+    for (const auto& e : embeds) {
+        extra_tokens += e->n_vis_tokens + 2u;
+    }
+    out_tokens.reserve(raw_tokens.size() + extra_tokens);
+
+    auto emit_image = [&](const engine::vision::CachedVisionEmbedding& emb, std::vector<int32_t>& dst) {
+        if (img_start_id >= 0) {
+            dst.push_back(img_start_id);
+        }
+        engine::ImageEmbeddingSpan sp{};
+        sp.token_offset = static_cast<uint32_t>(dst.size());
+        sp.n_tokens     = emb.n_vis_tokens;
+        sp.fp16_data    = emb.fp16_embeddings;
+        out_spans.push_back(sp);
+        dst.insert(dst.end(), emb.n_vis_tokens, fill_tok);
+        if (img_end_id >= 0) {
+            dst.push_back(img_end_id);
+        }
+    };
+
+    size_t img_idx = 0u;
+    for (int32_t tok : raw_tokens) {
+        if (patch_id >= 0 && tok == patch_id && img_idx < embeds.size()) {
+            emit_image(*embeds[img_idx++], out_tokens);
+        } else {
+            out_tokens.push_back(tok);
+        }
+    }
+
+    // If any images lacked a template placeholder (e.g. non-chat prompt or custom template),
+    // prepend them cleanly right after optional leading BOS token.
+    if (img_idx < embeds.size()) {
+        std::vector<int32_t> prefix;
+        const size_t bos_keep =
+            (!out_tokens.empty() && tokenizer.bos_token_id() >= 0 && out_tokens[0] == tokenizer.bos_token_id())
+                ? 1u
+                : 0u;
+        prefix.reserve(out_tokens.size() + extra_tokens);
+        if (bos_keep == 1u) {
+            prefix.push_back(out_tokens[0]);
+        }
+        std::vector<engine::ImageEmbeddingSpan> prefix_spans;
+        while (img_idx < embeds.size()) {
+            if (img_start_id >= 0) {
+                prefix.push_back(img_start_id);
+            }
+            engine::ImageEmbeddingSpan sp{};
+            sp.token_offset = static_cast<uint32_t>(prefix.size());
+            sp.n_tokens     = embeds[img_idx]->n_vis_tokens;
+            sp.fp16_data    = embeds[img_idx]->fp16_embeddings;
+            prefix_spans.push_back(sp);
+            prefix.insert(prefix.end(), embeds[img_idx]->n_vis_tokens, fill_tok);
+            if (img_end_id >= 0) {
+                prefix.push_back(img_end_id);
+            }
+            ++img_idx;
+        }
+        const uint32_t inserted = static_cast<uint32_t>(prefix.size() - bos_keep);
+        for (auto& existing : out_spans) {
+            existing.token_offset += inserted;
+        }
+        prefix.insert(prefix.end(), out_tokens.begin() + static_cast<ptrdiff_t>(bos_keep), out_tokens.end());
+        prefix_spans.insert(prefix_spans.end(), out_spans.begin(), out_spans.end());
+        out_tokens = std::move(prefix);
+        out_spans  = std::move(prefix_spans);
+    }
+}
+
+core::Result<engine::bench::BenchReport> run_generic_runner_benchmark(
+    engine::IModelRunner& runner,
+    const engine::vocab::Tokenizer* tokenizer,
+    const engine::bench::BenchConfig& cfg,
+    const core::IClock* clock) {
+    const auto& sp = runner.spec();
+    const uint32_t max_ctx = std::max<uint32_t>(64u, sp.max_ctx);
+    const uint32_t decode_toks = engine::bench::resolve_decode_tokens(cfg, max_ctx);
+    const auto prompts = engine::bench::builtin_bench_prompts();
+    const uint32_t vocab_size = std::max<uint32_t>(32u, sp.vocab_size);
+
+    engine::bench::BenchReport rep{};
+    rep.model_name         = sp.model_name.empty() ? "valinor-model" : sp.model_name;
+    rep.architecture       = sp.architecture.empty() ? "unknown" : sp.architecture;
+    rep.hardware_label     = cfg.hardware_label.empty() ? "valinor-host" : cfg.hardware_label;
+    rep.quant_label        = cfg.quant_label.empty() ? "generic" : cfg.quant_label;
+    rep.drafter_label      = cfg.drafter_label.empty() ? "none" : cfg.drafter_label;
+    rep.date_label         = cfg.date_label;
+    rep.scale              = cfg.scale;
+    rep.world_size         = runner.world_size();
+    rep.max_ctx            = max_ctx;
+    rep.speculative_active = false;
+
+    engine::SamplingConfig samp{};
+    samp.temperature = 0.0f;
+
+    uint32_t seed_off = 0u;
+    for (const auto& p : prompts) {
+        runner.clear_kv();
+        const uint32_t max_p = std::max<uint32_t>(4u, max_ctx - std::min<uint32_t>(decode_toks + 2u, max_ctx - 4u));
+        auto ptoks = engine::bench::encode_bench_prompt(
+            tokenizer, p.prompt_text, vocab_size, 8u, max_p, seed_off++);
+        if (ptoks.empty()) {
+            ptoks.push_back(1);
+        }
+
+        const int64_t t0 = now_steady_ns(clock);
+        engine::ForwardRequest pre{};
+        pre.seq_id           = 1u;
+        pre.tokens           = ptoks;
+        pre.sampling         = samp;
+        pre.use_prefix_cache = false;
+        auto pr = runner.prefill(pre);
+        if (!pr.ok()) {
+            return pr.status();
+        }
+        const int64_t t1 = now_steady_ns(clock);
+
+        engine::bench::CategoryBenchResult cr{};
+        cr.category      = std::string(p.category);
+        cr.weight        = p.weight;
+        cr.prompt_tokens = static_cast<uint32_t>(ptoks.size());
+        cr.ttft_ms       = std::max(0.01, static_cast<double>(t1 - t0) / 1e6);
+
+        int32_t cur_tok = pr.value().next_token;
+        const int64_t td0 = now_steady_ns(clock);
+        for (uint32_t d = 0u; d < decode_toks; ++d) {
+            const int64_t s0 = now_steady_ns(clock);
+            engine::ForwardRequest dec{};
+            dec.seq_id           = 1u;
+            dec.tokens           = std::span<const int32_t>(&cur_tok, 1u);
+            dec.sampling         = samp;
+            dec.use_prefix_cache = false;
+            auto dr = runner.decode_step(dec);
+            if (!dr.ok()) {
+                return dr.status();
+            }
+            const int64_t s1 = now_steady_ns(clock);
+            cr.update_latencies_ms.push_back(std::max(0.001, static_cast<double>(s1 - s0) / 1e6));
+            cur_tok = dr.value().next_token;
+            ++cr.generated_tokens;
+            ++cr.updates;
+        }
+        const int64_t td1 = now_steady_ns(clock);
+        cr.decode_ms      = std::max(0.01, static_cast<double>(td1 - td0) / 1e6);
+        cr.decode_tok_s   = static_cast<double>(cr.generated_tokens) * 1000.0 / cr.decode_ms;
+        cr.tok_per_update = (cr.updates > 0u) ? (static_cast<double>(cr.generated_tokens) / cr.updates) : 1.0;
+        rep.categories.push_back(std::move(cr));
+    }
+
+    if (!cfg.skip_prefill_sweep) {
+        const auto plen_list = engine::bench::resolve_prefill_lengths(cfg, max_ctx);
+        for (uint32_t plen : plen_list) {
+            if (plen == 0u || plen >= max_ctx) continue;
+            runner.clear_kv();
+            auto toks = engine::bench::build_cold_prefill_tokens(plen, vocab_size);
+            const int64_t t0 = now_steady_ns(clock);
+            engine::ForwardRequest pre{};
+            pre.seq_id           = 1u;
+            pre.tokens           = toks;
+            pre.sampling         = samp;
+            pre.use_prefix_cache = false;
+            auto pr = runner.prefill(pre);
+            if (!pr.ok()) {
+                return pr.status();
+            }
+            const int64_t t1 = now_steady_ns(clock);
+            const double ms = std::max(0.01, static_cast<double>(t1 - t0) / 1e6);
+            rep.prefill.push_back(engine::bench::PrefillBenchResult{
+                plen, ms, static_cast<double>(plen) * 1000.0 / ms});
+        }
+    }
+
+    rep.summary = engine::bench::compute_weighted_bench_summary(rep.categories, 0u, 0.0);
+    runner.clear_kv();
+    return rep;
+}
+
 } // namespace
+
+std::string_view async_task_state_name(AsyncTaskState state) noexcept {
+    switch (state) {
+        case AsyncTaskState::Idle:      return "idle";
+        case AsyncTaskState::Running:   return "running";
+        case AsyncTaskState::Completed: return "completed";
+        case AsyncTaskState::Failed:    return "failed";
+    }
+    return "idle";
+}
 
 // ---------------------------------------------------------------------------
 // Pure Zone 1 Scheduling Policies
@@ -142,11 +350,13 @@ ServerScheduler::ServerScheduler(
     const ApiKeyStore* api_keys,
     std::shared_ptr<ConversationCacheManager> conversation_cache,
     ModelLoaderFn model_loader,
-    std::shared_ptr<void> initial_aux_owner)
+    std::shared_ptr<void> initial_aux_owner,
+    std::shared_ptr<engine::vision::MuseVisionEncoder> initial_vision_encoder)
     : cfg_(std::move(cfg)),
       tokenizer_(std::move(tokenizer)),
       chat_template_(std::move(chat_template)),
       runner_(std::move(runner)),
+      vision_encoder_(std::move(initial_vision_encoder)),
       aux_owner_(std::move(initial_aux_owner)),
       drafter_(std::move(drafter)),
       model_loader_(std::move(model_loader)),
@@ -195,6 +405,9 @@ ServerScheduler::ServerScheduler(
         if (last_load_spec_.draft_model_path.empty()) {
             last_load_spec_.draft_model_path = cfg_.draft_model_path;
         }
+        if (last_load_spec_.mmproj_path.empty()) {
+            last_load_spec_.mmproj_path = cfg_.mmproj_path;
+        }
         if (last_load_spec_.loop_adapter_path.empty()) {
             last_load_spec_.loop_adapter_path = cfg_.loop_adapter_path;
         }
@@ -205,6 +418,7 @@ ServerScheduler::ServerScheduler(
             std::move(init_id),
             cfg_.model_path,
             cfg_.draft_model_path,
+            cfg_.mmproj_path,
             cfg_.loop_adapter_path,
             /*sync_cache_manager=*/false);
     } else {
@@ -230,11 +444,13 @@ void ServerScheduler::install_active_model_locked_or_worker(
     std::string model_id,
     std::string model_path,
     std::string draft_model_path,
+    std::string mmproj_path,
     std::string loop_adapter_path,
     bool sync_cache_manager) {
     cfg_.model_id          = std::move(model_id);
     cfg_.model_path        = std::move(model_path);
     cfg_.draft_model_path  = std::move(draft_model_path);
+    cfg_.mmproj_path       = std::move(mmproj_path);
     cfg_.loop_adapter_path = std::move(loop_adapter_path);
     parser_format_         = cfg_.auto_detect_parser
                                  ? chat_template_.recommended_parser_format()
@@ -283,7 +499,9 @@ void ServerScheduler::sync_cached_model_state() {
         cached_model_id_          = cfg_.model_id;
         cached_model_path_        = cfg_.model_path;
         cached_draft_model_path_  = cfg_.draft_model_path;
+        cached_mmproj_path_       = cfg_.mmproj_path;
         cached_loop_adapter_path_ = cfg_.loop_adapter_path;
+        cached_vision_ref_        = vision_encoder_;
         cached_architecture_      = sp.architecture.empty() ? std::string("unknown") : sp.architecture;
         cached_max_ctx_           = sp.max_ctx;
         cached_world_size_        = runner_->world_size();
@@ -296,7 +514,9 @@ void ServerScheduler::sync_cached_model_state() {
         cached_model_id_.clear();
         cached_model_path_.clear();
         cached_draft_model_path_.clear();
+        cached_mmproj_path_.clear();
         cached_loop_adapter_path_.clear();
+        cached_vision_ref_.reset();
         cached_architecture_      = "none";
         cached_max_ctx_           = 0u;
         cached_world_size_        = 0u;
@@ -309,7 +529,7 @@ void ServerScheduler::sync_cached_model_state() {
 }
 
 void ServerScheduler::park_slot_tail_kv(SlotContext& slot) {
-    if (slot.restored_loop || cache_manager_ == nullptr || runner_ == nullptr) {
+    if (slot.restored_loop || !slot.slot_image_spans.empty() || cache_manager_ == nullptr || runner_ == nullptr) {
         return;
     }
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
@@ -461,6 +681,88 @@ core::Status ServerScheduler::unload_model(bool force) {
     return enqueue_control_and_wait(std::move(op));
 }
 
+core::Status ServerScheduler::start_benchmark(engine::bench::BenchConfig cfg) {
+    if (!is_model_loaded()) {
+        return core::Status::Error(
+            core::ErrorCode::ServiceUnavailable,
+            "model_unloaded: load a model before running benchmark");
+    }
+    auto op       = std::make_shared<ControlOp>();
+    op->kind      = ControlOp::Kind::RunBench;
+    op->bench_cfg = std::move(cfg);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (bench_status_.state == AsyncTaskState::Running) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "benchmark already running");
+        }
+        bench_status_.state = AsyncTaskState::Running;
+        ++bench_status_.run_id;
+        bench_status_.error.clear();
+        bench_status_.report_json.clear();
+        bench_status_.markdown.clear();
+    }
+    bool is_running = false;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        is_running = running_ && !stop_requested_;
+        if (is_running) {
+            control_queue_.push_back(op);
+        }
+    }
+    if (!is_running) {
+        execute_control(*op);
+    } else {
+        queue_cv_.notify_one();
+    }
+    return core::Status::Ok();
+}
+
+BenchJobStatus ServerScheduler::benchmark_status() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return bench_status_;
+}
+
+core::Status ServerScheduler::start_auto_tune(engine::bench::AutoTuneConfig cfg) {
+    if (!is_model_loaded()) {
+        return core::Status::Error(
+            core::ErrorCode::ServiceUnavailable,
+            "model_unloaded: load a model before running auto-tune");
+    }
+    auto op          = std::make_shared<ControlOp>();
+    op->kind         = ControlOp::Kind::RunAutoTune;
+    op->autotune_cfg = std::move(cfg);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (autotune_status_.state == AsyncTaskState::Running) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "auto-tune already running");
+        }
+        autotune_status_.state = AsyncTaskState::Running;
+        ++autotune_status_.run_id;
+        autotune_status_.error.clear();
+        autotune_status_.report_json.clear();
+        autotune_status_.saved_profile_path.clear();
+    }
+    bool is_running = false;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        is_running = running_ && !stop_requested_;
+        if (is_running) {
+            control_queue_.push_back(op);
+        }
+    }
+    if (!is_running) {
+        execute_control(*op);
+    } else {
+        queue_cv_.notify_one();
+    }
+    return core::Status::Ok();
+}
+
+AutoTuneJobStatus ServerScheduler::auto_tune_status() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return autotune_status_;
+}
+
 void ServerScheduler::trigger_idle_check() noexcept {
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
@@ -567,6 +869,8 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
     slot.req                  = InferenceRequest{};
     slot.ch.reset();
     slot.prompt_tokens_vec.clear();
+    slot.slot_image_spans.clear();
+    slot.slot_vision_embeds.clear();
     slot.prompt_cursor        = 0u;
     slot.effective_max_tokens = 0u;
     slot.seq_len_current      = 0u;
@@ -843,6 +1147,57 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         prompt_tokens.push_back(fallback_tok);
     }
 
+    // Encode attached multimodal images (SHA-256 RAM cache hit => 0 ms ViT, 0 GPU lease!)
+    std::vector<std::shared_ptr<const engine::vision::CachedVisionEmbedding>> slot_vision_embeds;
+    std::vector<engine::ImageEmbeddingSpan>                                   slot_image_spans;
+    if (!req.images.empty()) {
+        if (!vision_encoder_ || !vision_encoder_->loaded()) {
+            push_event(
+                job.ch,
+                StreamEvent{StreamEvent::Kind::Error, {}, {},
+                            core::Status::Error(
+                                core::ErrorCode::InvalidArgument,
+                                "image inputs provided but no --mmproj vision encoder is loaded")},
+                true);
+            return false;
+        }
+        engine::runtime::VramArena*        arena0  = nullptr;
+        const engine::runtime::HipStream*  stream0 = nullptr;
+        if (vision_encoder_->config().offload_to_gpu) {
+            if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
+                if (muse->world_size() >= 1u && muse->rank_arena(0u).device_id() >= 0) {
+                    arena0  = &muse->rank_arena(0u);
+                    stream0 = &muse->rank_stream(0u);
+                }
+            }
+        }
+        slot_vision_embeds.reserve(req.images.size());
+        for (const auto& img_bytes : req.images) {
+            auto enc = vision_encoder_->encode_image_bytes(img_bytes, arena0, stream0);
+            if (!enc.ok()) {
+                push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, enc.status()}, true);
+                return false;
+            }
+            if (enc.value()->projection_dim != runner_->spec().hidden_size) {
+                push_event(
+                    job.ch,
+                    StreamEvent{StreamEvent::Kind::Error, {}, {},
+                                core::Status::Error(
+                                    core::ErrorCode::InvalidArgument,
+                                    "vision projection_dim (" + std::to_string(enc.value()->projection_dim) +
+                                    ") does not match model hidden_size (" +
+                                    std::to_string(runner_->spec().hidden_size) + ")")},
+                    true);
+                return false;
+            }
+            slot_vision_embeds.push_back(std::move(enc.value()));
+        }
+        std::vector<int32_t> expanded;
+        expand_vision_prompt_tokens(
+            tokenizer_, prompt_tokens, slot_vision_embeds, expanded, slot_image_spans);
+        prompt_tokens = std::move(expanded);
+    }
+
     const uint32_t max_ctx_limit = runner_->spec().max_ctx;
     if (max_ctx_limit > 0u && prompt_tokens.size() >= max_ctx_limit) {
         push_event(
@@ -907,10 +1262,12 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     slot.generated_tokens     = 0u;
     slot.prompt_tok_per_s     = 0.0;
     slot.decode_tok_per_s     = 0.0;
-    slot.has_vision           = req.has_vision_inputs;
+    slot.has_vision           = req.has_vision_inputs || !slot_image_spans.empty();
     slot.req                  = std::move(job.req);
     slot.ch                   = std::move(job.ch);
     slot.prompt_tokens_vec    = std::move(prompt_tokens);
+    slot.slot_vision_embeds   = std::move(slot_vision_embeds);
+    slot.slot_image_spans     = std::move(slot_image_spans);
     slot.prompt_cursor        = 0u;
     slot.effective_max_tokens = std::min<uint32_t>(slot.req.max_tokens, max_allowed_gen);
     slot.seq_len_current      = 0u;
@@ -1123,9 +1480,9 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     uint32_t seq_after   = 0u;
 
     // Tier 2 (RAM) -> Tier 3 (Disk) KV prefix restoration BEFORE prefill runs!
-    // Skip KV prefix restoration when a per-request custom loop_count override is active so
-    // KV states computed under distinct loop counts never cross-contaminate.
-    const bool allow_prefix_cache = !slot.restored_loop;
+    // Skip KV prefix restoration when a per-request custom loop_count override is active OR
+    // when multimodal image embeddings are present (different images share identical <|patch|> IDs).
+    const bool allow_prefix_cache = !slot.restored_loop && slot.slot_image_spans.empty();
     if (allow_prefix_cache && slot.prompt_cursor == 0u && cache_manager_ != nullptr && runner_ != nullptr &&
         slot.prompt_tokens_vec.size() > engine::kernels::kKvBlockSize) {
         constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
@@ -1153,6 +1510,7 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         pre.use_prefix_cache = allow_prefix_cache;
         pre.grammar_bitmask  = pre_mask;
         pre.history_tokens   = slot.prompt_tokens_vec;
+        pre.image_embeddings = slot.slot_image_spans;
 
         auto pre_res = runner_->prefill(pre);
         if (!pre_res.ok()) {
@@ -1176,6 +1534,7 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         sreq.use_prefix_cache   = allow_prefix_cache;
         sreq.grammar_bitmask    = pre_mask;
         sreq.history_tokens     = slot.prompt_tokens_vec;
+        sreq.image_embeddings   = slot.slot_image_spans;
 
         auto sres = runner_->prefill_slice(sreq);
         if (!sres.ok()) {
@@ -1261,7 +1620,7 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
 }
 
 void ServerScheduler::on_slot_prefill_complete(SlotContext& slot) {
-    if (slot.restored_loop || cache_manager_ == nullptr || runner_ == nullptr || slot.prompt_tokens_vec.empty()) {
+    if (slot.restored_loop || !slot.slot_image_spans.empty() || cache_manager_ == nullptr || runner_ == nullptr || slot.prompt_tokens_vec.empty()) {
         return;
     }
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
@@ -1624,6 +1983,14 @@ void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
     }
     drafter_.reset();
     aux_owner_.reset();
+    if (vision_encoder_) {
+        vision_encoder_->release_gpu_lease();
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        cached_vision_ref_.reset();
+    }
+    vision_encoder_.reset();
     runner_.reset();
     grammar_cache_ = engine::spec::GrammarCompilerCache{};
     tokenizer_     = engine::vocab::Tokenizer{};
@@ -1664,11 +2031,12 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
         return core::Status::Error(core::ErrorCode::InternalError, "model loader returned null runner");
     }
 
-    runner_        = std::move(bundle.runner);
-    aux_owner_     = std::move(bundle.aux_owner);
-    drafter_       = std::move(bundle.drafter);
-    tokenizer_     = std::move(bundle.tokenizer);
-    chat_template_ = std::move(bundle.chat_template);
+    runner_         = std::move(bundle.runner);
+    vision_encoder_ = std::move(bundle.vision_encoder);
+    aux_owner_      = std::move(bundle.aux_owner);
+    drafter_        = std::move(bundle.drafter);
+    tokenizer_      = std::move(bundle.tokenizer);
+    chat_template_  = std::move(bundle.chat_template);
 
     std::string next_id = bundle.model_id;
     if (next_id.empty()) {
@@ -1681,6 +2049,8 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
         bundle.model_path.empty() ? spec.model_path : bundle.model_path;
     const std::string next_draft_path =
         bundle.draft_model_path.empty() ? spec.draft_model_path : bundle.draft_model_path;
+    const std::string next_mmproj_path =
+        bundle.mmproj_path.empty() ? spec.mmproj_path : bundle.mmproj_path;
     const std::string next_adapter_path =
         bundle.loop_adapter_path.empty() ? spec.loop_adapter_path : bundle.loop_adapter_path;
 
@@ -1714,9 +2084,159 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
         std::move(next_id),
         next_model_path,
         next_draft_path,
+        next_mmproj_path,
         next_adapter_path,
         /*sync_cache_manager=*/true);
     return core::Status::Ok();
+}
+
+void ServerScheduler::run_bench_on_worker(const engine::bench::BenchConfig& cfg) {
+    if (!runner_) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        bench_status_.state = AsyncTaskState::Failed;
+        bench_status_.error = "model_unloaded: no model is currently loaded";
+        return;
+    }
+
+    const engine::vocab::Tokenizer* tok_ptr = tokenizer_.valid() ? &tokenizer_ : nullptr;
+    core::Result<engine::bench::BenchReport> res =
+        core::Status::Error(core::ErrorCode::InternalError, "bench uninitialized");
+    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
+        res = engine::bench::run_benchmark(*muse, tok_ptr, cfg);
+    } else {
+        res = run_generic_runner_benchmark(*runner_, tok_ptr, cfg, clock_);
+    }
+
+    runner_->clear_kv();
+    drafter_owner_seq_id_ = 0u;
+    if (drafter_) {
+        drafter_->reset_state();
+    }
+    last_activity_ns_ = now_steady_ns(clock_);
+
+    std::lock_guard<std::mutex> lk(state_mu_);
+    cached_last_activity_ns_ = last_activity_ns_;
+    if (!res.ok()) {
+        bench_status_.state = AsyncTaskState::Failed;
+        bench_status_.error = res.status().to_string();
+    } else {
+        bench_status_.state       = AsyncTaskState::Completed;
+        bench_status_.error.clear();
+        bench_status_.report_json = engine::bench::bench_report_to_json(res.value());
+        bench_status_.markdown    = engine::bench::format_bench_report_markdown(res.value());
+    }
+}
+
+void ServerScheduler::run_autotune_on_worker(const engine::bench::AutoTuneConfig& in_cfg) {
+    if (!runner_) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        autotune_status_.state = AsyncTaskState::Failed;
+        autotune_status_.error = "model_unloaded: no model is currently loaded";
+        return;
+    }
+
+    engine::bench::AutoTuneConfig cfg = in_cfg;
+    if (cfg.model_name.empty()) {
+        cfg.model_name = cfg_.model_id.empty() ? runner_->spec().model_name : cfg_.model_id;
+    }
+    if (cfg.hardware_signature.empty()) {
+        cfg.hardware_signature = "valinor-live-ws" + std::to_string(runner_->world_size());
+    }
+    if (cfg.config_dir.empty() && !cfg_.config_dir.empty()) {
+        cfg.config_dir = cfg_.config_dir;
+    }
+    cfg.world_size         = runner_->world_size();
+    cfg.has_drafter        = (drafter_ != nullptr);
+    auto* comp_drafter     = dynamic_cast<engine::spec::CompositeDrafter*>(drafter_.get());
+    auto* suffix_drafter   = dynamic_cast<engine::spec::SuffixDrafter*>(drafter_.get());
+    cfg.has_suffix_drafter = (suffix_drafter != nullptr) || (comp_drafter != nullptr);
+
+    const engine::vocab::Tokenizer* tok_ptr = tokenizer_.valid() ? &tokenizer_ : nullptr;
+    core::Result<engine::bench::AutoTuneReport> res =
+        core::Status::Error(core::ErrorCode::InternalError, "auto-tune uninitialized");
+
+    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
+        auto eval = engine::bench::make_live_runner_evaluator(
+            *muse, tok_ptr, suffix_drafter, comp_drafter, cfg);
+        res = engine::bench::run_auto_tune(cfg, eval);
+        if (res.ok()) {
+            engine::bench::apply_candidate_live(
+                *muse, suffix_drafter, comp_drafter, res.value().winner.candidate);
+        }
+    } else {
+        if (cfg.grid_gemm_split_k.empty()) {
+            cfg.grid_gemm_split_k = {0, 4};
+        }
+        if (cfg.probe_decode_tokens == 0u || cfg.probe_decode_tokens > 8u) {
+            cfg.probe_decode_tokens = 4u;
+        }
+        auto eval = [this, &cfg](const engine::bench::AutoTuneCandidate&) -> engine::bench::AutoTuneProbeMetrics {
+            engine::bench::AutoTuneProbeMetrics m{};
+            runner_->clear_kv();
+            std::vector<int32_t> ptoks{1, 2, 3, 4};
+            engine::SamplingConfig samp{};
+            samp.temperature = 0.0f;
+            const int64_t t0 = now_steady_ns(clock_);
+            engine::ForwardRequest pre{};
+            pre.seq_id           = 1u;
+            pre.tokens           = ptoks;
+            pre.sampling         = samp;
+            pre.use_prefix_cache = false;
+            auto pr = runner_->prefill(pre);
+            if (!pr.ok()) {
+                m.eval_error = pr.status().to_string();
+                return m;
+            }
+            const int64_t t1 = now_steady_ns(clock_);
+            m.ttft_ms = std::max(0.01, static_cast<double>(t1 - t0) / 1e6);
+            int32_t cur = pr.value().next_token;
+            m.greedy_tokens.push_back(cur);
+            const int64_t td0 = now_steady_ns(clock_);
+            for (uint32_t d = 0u; d < cfg.probe_decode_tokens; ++d) {
+                engine::ForwardRequest dec{};
+                dec.seq_id           = 1u;
+                dec.tokens           = std::span<const int32_t>(&cur, 1u);
+                dec.sampling         = samp;
+                dec.use_prefix_cache = false;
+                auto dr = runner_->decode_step(dec);
+                if (!dr.ok()) {
+                    m.eval_error = dr.status().to_string();
+                    return m;
+                }
+                cur = dr.value().next_token;
+                m.greedy_tokens.push_back(cur);
+            }
+            const int64_t td1 = now_steady_ns(clock_);
+            const double dec_ms = std::max(0.01, static_cast<double>(td1 - td0) / 1e6);
+            m.decode_tok_s   = static_cast<double>(cfg.probe_decode_tokens) * 1000.0 / dec_ms;
+            m.tok_per_update = 1.0;
+            m.p50_ms         = dec_ms / std::max<uint32_t>(1u, cfg.probe_decode_tokens);
+            m.p99_ms         = m.p50_ms;
+            m.outputs_finite = true;
+            m.vram_safe      = true;
+            return m;
+        };
+        res = engine::bench::run_auto_tune(cfg, eval);
+    }
+
+    runner_->clear_kv();
+    drafter_owner_seq_id_ = 0u;
+    if (drafter_) {
+        drafter_->reset_state();
+    }
+    last_activity_ns_ = now_steady_ns(clock_);
+
+    std::lock_guard<std::mutex> lk(state_mu_);
+    cached_last_activity_ns_ = last_activity_ns_;
+    if (!res.ok()) {
+        autotune_status_.state = AsyncTaskState::Failed;
+        autotune_status_.error = res.status().to_string();
+    } else {
+        autotune_status_.state              = AsyncTaskState::Completed;
+        autotune_status_.error.clear();
+        autotune_status_.report_json        = engine::bench::auto_tune_report_to_json(res.value());
+        autotune_status_.saved_profile_path = res.value().saved_profile_path.string();
+    }
 }
 
 void ServerScheduler::execute_control(ControlOp& op) {
@@ -1726,6 +2246,12 @@ void ServerScheduler::execute_control(ControlOp& op) {
         unload_model_on_worker(op.force, /*is_idle_unload=*/false);
     } else if (op.kind == ControlOp::Kind::LoadModel) {
         st = load_model_on_worker(op.load_spec, /*is_auto_reload=*/false);
+    } else if (op.kind == ControlOp::Kind::RunBench) {
+        run_bench_on_worker(op.bench_cfg);
+        refresh_cached_telemetry();
+    } else if (op.kind == ControlOp::Kind::RunAutoTune) {
+        run_autotune_on_worker(op.autotune_cfg);
+        refresh_cached_telemetry();
     } else {
         const auto rc = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
 
@@ -1816,6 +2342,12 @@ void ServerScheduler::worker_loop() {
         const bool has_active = (count_active_slots() > 0u);
         const auto rc_pre = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
 
+        // Evaluate lazy Vision GPU TTL whenever all slots are idle (releases VRAM back to 0 MiB!)
+        if (!has_active && vision_encoder_ != nullptr && vision_encoder_->loaded() &&
+            vision_encoder_->config().lazy_gpu && vision_encoder_->is_gpu_resident()) {
+            (void)vision_encoder_->tick_ttl(clock_);
+        }
+
         // Evaluate Idle Unload TTL whenever model is loaded and all slots are idle
         if (!has_active && runner_ != nullptr && rc_pre.idle_unload_sec > 0u) {
             const int64_t now_ns  = now_steady_ns(clock_);
@@ -1838,11 +2370,20 @@ void ServerScheduler::worker_loop() {
             std::unique_lock<std::mutex> lk(queue_mu_);
             if (!has_active) {
                 const bool idle_timer_armed = (runner_ != nullptr && rc_pre.idle_unload_sec > 0u);
-                if (idle_timer_armed) {
-                    const int64_t now_ns  = now_steady_ns(clock_);
-                    const int64_t ttl_ns  = static_cast<int64_t>(rc_pre.idle_unload_sec) * 1'000'000'000LL;
-                    const int64_t rem_ns  = std::max<int64_t>(0LL, ttl_ns - std::max<int64_t>(0LL, now_ns - last_activity_ns_));
-                    const int64_t wait_ms = std::clamp<int64_t>(rem_ns / 1'000'000LL, 10LL, 250LL);
+                const bool vision_ttl_armed =
+                    (vision_encoder_ != nullptr && vision_encoder_->loaded() &&
+                     vision_encoder_->config().lazy_gpu && vision_encoder_->is_gpu_resident());
+                if (idle_timer_armed || vision_ttl_armed) {
+                    int64_t wait_ms = 100LL;
+                    if (idle_timer_armed) {
+                        const int64_t now_ns  = now_steady_ns(clock_);
+                        const int64_t ttl_ns  = static_cast<int64_t>(rc_pre.idle_unload_sec) * 1'000'000'000LL;
+                        const int64_t rem_ns  = std::max<int64_t>(0LL, ttl_ns - std::max<int64_t>(0LL, now_ns - last_activity_ns_));
+                        wait_ms = std::clamp<int64_t>(rem_ns / 1'000'000LL, 10LL, 250LL);
+                    }
+                    if (vision_ttl_armed) {
+                        wait_ms = std::min<int64_t>(wait_ms, 100LL);
+                    }
                     queue_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
                         return stop_requested_ || idle_check_requested_ || !control_queue_.empty() || !job_queue_.empty();
                     });
@@ -1857,7 +2398,10 @@ void ServerScheduler::worker_loop() {
                 const auto& front = control_queue_.front();
                 const bool is_lifecycle = (front->kind == ControlOp::Kind::LoadModel) ||
                                           (front->kind == ControlOp::Kind::UnloadModel);
+                const bool is_exclusive = (front->kind == ControlOp::Kind::RunBench) ||
+                                          (front->kind == ControlOp::Kind::RunAutoTune);
                 const bool destructive  = is_lifecycle ||
+                                          is_exclusive ||
                                           front->actions.clear_kv ||
                                           front->actions.loop_count_changed;
                 if (destructive) {
@@ -2025,6 +2569,8 @@ ModelStatusSnapshot ServerScheduler::model_status() const {
         out.model_id          = cached_model_id_;
         out.model_path        = cached_model_path_;
         out.draft_model_path  = cached_draft_model_path_;
+        out.mmproj_path       = cached_mmproj_path_;
+        out.vision_loaded     = (cached_vision_ref_ != nullptr && cached_vision_ref_->loaded());
         out.loop_adapter_path = cached_loop_adapter_path_;
         out.architecture      = cached_architecture_;
         out.world_size        = cached_world_size_;
@@ -2057,9 +2603,11 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         std::lock_guard<std::mutex> lk(queue_mu_);
         m.queued_requests = job_queue_.size();
     }
+    std::shared_ptr<engine::vision::MuseVisionEncoder> vis_ref;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
-        m.model_loaded              = (cached_model_state_ == ModelState::Loaded);
+        vis_ref                   = cached_vision_ref_;
+        m.model_loaded            = (cached_model_state_ == ModelState::Loaded);
         m.model_id                  = cached_model_id_;
         m.architecture              = cached_architecture_;
         m.world_size                = cached_world_size_;
@@ -2136,6 +2684,17 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         m.learned_prefixes_pinned          = cs.learned_prefixes_pinned;
         m.learned_prefixes_prewarmed       = cs.learned_prefixes_prewarmed;
         m.learned_prefix_hits_total        = cs.learned_prefix_hits_total;
+    }
+    if (vis_ref != nullptr) {
+        const auto vt = vis_ref->telemetry();
+        m.vision_loaded              = vt.loaded;
+        m.vision_encodes_total       = vt.encodes_total;
+        m.vision_cache_hits_total    = vt.cache_hits_total;
+        m.vision_gpu_resident_bytes  = vt.gpu_resident_bytes;
+        m.vision_gpu_leases_total    = vt.gpu_leases_total;
+        m.vision_cache_entries       = vt.cache_entries;
+        m.vision_cache_used_bytes    = vt.cache_used_bytes;
+        m.vision_cache_budget_bytes  = vt.cache_budget_bytes;
     }
     return m;
 }

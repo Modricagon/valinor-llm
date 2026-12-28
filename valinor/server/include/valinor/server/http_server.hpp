@@ -26,7 +26,7 @@ struct HttpServerConfig {
     std::string host          = "127.0.0.1";
     int         port          = 9931; // 0 => bind to ephemeral port
     uint32_t    http_threads  = 32u;  // Handles 16+ simultaneous SSE streams cleanly
-    bool        enable_webui  = false;
+    bool        enable_webui  = true; // Embedded zero-npm valinor/monitor/ UI (opt-out via --no-webui)
 };
 
 class ValinorHttpServer {

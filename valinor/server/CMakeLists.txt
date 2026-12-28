@@ -26,6 +26,7 @@ target_link_libraries(valinor_server_core
         valinor::core
         valinor::json
     PRIVATE
+        valinor::monitor
         valinor::httplib
         valinor::minja
         valinor::build_flags

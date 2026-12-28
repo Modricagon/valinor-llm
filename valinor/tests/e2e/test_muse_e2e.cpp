@@ -4,10 +4,13 @@
 #include "toy_gguf_gen.hpp"
 #include "valinor/core/gguf.hpp"
 #include "valinor/engine/hooks.hpp"
+#include "valinor/engine/kernels/quant_repack.hpp"
 #include "valinor/engine/kv/kv_snapshot.hpp"
 #include "valinor/engine/loop_adapter.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/models/standard_dense.hpp"
+#include "valinor/engine/vision/muse_vision.hpp"
 #include "valinor/engine/parity.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
 
@@ -1329,4 +1332,304 @@ TEST_CASE("WP1B.5 GPU Looping Models, Synthetic --loop-adapter, PerIter vs Share
         CHECK(run_cli_cmd(cmd_par) == 0);
     }
 #endif
+}
+
+TEST_CASE("WP1B.6 GPU E2E: Generic StandardDense Runner (llama tied+rope_freqs & qwen2 QKV-bias n_head_q=14)") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = e2e_temp_dir();
+
+    auto verify_dense_model = [&](const ToyStandardDenseConfig& cfg, const std::string& tag) {
+        const auto gguf_path = dir / ("toy_" + tag + ".gguf");
+        REQUIRE_MESSAGE(write_toy_standard_dense_gguf(gguf_path, cfg).ok(), tag);
+
+        const std::vector<int32_t> prompt{3, 17, 42, 88, 129};
+        constexpr uint32_t kGen = 6u;
+
+        // 1. Single-GPU with static HIP Graphs enabled
+        auto r_graph = ModelRegistry::global().create_for_gguf(gguf_path);
+        REQUIRE_MESSAGE(r_graph.ok(), r_graph.status().to_string());
+        EngineLoadConfig lcfg{};
+        lcfg.model_path          = gguf_path;
+        lcfg.world               = WorldConfig::single_gpu(dev, arch);
+        lcfg.max_ctx             = 256u;
+        lcfg.max_parallel_slots  = 2u;
+        lcfg.enable_graphs       = true;
+        lcfg.capture_full_logits = true;
+        auto st_g = r_graph.value()->load(lcfg);
+        REQUIRE_MESSAGE(st_g.ok(), st_g.to_string());
+
+        HotLoopGuard::reset_violation_count();
+        auto run_g = run_greedy_on_runner(*r_graph.value(), 0u, prompt, kGen, false);
+        CHECK(run_g.telemetry.hot_loop_violations == 0u);
+        REQUIRE(run_g.tokens.size() == kGen);
+        for (float lv : run_g.first_step_logits) {
+            CHECK(std::isfinite(lv));
+        }
+
+        // 2. Single-GPU with --no-graphs => EXACT token & logit parity with static HIP Graph!
+        r_graph.value()->set_graphs_enabled(false);
+        r_graph.value()->clear_kv();
+        auto run_ng = run_greedy_on_runner(*r_graph.value(), 0u, prompt, kGen, false);
+        CHECK(run_ng.tokens == run_g.tokens);
+        float max_diff_ng = 0.0f;
+        for (size_t i = 0u; i < run_g.first_step_logits.size(); ++i) {
+            max_diff_ng = std::max(max_diff_ng, std::fabs(run_g.first_step_logits[i] - run_ng.first_step_logits[i]));
+        }
+        CHECK(max_diff_ng < 1e-3f);
+
+        // 3. Multi-slot decode_batch (B = 2 concurrent slots) matches single-slot greedy token!
+        r_graph.value()->clear_kv();
+        ForwardRequest p0{};
+        p0.seq_id = 1u; p0.tokens = prompt; p0.sampling.temperature = 0.0f; p0.use_prefix_cache = false;
+        ForwardRequest p1{};
+        p1.seq_id = 2u; p1.tokens = prompt; p1.sampling.temperature = 0.0f; p1.use_prefix_cache = false;
+        auto pr0 = r_graph.value()->prefill(p0);
+        auto pr1 = r_graph.value()->prefill(p1);
+        REQUIRE(pr0.ok());
+        REQUIRE(pr1.ok());
+        CHECK(pr0.value().next_token == run_g.tokens[0]);
+        CHECK(pr1.value().next_token == run_g.tokens[0]);
+
+        BatchDecodeItem b0{}; b0.seq_id = 1u; b0.token_id = pr0.value().next_token; b0.sampling.temperature = 0.0f;
+        BatchDecodeItem b1{}; b1.seq_id = 2u; b1.token_id = pr1.value().next_token; b1.sampling.temperature = 0.0f;
+        std::array<BatchDecodeItem, 2> items{b0, b1};
+        BatchDecodeRequest breq{};
+        breq.items = items;
+        auto bres = r_graph.value()->decode_batch(breq);
+        REQUIRE_MESSAGE(bres.ok(), bres.status().to_string());
+        REQUIRE(bres.value().next_tokens.size() == 2u);
+        CHECK(bres.value().next_tokens[0] == run_g.tokens[1]);
+        CHECK(bres.value().next_tokens[1] == run_g.tokens[1]);
+
+        // 4. Virtual --tp-same-gpu 2 (including non-power-of-two n_head_q=14 / 2 = 7 heads per rank!)
+        auto r_tp2 = ModelRegistry::global().create_for_gguf(gguf_path);
+        REQUIRE(r_tp2.ok());
+        EngineLoadConfig tp_cfg = lcfg;
+        tp_cfg.world            = WorldConfig::same_gpu_virtual_world(dev, 2u, arch);
+        tp_cfg.enable_graphs    = true;
+        auto st_tp = r_tp2.value()->load(tp_cfg);
+        REQUIRE_MESSAGE(st_tp.ok(), st_tp.to_string());
+        auto run_tp2 = run_greedy_on_runner(*r_tp2.value(), 0u, prompt, kGen, false);
+        CHECK(run_tp2.tokens == run_g.tokens);
+        float max_diff_tp = 0.0f;
+        for (size_t i = 0u; i < run_g.first_step_logits.size(); ++i) {
+            max_diff_tp = std::max(max_diff_tp, std::fabs(run_g.first_step_logits[i] - run_tp2.first_step_logits[i]));
+        }
+        CHECK(max_diff_tp < 0.05f);
+    };
+
+    // Toy Llama-3.2: tied token_embd.weight + rope_freqs.weight
+    ToyStandardDenseConfig l3_cfg{};
+    l3_cfg.architecture    = "llama";
+    l3_cfg.hidden_size     = 256u;
+    l3_cfg.ffn_size        = 512u;
+    l3_cfg.n_head_q        = 4u;
+    l3_cfg.n_head_kv       = 2u;
+    l3_cfg.head_dim        = 64u;
+    l3_cfg.tied_embeddings = true;
+    l3_cfg.with_rope_freqs = true;
+    verify_dense_model(l3_cfg, "l3_tied_rf");
+
+    // Toy Qwen2.5: QKV biases + n_head_q=14, n_head_kv=2, head_dim=64, hidden=896!
+    ToyStandardDenseConfig qwen_cfg{};
+    qwen_cfg.architecture  = "qwen2";
+    qwen_cfg.hidden_size   = 896u;
+    qwen_cfg.ffn_size      = 1024u;
+    qwen_cfg.n_head_q      = 14u;
+    qwen_cfg.n_head_kv     = 2u;
+    qwen_cfg.head_dim      = 64u;
+    qwen_cfg.rms_eps       = 1e-6f;
+    qwen_cfg.rope_freq_base = 1000000.0f;
+    qwen_cfg.with_qkv_bias = true;
+    verify_dense_model(qwen_cfg, "qwen2_bias_14h");
+}
+
+TEST_CASE("WP1B.6 GPU E2E: MuseVisionEncoder Lazy GPU DynamicPool Lease, TTL 0-MiB Release, Turn-2 SHA-256 Cache & Multimodal Prefill") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = e2e_temp_dir();
+
+    ToyMuseConfig mcfg{};
+    mcfg.n_layers    = 2u;
+    mcfg.hidden_size = 256u;
+    mcfg.ffn_size    = 512u;
+    mcfg.n_head_q    = 4u;
+    mcfg.n_head_kv   = 2u;
+    mcfg.head_dim    = 64u;
+    mcfg.vocab_size  = 512u;
+    const auto model_gguf = dir / "toy_muse_vis.gguf";
+    REQUIRE(write_toy_muse_gguf(model_gguf, mcfg).ok());
+
+    ToyMuseMmprojConfig vspec{};
+    vspec.n_layers           = 2u;
+    vspec.hidden_size        = 256u;
+    vspec.ffn_size           = 512u;
+    vspec.n_heads            = 4u;
+    vspec.patch_size         = 14u;
+    vspec.image_size         = 56u;
+    vspec.spatial_merge_size = 2u;
+    vspec.pos_emb_side       = 2u;
+    vspec.mm0_out            = 256u;
+    vspec.mm1_out            = 256u;
+    vspec.projection_dim     = 256u;
+    const auto mmproj_gguf = dir / "toy_muse_mmproj.gguf";
+    REQUIRE(write_toy_muse_mmproj_gguf(mmproj_gguf, vspec).ok());
+
+    auto dyn_est = vision::MuseVisionEncoder::estimate_required_dynamic_pool_bytes(mmproj_gguf);
+    REQUIRE(dyn_est.ok());
+
+    // Load toy MuseGlimmerRunner with Rank-0 DynamicPool sized for vision encoder
+    auto runner_ptr = make_muse_glimmer_runner();
+    auto* muse = dynamic_cast<models::MuseGlimmerRunner*>(runner_ptr.get());
+    REQUIRE(muse != nullptr);
+
+    EngineLoadConfig lcfg{};
+    lcfg.model_path                     = model_gguf;
+    lcfg.world                          = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx                        = 256u;
+    lcfg.enable_graphs                  = true;
+    lcfg.capture_full_logits            = true;
+    lcfg.rank0_dynamic_pool_extra_bytes = dyn_est.value() + (4ull << 20u);
+    REQUIRE_MESSAGE(muse->load(lcfg).ok(), "load muse runner for vision");
+
+    // Injectable FakeClock for deterministic TTL test
+    class FakeClock final : public IClock {
+    public:
+        int64_t t_ns = 10'000'000'000LL;
+        int64_t steady_ns() const override { return t_ns; }
+        int64_t system_epoch_ns() const override { return 1'760'000'000'000'000'000LL; }
+    } clk;
+
+    // Build synthetic 56x56 24-bit BMP image
+    auto make_bmp56 = []() {
+        constexpr uint32_t w = 56u, h = 56u;
+        const uint32_t stride = ((w * 3u) + 3u) & ~3u;
+        std::vector<uint8_t> out(54u + stride * h, 0u);
+        out[0] = 'B'; out[1] = 'M';
+        auto p32 = [&](size_t o, uint32_t v) { std::memcpy(out.data() + o, &v, 4u); };
+        auto p16 = [&](size_t o, uint16_t v) { std::memcpy(out.data() + o, &v, 2u); };
+        p32(2, static_cast<uint32_t>(out.size())); p32(10, 54u); p32(14, 40u);
+        p32(18, w); p32(22, h); p16(26, 1u); p16(28, 24u); p32(34, stride * h);
+        for (uint32_t y = 0u; y < h; ++y) {
+            uint8_t* row = out.data() + 54u + (h - 1u - y) * stride;
+            for (uint32_t x = 0u; x < w; ++x) {
+                row[x * 3u + 0u] = static_cast<uint8_t>((x * 4u) & 0xFFu);
+                row[x * 3u + 1u] = static_cast<uint8_t>((y * 4u) & 0xFFu);
+                row[x * 3u + 2u] = static_cast<uint8_t>(((x + y) * 3u) & 0xFFu);
+            }
+        }
+        return out;
+    };
+    const auto img_bytes = make_bmp56();
+
+    // Scope vision encoder so it destructs BEFORE `muse` (DynamicLease released before VramArena!)
+    std::vector<uint16_t> gpu_fp16_saved;
+    uint32_t n_vis_toks = 0u;
+    {
+        vision::MuseVisionEncoder venc;
+        vision::MuseVisionConfig vcfg{};
+        vcfg.mmproj_path     = mmproj_gguf;
+        vcfg.lazy_gpu        = true;
+        vcfg.gpu_ttl_sec     = 3u;
+        vcfg.offload_to_gpu  = true;
+        vcfg.cache_ram_bytes = 16ull << 20u;
+        vcfg.clock           = &clk;
+        REQUIRE_MESSAGE(venc.load(vcfg).ok(), "load toy mmproj");
+
+        // Pre-image: 0 bytes VRAM leased!
+        CHECK_FALSE(venc.is_gpu_resident());
+        CHECK(venc.telemetry().gpu_resident_bytes == 0u);
+        CHECK(venc.telemetry().gpu_leases_total == 0u);
+
+        // Turn 1: GPU encode via Rank-0 DynamicPool lease
+        auto gpu_res = venc.encode_image_bytes(img_bytes, &muse->rank_arena(0u), &muse->rank_stream(0u));
+        REQUIRE_MESSAGE(gpu_res.ok(), gpu_res.status().to_string());
+        CHECK(venc.is_gpu_resident());
+        CHECK(venc.telemetry().gpu_resident_bytes > 0u);
+        CHECK(venc.telemetry().gpu_leases_total == 1u);
+        CHECK(venc.telemetry().encodes_total == 1u);
+        CHECK(venc.telemetry().cache_hits_total == 0u);
+        CHECK(gpu_res.value()->n_vis_tokens == 4u);
+        CHECK(gpu_res.value()->projection_dim == 256u);
+
+        // Verify GPU vs CPU numerical parity!
+        auto pre_img = vision::decode_and_preprocess_image(img_bytes, venc.spec().preprocess_config());
+        REQUIRE(pre_img.ok());
+        auto cpu_res = venc.encode_preprocessed_cpu(pre_img.value());
+        REQUIRE(cpu_res.ok());
+        REQUIRE(cpu_res.value().fp16_embeddings.size() == gpu_res.value()->fp16_embeddings.size());
+        float max_abs_diff = 0.0f;
+        for (size_t i = 0u; i < cpu_res.value().fp16_embeddings.size(); ++i) {
+            const float c = f16_to_f32(cpu_res.value().fp16_embeddings[i]);
+            const float g = f16_to_f32(gpu_res.value()->fp16_embeddings[i]);
+            REQUIRE(std::isfinite(g));
+            max_abs_diff = std::max(max_abs_diff, std::fabs(c - g));
+        }
+        INFO("Vision GPU vs CPU max_abs_diff = " << max_abs_diff);
+        CHECK(max_abs_diff < 0.05f);
+
+        // Before TTL (2s): still resident
+        clk.t_ns += 2'000'000'000LL;
+        CHECK_FALSE(venc.tick_ttl(&clk));
+        CHECK(venc.is_gpu_resident());
+
+        // Past TTL (+2s => 4s >= 3s): releases DynamicPool lease back to 0 MiB VRAM!
+        clk.t_ns += 2'000'000'000LL;
+        CHECK(venc.tick_ttl(&clk));
+        CHECK_FALSE(venc.is_gpu_resident());
+        CHECK(venc.telemetry().gpu_resident_bytes == 0u);
+
+        // Turn 2: exact same PNG/BMP bytes => SHA-256 RAM cache hit (0 encodes, 0 new GPU leases, 0 MiB VRAM!)
+        auto turn2 = venc.encode_image_bytes(img_bytes, &muse->rank_arena(0u), &muse->rank_stream(0u));
+        REQUIRE(turn2.ok());
+        CHECK(turn2.value()->fp16_embeddings == gpu_res.value()->fp16_embeddings);
+        CHECK(venc.telemetry().cache_hits_total == 1u);
+        CHECK(venc.telemetry().encodes_total == 1u);
+        CHECK(venc.telemetry().gpu_leases_total == 1u);
+        CHECK_FALSE(venc.is_gpu_resident());
+        CHECK(venc.telemetry().gpu_resident_bytes == 0u);
+
+        gpu_fp16_saved = gpu_res.value()->fp16_embeddings;
+        n_vis_toks     = gpu_res.value()->n_vis_tokens;
+    }
+
+    // Multimodal prefill injection check (1x and --tp-same-gpu 2): vision embeddings alter logits cleanly!
+    const std::vector<int32_t> mm_prompt{0, 10, 11, 11, 11, 11, 12, 20, 21};
+    ForwardRequest txt_req{};
+    txt_req.seq_id = 1u; txt_req.tokens = mm_prompt; txt_req.sampling.temperature = 0.0f; txt_req.use_prefix_cache = false;
+    REQUIRE(muse->prefill(txt_req).ok());
+    auto txt_logits = muse->get_last_logits_f32();
+    REQUIRE(txt_logits.ok());
+
+    muse->clear_kv();
+    ImageEmbeddingSpan vis_span{2u, n_vis_toks, gpu_fp16_saved};
+    std::array<ImageEmbeddingSpan, 1> spans{vis_span};
+    ForwardRequest mm_req = txt_req;
+    mm_req.image_embeddings = spans;
+    REQUIRE(muse->prefill(mm_req).ok());
+    auto mm_logits = muse->get_last_logits_f32();
+    REQUIRE(mm_logits.ok());
+
+    float diff_txt_vs_mm = 0.0f;
+    for (size_t i = 0u; i < txt_logits.value().size(); ++i) {
+        REQUIRE(std::isfinite(mm_logits.value()[i]));
+        diff_txt_vs_mm = std::max(diff_txt_vs_mm, std::fabs(txt_logits.value()[i] - mm_logits.value()[i]));
+    }
+    CHECK(diff_txt_vs_mm > 0.05f);
+
+    // Same multimodal prefill on --tp-same-gpu 2 matches 1x closely!
+    auto muse_tp2 = make_muse_glimmer_runner();
+    EngineLoadConfig tp2_cfg = lcfg;
+    tp2_cfg.world            = WorldConfig::same_gpu_virtual_world(dev, 2u, arch);
+    tp2_cfg.rank0_dynamic_pool_extra_bytes = 0u;
+    REQUIRE(muse_tp2->load(tp2_cfg).ok());
+    REQUIRE(muse_tp2->prefill(mm_req).ok());
+    auto tp2_logits = muse_tp2->get_last_logits_f32();
+    REQUIRE(tp2_logits.ok());
+    float diff_1x_tp2 = 0.0f;
+    for (size_t i = 0u; i < mm_logits.value().size(); ++i) {
+        diff_1x_tp2 = std::max(diff_1x_tp2, std::fabs(mm_logits.value()[i] - tp2_logits.value()[i]));
+    }
+    CHECK(diff_1x_tp2 < 0.05f);
 }

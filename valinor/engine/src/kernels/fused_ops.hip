@@ -562,6 +562,10 @@ __global__ void k_qkv_prep(
     uint8_t* __restrict__ v_pool,
     const float* __restrict__ q_norm_w_f32,
     const float* __restrict__ k_norm_w_f32,
+    const float* __restrict__ q_bias_f32,
+    const float* __restrict__ k_bias_f32,
+    const float* __restrict__ v_bias_f32,
+    const float* __restrict__ rope_freqs_f32,
     const runtime::StepParams* __restrict__ step_params_dev,
     const int32_t* __restrict__ block_table_override,
     const int32_t* __restrict__ write_slots_override,
@@ -616,8 +620,11 @@ __global__ void k_qkv_prep(
         __syncthreads();
         if (rope_mode_u32 != 2u) {
             for (uint32_t i = lane; i < half_r; i += 32u) {
-                const float inv_freq = expf(static_cast<float>(i) * inv_rd * log_freq_base);
-                const float theta    = static_cast<float>(rpos) * freq_scale * inv_freq;
+                float inv_freq = expf(static_cast<float>(i) * inv_rd * log_freq_base);
+                if (rope_freqs_f32 != nullptr) {
+                    inv_freq /= rope_freqs_f32[i];
+                }
+                const float theta = static_cast<float>(rpos) * freq_scale * inv_freq;
                 float       s        = 0.0f;
                 float       c        = 0.0f;
                 sincosf(theta, &s, &c);
@@ -633,11 +640,16 @@ __global__ void k_qkv_prep(
     };
 
     if (head_work < n_head_q) {
-        // Q head: optional Q-RMSNorm + RoPE -> q_out_f16
-        const uint32_t h_q  = head_work;
-        const size_t   base = (static_cast<size_t>(t) * n_head_q + h_q) * head_dim;
+        // Q head: optional Q bias + Q-RMSNorm + RoPE -> q_out_f16
+        const uint32_t h_q       = head_work;
+        const size_t   base      = (static_cast<size_t>(t) * n_head_q + h_q) * head_dim;
+        const size_t   bias_base = static_cast<size_t>(h_q) * head_dim;
         for (uint32_t d = lane; d < head_dim; d += 32u) {
-            smem[d] = kv_u16_f16_to_f32(q_in_f16[base + d]);
+            float val = kv_u16_f16_to_f32(q_in_f16[base + d]);
+            if (q_bias_f32 != nullptr) {
+                val += q_bias_f32[bias_base + d];
+            }
+            smem[d] = val;
         }
         apply_norm_and_rope_smem(q_norm_w_f32);
         for (uint32_t d = lane; d < head_dim; d += 32u) {
@@ -657,12 +669,17 @@ __global__ void k_qkv_prep(
     const uint32_t phys_blk    = static_cast<uint32_t>(bt[bt_idx]);
 
     if (head_work < n_head_q + n_head_kv) {
-        // K head: optional K-RMSNorm + RoPE + quantize & scatter into paged K pool
-        const uint32_t h_kv  = head_work - n_head_q;
-        const size_t   base  = (static_cast<size_t>(t) * n_head_kv + h_kv) * head_dim;
-        const KvDtype  ktype = static_cast<KvDtype>(k_dtype_u32);
+        // K head: optional K bias + K-RMSNorm + RoPE + quantize & scatter into paged K pool
+        const uint32_t h_kv      = head_work - n_head_q;
+        const size_t   base      = (static_cast<size_t>(t) * n_head_kv + h_kv) * head_dim;
+        const size_t   bias_base = static_cast<size_t>(h_kv) * head_dim;
+        const KvDtype  ktype     = static_cast<KvDtype>(k_dtype_u32);
         for (uint32_t d = lane; d < head_dim; d += 32u) {
-            smem[d] = kv_u16_f16_to_f32(k_in_f16[base + d]);
+            float val = kv_u16_f16_to_f32(k_in_f16[base + d]);
+            if (k_bias_f32 != nullptr) {
+                val += k_bias_f32[bias_base + d];
+            }
+            smem[d] = val;
         }
         apply_norm_and_rope_smem(k_norm_w_f32);
         uint8_t* k_head_base = k_pool + kv_head_base_offset_dev(ktype, n_head_kv, head_dim, phys_blk, h_kv);
@@ -670,13 +687,18 @@ __global__ void k_qkv_prep(
             kv_quantize_subblock_wave32_dev(ktype, k_head_base, head_dim, tok_in_blk, sb, lane, smem[(sb << 5u) + lane]);
         }
     } else {
-        // V head: direct quantize & scatter into paged V pool (no norm, no RoPE)
-        const uint32_t h_kv  = head_work - n_head_q - n_head_kv;
-        const size_t   base  = (static_cast<size_t>(t) * n_head_kv + h_kv) * head_dim;
-        const KvDtype  vtype = static_cast<KvDtype>(v_dtype_u32);
+        // V head: optional V bias + direct quantize & scatter into paged V pool (no norm, no RoPE)
+        const uint32_t h_kv      = head_work - n_head_q - n_head_kv;
+        const size_t   base      = (static_cast<size_t>(t) * n_head_kv + h_kv) * head_dim;
+        const size_t   bias_base = static_cast<size_t>(h_kv) * head_dim;
+        const KvDtype  vtype     = static_cast<KvDtype>(v_dtype_u32);
         uint8_t*       v_head_base = v_pool + kv_head_base_offset_dev(vtype, n_head_kv, head_dim, phys_blk, h_kv);
         for (uint32_t sb = 0u; sb < n_sub; ++sb) {
-            const float v_val = kv_u16_f16_to_f32(v_in_f16[base + (sb << 5u) + lane]);
+            const uint32_t d = (sb << 5u) + lane;
+            float v_val = kv_u16_f16_to_f32(v_in_f16[base + d]);
+            if (v_bias_f32 != nullptr) {
+                v_val += v_bias_f32[bias_base + d];
+            }
             kv_quantize_subblock_wave32_dev(vtype, v_head_base, head_dim, tok_in_blk, sb, lane, v_val);
         }
     }
@@ -692,6 +714,10 @@ __global__ void k_qkv_prep_batched(
     uint8_t* __restrict__ v_pool,
     const float* __restrict__ q_norm_w_f32,
     const float* __restrict__ k_norm_w_f32,
+    const float* __restrict__ q_bias_f32,
+    const float* __restrict__ k_bias_f32,
+    const float* __restrict__ v_bias_f32,
+    const float* __restrict__ rope_freqs_f32,
     const runtime::BatchStepParams* __restrict__ batch_params_dev,
     uint32_t n_head_q,
     uint32_t n_head_kv,
@@ -730,8 +756,11 @@ __global__ void k_qkv_prep_batched(
         __syncthreads();
         if (rope_mode_u32 != 2u) {
             for (uint32_t i = lane; i < half_r; i += 32u) {
-                const float inv_freq = expf(static_cast<float>(i) * inv_rd * log_freq_base);
-                const float theta    = static_cast<float>(rpos) * freq_scale * inv_freq;
+                float inv_freq = expf(static_cast<float>(i) * inv_rd * log_freq_base);
+                if (rope_freqs_f32 != nullptr) {
+                    inv_freq /= rope_freqs_f32[i];
+                }
+                const float theta = static_cast<float>(rpos) * freq_scale * inv_freq;
                 float       s        = 0.0f;
                 float       c        = 0.0f;
                 sincosf(theta, &s, &c);
@@ -747,10 +776,15 @@ __global__ void k_qkv_prep_batched(
     };
 
     if (head_work < n_head_q) {
-        const uint32_t h_q  = head_work;
-        const size_t   base = (static_cast<size_t>(b) * n_head_q + h_q) * head_dim;
+        const uint32_t h_q       = head_work;
+        const size_t   base      = (static_cast<size_t>(b) * n_head_q + h_q) * head_dim;
+        const size_t   bias_base = static_cast<size_t>(h_q) * head_dim;
         for (uint32_t d = lane; d < head_dim; d += 32u) {
-            smem[d] = kv_u16_f16_to_f32(q_in_f16[base + d]);
+            float val = kv_u16_f16_to_f32(q_in_f16[base + d]);
+            if (q_bias_f32 != nullptr) {
+                val += q_bias_f32[bias_base + d];
+            }
+            smem[d] = val;
         }
         apply_norm_and_rope_smem(q_norm_w_f32);
         for (uint32_t d = lane; d < head_dim; d += 32u) {
@@ -769,11 +803,16 @@ __global__ void k_qkv_prep_batched(
     const uint32_t tok_in_blk = batch_params_dev->kv_write_offsets[b];
 
     if (head_work < n_head_q + n_head_kv) {
-        const uint32_t h_kv  = head_work - n_head_q;
-        const size_t   base  = (static_cast<size_t>(b) * n_head_kv + h_kv) * head_dim;
-        const KvDtype  ktype = static_cast<KvDtype>(k_dtype_u32);
+        const uint32_t h_kv      = head_work - n_head_q;
+        const size_t   base      = (static_cast<size_t>(b) * n_head_kv + h_kv) * head_dim;
+        const size_t   bias_base = static_cast<size_t>(h_kv) * head_dim;
+        const KvDtype  ktype     = static_cast<KvDtype>(k_dtype_u32);
         for (uint32_t d = lane; d < head_dim; d += 32u) {
-            smem[d] = kv_u16_f16_to_f32(k_in_f16[base + d]);
+            float val = kv_u16_f16_to_f32(k_in_f16[base + d]);
+            if (k_bias_f32 != nullptr) {
+                val += k_bias_f32[bias_base + d];
+            }
+            smem[d] = val;
         }
         apply_norm_and_rope_smem(k_norm_w_f32);
         uint8_t* k_head_base = k_pool + kv_head_base_offset_dev(ktype, n_head_kv, head_dim, phys_blk, h_kv);
@@ -781,12 +820,17 @@ __global__ void k_qkv_prep_batched(
             kv_quantize_subblock_wave32_dev(ktype, k_head_base, head_dim, tok_in_blk, sb, lane, smem[(sb << 5u) + lane]);
         }
     } else {
-        const uint32_t h_kv  = head_work - n_head_q - n_head_kv;
-        const size_t   base  = (static_cast<size_t>(b) * n_head_kv + h_kv) * head_dim;
-        const KvDtype  vtype = static_cast<KvDtype>(v_dtype_u32);
+        const uint32_t h_kv      = head_work - n_head_q - n_head_kv;
+        const size_t   base      = (static_cast<size_t>(b) * n_head_kv + h_kv) * head_dim;
+        const size_t   bias_base = static_cast<size_t>(h_kv) * head_dim;
+        const KvDtype  vtype     = static_cast<KvDtype>(v_dtype_u32);
         uint8_t*       v_head_base = v_pool + kv_head_base_offset_dev(vtype, n_head_kv, head_dim, phys_blk, h_kv);
         for (uint32_t sb = 0u; sb < n_sub; ++sb) {
-            const float v_val = kv_u16_f16_to_f32(v_in_f16[base + (sb << 5u) + lane]);
+            const uint32_t d = (sb << 5u) + lane;
+            float v_val = kv_u16_f16_to_f32(v_in_f16[base + d]);
+            if (v_bias_f32 != nullptr) {
+                v_val += v_bias_f32[bias_base + d];
+            }
             kv_quantize_subblock_wave32_dev(vtype, v_head_base, head_dim, tok_in_blk, sb, lane, v_val);
         }
     }
@@ -1124,6 +1168,10 @@ core::Status hip_launch_qkv_prep(
         static_cast<uint8_t*>(params.v_pool),
         params.q_norm_w_f32,
         params.k_norm_w_f32,
+        params.q_bias_f32,
+        params.k_bias_f32,
+        params.v_bias_f32,
+        params.rope_freqs_f32,
         params.step_params_dev,
         params.block_table_dev,
         params.write_slots_dev,
@@ -1167,6 +1215,10 @@ core::Status hip_launch_qkv_prep_batched(
         static_cast<uint8_t*>(params.v_pool),
         params.q_norm_w_f32,
         params.k_norm_w_f32,
+        params.q_bias_f32,
+        params.k_bias_f32,
+        params.v_bias_f32,
+        params.rope_freqs_f32,
         params.batch_params_dev,
         params.n_head_q,
         params.n_head_kv,

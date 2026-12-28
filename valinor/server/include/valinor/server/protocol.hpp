@@ -49,6 +49,7 @@ struct InferenceRequest {
     ChatTemplateInput                          chat_input{};
     bool                                       has_ephemeral_cache_hint = false;
     bool                                       has_vision_inputs        = false;
+    std::vector<std::vector<uint8_t>>          images;
     uint32_t                                   max_tokens               = 256u;
     engine::spec::ExtendedSamplingConfig       sampling{};
     std::vector<std::string>                   stop_sequences;
@@ -113,6 +114,7 @@ enum class ModelState : uint8_t {
 struct ModelLoadSpec {
     std::string                      model_path;
     std::string                      draft_model_path;
+    std::string                      mmproj_path;
     std::string                      loop_adapter_path;
     std::optional<uint32_t>          loop_count;
     std::optional<uint32_t>          loop_start;
@@ -135,7 +137,9 @@ struct ModelStatusSnapshot {
     std::string        model_id;
     std::string        model_path;
     std::string        draft_model_path;
+    std::string        mmproj_path;
     std::string        loop_adapter_path;
+    bool               vision_loaded          = false;
     std::string        architecture;
     uint32_t           world_size             = 0u;
     engine::LoopConfig loop_config{};
@@ -202,6 +206,16 @@ struct ServerMetricsSnapshot {
     uint64_t                  learned_prefixes_pinned          = 0u;
     uint64_t                  learned_prefixes_prewarmed       = 0u;
     uint64_t                  learned_prefix_hits_total        = 0u;
+
+    // Multimodal Vision Encoder & SHA-256 RAM Cache telemetry (WP 1B.6)
+    bool                      vision_loaded                    = false;
+    uint64_t                  vision_encodes_total             = 0u;
+    uint64_t                  vision_cache_hits_total          = 0u;
+    uint64_t                  vision_gpu_resident_bytes        = 0u;
+    uint64_t                  vision_gpu_leases_total          = 0u;
+    uint64_t                  vision_cache_entries             = 0u;
+    uint64_t                  vision_cache_used_bytes          = 0u;
+    uint64_t                  vision_cache_budget_bytes        = 0u;
 
     std::vector<SlotSnapshot> slots;
     std::optional<engine::bench::RooflineSnapshot> roofline_profile;

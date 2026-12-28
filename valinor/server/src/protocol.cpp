@@ -1,5 +1,7 @@
 #include "valinor/server/protocol.hpp"
 
+#include "valinor/engine/vision/image_preprocess.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <sstream>
@@ -165,6 +167,58 @@ std::string map_anthropic_stop_reason(std::string_view finish_reason) {
     return "end_turn";
 }
 
+core::Result<std::vector<uint8_t>> extract_openai_image_bytes(const nlohmann::json& part) {
+    std::string uri;
+    if (part.contains("image_url")) {
+        const auto& iu = part["image_url"];
+        if (iu.is_string()) {
+            uri = iu.get<std::string>();
+        } else if (iu.is_object() && iu.contains("url") && iu["url"].is_string()) {
+            uri = iu["url"].get<std::string>();
+        }
+    } else if (part.contains("url") && part["url"].is_string()) {
+        uri = part["url"].get<std::string>();
+    }
+    if (uri.empty()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "image part missing image_url data URI");
+    }
+    auto parsed = engine::vision::parse_image_data_uri(uri);
+    if (!parsed.ok()) {
+        return parsed.status();
+    }
+    return parsed;
+}
+
+core::Result<std::vector<uint8_t>> extract_anthropic_image_bytes(const nlohmann::json& blk) {
+    if (!blk.contains("source") || !blk["source"].is_object()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "anthropic image block missing source object");
+    }
+    const auto& src = blk["source"];
+    const std::string stype = src.value("type", std::string{});
+    if (stype == "base64") {
+        if (!src.contains("data") || !src["data"].is_string()) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "anthropic base64 image missing data string");
+        }
+        return engine::vision::decode_base64(src["data"].get<std::string>());
+    }
+    if (stype == "url" && src.contains("url") && src["url"].is_string()) {
+        auto parsed = engine::vision::parse_image_data_uri(src["url"].get<std::string>());
+        if (!parsed.ok()) {
+            return parsed.status();
+        }
+        return parsed;
+    }
+    return core::Status::Error(
+        core::ErrorCode::InvalidArgument,
+        "unsupported anthropic image source type: " + stype);
+}
+
 } // namespace
 
 std::string_view model_state_name(ModelState state) noexcept {
@@ -262,7 +316,38 @@ core::Result<InferenceRequest> parse_openai_chat_request(
     req.reasoning_budget_tokens = defaults.reasoning_budget;
     apply_default_sampling(req.sampling, defaults);
 
-    req.chat_input.messages              = to_ordered(body["messages"]);
+    nlohmann::ordered_json norm_msgs = nlohmann::ordered_json::array();
+    for (const auto& m : body["messages"]) {
+        if (!m.is_object()) {
+            norm_msgs.push_back(to_ordered(m));
+            continue;
+        }
+        nlohmann::ordered_json om = to_ordered(m);
+        if (m.contains("content") && m["content"].is_array()) {
+            nlohmann::ordered_json norm_parts = nlohmann::ordered_json::array();
+            for (const auto& part : m["content"]) {
+                if (!part.is_object()) {
+                    continue;
+                }
+                const std::string ptype = part.value("type", std::string{});
+                if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
+                    auto img_res = extract_openai_image_bytes(part);
+                    if (!img_res.ok()) {
+                        return img_res.status();
+                    }
+                    req.images.push_back(std::move(img_res.value()));
+                    req.has_vision_inputs = true;
+                    norm_parts.push_back(nlohmann::ordered_json{{"type", "image"}});
+                } else {
+                    norm_parts.push_back(to_ordered(part));
+                }
+            }
+            om["content"] = std::move(norm_parts);
+        }
+        norm_msgs.push_back(std::move(om));
+    }
+
+    req.chat_input.messages              = std::move(norm_msgs);
     req.chat_input.add_generation_prompt = true;
     req.chat_input.reasoning_effort      = body.value("reasoning_effort", defaults.reasoning_effort);
 
@@ -368,6 +453,8 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
 
         std::string text_accum;
         std::string thinking_accum;
+        nlohmann::ordered_json content_parts = nlohmann::ordered_json::array();
+        bool has_msg_images = false;
         nlohmann::ordered_json tool_calls = nlohmann::ordered_json::array();
         std::vector<nlohmann::ordered_json> tool_results;
 
@@ -379,7 +466,18 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
             }
             const std::string btype = blk.value("type", std::string{});
             if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
-                text_accum += blk["text"].get<std::string>();
+                const std::string t = blk["text"].get<std::string>();
+                text_accum += t;
+                content_parts.push_back(nlohmann::ordered_json{{"type", "text"}, {"text", t}});
+            } else if (btype == "image") {
+                auto img_res = extract_anthropic_image_bytes(blk);
+                if (!img_res.ok()) {
+                    return img_res.status();
+                }
+                req.images.push_back(std::move(img_res.value()));
+                req.has_vision_inputs = true;
+                has_msg_images        = true;
+                content_parts.push_back(nlohmann::ordered_json{{"type", "image"}});
             } else if (btype == "thinking" && blk.contains("thinking") && blk["thinking"].is_string()) {
                 thinking_accum += blk["thinking"].get<std::string>();
             } else if (btype == "tool_use") {
@@ -419,10 +517,10 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
         for (auto& tr : tool_results) {
             msgs.push_back(std::move(tr));
         }
-        if (!text_accum.empty() || !thinking_accum.empty() || !tool_calls.empty() || tool_results.empty()) {
+        if (has_msg_images || !text_accum.empty() || !thinking_accum.empty() || !tool_calls.empty() || tool_results.empty()) {
             nlohmann::ordered_json cm = nlohmann::ordered_json::object();
             cm["role"]    = role;
-            cm["content"] = text_accum;
+            cm["content"] = has_msg_images ? std::move(content_parts) : nlohmann::ordered_json(text_accum);
             if (!thinking_accum.empty()) {
                 cm["reasoning_content"] = thinking_accum;
             }
@@ -544,22 +642,50 @@ core::Result<InferenceRequest> parse_openai_responses_request(
                 });
                 continue;
             }
+            if (itype == "input_image") {
+                auto img_res = extract_openai_image_bytes(item);
+                if (!img_res.ok()) {
+                    return img_res.status();
+                }
+                req.images.push_back(std::move(img_res.value()));
+                req.has_vision_inputs = true;
+                msgs.push_back(nlohmann::ordered_json{
+                    {"role", "user"},
+                    {"content", nlohmann::ordered_json::array({nlohmann::ordered_json{{"type", "image"}}})},
+                });
+                continue;
+            }
             const std::string role = item.value("role", std::string("user"));
             std::string text;
+            nlohmann::ordered_json parts = nlohmann::ordered_json::array();
+            bool has_item_images = false;
             if (item.contains("content")) {
                 if (item["content"].is_string()) {
                     text = item["content"].get<std::string>();
                 } else if (item["content"].is_array()) {
                     for (const auto& part : item["content"]) {
-                        if (part.is_object() && part.contains("text") && part["text"].is_string()) {
-                            text += part["text"].get<std::string>();
+                        if (!part.is_object()) continue;
+                        const std::string ptype = part.value("type", std::string{});
+                        if (ptype == "input_image" || ptype == "image_url" || ptype == "image") {
+                            auto img_res = extract_openai_image_bytes(part);
+                            if (!img_res.ok()) {
+                                return img_res.status();
+                            }
+                            req.images.push_back(std::move(img_res.value()));
+                            req.has_vision_inputs = true;
+                            has_item_images       = true;
+                            parts.push_back(nlohmann::ordered_json{{"type", "image"}});
+                        } else if (part.contains("text") && part["text"].is_string()) {
+                            const std::string t = part["text"].get<std::string>();
+                            text += t;
+                            parts.push_back(nlohmann::ordered_json{{"type", "text"}, {"text", t}});
                         }
                     }
                 }
             }
             msgs.push_back(nlohmann::ordered_json{
                 {"role", role},
-                {"content", std::move(text)},
+                {"content", has_item_images ? std::move(parts) : nlohmann::ordered_json(std::move(text))},
             });
         }
     } else {
@@ -915,6 +1041,12 @@ core::Result<ModelLoadSpec> parse_model_load_spec(const nlohmann::json& body) {
         }
         spec.draft_model_path = body["draft_model"].get<std::string>();
     }
+    if (body.contains("mmproj") && !body["mmproj"].is_null()) {
+        if (!body["mmproj"].is_string()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "mmproj must be a string path");
+        }
+        spec.mmproj_path = body["mmproj"].get<std::string>();
+    }
     if (body.contains("loop_adapter") && !body["loop_adapter"].is_null()) {
         if (!body["loop_adapter"].is_string()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "loop_adapter must be a string path");
@@ -984,6 +1116,8 @@ nlohmann::json format_model_status_json(const ModelStatusSnapshot& st) {
         {"model_id",               st.model_id},
         {"model_path",             st.model_path},
         {"draft_model_path",       st.draft_model_path},
+        {"mmproj_path",            st.mmproj_path},
+        {"vision_loaded",          st.vision_loaded},
         {"loop_adapter_path",      st.loop_adapter_path},
         {"architecture",           st.architecture},
         {"world_size",             st.world_size},
@@ -1135,7 +1269,15 @@ std::string format_prometheus_metrics(const ServerMetricsSnapshot& m) {
         << "# TYPE valinor_model_auto_reloads_total counter\n"
         << "valinor_model_auto_reloads_total " << m.auto_reload_count << "\n"
         << "# TYPE valinor_loop_count_active gauge\n"
-        << "valinor_loop_count_active " << m.loop_count_active << "\n";
+        << "valinor_loop_count_active " << m.loop_count_active << "\n"
+        << "# TYPE valinor_vision_encodes_total counter\n"
+        << "valinor_vision_encodes_total " << m.vision_encodes_total << "\n"
+        << "# TYPE valinor_vision_cache_hits_total counter\n"
+        << "valinor_vision_cache_hits_total " << m.vision_cache_hits_total << "\n"
+        << "# TYPE valinor_vision_gpu_resident_bytes gauge\n"
+        << "valinor_vision_gpu_resident_bytes " << m.vision_gpu_resident_bytes << "\n"
+        << "# TYPE valinor_vision_gpu_leases_total counter\n"
+        << "valinor_vision_gpu_leases_total " << m.vision_gpu_leases_total << "\n";
     return oss.str();
 }
 
@@ -1204,6 +1346,14 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
         {"learned_prefixes_pinned",         m.learned_prefixes_pinned},
         {"learned_prefixes_prewarmed",      m.learned_prefixes_prewarmed},
         {"learned_prefix_hits_total",       m.learned_prefix_hits_total},
+        {"vision_loaded",                   m.vision_loaded},
+        {"vision_encodes_total",            m.vision_encodes_total},
+        {"vision_cache_hits_total",         m.vision_cache_hits_total},
+        {"vision_gpu_resident_bytes",       m.vision_gpu_resident_bytes},
+        {"vision_gpu_leases_total",         m.vision_gpu_leases_total},
+        {"vision_cache_entries",            m.vision_cache_entries},
+        {"vision_cache_used_bytes",         m.vision_cache_used_bytes},
+        {"vision_cache_budget_bytes",       m.vision_cache_budget_bytes},
         {"kv_blocks_used",                  m.kv_blocks_used},
         {"kv_blocks_total",            m.kv_blocks_total},
         {"slots",                      std::move(slots_arr)},

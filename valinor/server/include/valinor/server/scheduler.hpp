@@ -3,9 +3,12 @@
 #include "valinor/core/health_guard.hpp"
 #include "valinor/core/result.hpp"
 #include "valinor/core/sys_interfaces.hpp"
+#include "valinor/engine/bench/auto_tuner.hpp"
+#include "valinor/engine/bench/bench_runner.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
+#include "valinor/engine/vision/muse_vision.hpp"
 #include "valinor/engine/vocab/tokenizer.hpp"
 #include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
@@ -111,27 +114,56 @@ private:
     std::shared_ptr<Channel> ch_;
 };
 
+enum class AsyncTaskState : uint8_t {
+    Idle      = 0,
+    Running   = 1,
+    Completed = 2,
+    Failed    = 3,
+};
+
+[[nodiscard]] std::string_view async_task_state_name(AsyncTaskState state) noexcept;
+
+struct BenchJobStatus {
+    AsyncTaskState state  = AsyncTaskState::Idle;
+    uint64_t       run_id = 0u;
+    std::string    error;
+    std::string    report_json;
+    std::string    markdown;
+};
+
+struct AutoTuneJobStatus {
+    AsyncTaskState state  = AsyncTaskState::Idle;
+    uint64_t       run_id = 0u;
+    std::string    error;
+    std::string    report_json;
+    std::string    saved_profile_path;
+};
+
 struct LoadedModelBundle {
-    std::unique_ptr<engine::IModelRunner> runner;
-    std::unique_ptr<engine::IDrafter>     drafter;
-    std::shared_ptr<void>                 aux_owner; // Optional helper owners (destroyed after drafter, before runner)
-    engine::vocab::Tokenizer              tokenizer;
-    ChatTemplateEngine                    chat_template;
-    std::string                           model_id;
-    std::string                           model_path;
-    std::string                           draft_model_path;
-    std::string                           loop_adapter_path;
-    ModelLoadSpec                         load_options{};
+    std::unique_ptr<engine::IModelRunner>             runner;
+    std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder; // Destroyed BEFORE runner!
+    std::unique_ptr<engine::IDrafter>                 drafter;
+    std::shared_ptr<void>                             aux_owner; // Optional helper owners (destroyed after drafter, before runner)
+    engine::vocab::Tokenizer                          tokenizer;
+    ChatTemplateEngine                                chat_template;
+    std::string                                       model_id;
+    std::string                                       model_path;
+    std::string                                       draft_model_path;
+    std::string                                       mmproj_path;
+    std::string                                       loop_adapter_path;
+    ModelLoadSpec                                     load_options{};
 };
 
 using ModelLoaderFn = std::function<core::Result<LoadedModelBundle>(const ModelLoadSpec&)>;
 
 struct SchedulerConfig {
-    std::string        model_id;
-    std::string        model_path;
-    std::string        draft_model_path;
-    std::string        loop_adapter_path;
-    ModelLoadSpec      initial_load_spec{};
+    std::string           model_id;
+    std::string           model_path;
+    std::string           draft_model_path;
+    std::string           mmproj_path;
+    std::string           loop_adapter_path;
+    std::filesystem::path config_dir;
+    ModelLoadSpec         initial_load_spec{};
     uint32_t           num_slots                = 1u;   // Clamped [1, 32]
     uint32_t           interleave_prefill_chunk = 256u; // Bounded prefill slice when interleaving with active decode
     int64_t            priority_aging_step_ns   = 5'000'000'000LL;
@@ -157,7 +189,8 @@ public:
         const ApiKeyStore* api_keys = nullptr,
         std::shared_ptr<ConversationCacheManager> conversation_cache = nullptr,
         ModelLoaderFn model_loader = {},
-        std::shared_ptr<void> initial_aux_owner = nullptr);
+        std::shared_ptr<void> initial_aux_owner = nullptr,
+        std::shared_ptr<engine::vision::MuseVisionEncoder> initial_vision_encoder = nullptr);
 
     ~ServerScheduler();
 
@@ -175,6 +208,12 @@ public:
     // Zero-restart model hot-swap (executed exclusively on the worker thread; 0 data races).
     [[nodiscard]] core::Status load_model(const ModelLoadSpec& spec);
     [[nodiscard]] core::Status unload_model(bool force = false);
+
+    // Non-blocking one-click built-in benchmark & live auto-tune (executed exclusively on worker thread).
+    [[nodiscard]] core::Status      start_benchmark(engine::bench::BenchConfig cfg = {});
+    [[nodiscard]] BenchJobStatus    benchmark_status() const;
+    [[nodiscard]] core::Status      start_auto_tune(engine::bench::AutoTuneConfig cfg = {});
+    [[nodiscard]] AutoTuneJobStatus auto_tune_status() const;
 
     // Wakes worker thread immediately to evaluate idle unload TTL (useful with injectable fake IClock).
     void trigger_idle_check() noexcept;
@@ -210,6 +249,8 @@ private:
         InferenceRequest                                   req{};
         std::shared_ptr<JobHandle::Channel>                ch;
         std::vector<int32_t>                               prompt_tokens_vec;
+        std::vector<std::shared_ptr<const engine::vision::CachedVisionEmbedding>> slot_vision_embeds;
+        std::vector<engine::ImageEmbeddingSpan>            slot_image_spans;
         uint32_t                                           prompt_cursor        = 0u;
         uint32_t                                           effective_max_tokens = 0u;
         uint32_t                                           seq_len_current      = 0u;
@@ -245,26 +286,33 @@ private:
             Reconfigure = 0,
             LoadModel   = 1,
             UnloadModel = 2,
+            RunBench    = 3,
+            RunAutoTune = 4,
         };
 
-        Kind                    kind  = Kind::Reconfigure;
-        ReconfigureActions      actions{};
-        ModelLoadSpec           load_spec{};
-        bool                    force = false;
-        std::mutex              done_mu;
-        std::condition_variable done_cv;
-        bool                    done   = false;
-        core::Status            status = core::Status::Ok();
+        Kind                          kind  = Kind::Reconfigure;
+        ReconfigureActions            actions{};
+        ModelLoadSpec                 load_spec{};
+        engine::bench::BenchConfig    bench_cfg{};
+        engine::bench::AutoTuneConfig autotune_cfg{};
+        bool                          force = false;
+        std::mutex                    done_mu;
+        std::condition_variable       done_cv;
+        bool                          done   = false;
+        core::Status                  status = core::Status::Ok();
     };
 
     void worker_loop();
     void execute_control(ControlOp& op);
+    void run_bench_on_worker(const engine::bench::BenchConfig& cfg);
+    void run_autotune_on_worker(const engine::bench::AutoTuneConfig& cfg);
     [[nodiscard]] core::Status load_model_on_worker(const ModelLoadSpec& spec, bool is_auto_reload);
     void unload_model_on_worker(bool force, bool is_idle_unload);
     void install_active_model_locked_or_worker(
         std::string model_id,
         std::string model_path,
         std::string draft_model_path,
+        std::string mmproj_path,
         std::string loop_adapter_path,
         bool sync_cache_manager);
     void rebuild_grammar_cache_for_tokenizer();
@@ -294,13 +342,14 @@ private:
     void refresh_cached_telemetry();
 
     SchedulerConfig                           cfg_{};
-    // Strict member destruction order: drafter_ -> aux_owner_ -> runner_ -> grammar_cache_ -> tokenizer_
-    engine::vocab::Tokenizer                  tokenizer_;
-    ChatTemplateEngine                        chat_template_;
-    engine::spec::GrammarCompilerCache        grammar_cache_;
-    std::unique_ptr<engine::IModelRunner>     runner_;
-    std::shared_ptr<void>                     aux_owner_;
-    std::unique_ptr<engine::IDrafter>         drafter_;
+    // Strict member destruction order: drafter_ -> aux_owner_ -> vision_encoder_ -> runner_ -> grammar_cache_ -> tokenizer_
+    engine::vocab::Tokenizer                          tokenizer_;
+    ChatTemplateEngine                                chat_template_;
+    engine::spec::GrammarCompilerCache                grammar_cache_;
+    std::unique_ptr<engine::IModelRunner>             runner_;
+    std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder_;
+    std::shared_ptr<void>                             aux_owner_;
+    std::unique_ptr<engine::IDrafter>                 drafter_;
     ModelLoaderFn                             model_loader_;
     RuntimeConfigStore*                       runtime_config_ = nullptr;
     const core::IClock*                       clock_          = nullptr;
@@ -338,7 +387,11 @@ private:
     std::string                               cached_model_id_;
     std::string                               cached_model_path_;
     std::string                               cached_draft_model_path_;
+    std::string                               cached_mmproj_path_;
     std::string                               cached_loop_adapter_path_;
+    std::shared_ptr<engine::vision::MuseVisionEncoder> cached_vision_ref_;
+    BenchJobStatus                            bench_status_{};
+    AutoTuneJobStatus                         autotune_status_{};
     std::string                               cached_architecture_       = "none";
     uint32_t                                  cached_max_ctx_            = 0u;
     uint32_t                                  cached_world_size_         = 0u;

@@ -769,6 +769,10 @@ core::Result<Tokenizer> Tokenizer::from_gguf_file(const core::GgufFile& gguf) {
 
     if (const auto* ab = find_tok_kv(gguf, "add_bos_token")) {
         spec.add_bos_token = ab->as_bool().value_or(false);
+    } else if (spec.bos_token_id >= 0 &&
+               (spec.pre_tokenizer == PreTokenizerKind::Llama3 ||
+                spec.model == TokenizerModel::SentencePiece)) {
+        spec.add_bos_token = true;
     }
     if (const auto* ae = find_tok_kv(gguf, "add_eos_token")) {
         spec.add_eos_token = ae->as_bool().value_or(false);

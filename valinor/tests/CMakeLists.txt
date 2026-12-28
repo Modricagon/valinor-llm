@@ -20,12 +20,14 @@ add_executable(valinor-test-unit
     unit/test_bench_and_autotune_cpu.cpp
     unit/test_concurrency_and_guards.cpp
     unit/test_cache_and_learning.cpp
+    unit/test_vision_and_dense_cpu.cpp
 )
 
 target_link_libraries(valinor-test-unit
     PRIVATE
         valinor::core
         valinor::engine
+        valinor::monitor
         valinor::server_core
         valinor::doctest
         valinor::json

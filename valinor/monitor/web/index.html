@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Valinor Native Monitor &amp; Chat</title>
+  <link rel="stylesheet" href="/monitor/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" id="conn-dot"></span>
+      <h1>Valinor Native</h1>
+      <span class="pill pill-accent" id="hdr-model">loading...</span>
+      <span class="pill" id="hdr-arch">arch: —</span>
+      <span class="pill" id="hdr-tp">TP: —</span>
+      <span class="pill" id="hdr-loop">loop: 1x</span>
+      <span class="pill" id="hdr-health">health: normal</span>
+    </div>
+    <div class="topbar-actions">
+      <span class="vram-meter" id="hdr-vram">VRAM: —</span>
+      <input type="password" id="api-key-input" placeholder="API key (optional)" aria-label="API key" />
+      <button class="btn btn-secondary" id="btn-hotswap-toggle" type="button">Model Hot-Swap</button>
+    </div>
+  </header>
+
+  <section class="drawer hidden" id="hotswap-drawer">
+    <div class="drawer-row">
+      <label>Model GGUF <input type="text" id="hs-model-path" placeholder="/path/to/model.gguf" /></label>
+      <label>Draft GGUF <input type="text" id="hs-draft-path" placeholder="optional" /></label>
+      <label>mmproj GGUF <input type="text" id="hs-mmproj-path" placeholder="optional" /></label>
+      <label>Ctx <input type="number" id="hs-ctx" placeholder="auto" min="64" /></label>
+      <label>Loop <input type="number" id="hs-loop" placeholder="1" min="1" /></label>
+      <button class="btn btn-primary" id="btn-hs-load" type="button">Load / Swap</button>
+      <button class="btn btn-danger" id="btn-hs-unload" type="button">Unload</button>
+    </div>
+    <div class="status-line" id="hs-status"></div>
+  </section>
+
+  <main class="layout">
+    <section class="col-left">
+      <div class="card">
+        <div class="card-head">
+          <h2>Live Slots</h2>
+          <span class="meta" id="slots-summary">0 active · 0 queued · 0.0 tok/s</span>
+        </div>
+        <div class="table-wrap">
+          <table class="slots-table">
+            <thead>
+              <tr>
+                <th>Slot</th>
+                <th>State</th>
+                <th>Prompt</th>
+                <th>Gen</th>
+                <th>Prefill t/s</th>
+                <th>Decode t/s</th>
+                <th>Tok/Upd</th>
+              </tr>
+            </thead>
+            <tbody id="slots-tbody">
+              <tr><td colspan="7" class="muted">Waiting for /api/snapshot...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Cache, Vision &amp; Learning</h2>
+          <span class="meta" id="metrics-kv">KV: 0 / 0</span>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-label">RAM KV Cache</div>
+            <div class="kpi-val" id="kpi-ram-cache">0 / 0 MiB</div>
+            <div class="kpi-sub" id="kpi-ram-hits">0 entries · 0 hits</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Disk .valkv Cache</div>
+            <div class="kpi-val" id="kpi-disk-cache">0 / 0 MiB</div>
+            <div class="kpi-sub" id="kpi-disk-hits">0 entries · 0 hits</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Learned Prefixes</div>
+            <div class="kpi-val" id="kpi-learned">0 pinned</div>
+            <div class="kpi-sub" id="kpi-learned-sub">0 prewarmed · 0 hits</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Vision Encoder</div>
+            <div class="kpi-val" id="kpi-vis-vram">0 MiB VRAM</div>
+            <div class="kpi-sub" id="kpi-vis-sub">0 enc · 0 SHA hits · 0 leases</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Live /dev/reconfigure</h2>
+          <span class="meta" id="reconf-state">—</span>
+        </div>
+        <div class="reconf-grid">
+          <label>Loop Count <input type="number" id="rc-loop" min="1" max="32" value="1" /></label>
+          <label>Draft n_max <input type="number" id="rc-draft" min="1" max="15" value="15" /></label>
+          <label>Idle Unload (s) <input type="number" id="rc-idle" min="0" value="0" /></label>
+          <label>Decode Deadline (ms) <input type="number" id="rc-deadline" min="0" value="0" /></label>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="btn-reconf-apply" type="button">Apply</button>
+          <button class="btn btn-secondary" id="btn-reconf-clear-kv" type="button">Clear KV</button>
+          <span class="status-line" id="reconf-msg"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>One-Click Benchmark &amp; Auto-Tune</h2>
+          <div class="inline-controls">
+            <select id="bench-scale" aria-label="Benchmark scale">
+              <option value="quick">Quick</option>
+              <option value="standard">Standard</option>
+              <option value="toy">Toy</option>
+            </select>
+            <button class="btn btn-primary" id="btn-run-bench" type="button">Run Benchmark</button>
+            <button class="btn btn-secondary" id="btn-run-autotune" type="button">Run Auto-Tune</button>
+          </div>
+        </div>
+        <div class="status-line" id="bench-status">Idle</div>
+        <div class="bench-out hidden" id="bench-output-wrap">
+          <div class="bench-actions">
+            <strong id="bench-headline">Benchmark Result</strong>
+            <button class="btn btn-secondary btn-sm" id="btn-copy-md" type="button">Copy Markdown</button>
+          </div>
+          <pre class="code-box" id="bench-markdown"></pre>
+        </div>
+        <div class="bench-out hidden" id="autotune-output-wrap">
+          <div class="bench-actions">
+            <strong id="autotune-headline">Auto-Tune Result</strong>
+          </div>
+          <pre class="code-box" id="autotune-summary"></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="col-right">
+      <div class="card chat-card">
+        <div class="card-head">
+          <h2>Interactive Multimodal Chat</h2>
+          <div class="inline-controls">
+            <label class="inline-num">Temp <input type="number" id="chat-temp" step="0.1" min="0" max="2" value="0.0" /></label>
+            <label class="inline-num">Max Tok <input type="number" id="chat-max-tok" min="1" max="8192" value="512" /></label>
+            <button class="btn btn-secondary btn-sm" id="btn-chat-clear" type="button">Clear</button>
+          </div>
+        </div>
+
+        <div class="chat-log" id="chat-log">
+          <div class="chat-empty">Send a prompt or drop a PNG/JPEG image below to test multimodal vision + streaming decode.</div>
+        </div>
+
+        <div class="chat-composer" id="chat-dropzone">
+          <div class="attach-strip hidden" id="attach-strip"></div>
+          <textarea id="chat-input" rows="3" placeholder="Ask anything... (Ctrl+Enter to send, or drag &amp; drop PNG/JPEG images here)"></textarea>
+          <div class="composer-bar">
+            <div class="inline-controls">
+              <label class="btn btn-secondary btn-sm file-btn">
+                Attach Image
+                <input type="file" id="chat-image-file" accept="image/png,image/jpeg,image/bmp" multiple hidden />
+              </label>
+              <span class="muted small" id="chat-meta"></span>
+            </div>
+            <div class="inline-controls">
+              <button class="btn btn-danger btn-sm hidden" id="btn-chat-stop" type="button">Stop</button>
+              <button class="btn btn-primary" id="btn-chat-send" type="button">Send</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/monitor/app.js"></script>
+</body>
+</html>

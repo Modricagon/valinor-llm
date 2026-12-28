@@ -106,6 +106,7 @@ struct EngineLoadConfig {
     std::vector<uint32_t> tap_layers;                  // Optional drafter hidden-state tap layers
     ILoRAHook*            lora_hook           = nullptr;
     uint64_t              dynamic_pool_bytes  = 2ull * 1024ull * 1024ull; // Borrowable DynamicPool slab (drafter/vision/staging)
+    uint64_t              rank0_dynamic_pool_extra_bytes = 0ull;          // Extra DynamicPool bytes reserved on Rank 0 only (e.g. vision encoder)
     bool                  host_embed                 = false; // DENSE_HOST_STREAM: repacked token_embd in GPU-mapped pinned host RAM
     uint32_t              overflow_ffn_layers        = 0u;    // DENSE_HOST_STREAM: interleaved overflow FFN layer count
     DenseStreamDecodeMode dense_stream_decode_mode   = DenseStreamDecodeMode::Auto;
@@ -114,14 +115,21 @@ struct EngineLoadConfig {
     uint32_t              spec_prefill_evict_tokens  = 0u;    // >0: evict drafter DynamicLease during prefills >= N tokens
 };
 
+struct ImageEmbeddingSpan {
+    uint32_t                  token_offset = 0u; // Start index in the prompt token stream
+    uint32_t                  n_tokens     = 0u; // Number of consecutive vision patch tokens
+    std::span<const uint16_t> fp16_data;         // [n_tokens * hidden_size] FP16 host embeddings
+};
+
 struct ForwardRequest {
-    uint32_t                    seq_id           = 0;
-    std::span<const int32_t>    tokens;
-    SamplingConfig              sampling{};
-    bool                        capture_taps     = false;
-    bool                        use_prefix_cache = true;
-    std::span<const uint32_t>   grammar_bitmask;       // Optional packed allowed-token bitmask
-    std::span<const int32_t>    history_tokens;        // Optional recent tokens for penalties
+    uint32_t                           seq_id           = 0;
+    std::span<const int32_t>           tokens;
+    SamplingConfig                     sampling{};
+    bool                               capture_taps     = false;
+    bool                               use_prefix_cache = true;
+    std::span<const uint32_t>          grammar_bitmask;       // Optional packed allowed-token bitmask
+    std::span<const int32_t>           history_tokens;        // Optional recent tokens for penalties
+    std::span<const ImageEmbeddingSpan> image_embeddings;     // Optional multimodal FP16 embeddings (prefill)
 };
 
 struct StepOutput {
@@ -154,15 +162,16 @@ struct BatchDecodeOutput {
 };
 
 struct PrefillSliceRequest {
-    uint32_t                  seq_id           = 0;
-    std::span<const int32_t>  full_prompt_tokens;
-    uint32_t                  cursor           = 0;    // Starting token index into full_prompt_tokens
-    uint32_t                  max_slice_tokens = 512u; // 0 => full remaining prompt
-    SamplingConfig            sampling{};
-    bool                      capture_taps     = false;
-    bool                      use_prefix_cache = true;
-    std::span<const uint32_t> grammar_bitmask;
-    std::span<const int32_t>  history_tokens;
+    uint32_t                           seq_id           = 0;
+    std::span<const int32_t>           full_prompt_tokens;
+    uint32_t                           cursor           = 0;    // Starting token index into full_prompt_tokens
+    uint32_t                           max_slice_tokens = 512u; // 0 => full remaining prompt
+    SamplingConfig                     sampling{};
+    bool                               capture_taps     = false;
+    bool                               use_prefix_cache = true;
+    std::span<const uint32_t>          grammar_bitmask;
+    std::span<const int32_t>           history_tokens;
+    std::span<const ImageEmbeddingSpan> image_embeddings;     // Optional multimodal FP16 embeddings
 };
 
 struct PrefillSliceOutput {
@@ -271,6 +280,7 @@ public:
         f.use_prefix_cache = req.use_prefix_cache;
         f.grammar_bitmask  = req.grammar_bitmask;
         f.history_tokens   = req.history_tokens;
+        f.image_embeddings = req.image_embeddings;
         auto res = prefill(f);
         if (!res.ok()) {
             return res.status();
@@ -384,5 +394,8 @@ private:
 
 // Factory for the Muse-Glimmer runner (auto-registered in ModelRegistry::global()).
 [[nodiscard]] std::unique_ptr<IModelRunner> make_muse_glimmer_runner();
+
+// Factory for the generic standard dense runner ("llama", "qwen2", "qwen3", "mistral").
+[[nodiscard]] std::unique_ptr<IModelRunner> make_standard_dense_runner();
 
 } // namespace valinor::engine

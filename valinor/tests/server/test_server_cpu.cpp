@@ -5,6 +5,8 @@
 
 #include "valinor/core/health_guard.hpp"
 #include "valinor/core/sys_interfaces.hpp"
+#include "valinor/engine/kernels/quant_repack.hpp"
+#include "valinor/engine/vision/muse_vision.hpp"
 #include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
 #include "valinor/server/conversation_cache.hpp"
@@ -103,16 +105,21 @@ struct CpuServerStartOptions {
     bool                                     attach_drafter           = false;
     bool                                     enable_grammar           = true;
     bool                                     dev_reconfigure_enabled  = false;
+    bool                                     enable_webui             = true;
     uint32_t                                 num_slots                = 1u;
     uint32_t                                 decode_deadline_ms       = 0u;
     uint32_t                                 interleave_prefill_chunk = 256u;
     uint32_t                                 idle_unload_sec          = 0u;
     bool                                     auto_reload_on_request   = true;
     std::string                              model_path;
+    std::string                              mmproj_path;
+    std::filesystem::path                    config_dir;
+    uint32_t                                 hidden_size_override     = 0u;
     int64_t                                  priority_aging_step_ns   = 5'000'000'000LL;
     const core::IClock*                      clock                    = nullptr;
     std::shared_ptr<core::SystemHealthGuard> health_guard;
     std::shared_ptr<ConversationCacheManager> conversation_cache;
+    std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder;
     ModelLoaderFn                            model_loader;
     std::string                              initial_key_file_content =
         "# Valinor Managed API Keys (open access - authentication disabled)\n";
@@ -141,6 +148,9 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
         const int32_t  eos_id   = tok.eos_token_id();
 
         runner = std::make_unique<MockModelRunner>(vocab_sz, 2048u, eos_id);
+        if (opts.hidden_size_override > 0u) {
+            runner->set_hidden_size(opts.hidden_size_override);
+        }
         srv->runner_raw = runner.get();
 
         if (opts.attach_drafter) {
@@ -166,6 +176,8 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
     SchedulerConfig scfg{};
     scfg.model_id                 = opts.start_unloaded ? "" : "Mock-Muse-CPU";
     scfg.model_path               = opts.model_path;
+    scfg.mmproj_path              = opts.mmproj_path;
+    scfg.config_dir               = opts.config_dir;
     scfg.num_slots                = opts.num_slots;
     scfg.interleave_prefill_chunk = opts.interleave_prefill_chunk;
     scfg.priority_aging_step_ns   = opts.priority_aging_step_ns;
@@ -186,13 +198,16 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
         srv->health_guard,
         srv->api_keys.get(),
         srv->conversation_cache,
-        opts.model_loader);
+        opts.model_loader,
+        nullptr,
+        opts.vision_encoder);
     srv->scheduler->start();
 
     HttpServerConfig hcfg{};
     hcfg.host         = "127.0.0.1";
     hcfg.port         = 0;
     hcfg.http_threads = 32u;
+    hcfg.enable_webui = opts.enable_webui;
     srv->http = std::make_unique<ValinorHttpServer>(
         hcfg, srv->scheduler.get(), &srv->runtime_store, srv->api_keys.get(), opts.clock);
 
@@ -2599,4 +2614,398 @@ TEST_CASE("WP1B.5: Live --loop-count across /dev/reconfigure, Per-Request API (4
 
     std::error_code ec;
     std::filesystem::remove_all(cache_dir, ec);
+}
+
+TEST_CASE("WP1B.6 Server CPU: Monitor Web UI, --no-webui, One-Click Bench/AutoTune & Multimodal Vision SHA-256 Cache") {
+    auto make_bmp = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b) {
+        const uint32_t stride = ((w * 3u) + 3u) & ~3u;
+        const uint32_t img_b  = stride * h;
+        std::vector<uint8_t> out(54u + img_b, 0u);
+        out[0] = 'B'; out[1] = 'M';
+        auto p32 = [&](size_t off, uint32_t v) { std::memcpy(out.data() + off, &v, 4u); };
+        auto p16 = [&](size_t off, uint16_t v) { std::memcpy(out.data() + off, &v, 2u); };
+        p32(2, 54u + img_b); p32(10, 54u); p32(14, 40u);
+        p32(18, w); p32(22, h); p16(26, 1u); p16(28, 24u); p32(34, img_b);
+        for (uint32_t y = 0u; y < h; ++y) {
+            uint8_t* row = out.data() + 54u + (h - 1u - y) * stride;
+            for (uint32_t x = 0u; x < w; ++x) {
+                row[x * 3u + 0u] = b; row[x * 3u + 1u] = g; row[x * 3u + 2u] = r;
+            }
+        }
+        return out;
+    };
+    auto b64_enc = [](std::span<const uint8_t> in) {
+        static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        for (size_t i = 0u; i < in.size(); i += 3u) {
+            const uint32_t b0 = in[i];
+            const uint32_t b1 = (i + 1u < in.size()) ? in[i + 1u] : 0u;
+            const uint32_t b2 = (i + 2u < in.size()) ? in[i + 2u] : 0u;
+            const uint32_t n  = (b0 << 16) | (b1 << 8) | b2;
+            out.push_back(kTab[(n >> 18) & 63u]);
+            out.push_back(kTab[(n >> 12) & 63u]);
+            out.push_back((i + 1u < in.size()) ? kTab[(n >> 6) & 63u] : '=');
+            out.push_back((i + 2u < in.size()) ? kTab[n & 63u] : '=');
+        }
+        return out;
+    };
+    auto write_tiny_mmproj = [](const std::filesystem::path& p, uint32_t proj_dim) {
+        struct Kv { std::string k; uint32_t t; std::vector<uint8_t> v; };
+        struct Ten { std::string name; std::vector<uint64_t> dims; uint32_t q; std::vector<uint8_t> d; };
+        std::vector<Kv> kvs;
+        std::vector<Ten> tens;
+        auto push_le = [](std::vector<uint8_t>& o, auto v) {
+            const size_t n = o.size(); o.resize(n + sizeof(v)); std::memcpy(o.data() + n, &v, sizeof(v));
+        };
+        auto add_str = [&](const std::string& k, const std::string& s) {
+            std::vector<uint8_t> v; push_le(v, static_cast<uint64_t>(s.size()));
+            v.insert(v.end(), s.begin(), s.end());
+            kvs.push_back({k, static_cast<uint32_t>(core::GgufValueType::String), std::move(v)});
+        };
+        auto add_u32 = [&](const std::string& k, uint32_t x) {
+            std::vector<uint8_t> v; push_le(v, x);
+            kvs.push_back({k, static_cast<uint32_t>(core::GgufValueType::Uint32), std::move(v)});
+        };
+        auto add_f32 = [&](const std::string& k, float x) {
+            std::vector<uint8_t> v; push_le(v, x);
+            kvs.push_back({k, static_cast<uint32_t>(core::GgufValueType::Float32), std::move(v)});
+        };
+        auto add_f32t = [&](const std::string& name, std::vector<uint64_t> dims, float fill) {
+            uint64_t n = 1u; for (auto d : dims) n *= d;
+            std::vector<float> f(static_cast<size_t>(n), fill);
+            std::vector<uint8_t> raw(f.size() * sizeof(float));
+            std::memcpy(raw.data(), f.data(), raw.size());
+            tens.push_back({name, std::move(dims), static_cast<uint32_t>(core::GgufQuantType::F32), std::move(raw)});
+        };
+        auto add_q8 = [&](const std::string& name, uint32_t cols, uint32_t rows) {
+            const uint32_t nb = cols / 32u;
+            std::vector<uint8_t> raw(static_cast<size_t>(rows) * nb * 34u, 0u);
+            const uint16_t dh = engine::kernels::f32_to_f16(0.01f);
+            for (uint32_t r = 0u; r < rows; ++r) {
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    uint8_t* dst = raw.data() + (static_cast<size_t>(r) * nb + b) * 34u;
+                    dst[0] = static_cast<uint8_t>(dh & 0xFFu);
+                    dst[1] = static_cast<uint8_t>((dh >> 8) & 0xFFu);
+                    for (uint32_t i = 0u; i < 32u; ++i) dst[2u + i] = static_cast<uint8_t>(static_cast<int8_t>((i % 7u) + 1u));
+                }
+            }
+            tens.push_back({name, {cols, rows}, static_cast<uint32_t>(core::GgufQuantType::Q8_0), std::move(raw)});
+        };
+        constexpr uint32_t kD = 32u, kFfn = 64u, kPatch = 4u, kMerge = 2u;
+        add_str("general.architecture", "clip");
+        add_str("clip.vision.projector_type", "muse-glimmer-1.5");
+        add_u32("clip.vision.block_count", 1u);
+        add_u32("clip.vision.embedding_length", kD);
+        add_u32("clip.vision.feed_forward_length", kFfn);
+        add_u32("clip.vision.attention.head_count", 2u);
+        add_u32("clip.vision.patch_size", kPatch);
+        add_u32("clip.vision.image_size", 16u);
+        add_u32("clip.vision.spatial_merge_size", kMerge);
+        add_u32("clip.vision.projection_dim", proj_dim);
+        add_f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+        add_f32t("v.patch_embd.weight", {kPatch, kPatch, 3u, kD}, 0.02f);
+        add_f32t("v.position_embd.weight", {kD, 4u}, 0.01f);
+        add_f32t("v.pre_ln.weight", {kD}, 1.0f);
+        add_f32t("v.pre_ln.bias", {kD}, 0.0f);
+        add_f32t("v.post_ln.weight", {kD}, 1.0f);
+        add_f32t("v.post_ln.bias", {kD}, 0.0f);
+        add_f32t("v.blk.0.ln1.weight", {kD}, 1.0f);
+        add_f32t("v.blk.0.ln1.bias", {kD}, 0.0f);
+        add_f32t("v.blk.0.ln2.weight", {kD}, 1.0f);
+        add_f32t("v.blk.0.ln2.bias", {kD}, 0.0f);
+        add_q8("v.blk.0.attn_q.weight", kD, kD);
+        add_q8("v.blk.0.attn_k.weight", kD, kD);
+        add_q8("v.blk.0.attn_v.weight", kD, kD);
+        add_q8("v.blk.0.attn_out.weight", kD, kD);
+        add_q8("v.blk.0.ffn_up.weight", kD, kFfn);
+        add_q8("v.blk.0.ffn_down.weight", kFfn, kD);
+        add_q8("mm.0.weight", kD * kMerge * kMerge, 32u);
+        add_q8("mm.1.weight", 32u, 32u);
+        add_q8("mm.2.weight", 32u, proj_dim);
+
+        std::vector<uint8_t> out = {'G', 'G', 'U', 'F'};
+        push_le(out, uint32_t{3u});
+        push_le(out, static_cast<uint64_t>(tens.size()));
+        push_le(out, static_cast<uint64_t>(kvs.size()));
+        for (const auto& kv : kvs) {
+            push_le(out, static_cast<uint64_t>(kv.k.size()));
+            out.insert(out.end(), kv.k.begin(), kv.k.end());
+            push_le(out, kv.t);
+            out.insert(out.end(), kv.v.begin(), kv.v.end());
+        }
+        uint64_t off = 0u;
+        for (const auto& t : tens) {
+            push_le(out, static_cast<uint64_t>(t.name.size()));
+            out.insert(out.end(), t.name.begin(), t.name.end());
+            push_le(out, static_cast<uint32_t>(t.dims.size()));
+            for (auto d : t.dims) push_le(out, d);
+            push_le(out, t.q);
+            push_le(out, off);
+            off = ((off + t.d.size() + 31u) & ~31ull);
+        }
+        while (out.size() % 32u != 0u) out.push_back(0u);
+        for (const auto& t : tens) {
+            out.insert(out.end(), t.d.begin(), t.d.end());
+            while (out.size() % 32u != 0u) out.push_back(0u);
+        }
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(ofs.good());
+        ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+        ofs.flush();
+    };
+
+    const auto bmp = make_bmp(16u, 16u, 220u, 40u, 80u);
+    const std::string bmp_b64 = b64_enc(bmp);
+    const std::string data_uri = "data:image/bmp;base64," + bmp_b64;
+
+    // 1. Pure protocol multimodal parsing (OpenAI Chat, Anthropic Messages, OpenAI Responses) + rejection of http://
+    {
+        RuntimeConfigSnapshot defaults{};
+        auto r_oai = parse_openai_chat_request(nlohmann::json{
+            {"messages", {{
+                {"role", "user"},
+                {"content", {
+                    {{"type", "image_url"}, {"image_url", {{"url", data_uri}}}},
+                    {{"type", "text"}, {"text", "Describe image"}},
+                }},
+            }}},
+        }, defaults, "m");
+        REQUIRE(r_oai.ok());
+        CHECK(r_oai.value().has_vision_inputs);
+        CHECK(r_oai.value().images.size() == 1u);
+        CHECK(r_oai.value().images[0] == bmp);
+
+        auto r_ant = parse_anthropic_messages_request(nlohmann::json{
+            {"messages", {{
+                {"role", "user"},
+                {"content", {
+                    {{"type", "image"}, {"source", {{"type", "base64"}, {"media_type", "image/bmp"}, {"data", bmp_b64}}}},
+                    {{"type", "text"}, {"text", "What is this?"}},
+                }},
+            }}},
+        }, defaults, "m");
+        REQUIRE(r_ant.ok());
+        CHECK(r_ant.value().has_vision_inputs);
+        CHECK(r_ant.value().images.size() == 1u);
+
+        auto r_ant_url = parse_anthropic_messages_request(nlohmann::json{
+            {"messages", {{
+                {"role", "user"},
+                {"content", {
+                    {{"type", "image"}, {"source", {{"type", "url"}, {"url", data_uri}}}},
+                }},
+            }}},
+        }, defaults, "m");
+        REQUIRE(r_ant_url.ok());
+        CHECK(r_ant_url.value().images.size() == 1u);
+
+        auto r_resp = parse_openai_responses_request(nlohmann::json{
+            {"input", {
+                {{"type", "message"}, {"role", "user"}, {"content", {
+                    {{"type", "input_image"}, {"image_url", data_uri}},
+                    {{"type", "input_text"}, {"text", "Look"}},
+                }}},
+                {{"type", "input_image"}, {"url", data_uri}},
+            }},
+        }, defaults, "m");
+        REQUIRE(r_resp.ok());
+        CHECK(r_resp.value().has_vision_inputs);
+        CHECK(r_resp.value().images.size() == 2u);
+
+        // Reject remote http(s) URLs & malformed image blocks cleanly
+        CHECK_FALSE(parse_openai_chat_request(nlohmann::json{
+            {"messages", {{{"role", "user"}, {"content", {{{"type", "image_url"}, {"image_url", {{"url", "https://evil.example/a.png"}}}}}}}}},
+        }, defaults, "m").ok());
+        CHECK_FALSE(parse_openai_chat_request(nlohmann::json{
+            {"messages", {{{"role", "user"}, {"content", {{{"type", "image_url"}}}}}}},
+        }, defaults, "m").ok());
+        CHECK_FALSE(parse_anthropic_messages_request(nlohmann::json{
+            {"messages", {{{"role", "user"}, {"content", {{{"type", "image"}, {"source", {{"type", "unknown"}}}}}}}}},
+        }, defaults, "m").ok());
+        CHECK_FALSE(parse_anthropic_messages_request(nlohmann::json{
+            {"messages", {{{"role", "user"}, {"content", {{{"type", "image"}}}}}}},
+        }, defaults, "m").ok());
+
+        // ChatML fallback renders <|patch|> for image parts
+        auto chatml = ChatTemplateEngine::create("", "", "");
+        REQUIRE(chatml.ok());
+        auto rendered = chatml.value().render(r_oai.value().chat_input);
+        REQUIRE(rendered.ok());
+        CHECK(rendered.value().find("<|patch|>") != std::string::npos);
+
+        // ModelLoadSpec accepts optional mmproj path
+        auto mls = parse_model_load_spec(nlohmann::json{{"model", "/m.gguf"}, {"mmproj", "/mm.gguf"}});
+        REQUIRE(mls.ok());
+        CHECK(mls.value().mmproj_path == "/mm.gguf");
+        CHECK_FALSE(parse_model_load_spec(nlohmann::json{{"model", "/m.gguf"}, {"mmproj", 123}}).ok());
+    }
+
+    // 2. Embedded Monitor Web UI routes (ON by default) vs --no-webui (404)
+    {
+        CpuServerStartOptions on_opts{};
+        on_opts.enable_webui = true;
+        auto s_on = start_cpu_server_opts("wp1b6_webui_on", on_opts);
+        httplib::Client cli("127.0.0.1", s_on->port);
+        auto r_root = cli.Get("/");
+        auto r_js   = cli.Get("/monitor/app.js");
+        auto r_css  = cli.Get("/monitor/style.css");
+        REQUIRE(r_root != nullptr);
+        REQUIRE(r_js != nullptr);
+        REQUIRE(r_css != nullptr);
+        CHECK(r_root->status == 200);
+        CHECK(r_root->body.find("Valinor Native") != std::string::npos);
+        CHECK(r_js->status == 200);
+        CHECK(r_js->body.find("/api/bench/run") != std::string::npos);
+        CHECK(r_css->status == 200);
+
+        CpuServerStartOptions off_opts{};
+        off_opts.enable_webui = false;
+        auto s_off = start_cpu_server_opts("wp1b6_webui_off", off_opts);
+        httplib::Client cli_off("127.0.0.1", s_off->port);
+        CHECK(cli_off.Get("/")->status == 404);
+        CHECK(cli_off.Get("/monitor/app.js")->status == 404);
+        CHECK(cli_off.Get("/monitor/style.css")->status == 404);
+    }
+
+    // 3. Auth-protected One-Click /api/bench/run + /api/autotune/run + Vision Turn-1/Turn-2 SHA-256 Cache
+    {
+        const auto work_dir = make_temp_dir("wp1b6_vis_bench");
+        const auto mm_path  = work_dir / "tiny_mmproj.gguf";
+        write_tiny_mmproj(mm_path, 64u);
+
+        auto vis = std::make_shared<engine::vision::MuseVisionEncoder>();
+        engine::vision::MuseVisionConfig vcfg{};
+        vcfg.mmproj_path     = mm_path;
+        vcfg.lazy_gpu        = true;
+        vcfg.gpu_ttl_sec     = 3u;
+        vcfg.offload_to_gpu  = false;
+        vcfg.cache_ram_bytes = 8ull * 1024ull * 1024ull;
+        REQUIRE(vis->load(vcfg).ok());
+
+        CpuServerStartOptions opts{};
+        opts.enable_webui             = true;
+        opts.mmproj_path              = mm_path.string();
+        opts.config_dir               = work_dir / "cfg";
+        opts.hidden_size_override     = 64u;
+        opts.vision_encoder           = vis;
+        opts.initial_key_file_content = "sk-wp1b6-secret # admin\n";
+        auto srv = start_cpu_server_opts("wp1b6_full_srv", opts);
+        srv->runner_raw->set_scripted_tokens(encode_script("A red box<|end_of_text|>"));
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(30);
+        const httplib::Headers auth = {{"Authorization", "Bearer sk-wp1b6-secret"}};
+
+        // Auth enforcement on /api/bench/* and /api/autotune/*
+        CHECK(cli.Post("/api/bench/run", "{}", "application/json")->status == 401);
+        CHECK(cli.Get("/api/bench/status")->status == 401);
+        CHECK(cli.Post("/api/autotune/run", "{}", "application/json")->status == 401);
+        CHECK(cli.Get("/api/autotune/status")->status == 401);
+
+        // Pre-image metrics & snapshot checks
+        auto m0 = cli.Get("/metrics");
+        REQUIRE(m0 != nullptr);
+        CHECK(m0->body.find("valinor_vision_encodes_total 0") != std::string::npos);
+        CHECK(m0->body.find("valinor_vision_gpu_resident_bytes 0") != std::string::npos);
+        auto sn0 = cli.Get("/api/snapshot", auth);
+        REQUIRE(sn0 != nullptr);
+        auto sn0_j = nlohmann::json::parse(sn0->body);
+        CHECK(sn0_j["vision_loaded"] == true);
+        CHECK(sn0_j["vision_encodes_total"] == 0);
+
+        // Turn 1 multimodal chat request -> encodes image, injects spans into runner, increments encodes_total
+        const nlohmann::json mm_req{
+            {"model", "Mock-Muse-CPU"},
+            {"max_tokens", 16},
+            {"messages", {{
+                {"role", "user"},
+                {"content", {
+                    {{"type", "image_url"}, {"image_url", {{"url", data_uri}}}},
+                    {{"type", "text"}, {"text", "Describe it"}},
+                }},
+            }}},
+        };
+        auto t1 = cli.Post("/v1/chat/completions", auth, mm_req.dump(), "application/json");
+        REQUIRE(t1 != nullptr);
+        CHECK(t1->status == 200);
+        CHECK(srv->runner_raw->last_image_embedding_spans.load() == 1u);
+        CHECK(srv->runner_raw->last_image_tokens_total.load() == 4u);
+
+        auto sn1 = nlohmann::json::parse(cli.Get("/api/snapshot", auth)->body);
+        CHECK(sn1["vision_encodes_total"] == 1);
+        CHECK(sn1["vision_cache_hits_total"] == 0);
+        CHECK(sn1["vision_gpu_resident_bytes"] == 0);
+
+        // Turn 2 referencing exact same image -> SHA-256 RAM cache hit!
+        auto t2 = cli.Post("/v1/chat/completions", auth, mm_req.dump(), "application/json");
+        REQUIRE(t2 != nullptr);
+        CHECK(t2->status == 200);
+        auto sn2 = nlohmann::json::parse(cli.Get("/api/snapshot", auth)->body);
+        CHECK(sn2["vision_encodes_total"] == 1);
+        CHECK(sn2["vision_cache_hits_total"] == 1);
+
+        // Bad JSON / scale rejected with 400
+        CHECK(cli.Post("/api/bench/run", auth, "not-json", "application/json")->status == 400);
+        CHECK(cli.Post("/api/bench/run", auth, R"({"scale":"bogus"})", "application/json")->status == 400);
+        CHECK(cli.Post("/api/autotune/run", auth, "not-json", "application/json")->status == 400);
+
+        // One-Click Benchmark: POST /api/bench/run -> poll GET /api/bench/status until completed
+        auto br = cli.Post(
+            "/api/bench/run",
+            auth,
+            R"({"scale":"toy","decode_tokens":4,"skip_prefill_sweep":true})",
+            "application/json");
+        REQUIRE(br != nullptr);
+        CHECK(br->status == 202);
+
+        nlohmann::json bst;
+        for (int i = 0; i < 200; ++i) {
+            auto r = cli.Get("/api/bench/status", auth);
+            REQUIRE(r != nullptr);
+            bst = nlohmann::json::parse(r->body);
+            if (bst["status"] != "running") break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(bst["status"] == "completed");
+        CHECK(bst["report"]["summary"]["weighted_decode_tok_s"].get<double>() > 0.0);
+        CHECK(bst["markdown"].get<std::string>().find('|') != std::string::npos);
+
+        // One-Click Auto-Tune: POST /api/autotune/run -> poll GET /api/autotune/status until completed
+        auto tr = cli.Post(
+            "/api/autotune/run",
+            auth,
+            R"({"quick":true,"probe_decode_tokens":2})",
+            "application/json");
+        REQUIRE(tr != nullptr);
+        CHECK(tr->status == 202);
+
+        nlohmann::json tst;
+        for (int i = 0; i < 200; ++i) {
+            auto r = cli.Get("/api/autotune/status", auth);
+            REQUIRE(r != nullptr);
+            tst = nlohmann::json::parse(r->body);
+            if (tst["status"] != "running") break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(tst["status"] == "completed");
+        CHECK(tst["report"]["disk_reloads"] == 0);
+        CHECK(tst["report"]["trials_evaluated"].get<int>() >= 1);
+
+        // Unloaded server rejects bench & autotune with 503
+        CpuServerStartOptions ul_opts{};
+        ul_opts.start_unloaded = true;
+        auto ul_srv = start_cpu_server_opts("wp1b6_unloaded_bench", ul_opts);
+        httplib::Client ul_cli("127.0.0.1", ul_srv->port);
+        CHECK(ul_cli.Post("/api/bench/run", "{}", "application/json")->status == 503);
+        CHECK(ul_cli.Post("/api/autotune/run", "{}", "application/json")->status == 503);
+
+        // Server WITHOUT vision encoder rejects multimodal request cleanly with 400
+        auto no_vis = start_cpu_server("wp1b6_no_vis");
+        httplib::Client nv_cli("127.0.0.1", no_vis->port);
+        CHECK(nv_cli.Post("/v1/chat/completions", mm_req.dump(), "application/json")->status == 400);
+
+        std::error_code ec_w;
+        std::filesystem::remove_all(work_dir, ec_w);
+    }
 }

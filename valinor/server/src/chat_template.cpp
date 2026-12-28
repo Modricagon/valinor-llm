@@ -210,7 +210,13 @@ std::string render_chatml_fallback(const ChatTemplateInput& input, const std::st
                     out += msg["content"].get<std::string>();
                 } else if (msg["content"].is_array()) {
                     for (const auto& part : msg["content"]) {
-                        if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                        if (!part.is_object()) {
+                            continue;
+                        }
+                        const std::string ptype = part.value("type", std::string{});
+                        if (ptype == "image" || ptype == "image_url" || ptype == "input_image") {
+                            out += "<|patch|>";
+                        } else if (part.contains("text") && part["text"].is_string()) {
                             out += part["text"].get<std::string>();
                         }
                     }
