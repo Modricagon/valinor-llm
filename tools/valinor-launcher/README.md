@@ -26,8 +26,11 @@ Lightweight, native desktop configurator, live telemetry monitor, and self-updat
 
 ```bash
 valinor-launcher --headless --ui-host 0.0.0.0 --ui-port 18479
+valinor-launcher --autostart
 valinor-launcher --check-update
 valinor-launcher --update
 valinor-launcher --rollback
 valinor-launcher --self-test
 ```
+
+`--autostart` starts `llama-server` with the last saved profile/configuration. It refuses to run before the launcher has a saved configuration; on first use, open the launcher normally and select a model first.
