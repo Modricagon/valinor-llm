@@ -19,6 +19,30 @@
 #if defined(VALINOR_QUANT_ENABLE_F16) && VALINOR_QUANT_ENABLE_F16
 #include "quants/trait_f16.cuh"
 #endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_K) && VALINOR_QUANT_ENABLE_Q2_K
+#include "quants/trait_q2k.cuh"
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q3_K) && VALINOR_QUANT_ENABLE_Q3_K
+#include "quants/trait_q3k.cuh"
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_0) && VALINOR_QUANT_ENABLE_Q2_0
+#include "quants/trait_q2_0.cuh"
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_0) && VALINOR_QUANT_ENABLE_Q4_0
+#include "quants/trait_q4_0.cuh"
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_0) && VALINOR_QUANT_ENABLE_Q5_0
+#include "quants/trait_q5_0.cuh"
+#endif
+#if defined(VALINOR_QUANT_ENABLE_MXFP4) && VALINOR_QUANT_ENABLE_MXFP4
+#include "quants/trait_mxfp4.cuh"
+#endif
+#if defined(VALINOR_QUANT_ENABLE_NVFP4) && VALINOR_QUANT_ENABLE_NVFP4
+#include "quants/trait_nvfp4.cuh"
+#endif
+#if defined(VALINOR_QUANT_ENABLE_FP8) && VALINOR_QUANT_ENABLE_FP8
+#include "quants/trait_fp8.cuh"
+#endif
 
 namespace valinor::engine::kernels::detail {
 
@@ -84,6 +108,38 @@ __device__ __forceinline__ float dispatch_accum_t1(
 #if defined(VALINOR_QUANT_ENABLE_F16) && VALINOR_QUANT_ENABLE_F16
         case QuantId::F16:
             return accum_single_t1_slice<TraitF16>(w_data, x_f16, K, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane);
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_K) && VALINOR_QUANT_ENABLE_Q2_K
+        case QuantId::Q2_K:
+            return accum_single_t1_slice<TraitQ2K>(w_data, x_f16, K, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane);
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q3_K) && VALINOR_QUANT_ENABLE_Q3_K
+        case QuantId::Q3_K:
+            return accum_single_t1_slice<TraitQ3K>(w_data, x_f16, K, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane);
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_0) && VALINOR_QUANT_ENABLE_Q2_0
+        case QuantId::Q2_0:
+            return accum_single_t1_slice<TraitQ2_0>(w_data, x_f16, K, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane);
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_0) && VALINOR_QUANT_ENABLE_Q4_0
+        case QuantId::Q4_0:
+            return accum_single_t1_slice<TraitQ4_0>(w_data, x_f16, K, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane);
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_0) && VALINOR_QUANT_ENABLE_Q5_0
+        case QuantId::Q5_0:
+            return accum_single_t1_slice<TraitQ5_0>(w_data, x_f16, K, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane);
+#endif
+#if defined(VALINOR_QUANT_ENABLE_MXFP4) && VALINOR_QUANT_ENABLE_MXFP4
+        case QuantId::MXFP4:
+            return accum_single_t1_slice<TraitMXFP4>(w_data, x_f16, K, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane);
+#endif
+#if defined(VALINOR_QUANT_ENABLE_NVFP4) && VALINOR_QUANT_ENABLE_NVFP4
+        case QuantId::NVFP4:
+            return accum_single_t1_slice<TraitNVFP4>(w_data, x_f16, K, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane);
+#endif
+#if defined(VALINOR_QUANT_ENABLE_FP8) && VALINOR_QUANT_ENABLE_FP8
+        case QuantId::FP8:
+            return accum_single_t1_slice<TraitFP8>(w_data, x_f16, K, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane);
 #endif
         default:
             return 0.0f;
@@ -171,6 +227,46 @@ __device__ __forceinline__ void dispatch_accum_wmma(
 #if defined(VALINOR_QUANT_ENABLE_F16) && VALINOR_QUANT_ENABLE_F16
         case QuantId::F16:
             accum_single_wmma_slice<TraitF16>(w_data, x_f16, K, T, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane, acc_top, acc_bot);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_K) && VALINOR_QUANT_ENABLE_Q2_K
+        case QuantId::Q2_K:
+            accum_single_wmma_slice<TraitQ2K>(w_data, x_f16, K, T, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane, acc_top, acc_bot);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q3_K) && VALINOR_QUANT_ENABLE_Q3_K
+        case QuantId::Q3_K:
+            accum_single_wmma_slice<TraitQ3K>(w_data, x_f16, K, T, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane, acc_top, acc_bot);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_0) && VALINOR_QUANT_ENABLE_Q2_0
+        case QuantId::Q2_0:
+            accum_single_wmma_slice<TraitQ2_0>(w_data, x_f16, K, T, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane, acc_top, acc_bot);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_0) && VALINOR_QUANT_ENABLE_Q4_0
+        case QuantId::Q4_0:
+            accum_single_wmma_slice<TraitQ4_0>(w_data, x_f16, K, T, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane, acc_top, acc_bot);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_0) && VALINOR_QUANT_ENABLE_Q5_0
+        case QuantId::Q5_0:
+            accum_single_wmma_slice<TraitQ5_0>(w_data, x_f16, K, T, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane, acc_top, acc_bot);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_MXFP4) && VALINOR_QUANT_ENABLE_MXFP4
+        case QuantId::MXFP4:
+            accum_single_wmma_slice<TraitMXFP4>(w_data, x_f16, K, T, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane, acc_top, acc_bot);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_NVFP4) && VALINOR_QUANT_ENABLE_NVFP4
+        case QuantId::NVFP4:
+            accum_single_wmma_slice<TraitNVFP4>(w_data, x_f16, K, T, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane, acc_top, acc_bot);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_FP8) && VALINOR_QUANT_ENABLE_FP8
+        case QuantId::FP8:
+            accum_single_wmma_slice<TraitFP8>(w_data, x_f16, K, T, n_col_tiles, row_tile, kt_begin, kt_end, wave_id, lane, acc_top, acc_bot);
             return;
 #endif
         default:
@@ -273,6 +369,46 @@ __device__ __forceinline__ void dispatch_accum_prefill_32x64(
 #if defined(VALINOR_QUANT_ENABLE_F16) && VALINOR_QUANT_ENABLE_F16
         case QuantId::F16:
             accum_prefill_32x64_single<TraitF16>(w_data, x_f16, K, T, n_row_tiles, n_col_tiles, pref_n_tile, t_base, wave_id, lane, lds_x, lds_w, acc0, acc1);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_K) && VALINOR_QUANT_ENABLE_Q2_K
+        case QuantId::Q2_K:
+            accum_prefill_32x64_single<TraitQ2K>(w_data, x_f16, K, T, n_row_tiles, n_col_tiles, pref_n_tile, t_base, wave_id, lane, lds_x, lds_w, acc0, acc1);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q3_K) && VALINOR_QUANT_ENABLE_Q3_K
+        case QuantId::Q3_K:
+            accum_prefill_32x64_single<TraitQ3K>(w_data, x_f16, K, T, n_row_tiles, n_col_tiles, pref_n_tile, t_base, wave_id, lane, lds_x, lds_w, acc0, acc1);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_0) && VALINOR_QUANT_ENABLE_Q2_0
+        case QuantId::Q2_0:
+            accum_prefill_32x64_single<TraitQ2_0>(w_data, x_f16, K, T, n_row_tiles, n_col_tiles, pref_n_tile, t_base, wave_id, lane, lds_x, lds_w, acc0, acc1);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_0) && VALINOR_QUANT_ENABLE_Q4_0
+        case QuantId::Q4_0:
+            accum_prefill_32x64_single<TraitQ4_0>(w_data, x_f16, K, T, n_row_tiles, n_col_tiles, pref_n_tile, t_base, wave_id, lane, lds_x, lds_w, acc0, acc1);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_0) && VALINOR_QUANT_ENABLE_Q5_0
+        case QuantId::Q5_0:
+            accum_prefill_32x64_single<TraitQ5_0>(w_data, x_f16, K, T, n_row_tiles, n_col_tiles, pref_n_tile, t_base, wave_id, lane, lds_x, lds_w, acc0, acc1);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_MXFP4) && VALINOR_QUANT_ENABLE_MXFP4
+        case QuantId::MXFP4:
+            accum_prefill_32x64_single<TraitMXFP4>(w_data, x_f16, K, T, n_row_tiles, n_col_tiles, pref_n_tile, t_base, wave_id, lane, lds_x, lds_w, acc0, acc1);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_NVFP4) && VALINOR_QUANT_ENABLE_NVFP4
+        case QuantId::NVFP4:
+            accum_prefill_32x64_single<TraitNVFP4>(w_data, x_f16, K, T, n_row_tiles, n_col_tiles, pref_n_tile, t_base, wave_id, lane, lds_x, lds_w, acc0, acc1);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_FP8) && VALINOR_QUANT_ENABLE_FP8
+        case QuantId::FP8:
+            accum_prefill_32x64_single<TraitFP8>(w_data, x_f16, K, T, n_row_tiles, n_col_tiles, pref_n_tile, t_base, wave_id, lane, lds_x, lds_w, acc0, acc1);
             return;
 #endif
         default:
@@ -507,6 +643,46 @@ __global__ void k_mixed_qkvg_decode_t1(
             run_gemm_decode_t1_body<TraitF16, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
             return;
 #endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_K) && VALINOR_QUANT_ENABLE_Q2_K
+        case QuantId::Q2_K:
+            run_gemm_decode_t1_body<TraitQ2K, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q3_K) && VALINOR_QUANT_ENABLE_Q3_K
+        case QuantId::Q3_K:
+            run_gemm_decode_t1_body<TraitQ3K, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_0) && VALINOR_QUANT_ENABLE_Q2_0
+        case QuantId::Q2_0:
+            run_gemm_decode_t1_body<TraitQ2_0, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_0) && VALINOR_QUANT_ENABLE_Q4_0
+        case QuantId::Q4_0:
+            run_gemm_decode_t1_body<TraitQ4_0, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_0) && VALINOR_QUANT_ENABLE_Q5_0
+        case QuantId::Q5_0:
+            run_gemm_decode_t1_body<TraitQ5_0, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_MXFP4) && VALINOR_QUANT_ENABLE_MXFP4
+        case QuantId::MXFP4:
+            run_gemm_decode_t1_body<TraitMXFP4, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_NVFP4) && VALINOR_QUANT_ENABLE_NVFP4
+        case QuantId::NVFP4:
+            run_gemm_decode_t1_body<TraitNVFP4, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_FP8) && VALINOR_QUANT_ENABLE_FP8
+        case QuantId::FP8:
+            run_gemm_decode_t1_body<TraitFP8, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
         default:
             return;
     }
@@ -552,6 +728,46 @@ __global__ void k_mixed_qkvg_decode_wmma(
 #if defined(VALINOR_QUANT_ENABLE_F16) && VALINOR_QUANT_ENABLE_F16
         case QuantId::F16:
             run_gemm_decode_wmma_body<TraitF16, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.T, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_K) && VALINOR_QUANT_ENABLE_Q2_K
+        case QuantId::Q2_K:
+            run_gemm_decode_wmma_body<TraitQ2K, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.T, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q3_K) && VALINOR_QUANT_ENABLE_Q3_K
+        case QuantId::Q3_K:
+            run_gemm_decode_wmma_body<TraitQ3K, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.T, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_0) && VALINOR_QUANT_ENABLE_Q2_0
+        case QuantId::Q2_0:
+            run_gemm_decode_wmma_body<TraitQ2_0, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.T, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_0) && VALINOR_QUANT_ENABLE_Q4_0
+        case QuantId::Q4_0:
+            run_gemm_decode_wmma_body<TraitQ4_0, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.T, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_0) && VALINOR_QUANT_ENABLE_Q5_0
+        case QuantId::Q5_0:
+            run_gemm_decode_wmma_body<TraitQ5_0, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.T, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_MXFP4) && VALINOR_QUANT_ENABLE_MXFP4
+        case QuantId::MXFP4:
+            run_gemm_decode_wmma_body<TraitMXFP4, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.T, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_NVFP4) && VALINOR_QUANT_ENABLE_NVFP4
+        case QuantId::NVFP4:
+            run_gemm_decode_wmma_body<TraitNVFP4, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.T, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_FP8) && VALINOR_QUANT_ENABLE_FP8
+        case QuantId::FP8:
+            run_gemm_decode_wmma_body<TraitFP8, uint16_t>(w_ptr, x_f16, y_ptr, mat.partials, mat.rows, pack.K, pack.T, pack.n_col_tiles, local_tile, blockIdx.y, pack.split_k, false, lds_red);
             return;
 #endif
         default:
@@ -600,6 +816,46 @@ __global__ void k_mixed_qkvg_prefill_wmma(
 #if defined(VALINOR_QUANT_ENABLE_F16) && VALINOR_QUANT_ENABLE_F16
         case QuantId::F16:
             run_gemm_prefill_wmma_body<TraitF16, uint16_t>(w_ptr, x_f16, y_ptr, mat.rows, pack.K, pack.T, mat.row_tiles, pack.n_col_tiles, local_tile, blockIdx.y, false, lds_x, lds_w);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_K) && VALINOR_QUANT_ENABLE_Q2_K
+        case QuantId::Q2_K:
+            run_gemm_prefill_wmma_body<TraitQ2K, uint16_t>(w_ptr, x_f16, y_ptr, mat.rows, pack.K, pack.T, mat.row_tiles, pack.n_col_tiles, local_tile, blockIdx.y, false, lds_x, lds_w);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q3_K) && VALINOR_QUANT_ENABLE_Q3_K
+        case QuantId::Q3_K:
+            run_gemm_prefill_wmma_body<TraitQ3K, uint16_t>(w_ptr, x_f16, y_ptr, mat.rows, pack.K, pack.T, mat.row_tiles, pack.n_col_tiles, local_tile, blockIdx.y, false, lds_x, lds_w);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_0) && VALINOR_QUANT_ENABLE_Q2_0
+        case QuantId::Q2_0:
+            run_gemm_prefill_wmma_body<TraitQ2_0, uint16_t>(w_ptr, x_f16, y_ptr, mat.rows, pack.K, pack.T, mat.row_tiles, pack.n_col_tiles, local_tile, blockIdx.y, false, lds_x, lds_w);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_0) && VALINOR_QUANT_ENABLE_Q4_0
+        case QuantId::Q4_0:
+            run_gemm_prefill_wmma_body<TraitQ4_0, uint16_t>(w_ptr, x_f16, y_ptr, mat.rows, pack.K, pack.T, mat.row_tiles, pack.n_col_tiles, local_tile, blockIdx.y, false, lds_x, lds_w);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_0) && VALINOR_QUANT_ENABLE_Q5_0
+        case QuantId::Q5_0:
+            run_gemm_prefill_wmma_body<TraitQ5_0, uint16_t>(w_ptr, x_f16, y_ptr, mat.rows, pack.K, pack.T, mat.row_tiles, pack.n_col_tiles, local_tile, blockIdx.y, false, lds_x, lds_w);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_MXFP4) && VALINOR_QUANT_ENABLE_MXFP4
+        case QuantId::MXFP4:
+            run_gemm_prefill_wmma_body<TraitMXFP4, uint16_t>(w_ptr, x_f16, y_ptr, mat.rows, pack.K, pack.T, mat.row_tiles, pack.n_col_tiles, local_tile, blockIdx.y, false, lds_x, lds_w);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_NVFP4) && VALINOR_QUANT_ENABLE_NVFP4
+        case QuantId::NVFP4:
+            run_gemm_prefill_wmma_body<TraitNVFP4, uint16_t>(w_ptr, x_f16, y_ptr, mat.rows, pack.K, pack.T, mat.row_tiles, pack.n_col_tiles, local_tile, blockIdx.y, false, lds_x, lds_w);
+            return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_FP8) && VALINOR_QUANT_ENABLE_FP8
+        case QuantId::FP8:
+            run_gemm_prefill_wmma_body<TraitFP8, uint16_t>(w_ptr, x_f16, y_ptr, mat.rows, pack.K, pack.T, mat.row_tiles, pack.n_col_tiles, local_tile, blockIdx.y, false, lds_x, lds_w);
             return;
 #endif
         default:

@@ -536,7 +536,7 @@ core::Result<uint64_t> DFlash2Drafter::estimate_required_dynamic_pool_bytes(
             return core::Status::Ok();
         }
         const auto q = kernels::quant_id_from_gguf(ti->quant_type);
-        if (!kernels::is_m1_active_quant(q)) {
+        if (!kernels::is_implemented_quant(q)) {
             return core::Status::Error(core::ErrorCode::UnsupportedFormat, "DFlash2 unsupported quant on " + std::string(name));
         }
         w_bytes += align_up_256_u64(kernels::repacked_matrix_bytes(q, rows, cols));
@@ -822,7 +822,7 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
             return core::Status::Ok();
         }
         const auto q = kernels::quant_id_from_gguf(ti->quant_type);
-        if (!kernels::is_m1_active_quant(q) || !kernels::is_quant_compiled(q)) {
+        if (!kernels::is_implemented_quant(q) || !kernels::is_quant_compiled(q)) {
             return core::Status::Error(core::ErrorCode::UnsupportedFormat, "DFlash2 uncompiled quant on " + std::string(name));
         }
         out_ts.offset  = w_cur;

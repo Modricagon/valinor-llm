@@ -16,40 +16,42 @@ struct QuantDescriptor {
     uint32_t            block_bytes;
     RepackedTileGeometry tile_geom;
     bool                m1_active;
+    bool                implemented;
 };
 
 constexpr QuantDescriptor kQuantTable[kNumActiveTierAQuants] = {
     // M1 Active 6 quants (exact 128B-aligned 32x256 tile geometry)
-    {QuantId::Q4_K,    core::GgufQuantType::Q4_K,    "Q4_K",    256, 144, {512,  4096,  4608},  true},
-    {QuantId::Q5_K,    core::GgufQuantType::Q5_K,    "Q5_K",    256, 176, {512,  5120,  5632},  true},
-    {QuantId::Q6_K,    core::GgufQuantType::Q6_K,    "Q6_K",    256, 210, {640,  6144,  6784},  true},
-    {QuantId::Q8_0,    core::GgufQuantType::Q8_0,    "Q8_0",    32,  34,  {512,  8192,  8704},  true},
-    {QuantId::BF16,    core::GgufQuantType::BF16,    "BF16",    1,   2,   {0,    16384, 16384}, true},
-    {QuantId::F16,     core::GgufQuantType::F16,     "F16",     1,   2,   {0,    16384, 16384}, true},
-    // Remaining active Tier-A formats (M1B+ plugins)
-    {QuantId::Q2_K,    core::GgufQuantType::Q2_K,    "Q2_K",    256, 84,  {640,  2048,  2688},  false},
-    {QuantId::Q3_K,    core::GgufQuantType::Q3_K,    "Q3_K",    256, 110, {512,  3072,  3584},  false},
-    {QuantId::Q2_0,    core::GgufQuantType::Q2_0,    "Q2_0",    32,  10,  {512,  2048,  2560},  false},
-    {QuantId::Q4_0,    core::GgufQuantType::Q4_0,    "Q4_0",    32,  18,  {512,  4096,  4608},  false},
-    {QuantId::Q5_0,    core::GgufQuantType::Q5_0,    "Q5_0",    32,  22,  {512,  5120,  5632},  false},
-    {QuantId::MXFP4,   core::GgufQuantType::MXFP4,   "MXFP4",   32,  17,  {256,  4096,  4352},  false},
-    {QuantId::NVFP4,   core::GgufQuantType::NVFP4,   "NVFP4",   16,  9,   {512,  4096,  4608},  false},
-    {QuantId::FP8,     core::GgufQuantType::FP8,     "FP8",     1,   1,   {0,    8192,  8192},  false},
-    {QuantId::IQ2_XXS, core::GgufQuantType::IQ2_XXS, "IQ2_XXS", 256, 66,  {128,  2048,  2176},  false},
-    {QuantId::IQ2_XS,  core::GgufQuantType::IQ2_XS,  "IQ2_XS",  256, 74,  {384,  2048,  2432},  false},
-    {QuantId::IQ2_S,   core::GgufQuantType::IQ2_S,   "IQ2_S",   256, 82,  {384,  2304,  2688},  false},
-    {QuantId::IQ2_M,   core::GgufQuantType::IQ2_M,   "IQ2_M",   256, 82,  {384,  2304,  2688},  false},
-    {QuantId::IQ3_XXS, core::GgufQuantType::IQ3_XXS, "IQ3_XXS", 256, 98,  {128,  3072,  3200},  false},
-    {QuantId::IQ3_XS,  core::GgufQuantType::IQ3_XS,  "IQ3_XS",  256, 102, {256,  3072,  3328},  false},
-    {QuantId::IQ3_S,   core::GgufQuantType::IQ3_S,   "IQ3_S",   256, 110, {256,  3328,  3584},  false},
-    {QuantId::IQ3_K,   core::GgufQuantType::IQ3_K,   "IQ3_K",   256, 110, {256,  3328,  3584},  false},
-    {QuantId::IQ3_KS,  core::GgufQuantType::IQ3_KS,  "IQ3_KS",  256, 102, {256,  3072,  3328},  false},
-    {QuantId::IQ4_NL,  core::GgufQuantType::IQ4_NL,  "IQ4_NL",  32,  18,  {512,  4096,  4608},  false},
-    {QuantId::IQ4_XS,  core::GgufQuantType::IQ4_XS,  "IQ4_XS",  256, 136, {256,  4096,  4352},  false},
-    {QuantId::IQ4_K,   core::GgufQuantType::IQ4_K,   "IQ4_K",   256, 144, {512,  4096,  4608},  false},
-    {QuantId::IQ4_KS,  core::GgufQuantType::IQ4_KS,  "IQ4_KS",  256, 136, {256,  4096,  4352},  false},
-    {QuantId::IQ5_K,   core::GgufQuantType::IQ5_K,   "IQ5_K",   256, 176, {512,  5120,  5632},  false},
-    {QuantId::IQ6_K,   core::GgufQuantType::IQ6_K,   "IQ6_K",   256, 210, {640,  6144,  6784},  false},
+    {QuantId::Q4_K,    core::GgufQuantType::Q4_K,    "Q4_K",    256, 144, {512,  4096,  4608},  true,  true},
+    {QuantId::Q5_K,    core::GgufQuantType::Q5_K,    "Q5_K",    256, 176, {512,  5120,  5632},  true,  true},
+    {QuantId::Q6_K,    core::GgufQuantType::Q6_K,    "Q6_K",    256, 210, {640,  6144,  6784},  true,  true},
+    {QuantId::Q8_0,    core::GgufQuantType::Q8_0,    "Q8_0",    32,  34,  {512,  8192,  8704},  true,  true},
+    {QuantId::BF16,    core::GgufQuantType::BF16,    "BF16",    1,   2,   {0,    16384, 16384}, true,  true},
+    {QuantId::F16,     core::GgufQuantType::F16,     "F16",     1,   2,   {0,    16384, 16384}, true,  true},
+    // WP 1B.1A 8 Standard / FP / K Tier-A plugins (exact 128B-aligned 32x256 tile geometry)
+    {QuantId::Q2_K,    core::GgufQuantType::Q2_K,    "Q2_K",    256, 84,  {640,  2048,  2688},  false, true},
+    {QuantId::Q3_K,    core::GgufQuantType::Q3_K,    "Q3_K",    256, 110, {512,  3072,  3584},  false, true},
+    {QuantId::Q2_0,    core::GgufQuantType::Q2_0,    "Q2_0",    64,  18,  {256,  2048,  2304},  false, true},
+    {QuantId::Q4_0,    core::GgufQuantType::Q4_0,    "Q4_0",    32,  18,  {512,  4096,  4608},  false, true},
+    {QuantId::Q5_0,    core::GgufQuantType::Q5_0,    "Q5_0",    32,  22,  {512,  5120,  5632},  false, true},
+    {QuantId::MXFP4,   core::GgufQuantType::MXFP4,   "MXFP4",   32,  17,  {256,  4096,  4352},  false, true},
+    {QuantId::NVFP4,   core::GgufQuantType::NVFP4,   "NVFP4",   64,  36,  {512,  4096,  4608},  false, true},
+    {QuantId::FP8,     core::GgufQuantType::FP8,     "FP8",     1,   1,   {0,    8192,  8192},  false, true},
+    // WP 1B.1B Remaining active Tier-A IQ* plugins
+    {QuantId::IQ2_XXS, core::GgufQuantType::IQ2_XXS, "IQ2_XXS", 256, 66,  {128,  2048,  2176},  false, false},
+    {QuantId::IQ2_XS,  core::GgufQuantType::IQ2_XS,  "IQ2_XS",  256, 74,  {384,  2048,  2432},  false, false},
+    {QuantId::IQ2_S,   core::GgufQuantType::IQ2_S,   "IQ2_S",   256, 82,  {384,  2304,  2688},  false, false},
+    {QuantId::IQ2_M,   core::GgufQuantType::IQ2_M,   "IQ2_M",   256, 86,  {384,  2304,  2688},  false, false},
+    {QuantId::IQ3_XXS, core::GgufQuantType::IQ3_XXS, "IQ3_XXS", 256, 98,  {128,  3072,  3200},  false, false},
+    {QuantId::IQ3_XS,  core::GgufQuantType::IQ3_XS,  "IQ3_XS",  256, 104, {256,  3072,  3328},  false, false},
+    {QuantId::IQ3_S,   core::GgufQuantType::IQ3_S,   "IQ3_S",   256, 110, {256,  3328,  3584},  false, false},
+    {QuantId::IQ3_K,   core::GgufQuantType::IQ3_K,   "IQ3_K",   256, 110, {256,  3328,  3584},  false, false},
+    {QuantId::IQ3_KS,  core::GgufQuantType::IQ3_KS,  "IQ3_KS",  256, 102, {256,  3072,  3328},  false, false},
+    {QuantId::IQ4_NL,  core::GgufQuantType::IQ4_NL,  "IQ4_NL",  32,  18,  {512,  4096,  4608},  false, false},
+    {QuantId::IQ4_XS,  core::GgufQuantType::IQ4_XS,  "IQ4_XS",  256, 136, {256,  4096,  4352},  false, false},
+    {QuantId::IQ4_K,   core::GgufQuantType::IQ4_K,   "IQ4_K",   256, 144, {512,  4096,  4608},  false, false},
+    {QuantId::IQ4_KS,  core::GgufQuantType::IQ4_KS,  "IQ4_KS",  256, 136, {256,  4096,  4352},  false, false},
+    {QuantId::IQ5_K,   core::GgufQuantType::IQ5_K,   "IQ5_K",   256, 176, {512,  5120,  5632},  false, false},
+    {QuantId::IQ6_K,   core::GgufQuantType::IQ6_K,   "IQ6_K",   256, 210, {640,  6144,  6784},  false, false},
 };
 
 consteval bool verify_table_invariants() noexcept {
@@ -123,6 +125,11 @@ bool is_valid_quant_id(QuantId quant) noexcept {
 bool is_m1_active_quant(QuantId quant) noexcept {
     const auto* desc = find_descriptor(quant);
     return desc != nullptr && desc->m1_active;
+}
+
+bool is_implemented_quant(QuantId quant) noexcept {
+    const auto* desc = find_descriptor(quant);
+    return desc != nullptr && desc->implemented;
 }
 
 std::string_view weight_layout_name(WeightLayout layout) noexcept {

@@ -61,6 +61,24 @@ inline constexpr std::array<QuantId, 6> kM1ActiveQuants = {
     QuantId::F16,
 };
 
+// All 14 currently implemented Tier-A QuantTrait<Q> plugins (M1 6 + WP 1B.1A 8).
+inline constexpr std::array<QuantId, 14> kImplementedQuants = {
+    QuantId::Q4_K,
+    QuantId::Q5_K,
+    QuantId::Q6_K,
+    QuantId::Q8_0,
+    QuantId::BF16,
+    QuantId::F16,
+    QuantId::Q2_K,
+    QuantId::Q3_K,
+    QuantId::Q2_0,
+    QuantId::Q4_0,
+    QuantId::Q5_0,
+    QuantId::MXFP4,
+    QuantId::NVFP4,
+    QuantId::FP8,
+};
+
 inline constexpr std::array<QuantId, kNumActiveTierAQuants> kAllTierAQuantIds = {
     QuantId::Q4_K,    QuantId::Q5_K,    QuantId::Q6_K,    QuantId::Q8_0,
     QuantId::BF16,    QuantId::F16,     QuantId::Q2_K,    QuantId::Q3_K,
@@ -103,6 +121,7 @@ struct RepackedTileGeometry {
 [[nodiscard]] QuantId             parse_quant_id(std::string_view name) noexcept;
 [[nodiscard]] bool                is_valid_quant_id(QuantId quant) noexcept;
 [[nodiscard]] bool                is_m1_active_quant(QuantId quant) noexcept;
+[[nodiscard]] bool                is_implemented_quant(QuantId quant) noexcept;
 [[nodiscard]] std::string_view    weight_layout_name(WeightLayout layout) noexcept;
 
 // Canonical 32x256 repacked tile geometry & raw GGUF row geometry (Zone 1)

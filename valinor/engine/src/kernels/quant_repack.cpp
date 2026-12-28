@@ -1,4 +1,5 @@
 #include "valinor/engine/kernels/quant_repack.hpp"
+#include "valinor/engine/kernels/kv_layout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -117,6 +118,359 @@ void dequant_q6k_block(const uint8_t* blk, float* dst) noexcept {
             out[l + 32] = d * static_cast<float>(sc_p[is + 2]) * static_cast<float>(q2);
             out[l + 64] = d * static_cast<float>(sc_p[is + 4]) * static_cast<float>(q3);
             out[l + 96] = d * static_cast<float>(sc_p[is + 6]) * static_cast<float>(q4);
+        }
+    }
+}
+
+// Doubled OCP E2M1 FP4 LUT shared by MXFP4 and NVFP4.
+// Exact E2M1 = {0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, -6};
+// paired with half-scale (e8m0_to_f32_half / ue4m3_to_f32_half) for exact FP32 reconstruction.
+inline constexpr int8_t kFp4E2M1Doubled[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12,
+};
+
+// Public GGUF Q3_K 12-byte packed 6-bit scale unpacking (16 signed scales in [-32, 31]).
+inline void unpack_q3k_scales(const uint8_t scales[12], int8_t out_sc[16]) noexcept {
+    const uint32_t w0 = read_le32(scales + 0u);
+    const uint32_t w1 = read_le32(scales + 4u);
+    const uint32_t w2 = read_le32(scales + 8u);
+    const uint32_t words[4] = {
+        (w0 & 0x0F0F0F0Fu) | ((w2 & 0x03030303u) << 4u),
+        (w1 & 0x0F0F0F0Fu) | (((w2 >> 2u) & 0x03030303u) << 4u),
+        ((w0 >> 4u) & 0x0F0F0F0Fu) | (((w2 >> 4u) & 0x03030303u) << 4u),
+        ((w1 >> 4u) & 0x0F0F0F0Fu) | (((w2 >> 6u) & 0x03030303u) << 4u),
+    };
+    for (uint32_t i = 0; i < 16u; ++i) {
+        const uint32_t u6 = (words[i >> 2u] >> ((i & 3u) * 8u)) & 0x3Fu;
+        out_sc[i] = static_cast<int8_t>(static_cast<int32_t>(u6) - 32);
+    }
+}
+
+void dequant_q2k_block(const uint8_t* blk, float* dst) noexcept {
+    const uint8_t* scales = blk;
+    const uint8_t* qs     = blk + 16u;
+    const float    d      = f16_to_f32(read_le16(blk + 80u));
+    const float    dmin   = f16_to_f32(read_le16(blk + 82u));
+
+    for (uint32_t h = 0; h < 2u; ++h) {
+        const uint8_t* q_half = qs + 32u * h;
+        for (uint32_t g = 0; g < 4u; ++g) {
+            const uint32_t sb    = h * 4u + g;
+            const uint32_t shift = g * 2u;
+            const float    ds0   = d * static_cast<float>(scales[2u * sb] & 0x0Fu);
+            const float    dm0   = dmin * static_cast<float>(scales[2u * sb] >> 4u);
+            const float    ds1   = d * static_cast<float>(scales[2u * sb + 1u] & 0x0Fu);
+            const float    dm1   = dmin * static_cast<float>(scales[2u * sb + 1u] >> 4u);
+            float*         out   = dst + sb * 32u;
+            for (uint32_t l = 0; l < 16u; ++l) {
+                const uint32_t q0 = (q_half[l] >> shift) & 3u;
+                const uint32_t q1 = (q_half[16u + l] >> shift) & 3u;
+                out[l]       = std::fma(ds0, static_cast<float>(q0), -dm0);
+                out[16u + l] = std::fma(ds1, static_cast<float>(q1), -dm1);
+            }
+        }
+    }
+}
+
+void dequant_q3k_block(const uint8_t* blk, float* dst) noexcept {
+    const uint8_t* hmask = blk;
+    const uint8_t* qs    = blk + 32u;
+    int8_t         sc[16];
+    unpack_q3k_scales(blk + 96u, sc);
+    const float    d     = f16_to_f32(read_le16(blk + 108u));
+
+    for (uint32_t h = 0; h < 2u; ++h) {
+        const uint8_t* q_half = qs + 32u * h;
+        for (uint32_t g = 0; g < 4u; ++g) {
+            const uint32_t sb    = h * 4u + g;
+            const uint32_t shift = g * 2u;
+            const uint8_t  hbit  = static_cast<uint8_t>(1u << sb);
+            const float    ds0   = d * static_cast<float>(sc[2u * sb]);
+            const float    ds1   = d * static_cast<float>(sc[2u * sb + 1u]);
+            float*         out   = dst + sb * 32u;
+            for (uint32_t l = 0; l < 16u; ++l) {
+                const uint32_t lo0 = (q_half[l] >> shift) & 3u;
+                const uint32_t hi0 = (hmask[l] & hbit) ? 4u : 0u;
+                const int32_t  q0  = static_cast<int32_t>(lo0 | hi0) - 4;
+                out[l]             = ds0 * static_cast<float>(q0);
+
+                const uint32_t lo1 = (q_half[16u + l] >> shift) & 3u;
+                const uint32_t hi1 = (hmask[16u + l] & hbit) ? 4u : 0u;
+                const int32_t  q1  = static_cast<int32_t>(lo1 | hi1) - 4;
+                out[16u + l]       = ds1 * static_cast<float>(q1);
+            }
+        }
+    }
+}
+
+void dequant_q2_0_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d  = f16_to_f32(read_le16(blk));
+    const uint8_t* qs = blk + 2u;
+    for (uint32_t j = 0; j < 64u; ++j) {
+        const uint32_t q = (qs[j >> 2u] >> (2u * (j & 3u))) & 3u;
+        dst[j] = d * static_cast<float>(static_cast<int32_t>(q) - 1);
+    }
+}
+
+void dequant_q4_0_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d  = f16_to_f32(read_le16(blk));
+    const uint8_t* qs = blk + 2u;
+    for (uint32_t l = 0; l < 16u; ++l) {
+        const int32_t q0 = static_cast<int32_t>(qs[l] & 0x0Fu) - 8;
+        const int32_t q1 = static_cast<int32_t>(qs[l] >> 4u) - 8;
+        dst[l]       = d * static_cast<float>(q0);
+        dst[16u + l] = d * static_cast<float>(q1);
+    }
+}
+
+void dequant_q5_0_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d  = f16_to_f32(read_le16(blk));
+    const uint32_t qh = read_le32(blk + 2u);
+    const uint8_t* qs = blk + 6u;
+    for (uint32_t l = 0; l < 16u; ++l) {
+        const uint32_t q0 = (qs[l] & 0x0Fu) | (((qh >> l) & 1u) << 4u);
+        const uint32_t q1 = (qs[l] >> 4u) | (((qh >> (16u + l)) & 1u) << 4u);
+        dst[l]       = d * static_cast<float>(static_cast<int32_t>(q0) - 16);
+        dst[16u + l] = d * static_cast<float>(static_cast<int32_t>(q1) - 16);
+    }
+}
+
+void dequant_mxfp4_block(const uint8_t* blk, float* dst) noexcept {
+    const float    d_half = e8m0_to_f32_half(blk[0]);
+    const uint8_t* qs     = blk + 1u;
+    for (uint32_t l = 0; l < 16u; ++l) {
+        dst[l]       = d_half * static_cast<float>(kFp4E2M1Doubled[qs[l] & 0x0Fu]);
+        dst[16u + l] = d_half * static_cast<float>(kFp4E2M1Doubled[qs[l] >> 4u]);
+    }
+}
+
+void dequant_nvfp4_block(const uint8_t* blk, float* dst) noexcept {
+    const uint8_t* d  = blk;
+    const uint8_t* qs = blk + 4u;
+    for (uint32_t s = 0; s < 4u; ++s) {
+        const float    d_half = ue4m3_to_f32_half(d[s]);
+        const uint8_t* qs_s   = qs + s * 8u;
+        float*         out    = dst + s * 16u;
+        for (uint32_t l = 0; l < 8u; ++l) {
+            out[l]      = d_half * static_cast<float>(kFp4E2M1Doubled[qs_s[l] & 0x0Fu]);
+            out[8u + l] = d_half * static_cast<float>(kFp4E2M1Doubled[qs_s[l] >> 4u]);
+        }
+    }
+}
+
+// Helper to repack 16 split-half GGUF nibble bytes (low -> 0..15, high -> 16..31)
+// into 16 linear-K nibble bytes (dst[i] = q[2*i] | (q[2*i+1] << 4)).
+inline void pack_split32_nibbles_linear(const uint8_t* qs_split, uint8_t* dst_linear) noexcept {
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const uint8_t lo0 = static_cast<uint8_t>(qs_split[2u * i] & 0x0Fu);
+        const uint8_t lo1 = static_cast<uint8_t>(qs_split[2u * i + 1u] & 0x0Fu);
+        dst_linear[i] = static_cast<uint8_t>(lo0 | (lo1 << 4u));
+
+        const uint8_t hi0 = static_cast<uint8_t>(qs_split[2u * i] >> 4u);
+        const uint8_t hi1 = static_cast<uint8_t>(qs_split[2u * i + 1u] >> 4u);
+        dst_linear[8u + i] = static_cast<uint8_t>(hi0 | (hi1 << 4u));
+    }
+}
+
+void repack_row_into_tile_q2k(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header slab (640B): 32 x 4B [d_f16, dmin_f16] (128B) + 32 x 16B scales[16] (512B)
+    std::memcpy(tile + lane * 4u, blk + 80u, 4u);
+    std::memcpy(tile + 128u + lane * 16u, blk, 16u);
+
+    // Payload slab (2048B @ offset 640): 8 sub-blocks of 32 cols x 32 lanes x 8B (uint2: 32 x 2-bit linear-K)
+    const uint8_t* qs      = blk + 16u;
+    uint8_t*       payload = tile + 640u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        const uint32_t h      = sb >> 2u;
+        const uint32_t g      = sb & 3u;
+        const uint32_t shift  = g * 2u;
+        const uint8_t* q_half = qs + 32u * h;
+        uint32_t       w0     = 0u;
+        uint32_t       w1     = 0u;
+        for (uint32_t l = 0; l < 16u; ++l) {
+            w0 |= ((static_cast<uint32_t>(q_half[l] >> shift) & 3u) << (2u * l));
+            w1 |= ((static_cast<uint32_t>(q_half[16u + l] >> shift) & 3u) << (2u * l));
+        }
+        uint8_t* dst = payload + (sb * 32u + lane) * 8u;
+        write_le32(dst + 0u, w0);
+        write_le32(dst + 4u, w1);
+    }
+}
+
+void repack_row_into_tile_q3k(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
+    // Header slab (512B): 16B per lane [d_f16 (2B), 0 (2B), scales[12] (12B)]
+    uint8_t* hdr = tile + lane * 16u;
+    hdr[0] = blk[108u];
+    hdr[1] = blk[109u];
+    hdr[2] = 0u;
+    hdr[3] = 0u;
+    std::memcpy(hdr + 4u, blk + 96u, 12u);
+
+    // Payload slab (3072B @ offset 512):
+    //   ql_slab[8][32] x 8B (2048B @ offset 512)
+    //   qh_slab[8][32] x 4B (1024B @ offset 2560)
+    const uint8_t* hmask   = blk;
+    const uint8_t* qs      = blk + 32u;
+    uint8_t*       ql_slab = tile + 512u;
+    uint8_t*       qh_slab = tile + 512u + 2048u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        const uint32_t h      = sb >> 2u;
+        const uint32_t g      = sb & 3u;
+        const uint32_t shift  = g * 2u;
+        const uint8_t* q_half = qs + 32u * h;
+        uint32_t       w0     = 0u;
+        uint32_t       w1     = 0u;
+        uint32_t       hm     = 0u;
+        for (uint32_t l = 0; l < 16u; ++l) {
+            w0 |= ((static_cast<uint32_t>(q_half[l] >> shift) & 3u) << (2u * l));
+            w1 |= ((static_cast<uint32_t>(q_half[16u + l] >> shift) & 3u) << (2u * l));
+            hm |= (((static_cast<uint32_t>(hmask[l]) >> sb) & 1u) << l);
+            hm |= (((static_cast<uint32_t>(hmask[16u + l]) >> sb) & 1u) << (16u + l));
+        }
+        uint8_t* dst_ql = ql_slab + (sb * 32u + lane) * 8u;
+        write_le32(dst_ql + 0u, w0);
+        write_le32(dst_ql + 4u, w1);
+        write_le32(qh_slab + (sb * 32u + lane) * 4u, hm);
+    }
+}
+
+void repack_row_into_tile_q2_0(
+    const uint8_t* row_src,
+    uint32_t col_start,
+    uint32_t cols,
+    uint8_t* tile,
+    uint32_t lane) noexcept {
+    // Header slab (256B): 4 x uint16 d_f16 (8B per lane)
+    // Payload slab (2048B @ offset 256): 8 sub-blocks of 32 cols x 32 lanes x 8B (linear-K 2-bit)
+    uint8_t* hdr     = tile + lane * 8u;
+    uint8_t* payload = tile + 256u;
+    for (uint32_t b64 = 0; b64 < 4u; ++b64) {
+        const uint32_t k_blk = col_start + b64 * 64u;
+        if (k_blk < cols) {
+            const uint8_t* blk = row_src + (k_blk / 64u) * 18u;
+            hdr[2u * b64]      = blk[0];
+            hdr[2u * b64 + 1u] = blk[1];
+            std::memcpy(payload + ((2u * b64) * 32u + lane) * 8u, blk + 2u, 8u);
+            std::memcpy(payload + ((2u * b64 + 1u) * 32u + lane) * 8u, blk + 10u, 8u);
+        }
+    }
+}
+
+void repack_row_into_tile_q4_0(
+    const uint8_t* row_src,
+    uint32_t col_start,
+    uint32_t cols,
+    uint8_t* tile,
+    uint32_t lane) noexcept {
+    // Header slab (512B): 8 x uint16 d_f16 (16B per lane)
+    // Payload slab (4096B @ offset 512): 8 sub-blocks x 32 lanes x 16B (linear-K nibbles)
+    uint8_t* hdr     = tile + lane * 16u;
+    uint8_t* payload = tile + 512u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        const uint32_t k_blk = col_start + sb * 32u;
+        if (k_blk < cols) {
+            const uint8_t* blk = row_src + (k_blk / 32u) * 18u;
+            hdr[2u * sb]      = blk[0];
+            hdr[2u * sb + 1u] = blk[1];
+            pack_split32_nibbles_linear(blk + 2u, payload + (sb * 32u + lane) * 16u);
+        }
+    }
+}
+
+void repack_row_into_tile_q5_0(
+    const uint8_t* row_src,
+    uint32_t col_start,
+    uint32_t cols,
+    uint8_t* tile,
+    uint32_t lane) noexcept {
+    // Header slab (512B): 8 x uint16 d_f16 (16B per lane)
+    // Payload slab (5120B @ offset 512): qs[8][32] x 16B (4096B) + qh[8][32] x 4B (1024B)
+    uint8_t* hdr     = tile + lane * 16u;
+    uint8_t* qs_slab = tile + 512u;
+    uint8_t* qh_slab = tile + 512u + 4096u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        const uint32_t k_blk = col_start + sb * 32u;
+        if (k_blk < cols) {
+            const uint8_t* blk = row_src + (k_blk / 32u) * 22u;
+            hdr[2u * sb]      = blk[0];
+            hdr[2u * sb + 1u] = blk[1];
+            std::memcpy(qh_slab + (sb * 32u + lane) * 4u, blk + 2u, 4u);
+            pack_split32_nibbles_linear(blk + 6u, qs_slab + (sb * 32u + lane) * 16u);
+        }
+    }
+}
+
+void repack_row_into_tile_mxfp4(
+    const uint8_t* row_src,
+    uint32_t col_start,
+    uint32_t cols,
+    uint8_t* tile,
+    uint32_t lane) noexcept {
+    // Header slab (256B): 8 x uint8 e8m0 (8B per lane)
+    // Payload slab (4096B @ offset 256): 8 sub-blocks x 32 lanes x 16B (linear-K E2M1 nibbles)
+    uint8_t* hdr     = tile + lane * 8u;
+    uint8_t* payload = tile + 256u;
+    for (uint32_t sb = 0; sb < 8u; ++sb) {
+        const uint32_t k_blk = col_start + sb * 32u;
+        if (k_blk < cols) {
+            const uint8_t* blk = row_src + (k_blk / 32u) * 17u;
+            hdr[sb] = blk[0];
+            pack_split32_nibbles_linear(blk + 1u, payload + (sb * 32u + lane) * 16u);
+        }
+    }
+}
+
+void repack_row_into_tile_nvfp4(
+    const uint8_t* row_src,
+    uint32_t col_start,
+    uint32_t cols,
+    uint8_t* tile,
+    uint32_t lane) noexcept {
+    // Header slab (512B): 16 x uint8 ue4m3 scales (16B per lane)
+    // Payload slab (4096B @ offset 512): 8 pairs of 16-elem sub-blocks x 32 lanes x 16B (linear-K nibbles)
+    uint8_t* hdr     = tile + lane * 16u;
+    uint8_t* payload = tile + 512u;
+    for (uint32_t b64 = 0; b64 < 4u; ++b64) {
+        const uint32_t k_blk = col_start + b64 * 64u;
+        if (k_blk < cols) {
+            const uint8_t* blk = row_src + (k_blk / 64u) * 36u;
+            std::memcpy(hdr + b64 * 4u, blk, 4u);
+            for (uint32_t p = 0; p < 2u; ++p) {
+                const uint32_t pair = b64 * 2u + p;
+                uint8_t* dst = payload + (pair * 32u + lane) * 16u;
+                for (uint32_t half = 0; half < 2u; ++half) {
+                    const uint8_t* qs_s  = blk + 4u + (p * 2u + half) * 8u;
+                    uint8_t*       dst_s = dst + half * 8u;
+                    for (uint32_t i = 0; i < 4u; ++i) {
+                        const uint8_t lo0 = static_cast<uint8_t>(qs_s[2u * i] & 0x0Fu);
+                        const uint8_t lo1 = static_cast<uint8_t>(qs_s[2u * i + 1u] & 0x0Fu);
+                        dst_s[i] = static_cast<uint8_t>(lo0 | (lo1 << 4u));
+
+                        const uint8_t hi0 = static_cast<uint8_t>(qs_s[2u * i] >> 4u);
+                        const uint8_t hi1 = static_cast<uint8_t>(qs_s[2u * i + 1u] >> 4u);
+                        dst_s[4u + i] = static_cast<uint8_t>(hi0 | (hi1 << 4u));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void repack_row_into_tile_fp8(
+    const uint8_t* row_src,
+    uint32_t col_start,
+    uint32_t cols,
+    uint8_t* tile,
+    uint32_t lane) noexcept {
+    // Header slab (0B). Payload slab (8192B): 16 chunks x 32 lanes x 16B (16 x FP8 E4M3FN bytes)
+    for (uint32_t c = 0; c < 16u; ++c) {
+        uint8_t* dst = tile + (c * 32u + lane) * 16u;
+        const uint32_t k0 = col_start + c * 16u;
+        if (k0 + 16u <= cols) {
+            std::memcpy(dst, row_src + k0, 16u);
+        } else if (k0 < cols) {
+            std::memcpy(dst, row_src + k0, cols - k0);
         }
     }
 }
@@ -375,15 +729,39 @@ uint16_t f32_to_bf16(float value) noexcept {
     return static_cast<uint16_t>((f + rounding_bias) >> 16);
 }
 
+float e8m0_to_f32_half(uint8_t e) noexcept {
+    if (e == 255u) {
+        return 0.0f; // OCP MX v1.0 E8M0 0xFF is NaN sentinel -> safe zero
+    }
+    const uint32_t bits = (e < 2u)
+                              ? (0x00200000u << e)
+                              : (static_cast<uint32_t>(e - 1u) << 23u);
+    return std::bit_cast<float>(bits);
+}
+
+float ue4m3_to_f32_half(uint8_t bits) noexcept {
+    const uint32_t u = static_cast<uint32_t>(bits) & 0x7Fu;
+    if (u == 0u || u == 0x7Fu) {
+        return 0.0f;
+    }
+    const uint32_t exp = (u >> 3u) & 0x0Fu;
+    const uint32_t man = u & 0x07u;
+    if (exp == 0u) {
+        return static_cast<float>(man) * (1.0f / 1024.0f);
+    }
+    const uint32_t f32_bits = ((exp + 119u) << 23u) | (man << 20u);
+    return std::bit_cast<float>(f32_bits);
+}
+
 core::Status dequantize_gguf_row_f32(
     QuantId quant,
     std::span<const uint8_t> src_row_bytes,
     uint32_t cols,
     std::span<float> dst_f32) {
-    if (!is_m1_active_quant(quant)) {
+    if (!is_implemented_quant(quant)) {
         return core::Status::Error(
             core::ErrorCode::UnsupportedFormat,
-            "dequantize_gguf_row_f32: quant is not in the active M1 set");
+            "dequantize_gguf_row_f32: quant is not implemented");
     }
     if (cols == 0) {
         return core::Status::Error(
@@ -451,6 +829,61 @@ core::Status dequantize_gguf_row_f32(
             }
             return core::Status::Ok();
         }
+        case QuantId::Q2_K: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_q2k_block(src + static_cast<size_t>(b) * 84u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::Q3_K: {
+            const uint32_t n_blocks = cols / 256u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_q3k_block(src + static_cast<size_t>(b) * 110u, dst + static_cast<size_t>(b) * 256u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::Q2_0: {
+            const uint32_t n_blocks = cols / 64u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_q2_0_block(src + static_cast<size_t>(b) * 18u, dst + static_cast<size_t>(b) * 64u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::Q4_0: {
+            const uint32_t n_blocks = cols / 32u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_q4_0_block(src + static_cast<size_t>(b) * 18u, dst + static_cast<size_t>(b) * 32u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::Q5_0: {
+            const uint32_t n_blocks = cols / 32u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_q5_0_block(src + static_cast<size_t>(b) * 22u, dst + static_cast<size_t>(b) * 32u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::MXFP4: {
+            const uint32_t n_blocks = cols / 32u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_mxfp4_block(src + static_cast<size_t>(b) * 17u, dst + static_cast<size_t>(b) * 32u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::NVFP4: {
+            const uint32_t n_blocks = cols / 64u;
+            for (uint32_t b = 0; b < n_blocks; ++b) {
+                dequant_nvfp4_block(src + static_cast<size_t>(b) * 36u, dst + static_cast<size_t>(b) * 64u);
+            }
+            return core::Status::Ok();
+        }
+        case QuantId::FP8: {
+            for (uint32_t c = 0; c < cols; ++c) {
+                dst[c] = fp8_e4m3_to_f32(src[c]);
+            }
+            return core::Status::Ok();
+        }
         default:
             return core::Status::Error(
                 core::ErrorCode::UnsupportedFormat,
@@ -465,10 +898,10 @@ core::Status repack_gguf_rows_to_tile32x256(
     uint32_t row_end,
     uint32_t cols,
     std::span<uint8_t> dst_bytes) {
-    if (!is_m1_active_quant(quant)) {
+    if (!is_implemented_quant(quant)) {
         return core::Status::Error(
             core::ErrorCode::UnsupportedFormat,
-            "repack_gguf_rows_to_tile32x256: quant is not in the active M1 set");
+            "repack_gguf_rows_to_tile32x256: quant is not implemented");
     }
     if (row_start > row_end || cols == 0) {
         return core::Status::Error(
@@ -536,6 +969,30 @@ core::Status repack_gguf_rows_to_tile32x256(
                         case QuantId::F16:
                             repack_row_into_tile_16bit(row_ptr, col_start, cols, tile, lane);
                             break;
+                        case QuantId::Q2_K:
+                            repack_row_into_tile_q2k(row_ptr + static_cast<size_t>(ct) * 84u, tile, lane);
+                            break;
+                        case QuantId::Q3_K:
+                            repack_row_into_tile_q3k(row_ptr + static_cast<size_t>(ct) * 110u, tile, lane);
+                            break;
+                        case QuantId::Q2_0:
+                            repack_row_into_tile_q2_0(row_ptr, col_start, cols, tile, lane);
+                            break;
+                        case QuantId::Q4_0:
+                            repack_row_into_tile_q4_0(row_ptr, col_start, cols, tile, lane);
+                            break;
+                        case QuantId::Q5_0:
+                            repack_row_into_tile_q5_0(row_ptr, col_start, cols, tile, lane);
+                            break;
+                        case QuantId::MXFP4:
+                            repack_row_into_tile_mxfp4(row_ptr, col_start, cols, tile, lane);
+                            break;
+                        case QuantId::NVFP4:
+                            repack_row_into_tile_nvfp4(row_ptr, col_start, cols, tile, lane);
+                            break;
+                        case QuantId::FP8:
+                            repack_row_into_tile_fp8(row_ptr, col_start, cols, tile, lane);
+                            break;
                         default:
                             break;
                     }
@@ -572,10 +1029,10 @@ core::Status dequantize_tile32x256_row_f32(
     uint32_t cols,
     uint32_t row_index,
     std::span<float> dst_f32) {
-    if (!is_m1_active_quant(quant)) {
+    if (!is_implemented_quant(quant)) {
         return core::Status::Error(
             core::ErrorCode::UnsupportedFormat,
-            "dequantize_tile32x256_row_f32: quant is not in the active M1 set");
+            "dequantize_tile32x256_row_f32: quant is not implemented");
     }
     if (rows == 0 || cols == 0 || row_index >= rows) {
         return core::Status::Error(
@@ -714,6 +1171,184 @@ core::Status dequantize_tile32x256_row_f32(
                         if (k < cols) {
                             const uint16_t bits = read_le16(src + 2u * i);
                             dst_f32[k] = (quant == QuantId::BF16) ? bf16_to_f32(bits) : f16_to_f32(bits);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::Q2_K: {
+                const float    d       = f16_to_f32(read_le16(tile + lane * 4u));
+                const float    dmin    = f16_to_f32(read_le16(tile + lane * 4u + 2u));
+                const uint8_t* scales  = tile + 128u + lane * 16u;
+                const uint8_t* payload = tile + 640u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const float    ds0 = d * static_cast<float>(scales[2u * sb] & 0x0Fu);
+                    const float    dm0 = dmin * static_cast<float>(scales[2u * sb] >> 4u);
+                    const float    ds1 = d * static_cast<float>(scales[2u * sb + 1u] & 0x0Fu);
+                    const float    dm1 = dmin * static_cast<float>(scales[2u * sb + 1u] >> 4u);
+                    const uint8_t* src = payload + (sb * 32u + lane) * 8u;
+                    const uint32_t w0  = read_le32(src + 0u);
+                    const uint32_t w1  = read_le32(src + 4u);
+                    for (uint32_t l = 0; l < 16u; ++l) {
+                        const uint32_t k0 = col_start + sb * 32u + l;
+                        if (k0 < cols) {
+                            dst_f32[k0] = std::fma(ds0, static_cast<float>((w0 >> (2u * l)) & 3u), -dm0);
+                        }
+                        const uint32_t k1 = col_start + sb * 32u + 16u + l;
+                        if (k1 < cols) {
+                            dst_f32[k1] = std::fma(ds1, static_cast<float>((w1 >> (2u * l)) & 3u), -dm1);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::Q3_K: {
+                const uint8_t* hdr     = tile + lane * 16u;
+                const float    d       = f16_to_f32(read_le16(hdr));
+                int8_t         sc[16];
+                unpack_q3k_scales(hdr + 4u, sc);
+                const uint8_t* ql_slab = tile + 512u;
+                const uint8_t* qh_slab = tile + 512u + 2048u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const float    ds0 = d * static_cast<float>(sc[2u * sb]);
+                    const float    ds1 = d * static_cast<float>(sc[2u * sb + 1u]);
+                    const uint8_t* src = ql_slab + (sb * 32u + lane) * 8u;
+                    const uint32_t w0  = read_le32(src + 0u);
+                    const uint32_t w1  = read_le32(src + 4u);
+                    const uint32_t hm  = read_le32(qh_slab + (sb * 32u + lane) * 4u);
+                    for (uint32_t l = 0; l < 16u; ++l) {
+                        const uint32_t k0 = col_start + sb * 32u + l;
+                        if (k0 < cols) {
+                            const uint32_t lo = (w0 >> (2u * l)) & 3u;
+                            const uint32_t hi = ((hm >> l) & 1u) << 2u;
+                            dst_f32[k0] = ds0 * static_cast<float>(static_cast<int32_t>(lo | hi) - 4);
+                        }
+                        const uint32_t k1 = col_start + sb * 32u + 16u + l;
+                        if (k1 < cols) {
+                            const uint32_t lo = (w1 >> (2u * l)) & 3u;
+                            const uint32_t hi = ((hm >> (16u + l)) & 1u) << 2u;
+                            dst_f32[k1] = ds1 * static_cast<float>(static_cast<int32_t>(lo | hi) - 4);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::Q2_0: {
+                const uint8_t* hdr     = tile + lane * 8u;
+                const uint8_t* payload = tile + 256u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const float    d   = f16_to_f32(read_le16(hdr + 2u * (sb >> 1u)));
+                    const uint8_t* src = payload + (sb * 32u + lane) * 8u;
+                    const uint32_t w0  = read_le32(src + 0u);
+                    const uint32_t w1  = read_le32(src + 4u);
+                    for (uint32_t l = 0; l < 16u; ++l) {
+                        const uint32_t k0 = col_start + sb * 32u + l;
+                        if (k0 < cols) {
+                            const int32_t q = static_cast<int32_t>((w0 >> (2u * l)) & 3u) - 1;
+                            dst_f32[k0] = d * static_cast<float>(q);
+                        }
+                        const uint32_t k1 = col_start + sb * 32u + 16u + l;
+                        if (k1 < cols) {
+                            const int32_t q = static_cast<int32_t>((w1 >> (2u * l)) & 3u) - 1;
+                            dst_f32[k1] = d * static_cast<float>(q);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::Q4_0: {
+                const uint8_t* hdr     = tile + lane * 16u;
+                const uint8_t* payload = tile + 512u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const float    d   = f16_to_f32(read_le16(hdr + 2u * sb));
+                    const uint8_t* src = payload + (sb * 32u + lane) * 16u;
+                    for (uint32_t i = 0; i < 16u; ++i) {
+                        const uint32_t k0 = col_start + sb * 32u + 2u * i;
+                        if (k0 < cols) {
+                            dst_f32[k0] = d * static_cast<float>(static_cast<int32_t>(src[i] & 0x0Fu) - 8);
+                        }
+                        if (k0 + 1u < cols) {
+                            dst_f32[k0 + 1u] = d * static_cast<float>(static_cast<int32_t>(src[i] >> 4u) - 8);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::Q5_0: {
+                const uint8_t* hdr     = tile + lane * 16u;
+                const uint8_t* qs_slab = tile + 512u;
+                const uint8_t* qh_slab = tile + 512u + 4096u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const float    d   = f16_to_f32(read_le16(hdr + 2u * sb));
+                    const uint8_t* src = qs_slab + (sb * 32u + lane) * 16u;
+                    const uint32_t hm  = read_le32(qh_slab + (sb * 32u + lane) * 4u);
+                    for (uint32_t i = 0; i < 16u; ++i) {
+                        const uint32_t l0 = 2u * i;
+                        const uint32_t l1 = l0 + 1u;
+                        const uint32_t k0 = col_start + sb * 32u + l0;
+                        if (k0 < cols) {
+                            const uint32_t q0 = (src[i] & 0x0Fu) | (((hm >> l0) & 1u) << 4u);
+                            dst_f32[k0] = d * static_cast<float>(static_cast<int32_t>(q0) - 16);
+                        }
+                        if (k0 + 1u < cols) {
+                            const uint32_t q1 = (src[i] >> 4u) | (((hm >> l1) & 1u) << 4u);
+                            dst_f32[k0 + 1u] = d * static_cast<float>(static_cast<int32_t>(q1) - 16);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::MXFP4: {
+                const uint8_t* hdr     = tile + lane * 8u;
+                const uint8_t* payload = tile + 256u;
+                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                    const float    d_half = e8m0_to_f32_half(hdr[sb]);
+                    const uint8_t* src    = payload + (sb * 32u + lane) * 16u;
+                    for (uint32_t i = 0; i < 16u; ++i) {
+                        const uint32_t k0 = col_start + sb * 32u + 2u * i;
+                        if (k0 < cols) {
+                            dst_f32[k0] = d_half * static_cast<float>(kFp4E2M1Doubled[src[i] & 0x0Fu]);
+                        }
+                        if (k0 + 1u < cols) {
+                            dst_f32[k0 + 1u] = d_half * static_cast<float>(kFp4E2M1Doubled[src[i] >> 4u]);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::NVFP4: {
+                const uint8_t* hdr     = tile + lane * 16u;
+                const uint8_t* payload = tile + 512u;
+                for (uint32_t pair = 0; pair < 8u; ++pair) {
+                    const float    d0  = ue4m3_to_f32_half(hdr[2u * pair]);
+                    const float    d1  = ue4m3_to_f32_half(hdr[2u * pair + 1u]);
+                    const uint8_t* src = payload + (pair * 32u + lane) * 16u;
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        const uint32_t k0 = col_start + pair * 32u + 2u * i;
+                        if (k0 < cols) {
+                            dst_f32[k0] = d0 * static_cast<float>(kFp4E2M1Doubled[src[i] & 0x0Fu]);
+                        }
+                        if (k0 + 1u < cols) {
+                            dst_f32[k0 + 1u] = d0 * static_cast<float>(kFp4E2M1Doubled[src[i] >> 4u]);
+                        }
+                        const uint32_t k1 = col_start + pair * 32u + 16u + 2u * i;
+                        if (k1 < cols) {
+                            dst_f32[k1] = d1 * static_cast<float>(kFp4E2M1Doubled[src[8u + i] & 0x0Fu]);
+                        }
+                        if (k1 + 1u < cols) {
+                            dst_f32[k1 + 1u] = d1 * static_cast<float>(kFp4E2M1Doubled[src[8u + i] >> 4u]);
+                        }
+                    }
+                }
+                break;
+            }
+            case QuantId::FP8: {
+                for (uint32_t c = 0; c < 16u; ++c) {
+                    const uint8_t* src = tile + (c * 32u + lane) * 16u;
+                    for (uint32_t i = 0; i < 16u; ++i) {
+                        const uint32_t k = col_start + c * 16u + i;
+                        if (k < cols) {
+                            dst_f32[k] = fp8_e4m3_to_f32(src[i]);
                         }
                     }
                 }

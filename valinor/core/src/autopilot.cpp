@@ -277,6 +277,62 @@ ModelSupportTier classify_model_architecture(std::string_view arch) noexcept {
     return ModelSupportTier::Unsupported;
 }
 
+std::optional<ParsedTpEnv> parse_valinor_tp_env(std::string_view value) noexcept {
+    // Trim ASCII whitespace
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
+        value.remove_suffix(1);
+    }
+    if (value.empty()) {
+        return std::nullopt;
+    }
+
+    bool b = false;
+    if (parse_bool_token(value, b)) {
+        ParsedTpEnv out{};
+        out.enabled = b;
+        if (!b) {
+            out.explicit_world_size = 1;
+        }
+        return out;
+    }
+
+    // Parse strict positive integer N >= 2 (reject trailing garbage or overflow).
+    uint64_t acc = 0;
+    for (char c : value) {
+        if (c < '0' || c > '9') {
+            return std::nullopt;
+        }
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (acc > 1000000ULL) {
+            return std::nullopt;
+        }
+        acc = acc * 10ULL + digit;
+    }
+    if (acc == 0ULL) {
+        return ParsedTpEnv{false, 1};
+    }
+    if (acc == 1ULL) {
+        return ParsedTpEnv{true, std::nullopt};
+    }
+    if (acc > 64ULL) {
+        return std::nullopt;
+    }
+    return ParsedTpEnv{true, static_cast<int32_t>(acc)};
+}
+
+bool apply_autopilot_draft_decision(
+    const AutopilotPlan& plan,
+    std::filesystem::path& draft_path) noexcept {
+    if (plan.active && plan.supported && plan.draft_kind == DraftKind::None && !draft_path.empty()) {
+        draft_path.clear();
+        return true;
+    }
+    return false;
+}
+
 UserOverrides parse_user_overrides(const std::vector<std::string>& args, const IEnvProvider& env) {
     UserOverrides ov;
 
@@ -318,7 +374,15 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
 
     // 1. Environment variables first (lower precedence than CLI).
     env_bool("VALINOR_AUTO", ov.auto_enabled);
-    env_bool("VALINOR_TP", ov.tp_enabled, &ov.src_tp);
+    if (auto vtp = env.get("VALINOR_TP"); vtp.has_value()) {
+        if (auto parsed = parse_valinor_tp_env(*vtp); parsed.has_value()) {
+            ov.tp_enabled = parsed->enabled;
+            if (parsed->explicit_world_size.has_value()) {
+                ov.tp_world_size = *parsed->explicit_world_size;
+            }
+            ov.src_tp = SettingSource::Env;
+        }
+    }
     env_i32("VALINOR_TP_SIZE", ov.tp_world_size, &ov.src_tp);
     env_bool("VALINOR_TP_SAME_GPU", ov.tp_same_gpu, &ov.src_tp);
     env_i32("VALINOR_CTX_SIZE", ov.n_ctx, &ov.src_ctx);

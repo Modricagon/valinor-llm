@@ -151,6 +151,30 @@ struct QuantKernelOps {
 #if defined(VALINOR_QUANT_ENABLE_F16) && VALINOR_QUANT_ENABLE_F16
 [[nodiscard]] const QuantKernelOps* get_quant_ops_f16() noexcept;
 #endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_K) && VALINOR_QUANT_ENABLE_Q2_K
+[[nodiscard]] const QuantKernelOps* get_quant_ops_q2k() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q3_K) && VALINOR_QUANT_ENABLE_Q3_K
+[[nodiscard]] const QuantKernelOps* get_quant_ops_q3k() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_0) && VALINOR_QUANT_ENABLE_Q2_0
+[[nodiscard]] const QuantKernelOps* get_quant_ops_q2_0() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_0) && VALINOR_QUANT_ENABLE_Q4_0
+[[nodiscard]] const QuantKernelOps* get_quant_ops_q4_0() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_0) && VALINOR_QUANT_ENABLE_Q5_0
+[[nodiscard]] const QuantKernelOps* get_quant_ops_q5_0() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_MXFP4) && VALINOR_QUANT_ENABLE_MXFP4
+[[nodiscard]] const QuantKernelOps* get_quant_ops_mxfp4() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_NVFP4) && VALINOR_QUANT_ENABLE_NVFP4
+[[nodiscard]] const QuantKernelOps* get_quant_ops_nvfp4() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_FP8) && VALINOR_QUANT_ENABLE_FP8
+[[nodiscard]] const QuantKernelOps* get_quant_ops_fp8() noexcept;
+#endif
 
 #endif // VALINOR_HAS_HIP
 

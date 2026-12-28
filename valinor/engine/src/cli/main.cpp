@@ -42,6 +42,7 @@ struct CliOptions {
     bool                  show_help         = false;
     bool                  auto_dry_run      = false;
     bool                  dry_run_json      = false;
+    bool                  valinor_auto      = true;
     std::filesystem::path model_path;
     std::filesystem::path draft_path;
     uint32_t              n_ctx             = 4096u;
@@ -110,11 +111,12 @@ void print_usage() {
         << "  --spec-prefill-evict <N>   Evict drafter DynamicPool lease during prefills >= N tokens\n"
         << "  --spec-skip-prefill-taps   Skip hidden-state taps on non-tail prefill chunks\n"
         << "  --json-schema <file|str>   Constrain generation on GPU via XGrammar JSON Schema\n"
+        << "  --valinor-auto <on|off>    Enable or disable Autopilot (default: on)\n"
         << "  --valinor-auto-dry-run     Run pre-HIP hardware probe + Autopilot (~20 ms) and exit\n"
         << "  --json                     Emit Autopilot dry-run output as JSON\n"
-        << "  --ctx <N>                  Context length (default: 4096)\n"
-        << "  --kv-k <dtype>             K cache dtype: f16|fp8|q8|q6|q5|q4 (default: f16)\n"
-        << "  --kv-v <dtype>             V cache dtype: f16|fp8|q8|q6|q5|q4 (default: f16)\n"
+        << "  -c, --ctx, --ctx-size <N>  Context length (default: 4096)\n"
+        << "  --kv-k, -ctk <dtype>       K cache dtype: f16|fp8|q8|q6|q5|q4 (default: f16)\n"
+        << "  --kv-v, -ctv <dtype>       V cache dtype: f16|fp8|q8|q6|q5|q4 (default: f16)\n"
         << "  --no-graphs                Disable static HIP Graph capture\n"
         << "  --tp <N>                   Physical N-GPU tensor parallel (1..N, or env VALINOR_TP)\n"
         << "  --tp-same-gpu <N>          Virtual N-rank TP on 1 GPU (N >= 2)\n"
@@ -172,6 +174,12 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         if (arg == "-h" || arg == "--help") {
             opts.show_help = true;
             return true;
+        } else if (arg == "--valinor-auto") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.valinor_auto = (*v != "off" && *v != "0" && *v != "false");
+        } else if (arg == "--no-valinor-auto") {
+            opts.valinor_auto = false;
         } else if (arg == "--valinor-auto-dry-run") {
             opts.auto_dry_run = true;
         } else if (arg == "--json" || arg == "--valinor-auto-dry-run-json") {
@@ -184,11 +192,11 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.draft_path = std::filesystem::path(*v);
-        } else if (arg == "--ctx" || arg == "-c") {
+        } else if (arg == "--ctx" || arg == "-c" || arg == "--ctx-size") {
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.n_ctx = static_cast<uint32_t>(std::stoul(std::string(*v)));
-        } else if (arg == "--kv-k") {
+        } else if (arg == "--kv-k" || arg == "-ctk" || arg == "--cache-type-k") {
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.kv_k = engine::kernels::parse_kv_dtype(*v);
@@ -196,7 +204,7 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
                 err = "invalid --kv-k dtype: " + std::string(*v);
                 return false;
             }
-        } else if (arg == "--kv-v") {
+        } else if (arg == "--kv-v" || arg == "-ctv" || arg == "--cache-type-v") {
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.kv_v = engine::kernels::parse_kv_dtype(*v);
@@ -386,6 +394,11 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.gemm_split_k = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--no-suffix-draft") {
+            opts.suffix_draft = false;
+        } else {
+            err = "unrecognized option: " + std::string(arg);
+            return false;
         }
     }
     return true;
@@ -744,6 +757,28 @@ int main(int argc, char** argv) {
     lcfg.spec_skip_prefill_taps    = opts.spec_skip_prefill_taps;
     lcfg.spec_prefill_evict_tokens = opts.spec_prefill_evict;
 
+    if (opts.valinor_auto && !opts.draft_path.empty()) {
+        core::RealEnvProvider env;
+        core::RealHwProbe     probe;
+        auto hw_res    = probe.probe(env);
+        auto model_sum = core::read_gguf_summary(opts.model_path);
+        auto draft_sum = core::read_gguf_summary(opts.draft_path);
+        if (hw_res.ok() && model_sum.ok() && draft_sum.ok()) {
+            core::AutopilotInput inp{};
+            inp.hw         = std::move(hw_res.value());
+            inp.model      = std::move(model_sum.value());
+            inp.drafter    = std::move(draft_sum.value());
+            inp.overrides  = core::parse_user_overrides(raw_args, env);
+            inp.config_dir = opts.auto_tune_dir.empty() ? core::default_config_dir(env) : opts.auto_tune_dir;
+            const auto plan = core::plan_autopilot(inp);
+            if (const auto orig_draft = opts.draft_path;
+                core::apply_autopilot_draft_decision(plan, opts.draft_path)) {
+                std::cerr << "[valinor-engine] Autopilot disabled drafter for local-VRAM fit; ignoring -md "
+                          << orig_draft.string() << "\n";
+            }
+        }
+    }
+
     if (!opts.draft_path.empty()) {
         auto dspec = engine::spec::read_dflash2_spec(opts.draft_path);
         if (!dspec.ok()) {
@@ -763,18 +798,24 @@ int main(int argc, char** argv) {
         lcfg.world = engine::runtime::WorldConfig::same_gpu_virtual_world(
             device_id, opts.tp_same_gpu, gpu_arch, opts.shard_weights);
     } else {
+        core::RealEnvProvider env;
+        const bool preserve_order =
+            env.is_set("HIP_VISIBLE_DEVICES") || env.is_set("ROCR_VISIBLE_DEVICES");
+        const auto tp_devs = engine::runtime::filter_tp_hip_devices(devs.value(), preserve_order);
+
         uint32_t req_tp = opts.tp_world_size;
         if (req_tp == 0u) {
-            core::RealEnvProvider env;
-            if (auto vtp = env.get("VALINOR_TP"); vtp.has_value() && !vtp->empty()) {
-                req_tp = static_cast<uint32_t>(std::stoul(*vtp));
+            if (auto vtp = env.get("VALINOR_TP"); vtp.has_value()) {
+                if (auto parsed = core::parse_valinor_tp_env(*vtp); parsed.has_value()) {
+                    if (parsed->explicit_world_size.has_value()) {
+                        req_tp = static_cast<uint32_t>(*parsed->explicit_world_size);
+                    } else if (parsed->enabled) {
+                        req_tp = (tp_devs.size() >= 2u) ? static_cast<uint32_t>(tp_devs.size()) : 1u;
+                    }
+                }
             }
         }
         if (req_tp >= 2u) {
-            core::RealEnvProvider env;
-            const bool preserve_order =
-                env.is_set("HIP_VISIBLE_DEVICES") || env.is_set("ROCR_VISIBLE_DEVICES");
-            const auto tp_devs = engine::runtime::filter_tp_hip_devices(devs.value(), preserve_order);
             if (tp_devs.size() < req_tp) {
                 std::cerr << "[valinor-engine] requested --tp " << req_tp
                           << " but only " << tp_devs.size() << " supported discrete Wave32 GPU(s) visible\n";

@@ -72,9 +72,33 @@ const QuantKernelOps* find_quant_ops(QuantId quant) noexcept {
         case QuantId::BF16: return get_quant_ops_bf16();
 #endif
 #if defined(VALINOR_QUANT_ENABLE_F16) && VALINOR_QUANT_ENABLE_F16
-        case QuantId::F16:  return get_quant_ops_f16();
+        case QuantId::F16:   return get_quant_ops_f16();
 #endif
-        default:            return nullptr;
+#if defined(VALINOR_QUANT_ENABLE_Q2_K) && VALINOR_QUANT_ENABLE_Q2_K
+        case QuantId::Q2_K:  return get_quant_ops_q2k();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q3_K) && VALINOR_QUANT_ENABLE_Q3_K
+        case QuantId::Q3_K:  return get_quant_ops_q3k();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q2_0) && VALINOR_QUANT_ENABLE_Q2_0
+        case QuantId::Q2_0:  return get_quant_ops_q2_0();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_0) && VALINOR_QUANT_ENABLE_Q4_0
+        case QuantId::Q4_0:  return get_quant_ops_q4_0();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_0) && VALINOR_QUANT_ENABLE_Q5_0
+        case QuantId::Q5_0:  return get_quant_ops_q5_0();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_MXFP4) && VALINOR_QUANT_ENABLE_MXFP4
+        case QuantId::MXFP4: return get_quant_ops_mxfp4();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_NVFP4) && VALINOR_QUANT_ENABLE_NVFP4
+        case QuantId::NVFP4: return get_quant_ops_nvfp4();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_FP8) && VALINOR_QUANT_ENABLE_FP8
+        case QuantId::FP8:   return get_quant_ops_fp8();
+#endif
+        default:             return nullptr;
     }
 #else
     (void)quant;

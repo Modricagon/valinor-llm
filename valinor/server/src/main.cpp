@@ -146,7 +146,7 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.n_ctx = static_cast<uint32_t>(std::stoul(std::string(*v)));
-        } else if (arg == "--kv-k" || arg == "-ctk") {
+        } else if (arg == "--kv-k" || arg == "-ctk" || arg == "--cache-type-k") {
             auto v = require_next(i, arg);
             if (!v) return false;
             const auto dt = engine::kernels::parse_kv_dtype(*v);
@@ -155,7 +155,7 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
                 return false;
             }
             opts.kv_k = dt;
-        } else if (arg == "--kv-v" || arg == "-ctv") {
+        } else if (arg == "--kv-v" || arg == "-ctv" || arg == "--cache-type-v") {
             auto v = require_next(i, arg);
             if (!v) return false;
             const auto dt = engine::kernels::parse_kv_dtype(*v);
@@ -168,6 +168,8 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.valinor_auto = (*v != "off" && *v != "0" && *v != "false");
+        } else if (arg == "--no-valinor-auto") {
+            opts.valinor_auto = false;
         } else if (arg == "--valinor-auto-dry-run") {
             opts.auto_dry_run = true;
         } else if (arg == "--json" || arg == "--valinor-auto-dry-run-json") {
@@ -232,6 +234,9 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.config_dir = std::filesystem::path(*v);
+        } else {
+            err = "unrecognized option: " + std::string(arg);
+            return false;
         }
     }
     return true;
@@ -387,9 +392,16 @@ int main(int argc, char** argv) {
     std::optional<core::AutopilotPlan> active_plan;
     std::vector<core::GpuDeviceInfo>   probed_gpus;
 
+    bool env_tp_auto = false;
     if (!opts.tp_world_size.has_value()) {
-        if (auto vtp = env.get("VALINOR_TP"); vtp.has_value() && !vtp->empty()) {
-            resolved_tp = static_cast<uint32_t>(std::stoul(*vtp));
+        if (auto vtp = env.get("VALINOR_TP"); vtp.has_value()) {
+            if (auto parsed = core::parse_valinor_tp_env(*vtp); parsed.has_value()) {
+                if (parsed->explicit_world_size.has_value()) {
+                    resolved_tp = static_cast<uint32_t>(*parsed->explicit_world_size);
+                } else if (parsed->enabled) {
+                    env_tp_auto = true;
+                }
+            }
         }
     }
 
@@ -451,8 +463,19 @@ int main(int argc, char** argv) {
                 if (!opts.spec_prefill_evict.has_value() && plan.spec_prefill_evict_tokens > 0) {
                     resolved_spec_prefill_evict = static_cast<uint32_t>(plan.spec_prefill_evict_tokens);
                 }
+                if (const auto orig_draft = opts.draft_path;
+                    core::apply_autopilot_draft_decision(plan, opts.draft_path)) {
+                    std::cerr << "[valinor-server] Autopilot disabled drafter for local-VRAM fit; ignoring -md "
+                              << orig_draft.string() << "\n";
+                }
             }
         }
+    }
+    if (resolved_tp == 0u && env_tp_auto) {
+        const bool preserve_order =
+            env.is_set("HIP_VISIBLE_DEVICES") || env.is_set("ROCR_VISIBLE_DEVICES");
+        const auto tp_devs = engine::runtime::filter_tp_hip_devices(devs.value(), preserve_order);
+        resolved_tp = (tp_devs.size() >= 2u) ? static_cast<uint32_t>(tp_devs.size()) : 1u;
     }
 
     // 3. Create & load model runner

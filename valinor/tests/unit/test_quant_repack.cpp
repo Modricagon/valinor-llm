@@ -2,6 +2,7 @@
 
 #include "valinor/core/gguf.hpp"
 #include "valinor/engine/kernels/gemm.hpp"
+#include "valinor/engine/kernels/kv_layout.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
 #include "valinor/engine/kernels/weight_tensor.hpp"
 
@@ -108,6 +109,99 @@ std::vector<uint8_t> make_synthetic_gguf_matrix(
                 }
                 break;
             }
+            case QuantId::Q2_K: {
+                const uint32_t nb = cols / 256u;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = row + static_cast<size_t>(b) * 84u;
+                    for (uint32_t i = 0; i < 80u; ++i) {
+                        blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                    }
+                    const float d    = (static_cast<int>(next_rng(rng) % 19u) - 9) * 0.04f + 0.02f;
+                    const float dmin = (static_cast<int>(next_rng(rng) % 13u) - 6) * 0.03f;
+                    put_le16(blk + 80, f32_to_f16(d));
+                    put_le16(blk + 82, f32_to_f16(dmin));
+                }
+                break;
+            }
+            case QuantId::Q3_K: {
+                const uint32_t nb = cols / 256u;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = row + static_cast<size_t>(b) * 110u;
+                    for (uint32_t i = 0; i < 108u; ++i) {
+                        blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                    }
+                    const float d = (static_cast<int>(next_rng(rng) % 17u) - 8) * 0.02f + 0.01f;
+                    put_le16(blk + 108, f32_to_f16(d));
+                }
+                break;
+            }
+            case QuantId::Q2_0: {
+                const uint32_t nb = cols / 64u;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = row + static_cast<size_t>(b) * 18u;
+                    const float d = (static_cast<int>(next_rng(rng) % 21u) - 10) * 0.05f + 0.025f;
+                    put_le16(blk + 0, f32_to_f16(d));
+                    for (uint32_t i = 2; i < 18u; ++i) {
+                        blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                    }
+                }
+                break;
+            }
+            case QuantId::Q4_0: {
+                const uint32_t nb = cols / 32u;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = row + static_cast<size_t>(b) * 18u;
+                    const float d = (static_cast<int>(next_rng(rng) % 21u) - 10) * 0.02f + 0.01f;
+                    put_le16(blk + 0, f32_to_f16(d));
+                    for (uint32_t i = 2; i < 18u; ++i) {
+                        blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                    }
+                }
+                break;
+            }
+            case QuantId::Q5_0: {
+                const uint32_t nb = cols / 32u;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = row + static_cast<size_t>(b) * 22u;
+                    const float d = (static_cast<int>(next_rng(rng) % 21u) - 10) * 0.01f + 0.005f;
+                    put_le16(blk + 0, f32_to_f16(d));
+                    for (uint32_t i = 2; i < 22u; ++i) {
+                        blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                    }
+                }
+                break;
+            }
+            case QuantId::MXFP4: {
+                const uint32_t nb = cols / 32u;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = row + static_cast<size_t>(b) * 17u;
+                    blk[0] = static_cast<uint8_t>(118u + (next_rng(rng) % 17u));
+                    for (uint32_t i = 1; i < 17u; ++i) {
+                        blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                    }
+                }
+                break;
+            }
+            case QuantId::NVFP4: {
+                const uint32_t nb = cols / 64u;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = row + static_cast<size_t>(b) * 36u;
+                    for (uint32_t s = 0; s < 4u; ++s) {
+                        blk[s] = static_cast<uint8_t>(0x10u + (next_rng(rng) % 0x48u));
+                    }
+                    for (uint32_t i = 4; i < 36u; ++i) {
+                        blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                    }
+                }
+                break;
+            }
+            case QuantId::FP8: {
+                for (uint32_t c = 0; c < cols; ++c) {
+                    const float v = (static_cast<int>(next_rng(rng) % 401u) - 200) * 0.0125f;
+                    row[c] = f32_to_fp8_e4m3(v);
+                }
+                break;
+            }
             default:
                 FAIL("unexpected quant in make_synthetic_gguf_matrix");
                 break;
@@ -154,12 +248,19 @@ TEST_CASE("WeightTensor: 29 active Tier-A QuantId mappings, 128B tile alignment,
         CHECK(geom.tile_bytes > 0u);
         CHECK(gguf_quant_block_size(q) > 0u);
         CHECK(gguf_quant_block_bytes(q) > 0u);
+        // Core GGUF spec and engine weight table MUST agree 100% on block geometry
+        const QuantTypeInfo ginfo = get_quant_type_info(gq);
+        CHECK(gguf_quant_block_size(q) == ginfo.block_size);
+        CHECK(gguf_quant_block_bytes(q) == ginfo.block_bytes);
     }
 
     // Lowercase parsing & unknown handling
     CHECK(parse_quant_id("q4_k") == QuantId::Q4_K);
     CHECK(parse_quant_id("bf16") == QuantId::BF16);
     CHECK(parse_quant_id("iq4_ks") == QuantId::IQ4_KS);
+    CHECK(parse_quant_id("mxfp4") == QuantId::MXFP4);
+    CHECK(parse_quant_id("nvfp4") == QuantId::NVFP4);
+    CHECK(parse_quant_id("fp8") == QuantId::FP8);
     CHECK(parse_quant_id("not_a_quant") == QuantId::Unknown);
     CHECK(quant_id_from_gguf(GgufQuantType::Q4_1) == QuantId::Unknown);
     CHECK(quant_id_from_gguf(GgufQuantType::Unknown) == QuantId::Unknown);
@@ -171,18 +272,31 @@ TEST_CASE("WeightTensor: 29 active Tier-A QuantId mappings, 128B tile alignment,
     for (QuantId q : kM1ActiveQuants) {
         CHECK(is_m1_active_quant(q));
     }
+    CHECK_FALSE(is_implemented_quant(QuantId::Unknown));
+    CHECK_FALSE(is_implemented_quant(QuantId::IQ4_KS));
+    for (QuantId q : kImplementedQuants) {
+        CHECK(is_implemented_quant(q));
+    }
 
     CHECK(weight_layout_name(WeightLayout::RawGguf) == "RawGguf");
     CHECK(weight_layout_name(WeightLayout::RdnaTile32x256) == "RdnaTile32x256");
     CHECK(weight_layout_name(static_cast<WeightLayout>(99)) == "Unknown");
 
-    // Exact byte checks for all 6 M1 quants
-    CHECK(repacked_tile_bytes(QuantId::Q4_K) == 4608u);
-    CHECK(repacked_tile_bytes(QuantId::Q5_K) == 5632u);
-    CHECK(repacked_tile_bytes(QuantId::Q6_K) == 6784u);
-    CHECK(repacked_tile_bytes(QuantId::Q8_0) == 8704u);
-    CHECK(repacked_tile_bytes(QuantId::BF16) == 16384u);
-    CHECK(repacked_tile_bytes(QuantId::F16)  == 16384u);
+    // Exact byte checks for all 14 implemented Tier-A quants (6 M1 + 8 WP 1B.1A)
+    CHECK(repacked_tile_bytes(QuantId::Q4_K)  == 4608u);
+    CHECK(repacked_tile_bytes(QuantId::Q5_K)  == 5632u);
+    CHECK(repacked_tile_bytes(QuantId::Q6_K)  == 6784u);
+    CHECK(repacked_tile_bytes(QuantId::Q8_0)  == 8704u);
+    CHECK(repacked_tile_bytes(QuantId::BF16)  == 16384u);
+    CHECK(repacked_tile_bytes(QuantId::F16)   == 16384u);
+    CHECK(repacked_tile_bytes(QuantId::Q2_K)  == 2688u);
+    CHECK(repacked_tile_bytes(QuantId::Q3_K)  == 3584u);
+    CHECK(repacked_tile_bytes(QuantId::Q2_0)  == 2304u);
+    CHECK(repacked_tile_bytes(QuantId::Q4_0)  == 4608u);
+    CHECK(repacked_tile_bytes(QuantId::Q5_0)  == 5632u);
+    CHECK(repacked_tile_bytes(QuantId::MXFP4) == 4352u);
+    CHECK(repacked_tile_bytes(QuantId::NVFP4) == 4608u);
+    CHECK(repacked_tile_bytes(QuantId::FP8)   == 8192u);
     CHECK(repacked_tile_bytes(QuantId::Unknown) == 0u);
     CHECK(gguf_quant_block_size(QuantId::Unknown) == 0u);
     CHECK(gguf_quant_block_bytes(QuantId::Unknown) == 0u);
@@ -270,6 +384,29 @@ TEST_CASE("QuantRepack: IEEE-754 F16 and BF16 exact edge cases (subnormals, ties
     CHECK(bf16_to_f32(f32_to_bf16(-3.75f)) == -3.75f);
     CHECK(std::isnan(bf16_to_f32(f32_to_bf16(std::numeric_limits<float>::quiet_NaN()))));
     CHECK(std::isinf(bf16_to_f32(f32_to_bf16(std::numeric_limits<float>::infinity()))));
+
+    // OCP E8M0 half-scale conversions (0.5 * 2^(e - 127))
+    CHECK(e8m0_to_f32_half(0u)   == std::ldexp(0.5f, -127));
+    CHECK(e8m0_to_f32_half(1u)   == std::ldexp(0.5f, -126));
+    CHECK(e8m0_to_f32_half(2u)   == std::ldexp(0.5f, -125));
+    CHECK(e8m0_to_f32_half(127u) == 0.5f);
+    CHECK(e8m0_to_f32_half(128u) == 1.0f);
+    CHECK(e8m0_to_f32_half(130u) == 4.0f);
+    CHECK(e8m0_to_f32_half(254u) == std::ldexp(0.5f, 127));
+    CHECK(e8m0_to_f32_half(255u) == 0.0f); // NaN exponent -> safe 0.0
+
+    // NVFP4 UE4M3 half-scale conversions (0.5 * ue4m3(bits & 0x7F))
+    CHECK(ue4m3_to_f32_half(0x00u) == 0.0f);
+    CHECK(ue4m3_to_f32_half(0x80u) == 0.0f);
+    CHECK(ue4m3_to_f32_half(0x7Fu) == 0.0f); // NaN -> safe 0.0
+    CHECK(ue4m3_to_f32_half(0xFFu) == 0.0f); // NaN -> safe 0.0
+    CHECK(ue4m3_to_f32_half(0x01u) == std::ldexp(1.0f, -10)); // smallest subnormal 0.5 * 2^-9
+    CHECK(ue4m3_to_f32_half(0x07u) == 7.0f * std::ldexp(1.0f, -10));
+    CHECK(ue4m3_to_f32_half(0x08u) == std::ldexp(0.5f, -6));  // smallest normal: exp=1 -> 2^-6 * 0.5
+    CHECK(ue4m3_to_f32_half(0x38u) == 0.5f);                  // 1.0 * 0.5
+    CHECK(ue4m3_to_f32_half(0xB8u) == 0.5f);                  // sign bit ignored
+    CHECK(ue4m3_to_f32_half(0x40u) == 1.0f);                  // 2.0 * 0.5
+    CHECK(ue4m3_to_f32_half(0x7Eu) == 224.0f);                // max finite 448.0 * 0.5
 }
 
 // ---------------------------------------------------------------------------
@@ -387,6 +524,197 @@ TEST_CASE("QuantRepack: hand-verified GGUF block math for Q4_K, Q5_K, Q6_K, Q8_0
             CHECK(out[i] == -0.5f * static_cast<float>(static_cast<int8_t>(i * 7 - 100)));
         }
     }
+
+    // --- Q2_K: 16 sub-blocks of 16 elems, 2-bit qs in two 128-elem halves, d/dmin at offset 80..83 ---
+    {
+        std::vector<uint8_t> blk(84, 0u);
+        for (int s = 0; s < 16; ++s) {
+            const uint8_t sc = static_cast<uint8_t>((s * 3 + 1) & 0x0Fu);
+            const uint8_t mn = static_cast<uint8_t>((s * 5 + 2) & 0x0Fu);
+            blk[s] = static_cast<uint8_t>(sc | (mn << 4u));
+        }
+        for (int i = 0; i < 64; ++i) {
+            blk[16 + i] = static_cast<uint8_t>((i * 29 + 7) & 0xFFu);
+        }
+        put_le16(blk.data() + 80, f32_to_f16(0.5f));
+        put_le16(blk.data() + 82, f32_to_f16(0.25f));
+
+        std::vector<float> out(256, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::Q2_K, blk, 256, out).ok());
+
+        for (int half = 0; half < 2; ++half) {
+            for (int grp = 0; grp < 4; ++grp) {
+                for (int l = 0; l < 32; ++l) {
+                    const int sb   = half * 8 + grp * 2 + (l / 16);
+                    const uint8_t sc = blk[sb] & 0x0Fu;
+                    const uint8_t mn = blk[sb] >> 4u;
+                    const uint8_t q  = (blk[16 + half * 32 + l] >> (2 * grp)) & 3u;
+                    const float exp_v = 0.5f * static_cast<float>(sc) * static_cast<float>(q) - 0.25f * static_cast<float>(mn);
+                    CHECK(out[half * 128 + grp * 32 + l] == exp_v);
+                }
+            }
+        }
+    }
+
+    // --- Q3_K: hmask[32] + qs[64] + packed 6-bit scales[12] + f16 d ---
+    {
+        std::vector<uint8_t> blk(110, 0u);
+        for (int i = 0; i < 32; ++i) blk[i]      = static_cast<uint8_t>((i * 41 + 3) & 0xFFu); // hmask
+        for (int i = 0; i < 64; ++i) blk[32 + i] = static_cast<uint8_t>((i * 19 + 5) & 0xFFu); // qs
+
+        // Pack 16 known signed scales in [-32..31] (biased +32 in [0..63])
+        const int8_t sc_signed[16] = {-32, -25, -13, -1, 0, 4, 15, 31, -20, -9, -2, 3, 11, 19, 27, 30};
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t u0 = static_cast<uint8_t>(sc_signed[i + 0]  + 32);
+            const uint8_t u1 = static_cast<uint8_t>(sc_signed[i + 4]  + 32);
+            const uint8_t u2 = static_cast<uint8_t>(sc_signed[i + 8]  + 32);
+            const uint8_t u3 = static_cast<uint8_t>(sc_signed[i + 12] + 32);
+            blk[96 + i]     = static_cast<uint8_t>((u0 & 0x0Fu) | ((u2 & 0x0Fu) << 4u));
+            blk[96 + 4 + i] = static_cast<uint8_t>((u1 & 0x0Fu) | ((u3 & 0x0Fu) << 4u));
+            blk[96 + 8 + i] = static_cast<uint8_t>(
+                ((u0 >> 4u) & 3u) | (((u1 >> 4u) & 3u) << 2u) |
+                (((u2 >> 4u) & 3u) << 4u) | (((u3 >> 4u) & 3u) << 6u));
+        }
+        put_le16(blk.data() + 108, f32_to_f16(0.25f));
+
+        std::vector<float> out(256, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::Q3_K, blk, 256, out).ok());
+
+        for (int half = 0; half < 2; ++half) {
+            for (int grp = 0; grp < 4; ++grp) {
+                const uint8_t hm_mask = static_cast<uint8_t>(1u << (half * 4 + grp));
+                for (int l = 0; l < 32; ++l) {
+                    const int sb = half * 8 + grp * 2 + (l / 16);
+                    const int lo2 = static_cast<int>((blk[32 + half * 32 + l] >> (2 * grp)) & 3u);
+                    const int q3  = lo2 - ((blk[l] & hm_mask) ? 0 : 4);
+                    const float exp_v = 0.25f * static_cast<float>(sc_signed[sb]) * static_cast<float>(q3);
+                    CHECK(out[half * 128 + grp * 32 + l] == exp_v);
+                }
+            }
+        }
+    }
+
+    // --- Q2_0: 64 elems, f16 d + uint8 qs[16] LSB-first 2-bit quants centered at -1 ---
+    {
+        std::vector<uint8_t> blk(18, 0u);
+        put_le16(blk.data() + 0, f32_to_f16(-0.75f));
+        for (int i = 0; i < 16; ++i) {
+            blk[2 + i] = static_cast<uint8_t>((i * 53 + 9) & 0xFFu);
+        }
+        std::vector<float> out(64, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::Q2_0, blk, 64, out).ok());
+        for (int i = 0; i < 64; ++i) {
+            const int q = static_cast<int>((blk[2 + i / 4] >> ((i % 4) * 2)) & 3u) - 1;
+            CHECK(out[i] == -0.75f * static_cast<float>(q));
+        }
+    }
+
+    // --- Q4_0: 32 elems, f16 d + uint8 qs[16] split-half nibbles biased -8 ---
+    {
+        std::vector<uint8_t> blk(18, 0u);
+        put_le16(blk.data() + 0, f32_to_f16(0.5f));
+        for (int i = 0; i < 16; ++i) {
+            blk[2 + i] = static_cast<uint8_t>((i & 0x0Fu) | (((15 - i) & 0x0Fu) << 4u));
+        }
+        std::vector<float> out(32, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::Q4_0, blk, 32, out).ok());
+        for (int i = 0; i < 16; ++i) {
+            CHECK(out[i]      == 0.5f * static_cast<float>(i - 8));
+            CHECK(out[i + 16] == 0.5f * static_cast<float>((15 - i) - 8));
+        }
+    }
+
+    // --- Q5_0: 32 elems, f16 d + uint8 qh[4] + uint8 qs[16] biased -16 ---
+    {
+        std::vector<uint8_t> blk(22, 0u);
+        put_le16(blk.data() + 0, f32_to_f16(0.25f));
+        const uint32_t qh = 0xA55A3C96u;
+        blk[2] = static_cast<uint8_t>(qh & 0xFFu);
+        blk[3] = static_cast<uint8_t>((qh >> 8u) & 0xFFu);
+        blk[4] = static_cast<uint8_t>((qh >> 16u) & 0xFFu);
+        blk[5] = static_cast<uint8_t>((qh >> 24u) & 0xFFu);
+        for (int i = 0; i < 16; ++i) {
+            blk[6 + i] = static_cast<uint8_t>(((i * 3) & 0x0Fu) | (((i * 5 + 1) & 0x0Fu) << 4u));
+        }
+        std::vector<float> out(32, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::Q5_0, blk, 32, out).ok());
+        for (int i = 0; i < 16; ++i) {
+            const int q_lo = static_cast<int>((blk[6 + i] & 0x0Fu) | (((qh >> i) & 1u) << 4u)) - 16;
+            const int q_hi = static_cast<int>((blk[6 + i] >> 4u)   | (((qh >> (i + 16)) & 1u) << 4u)) - 16;
+            CHECK(out[i]      == 0.25f * static_cast<float>(q_lo));
+            CHECK(out[i + 16] == 0.25f * static_cast<float>(q_hi));
+        }
+    }
+
+    // --- MXFP4: 32 elems, E8M0 shared exponent + split-half E2M1 nibbles ---
+    {
+        static constexpr float kE2M1[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+        };
+        std::vector<uint8_t> blk(17, 0u);
+        blk[0] = 129u; // 2^(129 - 127) = 4.0
+        for (int i = 0; i < 16; ++i) {
+            blk[1 + i] = static_cast<uint8_t>((i & 0x0Fu) | (((15 - i) & 0x0Fu) << 4u));
+        }
+        std::vector<float> out(32, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::MXFP4, blk, 32, out).ok());
+        for (int i = 0; i < 16; ++i) {
+            CHECK(out[i]      == 4.0f * kE2M1[i]);
+            CHECK(out[i + 16] == 4.0f * kE2M1[15 - i]);
+        }
+    }
+
+    // --- NVFP4: 64 elems = 4 x 16-elem sub-blocks, UE4M3 scales + split-half E2M1 nibbles ---
+    {
+        static constexpr float kE2M1[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+        };
+        std::vector<uint8_t> blk(36, 0u);
+        blk[0] = 0x38u; // 1.0
+        blk[1] = 0x40u; // 2.0
+        blk[2] = 0x30u; // 0.5
+        blk[3] = 0x48u; // 4.0
+        const float sb_scales[4] = {1.0f, 2.0f, 0.5f, 4.0f};
+        for (int s = 0; s < 4; ++s) {
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t lo = static_cast<uint8_t>((j + s) & 0x0Fu);
+                const uint8_t hi = static_cast<uint8_t>((j + 8 + s) & 0x0Fu);
+                blk[4 + s * 8 + j] = static_cast<uint8_t>(lo | (hi << 4u));
+            }
+        }
+        std::vector<float> out(64, 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::NVFP4, blk, 64, out).ok());
+        for (int s = 0; s < 4; ++s) {
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t lo = static_cast<uint8_t>((j + s) & 0x0Fu);
+                const uint8_t hi = static_cast<uint8_t>((j + 8 + s) & 0x0Fu);
+                CHECK(out[s * 16 + j]     == sb_scales[s] * kE2M1[lo]);
+                CHECK(out[s * 16 + 8 + j] == sb_scales[s] * kE2M1[hi]);
+            }
+        }
+    }
+
+    // --- FP8: OCP E4M3FN byte-for-byte decode (zeros, subnormals, normals, negatives, max 448) ---
+    {
+        const std::vector<uint8_t> blk = {
+            0x00u, 0x80u, 0x01u, 0x07u, 0x08u, 0x38u, 0xB8u, 0x40u, 0x7Eu, 0xFEu
+        };
+        std::vector<float> out(blk.size(), 0.0f);
+        REQUIRE(dequantize_gguf_row_f32(QuantId::FP8, blk, static_cast<uint32_t>(blk.size()), out).ok());
+        CHECK(out[0] == 0.0f);
+        CHECK(out[1] == 0.0f);
+        CHECK(std::signbit(out[1]));
+        CHECK(out[2] == std::ldexp(1.0f, -9));
+        CHECK(out[3] == 7.0f * std::ldexp(1.0f, -9));
+        CHECK(out[4] == std::ldexp(1.0f, -6));
+        CHECK(out[5] == 1.0f);
+        CHECK(out[6] == -1.0f);
+        CHECK(out[7] == 2.0f);
+        CHECK(out[8] == 448.0f);
+        CHECK(out[9] == -448.0f);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -402,15 +730,26 @@ TEST_CASE("QuantRepack: bit-exact tile32x256 round-trip, partial tails, and TP r
     };
 
     const std::vector<Case> cases = {
-        {QuantId::Q4_K, 37,   512, 7,  35},
-        {QuantId::Q5_K, 65,   256, 32, 65},
-        {QuantId::Q6_K, 33,   512, 0,  19},
-        {QuantId::Q8_0, 37,   320, 5,  37},  // Partial row tile AND partial col tile!
-        {QuantId::BF16, 37,   320, 11, 37},
-        {QuantId::BF16, 13,   271, 3,  11},  // Non-power-of-two odd K!
-        {QuantId::F16,  37,   320, 4,  36},
-        {QuantId::F16,  13,   271, 2,  13},
-        {QuantId::Q4_K, 2688, 512, 1024, 1536}, // Muse/DFlash2 non-512 dim slice
+        {QuantId::Q4_K,  37,   512, 7,    35},
+        {QuantId::Q5_K,  65,   256, 32,   65},
+        {QuantId::Q6_K,  33,   512, 0,    19},
+        {QuantId::Q8_0,  37,   320, 5,    37},  // Partial row tile AND partial col tile!
+        {QuantId::BF16,  37,   320, 11,   37},
+        {QuantId::BF16,  13,   271, 3,    11},  // Non-power-of-two odd K!
+        {QuantId::F16,   37,   320, 4,    36},
+        {QuantId::F16,   13,   271, 2,    13},
+        {QuantId::Q4_K,  2688, 512, 1024, 1536}, // Muse/DFlash2 non-512 dim slice
+        // WP 1B.1A: 8 new Tier-A quants (full + partial tails + TP row slices)
+        {QuantId::Q2_K,  37,   512, 7,    35},
+        {QuantId::Q3_K,  65,   256, 32,   65},
+        {QuantId::Q2_0,  37,   320, 5,    37},  // 64-elem block partial col tile
+        {QuantId::Q4_0,  37,   320, 9,    36},  // 32-elem block partial col tile
+        {QuantId::Q5_0,  37,   320, 3,    34},  // 32-elem block partial col tile
+        {QuantId::MXFP4, 37,   320, 11,   37},  // 32-elem block partial col tile
+        {QuantId::NVFP4, 37,   320, 6,    35},  // 64-elem block partial col tile
+        {QuantId::FP8,   37,   320, 4,    36},
+        {QuantId::FP8,   13,   271, 2,    13},  // Odd non-power-of-two K
+        {QuantId::MXFP4, 2688, 512, 1024, 1536},
     };
 
     uint32_t seed = 101u;
@@ -534,7 +873,7 @@ TEST_CASE("QuantRepack & GemmDispatch: error validation, split-K selection, and 
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     CHECK(is_quant_compiled(QuantId::Q4_K));
 #else
-    for (QuantId q : kM1ActiveQuants) {
+    for (QuantId q : kImplementedQuants) {
         CHECK_FALSE(is_quant_compiled(q));
     }
     // Verify clean UnsupportedHardware returns when built without HIP

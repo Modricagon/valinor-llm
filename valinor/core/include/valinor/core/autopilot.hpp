@@ -266,6 +266,25 @@ struct AutopilotPlan {
     SettingSource                    src_parallel         = SettingSource::Default;
 };
 
+struct ParsedTpEnv {
+    bool                   enabled = false;
+    std::optional<int32_t> explicit_world_size;
+};
+
+// Unified parser for VALINOR_TP across Autopilot, valinor-server, and valinor-engine:
+//   - "0" / "off" / "false" / "no"  -> { enabled = false, explicit_world_size = 1 }
+//   - "1" / "on"  / "true"  / "yes" -> { enabled = true,  explicit_world_size = nullopt } (auto-count >= 2 GPUs)
+//   - integer N >= 2 (e.g. "2".."N") -> { enabled = true,  explicit_world_size = N }
+//   - empty / invalid                -> nullopt
+[[nodiscard]] std::optional<ParsedTpEnv> parse_valinor_tp_env(std::string_view value) noexcept;
+
+// Honors Autopilot's drafter disable decision (plan.active && plan.supported &&
+// plan.draft_kind == DraftKind::None) by clearing draft_path in-place so constrained
+// local-VRAM hosts boot standalone instead of failing with OOM. Returns true if cleared.
+[[nodiscard]] bool apply_autopilot_draft_decision(
+    const AutopilotPlan& plan,
+    std::filesystem::path& draft_path) noexcept;
+
 [[nodiscard]] UserOverrides parse_user_overrides(
     const std::vector<std::string>& args,
     const IEnvProvider& env);

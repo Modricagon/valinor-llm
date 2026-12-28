@@ -601,11 +601,18 @@ TEST_CASE("WP1.6 valinor-engine CLI Round-Trip: --valinor-auto-dry-run & --parit
     const auto dump_path = dir / "toy_muse_cli_ref.json";
     REQUIRE(write_toy_muse_gguf(gguf_path, ToyMuseConfig{}).ok());
 
-    // 1. --valinor-auto-dry-run (JSON) on toy GGUF
+    // 1. --valinor-auto-dry-run (JSON) on toy GGUF + [L-R2-2] -ctk/-ctv aliases & unknown flag rejection
     {
         const std::string cmd = quote_arg(cli_bin) + " --valinor-auto-dry-run --json -m " + quote_arg(gguf_path);
         const int rc = run_cli_cmd(cmd);
         CHECK(rc == 0);
+
+        const std::string cmd_ct = quote_arg(cli_bin) +
+                                   " --valinor-auto-dry-run --json -ctk q8 -ctv q4 -m " + quote_arg(gguf_path);
+        CHECK(run_cli_cmd(cmd_ct) == 0);
+
+        const std::string cmd_bad = quote_arg(cli_bin) + " --bogus-unknown-flag -m " + quote_arg(gguf_path);
+        CHECK(run_cli_cmd(cmd_bad) != 0);
     }
 
     // 2. --dump-ref on 1x GPU -> --parity-check against dump with --no-graphs AND --tp-same-gpu 2!

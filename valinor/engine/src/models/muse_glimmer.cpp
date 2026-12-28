@@ -210,7 +210,7 @@ core::Result<kernels::WeightTensor> load_row_sharded_matrix(
     int device_id,
     std::vector<uint8_t>& repack_buf) {
     const kernels::QuantId quant = kernels::quant_id_from_gguf(info.quant_type);
-    if (!kernels::is_m1_active_quant(quant) || !kernels::is_quant_compiled(quant)) {
+    if (!kernels::is_implemented_quant(quant) || !kernels::is_quant_compiled(quant)) {
         return core::Status::Error(
             core::ErrorCode::UnsupportedFormat,
             "tensor '" + info.name + "' uses uncompiled/unsupported quant");
@@ -248,7 +248,7 @@ core::Result<kernels::WeightTensor> load_col_sharded_matrix(
     std::vector<uint8_t>& slice_raw_buf,
     std::vector<uint8_t>& repack_buf) {
     const kernels::QuantId src_quant = kernels::quant_id_from_gguf(info.quant_type);
-    if (!kernels::is_m1_active_quant(src_quant) || !kernels::is_quant_compiled(src_quant)) {
+    if (!kernels::is_implemented_quant(src_quant) || !kernels::is_quant_compiled(src_quant)) {
         return core::Status::Error(
             core::ErrorCode::UnsupportedFormat,
             "tensor '" + info.name + "' uses uncompiled/unsupported quant");
@@ -596,7 +596,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                     return core::Status::Error(core::ErrorCode::CorruptFormat, "missing tensor: " + name);
                 }
                 const auto q = kernels::quant_id_from_gguf(ti->quant_type);
-                if (!kernels::is_m1_active_quant(q)) {
+                if (!kernels::is_implemented_quant(q)) {
                     return core::Status::Error(core::ErrorCode::UnsupportedFormat, "unsupported quant on " + name);
                 }
                 if (rows_l > 0u) {

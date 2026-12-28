@@ -1562,6 +1562,105 @@ TEST_CASE("Autopilot exhaustive CLI/Env parser, enum helpers, rescue nudge, draf
                 GgufModelSummary moe_by_bytes;
                 moe_by_bytes.moe_expert_bytes = 1024;
                 CHECK(moe_by_bytes.is_moe());
+
+                // [M-R2-1] Regression: apply_autopilot_draft_decision honors Autopilot disabling drafter
+                {
+                    // Constrained 16 GiB Windows Muse Q4_K + DFlash2: Autopilot disables drafter -> clear draft_path
+                    AutopilotInput win16;
+                    win16.hw      = make_hw(true, 64, 56, {make_gpu(0, 120001, 16384, 512, 15200)});
+                    win16.model   = make_muse_q4k();
+                    win16.drafter = make_dflash2_draft();
+                    const auto plan_off = plan_autopilot(win16);
+                    REQUIRE(plan_off.active);
+                    REQUIRE(plan_off.supported);
+                    REQUIRE(plan_off.draft_kind == DraftKind::None);
+                    std::filesystem::path dp = "M:/models/muse-dflash2.gguf";
+                    CHECK(apply_autopilot_draft_decision(plan_off, dp));
+                    CHECK(dp.empty());
+                    // Calling again on already-empty path returns false
+                    CHECK_FALSE(apply_autopilot_draft_decision(plan_off, dp));
+
+                    // Roomy 24 GiB host where Autopilot keeps DFlash2 -> draft_path preserved
+                    AutopilotInput roomy;
+                    roomy.hw      = make_hw(false, 64, 56, {make_gpu(0, 110000, 24576, 512)});
+                    roomy.model   = make_muse_q4k();
+                    roomy.drafter = make_dflash2_draft();
+                    const auto plan_on = plan_autopilot(roomy);
+                    REQUIRE(plan_on.active);
+                    REQUIRE(plan_on.supported);
+                    REQUIRE(plan_on.draft_kind == DraftKind::DFlash2);
+                    std::filesystem::path dp_keep = "M:/models/muse-dflash2.gguf";
+                    CHECK_FALSE(apply_autopilot_draft_decision(plan_on, dp_keep));
+                    CHECK(dp_keep == "M:/models/muse-dflash2.gguf");
+
+                    // Inactive or unsupported plan never clears caller's draft_path
+                    AutopilotPlan inactive_plan = plan_off;
+                    inactive_plan.active = false;
+                    CHECK_FALSE(apply_autopilot_draft_decision(inactive_plan, dp_keep));
+                    CHECK(dp_keep == "M:/models/muse-dflash2.gguf");
+
+                    AutopilotPlan unsupported_plan = plan_off;
+                    unsupported_plan.supported = false;
+                    CHECK_FALSE(apply_autopilot_draft_decision(unsupported_plan, dp_keep));
+                    CHECK(dp_keep == "M:/models/muse-dflash2.gguf");
+                }
+
+                // [M-R2-2] Regression: unified VALINOR_TP env var parser & Autopilot integration
+                {
+                    for (const char* off_tok : {"0", "off", "OFF", "false", "False", "no", " 0 "}) {
+                        const auto p = parse_valinor_tp_env(off_tok);
+                        REQUIRE_MESSAGE(p.has_value(), off_tok);
+                        CHECK_FALSE(p->enabled);
+                        REQUIRE(p->explicit_world_size.has_value());
+                        CHECK(*p->explicit_world_size == 1);
+                    }
+                    for (const char* on_tok : {"1", "on", "ON", "true", "True", "yes", " 1 "}) {
+                        const auto p = parse_valinor_tp_env(on_tok);
+                        REQUIRE_MESSAGE(p.has_value(), on_tok);
+                        CHECK(p->enabled);
+                        CHECK_FALSE(p->explicit_world_size.has_value());
+                    }
+                    for (int32_t n : {2, 3, 4, 8, 64}) {
+                        const std::string tok = " " + std::to_string(n) + " ";
+                        const auto p = parse_valinor_tp_env(tok);
+                        REQUIRE_MESSAGE(p.has_value(), tok);
+                        CHECK(p->enabled);
+                        REQUIRE(p->explicit_world_size.has_value());
+                        CHECK(*p->explicit_world_size == n);
+                    }
+                    for (const char* bad_tok : {"", "   ", "abc", "-1", "2abc", "65", "9999999999999"}) {
+                        CHECK_FALSE(parse_valinor_tp_env(bad_tok).has_value());
+                    }
+
+                    // Verify parse_user_overrides maps VALINOR_TP="0"/"off"/"false" -> world_size=1,
+                    // "1"/"on"/"true" -> tp_enabled=true (auto-count >=2), "3" -> world_size=3
+                    MockEnv e_off;
+                    e_off.vars["VALINOR_TP"] = "false";
+                    const auto ov_off = parse_user_overrides({}, e_off);
+                    CHECK(ov_off.tp_enabled == false);
+                    CHECK(ov_off.tp_world_size == 1);
+                    CHECK(ov_off.src_tp == SettingSource::Env);
+
+                    MockEnv e_on;
+                    e_on.vars["VALINOR_TP"] = "true";
+                    const auto ov_on = parse_user_overrides({}, e_on);
+                    CHECK(ov_on.tp_enabled == true);
+                    CHECK_FALSE(ov_on.tp_world_size.has_value());
+                    CHECK(ov_on.src_tp == SettingSource::Env);
+
+                    MockEnv e_n;
+                    e_n.vars["VALINOR_TP"] = "3";
+                    const auto ov_n = parse_user_overrides({}, e_n);
+                    CHECK(ov_n.tp_enabled == true);
+                    CHECK(ov_n.tp_world_size == 3);
+                    CHECK(ov_n.src_tp == SettingSource::Env);
+
+                    MockEnv e_bad;
+                    e_bad.vars["VALINOR_TP"] = "invalid_tp";
+                    const auto ov_bad = parse_user_overrides({}, e_bad);
+                    CHECK_FALSE(ov_bad.tp_enabled.has_value());
+                    CHECK_FALSE(ov_bad.tp_world_size.has_value());
+                }
             }
         }
 
