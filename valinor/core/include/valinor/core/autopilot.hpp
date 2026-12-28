@@ -138,6 +138,11 @@ struct UserOverrides {
     bool                         has_mmproj         = false;
     uint64_t                     mmproj_bytes       = 0;
 
+    // Dense host streaming overrides (WP 1B.2)
+    std::optional<bool>          dense_host_stream;
+    std::optional<bool>          host_embed;
+    std::optional<uint32_t>      overflow_ffn_layers;
+
     // Speculative & MoE
     std::optional<int32_t>       draft_n_max;
     std::optional<double>        tree_alpha;
@@ -170,6 +175,9 @@ struct UserOverrides {
     SettingSource src_gemm_split_k = SettingSource::Default;
     SettingSource src_tail_skip   = SettingSource::Default;
     SettingSource src_parallel    = SettingSource::Default;
+    SettingSource src_dense_host_stream = SettingSource::Default;
+    SettingSource src_host_embed        = SettingSource::Default;
+    SettingSource src_overflow_ffn      = SettingSource::Default;
 };
 
 struct AutopilotInput {
@@ -210,9 +218,11 @@ struct AutopilotPlan {
     KvDtype                          kv_v_dtype           = KvDtype::Q4;
 
     // Memory & arenas
-    HostArenaMode                    host_arena_mode      = HostArenaMode::AllVram;
-    uint32_t                         host_stream_ffn_layers = 0; // For DenseHostStream
-    int64_t                          arena_margin_mib     = 4096;
+    HostArenaMode                    host_arena_mode        = HostArenaMode::AllVram;
+    bool                             host_embed             = false; // Place token_embd.weight in mapped pinned host RAM
+    uint32_t                         host_stream_ffn_layers = 0;     // Overflow FFN layers for DenseHostStream
+    uint64_t                         dynamic_pool_bytes     = 0;     // Planned DynamicPool size (drafter + staging)
+    int64_t                          arena_margin_mib       = 4096;
     int64_t                          vram_reserve_mib     = 768;
     int64_t                          oom_spare_mib        = 512;
     int64_t                          cache_ram_mib        = 0;
@@ -264,6 +274,9 @@ struct AutopilotPlan {
     SettingSource                    src_gemm_split_k     = SettingSource::Default;
     SettingSource                    src_tail_skip        = SettingSource::Default;
     SettingSource                    src_parallel         = SettingSource::Default;
+    SettingSource                    src_dense_host_stream = SettingSource::Default;
+    SettingSource                    src_host_embed        = SettingSource::Default;
+    SettingSource                    src_overflow_ffn      = SettingSource::Default;
 };
 
 struct ParsedTpEnv {

@@ -107,6 +107,23 @@ struct PrefillBucketSelection {
     const PrefillScratchConfig& cfg,
     uint32_t n_kv);
 
+// Selects evenly interleaved overflow FFN layers in [1, n_layers - 1] (or all layers when
+// overflow_count >= n_layers) so async ping-pong H2D DMA overlaps cleanly with VRAM compute.
+[[nodiscard]] std::vector<bool> select_overflow_ffn_layers(
+    uint32_t n_layers,
+    uint32_t overflow_count);
+
+// Constructs a calibrated PrefillScratchConfig for dense models under --ubatch-fit-nkv so short
+// prompts run at full max_ubatch while ultra-long contexts (64K..1M) smoothly adapt micro-batch size.
+[[nodiscard]] PrefillScratchConfig build_dense_prefill_scratch_config(
+    uint32_t hidden_size,
+    uint32_t q_dim_local,
+    uint32_t kv_dim_local,
+    uint32_t ffn_local,
+    uint32_t n_head_q_local,
+    uint32_t max_ubatch,
+    uint64_t available_scratch_bytes = 0) noexcept;
+
 // ---------------------------------------------------------------------------
 // Zone 1 Pure-C++ DynamicPool Free-List & Priority/Eviction Ledger
 // ---------------------------------------------------------------------------

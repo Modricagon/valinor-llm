@@ -156,6 +156,9 @@ public:
 
     [[nodiscard]] virtual std::span<const uint32_t> target_tap_layers() const noexcept = 0;
 
+    // Maximum trailing prompt window (in tokens) needed for prefill tap ingestion (e.g. DFlash2 SWA window).
+    [[nodiscard]] virtual uint32_t tap_tail_window() const noexcept { return 2048u; }
+
     // Optional prompt/tap lifecycle hooks (default no-op for stateless or non-tap drafters).
     virtual void reset_state() noexcept {}
 

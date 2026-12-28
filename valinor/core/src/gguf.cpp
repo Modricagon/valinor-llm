@@ -1065,6 +1065,13 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
             s.moe_expert_bytes += t.byte_size;
         } else {
             s.dense_bytes += t.byte_size;
+            if (t.name == "token_embd.weight") {
+                s.embed_bytes += t.byte_size;
+            } else if (t.name.find("ffn_gate.weight") != std::string::npos ||
+                       t.name.find("ffn_up.weight") != std::string::npos ||
+                       t.name.find("ffn_down.weight") != std::string::npos) {
+                s.ffn_dense_bytes += t.byte_size;
+            }
             if (t.name.find("token_embd") == std::string::npos && t.quant_type == GgufQuantType::Q4_K) {
                 s.q4k_dense_bytes += t.byte_size;
             }

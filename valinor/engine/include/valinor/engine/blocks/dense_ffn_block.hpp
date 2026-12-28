@@ -53,6 +53,19 @@ public:
         uint32_t split_k_override = 0,
         bench::RooflineProfiler* profiler = nullptr) const;
 
+    [[nodiscard]] core::Status forward_local_with_weights(
+        const runtime::HipStream& stream,
+        const DenseFfnWeights& weights_override,
+        const void* x_norm_f16,
+        void* ffn_hidden_f16,
+        float* out_partial_f32,
+        uint32_t T,
+        void* gemm_scratch,
+        size_t gemm_scratch_bytes,
+        ILoRAHook* lora_hook = nullptr,
+        uint32_t split_k_override = 0,
+        bench::RooflineProfiler* profiler = nullptr) const;
+
     [[nodiscard]] static core::Status allreduce_output(
         runtime::TpWorld& tp_world,
         std::span<float* const> rank_partials_f32,

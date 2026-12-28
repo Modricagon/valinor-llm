@@ -137,6 +137,7 @@ public:
         const int32_t* accepted_slots_opt = nullptr) override;
 
     [[nodiscard]] std::span<const uint32_t> target_tap_layers() const noexcept override;
+    [[nodiscard]] uint32_t tap_tail_window() const noexcept override;
 
     [[nodiscard]] core::Status propose_tree(
         const runtime::HipStream& stream,

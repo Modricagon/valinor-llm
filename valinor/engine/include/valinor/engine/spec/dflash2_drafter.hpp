@@ -199,6 +199,10 @@ public:
         return resolved_tap_layers_;
     }
 
+    [[nodiscard]] uint32_t tap_tail_window() const noexcept override {
+        return (spec_.sliding_window > 0u) ? spec_.sliding_window : 2048u;
+    }
+
     [[nodiscard]] core::Status ingest_taps(
         const runtime::HipStream& stream,
         const void* const* tap_ptrs_dev,

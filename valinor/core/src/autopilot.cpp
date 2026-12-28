@@ -400,6 +400,15 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
     env_bool("VALINOR_SPEC_SKIP_PREFILL_TAPS", ov.spec_skip_prefill_taps, &ov.src_skip_taps);
     env_i32("VALINOR_SPEC_PREFILL_EVICT", ov.spec_prefill_evict_tokens, &ov.src_spec_evict);
     env_bool("VALINOR_MMPROJ_LAZY_GPU", ov.mmproj_lazy_gpu, &ov.src_mmproj_lazy);
+    env_bool("VALINOR_DENSE_HOST_STREAM", ov.dense_host_stream, &ov.src_dense_host_stream);
+    env_bool("VALINOR_HOST_EMBED", ov.host_embed, &ov.src_host_embed);
+    if (env.is_set("VALINOR_OVERFLOW_FFN_LAYERS")) {
+        const int64_t v = env.get_int("VALINOR_OVERFLOW_FFN_LAYERS", -1);
+        if (v >= 0) {
+            ov.overflow_ffn_layers = static_cast<uint32_t>(v);
+            ov.src_overflow_ffn    = SettingSource::Env;
+        }
+    }
     env_i32("VALINOR_DRAFT_N_MAX", ov.draft_n_max, &ov.src_draft_n_max);
     env_f64("VALINOR_TREE_ALPHA", ov.tree_alpha, ov.src_tree_alpha);
     env_f64("VALINOR_TREE_MIN_P", ov.tree_min_p, ov.src_tree_min_p);
@@ -541,6 +550,17 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
             ov.src_mmproj_lazy = SettingSource::Cli;
         } else if (key == "--mmproj-gpu-ttl") {
             cli_i32(0, ov.mmproj_gpu_ttl_sec);
+        } else if (key == "--dense-host-stream" || key == "--no-dense-host-stream") {
+            ov.dense_host_stream     = (key == "--dense-host-stream");
+            ov.src_dense_host_stream = SettingSource::Cli;
+        } else if (key == "--host-embed" || key == "--no-host-embed") {
+            ov.host_embed     = (key == "--host-embed");
+            ov.src_host_embed = SettingSource::Cli;
+        } else if (key == "--overflow-ffn-layers") {
+            if (auto n = take_i64(0); n.has_value()) {
+                ov.overflow_ffn_layers = static_cast<uint32_t>(*n);
+                ov.src_overflow_ffn    = SettingSource::Cli;
+            }
         } else if (key == "--spec-draft-n-max") {
             cli_i32(0, ov.draft_n_max, &ov.src_draft_n_max);
         } else if (key == "--tree-alpha") {
@@ -848,6 +868,14 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         plan.src_gemm_split_k      = ov.gemm_split_k.has_value() ? ov.src_gemm_split_k : SettingSource::Default;
         plan.moe_tail_skip         = ov.moe_tail_skip.value_or(0);
         plan.src_tail_skip         = ov.moe_tail_skip.has_value() ? ov.src_tail_skip : SettingSource::Default;
+        plan.host_embed            = ov.host_embed.value_or(false);
+        plan.src_host_embed        = ov.host_embed.has_value() ? ov.src_host_embed : SettingSource::Default;
+        plan.host_stream_ffn_layers = ov.overflow_ffn_layers.value_or(0u);
+        plan.src_overflow_ffn      = ov.overflow_ffn_layers.has_value() ? ov.src_overflow_ffn : SettingSource::Default;
+        if (ov.dense_host_stream.value_or(false) || plan.host_embed || plan.host_stream_ffn_layers > 0u) {
+            plan.host_arena_mode       = HostArenaMode::DenseHostStream;
+            plan.src_dense_host_stream = ov.dense_host_stream.has_value() ? ov.src_dense_host_stream : SettingSource::Cli;
+        }
         plan.notes.push_back("Valinor Autopilot disabled via user override");
         return plan;
     }
@@ -1107,11 +1135,40 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     const double ple_mib   = static_cast<double>(model.ple_bytes) / static_cast<double>(kBytesPerMib);
     const double dense_per_rank_mib = dense_mib / static_cast<double>(plan.world_size);
 
-    // 6. Tight-VRAM OOM guard (honest M1: DENSE_HOST_STREAM arrives in Milestone 1B,
-    //    so all dense weights must fit in local dedicated VRAM with 0 MiB WDDM Shared spill).
+    const double embed_mib = (model.embed_bytes > 0)
+                                 ? (static_cast<double>(model.embed_bytes) / static_cast<double>(kBytesPerMib))
+                                 : ((model.architecture == "muse-glimmer") ? 722.0 : std::min(dense_mib * 0.12, 768.0));
+    const double ffn_per_layer_mib =
+        (model.ffn_dense_bytes > 0 && model.block_count > 0)
+            ? ((static_cast<double>(model.ffn_dense_bytes) / static_cast<double>(kBytesPerMib)) /
+               static_cast<double>(model.block_count))
+            : ((model.block_count > 0)
+                   ? std::max(1.0, (std::max(0.0, dense_mib - embed_mib) * 0.78) / static_cast<double>(model.block_count))
+                   : 214.0);
+    const double non_ffn_dense_mib =
+        std::max(0.0, dense_mib - embed_mib - ffn_per_layer_mib * static_cast<double>(model.block_count));
+
+    const uint64_t avail_ram_mib = hw.effective_ram_avail_mib();
+    const uint64_t total_ram_mib = hw.ram_total_mib > 0 ? hw.ram_total_mib : avail_ram_mib;
+    const uint64_t in_use_mib    = total_ram_mib > avail_ram_mib ? (total_ram_mib - avail_ram_mib) : 0;
+
+    // 6. Tight-VRAM OOM guard (supports WP 1B.2 DENSE_HOST_STREAM when discrete VRAM is 12+ GiB
+    //    or explicitly requested, while still rejecting impossible configurations cleanly).
     constexpr double kDenseMinScratchMib = 192.0;
     const double dense_min_kv_mib =
         estimate_kv_per_rank_mib(model, 2048, plan.world_size, KvDtype::Q8, KvDtype::Q4, false, 1);
+
+    const bool user_forbids_dense_stream = ov.dense_host_stream.has_value() && !*ov.dense_host_stream;
+    const bool user_forces_dense_stream =
+        ov.dense_host_stream.value_or(false) ||
+        ov.host_embed.value_or(false) ||
+        (ov.overflow_ffn_layers.has_value() && *ov.overflow_ffn_layers > 0u);
+    const bool can_dense_host_stream =
+        !model.is_moe() &&
+        !plan.is_unified_apu &&
+        !user_forbids_dense_stream &&
+        (avail_ram_mib >= 8192) &&
+        ((plan.world_size == 1 && min_rank_free_mib >= 10240) || user_forces_dense_stream);
 
     if (model.is_moe()) {
         if (dense_per_rank_mib + 2560.0 > static_cast<double>(min_rank_budget_mib)) {
@@ -1119,6 +1176,15 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
             plan.reject_reason = "OOM guard: dense weights (" + std::to_string(static_cast<uint64_t>(dense_per_rank_mib)) +
                                  " MiB/rank) + 2560 MiB runtime headroom exceed free VRAM (" +
                                  std::to_string(min_rank_budget_mib) + " MiB/rank)";
+            return plan;
+        }
+    } else if (can_dense_host_stream) {
+        const double min_resident_per_rank_mib = non_ffn_dense_mib / static_cast<double>(plan.world_size);
+        if (min_resident_per_rank_mib + kDenseMinScratchMib + dense_min_kv_mib > static_cast<double>(min_rank_free_mib)) {
+            plan.supported     = false;
+            plan.reject_reason = "OOM guard: non-FFN dense weights (" + std::to_string(static_cast<uint64_t>(min_resident_per_rank_mib)) +
+                                 " MiB/rank) + minimal KV/scratch headroom exceed free local VRAM (" +
+                                 std::to_string(min_rank_free_mib) + " MiB/rank)";
             return plan;
         }
     } else {
@@ -1141,6 +1207,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     KvDtype auto_kv_v = KvDtype::Q4;
     int32_t auto_ctx  = 65536;
     bool    dense_tight_local_fit = false;
+    bool    dense_host_stream_active = false;
 
     if (!model.is_moe()) {
         // Dense model (Muse-Glimmer / generic dense): keep 100% inside local VRAM budget (0 MiB WDDM Shared spill).
@@ -1153,84 +1220,160 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
             local_vram_cap_mib - w_plus_draft -
             estimate_kv_per_rank_mib(model, 131072, plan.world_size, KvDtype::F16, KvDtype::F16, false, plan.parallel_slots);
 
-        if (headroom_262_f16 >= 1024.0) {
+        if (!user_forces_dense_stream && headroom_262_f16 >= 1024.0) {
             auto_kv_k = KvDtype::F16;
             auto_kv_v = KvDtype::F16;
             auto_ctx  = 262144;
-        } else if (headroom_131_f16 >= 768.0) {
+        } else if (!user_forces_dense_stream && headroom_131_f16 >= 768.0) {
             auto_kv_k = KvDtype::F16;
             auto_kv_v = KvDtype::F16;
             auto_ctx  = 131072;
         } else {
-            // Honest M1 tight-VRAM fit: NEVER falsely claim DENSE_HOST_STREAM (arrives in M1B).
-            // Cap KV/context and drop neural drafter lease if needed so total VRAM stays strictly
-            // inside local VRAM budget (0 MiB WDDM Shared spill).
-            plan.host_arena_mode        = HostArenaMode::AllVram;
-            plan.host_stream_ffn_layers = 0u;
-            auto_kv_k                   = KvDtype::Q8;
-            auto_kv_v                   = KvDtype::Q4;
+            auto_kv_k = KvDtype::Q8;
+            auto_kv_v = KvDtype::Q4;
 
-            double eff_draft_mib = draft_rank0_overhead_mib;
-            const double min_kv_4k = estimate_kv_per_rank_mib(
-                model, 4096, plan.world_size, auto_kv_k, auto_kv_v, false, plan.parallel_slots);
-            if (plan.draft_kind != DraftKind::None &&
-                (dense_per_rank_mib + eff_draft_mib + min_kv_4k + kDenseMinScratchMib > local_vram_cap_mib)) {
-                const uint64_t req_mib = static_cast<uint64_t>(
-                    std::ceil(dense_per_rank_mib + eff_draft_mib + min_kv_4k + kDenseMinScratchMib));
-                plan.warnings.push_back(
-                    "Drafter disabled for M1 local-VRAM fit (" + std::to_string(req_mib) +
-                    " MiB exceeds " + std::to_string(min_rank_budget_mib) +
-                    " MiB local VRAM budget; 16 GiB DENSE_HOST_STREAM arrives in Milestone 1B — 0 MiB WDDM Shared spill)");
-                plan.draft_kind = DraftKind::None;
-                eff_draft_mib   = 0.0;
-                dense_tight_local_fit = true;
-            }
-
-            static constexpr int32_t kCtxTiers[] = {131072, 65536, 32768, 16384, 8192, 4096, 2048};
             const int32_t tier_max_ctx =
                 (min_rank_budget_mib >= 18432) ? 131072 :
                 (min_rank_budget_mib >= 14336) ? 65536 :
                 (min_rank_budget_mib >= 10240) ? 32768 : 16384;
-            int32_t chosen_ctx = std::min<int32_t>(4096, tier_max_ctx);
-            bool    fit_found  = false;
-            for (int32_t cand : kCtxTiers) {
-                if (cand > tier_max_ctx) {
-                    continue;
+
+            // Check whether ALL_VRAM fits cleanly with desired context + drafter without streaming.
+            const KvDtype eff_kv_k = ov.kv_k_dtype.value_or(auto_kv_k);
+            const KvDtype eff_kv_v = ov.kv_v_dtype.value_or(auto_kv_v);
+            const int32_t default_stream_ctx =
+                (plan.draft_kind != DraftKind::None && min_rank_budget_mib < 18432) ? 32768 : tier_max_ctx;
+            const int32_t target_ctx_for_fit =
+                ov.n_ctx.value_or((model.context_length > 0 && default_stream_ctx > static_cast<int32_t>(model.context_length))
+                                      ? static_cast<int32_t>(model.context_length)
+                                      : default_stream_ctx);
+            const double kv_fit_mib = estimate_kv_per_rank_mib(
+                model, target_ctx_for_fit, plan.world_size, eff_kv_k, eff_kv_v, false, plan.parallel_slots);
+            constexpr double kDenseComfortableScratchMib = 384.0;
+            const bool all_vram_fits_comfortably =
+                (dense_per_rank_mib + draft_rank0_overhead_mib + kv_fit_mib + kDenseComfortableScratchMib <= local_vram_cap_mib);
+
+            if (can_dense_host_stream && (user_forces_dense_stream || !all_vram_fits_comfortably)) {
+                // WP 1B.2 DENSE_HOST_STREAM:
+                //   1) Place token_embd.weight in GPU-mapped pinned host RAM (host_embed = true, ~721 MiB saved)
+                //   2) Compute minimum interleaved overflow FFN layers + 2-slot DynamicPool ping-pong staging
+                //      so Muse Q4_K + DFlash2 + KV + scratch stay strictly inside local DXGI VRAM budget
+                //      (0 MiB WDDM Shared spill!).
+                dense_host_stream_active    = true;
+                plan.host_arena_mode        = HostArenaMode::DenseHostStream;
+                plan.src_dense_host_stream  = ov.dense_host_stream.has_value() ? ov.src_dense_host_stream : SettingSource::Autopilot;
+                plan.host_embed             = ov.host_embed.value_or(true);
+                plan.src_host_embed         = ov.host_embed.has_value() ? ov.src_host_embed : SettingSource::Autopilot;
+
+                auto_ctx = target_ctx_for_fit;
+                const double kv_with_swa_mib = kv_fit_mib + 100.0; // SWA prefill ring headroom
+                const double scratch_est_mib = (min_rank_budget_mib >= 14336) ? 384.0 : 256.0;
+                const double safety_mib      = 256.0;
+                const double target_cap_mib  = std::max(4096.0, local_vram_cap_mib - safety_mib);
+                const double base_w_mib      = std::max(0.0, dense_per_rank_mib - (plan.host_embed ? (embed_mib / static_cast<double>(plan.world_size)) : 0.0));
+                const double ffn_layer_rank_mib = ffn_per_layer_mib / static_cast<double>(plan.world_size);
+
+                // Check if host_embed alone suffices (K == 0 overflow FFN layers -> zero FFN PCIe streaming!)
+                const double need_k0_mib = base_w_mib + draft_rank0_overhead_mib + kv_with_swa_mib + scratch_est_mib;
+                uint32_t auto_k = 0u;
+                double   dyn_pool_mib = (plan.draft_kind != DraftKind::None) ? (draft_rank0_overhead_mib + 16.0) : 2.0;
+
+                if (need_k0_mib > target_cap_mib || (ov.overflow_ffn_layers.has_value() && *ov.overflow_ffn_layers > 0u)) {
+                    const double staging_2slot_mib = 2.0 * ffn_layer_rank_mib;
+                    const double need_with_staging = need_k0_mib + staging_2slot_mib;
+                    const double excess_mib        = std::max(0.0, need_with_staging - target_cap_mib);
+                    auto_k = (ffn_layer_rank_mib > 0.0)
+                                 ? static_cast<uint32_t>(std::ceil(excess_mib / ffn_layer_rank_mib))
+                                 : 0u;
+                    auto_k = std::min<uint32_t>(auto_k, model.block_count);
+                    if (ov.overflow_ffn_layers.has_value()) {
+                        plan.host_stream_ffn_layers = std::min<uint32_t>(*ov.overflow_ffn_layers, model.block_count);
+                        plan.src_overflow_ffn       = ov.src_overflow_ffn;
+                    } else {
+                        plan.host_stream_ffn_layers = auto_k;
+                        plan.src_overflow_ffn       = SettingSource::Autopilot;
+                    }
+                    dyn_pool_mib = (plan.draft_kind != DraftKind::None ? draft_rank0_overhead_mib : 0.0) +
+                                   (plan.host_stream_ffn_layers > 0u ? staging_2slot_mib : 0.0) + 16.0;
+                } else {
+                    plan.host_stream_ffn_layers = ov.overflow_ffn_layers.value_or(0u);
+                    plan.src_overflow_ffn       = ov.overflow_ffn_layers.has_value() ? ov.src_overflow_ffn : SettingSource::Autopilot;
                 }
-                const double kv_mib = estimate_kv_per_rank_mib(
-                    model, cand, plan.world_size, auto_kv_k, auto_kv_v, false, plan.parallel_slots);
-                if (dense_per_rank_mib + eff_draft_mib + kv_mib + kDenseMinScratchMib <= local_vram_cap_mib) {
-                    chosen_ctx = cand;
-                    fit_found  = true;
-                    break;
+                plan.dynamic_pool_bytes = static_cast<uint64_t>(std::ceil(dyn_pool_mib)) * kBytesPerMib;
+
+                plan.notes.push_back(
+                    "Enabled DENSE_HOST_STREAM (host_embed=" + std::string(plan.host_embed ? "on" : "off") +
+                    ", overflow_ffn_layers=" + std::to_string(plan.host_stream_ffn_layers) + "/" +
+                    std::to_string(model.block_count) +
+                    ", dynamic_pool=" + std::to_string(plan.dynamic_pool_bytes / kBytesPerMib) +
+                    " MiB) to fit strictly inside " + std::to_string(min_rank_budget_mib) +
+                    " MiB local VRAM budget (0 MiB WDDM Shared spill)");
+            } else {
+                // ALL_VRAM tight-VRAM fit (either fits cleanly in ALL_VRAM, or user passed --no-dense-host-stream,
+                // or host RAM < 8 GiB / unified APU). Keep total VRAM strictly inside local budget (0 MiB Shared spill).
+                plan.host_arena_mode        = HostArenaMode::AllVram;
+                plan.host_embed             = ov.host_embed.value_or(false);
+                plan.host_stream_ffn_layers = 0u;
+                plan.src_dense_host_stream  = ov.dense_host_stream.has_value() ? ov.src_dense_host_stream : SettingSource::Autopilot;
+                plan.src_host_embed         = ov.host_embed.has_value() ? ov.src_host_embed : SettingSource::Autopilot;
+
+                double eff_draft_mib = draft_rank0_overhead_mib;
+                const double min_kv_4k = estimate_kv_per_rank_mib(
+                    model, 4096, plan.world_size, auto_kv_k, auto_kv_v, false, plan.parallel_slots);
+                if (plan.draft_kind != DraftKind::None &&
+                    (dense_per_rank_mib + eff_draft_mib + min_kv_4k + kDenseMinScratchMib > local_vram_cap_mib)) {
+                    const uint64_t req_mib = static_cast<uint64_t>(
+                        std::ceil(dense_per_rank_mib + eff_draft_mib + min_kv_4k + kDenseMinScratchMib));
+                    plan.warnings.push_back(
+                        "Drafter disabled for ALL_VRAM local-VRAM fit (" + std::to_string(req_mib) +
+                        " MiB exceeds " + std::to_string(min_rank_budget_mib) +
+                        " MiB local VRAM budget; enable --dense-host-stream to run drafter with 0 MiB WDDM Shared spill)");
+                    plan.draft_kind       = DraftKind::None;
+                    eff_draft_mib         = 0.0;
+                    dense_tight_local_fit = true;
                 }
-            }
-            if (!fit_found) {
-                // Fallback to dedicated free VRAM when conservative DXGI budget is tighter than model weights
+
+                static constexpr int32_t kCtxTiers[] = {131072, 65536, 32768, 16384, 8192, 4096, 2048};
+                int32_t chosen_ctx = std::min<int32_t>(4096, tier_max_ctx);
+                bool    fit_found  = false;
                 for (int32_t cand : kCtxTiers) {
                     if (cand > tier_max_ctx) {
                         continue;
                     }
                     const double kv_mib = estimate_kv_per_rank_mib(
                         model, cand, plan.world_size, auto_kv_k, auto_kv_v, false, plan.parallel_slots);
-                    if (dense_per_rank_mib + eff_draft_mib + kv_mib + kDenseMinScratchMib <= static_cast<double>(min_rank_free_mib)) {
+                    if (dense_per_rank_mib + eff_draft_mib + kv_mib + kDenseMinScratchMib <= local_vram_cap_mib) {
                         chosen_ctx = cand;
+                        fit_found  = true;
                         break;
                     }
                 }
-                plan.warnings.push_back(
-                    "Tight local VRAM budget (" + std::to_string(min_rank_budget_mib) +
-                    " MiB); capped context to " + std::to_string(chosen_ctx) +
-                    " with KV=q8/q4 (16 GiB DENSE_HOST_STREAM arrives in Milestone 1B)");
-                dense_tight_local_fit = true;
-            } else if (chosen_ctx <= 32768 && (dense_per_rank_mib + 1536.0 > local_vram_cap_mib)) {
-                dense_tight_local_fit = true;
-                plan.notes.push_back(
-                    "Sized context=" + std::to_string(chosen_ctx) +
-                    " with KV=q8/q4 to stay strictly inside " + std::to_string(min_rank_budget_mib) +
-                    " MiB local VRAM budget (0 MiB WDDM Shared spill; full DENSE_HOST_STREAM arrives in M1B)");
+                if (!fit_found) {
+                    // Fallback to dedicated free VRAM when conservative DXGI budget is tighter than model weights
+                    for (int32_t cand : kCtxTiers) {
+                        if (cand > tier_max_ctx) {
+                            continue;
+                        }
+                        const double kv_mib = estimate_kv_per_rank_mib(
+                            model, cand, plan.world_size, auto_kv_k, auto_kv_v, false, plan.parallel_slots);
+                        if (dense_per_rank_mib + eff_draft_mib + kv_mib + kDenseMinScratchMib <= static_cast<double>(min_rank_free_mib)) {
+                            chosen_ctx = cand;
+                            break;
+                        }
+                    }
+                    plan.warnings.push_back(
+                        "Tight local VRAM budget (" + std::to_string(min_rank_budget_mib) +
+                        " MiB); capped context to " + std::to_string(chosen_ctx) +
+                        " with KV=q8/q4 (enable --dense-host-stream for larger context/drafter headroom)");
+                    dense_tight_local_fit = true;
+                } else if (chosen_ctx <= 32768 && (dense_per_rank_mib + 1536.0 > local_vram_cap_mib)) {
+                    dense_tight_local_fit = true;
+                    plan.notes.push_back(
+                        "Sized context=" + std::to_string(chosen_ctx) +
+                        " with KV=q8/q4 to stay strictly inside " + std::to_string(min_rank_budget_mib) +
+                        " MiB local VRAM budget (0 MiB WDDM Shared spill)");
+                }
+                auto_ctx = chosen_ctx;
             }
-            auto_ctx = chosen_ctx;
         }
     } else {
         // MoE models
@@ -1275,9 +1418,6 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     plan.src_ctx    = ov.n_ctx.has_value() ? ov.src_ctx : SettingSource::Autopilot;
 
     // 8. Smooth Proportional Free-RAM Sizing (16 GB - 256+ GB, incl. 24/48/80/96/192 GB).
-    const uint64_t avail_ram_mib = hw.effective_ram_avail_mib();
-    const uint64_t total_ram_mib = hw.ram_total_mib > 0 ? hw.ram_total_mib : avail_ram_mib;
-    const uint64_t in_use_mib    = total_ram_mib > avail_ram_mib ? (total_ram_mib - avail_ram_mib) : 0;
 
     // Base proportional margin
     const double base_pct = hw.is_windows ? 0.10 : 0.085;
@@ -1310,7 +1450,9 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     bool is_partial_streaming = false;
 
     if (!model.is_moe()) {
-        plan.host_arena_mode = HostArenaMode::AllVram;
+        if (!dense_host_stream_active) {
+            plan.host_arena_mode = HostArenaMode::AllVram;
+        }
     } else if (moe_all_vram) {
         plan.host_arena_mode = HostArenaMode::AllVram;
     } else {
@@ -1408,38 +1550,56 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     }
 
     // --ubatch-fit-nkv
-    const bool auto_ubatch_fit = model.is_moe() && !plan.is_unified_apu;
+    const bool auto_ubatch_fit =
+        !plan.is_unified_apu &&
+        (model.is_moe() || dense_host_stream_active || dense_tight_local_fit);
     plan.ubatch_fit_nkv = ov.ubatch_fit_nkv.value_or(auto_ubatch_fit);
     plan.src_ubatch_fit = ov.ubatch_fit_nkv.has_value() ? ov.src_ubatch_fit : SettingSource::Autopilot;
 
     // --spec-prefill-evict & --spec-skip-prefill-taps
     const bool has_dflash_or_dspine =
         (plan.draft_kind == DraftKind::DFlash2 || plan.draft_kind == DraftKind::DSpine);
+    const double dense_host_stream_mib =
+        dense_host_stream_active
+            ? ((plan.host_embed ? embed_mib : 0.0) +
+               static_cast<double>(plan.host_stream_ffn_layers) * ffn_per_layer_mib)
+            : 0.0;
     int32_t auto_spec_evict = 0;
-    if (model.is_moe() && has_dflash_or_dspine && plan.parallel_slots == 1 &&
-        !plan.is_unified_apu && !is_partial_streaming && !moe_all_vram) {
-        const bool vram_tight = (min_rank_free_mib < 22528) || (plan.n_ctx >= 524288 && min_rank_free_mib < 32768);
-        const int64_t headroom_for_shadow =
-            host_avail_after_extras - static_cast<int64_t>(std::ceil(moe_mib)) - eff_margin;
-        if (vram_tight && headroom_for_shadow >= static_cast<int64_t>(draft_rank0_overhead_mib) + 2048) {
-            auto_spec_evict = 16384;
+    if (has_dflash_or_dspine && plan.parallel_slots == 1 && !plan.is_unified_apu && !is_partial_streaming) {
+        if (model.is_moe() && !moe_all_vram) {
+            const bool vram_tight = (min_rank_free_mib < 22528) || (plan.n_ctx >= 524288 && min_rank_free_mib < 32768);
+            const int64_t headroom_for_shadow =
+                host_avail_after_extras - static_cast<int64_t>(std::ceil(moe_mib)) - eff_margin;
+            if (vram_tight && headroom_for_shadow >= static_cast<int64_t>(draft_rank0_overhead_mib) + 2048) {
+                auto_spec_evict = 16384;
+            }
+        } else if (!model.is_moe() && (dense_host_stream_active || dense_tight_local_fit)) {
+            const int64_t headroom_for_shadow =
+                host_avail_after_extras - static_cast<int64_t>(std::ceil(dense_host_stream_mib)) - eff_margin;
+            if (headroom_for_shadow >= static_cast<int64_t>(draft_rank0_overhead_mib) + 2048) {
+                auto_spec_evict = 16384;
+            }
         }
     }
     plan.spec_prefill_evict_tokens = ov.spec_prefill_evict_tokens.value_or(auto_spec_evict);
     plan.src_spec_evict            = ov.spec_prefill_evict_tokens.has_value() ? ov.src_spec_evict : SettingSource::Autopilot;
 
     const bool auto_skip_taps =
-        (has_dflash_or_dspine && plan.parallel_slots == 1 &&
-         ((model.is_moe() && !plan.is_unified_apu && (plan.spec_prefill_evict_tokens > 0 || plan.n_ctx >= 65536)) ||
-          dense_tight_local_fit));
+        (has_dflash_or_dspine && plan.parallel_slots == 1 && !plan.is_unified_apu &&
+         ((model.is_moe() && (plan.spec_prefill_evict_tokens > 0 || plan.n_ctx >= 65536)) ||
+          (!model.is_moe() && (dense_host_stream_active || dense_tight_local_fit || plan.spec_prefill_evict_tokens > 0))));
     plan.spec_skip_prefill_taps = ov.spec_skip_prefill_taps.value_or(auto_skip_taps);
     plan.src_skip_taps          = ov.spec_skip_prefill_taps.has_value() ? ov.src_skip_taps : SettingSource::Autopilot;
 
     // 10. PLE residency & --cache-ram / --cache-disk sizing.
     const int64_t resident_host_model_mib =
-        (!model.is_moe() || moe_all_vram)
-            ? 0
-            : (is_partial_streaming ? host_avail_after_extras : static_cast<int64_t>(std::ceil(moe_mib)));
+        !model.is_moe()
+            ? static_cast<int64_t>(std::ceil(
+                  dense_host_stream_mib +
+                  (plan.spec_prefill_evict_tokens > 0 ? draft_rank0_overhead_mib : 0.0)))
+            : (moe_all_vram
+                   ? 0
+                   : (is_partial_streaming ? host_avail_after_extras : static_cast<int64_t>(std::ceil(moe_mib))));
 
     bool auto_ple_ram = false;
     if (ple_mib > 0.0 && !is_partial_streaming) {
@@ -1492,7 +1652,9 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     //     (strict precedence: CLI > Env > Tuned Profile > Autopilot > Default).
     int32_t auto_batch = 4096;
     if (!model.is_moe()) {
-        if (dense_tight_local_fit) {
+        if (dense_host_stream_active) {
+            auto_batch = (min_rank_budget_mib >= 14336) ? 2048 : 1024;
+        } else if (dense_tight_local_fit) {
             auto_batch = 512;
         } else if (min_rank_budget_mib >= 18432) {
             auto_batch = 4096;
@@ -1658,8 +1820,12 @@ std::string format_autopilot_plan_text(const AutopilotPlan& plan) {
         << " (" << setting_source_name(plan.src_batch) << ")\n";
     oss << "KV Cache:     K=" << kv_dtype_name(plan.kv_k_dtype) << " (" << setting_source_name(plan.src_kv_k) << ")"
         << ", V=" << kv_dtype_name(plan.kv_v_dtype) << " (" << setting_source_name(plan.src_kv_v) << ")\n";
-    oss << "Host Arena:   " << host_arena_mode_name(plan.host_arena_mode)
-        << " margin=" << plan.arena_margin_mib << " MiB (" << setting_source_name(plan.src_margin) << ")\n";
+    oss << "Host Arena:   " << host_arena_mode_name(plan.host_arena_mode);
+    if (plan.host_arena_mode == HostArenaMode::DenseHostStream || plan.host_embed || plan.host_stream_ffn_layers > 0) {
+        oss << " host_embed=" << (plan.host_embed ? "on" : "off")
+            << " overflow_ffn=" << plan.host_stream_ffn_layers;
+    }
+    oss << " margin=" << plan.arena_margin_mib << " MiB (" << setting_source_name(plan.src_margin) << ")\n";
     oss << "Caches:       cache_ram=" << plan.cache_ram_mib << " MiB (" << setting_source_name(plan.src_cache_ram) << ")"
         << ", cache_disk=" << plan.cache_disk_mib << " MiB (" << setting_source_name(plan.src_cache_disk) << ")\n";
     oss << "Long-Ctx:     kv_host_sparse=" << (plan.kv_host_sparse ? "on" : "off")
@@ -1706,8 +1872,10 @@ std::string format_autopilot_plan_json(const AutopilotPlan& plan) {
     j["parallel_slots"]      = plan.parallel_slots;
     j["kv_k_dtype"]          = std::string(kv_dtype_name(plan.kv_k_dtype));
     j["kv_v_dtype"]          = std::string(kv_dtype_name(plan.kv_v_dtype));
-    j["host_arena_mode"]     = std::string(host_arena_mode_name(plan.host_arena_mode));
+    j["host_arena_mode"]        = std::string(host_arena_mode_name(plan.host_arena_mode));
+    j["host_embed"]             = plan.host_embed;
     j["host_stream_ffn_layers"] = plan.host_stream_ffn_layers;
+    j["dynamic_pool_bytes"]     = plan.dynamic_pool_bytes;
     j["arena_margin_mib"]    = plan.arena_margin_mib;
     j["vram_reserve_mib"]    = plan.vram_reserve_mib;
     j["oom_spare_mib"]       = plan.oom_spare_mib;

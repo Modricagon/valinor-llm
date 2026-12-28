@@ -325,6 +325,10 @@ std::span<const uint32_t> CompositeDrafter::target_tap_layers() const noexcept {
     return (neural_ != nullptr) ? neural_->target_tap_layers() : std::span<const uint32_t>{};
 }
 
+uint32_t CompositeDrafter::tap_tail_window() const noexcept {
+    return (neural_ != nullptr) ? neural_->tap_tail_window() : 0u;
+}
+
 core::Status CompositeDrafter::propose_tree(
     const runtime::HipStream& stream,
     int32_t anchor_token,

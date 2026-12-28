@@ -85,7 +85,7 @@ core::Status BumpLedger::reset(uint64_t to_offset) {
 // ---------------------------------------------------------------------------
 uint32_t select_nkv_bucket(uint32_t n_kv) noexcept {
     static constexpr uint32_t kBuckets[] = {
-        512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576
+        512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 491520, 524288, 1048576
     };
     for (uint32_t b : kBuckets) {
         if (n_kv <= b) {
@@ -135,6 +135,66 @@ core::Result<PrefillBucketSelection> fit_prefill_ubatch_for_nkv(
         static_cast<uint32_t>(clamped),
         clamped * bytes_per_tok,
     };
+}
+
+std::vector<bool> select_overflow_ffn_layers(uint32_t n_layers, uint32_t overflow_count) {
+    std::vector<bool> mask(n_layers, false);
+    if (n_layers == 0u || overflow_count == 0u) {
+        return mask;
+    }
+    if (overflow_count >= n_layers) {
+        std::fill(mask.begin(), mask.end(), true);
+        return mask;
+    }
+    // Evenly interleave K overflow layers across [1, n_layers - 1] so layer 0 always runs on
+    // VRAM while prologue DMA prefetches slots 0 and 1, and every pair of overflow layers is
+    // separated by floor((n_layers - 1) / K) VRAM layers for maximal DMA/compute overlap!
+    const uint64_t span = static_cast<uint64_t>(n_layers - 1u);
+    const uint64_t k    = static_cast<uint64_t>(overflow_count);
+    for (uint64_t idx = 0u; idx < k; ++idx) {
+        const uint64_t layer = 1u + (idx * span + span / 2u) / k;
+        mask[static_cast<size_t>(std::min<uint64_t>(layer, static_cast<uint64_t>(n_layers - 1u)))] = true;
+    }
+    return mask;
+}
+
+PrefillScratchConfig build_dense_prefill_scratch_config(
+    uint32_t hidden_size,
+    uint32_t q_dim_local,
+    uint32_t kv_dim_local,
+    uint32_t ffn_local,
+    uint32_t n_head_q_local,
+    uint32_t max_ubatch,
+    uint64_t available_scratch_bytes) noexcept {
+    PrefillScratchConfig cfg{};
+    const uint32_t safe_max = std::max<uint32_t>(1u, max_ubatch);
+    cfg.max_ubatch          = safe_max;
+    cfg.min_ubatch          = std::min<uint32_t>(32u, safe_max);
+    cfg.ubatch_step         = std::min<uint32_t>(32u, safe_max);
+
+    // Exact per-token activation footprint (residual + h_norm + q/gate/attn_out + k/v + sublayer + ffn_hidden)
+    const uint64_t base_per_tok =
+        static_cast<uint64_t>(hidden_size) * (sizeof(float) * 2u + sizeof(uint16_t)) +
+        static_cast<uint64_t>(q_dim_local) * (sizeof(uint16_t) * 3u) +
+        static_cast<uint64_t>(kv_dim_local) * (sizeof(uint16_t) * 2u) +
+        static_cast<uint64_t>(ffn_local) * sizeof(uint16_t);
+    // Attention score/working-set pressure per (token * bucket_n_kv): scales cleanly across 16K..1M buckets
+    // so short/medium prompts (<= 32K) keep full max_ubatch while 64K..1M smoothly shrink micro-batches.
+    const uint64_t attn_per_tok_nkv = std::max<uint64_t>(1u, (static_cast<uint64_t>(n_head_q_local) + 7u) / 8u);
+
+    cfg.bytes_per_token_base = base_per_tok;
+    cfg.bytes_per_token_nkv  = attn_per_tok_nkv;
+
+    // Default budget guarantees full max_ubatch through the 32K n_kv bucket while scaling smoothly
+    // across 64K, 128K, 256K, 480K, 512K, and 1M. If caller passes an explicit tighter scratch cap, honor it.
+    const uint64_t full_32k_budget =
+        static_cast<uint64_t>(safe_max) * (base_per_tok + 32768ull * attn_per_tok_nkv);
+    if (available_scratch_bytes > 0u) {
+        cfg.available_prefill_bytes = std::min<uint64_t>(available_scratch_bytes, full_32k_budget);
+    } else {
+        cfg.available_prefill_bytes = full_32k_budget;
+    }
+    return cfg;
 }
 
 // ---------------------------------------------------------------------------

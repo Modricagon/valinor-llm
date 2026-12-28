@@ -476,6 +476,75 @@ TEST_CASE("VRAM enums, alignment helpers, BumpLedger, and PrefillScratchConfig")
 
     pcfg.available_prefill_bytes = 1024;
     CHECK(fit_prefill_ubatch_for_nkv(pcfg, 65536).error_code() == ErrorCode::OutOfMemory);
+
+    // WP 1B.2: 480K bucket + build_dense_prefill_scratch_config monotonic transitions (16K..1M)
+    CHECK(select_nkv_bucket(491520) == 491520);
+    CHECK(select_nkv_bucket(491521) == 524288);
+    CHECK(select_nkv_bucket(1048576) == 1048576);
+    CHECK(select_nkv_bucket(1200000) == 1200000);
+
+    const auto muse_pcfg = build_dense_prefill_scratch_config(
+        /*hidden_size=*/6656u, /*q_dim_local=*/4096u, /*kv_dim_local=*/256u,
+        /*ffn_local=*/19968u, /*n_head_q_local=*/32u, /*max_ubatch=*/2048u);
+    auto f16k  = fit_prefill_ubatch_for_nkv(muse_pcfg, 16384u);
+    auto f32k  = fit_prefill_ubatch_for_nkv(muse_pcfg, 32768u);
+    auto f64k  = fit_prefill_ubatch_for_nkv(muse_pcfg, 65536u);
+    auto f128k = fit_prefill_ubatch_for_nkv(muse_pcfg, 131072u);
+    auto f256k = fit_prefill_ubatch_for_nkv(muse_pcfg, 262144u);
+    auto f480k = fit_prefill_ubatch_for_nkv(muse_pcfg, 491520u);
+    auto f512k = fit_prefill_ubatch_for_nkv(muse_pcfg, 524288u);
+    auto f1m   = fit_prefill_ubatch_for_nkv(muse_pcfg, 1048576u);
+    REQUIRE((f16k.ok() && f32k.ok() && f64k.ok() && f128k.ok() && f256k.ok() && f480k.ok() && f512k.ok() && f1m.ok()));
+    CHECK(f16k.value().bucket_n_kv == 16384u);
+    CHECK(f32k.value().bucket_n_kv == 32768u);
+    CHECK(f64k.value().bucket_n_kv == 65536u);
+    CHECK(f128k.value().bucket_n_kv == 131072u);
+    CHECK(f256k.value().bucket_n_kv == 262144u);
+    CHECK(f480k.value().bucket_n_kv == 491520u);
+    CHECK(f512k.value().bucket_n_kv == 524288u);
+    CHECK(f1m.value().bucket_n_kv == 1048576u);
+    CHECK(f16k.value().fitted_ubatch == 2048u);
+    CHECK(f32k.value().fitted_ubatch == 2048u);
+    CHECK(f64k.value().fitted_ubatch <= f32k.value().fitted_ubatch);
+    CHECK(f128k.value().fitted_ubatch <= f64k.value().fitted_ubatch);
+    CHECK(f256k.value().fitted_ubatch <= f128k.value().fitted_ubatch);
+    CHECK(f480k.value().fitted_ubatch <= f256k.value().fitted_ubatch);
+    CHECK(f512k.value().fitted_ubatch <= f480k.value().fitted_ubatch);
+    CHECK(f1m.value().fitted_ubatch < f32k.value().fitted_ubatch);
+    CHECK(f1m.value().fitted_ubatch >= muse_pcfg.min_ubatch);
+
+    // Explicit tighter available_scratch_bytes override honored
+    const auto tight_pcfg = build_dense_prefill_scratch_config(
+        6656u, 4096u, 256u, 19968u, 32u, 2048u, 64ULL << 20);
+    CHECK(tight_pcfg.available_prefill_bytes == (64ULL << 20));
+    auto ftight = fit_prefill_ubatch_for_nkv(tight_pcfg, 16384u);
+    REQUIRE(ftight.ok());
+    CHECK(ftight.value().fitted_ubatch < 2048u);
+
+    // WP 1B.2: select_overflow_ffn_layers interleaving invariants
+    CHECK(select_overflow_ffn_layers(0u, 3u).empty());
+    {
+        auto m0 = select_overflow_ffn_layers(4u, 0u);
+        REQUIRE(m0.size() == 4u);
+        CHECK(std::count(m0.begin(), m0.end(), true) == 0);
+    }
+    {
+        auto mall = select_overflow_ffn_layers(4u, 10u);
+        REQUIRE(mall.size() == 4u);
+        CHECK(std::count(mall.begin(), mall.end(), true) == 4);
+    }
+    {
+        auto m4_2 = select_overflow_ffn_layers(4u, 2u);
+        REQUIRE(m4_2.size() == 4u);
+        CHECK_FALSE(m4_2[0]); // Layer 0 stays in VRAM for DMA overlap prologue!
+        CHECK(std::count(m4_2.begin(), m4_2.end(), true) == 2);
+    }
+    {
+        auto m52_9 = select_overflow_ffn_layers(52u, 9u);
+        REQUIRE(m52_9.size() == 52u);
+        CHECK_FALSE(m52_9[0]);
+        CHECK(std::count(m52_9.begin(), m52_9.end(), true) == 9);
+    }
 }
 
 TEST_CASE("DynamicPoolLedger fragmentation, coalescing, priority/LRU eviction, and DynamicLease RAII") {

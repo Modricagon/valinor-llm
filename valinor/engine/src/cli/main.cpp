@@ -45,9 +45,10 @@ struct CliOptions {
     bool                  valinor_auto      = true;
     std::filesystem::path model_path;
     std::filesystem::path draft_path;
-    uint32_t              n_ctx             = 4096u;
-    engine::kernels::KvDtype kv_k           = engine::kernels::KvDtype::F16;
-    engine::kernels::KvDtype kv_v           = engine::kernels::KvDtype::F16;
+    std::optional<uint32_t> n_ctx;
+    std::optional<uint32_t> n_ubatch;
+    std::optional<engine::kernels::KvDtype> kv_k;
+    std::optional<engine::kernels::KvDtype> kv_v;
     bool                  no_graphs         = false;
     uint32_t              tp_world_size     = 0u; // 0 = default (1 GPU unless VALINOR_TP set), >=1 = explicit physical TP
     uint32_t              tp_same_gpu       = 0u;
@@ -64,6 +65,13 @@ struct CliOptions {
     std::optional<uint32_t> loop_end;
     engine::LoopKvMode    loop_kv_mode      = engine::LoopKvMode::Shared;
 
+    // DENSE_HOST_STREAM & dynamic prefill reclamation flags (WP 1B.2)
+    std::optional<bool>     dense_host_stream;
+    std::optional<bool>     host_embed;
+    std::optional<uint32_t> overflow_ffn_layers;
+    engine::DenseStreamDecodeMode dense_stream_decode = engine::DenseStreamDecodeMode::Auto;
+    std::optional<bool>     ubatch_fit_nkv;
+
     // Speculative decoding & XGrammar flags (WP 1.7)
     bool                  suffix_draft          = false;
     uint32_t              spec_draft_n_max      = 15u;
@@ -72,8 +80,8 @@ struct CliOptions {
     uint32_t              suffix_depth          = 8u;
     uint32_t              gemm_split_k          = 0u;
     std::string           json_schema_arg;
-    uint32_t              spec_prefill_evict    = 0u;
-    bool                  spec_skip_prefill_taps = false;
+    std::optional<uint32_t> spec_prefill_evict;
+    std::optional<bool>     spec_skip_prefill_taps;
 
     // Built-in Benchmark, Roofline Profiler & Live Auto-Tuner flags (WP 1.9)
     bool                  run_bench             = false;
@@ -110,6 +118,17 @@ void print_usage() {
         << "  --tree-min-p <f>           Speculative DFS tree min-p pruning threshold (default: 0.02)\n"
         << "  --spec-prefill-evict <N>   Evict drafter DynamicPool lease during prefills >= N tokens\n"
         << "  --spec-skip-prefill-taps   Skip hidden-state taps on non-tail prefill chunks\n"
+        << "  --no-spec-skip-prefill-taps Disable skipping non-tail prefill taps\n"
+        << "  --ubatch-fit-nkv           Fit prefill ubatch dynamically to live n_kv bucket\n"
+        << "  --no-ubatch-fit-nkv        Disable dynamic n_kv-bucketed ubatch fitting\n"
+        << "  --dense-host-stream        Enable DENSE_HOST_STREAM (0 MiB WDDM Shared spill on 16 GiB)\n"
+        << "  --no-dense-host-stream     Disable DENSE_HOST_STREAM (force ALL_VRAM)\n"
+        << "  --host-embed               Place repacked token_embd.weight in GPU-mapped pinned host RAM\n"
+        << "  --no-host-embed            Keep token_embd.weight in VRAM\n"
+        << "  --overflow-ffn-layers <N>  Stream N interleaved overflow FFN layers from pinned host RAM\n"
+        << "  --dense-stream-decode <m>  Decode streaming mode: auto | mapped | staged (default: auto)\n"
+        << "  -b, --batch-size <N>       Max prefill chunk / batch size\n"
+        << "  -ub, --ubatch-size <N>     Max prefill micro-batch size\n"
         << "  --json-schema <file|str>   Constrain generation on GPU via XGrammar JSON Schema\n"
         << "  --valinor-auto <on|off>    Enable or disable Autopilot (default: on)\n"
         << "  --valinor-auto-dry-run     Run pre-HIP hardware probe + Autopilot (~20 ms) and exit\n"
@@ -196,22 +215,28 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.n_ctx = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "-b" || arg == "--batch-size" || arg == "-ub" || arg == "--ubatch-size") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.n_ubatch = static_cast<uint32_t>(std::stoul(std::string(*v)));
         } else if (arg == "--kv-k" || arg == "-ctk" || arg == "--cache-type-k") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.kv_k = engine::kernels::parse_kv_dtype(*v);
-            if (!engine::kernels::is_valid_kv_dtype(opts.kv_k)) {
+            const auto dt = engine::kernels::parse_kv_dtype(*v);
+            if (!engine::kernels::is_valid_kv_dtype(dt)) {
                 err = "invalid --kv-k dtype: " + std::string(*v);
                 return false;
             }
+            opts.kv_k = dt;
         } else if (arg == "--kv-v" || arg == "-ctv" || arg == "--cache-type-v") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.kv_v = engine::kernels::parse_kv_dtype(*v);
-            if (!engine::kernels::is_valid_kv_dtype(opts.kv_v)) {
+            const auto dt = engine::kernels::parse_kv_dtype(*v);
+            if (!engine::kernels::is_valid_kv_dtype(dt)) {
                 err = "invalid --kv-v dtype: " + std::string(*v);
                 return false;
             }
+            opts.kv_v = dt;
         } else if (arg == "--no-graphs") {
             opts.no_graphs = true;
         } else if (arg == "--tp") {
@@ -337,6 +362,33 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             opts.spec_prefill_evict = static_cast<uint32_t>(std::stoul(std::string(*v)));
         } else if (arg == "--spec-skip-prefill-taps") {
             opts.spec_skip_prefill_taps = true;
+        } else if (arg == "--no-spec-skip-prefill-taps") {
+            opts.spec_skip_prefill_taps = false;
+        } else if (arg == "--ubatch-fit-nkv") {
+            opts.ubatch_fit_nkv = true;
+        } else if (arg == "--no-ubatch-fit-nkv") {
+            opts.ubatch_fit_nkv = false;
+        } else if (arg == "--dense-host-stream") {
+            opts.dense_host_stream = true;
+        } else if (arg == "--no-dense-host-stream") {
+            opts.dense_host_stream = false;
+        } else if (arg == "--host-embed") {
+            opts.host_embed = true;
+        } else if (arg == "--no-host-embed") {
+            opts.host_embed = false;
+        } else if (arg == "--overflow-ffn-layers") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.overflow_ffn_layers = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--dense-stream-decode") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto dm = engine::parse_dense_stream_decode_mode(*v);
+            if (!dm.has_value()) {
+                err = "invalid --dense-stream-decode mode: " + std::string(*v) + " (expected auto|mapped|staged)";
+                return false;
+            }
+            opts.dense_stream_decode = *dm;
         } else if (arg == "--allow-token-mismatch") {
             opts.thresholds.require_exact_tokens = false;
         } else if (arg == "--bench") {
@@ -674,6 +726,18 @@ core::Result<engine::ParitySample> run_generation(
     return out;
 }
 
+engine::kernels::KvDtype map_core_kv_dtype(core::KvDtype dt) noexcept {
+    switch (dt) {
+        case core::KvDtype::F16: return engine::kernels::KvDtype::F16;
+        case core::KvDtype::Fp8: return engine::kernels::KvDtype::Fp8;
+        case core::KvDtype::Q8:  return engine::kernels::KvDtype::Q8;
+        case core::KvDtype::Q6:  return engine::kernels::KvDtype::Q6;
+        case core::KvDtype::Q5:  return engine::kernels::KvDtype::Q5;
+        case core::KvDtype::Q4:  return engine::kernels::KvDtype::Q4;
+    }
+    return engine::kernels::KvDtype::F16;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -748,37 +812,99 @@ int main(int argc, char** argv) {
     auto runner = std::move(runner_res.value());
 
     engine::EngineLoadConfig lcfg{};
-    lcfg.model_path                = opts.model_path;
-    lcfg.max_ctx                   = opts.n_ctx;
-    lcfg.kv_k_dtype                = opts.kv_k;
-    lcfg.kv_v_dtype                = opts.kv_v;
-    lcfg.enable_graphs             = !opts.no_graphs;
-    lcfg.capture_full_logits       = opts.parity_check || !opts.dump_ref_file.empty();
-    lcfg.spec_skip_prefill_taps    = opts.spec_skip_prefill_taps;
-    lcfg.spec_prefill_evict_tokens = opts.spec_prefill_evict;
+    lcfg.model_path               = opts.model_path;
+    lcfg.max_ctx                  = opts.n_ctx.value_or(4096u);
+    lcfg.max_prefill_chunk        = opts.n_ubatch.value_or(512u);
+    lcfg.kv_k_dtype               = opts.kv_k.value_or(engine::kernels::KvDtype::F16);
+    lcfg.kv_v_dtype               = opts.kv_v.value_or(engine::kernels::KvDtype::F16);
+    lcfg.enable_graphs            = !opts.no_graphs;
+    lcfg.capture_full_logits      = opts.parity_check || !opts.dump_ref_file.empty();
+    lcfg.host_embed               = opts.host_embed.value_or(false);
+    lcfg.overflow_ffn_layers      = opts.overflow_ffn_layers.value_or(0u);
+    lcfg.dense_stream_decode_mode = opts.dense_stream_decode;
+    lcfg.ubatch_fit_nkv           = opts.ubatch_fit_nkv.value_or(false);
+    lcfg.spec_skip_prefill_taps   = opts.spec_skip_prefill_taps.value_or(false);
+    lcfg.spec_prefill_evict_tokens = opts.spec_prefill_evict.value_or(0u);
 
-    if (opts.valinor_auto && !opts.draft_path.empty()) {
+    auto model_sum = core::read_gguf_summary(opts.model_path);
+    std::optional<core::AutopilotPlan> active_plan;
+
+    if (opts.valinor_auto) {
         core::RealEnvProvider env;
         core::RealHwProbe     probe;
-        auto hw_res    = probe.probe(env);
-        auto model_sum = core::read_gguf_summary(opts.model_path);
-        auto draft_sum = core::read_gguf_summary(opts.draft_path);
-        if (hw_res.ok() && model_sum.ok() && draft_sum.ok()) {
+        auto hw_res = probe.probe(env);
+        if (hw_res.ok() && model_sum.ok()) {
             core::AutopilotInput inp{};
             inp.hw         = std::move(hw_res.value());
-            inp.model      = std::move(model_sum.value());
-            inp.drafter    = std::move(draft_sum.value());
+            inp.model      = model_sum.value();
             inp.overrides  = core::parse_user_overrides(raw_args, env);
             inp.config_dir = opts.auto_tune_dir.empty() ? core::default_config_dir(env) : opts.auto_tune_dir;
+            if (!opts.draft_path.empty()) {
+                if (auto draft_sum = core::read_gguf_summary(opts.draft_path); draft_sum.ok()) {
+                    inp.drafter = std::move(draft_sum.value());
+                }
+            }
             const auto plan = core::plan_autopilot(inp);
-            if (const auto orig_draft = opts.draft_path;
-                core::apply_autopilot_draft_decision(plan, opts.draft_path)) {
-                std::cerr << "[valinor-engine] Autopilot disabled drafter for local-VRAM fit; ignoring -md "
-                          << orig_draft.string() << "\n";
+            for (const auto& w : plan.warnings) {
+                std::cerr << "[valinor-engine] warning: " << w << "\n";
+            }
+            if (plan.active && plan.supported) {
+                active_plan = plan;
+                if (!opts.n_ctx.has_value() && plan.n_ctx > 0) {
+                    lcfg.max_ctx = static_cast<uint32_t>(plan.n_ctx);
+                }
+                if (!opts.n_ubatch.has_value() && plan.n_ubatch > 0) {
+                    lcfg.max_prefill_chunk = static_cast<uint32_t>(plan.n_ubatch);
+                }
+                if (!opts.kv_k.has_value()) {
+                    lcfg.kv_k_dtype = map_core_kv_dtype(plan.kv_k_dtype);
+                }
+                if (!opts.kv_v.has_value()) {
+                    lcfg.kv_v_dtype = map_core_kv_dtype(plan.kv_v_dtype);
+                }
+                if (!opts.host_embed.has_value()) {
+                    lcfg.host_embed = plan.host_embed;
+                }
+                if (!opts.overflow_ffn_layers.has_value()) {
+                    lcfg.overflow_ffn_layers = plan.host_stream_ffn_layers;
+                }
+                if (!opts.ubatch_fit_nkv.has_value()) {
+                    lcfg.ubatch_fit_nkv = plan.ubatch_fit_nkv;
+                }
+                if (!opts.spec_skip_prefill_taps.has_value()) {
+                    lcfg.spec_skip_prefill_taps = plan.spec_skip_prefill_taps;
+                }
+                if (!opts.spec_prefill_evict.has_value() && plan.spec_prefill_evict_tokens > 0) {
+                    lcfg.spec_prefill_evict_tokens = static_cast<uint32_t>(plan.spec_prefill_evict_tokens);
+                }
+                if (const auto orig_draft = opts.draft_path;
+                    core::apply_autopilot_draft_decision(plan, opts.draft_path)) {
+                    std::cerr << "[valinor-engine] Autopilot disabled drafter for local-VRAM fit; ignoring -md "
+                              << orig_draft.string() << "\n";
+                }
             }
         }
     }
 
+    // If user explicitly passed --dense-host-stream with --valinor-auto off, enable host_embed if unset
+    if (opts.dense_host_stream.has_value()) {
+        if (!*opts.dense_host_stream) {
+            if (!opts.host_embed.has_value())          lcfg.host_embed          = false;
+            if (!opts.overflow_ffn_layers.has_value()) lcfg.overflow_ffn_layers = 0u;
+        } else if (!opts.valinor_auto && !opts.host_embed.has_value()) {
+            lcfg.host_embed = true;
+        }
+    }
+
+    // Ensure non-explicit context covers prompt + generation tokens (e.g. compact toy models)
+    if (!opts.n_ctx.has_value()) {
+        const uint32_t min_needed = static_cast<uint32_t>(opts.prompt_ids.size()) + opts.max_tokens + 64u;
+        if (lcfg.max_ctx < min_needed) {
+            lcfg.max_ctx = min_needed;
+        }
+    }
+
+    uint64_t drafter_dyn_bytes = 0u;
     if (!opts.draft_path.empty()) {
         auto dspec = engine::spec::read_dflash2_spec(opts.draft_path);
         if (!dspec.ok()) {
@@ -791,7 +917,7 @@ int main(int argc, char** argv) {
             std::cerr << "[valinor-engine] failed sizing drafter DynamicPool: " << dyn_est.status().to_string() << "\n";
             return 1;
         }
-        lcfg.dynamic_pool_bytes = std::max(lcfg.dynamic_pool_bytes, dyn_est.value());
+        drafter_dyn_bytes = dyn_est.value();
     }
 
     if (opts.tp_same_gpu >= 2u) {
@@ -858,6 +984,34 @@ int main(int argc, char** argv) {
         lcfg.loop_override.loop_start  = opts.loop_start.value_or(0u);
         lcfg.loop_override.loop_end    = opts.loop_end.value_or(0u);
         lcfg.loop_override.kv_mode     = opts.loop_kv_mode;
+    }
+
+    // Size DynamicPool accurately for DFlash2 + 2-slot ping-pong staging when DENSE_HOST_STREAM is active
+    uint64_t staging_2slot_bytes = 0u;
+    if (lcfg.overflow_ffn_layers > 0u) {
+        const uint64_t raw_layer_b =
+            (model_sum.ok() && model_sum.value().ffn_dense_bytes > 0u && model_sum.value().block_count > 0u)
+                ? (model_sum.value().ffn_dense_bytes / model_sum.value().block_count)
+                : (216ull << 20u);
+        const uint64_t pad_b = std::min<uint64_t>(4ull << 20u, std::max<uint64_t>(65536ull, raw_layer_b / 16ull));
+        const uint64_t per_rank_b =
+            (raw_layer_b + pad_b + lcfg.world.world_size - 1u) / std::max<uint32_t>(1u, lcfg.world.world_size);
+        staging_2slot_bytes = 2ull * ((per_rank_b + 255ull) & ~255ull) + (2ull << 20u);
+    }
+    lcfg.dynamic_pool_bytes = std::max<uint64_t>(lcfg.dynamic_pool_bytes, drafter_dyn_bytes + staging_2slot_bytes);
+
+    if (lcfg.host_embed || lcfg.overflow_ffn_layers > 0u) {
+        std::cerr << "[valinor-engine] DENSE_HOST_STREAM: host_embed=" << (lcfg.host_embed ? "on" : "off")
+                  << " overflow_ffn_layers=" << lcfg.overflow_ffn_layers
+                  << " decode_mode=" << engine::dense_stream_decode_mode_name(lcfg.dense_stream_decode_mode)
+                  << " ctx=" << lcfg.max_ctx
+                  << " ubatch=" << lcfg.max_prefill_chunk
+                  << " kv=" << engine::kernels::kv_dtype_name(lcfg.kv_k_dtype) << "/"
+                  << engine::kernels::kv_dtype_name(lcfg.kv_v_dtype)
+                  << " dyn_pool_mib=" << (lcfg.dynamic_pool_bytes >> 20u)
+                  << " ubatch_fit_nkv=" << (lcfg.ubatch_fit_nkv ? "on" : "off")
+                  << " skip_taps=" << (lcfg.spec_skip_prefill_taps ? "on" : "off")
+                  << " spec_evict=" << lcfg.spec_prefill_evict_tokens << "\n";
     }
 
     if (auto st = runner->load(lcfg); !st.ok()) {

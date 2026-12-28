@@ -52,6 +52,7 @@ struct ServerCliOptions {
     std::string           host                  = "127.0.0.1";
     int                   port                  = 9931;
     std::optional<uint32_t> n_ctx;
+    std::optional<uint32_t> n_ubatch;
     std::optional<engine::kernels::KvDtype> kv_k;
     std::optional<engine::kernels::KvDtype> kv_v;
     bool                  no_graphs             = false;
@@ -63,8 +64,13 @@ struct ServerCliOptions {
     std::optional<bool>   suffix_draft_override;
     std::optional<uint32_t> suffix_depth_override;
     uint32_t              spec_draft_n_max      = 15u;
+    std::optional<bool>   ubatch_fit_nkv;
     std::optional<bool>   spec_skip_prefill_taps;
     std::optional<uint32_t> spec_prefill_evict;
+    std::optional<bool>   dense_host_stream;
+    std::optional<bool>   host_embed;
+    std::optional<uint32_t> overflow_ffn_layers;
+    engine::DenseStreamDecodeMode dense_stream_decode = engine::DenseStreamDecodeMode::Auto;
     uint32_t              loop_count            = 1u;
     bool                  no_webui              = true;
     uint32_t              decode_deadline_ms    = 0u;
@@ -99,7 +105,18 @@ void print_usage() {
         << "  --suffix-depth <N>         Max suffix draft continuation tokens (0 = off, default: 8)\n"
         << "  --spec-draft-n-max <N>     Max speculative draft tree nodes (1..15, default: 15)\n"
         << "  --spec-skip-prefill-taps   Skip non-tail prefill drafter taps\n"
+        << "  --no-spec-skip-prefill-taps Disable skipping non-tail prefill drafter taps\n"
         << "  --spec-prefill-evict <N>   Evict drafter lease during prefills >= N tokens\n"
+        << "  --ubatch-fit-nkv           Fit prefill ubatch dynamically to live n_kv bucket\n"
+        << "  --no-ubatch-fit-nkv        Disable dynamic n_kv-bucketed ubatch fitting\n"
+        << "  --dense-host-stream        Enable DENSE_HOST_STREAM (0 MiB WDDM Shared spill)\n"
+        << "  --no-dense-host-stream     Disable DENSE_HOST_STREAM (force ALL_VRAM)\n"
+        << "  --host-embed               Place repacked token_embd.weight in GPU-mapped pinned host RAM\n"
+        << "  --no-host-embed            Keep token_embd.weight in VRAM\n"
+        << "  --overflow-ffn-layers <N>  Stream N interleaved overflow FFN layers from pinned host RAM\n"
+        << "  --dense-stream-decode <m>  Decode streaming mode: auto | mapped | staged (default: auto)\n"
+        << "  -b, --batch-size <N>       Max prefill chunk / batch size\n"
+        << "  -ub, --ubatch-size <N>     Max prefill micro-batch size\n"
         << "  --loop-count <N>           Layer loop repetitions (default: 1)\n"
         << "  --no-webui                 Disable built-in web UI\n"
         << "  --decode-deadline-ms <ms>  Decode fairness deadline budget in ms\n"
@@ -146,6 +163,10 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.n_ctx = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "-b" || arg == "--batch-size" || arg == "-ub" || arg == "--ubatch-size") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.n_ubatch = static_cast<uint32_t>(std::stoul(std::string(*v)));
         } else if (arg == "--kv-k" || arg == "-ctk" || arg == "--cache-type-k") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -218,6 +239,31 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.spec_prefill_evict = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--ubatch-fit-nkv") {
+            opts.ubatch_fit_nkv = true;
+        } else if (arg == "--no-ubatch-fit-nkv") {
+            opts.ubatch_fit_nkv = false;
+        } else if (arg == "--dense-host-stream") {
+            opts.dense_host_stream = true;
+        } else if (arg == "--no-dense-host-stream") {
+            opts.dense_host_stream = false;
+        } else if (arg == "--host-embed") {
+            opts.host_embed = true;
+        } else if (arg == "--no-host-embed") {
+            opts.host_embed = false;
+        } else if (arg == "--overflow-ffn-layers") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.overflow_ffn_layers = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--dense-stream-decode") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto dm = engine::parse_dense_stream_decode_mode(*v);
+            if (!dm.has_value()) {
+                err = "invalid --dense-stream-decode mode: " + std::string(*v) + " (expected auto|mapped|staged)";
+                return false;
+            }
+            opts.dense_stream_decode = *dm;
         } else if (arg == "--loop-count") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -378,6 +424,7 @@ int main(int argc, char** argv) {
     }
 
     uint32_t                 resolved_ctx                = opts.n_ctx.value_or(4096u);
+    uint32_t                 resolved_ubatch             = opts.n_ubatch.value_or(512u);
     engine::kernels::KvDtype resolved_kv_k               = opts.kv_k.value_or(engine::kernels::KvDtype::F16);
     engine::kernels::KvDtype resolved_kv_v               = opts.kv_v.value_or(engine::kernels::KvDtype::F16);
     uint32_t                 resolved_split_k            = 0u;
@@ -387,10 +434,14 @@ int main(int argc, char** argv) {
     uint32_t                 resolved_tp                 = opts.tp_world_size.value_or(0u);
     bool                     resolved_suffix_draft       = opts.suffix_draft_override.value_or(true);
     uint32_t                 resolved_suffix_depth       = opts.suffix_depth_override.value_or(8u);
+    bool                     resolved_ubatch_fit_nkv     = opts.ubatch_fit_nkv.value_or(false);
     bool                     resolved_skip_prefill_taps  = opts.spec_skip_prefill_taps.value_or(false);
     uint32_t                 resolved_spec_prefill_evict = opts.spec_prefill_evict.value_or(0u);
+    bool                     resolved_host_embed         = opts.host_embed.value_or(false);
+    uint32_t                 resolved_overflow_ffn       = opts.overflow_ffn_layers.value_or(0u);
     std::optional<core::AutopilotPlan> active_plan;
     std::vector<core::GpuDeviceInfo>   probed_gpus;
+    auto model_summary_res = core::read_gguf_summary(opts.model_path);
 
     bool env_tp_auto = false;
     if (!opts.tp_world_size.has_value()) {
@@ -408,12 +459,11 @@ int main(int argc, char** argv) {
     if (opts.valinor_auto) {
         core::RealHwProbe probe;
         auto hw_res    = probe.probe(env);
-        auto model_sum = core::read_gguf_summary(opts.model_path);
-        if (hw_res.ok() && model_sum.ok()) {
+        if (hw_res.ok() && model_summary_res.ok()) {
             probed_gpus = hw_res.value().gpus;
             core::AutopilotInput inp{};
             inp.hw         = std::move(hw_res.value());
-            inp.model      = std::move(model_sum.value());
+            inp.model      = model_summary_res.value();
             inp.overrides  = core::parse_user_overrides(raw_args, env);
             inp.config_dir = opts.config_dir.empty() ? core::default_config_dir(env) : opts.config_dir;
             if (!opts.draft_path.empty()) {
@@ -433,6 +483,9 @@ int main(int argc, char** argv) {
                 active_plan = plan;
                 if (!opts.n_ctx.has_value() && plan.n_ctx > 0) {
                     resolved_ctx = static_cast<uint32_t>(plan.n_ctx);
+                }
+                if (!opts.n_ubatch.has_value() && plan.n_ubatch > 0) {
+                    resolved_ubatch = static_cast<uint32_t>(plan.n_ubatch);
                 }
                 if (!opts.kv_k.has_value()) {
                     resolved_kv_k = map_core_kv_dtype(plan.kv_k_dtype);
@@ -457,11 +510,20 @@ int main(int argc, char** argv) {
                 if (!opts.suffix_depth_override.has_value() && plan.suffix_lookup_depth > 0) {
                     resolved_suffix_depth = static_cast<uint32_t>(plan.suffix_lookup_depth);
                 }
+                if (!opts.ubatch_fit_nkv.has_value()) {
+                    resolved_ubatch_fit_nkv = plan.ubatch_fit_nkv;
+                }
                 if (!opts.spec_skip_prefill_taps.has_value()) {
                     resolved_skip_prefill_taps = plan.spec_skip_prefill_taps;
                 }
                 if (!opts.spec_prefill_evict.has_value() && plan.spec_prefill_evict_tokens > 0) {
                     resolved_spec_prefill_evict = static_cast<uint32_t>(plan.spec_prefill_evict_tokens);
+                }
+                if (!opts.host_embed.has_value()) {
+                    resolved_host_embed = plan.host_embed;
+                }
+                if (!opts.overflow_ffn_layers.has_value()) {
+                    resolved_overflow_ffn = plan.host_stream_ffn_layers;
                 }
                 if (const auto orig_draft = opts.draft_path;
                     core::apply_autopilot_draft_decision(plan, opts.draft_path)) {
@@ -469,6 +531,14 @@ int main(int argc, char** argv) {
                               << orig_draft.string() << "\n";
                 }
             }
+        }
+    }
+    if (opts.dense_host_stream.has_value()) {
+        if (!*opts.dense_host_stream) {
+            if (!opts.host_embed.has_value())          resolved_host_embed   = false;
+            if (!opts.overflow_ffn_layers.has_value()) resolved_overflow_ffn = 0u;
+        } else if (!opts.valinor_auto && !opts.host_embed.has_value()) {
+            resolved_host_embed = true;
         }
     }
     if (resolved_tp == 0u && env_tp_auto) {
@@ -489,9 +559,14 @@ int main(int argc, char** argv) {
     engine::EngineLoadConfig lcfg{};
     lcfg.model_path                = opts.model_path;
     lcfg.max_ctx                   = resolved_ctx;
+    lcfg.max_prefill_chunk         = resolved_ubatch;
     lcfg.kv_k_dtype                = resolved_kv_k;
     lcfg.kv_v_dtype                = resolved_kv_v;
     lcfg.enable_graphs             = !opts.no_graphs;
+    lcfg.host_embed                = resolved_host_embed;
+    lcfg.overflow_ffn_layers       = resolved_overflow_ffn;
+    lcfg.dense_stream_decode_mode  = opts.dense_stream_decode;
+    lcfg.ubatch_fit_nkv            = resolved_ubatch_fit_nkv;
     lcfg.spec_skip_prefill_taps    = resolved_skip_prefill_taps;
     lcfg.spec_prefill_evict_tokens = resolved_spec_prefill_evict;
     int rank0_device_id = device_id;
@@ -549,6 +624,7 @@ int main(int argc, char** argv) {
         lcfg.use_loop_override        = true;
         lcfg.loop_override.loop_count = opts.loop_count;
     }
+    uint64_t drafter_dyn_bytes = 0u;
     if (!opts.draft_path.empty()) {
         auto dspec = engine::spec::read_dflash2_spec(opts.draft_path);
         if (!dspec.ok()) {
@@ -561,8 +637,21 @@ int main(int argc, char** argv) {
             std::cerr << "[valinor-server] failed sizing drafter DynamicPool: " << dyn_est.status().to_string() << "\n";
             return 1;
         }
-        lcfg.dynamic_pool_bytes = std::max(lcfg.dynamic_pool_bytes, dyn_est.value());
+        drafter_dyn_bytes = dyn_est.value();
     }
+    uint64_t staging_2slot_bytes = 0u;
+    if (lcfg.overflow_ffn_layers > 0u) {
+        const uint64_t raw_layer_b =
+            (model_summary_res.ok() && model_summary_res.value().ffn_dense_bytes > 0u &&
+             model_summary_res.value().block_count > 0u)
+                ? (model_summary_res.value().ffn_dense_bytes / model_summary_res.value().block_count)
+                : (216ull << 20u);
+        const uint64_t pad_b = std::min<uint64_t>(4ull << 20u, std::max<uint64_t>(65536ull, raw_layer_b / 16ull));
+        const uint64_t per_rank_b =
+            (raw_layer_b + pad_b + lcfg.world.world_size - 1u) / std::max<uint32_t>(1u, lcfg.world.world_size);
+        staging_2slot_bytes = 2ull * ((per_rank_b + 255ull) & ~255ull) + (2ull << 20u);
+    }
+    lcfg.dynamic_pool_bytes = std::max<uint64_t>(lcfg.dynamic_pool_bytes, drafter_dyn_bytes + staging_2slot_bytes);
 
     if (auto st = runner->load(lcfg); !st.ok()) {
         std::cerr << "[valinor-server] model load failed: " << st.to_string() << "\n";

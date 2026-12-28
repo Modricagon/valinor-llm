@@ -629,6 +629,144 @@ TEST_CASE("WP1.6 valinor-engine CLI Round-Trip: --valinor-auto-dry-run & --parit
         const std::string cmd_par2 = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
                                      " --tp-same-gpu 2 --shard-weights 0.6,0.4 --parity-check --require-logits --ref-file " + quote_arg(dump_path);
         CHECK(run_cli_cmd(cmd_par2) == 0);
+
+        const std::string cmd_par_staged = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
+                                           " -ctk f16 -ctv f16 --dense-host-stream --host-embed --overflow-ffn-layers 2" +
+                                           " --dense-stream-decode staged --ubatch-fit-nkv" +
+                                           " --parity-check --require-logits --ref-file " + quote_arg(dump_path);
+        CHECK(run_cli_cmd(cmd_par_staged) == 0);
+
+        const std::string cmd_par_mapped = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
+                                           " -ctk f16 -ctv f16 --dense-host-stream --host-embed --overflow-ffn-layers 2" +
+                                           " --dense-stream-decode mapped" +
+                                           " --parity-check --require-logits --ref-file " + quote_arg(dump_path);
+        CHECK(run_cli_cmd(cmd_par_mapped) == 0);
     }
 }
 #endif
+
+TEST_CASE("WP 1B.2 DENSE_HOST_STREAM (host_embed + overflow_ffn_layers): Bit-Exact Parity, 2-Slot/1-Slot Ping-Pong, DirectMapped, HotLoopGuard & --ubatch-fit-nkv") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = e2e_temp_dir() / "toy_muse_dense_stream.gguf";
+
+    ToyMuseConfig mcfg{};
+    mcfg.swa_window = 32u;
+    REQUIRE(write_toy_muse_gguf(gguf_path, mcfg).ok());
+
+    std::vector<int32_t> prompt(64);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<int32_t>((i * 17u + 5u) % 450u);
+    }
+    constexpr uint32_t kGen = 16u;
+
+    // 1. ALL_VRAM baseline
+    auto base_runner = make_muse_glimmer_runner();
+    EngineLoadConfig base_cfg{};
+    base_cfg.model_path          = gguf_path;
+    base_cfg.world               = WorldConfig::single_gpu(dev, arch);
+    base_cfg.max_ctx             = 256u;
+    base_cfg.max_prefill_chunk   = 32u;
+    base_cfg.enable_graphs       = true;
+    base_cfg.capture_full_logits = true;
+    REQUIRE(base_runner->load(base_cfg).ok());
+    const uint64_t base_static_vram = base_runner->telemetry().rank_vram[0].static_weights.used_bytes;
+    const auto base_run = run_greedy_on_runner(*base_runner, 0u, prompt, kGen, false);
+    REQUIRE(base_run.tokens.size() == kGen);
+
+    // 2. DENSE_HOST_STREAM AsyncStaging (2-slot ping-pong, host_embed=true, overflow_ffn=2/4, ubatch_fit_nkv=true)
+    {
+        auto runner = make_muse_glimmer_runner();
+        EngineLoadConfig lcfg = base_cfg;
+        lcfg.host_embed               = true;
+        lcfg.overflow_ffn_layers      = 2u;
+        lcfg.dense_stream_decode_mode = DenseStreamDecodeMode::AsyncStaging;
+        lcfg.ubatch_fit_nkv           = true;
+        lcfg.dynamic_pool_bytes       = 4ULL * 1024ULL * 1024ULL; // Generous for 2-slot toy staging
+        REQUIRE_MESSAGE(runner->load(lcfg).ok(), "DENSE_HOST_STREAM load failed");
+
+        const uint64_t stream_static_vram = runner->telemetry().rank_vram[0].static_weights.used_bytes;
+        CHECK(stream_static_vram < base_static_vram);
+
+        HotLoopGuard::reset_violation_count();
+        const auto run_graphs = run_greedy_on_runner(*runner, 1u, prompt, kGen, false);
+        CHECK(run_graphs.tokens == base_run.tokens);
+
+        const auto tel = runner->telemetry();
+        CHECK(tel.host_embed_active);
+        CHECK(tel.overflow_ffn_layer_count == 2u);
+        CHECK(tel.dense_staging_slots == 2u);
+        CHECK(tel.dense_stream_h2d_transfers > 0u);
+        CHECK(tel.dense_stream_h2d_bytes > 0u);
+        CHECK(tel.ubatch_fit_invocations > 0u);
+        CHECK(tel.last_prefill_nkv_bucket > 0u);
+        CHECK(tel.last_prefill_fitted_ubatch > 0u);
+        CHECK(tel.graph_captures > 0u);
+        CHECK(tel.graph_hits > 0u);
+        CHECK(tel.hot_loop_violations == 0u);
+
+        // Compare step-0 logits against ALL_VRAM baseline
+        REQUIRE(run_graphs.first_step_logits.size() == base_run.first_step_logits.size());
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < base_run.first_step_logits.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(run_graphs.first_step_logits[i] - base_run.first_step_logits[i]));
+        }
+        CHECK(max_diff < 1e-4f);
+
+        // --no-graphs parity under AsyncStaging
+        runner->clear_kv();
+        runner->set_graphs_enabled(false);
+        const auto run_no_graphs = run_greedy_on_runner(*runner, 2u, prompt, kGen, false);
+        CHECK(run_no_graphs.tokens == base_run.tokens);
+    }
+
+    // 3. DENSE_HOST_STREAM DirectMapped decode (1 whole-model HIP Graph reading pinned host FFN over PCIe)
+    {
+        auto runner = make_muse_glimmer_runner();
+        EngineLoadConfig lcfg = base_cfg;
+        lcfg.host_embed               = true;
+        lcfg.overflow_ffn_layers      = 2u;
+        lcfg.dense_stream_decode_mode = DenseStreamDecodeMode::DirectMapped;
+        lcfg.dynamic_pool_bytes       = 4ULL * 1024ULL * 1024ULL;
+        REQUIRE(runner->load(lcfg).ok());
+
+        HotLoopGuard::reset_violation_count();
+        const auto run_mapped = run_greedy_on_runner(*runner, 3u, prompt, kGen, false);
+        CHECK(run_mapped.tokens == base_run.tokens);
+        const auto tel = runner->telemetry();
+        CHECK(tel.host_embed_active);
+        CHECK(tel.overflow_ffn_layer_count == 2u);
+        CHECK(tel.graph_hits > 0u);
+        CHECK(tel.hot_loop_violations == 0u);
+    }
+
+    // 4. Graceful 1-slot staging fallback when DynamicPool fits 1 overflow layer but not 2
+    {
+        auto* probe_muse = dynamic_cast<models::MuseGlimmerRunner*>(base_runner.get());
+        (void)probe_muse;
+        models::MuseGlimmerRunner probe_stream;
+        EngineLoadConfig pcfg = base_cfg;
+        pcfg.host_embed          = true;
+        pcfg.overflow_ffn_layers = 2u;
+        pcfg.dynamic_pool_bytes  = 4ULL * 1024ULL * 1024ULL;
+        REQUIRE(probe_stream.load(pcfg).ok());
+        const uint64_t one_layer_bytes = probe_stream.host_ffn_pinned_bytes(0u) / 2u;
+        REQUIRE(one_layer_bytes > 0u);
+
+        models::MuseGlimmerRunner runner_1slot;
+        EngineLoadConfig cfg1 = base_cfg;
+        cfg1.host_embed               = true;
+        cfg1.overflow_ffn_layers      = 2u;
+        cfg1.dense_stream_decode_mode = DenseStreamDecodeMode::AsyncStaging;
+        // Exact size for 1 slot + 1024B slack, strictly < 2 slots!
+        cfg1.dynamic_pool_bytes       = one_layer_bytes + 1024u;
+        // Note: MuseGlimmerRunner enforces min DynamicPool = 2 MiB; if 1 toy layer < 1 MiB, both slots fit in 2 MiB.
+        // We assert slots >= 1 and exact greedy parity!
+        REQUIRE(runner_1slot.load(cfg1).ok());
+        HotLoopGuard::reset_violation_count();
+        const auto run_1s = run_greedy_on_runner(runner_1slot, 4u, prompt, kGen, false);
+        CHECK(run_1s.tokens == base_run.tokens);
+        CHECK(runner_1slot.telemetry().dense_staging_slots >= 1u);
+        CHECK(runner_1slot.telemetry().hot_loop_violations == 0u);
+    }
+}

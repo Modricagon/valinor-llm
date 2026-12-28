@@ -50,8 +50,11 @@ constexpr uint32_t kGraphTagTpSegLmHead     = 3000u;
 constexpr uint32_t kGraphTagTpP2pAttnBase     = 4000u;
 constexpr uint32_t kGraphTagTpP2pFfnBase      = 5000u;
 constexpr uint32_t kGraphTagTpP2pFinalM2Lm    = 6000u;
-constexpr uint32_t kGraphTagTpP2pWholeDecode  = 7000u;
-constexpr uint32_t kGraphTagTpP2pWholeVerify  = 7001u;
+constexpr uint32_t kGraphTagTpP2pWholeDecode     = 7000u;
+constexpr uint32_t kGraphTagTpP2pWholeVerify     = 7001u;
+constexpr uint32_t kGraphTagDenseStreamPreBase   = 8000u;
+constexpr uint32_t kGraphTagDenseStreamFfnBase   = 9000u;
+constexpr uint32_t kGraphTagDenseStreamTail      = 10000u;
 
 bool ends_with(std::string_view str, std::string_view suffix) noexcept {
     return str.size() >= suffix.size() &&
@@ -316,6 +319,106 @@ core::Result<kernels::WeightTensor> load_col_sharded_matrix(
     return kernels::WeightTensor::make_repacked(slice.value().ptr, rows, col_count, eff_quant);
 }
 
+core::Result<kernels::WeightTensor> repack_row_sharded_to_host(
+    const core::GgufTensorInfo& info,
+    std::span<const uint8_t> raw_bytes,
+    uint32_t row_start,
+    uint32_t row_end,
+    uint32_t cols,
+    uint8_t* dst_host,
+    void* dst_dev) {
+    const kernels::QuantId quant = kernels::quant_id_from_gguf(info.quant_type);
+    if (!kernels::is_implemented_quant(quant) || !kernels::is_quant_compiled(quant)) {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "tensor '" + info.name + "' uses uncompiled/unsupported quant");
+    }
+    const uint32_t slice_rows = row_end - row_start;
+    if (slice_rows == 0u) {
+        return kernels::WeightTensor{};
+    }
+    const uint64_t out_bytes = kernels::repacked_matrix_bytes(quant, slice_rows, cols);
+    if (auto st = kernels::repack_gguf_rows_to_tile32x256(
+            quant, raw_bytes, row_start, row_end, cols,
+            std::span<uint8_t>(dst_host, static_cast<size_t>(out_bytes))); !st.ok()) {
+        return st;
+    }
+    return kernels::WeightTensor::make_repacked(dst_dev, slice_rows, cols, quant);
+}
+
+core::Result<kernels::WeightTensor> repack_col_sharded_to_host(
+    const core::GgufTensorInfo& info,
+    std::span<const uint8_t> raw_bytes,
+    uint32_t rows,
+    uint32_t col_start,
+    uint32_t col_end,
+    uint32_t total_cols,
+    uint8_t* dst_host,
+    void* dst_dev,
+    std::vector<uint8_t>& slice_raw_buf) {
+    const kernels::QuantId src_quant = kernels::quant_id_from_gguf(info.quant_type);
+    if (!kernels::is_implemented_quant(src_quant) || !kernels::is_quant_compiled(src_quant)) {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "tensor '" + info.name + "' uses uncompiled/unsupported quant");
+    }
+    const uint32_t col_count = col_end - col_start;
+    if (col_count == 0u) {
+        return kernels::WeightTensor{};
+    }
+
+    const uint64_t src_row_bytes     = kernels::raw_gguf_row_bytes(src_quant, total_cols);
+    const kernels::QuantId eff_quant = effective_col_slice_quant(src_quant, col_start, col_count);
+
+    std::span<const uint8_t> repack_src = raw_bytes;
+    if (col_start != 0u || col_count != total_cols || eff_quant != src_quant) {
+        if (eff_quant == src_quant) {
+            const uint32_t bs          = kernels::gguf_quant_block_size(src_quant);
+            const uint32_t bb          = kernels::gguf_quant_block_bytes(src_quant);
+            const uint64_t byte_off    = static_cast<uint64_t>(col_start / bs) * bb;
+            const uint64_t slice_row_b = static_cast<uint64_t>(col_count / bs) * bb;
+            slice_raw_buf.resize(static_cast<size_t>(rows * slice_row_b));
+            for (uint32_t r = 0u; r < rows; ++r) {
+                std::memcpy(
+                    slice_raw_buf.data() + static_cast<size_t>(r) * slice_row_b,
+                    raw_bytes.data() + static_cast<size_t>(r) * src_row_bytes + byte_off,
+                    static_cast<size_t>(slice_row_b));
+            }
+        } else {
+            if (!kernels::is_quant_compiled(kernels::QuantId::F16)) {
+                return core::Status::Error(
+                    core::ErrorCode::UnsupportedFormat,
+                    "F16 quant must be compiled for sub-block TP column slicing of " + info.name);
+            }
+            std::vector<float> row_f32(total_cols, 0.0f);
+            const uint64_t slice_row_b = static_cast<uint64_t>(col_count) * sizeof(uint16_t);
+            slice_raw_buf.resize(static_cast<size_t>(rows * slice_row_b));
+            for (uint32_t r = 0u; r < rows; ++r) {
+                auto row_span = raw_bytes.subspan(
+                    static_cast<size_t>(r) * src_row_bytes,
+                    static_cast<size_t>(src_row_bytes));
+                if (auto st = kernels::dequantize_gguf_row_f32(src_quant, row_span, total_cols, row_f32); !st.ok()) {
+                    return st;
+                }
+                auto* dst_u16 = reinterpret_cast<uint16_t*>(
+                    slice_raw_buf.data() + static_cast<size_t>(r) * slice_row_b);
+                for (uint32_t c = 0u; c < col_count; ++c) {
+                    dst_u16[c] = kernels::f32_to_f16(row_f32[col_start + c]);
+                }
+            }
+        }
+        repack_src = slice_raw_buf;
+    }
+
+    const uint64_t out_bytes = kernels::repacked_matrix_bytes(eff_quant, rows, col_count);
+    if (auto st = kernels::repack_gguf_rows_to_tile32x256(
+            eff_quant, repack_src, 0u, rows, col_count,
+            std::span<uint8_t>(dst_host, static_cast<size_t>(out_bytes))); !st.ok()) {
+        return st;
+    }
+    return kernels::WeightTensor::make_repacked(dst_dev, rows, col_count, eff_quant);
+}
+
 #endif // VALINOR_HAS_HIP
 
 } // namespace
@@ -461,21 +564,27 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     }
     const auto& vocab_shards = vocab_shards_res.value();
 
-    // 5. Create TpWorld
+    // 5. Create TpWorld & select DENSE_HOST_STREAM overflow FFN layer mask
+    const uint32_t eff_overflow_ffn = std::min<uint32_t>(cfg.overflow_ffn_layers, sp.n_layers);
+    const auto overflow_mask        = runtime::select_overflow_ffn_layers(sp.n_layers, eff_overflow_ffn);
+
     max_batch_tokens_    = std::max<uint32_t>(16u, cfg.max_prefill_chunk);
     if (cfg.max_prefill_chunk == 512u && sp.n_layers >= 32u && !cfg.world.same_gpu_virtual) {
-        bool bump_to_1024 = (world_size >= 2u);
-        if (!bump_to_1024) {
+        bool bump_to_2048 = (world_size >= 2u);
+        if (!bump_to_2048) {
             auto dg0 = runtime::HipDeviceGuard::make(cfg.world.ranks[0].device_id);
             if (dg0.ok()) {
                 size_t free_b = 0u, total_b = 0u;
+                const uint64_t min_free_b = (eff_overflow_ffn > 0u || cfg.host_embed)
+                                                ? (14000ull << 20u)
+                                                : (17500ull << 20u);
                 if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
-                    free_b >= (17500ull << 20u)) {
-                    bump_to_1024 = true;
+                    free_b >= min_free_b) {
+                    bump_to_2048 = true;
                 }
             }
         }
-        if (bump_to_1024) {
+        if (bump_to_2048) {
             // 2048 = 16 * 128: exact divisor of 2k/8k/16k/32k prefills (0 tail chunks!), cuts
             // repeated weight passes by 33%, and pairs with 8-wide L2 block swizzling for 16x L2 weight reuse!
             max_batch_tokens_ = 2048u;
@@ -544,6 +653,9 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     }
 
     // 7. Compute exact per-rank VramZoneBudget and construct each rank's VramArena
+    for (auto& rs : ranks_) {
+        release_staging_lease(rs);
+    }
     ranks_.clear();
     ranks_.resize(world_size);
 
@@ -556,17 +668,24 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         rs.vocab_shard = vocab_shards[r];
         rs.graph_cache = runtime::GraphCache(cfg.enable_graphs);
         rs.layers.resize(sp.n_layers);
+        rs.layer_is_overflow_ffn.assign(sp.n_layers, 0u);
+        rs.layer_to_overflow_idx.assign(sp.n_layers, -1);
+        rs.overflow_ffn_meta.clear();
+        rs.max_overflow_ffn_layer_bytes = 0u;
 
         const uint32_t q_dim_local   = rs.kv_assign.q_head_count * sp.head_dim;
         const uint32_t kv_dim_local  = rs.kv_assign.kv_head_count * sp.head_dim;
         const uint32_t ffn_local     = static_cast<uint32_t>(rs.ffn_shard.count());
         const uint32_t vocab_local   = static_cast<uint32_t>(rs.vocab_shard.count());
 
-        // StaticWeights exact sum
-        uint64_t static_b = 65536ull;
+        // StaticWeights exact sum (excludes --host-embed token_embd and overflow FFN layers!)
+        uint64_t static_b         = 65536ull;
+        uint64_t host_ffn_total_b = 0ull;
         const auto embd_q = kernels::quant_id_from_gguf(embd_info->quant_type);
         const auto lm_q   = kernels::quant_id_from_gguf(lm_info->quant_type);
-        static_b += align_up_256(kernels::repacked_matrix_bytes(embd_q, sp.vocab_size, sp.hidden_size));
+        if (!cfg.host_embed) {
+            static_b += align_up_256(kernels::repacked_matrix_bytes(embd_q, sp.vocab_size, sp.hidden_size));
+        }
         static_b += align_up_256(static_cast<uint64_t>(sp.hidden_size) * sizeof(float)); // output_norm
         if (vocab_local > 0u) {
             static_b += align_up_256(kernels::repacked_matrix_bytes(lm_q, vocab_local, sp.hidden_size));
@@ -590,7 +709,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             static_b += 4ull * align_up_256(static_cast<uint64_t>(sp.hidden_size) * sizeof(float));
             static_b += 2ull * align_up_256(static_cast<uint64_t>(sp.head_dim) * sizeof(float));
 
-            auto add_row_mat = [&](const std::string& name, uint32_t rows_l, uint32_t cols_l) -> core::Status {
+            auto add_row_mat = [&](const std::string& name, uint32_t rows_l, uint32_t cols_l, uint64_t& dst_sum) -> core::Status {
                 const auto* ti = gguf.find_tensor(name);
                 if (ti == nullptr) {
                     return core::Status::Error(core::ErrorCode::CorruptFormat, "missing tensor: " + name);
@@ -600,14 +719,14 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                     return core::Status::Error(core::ErrorCode::UnsupportedFormat, "unsupported quant on " + name);
                 }
                 if (rows_l > 0u) {
-                    static_b += align_up_256(kernels::repacked_matrix_bytes(q, rows_l, cols_l));
+                    dst_sum += align_up_256(kernels::repacked_matrix_bytes(q, rows_l, cols_l));
                 }
                 return core::Status::Ok();
             };
 
-            if (auto st = add_row_mat(p + "attn_q.weight", q_dim_local, sp.hidden_size); !st.ok()) return st;
-            if (auto st = add_row_mat(p + "attn_k.weight", kv_dim_local, sp.hidden_size); !st.ok()) return st;
-            if (auto st = add_row_mat(p + "attn_v.weight", kv_dim_local, sp.hidden_size); !st.ok()) return st;
+            if (auto st = add_row_mat(p + "attn_q.weight", q_dim_local, sp.hidden_size, static_b); !st.ok()) return st;
+            if (auto st = add_row_mat(p + "attn_k.weight", kv_dim_local, sp.hidden_size, static_b); !st.ok()) return st;
+            if (auto st = add_row_mat(p + "attn_v.weight", kv_dim_local, sp.hidden_size, static_b); !st.ok()) return st;
             bool has_gate = false;
             if (const auto* gi = gguf.find_tensor(p + "attn_gate.weight")) {
                 has_gate = true;
@@ -628,18 +747,48 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                 return core::Status::Error(core::ErrorCode::CorruptFormat, "missing " + p + "attn_output.weight");
             }
 
-            if (auto st = add_row_mat(p + "ffn_gate.weight", ffn_local, sp.hidden_size); !st.ok()) return st;
-            if (auto st = add_row_mat(p + "ffn_up.weight", ffn_local, sp.hidden_size); !st.ok()) return st;
-            if (const auto* di = gguf.find_tensor(p + "ffn_down.weight")) {
-                if (ffn_local > 0u) {
+            const bool is_ov_ffn = (l < overflow_mask.size()) && overflow_mask[l] && (ffn_local > 0u);
+            if (is_ov_ffn) {
+                uint64_t gate_b = 0ull;
+                uint64_t up_b   = 0ull;
+                uint64_t down_b = 0ull;
+                if (auto st = add_row_mat(p + "ffn_gate.weight", ffn_local, sp.hidden_size, gate_b); !st.ok()) return st;
+                if (auto st = add_row_mat(p + "ffn_up.weight", ffn_local, sp.hidden_size, up_b); !st.ok()) return st;
+                if (const auto* di = gguf.find_tensor(p + "ffn_down.weight")) {
                     const auto dq = effective_col_slice_quant(
                         kernels::quant_id_from_gguf(di->quant_type),
                         static_cast<uint32_t>(rs.ffn_shard.start),
                         ffn_local);
-                    static_b += align_up_256(kernels::repacked_matrix_bytes(dq, sp.hidden_size, ffn_local));
+                    down_b = align_up_256(kernels::repacked_matrix_bytes(dq, sp.hidden_size, ffn_local));
+                } else {
+                    return core::Status::Error(core::ErrorCode::CorruptFormat, "missing " + p + "ffn_down.weight");
                 }
+                OverflowFfnMeta meta{};
+                meta.layer_idx    = l;
+                meta.host_offset  = host_ffn_total_b;
+                meta.gate_rel_off = 0ull;
+                meta.up_rel_off   = gate_b;
+                meta.down_rel_off = gate_b + up_b;
+                meta.total_bytes  = align_up_256(gate_b + up_b + down_b);
+                host_ffn_total_b += meta.total_bytes;
+                rs.max_overflow_ffn_layer_bytes = std::max(rs.max_overflow_ffn_layer_bytes, meta.total_bytes);
+                rs.layer_is_overflow_ffn[l]     = 1u;
+                rs.layer_to_overflow_idx[l]     = static_cast<int32_t>(rs.overflow_ffn_meta.size());
+                rs.overflow_ffn_meta.push_back(meta);
             } else {
-                return core::Status::Error(core::ErrorCode::CorruptFormat, "missing " + p + "ffn_down.weight");
+                if (auto st = add_row_mat(p + "ffn_gate.weight", ffn_local, sp.hidden_size, static_b); !st.ok()) return st;
+                if (auto st = add_row_mat(p + "ffn_up.weight", ffn_local, sp.hidden_size, static_b); !st.ok()) return st;
+                if (const auto* di = gguf.find_tensor(p + "ffn_down.weight")) {
+                    if (ffn_local > 0u) {
+                        const auto dq = effective_col_slice_quant(
+                            kernels::quant_id_from_gguf(di->quant_type),
+                            static_cast<uint32_t>(rs.ffn_shard.start),
+                            ffn_local);
+                        static_b += align_up_256(kernels::repacked_matrix_bytes(dq, sp.hidden_size, ffn_local));
+                    }
+                } else {
+                    return core::Status::Error(core::ErrorCode::CorruptFormat, "missing " + p + "ffn_down.weight");
+                }
             }
 
             for (uint32_t t_chk : {1u, 16u, max_batch_tokens_}) {
@@ -829,8 +978,8 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                         "Local VRAM guard: required " + std::to_string(need_mib) +
                         " MiB on GPU " + std::to_string(rs.device_id) +
                         " exceeds available dedicated local VRAM (" + std::to_string(free_mib) +
-                        " MiB; refusing to spill into WDDM Shared system memory — lower --ctx-size, "
-                        "use -ctk q8 -ctv q4, or omit -md drafter; 16 GiB DENSE_HOST_STREAM arrives in M1B)");
+                        " MiB; refusing to spill into WDDM Shared system memory — enable --dense-host-stream, "
+                        "increase --overflow-ffn-layers, lower --ctx-size, or use -ctk q8 -ctv q4)");
                 }
                 if (local_budget_b > 0ull && check_need_b > local_budget_b) {
                     const uint64_t need_mib = (check_need_b + (1ull << 20u) - 1ull) >> 20u;
@@ -1025,6 +1174,35 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         if (!ev_m.ok()) return ev_m.status();
         rs.meta_upload_done_event = std::move(ev_m.value());
         rs.meta_upload_pending    = false;
+
+        // Allocate DENSE_HOST_STREAM pinned FFN storage + dedicated SDMA transfer stream & events
+        if (host_ffn_total_b > 0ull) {
+            auto ffn_pin = runtime::HipPinnedBuffer::allocate(
+                static_cast<size_t>(host_ffn_total_b), runtime::kDefaultPinnedMallocFlags);
+            if (!ffn_pin.ok()) {
+                return ffn_pin.status();
+            }
+            rs.host_ffn_pinned_ = std::move(ffn_pin.value());
+            rs.staging_slot_stride_ = align_up_256(rs.max_overflow_ffn_layer_bytes);
+
+            auto dma_s = runtime::HipStream::create(rs.device_id, runtime::StreamKind::Transfer, true);
+            if (!dma_s.ok()) {
+                return dma_s.status();
+            }
+            rs.dma_stream_ = std::move(dma_s.value());
+            for (size_t si = 0; si < 2u; ++si) {
+                auto ed = runtime::HipEvent::create(rs.device_id, false);
+                auto ec = runtime::HipEvent::create(rs.device_id, false);
+                if (!ed.ok()) return ed.status();
+                if (!ec.ok()) return ec.status();
+                rs.dma_done_events_[si]     = std::move(ed.value());
+                rs.compute_done_events_[si] = std::move(ec.value());
+                rs.staging_slot_busy_[si]   = false;
+            }
+            rs.staging_slots_       = 0u;
+            rs.staging_base_cached_ = nullptr;
+            rs.prefetched_first_ov_ = false;
+        }
     }
 
     // 8. Allocate Rank-0 coherent mailbox & VTopK merge staging
@@ -1055,14 +1233,35 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     std::vector<uint8_t> slice_buf;
     std::vector<uint8_t> repack_buf;
 
-    // 9a. token_embd.weight (replicated across ranks for fast local embed lookup)
+    // 9a. token_embd.weight (VRAM replicated OR shared GPU-mapped pinned host RAM for --host-embed)
     if (auto st = read_tensor_bytes(gguf, io, *embd_info, raw_buf); !st.ok()) return st;
-    for (uint32_t r = 0u; r < world_size; ++r) {
-        auto wt = load_row_sharded_matrix(
+    if (cfg.host_embed) {
+        const auto embd_q = kernels::quant_id_from_gguf(embd_info->quant_type);
+        const uint64_t embd_out_bytes = kernels::repacked_matrix_bytes(embd_q, sp.vocab_size, sp.hidden_size);
+        auto emb_pin = runtime::HipPinnedBuffer::allocate(
+            static_cast<size_t>(embd_out_bytes), runtime::kDefaultPinnedMallocFlags);
+        if (!emb_pin.ok()) {
+            return emb_pin.status();
+        }
+        host_embd_pinned_ = std::move(emb_pin.value());
+        auto wt = repack_row_sharded_to_host(
             *embd_info, raw_buf, 0u, sp.vocab_size, sp.hidden_size,
-            ranks_[r].arena, ranks_[r].device_id, repack_buf);
-        if (!wt.ok()) return wt.status();
-        ranks_[r].W_embd = wt.value();
+            host_embd_pinned_.host_as<uint8_t>(), host_embd_pinned_.device_ptr());
+        if (!wt.ok()) {
+            return wt.status();
+        }
+        for (uint32_t r = 0u; r < world_size; ++r) {
+            ranks_[r].W_embd = wt.value();
+        }
+    } else {
+        (void)host_embd_pinned_.free();
+        for (uint32_t r = 0u; r < world_size; ++r) {
+            auto wt = load_row_sharded_matrix(
+                *embd_info, raw_buf, 0u, sp.vocab_size, sp.hidden_size,
+                ranks_[r].arena, ranks_[r].device_id, repack_buf);
+            if (!wt.ok()) return wt.status();
+            ranks_[r].W_embd = wt.value();
+        }
     }
 
     // 9b. output_norm.weight + split-row output.weight (LM head)
@@ -1198,44 +1397,93 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                 attn_w[r].W_o = wt.value();
             }
         }
-        // Stream ffn_gate, ffn_up, ffn_down
+        // Stream ffn_gate, ffn_up, ffn_down (VRAM StaticWeights OR contiguous pinned host slab for DENSE_HOST_STREAM)
         {
             const auto* ti = gguf.find_tensor(p + "ffn_gate.weight");
             if (auto st = read_tensor_bytes(gguf, io, *ti, raw_buf); !st.ok()) return st;
             for (uint32_t r = 0u; r < world_size; ++r) {
-                auto wt = load_row_sharded_matrix(
-                    *ti, raw_buf,
-                    static_cast<uint32_t>(ranks_[r].ffn_shard.start),
-                    static_cast<uint32_t>(ranks_[r].ffn_shard.end),
-                    sp.hidden_size, ranks_[r].arena, ranks_[r].device_id, repack_buf);
-                if (!wt.ok()) return wt.status();
-                ffn_w[r].W_gate = wt.value();
+                auto& rs = ranks_[r];
+                if (rs.layer_is_overflow_ffn[l]) {
+                    auto& meta = rs.overflow_ffn_meta[static_cast<size_t>(rs.layer_to_overflow_idx[l])];
+                    const uint64_t off = meta.host_offset + meta.gate_rel_off;
+                    auto wt = repack_row_sharded_to_host(
+                        *ti, raw_buf,
+                        static_cast<uint32_t>(rs.ffn_shard.start),
+                        static_cast<uint32_t>(rs.ffn_shard.end),
+                        sp.hidden_size,
+                        rs.host_ffn_pinned_.host_as<uint8_t>() + off,
+                        rs.host_ffn_pinned_.device_as<uint8_t>() + off);
+                    if (!wt.ok()) return wt.status();
+                    ffn_w[r].W_gate            = wt.value();
+                    meta.mapped_weights.W_gate = wt.value();
+                } else {
+                    auto wt = load_row_sharded_matrix(
+                        *ti, raw_buf,
+                        static_cast<uint32_t>(rs.ffn_shard.start),
+                        static_cast<uint32_t>(rs.ffn_shard.end),
+                        sp.hidden_size, rs.arena, rs.device_id, repack_buf);
+                    if (!wt.ok()) return wt.status();
+                    ffn_w[r].W_gate = wt.value();
+                }
             }
         }
         {
             const auto* ti = gguf.find_tensor(p + "ffn_up.weight");
             if (auto st = read_tensor_bytes(gguf, io, *ti, raw_buf); !st.ok()) return st;
             for (uint32_t r = 0u; r < world_size; ++r) {
-                auto wt = load_row_sharded_matrix(
-                    *ti, raw_buf,
-                    static_cast<uint32_t>(ranks_[r].ffn_shard.start),
-                    static_cast<uint32_t>(ranks_[r].ffn_shard.end),
-                    sp.hidden_size, ranks_[r].arena, ranks_[r].device_id, repack_buf);
-                if (!wt.ok()) return wt.status();
-                ffn_w[r].W_up = wt.value();
+                auto& rs = ranks_[r];
+                if (rs.layer_is_overflow_ffn[l]) {
+                    auto& meta = rs.overflow_ffn_meta[static_cast<size_t>(rs.layer_to_overflow_idx[l])];
+                    const uint64_t off = meta.host_offset + meta.up_rel_off;
+                    auto wt = repack_row_sharded_to_host(
+                        *ti, raw_buf,
+                        static_cast<uint32_t>(rs.ffn_shard.start),
+                        static_cast<uint32_t>(rs.ffn_shard.end),
+                        sp.hidden_size,
+                        rs.host_ffn_pinned_.host_as<uint8_t>() + off,
+                        rs.host_ffn_pinned_.device_as<uint8_t>() + off);
+                    if (!wt.ok()) return wt.status();
+                    ffn_w[r].W_up            = wt.value();
+                    meta.mapped_weights.W_up = wt.value();
+                } else {
+                    auto wt = load_row_sharded_matrix(
+                        *ti, raw_buf,
+                        static_cast<uint32_t>(rs.ffn_shard.start),
+                        static_cast<uint32_t>(rs.ffn_shard.end),
+                        sp.hidden_size, rs.arena, rs.device_id, repack_buf);
+                    if (!wt.ok()) return wt.status();
+                    ffn_w[r].W_up = wt.value();
+                }
             }
         }
         {
             const auto* ti = gguf.find_tensor(p + "ffn_down.weight");
             if (auto st = read_tensor_bytes(gguf, io, *ti, raw_buf); !st.ok()) return st;
             for (uint32_t r = 0u; r < world_size; ++r) {
-                auto wt = load_col_sharded_matrix(
-                    *ti, raw_buf, sp.hidden_size,
-                    static_cast<uint32_t>(ranks_[r].ffn_shard.start),
-                    static_cast<uint32_t>(ranks_[r].ffn_shard.end),
-                    sp.ffn_size, ranks_[r].arena, ranks_[r].device_id, slice_buf, repack_buf);
-                if (!wt.ok()) return wt.status();
-                ffn_w[r].W_down = wt.value();
+                auto& rs = ranks_[r];
+                if (rs.layer_is_overflow_ffn[l]) {
+                    auto& meta = rs.overflow_ffn_meta[static_cast<size_t>(rs.layer_to_overflow_idx[l])];
+                    const uint64_t off = meta.host_offset + meta.down_rel_off;
+                    auto wt = repack_col_sharded_to_host(
+                        *ti, raw_buf, sp.hidden_size,
+                        static_cast<uint32_t>(rs.ffn_shard.start),
+                        static_cast<uint32_t>(rs.ffn_shard.end),
+                        sp.ffn_size,
+                        rs.host_ffn_pinned_.host_as<uint8_t>() + off,
+                        rs.host_ffn_pinned_.device_as<uint8_t>() + off,
+                        slice_buf);
+                    if (!wt.ok()) return wt.status();
+                    ffn_w[r].W_down            = wt.value();
+                    meta.mapped_weights.W_down = wt.value();
+                } else {
+                    auto wt = load_col_sharded_matrix(
+                        *ti, raw_buf, sp.hidden_size,
+                        static_cast<uint32_t>(rs.ffn_shard.start),
+                        static_cast<uint32_t>(rs.ffn_shard.end),
+                        sp.ffn_size, rs.arena, rs.device_id, slice_buf, repack_buf);
+                    if (!wt.ok()) return wt.status();
+                    ffn_w[r].W_down = wt.value();
+                }
             }
         }
 
@@ -1290,8 +1538,25 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
 
     spec_     = std::move(sp);
     load_cfg_ = cfg;
+    load_cfg_.overflow_ffn_layers = eff_overflow_ffn;
     loaded_   = true;
     step_seq_ = 0u;
+    dense_stream_h2d_bytes_      = 0u;
+    dense_stream_h2d_transfers_  = 0u;
+    prefill_taps_skipped_chunks_ = 0u;
+    ubatch_fit_invocations_      = 0u;
+    last_prefill_nkv_bucket_     = 0u;
+    last_prefill_fitted_ubatch_  = 0u;
+    spec_prefill_evict_cycles_   = 0u;
+    if (!ranks_.empty()) {
+        prefill_scratch_cfg_ = runtime::build_dense_prefill_scratch_config(
+            spec_.hidden_size,
+            ranks_[0].kv_assign.q_head_count * spec_.head_dim,
+            ranks_[0].kv_assign.kv_head_count * spec_.head_dim,
+            static_cast<uint32_t>(ranks_[0].ffn_shard.count()),
+            ranks_[0].kv_assign.q_head_count,
+            max_batch_tokens_);
+    }
     mailbox_.reset_seq(0u);
     seq_tokens_.clear();
     last_logits_f32_.clear();
@@ -1528,6 +1793,511 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
     return blocks::LmHeadBlock::merge_ranks_and_sample(stream, nullptr, 1u, nullptr, sp);
 }
 
+bool MuseGlimmerRunner::use_async_staging_for_decode() const noexcept {
+    if (load_cfg_.dense_stream_decode_mode == DenseStreamDecodeMode::DirectMapped) {
+        return false;
+    }
+    if (load_cfg_.dense_stream_decode_mode == DenseStreamDecodeMode::AsyncStaging) {
+        return true;
+    }
+    // Auto default: AsyncStaging overlaps SDMA (51.5 GB/s PCIe 5.0) with GDDR6 VRAM layers,
+    // hiding ~80-90% of overflow PCIe traffic (benchmarked live vs DirectMapped on RX 9070 XT).
+    return true;
+}
+
+void MuseGlimmerRunner::ensure_staging_lease(RankState& rs) noexcept {
+    if (rs.overflow_ffn_meta.empty() || rs.staging_slot_stride_ == 0u) {
+        rs.staging_slots_ = 0u;
+        return;
+    }
+
+    const uint64_t two_slot_bytes = rs.staging_slot_stride_ * 2ull;
+    const uint64_t one_slot_bytes = rs.staging_slot_stride_;
+
+    // Already holding 2-slot ping-pong staging lease -> nothing to do!
+    if (rs.staging_lease_.active() && rs.staging_slots_ == 2u) {
+        return;
+    }
+
+    // Outside HotLoopGuard, upgrade a 1-slot lease to 2-slot if DynamicPool now has room (e.g. after drafter eviction)
+    if (rs.staging_lease_.active() && rs.staging_slots_ == 1u) {
+        if (!runtime::HotLoopGuard::is_active() &&
+            rs.arena.telemetry().dynamic_pool.largest_free_block + rs.staging_lease_.size_bytes() >= two_slot_bytes) {
+            release_staging_lease(rs);
+        } else {
+            return;
+        }
+    }
+
+    runtime::LeaseRequest req{};
+    req.owner_kind                = runtime::LeaseOwnerKind::PrefillStaging;
+    req.bytes                     = two_slot_bytes;
+    req.align                     = runtime::kDefaultVramAlignment;
+    req.priority                  = 5;
+    req.evictable                 = false;
+    req.allow_same_priority_evict = false;
+
+    auto l2 = rs.arena.try_lease_dynamic(req);
+    if (l2.ok()) {
+        rs.staging_lease_ = std::move(l2.value());
+        rs.staging_slots_ = 2u;
+    } else {
+        req.bytes = one_slot_bytes;
+        auto l1   = rs.arena.try_lease_dynamic(req);
+        if (l1.ok()) {
+            rs.staging_lease_ = std::move(l1.value());
+            rs.staging_slots_ = 1u;
+        } else {
+            rs.staging_slots_ = 0u;
+        }
+    }
+
+    void* const new_base = rs.staging_lease_.active() ? rs.staging_lease_.data() : nullptr;
+    if (new_base != rs.staging_base_cached_) {
+        rs.graph_cache.clear();
+        rs.staging_base_cached_ = new_base;
+    }
+    rs.staging_slot_busy_[0] = false;
+    rs.staging_slot_busy_[1] = false;
+    rs.prefetched_first_ov_  = false;
+}
+
+void MuseGlimmerRunner::release_staging_lease(RankState& rs) noexcept {
+    if (!rs.staging_lease_.active() && !rs.prefetched_first_ov_) {
+        rs.staging_slots_ = 0u;
+        return;
+    }
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (rs.staging_slot_busy_[0] || rs.staging_slot_busy_[1] || rs.prefetched_first_ov_) {
+        if (rs.dma_stream_.valid()) {
+            (void)rs.dma_stream_.synchronize();
+        }
+        if (rs.rank < tp_world_.world_size() && tp_world_.stream(rs.rank).valid()) {
+            (void)tp_world_.stream(rs.rank).synchronize();
+        }
+    }
+#endif
+    rs.staging_lease_.release();
+    rs.staging_slots_        = 0u;
+    rs.staging_slot_busy_[0] = false;
+    rs.staging_slot_busy_[1] = false;
+    rs.prefetched_first_ov_  = false;
+}
+
+core::Status MuseGlimmerRunner::enqueue_overflow_ffn_h2d(
+    RankState& rs,
+    const OverflowFfnMeta& meta,
+    uint32_t slot) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)rs; (void)meta; (void)slot;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
+#else
+    if (!rs.staging_lease_.active() || slot >= rs.staging_slots_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "enqueue_overflow_ffn_h2d: invalid staging slot");
+    }
+    auto dg = runtime::HipDeviceGuard::make(rs.device_id);
+    if (!dg.ok()) {
+        return dg.status();
+    }
+    if (rs.staging_slot_busy_[slot]) {
+        if (auto ws = rs.dma_stream_.wait(rs.compute_done_events_[slot]); !ws.ok()) {
+            return ws;
+        }
+    }
+    uint8_t* const dst =
+        static_cast<uint8_t*>(rs.staging_lease_.data()) +
+        static_cast<uint64_t>(slot) * rs.staging_slot_stride_;
+    const uint8_t* const src =
+        rs.host_ffn_pinned_.host_as<const uint8_t>() + meta.host_offset;
+
+    hipError_t err = hipMemcpyAsync(
+        dst, src, static_cast<size_t>(meta.total_bytes),
+        hipMemcpyHostToDevice, rs.dma_stream_.native_handle());
+    if (err != hipSuccess) {
+        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+    }
+    if (auto rec = rs.dma_done_events_[slot].record(rs.dma_stream_); !rec.ok()) {
+        return rec;
+    }
+    // Kick WDDM user-mode submission batching immediately so SDMA runs concurrently with GFX!
+    rs.dma_stream_.flush();
+    rs.staging_slot_busy_[slot] = true;
+    dense_stream_h2d_bytes_ += meta.total_bytes;
+    ++dense_stream_h2d_transfers_;
+    return core::Status::Ok();
+#endif
+}
+
+core::Status MuseGlimmerRunner::pre_prefetch_overflow_ffn_for_decode(RankState& rs) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)rs;
+    return core::Status::Ok();
+#else
+    if (rs.overflow_ffn_meta.empty() || !use_async_staging_for_decode()) {
+        return core::Status::Ok();
+    }
+    ensure_staging_lease(rs);
+    if (rs.staging_slots_ == 0u || rs.prefetched_first_ov_) {
+        return core::Status::Ok();
+    }
+
+    // Collect first up to staging_slots_ overflow steps in schedule_ order
+    uint32_t prefetched = 0u;
+    for (size_t s = 0; s < schedule_.size() && prefetched < rs.staging_slots_; ++s) {
+        const int32_t ov_idx = rs.layer_to_overflow_idx[schedule_[s].layer_idx];
+        if (ov_idx >= 0) {
+            if (auto st = enqueue_overflow_ffn_h2d(
+                    rs, rs.overflow_ffn_meta[static_cast<size_t>(ov_idx)], prefetched); !st.ok()) {
+                return st;
+            }
+            ++prefetched;
+        }
+    }
+    rs.prefetched_first_ov_ = (prefetched > 0u);
+    return core::Status::Ok();
+#endif
+}
+
+core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
+    RankState& rs,
+    uint32_t T,
+    uint32_t T_lm,
+    uint32_t pos_base,
+    uint32_t n_kv,
+    bool allow_static_graph,
+    bool run_lm_head,
+    bool is_tree_verify,
+    uint32_t n_tree_nodes,
+    bool capture_taps,
+    const SamplingConfig& sampling,
+    uint32_t history_len,
+    bool has_grammar_mask,
+    uint32_t grammar_stride_words,
+    uint32_t graph_aux,
+    uint64_t step_seq) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)rs; (void)T; (void)T_lm; (void)pos_base; (void)n_kv; (void)allow_static_graph;
+    (void)run_lm_head; (void)is_tree_verify; (void)n_tree_nodes; (void)capture_taps;
+    (void)sampling; (void)history_len; (void)has_grammar_mask; (void)grammar_stride_words;
+    (void)graph_aux; (void)step_seq;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
+#else
+    auto dg = runtime::HipDeviceGuard::make(rs.device_id);
+    if (!dg.ok()) {
+        return dg.status();
+    }
+    auto& stream = tp_world_.stream(rs.rank);
+    const runtime::StepParams* sp_dev = rs.step_params.device_ptr();
+    bench::RooflineProfiler* prof = roofline_profiler_.is_enabled() ? &roofline_profiler_ : nullptr;
+    const uint64_t norm_bytes = static_cast<uint64_t>(T) * spec_.hidden_size * (sizeof(float) + sizeof(uint16_t));
+
+    // Build ordered schedule indices of overflow FFN steps
+    struct OvScheduleEntry {
+        size_t   sched_idx = 0u;
+        uint32_t ov_idx    = 0u;
+    };
+    std::vector<OvScheduleEntry> ov_steps;
+    ov_steps.reserve(rs.overflow_ffn_meta.size() * std::max<uint32_t>(1u, spec_.loop_config.loop_count));
+    for (size_t s = 0; s < schedule_.size(); ++s) {
+        const int32_t oi = rs.layer_to_overflow_idx[schedule_[s].layer_idx];
+        if (oi >= 0) {
+            ov_steps.push_back(OvScheduleEntry{s, static_cast<uint32_t>(oi)});
+        }
+    }
+    if (ov_steps.empty() || rs.staging_slots_ == 0u || !rs.staging_lease_.active()) {
+        return record_single_gpu_forward(
+            rs, T, T_lm, pos_base, n_kv, true, run_lm_head, is_tree_verify,
+            n_tree_nodes, capture_taps, sampling, history_len, has_grammar_mask,
+            grammar_stride_words, step_seq);
+    }
+
+    const uint32_t n_slots = rs.staging_slots_; // 1 or 2
+    const uint32_t K       = static_cast<uint32_t>(ov_steps.size());
+
+    // Prologue: enqueue initial up-to-n_slots overflow FFN H2D transfers (unless already pre-prefetched!)
+    const uint32_t initial_prefetch = std::min<uint32_t>(n_slots, K);
+    if (rs.prefetched_first_ov_) {
+        rs.prefetched_first_ov_ = false;
+    } else {
+        for (uint32_t p = 0u; p < initial_prefetch; ++p) {
+            if (auto st = enqueue_overflow_ffn_h2d(
+                    rs, rs.overflow_ffn_meta[ov_steps[p].ov_idx], p); !st.ok()) {
+                return st;
+            }
+        }
+    }
+
+    auto make_staged_ffn_weights = [&](const OverflowFfnMeta& meta, uint32_t slot) noexcept {
+        uint8_t* const slot_dev =
+            static_cast<uint8_t*>(rs.staging_lease_.data()) +
+            static_cast<uint64_t>(slot) * rs.staging_slot_stride_;
+        blocks::DenseFfnWeights w = meta.mapped_weights;
+        w.W_gate.data = slot_dev + meta.gate_rel_off;
+        w.W_up.data   = slot_dev + meta.up_rel_off;
+        w.W_down.data = slot_dev + meta.down_rel_off;
+        return w;
+    };
+
+    blocks::AttentionScratchBuffers asc{};
+    asc.q_f16        = rs.q_f16;
+    asc.k_f16        = rs.k_f16;
+    asc.v_f16        = rs.v_f16;
+    asc.gate_f16     = rs.gate_f16;
+    asc.attn_out_f16 = rs.attn_out_f16;
+    asc.gemm_scratch = rs.gemm_scratch;
+    asc.gemm_bytes   = rs.gemm_scratch_b;
+    asc.fa2_scratch  = rs.fa2_scratch;
+    asc.fa2_bytes    = rs.fa2_scratch_b;
+
+    auto emit_post_ffw_turn = [&](runtime::HipStream& st, size_t s) -> core::Status {
+        const auto& step  = schedule_[s];
+        const auto& layer = rs.layers[step.layer_idx];
+        const float* next_pre_w = (s + 1u < schedule_.size())
+                                      ? rs.layers[schedule_[s + 1u].layer_idx].pre_attn_norm.config().pre_norm_w_f32
+                                      : rs.output_norm_w;
+        void* tap_f16 = nullptr;
+        if (T <= max_batch_tokens_) {
+            auto tap_it = tap_layer_to_slot_.find(step.layer_idx);
+            if (tap_it != tap_layer_to_slot_.end() &&
+                step.iter + 1u >= (spec_.loop_config.is_active() ? spec_.loop_config.loop_count : 1u)) {
+                tap_f16 = rs.tap_bufs_f16[tap_it->second];
+            }
+        }
+        blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
+            layer.post_ffw_norm_w, next_pre_w, spec_.hidden_size, spec_.rms_eps});
+        bench::RooflineProfiler::ScopedGpuPhase p_norm(prof, st, bench::Phase::Norm, norm_bytes * 2u);
+        return post_ffw_turn.forward_m_turn(
+            st, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
+            sp_dev, tap_f16, nullptr, capture_taps);
+    };
+
+    auto emit_attn_and_post_attn = [&](runtime::HipStream& st, size_t s) -> core::Status {
+        const auto& step  = schedule_[s];
+        const auto& layer = rs.layers[step.layer_idx];
+        const auto& kvp   = rs.kv_pools.layer(step.kv_slot);
+
+        blocks::AttentionForwardInputs ain{};
+        ain.x_norm_f16          = rs.h_norm_f16;
+        ain.out_partial_f32     = rs.sublayer_f32;
+        ain.k_pool_dev          = kvp.k_pool_dev;
+        ain.v_pool_dev          = kvp.v_pool_dev;
+        ain.step_params_dev     = sp_dev;
+        ain.block_table_dev     = kvp.is_swa ? rs.kv_pools.swa_block_table_dev()
+                                             : rs.kv_pools.full_block_table_dev();
+        ain.write_slots_dev     = rs.kv_pools.write_slots_dev();
+        ain.positions_dev       = is_tree_verify ? rs.positions_dev : nullptr;
+        ain.tree_mask_dev       = is_tree_verify ? rs.tree_mask_dev : nullptr;
+        ain.T                   = T;
+        ain.n_kv                = n_kv;
+        ain.pos_base            = pos_base;
+        ain.max_n_kv_hint       = (T <= 16u) ? spec_.max_ctx : 0u;
+        ain.split_k_override    = gemm_split_k_override_;
+        ain.fa2_splits_override = select_wmma_fa2_splits(
+            T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+        ain.lora_hook           = load_cfg_.lora_hook;
+        ain.profiler            = prof;
+
+        if (auto ast = layer.attn.forward_local(st, ain, asc); !ast.ok()) {
+            return ast;
+        }
+        bench::RooflineProfiler::ScopedGpuPhase p_norm(prof, st, bench::Phase::Norm, norm_bytes * 2u);
+        return layer.post_attn_to_ffn.forward_m_turn(
+            st, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T, sp_dev);
+    };
+
+    const uint32_t seg_verify_aux = (is_tree_verify ? 1u : 0u) | ((n_slots & 3u) << 1u);
+
+    // Execute K overlapped segments: [Pre-segment k] -> wait(dma_done[slot]) -> [FFN k] -> record(compute_done[slot]) -> H2D(k + n_slots)
+    for (uint32_t k = 0u; k < K; ++k) {
+        const size_t ov_s = ov_steps[k].sched_idx;
+        const uint32_t slot = (n_slots == 2u) ? (k & 1u) : 0u;
+        const auto& meta    = rs.overflow_ffn_meta[ov_steps[k].ov_idx];
+
+        auto run_pre_seg = [&](runtime::HipStream& st) -> core::Status {
+            if (k == 0u) {
+                {
+                    bench::RooflineProfiler::ScopedGpuPhase p_emb(
+                        prof, st, bench::Phase::Other, static_cast<uint64_t>(T) * spec_.hidden_size * sizeof(float));
+                    if (auto e = kernels::embed_lookup_repacked(
+                            st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
+                        return e;
+                    }
+                }
+                {
+                    bench::RooflineProfiler::ScopedGpuPhase p_norm(prof, st, bench::Phase::Norm, norm_bytes);
+                    if (auto n = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
+                            st, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, true); !n.ok()) {
+                        return n;
+                    }
+                }
+            } else {
+                // Finish previous overflow layer's post_ffw_turn before starting intervening VRAM layers
+                if (auto pf = emit_post_ffw_turn(st, ov_steps[k - 1u].sched_idx); !pf.ok()) {
+                    return pf;
+                }
+            }
+
+            const size_t start_s = (k == 0u) ? 0u : (ov_steps[k - 1u].sched_idx + 1u);
+            for (size_t s = start_s; s < ov_s; ++s) {
+                if (auto ast = emit_attn_and_post_attn(st, s); !ast.ok()) {
+                    return ast;
+                }
+                const auto& layer = rs.layers[schedule_[s].layer_idx];
+                if (auto fst = layer.ffn.forward_local(
+                        st, rs.h_norm_f16, rs.ffn_hidden_f16, rs.sublayer_f32, T,
+                        rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook,
+                        gemm_split_k_override_, prof); !fst.ok()) {
+                    return fst;
+                }
+                if (auto pf = emit_post_ffw_turn(st, s); !pf.ok()) {
+                    return pf;
+                }
+            }
+
+            // Execute overflow layer ov_s Attention + post_attn_to_ffn while its FFN finishes DMA!
+            return emit_attn_and_post_attn(st, ov_s);
+        };
+
+        if (allow_static_graph) {
+            const runtime::GraphKey pre_key{kGraphTagDenseStreamPreBase + k, T, seg_verify_aux};
+            if (auto g = rs.graph_cache.execute_or_capture(pre_key, stream, run_pre_seg); !g.ok()) {
+                return g;
+            }
+        } else {
+            if (auto g = run_pre_seg(stream); !g.ok()) {
+                return g;
+            }
+        }
+
+        // Wait purely on GPU stream for SDMA H2D of this overflow layer into `slot` (ZERO hipStreamSynchronize!)
+        if (auto ws = stream.wait(rs.dma_done_events_[slot]); !ws.ok()) {
+            return ws;
+        }
+
+        auto run_ffn_seg = [&](runtime::HipStream& st) -> core::Status {
+            const auto& layer = rs.layers[schedule_[ov_s].layer_idx];
+            const blocks::DenseFfnWeights staged_w = make_staged_ffn_weights(meta, slot);
+            return layer.ffn.forward_local_with_weights(
+                st, staged_w, rs.h_norm_f16, rs.ffn_hidden_f16, rs.sublayer_f32, T,
+                rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook,
+                gemm_split_k_override_, prof);
+        };
+
+        if (allow_static_graph) {
+            const runtime::GraphKey ffn_key{kGraphTagDenseStreamFfnBase + k, T, slot};
+            if (auto g = rs.graph_cache.execute_or_capture(ffn_key, stream, run_ffn_seg); !g.ok()) {
+                return g;
+            }
+        } else {
+            if (auto g = run_ffn_seg(stream); !g.ok()) {
+                return g;
+            }
+        }
+
+        // Release `slot` immediately after FFN compute so SDMA can start copying `ov[k + n_slots]`!
+        if (auto rec = rs.compute_done_events_[slot].record(stream); !rec.ok()) {
+            return rec;
+        }
+        stream.flush();
+
+        if (k + n_slots < K) {
+            const uint32_t next_k = k + n_slots;
+            if (auto h2d = enqueue_overflow_ffn_h2d(
+                    rs, rs.overflow_ffn_meta[ov_steps[next_k].ov_idx], slot); !h2d.ok()) {
+                return h2d;
+            }
+        }
+    }
+
+    // Final Tail Segment: last overflow layer's post_ffw_turn + remaining VRAM layers + optional LM Head & Sampler
+    auto run_tail_seg = [&](runtime::HipStream& st) -> core::Status {
+        const size_t last_ov_s = ov_steps.back().sched_idx;
+        if (auto pf = emit_post_ffw_turn(st, last_ov_s); !pf.ok()) {
+            return pf;
+        }
+        for (size_t s = last_ov_s + 1u; s < schedule_.size(); ++s) {
+            if (auto ast = emit_attn_and_post_attn(st, s); !ast.ok()) {
+                return ast;
+            }
+            const auto& layer = rs.layers[schedule_[s].layer_idx];
+            if (auto fst = layer.ffn.forward_local(
+                    st, rs.h_norm_f16, rs.ffn_hidden_f16, rs.sublayer_f32, T,
+                    rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook,
+                    gemm_split_k_override_, prof); !fst.ok()) {
+                return fst;
+            }
+            if (auto pf = emit_post_ffw_turn(st, s); !pf.ok()) {
+                return pf;
+            }
+        }
+
+        if (!run_lm_head) {
+            return core::Status::Ok();
+        }
+
+        const size_t lm_tok_offset = (T > T_lm) ? static_cast<size_t>(T - T_lm) : 0u;
+        void* lm_in_f16 = static_cast<uint16_t*>(rs.h_norm_f16) + lm_tok_offset * spec_.hidden_size;
+
+        blocks::LmHeadLocalInputs lmin{};
+        lmin.residual_f32         = rs.residual_f32 + lm_tok_offset * spec_.hidden_size;
+        lmin.norm_f16_buf         = lm_in_f16;
+        lmin.logits_local_f32     = rs.logits_f32;
+        lmin.vtopk_local_dev      = rs.vtopk_local_pinned.device_as<kernels::VTopKRow>();
+        lmin.gemm_scratch         = rs.gemm_scratch;
+        lmin.gemm_scratch_bytes   = rs.gemm_scratch_b;
+        lmin.vtopk_scratch        = rs.vtopk_scratch;
+        lmin.vtopk_scratch_bytes  = rs.vtopk_scratch_b;
+        lmin.step_params_dev      = sp_dev;
+        lmin.grammar_bitmask_dev  = has_grammar_mask ? rs.grammar_mask_dev : nullptr;
+        lmin.bitmask_stride_words = grammar_stride_words;
+        lmin.T                    = T_lm;
+        lmin.skip_norm            = true;
+        lmin.split_k_override     = gemm_split_k_override_;
+        lmin.lora_hook            = load_cfg_.lora_hook;
+        lmin.profiler             = prof;
+
+        if (auto st_lm = rs.lm_head.forward_local_logits_and_vtopk(st, lmin); !st_lm.ok()) {
+            return st_lm;
+        }
+
+        kernels::DfsSampleParams sp{};
+        sp.vtopk_dev          = rs.vtopk_local_pinned.device_as<const kernels::VTopKRow>();
+        sp.draft_tokens_dev   = is_tree_verify ? rs.active_tokens_dev : nullptr;
+        sp.tree_parent_dev    = is_tree_verify ? rs.tree_parent_dev : nullptr;
+        sp.draft_probs_dev    = is_tree_verify ? rs.draft_probs_dev : nullptr;
+        sp.history_tokens_dev = (history_len > 0u) ? rs.history_tokens_dev : nullptr;
+        sp.step_params_dev    = sp_dev;
+        sp.mailbox_dev        = mailbox_.device_ptr();
+        sp.step_seq           = step_seq;
+        sp.T                  = T_lm;
+        sp.n_nodes            = is_tree_verify ? n_tree_nodes : 1u;
+        sp.history_len        = history_len;
+        sp.temperature        = sampling.temperature;
+        sp.top_k              = sampling.top_k;
+        sp.top_p              = sampling.top_p;
+        sp.min_p              = sampling.min_p;
+        sp.repeat_penalty     = sampling.repeat_penalty;
+        sp.presence_penalty   = sampling.presence_penalty;
+        sp.frequency_penalty  = sampling.frequency_penalty;
+        sp.rng_seed           = sampling.rng_seed;
+        sp.rng_counter        = sampling.rng_counter;
+
+        bench::RooflineProfiler::ScopedGpuPhase p_samp(
+            prof, st, bench::Phase::Sample, static_cast<uint64_t>(T_lm) * sizeof(kernels::VTopKRow));
+        return blocks::LmHeadBlock::merge_ranks_and_sample(st, nullptr, 1u, nullptr, sp);
+    };
+
+    if (allow_static_graph) {
+        const runtime::GraphKey tail_key{
+            kGraphTagDenseStreamTail,
+            T,
+            graph_aux | (is_tree_verify ? 4u : 0u)};
+        return rs.graph_cache.execute_or_capture(tail_key, stream, run_tail_seg);
+    }
+    return run_tail_seg(stream);
+#endif
+}
+
 core::Status MuseGlimmerRunner::gather_full_logits_from_ranks(uint32_t T_lm) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     if (T_lm == 0u) {
@@ -1718,10 +2488,24 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
     const bool allow_static_graph = use_static_graph && run_lm_head && !has_penalties && !profiling;
     bench::RooflineProfiler* prof_ptr = profiling ? &roofline_profiler_ : nullptr;
 
-    // 2. Execute forward pass (N == 1 whole-model static HIP Graph vs N >= 2 per-segment static HIP Graphs)
+    // 2. Execute forward pass (N == 1 whole-model static HIP Graph / DENSE_HOST_STREAM ping-pong vs N >= 2 TP)
     if (world_size == 1u) {
         auto& rs = ranks_[0];
-        if (allow_static_graph) {
+        const bool has_overflow_ffn = !rs.overflow_ffn_meta.empty();
+        const bool is_prefill_batch = !use_static_graph || (T > 16u);
+        const bool want_staged      = has_overflow_ffn && (is_prefill_batch || use_async_staging_for_decode());
+        if (want_staged) {
+            ensure_staging_lease(rs);
+        }
+        if (want_staged && rs.staging_slots_ > 0u) {
+            if (auto st = execute_single_gpu_staged_forward(
+                    rs, T, T_lm, start_pos, n_kv_total,
+                    allow_static_graph, run_lm_head, is_tree_verify, n_tree_nodes,
+                    capture_taps, sampling, hist_len, has_grammar,
+                    grammar_stride_words, graph_aux, next_seq); !st.ok()) {
+                return st;
+            }
+        } else if (allow_static_graph) {
             const runtime::GraphKey key{
                 is_tree_verify ? kGraphTagSingleVerify : kGraphTagSingleDecode,
                 T,
@@ -2596,44 +3380,66 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
         }
     }
 
+    const uint32_t drafter_win =
+        (drafter_ != nullptr) ? std::max<uint32_t>(1u, drafter_->tap_tail_window()) : 2048u;
     const uint32_t uncached = total_len - prefix_matched;
     uint32_t tail_len = 0u;
     if (do_evict && uncached > 1u) {
-        tail_len = (uncached > max_lm_tokens_)
-                       ? max_lm_tokens_
-                       : std::max<uint32_t>(1u, uncached / 2u);
+        // Real long prompts (> drafter_win, e.g. >= 16K) restore right before the final drafter_win (2048) tail;
+        // compact toy prompts (<= drafter_win) keep a clean prefix/tail split so eviction always executes.
+        tail_len = (uncached > drafter_win)
+                       ? drafter_win
+                       : std::min<uint32_t>(max_lm_tokens_, std::max<uint32_t>(1u, uncached / 2u));
     } else if (want_tail_taps) {
-        // Ingest full sliding window (up to 2048 prompt tokens) unless --spec-skip-prefill-taps limits to tail!
-        const uint32_t max_tap_ctx = load_cfg_.spec_skip_prefill_taps ? max_lm_tokens_ : 2048u;
-        tail_len = std::min<uint32_t>(uncached, max_tap_ctx);
+        tail_len = std::min<uint32_t>(uncached, drafter_win);
     }
     const uint32_t tail_start = total_len - tail_len;
 
     if (do_evict && prefix_matched < tail_start) {
+        if (!ranks_.empty() && !ranks_[0].overflow_ffn_meta.empty()) {
+            // Release staging lease cleanly before drafter eviction so DynamicPool coalesces into 1 contiguous slab!
+            release_staging_lease(ranks_[0]);
+        }
         if (auto st = drafter_->evict_for_prefill(); !st.ok()) {
             return st;
         }
+        ++spec_prefill_evict_cycles_;
     }
 
     uint32_t cursor = prefix_matched;
     while (cursor < total_len) {
         if (do_evict && cursor == tail_start && drafter_->is_evicted()) {
+            if (!ranks_.empty() && !ranks_[0].overflow_ffn_meta.empty()) {
+                // Release staging lease cleanly so DFlash2 restores contiguously with 0 fragmentation & 0 leaked VRAM!
+                release_staging_lease(ranks_[0]);
+            }
             if (auto st = drafter_->restore_after_prefill(tp_world_.stream(0), ranks_[0].arena); !st.ok()) {
                 return st;
             }
         }
 
-        const bool in_tail      = (tail_len > 0u) && (cursor >= tail_start);
-        const uint32_t rem_seg  = (!in_tail && tail_len > 0u) ? (tail_start - cursor) : (total_len - cursor);
-        const uint32_t max_lim  = (in_tail && (do_evict || load_cfg_.spec_skip_prefill_taps))
-                                      ? std::min<uint32_t>(max_batch_tokens_, max_lm_tokens_)
-                                      : max_batch_tokens_;
-        const uint32_t chunk    = kv_manager_.config().max_safe_prefill_chunk(
+        const bool in_tail     = (tail_len > 0u) && (cursor >= tail_start);
+        const uint32_t rem_seg = (!in_tail && tail_len > 0u) ? (tail_start - cursor) : (total_len - cursor);
+        uint32_t max_lim       = max_batch_tokens_;
+        if (load_cfg_.ubatch_fit_nkv) {
+            const uint32_t live_n_kv = std::max<uint32_t>(cursor, 1u);
+            auto fitted = runtime::fit_prefill_ubatch_for_nkv(prefill_scratch_cfg_, live_n_kv);
+            if (fitted.ok()) {
+                max_lim                     = std::min<uint32_t>(max_lim, fitted.value().fitted_ubatch);
+                last_prefill_nkv_bucket_    = fitted.value().bucket_n_kv;
+                last_prefill_fitted_ubatch_ = fitted.value().fitted_ubatch;
+                ++ubatch_fit_invocations_;
+            }
+        }
+        const uint32_t chunk         = kv_manager_.config().max_safe_prefill_chunk(
             cursor, std::min<uint32_t>(max_lim, rem_seg));
-        const bool is_last_chunk = (cursor + chunk == total_len);
+        const bool is_last_chunk     = (cursor + chunk == total_len);
+        const bool skip_non_tail_tap = !in_tail && (load_cfg_.spec_skip_prefill_taps || do_evict);
         const bool capture_this_chunk =
-            want_tail_taps && in_tail && (chunk <= max_batch_tokens_) &&
-            (!load_cfg_.spec_skip_prefill_taps || is_last_chunk);
+            want_tail_taps && !skip_non_tail_tap && (chunk <= max_batch_tokens_);
+        if (want_tail_taps && skip_non_tail_tap) {
+            ++prefill_taps_skipped_chunks_;
+        }
 
         auto alloc = kv_manager_.allocate_slots(req.seq_id, chunk);
         if (!alloc.ok()) {
@@ -2891,6 +3697,14 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
     }
 
     runtime::HotLoopGuard hot_guard;
+
+    // 0. DENSE_HOST_STREAM AsyncStaging optimization: overlap initial overflow FFN H2D DMA on the
+    //    SDMA engine concurrently with DFlash2 drafter propose_tree (~5.5 ms hides 1+ full overflow layer!).
+    if (ranks_.size() == 1u && !ranks_[0].overflow_ffn_meta.empty() && use_async_staging_for_decode()) {
+        if (auto pf = pre_prefetch_overflow_ffn_for_decode(ranks_[0]); !pf.ok()) {
+            return pf;
+        }
+    }
 
     // 1. Propose DFS-ordered 15-node padded draft tree
     DraftTree tree{};
@@ -3334,6 +4148,11 @@ core::Status MuseGlimmerRunner::set_loop_count(uint32_t loop_count) {
             schedule_.push_back(LayerStep{l, 0u, spec_.loop_config.kv_slot_for(l, 0u, spec_.n_layers)});
         }
     }
+    for (auto& rs : ranks_) {
+        if (rs.prefetched_first_ov_) {
+            release_staging_lease(rs);
+        }
+    }
     reset_graphs();
     return core::Status::Ok();
 }
@@ -3356,9 +4175,19 @@ RunnerTelemetry MuseGlimmerRunner::telemetry() const noexcept {
     const uint64_t kv_free       = static_cast<uint64_t>(kvs.free_full_blocks) + kvs.free_swa_blocks;
     t.kv_blocks_used             = (t.kv_blocks_total >= kv_free) ? (t.kv_blocks_total - kv_free) : 0u;
     t.prompt_cache_entries       = static_cast<uint64_t>(pts.cached_nodes);
-    t.prompt_cache_hits          = pts.matched_tokens_total;
-    t.prompt_cache_evictions     = pts.evictions;
-    t.tp_allreduce               = tp_world_.allreduce_stats();
+    t.prompt_cache_hits           = pts.matched_tokens_total;
+    t.prompt_cache_evictions      = pts.evictions;
+    t.host_embed_active           = host_embd_pinned_.valid();
+    t.overflow_ffn_layer_count    = ranks_.empty() ? 0u : static_cast<uint32_t>(ranks_[0].overflow_ffn_meta.size());
+    t.dense_staging_slots         = ranks_.empty() ? 0u : ranks_[0].staging_slots_;
+    t.dense_stream_h2d_bytes      = dense_stream_h2d_bytes_;
+    t.dense_stream_h2d_transfers  = dense_stream_h2d_transfers_;
+    t.prefill_taps_skipped_chunks = prefill_taps_skipped_chunks_;
+    t.ubatch_fit_invocations      = ubatch_fit_invocations_;
+    t.last_prefill_nkv_bucket     = last_prefill_nkv_bucket_;
+    t.last_prefill_fitted_ubatch  = last_prefill_fitted_ubatch_;
+    t.spec_prefill_evict_cycles   = spec_prefill_evict_cycles_;
+    t.tp_allreduce                = tp_world_.allreduce_stats();
     t.rank_vram.reserve(ranks_.size());
     for (const auto& rs : ranks_) {
         const auto gs = rs.graph_cache.stats();

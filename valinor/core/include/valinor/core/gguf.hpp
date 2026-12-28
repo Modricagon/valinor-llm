@@ -274,6 +274,8 @@ struct GgufModelSummary {
     uint64_t moe_expert_bytes   = 0;
     uint64_t ple_bytes          = 0;
     uint64_t q4k_dense_bytes    = 0;
+    uint64_t embed_bytes        = 0;
+    uint64_t ffn_dense_bytes    = 0;
 
     uint64_t primary_file_size  = 0;
     int64_t  primary_mtime_ns   = 0;

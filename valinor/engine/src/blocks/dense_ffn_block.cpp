@@ -48,8 +48,36 @@ core::Status DenseFfnBlock::forward_local(
     ILoRAHook* lora_hook,
     uint32_t split_k_override,
     bench::RooflineProfiler* profiler) const {
-    if (auto st = validate(); !st.ok()) {
-        return st;
+    return forward_local_with_weights(
+        stream, weights_, x_norm_f16, ffn_hidden_f16, out_partial_f32,
+        T, gemm_scratch, gemm_scratch_bytes, lora_hook, split_k_override, profiler);
+}
+
+core::Status DenseFfnBlock::forward_local_with_weights(
+    const runtime::HipStream& stream,
+    const DenseFfnWeights& w,
+    const void* x_norm_f16,
+    void* ffn_hidden_f16,
+    float* out_partial_f32,
+    uint32_t T,
+    void* gemm_scratch,
+    size_t gemm_scratch_bytes,
+    ILoRAHook* lora_hook,
+    uint32_t split_k_override,
+    bench::RooflineProfiler* profiler) const {
+    if (cfg_.hidden_size == 0u) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "DenseFfnBlock: hidden_size must be > 0");
+    }
+    if (has_local_work()) {
+        if (!w.W_gate.valid() || w.W_gate.rows != cfg_.ffn_local_size || w.W_gate.cols != cfg_.hidden_size) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "DenseFfnBlock: invalid W_gate");
+        }
+        if (!w.W_up.valid() || w.W_up.rows != cfg_.ffn_local_size || w.W_up.cols != cfg_.hidden_size) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "DenseFfnBlock: invalid W_up");
+        }
+        if (!w.W_down.valid() || w.W_down.rows != cfg_.hidden_size || w.W_down.cols != cfg_.ffn_local_size) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "DenseFfnBlock: invalid W_down");
+        }
     }
     if (T == 0u) {
         return core::Status::Ok();
@@ -78,12 +106,12 @@ core::Status DenseFfnBlock::forward_local(
 
     // 1. Fused SwiGLU (handles homogeneous fast path + workgroup-uniform mixed-quant fusion)
     {
-        const uint64_t swiglu_bytes = weights_.W_gate.total_bytes() + weights_.W_up.total_bytes();
+        const uint64_t swiglu_bytes = w.W_gate.total_bytes() + w.W_up.total_bytes();
         bench::RooflineProfiler::ScopedGpuPhase prof(profiler, stream, bench::Phase::Gemm, swiglu_bytes);
         if (auto st = kernels::gemm_swiglu_f16_in_f16_out(
                 stream,
-                weights_.W_gate,
-                weights_.W_up,
+                w.W_gate,
+                w.W_up,
                 x_norm_f16,
                 ffn_hidden_f16,
                 T,
@@ -97,10 +125,10 @@ core::Status DenseFfnBlock::forward_local(
     // 2. Row-parallel W_down -> FP32 partial
     {
         bench::RooflineProfiler::ScopedGpuPhase prof(
-            profiler, stream, bench::Phase::Gemm, weights_.W_down.total_bytes());
+            profiler, stream, bench::Phase::Gemm, w.W_down.total_bytes());
         if (auto st = kernels::gemm_f16_in_f32_out(
                 stream,
-                weights_.W_down,
+                w.W_down,
                 ffn_hidden_f16,
                 out_partial_f32,
                 T,

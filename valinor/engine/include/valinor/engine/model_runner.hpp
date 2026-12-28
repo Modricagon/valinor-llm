@@ -61,6 +61,28 @@ struct SamplingConfig {
     uint64_t rng_counter       = 0;
 };
 
+enum class DenseStreamDecodeMode : uint8_t {
+    Auto         = 0, // Runtime default (benchmarked zero-spill winner)
+    DirectMapped = 1, // Zero-copy PCIe reads from HipPinnedBuffer::device_ptr() (whole-model HIP Graph)
+    AsyncStaging = 2, // Overlapped SDMA ping-pong H2D into DynamicPool staging slots + per-segment HIP Graphs
+};
+
+[[nodiscard]] inline std::string_view dense_stream_decode_mode_name(DenseStreamDecodeMode m) noexcept {
+    switch (m) {
+        case DenseStreamDecodeMode::Auto:         return "auto";
+        case DenseStreamDecodeMode::DirectMapped: return "mapped";
+        case DenseStreamDecodeMode::AsyncStaging: return "staged";
+    }
+    return "auto";
+}
+
+[[nodiscard]] inline std::optional<DenseStreamDecodeMode> parse_dense_stream_decode_mode(std::string_view s) noexcept {
+    if (s == "auto") return DenseStreamDecodeMode::Auto;
+    if (s == "mapped" || s == "direct" || s == "direct_mapped") return DenseStreamDecodeMode::DirectMapped;
+    if (s == "staged" || s == "async" || s == "async_staging" || s == "pingpong") return DenseStreamDecodeMode::AsyncStaging;
+    return std::nullopt;
+}
+
 struct EngineLoadConfig {
     std::filesystem::path model_path;
     runtime::WorldConfig  world               = runtime::WorldConfig::single_gpu(0);
@@ -75,7 +97,11 @@ struct EngineLoadConfig {
     LoopConfig            loop_override{};
     std::vector<uint32_t> tap_layers;                  // Optional drafter hidden-state tap layers
     ILoRAHook*            lora_hook           = nullptr;
-    uint64_t              dynamic_pool_bytes  = 2ull * 1024ull * 1024ull; // Borrowable DynamicPool slab (drafter/vision/MoE)
+    uint64_t              dynamic_pool_bytes  = 2ull * 1024ull * 1024ull; // Borrowable DynamicPool slab (drafter/vision/staging)
+    bool                  host_embed                 = false; // DENSE_HOST_STREAM: repacked token_embd in GPU-mapped pinned host RAM
+    uint32_t              overflow_ffn_layers        = 0u;    // DENSE_HOST_STREAM: interleaved overflow FFN layer count
+    DenseStreamDecodeMode dense_stream_decode_mode   = DenseStreamDecodeMode::Auto;
+    bool                  ubatch_fit_nkv             = false; // Dynamically fit prefill ubatch to live n_kv bucket
     bool                  spec_skip_prefill_taps     = false; // Skip k_m_turn taps on non-tail prefill chunks
     uint32_t              spec_prefill_evict_tokens  = 0u;    // >0: evict drafter DynamicLease during prefills >= N tokens
 };
@@ -121,6 +147,16 @@ struct RunnerTelemetry {
     uint64_t                           prompt_cache_entries      = 0;
     uint64_t                           prompt_cache_hits         = 0;
     uint64_t                           prompt_cache_evictions    = 0;
+    bool                               host_embed_active         = false;
+    uint32_t                           overflow_ffn_layer_count  = 0;
+    uint32_t                           dense_staging_slots       = 0;
+    uint64_t                           dense_stream_h2d_bytes    = 0;
+    uint64_t                           dense_stream_h2d_transfers = 0;
+    uint64_t                           prefill_taps_skipped_chunks = 0;
+    uint64_t                           ubatch_fit_invocations    = 0;
+    uint32_t                           last_prefill_nkv_bucket   = 0;
+    uint32_t                           last_prefill_fitted_ubatch = 0;
+    uint64_t                           spec_prefill_evict_cycles = 0;
     runtime::TpAllReduceStats          tp_allreduce{};
     std::vector<runtime::VramTelemetry> rank_vram;
 

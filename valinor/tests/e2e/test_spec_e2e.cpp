@@ -910,3 +910,120 @@ TEST_CASE("WP1.7 valinor-engine CLI: -md DFlash2, --suffix-draft, --spec-prefill
     }
 }
 #endif
+
+TEST_CASE("WP 1B.2 Toy Muse + DFlash2 under DENSE_HOST_STREAM: Bit-Exact Speculative Parity, --ubatch-fit-nkv, --spec-skip-prefill-taps & --spec-prefill-evict Zero-Leak Cycle") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = spec_temp_dir();
+
+    const auto muse_path   = dir / "toy_muse_wp1b2_spec.gguf";
+    const auto dflash_path = dir / "toy_dflash_wp1b2_spec.gguf";
+    ToyMuseConfig mcfg{};
+    mcfg.swa_window = 32u;
+    REQUIRE(write_toy_muse_gguf(muse_path, mcfg).ok());
+    REQUIRE(write_toy_dflash2_gguf(dflash_path, ToyDFlash2Config{}).ok());
+
+    auto dspec   = read_dflash2_spec(dflash_path);
+    auto dyn_est = DFlash2Drafter::estimate_required_dynamic_pool_bytes(dflash_path);
+    REQUIRE((dspec.ok() && dyn_est.ok()));
+
+    std::vector<int32_t> long_prompt(48);
+    for (size_t i = 0; i < long_prompt.size(); ++i) {
+        long_prompt[i] = static_cast<int32_t>((i * 13u + 7u) % 420u);
+    }
+    constexpr uint32_t kGenLen = 14u;
+
+    // 1. ALL_VRAM target-only reference greedy tokens
+    MuseGlimmerRunner ref_runner;
+    EngineLoadConfig ref_cfg{};
+    ref_cfg.model_path    = muse_path;
+    ref_cfg.world         = WorldConfig::single_gpu(dev, arch);
+    ref_cfg.max_ctx       = 256u;
+    ref_cfg.enable_graphs = true;
+    REQUIRE(ref_runner.load(ref_cfg).ok());
+    const auto baseline = run_target_only_greedy(ref_runner, 0u, long_prompt, kGenLen);
+    REQUIRE(baseline.size() == kGenLen);
+
+    // 2. DENSE_HOST_STREAM (host_embed=true, overflow_ffn=2/4) + DFlash2 + ubatch_fit_nkv +
+    //    spec_skip_prefill_taps + spec_prefill_evict (AsyncStaging AND DirectMapped)
+    for (DenseStreamDecodeMode mode : {DenseStreamDecodeMode::AsyncStaging, DenseStreamDecodeMode::DirectMapped}) {
+        CAPTURE(mode);
+        MuseGlimmerRunner runner;
+        EngineLoadConfig lcfg{};
+        lcfg.model_path                = muse_path;
+        lcfg.world                     = WorldConfig::single_gpu(dev, arch);
+        lcfg.max_ctx                   = 256u;
+        lcfg.max_prefill_chunk         = 32u;
+        lcfg.enable_graphs             = true;
+        lcfg.tap_layers                = dspec.value().target_layers;
+        lcfg.host_embed                = true;
+        lcfg.overflow_ffn_layers       = 2u;
+        lcfg.dense_stream_decode_mode  = mode;
+        lcfg.ubatch_fit_nkv            = true;
+        lcfg.spec_skip_prefill_taps    = true;
+        lcfg.spec_prefill_evict_tokens = 24u;
+        lcfg.dynamic_pool_bytes        = dyn_est.value() + (4ULL * 1024ULL * 1024ULL);
+        REQUIRE_MESSAGE(runner.load(lcfg).ok(), "DENSE_HOST_STREAM Muse load failed");
+
+        DFlash2Drafter drafter;
+        DFlash2LoadConfig dlcfg{};
+        dlcfg.draft_path                 = dflash_path;
+        dlcfg.device_id                  = dev;
+        dlcfg.vram_arena                 = &runner.rank_arena(0u);
+        dlcfg.shared_token_embd          = runner.shared_token_embd(0u); // Borrows host-mapped token_embd!
+        dlcfg.shared_lm_head             = runner.shared_lm_head(0u);
+        dlcfg.selector_codebooks_in_vram = false;
+        dlcfg.evict_for_prefill_enabled  = true;
+        dlcfg.enable_graphs              = true;
+        REQUIRE_MESSAGE(drafter.load(dlcfg).ok(), "DFlash2 load with host-mapped token_embd failed");
+
+        const uint64_t initial_drafter_vram = drafter.resident_vram_bytes();
+        REQUIRE(initial_drafter_vram > 0u);
+
+        runner.set_drafter(&drafter);
+        runner.set_tree_config(TreeConfig{0.7f, 0.02f, 15u, 16u});
+        HotLoopGuard::reset_violation_count();
+
+        // Run TWO consecutive evict+restore+speculative cycles to verify ZERO DynamicPool VRAM leaks!
+        uint64_t steady_dyn_used = 0u;
+        for (uint32_t cycle = 0u; cycle < 2u; ++cycle) {
+            runner.clear_kv();
+            const uint64_t ev_before  = drafter.stats().evictions;
+            const uint64_t res_before = drafter.stats().restorations;
+
+            MuseGlimmerRunner::GenerateOptions gopts{};
+            gopts.seq_id                    = cycle + 1u;
+            gopts.prompt_tokens             = long_prompt;
+            gopts.max_tokens                = kGenLen;
+            gopts.sampling.base.temperature = 0.0f;
+            gopts.use_prefix_cache          = false;
+            auto res = runner.generate(gopts);
+            REQUIRE_MESSAGE(res.ok(), res.status().to_string());
+
+            CHECK(res.value().tokens == baseline);
+            CHECK(drafter.stats().evictions == ev_before + 1u);
+            CHECK(drafter.stats().restorations == res_before + 1u);
+            CHECK_FALSE(drafter.is_evicted());
+            CHECK(drafter.resident_vram_bytes() == initial_drafter_vram);
+
+            const uint64_t dyn_used = runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes;
+            const uint64_t expected_used = initial_drafter_vram + runner.dense_staging_vram_bytes(0u);
+            CHECK(dyn_used == expected_used);
+            if (cycle == 0u) {
+                steady_dyn_used = dyn_used;
+            } else {
+                CHECK(dyn_used == steady_dyn_used); // Zero leak across cycles!
+            }
+        }
+
+        const auto tel = runner.telemetry();
+        CHECK(tel.host_embed_active);
+        CHECK(tel.overflow_ffn_layer_count == 2u);
+        CHECK(tel.dense_staging_slots == 2u);
+        CHECK(tel.prefill_taps_skipped_chunks >= 2u);
+        CHECK(tel.ubatch_fit_invocations >= 2u);
+        CHECK(tel.spec_prefill_evict_cycles == 2u);
+        CHECK(tel.hot_loop_violations == 0u);
+        CHECK(tel.spec_steps > 0u);
+    }
+}

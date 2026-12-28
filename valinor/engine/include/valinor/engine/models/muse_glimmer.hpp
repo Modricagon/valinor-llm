@@ -112,6 +112,19 @@ public:
     [[nodiscard]] const kernels::WeightTensor& shared_token_embd(uint32_t rank) const noexcept;
     [[nodiscard]] runtime::VramArena&          rank_arena(uint32_t rank) { return ranks_.at(rank).arena; }
     [[nodiscard]] const runtime::HipStream&    rank_stream(uint32_t rank) const { return tp_world_.stream(rank); }
+    [[nodiscard]] uint64_t                     dense_staging_vram_bytes(uint32_t rank = 0u) const noexcept {
+        return (rank < ranks_.size() && ranks_[rank].staging_lease_.active())
+                   ? ranks_[rank].staging_lease_.size_bytes()
+                   : 0u;
+    }
+    [[nodiscard]] uint64_t                     host_embed_pinned_bytes() const noexcept {
+        return host_embd_pinned_.valid() ? host_embd_pinned_.size_bytes() : 0u;
+    }
+    [[nodiscard]] uint64_t                     host_ffn_pinned_bytes(uint32_t rank = 0u) const noexcept {
+        return (rank < ranks_.size() && ranks_[rank].host_ffn_pinned_.valid())
+                   ? ranks_[rank].host_ffn_pinned_.size_bytes()
+                   : 0u;
+    }
 
     // Executes one complete speculative step inside HotLoopGuard:
     //   propose_tree -> optional XGrammar tree mask -> verify_tree(T=16 static HIP Graph) ->
@@ -162,6 +175,16 @@ private:
         blocks::NormBlock      post_attn_to_ffn{};
         blocks::DenseFfnBlock  ffn{};
         const float*           post_ffw_norm_w = nullptr;
+    };
+
+    struct OverflowFfnMeta {
+        uint32_t                layer_idx    = 0u;
+        uint64_t                host_offset  = 0u; // Byte offset into host_ffn_pinned_
+        uint64_t                total_bytes  = 0u; // Contiguous aligned size of (W_gate + W_up + W_down)
+        uint64_t                gate_rel_off = 0u;
+        uint64_t                up_rel_off   = 0u;
+        uint64_t                down_rel_off = 0u;
+        blocks::DenseFfnWeights mapped_weights{};  // Direct GPU-mapped PCIe zero-copy view
     };
 
     struct RankState {
@@ -230,6 +253,23 @@ private:
         runtime::HipDeviceBuffer                peer_signal_buf{};         // Uncached VRAM for BAR1 P2P barrier
         uint64_t*                               peer_signal_dev       = nullptr; // Alias into peer_signal_buf (offset 0)
         uint32_t*                               push_done_counter_dev = nullptr; // Alias into peer_signal_buf (offset 64)
+
+        // DENSE_HOST_STREAM overflow FFN pinned storage & async ping-pong H2D staging (WP 1B.2)
+        // Declared after `arena` so `staging_lease_` always releases before `arena` destructs!
+        std::vector<uint8_t>                    layer_is_overflow_ffn;
+        std::vector<int32_t>                    layer_to_overflow_idx;
+        std::vector<OverflowFfnMeta>            overflow_ffn_meta;
+        uint64_t                                max_overflow_ffn_layer_bytes = 0u;
+        runtime::HipPinnedBuffer                host_ffn_pinned_{};
+        runtime::HipStream                      dma_stream_{};
+        std::array<runtime::HipEvent, 2>        dma_done_events_{};
+        std::array<runtime::HipEvent, 2>        compute_done_events_{};
+        std::array<bool, 2>                     staging_slot_busy_{false, false};
+        runtime::DynamicLease                   staging_lease_{};
+        uint32_t                                staging_slots_               = 0u; // 0 = direct mapped, 1 = 1-slot, 2 = 2-slot ping-pong
+        uint64_t                                staging_slot_stride_         = 0u;
+        void*                                   staging_base_cached_         = nullptr;
+        bool                                    prefetched_first_ov_         = false;
     };
 
     struct SeqTokenHistory {
@@ -271,6 +311,30 @@ private:
         uint32_t grammar_stride_words,
         uint64_t step_seq);
 
+    [[nodiscard]] core::Status execute_single_gpu_staged_forward(
+        RankState& rs,
+        uint32_t T,
+        uint32_t T_lm,
+        uint32_t pos_base,
+        uint32_t n_kv,
+        bool allow_static_graph,
+        bool run_lm_head,
+        bool is_tree_verify,
+        uint32_t n_tree_nodes,
+        bool capture_taps,
+        const SamplingConfig& sampling,
+        uint32_t history_len,
+        bool has_grammar_mask,
+        uint32_t grammar_stride_words,
+        uint32_t graph_aux,
+        uint64_t step_seq);
+
+    [[nodiscard]] bool         use_async_staging_for_decode() const noexcept;
+    void                       ensure_staging_lease(RankState& rs) noexcept;
+    void                       release_staging_lease(RankState& rs) noexcept;
+    [[nodiscard]] core::Status enqueue_overflow_ffn_h2d(RankState& rs, const OverflowFfnMeta& meta, uint32_t slot);
+    [[nodiscard]] core::Status pre_prefetch_overflow_ffn_for_decode(RankState& rs);
+
     [[nodiscard]] core::Status gather_full_logits_from_ranks(uint32_t T_lm);
 
     bool                                        loaded_              = false;
@@ -287,20 +351,29 @@ private:
 
     // Rank-0 sampling & multi-rank VTopK merge handles
     runtime::CoherentMailboxBuffer              mailbox_{};
+    runtime::HipPinnedBuffer                    host_embd_pinned_{}; // Shared GPU-mapped pinned token_embd.weight (--host-embed)
     runtime::HipPinnedBuffer                    vtopk_merged_pinned_{};
     runtime::HipPinnedBuffer                    vtopk_ptr_table_pinned_{};
     std::vector<float>                          last_logits_f32_;
 
-    uint64_t                                    prefill_tokens_total_     = 0;
-    uint64_t                                    decode_steps_total_       = 0;
-    uint64_t                                    prefix_reused_total_      = 0;
-    uint64_t                                    spec_steps_               = 0;
-    uint64_t                                    spec_accepted_tokens_     = 0;
-    uint64_t                                    spec_spine_accepts_       = 0;
-    uint64_t                                    spec_side_branch_accepts_ = 0;
-    uint64_t                                    kv_compact_launches_      = 0;
-    uint32_t                                    max_batch_tokens_         = 512u;
-    uint32_t                                    max_lm_tokens_            = 16u;
+    uint64_t                                    prefill_tokens_total_      = 0;
+    uint64_t                                    decode_steps_total_        = 0;
+    uint64_t                                    prefix_reused_total_       = 0;
+    uint64_t                                    spec_steps_                = 0;
+    uint64_t                                    spec_accepted_tokens_      = 0;
+    uint64_t                                    spec_spine_accepts_        = 0;
+    uint64_t                                    spec_side_branch_accepts_  = 0;
+    uint64_t                                    kv_compact_launches_       = 0;
+    uint64_t                                    dense_stream_h2d_bytes_    = 0;
+    uint64_t                                    dense_stream_h2d_transfers_ = 0;
+    uint64_t                                    prefill_taps_skipped_chunks_ = 0;
+    uint64_t                                    ubatch_fit_invocations_    = 0;
+    uint32_t                                    last_prefill_nkv_bucket_   = 0;
+    uint32_t                                    last_prefill_fitted_ubatch_ = 0;
+    uint64_t                                    spec_prefill_evict_cycles_ = 0;
+    runtime::PrefillScratchConfig               prefill_scratch_cfg_{};
+    uint32_t                                    max_batch_tokens_          = 512u;
+    uint32_t                                    max_lm_tokens_             = 16u;
 
     IDrafter*                                   drafter_                  = nullptr;
     spec::GrammarMatcher*                       grammar_matcher_          = nullptr;

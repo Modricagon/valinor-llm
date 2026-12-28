@@ -283,8 +283,8 @@ TEST_CASE("Autopilot matrix: 55+ synthetic hardware profiles across VRAM, RAM, N
     }
     {
         // P6: 16 GiB Windows RX 9070 XT (WDDM budget 15,419 MiB) + Radeon 610M iGPU skip + Muse Q4_K + DFlash2
-        // H1 Honest M1: NEVER falsely claim DENSE_HOST_STREAM enabled in M1 (arrives in M1B);
-        // disable drafter VRAM lease & cap context/KV strictly inside WDDM local budget (0 MiB Shared spill)!
+        // WP 1B.2 DENSE_HOST_STREAM: host_embed=true + interleaved overflow FFN layers + 2-slot DynamicPool staging
+        // keeps DFlash2 enabled strictly inside WDDM local budget (0 MiB Shared spill)!
         AutopilotInput in;
         in.hw    = make_hw(true, 64, 56, {
             make_gpu(0, 120001, 16384, 960, 15419),
@@ -296,21 +296,20 @@ TEST_CASE("Autopilot matrix: 55+ synthetic hardware profiles across VRAM, RAM, N
         REQUIRE(p.supported);
         CHECK(p.world_size == 1);
         CHECK(p.ranks[0].arch == GpuArch::Gfx12);
-        CHECK(p.host_arena_mode == HostArenaMode::AllVram);
-        CHECK(p.host_stream_ffn_layers == 0);
-        CHECK(p.draft_kind == DraftKind::None);
-        CHECK(p.draft_n_max == 0);
+        CHECK(p.host_arena_mode == HostArenaMode::DenseHostStream);
+        CHECK(p.host_embed);
+        CHECK(p.host_stream_ffn_layers > 0u);
+        CHECK(p.host_stream_ffn_layers <= 14u);
+        CHECK(p.dynamic_pool_bytes > 0u);
+        CHECK(p.draft_kind == DraftKind::DFlash2);
+        CHECK(p.draft_n_max == 15);
         CHECK(p.kv_k_dtype == KvDtype::Q8);
         CHECK(p.kv_v_dtype == KvDtype::Q4);
-        CHECK(p.n_ctx <= 32768);
-        CHECK(p.n_ctx >= 4096);
-        CHECK(p.n_batch == 512);
-        REQUIRE(!p.warnings.empty());
-        CHECK(p.warnings[0].find("Milestone 1B") != std::string::npos);
-        // Ensure zero false "Enabled DENSE_HOST_STREAM" notes
-        for (const auto& n : p.notes) {
-            CHECK(n.find("Enabled DENSE_HOST_STREAM") == std::string::npos);
-        }
+        CHECK(p.n_ctx == 32768);
+        CHECK(p.n_batch == 2048);
+        CHECK(p.ubatch_fit_nkv);
+        CHECK(p.spec_skip_prefill_taps);
+        CHECK(p.spec_prefill_evict_tokens == 16384);
         ++profile_count;
     }
     {
@@ -1533,12 +1532,14 @@ TEST_CASE("Autopilot exhaustive CLI/Env parser, enum helpers, rescue nudge, draf
                 REQUIRE(l2_ov.suffix_lookup_depth.has_value());
                 CHECK(*l2_ov.suffix_lookup_depth == 0);
 
-                // H1 regression: tight Windows WDDM budget where even 4096 KV exceeds DXGI budget
-                // falls back cleanly to dedicated free VRAM with honest warning (0 false DENSE_HOST_STREAM)
+                // H1 regression: with --no-dense-host-stream on tight Windows WDDM budget where even 4096 KV
+                // exceeds DXGI budget, falls back cleanly to dedicated free VRAM with honest warning
                 {
                     AutopilotInput tight_win;
                     tight_win.hw    = make_hw(true, 64, 56, {make_gpu(0, 120001, 16384, 200, 14800)});
                     tight_win.model = make_muse_q4k(); // 14,848 MiB dense (> 14,800 budget, < 16,184 free)
+                    tight_win.overrides.dense_host_stream     = false;
+                    tight_win.overrides.src_dense_host_stream = SettingSource::Cli;
                     auto pt = plan_autopilot(tight_win);
                     REQUIRE(pt.supported);
                     CHECK(pt.host_arena_mode == HostArenaMode::AllVram);
@@ -1565,11 +1566,14 @@ TEST_CASE("Autopilot exhaustive CLI/Env parser, enum helpers, rescue nudge, draf
 
                 // [M-R2-1] Regression: apply_autopilot_draft_decision honors Autopilot disabling drafter
                 {
-                    // Constrained 16 GiB Windows Muse Q4_K + DFlash2: Autopilot disables drafter -> clear draft_path
+                    // Constrained 16 GiB Windows Muse Q4_K + DFlash2 with --no-dense-host-stream:
+                    // Autopilot disables drafter -> clear draft_path
                     AutopilotInput win16;
                     win16.hw      = make_hw(true, 64, 56, {make_gpu(0, 120001, 16384, 512, 15200)});
                     win16.model   = make_muse_q4k();
                     win16.drafter = make_dflash2_draft();
+                    win16.overrides.dense_host_stream     = false;
+                    win16.overrides.src_dense_host_stream = SettingSource::Cli;
                     const auto plan_off = plan_autopilot(win16);
                     REQUIRE(plan_off.active);
                     REQUIRE(plan_off.supported);
@@ -1579,6 +1583,18 @@ TEST_CASE("Autopilot exhaustive CLI/Env parser, enum helpers, rescue nudge, draf
                     CHECK(dp.empty());
                     // Calling again on already-empty path returns false
                     CHECK_FALSE(apply_autopilot_draft_decision(plan_off, dp));
+
+                    // Default 16 GiB Windows Muse Q4_K + DFlash2 with DENSE_HOST_STREAM keeps DFlash2!
+                    AutopilotInput win16_stream = win16;
+                    win16_stream.overrides = {};
+                    const auto plan_stream = plan_autopilot(win16_stream);
+                    REQUIRE(plan_stream.active);
+                    REQUIRE(plan_stream.supported);
+                    CHECK(plan_stream.host_arena_mode == HostArenaMode::DenseHostStream);
+                    CHECK(plan_stream.draft_kind == DraftKind::DFlash2);
+                    std::filesystem::path dp_stream = "M:/models/muse-dflash2.gguf";
+                    CHECK_FALSE(apply_autopilot_draft_decision(plan_stream, dp_stream));
+                    CHECK(dp_stream == "M:/models/muse-dflash2.gguf");
 
                     // Roomy 24 GiB host where Autopilot keeps DFlash2 -> draft_path preserved
                     AutopilotInput roomy;
@@ -1671,6 +1687,175 @@ TEST_CASE("Autopilot exhaustive CLI/Env parser, enum helpers, rescue nudge, draf
         }
 
         std::filesystem::remove_all(tmp, ec);
+    }
+}
+
+TEST_CASE("WP 1B.2 Autopilot DENSE_HOST_STREAM, dynamic prefill reclamation & CLI/Env overrides") {
+    // 1. 16 GiB Windows RX 9070 XT + Muse Q4_K + DFlash2 with real embed_bytes/ffn_dense_bytes
+    {
+        AutopilotInput in;
+        in.hw    = make_hw(true, 64, 54, {make_gpu(0, 120001, 16191, 2, 15419)});
+        in.model = make_muse_q4k();
+        in.model.embed_bytes     = 722ULL * kMiB;
+        in.model.ffn_dense_bytes = 52ULL * 214ULL * kMiB;
+        in.drafter               = make_dflash2_draft(1783ULL * kMiB);
+
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.host_arena_mode == HostArenaMode::DenseHostStream);
+        CHECK(p.host_embed);
+        CHECK(p.host_stream_ffn_layers >= 7u);
+        CHECK(p.host_stream_ffn_layers <= 12u);
+        CHECK(p.dynamic_pool_bytes > 1783ULL * kMiB);
+        CHECK(p.draft_kind == DraftKind::DFlash2);
+        CHECK(p.n_ctx == 32768);
+        CHECK(p.n_batch == 2048);
+        CHECK(p.kv_k_dtype == KvDtype::Q8);
+        CHECK(p.kv_v_dtype == KvDtype::Q4);
+        CHECK(p.ubatch_fit_nkv);
+        CHECK(p.spec_skip_prefill_taps);
+        CHECK(p.spec_prefill_evict_tokens == 16384);
+
+        const std::string text = format_autopilot_plan_text(p);
+        CHECK(text.find("DENSE_HOST_STREAM") != std::string::npos);
+        CHECK(text.find("host_embed=on") != std::string::npos);
+        CHECK(text.find("overflow_ffn=") != std::string::npos);
+        CHECK(text.find("dynamic_pool=") != std::string::npos);
+
+        auto j = nlohmann::json::parse(format_autopilot_plan_json(p));
+        CHECK(j["host_arena_mode"] == "DENSE_HOST_STREAM");
+        CHECK(j["host_embed"] == true);
+        CHECK(j["host_stream_ffn_layers"] == p.host_stream_ffn_layers);
+        CHECK(j["dynamic_pool_bytes"] == p.dynamic_pool_bytes);
+        CHECK(j["ubatch_fit_nkv"] == true);
+        CHECK(j["spec_skip_prefill_taps"] == true);
+        CHECK(j["spec_prefill_evict_tokens"] == 16384);
+    }
+
+    // 2. 16 GiB Windows RX 9070 XT + Muse Q4_K standalone (no drafter): host_embed alone suffices (K == 0!)
+    {
+        AutopilotInput in;
+        in.hw    = make_hw(true, 64, 54, {make_gpu(0, 120001, 16191, 2, 15419)});
+        in.model = make_muse_q4k();
+        in.model.embed_bytes     = 722ULL * kMiB;
+        in.model.ffn_dense_bytes = 52ULL * 214ULL * kMiB;
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.host_arena_mode == HostArenaMode::DenseHostStream);
+        CHECK(p.host_embed);
+        CHECK(p.host_stream_ffn_layers == 0u);
+        CHECK(p.n_ctx == 65536);
+    }
+
+    // 3. 20 GiB RX 7900 XT and 128 GiB Strix Halo UMA MUST stay ALL_VRAM (host_embed=false, K=0)
+    {
+        AutopilotInput rx7900;
+        rx7900.hw      = make_hw(false, 64, 58, {make_gpu(0, 110000, 20480, 256)});
+        rx7900.model   = make_muse_q4k();
+        rx7900.drafter = make_dflash2_draft(1550ULL * kMiB);
+        const auto p20 = plan_autopilot(rx7900);
+        REQUIRE(p20.supported);
+        CHECK(p20.host_arena_mode == HostArenaMode::AllVram);
+        CHECK_FALSE(p20.host_embed);
+        CHECK(p20.host_stream_ffn_layers == 0u);
+
+        AutopilotInput uma;
+        uma.hw      = make_hw(false, 128, 112, {make_gpu(0, 110501, 98304, 1024)});
+        uma.model   = make_muse_q4k();
+        uma.drafter = make_dflash2_draft(1783ULL * kMiB);
+        const auto puma = plan_autopilot(uma);
+        REQUIRE(puma.supported);
+        CHECK(puma.host_arena_mode == HostArenaMode::AllVram);
+        CHECK_FALSE(puma.host_embed);
+        CHECK(puma.host_stream_ffn_layers == 0u);
+    }
+
+    // 4. Env & CLI overrides (CLI > Env > Autopilot) for --dense-host-stream, --no-dense-host-stream,
+    //    --host-embed, --no-host-embed, --overflow-ffn-layers, --no-ubatch-fit-nkv, --no-spec-skip-prefill-taps, --spec-prefill-evict
+    {
+        MockEnv env;
+        env.vars["VALINOR_DENSE_HOST_STREAM"]   = "1";
+        env.vars["VALINOR_HOST_EMBED"]          = "0";
+        env.vars["VALINOR_OVERFLOW_FFN_LAYERS"] = "4";
+
+        const auto ov_env = parse_user_overrides({}, env);
+        CHECK(ov_env.dense_host_stream == true);
+        CHECK(ov_env.src_dense_host_stream == SettingSource::Env);
+        CHECK(ov_env.host_embed == false);
+        CHECK(ov_env.src_host_embed == SettingSource::Env);
+        CHECK(ov_env.overflow_ffn_layers == 4u);
+        CHECK(ov_env.src_overflow_ffn == SettingSource::Env);
+
+        const auto ov_cli = parse_user_overrides({
+            "--dense-host-stream", "--host-embed", "--overflow-ffn-layers", "7",
+            "--no-ubatch-fit-nkv", "--no-spec-skip-prefill-taps", "--spec-prefill-evict", "0",
+        }, env);
+        CHECK(ov_cli.dense_host_stream == true);
+        CHECK(ov_cli.src_dense_host_stream == SettingSource::Cli);
+        CHECK(ov_cli.host_embed == true);
+        CHECK(ov_cli.src_host_embed == SettingSource::Cli);
+        CHECK(ov_cli.overflow_ffn_layers == 7u);
+        CHECK(ov_cli.src_overflow_ffn == SettingSource::Cli);
+        CHECK(ov_cli.ubatch_fit_nkv == false);
+        CHECK(ov_cli.spec_skip_prefill_taps == false);
+        CHECK(ov_cli.spec_prefill_evict_tokens == 0);
+
+        AutopilotInput in;
+        in.hw        = make_hw(false, 64, 58, {make_gpu(0, 110000, 20480, 256)});
+        in.model     = make_muse_q4k();
+        in.drafter   = make_dflash2_draft(1783ULL * kMiB);
+        in.overrides = ov_cli;
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.host_arena_mode == HostArenaMode::DenseHostStream);
+        CHECK(p.host_embed);
+        CHECK(p.host_stream_ffn_layers == 7u);
+        CHECK(p.src_overflow_ffn == SettingSource::Cli);
+        CHECK_FALSE(p.ubatch_fit_nkv);
+        CHECK_FALSE(p.spec_skip_prefill_taps);
+        CHECK(p.spec_prefill_evict_tokens == 0);
+    }
+
+    // 5. Explicit --no-dense-host-stream & --no-host-embed
+    {
+        MockEnv empty_env;
+        const auto ov = parse_user_overrides({"--no-dense-host-stream", "--no-host-embed"}, empty_env);
+        CHECK(ov.dense_host_stream == false);
+        CHECK(ov.host_embed == false);
+
+        AutopilotInput in;
+        in.hw        = make_hw(true, 64, 54, {make_gpu(0, 120001, 16191, 2, 15419)});
+        in.model     = make_muse_q4k();
+        in.drafter   = make_dflash2_draft(1783ULL * kMiB);
+        in.overrides = ov;
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.host_arena_mode == HostArenaMode::AllVram);
+        CHECK_FALSE(p.host_embed);
+        CHECK(p.host_stream_ffn_layers == 0u);
+        CHECK(p.draft_kind == DraftKind::None);
+    }
+
+    // 6. Low available RAM (< 8 GiB) disables DENSE_HOST_STREAM; impossible non-FFN dense size hits OOM guard
+    {
+        AutopilotInput low_ram;
+        low_ram.hw      = make_hw(true, 16, 6, {make_gpu(0, 120001, 16191, 2, 15419)});
+        low_ram.model   = make_muse_q4k();
+        low_ram.drafter = make_dflash2_draft(1783ULL * kMiB);
+        const auto plr  = plan_autopilot(low_ram);
+        REQUIRE(plr.supported);
+        CHECK(plr.host_arena_mode == HostArenaMode::AllVram);
+        CHECK(plr.draft_kind == DraftKind::None);
+
+        AutopilotInput huge_non_ffn;
+        huge_non_ffn.hw                    = make_hw(true, 64, 54, {make_gpu(0, 120001, 12288, 256, 11500)});
+        huge_non_ffn.model                 = make_muse_q4k();
+        huge_non_ffn.model.dense_bytes     = 24000ULL * kMiB;
+        huge_non_ffn.model.embed_bytes     = 500ULL * kMiB;
+        huge_non_ffn.model.ffn_dense_bytes = 8000ULL * kMiB; // non-FFN = 15,500 MiB > 12,032 free!
+        const auto poom = plan_autopilot(huge_non_ffn);
+        CHECK_FALSE(poom.supported);
+        CHECK(poom.reject_reason.find("non-FFN") != std::string::npos);
     }
 }
 
