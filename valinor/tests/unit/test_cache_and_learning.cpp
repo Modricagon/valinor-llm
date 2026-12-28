@@ -20,6 +20,7 @@
 #include <fstream>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1846,5 +1847,159 @@ TEST_CASE("WP1B.4 Edge Cases: Valkv Header Validation, Radix SWA Pinning, RAM/Di
     }
 
     std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("M1B Audit MEDIUM-1: Unsigned 32-bit wraparound rejected in .valkv SWA bounds & usable prefix") {
+    const auto fp = make_test_fp(2u, 128u);
+    const auto toks = make_token_vec(100, 32u); // 2 full blocks
+
+    // 1. KvPrefixSnapshot::validate() rejects uint32_t overflow (0xFFFFFFFFu + 1u wraps to 0 in 32-bit!)
+    {
+        auto snap = make_test_snap(fp, toks, 128u);
+        snap.swa_start_logical_blk = 0xFFFFFFFFu;
+        snap.num_swa_blocks        = 1u;
+        auto st = snap.validate();
+        CHECK_FALSE(st.ok());
+        CHECK(st.code == ErrorCode::InvalidArgument);
+    }
+
+    // 2. Crafted .valkv binary blob with valid header CRC-32 + (swa_start_logical_blk = 0xFFFFFFFFu, num_swa_blocks = 1u)
+    {
+        auto write_u32_le = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+            buf[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+            buf[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+            buf[off + 2u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+            buf[off + 3u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+        };
+        auto read_u32_le = [](const std::vector<uint8_t>& buf, size_t off) -> uint32_t {
+            return static_cast<uint32_t>(buf[off]) |
+                   (static_cast<uint32_t>(buf[off + 1u]) << 8u) |
+                   (static_cast<uint32_t>(buf[off + 2u]) << 16u) |
+                   (static_cast<uint32_t>(buf[off + 3u]) << 24u);
+        };
+
+        const auto base_snap = make_test_snap(fp, toks, 128u);
+        auto blob_res = serialize_valkv(base_snap, false, 1700000000);
+        REQUIRE(blob_res.ok());
+        auto blob = std::move(blob_res.value());
+        const uint32_t hdr_bytes = read_u32_le(blob, 12u);
+
+        const size_t off_nlayers = kValkvPreambleBytes +
+                                   4u + fp.model_fingerprint.size() +
+                                   4u + fp.architecture.size();
+        const size_t off_num_tokens = off_nlayers + 5u * 4u + 1u + 1u + 2u + 4u + 4u +
+                                      4u + fp.tp_shard_hash.size();
+        // [off_num_tokens + 4] = swa_start_logical_blk, [off_num_tokens + 12] = num_swa_blocks
+        write_u32_le(blob, off_num_tokens + 4u, 0xFFFFFFFFu);
+        write_u32_le(blob, off_num_tokens + 12u, 1u);
+
+        // Recompute valid IEEE CRC-32 so parser reaches the SWA bounds check (not rejected by CRC)
+        const uint32_t c0 = crc32_ieee(std::span<const uint8_t>(blob.data(), 28u), 0u);
+        const uint32_t c1 = crc32_ieee(std::span<const uint8_t>(blob.data() + 32u, hdr_bytes - 32u), c0);
+        write_u32_le(blob, 28u, c1);
+
+        auto ph = parse_valkv_header(blob, blob.size());
+        CHECK_FALSE(ph.ok());
+        CHECK(ph.error_code() == ErrorCode::CorruptFormat);
+
+        auto ds = deserialize_valkv(blob, &fp);
+        CHECK_FALSE(ds.ok());
+        CHECK(ds.error_code() == ErrorCode::CorruptFormat);
+    }
+
+    // 3. compute_usable_prefix_tokens() rejects 0xFFFFFFFFu + 1u wraparound cleanly
+    {
+        auto query = toks;
+        query.push_back(777);
+        CHECK(compute_usable_prefix_tokens(query, toks, /*swa_window=*/128u, 0xFFFFFFFFu, 1u) == 0u);
+        CHECK(compute_usable_prefix_tokens(query, toks, /*swa_window=*/128u, 0u, 2u) == 32u);
+    }
+}
+
+TEST_CASE("M1B Audit HIGH-2: TSan-clean concurrent DiskKvCacheStore::initialize() with active writer_thread_") {
+    const auto dir = make_clean_temp_dir("high2_tsan_disk_init");
+    FakeClock clk;
+
+    const auto fp_a = make_test_fp(1u, 0u);
+    auto fp_b = fp_a;
+    fp_b.model_fingerprint = "model-b-reconfigured-loop2";
+
+    DiskKvCacheConfig dcfg{};
+    dcfg.enabled           = true;
+    dcfg.budget_bytes      = 32u * 1024u * 1024u;
+    dcfg.max_free_fraction = 0.50;
+    dcfg.dir               = dir;
+    dcfg.write_queue_max   = 32u;
+    dcfg.flush_timeout_ms  = 5000u;
+
+    DiskKvCacheStore store(dcfg, &clk);
+    REQUIRE(store.initialize(fp_a).ok());
+    store.start();
+    REQUIRE(store.is_running());
+
+    // Spawn concurrent producer & telemetry reader while repeatedly re-initializing store live!
+    std::atomic<bool> done{false};
+    std::thread writer_producer([&]() {
+        for (int i = 0; i < 40; ++i) {
+            const auto& fp = (i % 2 == 0) ? fp_a : fp_b;
+            auto toks = make_token_vec(5000 + i * 64, 32u);
+            auto snap = make_test_snap(fp, toks, 4096u);
+            store.enqueue_write(std::move(snap), (i % 5 == 0));
+            std::this_thread::yield();
+        }
+    });
+    std::thread reader_poller([&]() {
+        while (!done.load(std::memory_order_acquire)) {
+            (void)store.enabled();
+            (void)store.budget_bytes();
+            (void)store.used_bytes();
+            (void)store.entry_count();
+            (void)store.writes_bytes_total();
+            (void)store.corrupt_skipped_total();
+            std::this_thread::yield();
+        }
+    });
+
+    for (int r = 0; r < 8; ++r) {
+        const auto& next_fp = (r % 2 == 0) ? fp_b : fp_a;
+        REQUIRE(store.initialize(next_fp).ok());
+        // Must remain running after initialize() when writer_thread_ was running beforehand!
+        CHECK(store.is_running());
+        std::this_thread::yield();
+    }
+
+    writer_producer.join();
+    done.store(true, std::memory_order_release);
+    reader_poller.join();
+
+    // Enqueue final batch matching active fp_a and flush cleanly
+    for (int i = 0; i < 4; ++i) {
+        auto toks = make_token_vec(90000 + i * 64, 32u);
+        store.enqueue_write(make_test_snap(fp_a, toks, 2048u), false);
+    }
+    REQUIRE(store.flush(5000u));
+    store.stop();
+    CHECK_FALSE(store.is_running());
+
+    // Zero leftover .valkv.tmp files and every persisted .valkv passes cryptographic verification!
+    size_t tmp_count = 0u;
+    size_t valid_count = 0u;
+    std::error_code ec;
+    for (const auto& dent : std::filesystem::directory_iterator(dir, ec)) {
+        const auto name = dent.path().filename().string();
+        if (name.size() > 10u && name.compare(name.size() - 10u, 10u, ".valkv.tmp") == 0) {
+            ++tmp_count;
+        } else if (dent.path().extension() == ".valkv") {
+            auto ver = verify_valkv_file(dent.path(), nullptr);
+            CHECK_MESSAGE(ver.ok(), ver.status().to_string());
+            if (ver.ok()) {
+                ++valid_count;
+            }
+        }
+    }
+    CHECK(tmp_count == 0u);
+    CHECK(valid_count >= 4u);
+
     std::filesystem::remove_all(dir, ec);
 }

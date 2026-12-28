@@ -232,6 +232,37 @@ public:
         if (!vals.empty()) std::memcpy(raw.data(), vals.data(), raw.size());
         tensors_.push_back({name, std::move(dims), static_cast<uint32_t>(GgufQuantType::F32), std::move(raw)});
     }
+    void add_f16_tensor(const std::string& name, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> raw(vals.size() * sizeof(uint16_t));
+        for (size_t i = 0u; i < vals.size(); ++i) {
+            const uint16_t h = kernels::f32_to_f16(vals[i]);
+            std::memcpy(raw.data() + i * 2u, &h, 2u);
+        }
+        tensors_.push_back({name, std::move(dims), static_cast<uint32_t>(GgufQuantType::F16), std::move(raw)});
+    }
+    void add_bf16_tensor(const std::string& name, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> raw(vals.size() * sizeof(uint16_t));
+        for (size_t i = 0u; i < vals.size(); ++i) {
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &vals[i], 4u);
+            const uint16_t b = static_cast<uint16_t>(bits >> 16u);
+            std::memcpy(raw.data() + i * 2u, &b, 2u);
+        }
+        tensors_.push_back({name, std::move(dims), static_cast<uint32_t>(GgufQuantType::BF16), std::move(raw)});
+    }
+    void add_raw_tensor(const std::string& name, std::vector<uint64_t> dims, GgufQuantType q, std::vector<uint8_t> raw) {
+        tensors_.push_back({name, std::move(dims), static_cast<uint32_t>(q), std::move(raw)});
+    }
+    void add_str_arr(const std::string& k, const std::vector<std::string>& vals) {
+        std::vector<uint8_t> p;
+        append_le<uint32_t>(p, static_cast<uint32_t>(GgufValueType::String));
+        append_le<uint64_t>(p, vals.size());
+        for (const auto& s : vals) {
+            append_le<uint64_t>(p, s.size());
+            p.insert(p.end(), s.begin(), s.end());
+        }
+        kvs_.push_back({k, static_cast<uint32_t>(GgufValueType::Array), std::move(p)});
+    }
     void add_q8_0_matrix(const std::string& name, uint32_t cols, uint32_t rows, float val_scale) {
         const uint32_t n_blocks = cols / 32u;
         std::vector<uint8_t> raw(static_cast<size_t>(rows) * n_blocks * 34u, 0u);
@@ -897,11 +928,667 @@ TEST_CASE("WP1B.6 Zone 1: StandardDense metadata, registry, tokenizer qwen2/llam
         CHECK(qwen_pieces[1] == " capital");
     }
 
-    // 4. Embedded zero-npm monitor assets
+    // 4. Embedded zero-npm monitor assets (incl. LOW-1 warm thermal pill fix)
     CHECK(monitor::index_html().find("Valinor Native") != std::string_view::npos);
     CHECK(monitor::style_css().find("--accent") != std::string_view::npos);
     CHECK(monitor::app_js().find("/api/bench/run") != std::string_view::npos);
     CHECK(monitor::app_js().find("/api/autotune/run") != std::string_view::npos);
     CHECK(monitor::app_js().find("/api/snapshot") != std::string_view::npos);
     CHECK(monitor::app_js().find("valinor_vision_gpu_resident_bytes") != std::string_view::npos);
+    CHECK(monitor::app_js().find("thState === 'warm'") != std::string_view::npos);
+}
+
+TEST_CASE("M1B Audit MEDIUM-2 & LOW-4: Decompression Bomb Guard, Zero-Decode Turn-2 Cache Hit & Vision/Dense Edge Coverage") {
+    // Helper: craft tiny 54-byte BMP header declaring arbitrary (w, h) with 0 pixel payload bytes
+    auto make_bomb_bmp = [](uint32_t w, uint32_t h) {
+        std::vector<uint8_t> out(54u, 0u);
+        out[0] = 'B';
+        out[1] = 'M';
+        auto put_u32 = [&](size_t off, uint32_t v) {
+            out[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+            out[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            out[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            out[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        };
+        auto put_u16 = [&](size_t off, uint16_t v) {
+            out[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+            out[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        };
+        put_u32(2, 54u);
+        put_u32(10, 54u);
+        put_u32(14, 40u);
+        put_u32(18, w);
+        put_u32(22, h);
+        put_u16(26, 1u);
+        put_u16(28, 24u);
+        put_u32(34, 0u);
+        return out;
+    };
+
+    // Helper: craft tiny 33-byte PNG signature + IHDR declaring arbitrary (w, h)
+    auto make_bomb_png = [](uint32_t w, uint32_t h) {
+        auto push_be32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            v.push_back(static_cast<uint8_t>((x >> 24) & 0xFFu));
+            v.push_back(static_cast<uint8_t>((x >> 16) & 0xFFu));
+            v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+            v.push_back(static_cast<uint8_t>(x & 0xFFu));
+        };
+        std::vector<uint8_t> png = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+        std::vector<uint8_t> ihdr;
+        push_be32(ihdr, w);
+        push_be32(ihdr, h);
+        ihdr.push_back(8u);
+        ihdr.push_back(2u);
+        ihdr.push_back(0u);
+        ihdr.push_back(0u);
+        ihdr.push_back(0u);
+        push_be32(png, static_cast<uint32_t>(ihdr.size()));
+        const size_t crc_start = png.size();
+        png.insert(png.end(), {'I', 'H', 'D', 'R'});
+        png.insert(png.end(), ihdr.begin(), ihdr.end());
+        const uint32_t crc = crc32_ieee(std::span<const uint8_t>(png.data() + crc_start, png.size() - crc_start));
+        push_be32(png, crc);
+        // Append minimal corrupt IDAT chunk so stbi_info_from_memory stops at IDAT and reports (w, h),
+        // while stbi_load_from_memory fails cleanly if pixel decompression is attempted!
+        push_be32(png, 4u);
+        const size_t idat_start = png.size();
+        png.insert(png.end(), {'I', 'D', 'A', 'T', 0xFFu, 0xFFu, 0xFFu, 0xFFu});
+        const uint32_t idat_crc = crc32_ieee(std::span<const uint8_t>(png.data() + idat_start, png.size() - idat_start));
+        push_be32(png, idat_crc);
+        return png;
+    };
+
+    // 1. MEDIUM-2: Decompression bomb headers MUST be rejected BEFORE stbi_load_from_memory allocates!
+    {
+        const auto bmp_65k   = make_bomb_bmp(65535u, 65535u);
+        const auto bmp_tall  = make_bomb_bmp(16u, 65535u);
+        const auto bmp_144mp = make_bomb_bmp(12000u, 12000u); // Each dim <= 16384, but 144M > 100M pixels!
+        const auto png_wide  = make_bomb_png(16385u, 16u);
+        const auto png_144mp = make_bomb_png(12000u, 12000u);
+
+        uint32_t pw = 0u, ph = 0u;
+        CHECK(stbi_probe_image_dims_from_memory(bmp_65k.data(), bmp_65k.size(), pw, ph));
+        CHECK(pw == 65535u);
+        CHECK(ph == 65535u);
+        CHECK_FALSE(stbi_probe_image_dims_from_memory(nullptr, 0u, pw, ph));
+
+        auto r1 = probe_image_dimensions(bmp_65k);
+        CHECK_FALSE(r1.ok());
+        CHECK(r1.error_code() == ErrorCode::InvalidArgument);
+
+        auto r2 = probe_image_dimensions(bmp_tall);
+        CHECK_FALSE(r2.ok());
+        CHECK(r2.error_code() == ErrorCode::InvalidArgument);
+
+        auto r3 = probe_image_dimensions(bmp_144mp);
+        CHECK_FALSE(r3.ok());
+        CHECK(r3.error_code() == ErrorCode::InvalidArgument);
+
+        auto r4 = decode_image_bytes(png_wide);
+        CHECK_FALSE(r4.ok());
+        CHECK(r4.error_code() == ErrorCode::InvalidArgument);
+
+        auto r5 = decode_image_bytes(png_144mp);
+        CHECK_FALSE(r5.ok());
+        CHECK(r5.error_code() == ErrorCode::InvalidArgument);
+
+        // Oversized buffer (> kMaxImageBytes = 64 MiB) rejected immediately
+        std::vector<uint8_t> too_big(kMaxImageBytes + 1u, 0u);
+        auto r_big = probe_image_dimensions(too_big);
+        CHECK_FALSE(r_big.ok());
+        CHECK(r_big.error_code() == ErrorCode::InvalidArgument);
+
+        // Valid 16x16 PNG IHDR with missing IDAT: header probe succeeds, full decode fails cleanly!
+        const auto png_trunc = make_bomb_png(16u, 16u);
+        REQUIRE(probe_image_dimensions(png_trunc).ok());
+        auto r_trunc = decode_image_bytes(png_trunc);
+        CHECK_FALSE(r_trunc.ok());
+        CHECK(r_trunc.error_code() == ErrorCode::CorruptFormat);
+    }
+
+    // 2. image_preprocess.cpp & vision_cache.cpp edge branches
+    {
+        // Base64 '+' '/' '\t' incomplete padding & uppercase DATA: URI + short string
+        auto b_std = decode_base64("+\t/\r\n+/");
+        REQUIRE(b_std.ok());
+        CHECK(b_std.value().size() == 3u);
+        CHECK_FALSE(decode_base64("YQ=").ok()); // single '=' truncated quantum
+        CHECK(parse_image_data_uri("DATA:IMAGE/PNG;base64,SGVsbG8=").ok());
+        CHECK(parse_image_data_uri("ab").ok()); // s.size() < prefix.size() in starts_with_ci
+
+        // Smart resize: spatial_merge_size == 0, explicit max_pixels > 0, aspect/area tie-breaks
+        VisionPreprocessConfig cfg{};
+        cfg.patch_size         = 14u;
+        cfg.spatial_merge_size = 0u;
+        CHECK_FALSE(compute_smart_resize_grid(56u, 56u, cfg).ok());
+
+        cfg.spatial_merge_size = 2u;
+        cfg.max_pixels         = 28u * 28u * 6u;
+        auto g_mp = compute_smart_resize_grid(70u, 100u, cfg);
+        REQUIRE(g_mp.ok());
+        CHECK(g_mp.value().n_vis_tokens <= 6u);
+        auto g_mp2 = compute_smart_resize_grid(90u, 140u, cfg);
+        REQUIRE(g_mp2.ok());
+
+        // preprocess_image: zero height, mismatched rgb size, std_dev[0/2]<=0, width==dst_w && height!=dst_h
+        DecodedImage bad_h{28u, 0u, {}};
+        CHECK_FALSE(preprocess_image(bad_h, cfg).ok());
+        DecodedImage bad_sz{28u, 28u, std::vector<uint8_t>(10u, 0u)};
+        CHECK_FALSE(preprocess_image(bad_sz, cfg).ok());
+        DecodedImage ok_w_diff_h{28u, 20u, std::vector<uint8_t>(28u * 20u * 3u, 100u)};
+        auto pre_wh = preprocess_image(ok_w_diff_h, cfg);
+        REQUIRE(pre_wh.ok());
+        CHECK(pre_wh.value().grid.resized_width == 28u);
+        CHECK(pre_wh.value().grid.resized_height == 28u);
+
+        VisionPreprocessConfig z0 = cfg; z0.std_dev = {0.0f, 0.5f, 0.5f};
+        CHECK_FALSE(preprocess_image(ok_w_diff_h, z0).ok());
+        VisionPreprocessConfig z2 = cfg; z2.std_dev = {0.5f, 0.5f, 0.0f};
+        CHECK_FALSE(preprocess_image(ok_w_diff_h, z2).ok());
+
+        // vision_cache.cpp: empty raw_image_bytes key computation
+        const auto k_empty = compute_vision_cache_key({}, "fp_empty", 2u, 2u);
+        const auto k_non   = compute_vision_cache_key(std::vector<uint8_t>{1u}, "fp_empty", 2u, 2u);
+        CHECK_FALSE(k_empty == k_non);
+    }
+
+    // 3. LOW-4: Turn-2 SHA-256 cache hit skips full pixel decode completely (pixel_decodes_total stays 1!)
+    {
+        MemFs mfs;
+        const std::filesystem::path mm_path("/mem/low4-mmproj.gguf");
+        mfs.files[mm_path.generic_string()] = build_tiny_mmproj_gguf(false, true);
+
+        FakeClock clk;
+        MuseVisionEncoder enc;
+        MuseVisionConfig vcfg{};
+        vcfg.mmproj_path     = mm_path;
+        vcfg.lazy_gpu        = true;
+        vcfg.gpu_ttl_sec     = 5u;
+        vcfg.offload_to_gpu  = false;
+        vcfg.cache_ram_bytes = 4ull * 1024ull * 1024ull;
+        vcfg.clock           = &clk;
+        REQUIRE(enc.load(vcfg, &mfs).ok());
+
+        // Bomb rejected before pixel decode
+        CHECK_FALSE(enc.encode_image_bytes(make_bomb_bmp(65535u, 65535u)).ok());
+        CHECK(enc.pixel_decodes_total() == 0u);
+
+        // Truncated valid-header PNG (no IDAT) passes header probe & cache miss -> fails in decode_image_bytes!
+        CHECK_FALSE(enc.encode_image_bytes(make_bomb_png(16u, 16u)).ok());
+        CHECK(enc.pixel_decodes_total() == 0u);
+
+        // Turn 1: cache miss -> 1 pixel decode, 1 ViT encode
+        const auto valid_bmp = make_test_bmp(16u, 16u, 50u, 120u, 200u);
+        auto t1 = enc.encode_image_bytes(valid_bmp);
+        REQUIRE(t1.ok());
+        CHECK(enc.pixel_decodes_total() == 1u);
+        CHECK(enc.telemetry().encodes_total == 1u);
+        CHECK(enc.telemetry().cache_hits_total == 0u);
+
+        // Turn 2: exact same bytes -> SHA-256 hit BEFORE decode_image_bytes (pixel_decodes_total STILL 1!)
+        auto t2 = enc.encode_image_bytes(valid_bmp);
+        REQUIRE(t2.ok());
+        CHECK(t2.value()->fp16_embeddings == t1.value()->fp16_embeddings);
+        CHECK(enc.pixel_decodes_total() == 1u);
+        CHECK(enc.telemetry().encodes_total == 1u);
+        CHECK(enc.telemetry().cache_hits_total == 1u);
+
+        // tick_ttl on loaded encoder (both lazy_gpu=true not resident & lazy_gpu=false)
+        CHECK_FALSE(enc.tick_ttl(&clk));
+        vcfg.lazy_gpu = false;
+        REQUIRE(enc.load(vcfg, &mfs).ok());
+        CHECK_FALSE(enc.tick_ttl(&clk));
+    }
+
+    // 4. MuseVisionEncoder CPU paths: F16/BF16 float tensors, optional biases/LNs, corrupt headers & missing tensors
+    {
+        MemFs mfs;
+
+        // 4a. Unloaded encode_preprocessed_cpu rejected cleanly
+        MuseVisionEncoder unloaded;
+        PreprocessedImage dummy_pre{};
+        CHECK_FALSE(unloaded.encode_preprocessed_cpu(dummy_pre).ok());
+
+        // 4b. interpolate_muse_pos_embed_f32 edge branches (hidden_size==0, grid_h==0, exact match ws==0)
+        CHECK(interpolate_muse_pos_embed_f32({}, 2u, 0u, 2u, 2u, true).empty());
+        CHECK(interpolate_muse_pos_embed_f32({}, 2u, 4u, 0u, 2u, true).empty());
+        const std::vector<float> pos2x2(2u * 2u * 4u, 1.5f);
+        const auto exact_pos = interpolate_muse_pos_embed_f32(pos2x2, 2u, 4u, 2u, 2u, true);
+        REQUIRE(exact_pos.size() == 2u * 2u * 4u);
+        CHECK(exact_pos[0] == doctest::Approx(1.5f));
+
+        // 4c. F16 + BF16 float tensors + patch_embd.bias + mm.{0,1,2}.bias + absent pre/post_ln
+        auto build_custom_mmproj = [](bool with_pre_post_ln, bool with_ln_biases, bool with_patch_and_mm_bias, bool f16_bf16) {
+            TinyGgufWriter w;
+            constexpr uint32_t kD = 32u, kFfn = 64u, kPatch = 4u, kMerge = 2u, kProj = 64u;
+            w.add_str("general.architecture", "clip");
+            w.add_str("clip.projector_type", "muse-glimmer-1.5");
+            w.add_scalar<uint32_t>("clip.vision.block_count", GgufValueType::Uint32, 1u);
+            w.add_scalar<uint32_t>("clip.vision.embedding_length", GgufValueType::Uint32, kD);
+            w.add_scalar<uint32_t>("clip.vision.feed_forward_length", GgufValueType::Uint32, kFfn);
+            w.add_scalar<uint32_t>("clip.vision.attention.head_count", GgufValueType::Uint32, 2u);
+            w.add_scalar<uint32_t>("clip.vision.patch_size", GgufValueType::Uint32, kPatch);
+            w.add_scalar<uint32_t>("clip.vision.image_size", GgufValueType::Uint32, 16u);
+            w.add_scalar<uint32_t>("clip.vision.spatial_merge_size", GgufValueType::Uint32, kMerge);
+            w.add_scalar<uint32_t>("clip.vision.projection_dim", GgufValueType::Uint32, kProj);
+            w.add_scalar<float>("clip.vision.attention.layer_norm_epsilon", GgufValueType::Float32, 1e-5f);
+            w.add_f32_arr("clip.vision.image_mean", {0.5f, 0.5f, 0.5f});
+            w.add_f32_arr("clip.vision.image_std", {0.5f, 0.5f, 0.5f});
+
+            std::vector<float> pw(kD * 3u * kPatch * kPatch, 0.02f);
+            if (f16_bf16) {
+                w.add_f16_tensor("v.patch_embd.weight", {kPatch, kPatch, 3u, kD}, pw);
+                w.add_bf16_tensor("v.position_embd.weight", {kD, 4u}, std::vector<float>(kD * 4u, 0.01f));
+            } else {
+                w.add_f32_tensor("v.patch_embd.weight", {kPatch, kPatch, 3u, kD}, pw);
+                w.add_f32_tensor("v.position_embd.weight", {kD, 4u}, std::vector<float>(kD * 4u, 0.01f));
+            }
+            if (with_patch_and_mm_bias) {
+                w.add_f32_tensor("v.patch_embd.bias", {kD}, std::vector<float>(kD, 0.01f));
+            }
+            if (with_pre_post_ln) {
+                w.add_f32_tensor("v.pre_ln.weight", {kD}, std::vector<float>(kD, 1.0f));
+                w.add_f32_tensor("v.post_ln.weight", {kD}, std::vector<float>(kD, 1.0f));
+                if (with_ln_biases) {
+                    w.add_f32_tensor("v.pre_ln.bias", {kD}, std::vector<float>(kD, 0.0f));
+                    w.add_f32_tensor("v.post_ln.bias", {kD}, std::vector<float>(kD, 0.0f));
+                }
+            }
+            w.add_f32_tensor("v.blk.0.ln1.weight", {kD}, std::vector<float>(kD, 1.0f));
+            w.add_f32_tensor("v.blk.0.ln1.bias", {kD}, std::vector<float>(kD, 0.0f));
+            w.add_f32_tensor("v.blk.0.ln2.weight", {kD}, std::vector<float>(kD, 1.0f));
+            w.add_f32_tensor("v.blk.0.ln2.bias", {kD}, std::vector<float>(kD, 0.0f));
+            w.add_q8_0_matrix("v.blk.0.attn_q.weight", kD, kD, 0.1f);
+            w.add_q8_0_matrix("v.blk.0.attn_k.weight", kD, kD, 0.1f);
+            w.add_q8_0_matrix("v.blk.0.attn_v.weight", kD, kD, 0.1f);
+            w.add_q8_0_matrix("v.blk.0.attn_out.weight", kD, kD, 0.1f);
+            w.add_q8_0_matrix("v.blk.0.ffn_up.weight", kD, kFfn, 0.1f);
+            w.add_q8_0_matrix("v.blk.0.ffn_down.weight", kFfn, kD, 0.1f);
+            w.add_q8_0_matrix("mm.0.weight", kD * kMerge * kMerge, 32u, 1.0f);
+            w.add_q8_0_matrix("mm.1.weight", 32u, 32u, 1.0f);
+            w.add_q8_0_matrix("mm.2.weight", 32u, kProj, 1.0f);
+            if (with_patch_and_mm_bias) {
+                w.add_f32_tensor("mm.0.bias", {32u}, std::vector<float>(32u, 0.02f));
+                w.add_f32_tensor("mm.1.bias", {32u}, std::vector<float>(32u, 0.02f));
+                w.add_f32_tensor("mm.2.bias", {kProj}, std::vector<float>(kProj, 0.02f));
+            }
+            return w.finish();
+        };
+
+        mfs.files["/mem/f16_bf16_noln.gguf"] = build_custom_mmproj(false, false, true, true);
+        mfs.files["/mem/ln_nobias.gguf"]     = build_custom_mmproj(true, false, false, false);
+
+        const auto img16 = make_test_bmp(16u, 16u, 100u, 150u, 200u);
+        {
+            MuseVisionEncoder e;
+            MuseVisionConfig c{};
+            c.mmproj_path    = "/mem/f16_bf16_noln.gguf";
+            c.offload_to_gpu = false;
+            REQUIRE(e.load(c, &mfs).ok());
+            auto r = e.encode_image_bytes(img16);
+            REQUIRE(r.ok());
+            CHECK(r.value()->n_vis_tokens == 4u);
+        }
+        {
+            MuseVisionEncoder e;
+            MuseVisionConfig c{};
+            c.mmproj_path    = "/mem/ln_nobias.gguf";
+            c.offload_to_gpu = false;
+            REQUIRE(e.load(c, &mfs).ok());
+            auto r = e.encode_image_bytes(img16);
+            REQUIRE(r.ok());
+            CHECK(r.value()->n_vis_tokens == 4u);
+        }
+
+        // 4d. parse_muse_vision_spec & load() comprehensive error validation paths
+        auto make_spec_gguf = [&](uint32_t nl, uint32_t d, uint32_t ffn, uint32_t nh, uint32_t ps,
+                                  uint32_t sm, uint32_t pd, int drop_tensor_idx, bool bad_kv_types) {
+            TinyGgufWriter w;
+            w.add_str("general.architecture", "clip");
+            if (bad_kv_types) {
+                w.add_scalar<uint32_t>("clip.projector_type", GgufValueType::Uint32, 123u);
+                w.add_str("clip.vision.projector_type", "muse-glimmer-1.5");
+                w.add_str("clip.vision.block_count", "not_a_uint");
+                w.add_str("clip.vision.attention.layer_norm_epsilon", "not_a_float");
+                w.add_scalar<uint32_t>("clip.vision.image_mean", GgufValueType::Uint32, 1u);
+                w.add_f32_arr("clip.vision.image_std", {0.5f, 0.5f}); // len 2 != 3
+            } else {
+                w.add_str("clip.vision.projector_type", "muse-glimmer-1.5");
+                w.add_scalar<uint32_t>("clip.vision.block_count", GgufValueType::Uint32, nl);
+            }
+            w.add_scalar<uint32_t>("clip.vision.embedding_length", GgufValueType::Uint32, d);
+            w.add_scalar<uint32_t>("clip.vision.feed_forward_length", GgufValueType::Uint32, ffn);
+            w.add_scalar<uint32_t>("clip.vision.attention.head_count", GgufValueType::Uint32, nh);
+            w.add_scalar<uint32_t>("clip.vision.patch_size", GgufValueType::Uint32, ps);
+            w.add_scalar<uint32_t>("clip.vision.spatial_merge_size", GgufValueType::Uint32, sm);
+            w.add_scalar<uint32_t>("clip.vision.projection_dim", GgufValueType::Uint32, pd);
+            if (drop_tensor_idx != 0) w.add_f32_tensor("v.patch_embd.weight", {4u, 4u, 3u, 32u}, std::vector<float>(4u * 4u * 3u * 32u, 0.0f));
+            if (drop_tensor_idx != 1) w.add_f32_tensor("v.position_embd.weight", (drop_tensor_idx == 11 ? std::vector<uint64_t>{32u} : std::vector<uint64_t>{32u, 4u}), std::vector<float>(32u * 4u, 0.0f));
+            if (drop_tensor_idx != 2) w.add_q8_0_matrix("mm.0.weight", 128u, 32u, 0.5f);
+            if (drop_tensor_idx != 3) w.add_q8_0_matrix("mm.1.weight", 32u, 32u, 0.5f);
+            if (drop_tensor_idx != 4) w.add_q8_0_matrix("mm.2.weight", 32u, 64u, 0.5f);
+            if (drop_tensor_idx == 12) {
+                // 1D mm.0.weight override
+                TinyGgufWriter w2;
+                w2.add_str("general.architecture", "clip");
+                w2.add_str("clip.vision.projector_type", "muse-glimmer-1.5");
+                w2.add_scalar<uint32_t>("clip.vision.block_count", GgufValueType::Uint32, 1u);
+                w2.add_scalar<uint32_t>("clip.vision.embedding_length", GgufValueType::Uint32, 32u);
+                w2.add_scalar<uint32_t>("clip.vision.feed_forward_length", GgufValueType::Uint32, 64u);
+                w2.add_scalar<uint32_t>("clip.vision.attention.head_count", GgufValueType::Uint32, 2u);
+                w2.add_scalar<uint32_t>("clip.vision.patch_size", GgufValueType::Uint32, 4u);
+                w2.add_scalar<uint32_t>("clip.vision.spatial_merge_size", GgufValueType::Uint32, 2u);
+                w2.add_scalar<uint32_t>("clip.vision.projection_dim", GgufValueType::Uint32, 64u);
+                w2.add_str_arr("clip.vision.image_mean", {"a", "b", "c"});
+                w2.add_f32_tensor("v.patch_embd.weight", {4u, 4u, 3u, 32u}, std::vector<float>(4u * 4u * 3u * 32u, 0.0f));
+                w2.add_f32_tensor("v.position_embd.weight", {32u, 4u}, std::vector<float>(32u * 4u, 0.0f));
+                w2.add_f32_tensor("mm.0.weight", {32u}, std::vector<float>(32u, 0.0f));
+                w2.add_f32_tensor("mm.1.weight", {32u}, std::vector<float>(32u, 0.0f));
+                w2.add_f32_tensor("mm.2.weight", {64u}, std::vector<float>(64u, 0.0f));
+                return w2.finish();
+            }
+            return w.finish();
+        };
+
+        auto check_bad_spec = [&](const std::string& p, std::vector<uint8_t> bytes) {
+            mfs.files[p] = std::move(bytes);
+            auto g = read_gguf_sharded(p, GgufReadOptions{}, &mfs);
+            REQUIRE(g.ok());
+            CHECK_FALSE(parse_muse_vision_spec(g.value()).ok());
+        };
+        check_bad_spec("/mem/sp_kv.gguf",     make_spec_gguf(1u, 32u, 64u, 2u, 4u, 2u, 64u, -1, true));
+        check_bad_spec("/mem/sp_d0.gguf",     make_spec_gguf(1u,  0u, 64u, 2u, 4u, 2u, 64u, -1, false));
+        check_bad_spec("/mem/sp_ffn0.gguf",   make_spec_gguf(1u, 32u,  0u, 2u, 4u, 2u, 64u, -1, false));
+        check_bad_spec("/mem/sp_nh0.gguf",    make_spec_gguf(1u, 32u, 64u, 0u, 4u, 2u, 64u, -1, false));
+        check_bad_spec("/mem/sp_ps0.gguf",    make_spec_gguf(1u, 32u, 64u, 2u, 0u, 2u, 64u, -1, false));
+        check_bad_spec("/mem/sp_sm0.gguf",    make_spec_gguf(1u, 32u, 64u, 2u, 4u, 0u, 64u, -1, false));
+        check_bad_spec("/mem/sp_pd0.gguf",    make_spec_gguf(1u, 32u, 64u, 2u, 4u, 2u,  0u, -1, false));
+        check_bad_spec("/mem/sp_mod.gguf",    make_spec_gguf(1u, 32u, 64u, 3u, 4u, 2u, 64u, -1, false));
+        check_bad_spec("/mem/sp_hd260.gguf",  make_spec_gguf(1u, 260u, 64u, 1u, 4u, 2u, 64u, -1, false));
+        check_bad_spec("/mem/sp_nopos.gguf",  make_spec_gguf(1u, 32u, 64u, 2u, 4u, 2u, 64u,  1, false));
+        check_bad_spec("/mem/sp_1dpos.gguf",  make_spec_gguf(1u, 32u, 64u, 2u, 4u, 2u, 64u, 11, false));
+        check_bad_spec("/mem/sp_nomm0.gguf",  make_spec_gguf(1u, 32u, 64u, 2u, 4u, 2u, 64u,  2, false));
+        check_bad_spec("/mem/sp_nomm1.gguf",  make_spec_gguf(1u, 32u, 64u, 2u, 4u, 2u, 64u,  3, false));
+        check_bad_spec("/mem/sp_nomm2.gguf",  make_spec_gguf(1u, 32u, 64u, 2u, 4u, 2u, 64u,  4, false));
+        check_bad_spec("/mem/sp_1dmm.gguf",   make_spec_gguf(1u, 32u, 64u, 2u, 4u, 2u, 64u, 12, false));
+        CHECK_FALSE(MuseVisionEncoder::estimate_required_dynamic_pool_bytes("/mem/sp_d0.gguf", &mfs).ok());
+
+        // load() failure paths: missing file, bad spec, wrong tensor sizes/quants/shapes/missing layer weights!
+        MuseVisionEncoder bad_enc;
+        MuseVisionConfig bc{};
+        bc.offload_to_gpu = false;
+        bc.mmproj_path = "/mem/nonexistent_mmproj.gguf";
+        CHECK_FALSE(bad_enc.load(bc, &mfs).ok());
+        bc.mmproj_path = "/mem/sp_d0.gguf";
+        CHECK_FALSE(bad_enc.load(bc, &mfs).ok());
+
+        // Parameterized broken mmproj builder to test every single load() validation branch cleanly
+        auto make_broken_load = [&](const std::string& break_what) {
+            TinyGgufWriter w;
+            constexpr uint32_t kD = 32u, kFfn = 64u, kPatch = 4u, kMerge = 2u, kProj = 64u;
+            w.add_str("general.architecture", "clip");
+            w.add_str("clip.vision.projector_type", "muse-glimmer-1.5");
+            w.add_scalar<uint32_t>("clip.vision.block_count", GgufValueType::Uint32, 1u);
+            w.add_scalar<uint32_t>("clip.vision.embedding_length", GgufValueType::Uint32, kD);
+            w.add_scalar<uint32_t>("clip.vision.feed_forward_length", GgufValueType::Uint32, kFfn);
+            w.add_scalar<uint32_t>("clip.vision.attention.head_count", GgufValueType::Uint32, 2u);
+            w.add_scalar<uint32_t>("clip.vision.patch_size", GgufValueType::Uint32, kPatch);
+            w.add_scalar<uint32_t>("clip.vision.image_size", GgufValueType::Uint32, 16u);
+            w.add_scalar<uint32_t>("clip.vision.spatial_merge_size", GgufValueType::Uint32, kMerge);
+            w.add_scalar<uint32_t>("clip.vision.projection_dim", GgufValueType::Uint32, kProj);
+
+            auto add_f = [&](const std::string& n, uint32_t len, std::vector<uint64_t> dims = {}) {
+                if (break_what == "drop:" + n) return;
+                if (break_what == "size:" + n) {
+                    w.add_f32_tensor(n, {len + 1u}, std::vector<float>(len + 1u, 0.0f));
+                    return;
+                }
+                if (break_what == "quant:" + n) {
+                    w.add_raw_tensor(n, {len}, GgufQuantType::I32, std::vector<uint8_t>(len * 4u, 0u));
+                    return;
+                }
+                w.add_f32_tensor(n, dims.empty() ? std::vector<uint64_t>{len} : dims, std::vector<float>(len, 1.0f));
+            };
+            auto add_m = [&](const std::string& n, uint32_t cols, uint32_t rows) {
+                if (break_what == "drop:" + n) return;
+                if (break_what == "1d:" + n) {
+                    w.add_f32_tensor(n, {cols}, std::vector<float>(cols, 0.0f));
+                    return;
+                }
+                if (break_what == "rows:" + n) {
+                    w.add_q8_0_matrix(n, cols, rows + 1u, 0.1f);
+                    return;
+                }
+                if (break_what == "cols:" + n) {
+                    w.add_q8_0_matrix(n, cols + 32u, rows, 0.1f);
+                    return;
+                }
+                if (break_what == "quant:" + n) {
+                    w.add_raw_tensor(n, {cols, rows}, GgufQuantType::I8, std::vector<uint8_t>(cols * rows, 0u));
+                    return;
+                }
+                w.add_q8_0_matrix(n, cols, rows, 0.1f);
+            };
+
+            add_f("v.patch_embd.weight", kD * 3u * kPatch * kPatch, {kPatch, kPatch, 3u, kD});
+            if (break_what == "size:v.patch_embd.weight.1") {
+                w.add_f32_tensor("v.patch_embd.weight.1", {8u}, std::vector<float>(8u, 0.0f));
+            }
+            if (break_what == "size:v.patch_embd.bias") {
+                w.add_f32_tensor("v.patch_embd.bias", {8u}, std::vector<float>(8u, 0.0f));
+            }
+            add_f("v.position_embd.weight", kD * 4u, (break_what == "size:v.position_embd.weight") ? std::vector<uint64_t>{kD + 1u, 4u} : std::vector<uint64_t>{kD, 4u});
+            if (break_what == "size:v.position_embd.weight") {
+                // Re-emit with matching dims {kD+1, 4} so parse_muse_vision_spec passes (4 is square) but load fails!
+                TinyGgufWriter wpos;
+                wpos.add_str("general.architecture", "clip");
+                wpos.add_str("clip.vision.projector_type", "muse-glimmer-1.5");
+                wpos.add_scalar<uint32_t>("clip.vision.block_count", GgufValueType::Uint32, 1u);
+                wpos.add_scalar<uint32_t>("clip.vision.embedding_length", GgufValueType::Uint32, kD);
+                wpos.add_scalar<uint32_t>("clip.vision.feed_forward_length", GgufValueType::Uint32, kFfn);
+                wpos.add_scalar<uint32_t>("clip.vision.attention.head_count", GgufValueType::Uint32, 2u);
+                wpos.add_scalar<uint32_t>("clip.vision.patch_size", GgufValueType::Uint32, kPatch);
+                wpos.add_scalar<uint32_t>("clip.vision.image_size", GgufValueType::Uint32, 16u);
+                wpos.add_scalar<uint32_t>("clip.vision.spatial_merge_size", GgufValueType::Uint32, kMerge);
+                wpos.add_scalar<uint32_t>("clip.vision.projection_dim", GgufValueType::Uint32, kProj);
+                wpos.add_f32_tensor("v.patch_embd.weight", {kPatch, kPatch, 3u, kD}, std::vector<float>(kD * 3u * kPatch * kPatch, 0.0f));
+                wpos.add_f32_tensor("v.position_embd.weight", {kD + 1u, 4u}, std::vector<float>((kD + 1u) * 4u, 0.0f));
+                wpos.add_q8_0_matrix("mm.0.weight", kD * kMerge * kMerge, 32u, 0.1f);
+                wpos.add_q8_0_matrix("mm.1.weight", 32u, 32u, 0.1f);
+                wpos.add_q8_0_matrix("mm.2.weight", 32u, kProj, 0.1f);
+                return wpos.finish();
+            }
+            add_f("v.pre_ln.weight", kD);
+            add_f("v.pre_ln.bias", kD);
+            add_f("v.post_ln.weight", kD);
+            add_f("v.post_ln.bias", kD);
+            add_f("v.blk.0.ln1.weight", kD);
+            add_f("v.blk.0.ln1.bias", kD);
+            add_f("v.blk.0.ln2.weight", kD);
+            add_f("v.blk.0.ln2.bias", kD);
+            add_f("v.blk.0.attn_q.bias", kD);
+            add_f("v.blk.0.attn_k.bias", kD);
+            add_f("v.blk.0.attn_v.bias", kD);
+            add_f("v.blk.0.attn_out.bias", kD);
+            add_f("v.blk.0.ffn_up.bias", kFfn);
+            add_f("v.blk.0.ffn_down.bias", kD);
+            add_m("v.blk.0.attn_q.weight", kD, kD);
+            add_m("v.blk.0.attn_k.weight", kD, kD);
+            add_m("v.blk.0.attn_v.weight", kD, kD);
+            add_m("v.blk.0.attn_out.weight", kD, kD);
+            add_m("v.blk.0.ffn_up.weight", kD, kFfn);
+            add_m("v.blk.0.ffn_down.weight", kFfn, kD);
+            add_m("mm.0.weight", kD * kMerge * kMerge, 32u);
+            add_m("mm.1.weight", 32u, 32u);
+            add_m("mm.2.weight", 32u, kProj);
+            add_f("mm.0.bias", 32u);
+            add_f("mm.1.bias", 32u);
+            add_f("mm.2.bias", kProj);
+            return w.finish();
+        };
+
+        const std::vector<std::string> break_cases = {
+            "quant:v.patch_embd.weight",
+            "size:v.patch_embd.weight",
+            "size:v.patch_embd.weight.1",
+            "size:v.patch_embd.bias",
+            "size:v.position_embd.weight",
+            "size:v.pre_ln.weight",
+            "size:v.pre_ln.bias",
+            "size:v.post_ln.weight",
+            "size:v.post_ln.bias",
+            "drop:v.blk.0.ln1.weight",
+            "size:v.blk.0.ln1.bias",
+            "size:v.blk.0.ln2.weight",
+            "size:v.blk.0.ln2.bias",
+            "size:v.blk.0.attn_q.bias",
+            "size:v.blk.0.attn_k.bias",
+            "size:v.blk.0.attn_v.bias",
+            "size:v.blk.0.attn_out.bias",
+            "size:v.blk.0.ffn_up.bias",
+            "size:v.blk.0.ffn_down.bias",
+            "drop:v.blk.0.attn_q.weight",
+            "1d:v.blk.0.attn_k.weight",
+            "rows:v.blk.0.attn_v.weight",
+            "cols:v.blk.0.attn_out.weight",
+            "quant:v.blk.0.ffn_up.weight",
+            "drop:v.blk.0.ffn_down.weight",
+            "cols:mm.0.weight",
+            "cols:mm.1.weight",
+            "rows:mm.2.weight",
+            "size:mm.0.bias",
+            "size:mm.1.bias",
+            "size:mm.2.bias",
+        };
+        for (size_t idx = 0u; idx < break_cases.size(); ++idx) {
+            const std::string p = "/mem/brk_" + std::to_string(idx) + ".gguf";
+            mfs.files[p] = make_broken_load(break_cases[idx]);
+            bc.mmproj_path = p;
+            CHECK_MESSAGE(!bad_enc.load(bc, &mfs).ok(), "expected failure for ", break_cases[idx]);
+        }
+
+        // 4e. Additional muse_vision.cpp CPU edge branches: 1D mm1/mm2, empty shards, read_range I/O & short-read, real FS estimate!
+        {
+            auto make_mm_dim_bad = [&](bool bad_mm1, bool bad_mm2, bool zero_pos) {
+                TinyGgufWriter w;
+                w.add_str("general.architecture", "clip");
+                w.add_str("clip.vision.projector_type", "muse-glimmer-1.5");
+                w.add_scalar<uint32_t>("clip.vision.block_count", GgufValueType::Uint32, 1u);
+                w.add_scalar<uint32_t>("clip.vision.embedding_length", GgufValueType::Uint32, 32u);
+                w.add_scalar<uint32_t>("clip.vision.feed_forward_length", GgufValueType::Uint32, 64u);
+                w.add_scalar<uint32_t>("clip.vision.attention.head_count", GgufValueType::Uint32, 2u);
+                w.add_scalar<uint32_t>("clip.vision.patch_size", GgufValueType::Uint32, 4u);
+                w.add_scalar<uint32_t>("clip.vision.spatial_merge_size", GgufValueType::Uint32, 2u);
+                w.add_scalar<uint32_t>("clip.vision.projection_dim", GgufValueType::Uint32, 64u);
+                w.add_f32_tensor("v.patch_embd.weight", {4u, 4u, 3u, 32u}, std::vector<float>(4u * 4u * 3u * 32u, 0.0f));
+                if (zero_pos) {
+                    w.add_f32_tensor("v.position_embd.weight", {32u, 0u}, {});
+                } else {
+                    w.add_f32_tensor("v.position_embd.weight", {32u, 4u}, std::vector<float>(32u * 4u, 0.0f));
+                }
+                w.add_q8_0_matrix("mm.0.weight", 128u, 32u, 0.5f);
+                if (bad_mm1) w.add_f32_tensor("mm.1.weight", {32u}, std::vector<float>(32u, 0.0f));
+                else         w.add_q8_0_matrix("mm.1.weight", 32u, 32u, 0.5f);
+                if (bad_mm2) w.add_f32_tensor("mm.2.weight", {64u}, std::vector<float>(64u, 0.0f));
+                else         w.add_q8_0_matrix("mm.2.weight", 32u, 64u, 0.5f);
+                return w.finish();
+            };
+            check_bad_spec("/mem/sp_1dmm1.gguf", make_mm_dim_bad(true, false, false));
+            check_bad_spec("/mem/sp_1dmm2.gguf", make_mm_dim_bad(false, true, false));
+            check_bad_spec("/mem/sp_zpos.gguf",  make_mm_dim_bad(false, false, true));
+
+            // Empty gguf.shards fails projector_type lookup cleanly
+            auto g_valid = read_gguf_sharded("/mem/f16_bf16_noln.gguf", GgufReadOptions{}, &mfs);
+            REQUIRE(g_valid.ok());
+            auto g_noshards = g_valid.value();
+            g_noshards.shards.clear();
+            CHECK_FALSE(parse_muse_vision_spec(g_noshards).ok());
+
+            // Short-read & read_range IoError during tensor read (hits read_gguf_tensor_raw lines 28, 32, 59, 106!)
+            struct FaultFs final : public IFileSystem {
+                const MemFs& base;
+                int          fail_after_reads = 0;
+                bool         short_read_mode  = false;
+                mutable int  reads            = 0;
+                FaultFs(const MemFs& b, int n, bool sr) : base(b), fail_after_reads(n), short_read_mode(sr) {}
+                bool exists(const std::filesystem::path& p) const override { return base.exists(p); }
+                bool is_regular_file(const std::filesystem::path& p) const override { return base.is_regular_file(p); }
+                Result<uint64_t> file_size(const std::filesystem::path& p) const override { return base.file_size(p); }
+                Result<int64_t> mtime_ns(const std::filesystem::path& p) const override { return base.mtime_ns(p); }
+                Result<std::vector<uint8_t>> read_all(const std::filesystem::path& p) const override { return base.read_all(p); }
+                Result<std::vector<uint8_t>> read_range(const std::filesystem::path& p, uint64_t off, size_t sz) const override {
+                    if (++reads > fail_after_reads) {
+                        if (short_read_mode) return std::vector<uint8_t>(sz > 1u ? sz - 1u : 0u, 0u);
+                        return Status::Error(ErrorCode::IoError, "injected read_range failure");
+                    }
+                    return base.read_range(p, off, sz);
+                }
+                Status write_all(const std::filesystem::path&, std::span<const uint8_t>) const override { return Status::Ok(); }
+                Status create_directories(const std::filesystem::path&) const override { return Status::Ok(); }
+                bool remove_file(const std::filesystem::path&) const override { return false; }
+            };
+            MuseVisionConfig fc{};
+            fc.mmproj_path    = "/mem/f16_bf16_noln.gguf";
+            fc.offload_to_gpu = false;
+            FaultFs ffs_err(mfs, 1, false);   // fails on first tensor read (v.patch_embd.weight)
+            CHECK_FALSE(bad_enc.load(fc, &ffs_err).ok());
+            FaultFs ffs_short(mfs, 1, true);  // short-read on first tensor read
+            CHECK_FALSE(bad_enc.load(fc, &ffs_short).ok());
+            FaultFs ffs_mat(mfs, 8, false);   // fails later on 2D matrix read (attn_q.weight -> line 106!)
+            CHECK_FALSE(bad_enc.load(fc, &ffs_mat).ok());
+
+            // RealFileSystem default path for estimate_required_dynamic_pool_bytes (fs == nullptr)
+            const auto tmp_mm = std::filesystem::temp_directory_path() / "valinor_tmp_est_mmproj.gguf";
+            {
+                RealFileSystem rfs;
+                REQUIRE(rfs.write_all(tmp_mm, mfs.files["/mem/f16_bf16_noln.gguf"]).ok());
+                auto real_est = MuseVisionEncoder::estimate_required_dynamic_pool_bytes(tmp_mm, nullptr);
+                CHECK(real_est.ok());
+                (void)rfs.remove_file(tmp_mm);
+            }
+        }
+    }
+
+    // 5. standard_dense.cpp remaining branch coverage (key_length, head_dim>256, odd rope_dim, k/v bias, qk_norm, zero dims)
+    {
+        MemFs mfs;
+        auto run_dense = [&](const std::string& p, uint32_t nl, uint32_t d, uint32_t ffn, uint32_t hq, uint32_t hkv,
+                             uint32_t kl, uint32_t rd, bool kb, bool vb, bool qn, bool kn) {
+            TinyGgufWriter w;
+            w.add_str("general.architecture", "qwen3");
+            w.add_scalar<uint32_t>("qwen3.block_count", GgufValueType::Uint32, nl);
+            w.add_scalar<uint32_t>("qwen3.embedding_length", GgufValueType::Uint32, d);
+            w.add_scalar<uint32_t>("qwen3.feed_forward_length", GgufValueType::Uint32, ffn);
+            w.add_scalar<uint32_t>("qwen3.attention.head_count", GgufValueType::Uint32, hq);
+            w.add_scalar<uint32_t>("qwen3.attention.head_count_kv", GgufValueType::Uint32, hkv);
+            if (kl > 0u) w.add_scalar<uint32_t>("qwen3.attention.key_length", GgufValueType::Uint32, kl);
+            if (rd > 0u) w.add_scalar<uint32_t>("qwen3.rope.dimension_count", GgufValueType::Uint32, rd);
+            const uint32_t emb_d = std::max<uint32_t>(d, 32u);
+            w.add_f32_tensor("token_embd.weight", {emb_d, 16u}, std::vector<float>(emb_d * 16u, 0.0f));
+            w.add_f32_tensor("output_norm.weight", {emb_d}, std::vector<float>(emb_d, 1.0f));
+            if (kb) w.add_f32_tensor("blk.0.attn_k.bias", {emb_d}, std::vector<float>(emb_d, 0.0f));
+            if (vb) w.add_f32_tensor("blk.0.attn_v.bias", {emb_d}, std::vector<float>(emb_d, 0.0f));
+            if (qn) w.add_f32_tensor("blk.0.attn_q_norm.weight", {64u}, std::vector<float>(64u, 1.0f));
+            if (kn) w.add_f32_tensor("blk.0.attn_k_norm.weight", {64u}, std::vector<float>(64u, 1.0f));
+            mfs.files[p] = w.finish();
+            return parse_standard_dense_meta(read_gguf_sharded(p, GgufReadOptions{}, &mfs).value());
+        };
+        CHECK_FALSE(run_dense("/mem/sd_d0.gguf",   2u,   0u, 256u, 4u, 2u,   0u,  0u, false, false, false, false).ok());
+        CHECK_FALSE(run_dense("/mem/sd_f0.gguf",   2u, 256u,   0u, 4u, 2u,   0u,  0u, false, false, false, false).ok());
+        CHECK_FALSE(run_dense("/mem/sd_hq0.gguf",  2u, 256u, 256u, 0u, 2u,   0u,  0u, false, false, false, false).ok());
+        CHECK_FALSE(run_dense("/mem/sd_kv0.gguf",  2u, 256u, 256u, 4u, 0u,   0u,  0u, false, false, false, false).ok());
+        CHECK_FALSE(run_dense("/mem/sd_hd0.gguf",  2u,   2u, 256u, 4u, 2u,   0u,  0u, false, false, false, false).ok());
+        CHECK_FALSE(run_dense("/mem/sd_hd320.gguf",2u, 256u, 256u, 4u, 2u, 320u,  0u, false, false, false, false).ok());
+        CHECK_FALSE(run_dense("/mem/sd_odd_r.gguf",2u, 256u, 256u, 4u, 2u,  64u, 63u, false, false, false, false).ok());
+
+        auto ok_kb_qn = run_dense("/mem/sd_kb_qn.gguf", 2u, 256u, 256u, 4u, 2u, 64u, 64u, true, false, true, false);
+        REQUIRE(ok_kb_qn.ok());
+        CHECK(ok_kb_qn.value().has_qkv_bias);
+        CHECK(ok_kb_qn.value().has_qk_norm);
+
+        auto ok_vb_kn = run_dense("/mem/sd_vb_kn.gguf", 2u, 256u, 256u, 4u, 2u, 64u, 64u, false, true, false, true);
+        REQUIRE(ok_vb_kn.ok());
+        CHECK(ok_vb_kn.value().has_qkv_bias);
+        CHECK(ok_vb_kn.value().has_qk_norm);
+    }
 }

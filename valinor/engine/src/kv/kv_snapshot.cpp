@@ -175,7 +175,8 @@ core::Status KvPrefixSnapshot::validate() const {
             core::ErrorCode::InvalidArgument,
             "KvPrefixSnapshot: num_full_blocks mismatch with token count");
     }
-    if (swa_start_logical_blk + num_swa_blocks > num_full_blocks) {
+    if (static_cast<uint64_t>(swa_start_logical_blk) + static_cast<uint64_t>(num_swa_blocks) >
+        static_cast<uint64_t>(num_full_blocks)) {
         return core::Status::Error(
             core::ErrorCode::InvalidArgument,
             "KvPrefixSnapshot: SWA block range exceeds num_full_blocks");
@@ -392,7 +393,8 @@ core::Result<ValkvHeaderInfo> parse_valkv_header(
         (num_tokens == 0u) || (num_tokens > kMaxValkvTokens) ||
         ((num_tokens % info.fingerprint.block_size) != 0u) ||
         (info.num_full_blocks != num_tokens / info.fingerprint.block_size) ||
-        (info.swa_start_logical_blk + info.num_swa_blocks > info.num_full_blocks);
+        (static_cast<uint64_t>(info.swa_start_logical_blk) + static_cast<uint64_t>(info.num_swa_blocks) >
+         static_cast<uint64_t>(info.num_full_blocks));
     if (bad_geom) {
         return core::Status::Error(core::ErrorCode::CorruptFormat, "valkv: invalid token/block counts");
     }

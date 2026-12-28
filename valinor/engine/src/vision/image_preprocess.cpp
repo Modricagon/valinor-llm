@@ -8,6 +8,12 @@
 namespace valinor::engine::vision {
 
 namespace detail {
+bool stbi_probe_image_dims_from_memory(
+    const uint8_t* data,
+    size_t size,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    const char** out_err) noexcept;
 unsigned char* stbi_decode_rgb8_from_memory(
     const unsigned char* data,
     int len,
@@ -19,9 +25,6 @@ void stbi_free_pixels(void* ptr) noexcept;
 } // namespace detail
 
 namespace {
-
-constexpr uint32_t kMaxImageDim   = 16384u;
-constexpr size_t   kMaxImageBytes = 64ull * 1024ull * 1024ull;
 
 int decode_b64_char(unsigned char c) noexcept {
     if (c >= 'A' && c <= 'Z') return static_cast<int>(c - 'A');
@@ -208,12 +211,45 @@ core::Result<std::vector<uint8_t>> parse_image_data_uri(std::string_view uri_or_
     return decoded;
 }
 
-core::Result<DecodedImage> decode_image_bytes(std::span<const uint8_t> encoded_bytes) {
+bool stbi_probe_image_dims_from_memory(
+    const uint8_t* data,
+    size_t size,
+    uint32_t& out_w,
+    uint32_t& out_h) noexcept {
+    return detail::stbi_probe_image_dims_from_memory(data, size, out_w, out_h, nullptr);
+}
+
+core::Result<ProbedImageDims> probe_image_dimensions(std::span<const uint8_t> encoded_bytes) {
     if (encoded_bytes.empty()) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "decode_image_bytes: empty buffer");
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "probe_image_dimensions: empty buffer");
     }
     if (encoded_bytes.size() > kMaxImageBytes) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "decode_image_bytes: image exceeds 64 MiB limit");
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "probe_image_dimensions: image exceeds 64 MiB limit");
+    }
+
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+    const char* err_msg = nullptr;
+    if (!detail::stbi_probe_image_dims_from_memory(
+            encoded_bytes.data(), encoded_bytes.size(), w, h, &err_msg)) {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            std::string("failed to probe image header (PNG/JPEG/BMP): ") + (err_msg != nullptr ? err_msg : "unknown error"));
+    }
+    if (w == 0u || h == 0u || w > kMaxImageDim || h > kMaxImageDim ||
+        static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > kMaxImagePixels) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "image dimensions exceed safety limits (" + std::to_string(w) + "x" + std::to_string(h) + ")");
+    }
+    return ProbedImageDims{w, h};
+}
+
+core::Result<DecodedImage> decode_image_bytes(std::span<const uint8_t> encoded_bytes) {
+    // Probe header dimensions strictly BEFORE invoking stbi_load_from_memory to block decompression bombs!
+    auto probe_res = probe_image_dimensions(encoded_bytes);
+    if (!probe_res.ok()) {
+        return probe_res.status();
     }
 
     int w = 0;
@@ -237,10 +273,6 @@ core::Result<DecodedImage> decode_image_bytes(std::span<const uint8_t> encoded_b
         void operator()(unsigned char* p) const noexcept { detail::stbi_free_pixels(p); }
     };
     std::unique_ptr<unsigned char, StbiDeleter> guard(raw);
-
-    if (w <= 0 || h <= 0 || static_cast<uint32_t>(w) > kMaxImageDim || static_cast<uint32_t>(h) > kMaxImageDim) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "decode_image_bytes: invalid image dimensions");
-    }
 
     DecodedImage out{};
     out.width  = static_cast<uint32_t>(w);

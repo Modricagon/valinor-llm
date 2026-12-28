@@ -204,9 +204,14 @@ public:
         bool* out_pinned = nullptr);
 
     [[nodiscard]] bool     has_key(const std::string& key_hex) const;
-    [[nodiscard]] bool     enabled() const noexcept { return cfg_.enabled && effective_budget_bytes_ > 0u; }
+    [[nodiscard]] bool     is_running() const noexcept;
+    [[nodiscard]] bool     enabled() const noexcept {
+        return cfg_.enabled && effective_budget_bytes_.load(std::memory_order_acquire) > 0u;
+    }
     [[nodiscard]] uint64_t used_bytes() const noexcept;
-    [[nodiscard]] uint64_t budget_bytes() const noexcept { return effective_budget_bytes_; }
+    [[nodiscard]] uint64_t budget_bytes() const noexcept {
+        return effective_budget_bytes_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] uint64_t entry_count() const noexcept;
     [[nodiscard]] uint64_t hits_total() const noexcept;
     [[nodiscard]] uint64_t writes_bytes_total() const noexcept;
@@ -233,6 +238,8 @@ private:
         bool                         pinned = false;
     };
 
+    void start_locked();
+    void stop_locked();
     void writer_loop();
     void persist_one(const PendingWrite& item);
     void enforce_budget_locked(bool allow_pinned);
@@ -242,8 +249,9 @@ private:
     const core::IClock*                        clock_                  = nullptr;
     const IHostMemoryProbe*                    mem_probe_              = nullptr;
     engine::kv::KvCacheFingerprint             expected_fp_{};
-    uint64_t                                   effective_budget_bytes_ = 0u;
+    std::atomic<uint64_t>                      effective_budget_bytes_{0u};
 
+    mutable std::mutex                         lifecycle_mu_;
     mutable std::mutex                         index_mu_;
     std::unordered_map<std::string, DiskEntry> index_;
     uint64_t                                   used_bytes_             = 0u;

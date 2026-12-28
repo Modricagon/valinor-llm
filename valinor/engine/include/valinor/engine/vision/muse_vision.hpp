@@ -163,6 +163,9 @@ public:
     [[nodiscard]] bool                  loaded() const noexcept { return loaded_; }
     [[nodiscard]] const MuseVisionSpec& spec() const noexcept { return spec_; }
     [[nodiscard]] const MuseVisionConfig& config() const noexcept { return cfg_; }
+    [[nodiscard]] uint64_t              pixel_decodes_total() const noexcept {
+        return pixel_decodes_total_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] VisionEncoderTelemetry telemetry() const noexcept;
 
 private:
@@ -276,6 +279,7 @@ private:
     // Telemetry & TTL state (TSan-clean atomics)
     std::atomic<uint64_t>           encodes_total_{0u};
     std::atomic<uint64_t>           cache_hits_total_{0u};
+    std::atomic<uint64_t>           pixel_decodes_total_{0u};
     std::atomic<uint64_t>           gpu_resident_bytes_{0u};
     std::atomic<uint64_t>           gpu_leases_total_{0u};
     std::atomic<int64_t>            last_used_steady_ns_{0};

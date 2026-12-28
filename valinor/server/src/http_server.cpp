@@ -147,6 +147,46 @@ std::string_view status_to_error_type(core::ErrorCode code) noexcept {
     }
 }
 
+bool is_loopback_origin(std::string_view origin) noexcept {
+    if (origin.starts_with("http://")) {
+        origin.remove_prefix(7u);
+    } else if (origin.starts_with("https://")) {
+        origin.remove_prefix(8u);
+    } else {
+        return false;
+    }
+    std::string_view rest;
+    if (origin.starts_with("localhost")) {
+        rest = origin.substr(9u);
+    } else if (origin.starts_with("127.0.0.1")) {
+        rest = origin.substr(9u);
+    } else if (origin.starts_with("[::1]")) {
+        rest = origin.substr(5u);
+    } else {
+        return false;
+    }
+    if (rest.empty()) {
+        return true;
+    }
+    if (rest[0] != ':' || rest.size() < 2u || rest.size() > 6u) {
+        return false;
+    }
+    for (size_t i = 1u; i < rest.size(); ++i) {
+        if (rest[i] < '0' || rest[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_mutating_control_path(std::string_view path) noexcept {
+    return path == "/api/models/load" ||
+           path == "/api/models/unload" ||
+           path == "/api/bench/run" ||
+           path == "/api/autotune/run" ||
+           path == "/dev/reconfigure";
+}
+
 } // namespace
 
 struct ValinorHttpServer::Impl {
@@ -177,9 +217,39 @@ ValinorHttpServer::ValinorHttpServer(
     impl_->server.set_keep_alive_max_count(100);
     impl_->server.set_tcp_nodelay(true);
     impl_->server.set_default_headers({
-        {"Access-Control-Allow-Origin", "*"},
         {"Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, anthropic-version"},
         {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"},
+    });
+    impl_->server.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
+        const std::string origin = req.get_header_value("Origin");
+        if (is_mutating_control_path(req.path)) {
+            if (!origin.empty()) {
+                if (is_loopback_origin(origin)) {
+                    res.set_header("Access-Control-Allow-Origin", origin);
+                    res.set_header("Vary", "Origin");
+                } else if (req.method == "POST") {
+                    bool authed = false;
+                    if (api_keys_ != nullptr) {
+                        const auto a = api_keys_->authorize(
+                            req.get_header_value("Authorization"),
+                            req.get_header_value("x-api-key"));
+                        authed = api_keys_->auth_enabled() && a.allowed;
+                    }
+                    if (!authed) {
+                        set_json_response(
+                            res,
+                            403,
+                            format_error_json(
+                                "forbidden_origin",
+                                "cross-origin POST to control endpoint requires loopback Origin or valid API key"));
+                        return httplib::Server::HandlerResponse::Handled;
+                    }
+                }
+            }
+        } else {
+            res.set_header("Access-Control-Allow-Origin", "*");
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
     });
     register_routes();
 }

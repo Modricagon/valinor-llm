@@ -48,6 +48,15 @@ struct PreprocessedImage {
     std::vector<float> chw_f32; // [3, resized_height, resized_width] normalized FP32
 };
 
+inline constexpr uint32_t kMaxImageDim    = 16384u;
+inline constexpr uint64_t kMaxImagePixels = 100'000'000ull; // 100 MP decompression-bomb cap
+inline constexpr size_t   kMaxImageBytes  = 64ull * 1024ull * 1024ull;
+
+struct ProbedImageDims {
+    uint32_t width  = 0u;
+    uint32_t height = 0u;
+};
+
 // Pure RFC 4648 base64 decoder (ignores ASCII whitespace; supports standard and URL-safe alphabet).
 [[nodiscard]] core::Result<std::vector<uint8_t>> decode_base64(std::string_view encoded);
 
@@ -55,7 +64,17 @@ struct PreprocessedImage {
 // Rejects remote http(s):// URLs cleanly with UnsupportedFormat.
 [[nodiscard]] core::Result<std::vector<uint8_t>> parse_image_data_uri(std::string_view uri_or_b64);
 
-// Decodes PNG/JPEG/BMP bytes in memory into tightly-packed RGB8 pixels.
+// Probes PNG/JPEG/BMP header dimensions in memory WITHOUT decompressing pixels or allocating pixel buffers.
+[[nodiscard]] bool stbi_probe_image_dims_from_memory(
+    const uint8_t* data,
+    size_t size,
+    uint32_t& out_w,
+    uint32_t& out_h) noexcept;
+
+// Probes and strictly validates PNG/JPEG/BMP dimensions against kMaxImageDim / kMaxImagePixels / kMaxImageBytes.
+[[nodiscard]] core::Result<ProbedImageDims> probe_image_dimensions(std::span<const uint8_t> encoded_bytes);
+
+// Decodes PNG/JPEG/BMP bytes in memory into tightly-packed RGB8 pixels (probes & bounds-checks before allocating).
 [[nodiscard]] core::Result<DecodedImage> decode_image_bytes(std::span<const uint8_t> encoded_bytes);
 
 // Computes aspect-preserving target grid dimensions aligned to (patch_size * spatial_merge_size).

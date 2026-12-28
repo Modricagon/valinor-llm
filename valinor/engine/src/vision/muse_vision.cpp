@@ -432,8 +432,9 @@ core::Result<MuseVisionSpec> parse_muse_vision_spec(const core::GgufShardedModel
     spec.mm1_out      = static_cast<uint32_t>(mm1_info->dims[1]);
 
     // Deterministic mmproj fingerprint for SHA-256 vision cache keying
+    // (gguf.shards is non-empty whenever read_str("clip.projector_type") succeeded above)
     core::Sha256 sha;
-    const uint64_t hhash = gguf.shards.empty() ? 0u : gguf.shards[0].header_hash;
+    const uint64_t hhash = gguf.shards[0].header_hash;
     sha.update(&hhash, sizeof(hhash));
     sha.update(spec.projector_type.data(), spec.projector_type.size());
     sha.update(&spec.n_layers, sizeof(spec.n_layers));
@@ -800,6 +801,7 @@ core::Status MuseVisionEncoder::load(
 
     cache_.clear();
     cache_.set_budget_bytes(cfg.cache_ram_bytes);
+    pixel_decodes_total_.store(0u, std::memory_order_release);
     loaded_ = true;
     return core::Status::Ok();
 }
@@ -1424,12 +1426,13 @@ core::Result<std::shared_ptr<const CachedVisionEmbedding>> MuseVisionEncoder::en
         return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseVisionEncoder not loaded");
     }
 
-    auto img_res = decode_image_bytes(raw_image_bytes);
-    if (!img_res.ok()) {
-        return img_res.status();
+    // 0. Zero-decode header probe: derive target (grid_h, grid_w) and block decompression bombs BEFORE decoding pixels!
+    auto dims_res = probe_image_dimensions(raw_image_bytes);
+    if (!dims_res.ok()) {
+        return dims_res.status();
     }
     const auto prep_cfg = spec_.preprocess_config();
-    auto grid_res = compute_smart_resize_grid(img_res.value().height, img_res.value().width, prep_cfg);
+    auto grid_res = compute_smart_resize_grid(dims_res.value().height, dims_res.value().width, prep_cfg);
     if (!grid_res.ok()) {
         return grid_res.status();
     }
@@ -1437,13 +1440,18 @@ core::Result<std::shared_ptr<const CachedVisionEmbedding>> MuseVisionEncoder::en
     const auto key = compute_vision_cache_key(
         raw_image_bytes, spec_.mmproj_fingerprint, grid_res.value().grid_h, grid_res.value().grid_w);
 
-    // 1. Multi-turn SHA-256 RAM cache lookup (0 ms ViT, 0 GPU lease on Turn 2 hit!)
+    // 1. Multi-turn SHA-256 RAM cache lookup (0 ms pixel decode, 0 ms ViT, 0 GPU lease on Turn 2 hit!)
     if (auto hit = cache_.lookup(key)) {
         cache_hits_total_.fetch_add(1u, std::memory_order_acq_rel);
         return hit;
     }
 
-    // 2. Cache miss -> preprocess & run ViT (GPU DynamicPool lease or clean CPU fallback)
+    // 2. Cache miss -> full pixel decode, preprocess & run ViT (GPU DynamicPool lease or clean CPU fallback)
+    auto img_res = decode_image_bytes(raw_image_bytes);
+    if (!img_res.ok()) {
+        return img_res.status();
+    }
+    pixel_decodes_total_.fetch_add(1u, std::memory_order_acq_rel);
     auto pre_res = preprocess_image(img_res.value(), prep_cfg);
     if (!pre_res.ok()) {
         return pre_res.status();

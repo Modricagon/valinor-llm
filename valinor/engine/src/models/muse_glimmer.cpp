@@ -4476,9 +4476,17 @@ core::Result<StepOutput> MuseGlimmerRunner::decode_step(const ForwardRequest& re
         return cow;
     }
 
-    if (req.capture_taps) {
-        pending_prefill_tap_tokens_ = 0u;
-        pending_prefill_tap_seq_id_ = 0u;
+    // Unconditionally invalidate any deferred prefill taps before advancing target KV on a
+    // single-token decode step (e.g. HealthGuard throttle draft_n_max==0 or CPU fallback).
+    // If a neural drafter (tap-bearing, e.g. DFlash2) is attached and taps were pending or not
+    // captured here, reset drafter KV state so resuming speculation later never desynchronizes!
+    const bool had_pending_taps = (pending_prefill_tap_tokens_ > 0u);
+    pending_prefill_tap_tokens_ = 0u;
+    pending_prefill_tap_seq_id_ = 0u;
+    pending_drafter_restore_    = false;
+    if (drafter_ != nullptr && !drafter_->target_tap_layers().empty() &&
+        (had_pending_taps || !req.capture_taps)) {
+        drafter_->reset_state();
     }
 
     StepOutput out{};
@@ -4543,6 +4551,15 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
         if (cur_len + 1u > spec_.max_ctx) {
             return core::Status::Error(core::ErrorCode::OutOfMemory, "decode_batch: sequence exceeded max_ctx");
         }
+    }
+
+    // Batched non-speculative decode advances sequence KV without updating drafter taps:
+    // unconditionally clear deferred prefill taps and reset drafter KV state to prevent desync!
+    pending_prefill_tap_tokens_ = 0u;
+    pending_prefill_tap_seq_id_ = 0u;
+    pending_drafter_restore_    = false;
+    if (drafter_ != nullptr) {
+        drafter_->reset_state();
     }
 
     const uint32_t swa_ring   = kv_manager_.config().swa_ring_blocks();
@@ -5371,10 +5388,9 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
         write_slots[i] = -1; // Negative slot skips KV write for padded dummy nodes
     }
 
-    if (capture_taps) {
-        pending_prefill_tap_tokens_ = 0u;
-        pending_prefill_tap_seq_id_ = 0u;
-    }
+    pending_prefill_tap_tokens_ = 0u;
+    pending_prefill_tap_seq_id_ = 0u;
+    pending_drafter_restore_    = false;
     StepOutput out{};
     if (auto st = execute_forward_batch(
             seq_id,

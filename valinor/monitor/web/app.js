@@ -82,7 +82,7 @@
       const thState = snap.throttle_state || 'normal';
       const tempSuffix = snap.temp_available ? (' · ' + Number(snap.max_temp_c || 0).toFixed(0) + '°C') : '';
       healthEl.textContent = 'health: ' + thState + tempSuffix;
-      healthEl.className = 'pill ' + (thState === 'critical' ? 'pill-danger' : thState === 'soft' ? 'pill-warn' : 'pill-ok');
+      healthEl.className = 'pill ' + (thState === 'critical' ? 'pill-danger' : (thState === 'warm' || thState === 'soft') ? 'pill-warn' : 'pill-ok');
 
       $('hdr-vram').textContent = 'VRAM: ' + fmtMiB(snap.vram_used_bytes) + ' / ' + fmtMiB(snap.vram_total_bytes);
 

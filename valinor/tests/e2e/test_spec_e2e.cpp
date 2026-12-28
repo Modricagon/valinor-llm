@@ -624,6 +624,7 @@ TEST_CASE("WP1.7 DynamicPool Prefill Eviction: 0 MiB Drafter VRAM During Prefill
     lcfg.model_path                = muse_path;
     lcfg.world                     = WorldConfig::single_gpu(dev, arch);
     lcfg.max_ctx                   = 256u;
+    lcfg.max_parallel_slots        = 2u;
     lcfg.enable_graphs             = true;
     lcfg.tap_layers                = dspec.value().target_layers;
     lcfg.dynamic_pool_bytes        = dyn_est.value();
@@ -754,6 +755,126 @@ TEST_CASE("WP1.7 DynamicPool Prefill Eviction: 0 MiB Drafter VRAM During Prefill
         CHECK_FALSE(drafter.is_evicted());
         CHECK(runner.pending_prefill_tap_tokens() == 0u);
         CHECK_FALSE(runner.pending_drafter_restore());
+
+        // 4e. [HIGH-3] Deferred prefill taps MUST be invalidated and DFlash2 KV reset on ANY non-speculative
+        //     decode_step(capture_taps=false) OR decode_batch() (e.g. HealthGuard draft_n_max: 15 -> 0 -> 15)!
+        {
+            runner.clear_kv();
+            const uint64_t ing_before_dec = drafter.stats().context_tokens_ingested;
+
+            ForwardRequest pre_h3{};
+            pre_h3.seq_id               = 4u;
+            pre_h3.tokens               = long_prompt;
+            pre_h3.sampling.temperature = 0.0f;
+            pre_h3.capture_taps         = true;
+            pre_h3.use_prefix_cache     = false;
+            auto pre_h3_r = runner.prefill(pre_h3);
+            REQUIRE_MESSAGE(pre_h3_r.ok(), pre_h3_r.status().to_string());
+            CHECK(pre_h3_r.value().next_token == baseline[0]);
+            CHECK(runner.pending_prefill_tap_tokens() > 0u);
+            CHECK(drafter.is_evicted());
+
+            // Simulate HealthGuard throttling draft_n_max -> 0: run non-speculative decode_step(capture_taps=false)
+            int32_t cur_tok = pre_h3_r.value().next_token;
+            ForwardRequest dec_req{};
+            dec_req.seq_id               = 4u;
+            dec_req.tokens               = std::span<const int32_t>(&cur_tok, 1u);
+            dec_req.sampling.temperature = 0.0f;
+            dec_req.capture_taps         = false;
+            dec_req.use_prefix_cache     = false;
+            auto dec_r = runner.decode_step(dec_req);
+            REQUIRE_MESSAGE(dec_r.ok(), dec_r.status().to_string());
+            CHECK(dec_r.value().next_token == baseline[1]);
+            // Stale deferred prefill taps MUST be cleared and drafter KV cleanly reset!
+            CHECK(runner.pending_prefill_tap_tokens() == 0u);
+            CHECK_FALSE(runner.pending_drafter_restore());
+            CHECK(drafter.context_len() == 0u);
+            CHECK(drafter.stats().context_tokens_ingested == ing_before_dec);
+
+            // Now resume speculation (draft_n_max: 0 -> 15): drafter restores cleanly WITHOUT ingesting stale taps,
+            // and greedy output matches baseline[2..11] bit-for-bit!
+            std::vector<int32_t> generated = {baseline[0], dec_r.value().next_token};
+            cur_tok = dec_r.value().next_token;
+            const uint64_t ing_before_resume = drafter.stats().context_tokens_ingested;
+            bool first_resumed_step = true;
+            while (generated.size() < baseline.size()) {
+                auto sp_res = runner.speculative_step(4u, cur_tok, greedy);
+                REQUIRE_MESSAGE(sp_res.ok(), sp_res.status().to_string());
+                if (first_resumed_step) {
+                    first_resumed_step = false;
+                    // MUST only ingest the fresh accepted step taps, NOT the stale 36-token prefill chunk!
+                    CHECK_FALSE(drafter.is_evicted());
+                    CHECK(drafter.stats().context_tokens_ingested == ing_before_resume + sp_res.value().accepted_count);
+                    CHECK(drafter.context_len() == sp_res.value().accepted_count);
+                }
+                for (uint32_t i = 0u; i < sp_res.value().accepted_count && generated.size() < baseline.size(); ++i) {
+                    generated.push_back(sp_res.value().accepted_tokens[i]);
+                    cur_tok = sp_res.value().accepted_tokens[i];
+                }
+            }
+            CHECK(generated == baseline);
+
+            // Second half of [HIGH-3]: prefill(capture_taps=true) -> decode_batch() (2 concurrent seqs) -> resume speculation!
+            runner.clear_kv();
+            auto p_s0 = runner.prefill(pre_h3);
+            REQUIRE(p_s0.ok());
+            CHECK(p_s0.value().next_token == baseline[0]);
+            CHECK(runner.pending_prefill_tap_tokens() > 0u);
+
+            // Second slot prefill (capture_taps=false) + 2-slot decode_batch()
+            ForwardRequest p_s1_req{};
+            p_s1_req.seq_id               = 5u;
+            p_s1_req.tokens               = std::span<const int32_t>(long_prompt.data(), 8u);
+            p_s1_req.sampling.temperature = 0.0f;
+            p_s1_req.capture_taps         = false;
+            p_s1_req.use_prefix_cache     = false;
+            auto p_s1 = runner.prefill(p_s1_req);
+            REQUIRE(p_s1.ok());
+
+            BatchDecodeRequest breq{};
+            BatchDecodeItem b0{};
+            b0.seq_id               = 4u;
+            b0.token_id             = p_s0.value().next_token;
+            b0.sampling.temperature = 0.0f;
+            BatchDecodeItem b1{};
+            b1.seq_id               = 5u;
+            b1.token_id             = p_s1.value().next_token;
+            b1.sampling.temperature = 0.0f;
+            const std::array<BatchDecodeItem, 2> bitems{b0, b1};
+            breq.items = bitems;
+
+            auto br = runner.decode_batch(breq);
+            REQUIRE_MESSAGE(br.ok(), br.status().to_string());
+            REQUIRE(br.value().next_tokens.size() == 2u);
+            CHECK(br.value().next_tokens[0] == baseline[1]);
+            CHECK(runner.pending_prefill_tap_tokens() == 0u);
+            CHECK_FALSE(runner.pending_drafter_restore());
+            CHECK(drafter.context_len() == 0u);
+
+            // Free slot 5 and resume speculative_step() on slot 4 -> exact greedy parity & zero DFlash2 desync!
+            runner.free_seq(5u);
+            std::vector<int32_t> batch_gen = {baseline[0], br.value().next_tokens[0]};
+            cur_tok = br.value().next_tokens[0];
+            const uint64_t ing_before_batch_resume = drafter.stats().context_tokens_ingested;
+            bool first_batch_resume = true;
+            while (batch_gen.size() < baseline.size()) {
+                auto sp_res = runner.speculative_step(4u, cur_tok, greedy);
+                REQUIRE_MESSAGE(sp_res.ok(), sp_res.status().to_string());
+                if (first_batch_resume) {
+                    first_batch_resume = false;
+                    CHECK_FALSE(drafter.is_evicted());
+                    CHECK(drafter.stats().context_tokens_ingested == ing_before_batch_resume + sp_res.value().accepted_count);
+                    CHECK(drafter.context_len() == sp_res.value().accepted_count);
+                }
+                for (uint32_t i = 0u; i < sp_res.value().accepted_count && batch_gen.size() < baseline.size(); ++i) {
+                    batch_gen.push_back(sp_res.value().accepted_tokens[i]);
+                    cur_tok = sp_res.value().accepted_tokens[i];
+                }
+            }
+            CHECK(batch_gen == baseline);
+            CHECK(drafter.resident_vram_bytes() == initial_vram);
+            CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == initial_vram);
+        }
     }
 }
 

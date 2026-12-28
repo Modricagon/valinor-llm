@@ -1293,10 +1293,16 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
 
     std::unique_ptr<engine::spec::GrammarMatcher> matcher;
     if (req.grammar_spec.has_value()) {
-        if (!grammar_cache_.valid()) {
+        auto rollback_loop_if_needed = [&]() {
             if (restored_loop) {
                 (void)runner_->set_loop_count(rc.loop_count);
+                std::lock_guard<std::mutex> lk(state_mu_);
+                cached_loop_config_       = runner_->spec().loop_config;
+                cached_loop_count_active_ = rc.loop_count;
             }
+        };
+        if (!grammar_cache_.valid()) {
+            rollback_loop_if_needed();
             push_event(
                 job.ch,
                 StreamEvent{StreamEvent::Kind::Error, {}, {},
@@ -1306,9 +1312,7 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         }
         auto m_res = grammar_cache_.create_matcher(*req.grammar_spec, false);
         if (!m_res.ok()) {
-            if (restored_loop) {
-                (void)runner_->set_loop_count(rc.loop_count);
-            }
+            rollback_loop_if_needed();
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, m_res.status()}, true);
             return false;
         }

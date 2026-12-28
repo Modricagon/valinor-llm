@@ -235,6 +235,14 @@ public:
         fail_decode_.store(fail, std::memory_order_release);
     }
 
+    void set_fail_decode_batch(bool fail) noexcept {
+        fail_decode_batch_.store(fail, std::memory_order_release);
+    }
+
+    void set_fail_export_prefix(bool fail) noexcept {
+        fail_export_prefix_.store(fail, std::memory_order_release);
+    }
+
     void set_fail_verify(bool fail) noexcept {
         fail_verify_.store(fail, std::memory_order_release);
     }
@@ -442,7 +450,7 @@ public:
 
     [[nodiscard]] core::Result<engine::BatchDecodeOutput> decode_batch(
         const engine::BatchDecodeRequest& req) override {
-        if (fail_decode_.load(std::memory_order_acquire)) {
+        if (fail_decode_.load(std::memory_order_acquire) || fail_decode_batch_.load(std::memory_order_acquire)) {
             return core::Status::Error(core::ErrorCode::InternalError, "mock decode error");
         }
         const uint32_t delay = step_delay_ms_.load(std::memory_order_acquire);
@@ -576,6 +584,9 @@ public:
     [[nodiscard]] core::Result<engine::kv::KvPrefixSnapshot> export_prefix_kv(
         uint32_t /*seq_id*/,
         std::span<const int32_t> tokens) override {
+        if (fail_export_prefix_.load(std::memory_order_acquire)) {
+            return core::Status::Error(core::ErrorCode::IoError, "mock export_prefix_kv failure");
+        }
         const size_t aligned = (tokens.size() / 16u) * 16u;
         if (aligned == 0u) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "mock export: shorter than 16 tokens");
@@ -883,6 +894,8 @@ private:
     std::atomic<bool>                     fail_prefill_{false};
     std::atomic<uint8_t>                  fail_prefill_code_{static_cast<uint8_t>(core::ErrorCode::InternalError)};
     std::atomic<bool>                     fail_decode_{false};
+    std::atomic<bool>                     fail_decode_batch_{false};
+    std::atomic<bool>                     fail_export_prefix_{false};
     std::atomic<bool>                     fail_verify_{false};
     std::atomic<bool>                     fail_loop_count_{false};
     std::atomic<bool>                     fail_logits_{false};

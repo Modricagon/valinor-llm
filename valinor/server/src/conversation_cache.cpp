@@ -157,7 +157,8 @@ uint32_t compute_usable_prefix_tokens(
         const uint32_t req_first_blk = first_tok / kBs;
         const uint32_t req_end_blk   = usable / kBs;
         if (swa_start_logical_blk > req_first_blk ||
-            (swa_start_logical_blk + num_swa_blocks) < req_end_blk) {
+            (static_cast<uint64_t>(swa_start_logical_blk) + static_cast<uint64_t>(num_swa_blocks)) <
+                static_cast<uint64_t>(req_end_blk)) {
             return 0u;
         }
     }
@@ -237,7 +238,7 @@ bool RamKvCachePool::put(engine::kv::KvPrefixSnapshot snap, bool pinned) {
     }
 
     // Enforce configured RAM budget via LRU eviction (pinned entries protected from unpinned traffic)
-    while (used_bytes_ + entry_bytes > budget_bytes_) {
+    while (used_bytes_ > budget_bytes_ - entry_bytes) {
         if (!evict_one_lru_locked(/*allow_pinned=*/false)) {
             if (!pinned || !evict_one_lru_locked(/*allow_pinned=*/true)) {
                 return false;
@@ -364,10 +365,30 @@ int64_t DiskKvCacheStore::now_epoch_s() const {
     return epoch_sec_from_clock(clock_);
 }
 
+bool DiskKvCacheStore::is_running() const noexcept {
+    std::lock_guard<std::mutex> lk(queue_mu_);
+    return writer_running_;
+}
+
 core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& expected_fp) {
-    expected_fp_ = expected_fp;
+    std::lock_guard<std::mutex> lifecycle_lk(lifecycle_mu_);
+    const bool was_running = is_running();
+    if (was_running) {
+        stop_locked();
+    }
+    struct RestartGuard {
+        DiskKvCacheStore* self;
+        bool              restart;
+        ~RestartGuard() {
+            if (restart) {
+                self->start_locked();
+            }
+        }
+    } restart_guard{this, was_running};
+
     {
         std::lock_guard<std::mutex> lk(index_mu_);
+        expected_fp_ = expected_fp;
         index_.clear();
         used_bytes_            = 0u;
         hits_total_            = 0u;
@@ -377,30 +398,32 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
     }
 
     if (!cfg_.enabled || cfg_.budget_bytes == 0u || cfg_.dir.empty()) {
-        effective_budget_bytes_ = 0u;
+        effective_budget_bytes_.store(0u, std::memory_order_release);
         return core::Status::Ok();
     }
 
     std::error_code ec;
     std::filesystem::create_directories(cfg_.dir, ec);
     if (ec) {
-        effective_budget_bytes_ = 0u;
+        effective_budget_bytes_.store(0u, std::memory_order_release);
         return core::Status::Error(
             core::ErrorCode::IoError,
             "DiskKvCacheStore: failed creating cache directory " + cfg_.dir.string() + ": " + ec.message());
     }
 
     // Clamp configured disk budget to <= max_free_fraction (default 15%) of live free disk space!
-    effective_budget_bytes_ = cfg_.budget_bytes;
+    uint64_t budget = cfg_.budget_bytes;
     if (mem_probe_ != nullptr && cfg_.max_free_fraction > 0.0 && cfg_.max_free_fraction <= 1.0) {
         if (auto avail = mem_probe_->available_disk_bytes(cfg_.dir); avail.has_value()) {
             const uint64_t cap = static_cast<uint64_t>(
                 std::floor(static_cast<double>(*avail) * cfg_.max_free_fraction));
-            effective_budget_bytes_ = std::min<uint64_t>(effective_budget_bytes_, cap);
+            budget = std::min<uint64_t>(budget, cap);
         }
     }
+    effective_budget_bytes_.store(budget, std::memory_order_release);
 
-    // Scan existing *.valkv files (and clean up stale *.valkv.tmp files from previous crashes)
+    // Scan existing *.valkv files (and clean up stale *.valkv.tmp files from previous crashes;
+    // writer_thread_ is guaranteed stopped & joined above so zero in-flight temp files exist).
     std::vector<DiskEntry> scanned;
     uint64_t               skipped = 0u;
 
@@ -418,7 +441,7 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
             continue;
         }
 
-        auto ver = engine::kv::verify_valkv_file(p, fp_or_null(expected_fp_));
+        auto ver = engine::kv::verify_valkv_file(p, fp_or_null(expected_fp));
         if (!ver.ok()) {
             ++skipped;
             continue;
@@ -466,7 +489,7 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
     return core::Status::Ok();
 }
 
-void DiskKvCacheStore::start() {
+void DiskKvCacheStore::start_locked() {
     if (!enabled()) {
         return;
     }
@@ -477,6 +500,11 @@ void DiskKvCacheStore::start() {
     stop_requested_ = false;
     writer_running_ = true;
     writer_thread_  = std::thread([this]() { writer_loop(); });
+}
+
+void DiskKvCacheStore::start() {
+    std::lock_guard<std::mutex> lifecycle_lk(lifecycle_mu_);
+    start_locked();
 }
 
 bool DiskKvCacheStore::flush(uint32_t timeout_ms) {
@@ -490,7 +518,7 @@ bool DiskKvCacheStore::flush(uint32_t timeout_ms) {
         [&]() { return write_queue_.empty() && !writing_active_; });
 }
 
-void DiskKvCacheStore::stop() {
+void DiskKvCacheStore::stop_locked() {
     {
         std::unique_lock<std::mutex> lk(queue_mu_);
         if (!writer_running_) {
@@ -511,7 +539,13 @@ void DiskKvCacheStore::stop() {
     writer_running_ = false;
 }
 
+void DiskKvCacheStore::stop() {
+    std::lock_guard<std::mutex> lifecycle_lk(lifecycle_mu_);
+    stop_locked();
+}
+
 void DiskKvCacheStore::enqueue_write(engine::kv::KvPrefixSnapshot snap, bool pinned) {
+    std::lock_guard<std::mutex> lifecycle_lk(lifecycle_mu_);
     if (!enabled() || !snap.validate().ok()) {
         return;
     }
@@ -556,8 +590,9 @@ void DiskKvCacheStore::enqueue_write(engine::kv::KvPrefixSnapshot snap, bool pin
 }
 
 bool DiskKvCacheStore::set_pinned(const std::string& key_hex, bool pinned) {
-    std::filesystem::path existing_path;
-    bool                  changed = false;
+    std::filesystem::path          existing_path;
+    engine::kv::KvCacheFingerprint fp_copy{};
+    bool                           changed = false;
     {
         std::lock_guard<std::mutex> lk(index_mu_);
         auto it = index_.find(key_hex);
@@ -567,9 +602,10 @@ bool DiskKvCacheStore::set_pinned(const std::string& key_hex, bool pinned) {
         changed           = (it->second.pinned != pinned);
         it->second.pinned = pinned;
         existing_path     = it->second.path;
+        fp_copy           = expected_fp_;
     }
     if (changed && !existing_path.empty()) {
-        auto snap_res = engine::kv::read_valkv_file(existing_path, fp_or_null(expected_fp_));
+        auto snap_res = engine::kv::read_valkv_file(existing_path, fp_or_null(fp_copy));
         if (snap_res.ok()) {
             enqueue_write(std::move(snap_res.value()), pinned);
         }
@@ -578,7 +614,8 @@ bool DiskKvCacheStore::set_pinned(const std::string& key_hex, bool pinned) {
 }
 
 void DiskKvCacheStore::enforce_budget_locked(bool allow_pinned) {
-    while (used_bytes_ > effective_budget_bytes_) {
+    const uint64_t budget = effective_budget_bytes_.load(std::memory_order_acquire);
+    while (used_bytes_ > budget) {
         auto     victim      = index_.end();
         uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
         for (auto it = index_.begin(); it != index_.end(); ++it) {
@@ -609,7 +646,8 @@ void DiskKvCacheStore::persist_one(const PendingWrite& item) {
     }
     const auto&    blob      = blob_res.value();
     const uint64_t file_size = static_cast<uint64_t>(blob.size());
-    if (file_size > effective_budget_bytes_) {
+    const uint64_t budget    = effective_budget_bytes_.load(std::memory_order_acquire);
+    if (file_size > budget) {
         return;
     }
 
@@ -648,7 +686,7 @@ void DiskKvCacheStore::persist_one(const PendingWrite& item) {
     }
 
     enforce_budget_locked(/*allow_pinned=*/false);
-    if (item.pinned && used_bytes_ > effective_budget_bytes_) {
+    if (item.pinned && used_bytes_ > effective_budget_bytes_.load(std::memory_order_acquire)) {
         enforce_budget_locked(/*allow_pinned=*/true);
     }
 }
@@ -696,14 +734,16 @@ std::optional<RestoredPrefix> DiskKvCacheStore::lookup_and_load(
         uint64_t              lru    = 0u;
     };
 
-    std::vector<Candidate> cands;
+    std::vector<Candidate>         cands;
+    engine::kv::KvCacheFingerprint fp_copy{};
     {
         std::lock_guard<std::mutex> lk(index_mu_);
+        fp_copy = expected_fp_;
         for (const auto& [key, entry] : index_) {
             const uint32_t usable = compute_usable_prefix_tokens(
                 query_tokens,
                 entry.tokens,
-                expected_fp_.swa_window,
+                fp_copy.swa_window,
                 entry.swa_start_logical_blk,
                 entry.num_swa_blocks);
             if (usable > min_usable_tokens) {
@@ -725,7 +765,7 @@ std::optional<RestoredPrefix> DiskKvCacheStore::lookup_and_load(
     for (const auto& c : cands) {
         engine::kv::ValkvHeaderInfo hdr{};
         auto snap_res = engine::kv::read_valkv_file(
-            c.path, fp_or_null(expected_fp_), &hdr);
+            c.path, fp_or_null(fp_copy), &hdr);
         if (!snap_res.ok()) {
             // File vanished or corrupted after startup scan: drop cleanly and try next candidate
             std::lock_guard<std::mutex> lk(index_mu_);
@@ -763,8 +803,9 @@ core::Result<engine::kv::KvPrefixSnapshot> DiskKvCacheStore::load_by_key(
     if (!enabled()) {
         return core::Status::Error(core::ErrorCode::NotFound, "DiskKvCacheStore disabled");
     }
-    std::filesystem::path target_path;
-    bool                  idx_pinned = false;
+    std::filesystem::path          target_path;
+    engine::kv::KvCacheFingerprint fp_copy{};
+    bool                           idx_pinned = false;
     {
         std::lock_guard<std::mutex> lk(index_mu_);
         auto it = index_.find(key_hex);
@@ -773,11 +814,12 @@ core::Result<engine::kv::KvPrefixSnapshot> DiskKvCacheStore::load_by_key(
         }
         target_path = it->second.path;
         idx_pinned  = it->second.pinned;
+        fp_copy     = expected_fp_;
     }
 
     engine::kv::ValkvHeaderInfo hdr{};
     auto res = engine::kv::read_valkv_file(
-        target_path, fp_or_null(expected_fp_), &hdr);
+        target_path, fp_or_null(fp_copy), &hdr);
     if (!res.ok()) {
         std::lock_guard<std::mutex> lk(index_mu_);
         ++corrupt_skipped_total_;
