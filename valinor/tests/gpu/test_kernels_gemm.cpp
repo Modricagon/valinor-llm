@@ -940,7 +940,12 @@ TEST_CASE("GPU: Fused SwiGLU homogeneous (all 29 quants) and mixed-quant single-
             CAPTURE(N);
             CAPTURE(K);
             CAPTURE(T);
-            const auto hx = make_synthetic_x_f16(T, K, seed + T * 31u);
+            auto hx = make_synthetic_x_f16(T, K, seed + T * 31u);
+            if (K >= 2048u && N >= 2048u) {
+                for (uint16_t& h : hx) {
+                    h = f32_to_f16(f16_to_f32(h) * 0.25f);
+                }
+            }
             auto dx = HipDeviceBuffer::allocate(hx.size() * sizeof(uint16_t), dev_id);
             auto dy = HipDeviceBuffer::allocate(static_cast<size_t>(T) * N * sizeof(uint16_t), dev_id);
             REQUIRE(dx.ok());
@@ -976,6 +981,8 @@ TEST_CASE("GPU: Fused SwiGLU homogeneous (all 29 quants) and mixed-quant single-
         run_swiglu_case(q, q, 37,  512,  {1, 7, 16, 33, 129}, seed += 100u);
     }
     run_swiglu_case(QuantId::Q4_K, QuantId::Q4_K, 128, 2048, {1, 16}, seed += 100u); // auto split-K > 1
+    // Regression test (M1C): exercises gfx12 4w/half SwiGLU (split_k == 1 && n_col_tiles >= 8) across T=2..16!
+    run_swiglu_case(QuantId::Q4_K, QuantId::Q4_K, 4096, 2048, {2, 7, 16}, seed += 100u);
 
     // Mixed-quant single-launch fusion across ALL 29 Tier-A quants (M1 + 1B.1A + 1B.1B IQ*)!
     const std::vector<std::pair<QuantId, QuantId>> mixed_pairs = {

@@ -1073,7 +1073,7 @@ __device__ __forceinline__ uint2 fa2_shfl_xor_u2(uint2 v, int mask) {
 
 template <KvDtype D>
 inline constexpr bool kFastCompactKv128 =
-    (D == KvDtype::Q8 || D == KvDtype::Q4 || D == KvDtype::Fp8);
+    (D == KvDtype::Q8 || D == KvDtype::Q6 || D == KvDtype::Q4 || D == KvDtype::Fp8);
 
 template <KvDtype D>
 struct RawKv4Tok128 {
@@ -1091,6 +1091,13 @@ template <>
 struct RawKv4Tok128<KvDtype::Fp8> {
     uint4    q{};
     uint16_t sc = 0u;
+};
+
+template <>
+struct RawKv4Tok128<KvDtype::Q6> {
+    uint2    q{};
+    uint32_t hi = 0u;
+    uint32_t sc = 0u;
 };
 
 template <>
@@ -1115,6 +1122,10 @@ __device__ __forceinline__ RawKv4Tok128<D> load_raw_kv_4tok_128(
     if constexpr (D == KvDtype::Q8 || D == KvDtype::Fp8) {
         r.q  = reinterpret_cast<const uint4*>(head_base + static_cast<size_t>(local_t0) * 128u)[lane];
         r.sc = reinterpret_cast<const uint16_t*>(head_base + 2048u)[ltok * 4u + sb];
+    } else if constexpr (D == KvDtype::Q6) {
+        r.q  = reinterpret_cast<const uint2*>(head_base + static_cast<size_t>(local_t0) * 64u)[lane];
+        r.hi = reinterpret_cast<const uint32_t*>(head_base + 1024u + static_cast<size_t>(local_t0) * 32u)[lane];
+        r.sc = reinterpret_cast<const uint32_t*>(head_base + 1536u)[ltok * 4u + sb];
     } else if constexpr (D == KvDtype::Q4) {
         r.q  = reinterpret_cast<const uint2*>(head_base + static_cast<size_t>(local_t0) * 64u)[lane];
         r.sc = reinterpret_cast<const uint32_t*>(head_base + 1024u)[ltok * 4u + sb];
@@ -1160,6 +1171,34 @@ __device__ __forceinline__ void decode_raw_kv_16_f16(
             out16[i * 4u + 1u] = static_cast<_Float16>(d * fp8_e4m3_to_f32_dev(static_cast<uint8_t>((w >> 8u) & 0xFFu)));
             out16[i * 4u + 2u] = static_cast<_Float16>(d * fp8_e4m3_to_f32_dev(static_cast<uint8_t>((w >> 16u) & 0xFFu)));
             out16[i * 4u + 3u] = static_cast<_Float16>(d * fp8_e4m3_to_f32_dev(static_cast<uint8_t>((w >> 24u) & 0xFFu)));
+        }
+    } else if constexpr (D == KvDtype::Q6) {
+        // Native packed FP16 dequant: combine 4-bit lo nibble + 2-bit hi crumb -> exact [0..63] in FP16 mantissa!
+        // Compute p04 and p8c sequentially per j with sched_barrier to bound live VGPR pressure (0 spills on gfx11/gfx12).
+        const uint32_t d_lo  = r.sc & 0xFFFFu;
+        const uint32_t m_hi  = r.sc >> 16u;
+        const Fa2Half2 d2    = fa2_u32_as_f16x2(d_lo | (d_lo << 16u));
+        const Fa2Half2 m2    = fa2_u32_as_f16x2(m_hi | (m_hi << 16u));
+        const Fa2Half2 bias2 = {static_cast<_Float16>(-1024.0f), static_cast<_Float16>(-1024.0f)};
+        const uint32_t w0    = r.q.x;
+        const uint32_t w1    = r.q.y;
+        const uint32_t hi_w  = r.hi;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t hs  = hi_w >> (j * 2u);
+            const uint32_t q04 = ((w0 >> (j * 4u)) & 0x000F000Fu) |
+                                 ((hs & 0x00000003u) << 4u) | ((hs & 0x00000300u) << 12u);
+            const Fa2Half2 p04 = (fa2_u32_as_f16x2(q04 | 0x64006400u) + bias2) * d2 + m2;
+            out16[j]      = p04[0];
+            out16[j + 4u] = p04[1];
+            const uint32_t q8c = ((w1 >> (j * 4u)) & 0x000F000Fu) |
+                                 ((hs & 0x00030000u) >> 12u) | ((hs & 0x03000000u) >> 4u);
+            const Fa2Half2 p8c = (fa2_u32_as_f16x2(q8c | 0x64006400u) + bias2) * d2 + m2;
+            out16[j + 8u]  = p8c[0];
+            out16[j + 12u] = p8c[1];
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+#endif
         }
     } else if constexpr (D == KvDtype::Q4) {
         // Native packed FP16 dequant: nibble pairs (j, j+4) directly match V transpose layout (0,4),(1,5),(2,6),(3,7)!

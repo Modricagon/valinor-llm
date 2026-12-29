@@ -7,12 +7,32 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace valinor::engine::kernels::device {
 
 namespace detail_launch {
+
+inline bool is_device_gfx12_cached(int dev_id) noexcept {
+    if (dev_id < 0 || dev_id >= 64) {
+        return false;
+    }
+    static std::atomic<uint8_t> g_arch[64]{};
+    const uint8_t v = g_arch[dev_id].load(std::memory_order_acquire);
+    if (v != 0u) {
+        return v == 2u;
+    }
+    hipDeviceProp_t prop{};
+    bool is_g12 = false;
+    if (hipGetDeviceProperties(&prop, dev_id) == hipSuccess) {
+        is_g12 = (std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
+    }
+    g_arch[dev_id].store(is_g12 ? 2u : 1u, std::memory_order_release);
+    return is_g12;
+}
 
 inline core::Status check_hip_launch(const char* name) {
     hipError_t err = hipGetLastError();
@@ -2445,9 +2465,23 @@ core::Status launch_trait_gemm(
     }
     if (T <= 16u) {
         const bool aligned_k = ((W.cols & 255u) == 0u);
+        const bool is_gfx12  = detail_launch::is_device_gfx12_cached(stream.device_id());
         if constexpr (HasNonTemporalDecode<Trait>) {
             if (aligned_k) {
                 if (split_k == 1u && n_row_tiles >= 1024u) {
+                    if (is_gfx12) {
+                        // RDNA 4 (gfx12, 64 CUs): 4w cached (128 threads, 8 KiB LDS) hits 602 GB/s
+                        // on cold 202k-vocab LM head (+11 GB/s over 2w)!
+                        hipLaunchKernelGGL(
+                            (k_gemm_decode_wmma<Trait, OutT, true, 4u, false, false>),
+                            dim3(n_row_tiles, split_k),
+                            dim3(128u),
+                            0,
+                            stream.native_handle(),
+                            w_ptr, x_ptr, y_out, scratch_partials,
+                            W.rows, W.cols, T, n_col_tiles, split_k, accumulate);
+                        return detail_launch::check_hip_launch("k_gemm_decode_wmma_4w_g12");
+                    }
                     // Large-N LM head (202k vocab): 2w (64 threads, 2 KiB LDS) + normal cacheable loads
                     // lets RDNA3 L2/Infinity Cache coalesce partial lines (-20 us vs NT)!
                     hipLaunchKernelGGL(
@@ -2473,9 +2507,12 @@ core::Status launch_trait_gemm(
                         W.rows, W.cols, T, n_col_tiles, split_k, accumulate);
                     return detail_launch::check_hip_launch("k_gemm_decode_wmma_2w_nt");
                 }
-                if (split_k == 1u && n_row_tiles <= 256u && n_col_tiles >= 16u) {
+                const uint32_t max_8w_rt = is_gfx12 ? 128u : 256u;
+                if (split_k == 1u && n_row_tiles <= max_8w_rt && n_col_tiles >= 16u) {
                     // Wide/medium-K matrices (W_down 1x ct=78 & TP2 ct=39, W_o 1x ct=16, W_fc ct=130):
-                    // 8w (256 threads, 16 KiB LDS, <= 88 VGPRs) + NT saturates all 4 SIMDs/WGP!
+                    // On RDNA 3: 8w (256 threads, 16 KiB LDS) saturates 84-96 CUs.
+                    // On RDNA 4 (64 CUs): rt > 128 (e.g. W_down rt=208) runs 4w_nt (8 KiB LDS -> 8 WGs/WGP)
+                    // at 613 GB/s (+15 GB/s over 8w_nt!), while small rt <= 128 keeps 8w_nt!
                     hipLaunchKernelGGL(
                         (k_gemm_decode_wmma<Trait, OutT, true, 8u, true, false>),
                         dim3(n_row_tiles, split_k),
@@ -2645,7 +2682,21 @@ core::Status launch_trait_swiglu_f16(
     }
     if (T <= 16u) {
         const bool aligned_k = ((W_gate.cols & 255u) == 0u);
+        const bool is_gfx12  = detail_launch::is_device_gfx12_cached(stream.device_id());
         if (aligned_k) {
+            if (is_gfx12 && split_k == 1u && n_col_tiles >= 8u) {
+                // RDNA 4 (gfx12, 64 CUs): 4w/half (256 threads, 16 KiB LDS) hits 610 GB/s on cold
+                // 19968x6656 SwiGLU (+39 GB/s / -17 us per layer vs 2w/half)!
+                hipLaunchKernelGGL(
+                    (k_swiglu_decode_wmma<Trait, true, 4u>),
+                    dim3(n_row_tiles, split_k),
+                    dim3(256u),
+                    0,
+                    stream.native_handle(),
+                    wg_ptr, wu_ptr, x_ptr, y_ptr, p_gate, p_up,
+                    W_gate.rows, W_gate.cols, T, n_col_tiles, split_k);
+                return detail_launch::check_hip_launch("k_swiglu_decode_wmma_4w_g12");
+            }
             hipLaunchKernelGGL(
                 (k_swiglu_decode_wmma<Trait, true, 2u>),
                 dim3(n_row_tiles, split_k),

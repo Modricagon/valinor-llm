@@ -309,7 +309,7 @@ TEST_CASE("Autopilot matrix: 55+ synthetic hardware profiles across VRAM, RAM, N
         CHECK(p.n_batch == 2048);
         CHECK(p.ubatch_fit_nkv);
         CHECK(p.spec_skip_prefill_taps);
-        CHECK(p.spec_prefill_evict_tokens == 2048);
+        CHECK(p.spec_prefill_evict_tokens == 1024);
         ++profile_count;
     }
     {
@@ -1717,7 +1717,7 @@ TEST_CASE("WP 1B.2 Autopilot DENSE_HOST_STREAM, dynamic prefill reclamation & CL
         CHECK(p.kv_v_dtype == KvDtype::Q4);
         CHECK(p.ubatch_fit_nkv);
         CHECK(p.spec_skip_prefill_taps);
-        CHECK(p.spec_prefill_evict_tokens == 2048);
+        CHECK(p.spec_prefill_evict_tokens == 1024);
 
         const std::string text = format_autopilot_plan_text(p);
         CHECK(text.find("DENSE_HOST_STREAM") != std::string::npos);
@@ -1737,7 +1737,7 @@ TEST_CASE("WP 1B.2 Autopilot DENSE_HOST_STREAM, dynamic prefill reclamation & CL
         CHECK(j["dynamic_pool_bytes"] == p.dynamic_pool_bytes);
         CHECK(j["ubatch_fit_nkv"] == true);
         CHECK(j["spec_skip_prefill_taps"] == true);
-        CHECK(j["spec_prefill_evict_tokens"] == 2048);
+        CHECK(j["spec_prefill_evict_tokens"] == 1024);
         const uint64_t j_total_mib =
             j["planned_static_weights_mib"].get<uint64_t>() +
             j["planned_state_kv_mib"].get<uint64_t>() +
@@ -2347,7 +2347,11 @@ TEST_CASE("WP 1C.4 Autopilot 16 GiB DENSE_HOST_STREAM Layer Minimization (K <= 7
         CHECK(p.prefill_slab_decode_staging);
         CHECK(p.kv_k_dtype == KvDtype::Q6);
         CHECK(p.kv_v_dtype == KvDtype::Q4);
-        CHECK(p.spec_prefill_evict_tokens == 2048);
+        // 1024-token threshold ensures 1,656-token 2k prompts evict DFlash2 for 2-slot VRAM staging
+        // while keeping short (< 1024 tok) chat prompts eviction-free!
+        CHECK(p.spec_prefill_evict_tokens == 1024);
+        CHECK(1656 >= p.spec_prefill_evict_tokens);
+        CHECK(512 < p.spec_prefill_evict_tokens);
         CHECK(p.n_ctx == 32768);
         CHECK(p.n_ubatch == 2048);
         const double total_planned = p.planned_static_weights_mib + p.planned_state_kv_mib +

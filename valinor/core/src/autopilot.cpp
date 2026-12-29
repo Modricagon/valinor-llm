@@ -1942,7 +1942,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
             const int64_t headroom_for_shadow =
                 host_avail_after_extras - static_cast<int64_t>(std::ceil(dense_host_stream_mib)) - eff_margin;
             if (headroom_for_shadow >= static_cast<int64_t>(draft_rank0_overhead_mib) + 2048) {
-                auto_spec_evict = plan.prefill_slab_decode_staging ? 2048 : 16384;
+                auto_spec_evict = plan.prefill_slab_decode_staging ? 1024 : 16384;
             }
         }
     }

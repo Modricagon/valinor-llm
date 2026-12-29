@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <tuple>
@@ -88,6 +89,7 @@ public:
     }
 
     [[nodiscard]] T* get() const noexcept { return ptr_; }
+    [[nodiscard]] T* detach() noexcept { return std::exchange(ptr_, nullptr); }
     [[nodiscard]] T* operator->() const noexcept { return ptr_; }
     [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
@@ -305,57 +307,77 @@ Result<HardwareSnapshot> probe_os_hardware(const IEnvProvider& env) {
     return hw;
 }
 
+namespace {
+
+struct CachedDxgiHealth {
+    std::mutex                  mu;
+    bool                        initialized = false;
+    HMODULE                     h_dxgi      = nullptr;
+    IDXGIFactory1*              fac         = nullptr;
+    std::vector<IDXGIAdapter3*> adapters;
+};
+
+CachedDxgiHealth& cached_dxgi_health() noexcept {
+    // Process-lifetime cache avoids repeated LoadLibraryA/FreeLibrary("dxgi.dll") +
+    // CreateDXGIFactory1 stalls (~15-22 ms per 500 ms health poll) and exit-time COM unload hazards.
+    static auto* cache = new CachedDxgiHealth();
+    return *cache;
+}
+
+} // namespace
+
 Result<HealthReading> probe_os_health() {
     HealthReading out{};
+    auto& cache = cached_dxgi_health();
+    std::lock_guard<std::mutex> lk(cache.mu);
 
-    ScopedHModule h_dxgi(LoadLibraryA("dxgi.dll"));
-    if (!h_dxgi) {
-        return out;
-    }
-
-    using CreateDxgiFn = HRESULT (WINAPI *)(REFIID, void**);
-    auto p_create = reinterpret_cast<CreateDxgiFn>(GetProcAddress(h_dxgi.get(), "CreateDXGIFactory1"));
-    ScopedComPtr<IDXGIFactory1> fac;
-    if (!p_create || FAILED(p_create(kIidDxgiFactory1, reinterpret_cast<void**>(fac.put()))) || !fac) {
-        return out;
-    }
-
-    for (UINT i = 0;; ++i) {
-        ScopedComPtr<IDXGIAdapter1> ad;
-        if (fac->EnumAdapters1(i, ad.put()) == DXGI_ERROR_NOT_FOUND) {
-            break;
-        }
-        if (!ad) {
-            continue;
-        }
-
-        DXGI_ADAPTER_DESC1 desc{};
-        if (FAILED(ad->GetDesc1(&desc))) {
-            continue;
-        }
-        if (desc.VendorId != 0x1002 || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-            continue;
-        }
-        if (desc.DedicatedVideoMemory < kMinDiscreteVramMib * kBytesPerMib) {
-            continue;
-        }
-
-        ScopedComPtr<IDXGIAdapter3> ad3;
-        if (SUCCEEDED(ad->QueryInterface(kIidDxgiAdapter3, reinterpret_cast<void**>(ad3.put()))) && ad3) {
-            DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
-            if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi)) &&
-                vmi.Budget > 0) {
-                const double ratio =
-                    static_cast<double>(vmi.CurrentUsage) / static_cast<double>(vmi.Budget);
-                if (!out.vram_available || ratio > out.vram_pressure_ratio) {
-                    out.vram_available      = true;
-                    out.vram_pressure_ratio = ratio;
-                    out.vram_used_mib       = static_cast<uint64_t>(vmi.CurrentUsage / kBytesPerMib);
-                    out.vram_budget_mib     = static_cast<uint64_t>(vmi.Budget / kBytesPerMib);
-                    out.vram_used_bytes     = static_cast<uint64_t>(vmi.CurrentUsage);
-                    out.vram_total_bytes    = static_cast<uint64_t>(vmi.Budget);
-                    out.is_wddm_budget      = true;
+    if (!cache.initialized) {
+        cache.initialized = true;
+        cache.h_dxgi      = LoadLibraryA("dxgi.dll");
+        if (cache.h_dxgi) {
+            using CreateDxgiFn = HRESULT (WINAPI *)(REFIID, void**);
+            auto p_create = reinterpret_cast<CreateDxgiFn>(
+                GetProcAddress(cache.h_dxgi, "CreateDXGIFactory1"));
+            if (p_create &&
+                SUCCEEDED(p_create(kIidDxgiFactory1, reinterpret_cast<void**>(&cache.fac))) &&
+                cache.fac) {
+                for (UINT i = 0;; ++i) {
+                    ScopedComPtr<IDXGIAdapter1> ad;
+                    if (cache.fac->EnumAdapters1(i, ad.put()) == DXGI_ERROR_NOT_FOUND) {
+                        break;
+                    }
+                    DXGI_ADAPTER_DESC1 desc{};
+                    if (!ad || FAILED(ad->GetDesc1(&desc))) {
+                        continue;
+                    }
+                    if (desc.VendorId != 0x1002 || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+                        desc.DedicatedVideoMemory < kMinDiscreteVramMib * kBytesPerMib) {
+                        continue;
+                    }
+                    ScopedComPtr<IDXGIAdapter3> ad3;
+                    if (SUCCEEDED(ad->QueryInterface(
+                            kIidDxgiAdapter3, reinterpret_cast<void**>(ad3.put()))) && ad3) {
+                        cache.adapters.push_back(ad3.detach());
+                    }
                 }
+            }
+        }
+    }
+
+    for (IDXGIAdapter3* ad3 : cache.adapters) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+        if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi)) &&
+            vmi.Budget > 0) {
+            const double ratio =
+                static_cast<double>(vmi.CurrentUsage) / static_cast<double>(vmi.Budget);
+            if (!out.vram_available || ratio > out.vram_pressure_ratio) {
+                out.vram_available      = true;
+                out.vram_pressure_ratio = ratio;
+                out.vram_used_mib       = static_cast<uint64_t>(vmi.CurrentUsage / kBytesPerMib);
+                out.vram_budget_mib     = static_cast<uint64_t>(vmi.Budget / kBytesPerMib);
+                out.vram_used_bytes     = static_cast<uint64_t>(vmi.CurrentUsage);
+                out.vram_total_bytes    = static_cast<uint64_t>(vmi.Budget);
+                out.is_wddm_budget      = true;
             }
         }
     }

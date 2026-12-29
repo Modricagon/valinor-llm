@@ -146,14 +146,24 @@ std::vector<bool> select_overflow_ffn_layers(uint32_t n_layers, uint32_t overflo
         std::fill(mask.begin(), mask.end(), true);
         return mask;
     }
-    // Evenly interleave K overflow layers across [1, n_layers - 1] so layer 0 always runs on
-    // VRAM while prologue DMA prefetches slots 0 and 1, and every pair of overflow layers is
-    // separated by floor((n_layers - 1) / K) VRAM layers for maximal DMA/compute overlap!
-    const uint64_t span = static_cast<uint64_t>(n_layers - 1u);
-    const uint64_t k    = static_cast<uint64_t>(overflow_count);
-    for (uint64_t idx = 0u; idx < k; ++idx) {
-        const uint64_t layer = 1u + (idx * span + span / 2u) / k;
-        mask[static_cast<size_t>(std::min<uint64_t>(layer, static_cast<uint64_t>(n_layers - 1u)))] = true;
+    // Keep layer 0 in VRAM (prefill prologue overlap + extra cushion after drafter propose_tree).
+    // When n_layers >= K + 3, reserve the final 2 VRAM layers + LM head so host-pinned drafter
+    // fc.weight H2D (~2.6 ms) overlaps tail compute, while spreading ov[0..K-1] across [1, last]
+    // maximizes minimum inter-overflow VRAM spacing (for 52 layers, K=6 -> {1, 11, 20, 30, 39, 49},
+    // giving 8-9 VRAM layers between every overflow FFN to hide 1-slot PCIe H2D!).
+    if (overflow_count == 1u) {
+        mask[1u] = true;
+        return mask;
+    }
+    const uint64_t first = 1u;
+    const uint64_t last  = (n_layers >= overflow_count + 3u)
+                               ? static_cast<uint64_t>(n_layers - 3u)
+                               : static_cast<uint64_t>(n_layers - 1u);
+    const uint64_t span  = last - first;
+    const uint64_t denom = static_cast<uint64_t>(overflow_count - 1u);
+    for (uint64_t idx = 0u; idx < static_cast<uint64_t>(overflow_count); ++idx) {
+        const uint64_t layer = first + (idx * span + denom / 2u) / denom;
+        mask[static_cast<size_t>(layer)] = true;
     }
     return mask;
 }

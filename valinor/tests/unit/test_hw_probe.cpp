@@ -1,8 +1,10 @@
 #include <doctest.h>
 
 #include "valinor/core/fault_injector.hpp"
+#include "valinor/core/health_guard.hpp"
 #include "valinor/core/hw_probe.hpp"
 
+#include <chrono>
 #include <unordered_map>
 
 using namespace valinor::core;
@@ -225,5 +227,29 @@ TEST_CASE("RealHwProbe live OS probe smoke test and FaultInjector error path") {
     }
     MESSAGE("Windows live probe detected " << hw.gpus.size()
             << " AMD adapter(s), RAM=" << hw.ram_total_mib << " MiB, RX9070=" << saw_9070);
+#endif
+}
+
+TEST_CASE("probe_os_health cached fast-path returns consistent VRAM budget without DLL reload stalls") {
+    auto first = probe_os_health();
+    REQUIRE(first.ok());
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto second = probe_os_health();
+    const auto elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    REQUIRE(second.ok());
+
+#if defined(_WIN32)
+    // Cached DXGI adapter query must avoid LoadLibraryA/CreateDXGIFactory1 (~15-22 ms) stalls.
+    CHECK(elapsed_ms < 5.0);
+    if (first.value().vram_available) {
+        CHECK(second.value().vram_available);
+        CHECK(second.value().is_wddm_budget);
+        CHECK(second.value().vram_budget_mib > 0u);
+        CHECK(second.value().vram_total_bytes > 0u);
+    }
+#else
+    (void)elapsed_ms;
 #endif
 }

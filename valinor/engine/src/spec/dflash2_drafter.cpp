@@ -3388,14 +3388,6 @@ core::Status DFlash2Drafter::record_draft_graph(
             n_draft, gemm_scratch_, gemm_scratch_b_, false); !st.ok()) {
         return st;
     }
-    if (std::fabs(cfg_.lm_logit_scale - 1.0f) > 1e-7f || cfg_.lm_logit_softcap > 0.0f) {
-        if (auto st = kernels::launch_logit_scale_softcap(
-                stream, draft_logits_f32_, n_draft, lm_vocab,
-                cfg_.lm_logit_scale, cfg_.lm_logit_softcap); !st.ok()) {
-            return st;
-        }
-    }
-
     kernels::VTopKLocalParams vp{};
     vp.logits_f32    = draft_logits_f32_;
     vp.out_rows_dev  = unary_vtopk_pinned_.device_as<kernels::VTopKRow>();
@@ -3406,6 +3398,11 @@ core::Status DFlash2Drafter::record_draft_graph(
     vp.vocab_offset  = 0u;
     vp.k             = std::min<uint32_t>(spec_.selector_top_k, lm_vocab);
     vp.skip_lse      = true;
+    // Fuse logit scale + tanh softcap directly into k_vtopk_block_pass (eliminates 24 MB DRAM round-trip!)
+    if (std::fabs(cfg_.lm_logit_scale - 1.0f) > 1e-7f || cfg_.lm_logit_softcap > 0.0f) {
+        vp.logit_scale = cfg_.lm_logit_scale;
+        vp.softcap     = cfg_.lm_logit_softcap;
+    }
     if (auto st = kernels::launch_tp_vtopk_local(stream, vp); !st.ok()) {
         return st;
     }

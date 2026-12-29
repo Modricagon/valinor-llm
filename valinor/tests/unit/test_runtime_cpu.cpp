@@ -534,10 +534,37 @@ TEST_CASE("VRAM enums, alignment helpers, BumpLedger, and PrefillScratchConfig")
         CHECK(std::count(mall.begin(), mall.end(), true) == 4);
     }
     {
+        auto m4_1 = select_overflow_ffn_layers(4u, 1u);
+        REQUIRE(m4_1.size() == 4u);
+        CHECK_FALSE(m4_1[0]);
+        CHECK(m4_1[1]);
+        CHECK(std::count(m4_1.begin(), m4_1.end(), true) == 1);
+    }
+    {
         auto m4_2 = select_overflow_ffn_layers(4u, 2u);
         REQUIRE(m4_2.size() == 4u);
         CHECK_FALSE(m4_2[0]); // Layer 0 stays in VRAM for DMA overlap prologue!
         CHECK(std::count(m4_2.begin(), m4_2.end(), true) == 2);
+    }
+    {
+        // Regression test (M1C): 52-layer Muse with K=6 places overflow layers at {1,11,20,30,39,49}
+        // so every inter-overflow gap has >= 8 VRAM layers (hiding 1-slot PCIe H2D) and layers 50-51
+        // stay in VRAM to overlap host-pinned drafter fc.weight H2D!
+        auto m52_6 = select_overflow_ffn_layers(52u, 6u);
+        REQUIRE(m52_6.size() == 52u);
+        CHECK_FALSE(m52_6[0]);
+        CHECK_FALSE(m52_6[50]);
+        CHECK_FALSE(m52_6[51]);
+        std::vector<uint32_t> idxs;
+        for (uint32_t i = 0u; i < 52u; ++i) {
+            if (m52_6[i]) {
+                idxs.push_back(i);
+            }
+        }
+        REQUIRE(idxs == std::vector<uint32_t>{1u, 11u, 20u, 30u, 39u, 49u});
+        for (size_t j = 1u; j < idxs.size(); ++j) {
+            CHECK(idxs[j] - idxs[j - 1u] - 1u >= 8u);
+        }
     }
     {
         auto m52_9 = select_overflow_ffn_layers(52u, 9u);

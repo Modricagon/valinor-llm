@@ -274,20 +274,17 @@ __device__ __forceinline__ void wmma_build_b_pair_from_reg(
     __builtin_memcpy(&b_top, top_u, 32u);
     __builtin_memcpy(&b_bot, bot_u, 32u);
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
-    uint32_t peer_lo[4];
-    uint32_t peer_hi[4];
-    #pragma unroll
-    for (uint32_t j = 0; j < 4u; ++j) {
-        peer_lo[j] = __shfl_xor(lo[j], 16);
-        peer_hi[j] = __shfl_xor(hi[j], 16);
-    }
+    // Each half only needs ONE cross-half exchange: lanes 0..15 send hi[j] & receive peer lo[j];
+    // lanes 16..31 send lo[j] & receive peer hi[j]. Cuts cross-half shuffles from 8 -> 4!
     const bool is_lo_half = (lane < 16u);
     uint32_t top_u[4];
     uint32_t bot_u[4];
     #pragma unroll
     for (uint32_t j = 0; j < 4u; ++j) {
-        top_u[j] = is_lo_half ? lo[j] : peer_hi[j];
-        bot_u[j] = is_lo_half ? peer_lo[j] : hi[j];
+        const uint32_t send = is_lo_half ? hi[j] : lo[j];
+        const uint32_t recv = __shfl_xor(send, 16);
+        top_u[j] = is_lo_half ? lo[j] : recv;
+        bot_u[j] = is_lo_half ? recv : hi[j];
     }
     __builtin_memcpy(&b_top, top_u, 16u);
     __builtin_memcpy(&b_bot, bot_u, 16u);

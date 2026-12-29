@@ -6605,6 +6605,9 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
             if (auto rec = rs0.compute_done_events_[0].record(tp_world_.stream(0)); !rec.ok()) {
                 return rec;
             }
+            // Kick WDDM command-buffer submission immediately so ingest_taps completes concurrently
+            // with host/HTTP token emission before the next step's ov[0] SDMA H2D begins!
+            tp_world_.stream(0).flush();
             rs0.staging_slot_busy_[0] = true;
 #endif
         }
