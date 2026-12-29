@@ -70,9 +70,10 @@ struct CliOptions {
     std::optional<uint32_t>            loop_max_count;
     std::optional<engine::LoopKvMode>  loop_kv_mode;
 
-    // DENSE_HOST_STREAM & dynamic prefill reclamation flags (WP 1B.2)
+    // DENSE_HOST_STREAM & dynamic prefill reclamation flags (WP 1B.2 / WP 1C.4)
     std::optional<bool>     dense_host_stream;
     std::optional<bool>     host_embed;
+    std::optional<bool>     host_drafter_fc;
     std::optional<uint32_t> overflow_ffn_layers;
     engine::DenseStreamDecodeMode dense_stream_decode = engine::DenseStreamDecodeMode::Auto;
     std::optional<bool>     ubatch_fit_nkv;
@@ -130,6 +131,8 @@ void print_usage() {
         << "  --no-dense-host-stream     Disable DENSE_HOST_STREAM (force ALL_VRAM)\n"
         << "  --host-embed               Place repacked token_embd.weight in GPU-mapped pinned host RAM\n"
         << "  --no-host-embed            Keep token_embd.weight in VRAM\n"
+        << "  --host-drafter-fc          Place DFlash2 fc.weight in pinned host RAM (staged during decode tail)\n"
+        << "  --no-host-drafter-fc       Keep DFlash2 fc.weight resident in VRAM\n"
         << "  --overflow-ffn-layers <N>  Stream N interleaved overflow FFN layers from pinned host RAM\n"
         << "  --dense-stream-decode <m>  Decode streaming mode: auto | mapped | staged (default: auto)\n"
         << "  -b, --batch-size <N>       Max prefill chunk / batch size\n"
@@ -422,6 +425,10 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             opts.host_embed = true;
         } else if (arg == "--no-host-embed") {
             opts.host_embed = false;
+        } else if (arg == "--host-drafter-fc") {
+            opts.host_drafter_fc = true;
+        } else if (arg == "--no-host-drafter-fc") {
+            opts.host_drafter_fc = false;
         } else if (arg == "--overflow-ffn-layers") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -898,6 +905,16 @@ int main(int argc, char** argv) {
 
     auto model_sum = core::read_gguf_summary(opts.model_path);
     std::optional<core::AutopilotPlan> active_plan;
+    bool resolved_host_drafter_fc = false;
+    {
+        core::RealEnvProvider env_fc;
+        if (auto vfc = env_fc.get("VALINOR_HOST_DRAFTER_FC"); vfc.has_value()) {
+            resolved_host_drafter_fc = (*vfc != "0" && *vfc != "false" && *vfc != "off");
+        }
+    }
+    if (opts.host_drafter_fc.has_value()) {
+        resolved_host_drafter_fc = *opts.host_drafter_fc;
+    }
 
     if (opts.valinor_auto) {
         core::RealEnvProvider env;
@@ -935,6 +952,12 @@ int main(int argc, char** argv) {
                 if (!opts.host_embed.has_value()) {
                     lcfg.host_embed = plan.host_embed;
                 }
+                if (!opts.host_drafter_fc.has_value()) {
+                    core::RealEnvProvider env_fc;
+                    if (!env_fc.is_set("VALINOR_HOST_DRAFTER_FC")) {
+                        resolved_host_drafter_fc = plan.host_drafter_fc;
+                    }
+                }
                 if (!opts.overflow_ffn_layers.has_value()) {
                     lcfg.overflow_ffn_layers = plan.host_stream_ffn_layers;
                 }
@@ -967,6 +990,7 @@ int main(int argc, char** argv) {
     if (opts.dense_host_stream.has_value()) {
         if (!*opts.dense_host_stream) {
             if (!opts.host_embed.has_value())          lcfg.host_embed          = false;
+            if (!opts.host_drafter_fc.has_value())     resolved_host_drafter_fc = false;
             if (!opts.overflow_ffn_layers.has_value()) lcfg.overflow_ffn_layers = 0u;
         } else if (!opts.valinor_auto && !opts.host_embed.has_value()) {
             lcfg.host_embed = true;
@@ -1081,10 +1105,17 @@ int main(int argc, char** argv) {
         }
     }
 
+    const bool use_compact_drafter =
+        (lcfg.world.world_size == 1u) && (lcfg.host_embed || lcfg.overflow_ffn_layers > 0u);
+    const bool eff_host_drafter_fc =
+        (lcfg.world.world_size == 1u) && resolved_host_drafter_fc;
+    const uint32_t draft_max_ingest = use_compact_drafter ? 128u : 512u;
+
     uint64_t drafter_dyn_bytes = 0u;
     if (!opts.draft_path.empty()) {
         auto dyn_est = engine::spec::DFlash2Drafter::estimate_required_dynamic_pool_bytes(
-            opts.draft_path, lcfg.world.world_size, use_tp_draft_shard);
+            opts.draft_path, lcfg.world.world_size, use_tp_draft_shard,
+            eff_host_drafter_fc, draft_max_ingest);
         if (!dyn_est.ok()) {
             std::cerr << "[valinor-engine] failed sizing drafter DynamicPool: " << dyn_est.status().to_string() << "\n";
             return 1;
@@ -1092,7 +1123,10 @@ int main(int argc, char** argv) {
         drafter_dyn_bytes = dyn_est.value();
     }
 
-    // Size DynamicPool accurately for DFlash2 + 2-slot ping-pong staging when DENSE_HOST_STREAM is active
+    // Size DynamicPool accurately for DFlash2 + staging when DENSE_HOST_STREAM is active.
+    // On tight-VRAM single-GPU with --spec-prefill-evict active (WP 1C.4), DFlash2 evicts during
+    // prefill (giving DynamicPool to 2-slot staging) and decode reuses idle prefill_slab as Slot 0
+    // -> DynamicPool needs only max(drafter, staging_2slot) instead of their sum (-435 MiB VRAM!).
     uint64_t staging_2slot_bytes = 0u;
     if (lcfg.overflow_ffn_layers > 0u) {
         const uint64_t raw_layer_b =
@@ -1104,15 +1138,28 @@ int main(int argc, char** argv) {
             (raw_layer_b + pad_b + lcfg.world.world_size - 1u) / std::max<uint32_t>(1u, lcfg.world.world_size);
         staging_2slot_bytes = 2ull * ((per_rank_b + 255ull) & ~255ull) + (2ull << 20u);
     }
+    const bool use_prefill_slab_staging =
+        use_compact_drafter &&
+        (lcfg.overflow_ffn_layers > 0u) &&
+        (lcfg.spec_prefill_evict_tokens > 0u) &&
+        (lcfg.max_parallel_slots == 1u) &&
+        (drafter_dyn_bytes > 0u) &&
+        ((active_plan.has_value() && active_plan->prefill_slab_decode_staging) ||
+         (lcfg.max_prefill_chunk > 16u));
     if (!use_tp_draft_shard && lcfg.world.world_size >= 2u && drafter_dyn_bytes > 0u) {
         lcfg.dynamic_pool_bytes             = std::max<uint64_t>(lcfg.dynamic_pool_bytes, staging_2slot_bytes);
         lcfg.rank0_dynamic_pool_extra_bytes += drafter_dyn_bytes;
+    } else if (use_prefill_slab_staging) {
+        lcfg.dynamic_pool_bytes = std::max<uint64_t>(
+            lcfg.dynamic_pool_bytes, std::max<uint64_t>(drafter_dyn_bytes, staging_2slot_bytes));
     } else {
         lcfg.dynamic_pool_bytes = std::max<uint64_t>(lcfg.dynamic_pool_bytes, drafter_dyn_bytes + staging_2slot_bytes);
     }
 
     if (lcfg.host_embed || lcfg.overflow_ffn_layers > 0u) {
         std::cerr << "[valinor-engine] DENSE_HOST_STREAM: host_embed=" << (lcfg.host_embed ? "on" : "off")
+                  << " host_drafter_fc=" << (eff_host_drafter_fc ? "on" : "off")
+                  << " prefill_slab_staging=" << (use_prefill_slab_staging ? "on" : "off")
                   << " overflow_ffn_layers=" << lcfg.overflow_ffn_layers
                   << " decode_mode=" << engine::dense_stream_decode_mode_name(lcfg.dense_stream_decode_mode)
                   << " ctx=" << lcfg.max_ctx
@@ -1181,6 +1228,12 @@ int main(int argc, char** argv) {
             dcfg.lm_logit_softcap          = 0.0f;
             dcfg.evict_for_prefill_enabled = true;
             dcfg.enable_graphs             = !opts.no_graphs;
+            dcfg.host_fc_weight            = eff_host_drafter_fc;
+            dcfg.max_ingest_tokens         = draft_max_ingest;
+            if (eff_host_drafter_fc && muse->decode_staging_slab_dev(0u) != nullptr) {
+                dcfg.fc_stage_vram_ptr   = muse->decode_staging_slab_dev(0u);
+                dcfg.fc_stage_vram_bytes = muse->decode_staging_slab_bytes(0u);
+            }
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP && !defined(_WIN32)
             // Promote selector codebooks (~395 MiB) into VRAM ONLY when the target fits natively
             // (zero DENSE_HOST_STREAM overflow) and >= 576 MiB free VRAM remains on rank 0.
@@ -1198,6 +1251,21 @@ int main(int argc, char** argv) {
             if (auto st = dflash_drafter->load(dcfg); !st.ok()) {
                 std::cerr << "[valinor-engine] DFlash2 load failed: " << st.to_string() << "\n";
                 return 1;
+            }
+            if (lcfg.host_embed || lcfg.overflow_ffn_layers > 0u) {
+                const auto& vt = muse->rank_arena(0u).telemetry();
+                const auto  ds = dflash_drafter->stats();
+                const double m = 1.0 / (1024.0 * 1024.0);
+                std::cerr << "[valinor-engine] VRAM Zones (rank 0): Static="
+                          << (static_cast<double>(vt.static_weights.capacity_bytes) * m) << " MiB"
+                          << " StateAndKv=" << (static_cast<double>(vt.state_and_kv.capacity_bytes) * m) << " MiB"
+                          << " Scratch=" << (static_cast<double>(vt.activation_scratch.capacity_bytes) * m) << " MiB"
+                          << " (prefill_slab=" << (static_cast<double>(muse->decode_staging_slab_bytes(0u)) * m) << " MiB"
+                          << ", host_taps=" << (static_cast<double>(muse->prefill_tap_pinned_bytes(0u)) * m) << " MiB)"
+                          << " DynamicPool=" << (static_cast<double>(vt.dynamic_pool.capacity_bytes) * m) << " MiB"
+                          << " (dflash_vram=" << (static_cast<double>(dflash_drafter->resident_vram_bytes()) * m) << " MiB"
+                          << ", dflash_host_fc=" << (static_cast<double>(ds.host_fc_bytes) * m) << " MiB)"
+                          << " | ArenaTotal=" << (static_cast<double>(vt.total_vram_capacity_bytes) * m) << " MiB\n";
             }
         }
         if (opts.suffix_draft || opts.run_auto_tune) {

@@ -140,9 +140,10 @@ struct UserOverrides {
     bool                         has_mmproj         = false;
     uint64_t                     mmproj_bytes       = 0;
 
-    // Dense host streaming overrides (WP 1B.2)
+    // Dense host streaming overrides (WP 1B.2 & WP 1C.4)
     std::optional<bool>          dense_host_stream;
     std::optional<bool>          host_embed;
+    std::optional<bool>          host_drafter_fc;
     std::optional<uint32_t>      overflow_ffn_layers;
 
     // Speculative & MoE
@@ -185,6 +186,7 @@ struct UserOverrides {
     SettingSource src_parallel    = SettingSource::Default;
     SettingSource src_dense_host_stream = SettingSource::Default;
     SettingSource src_host_embed        = SettingSource::Default;
+    SettingSource src_host_drafter_fc   = SettingSource::Default;
     SettingSource src_overflow_ffn      = SettingSource::Default;
 };
 
@@ -226,10 +228,16 @@ struct AutopilotPlan {
     KvDtype                          kv_v_dtype           = KvDtype::Q4;
 
     // Memory & arenas
-    HostArenaMode                    host_arena_mode        = HostArenaMode::AllVram;
-    bool                             host_embed             = false; // Place token_embd.weight in mapped pinned host RAM
-    uint32_t                         host_stream_ffn_layers = 0;     // Overflow FFN layers for DenseHostStream
-    uint64_t                         dynamic_pool_bytes     = 0;     // Planned DynamicPool size (drafter + staging)
+    HostArenaMode                    host_arena_mode             = HostArenaMode::AllVram;
+    bool                             host_embed                  = false; // Place token_embd.weight in mapped pinned host RAM
+    bool                             host_drafter_fc             = false; // Place DFlash2 fc.weight in mapped pinned host RAM + tail prefetch
+    bool                             prefill_slab_decode_staging = false; // Reuse idle prefill_slab as decode Staging Slot 0 (WP 1C.4)
+    uint32_t                         host_stream_ffn_layers      = 0;     // Overflow FFN layers for DenseHostStream
+    uint64_t                         dynamic_pool_bytes          = 0;     // Planned DynamicPool size (drafter + staging)
+    uint64_t                         planned_static_weights_mib  = 0;     // Planned StaticWeights zone MiB (tight dense observability)
+    uint64_t                         planned_state_kv_mib        = 0;     // Planned StateAndKv zone MiB
+    uint64_t                         planned_scratch_mib         = 0;     // Planned ActivationScratch zone MiB
+    uint64_t                         planned_dynamic_pool_mib    = 0;     // Planned DynamicPool zone MiB
     int64_t                          arena_margin_mib       = 4096;
     int64_t                          vram_reserve_mib     = 768;
     int64_t                          oom_spare_mib        = 512;
@@ -290,6 +298,7 @@ struct AutopilotPlan {
     SettingSource                    src_parallel         = SettingSource::Default;
     SettingSource                    src_dense_host_stream = SettingSource::Default;
     SettingSource                    src_host_embed        = SettingSource::Default;
+    SettingSource                    src_host_drafter_fc   = SettingSource::Default;
     SettingSource                    src_overflow_ffn      = SettingSource::Default;
 };
 

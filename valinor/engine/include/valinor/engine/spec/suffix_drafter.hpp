@@ -157,6 +157,11 @@ public:
     [[nodiscard]] bool     is_evicted() const noexcept override;
     [[nodiscard]] uint64_t resident_vram_bytes() const noexcept override;
 
+    [[nodiscard]] const void* host_fc_src_ptr() const noexcept override;
+    [[nodiscard]] void*       host_fc_stage_dst_ptr() const noexcept override;
+    [[nodiscard]] uint64_t    host_fc_bytes() const noexcept override;
+    void                      set_fc_staged_ready(bool ready) noexcept override;
+
     void set_graphs_enabled(bool enabled) noexcept override;
     void reset_graphs() noexcept override;
 

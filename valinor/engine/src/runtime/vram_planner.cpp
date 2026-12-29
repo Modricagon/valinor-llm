@@ -197,6 +197,78 @@ PrefillScratchConfig build_dense_prefill_scratch_config(
     return cfg;
 }
 
+DensePrefillSlabLayout compute_dense_prefill_slab_layout(
+    uint32_t max_batch_tokens,
+    uint32_t hidden_size,
+    uint32_t q_dim_local,
+    uint32_t kv_dim_local,
+    uint32_t ffn_local,
+    bool needs_loop_entry_save) noexcept {
+    auto up256 = [](uint64_t b) noexcept -> uint64_t {
+        return (std::max<uint64_t>(b, 256ull) + 255ull) & ~255ull;
+    };
+
+    const uint64_t T   = std::max<uint64_t>(1u, max_batch_tokens);
+    const uint64_t H   = std::max<uint64_t>(1u, hidden_size);
+    const uint64_t Q   = std::max<uint64_t>(1u, q_dim_local);
+    const uint64_t KV  = std::max<uint64_t>(1u, kv_dim_local);
+    const uint64_t FFN = std::max<uint64_t>(1u, ffn_local);
+
+    const uint64_t res_b  = up256(T * H * sizeof(float));
+    const uint64_t hn_b   = up256(T * H * sizeof(uint16_t));
+    const uint64_t q_b    = up256(T * Q * sizeof(uint16_t));
+    const uint64_t kv_b   = up256(T * KV * sizeof(uint16_t));
+    const uint64_t ffn_b  = up256(T * FFN * sizeof(uint16_t));
+    const uint64_t sub_b  = up256(T * H * sizeof(float));
+
+    const uint64_t scale_b       = up256(T * sizeof(float));
+    const uint64_t wdown_fp8_b   = up256(T * FFN) + scale_b;
+    const uint64_t swiglu_fp8_b  = up256(T * H) + scale_b;
+    const uint64_t attn_fp8_b    = up256(T * std::max<uint64_t>(H, Q)) + scale_b;
+
+    DensePrefillSlabLayout lo{};
+    uint64_t cur = 0ull;
+
+    // Region 0: residual_f32 (+ optional loop_entry_f32) — live across entire layer
+    lo.residual_off = cur;
+    cur += res_b;
+    if (needs_loop_entry_save) {
+        lo.loop_entry_off = cur;
+        cur += res_b;
+    }
+
+    // Region 1: h_norm_f16 aliased with W_down FP8 activation scratch (h_norm is dead after SwiGLU!)
+    lo.h_norm_off            = cur;
+    lo.wdown_fp8_scratch_off = cur;
+    const uint64_t reg1_b    = std::max<uint64_t>(hn_b, wdown_fp8_b);
+    lo.wdown_fp8_scratch_b   = reg1_b;
+    cur += reg1_b;
+
+    // Region 2: ffn_hidden_f16 aliased with [q, k, v, gate, attn_out] + Attention FP8 scratch
+    const uint64_t reg2_base = cur;
+    lo.ffn_hidden_off        = reg2_base;
+    lo.q_off                 = reg2_base;
+    lo.k_off                 = lo.q_off + q_b;
+    lo.v_off                 = lo.k_off + kv_b;
+    lo.gate_off              = lo.v_off + kv_b;
+    lo.attn_out_off          = lo.gate_off + q_b;
+    lo.attn_fp8_scratch_off  = lo.attn_out_off + q_b;
+    const uint64_t qkvgao_b  = (lo.attn_fp8_scratch_off - reg2_base);
+    const uint64_t reg2_b    = std::max<uint64_t>(ffn_b, qkvgao_b + attn_fp8_b);
+    lo.attn_fp8_scratch_b    = reg2_b - qkvgao_b;
+    cur += reg2_b;
+
+    // Region 3: sublayer_f32 aliased with SwiGLU FP8 activation scratch (sublayer is dead during SwiGLU!)
+    lo.sublayer_off           = cur;
+    lo.swiglu_fp8_scratch_off = cur;
+    const uint64_t reg3_b     = std::max<uint64_t>(sub_b, swiglu_fp8_b);
+    lo.swiglu_fp8_scratch_b   = reg3_b;
+    cur += reg3_b;
+
+    lo.total_bytes = cur;
+    return lo;
+}
+
 // ---------------------------------------------------------------------------
 // DynamicPoolLedger
 // ---------------------------------------------------------------------------

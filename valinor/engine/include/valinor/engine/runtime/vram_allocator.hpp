@@ -124,6 +124,41 @@ struct PrefillBucketSelection {
     uint32_t max_ubatch,
     uint64_t available_scratch_bytes = 0) noexcept;
 
+// Dead-liveness aliased single-GPU dense prefill scratch layout (WP 1C.4):
+//   - Region 0: residual_f32 (+ optional loop_entry_f32)
+//   - Region 1: max(h_norm_f16, W_down FP8 activation scratch)
+//   - Region 2: max(ffn_hidden_f16, [q, k, v, gate, attn_out] + Attention FP8 activation scratch)
+//   - Region 3: max(sublayer_f32, SwiGLU FP8 activation scratch)
+// Disjoint from decode_scratch (T <= 16) so the entire prefill_slab is 100% idle during decode
+// and can be safely reused as fixed-address DENSE_HOST_STREAM decode Staging Slot 0!
+struct DensePrefillSlabLayout {
+    uint64_t residual_off           = 0;
+    uint64_t loop_entry_off         = 0;
+    uint64_t h_norm_off             = 0;
+    uint64_t wdown_fp8_scratch_off  = 0;
+    uint64_t wdown_fp8_scratch_b    = 0;
+    uint64_t ffn_hidden_off         = 0;
+    uint64_t q_off                  = 0;
+    uint64_t k_off                  = 0;
+    uint64_t v_off                  = 0;
+    uint64_t gate_off               = 0;
+    uint64_t attn_out_off           = 0;
+    uint64_t attn_fp8_scratch_off   = 0;
+    uint64_t attn_fp8_scratch_b     = 0;
+    uint64_t sublayer_off           = 0;
+    uint64_t swiglu_fp8_scratch_off = 0;
+    uint64_t swiglu_fp8_scratch_b   = 0;
+    uint64_t total_bytes            = 0;
+};
+
+[[nodiscard]] DensePrefillSlabLayout compute_dense_prefill_slab_layout(
+    uint32_t max_batch_tokens,
+    uint32_t hidden_size,
+    uint32_t q_dim_local,
+    uint32_t kv_dim_local,
+    uint32_t ffn_local,
+    bool needs_loop_entry_save = false) noexcept;
+
 // ---------------------------------------------------------------------------
 // Zone 1 Pure-C++ DynamicPool Free-List & Priority/Eviction Ledger
 // ---------------------------------------------------------------------------

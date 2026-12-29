@@ -394,6 +394,13 @@ TEST_CASE("WP1.7 CompositeDrafter: Suffix Fast-Path Override & Neural Fallback D
     comp.reset_graphs();
     CHECK(neural.reset_graphs_n == 1u);
 
+    // WP 1C.4 host-FC staging hook delegation (neural non-null vs null)
+    CHECK(comp.host_fc_src_ptr() == nullptr);
+    CHECK(comp.host_fc_stage_dst_ptr() == nullptr);
+    CHECK(comp.host_fc_bytes() == 0u);
+    comp.set_fc_staged_ready(true);
+    comp.set_fc_staged_ready(false);
+
     // Propagate neural observe_prompt & commit_accepted errors
     neural.fail_observe = true;
     CHECK_FALSE(comp.observe_prompt(prompt).ok());
@@ -406,6 +413,10 @@ TEST_CASE("WP1.7 CompositeDrafter: Suffix Fast-Path Override & Neural Fallback D
     CompositeDrafter suffix_only(&sdr.value(), nullptr, CompositeDrafterConfig{4u, 2u});
     suffix_only.set_graphs_enabled(false);
     suffix_only.reset_graphs();
+    CHECK(suffix_only.host_fc_src_ptr() == nullptr);
+    CHECK(suffix_only.host_fc_stage_dst_ptr() == nullptr);
+    CHECK(suffix_only.host_fc_bytes() == 0u);
+    suffix_only.set_fc_staged_ready(true);
     CHECK(suffix_only.target_tap_layers().empty());
     CHECK(suffix_only.resident_vram_bytes() == 0u);
     CHECK_FALSE(suffix_only.is_evicted());

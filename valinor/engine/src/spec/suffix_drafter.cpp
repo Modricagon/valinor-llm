@@ -402,6 +402,24 @@ uint64_t CompositeDrafter::resident_vram_bytes() const noexcept {
     return (neural_ != nullptr) ? neural_->resident_vram_bytes() : 0u;
 }
 
+const void* CompositeDrafter::host_fc_src_ptr() const noexcept {
+    return (neural_ != nullptr) ? neural_->host_fc_src_ptr() : nullptr;
+}
+
+void* CompositeDrafter::host_fc_stage_dst_ptr() const noexcept {
+    return (neural_ != nullptr) ? neural_->host_fc_stage_dst_ptr() : nullptr;
+}
+
+uint64_t CompositeDrafter::host_fc_bytes() const noexcept {
+    return (neural_ != nullptr) ? neural_->host_fc_bytes() : 0u;
+}
+
+void CompositeDrafter::set_fc_staged_ready(bool ready) noexcept {
+    if (neural_ != nullptr) {
+        neural_->set_fc_staged_ready(ready);
+    }
+}
+
 void CompositeDrafter::set_graphs_enabled(bool enabled) noexcept {
     if (neural_ != nullptr) {
         neural_->set_graphs_enabled(enabled);

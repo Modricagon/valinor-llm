@@ -904,3 +904,30 @@ TEST_CASE("Real Muse-Glimmer GGUF header read-only smoke test (skips gracefully 
     CHECK_FALSE(sum.has_dropped_legacy_quants());
     CHECK_FALSE(sum.is_moe());
 }
+
+TEST_CASE("WP 1C.4 GGUF summary tracks DFlash2 selector_codebook_bytes and dflash_fc_bytes") {
+    TempDirGuard tmp("valinor_test_gguf_wp1c4");
+    RealFileSystem fs;
+
+    GgufBuilder b(3);
+    b.add_string("general.architecture", "dflash2");
+    b.add_scalar<uint32_t>("dflash2.block_count", GgufValueType::Uint32, 5);
+    b.add_scalar<uint32_t>("dflash2.embedding_length", GgufValueType::Uint32, 256);
+    b.add_tensor("fc.weight", {1280, 256}, GgufQuantType::Q4_K);
+    b.add_tensor("selector_predecessor.weight", {256, 128}, GgufQuantType::F16);
+    b.add_tensor("selector_successor.weight", {256, 128}, GgufQuantType::F16);
+    b.add_tensor("blk.0.attn_q.weight", {256, 256}, GgufQuantType::Q4_K);
+
+    const auto p = tmp.dir / "dflash2_meta.gguf";
+    REQUIRE(fs.write_all(p, b.build()).ok());
+
+    auto sum_res = read_gguf_summary(p);
+    REQUIRE(sum_res.ok());
+    const auto& sum = sum_res.value();
+    const uint64_t exp_fc   = (1280ULL / 256ULL) * 256ULL * 144ULL;
+    const uint64_t exp_sel  = 2ULL * 256ULL * 128ULL * 2ULL;
+    const uint64_t exp_attn = (256ULL / 256ULL) * 256ULL * 144ULL;
+    CHECK(sum.dflash_fc_bytes == exp_fc);
+    CHECK(sum.selector_codebook_bytes == exp_sel);
+    CHECK(sum.total_tensor_bytes == exp_fc + exp_sel + exp_attn);
+}

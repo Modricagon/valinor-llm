@@ -49,11 +49,13 @@ core::Status DenseFfnBlock::forward_local(
     uint32_t split_k_override,
     bench::RooflineProfiler* profiler,
     const kernels::GemmPeerPushF16* peer_push_f16,
-    const kernels::GemmPeerPushQ8* peer_push_q8) const {
+    const kernels::GemmPeerPushQ8* peer_push_q8,
+    void* down_gemm_scratch,
+    size_t down_gemm_scratch_bytes) const {
     return forward_local_with_weights(
         stream, weights_, x_norm_f16, ffn_hidden_f16, out_partial_f32,
         T, gemm_scratch, gemm_scratch_bytes, lora_hook, split_k_override, profiler,
-        peer_push_f16, peer_push_q8);
+        peer_push_f16, peer_push_q8, down_gemm_scratch, down_gemm_scratch_bytes);
 }
 
 core::Status DenseFfnBlock::forward_local_with_weights(
@@ -69,7 +71,9 @@ core::Status DenseFfnBlock::forward_local_with_weights(
     uint32_t split_k_override,
     bench::RooflineProfiler* profiler,
     const kernels::GemmPeerPushF16* peer_push_f16,
-    const kernels::GemmPeerPushQ8* peer_push_q8) const {
+    const kernels::GemmPeerPushQ8* peer_push_q8,
+    void* down_gemm_scratch,
+    size_t down_gemm_scratch_bytes) const {
     if (cfg_.hidden_size == 0u) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "DenseFfnBlock: hidden_size must be > 0");
     }
@@ -129,6 +133,8 @@ core::Status DenseFfnBlock::forward_local_with_weights(
 
     // 2. Row-parallel W_down -> FP32 partial (with optional fused BAR1 P2P epilogue!)
     {
+        void*  const eff_down_gs   = (down_gemm_scratch != nullptr) ? down_gemm_scratch : gemm_scratch;
+        size_t const eff_down_gs_b = (down_gemm_scratch != nullptr) ? down_gemm_scratch_bytes : gemm_scratch_bytes;
         bench::RooflineProfiler::ScopedGpuPhase prof(
             profiler, stream, bench::Phase::Gemm, w.W_down.total_bytes());
         if (lora_hook == nullptr && peer_push_f16 != nullptr) {
@@ -138,8 +144,8 @@ core::Status DenseFfnBlock::forward_local_with_weights(
                     ffn_hidden_f16,
                     out_partial_f32,
                     T,
-                    gemm_scratch,
-                    gemm_scratch_bytes,
+                    eff_down_gs,
+                    eff_down_gs_b,
                     *peer_push_f16,
                     false,
                     split_k_override); !st.ok()) {
@@ -152,8 +158,8 @@ core::Status DenseFfnBlock::forward_local_with_weights(
                     ffn_hidden_f16,
                     out_partial_f32,
                     T,
-                    gemm_scratch,
-                    gemm_scratch_bytes,
+                    eff_down_gs,
+                    eff_down_gs_b,
                     *peer_push_q8,
                     false,
                     split_k_override); !st.ok()) {
@@ -166,8 +172,8 @@ core::Status DenseFfnBlock::forward_local_with_weights(
                     ffn_hidden_f16,
                     out_partial_f32,
                     T,
-                    gemm_scratch,
-                    gemm_scratch_bytes,
+                    eff_down_gs,
+                    eff_down_gs_b,
                     false,
                     split_k_override); !st.ok()) {
                 return st;

@@ -53,7 +53,9 @@ public:
         uint32_t split_k_override = 0,
         bench::RooflineProfiler* profiler = nullptr,
         const kernels::GemmPeerPushF16* peer_push_f16 = nullptr,
-        const kernels::GemmPeerPushQ8* peer_push_q8 = nullptr) const;
+        const kernels::GemmPeerPushQ8* peer_push_q8 = nullptr,
+        void* down_gemm_scratch = nullptr,
+        size_t down_gemm_scratch_bytes = 0) const;
 
     [[nodiscard]] core::Status forward_local_with_weights(
         const runtime::HipStream& stream,
@@ -68,7 +70,9 @@ public:
         uint32_t split_k_override = 0,
         bench::RooflineProfiler* profiler = nullptr,
         const kernels::GemmPeerPushF16* peer_push_f16 = nullptr,
-        const kernels::GemmPeerPushQ8* peer_push_q8 = nullptr) const;
+        const kernels::GemmPeerPushQ8* peer_push_q8 = nullptr,
+        void* down_gemm_scratch = nullptr,
+        size_t down_gemm_scratch_bytes = 0) const;
 
     [[nodiscard]] static core::Status allreduce_output(
         runtime::TpWorld& tp_world,

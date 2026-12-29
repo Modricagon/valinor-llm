@@ -1862,3 +1862,185 @@ TEST_CASE("WP1C.2 GPU E2E: TP-Sharded 3-Layer DFlash2 (--tp-same-gpu N=2) Parity
     }
 #endif
 }
+
+TEST_CASE("WP 1C.4 Tight-VRAM DENSE_HOST_STREAM: Aliased Prefill Slab, Host Prefill Taps, Prefill-Slab Decode Staging, Host DFlash2 fc.weight, prefill_slice Evict & Bit-Exact Parity") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = spec_temp_dir();
+
+    const auto muse_path   = dir / "toy_muse_wp1c4.gguf";
+    const auto dflash_path = dir / "toy_dflash_wp1c4.gguf";
+    ToyMuseConfig mcfg{};
+    mcfg.swa_window = 32u;
+    mcfg.ffn_size   = 2048u; // ~560 KiB per FFN layer -> exceeds DynamicPool 2 MiB floor slack so decode staging MUST use prefill_slab!
+    REQUIRE(write_toy_muse_gguf(muse_path, mcfg).ok());
+    REQUIRE(write_toy_dflash2_gguf(dflash_path, ToyDFlash2Config{}).ok());
+
+    auto dspec           = read_dflash2_spec(dflash_path);
+    auto dyn_uncompacted = DFlash2Drafter::estimate_required_dynamic_pool_bytes(dflash_path, 1u, false, false, 512u);
+    auto dyn_compact     = DFlash2Drafter::estimate_required_dynamic_pool_bytes(dflash_path, 1u, false, true, 128u);
+    REQUIRE((dspec.ok() && dyn_uncompacted.ok() && dyn_compact.ok()));
+    CHECK(dyn_compact.value() < dyn_uncompacted.value()); // Host fc.weight + aliased workspace saves VRAM!
+
+    std::vector<int32_t> long_prompt(48);
+    for (size_t i = 0; i < long_prompt.size(); ++i) {
+        long_prompt[i] = static_cast<int32_t>((i * 17u + 5u) % 420u);
+    }
+    constexpr uint32_t kGenLen = 14u;
+
+    // 1. ALL_VRAM target-only reference greedy tokens (exact oracle)
+    MuseGlimmerRunner ref_runner;
+    EngineLoadConfig ref_cfg{};
+    ref_cfg.model_path    = muse_path;
+    ref_cfg.world         = WorldConfig::single_gpu(dev, arch);
+    ref_cfg.max_ctx       = 256u;
+    ref_cfg.enable_graphs = true;
+    REQUIRE(ref_runner.load(ref_cfg).ok());
+    const auto baseline = run_target_only_greedy(ref_runner, 0u, long_prompt, kGenLen);
+    REQUIRE(baseline.size() == kGenLen);
+
+    // 2. WP 1C.4 tight-VRAM stack: DynamicPool sized ONLY to fit DFlash2 (forcing decode staging
+    //    into idle prefill_slab!), host_embed=true, host_fc_weight=true, prefill taps in pinned RAM!
+    MuseGlimmerRunner runner;
+    EngineLoadConfig lcfg{};
+    lcfg.model_path                = muse_path;
+    lcfg.world                     = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx                   = 256u;
+    lcfg.max_prefill_chunk         = 32u;
+    lcfg.enable_graphs             = true;
+    lcfg.tap_layers                = dspec.value().target_layers;
+    lcfg.host_embed                = true;
+    lcfg.overflow_ffn_layers       = 2u;
+    lcfg.dense_stream_decode_mode  = DenseStreamDecodeMode::AsyncStaging;
+    lcfg.ubatch_fit_nkv            = true;
+    lcfg.spec_skip_prefill_taps    = true;
+    lcfg.spec_prefill_evict_tokens = 24u;
+    // Exact compact DynamicPool: fits DFlash2 OR 2-slot prefill staging, NEVER both simultaneously!
+    lcfg.dynamic_pool_bytes        = dyn_compact.value();
+    REQUIRE_MESSAGE(runner.load(lcfg).ok(), "WP 1C.4 tight-VRAM Muse load failed");
+    CHECK(runner.compact_dense_scratch_active());
+    CHECK(runner.decode_staging_slab_dev(0u) != nullptr);
+    CHECK(runner.decode_staging_slab_bytes(0u) > 0u);
+    CHECK(runner.prefill_tap_pinned_bytes(0u) > 0u);
+
+    DFlash2Drafter drafter;
+    DFlash2LoadConfig dlcfg{};
+    dlcfg.draft_path                 = dflash_path;
+    dlcfg.device_id                  = dev;
+    dlcfg.vram_arena                 = &runner.rank_arena(0u);
+    dlcfg.shared_token_embd          = runner.shared_token_embd(0u);
+    dlcfg.shared_lm_head             = runner.shared_lm_head(0u);
+    dlcfg.selector_codebooks_in_vram = false;
+    dlcfg.evict_for_prefill_enabled  = true;
+    dlcfg.enable_graphs              = true;
+    dlcfg.host_fc_weight             = true;
+    dlcfg.fc_stage_vram_ptr          = runner.decode_staging_slab_dev(0u);
+    dlcfg.fc_stage_vram_bytes        = runner.decode_staging_slab_bytes(0u);
+    dlcfg.max_ingest_tokens          = 128u;
+    REQUIRE_MESSAGE(drafter.load(dlcfg).ok(), "WP 1C.4 host_fc_weight DFlash2 load failed");
+    CHECK(drafter.stats().host_fc_bytes > 0u);
+    CHECK(drafter.host_fc_src_ptr() != nullptr);
+    CHECK(drafter.host_fc_stage_dst_ptr() == runner.decode_staging_slab_dev(0u));
+    const uint64_t initial_drafter_vram = drafter.resident_vram_bytes();
+    REQUIRE(initial_drafter_vram > 0u);
+
+    runner.set_drafter(&drafter);
+    runner.set_tree_config(TreeConfig{0.7f, 0.02f, 15u, 16u});
+
+    // 3. Test BOTH HIP Graphs ON and --no-graphs across 2 cycles (bit-exact parity + 0 leaks!)
+    for (bool graphs : {true, false}) {
+        CAPTURE(graphs);
+        runner.set_graphs_enabled(graphs);
+        drafter.set_graphs_enabled(graphs);
+        HotLoopGuard::reset_violation_count();
+
+        for (uint32_t cycle = 0u; cycle < 2u; ++cycle) {
+            runner.clear_kv();
+            const uint64_t ev_before  = drafter.stats().evictions;
+            const uint64_t res_before = drafter.stats().restorations;
+
+            MuseGlimmerRunner::GenerateOptions gopts{};
+            gopts.seq_id                    = cycle + 10u;
+            gopts.prompt_tokens             = long_prompt;
+            gopts.max_tokens                = kGenLen;
+            gopts.sampling.base.temperature = 0.0f;
+            gopts.use_prefix_cache          = false;
+            auto res = runner.generate(gopts);
+            REQUIRE_MESSAGE(res.ok(), res.status().to_string());
+
+            CHECK(res.value().tokens == baseline);
+            CHECK(drafter.stats().evictions == ev_before + 1u);
+            CHECK(drafter.stats().restorations == res_before + 1u);
+            CHECK_FALSE(drafter.is_evicted());
+            CHECK(drafter.resident_vram_bytes() == initial_drafter_vram);
+            CHECK(runner.staging_uses_prefill_slab(0u));
+            CHECK(runner.dense_staging_vram_bytes(0u) == 0u); // 0 DynamicPool bytes spent on decode staging!
+            CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == initial_drafter_vram);
+            CHECK(runner.telemetry().hot_loop_violations == 0u);
+        }
+    }
+
+    // 4. Test HTTP prefill_slice() path with --spec-prefill-evict + deferred restore + bit-exact parity!
+    {
+        runner.set_graphs_enabled(true);
+        drafter.set_graphs_enabled(true);
+        runner.clear_kv();
+        const uint64_t ev_before = drafter.stats().evictions;
+
+        SamplingConfig greedy{};
+        greedy.temperature = 0.0f;
+
+        uint32_t cursor = 0u;
+        int32_t  first_tok = -1;
+        while (cursor < long_prompt.size()) {
+            PrefillSliceRequest sreq{};
+            sreq.seq_id             = 42u;
+            sreq.full_prompt_tokens = long_prompt;
+            sreq.cursor             = cursor;
+            sreq.max_slice_tokens   = 24u;
+            sreq.sampling           = greedy;
+            sreq.capture_taps       = true;
+            sreq.use_prefix_cache   = false;
+            auto sres = runner.prefill_slice(sreq);
+            REQUIRE_MESSAGE(sres.ok(), sres.status().to_string());
+            CHECK(drafter.is_evicted());
+            cursor = sres.value().new_cursor;
+            if (sres.value().completed) {
+                first_tok = sres.value().next_token;
+            }
+        }
+        CHECK(drafter.stats().evictions == ev_before + 1u);
+        REQUIRE(first_tok == baseline[0]);
+
+        std::vector<int32_t> slice_gen = {first_tok};
+        const int32_t s0 = 0;
+        REQUIRE(drafter.commit_accepted(
+            std::span<const int32_t>(&first_tok, 1u), std::span<const int32_t>(&s0, 1u)).ok());
+        while (slice_gen.size() < kGenLen) {
+            auto sr = runner.speculative_step(42u, slice_gen.back(), greedy);
+            REQUIRE_MESSAGE(sr.ok(), sr.status().to_string());
+            for (uint32_t i = 0u; i < sr.value().accepted_count && slice_gen.size() < kGenLen; ++i) {
+                slice_gen.push_back(sr.value().accepted_tokens[i]);
+            }
+        }
+        CHECK(slice_gen == baseline);
+        CHECK_FALSE(drafter.is_evicted());
+        CHECK(runner.staging_uses_prefill_slab(0u));
+    }
+
+#if defined(VALINOR_ENGINE_BIN_PATH)
+    // 5. CLI smoke check for --host-drafter-fc and --no-host-drafter-fc
+    {
+        const std::filesystem::path cli_bin(VALINOR_ENGINE_BIN_PATH);
+        REQUIRE(std::filesystem::exists(cli_bin));
+        for (const char* fc_flag : {"--host-drafter-fc", "--no-host-drafter-fc"}) {
+            const std::string cmd = quote_arg(cli_bin) +
+                                    " --valinor-auto off -m " + quote_arg(muse_path) +
+                                    " -md " + quote_arg(dflash_path) +
+                                    " --host-embed --overflow-ffn-layers 2 --spec-prefill-evict 4 " + fc_flag +
+                                    " --prompt-ids 1,2,3,4,5,6 --max-tokens 8";
+            CHECK(run_cli_cmd(cmd) == 0);
+        }
+    }
+#endif
+}

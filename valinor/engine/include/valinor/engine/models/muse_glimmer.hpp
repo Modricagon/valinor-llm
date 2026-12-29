@@ -184,6 +184,23 @@ public:
                    ? ranks_[rank].host_ffn_pinned_.size_bytes()
                    : 0u;
     }
+    [[nodiscard]] void*                        decode_staging_slab_dev(uint32_t rank = 0u) const noexcept {
+        return (rank < ranks_.size()) ? ranks_[rank].prefill_slab_dev_ : nullptr;
+    }
+    [[nodiscard]] uint64_t                     decode_staging_slab_bytes(uint32_t rank = 0u) const noexcept {
+        return (rank < ranks_.size()) ? ranks_[rank].prefill_slab_bytes_ : 0u;
+    }
+    [[nodiscard]] bool                         compact_dense_scratch_active() const noexcept {
+        return !ranks_.empty() && ranks_[0].compact_dense_scratch;
+    }
+    [[nodiscard]] bool                         staging_uses_prefill_slab(uint32_t rank = 0u) const noexcept {
+        return (rank < ranks_.size()) && ranks_[rank].staging_uses_prefill_slab_;
+    }
+    [[nodiscard]] uint64_t                     prefill_tap_pinned_bytes(uint32_t rank = 0u) const noexcept {
+        return (rank < ranks_.size() && ranks_[rank].prefill_tap_pinned_.valid())
+                   ? ranks_[rank].prefill_tap_pinned_.size_bytes()
+                   : 0u;
+    }
 
     // Executes one complete speculative step inside HotLoopGuard:
     //   propose_tree -> optional XGrammar tree mask -> verify_tree(T=16 static HIP Graph) ->
@@ -314,10 +331,17 @@ private:
         void*                                   vtopk_scratch   = nullptr;
         size_t                                  vtopk_scratch_b = 0;
 
-        // Drafter tap buffers [max_decode_t, H] FP16 per configured tap layer
+        // Drafter tap buffers [max_decode_t or max_lm_t, H] FP16 per configured tap layer
         std::vector<void*>                      tap_bufs_f16;
         // Secondary pre-TTFT header tap buffers [max_lm_t, H] FP16 (rank 0 only, ~1 MiB total)
         std::vector<void*>                      header_tap_bufs_f16;
+        // Tight-VRAM compact scratch (WP 1C.4): prefill_slab disjoint from decode buffers + pinned prefill taps
+        bool                                    compact_dense_scratch = false;
+        void*                                   prefill_slab_dev_     = nullptr;
+        uint64_t                                prefill_slab_bytes_   = 0u;
+        runtime::DensePrefillSlabLayout         prefill_slab_layout_{};
+        runtime::HipPinnedBuffer                prefill_tap_pinned_{};
+        std::vector<void*>                      prefill_tap_bufs_f16;
 
         // Per-step dynamic metadata buffers (fixed static device ptrs + pinned staging)
         int32_t*                                active_tokens_dev  = nullptr; // [max_batch]
@@ -363,7 +387,42 @@ private:
         uint64_t                                staging_slot_stride_         = 0u;
         void*                                   staging_base_cached_         = nullptr;
         bool                                    prefetched_first_ov_         = false;
+        bool                                    staging_uses_prefill_slab_   = false;
+        bool                                    fc_staged_in_slot0_          = false;
+
+        [[nodiscard]] void* staging_slot_ptr(uint32_t slot) const noexcept {
+            if (staging_uses_prefill_slab_) {
+                return (slot == 0u) ? prefill_slab_dev_ : nullptr;
+            }
+            if (!staging_lease_.active() || slot >= staging_slots_) {
+                return nullptr;
+            }
+            return static_cast<uint8_t*>(staging_lease_.data()) +
+                   static_cast<uint64_t>(slot) * staging_slot_stride_;
+        }
     };
+
+    struct ActiveScratchView {
+        float* residual_f32    = nullptr;
+        float* loop_entry_f32  = nullptr;
+        void*  h_norm_f16      = nullptr;
+        void*  q_f16           = nullptr;
+        void*  k_f16           = nullptr;
+        void*  v_f16           = nullptr;
+        void*  gate_f16        = nullptr;
+        void*  attn_out_f16    = nullptr;
+        float* sublayer_f32    = nullptr;
+        void*  ffn_hidden_f16  = nullptr;
+        void*  attn_gs         = nullptr;
+        size_t attn_gs_b       = 0u;
+        void*  ffn_swiglu_gs   = nullptr;
+        size_t ffn_swiglu_gs_b = 0u;
+        void*  ffn_down_gs     = nullptr;
+        size_t ffn_down_gs_b   = 0u;
+        bool   use_prefill_taps = false;
+    };
+
+    [[nodiscard]] ActiveScratchView active_scratch_view(const RankState& rs, uint32_t T) const noexcept;
 
     struct SeqTokenHistory {
         std::vector<int32_t> tokens;
@@ -426,7 +485,7 @@ private:
         bool use_header_tap_bufs = false);
 
     [[nodiscard]] bool         use_async_staging_for_decode() const noexcept;
-    void                       ensure_staging_lease(RankState& rs) noexcept;
+    void                       ensure_staging_lease(RankState& rs, bool for_decode = false) noexcept;
     void                       release_staging_lease(RankState& rs) noexcept;
     [[nodiscard]] core::Status enqueue_overflow_ffn_h2d(RankState& rs, const OverflowFfnMeta& meta, uint32_t slot);
     [[nodiscard]] core::Status pre_prefetch_overflow_ffn_for_decode(RankState& rs);
@@ -441,7 +500,8 @@ private:
         RankState& rs,
         const runtime::HipStream& stream,
         size_t s,
-        uint32_t T);
+        uint32_t T,
+        const ActiveScratchView* sv_opt = nullptr);
     [[nodiscard]] core::Status record_single_gpu_batch_decode(
         RankState& rs,
         uint32_t B,
@@ -450,7 +510,8 @@ private:
     [[nodiscard]] core::Status inject_image_embeddings_after_lookup(
         RankState& rs,
         const runtime::HipStream& stream,
-        uint32_t T);
+        uint32_t T,
+        float* residual_override = nullptr);
     [[nodiscard]] bool uses_muse_embed_norm() const noexcept {
         return flavor_ == DenseArchFlavor::MuseGlimmer;
     }
@@ -519,17 +580,20 @@ private:
     uint64_t                                    total_active_weight_bytes_ = 0u;
     std::vector<uint32_t>                       grammar_mask_scratch_;
     void clear_pending_taps() noexcept {
-        pending_prefill_tap_tokens_ = 0u;
-        pending_prefill_tap_seq_id_ = 0u;
-        pending_header_tap_count_   = 0u;
-        pending_header_tap_seq_id_  = 0u;
-        pending_drafter_restore_    = false;
+        pending_prefill_tap_tokens_    = 0u;
+        pending_prefill_tap_seq_id_    = 0u;
+        pending_prefill_tap_uses_host_ = false;
+        pending_header_tap_count_      = 0u;
+        pending_header_tap_seq_id_     = 0u;
+        pending_drafter_restore_       = false;
     }
 
     std::vector<const void*>                    rank0_tap_ptrs_cache_;
+    std::vector<const void*>                    rank0_prefill_tap_ptrs_cache_;
     std::vector<const void*>                    rank0_header_tap_ptrs_cache_;
-    uint32_t                                    pending_prefill_tap_tokens_ = 0u;
-    uint32_t                                    pending_prefill_tap_seq_id_ = 0u;
+    uint32_t                                    pending_prefill_tap_tokens_    = 0u;
+    uint32_t                                    pending_prefill_tap_seq_id_    = 0u;
+    bool                                        pending_prefill_tap_uses_host_ = false;
     uint32_t                                    pending_header_tap_count_   = 0u;
     uint32_t                                    pending_header_tap_seq_id_  = 0u;
     std::array<int32_t, DraftTree::kMaxNodes>   pending_header_tap_slots_{};

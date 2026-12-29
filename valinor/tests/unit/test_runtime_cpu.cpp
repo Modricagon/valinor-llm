@@ -545,6 +545,49 @@ TEST_CASE("VRAM enums, alignment helpers, BumpLedger, and PrefillScratchConfig")
         CHECK_FALSE(m52_9[0]);
         CHECK(std::count(m52_9.begin(), m52_9.end(), true) == 9);
     }
+
+    // WP 1C.4: DensePrefillSlabLayout dead-liveness aliasing invariants
+    {
+        // Muse-Glimmer 30B dims at ub=2048: Region 0 (52 MiB) + Region 1 (39.01 MiB) +
+        // Region 2 (78 MiB) + Region 3 (52 MiB) == 221.01 MiB (>= 213.89 MiB single FFN layer!)
+        const auto lo = compute_dense_prefill_slab_layout(2048u, 6656u, 4096u, 512u, 19968u, false);
+        CHECK(lo.residual_off == 0u);
+        CHECK(lo.loop_entry_off == 0u);
+        CHECK((lo.h_norm_off % 256u) == 0u);
+        CHECK((lo.ffn_hidden_off % 256u) == 0u);
+        CHECK((lo.attn_fp8_scratch_off % 256u) == 0u);
+        CHECK((lo.sublayer_off % 256u) == 0u);
+        CHECK((lo.total_bytes % 256u) == 0u);
+        CHECK(lo.h_norm_off == lo.wdown_fp8_scratch_off);
+        CHECK(lo.sublayer_off == lo.swiglu_fp8_scratch_off);
+        CHECK(lo.ffn_hidden_off == lo.q_off);
+        // Region disjointness
+        CHECK(lo.h_norm_off >= 2048ULL * 6656ULL * sizeof(float));
+        CHECK(lo.ffn_hidden_off >= lo.h_norm_off + lo.wdown_fp8_scratch_b);
+        CHECK(lo.attn_fp8_scratch_off >= lo.attn_out_off + 2048ULL * 4096ULL * sizeof(uint16_t));
+        CHECK(lo.sublayer_off >= lo.ffn_hidden_off + 2048ULL * 19968ULL * sizeof(uint16_t));
+        CHECK(lo.sublayer_off >= lo.attn_fp8_scratch_off + lo.attn_fp8_scratch_b);
+        CHECK(lo.total_bytes >= lo.sublayer_off + lo.swiglu_fp8_scratch_b);
+        // Scratch capacities satisfy FP8 activation quant requirements
+        CHECK(lo.wdown_fp8_scratch_b >= 2048ULL * 19968ULL + 2048ULL * sizeof(float));
+        CHECK(lo.attn_fp8_scratch_b >= 2048ULL * 6656ULL + 2048ULL * sizeof(float));
+        CHECK(lo.swiglu_fp8_scratch_b >= 2048ULL * 6656ULL + 2048ULL * sizeof(float));
+        // Compact total fits in ~221.01 MiB (reclaiming ~131 MiB vs unaliased prefill scratch!)
+        CHECK(lo.total_bytes >= 214ULL * 1024ULL * 1024ULL);
+        CHECK(lo.total_bytes <= 223ULL * 1024ULL * 1024ULL);
+
+        // With needs_loop_entry_save == true: adds dedicated loop_entry_f32 inside Region 0
+        const auto lo_loop = compute_dense_prefill_slab_layout(2048u, 6656u, 4096u, 512u, 19968u, true);
+        CHECK(lo_loop.loop_entry_off == lo.h_norm_off);
+        CHECK(lo_loop.h_norm_off > lo_loop.loop_entry_off);
+        CHECK(lo_loop.total_bytes == lo.total_bytes + lo.h_norm_off);
+
+        // Edge case: zero dims clamped safely & Q > H branch
+        const auto lo_zero = compute_dense_prefill_slab_layout(0u, 0u, 0u, 0u, 0u, false);
+        CHECK(lo_zero.total_bytes > 0u);
+        const auto lo_qgt = compute_dense_prefill_slab_layout(64u, 256u, 512u, 128u, 512u, false);
+        CHECK(lo_qgt.attn_fp8_scratch_b >= 64ULL * 512ULL + 64ULL * sizeof(float));
+    }
 }
 
 TEST_CASE("DynamicPoolLedger fragmentation, coalescing, priority/LRU eviction, and DynamicLease RAII") {

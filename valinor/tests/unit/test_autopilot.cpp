@@ -309,7 +309,7 @@ TEST_CASE("Autopilot matrix: 55+ synthetic hardware profiles across VRAM, RAM, N
         CHECK(p.n_batch == 2048);
         CHECK(p.ubatch_fit_nkv);
         CHECK(p.spec_skip_prefill_taps);
-        CHECK(p.spec_prefill_evict_tokens == 16384);
+        CHECK(p.spec_prefill_evict_tokens == 2048);
         ++profile_count;
     }
     {
@@ -1691,7 +1691,7 @@ TEST_CASE("Autopilot exhaustive CLI/Env parser, enum helpers, rescue nudge, draf
 }
 
 TEST_CASE("WP 1B.2 Autopilot DENSE_HOST_STREAM, dynamic prefill reclamation & CLI/Env overrides") {
-    // 1. 16 GiB Windows RX 9070 XT + Muse Q4_K + DFlash2 with real embed_bytes/ffn_dense_bytes
+    // 1. 16 GiB Windows RX 9070 XT + Muse Q4_K + DFlash2 with real embed_bytes/ffn_dense_bytes/drafter metadata
     {
         AutopilotInput in;
         in.hw    = make_hw(true, 64, 54, {make_gpu(0, 120001, 16191, 2, 15419)});
@@ -1699,37 +1699,51 @@ TEST_CASE("WP 1B.2 Autopilot DENSE_HOST_STREAM, dynamic prefill reclamation & CL
         in.model.embed_bytes     = 722ULL * kMiB;
         in.model.ffn_dense_bytes = 52ULL * 214ULL * kMiB;
         in.drafter               = make_dflash2_draft(1783ULL * kMiB);
+        in.drafter->selector_codebook_bytes = 395ULL * kMiB;
+        in.drafter->dflash_fc_bytes         = 121ULL * kMiB;
 
         const auto p = plan_autopilot(in);
         REQUIRE(p.supported);
         CHECK(p.host_arena_mode == HostArenaMode::DenseHostStream);
         CHECK(p.host_embed);
-        CHECK(p.host_stream_ffn_layers >= 7u);
-        CHECK(p.host_stream_ffn_layers <= 12u);
-        CHECK(p.dynamic_pool_bytes > 1783ULL * kMiB);
+        CHECK(p.host_drafter_fc);
+        CHECK(p.prefill_slab_decode_staging);
+        CHECK(p.host_stream_ffn_layers <= 7u);
+        CHECK(p.host_stream_ffn_layers >= 4u);
+        CHECK(p.dynamic_pool_bytes > 1000ULL * kMiB);
         CHECK(p.draft_kind == DraftKind::DFlash2);
         CHECK(p.n_ctx == 32768);
         CHECK(p.n_batch == 2048);
-        CHECK(p.kv_k_dtype == KvDtype::Q8);
         CHECK(p.kv_v_dtype == KvDtype::Q4);
         CHECK(p.ubatch_fit_nkv);
         CHECK(p.spec_skip_prefill_taps);
-        CHECK(p.spec_prefill_evict_tokens == 16384);
+        CHECK(p.spec_prefill_evict_tokens == 2048);
 
         const std::string text = format_autopilot_plan_text(p);
         CHECK(text.find("DENSE_HOST_STREAM") != std::string::npos);
         CHECK(text.find("host_embed=on") != std::string::npos);
+        CHECK(text.find("host_drafter_fc=on") != std::string::npos);
+        CHECK(text.find("prefill_slab_staging=on") != std::string::npos);
         CHECK(text.find("overflow_ffn=") != std::string::npos);
         CHECK(text.find("dynamic_pool=") != std::string::npos);
+        CHECK(text.find("VRAM Zones") != std::string::npos);
 
         auto j = nlohmann::json::parse(format_autopilot_plan_json(p));
         CHECK(j["host_arena_mode"] == "DENSE_HOST_STREAM");
         CHECK(j["host_embed"] == true);
+        CHECK(j["host_drafter_fc"] == true);
+        CHECK(j["prefill_slab_decode_staging"] == true);
         CHECK(j["host_stream_ffn_layers"] == p.host_stream_ffn_layers);
         CHECK(j["dynamic_pool_bytes"] == p.dynamic_pool_bytes);
         CHECK(j["ubatch_fit_nkv"] == true);
         CHECK(j["spec_skip_prefill_taps"] == true);
-        CHECK(j["spec_prefill_evict_tokens"] == 16384);
+        CHECK(j["spec_prefill_evict_tokens"] == 2048);
+        const uint64_t j_total_mib =
+            j["planned_static_weights_mib"].get<uint64_t>() +
+            j["planned_state_kv_mib"].get<uint64_t>() +
+            j["planned_scratch_mib"].get<uint64_t>() +
+            j["planned_dynamic_pool_mib"].get<uint64_t>();
+        CHECK(j_total_mib < 15419u);
     }
 
     // 2. 16 GiB Windows RX 9070 XT + Muse Q4_K standalone (no drafter): host_embed alone suffices (K == 0!)
@@ -2287,6 +2301,203 @@ TEST_CASE("Autopilot: gfx12_native_wmma mode parser, auto selection, CLI/Env pre
         in11.overrides = parse_user_overrides({}, off_env);
         const auto p11 = plan_autopilot(in11);
         CHECK(p11.gfx12_native_wmma == false);
+    }
+}
+
+TEST_CASE("WP 1C.4 Autopilot 16 GiB DENSE_HOST_STREAM Layer Minimization (K <= 7), host_drafter_fc, q6/q4 & Override Precedence") {
+    // Realistic RX 9070 XT 16 GiB Windows 11 + Muse-Glimmer-1.5-30B-INT4-Q4_K + DFlash2 Q4_K
+    auto make_real_muse = []() {
+        GgufModelSummary m = make_muse_q4k();
+        m.embedding_length       = 6656;
+        m.feed_forward_length    = 19968;
+        m.head_count             = 32;
+        m.head_count_kv          = 2;
+        m.key_length             = 128;
+        m.sliding_window         = 2048;
+        m.vocab_size             = 202048;
+        m.dense_bytes            = 14947ULL * kMiB; // Exact Muse-Glimmer-1.5-30B-INT4-Q4_K weight sum
+        m.total_tensor_bytes     = 14947ULL * kMiB;
+        m.embed_bytes            = 722ULL * kMiB;
+        m.ffn_dense_bytes        = 11122ULL * kMiB; // 52 * 213.89 MiB
+        return m;
+    };
+    auto make_real_dflash = []() {
+        GgufModelSummary d = make_dflash2_draft(1984ULL * kMiB); // Exact dflash-Muse-Q4_K tensor sum
+        d.block_count             = 5;
+        d.selector_codebook_bytes = 395ULL * kMiB;
+        d.dflash_fc_bytes         = 121ULL * kMiB;
+        return d;
+    };
+
+    const auto win_rx9070 = make_hw(true, 64, 54, {make_gpu(0, 120001, 16191, 2, 15419)});
+
+    // 1. Default Autopilot minimizes offloaded FFN layers from 10 down to K == 6 (<= 7!) with 0 WDDM spill
+    {
+        AutopilotInput in;
+        in.hw      = win_rx9070;
+        in.model   = make_real_muse();
+        in.drafter = make_real_dflash();
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.host_arena_mode == HostArenaMode::DenseHostStream);
+        CHECK(p.host_stream_ffn_layers == 6u);
+        CHECK(p.host_embed);
+        CHECK(p.host_drafter_fc);
+        CHECK(p.src_host_drafter_fc == SettingSource::Autopilot);
+        CHECK(p.prefill_slab_decode_staging);
+        CHECK(p.kv_k_dtype == KvDtype::Q6);
+        CHECK(p.kv_v_dtype == KvDtype::Q4);
+        CHECK(p.spec_prefill_evict_tokens == 2048);
+        CHECK(p.n_ctx == 32768);
+        CHECK(p.n_ubatch == 2048);
+        const double total_planned = p.planned_static_weights_mib + p.planned_state_kv_mib +
+                                     p.planned_scratch_mib + p.planned_dynamic_pool_mib;
+        CHECK(total_planned <= 15419.0 - 450.0);
+        CHECK(p.planned_static_weights_mib > 12000.0);
+        CHECK(p.planned_state_kv_mib > 150.0);
+        CHECK(p.planned_scratch_mib > 200.0);
+        CHECK(p.planned_dynamic_pool_mib > 1400.0);
+    }
+
+    // 2. Explicit -ctk q8 override is respected (does NOT silently downgrade to q6!)
+    {
+        MockEnv env;
+        AutopilotInput in;
+        in.hw        = win_rx9070;
+        in.model     = make_real_muse();
+        in.drafter   = make_real_dflash();
+        in.overrides = parse_user_overrides({"-ctk", "q8"}, env);
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.kv_k_dtype == KvDtype::Q8);
+        CHECK(p.src_kv_k == SettingSource::Cli);
+        CHECK(p.host_stream_ffn_layers == 7u);
+    }
+
+    // 3. Explicit --no-host-drafter-fc / VALINOR_HOST_DRAFTER_FC=0 vs CLI --host-drafter-fc precedence
+    {
+        MockEnv env;
+        env.vars["VALINOR_HOST_DRAFTER_FC"] = "0";
+        const auto ov_env = parse_user_overrides({}, env);
+        REQUIRE(ov_env.host_drafter_fc.has_value());
+        CHECK(*ov_env.host_drafter_fc == false);
+        CHECK(ov_env.src_host_drafter_fc == SettingSource::Env);
+
+        AutopilotInput in_env;
+        in_env.hw        = win_rx9070;
+        in_env.model     = make_real_muse();
+        in_env.drafter   = make_real_dflash();
+        in_env.overrides = ov_env;
+        const auto p_env = plan_autopilot(in_env);
+        REQUIRE(p_env.supported);
+        CHECK_FALSE(p_env.host_drafter_fc);
+        CHECK(p_env.src_host_drafter_fc == SettingSource::Env);
+        CHECK(p_env.host_stream_ffn_layers == 7u);
+
+        // CLI --host-drafter-fc overrides env=0
+        const auto ov_cli = parse_user_overrides({"--host-drafter-fc"}, env);
+        REQUIRE(ov_cli.host_drafter_fc.has_value());
+        CHECK(*ov_cli.host_drafter_fc == true);
+        CHECK(ov_cli.src_host_drafter_fc == SettingSource::Cli);
+        AutopilotInput in_cli = in_env;
+        in_cli.overrides = ov_cli;
+        const auto p_cli = plan_autopilot(in_cli);
+        REQUIRE(p_cli.supported);
+        CHECK(p_cli.host_drafter_fc);
+        CHECK(p_cli.src_host_drafter_fc == SettingSource::Cli);
+        CHECK(p_cli.host_stream_ffn_layers == 6u);
+
+        // CLI --no-host-drafter-fc overrides env=1
+        env.vars["VALINOR_HOST_DRAFTER_FC"] = "1";
+        const auto ov_no = parse_user_overrides({"--no-host-drafter-fc"}, env);
+        REQUIRE(ov_no.host_drafter_fc.has_value());
+        CHECK(*ov_no.host_drafter_fc == false);
+        CHECK(ov_no.src_host_drafter_fc == SettingSource::Cli);
+    }
+
+    // 4. Explicit --spec-prefill-evict 0 disables prefill_slab_decode_staging (sums drafter + 2-slot staging!)
+    {
+        MockEnv env;
+        AutopilotInput in;
+        in.hw        = win_rx9070;
+        in.model     = make_real_muse();
+        in.drafter   = make_real_dflash();
+        in.overrides = parse_user_overrides({"--spec-prefill-evict", "0"}, env);
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK_FALSE(p.prefill_slab_decode_staging);
+        CHECK(p.spec_prefill_evict_tokens == 0);
+        CHECK(p.host_stream_ffn_layers >= 8u);
+    }
+
+    // 5. Explicit --no-host-embed keeps embed in VRAM and increases K to stay inside LocalBudget
+    {
+        MockEnv env;
+        AutopilotInput in;
+        in.hw        = win_rx9070;
+        in.model     = make_real_muse();
+        in.drafter   = make_real_dflash();
+        in.overrides = parse_user_overrides({"--no-host-embed"}, env);
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK_FALSE(p.host_embed);
+        CHECK(p.host_stream_ffn_layers >= 9u);
+    }
+
+    // 6. Linux 16 GiB tight-VRAM uses 384 MiB driver safety & covers F16/Fp8/Q5 explicit KV branches
+    {
+        MockEnv env;
+        AutopilotInput in;
+        in.hw      = make_hw(false, 64, 58, {make_gpu(0, 120001, 16384, 256)});
+        in.model   = make_real_muse();
+        in.drafter = make_real_dflash();
+        for (const char* kv_str : {"f16", "fp8", "q5"}) {
+            in.overrides = parse_user_overrides({"-ctk", kv_str, "-ctv", kv_str}, env);
+            const auto p = plan_autopilot(in);
+            REQUIRE(p.supported);
+            CHECK(p.host_arena_mode == HostArenaMode::DenseHostStream);
+            CHECK(p.host_stream_ffn_layers <= 9u);
+        }
+    }
+
+    // 7. 20 GiB Linux 1x & 2x TP NEVER activate host_embed, host_drafter_fc, or prefill_slab_decode_staging
+    {
+        AutopilotInput in1;
+        in1.hw      = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256)});
+        in1.model   = make_real_muse();
+        in1.drafter = make_real_dflash();
+        const auto p1 = plan_autopilot(in1);
+        REQUIRE(p1.supported);
+        CHECK(p1.host_arena_mode == HostArenaMode::AllVram);
+        CHECK_FALSE(p1.host_embed);
+        CHECK_FALSE(p1.host_drafter_fc);
+        CHECK_FALSE(p1.prefill_slab_decode_staging);
+        CHECK(p1.host_stream_ffn_layers == 0u);
+
+        AutopilotInput in2 = in1;
+        in2.hw = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256), make_gpu(1, 110000, 20480, 256)});
+        const auto p2 = plan_autopilot(in2);
+        REQUIRE(p2.supported);
+        CHECK(p2.host_arena_mode == HostArenaMode::AllVram);
+        CHECK_FALSE(p2.host_embed);
+        CHECK_FALSE(p2.host_drafter_fc);
+        CHECK_FALSE(p2.prefill_slab_decode_staging);
+        CHECK(p2.host_stream_ffn_layers == 0u);
+    }
+
+    // 8. --valinor-auto off still honors explicit --host-drafter-fc
+    {
+        MockEnv off_env;
+        off_env.vars["VALINOR_AUTO"] = "0";
+        AutopilotInput in;
+        in.hw        = win_rx9070;
+        in.model     = make_real_muse();
+        in.drafter   = make_real_dflash();
+        in.overrides = parse_user_overrides({"--host-drafter-fc"}, off_env);
+        const auto p = plan_autopilot(in);
+        CHECK(p.autopilot_disabled);
+        CHECK(p.host_drafter_fc);
+        CHECK(p.src_host_drafter_fc == SettingSource::Cli);
     }
 }
 

@@ -184,6 +184,10 @@ struct DFlash2LoadConfig {
     float                   lm_logit_scale             = 1.0f;
     float                   lm_logit_softcap           = 0.0f;
     bool                    selector_codebooks_in_vram = false;   // Default false: 0 MiB VRAM via HipPinnedBuffer!
+    bool                    host_fc_weight             = false;   // Tight-VRAM (WP 1C.4): keep fc.weight in pinned host RAM (0 MiB VRAM!)
+    void*                   fc_stage_vram_ptr          = nullptr; // Optional idle VRAM slot (prefill_slab) for tail-overlapped W_fc H2D
+    uint64_t                fc_stage_vram_bytes        = 0u;
+    uint32_t                max_ingest_tokens          = 512u;    // Chunk cap for prefill tap ingestion (128 in tight-VRAM mode, 512 default)
     bool                    evict_for_prefill_enabled  = true;    // Keep pinned host weight shadow for DynamicPool eviction
     bool                    enable_graphs              = true;
     kernels::RopeMode       rope_mode                  = kernels::RopeMode::NeoX;
@@ -202,6 +206,7 @@ struct DFlash2Stats {
     uint64_t weights_vram_bytes     = 0u;
     uint64_t workspace_vram_bytes   = 0u;
     uint64_t host_codebook_bytes    = 0u;
+    uint64_t host_fc_bytes          = 0u;
 };
 
 class DFlash2Drafter final : public IDrafter {
@@ -217,7 +222,9 @@ public:
     [[nodiscard]] static core::Result<uint64_t> estimate_required_dynamic_pool_bytes(
         const std::filesystem::path& draft_path,
         uint32_t world_size = 1u,
-        bool tp_shard = false);
+        bool tp_shard = false,
+        bool host_fc_weight = false,
+        uint32_t max_ingest_tokens = 512u);
 
     [[nodiscard]] core::Status load(const DFlash2LoadConfig& cfg);
 
@@ -258,6 +265,11 @@ public:
 
     [[nodiscard]] bool     is_evicted() const noexcept override { return evicted_; }
     [[nodiscard]] uint64_t resident_vram_bytes() const noexcept override;
+
+    [[nodiscard]] const void* host_fc_src_ptr() const noexcept override;
+    [[nodiscard]] void*       host_fc_stage_dst_ptr() const noexcept override;
+    [[nodiscard]] uint64_t    host_fc_bytes() const noexcept override;
+    void                      set_fc_staged_ready(bool ready) noexcept override;
 
     void set_graphs_enabled(bool enabled) noexcept override;
     void reset_graphs() noexcept override;
@@ -478,6 +490,11 @@ private:
     runtime::DynamicLease         weights_lease_{};
     runtime::DynamicLease         workspace_lease_{};
     runtime::HipPinnedBuffer      weights_shadow_pinned_{};
+    runtime::HipPinnedBuffer      fc_weight_pinned_{};
+    uint64_t                      fc_weight_bytes_        = 0u;
+    bool                          host_fc_active_         = false;
+    bool                          fc_staged_ready_        = false;
+    uint32_t                      max_ingest_tokens_      = 512u;
 
     // Host-mapped (default, 0 MiB VRAM) or optional VRAM selector codebooks
     runtime::HipPinnedBuffer      pred_codebook_pinned_{};
@@ -503,6 +520,10 @@ private:
 
     // Bound runtime pointers (updated cleanly on load & restore_after_prefill!)
     kernels::WeightTensor         W_fc_{};
+    kernels::WeightTensor         W_fc_host_mapped_{};
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    kernels::WeightTensor         W_fc_staged_{};
+#endif
     const float*                  enc_output_norm_w_      = nullptr;
     const float*                  output_norm_w_          = nullptr;
     kernels::WeightTensor         W_selector_hidden_{};
@@ -519,6 +540,10 @@ private:
     void*                         concat_taps_f16_         = nullptr;
     float*                        ctx_f32_                 = nullptr;
     void*                         ctx_norm_f16_            = nullptr;
+    void*                         ingest_k_f16_            = nullptr;
+    void*                         ingest_v_f16_            = nullptr;
+    void*                         ingest_gemm_scratch_     = nullptr;
+    size_t                        ingest_gemm_scratch_b_   = 0u;
     float*                        res_a_f32_               = nullptr;
     float*                        res_b_f32_               = nullptr;
     void*                         h_norm_f16_              = nullptr;
