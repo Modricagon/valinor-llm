@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <sstream>
 #include <string>
 
@@ -225,6 +226,25 @@ core::Result<std::vector<uint8_t>> extract_anthropic_image_bytes(const nlohmann:
         "unsupported anthropic image source type: " + stype);
 }
 
+uint32_t parse_optional_max_tokens(
+    const nlohmann::json& body,
+    std::initializer_list<const char*> keys,
+    uint32_t min_nonneg) noexcept {
+    for (const char* key : keys) {
+        if (body.contains(key) && body[key].is_number_integer()) {
+            const int64_t val = body[key].get<int64_t>();
+            if (val < 0) {
+                return kUnlimitedMaxTokens;
+            }
+            const uint64_t uval = static_cast<uint64_t>(val);
+            const uint64_t lo   = static_cast<uint64_t>(min_nonneg);
+            const uint64_t hi   = static_cast<uint64_t>(kUnlimitedMaxTokens);
+            return static_cast<uint32_t>(std::clamp(uval, lo, hi));
+        }
+    }
+    return kUnlimitedMaxTokens;
+}
+
 } // namespace
 
 std::string_view model_state_name(ModelState state) noexcept {
@@ -282,13 +302,7 @@ core::Result<InferenceRequest> parse_openai_completions_request(
         return core::Status::Error(core::ErrorCode::InvalidArgument, "prompt must be a string or non-empty array");
     }
 
-    if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
-        req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, body["max_tokens"].get<int64_t>()));
-    } else if (body.contains("n_predict") && body["n_predict"].is_number_integer()) {
-        req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, body["n_predict"].get<int64_t>()));
-    } else {
-        req.max_tokens = 128u;
-    }
+    req.max_tokens = parse_optional_max_tokens(body, {"max_tokens", "n_predict"}, 0u);
 
     if (auto st = parse_common_sampling(body, req); !st.ok()) {
         return st;
@@ -367,13 +381,7 @@ core::Result<InferenceRequest> parse_openai_chat_request(
     if (body.contains("tool_choice") && body["tool_choice"].is_string()) {
         req.tool_choice = body["tool_choice"].get<std::string>();
     }
-    if (body.contains("max_completion_tokens") && body["max_completion_tokens"].is_number_integer()) {
-        req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, body["max_completion_tokens"].get<int64_t>()));
-    } else if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
-        req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, body["max_tokens"].get<int64_t>()));
-    } else {
-        req.max_tokens = 256u;
-    }
+    req.max_tokens = parse_optional_max_tokens(body, {"max_completion_tokens", "max_tokens", "n_predict"}, 0u);
 
     if (auto st = parse_common_sampling(body, req); !st.ok()) {
         return st;
@@ -404,11 +412,7 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
     req.reasoning_budget_tokens = defaults.reasoning_budget;
     apply_default_sampling(req.sampling, defaults);
 
-    if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
-        req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(1, body["max_tokens"].get<int64_t>()));
-    } else {
-        req.max_tokens = 256u;
-    }
+    req.max_tokens = parse_optional_max_tokens(body, {"max_tokens"}, 1u);
 
     nlohmann::ordered_json msgs = nlohmann::ordered_json::array();
 
@@ -735,11 +739,7 @@ core::Result<InferenceRequest> parse_openai_responses_request(
             return st;
         }
     }
-    if (body.contains("max_output_tokens") && body["max_output_tokens"].is_number_integer()) {
-        req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, body["max_output_tokens"].get<int64_t>()));
-    } else {
-        req.max_tokens = 256u;
-    }
+    req.max_tokens = parse_optional_max_tokens(body, {"max_output_tokens", "max_tokens"}, 0u);
 
     if (auto st = parse_common_sampling(body, req); !st.ok()) {
         return st;

@@ -5692,3 +5692,252 @@ TEST_CASE("Server CPU: SWA --cache-disk preserves prompt SWA tail across decode 
     std::error_code ec;
     std::filesystem::remove_all(swa_disk_dir, ec);
 }
+
+TEST_CASE("Hotfix: Omitted/null/-1 max_tokens defaults to kUnlimitedMaxTokens across all 4 endpoints without spurious TPM 429 or 256-token truncation") {
+    RuntimeConfigSnapshot defs{};
+
+    // 1. Default InferenceRequest::max_tokens is kUnlimitedMaxTokens
+    {
+        InferenceRequest def_req{};
+        CHECK(def_req.max_tokens == kUnlimitedMaxTokens);
+    }
+
+    // 2. /v1/completions: omitted, null, -1 -> kUnlimitedMaxTokens; 0 -> 0; n_predict fallback; precedence max_tokens > n_predict
+    {
+        auto r_omit = parse_openai_completions_request({{"prompt", "hi"}}, defs, "m");
+        REQUIRE(r_omit.ok());
+        CHECK(r_omit.value().max_tokens == kUnlimitedMaxTokens);
+
+        auto r_null = parse_openai_completions_request({{"prompt", "hi"}, {"max_tokens", nullptr}, {"n_predict", nullptr}}, defs, "m");
+        REQUIRE(r_null.ok());
+        CHECK(r_null.value().max_tokens == kUnlimitedMaxTokens);
+
+        auto r_neg = parse_openai_completions_request({{"prompt", "hi"}, {"max_tokens", -1}}, defs, "m");
+        REQUIRE(r_neg.ok());
+        CHECK(r_neg.value().max_tokens == kUnlimitedMaxTokens);
+
+        auto r_zero = parse_openai_completions_request({{"prompt", "hi"}, {"max_tokens", 0}}, defs, "m");
+        REQUIRE(r_zero.ok());
+        CHECK(r_zero.value().max_tokens == 0u);
+
+        auto r_npred = parse_openai_completions_request({{"prompt", "hi"}, {"n_predict", 42}}, defs, "m");
+        REQUIRE(r_npred.ok());
+        CHECK(r_npred.value().max_tokens == 42u);
+
+        auto r_prec = parse_openai_completions_request({{"prompt", "hi"}, {"max_tokens", 17}, {"n_predict", 99}}, defs, "m");
+        REQUIRE(r_prec.ok());
+        CHECK(r_prec.value().max_tokens == 17u);
+    }
+
+    // 3. /v1/chat/completions: omitted, null, -1 -> kUnlimitedMaxTokens; 0 -> 0; precedence max_completion_tokens > max_tokens > n_predict
+    {
+        const nlohmann::json msgs = nlohmann::json::array({{{"role", "user"}, {"content", "hi"}}});
+        auto r_omit = parse_openai_chat_request({{"messages", msgs}}, defs, "m");
+        REQUIRE(r_omit.ok());
+        CHECK(r_omit.value().max_tokens == kUnlimitedMaxTokens);
+
+        auto r_null = parse_openai_chat_request({{"messages", msgs}, {"max_completion_tokens", nullptr}, {"max_tokens", nullptr}, {"n_predict", nullptr}}, defs, "m");
+        REQUIRE(r_null.ok());
+        CHECK(r_null.value().max_tokens == kUnlimitedMaxTokens);
+
+        auto r_neg = parse_openai_chat_request({{"messages", msgs}, {"max_tokens", -1}}, defs, "m");
+        REQUIRE(r_neg.ok());
+        CHECK(r_neg.value().max_tokens == kUnlimitedMaxTokens);
+
+        auto r_zero = parse_openai_chat_request({{"messages", msgs}, {"max_tokens", 0}}, defs, "m");
+        REQUIRE(r_zero.ok());
+        CHECK(r_zero.value().max_tokens == 0u);
+
+        auto r_npred = parse_openai_chat_request({{"messages", msgs}, {"n_predict", 77}}, defs, "m");
+        REQUIRE(r_npred.ok());
+        CHECK(r_npred.value().max_tokens == 77u);
+
+        auto r_mct = parse_openai_chat_request({{"messages", msgs}, {"max_completion_tokens", 33}, {"max_tokens", 88}}, defs, "m");
+        REQUIRE(r_mct.ok());
+        CHECK(r_mct.value().max_tokens == 33u);
+    }
+
+    // 4. /v1/messages (Anthropic): omitted, null, -1 -> kUnlimitedMaxTokens; 0 -> clamped to min_nonneg=1; positive -> exact
+    {
+        const nlohmann::json msgs = nlohmann::json::array({{{"role", "user"}, {"content", "hi"}}});
+        auto r_omit = parse_anthropic_messages_request({{"messages", msgs}}, defs, "m");
+        REQUIRE(r_omit.ok());
+        CHECK(r_omit.value().max_tokens == kUnlimitedMaxTokens);
+
+        auto r_null = parse_anthropic_messages_request({{"messages", msgs}, {"max_tokens", nullptr}}, defs, "m");
+        REQUIRE(r_null.ok());
+        CHECK(r_null.value().max_tokens == kUnlimitedMaxTokens);
+
+        auto r_neg = parse_anthropic_messages_request({{"messages", msgs}, {"max_tokens", -1}}, defs, "m");
+        REQUIRE(r_neg.ok());
+        CHECK(r_neg.value().max_tokens == kUnlimitedMaxTokens);
+
+        auto r_zero = parse_anthropic_messages_request({{"messages", msgs}, {"max_tokens", 0}}, defs, "m");
+        REQUIRE(r_zero.ok());
+        CHECK(r_zero.value().max_tokens == 1u);
+
+        auto r_pos = parse_anthropic_messages_request({{"messages", msgs}, {"max_tokens", 512}}, defs, "m");
+        REQUIRE(r_pos.ok());
+        CHECK(r_pos.value().max_tokens == 512u);
+    }
+
+    // 5. /v1/responses: omitted, null, -1 -> kUnlimitedMaxTokens; 0 -> 0; precedence max_output_tokens > max_tokens
+    {
+        auto r_omit = parse_openai_responses_request({{"input", "hi"}}, defs, "m");
+        REQUIRE(r_omit.ok());
+        CHECK(r_omit.value().max_tokens == kUnlimitedMaxTokens);
+
+        auto r_null = parse_openai_responses_request({{"input", "hi"}, {"max_output_tokens", nullptr}, {"max_tokens", nullptr}}, defs, "m");
+        REQUIRE(r_null.ok());
+        CHECK(r_null.value().max_tokens == kUnlimitedMaxTokens);
+
+        auto r_neg = parse_openai_responses_request({{"input", "hi"}, {"max_output_tokens", -1}}, defs, "m");
+        REQUIRE(r_neg.ok());
+        CHECK(r_neg.value().max_tokens == kUnlimitedMaxTokens);
+
+        auto r_zero = parse_openai_responses_request({{"input", "hi"}, {"max_output_tokens", 0}}, defs, "m");
+        REQUIRE(r_zero.ok());
+        CHECK(r_zero.value().max_tokens == 0u);
+
+        auto r_fb = parse_openai_responses_request({{"input", "hi"}, {"max_tokens", 64}}, defs, "m");
+        REQUIRE(r_fb.ok());
+        CHECK(r_fb.value().max_tokens == 64u);
+
+        auto r_prec = parse_openai_responses_request({{"input", "hi"}, {"max_output_tokens", 21}, {"max_tokens", 64}}, defs, "m");
+        REQUIRE(r_prec.ok());
+        CHECK(r_prec.value().max_tokens == 21u);
+    }
+
+    // 6. Live HTTP server: omitted max_tokens generates > 256 tokens cleanly to "stop" AND does not trigger spurious TPM 429!
+    {
+        auto srv = start_cpu_server("unlimited_max_tokens", /*attach_drafter=*/false, /*enable_grammar=*/false);
+        // Set a modest TPM quota (10000) that accepts quota_est=4096 but would reject UINT32_MAX!
+        write_text_file(srv->key_file, "sk-unlim # tpm_user tpm=10000\n");
+        const httplib::Headers auth{{"Authorization", "Bearer sk-unlim"}};
+
+        // Script 320 non-EOS tokens followed by EOS so an old 256-token default would truncate with finish_reason="length"!
+        std::string long_reply(320u, 'a');
+        srv->runner_raw->set_scripted_tokens(encode_script(long_reply));
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(30);
+
+        auto r_chat = cli.Post(
+            "/v1/chat/completions",
+            auth,
+            R"({"model":"Mock-Muse-CPU","messages":[{"role":"user","content":"long reply"}],"temperature":0.0})",
+            "application/json");
+        REQUIRE(r_chat != nullptr);
+        CHECK(r_chat->status == 200);
+        const auto jc = nlohmann::json::parse(r_chat->body);
+        CHECK(jc["choices"][0]["finish_reason"] == "stop");
+        CHECK(jc["usage"]["completion_tokens"].get<uint32_t>() >= 320u);
+
+        // Also confirm omitted max_tokens passes TPM quota cleanly across /v1/completions, /v1/messages, /v1/responses
+        srv->runner_raw->set_scripted_tokens(encode_script("ok"));
+        auto r_cmpl = cli.Post("/v1/completions", auth, R"({"model":"Mock-Muse-CPU","prompt":"hi"})", "application/json");
+        REQUIRE(r_cmpl != nullptr);
+        CHECK(r_cmpl->status == 200);
+
+        auto r_anth = cli.Post("/v1/messages", auth, R"({"model":"Mock-Muse-CPU","messages":[{"role":"user","content":"hi"}]})", "application/json");
+        REQUIRE(r_anth != nullptr);
+        CHECK(r_anth->status == 200);
+
+        auto r_resp = cli.Post("/v1/responses", auth, R"({"model":"Mock-Muse-CPU","input":"hi"})", "application/json");
+        REQUIRE(r_resp != nullptr);
+        CHECK(r_resp->status == 200);
+    }
+
+    // 7. Additional protocol parser edge-branch checks (non-int loop_count, malformed image/content/system/stop shapes)
+    {
+        CHECK_FALSE(parse_openai_completions_request({{"prompt", "hi"}, {"loop_count", "bad"}}, defs, "m").ok());
+        CHECK_FALSE(parse_openai_completions_request({{"prompt", "hi"}, {"valinor", {{"loop_count", "bad"}}}}, defs, "m").ok());
+        CHECK(parse_openai_completions_request({{"prompt", "hi"}, {"valinor", nlohmann::json::object()}}, defs, "m").ok());
+        CHECK(parse_openai_completions_request({{"prompt", "hi"}, {"valinor", {{"loop_count", nullptr}}}}, defs, "m").ok());
+        CHECK(parse_openai_completions_request({{"prompt", "hi"}, {"valinor", nullptr}}, defs, "m").ok());
+        CHECK_FALSE(parse_openai_completions_request({{"prompt", "hi"}, {"valinor", 42}}, defs, "m").ok());
+        CHECK(parse_openai_completions_request({{"prompt", "hi"}, {"stop", 42}, {"logit_bias", 42}}, defs, "m").ok());
+        CHECK(parse_openai_completions_request({{"prompt", nlohmann::json::array()}}, defs, "m").ok() == false);
+        CHECK(parse_openai_completions_request({{"prompt", "hi"}, {"response_format", {{"type", "json_schema"}, {"json_schema", 42}}}}, defs, "m").ok() == false);
+        CHECK(parse_openai_completions_request({{"prompt", "hi"}, {"response_format", {{"type", "json_schema"}, {"json_schema", {{"schema", 42}}}}}}, defs, "m").ok() == false);
+        CHECK(parse_openai_completions_request({{"prompt", "hi"}, {"response_format", {{"type", "json_schema"}, {"schema", 42}}}}, defs, "m").ok() == false);
+        CHECK(parse_openai_completions_request({{"prompt", "hi"}, {"json_schema", 42}}, defs, "m").ok());
+
+        CHECK_FALSE(parse_openai_chat_request({{"messages", "not_array"}}, defs, "m").ok());
+        CHECK(parse_openai_chat_request({
+            {"messages", nlohmann::json::array({
+                42,
+                {{"role", "user"}},
+                {{"role", "user"}, {"content", nlohmann::json::array({
+                    42,
+                    {{"type", "text"}, {"text", "hi"}},
+                })}},
+            })},
+            {"reasoning_budget", "bad"},
+        }, defs, "m").ok());
+        CHECK_FALSE(parse_openai_chat_request({
+            {"messages", nlohmann::json::array({
+                {{"role", "user"}, {"content", nlohmann::json::array({{{"type", "input_image"}, {"image_url", 42}}})}},
+            })},
+        }, defs, "m").ok());
+        CHECK_FALSE(parse_openai_chat_request({
+            {"messages", nlohmann::json::array({
+                {{"role", "user"}, {"content", nlohmann::json::array({{{"type", "image"}, {"image_url", {{"url", 42}}}}})}},
+            })},
+        }, defs, "m").ok());
+        CHECK_FALSE(parse_openai_chat_request({
+            {"messages", nlohmann::json::array({
+                {{"role", "user"}, {"content", nlohmann::json::array({{{"type", "image"}, {"image_url", nlohmann::json::object()}}})}},
+            })},
+        }, defs, "m").ok());
+        CHECK_FALSE(parse_openai_chat_request({
+            {"messages", nlohmann::json::array({
+                {{"role", "user"}, {"content", nlohmann::json::array({{{"type", "image"}, {"url", 42}}})}},
+            })},
+        }, defs, "m").ok());
+
+        CHECK_FALSE(parse_anthropic_messages_request({{"messages", "bad"}}, defs, "m").ok());
+        CHECK(parse_anthropic_messages_request({
+            {"system", 42},
+            {"messages", nlohmann::json::array({{{"role", "user"}}})},
+        }, defs, "m").ok());
+        CHECK(parse_anthropic_messages_request({
+            {"system", nlohmann::json::array({
+                {{"type", "text"}, {"cache_control", 42}},
+                {{"type", "text"}, {"cache_control", {{"type", "other"}}}, {"text", 42}},
+            })},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "ok"}}})},
+        }, defs, "m").ok());
+        CHECK_FALSE(parse_anthropic_messages_request({
+            {"messages", nlohmann::json::array({
+                {{"role", "user"}, {"content", nlohmann::json::array({{{"type", "image"}, {"source", {{"type", "base64"}}}}})}},
+            })},
+        }, defs, "m").ok());
+        CHECK_FALSE(parse_anthropic_messages_request({
+            {"messages", nlohmann::json::array({
+                {{"role", "user"}, {"content", nlohmann::json::array({{{"type", "image"}, {"source", {{"type", "base64"}, {"data", 42}}}}})}},
+            })},
+        }, defs, "m").ok());
+        CHECK_FALSE(parse_anthropic_messages_request({
+            {"messages", nlohmann::json::array({
+                {{"role", "user"}, {"content", nlohmann::json::array({{{"type", "image"}, {"source", {{"type", "url"}}}}})}},
+            })},
+        }, defs, "m").ok());
+        CHECK_FALSE(parse_anthropic_messages_request({
+            {"messages", nlohmann::json::array({
+                {{"role", "user"}, {"content", nlohmann::json::array({{{"type", "image"}, {"source", {{"type", "url"}, {"url", 42}}}}})}},
+            })},
+        }, defs, "m").ok());
+        CHECK_FALSE(parse_anthropic_messages_request({
+            {"messages", nlohmann::json::array({
+                {{"role", "user"}, {"content", nlohmann::json::array({{{"type", "image"}, {"source", {{"type", "url"}, {"url", "data:image/png;base64,!!!invalid!!!"}}}}})}},
+            })},
+        }, defs, "m").ok());
+        CHECK_FALSE(parse_anthropic_messages_request({
+            {"messages", nlohmann::json::array({
+                {{"role", "user"}, {"content", nlohmann::json::array({{{"type", "image"}, {"source", 42}}})}},
+            })},
+        }, defs, "m").ok());
+    }
+}

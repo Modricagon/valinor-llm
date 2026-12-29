@@ -288,6 +288,18 @@ struct QuantKernelOps {
 #if defined(VALINOR_QUANT_ENABLE_IQ6_K) && VALINOR_QUANT_ENABLE_IQ6_K
 [[nodiscard]] const QuantKernelOps* get_quant_ops_iq6_k() noexcept;
 #endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_1) && VALINOR_QUANT_ENABLE_Q4_1
+[[nodiscard]] const QuantKernelOps* get_quant_ops_q4_1() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_1) && VALINOR_QUANT_ENABLE_Q5_1
+[[nodiscard]] const QuantKernelOps* get_quant_ops_q5_1() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ1_S) && VALINOR_QUANT_ENABLE_IQ1_S
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq1_s() noexcept;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ1_M) && VALINOR_QUANT_ENABLE_IQ1_M
+[[nodiscard]] const QuantKernelOps* get_quant_ops_iq1_m() noexcept;
+#endif
 
 #endif // VALINOR_HAS_HIP
 

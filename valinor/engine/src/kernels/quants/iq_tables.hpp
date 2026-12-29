@@ -11,6 +11,9 @@ extern const uint64_t kGridIq2Xs[512];
 extern const uint64_t kGridIq2S[1024];
 extern const uint32_t kGridIq3Xxs[256];
 extern const uint32_t kGridIq3S[512];
+// Compact 4 KiB 2-bit-per-lane packed IQ1_S / IQ1_M codebook ({0,1,2} -> {-1,0,+1}).
+extern const uint16_t kGridIq1SPacked[2048];
+inline constexpr float kIq1SDelta = 0.125f;
 
 inline constexpr int8_t kValuesIq4Nl[16] = {
     -127, -104,  -83,  -65,  -49,  -35,  -22,  -10,    1,   13,   25,   38,   53,   69,   89,  113,

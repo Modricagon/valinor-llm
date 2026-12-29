@@ -502,6 +502,83 @@ SyntheticMatrix create_synthetic_matrix(
                     }
                     break;
                 }
+                case QuantId::Q4_1: {
+                    for (uint32_t b = 0; b < cols / 32u; ++b) {
+                        uint8_t* blk = row + static_cast<size_t>(b) * 20u;
+                        float d = (static_cast<int>(next_rng(rng) % 9u) + 1) * 0.006f * scale_mult;
+                        float m = (static_cast<int>(next_rng(rng) % 15u) - 7) * 0.015f * scale_mult;
+                        if (pattern == WeightPattern::NegativeOnly) {
+                            d = 0.001f;
+                            m = -0.05f;
+                        }
+                        put_le16(blk + 0, f32_to_f16(d));
+                        put_le16(blk + 2, f32_to_f16(m));
+                        for (uint32_t i = 4u; i < 20u; ++i) {
+                            blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                        }
+                    }
+                    break;
+                }
+                case QuantId::Q5_1: {
+                    for (uint32_t b = 0; b < cols / 32u; ++b) {
+                        uint8_t* blk = row + static_cast<size_t>(b) * 24u;
+                        float d = (static_cast<int>(next_rng(rng) % 9u) + 1) * 0.003f * scale_mult;
+                        float m = (static_cast<int>(next_rng(rng) % 15u) - 7) * 0.012f * scale_mult;
+                        if (pattern == WeightPattern::NegativeOnly) {
+                            d = 0.0005f;
+                            m = -0.04f;
+                        }
+                        put_le16(blk + 0, f32_to_f16(d));
+                        put_le16(blk + 2, f32_to_f16(m));
+                        for (uint32_t i = 4u; i < 24u; ++i) {
+                            blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                        }
+                    }
+                    break;
+                }
+                case QuantId::IQ1_S: {
+                    for (uint32_t b = 0; b < cols / 256u; ++b) {
+                        uint8_t* blk = row + static_cast<size_t>(b) * 50u;
+                        float d = (static_cast<int>(next_rng(rng) % 7u) + 1) * 0.004f * scale_mult;
+                        if (pattern == WeightPattern::NegativeOnly) {
+                            d = -std::abs(d);
+                        }
+                        put_le16(blk + 0, f32_to_f16(d));
+                        for (uint32_t i = 2u; i < 50u; ++i) {
+                            blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                        }
+                        if (pattern == WeightPattern::NegativeOnly) {
+                            // idx=2047 has g_j = +1 for all j -> (g_j + delta) > 0, so d < 0 gives strictly negative weights
+                            for (uint32_t i = 2u; i < 34u; ++i) blk[i] = 0xFFu;
+                            for (uint32_t ib = 0u; ib < 8u; ++ib) {
+                                const uint16_t sc3 = static_cast<uint16_t>((next_rng(rng) & 7u) << 12u);
+                                put_le16(blk + 34u + ib * 2u, static_cast<uint16_t>(0x0FFFu | sc3));
+                            }
+                        }
+                    }
+                    break;
+                }
+                case QuantId::IQ1_M: {
+                    for (uint32_t b = 0; b < cols / 256u; ++b) {
+                        uint8_t* blk = row + static_cast<size_t>(b) * 56u;
+                        for (uint32_t i = 0u; i < 48u; ++i) {
+                            blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                        }
+                        float d = (static_cast<int>(next_rng(rng) % 7u) + 1) * 0.004f * scale_mult;
+                        if (pattern == WeightPattern::NegativeOnly) {
+                            d = -std::abs(d);
+                            for (uint32_t i = 0u; i < 32u; ++i) blk[i] = 0xFFu;
+                            for (uint32_t i = 32u; i < 48u; ++i) blk[i] = 0x77u; // hi3=7 -> idx=2047 (+1), delta=+0.125
+                        }
+                        const uint16_t d_bits = f32_to_f16(d);
+                        for (uint32_t k = 0u; k < 4u; ++k) {
+                            const uint16_t lo12 = static_cast<uint16_t>(next_rng(rng) & 0x0FFFu);
+                            const uint16_t hi4  = static_cast<uint16_t>(((d_bits >> (4u * k)) & 0x0Fu) << 12u);
+                            put_le16(blk + 48u + k * 2u, static_cast<uint16_t>(lo12 | hi4));
+                        }
+                    }
+                    break;
+                }
                 default:
                     FAIL("unsupported quant");
                     break;
@@ -714,9 +791,9 @@ void check_gemm_f16_dual(
 } // namespace
 
 // ---------------------------------------------------------------------------
-// 1. All 29 Active Tier-A QuantTrait<Q> Single-GEMM Adversarial Shape & Token Matrix
+// 1. All 33 Active Tier-A QuantTrait<Q> Single-GEMM Adversarial Shape & Token Matrix
 // ---------------------------------------------------------------------------
-TEST_CASE("GPU: All 29 QuantTrait<Q> single GEMM across adversarial shapes, T=1..256, accumulate & split-K") {
+TEST_CASE("GPU: All 33 QuantTrait<Q> single GEMM across adversarial shapes, T=1..256, accumulate & split-K") {
     const int dev_id = pick_gpu_device();
     auto stream = HipStream::create(dev_id, StreamKind::PrimaryCompute);
     REQUIRE(stream.ok());
@@ -805,7 +882,7 @@ TEST_CASE("GPU: All 29 QuantTrait<Q> single GEMM across adversarial shapes, T=1.
 
     // (B) Partial tail col-tile (N=37, K=320) & odd non-8-aligned K (N=37, K=271)
     for (QuantId q : {QuantId::Q8_0, QuantId::BF16, QuantId::F16,
-                      QuantId::Q2_0, QuantId::Q4_0, QuantId::Q5_0,
+                      QuantId::Q2_0, QuantId::Q4_0, QuantId::Q4_1, QuantId::Q5_0, QuantId::Q5_1,
                       QuantId::MXFP4, QuantId::NVFP4, QuantId::FP8, QuantId::IQ4_NL}) {
         CAPTURE(quant_id_name(q));
         auto W = create_synthetic_matrix(dev_id, q, 37, 320, seed++);
@@ -892,7 +969,8 @@ TEST_CASE("GPU: All 29 QuantTrait<Q> single GEMM across adversarial shapes, T=1.
 
     // (D) Adversarial data distributions: all-zeros, outlier scales, negative-only inputs & weights
     for (QuantId q_adv : {QuantId::Q6_K, QuantId::Q3_K, QuantId::MXFP4, QuantId::NVFP4, QuantId::FP8,
-                          QuantId::IQ4_KS, QuantId::IQ3_XXS, QuantId::IQ2_M, QuantId::IQ5_K, QuantId::IQ6_K}) {
+                          QuantId::IQ4_KS, QuantId::IQ3_XXS, QuantId::IQ2_M, QuantId::IQ5_K, QuantId::IQ6_K,
+                          QuantId::Q4_1, QuantId::Q5_1, QuantId::IQ1_S, QuantId::IQ1_M}) {
         CAPTURE(quant_id_name(q_adv));
         for (WeightPattern pat : {WeightPattern::AllZero, WeightPattern::OutlierScales, WeightPattern::NegativeOnly}) {
             auto W = create_synthetic_matrix(dev_id, q_adv, 96, 512, seed++, pat);
@@ -921,9 +999,9 @@ TEST_CASE("GPU: All 29 QuantTrait<Q> single GEMM across adversarial shapes, T=1.
 }
 
 // ---------------------------------------------------------------------------
-// 2. Fused SwiGLU (Homogeneous All 29 Quants + Mixed-Quant Single-Launch)
+// 2. Fused SwiGLU (Homogeneous All 33 Quants + Mixed-Quant Single-Launch)
 // ---------------------------------------------------------------------------
-TEST_CASE("GPU: Fused SwiGLU homogeneous (all 29 quants) and mixed-quant single-launch (decode + prefill + split-K)") {
+TEST_CASE("GPU: Fused SwiGLU homogeneous (all 33 quants) and mixed-quant single-launch (decode + prefill + split-K)") {
     const int dev_id = pick_gpu_device();
     auto stream = HipStream::create(dev_id, StreamKind::PrimaryCompute);
     REQUIRE(stream.ok());
@@ -941,7 +1019,7 @@ TEST_CASE("GPU: Fused SwiGLU homogeneous (all 29 quants) and mixed-quant single-
             CAPTURE(K);
             CAPTURE(T);
             auto hx = make_synthetic_x_f16(T, K, seed + T * 31u);
-            if (K >= 2048u && N >= 2048u) {
+            if (K >= 2048u) {
                 for (uint16_t& h : hx) {
                     h = f32_to_f16(f16_to_f32(h) * 0.25f);
                 }
@@ -1003,6 +1081,9 @@ TEST_CASE("GPU: Fused SwiGLU homogeneous (all 29 quants) and mixed-quant single-
         {QuantId::IQ2_XS,  QuantId::IQ3_S},
         {QuantId::IQ3_KS,  QuantId::IQ4_K},
         {QuantId::IQ2_S,   QuantId::IQ3_XS},
+        {QuantId::Q4_1,    QuantId::Q5_1},
+        {QuantId::IQ1_S,   QuantId::IQ1_M},
+        {QuantId::IQ1_M,   QuantId::Q4_K},
     };
     for (auto [qg, qu] : mixed_pairs) {
         run_swiglu_case(qg, qu, 96,  512,  {1, 16, 33, 129}, seed += 100u);
@@ -1106,15 +1187,19 @@ TEST_CASE("GPU: Fused Q+K+V (3-mat) & Q+K+V+gate (4-mat) homogeneous and mixed-q
                   96, 37, 65, 64, 512, {1, 16, 65}, seed += 100u);
     run_qkvg_case(QuantId::IQ3_KS, QuantId::IQ3_XS, QuantId::IQ4_K, QuantId::Q4_K, true,
                   96, 37, 65, 64, 512, {1, 16, 65}, seed += 100u);
+    run_qkvg_case(QuantId::Q4_1, QuantId::Q5_1, QuantId::IQ1_S, QuantId::IQ1_M, true,
+                  128, 37, 65, 96, 512, {1, 16, 33, 129}, seed += 100u);
+    run_qkvg_case(QuantId::Q4_1, QuantId::Q5_1, QuantId::IQ1_S, QuantId::IQ1_M, true,
+                  128, 64, 64, 64, 2048, {1, 16}, seed += 100u); // auto split-K > 1!
     // Mixed-quant 3-mat: BF16 Q + F16 K + Q4_K V
     run_qkvg_case(QuantId::BF16, QuantId::F16, QuantId::Q4_K, QuantId::Unknown, false,
                   96, 64, 64, 0, 512, {1, 16, 65}, seed += 100u);
 }
 
 // ---------------------------------------------------------------------------
-// 4. Repacked Embedding Lookup for All 29 Active Tier-A Quants
+// 4. Repacked Embedding Lookup for All 33 Active Tier-A Quants
 // ---------------------------------------------------------------------------
-TEST_CASE("GPU: embed_lookup_repacked bit-accurate across all 29 quants + out-of-bounds zero guard") {
+TEST_CASE("GPU: embed_lookup_repacked bit-accurate across all 33 quants + out-of-bounds zero guard") {
     const int dev_id = pick_gpu_device();
     auto stream = HipStream::create(dev_id, StreamKind::PrimaryCompute);
     REQUIRE(stream.ok());
@@ -1282,7 +1367,12 @@ TEST_CASE("GPU: HIP Graph capture/replay bit-identical to direct launch + 10x bi
     auto W_iq3xxs  = create_synthetic_matrix(dev_id, QuantId::IQ3_XXS, N, K, 5011u);
     auto W_iq2m    = create_synthetic_matrix(dev_id, QuantId::IQ2_M,   N, K, 5012u);
     auto W_iq6k    = create_synthetic_matrix(dev_id, QuantId::IQ6_K,   N, K, 5013u);
-    for (const SyntheticMatrix* Wm : {&W_q4k, &W_mxfp4, &W_nvfp4, &W_fp8, &W_iq4ks, &W_iq3xxs, &W_iq2m, &W_iq6k}) {
+    auto W_q4_1    = create_synthetic_matrix(dev_id, QuantId::Q4_1,    N, K, 5016u);
+    auto W_q5_1    = create_synthetic_matrix(dev_id, QuantId::Q5_1,    N, K, 5017u);
+    auto W_iq1s    = create_synthetic_matrix(dev_id, QuantId::IQ1_S,   N, K, 5018u);
+    auto W_iq1m    = create_synthetic_matrix(dev_id, QuantId::IQ1_M,   N, K, 5019u);
+    for (const SyntheticMatrix* Wm : {&W_q4k, &W_mxfp4, &W_nvfp4, &W_fp8, &W_iq4ks, &W_iq3xxs, &W_iq2m, &W_iq6k,
+                                      &W_q4_1, &W_q5_1, &W_iq1s, &W_iq1m}) {
         CAPTURE(quant_id_name(Wm->quant));
         for (uint32_t td : {1u, 16u, 129u}) {
             const auto hxd = make_synthetic_x_f16(td, K, 7000u + td);
@@ -1395,6 +1485,56 @@ TEST_CASE("GPU: HIP Graph capture/replay bit-identical to direct launch + 10x bi
         REQUIRE(d_gemm.value().memset_async(0, d_gemm.value().size_bytes(), stream.value()).ok());
         REQUIRE(d_swi.value().memset_async(0, d_swi.value().size_bytes(), stream.value()).ok());
         REQUIRE(record_iq(stream.value()).ok());
+        REQUIRE(stream.value().synchronize().ok());
+        REQUIRE(d_gemm.value().copy_to_host(d_gemm_h.data(), d_gemm_h.size() * sizeof(float)).ok());
+        REQUIRE(d_swi.value().copy_to_host(d_swi_h.data(), d_swi_h.size() * sizeof(uint16_t)).ok());
+        REQUIRE(d_yq.value().copy_to_host(d_yq_h.data(), d_yq_h.size() * sizeof(uint16_t)).ok());
+        REQUIRE(d_yk.value().copy_to_host(d_yk_h.data(), d_yk_h.size() * sizeof(uint16_t)).ok());
+        REQUIRE(d_yv.value().copy_to_host(d_yv_h.data(), d_yv_h.size() * sizeof(uint16_t)).ok());
+        REQUIRE(d_yg.value().copy_to_host(d_yg_h.data(), d_yg_h.size() * sizeof(uint16_t)).ok());
+
+        REQUIRE(std::memcmp(g_gemm.data(), d_gemm_h.data(), g_gemm.size() * sizeof(float)) == 0);
+        REQUIRE(std::memcmp(g_swi.data(),  d_swi_h.data(),  g_swi.size() * sizeof(uint16_t)) == 0);
+        REQUIRE(std::memcmp(g_yq.data(),   d_yq_h.data(),   g_yq.size() * sizeof(uint16_t)) == 0);
+        REQUIRE(std::memcmp(g_yk.data(),   d_yk_h.data(),   g_yk.size() * sizeof(uint16_t)) == 0);
+        REQUIRE(std::memcmp(g_yv.data(),   d_yv_h.data(),   g_yv.size() * sizeof(uint16_t)) == 0);
+        REQUIRE(std::memcmp(g_yg.data(),   d_yg_h.data(),   g_yg.size() * sizeof(uint16_t)) == 0);
+    }
+
+    // Also verify HIP Graph capture/replay bit-parity with M1C expansion quants (Q4_1/Q5_1/IQ1_S/IQ1_M)
+    {
+        auto W_q5_1_128 = create_synthetic_matrix(dev_id, QuantId::Q5_1,  128, K, 5020u);
+        auto W_iq1m_128 = create_synthetic_matrix(dev_id, QuantId::IQ1_M, 128, K, 5021u);
+        auto record_m1c = [&](HipStream& s) -> Status {
+            if (auto st = embed_lookup_repacked(s, W_iq1m.tensor, d_ids.value().as<int32_t>(), T, d_emb.value().as<float>(), 1.0f); !st.ok()) return st;
+            if (auto st = gemm_f16_in_f32_out(s, W_q4_1.tensor, dx.value().data(), d_gemm.value().as<float>(), T, scratch.value().data(), scratch.value().size_bytes()); !st.ok()) return st;
+            if (auto st = gemm_swiglu_f16_in_f16_out(s, W_iq1s.tensor, W_iq1m.tensor, dx.value().data(), d_swi.value().data(), T, scratch.value().data(), scratch.value().size_bytes()); !st.ok()) return st;
+            return gemm_qkvg_f16_in_f16_out(
+                s, W_q4_1.tensor, W_q5_1_128.tensor, W_iq1s.tensor, &W_iq1m_128.tensor,
+                dx.value().data(), d_yq.value().data(), d_yk.value().data(), d_yv.value().data(), d_yg.value().data(),
+                T, scratch.value().data(), scratch.value().size_bytes());
+        };
+        const GraphKey key4{T, 1u, 0xDDu};
+        {
+            HotLoopGuard hot;
+            REQUIRE(dx.value().copy_from_host_async(hx_a.data(), hx_a.size() * sizeof(uint16_t), stream.value()).ok());
+            REQUIRE(graph_cache.execute_or_capture(key4, stream.value(), record_m1c).ok());
+            REQUIRE(stream.value().synchronize().ok());
+            REQUIRE(dx.value().copy_from_host_async(hx_b.data(), hx_b.size() * sizeof(uint16_t), stream.value()).ok());
+            REQUIRE(graph_cache.execute_or_capture(key4, stream.value(), record_m1c).ok());
+            REQUIRE(stream.value().synchronize().ok());
+            CHECK(HotLoopGuard::violation_count() == 0);
+        }
+        REQUIRE(d_gemm.value().copy_to_host(g_gemm.data(), g_gemm.size() * sizeof(float)).ok());
+        REQUIRE(d_swi.value().copy_to_host(g_swi.data(), g_swi.size() * sizeof(uint16_t)).ok());
+        REQUIRE(d_yq.value().copy_to_host(g_yq.data(), g_yq.size() * sizeof(uint16_t)).ok());
+        REQUIRE(d_yk.value().copy_to_host(g_yk.data(), g_yk.size() * sizeof(uint16_t)).ok());
+        REQUIRE(d_yv.value().copy_to_host(g_yv.data(), g_yv.size() * sizeof(uint16_t)).ok());
+        REQUIRE(d_yg.value().copy_to_host(g_yg.data(), g_yg.size() * sizeof(uint16_t)).ok());
+
+        REQUIRE(d_gemm.value().memset_async(0, d_gemm.value().size_bytes(), stream.value()).ok());
+        REQUIRE(d_swi.value().memset_async(0, d_swi.value().size_bytes(), stream.value()).ok());
+        REQUIRE(record_m1c(stream.value()).ok());
         REQUIRE(stream.value().synchronize().ok());
         REQUIRE(d_gemm.value().copy_to_host(d_gemm_h.data(), d_gemm_h.size() * sizeof(float)).ok());
         REQUIRE(d_swi.value().copy_to_host(d_swi_h.data(), d_swi_h.size() * sizeof(uint16_t)).ok());

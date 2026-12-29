@@ -89,6 +89,18 @@
 #if defined(VALINOR_QUANT_ENABLE_IQ6_K) && VALINOR_QUANT_ENABLE_IQ6_K
 #include "trait_iq6_k.cuh"
 #endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_1) && VALINOR_QUANT_ENABLE_Q4_1
+#include "trait_q4_1.cuh"
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_1) && VALINOR_QUANT_ENABLE_Q5_1
+#include "trait_q5_1.cuh"
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ1_S) && VALINOR_QUANT_ENABLE_IQ1_S
+#include "trait_iq1_s.cuh"
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ1_M) && VALINOR_QUANT_ENABLE_IQ1_M
+#include "trait_iq1_m.cuh"
+#endif
 
 namespace valinor::engine::kernels::device {
 
@@ -181,6 +193,18 @@ __device__ __forceinline__ void dispatch_quant_void(QuantId quant, Fn&& fn) {
 #endif
 #if defined(VALINOR_QUANT_ENABLE_IQ6_K) && VALINOR_QUANT_ENABLE_IQ6_K
         case QuantId::IQ6_K:   fn.template operator()<TraitIQ6K>();   return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_1) && VALINOR_QUANT_ENABLE_Q4_1
+        case QuantId::Q4_1:    fn.template operator()<TraitQ4_1>();   return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_1) && VALINOR_QUANT_ENABLE_Q5_1
+        case QuantId::Q5_1:    fn.template operator()<TraitQ5_1>();   return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ1_S) && VALINOR_QUANT_ENABLE_IQ1_S
+        case QuantId::IQ1_S:   fn.template operator()<TraitIQ1S>();   return;
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ1_M) && VALINOR_QUANT_ENABLE_IQ1_M
+        case QuantId::IQ1_M:   fn.template operator()<TraitIQ1M>();   return;
 #endif
         default:
             return;
@@ -276,6 +300,18 @@ __device__ __forceinline__ float dispatch_quant_f32(QuantId quant, Fn&& fn) {
 #endif
 #if defined(VALINOR_QUANT_ENABLE_IQ6_K) && VALINOR_QUANT_ENABLE_IQ6_K
         case QuantId::IQ6_K:   return fn.template operator()<TraitIQ6K>();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_1) && VALINOR_QUANT_ENABLE_Q4_1
+        case QuantId::Q4_1:    return fn.template operator()<TraitQ4_1>();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_1) && VALINOR_QUANT_ENABLE_Q5_1
+        case QuantId::Q5_1:    return fn.template operator()<TraitQ5_1>();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ1_S) && VALINOR_QUANT_ENABLE_IQ1_S
+        case QuantId::IQ1_S:   return fn.template operator()<TraitIQ1S>();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ1_M) && VALINOR_QUANT_ENABLE_IQ1_M
+        case QuantId::IQ1_M:   return fn.template operator()<TraitIQ1M>();
 #endif
         default:
             return 0.0f;

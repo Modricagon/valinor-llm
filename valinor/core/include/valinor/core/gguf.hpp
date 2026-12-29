@@ -39,9 +39,9 @@ enum class GgufQuantType : uint32_t {
     F32     = 0,
     F16     = 1,
     Q4_0    = 2,
-    Q4_1    = 3,  // Dropped legacy
+    Q4_1    = 3,
     Q5_0    = 6,
-    Q5_1    = 7,  // Dropped legacy
+    Q5_1    = 7,
     Q8_0    = 8,
     Q8_1    = 9,  // Internal activation format (not a weight quant)
     Q2_K    = 10,
@@ -53,7 +53,7 @@ enum class GgufQuantType : uint32_t {
     IQ2_XXS = 16,
     IQ2_XS  = 17,
     IQ3_XXS = 18,
-    IQ1_S   = 19, // Dropped legacy
+    IQ1_S   = 19,
     IQ4_NL  = 20,
     IQ3_S   = 21,
     IQ2_S   = 22,
@@ -63,7 +63,7 @@ enum class GgufQuantType : uint32_t {
     I32     = 26,
     I64     = 27,
     F64     = 28, // Dropped legacy
-    IQ1_M   = 29, // Dropped legacy
+    IQ1_M   = 29,
     BF16    = 30,
     TQ1_0   = 34, // Dropped legacy
     TQ2_0   = 35, // Dropped legacy
@@ -110,25 +110,24 @@ struct QuantTypeInfo {
 [[nodiscard]] bool is_active_tier_a_quant(GgufQuantType type) noexcept;
 [[nodiscard]] bool is_dropped_legacy_quant(GgufQuantType type) noexcept;
 
-// Canonical list of all 29 active Tier-A quantization types (ADR-0008).
-inline constexpr std::array<GgufQuantType, 29> kActiveTierAQuants = {
+// Canonical list of all 33 active Tier-A quantization types (ADR-0008).
+inline constexpr std::array<GgufQuantType, 33> kActiveTierAQuants = {
     GgufQuantType::Q4_K,    GgufQuantType::Q2_K,    GgufQuantType::Q3_K,
     GgufQuantType::Q5_K,    GgufQuantType::Q6_K,    GgufQuantType::Q2_0,
-    GgufQuantType::Q4_0,    GgufQuantType::Q5_0,    GgufQuantType::Q8_0,
-    GgufQuantType::MXFP4,   GgufQuantType::NVFP4,   GgufQuantType::FP8,
-    GgufQuantType::BF16,    GgufQuantType::F16,     GgufQuantType::IQ2_XXS,
-    GgufQuantType::IQ2_XS,  GgufQuantType::IQ2_S,   GgufQuantType::IQ2_M,
-    GgufQuantType::IQ3_XXS, GgufQuantType::IQ3_XS,  GgufQuantType::IQ3_S,
-    GgufQuantType::IQ3_K,   GgufQuantType::IQ3_KS,  GgufQuantType::IQ4_NL,
-    GgufQuantType::IQ4_XS,  GgufQuantType::IQ4_K,   GgufQuantType::IQ4_KS,
-    GgufQuantType::IQ5_K,   GgufQuantType::IQ6_K,
+    GgufQuantType::Q4_0,    GgufQuantType::Q4_1,    GgufQuantType::Q5_0,
+    GgufQuantType::Q5_1,    GgufQuantType::Q8_0,    GgufQuantType::MXFP4,
+    GgufQuantType::NVFP4,   GgufQuantType::FP8,     GgufQuantType::BF16,
+    GgufQuantType::F16,     GgufQuantType::IQ1_S,   GgufQuantType::IQ1_M,
+    GgufQuantType::IQ2_XXS, GgufQuantType::IQ2_XS,  GgufQuantType::IQ2_S,
+    GgufQuantType::IQ2_M,   GgufQuantType::IQ3_XXS, GgufQuantType::IQ3_XS,
+    GgufQuantType::IQ3_S,   GgufQuantType::IQ3_K,   GgufQuantType::IQ3_KS,
+    GgufQuantType::IQ4_NL,  GgufQuantType::IQ4_XS,  GgufQuantType::IQ4_K,
+    GgufQuantType::IQ4_KS,  GgufQuantType::IQ5_K,   GgufQuantType::IQ6_K,
 };
 
 // Explicitly dropped legacy formats (ADR-0008).
-inline constexpr std::array<GgufQuantType, 8> kDroppedLegacyQuants = {
-    GgufQuantType::Q4_1,  GgufQuantType::Q5_1,  GgufQuantType::Q1_0,
-    GgufQuantType::TQ1_0, GgufQuantType::TQ2_0, GgufQuantType::IQ1_S,
-    GgufQuantType::IQ1_M, GgufQuantType::F64,
+inline constexpr std::array<GgufQuantType, 4> kDroppedLegacyQuants = {
+    GgufQuantType::Q1_0, GgufQuantType::TQ1_0, GgufQuantType::TQ2_0, GgufQuantType::F64,
 };
 
 struct GgufValue;

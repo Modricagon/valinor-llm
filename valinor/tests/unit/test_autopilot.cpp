@@ -832,14 +832,14 @@ TEST_CASE("Autopilot matrix: 55+ synthetic hardware profiles across VRAM, RAM, N
         ++profile_count;
     }
     {
-        // P58: Dropped legacy quant rejection (Q4_1 + F64)
+        // P58: Dropped legacy quant rejection (TQ1_0 + F64)
         AutopilotInput in;
         in.hw    = make_hw(false, 64, 58, {make_gpu(0, 120001, 16384, 512)});
         in.model = make_muse_q4k();
-        in.model.dropped_legacy_quants = {GgufQuantType::Q4_1, GgufQuantType::F64};
+        in.model.dropped_legacy_quants = {GgufQuantType::TQ1_0, GgufQuantType::F64};
         auto p = plan_autopilot(in);
         CHECK_FALSE(p.supported);
-        CHECK(p.reject_reason.find("Q4_1") != std::string::npos);
+        CHECK(p.reject_reason.find("TQ1_0") != std::string::npos);
         CHECK(p.reject_reason.find("F64") != std::string::npos);
         ++profile_count;
     }

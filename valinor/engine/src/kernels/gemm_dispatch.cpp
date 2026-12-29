@@ -189,6 +189,18 @@ const QuantKernelOps* find_quant_ops(QuantId quant) noexcept {
 #if defined(VALINOR_QUANT_ENABLE_IQ6_K) && VALINOR_QUANT_ENABLE_IQ6_K
         case QuantId::IQ6_K:   return get_quant_ops_iq6_k();
 #endif
+#if defined(VALINOR_QUANT_ENABLE_Q4_1) && VALINOR_QUANT_ENABLE_Q4_1
+        case QuantId::Q4_1:    return get_quant_ops_q4_1();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_Q5_1) && VALINOR_QUANT_ENABLE_Q5_1
+        case QuantId::Q5_1:    return get_quant_ops_q5_1();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ1_S) && VALINOR_QUANT_ENABLE_IQ1_S
+        case QuantId::IQ1_S:   return get_quant_ops_iq1_s();
+#endif
+#if defined(VALINOR_QUANT_ENABLE_IQ1_M) && VALINOR_QUANT_ENABLE_IQ1_M
+        case QuantId::IQ1_M:   return get_quant_ops_iq1_m();
+#endif
         default:             return nullptr;
     }
 #else

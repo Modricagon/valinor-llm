@@ -13,6 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,6 +29,8 @@ namespace valinor::server {
 //     - OpenAI Responses: /v1/responses (input items + text.format + reasoning)
 //     - Control Plane: /health, /metrics (Prometheus), /api/snapshot
 // ---------------------------------------------------------------------------
+
+inline constexpr uint32_t kUnlimitedMaxTokens = std::numeric_limits<uint32_t>::max();
 
 enum class ApiProtocol : uint8_t {
     OpenAiCompletions     = 0,
@@ -51,7 +54,7 @@ struct InferenceRequest {
     bool                                       cache_prompt             = true;
     bool                                       has_vision_inputs        = false;
     std::vector<std::vector<uint8_t>>          images;
-    uint32_t                                   max_tokens               = 256u;
+    uint32_t                                   max_tokens               = kUnlimitedMaxTokens;
     engine::spec::ExtendedSamplingConfig       sampling{};
     std::vector<std::string>                   stop_sequences;
     std::optional<engine::spec::GrammarSpec>   grammar_spec;

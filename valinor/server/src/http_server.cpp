@@ -98,6 +98,10 @@ private:
     std::atomic<bool> active_{false};
 };
 
+uint64_t quota_estimate_for_max_tokens(uint32_t max_tokens) noexcept {
+    return (max_tokens == kUnlimitedMaxTokens) ? 4096u : static_cast<uint64_t>(max_tokens);
+}
+
 std::shared_ptr<QuotaLease> check_and_acquire_quota(
     ApiKeyStore* api_keys,
     const AuthResult& auth,
@@ -213,7 +217,7 @@ ValinorHttpServer::ValinorHttpServer(
         return new httplib::ThreadPool(pool_threads);
     };
     impl_->server.set_read_timeout(60, 0);
-    impl_->server.set_write_timeout(120, 0);
+    impl_->server.set_write_timeout(600, 0);
     impl_->server.set_keep_alive_max_count(100);
     impl_->server.set_tcp_nodelay(true);
     impl_->server.set_default_headers({
@@ -650,7 +654,8 @@ void ValinorHttpServer::register_routes() {
         ireq.api_key_name = auth.key_name;
         ireq.priority     = auth.quota.priority;
         bool quota_ok     = true;
-        auto lease        = check_and_acquire_quota(api_keys_, auth, ireq.max_tokens, res, quota_ok);
+        const uint64_t quota_est = quota_estimate_for_max_tokens(ireq.max_tokens);
+        auto lease        = check_and_acquire_quota(api_keys_, auth, quota_est, res, quota_ok);
         if (!quota_ok) {
             return;
         }
@@ -751,7 +756,8 @@ void ValinorHttpServer::register_routes() {
         ireq.api_key_name = auth.key_name;
         ireq.priority     = auth.quota.priority;
         bool quota_ok     = true;
-        auto lease        = check_and_acquire_quota(api_keys_, auth, ireq.max_tokens, res, quota_ok);
+        const uint64_t quota_est = quota_estimate_for_max_tokens(ireq.max_tokens);
+        auto lease        = check_and_acquire_quota(api_keys_, auth, quota_est, res, quota_ok);
         if (!quota_ok) {
             return;
         }
@@ -880,7 +886,8 @@ void ValinorHttpServer::register_routes() {
         ireq.api_key_name = auth.key_name;
         ireq.priority     = auth.quota.priority;
         bool quota_ok     = true;
-        auto lease        = check_and_acquire_quota(api_keys_, auth, ireq.max_tokens, res, quota_ok);
+        const uint64_t quota_est = quota_estimate_for_max_tokens(ireq.max_tokens);
+        auto lease        = check_and_acquire_quota(api_keys_, auth, quota_est, res, quota_ok);
         if (!quota_ok) {
             return;
         }
@@ -1108,7 +1115,8 @@ void ValinorHttpServer::register_routes() {
         ireq.api_key_name = auth.key_name;
         ireq.priority     = auth.quota.priority;
         bool quota_ok     = true;
-        auto lease        = check_and_acquire_quota(api_keys_, auth, ireq.max_tokens, res, quota_ok);
+        const uint64_t quota_est = quota_estimate_for_max_tokens(ireq.max_tokens);
+        auto lease        = check_and_acquire_quota(api_keys_, auth, quota_est, res, quota_ok);
         if (!quota_ok) {
             return;
         }

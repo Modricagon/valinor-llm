@@ -52,6 +52,11 @@ constexpr QuantDescriptor kQuantTable[kNumActiveTierAQuants] = {
     {QuantId::IQ4_KS,  core::GgufQuantType::IQ4_KS,  "IQ4_KS",  256, 140, {384,  4096,  4480},  false, true},
     {QuantId::IQ5_K,   core::GgufQuantType::IQ5_K,   "IQ5_K",   256, 176, {512,  5120,  5632},  false, true},
     {QuantId::IQ6_K,   core::GgufQuantType::IQ6_K,   "IQ6_K",   256, 212, {640,  6144,  6784},  false, true},
+    // M1C 4 Active Tier-A plugins (Q4_1, Q5_1, IQ1_S, IQ1_M -> 33 total)
+    {QuantId::Q4_1,    core::GgufQuantType::Q4_1,    "Q4_1",    32,  20,  {1024, 4096,  5120},  false, true},
+    {QuantId::Q5_1,    core::GgufQuantType::Q5_1,    "Q5_1",    32,  24,  {1024, 5120,  6144},  false, true},
+    {QuantId::IQ1_S,   core::GgufQuantType::IQ1_S,   "IQ1_S",   256, 50,  {128,  1536,  1664},  false, true},
+    {QuantId::IQ1_M,   core::GgufQuantType::IQ1_M,   "IQ1_M",   256, 56,  {384,  1536,  1920},  false, true},
 };
 
 consteval bool verify_table_invariants() noexcept {

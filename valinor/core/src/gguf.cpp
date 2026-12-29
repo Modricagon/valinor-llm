@@ -418,9 +418,9 @@ QuantTypeInfo get_quant_type_info(GgufQuantType type) noexcept {
         case GgufQuantType::F32:     return {type, "F32",     1,   4,   0, QuantSupportClass::NonWeightFloatOrInt};
         case GgufQuantType::F16:     return {type, "F16",     1,   2,   0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::Q4_0:    return {type, "Q4_0",    32,  18,  0, QuantSupportClass::ActiveTierA};
-        case GgufQuantType::Q4_1:    return {type, "Q4_1",    32,  20,  0, QuantSupportClass::DroppedLegacy};
+        case GgufQuantType::Q4_1:    return {type, "Q4_1",    32,  20,  0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::Q5_0:    return {type, "Q5_0",    32,  22,  0, QuantSupportClass::ActiveTierA};
-        case GgufQuantType::Q5_1:    return {type, "Q5_1",    32,  24,  0, QuantSupportClass::DroppedLegacy};
+        case GgufQuantType::Q5_1:    return {type, "Q5_1",    32,  24,  0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::Q8_0:    return {type, "Q8_0",    32,  34,  0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::Q8_1:    return {type, "Q8_1",    32,  36,  0, QuantSupportClass::NonWeightFloatOrInt};
         case GgufQuantType::Q2_K:    return {type, "Q2_K",    256, 84,  0, QuantSupportClass::ActiveTierA};
@@ -432,7 +432,7 @@ QuantTypeInfo get_quant_type_info(GgufQuantType type) noexcept {
         case GgufQuantType::IQ2_XXS: return {type, "IQ2_XXS", 256, 66,  0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::IQ2_XS:  return {type, "IQ2_XS",  256, 74,  0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::IQ3_XXS: return {type, "IQ3_XXS", 256, 98,  0, QuantSupportClass::ActiveTierA};
-        case GgufQuantType::IQ1_S:   return {type, "IQ1_S",   256, 50,  0, QuantSupportClass::DroppedLegacy};
+        case GgufQuantType::IQ1_S:   return {type, "IQ1_S",   256, 50,  0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::IQ4_NL:  return {type, "IQ4_NL",  32,  18,  0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::IQ3_S:   return {type, "IQ3_S",   256, 110, 0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::IQ2_S:   return {type, "IQ2_S",   256, 82,  0, QuantSupportClass::ActiveTierA};
@@ -442,7 +442,7 @@ QuantTypeInfo get_quant_type_info(GgufQuantType type) noexcept {
         case GgufQuantType::I32:     return {type, "I32",     1,   4,   0, QuantSupportClass::NonWeightFloatOrInt};
         case GgufQuantType::I64:     return {type, "I64",     1,   8,   0, QuantSupportClass::NonWeightFloatOrInt};
         case GgufQuantType::F64:     return {type, "F64",     1,   8,   0, QuantSupportClass::DroppedLegacy};
-        case GgufQuantType::IQ1_M:   return {type, "IQ1_M",   256, 56,  0, QuantSupportClass::DroppedLegacy};
+        case GgufQuantType::IQ1_M:   return {type, "IQ1_M",   256, 56,  0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::BF16:    return {type, "BF16",    1,   2,   0, QuantSupportClass::ActiveTierA};
         case GgufQuantType::TQ1_0:   return {type, "TQ1_0",   256, 54,  0, QuantSupportClass::DroppedLegacy};
         case GgufQuantType::TQ2_0:   return {type, "TQ2_0",   256, 66,  0, QuantSupportClass::DroppedLegacy};

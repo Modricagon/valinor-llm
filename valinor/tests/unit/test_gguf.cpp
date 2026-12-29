@@ -314,16 +314,32 @@ TEST_CASE("GGUF v2 and v3 reading with all 13 value types, conversions, and nest
     }
 }
 
-TEST_CASE("All 29 active Tier-A quant types (incl. IQ4_KS == 48) and 8 dropped legacy quants") {
-    CHECK(kActiveTierAQuants.size() == 29);
-    CHECK(kDroppedLegacyQuants.size() == 8);
+TEST_CASE("All 33 active Tier-A quant types (incl. Q4_1/Q5_1/IQ1_S/IQ1_M/IQ4_KS) and 4 dropped legacy quants") {
+    CHECK(kActiveTierAQuants.size() == 33);
+    CHECK(kDroppedLegacyQuants.size() == 4);
+    CHECK(static_cast<uint32_t>(GgufQuantType::Q4_1) == 3);
+    CHECK(static_cast<uint32_t>(GgufQuantType::Q5_1) == 7);
+    CHECK(static_cast<uint32_t>(GgufQuantType::IQ1_S) == 19);
+    CHECK(static_cast<uint32_t>(GgufQuantType::IQ1_M) == 29);
     CHECK(static_cast<uint32_t>(GgufQuantType::IQ3_K) == 43);
     CHECK(static_cast<uint32_t>(GgufQuantType::IQ3_KS) == 44);
     CHECK(static_cast<uint32_t>(GgufQuantType::IQ4_KS) == 48);
+    CHECK(get_quant_type_info(GgufQuantType::Q4_1).block_size == 32);
+    CHECK(get_quant_type_info(GgufQuantType::Q4_1).block_bytes == 20);
+    CHECK(get_quant_type_info(GgufQuantType::Q5_1).block_size == 32);
+    CHECK(get_quant_type_info(GgufQuantType::Q5_1).block_bytes == 24);
+    CHECK(get_quant_type_info(GgufQuantType::IQ1_S).block_size == 256);
+    CHECK(get_quant_type_info(GgufQuantType::IQ1_S).block_bytes == 50);
+    CHECK(get_quant_type_info(GgufQuantType::IQ1_M).block_size == 256);
+    CHECK(get_quant_type_info(GgufQuantType::IQ1_M).block_bytes == 56);
     CHECK(get_quant_type_info(GgufQuantType::IQ3_K).block_bytes == 110);
     CHECK(get_quant_type_info(GgufQuantType::IQ3_KS).block_bytes == 104);
     CHECK(get_quant_type_info(GgufQuantType::IQ6_K).block_bytes == 212);
     CHECK(get_quant_type_info(GgufQuantType::IQ4_KS).block_bytes == 140);
+    CHECK(parse_quant_type_name("q4_1") == GgufQuantType::Q4_1);
+    CHECK(parse_quant_type_name("q5_1") == GgufQuantType::Q5_1);
+    CHECK(parse_quant_type_name("iq1_s") == GgufQuantType::IQ1_S);
+    CHECK(parse_quant_type_name("iq1_m") == GgufQuantType::IQ1_M);
     CHECK(parse_quant_type_name("iq4_ks") == GgufQuantType::IQ4_KS);
     CHECK(parse_quant_type_name("Q4_K") == GgufQuantType::Q4_K);
     CHECK(parse_quant_type_name("NONEXISTENT") == GgufQuantType::Unknown);
@@ -363,7 +379,7 @@ TEST_CASE("All 29 active Tier-A quant types (incl. IQ4_KS == 48) and 8 dropped l
     CHECK(sum.quant_tensor_counts.at(GgufQuantType::IQ4_KS) == 1);
     CHECK(sum.quant_byte_counts.at(GgufQuantType::IQ4_KS) == 2ULL * 140ULL);
 
-    // Verify all 8 dropped legacy quants are classified and flagged in GgufModelSummary
+    // Verify all 4 dropped legacy quants are classified and flagged in GgufModelSummary
     GgufBuilder dropped_b(3);
     dropped_b.add_string("general.architecture", "llama");
     for (auto dq : kDroppedLegacyQuants) {
@@ -378,7 +394,7 @@ TEST_CASE("All 29 active Tier-A quant types (incl. IQ4_KS == 48) and 8 dropped l
     auto dsum = read_gguf_summary(dp);
     REQUIRE(dsum.ok());
     CHECK(dsum.value().has_dropped_legacy_quants());
-    CHECK(dsum.value().dropped_legacy_quants.size() == 8);
+    CHECK(dsum.value().dropped_legacy_quants.size() == 4);
 }
 
 TEST_CASE("Multi-shard GGUF discovery, summary extraction, looping, drafter metadata, and shard errors") {

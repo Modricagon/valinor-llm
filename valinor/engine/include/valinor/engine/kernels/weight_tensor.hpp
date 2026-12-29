@@ -14,7 +14,7 @@ inline constexpr uint32_t kTileRows      = 32;
 inline constexpr uint32_t kTileCols      = 256;
 inline constexpr uint32_t kTileSlabAlign = 128;
 
-// All 29 active Tier-A quantization types (ADR-0008).
+// All 33 active Tier-A quantization types (ADR-0008).
 // Milestone 1 active compiled set: {Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16}.
 enum class QuantId : uint8_t {
     Q4_K    = 0,
@@ -47,10 +47,15 @@ enum class QuantId : uint8_t {
     IQ4_KS  = 26,
     IQ5_K   = 27,
     IQ6_K   = 28,
+    // M1C expansion (Q4_1, Q5_1, IQ1_S, IQ1_M -> 33 active Tier-A quants)
+    Q4_1    = 29,
+    Q5_1    = 30,
+    IQ1_S   = 31,
+    IQ1_M   = 32,
     Unknown = 255,
 };
 
-inline constexpr uint32_t kNumActiveTierAQuants = 29;
+inline constexpr uint32_t kNumActiveTierAQuants = 33;
 
 inline constexpr std::array<QuantId, 6> kM1ActiveQuants = {
     QuantId::Q4_K,
@@ -61,7 +66,7 @@ inline constexpr std::array<QuantId, 6> kM1ActiveQuants = {
     QuantId::F16,
 };
 
-// All 29 implemented Tier-A QuantTrait<Q> plugins (M1 6 + WP 1B.1A 8 + WP 1B.1B 15 IQ).
+// All 33 implemented Tier-A QuantTrait<Q> plugins (M1 6 + WP 1B.1A 8 + WP 1B.1B 15 IQ + M1C 4).
 inline constexpr std::array<QuantId, kNumActiveTierAQuants> kImplementedQuants = {
     QuantId::Q4_K,    QuantId::Q5_K,    QuantId::Q6_K,    QuantId::Q8_0,
     QuantId::BF16,    QuantId::F16,     QuantId::Q2_K,    QuantId::Q3_K,
@@ -70,7 +75,8 @@ inline constexpr std::array<QuantId, kNumActiveTierAQuants> kImplementedQuants =
     QuantId::IQ2_S,   QuantId::IQ2_M,   QuantId::IQ3_XXS, QuantId::IQ3_XS,
     QuantId::IQ3_S,   QuantId::IQ3_K,   QuantId::IQ3_KS,  QuantId::IQ4_NL,
     QuantId::IQ4_XS,  QuantId::IQ4_K,   QuantId::IQ4_KS,  QuantId::IQ5_K,
-    QuantId::IQ6_K,
+    QuantId::IQ6_K,   QuantId::Q4_1,    QuantId::Q5_1,    QuantId::IQ1_S,
+    QuantId::IQ1_M,
 };
 
 inline constexpr std::array<QuantId, kNumActiveTierAQuants> kAllTierAQuantIds = {
@@ -81,7 +87,8 @@ inline constexpr std::array<QuantId, kNumActiveTierAQuants> kAllTierAQuantIds = 
     QuantId::IQ2_S,   QuantId::IQ2_M,   QuantId::IQ3_XXS, QuantId::IQ3_XS,
     QuantId::IQ3_S,   QuantId::IQ3_K,   QuantId::IQ3_KS,  QuantId::IQ4_NL,
     QuantId::IQ4_XS,  QuantId::IQ4_K,   QuantId::IQ4_KS,  QuantId::IQ5_K,
-    QuantId::IQ6_K,
+    QuantId::IQ6_K,   QuantId::Q4_1,    QuantId::Q5_1,    QuantId::IQ1_S,
+    QuantId::IQ1_M,
 };
 
 enum class WeightLayout : uint8_t {

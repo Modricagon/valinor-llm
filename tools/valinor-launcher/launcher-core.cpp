@@ -1657,19 +1657,33 @@ NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(
     const bool has_model       = !c.model_path.empty() && current_model_caps_.probed;
     el.model_supported         = has_model && (arch_low == "muse-glimmer" || arch_low == "muse_glimmer");
 
-    // Check M1 active quant set: Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16 (zero legacy/unsupported quants)
+    // Check active 33-quant Tier-A matrix (zero dropped legacy/unsupported quants)
     el.quant_supported = el.model_supported &&
                          current_model_caps_.tensor_quants_checked &&
                          current_model_caps_.native_m1_quants_ok;
 
-    // Check add-ons compatibility (M1: text-only + optional non-causal DFlash2)
+    // Check add-ons compatibility (Muse-Glimmer Vision --mmproj + optional non-causal DFlash2)
     el.addons_supported = true;
     std::string addon_reason;
     const bool has_mmproj = (!c.mmproj_path.empty() && c.mmproj_path != "__model_default__");
     if (has_mmproj) {
-        el.addons_supported = false;
-        addon_reason = "Vision (--mmproj) is not yet enabled in Valinor Native M1. Clear Vision or use Valinor Classic.";
-    } else if (!c.draft_path.empty() && c.draft_path != "__model_default__") {
+        ValinorModelCaps mc = valinor_inspect_gguf_file(c.mmproj_path);
+        if (!mc.probed || !valinor_is_mmproj_compatible(current_model_caps_, c.model_path, mc, c.mmproj_path)) {
+            el.addons_supported = false;
+            addon_reason = "Selected Vision projector (--mmproj) is not compatible with Muse-Glimmer in Valinor Native. Clear Vision or use Valinor Classic.";
+        } else if (!mc.tensor_quants_checked || !mc.native_m1_quants_ok) {
+            el.addons_supported = false;
+            std::string mqlist;
+            for (size_t i = 0; i < mc.native_unsupported_quants.size(); ++i) {
+                if (i > 0) mqlist += ", ";
+                mqlist += mc.native_unsupported_quants[i];
+            }
+            addon_reason = "Selected Vision projector (--mmproj) uses unsupported quant(s)" +
+                           (mqlist.empty() ? std::string("") : (" (" + mqlist + ")")) +
+                           "; Valinor Native supports all 33 active GGUF quants (F16, BF16, FP8, Q2_0..Q8_0, Q4_1, Q5_1, Q2_K..Q6_K, IQ1_S/IQ1_M, IQ2_*, IQ3_*, IQ4_*, IQ5_K, IQ6_K, MXFP4, NVFP4). Using Valinor Classic.";
+        }
+    }
+    if (el.addons_supported && !c.draft_path.empty() && c.draft_path != "__model_default__") {
         ValinorModelCaps dc = valinor_inspect_gguf_file(c.draft_path);
         const std::string darch = to_lower_copy(dc.arch);
         if (!dc.probed || darch != "dflash" || dc.dflash_causal) {
@@ -1684,7 +1698,7 @@ NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(
             }
             addon_reason = "Selected DFlash2 drafter uses unsupported quant(s)" +
                            (dqlist.empty() ? std::string("") : (" (" + dqlist + ")")) +
-                           "; Valinor Native M1 supports Q4_K, Q5_K, Q6_K, Q8_0, BF16, and F16 drafters. Using Valinor Classic.";
+                           "; Valinor Native supports all 33 active GGUF quants (F16, BF16, FP8, Q2_0..Q8_0, Q4_1, Q5_1, Q2_K..Q6_K, IQ1_S/IQ1_M, IQ2_*, IQ3_*, IQ4_*, IQ5_K, IQ6_K, MXFP4, NVFP4). Using Valinor Classic.";
         }
     }
 
@@ -1701,9 +1715,9 @@ NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(
                 el.lock_reason = "Valinor Native (Developer Preview) requires a compatible AMD RDNA 3/4 (gfx11/gfx12) GPU. Using Valinor Classic.";
             }
         } else if (!has_model) {
-            el.lock_reason = "Select a Muse-Glimmer-1.5 GGUF model (Q4_K/Q5_K/Q6_K/Q8_0/BF16/F16) to unlock Valinor Native (Developer Preview).";
+            el.lock_reason = "Select a Muse-Glimmer-1.5 GGUF model (all 33 active GGUF quants supported, incl. IQ1_S/IQ1_M, IQ2_*, IQ3_*, IQ4_*, Q4_1/Q5_1, Q*_K, MXFP4/NVFP4/FP8) to unlock Valinor Native (Developer Preview).";
         } else if (!el.model_supported) {
-            el.lock_reason = "Valinor Native (Developer Preview) currently supports Muse-Glimmer-1.5 (Q4_K/Q5_K/Q6_K/Q8_0/BF16/F16) on RDNA 3/4 GPUs (selected model is '" +
+            el.lock_reason = "Valinor Native (Developer Preview) currently supports Muse-Glimmer-1.5 (all 33 active GGUF quants) on RDNA 3/4 GPUs (selected model is '" +
                              (current_model_caps_.arch.empty() ? "unknown" : current_model_caps_.arch) + "'). Using Valinor Classic.";
         } else if (!el.quant_supported) {
             std::string qlist;
@@ -1711,8 +1725,8 @@ NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(
                 if (i > 0) qlist += ", ";
                 qlist += current_model_caps_.native_unsupported_quants[i];
             }
-            el.lock_reason = "Valinor Native (Developer Preview) supports Q4_K, Q5_K, Q6_K, Q8_0, BF16, and F16 quants" +
-                             (qlist.empty() ? std::string(".") : (" (selected model contains " + qlist + ").")) +
+            el.lock_reason = "Valinor Native (Developer Preview) supports all 33 active GGUF quants (F16, BF16, FP8, Q2_0..Q8_0, Q4_1, Q5_1, Q2_K..Q6_K, IQ1_S/IQ1_M, IQ2_*, IQ3_*, IQ4_*, IQ5_K, IQ6_K, MXFP4, NVFP4)" +
+                             (qlist.empty() ? std::string(".") : (" (selected model contains unsupported " + qlist + ").")) +
                              " Using Valinor Classic.";
         } else if (!el.addons_supported) {
             el.lock_reason = addon_reason;
@@ -1754,6 +1768,15 @@ LaunchSpec ValinorLauncherCore::build_launch_spec_locked(const LauncherConfig & 
                     spec.args.push_back("--spec-draft-n-max");
                     spec.args.push_back(std::to_string(std::min(dn, 15)));
                 }
+            }
+        }
+        if (!c.mmproj_path.empty() && c.mmproj_path != "__model_default__") {
+            spec.args.push_back("--mmproj");
+            spec.args.push_back(c.mmproj_path);
+            if (c.mmproj_lazy_gpu == "off") {
+                spec.args.push_back("--no-mmproj-lazy-gpu");
+            } else {
+                spec.args.push_back("--mmproj-lazy-gpu");
             }
         }
         if (!c.autopilot) {

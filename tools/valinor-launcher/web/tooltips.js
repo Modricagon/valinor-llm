@@ -33,7 +33,7 @@ window.VALINOR_TOOLTIPS = {
   engine_mode: {
     title: "Inference Engine (Classic vs Valinor Native)",
     eli5: "Lets you opt into Valinor Native (Developer Preview) — Valinor's clean-room C++20 + AMD RDNA 3/4 HIP engine built from scratch for maximum memory-bandwidth efficiency. Automatically locks to Valinor Classic for unsupported models, legacy quants, or RDNA 2 GPUs.",
-    good: "Muse-Glimmer-1.5 (Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16) on AMD RX 7000 (RDNA 3) or RX 9000 (RDNA 4) GPUs."
+    good: "Muse-Glimmer-1.5 (all 33 active GGUF quants — incl. IQ1_S/IQ1_M, Q4_1/Q5_1, IQ2_*, IQ3_*, IQ4_*, Q*_K, MXFP4, NVFP4, FP8, plus Vision --mmproj & DFlash2) on AMD RX 7000 (RDNA 3) or RX 9000 (RDNA 4) GPUs."
   },
   ple_ram: {
     title: "PLE Table in RAM (LLAMA_PLE_RAM)",

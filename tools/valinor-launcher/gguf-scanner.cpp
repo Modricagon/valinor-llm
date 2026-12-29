@@ -418,20 +418,21 @@ static bool is_qwen248k_model(const ValinorModelCaps & m) {
     return a == "qwen4exp" || a == "qwen4" || a == "qwen35" || a == "qwen35moe";
 }
 
-// GGUF tensor type ID helpers for Valinor Native complete 29-quant Active Modern Tier-A matrix (ADR-0008):
-// Active Tier-A 29 quants: F16(1), Q4_0(2), Q5_0(6), Q8_0(8), Q2_K(10), Q3_K(11), Q4_K(12), Q5_K(13),
-// Q6_K(14), IQ2_XXS(16), IQ2_XS(17), IQ3_XXS(18), IQ4_NL(20), IQ3_S(21), IQ2_S(22), IQ4_XS(23), BF16(30),
-// MXFP4(39), NVFP4(40), Q2_0(42), IQ3_K(43), IQ3_KS(44), IQ4_K(45), IQ5_K(46), IQ6_K(47), IQ4_KS(48),
-// FP8(49), IQ2_M(50), IQ3_XS(51).
-// Explicitly rejected dropped legacy quants: Q4_1(3), Q5_1(7), IQ1_S(19), F64(28), IQ1_M(29), TQ1_0(34),
-// TQ2_0(35), Q1_0(41).
+// GGUF tensor type ID helpers for Valinor Native complete 33-quant Active Tier-A matrix (ADR-0008):
+// Active Tier-A 33 quants: F16(1), Q4_0(2), Q4_1(3), Q5_0(6), Q5_1(7), Q8_0(8), Q2_K(10), Q3_K(11),
+// Q4_K(12), Q5_K(13), Q6_K(14), IQ2_XXS(16), IQ2_XS(17), IQ3_XXS(18), IQ1_S(19), IQ4_NL(20), IQ3_S(21),
+// IQ2_S(22), IQ4_XS(23), IQ1_M(29), BF16(30), MXFP4(39), NVFP4(40), Q2_0(42), IQ3_K(43), IQ3_KS(44),
+// IQ4_K(45), IQ5_K(46), IQ6_K(47), IQ4_KS(48), FP8(49), IQ2_M(50), IQ3_XS(51).
+// Explicitly rejected dropped legacy quants (4): F64(28), TQ1_0(34), TQ2_0(35), Q1_0(41).
 // Non-weight tensors: F32(0) norms/biases, plus 1D integer metadata tensors I8(24), I16(25), I32(26), I64(27).
 static bool is_native_tier_a_weight_quant(uint32_t ttype, uint32_t n_dims) {
     switch (ttype) {
         case 0:  // F32 norms / small dense biases
         case 1:  // F16
         case 2:  // Q4_0
+        case 3:  // Q4_1
         case 6:  // Q5_0
+        case 7:  // Q5_1
         case 8:  // Q8_0
         case 10: // Q2_K
         case 11: // Q3_K
@@ -441,10 +442,12 @@ static bool is_native_tier_a_weight_quant(uint32_t ttype, uint32_t n_dims) {
         case 16: // IQ2_XXS
         case 17: // IQ2_XS
         case 18: // IQ3_XXS
+        case 19: // IQ1_S
         case 20: // IQ4_NL
         case 21: // IQ3_S
         case 22: // IQ2_S
         case 23: // IQ4_XS
+        case 29: // IQ1_M
         case 30: // BF16
         case 39: // MXFP4
         case 40: // NVFP4
@@ -677,7 +680,7 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
     caps.nextn_predict_layers = nextn_predict_layers;
 
     // Inspect GGUF tensor info table right after KV section (< 0.2 ms) to verify
-    // Valinor Native complete 29-quant Active Modern Tier-A eligibility (ADR-0008).
+    // Valinor Native complete 33-quant Active Tier-A eligibility (ADR-0008).
     if (r.ok && n_tensors > 0 && n_tensors <= 100000ULL) {
         std::set<std::string> unsupported_set;
         bool table_ok = true;
