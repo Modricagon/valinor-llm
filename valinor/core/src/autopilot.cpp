@@ -301,6 +301,26 @@ bool should_auto_tp_shard_drafter(int32_t world_size, uint32_t drafter_n_layers)
     return (world_size >= 2) && (drafter_n_layers >= kTpDraftShardMinLayers);
 }
 
+std::optional<Gfx12NativeWmmaMode> parse_gfx12_native_wmma_mode(std::string_view value) noexcept {
+    auto m = parse_tp_draft_shard_mode(value);
+    if (!m.has_value()) {
+        return std::nullopt;
+    }
+    if (*m == TpDraftShardMode::Auto) {
+        return Gfx12NativeWmmaMode::Auto;
+    }
+    return (*m == TpDraftShardMode::On) ? Gfx12NativeWmmaMode::On : Gfx12NativeWmmaMode::Off;
+}
+
+bool should_auto_gfx12_native_wmma(const std::vector<RankPlan>& ranks) noexcept {
+    for (const auto& r : ranks) {
+        if (r.arch == GpuArch::Gfx12) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::optional<ParsedTpEnv> parse_valinor_tp_env(std::string_view value) noexcept {
     // Trim ASCII whitespace
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
@@ -447,6 +467,17 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
             } else {
                 ov.tp_draft_shard     = (*m == TpDraftShardMode::On);
                 ov.src_tp_draft_shard = SettingSource::Env;
+            }
+        }
+    }
+    if (auto vgw = env.get("VALINOR_GFX12_NATIVE_WMMA"); vgw.has_value()) {
+        if (auto m = parse_gfx12_native_wmma_mode(*vgw); m.has_value()) {
+            if (*m == Gfx12NativeWmmaMode::Auto) {
+                ov.gfx12_native_wmma     = std::nullopt;
+                ov.src_gfx12_native_wmma = SettingSource::Default;
+            } else {
+                ov.gfx12_native_wmma     = (*m == Gfx12NativeWmmaMode::On);
+                ov.src_gfx12_native_wmma = SettingSource::Env;
             }
         }
     }
@@ -630,6 +661,21 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
         } else if (key == "--no-tp-draft-shard") {
             ov.tp_draft_shard     = false;
             ov.src_tp_draft_shard = SettingSource::Cli;
+        } else if (key == "--gfx12-native-wmma") {
+            if (auto v = take_value(); v.has_value()) {
+                if (auto m = parse_gfx12_native_wmma_mode(*v); m.has_value()) {
+                    if (*m == Gfx12NativeWmmaMode::Auto) {
+                        ov.gfx12_native_wmma     = std::nullopt;
+                        ov.src_gfx12_native_wmma = SettingSource::Default;
+                    } else {
+                        ov.gfx12_native_wmma     = (*m == Gfx12NativeWmmaMode::On);
+                        ov.src_gfx12_native_wmma = SettingSource::Cli;
+                    }
+                }
+            }
+        } else if (key == "--no-gfx12-native-wmma") {
+            ov.gfx12_native_wmma     = false;
+            ov.src_gfx12_native_wmma = SettingSource::Cli;
         } else if (key == "--moe-tail-skip") {
             cli_i32(0, ov.moe_tail_skip, &ov.src_tail_skip);
         } else if (key == "--loop-count") {
@@ -957,6 +1003,19 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                                           ? ov.src_tp_draft_shard
                                           : SettingSource::Default;
         }
+        {
+            bool has_gfx12 = false;
+            for (const auto& g : free_supported_gpus) {
+                if (g.arch == GpuArch::Gfx12) {
+                    has_gfx12 = true;
+                    break;
+                }
+            }
+            plan.gfx12_native_wmma     = ov.gfx12_native_wmma.value_or(has_gfx12);
+            plan.src_gfx12_native_wmma = ov.gfx12_native_wmma.has_value()
+                                             ? ov.src_gfx12_native_wmma
+                                             : SettingSource::Default;
+        }
         plan.moe_tail_skip         = ov.moe_tail_skip.value_or(0);
         plan.src_tail_skip         = ov.moe_tail_skip.has_value() ? ov.src_tail_skip : SettingSource::Default;
         plan.host_embed            = ov.host_embed.value_or(false);
@@ -1135,6 +1194,15 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                 plan.is_cross_gen_tp = true;
                 break;
             }
+        }
+
+        // Resolve RDNA 4 (gfx12) native WMMA quantized prefill path (CLI > Env > Autopilot).
+        if (ov.gfx12_native_wmma.has_value()) {
+            plan.gfx12_native_wmma     = *ov.gfx12_native_wmma;
+            plan.src_gfx12_native_wmma = ov.src_gfx12_native_wmma;
+        } else {
+            plan.gfx12_native_wmma     = should_auto_gfx12_native_wmma(plan.ranks);
+            plan.src_gfx12_native_wmma = SettingSource::Autopilot;
         }
 
         // Compute calibrated bandwidth/VRAM-weighted asymmetric shard weights & MoE expert percentages.
@@ -1970,6 +2038,8 @@ std::string format_autopilot_plan_text(const AutopilotPlan& plan) {
         << " (" << setting_source_name(plan.src_gemm_split_k) << ")"
         << " tp_q8_prefill=" << plan.tp_q8_prefill_threshold
         << " (" << setting_source_name(plan.src_tp_q8_prefill_threshold) << ")"
+        << " gfx12_native_wmma=" << (plan.gfx12_native_wmma ? "on" : "off")
+        << " (" << setting_source_name(plan.src_gfx12_native_wmma) << ")"
         << " tuned_profile=" << (plan.tuned_profile_applied ? plan.tuned_profile_key : "none") << "\n";
     for (const auto& n : plan.notes) {
         oss << "Note:         " << n << "\n";
@@ -2029,6 +2099,8 @@ std::string format_autopilot_plan_json(const AutopilotPlan& plan) {
     j["gemm_split_k_source"] = std::string(setting_source_name(plan.src_gemm_split_k));
     j["tp_q8_prefill_threshold"]        = plan.tp_q8_prefill_threshold;
     j["tp_q8_prefill_threshold_source"] = std::string(setting_source_name(plan.src_tp_q8_prefill_threshold));
+    j["gfx12_native_wmma"]              = plan.gfx12_native_wmma;
+    j["gfx12_native_wmma_source"]       = std::string(setting_source_name(plan.src_gfx12_native_wmma));
     j["tuned_profile_applied"] = plan.tuned_profile_applied;
     j["tuned_profile_key"]     = plan.tuned_profile_key;
     j["moe_tail_skip"]       = plan.moe_tail_skip;

@@ -153,6 +153,7 @@ struct UserOverrides {
     std::optional<int32_t>       gemm_split_k;
     std::optional<int32_t>       tp_q8_prefill_threshold;
     std::optional<bool>          tp_draft_shard;    // --tp-draft-shard auto|on|off / VALINOR_TP_DRAFT_SHARD
+    std::optional<bool>          gfx12_native_wmma; // --gfx12-native-wmma auto|on|off / VALINOR_GFX12_NATIVE_WMMA
     std::optional<int32_t>       moe_tail_skip;
     std::optional<int32_t>       loop_count;
 
@@ -179,6 +180,7 @@ struct UserOverrides {
     SettingSource src_gemm_split_k = SettingSource::Default;
     SettingSource src_tp_q8_prefill_threshold = SettingSource::Default;
     SettingSource src_tp_draft_shard = SettingSource::Default;
+    SettingSource src_gfx12_native_wmma = SettingSource::Default;
     SettingSource src_tail_skip   = SettingSource::Default;
     SettingSource src_parallel    = SettingSource::Default;
     SettingSource src_dense_host_stream = SettingSource::Default;
@@ -254,6 +256,7 @@ struct AutopilotPlan {
     int32_t                          gemm_split_k         = 0;
     int32_t                          tp_q8_prefill_threshold = 64;
     bool                             tp_draft_shard       = false; // True when world_size>=2 & drafter_n_layers>=3 (auto) or forced on
+    bool                             gfx12_native_wmma    = false; // True on RDNA4 (gfx12) prefill T>=128 (auto) or forced on
     int32_t                          moe_tail_skip        = 0;
     int32_t                          loop_count           = 1;
     bool                             tuned_profile_applied = false;
@@ -282,6 +285,7 @@ struct AutopilotPlan {
     SettingSource                    src_gemm_split_k     = SettingSource::Default;
     SettingSource                    src_tp_q8_prefill_threshold = SettingSource::Default;
     SettingSource                    src_tp_draft_shard   = SettingSource::Default;
+    SettingSource                    src_gfx12_native_wmma = SettingSource::Default;
     SettingSource                    src_tail_skip        = SettingSource::Default;
     SettingSource                    src_parallel         = SettingSource::Default;
     SettingSource                    src_dense_host_stream = SettingSource::Default;
@@ -300,6 +304,12 @@ enum class TpDraftShardMode : uint8_t {
     Off  = 2,
 };
 
+enum class Gfx12NativeWmmaMode : uint8_t {
+    Auto = 0,
+    On   = 1,
+    Off  = 2,
+};
+
 inline constexpr uint32_t kTpDraftShardMinLayers = 3u;
 
 // Unified parser for --tp-draft-shard / VALINOR_TP_DRAFT_SHARD:
@@ -307,6 +317,15 @@ inline constexpr uint32_t kTpDraftShardMinLayers = 3u;
 //   - "on"  / "1" / "true"  / "yes"  -> TpDraftShardMode::On
 //   - "off" / "0" / "false" / "no"   -> TpDraftShardMode::Off
 [[nodiscard]] std::optional<TpDraftShardMode> parse_tp_draft_shard_mode(std::string_view value) noexcept;
+
+// Unified parser for --gfx12-native-wmma / VALINOR_GFX12_NATIVE_WMMA:
+//   - "auto"                         -> Gfx12NativeWmmaMode::Auto
+//   - "on"  / "1" / "true"  / "yes"  -> Gfx12NativeWmmaMode::On
+//   - "off" / "0" / "false" / "no"   -> Gfx12NativeWmmaMode::Off
+[[nodiscard]] std::optional<Gfx12NativeWmmaMode> parse_gfx12_native_wmma_mode(std::string_view value) noexcept;
+
+// Returns true when any active rank uses RDNA 4 (GpuArch::Gfx12).
+[[nodiscard]] bool should_auto_gfx12_native_wmma(const std::vector<RankPlan>& ranks) noexcept;
 
 // Default auto-sharding threshold (ADR-0011 §4): shard drafter body across TP ranks when
 // world_size >= 2 and drafter has >= kTpDraftShardMinLayers (3) transformer layers

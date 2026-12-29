@@ -13,25 +13,28 @@ namespace valinor::engine::kernels::detail {
 inline constexpr uint32_t kMaxQkvgMats = 12u;
 
 struct QkvgMatDesc {
-    const void* data        = nullptr;
-    void*       y_out       = nullptr;
-    float*      partials    = nullptr;
-    uint32_t    rows        = 0;
-    uint32_t    row_tiles   = 0;
-    uint32_t    tile_offset = 0; // Cumulative workgroup tile offset
-    uint32_t    tile_stride = 0; // Bytes per 32x256 tile
-    QuantId     quant       = QuantId::Unknown;
+    const void* data          = nullptr;
+    void*       y_out         = nullptr;
+    float*      partials      = nullptr;
+    uint32_t    rows          = 0;
+    uint32_t    row_tiles     = 0;
+    uint32_t    tile_offset   = 0; // Cumulative workgroup tile offset (decode 32-row / prefill 64-row)
+    uint32_t    tile128_offset = 0; // Cumulative 128-row prefill tile offset (gfx12 native FP8 WMMA)
+    uint32_t    tile_stride   = 0; // Bytes per 32x256 tile
+    float       fp8_w_scale   = 1.0f; // Power-of-two weight pre-scale for gfx12 native FP8 WMMA
+    QuantId     quant         = QuantId::Unknown;
 };
 
 struct QkvgLaunchPack {
     QkvgMatDesc mats[kMaxQkvgMats]{};
-    uint32_t    n_mats           = 0;
-    uint32_t    total_row_tiles  = 0; // Used for decode (32-row tiles)
-    uint32_t    total_pref_tiles = 0; // Used for prefill (64-row tiles)
-    uint32_t    K                = 0;
-    uint32_t    n_col_tiles      = 0;
-    uint32_t    T                = 0;
-    uint32_t    split_k          = 1;
+    uint32_t    n_mats              = 0;
+    uint32_t    total_row_tiles     = 0; // Used for decode (32-row tiles)
+    uint32_t    total_pref_tiles    = 0; // Used for prefill (64-row tiles)
+    uint32_t    total_pref128_tiles = 0; // Used for gfx12 native FP8 prefill (128-row tiles)
+    uint32_t    K                   = 0;
+    uint32_t    n_col_tiles         = 0;
+    uint32_t    T                   = 0;
+    uint32_t    split_k             = 1;
 };
 
 // Per-quant homogeneous kernel entry-point table (registered by each quants/<name>.hip TU).
@@ -95,6 +98,40 @@ struct QuantKernelOps {
         const void* x_f16,
         uint32_t T,
         const GemmPeerPushQ8& peer) = nullptr;
+
+    // Optional RDNA 4 (gfx12) native OCP FP8 E4M3FN WMMA prefill fast paths (nullptr when unsupported).
+    core::Status (*gemm_f32_gfx12_fp8)(
+        const runtime::HipStream& stream,
+        const WeightTensor& W,
+        const uint8_t* x_fp8,
+        const float* sx_tok,
+        float* y_f32,
+        uint32_t T,
+        bool accumulate) = nullptr;
+
+    core::Status (*gemm_f16_gfx12_fp8)(
+        const runtime::HipStream& stream,
+        const WeightTensor& W,
+        const uint8_t* x_fp8,
+        const float* sx_tok,
+        void* y_f16,
+        uint32_t T,
+        bool accumulate) = nullptr;
+
+    core::Status (*swiglu_f16_gfx12_fp8)(
+        const runtime::HipStream& stream,
+        const WeightTensor& W_gate,
+        const WeightTensor& W_up,
+        const uint8_t* x_fp8,
+        const float* sx_tok,
+        void* y_f16,
+        uint32_t T) = nullptr;
+
+    core::Status (*qkvg_f16_gfx12_fp8)(
+        const runtime::HipStream& stream,
+        const QkvgLaunchPack& pack,
+        const uint8_t* x_fp8,
+        const float* sx_tok) = nullptr;
 };
 
 // Lookup compiled QuantKernelOps (returns nullptr when disabled or HIP OFF).
@@ -133,6 +170,15 @@ struct QuantKernelOps {
 [[nodiscard]] core::Status launch_splitk_reduce_qkvg_f16(
     const runtime::HipStream& stream,
     const QkvgLaunchPack& pack);
+
+// RDNA 4 (gfx12) per-token OCP FP8 E4M3FN activation pre-quantizer (implemented in splitk_reduce.hip).
+[[nodiscard]] core::Status launch_quantize_act_fp8_tok(
+    const runtime::HipStream& stream,
+    const void* x_f16,
+    uint8_t* x_fp8,
+    float* sx_tok,
+    uint32_t T,
+    uint32_t K);
 
 // Single-launch workgroup-uniform mixed-quant fused launchers (implemented in mixed_quant_fused.hip).
 [[nodiscard]] core::Status launch_mixed_swiglu_f16(

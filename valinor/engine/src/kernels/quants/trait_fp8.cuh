@@ -8,10 +8,11 @@
 namespace valinor::engine::kernels::device {
 
 struct TraitFP8 {
-    static constexpr QuantId  kQuantId      = QuantId::FP8;
-    static constexpr uint32_t kHeaderBytes  = 0u;
-    static constexpr uint32_t kPayloadBytes = 8192u;
-    static constexpr uint32_t kTileBytes    = 8192u;
+    static constexpr QuantId  kQuantId          = QuantId::FP8;
+    static constexpr uint32_t kHeaderBytes      = 0u;
+    static constexpr uint32_t kPayloadBytes     = 8192u;
+    static constexpr uint32_t kTileBytes        = 8192u;
+    static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
         uint32_t unused;
@@ -163,6 +164,38 @@ struct TraitFP8 {
             }
         }
         return acc;
+    }
+
+    // RDNA 4 (gfx12) zero-dequant native OCP FP8 E4M3FN prefill WMMA interface
+    using RawHdrFp8 = uint32_t;
+    using Raw16Fp8  = uint4;
+
+    __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
+        const uint8_t* __restrict__,
+        uint32_t) {
+        return 0u;
+    }
+
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
+        const RawHdrFp8&,
+        float) {
+        return TileHeader{0u};
+    }
+
+    __device__ static __forceinline__ Raw16Fp8 prefetch_raw_16_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const auto* slab = reinterpret_cast<const uint4*>(tile_ptr);
+        return slab[chunk16 * 32u + lane];
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader&,
+        uint32_t,
+        float) {
+        return raw; // Already native OCP FP8 E4M3FN — zero ALU ops!
     }
 };
 

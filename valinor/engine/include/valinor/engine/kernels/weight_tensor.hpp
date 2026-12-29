@@ -138,6 +138,7 @@ struct WeightTensor {
     uint32_t     tile_byte_stride = 0; // Bytes per 32x256 tile
     uint32_t     header_bytes     = 0; // 128B-aligned header slab per tile
     uint32_t     payload_bytes    = 0; // 128B-aligned payload slab per tile
+    float        fp8_w_scale      = 1.0f; // Exact power-of-2 pre-scale mapping weights cleanly into FP8 E4M3FN [-240, 240]
 
     [[nodiscard]] static WeightTensor make_repacked(
         const void* device_ptr,

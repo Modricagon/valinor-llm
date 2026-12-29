@@ -298,4 +298,103 @@ core::Status launch_splitk_reduce_qkvg_f16(
     return check_err("k_splitk_reduce_qkvg_f16");
 }
 
+namespace {
+
+__launch_bounds__(256)
+__global__ void k_quantize_act_fp8_tok(
+    const _Float16* __restrict__ X,
+    uint8_t* __restrict__ x_fp8,
+    float* __restrict__ sx_tok,
+    uint32_t T,
+    uint32_t K) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    const uint32_t t = blockIdx.x;
+    if (t >= T) {
+        return;
+    }
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t stride = 256u;
+    const _Float16* row   = X + static_cast<size_t>(t) * K;
+    const uint32_t k8     = K >> 3u;
+
+    float amax = 0.0f;
+    for (uint32_t i = tid; i < k8; i += stride) {
+        const uint4 raw = reinterpret_cast<const uint4*>(row)[i];
+        _Float16 h[8];
+        __builtin_memcpy(h, &raw, 16u);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            amax = fmaxf(amax, fabsf(static_cast<float>(h[j])));
+        }
+    }
+
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, d, 32));
+    }
+    __shared__ float s_max[8];
+    if ((tid & 31u) == 0u) {
+        s_max[tid >> 5u] = amax;
+    }
+    device::lds_barrier();
+    if (tid == 0u) {
+        float m = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            m = fmaxf(m, s_max[w]);
+        }
+        s_max[0]  = m;
+        // 240.0f (0x77) is exact in OCP FP8 E4M3FN (0.0% gain bias on max outlier) with 1.87x
+        // saturation headroom below 448.0f (0x7E) / 0x7F NaN.
+        sx_tok[t] = (m > 1e-30f) ? (m * (1.0f / 240.0f)) : 0.0f;
+    }
+    device::lds_barrier();
+
+    const float m     = s_max[0];
+    const float inv_s = (m > 1e-30f) ? (240.0f / m) : 0.0f;
+    auto* dst = reinterpret_cast<uint2*>(x_fp8 + static_cast<size_t>(t) * K);
+    for (uint32_t i = tid; i < k8; i += stride) {
+        const uint4 raw = reinterpret_cast<const uint4*>(row)[i];
+        _Float16 h[8];
+        __builtin_memcpy(h, &raw, 16u);
+        uint32_t p0 = 0u;
+        uint32_t p1 = 0u;
+        p0 = device::cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(h[0]) * inv_s, static_cast<float>(h[1]) * inv_s, p0);
+        p0 = device::cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(h[2]) * inv_s, static_cast<float>(h[3]) * inv_s, p0);
+        p1 = device::cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(h[4]) * inv_s, static_cast<float>(h[5]) * inv_s, p1);
+        p1 = device::cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(h[6]) * inv_s, static_cast<float>(h[7]) * inv_s, p1);
+        dst[i] = make_uint2(p0, p1);
+    }
+#else
+    (void)X; (void)x_fp8; (void)sx_tok; (void)T; (void)K;
+#endif
+}
+
+} // namespace
+
+core::Status launch_quantize_act_fp8_tok(
+    const runtime::HipStream& stream,
+    const void* x_f16,
+    uint8_t* x_fp8,
+    float* sx_tok,
+    uint32_t T,
+    uint32_t K) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_quantize_act_fp8_tok,
+        dim3(T),
+        dim3(256u),
+        0,
+        stream.native_handle(),
+        static_cast<const _Float16*>(x_f16),
+        x_fp8,
+        sx_tok,
+        T,
+        K);
+    return check_err("k_quantize_act_fp8_tok");
+}
+
 } // namespace valinor::engine::kernels::detail

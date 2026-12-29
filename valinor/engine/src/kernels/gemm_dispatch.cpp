@@ -3,7 +3,14 @@
 #include "quant_registry.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdint>
+#include <cstring>
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+#include <hip/hip_runtime.h>
+#endif
 
 namespace valinor::engine::kernels {
 
@@ -16,6 +23,44 @@ constexpr uint32_t kMinKTilesPerSplit = 4;
 uint64_t align_up_256_size(uint64_t bytes) noexcept {
     return align_up_256(bytes);
 }
+
+std::atomic<bool> g_gfx12_native_wmma_enabled{false};
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+bool is_device_gfx12(int dev_id) noexcept {
+    if (dev_id < 0 || dev_id >= 64) {
+        return false;
+    }
+    // 0 = unknown, 1 = non-gfx12, 2 = gfx12
+    static std::atomic<uint8_t> g_cache[64]{};
+    const uint8_t cached = g_cache[dev_id].load(std::memory_order_acquire);
+    if (cached != 0u) {
+        return cached == 2u;
+    }
+    hipDeviceProp_t prop{};
+    bool is_g12 = false;
+    if (hipGetDeviceProperties(&prop, dev_id) == hipSuccess) {
+        is_g12 = (std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
+    }
+    g_cache[dev_id].store(is_g12 ? 2u : 1u, std::memory_order_release);
+    return is_g12;
+}
+
+core::Status prepare_gfx12_act_fp8(
+    const runtime::HipStream& stream,
+    const void* x_f16,
+    uint32_t T,
+    uint32_t K,
+    void* scratch,
+    uint8_t*& out_x_fp8,
+    float*& out_sx_tok) {
+    auto* base       = static_cast<uint8_t*>(scratch);
+    const size_t x_b = static_cast<size_t>(align_up_256_size(static_cast<uint64_t>(T) * K));
+    out_x_fp8        = base;
+    out_sx_tok       = reinterpret_cast<float*>(base + x_b);
+    return detail::launch_quantize_act_fp8_tok(stream, x_f16, out_x_fp8, out_sx_tok, T, K);
+}
+#endif
 
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
 core::Status validate_single_gemm_args(
@@ -294,6 +339,17 @@ core::Status gemm_f16_in_f32_out(
     if (ops == nullptr || ops->gemm_f32 == nullptr) {
         return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_f16_in_f32_out: quant not compiled");
     }
+    if (split_k == 1u && scratch != nullptr && ops->gemm_f32_gfx12_fp8 != nullptr &&
+        can_use_gfx12_native_prefill(
+            W.quant, W.rows, W.cols, T, scratch_bytes,
+            is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
+        uint8_t* x_fp8  = nullptr;
+        float*   sx_tok = nullptr;
+        if (auto st = prepare_gfx12_act_fp8(stream, x_f16, T, W.cols, scratch, x_fp8, sx_tok); !st.ok()) {
+            return st;
+        }
+        return ops->gemm_f32_gfx12_fp8(stream, W, x_fp8, sx_tok, y_f32, T, accumulate);
+    }
     float* partials = (split_k > 1u) ? static_cast<float*>(scratch) : nullptr;
     if (auto st = ops->gemm_f32(stream, W, x_f16, y_f32, T, partials, split_k, accumulate); !st.ok()) {
         return st;
@@ -330,6 +386,45 @@ bool can_fuse_gemm_peer_push_q8(
         return false;
     }
     return (T > 256u) || (T > 128u && N >= 4096u);
+}
+
+size_t gfx12_act_fp8_required_bytes(uint32_t T, uint32_t K) noexcept {
+    if (T == 0u || K == 0u) {
+        return 0u;
+    }
+    const uint64_t x_bytes  = align_up_256_size(static_cast<uint64_t>(T) * K);
+    const uint64_t sx_bytes = align_up_256_size(static_cast<uint64_t>(T) * sizeof(float));
+    return static_cast<size_t>(x_bytes + sx_bytes);
+}
+
+bool is_gfx12_native_prefill_quant(QuantId quant) noexcept {
+    return quant == QuantId::Q4_K ||
+           quant == QuantId::Q8_0 ||
+           quant == QuantId::MXFP4 ||
+           quant == QuantId::FP8;
+}
+
+bool can_use_gfx12_native_prefill(
+    QuantId quant,
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    size_t scratch_bytes,
+    bool enabled,
+    bool is_gfx12_device) noexcept {
+    if (!enabled || !is_gfx12_device || T < kGfx12NativeWmmaMinTokens || N == 0u || K < kTileCols ||
+        (K & (kTileCols - 1u)) != 0u || !is_gfx12_native_prefill_quant(quant)) {
+        return false;
+    }
+    return scratch_bytes >= gfx12_act_fp8_required_bytes(T, K);
+}
+
+void set_gfx12_native_wmma_enabled(bool enabled) noexcept {
+    g_gfx12_native_wmma_enabled.store(enabled, std::memory_order_release);
+}
+
+bool is_gfx12_native_wmma_enabled() noexcept {
+    return g_gfx12_native_wmma_enabled.load(std::memory_order_acquire);
 }
 
 core::Status gemm_f16_in_f32_out_peer_push_f16(
@@ -483,6 +578,17 @@ core::Status gemm_f16_in_f16_out(
     if (ops == nullptr || ops->gemm_f16 == nullptr) {
         return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_f16_in_f16_out: quant not compiled");
     }
+    if (split_k == 1u && scratch != nullptr && ops->gemm_f16_gfx12_fp8 != nullptr &&
+        can_use_gfx12_native_prefill(
+            W.quant, W.rows, W.cols, T, scratch_bytes,
+            is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
+        uint8_t* x_fp8  = nullptr;
+        float*   sx_tok = nullptr;
+        if (auto st = prepare_gfx12_act_fp8(stream, x_f16, T, W.cols, scratch, x_fp8, sx_tok); !st.ok()) {
+            return st;
+        }
+        return ops->gemm_f16_gfx12_fp8(stream, W, x_fp8, sx_tok, y_f16, T, accumulate);
+    }
     float* partials = (split_k > 1u) ? static_cast<float*>(scratch) : nullptr;
     if (auto st = ops->gemm_f16(stream, W, x_f16, y_f16, T, partials, split_k, accumulate); !st.ok()) {
         return st;
@@ -532,6 +638,17 @@ core::Status gemm_swiglu_f16_in_f16_out(
     core::Status st = core::Status::Ok();
     if (W_gate.quant == W_up.quant) {
         const auto* ops = detail::find_quant_ops(W_gate.quant);
+        if (split_k == 1u && scratch != nullptr && ops->swiglu_f16_gfx12_fp8 != nullptr &&
+            can_use_gfx12_native_prefill(
+                W_gate.quant, W_gate.rows, W_gate.cols, T, scratch_bytes,
+                is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
+            uint8_t* x_fp8  = nullptr;
+            float*   sx_tok = nullptr;
+            if (auto qst = prepare_gfx12_act_fp8(stream, x_f16, T, W_gate.cols, scratch, x_fp8, sx_tok); !qst.ok()) {
+                return qst;
+            }
+            return ops->swiglu_f16_gfx12_fp8(stream, W_gate, W_up, x_fp8, sx_tok, y_f16, T);
+        }
         st = ops->swiglu_f16(stream, W_gate, W_up, x_f16, y_f16, T, partials, split_k);
     } else {
         st = detail::launch_mixed_swiglu_f16(stream, W_gate, W_up, x_f16, y_f16, T, partials, split_k);
@@ -612,16 +729,20 @@ core::Status gemm_multi_f16_in_f16_out(
     pack.split_k     = split_k;
 
     auto* scratch_cursor = static_cast<uint8_t*>(scratch);
-    uint32_t dec_tile_off  = 0u;
-    uint32_t pref_tile_off = 0u;
+    uint32_t dec_tile_off     = 0u;
+    uint32_t pref_tile_off    = 0u;
+    uint32_t pref128_tile_off = 0u;
     for (uint32_t m = 0u; m < n_mats; ++m) {
-        auto& d       = pack.mats[m];
-        d.data        = weights[m]->data;
-        d.y_out       = outs[m];
-        d.rows        = weights[m]->rows;
-        d.row_tiles   = weights[m]->tile_rows_count();
-        d.tile_stride = weights[m]->tile_byte_stride;
-        d.quant       = weights[m]->quant;
+        auto& d          = pack.mats[m];
+        d.data           = weights[m]->data;
+        d.y_out          = outs[m];
+        d.rows           = weights[m]->rows;
+        d.row_tiles      = weights[m]->tile_rows_count();
+        d.tile_stride    = weights[m]->tile_byte_stride;
+        d.fp8_w_scale    = weights[m]->fp8_w_scale;
+        d.quant          = weights[m]->quant;
+        d.tile128_offset = pref128_tile_off;
+        pref128_tile_off += (d.rows + 127u) / 128u;
         if (T <= 16u) {
             d.tile_offset = dec_tile_off;
             dec_tile_off += d.row_tiles;
@@ -637,12 +758,24 @@ core::Status gemm_multi_f16_in_f16_out(
             scratch_cursor += static_cast<size_t>(align_up_256_size(b));
         }
     }
-    pack.total_row_tiles  = dec_tile_off;
-    pack.total_pref_tiles = pref_tile_off;
+    pack.total_row_tiles     = dec_tile_off;
+    pack.total_pref_tiles    = pref_tile_off;
+    pack.total_pref128_tiles = pref128_tile_off;
 
     core::Status st = core::Status::Ok();
     if (all_same_quant) {
         const auto* ops = detail::find_quant_ops(weights[0]->quant);
+        if (split_k == 1u && scratch != nullptr && ops->qkvg_f16_gfx12_fp8 != nullptr &&
+            can_use_gfx12_native_prefill(
+                weights[0]->quant, total_n, K, T, scratch_bytes,
+                is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
+            uint8_t* x_fp8  = nullptr;
+            float*   sx_tok = nullptr;
+            if (auto qst = prepare_gfx12_act_fp8(stream, x_f16, T, K, scratch, x_fp8, sx_tok); !qst.ok()) {
+                return qst;
+            }
+            return ops->qkvg_f16_gfx12_fp8(stream, pack, x_fp8, sx_tok);
+        }
         st = ops->qkvg_f16(stream, pack, x_f16);
     } else {
         st = detail::launch_mixed_qkvg_f16(stream, pack, x_f16);

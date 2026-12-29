@@ -527,6 +527,7 @@ SyntheticMatrix create_synthetic_matrix(
     REQUIRE(buf.value().copy_from_host(m.repacked.data(), static_cast<size_t>(rep_bytes)).ok());
     m.dev_buf = std::move(buf.value());
     m.tensor  = WeightTensor::make_repacked(m.dev_buf.data(), rows, cols, quant);
+    m.tensor.fp8_w_scale = compute_tile32x256_fp8_w_scale(quant, m.repacked, rows, cols);
     REQUIRE(m.tensor.valid());
     return m;
 }
@@ -1734,5 +1735,302 @@ TEST_CASE("GPU: WP1C.2 gemm_f16_in_f32_out_peer_push_f16 & peer_push_q8 bit-exac
         CHECK(std::memcmp(ps_ref.data(), ps_fus.data(), ps_ref.size() * 2u) == 0);
         CHECK(std::memcmp(lq_ref.data(), lq_fus.data(), lq_ref.size()) == 0);
         CHECK(std::memcmp(pq_ref.data(), pq_fus.data(), pq_ref.size()) == 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. WP 1C.3: RDNA 4 (gfx12) Native OCP FP8 WMMA Quantized Prefill Suite
+//    Tests Q4_K, Q8_0, MXFP4, FP8 across single GEMM (f32/f16, accumulate),
+//    fused SwiGLU, fused QKVG, adversarial shapes (T=128..2048, N=133..6656,
+//    K=256..22528), OutlierScales/AllZero/NegativeOnly, A/B kill-switch parity,
+//    10x bit-exact determinism, and HotLoopGuard == 0.
+// ---------------------------------------------------------------------------
+TEST_CASE("GPU: RDNA 4 (gfx12) native FP8 WMMA prefill, SwiGLU, QKVG, A/B parity & determinism") {
+    const int dev_id = pick_gpu_device();
+    auto devs = query_hip_device_info();
+    REQUIRE(devs.ok());
+    bool is_gfx12 = false;
+    for (const auto& d : devs.value()) {
+        if (d.device_id == dev_id) {
+            is_gfx12 = (d.arch == GpuArch::Gfx12);
+            break;
+        }
+    }
+
+    auto stream = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream.ok());
+
+    auto scratch_res = HipDeviceBuffer::allocate(64ULL << 20, dev_id);
+    REQUIRE(scratch_res.ok());
+    auto& scratch = scratch_res.value();
+
+    auto check_fp8_metrics = [&](const std::vector<float>& got,
+                                 const std::vector<double>& ref,
+                                 bool all_zero,
+                                 const char* label) {
+        REQUIRE(got.size() == ref.size());
+        double num = 0.0;
+        double den_ref = 0.0;
+        double den_got = 0.0;
+        double dot = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double g = static_cast<double>(got[i]);
+            const double r = ref[i];
+            REQUIRE(std::isfinite(g));
+            const double diff = g - r;
+            num     += diff * diff;
+            den_ref += r * r;
+            den_got += g * g;
+            dot     += g * r;
+        }
+        if (all_zero || den_ref < 1e-12) {
+            CHECK_MESSAGE(std::sqrt(num) < 1e-4, label);
+            return;
+        }
+        const double rel_l2 = std::sqrt(num) / std::sqrt(den_ref);
+        const double cos_sim = dot / (std::sqrt(den_ref) * std::sqrt(den_got) + 1e-18);
+        // Tight OCP FP8 E4M3FN theoretical accuracy envelope (3-bit mantissa -> ~2-3.5% RMS, >0.998 cos)
+        const double max_rel = is_gfx12 ? 0.065 : 0.003;
+        const double min_cos = is_gfx12 ? 0.9975 : 0.99999;
+        CHECK_MESSAGE(rel_l2 <= max_rel, label << " rel_l2=" << rel_l2 << " cos=" << cos_sim);
+        CHECK_MESSAGE(cos_sim >= min_cos, label << " cos=" << cos_sim << " rel_l2=" << rel_l2);
+    };
+
+    const std::array<QuantId, 4> kGfx12Quants = {
+        QuantId::Q4_K, QuantId::Q8_0, QuantId::MXFP4, QuantId::FP8
+    };
+
+    // (A) All 4 Tier-A native-FP8 quants vs exact FP64 CPU reference AND A/B kill switch
+    //     across T = {128, 129, 255, 256}, N = {256, 133}, K = 512, accumulate=true/false, f32/f16
+    uint32_t seed = 0x1C30u;
+    for (QuantId q : kGfx12Quants) {
+        CAPTURE(quant_id_name(q));
+        for (uint32_t N : {256u, 133u}) {
+            auto W = create_synthetic_matrix(dev_id, q, N, 512u, seed++);
+            for (uint32_t T : {128u, 129u, 255u, 256u}) {
+                CAPTURE(N);
+                CAPTURE(T);
+                const auto hx = make_synthetic_x_f16(T, 512u, seed++);
+                auto dx = HipDeviceBuffer::allocate(hx.size() * sizeof(uint16_t), dev_id).value();
+                auto dy_on  = HipDeviceBuffer::allocate(static_cast<size_t>(T) * N * sizeof(float), dev_id).value();
+                auto dy_off = HipDeviceBuffer::allocate(static_cast<size_t>(T) * N * sizeof(float), dev_id).value();
+                REQUIRE(dx.copy_from_host(hx.data(), hx.size() * sizeof(uint16_t)).ok());
+
+                {
+                    ScopedGfx12NativeWmma on(true);
+                    REQUIRE(gemm_f16_in_f32_out(
+                        stream.value(), W.tensor, dx.data(), dy_on.as<float>(),
+                        T, scratch.data(), scratch.size_bytes(), false).ok());
+                }
+                {
+                    ScopedGfx12NativeWmma off(false);
+                    REQUIRE(gemm_f16_in_f32_out(
+                        stream.value(), W.tensor, dx.data(), dy_off.as<float>(),
+                        T, scratch.data(), scratch.size_bytes(), false).ok());
+                }
+                REQUIRE(stream.value().synchronize().ok());
+
+                std::vector<float> hy_on(static_cast<size_t>(T) * N);
+                std::vector<float> hy_off(static_cast<size_t>(T) * N);
+                REQUIRE(dy_on.copy_to_host(hy_on.data(), hy_on.size() * sizeof(float)).ok());
+                REQUIRE(dy_off.copy_to_host(hy_off.data(), hy_off.size() * sizeof(float)).ok());
+
+                const auto ref = cpu_gemm_ref(W, hx, T);
+                check_fp8_metrics(hy_on, ref.exact_f64, false, "gfx12_fp8_single_f32_vs_fp64");
+                std::vector<double> off_f64(hy_off.begin(), hy_off.end());
+                check_fp8_metrics(hy_on, off_f64, false, "gfx12_fp8_single_f32_ab_parity");
+
+                if (T == 129u && N == 256u) {
+                    // accumulate=true on FP32 output
+                    {
+                        ScopedGfx12NativeWmma on(true);
+                        REQUIRE(gemm_f16_in_f32_out(
+                            stream.value(), W.tensor, dx.data(), dy_on.as<float>(),
+                            T, scratch.data(), scratch.size_bytes(), true).ok());
+                    }
+                    REQUIRE(stream.value().synchronize().ok());
+                    REQUIRE(dy_on.copy_to_host(hy_on.data(), hy_on.size() * sizeof(float)).ok());
+                    std::vector<double> ref2(ref.exact_f64.size());
+                    for (size_t i = 0; i < ref2.size(); ++i) ref2[i] = ref.exact_f64[i] * 2.0;
+                    check_fp8_metrics(hy_on, ref2, false, "gfx12_fp8_single_f32_accum");
+
+                    // FP16 output + accumulate=true
+                    auto dy16 = HipDeviceBuffer::allocate(static_cast<size_t>(T) * N * sizeof(uint16_t), dev_id).value();
+                    {
+                        ScopedGfx12NativeWmma on(true);
+                        REQUIRE(gemm_f16_in_f16_out(
+                            stream.value(), W.tensor, dx.data(), dy16.data(),
+                            T, scratch.data(), scratch.size_bytes(), false).ok());
+                        REQUIRE(gemm_f16_in_f16_out(
+                            stream.value(), W.tensor, dx.data(), dy16.data(),
+                            T, scratch.data(), scratch.size_bytes(), true).ok());
+                    }
+                    REQUIRE(stream.value().synchronize().ok());
+                    std::vector<uint16_t> hy16(static_cast<size_t>(T) * N);
+                    REQUIRE(dy16.copy_to_host(hy16.data(), hy16.size() * sizeof(uint16_t)).ok());
+                    std::vector<float> hy16_f(hy16.size());
+                    for (size_t i = 0; i < hy16.size(); ++i) hy16_f[i] = f16_to_f32(hy16[i]);
+                    check_fp8_metrics(hy16_f, ref2, false, "gfx12_fp8_single_f16_accum");
+                }
+            }
+        }
+
+        // (B) Fused SwiGLU + Fused QKVG (4 mats) vs A/B kill switch & FP64 reference
+        {
+            const uint32_t T = 255u;
+            const uint32_t N = 256u;
+            const uint32_t K = 512u;
+            auto Wg = create_synthetic_matrix(dev_id, q, N, K, seed++);
+            auto Wu = create_synthetic_matrix(dev_id, q, N, K, seed++);
+            const auto hx = make_synthetic_x_f16(T, K, seed++);
+            auto dx = HipDeviceBuffer::allocate(hx.size() * sizeof(uint16_t), dev_id).value();
+            REQUIRE(dx.copy_from_host(hx.data(), hx.size() * sizeof(uint16_t)).ok());
+
+            auto dy_sw_on  = HipDeviceBuffer::allocate(static_cast<size_t>(T) * N * sizeof(uint16_t), dev_id).value();
+            auto dy_sw_off = HipDeviceBuffer::allocate(static_cast<size_t>(T) * N * sizeof(uint16_t), dev_id).value();
+            {
+                ScopedGfx12NativeWmma on(true);
+                REQUIRE(gemm_swiglu_f16_in_f16_out(
+                    stream.value(), Wg.tensor, Wu.tensor, dx.data(), dy_sw_on.data(),
+                    T, scratch.data(), scratch.size_bytes()).ok());
+            }
+            {
+                ScopedGfx12NativeWmma off(false);
+                REQUIRE(gemm_swiglu_f16_in_f16_out(
+                    stream.value(), Wg.tensor, Wu.tensor, dx.data(), dy_sw_off.data(),
+                    T, scratch.data(), scratch.size_bytes()).ok());
+            }
+            REQUIRE(stream.value().synchronize().ok());
+            std::vector<uint16_t> h_on(static_cast<size_t>(T) * N), h_off(static_cast<size_t>(T) * N);
+            REQUIRE(dy_sw_on.copy_to_host(h_on.data(), h_on.size() * sizeof(uint16_t)).ok());
+            REQUIRE(dy_sw_off.copy_to_host(h_off.data(), h_off.size() * sizeof(uint16_t)).ok());
+            std::vector<float>  f_on(h_on.size());
+            std::vector<double> f_off(h_off.size());
+            for (size_t i = 0; i < h_on.size(); ++i) {
+                f_on[i]  = f16_to_f32(h_on[i]);
+                f_off[i] = static_cast<double>(f16_to_f32(h_off[i]));
+            }
+            check_fp8_metrics(f_on, f_off, false, "gfx12_fp8_swiglu_ab_parity");
+
+            // Fused 4-mat QKVG (Q=256, K=128, V=128, Gate=256)
+            auto Wk = create_synthetic_matrix(dev_id, q, 128u, K, seed++);
+            auto Wv = create_synthetic_matrix(dev_id, q, 128u, K, seed++);
+            auto dq_on  = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 256u * 2u, dev_id).value();
+            auto dk_on  = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 128u * 2u, dev_id).value();
+            auto dv_on  = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 128u * 2u, dev_id).value();
+            auto dg_on  = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 256u * 2u, dev_id).value();
+            auto dq_off = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 256u * 2u, dev_id).value();
+            auto dk_off = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 128u * 2u, dev_id).value();
+            auto dv_off = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 128u * 2u, dev_id).value();
+            auto dg_off = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 256u * 2u, dev_id).value();
+            {
+                ScopedGfx12NativeWmma on(true);
+                REQUIRE(gemm_qkvg_f16_in_f16_out(
+                    stream.value(), Wg.tensor, Wk.tensor, Wv.tensor, &Wu.tensor,
+                    dx.data(), dq_on.data(), dk_on.data(), dv_on.data(), dg_on.data(),
+                    T, scratch.data(), scratch.size_bytes()).ok());
+            }
+            {
+                ScopedGfx12NativeWmma off(false);
+                REQUIRE(gemm_qkvg_f16_in_f16_out(
+                    stream.value(), Wg.tensor, Wk.tensor, Wv.tensor, &Wu.tensor,
+                    dx.data(), dq_off.data(), dk_off.data(), dv_off.data(), dg_off.data(),
+                    T, scratch.data(), scratch.size_bytes()).ok());
+            }
+            REQUIRE(stream.value().synchronize().ok());
+            auto cmp_f16_buf = [&](HipDeviceBuffer& a, HipDeviceBuffer& b, size_t elems, const char* lbl) {
+                std::vector<uint16_t> ha(elems), hb(elems);
+                REQUIRE(a.copy_to_host(ha.data(), elems * 2u).ok());
+                REQUIRE(b.copy_to_host(hb.data(), elems * 2u).ok());
+                std::vector<float>  fa(elems);
+                std::vector<double> fb(elems);
+                for (size_t i = 0; i < elems; ++i) {
+                    fa[i] = f16_to_f32(ha[i]);
+                    fb[i] = static_cast<double>(f16_to_f32(hb[i]));
+                }
+                check_fp8_metrics(fa, fb, false, lbl);
+            };
+            cmp_f16_buf(dq_on, dq_off, static_cast<size_t>(T) * 256u, "gfx12_fp8_qkvg_q");
+            cmp_f16_buf(dk_on, dk_off, static_cast<size_t>(T) * 128u, "gfx12_fp8_qkvg_k");
+            cmp_f16_buf(dv_on, dv_off, static_cast<size_t>(T) * 128u, "gfx12_fp8_qkvg_v");
+            cmp_f16_buf(dg_on, dg_off, static_cast<size_t>(T) * 256u, "gfx12_fp8_qkvg_g");
+        }
+    }
+
+    // (C) Adversarial patterns (AllZero, OutlierScales, NegativeOnly) on Q4_K T=256
+    for (WeightPattern pat : {WeightPattern::AllZero, WeightPattern::OutlierScales, WeightPattern::NegativeOnly}) {
+        auto W = create_synthetic_matrix(dev_id, QuantId::Q4_K, 256u, 512u, seed++, pat);
+        const auto hx = make_synthetic_x_f16(256u, 512u, seed++, pat == WeightPattern::NegativeOnly);
+        auto dx = HipDeviceBuffer::allocate(hx.size() * 2u, dev_id).value();
+        auto dy = HipDeviceBuffer::allocate(256u * 256u * 4u, dev_id).value();
+        REQUIRE(dx.copy_from_host(hx.data(), hx.size() * 2u).ok());
+        {
+            ScopedGfx12NativeWmma on(true);
+            REQUIRE(gemm_f16_in_f32_out(
+                stream.value(), W.tensor, dx.data(), dy.as<float>(),
+                256u, scratch.data(), scratch.size_bytes(), false).ok());
+        }
+        REQUIRE(stream.value().synchronize().ok());
+        std::vector<float> hy(256u * 256u);
+        REQUIRE(dy.copy_to_host(hy.data(), hy.size() * 4u).ok());
+        const auto ref = cpu_gemm_ref(W, hx, 256u);
+        check_fp8_metrics(hy, ref.exact_f64, pat == WeightPattern::AllZero, "gfx12_fp8_pattern");
+    }
+
+    // (D) Realistic LLM prefill shapes (T=512, 1024, 2048; N=1024, 6656; K=6656, 22528),
+    //     10x bit-exact determinism, and HotLoopGuard == 0!
+    struct LargeShape { uint32_t T; uint32_t N; uint32_t K; };
+    for (const LargeShape& sh : std::array<LargeShape, 4>{
+             LargeShape{512u,  1024u, 6656u},
+             LargeShape{1024u, 6656u, 6656u},
+             LargeShape{2048u, 1024u, 6656u},
+             LargeShape{256u,  1024u, 22528u}}) {
+        CAPTURE(sh.T);
+        CAPTURE(sh.N);
+        CAPTURE(sh.K);
+        auto W  = create_synthetic_matrix(dev_id, QuantId::Q4_K, sh.N, sh.K, seed++);
+        const auto hx = make_synthetic_x_f16(sh.T, sh.K, seed++);
+        auto dx     = HipDeviceBuffer::allocate(hx.size() * 2u, dev_id).value();
+        auto dy_on  = HipDeviceBuffer::allocate(static_cast<size_t>(sh.T) * sh.N * 4u, dev_id).value();
+        auto dy_off = HipDeviceBuffer::allocate(static_cast<size_t>(sh.T) * sh.N * 4u, dev_id).value();
+        REQUIRE(dx.copy_from_host(hx.data(), hx.size() * 2u).ok());
+
+        {
+            HotLoopGuard::reset_violation_count();
+            ScopedGfx12NativeWmma on(true);
+            HotLoopGuard guard;
+            REQUIRE(gemm_f16_in_f32_out(
+                stream.value(), W.tensor, dx.data(), dy_on.as<float>(),
+                sh.T, scratch.data(), scratch.size_bytes(), false).ok());
+            CHECK(HotLoopGuard::violation_count() == 0u);
+        }
+        {
+            ScopedGfx12NativeWmma off(false);
+            REQUIRE(gemm_f16_in_f32_out(
+                stream.value(), W.tensor, dx.data(), dy_off.as<float>(),
+                sh.T, scratch.data(), scratch.size_bytes(), false).ok());
+        }
+        REQUIRE(stream.value().synchronize().ok());
+
+        std::vector<float> h_on(static_cast<size_t>(sh.T) * sh.N);
+        std::vector<float> h_off(static_cast<size_t>(sh.T) * sh.N);
+        REQUIRE(dy_on.copy_to_host(h_on.data(), h_on.size() * 4u).ok());
+        REQUIRE(dy_off.copy_to_host(h_off.data(), h_off.size() * 4u).ok());
+        std::vector<double> d_off(h_off.begin(), h_off.end());
+        check_fp8_metrics(h_on, d_off, false, "gfx12_fp8_large_shape_ab");
+
+        // 10x bit-exact determinism check on (T=512, N=1024, K=6656)
+        if (sh.T == 512u) {
+            std::vector<float> h_repeat(h_on.size());
+            ScopedGfx12NativeWmma on(true);
+            for (int iter = 0; iter < 10; ++iter) {
+                REQUIRE(gemm_f16_in_f32_out(
+                    stream.value(), W.tensor, dx.data(), dy_on.as<float>(),
+                    sh.T, scratch.data(), scratch.size_bytes(), false).ok());
+                REQUIRE(stream.value().synchronize().ok());
+                REQUIRE(dy_on.copy_to_host(h_repeat.data(), h_repeat.size() * 4u).ok());
+                REQUIRE(std::memcmp(h_on.data(), h_repeat.data(), h_on.size() * 4u) == 0);
+            }
+        }
     }
 }

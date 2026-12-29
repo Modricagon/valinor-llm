@@ -8,10 +8,11 @@
 namespace valinor::engine::kernels::device {
 
 struct TraitQ4K {
-    static constexpr QuantId  kQuantId      = QuantId::Q4_K;
-    static constexpr uint32_t kHeaderBytes  = 512u;
-    static constexpr uint32_t kPayloadBytes = 4096u;
-    static constexpr uint32_t kTileBytes    = 4608u;
+    static constexpr QuantId  kQuantId          = QuantId::Q4_K;
+    static constexpr uint32_t kHeaderBytes      = 512u;
+    static constexpr uint32_t kPayloadBytes     = 4096u;
+    static constexpr uint32_t kTileBytes        = 4608u;
+    static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
         float    d;
@@ -293,6 +294,82 @@ struct TraitQ4K {
             acc = fmaf(neg_dm, sum_x, acc);
         }
         return acc;
+    }
+
+    // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface
+    using RawHdrFp8 = uint4;
+    using Raw16Fp8  = uint2;
+
+    __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return reinterpret_cast<const uint4*>(tile_ptr)[lane];
+    }
+
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
+        const RawHdrFp8& raw,
+        float w_scale) {
+        TileHeader h = unpack_header(raw);
+        h.d        *= w_scale;
+        h.neg_dmin *= w_scale;
+        return h;
+    }
+
+    __device__ static __forceinline__ Raw16Fp8 prefetch_raw_16_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t half_idx = chunk16 & 1u;
+        const auto* payload_u2  = reinterpret_cast<const uint2*>(tile_ptr + kHeaderBytes);
+        return payload_u2[(sb * 32u + lane) * 2u + half_idx];
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        float) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        float ds     = 0.0f;
+        float neg_dm = 0.0f;
+        get_sb_scale_min(h, chunk16 >> 1u, ds, neg_dm);
+        const Half2 ds_h2  = {static_cast<_Float16>(ds),     static_cast<_Float16>(ds)};
+        const Half2 ndm_h2 = {static_cast<_Float16>(neg_dm), static_cast<_Float16>(neg_dm)};
+        auto to_h2 = [](uint32_t bits) __attribute__((always_inline)) -> Half2 {
+            Half2 out{};
+            __builtin_memcpy(&out, &bits, 4u);
+            return out;
+        };
+        const Half2 kNeg1024 = {static_cast<_Float16>(-1024.0f), static_cast<_Float16>(-1024.0f)};
+        const Half2 kDiv16   = {static_cast<_Float16>(0.0625f),  static_cast<_Float16>(0.0625f)};
+        const Half2 kNeg64   = {static_cast<_Float16>(-64.0f),   static_cast<_Float16>(-64.0f)};
+
+        auto pack8 = [&](uint32_t w) __attribute__((always_inline)) -> uint2 {
+            const uint32_t w_hi = w >> 8u;
+            const Half2 v04 = __builtin_elementwise_fma(
+                to_h2((w & 0x000F000Fu) | 0x64006400u) + kNeg1024, ds_h2, ndm_h2);
+            const Half2 v15 = __builtin_elementwise_fma(
+                __builtin_elementwise_fma(to_h2((w & 0x00F000F0u) | 0x64006400u), kDiv16, kNeg64), ds_h2, ndm_h2);
+            const Half2 v26 = __builtin_elementwise_fma(
+                to_h2((w_hi & 0x000F000Fu) | 0x64006400u) + kNeg1024, ds_h2, ndm_h2);
+            const Half2 v37 = __builtin_elementwise_fma(
+                __builtin_elementwise_fma(to_h2((w_hi & 0x00F000F0u) | 0x64006400u), kDiv16, kNeg64), ds_h2, ndm_h2);
+            uint32_t p0 = 0u;
+            uint32_t p1 = 0u;
+            p0 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(v04[0]), static_cast<float>(v15[0]), p0);
+            p0 = cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(v26[0]), static_cast<float>(v37[0]), p0);
+            p1 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(v04[1]), static_cast<float>(v15[1]), p1);
+            p1 = cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(v26[1]), static_cast<float>(v37[1]), p1);
+            return make_uint2(p0, p1);
+        };
+        const uint2 lo = pack8(raw.x);
+        const uint2 hi = pack8(raw.y);
+        return make_uint4(lo.x, lo.y, hi.x, hi.y);
+#else
+        (void)raw; (void)h; (void)chunk16;
+        return make_uint4(0u, 0u, 0u, 0u);
+#endif
     }
 };
 

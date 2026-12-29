@@ -298,7 +298,9 @@ core::Result<kernels::WeightTensor> load_row_sharded_matrix(
         !st.ok()) {
         return st;
     }
-    return kernels::WeightTensor::make_repacked(slice.value().ptr, slice_rows, cols, quant);
+    auto wt = kernels::WeightTensor::make_repacked(slice.value().ptr, slice_rows, cols, quant);
+    wt.fp8_w_scale = kernels::compute_tile32x256_fp8_w_scale(quant, repack_buf, slice_rows, cols);
+    return wt;
 }
 
 core::Result<kernels::WeightTensor> load_col_sharded_matrix(
@@ -378,7 +380,9 @@ core::Result<kernels::WeightTensor> load_col_sharded_matrix(
         !st.ok()) {
         return st;
     }
-    return kernels::WeightTensor::make_repacked(slice.value().ptr, rows, col_count, eff_quant);
+    auto wt = kernels::WeightTensor::make_repacked(slice.value().ptr, rows, col_count, eff_quant);
+    wt.fp8_w_scale = kernels::compute_tile32x256_fp8_w_scale(eff_quant, repack_buf, rows, col_count);
+    return wt;
 }
 
 core::Result<kernels::WeightTensor> repack_row_sharded_to_host(
@@ -405,7 +409,10 @@ core::Result<kernels::WeightTensor> repack_row_sharded_to_host(
             std::span<uint8_t>(dst_host, static_cast<size_t>(out_bytes))); !st.ok()) {
         return st;
     }
-    return kernels::WeightTensor::make_repacked(dst_dev, slice_rows, cols, quant);
+    auto wt = kernels::WeightTensor::make_repacked(dst_dev, slice_rows, cols, quant);
+    wt.fp8_w_scale = kernels::compute_tile32x256_fp8_w_scale(
+        quant, std::span<const uint8_t>(dst_host, static_cast<size_t>(out_bytes)), slice_rows, cols);
+    return wt;
 }
 
 core::Result<kernels::WeightTensor> repack_col_sharded_to_host(
@@ -478,7 +485,10 @@ core::Result<kernels::WeightTensor> repack_col_sharded_to_host(
             std::span<uint8_t>(dst_host, static_cast<size_t>(out_bytes))); !st.ok()) {
         return st;
     }
-    return kernels::WeightTensor::make_repacked(dst_dev, rows, col_count, eff_quant);
+    auto wt = kernels::WeightTensor::make_repacked(dst_dev, rows, col_count, eff_quant);
+    wt.fp8_w_scale = kernels::compute_tile32x256_fp8_w_scale(
+        eff_quant, std::span<const uint8_t>(dst_host, static_cast<size_t>(out_bytes)), rows, col_count);
+    return wt;
 }
 
 #endif // VALINOR_HAS_HIP
@@ -1424,6 +1434,18 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         rs.ffn_hidden_f16     = p_ffn.value();
         rs.logits_f32         = static_cast<float*>(p_log.value());
         rs.gemm_scratch       = p_gs.value();
+        {
+            // Zero-extra-VRAM dead-liveness scratch aliasing for RDNA 4 native FP8 prefill:
+            //   - p_q..p_ao are strictly contiguous and 100% dead during FFN (SwiGLU + W_down).
+            //   - p_ffn is 100% dead during Attention (QKVG + W_o).
+            const size_t ao_b =
+                static_cast<size_t>(max_batch_tokens_) * std::max<uint32_t>(1u, q_dim_local) * sizeof(uint16_t);
+            const auto* q_byte  = static_cast<const uint8_t*>(rs.q_f16);
+            const auto* ao_byte = static_cast<const uint8_t*>(rs.attn_out_f16);
+            rs.attn_dead_slab_b = (ao_byte >= q_byte) ? (static_cast<size_t>(ao_byte - q_byte) + ao_b) : 0u;
+            rs.ffn_dead_slab_b  =
+                static_cast<size_t>(max_batch_tokens_) * std::max<uint32_t>(1u, ffn_local) * sizeof(uint16_t);
+        }
         rs.fa2_scratch        = p_fs.value();
         rs.vtopk_scratch      = p_vs.value();
         auto* vmeta_base      = static_cast<uint8_t*>(p_vmeta.value());
@@ -2031,6 +2053,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     load_cfg_.overflow_ffn_layers = eff_overflow_ffn;
     load_cfg_.max_parallel_slots  = max_parallel_slots_;
     tp_q8_prefill_threshold_      = cfg.tp_q8_prefill_threshold;
+    kernels::set_gfx12_native_wmma_enabled(cfg.gfx12_native_wmma);
     loaded_   = true;
     rebuild_kv_fingerprint();
     step_seq_ = 0u;
@@ -2228,14 +2251,28 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
         }
     }
 
+    const bool alias_prefill_scratch = (T >= kernels::kGfx12NativeWmmaMinTokens);
+    void*  attn_gs   = (alias_prefill_scratch && rs.ffn_dead_slab_b > rs.gemm_scratch_b)
+                           ? rs.ffn_hidden_f16
+                           : rs.gemm_scratch;
+    size_t attn_gs_b = (alias_prefill_scratch && rs.ffn_dead_slab_b > rs.gemm_scratch_b)
+                           ? rs.ffn_dead_slab_b
+                           : rs.gemm_scratch_b;
+    void*  ffn_gs    = (alias_prefill_scratch && rs.attn_dead_slab_b > rs.gemm_scratch_b)
+                           ? rs.q_f16
+                           : rs.gemm_scratch;
+    size_t ffn_gs_b  = (alias_prefill_scratch && rs.attn_dead_slab_b > rs.gemm_scratch_b)
+                           ? rs.attn_dead_slab_b
+                           : rs.gemm_scratch_b;
+
     blocks::AttentionScratchBuffers asc{};
     asc.q_f16        = rs.q_f16;
     asc.k_f16        = rs.k_f16;
     asc.v_f16        = rs.v_f16;
     asc.gate_f16     = rs.gate_f16;
     asc.attn_out_f16 = rs.attn_out_f16;
-    asc.gemm_scratch = rs.gemm_scratch;
-    asc.gemm_bytes   = rs.gemm_scratch_b;
+    asc.gemm_scratch = attn_gs;
+    asc.gemm_bytes   = attn_gs_b;
     asc.fa2_scratch  = rs.fa2_scratch;
     asc.fa2_bytes    = rs.fa2_scratch_b;
 
@@ -2292,7 +2329,7 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
         // Dense FFN: fused SwiGLU -> W_down
         if (auto st = layer.ffn.forward_local(
                 stream, rs.h_norm_f16, rs.ffn_hidden_f16, rs.sublayer_f32, T,
-                rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook,
+                ffn_gs, ffn_gs_b, load_cfg_.lora_hook,
                 gemm_split_k_override_, prof); !st.ok()) {
             return st;
         }
@@ -2630,14 +2667,28 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
         return w;
     };
 
+    const bool alias_prefill_scratch = (T >= kernels::kGfx12NativeWmmaMinTokens);
+    void*  attn_gs   = (alias_prefill_scratch && rs.ffn_dead_slab_b > rs.gemm_scratch_b)
+                           ? rs.ffn_hidden_f16
+                           : rs.gemm_scratch;
+    size_t attn_gs_b = (alias_prefill_scratch && rs.ffn_dead_slab_b > rs.gemm_scratch_b)
+                           ? rs.ffn_dead_slab_b
+                           : rs.gemm_scratch_b;
+    void*  ffn_gs    = (alias_prefill_scratch && rs.attn_dead_slab_b > rs.gemm_scratch_b)
+                           ? rs.q_f16
+                           : rs.gemm_scratch;
+    size_t ffn_gs_b  = (alias_prefill_scratch && rs.attn_dead_slab_b > rs.gemm_scratch_b)
+                           ? rs.attn_dead_slab_b
+                           : rs.gemm_scratch_b;
+
     blocks::AttentionScratchBuffers asc{};
     asc.q_f16        = rs.q_f16;
     asc.k_f16        = rs.k_f16;
     asc.v_f16        = rs.v_f16;
     asc.gate_f16     = rs.gate_f16;
     asc.attn_out_f16 = rs.attn_out_f16;
-    asc.gemm_scratch = rs.gemm_scratch;
-    asc.gemm_bytes   = rs.gemm_scratch_b;
+    asc.gemm_scratch = attn_gs;
+    asc.gemm_bytes   = attn_gs_b;
     asc.fa2_scratch  = rs.fa2_scratch;
     asc.fa2_bytes    = rs.fa2_scratch_b;
 
@@ -2754,7 +2805,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
                 const auto& layer = rs.layers[schedule_[s].layer_idx];
                 if (auto fst = layer.ffn.forward_local(
                         st, rs.h_norm_f16, rs.ffn_hidden_f16, rs.sublayer_f32, T,
-                        rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook,
+                        ffn_gs, ffn_gs_b, load_cfg_.lora_hook,
                         gemm_split_k_override_, prof); !fst.ok()) {
                     return fst;
                 }
@@ -2788,7 +2839,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
             const blocks::DenseFfnWeights staged_w = make_staged_ffn_weights(meta, slot);
             return layer.ffn.forward_local_with_weights(
                 st, staged_w, rs.h_norm_f16, rs.ffn_hidden_f16, rs.sublayer_f32, T,
-                rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook,
+                ffn_gs, ffn_gs_b, load_cfg_.lora_hook,
                 gemm_split_k_override_, prof);
         };
 
@@ -2831,7 +2882,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
             const auto& layer = rs.layers[schedule_[s].layer_idx];
             if (auto fst = layer.ffn.forward_local(
                     st, rs.h_norm_f16, rs.ffn_hidden_f16, rs.sublayer_f32, T,
-                    rs.gemm_scratch, rs.gemm_scratch_b, load_cfg_.lora_hook,
+                    ffn_gs, ffn_gs_b, load_cfg_.lora_hook,
                     gemm_split_k_override_, prof); !fst.ok()) {
                 return fst;
             }

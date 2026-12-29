@@ -307,6 +307,8 @@ private:
         float*                                  logits_f32      = nullptr; // [max_lm_t, vocab_local]
         void*                                   gemm_scratch    = nullptr;
         size_t                                  gemm_scratch_b  = 0;
+        size_t                                  attn_dead_slab_b = 0; // Contiguous p_q..p_ao bytes (dead during FFN)
+        size_t                                  ffn_dead_slab_b  = 0; // p_ffn bytes (dead during Attention)
         void*                                   fa2_scratch     = nullptr;
         size_t                                  fa2_scratch_b   = 0;
         void*                                   vtopk_scratch   = nullptr;

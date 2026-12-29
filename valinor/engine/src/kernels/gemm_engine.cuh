@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gfx12_fp8_prefill.cuh"
 #include "quant_registry.hpp"
 #include "wmma_adapter.cuh"
 
@@ -2997,16 +2998,24 @@ core::Status launch_trait_gemm_f32_peer_q8(
 
 template <typename Trait>
 const detail::QuantKernelOps* make_trait_ops() noexcept {
-    static const detail::QuantKernelOps kOps = {
-        Trait::kQuantId,
-        &launch_trait_gemm_f32<Trait>,
-        &launch_trait_gemm_f16<Trait>,
-        &launch_trait_swiglu_f16<Trait>,
-        &launch_trait_qkvg_f16<Trait>,
-        &launch_trait_embed_lookup<Trait>,
-        &launch_trait_gemm_f32_peer_f16<Trait>,
-        &launch_trait_gemm_f32_peer_q8<Trait>,
-    };
+    static const detail::QuantKernelOps kOps = []() {
+        detail::QuantKernelOps ops{};
+        ops.quant             = Trait::kQuantId;
+        ops.gemm_f32          = &launch_trait_gemm_f32<Trait>;
+        ops.gemm_f16          = &launch_trait_gemm_f16<Trait>;
+        ops.swiglu_f16        = &launch_trait_swiglu_f16<Trait>;
+        ops.qkvg_f16          = &launch_trait_qkvg_f16<Trait>;
+        ops.embed_lookup      = &launch_trait_embed_lookup<Trait>;
+        ops.gemm_f32_peer_f16 = &launch_trait_gemm_f32_peer_f16<Trait>;
+        ops.gemm_f32_peer_q8  = &launch_trait_gemm_f32_peer_q8<Trait>;
+        if constexpr (has_gfx12_fp8_v<Trait>) {
+            ops.gemm_f32_gfx12_fp8   = &launch_gemm_f32_gfx12_fp8_impl<Trait>;
+            ops.gemm_f16_gfx12_fp8   = &launch_gemm_f16_gfx12_fp8_impl<Trait>;
+            ops.swiglu_f16_gfx12_fp8 = &launch_swiglu_f16_gfx12_fp8_impl<Trait>;
+            ops.qkvg_f16_gfx12_fp8   = &launch_qkvg_f16_gfx12_fp8_impl<Trait>;
+        }
+        return ops;
+    }();
     return &kOps;
 }
 

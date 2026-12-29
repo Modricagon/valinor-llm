@@ -2148,3 +2148,145 @@ TEST_CASE("WP1C.2 CPU: Autopilot tp_draft_shard auto threshold (n_layers>=3 vs 1
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+TEST_CASE("Autopilot: gfx12_native_wmma mode parser, auto selection, CLI/Env precedence & kill switch") {
+    // 1. Mode parser: auto, on, off, whitespace, invalid
+    CHECK(parse_gfx12_native_wmma_mode("auto") == Gfx12NativeWmmaMode::Auto);
+    CHECK(parse_gfx12_native_wmma_mode(" AUTO ") == Gfx12NativeWmmaMode::Auto);
+    CHECK(parse_gfx12_native_wmma_mode("on") == Gfx12NativeWmmaMode::On);
+    CHECK(parse_gfx12_native_wmma_mode("1") == Gfx12NativeWmmaMode::On);
+    CHECK(parse_gfx12_native_wmma_mode("true") == Gfx12NativeWmmaMode::On);
+    CHECK(parse_gfx12_native_wmma_mode("yes") == Gfx12NativeWmmaMode::On);
+    CHECK(parse_gfx12_native_wmma_mode("off") == Gfx12NativeWmmaMode::Off);
+    CHECK(parse_gfx12_native_wmma_mode("0") == Gfx12NativeWmmaMode::Off);
+    CHECK(parse_gfx12_native_wmma_mode("false") == Gfx12NativeWmmaMode::Off);
+    CHECK(parse_gfx12_native_wmma_mode("no") == Gfx12NativeWmmaMode::Off);
+    CHECK_FALSE(parse_gfx12_native_wmma_mode("").has_value());
+    CHECK_FALSE(parse_gfx12_native_wmma_mode("   ").has_value());
+    CHECK_FALSE(parse_gfx12_native_wmma_mode("invalid").has_value());
+
+    // 2. Rank auto predicate: true iff any active rank is GpuArch::Gfx12
+    {
+        std::vector<RankPlan> empty_ranks;
+        CHECK_FALSE(should_auto_gfx12_native_wmma(empty_ranks));
+
+        RankPlan r11;
+        r11.arch = GpuArch::Gfx11;
+        RankPlan r12;
+        r12.arch = GpuArch::Gfx12;
+        CHECK_FALSE(should_auto_gfx12_native_wmma({r11}));
+        CHECK(should_auto_gfx12_native_wmma({r12}));
+        CHECK(should_auto_gfx12_native_wmma({r11, r12}));
+    }
+
+    const auto hw_gfx12 = make_hw(true, 64, 48, {make_gpu(0, 120001, 16384, 256, 15419)});
+    const auto hw_gfx11 = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256)});
+    const auto model    = make_muse_q4k();
+
+    // 3. Auto ON on gfx12, Auto OFF on gfx11 (text + JSON formatting)
+    {
+        AutopilotInput in12;
+        in12.hw    = hw_gfx12;
+        in12.model = model;
+        const auto p12 = plan_autopilot(in12);
+        REQUIRE(p12.supported);
+        CHECK(p12.gfx12_native_wmma == true);
+        CHECK(p12.src_gfx12_native_wmma == SettingSource::Autopilot);
+        const std::string txt = format_autopilot_plan_text(p12);
+        CHECK(txt.find("gfx12_native_wmma=on (autopilot)") != std::string::npos);
+        const std::string js = format_autopilot_plan_json(p12);
+        CHECK(js.find("\"gfx12_native_wmma\": true") != std::string::npos);
+
+        AutopilotInput in11;
+        in11.hw    = hw_gfx11;
+        in11.model = model;
+        const auto p11 = plan_autopilot(in11);
+        REQUIRE(p11.supported);
+        CHECK(p11.gfx12_native_wmma == false);
+        CHECK(p11.src_gfx12_native_wmma == SettingSource::Autopilot);
+        CHECK(format_autopilot_plan_text(p11).find("gfx12_native_wmma=off (autopilot)") != std::string::npos);
+    }
+
+    // 4. Env kill switch VALINOR_GFX12_NATIVE_WMMA=0 / 1 / auto / invalid
+    {
+        MockEnv env_off;
+        env_off.vars["VALINOR_GFX12_NATIVE_WMMA"] = "0";
+        AutopilotInput in;
+        in.hw        = hw_gfx12;
+        in.model     = model;
+        in.overrides = parse_user_overrides({}, env_off);
+        REQUIRE(in.overrides.gfx12_native_wmma.has_value());
+        CHECK(*in.overrides.gfx12_native_wmma == false);
+        CHECK(in.overrides.src_gfx12_native_wmma == SettingSource::Env);
+        const auto p = plan_autopilot(in);
+        CHECK(p.gfx12_native_wmma == false);
+        CHECK(p.src_gfx12_native_wmma == SettingSource::Env);
+    }
+    {
+        MockEnv env_auto;
+        env_auto.vars["VALINOR_GFX12_NATIVE_WMMA"] = "auto";
+        const auto ov = parse_user_overrides({}, env_auto);
+        CHECK_FALSE(ov.gfx12_native_wmma.has_value());
+        CHECK(ov.src_gfx12_native_wmma == SettingSource::Default);
+    }
+    {
+        MockEnv env_bad;
+        env_bad.vars["VALINOR_GFX12_NATIVE_WMMA"] = "bogus";
+        const auto ov = parse_user_overrides({"--gfx12-native-wmma=bogus"}, env_bad);
+        CHECK_FALSE(ov.gfx12_native_wmma.has_value());
+    }
+
+    // 5. CLI > Env > Autopilot precedence + --no-gfx12-native-wmma + --gfx12-native-wmma=auto
+    {
+        MockEnv env_off;
+        env_off.vars["VALINOR_GFX12_NATIVE_WMMA"] = "0";
+        AutopilotInput in;
+        in.hw        = hw_gfx12;
+        in.model     = model;
+        in.overrides = parse_user_overrides({"--gfx12-native-wmma", "on"}, env_off);
+        REQUIRE(in.overrides.gfx12_native_wmma.has_value());
+        CHECK(*in.overrides.gfx12_native_wmma == true);
+        CHECK(in.overrides.src_gfx12_native_wmma == SettingSource::Cli);
+        const auto p = plan_autopilot(in);
+        CHECK(p.gfx12_native_wmma == true);
+        CHECK(p.src_gfx12_native_wmma == SettingSource::Cli);
+    }
+    {
+        MockEnv env_on;
+        env_on.vars["VALINOR_GFX12_NATIVE_WMMA"] = "1";
+        const auto ov_no = parse_user_overrides({"--no-gfx12-native-wmma"}, env_on);
+        REQUIRE(ov_no.gfx12_native_wmma.has_value());
+        CHECK(*ov_no.gfx12_native_wmma == false);
+        CHECK(ov_no.src_gfx12_native_wmma == SettingSource::Cli);
+
+        const auto ov_auto = parse_user_overrides({"--gfx12-native-wmma=auto"}, env_on);
+        CHECK_FALSE(ov_auto.gfx12_native_wmma.has_value());
+        CHECK(ov_auto.src_gfx12_native_wmma == SettingSource::Default);
+    }
+
+    // 6. --valinor-auto off still detects gfx12 by default and honors explicit kill switch
+    {
+        MockEnv off_env;
+        off_env.vars["VALINOR_AUTO"] = "0";
+        AutopilotInput in12;
+        in12.hw        = hw_gfx12;
+        in12.model     = model;
+        in12.overrides = parse_user_overrides({}, off_env);
+        const auto p12 = plan_autopilot(in12);
+        CHECK(p12.autopilot_disabled);
+        CHECK(p12.gfx12_native_wmma == true);
+        CHECK(p12.src_gfx12_native_wmma == SettingSource::Default);
+
+        in12.overrides = parse_user_overrides({"--no-gfx12-native-wmma"}, off_env);
+        const auto p12_off = plan_autopilot(in12);
+        CHECK(p12_off.gfx12_native_wmma == false);
+        CHECK(p12_off.src_gfx12_native_wmma == SettingSource::Cli);
+
+        AutopilotInput in11;
+        in11.hw        = hw_gfx11;
+        in11.model     = model;
+        in11.overrides = parse_user_overrides({}, off_env);
+        const auto p11 = plan_autopilot(in11);
+        CHECK(p11.gfx12_native_wmma == false);
+    }
+}
+

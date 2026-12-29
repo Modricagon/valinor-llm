@@ -107,6 +107,43 @@ struct GemmPeerPushQ8 {
     uint32_t T,
     bool accumulate = false) noexcept;
 
+// RDNA 4 (gfx12) native OCP FP8 E4M3FN WMMA prefill path (ADR-0003, Gate G1C):
+// Pure-C++ Zone 1 scratch sizing, eligibility predicate, and Tier-1 runtime kill switch.
+inline constexpr uint32_t kGfx12NativeWmmaMinTokens = 128u;
+
+[[nodiscard]] size_t gfx12_act_fp8_required_bytes(uint32_t T, uint32_t K) noexcept;
+
+[[nodiscard]] bool is_gfx12_native_prefill_quant(QuantId quant) noexcept;
+
+[[nodiscard]] bool can_use_gfx12_native_prefill(
+    QuantId quant,
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    size_t scratch_bytes,
+    bool enabled,
+    bool is_gfx12_device) noexcept;
+
+void               set_gfx12_native_wmma_enabled(bool enabled) noexcept;
+[[nodiscard]] bool is_gfx12_native_wmma_enabled() noexcept;
+
+// Move-only RAII scope guard for clean A/B toggling (e.g. Layer-2 parity tests).
+class ScopedGfx12NativeWmma {
+public:
+    explicit ScopedGfx12NativeWmma(bool enabled) noexcept
+        : prev_(is_gfx12_native_wmma_enabled()) {
+        set_gfx12_native_wmma_enabled(enabled);
+    }
+    ~ScopedGfx12NativeWmma() noexcept {
+        set_gfx12_native_wmma_enabled(prev_);
+    }
+    ScopedGfx12NativeWmma(const ScopedGfx12NativeWmma&)            = delete;
+    ScopedGfx12NativeWmma& operator=(const ScopedGfx12NativeWmma&) = delete;
+
+private:
+    bool prev_ = false;
+};
+
 // Fused decode GEMM + 128-bit BAR1 FP16 peer write + atomic signal.
 // Automatically falls back to standard gemm_f16_in_f32_out + launch_push_peer_and_signal_f32_to_f16
 // when !can_fuse_gemm_peer_push_f16 (requiring local_also_f16 == false on fallback).

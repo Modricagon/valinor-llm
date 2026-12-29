@@ -2491,4 +2491,97 @@ core::Status dequantize_tile32x256_row_f32(
     return core::Status::Ok();
 }
 
+float compute_tile32x256_fp8_w_scale(
+    QuantId quant,
+    std::span<const uint8_t> repacked_bytes,
+    uint32_t rows,
+    uint32_t cols) noexcept {
+    if (quant == QuantId::FP8 || rows == 0u || cols == 0u) {
+        return 1.0f;
+    }
+    const uint64_t expected = repacked_matrix_bytes(quant, rows, cols);
+    if (expected == 0u || repacked_bytes.size() < expected) {
+        return 1.0f;
+    }
+    const uint32_t tile_bytes  = repacked_tile_bytes(quant);
+    const uint32_t n_row_tiles = static_cast<uint32_t>(align_up_32(rows) / kTileRows);
+    const uint32_t n_col_tiles = static_cast<uint32_t>(align_up_256(cols) / kTileCols);
+
+    float max_abs = 0.0f;
+    switch (quant) {
+        case QuantId::Q4_K: {
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const uint8_t* hdr = tile + static_cast<size_t>(lane) * 16u;
+                        const float d    = f16_to_f32(read_le16(hdr));
+                        const float dmin = f16_to_f32(read_le16(hdr + 2u));
+                        uint8_t sc[8];
+                        uint8_t m[8];
+                        unpack_k4_scales_mins(hdr + 4u, sc, m);
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            const float v0  = -dmin * static_cast<float>(m[sb]);
+                            const float v15 = std::fma(d * static_cast<float>(sc[sb]), 15.0f, v0);
+                            max_abs = std::max(max_abs, std::max(std::fabs(v0), std::fabs(v15)));
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::Q8_0: {
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const uint8_t* hdr = tile + static_cast<size_t>(lane) * 16u;
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            const float d = std::fabs(f16_to_f32(read_le16(hdr + sb * 2u)));
+                            max_abs = std::max(max_abs, d * 128.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::MXFP4: {
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const uint8_t* hdr = tile + static_cast<size_t>(lane) * 8u;
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            const float dh = e8m0_to_f32_half(hdr[sb]);
+                            max_abs = std::max(max_abs, dh * 12.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        default:
+            return 1.0f;
+    }
+
+    if (!(max_abs > 1e-30f) || !std::isfinite(max_abs)) {
+        return 1.0f;
+    }
+    // Exact power-of-two scaling (zero IEEE-754 mantissa rounding loss) targeting 240.0f (0x77,
+    // exact in OCP FP8 E4M3FN with strict headroom below 448.0f / 0x7F NaN across FP16 rounding).
+    int exp = 0;
+    (void)std::frexp(240.0f / max_abs, &exp);
+    const int clamped_exp = std::clamp(exp - 1, -12, 14);
+    return std::ldexp(1.0f, clamped_exp);
+}
+
 } // namespace valinor::engine::kernels

@@ -17,9 +17,11 @@ extern "C" __device__ float __ocml_native_exp2_f32(float);
 
 namespace valinor::engine::kernels::device {
 
-using Float8 = float __attribute__((ext_vector_type(8)));
-using Half8  = _Float16 __attribute__((ext_vector_type(8)));
-using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+using Float8  = float __attribute__((ext_vector_type(8)));
+using Half8   = _Float16 __attribute__((ext_vector_type(8)));
+using Half16  = _Float16 __attribute__((ext_vector_type(16)));
+using Int32x2 = int32_t __attribute__((ext_vector_type(2)));
+using Int32x8 = int32_t __attribute__((ext_vector_type(8)));
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
 using WmmaFragAB = Half8;
@@ -70,6 +72,35 @@ __device__ __forceinline__ Float8 wmma_f32_16x16x16_f16(
     return c;
 #endif
 }
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+// RDNA 4 (gfx12) native Wave32 16x16x16 OCP FP8 E4M3FN -> FP32 WMMA (2x FP16 WMMA rate).
+__device__ __forceinline__ Float8 wmma_f32_16x16x16_fp8_fp8(
+    const Int32x2& a,
+    const Int32x2& b,
+    const Float8& c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+}
+
+// RDNA 4 (gfx12) native Wave32 16x16x16 INT8/UINT8 -> INT32 WMMA (2x FP16 WMMA rate).
+template <bool kASigned, bool kBSigned>
+__device__ __forceinline__ Int32x8 wmma_i32_16x16x16_iu8(
+    const Int32x2& a,
+    const Int32x2& b,
+    const Int32x8& c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(kASigned, a, kBSigned, b, c, false);
+}
+
+// RDNA 4 (gfx12) native packed FP32 -> OCP FP8 E4M3FN conversion (2 floats -> 2 bytes).
+template <bool kHighHalf>
+__device__ __forceinline__ uint32_t cvt_pk_fp8_f32_gfx12(
+    float a,
+    float b,
+    uint32_t old_word) {
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_cvt_pk_fp8_f32(a, b, static_cast<int>(old_word), kHighHalf));
+}
+#endif
 
 // Output / accumulator coordinate mapping for D[m, n] held at lane `lane` (0..31),
 // VGPR element `elem_idx` (0..7):

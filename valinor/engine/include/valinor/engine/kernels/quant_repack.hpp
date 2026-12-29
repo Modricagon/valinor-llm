@@ -48,4 +48,13 @@ namespace valinor::engine::kernels {
     uint32_t row_index,
     std::span<float> dst_f32);
 
+// Scans only the compact tile headers of a repacked RdnaTile32x256 matrix to compute an exact
+// power-of-two scale factor mapping all weights cleanly inside OCP FP8 E4M3FN [-240, +240]
+// with zero saturation overflow and zero subnormal underflow (Zone 1 pure C++20).
+[[nodiscard]] float compute_tile32x256_fp8_w_scale(
+    QuantId quant,
+    std::span<const uint8_t> repacked_bytes,
+    uint32_t rows,
+    uint32_t cols) noexcept;
+
 } // namespace valinor::engine::kernels

@@ -55,6 +55,7 @@ struct CliOptions {
     uint32_t              tp_same_gpu       = 0u;
     std::optional<uint32_t> tp_q8_prefill_threshold;
     std::optional<core::TpDraftShardMode> tp_draft_shard_mode;
+    std::optional<core::Gfx12NativeWmmaMode> gfx12_native_wmma_mode;
     std::vector<double>   shard_weights;
     std::vector<int32_t>  prompt_ids;
     uint32_t              max_tokens        = 16u;
@@ -145,6 +146,8 @@ void print_usage() {
         << "  --tp-same-gpu <N>          Virtual N-rank TP on 1 GPU (N >= 2)\n"
         << "  --tp-draft-shard <m>       TP-shard multi-layer drafters: auto | on | off (default: auto, n_layers>=3)\n"
         << "  --no-tp-draft-shard        Disable TP drafter sharding (Rank-0-only kill switch)\n"
+        << "  --gfx12-native-wmma <m>    RDNA 4 (gfx12) native FP8 WMMA prefill: auto | on | off (default: auto)\n"
+        << "  --no-gfx12-native-wmma     Disable gfx12 native WMMA prefill (FP16-unpack kill switch)\n"
         << "  --tp-q8-prefill-threshold <T> Token threshold for Q8 prefill AllReduce (default: 64, 0=off)\n"
         << "  --shard-weights <csv>      Calibrated asymmetric TP weights (e.g. 0.6,0.4)\n"
         << "  --prompt-ids <csv>         Comma-separated prompt token IDs (e.g. 1,2,3,4)\n"
@@ -271,6 +274,17 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             opts.tp_draft_shard_mode = *m;
         } else if (arg == "--no-tp-draft-shard") {
             opts.tp_draft_shard_mode = core::TpDraftShardMode::Off;
+        } else if (arg == "--gfx12-native-wmma") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto m = core::parse_gfx12_native_wmma_mode(*v);
+            if (!m.has_value()) {
+                err = "invalid --gfx12-native-wmma mode: " + std::string(*v) + " (expected auto|on|off)";
+                return false;
+            }
+            opts.gfx12_native_wmma_mode = *m;
+        } else if (arg == "--no-gfx12-native-wmma") {
+            opts.gfx12_native_wmma_mode = core::Gfx12NativeWmmaMode::Off;
         } else if (arg == "--shard-weights") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -865,6 +879,21 @@ int main(int argc, char** argv) {
             const int64_t ev = env_q8.get_int("VALINOR_TP_Q8_PREFILL_THRESHOLD", 64);
             lcfg.tp_q8_prefill_threshold = static_cast<uint32_t>(std::max<int64_t>(0, ev));
         }
+        // Resolve RDNA 4 (gfx12) native FP8 WMMA prefill (CLI > Env > Autopilot > GPU arch auto)
+        const bool default_g12 = (gpu_arch == core::GpuArch::Gfx12);
+        lcfg.gfx12_native_wmma = default_g12;
+        if (auto vgw = env_q8.get("VALINOR_GFX12_NATIVE_WMMA"); vgw.has_value()) {
+            if (auto m = core::parse_gfx12_native_wmma_mode(*vgw); m.has_value()) {
+                lcfg.gfx12_native_wmma = (*m == core::Gfx12NativeWmmaMode::Auto)
+                                             ? default_g12
+                                             : (*m == core::Gfx12NativeWmmaMode::On);
+            }
+        }
+        if (opts.gfx12_native_wmma_mode.has_value()) {
+            lcfg.gfx12_native_wmma = (*opts.gfx12_native_wmma_mode == core::Gfx12NativeWmmaMode::Auto)
+                                         ? default_g12
+                                         : (*opts.gfx12_native_wmma_mode == core::Gfx12NativeWmmaMode::On);
+        }
     }
 
     auto model_sum = core::read_gguf_summary(opts.model_path);
@@ -920,6 +949,10 @@ int main(int argc, char** argv) {
                 }
                 if (!opts.tp_q8_prefill_threshold.has_value()) {
                     lcfg.tp_q8_prefill_threshold = static_cast<uint32_t>(std::max<int32_t>(0, plan.tp_q8_prefill_threshold));
+                }
+                if (!opts.gfx12_native_wmma_mode.has_value() ||
+                    *opts.gfx12_native_wmma_mode == core::Gfx12NativeWmmaMode::Auto) {
+                    lcfg.gfx12_native_wmma = plan.gfx12_native_wmma;
                 }
                 if (const auto orig_draft = opts.draft_path;
                     core::apply_autopilot_draft_decision(plan, opts.draft_path)) {

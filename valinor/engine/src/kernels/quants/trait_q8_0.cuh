@@ -8,10 +8,11 @@
 namespace valinor::engine::kernels::device {
 
 struct TraitQ8_0 {
-    static constexpr QuantId  kQuantId      = QuantId::Q8_0;
-    static constexpr uint32_t kHeaderBytes  = 512u;
-    static constexpr uint32_t kPayloadBytes = 8192u;
-    static constexpr uint32_t kTileBytes    = 8704u;
+    static constexpr QuantId  kQuantId          = QuantId::Q8_0;
+    static constexpr uint32_t kHeaderBytes      = 512u;
+    static constexpr uint32_t kPayloadBytes     = 8192u;
+    static constexpr uint32_t kTileBytes        = 8704u;
+    static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
         uint4 d_f16_u4; // 8 x uint16_t binary16 scales for the 8 sub-blocks
@@ -148,6 +149,56 @@ struct TraitQ8_0 {
             acc = fmaf(d, sum_qx, acc);
         }
         return acc;
+    }
+
+    // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface
+    using RawHdrFp8 = uint4;
+    using Raw16Fp8  = uint4;
+
+    __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return reinterpret_cast<const uint4*>(tile_ptr)[lane];
+    }
+
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
+        const RawHdrFp8& raw,
+        float) {
+        TileHeader h{};
+        h.d_f16_u4 = raw;
+        return h;
+    }
+
+    __device__ static __forceinline__ Raw16Fp8 prefetch_raw_16_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
+        return payload[chunk16 * 32u + lane];
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        float w_scale) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        const float ds = get_sb_scale(h, chunk16 >> 1u) * w_scale;
+        auto pack4 = [&](uint32_t p) __attribute__((always_inline)) -> uint32_t {
+            const float f0 = static_cast<float>(static_cast<int8_t>(p & 0xFFu)) * ds;
+            const float f1 = static_cast<float>(static_cast<int8_t>((p >> 8u) & 0xFFu)) * ds;
+            const float f2 = static_cast<float>(static_cast<int8_t>((p >> 16u) & 0xFFu)) * ds;
+            const float f3 = static_cast<float>(static_cast<int8_t>((p >> 24u) & 0xFFu)) * ds;
+            uint32_t out = 0u;
+            out = cvt_pk_fp8_f32_gfx12<false>(f0, f1, out);
+            out = cvt_pk_fp8_f32_gfx12<true>(f2, f3, out);
+            return out;
+        };
+        return make_uint4(pack4(raw.x), pack4(raw.y), pack4(raw.z), pack4(raw.w));
+#else
+        (void)raw; (void)h; (void)chunk16; (void)w_scale;
+        return make_uint4(0u, 0u, 0u, 0u);
+#endif
     }
 };
 

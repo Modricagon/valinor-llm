@@ -67,6 +67,7 @@ struct ServerCliOptions {
     uint32_t              tp_same_gpu           = 0u;
     std::optional<uint32_t> tp_q8_prefill_threshold;
     std::optional<core::TpDraftShardMode> tp_draft_shard_mode;
+    std::optional<core::Gfx12NativeWmmaMode> gfx12_native_wmma_mode;
     std::string           api_key;
     std::filesystem::path api_key_file;
     bool                  enable_dev_reconfigure = false;
@@ -141,6 +142,8 @@ void print_usage() {
         << "  --tp-same-gpu [N]          Virtual N-rank TP on 1 GPU (default N=2)\n"
         << "  --tp-draft-shard <m>       TP-shard multi-layer drafters: auto | on | off (default: auto, n_layers>=3)\n"
         << "  --no-tp-draft-shard        Disable TP drafter sharding (Rank-0-only kill switch)\n"
+        << "  --gfx12-native-wmma <m>    RDNA 4 (gfx12) native FP8 WMMA prefill: auto | on | off (default: auto)\n"
+        << "  --no-gfx12-native-wmma     Disable gfx12 native WMMA prefill (FP16-unpack kill switch)\n"
         << "  --tp-q8-prefill-threshold <T> Token threshold for Q8 prefill AllReduce (default: 64, 0=off)\n"
         << "  --api-key <key>            Require API key (Bearer or x-api-key)\n"
         << "  --api-key-file <path>      Live-watched file of named API keys\n"
@@ -322,6 +325,17 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             opts.tp_draft_shard_mode = *m;
         } else if (arg == "--no-tp-draft-shard") {
             opts.tp_draft_shard_mode = core::TpDraftShardMode::Off;
+        } else if (arg == "--gfx12-native-wmma") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto m = core::parse_gfx12_native_wmma_mode(*v);
+            if (!m.has_value()) {
+                err = "invalid --gfx12-native-wmma mode: " + std::string(*v) + " (expected auto|on|off)";
+                return false;
+            }
+            opts.gfx12_native_wmma_mode = *m;
+        } else if (arg == "--no-gfx12-native-wmma") {
+            opts.gfx12_native_wmma_mode = core::Gfx12NativeWmmaMode::Off;
         } else if (arg == "--api-key") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -663,6 +677,19 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         env.is_set("VALINOR_TP_Q8_PREFILL_THRESHOLD")
             ? static_cast<uint32_t>(std::max<int64_t>(0, env.get_int("VALINOR_TP_Q8_PREFILL_THRESHOLD", 64)))
             : 64u);
+    bool                     resolved_gfx12_native_wmma  = (gpu_arch == core::GpuArch::Gfx12);
+    if (auto vgw = env.get("VALINOR_GFX12_NATIVE_WMMA"); vgw.has_value()) {
+        if (auto m = core::parse_gfx12_native_wmma_mode(*vgw); m.has_value()) {
+            resolved_gfx12_native_wmma = (*m == core::Gfx12NativeWmmaMode::Auto)
+                                             ? (gpu_arch == core::GpuArch::Gfx12)
+                                             : (*m == core::Gfx12NativeWmmaMode::On);
+        }
+    }
+    if (base_opts.gfx12_native_wmma_mode.has_value()) {
+        resolved_gfx12_native_wmma = (*base_opts.gfx12_native_wmma_mode == core::Gfx12NativeWmmaMode::Auto)
+                                         ? (gpu_arch == core::GpuArch::Gfx12)
+                                         : (*base_opts.gfx12_native_wmma_mode == core::Gfx12NativeWmmaMode::On);
+    }
     float                    resolved_tree_alpha         = 0.7f;
     float                    resolved_tree_min_p         = 0.02f;
     uint32_t                 resolved_draft_n_max        = base_opts.spec_draft_n_max;
@@ -746,6 +773,10 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                 }
                 if (!base_opts.tp_q8_prefill_threshold.has_value()) {
                     resolved_tp_q8_threshold = static_cast<uint32_t>(std::max<int32_t>(0, plan.tp_q8_prefill_threshold));
+                }
+                if (!base_opts.gfx12_native_wmma_mode.has_value() ||
+                    *base_opts.gfx12_native_wmma_mode == core::Gfx12NativeWmmaMode::Auto) {
+                    resolved_gfx12_native_wmma = plan.gfx12_native_wmma;
                 }
                 if (resolved_tp == 0u && !plan.is_same_gpu_tp && plan.world_size >= 2) {
                     resolved_tp = static_cast<uint32_t>(plan.world_size);
@@ -831,6 +862,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     lcfg.spec_skip_prefill_taps    = resolved_skip_prefill_taps;
     lcfg.spec_prefill_evict_tokens = resolved_spec_prefill_evict;
     lcfg.tp_q8_prefill_threshold   = resolved_tp_q8_threshold;
+    lcfg.gfx12_native_wmma         = resolved_gfx12_native_wmma;
     lcfg.loop_adapter_path         = loop_adapter_path;
     lcfg.loop_start_override       = spec.loop_start;
     lcfg.loop_end_override         = spec.loop_end;
