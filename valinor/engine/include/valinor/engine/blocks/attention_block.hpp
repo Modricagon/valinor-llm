@@ -92,6 +92,8 @@ struct AttentionForwardInputs {
     bench::RooflineProfiler*   profiler        = nullptr;
     const kernels::GemmPeerPushF16* peer_push_f16 = nullptr; // Optional fused W_o epilogue BAR1 FP16 push+signal (lora_hook == nullptr)
     const kernels::GemmPeerPushQ8*  peer_push_q8  = nullptr; // Optional fused W_o epilogue Q8 BAR1 push (lora_hook == nullptr)
+    const uint8_t*                  x_fp8_prequant  = nullptr; // Optional pre-quantized [T, H] OCP FP8 (fused from preceding k_m_turn)
+    const float*                    sx_tok_prequant = nullptr; // Optional [T] per-token FP8 scale paired with x_fp8_prequant
 };
 
 struct AttentionBatchedForwardInputs {

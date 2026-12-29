@@ -52,6 +52,8 @@ struct MTurnParams {
     bool                       replace_residual            = false;   // When true: r = delta (no residual read; residual_f32 may be nullptr)
     const uint64_t*            wait_signal_dev             = nullptr; // Optional uncached BAR1 signal to acquire-wait before reading delta_peer_f32
     uint32_t                   wait_phase_id               = 0;       // Phase ID paired with StepParams.step_seq
+    uint8_t*                   x_fp8_out                   = nullptr; // Optional [T, H] OCP FP8 E4M3FN pre-norm output (gfx12 fused prefill)
+    float*                     sx_tok_out                  = nullptr; // Optional [T] per-token FP8 scale (amax / 240.0f) paired with x_fp8_out
 };
 
 [[nodiscard]] core::Status launch_m_turn(

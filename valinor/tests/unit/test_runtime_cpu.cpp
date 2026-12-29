@@ -614,6 +614,79 @@ TEST_CASE("VRAM enums, alignment helpers, BumpLedger, and PrefillScratchConfig")
         CHECK(lo_zero.total_bytes > 0u);
         const auto lo_qgt = compute_dense_prefill_slab_layout(64u, 256u, 512u, 128u, 512u, false);
         CHECK(lo_qgt.attn_fp8_scratch_b >= 64ULL * 512ULL + 64ULL * sizeof(float));
+
+        // M1C regression: PrefillSlabTailStagePlan non-overlap & mode transitions on Muse 30B dims
+        CHECK(prefill_tail_stage_mode_name(PrefillTailStageMode::None) == "None");
+        CHECK(prefill_tail_stage_mode_name(PrefillTailStageMode::DownOnly) == "DownOnly");
+        CHECK(prefill_tail_stage_mode_name(PrefillTailStageMode::GateUpThenDown) == "GateUpThenDown");
+        CHECK(prefill_tail_stage_mode_name(PrefillTailStageMode::FullLayer) == "FullLayer");
+        CHECK(prefill_tail_stage_mode_name(static_cast<PrefillTailStageMode>(99)) == "Unknown");
+
+        const uint64_t slab_b    = lo.total_bytes; // ~221.01 MiB at ub=2048
+        const uint64_t one_mat_b = 74760192ULL;    // 71.30 MiB (Muse Q4_K gate/up/down)
+        const uint64_t gu_b      = one_mat_b * 2ULL;
+        const uint64_t full_b    = one_mat_b * 3ULL;
+
+        // T=64: active ~6.9 MiB, free tail ~214.1 MiB -> FullLayer fits with 0 overlap!
+        const auto p_full = plan_prefill_slab_tail_staging(
+            slab_b, 64u, 6656u, 4096u, 512u, 19968u, false, gu_b, one_mat_b, full_b);
+        CHECK(p_full.mode == PrefillTailStageMode::FullLayer);
+        CHECK(p_full.stage_offset == p_full.active_layout.total_bytes);
+        CHECK((p_full.stage_offset % 256u) == 0u);
+        CHECK(p_full.stage_offset + full_b <= slab_b);
+        CHECK(p_full.stage_capacity == slab_b - p_full.stage_offset);
+
+        // T=210 & T=256 (BetterBench single_stream short prompts): GateUpThenDown fits cleanly!
+        for (uint32_t t_short : {210u, 256u, 720u}) {
+            const auto p_gu = plan_prefill_slab_tail_staging(
+                slab_b, t_short, 6656u, 4096u, 512u, 19968u, false, gu_b, one_mat_b, full_b);
+            CHECK(p_gu.mode == PrefillTailStageMode::GateUpThenDown);
+            CHECK(p_gu.stage_offset == p_gu.active_layout.total_bytes);
+            CHECK((p_gu.stage_offset % 256u) == 0u);
+            CHECK(p_gu.stage_offset + gu_b <= slab_b);
+            CHECK(p_gu.stage_offset + one_mat_b <= slab_b);
+            // Verify strict disjointness from every active prefill region
+            CHECK(p_gu.stage_offset >= p_gu.active_layout.sublayer_off + p_gu.active_layout.swiglu_fp8_scratch_b);
+        }
+
+        // T=800 & T=1023: gate+up no longer fits, DownOnly still fits cleanly!
+        for (uint32_t t_mid : {800u, 1023u}) {
+            const auto p_dn = plan_prefill_slab_tail_staging(
+                slab_b, t_mid, 6656u, 4096u, 512u, 19968u, false, gu_b, one_mat_b, full_b);
+            CHECK(p_dn.mode == PrefillTailStageMode::DownOnly);
+            CHECK(p_dn.stage_offset == p_dn.active_layout.total_bytes);
+            CHECK(p_dn.stage_offset + one_mat_b <= slab_b);
+        }
+
+        // T=1656 & T=2048: free tail < one_mat_b -> None
+        const auto p_1656 = plan_prefill_slab_tail_staging(
+            slab_b, 1656u, 6656u, 4096u, 512u, 19968u, false, gu_b, one_mat_b, full_b);
+        CHECK(p_1656.mode == PrefillTailStageMode::None);
+        CHECK(p_1656.stage_capacity < one_mat_b);
+
+        const auto p_2048 = plan_prefill_slab_tail_staging(
+            slab_b, 2048u, 6656u, 4096u, 512u, 19968u, false, gu_b, one_mat_b, full_b);
+        CHECK(p_2048.mode == PrefillTailStageMode::None);
+        CHECK(p_2048.stage_capacity == 0u);
+
+        // Edge cases: zero full_layer_bytes, zero gate_up/down, slab smaller than active_layout
+        const auto p_zfull = plan_prefill_slab_tail_staging(
+            slab_b, 256u, 6656u, 4096u, 512u, 19968u, false, gu_b, one_mat_b, 0u);
+        CHECK(p_zfull.mode == PrefillTailStageMode::None);
+        CHECK(p_zfull.stage_capacity == 0u);
+
+        const auto p_small_slab = plan_prefill_slab_tail_staging(
+            1024u, 256u, 6656u, 4096u, 512u, 19968u, false, gu_b, one_mat_b, full_b);
+        CHECK(p_small_slab.mode == PrefillTailStageMode::None);
+        CHECK(p_small_slab.stage_capacity == 0u);
+
+        const auto p_zgu = plan_prefill_slab_tail_staging(
+            slab_b, 256u, 6656u, 4096u, 512u, 19968u, false, 0u, one_mat_b, full_b);
+        CHECK(p_zgu.mode == PrefillTailStageMode::DownOnly);
+
+        const auto p_zdn = plan_prefill_slab_tail_staging(
+            slab_b, 256u, 6656u, 4096u, 512u, 19968u, false, gu_b, 0u, full_b);
+        CHECK(p_zdn.mode == PrefillTailStageMode::None);
     }
 }
 

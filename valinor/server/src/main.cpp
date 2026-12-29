@@ -35,9 +35,42 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <timeapi.h>
+#endif
+
 namespace {
 
 using namespace valinor;
+
+#if defined(_WIN32)
+// Request 1 ms Windows multimedia timer resolution for the server lifetime so
+// loopback TCP connect/accept and thread wakeups avoid 15.625 ms timer quantization.
+class ScopedWinTimerPeriod {
+public:
+    explicit ScopedWinTimerPeriod(UINT period_ms = 1u) noexcept : period_ms_(period_ms) {
+        active_ = (timeBeginPeriod(period_ms_) == TIMERR_NOERROR);
+    }
+    ~ScopedWinTimerPeriod() noexcept {
+        if (active_) {
+            (void)timeEndPeriod(period_ms_);
+        }
+    }
+    ScopedWinTimerPeriod(const ScopedWinTimerPeriod&) = delete;
+    ScopedWinTimerPeriod& operator=(const ScopedWinTimerPeriod&) = delete;
+
+private:
+    UINT period_ms_ = 1u;
+    bool active_    = false;
+};
+#endif
 
 volatile std::sig_atomic_t g_stop_requested = 0;
 
@@ -1220,6 +1253,10 @@ int main(int argc, char** argv) {
     if (opts.auto_dry_run) {
         return run_autopilot_dry_run(opts, raw_args);
     }
+
+#if defined(_WIN32)
+    const ScopedWinTimerPeriod win_timer_guard(1u);
+#endif
 
     const bool standby_start = opts.no_initial_model || (opts.allow_unloaded && opts.model_path.empty());
     if (!standby_start && opts.model_path.empty()) {

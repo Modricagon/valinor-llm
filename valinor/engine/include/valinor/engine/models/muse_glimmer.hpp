@@ -422,7 +422,10 @@ private:
         bool   use_prefill_taps = false;
     };
 
-    [[nodiscard]] ActiveScratchView active_scratch_view(const RankState& rs, uint32_t T) const noexcept;
+    [[nodiscard]] ActiveScratchView active_scratch_view(
+        const RankState& rs,
+        uint32_t T,
+        const runtime::DensePrefillSlabLayout* layout_override = nullptr) const noexcept;
 
     struct SeqTokenHistory {
         std::vector<int32_t> tokens;
@@ -481,6 +484,24 @@ private:
         bool has_grammar_mask,
         uint32_t grammar_stride_words,
         uint32_t graph_aux,
+        uint64_t step_seq,
+        bool use_header_tap_bufs = false);
+
+    [[nodiscard]] core::Status execute_single_gpu_tail_staged_prefill(
+        RankState& rs,
+        const runtime::PrefillSlabTailStagePlan& plan,
+        uint32_t T,
+        uint32_t T_lm,
+        uint32_t pos_base,
+        uint32_t n_kv,
+        bool run_lm_head,
+        bool is_tree_verify,
+        uint32_t n_tree_nodes,
+        bool capture_taps,
+        const SamplingConfig& sampling,
+        uint32_t history_len,
+        bool has_grammar_mask,
+        uint32_t grammar_stride_words,
         uint64_t step_seq,
         bool use_header_tap_bufs = false);
 

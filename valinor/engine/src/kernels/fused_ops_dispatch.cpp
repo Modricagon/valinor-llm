@@ -24,6 +24,11 @@ core::Status launch_m_turn(
             core::ErrorCode::InvalidArgument,
             "launch_m_turn: Q8 peer AllReduce requires all 4 delta_{local,peer}_q8{_scales} pointers");
     }
+    if ((params.x_fp8_out != nullptr) != (params.sx_tok_out != nullptr)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "launch_m_turn: x_fp8_out and sx_tok_out must both be non-null or both null");
+    }
     return detail::hip_launch_m_turn(stream, params);
 #else
     (void)stream;

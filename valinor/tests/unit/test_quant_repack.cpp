@@ -1207,11 +1207,28 @@ TEST_CASE("QuantRepack & GemmDispatch: error validation, split-K selection, and 
 }
 
 TEST_CASE("QuantRepack & GEMM: gfx12 native FP8 prefill scale estimator, scratch sizing & kill switch") {
-    // 1. gfx12_act_fp8_required_bytes
+    // 1. gfx12_act_fp8_required_bytes & gfx12_act_fp8_sx_offset (in-place h_norm_f16 fit invariant)
     CHECK(gfx12_act_fp8_required_bytes(0u, 6656u) == 0u);
     CHECK(gfx12_act_fp8_required_bytes(128u, 0u) == 0u);
+    CHECK(gfx12_act_fp8_sx_offset(0u, 6656u) == 0u);
+    CHECK(gfx12_act_fp8_sx_offset(128u, 0u) == 0u);
+    CHECK(gfx12_act_fp8_sx_offset(128u, 256u) == align_up_256(128ull * 256ull));
+    CHECK(gfx12_act_fp8_sx_offset(2048u, 6656u) == align_up_256(2048ull * 6656ull));
     CHECK(gfx12_act_fp8_required_bytes(128u, 256u) == align_up_256(128ull * 256ull) + align_up_256(128ull * 4ull));
     CHECK(gfx12_act_fp8_required_bytes(2048u, 6656u) == align_up_256(2048ull * 6656ull) + align_up_256(2048ull * 4ull));
+    for (uint32_t T : {128u, 148u, 256u, 1656u, 2048u}) {
+        for (uint32_t K : {256u, 4096u, 6656u, 8192u}) {
+            const size_t sx_off  = gfx12_act_fp8_sx_offset(T, K);
+            const size_t req_b   = gfx12_act_fp8_required_bytes(T, K);
+            const size_t hnorm_b = static_cast<size_t>(T) * K * sizeof(uint16_t);
+            CHECK((sx_off & 255u) == 0u);
+            CHECK(sx_off >= static_cast<size_t>(T) * K);
+            CHECK(req_b >= sx_off + static_cast<size_t>(T) * sizeof(float));
+            CHECK(req_b <= hnorm_b); // Guarantees fused k_m_turn FP8 output fits inside h_norm_f16!
+        }
+    }
+    CHECK_FALSE(is_gfx12_device(-1));
+    CHECK_FALSE(is_gfx12_device(64));
 
     // 2. is_gfx12_native_prefill_quant
     CHECK(is_gfx12_native_prefill_quant(QuantId::Q4_K));

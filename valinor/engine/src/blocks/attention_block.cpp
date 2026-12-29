@@ -131,7 +131,9 @@ core::Status AttentionBlock::forward_local(
                 in.T,
                 scratch.gemm_scratch,
                 scratch.gemm_bytes,
-                in.split_k_override); !st.ok()) {
+                in.split_k_override,
+                in.x_fp8_prequant,
+                in.sx_tok_prequant); !st.ok()) {
             return st;
         }
     }

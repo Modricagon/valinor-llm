@@ -112,6 +112,8 @@ struct GemmPeerPushQ8 {
 inline constexpr uint32_t kGfx12NativeWmmaMinTokens = 128u;
 
 [[nodiscard]] size_t gfx12_act_fp8_required_bytes(uint32_t T, uint32_t K) noexcept;
+[[nodiscard]] size_t gfx12_act_fp8_sx_offset(uint32_t T, uint32_t K) noexcept;
+[[nodiscard]] bool   is_gfx12_device(int device_id) noexcept;
 
 [[nodiscard]] bool is_gfx12_native_prefill_quant(QuantId quant) noexcept;
 
@@ -197,7 +199,9 @@ private:
     uint32_t T,
     void* scratch,
     size_t scratch_bytes,
-    uint32_t split_k_override = 0);
+    uint32_t split_k_override = 0,
+    const uint8_t* x_fp8_prequant = nullptr,
+    const float* sx_tok_prequant = nullptr);
 
 // Fused 3-mat (Q+K+V) or 4-mat (Q+K+V+gate) single-launch projection.
 // Supports BOTH homogeneous fast path AND workgroup-uniform mixed-quant single-launch fusion.
@@ -215,7 +219,9 @@ private:
     uint32_t T,
     void* scratch,
     size_t scratch_bytes,
-    uint32_t split_k_override = 0);
+    uint32_t split_k_override = 0,
+    const uint8_t* x_fp8_prequant = nullptr,
+    const float* sx_tok_prequant = nullptr);
 
 // Fused multi-matrix single-launch projection (1..kMaxMultiGemmMats matrices sharing X[T, K] FP16).
 // Supports BOTH homogeneous fast path AND workgroup-uniform mixed-quant single-launch fusion.
@@ -227,7 +233,9 @@ private:
     uint32_t T,
     void* scratch,
     size_t scratch_bytes,
-    uint32_t split_k_override = 0);
+    uint32_t split_k_override = 0,
+    const uint8_t* x_fp8_prequant = nullptr,
+    const float* sx_tok_prequant = nullptr);
 
 // Embedding lookup directly from RdnaTile32x256 repacked W_embd into FP32 residual stream:
 //   out_f32[t * K + k] = dequant(W_embd[token_ids_dev[t], k]) * scale

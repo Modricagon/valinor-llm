@@ -355,12 +355,10 @@ struct TraitQ4K {
                 to_h2((w_hi & 0x000F000Fu) | 0x64006400u) + kNeg1024, ds_h2, ndm_h2);
             const Half2 v37 = __builtin_elementwise_fma(
                 __builtin_elementwise_fma(to_h2((w_hi & 0x00F000F0u) | 0x64006400u), kDiv16, kNeg64), ds_h2, ndm_h2);
-            uint32_t p0 = 0u;
-            uint32_t p1 = 0u;
-            p0 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(v04[0]), static_cast<float>(v15[0]), p0);
-            p0 = cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(v26[0]), static_cast<float>(v37[0]), p0);
-            p1 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(v04[1]), static_cast<float>(v15[1]), p1);
-            p1 = cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(v26[1]), static_cast<float>(v37[1]), p1);
+            uint32_t p0 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(v04[0]), static_cast<float>(v15[0]), w);
+            p0          = cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(v26[0]), static_cast<float>(v37[0]), p0);
+            uint32_t p1 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(v04[1]), static_cast<float>(v15[1]), w_hi);
+            p1          = cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(v26[1]), static_cast<float>(v37[1]), p1);
             return make_uint2(p0, p1);
         };
         const uint2 lo = pack8(raw.x);

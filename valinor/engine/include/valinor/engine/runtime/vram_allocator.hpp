@@ -159,6 +159,38 @@ struct DensePrefillSlabLayout {
     uint32_t ffn_local,
     bool needs_loop_entry_save = false) noexcept;
 
+// Sub-layer / full-layer async H2D staging inside the unused upper tail of prefill_slab_dev_
+// when DynamicPool is occupied (e.g. short prompts < spec_prefill_evict_tokens where DFlash2
+// stays resident). Active prefill scratch for chunk T is tightly packed at [0, active_layout.total_bytes),
+// leaving [stage_offset, slab_total_bytes) strictly disjoint and 256B-aligned for overflow FFN staging.
+enum class PrefillTailStageMode : uint8_t {
+    None           = 0,
+    DownOnly       = 1,
+    GateUpThenDown = 2,
+    FullLayer      = 3,
+};
+
+[[nodiscard]] std::string_view prefill_tail_stage_mode_name(PrefillTailStageMode mode) noexcept;
+
+struct PrefillSlabTailStagePlan {
+    DensePrefillSlabLayout active_layout{};
+    PrefillTailStageMode   mode           = PrefillTailStageMode::None;
+    uint64_t               stage_offset   = 0;
+    uint64_t               stage_capacity = 0;
+};
+
+[[nodiscard]] PrefillSlabTailStagePlan plan_prefill_slab_tail_staging(
+    uint64_t slab_total_bytes,
+    uint32_t T,
+    uint32_t hidden_size,
+    uint32_t q_dim_local,
+    uint32_t kv_dim_local,
+    uint32_t ffn_local,
+    bool     needs_loop_entry_save,
+    uint64_t gate_up_bytes,
+    uint64_t down_bytes,
+    uint64_t full_layer_bytes) noexcept;
+
 // ---------------------------------------------------------------------------
 // Zone 1 Pure-C++ DynamicPool Free-List & Priority/Eviction Ledger
 // ---------------------------------------------------------------------------

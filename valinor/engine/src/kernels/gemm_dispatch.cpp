@@ -388,6 +388,13 @@ bool can_fuse_gemm_peer_push_q8(
     return (T > 256u) || (T > 128u && N >= 4096u);
 }
 
+size_t gfx12_act_fp8_sx_offset(uint32_t T, uint32_t K) noexcept {
+    if (T == 0u || K == 0u) {
+        return 0u;
+    }
+    return static_cast<size_t>(align_up_256_size(static_cast<uint64_t>(T) * K));
+}
+
 size_t gfx12_act_fp8_required_bytes(uint32_t T, uint32_t K) noexcept {
     if (T == 0u || K == 0u) {
         return 0u;
@@ -395,6 +402,15 @@ size_t gfx12_act_fp8_required_bytes(uint32_t T, uint32_t K) noexcept {
     const uint64_t x_bytes  = align_up_256_size(static_cast<uint64_t>(T) * K);
     const uint64_t sx_bytes = align_up_256_size(static_cast<uint64_t>(T) * sizeof(float));
     return static_cast<size_t>(x_bytes + sx_bytes);
+}
+
+bool is_gfx12_device(int device_id) noexcept {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    return is_device_gfx12(device_id);
+#else
+    (void)device_id;
+    return false;
+#endif
 }
 
 bool is_gfx12_native_prefill_quant(QuantId quant) noexcept {
@@ -613,9 +629,15 @@ core::Status gemm_swiglu_f16_in_f16_out(
     uint32_t T,
     void* scratch,
     size_t scratch_bytes,
-    uint32_t split_k_override) {
+    uint32_t split_k_override,
+    const uint8_t* x_fp8_prequant,
+    const float* sx_tok_prequant) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
-    if (!stream.valid() || !W_gate.valid() || !W_up.valid() || x_f16 == nullptr || y_f16 == nullptr) {
+    const bool has_prequant = (x_fp8_prequant != nullptr || sx_tok_prequant != nullptr);
+    if (has_prequant && (x_fp8_prequant == nullptr || sx_tok_prequant == nullptr)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_swiglu: prequant requires both x_fp8 and sx_tok");
+    }
+    if (!stream.valid() || !W_gate.valid() || !W_up.valid() || (!has_prequant && x_f16 == nullptr) || y_f16 == nullptr) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_swiglu: invalid arguments");
     }
     if (W_gate.rows != W_up.rows || W_gate.cols != W_up.cols) {
@@ -638,19 +660,34 @@ core::Status gemm_swiglu_f16_in_f16_out(
     core::Status st = core::Status::Ok();
     if (W_gate.quant == W_up.quant) {
         const auto* ops = detail::find_quant_ops(W_gate.quant);
-        if (split_k == 1u && scratch != nullptr && ops->swiglu_f16_gfx12_fp8 != nullptr &&
-            can_use_gfx12_native_prefill(
-                W_gate.quant, W_gate.rows, W_gate.cols, T, scratch_bytes,
-                is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
-            uint8_t* x_fp8  = nullptr;
-            float*   sx_tok = nullptr;
-            if (auto qst = prepare_gfx12_act_fp8(stream, x_f16, T, W_gate.cols, scratch, x_fp8, sx_tok); !qst.ok()) {
-                return qst;
+        if (split_k == 1u && ops->swiglu_f16_gfx12_fp8 != nullptr) {
+            const size_t fp8_req = gfx12_act_fp8_required_bytes(T, W_gate.cols);
+            if (has_prequant &&
+                can_use_gfx12_native_prefill(
+                    W_gate.quant, W_gate.rows, W_gate.cols, T, fp8_req,
+                    is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
+                return ops->swiglu_f16_gfx12_fp8(stream, W_gate, W_up, x_fp8_prequant, sx_tok_prequant, y_f16, T);
             }
-            return ops->swiglu_f16_gfx12_fp8(stream, W_gate, W_up, x_fp8, sx_tok, y_f16, T);
+            if (x_f16 != nullptr && scratch != nullptr &&
+                can_use_gfx12_native_prefill(
+                    W_gate.quant, W_gate.rows, W_gate.cols, T, scratch_bytes,
+                    is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
+                uint8_t* x_fp8  = nullptr;
+                float*   sx_tok = nullptr;
+                if (auto qst = prepare_gfx12_act_fp8(stream, x_f16, T, W_gate.cols, scratch, x_fp8, sx_tok); !qst.ok()) {
+                    return qst;
+                }
+                return ops->swiglu_f16_gfx12_fp8(stream, W_gate, W_up, x_fp8, sx_tok, y_f16, T);
+            }
+        }
+        if (x_f16 == nullptr) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_swiglu: null x_f16 on non-FP8 fallback path");
         }
         st = ops->swiglu_f16(stream, W_gate, W_up, x_f16, y_f16, T, partials, split_k);
     } else {
+        if (x_f16 == nullptr) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_swiglu: null x_f16 on mixed-quant fallback path");
+        }
         st = detail::launch_mixed_swiglu_f16(stream, W_gate, W_up, x_f16, y_f16, T, partials, split_k);
     }
     if (!st.ok()) {
@@ -668,6 +705,7 @@ core::Status gemm_swiglu_f16_in_f16_out(
 #else
     (void)stream; (void)W_gate; (void)W_up; (void)x_f16; (void)y_f16;
     (void)T; (void)scratch; (void)scratch_bytes; (void)split_k_override;
+    (void)x_fp8_prequant; (void)sx_tok_prequant;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_swiglu requires VALINOR_ENABLE_HIP=ON");
 #endif
 }
@@ -680,10 +718,16 @@ core::Status gemm_multi_f16_in_f16_out(
     uint32_t T,
     void* scratch,
     size_t scratch_bytes,
-    uint32_t split_k_override) {
+    uint32_t split_k_override,
+    const uint8_t* x_fp8_prequant,
+    const float* sx_tok_prequant) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     const uint32_t n_mats = static_cast<uint32_t>(weights.size());
-    if (!stream.valid() || x_f16 == nullptr || n_mats == 0u ||
+    const bool has_prequant = (x_fp8_prequant != nullptr || sx_tok_prequant != nullptr);
+    if (has_prequant && (x_fp8_prequant == nullptr || sx_tok_prequant == nullptr)) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_multi: prequant requires both x_fp8 and sx_tok");
+    }
+    if (!stream.valid() || (!has_prequant && x_f16 == nullptr) || n_mats == 0u ||
         n_mats > detail::kMaxQkvgMats || outs.size() != weights.size()) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_multi: invalid arguments");
     }
@@ -765,19 +809,34 @@ core::Status gemm_multi_f16_in_f16_out(
     core::Status st = core::Status::Ok();
     if (all_same_quant) {
         const auto* ops = detail::find_quant_ops(weights[0]->quant);
-        if (split_k == 1u && scratch != nullptr && ops->qkvg_f16_gfx12_fp8 != nullptr &&
-            can_use_gfx12_native_prefill(
-                weights[0]->quant, total_n, K, T, scratch_bytes,
-                is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
-            uint8_t* x_fp8  = nullptr;
-            float*   sx_tok = nullptr;
-            if (auto qst = prepare_gfx12_act_fp8(stream, x_f16, T, K, scratch, x_fp8, sx_tok); !qst.ok()) {
-                return qst;
+        if (split_k == 1u && ops->qkvg_f16_gfx12_fp8 != nullptr) {
+            const size_t fp8_req = gfx12_act_fp8_required_bytes(T, K);
+            if (has_prequant &&
+                can_use_gfx12_native_prefill(
+                    weights[0]->quant, total_n, K, T, fp8_req,
+                    is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
+                return ops->qkvg_f16_gfx12_fp8(stream, pack, x_fp8_prequant, sx_tok_prequant);
             }
-            return ops->qkvg_f16_gfx12_fp8(stream, pack, x_fp8, sx_tok);
+            if (x_f16 != nullptr && scratch != nullptr &&
+                can_use_gfx12_native_prefill(
+                    weights[0]->quant, total_n, K, T, scratch_bytes,
+                    is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
+                uint8_t* x_fp8  = nullptr;
+                float*   sx_tok = nullptr;
+                if (auto qst = prepare_gfx12_act_fp8(stream, x_f16, T, K, scratch, x_fp8, sx_tok); !qst.ok()) {
+                    return qst;
+                }
+                return ops->qkvg_f16_gfx12_fp8(stream, pack, x_fp8, sx_tok);
+            }
+        }
+        if (x_f16 == nullptr) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_multi: null x_f16 on non-FP8 fallback path");
         }
         st = ops->qkvg_f16(stream, pack, x_f16);
     } else {
+        if (x_f16 == nullptr) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_multi: null x_f16 on mixed-quant fallback path");
+        }
         st = detail::launch_mixed_qkvg_f16(stream, pack, x_f16);
     }
     if (!st.ok()) {
@@ -790,6 +849,7 @@ core::Status gemm_multi_f16_in_f16_out(
 #else
     (void)stream; (void)weights; (void)x_f16; (void)outs;
     (void)T; (void)scratch; (void)scratch_bytes; (void)split_k_override;
+    (void)x_fp8_prequant; (void)sx_tok_prequant;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_multi requires VALINOR_ENABLE_HIP=ON");
 #endif
 }
@@ -808,7 +868,9 @@ core::Status gemm_qkvg_f16_in_f16_out(
     uint32_t T,
     void* scratch,
     size_t scratch_bytes,
-    uint32_t split_k_override) {
+    uint32_t split_k_override,
+    const uint8_t* x_fp8_prequant,
+    const float* sx_tok_prequant) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     const bool has_gate = (W_gate_opt != nullptr);
     const WeightTensor* weights[4] = {&W_q, &W_k, &W_v, W_gate_opt};
@@ -822,11 +884,14 @@ core::Status gemm_qkvg_f16_in_f16_out(
         T,
         scratch,
         scratch_bytes,
-        split_k_override);
+        split_k_override,
+        x_fp8_prequant,
+        sx_tok_prequant);
 #else
     (void)stream; (void)W_q; (void)W_k; (void)W_v; (void)W_gate_opt;
     (void)x_f16; (void)y_q; (void)y_k; (void)y_v; (void)y_gate_opt;
     (void)T; (void)scratch; (void)scratch_bytes; (void)split_k_override;
+    (void)x_fp8_prequant; (void)sx_tok_prequant;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_qkvg requires VALINOR_ENABLE_HIP=ON");
 #endif
 }

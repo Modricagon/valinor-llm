@@ -279,6 +279,52 @@ DensePrefillSlabLayout compute_dense_prefill_slab_layout(
     return lo;
 }
 
+std::string_view prefill_tail_stage_mode_name(PrefillTailStageMode mode) noexcept {
+    switch (mode) {
+        case PrefillTailStageMode::None:           return "None";
+        case PrefillTailStageMode::DownOnly:       return "DownOnly";
+        case PrefillTailStageMode::GateUpThenDown: return "GateUpThenDown";
+        case PrefillTailStageMode::FullLayer:      return "FullLayer";
+    }
+    return "Unknown";
+}
+
+PrefillSlabTailStagePlan plan_prefill_slab_tail_staging(
+    uint64_t slab_total_bytes,
+    uint32_t T,
+    uint32_t hidden_size,
+    uint32_t q_dim_local,
+    uint32_t kv_dim_local,
+    uint32_t ffn_local,
+    bool     needs_loop_entry_save,
+    uint64_t gate_up_bytes,
+    uint64_t down_bytes,
+    uint64_t full_layer_bytes) noexcept {
+    PrefillSlabTailStagePlan plan{};
+    plan.active_layout = compute_dense_prefill_slab_layout(
+        T, hidden_size, q_dim_local, kv_dim_local, ffn_local, needs_loop_entry_save);
+    plan.stage_offset = plan.active_layout.total_bytes;
+
+    if (slab_total_bytes <= plan.stage_offset || full_layer_bytes == 0u) {
+        plan.mode           = PrefillTailStageMode::None;
+        plan.stage_capacity = 0u;
+        return plan;
+    }
+
+    plan.stage_capacity = slab_total_bytes - plan.stage_offset;
+    if (plan.stage_capacity >= full_layer_bytes) {
+        plan.mode = PrefillTailStageMode::FullLayer;
+    } else if (gate_up_bytes > 0u && down_bytes > 0u &&
+               plan.stage_capacity >= std::max<uint64_t>(gate_up_bytes, down_bytes)) {
+        plan.mode = PrefillTailStageMode::GateUpThenDown;
+    } else if (down_bytes > 0u && plan.stage_capacity >= down_bytes) {
+        plan.mode = PrefillTailStageMode::DownOnly;
+    } else {
+        plan.mode = PrefillTailStageMode::None;
+    }
+    return plan;
+}
+
 // ---------------------------------------------------------------------------
 // DynamicPoolLedger
 // ---------------------------------------------------------------------------

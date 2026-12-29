@@ -51,3 +51,7 @@ target_link_libraries(valinor-server
         valinor::json
         valinor::build_flags
 )
+
+if(WIN32)
+    target_link_libraries(valinor-server PRIVATE winmm)
+endif()

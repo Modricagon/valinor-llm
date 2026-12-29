@@ -29,6 +29,14 @@ __device__ __forceinline__ uint32_t gfx12_fp8_swiz8(uint32_t row, uint32_t c8) {
     return c8 ^ ((row >> 2u) & 3u);
 }
 
+__device__ __forceinline__ uint32_t wave_uniform_u32(uint32_t v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(v)));
+#else
+    return v;
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // 1. Single-Matrix RDNA 4 Native OCP FP8 WMMA Prefill GEMM (128x128x32 DB)
 //    - 256 threads (4x2 waves, wave tile = 32 M x 64 N -> 64 acc VGPRs)
@@ -89,7 +97,8 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
     const uint32_t w_r       = tid >> 1u; // 0..127
     const uint32_t w_seg     = tid & 1u;  // 0..1 (16 weights/thread)
     const uint32_t w_row_abs = n_block + w_r;
-    const bool     w_valid   = (w_row_abs < padded_rows);
+    // w_r spans 16 aligned rows per wave and padded_rows is a multiple of 32 -> wave-uniform!
+    const bool     w_valid   = (wave_uniform_u32(w_row_abs) < padded_rows);
     const uint32_t w_rt      = w_row_abs >> 5u;
     const uint32_t w_rl      = w_row_abs & 31u;
     const uint8_t* w_base    = w_valid
@@ -129,14 +138,20 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
     }
     lds_barrier();
 
-    uint32_t cur = 0u;
+    const bool     full_wg  = (t_block + 128u <= T);
+    const uint32_t wave_t0  = wave_uniform_u32(t_block + w_n * 64u);
+    const bool     act_n0   = (wave_t0 < T);
+    const bool     act_n1   = (wave_t0 + 16u < T);
+    const bool     act_n2   = (wave_t0 + 32u < T);
+    const bool     act_n3   = (wave_t0 + 48u < T);
+
     const uint32_t total_sb = k_tiles * 8u;
-    for (uint32_t sb_abs = 0u; sb_abs < total_sb; ++sb_abs) {
-        const uint32_t nxt        = cur ^ 1u;
-        const uint32_t nxt_sb_abs = sb_abs + 1u;
-        const bool     has_next   = (nxt_sb_abs < total_sb);
+    auto run_step = [&]<uint32_t kCur, bool kAlwaysNext, bool kAlwaysSameKt, bool kFullWg>(uint32_t sb_cur) __attribute__((always_inline)) {
+        constexpr uint32_t kNxt   = kCur ^ 1u;
+        const uint32_t nxt_sb_abs = sb_cur + 1u;
+        const bool     has_next   = kAlwaysNext ? true : (nxt_sb_abs < total_sb);
         const uint32_t n_sb       = nxt_sb_abs & 7u;
-        const bool     new_kt     = (n_sb == 0u);
+        const bool     new_kt     = kAlwaysSameKt ? false : (n_sb == 0u);
 
         // 1. Issue global prefetches for next K-step BEFORE WMMA
         typename Trait::RawHdrFp8 next_hdr{};
@@ -144,36 +159,74 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
         uint4 next_xv = make_uint4(0u, 0u, 0u, 0u);
         if (has_next) {
             if (w_valid) {
-                if (new_kt) {
-                    tp       = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
-                    next_hdr = Trait::prefetch_raw_hdr_fp8(tp, w_rl);
+                if constexpr (!kAlwaysSameKt) {
+                    if (new_kt) {
+                        tp       = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
+                        next_hdr = Trait::prefetch_raw_hdr_fp8(tp, w_rl);
+                    }
                 }
                 next_raw = Trait::prefetch_raw_16_fp8(tp, w_rl, n_sb * 2u + w_seg);
             }
-            if (x_row_ptr != nullptr) {
+            if constexpr (kFullWg) {
+                next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + w_seg * 16u);
+            } else if (x_row_ptr != nullptr) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + w_seg * 16u);
             }
         }
 
-        // 2. Execute 2 K-steps (16 FP8 WMMAs/wave) on current LDS buffer
-        #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const uint32_t wc  = (k == 0) ? wr_c0 : wr_c1;
-            const uint2    a0u = smem_w[cur][row0][wc];
-            const uint2    a1u = smem_w[cur][row1][wc];
-            const Int32x2  a0  = {static_cast<int32_t>(a0u.x), static_cast<int32_t>(a0u.y)};
-            const Int32x2  a1  = {static_cast<int32_t>(a1u.x), static_cast<int32_t>(a1u.y)};
-            Int32x2 b[4];
+        // 2. Execute 2 K-steps (up to 16 FP8 WMMAs/wave) on current LDS buffer.
+        //    kFullWg == true eliminates all inner accumulator PHI nodes & register copies!
+        if constexpr (kFullWg) {
             #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                const uint32_t tok = w_n * 64u + ni * 16u + r16;
-                const uint2    bu  = smem_x[cur][tok][wc];
-                b[ni] = {static_cast<int32_t>(bu.x), static_cast<int32_t>(bu.y)};
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t wc  = (k == 0) ? wr_c0 : wr_c1;
+                const uint2    a0u = smem_w[kCur][row0][wc];
+                const uint2    a1u = smem_w[kCur][row1][wc];
+                const Int32x2  a0  = {static_cast<int32_t>(a0u.x), static_cast<int32_t>(a0u.y)};
+                const Int32x2  a1  = {static_cast<int32_t>(a1u.x), static_cast<int32_t>(a1u.y)};
+                Int32x2 b[4];
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const uint32_t tok = w_n * 64u + ni * 16u + r16;
+                    const uint2    bu  = smem_x[kCur][tok][wc];
+                    b[ni] = {static_cast<int32_t>(bu.x), static_cast<int32_t>(bu.y)};
+                }
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    acc[0][ni] = wmma_f32_16x16x16_fp8_fp8(a0, b[ni], acc[0][ni]);
+                    acc[1][ni] = wmma_f32_16x16x16_fp8_fp8(a1, b[ni], acc[1][ni]);
+                }
             }
+        } else if (act_n0) {
             #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                acc[0][ni] = wmma_f32_16x16x16_fp8_fp8(a0, b[ni], acc[0][ni]);
-                acc[1][ni] = wmma_f32_16x16x16_fp8_fp8(a1, b[ni], acc[1][ni]);
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t wc  = (k == 0) ? wr_c0 : wr_c1;
+                const uint2    a0u = smem_w[kCur][row0][wc];
+                const uint2    a1u = smem_w[kCur][row1][wc];
+                const Int32x2  a0  = {static_cast<int32_t>(a0u.x), static_cast<int32_t>(a0u.y)};
+                const Int32x2  a1  = {static_cast<int32_t>(a1u.x), static_cast<int32_t>(a1u.y)};
+                const uint2   b0u = smem_x[kCur][w_n * 64u + r16][wc];
+                const Int32x2 b0  = {static_cast<int32_t>(b0u.x), static_cast<int32_t>(b0u.y)};
+                acc[0][0] = wmma_f32_16x16x16_fp8_fp8(a0, b0, acc[0][0]);
+                acc[1][0] = wmma_f32_16x16x16_fp8_fp8(a1, b0, acc[1][0]);
+                if (act_n1) {
+                    const uint2   b1u = smem_x[kCur][w_n * 64u + 16u + r16][wc];
+                    const Int32x2 b1  = {static_cast<int32_t>(b1u.x), static_cast<int32_t>(b1u.y)};
+                    acc[0][1] = wmma_f32_16x16x16_fp8_fp8(a0, b1, acc[0][1]);
+                    acc[1][1] = wmma_f32_16x16x16_fp8_fp8(a1, b1, acc[1][1]);
+                }
+                if (act_n2) {
+                    const uint2   b2u = smem_x[kCur][w_n * 64u + 32u + r16][wc];
+                    const Int32x2 b2  = {static_cast<int32_t>(b2u.x), static_cast<int32_t>(b2u.y)};
+                    acc[0][2] = wmma_f32_16x16x16_fp8_fp8(a0, b2, acc[0][2]);
+                    acc[1][2] = wmma_f32_16x16x16_fp8_fp8(a1, b2, acc[1][2]);
+                }
+                if (act_n3) {
+                    const uint2   b3u = smem_x[kCur][w_n * 64u + 48u + r16][wc];
+                    const Int32x2 b3  = {static_cast<int32_t>(b3u.x), static_cast<int32_t>(b3u.y)};
+                    acc[0][3] = wmma_f32_16x16x16_fp8_fp8(a0, b3, acc[0][3]);
+                    acc[1][3] = wmma_f32_16x16x16_fp8_fp8(a1, b3, acc[1][3]);
+                }
             }
         }
 
@@ -181,25 +234,40 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
         if (has_next) {
             uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
             if (w_valid) {
-                if (new_kt) {
-                    hdr = Trait::unpack_hdr_fp8(next_hdr, w_scale);
+                if constexpr (!kAlwaysSameKt) {
+                    if (new_kt) {
+                        hdr = Trait::unpack_hdr_fp8(next_hdr, w_scale);
+                    }
                 }
                 w_fp8 = Trait::decode_raw_16_fp8(next_raw, hdr, n_sb * 2u + w_seg, w_scale);
             }
-            smem_w[nxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
-            smem_w[nxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
-            smem_x[nxt][w_r][ws0] = make_uint2(next_xv.x, next_xv.y);
-            smem_x[nxt][w_r][ws1] = make_uint2(next_xv.z, next_xv.w);
+            smem_w[kNxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
+            smem_w[kNxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
+            smem_x[kNxt][w_r][ws0] = make_uint2(next_xv.x, next_xv.y);
+            smem_x[kNxt][w_r][ws1] = make_uint2(next_xv.z, next_xv.w);
         }
 
         lds_barrier();
-        cur = nxt;
+    };
+
+    if (full_wg) {
+        for (uint32_t sb_abs = 0u; sb_abs < total_sb; sb_abs += 2u) {
+            run_step.template operator()<0u, true, true, true>(sb_abs);
+            run_step.template operator()<1u, false, false, true>(sb_abs + 1u);
+        }
+    } else {
+        for (uint32_t sb_abs = 0u; sb_abs < total_sb; sb_abs += 2u) {
+            run_step.template operator()<0u, true, true, false>(sb_abs);
+            run_step.template operator()<1u, false, false, false>(sb_abs + 1u);
+        }
     }
 
-    // Epilogue: single rescale per output element across the entire K dimension
+    // Epilogue: single rescale per output element across the entire K dimension (128-bit vectorized stores)
     const uint32_t row_off = half << 3u;
     const uint32_t n0      = n_block + w_m * 32u + row_off;
     const uint32_t n1      = n0 + 16u;
+    const bool     vec16_f16 = ((N & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(Y_out) & 15u) == 0u);
+    const bool     vec16_f32 = ((N & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(Y_out) & 15u) == 0u);
 
     #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
@@ -209,41 +277,68 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
             const size_t y_base = static_cast<size_t>(t_g) * N;
             if constexpr (kOutF16) {
                 auto* y16 = static_cast<uint16_t*>(Y_out);
-                #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    if (n0 + e < N) {
-                        float v = acc[0][ni][e] * scale;
-                        if constexpr (kAccumulate) {
-                            v += u16_f16_to_f32(y16[y_base + n0 + e]);
+                if (!kAccumulate && vec16_f16 && (n1 + 8u <= N)) {
+                    auto store_f16x8 = [&](uint32_t col, const Float8& a) __attribute__((always_inline)) {
+                        const uint32_t w0 = static_cast<uint32_t>(f32_to_u16_f16(a[0] * scale)) |
+                                            (static_cast<uint32_t>(f32_to_u16_f16(a[1] * scale)) << 16u);
+                        const uint32_t w1 = static_cast<uint32_t>(f32_to_u16_f16(a[2] * scale)) |
+                                            (static_cast<uint32_t>(f32_to_u16_f16(a[3] * scale)) << 16u);
+                        const uint32_t w2 = static_cast<uint32_t>(f32_to_u16_f16(a[4] * scale)) |
+                                            (static_cast<uint32_t>(f32_to_u16_f16(a[5] * scale)) << 16u);
+                        const uint32_t w3 = static_cast<uint32_t>(f32_to_u16_f16(a[6] * scale)) |
+                                            (static_cast<uint32_t>(f32_to_u16_f16(a[7] * scale)) << 16u);
+                        *reinterpret_cast<uint4*>(y16 + y_base + col) = make_uint4(w0, w1, w2, w3);
+                    };
+                    store_f16x8(n0, acc[0][ni]);
+                    store_f16x8(n1, acc[1][ni]);
+                } else {
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        if (n0 + e < N) {
+                            float v = acc[0][ni][e] * scale;
+                            if constexpr (kAccumulate) {
+                                v += u16_f16_to_f32(y16[y_base + n0 + e]);
+                            }
+                            y16[y_base + n0 + e] = f32_to_u16_f16(v);
                         }
-                        y16[y_base + n0 + e] = f32_to_u16_f16(v);
-                    }
-                    if (n1 + e < N) {
-                        float v = acc[1][ni][e] * scale;
-                        if constexpr (kAccumulate) {
-                            v += u16_f16_to_f32(y16[y_base + n1 + e]);
+                        if (n1 + e < N) {
+                            float v = acc[1][ni][e] * scale;
+                            if constexpr (kAccumulate) {
+                                v += u16_f16_to_f32(y16[y_base + n1 + e]);
+                            }
+                            y16[y_base + n1 + e] = f32_to_u16_f16(v);
                         }
-                        y16[y_base + n1 + e] = f32_to_u16_f16(v);
                     }
                 }
             } else {
                 auto* y32 = static_cast<float*>(Y_out);
-                #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    if (n0 + e < N) {
-                        const float v = acc[0][ni][e] * scale;
-                        if constexpr (kAccumulate) {
-                            y32[y_base + n0 + e] += v;
-                        } else {
-                            y32[y_base + n0 + e] = v;
+                if (!kAccumulate && vec16_f32 && (n1 + 8u <= N)) {
+                    auto store_f32x8 = [&](uint32_t col, const Float8& a) __attribute__((always_inline)) {
+                        *reinterpret_cast<float4*>(y32 + y_base + col) =
+                            make_float4(a[0] * scale, a[1] * scale, a[2] * scale, a[3] * scale);
+                        *reinterpret_cast<float4*>(y32 + y_base + col + 4u) =
+                            make_float4(a[4] * scale, a[5] * scale, a[6] * scale, a[7] * scale);
+                    };
+                    store_f32x8(n0, acc[0][ni]);
+                    store_f32x8(n1, acc[1][ni]);
+                } else {
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        if (n0 + e < N) {
+                            const float v = acc[0][ni][e] * scale;
+                            if constexpr (kAccumulate) {
+                                y32[y_base + n0 + e] += v;
+                            } else {
+                                y32[y_base + n0 + e] = v;
+                            }
                         }
-                    }
-                    if (n1 + e < N) {
-                        const float v = acc[1][ni][e] * scale;
-                        if constexpr (kAccumulate) {
-                            y32[y_base + n1 + e] += v;
-                        } else {
-                            y32[y_base + n1 + e] = v;
+                        if (n1 + e < N) {
+                            const float v = acc[1][ni][e] * scale;
+                            if constexpr (kAccumulate) {
+                                y32[y_base + n1 + e] += v;
+                            } else {
+                                y32[y_base + n1 + e] = v;
+                            }
                         }
                     }
                 }
@@ -320,12 +415,12 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
         }
     }
 
-    const bool     is_up     = (tid >= 128u);
+    const bool     is_up     = (wave_uniform_u32(tid) >= 128u);
     const uint32_t w_tid     = tid & 127u;
     const uint32_t w_r       = w_tid >> 1u; // 0..63
     const uint32_t w_seg     = w_tid & 1u;  // 0..1
     const uint32_t w_row_abs = n_block + w_r;
-    const bool     w_valid   = (w_row_abs < padded_rows);
+    const bool     w_valid   = (wave_uniform_u32(w_row_abs) < padded_rows);
     const uint32_t w_rt      = w_row_abs >> 5u;
     const uint32_t w_rl      = w_row_abs & 31u;
     const uint8_t* w_src     = is_up ? W_up : W_gate;
@@ -377,84 +472,136 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
     }
     lds_barrier();
 
-    uint32_t cur = 0u;
+    const bool     full_wg  = (t_block + 128u <= T);
+    const uint32_t wave_t0  = wave_uniform_u32(t_block + w_n * 32u);
+    const bool     act_t0   = (wave_t0 < T);
+    const bool     act_t1   = (wave_t0 + 16u < T);
+
     const uint32_t total_sb = k_tiles * 8u;
-    for (uint32_t sb_abs = 0u; sb_abs < total_sb; ++sb_abs) {
-        const uint32_t nxt        = cur ^ 1u;
-        const uint32_t nxt_sb_abs = sb_abs + 1u;
-        const bool     has_next   = (nxt_sb_abs < total_sb);
+    auto run_step = [&]<uint32_t kCur, bool kAlwaysNext, bool kAlwaysSameKt, bool kFullWg>(uint32_t sb_cur) __attribute__((always_inline)) {
+        constexpr uint32_t kNxt   = kCur ^ 1u;
+        const uint32_t nxt_sb_abs = sb_cur + 1u;
+        const bool     has_next   = kAlwaysNext ? true : (nxt_sb_abs < total_sb);
         const uint32_t n_sb       = nxt_sb_abs & 7u;
-        const bool     new_kt     = (n_sb == 0u);
+        const bool     new_kt     = kAlwaysSameKt ? false : (n_sb == 0u);
 
         typename Trait::RawHdrFp8 next_hdr{};
         typename Trait::Raw16Fp8  next_raw{};
         uint4 next_xv = make_uint4(0u, 0u, 0u, 0u);
         if (has_next) {
             if (w_valid) {
-                if (new_kt) {
-                    tp       = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
-                    next_hdr = Trait::prefetch_raw_hdr_fp8(tp, w_rl);
+                if constexpr (!kAlwaysSameKt) {
+                    if (new_kt) {
+                        tp       = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
+                        next_hdr = Trait::prefetch_raw_hdr_fp8(tp, w_rl);
+                    }
                 }
                 next_raw = Trait::prefetch_raw_16_fp8(tp, w_rl, n_sb * 2u + w_seg);
             }
-            if (x_row_ptr != nullptr) {
+            if constexpr (kFullWg) {
+                next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + x_seg * 16u);
+            } else if (x_row_ptr != nullptr) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + x_seg * 16u);
             }
         }
 
-        // Execute 2 K-steps (16 FP8 WMMAs/wave: 8 gate + 8 up)
-        #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const uint32_t wc  = (k == 0) ? wr_c0 : wr_c1;
-            const uint2    g0u = smem_wg[cur][row0][wc];
-            const uint2    g1u = smem_wg[cur][row1][wc];
-            const uint2    u0u = smem_wu[cur][row0][wc];
-            const uint2    u1u = smem_wu[cur][row1][wc];
-            const uint2    b0u = smem_x[cur][tok0][wc];
-            const uint2    b1u = smem_x[cur][tok1][wc];
-            const Int32x2  ag0 = {static_cast<int32_t>(g0u.x), static_cast<int32_t>(g0u.y)};
-            const Int32x2  ag1 = {static_cast<int32_t>(g1u.x), static_cast<int32_t>(g1u.y)};
-            const Int32x2  au0 = {static_cast<int32_t>(u0u.x), static_cast<int32_t>(u0u.y)};
-            const Int32x2  au1 = {static_cast<int32_t>(u1u.x), static_cast<int32_t>(u1u.y)};
-            const Int32x2  b0  = {static_cast<int32_t>(b0u.x), static_cast<int32_t>(b0u.y)};
-            const Int32x2  b1  = {static_cast<int32_t>(b1u.x), static_cast<int32_t>(b1u.y)};
-            acc_g[0][0] = wmma_f32_16x16x16_fp8_fp8(ag0, b0, acc_g[0][0]);
-            acc_g[1][0] = wmma_f32_16x16x16_fp8_fp8(ag1, b0, acc_g[1][0]);
-            acc_u[0][0] = wmma_f32_16x16x16_fp8_fp8(au0, b0, acc_u[0][0]);
-            acc_u[1][0] = wmma_f32_16x16x16_fp8_fp8(au1, b0, acc_u[1][0]);
-            acc_g[0][1] = wmma_f32_16x16x16_fp8_fp8(ag0, b1, acc_g[0][1]);
-            acc_g[1][1] = wmma_f32_16x16x16_fp8_fp8(ag1, b1, acc_g[1][1]);
-            acc_u[0][1] = wmma_f32_16x16x16_fp8_fp8(au0, b1, acc_u[0][1]);
-            acc_u[1][1] = wmma_f32_16x16x16_fp8_fp8(au1, b1, acc_u[1][1]);
+        // Execute 2 K-steps (up to 16 FP8 WMMAs/wave: 8 gate + 8 up).
+        // kFullWg == true eliminates all inner accumulator PHI nodes & register copies!
+        if constexpr (kFullWg) {
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t wc  = (k == 0) ? wr_c0 : wr_c1;
+                const uint2    g0u = smem_wg[kCur][row0][wc];
+                const uint2    g1u = smem_wg[kCur][row1][wc];
+                const uint2    u0u = smem_wu[kCur][row0][wc];
+                const uint2    u1u = smem_wu[kCur][row1][wc];
+                const uint2    b0u = smem_x[kCur][tok0][wc];
+                const uint2    b1u = smem_x[kCur][tok1][wc];
+                const Int32x2  ag0 = {static_cast<int32_t>(g0u.x), static_cast<int32_t>(g0u.y)};
+                const Int32x2  ag1 = {static_cast<int32_t>(g1u.x), static_cast<int32_t>(g1u.y)};
+                const Int32x2  au0 = {static_cast<int32_t>(u0u.x), static_cast<int32_t>(u0u.y)};
+                const Int32x2  au1 = {static_cast<int32_t>(u1u.x), static_cast<int32_t>(u1u.y)};
+                const Int32x2  b0  = {static_cast<int32_t>(b0u.x), static_cast<int32_t>(b0u.y)};
+                const Int32x2  b1  = {static_cast<int32_t>(b1u.x), static_cast<int32_t>(b1u.y)};
+                acc_g[0][0] = wmma_f32_16x16x16_fp8_fp8(ag0, b0, acc_g[0][0]);
+                acc_g[1][0] = wmma_f32_16x16x16_fp8_fp8(ag1, b0, acc_g[1][0]);
+                acc_u[0][0] = wmma_f32_16x16x16_fp8_fp8(au0, b0, acc_u[0][0]);
+                acc_u[1][0] = wmma_f32_16x16x16_fp8_fp8(au1, b0, acc_u[1][0]);
+                acc_g[0][1] = wmma_f32_16x16x16_fp8_fp8(ag0, b1, acc_g[0][1]);
+                acc_g[1][1] = wmma_f32_16x16x16_fp8_fp8(ag1, b1, acc_g[1][1]);
+                acc_u[0][1] = wmma_f32_16x16x16_fp8_fp8(au0, b1, acc_u[0][1]);
+                acc_u[1][1] = wmma_f32_16x16x16_fp8_fp8(au1, b1, acc_u[1][1]);
+            }
+        } else if (act_t0) {
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t wc  = (k == 0) ? wr_c0 : wr_c1;
+                const uint2    g0u = smem_wg[kCur][row0][wc];
+                const uint2    g1u = smem_wg[kCur][row1][wc];
+                const uint2    u0u = smem_wu[kCur][row0][wc];
+                const uint2    u1u = smem_wu[kCur][row1][wc];
+                const uint2    b0u = smem_x[kCur][tok0][wc];
+                const Int32x2  ag0 = {static_cast<int32_t>(g0u.x), static_cast<int32_t>(g0u.y)};
+                const Int32x2  ag1 = {static_cast<int32_t>(g1u.x), static_cast<int32_t>(g1u.y)};
+                const Int32x2  au0 = {static_cast<int32_t>(u0u.x), static_cast<int32_t>(u0u.y)};
+                const Int32x2  au1 = {static_cast<int32_t>(u1u.x), static_cast<int32_t>(u1u.y)};
+                const Int32x2  b0  = {static_cast<int32_t>(b0u.x), static_cast<int32_t>(b0u.y)};
+                acc_g[0][0] = wmma_f32_16x16x16_fp8_fp8(ag0, b0, acc_g[0][0]);
+                acc_g[1][0] = wmma_f32_16x16x16_fp8_fp8(ag1, b0, acc_g[1][0]);
+                acc_u[0][0] = wmma_f32_16x16x16_fp8_fp8(au0, b0, acc_u[0][0]);
+                acc_u[1][0] = wmma_f32_16x16x16_fp8_fp8(au1, b0, acc_u[1][0]);
+                if (act_t1) {
+                    const uint2   b1u = smem_x[kCur][tok1][wc];
+                    const Int32x2 b1  = {static_cast<int32_t>(b1u.x), static_cast<int32_t>(b1u.y)};
+                    acc_g[0][1] = wmma_f32_16x16x16_fp8_fp8(ag0, b1, acc_g[0][1]);
+                    acc_g[1][1] = wmma_f32_16x16x16_fp8_fp8(ag1, b1, acc_g[1][1]);
+                    acc_u[0][1] = wmma_f32_16x16x16_fp8_fp8(au0, b1, acc_u[0][1]);
+                    acc_u[1][1] = wmma_f32_16x16x16_fp8_fp8(au1, b1, acc_u[1][1]);
+                }
+            }
         }
 
         if (has_next) {
             uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
             if (w_valid) {
-                if (new_kt) {
-                    hdr = Trait::unpack_hdr_fp8(next_hdr, w_scale);
+                if constexpr (!kAlwaysSameKt) {
+                    if (new_kt) {
+                        hdr = Trait::unpack_hdr_fp8(next_hdr, w_scale);
+                    }
                 }
                 w_fp8 = Trait::decode_raw_16_fp8(next_raw, hdr, n_sb * 2u + w_seg, w_scale);
             }
             if (is_up) {
-                smem_wu[nxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
-                smem_wu[nxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
+                smem_wu[kNxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
+                smem_wu[kNxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
             } else {
-                smem_wg[nxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
-                smem_wg[nxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
+                smem_wg[kNxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
+                smem_wg[kNxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
             }
-            smem_x[nxt][x_r][xs0] = make_uint2(next_xv.x, next_xv.y);
-            smem_x[nxt][x_r][xs1] = make_uint2(next_xv.z, next_xv.w);
+            smem_x[kNxt][x_r][xs0] = make_uint2(next_xv.x, next_xv.y);
+            smem_x[kNxt][x_r][xs1] = make_uint2(next_xv.z, next_xv.w);
         }
 
         lds_barrier();
-        cur = nxt;
+    };
+
+    if (full_wg) {
+        for (uint32_t sb_abs = 0u; sb_abs < total_sb; sb_abs += 2u) {
+            run_step.template operator()<0u, true, true, true>(sb_abs);
+            run_step.template operator()<1u, false, false, true>(sb_abs + 1u);
+        }
+    } else {
+        for (uint32_t sb_abs = 0u; sb_abs < total_sb; sb_abs += 2u) {
+            run_step.template operator()<0u, true, true, false>(sb_abs);
+            run_step.template operator()<1u, false, false, false>(sb_abs + 1u);
+        }
     }
 
-    // Epilogue: fused SiLU(gate) * up -> FP16
-    const uint32_t row_off = half << 3u;
-    const uint32_t n0      = n_block + w_m * 32u + row_off;
-    const uint32_t n1      = n0 + 16u;
+    // Epilogue: fused SiLU(gate) * up -> FP16 (128-bit vectorized stores)
+    const uint32_t row_off   = half << 3u;
+    const uint32_t n0        = n_block + w_m * 32u + row_off;
+    const uint32_t n1        = n0 + 16u;
+    const bool     vec16_f16 = ((N & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(Y_f16) & 15u) == 0u);
 
     #pragma unroll
     for (int ni = 0; ni < 2; ++ni) {
@@ -464,17 +611,32 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
             const float sg = sx * inv_wg_scale;
             const float su = sx * inv_wu_scale;
             const size_t y_base = static_cast<size_t>(t_g) * N;
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                if (n0 + e < N) {
-                    const float g = acc_g[0][ni][e] * sg;
-                    const float u = acc_u[0][ni][e] * su;
-                    Y_f16[y_base + n0 + e] = f32_to_u16_f16(silu_f32(g) * u);
-                }
-                if (n1 + e < N) {
-                    const float g = acc_g[1][ni][e] * sg;
-                    const float u = acc_u[1][ni][e] * su;
-                    Y_f16[y_base + n1 + e] = f32_to_u16_f16(silu_f32(g) * u);
+            if (vec16_f16 && (n1 + 8u <= N)) {
+                auto store_sw8 = [&](uint32_t col, const Float8& ag, const Float8& au) __attribute__((always_inline)) {
+                    uint16_t h[8];
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        h[e] = f32_to_u16_f16(silu_f32(ag[e] * sg) * (au[e] * su));
+                    }
+                    uint4 v{};
+                    __builtin_memcpy(&v, h, 16u);
+                    *reinterpret_cast<uint4*>(Y_f16 + y_base + col) = v;
+                };
+                store_sw8(n0, acc_g[0][ni], acc_u[0][ni]);
+                store_sw8(n1, acc_g[1][ni], acc_u[1][ni]);
+            } else {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    if (n0 + e < N) {
+                        const float g = acc_g[0][ni][e] * sg;
+                        const float u = acc_u[0][ni][e] * su;
+                        Y_f16[y_base + n0 + e] = f32_to_u16_f16(silu_f32(g) * u);
+                    }
+                    if (n1 + e < N) {
+                        const float g = acc_g[1][ni][e] * sg;
+                        const float u = acc_u[1][ni][e] * su;
+                        Y_f16[y_base + n1 + e] = f32_to_u16_f16(silu_f32(g) * u);
+                    }
                 }
             }
         }
@@ -553,7 +715,7 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
     const uint32_t w_r       = tid >> 1u;
     const uint32_t w_seg     = tid & 1u;
     const uint32_t w_row_abs = n_block + w_r;
-    const bool     w_valid   = (w_row_abs < padded_row);
+    const bool     w_valid   = (wave_uniform_u32(w_row_abs) < padded_row);
     const uint32_t w_rt      = w_row_abs >> 5u;
     const uint32_t w_rl      = w_row_abs & 31u;
     const uint8_t* w_base    = w_valid
@@ -592,73 +754,130 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
     }
     lds_barrier();
 
-    uint32_t cur = 0u;
+    const bool     full_wg  = (t_block + 128u <= T);
+    const uint32_t wave_t0  = wave_uniform_u32(t_block + w_n * 64u);
+    const bool     act_n0   = (wave_t0 < T);
+    const bool     act_n1   = (wave_t0 + 16u < T);
+    const bool     act_n2   = (wave_t0 + 32u < T);
+    const bool     act_n3   = (wave_t0 + 48u < T);
+
     const uint32_t total_sb = k_tiles * 8u;
-    for (uint32_t sb_abs = 0u; sb_abs < total_sb; ++sb_abs) {
-        const uint32_t nxt        = cur ^ 1u;
-        const uint32_t nxt_sb_abs = sb_abs + 1u;
-        const bool     has_next   = (nxt_sb_abs < total_sb);
+    auto run_step = [&]<uint32_t kCur, bool kAlwaysNext, bool kAlwaysSameKt, bool kFullWg>(uint32_t sb_cur) __attribute__((always_inline)) {
+        constexpr uint32_t kNxt   = kCur ^ 1u;
+        const uint32_t nxt_sb_abs = sb_cur + 1u;
+        const bool     has_next   = kAlwaysNext ? true : (nxt_sb_abs < total_sb);
         const uint32_t n_sb       = nxt_sb_abs & 7u;
-        const bool     new_kt     = (n_sb == 0u);
+        const bool     new_kt     = kAlwaysSameKt ? false : (n_sb == 0u);
 
         typename Trait::RawHdrFp8 next_hdr{};
         typename Trait::Raw16Fp8  next_raw{};
         uint4 next_xv = make_uint4(0u, 0u, 0u, 0u);
         if (has_next) {
             if (w_valid) {
-                if (new_kt) {
-                    tp       = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
-                    next_hdr = Trait::prefetch_raw_hdr_fp8(tp, w_rl);
+                if constexpr (!kAlwaysSameKt) {
+                    if (new_kt) {
+                        tp       = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
+                        next_hdr = Trait::prefetch_raw_hdr_fp8(tp, w_rl);
+                    }
                 }
                 next_raw = Trait::prefetch_raw_16_fp8(tp, w_rl, n_sb * 2u + w_seg);
             }
-            if (x_row_ptr != nullptr) {
+            if constexpr (kFullWg) {
+                next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + w_seg * 16u);
+            } else if (x_row_ptr != nullptr) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + w_seg * 16u);
             }
         }
 
-        #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const uint32_t wc  = (k == 0) ? wr_c0 : wr_c1;
-            const uint2    a0u = smem_w[cur][row0][wc];
-            const uint2    a1u = smem_w[cur][row1][wc];
-            const Int32x2  a0  = {static_cast<int32_t>(a0u.x), static_cast<int32_t>(a0u.y)};
-            const Int32x2  a1  = {static_cast<int32_t>(a1u.x), static_cast<int32_t>(a1u.y)};
-            Int32x2 b[4];
+        if constexpr (kFullWg) {
             #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                const uint32_t tok = w_n * 64u + ni * 16u + r16;
-                const uint2    bu  = smem_x[cur][tok][wc];
-                b[ni] = {static_cast<int32_t>(bu.x), static_cast<int32_t>(bu.y)};
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t wc  = (k == 0) ? wr_c0 : wr_c1;
+                const uint2    a0u = smem_w[kCur][row0][wc];
+                const uint2    a1u = smem_w[kCur][row1][wc];
+                const Int32x2  a0  = {static_cast<int32_t>(a0u.x), static_cast<int32_t>(a0u.y)};
+                const Int32x2  a1  = {static_cast<int32_t>(a1u.x), static_cast<int32_t>(a1u.y)};
+                Int32x2 b[4];
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const uint32_t tok = w_n * 64u + ni * 16u + r16;
+                    const uint2    bu  = smem_x[kCur][tok][wc];
+                    b[ni] = {static_cast<int32_t>(bu.x), static_cast<int32_t>(bu.y)};
+                }
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    acc[0][ni] = wmma_f32_16x16x16_fp8_fp8(a0, b[ni], acc[0][ni]);
+                    acc[1][ni] = wmma_f32_16x16x16_fp8_fp8(a1, b[ni], acc[1][ni]);
+                }
             }
+        } else if (act_n0) {
             #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                acc[0][ni] = wmma_f32_16x16x16_fp8_fp8(a0, b[ni], acc[0][ni]);
-                acc[1][ni] = wmma_f32_16x16x16_fp8_fp8(a1, b[ni], acc[1][ni]);
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t wc  = (k == 0) ? wr_c0 : wr_c1;
+                const uint2    a0u = smem_w[kCur][row0][wc];
+                const uint2    a1u = smem_w[kCur][row1][wc];
+                const Int32x2  a0  = {static_cast<int32_t>(a0u.x), static_cast<int32_t>(a0u.y)};
+                const Int32x2  a1  = {static_cast<int32_t>(a1u.x), static_cast<int32_t>(a1u.y)};
+                const uint2   b0u = smem_x[kCur][w_n * 64u + r16][wc];
+                const Int32x2 b0  = {static_cast<int32_t>(b0u.x), static_cast<int32_t>(b0u.y)};
+                acc[0][0] = wmma_f32_16x16x16_fp8_fp8(a0, b0, acc[0][0]);
+                acc[1][0] = wmma_f32_16x16x16_fp8_fp8(a1, b0, acc[1][0]);
+                if (act_n1) {
+                    const uint2   b1u = smem_x[kCur][w_n * 64u + 16u + r16][wc];
+                    const Int32x2 b1  = {static_cast<int32_t>(b1u.x), static_cast<int32_t>(b1u.y)};
+                    acc[0][1] = wmma_f32_16x16x16_fp8_fp8(a0, b1, acc[0][1]);
+                    acc[1][1] = wmma_f32_16x16x16_fp8_fp8(a1, b1, acc[1][1]);
+                }
+                if (act_n2) {
+                    const uint2   b2u = smem_x[kCur][w_n * 64u + 32u + r16][wc];
+                    const Int32x2 b2  = {static_cast<int32_t>(b2u.x), static_cast<int32_t>(b2u.y)};
+                    acc[0][2] = wmma_f32_16x16x16_fp8_fp8(a0, b2, acc[0][2]);
+                    acc[1][2] = wmma_f32_16x16x16_fp8_fp8(a1, b2, acc[1][2]);
+                }
+                if (act_n3) {
+                    const uint2   b3u = smem_x[kCur][w_n * 64u + 48u + r16][wc];
+                    const Int32x2 b3  = {static_cast<int32_t>(b3u.x), static_cast<int32_t>(b3u.y)};
+                    acc[0][3] = wmma_f32_16x16x16_fp8_fp8(a0, b3, acc[0][3]);
+                    acc[1][3] = wmma_f32_16x16x16_fp8_fp8(a1, b3, acc[1][3]);
+                }
             }
         }
 
         if (has_next) {
             uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
             if (w_valid) {
-                if (new_kt) {
-                    hdr = Trait::unpack_hdr_fp8(next_hdr, w_scale);
+                if constexpr (!kAlwaysSameKt) {
+                    if (new_kt) {
+                        hdr = Trait::unpack_hdr_fp8(next_hdr, w_scale);
+                    }
                 }
                 w_fp8 = Trait::decode_raw_16_fp8(next_raw, hdr, n_sb * 2u + w_seg, w_scale);
             }
-            smem_w[nxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
-            smem_w[nxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
-            smem_x[nxt][w_r][ws0] = make_uint2(next_xv.x, next_xv.y);
-            smem_x[nxt][w_r][ws1] = make_uint2(next_xv.z, next_xv.w);
+            smem_w[kNxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
+            smem_w[kNxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
+            smem_x[kNxt][w_r][ws0] = make_uint2(next_xv.x, next_xv.y);
+            smem_x[kNxt][w_r][ws1] = make_uint2(next_xv.z, next_xv.w);
         }
 
         lds_barrier();
-        cur = nxt;
+    };
+
+    if (full_wg) {
+        for (uint32_t sb_abs = 0u; sb_abs < total_sb; sb_abs += 2u) {
+            run_step.template operator()<0u, true, true, true>(sb_abs);
+            run_step.template operator()<1u, false, false, true>(sb_abs + 1u);
+        }
+    } else {
+        for (uint32_t sb_abs = 0u; sb_abs < total_sb; sb_abs += 2u) {
+            run_step.template operator()<0u, true, true, false>(sb_abs);
+            run_step.template operator()<1u, false, false, false>(sb_abs + 1u);
+        }
     }
 
-    const uint32_t row_off = half << 3u;
-    const uint32_t n0      = n_block + w_m * 32u + row_off;
-    const uint32_t n1      = n0 + 16u;
+    const uint32_t row_off   = half << 3u;
+    const uint32_t n0        = n_block + w_m * 32u + row_off;
+    const uint32_t n1        = n0 + 16u;
+    const bool     vec16_f16 = ((N & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(Y_f16) & 15u) == 0u);
 
     #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
@@ -666,13 +885,29 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
         if (t_g < T) {
             const float scale = sx_tok[t_g] * inv_w_s;
             const size_t y_base = static_cast<size_t>(t_g) * N;
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                if (n0 + e < N) {
-                    Y_f16[y_base + n0 + e] = f32_to_u16_f16(acc[0][ni][e] * scale);
-                }
-                if (n1 + e < N) {
-                    Y_f16[y_base + n1 + e] = f32_to_u16_f16(acc[1][ni][e] * scale);
+            if (vec16_f16 && (n1 + 8u <= N)) {
+                auto store_f16x8 = [&](uint32_t col, const Float8& a) __attribute__((always_inline)) {
+                    const uint32_t w0 = static_cast<uint32_t>(f32_to_u16_f16(a[0] * scale)) |
+                                        (static_cast<uint32_t>(f32_to_u16_f16(a[1] * scale)) << 16u);
+                    const uint32_t w1 = static_cast<uint32_t>(f32_to_u16_f16(a[2] * scale)) |
+                                        (static_cast<uint32_t>(f32_to_u16_f16(a[3] * scale)) << 16u);
+                    const uint32_t w2 = static_cast<uint32_t>(f32_to_u16_f16(a[4] * scale)) |
+                                        (static_cast<uint32_t>(f32_to_u16_f16(a[5] * scale)) << 16u);
+                    const uint32_t w3 = static_cast<uint32_t>(f32_to_u16_f16(a[6] * scale)) |
+                                        (static_cast<uint32_t>(f32_to_u16_f16(a[7] * scale)) << 16u);
+                    *reinterpret_cast<uint4*>(Y_f16 + y_base + col) = make_uint4(w0, w1, w2, w3);
+                };
+                store_f16x8(n0, acc[0][ni]);
+                store_f16x8(n1, acc[1][ni]);
+            } else {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    if (n0 + e < N) {
+                        Y_f16[y_base + n0 + e] = f32_to_u16_f16(acc[0][ni][e] * scale);
+                    }
+                    if (n1 + e < N) {
+                        Y_f16[y_base + n1 + e] = f32_to_u16_f16(acc[1][ni][e] * scale);
+                    }
                 }
             }
         }

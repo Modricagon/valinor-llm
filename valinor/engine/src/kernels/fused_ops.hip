@@ -1,5 +1,6 @@
 #include "fused_ops_internal.hpp"
 #include "kv_device_helpers.cuh"
+#include "valinor/engine/kernels/gemm.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -70,6 +71,44 @@ __device__ __forceinline__ float block512_sum_once(float val, float* s_wave) {
     }
     return total;
 }
+
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__GFX12__)
+__device__ __forceinline__ float block512_max_once(float val, float* s_wave) {
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t wave_id = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+    const float    wmax    = wave32_max(val);
+    if (lane == 0u) {
+        s_wave[wave_id] = wmax;
+    }
+    mturn_lds_barrier();
+    float m = 0.0f;
+    #pragma unroll
+    for (uint32_t w = 0u; w < kMTurnRegWaves; ++w) {
+        m = fmaxf(m, s_wave[w]);
+    }
+    return m;
+}
+
+__device__ __forceinline__ uint32_t pack_f32x4_to_fp8x4_gfx12(
+    float a, float b, float c, float d, float inv_s) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    uint32_t p = 0u;
+    p = static_cast<uint32_t>(__builtin_amdgcn_cvt_pk_fp8_f32(a * inv_s, b * inv_s, static_cast<int>(p), false));
+    p = static_cast<uint32_t>(__builtin_amdgcn_cvt_pk_fp8_f32(c * inv_s, d * inv_s, static_cast<int>(p), true));
+    return p;
+#else
+    (void)a; (void)b; (void)c; (void)d; (void)inv_s;
+    return 0u;
+#endif
+}
+#endif
+
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__GFX12__)
+constexpr bool kMTurnSkipFp8OnTarget = true;
+#else
+constexpr bool kMTurnSkipFp8OnTarget = false;
+#endif
 
 __device__ __forceinline__ float block256_sum_deterministic(float val, float* s_wave) {
     const uint32_t tid     = threadIdx.x;
@@ -222,6 +261,10 @@ __device__ __forceinline__ float4 read_delta_q8_f4(
 //   - 16 waves/WG (100% CU wave saturation on small T=1..16 decode), ZERO LDS data buffer (only 128 B wave sums!)
 //   - Holds up to 4 x float4 (16 floats/thread = 8192 floats/WG) purely in VGPRs -> ZERO LDS round-trip & 0 spills!
 //   - Separate s_wave_post / s_wave_pre slots cut barrier count in half (1 lds_barrier per RMSNorm instead of 2 __syncthreads!)
+//   - kEmitFp8 == false: bit-identical decode/non-FP8 path (zero extra VGPRs/branches)
+//   - kEmitFp8 == true (gfx12): fuses per-token OCP FP8 E4M3FN quantization (bit-exact with FP16 round-trip!)
+//     directly out of VGPRs, eliminating both the h_norm_f16 DRAM write and standalone quantizer launch!
+template <bool kEmitFp8>
 __launch_bounds__(kMTurnRegThreads)
 __global__ void k_m_turn_reg8k(
     float* __restrict__ residual_f32,
@@ -233,169 +276,249 @@ __global__ void k_m_turn_reg8k(
     float* __restrict__ tap_out_f32,
     const float* __restrict__ pre_norm_w_f32,
     uint16_t* __restrict__ norm_out_f16,
+    uint8_t* __restrict__ x_fp8_out,
+    float* __restrict__ sx_tok_out,
     const runtime::StepParams* __restrict__ step_params_dev,
     const uint64_t* __restrict__ wait_signal_dev,
     uint32_t wait_phase_id,
     uint32_t H,
     float rms_eps,
     uint32_t mturn_flags) {
-    __shared__ float s_wave_post[kMTurnRegWaves];
-    __shared__ float s_wave_pre[kMTurnRegWaves];
+    if constexpr (kEmitFp8 && kMTurnSkipFp8OnTarget) {
+        (void)residual_f32; (void)delta_f32; (void)delta_peer_f32; (void)delta_peer_f16;
+        (void)post_norm_w_f32; (void)tap_out_f16; (void)tap_out_f32; (void)pre_norm_w_f32;
+        (void)norm_out_f16; (void)x_fp8_out; (void)sx_tok_out; (void)step_params_dev;
+        (void)wait_signal_dev; (void)wait_phase_id; (void)H; (void)rms_eps; (void)mturn_flags;
+        return;
+    } else {
+        __shared__ float s_wave_post[kMTurnRegWaves];
+        __shared__ float s_wave_pre[kMTurnRegWaves];
 
-    const uint32_t t   = blockIdx.x;
-    const uint32_t tid = threadIdx.x;
-    if (wait_signal_dev != nullptr && step_params_dev != nullptr) {
-        if (tid == 0u) {
-            const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(wait_phase_id);
-            while (__hip_atomic_load(
-                       const_cast<uint64_t*>(wait_signal_dev),
-                       __ATOMIC_ACQUIRE,
-                       __HIP_MEMORY_SCOPE_SYSTEM) < target) {
+        if constexpr (!kEmitFp8) {
+            (void)x_fp8_out;
+            (void)sx_tok_out;
+        }
+
+        const uint32_t t   = blockIdx.x;
+        const uint32_t tid = threadIdx.x;
+        if (wait_signal_dev != nullptr && step_params_dev != nullptr) {
+            if (tid == 0u) {
+                const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(wait_phase_id);
+                while (__hip_atomic_load(
+                           const_cast<uint64_t*>(wait_signal_dev),
+                           __ATOMIC_ACQUIRE,
+                           __HIP_MEMORY_SCOPE_SYSTEM) < target) {
 #if defined(__HIP_DEVICE_COMPILE__)
-                __builtin_amdgcn_s_sleep(1);
+                    __builtin_amdgcn_s_sleep(1);
 #endif
+                }
             }
+            __syncthreads();
         }
-        __syncthreads();
-    }
 
-    const uint32_t H4       = H >> 2u;
-    const size_t   row_off4 = static_cast<size_t>(t) * static_cast<size_t>(H4);
-    const float    inv_h    = 1.0f / static_cast<float>(H);
+        const uint32_t H4       = H >> 2u;
+        const size_t   row_off4 = static_cast<size_t>(t) * static_cast<size_t>(H4);
+        const float    inv_h    = 1.0f / static_cast<float>(H);
 
-    const bool do_tap = (step_params_dev != nullptr)
-                            ? (step_params_dev->capture_taps != 0u)
-                            : ((mturn_flags & 1u) != 0u);
-    const bool norm_res_in_place = (delta_f32 == nullptr) && ((mturn_flags & 2u) != 0u);
-    const bool peer_first        = ((mturn_flags & 4u) != 0u);
-    const bool local_is_f16      = ((mturn_flags & 8u) != 0u);
-    const bool replace_res       = ((mturn_flags & 16u) != 0u);
+        const bool do_tap = (step_params_dev != nullptr)
+                                ? (step_params_dev->capture_taps != 0u)
+                                : ((mturn_flags & 1u) != 0u);
+        const bool norm_res_in_place = (delta_f32 == nullptr) && ((mturn_flags & 2u) != 0u);
+        const bool peer_first        = ((mturn_flags & 4u) != 0u);
+        const bool local_is_f16      = ((mturn_flags & 8u) != 0u);
+        const bool replace_res       = ((mturn_flags & 16u) != 0u);
 
-    auto*       res4      = (residual_f32 != nullptr) ? (reinterpret_cast<float4*>(residual_f32) + row_off4) : nullptr;
-    const auto* del4      = (!local_is_f16 && delta_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_f32) + row_off4) : nullptr;
-    const auto* del_u2    = (local_is_f16 && delta_f32 != nullptr) ? (reinterpret_cast<const uint2*>(delta_f32) + row_off4) : nullptr;
-    const bool  has_delta = (delta_f32 != nullptr);
-    const auto* peer4     = (delta_peer_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_peer_f32) + row_off4) : nullptr;
-    const auto* peer_u2   = (delta_peer_f16 != nullptr) ? (reinterpret_cast<const uint2*>(delta_peer_f16) + row_off4) : nullptr;
-    const auto* post_w4   = reinterpret_cast<const float4*>(post_norm_w_f32);
-    const auto* pre_w4    = reinterpret_cast<const float4*>(pre_norm_w_f32);
-    auto*       tap16_u2  = (tap_out_f16 != nullptr) ? (reinterpret_cast<uint2*>(tap_out_f16) + row_off4) : nullptr;
-    auto*       tap32_f4  = (tap_out_f32 != nullptr) ? (reinterpret_cast<float4*>(tap_out_f32) + row_off4) : nullptr;
-    auto*       norm16_u2 = (norm_out_f16 != nullptr) ? (reinterpret_cast<uint2*>(norm_out_f16) + row_off4) : nullptr;
+        auto*       res4      = (residual_f32 != nullptr) ? (reinterpret_cast<float4*>(residual_f32) + row_off4) : nullptr;
+        const auto* del4      = (!local_is_f16 && delta_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_f32) + row_off4) : nullptr;
+        const auto* del_u2    = (local_is_f16 && delta_f32 != nullptr) ? (reinterpret_cast<const uint2*>(delta_f32) + row_off4) : nullptr;
+        const bool  has_delta = (delta_f32 != nullptr);
+        const auto* peer4     = (delta_peer_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_peer_f32) + row_off4) : nullptr;
+        const auto* peer_u2   = (delta_peer_f16 != nullptr) ? (reinterpret_cast<const uint2*>(delta_peer_f16) + row_off4) : nullptr;
+        const auto* post_w4   = reinterpret_cast<const float4*>(post_norm_w_f32);
+        const auto* pre_w4    = reinterpret_cast<const float4*>(pre_norm_w_f32);
+        auto*       tap16_u2  = (tap_out_f16 != nullptr) ? (reinterpret_cast<uint2*>(tap_out_f16) + row_off4) : nullptr;
+        auto*       tap32_f4  = (tap_out_f32 != nullptr) ? (reinterpret_cast<float4*>(tap_out_f32) + row_off4) : nullptr;
+        auto*       norm16_u2 = (norm_out_f16 != nullptr) ? (reinterpret_cast<uint2*>(norm_out_f16) + row_off4) : nullptr;
 
-    float4 reg[4];
-    float inv_rms_post = 1.0f;
-    if (has_delta && post_w4 != nullptr) {
-        float ss = 0.0f;
+        float4 reg[4];
+        float inv_rms_post = 1.0f;
+        if (has_delta && post_w4 != nullptr) {
+            float ss = 0.0f;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t h4 = tid + k * kMTurnRegThreads;
+                if (h4 < H4) {
+                    const float4 d = read_delta_f4(del4, del_u2, peer4, peer_u2, h4, peer_first);
+                    reg[k] = d;
+                    ss = fmaf(d.x, d.x, ss);
+                    ss = fmaf(d.y, d.y, ss);
+                    ss = fmaf(d.z, d.z, ss);
+                    ss = fmaf(d.w, d.w, ss);
+                }
+            }
+            const float sum_ss = block512_sum_once(ss, s_wave_post);
+            inv_rms_post = rsqrtf(sum_ss * inv_h + rms_eps);
+        }
+
+        const bool want_out      = (norm16_u2 != nullptr) || kEmitFp8;
+        const bool need_pre_norm = want_out && (pre_w4 != nullptr);
+        const bool direct_f16    = want_out && (pre_w4 == nullptr);
+        float      ss_pre        = 0.0f;
+        float      amax          = 0.0f;
+
+        auto emit_norm_vec4 = [&](uint32_t k_idx, uint32_t h4, float v0, float v1, float v2, float v3) {
+            const uint16_t u0 = kv_f32_to_u16_f16(v0);
+            const uint16_t u1 = kv_f32_to_u16_f16(v1);
+            const uint16_t u2 = kv_f32_to_u16_f16(v2);
+            const uint16_t u3 = kv_f32_to_u16_f16(v3);
+            if (norm16_u2 != nullptr) {
+                norm16_u2[h4] = make_uint2(
+                    static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16u),
+                    static_cast<uint32_t>(u2) | (static_cast<uint32_t>(u3) << 16u));
+            }
+            if constexpr (kEmitFp8) {
+                const float h0 = kv_u16_f16_to_f32(u0);
+                const float h1 = kv_u16_f16_to_f32(u1);
+                const float h2 = kv_u16_f16_to_f32(u2);
+                const float h3 = kv_u16_f16_to_f32(u3);
+                reg[k_idx] = make_float4(h0, h1, h2, h3);
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(h0), fabsf(h1)), fmaxf(fabsf(h2), fabsf(h3))));
+            } else {
+                (void)k_idx;
+            }
+        };
+
         #pragma unroll
         for (uint32_t k = 0u; k < 4u; ++k) {
             const uint32_t h4 = tid + k * kMTurnRegThreads;
             if (h4 < H4) {
-                const float4 d = read_delta_f4(del4, del_u2, peer4, peer_u2, h4, peer_first);
-                reg[k] = d;
-                ss = fmaf(d.x, d.x, ss);
-                ss = fmaf(d.y, d.y, ss);
-                ss = fmaf(d.z, d.z, ss);
-                ss = fmaf(d.w, d.w, ss);
-            }
-        }
-        const float sum_ss = block512_sum_once(ss, s_wave_post);
-        inv_rms_post = rsqrtf(sum_ss * inv_h + rms_eps);
-    }
-
-    const bool need_pre_norm = (norm16_u2 != nullptr) && (pre_w4 != nullptr);
-    const bool direct_f16    = (norm16_u2 != nullptr) && (pre_w4 == nullptr);
-    float      ss_pre        = 0.0f;
-
-    #pragma unroll
-    for (uint32_t k = 0u; k < 4u; ++k) {
-        const uint32_t h4 = tid + k * kMTurnRegThreads;
-        if (h4 < H4) {
-            float4 r = (replace_res || res4 == nullptr) ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : res4[h4];
-            if (has_delta) {
-                float4 d = (post_w4 != nullptr) ? reg[k] : read_delta_f4(del4, del_u2, peer4, peer_u2, h4, peer_first);
-                if (post_w4 != nullptr) {
-                    const float4 pw = post_w4[h4];
-                    d.x = (d.x * inv_rms_post) * pw.x;
-                    d.y = (d.y * inv_rms_post) * pw.y;
-                    d.z = (d.z * inv_rms_post) * pw.z;
-                    d.w = (d.w * inv_rms_post) * pw.w;
+                float4 r = (replace_res || res4 == nullptr) ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : res4[h4];
+                if (has_delta) {
+                    float4 d = (post_w4 != nullptr) ? reg[k] : read_delta_f4(del4, del_u2, peer4, peer_u2, h4, peer_first);
+                    if (post_w4 != nullptr) {
+                        const float4 pw = post_w4[h4];
+                        d.x = (d.x * inv_rms_post) * pw.x;
+                        d.y = (d.y * inv_rms_post) * pw.y;
+                        d.z = (d.z * inv_rms_post) * pw.z;
+                        d.w = (d.w * inv_rms_post) * pw.w;
+                    }
+                    r.x += d.x;
+                    r.y += d.y;
+                    r.z += d.z;
+                    r.w += d.w;
+                    if (res4 != nullptr) {
+                        res4[h4] = r;
+                    }
                 }
-                r.x += d.x;
-                r.y += d.y;
-                r.z += d.z;
-                r.w += d.w;
-                if (res4 != nullptr) {
-                    res4[h4] = r;
-                }
-            }
-            if (do_tap && !norm_res_in_place) {
-                if (tap16_u2 != nullptr) {
-                    tap16_u2[h4] = pack_f32x4_to_u16x4(r.x, r.y, r.z, r.w);
-                }
-                if (tap32_f4 != nullptr) {
-                    tap32_f4[h4] = r;
-                }
-            }
-            if (need_pre_norm || norm_res_in_place) {
-                reg[k] = r;
-                ss_pre = fmaf(r.x, r.x, ss_pre);
-                ss_pre = fmaf(r.y, r.y, ss_pre);
-                ss_pre = fmaf(r.z, r.z, ss_pre);
-                ss_pre = fmaf(r.w, r.w, ss_pre);
-            } else if (direct_f16) {
-                norm16_u2[h4] = pack_f32x4_to_u16x4(r.x, r.y, r.z, r.w);
-            }
-        }
-    }
-
-    if (norm_res_in_place) {
-        const float mean_sq     = block512_sum_once(ss_pre, s_wave_pre) * inv_h;
-        const float inv_rms_emb = rsqrtf(mean_sq + rms_eps);
-        const float inv_rms_pre = rsqrtf(mean_sq * (inv_rms_emb * inv_rms_emb) + rms_eps);
-        #pragma unroll
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            const uint32_t h4 = tid + k * kMTurnRegThreads;
-            if (h4 < H4) {
-                const float4 r  = reg[k];
-                const float4 rn = make_float4(
-                    r.x * inv_rms_emb, r.y * inv_rms_emb, r.z * inv_rms_emb, r.w * inv_rms_emb);
-                res4[h4] = rn;
-                if (do_tap) {
+                if (do_tap && !norm_res_in_place) {
                     if (tap16_u2 != nullptr) {
-                        tap16_u2[h4] = pack_f32x4_to_u16x4(rn.x, rn.y, rn.z, rn.w);
+                        tap16_u2[h4] = pack_f32x4_to_u16x4(r.x, r.y, r.z, r.w);
                     }
                     if (tap32_f4 != nullptr) {
-                        tap32_f4[h4] = rn;
+                        tap32_f4[h4] = r;
                     }
                 }
-                if (need_pre_norm) {
-                    const float4 pw = pre_w4[h4];
-                    norm16_u2[h4] = pack_f32x4_to_u16x4(
-                        (rn.x * inv_rms_pre) * pw.x,
-                        (rn.y * inv_rms_pre) * pw.y,
-                        (rn.z * inv_rms_pre) * pw.z,
-                        (rn.w * inv_rms_pre) * pw.w);
+                if (need_pre_norm || norm_res_in_place) {
+                    reg[k] = r;
+                    ss_pre = fmaf(r.x, r.x, ss_pre);
+                    ss_pre = fmaf(r.y, r.y, ss_pre);
+                    ss_pre = fmaf(r.z, r.z, ss_pre);
+                    ss_pre = fmaf(r.w, r.w, ss_pre);
                 } else if (direct_f16) {
-                    norm16_u2[h4] = pack_f32x4_to_u16x4(rn.x, rn.y, rn.z, rn.w);
+                    emit_norm_vec4(k, h4, r.x, r.y, r.z, r.w);
                 }
             }
         }
-    } else if (need_pre_norm) {
-        const float sum_pre     = block512_sum_once(ss_pre, s_wave_pre);
-        const float inv_rms_pre = rsqrtf(sum_pre * inv_h + rms_eps);
-        #pragma unroll
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            const uint32_t h4 = tid + k * kMTurnRegThreads;
-            if (h4 < H4) {
-                const float4 r  = reg[k];
-                const float4 pw = pre_w4[h4];
-                norm16_u2[h4] = pack_f32x4_to_u16x4(
-                    (r.x * inv_rms_pre) * pw.x,
-                    (r.y * inv_rms_pre) * pw.y,
-                    (r.z * inv_rms_pre) * pw.z,
-                    (r.w * inv_rms_pre) * pw.w);
+
+        if (norm_res_in_place) {
+            const float mean_sq     = block512_sum_once(ss_pre, s_wave_pre) * inv_h;
+            const float inv_rms_emb = rsqrtf(mean_sq + rms_eps);
+            const float inv_rms_pre = rsqrtf(mean_sq * (inv_rms_emb * inv_rms_emb) + rms_eps);
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t h4 = tid + k * kMTurnRegThreads;
+                if (h4 < H4) {
+                    const float4 r  = reg[k];
+                    const float4 rn = make_float4(
+                        r.x * inv_rms_emb, r.y * inv_rms_emb, r.z * inv_rms_emb, r.w * inv_rms_emb);
+                    res4[h4] = rn;
+                    reg[k]   = rn;
+                    if (do_tap) {
+                        if (tap16_u2 != nullptr) {
+                            tap16_u2[h4] = pack_f32x4_to_u16x4(rn.x, rn.y, rn.z, rn.w);
+                        }
+                        if (tap32_f4 != nullptr) {
+                            tap32_f4[h4] = rn;
+                        }
+                    }
+                }
             }
+            if (need_pre_norm) {
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t h4 = tid + k * kMTurnRegThreads;
+                    if (h4 < H4) {
+                        const float4 rn = reg[k];
+                        const float4 pw = pre_w4[h4];
+                        emit_norm_vec4(
+                            k, h4,
+                            (rn.x * inv_rms_pre) * pw.x,
+                            (rn.y * inv_rms_pre) * pw.y,
+                            (rn.z * inv_rms_pre) * pw.z,
+                            (rn.w * inv_rms_pre) * pw.w);
+                    }
+                }
+            } else if (direct_f16) {
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t h4 = tid + k * kMTurnRegThreads;
+                    if (h4 < H4) {
+                        const float4 rn = reg[k];
+                        emit_norm_vec4(k, h4, rn.x, rn.y, rn.z, rn.w);
+                    }
+                }
+            }
+        } else if (need_pre_norm) {
+            const float sum_pre     = block512_sum_once(ss_pre, s_wave_pre);
+            const float inv_rms_pre = rsqrtf(sum_pre * inv_h + rms_eps);
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t h4 = tid + k * kMTurnRegThreads;
+                if (h4 < H4) {
+                    const float4 r  = reg[k];
+                    const float4 pw = pre_w4[h4];
+                    emit_norm_vec4(
+                        k, h4,
+                        (r.x * inv_rms_pre) * pw.x,
+                        (r.y * inv_rms_pre) * pw.y,
+                        (r.z * inv_rms_pre) * pw.z,
+                        (r.w * inv_rms_pre) * pw.w);
+                }
+            }
+        }
+
+        if constexpr (kEmitFp8) {
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__GFX12__)
+            // In norm_res_in_place / need_pre_norm paths, s_wave_pre just completed a barrier so s_wave_post
+            // is guaranteed idle; in !norm_res_in_place && direct_f16, s_wave_pre was never touched!
+            float* const s_max_slot = (!norm_res_in_place && direct_f16) ? s_wave_pre : s_wave_post;
+            const float  m          = block512_max_once(amax, s_max_slot);
+            if (tid == 0u) {
+                sx_tok_out[t] = (m > 1e-30f) ? (m * (1.0f / 240.0f)) : 0.0f;
+            }
+            const float inv_s   = (m > 1e-30f) ? (240.0f / m) : 0.0f;
+            auto*       fp8_u32 = reinterpret_cast<uint32_t*>(x_fp8_out) + row_off4;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t h4 = tid + k * kMTurnRegThreads;
+                if (h4 < H4) {
+                    const float4 hv = reg[k];
+                    fp8_u32[h4] = pack_f32x4_to_fp8x4_gfx12(hv.x, hv.y, hv.z, hv.w, inv_s);
+                }
+            }
+#endif
+        } else {
+            (void)amax;
         }
     }
 }
@@ -1791,6 +1914,11 @@ core::Status hip_launch_m_turn(
     };
 
     if (params.delta_local_q8 != nullptr && params.delta_peer_q8 != nullptr) {
+        if (params.x_fp8_out != nullptr) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "launch_m_turn: fused FP8 output is not supported with Q8 peer AllReduce");
+        }
         const bool can_fast_q8 =
             (params.H <= kMTurnRegMaxH) &&
             ((params.H & 3u) == 0u) &&
@@ -1862,9 +1990,19 @@ core::Status hip_launch_m_turn(
         aligned8(params.tap_out_f16) &&
         aligned8(params.norm_out_f16);
 
-    if (can_fast_reg8k) {
+    if (params.x_fp8_out != nullptr) {
+        if (!can_fast_reg8k || !aligned4(params.x_fp8_out) || !aligned4(params.sx_tok_out)) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "launch_m_turn: fused FP8 output requires H <= 8192 (H % 4 == 0) and aligned buffers");
+        }
+        if (!is_gfx12_device(stream.device_id())) {
+            return core::Status::Error(
+                core::ErrorCode::UnsupportedHardware,
+                "launch_m_turn: fused FP8 output requires RDNA4 (gfx12) GPU");
+        }
         hipLaunchKernelGGL(
-            k_m_turn_reg8k,
+            (k_m_turn_reg8k<true>),
             dim3(params.T, 1u, 1u),
             dim3(kMTurnRegThreads, 1u, 1u),
             0,
@@ -1878,6 +2016,35 @@ core::Status hip_launch_m_turn(
             params.tap_out_f32,
             params.pre_norm_w_f32,
             static_cast<uint16_t*>(params.norm_out_f16),
+            params.x_fp8_out,
+            params.sx_tok_out,
+            params.step_params_dev,
+            params.wait_signal_dev,
+            params.wait_phase_id,
+            params.H,
+            params.rms_eps,
+            mturn_flags);
+        return check_hip_launch("k_m_turn_reg8k<true>");
+    }
+
+    if (can_fast_reg8k) {
+        hipLaunchKernelGGL(
+            (k_m_turn_reg8k<false>),
+            dim3(params.T, 1u, 1u),
+            dim3(kMTurnRegThreads, 1u, 1u),
+            0,
+            stream.native_handle(),
+            params.residual_f32,
+            params.delta_f32,
+            params.delta_peer_f32,
+            static_cast<const uint16_t*>(params.delta_peer_f16),
+            params.post_norm_w_f32,
+            static_cast<uint16_t*>(params.tap_out_f16),
+            params.tap_out_f32,
+            params.pre_norm_w_f32,
+            static_cast<uint16_t*>(params.norm_out_f16),
+            static_cast<uint8_t*>(nullptr),
+            static_cast<float*>(nullptr),
             params.step_params_dev,
             params.wait_signal_dev,
             params.wait_phase_id,
