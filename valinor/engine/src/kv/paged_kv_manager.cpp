@@ -269,7 +269,8 @@ void PagedKvManager::release_to_pool(
     if (meta.active_refs == 0u) {
         meta.lru_tick = ++tick_;
         if (!meta.cached) {
-            meta.in_free = true;
+            meta.pin_refs = 0u;
+            meta.in_free  = true;
             free_list.push_back(block_id);
         }
     }
@@ -823,6 +824,45 @@ uint32_t PagedKvManager::reclaimable_swa_blocks() const noexcept {
     return count;
 }
 
+uint32_t PagedKvManager::pinned_full_blocks() const noexcept {
+    uint32_t count = 0u;
+    for (const auto& m : full_pool_) {
+        if (m.pin_refs > 0u) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint32_t PagedKvManager::pinned_swa_blocks() const noexcept {
+    uint32_t count = 0u;
+    for (const auto& m : swa_pool_) {
+        if (m.pin_refs > 0u) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint32_t PagedKvManager::effective_min_unpinned_swa_blocks() const noexcept {
+    if (!config_.has_swa_layers()) {
+        return 0u;
+    }
+    const uint32_t raw = (config_.min_unpinned_swa_blocks > 0u)
+                             ? config_.min_unpinned_swa_blocks
+                             : config_.swa_ring_blocks();
+    return std::min<uint32_t>(raw, static_cast<uint32_t>(swa_pool_.size()));
+}
+
+uint32_t PagedKvManager::available_swa_pin_budget() const noexcept {
+    const uint64_t total                = static_cast<uint64_t>(swa_pool_.size());
+    const uint64_t reserved_plus_pinned = static_cast<uint64_t>(effective_min_unpinned_swa_blocks()) +
+                                          static_cast<uint64_t>(pinned_swa_blocks());
+    return (total > reserved_plus_pinned)
+               ? static_cast<uint32_t>(total - reserved_plus_pinned)
+               : 0u;
+}
+
 void PagedKvManager::reset_all() noexcept {
     seqs_.clear();
     full_free_.clear();
@@ -929,6 +969,7 @@ bool PagedKvManager::check_invariants() const noexcept {
         for (const auto& m : pool) {
             const bool should_be_free = (m.active_refs == 0u) && (!m.cached);
             violations += static_cast<uint32_t>(m.in_free != should_be_free);
+            violations += static_cast<uint32_t>(m.in_free) & static_cast<uint32_t>(m.pin_refs > 0u);
             expected_free += static_cast<size_t>(m.in_free);
         }
         violations += static_cast<uint32_t>(free_list.size() != expected_free);

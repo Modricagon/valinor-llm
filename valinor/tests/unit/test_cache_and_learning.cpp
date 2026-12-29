@@ -1277,12 +1277,14 @@ TEST_CASE("WP1B.4 Edge Cases: Valkv Header Validation, Radix SWA Pinning, RAM/Di
         REQUIRE(a3.ok());
         CHECK((tree.peek_prefix_match_tokens(toks1) == 0u || tree.peek_prefix_match_tokens(toks2) == 0u));
 
-        // Pin seq 3 WITHOUT SWA first, then re-insert toks3 with SWA while pinned -> hits found->pin_refs > 0u SWA pin refresh!
+        // Pin seq 3 WITHOUT SWA first, then re-insert toks3 with SWA while pinned:
+        // SWA tail refreshes as cached-evictable without leaking permanent SWA pins!
         auto ft3 = a3.value().full_block_table;
         auto st3 = a3.value().swa_block_table;
         REQUIRE(tree.insert_prefix(toks3, ft3, {}).ok());
         REQUIRE(tree.pin_prefix(toks3).ok());
         REQUIRE(tree.insert_prefix(toks3, ft3, st3).ok());
+        CHECK(mgr.pinned_swa_blocks() == 0u);
         CHECK(tree.peek_prefix_match_tokens(toks3) == 32u);
         CHECK(tree.unpin_prefix(toks3).ok());
         REQUIRE(mgr.free_seq(3u).ok());
@@ -2002,4 +2004,439 @@ TEST_CASE("M1B Audit HIGH-2: TSan-clean concurrent DiskKvCacheStore::initialize(
     CHECK(valid_count >= 4u);
 
     std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("M1C Hotfix: SWA tail-only pinning, multi-turn ancestor safety, pin headroom & OOM reclaim") {
+    // Helper to grow a sequence in safe chunks (<= max_safe_prefill_chunk) and insert prefixes at each step
+    auto grow_and_insert = [](PagedKvManager& mgr,
+                              RadixPrefixTree& tree,
+                              uint32_t seq_id,
+                              const std::vector<int32_t>& tokens,
+                              uint32_t start_pos,
+                              uint32_t chunk_cap) -> Status {
+        uint32_t cur = start_pos;
+        const uint32_t total = static_cast<uint32_t>(tokens.size());
+        while (cur < total) {
+            const uint32_t rem = total - cur;
+            const uint32_t step = mgr.config().max_safe_prefill_chunk(cur, std::min<uint32_t>(chunk_cap, rem));
+            auto alloc = mgr.allocate_slots(seq_id, step);
+            if (!alloc.ok()) {
+                return alloc.status();
+            }
+            cur += step;
+            const uint32_t complete = (cur / kKvBlockSize) * kKvBlockSize;
+            if (complete > 0u) {
+                auto ins = tree.insert_prefix(
+                    std::span<const int32_t>(tokens.data(), complete),
+                    mgr.full_block_table(seq_id),
+                    mgr.swa_block_table(seq_id));
+                if (!ins.ok()) {
+                    return ins;
+                }
+            }
+        }
+        return Status::Ok();
+    };
+
+    // -----------------------------------------------------------------------
+    // 1. Exact Hermes reproduction: 24-block (384-token = 3x ring = 1.5x pool) pinned system prompt
+    //    followed by 10 multi-turn ancestor refreshes, long continuations & divergent prompts
+    // -----------------------------------------------------------------------
+    {
+        PagedKvConfig cfg{};
+        cfg.n_layers                = 2u;
+        cfg.n_head_kv               = 2u;
+        cfg.head_dim                = 64u;
+        cfg.k_dtype                 = valinor::engine::kernels::KvDtype::F16;
+        cfg.v_dtype                 = valinor::engine::kernels::KvDtype::F16;
+        cfg.total_full_blocks       = 128u;
+        cfg.total_swa_blocks        = 16u;
+        cfg.swa_window              = 64u; // 4 blocks SWA tail
+        cfg.swa_extra_ring_blocks   = 2u;  // swa_ring = 4 + 2 + 2 = 8 blocks
+        cfg.min_unpinned_swa_blocks = 8u;  // Reserve 1 full ring; SWA pin budget = 16 - 8 = 8
+        cfg.layer_is_swa            = {false, true};
+
+        REQUIRE(cfg.swa_ring_blocks() == 8u);
+        auto mgr_res = PagedKvManager::create(cfg);
+        REQUIRE(mgr_res.ok());
+        auto& mgr = mgr_res.value();
+        RadixPrefixTree tree(&mgr);
+
+        CHECK(mgr.effective_min_unpinned_swa_blocks() == 8u);
+        CHECK(mgr.available_swa_pin_budget() == 8u);
+        CHECK(mgr.pinned_full_blocks() == 0u);
+        CHECK(mgr.pinned_swa_blocks() == 0u);
+
+        // Grow 384-token (24-block) shared system prompt in 64-token chunks (binding ancestor SWA blocks too!)
+        const auto sys_toks = make_token_vec(10000, 384u);
+        REQUIRE(grow_and_insert(mgr, tree, 1u, sys_toks, 0u, 64u).ok());
+        REQUIRE(mgr.free_seq(1u).ok());
+
+        // Pin the 24-block prefix: MUST pin all 24 Full blocks, and ONLY the 4 SWA tail blocks [20..24)!
+        REQUIRE(tree.pin_prefix(sys_toks).ok());
+        CHECK(mgr.pinned_full_blocks() == 24u);
+        CHECK(mgr.pinned_swa_blocks() == 4u);
+        CHECK(mgr.available_swa_pin_budget() == 4u);
+        CHECK(tree.peek_prefix_match_tokens(sys_toks) == 384u);
+        CHECK(mgr.check_invariants());
+
+        // Verify exact SWA tail blocks [20..24) are the ONLY pinned SWA blocks
+        auto m0 = tree.match_prefix(sys_toks);
+        REQUIRE(m0.matched_tokens == 384u);
+        REQUIRE(m0.swa_tail_valid);
+        REQUIRE(m0.swa_start_logical_blk == 20u);
+        REQUIRE(m0.swa_block_ids.size() == 4u);
+        for (int32_t sblk : m0.swa_block_ids) {
+            CHECK(mgr.is_swa_block_pinned(sblk));
+        }
+
+        // Run 10 subsequent multi-turn prompts:
+        //   - Turns 0, 3, 6: shorter prompts hitting ancestors [0..16) -> refreshes ancestor SWA bindings!
+        //   - Turns 1, 4, 7, 9: continuations extending 384 -> 640 tokens past the pinned SWA tail!
+        //   - Turns 2, 5, 8: completely divergent 320-token (20-block) prompts!
+        for (uint32_t turn = 0u; turn < 10u; ++turn) {
+            const uint32_t sid = 100u + turn;
+            if (turn % 3u == 0u) {
+                const uint32_t ancestor_len = (turn == 0u) ? 96u : ((turn == 3u) ? 160u : 256u);
+                std::vector<int32_t> short_prompt(sys_toks.begin(), sys_toks.begin() + ancestor_len);
+                REQUIRE(grow_and_insert(mgr, tree, sid, short_prompt, 0u, 64u).ok());
+            } else if (turn % 3u == 1u) {
+                std::vector<int32_t> cont = sys_toks;
+                auto suffix = make_token_vec(20000 + static_cast<int32_t>(turn) * 1000, 256u);
+                cont.insert(cont.end(), suffix.begin(), suffix.end()); // 640 tokens total!
+                auto pm = tree.match_prefix(cont);
+                REQUIRE(pm.matched_tokens == 384u);
+                REQUIRE(pm.swa_tail_valid);
+                REQUIRE(mgr.attach_prefix(
+                    sid, pm.matched_tokens, pm.full_block_ids, pm.swa_block_ids, pm.swa_start_logical_blk).ok());
+                REQUIRE(grow_and_insert(mgr, tree, sid, cont, pm.matched_tokens, 64u).ok());
+            } else {
+                const auto div = make_token_vec(40000 + static_cast<int32_t>(turn) * 1000, 320u);
+                REQUIRE(grow_and_insert(mgr, tree, sid, div, 0u, 64u).ok());
+            }
+            REQUIRE(mgr.free_seq(sid).ok());
+            CHECK(mgr.pinned_swa_blocks() == 4u);
+            CHECK(mgr.pinned_full_blocks() == 24u);
+            CHECK(tree.peek_prefix_match_tokens(sys_toks) == 384u);
+            CHECK(mgr.check_invariants());
+        }
+
+        // -------------------------------------------------------------------
+        // 2. Pin a 2nd distinct long prefix (fits budget: 4 + 4 == 8), then a 3rd (exceeds budget -> Full-only pin),
+        //    plus overlapping SWA tail refcounting & clean unpin restoration
+        // -------------------------------------------------------------------
+        const auto sys2_toks = make_token_vec(60000, 256u); // 16 blocks, 4-block SWA tail
+        REQUIRE(grow_and_insert(mgr, tree, 200u, sys2_toks, 0u, 64u).ok());
+        REQUIRE(mgr.free_seq(200u).ok());
+        REQUIRE(tree.pin_prefix(sys2_toks).ok());
+        CHECK(mgr.pinned_full_blocks() == 40u);
+        CHECK(mgr.pinned_swa_blocks() == 8u);
+        CHECK(mgr.available_swa_pin_budget() == 0u);
+
+        // 3rd distinct long prefix exceeds SWA budget (needs 4 > 0): Full pins, SWA stays unpinned!
+        const auto sys3_toks = make_token_vec(70000, 256u); // 16 blocks, 4-block SWA tail
+        REQUIRE(grow_and_insert(mgr, tree, 201u, sys3_toks, 0u, 64u).ok());
+        REQUIRE(mgr.free_seq(201u).ok());
+        REQUIRE(tree.pin_prefix(sys3_toks).ok());
+        CHECK(mgr.pinned_full_blocks() == 56u);
+        CHECK(mgr.pinned_swa_blocks() == 8u); // Strictly <= total - min_unpinned (16 - 8 = 8)!
+        CHECK(mgr.available_swa_pin_budget() == 0u);
+
+        // Divergent 256-token prompt still runs cleanly with 8 unpinned SWA blocks reserved!
+        const auto div_after_3 = make_token_vec(80000, 256u);
+        REQUIRE(grow_and_insert(mgr, tree, 202u, div_after_3, 0u, 64u).ok());
+        REQUIRE(mgr.free_seq(202u).ok());
+        CHECK(mgr.check_invariants());
+
+        // Unpin sys2 -> frees 4 SWA pin budget; now test overlapping SWA tail extending sys_toks by 32 tokens (2 blocks)
+        REQUIRE(tree.unpin_prefix(sys2_toks).ok());
+        CHECK(mgr.pinned_swa_blocks() == 4u);
+        CHECK(mgr.available_swa_pin_budget() == 4u);
+
+        std::vector<int32_t> sys_ext = sys_toks;
+        auto ext_tail = make_token_vec(95000, 32u);
+        sys_ext.insert(sys_ext.end(), ext_tail.begin(), ext_tail.end()); // 416 tokens = 26 blocks, SWA tail [22..26) shares [22,23]!
+        {
+            auto pm = tree.match_prefix(sys_ext);
+            REQUIRE(pm.matched_tokens == 384u);
+            REQUIRE(pm.swa_tail_valid);
+            REQUIRE(mgr.attach_prefix(
+                203u, pm.matched_tokens, pm.full_block_ids, pm.swa_block_ids, pm.swa_start_logical_blk).ok());
+            REQUIRE(grow_and_insert(mgr, tree, 203u, sys_ext, pm.matched_tokens, 64u).ok());
+            REQUIRE(mgr.free_seq(203u).ok());
+        }
+        REQUIRE(tree.pin_prefix(sys_ext).ok());
+        CHECK(mgr.pinned_swa_blocks() == 6u); // 4 from sys_toks + 2 newly pinned [24,25] (overlapping [22,23] refcounted!)
+        REQUIRE(tree.unpin_prefix(sys_ext).ok());
+        CHECK(mgr.pinned_swa_blocks() == 4u); // Shared [22,23] remain pinned for sys_toks!
+
+        // Unpin remaining prefixes and clear tree -> full SWA & Full pool restoration!
+        REQUIRE(tree.unpin_prefix(sys3_toks).ok());
+        REQUIRE(tree.unpin_prefix(sys_toks).ok());
+        CHECK(mgr.pinned_full_blocks() == 0u);
+        CHECK(mgr.pinned_swa_blocks() == 0u);
+        CHECK(tree.pinned_prefix_count() == 0u);
+        tree.clear();
+        CHECK(mgr.stats().free_swa_blocks == 16u);
+        CHECK(mgr.stats().free_full_blocks == 128u);
+        CHECK(mgr.check_invariants());
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Tight Windows 16 GiB geometry (total_swa=10, swa_ring=8, min_unpinned>=10, budget=0)
+    //    + clamping + default reserve + non-SWA manager accessor checks
+    // -----------------------------------------------------------------------
+    {
+        PagedKvConfig tight{};
+        tight.n_layers                = 2u;
+        tight.n_head_kv               = 2u;
+        tight.head_dim                = 64u;
+        tight.k_dtype                 = valinor::engine::kernels::KvDtype::F16;
+        tight.v_dtype                 = valinor::engine::kernels::KvDtype::F16;
+        tight.total_full_blocks       = 64u;
+        tight.total_swa_blocks        = 10u;
+        tight.swa_window              = 64u;
+        tight.swa_extra_ring_blocks   = 2u; // swa_ring = 8
+        tight.min_unpinned_swa_blocks = 12u; // > total_swa_blocks -> clamped to 10!
+        tight.layer_is_swa            = {false, true};
+
+        auto tm_res = PagedKvManager::create(tight);
+        REQUIRE(tm_res.ok());
+        auto& tm = tm_res.value();
+        RadixPrefixTree ttree(&tm);
+
+        CHECK(tm.effective_min_unpinned_swa_blocks() == 10u);
+        CHECK(tm.available_swa_pin_budget() == 0u);
+
+        const auto win_sys = make_token_vec(110000, 192u); // 12 blocks
+        REQUIRE(grow_and_insert(tm, ttree, 1u, win_sys, 0u, 64u).ok());
+        REQUIRE(tm.free_seq(1u).ok());
+        REQUIRE(ttree.pin_prefix(win_sys).ok());
+        CHECK(tm.pinned_full_blocks() == 12u);
+        CHECK(tm.pinned_swa_blocks() == 0u); // Zero SWA pins when budget == 0!
+
+        // 5 consecutive divergent 256-token prompts MUST NEVER OOM!
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            const auto div = make_token_vec(120000 + static_cast<int32_t>(i) * 500, 256u);
+            REQUIRE(grow_and_insert(tm, ttree, 10u + i, div, 0u, 64u).ok());
+            REQUIRE(tm.free_seq(10u + i).ok());
+            CHECK(tm.pinned_swa_blocks() == 0u);
+            CHECK(tm.check_invariants());
+        }
+
+        // Also check non-SWA manager effective_min_unpinned_swa_blocks() == 0 and release_to_pool pin_refs reset
+        PagedKvConfig noswa = tight;
+        noswa.total_swa_blocks        = 0u;
+        noswa.swa_window              = 0u;
+        noswa.min_unpinned_swa_blocks = 8u;
+        noswa.layer_is_swa            = {false, false};
+        auto nm_res = PagedKvManager::create(noswa);
+        REQUIRE(nm_res.ok());
+        auto& nm = nm_res.value();
+        CHECK(nm.effective_min_unpinned_swa_blocks() == 0u);
+        CHECK(nm.available_swa_pin_budget() == 0u);
+        auto ub = nm.acquire_block();
+        REQUIRE(ub.ok());
+        REQUIRE(nm.pin_block(ub.value()).ok());
+        CHECK(nm.pinned_full_blocks() == 1u);
+        REQUIRE(nm.release_block(ub.value()).ok()); // Uncached block returned to free list clears pin_refs!
+        CHECK(nm.pinned_full_blocks() == 0u);
+        CHECK(nm.check_invariants());
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. unpin_oldest_unreferenced_prefix() & Full-pool OOM reclaim + stale-gen & SWA-only edge cases
+    // -----------------------------------------------------------------------
+    {
+        PagedKvConfig cfg{};
+        cfg.n_layers                = 2u;
+        cfg.n_head_kv               = 2u;
+        cfg.head_dim                = 64u;
+        cfg.k_dtype                 = valinor::engine::kernels::KvDtype::F16;
+        cfg.v_dtype                 = valinor::engine::kernels::KvDtype::F16;
+        cfg.total_full_blocks       = 8u;
+        cfg.total_swa_blocks        = 16u;
+        cfg.swa_window              = 32u; // 2-block SWA tail, swa_ring = 4
+        cfg.min_unpinned_swa_blocks = 8u;  // SWA pin budget = 8
+        cfg.layer_is_swa            = {false, true};
+
+        auto mgr_res = PagedKvManager::create(cfg);
+        REQUIRE(mgr_res.ok());
+        auto& mgr = mgr_res.value();
+        RadixPrefixTree tree(&mgr);
+
+        // No pinned prefixes -> returns false immediately
+        CHECK_FALSE(tree.unpin_oldest_unreferenced_prefix());
+
+        // Pin P1 (4 blocks = 64 tok, older lru_tick) and P2 (4 blocks = 64 tok, newer lru_tick) -> 8/8 Full pool pinned!
+        const auto p1 = make_token_vec(200000, 64u);
+        const auto p2 = make_token_vec(210000, 64u);
+        auto a1 = mgr.allocate_slots(1u, 64u);
+        REQUIRE(a1.ok());
+        REQUIRE(tree.insert_prefix(p1, a1.value().full_block_table, a1.value().swa_block_table).ok());
+        REQUIRE(mgr.free_seq(1u).ok());
+
+        auto a2 = mgr.allocate_slots(2u, 64u);
+        REQUIRE(a2.ok());
+        REQUIRE(tree.insert_prefix(p2, a2.value().full_block_table, a2.value().swa_block_table).ok());
+        REQUIRE(mgr.free_seq(2u).ok());
+
+        REQUIRE(tree.pin_prefix(p1).ok());
+        REQUIRE(tree.pin_prefix(p2).ok());
+        CHECK(mgr.pinned_full_blocks() == 8u);
+        CHECK(mgr.pinned_swa_blocks() == 4u);
+
+        // Active sequence 10 retains P1 -> P1 is referenced, P2 is unreferenced!
+        auto pm1 = tree.match_prefix(p1);
+        REQUIRE(pm1.matched_tokens == 64u);
+        REQUIRE(mgr.attach_prefix(10u, pm1.matched_tokens, pm1.full_block_ids, pm1.swa_block_ids, pm1.swa_start_logical_blk).ok());
+
+        // Allocating 4 new blocks for seq 11 OOMs while all 8 Full blocks are pinned!
+        auto oom = mgr.allocate_slots(11u, 64u);
+        CHECK_FALSE(oom.ok());
+        CHECK(oom.error_code() == ErrorCode::OutOfMemory);
+
+        // Reclaim oldest unreferenced pinned prefix -> MUST skip active P1 and unpin P2!
+        CHECK(tree.unpin_oldest_unreferenced_prefix());
+        CHECK(tree.is_prefix_pinned(p1));
+        CHECK_FALSE(tree.is_prefix_pinned(p2));
+        CHECK(mgr.pinned_full_blocks() == 4u);
+        CHECK(mgr.pinned_swa_blocks() == 2u);
+
+        // Second reclaim call MUST return false because P1 is still actively referenced!
+        CHECK_FALSE(tree.unpin_oldest_unreferenced_prefix());
+
+        // Retry allocation for seq 11 now SUCCEEDS by evicting unpinned P2!
+        auto retry = mgr.allocate_slots(11u, 64u);
+        REQUIRE(retry.ok());
+        REQUIRE(mgr.free_seq(11u).ok());
+        REQUIRE(mgr.free_seq(10u).ok());
+        CHECK(mgr.check_invariants());
+
+        // Test SWA-only active reference check on pinned prefix P1 (Full active_refs == 0, SWA tail active_refs == 1)
+        const int32_t p1_swa_tail_blk = pm1.swa_block_ids.back();
+        REQUIRE(mgr.retain_swa_block(p1_swa_tail_blk).ok());
+        CHECK_FALSE(tree.unpin_oldest_unreferenced_prefix()); // SWA tail still referenced -> skipped!
+        REQUIRE(mgr.release_swa_block(p1_swa_tail_blk).ok());
+
+        // Insert & pin 2 more prefixes with distinct lru_ticks so DFS sees both (lru_tick < best_tick) true & false!
+        const auto p3 = make_token_vec(220000, 32u);
+        const auto p4 = make_token_vec(230000, 32u);
+        auto a3 = mgr.allocate_slots(12u, 32u);
+        REQUIRE(a3.ok());
+        REQUIRE(tree.insert_prefix(p3, a3.value().full_block_table, a3.value().swa_block_table).ok());
+        REQUIRE(mgr.free_seq(12u).ok());
+        auto a4 = mgr.allocate_slots(13u, 32u);
+        REQUIRE(a4.ok());
+        REQUIRE(tree.insert_prefix(p4, a4.value().full_block_table, a4.value().swa_block_table).ok());
+        REQUIRE(mgr.free_seq(13u).ok());
+        REQUIRE(tree.pin_prefix(p3).ok());
+        REQUIRE(tree.pin_prefix(p4).ok());
+
+        // Touch p1 via match_prefix so p1's lru_tick is NEWER than p3 & p4 (p3 is oldest, p4 middle, p1 newest!)
+        (void)tree.match_prefix(p1);
+        CHECK(tree.unpin_oldest_unreferenced_prefix());
+        CHECK_FALSE(tree.is_prefix_pinned(p3));
+        CHECK(tree.is_prefix_pinned(p4));
+        CHECK(tree.is_prefix_pinned(p1));
+        CHECK(tree.unpin_oldest_unreferenced_prefix());
+        CHECK_FALSE(tree.is_prefix_pinned(p4));
+        CHECK(tree.is_prefix_pinned(p1));
+        CHECK(tree.unpin_oldest_unreferenced_prefix());
+        CHECK_FALSE(tree.is_prefix_pinned(p1));
+        CHECK(tree.pinned_prefix_count() == 0u);
+        CHECK(mgr.check_invariants());
+
+        // Edge case: stale SWA generation when calling pin_prefix() & stale generation when calling unpin_prefix()
+        {
+            PagedKvConfig scfg{};
+            scfg.n_layers                = 2u;
+            scfg.n_head_kv               = 2u;
+            scfg.head_dim                = 64u;
+            scfg.k_dtype                 = valinor::engine::kernels::KvDtype::F16;
+            scfg.v_dtype                 = valinor::engine::kernels::KvDtype::F16;
+            scfg.total_full_blocks       = 12u;
+            scfg.total_swa_blocks        = 8u;
+            scfg.swa_window              = 32u; // ring = 4
+            scfg.min_unpinned_swa_blocks = 4u;  // budget = 4
+            scfg.layer_is_swa            = {false, true};
+
+            auto sm_res = PagedKvManager::create(scfg);
+            REQUIRE(sm_res.ok());
+            auto& sm = sm_res.value();
+            RadixPrefixTree stree(&sm);
+
+            const auto stale_p = make_token_vec(300000, 32u);
+            auto sa = sm.allocate_slots(1u, 32u);
+            REQUIRE(sa.ok());
+            REQUIRE(stree.insert_prefix(stale_p, sa.value().full_block_table, sa.value().swa_block_table).ok());
+            REQUIRE(sm.free_seq(1u).ok());
+
+            // Evict stale_p's SWA blocks by allocating 8 SWA blocks across 4 active seqs while keeping Full blocks cached!
+            REQUIRE(sm.allocate_slots(2u, 32u).ok());
+            REQUIRE(sm.allocate_slots(3u, 32u).ok());
+            REQUIRE(sm.allocate_slots(4u, 32u).ok());
+            REQUIRE(sm.allocate_slots(5u, 32u).ok());
+            // Now stale_p's SWA tail has stale generation -> pin_prefix pins Full blocks only (pinned_leaf_swa == false)!
+            REQUIRE(stree.pin_prefix(stale_p).ok());
+            CHECK(sm.pinned_full_blocks() == 2u);
+            CHECK(sm.pinned_swa_blocks() == 0u);
+            // Unpin via unpin_oldest_unreferenced_prefix() when pinned_leaf_swa == false!
+            CHECK(stree.unpin_oldest_unreferenced_prefix());
+            CHECK(sm.pinned_full_blocks() == 0u);
+            REQUIRE(sm.free_seq(2u).ok());
+            REQUIRE(sm.free_seq(3u).ok());
+            REQUIRE(sm.free_seq(4u).ok());
+            REQUIRE(sm.free_seq(5u).ok());
+
+            // Pin fresh SWA tail, then reset_all() externally so swa_gen mismatches on unpin_oldest_unreferenced_prefix & unpin_prefix!
+            const auto fresh_p = make_token_vec(310000, 32u);
+            auto sf = sm.allocate_slots(6u, 32u);
+            REQUIRE(sf.ok());
+            REQUIRE(stree.insert_prefix(fresh_p, sf.value().full_block_table, sf.value().swa_block_table).ok());
+            REQUIRE(sm.free_seq(6u).ok());
+            REQUIRE(stree.pin_prefix(fresh_p).ok());
+            CHECK(sm.pinned_swa_blocks() == 2u);
+            sm.reset_all();
+            CHECK(stree.unpin_oldest_unreferenced_prefix());
+            CHECK(stree.pinned_prefix_count() == 0u);
+        }
+
+        // Edge case: SWA-only PagedKvManager (full_block_id == -1) + standalone tree unpin_oldest_unreferenced_prefix()
+        {
+            PagedKvConfig swa_only{};
+            swa_only.n_layers                = 1u;
+            swa_only.n_head_kv               = 2u;
+            swa_only.head_dim                = 64u;
+            swa_only.k_dtype                 = valinor::engine::kernels::KvDtype::F16;
+            swa_only.v_dtype                 = valinor::engine::kernels::KvDtype::F16;
+            swa_only.total_full_blocks       = 0u;
+            swa_only.total_swa_blocks        = 8u;
+            swa_only.swa_window              = 32u;
+            swa_only.min_unpinned_swa_blocks = 4u;
+            swa_only.layer_is_swa            = {true};
+            auto som_res = PagedKvManager::create(swa_only);
+            REQUIRE(som_res.ok());
+            auto& som = som_res.value();
+            RadixPrefixTree sotree(&som);
+            const auto so_toks = make_token_vec(320000, 32u);
+            auto soa = som.allocate_slots(1u, 32u);
+            REQUIRE(soa.ok());
+            const std::vector<int32_t> no_full = {-1, -1};
+            REQUIRE(sotree.insert_prefix(so_toks, no_full, soa.value().swa_block_table).ok());
+            REQUIRE(som.free_seq(1u).ok());
+            REQUIRE(sotree.pin_prefix(so_toks).ok());
+            CHECK(som.pinned_swa_blocks() == 2u);
+            CHECK(sotree.unpin_oldest_unreferenced_prefix());
+            CHECK(som.pinned_swa_blocks() == 0u);
+            CHECK(som.check_invariants());
+
+            RadixPrefixTree standalone;
+            const std::vector<int32_t> fake_f = {0, 1};
+            REQUIRE(standalone.insert_prefix(so_toks, fake_f).ok());
+            REQUIRE(standalone.pin_prefix(so_toks).ok());
+            CHECK(standalone.unpin_oldest_unreferenced_prefix());
+            CHECK(standalone.pinned_prefix_count() == 0u);
+        }
+    }
 }

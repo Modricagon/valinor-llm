@@ -31,6 +31,7 @@ struct PagedKvConfig {
     uint32_t                         total_swa_blocks      = 0;
     uint32_t                         swa_window            = 0;
     uint32_t                         swa_extra_ring_blocks = 0; // Extra ring headroom for large prefill chunks past swa_window
+    uint32_t                         min_unpinned_swa_blocks = 0; // Reserved unpinned SWA blocks for active sequences (0 => swa_ring_blocks)
     std::vector<bool>                layer_is_swa;    // Empty => all full; else length n_layers
     std::vector<KvBackingMode>       layer_backing;   // Empty => all Vram; else length n_layers
 
@@ -155,6 +156,12 @@ public:
     // Free blocks plus unreferenced cached blocks that can be evicted cleanly without OOM.
     [[nodiscard]] uint32_t reclaimable_full_blocks() const noexcept;
     [[nodiscard]] uint32_t reclaimable_swa_blocks() const noexcept;
+
+    // Pinned-block accounting and SWA pin budget headroom enforcement.
+    [[nodiscard]] uint32_t pinned_full_blocks() const noexcept;
+    [[nodiscard]] uint32_t pinned_swa_blocks() const noexcept;
+    [[nodiscard]] uint32_t effective_min_unpinned_swa_blocks() const noexcept;
+    [[nodiscard]] uint32_t available_swa_pin_budget() const noexcept;
 
     // Clear all sequences and cached marks, returning every physical block to free lists.
     void reset_all() noexcept;

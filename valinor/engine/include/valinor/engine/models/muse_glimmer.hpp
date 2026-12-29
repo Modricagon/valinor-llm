@@ -550,6 +550,9 @@ private:
     static void                dma_timing_end_cb(void* user_data) noexcept;
 
     [[nodiscard]] core::Status gather_full_logits_from_ranks(uint32_t T_lm);
+    [[nodiscard]] core::Result<kv::SlotAllocationResult> allocate_slots_with_pin_reclaim(
+        uint32_t seq_id,
+        uint32_t n_tokens);
     [[nodiscard]] core::Status apply_kv_cow_copies(std::span<const kv::BlockCopyOp> copies);
     void                       rebuild_schedule();
     void                       rebuild_kv_fingerprint();

@@ -939,6 +939,9 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         kv_cfg.total_swa_blocks      = (swa_ring_n > 0u) ? (swa_ring_n * (max_parallel_slots_ + 2u)) : 0u;
     }
     const uint32_t swa_ring = kv_cfg.swa_ring_blocks();
+    kv_cfg.min_unpinned_swa_blocks = (swa_ring > 0u)
+                                         ? std::min<uint32_t>(kv_cfg.total_swa_blocks, max_parallel_slots_ * swa_ring + 4u)
+                                         : 0u;
 
     auto kv_mgr_res = kv::PagedKvManager::create(kv_cfg);
     if (!kv_mgr_res.ok()) {
@@ -5916,6 +5919,35 @@ core::Status MuseGlimmerRunner::record_single_gpu_batch_decode(
 #endif
 }
 
+core::Result<kv::SlotAllocationResult> MuseGlimmerRunner::allocate_slots_with_pin_reclaim(
+    uint32_t seq_id,
+    uint32_t n_tokens) {
+    auto alloc = kv_manager_.allocate_slots(seq_id, n_tokens);
+    if (alloc.ok() || alloc.error_code() != core::ErrorCode::OutOfMemory) {
+        return alloc;
+    }
+    bool logged = false;
+    while (prefix_tree_.unpin_oldest_unreferenced_prefix()) {
+        if (!logged) {
+            core::log_printf(
+                core::LogLevel::Warn,
+                "muse_glimmer",
+                "KV pool OOM allocating %u tokens for seq %u; reclaiming unreferenced pinned VRAM prefix(es) "
+                "(remaining pinned_full=%u pinned_swa=%u)",
+                n_tokens,
+                seq_id,
+                kv_manager_.pinned_full_blocks(),
+                kv_manager_.pinned_swa_blocks());
+            logged = true;
+        }
+        alloc = kv_manager_.allocate_slots(seq_id, n_tokens);
+        if (alloc.ok() || alloc.error_code() != core::ErrorCode::OutOfMemory) {
+            return alloc;
+        }
+    }
+    return alloc;
+}
+
 core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
     if (!loaded_) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseGlimmerRunner not loaded");
@@ -6067,7 +6099,7 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
             ++prefill_taps_skipped_chunks_;
         }
 
-        auto alloc = kv_manager_.allocate_slots(req.seq_id, exec_chunk);
+        auto alloc = allocate_slots_with_pin_reclaim(req.seq_id, exec_chunk);
         if (!alloc.ok()) {
             return alloc.status();
         }
@@ -6348,7 +6380,7 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
             ++prefill_taps_skipped_chunks_;
         }
 
-        auto alloc = kv_manager_.allocate_slots(req.seq_id, exec_chunk);
+        auto alloc = allocate_slots_with_pin_reclaim(req.seq_id, exec_chunk);
         if (!alloc.ok()) {
             return alloc.status();
         }
@@ -6511,7 +6543,7 @@ core::Result<StepOutput> MuseGlimmerRunner::decode_step(const ForwardRequest& re
         return core::Status::Error(core::ErrorCode::OutOfMemory, "decode_step: sequence exceeded max_ctx");
     }
 
-    auto alloc = kv_manager_.allocate_slots(req.seq_id, 1u);
+    auto alloc = allocate_slots_with_pin_reclaim(req.seq_id, 1u);
     if (!alloc.ok()) {
         return alloc.status();
     }
@@ -6634,7 +6666,7 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
     for (uint32_t b = 0u; b < B; ++b) {
         const auto&    item     = req.items[b];
         const uint32_t prev_len = kv_manager_.seq_len(item.seq_id);
-        auto alloc = kv_manager_.allocate_slots(item.seq_id, 1u);
+        auto alloc = allocate_slots_with_pin_reclaim(item.seq_id, 1u);
         if (!alloc.ok()) {
             rollback_kv();
             return alloc.status();
@@ -7453,7 +7485,7 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
         return core::Status::Error(core::ErrorCode::OutOfMemory, "verify_tree: sequence exceeded max_ctx");
     }
 
-    auto alloc = kv_manager_.allocate_slots(seq_id, T);
+    auto alloc = allocate_slots_with_pin_reclaim(seq_id, T);
     if (!alloc.ok()) {
         return alloc.status();
     }
@@ -7603,7 +7635,7 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_header_step(
             core::ErrorCode::OutOfMemory, "speculative_header_step: sequence exceeded max_ctx");
     }
 
-    auto alloc = kv_manager_.allocate_slots(seq_id, T);
+    auto alloc = allocate_slots_with_pin_reclaim(seq_id, T);
     if (!alloc.ok()) {
         return alloc.status();
     }
@@ -8766,10 +8798,38 @@ core::Status MuseGlimmerRunner::import_prefix_kv(
         }
     };
 
+    bool reclaim_logged = false;
+    auto acquire_with_reclaim = [&](bool is_swa) -> core::Result<int32_t> {
+        auto blk = is_swa ? kv_manager_.acquire_swa_block() : kv_manager_.acquire_block();
+        if (blk.ok() || blk.error_code() != core::ErrorCode::OutOfMemory) {
+            return blk;
+        }
+        while (prefix_tree_.unpin_oldest_unreferenced_prefix()) {
+            if (!reclaim_logged) {
+                core::log_printf(
+                    core::LogLevel::Warn,
+                    "muse_glimmer",
+                    "KV pool OOM in import_prefix_kv (%s, full=%u swa=%u); reclaiming unreferenced pinned VRAM prefix(es) "
+                    "(remaining pinned_full=%u pinned_swa=%u)",
+                    is_swa ? "SWA" : "Full",
+                    snap.num_full_blocks,
+                    snap.num_swa_blocks,
+                    kv_manager_.pinned_full_blocks(),
+                    kv_manager_.pinned_swa_blocks());
+                reclaim_logged = true;
+            }
+            blk = is_swa ? kv_manager_.acquire_swa_block() : kv_manager_.acquire_block();
+            if (blk.ok() || blk.error_code() != core::ErrorCode::OutOfMemory) {
+                return blk;
+            }
+        }
+        return blk;
+    };
+
     if (has_full) {
         full_ids.reserve(snap.num_full_blocks);
         for (uint32_t i = 0u; i < snap.num_full_blocks; ++i) {
-            auto blk = kv_manager_.acquire_block();
+            auto blk = acquire_with_reclaim(/*is_swa=*/false);
             if (!blk.ok()) {
                 release_temp_refs();
                 return blk.status();
@@ -8780,7 +8840,7 @@ core::Status MuseGlimmerRunner::import_prefix_kv(
     if (has_swa) {
         swa_ids.reserve(snap.num_swa_blocks);
         for (uint32_t i = 0u; i < snap.num_swa_blocks; ++i) {
-            auto blk = kv_manager_.acquire_swa_block();
+            auto blk = acquire_with_reclaim(/*is_swa=*/true);
             if (!blk.ok()) {
                 release_temp_refs();
                 return blk.status();

@@ -61,10 +61,11 @@ public:
     // are currently hot in VRAM without mutating stats or LRU timestamps.
     [[nodiscard]] uint32_t peek_prefix_match_tokens(std::span<const int32_t> tokens) const noexcept;
 
-    // Pins / unpins all blocks along an exact block-aligned prefix currently stored in the tree
-    // so evict_lru_blocks() and PagedKvManager eviction skip them (idempotent per exact prefix).
+    // Pins / unpins all Full-Attention blocks and (when within SWA headroom budget) the exact SWA
+    // tail along an exact block-aligned prefix currently stored in the tree (idempotent per exact prefix).
     [[nodiscard]] core::Status pin_prefix(std::span<const int32_t> tokens);
     [[nodiscard]] core::Status unpin_prefix(std::span<const int32_t> tokens);
+    [[nodiscard]] bool         unpin_oldest_unreferenced_prefix();
     [[nodiscard]] bool         is_prefix_pinned(std::span<const int32_t> tokens) const noexcept;
     [[nodiscard]] size_t       pinned_prefix_count() const noexcept { return pinned_prefix_count_; }
 
@@ -96,19 +97,28 @@ private:
         uint64_t                                          full_gen      = 0;
         int32_t                                           swa_block_id  = -1;
         uint64_t                                          swa_gen       = 0;
-        uint64_t                                          lru_tick      = 0;
-        uint32_t                                          pin_refs      = 0;
-        bool                                              pinned_leaf   = false;
-        Node*                                             parent        = nullptr;
+        uint64_t                                          lru_tick        = 0;
+        uint32_t                                          full_pin_refs   = 0;
+        uint32_t                                          swa_pin_refs    = 0;
+        bool                                              pinned_leaf     = false;
+        bool                                              pinned_leaf_swa = false;
+        Node*                                             parent          = nullptr;
         // Bucketed by 64-bit hash so hash collisions coexist cleanly without clobbering!
         std::unordered_map<uint64_t, std::vector<std::unique_ptr<Node>>> children;
     };
 
+    [[nodiscard]] uint32_t swa_tail_start_block(uint32_t n_blocks) const noexcept;
     Node* find_exact_child(
         Node* parent,
         std::span<const int32_t> blk_span,
         uint64_t* collisions = nullptr) const noexcept;
     bool find_exact_path(std::span<const int32_t> tokens, std::vector<Node*>& out_path) const;
+    void unpin_path(const std::vector<Node*>& path) noexcept;
+    void find_oldest_unreferenced_pinned_path(
+        Node* node,
+        std::vector<Node*>& cur_path,
+        std::vector<Node*>& best_path,
+        uint64_t& best_tick) const;
     void detach_and_unmark_subtree(Node* node, bool skip_unmark_id = false, int32_t already_evicted_id = -1);
     void collect_evictable_leaves(Node* node, std::vector<Node*>& out) const;
     void remove_node_from_parent(Node* node);

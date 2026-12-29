@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#include <unordered_set>
 
 namespace valinor::engine::kv {
 
@@ -59,6 +61,17 @@ void RadixPrefixTree::attach_kv_manager(PagedKvManager* kv_manager) {
             on_block_evicted(blk_id);
         });
     }
+}
+
+uint32_t RadixPrefixTree::swa_tail_start_block(uint32_t n_blocks) const noexcept {
+    if (kv_manager_ == nullptr || !kv_manager_->config().has_swa_layers()) {
+        return n_blocks;
+    }
+    constexpr uint64_t kBs       = kernels::kKvBlockSize;
+    const uint64_t     n_toks    = static_cast<uint64_t>(n_blocks) * kBs;
+    const uint64_t     swa_win   = kv_manager_->config().swa_window;
+    const uint64_t     first_tok = (n_toks > swa_win) ? (n_toks - swa_win) : 0u;
+    return static_cast<uint32_t>(first_tok / kBs);
 }
 
 RadixPrefixTree::Node* RadixPrefixTree::find_exact_child(
@@ -143,9 +156,7 @@ PrefixMatchResult RadixPrefixTree::match_prefix(std::span<const int32_t> tokens)
 
     // Verify SWA tail validity for hybrid SWA models (ADR-0005 / WP 1.5)
     if (kv_manager_ != nullptr && kv_manager_->config().has_swa_layers() && res.matched_tokens > 0u) {
-        const uint32_t swa_win   = kv_manager_->config().swa_window;
-        const uint32_t first_tok = (res.matched_tokens > swa_win) ? (res.matched_tokens - swa_win) : 0u;
-        const uint32_t first_blk = first_tok / kBs;
+        const uint32_t first_blk = swa_tail_start_block(static_cast<uint32_t>(matched_nodes.size()));
 
         bool all_swa_valid = true;
         std::vector<int32_t> swa_ids;
@@ -203,9 +214,7 @@ uint32_t RadixPrefixTree::peek_prefix_match_tokens(std::span<const int32_t> toke
         return 0u;
     }
     if (kv_manager_ != nullptr && kv_manager_->config().has_swa_layers()) {
-        const uint32_t swa_win   = kv_manager_->config().swa_window;
-        const uint32_t first_tok = (matched_tokens > swa_win) ? (matched_tokens - swa_win) : 0u;
-        const uint32_t first_blk = first_tok / kBs;
+        const uint32_t first_blk = swa_tail_start_block(static_cast<uint32_t>(matched_nodes.size()));
         for (size_t b = first_blk; b < matched_nodes.size(); ++b) {
             const Node* node = matched_nodes[b];
             if (node->swa_block_id < 0 ||
@@ -226,21 +235,73 @@ core::Status RadixPrefixTree::pin_prefix(std::span<const int32_t> tokens) {
         return core::Status::Ok();
     }
 
-    path.back()->pinned_leaf = true;
+    const uint32_t n_blocks      = static_cast<uint32_t>(path.size());
+    path.back()->pinned_leaf     = true;
+    path.back()->pinned_leaf_swa = false;
     ++pinned_prefix_count_;
     for (Node* n : path) {
-        if (n->pin_refs == 0u && kv_manager_ != nullptr) {
-            if (n->full_block_id >= 0) {
-                (void)kv_manager_->pin_block(n->full_block_id);
+        if (n->full_pin_refs == 0u && kv_manager_ != nullptr && n->full_block_id >= 0) {
+            (void)kv_manager_->pin_block(n->full_block_id);
+        }
+        ++n->full_pin_refs;
+    }
+
+    // For hybrid SWA models, pin ONLY the exact SWA tail [tail_start, n_blocks) and ONLY when
+    // all tail blocks are live and fit strictly within available_swa_pin_budget().
+    const uint32_t tail_start = swa_tail_start_block(n_blocks);
+    if (tail_start < n_blocks) {
+        bool all_swa_valid = true;
+        std::unordered_set<int32_t> newly_needed_ids;
+        newly_needed_ids.reserve(n_blocks - tail_start);
+        for (uint32_t b = tail_start; b < n_blocks; ++b) {
+            const Node* n = path[b];
+            if (n->swa_block_id < 0 ||
+                kv_manager_->swa_block_generation(n->swa_block_id) != n->swa_gen) {
+                all_swa_valid = false;
+                break;
             }
-            if (n->swa_block_id >= 0 &&
-                kv_manager_->swa_block_generation(n->swa_block_id) == n->swa_gen) {
-                (void)kv_manager_->pin_swa_block(n->swa_block_id);
+            if (!kv_manager_->is_swa_block_pinned(n->swa_block_id)) {
+                newly_needed_ids.insert(n->swa_block_id);
             }
         }
-        ++n->pin_refs;
+        if (all_swa_valid &&
+            static_cast<uint32_t>(newly_needed_ids.size()) <= kv_manager_->available_swa_pin_budget()) {
+            for (uint32_t b = tail_start; b < n_blocks; ++b) {
+                Node* n = path[b];
+                if (n->swa_pin_refs == 0u) {
+                    (void)kv_manager_->pin_swa_block(n->swa_block_id);
+                }
+                ++n->swa_pin_refs;
+            }
+            path.back()->pinned_leaf_swa = true;
+        }
     }
     return core::Status::Ok();
+}
+
+void RadixPrefixTree::unpin_path(const std::vector<Node*>& path) noexcept {
+    Node* const leaf = path.back();
+    leaf->pinned_leaf = false;
+    --pinned_prefix_count_;
+    for (Node* n : path) {
+        --n->full_pin_refs;
+        if (n->full_pin_refs == 0u && kv_manager_ != nullptr && n->full_block_id >= 0) {
+            (void)kv_manager_->unpin_block(n->full_block_id);
+        }
+    }
+    if (leaf->pinned_leaf_swa) {
+        leaf->pinned_leaf_swa     = false;
+        const uint32_t n_blocks   = static_cast<uint32_t>(path.size());
+        const uint32_t tail_start = swa_tail_start_block(n_blocks);
+        for (uint32_t b = tail_start; b < n_blocks; ++b) {
+            Node* n = path[b];
+            --n->swa_pin_refs;
+            if (n->swa_pin_refs == 0u &&
+                kv_manager_->swa_block_generation(n->swa_block_id) == n->swa_gen) {
+                (void)kv_manager_->unpin_swa_block(n->swa_block_id);
+            }
+        }
+    }
 }
 
 core::Status RadixPrefixTree::unpin_prefix(std::span<const int32_t> tokens) {
@@ -248,22 +309,67 @@ core::Status RadixPrefixTree::unpin_prefix(std::span<const int32_t> tokens) {
     if (!find_exact_path(tokens, path) || !path.back()->pinned_leaf) {
         return core::Status::Ok();
     }
+    unpin_path(path);
+    return core::Status::Ok();
+}
 
-    path.back()->pinned_leaf = false;
-    --pinned_prefix_count_;
-    for (Node* n : path) {
-        --n->pin_refs;
-        if (n->pin_refs == 0u && kv_manager_ != nullptr) {
-            if (n->full_block_id >= 0) {
-                (void)kv_manager_->unpin_block(n->full_block_id);
+void RadixPrefixTree::find_oldest_unreferenced_pinned_path(
+    Node* node,
+    std::vector<Node*>& cur_path,
+    std::vector<Node*>& best_path,
+    uint64_t& best_tick) const {
+    for (const auto& [h, bucket] : node->children) {
+        (void)h;
+        for (const auto& child_ptr : bucket) {
+            Node* child = child_ptr.get();
+            cur_path.push_back(child);
+            if (child->pinned_leaf) {
+                bool referenced = false;
+                if (kv_manager_ != nullptr) {
+                    for (const Node* p : cur_path) {
+                        if (p->full_block_id >= 0 &&
+                            kv_manager_->block_ref_count(p->full_block_id) > 0u) {
+                            referenced = true;
+                            break;
+                        }
+                    }
+                    if (!referenced && child->pinned_leaf_swa) {
+                        const uint32_t n_blocks   = static_cast<uint32_t>(cur_path.size());
+                        const uint32_t tail_start = swa_tail_start_block(n_blocks);
+                        for (uint32_t b = tail_start; b < n_blocks; ++b) {
+                            const Node* p = cur_path[b];
+                            if (kv_manager_->swa_block_generation(p->swa_block_id) == p->swa_gen &&
+                                kv_manager_->swa_block_ref_count(p->swa_block_id) > 0u) {
+                                referenced = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!referenced && (best_path.empty() || child->lru_tick < best_tick)) {
+                    best_tick = child->lru_tick;
+                    best_path = cur_path;
+                }
             }
-            if (n->swa_block_id >= 0 &&
-                kv_manager_->swa_block_generation(n->swa_block_id) == n->swa_gen) {
-                (void)kv_manager_->unpin_swa_block(n->swa_block_id);
-            }
+            find_oldest_unreferenced_pinned_path(child, cur_path, best_path, best_tick);
+            cur_path.pop_back();
         }
     }
-    return core::Status::Ok();
+}
+
+bool RadixPrefixTree::unpin_oldest_unreferenced_prefix() {
+    if (pinned_prefix_count_ == 0u) {
+        return false;
+    }
+    std::vector<Node*> cur_path;
+    std::vector<Node*> best_path;
+    uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+    find_oldest_unreferenced_pinned_path(root_.get(), cur_path, best_path, best_tick);
+    if (best_path.empty()) {
+        return false;
+    }
+    unpin_path(best_path);
+    return true;
 }
 
 bool RadixPrefixTree::is_prefix_pinned(std::span<const int32_t> tokens) const noexcept {
@@ -316,9 +422,6 @@ core::Status RadixPrefixTree::insert_prefix(
                         found->swa_block_id = swa_blk;
                         found->swa_gen      = new_gen;
                         (void)kv_manager_->mark_swa_block_cached(swa_blk);
-                        if (found->pin_refs > 0u) {
-                            (void)kv_manager_->pin_swa_block(swa_blk);
-                        }
                     }
                 }
             }
@@ -380,6 +483,10 @@ void RadixPrefixTree::detach_and_unmark_subtree(
         if (node->pinned_leaf && pinned_prefix_count_ > 0u) {
             --pinned_prefix_count_;
         }
+        node->pinned_leaf     = false;
+        node->pinned_leaf_swa = false;
+        node->full_pin_refs   = 0u;
+        node->swa_pin_refs    = 0u;
         if (node->full_block_id >= 0) {
             auto bit = block_to_node_.find(node->full_block_id);
             if (bit != block_to_node_.end() && bit->second == node) {
@@ -407,7 +514,7 @@ void RadixPrefixTree::collect_evictable_leaves(Node* node, std::vector<Node*>& o
             collect_evictable_leaves(child.get(), out);
         }
     }
-    if (!has_children && node != root_.get() && node->pin_refs == 0u) {
+    if (!has_children && node != root_.get() && (node->full_pin_refs | node->swa_pin_refs) == 0u) {
         const bool unreferenced = (kv_manager_ == nullptr) ||
                                   (node->full_block_id < 0) ||
                                   (kv_manager_->block_ref_count(node->full_block_id) == 0u);
