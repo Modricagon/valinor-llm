@@ -13,7 +13,7 @@ core::Status launch_m_turn(
     if (params.T == 0u || params.H == 0u) {
         return core::Status::Ok();
     }
-    if (params.residual_f32 == nullptr) {
+    if (params.residual_f32 == nullptr && !(params.replace_residual && params.delta_f32 != nullptr)) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_m_turn: residual_f32 is null");
     }
     const bool any_q8 = (params.delta_local_q8 != nullptr || params.delta_local_q8_scales != nullptr ||

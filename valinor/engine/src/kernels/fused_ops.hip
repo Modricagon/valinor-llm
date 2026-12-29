@@ -91,10 +91,19 @@ __device__ __forceinline__ float block256_sum_deterministic(float val, float* s_
 
 __device__ __forceinline__ float read_delta_elem(
     const float* __restrict__ delta_f32,
+    const uint16_t* __restrict__ delta_local_f16,
     const float* __restrict__ delta_peer_f32,
     const uint16_t* __restrict__ delta_peer_f16,
     size_t idx,
     bool peer_first) {
+    if (delta_local_f16 != nullptr) {
+        const float a16 = kv_u16_f16_to_f32(delta_local_f16[idx]);
+        if (delta_peer_f16 != nullptr) {
+            const float b16 = kv_u16_f16_to_f32(delta_peer_f16[idx]);
+            return peer_first ? (b16 + a16) : (a16 + b16);
+        }
+        return a16;
+    }
     const float a = delta_f32[idx];
     if (delta_peer_f16 != nullptr) {
         // Round local partial to FP16 identically to peer so Rank 0 (r0 + r1) and Rank 1 (r0 + r1)
@@ -112,10 +121,30 @@ __device__ __forceinline__ float read_delta_elem(
 
 __device__ __forceinline__ float4 read_delta_f4(
     const float4* __restrict__ delta_f4,
+    const uint2* __restrict__ delta_local_u2,
     const float4* __restrict__ delta_peer_f4,
     const uint2* __restrict__ delta_peer_u2,
     size_t idx4,
     bool peer_first) {
+    if (delta_local_u2 != nullptr) {
+        const uint2 la = delta_local_u2[idx4];
+        const float ax = kv_u16_f16_to_f32(static_cast<uint16_t>(la.x & 0xFFFFu));
+        const float ay = kv_u16_f16_to_f32(static_cast<uint16_t>(la.x >> 16u));
+        const float az = kv_u16_f16_to_f32(static_cast<uint16_t>(la.y & 0xFFFFu));
+        const float aw = kv_u16_f16_to_f32(static_cast<uint16_t>(la.y >> 16u));
+        if (delta_peer_u2 != nullptr) {
+            const uint2 p  = delta_peer_u2[idx4];
+            const float bx = kv_u16_f16_to_f32(static_cast<uint16_t>(p.x & 0xFFFFu));
+            const float by = kv_u16_f16_to_f32(static_cast<uint16_t>(p.x >> 16u));
+            const float bz = kv_u16_f16_to_f32(static_cast<uint16_t>(p.y & 0xFFFFu));
+            const float bw = kv_u16_f16_to_f32(static_cast<uint16_t>(p.y >> 16u));
+            if (peer_first) {
+                return make_float4(bx + ax, by + ay, bz + az, bw + aw);
+            }
+            return make_float4(ax + bx, ay + by, az + bz, aw + bw);
+        }
+        return make_float4(ax, ay, az, aw);
+    }
     const float4 a = delta_f4[idx4];
     if (delta_peer_u2 != nullptr) {
         const float ax = kv_u16_f16_to_f32(kv_f32_to_u16_f16(a.x));
@@ -239,9 +268,13 @@ __global__ void k_m_turn_reg8k(
                             : ((mturn_flags & 1u) != 0u);
     const bool norm_res_in_place = (delta_f32 == nullptr) && ((mturn_flags & 2u) != 0u);
     const bool peer_first        = ((mturn_flags & 4u) != 0u);
+    const bool local_is_f16      = ((mturn_flags & 8u) != 0u);
+    const bool replace_res       = ((mturn_flags & 16u) != 0u);
 
-    auto*       res4      = reinterpret_cast<float4*>(residual_f32) + row_off4;
-    const auto* del4      = (delta_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_f32) + row_off4) : nullptr;
+    auto*       res4      = (residual_f32 != nullptr) ? (reinterpret_cast<float4*>(residual_f32) + row_off4) : nullptr;
+    const auto* del4      = (!local_is_f16 && delta_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_f32) + row_off4) : nullptr;
+    const auto* del_u2    = (local_is_f16 && delta_f32 != nullptr) ? (reinterpret_cast<const uint2*>(delta_f32) + row_off4) : nullptr;
+    const bool  has_delta = (delta_f32 != nullptr);
     const auto* peer4     = (delta_peer_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_peer_f32) + row_off4) : nullptr;
     const auto* peer_u2   = (delta_peer_f16 != nullptr) ? (reinterpret_cast<const uint2*>(delta_peer_f16) + row_off4) : nullptr;
     const auto* post_w4   = reinterpret_cast<const float4*>(post_norm_w_f32);
@@ -252,13 +285,13 @@ __global__ void k_m_turn_reg8k(
 
     float4 reg[4];
     float inv_rms_post = 1.0f;
-    if (del4 != nullptr && post_w4 != nullptr) {
+    if (has_delta && post_w4 != nullptr) {
         float ss = 0.0f;
         #pragma unroll
         for (uint32_t k = 0u; k < 4u; ++k) {
             const uint32_t h4 = tid + k * kMTurnRegThreads;
             if (h4 < H4) {
-                const float4 d = read_delta_f4(del4, peer4, peer_u2, h4, peer_first);
+                const float4 d = read_delta_f4(del4, del_u2, peer4, peer_u2, h4, peer_first);
                 reg[k] = d;
                 ss = fmaf(d.x, d.x, ss);
                 ss = fmaf(d.y, d.y, ss);
@@ -278,9 +311,9 @@ __global__ void k_m_turn_reg8k(
     for (uint32_t k = 0u; k < 4u; ++k) {
         const uint32_t h4 = tid + k * kMTurnRegThreads;
         if (h4 < H4) {
-            float4 r = res4[h4];
-            if (del4 != nullptr) {
-                float4 d = (post_w4 != nullptr) ? reg[k] : read_delta_f4(del4, peer4, peer_u2, h4, peer_first);
+            float4 r = (replace_res || res4 == nullptr) ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : res4[h4];
+            if (has_delta) {
+                float4 d = (post_w4 != nullptr) ? reg[k] : read_delta_f4(del4, del_u2, peer4, peer_u2, h4, peer_first);
                 if (post_w4 != nullptr) {
                     const float4 pw = post_w4[h4];
                     d.x = (d.x * inv_rms_post) * pw.x;
@@ -292,7 +325,9 @@ __global__ void k_m_turn_reg8k(
                 r.y += d.y;
                 r.z += d.z;
                 r.w += d.w;
-                res4[h4] = r;
+                if (res4 != nullptr) {
+                    res4[h4] = r;
+                }
             }
             if (do_tap && !norm_res_in_place) {
                 if (tap16_u2 != nullptr) {
@@ -418,9 +453,13 @@ __global__ void k_m_turn_lds8k(
                             : ((mturn_flags & 1u) != 0u);
     const bool norm_res_in_place = (delta_f32 == nullptr) && ((mturn_flags & 2u) != 0u);
     const bool peer_first        = ((mturn_flags & 4u) != 0u);
+    const bool local_is_f16      = ((mturn_flags & 8u) != 0u);
+    const bool replace_res       = ((mturn_flags & 16u) != 0u);
 
-    auto*       res4      = reinterpret_cast<float4*>(residual_f32) + row_off4;
-    const auto* del4      = (delta_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_f32) + row_off4) : nullptr;
+    auto*       res4      = (residual_f32 != nullptr) ? (reinterpret_cast<float4*>(residual_f32) + row_off4) : nullptr;
+    const auto* del4      = (!local_is_f16 && delta_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_f32) + row_off4) : nullptr;
+    const auto* del_u2    = (local_is_f16 && delta_f32 != nullptr) ? (reinterpret_cast<const uint2*>(delta_f32) + row_off4) : nullptr;
+    const bool  has_delta = (delta_f32 != nullptr);
     const auto* peer4     = (delta_peer_f32 != nullptr) ? (reinterpret_cast<const float4*>(delta_peer_f32) + row_off4) : nullptr;
     const auto* peer_u2   = (delta_peer_f16 != nullptr) ? (reinterpret_cast<const uint2*>(delta_peer_f16) + row_off4) : nullptr;
     const auto* post_w4   = reinterpret_cast<const float4*>(post_norm_w_f32);
@@ -431,10 +470,10 @@ __global__ void k_m_turn_lds8k(
     auto*       s_buf4    = reinterpret_cast<float4*>(s_buf);
 
     float inv_rms_post = 1.0f;
-    if (del4 != nullptr && post_w4 != nullptr) {
+    if (has_delta && post_w4 != nullptr) {
         float ss = 0.0f;
         for (uint32_t h4 = tid; h4 < H4; h4 += kMTurnThreads) {
-            const float4 d = read_delta_f4(del4, peer4, peer_u2, h4, peer_first);
+            const float4 d = read_delta_f4(del4, del_u2, peer4, peer_u2, h4, peer_first);
             s_buf4[h4] = d;
             ss = fmaf(d.x, d.x, ss);
             ss = fmaf(d.y, d.y, ss);
@@ -450,9 +489,9 @@ __global__ void k_m_turn_lds8k(
     float      ss_pre        = 0.0f;
 
     for (uint32_t h4 = tid; h4 < H4; h4 += kMTurnThreads) {
-        float4 r = res4[h4];
-        if (del4 != nullptr) {
-            float4 d = (post_w4 != nullptr) ? s_buf4[h4] : read_delta_f4(del4, peer4, peer_u2, h4, peer_first);
+        float4 r = (replace_res || res4 == nullptr) ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : res4[h4];
+        if (has_delta) {
+            float4 d = (post_w4 != nullptr) ? s_buf4[h4] : read_delta_f4(del4, del_u2, peer4, peer_u2, h4, peer_first);
             if (post_w4 != nullptr) {
                 const float4 pw = post_w4[h4];
                 d.x = (d.x * inv_rms_post) * pw.x;
@@ -464,7 +503,9 @@ __global__ void k_m_turn_lds8k(
             r.y += d.y;
             r.z += d.z;
             r.w += d.w;
-            res4[h4] = r;
+            if (res4 != nullptr) {
+                res4[h4] = r;
+            }
         }
         if (do_tap && !norm_res_in_place) {
             if (tap16_u2 != nullptr) {
@@ -571,12 +612,16 @@ __global__ void k_m_turn(
                             : ((mturn_flags & 1u) != 0u);
     const bool norm_res_in_place = (delta_f32 == nullptr) && ((mturn_flags & 2u) != 0u);
     const bool peer_first        = ((mturn_flags & 4u) != 0u);
+    const bool local_is_f16      = ((mturn_flags & 8u) != 0u);
+    const bool replace_res       = ((mturn_flags & 16u) != 0u);
+    const uint16_t* delta_local_f16 =
+        (local_is_f16 && delta_f32 != nullptr) ? reinterpret_cast<const uint16_t*>(delta_f32) : nullptr;
 
     float inv_rms_post = 1.0f;
     if (delta_f32 != nullptr && post_norm_w_f32 != nullptr) {
         float ss = 0.0f;
         for (uint32_t h = tid; h < H; h += kMTurnThreads) {
-            const float d = read_delta_elem(delta_f32, delta_peer_f32, delta_peer_f16, row_off + h, peer_first);
+            const float d = read_delta_elem(delta_f32, delta_local_f16, delta_peer_f32, delta_peer_f16, row_off + h, peer_first);
             ss = fmaf(d, d, ss);
         }
         const float sum_ss = block256_sum_deterministic(ss, s_wave);
@@ -588,14 +633,16 @@ __global__ void k_m_turn(
     float      ss_pre        = 0.0f;
 
     for (uint32_t h = tid; h < H; h += kMTurnThreads) {
-        float r = residual_f32[row_off + h];
+        float r = (replace_res || residual_f32 == nullptr) ? 0.0f : residual_f32[row_off + h];
         if (delta_f32 != nullptr) {
-            float d = read_delta_elem(delta_f32, delta_peer_f32, delta_peer_f16, row_off + h, peer_first);
+            float d = read_delta_elem(delta_f32, delta_local_f16, delta_peer_f32, delta_peer_f16, row_off + h, peer_first);
             if (post_norm_w_f32 != nullptr) {
                 d = (d * inv_rms_post) * post_norm_w_f32[h];
             }
             r += d;
-            residual_f32[row_off + h] = r;
+            if (residual_f32 != nullptr) {
+                residual_f32[row_off + h] = r;
+            }
         }
         if (do_tap && !norm_res_in_place) {
             if (tap_out_f16 != nullptr) {
@@ -637,7 +684,15 @@ __global__ void k_m_turn(
         const float sum_pre     = block256_sum_deterministic(ss_pre, s_wave);
         const float inv_rms_pre = rsqrtf(sum_pre * inv_h + rms_eps);
         for (uint32_t h = tid; h < H; h += kMTurnThreads) {
-            const float r = residual_f32[row_off + h];
+            float r = 0.0f;
+            if (residual_f32 != nullptr) {
+                r = residual_f32[row_off + h];
+            } else if (delta_f32 != nullptr) {
+                r = read_delta_elem(delta_f32, delta_local_f16, delta_peer_f32, delta_peer_f16, row_off + h, peer_first);
+                if (post_norm_w_f32 != nullptr) {
+                    r = (r * inv_rms_post) * post_norm_w_f32[h];
+                }
+            }
             norm_out_f16[row_off + h] = kv_f32_to_u16_f16((r * inv_rms_pre) * pre_norm_w_f32[h]);
         }
     }
@@ -1721,7 +1776,9 @@ core::Status hip_launch_m_turn(
     const uint32_t mturn_flags =
         (params.capture_taps ? 1u : 0u) |
         (params.normalize_residual_in_place ? 2u : 0u) |
-        (params.peer_first_order ? 4u : 0u);
+        (params.peer_first_order ? 4u : 0u) |
+        (params.local_delta_is_f16 ? 8u : 0u) |
+        (params.replace_residual ? 16u : 0u);
 
     auto aligned16 = [](const void* p) noexcept -> bool {
         return (p == nullptr) || ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u);
@@ -1791,11 +1848,12 @@ core::Status hip_launch_m_turn(
         return check_hip_launch("k_m_turn_q8");
     }
 
+    const bool delta_aligned = params.local_delta_is_f16 ? aligned8(params.delta_f32) : aligned16(params.delta_f32);
     const bool can_fast_reg8k =
         (params.H <= kMTurnRegMaxH) &&
         ((params.H & 3u) == 0u) &&
         aligned16(params.residual_f32) &&
-        aligned16(params.delta_f32) &&
+        delta_aligned &&
         aligned16(params.delta_peer_f32) &&
         aligned8(params.delta_peer_f16) &&
         aligned16(params.post_norm_w_f32) &&
@@ -1833,7 +1891,7 @@ core::Status hip_launch_m_turn(
         (params.H <= kMTurnFastMaxH) &&
         ((params.H & 3u) == 0u) &&
         aligned16(params.residual_f32) &&
-        aligned16(params.delta_f32) &&
+        delta_aligned &&
         aligned16(params.delta_peer_f32) &&
         aligned8(params.delta_peer_f16) &&
         aligned16(params.post_norm_w_f32) &&

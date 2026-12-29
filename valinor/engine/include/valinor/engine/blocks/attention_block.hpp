@@ -90,6 +90,8 @@ struct AttentionForwardInputs {
     uint32_t                   fa2_splits_override = 0;   // 0 = auto, >0 = explicit Split-KV override
     ILoRAHook*                 lora_hook           = nullptr;
     bench::RooflineProfiler*   profiler        = nullptr;
+    const kernels::GemmPeerPushF16* peer_push_f16 = nullptr; // Optional fused W_o epilogue BAR1 FP16 push+signal (lora_hook == nullptr)
+    const kernels::GemmPeerPushQ8*  peer_push_q8  = nullptr; // Optional fused W_o epilogue Q8 BAR1 push (lora_hook == nullptr)
 };
 
 struct AttentionBatchedForwardInputs {
@@ -104,6 +106,7 @@ struct AttentionBatchedForwardInputs {
     uint32_t                        fa2_splits_override = 0;
     ILoRAHook*                      lora_hook           = nullptr;
     bench::RooflineProfiler*        profiler            = nullptr;
+    const kernels::GemmPeerPushF16* peer_push_f16       = nullptr;
 };
 
 class AttentionBlock {

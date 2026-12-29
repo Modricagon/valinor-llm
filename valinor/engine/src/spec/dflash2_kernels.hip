@@ -37,7 +37,8 @@ __device__ __forceinline__ float decode_codebook_elem_dev(uint16_t bits, uint32_
 }
 
 // ---------------------------------------------------------------------------
-// 1. k_dflash2_concat_taps — Gather & concatenate target layer taps -> [T, n_taps * H] FP16
+// 1. k_dflash2_concat_taps — Gather & concatenate target layer taps -> [T, eff_cols] FP16
+//    Supports optional [col_start, col_start + col_count) column slice for TP-sharded fc.weight!
 // ---------------------------------------------------------------------------
 __launch_bounds__(kDFlashThreads)
 __global__ void k_dflash2_concat_taps(
@@ -48,16 +49,16 @@ __global__ void k_dflash2_concat_taps(
     uint32_t n_taps,
     uint32_t n_tokens,
     uint32_t H,
-    uint32_t token_offset) {
-    const uint64_t total = static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(n_taps) * static_cast<uint64_t>(H);
+    uint32_t token_offset,
+    uint32_t col_start,
+    uint32_t eff_cols) {
+    const uint64_t total = static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(eff_cols);
     const uint64_t idx   = static_cast<uint64_t>(blockIdx.x) * kDFlashThreads + static_cast<uint64_t>(threadIdx.x);
     if (idx >= total) {
         return;
     }
-    const uint32_t h   = static_cast<uint32_t>(idx % H);
-    const uint64_t rem = idx / H;
-    const uint32_t tap = static_cast<uint32_t>(rem % n_taps);
-    const uint32_t t   = static_cast<uint32_t>(rem / n_taps);
+    const uint32_t local_c = static_cast<uint32_t>(idx % eff_cols);
+    const uint32_t t       = static_cast<uint32_t>(idx / eff_cols);
 
     const uint32_t active_n =
         (step_params_dev != nullptr && step_params_dev->n_tokens > 0u) ? step_params_dev->n_tokens : n_tokens;
@@ -65,8 +66,11 @@ __global__ void k_dflash2_concat_taps(
         out_concat_f16[idx] = 0u;
         return;
     }
+    const uint32_t gc    = col_start + local_c;
+    const uint32_t tap   = gc / H;
+    const uint32_t h     = gc % H;
     const uint32_t src_t = (src_slots != nullptr) ? static_cast<uint32_t>(src_slots[t]) : (token_offset + t);
-    const uint16_t* src  = tap_ptrs[tap];
+    const uint16_t* src  = tap_ptrs[tap < n_taps ? tap : (n_taps - 1u)];
     out_concat_f16[idx]  = src[static_cast<size_t>(src_t) * H + h];
 }
 
@@ -94,36 +98,84 @@ __global__ void k_dflash2_assemble_block_tokens(
 //    Zero VGPR spills (private_segment_size == 0) on gfx1201 and gfx1100.
 //    y_t = sum_{s in active_streams} (w_{s,t,0} * x_{s,t} + w_{s,t,1} * x_{s,t-1})
 //    with x_{s,-1} = 0 at slot t == 0.
+//    Optional fused TP=2 BAR1 P2P acquire-wait, row-sharded conv_delta merge,
+//    and deterministic r0 + r1 symmetric FP16 stream1 partial sum!
 // ---------------------------------------------------------------------------
 __launch_bounds__(kDFlashThreads)
 __global__ void k_dflash2_dyn_conv(
     const float* __restrict__ stream0_f32,
     const uint16_t* __restrict__ stream0_f16,
     const float* __restrict__ stream1_f32,
+    const uint16_t* __restrict__ stream1_local_f16,
+    const uint16_t* __restrict__ stream1_peer_f16,
     const float* __restrict__ conv_base_f32,
     const float* __restrict__ conv_delta_f32,
+    const uint16_t* __restrict__ delta_lo_f16,
+    const uint16_t* __restrict__ delta_hi_f16,
+    float* __restrict__ delta_merged_out_f32,
     float* __restrict__ out_f32,
     uint16_t* __restrict__ out_f16,
+    const uint64_t* __restrict__ wait_signal_dev,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    uint32_t wait_phase_id,
+    uint32_t delta_lo_cols,
     uint32_t H,
     uint32_t group_size,
     uint32_t n_groups,
-    uint32_t stream_mode) {
+    uint32_t stream_mode,
+    uint32_t peer_first_order) {
+    if (wait_signal_dev != nullptr && step_params_dev != nullptr && wait_phase_id != 0u) {
+        if (threadIdx.x == 0u) {
+            const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(wait_phase_id);
+            while (__hip_atomic_load(
+                       const_cast<uint64_t*>(wait_signal_dev),
+                       __ATOMIC_ACQUIRE,
+                       __HIP_MEMORY_SCOPE_SYSTEM) < target) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_s_sleep(1);
+#endif
+            }
+        }
+        __syncthreads();
+    }
+
     const uint32_t c = blockIdx.x * kDFlashThreads + threadIdx.x;
     const uint32_t t = blockIdx.y;
     if (c >= H) {
         return;
     }
 
-    const uint32_t g         = c / group_size;
-    const size_t   cur_off   = static_cast<size_t>(t) * H + c;
-    const size_t   prev_off  = (t > 0u) ? (static_cast<size_t>(t - 1u) * H + c) : 0u;
-    const float*   delta_row = conv_delta_f32 + static_cast<size_t>(t) * (4u * n_groups);
+    const uint32_t g                = c / group_size;
+    const size_t   cur_off          = static_cast<size_t>(t) * H + c;
+    const size_t   prev_off         = (t > 0u) ? (static_cast<size_t>(t - 1u) * H + c) : 0u;
+    const uint32_t total_delta_cols = 4u * n_groups;
+    const uint32_t hi_cols          = (total_delta_cols > delta_lo_cols) ? (total_delta_cols - delta_lo_cols) : 0u;
+    const bool     use_sharded_d    = (delta_lo_f16 != nullptr && delta_hi_f16 != nullptr);
+
+    auto load_delta = [&](uint32_t tap_idx) -> float {
+        const uint32_t row_idx = tap_idx * n_groups + g;
+        if (use_sharded_d) {
+            if (row_idx < delta_lo_cols) {
+                return kv_u16_f16_to_f32(delta_lo_f16[static_cast<size_t>(t) * delta_lo_cols + row_idx]);
+            }
+            return kv_u16_f16_to_f32(delta_hi_f16[static_cast<size_t>(t) * hi_cols + (row_idx - delta_lo_cols)]);
+        }
+        return conv_delta_f32[static_cast<size_t>(t) * total_delta_cols + row_idx];
+    };
+
+    if (delta_merged_out_f32 != nullptr && use_sharded_d && (c == g * group_size)) {
+        float* dst_row = delta_merged_out_f32 + static_cast<size_t>(t) * total_delta_cols;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            dst_row[k * n_groups + g] = load_delta(k);
+        }
+    }
 
     float y = 0.0f;
 
     if (stream_mode == 0u || stream_mode == 2u) {
-        const float w0 = conv_base_f32[static_cast<size_t>(0u) * H + c] + delta_row[0u * n_groups + g];
-        const float w1 = conv_base_f32[static_cast<size_t>(1u) * H + c] + delta_row[1u * n_groups + g];
+        const float w0 = conv_base_f32[static_cast<size_t>(0u) * H + c] + load_delta(0u);
+        const float w1 = conv_base_f32[static_cast<size_t>(1u) * H + c] + load_delta(1u);
         const float x0 = (stream0_f16 != nullptr) ? kv_u16_f16_to_f32(stream0_f16[cur_off]) : stream0_f32[cur_off];
         const float x1 = (t > 0u)
                              ? ((stream0_f16 != nullptr) ? kv_u16_f16_to_f32(stream0_f16[prev_off]) : stream0_f32[prev_off])
@@ -132,10 +184,20 @@ __global__ void k_dflash2_dyn_conv(
     }
 
     if (stream_mode == 1u || stream_mode == 2u) {
-        const float w0 = conv_base_f32[static_cast<size_t>(2u) * H + c] + delta_row[2u * n_groups + g];
-        const float w1 = conv_base_f32[static_cast<size_t>(3u) * H + c] + delta_row[3u * n_groups + g];
-        const float x0 = stream1_f32[cur_off];
-        const float x1 = (t > 0u) ? stream1_f32[prev_off] : 0.0f;
+        const float w0 = conv_base_f32[static_cast<size_t>(2u) * H + c] + load_delta(2u);
+        const float w1 = conv_base_f32[static_cast<size_t>(3u) * H + c] + load_delta(3u);
+        auto load_s1 = [&](size_t off) -> float {
+            if (stream1_peer_f16 != nullptr) {
+                const float loc = (stream1_local_f16 != nullptr)
+                                      ? kv_u16_f16_to_f32(stream1_local_f16[off])
+                                      : kv_u16_f16_to_f32(kv_f32_to_u16_f16(stream1_f32[off]));
+                const float pr  = kv_u16_f16_to_f32(stream1_peer_f16[off]);
+                return (peer_first_order != 0u) ? (pr + loc) : (loc + pr);
+            }
+            return stream1_f32[off];
+        };
+        const float x0 = load_s1(cur_off);
+        const float x1 = (t > 0u) ? load_s1(prev_off) : 0.0f;
         y += fmaf(w0, x0, w1 * x1);
     }
 
@@ -398,13 +460,16 @@ core::Status hip_launch_dflash2_concat_taps(
     uint32_t n_tokens,
     uint32_t H,
     uint32_t token_offset,
-    const runtime::StepParams* step_params_dev) {
+    const runtime::StepParams* step_params_dev,
+    uint32_t col_start,
+    uint32_t col_count) {
     auto guard = runtime::HipDeviceGuard::make(stream.device_id());
     if (!guard.ok()) {
         return guard.status();
     }
-    const uint64_t total = static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(n_taps) * static_cast<uint64_t>(H);
-    const uint32_t grid  = static_cast<uint32_t>((total + kDFlashThreads - 1ull) / kDFlashThreads);
+    const uint32_t eff_cols = (col_count > 0u) ? col_count : (n_taps * H);
+    const uint64_t total    = static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(eff_cols);
+    const uint32_t grid     = static_cast<uint32_t>((total + kDFlashThreads - 1ull) / kDFlashThreads);
     hipLaunchKernelGGL(
         k_dflash2_concat_taps,
         dim3(grid, 1u, 1u),
@@ -418,7 +483,9 @@ core::Status hip_launch_dflash2_concat_taps(
         n_taps,
         n_tokens,
         H,
-        token_offset);
+        token_offset,
+        col_start,
+        eff_cols);
     return check_dflash_hip("k_dflash2_concat_taps");
 }
 
@@ -465,14 +532,24 @@ core::Status hip_launch_dflash2_dyn_conv(
         params.stream0_f32,
         static_cast<const uint16_t*>(params.stream0_f16),
         params.stream1_f32,
+        static_cast<const uint16_t*>(params.stream1_local_f16),
+        static_cast<const uint16_t*>(params.stream1_peer_f16),
         params.conv_base_f32,
         params.conv_delta_f32,
+        static_cast<const uint16_t*>(params.delta_lo_f16),
+        static_cast<const uint16_t*>(params.delta_hi_f16),
+        params.delta_merged_out_f32,
         params.out_f32,
         static_cast<uint16_t*>(params.out_f16),
+        params.wait_signal_dev,
+        params.step_params_dev,
+        params.wait_phase_id,
+        params.delta_lo_cols,
         params.H,
         params.group_size,
         n_groups,
-        params.stream_mode);
+        params.stream_mode,
+        params.peer_first_order ? 1u : 0u);
     return check_dflash_hip("k_dflash2_dyn_conv");
 }
 

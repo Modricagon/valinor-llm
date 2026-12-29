@@ -1060,3 +1060,90 @@ TEST_CASE("WP1C.1 CPU: AutoTuner tp_q8_prefill_threshold sweep ({0,64,128,256}),
     REQUIRE(res2.ok());
     CHECK(res2.value().winner.candidate.tp_q8_prefill_threshold == 96);
 }
+
+TEST_CASE("WP1C.2 CPU: AutoTuner tp_draft_shard sweep ({false,true} when n_layers>=3 & world>=2) & TunedProfile") {
+    InMemoryFs fs;
+
+    // 1. Multi-layer drafter (5 layers) on TP=2 -> sweeps tp_draft_shard over {false, true}
+    AutoTuneConfig cfg{};
+    cfg.hardware_signature  = "2x-rx7900xt";
+    cfg.model_header_hash   = 0x7900CAFEULL;
+    cfg.drafter_header_hash = 0xDF1A5425ULL;
+    cfg.world_size          = 2u;
+    cfg.has_drafter         = true;
+    cfg.drafter_n_layers    = 5u;
+    cfg.quick_mode          = true;
+    cfg.config_dir          = "/draft_shard_tune";
+    cfg.baseline.shard_weights  = {0.5, 0.5};
+    cfg.baseline.tp_draft_shard = false;
+
+    bool saw_false = false;
+    bool saw_true  = false;
+    AutoTuneEvalFn eval = [&](const AutoTuneCandidate& c) -> AutoTuneProbeMetrics {
+        if (c.tp_draft_shard) saw_true  = true;
+        else                  saw_false = true;
+        AutoTuneProbeMetrics m{};
+        m.greedy_tokens  = {7, 8, 9};
+        m.decode_tok_s   = c.tp_draft_shard ? 312.0 : 284.0;
+        m.p50_ms         = c.tp_draft_shard ? 18.2 : 20.1;
+        m.p99_ms         = m.p50_ms + 1.0;
+        m.tok_per_update = 5.6;
+        m.ttft_ms        = 820.0;
+        return m;
+    };
+
+    auto res = run_auto_tune(cfg, eval, &fs);
+    REQUIRE_MESSAGE(res.ok(), res.status().to_string());
+    const auto& rep = res.value();
+    CHECK(saw_false);
+    CHECK(saw_true);
+    CHECK(rep.winner.candidate.tp_draft_shard);
+    CHECK(rep.winner.candidate.compact_label().find("tdraft=on") != std::string::npos);
+    REQUIRE(rep.profile.tp_draft_shard.has_value());
+    CHECK(*rep.profile.tp_draft_shard);
+
+    const auto j = nlohmann::json::parse(auto_tune_report_to_json(rep));
+    CHECK(j.at("winner").at("candidate").at("tp_draft_shard").get<bool>());
+
+    auto loaded = load_tuned_profile(rep.saved_profile_path, &fs);
+    REQUIRE(loaded.ok());
+    REQUIRE(loaded.value().tp_draft_shard.has_value());
+    CHECK(*loaded.value().tp_draft_shard);
+
+    // 2. 1-layer drafter on TP=2 -> MUST NOT sweep tp_draft_shard (stays false!)
+    AutoTuneConfig cfg1 = cfg;
+    cfg1.drafter_n_layers = 1u;
+    cfg1.config_dir.clear();
+    bool saw_true_1l = false;
+    auto res1 = run_auto_tune(cfg1, [&](const AutoTuneCandidate& c) {
+        if (c.tp_draft_shard) saw_true_1l = true;
+        AutoTuneProbeMetrics m{};
+        m.greedy_tokens = {1, 2};
+        m.decode_tok_s  = 290.0;
+        m.p50_ms        = 19.0;
+        m.p99_ms        = 20.0;
+        return m;
+    });
+    REQUIRE(res1.ok());
+    CHECK_FALSE(saw_true_1l);
+    CHECK_FALSE(res1.value().winner.candidate.tp_draft_shard);
+    CHECK_FALSE(res1.value().profile.tp_draft_shard.has_value());
+
+    // 3. Single-GPU (world_size == 1) with 5-layer drafter -> MUST NOT sweep tp_draft_shard
+    AutoTuneConfig cfg_1gpu = cfg;
+    cfg_1gpu.world_size = 1u;
+    cfg_1gpu.config_dir.clear();
+    cfg_1gpu.baseline.shard_weights.clear();
+    bool saw_true_1g = false;
+    auto res_1g = run_auto_tune(cfg_1gpu, [&](const AutoTuneCandidate& c) {
+        if (c.tp_draft_shard) saw_true_1g = true;
+        AutoTuneProbeMetrics m{};
+        m.greedy_tokens = {1, 2};
+        m.decode_tok_s  = 205.0;
+        m.p50_ms        = 28.0;
+        m.p99_ms        = 29.0;
+        return m;
+    });
+    REQUIRE(res_1g.ok());
+    CHECK_FALSE(saw_true_1g);
+}

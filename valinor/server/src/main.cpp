@@ -66,6 +66,7 @@ struct ServerCliOptions {
     std::optional<uint32_t> tp_world_size;
     uint32_t              tp_same_gpu           = 0u;
     std::optional<uint32_t> tp_q8_prefill_threshold;
+    std::optional<core::TpDraftShardMode> tp_draft_shard_mode;
     std::string           api_key;
     std::filesystem::path api_key_file;
     bool                  enable_dev_reconfigure = false;
@@ -138,6 +139,8 @@ void print_usage() {
         << "  --no-graphs                Disable static HIP Graph capture\n"
         << "  --tp <N>                   Physical N-GPU tensor parallel (1..N, overrides Autopilot)\n"
         << "  --tp-same-gpu [N]          Virtual N-rank TP on 1 GPU (default N=2)\n"
+        << "  --tp-draft-shard <m>       TP-shard multi-layer drafters: auto | on | off (default: auto, n_layers>=3)\n"
+        << "  --no-tp-draft-shard        Disable TP drafter sharding (Rank-0-only kill switch)\n"
         << "  --tp-q8-prefill-threshold <T> Token threshold for Q8 prefill AllReduce (default: 64, 0=off)\n"
         << "  --api-key <key>            Require API key (Bearer or x-api-key)\n"
         << "  --api-key-file <path>      Live-watched file of named API keys\n"
@@ -308,6 +311,17 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.tp_q8_prefill_threshold = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--tp-draft-shard") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto m = core::parse_tp_draft_shard_mode(*v);
+            if (!m.has_value()) {
+                err = "invalid --tp-draft-shard mode: " + std::string(*v) + " (expected auto|on|off)";
+                return false;
+            }
+            opts.tp_draft_shard_mode = *m;
+        } else if (arg == "--no-tp-draft-shard") {
+            opts.tp_draft_shard_mode = core::TpDraftShardMode::Off;
         } else if (arg == "--api-key") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -875,13 +889,36 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     }
 
     uint64_t drafter_dyn_bytes = 0u;
+    bool     use_tp_draft_shard = false;
     if (!draft_path.empty()) {
         auto dspec = engine::spec::read_dflash2_spec(draft_path);
         if (!dspec.ok()) {
             return dspec.status();
         }
         lcfg.tap_layers = dspec.value().resolved_tap_layers();
-        auto dyn_est = engine::spec::DFlash2Drafter::estimate_required_dynamic_pool_bytes(draft_path);
+        if (lcfg.world.world_size >= 2u) {
+            core::TpDraftShardMode mode = core::TpDraftShardMode::Auto;
+            if (base_opts.tp_draft_shard_mode.has_value()) {
+                mode = *base_opts.tp_draft_shard_mode;
+            } else if (auto v = env.get("VALINOR_TP_DRAFT_SHARD"); v.has_value()) {
+                if (auto pm = core::parse_tp_draft_shard_mode(*v); pm.has_value()) {
+                    mode = *pm;
+                }
+            }
+            if (mode == core::TpDraftShardMode::On) {
+                use_tp_draft_shard = true;
+            } else if (mode == core::TpDraftShardMode::Off) {
+                use_tp_draft_shard = false;
+            } else if (active_plan.has_value() &&
+                       static_cast<uint32_t>(active_plan->world_size) == lcfg.world.world_size) {
+                use_tp_draft_shard = active_plan->tp_draft_shard;
+            } else {
+                use_tp_draft_shard = core::should_auto_tp_shard_drafter(
+                    lcfg.world.world_size, dspec.value().n_layers);
+            }
+        }
+        auto dyn_est = engine::spec::DFlash2Drafter::estimate_required_dynamic_pool_bytes(
+            draft_path, lcfg.world.world_size, use_tp_draft_shard);
         if (!dyn_est.ok()) {
             return dyn_est.status();
         }
@@ -899,7 +936,12 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             (raw_layer_b + pad_b + lcfg.world.world_size - 1u) / std::max<uint32_t>(1u, lcfg.world.world_size);
         staging_2slot_bytes = 2ull * ((per_rank_b + 255ull) & ~255ull) + (2ull << 20u);
     }
-    lcfg.dynamic_pool_bytes = std::max<uint64_t>(lcfg.dynamic_pool_bytes, drafter_dyn_bytes + staging_2slot_bytes);
+    if (!use_tp_draft_shard && lcfg.world.world_size >= 2u && drafter_dyn_bytes > 0u) {
+        lcfg.dynamic_pool_bytes             = std::max<uint64_t>(lcfg.dynamic_pool_bytes, staging_2slot_bytes);
+        lcfg.rank0_dynamic_pool_extra_bytes += drafter_dyn_bytes;
+    } else {
+        lcfg.dynamic_pool_bytes = std::max<uint64_t>(lcfg.dynamic_pool_bytes, drafter_dyn_bytes + staging_2slot_bytes);
+    }
     if (!mmproj_path.empty() && base_opts.mmproj_offload) {
         auto vis_est = engine::vision::MuseVisionEncoder::estimate_required_dynamic_pool_bytes(mmproj_path);
         if (!vis_est.ok()) {
@@ -914,7 +956,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         if (r0_free > 0u && vis_extra > r0_free / 2u) {
             vis_extra = std::min<uint64_t>(vis_extra, 320ull * 1024ull * 1024ull);
         }
-        lcfg.rank0_dynamic_pool_extra_bytes = vis_extra;
+        lcfg.rank0_dynamic_pool_extra_bytes += vis_extra;
     }
 
     if (auto st = runner->load(lcfg); !st.ok()) {
@@ -976,6 +1018,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             dcfg.shared_lm_head            = muse->shared_lm_head(0u);
             if (muse->world_size() >= 2u) {
                 dcfg.tp_lm_head_ranks.reserve(muse->world_size());
+                dcfg.tp_ranks.reserve(muse->world_size());
                 for (uint32_t r = 0u; r < muse->world_size(); ++r) {
                     engine::spec::DFlash2TpLmHeadRank tr{};
                     tr.device_id    = muse->rank_device_id(r);
@@ -983,7 +1026,21 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                     tr.vocab_offset = muse->shared_lm_head_vocab_offset(r);
                     tr.stream       = &muse->rank_stream(r);
                     dcfg.tp_lm_head_ranks.push_back(tr);
+
+                    engine::spec::DFlash2TpRankConfig rk{};
+                    rk.rank                = r;
+                    rk.device_id           = muse->rank_device_id(r);
+                    rk.vram_arena          = &muse->rank_arena(r);
+                    rk.shared_token_embd   = muse->shared_token_embd(r);
+                    rk.shared_lm_head      = muse->shared_lm_head(r);
+                    rk.vocab_offset        = muse->shared_lm_head_vocab_offset(r);
+                    rk.stream              = &muse->rank_stream(r);
+                    rk.tap_bufs_dev        = muse->tap_buffers_dev(r);
+                    rk.header_tap_bufs_dev = muse->header_tap_buffers_dev(r);
+                    dcfg.tp_ranks.push_back(std::move(rk));
                 }
+                dcfg.tp_world      = &muse->tp_world();
+                dcfg.tp_shard_body = use_tp_draft_shard;
             }
             dcfg.lm_logit_scale            = 1.0f;
             dcfg.lm_logit_softcap          = 0.0f;

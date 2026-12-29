@@ -47,10 +47,13 @@ core::Status DenseFfnBlock::forward_local(
     size_t gemm_scratch_bytes,
     ILoRAHook* lora_hook,
     uint32_t split_k_override,
-    bench::RooflineProfiler* profiler) const {
+    bench::RooflineProfiler* profiler,
+    const kernels::GemmPeerPushF16* peer_push_f16,
+    const kernels::GemmPeerPushQ8* peer_push_q8) const {
     return forward_local_with_weights(
         stream, weights_, x_norm_f16, ffn_hidden_f16, out_partial_f32,
-        T, gemm_scratch, gemm_scratch_bytes, lora_hook, split_k_override, profiler);
+        T, gemm_scratch, gemm_scratch_bytes, lora_hook, split_k_override, profiler,
+        peer_push_f16, peer_push_q8);
 }
 
 core::Status DenseFfnBlock::forward_local_with_weights(
@@ -64,7 +67,9 @@ core::Status DenseFfnBlock::forward_local_with_weights(
     size_t gemm_scratch_bytes,
     ILoRAHook* lora_hook,
     uint32_t split_k_override,
-    bench::RooflineProfiler* profiler) const {
+    bench::RooflineProfiler* profiler,
+    const kernels::GemmPeerPushF16* peer_push_f16,
+    const kernels::GemmPeerPushQ8* peer_push_q8) const {
     if (cfg_.hidden_size == 0u) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "DenseFfnBlock: hidden_size must be > 0");
     }
@@ -122,21 +127,51 @@ core::Status DenseFfnBlock::forward_local_with_weights(
         }
     }
 
-    // 2. Row-parallel W_down -> FP32 partial
+    // 2. Row-parallel W_down -> FP32 partial (with optional fused BAR1 P2P epilogue!)
     {
         bench::RooflineProfiler::ScopedGpuPhase prof(
             profiler, stream, bench::Phase::Gemm, w.W_down.total_bytes());
-        if (auto st = kernels::gemm_f16_in_f32_out(
-                stream,
-                w.W_down,
-                ffn_hidden_f16,
-                out_partial_f32,
-                T,
-                gemm_scratch,
-                gemm_scratch_bytes,
-                false,
-                split_k_override); !st.ok()) {
-            return st;
+        if (lora_hook == nullptr && peer_push_f16 != nullptr) {
+            if (auto st = kernels::gemm_f16_in_f32_out_peer_push_f16(
+                    stream,
+                    w.W_down,
+                    ffn_hidden_f16,
+                    out_partial_f32,
+                    T,
+                    gemm_scratch,
+                    gemm_scratch_bytes,
+                    *peer_push_f16,
+                    false,
+                    split_k_override); !st.ok()) {
+                return st;
+            }
+        } else if (lora_hook == nullptr && peer_push_q8 != nullptr) {
+            if (auto st = kernels::gemm_f16_in_f32_out_peer_push_q8(
+                    stream,
+                    w.W_down,
+                    ffn_hidden_f16,
+                    out_partial_f32,
+                    T,
+                    gemm_scratch,
+                    gemm_scratch_bytes,
+                    *peer_push_q8,
+                    false,
+                    split_k_override); !st.ok()) {
+                return st;
+            }
+        } else {
+            if (auto st = kernels::gemm_f16_in_f32_out(
+                    stream,
+                    w.W_down,
+                    ffn_hidden_f16,
+                    out_partial_f32,
+                    T,
+                    gemm_scratch,
+                    gemm_scratch_bytes,
+                    false,
+                    split_k_override); !st.ok()) {
+                return st;
+            }
         }
     }
 

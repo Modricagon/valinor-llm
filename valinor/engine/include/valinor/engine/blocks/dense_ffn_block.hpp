@@ -51,7 +51,9 @@ public:
         size_t gemm_scratch_bytes,
         ILoRAHook* lora_hook = nullptr,
         uint32_t split_k_override = 0,
-        bench::RooflineProfiler* profiler = nullptr) const;
+        bench::RooflineProfiler* profiler = nullptr,
+        const kernels::GemmPeerPushF16* peer_push_f16 = nullptr,
+        const kernels::GemmPeerPushQ8* peer_push_q8 = nullptr) const;
 
     [[nodiscard]] core::Status forward_local_with_weights(
         const runtime::HipStream& stream,
@@ -64,7 +66,9 @@ public:
         size_t gemm_scratch_bytes,
         ILoRAHook* lora_hook = nullptr,
         uint32_t split_k_override = 0,
-        bench::RooflineProfiler* profiler = nullptr) const;
+        bench::RooflineProfiler* profiler = nullptr,
+        const kernels::GemmPeerPushF16* peer_push_f16 = nullptr,
+        const kernels::GemmPeerPushQ8* peer_push_q8 = nullptr) const;
 
     [[nodiscard]] static core::Status allreduce_output(
         runtime::TpWorld& tp_world,

@@ -50,7 +50,8 @@ public:
         const int8_t* delta_local_q8 = nullptr,
         const uint16_t* delta_local_q8_scales = nullptr,
         const int8_t* delta_peer_q8 = nullptr,
-        const uint16_t* delta_peer_q8_scales = nullptr) const;
+        const uint16_t* delta_peer_q8_scales = nullptr,
+        bool local_delta_is_f16 = false) const;
 
     // Standalone FP32 -> FP16 RMSNorm using pre_norm_w_f32.
     [[nodiscard]] core::Status forward_rmsnorm_to_f16(

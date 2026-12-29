@@ -99,6 +99,7 @@ bool AutoTuneCandidate::operator==(const AutoTuneCandidate& o) const noexcept {
         suffix_lookup_depth != o.suffix_lookup_depth ||
         gemm_split_k != o.gemm_split_k ||
         tp_q8_prefill_threshold != o.tp_q8_prefill_threshold ||
+        tp_draft_shard != o.tp_draft_shard ||
         !approx_eq(tree_alpha, o.tree_alpha) ||
         !approx_eq(tree_min_p, o.tree_min_p) ||
         shard_weights.size() != o.shard_weights.size()) {
@@ -122,6 +123,7 @@ std::string AutoTuneCandidate::compact_label() const {
         << " sk=" << gemm_split_k;
     if (shard_weights.size() >= 2u) {
         oss << " q8tp=" << tp_q8_prefill_threshold;
+        oss << " tdraft=" << (tp_draft_shard ? "on" : "off");
         oss << " tp=[";
         for (size_t i = 0u; i < shard_weights.size(); ++i) {
             if (i > 0u) oss << ',';
@@ -152,6 +154,9 @@ core::TunedProfile build_tuned_profile(
     }
     if (cfg.world_size >= 2u) {
         prof.tp_q8_prefill_threshold = winner.candidate.tp_q8_prefill_threshold;
+        if (cfg.has_drafter && cfg.drafter_n_layers >= core::kTpDraftShardMinLayers) {
+            prof.tp_draft_shard = winner.candidate.tp_draft_shard;
+        }
         if (winner.candidate.shard_weights.size() == cfg.world_size) {
             prof.shard_weights = winner.candidate.shard_weights;
         }
@@ -377,6 +382,19 @@ core::Result<AutoTuneReport> run_auto_tune(
             q8_cands.push_back(std::move(c));
         }
         sweep_axis("tp_q8_prefill_threshold", q8_cands);
+
+        if (cfg.has_drafter && cfg.drafter_n_layers >= core::kTpDraftShardMinLayers) {
+            const std::vector<bool> td_grid = !cfg.grid_tp_draft_shard.empty()
+                                                  ? cfg.grid_tp_draft_shard
+                                                  : std::vector<bool>{false, true};
+            std::vector<AutoTuneCandidate> td_cands;
+            for (bool sh : td_grid) {
+                auto c = best.candidate;
+                c.tp_draft_shard = sh;
+                td_cands.push_back(std::move(c));
+            }
+            sweep_axis("tp_draft_shard", td_cands);
+        }
     }
 
     // Compute per-trial speedup vs baseline and sort ranked report
@@ -503,6 +521,7 @@ std::string auto_tune_report_to_json(const AutoTuneReport& r) {
                 {"suffix_lookup_depth", t.candidate.suffix_lookup_depth},
                 {"gemm_split_k", t.candidate.gemm_split_k},
                 {"tp_q8_prefill_threshold", t.candidate.tp_q8_prefill_threshold},
+                {"tp_draft_shard", t.candidate.tp_draft_shard},
                 {"shard_weights", t.candidate.shard_weights},
             }},
         };

@@ -157,6 +157,9 @@ public:
 
     [[nodiscard]] const void* tap_buffer_dev(uint32_t rank, uint32_t tap_index) const noexcept;
     [[nodiscard]] std::vector<const void*> tap_buffers_dev(uint32_t rank) const;
+    [[nodiscard]] std::vector<const void*> header_tap_buffers_dev(uint32_t rank) const;
+    [[nodiscard]] runtime::TpWorld&        tp_world() noexcept { return tp_world_; }
+    [[nodiscard]] const runtime::TpWorld&  tp_world() const noexcept { return tp_world_; }
     [[nodiscard]] uint32_t num_tap_layers() const noexcept { return static_cast<uint32_t>(tap_layer_to_slot_.size()); }
     [[nodiscard]] const kernels::WeightTensor& shared_lm_head(uint32_t rank) const noexcept;
     [[nodiscard]] uint32_t                     shared_lm_head_vocab_offset(uint32_t rank) const noexcept {

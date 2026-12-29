@@ -10,6 +10,7 @@
 #include "valinor/engine/runtime/graph_cache.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
 #include "valinor/engine/runtime/step_params.hpp"
+#include "valinor/engine/runtime/tp_world.hpp"
 #include "valinor/engine/runtime/vram_allocator.hpp"
 #include "valinor/engine/spec/tree_builder.hpp"
 
@@ -76,17 +77,27 @@ struct DFlash2Spec {
 // 2. Clean-Room DFlash2 GPU Kernel Launchers & FP64 CPU References (Layer 2 Testable)
 // ---------------------------------------------------------------------------
 struct DFlash2DynConvParams {
-    const float* stream0_f32    = nullptr; // [B, H] FP32 (e.g. residual stream)
-    const void*  stream0_f16    = nullptr; // Optional [B, H] FP16 stream0 input (takes precedence over stream0_f32)
-    const float* stream1_f32    = nullptr; // Optional [B, H] FP32 (e.g. attn/ffn branch output)
-    const float* conv_base_f32  = nullptr; // [2, 2, H] FP32 static base weights [stream][tap][c]
-    const float* conv_delta_f32 = nullptr; // [B, 4 * n_groups] FP32 dynamic group deltas
-    float*       out_f32        = nullptr; // [B, H] FP32 output (must not alias inputs)
-    void*        out_f16        = nullptr; // Optional [B, H] FP16 output
-    uint32_t     B              = 0u;      // Block length (e.g. 16)
-    uint32_t     H              = 0u;      // Hidden dim
-    uint32_t     group_size     = 16u;
-    uint32_t     stream_mode    = 2u;      // 0 = stream0 only, 1 = stream1 only, 2 = stream0 + stream1
+    const float*               stream0_f32          = nullptr; // [B, H] FP32 (e.g. residual stream)
+    const void*                stream0_f16          = nullptr; // Optional [B, H] FP16 stream0 input (takes precedence over stream0_f32)
+    const float*               stream1_f32          = nullptr; // Optional [B, H] FP32 (e.g. attn/ffn branch output)
+    const void*                stream1_local_f16    = nullptr; // Optional [B, H] FP16 local partial (fused TP=2 BAR1 P2P!)
+    const void*                stream1_peer_f16     = nullptr; // Optional [B, H] FP16 peer partial from BAR1 inbox
+    const float*               conv_base_f32        = nullptr; // [2, 2, H] FP32 static base weights [stream][tap][c]
+    const float*               conv_delta_f32       = nullptr; // [B, 4 * n_groups] FP32 dynamic group deltas
+    const void*                delta_lo_f16         = nullptr; // Optional [B, delta_lo_cols] FP16 row-sharded conv_delta lo half
+    const void*                delta_hi_f16         = nullptr; // Optional [B, 4*n_groups - delta_lo_cols] FP16 row-sharded hi half
+    float*                     delta_merged_out_f32 = nullptr; // Optional [B, 4 * n_groups] FP32 merged deltas for subsequent stream_mode==1
+    float*                     out_f32              = nullptr; // [B, H] FP32 output (must not alias inputs)
+    void*                      out_f16              = nullptr; // Optional [B, H] FP16 output
+    const uint64_t*            wait_signal_dev      = nullptr; // Optional uncached BAR1 peer signal to acquire-wait before reading peer
+    const runtime::StepParams* step_params_dev      = nullptr; // Optional StepParams providing step_seq for BAR1 signal wait
+    uint32_t                   wait_phase_id        = 0u;      // Phase ID paired with step_params_dev->step_seq (<< 12u)
+    uint32_t                   delta_lo_cols        = 0u;      // Row split point between delta_lo_f16 and delta_hi_f16
+    uint32_t                   B                    = 0u;      // Block length (e.g. 16)
+    uint32_t                   H                    = 0u;      // Hidden dim
+    uint32_t                   group_size           = 16u;
+    uint32_t                   stream_mode          = 2u;      // 0 = stream0 only, 1 = stream1 only, 2 = stream0 + stream1
+    bool                       peer_first_order     = false;   // true on Rank 1 => peer + local (bit-identical r0 == r1!)
 };
 
 #if !defined(__HIP_DEVICE_COMPILE__)
@@ -148,6 +159,18 @@ struct DFlash2TpLmHeadRank {
     const runtime::HipStream* stream       = nullptr;
 };
 
+struct DFlash2TpRankConfig {
+    uint32_t                  rank          = 0u;
+    int                       device_id     = 0;
+    runtime::VramArena*       vram_arena    = nullptr;
+    kernels::WeightTensor     shared_token_embd{};
+    kernels::WeightTensor     shared_lm_head{};
+    uint32_t                  vocab_offset  = 0u;
+    const runtime::HipStream* stream        = nullptr;
+    std::vector<const void*>  tap_bufs_dev;
+    std::vector<const void*>  header_tap_bufs_dev;
+};
+
 struct DFlash2LoadConfig {
     std::filesystem::path   draft_path;
     int                     device_id                  = 0;
@@ -155,6 +178,9 @@ struct DFlash2LoadConfig {
     kernels::WeightTensor   shared_token_embd{};                  // Borrowed target token_embd.weight (0 MiB dup VRAM!)
     kernels::WeightTensor   shared_lm_head{};                     // Borrowed target output.weight (0 MiB dup VRAM!)
     std::vector<DFlash2TpLmHeadRank> tp_lm_head_ranks;            // Optional multi-rank split-row LM head for TP>=2!
+    bool                    tp_shard_body              = false;   // Optional TP-sharded multi-layer drafter body across N ranks
+    runtime::TpWorld*       tp_world                   = nullptr; // Borrowed target TpWorld when tp_shard_body == true
+    std::vector<DFlash2TpRankConfig> tp_ranks;                    // Per-rank arenas, streams, shared embeddings/LM head & tap buffers
     float                   lm_logit_scale             = 1.0f;
     float                   lm_logit_softcap           = 0.0f;
     bool                    selector_codebooks_in_vram = false;   // Default false: 0 MiB VRAM via HipPinnedBuffer!
@@ -186,9 +212,12 @@ public:
     DFlash2Drafter(const DFlash2Drafter&) = delete;
     DFlash2Drafter& operator=(const DFlash2Drafter&) = delete;
 
-    // Estimates exact DynamicPool bytes needed for weights + workspace slabs (for sizing target's arena).
+    // Estimates exact per-rank DynamicPool bytes needed for weights + workspace slabs (for sizing target's arena).
+    // When tp_shard == true && world_size >= 2, returns the conservative per-rank sharded footprint.
     [[nodiscard]] static core::Result<uint64_t> estimate_required_dynamic_pool_bytes(
-        const std::filesystem::path& draft_path);
+        const std::filesystem::path& draft_path,
+        uint32_t world_size = 1u,
+        bool tp_shard = false);
 
     [[nodiscard]] core::Status load(const DFlash2LoadConfig& cfg);
 
@@ -237,6 +266,8 @@ public:
     [[nodiscard]] DFlash2Stats       stats() const noexcept;
     [[nodiscard]] bool               loaded() const noexcept { return loaded_; }
     [[nodiscard]] uint32_t           context_len() const noexcept { return ctx_len_; }
+    [[nodiscard]] bool               is_tp_sharded() const noexcept { return tp_shard_active_; }
+    [[nodiscard]] uint32_t           tp_world_size() const noexcept { return tp_shard_active_ ? tp_world_size_ : 1u; }
 
 private:
     struct TensorSpan {
@@ -289,9 +320,120 @@ private:
         void*                 v_pool_dev      = nullptr;
     };
 
+    struct TpShardRank {
+        uint32_t                      rank                  = 0u;
+        int                           device_id             = 0;
+        runtime::VramArena            owned_arena{};
+        runtime::VramArena*           active_arena          = nullptr;
+        const runtime::HipStream*     stream                = nullptr;
+        kernels::WeightTensor         shared_token_embd{};
+        kernels::WeightTensor         shared_lm_head{};
+        uint32_t                      vocab_offset          = 0u;
+        std::vector<const void*>      tap_bufs_dev;
+        std::vector<const void*>      header_tap_bufs_dev;
+
+        runtime::ShardRange           fc_col_shard{};
+        runtime::RankKvHeadAssignment kv_assign{};
+        runtime::ShardRange           ffn_shard{};
+        runtime::ShardRange           conv_row_shard{};
+        runtime::ShardRange           standalone_head_shard{};
+
+        runtime::DynamicLease         weights_lease{};
+        runtime::DynamicLease         workspace_lease{};
+        runtime::HipPinnedBuffer      weights_shadow_pinned{};
+        uint64_t                      weights_slab_bytes    = 0u;
+        uint64_t                      workspace_slab_bytes  = 0u;
+
+        TensorSpan                    fc_span{};
+        uint64_t                      enc_output_norm_off   = 0u;
+        uint64_t                      output_norm_off       = 0u;
+        TensorSpan                    selector_hidden_span{};
+        TensorSpan                    standalone_embd_span{};
+        TensorSpan                    standalone_head_span{};
+        std::vector<LayerLayout>      layer_layouts;
+
+        kernels::WeightTensor         W_fc{};
+        const float*                  enc_output_norm_w     = nullptr;
+        const float*                  output_norm_w         = nullptr;
+        kernels::WeightTensor         W_selector_hidden{};
+        kernels::WeightTensor         W_embd_active{};
+        kernels::WeightTensor         W_lm_head_active{};
+        std::vector<LayerRuntimePtrs> layers;
+
+        uint64_t                      kv_pool_bytes_per_layer = 0u;
+        int32_t*                      bt_dev                  = nullptr;
+        int32_t*                      block_tokens_dev        = nullptr;
+        int32_t*                      ingest_slots_dev        = nullptr;
+        void*                         concat_taps_f16         = nullptr;
+        float*                        ctx_f32                 = nullptr;
+        void*                         ctx_norm_f16            = nullptr;
+        float*                        res_a_f32               = nullptr;
+        float*                        res_b_f32               = nullptr;
+        void*                         h_norm_f16              = nullptr;
+        void*                         h_conv_f16              = nullptr;
+        void*                         q_f16                   = nullptr;
+        void*                         k_f16                   = nullptr;
+        void*                         v_f16                   = nullptr;
+        void*                         attn_out_f16            = nullptr;
+        float*                        branch_f32              = nullptr;
+        void*                         ffn_hidden_f16          = nullptr;
+        float*                        conv_delta_f32          = nullptr;
+        float*                        conv_delta_local_f32    = nullptr;
+        float*                        draft_logits_f32        = nullptr;
+        float*                        selector_proj_f32       = nullptr;
+        void*                         gemm_scratch            = nullptr;
+        size_t                        gemm_scratch_b          = 0u;
+        void*                         fa2_scratch             = nullptr;
+        size_t                        fa2_scratch_b           = 0u;
+        void*                         vtopk_scratch           = nullptr;
+        size_t                        vtopk_scratch_b         = 0u;
+
+        runtime::StepParamsBuffer     step_params{};
+        runtime::StepParamsBuffer     ingest_step_params{};
+        runtime::HipPinnedBuffer      ingest_meta_pinned{};
+        runtime::GraphCache           graph_cache{};
+
+        // Persistent uncached BAR1 P2P buffers (allocated only for physical TP=2 P2P, < 0.9 MiB/rank)
+        runtime::HipDeviceBuffer      draft_peer_inbox_buf[2]{};
+        runtime::HipDeviceBuffer      ingest_peer_inbox_buf[2]{};
+        runtime::HipDeviceBuffer      peer_signal_buf{};
+        uint64_t*                     draft_signal_dev   = nullptr;
+        uint32_t*                     draft_counter_dev  = nullptr;
+        uint64_t*                     ingest_signal_dev  = nullptr;
+        uint32_t*                     ingest_counter_dev = nullptr;
+    };
+
     void bind_weight_pointers(uint8_t* base) noexcept;
     void bind_workspace_pointers(uint8_t* base) noexcept;
+    void bind_tp_rank_weight_pointers(TpShardRank& rk, uint8_t* base) noexcept;
+    void bind_tp_rank_workspace_pointers(TpShardRank& rk, uint8_t* base) noexcept;
     [[nodiscard]] core::Status init_workspace_static_tables(const runtime::HipStream* stream_opt);
+    [[nodiscard]] core::Status init_tp_rank_static_tables(TpShardRank& rk, const runtime::HipStream* stream_opt);
+    [[nodiscard]] core::Status load_tp_sharded(const core::GgufShardedModel& gguf, const core::IFileSystem& io);
+    [[nodiscard]] core::Status ingest_taps_tp_sharded(
+        const runtime::HipStream& stream,
+        const void* const* tap_ptrs_dev,
+        uint32_t n_taps,
+        uint32_t n_tokens,
+        const int32_t* accepted_slots_opt);
+    [[nodiscard]] core::Status record_tp_ingest_rank_p2p(
+        uint32_t r,
+        runtime::HipStream& stream,
+        const uint16_t* const* tap_table_dev,
+        const int32_t* slots_dev,
+        const runtime::StepParams* sp_dev,
+        uint32_t chunk,
+        uint32_t inbox_slot);
+    [[nodiscard]] core::Status propose_tree_tp_sharded(
+        const runtime::HipStream& stream,
+        int32_t anchor_token,
+        uint32_t B);
+    [[nodiscard]] core::Status record_tp2_p2p_draft_rank(
+        uint32_t r,
+        runtime::HipStream& stream,
+        uint32_t B,
+        bool short_kv);
+    [[nodiscard]] core::Status run_tp_generic_draft(uint32_t B, bool short_kv);
     [[nodiscard]] core::Status record_ingest_chunk(
         const runtime::HipStream& stream,
         const uint16_t* const* tap_table_dev,
@@ -419,6 +561,18 @@ private:
     runtime::HipEvent             tp_hidden_ready_event_{};
     runtime::HipPinnedBuffer      tp_vtopk_partials_pinned_{};
     runtime::HipPinnedBuffer      tp_vtopk_ptrs_pinned_{};
+
+    // Multi-rank TP-sharded drafter body state (ADR-0011 WP 1C.2, n_layers >= 3)
+    bool                          tp_shard_active_         = false;
+    uint32_t                      tp_world_size_           = 1u;
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    bool                          tp_p2p_active_           = false;
+    bool                          tp_conv_sharded_         = false;
+    uint64_t                      ingest_step_seq_         = 0u;
+    runtime::TpWorld*             tp_world_                = nullptr;
+#endif
+    std::vector<TpShardRank>      tp_ranks_;
+    runtime::HipPinnedBuffer      tp_conv_gather_pinned_{};
 
     uint32_t                      ctx_len_                 = 0u;
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP

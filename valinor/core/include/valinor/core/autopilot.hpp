@@ -92,6 +92,7 @@ struct TunedProfile {
     std::optional<int32_t>       suffix_lookup_depth; // 0 = off, >0 = suffix max draft len
     std::optional<int32_t>       gemm_split_k;        // 0 = auto, >0 = explicit split-K override
     std::optional<int32_t>       tp_q8_prefill_threshold; // 0 = off, >0 = Q8 prefill AllReduce threshold T
+    std::optional<bool>          tp_draft_shard;      // Optional TP-sharded multi-layer drafter preference
     std::optional<int32_t>       moe_tail_skip;
     std::vector<double>          shard_weights;
     std::vector<double>          expert_pcts;
@@ -151,6 +152,7 @@ struct UserOverrides {
     std::optional<int32_t>       suffix_lookup_depth;
     std::optional<int32_t>       gemm_split_k;
     std::optional<int32_t>       tp_q8_prefill_threshold;
+    std::optional<bool>          tp_draft_shard;    // --tp-draft-shard auto|on|off / VALINOR_TP_DRAFT_SHARD
     std::optional<int32_t>       moe_tail_skip;
     std::optional<int32_t>       loop_count;
 
@@ -176,6 +178,7 @@ struct UserOverrides {
     SettingSource src_suffix_depth = SettingSource::Default;
     SettingSource src_gemm_split_k = SettingSource::Default;
     SettingSource src_tp_q8_prefill_threshold = SettingSource::Default;
+    SettingSource src_tp_draft_shard = SettingSource::Default;
     SettingSource src_tail_skip   = SettingSource::Default;
     SettingSource src_parallel    = SettingSource::Default;
     SettingSource src_dense_host_stream = SettingSource::Default;
@@ -250,6 +253,7 @@ struct AutopilotPlan {
     int32_t                          suffix_lookup_depth  = 0;
     int32_t                          gemm_split_k         = 0;
     int32_t                          tp_q8_prefill_threshold = 64;
+    bool                             tp_draft_shard       = false; // True when world_size>=2 & drafter_n_layers>=3 (auto) or forced on
     int32_t                          moe_tail_skip        = 0;
     int32_t                          loop_count           = 1;
     bool                             tuned_profile_applied = false;
@@ -277,6 +281,7 @@ struct AutopilotPlan {
     SettingSource                    src_suffix_depth     = SettingSource::Default;
     SettingSource                    src_gemm_split_k     = SettingSource::Default;
     SettingSource                    src_tp_q8_prefill_threshold = SettingSource::Default;
+    SettingSource                    src_tp_draft_shard   = SettingSource::Default;
     SettingSource                    src_tail_skip        = SettingSource::Default;
     SettingSource                    src_parallel         = SettingSource::Default;
     SettingSource                    src_dense_host_stream = SettingSource::Default;
@@ -288,6 +293,25 @@ struct ParsedTpEnv {
     bool                   enabled = false;
     std::optional<int32_t> explicit_world_size;
 };
+
+enum class TpDraftShardMode : uint8_t {
+    Auto = 0,
+    On   = 1,
+    Off  = 2,
+};
+
+inline constexpr uint32_t kTpDraftShardMinLayers = 3u;
+
+// Unified parser for --tp-draft-shard / VALINOR_TP_DRAFT_SHARD:
+//   - "auto"                         -> TpDraftShardMode::Auto
+//   - "on"  / "1" / "true"  / "yes"  -> TpDraftShardMode::On
+//   - "off" / "0" / "false" / "no"   -> TpDraftShardMode::Off
+[[nodiscard]] std::optional<TpDraftShardMode> parse_tp_draft_shard_mode(std::string_view value) noexcept;
+
+// Default auto-sharding threshold (ADR-0011 §4): shard drafter body across TP ranks when
+// world_size >= 2 and drafter has >= kTpDraftShardMinLayers (3) transformer layers
+// (e.g. 5-layer Muse DFlash2 1.88 GB); 1-layer/2-layer drafters stay Rank-0 only by default.
+[[nodiscard]] bool should_auto_tp_shard_drafter(int32_t world_size, uint32_t drafter_n_layers) noexcept;
 
 // Unified parser for VALINOR_TP across Autopilot, valinor-server, and valinor-engine:
 //   - "0" / "off" / "false" / "no"  -> { enabled = false, explicit_world_size = 1 }

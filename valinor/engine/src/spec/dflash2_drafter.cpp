@@ -20,20 +20,49 @@ namespace valinor::engine::spec {
 namespace {
 
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
-constexpr uint32_t kDFlashGraphTag       = 7701u;
-constexpr uint32_t kDFlashIngestGraphTag = 7702u;
+constexpr uint32_t kDFlashGraphTag         = 7701u;
+constexpr uint32_t kDFlashIngestGraphTag   = 7702u;
+constexpr uint32_t kDFlashTpDraftGraphTag  = 7703u;
+constexpr uint32_t kDFlashTpIngestGraphTag = 7704u;
 #endif
 constexpr uint32_t kMaxIngestTokens = 512u;
 
-uint32_t dflash_wmma_fa2_splits(const DFlash2Spec& sp) noexcept {
+uint32_t dflash_wmma_fa2_splits_for_heads(const DFlash2Spec& sp, uint32_t local_n_head_q) noexcept {
     if (sp.block_size < 8u || sp.block_size > 16u || sp.sliding_window < 256u ||
-        (sp.head_dim != 64u && sp.head_dim != 128u)) {
+        (sp.head_dim != 64u && sp.head_dim != 128u) || local_n_head_q == 0u) {
         return 0u;
     }
     const uint32_t gqa_groups =
-        (sp.n_head_q >= 4u && (sp.n_head_q % 4u) == 0u) ? (sp.n_head_q / 4u) : sp.n_head_q;
+        (local_n_head_q >= 4u && (local_n_head_q % 4u) == 0u) ? (local_n_head_q / 4u) : local_n_head_q;
     const uint32_t desired = (168u + gqa_groups - 1u) / gqa_groups;
     return std::clamp<uint32_t>(desired, 1u, 16u);
+}
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+uint32_t dflash_wmma_fa2_splits(const DFlash2Spec& sp) noexcept {
+    return dflash_wmma_fa2_splits_for_heads(sp, sp.n_head_q);
+}
+#endif
+
+bool is_dflash_col_slice_block_aligned(
+    kernels::QuantId quant,
+    uint32_t col_start,
+    uint32_t col_count) noexcept {
+    const uint32_t bs = kernels::gguf_quant_block_size(quant);
+    if (bs == 0u) {
+        return false;
+    }
+    return (col_start % bs == 0u) && (col_count % bs == 0u);
+}
+
+kernels::QuantId effective_dflash_col_slice_quant(
+    kernels::QuantId quant,
+    uint32_t col_start,
+    uint32_t col_count) noexcept {
+    if (is_dflash_col_slice_block_aligned(quant, col_start, col_count)) {
+        return quant;
+    }
+    return kernels::QuantId::F16;
 }
 
 inline uint64_t align_up_256_u64(uint64_t bytes) noexcept {
@@ -165,6 +194,114 @@ core::Status repack_matrix_into_host_slab(
         rows,
         cols,
         std::span<uint8_t>(dst_slab_ptr, static_cast<size_t>(out_bytes)));
+}
+
+core::Status repack_row_slice_into_host_slab(
+    std::span<const uint8_t> raw_bytes,
+    uint32_t row_start,
+    uint32_t row_end,
+    uint32_t cols,
+    kernels::QuantId quant,
+    uint8_t* dst_slab_ptr) {
+    const uint32_t slice_rows = row_end - row_start;
+    if (slice_rows == 0u) {
+        return core::Status::Ok();
+    }
+    const uint64_t out_bytes = kernels::repacked_matrix_bytes(quant, slice_rows, cols);
+    return kernels::repack_gguf_rows_to_tile32x256(
+        quant,
+        raw_bytes,
+        row_start,
+        row_end,
+        cols,
+        std::span<uint8_t>(dst_slab_ptr, static_cast<size_t>(out_bytes)));
+}
+
+core::Status repack_col_slice_into_host_slab(
+    std::span<const uint8_t> raw_bytes,
+    uint32_t rows,
+    uint32_t col_start,
+    uint32_t col_end,
+    uint32_t total_cols,
+    kernels::QuantId src_quant,
+    uint8_t* dst_slab_ptr,
+    std::vector<uint8_t>& slice_raw_buf) {
+    const uint32_t col_count = col_end - col_start;
+    if (col_count == 0u) {
+        return core::Status::Ok();
+    }
+    const uint64_t         src_row_bytes = kernels::raw_gguf_row_bytes(src_quant, total_cols);
+    const kernels::QuantId eff_quant     = effective_dflash_col_slice_quant(src_quant, col_start, col_count);
+
+    if (eff_quant == src_quant) {
+        const uint32_t bs          = kernels::gguf_quant_block_size(src_quant);
+        const uint32_t bb          = kernels::gguf_quant_block_bytes(src_quant);
+        const uint64_t byte_off    = static_cast<uint64_t>(col_start / bs) * bb;
+        const uint64_t slice_row_b = static_cast<uint64_t>(col_count / bs) * bb;
+        slice_raw_buf.resize(static_cast<size_t>(static_cast<uint64_t>(rows) * slice_row_b));
+        for (uint32_t r = 0u; r < rows; ++r) {
+            std::memcpy(
+                slice_raw_buf.data() + static_cast<size_t>(r) * slice_row_b,
+                raw_bytes.data() + static_cast<size_t>(r) * src_row_bytes + byte_off,
+                static_cast<size_t>(slice_row_b));
+        }
+    } else {
+        if (!kernels::is_quant_compiled(kernels::QuantId::F16)) {
+            return core::Status::Error(
+                core::ErrorCode::UnsupportedFormat,
+                "DFlash2: F16 quant must be compiled for sub-block TP column slicing");
+        }
+        std::vector<float> row_f32(total_cols, 0.0f);
+        const uint64_t slice_row_b = static_cast<uint64_t>(col_count) * sizeof(uint16_t);
+        slice_raw_buf.resize(static_cast<size_t>(static_cast<uint64_t>(rows) * slice_row_b));
+        for (uint32_t r = 0u; r < rows; ++r) {
+            auto row_span = raw_bytes.subspan(
+                static_cast<size_t>(r) * src_row_bytes,
+                static_cast<size_t>(src_row_bytes));
+            if (auto st = kernels::dequantize_gguf_row_f32(src_quant, row_span, total_cols, row_f32); !st.ok()) {
+                return st;
+            }
+            auto* dst_u16 = reinterpret_cast<uint16_t*>(
+                slice_raw_buf.data() + static_cast<size_t>(r) * slice_row_b);
+            for (uint32_t c = 0u; c < col_count; ++c) {
+                dst_u16[c] = kernels::f32_to_f16(row_f32[col_start + c]);
+            }
+        }
+    }
+
+    const uint64_t out_bytes = kernels::repacked_matrix_bytes(eff_quant, rows, col_count);
+    return kernels::repack_gguf_rows_to_tile32x256(
+        eff_quant,
+        slice_raw_buf,
+        0u,
+        rows,
+        col_count,
+        std::span<uint8_t>(dst_slab_ptr, static_cast<size_t>(out_bytes)));
+}
+
+core::Status decode_norm_bytes_to_f32(
+    const core::GgufTensorInfo& info,
+    std::span<const uint8_t> raw_buf,
+    uint32_t expected_len,
+    float* dst_f32) {
+    if (info.quant_type == core::GgufQuantType::F32) {
+        std::memcpy(dst_f32, raw_buf.data(), static_cast<size_t>(expected_len) * sizeof(float));
+    } else if (info.quant_type == core::GgufQuantType::F16) {
+        const auto* src = reinterpret_cast<const uint16_t*>(raw_buf.data());
+        for (uint32_t i = 0u; i < expected_len; ++i) {
+            dst_f32[i] = kernels::f16_to_f32(src[i]);
+        }
+    } else if (info.quant_type == core::GgufQuantType::BF16) {
+        const auto* src = reinterpret_cast<const uint16_t*>(raw_buf.data());
+        for (uint32_t i = 0u; i < expected_len; ++i) {
+            dst_f32[i] = kernels::bf16_to_f32(src[i]);
+        }
+    } else {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "DFlash2: unsupported norm dtype on " + info.name);
+    }
+    return core::Status::Ok();
 }
 
 #endif // VALINOR_HAS_HIP
@@ -380,7 +517,10 @@ core::Status launch_dflash2_dyn_conv(
     if (params.group_size == 0u || (params.H % params.group_size) != 0u || params.stream_mode > 2u) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_dflash2_dyn_conv: invalid geometry");
     }
-    if (params.conv_base_f32 == nullptr || params.conv_delta_f32 == nullptr ||
+    const bool has_delta =
+        (params.conv_delta_f32 != nullptr) ||
+        (params.delta_lo_f16 != nullptr && params.delta_hi_f16 != nullptr);
+    if (params.conv_base_f32 == nullptr || !has_delta ||
         (params.out_f32 == nullptr && params.out_f16 == nullptr)) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_dflash2_dyn_conv: null required pointer");
     }
@@ -388,7 +528,10 @@ core::Status launch_dflash2_dyn_conv(
         params.stream0_f32 == nullptr && params.stream0_f16 == nullptr) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_dflash2_dyn_conv: null stream0");
     }
-    if ((params.stream_mode == 1u || params.stream_mode == 2u) && params.stream1_f32 == nullptr) {
+    const bool has_stream1 =
+        (params.stream1_f32 != nullptr) ||
+        (params.stream1_local_f16 != nullptr && params.stream1_peer_f16 != nullptr);
+    if ((params.stream_mode == 1u || params.stream_mode == 2u) && !has_stream1) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_dflash2_dyn_conv: null stream1");
     }
     return detail::hip_launch_dflash2_dyn_conv(stream, params);
@@ -501,7 +644,9 @@ core::Status launch_dflash2_selector_score(
 // DFlash2Drafter Implementation
 // ---------------------------------------------------------------------------
 core::Result<uint64_t> DFlash2Drafter::estimate_required_dynamic_pool_bytes(
-    const std::filesystem::path& draft_path) {
+    const std::filesystem::path& draft_path,
+    uint32_t world_size,
+    bool tp_shard) {
     core::RealFileSystem io;
     core::GgufReadOptions opts{};
     opts.skip_large_arrays      = true;
@@ -518,17 +663,68 @@ core::Result<uint64_t> DFlash2Drafter::estimate_required_dynamic_pool_bytes(
     }
     const auto& sp = spec_res.value();
 
+    const bool do_shard = tp_shard && (world_size >= 2u) && (sp.n_head_q >= world_size);
     const uint32_t H       = sp.hidden_size;
     const uint32_t FFN     = sp.ffn_size;
-    const uint32_t Q_DIM   = sp.n_head_q * sp.head_dim;
-    const uint32_t KV_DIM  = sp.n_head_kv * sp.head_dim;
     const uint32_t B       = sp.block_size;
     const uint32_t n_taps  = static_cast<uint32_t>(sp.target_layers.size());
     const uint32_t n_grp   = sp.n_conv_groups();
     const uint32_t swa_ring = sp.swa_ring_blocks();
 
+    uint32_t local_q_heads  = sp.n_head_q;
+    uint32_t local_kv_heads = sp.n_head_kv;
+    uint32_t local_ffn      = FFN;
+    uint32_t local_fc_cols  = n_taps * H;
+    uint32_t local_conv_rows = 4u * n_grp;
+    uint32_t fc_col_start   = 0u;
+    uint32_t ffn_col_start  = 0u;
+    uint32_t q_col_start    = 0u;
+    if (do_shard) {
+        const std::vector<double> eq_w(world_size, 1.0 / static_cast<double>(world_size));
+        auto kv_map = runtime::compute_kv_head_mapping(sp.n_head_q, sp.n_head_kv, world_size);
+        if (kv_map.ok()) {
+            local_q_heads  = 0u;
+            local_kv_heads = 0u;
+            for (const auto& rk : kv_map.value().ranks) {
+                local_q_heads  = std::max(local_q_heads, rk.q_head_count);
+                local_kv_heads = std::max(local_kv_heads, rk.kv_head_count);
+            }
+        }
+        const uint32_t fc_align = (n_taps * H >= 256u * world_size) ? 256u : 1u;
+        if (auto fs = runtime::compute_calibrated_shards(n_taps * H, fc_align, eq_w); fs.ok()) {
+            local_fc_cols = 0u;
+            for (const auto& sr : fs.value()) {
+                if (sr.count() > local_fc_cols) {
+                    local_fc_cols = static_cast<uint32_t>(sr.count());
+                    fc_col_start  = static_cast<uint32_t>(sr.start);
+                }
+            }
+        }
+        const uint32_t ffn_align = (FFN >= 256u * world_size) ? 256u : 32u;
+        if (auto ffs = runtime::compute_calibrated_shards(FFN, ffn_align, eq_w); ffs.ok()) {
+            local_ffn = 0u;
+            for (const auto& sr : ffs.value()) {
+                if (sr.count() > local_ffn) {
+                    local_ffn     = static_cast<uint32_t>(sr.count());
+                    ffn_col_start = static_cast<uint32_t>(sr.start);
+                }
+            }
+        }
+        if (4u * n_grp >= 32u * world_size) {
+            if (auto cs = runtime::compute_calibrated_shards(4u * n_grp, 32u, eq_w); cs.ok()) {
+                local_conv_rows = 0u;
+                for (const auto& sr : cs.value()) {
+                    local_conv_rows = std::max<uint32_t>(local_conv_rows, static_cast<uint32_t>(sr.count()));
+                }
+            }
+        }
+    }
+    const uint32_t Q_DIM  = local_q_heads * sp.head_dim;
+    const uint32_t KV_DIM = local_kv_heads * sp.head_dim;
+
     uint64_t w_bytes = 0u;
-    auto add_mat_bytes = [&](std::string_view name, uint32_t rows, uint32_t cols, bool required) -> core::Status {
+    auto add_mat_bytes = [&](std::string_view name, uint32_t rows, uint32_t cols, bool required,
+                             bool col_sliced = false, uint32_t col_start = 0u) -> core::Status {
         const auto* ti = gguf.find_tensor(name);
         if (ti == nullptr) {
             if (required) {
@@ -536,15 +732,18 @@ core::Result<uint64_t> DFlash2Drafter::estimate_required_dynamic_pool_bytes(
             }
             return core::Status::Ok();
         }
-        const auto q = kernels::quant_id_from_gguf(ti->quant_type);
+        auto q = kernels::quant_id_from_gguf(ti->quant_type);
         if (!kernels::is_implemented_quant(q)) {
             return core::Status::Error(core::ErrorCode::UnsupportedFormat, "DFlash2 unsupported quant on " + std::string(name));
+        }
+        if (col_sliced) {
+            q = effective_dflash_col_slice_quant(q, col_start, cols);
         }
         w_bytes += align_up_256_u64(kernels::repacked_matrix_bytes(q, rows, cols));
         return core::Status::Ok();
     };
 
-    if (auto st = add_mat_bytes("fc.weight", H, n_taps * H, true); !st.ok()) return st;
+    if (auto st = add_mat_bytes("fc.weight", H, local_fc_cols, true, do_shard, fc_col_start); !st.ok()) return st;
     w_bytes += 2ull * align_up_256_u64(static_cast<uint64_t>(H) * sizeof(float)); // enc.output_norm + output_norm
     if (sp.has_selector) {
         if (auto st = add_mat_bytes("selector_hidden.weight", sp.selector_rank, H, true); !st.ok()) return st;
@@ -556,7 +755,8 @@ core::Result<uint64_t> DFlash2Drafter::estimate_required_dynamic_pool_bytes(
     }
     if (sp.has_standalone_head) {
         const auto* ti = gguf.find_tensor("output.weight");
-        const uint32_t rows = static_cast<uint32_t>(ti->dims[1]);
+        const uint32_t total_rows = static_cast<uint32_t>(ti->dims[1]);
+        const uint32_t rows = do_shard ? ((total_rows + world_size - 1u) / world_size) : total_rows;
         if (auto st = add_mat_bytes("output.weight", rows, H, true); !st.ok()) return st;
     }
 
@@ -568,30 +768,35 @@ core::Result<uint64_t> DFlash2Drafter::estimate_required_dynamic_pool_bytes(
         if (auto st = add_mat_bytes(p + "attn_q.weight", Q_DIM, H, true); !st.ok()) return st;
         if (auto st = add_mat_bytes(p + "attn_k.weight", KV_DIM, H, true); !st.ok()) return st;
         if (auto st = add_mat_bytes(p + "attn_v.weight", KV_DIM, H, true); !st.ok()) return st;
-        if (auto st = add_mat_bytes(p + "attn_output.weight", H, Q_DIM, true); !st.ok()) return st;
-        if (auto st = add_mat_bytes(p + "ffn_gate.weight", FFN, H, true); !st.ok()) return st;
-        if (auto st = add_mat_bytes(p + "ffn_up.weight", FFN, H, true); !st.ok()) return st;
-        if (auto st = add_mat_bytes(p + "ffn_down.weight", H, FFN, true); !st.ok()) return st;
+        if (auto st = add_mat_bytes(p + "attn_output.weight", H, Q_DIM, true, do_shard, q_col_start); !st.ok()) return st;
+        if (auto st = add_mat_bytes(p + "ffn_gate.weight", local_ffn, H, true); !st.ok()) return st;
+        if (auto st = add_mat_bytes(p + "ffn_up.weight", local_ffn, H, true); !st.ok()) return st;
+        if (auto st = add_mat_bytes(p + "ffn_down.weight", H, local_ffn, true, do_shard, ffn_col_start); !st.ok()) return st;
         if (gguf.find_tensor(p + "attn_conv_base") && gguf.find_tensor(p + "attn_conv_proj.weight")) {
             w_bytes += align_up_256_u64(4ull * H * sizeof(float));
-            if (auto st = add_mat_bytes(p + "attn_conv_proj.weight", 4u * n_grp, H, true); !st.ok()) return st;
+            if (auto st = add_mat_bytes(p + "attn_conv_proj.weight", local_conv_rows, H, true); !st.ok()) return st;
         }
         if (gguf.find_tensor(p + "ffn_conv_base") && gguf.find_tensor(p + "ffn_conv_proj.weight")) {
             w_bytes += align_up_256_u64(4ull * H * sizeof(float));
-            if (auto st = add_mat_bytes(p + "ffn_conv_proj.weight", 4u * n_grp, H, true); !st.ok()) return st;
+            if (auto st = add_mat_bytes(p + "ffn_conv_proj.weight", local_conv_rows, H, true); !st.ok()) return st;
         }
+    }
+    if (do_shard) {
+        // 6.25% headroom covers asymmetric mixed-VRAM shard weights cleanly (e.g., 45/55 split).
+        w_bytes += align_up_256_u64(w_bytes / 16ull);
     }
 
     // Workspace slab (paged KV pools + static BT + activation scratch)
     const uint64_t kv_per_layer =
-        kernels::kv_block_bytes(kernels::KvDtype::F16, sp.n_head_kv, sp.head_dim) *
+        kernels::kv_block_bytes(kernels::KvDtype::F16, local_kv_heads, sp.head_dim) *
         static_cast<uint64_t>(swa_ring);
     const uint32_t max_t  = std::max<uint32_t>(B, kMaxIngestTokens);
-    const uint32_t eff_v  = std::max<uint32_t>(sp.vocab_size, 512u);
+    const uint32_t eff_v  = std::max<uint32_t>(
+        do_shard ? ((sp.vocab_size + world_size - 1u) / world_size) : sp.vocab_size, 512u);
 
     const uint32_t dec_t = std::max<uint32_t>(B, 16u);
-    size_t g_scr = kernels::gemm_required_scratch_bytes(H, n_taps * H, dec_t);
-    g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(H, n_taps * H, max_t));
+    size_t g_scr = kernels::gemm_required_scratch_bytes(H, local_fc_cols, dec_t);
+    g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(H, local_fc_cols, max_t));
     g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(KV_DIM, H, dec_t));
     g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(KV_DIM, H, max_t));
     g_scr = std::max(g_scr, kernels::gemm_qkvg_required_scratch_bytes(KV_DIM, KV_DIM, KV_DIM, KV_DIM, H, dec_t));
@@ -603,15 +808,16 @@ core::Result<uint64_t> DFlash2Drafter::estimate_required_dynamic_pool_bytes(
     }
     g_scr = std::max(g_scr, kernels::gemm_qkvg_required_scratch_bytes(Q_DIM, KV_DIM, KV_DIM, 0u, H, B));
     g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(H, Q_DIM, B));
-    g_scr = std::max(g_scr, kernels::gemm_swiglu_required_scratch_bytes(FFN, H, B));
-    g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(H, FFN, B));
-    g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(4u * n_grp, H, B));
+    g_scr = std::max(g_scr, kernels::gemm_swiglu_required_scratch_bytes(local_ffn, H, B));
+    g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(H, local_ffn, B));
+    g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(local_conv_rows, H, B));
     g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(eff_v, H, B));
     if (sp.has_selector) {
         g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(sp.selector_rank, H, B));
     }
     const size_t fa2_scr = kernels::paged_attention_required_scratch_bytes(
-        B, sp.n_head_q, sp.head_dim, sp.sliding_window + B, dflash_wmma_fa2_splits(sp));
+        B, local_q_heads, sp.head_dim, sp.sliding_window + B,
+        dflash_wmma_fa2_splits_for_heads(sp, local_q_heads));
     const size_t vtk_scr = kernels::vtopk_local_required_scratch_bytes(B, eff_v);
 
     uint64_t ws_bytes = 0u;
@@ -619,7 +825,7 @@ core::Result<uint64_t> DFlash2Drafter::estimate_required_dynamic_pool_bytes(
     ws_bytes += align_up_256_u64(static_cast<uint64_t>(swa_ring) * sizeof(int32_t));
     ws_bytes += align_up_256_u64(static_cast<uint64_t>(B) * sizeof(int32_t));
     ws_bytes += align_up_256_u64(static_cast<uint64_t>(kMaxIngestTokens) * sizeof(int32_t));
-    ws_bytes += align_up_256_u64(static_cast<uint64_t>(max_t) * n_taps * H * sizeof(uint16_t));
+    ws_bytes += align_up_256_u64(static_cast<uint64_t>(max_t) * local_fc_cols * sizeof(uint16_t));
     ws_bytes += align_up_256_u64(static_cast<uint64_t>(max_t) * H * sizeof(float));
     ws_bytes += align_up_256_u64(static_cast<uint64_t>(max_t) * H * sizeof(uint16_t));
     ws_bytes += 2ull * align_up_256_u64(static_cast<uint64_t>(B) * H * sizeof(float));
@@ -628,8 +834,11 @@ core::Result<uint64_t> DFlash2Drafter::estimate_required_dynamic_pool_bytes(
     ws_bytes += 2ull * align_up_256_u64(static_cast<uint64_t>(max_t) * KV_DIM * sizeof(uint16_t));
     ws_bytes += align_up_256_u64(static_cast<uint64_t>(B) * Q_DIM * sizeof(uint16_t));
     ws_bytes += align_up_256_u64(static_cast<uint64_t>(B) * H * sizeof(float));
-    ws_bytes += align_up_256_u64(static_cast<uint64_t>(B) * FFN * sizeof(uint16_t));
+    ws_bytes += align_up_256_u64(static_cast<uint64_t>(B) * local_ffn * sizeof(uint16_t));
     ws_bytes += align_up_256_u64(static_cast<uint64_t>(B) * std::max<uint32_t>(4u * n_grp, 1u) * sizeof(float));
+    if (do_shard) {
+        ws_bytes += align_up_256_u64(static_cast<uint64_t>(B) * std::max<uint32_t>(local_conv_rows, 1u) * sizeof(float));
+    }
     ws_bytes += align_up_256_u64(static_cast<uint64_t>(B) * eff_v * sizeof(float));
     ws_bytes += align_up_256_u64(static_cast<uint64_t>(B) * std::max<uint32_t>(sp.selector_rank, 1u) * sizeof(float));
     ws_bytes += align_up_256_u64(std::max<size_t>(g_scr, 256u));
@@ -733,6 +942,131 @@ void DFlash2Drafter::bind_workspace_pointers(uint8_t* base) noexcept {
     }
 }
 
+void DFlash2Drafter::bind_tp_rank_weight_pointers(TpShardRank& rk, uint8_t* base) noexcept {
+    auto ptr_at = [&](uint64_t off) noexcept -> void* {
+        return (base != nullptr) ? static_cast<void*>(base + off) : nullptr;
+    };
+    auto make_wt = [&](const TensorSpan& ts) noexcept -> kernels::WeightTensor {
+        if (base == nullptr || !ts.present) {
+            return kernels::WeightTensor{};
+        }
+        return kernels::WeightTensor::make_repacked(base + ts.offset, ts.rows, ts.cols, ts.quant);
+    };
+
+    rk.W_fc              = make_wt(rk.fc_span);
+    rk.enc_output_norm_w = static_cast<const float*>(ptr_at(rk.enc_output_norm_off));
+    rk.output_norm_w     = static_cast<const float*>(ptr_at(rk.output_norm_off));
+    rk.W_selector_hidden = make_wt(rk.selector_hidden_span);
+
+    rk.W_embd_active    = rk.standalone_embd_span.present ? make_wt(rk.standalone_embd_span) : rk.shared_token_embd;
+    rk.W_lm_head_active = rk.standalone_head_span.present ? make_wt(rk.standalone_head_span) : rk.shared_lm_head;
+
+    rk.layers.resize(spec_.n_layers);
+    for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+        const auto& lo = rk.layer_layouts[l];
+        auto&       rt = rk.layers[l];
+        rt.attn_norm_w      = static_cast<const float*>(ptr_at(lo.attn_norm_off));
+        rt.q_norm_w         = lo.has_q_norm ? static_cast<const float*>(ptr_at(lo.q_norm_off)) : nullptr;
+        rt.k_norm_w         = lo.has_k_norm ? static_cast<const float*>(ptr_at(lo.k_norm_off)) : nullptr;
+        rt.ffn_norm_w       = static_cast<const float*>(ptr_at(lo.ffn_norm_off));
+        rt.attn_conv_base   = lo.has_attn_conv ? static_cast<const float*>(ptr_at(lo.attn_conv_base_off)) : nullptr;
+        rt.ffn_conv_base    = lo.has_ffn_conv ? static_cast<const float*>(ptr_at(lo.ffn_conv_base_off)) : nullptr;
+        rt.W_q              = make_wt(lo.W_q);
+        rt.W_k              = make_wt(lo.W_k);
+        rt.W_v              = make_wt(lo.W_v);
+        rt.W_o              = make_wt(lo.W_o);
+        rt.W_attn_conv_proj = make_wt(lo.W_attn_conv_proj);
+        rt.W_ffn_gate       = make_wt(lo.W_ffn_gate);
+        rt.W_ffn_up         = make_wt(lo.W_ffn_up);
+        rt.W_ffn_down       = make_wt(lo.W_ffn_down);
+        rt.W_ffn_conv_proj  = make_wt(lo.W_ffn_conv_proj);
+    }
+}
+
+void DFlash2Drafter::bind_tp_rank_workspace_pointers(TpShardRank& rk, uint8_t* base) noexcept {
+    uint64_t cur = 0u;
+    auto take = [&](uint64_t bytes) noexcept -> void* {
+        void* p = (base != nullptr) ? static_cast<void*>(base + cur) : nullptr;
+        cur += align_up_256_u64(std::max<uint64_t>(bytes, 256ull));
+        return p;
+    };
+
+    const uint32_t H            = spec_.hidden_size;
+    const uint32_t FFN_local    = static_cast<uint32_t>(rk.ffn_shard.count());
+    const uint32_t Q_DIM_local  = rk.kv_assign.q_head_count * spec_.head_dim;
+    const uint32_t KV_DIM_local = rk.kv_assign.kv_head_count * spec_.head_dim;
+    const uint32_t FC_cols      = static_cast<uint32_t>(rk.fc_col_shard.count());
+    const uint32_t conv_local   = static_cast<uint32_t>(rk.conv_row_shard.count());
+    const uint32_t B            = spec_.block_size;
+    const uint32_t max_t        = std::max<uint32_t>(B, kMaxIngestTokens);
+    const uint32_t n_grp        = spec_.n_conv_groups();
+    const uint32_t lm_rows      = rk.standalone_head_span.present
+                                      ? rk.standalone_head_span.rows
+                                      : (rk.shared_lm_head.valid() ? rk.shared_lm_head.rows : std::max<uint32_t>(spec_.vocab_size, 1u));
+
+    rk.layers.resize(spec_.n_layers);
+    for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+        rk.layers[l].k_pool_dev = take(rk.kv_pool_bytes_per_layer);
+        rk.layers[l].v_pool_dev = take(rk.kv_pool_bytes_per_layer);
+    }
+
+    rk.bt_dev               = static_cast<int32_t*>(take(static_cast<uint64_t>(swa_ring_blocks_) * sizeof(int32_t)));
+    rk.block_tokens_dev     = static_cast<int32_t*>(take(static_cast<uint64_t>(B) * sizeof(int32_t)));
+    rk.ingest_slots_dev     = static_cast<int32_t*>(take(static_cast<uint64_t>(kMaxIngestTokens) * sizeof(int32_t)));
+    rk.concat_taps_f16      = take(static_cast<uint64_t>(max_t) * FC_cols * sizeof(uint16_t));
+    rk.ctx_f32              = static_cast<float*>(take(static_cast<uint64_t>(max_t) * H * sizeof(float)));
+    rk.ctx_norm_f16         = take(static_cast<uint64_t>(max_t) * H * sizeof(uint16_t));
+    rk.res_a_f32            = static_cast<float*>(take(static_cast<uint64_t>(B) * H * sizeof(float)));
+    rk.res_b_f32            = static_cast<float*>(take(static_cast<uint64_t>(B) * H * sizeof(float)));
+    rk.h_norm_f16           = take(static_cast<uint64_t>(B) * H * sizeof(uint16_t));
+    rk.h_conv_f16           = take(static_cast<uint64_t>(B) * H * sizeof(uint16_t));
+    rk.q_f16                = take(static_cast<uint64_t>(B) * Q_DIM_local * sizeof(uint16_t));
+    rk.k_f16                = take(static_cast<uint64_t>(max_t) * KV_DIM_local * sizeof(uint16_t));
+    rk.v_f16                = take(static_cast<uint64_t>(max_t) * KV_DIM_local * sizeof(uint16_t));
+    rk.attn_out_f16         = take(static_cast<uint64_t>(B) * Q_DIM_local * sizeof(uint16_t));
+    rk.branch_f32           = static_cast<float*>(take(static_cast<uint64_t>(B) * H * sizeof(float)));
+    rk.ffn_hidden_f16       = take(static_cast<uint64_t>(B) * FFN_local * sizeof(uint16_t));
+    rk.conv_delta_f32       = static_cast<float*>(take(static_cast<uint64_t>(B) * std::max<uint32_t>(4u * n_grp, 1u) * sizeof(float)));
+    rk.conv_delta_local_f32 = static_cast<float*>(take(static_cast<uint64_t>(B) * std::max<uint32_t>(conv_local, 1u) * sizeof(float)));
+    rk.draft_logits_f32     = static_cast<float*>(take(static_cast<uint64_t>(B) * lm_rows * sizeof(float)));
+    rk.selector_proj_f32    = (rk.rank == 0u)
+                                  ? static_cast<float*>(take(static_cast<uint64_t>(B) * std::max<uint32_t>(spec_.selector_rank, 1u) * sizeof(float)))
+                                  : nullptr;
+    rk.gemm_scratch         = take(rk.gemm_scratch_b);
+    rk.fa2_scratch          = take(rk.fa2_scratch_b);
+    rk.vtopk_scratch        = take(rk.vtopk_scratch_b);
+    if (rk.workspace_slab_bytes == 0u) {
+        rk.workspace_slab_bytes = cur;
+    }
+}
+
+core::Status DFlash2Drafter::init_tp_rank_static_tables(TpShardRank& rk, const runtime::HipStream* stream_opt) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (rk.bt_dev == nullptr || swa_ring_blocks_ == 0u || !bt_staging_pinned_.valid()) {
+        return core::Status::Ok();
+    }
+    const size_t bytes = static_cast<size_t>(swa_ring_blocks_) * sizeof(int32_t);
+    auto guard = runtime::HipDeviceGuard::make(rk.device_id);
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipError_t err = hipSuccess;
+    if (stream_opt != nullptr && stream_opt->valid()) {
+        err = hipMemcpyAsync(rk.bt_dev, bt_staging_pinned_.host_ptr(), bytes,
+                             hipMemcpyHostToDevice, stream_opt->native_handle());
+    } else {
+        err = hipMemcpy(rk.bt_dev, bt_staging_pinned_.host_ptr(), bytes, hipMemcpyHostToDevice);
+    }
+    if (err != hipSuccess) {
+        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+    }
+    return core::Status::Ok();
+#else
+    (void)rk; (void)stream_opt;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
+#endif
+}
+
 core::Status DFlash2Drafter::init_workspace_static_tables(const runtime::HipStream* stream_opt) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     if (bt_dev_ == nullptr || swa_ring_blocks_ == 0u || !bt_staging_pinned_.valid()) {
@@ -809,6 +1143,18 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
 
     cfg_  = cfg;
     spec_ = sp;
+
+    tp_shard_active_ = false;
+    tp_world_size_   = 1u;
+    tp_p2p_active_   = false;
+    tp_conv_sharded_ = false;
+    tp_world_        = nullptr;
+    tp_ranks_.clear();
+
+    if (cfg_.tp_shard_body && cfg_.tp_world != nullptr &&
+        cfg_.tp_ranks.size() >= 2u && spec_.n_head_q >= cfg_.tp_ranks.size()) {
+        return load_tp_sharded(gguf, io);
+    }
 
     const uint32_t H      = spec_.hidden_size;
     const uint32_t FFN    = spec_.ffn_size;
@@ -1243,6 +1589,726 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
 #endif
 }
 
+core::Status DFlash2Drafter::load_tp_sharded(
+    const core::GgufShardedModel& gguf,
+    const core::IFileSystem& io) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)gguf; (void)io;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "DFlash2Drafter::load_tp_sharded requires VALINOR_ENABLE_HIP=ON");
+#else
+    const uint32_t world_size = static_cast<uint32_t>(cfg_.tp_ranks.size());
+    if (cfg_.tp_world == nullptr || world_size < 2u || cfg_.tp_world->world_size() != world_size) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "DFlash2Drafter::load_tp_sharded: tp_world/tp_ranks mismatch");
+    }
+
+    const uint32_t H      = spec_.hidden_size;
+    const uint32_t FFN    = spec_.ffn_size;
+    const uint32_t B      = spec_.block_size;
+    const uint32_t max_t  = std::max<uint32_t>(B, kMaxIngestTokens);
+    const uint32_t n_taps = static_cast<uint32_t>(spec_.target_layers.size());
+    const uint32_t n_grp  = spec_.n_conv_groups();
+    const uint32_t n_draft = B - 1u;
+
+    for (uint32_t r = 0u; r < world_size; ++r) {
+        const auto& rc = cfg_.tp_ranks[r];
+        if (rc.stream == nullptr || !rc.stream->valid()) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "DFlash2Drafter::load_tp_sharded: invalid stream on rank " + std::to_string(r));
+        }
+        if (!spec_.has_standalone_embd && (!rc.shared_token_embd.valid() || rc.shared_token_embd.cols != H)) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "DFlash2Drafter::load_tp_sharded: invalid shared_token_embd on rank " + std::to_string(r));
+        }
+        if (!spec_.has_standalone_head && (!rc.shared_lm_head.valid() || rc.shared_lm_head.cols != H)) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "DFlash2Drafter::load_tp_sharded: invalid shared_lm_head on rank " + std::to_string(r));
+        }
+    }
+
+    std::vector<double> weights = cfg_.tp_world->config().shard_weights();
+    if (weights.size() != world_size) {
+        weights.assign(world_size, 1.0 / static_cast<double>(world_size));
+    }
+
+    auto kv_map_res = runtime::compute_kv_head_mapping(spec_.n_head_q, spec_.n_head_kv, world_size);
+    if (!kv_map_res.ok()) {
+        return kv_map_res.status();
+    }
+    const auto& kv_map = kv_map_res.value();
+
+    // Determine column shard alignment for fc.weight and FFN based on GGUF quant block sizes.
+    uint32_t fc_align = 1u;
+    if (const auto* fc_ti = gguf.find_tensor("fc.weight")) {
+        const uint32_t bs = kernels::gguf_quant_block_size(kernels::quant_id_from_gguf(fc_ti->quant_type));
+        if (bs > 0u && (n_taps * H) >= world_size * bs) {
+            fc_align = bs;
+        }
+    }
+    auto fc_shards_res = runtime::compute_calibrated_shards(n_taps * H, fc_align, weights);
+    if (!fc_shards_res.ok()) {
+        return fc_shards_res.status();
+    }
+    const auto& fc_shards = fc_shards_res.value();
+
+    uint32_t ffn_align = 32u;
+    if (const auto* dn_ti = gguf.find_tensor("blk.0.ffn_down.weight")) {
+        const uint32_t bs = std::max<uint32_t>(32u, kernels::gguf_quant_block_size(kernels::quant_id_from_gguf(dn_ti->quant_type)));
+        if (FFN >= world_size * bs) {
+            ffn_align = bs;
+        }
+    }
+    auto ffn_shards_res = runtime::compute_calibrated_shards(FFN, ffn_align, weights);
+    if (!ffn_shards_res.ok()) {
+        return ffn_shards_res.status();
+    }
+    const auto& ffn_shards = ffn_shards_res.value();
+
+    tp_conv_sharded_ = (4u * n_grp >= 32u * world_size);
+    std::vector<runtime::ShardRange> conv_shards(world_size, runtime::ShardRange{0u, 4u * n_grp});
+    if (tp_conv_sharded_) {
+        auto cs_res = runtime::compute_calibrated_shards(4u * n_grp, 32u, weights);
+        if (!cs_res.ok()) {
+            tp_conv_sharded_ = false;
+        } else {
+            conv_shards = std::move(cs_res.value());
+        }
+    }
+
+    std::vector<runtime::ShardRange> head_shards(world_size);
+    if (spec_.has_standalone_head) {
+        const auto* h_ti = gguf.find_tensor("output.weight");
+        const uint32_t h_rows = static_cast<uint32_t>(h_ti->dims[1]);
+        const uint32_t h_align = (h_rows >= 32u * world_size) ? 32u : 1u;
+        auto hs_res = runtime::compute_calibrated_shards(h_rows, h_align, weights);
+        if (!hs_res.ok()) {
+            return hs_res.status();
+        }
+        head_shards = std::move(hs_res.value());
+    }
+
+    swa_ring_blocks_ = spec_.swa_ring_blocks();
+    tp_world_        = cfg_.tp_world;
+    tp_world_size_   = world_size;
+    tp_p2p_active_   = (world_size == 2u) &&
+                       tp_world_->p2p_available() &&
+                       !tp_world_->config().same_gpu_virtual &&
+                       !tp_world_->config().is_cross_gen();
+
+    tp_ranks_.clear();
+    tp_ranks_.resize(world_size);
+
+    // 1. Lay out per-rank weight & workspace slabs
+    for (uint32_t r = 0u; r < world_size; ++r) {
+        const auto& rc = cfg_.tp_ranks[r];
+        auto&       rk = tp_ranks_[r];
+        rk.rank                = r;
+        rk.device_id           = rc.device_id;
+        rk.stream              = rc.stream;
+        rk.shared_token_embd   = rc.shared_token_embd;
+        rk.shared_lm_head      = rc.shared_lm_head;
+        rk.vocab_offset        = spec_.has_standalone_head ? static_cast<uint32_t>(head_shards[r].start) : rc.vocab_offset;
+        rk.tap_bufs_dev        = rc.tap_bufs_dev;
+        rk.header_tap_bufs_dev = rc.header_tap_bufs_dev;
+        rk.fc_col_shard        = fc_shards[r];
+        rk.kv_assign           = kv_map.ranks[r];
+        rk.ffn_shard           = ffn_shards[r];
+        rk.conv_row_shard      = conv_shards[r];
+        rk.standalone_head_shard = head_shards[r];
+
+        const uint32_t Q_DIM_local  = rk.kv_assign.q_head_count * spec_.head_dim;
+        const uint32_t KV_DIM_local = rk.kv_assign.kv_head_count * spec_.head_dim;
+        const uint32_t FFN_local    = static_cast<uint32_t>(rk.ffn_shard.count());
+        const uint32_t FC_cols      = static_cast<uint32_t>(rk.fc_col_shard.count());
+        const uint32_t conv_rows    = static_cast<uint32_t>(rk.conv_row_shard.count());
+
+        uint64_t w_cur = 0u;
+        auto reserve_mat = [&](std::string_view name, uint32_t rows, uint32_t cols, bool required,
+                               bool col_sliced, uint32_t col_start, TensorSpan& out_ts) -> core::Status {
+            out_ts = TensorSpan{};
+            const auto* ti = gguf.find_tensor(name);
+            if (ti == nullptr) {
+                if (required) {
+                    return core::Status::Error(core::ErrorCode::CorruptFormat, "DFlash2 missing tensor: " + std::string(name));
+                }
+                return core::Status::Ok();
+            }
+            auto q = kernels::quant_id_from_gguf(ti->quant_type);
+            if (!kernels::is_implemented_quant(q) || !kernels::is_quant_compiled(q)) {
+                return core::Status::Error(core::ErrorCode::UnsupportedFormat, "DFlash2 uncompiled quant on " + std::string(name));
+            }
+            if (col_sliced) {
+                q = effective_dflash_col_slice_quant(q, col_start, cols);
+                if (!kernels::is_quant_compiled(q)) {
+                    return core::Status::Error(core::ErrorCode::UnsupportedFormat, "DFlash2 F16 quant not compiled");
+                }
+            }
+            out_ts.offset  = w_cur;
+            out_ts.rows    = rows;
+            out_ts.cols    = cols;
+            out_ts.quant   = q;
+            out_ts.present = true;
+            w_cur += align_up_256_u64(kernels::repacked_matrix_bytes(q, rows, cols));
+            return core::Status::Ok();
+        };
+        auto reserve_f32 = [&](uint32_t count) noexcept -> uint64_t {
+            const uint64_t off = w_cur;
+            w_cur += align_up_256_u64(static_cast<uint64_t>(count) * sizeof(float));
+            return off;
+        };
+
+        if (auto st = reserve_mat("fc.weight", H, FC_cols, true, true,
+                                  static_cast<uint32_t>(rk.fc_col_shard.start), rk.fc_span); !st.ok()) return st;
+        rk.enc_output_norm_off = reserve_f32(H);
+        rk.output_norm_off     = reserve_f32(H);
+        if (spec_.has_selector && r == 0u) {
+            if (auto st = reserve_mat("selector_hidden.weight", spec_.selector_rank, H, true,
+                                      false, 0u, rk.selector_hidden_span); !st.ok()) return st;
+        }
+        if (spec_.has_standalone_embd) {
+            const auto* ti = gguf.find_tensor("token_embd.weight");
+            if (auto st = reserve_mat("token_embd.weight", static_cast<uint32_t>(ti->dims[1]), H, true,
+                                      false, 0u, rk.standalone_embd_span); !st.ok()) return st;
+        }
+        if (spec_.has_standalone_head) {
+            if (auto st = reserve_mat("output.weight", static_cast<uint32_t>(rk.standalone_head_shard.count()), H, true,
+                                      false, 0u, rk.standalone_head_span); !st.ok()) return st;
+        }
+
+        rk.layer_layouts.assign(spec_.n_layers, LayerLayout{});
+        const uint32_t q_col_start = rk.kv_assign.q_head_start * spec_.head_dim;
+        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            auto& lo = rk.layer_layouts[l];
+            lo.attn_norm_off = reserve_f32(H);
+            lo.ffn_norm_off  = reserve_f32(H);
+            if (gguf.find_tensor(p + "attn_q_norm.weight") != nullptr) {
+                lo.has_q_norm = true;
+                lo.q_norm_off = reserve_f32(spec_.head_dim);
+            }
+            if (gguf.find_tensor(p + "attn_k_norm.weight") != nullptr) {
+                lo.has_k_norm = true;
+                lo.k_norm_off = reserve_f32(spec_.head_dim);
+            }
+            if (auto st = reserve_mat(p + "attn_q.weight", Q_DIM_local, H, true, false, 0u, lo.W_q); !st.ok()) return st;
+            if (auto st = reserve_mat(p + "attn_k.weight", KV_DIM_local, H, true, false, 0u, lo.W_k); !st.ok()) return st;
+            if (auto st = reserve_mat(p + "attn_v.weight", KV_DIM_local, H, true, false, 0u, lo.W_v); !st.ok()) return st;
+            if (auto st = reserve_mat(p + "attn_output.weight", H, Q_DIM_local, true, true, q_col_start, lo.W_o); !st.ok()) return st;
+            if (auto st = reserve_mat(p + "ffn_gate.weight", FFN_local, H, true, false, 0u, lo.W_ffn_gate); !st.ok()) return st;
+            if (auto st = reserve_mat(p + "ffn_up.weight", FFN_local, H, true, false, 0u, lo.W_ffn_up); !st.ok()) return st;
+            if (auto st = reserve_mat(p + "ffn_down.weight", H, FFN_local, true, true,
+                                      static_cast<uint32_t>(rk.ffn_shard.start), lo.W_ffn_down); !st.ok()) return st;
+
+            if (gguf.find_tensor(p + "attn_conv_base") != nullptr &&
+                gguf.find_tensor(p + "attn_conv_proj.weight") != nullptr) {
+                lo.has_attn_conv      = true;
+                lo.attn_conv_base_off = reserve_f32(4u * H);
+                if (auto st = reserve_mat(p + "attn_conv_proj.weight", conv_rows, H, true,
+                                          false, 0u, lo.W_attn_conv_proj); !st.ok()) return st;
+            }
+            if (gguf.find_tensor(p + "ffn_conv_base") != nullptr &&
+                gguf.find_tensor(p + "ffn_conv_proj.weight") != nullptr) {
+                lo.has_ffn_conv      = true;
+                lo.ffn_conv_base_off = reserve_f32(4u * H);
+                if (auto st = reserve_mat(p + "ffn_conv_proj.weight", conv_rows, H, true,
+                                          false, 0u, lo.W_ffn_conv_proj); !st.ok()) return st;
+            }
+        }
+        rk.weights_slab_bytes = align_up_256_u64(std::max<uint64_t>(w_cur, 256ull));
+
+        rk.kv_pool_bytes_per_layer =
+            kernels::kv_block_bytes(kernels::KvDtype::F16, rk.kv_assign.kv_head_count, spec_.head_dim) *
+            static_cast<uint64_t>(swa_ring_blocks_);
+        const uint32_t lm_rows = rk.standalone_head_span.present
+                                     ? rk.standalone_head_span.rows
+                                     : rk.shared_lm_head.rows;
+        const uint32_t dec_t = std::max<uint32_t>(B, 16u);
+        size_t g_scr = kernels::gemm_required_scratch_bytes(H, FC_cols, dec_t);
+        g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(H, FC_cols, max_t));
+        g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(KV_DIM_local, H, dec_t));
+        g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(KV_DIM_local, H, max_t));
+        g_scr = std::max(g_scr, kernels::gemm_qkvg_required_scratch_bytes(KV_DIM_local, KV_DIM_local, KV_DIM_local, KV_DIM_local, H, dec_t));
+        g_scr = std::max(g_scr, kernels::gemm_qkvg_required_scratch_bytes(KV_DIM_local, KV_DIM_local, KV_DIM_local, 0u, H, dec_t));
+        {
+            const uint32_t max_kv_mats = std::min<uint32_t>(spec_.n_layers * 2u, kernels::kMaxMultiGemmMats);
+            std::vector<uint32_t> kv_rows(max_kv_mats, KV_DIM_local);
+            g_scr = std::max(g_scr, kernels::gemm_multi_required_scratch_bytes(kv_rows, H, dec_t));
+        }
+        g_scr = std::max(g_scr, kernels::gemm_qkvg_required_scratch_bytes(Q_DIM_local, KV_DIM_local, KV_DIM_local, 0u, H, B));
+        g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(H, Q_DIM_local, B));
+        g_scr = std::max(g_scr, kernels::gemm_swiglu_required_scratch_bytes(FFN_local, H, B));
+        g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(H, FFN_local, B));
+        g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(conv_rows, H, B));
+        g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(lm_rows, H, B));
+        if (spec_.has_selector && r == 0u) {
+            g_scr = std::max(g_scr, kernels::gemm_required_scratch_bytes(spec_.selector_rank, H, B));
+        }
+        rk.gemm_scratch_b  = std::max<size_t>(g_scr, 256u);
+        rk.fa2_scratch_b   = std::max<size_t>(
+            kernels::paged_attention_required_scratch_bytes(
+                B, rk.kv_assign.q_head_count, spec_.head_dim, spec_.sliding_window + B,
+                dflash_wmma_fa2_splits_for_heads(spec_, rk.kv_assign.q_head_count)),
+            256u);
+        rk.vtopk_scratch_b = std::max<size_t>(
+            kernels::vtopk_local_required_scratch_bytes(B, lm_rows),
+            256u);
+        rk.workspace_slab_bytes = 0u;
+        bind_tp_rank_workspace_pointers(rk, nullptr);
+    }
+
+    // 2. Allocate per-rank pinned staging slabs & stream GGUF tensors ONCE into all ranks' shards!
+    std::vector<runtime::HipPinnedBuffer> staging_shadows(world_size);
+    for (uint32_t r = 0u; r < world_size; ++r) {
+        auto sh = runtime::HipPinnedBuffer::allocate(static_cast<size_t>(tp_ranks_[r].weights_slab_bytes));
+        if (!sh.ok()) return sh.status();
+        std::memset(sh.value().host_ptr(), 0, static_cast<size_t>(tp_ranks_[r].weights_slab_bytes));
+        staging_shadows[r] = std::move(sh.value());
+    }
+
+    std::vector<uint8_t> raw_buf;
+    std::vector<uint8_t> slice_buf;
+
+    auto read_and_broadcast_norm = [&](std::string_view name, uint32_t expected_len,
+                                       auto off_fn) -> core::Status {
+        const auto* info = gguf.find_tensor(name);
+        if (info == nullptr) {
+            return core::Status::Error(core::ErrorCode::CorruptFormat, "DFlash2 missing norm: " + std::string(name));
+        }
+        if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+        std::vector<float> f32(expected_len, 0.0f);
+        if (auto st = decode_norm_bytes_to_f32(*info, raw_buf, expected_len, f32.data()); !st.ok()) return st;
+        for (uint32_t r = 0u; r < world_size; ++r) {
+            uint8_t* dst = staging_shadows[r].host_as<uint8_t>() + off_fn(tp_ranks_[r]);
+            std::memcpy(dst, f32.data(), static_cast<size_t>(expected_len) * sizeof(float));
+        }
+        return core::Status::Ok();
+    };
+
+    // fc.weight (col-sharded across n_taps * H)
+    {
+        const auto* info = gguf.find_tensor("fc.weight");
+        if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+        const auto src_q = kernels::quant_id_from_gguf(info->quant_type);
+        for (uint32_t r = 0u; r < world_size; ++r) {
+            auto& rk = tp_ranks_[r];
+            if (auto st = repack_col_slice_into_host_slab(
+                    raw_buf, H, static_cast<uint32_t>(rk.fc_col_shard.start),
+                    static_cast<uint32_t>(rk.fc_col_shard.end), n_taps * H, src_q,
+                    staging_shadows[r].host_as<uint8_t>() + rk.fc_span.offset, slice_buf); !st.ok()) {
+                return st;
+            }
+        }
+    }
+    if (auto st = read_and_broadcast_norm("enc.output_norm.weight", H,
+                                          [](const TpShardRank& rk) { return rk.enc_output_norm_off; }); !st.ok()) return st;
+    if (auto st = read_and_broadcast_norm("output_norm.weight", H,
+                                          [](const TpShardRank& rk) { return rk.output_norm_off; }); !st.ok()) return st;
+
+    if (tp_ranks_[0].selector_hidden_span.present) {
+        auto& r0 = tp_ranks_[0];
+        if (auto st = repack_matrix_into_host_slab(
+                gguf, io, "selector_hidden.weight",
+                r0.selector_hidden_span.rows, r0.selector_hidden_span.cols, r0.selector_hidden_span.quant,
+                staging_shadows[0].host_as<uint8_t>() + r0.selector_hidden_span.offset, raw_buf); !st.ok()) {
+            return st;
+        }
+    }
+    if (spec_.has_standalone_embd) {
+        const auto* info = gguf.find_tensor("token_embd.weight");
+        if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+        for (uint32_t r = 0u; r < world_size; ++r) {
+            const auto& spn = tp_ranks_[r].standalone_embd_span;
+            if (auto st = repack_row_slice_into_host_slab(
+                    raw_buf, 0u, spn.rows, spn.cols, spn.quant,
+                    staging_shadows[r].host_as<uint8_t>() + spn.offset); !st.ok()) {
+                return st;
+            }
+        }
+    }
+    if (spec_.has_standalone_head) {
+        const auto* info = gguf.find_tensor("output.weight");
+        if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+        for (uint32_t r = 0u; r < world_size; ++r) {
+            const auto& rk  = tp_ranks_[r];
+            const auto& spn = rk.standalone_head_span;
+            if (auto st = repack_row_slice_into_host_slab(
+                    raw_buf, static_cast<uint32_t>(rk.standalone_head_shard.start),
+                    static_cast<uint32_t>(rk.standalone_head_shard.end), spn.cols, spn.quant,
+                    staging_shadows[r].host_as<uint8_t>() + spn.offset); !st.ok()) {
+                return st;
+            }
+        }
+    }
+
+    const uint32_t total_q_dim = spec_.n_head_q * spec_.head_dim;
+    for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        if (auto st = read_and_broadcast_norm(p + "attn_norm.weight", H,
+                                              [l](const TpShardRank& rk) { return rk.layer_layouts[l].attn_norm_off; }); !st.ok()) return st;
+        if (auto st = read_and_broadcast_norm(p + "ffn_norm.weight", H,
+                                              [l](const TpShardRank& rk) { return rk.layer_layouts[l].ffn_norm_off; }); !st.ok()) return st;
+        if (tp_ranks_[0].layer_layouts[l].has_q_norm) {
+            if (auto st = read_and_broadcast_norm(p + "attn_q_norm.weight", spec_.head_dim,
+                                                  [l](const TpShardRank& rk) { return rk.layer_layouts[l].q_norm_off; }); !st.ok()) return st;
+        }
+        if (tp_ranks_[0].layer_layouts[l].has_k_norm) {
+            if (auto st = read_and_broadcast_norm(p + "attn_k_norm.weight", spec_.head_dim,
+                                                  [l](const TpShardRank& rk) { return rk.layer_layouts[l].k_norm_off; }); !st.ok()) return st;
+        }
+
+        // Row-sharded attn_q, attn_k, attn_v
+        auto load_row_sharded_layer = [&](const std::string& tname, auto span_fn, auto range_fn) -> core::Status {
+            const auto* info = gguf.find_tensor(tname);
+            if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+            for (uint32_t r = 0u; r < world_size; ++r) {
+                const auto& spn = span_fn(tp_ranks_[r]);
+                const auto  rg  = range_fn(tp_ranks_[r]);
+                if (auto st = repack_row_slice_into_host_slab(
+                        raw_buf, rg.first, rg.second, spn.cols, spn.quant,
+                        staging_shadows[r].host_as<uint8_t>() + spn.offset); !st.ok()) {
+                    return st;
+                }
+            }
+            return core::Status::Ok();
+        };
+        if (auto st = load_row_sharded_layer(
+                p + "attn_q.weight",
+                [l](const TpShardRank& rk) -> const TensorSpan& { return rk.layer_layouts[l].W_q; },
+                [this](const TpShardRank& rk) {
+                    return std::pair<uint32_t, uint32_t>{
+                        rk.kv_assign.q_head_start * spec_.head_dim,
+                        (rk.kv_assign.q_head_start + rk.kv_assign.q_head_count) * spec_.head_dim};
+                }); !st.ok()) return st;
+        if (auto st = load_row_sharded_layer(
+                p + "attn_k.weight",
+                [l](const TpShardRank& rk) -> const TensorSpan& { return rk.layer_layouts[l].W_k; },
+                [this](const TpShardRank& rk) {
+                    return std::pair<uint32_t, uint32_t>{
+                        rk.kv_assign.kv_head_start * spec_.head_dim,
+                        (rk.kv_assign.kv_head_start + rk.kv_assign.kv_head_count) * spec_.head_dim};
+                }); !st.ok()) return st;
+        if (auto st = load_row_sharded_layer(
+                p + "attn_v.weight",
+                [l](const TpShardRank& rk) -> const TensorSpan& { return rk.layer_layouts[l].W_v; },
+                [this](const TpShardRank& rk) {
+                    return std::pair<uint32_t, uint32_t>{
+                        rk.kv_assign.kv_head_start * spec_.head_dim,
+                        (rk.kv_assign.kv_head_start + rk.kv_assign.kv_head_count) * spec_.head_dim};
+                }); !st.ok()) return st;
+
+        // Col-sharded attn_output
+        {
+            const auto* info = gguf.find_tensor(p + "attn_output.weight");
+            if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+            const auto src_q = kernels::quant_id_from_gguf(info->quant_type);
+            for (uint32_t r = 0u; r < world_size; ++r) {
+                const auto& rk = tp_ranks_[r];
+                const uint32_t c0 = rk.kv_assign.q_head_start * spec_.head_dim;
+                const uint32_t c1 = (rk.kv_assign.q_head_start + rk.kv_assign.q_head_count) * spec_.head_dim;
+                if (auto st = repack_col_slice_into_host_slab(
+                        raw_buf, H, c0, c1, total_q_dim, src_q,
+                        staging_shadows[r].host_as<uint8_t>() + rk.layer_layouts[l].W_o.offset, slice_buf); !st.ok()) {
+                    return st;
+                }
+            }
+        }
+
+        // Row-sharded ffn_gate, ffn_up & col-sharded ffn_down
+        if (auto st = load_row_sharded_layer(
+                p + "ffn_gate.weight",
+                [l](const TpShardRank& rk) -> const TensorSpan& { return rk.layer_layouts[l].W_ffn_gate; },
+                [](const TpShardRank& rk) {
+                    return std::pair<uint32_t, uint32_t>{
+                        static_cast<uint32_t>(rk.ffn_shard.start),
+                        static_cast<uint32_t>(rk.ffn_shard.end)};
+                }); !st.ok()) return st;
+        if (auto st = load_row_sharded_layer(
+                p + "ffn_up.weight",
+                [l](const TpShardRank& rk) -> const TensorSpan& { return rk.layer_layouts[l].W_ffn_up; },
+                [](const TpShardRank& rk) {
+                    return std::pair<uint32_t, uint32_t>{
+                        static_cast<uint32_t>(rk.ffn_shard.start),
+                        static_cast<uint32_t>(rk.ffn_shard.end)};
+                }); !st.ok()) return st;
+        {
+            const auto* info = gguf.find_tensor(p + "ffn_down.weight");
+            if (auto st = read_gguf_tensor_raw(gguf, io, *info, raw_buf); !st.ok()) return st;
+            const auto src_q = kernels::quant_id_from_gguf(info->quant_type);
+            for (uint32_t r = 0u; r < world_size; ++r) {
+                const auto& rk = tp_ranks_[r];
+                if (auto st = repack_col_slice_into_host_slab(
+                        raw_buf, H, static_cast<uint32_t>(rk.ffn_shard.start),
+                        static_cast<uint32_t>(rk.ffn_shard.end), FFN, src_q,
+                        staging_shadows[r].host_as<uint8_t>() + rk.layer_layouts[l].W_ffn_down.offset, slice_buf); !st.ok()) {
+                    return st;
+                }
+            }
+        }
+
+        // Optional Dynamic Causal Conv bases + row-sharded conv_proj
+        if (tp_ranks_[0].layer_layouts[l].has_attn_conv) {
+            if (auto st = read_and_broadcast_norm(p + "attn_conv_base", 4u * H,
+                                                  [l](const TpShardRank& rk) { return rk.layer_layouts[l].attn_conv_base_off; }); !st.ok()) return st;
+            if (auto st = load_row_sharded_layer(
+                    p + "attn_conv_proj.weight",
+                    [l](const TpShardRank& rk) -> const TensorSpan& { return rk.layer_layouts[l].W_attn_conv_proj; },
+                    [](const TpShardRank& rk) {
+                        return std::pair<uint32_t, uint32_t>{
+                            static_cast<uint32_t>(rk.conv_row_shard.start),
+                            static_cast<uint32_t>(rk.conv_row_shard.end)};
+                    }); !st.ok()) return st;
+        }
+        if (tp_ranks_[0].layer_layouts[l].has_ffn_conv) {
+            if (auto st = read_and_broadcast_norm(p + "ffn_conv_base", 4u * H,
+                                                  [l](const TpShardRank& rk) { return rk.layer_layouts[l].ffn_conv_base_off; }); !st.ok()) return st;
+            if (auto st = load_row_sharded_layer(
+                    p + "ffn_conv_proj.weight",
+                    [l](const TpShardRank& rk) -> const TensorSpan& { return rk.layer_layouts[l].W_ffn_conv_proj; },
+                    [](const TpShardRank& rk) {
+                        return std::pair<uint32_t, uint32_t>{
+                            static_cast<uint32_t>(rk.conv_row_shard.start),
+                            static_cast<uint32_t>(rk.conv_row_shard.end)};
+                    }); !st.ok()) return st;
+        }
+    }
+
+    // 3. Load selector codebooks on Rank 0 ONLY (0 MiB on peer ranks!)
+    if (spec_.has_selector) {
+        const auto* pi = gguf.find_tensor("selector_predecessor.weight");
+        const auto* si = gguf.find_tensor("selector_successor.weight");
+        if (pi->quant_type != si->quant_type ||
+            (pi->quant_type != core::GgufQuantType::BF16 && pi->quant_type != core::GgufQuantType::F16)) {
+            return core::Status::Error(
+                core::ErrorCode::UnsupportedFormat,
+                "DFlash2: selector codebooks must be BF16 or F16");
+        }
+        codebook_is_bf16_ = (pi->quant_type == core::GgufQuantType::BF16);
+        const size_t cb_bytes = static_cast<size_t>(pi->byte_size);
+
+        if (cfg_.selector_codebooks_in_vram) {
+            auto pb = runtime::HipDeviceBuffer::allocate(cb_bytes, tp_ranks_[0].device_id);
+            auto sb = runtime::HipDeviceBuffer::allocate(cb_bytes, tp_ranks_[0].device_id);
+            if (!pb.ok()) return pb.status();
+            if (!sb.ok()) return sb.status();
+            if (auto st = read_gguf_tensor_raw(gguf, io, *pi, raw_buf); !st.ok()) return st;
+            if (auto st = pb.value().copy_from_host(raw_buf.data(), cb_bytes); !st.ok()) return st;
+            if (auto st = read_gguf_tensor_raw(gguf, io, *si, raw_buf); !st.ok()) return st;
+            if (auto st = sb.value().copy_from_host(raw_buf.data(), cb_bytes); !st.ok()) return st;
+            pred_codebook_vram_ = std::move(pb.value());
+            succ_codebook_vram_ = std::move(sb.value());
+        } else {
+            auto pp   = runtime::HipPinnedBuffer::allocate(cb_bytes, runtime::kDefaultPinnedMallocFlags);
+            auto sp_b = runtime::HipPinnedBuffer::allocate(cb_bytes, runtime::kDefaultPinnedMallocFlags);
+            if (!pp.ok()) return pp.status();
+            if (!sp_b.ok()) return sp_b.status();
+            if (auto st = read_gguf_tensor_raw(gguf, io, *pi, raw_buf); !st.ok()) return st;
+            std::memcpy(pp.value().host_ptr(), raw_buf.data(), cb_bytes);
+            if (auto st = read_gguf_tensor_raw(gguf, io, *si, raw_buf); !st.ok()) return st;
+            std::memcpy(sp_b.value().host_ptr(), raw_buf.data(), cb_bytes);
+            pred_codebook_pinned_ = std::move(pp.value());
+            succ_codebook_pinned_ = std::move(sp_b.value());
+        }
+    }
+
+    // 4. Shared static block-table staging, mailbox, VTopK & selector readbacks
+    auto bt_pin = runtime::HipPinnedBuffer::allocate(
+        std::max<size_t>(64u, static_cast<size_t>(swa_ring_blocks_) * sizeof(int32_t)));
+    if (!bt_pin.ok()) return bt_pin.status();
+    bt_staging_pinned_ = std::move(bt_pin.value());
+    {
+        auto* bt_h = bt_staging_pinned_.host_as<int32_t>();
+        for (uint32_t i = 0u; i < swa_ring_blocks_; ++i) {
+            bt_h[i] = static_cast<int32_t>(i);
+        }
+    }
+
+    auto mb = runtime::CoherentMailboxBuffer::create();
+    if (!mb.ok()) return mb.status();
+    mailbox_ = std::move(mb.value());
+    mailbox_.reset_seq(0u);
+
+    auto u_pin = runtime::HipPinnedBuffer::allocate(
+        static_cast<size_t>(n_draft) * sizeof(kernels::VTopKRow),
+        runtime::kCoherentPinnedMallocFlags);
+    if (!u_pin.ok()) return u_pin.status();
+    unary_vtopk_pinned_ = std::move(u_pin.value());
+
+    const uint32_t K = spec_.selector_top_k;
+    auto sc_pin = runtime::HipPinnedBuffer::allocate(
+        std::max<size_t>(64u, static_cast<size_t>(n_draft) * K * K * sizeof(float)),
+        runtime::kCoherentPinnedMallocFlags);
+    if (!sc_pin.ok()) return sc_pin.status();
+    selector_scores_pinned_ = std::move(sc_pin.value());
+
+    auto part_pin = runtime::HipPinnedBuffer::allocate(
+        static_cast<size_t>(world_size) * n_draft * sizeof(kernels::VTopKRow),
+        runtime::kCoherentPinnedMallocFlags);
+    if (!part_pin.ok()) return part_pin.status();
+    tp_vtopk_partials_pinned_ = std::move(part_pin.value());
+
+    auto ptr_pin = runtime::HipPinnedBuffer::allocate(
+        static_cast<size_t>(world_size) * sizeof(const kernels::VTopKRow*),
+        runtime::kCoherentPinnedMallocFlags);
+    if (!ptr_pin.ok()) return ptr_pin.status();
+    tp_vtopk_ptrs_pinned_ = std::move(ptr_pin.value());
+    {
+        auto* ptrs     = tp_vtopk_ptrs_pinned_.host_as<const kernels::VTopKRow*>();
+        auto* base_dev = tp_vtopk_partials_pinned_.device_as<const kernels::VTopKRow>();
+        for (uint32_t r = 0u; r < world_size; ++r) {
+            ptrs[r] = base_dev + static_cast<size_t>(r) * n_draft;
+        }
+    }
+
+    if (!tp_p2p_active_ && tp_conv_sharded_) {
+        auto cg = runtime::HipPinnedBuffer::allocate(
+            std::max<size_t>(256u, static_cast<size_t>(B) * 4u * n_grp * sizeof(float)),
+            runtime::kCoherentPinnedMallocFlags);
+        if (!cg.ok()) return cg.status();
+        tp_conv_gather_pinned_ = std::move(cg.value());
+    }
+
+    // 5. Lease DynamicPool weights + workspace on EVERY rank, upload weights, allocate StepParams & P2P inboxes
+    constexpr size_t kMultiIngestMetaOffset = 2048u;
+    const size_t im_bytes = std::max<size_t>(
+        4096u,
+        kMultiIngestMetaOffset +
+        static_cast<size_t>(swa_ring_blocks_) * sizeof(int32_t) +
+        static_cast<size_t>(n_taps) * sizeof(const uint16_t*) +
+        static_cast<size_t>(kMaxIngestTokens) * sizeof(int32_t) + 256u);
+
+    for (uint32_t r = 0u; r < world_size; ++r) {
+        auto&       rk = tp_ranks_[r];
+        const auto& rc = cfg_.tp_ranks[r];
+
+        if (rc.vram_arena != nullptr) {
+            rk.active_arena = rc.vram_arena;
+        } else {
+            const uint64_t dyn_need = rk.weights_slab_bytes + rk.workspace_slab_bytes + 65536ull;
+            runtime::VramBudgetRequest breq{};
+            breq.static_weights_bytes     = 256ull;
+            breq.state_and_kv_bytes       = 256ull;
+            breq.activation_scratch_bytes = 256ull;
+            breq.min_dynamic_pool_bytes   = dyn_need;
+            breq.vram_reserve_bytes       = 65536ull;
+            breq.total_vram_bytes         = dyn_need + 131072ull;
+            auto b_res = runtime::VramZonePlanner::plan(breq);
+            if (!b_res.ok()) return b_res.status();
+            auto a_res = runtime::VramArena::create(rk.device_id, b_res.value());
+            if (!a_res.ok()) return a_res.status();
+            rk.owned_arena  = std::move(a_res.value());
+            rk.active_arena = &rk.owned_arena;
+        }
+
+        runtime::LeaseRequest w_req{};
+        w_req.owner_kind = runtime::LeaseOwnerKind::DrafterWeights;
+        w_req.bytes      = rk.weights_slab_bytes;
+        w_req.align      = 256ull;
+        w_req.priority   = 10;
+        w_req.evictable  = true;
+        auto wl_res = rk.active_arena->try_lease_dynamic(w_req);
+        if (!wl_res.ok()) {
+            return wl_res.status();
+        }
+        rk.weights_lease = std::move(wl_res.value());
+
+        runtime::LeaseRequest ws_req{};
+        ws_req.owner_kind = runtime::LeaseOwnerKind::DrafterWeights;
+        ws_req.bytes      = rk.workspace_slab_bytes;
+        ws_req.align      = 256ull;
+        ws_req.priority   = 10;
+        ws_req.evictable  = true;
+        auto wsl_res = rk.active_arena->try_lease_dynamic(ws_req);
+        if (!wsl_res.ok()) {
+            rk.weights_lease.release();
+            return wsl_res.status();
+        }
+        rk.workspace_lease = std::move(wsl_res.value());
+
+        {
+            auto guard = runtime::HipDeviceGuard::make(rk.device_id);
+            if (!guard.ok()) return guard.status();
+            hipError_t err = hipMemcpy(
+                rk.weights_lease.data(),
+                staging_shadows[r].host_ptr(),
+                static_cast<size_t>(rk.weights_slab_bytes),
+                hipMemcpyHostToDevice);
+            if (err != hipSuccess) {
+                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            }
+        }
+        if (cfg_.evict_for_prefill_enabled) {
+            rk.weights_shadow_pinned = std::move(staging_shadows[r]);
+        }
+
+        bind_tp_rank_weight_pointers(rk, rk.weights_lease.as<uint8_t>());
+        bind_tp_rank_workspace_pointers(rk, rk.workspace_lease.as<uint8_t>());
+        if (auto st = init_tp_rank_static_tables(rk, nullptr); !st.ok()) {
+            return st;
+        }
+
+        auto sp_buf = runtime::StepParamsBuffer::create(rk.device_id, true);
+        if (!sp_buf.ok()) return sp_buf.status();
+        rk.step_params = std::move(sp_buf.value());
+
+        auto isp_buf = runtime::StepParamsBuffer::create(rk.device_id, true);
+        if (!isp_buf.ok()) return isp_buf.status();
+        rk.ingest_step_params = std::move(isp_buf.value());
+
+        auto im_pin = runtime::HipPinnedBuffer::allocate(im_bytes, runtime::kCoherentPinnedMallocFlags);
+        if (!im_pin.ok()) return im_pin.status();
+        rk.ingest_meta_pinned = std::move(im_pin.value());
+
+        rk.graph_cache = runtime::GraphCache(cfg_.enable_graphs);
+
+        if (tp_p2p_active_) {
+            const size_t draft_in_b = static_cast<size_t>(
+                align_up_256_u64(static_cast<uint64_t>(std::max<uint32_t>(B, 16u)) *
+                                 std::max<uint32_t>(H, 4u * n_grp) * sizeof(uint16_t)));
+            const size_t ingest_in_b = static_cast<size_t>(
+                align_up_256_u64(16ull * H * sizeof(uint16_t)));
+            for (uint32_t si = 0u; si < 2u; ++si) {
+                auto db = runtime::HipDeviceBuffer::allocate(draft_in_b, rk.device_id, /*uncached=*/true);
+                auto ib = runtime::HipDeviceBuffer::allocate(ingest_in_b, rk.device_id, /*uncached=*/true);
+                if (!db.ok()) return db.status();
+                if (!ib.ok()) return ib.status();
+                rk.draft_peer_inbox_buf[si]  = std::move(db.value());
+                rk.ingest_peer_inbox_buf[si] = std::move(ib.value());
+            }
+            auto sig = runtime::HipDeviceBuffer::allocate(256u, rk.device_id, /*uncached=*/true);
+            if (!sig.ok()) return sig.status();
+            rk.peer_signal_buf    = std::move(sig.value());
+            auto* sb              = rk.peer_signal_buf.as<uint8_t>();
+            rk.draft_signal_dev   = reinterpret_cast<uint64_t*>(sb + 0u);
+            rk.draft_counter_dev  = reinterpret_cast<uint32_t*>(sb + 64u);
+            rk.ingest_signal_dev  = reinterpret_cast<uint64_t*>(sb + 128u);
+            rk.ingest_counter_dev = reinterpret_cast<uint32_t*>(sb + 192u);
+            auto dg = runtime::HipDeviceGuard::make(rk.device_id);
+            if (!dg.ok()) return dg.status();
+            hipError_t merr = hipMemset(sb, 0, 256u);
+            if (merr != hipSuccess) {
+                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(merr));
+            }
+        }
+    }
+
+    tp_shard_active_     = true;
+    resolved_tap_layers_ = spec_.resolved_tap_layers();
+    ctx_len_             = 0u;
+    draft_step_seq_      = 0u;
+    ingest_step_seq_     = 0u;
+    ingest_meta_slot_    = 0u;
+    evicted_             = false;
+    loaded_              = true;
+    return core::Status::Ok();
+#endif
+}
+
 void DFlash2Drafter::reset_state() noexcept {
     ctx_len_ = 0u;
 }
@@ -1417,6 +2483,10 @@ core::Status DFlash2Drafter::ingest_taps(
         return core::Status::Error(core::ErrorCode::InvalidArgument, "DFlash2Drafter::ingest_taps: tap count mismatch");
     }
 
+    if (tp_shard_active_) {
+        return ingest_taps_tp_sharded(stream, tap_ptrs_dev, n_taps, n_tokens, accepted_slots_opt);
+    }
+
     auto guard = runtime::HipDeviceGuard::make(cfg_.device_id);
     if (!guard.ok()) {
         return guard.status();
@@ -1531,6 +2601,448 @@ core::Status DFlash2Drafter::ingest_taps(
         cursor               += chunk;
     }
 
+    return core::Status::Ok();
+#endif
+}
+
+core::Status DFlash2Drafter::record_tp_ingest_rank_p2p(
+    uint32_t r,
+    runtime::HipStream& stream,
+    const uint16_t* const* tap_table_dev,
+    const int32_t* slots_dev,
+    const runtime::StepParams* sp_dev,
+    uint32_t chunk,
+    uint32_t inbox_slot) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)r; (void)stream; (void)tap_table_dev; (void)slots_dev; (void)sp_dev; (void)chunk; (void)inbox_slot;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
+#else
+    auto& rk   = tp_ranks_[r];
+    auto& peer = tp_ranks_[1u - r];
+    const uint32_t H            = spec_.hidden_size;
+    const uint32_t n_taps       = static_cast<uint32_t>(spec_.target_layers.size());
+    const uint32_t KV_DIM_local = rk.kv_assign.kv_head_count * spec_.head_dim;
+
+    // 1. Gather only this rank's column shard of [chunk, n_taps * H] -> [chunk, fc_cols_local]
+    if (auto st = detail::hip_launch_dflash2_concat_taps(
+            stream, tap_table_dev, slots_dev,
+            static_cast<uint16_t*>(rk.concat_taps_f16), n_taps, chunk, H, 0u, sp_dev,
+            static_cast<uint32_t>(rk.fc_col_shard.start),
+            static_cast<uint32_t>(rk.fc_col_shard.count())); !st.ok()) {
+        return st;
+    }
+
+    // 2. Col-sharded W_fc + fused GEMM-epilogue BAR1 FP16 push + signal!
+    void*       peer_inbox = peer.ingest_peer_inbox_buf[inbox_slot & 1u].data();
+    const void* my_inbox   = rk.ingest_peer_inbox_buf[inbox_slot & 1u].data();
+    const bool  fuse_fc    = kernels::can_fuse_gemm_peer_push_f16(rk.W_fc.rows, rk.W_fc.cols, chunk, false, 1u);
+    if (fuse_fc) {
+        kernels::GemmPeerPushF16 pp{};
+        pp.peer_dst_f16       = peer_inbox;
+        pp.local_done_counter = rk.ingest_counter_dev;
+        pp.peer_signal_dev    = peer.ingest_signal_dev;
+        pp.step_params_dev    = sp_dev;
+        pp.phase_id           = 1u;
+        pp.local_also_f16     = true;
+        if (auto st = kernels::gemm_f16_in_f32_out_peer_push_f16(
+                stream, rk.W_fc, rk.concat_taps_f16, rk.ctx_f32, chunk,
+                rk.gemm_scratch, rk.gemm_scratch_b, pp, false, 1u); !st.ok()) {
+            return st;
+        }
+    } else {
+        if (auto st = kernels::gemm_f16_in_f32_out(
+                stream, rk.W_fc, rk.concat_taps_f16, rk.ctx_f32, chunk,
+                rk.gemm_scratch, rk.gemm_scratch_b, false); !st.ok()) {
+            return st;
+        }
+        if (auto st = kernels::launch_push_peer_and_signal_f32_to_f16(
+                stream, rk.ctx_f32, peer_inbox, static_cast<uint64_t>(chunk) * H,
+                rk.ingest_counter_dev, peer.ingest_signal_dev, sp_dev, 1u); !st.ok()) {
+            return st;
+        }
+    }
+
+    // 3. Single-launch wait + symmetric r0+r1 AllReduce + enc.output_norm -> ctx_norm_f16!
+    {
+        kernels::MTurnParams mt{};
+        mt.residual_f32       = nullptr;
+        mt.delta_f32          = rk.ctx_f32;
+        mt.delta_peer_f16     = my_inbox;
+        mt.pre_norm_w_f32     = rk.enc_output_norm_w;
+        mt.norm_out_f16       = rk.ctx_norm_f16;
+        mt.step_params_dev    = sp_dev;
+        mt.T                  = chunk;
+        mt.H                  = H;
+        mt.rms_eps            = spec_.rms_eps;
+        mt.peer_first_order   = (r == 1u);
+        mt.local_delta_is_f16 = fuse_fc;
+        mt.replace_residual   = true;
+        mt.wait_signal_dev    = rk.ingest_signal_dev;
+        mt.wait_phase_id      = 1u;
+        if (auto st = kernels::launch_m_turn(stream, mt); !st.ok()) {
+            return st;
+        }
+    }
+
+    // 4. Project local KV heads into every layer's local SWA KV ring (HALF as many KV heads per rank!)
+    const bool can_pack_kv =
+        (chunk <= 16u) && (spec_.n_layers >= 2u) &&
+        (static_cast<uint64_t>(spec_.n_layers) * chunk <= kMaxIngestTokens);
+    if (can_pack_kv) {
+        const size_t slice_elems = static_cast<size_t>(chunk) * KV_DIM_local;
+        auto* k_base = static_cast<uint16_t*>(rk.k_f16);
+        auto* v_base = static_cast<uint16_t*>(rk.v_f16);
+        std::vector<const kernels::WeightTensor*> weights;
+        std::vector<void*>                        outs;
+        weights.reserve(static_cast<size_t>(spec_.n_layers) * 2u);
+        outs.reserve(static_cast<size_t>(spec_.n_layers) * 2u);
+        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+            weights.push_back(&rk.layers[l].W_k);
+            outs.push_back(k_base + static_cast<size_t>(l) * slice_elems);
+            weights.push_back(&rk.layers[l].W_v);
+            outs.push_back(v_base + static_cast<size_t>(l) * slice_elems);
+        }
+        size_t m = 0u;
+        while (m < weights.size()) {
+            const size_t batch = std::min<size_t>(weights.size() - m, kernels::kMaxMultiGemmMats);
+            if (batch >= 2u) {
+                if (auto st = kernels::gemm_multi_f16_in_f16_out(
+                        stream,
+                        std::span<const kernels::WeightTensor* const>(weights.data() + m, batch),
+                        rk.ctx_norm_f16,
+                        std::span<void* const>(outs.data() + m, batch),
+                        chunk, rk.gemm_scratch, rk.gemm_scratch_b); !st.ok()) {
+                    return st;
+                }
+                m += batch;
+            } else {
+                if (auto st = kernels::gemm_f16_in_f16_out(
+                        stream, *weights[m], rk.ctx_norm_f16, outs[m], chunk,
+                        rk.gemm_scratch, rk.gemm_scratch_b, false); !st.ok()) {
+                    return st;
+                }
+                m += 1u;
+            }
+        }
+        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+            const auto& layer = rk.layers[l];
+            kernels::QkvPrepParams qp{};
+            qp.k_in_f16        = k_base + static_cast<size_t>(l) * slice_elems;
+            qp.v_in_f16        = v_base + static_cast<size_t>(l) * slice_elems;
+            qp.k_pool          = layer.k_pool_dev;
+            qp.v_pool          = layer.v_pool_dev;
+            qp.k_norm_w_f32    = layer.k_norm_w;
+            qp.step_params_dev = sp_dev;
+            qp.block_table_dev = rk.bt_dev;
+            qp.T               = chunk;
+            qp.n_head_q        = 0u;
+            qp.n_head_kv       = rk.kv_assign.kv_head_count;
+            qp.head_dim        = spec_.head_dim;
+            qp.rope_dim        = spec_.rope_dim;
+            qp.pos_base        = ctx_len_;
+            qp.swa_ring_blocks = swa_ring_blocks_;
+            qp.rms_eps         = spec_.rms_eps;
+            qp.freq_base       = spec_.rope_freq_base;
+            qp.rope_mode       = cfg_.rope_mode;
+            qp.k_dtype         = kernels::KvDtype::F16;
+            qp.v_dtype         = kernels::KvDtype::F16;
+            if (auto st = kernels::launch_qkv_prep(stream, qp); !st.ok()) {
+                return st;
+            }
+        }
+        return core::Status::Ok();
+    }
+
+    for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+        const auto& layer = rk.layers[l];
+        if (auto st = kernels::gemm_f16_in_f16_out(
+                stream, layer.W_k, rk.ctx_norm_f16, rk.k_f16, chunk, rk.gemm_scratch, rk.gemm_scratch_b, false); !st.ok()) {
+            return st;
+        }
+        if (auto st = kernels::gemm_f16_in_f16_out(
+                stream, layer.W_v, rk.ctx_norm_f16, rk.v_f16, chunk, rk.gemm_scratch, rk.gemm_scratch_b, false); !st.ok()) {
+            return st;
+        }
+        kernels::QkvPrepParams qp{};
+        qp.k_in_f16        = rk.k_f16;
+        qp.v_in_f16        = rk.v_f16;
+        qp.k_pool          = layer.k_pool_dev;
+        qp.v_pool          = layer.v_pool_dev;
+        qp.k_norm_w_f32    = layer.k_norm_w;
+        qp.step_params_dev = sp_dev;
+        qp.block_table_dev = rk.bt_dev;
+        qp.T               = chunk;
+        qp.n_head_q        = 0u;
+        qp.n_head_kv       = rk.kv_assign.kv_head_count;
+        qp.head_dim        = spec_.head_dim;
+        qp.rope_dim        = spec_.rope_dim;
+        qp.pos_base        = ctx_len_;
+        qp.swa_ring_blocks = swa_ring_blocks_;
+        qp.rms_eps         = spec_.rms_eps;
+        qp.freq_base       = spec_.rope_freq_base;
+        qp.rope_mode       = cfg_.rope_mode;
+        qp.k_dtype         = kernels::KvDtype::F16;
+        qp.v_dtype         = kernels::KvDtype::F16;
+        if (auto st = kernels::launch_qkv_prep(stream, qp); !st.ok()) {
+            return st;
+        }
+    }
+    return core::Status::Ok();
+#endif
+}
+
+core::Status DFlash2Drafter::ingest_taps_tp_sharded(
+    const runtime::HipStream& stream,
+    const void* const* tap_ptrs_dev,
+    uint32_t n_taps,
+    uint32_t n_tokens,
+    const int32_t* accepted_slots_opt) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)stream; (void)tap_ptrs_dev; (void)n_taps; (void)n_tokens; (void)accepted_slots_opt;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
+#else
+    (void)stream;
+    const uint32_t H = spec_.hidden_size;
+    const bool use_header_taps =
+        !tp_ranks_[0].header_tap_bufs_dev.empty() &&
+        (tap_ptrs_dev[0] == tp_ranks_[0].header_tap_bufs_dev[0]);
+
+    auto resolve_rank_tap_ptrs = [&](uint32_t r) -> const void* const* {
+        const auto& rk = tp_ranks_[r];
+        if (use_header_taps && rk.header_tap_bufs_dev.size() == n_taps) {
+            return rk.header_tap_bufs_dev.data();
+        }
+        if (rk.tap_bufs_dev.size() == n_taps) {
+            return rk.tap_bufs_dev.data();
+        }
+        return tap_ptrs_dev;
+    };
+
+    const size_t ptrs_bytes    = static_cast<size_t>(n_taps) * sizeof(const uint16_t*);
+    const size_t max_dev_bytes = static_cast<size_t>(kMaxIngestTokens) * sizeof(int32_t);
+
+    // Fast static HIP-Graphed path on physical TP=2 BAR1 P2P for single-chunk decode/verify updates (n_tokens <= 16)
+    if (tp_p2p_active_ && n_tokens <= 16u && (256u + ptrs_bytes) <= max_dev_bytes) {
+        const uint64_t next_isq = ++ingest_step_seq_;
+        const uint32_t slot     = ingest_meta_slot_ & 1u;
+        ingest_meta_slot_ ^= 1u;
+        const uint32_t T_exec = (n_tokens == 1u) ? 1u : 16u;
+        const runtime::GraphKey key{
+            kDFlashTpIngestGraphTag,
+            T_exec,
+            ((accepted_slots_opt != nullptr) ? 1u : 0u) | (slot << 1u)};
+
+        constexpr size_t kFastSlotStride = 1024u;
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            auto& rk = tp_ranks_[r];
+            auto dg  = runtime::HipDeviceGuard::make(rk.device_id);
+            if (!dg.ok()) return dg.status();
+
+            uint8_t* meta_h = rk.ingest_meta_pinned.host_as<uint8_t>() + static_cast<size_t>(slot) * kFastSlotStride;
+            if (accepted_slots_opt != nullptr) {
+                std::memcpy(meta_h, accepted_slots_opt, static_cast<size_t>(n_tokens) * sizeof(int32_t));
+            }
+            const void* const* r_taps = resolve_rank_tap_ptrs(r);
+            auto* ptrs_h = reinterpret_cast<const uint16_t**>(meta_h + 256u);
+            for (uint32_t i = 0u; i < n_taps; ++i) {
+                ptrs_h[i] = static_cast<const uint16_t*>(r_taps[i]);
+            }
+            hipError_t err = hipMemcpyAsync(
+                rk.ingest_slots_dev, meta_h, 256u + ptrs_bytes,
+                hipMemcpyHostToDevice, rk.stream->native_handle());
+            if (err != hipSuccess) {
+                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            }
+
+            auto* isp = reinterpret_cast<runtime::StepParams*>(meta_h + 512u);
+            *isp = runtime::StepParams{};
+            isp->step_seq           = next_isq;
+            isp->pos                = ctx_len_;
+            isp->n_kv               = ctx_len_ + n_tokens;
+            isp->n_tokens           = n_tokens;
+            isp->swa_window         = spec_.sliding_window;
+            isp->kv_block_table_dev = rk.bt_dev;
+            hipError_t sp_err = hipMemcpyAsync(
+                rk.ingest_step_params.device_ptr(), isp, sizeof(runtime::StepParams),
+                hipMemcpyHostToDevice, rk.stream->native_handle());
+            if (sp_err != hipSuccess) {
+                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(sp_err));
+            }
+        }
+
+        if (cfg_.enable_graphs) {
+            bool both_captured = true;
+            for (uint32_t r = 0u; r < 2u; ++r) {
+                auto& rk   = tp_ranks_[r];
+                auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
+                auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                if (!dg.ok()) return dg.status();
+                const auto* const* tap_table_dev = reinterpret_cast<const uint16_t* const*>(
+                    reinterpret_cast<const uint8_t*>(rk.ingest_slots_dev) + 256u);
+                const int32_t* slots_dev = (accepted_slots_opt != nullptr) ? rk.ingest_slots_dev : nullptr;
+                if (auto st = rk.graph_cache.capture_if_missing(
+                        key, strm, [&](runtime::HipStream& s) {
+                            return record_tp_ingest_rank_p2p(
+                                r, s, tap_table_dev, slots_dev, rk.ingest_step_params.device_ptr(), T_exec, slot);
+                        }); !st.ok()) {
+                    both_captured = false;
+                    break;
+                }
+            }
+            if (both_captured) {
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    auto& rk   = tp_ranks_[r];
+                    auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
+                    auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                    if (!dg.ok()) return dg.status();
+                    if (auto st = rk.graph_cache.launch_cached(key, strm); !st.ok()) {
+                        return st;
+                    }
+                }
+                ctx_len_             += n_tokens;
+                ctx_tokens_ingested_ += n_tokens;
+                return core::Status::Ok();
+            }
+        }
+
+        // --no-graphs (or capture fallback): run both ranks concurrently so BAR1 signals never deadlock!
+        if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& rk   = tp_ranks_[r];
+                auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
+                auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                if (!dg.ok()) return dg.status();
+                const auto* const* tap_table_dev = reinterpret_cast<const uint16_t* const*>(
+                    reinterpret_cast<const uint8_t*>(rk.ingest_slots_dev) + 256u);
+                const int32_t* slots_dev = (accepted_slots_opt != nullptr) ? rk.ingest_slots_dev : nullptr;
+                return record_tp_ingest_rank_p2p(
+                    r, strm, tap_table_dev, slots_dev, rk.ingest_step_params.device_ptr(), T_exec, slot);
+            }); !st.ok()) {
+            return st;
+        }
+        ctx_len_             += n_tokens;
+        ctx_tokens_ingested_ += n_tokens;
+        return core::Status::Ok();
+    }
+
+    // Generic multi-rank / multi-chunk / --tp-same-gpu / non-P2P ingestion via TpWorld::allreduce_sum_fp32
+    constexpr size_t kMultiIngestMetaOffset = 2048u;
+    for (uint32_t r = 0u; r < tp_world_size_; ++r) {
+        auto& rk = tp_ranks_[r];
+        auto* tap_table_h = reinterpret_cast<const uint16_t**>(
+            rk.ingest_meta_pinned.host_as<uint8_t>() + kMultiIngestMetaOffset);
+        const void* const* r_taps = resolve_rank_tap_ptrs(r);
+        for (uint32_t i = 0u; i < n_taps; ++i) {
+            tap_table_h[i] = static_cast<const uint16_t*>(r_taps[i]);
+        }
+    }
+
+    std::vector<float*> ctx_ptrs(tp_world_size_, nullptr);
+    for (uint32_t r = 0u; r < tp_world_size_; ++r) {
+        ctx_ptrs[r] = tp_ranks_[r].ctx_f32;
+    }
+
+    uint32_t cursor = 0u;
+    while (cursor < n_tokens) {
+        const uint32_t chunk = std::min<uint32_t>(kMaxIngestTokens, n_tokens - cursor);
+
+        // Phase A: per-rank concat_taps + col-sharded W_fc -> rk.ctx_f32
+        if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& rk   = tp_ranks_[r];
+                auto& strm = *rk.stream;
+                auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                if (!dg.ok()) return dg.status();
+
+                auto* multi_base_h   = rk.ingest_meta_pinned.host_as<uint8_t>() + kMultiIngestMetaOffset;
+                auto* multi_base_dev = rk.ingest_meta_pinned.device_as<uint8_t>() + kMultiIngestMetaOffset;
+                const auto* const* tap_table_dev = reinterpret_cast<const uint16_t* const*>(multi_base_dev);
+                const int32_t* slots_dev = nullptr;
+                if (accepted_slots_opt != nullptr) {
+                    auto* slots_h = reinterpret_cast<int32_t*>(
+                        multi_base_h + align_up_256_u64(static_cast<uint64_t>(n_taps) * sizeof(const uint16_t*)));
+                    std::memcpy(slots_h, accepted_slots_opt + cursor, static_cast<size_t>(chunk) * sizeof(int32_t));
+                    hipError_t err = hipMemcpyAsync(
+                        rk.ingest_slots_dev, slots_h, static_cast<size_t>(chunk) * sizeof(int32_t),
+                        hipMemcpyHostToDevice, strm.native_handle());
+                    if (err != hipSuccess) {
+                        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                    }
+                    slots_dev = rk.ingest_slots_dev;
+                }
+
+                if (auto s = detail::hip_launch_dflash2_concat_taps(
+                        strm, tap_table_dev, slots_dev,
+                        static_cast<uint16_t*>(rk.concat_taps_f16), n_taps, chunk, H, cursor, nullptr,
+                        static_cast<uint32_t>(rk.fc_col_shard.start),
+                        static_cast<uint32_t>(rk.fc_col_shard.count())); !s.ok()) {
+                    return s;
+                }
+                return kernels::gemm_f16_in_f32_out(
+                    strm, rk.W_fc, rk.concat_taps_f16, rk.ctx_f32, chunk,
+                    rk.gemm_scratch, rk.gemm_scratch_b, false);
+            }); !st.ok()) {
+            return st;
+        }
+
+        // Phase B: deterministic AllReduce sum of W_fc partials across all ranks
+        if (auto st = tp_world_->allreduce_sum_fp32(ctx_ptrs, static_cast<size_t>(chunk) * H, chunk); !st.ok()) {
+            return st;
+        }
+
+        // Phase C: enc.output_norm + per-rank local KV projection & SWA ring scatter
+        if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& rk   = tp_ranks_[r];
+                auto& strm = *rk.stream;
+                auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                if (!dg.ok()) return dg.status();
+
+                if (auto s = kernels::launch_rmsnorm_f32_to_f16(
+                        strm, rk.ctx_f32, rk.enc_output_norm_w, rk.ctx_norm_f16, chunk, H, spec_.rms_eps); !s.ok()) {
+                    return s;
+                }
+                for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+                    const auto& layer = rk.layers[l];
+                    if (auto s = kernels::gemm_f16_in_f16_out(
+                            strm, layer.W_k, rk.ctx_norm_f16, rk.k_f16, chunk,
+                            rk.gemm_scratch, rk.gemm_scratch_b, false); !s.ok()) {
+                        return s;
+                    }
+                    if (auto s = kernels::gemm_f16_in_f16_out(
+                            strm, layer.W_v, rk.ctx_norm_f16, rk.v_f16, chunk,
+                            rk.gemm_scratch, rk.gemm_scratch_b, false); !s.ok()) {
+                        return s;
+                    }
+                    kernels::QkvPrepParams qp{};
+                    qp.k_in_f16        = rk.k_f16;
+                    qp.v_in_f16        = rk.v_f16;
+                    qp.k_pool          = layer.k_pool_dev;
+                    qp.v_pool          = layer.v_pool_dev;
+                    qp.k_norm_w_f32    = layer.k_norm_w;
+                    qp.block_table_dev = rk.bt_dev;
+                    qp.T               = chunk;
+                    qp.n_head_q        = 0u;
+                    qp.n_head_kv       = rk.kv_assign.kv_head_count;
+                    qp.head_dim        = spec_.head_dim;
+                    qp.rope_dim        = spec_.rope_dim;
+                    qp.pos_base        = ctx_len_;
+                    qp.swa_ring_blocks = swa_ring_blocks_;
+                    qp.rms_eps         = spec_.rms_eps;
+                    qp.freq_base       = spec_.rope_freq_base;
+                    qp.rope_mode       = cfg_.rope_mode;
+                    qp.k_dtype         = kernels::KvDtype::F16;
+                    qp.v_dtype         = kernels::KvDtype::F16;
+                    if (auto s = kernels::launch_qkv_prep(strm, qp); !s.ok()) {
+                        return s;
+                    }
+                }
+                return core::Status::Ok();
+            }); !st.ok()) {
+            return st;
+        }
+
+        ctx_len_             += chunk;
+        ctx_tokens_ingested_ += chunk;
+        cursor               += chunk;
+    }
     return core::Status::Ok();
 #endif
 }
@@ -2013,6 +3525,12 @@ core::Status DFlash2Drafter::propose_tree(
 
     const uint32_t B       = spec_.block_size;
     const uint32_t n_draft = B - 1u;
+
+    if (tp_shard_active_) {
+        if (auto st = propose_tree_tp_sharded(stream, anchor_token, B); !st.ok()) {
+            return st;
+        }
+    } else {
     const uint64_t next_sq = ++draft_step_seq_;
 
     // Update static StepParams asynchronously (anchor_token carried in seq_id for 100% static graph replay!)
@@ -2053,6 +3571,7 @@ core::Status DFlash2Drafter::propose_tree(
     // Lock-free coherent mailbox poll (zero hipStreamSynchronize!)
     if (auto st = mailbox_.wait_for_seq(next_sq, std::chrono::milliseconds(15000), &stream); !st.ok()) {
         return st;
+    }
     }
 
     // Assemble CandidateSlots from coherent pinned unary_vtopk + optional draft->target vocab remap
@@ -2095,6 +3614,944 @@ core::Status DFlash2Drafter::propose_tree(
 #endif
 }
 
+core::Status DFlash2Drafter::record_tp2_p2p_draft_rank(
+    uint32_t r,
+    runtime::HipStream& stream,
+    uint32_t B,
+    bool short_kv) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)r; (void)stream; (void)B; (void)short_kv;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
+#else
+    auto& rk   = tp_ranks_[r];
+    auto& peer = tp_ranks_[1u - r];
+    const runtime::StepParams* sp_dev = rk.step_params.device_ptr();
+    const uint32_t H       = spec_.hidden_size;
+    const uint32_t n_draft = B - 1u;
+    const uint32_t conv_lo_cols = static_cast<uint32_t>(tp_ranks_[0].conv_row_shard.count());
+    uint32_t phase = 1u;
+
+    // 1. Assemble [anchor, mask, ..., mask] & embed lookup on both ranks
+    if (auto st = detail::hip_launch_dflash2_assemble_block_tokens(
+            stream, rk.block_tokens_dev, sp_dev, 0, spec_.mask_token_id, B); !st.ok()) {
+        return st;
+    }
+    if (auto st = kernels::embed_lookup_repacked(
+            stream, rk.W_embd_active, rk.block_tokens_dev, B, rk.res_a_f32, 1.0f); !st.ok()) {
+        return st;
+    }
+    {
+        kernels::MTurnParams mt0{};
+        mt0.residual_f32                = rk.res_a_f32;
+        mt0.pre_norm_w_f32              = rk.layers[0].attn_norm_w;
+        mt0.norm_out_f16                = rk.h_norm_f16;
+        mt0.T                           = B;
+        mt0.H                           = H;
+        mt0.rms_eps                     = spec_.rms_eps;
+        mt0.normalize_residual_in_place = cfg_.apply_embed_norm;
+        if (auto st = kernels::launch_m_turn(stream, mt0); !st.ok()) {
+            return st;
+        }
+    }
+
+    // 2. Sharded transformer layers with fused GEMM-epilogue BAR1 P2P + alternating inboxes (0 WAR hazard!)
+    for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+        const auto& layer = rk.layers[l];
+        const auto& lo    = rk.layer_layouts[l];
+
+        // Attention pre-conv
+        const void* attn_in_f16 = rk.h_norm_f16;
+        if (lo.has_attn_conv) {
+            if (tp_conv_sharded_) {
+                const uint32_t ph       = phase++;
+                void*          peer_in  = peer.draft_peer_inbox_buf[ph & 1u].data();
+                const void*    my_in    = rk.draft_peer_inbox_buf[ph & 1u].data();
+                kernels::GemmPeerPushF16 pp{};
+                pp.peer_dst_f16       = peer_in;
+                pp.local_done_counter = rk.draft_counter_dev;
+                pp.peer_signal_dev    = peer.draft_signal_dev;
+                pp.step_params_dev    = sp_dev;
+                pp.phase_id           = ph;
+                pp.local_also_f16     = true;
+                if (auto st = kernels::gemm_f16_in_f32_out_peer_push_f16(
+                        stream, layer.W_attn_conv_proj, rk.h_norm_f16, rk.conv_delta_local_f32,
+                        B, rk.gemm_scratch, rk.gemm_scratch_b, pp, false, 1u); !st.ok()) {
+                    return st;
+                }
+                DFlash2DynConvParams cp{};
+                cp.stream0_f16          = rk.h_norm_f16;
+                cp.conv_base_f32        = layer.attn_conv_base;
+                cp.delta_lo_f16         = (r == 0u) ? static_cast<const void*>(rk.conv_delta_local_f32) : my_in;
+                cp.delta_hi_f16         = (r == 0u) ? my_in : static_cast<const void*>(rk.conv_delta_local_f32);
+                cp.delta_merged_out_f32 = rk.conv_delta_f32;
+                cp.delta_lo_cols        = conv_lo_cols;
+                cp.out_f16              = rk.h_conv_f16;
+                cp.wait_signal_dev      = rk.draft_signal_dev;
+                cp.step_params_dev      = sp_dev;
+                cp.wait_phase_id        = ph;
+                cp.B                    = B;
+                cp.H                    = H;
+                cp.group_size           = spec_.conv_group_size;
+                cp.stream_mode          = 0u;
+                if (auto st = launch_dflash2_dyn_conv(stream, cp); !st.ok()) {
+                    return st;
+                }
+            } else {
+                if (auto st = kernels::gemm_f16_in_f32_out(
+                        stream, layer.W_attn_conv_proj, rk.h_norm_f16, rk.conv_delta_f32,
+                        B, rk.gemm_scratch, rk.gemm_scratch_b, false); !st.ok()) {
+                    return st;
+                }
+                DFlash2DynConvParams cp{};
+                cp.stream0_f16    = rk.h_norm_f16;
+                cp.conv_base_f32  = layer.attn_conv_base;
+                cp.conv_delta_f32 = rk.conv_delta_f32;
+                cp.out_f16        = rk.h_conv_f16;
+                cp.B              = B;
+                cp.H              = H;
+                cp.group_size     = spec_.conv_group_size;
+                cp.stream_mode    = 0u;
+                if (auto st = launch_dflash2_dyn_conv(stream, cp); !st.ok()) {
+                    return st;
+                }
+            }
+            attn_in_f16 = rk.h_conv_f16;
+        }
+
+        // Local QKV + QkvPrep + FA2 (half heads per GPU!)
+        if (auto st = kernels::gemm_qkvg_f16_in_f16_out(
+                stream, layer.W_q, layer.W_k, layer.W_v, nullptr,
+                attn_in_f16, rk.q_f16, rk.k_f16, rk.v_f16, nullptr,
+                B, rk.gemm_scratch, rk.gemm_scratch_b); !st.ok()) {
+            return st;
+        }
+        kernels::QkvPrepParams qp{};
+        qp.q_in_f16        = rk.q_f16;
+        qp.k_in_f16        = rk.k_f16;
+        qp.v_in_f16        = rk.v_f16;
+        qp.q_out_f16       = rk.q_f16;
+        qp.k_pool          = layer.k_pool_dev;
+        qp.v_pool          = layer.v_pool_dev;
+        qp.q_norm_w_f32    = layer.q_norm_w;
+        qp.k_norm_w_f32    = layer.k_norm_w;
+        qp.step_params_dev = sp_dev;
+        qp.block_table_dev = rk.bt_dev;
+        qp.T               = B;
+        qp.n_head_q        = rk.kv_assign.q_head_count;
+        qp.n_head_kv       = rk.kv_assign.kv_head_count;
+        qp.head_dim        = spec_.head_dim;
+        qp.rope_dim        = spec_.rope_dim;
+        qp.swa_ring_blocks = swa_ring_blocks_;
+        qp.rms_eps         = spec_.rms_eps;
+        qp.freq_base       = spec_.rope_freq_base;
+        qp.rope_mode       = cfg_.rope_mode;
+        qp.k_dtype         = kernels::KvDtype::F16;
+        qp.v_dtype         = kernels::KvDtype::F16;
+        if (auto st = kernels::launch_qkv_prep(stream, qp); !st.ok()) {
+            return st;
+        }
+
+        kernels::PagedAttentionParams ap{};
+        ap.q_f16               = rk.q_f16;
+        ap.k_pool              = layer.k_pool_dev;
+        ap.v_pool              = layer.v_pool_dev;
+        ap.out_f16             = rk.attn_out_f16;
+        ap.step_params_dev     = sp_dev;
+        ap.block_table_dev     = rk.bt_dev;
+        ap.scratch             = rk.fa2_scratch;
+        ap.scratch_bytes       = rk.fa2_scratch_b;
+        ap.T                   = B;
+        ap.n_head_q            = rk.kv_assign.q_head_count;
+        ap.n_head_kv           = rk.kv_assign.kv_head_count;
+        ap.head_dim            = spec_.head_dim;
+        ap.swa_window          = spec_.sliding_window;
+        ap.swa_ring_blocks     = swa_ring_blocks_;
+        ap.max_n_kv_hint       = spec_.sliding_window + B;
+        ap.num_splits_override = short_kv ? 1u : dflash_wmma_fa2_splits_for_heads(spec_, rk.kv_assign.q_head_count);
+        ap.causal              = spec_.causal;
+        ap.k_dtype             = kernels::KvDtype::F16;
+        ap.v_dtype             = kernels::KvDtype::F16;
+        if (auto st = kernels::launch_paged_attention(stream, ap); !st.ok()) {
+            return st;
+        }
+
+        // Col-sharded W_o + fused epilogue BAR1 push+signal
+        {
+            const uint32_t ph      = phase++;
+            void*          peer_in = peer.draft_peer_inbox_buf[ph & 1u].data();
+            const void*    my_in   = rk.draft_peer_inbox_buf[ph & 1u].data();
+            const bool     fuse_wo = kernels::can_fuse_gemm_peer_push_f16(layer.W_o.rows, layer.W_o.cols, B, false, 1u);
+            if (fuse_wo) {
+                kernels::GemmPeerPushF16 pp{};
+                pp.peer_dst_f16       = peer_in;
+                pp.local_done_counter = rk.draft_counter_dev;
+                pp.peer_signal_dev    = peer.draft_signal_dev;
+                pp.step_params_dev    = sp_dev;
+                pp.phase_id           = ph;
+                pp.local_also_f16     = true;
+                if (auto st = kernels::gemm_f16_in_f32_out_peer_push_f16(
+                        stream, layer.W_o, rk.attn_out_f16, rk.branch_f32,
+                        B, rk.gemm_scratch, rk.gemm_scratch_b, pp, false, 1u); !st.ok()) {
+                    return st;
+                }
+            } else {
+                if (auto st = kernels::gemm_f16_in_f32_out(
+                        stream, layer.W_o, rk.attn_out_f16, rk.branch_f32,
+                        B, rk.gemm_scratch, rk.gemm_scratch_b, false); !st.ok()) {
+                    return st;
+                }
+                if (auto st = kernels::launch_push_peer_and_signal_f32_to_f16(
+                        stream, rk.branch_f32, peer_in, static_cast<uint64_t>(B) * H,
+                        rk.draft_counter_dev, peer.draft_signal_dev, sp_dev, ph); !st.ok()) {
+                    return st;
+                }
+            }
+
+            if (lo.has_attn_conv) {
+                DFlash2DynConvParams cp{};
+                cp.stream1_f32       = rk.branch_f32;
+                cp.stream1_local_f16 = fuse_wo ? static_cast<const void*>(rk.branch_f32) : nullptr;
+                cp.stream1_peer_f16  = my_in;
+                cp.conv_base_f32     = layer.attn_conv_base;
+                cp.conv_delta_f32    = rk.conv_delta_f32;
+                cp.out_f32           = rk.res_b_f32;
+                cp.wait_signal_dev   = rk.draft_signal_dev;
+                cp.step_params_dev   = sp_dev;
+                cp.wait_phase_id     = ph;
+                cp.B                 = B;
+                cp.H                 = H;
+                cp.group_size        = spec_.conv_group_size;
+                cp.stream_mode       = 1u;
+                cp.peer_first_order  = (r == 1u);
+                if (auto st = launch_dflash2_dyn_conv(stream, cp); !st.ok()) {
+                    return st;
+                }
+                kernels::MTurnParams mt{};
+                mt.residual_f32   = rk.res_a_f32;
+                mt.delta_f32      = rk.res_b_f32;
+                mt.pre_norm_w_f32 = layer.ffn_norm_w;
+                mt.norm_out_f16   = rk.h_norm_f16;
+                mt.T              = B;
+                mt.H              = H;
+                mt.rms_eps        = spec_.rms_eps;
+                if (auto st = kernels::launch_m_turn(stream, mt); !st.ok()) {
+                    return st;
+                }
+            } else {
+                kernels::MTurnParams mt{};
+                mt.residual_f32       = rk.res_a_f32;
+                mt.delta_f32          = rk.branch_f32;
+                mt.delta_peer_f16     = my_in;
+                mt.pre_norm_w_f32     = layer.ffn_norm_w;
+                mt.norm_out_f16       = rk.h_norm_f16;
+                mt.step_params_dev    = sp_dev;
+                mt.T                  = B;
+                mt.H                  = H;
+                mt.rms_eps            = spec_.rms_eps;
+                mt.peer_first_order   = (r == 1u);
+                mt.local_delta_is_f16 = fuse_wo;
+                mt.wait_signal_dev    = rk.draft_signal_dev;
+                mt.wait_phase_id      = ph;
+                if (auto st = kernels::launch_m_turn(stream, mt); !st.ok()) {
+                    return st;
+                }
+            }
+        }
+
+        // FFN pre-conv
+        const void* ffn_in_f16 = rk.h_norm_f16;
+        if (lo.has_ffn_conv) {
+            if (tp_conv_sharded_) {
+                const uint32_t ph      = phase++;
+                void*          peer_in = peer.draft_peer_inbox_buf[ph & 1u].data();
+                const void*    my_in   = rk.draft_peer_inbox_buf[ph & 1u].data();
+                kernels::GemmPeerPushF16 pp{};
+                pp.peer_dst_f16       = peer_in;
+                pp.local_done_counter = rk.draft_counter_dev;
+                pp.peer_signal_dev    = peer.draft_signal_dev;
+                pp.step_params_dev    = sp_dev;
+                pp.phase_id           = ph;
+                pp.local_also_f16     = true;
+                if (auto st = kernels::gemm_f16_in_f32_out_peer_push_f16(
+                        stream, layer.W_ffn_conv_proj, rk.h_norm_f16, rk.conv_delta_local_f32,
+                        B, rk.gemm_scratch, rk.gemm_scratch_b, pp, false, 1u); !st.ok()) {
+                    return st;
+                }
+                DFlash2DynConvParams cp{};
+                cp.stream0_f16          = rk.h_norm_f16;
+                cp.conv_base_f32        = layer.ffn_conv_base;
+                cp.delta_lo_f16         = (r == 0u) ? static_cast<const void*>(rk.conv_delta_local_f32) : my_in;
+                cp.delta_hi_f16         = (r == 0u) ? my_in : static_cast<const void*>(rk.conv_delta_local_f32);
+                cp.delta_merged_out_f32 = rk.conv_delta_f32;
+                cp.delta_lo_cols        = conv_lo_cols;
+                cp.out_f16              = rk.h_conv_f16;
+                cp.wait_signal_dev      = rk.draft_signal_dev;
+                cp.step_params_dev      = sp_dev;
+                cp.wait_phase_id        = ph;
+                cp.B                    = B;
+                cp.H                    = H;
+                cp.group_size           = spec_.conv_group_size;
+                cp.stream_mode          = 0u;
+                if (auto st = launch_dflash2_dyn_conv(stream, cp); !st.ok()) {
+                    return st;
+                }
+            } else {
+                if (auto st = kernels::gemm_f16_in_f32_out(
+                        stream, layer.W_ffn_conv_proj, rk.h_norm_f16, rk.conv_delta_f32,
+                        B, rk.gemm_scratch, rk.gemm_scratch_b, false); !st.ok()) {
+                    return st;
+                }
+                DFlash2DynConvParams cp{};
+                cp.stream0_f16    = rk.h_norm_f16;
+                cp.conv_base_f32  = layer.ffn_conv_base;
+                cp.conv_delta_f32 = rk.conv_delta_f32;
+                cp.out_f16        = rk.h_conv_f16;
+                cp.B              = B;
+                cp.H              = H;
+                cp.group_size     = spec_.conv_group_size;
+                cp.stream_mode    = 0u;
+                if (auto st = launch_dflash2_dyn_conv(stream, cp); !st.ok()) {
+                    return st;
+                }
+            }
+            ffn_in_f16 = rk.h_conv_f16;
+        }
+
+        // Row-sharded SwiGLU + col-sharded W_down + fused epilogue BAR1 push+signal
+        if (auto st = kernels::gemm_swiglu_f16_in_f16_out(
+                stream, layer.W_ffn_gate, layer.W_ffn_up, ffn_in_f16, rk.ffn_hidden_f16,
+                B, rk.gemm_scratch, rk.gemm_scratch_b); !st.ok()) {
+            return st;
+        }
+        {
+            const uint32_t ph        = phase++;
+            void*          peer_in   = peer.draft_peer_inbox_buf[ph & 1u].data();
+            const void*    my_in     = rk.draft_peer_inbox_buf[ph & 1u].data();
+            const bool     fuse_down = kernels::can_fuse_gemm_peer_push_f16(layer.W_ffn_down.rows, layer.W_ffn_down.cols, B, false, 1u);
+            if (fuse_down) {
+                kernels::GemmPeerPushF16 pp{};
+                pp.peer_dst_f16       = peer_in;
+                pp.local_done_counter = rk.draft_counter_dev;
+                pp.peer_signal_dev    = peer.draft_signal_dev;
+                pp.step_params_dev    = sp_dev;
+                pp.phase_id           = ph;
+                pp.local_also_f16     = true;
+                if (auto st = kernels::gemm_f16_in_f32_out_peer_push_f16(
+                        stream, layer.W_ffn_down, rk.ffn_hidden_f16, rk.branch_f32,
+                        B, rk.gemm_scratch, rk.gemm_scratch_b, pp, false, 1u); !st.ok()) {
+                    return st;
+                }
+            } else {
+                if (auto st = kernels::gemm_f16_in_f32_out(
+                        stream, layer.W_ffn_down, rk.ffn_hidden_f16, rk.branch_f32,
+                        B, rk.gemm_scratch, rk.gemm_scratch_b, false); !st.ok()) {
+                    return st;
+                }
+                if (auto st = kernels::launch_push_peer_and_signal_f32_to_f16(
+                        stream, rk.branch_f32, peer_in, static_cast<uint64_t>(B) * H,
+                        rk.draft_counter_dev, peer.draft_signal_dev, sp_dev, ph); !st.ok()) {
+                    return st;
+                }
+            }
+
+            const float* next_w = (l + 1u < spec_.n_layers) ? rk.layers[l + 1u].attn_norm_w : rk.output_norm_w;
+            if (lo.has_ffn_conv) {
+                DFlash2DynConvParams cp{};
+                cp.stream1_f32       = rk.branch_f32;
+                cp.stream1_local_f16 = fuse_down ? static_cast<const void*>(rk.branch_f32) : nullptr;
+                cp.stream1_peer_f16  = my_in;
+                cp.conv_base_f32     = layer.ffn_conv_base;
+                cp.conv_delta_f32    = rk.conv_delta_f32;
+                cp.out_f32           = rk.res_b_f32;
+                cp.wait_signal_dev   = rk.draft_signal_dev;
+                cp.step_params_dev   = sp_dev;
+                cp.wait_phase_id     = ph;
+                cp.B                 = B;
+                cp.H                 = H;
+                cp.group_size        = spec_.conv_group_size;
+                cp.stream_mode       = 1u;
+                cp.peer_first_order  = (r == 1u);
+                if (auto st = launch_dflash2_dyn_conv(stream, cp); !st.ok()) {
+                    return st;
+                }
+                kernels::MTurnParams mt{};
+                mt.residual_f32   = rk.res_a_f32;
+                mt.delta_f32      = rk.res_b_f32;
+                mt.pre_norm_w_f32 = next_w;
+                mt.norm_out_f16   = rk.h_norm_f16;
+                mt.T              = B;
+                mt.H              = H;
+                mt.rms_eps        = spec_.rms_eps;
+                if (auto st = kernels::launch_m_turn(stream, mt); !st.ok()) {
+                    return st;
+                }
+            } else {
+                kernels::MTurnParams mt{};
+                mt.residual_f32       = rk.res_a_f32;
+                mt.delta_f32          = rk.branch_f32;
+                mt.delta_peer_f16     = my_in;
+                mt.pre_norm_w_f32     = next_w;
+                mt.norm_out_f16       = rk.h_norm_f16;
+                mt.step_params_dev    = sp_dev;
+                mt.T                  = B;
+                mt.H                  = H;
+                mt.rms_eps            = spec_.rms_eps;
+                mt.peer_first_order   = (r == 1u);
+                mt.local_delta_is_f16 = fuse_down;
+                mt.wait_signal_dev    = rk.draft_signal_dev;
+                mt.wait_phase_id      = ph;
+                if (auto st = kernels::launch_m_turn(stream, mt); !st.ok()) {
+                    return st;
+                }
+            }
+        }
+    }
+
+    // 3. Split-row shared target LM head + local VTopK on BOTH ranks inside the SAME static graph (0 peer hidden copy!)
+    const void*    draft_hidden_f16 = static_cast<const uint16_t*>(rk.h_norm_f16) + H;
+    const uint32_t lm_vocab         = rk.W_lm_head_active.rows;
+    if (auto st = kernels::gemm_f16_in_f32_out(
+            stream, rk.W_lm_head_active, draft_hidden_f16, rk.draft_logits_f32,
+            n_draft, rk.gemm_scratch, rk.gemm_scratch_b, false); !st.ok()) {
+        return st;
+    }
+    if (std::fabs(cfg_.lm_logit_scale - 1.0f) > 1e-7f || cfg_.lm_logit_softcap > 0.0f) {
+        if (auto st = kernels::launch_logit_scale_softcap(
+                stream, rk.draft_logits_f32, n_draft, lm_vocab,
+                cfg_.lm_logit_scale, cfg_.lm_logit_softcap); !st.ok()) {
+            return st;
+        }
+    }
+    auto* partials_dev = tp_vtopk_partials_pinned_.device_as<kernels::VTopKRow>();
+    kernels::VTopKLocalParams vp{};
+    vp.logits_f32    = rk.draft_logits_f32;
+    vp.out_rows_dev  = partials_dev + static_cast<size_t>(r) * n_draft;
+    vp.scratch       = rk.vtopk_scratch;
+    vp.scratch_bytes = rk.vtopk_scratch_b;
+    vp.T             = n_draft;
+    vp.vocab_local   = lm_vocab;
+    vp.vocab_offset  = rk.vocab_offset;
+    vp.k             = std::min<uint32_t>(spec_.selector_top_k, lm_vocab);
+    vp.skip_lse      = true;
+    if (auto st = kernels::launch_tp_vtopk_local(stream, vp); !st.ok()) {
+        return st;
+    }
+
+    // 4. Hardware BAR1 sync + Rank-0 merge + bilinear selector + coherent mailbox publish (ZERO CPU sync!)
+    const uint32_t lm_done_phase = phase++;
+    if (r == 1u) {
+        return kernels::launch_signal_peer_u64(stream, peer.draft_signal_dev, sp_dev, lm_done_phase);
+    }
+
+    if (auto st = kernels::launch_wait_peer_signal_u64(stream, rk.draft_signal_dev, sp_dev, lm_done_phase); !st.ok()) {
+        return st;
+    }
+    kernels::VTopKMergeRanksParams mp{};
+    mp.rank_rows_dev = tp_vtopk_ptrs_pinned_.device_as<const kernels::VTopKRow* const>();
+    mp.out_rows_dev  = unary_vtopk_pinned_.device_as<kernels::VTopKRow>();
+    mp.world_size    = 2u;
+    mp.T             = n_draft;
+    mp.k             = spec_.selector_top_k;
+    if (auto st = kernels::launch_tp_vtopk_merge_ranks(stream, mp); !st.ok()) {
+        return st;
+    }
+
+    if (spec_.has_selector) {
+        if (auto st = kernels::gemm_f16_in_f32_out(
+                stream, rk.W_selector_hidden, draft_hidden_f16, rk.selector_proj_f32,
+                n_draft, rk.gemm_scratch, rk.gemm_scratch_b, false); !st.ok()) {
+            return st;
+        }
+        DFlash2SelectorScoreParams ssp{};
+        ssp.unary_vtopk_dev   = unary_vtopk_pinned_.device_as<const kernels::VTopKRow>();
+        ssp.selector_proj_f32 = rk.selector_proj_f32;
+        ssp.pred_codebook_dev = cfg_.selector_codebooks_in_vram
+                                    ? pred_codebook_vram_.as<const uint16_t>()
+                                    : pred_codebook_pinned_.device_as<const uint16_t>();
+        ssp.succ_codebook_dev = cfg_.selector_codebooks_in_vram
+                                    ? succ_codebook_vram_.as<const uint16_t>()
+                                    : succ_codebook_pinned_.device_as<const uint16_t>();
+        ssp.scores_out_f32    = selector_scores_pinned_.device_as<float>();
+        ssp.step_params_dev   = sp_dev;
+        ssp.anchor_token      = 0;
+        ssp.n_slots           = n_draft;
+        ssp.top_k             = spec_.selector_top_k;
+        ssp.rank              = spec_.selector_rank;
+        ssp.vocab_size        = spec_.vocab_size;
+        ssp.codebook_is_bf16  = codebook_is_bf16_;
+        if (auto st = launch_dflash2_selector_score(stream, ssp); !st.ok()) {
+            return st;
+        }
+    }
+
+    return detail::hip_launch_dflash2_publish_ready(stream, mailbox_.device_ptr(), sp_dev, 0u);
+#endif
+}
+
+core::Status DFlash2Drafter::run_tp_generic_draft(uint32_t B, bool short_kv) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)B; (void)short_kv;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
+#else
+    const uint32_t H       = spec_.hidden_size;
+    const uint32_t n_draft = B - 1u;
+    const uint32_t n_grp   = spec_.n_conv_groups();
+    const uint32_t total_d = 4u * n_grp;
+
+    std::vector<float*> branch_ptrs(tp_world_size_, nullptr);
+    for (uint32_t r = 0u; r < tp_world_size_; ++r) {
+        branch_ptrs[r] = tp_ranks_[r].branch_f32;
+    }
+
+    // 1. Assemble [anchor, mask, ...] + embed + Layer 0 pre-norm on all ranks
+    if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+            auto& rk   = tp_ranks_[r];
+            auto& strm = *rk.stream;
+            auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+            if (!dg.ok()) return dg.status();
+            const auto* sp_dev = rk.step_params.device_ptr();
+            if (auto s = detail::hip_launch_dflash2_assemble_block_tokens(
+                    strm, rk.block_tokens_dev, sp_dev, 0, spec_.mask_token_id, B); !s.ok()) return s;
+            if (auto s = kernels::embed_lookup_repacked(
+                    strm, rk.W_embd_active, rk.block_tokens_dev, B, rk.res_a_f32, 1.0f); !s.ok()) return s;
+            kernels::MTurnParams mt0{};
+            mt0.residual_f32                = rk.res_a_f32;
+            mt0.pre_norm_w_f32              = rk.layers[0].attn_norm_w;
+            mt0.norm_out_f16                = rk.h_norm_f16;
+            mt0.T                           = B;
+            mt0.H                           = H;
+            mt0.rms_eps                     = spec_.rms_eps;
+            mt0.normalize_residual_in_place = cfg_.apply_embed_norm;
+            return kernels::launch_m_turn(strm, mt0);
+        }); !st.ok()) {
+        return st;
+    }
+
+    auto gather_conv_proj = [&](uint32_t l, bool is_ffn) -> core::Status {
+        if (!tp_conv_sharded_) {
+            return tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& rk   = tp_ranks_[r];
+                auto& strm = *rk.stream;
+                auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                if (!dg.ok()) return dg.status();
+                const auto& Wc = is_ffn ? rk.layers[l].W_ffn_conv_proj : rk.layers[l].W_attn_conv_proj;
+                return kernels::gemm_f16_in_f32_out(
+                    strm, Wc, rk.h_norm_f16, rk.conv_delta_f32, B, rk.gemm_scratch, rk.gemm_scratch_b, false);
+            });
+        }
+        // Row-sharded conv_proj gather via coherent pinned buffer (0 hipMalloc!)
+        if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& rk   = tp_ranks_[r];
+                auto& strm = *rk.stream;
+                auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                if (!dg.ok()) return dg.status();
+                const auto& Wc = is_ffn ? rk.layers[l].W_ffn_conv_proj : rk.layers[l].W_attn_conv_proj;
+                if (auto s = kernels::gemm_f16_in_f32_out(
+                        strm, Wc, rk.h_norm_f16, rk.conv_delta_local_f32, B,
+                        rk.gemm_scratch, rk.gemm_scratch_b, false); !s.ok()) return s;
+                const size_t local_cols = static_cast<size_t>(rk.conv_row_shard.count());
+                float* dst = tp_conv_gather_pinned_.host_as<float>() + rk.conv_row_shard.start;
+                hipError_t err = hipMemcpy2DAsync(
+                    dst, static_cast<size_t>(total_d) * sizeof(float),
+                    rk.conv_delta_local_f32, local_cols * sizeof(float),
+                    local_cols * sizeof(float), B,
+                    hipMemcpyDeviceToHost, strm.native_handle());
+                if (err != hipSuccess) {
+                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                }
+                return strm.synchronize();
+            }); !st.ok()) {
+            return st;
+        }
+        return tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+            auto& rk   = tp_ranks_[r];
+            auto& strm = *rk.stream;
+            auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+            if (!dg.ok()) return dg.status();
+            hipError_t err = hipMemcpyAsync(
+                rk.conv_delta_f32, tp_conv_gather_pinned_.host_ptr(),
+                static_cast<size_t>(B) * total_d * sizeof(float),
+                hipMemcpyHostToDevice, strm.native_handle());
+            if (err != hipSuccess) {
+                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            }
+            return core::Status::Ok();
+        });
+    };
+
+    // 2. Layers
+    for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+        const bool has_attn_conv = tp_ranks_[0].layer_layouts[l].has_attn_conv;
+        if (has_attn_conv) {
+            if (auto st = gather_conv_proj(l, false); !st.ok()) return st;
+        }
+
+        // Attn pre-conv + QKV + QkvPrep + FA2 + W_o
+        if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& rk   = tp_ranks_[r];
+                auto& strm = *rk.stream;
+                auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                if (!dg.ok()) return dg.status();
+                const auto& layer  = rk.layers[l];
+                const auto* sp_dev = rk.step_params.device_ptr();
+
+                const void* attn_in_f16 = rk.h_norm_f16;
+                if (has_attn_conv) {
+                    DFlash2DynConvParams cp{};
+                    cp.stream0_f16    = rk.h_norm_f16;
+                    cp.conv_base_f32  = layer.attn_conv_base;
+                    cp.conv_delta_f32 = rk.conv_delta_f32;
+                    cp.out_f16        = rk.h_conv_f16;
+                    cp.B              = B;
+                    cp.H              = H;
+                    cp.group_size     = spec_.conv_group_size;
+                    cp.stream_mode    = 0u;
+                    if (auto s = launch_dflash2_dyn_conv(strm, cp); !s.ok()) return s;
+                    attn_in_f16 = rk.h_conv_f16;
+                }
+                if (auto s = kernels::gemm_qkvg_f16_in_f16_out(
+                        strm, layer.W_q, layer.W_k, layer.W_v, nullptr,
+                        attn_in_f16, rk.q_f16, rk.k_f16, rk.v_f16, nullptr,
+                        B, rk.gemm_scratch, rk.gemm_scratch_b); !s.ok()) return s;
+                kernels::QkvPrepParams qp{};
+                qp.q_in_f16        = rk.q_f16;
+                qp.k_in_f16        = rk.k_f16;
+                qp.v_in_f16        = rk.v_f16;
+                qp.q_out_f16       = rk.q_f16;
+                qp.k_pool          = layer.k_pool_dev;
+                qp.v_pool          = layer.v_pool_dev;
+                qp.q_norm_w_f32    = layer.q_norm_w;
+                qp.k_norm_w_f32    = layer.k_norm_w;
+                qp.step_params_dev = sp_dev;
+                qp.block_table_dev = rk.bt_dev;
+                qp.T               = B;
+                qp.n_head_q        = rk.kv_assign.q_head_count;
+                qp.n_head_kv       = rk.kv_assign.kv_head_count;
+                qp.head_dim        = spec_.head_dim;
+                qp.rope_dim        = spec_.rope_dim;
+                qp.swa_ring_blocks = swa_ring_blocks_;
+                qp.rms_eps         = spec_.rms_eps;
+                qp.freq_base       = spec_.rope_freq_base;
+                qp.rope_mode       = cfg_.rope_mode;
+                qp.k_dtype         = kernels::KvDtype::F16;
+                qp.v_dtype         = kernels::KvDtype::F16;
+                if (auto s = kernels::launch_qkv_prep(strm, qp); !s.ok()) return s;
+
+                kernels::PagedAttentionParams ap{};
+                ap.q_f16               = rk.q_f16;
+                ap.k_pool              = layer.k_pool_dev;
+                ap.v_pool              = layer.v_pool_dev;
+                ap.out_f16             = rk.attn_out_f16;
+                ap.step_params_dev     = sp_dev;
+                ap.block_table_dev     = rk.bt_dev;
+                ap.scratch             = rk.fa2_scratch;
+                ap.scratch_bytes       = rk.fa2_scratch_b;
+                ap.T                   = B;
+                ap.n_head_q            = rk.kv_assign.q_head_count;
+                ap.n_head_kv           = rk.kv_assign.kv_head_count;
+                ap.head_dim            = spec_.head_dim;
+                ap.swa_window          = spec_.sliding_window;
+                ap.swa_ring_blocks     = swa_ring_blocks_;
+                ap.max_n_kv_hint       = spec_.sliding_window + B;
+                ap.num_splits_override = short_kv ? 1u : dflash_wmma_fa2_splits_for_heads(spec_, rk.kv_assign.q_head_count);
+                ap.causal              = spec_.causal;
+                ap.k_dtype             = kernels::KvDtype::F16;
+                ap.v_dtype             = kernels::KvDtype::F16;
+                if (auto s = kernels::launch_paged_attention(strm, ap); !s.ok()) return s;
+
+                return kernels::gemm_f16_in_f32_out(
+                    strm, layer.W_o, rk.attn_out_f16, rk.branch_f32, B, rk.gemm_scratch, rk.gemm_scratch_b, false);
+            }); !st.ok()) {
+            return st;
+        }
+
+        if (auto st = tp_world_->allreduce_sum_fp32(branch_ptrs, static_cast<size_t>(B) * H, B); !st.ok()) {
+            return st;
+        }
+
+        // Attn post-conv + MTurn
+        if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& rk   = tp_ranks_[r];
+                auto& strm = *rk.stream;
+                auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                if (!dg.ok()) return dg.status();
+                const auto& layer = rk.layers[l];
+                const float* attn_delta = rk.branch_f32;
+                if (has_attn_conv) {
+                    DFlash2DynConvParams cp{};
+                    cp.stream1_f32    = rk.branch_f32;
+                    cp.conv_base_f32  = layer.attn_conv_base;
+                    cp.conv_delta_f32 = rk.conv_delta_f32;
+                    cp.out_f32        = rk.res_b_f32;
+                    cp.B              = B;
+                    cp.H              = H;
+                    cp.group_size     = spec_.conv_group_size;
+                    cp.stream_mode    = 1u;
+                    if (auto s = launch_dflash2_dyn_conv(strm, cp); !s.ok()) return s;
+                    attn_delta = rk.res_b_f32;
+                }
+                kernels::MTurnParams mt{};
+                mt.residual_f32   = rk.res_a_f32;
+                mt.delta_f32      = attn_delta;
+                mt.pre_norm_w_f32 = layer.ffn_norm_w;
+                mt.norm_out_f16   = rk.h_norm_f16;
+                mt.T              = B;
+                mt.H              = H;
+                mt.rms_eps        = spec_.rms_eps;
+                return kernels::launch_m_turn(strm, mt);
+            }); !st.ok()) {
+            return st;
+        }
+
+        const bool has_ffn_conv = tp_ranks_[0].layer_layouts[l].has_ffn_conv;
+        if (has_ffn_conv) {
+            if (auto st = gather_conv_proj(l, true); !st.ok()) return st;
+        }
+
+        // FFN pre-conv + SwiGLU + W_down
+        if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& rk   = tp_ranks_[r];
+                auto& strm = *rk.stream;
+                auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                if (!dg.ok()) return dg.status();
+                const auto& layer = rk.layers[l];
+                const void* ffn_in_f16 = rk.h_norm_f16;
+                if (has_ffn_conv) {
+                    DFlash2DynConvParams cp{};
+                    cp.stream0_f16    = rk.h_norm_f16;
+                    cp.conv_base_f32  = layer.ffn_conv_base;
+                    cp.conv_delta_f32 = rk.conv_delta_f32;
+                    cp.out_f16        = rk.h_conv_f16;
+                    cp.B              = B;
+                    cp.H              = H;
+                    cp.group_size     = spec_.conv_group_size;
+                    cp.stream_mode    = 0u;
+                    if (auto s = launch_dflash2_dyn_conv(strm, cp); !s.ok()) return s;
+                    ffn_in_f16 = rk.h_conv_f16;
+                }
+                if (auto s = kernels::gemm_swiglu_f16_in_f16_out(
+                        strm, layer.W_ffn_gate, layer.W_ffn_up, ffn_in_f16, rk.ffn_hidden_f16,
+                        B, rk.gemm_scratch, rk.gemm_scratch_b); !s.ok()) return s;
+                return kernels::gemm_f16_in_f32_out(
+                    strm, layer.W_ffn_down, rk.ffn_hidden_f16, rk.branch_f32,
+                    B, rk.gemm_scratch, rk.gemm_scratch_b, false);
+            }); !st.ok()) {
+            return st;
+        }
+
+        if (auto st = tp_world_->allreduce_sum_fp32(branch_ptrs, static_cast<size_t>(B) * H, B); !st.ok()) {
+            return st;
+        }
+
+        // FFN post-conv + MTurn
+        if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& rk   = tp_ranks_[r];
+                auto& strm = *rk.stream;
+                auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                if (!dg.ok()) return dg.status();
+                const auto& layer = rk.layers[l];
+                const float* ffn_delta = rk.branch_f32;
+                if (has_ffn_conv) {
+                    DFlash2DynConvParams cp{};
+                    cp.stream1_f32    = rk.branch_f32;
+                    cp.conv_base_f32  = layer.ffn_conv_base;
+                    cp.conv_delta_f32 = rk.conv_delta_f32;
+                    cp.out_f32        = rk.res_b_f32;
+                    cp.B              = B;
+                    cp.H              = H;
+                    cp.group_size     = spec_.conv_group_size;
+                    cp.stream_mode    = 1u;
+                    if (auto s = launch_dflash2_dyn_conv(strm, cp); !s.ok()) return s;
+                    ffn_delta = rk.res_b_f32;
+                }
+                const float* next_w = (l + 1u < spec_.n_layers) ? rk.layers[l + 1u].attn_norm_w : rk.output_norm_w;
+                kernels::MTurnParams mt{};
+                mt.residual_f32   = rk.res_a_f32;
+                mt.delta_f32      = ffn_delta;
+                mt.pre_norm_w_f32 = next_w;
+                mt.norm_out_f16   = rk.h_norm_f16;
+                mt.T              = B;
+                mt.H              = H;
+                mt.rms_eps        = spec_.rms_eps;
+                return kernels::launch_m_turn(strm, mt);
+            }); !st.ok()) {
+            return st;
+        }
+    }
+
+    // 3. Parallel split-row LM head + VTopK local on all ranks
+    auto* partials_dev = tp_vtopk_partials_pinned_.device_as<kernels::VTopKRow>();
+    if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+            auto& rk   = tp_ranks_[r];
+            auto& strm = *rk.stream;
+            auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+            if (!dg.ok()) return dg.status();
+            const void* draft_hidden_f16 = static_cast<const uint16_t*>(rk.h_norm_f16) + H;
+            const uint32_t lm_vocab = rk.W_lm_head_active.rows;
+            if (auto s = kernels::gemm_f16_in_f32_out(
+                    strm, rk.W_lm_head_active, draft_hidden_f16, rk.draft_logits_f32,
+                    n_draft, rk.gemm_scratch, rk.gemm_scratch_b, false); !s.ok()) return s;
+            if (std::fabs(cfg_.lm_logit_scale - 1.0f) > 1e-7f || cfg_.lm_logit_softcap > 0.0f) {
+                if (auto s = kernels::launch_logit_scale_softcap(
+                        strm, rk.draft_logits_f32, n_draft, lm_vocab,
+                        cfg_.lm_logit_scale, cfg_.lm_logit_softcap); !s.ok()) return s;
+            }
+            kernels::VTopKLocalParams vp{};
+            vp.logits_f32    = rk.draft_logits_f32;
+            vp.out_rows_dev  = partials_dev + static_cast<size_t>(r) * n_draft;
+            vp.scratch       = rk.vtopk_scratch;
+            vp.scratch_bytes = rk.vtopk_scratch_b;
+            vp.T             = n_draft;
+            vp.vocab_local   = lm_vocab;
+            vp.vocab_offset  = rk.vocab_offset;
+            vp.k             = std::min<uint32_t>(spec_.selector_top_k, lm_vocab);
+            vp.skip_lse      = true;
+            return kernels::launch_tp_vtopk_local(strm, vp);
+        }); !st.ok()) {
+        return st;
+    }
+    if (auto st = tp_world_->synchronize_all(); !st.ok()) {
+        return st;
+    }
+
+    // 4. Rank 0 VTopK merge + bilinear selector + mailbox publish
+    auto& r0   = tp_ranks_[0];
+    auto& s0   = *r0.stream;
+    auto  dg0  = runtime::HipDeviceGuard::make(r0.device_id);
+    if (!dg0.ok()) return dg0.status();
+
+    kernels::VTopKMergeRanksParams mp{};
+    mp.rank_rows_dev = tp_vtopk_ptrs_pinned_.device_as<const kernels::VTopKRow* const>();
+    mp.out_rows_dev  = unary_vtopk_pinned_.device_as<kernels::VTopKRow>();
+    mp.world_size    = tp_world_size_;
+    mp.T             = n_draft;
+    mp.k             = spec_.selector_top_k;
+    if (auto st = kernels::launch_tp_vtopk_merge_ranks(s0, mp); !st.ok()) {
+        return st;
+    }
+
+    if (spec_.has_selector) {
+        const void* draft_hidden_f16 = static_cast<const uint16_t*>(r0.h_norm_f16) + H;
+        if (auto st = kernels::gemm_f16_in_f32_out(
+                s0, r0.W_selector_hidden, draft_hidden_f16, r0.selector_proj_f32,
+                n_draft, r0.gemm_scratch, r0.gemm_scratch_b, false); !st.ok()) {
+            return st;
+        }
+        DFlash2SelectorScoreParams ssp{};
+        ssp.unary_vtopk_dev   = unary_vtopk_pinned_.device_as<const kernels::VTopKRow>();
+        ssp.selector_proj_f32 = r0.selector_proj_f32;
+        ssp.pred_codebook_dev = cfg_.selector_codebooks_in_vram
+                                    ? pred_codebook_vram_.as<const uint16_t>()
+                                    : pred_codebook_pinned_.device_as<const uint16_t>();
+        ssp.succ_codebook_dev = cfg_.selector_codebooks_in_vram
+                                    ? succ_codebook_vram_.as<const uint16_t>()
+                                    : succ_codebook_pinned_.device_as<const uint16_t>();
+        ssp.scores_out_f32    = selector_scores_pinned_.device_as<float>();
+        ssp.step_params_dev   = r0.step_params.device_ptr();
+        ssp.anchor_token      = 0;
+        ssp.n_slots           = n_draft;
+        ssp.top_k             = spec_.selector_top_k;
+        ssp.rank              = spec_.selector_rank;
+        ssp.vocab_size        = spec_.vocab_size;
+        ssp.codebook_is_bf16  = codebook_is_bf16_;
+        if (auto st = launch_dflash2_selector_score(s0, ssp); !st.ok()) {
+            return st;
+        }
+    }
+
+    return detail::hip_launch_dflash2_publish_ready(s0, mailbox_.device_ptr(), r0.step_params.device_ptr(), 0u);
+#endif
+}
+
+core::Status DFlash2Drafter::propose_tree_tp_sharded(
+    const runtime::HipStream& stream,
+    int32_t anchor_token,
+    uint32_t B) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)stream; (void)anchor_token; (void)B;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
+#else
+    (void)stream;
+    const uint64_t next_sq  = ++draft_step_seq_;
+    const bool     short_kv = (B >= 8u && B <= 16u && (ctx_len_ + B) <= 192u);
+
+    // Upload static StepParams asynchronously to every rank
+    for (uint32_t r = 0u; r < tp_world_size_; ++r) {
+        auto& rk = tp_ranks_[r];
+        auto  dg = runtime::HipDeviceGuard::make(rk.device_id);
+        if (!dg.ok()) return dg.status();
+        auto* sp = rk.step_params.host_ptr();
+        sp->step_seq           = next_sq;
+        sp->pos                = ctx_len_;
+        sp->n_kv               = ctx_len_ + B;
+        sp->n_tokens           = B;
+        sp->seq_id             = static_cast<uint32_t>(anchor_token);
+        sp->swa_window         = spec_.sliding_window;
+        sp->kv_block_table_dev = rk.bt_dev;
+        sp->kv_write_slots_dev = nullptr;
+        sp->tree_mask_dev      = nullptr;
+        sp->mailbox_dev        = (r == 0u) ? mailbox_.device_ptr() : nullptr;
+        if (auto st = rk.step_params.upload_async(*rk.stream); !st.ok()) {
+            return st;
+        }
+    }
+
+    if (tp_p2p_active_) {
+        const uint32_t g_aux = (spec_.has_selector ? 1u : 0u) | (short_kv ? 2u : 0u);
+        const runtime::GraphKey key{kDFlashTpDraftGraphTag, B, g_aux};
+        bool launched_graph = false;
+
+        if (cfg_.enable_graphs) {
+            bool both_captured = true;
+            for (uint32_t r = 0u; r < 2u; ++r) {
+                auto& rk   = tp_ranks_[r];
+                auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
+                auto  dg   = runtime::HipDeviceGuard::make(rk.device_id);
+                if (!dg.ok()) return dg.status();
+                if (auto st = rk.graph_cache.capture_if_missing(
+                        key, strm, [&](runtime::HipStream& s) {
+                            return record_tp2_p2p_draft_rank(r, s, B, short_kv);
+                        }); !st.ok()) {
+                    both_captured = false;
+                    break;
+                }
+            }
+            if (both_captured) {
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    auto& rk   = tp_ranks_[r];
+                    auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
+                    auto  dg   = runtime::HipDeviceGuard::make(rk.device_id);
+                    if (!dg.ok()) return dg.status();
+                    if (auto st = rk.graph_cache.launch_cached(key, strm); !st.ok()) {
+                        return st;
+                    }
+                }
+                launched_graph = true;
+            }
+        }
+
+        if (!launched_graph) {
+            // --no-graphs: execute both ranks concurrently via TpWorld worker threads (0 deadlock, bit-exact to graph!)
+            if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                    auto& rk   = tp_ranks_[r];
+                    auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
+                    auto  dg   = runtime::HipDeviceGuard::make(rk.device_id);
+                    if (!dg.ok()) return dg.status();
+                    return record_tp2_p2p_draft_rank(r, strm, B, short_kv);
+                }); !st.ok()) {
+                return st;
+            }
+        }
+    } else {
+        if (auto st = run_tp_generic_draft(B, short_kv); !st.ok()) {
+            return st;
+        }
+    }
+
+    return mailbox_.wait_for_seq(next_sq, std::chrono::milliseconds(15000), tp_ranks_[0].stream);
+#endif
+}
+
 core::Status DFlash2Drafter::commit_accepted(
     std::span<const int32_t> /*accepted_tokens*/,
     std::span<const int32_t> /*accepted_slots*/) {
@@ -2104,6 +4561,26 @@ core::Status DFlash2Drafter::commit_accepted(
 
 core::Status DFlash2Drafter::evict_for_prefill() {
     if (!loaded_ || evicted_) {
+        return core::Status::Ok();
+    }
+    if (tp_shard_active_) {
+        for (const auto& rk : tp_ranks_) {
+            if (!rk.weights_shadow_pinned.valid()) {
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    "DFlash2Drafter::evict_for_prefill: evict_for_prefill_enabled was false at load");
+            }
+        }
+        for (auto& rk : tp_ranks_) {
+            rk.graph_cache.clear();
+            rk.workspace_lease.release();
+            rk.weights_lease.release();
+            bind_tp_rank_weight_pointers(rk, nullptr);
+            bind_tp_rank_workspace_pointers(rk, nullptr);
+        }
+        ctx_len_ = 0u;
+        evicted_ = true;
+        ++evictions_;
         return core::Status::Ok();
     }
     if (!weights_shadow_pinned_.valid()) {
@@ -2133,6 +4610,73 @@ core::Status DFlash2Drafter::restore_after_prefill(
         return core::Status::Error(core::ErrorCode::InvalidArgument, "DFlash2Drafter not loaded");
     }
     if (!evicted_) {
+        return core::Status::Ok();
+    }
+    if (tp_shard_active_) {
+        for (const auto& rk : tp_ranks_) {
+            if (!rk.weights_shadow_pinned.valid()) {
+                return core::Status::Error(core::ErrorCode::InvalidArgument, "DFlash2Drafter: missing pinned weight shadow");
+            }
+        }
+        tp_ranks_[0].active_arena = &arena;
+        std::vector<runtime::DynamicLease> w_leases(tp_world_size_);
+        std::vector<runtime::DynamicLease> ws_leases(tp_world_size_);
+        for (uint32_t r = 0u; r < tp_world_size_; ++r) {
+            auto& rk = tp_ranks_[r];
+            if (rk.active_arena == nullptr) {
+                return core::Status::Error(core::ErrorCode::InvalidArgument, "DFlash2Drafter: null rank arena on restore");
+            }
+            runtime::LeaseRequest w_req{};
+            w_req.owner_kind = runtime::LeaseOwnerKind::DrafterWeights;
+            w_req.bytes      = rk.weights_slab_bytes;
+            w_req.align      = 256ull;
+            w_req.priority   = 10;
+            w_req.evictable  = true;
+            auto wl_res = rk.active_arena->try_lease_dynamic(w_req);
+            if (!wl_res.ok()) {
+                return wl_res.status();
+            }
+            runtime::LeaseRequest ws_req{};
+            ws_req.owner_kind = runtime::LeaseOwnerKind::DrafterWeights;
+            ws_req.bytes      = rk.workspace_slab_bytes;
+            ws_req.align      = 256ull;
+            ws_req.priority   = 10;
+            ws_req.evictable  = true;
+            auto wsl_res = rk.active_arena->try_lease_dynamic(ws_req);
+            if (!wsl_res.ok()) {
+                wl_res.value().release();
+                return wsl_res.status();
+            }
+            w_leases[r]  = std::move(wl_res.value());
+            ws_leases[r] = std::move(wsl_res.value());
+        }
+
+        for (uint32_t r = 0u; r < tp_world_size_; ++r) {
+            auto& rk = tp_ranks_[r];
+            rk.weights_lease   = std::move(w_leases[r]);
+            rk.workspace_lease = std::move(ws_leases[r]);
+            const runtime::HipStream& r_strm = (r == 0u) ? stream : *rk.stream;
+            auto dg = runtime::HipDeviceGuard::make(rk.device_id);
+            if (!dg.ok()) return dg.status();
+            hipError_t err = hipMemcpyAsync(
+                rk.weights_lease.data(),
+                rk.weights_shadow_pinned.host_ptr(),
+                static_cast<size_t>(rk.weights_slab_bytes),
+                hipMemcpyHostToDevice,
+                r_strm.native_handle());
+            if (err != hipSuccess) {
+                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            }
+            bind_tp_rank_weight_pointers(rk, rk.weights_lease.as<uint8_t>());
+            bind_tp_rank_workspace_pointers(rk, rk.workspace_lease.as<uint8_t>());
+            if (auto st = init_tp_rank_static_tables(rk, &r_strm); !st.ok()) {
+                return st;
+            }
+            rk.graph_cache.clear();
+        }
+        ctx_len_ = 0u;
+        evicted_ = false;
+        ++restorations_;
         return core::Status::Ok();
     }
     if (!weights_shadow_pinned_.valid()) {
@@ -2198,11 +4742,22 @@ core::Status DFlash2Drafter::restore_after_prefill(
 
 uint64_t DFlash2Drafter::resident_vram_bytes() const noexcept {
     uint64_t total = 0u;
-    if (weights_lease_.active()) {
-        total += weights_lease_.size_bytes();
-    }
-    if (workspace_lease_.active()) {
-        total += workspace_lease_.size_bytes();
+    if (tp_shard_active_) {
+        for (const auto& rk : tp_ranks_) {
+            if (rk.weights_lease.active()) {
+                total += rk.weights_lease.size_bytes();
+            }
+            if (rk.workspace_lease.active()) {
+                total += rk.workspace_lease.size_bytes();
+            }
+        }
+    } else {
+        if (weights_lease_.active()) {
+            total += weights_lease_.size_bytes();
+        }
+        if (workspace_lease_.active()) {
+            total += workspace_lease_.size_bytes();
+        }
     }
     if (pred_codebook_vram_.valid()) {
         total += pred_codebook_vram_.size_bytes();
@@ -2216,10 +4771,16 @@ uint64_t DFlash2Drafter::resident_vram_bytes() const noexcept {
 void DFlash2Drafter::set_graphs_enabled(bool enabled) noexcept {
     cfg_.enable_graphs = enabled;
     graph_cache_.set_enabled(enabled);
+    for (auto& rk : tp_ranks_) {
+        rk.graph_cache.set_enabled(enabled);
+    }
 }
 
 void DFlash2Drafter::reset_graphs() noexcept {
     graph_cache_.clear();
+    for (auto& rk : tp_ranks_) {
+        rk.graph_cache.clear();
+    }
 }
 
 DFlash2Stats DFlash2Drafter::stats() const noexcept {
@@ -2228,12 +4789,27 @@ DFlash2Stats DFlash2Drafter::stats() const noexcept {
     s.context_tokens_ingested = ctx_tokens_ingested_;
     s.evictions               = evictions_;
     s.restorations            = restorations_;
-    const auto gs             = graph_cache_.stats();
-    s.graph_hits              = gs.hits;
-    s.graph_captures          = gs.captures;
-    s.graph_direct_launches   = gs.direct_launches;
-    s.weights_vram_bytes      = weights_lease_.active() ? weights_lease_.size_bytes() : 0u;
-    s.workspace_vram_bytes    = workspace_lease_.active() ? workspace_lease_.size_bytes() : 0u;
+    if (tp_shard_active_ && !tp_ranks_.empty()) {
+        const auto gs           = tp_ranks_[0].graph_cache.stats();
+        s.graph_hits            = gs.hits;
+        s.graph_captures        = gs.captures;
+        s.graph_direct_launches = gs.direct_launches;
+        for (const auto& rk : tp_ranks_) {
+            if (rk.weights_lease.active()) {
+                s.weights_vram_bytes += rk.weights_lease.size_bytes();
+            }
+            if (rk.workspace_lease.active()) {
+                s.workspace_vram_bytes += rk.workspace_lease.size_bytes();
+            }
+        }
+    } else {
+        const auto gs           = graph_cache_.stats();
+        s.graph_hits            = gs.hits;
+        s.graph_captures        = gs.captures;
+        s.graph_direct_launches = gs.direct_launches;
+        s.weights_vram_bytes    = weights_lease_.active() ? weights_lease_.size_bytes() : 0u;
+        s.workspace_vram_bytes  = workspace_lease_.active() ? workspace_lease_.size_bytes() : 0u;
+    }
     s.host_codebook_bytes     =
         (pred_codebook_pinned_.valid() ? pred_codebook_pinned_.size_bytes() : 0u) +
         (succ_codebook_pinned_.valid() ? succ_codebook_pinned_.size_bytes() : 0u);

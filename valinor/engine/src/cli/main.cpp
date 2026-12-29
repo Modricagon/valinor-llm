@@ -54,6 +54,7 @@ struct CliOptions {
     uint32_t              tp_world_size     = 0u; // 0 = default (1 GPU unless VALINOR_TP set), >=1 = explicit physical TP
     uint32_t              tp_same_gpu       = 0u;
     std::optional<uint32_t> tp_q8_prefill_threshold;
+    std::optional<core::TpDraftShardMode> tp_draft_shard_mode;
     std::vector<double>   shard_weights;
     std::vector<int32_t>  prompt_ids;
     uint32_t              max_tokens        = 16u;
@@ -142,6 +143,8 @@ void print_usage() {
         << "  --no-graphs                Disable static HIP Graph capture\n"
         << "  --tp <N>                   Physical N-GPU tensor parallel (1..N, or env VALINOR_TP)\n"
         << "  --tp-same-gpu <N>          Virtual N-rank TP on 1 GPU (N >= 2)\n"
+        << "  --tp-draft-shard <m>       TP-shard multi-layer drafters: auto | on | off (default: auto, n_layers>=3)\n"
+        << "  --no-tp-draft-shard        Disable TP drafter sharding (Rank-0-only kill switch)\n"
         << "  --tp-q8-prefill-threshold <T> Token threshold for Q8 prefill AllReduce (default: 64, 0=off)\n"
         << "  --shard-weights <csv>      Calibrated asymmetric TP weights (e.g. 0.6,0.4)\n"
         << "  --prompt-ids <csv>         Comma-separated prompt token IDs (e.g. 1,2,3,4)\n"
@@ -257,6 +260,17 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.tp_q8_prefill_threshold = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--tp-draft-shard") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto m = core::parse_tp_draft_shard_mode(*v);
+            if (!m.has_value()) {
+                err = "invalid --tp-draft-shard mode: " + std::string(*v) + " (expected auto|on|off)";
+                return false;
+            }
+            opts.tp_draft_shard_mode = *m;
+        } else if (arg == "--no-tp-draft-shard") {
+            opts.tp_draft_shard_mode = core::TpDraftShardMode::Off;
         } else if (arg == "--shard-weights") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -934,20 +948,15 @@ int main(int argc, char** argv) {
         }
     }
 
-    uint64_t drafter_dyn_bytes = 0u;
+    uint32_t drafter_n_layers = 0u;
     if (!opts.draft_path.empty()) {
         auto dspec = engine::spec::read_dflash2_spec(opts.draft_path);
         if (!dspec.ok()) {
             std::cerr << "[valinor-engine] failed reading draft GGUF spec: " << dspec.status().to_string() << "\n";
             return 1;
         }
-        lcfg.tap_layers = dspec.value().resolved_tap_layers();
-        auto dyn_est = engine::spec::DFlash2Drafter::estimate_required_dynamic_pool_bytes(opts.draft_path);
-        if (!dyn_est.ok()) {
-            std::cerr << "[valinor-engine] failed sizing drafter DynamicPool: " << dyn_est.status().to_string() << "\n";
-            return 1;
-        }
-        drafter_dyn_bytes = dyn_est.value();
+        drafter_n_layers = dspec.value().n_layers;
+        lcfg.tap_layers  = dspec.value().resolved_tap_layers();
     }
 
     if (opts.tp_same_gpu >= 2u) {
@@ -1015,6 +1024,41 @@ int main(int argc, char** argv) {
     lcfg.loop_max_count_override = opts.loop_max_count;
     lcfg.loop_kv_mode_override   = opts.loop_kv_mode;
 
+    // Resolve optional TP-sharded multi-layer drafter policy (CLI > Env > Autopilot/TunedProfile > Auto n_layers>=3)
+    bool use_tp_draft_shard = false;
+    if (!opts.draft_path.empty() && lcfg.world.world_size >= 2u) {
+        core::RealEnvProvider env_ds;
+        core::TpDraftShardMode mode = core::TpDraftShardMode::Auto;
+        if (opts.tp_draft_shard_mode.has_value()) {
+            mode = *opts.tp_draft_shard_mode;
+        } else if (auto v = env_ds.get("VALINOR_TP_DRAFT_SHARD"); v.has_value()) {
+            if (auto pm = core::parse_tp_draft_shard_mode(*v); pm.has_value()) {
+                mode = *pm;
+            }
+        }
+        if (mode == core::TpDraftShardMode::On) {
+            use_tp_draft_shard = true;
+        } else if (mode == core::TpDraftShardMode::Off) {
+            use_tp_draft_shard = false;
+        } else if (active_plan.has_value() &&
+                   static_cast<uint32_t>(active_plan->world_size) == lcfg.world.world_size) {
+            use_tp_draft_shard = active_plan->tp_draft_shard;
+        } else {
+            use_tp_draft_shard = core::should_auto_tp_shard_drafter(lcfg.world.world_size, drafter_n_layers);
+        }
+    }
+
+    uint64_t drafter_dyn_bytes = 0u;
+    if (!opts.draft_path.empty()) {
+        auto dyn_est = engine::spec::DFlash2Drafter::estimate_required_dynamic_pool_bytes(
+            opts.draft_path, lcfg.world.world_size, use_tp_draft_shard);
+        if (!dyn_est.ok()) {
+            std::cerr << "[valinor-engine] failed sizing drafter DynamicPool: " << dyn_est.status().to_string() << "\n";
+            return 1;
+        }
+        drafter_dyn_bytes = dyn_est.value();
+    }
+
     // Size DynamicPool accurately for DFlash2 + 2-slot ping-pong staging when DENSE_HOST_STREAM is active
     uint64_t staging_2slot_bytes = 0u;
     if (lcfg.overflow_ffn_layers > 0u) {
@@ -1027,7 +1071,12 @@ int main(int argc, char** argv) {
             (raw_layer_b + pad_b + lcfg.world.world_size - 1u) / std::max<uint32_t>(1u, lcfg.world.world_size);
         staging_2slot_bytes = 2ull * ((per_rank_b + 255ull) & ~255ull) + (2ull << 20u);
     }
-    lcfg.dynamic_pool_bytes = std::max<uint64_t>(lcfg.dynamic_pool_bytes, drafter_dyn_bytes + staging_2slot_bytes);
+    if (!use_tp_draft_shard && lcfg.world.world_size >= 2u && drafter_dyn_bytes > 0u) {
+        lcfg.dynamic_pool_bytes             = std::max<uint64_t>(lcfg.dynamic_pool_bytes, staging_2slot_bytes);
+        lcfg.rank0_dynamic_pool_extra_bytes += drafter_dyn_bytes;
+    } else {
+        lcfg.dynamic_pool_bytes = std::max<uint64_t>(lcfg.dynamic_pool_bytes, drafter_dyn_bytes + staging_2slot_bytes);
+    }
 
     if (lcfg.host_embed || lcfg.overflow_ffn_layers > 0u) {
         std::cerr << "[valinor-engine] DENSE_HOST_STREAM: host_embed=" << (lcfg.host_embed ? "on" : "off")
@@ -1069,6 +1118,7 @@ int main(int argc, char** argv) {
             dcfg.shared_lm_head            = muse->shared_lm_head(0u);
             if (muse->world_size() >= 2u) {
                 dcfg.tp_lm_head_ranks.reserve(muse->world_size());
+                dcfg.tp_ranks.reserve(muse->world_size());
                 for (uint32_t r = 0u; r < muse->world_size(); ++r) {
                     engine::spec::DFlash2TpLmHeadRank tr{};
                     tr.device_id    = muse->rank_device_id(r);
@@ -1076,7 +1126,21 @@ int main(int argc, char** argv) {
                     tr.vocab_offset = muse->shared_lm_head_vocab_offset(r);
                     tr.stream       = &muse->rank_stream(r);
                     dcfg.tp_lm_head_ranks.push_back(tr);
+
+                    engine::spec::DFlash2TpRankConfig rk{};
+                    rk.rank                = r;
+                    rk.device_id           = muse->rank_device_id(r);
+                    rk.vram_arena          = &muse->rank_arena(r);
+                    rk.shared_token_embd   = muse->shared_token_embd(r);
+                    rk.shared_lm_head      = muse->shared_lm_head(r);
+                    rk.vocab_offset        = muse->shared_lm_head_vocab_offset(r);
+                    rk.stream              = &muse->rank_stream(r);
+                    rk.tap_bufs_dev        = muse->tap_buffers_dev(r);
+                    rk.header_tap_bufs_dev = muse->header_tap_buffers_dev(r);
+                    dcfg.tp_ranks.push_back(std::move(rk));
                 }
+                dcfg.tp_world      = &muse->tp_world();
+                dcfg.tp_shard_body = use_tp_draft_shard;
             }
             // DFlash2 applies the raw shared lm_head projection without target logit_scale/softcap,
             // keeping unary logits on the exact same scale as the bilinear selector codebooks!
@@ -1199,6 +1263,7 @@ int main(int argc, char** argv) {
         acfg.model_name             = muse->spec().model_name;
         acfg.world_size             = muse->world_size();
         acfg.has_drafter            = (muse->drafter() != nullptr);
+        acfg.drafter_n_layers       = dflash_drafter ? dflash_drafter->spec().n_layers : 0u;
         acfg.has_suffix_drafter     = (suffix_drafter != nullptr && (composite_drafter != nullptr || opts.suffix_draft));
         acfg.quick_mode             = opts.auto_tune_quick;
         acfg.probe_decode_tokens    = opts.auto_tune_quick ? 12u : 24u;
@@ -1210,6 +1275,7 @@ int main(int argc, char** argv) {
         acfg.baseline.suffix_lookup_depth = static_cast<int32_t>(opts.suffix_depth);
         acfg.baseline.gemm_split_k            = static_cast<int32_t>(opts.gemm_split_k);
         acfg.baseline.tp_q8_prefill_threshold = static_cast<int32_t>(muse->tp_q8_prefill_threshold());
+        acfg.baseline.tp_draft_shard          = dflash_drafter ? dflash_drafter->is_tp_sharded() : false;
         acfg.baseline.shard_weights           = lcfg.world.shard_weights();
 
         auto eval_fn = engine::bench::make_live_runner_evaluator(

@@ -252,21 +252,51 @@ core::Status AttentionBlock::forward_local(
         }
     }
 
-    // 4. Row-parallel output projection W_o -> FP32 partial
+    // 4. Row-parallel output projection W_o -> FP32 partial (with optional fused BAR1 P2P epilogue!)
     {
         bench::RooflineProfiler::ScopedGpuPhase prof(
             in.profiler, stream, bench::Phase::Gemm, weights_.W_o.total_bytes());
-        if (auto st = kernels::gemm_f16_in_f32_out(
-                stream,
-                weights_.W_o,
-                scratch.attn_out_f16,
-                in.out_partial_f32,
-                in.T,
-                scratch.gemm_scratch,
-                scratch.gemm_bytes,
-                false,
-                in.split_k_override); !st.ok()) {
-            return st;
+        if (in.lora_hook == nullptr && in.peer_push_f16 != nullptr) {
+            if (auto st = kernels::gemm_f16_in_f32_out_peer_push_f16(
+                    stream,
+                    weights_.W_o,
+                    scratch.attn_out_f16,
+                    in.out_partial_f32,
+                    in.T,
+                    scratch.gemm_scratch,
+                    scratch.gemm_bytes,
+                    *in.peer_push_f16,
+                    false,
+                    in.split_k_override); !st.ok()) {
+                return st;
+            }
+        } else if (in.lora_hook == nullptr && in.peer_push_q8 != nullptr) {
+            if (auto st = kernels::gemm_f16_in_f32_out_peer_push_q8(
+                    stream,
+                    weights_.W_o,
+                    scratch.attn_out_f16,
+                    in.out_partial_f32,
+                    in.T,
+                    scratch.gemm_scratch,
+                    scratch.gemm_bytes,
+                    *in.peer_push_q8,
+                    false,
+                    in.split_k_override); !st.ok()) {
+                return st;
+            }
+        } else {
+            if (auto st = kernels::gemm_f16_in_f32_out(
+                    stream,
+                    weights_.W_o,
+                    scratch.attn_out_f16,
+                    in.out_partial_f32,
+                    in.T,
+                    scratch.gemm_scratch,
+                    scratch.gemm_bytes,
+                    false,
+                    in.split_k_override); !st.ok()) {
+                return st;
+            }
         }
     }
 
@@ -454,21 +484,37 @@ core::Status AttentionBlock::forward_local_batched(
         }
     }
 
-    // 4. Batched row-parallel output projection W_o -> FP32 partial
+    // 4. Batched row-parallel output projection W_o -> FP32 partial (with optional fused BAR1 FP16 epilogue!)
     {
         bench::RooflineProfiler::ScopedGpuPhase prof(
             in.profiler, stream, bench::Phase::Gemm, weights_.W_o.total_bytes());
-        if (auto st = kernels::gemm_f16_in_f32_out(
-                stream,
-                weights_.W_o,
-                scratch.attn_out_f16,
-                in.out_partial_f32,
-                in.B,
-                scratch.gemm_scratch,
-                scratch.gemm_bytes,
-                false,
-                in.split_k_override); !st.ok()) {
-            return st;
+        if (in.lora_hook == nullptr && in.peer_push_f16 != nullptr) {
+            if (auto st = kernels::gemm_f16_in_f32_out_peer_push_f16(
+                    stream,
+                    weights_.W_o,
+                    scratch.attn_out_f16,
+                    in.out_partial_f32,
+                    in.B,
+                    scratch.gemm_scratch,
+                    scratch.gemm_bytes,
+                    *in.peer_push_f16,
+                    false,
+                    in.split_k_override); !st.ok()) {
+                return st;
+            }
+        } else {
+            if (auto st = kernels::gemm_f16_in_f32_out(
+                    stream,
+                    weights_.W_o,
+                    scratch.attn_out_f16,
+                    in.out_partial_f32,
+                    in.B,
+                    scratch.gemm_scratch,
+                    scratch.gemm_bytes,
+                    false,
+                    in.split_k_override); !st.ok()) {
+                return st;
+            }
         }
     }
 

@@ -3,6 +3,7 @@
 #include "valinor/core/result.hpp"
 #include "valinor/engine/kernels/weight_tensor.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
+#include "valinor/engine/runtime/step_params.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -68,6 +69,70 @@ inline constexpr uint32_t kMaxMultiGemmMats = 12u;
     uint32_t T,
     void* scratch,
     size_t scratch_bytes,
+    bool accumulate = false,
+    uint32_t split_k_override = 0);
+
+// Epilogue dual-write + hardware BAR1 signal config for T <= 16 TP=2 decode/verify GEMMs
+// (W_o, W_down, DFlash2 fc/conv_proj): writes 128-bit coalesced FP16 directly to peer BAR1 inbox
+// while remaining WGs still compute on GDDR6, eliminating 104 standalone push launches/update!
+struct GemmPeerPushF16 {
+    void*                      peer_dst_f16       = nullptr; // Uncached BAR1 peer [T, N] FP16 buffer
+    uint32_t*                  local_done_counter = nullptr; // Local WG atomic completion counter (reset by last WG)
+    uint64_t*                  peer_signal_dev    = nullptr; // Uncached BAR1 peer signal counter
+    const runtime::StepParams* step_params_dev    = nullptr; // Carries monotonic step_seq
+    uint32_t                   phase_id           = 0u;      // Sublayer phase ID in [1, 4095]
+    bool                       local_also_f16     = false;   // Also store local y_out as FP16 (halves local DRAM traffic!)
+};
+
+// Epilogue symmetric per-32 Q8 quantize + 128-bit coalesced BAR1 peer push for T > 128 TP=2 prefill
+// (W_o, W_down): eliminates 54.5 MB FP32 round-trip and overlaps ~90% of BAR1 traffic with WMMA!
+struct GemmPeerPushQ8 {
+    int8_t*   local_dst_q      = nullptr; // Local cached [T, N] INT8 buffer
+    uint16_t* local_dst_scales = nullptr; // Local cached [T, N/32] FP16 scales
+    int8_t*   peer_dst_q       = nullptr; // Uncached BAR1 peer [T, N] INT8 buffer
+    uint16_t* peer_dst_scales  = nullptr; // Uncached BAR1 peer [T, N/32] FP16 scales
+};
+
+// Pure-C++ Zone 1 eligibility predicates for fused GEMM epilogue peer-push paths.
+[[nodiscard]] bool can_fuse_gemm_peer_push_f16(
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    bool accumulate = false,
+    uint32_t split_k_override = 0) noexcept;
+
+[[nodiscard]] bool can_fuse_gemm_peer_push_q8(
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    bool accumulate = false) noexcept;
+
+// Fused decode GEMM + 128-bit BAR1 FP16 peer write + atomic signal.
+// Automatically falls back to standard gemm_f16_in_f32_out + launch_push_peer_and_signal_f32_to_f16
+// when !can_fuse_gemm_peer_push_f16 (requiring local_also_f16 == false on fallback).
+[[nodiscard]] core::Status gemm_f16_in_f32_out_peer_push_f16(
+    const runtime::HipStream& stream,
+    const WeightTensor& W,
+    const void* x_f16,
+    float* y_f32,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes,
+    const GemmPeerPushF16& peer,
+    bool accumulate = false,
+    uint32_t split_k_override = 0);
+
+// Fused prefill GEMM + per-32 Q8 quantize + 128-bit BAR1 peer push.
+// Automatically falls back to standard gemm_f16_in_f32_out + launch_push_peer_q8 when !can_fuse_gemm_peer_push_q8.
+[[nodiscard]] core::Status gemm_f16_in_f32_out_peer_push_q8(
+    const runtime::HipStream& stream,
+    const WeightTensor& W,
+    const void* x_f16,
+    float* y_f32,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes,
+    const GemmPeerPushQ8& peer,
     bool accumulate = false,
     uint32_t split_k_override = 0);
 

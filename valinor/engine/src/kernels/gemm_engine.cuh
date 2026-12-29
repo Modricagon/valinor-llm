@@ -49,12 +49,111 @@ __device__ __forceinline__ void store_elem<uint16_t>(uint16_t* dst, size_t idx, 
     dst[idx] = f32_to_u16_f16(val);
 }
 
+// Helper: pack 32 lanes of FP16 into 4 x uint4 (128-bit coalesced) and store to peer BAR1 (+ optional local FP16).
+__device__ __forceinline__ void epilogue_store_row32_peer_f16(
+    float* __restrict__ y_out,
+    uint16_t* __restrict__ peer_dst_f16,
+    bool local_also_f16,
+    bool full_vec,
+    uint32_t N,
+    uint32_t t,
+    uint32_t row,
+    uint32_t lane,
+    float v) {
+    const uint16_t h16 = f32_to_u16_f16(v);
+    if (full_vec) {
+        const size_t off = static_cast<size_t>(t) * N + row;
+        if (!local_also_f16) {
+            y_out[off] = v;
+        }
+        const uint32_t u0 = static_cast<uint32_t>(h16);
+        const uint32_t p0 = u0 | (__shfl_down(u0, 1) << 16u);
+        const uint32_t p1 = __shfl_down(p0, 2);
+        const uint32_t p2 = __shfl_down(p0, 4);
+        const uint32_t p3 = __shfl_down(p0, 6);
+        if ((lane & 7u) == 0u) {
+            const uint4 pack4 = make_uint4(p0, p1, p2, p3);
+            *reinterpret_cast<uint4*>(peer_dst_f16 + off) = pack4;
+            if (local_also_f16) {
+                *reinterpret_cast<uint4*>(reinterpret_cast<uint16_t*>(y_out) + off) = pack4;
+            }
+        }
+    } else if (row < N) {
+        const size_t off = static_cast<size_t>(t) * N + row;
+        peer_dst_f16[off] = h16;
+        if (local_also_f16) {
+            reinterpret_cast<uint16_t*>(y_out)[off] = h16;
+        } else {
+            y_out[off] = v;
+        }
+    }
+}
+
+__device__ __forceinline__ void epilogue_flush_and_signal_peer(
+    uint32_t* __restrict__ local_done_counter,
+    uint64_t* __restrict__ peer_signal_dev,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    uint32_t phase_id,
+    bool sync_all_waves) {
+    __threadfence_system();
+    if (sync_all_waves) {
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u && peer_signal_dev != nullptr &&
+        local_done_counter != nullptr && step_params_dev != nullptr) {
+        const uint32_t done = __hip_atomic_fetch_add(
+            local_done_counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (done == gridDim.x) {
+            __hip_atomic_store(local_done_counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(phase_id);
+            __hip_atomic_store(peer_signal_dev, target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+// Helper: quantize one 32-element subblock held across 16 lanes (v0 = cols 0..15, v1 = cols 16..31)
+// in bit-exact parity with k_q8_quant_and_push_peer and stage into LDS smem_q / smem_sc.
+__device__ __forceinline__ void epilogue_quantize_q8_subblock32_lds(
+    float v0,
+    float v1,
+    uint32_t col,
+    uint32_t lt,
+    uint32_t sb_idx,
+    uint32_t smem_q[128][32],
+    uint16_t smem_sc[128][4]) {
+    const float x0 = isfinite(v0) ? v0 : 0.0f;
+    const float x1 = isfinite(v1) ? v1 : 0.0f;
+    float m = fmaxf(fabsf(x0), fabsf(x1));
+    m = fmaxf(m, __shfl_xor(m, 8));
+    m = fmaxf(m, __shfl_xor(m, 4));
+    m = fmaxf(m, __shfl_xor(m, 2));
+    m = fmaxf(m, __shfl_xor(m, 1));
+    const float    raw_s = fminf(m * (1.0f / 127.0f), 65504.0f);
+    const uint16_t su    = f32_to_u16_f16(raw_s);
+    const float    sf    = u16_f16_to_f32(su);
+    const float    inv_s = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+    const uint32_t q0    = static_cast<uint32_t>(static_cast<uint8_t>(
+        static_cast<int8_t>(static_cast<int32_t>(fminf(fmaxf(rintf(x0 * inv_s), -127.0f), 127.0f)))));
+    const uint32_t q1    = static_cast<uint32_t>(static_cast<uint8_t>(
+        static_cast<int8_t>(static_cast<int32_t>(fminf(fmaxf(rintf(x1 * inv_s), -127.0f), 127.0f)))));
+    const uint32_t p0    = q0 | (__shfl_down(q0, 1) << 8u) | (__shfl_down(q0, 2) << 16u) | (__shfl_down(q0, 3) << 24u);
+    const uint32_t p1    = q1 | (__shfl_down(q1, 1) << 8u) | (__shfl_down(q1, 2) << 16u) | (__shfl_down(q1, 3) << 24u);
+    if ((col & 3u) == 0u) {
+        const uint32_t base = (sb_idx << 3u) + (col >> 2u);
+        smem_q[lt][base]      = p0;
+        smem_q[lt][base + 4u] = p1;
+    }
+    if (col == 0u) {
+        smem_sc[lt][sb_idx] = su;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Core Reusable Device Bodies (shared by Single GEMM & Fused QKVG!)
 // ---------------------------------------------------------------------------
 
 // T = 1 Wave32 decode body (4 waves = 128 threads cooperate across K-tiles for 32 rows).
-template <typename Trait, typename OutT>
+template <typename Trait, typename OutT, bool kPeerPushF16 = false>
 __device__ __forceinline__ void run_gemm_decode_t1_body(
     const uint8_t* __restrict__ w_data,
     const _Float16* __restrict__ x_f16,
@@ -67,7 +166,13 @@ __device__ __forceinline__ void run_gemm_decode_t1_body(
     uint32_t split_idx,
     uint32_t split_k,
     bool accumulate,
-    float lds_red[4][32]) {
+    float lds_red[4][32],
+    uint16_t* __restrict__ peer_dst_f16 = nullptr,
+    uint32_t* __restrict__ local_done_counter = nullptr,
+    uint64_t* __restrict__ peer_signal_dev = nullptr,
+    const runtime::StepParams* __restrict__ step_params_dev = nullptr,
+    uint32_t phase_id = 0u,
+    bool local_also_f16 = false) {
     const uint32_t wave_id = threadIdx.x >> 5u;
     const uint32_t lane    = threadIdx.x & 31u;
 
@@ -90,11 +195,23 @@ __device__ __forceinline__ void run_gemm_decode_t1_body(
         const float sum = (lds_red[0][lane] + lds_red[1][lane]) +
                           (lds_red[2][lane] + lds_red[3][lane]);
         const uint32_t row = row_tile * kTileRows + lane;
-        if (row < N) {
-            if (split_k > 1u) {
-                partials[static_cast<size_t>(split_idx) * N + row] = sum;
-            } else {
-                store_elem<OutT>(y_out, row, sum, accumulate);
+        if constexpr (kPeerPushF16 && std::is_same_v<OutT, float>) {
+            const bool full_vec =
+                (row_tile * kTileRows + kTileRows <= N) &&
+                ((N & 7u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(peer_dst_f16) & 15u) == 0u) &&
+                (!local_also_f16 || ((reinterpret_cast<uintptr_t>(y_out) & 15u) == 0u));
+            epilogue_store_row32_peer_f16(
+                y_out, peer_dst_f16, local_also_f16, full_vec, N, 0u, row, lane, sum);
+            epilogue_flush_and_signal_peer(
+                local_done_counter, peer_signal_dev, step_params_dev, phase_id, /*sync_all_waves=*/false);
+        } else {
+            if (row < N) {
+                if (split_k > 1u) {
+                    partials[static_cast<size_t>(split_idx) * N + row] = sum;
+                } else {
+                    store_elem<OutT>(y_out, row, sum, accumulate);
+                }
             }
         }
     }
@@ -137,7 +254,7 @@ struct TraitRaw16OrEmpty<Trait> {
 //   - Stays <= 96 VGPRs on gfx1100 (16 waves/SIMD = max occupancy!)
 //   - Optional 128-bit non-temporal weight loads (kUseNT) prevent single-use weights from evicting X/KV in L2/MALL!
 //   - Workgroup-local lds_barrier() avoids global cache flush across wave reduction.
-template <typename Trait, typename OutT, bool kAlignedK = false, uint32_t kWaves = 4u, bool kUseNT = false, bool kPrefetchSB = false>
+template <typename Trait, typename OutT, bool kAlignedK = false, uint32_t kWaves = 4u, bool kUseNT = false, bool kPrefetchSB = false, bool kPeerPushF16 = false>
 __device__ __forceinline__ void run_gemm_decode_wmma_body(
     const uint8_t* __restrict__ w_data,
     const _Float16* __restrict__ x_f16,
@@ -151,7 +268,13 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
     uint32_t split_idx,
     uint32_t split_k,
     bool accumulate,
-    float (*lds_red)[16][32]) {
+    float (*lds_red)[16][32],
+    uint16_t* __restrict__ peer_dst_f16 = nullptr,
+    uint32_t* __restrict__ local_done_counter = nullptr,
+    uint64_t* __restrict__ peer_signal_dev = nullptr,
+    const runtime::StepParams* __restrict__ step_params_dev = nullptr,
+    uint32_t phase_id = 0u,
+    bool local_also_f16 = false) {
     static_assert(kWaves >= 2u && kWaves <= 12u, "run_gemm_decode_wmma_body supports kWaves in [2..12]");
     const uint32_t wave_id = threadIdx.x >> 5u;
     const uint32_t lane    = threadIdx.x & 31u;
@@ -261,7 +384,24 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
 
     // All kWaves cooperate on contiguous 32-row coalesced stores (128B/64B cachelines, zero half-wave split!)
     const uint32_t row = row_tile * kTileRows + lane;
-    if (row < N) {
+    if constexpr (kPeerPushF16 && std::is_same_v<OutT, float>) {
+        const bool full_vec =
+            (row_tile * kTileRows + kTileRows <= N) &&
+            ((N & 7u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(peer_dst_f16) & 15u) == 0u) &&
+            (!local_also_f16 || ((reinterpret_cast<uintptr_t>(y_out) & 15u) == 0u));
+        for (uint32_t t = wave_id; t < T; t += kWaves) {
+            float v = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < kWaves; ++w) {
+                v += lds_red[w][t][lane];
+            }
+            epilogue_store_row32_peer_f16(
+                y_out, peer_dst_f16, local_also_f16, full_vec, N, t, row, lane, v);
+        }
+        epilogue_flush_and_signal_peer(
+            local_done_counter, peer_signal_dev, step_params_dev, phase_id, /*sync_all_waves=*/true);
+    } else if (row < N) {
         for (uint32_t t = wave_id; t < T; t += kWaves) {
             float v = 0.0f;
             #pragma unroll
@@ -707,7 +847,7 @@ __global__ void k_gemm_prefill_wmma_128(
 // High-throughput T > 128, N >= 128 Prefill GEMM body (BM=128, BN=128, BK=32, 8 waves = 256 threads, ONLY 20 KiB LDS!):
 //   - Halves global X traffic (128-row reuse per X load) and cuts LDS reads/WMMA by 25% (1.5 vs 2.0)!
 //   - 100% coalesced 4-lane/row X loads (64B/row) and 2-lane/row W loads (256B contiguous burst/wave)!
-template <typename Trait, typename OutT, bool kSiluMul = false>
+template <typename Trait, typename OutT, bool kSiluMul = false, bool kPeerPushQ8 = false>
 __device__ __forceinline__ void run_gemm_prefill_wmma_128x128_body(
     const uint8_t* __restrict__ w_data,
     const _Float16* __restrict__ x_f16,
@@ -722,7 +862,13 @@ __device__ __forceinline__ void run_gemm_prefill_wmma_128x128_body(
     bool accumulate,
     _Float16 lds_x[128][40],
     _Float16 lds_w[128][40],
-    uint32_t split_mid_ct = 0u) {
+    uint32_t split_mid_ct = 0u,
+    uint32_t (*smem_q)[32] = nullptr,
+    uint16_t (*smem_sc)[4] = nullptr,
+    int8_t* __restrict__ local_dst_q = nullptr,
+    uint16_t* __restrict__ local_dst_scales = nullptr,
+    int8_t* __restrict__ peer_dst_q = nullptr,
+    uint16_t* __restrict__ peer_dst_scales = nullptr) {
     const uint32_t wave_id = threadIdx.x >> 5u;
     const uint32_t lane    = threadIdx.x & 31u;
     const uint32_t wave_m  = wave_id >> 1u; // 0..3: tokens 0..31, 32..63, 64..95, 96..127
@@ -993,41 +1139,87 @@ __device__ __forceinline__ void run_gemm_prefill_wmma_128x128_body(
             }
         }
 
-        const uint32_t col  = wmma_out_col(lane);
-        const uint32_t row0 = r_base + wave_n * 64u + col;
-        const uint32_t row1 = row0 + 16u;
-        const uint32_t row2 = row0 + 32u;
-        const uint32_t row3 = row0 + 48u;
-        const uint32_t t0_b = t_base + wave_m * 32u;
-        const uint32_t t1_b = t0_b + 16u;
-
-        auto emit_out = [&](size_t idx, float acc) {
-            if constexpr (kSiluMul) {
-                const float g = u16_f16_to_f32(y_out[idx]);
-                y_out[idx] = f32_to_u16_f16(silu_f32(g) * acc);
-            } else {
-                store_elem<OutT>(y_out, idx, acc, pass_accum);
+        const uint32_t col = wmma_out_col(lane);
+        if constexpr (kPeerPushQ8) {
+            (void)y_out;
+            (void)pass_accum;
+            const uint32_t sb_base = wave_n * 2u;
+            #pragma unroll 1
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                const uint32_t rm  = wmma_out_row(lane, i);
+                const uint32_t lt0 = wave_m * 32u + rm;
+                const uint32_t lt1 = lt0 + 16u;
+                epilogue_quantize_q8_subblock32_lds(acc00[i], acc01[i], col, lt0, sb_base, smem_q, smem_sc);
+                epilogue_quantize_q8_subblock32_lds(acc02[i], acc03[i], col, lt0, sb_base + 1u, smem_q, smem_sc);
+                epilogue_quantize_q8_subblock32_lds(acc10[i], acc11[i], col, lt1, sb_base, smem_q, smem_sc);
+                epilogue_quantize_q8_subblock32_lds(acc12[i], acc13[i], col, lt1, sb_base + 1u, smem_q, smem_sc);
             }
-        };
+            lds_barrier();
 
-        #pragma unroll 1
-        for (uint32_t i = 0; i < 8u; ++i) {
-            const uint32_t rm  = wmma_out_row(lane, i);
-            const uint32_t gt0 = t0_b + rm;
-            const uint32_t gt1 = t1_b + rm;
-            if (gt0 < T) {
-                const size_t base0 = static_cast<size_t>(gt0) * N;
-                if (row0 < N) emit_out(base0 + row0, acc00[i]);
-                if (row1 < N) emit_out(base0 + row1, acc01[i]);
-                if (row2 < N) emit_out(base0 + row2, acc02[i]);
-                if (row3 < N) emit_out(base0 + row3, acc03[i]);
+            const uint32_t out_row_t  = threadIdx.x >> 3u;
+            const uint32_t out_col_u4 = threadIdx.x & 7u;
+            #pragma unroll
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                const uint32_t lt = out_row_t + p * 32u;
+                const uint32_t gt = t_base + lt;
+                if (gt < T) {
+                    const uint4  qv    = reinterpret_cast<const uint4*>(&smem_q[lt][0])[out_col_u4];
+                    const size_t q_off = (static_cast<size_t>(gt) * N + r_base) >> 4u;
+                    reinterpret_cast<uint4*>(local_dst_q)[q_off + out_col_u4] = qv;
+                    reinterpret_cast<uint4*>(peer_dst_q)[q_off + out_col_u4]  = qv;
+                }
             }
-            if (gt1 < T) {
-                const size_t base1 = static_cast<size_t>(gt1) * N;
-                if (row0 < N) emit_out(base1 + row0, acc10[i]);
-                if (row1 < N) emit_out(base1 + row1, acc11[i]);
-                if (row2 < N) emit_out(base1 + row2, acc12[i]);
-                if (row3 < N) emit_out(base1 + row3, acc13[i]);
+            if (threadIdx.x < 128u) {
+                const uint32_t gt = t_base + threadIdx.x;
+                if (gt < T) {
+                    const uint2  sv     = *reinterpret_cast<const uint2*>(&smem_sc[threadIdx.x][0]);
+                    const size_t sc_off = (static_cast<size_t>(gt) * N + r_base) >> 7u;
+                    reinterpret_cast<uint2*>(local_dst_scales)[sc_off] = sv;
+                    reinterpret_cast<uint2*>(peer_dst_scales)[sc_off]  = sv;
+                }
+            }
+        } else {
+            (void)smem_q;
+            (void)smem_sc;
+            (void)local_dst_q;
+            (void)local_dst_scales;
+            (void)peer_dst_q;
+            (void)peer_dst_scales;
+            const uint32_t row0 = r_base + wave_n * 64u + col;
+            const uint32_t row1 = row0 + 16u;
+            const uint32_t row2 = row0 + 32u;
+            const uint32_t row3 = row0 + 48u;
+            const uint32_t t0_b = t_base + wave_m * 32u;
+            const uint32_t t1_b = t0_b + 16u;
+
+            auto emit_out = [&](size_t idx, float acc) {
+                if constexpr (kSiluMul) {
+                    const float g = u16_f16_to_f32(y_out[idx]);
+                    y_out[idx] = f32_to_u16_f16(silu_f32(g) * acc);
+                } else {
+                    store_elem<OutT>(y_out, idx, acc, pass_accum);
+                }
+            };
+
+            #pragma unroll 1
+            for (uint32_t i = 0; i < 8u; ++i) {
+                const uint32_t rm  = wmma_out_row(lane, i);
+                const uint32_t gt0 = t0_b + rm;
+                const uint32_t gt1 = t1_b + rm;
+                if (gt0 < T) {
+                    const size_t base0 = static_cast<size_t>(gt0) * N;
+                    if (row0 < N) emit_out(base0 + row0, acc00[i]);
+                    if (row1 < N) emit_out(base0 + row1, acc01[i]);
+                    if (row2 < N) emit_out(base0 + row2, acc02[i]);
+                    if (row3 < N) emit_out(base0 + row3, acc03[i]);
+                }
+                if (gt1 < T) {
+                    const size_t base1 = static_cast<size_t>(gt1) * N;
+                    if (row0 < N) emit_out(base1 + row0, acc10[i]);
+                    if (row1 < N) emit_out(base1 + row1, acc11[i]);
+                    if (row2 < N) emit_out(base1 + row2, acc12[i]);
+                    if (row3 < N) emit_out(base1 + row3, acc13[i]);
+                }
             }
         }
     }
@@ -1062,6 +1254,47 @@ __global__ void k_gemm_prefill_wmma_128x128(
     run_gemm_prefill_wmma_128x128_body<Trait, OutT, kSiluMul>(
         w_data, x_f16, y_out, N, K, T, n_row_tiles, n_col_tiles,
         swiz_x, swiz_y, accumulate, lds_x, lds_w, split_mid_ct);
+}
+
+// Fused Prefill GEMM + symmetric per-32 Q8 quantize + 128-bit BAR1 P2P peer push (0 extra LDS bytes!).
+template <typename Trait>
+__launch_bounds__(256)
+__global__ void k_gemm_prefill_wmma_128x128_peer_q8(
+    const uint8_t* __restrict__ w_data,
+    const _Float16* __restrict__ x_f16,
+    int8_t* __restrict__ local_dst_q,
+    uint16_t* __restrict__ local_dst_scales,
+    int8_t* __restrict__ peer_dst_q,
+    uint16_t* __restrict__ peer_dst_scales,
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    uint32_t n_row_tiles,
+    uint32_t n_col_tiles) {
+    union SharedUnion {
+        struct {
+            _Float16 x[128][40];
+            _Float16 w[128][40];
+        } gemm;
+        struct {
+            alignas(16) uint32_t q[128][32];
+            alignas(8)  uint16_t sc[128][4];
+        } q8;
+    };
+    __shared__ SharedUnion smem;
+    constexpr uint32_t kSwizN = 8u;
+    const uint32_t lin     = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t grp_sz  = kSwizN * gridDim.y;
+    const uint32_t grp_id  = lin / grp_sz;
+    const uint32_t rem     = lin - grp_id * grp_sz;
+    const uint32_t x_start = grp_id * kSwizN;
+    const uint32_t grp_w   = (x_start + kSwizN <= gridDim.x) ? kSwizN : (gridDim.x - x_start);
+    const uint32_t swiz_y  = rem / grp_w;
+    const uint32_t swiz_x  = x_start + (rem - swiz_y * grp_w);
+    run_gemm_prefill_wmma_128x128_body<Trait, float, false, true>(
+        w_data, x_f16, nullptr, N, K, T, n_row_tiles, n_col_tiles,
+        swiz_x, swiz_y, false, smem.gemm.x, smem.gemm.w, 0u,
+        smem.q8.q, smem.q8.sc, local_dst_q, local_dst_scales, peer_dst_q, peer_dst_scales);
 }
 
 // Single-Launch Fused SwiGLU Prefill WMMA (BM=128, BN=64 gate + 64 up = 128 output cols/WG, 20 KiB LDS, 3 WGs/CU!):
@@ -1451,6 +1684,51 @@ __global__ void k_gemm_decode_wmma(
     run_gemm_decode_wmma_body<Trait, OutT, kAlignedK, kWaves, kUseNT, kPrefetchSB>(
         w_data, x_f16, y_out, partials, N, K, T, n_col_tiles,
         blockIdx.x, blockIdx.y, split_k, accumulate, lds_red);
+}
+
+template <typename Trait>
+__launch_bounds__(128)
+__global__ void k_gemm_decode_t1_peer_f16(
+    const uint8_t* __restrict__ w_data,
+    const _Float16* __restrict__ x_f16,
+    float* __restrict__ y_out,
+    uint32_t N,
+    uint32_t K,
+    uint32_t n_col_tiles,
+    uint16_t* __restrict__ peer_dst_f16,
+    uint32_t* __restrict__ local_done_counter,
+    uint64_t* __restrict__ peer_signal_dev,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    uint32_t phase_id,
+    bool local_also_f16) {
+    __shared__ float lds_red[4][32];
+    run_gemm_decode_t1_body<Trait, float, true>(
+        w_data, x_f16, y_out, nullptr, N, K, n_col_tiles,
+        blockIdx.x, 0u, 1u, false, lds_red,
+        peer_dst_f16, local_done_counter, peer_signal_dev, step_params_dev, phase_id, local_also_f16);
+}
+
+template <typename Trait, bool kAlignedK = false, uint32_t kWaves = 4u, bool kUseNT = false>
+__launch_bounds__(kWaves * 32u)
+__global__ void k_gemm_decode_wmma_peer_f16(
+    const uint8_t* __restrict__ w_data,
+    const _Float16* __restrict__ x_f16,
+    float* __restrict__ y_out,
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    uint32_t n_col_tiles,
+    uint16_t* __restrict__ peer_dst_f16,
+    uint32_t* __restrict__ local_done_counter,
+    uint64_t* __restrict__ peer_signal_dev,
+    const runtime::StepParams* __restrict__ step_params_dev,
+    uint32_t phase_id,
+    bool local_also_f16) {
+    __shared__ float lds_red[kWaves][16][32];
+    run_gemm_decode_wmma_body<Trait, float, kAlignedK, kWaves, kUseNT, false, true>(
+        w_data, x_f16, y_out, nullptr, N, K, T, n_col_tiles,
+        blockIdx.x, 0u, 1u, false, lds_red,
+        peer_dst_f16, local_done_counter, peer_signal_dev, step_params_dev, phase_id, local_also_f16);
 }
 
 template <typename Trait, typename OutT>
@@ -2595,6 +2873,129 @@ core::Status launch_trait_embed_lookup(
 }
 
 template <typename Trait>
+core::Status launch_trait_gemm_f32_peer_f16(
+    const runtime::HipStream& stream,
+    const WeightTensor& W,
+    const void* x_f16,
+    float* y_f32,
+    uint32_t T,
+    const GemmPeerPushF16& peer) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const auto* w_ptr          = static_cast<const uint8_t*>(W.data);
+    const auto* x_ptr          = static_cast<const _Float16*>(x_f16);
+    auto*       peer_f16       = static_cast<uint16_t*>(peer.peer_dst_f16);
+    const uint32_t n_row_tiles = W.tile_rows_count();
+    const uint32_t n_col_tiles = W.tile_cols_count();
+
+    if (T == 1u) {
+        hipLaunchKernelGGL(
+            (k_gemm_decode_t1_peer_f16<Trait>),
+            dim3(n_row_tiles, 1u),
+            dim3(128u),
+            0,
+            stream.native_handle(),
+            w_ptr, x_ptr, y_f32, W.rows, W.cols, n_col_tiles,
+            peer_f16, peer.local_done_counter, peer.peer_signal_dev,
+            peer.step_params_dev, peer.phase_id, peer.local_also_f16);
+        return detail_launch::check_hip_launch("k_gemm_decode_t1_peer_f16");
+    }
+
+    const bool aligned_k = ((W.cols & 255u) == 0u);
+    if constexpr (HasNonTemporalDecode<Trait>) {
+        if (aligned_k && n_row_tiles <= 256u && n_col_tiles >= 16u) {
+            hipLaunchKernelGGL(
+                (k_gemm_decode_wmma_peer_f16<Trait, true, 8u, true>),
+                dim3(n_row_tiles, 1u),
+                dim3(256u),
+                0,
+                stream.native_handle(),
+                w_ptr, x_ptr, y_f32, W.rows, W.cols, T, n_col_tiles,
+                peer_f16, peer.local_done_counter, peer.peer_signal_dev,
+                peer.step_params_dev, peer.phase_id, peer.local_also_f16);
+            return detail_launch::check_hip_launch("k_gemm_decode_wmma_peer_f16_8w");
+        }
+        if (aligned_k) {
+            hipLaunchKernelGGL(
+                (k_gemm_decode_wmma_peer_f16<Trait, true, 4u, true>),
+                dim3(n_row_tiles, 1u),
+                dim3(128u),
+                0,
+                stream.native_handle(),
+                w_ptr, x_ptr, y_f32, W.rows, W.cols, T, n_col_tiles,
+                peer_f16, peer.local_done_counter, peer.peer_signal_dev,
+                peer.step_params_dev, peer.phase_id, peer.local_also_f16);
+        } else {
+            hipLaunchKernelGGL(
+                (k_gemm_decode_wmma_peer_f16<Trait, false, 4u, true>),
+                dim3(n_row_tiles, 1u),
+                dim3(128u),
+                0,
+                stream.native_handle(),
+                w_ptr, x_ptr, y_f32, W.rows, W.cols, T, n_col_tiles,
+                peer_f16, peer.local_done_counter, peer.peer_signal_dev,
+                peer.step_params_dev, peer.phase_id, peer.local_also_f16);
+        }
+        return detail_launch::check_hip_launch("k_gemm_decode_wmma_peer_f16");
+    }
+    if (aligned_k) {
+        hipLaunchKernelGGL(
+            (k_gemm_decode_wmma_peer_f16<Trait, true, 4u, false>),
+            dim3(n_row_tiles, 1u),
+            dim3(128u),
+            0,
+            stream.native_handle(),
+            w_ptr, x_ptr, y_f32, W.rows, W.cols, T, n_col_tiles,
+            peer_f16, peer.local_done_counter, peer.peer_signal_dev,
+            peer.step_params_dev, peer.phase_id, peer.local_also_f16);
+    } else {
+        hipLaunchKernelGGL(
+            (k_gemm_decode_wmma_peer_f16<Trait, false, 4u, false>),
+            dim3(n_row_tiles, 1u),
+            dim3(128u),
+            0,
+            stream.native_handle(),
+            w_ptr, x_ptr, y_f32, W.rows, W.cols, T, n_col_tiles,
+            peer_f16, peer.local_done_counter, peer.peer_signal_dev,
+            peer.step_params_dev, peer.phase_id, peer.local_also_f16);
+    }
+    return detail_launch::check_hip_launch("k_gemm_decode_wmma_peer_f16");
+}
+
+template <typename Trait>
+core::Status launch_trait_gemm_f32_peer_q8(
+    const runtime::HipStream& stream,
+    const WeightTensor& W,
+    const void* x_f16,
+    uint32_t T,
+    const GemmPeerPushQ8& peer) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const auto* w_ptr          = static_cast<const uint8_t*>(W.data);
+    const auto* x_ptr          = static_cast<const _Float16*>(x_f16);
+    const uint32_t n_row_tiles = W.tile_rows_count();
+    const uint32_t n_col_tiles = W.tile_cols_count();
+    const uint32_t grid_x128   = (W.rows + 127u) / 128u;
+    const uint32_t grid_y      = (T + 127u) / 128u;
+
+    hipLaunchKernelGGL(
+        (k_gemm_prefill_wmma_128x128_peer_q8<Trait>),
+        dim3(grid_x128, grid_y),
+        dim3(256u),
+        0,
+        stream.native_handle(),
+        w_ptr, x_ptr,
+        peer.local_dst_q, peer.local_dst_scales,
+        peer.peer_dst_q, peer.peer_dst_scales,
+        W.rows, W.cols, T, n_row_tiles, n_col_tiles);
+    return detail_launch::check_hip_launch("k_gemm_prefill_wmma_128x128_peer_q8");
+}
+
+template <typename Trait>
 const detail::QuantKernelOps* make_trait_ops() noexcept {
     static const detail::QuantKernelOps kOps = {
         Trait::kQuantId,
@@ -2603,6 +3004,8 @@ const detail::QuantKernelOps* make_trait_ops() noexcept {
         &launch_trait_swiglu_f16<Trait>,
         &launch_trait_qkvg_f16<Trait>,
         &launch_trait_embed_lookup<Trait>,
+        &launch_trait_gemm_f32_peer_f16<Trait>,
+        &launch_trait_gemm_f32_peer_q8<Trait>,
     };
     return &kOps;
 }

@@ -1505,3 +1505,360 @@ TEST_CASE("E2E GPU: Pre-TTFT speculative_header_step preserves prefill taps, ali
         runner.free_seq(11u);
     }
 }
+
+// ===========================================================================
+// 8. WP1C.2 TP-Sharded Multi-Layer DFlash2 (n_layers >= 3) under --tp-same-gpu N=2
+//    Proves:
+//      (a) --tp-draft-shard on vs --tp-draft-shard off bit-exact target greedy parity
+//      (b) Per-rank DynamicPool VRAM shrinks cleanly vs Rank-0-only unsharded
+//      (c) --spec-prefill-evict evicts & restores ALL ranks with 0 leaked VRAM
+//      (d) HIP Graph vs --no-graphs bit-exact parity & HotLoopGuard == 0
+//      (e) k_dflash2_dyn_conv row-sharded delta & symmetric r0+r1 stream1 FP16 parity
+// ===========================================================================
+TEST_CASE("WP1C.2 GPU E2E: TP-Sharded 3-Layer DFlash2 (--tp-same-gpu N=2) Parity, Evict/Restore & Graphs") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = spec_temp_dir();
+
+    const auto muse_path   = dir / "toy_muse_wp1c2_tp.gguf";
+    const auto dflash_path = dir / "toy_dflash_3layer_wp1c2.gguf";
+
+    ToyMuseConfig mcfg{};
+    mcfg.n_layers = 4u;
+    mcfg.seed     = 0x1C202026ULL;
+    REQUIRE(write_toy_muse_gguf(muse_path, mcfg).ok());
+
+    ToyDFlash2Config dcfg_file{};
+    dcfg_file.n_layers      = 3u; // Meets WP1C.2 auto-threshold n_layers >= 3!
+    dcfg_file.target_layers = {0u, 2u};
+    dcfg_file.seed          = 0x1C2DF1A5ULL;
+    REQUIRE(write_toy_dflash2_gguf(dflash_path, dcfg_file).ok());
+
+    // Verify DynamicPool estimator shrinks per-rank footprint when tp_shard == true!
+    auto est_full   = DFlash2Drafter::estimate_required_dynamic_pool_bytes(dflash_path, 1u, false);
+    auto est_sharded = DFlash2Drafter::estimate_required_dynamic_pool_bytes(dflash_path, 2u, true);
+    REQUIRE(est_full.ok());
+    REQUIRE(est_sharded.ok());
+    CHECK(est_sharded.value() < est_full.value());
+
+    // 8a. Verify k_dflash2_dyn_conv row-sharded delta_lo/hi + symmetric FP16 stream1 merge bit-exact r0 == r1!
+    {
+        auto s_res = HipStream::create(dev, StreamKind::PrimaryCompute);
+        REQUIRE(s_res.ok());
+        constexpr uint32_t B = 8u;
+        constexpr uint32_t H = 256u;
+        constexpr uint32_t G = 16u;
+        constexpr uint32_t n_grp = H / G;
+        constexpr uint32_t total_d = 4u * n_grp; // 64
+        constexpr uint32_t lo_cols = 32u;
+        constexpr uint32_t hi_cols = total_d - lo_cols;
+
+        std::vector<float> h_s0(B * H), h_s1_r0(B * H), h_s1_r1(B * H), h_base(4u * H), h_delta(B * total_d);
+        std::vector<uint16_t> h_s0_16(B * H), h_s1_r0_16(B * H), h_s1_r1_16(B * H);
+        std::vector<uint16_t> h_dlo_16(B * lo_cols), h_dhi_16(B * hi_cols);
+        for (size_t i = 0; i < h_s0.size(); ++i) {
+            h_s0_16[i]    = f32_to_f16(std::sin(static_cast<float>(i) * 0.03f));
+            h_s0[i]       = f16_to_f32(h_s0_16[i]);
+            h_s1_r0_16[i] = f32_to_f16(std::cos(static_cast<float>(i) * 0.05f) * 0.5f);
+            h_s1_r1_16[i] = f32_to_f16(std::sin(static_cast<float>(i) * 0.07f) * 0.5f);
+            h_s1_r0[i]    = f16_to_f32(h_s1_r0_16[i]);
+            h_s1_r1[i]    = f16_to_f32(h_s1_r1_16[i]);
+        }
+        for (size_t i = 0; i < h_base.size(); ++i) {
+            h_base[i] = 0.25f * std::cos(static_cast<float>(i) * 0.01f);
+        }
+        for (uint32_t t = 0u; t < B; ++t) {
+            for (uint32_t c = 0u; c < total_d; ++c) {
+                const uint16_t q = f32_to_f16(0.1f * std::sin(static_cast<float>(t * total_d + c) * 0.11f));
+                h_delta[t * total_d + c] = f16_to_f32(q);
+                if (c < lo_cols) h_dlo_16[t * lo_cols + c] = q;
+                else             h_dhi_16[t * hi_cols + (c - lo_cols)] = q;
+            }
+        }
+        std::vector<float> h_s1_sum(B * H);
+        for (size_t i = 0; i < h_s1_sum.size(); ++i) h_s1_sum[i] = h_s1_r0[i] + h_s1_r1[i];
+
+        auto d_s0   = HipDeviceBuffer::allocate(h_s0_16.size() * 2u, dev).value();
+        auto d_r0   = HipDeviceBuffer::allocate(h_s1_r0_16.size() * 2u, dev).value();
+        auto d_r1   = HipDeviceBuffer::allocate(h_s1_r1_16.size() * 2u, dev).value();
+        auto d_base = HipDeviceBuffer::allocate(h_base.size() * 4u, dev).value();
+        auto d_dlo  = HipDeviceBuffer::allocate(h_dlo_16.size() * 2u, dev).value();
+        auto d_dhi  = HipDeviceBuffer::allocate(h_dhi_16.size() * 2u, dev).value();
+        auto d_dmrg = HipDeviceBuffer::allocate(h_delta.size() * 4u, dev).value();
+        auto d_o0   = HipDeviceBuffer::allocate(B * H * 4u, dev).value();
+        auto d_o1_a = HipDeviceBuffer::allocate(B * H * 4u, dev).value();
+        auto d_o1_b = HipDeviceBuffer::allocate(B * H * 4u, dev).value();
+        REQUIRE(d_s0.copy_from_host(h_s0_16.data(), h_s0_16.size() * 2u).ok());
+        REQUIRE(d_r0.copy_from_host(h_s1_r0_16.data(), h_s1_r0_16.size() * 2u).ok());
+        REQUIRE(d_r1.copy_from_host(h_s1_r1_16.data(), h_s1_r1_16.size() * 2u).ok());
+        REQUIRE(d_base.copy_from_host(h_base.data(), h_base.size() * 4u).ok());
+        REQUIRE(d_dlo.copy_from_host(h_dlo_16.data(), h_dlo_16.size() * 2u).ok());
+        REQUIRE(d_dhi.copy_from_host(h_dhi_16.data(), h_dhi_16.size() * 2u).ok());
+
+        // stream_mode == 0 with row-sharded delta_lo/hi -> writes delta_merged_out_f32
+        DFlash2DynConvParams p0{};
+        p0.stream0_f16          = d_s0.data();
+        p0.conv_base_f32        = d_base.as<const float>();
+        p0.delta_lo_f16         = d_dlo.data();
+        p0.delta_hi_f16         = d_dhi.data();
+        p0.delta_merged_out_f32 = d_dmrg.as<float>();
+        p0.delta_lo_cols        = lo_cols;
+        p0.out_f32              = d_o0.as<float>();
+        p0.B                    = B;
+        p0.H                    = H;
+        p0.group_size           = G;
+        p0.stream_mode          = 0u;
+        REQUIRE(launch_dflash2_dyn_conv(s_res.value(), p0).ok());
+
+        // stream_mode == 1 on Rank 0 (local=r0, peer=r1, peer_first=false) & Rank 1 (local=r1, peer=r0, peer_first=true)
+        DFlash2DynConvParams p1a{};
+        p1a.stream1_local_f16 = d_r0.data();
+        p1a.stream1_peer_f16  = d_r1.data();
+        p1a.conv_base_f32     = d_base.as<const float>();
+        p1a.conv_delta_f32    = d_dmrg.as<const float>();
+        p1a.out_f32           = d_o1_a.as<float>();
+        p1a.B                 = B;
+        p1a.H                 = H;
+        p1a.group_size        = G;
+        p1a.stream_mode       = 1u;
+        p1a.peer_first_order  = false;
+        REQUIRE(launch_dflash2_dyn_conv(s_res.value(), p1a).ok());
+
+        DFlash2DynConvParams p1b = p1a;
+        p1b.stream1_local_f16 = d_r1.data();
+        p1b.stream1_peer_f16  = d_r0.data();
+        p1b.out_f32           = d_o1_b.as<float>();
+        p1b.peer_first_order  = true;
+        REQUIRE(launch_dflash2_dyn_conv(s_res.value(), p1b).ok());
+        REQUIRE(s_res.value().synchronize().ok());
+
+        std::vector<float> got0(B * H), got1a(B * H), got1b(B * H), got_dmrg(B * total_d);
+        REQUIRE(d_o0.copy_to_host(got0.data(), got0.size() * 4u).ok());
+        REQUIRE(d_o1_a.copy_to_host(got1a.data(), got1a.size() * 4u).ok());
+        REQUIRE(d_o1_b.copy_to_host(got1b.data(), got1b.size() * 4u).ok());
+        REQUIRE(d_dmrg.copy_to_host(got_dmrg.data(), got_dmrg.size() * 4u).ok());
+
+        // Merged delta MUST be bit-exact and Rank 0 == Rank 1 stream1 MUST be bit-exact!
+        CHECK(std::memcmp(got_dmrg.data(), h_delta.data(), h_delta.size() * 4u) == 0);
+        CHECK(std::memcmp(got1a.data(), got1b.data(), got1a.size() * 4u) == 0);
+
+        auto ref0 = dflash2_dyn_conv_cpu_ref(h_s0, {}, h_base, h_delta, B, H, G, 0u);
+        auto ref1 = dflash2_dyn_conv_cpu_ref({}, h_s1_sum, h_base, h_delta, B, H, G, 1u);
+        REQUIRE(ref0.ok());
+        REQUIRE(ref1.ok());
+        float max_e0 = 0.0f, max_e1 = 0.0f;
+        for (size_t i = 0; i < got0.size(); ++i) {
+            max_e0 = std::max(max_e0, std::fabs(got0[i] - ref0.value()[i]));
+            max_e1 = std::max(max_e1, std::fabs(got1a[i] - ref1.value()[i]));
+        }
+        CHECK(max_e0 < 1e-5f);
+        CHECK(max_e1 < 1e-5f);
+    }
+
+    // 8b. Load Toy Muse under --tp-same-gpu N=2 with enough DynamicPool for BOTH unsharded & sharded tests
+    MuseGlimmerRunner runner;
+    EngineLoadConfig lcfg{};
+    lcfg.model_path                     = muse_path;
+    lcfg.world                          = WorldConfig::same_gpu_virtual_world(dev, 2u, arch);
+    lcfg.max_ctx                        = 512u;
+    lcfg.max_prefill_chunk              = 16u;
+    lcfg.enable_graphs                  = true;
+    lcfg.tap_layers                     = {0u, 2u};
+    lcfg.dynamic_pool_bytes             = est_sharded.value();
+    lcfg.rank0_dynamic_pool_extra_bytes = est_full.value();
+    lcfg.spec_prefill_evict_tokens      = 24u;
+    lcfg.spec_skip_prefill_taps         = true;
+    REQUIRE_MESSAGE(runner.load(lcfg).ok(), "TP=2 same-GPU Toy Muse load failed");
+
+    const std::vector<int32_t> short_prompt = {1, 5, 9, 13, 17, 21};
+    const std::vector<int32_t> long_prompt  = {
+        2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24,
+        26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48,
+        50, 52, 54, 56, 58, 60, 62, 64
+    };
+    constexpr uint32_t kGenLen = 10u;
+    SamplingConfig greedy{};
+    greedy.temperature = 0.0f;
+
+    auto run_greedy = [&](std::span<const int32_t> prompt, uint32_t seq_id, bool use_spec) -> std::vector<int32_t> {
+        runner.clear_kv();
+        ForwardRequest pre{};
+        pre.seq_id           = seq_id;
+        pre.tokens           = prompt;
+        pre.sampling         = greedy;
+        pre.capture_taps     = use_spec;
+        pre.use_prefix_cache = false;
+        auto pr = runner.prefill(pre);
+        REQUIRE_MESSAGE(pr.ok(), pr.status().to_string());
+        std::vector<int32_t> out = {pr.value().next_token};
+        if (use_spec && runner.drafter() != nullptr) {
+            const int32_t s0 = 0;
+            REQUIRE(runner.drafter()->commit_accepted(
+                std::span<const int32_t>(&out[0], 1u), std::span<const int32_t>(&s0, 1u)).ok());
+        }
+        while (out.size() < kGenLen) {
+            if (use_spec) {
+                auto sr = runner.speculative_step(seq_id, out.back(), greedy);
+                REQUIRE_MESSAGE(sr.ok(), sr.status().to_string());
+                for (uint32_t i = 0u; i < sr.value().accepted_count && out.size() < kGenLen; ++i) {
+                    out.push_back(sr.value().accepted_tokens[i]);
+                }
+            } else {
+                const int32_t t = out.back();
+                ForwardRequest dec{};
+                dec.seq_id           = seq_id;
+                dec.tokens           = std::span<const int32_t>(&t, 1u);
+                dec.sampling         = greedy;
+                dec.use_prefix_cache = false;
+                auto dr = runner.decode_step(dec);
+                REQUIRE_MESSAGE(dr.ok(), dr.status().to_string());
+                out.push_back(dr.value().next_token);
+            }
+        }
+        return out;
+    };
+
+    const auto base_short = run_greedy(short_prompt, 1u, false);
+    const auto base_long  = run_greedy(long_prompt,  2u, false);
+
+    auto make_dcfg = [&](bool tp_shard) {
+        DFlash2LoadConfig dcfg{};
+        dcfg.draft_path                = dflash_path;
+        dcfg.device_id                 = dev;
+        dcfg.vram_arena                = &runner.rank_arena(0u);
+        dcfg.shared_token_embd         = runner.shared_token_embd(0u);
+        dcfg.shared_lm_head            = runner.shared_lm_head(0u);
+        dcfg.evict_for_prefill_enabled = true;
+        dcfg.enable_graphs             = true;
+        dcfg.tp_world                  = &runner.tp_world();
+        dcfg.tp_shard_body             = tp_shard;
+        for (uint32_t r = 0u; r < runner.world_size(); ++r) {
+            DFlash2TpLmHeadRank lm{};
+            lm.device_id    = runner.rank_device_id(r);
+            lm.W_lm_head    = runner.shared_lm_head(r);
+            lm.vocab_offset = runner.shared_lm_head_vocab_offset(r);
+            lm.stream       = &runner.rank_stream(r);
+            dcfg.tp_lm_head_ranks.push_back(lm);
+
+            DFlash2TpRankConfig rk{};
+            rk.rank                = r;
+            rk.device_id           = runner.rank_device_id(r);
+            rk.vram_arena          = &runner.rank_arena(r);
+            rk.shared_token_embd   = runner.shared_token_embd(r);
+            rk.shared_lm_head      = runner.shared_lm_head(r);
+            rk.vocab_offset        = runner.shared_lm_head_vocab_offset(r);
+            rk.stream              = &runner.rank_stream(r);
+            rk.tap_bufs_dev        = runner.tap_buffers_dev(r);
+            rk.header_tap_bufs_dev = runner.header_tap_buffers_dev(r);
+            dcfg.tp_ranks.push_back(std::move(rk));
+        }
+        return dcfg;
+    };
+
+    // 8c. --tp-draft-shard off (Rank-0-only kill switch)
+    uint64_t r0_unsharded_vram = 0u;
+    {
+        DFlash2Drafter drafter_off;
+        REQUIRE_MESSAGE(drafter_off.load(make_dcfg(false)).ok(), "unsharded load failed");
+        CHECK_FALSE(drafter_off.is_tp_sharded());
+        CHECK(drafter_off.tp_world_size() == 1u);
+        r0_unsharded_vram = runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes;
+        CHECK(runner.rank_arena(1u).telemetry().dynamic_pool.used_bytes == 0u);
+
+        runner.set_drafter(&drafter_off);
+        const auto gen_off = run_greedy(short_prompt, 3u, true);
+        CHECK(gen_off == base_short);
+        runner.set_drafter(nullptr);
+    }
+    // DynamicPool leases freed cleanly after drafter_off destroyed
+    CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == 0u);
+
+    // 8d. --tp-draft-shard on (TP-sharded 3-layer DFlash2 across both ranks!)
+    {
+        DFlash2Drafter drafter_on;
+        REQUIRE_MESSAGE(drafter_on.load(make_dcfg(true)).ok(), "TP-sharded 3-layer DFlash2 load failed");
+        CHECK(drafter_on.is_tp_sharded());
+        CHECK(drafter_on.tp_world_size() == 2u);
+
+        const uint64_t r0_sharded_vram = runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes;
+        const uint64_t r1_sharded_vram = runner.rank_arena(1u).telemetry().dynamic_pool.used_bytes;
+        const uint64_t total_vram      = drafter_on.resident_vram_bytes();
+        CHECK(r0_sharded_vram > 0u);
+        CHECK(r1_sharded_vram > 0u);
+        CHECK(r0_sharded_vram < r0_unsharded_vram); // Rank 0 VRAM strictly reduced by TP sharding!
+        CHECK(total_vram == r0_sharded_vram + r1_sharded_vram);
+
+        runner.set_drafter(&drafter_on);
+
+        // Graphs ON parity + HotLoopGuard == 0
+        HotLoopGuard::reset_violation_count();
+        const auto gen_on_graphs = run_greedy(short_prompt, 4u, true);
+        CHECK(gen_on_graphs == base_short);
+        CHECK(runner.telemetry().hot_loop_violations == 0u);
+
+        // Graphs OFF (--no-graphs) parity == Graphs ON bit-for-bit!
+        drafter_on.set_graphs_enabled(false);
+        runner.set_graphs_enabled(false);
+        const auto gen_on_nographs = run_greedy(short_prompt, 5u, true);
+        CHECK(gen_on_nographs == base_short);
+        CHECK(gen_on_nographs == gen_on_graphs);
+        drafter_on.set_graphs_enabled(true);
+        runner.set_graphs_enabled(true);
+
+        // --spec-prefill-evict across BOTH ranks (0 leaked VRAM!) + lazy restore + exact greedy parity!
+        runner.clear_kv();
+        ForwardRequest lpre{};
+        lpre.seq_id           = 6u;
+        lpre.tokens           = long_prompt; // 32 >= spec_prefill_evict_tokens(24)!
+        lpre.sampling         = greedy;
+        lpre.capture_taps     = true;
+        lpre.use_prefix_cache = false;
+        auto lpr = runner.prefill(lpre);
+        REQUIRE_MESSAGE(lpr.ok(), lpr.status().to_string());
+        CHECK(lpr.value().next_token == base_long[0]);
+        CHECK(drafter_on.is_evicted());
+        CHECK(drafter_on.resident_vram_bytes() == 0u);
+        CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == 0u);
+        CHECK(runner.rank_arena(1u).telemetry().dynamic_pool.used_bytes == 0u);
+
+        HotLoopGuard::reset_violation_count();
+        std::vector<int32_t> lgen = {lpr.value().next_token};
+        while (lgen.size() < kGenLen) {
+            auto sr = runner.speculative_step(6u, lgen.back(), greedy);
+            REQUIRE_MESSAGE(sr.ok(), sr.status().to_string());
+            for (uint32_t i = 0u; i < sr.value().accepted_count && lgen.size() < kGenLen; ++i) {
+                lgen.push_back(sr.value().accepted_tokens[i]);
+            }
+        }
+        CHECK(lgen == base_long);
+        CHECK(runner.telemetry().hot_loop_violations == 0u);
+        CHECK_FALSE(drafter_on.is_evicted());
+        CHECK(drafter_on.stats().evictions == 1u);
+        CHECK(drafter_on.stats().restorations == 1u);
+        CHECK(drafter_on.resident_vram_bytes() == total_vram);
+        CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == r0_sharded_vram);
+        CHECK(runner.rank_arena(1u).telemetry().dynamic_pool.used_bytes == r1_sharded_vram);
+
+        runner.set_drafter(nullptr);
+    }
+    // Zero leaked DynamicPool bytes on BOTH ranks after destruction!
+    CHECK(runner.rank_arena(0u).telemetry().dynamic_pool.used_bytes == 0u);
+    CHECK(runner.rank_arena(1u).telemetry().dynamic_pool.used_bytes == 0u);
+
+#if defined(VALINOR_ENGINE_BIN_PATH)
+    // 8e. valinor-engine CLI end-to-end check with --tp-same-gpu 2 & --tp-draft-shard on/off/auto!
+    {
+        const std::filesystem::path cli_bin(VALINOR_ENGINE_BIN_PATH);
+        REQUIRE(std::filesystem::exists(cli_bin));
+        for (const char* mode : {"auto", "on", "off"}) {
+            const std::string cmd = quote_arg(cli_bin) +
+                                    " --valinor-auto off --tp-same-gpu 2" +
+                                    " -m " + quote_arg(muse_path) +
+                                    " -md " + quote_arg(dflash_path) +
+                                    " --tp-draft-shard " + mode +
+                                    " --prompt-ids 1,5,9,13 --max-tokens 6";
+            CHECK(run_cli_cmd(cmd) == 0);
+        }
+    }
+#endif
+}

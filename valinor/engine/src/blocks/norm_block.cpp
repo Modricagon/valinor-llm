@@ -31,7 +31,8 @@ core::Status NormBlock::forward_m_turn(
     const int8_t* delta_local_q8,
     const uint16_t* delta_local_q8_scales,
     const int8_t* delta_peer_q8,
-    const uint16_t* delta_peer_q8_scales) const {
+    const uint16_t* delta_peer_q8_scales,
+    bool local_delta_is_f16) const {
     if (auto st = validate(); !st.ok()) {
         return st;
     }
@@ -60,6 +61,7 @@ core::Status NormBlock::forward_m_turn(
     p.capture_taps                = capture_taps_fallback;
     p.normalize_residual_in_place = normalize_residual_in_place;
     p.peer_first_order            = peer_first_order;
+    p.local_delta_is_f16          = local_delta_is_f16;
     p.wait_signal_dev             = wait_signal_dev;
     p.wait_phase_id               = wait_phase_id;
     return kernels::launch_m_turn(stream, p);

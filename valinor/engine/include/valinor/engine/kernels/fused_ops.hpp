@@ -48,6 +48,8 @@ struct MTurnParams {
     bool                       capture_taps                = false;   // Used when step_params_dev == nullptr
     bool                       normalize_residual_in_place = false;   // Weightless RMSNorm on residual (Muse embed_norm)
     bool                       peer_first_order            = false;   // When delta_peer_f32 != nullptr: false => delta+peer, true => peer+delta
+    bool                       local_delta_is_f16          = false;   // When true: delta_f32 actually points to [T, H] FP16 (from fused GEMM epilogue!)
+    bool                       replace_residual            = false;   // When true: r = delta (no residual read; residual_f32 may be nullptr)
     const uint64_t*            wait_signal_dev             = nullptr; // Optional uncached BAR1 signal to acquire-wait before reading delta_peer_f32
     uint32_t                   wait_phase_id               = 0;       // Phase ID paired with StepParams.step_seq
 };

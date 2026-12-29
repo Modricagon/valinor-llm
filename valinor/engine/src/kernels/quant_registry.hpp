@@ -1,6 +1,7 @@
 #pragma once
 
 #include "valinor/core/result.hpp"
+#include "valinor/engine/kernels/gemm.hpp"
 #include "valinor/engine/kernels/weight_tensor.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
 
@@ -79,6 +80,21 @@ struct QuantKernelOps {
         uint32_t T,
         float* out_f32,
         float scale) = nullptr;
+
+    core::Status (*gemm_f32_peer_f16)(
+        const runtime::HipStream& stream,
+        const WeightTensor& W,
+        const void* x_f16,
+        float* y_f32,
+        uint32_t T,
+        const GemmPeerPushF16& peer) = nullptr;
+
+    core::Status (*gemm_f32_peer_q8)(
+        const runtime::HipStream& stream,
+        const WeightTensor& W,
+        const void* x_f16,
+        uint32_t T,
+        const GemmPeerPushQ8& peer) = nullptr;
 };
 
 // Lookup compiled QuantKernelOps (returns nullptr when disabled or HIP OFF).

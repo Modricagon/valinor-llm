@@ -1,4 +1,5 @@
 #include "valinor/engine/kernels/gemm.hpp"
+#include "valinor/engine/kernels/fused_ops.hpp"
 #include "quant_registry.hpp"
 
 #include <algorithm>
@@ -305,6 +306,156 @@ core::Status gemm_f16_in_f32_out(
     (void)stream; (void)W; (void)x_f16; (void)y_f32; (void)T;
     (void)scratch; (void)scratch_bytes; (void)accumulate; (void)split_k_override;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_f16_in_f32_out requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+bool can_fuse_gemm_peer_push_f16(
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    bool accumulate,
+    uint32_t split_k_override) noexcept {
+    if (accumulate || N == 0u || K == 0u || T == 0u || T > 16u) {
+        return false;
+    }
+    return select_gemm_split_k(N, K, T, split_k_override) == 1u;
+}
+
+bool can_fuse_gemm_peer_push_q8(
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    bool accumulate) noexcept {
+    if (accumulate || K == 0u || N < 128u || (N & 127u) != 0u) {
+        return false;
+    }
+    return (T > 256u) || (T > 128u && N >= 4096u);
+}
+
+core::Status gemm_f16_in_f32_out_peer_push_f16(
+    const runtime::HipStream& stream,
+    const WeightTensor& W,
+    const void* x_f16,
+    float* y_f32,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes,
+    const GemmPeerPushF16& peer,
+    bool accumulate,
+    uint32_t split_k_override) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    uint32_t split_k = 1u;
+    if (auto st = validate_single_gemm_args(
+            stream, W, x_f16, y_f32, T, scratch, scratch_bytes, split_k_override, split_k);
+        !st.ok()) {
+        return st;
+    }
+    if (T == 0u) {
+        return core::Status::Ok();
+    }
+    if (peer.peer_dst_f16 == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_peer_push_f16: null peer_dst_f16");
+    }
+    const bool wants_signal = (peer.peer_signal_dev != nullptr);
+    if (wants_signal && (peer.local_done_counter == nullptr || peer.step_params_dev == nullptr)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "gemm_peer_push_f16: signal requires local_done_counter and step_params_dev");
+    }
+    const auto* ops = detail::find_quant_ops(W.quant);
+    if (ops == nullptr || ops->gemm_f32 == nullptr) {
+        return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_peer_push_f16: quant not compiled");
+    }
+
+    if (can_fuse_gemm_peer_push_f16(W.rows, W.cols, T, accumulate, split_k_override) &&
+        ops->gemm_f32_peer_f16 != nullptr) {
+        return ops->gemm_f32_peer_f16(stream, W, x_f16, y_f32, T, peer);
+    }
+
+    if (peer.local_also_f16) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "gemm_peer_push_f16: local_also_f16 requires fusible shape (T <= 16, split_k == 1, !accumulate)");
+    }
+    if (auto st = gemm_f16_in_f32_out(
+            stream, W, x_f16, y_f32, T, scratch, scratch_bytes, accumulate, split_k_override); !st.ok()) {
+        return st;
+    }
+    const uint64_t elems = static_cast<uint64_t>(T) * W.rows;
+    if (wants_signal) {
+        return launch_push_peer_and_signal_f32_to_f16(
+            stream, y_f32, peer.peer_dst_f16, elems,
+            peer.local_done_counter, peer.peer_signal_dev, peer.step_params_dev, peer.phase_id);
+    }
+    return core::Status::Ok();
+#else
+    (void)stream; (void)W; (void)x_f16; (void)y_f32; (void)T;
+    (void)scratch; (void)scratch_bytes; (void)peer; (void)accumulate; (void)split_k_override;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_peer_push_f16 requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status gemm_f16_in_f32_out_peer_push_q8(
+    const runtime::HipStream& stream,
+    const WeightTensor& W,
+    const void* x_f16,
+    float* y_f32,
+    uint32_t T,
+    void* scratch,
+    size_t scratch_bytes,
+    const GemmPeerPushQ8& peer,
+    bool accumulate,
+    uint32_t split_k_override) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_peer_push_q8: invalid HipStream");
+    }
+    if (!W.valid() || x_f16 == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_peer_push_q8: invalid W or x_f16");
+    }
+    if (T == 0u) {
+        return core::Status::Ok();
+    }
+    if (peer.local_dst_q == nullptr || peer.local_dst_scales == nullptr ||
+        peer.peer_dst_q == nullptr || peer.peer_dst_scales == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_peer_push_q8: null Q8 destination pointer");
+    }
+    const auto* ops = detail::find_quant_ops(W.quant);
+    if (ops == nullptr || ops->gemm_f32 == nullptr) {
+        return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_peer_push_q8: quant not compiled");
+    }
+
+    const bool ptrs_aligned =
+        ((reinterpret_cast<uintptr_t>(peer.local_dst_q) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(peer.peer_dst_q) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(peer.local_dst_scales) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(peer.peer_dst_scales) & 7u) == 0u);
+    if (ptrs_aligned && can_fuse_gemm_peer_push_q8(W.rows, W.cols, T, accumulate) &&
+        ops->gemm_f32_peer_q8 != nullptr) {
+        return ops->gemm_f32_peer_q8(stream, W, x_f16, T, peer);
+    }
+
+    if (y_f32 == nullptr) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "gemm_peer_push_q8: fallback path requires non-null y_f32 scratch");
+    }
+    if (auto st = gemm_f16_in_f32_out(
+            stream, W, x_f16, y_f32, T, scratch, scratch_bytes, accumulate, split_k_override); !st.ok()) {
+        return st;
+    }
+    PushPeerQ8Params qp{};
+    qp.src_f32          = y_f32;
+    qp.local_dst_q      = peer.local_dst_q;
+    qp.local_dst_scales = peer.local_dst_scales;
+    qp.peer_dst_q       = peer.peer_dst_q;
+    qp.peer_dst_scales  = peer.peer_dst_scales;
+    qp.count            = static_cast<uint64_t>(T) * W.rows;
+    return launch_push_peer_q8(stream, qp);
+#else
+    (void)stream; (void)W; (void)x_f16; (void)y_f32; (void)T;
+    (void)scratch; (void)scratch_bytes; (void)peer; (void)accumulate; (void)split_k_override;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_peer_push_q8 requires VALINOR_ENABLE_HIP=ON");
 #endif
 }
 

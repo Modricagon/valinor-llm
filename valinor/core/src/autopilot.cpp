@@ -277,6 +277,30 @@ ModelSupportTier classify_model_architecture(std::string_view arch) noexcept {
     return ModelSupportTier::Unsupported;
 }
 
+std::optional<TpDraftShardMode> parse_tp_draft_shard_mode(std::string_view value) noexcept {
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
+        value.remove_suffix(1);
+    }
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    if (to_lower_ascii(value) == "auto") {
+        return TpDraftShardMode::Auto;
+    }
+    bool b = false;
+    if (parse_bool_token(value, b)) {
+        return b ? TpDraftShardMode::On : TpDraftShardMode::Off;
+    }
+    return std::nullopt;
+}
+
+bool should_auto_tp_shard_drafter(int32_t world_size, uint32_t drafter_n_layers) noexcept {
+    return (world_size >= 2) && (drafter_n_layers >= kTpDraftShardMinLayers);
+}
+
 std::optional<ParsedTpEnv> parse_valinor_tp_env(std::string_view value) noexcept {
     // Trim ASCII whitespace
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
@@ -415,6 +439,17 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
     env_i32("VALINOR_SUFFIX_DEPTH", ov.suffix_lookup_depth, &ov.src_suffix_depth);
     env_i32("VALINOR_GEMM_SPLIT_K", ov.gemm_split_k, &ov.src_gemm_split_k);
     env_i32("VALINOR_TP_Q8_PREFILL_THRESHOLD", ov.tp_q8_prefill_threshold, &ov.src_tp_q8_prefill_threshold);
+    if (auto vds = env.get("VALINOR_TP_DRAFT_SHARD"); vds.has_value()) {
+        if (auto m = parse_tp_draft_shard_mode(*vds); m.has_value()) {
+            if (*m == TpDraftShardMode::Auto) {
+                ov.tp_draft_shard     = std::nullopt;
+                ov.src_tp_draft_shard = SettingSource::Default;
+            } else {
+                ov.tp_draft_shard     = (*m == TpDraftShardMode::On);
+                ov.src_tp_draft_shard = SettingSource::Env;
+            }
+        }
+    }
     env_i32("VALINOR_MOE_TAIL_SKIP", ov.moe_tail_skip, &ov.src_tail_skip);
     env_i32("VALINOR_LOOP_COUNT", ov.loop_count);
 
@@ -580,6 +615,21 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
             cli_i32(0, ov.gemm_split_k, &ov.src_gemm_split_k);
         } else if (key == "--tp-q8-prefill-threshold") {
             cli_i32(0, ov.tp_q8_prefill_threshold, &ov.src_tp_q8_prefill_threshold);
+        } else if (key == "--tp-draft-shard") {
+            if (auto v = take_value(); v.has_value()) {
+                if (auto m = parse_tp_draft_shard_mode(*v); m.has_value()) {
+                    if (*m == TpDraftShardMode::Auto) {
+                        ov.tp_draft_shard     = std::nullopt;
+                        ov.src_tp_draft_shard = SettingSource::Default;
+                    } else {
+                        ov.tp_draft_shard     = (*m == TpDraftShardMode::On);
+                        ov.src_tp_draft_shard = SettingSource::Cli;
+                    }
+                }
+            }
+        } else if (key == "--no-tp-draft-shard") {
+            ov.tp_draft_shard     = false;
+            ov.src_tp_draft_shard = SettingSource::Cli;
         } else if (key == "--moe-tail-skip") {
             cli_i32(0, ov.moe_tail_skip, &ov.src_tail_skip);
         } else if (key == "--loop-count") {
@@ -695,6 +745,9 @@ Result<TunedProfile> load_tuned_profile(
     read_opt_i32("suffix_lookup_depth", tp.suffix_lookup_depth);
     read_opt_i32("gemm_split_k", tp.gemm_split_k);
     read_opt_i32("tp_q8_prefill_threshold", tp.tp_q8_prefill_threshold);
+    if (auto it = j.find("tp_draft_shard"); it != j.end() && it->is_boolean()) {
+        tp.tp_draft_shard = it->get<bool>();
+    }
     read_opt_i32("moe_tail_skip", tp.moe_tail_skip);
     read_vec_f64("shard_weights", tp.shard_weights);
     read_vec_f64("expert_pcts", tp.expert_pcts);
@@ -728,6 +781,7 @@ Status save_tuned_profile(
     if (profile.suffix_lookup_depth.has_value()) j["suffix_lookup_depth"] = *profile.suffix_lookup_depth;
     if (profile.gemm_split_k.has_value())        j["gemm_split_k"]        = *profile.gemm_split_k;
     if (profile.tp_q8_prefill_threshold.has_value()) j["tp_q8_prefill_threshold"] = *profile.tp_q8_prefill_threshold;
+    if (profile.tp_draft_shard.has_value())      j["tp_draft_shard"]      = *profile.tp_draft_shard;
     if (profile.moe_tail_skip.has_value())       j["moe_tail_skip"]       = *profile.moe_tail_skip;
     if (!profile.shard_weights.empty())          j["shard_weights"]       = profile.shard_weights;
     if (!profile.expert_pcts.empty())            j["expert_pcts"]         = profile.expert_pcts;
@@ -894,6 +948,15 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         plan.src_tp_q8_prefill_threshold = ov.tp_q8_prefill_threshold.has_value()
                                                ? ov.src_tp_q8_prefill_threshold
                                                : SettingSource::Default;
+        {
+            const uint32_t d_layers = input.drafter.has_value() ? input.drafter->block_count : 0u;
+            const bool auto_ds = should_auto_tp_shard_drafter(
+                static_cast<uint32_t>(std::max<int32_t>(1, plan.world_size)), d_layers);
+            plan.tp_draft_shard     = (plan.world_size >= 2) ? ov.tp_draft_shard.value_or(auto_ds) : false;
+            plan.src_tp_draft_shard = ov.tp_draft_shard.has_value()
+                                          ? ov.src_tp_draft_shard
+                                          : SettingSource::Default;
+        }
         plan.moe_tail_skip         = ov.moe_tail_skip.value_or(0);
         plan.src_tail_skip         = ov.moe_tail_skip.has_value() ? ov.src_tail_skip : SettingSource::Default;
         plan.host_embed            = ov.host_embed.value_or(false);
@@ -1001,12 +1064,37 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         plan.src_tp     = SettingSource::Autopilot;
     }
 
+    // Resolve TP-sharded multi-layer drafter policy (CLI > Env > TunedProfile > Autopilot > Default).
+    // Auto-enabled when world_size >= 2 and drafter has >= 3 layers (e.g. 5-layer Muse DFlash2 1.88 GB);
+    // 1-layer/2-layer drafters (e.g. MTP) stay Rank-0 only by default.
+    const uint32_t drafter_layers = input.drafter.has_value() ? input.drafter->block_count : 0u;
+    const bool     auto_tp_draft  = should_auto_tp_shard_drafter(plan.world_size, drafter_layers);
+    if (plan.world_size >= 2 && input.drafter.has_value()) {
+        if (ov.tp_draft_shard.has_value()) {
+            plan.tp_draft_shard     = *ov.tp_draft_shard;
+            plan.src_tp_draft_shard = ov.src_tp_draft_shard;
+        } else if (active_tuned.has_value() && active_tuned->tp_draft_shard.has_value()) {
+            plan.tp_draft_shard     = *active_tuned->tp_draft_shard;
+            plan.src_tp_draft_shard = SettingSource::TunedProfile;
+        } else {
+            plan.tp_draft_shard     = auto_tp_draft;
+            plan.src_tp_draft_shard = SettingSource::Autopilot;
+        }
+    } else {
+        plan.tp_draft_shard     = false;
+        plan.src_tp_draft_shard = ov.tp_draft_shard.has_value() ? ov.src_tp_draft_shard : SettingSource::Autopilot;
+    }
+
     // Build RankPlan vector for arbitrary N ranks.
     plan.ranks.reserve(static_cast<size_t>(plan.world_size));
-    const double draft_rank0_overhead_mib =
+    const double draft_total_overhead_mib =
         input.drafter.has_value()
             ? std::max(512.0, static_cast<double>(input.drafter->total_tensor_bytes) / static_cast<double>(kBytesPerMib))
             : 0.0;
+    const double draft_rank0_overhead_mib =
+        plan.tp_draft_shard
+            ? (draft_total_overhead_mib / static_cast<double>(plan.world_size))
+            : draft_total_overhead_mib;
 
     if (plan.is_same_gpu_tp) {
         const auto& base = pool.front();
@@ -1078,7 +1166,8 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
             const double base_vram = (hw.is_windows && plan.ranks[r].vram_budget_mib > 0)
                                          ? static_cast<double>(std::min(plan.ranks[r].vram_free_mib, plan.ranks[r].vram_budget_mib))
                                          : static_cast<double>(plan.ranks[r].vram_free_mib);
-            const double overhead = dense_per_rank_est + 1024.0 + (r == 0 ? draft_rank0_overhead_mib : 0.0);
+            const double draft_r_mib = (plan.tp_draft_shard || r == 0) ? draft_rank0_overhead_mib : 0.0;
+            const double overhead    = dense_per_rank_est + 1024.0 + draft_r_mib;
             slabs[r] = std::max(512.0, base_vram - overhead);
             slab_sum += slabs[r];
         }
@@ -1869,6 +1958,8 @@ std::string format_autopilot_plan_text(const AutopilotPlan& plan) {
         << ", mmproj_lazy=" << (plan.mmproj_lazy_gpu ? "on" : "off") << "\n";
     oss << "Speculative:  kind=" << draft_kind_name(plan.draft_kind)
         << " n_max=" << plan.draft_n_max << " (" << setting_source_name(plan.src_draft_n_max) << ")"
+        << " tp_shard=" << (plan.tp_draft_shard ? "on" : "off")
+        << " (" << setting_source_name(plan.src_tp_draft_shard) << ")"
         << " alpha=" << std::fixed << std::setprecision(2) << plan.tree_alpha
         << " (" << setting_source_name(plan.src_tree_alpha) << ")"
         << " min_p=" << std::setprecision(3) << plan.tree_min_p
@@ -1926,6 +2017,8 @@ std::string format_autopilot_plan_json(const AutopilotPlan& plan) {
     j["draft_kind"]          = std::string(draft_kind_name(plan.draft_kind));
     j["draft_n_max"]         = plan.draft_n_max;
     j["draft_n_max_source"]  = std::string(setting_source_name(plan.src_draft_n_max));
+    j["tp_draft_shard"]        = plan.tp_draft_shard;
+    j["tp_draft_shard_source"] = std::string(setting_source_name(plan.src_tp_draft_shard));
     j["tree_alpha"]          = plan.tree_alpha;
     j["tree_alpha_source"]   = std::string(setting_source_name(plan.src_tree_alpha));
     j["tree_min_p"]          = plan.tree_min_p;

@@ -1930,4 +1930,36 @@ TEST_CASE("WP1B.5 LoopAdapter GGUF parsing, validation, CPU reference & syntheti
         p.mix_vec_f32   = &f_dummy;
         CHECK_FALSE(launch_loop_iter_condition(dummy_stream, p).ok()); // missing entry_f32 when mix active
     }
+
+    // 7. WP1C.2 Zone 1 GEMM epilogue peer-push eligibility guards (100% branch coverage)
+    {
+        CHECK(can_fuse_gemm_peer_push_f16(8192u, 2048u, 1u, false, 0u));
+        CHECK(can_fuse_gemm_peer_push_f16(6656u, 2048u, 1u, false, 1u));
+        CHECK(can_fuse_gemm_peer_push_f16(6656u, 9984u, 16u, false, 0u));
+        CHECK(can_fuse_gemm_peer_push_f16(832u, 6656u, 16u, false, 1u));
+        CHECK_FALSE(can_fuse_gemm_peer_push_f16(6656u, 2048u, 16u, true, 0u));   // accumulate
+        CHECK_FALSE(can_fuse_gemm_peer_push_f16(0u, 2048u, 16u, false, 0u));     // N == 0
+        CHECK_FALSE(can_fuse_gemm_peer_push_f16(6656u, 0u, 16u, false, 0u));     // K == 0
+        CHECK_FALSE(can_fuse_gemm_peer_push_f16(6656u, 2048u, 0u, false, 0u));   // T == 0
+        CHECK_FALSE(can_fuse_gemm_peer_push_f16(6656u, 2048u, 17u, false, 0u));  // T > 16
+        CHECK_FALSE(can_fuse_gemm_peer_push_f16(1024u, 6656u, 16u, false, 0u));  // auto split_k > 1
+
+        CHECK(can_fuse_gemm_peer_push_q8(6656u, 2048u, 129u, false));
+        CHECK(can_fuse_gemm_peer_push_q8(6656u, 9984u, 512u, false));
+        CHECK(can_fuse_gemm_peer_push_q8(256u, 512u, 257u, false));
+        CHECK_FALSE(can_fuse_gemm_peer_push_q8(6656u, 2048u, 512u, true));   // accumulate
+        CHECK_FALSE(can_fuse_gemm_peer_push_q8(6656u, 0u, 512u, false));     // K == 0
+        CHECK_FALSE(can_fuse_gemm_peer_push_q8(64u, 512u, 512u, false));     // N < 128
+        CHECK_FALSE(can_fuse_gemm_peer_push_q8(6660u, 2048u, 512u, false));  // N % 128 != 0
+        CHECK_FALSE(can_fuse_gemm_peer_push_q8(6656u, 2048u, 128u, false));  // T <= 128
+        CHECK_FALSE(can_fuse_gemm_peer_push_q8(256u, 512u, 256u, false));    // T <= 256 && N < 4096
+
+        // Non-HIP / invalid-stream dispatch guards
+        HipStream dummy_stream{};
+        WeightTensor dummy_w{};
+        GemmPeerPushF16 pf16{};
+        GemmPeerPushQ8  pq8{};
+        CHECK_FALSE(gemm_f16_in_f32_out_peer_push_f16(dummy_stream, dummy_w, nullptr, nullptr, 1u, nullptr, 0u, pf16).ok());
+        CHECK_FALSE(gemm_f16_in_f32_out_peer_push_q8(dummy_stream, dummy_w, nullptr, nullptr, 1u, nullptr, 0u, pq8).ok());
+    }
 }

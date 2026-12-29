@@ -1959,3 +1959,192 @@ TEST_CASE("WP1C.1 CPU: Autopilot tp_q8_prefill_threshold strict precedence (CLI 
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+TEST_CASE("WP1C.2 CPU: Autopilot tp_draft_shard auto threshold (n_layers>=3 vs 1..2) & strict precedence") {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "valinor_test_autopilot_tp_draft_shard";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    RealFileSystem fs;
+    REQUIRE(fs.create_directories(tmp_dir).ok());
+
+    // 1. Mode parsing
+    CHECK(parse_tp_draft_shard_mode("auto") == TpDraftShardMode::Auto);
+    CHECK(parse_tp_draft_shard_mode("AUTO") == TpDraftShardMode::Auto);
+    CHECK(parse_tp_draft_shard_mode("on") == TpDraftShardMode::On);
+    CHECK(parse_tp_draft_shard_mode("1") == TpDraftShardMode::On);
+    CHECK(parse_tp_draft_shard_mode("true") == TpDraftShardMode::On);
+    CHECK(parse_tp_draft_shard_mode("yes") == TpDraftShardMode::On);
+    CHECK(parse_tp_draft_shard_mode("off") == TpDraftShardMode::Off);
+    CHECK(parse_tp_draft_shard_mode("0") == TpDraftShardMode::Off);
+    CHECK(parse_tp_draft_shard_mode("false") == TpDraftShardMode::Off);
+    CHECK(parse_tp_draft_shard_mode("no") == TpDraftShardMode::Off);
+    CHECK_FALSE(parse_tp_draft_shard_mode("bogus").has_value());
+
+    // 2. Auto threshold rule: world_size >= 2 && n_layers >= 3
+    CHECK_FALSE(should_auto_tp_shard_drafter(1u, 5u));
+    CHECK_FALSE(should_auto_tp_shard_drafter(2u, 0u));
+    CHECK_FALSE(should_auto_tp_shard_drafter(2u, 1u)); // 1-layer drafter (e.g. MTP) stays Rank-0 only!
+    CHECK_FALSE(should_auto_tp_shard_drafter(2u, 2u)); // 2-layer drafter stays Rank-0 only!
+    CHECK(should_auto_tp_shard_drafter(2u, 3u));       // 3-layer drafter auto-shards!
+    CHECK(should_auto_tp_shard_drafter(2u, 5u));       // 5-layer Muse DFlash2 auto-shards!
+    CHECK(should_auto_tp_shard_drafter(4u, 5u));
+
+    const auto hw    = make_hw(false, 128, 120, {make_gpu(0, 110000, 20480, 256), make_gpu(1, 110000, 20480, 256)});
+    const auto model = make_muse_q4k();
+    auto draft5      = make_dflash2_draft();
+    draft5.block_count = 5u;
+    auto draft1      = make_dflash2_draft(400ULL * kMiB);
+    draft1.block_count = 1u;
+    const std::string sig = compute_hardware_signature(hw);
+
+    // 3. Auto policy: 5-layer drafter on 2x TP => ON; 1-layer drafter on 2x TP => OFF; 1x GPU => OFF
+    {
+        AutopilotInput in;
+        in.hw      = hw;
+        in.model   = model;
+        in.drafter = draft5;
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 2);
+        CHECK(p.tp_draft_shard);
+        CHECK(p.src_tp_draft_shard == SettingSource::Autopilot);
+        const std::string txt = format_autopilot_plan_text(p);
+        CHECK(txt.find("tp_shard=on (autopilot)") != std::string::npos);
+        const auto j = nlohmann::json::parse(format_autopilot_plan_json(p));
+        CHECK(j.at("tp_draft_shard").get<bool>());
+        CHECK(j.at("tp_draft_shard_source").get<std::string>() == "autopilot");
+    }
+    {
+        AutopilotInput in;
+        in.hw      = hw;
+        in.model   = model;
+        in.drafter = draft1;
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK_FALSE(p.tp_draft_shard);
+        CHECK(p.src_tp_draft_shard == SettingSource::Autopilot);
+    }
+    {
+        AutopilotInput in1;
+        in1.hw      = make_hw(false, 128, 120, {make_gpu(0, 110000, 24576, 256)});
+        in1.model   = model;
+        in1.drafter = draft5;
+        const auto p1 = plan_autopilot(in1);
+        REQUIRE(p1.supported);
+        CHECK(p1.world_size == 1);
+        CHECK_FALSE(p1.tp_draft_shard);
+    }
+
+    // 4. TunedProfile overrides Autopilot default & round-trips JSON cleanly
+    TunedProfile tp{};
+    tp.hardware_signature  = sig;
+    tp.model_header_hash   = model.header_hash;
+    tp.drafter_header_hash = draft5.header_hash;
+    tp.tp_draft_shard      = false;
+    const auto tp_path = tuned_profile_path(tmp_dir, sig, model.header_hash, draft5.header_hash);
+    REQUIRE(save_tuned_profile(tp_path, tp, &fs).ok());
+    auto loaded = load_tuned_profile(tp_path, &fs);
+    REQUIRE(loaded.ok());
+    REQUIRE(loaded.value().tp_draft_shard.has_value());
+    CHECK_FALSE(*loaded.value().tp_draft_shard);
+
+    {
+        AutopilotInput in;
+        in.hw         = hw;
+        in.model      = model;
+        in.drafter    = draft5;
+        in.config_dir = tmp_dir;
+        const auto p  = plan_autopilot(in, &fs);
+        REQUIRE(p.supported);
+        CHECK_FALSE(p.tp_draft_shard);
+        CHECK(p.src_tp_draft_shard == SettingSource::TunedProfile);
+    }
+
+    // 5. Env (VALINOR_TP_DRAFT_SHARD) overrides TunedProfile
+    MockEnv env;
+    env.vars["VALINOR_TP_DRAFT_SHARD"] = "on";
+    {
+        AutopilotInput in;
+        in.hw         = hw;
+        in.model      = model;
+        in.drafter    = draft5;
+        in.config_dir = tmp_dir;
+        in.overrides  = parse_user_overrides({}, env);
+        REQUIRE(in.overrides.tp_draft_shard.has_value());
+        CHECK(*in.overrides.tp_draft_shard == true);
+        CHECK(in.overrides.src_tp_draft_shard == SettingSource::Env);
+        const auto p = plan_autopilot(in, &fs);
+        REQUIRE(p.supported);
+        CHECK(p.tp_draft_shard);
+        CHECK(p.src_tp_draft_shard == SettingSource::Env);
+    }
+
+    // 6. CLI (--tp-draft-shard off / --no-tp-draft-shard / --tp-draft-shard=auto) overrides Env & TunedProfile
+    {
+        AutopilotInput in;
+        in.hw         = hw;
+        in.model      = model;
+        in.drafter    = draft5;
+        in.config_dir = tmp_dir;
+        in.overrides  = parse_user_overrides({"--tp-draft-shard", "off"}, env);
+        REQUIRE(in.overrides.tp_draft_shard.has_value());
+        CHECK(*in.overrides.tp_draft_shard == false);
+        CHECK(in.overrides.src_tp_draft_shard == SettingSource::Cli);
+        const auto p = plan_autopilot(in, &fs);
+        REQUIRE(p.supported);
+        CHECK_FALSE(p.tp_draft_shard);
+        CHECK(p.src_tp_draft_shard == SettingSource::Cli);
+    }
+    {
+        AutopilotInput in;
+        in.hw         = hw;
+        in.model      = model;
+        in.drafter    = draft5;
+        in.config_dir = tmp_dir;
+        in.overrides  = parse_user_overrides({"--no-tp-draft-shard"}, env);
+        REQUIRE(in.overrides.tp_draft_shard.has_value());
+        CHECK(*in.overrides.tp_draft_shard == false);
+        CHECK(in.overrides.src_tp_draft_shard == SettingSource::Cli);
+    }
+    {
+        AutopilotInput in;
+        in.hw         = hw;
+        in.model      = model;
+        in.drafter    = draft5;
+        in.config_dir = tmp_dir;
+        in.overrides  = parse_user_overrides({"--tp-draft-shard=auto"}, env);
+        CHECK_FALSE(in.overrides.tp_draft_shard.has_value());
+        const auto p = plan_autopilot(in, &fs);
+        REQUIRE(p.supported);
+        // TunedProfile still has false unless overridden, whereas without TunedProfile auto => true
+        CHECK_FALSE(p.tp_draft_shard);
+        AutopilotInput in_no_tp = in;
+        in_no_tp.config_dir.clear();
+        CHECK(plan_autopilot(in_no_tp).tp_draft_shard);
+    }
+    {
+        // Invalid CLI/Env tokens ignored cleanly
+        MockEnv bad_env;
+        bad_env.vars["VALINOR_TP_DRAFT_SHARD"] = "invalid_val";
+        const auto ov = parse_user_overrides({"--tp-draft-shard=not_a_mode"}, bad_env);
+        CHECK_FALSE(ov.tp_draft_shard.has_value());
+    }
+
+    // 7. --valinor-auto off still honors explicit --tp-draft-shard on/off
+    {
+        MockEnv off_env;
+        off_env.vars["VALINOR_AUTO"] = "0";
+        AutopilotInput in;
+        in.hw        = hw;
+        in.model     = model;
+        in.drafter   = draft1; // 1-layer, explicitly forced ON by CLI
+        in.overrides = parse_user_overrides({"--tp", "2", "--tp-draft-shard=on"}, off_env);
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.autopilot_disabled);
+        CHECK(p.tp_draft_shard);
+        CHECK(p.src_tp_draft_shard == SettingSource::Cli);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+

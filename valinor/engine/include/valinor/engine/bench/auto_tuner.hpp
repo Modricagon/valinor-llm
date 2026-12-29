@@ -32,6 +32,7 @@ struct AutoTuneCandidate {
     int32_t             suffix_lookup_depth     = 8;
     int32_t             gemm_split_k            = 0;
     int32_t             tp_q8_prefill_threshold = 64;
+    bool                tp_draft_shard          = false;
     std::vector<double> shard_weights;
 
     [[nodiscard]] bool operator==(const AutoTuneCandidate& o) const noexcept;
@@ -70,6 +71,7 @@ struct AutoTuneConfig {
     std::string           model_name;
     uint32_t              world_size           = 1u;
     bool                  has_drafter          = false;
+    uint32_t              drafter_n_layers     = 0u;
     bool                  has_suffix_drafter   = false;
     bool                  quick_mode           = false;
     uint32_t              probe_decode_tokens  = 24u;
@@ -85,6 +87,7 @@ struct AutoTuneConfig {
     std::vector<int32_t>  grid_suffix_depth;
     std::vector<int32_t>  grid_gemm_split_k;
     std::vector<int32_t>  grid_tp_q8_prefill_threshold;
+    std::vector<bool>     grid_tp_draft_shard;
 };
 
 struct AutoTuneReport {
