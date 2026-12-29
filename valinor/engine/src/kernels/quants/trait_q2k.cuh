@@ -38,6 +38,17 @@ struct TraitQ2K {
         return h;
     }
 
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        TileHeader h{};
+        const uint32_t dm = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr) + lane);
+        h.d         = u16_f16_to_f32(static_cast<uint16_t>(dm & 0xFFFFu));
+        h.neg_dmin  = -u16_f16_to_f32(static_cast<uint16_t>(dm >> 16u));
+        h.scales_u4 = load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr + 128u) + lane);
+        return h;
+    }
+
     __device__ static __forceinline__ void get_sb16_scale_min(
         const TileHeader& h,
         uint32_t sb16,
@@ -71,16 +82,26 @@ struct TraitQ2K {
         return c;
     }
 
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t sb) {
+        Chunk32 c{};
+        const auto* payload = reinterpret_cast<const uint2*>(tile_ptr + kHeaderBytes);
+        c.qs = load_u2_nt_dev(payload + sb * 32u + lane);
+        get_sb16_scale_min(h, sb * 2u, c.ds0, c.neg_dm0);
+        get_sb16_scale_min(h, sb * 2u + 1u, c.ds1, c.neg_dm1);
+        return c;
+    }
+
     __device__ static __forceinline__ void decode_u32_16_f16(
         uint32_t w,
         float ds,
         float neg_dm,
         _Float16 out[16]) {
-        #pragma unroll
-        for (uint32_t i = 0; i < 16u; ++i) {
-            const uint32_t q = (w >> (2u * i)) & 3u;
-            out[i] = static_cast<_Float16>(fmaf(static_cast<float>(q), ds, neg_dm));
-        }
+        decode_u16_2bit_8_f16(w & 0xFFFFu, ds, neg_dm, out);
+        decode_u16_2bit_8_f16(w >> 16u, ds, neg_dm, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_half16_f16(

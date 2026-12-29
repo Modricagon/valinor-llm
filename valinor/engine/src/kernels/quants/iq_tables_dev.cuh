@@ -40,6 +40,67 @@ __device__ __forceinline__ int32_t iq4nl_val_dev(uint32_t idx4) {
 #endif
 }
 
+// Fast 1-op Wave32 cross-lane FP16 lookup for kvalues_iq4nl[0..15] via ds_bpermute (0 bank conflicts, 0 LDS!).
+// Safe whenever lanes 0..15 of the Wave32 are active (all GEMM decode/prefill/embed kernels).
+__device__ __forceinline__ uint32_t iq4nl_lane_f16_bits(uint32_t /*tile_row*/) {
+    const uint32_t hw_lane = threadIdx.x & 31u;
+    const _Float16 h = static_cast<_Float16>(static_cast<float>(iq4nl_val_dev(hw_lane & 15u)));
+    uint16_t b16 = 0u;
+    __builtin_memcpy(&b16, &h, 2u);
+    return static_cast<uint32_t>(b16);
+}
+
+__device__ __forceinline__ void decode_iq4nl_u32_8_f16(
+    uint32_t w,
+    float dl,
+    uint32_t lut_f16_bits,
+    _Float16* out8) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t q    = (w >> (4u * i)) & 0x0Fu;
+        const uint32_t bits = static_cast<uint32_t>(
+            __builtin_amdgcn_ds_bpermute(static_cast<int>(q << 2u), static_cast<int>(lut_f16_bits)));
+        _Float16 h{};
+        __builtin_memcpy(&h, &bits, 2u);
+        out8[i] = static_cast<_Float16>(fmaf(static_cast<float>(h), dl, 0.0f));
+    }
+#else
+    (void)lut_f16_bits;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        out8[i] = static_cast<_Float16>(static_cast<float>(iq4nl_val_dev((w >> (4u * i)) & 0x0Fu)) * dl);
+    }
+#endif
+}
+
+__device__ __forceinline__ void decode_iq4nl_shift_u32_8_f16(
+    uint32_t w,
+    float dl,
+    uint32_t shift_flag,
+    uint32_t lut_f16_bits,
+    _Float16* out8) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+    const float bias = shift_flag ? (4.0f * dl) : 0.0f;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t q    = (w >> (4u * i)) & 0x0Fu;
+        const uint32_t bits = static_cast<uint32_t>(
+            __builtin_amdgcn_ds_bpermute(static_cast<int>(q << 2u), static_cast<int>(lut_f16_bits)));
+        _Float16 h{};
+        __builtin_memcpy(&h, &bits, 2u);
+        out8[i] = static_cast<_Float16>(fmaf(static_cast<float>(h), dl, bias));
+    }
+#else
+    (void)lut_f16_bits;
+    const int32_t delta = static_cast<int32_t>(shift_flag << 2u);
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        out8[i] = static_cast<_Float16>(static_cast<float>(iq4nl_val_dev((w >> (4u * i)) & 0x0Fu) + delta) * dl);
+    }
+#endif
+}
+
 // Register-only 8-entry non-linear IQ3 LUT via v_perm_b32 (shifted table = unshifted + 4).
 __device__ __forceinline__ int32_t iq3nl_val_dev(uint32_t idx3, uint32_t shift_flag) {
     const uint32_t q = idx3 & 7u;
@@ -49,6 +110,42 @@ __device__ __forceinline__ int32_t iq3nl_val_dev(uint32_t idx3, uint32_t shift_f
 #else
     static constexpr int8_t kLut[8] = {-63, -40, -23, -10, 1, 13, 28, 47};
     return static_cast<int32_t>(kLut[q]) + static_cast<int32_t>(shift_flag << 2u);
+#endif
+}
+
+__device__ __forceinline__ uint32_t iq3nl_lane_f16_bits(uint32_t /*tile_row*/) {
+    const uint32_t hw_lane = threadIdx.x & 31u;
+    const _Float16 h = static_cast<_Float16>(static_cast<float>(iq3nl_val_dev(hw_lane & 7u, 0u)));
+    uint16_t b16 = 0u;
+    __builtin_memcpy(&b16, &h, 2u);
+    return static_cast<uint32_t>(b16);
+}
+
+__device__ __forceinline__ void decode_iq3nl_shift_16_f16(
+    uint32_t ql_w,
+    uint32_t qh_16,
+    float dl,
+    uint32_t shift_flag,
+    uint32_t lut_f16_bits,
+    _Float16 out[16]) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+    const float bias = shift_flag ? (4.0f * dl) : 0.0f;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        const uint32_t q    = ((ql_w >> (2u * i)) & 3u) | (((qh_16 >> i) & 1u) << 2u);
+        const uint32_t bits = static_cast<uint32_t>(
+            __builtin_amdgcn_ds_bpermute(static_cast<int>(q << 2u), static_cast<int>(lut_f16_bits)));
+        _Float16 h{};
+        __builtin_memcpy(&h, &bits, 2u);
+        out[i] = static_cast<_Float16>(fmaf(static_cast<float>(h), dl, bias));
+    }
+#else
+    (void)lut_f16_bits;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        const uint32_t q = ((ql_w >> (2u * i)) & 3u) | (((qh_16 >> i) & 1u) << 2u);
+        out[i] = static_cast<_Float16>(dl * static_cast<float>(iq3nl_val_dev(q, shift_flag)));
+    }
 #endif
 }
 
@@ -82,7 +179,7 @@ __device__ __forceinline__ int32_t iq6nl_val_dev(uint32_t idx6, uint32_t shift_f
 
 #if (defined(VALINOR_NEED_IQ2XXS_GRID) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ2XXS_GRID_DEFINED)
 #define VALINOR_IQ2XXS_GRID_DEFINED
-static __device__ __constant__ uint64_t kDevGridIq2Xxs[256] = {
+alignas(16) static __device__ __constant__ uint64_t kDevGridIq2Xxs[256] = {
     0x0808080808080808ULL, 0x080808080808082BULL, 0x0808080808081919ULL, 0x0808080808082B08ULL,
     0x0808080808082B2BULL, 0x0808080808190819ULL, 0x0808080808191908ULL, 0x08080808082B0808ULL,
     0x08080808082B082BULL, 0x08080808082B2B08ULL, 0x08080808082B2B2BULL, 0x0808080819080819ULL,
@@ -152,7 +249,7 @@ static __device__ __constant__ uint64_t kDevGridIq2Xxs[256] = {
 
 #if (defined(VALINOR_NEED_IQ2XS_GRID) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ2XS_GRID_DEFINED)
 #define VALINOR_IQ2XS_GRID_DEFINED
-static __device__ __constant__ uint64_t kDevGridIq2Xs[512] = {
+alignas(16) static __device__ __constant__ uint64_t kDevGridIq2Xs[512] = {
     0x0808080808080808ULL, 0x080808080808082BULL, 0x0808080808081919ULL, 0x0808080808082B08ULL,
     0x0808080808082B2BULL, 0x0808080808190819ULL, 0x0808080808191908ULL, 0x080808080819192BULL,
     0x0808080808192B19ULL, 0x08080808082B0808ULL, 0x08080808082B082BULL, 0x08080808082B1919ULL,
@@ -286,7 +383,7 @@ static __device__ __constant__ uint64_t kDevGridIq2Xs[512] = {
 
 #if (defined(VALINOR_NEED_IQ2S_GRID) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ2S_GRID_DEFINED)
 #define VALINOR_IQ2S_GRID_DEFINED
-static __device__ __constant__ uint64_t kDevGridIq2S[1024] = {
+alignas(16) static __device__ __constant__ uint64_t kDevGridIq2S[1024] = {
     0x0808080808080808ULL, 0x080808080808082BULL, 0x0808080808081919ULL, 0x0808080808082B08ULL,
     0x0808080808082B2BULL, 0x0808080808190819ULL, 0x0808080808191908ULL, 0x080808080819192BULL,
     0x0808080808192B19ULL, 0x08080808082B0808ULL, 0x08080808082B082BULL, 0x08080808082B1919ULL,
@@ -548,7 +645,7 @@ static __device__ __constant__ uint64_t kDevGridIq2S[1024] = {
 
 #if (defined(VALINOR_NEED_IQ3XXS_GRID) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ3XXS_GRID_DEFINED)
 #define VALINOR_IQ3XXS_GRID_DEFINED
-static __device__ __constant__ uint32_t kDevGridIq3Xxs[256] = {
+alignas(16) static __device__ __constant__ uint32_t kDevGridIq3Xxs[256] = {
     0x04040404u, 0x04040414u, 0x04040424u, 0x04040C0Cu, 0x04040C1Cu, 0x04040C3Eu, 0x04041404u, 0x04041414u,
     0x04041C0Cu, 0x04042414u, 0x04043E1Cu, 0x04043E2Cu, 0x040C040Cu, 0x040C041Cu, 0x040C0C04u, 0x040C0C14u,
     0x040C140Cu, 0x040C142Cu, 0x040C1C04u, 0x040C1C14u, 0x040C240Cu, 0x040C2C24u, 0x040C3E04u, 0x04140404u,
@@ -586,7 +683,7 @@ static __device__ __constant__ uint32_t kDevGridIq3Xxs[256] = {
 
 #if (defined(VALINOR_NEED_IQ3S_GRID) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ3S_GRID_DEFINED)
 #define VALINOR_IQ3S_GRID_DEFINED
-static __device__ __constant__ uint32_t kDevGridIq3S[512] = {
+alignas(16) static __device__ __constant__ uint32_t kDevGridIq3S[512] = {
     0x01010101u, 0x01010103u, 0x01010105u, 0x0101010Bu, 0x0101010Fu, 0x01010301u, 0x01010303u, 0x01010305u,
     0x01010309u, 0x0101030Du, 0x01010501u, 0x01010503u, 0x0101050Bu, 0x01010707u, 0x01010901u, 0x01010905u,
     0x0101090Bu, 0x0101090Fu, 0x01010B03u, 0x01010B07u, 0x01010D01u, 0x01010D05u, 0x01010F03u, 0x01010F09u,
@@ -656,7 +753,7 @@ static __device__ __constant__ uint32_t kDevGridIq3S[512] = {
 
 #if (defined(VALINOR_NEED_IQ1S_GRID) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ1S_GRID_DEFINED)
 #define VALINOR_IQ1S_GRID_DEFINED
-static __device__ __constant__ uint16_t kDevGridIq1S[2048] = {
+alignas(16) static __device__ __constant__ uint16_t kDevGridIq1S[2048] = {
     0x0000u, 0x0002u, 0x0005u, 0x0008u, 0x000Au, 0x0011u, 0x0015u, 0x0020u, 0x0022u, 0x0028u, 0x002Au, 0x0045u,
     0x0051u, 0x0054u, 0x0056u, 0x0065u, 0x0080u, 0x0082u, 0x0088u, 0x008Au, 0x0095u, 0x00A0u, 0x00A2u, 0x00A8u,
     0x00AAu, 0x0104u, 0x0105u, 0x0111u, 0x0114u, 0x0116u, 0x0119u, 0x011Au, 0x0125u, 0x0141u, 0x0146u, 0x0149u,

@@ -1387,14 +1387,11 @@ TEST_CASE("QuantRepack & GEMM: gfx12 native FP8 prefill scale estimator, scratch
     CHECK_FALSE(is_gfx12_device(-1));
     CHECK_FALSE(is_gfx12_device(64));
 
-    // 2. is_gfx12_native_prefill_quant
-    CHECK(is_gfx12_native_prefill_quant(QuantId::Q4_K));
-    CHECK(is_gfx12_native_prefill_quant(QuantId::Q8_0));
-    CHECK(is_gfx12_native_prefill_quant(QuantId::MXFP4));
-    CHECK(is_gfx12_native_prefill_quant(QuantId::FP8));
-    CHECK_FALSE(is_gfx12_native_prefill_quant(QuantId::F16));
-    CHECK_FALSE(is_gfx12_native_prefill_quant(QuantId::BF16));
-    CHECK_FALSE(is_gfx12_native_prefill_quant(QuantId::Q6_K));
+    // 2. is_gfx12_native_prefill_quant — universal equal-citizenship across ALL 33 active Tier-A quants!
+    for (QuantId q : kAllTierAQuantIds) {
+        CAPTURE(quant_id_name(q));
+        CHECK(is_gfx12_native_prefill_quant(q));
+    }
     CHECK_FALSE(is_gfx12_native_prefill_quant(QuantId::Unknown));
 
     // 3. can_use_gfx12_native_prefill boundary matrix
@@ -1403,13 +1400,18 @@ TEST_CASE("QuantRepack & GEMM: gfx12 native FP8 prefill scale estimator, scratch
     CHECK(can_use_gfx12_native_prefill(QuantId::Q8_0, 256u, 512u, 256u, gfx12_act_fp8_required_bytes(256u, 512u), true, true));
     CHECK(can_use_gfx12_native_prefill(QuantId::MXFP4, 37u, 256u, 128u, req, true, true));
     CHECK(can_use_gfx12_native_prefill(QuantId::FP8, 128u, 256u, 128u, req, true, true));
+    CHECK(can_use_gfx12_native_prefill(QuantId::F16, 256u, 256u, 128u, req, true, true));
+    CHECK(can_use_gfx12_native_prefill(QuantId::IQ2_XXS, 256u, 256u, 128u, req, true, true));
+    CHECK(can_use_gfx12_native_prefill(QuantId::IQ1_M, 256u, 256u, 128u, req, true, true));
+    CHECK(can_use_gfx12_native_prefill(QuantId::Q3_K, 256u, 256u, 128u, req, true, true));
     CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 256u, 128u, req, false, true));   // Kill switch OFF
+    CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::IQ2_XXS, 256u, 256u, 128u, req, false, true)); // Kill switch OFF on IQ
     CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 256u, 128u, req, true, false));   // gfx11 device
     CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 256u, 127u, req, true, true));    // T < 128
     CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 0u,   256u, 128u, req, true, true));    // N == 0
     CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 128u, 128u, req, true, true));    // K < 256
     CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 384u, 128u, req, true, true));    // K % 256 != 0
-    CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::F16,  256u, 256u, 128u, req, true, true));    // Unsupported quant
+    CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Unknown, 256u, 256u, 128u, req, true, true)); // Unknown quant
     CHECK_FALSE(can_use_gfx12_native_prefill(QuantId::Q4_K, 256u, 256u, 128u, req - 1u, true, true)); // Scratch too small
 
     // 4. Atomic kill switch & ScopedGfx12NativeWmma RAII guard
@@ -1428,7 +1430,7 @@ TEST_CASE("QuantRepack & GEMM: gfx12 native FP8 prefill scale estimator, scratch
     CHECK_FALSE(is_gfx12_native_wmma_enabled());
     set_gfx12_native_wmma_enabled(orig);
 
-    // 5. compute_tile32x256_fp8_w_scale across Q4_K, Q8_0, MXFP4, FP8, unsupported & invalid spans
+    // 5. compute_tile32x256_fp8_w_scale across Q4_K, Q8_0, MXFP4, FP8, IQ/K/F16/BF16 & invalid spans
     {
         std::vector<uint8_t> tiny(16u, 0u);
         CHECK(compute_tile32x256_fp8_w_scale(QuantId::FP8, tiny, 32u, 256u) == 1.0f);
@@ -1437,9 +1439,110 @@ TEST_CASE("QuantRepack & GEMM: gfx12 native FP8 prefill scale estimator, scratch
         CHECK(compute_tile32x256_fp8_w_scale(QuantId::Q4_K, tiny, 32u, 256u) == 1.0f); // truncated span
         CHECK(compute_tile32x256_fp8_w_scale(QuantId::Unknown, tiny, 32u, 256u) == 1.0f);
 
-        // Unsupported quant with valid full-size buffer -> returns 1.0f
-        std::vector<uint8_t> f16_buf(static_cast<size_t>(repacked_matrix_bytes(QuantId::F16, 32u, 256u)), 0u);
-        CHECK(compute_tile32x256_fp8_w_scale(QuantId::F16, f16_buf, 32u, 256u) == 1.0f);
+        // All-zero F16 buffer -> 1.0f; non-zero small F16 weights (0.25f) -> exact power-of-two scale (512.0f)
+        {
+            const uint32_t rows = 32u;
+            const uint32_t cols = 256u;
+            std::vector<uint8_t> f16_zero(static_cast<size_t>(repacked_matrix_bytes(QuantId::F16, rows, cols)), 0u);
+            CHECK(compute_tile32x256_fp8_w_scale(QuantId::F16, f16_zero, rows, cols) == 1.0f);
+
+            const uint64_t rb = raw_gguf_row_bytes(QuantId::F16, cols);
+            std::vector<uint8_t> raw_f16(static_cast<size_t>(rb * rows), 0u);
+            for (uint32_t r = 0u; r < rows; ++r) {
+                for (uint32_t c = 0u; c < cols; ++c) {
+                    put_le16(raw_f16.data() + static_cast<size_t>(r) * rb + c * 2u, f32_to_f16(0.25f));
+                }
+            }
+            std::vector<uint8_t> rep_f16(static_cast<size_t>(repacked_matrix_bytes(QuantId::F16, rows, cols)), 0u);
+            REQUIRE(repack_gguf_rows_to_tile32x256(QuantId::F16, raw_f16, 0u, rows, cols, rep_f16).ok());
+            CHECK(compute_tile32x256_fp8_w_scale(QuantId::F16, rep_f16, rows, cols) == 512.0f);
+        }
+
+        // Universal scale sanity on BF16, Q2_K, Q3_K, IQ2_XXS, IQ3_S, IQ1_M (all-zero -> 1.0f; non-zero -> power-of-two > 1)
+        {
+            const uint32_t rows = 32u;
+            const uint32_t cols = 256u;
+            auto check_pow2_scale = [&](QuantId q, const std::vector<uint8_t>& raw) {
+                CAPTURE(quant_id_name(q));
+                std::vector<uint8_t> rep(static_cast<size_t>(repacked_matrix_bytes(q, rows, cols)), 0u);
+                REQUIRE(repack_gguf_rows_to_tile32x256(q, raw, 0u, rows, cols, rep).ok());
+                const float s = compute_tile32x256_fp8_w_scale(q, rep, rows, cols);
+                CHECK(std::isfinite(s));
+                CHECK(s >= 2.0f);
+                CHECK(s <= 16384.0f);
+                int e = 0;
+                CHECK(std::frexp(s, &e) == 0.5f); // Exact IEEE-754 power of two!
+            };
+
+            // BF16: 0.125f -> max_abs=0.125 -> scale=1024.0f
+            {
+                const uint64_t rb = raw_gguf_row_bytes(QuantId::BF16, cols);
+                std::vector<uint8_t> raw(static_cast<size_t>(rb * rows), 0u);
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    put_le16(raw.data() + static_cast<size_t>(r) * rb, f32_to_bf16(0.125f));
+                }
+                check_pow2_scale(QuantId::BF16, raw);
+            }
+            // IQ2_XXS: d=0.02f, non-zero scales_and_signs -> bounded scale
+            {
+                const uint64_t rb = raw_gguf_row_bytes(QuantId::IQ2_XXS, cols);
+                std::vector<uint8_t> raw(static_cast<size_t>(rb * rows), 0u);
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    uint8_t* blk = raw.data() + static_cast<size_t>(r) * rb;
+                    put_le16(blk + 0, f32_to_f16(0.02f));
+                    for (uint32_t j = 2u; j < 66u; ++j) blk[j] = 0x35u;
+                }
+                check_pow2_scale(QuantId::IQ2_XXS, raw);
+            }
+            // IQ3_S: d=0.01f, scales=0x33
+            {
+                const uint64_t rb = raw_gguf_row_bytes(QuantId::IQ3_S, cols);
+                std::vector<uint8_t> raw(static_cast<size_t>(rb * rows), 0u);
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    uint8_t* blk = raw.data() + static_cast<size_t>(r) * rb;
+                    put_le16(blk + 0, f32_to_f16(0.01f));
+                    for (uint32_t j = 106u; j < 110u; ++j) blk[j] = 0x33u;
+                }
+                check_pow2_scale(QuantId::IQ3_S, raw);
+            }
+            // IQ1_M: packed d=0.02f across upper nibbles of scales[0..3]
+            {
+                const uint64_t rb = raw_gguf_row_bytes(QuantId::IQ1_M, cols);
+                std::vector<uint8_t> raw(static_cast<size_t>(rb * rows), 0u);
+                const uint16_t db = f32_to_f16(0.02f);
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    uint8_t* blk = raw.data() + static_cast<size_t>(r) * rb;
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const uint16_t hi4 = static_cast<uint16_t>(((db >> (4u * k)) & 0x0Fu) << 12u);
+                        put_le16(blk + 48u + k * 2u, static_cast<uint16_t>(0x0492u | hi4));
+                    }
+                }
+                check_pow2_scale(QuantId::IQ1_M, raw);
+            }
+            // Q2_K: d=0.01f, dmin=0.01f, scales=0x33
+            {
+                const uint64_t rb = raw_gguf_row_bytes(QuantId::Q2_K, cols);
+                std::vector<uint8_t> raw(static_cast<size_t>(rb * rows), 0u);
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    uint8_t* blk = raw.data() + static_cast<size_t>(r) * rb;
+                    for (uint32_t j = 0u; j < 16u; ++j) blk[j] = 0x33u;
+                    put_le16(blk + 80u, f32_to_f16(0.01f));
+                    put_le16(blk + 82u, f32_to_f16(0.01f));
+                }
+                check_pow2_scale(QuantId::Q2_K, raw);
+            }
+            // Q3_K: d=0.005f, non-zero scales
+            {
+                const uint64_t rb = raw_gguf_row_bytes(QuantId::Q3_K, cols);
+                std::vector<uint8_t> raw(static_cast<size_t>(rb * rows), 0u);
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    uint8_t* blk = raw.data() + static_cast<size_t>(r) * rb;
+                    for (uint32_t j = 96u; j < 108u; ++j) blk[j] = 0x22u;
+                    put_le16(blk + 108u, f32_to_f16(0.005f));
+                }
+                check_pow2_scale(QuantId::Q3_K, raw);
+            }
+        }
 
         // Q4_K: all-zero -> 1.0f; normal small weights -> power-of-two > 1; outlier -> small power-of-two <= 2
         {

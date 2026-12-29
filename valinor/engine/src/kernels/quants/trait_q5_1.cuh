@@ -35,6 +35,14 @@ struct TraitQ5_1 {
         return TileHeader{v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
     }
 
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        const uint4 v0 = load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr) + lane);
+        const uint4 v1 = load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr + 512u) + lane);
+        return TileHeader{v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    }
+
     __device__ static __forceinline__ void get_sb_scale_min(
         const TileHeader& h,
         uint32_t sb,
@@ -74,6 +82,20 @@ struct TraitQ5_1 {
         return c;
     }
 
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t sb) {
+        Chunk32 c{};
+        const auto* qs_slab = reinterpret_cast<const uint4*>(tile_ptr + kQsOffset);
+        const auto* qh_slab = reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset);
+        c.qs      = load_u4_nt_dev(qs_slab + sb * 32u + lane);
+        c.qh_mask = load_u32_nt_dev(qh_slab + sb * 32u + lane);
+        get_sb_scale_min(h, sb, c.d, c.m);
+        return c;
+    }
+
     __device__ static __forceinline__ void decode_half16_f16(
         const Chunk32& c,
         uint32_t half_idx,
@@ -81,13 +103,8 @@ struct TraitQ5_1 {
         const uint32_t w0 = (half_idx == 0u) ? c.qs.x : c.qs.z;
         const uint32_t w1 = (half_idx == 0u) ? c.qs.y : c.qs.w;
         const uint32_t hm = c.qh_mask >> (half_idx * 16u);
-        #pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            const uint32_t q0 = ((w0 >> (4u * i)) & 0x0Fu) | (((hm >> i) & 1u) << 4u);
-            const uint32_t q1 = ((w1 >> (4u * i)) & 0x0Fu) | (((hm >> (i + 8u)) & 1u) << 4u);
-            out[i]      = static_cast<_Float16>(fmaf(static_cast<float>(q0), c.d, c.m));
-            out[i + 8u] = static_cast<_Float16>(fmaf(static_cast<float>(q1), c.d, c.m));
-        }
+        decode_u32_5bit_8_f16(w0, hm & 0xFFu, c.d, c.m, out);
+        decode_u32_5bit_8_f16(w1, (hm >> 8u) & 0xFFu, c.d, c.m, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -105,13 +122,8 @@ struct TraitQ5_1 {
         float d = 0.0f;
         float m = 0.0f;
         get_sb_scale_min(h, sb, d, m);
-        #pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            const uint32_t q0 = ((q.x >> (4u * i)) & 0x0Fu) | (((hm >> i) & 1u) << 4u);
-            const uint32_t q1 = ((q.y >> (4u * i)) & 0x0Fu) | (((hm >> (i + 8u)) & 1u) << 4u);
-            out[i]      = static_cast<_Float16>(fmaf(static_cast<float>(q0), d, m));
-            out[i + 8u] = static_cast<_Float16>(fmaf(static_cast<float>(q1), d, m));
-        }
+        decode_u32_5bit_8_f16(q.x, hm & 0xFFu, d, m, out);
+        decode_u32_5bit_8_f16(q.y, (hm >> 8u) & 0xFFu, d, m, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f32(

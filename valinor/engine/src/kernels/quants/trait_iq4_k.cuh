@@ -26,18 +26,28 @@ struct TraitIQ4K {
         float    dl0;
         float    dl1;
         uint32_t shift_pair; // bit 0 = shift0, bit 1 = shift1
+        uint32_t lut_bits;
     };
 
-    __device__ static __forceinline__ TileHeader load_header(
-        const uint8_t* __restrict__ tile_ptr,
-        uint32_t lane) {
-        const uint4 raw = reinterpret_cast<const uint4*>(tile_ptr)[lane];
+    __device__ static __forceinline__ TileHeader unpack_header(const uint4& raw) {
         TileHeader h{};
         h.d        = u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
         h.extra    = raw.x >> 16u;
         h.scales_h = raw.y;
         h.scales_l = make_uint2(raw.z, raw.w);
         return h;
+    }
+
+    __device__ static __forceinline__ TileHeader load_header(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return unpack_header(reinterpret_cast<const uint4*>(tile_ptr)[lane]);
+    }
+
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return unpack_header(load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr) + lane));
     }
 
     __device__ static __forceinline__ float get_sb16_dl(const TileHeader& h, uint32_t sb16) {
@@ -62,20 +72,23 @@ struct TraitIQ4K {
         c.dl0        = get_sb16_dl(h, sb * 2u);
         c.dl1        = get_sb16_dl(h, sb * 2u + 1u);
         c.shift_pair = (h.extra >> (sb * 2u)) & 3u;
+        c.lut_bits   = iq_dev::iq4nl_lane_f16_bits(lane);
         return c;
     }
 
-    __device__ static __forceinline__ void decode_u32_8_f16(
-        uint32_t w,
-        float dl,
-        uint32_t shift_flag,
-        _Float16* out8) {
-        const int32_t delta = static_cast<int32_t>(shift_flag << 2u);
-        #pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            const int32_t q = iq_dev::iq4nl_val_dev((w >> (4u * i)) & 0x0Fu) + delta;
-            out8[i] = static_cast<_Float16>(static_cast<float>(q) * dl);
-        }
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t sb) {
+        Chunk32 c{};
+        const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
+        c.qs         = load_u4_nt_dev(payload + sb * 32u + lane);
+        c.dl0        = get_sb16_dl(h, sb * 2u);
+        c.dl1        = get_sb16_dl(h, sb * 2u + 1u);
+        c.shift_pair = (h.extra >> (sb * 2u)) & 3u;
+        c.lut_bits   = iq_dev::iq4nl_lane_f16_bits(lane);
+        return c;
     }
 
     __device__ static __forceinline__ void decode_half16_f16(
@@ -86,8 +99,8 @@ struct TraitIQ4K {
         const uint32_t w1 = (half_idx == 0u) ? c.qs.y : c.qs.w;
         const float    dl = (half_idx == 0u) ? c.dl0 : c.dl1;
         const uint32_t sh = (c.shift_pair >> half_idx) & 1u;
-        decode_u32_8_f16(w0, dl, sh, out);
-        decode_u32_8_f16(w1, dl, sh, out + 8u);
+        iq_dev::decode_iq4nl_shift_u32_8_f16(w0, dl, sh, c.lut_bits, out);
+        iq_dev::decode_iq4nl_shift_u32_8_f16(w1, dl, sh, c.lut_bits, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -102,8 +115,9 @@ struct TraitIQ4K {
         const uint2    q        = payload_u2[(sb * 32u + lane) * 2u + half_idx];
         const float    dl       = get_sb16_dl(h, chunk16);
         const uint32_t sh       = (h.extra >> chunk16) & 1u;
-        decode_u32_8_f16(q.x, dl, sh, out);
-        decode_u32_8_f16(q.y, dl, sh, out + 8u);
+        const uint32_t lut_bits = iq_dev::iq4nl_lane_f16_bits(lane);
+        iq_dev::decode_iq4nl_shift_u32_8_f16(q.x, dl, sh, lut_bits, out);
+        iq_dev::decode_iq4nl_shift_u32_8_f16(q.y, dl, sh, lut_bits, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f32(

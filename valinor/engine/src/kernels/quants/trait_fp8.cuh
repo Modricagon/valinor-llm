@@ -22,6 +22,7 @@ struct TraitFP8 {
         const uint4* slab;
         uint32_t     lane;
         uint32_t     sb;
+        bool         use_nt;
     };
 
     // Exact OCP FP8 E4M3FN VALU decode for RDNA3 (gfx11) and host fallback.
@@ -90,12 +91,26 @@ struct TraitFP8 {
         return TileHeader{0u};
     }
 
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__,
+        uint32_t) {
+        return TileHeader{0u};
+    }
+
     __device__ static __forceinline__ Chunk32 load_chunk32(
         const uint8_t* __restrict__ tile_ptr,
         const TileHeader&,
         uint32_t lane,
         uint32_t sb) {
-        return Chunk32{reinterpret_cast<const uint4*>(tile_ptr), lane, sb};
+        return Chunk32{reinterpret_cast<const uint4*>(tile_ptr), lane, sb, false};
+    }
+
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader&,
+        uint32_t lane,
+        uint32_t sb) {
+        return Chunk32{reinterpret_cast<const uint4*>(tile_ptr), lane, sb, true};
     }
 
     __device__ static __forceinline__ void decode_half16_f16(
@@ -103,7 +118,7 @@ struct TraitFP8 {
         uint32_t half_idx,
         _Float16 out[16]) {
         const uint32_t c16 = c.sb * 2u + half_idx;
-        const uint4    raw = c.slab[c16 * 32u + c.lane];
+        const uint4    raw = c.use_nt ? load_u4_nt_dev(c.slab + c16 * 32u + c.lane) : c.slab[c16 * 32u + c.lane];
         decode_u4_16_f16(raw, out);
     }
 

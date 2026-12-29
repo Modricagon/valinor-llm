@@ -38,6 +38,15 @@ struct TraitIQ1M {
         return h;
     }
 
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        TileHeader h{};
+        h.d  = load_f32_nt_dev(reinterpret_cast<const float*>(tile_ptr) + lane);
+        h.sc = load_u2_nt_dev(reinterpret_cast<const uint2*>(tile_ptr + 128u) + lane);
+        return h;
+    }
+
     __device__ static __forceinline__ void get_sb_scales(
         const TileHeader& h,
         uint32_t sb,
@@ -63,17 +72,26 @@ struct TraitIQ1M {
         return c;
     }
 
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t sb) {
+        Chunk32 c{};
+        const uint32_t idx = sb * 32u + lane;
+        c.qs4  = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr + kQsOffset) + idx);
+        c.qh16 = static_cast<uint32_t>(load_u16_nt_dev(reinterpret_cast<const uint16_t*>(tile_ptr + kQhOffset) + idx));
+        get_sb_scales(h, sb, c.dl1, c.dl2);
+        return c;
+    }
+
     __device__ static __forceinline__ void decode_8_f16(
         uint32_t grid_idx,
         float dl,
         float delta_m1,
         _Float16* out8) {
         const uint32_t packed = static_cast<uint32_t>(iq_dev::kDevGridIq1S[grid_idx & 2047u]);
-        #pragma unroll
-        for (uint32_t j = 0; j < 8u; ++j) {
-            const float u = static_cast<float>((packed >> (2u * j)) & 3u);
-            out8[j] = static_cast<_Float16>(dl * (u + delta_m1));
-        }
+        decode_u16_2bit_8_f16(packed, dl, dl * delta_m1, out8);
     }
 
     __device__ static __forceinline__ void decode_half16_f16(
@@ -113,16 +131,16 @@ struct TraitIQ1M {
         const uint32_t half_idx = chunk16 & 1u;
         const float    dl       = (half_idx == 0u) ? c.dl1 : c.dl2;
         #pragma unroll
-        for (uint32_t sub = 0; sub < 2u; ++sub) {
+        for (uint32_t sub = 0u; sub < 2u; ++sub) {
             const uint32_t l      = half_idx * 2u + sub;
             const uint32_t nib    = (c.qh16 >> (4u * l)) & 0x0Fu;
             const uint32_t gi     = ((c.qs4 >> (8u * l)) & 0xFFu) | ((nib & 7u) << 8u);
-            const float    dm1    = (nib & 8u) ? -1.125f : -0.875f;
+            const float    bias   = dl * ((nib & 8u) ? -1.125f : -0.875f);
             const uint32_t packed = static_cast<uint32_t>(iq_dev::kDevGridIq1S[gi]);
             #pragma unroll
-            for (uint32_t j = 0; j < 8u; ++j) {
+            for (uint32_t j = 0u; j < 8u; ++j) {
                 const float u = static_cast<float>((packed >> (2u * j)) & 3u);
-                out[sub * 8u + j] = dl * (u + dm1);
+                out[sub * 8u + j] = fmaf(u, dl, bias);
             }
         }
     }
@@ -133,24 +151,24 @@ struct TraitIQ1M {
         const _Float16* __restrict__ x_f16,
         uint32_t K,
         uint32_t k_tile_base) {
-        const TileHeader h  = load_header(tile_ptr, lane);
+        const TileHeader h  = load_header_nt(tile_ptr, lane);
         const auto* qs_slab = reinterpret_cast<const uint32_t*>(tile_ptr + kQsOffset);
         const auto* qh_slab = reinterpret_cast<const uint16_t*>(tile_ptr + kQhOffset);
         float acc = 0.0f;
         #pragma unroll 1
-        for (uint32_t sb = 0; sb < 8u; ++sb) {
+        for (uint32_t sb = 0u; sb < 8u; ++sb) {
             const uint32_t idx  = sb * 32u + lane;
-            const uint32_t qs4  = qs_slab[idx];
-            const uint32_t qh16 = static_cast<uint32_t>(qh_slab[idx]);
+            const uint32_t qs4  = load_u32_nt_dev(qs_slab + idx);
+            const uint32_t qh16 = static_cast<uint32_t>(load_u16_nt_dev(qh_slab + idx));
             float dl1 = 0.0f;
             float dl2 = 0.0f;
             get_sb_scales(h, sb, dl1, dl2);
             const float dls[2] = {dl1, dl2};
             #pragma unroll
-            for (uint32_t half = 0; half < 2u; ++half) {
+            for (uint32_t half = 0u; half < 2u; ++half) {
                 float half_sum = 0.0f;
                 #pragma unroll
-                for (uint32_t sub = 0; sub < 2u; ++sub) {
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
                     const uint32_t l = half * 2u + sub;
                     float xv[8];
                     load_x8_f32(x_f16, K, k_tile_base + sb * 32u + l * 8u, xv);
@@ -161,7 +179,7 @@ struct TraitIQ1M {
                     float sum_ux = 0.0f;
                     float sum_x  = 0.0f;
                     #pragma unroll
-                    for (uint32_t j = 0; j < 8u; ++j) {
+                    for (uint32_t j = 0u; j < 8u; ++j) {
                         const float u = static_cast<float>((packed >> (2u * j)) & 3u);
                         sum_ux = fmaf(u, xv[j], sum_ux);
                         sum_x += xv[j];

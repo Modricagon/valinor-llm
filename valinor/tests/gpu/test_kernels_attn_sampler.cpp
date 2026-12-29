@@ -2686,3 +2686,221 @@ TEST_CASE("GPU: WP1C.1 k_q8_quant_and_push_peer & k_m_turn_q8 matrix (bit-identi
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 11. Issue #7c Regression: Long-Context WMMA GQA-4 Split-KV (16/32 splits at 4K/16K)
+//     Parity vs 1-split dsplit, 5x bit-determinism, DFS padded dummy slot zero-NaN,
+//     AND SWA 1-split clamp at n_kv = 16384 with zero Split-KV scratch!
+// ---------------------------------------------------------------------------
+TEST_CASE("GPU: Long-context WMMA GQA-4 Split-KV (num_splits=16/32 at n_kv=4096/16384) parity + SWA 1-split clamp") {
+    const int dev_id = pick_gpu_device();
+    auto stream_res  = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream_res.ok());
+    HipStream& stream = stream_res.value();
+
+    uint32_t rng = 0x7C16384u;
+
+    constexpr uint32_t T        = 16u;
+    constexpr uint32_t nHQ      = 32u;
+    constexpr uint32_t nHKV     = 4u;
+    constexpr uint32_t D        = 128u;
+    constexpr uint32_t kMaxKv   = 16384u;
+
+    auto fx = build_paged_kv_fixture(dev_id, kMaxKv, nHKV, D, KvDtype::Q8, KvDtype::Q8, 0x7C50u);
+
+    std::vector<uint16_t> h_q(T * nHQ * D), h_gate(T * nHQ * D);
+    for (auto& x : h_q)    x = f32_to_f16(rand_f32(rng, 0.8f));
+    for (auto& x : h_gate) x = f32_to_f16(rand_f32(rng, 2.0f));
+    auto d_q    = upload_vec(dev_id, h_q);
+    auto d_gate = upload_vec(dev_id, h_gate);
+
+    // 15-node DFS tree + padded dummy slot 15 (mask=0 -> must remain finite zero!)
+    const std::vector<int32_t> parents = {-1, 0, 1, 2, 3, 2, 5, 1, 7, 8, 0, 10, 11, 10, 13, -2};
+    std::vector<uint32_t> tmask(T, 0u);
+    for (uint32_t i = 0u; i < 15u; ++i) {
+        int32_t cur = static_cast<int32_t>(i);
+        while (cur >= 0) {
+            tmask[i] |= (1u << static_cast<uint32_t>(cur));
+            cur = parents[static_cast<size_t>(cur)];
+        }
+    }
+    tmask[15] = 0u;
+    auto d_tmask = upload_vec(dev_id, tmask);
+
+    auto sp = StepParamsBuffer::create(dev_id, true).value();
+    const size_t sc_bytes = paged_attention_required_scratch_bytes(T, nHQ, D, kMaxKv);
+    REQUIRE(sc_bytes > 0u);
+    auto d_scratch = HipDeviceBuffer::allocate(sc_bytes, dev_id).value();
+
+    auto d_o32_split = HipDeviceBuffer::allocate(T * nHQ * D * sizeof(float), dev_id).value();
+    auto d_o16_split = HipDeviceBuffer::allocate(T * nHQ * D * sizeof(uint16_t), dev_id).value();
+    auto d_o32_ref1  = HipDeviceBuffer::allocate(T * nHQ * D * sizeof(float), dev_id).value();
+    auto d_o16_ref1  = HipDeviceBuffer::allocate(T * nHQ * D * sizeof(uint16_t), dev_id).value();
+
+    // (A) Auto Split-KV GQA-4 at n_kv = 4096 (16 splits) & n_kv = 16384 (32 splits) vs 1-split dsplit
+    for (const uint32_t n_kv : {4096u, 16384u}) {
+        CAPTURE(n_kv);
+        const uint32_t expected_splits = select_paged_attention_splits(T, nHQ, D, n_kv);
+        CHECK(expected_splits == (n_kv == 4096u ? 16u : 32u));
+
+        sp.host_ptr()->n_kv               = n_kv;
+        sp.host_ptr()->pos                = n_kv - T;
+        sp.host_ptr()->kv_block_table_dev = fx.d_bt.as<int32_t>();
+        sp.host_ptr()->tree_mask_dev      = d_tmask.as<uint32_t>();
+        REQUIRE(sp.upload_async(stream).ok());
+
+        PagedAttentionParams p_split{};
+        p_split.q_f16           = d_q.data();
+        p_split.k_pool          = fx.d_k_pool.data();
+        p_split.v_pool          = fx.d_v_pool.data();
+        p_split.gate_f16_opt    = d_gate.data();
+        p_split.out_f16         = d_o16_split.data();
+        p_split.out_f32         = d_o32_split.as<float>();
+        p_split.step_params_dev = sp.device_ptr();
+        p_split.scratch         = d_scratch.data();
+        p_split.scratch_bytes   = sc_bytes;
+        p_split.T               = T;
+        p_split.n_head_q        = nHQ;
+        p_split.n_head_kv       = nHKV;
+        p_split.head_dim        = D;
+        p_split.max_n_kv_hint   = n_kv;
+        p_split.causal          = true;
+        p_split.k_dtype         = KvDtype::Q8;
+        p_split.v_dtype         = KvDtype::Q8;
+
+        PagedAttentionParams p_ref1 = p_split;
+        p_ref1.out_f16             = d_o16_ref1.data();
+        p_ref1.out_f32             = d_o32_ref1.as<float>();
+        p_ref1.num_splits_override = 1u;
+
+        REQUIRE(launch_paged_attention(stream, p_split).ok());
+        REQUIRE(launch_paged_attention(stream, p_ref1).ok());
+        REQUIRE(stream.synchronize().ok());
+
+        const auto got_f32 = download_vec<float>(d_o32_split, T * nHQ * D);
+        const auto ref_f32 = download_vec<float>(d_o32_ref1,  T * nHQ * D);
+        const auto got_f16 = download_vec<uint16_t>(d_o16_split, T * nHQ * D);
+        const auto ref_f16 = download_vec<uint16_t>(d_o16_ref1,  T * nHQ * D);
+
+        for (float v : got_f32) {
+            REQUIRE(std::isfinite(v));
+        }
+        CHECK(max_abs_diff_f32(got_f32, ref_f32) < 2e-3f);
+        CHECK(max_abs_diff_f16(got_f16, ref_f16) < 4e-3f);
+
+        // 5x back-to-back bit-exact determinism on 32-split path
+        if (n_kv == 16384u) {
+            for (int iter = 0; iter < 5; ++iter) {
+                REQUIRE(launch_paged_attention(stream, p_split).ok());
+                REQUIRE(stream.synchronize().ok());
+                const auto run_i = download_vec<float>(d_o32_split, T * nHQ * D);
+                CHECK(std::memcmp(got_f32.data(), run_i.data(), got_f32.size() * sizeof(float)) == 0);
+            }
+        }
+    }
+
+    // (B) SWA 1-split clamp at n_kv = 16384 (swa_window = 1024, swa_ring_blocks = 65):
+    //     Passing scratch = nullptr / scratch_bytes = 0 PROVES launch_paged_attention clamped
+    //     n_kv_hint to swa_window -> num_splits == 1 (zero unnecessary Split-KV merges on SWA layers!).
+    {
+        constexpr uint32_t swa  = 1024u;
+        constexpr uint32_t ring = 65u;
+        auto fx_swa = build_paged_kv_fixture(dev_id, kMaxKv, nHKV, D, KvDtype::Q8, KvDtype::Q8, 0x7C99u, ring);
+
+        sp.host_ptr()->n_kv               = kMaxKv;
+        sp.host_ptr()->pos                = kMaxKv - T;
+        sp.host_ptr()->kv_block_table_dev = fx_swa.d_bt.as<int32_t>();
+        sp.host_ptr()->tree_mask_dev      = d_tmask.as<uint32_t>();
+        REQUIRE(sp.upload_async(stream).ok());
+
+        PagedAttentionParams p_swa{};
+        p_swa.q_f16           = d_q.data();
+        p_swa.k_pool          = fx_swa.d_k_pool.data();
+        p_swa.v_pool          = fx_swa.d_v_pool.data();
+        p_swa.gate_f16_opt    = d_gate.data();
+        p_swa.out_f32         = d_o32_split.as<float>();
+        p_swa.step_params_dev = sp.device_ptr();
+        p_swa.scratch         = nullptr; // Zero scratch -> MUST stay 1-split!
+        p_swa.scratch_bytes   = 0u;
+        p_swa.T               = T;
+        p_swa.n_head_q        = nHQ;
+        p_swa.n_head_kv       = nHKV;
+        p_swa.head_dim        = D;
+        p_swa.max_n_kv_hint   = kMaxKv;
+        p_swa.swa_window      = swa;
+        p_swa.swa_ring_blocks = ring;
+        p_swa.causal          = true;
+        p_swa.k_dtype         = KvDtype::Q8;
+        p_swa.v_dtype         = KvDtype::Q8;
+
+        REQUIRE(launch_paged_attention(stream, p_swa).ok());
+        REQUIRE(stream.synchronize().ok());
+
+        std::vector<float> ref_swa(T * nHQ * D, 0.0f);
+        REQUIRE(cpu_reference_paged_attention(
+            h_q, fx_swa.h_k_pool, fx_swa.h_v_pool, h_gate, fx_swa.block_table, tmask,
+            T, nHQ, nHKV, D, kMaxKv, kMaxKv - T, swa, ring, 0.0f, true,
+            KvDtype::Q8, KvDtype::Q8, ref_swa).ok());
+        CHECK(max_abs_diff_f32(download_vec<float>(d_o32_split, T * nHQ * D), ref_swa) < 1.5e-3f);
+    }
+
+    // (C) Live GPU 512 vs 32K Decode Attention Timing (13 Full Muse layers, T=16, Q8/Q8 KV, 32Q/4KV, D=128):
+    //     Compares old broken num_splits=1 (dsplit) vs Issue #7c auto Split-KV GQA-4 (1 -> 16 -> 32 splits).
+    {
+        constexpr uint32_t kCtx32K = 32768u;
+        auto fx32 = build_paged_kv_fixture(dev_id, kCtx32K, nHKV, D, KvDtype::Q8, KvDtype::Q8, 0x32000u);
+        auto ev0  = HipEvent::create(dev_id, true).value();
+        auto ev1  = HipEvent::create(dev_id, true).value();
+        const size_t sc32 = paged_attention_required_scratch_bytes(T, nHQ, D, kCtx32K);
+        auto d_sc32 = HipDeviceBuffer::allocate(sc32, dev_id).value();
+
+        auto time_ctx = [&](uint32_t n_kv, uint32_t override_splits) -> double {
+            sp.host_ptr()->n_kv               = n_kv;
+            sp.host_ptr()->pos                = n_kv - T;
+            sp.host_ptr()->kv_block_table_dev = fx32.d_bt.as<int32_t>();
+            sp.host_ptr()->tree_mask_dev      = d_tmask.as<uint32_t>();
+            REQUIRE(sp.upload_async(stream).ok());
+
+            PagedAttentionParams p{};
+            p.q_f16               = d_q.data();
+            p.k_pool              = fx32.d_k_pool.data();
+            p.v_pool              = fx32.d_v_pool.data();
+            p.gate_f16_opt        = d_gate.data();
+            p.out_f16             = d_o16_split.data();
+            p.step_params_dev     = sp.device_ptr();
+            p.scratch             = d_sc32.data();
+            p.scratch_bytes       = sc32;
+            p.T                   = T;
+            p.n_head_q            = nHQ;
+            p.n_head_kv           = nHKV;
+            p.head_dim            = D;
+            p.max_n_kv_hint       = n_kv;
+            p.num_splits_override = override_splits;
+            p.causal              = true;
+            p.k_dtype             = KvDtype::Q8;
+            p.v_dtype             = KvDtype::Q8;
+
+            for (int w = 0; w < 3; ++w) REQUIRE(launch_paged_attention(stream, p).ok());
+            REQUIRE(stream.synchronize().ok());
+            constexpr int kIters = 26; // 2x 13 Full layers
+            REQUIRE(stream.record(ev0).ok());
+            for (int i = 0; i < kIters; ++i) REQUIRE(launch_paged_attention(stream, p).ok());
+            REQUIRE(stream.record(ev1).ok());
+            REQUIRE(ev1.synchronize().ok());
+            return static_cast<double>(HipEvent::elapsed_ms(ev0, ev1).value()) / static_cast<double>(kIters);
+        };
+
+        for (const uint32_t n_kv : {512u, 4096u, 16384u, 32768u}) {
+            const uint32_t auto_s  = select_paged_attention_splits(T, nHQ, D, n_kv);
+            const double   ms_1    = time_ctx(n_kv, 1u);
+            const double   ms_auto = time_ctx(n_kv, 0u);
+            std::printf(
+                "[FA2 32K Bench] n_kv=%5u | 1-split: %.3f ms/layer (13L=%.2f ms) | auto(%2u-split): %.3f ms/layer (13L=%.2f ms) | speedup=%.2fx\n",
+                n_kv, ms_1, ms_1 * 13.0, auto_s, ms_auto, ms_auto * 13.0, ms_1 / std::max(ms_auto, 1e-6));
+            std::fflush(stdout);
+            if (n_kv == 32768u) {
+                CHECK(ms_auto < ms_1); // Split-KV GQA-4 strictly beats 1-split at 32K!
+            }
+        }
+    }
+}

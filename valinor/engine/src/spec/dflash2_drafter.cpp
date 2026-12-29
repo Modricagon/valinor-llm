@@ -890,7 +890,9 @@ void DFlash2Drafter::bind_weight_pointers(uint8_t* base) noexcept {
         if (base == nullptr || !ts.present) {
             return kernels::WeightTensor{};
         }
-        return kernels::WeightTensor::make_repacked(base + ts.offset, ts.rows, ts.cols, ts.quant);
+        auto wt = kernels::WeightTensor::make_repacked(base + ts.offset, ts.rows, ts.cols, ts.quant);
+        wt.fp8_w_scale = ts.fp8_w_scale;
+        return wt;
     };
 
     W_fc_              = host_fc_active_ ? W_fc_host_mapped_ : make_wt(fc_span_);
@@ -998,7 +1000,9 @@ void DFlash2Drafter::bind_tp_rank_weight_pointers(TpShardRank& rk, uint8_t* base
         if (base == nullptr || !ts.present) {
             return kernels::WeightTensor{};
         }
-        return kernels::WeightTensor::make_repacked(base + ts.offset, ts.rows, ts.cols, ts.quant);
+        auto wt = kernels::WeightTensor::make_repacked(base + ts.offset, ts.rows, ts.cols, ts.quant);
+        wt.fp8_w_scale = ts.fp8_w_scale;
+        return wt;
     };
 
     rk.W_fc              = make_wt(rk.fc_span);
@@ -1387,11 +1391,19 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
                 fc_weight_pinned_.host_as<uint8_t>(), raw_buf); !st.ok()) {
             return st;
         }
+        const float fc_fp8_scale = kernels::compute_tile32x256_fp8_w_scale(
+            host_fc_quant,
+            std::span<const uint8_t>(
+                fc_weight_pinned_.host_as<uint8_t>(),
+                static_cast<size_t>(kernels::repacked_matrix_bytes(host_fc_quant, H, n_taps * H))),
+            H, n_taps * H);
         W_fc_host_mapped_ = kernels::WeightTensor::make_repacked(
             fc_weight_pinned_.device_ptr(), H, n_taps * H, host_fc_quant);
+        W_fc_host_mapped_.fp8_w_scale = fc_fp8_scale;
         if (cfg_.fc_stage_vram_ptr != nullptr && cfg_.fc_stage_vram_bytes >= fc_weight_bytes_) {
             W_fc_staged_ = kernels::WeightTensor::make_repacked(
                 cfg_.fc_stage_vram_ptr, H, n_taps * H, host_fc_quant);
+            W_fc_staged_.fp8_w_scale = fc_fp8_scale;
         }
     } else {
         if (auto st = repack_matrix_into_host_slab(gguf, io, "fc.weight", fc_span_.rows, fc_span_.cols, fc_span_.quant, host_slab + fc_span_.offset, raw_buf); !st.ok()) return st;
@@ -1434,6 +1446,34 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
             if (auto st = load_norm_into_host_slab(gguf, io, p + "ffn_conv_base", 4u * H, host_slab + lo.ffn_conv_base_off, raw_buf); !st.ok()) return st;
             if (auto st = repack_matrix_into_host_slab(gguf, io, p + "ffn_conv_proj.weight", lo.W_ffn_conv_proj.rows, lo.W_ffn_conv_proj.cols, lo.W_ffn_conv_proj.quant, host_slab + lo.W_ffn_conv_proj.offset, raw_buf); !st.ok()) return st;
         }
+    }
+
+    auto compute_span_scale = [&](TensorSpan& ts) noexcept {
+        if (!ts.present) {
+            return;
+        }
+        const uint64_t bytes = kernels::repacked_matrix_bytes(ts.quant, ts.rows, ts.cols);
+        ts.fp8_w_scale = kernels::compute_tile32x256_fp8_w_scale(
+            ts.quant,
+            std::span<const uint8_t>(host_slab + ts.offset, static_cast<size_t>(bytes)),
+            ts.rows, ts.cols);
+    };
+    if (!host_fc_active_) {
+        compute_span_scale(fc_span_);
+    }
+    compute_span_scale(selector_hidden_span_);
+    compute_span_scale(standalone_embd_span_);
+    compute_span_scale(standalone_head_span_);
+    for (auto& lo : layer_layouts_) {
+        compute_span_scale(lo.W_q);
+        compute_span_scale(lo.W_k);
+        compute_span_scale(lo.W_v);
+        compute_span_scale(lo.W_o);
+        compute_span_scale(lo.W_ffn_gate);
+        compute_span_scale(lo.W_ffn_up);
+        compute_span_scale(lo.W_ffn_down);
+        compute_span_scale(lo.W_attn_conv_proj);
+        compute_span_scale(lo.W_ffn_conv_proj);
     }
 
     // 4. Load selector codebooks into HipPinnedBuffer (0 MiB VRAM by default; optional VRAM)
@@ -2203,6 +2243,36 @@ core::Status DFlash2Drafter::load_tp_sharded(
                             static_cast<uint32_t>(rk.conv_row_shard.start),
                             static_cast<uint32_t>(rk.conv_row_shard.end)};
                     }); !st.ok()) return st;
+        }
+    }
+
+    for (uint32_t r = 0u; r < world_size; ++r) {
+        auto&          rk    = tp_ranks_[r];
+        const uint8_t* rslab = staging_shadows[r].host_as<uint8_t>();
+        auto compute_span_scale = [&](TensorSpan& ts) noexcept {
+            if (!ts.present) {
+                return;
+            }
+            const uint64_t bytes = kernels::repacked_matrix_bytes(ts.quant, ts.rows, ts.cols);
+            ts.fp8_w_scale = kernels::compute_tile32x256_fp8_w_scale(
+                ts.quant,
+                std::span<const uint8_t>(rslab + ts.offset, static_cast<size_t>(bytes)),
+                ts.rows, ts.cols);
+        };
+        compute_span_scale(rk.fc_span);
+        compute_span_scale(rk.selector_hidden_span);
+        compute_span_scale(rk.standalone_embd_span);
+        compute_span_scale(rk.standalone_head_span);
+        for (auto& lo : rk.layer_layouts) {
+            compute_span_scale(lo.W_q);
+            compute_span_scale(lo.W_k);
+            compute_span_scale(lo.W_v);
+            compute_span_scale(lo.W_o);
+            compute_span_scale(lo.W_ffn_gate);
+            compute_span_scale(lo.W_ffn_up);
+            compute_span_scale(lo.W_ffn_down);
+            compute_span_scale(lo.W_attn_conv_proj);
+            compute_span_scale(lo.W_ffn_conv_proj);
         }
     }
 

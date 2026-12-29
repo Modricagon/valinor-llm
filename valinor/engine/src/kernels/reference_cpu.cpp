@@ -2,6 +2,7 @@
 #include "valinor/engine/kernels/quant_repack.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -277,7 +278,9 @@ core::Status cpu_reference_paged_attention(
     std::vector<double> acc(head_dim, 0.0);
 
     for (uint32_t t = 0; t < T; ++t) {
-        const uint32_t q_pos = q_pos_base + t;
+        const uint32_t tm      = has_tree ? tree_mask[t] : 0u;
+        const uint32_t q_depth = (has_tree && tm != 0u) ? (static_cast<uint32_t>(std::popcount(tm)) - 1u) : t;
+        const uint32_t q_pos   = q_pos_base + q_depth;
         for (uint32_t h_q = 0; h_q < n_head_q; ++h_q) {
             const uint32_t h_kv  = h_q / gqa_ratio;
             const size_t   q_off = (static_cast<size_t>(t) * n_head_q + h_q) * head_dim;

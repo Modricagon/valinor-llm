@@ -2817,7 +2817,9 @@ float compute_tile32x256_fp8_w_scale(
 
     float max_abs = 0.0f;
     switch (quant) {
-        case QuantId::Q4_K: {
+        case QuantId::Q4_K:
+        case QuantId::Q5_K: {
+            const float q_max = (quant == QuantId::Q5_K) ? 31.0f : 15.0f;
             for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
                 const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
                 for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
@@ -2832,16 +2834,42 @@ float compute_tile32x256_fp8_w_scale(
                         uint8_t m[8];
                         unpack_k4_scales_mins(hdr + 4u, sc, m);
                         for (uint32_t sb = 0u; sb < 8u; ++sb) {
-                            const float v0  = -dmin * static_cast<float>(m[sb]);
-                            const float v15 = std::fma(d * static_cast<float>(sc[sb]), 15.0f, v0);
-                            max_abs = std::max(max_abs, std::max(std::fabs(v0), std::fabs(v15)));
+                            const float v0   = -dmin * static_cast<float>(m[sb]);
+                            const float vmax = std::fma(d * static_cast<float>(sc[sb]), q_max, v0);
+                            max_abs = std::max(max_abs, std::max(std::fabs(v0), std::fabs(vmax)));
                         }
                     }
                 }
             }
             break;
         }
-        case QuantId::Q8_0: {
+        case QuantId::Q6_K: {
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const float  d      = std::fabs(std::bit_cast<float>(read_le32(tile + lane * 4u)));
+                        const auto*  scales = reinterpret_cast<const int8_t*>(tile + 128u + lane * 16u);
+                        for (uint32_t i = 0u; i < 16u; ++i) {
+                            const float sc = std::fabs(static_cast<float>(scales[i]));
+                            max_abs = std::max(max_abs, d * sc * 32.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::Q8_0:
+        case QuantId::Q4_0:
+        case QuantId::Q5_0:
+        case QuantId::IQ4_NL: {
+            const float q_max = (quant == QuantId::Q8_0) ? 128.0f
+                              : (quant == QuantId::Q4_0) ? 8.0f
+                              : (quant == QuantId::Q5_0) ? 16.0f
+                                                         : 127.0f;
             for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
                 const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
                 for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
@@ -2852,7 +2880,122 @@ float compute_tile32x256_fp8_w_scale(
                         const uint8_t* hdr = tile + static_cast<size_t>(lane) * 16u;
                         for (uint32_t sb = 0u; sb < 8u; ++sb) {
                             const float d = std::fabs(f16_to_f32(read_le16(hdr + sb * 2u)));
-                            max_abs = std::max(max_abs, d * 128.0f);
+                            max_abs = std::max(max_abs, d * q_max);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::BF16:
+        case QuantId::F16: {
+            const bool is_bf16 = (quant == QuantId::BF16);
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    const uint32_t col_start = ct * kTileCols;
+                    for (uint32_t c = 0u; c < 32u; ++c) {
+                        const uint32_t k_base = col_start + c * 8u;
+                        if (k_base >= cols) {
+                            break;
+                        }
+                        const uint32_t lim = std::min<uint32_t>(8u, cols - k_base);
+                        for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                            const uint8_t* src = tile + (c * 32u + lane) * 16u;
+                            for (uint32_t i = 0u; i < lim; ++i) {
+                                const uint16_t bits = read_le16(src + 2u * i);
+                                const float    v    = std::fabs(is_bf16 ? bf16_to_f32(bits) : f16_to_f32(bits));
+                                if (std::isfinite(v)) {
+                                    max_abs = std::max(max_abs, v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::Q2_K: {
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const float    d      = f16_to_f32(read_le16(tile + lane * 4u));
+                        const float    dmin   = f16_to_f32(read_le16(tile + lane * 4u + 2u));
+                        const uint8_t* scales = tile + 128u + lane * 16u;
+                        for (uint32_t i = 0u; i < 16u; ++i) {
+                            const float ds = d * static_cast<float>(scales[i] & 0x0Fu);
+                            const float v0 = -dmin * static_cast<float>(scales[i] >> 4u);
+                            const float v3 = std::fma(ds, 3.0f, v0);
+                            max_abs = std::max(max_abs, std::max(std::fabs(v0), std::fabs(v3)));
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::Q3_K: {
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const uint8_t* hdr = tile + lane * 16u;
+                        const float    d   = std::fabs(f16_to_f32(read_le16(hdr)));
+                        int8_t         sc[16];
+                        unpack_q3k_scales(hdr + 4u, sc);
+                        for (uint32_t i = 0u; i < 16u; ++i) {
+                            max_abs = std::max(max_abs, d * std::fabs(static_cast<float>(sc[i])) * 4.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::Q2_0: {
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const uint8_t* hdr = tile + lane * 8u;
+                        for (uint32_t i = 0u; i < 4u; ++i) {
+                            const float d = std::fabs(f16_to_f32(read_le16(hdr + 2u * i)));
+                            max_abs = std::max(max_abs, d * 2.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::Q4_1:
+        case QuantId::Q5_1: {
+            const float q_max = (quant == QuantId::Q5_1) ? 31.0f : 15.0f;
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const uint8_t* dm03 = tile + lane * 16u;
+                        const uint8_t* dm47 = tile + 512u + lane * 16u;
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            const uint8_t* dm   = (sb < 4u) ? (dm03 + sb * 4u) : (dm47 + (sb - 4u) * 4u);
+                            const float    d    = f16_to_f32(read_le16(dm + 0u));
+                            const float    m    = f16_to_f32(read_le16(dm + 2u));
+                            const float    vmax = std::fma(q_max, d, m);
+                            max_abs = std::max(max_abs, std::max(std::fabs(m), std::fabs(vmax)));
                         }
                     }
                 }
@@ -2872,6 +3015,318 @@ float compute_tile32x256_fp8_w_scale(
                             const float dh = e8m0_to_f32_half(hdr[sb]);
                             max_abs = std::max(max_abs, dh * 12.0f);
                         }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::NVFP4: {
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const uint8_t* hdr = tile + static_cast<size_t>(lane) * 16u;
+                        for (uint32_t i = 0u; i < 16u; ++i) {
+                            const float dh = ue4m3_to_f32_half(hdr[i]);
+                            max_abs = std::max(max_abs, dh * 12.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ2_XXS: {
+            // Max byte magnitude in kGridIq2Xxs is 43.
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    const uint8_t* payload = tile + 128u;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const float d = std::fabs(std::bit_cast<float>(read_le32(tile + lane * 4u)));
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            const uint32_t aux1 = read_le32(payload + (sb * 32u + lane) * 8u + 4u);
+                            const float    db   = d * (0.5f + static_cast<float>(aux1 >> 28u)) * 0.25f;
+                            max_abs = std::max(max_abs, db * 43.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ2_XS:
+        case QuantId::IQ2_S: {
+            // Max byte magnitude in kGridIq2Xs / kGridIq2S is 43.
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const float    d      = std::fabs(std::bit_cast<float>(read_le32(tile + lane * 4u)));
+                        const uint8_t* scales = tile + 128u + lane * 8u;
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            const float s_max = static_cast<float>(std::max<uint32_t>(scales[sb] & 0x0Fu, scales[sb] >> 4u));
+                            const float db    = d * (0.5f + s_max) * 0.25f;
+                            max_abs = std::max(max_abs, db * 43.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ2_M: {
+            // Max byte magnitude in kGridIq2S is 43.
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const uint8_t* hdr = tile + lane * 16u;
+                        const float    d   = std::fabs(f16_to_f32(read_le16(hdr)));
+                        uint8_t        sc6[16];
+                        unpack_u6_16(hdr + 4u, sc6);
+                        uint8_t max_sc = 0u;
+                        for (uint32_t i = 0u; i < 16u; ++i) {
+                            max_sc = std::max(max_sc, sc6[i]);
+                        }
+                        const float db = d * (0.5f + static_cast<float>(max_sc)) * 0.125f;
+                        max_abs = std::max(max_abs, db * 43.0f);
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ3_XXS: {
+            // Max byte magnitude in kGridIq3Xxs is 62.
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    const uint8_t* aux_slab = tile + 128u + 2048u;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const float d = std::fabs(std::bit_cast<float>(read_le32(tile + lane * 4u)));
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            const uint32_t aux32 = read_le32(aux_slab + (sb * 32u + lane) * 4u);
+                            const float    db    = d * (0.5f + static_cast<float>(aux32 >> 28u)) * 0.5f;
+                            max_abs = std::max(max_abs, db * 62.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ3_S: {
+            // Max byte magnitude in kGridIq3S is 15.
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const float    d      = std::fabs(std::bit_cast<float>(read_le32(tile + lane * 8u)));
+                        const uint8_t* scales = tile + lane * 8u + 4u;
+                        uint32_t       max_sc = 0u;
+                        for (uint32_t i = 0u; i < 4u; ++i) {
+                            max_sc = std::max(max_sc, std::max<uint32_t>(scales[i] & 0x0Fu, scales[i] >> 4u));
+                        }
+                        max_abs = std::max(max_abs, d * static_cast<float>(1u + 2u * max_sc) * 15.0f);
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ3_K: {
+            // Max |kValuesIq3Nl| is 63.
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const uint8_t* hdr      = tile + lane * 16u;
+                        const float    d        = std::fabs(f16_to_f32(read_le16(hdr)));
+                        const uint8_t* scales_l = hdr + 8u;
+                        uint32_t       max_sc   = 0u;
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            max_sc = std::max(max_sc, std::max<uint32_t>(scales_l[sb] & 0x0Fu, scales_l[sb] >> 4u));
+                        }
+                        max_abs = std::max(max_abs, d * static_cast<float>(2u * max_sc + 1u) * 63.0f);
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ3_KS:
+        case QuantId::IQ3_XS: {
+            // Max |kValuesIq3Nl| is 63.
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const uint8_t* hdr    = tile + lane * 8u;
+                        const float    d      = std::fabs(f16_to_f32(read_le16(hdr)));
+                        const uint16_t extra  = read_le16(hdr + 2u);
+                        const uint8_t* scales = hdr + 4u;
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            const int32_t ls = static_cast<int32_t>(
+                                ((scales[sb & 3u] >> (4u * (sb >> 2u))) & 0x0Fu) |
+                                (((extra >> sb) & 1u) << 4u)) - 16;
+                            max_abs = std::max(max_abs, d * std::fabs(static_cast<float>(ls)) * 63.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ4_XS: {
+            // Max |kValuesIq4Nl| is 127.
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const uint8_t* hdr      = tile + lane * 8u;
+                        const float    d        = std::fabs(f16_to_f32(read_le16(hdr)));
+                        const uint16_t scales_h = read_le16(hdr + 2u);
+                        const uint8_t* scales_l = hdr + 4u;
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            const uint32_t ls = ((scales_l[sb >> 1u] >> (4u * (sb & 1u))) & 0x0Fu) |
+                                                (((scales_h >> (2u * sb)) & 3u) << 4u);
+                            const float    dl = d * std::fabs(static_cast<float>(static_cast<int32_t>(ls) - 32));
+                            max_abs = std::max(max_abs, dl * 127.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ4_K:
+        case QuantId::IQ5_K: {
+            // Max |kValuesIq4K| is 127, max |kValuesIq5Nl| is 126.
+            const float lut_max = (quant == QuantId::IQ5_K) ? 126.0f : 127.0f;
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const uint8_t* hdr      = tile + lane * 16u;
+                        const float    d        = std::fabs(f16_to_f32(read_le16(hdr)));
+                        const uint8_t* scales_h = hdr + 4u;
+                        const uint8_t* scales_l = hdr + 8u;
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            const uint32_t sh  = scales_h[sb >> 1u] >> (4u * (sb & 1u));
+                            const int32_t  ls1 = static_cast<int32_t>((scales_l[sb] & 0x0Fu) | ((sh << 4u) & 0x30u)) - 32;
+                            const int32_t  ls2 = static_cast<int32_t>((scales_l[sb] >> 4u) | ((sh << 2u) & 0x30u)) - 32;
+                            const float    m_l = std::max(std::fabs(static_cast<float>(ls1)),
+                                                          std::fabs(static_cast<float>(ls2)));
+                            max_abs = std::max(max_abs, d * m_l * lut_max);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ4_KS: {
+            // Max |kValuesIq4K| is 127.
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const float    d      = std::fabs(std::bit_cast<float>(read_le32(tile + lane * 4u)));
+                        const uint8_t* scales = tile + 128u + lane * 8u;
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            const int32_t ls = static_cast<int32_t>(scales[sb] & 254u) - 127;
+                            max_abs = std::max(max_abs, d * std::fabs(static_cast<float>(ls)) * 127.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ6_K: {
+            // Max |kValuesIq6Nl| is 127.
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const float d      = std::fabs(f16_to_f32(read_le16(tile + lane * 4u)));
+                        const auto* scales = reinterpret_cast<const int8_t*>(tile + 128u + lane * 16u);
+                        for (uint32_t i = 0u; i < 16u; ++i) {
+                            max_abs = std::max(max_abs, d * std::fabs(static_cast<float>(scales[i])) * 127.0f);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ1_S: {
+            // gj in {-1, 0, +1}, delta in {-0.125, +0.125} -> max |gj + delta| = 1.125f.
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile    =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    const uint8_t* qh_slab = tile + 128u + 1024u;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const float d = std::fabs(std::bit_cast<float>(read_le32(tile + lane * 4u)));
+                        uint32_t max_sc = 0u;
+                        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                            const uint16_t qhv = read_le16(qh_slab + (sb * 32u + lane) * 2u);
+                            max_sc = std::max<uint32_t>(max_sc, (static_cast<uint32_t>(qhv) >> 12u) & 7u);
+                        }
+                        max_abs = std::max(max_abs, d * static_cast<float>(2u * max_sc + 1u) * 1.125f);
+                    }
+                }
+            }
+            break;
+        }
+        case QuantId::IQ1_M: {
+            // gj in {-1, 0, +1}, delta in {-0.125, +0.125} -> max |gj + delta| = 1.125f.
+            for (uint32_t rt = 0u; rt < n_row_tiles; ++rt) {
+                const uint32_t valid_lanes = std::min<uint32_t>(kTileRows, rows - rt * kTileRows);
+                for (uint32_t ct = 0u; ct < n_col_tiles; ++ct) {
+                    const uint8_t* tile =
+                        repacked_bytes.data() +
+                        (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
+                    for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
+                        const float    d      = std::fabs(std::bit_cast<float>(read_le32(tile + lane * 4u)));
+                        const uint8_t* sc_ptr = tile + 128u + lane * 8u;
+                        uint32_t max_sc = 0u;
+                        for (uint32_t i = 0u; i < 4u; ++i) {
+                            const uint16_t scw = read_le16(sc_ptr + i * 2u);
+                            max_sc = std::max<uint32_t>(max_sc, (scw >> 0u) & 7u);
+                            max_sc = std::max<uint32_t>(max_sc, (scw >> 3u) & 7u);
+                            max_sc = std::max<uint32_t>(max_sc, (scw >> 6u) & 7u);
+                            max_sc = std::max<uint32_t>(max_sc, (scw >> 9u) & 7u);
+                        }
+                        max_abs = std::max(max_abs, d * static_cast<float>(2u * max_sc + 1u) * 1.125f);
                     }
                 }
             }

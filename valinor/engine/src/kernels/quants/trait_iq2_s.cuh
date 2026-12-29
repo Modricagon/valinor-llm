@@ -17,6 +17,7 @@ struct TraitIQ2S {
     static constexpr uint32_t kQhOffset     = 384u + 2048u;
     static constexpr uint32_t kPayloadBytes = 2304u;
     static constexpr uint32_t kTileBytes    = 2688u;
+    static constexpr uint32_t kLutBytes     = sizeof(iq_dev::kDevGridIq2S);
 
     struct TileHeader {
         float d;
@@ -31,12 +32,28 @@ struct TraitIQ2S {
         float    db1;
     };
 
+    __device__ static __forceinline__ void load_lut_lds(
+        uint32_t* __restrict__ lds_lut,
+        uint32_t tid,
+        uint32_t n_threads) {
+        coop_load_lut_u4_lds(lds_lut, iq_dev::kDevGridIq2S, kLutBytes, tid, n_threads);
+    }
+
     __device__ static __forceinline__ TileHeader load_header(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
         TileHeader h{};
         h.d      = reinterpret_cast<const float*>(tile_ptr)[lane];
         h.scales = reinterpret_cast<const uint2*>(tile_ptr + 128u)[lane];
+        return h;
+    }
+
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        TileHeader h{};
+        h.d      = load_f32_nt_dev(reinterpret_cast<const float*>(tile_ptr) + lane);
+        h.scales = load_u2_nt_dev(reinterpret_cast<const uint2*>(tile_ptr + 128u) + lane);
         return h;
     }
 
@@ -61,18 +78,41 @@ struct TraitIQ2S {
         return c;
     }
 
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t sb) {
+        Chunk32 c{};
+        const uint32_t idx = sb * 32u + lane;
+        c.qs_lo = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr + kQsLoOffset) + idx);
+        c.signs = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr + kSignsOffset) + idx);
+        c.qhb   = static_cast<uint32_t>(load_u8_nt_dev(tile_ptr + kQhOffset + idx));
+        const uint32_t sc = get_scale_byte(h, sb);
+        c.db0 = h.d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
+        c.db1 = h.d * (0.5f + static_cast<float>(sc >> 4u)) * 0.25f;
+        return c;
+    }
+
     __device__ static __forceinline__ void decode_8_f16(
         uint32_t grid_idx,
         uint32_t sign8,
         float db,
         _Float16* out8) {
         const uint64_t g = iq_dev::kDevGridIq2S[grid_idx & 1023u];
-        #pragma unroll
-        for (uint32_t j = 0; j < 8u; ++j) {
-            const float mag = static_cast<float>((g >> (8u * j)) & 0xFFu);
-            const float val = db * ((sign8 & (1u << j)) ? -mag : mag);
-            out8[j] = static_cast<_Float16>(val);
-        }
+        decode_grid4_signed_f16(static_cast<uint32_t>(g), sign8 & 0x0Fu, db, out8);
+        decode_grid4_signed_f16(static_cast<uint32_t>(g >> 32u), sign8 >> 4u, db, out8 + 4u);
+    }
+
+    __device__ static __forceinline__ void decode_8_f16_lds(
+        uint32_t grid_idx,
+        uint32_t sign8,
+        float db,
+        const uint32_t* __restrict__ lds_lut,
+        _Float16* out8) {
+        const uint2 g = reinterpret_cast<const uint2*>(lds_lut)[grid_idx & 1023u];
+        decode_grid4_signed_f16(g.x, sign8 & 0x0Fu, db, out8);
+        decode_grid4_signed_f16(g.y, sign8 >> 4u, db, out8 + 4u);
     }
 
     __device__ static __forceinline__ void decode_half16_f16(
@@ -86,6 +126,20 @@ struct TraitIQ2S {
         const uint32_t i1 = ((c.qs_lo >> (8u * l1)) & 0xFFu) | (((c.qhb >> (2u * l1)) & 3u) << 8u);
         decode_8_f16(i0, (c.signs >> (8u * l0)) & 0xFFu, db, out);
         decode_8_f16(i1, (c.signs >> (8u * l1)) & 0xFFu, db, out + 8u);
+    }
+
+    __device__ static __forceinline__ void decode_half16_f16_lds(
+        const Chunk32& c,
+        uint32_t half_idx,
+        const uint32_t* __restrict__ lds_lut,
+        _Float16 out[16]) {
+        const float    db = (half_idx == 0u) ? c.db0 : c.db1;
+        const uint32_t l0 = half_idx * 2u;
+        const uint32_t l1 = l0 + 1u;
+        const uint32_t i0 = ((c.qs_lo >> (8u * l0)) & 0xFFu) | (((c.qhb >> (2u * l0)) & 3u) << 8u);
+        const uint32_t i1 = ((c.qs_lo >> (8u * l1)) & 0xFFu) | (((c.qhb >> (2u * l1)) & 3u) << 8u);
+        decode_8_f16_lds(i0, (c.signs >> (8u * l0)) & 0xFFu, db, lds_lut, out);
+        decode_8_f16_lds(i1, (c.signs >> (8u * l1)) & 0xFFu, db, lds_lut, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -108,17 +162,63 @@ struct TraitIQ2S {
         const uint32_t half_idx = chunk16 & 1u;
         const float    db       = (half_idx == 0u) ? c.db0 : c.db1;
         #pragma unroll
-        for (uint32_t sub = 0; sub < 2u; ++sub) {
+        for (uint32_t sub = 0u; sub < 2u; ++sub) {
             const uint32_t l   = half_idx * 2u + sub;
             const uint32_t idx = ((c.qs_lo >> (8u * l)) & 0xFFu) | (((c.qhb >> (2u * l)) & 3u) << 8u);
             const uint64_t g   = iq_dev::kDevGridIq2S[idx];
             const uint32_t s   = (c.signs >> (8u * l)) & 0xFFu;
+            decode_grid4_signed_f32(static_cast<uint32_t>(g), s & 0x0Fu, db, out + sub * 8u);
+            decode_grid4_signed_f32(static_cast<uint32_t>(g >> 32u), s >> 4u, db, out + sub * 8u + 4u);
+        }
+    }
+
+    __device__ static __forceinline__ float dot_tile_t1_lds(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        const _Float16* __restrict__ x_f16,
+        uint32_t K,
+        uint32_t k_tile_base,
+        const uint32_t* __restrict__ lds_lut) {
+        const TileHeader h = load_header_nt(tile_ptr, lane);
+        const auto* qs_lo_slab = reinterpret_cast<const uint32_t*>(tile_ptr + kQsLoOffset);
+        const auto* signs_slab = reinterpret_cast<const uint32_t*>(tile_ptr + kSignsOffset);
+        const auto* qh_slab    = tile_ptr + kQhOffset;
+        const auto* lut_u2     = reinterpret_cast<const uint2*>(lds_lut);
+        float acc = 0.0f;
+        #pragma unroll 1
+        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+            const uint32_t idx   = sb * 32u + lane;
+            const uint32_t qs_lo = load_u32_nt_dev(qs_lo_slab + idx);
+            const uint32_t signs = load_u32_nt_dev(signs_slab + idx);
+            const uint32_t qhb   = static_cast<uint32_t>(load_u8_nt_dev(qh_slab + idx));
+            const uint32_t sc    = get_scale_byte(h, sb);
+            const float    dbs[2] = {
+                h.d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f,
+                h.d * (0.5f + static_cast<float>(sc >> 4u)) * 0.25f,
+            };
             #pragma unroll
-            for (uint32_t j = 0; j < 8u; ++j) {
-                const float mag = static_cast<float>((g >> (8u * j)) & 0xFFu);
-                out[sub * 8u + j] = db * ((s & (1u << j)) ? -mag : mag);
+            for (uint32_t half = 0u; half < 2u; ++half) {
+                float sum_qx = 0.0f;
+                #pragma unroll
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    const uint32_t l = half * 2u + sub;
+                    float xv[8];
+                    load_x8_f32(x_f16, K, k_tile_base + sb * 32u + l * 8u, xv);
+                    const uint32_t gi = ((qs_lo >> (8u * l)) & 0xFFu) | (((qhb >> (2u * l)) & 3u) << 8u);
+                    const uint2    g  = lut_u2[gi];
+                    const uint32_t s  = (signs >> (8u * l)) & 0xFFu;
+                    float w[8];
+                    decode_grid4_signed_f32(g.x, s & 0x0Fu, 1.0f, w);
+                    decode_grid4_signed_f32(g.y, s >> 4u, 1.0f, w + 4u);
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        sum_qx = fmaf(w[j], xv[j], sum_qx);
+                    }
+                }
+                acc = fmaf(dbs[half], sum_qx, acc);
             }
         }
+        return acc;
     }
 
     __device__ static __forceinline__ float dot_tile_t1(
@@ -127,38 +227,39 @@ struct TraitIQ2S {
         const _Float16* __restrict__ x_f16,
         uint32_t K,
         uint32_t k_tile_base) {
-        const TileHeader h = load_header(tile_ptr, lane);
+        const TileHeader h = load_header_nt(tile_ptr, lane);
         const auto* qs_lo_slab = reinterpret_cast<const uint32_t*>(tile_ptr + kQsLoOffset);
         const auto* signs_slab = reinterpret_cast<const uint32_t*>(tile_ptr + kSignsOffset);
         const auto* qh_slab    = tile_ptr + kQhOffset;
         float acc = 0.0f;
         #pragma unroll 1
-        for (uint32_t sb = 0; sb < 8u; ++sb) {
+        for (uint32_t sb = 0u; sb < 8u; ++sb) {
             const uint32_t idx   = sb * 32u + lane;
-            const uint32_t qs_lo = qs_lo_slab[idx];
-            const uint32_t signs = signs_slab[idx];
-            const uint32_t qhb   = static_cast<uint32_t>(qh_slab[idx]);
+            const uint32_t qs_lo = load_u32_nt_dev(qs_lo_slab + idx);
+            const uint32_t signs = load_u32_nt_dev(signs_slab + idx);
+            const uint32_t qhb   = static_cast<uint32_t>(load_u8_nt_dev(qh_slab + idx));
             const uint32_t sc    = get_scale_byte(h, sb);
             const float    dbs[2] = {
                 h.d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f,
                 h.d * (0.5f + static_cast<float>(sc >> 4u)) * 0.25f,
             };
             #pragma unroll
-            for (uint32_t half = 0; half < 2u; ++half) {
+            for (uint32_t half = 0u; half < 2u; ++half) {
                 float sum_qx = 0.0f;
                 #pragma unroll
-                for (uint32_t sub = 0; sub < 2u; ++sub) {
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
                     const uint32_t l = half * 2u + sub;
                     float xv[8];
                     load_x8_f32(x_f16, K, k_tile_base + sb * 32u + l * 8u, xv);
                     const uint32_t gi = ((qs_lo >> (8u * l)) & 0xFFu) | (((qhb >> (2u * l)) & 3u) << 8u);
                     const uint64_t g  = iq_dev::kDevGridIq2S[gi];
                     const uint32_t s  = (signs >> (8u * l)) & 0xFFu;
+                    float w[8];
+                    decode_grid4_signed_f32(static_cast<uint32_t>(g), s & 0x0Fu, 1.0f, w);
+                    decode_grid4_signed_f32(static_cast<uint32_t>(g >> 32u), s >> 4u, 1.0f, w + 4u);
                     #pragma unroll
-                    for (uint32_t j = 0; j < 8u; ++j) {
-                        const float mag = static_cast<float>((g >> (8u * j)) & 0xFFu);
-                        const float w   = (s & (1u << j)) ? -mag : mag;
-                        sum_qx = fmaf(w, xv[j], sum_qx);
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        sum_qx = fmaf(w[j], xv[j], sum_qx);
                     }
                 }
                 acc = fmaf(dbs[half], sum_qx, acc);

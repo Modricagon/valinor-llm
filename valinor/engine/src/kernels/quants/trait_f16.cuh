@@ -21,9 +21,16 @@ struct TraitF16 {
         const uint4* slab;
         uint32_t     lane;
         uint32_t     sb;
+        bool         use_nt;
     };
 
     __device__ static __forceinline__ TileHeader load_header(
+        const uint8_t* __restrict__,
+        uint32_t) {
+        return TileHeader{0u};
+    }
+
+    __device__ static __forceinline__ TileHeader load_header_nt(
         const uint8_t* __restrict__,
         uint32_t) {
         return TileHeader{0u};
@@ -34,7 +41,15 @@ struct TraitF16 {
         const TileHeader&,
         uint32_t lane,
         uint32_t sb) {
-        return Chunk32{reinterpret_cast<const uint4*>(tile_ptr), lane, sb};
+        return Chunk32{reinterpret_cast<const uint4*>(tile_ptr), lane, sb, false};
+    }
+
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader&,
+        uint32_t lane,
+        uint32_t sb) {
+        return Chunk32{reinterpret_cast<const uint4*>(tile_ptr), lane, sb, true};
     }
 
     __device__ static __forceinline__ void decode_half16_f16(
@@ -42,8 +57,8 @@ struct TraitF16 {
         uint32_t half_idx,
         _Float16 out[16]) {
         const uint32_t c8 = c.sb * 4u + half_idx * 2u;
-        const uint4 raw0 = c.slab[c8 * 32u + c.lane];
-        const uint4 raw1 = c.slab[(c8 + 1u) * 32u + c.lane];
+        const uint4 raw0 = c.use_nt ? load_u4_nt_dev(c.slab + c8 * 32u + c.lane) : c.slab[c8 * 32u + c.lane];
+        const uint4 raw1 = c.use_nt ? load_u4_nt_dev(c.slab + (c8 + 1u) * 32u + c.lane) : c.slab[(c8 + 1u) * 32u + c.lane];
         __builtin_memcpy(out, &raw0, 16u);
         __builtin_memcpy(out + 8u, &raw1, 16u);
     }

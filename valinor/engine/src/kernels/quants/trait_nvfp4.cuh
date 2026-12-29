@@ -60,6 +60,14 @@ struct TraitNVFP4 {
         return h;
     }
 
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        TileHeader h{};
+        h.d_u4 = load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr) + lane);
+        return h;
+    }
+
     __device__ static __forceinline__ float get_sb16_scale_half(
         const TileHeader& h,
         uint32_t sb16) {
@@ -85,6 +93,19 @@ struct TraitNVFP4 {
         Chunk32 c{};
         const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
         c.qs      = payload[pair * 32u + lane];
+        c.d0_half = get_sb16_scale_half(h, pair * 2u);
+        c.d1_half = get_sb16_scale_half(h, pair * 2u + 1u);
+        return c;
+    }
+
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t pair) {
+        Chunk32 c{};
+        const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
+        c.qs      = load_u4_nt_dev(payload + pair * 32u + lane);
         c.d0_half = get_sb16_scale_half(h, pair * 2u);
         c.d1_half = get_sb16_scale_half(h, pair * 2u + 1u);
         return c;

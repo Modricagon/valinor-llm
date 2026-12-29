@@ -59,7 +59,8 @@ struct QuantKernelOps {
         uint32_t T,
         float* scratch_partials,
         uint32_t split_k,
-        bool accumulate) = nullptr;
+        bool accumulate,
+        bool silu_gate_mul) = nullptr;
 
     core::Status (*swiglu_f16)(
         const runtime::HipStream& stream,
@@ -116,7 +117,8 @@ struct QuantKernelOps {
         const float* sx_tok,
         void* y_f16,
         uint32_t T,
-        bool accumulate) = nullptr;
+        bool accumulate,
+        bool silu_gate_mul) = nullptr;
 
     core::Status (*swiglu_f16_gfx12_fp8)(
         const runtime::HipStream& stream,
@@ -183,22 +185,6 @@ struct QuantKernelOps {
     uint32_t K);
 
 [[nodiscard]] core::Status hip_preload_splitk_reduce_module(const runtime::HipStream& stream);
-
-// Single-launch workgroup-uniform mixed-quant fused launchers (implemented in mixed_quant_fused.hip).
-[[nodiscard]] core::Status launch_mixed_swiglu_f16(
-    const runtime::HipStream& stream,
-    const WeightTensor& W_gate,
-    const WeightTensor& W_up,
-    const void* x_f16,
-    void* y_f16,
-    uint32_t T,
-    float* scratch_partials,
-    uint32_t split_k);
-
-[[nodiscard]] core::Status launch_mixed_qkvg_f16(
-    const runtime::HipStream& stream,
-    const QkvgLaunchPack& pack,
-    const void* x_f16);
 
 // Explicit per-TU getters (prevents static-library dead-stripping on Windows & Linux).
 #if defined(VALINOR_QUANT_ENABLE_Q4_K) && VALINOR_QUANT_ENABLE_Q4_K

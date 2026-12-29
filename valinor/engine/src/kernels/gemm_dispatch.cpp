@@ -448,10 +448,9 @@ bool is_gfx12_device(int device_id) noexcept {
 }
 
 bool is_gfx12_native_prefill_quant(QuantId quant) noexcept {
-    return quant == QuantId::Q4_K ||
-           quant == QuantId::Q8_0 ||
-           quant == QuantId::MXFP4 ||
-           quant == QuantId::FP8;
+    // Universal RDNA 4 (gfx12) OCP FP8 WMMA prefill across ALL active Tier-A quants
+    // (native pipelined codecs for Q4_K/Q8_0/MXFP4/FP8 + universal Gfx12Fp8Codec for all others).
+    return is_implemented_quant(quant);
 }
 
 bool can_use_gfx12_native_prefill(
@@ -656,10 +655,10 @@ core::Status gemm_f16_in_f16_out(
         if (auto st = prepare_gfx12_act_fp8(stream, x_f16, T, W.cols, scratch, x_fp8, sx_tok); !st.ok()) {
             return st;
         }
-        return ops->gemm_f16_gfx12_fp8(stream, W, x_fp8, sx_tok, y_f16, T, accumulate);
+        return ops->gemm_f16_gfx12_fp8(stream, W, x_fp8, sx_tok, y_f16, T, accumulate, false);
     }
     float* partials = (split_k > 1u) ? static_cast<float*>(scratch) : nullptr;
-    if (auto st = ops->gemm_f16(stream, W, x_f16, y_f16, T, partials, split_k, accumulate); !st.ok()) {
+    if (auto st = ops->gemm_f16(stream, W, x_f16, y_f16, T, partials, split_k, accumulate, false); !st.ok()) {
         return st;
     }
     if (split_k > 1u) {
@@ -738,10 +737,63 @@ core::Status gemm_swiglu_f16_in_f16_out(
         }
         st = ops->swiglu_f16(stream, W_gate, W_up, x_f16, y_f16, T, partials, split_k);
     } else {
+        // Zero-extra-VRAM specialized 2-pass mixed-quant SwiGLU (eliminates bloated 33-way switch megakernel):
+        //   Pass 1: lean W_gate kernel writes FP16 gate directly into y_f16.
+        //   Pass 2: lean W_up kernel with silu_gate_mul=true reads gate from y_f16, computes
+        //           silu_fast_f32(gate) * up in FP32, and writes final FP16 back to y_f16!
+        // On RDNA 4 (gfx12) prefill, both passes share ONE x_fp8 activation quantization (or fused m_turn x_fp8).
+        const auto* ops_g = detail::find_quant_ops(W_gate.quant);
+        const auto* ops_u = detail::find_quant_ops(W_up.quant);
+        if (ops_g == nullptr || ops_u == nullptr || ops_g->gemm_f16 == nullptr || ops_u->gemm_f16 == nullptr) {
+            return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_swiglu: mixed quant not compiled");
+        }
+        if (split_k == 1u && ops_g->gemm_f16_gfx12_fp8 != nullptr && ops_u->gemm_f16_gfx12_fp8 != nullptr) {
+            const bool   g12_en  = is_gfx12_native_wmma_enabled();
+            const bool   g12_dev = is_device_gfx12(stream.device_id());
+            const size_t fp8_req = gfx12_act_fp8_required_bytes(T, W_gate.cols);
+            if (has_prequant &&
+                can_use_gfx12_native_prefill(W_gate.quant, W_gate.rows, W_gate.cols, T, fp8_req, g12_en, g12_dev) &&
+                can_use_gfx12_native_prefill(W_up.quant, W_up.rows, W_up.cols, T, fp8_req, g12_en, g12_dev)) {
+                if (auto gst = ops_g->gemm_f16_gfx12_fp8(
+                        stream, W_gate, x_fp8_prequant, sx_tok_prequant, y_f16, T, false, false); !gst.ok()) {
+                    return gst;
+                }
+                return ops_u->gemm_f16_gfx12_fp8(
+                    stream, W_up, x_fp8_prequant, sx_tok_prequant, y_f16, T, false, true);
+            }
+            if (x_f16 != nullptr && scratch != nullptr &&
+                can_use_gfx12_native_prefill(W_gate.quant, W_gate.rows, W_gate.cols, T, scratch_bytes, g12_en, g12_dev) &&
+                can_use_gfx12_native_prefill(W_up.quant, W_up.rows, W_up.cols, T, scratch_bytes, g12_en, g12_dev)) {
+                uint8_t* x_fp8  = nullptr;
+                float*   sx_tok = nullptr;
+                if (auto qst = prepare_gfx12_act_fp8(stream, x_f16, T, W_gate.cols, scratch, x_fp8, sx_tok); !qst.ok()) {
+                    return qst;
+                }
+                if (auto gst = ops_g->gemm_f16_gfx12_fp8(
+                        stream, W_gate, x_fp8, sx_tok, y_f16, T, false, false); !gst.ok()) {
+                    return gst;
+                }
+                return ops_u->gemm_f16_gfx12_fp8(
+                    stream, W_up, x_fp8, sx_tok, y_f16, T, false, true);
+            }
+        }
         if (x_f16 == nullptr) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_swiglu: null x_f16 on mixed-quant fallback path");
         }
-        st = detail::launch_mixed_swiglu_f16(stream, W_gate, W_up, x_f16, y_f16, T, partials, split_k);
+        if (split_k > 1u) {
+            const size_t one_mat_bytes = gemm_required_scratch_bytes(W_gate.rows, W_gate.cols, T, split_k_override);
+            float*       p_gate        = partials;
+            float*       p_up          = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(partials) + one_mat_bytes);
+            if (auto gst = ops_g->gemm_f16(stream, W_gate, x_f16, y_f16, T, p_gate, split_k, false, false); !gst.ok()) {
+                return gst;
+            }
+            st = ops_u->gemm_f16(stream, W_up, x_f16, y_f16, T, p_up, split_k, false, false);
+        } else {
+            if (auto gst = ops_g->gemm_f16(stream, W_gate, x_f16, y_f16, T, nullptr, 1u, false, false); !gst.ok()) {
+                return gst;
+            }
+            st = ops_u->gemm_f16(stream, W_up, x_f16, y_f16, T, nullptr, 1u, false, true);
+        }
     }
     if (!st.ok()) {
         return st;
@@ -887,10 +939,189 @@ core::Status gemm_multi_f16_in_f16_out(
         }
         st = ops->qkvg_f16(stream, pack, x_f16);
     } else {
+        // Grouped specialized per-quant dispatch for mixed-quant QKVG (eliminates 33-way switch megakernel):
+        //   1. Partition the matrices into compact same-quant groups (preserving first-seen order).
+        //   2. On RDNA 4 (gfx12) prefill, share ONE x_fp8 activation quantization (or fused m_turn x_fp8)
+        //      across every group, dispatching single-matrix groups to gemm_f16_gfx12_fp8 and multi-matrix
+        //      groups to qkvg_f16_gfx12_fp8.
+        //   3. On decode / non-FP8 paths, compute per-group split-K clamped to available scratch_bytes so
+        //      small K/V projections saturate CUs while preserving full compatibility with scratch == nullptr.
+        struct QuantGroup {
+            QuantId  quant = QuantId::Unknown;
+            uint32_t indices[detail::kMaxQkvgMats]{};
+            uint32_t count   = 0u;
+            uint32_t total_n = 0u;
+        };
+        QuantGroup groups[detail::kMaxQkvgMats]{};
+        uint32_t   n_groups = 0u;
+        for (uint32_t m = 0u; m < n_mats; ++m) {
+            const QuantId mq = weights[m]->quant;
+            uint32_t gi = n_groups;
+            for (uint32_t g = 0u; g < n_groups; ++g) {
+                if (groups[g].quant == mq) {
+                    gi = g;
+                    break;
+                }
+            }
+            if (gi == n_groups) {
+                groups[gi].quant = mq;
+                ++n_groups;
+            }
+            groups[gi].indices[groups[gi].count++] = m;
+            groups[gi].total_n += weights[m]->rows;
+        }
+
+        const bool   g12_en  = is_gfx12_native_wmma_enabled();
+        const bool   g12_dev = is_device_gfx12(stream.device_id());
+        const size_t fp8_req = gfx12_act_fp8_required_bytes(T, K);
+        bool all_fp8_eligible = (split_k == 1u) && g12_en && g12_dev &&
+                                (T >= kGfx12NativeWmmaMinTokens) &&
+                                (K >= kTileCols) && ((K & (kTileCols - 1u)) == 0u) &&
+                                (has_prequant || (x_f16 != nullptr && scratch != nullptr && scratch_bytes >= fp8_req));
+        if (all_fp8_eligible) {
+            for (uint32_t g = 0u; g < n_groups; ++g) {
+                const auto* ops = detail::find_quant_ops(groups[g].quant);
+                if (!is_gfx12_native_prefill_quant(groups[g].quant) ||
+                    ops == nullptr || ops->gemm_f16_gfx12_fp8 == nullptr || ops->qkvg_f16_gfx12_fp8 == nullptr) {
+                    all_fp8_eligible = false;
+                    break;
+                }
+            }
+        }
+        if (all_fp8_eligible) {
+            const uint8_t* x_fp8  = x_fp8_prequant;
+            const float*   sx_tok = sx_tok_prequant;
+            if (!has_prequant) {
+                uint8_t* x_fp8_mut  = nullptr;
+                float*   sx_tok_mut = nullptr;
+                if (auto qst = prepare_gfx12_act_fp8(stream, x_f16, T, K, scratch, x_fp8_mut, sx_tok_mut); !qst.ok()) {
+                    return qst;
+                }
+                x_fp8  = x_fp8_mut;
+                sx_tok = sx_tok_mut;
+            }
+            for (uint32_t g = 0u; g < n_groups; ++g) {
+                const auto& grp = groups[g];
+                const auto* ops = detail::find_quant_ops(grp.quant);
+                if (grp.count == 1u) {
+                    const uint32_t m = grp.indices[0];
+                    if (auto gst = ops->gemm_f16_gfx12_fp8(
+                            stream, *weights[m], x_fp8, sx_tok, outs[m], T, false, false); !gst.ok()) {
+                        return gst;
+                    }
+                } else {
+                    detail::QkvgLaunchPack sub{};
+                    sub.n_mats      = grp.count;
+                    sub.K           = K;
+                    sub.n_col_tiles = pack.n_col_tiles;
+                    sub.T           = T;
+                    sub.split_k     = 1u;
+                    uint32_t p128_off = 0u;
+                    for (uint32_t j = 0u; j < grp.count; ++j) {
+                        const uint32_t m = grp.indices[j];
+                        auto& d          = sub.mats[j];
+                        d                = pack.mats[m];
+                        d.tile128_offset = p128_off;
+                        d.partials       = nullptr;
+                        p128_off        += (d.rows + 127u) / 128u;
+                    }
+                    sub.total_pref128_tiles = p128_off;
+                    if (auto gst = ops->qkvg_f16_gfx12_fp8(stream, sub, x_fp8, sx_tok); !gst.ok()) {
+                        return gst;
+                    }
+                }
+            }
+            return core::Status::Ok();
+        }
+
         if (x_f16 == nullptr) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_multi: null x_f16 on mixed-quant fallback path");
         }
-        st = detail::launch_mixed_qkvg_f16(stream, pack, x_f16);
+        auto sub_group_scratch_bytes = [&](const QuantGroup& grp, uint32_t sk) noexcept -> size_t {
+            if (sk <= 1u) {
+                return 0u;
+            }
+            uint64_t total = 0u;
+            for (uint32_t j = 0u; j < grp.count; ++j) {
+                const uint32_t m = grp.indices[j];
+                const uint64_t b =
+                    static_cast<uint64_t>(sk) * static_cast<uint64_t>(T) *
+                    static_cast<uint64_t>(weights[m]->rows) * sizeof(float);
+                total += align_up_256_size(b);
+            }
+            return static_cast<size_t>(total);
+        };
+        for (uint32_t g = 0u; g < n_groups; ++g) {
+            const auto& grp = groups[g];
+            const auto* ops = detail::find_quant_ops(grp.quant);
+            if (ops == nullptr || ops->gemm_f16 == nullptr || ops->qkvg_f16 == nullptr) {
+                return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_multi: mixed quant not compiled");
+            }
+            uint32_t sub_sk = select_gemm_split_k(grp.total_n, K, T, split_k_override);
+            if (scratch == nullptr) {
+                sub_sk = 1u;
+            } else {
+                while (sub_sk > 1u && sub_group_scratch_bytes(grp, sub_sk) > scratch_bytes) {
+                    --sub_sk;
+                }
+            }
+            if (grp.count == 1u) {
+                const uint32_t m            = grp.indices[0];
+                float*         sub_partials = (sub_sk > 1u) ? static_cast<float*>(scratch) : nullptr;
+                if (auto gst = ops->gemm_f16(
+                        stream, *weights[m], x_f16, outs[m], T, sub_partials, sub_sk, false, false); !gst.ok()) {
+                    return gst;
+                }
+                if (sub_sk > 1u) {
+                    if (auto rst = detail::launch_splitk_reduce_f16(
+                            stream, sub_partials, outs[m], T, weights[m]->rows, sub_sk, false); !rst.ok()) {
+                        return rst;
+                    }
+                }
+            } else {
+                detail::QkvgLaunchPack sub{};
+                sub.n_mats      = grp.count;
+                sub.K           = K;
+                sub.n_col_tiles = pack.n_col_tiles;
+                sub.T           = T;
+                sub.split_k     = sub_sk;
+                auto*    sub_cur   = static_cast<uint8_t*>(scratch);
+                uint32_t dec_off   = 0u;
+                uint32_t pref_off  = 0u;
+                for (uint32_t j = 0u; j < grp.count; ++j) {
+                    const uint32_t m = grp.indices[j];
+                    auto& d          = sub.mats[j];
+                    d                = pack.mats[m];
+                    if (T <= 16u) {
+                        d.tile_offset = dec_off;
+                        dec_off      += d.row_tiles;
+                    } else {
+                        d.tile_offset = pref_off;
+                        pref_off     += (d.rows + 63u) / 64u;
+                    }
+                    if (sub_sk > 1u) {
+                        d.partials = reinterpret_cast<float*>(sub_cur);
+                        const uint64_t b =
+                            static_cast<uint64_t>(sub_sk) * static_cast<uint64_t>(T) *
+                            static_cast<uint64_t>(d.rows) * sizeof(float);
+                        sub_cur += static_cast<size_t>(align_up_256_size(b));
+                    } else {
+                        d.partials = nullptr;
+                    }
+                }
+                sub.total_row_tiles  = dec_off;
+                sub.total_pref_tiles = pref_off;
+                if (auto gst = ops->qkvg_f16(stream, sub, x_f16); !gst.ok()) {
+                    return gst;
+                }
+                if (sub_sk > 1u) {
+                    if (auto rst = detail::launch_splitk_reduce_qkvg_f16(stream, sub); !rst.ok()) {
+                        return rst;
+                    }
+                }
+            }
+        }
+        return core::Status::Ok();
     }
     if (!st.ok()) {
         return st;

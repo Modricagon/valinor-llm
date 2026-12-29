@@ -970,6 +970,7 @@ core::Status MuseVisionEncoder::upload_layer_to_slot(
             return st;
         }
         dst = kernels::WeightTensor::make_repacked(sl.value(), m.rows, m.cols, m.quant);
+        dst.fp8_w_scale = kernels::compute_tile32x256_fp8_w_scale(m.quant, m.repacked_bytes, m.rows, m.cols);
         return core::Status::Ok();
     };
 
@@ -1050,6 +1051,7 @@ core::Status MuseVisionEncoder::acquire_gpu_lease(runtime::VramArena& arena) {
             return st;
         }
         dst = kernels::WeightTensor::make_repacked(sl.value(), m.rows, m.cols, m.quant);
+        dst.fp8_w_scale = kernels::compute_tile32x256_fp8_w_scale(m.quant, m.repacked_bytes, m.rows, m.cols);
         return core::Status::Ok();
     };
 

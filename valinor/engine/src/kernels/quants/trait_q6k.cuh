@@ -36,6 +36,15 @@ struct TraitQ6K {
         return h;
     }
 
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        TileHeader h{};
+        h.d         = load_f32_nt_dev(reinterpret_cast<const float*>(tile_ptr) + lane);
+        h.scales_u4 = load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr + 128u) + lane);
+        return h;
+    }
+
     __device__ static __forceinline__ float get_subblock_scale(
         const TileHeader& h,
         uint32_t sb16) {
@@ -68,6 +77,21 @@ struct TraitQ6K {
         return c;
     }
 
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t pair) {
+        Chunk32 c{};
+        const auto* ql_slab = reinterpret_cast<const uint4*>(tile_ptr + kQlOffset);
+        const auto* qh_slab = reinterpret_cast<const uint2*>(tile_ptr + kQhOffset);
+        c.ql  = load_u4_nt_dev(ql_slab + pair * 32u + lane);
+        c.qh  = load_u2_nt_dev(qh_slab + pair * 32u + lane);
+        c.ds0 = get_subblock_scale(h, pair * 2u);
+        c.ds1 = get_subblock_scale(h, pair * 2u + 1u);
+        return c;
+    }
+
     __device__ static __forceinline__ void decode_half16_f16(
         const Chunk32& c,
         uint32_t half_idx,
@@ -76,15 +100,8 @@ struct TraitQ6K {
         const uint32_t ql1 = (half_idx == 0u) ? c.ql.y : c.ql.w;
         const uint32_t qhw = (half_idx == 0u) ? c.qh.x : c.qh.y;
         const float    ds  = (half_idx == 0u) ? c.ds0 : c.ds1;
-        #pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            const int32_t q0 = static_cast<int32_t>(((ql0 >> (4u * i)) & 0x0Fu) |
-                                                    (((qhw >> (2u * i)) & 3u) << 4u)) - 32;
-            const int32_t q1 = static_cast<int32_t>(((ql1 >> (4u * i)) & 0x0Fu) |
-                                                    (((qhw >> (2u * (i + 8u))) & 3u) << 4u)) - 32;
-            out[i]      = static_cast<_Float16>(static_cast<float>(q0) * ds);
-            out[i + 8u] = static_cast<_Float16>(static_cast<float>(q1) * ds);
-        }
+        decode_u32_6bit_8_f16(ql0, qhw, ds, out);
+        decode_u32_6bit_8_f16(ql1, qhw >> 16u, ds, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -100,15 +117,8 @@ struct TraitQ6K {
         const uint2    ql  = ql_u2[(pair * 32u + lane) * 2u + half_idx];
         const uint32_t qhw = qh_u32[(pair * 32u + lane) * 2u + half_idx];
         const float    ds  = get_subblock_scale(h, chunk16);
-        #pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            const int32_t q0 = static_cast<int32_t>(((ql.x >> (4u * i)) & 0x0Fu) |
-                                                    (((qhw >> (2u * i)) & 3u) << 4u)) - 32;
-            const int32_t q1 = static_cast<int32_t>(((ql.y >> (4u * i)) & 0x0Fu) |
-                                                    (((qhw >> (2u * (i + 8u))) & 3u) << 4u)) - 32;
-            out[i]      = static_cast<_Float16>(static_cast<float>(q0) * ds);
-            out[i + 8u] = static_cast<_Float16>(static_cast<float>(q1) * ds);
-        }
+        decode_u32_6bit_8_f16(ql.x, qhw, ds, out);
+        decode_u32_6bit_8_f16(ql.y, qhw >> 16u, ds, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f32(

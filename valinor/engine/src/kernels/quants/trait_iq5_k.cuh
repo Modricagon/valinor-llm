@@ -32,16 +32,25 @@ struct TraitIQ5K {
         uint32_t shift_pair;
     };
 
-    __device__ static __forceinline__ TileHeader load_header(
-        const uint8_t* __restrict__ tile_ptr,
-        uint32_t lane) {
-        const uint4 raw = reinterpret_cast<const uint4*>(tile_ptr)[lane];
+    __device__ static __forceinline__ TileHeader unpack_header(const uint4& raw) {
         TileHeader h{};
         h.d        = u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
         h.extra    = raw.x >> 16u;
         h.scales_h = raw.y;
         h.scales_l = make_uint2(raw.z, raw.w);
         return h;
+    }
+
+    __device__ static __forceinline__ TileHeader load_header(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return unpack_header(reinterpret_cast<const uint4*>(tile_ptr)[lane]);
+    }
+
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return unpack_header(load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr) + lane));
     }
 
     __device__ static __forceinline__ float get_sb16_dl(const TileHeader& h, uint32_t sb16) {
@@ -64,6 +73,21 @@ struct TraitIQ5K {
         const uint32_t idx = sb * 32u + lane;
         c.qs         = reinterpret_cast<const uint4*>(tile_ptr + kQsOffset)[idx];
         c.qh         = reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset)[idx];
+        c.dl0        = get_sb16_dl(h, sb * 2u);
+        c.dl1        = get_sb16_dl(h, sb * 2u + 1u);
+        c.shift_pair = (h.extra >> (sb * 2u)) & 3u;
+        return c;
+    }
+
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t sb) {
+        Chunk32 c{};
+        const uint32_t idx = sb * 32u + lane;
+        c.qs         = load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr + kQsOffset) + idx);
+        c.qh         = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset) + idx);
         c.dl0        = get_sb16_dl(h, sb * 2u);
         c.dl1        = get_sb16_dl(h, sb * 2u + 1u);
         c.shift_pair = (h.extra >> (sb * 2u)) & 3u;

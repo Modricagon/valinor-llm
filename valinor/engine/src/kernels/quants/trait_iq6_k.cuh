@@ -42,6 +42,17 @@ struct TraitIQ6K {
         return h;
     }
 
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        const uint32_t de = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr) + lane);
+        TileHeader h{};
+        h.d         = u16_f16_to_f32(static_cast<uint16_t>(de & 0xFFFFu));
+        h.extra     = de >> 16u;
+        h.scales_u4 = load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr + 128u) + lane);
+        return h;
+    }
+
     __device__ static __forceinline__ float get_sb16_dl(const TileHeader& h, uint32_t sb16) {
         const uint32_t wi = sb16 >> 2u;
         const uint32_t bi = sb16 & 3u;
@@ -66,6 +77,21 @@ struct TraitIQ6K {
         const uint32_t idx = sb * 32u + lane;
         c.ql         = reinterpret_cast<const uint4*>(tile_ptr + kQlOffset)[idx];
         c.qh         = reinterpret_cast<const uint2*>(tile_ptr + kQhOffset)[idx];
+        c.dl0        = get_sb16_dl(h, sb * 2u);
+        c.dl1        = get_sb16_dl(h, sb * 2u + 1u);
+        c.shift_pair = (h.extra >> (sb * 2u)) & 3u;
+        return c;
+    }
+
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t sb) {
+        Chunk32 c{};
+        const uint32_t idx = sb * 32u + lane;
+        c.ql         = load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr + kQlOffset) + idx);
+        c.qh         = load_u2_nt_dev(reinterpret_cast<const uint2*>(tile_ptr + kQhOffset) + idx);
         c.dl0        = get_sb16_dl(h, sb * 2u);
         c.dl1        = get_sb16_dl(h, sb * 2u + 1u);
         c.shift_pair = (h.extra >> (sb * 2u)) & 3u;

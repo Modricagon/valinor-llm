@@ -11,7 +11,9 @@
 
 namespace valinor::engine::kernels::device {
 
-// SFINAE trait detector for RDNA 4 (gfx12) native OCP FP8 prefill WMMA support.
+// SFINAE trait detector for specialized RDNA 4 (gfx12) native OCP FP8 pipelined weight codecs
+// (Q4_K, Q8_0, MXFP4, FP8). All other active Tier-A quants use the universal zero-spill
+// Gfx12Fp8Codec<Trait> fallback below so every quant unlocks 2x-rate RDNA 4 FP8 WMMA prefill!
 template <typename Trait, typename = void>
 struct has_gfx12_fp8 : std::false_type {};
 
@@ -21,6 +23,93 @@ struct has_gfx12_fp8<Trait, std::void_t<decltype(Trait::kSupportsGfx12Fp8)>>
 
 template <typename Trait>
 inline constexpr bool has_gfx12_fp8_v = has_gfx12_fp8<Trait>::value;
+
+struct Gfx12Fp8EmptyRaw {};
+
+template <typename Trait, bool kNative = has_gfx12_fp8_v<Trait>>
+struct Gfx12Fp8Codec;
+
+template <typename Trait>
+struct Gfx12Fp8Codec<Trait, true> {
+    using RawHdr = typename Trait::RawHdrFp8;
+    using Raw16  = typename Trait::Raw16Fp8;
+
+    __device__ static __forceinline__ RawHdr prefetch_hdr(const uint8_t* __restrict__ tp, uint32_t rl) {
+        return Trait::prefetch_raw_hdr_fp8(tp, rl);
+    }
+    __device__ static __forceinline__ typename Trait::TileHeader unpack_hdr(
+        const uint8_t* __restrict__ /*tp*/,
+        uint32_t /*rl*/,
+        const RawHdr& raw_h,
+        float w_scale) {
+        return Trait::unpack_hdr_fp8(raw_h, w_scale);
+    }
+    __device__ static __forceinline__ Raw16 prefetch_16(
+        const uint8_t* __restrict__ tp,
+        uint32_t rl,
+        uint32_t chunk16) {
+        return Trait::prefetch_raw_16_fp8(tp, rl, chunk16);
+    }
+    __device__ static __forceinline__ uint4 decode_16(
+        const uint8_t* __restrict__ /*tp*/,
+        uint32_t /*rl*/,
+        const Raw16& raw_q,
+        const typename Trait::TileHeader& hdr,
+        uint32_t chunk16,
+        float w_scale) {
+        return Trait::decode_raw_16_fp8(raw_q, hdr, chunk16, w_scale);
+    }
+};
+
+// Universal zero-spill RDNA 4 OCP FP8 E4M3FN codec for all remaining active Tier-A quants:
+// keeps 0 extra VGPRs live across the 16-WMMA loop and converts 16 decoded FP32 weights
+// directly via 8 hardware v_cvt_pk_fp8_f32 instructions!
+template <typename Trait>
+struct Gfx12Fp8Codec<Trait, false> {
+    using RawHdr = Gfx12Fp8EmptyRaw;
+    using Raw16  = Gfx12Fp8EmptyRaw;
+
+    __device__ static __forceinline__ RawHdr prefetch_hdr(const uint8_t* __restrict__ /*tp*/, uint32_t /*rl*/) {
+        return {};
+    }
+    __device__ static __forceinline__ typename Trait::TileHeader unpack_hdr(
+        const uint8_t* __restrict__ tp,
+        uint32_t rl,
+        const RawHdr& /*raw_h*/,
+        float /*w_scale*/) {
+        return Trait::load_header(tp, rl);
+    }
+    __device__ static __forceinline__ Raw16 prefetch_16(
+        const uint8_t* __restrict__ /*tp*/,
+        uint32_t /*rl*/,
+        uint32_t /*chunk16*/) {
+        return {};
+    }
+    __device__ static __forceinline__ uint4 decode_16(
+        const uint8_t* __restrict__ tp,
+        uint32_t rl,
+        const Raw16& /*raw_q*/,
+        const typename Trait::TileHeader& hdr,
+        uint32_t chunk16,
+        float w_scale) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        float wf[16];
+        Trait::decode_16_f32(tp, hdr, rl, chunk16, wf);
+        uint32_t p0 = cvt_pk_fp8_f32_gfx12<false>(wf[0]  * w_scale, wf[1]  * w_scale, 0u);
+        p0          = cvt_pk_fp8_f32_gfx12<true >(wf[2]  * w_scale, wf[3]  * w_scale, p0);
+        uint32_t p1 = cvt_pk_fp8_f32_gfx12<false>(wf[4]  * w_scale, wf[5]  * w_scale, 0u);
+        p1          = cvt_pk_fp8_f32_gfx12<true >(wf[6]  * w_scale, wf[7]  * w_scale, p1);
+        uint32_t p2 = cvt_pk_fp8_f32_gfx12<false>(wf[8]  * w_scale, wf[9]  * w_scale, 0u);
+        p2          = cvt_pk_fp8_f32_gfx12<true >(wf[10] * w_scale, wf[11] * w_scale, p2);
+        uint32_t p3 = cvt_pk_fp8_f32_gfx12<false>(wf[12] * w_scale, wf[13] * w_scale, 0u);
+        p3          = cvt_pk_fp8_f32_gfx12<true >(wf[14] * w_scale, wf[15] * w_scale, p3);
+        return make_uint4(p0, p1, p2, p3);
+#else
+        (void)tp; (void)rl; (void)hdr; (void)chunk16; (void)w_scale;
+        return make_uint4(0u, 0u, 0u, 0u);
+#endif
+    }
+};
 
 // Bank-conflict-free XOR swizzle on 8-byte (uint2) chunks inside a 32-byte LDS row:
 //   4 consecutive rows span all 32 LDS banks; XORing chunk8 with ((row >> 2) & 3)
@@ -56,8 +145,10 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
     uint32_t K,
     uint32_t padded_rows,
     float w_scale,
-    float inv_w_scale) {
+    float inv_w_scale,
+    bool silu_gate_mul = false) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    using Codec = Gfx12Fp8Codec<Trait>;
     const uint32_t grid_m = (N + 127u) >> 7u;
     const uint32_t grid_n = (T + 127u) >> 7u;
     constexpr uint32_t kGroupM = 8u;
@@ -122,10 +213,10 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
     {
         uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
         if (w_valid) {
-            const auto raw_h = Trait::prefetch_raw_hdr_fp8(tp, w_rl);
-            hdr              = Trait::unpack_hdr_fp8(raw_h, w_scale);
-            const auto raw_q = Trait::prefetch_raw_16_fp8(tp, w_rl, w_seg);
-            w_fp8            = Trait::decode_raw_16_fp8(raw_q, hdr, w_seg, w_scale);
+            const auto raw_h = Codec::prefetch_hdr(tp, w_rl);
+            hdr              = Codec::unpack_hdr(tp, w_rl, raw_h, w_scale);
+            const auto raw_q = Codec::prefetch_16(tp, w_rl, w_seg);
+            w_fp8            = Codec::decode_16(tp, w_rl, raw_q, hdr, w_seg, w_scale);
         }
         smem_w[0][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
         smem_w[0][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
@@ -154,18 +245,18 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
         const bool     new_kt     = kAlwaysSameKt ? false : (n_sb == 0u);
 
         // 1. Issue global prefetches for next K-step BEFORE WMMA
-        typename Trait::RawHdrFp8 next_hdr{};
-        typename Trait::Raw16Fp8  next_raw{};
+        typename Codec::RawHdr next_hdr{};
+        typename Codec::Raw16  next_raw{};
         uint4 next_xv = make_uint4(0u, 0u, 0u, 0u);
         if (has_next) {
             if (w_valid) {
                 if constexpr (!kAlwaysSameKt) {
                     if (new_kt) {
                         tp       = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
-                        next_hdr = Trait::prefetch_raw_hdr_fp8(tp, w_rl);
+                        next_hdr = Codec::prefetch_hdr(tp, w_rl);
                     }
                 }
-                next_raw = Trait::prefetch_raw_16_fp8(tp, w_rl, n_sb * 2u + w_seg);
+                next_raw = Codec::prefetch_16(tp, w_rl, n_sb * 2u + w_seg);
             }
             if constexpr (kFullWg) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + w_seg * 16u);
@@ -236,10 +327,10 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
             if (w_valid) {
                 if constexpr (!kAlwaysSameKt) {
                     if (new_kt) {
-                        hdr = Trait::unpack_hdr_fp8(next_hdr, w_scale);
+                        hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
                     }
                 }
-                w_fp8 = Trait::decode_raw_16_fp8(next_raw, hdr, n_sb * 2u + w_seg, w_scale);
+                w_fp8 = Codec::decode_16(tp, w_rl, next_raw, hdr, n_sb * 2u + w_seg, w_scale);
             }
             smem_w[kNxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
             smem_w[kNxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
@@ -278,19 +369,37 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
             if constexpr (kOutF16) {
                 auto* y16 = static_cast<uint16_t*>(Y_out);
                 if (!kAccumulate && vec16_f16 && (n1 + 8u <= N)) {
-                    auto store_f16x8 = [&](uint32_t col, const Float8& a) __attribute__((always_inline)) {
-                        const uint32_t w0 = static_cast<uint32_t>(f32_to_u16_f16(a[0] * scale)) |
-                                            (static_cast<uint32_t>(f32_to_u16_f16(a[1] * scale)) << 16u);
-                        const uint32_t w1 = static_cast<uint32_t>(f32_to_u16_f16(a[2] * scale)) |
-                                            (static_cast<uint32_t>(f32_to_u16_f16(a[3] * scale)) << 16u);
-                        const uint32_t w2 = static_cast<uint32_t>(f32_to_u16_f16(a[4] * scale)) |
-                                            (static_cast<uint32_t>(f32_to_u16_f16(a[5] * scale)) << 16u);
-                        const uint32_t w3 = static_cast<uint32_t>(f32_to_u16_f16(a[6] * scale)) |
-                                            (static_cast<uint32_t>(f32_to_u16_f16(a[7] * scale)) << 16u);
-                        *reinterpret_cast<uint4*>(y16 + y_base + col) = make_uint4(w0, w1, w2, w3);
-                    };
-                    store_f16x8(n0, acc[0][ni]);
-                    store_f16x8(n1, acc[1][ni]);
+                    if (silu_gate_mul) {
+                        auto store_silu_f16x8 = [&](uint32_t col, const Float8& a) __attribute__((always_inline)) {
+                            const uint4 g_raw = *reinterpret_cast<const uint4*>(y16 + y_base + col);
+                            uint16_t g16[8];
+                            __builtin_memcpy(g16, &g_raw, 16u);
+                            uint16_t o16[8];
+                            #pragma unroll
+                            for (int e = 0; e < 8; ++e) {
+                                o16[e] = f32_to_u16_f16(silu_fast_f32(u16_f16_to_f32(g16[e])) * (a[e] * scale));
+                            }
+                            uint4 v{};
+                            __builtin_memcpy(&v, o16, 16u);
+                            *reinterpret_cast<uint4*>(y16 + y_base + col) = v;
+                        };
+                        store_silu_f16x8(n0, acc[0][ni]);
+                        store_silu_f16x8(n1, acc[1][ni]);
+                    } else {
+                        auto store_f16x8 = [&](uint32_t col, const Float8& a) __attribute__((always_inline)) {
+                            const uint32_t w0 = static_cast<uint32_t>(f32_to_u16_f16(a[0] * scale)) |
+                                                (static_cast<uint32_t>(f32_to_u16_f16(a[1] * scale)) << 16u);
+                            const uint32_t w1 = static_cast<uint32_t>(f32_to_u16_f16(a[2] * scale)) |
+                                                (static_cast<uint32_t>(f32_to_u16_f16(a[3] * scale)) << 16u);
+                            const uint32_t w2 = static_cast<uint32_t>(f32_to_u16_f16(a[4] * scale)) |
+                                                (static_cast<uint32_t>(f32_to_u16_f16(a[5] * scale)) << 16u);
+                            const uint32_t w3 = static_cast<uint32_t>(f32_to_u16_f16(a[6] * scale)) |
+                                                (static_cast<uint32_t>(f32_to_u16_f16(a[7] * scale)) << 16u);
+                            *reinterpret_cast<uint4*>(y16 + y_base + col) = make_uint4(w0, w1, w2, w3);
+                        };
+                        store_f16x8(n0, acc[0][ni]);
+                        store_f16x8(n1, acc[1][ni]);
+                    }
                 } else {
                     #pragma unroll
                     for (int e = 0; e < 8; ++e) {
@@ -298,6 +407,8 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
                             float v = acc[0][ni][e] * scale;
                             if constexpr (kAccumulate) {
                                 v += u16_f16_to_f32(y16[y_base + n0 + e]);
+                            } else if (silu_gate_mul) {
+                                v = silu_fast_f32(u16_f16_to_f32(y16[y_base + n0 + e])) * v;
                             }
                             y16[y_base + n0 + e] = f32_to_u16_f16(v);
                         }
@@ -305,12 +416,15 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
                             float v = acc[1][ni][e] * scale;
                             if constexpr (kAccumulate) {
                                 v += u16_f16_to_f32(y16[y_base + n1 + e]);
+                            } else if (silu_gate_mul) {
+                                v = silu_fast_f32(u16_f16_to_f32(y16[y_base + n1 + e])) * v;
                             }
                             y16[y_base + n1 + e] = f32_to_u16_f16(v);
                         }
                     }
                 }
             } else {
+                (void)silu_gate_mul;
                 auto* y32 = static_cast<float*>(Y_out);
                 if (!kAccumulate && vec16_f32 && (n1 + 8u <= N)) {
                     auto store_f32x8 = [&](uint32_t col, const Float8& a) __attribute__((always_inline)) {
@@ -347,7 +461,7 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
     }
 #else
     (void)W_planar; (void)x_fp8; (void)sx_tok; (void)Y_out;
-    (void)T; (void)N; (void)K; (void)padded_rows; (void)w_scale; (void)inv_w_scale;
+    (void)T; (void)N; (void)K; (void)padded_rows; (void)w_scale; (void)inv_w_scale; (void)silu_gate_mul;
 #endif
 }
 
@@ -376,6 +490,7 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
     float wu_scale,
     float inv_wu_scale) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    using Codec = Gfx12Fp8Codec<Trait>;
     const uint32_t grid_m = (N + 63u) >> 6u;
     const uint32_t grid_n = (T + 127u) >> 7u;
     constexpr uint32_t kGroupM = 8u;
@@ -452,10 +567,10 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
     {
         uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
         if (w_valid) {
-            const auto raw_h = Trait::prefetch_raw_hdr_fp8(tp, w_rl);
-            hdr              = Trait::unpack_hdr_fp8(raw_h, w_scale);
-            const auto raw_q = Trait::prefetch_raw_16_fp8(tp, w_rl, w_seg);
-            w_fp8            = Trait::decode_raw_16_fp8(raw_q, hdr, w_seg, w_scale);
+            const auto raw_h = Codec::prefetch_hdr(tp, w_rl);
+            hdr              = Codec::unpack_hdr(tp, w_rl, raw_h, w_scale);
+            const auto raw_q = Codec::prefetch_16(tp, w_rl, w_seg);
+            w_fp8            = Codec::decode_16(tp, w_rl, raw_q, hdr, w_seg, w_scale);
         }
         if (is_up) {
             smem_wu[0][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
@@ -485,18 +600,18 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
         const uint32_t n_sb       = nxt_sb_abs & 7u;
         const bool     new_kt     = kAlwaysSameKt ? false : (n_sb == 0u);
 
-        typename Trait::RawHdrFp8 next_hdr{};
-        typename Trait::Raw16Fp8  next_raw{};
+        typename Codec::RawHdr next_hdr{};
+        typename Codec::Raw16  next_raw{};
         uint4 next_xv = make_uint4(0u, 0u, 0u, 0u);
         if (has_next) {
             if (w_valid) {
                 if constexpr (!kAlwaysSameKt) {
                     if (new_kt) {
                         tp       = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
-                        next_hdr = Trait::prefetch_raw_hdr_fp8(tp, w_rl);
+                        next_hdr = Codec::prefetch_hdr(tp, w_rl);
                     }
                 }
-                next_raw = Trait::prefetch_raw_16_fp8(tp, w_rl, n_sb * 2u + w_seg);
+                next_raw = Codec::prefetch_16(tp, w_rl, n_sb * 2u + w_seg);
             }
             if constexpr (kFullWg) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + x_seg * 16u);
@@ -566,10 +681,10 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
             if (w_valid) {
                 if constexpr (!kAlwaysSameKt) {
                     if (new_kt) {
-                        hdr = Trait::unpack_hdr_fp8(next_hdr, w_scale);
+                        hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
                     }
                 }
-                w_fp8 = Trait::decode_raw_16_fp8(next_raw, hdr, n_sb * 2u + w_seg, w_scale);
+                w_fp8 = Codec::decode_16(tp, w_rl, next_raw, hdr, n_sb * 2u + w_seg, w_scale);
             }
             if (is_up) {
                 smem_wu[kNxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
@@ -660,6 +775,7 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
     const uint8_t* __restrict__ x_fp8,
     const float*   __restrict__ sx_tok) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    using Codec = Gfx12Fp8Codec<Trait>;
     const uint32_t grid_m = pack.total_pref128_tiles;
     const uint32_t grid_n = (pack.T + 127u) >> 7u;
     constexpr uint32_t kGroupM = 8u;
@@ -738,10 +854,10 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
     {
         uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
         if (w_valid) {
-            const auto raw_h = Trait::prefetch_raw_hdr_fp8(tp, w_rl);
-            hdr              = Trait::unpack_hdr_fp8(raw_h, w_scale);
-            const auto raw_q = Trait::prefetch_raw_16_fp8(tp, w_rl, w_seg);
-            w_fp8            = Trait::decode_raw_16_fp8(raw_q, hdr, w_seg, w_scale);
+            const auto raw_h = Codec::prefetch_hdr(tp, w_rl);
+            hdr              = Codec::unpack_hdr(tp, w_rl, raw_h, w_scale);
+            const auto raw_q = Codec::prefetch_16(tp, w_rl, w_seg);
+            w_fp8            = Codec::decode_16(tp, w_rl, raw_q, hdr, w_seg, w_scale);
         }
         smem_w[0][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
         smem_w[0][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
@@ -769,18 +885,18 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
         const uint32_t n_sb       = nxt_sb_abs & 7u;
         const bool     new_kt     = kAlwaysSameKt ? false : (n_sb == 0u);
 
-        typename Trait::RawHdrFp8 next_hdr{};
-        typename Trait::Raw16Fp8  next_raw{};
+        typename Codec::RawHdr next_hdr{};
+        typename Codec::Raw16  next_raw{};
         uint4 next_xv = make_uint4(0u, 0u, 0u, 0u);
         if (has_next) {
             if (w_valid) {
                 if constexpr (!kAlwaysSameKt) {
                     if (new_kt) {
                         tp       = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
-                        next_hdr = Trait::prefetch_raw_hdr_fp8(tp, w_rl);
+                        next_hdr = Codec::prefetch_hdr(tp, w_rl);
                     }
                 }
-                next_raw = Trait::prefetch_raw_16_fp8(tp, w_rl, n_sb * 2u + w_seg);
+                next_raw = Codec::prefetch_16(tp, w_rl, n_sb * 2u + w_seg);
             }
             if constexpr (kFullWg) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + w_seg * 16u);
@@ -848,10 +964,10 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
             if (w_valid) {
                 if constexpr (!kAlwaysSameKt) {
                     if (new_kt) {
-                        hdr = Trait::unpack_hdr_fp8(next_hdr, w_scale);
+                        hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
                     }
                 }
-                w_fp8 = Trait::decode_raw_16_fp8(next_raw, hdr, n_sb * 2u + w_seg, w_scale);
+                w_fp8 = Codec::decode_16(tp, w_rl, next_raw, hdr, n_sb * 2u + w_seg, w_scale);
             }
             smem_w[kNxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
             smem_w[kNxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
@@ -942,13 +1058,13 @@ inline core::Status launch_gemm_f32_gfx12_fp8_impl(
             (k_gemm_prefill_gfx12_fp8_128x128<Trait, false, true>),
             grid, block, 0, stream.native_handle(),
             static_cast<const uint8_t*>(W.data), x_fp8, sx_tok, static_cast<void*>(y_f32),
-            T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws);
+            T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws, false);
     } else {
         hipLaunchKernelGGL(
             (k_gemm_prefill_gfx12_fp8_128x128<Trait, false, false>),
             grid, block, 0, stream.native_handle(),
             static_cast<const uint8_t*>(W.data), x_fp8, sx_tok, static_cast<void*>(y_f32),
-            T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws);
+            T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws, false);
     }
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
@@ -965,7 +1081,8 @@ inline core::Status launch_gemm_f16_gfx12_fp8_impl(
     const float* sx_tok,
     void* y_f16,
     uint32_t T,
-    bool accumulate) {
+    bool accumulate,
+    bool silu_gate_mul) {
     auto guard = runtime::HipDeviceGuard::make(stream.device_id());
     if (!guard.ok()) {
         return guard.status();
@@ -979,13 +1096,13 @@ inline core::Status launch_gemm_f16_gfx12_fp8_impl(
             (k_gemm_prefill_gfx12_fp8_128x128<Trait, true, true>),
             grid, block, 0, stream.native_handle(),
             static_cast<const uint8_t*>(W.data), x_fp8, sx_tok, y_f16,
-            T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws);
+            T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws, false);
     } else {
         hipLaunchKernelGGL(
             (k_gemm_prefill_gfx12_fp8_128x128<Trait, true, false>),
             grid, block, 0, stream.native_handle(),
             static_cast<const uint8_t*>(W.data), x_fp8, sx_tok, y_f16,
-            T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws);
+            T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws, silu_gate_mul);
     }
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {

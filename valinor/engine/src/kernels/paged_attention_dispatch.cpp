@@ -31,6 +31,26 @@ uint32_t select_paged_attention_splits(
         return std::min<uint32_t>(std::max<uint32_t>(1u, num_splits_override), kMaxOverrideAttentionSplits);
     }
     const uint32_t total_blocks = (n_kv_hint + kKvBlockSize - 1u) / kKvBlockSize;
+    // WMMA decode path (T in [8, 16], head_dim in {64, 128}): launches 1 WG per Q-head (dsplit,
+    // num_splits == 1) or 1 WG per 4-Q-head GQA group x num_splits (gqa, num_splits > 1) — NOT
+    // T * n_head_q WGs! Use smooth power-of-2 hardware thresholds:
+    //   - <= 64 blocks (1024 KV tokens, incl. SWA window=1024): 1 split (dsplit, 0 merge overhead)
+    //   - >  64 blocks (> 1024 KV tokens): ramp splits cleanly up to kMaxOverrideAttentionSplits (32)
+    //     at >= 16 blocks (256 KV tokens = 8 WMMA iters) per split to saturate 64-128+ CUs!
+    if (T >= 8u && (head_dim == 64u || head_dim == 128u)) {
+        constexpr uint32_t kWmmaShortKvMaxBlocks  = 64u; // 1024 KV tokens
+        constexpr uint32_t kWmmaMinBlocksPerSplit = 16u; // 256 KV tokens / split
+        if (total_blocks <= kWmmaShortKvMaxBlocks) {
+            return 1u;
+        }
+        const uint32_t gqa_groups =
+            (n_head_q >= 4u && (n_head_q % 4u) == 0u) ? (n_head_q / 4u) : n_head_q;
+        const uint32_t target_wgs = 256u;
+        const uint32_t desired    = (target_wgs + gqa_groups - 1u) / gqa_groups;
+        const uint32_t max_s      = std::min<uint32_t>(
+            total_blocks / kWmmaMinBlocksPerSplit, kMaxOverrideAttentionSplits);
+        return std::max<uint32_t>(1u, std::min<uint32_t>(desired, max_s));
+    }
     if (total_blocks < (kMinBlocksPerSplit * 2u)) {
         return 1u;
     }
@@ -158,7 +178,10 @@ core::Status launch_paged_attention(
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: missing block_table");
     }
 
-    const uint32_t n_kv_hint  = std::max(params.n_kv, params.max_n_kv_hint);
+    uint32_t n_kv_hint = std::max(params.n_kv, params.max_n_kv_hint);
+    if (params.swa_window > 0u) {
+        n_kv_hint = std::min(n_kv_hint, params.swa_window);
+    }
     const uint32_t num_splits = select_paged_attention_splits(
         params.T, params.n_head_q, params.head_dim, n_kv_hint, params.num_splits_override);
     const size_t req_scratch = paged_attention_required_scratch_bytes(

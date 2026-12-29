@@ -28,12 +28,24 @@ struct TraitIQ3KSBase {
         uint32_t qh;
         float    dl;
         uint32_t shift_flag;
+        uint32_t lut_bits;
     };
 
     __device__ static __forceinline__ TileHeader load_header(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
         const uint2 raw = reinterpret_cast<const uint2*>(tile_ptr)[lane];
+        TileHeader h{};
+        h.d      = u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
+        h.extra  = raw.x >> 16u;
+        h.scales = raw.y;
+        return h;
+    }
+
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        const uint2 raw = load_u2_nt_dev(reinterpret_cast<const uint2*>(tile_ptr) + lane);
         TileHeader h{};
         h.d      = u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
         h.extra  = raw.x >> 16u;
@@ -59,20 +71,23 @@ struct TraitIQ3KSBase {
         c.qh         = reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset)[idx];
         c.dl         = get_sb_dl(h, sb);
         c.shift_flag = (h.extra >> (8u + sb)) & 1u;
+        c.lut_bits   = iq_dev::iq3nl_lane_f16_bits(lane);
         return c;
     }
 
-    __device__ static __forceinline__ void decode_16_f16_core(
-        uint32_t ql_w,
-        uint32_t qh_16,
-        float dl,
-        uint32_t shift_flag,
-        _Float16 out[16]) {
-        #pragma unroll
-        for (uint32_t i = 0; i < 16u; ++i) {
-            const uint32_t q = ((ql_w >> (2u * i)) & 3u) | (((qh_16 >> i) & 1u) << 2u);
-            out[i] = static_cast<_Float16>(dl * static_cast<float>(iq_dev::iq3nl_val_dev(q, shift_flag)));
-        }
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t sb) {
+        Chunk32 c{};
+        const uint32_t idx = sb * 32u + lane;
+        c.ql         = load_u2_nt_dev(reinterpret_cast<const uint2*>(tile_ptr + kQlOffset) + idx);
+        c.qh         = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset) + idx);
+        c.dl         = get_sb_dl(h, sb);
+        c.shift_flag = (h.extra >> (8u + sb)) & 1u;
+        c.lut_bits   = iq_dev::iq3nl_lane_f16_bits(lane);
+        return c;
     }
 
     __device__ static __forceinline__ void decode_half16_f16(
@@ -81,7 +96,7 @@ struct TraitIQ3KSBase {
         _Float16 out[16]) {
         const uint32_t ql_w  = (half_idx == 0u) ? c.ql.x : c.ql.y;
         const uint32_t qh_16 = c.qh >> (half_idx * 16u);
-        decode_16_f16_core(ql_w, qh_16, c.dl, c.shift_flag, out);
+        iq_dev::decode_iq3nl_shift_16_f16(ql_w, qh_16, c.dl, c.shift_flag, c.lut_bits, out);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -97,7 +112,8 @@ struct TraitIQ3KSBase {
         const uint32_t qh_16    = reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset)[idx] >> (half_idx * 16u);
         const float    dl       = get_sb_dl(h, sb);
         const uint32_t sh       = (h.extra >> (8u + sb)) & 1u;
-        decode_16_f16_core(ql_w, qh_16, dl, sh, out);
+        const uint32_t lut_bits = iq_dev::iq3nl_lane_f16_bits(lane);
+        iq_dev::decode_iq3nl_shift_16_f16(ql_w, qh_16, dl, sh, lut_bits, out);
     }
 
     __device__ static __forceinline__ void decode_16_f32(

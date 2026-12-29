@@ -85,8 +85,6 @@ if(VALINOR_ENABLE_HIP)
     set(_valinor_hip_kernel_sources
         src/runtime/tp_runtime_kernels.hip
         src/kernels/splitk_reduce.hip
-        src/kernels/mixed_quant_fused.hip
-        src/kernels/mixed_quant_qkvg.hip
         src/kernels/fused_ops.hip
         src/kernels/paged_attention_k_f16.hip
         src/kernels/paged_attention_k_fp8.hip

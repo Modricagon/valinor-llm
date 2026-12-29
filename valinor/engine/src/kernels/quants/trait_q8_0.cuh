@@ -32,6 +32,14 @@ struct TraitQ8_0 {
         return h;
     }
 
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        TileHeader h{};
+        h.d_f16_u4 = load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr) + lane);
+        return h;
+    }
+
     __device__ static __forceinline__ float get_sb_scale(
         const TileHeader& h,
         uint32_t sb) {
@@ -61,20 +69,27 @@ struct TraitQ8_0 {
         return c;
     }
 
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t sb) {
+        Chunk32 c{};
+        const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
+        c.q0 = load_u4_nt_dev(payload + (sb * 2u) * 32u + lane);
+        c.q1 = load_u4_nt_dev(payload + (sb * 2u + 1u) * 32u + lane);
+        c.d  = get_sb_scale(h, sb);
+        return c;
+    }
+
     __device__ static __forceinline__ void decode_u4_int8_f16(
         const uint4& raw,
         float d,
         _Float16 out[16]) {
-        const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-        #pragma unroll
-        for (uint32_t w = 0; w < 4u; ++w) {
-            const uint32_t p = words[w];
-            #pragma unroll
-            for (uint32_t b = 0; b < 4u; ++b) {
-                const int8_t q = static_cast<int8_t>((p >> (8u * b)) & 0xFFu);
-                out[w * 4u + b] = static_cast<_Float16>(static_cast<float>(q) * d);
-            }
-        }
+        decode_u32_int8_4_f16(raw.x, d, out + 0u);
+        decode_u32_int8_4_f16(raw.y, d, out + 4u);
+        decode_u32_int8_4_f16(raw.z, d, out + 8u);
+        decode_u32_int8_4_f16(raw.w, d, out + 12u);
     }
 
     __device__ static __forceinline__ void decode_half16_f16(

@@ -265,7 +265,26 @@ TEST_CASE("Kernels Planning: split-KV selector, VTopK block selector, compact no
     CHECK(select_paged_attention_splits(0u, 32u, 128u, 4096u) == 1u);
     CHECK(select_paged_attention_splits(17u, 32u, 128u, 4096u) == 1u); // Prefill always 1
     CHECK(select_paged_attention_splits(1u, 32u, 128u, 128u) == 1u);   // Short KV
-    CHECK(select_paged_attention_splits(16u, 32u, 128u, 4096u) == 1u); // base_wgs=512 >= 256
+    // WMMA decode (T in [8, 16], D in {64, 128}): smooth power-of-2 Split-KV scaling (Issue #7c)
+    //   <= 1024 KV (incl. SWA window=1024): 1 split (dsplit, zero merge overhead)
+    //   2048 -> 8, 4096 -> 16, >= 8192 -> 32 splits (saturates 64-128+ CUs via GQA-4)
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 512u) == 1u);
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 1024u) == 1u);
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 2048u) == 8u);
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 4096u) == 16u);
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 8192u) == 32u);
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 32768u) == 32u);
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 49152u) == 32u);
+    // TP=2 shard (n_head_q = 16 -> 4 GQA-4 groups) and T=8 / D=64 also scale smoothly!
+    CHECK(select_paged_attention_splits(16u, 16u, 128u, 1024u) == 1u);
+    CHECK(select_paged_attention_splits(16u, 16u, 128u, 2048u) == 8u);
+    CHECK(select_paged_attention_splits(16u, 16u, 128u, 4096u) == 16u);
+    CHECK(select_paged_attention_splits(16u, 16u, 128u, 32768u) == 32u);
+    CHECK(select_paged_attention_splits(8u,  32u, 64u,  4096u) == 16u);
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 4096u, 1u) == 1u); // Override honored
+    CHECK(paged_attention_required_scratch_bytes(16u, 32u, 128u, 1024u) == 0u);
+    CHECK(paged_attention_required_scratch_bytes(16u, 32u, 128u, 32768u) > 0u);
+    // T=1 non-speculative decode remains unchanged
     CHECK(select_paged_attention_splits(1u, 32u, 128u, 3584u) == 8u);
     CHECK(select_paged_attention_splits(1u, 32u, 128u, 3584u, 6u) == 6u);
     CHECK(select_paged_attention_splits(1u, 32u, 128u, 3584u, 99u) == 32u); // Clamped to max 32

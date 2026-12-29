@@ -29,19 +29,48 @@ namespace valinor::engine::models {
 
 namespace {
 
-uint32_t select_wmma_fa2_splits(
+// Smooth power-of-2 KV-length buckets for WMMA decode/verify (T in [8, 16]) so HIP Graphs
+// and --no-graphs execute bit-identical split counts across short, medium, and long KV:
+//   - bucket 0 (<= 1024 KV):       1-split dsplit on all layers (0 merge overhead)
+//   - bucket 1 (1025..4096 KV):    16-split GQA-4 on full layers, 1-split on SWA layers
+//   - bucket 2 (>  4096 KV):       32-split GQA-4 on full layers (256 WGs!), 1-split on SWA layers
+uint32_t wmma_fa2_kv_bucket(uint32_t T, uint32_t n_kv) noexcept {
+    if (T < 8u || T > 16u || n_kv <= 1024u) {
+        return 0u;
+    }
+    if (n_kv <= 4096u) {
+        return 1u;
+    }
+    return 2u;
+}
+
+uint32_t wmma_fa2_bucket_bits(uint32_t bucket) noexcept {
+    return ((bucket & 1u) << 3u) | (((bucket >> 1u) & 1u) << 6u);
+}
+
+uint32_t wmma_fa2_bucket_hint(
+    uint32_t bucket,
+    uint32_t max_ctx,
+    bool is_swa,
+    uint32_t swa_window) noexcept {
+    const uint32_t raw_hint = (bucket == 0u) ? 1024u : ((bucket == 1u) ? 4096u : 32768u);
+    const uint32_t capped   = std::min<uint32_t>(raw_hint, max_ctx);
+    return is_swa ? std::min<uint32_t>(capped, swa_window) : capped;
+}
+
+uint32_t select_wmma_fa2_splits_for_bucket(
     uint32_t T,
     uint32_t n_head_q_local,
     uint32_t head_dim,
-    uint32_t n_kv_hint) noexcept {
-    if (T < 8u || T > 16u || (head_dim != 64u && head_dim != 128u) || n_kv_hint < 256u) {
+    uint32_t bucket,
+    uint32_t max_ctx,
+    bool is_swa,
+    uint32_t swa_window) noexcept {
+    if (T < 8u || T > 16u || (head_dim != 64u && head_dim != 128u)) {
         return 0u;
     }
-    const uint32_t gqa_groups =
-        (n_head_q_local >= 4u && (n_head_q_local % 4u) == 0u) ? (n_head_q_local / 4u) : n_head_q_local;
-    const uint32_t max_splits = (gqa_groups <= 4u) ? 16u : 8u;
-    const uint32_t desired    = (128u + gqa_groups - 1u) / gqa_groups;
-    return std::clamp<uint32_t>(desired, 1u, max_splits);
+    const uint32_t eff_hint = wmma_fa2_bucket_hint(bucket, max_ctx, is_swa, swa_window);
+    return kernels::select_paged_attention_splits(T, n_head_q_local, head_dim, eff_hint, 0u);
 }
 
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
@@ -1132,6 +1161,11 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                             kernels::gemm_qkvg_required_scratch_bytes(
                                 q_dim_local, kv_dim_local, kv_dim_local,
                                 has_gate ? q_dim_local : 0u, sp.hidden_size, t_chk, sk_chk));
+                        if (kv_dim_local > 0u) {
+                            max_gemm_scratch = std::max(
+                                max_gemm_scratch,
+                                kernels::gemm_required_scratch_bytes(kv_dim_local, sp.hidden_size, t_chk, sk_chk));
+                        }
                         max_gemm_scratch = std::max(
                             max_gemm_scratch,
                             kernels::gemm_required_scratch_bytes(sp.hidden_size, q_dim_local, t_chk, sk_chk));
@@ -1148,21 +1182,22 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             }
             if (rs.kv_assign.q_head_count > 0u) {
                 for (uint32_t t_chk = 1u; t_chk <= max_lm_tokens_; ++t_chk) {
-                    const uint32_t hint = sp.sliding_window_pattern[l]
-                                              ? std::min(sp.max_ctx, sp.swa_window + t_chk)
-                                              : sp.max_ctx;
+                    const bool     is_swa = sp.sliding_window_pattern[l];
+                    const uint32_t hint   = is_swa
+                                                ? std::min(sp.max_ctx, sp.swa_window)
+                                                : sp.max_ctx;
                     if (t_chk <= 16u) {
-                        const uint32_t wmma_sp = select_wmma_fa2_splits(
-                            t_chk, rs.kv_assign.q_head_count, sp.head_dim, sp.max_ctx);
                         max_fa2_scratch = std::max(
                             max_fa2_scratch,
                             kernels::paged_attention_required_scratch_bytes(
-                                t_chk, rs.kv_assign.q_head_count, sp.head_dim, hint, wmma_sp));
-                        if (wmma_sp != 0u) {
+                                t_chk, rs.kv_assign.q_head_count, sp.head_dim, hint, 0u));
+                        if (t_chk >= 8u) {
+                            const uint32_t bkt2_sp = select_wmma_fa2_splits_for_bucket(
+                                t_chk, rs.kv_assign.q_head_count, sp.head_dim, 2u, sp.max_ctx, is_swa, sp.swa_window);
                             max_fa2_scratch = std::max(
                                 max_fa2_scratch,
                                 kernels::paged_attention_required_scratch_bytes(
-                                    t_chk, rs.kv_assign.q_head_count, sp.head_dim, hint, 0u));
+                                    t_chk, rs.kv_assign.q_head_count, sp.head_dim, hint, bkt2_sp));
                         }
                     }
                     max_fa2_scratch = std::max(
@@ -2473,12 +2508,13 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
             return false;
         }
         const auto& aw = l.attn.weights();
-        const auto  q  = aw.W_q.quant;
-        return kernels::is_gfx12_native_prefill_quant(q) &&
-               kernels::is_quant_compiled(q) &&
-               (aw.W_k.quant == q) &&
-               (aw.W_v.quant == q) &&
-               (!aw.has_gate || aw.W_gate.quant == q);
+        auto ok_q = [](kernels::QuantId q) noexcept {
+            return kernels::is_gfx12_native_prefill_quant(q) && kernels::is_quant_compiled(q);
+        };
+        return ok_q(aw.W_q.quant) &&
+               ok_q(aw.W_k.quant) &&
+               ok_q(aw.W_v.quant) &&
+               (!aw.has_gate || ok_q(aw.W_gate.quant));
     };
     auto can_fuse_swiglu_fp8 = [&](size_t step_idx) noexcept -> bool {
         if (!mturn_fp8_base_ok || step_idx >= schedule_.size()) {
@@ -2489,10 +2525,10 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
             return false;
         }
         const auto& fw = l.ffn.weights();
-        const auto  q  = fw.W_gate.quant;
-        return (fw.W_up.quant == q) &&
-               kernels::is_gfx12_native_prefill_quant(q) &&
-               kernels::is_quant_compiled(q);
+        return kernels::is_gfx12_native_prefill_quant(fw.W_gate.quant) &&
+               kernels::is_quant_compiled(fw.W_gate.quant) &&
+               kernels::is_gfx12_native_prefill_quant(fw.W_up.quant) &&
+               kernels::is_quant_compiled(fw.W_up.quant);
     };
 
     // 1. Token embedding lookup directly from RdnaTile32x256 -> FP32 residual
@@ -2557,13 +2593,13 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
         // Identical max_n_kv_hint in graph & --no-graphs guarantees bit-identical split-KV reduction!
         // For short KV (<= 512), 1-split 1-head/WG k_paged_fa2_decode_wmma (32 WGs x 4 waves) eliminates
         // k_paged_fa2_merge + inter-kernel barrier across all 52 layers (keyed into graph_aux bit 3!).
-        const bool short_kv_fa2 = (T >= 8u && T <= 16u && n_kv <= 192u);
-        ain.max_n_kv_hint       = (T <= 16u) ? spec_.max_ctx : 0u;
+        const uint32_t fa2_bkt  = wmma_fa2_kv_bucket(T, n_kv);
+        ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
+                                      ? wmma_fa2_bucket_hint(fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                      : ((T <= 16u) ? spec_.max_ctx : 0u);
         ain.split_k_override    = gemm_split_k_override_;
-        ain.fa2_splits_override = short_kv_fa2
-                                      ? 1u
-                                      : select_wmma_fa2_splits(
-                                            T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+        ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
+            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
         ain.x_fp8_prequant      = fuse_qkvg ? fused_x_fp8 : nullptr;
@@ -3053,12 +3089,13 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
             return false;
         }
         const auto& aw = l.attn.weights();
-        const auto  q  = aw.W_q.quant;
-        return kernels::is_gfx12_native_prefill_quant(q) &&
-               kernels::is_quant_compiled(q) &&
-               (aw.W_k.quant == q) &&
-               (aw.W_v.quant == q) &&
-               (!aw.has_gate || aw.W_gate.quant == q);
+        auto ok_q = [](kernels::QuantId q) noexcept {
+            return kernels::is_gfx12_native_prefill_quant(q) && kernels::is_quant_compiled(q);
+        };
+        return ok_q(aw.W_q.quant) &&
+               ok_q(aw.W_k.quant) &&
+               ok_q(aw.W_v.quant) &&
+               (!aw.has_gate || ok_q(aw.W_gate.quant));
     };
     auto can_fuse_swiglu_fp8 = [&](size_t step_idx) noexcept -> bool {
         if (!mturn_fp8_base_ok || step_idx >= schedule_.size()) {
@@ -3069,10 +3106,10 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
             return false;
         }
         const auto& fw = l.ffn.weights();
-        const auto  q  = fw.W_gate.quant;
-        return (fw.W_up.quant == q) &&
-               kernels::is_gfx12_native_prefill_quant(q) &&
-               kernels::is_quant_compiled(q);
+        return kernels::is_gfx12_native_prefill_quant(fw.W_gate.quant) &&
+               kernels::is_quant_compiled(fw.W_gate.quant) &&
+               kernels::is_gfx12_native_prefill_quant(fw.W_up.quant) &&
+               kernels::is_quant_compiled(fw.W_up.quant);
     };
 
     // Prologue: check if single-graph coherent-SDMA fast path is eligible (1 WDDM GFX submit vs 13!)
@@ -3184,13 +3221,13 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
         ain.T                   = T;
         ain.n_kv                = n_kv;
         ain.pos_base            = pos_base;
-        const bool short_kv_fa2 = (T >= 8u && T <= 16u && n_kv <= 192u);
-        ain.max_n_kv_hint       = (T <= 16u) ? spec_.max_ctx : 0u;
+        const uint32_t fa2_bkt  = wmma_fa2_kv_bucket(T, n_kv);
+        ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
+                                      ? wmma_fa2_bucket_hint(fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                      : ((T <= 16u) ? spec_.max_ctx : 0u);
         ain.split_k_override    = gemm_split_k_override_;
-        ain.fa2_splits_override = short_kv_fa2
-                                      ? 1u
-                                      : select_wmma_fa2_splits(
-                                            T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+        ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
+            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
         ain.x_fp8_prequant      = fuse_qkvg ? fused_x_fp8 : nullptr;
@@ -3211,10 +3248,10 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
             fuse_swiglu ? fused_x_fp8 : nullptr, fuse_swiglu ? fused_sx_tok : nullptr);
     };
 
-    const bool     short_kv_seg   = (T >= 8u && T <= 16u && n_kv <= 192u);
+    const uint32_t fa2_bkt_seg    = wmma_fa2_kv_bucket(T, n_kv);
     const uint32_t seg_verify_aux = (is_tree_verify ? 1u : 0u) |
                                     ((n_slots & 3u) << 1u) |
-                                    (short_kv_seg ? 8u : 0u) |
+                                    wmma_fa2_bucket_bits(fa2_bkt_seg) |
                                     (use_header_tap_bufs ? 16u : 0u);
 
     auto run_pre_seg_k = [&](runtime::HipStream& st, uint32_t k) -> core::Status {
@@ -3697,12 +3734,13 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
             return false;
         }
         const auto& aw = l.attn.weights();
-        const auto  q  = aw.W_q.quant;
-        return kernels::is_gfx12_native_prefill_quant(q) &&
-               kernels::is_quant_compiled(q) &&
-               (aw.W_k.quant == q) &&
-               (aw.W_v.quant == q) &&
-               (!aw.has_gate || aw.W_gate.quant == q);
+        auto ok_q = [](kernels::QuantId q) noexcept {
+            return kernels::is_gfx12_native_prefill_quant(q) && kernels::is_quant_compiled(q);
+        };
+        return ok_q(aw.W_q.quant) &&
+               ok_q(aw.W_k.quant) &&
+               ok_q(aw.W_v.quant) &&
+               (!aw.has_gate || ok_q(aw.W_gate.quant));
     };
     auto can_fuse_swiglu_fp8 = [&](size_t step_idx) noexcept -> bool {
         if (!mturn_fp8_base_ok || step_idx >= schedule_.size()) {
@@ -3713,10 +3751,10 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
             return false;
         }
         const auto& fw = l.ffn.weights();
-        const auto  q  = fw.W_gate.quant;
-        return (fw.W_up.quant == q) &&
-               kernels::is_gfx12_native_prefill_quant(q) &&
-               kernels::is_quant_compiled(q);
+        return kernels::is_gfx12_native_prefill_quant(fw.W_gate.quant) &&
+               kernels::is_quant_compiled(fw.W_gate.quant) &&
+               kernels::is_gfx12_native_prefill_quant(fw.W_up.quant) &&
+               kernels::is_quant_compiled(fw.W_up.quant);
     };
 
     auto enqueue_tail_h2d = [&](uint64_t host_off, uint64_t bytes, uint32_t ev_idx) -> core::Status {
@@ -3834,13 +3872,13 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
         ain.T                   = T;
         ain.n_kv                = n_kv;
         ain.pos_base            = pos_base;
-        const bool short_kv_fa2 = (T >= 8u && T <= 16u && n_kv <= 192u);
-        ain.max_n_kv_hint       = (T <= 16u) ? spec_.max_ctx : 0u;
+        const uint32_t fa2_bkt  = wmma_fa2_kv_bucket(T, n_kv);
+        ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
+                                      ? wmma_fa2_bucket_hint(fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                      : ((T <= 16u) ? spec_.max_ctx : 0u);
         ain.split_k_override    = gemm_split_k_override_;
-        ain.fa2_splits_override = short_kv_fa2
-                                      ? 1u
-                                      : select_wmma_fa2_splits(
-                                            T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+        ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
+            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
         ain.x_fp8_prequant      = fuse_qkvg ? fused_x_fp8 : nullptr;
@@ -4185,11 +4223,11 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
          grammar_bitmask.size() >= static_cast<size_t>(T_lm) * grammar_mask_words_)
             ? grammar_mask_words_
             : 0u;
-    const bool short_kv_fa2 = (T >= 8u && T <= 16u && n_kv_total <= 192u);
+    const uint32_t fa2_kv_bkt = wmma_fa2_kv_bucket(T, n_kv_total);
     const uint32_t graph_aux =
         (has_grammar ? 1u : 0u) |
         ((grammar_stride_words > 0u) ? 2u : 0u) |
-        (short_kv_fa2 ? 8u : 0u) |
+        wmma_fa2_bucket_bits(fa2_kv_bkt) |
         (use_header_tap_bufs ? 16u : 0u);
     const bool profiling          = roofline_profiler_.is_enabled();
     const bool allow_static_graph =
@@ -4443,7 +4481,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             const bool graph_ok = allow_static_graph;
             const uint32_t seg_aux =
                 (is_tree_verify ? 1u : 0u) |
-                (short_kv_fa2 ? 8u : 0u) |
+                wmma_fa2_bucket_bits(fa2_kv_bkt) |
                 (use_header_tap_bufs ? 16u : 0u);
             const size_t   lm_tok_offset = (T > T_lm) ? static_cast<size_t>(T - T_lm) : 0u;
             const uint32_t vtopk_phase   = static_cast<uint32_t>(2u * schedule_.size() + 1u);
@@ -4525,12 +4563,12 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             ain.T                   = T;
                             ain.n_kv                = n_kv_total;
                             ain.pos_base            = start_pos;
-                            ain.max_n_kv_hint       = spec_.max_ctx;
+                            ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
+                                                          ? wmma_fa2_bucket_hint(fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                                          : spec_.max_ctx;
                             ain.split_k_override    = gemm_split_k_override_;
-                            ain.fa2_splits_override = short_kv_fa2
-                                                          ? 1u
-                                                          : select_wmma_fa2_splits(
-                                                                T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+                            ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
+                                T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
                             ain.lora_hook           = load_cfg_.lora_hook;
                             ain.profiler            = nullptr;
                             const uint32_t attn_phase = static_cast<uint32_t>(2u * s + 1u);
@@ -4812,12 +4850,12 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             ain.T                   = T;
                             ain.n_kv                = n_kv_total;
                             ain.pos_base            = start_pos;
-                            ain.max_n_kv_hint       = (T <= 16u) ? spec_.max_ctx : 0u;
+                            ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
+                                                          ? wmma_fa2_bucket_hint(fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                                          : ((T <= 16u) ? spec_.max_ctx : 0u);
                             ain.split_k_override    = gemm_split_k_override_;
-                            ain.fa2_splits_override = short_kv_fa2
-                                                          ? 1u
-                                                          : select_wmma_fa2_splits(
-                                                                T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+                            ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
+                                T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
                             ain.lora_hook           = load_cfg_.lora_hook;
                             ain.profiler            = rprof;
 
@@ -5220,12 +5258,12 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     ain.T                = T;
                     ain.n_kv             = n_kv_total;
                     ain.pos_base         = start_pos;
-                    ain.max_n_kv_hint       = (T <= 16u) ? spec_.max_ctx : 0u;
+                    ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
+                                                  ? wmma_fa2_bucket_hint(fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                                  : ((T <= 16u) ? spec_.max_ctx : 0u);
                     ain.split_k_override    = gemm_split_k_override_;
-                    ain.fa2_splits_override = short_kv_fa2
-                                                  ? 1u
-                                                  : select_wmma_fa2_splits(
-                                                        T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+                    ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
+                        T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
                     ain.lora_hook           = load_cfg_.lora_hook;
                     ain.profiler         = rprof;
                     const bool fuse_attn_q8 =
@@ -5573,12 +5611,12 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         ain.T                = T;
                         ain.n_kv             = n_kv_total;
                         ain.pos_base         = start_pos;
-                        ain.max_n_kv_hint       = (T <= 16u) ? spec_.max_ctx : 0u;
+                        ain.max_n_kv_hint       = (T >= 8u && T <= 16u)
+                                                      ? wmma_fa2_bucket_hint(fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window)
+                                                      : ((T <= 16u) ? spec_.max_ctx : 0u);
                         ain.split_k_override    = gemm_split_k_override_;
-                        ain.fa2_splits_override = short_kv_fa2
-                                                      ? 1u
-                                                      : select_wmma_fa2_splits(
-                                                            T, rs.kv_assign.q_head_count, spec_.head_dim, spec_.max_ctx);
+                        ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
+                            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
                         ain.lora_hook           = load_cfg_.lora_hook;
                         ain.profiler         = rprof;
                         if (auto lcst = emit_loop_conditioning_before_step(rs, strm, s, T); !lcst.ok()) {
@@ -5590,7 +5628,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         const runtime::GraphKey key{
                             kGraphTagTpSegAttnBase + static_cast<uint32_t>(s),
                             T,
-                            (is_tree_verify ? 1u : 0u) | (short_kv_fa2 ? 8u : 0u)};
+                            (is_tree_verify ? 1u : 0u) | wmma_fa2_bucket_bits(fa2_kv_bkt)};
                         return rs.graph_cache.execute_or_capture(key, tp_world_.stream(r), run_attn);
                     }
                     return run_attn(tp_world_.stream(r));

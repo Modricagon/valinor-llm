@@ -283,11 +283,12 @@ public:
 
 private:
     struct TensorSpan {
-        uint64_t         offset = 0u;
-        uint32_t         rows   = 0u;
-        uint32_t         cols   = 0u;
-        kernels::QuantId quant  = kernels::QuantId::Unknown;
-        bool             present = false;
+        uint64_t         offset      = 0u;
+        uint32_t         rows        = 0u;
+        uint32_t         cols        = 0u;
+        kernels::QuantId quant       = kernels::QuantId::Unknown;
+        float            fp8_w_scale = 1.0f;
+        bool             present     = false;
     };
 
     struct LayerLayout {

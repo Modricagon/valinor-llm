@@ -30,6 +30,14 @@ struct TraitQ4_0 {
         return h;
     }
 
+    __device__ static __forceinline__ TileHeader load_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        TileHeader h{};
+        h.d_f16_u4 = load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr) + lane);
+        return h;
+    }
+
     __device__ static __forceinline__ float get_sb_scale(
         const TileHeader& h,
         uint32_t sb) {
@@ -58,15 +66,23 @@ struct TraitQ4_0 {
         return c;
     }
 
+    __device__ static __forceinline__ Chunk32 load_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        const TileHeader& h,
+        uint32_t lane,
+        uint32_t sb) {
+        Chunk32 c{};
+        const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
+        c.qs = load_u4_nt_dev(payload + sb * 32u + lane);
+        c.d  = get_sb_scale(h, sb);
+        return c;
+    }
+
     __device__ static __forceinline__ void decode_u32_8_f16(
         uint32_t w,
         float d,
         _Float16* out8) {
-        #pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            const int32_t q = static_cast<int32_t>((w >> (4u * i)) & 0x0Fu) - 8;
-            out8[i] = static_cast<_Float16>(static_cast<float>(q) * d);
-        }
+        decode_u32_4bit_8_f16(w, d, -8.0f * d, out8);
     }
 
     __device__ static __forceinline__ void decode_half16_f16(
