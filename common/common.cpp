@@ -1387,7 +1387,18 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         llama_tp_set_model_path(params.model.path.c_str());
         llama_tp_set_buft_overrides(params.tensor_buft_overrides.empty() ? nullptr : params.tensor_buft_overrides.data());
     }
-    llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+    llama_model * model = nullptr;
+    if (params.model.shards.empty()) {
+        model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+    } else {
+        std::vector<const char *> c_paths;
+        const std::vector<std::string> paths = params.model.get_paths();
+        c_paths.reserve(paths.size());
+        for (const auto & p : paths) {
+            c_paths.push_back(p.c_str());
+        }
+        model = llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+    }
     if (model == NULL) {
         return;
     }
