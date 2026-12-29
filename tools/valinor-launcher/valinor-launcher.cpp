@@ -223,6 +223,7 @@ static void register_routes(httplib::Server & svr, ValinorLauncherCore & core) {
 
 static int run_launcher_main(const std::vector<std::string> & args) {
     bool headless         = false;
+    bool autostart        = false;
     bool open_browser     = false;
     bool simulate_no_rocm = false;
     bool self_test        = false;
@@ -237,6 +238,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string & a = args[i];
         if (a == "--headless" || a == "--web")              headless = true;
+        else if (a == "--autostart")                        autostart = true;
         else if (a == "--open-browser")                     open_browser = true;
         else if (a == "--simulate-no-rocm")                 simulate_no_rocm = true;
         else if (a == "--self-test")                        self_test = true;
@@ -252,6 +254,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 "Valinor Launcher (%s, built %s)\n"
                 "Usage: valinor-launcher [options]\n"
                 "  --headless              Run web UI server without native desktop window\n"
+                "  --autostart             Start llama-server with the last saved configuration\n"
                 "  --ui-host <ip>          Bind UI server address (default: 127.0.0.1)\n"
                 "  --ui-port <port>        Bind UI server port (default: auto/ephemeral)\n"
                 "  --open-browser          Open default browser in headless mode\n"
@@ -324,8 +327,28 @@ static int run_launcher_main(const std::vector<std::string> & args) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
+    std::error_code config_ec;
+    const std::filesystem::path config_dir = std::filesystem::u8path(valinor_get_config_dir());
+    const bool has_saved_config =
+        std::filesystem::is_regular_file(config_dir / "launcher.json", config_ec) ||
+        std::filesystem::is_regular_file(config_dir / "launcher.ini", config_ec);
+    if (autostart && !has_saved_config) {
+        std::fprintf(stderr, "[valinor-launcher] --autostart requires a previously saved configuration. Open the launcher normally and select a model first.\n");
+        return 1;
+    }
+
     ValinorLauncherCore core;
     core.init(simulate_no_rocm);
+
+    if (autostart) {
+        json started = core.start_server();
+        if (!started.value("ok", false)) {
+            std::fprintf(stderr, "[valinor-launcher] Autostart failed: %s\n", started.value("error", "unknown error").c_str());
+            core.shutdown();
+            return 1;
+        }
+        std::fprintf(stderr, "[valinor-launcher] Autostarted llama-server with the last saved configuration.\n");
+    }
 
     httplib::Server svr;
     register_routes(svr, core);
