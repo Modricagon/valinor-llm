@@ -6774,6 +6774,87 @@ TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & 
             std::error_code bec;
             std::filesystem::remove_all(bad_dir, bec);
         }
+
+        // Regression: Classic Valinor requests.jsonl (int task/truncated/cancelled, null gen_n/gen_ms)
+        // plus malformed/null/float settings.json must load cleanly with ZERO nlohmann type_error throws!
+        {
+            const auto classic_dir = make_temp_dir("issue3_classic_jsonl_compat");
+            {
+                std::ofstream sf(classic_dir / "settings.json", std::ios::binary | std::ios::trunc);
+                sf << R"({"stream_busy_s":null,"stream_idle_s":"bad","live_window_min":"bad",)"
+                   << R"("log_rows":14.9,"retention_days":1e30,"hardware":1,"resolve_dns":null,"disk_path":null})";
+            }
+            {
+                std::ofstream rf(classic_dir / "requests.jsonl", std::ios::binary | std::ios::trunc);
+                rf << R"({"pid":1001,"task":"native-str","t_start":1766699800.0,"t_end":1766699801.0,"model":"Muse",)"
+                   << R"("prompt_total":10,"reused":0,"prompt_n":10,"prompt_ms":5.0,"gen_n":null,"gen_ms":null,)"
+                   << R"("has_gen_timing":true,"truncated":false,"cancelled":false,"client":"127.0.0.1"})" << "\n";
+                rf << R"({"pid":-1e30,"task":-7,"t_start":1766699900.0,"t_end":1766699905.0,"model":null,)"
+                   << R"("prompt_total":50,"reused":0,"prompt_n":50,"prompt_ms":25.0,"gen_n":5,"gen_ms":100.0,)"
+                   << R"("has_gen_timing":true,"draft_generated":-5,"draft_accepted":"bad","n_tokens":55,)"
+                   << R"("truncated":0,"cancelled":1,"client":null})" << "\n";
+                rf << R"({"pid":1234,"task":23,"t_start":1766700000.0,"t_end":1766700005.0,"model":"Muse",)"
+                   << R"("prompt_total":100,"reused":0,"prompt_n":100,"prompt_ms":50.0,"gen_n":null,"gen_ms":null,)"
+                   << R"("draft_generated":0,"draft_accepted":0,"expert_hits":0,"expert_probes":0,"n_tokens":100,)"
+                   << R"("vision_images":0,"truncated":1,"cancelled":0,"client":"127.0.0.1"})" << "\n";
+            }
+
+            MonitorStoreConfig ccfg = cfg;
+            ccfg.data_dir               = classic_dir;
+            ccfg.max_in_memory_requests = 16u;
+            std::unique_ptr<MonitorStore> classic_store;
+            REQUIRE_NOTHROW(classic_store = std::make_unique<MonitorStore>(ccfg));
+
+            // Malformed/null settings fallbacks + Classic int-as-bool & float-as-int coercions
+            CHECK(classic_store->stream_interval_sec(true) == doctest::Approx(0.25));
+            CHECK(classic_store->stream_interval_sec(false) == doctest::Approx(1.0));
+            CHECK(classic_store->live_window_seconds() == 600u);
+            const auto csnap = classic_store->build_snapshot(ms, false);
+            CHECK(csnap["ui"]["log_rows"].get<int>() == 14);
+            CHECK(csnap["hardware"].is_object());
+
+            // Loaded Classic requests (most recent first)
+            const auto creqs = classic_store->get_requests(10, -1.0);
+            REQUIRE(creqs.size() == 3u);
+
+            // Row 0: Classic Valinor row (task=23 -> "23", truncated=1 -> true, cancelled=0 -> false, gen_n/gen_ms=null)
+            CHECK(creqs[0]["pid"].get<int64_t>() == 1234);
+            CHECK(creqs[0]["task"].get<std::string>() == "23");
+            CHECK(creqs[0]["truncated"].get<int>() == 1);
+            CHECK(creqs[0]["gen_n"].is_null());
+            CHECK(creqs[0]["gen_ms"].is_null());
+            CHECK(creqs[0]["decode_tps"].is_null());
+            CHECK(creqs[0]["prompt_n"].get<uint32_t>() == 100u);
+            CHECK(creqs[0]["prompt_ms"].get<double>() == doctest::Approx(50.0));
+            CHECK(creqs[0]["client"].get<std::string>() == "127.0.0.1");
+
+            // Row 1: negative int task/draft_generated, out-of-range float pid, bad-type draft_accepted, null client
+            CHECK(creqs[1]["pid"].get<int64_t>() == 0);
+            CHECK(creqs[1]["task"].get<std::string>() == "-7");
+            CHECK(creqs[1]["truncated"].get<int>() == 0);
+            CHECK(creqs[1]["gen_n"].get<uint32_t>() == 5u);
+            CHECK(creqs[1]["gen_ms"].get<double>() == doctest::Approx(100.0));
+            CHECK(creqs[1]["draft_generated"].get<uint64_t>() == 0u);
+            CHECK(creqs[1]["draft_accepted"].get<uint64_t>() == 0u);
+            CHECK(creqs[1]["client"].is_null());
+
+            // Row 2: explicit has_gen_timing=true with gen_n/gen_ms=null verifies gen_n==0 & gen_ms==0.0 directly
+            CHECK(creqs[2]["task"].get<std::string>() == "native-str");
+            CHECK(creqs[2]["gen_n"].get<uint32_t>() == 0u);
+            CHECK(creqs[2]["gen_ms"].get<double>() == doctest::Approx(0.0));
+            CHECK(creqs[2]["truncated"].get<int>() == 0);
+
+            // Rollup/totals confirm truncated==1 (row 0), cancelled==1 (row 1), row 0 cancelled==false & has_gen_timing==false
+            const auto cstats = classic_store->get_stats("all");
+            CHECK(cstats["totals"]["requests"].get<int64_t>() == 3);
+            CHECK(cstats["totals"]["truncated"].get<int64_t>() == 1);
+            CHECK(cstats["totals"]["cancelled"].get<int64_t>() == 1);
+            CHECK(cstats["totals"]["tokens"]["generated"].get<int64_t>() == 5);
+            CHECK(cstats["kept"]["retention_days"].get<int>() == 90);
+
+            std::error_code cec;
+            std::filesystem::remove_all(classic_dir, cec);
+        }
     }
 
     // 2. Live HTTP routes (/api/health, /api/snapshot?history=1, /api/stream SSE, /api/requests, /api/summary, /api/stats, /api/settings)

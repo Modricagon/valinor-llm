@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <tuple>
 
@@ -26,6 +27,82 @@ constexpr int64_t kBigPromptTokens = 256;
 double round_nd(double v, int digits) noexcept {
     const double scale = std::pow(10.0, static_cast<double>(digits));
     return std::round(v * scale) / scale;
+}
+
+std::string j_str(const nlohmann::json& j, const char* key, std::string def = {}) {
+    const auto it = j.find(key);
+    if (it == j.end()) {
+        return def;
+    }
+    if (it->is_string()) {
+        return it->get<std::string>();
+    }
+    if (it->is_number_unsigned()) {
+        return std::to_string(it->get<uint64_t>());
+    }
+    if (it->is_number_integer()) {
+        return std::to_string(it->get<int64_t>());
+    }
+    return def;
+}
+
+bool j_bool(const nlohmann::json& j, const char* key, bool def = false) noexcept {
+    const auto it = j.find(key);
+    if (it == j.end()) {
+        return def;
+    }
+    if (it->is_boolean()) {
+        return it->get<bool>();
+    }
+    if (it->is_number_integer()) {
+        return it->get<int64_t>() != 0;
+    }
+    return def;
+}
+
+double j_double(const nlohmann::json& j, const char* key, double def = 0.0) noexcept {
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_number()) {
+        return def;
+    }
+    const double v = it->get<double>();
+    return std::isfinite(v) ? v : def;
+}
+
+int64_t j_i64(const nlohmann::json& j, const char* key, int64_t def = 0) noexcept {
+    const auto it = j.find(key);
+    if (it == j.end()) {
+        return def;
+    }
+    if (it->is_number_integer()) {
+        return it->get<int64_t>();
+    }
+    if (it->is_number()) {
+        const double v = it->get<double>();
+        if (v >= -9223372036854775808.0 && v < 9223372036854775808.0) {
+            return static_cast<int64_t>(v);
+        }
+    }
+    return def;
+}
+
+uint64_t j_u64(const nlohmann::json& j, const char* key, uint64_t def = 0u) noexcept {
+    const auto it = j.find(key);
+    if (it == j.end()) {
+        return def;
+    }
+    if (it->is_number_unsigned()) {
+        return it->get<uint64_t>();
+    }
+    if (it->is_number_integer()) {
+        return static_cast<uint64_t>(std::max<int64_t>(0, it->get<int64_t>()));
+    }
+    return def;
+}
+
+uint32_t j_u32(const nlohmann::json& j, const char* key, uint32_t def = 0u) noexcept {
+    const uint64_t v = j_u64(j, key, static_cast<uint64_t>(def));
+    return static_cast<uint32_t>(std::min<uint64_t>(v, std::numeric_limits<uint32_t>::max()));
 }
 
 int64_t current_process_id() noexcept {
@@ -330,15 +407,18 @@ void MonitorStore::load_from_disk_locked() {
     if (std::ifstream sf(settings_file_); sf.is_open()) {
         const auto sj = nlohmann::json::parse(sf, nullptr, false);
         if (sj.is_object()) {
-            settings_.stream_busy_s   = std::clamp(sj.value("stream_busy_s", settings_.stream_busy_s), 0.1, 5.0);
-            settings_.stream_idle_s   = std::clamp(sj.value("stream_idle_s", settings_.stream_idle_s), 0.25, 10.0);
-            settings_.hardware_s      = std::clamp(sj.value("hardware_s", settings_.hardware_s), 0.5, 60.0);
-            settings_.live_window_min = std::clamp(sj.value("live_window_min", settings_.live_window_min), 1, 60);
-            settings_.log_rows        = std::clamp(sj.value("log_rows", settings_.log_rows), 5, 25);
-            settings_.retention_days  = std::clamp(sj.value("retention_days", settings_.retention_days), 0, 3650);
-            settings_.hardware        = sj.value("hardware", settings_.hardware);
-            settings_.disk_path       = sj.value("disk_path", settings_.disk_path);
-            settings_.resolve_dns     = sj.value("resolve_dns", settings_.resolve_dns);
+            settings_.stream_busy_s   = std::clamp(j_double(sj, "stream_busy_s", settings_.stream_busy_s), 0.1, 5.0);
+            settings_.stream_idle_s   = std::clamp(j_double(sj, "stream_idle_s", settings_.stream_idle_s), 0.25, 10.0);
+            settings_.hardware_s      = std::clamp(j_double(sj, "hardware_s", settings_.hardware_s), 0.5, 60.0);
+            settings_.live_window_min = static_cast<int>(
+                std::clamp<int64_t>(j_i64(sj, "live_window_min", settings_.live_window_min), 1, 60));
+            settings_.log_rows = static_cast<int>(
+                std::clamp<int64_t>(j_i64(sj, "log_rows", settings_.log_rows), 5, 25));
+            settings_.retention_days = static_cast<int>(
+                std::clamp<int64_t>(j_i64(sj, "retention_days", settings_.retention_days), 0, 3650));
+            settings_.hardware    = j_bool(sj, "hardware", settings_.hardware);
+            settings_.disk_path   = j_str(sj, "disk_path", settings_.disk_path);
+            settings_.resolve_dns = j_bool(sj, "resolve_dns", settings_.resolve_dns);
             if (sj.contains("client_names") && sj["client_names"].is_object()) {
                 for (auto it = sj["client_names"].begin(); it != sj["client_names"].end(); ++it) {
                     if (it.value().is_string()) {
@@ -369,31 +449,31 @@ void MonitorStore::load_from_disk_locked() {
                 continue;
             }
             CompletedRequestRecord r{};
-            r.pid               = j.value("pid", int64_t{0});
-            r.task_id           = j.value("task", std::string{});
-            r.t_start           = j.value("t_start", 0.0);
-            r.t_end             = j.value("t_end", 0.0);
-            r.model             = j.value("model", std::string{});
-            r.prompt_total      = j.value("prompt_total", 0u);
-            r.reused            = j.value("reused", 0u);
-            r.prompt_n          = j.value("prompt_n", 0u);
-            r.prompt_ms         = j.value("prompt_ms", 0.0);
-            r.has_prompt_timing = j.value("has_prompt_timing", r.prompt_ms > 0.0);
-            r.gen_n             = j.value("gen_n", 0u);
-            r.gen_ms            = j.value("gen_ms", 0.0);
-            r.has_gen_timing    = j.value("has_gen_timing", r.gen_n > 0u);
-            r.draft_generated   = j.value("draft_generated", uint64_t{0});
-            r.draft_accepted    = j.value("draft_accepted", uint64_t{0});
-            r.expert_hits       = j.value("expert_hits", uint64_t{0});
-            r.expert_probes     = j.value("expert_probes", uint64_t{0});
-            r.n_tokens          = j.value("n_tokens", 0u);
-            r.vision_images     = j.value("vision_images", 0u);
-            r.truncated         = j.value("truncated", false);
-            r.cancelled         = j.value("cancelled", false);
-            r.client.ip         = j.value("client", std::string{});
-            r.client.via        = j.value("via", std::string{});
-            r.client.site       = j.value("site", std::string{});
-            r.client.country    = j.value("country", std::string{});
+            r.pid               = j_i64(j, "pid", 0);
+            r.task_id           = j_str(j, "task", {});
+            r.t_start           = j_double(j, "t_start", 0.0);
+            r.t_end             = j_double(j, "t_end", 0.0);
+            r.model             = j_str(j, "model", {});
+            r.prompt_total      = j_u32(j, "prompt_total", 0u);
+            r.reused            = j_u32(j, "reused", 0u);
+            r.prompt_n          = j_u32(j, "prompt_n", 0u);
+            r.prompt_ms         = j_double(j, "prompt_ms", 0.0);
+            r.has_prompt_timing = j_bool(j, "has_prompt_timing", r.prompt_ms > 0.0);
+            r.gen_n             = j_u32(j, "gen_n", 0u);
+            r.gen_ms            = j_double(j, "gen_ms", 0.0);
+            r.has_gen_timing    = j_bool(j, "has_gen_timing", r.gen_n > 0u);
+            r.draft_generated   = j_u64(j, "draft_generated", 0u);
+            r.draft_accepted    = j_u64(j, "draft_accepted", 0u);
+            r.expert_hits       = j_u64(j, "expert_hits", 0u);
+            r.expert_probes     = j_u64(j, "expert_probes", 0u);
+            r.n_tokens          = j_u32(j, "n_tokens", 0u);
+            r.vision_images     = j_u32(j, "vision_images", 0u);
+            r.truncated         = j_bool(j, "truncated", false);
+            r.cancelled         = j_bool(j, "cancelled", false);
+            r.client.ip         = j_str(j, "client", {});
+            r.client.via        = j_str(j, "via", {});
+            r.client.site       = j_str(j, "site", {});
+            r.client.country    = j_str(j, "country", {});
             requests_.push_back(std::move(r));
             if (requests_.size() > cfg_.max_in_memory_requests) {
                 requests_.pop_front();
@@ -741,7 +821,7 @@ nlohmann::json MonitorStore::build_snapshot(
                 slot_j["client_name"] = cname;
             }
         }
-        const bool is_dec = (slot_j.value("phase", std::string{}) == "decode");
+        const bool is_dec = (j_str(slot_j, "phase") == "decode");
         if (is_dec) {
             any_decode = true;
             if (slot_j["decode_rate"].is_number()) {
@@ -1274,7 +1354,7 @@ core::Result<nlohmann::json> MonitorStore::update_settings(
                 return core::Status::Error(core::ErrorCode::InvalidArgument, k + ": invalid number");
             }
             const double x = v.get<double>();
-            if (x < lo || x > hi) {
+            if (!(x >= lo && x <= hi)) {
                 return core::Status::Error(core::ErrorCode::InvalidArgument, k + ": out of range");
             }
             double& ref = (k == "stream_busy_s") ? next.stream_busy_s
@@ -1289,10 +1369,11 @@ core::Result<nlohmann::json> MonitorStore::update_settings(
             if (!v.is_number_integer()) {
                 return core::Status::Error(core::ErrorCode::InvalidArgument, k + ": invalid integer");
             }
-            const int x = v.get<int>();
-            if (x < lo || x > hi) {
+            const int64_t x64 = v.get<int64_t>();
+            if (x64 < lo || x64 > hi) {
                 return core::Status::Error(core::ErrorCode::InvalidArgument, k + ": out of range");
             }
+            const int x = static_cast<int>(x64);
             int& ref = (k == "live_window_min") ? next.live_window_min
                      : (k == "log_rows") ? next.log_rows : next.retention_days;
             if (ref != x) {
