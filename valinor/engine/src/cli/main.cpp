@@ -18,13 +18,17 @@
 #include "valinor/engine/vocab/tokenizer.hpp"
 
 #include <httplib.h>
+#include <minja/minja.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -32,11 +36,43 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <timeapi.h>
+#endif
 
 namespace {
 
 using namespace valinor;
+
+#if defined(_WIN32)
+class ScopedWinTimerPeriod {
+public:
+    explicit ScopedWinTimerPeriod(UINT period_ms = 1u) noexcept : period_ms_(period_ms) {
+        active_ = (timeBeginPeriod(period_ms_) == TIMERR_NOERROR);
+    }
+    ~ScopedWinTimerPeriod() noexcept {
+        if (active_) {
+            (void)timeEndPeriod(period_ms_);
+        }
+    }
+    ScopedWinTimerPeriod(const ScopedWinTimerPeriod&) = delete;
+    ScopedWinTimerPeriod& operator=(const ScopedWinTimerPeriod&) = delete;
+
+private:
+    UINT period_ms_ = 1u;
+    bool active_    = false;
+};
+#endif
 
 struct CliOptions {
     bool                  show_help         = false;
@@ -89,19 +125,27 @@ struct CliOptions {
     std::optional<uint32_t> spec_prefill_evict;
     std::optional<bool>     spec_skip_prefill_taps;
 
-    // Built-in Benchmark, Roofline Profiler & Live Auto-Tuner flags (WP 1.9)
-    bool                  run_hw_cal            = false;
-    std::filesystem::path hw_cal_json_path;
-    bool                  run_bench             = false;
-    engine::bench::BenchScale bench_scale       = engine::bench::BenchScale::Standard;
-    uint32_t              bench_decode_tokens   = 0u;
-    std::vector<uint32_t> bench_prefill_lens;
-    std::filesystem::path bench_json_path;
-    bool                  profile_roofline      = false;
-    bool                  run_auto_tune         = false;
-    bool                  auto_tune_quick       = false;
-    std::filesystem::path auto_tune_dir;
-    std::filesystem::path auto_tune_json_path;
+    // Built-in Benchmark, Roofline Profiler & Live Auto-Tuner flags (WP 1.9 / Tier 1)
+    bool                    run_hw_cal            = false;
+    std::filesystem::path   hw_cal_json_path;
+    bool                    run_bench             = false;
+    engine::bench::BenchScale bench_scale         = engine::bench::BenchScale::Standard;
+    uint32_t                bench_decode_tokens   = 0u;
+    std::vector<uint32_t>   bench_prefill_lens;
+    std::filesystem::path   bench_json_path;
+    bool                    bench_raw_prompts     = false;
+    bool                    bench_pure_prefill    = false;
+    std::optional<float>    bench_temp;
+    std::optional<uint64_t> bench_seed;
+    std::optional<uint32_t> bench_concurrency;
+    bool                    no_bench_hw_cal       = false;
+    std::filesystem::path   bench_compare_path;
+    double                  bench_max_regress_pct = 2.0;
+    bool                    profile_roofline      = false;
+    bool                    run_auto_tune         = false;
+    bool                    auto_tune_quick       = false;
+    std::filesystem::path   auto_tune_dir;
+    std::filesystem::path   auto_tune_json_path;
 
     // Parity verification flags
     bool                  parity_check      = false;
@@ -178,11 +222,19 @@ void print_usage() {
         << "  --max-top-logprob-diff <f> Max allowed |logprob| diff for top-K logprobs (default: 0.5)\n"
         << "  --hw-cal                   Run live 512 MiB Read-Only vs D2D Copy + 224 MB H2D GPU calibration\n"
         << "  --hw-cal-json <path>       Export GPU hardware calibration JSON\n"
-        << "  --bench                    Run built-in 5-category decode + cold prefill benchmark\n"
-        << "  --bench-quick              Run quick built-in benchmark\n"
+        << "  --bench                    Run built-in 6-category BetterBench-weighted decode + prefill + concurrency benchmark\n"
+        << "  --bench-quick              Run quick built-in benchmark (6 categories, realistic prefill depths)\n"
         << "  --bench-scale <mode>       Benchmark scale: standard | quick | toy\n"
         << "  --bench-decode-tokens <N>  Override generated tokens per benchmark category\n"
-        << "  --bench-prefill-lens <csv> Cold prefill lengths CSV (default: 2048,8192,16384,32768)\n"
+        << "  --bench-prefill-lens <csv> Cold prefill lengths CSV (default: 1656,6024,11984,23648)\n"
+        << "  --bench-raw-prompts        Skip GGUF chat-template prompt wrapping during --bench\n"
+        << "  --bench-pure-prefill       Disable drafter tap capture/restore during --bench cold prefill sweep\n"
+        << "  --bench-temp <f>           Sampling temperature during --bench (default: 0.0 greedy)\n"
+        << "  --bench-seed <u64>         Deterministic Philox RNG seed during --bench (default: 42)\n"
+        << "  --bench-concurrency [N]    Run N-slot x 32-step decode_batch bench (default: 8 for --bench, 0 for quick/toy)\n"
+        << "  --no-bench-hw-cal          Skip startup 512 MiB read-only + 224 MiB H2D ceiling calibration\n"
+        << "  --bench-compare <path>     Compare --bench against baseline JSON and exit 1 on regression\n"
+        << "  --bench-max-regress-pct <f> Max allowed regression % for --bench-compare (default: 2.0)\n"
         << "  --bench-json <path>        Export machine-readable benchmark report JSON\n"
         << "  --profile-roofline         Enable live per-phase GPU/host Roofline Profiler\n"
         << "  --auto-tune                Run live coordinate-descent auto-tuner (0 disk reloads)\n"
@@ -487,6 +539,43 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.bench_json_path = std::filesystem::path(*v);
+        } else if (arg == "--bench-raw-prompts") {
+            opts.bench_raw_prompts = true;
+        } else if (arg == "--bench-pure-prefill") {
+            opts.bench_pure_prefill = true;
+        } else if (arg == "--bench-temp") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.bench_temp = std::stof(std::string(*v));
+        } else if (arg == "--bench-seed") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.bench_seed = std::stoull(std::string(*v));
+        } else if (arg == "--bench-concurrency") {
+            if (i + 1 < argc) {
+                const std::string_view next_sv(argv[i + 1]);
+                const bool is_uint = !next_sv.empty() &&
+                    std::all_of(next_sv.begin(), next_sv.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+                if (is_uint) {
+                    opts.bench_concurrency = static_cast<uint32_t>(std::stoul(std::string(next_sv)));
+                    ++i;
+                } else {
+                    opts.bench_concurrency = 8u;
+                }
+            } else {
+                opts.bench_concurrency = 8u;
+            }
+        } else if (arg == "--no-bench-hw-cal") {
+            opts.no_bench_hw_cal = true;
+        } else if (arg == "--bench-compare") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.run_bench          = true;
+            opts.bench_compare_path = std::filesystem::path(*v);
+        } else if (arg == "--bench-max-regress-pct") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.bench_max_regress_pct = std::stod(std::string(*v));
         } else if (arg == "--profile-roofline") {
             opts.profile_roofline = true;
         } else if (arg == "--auto-tune") {
@@ -802,6 +891,254 @@ engine::kernels::KvDtype map_core_kv_dtype(core::KvDtype dt) noexcept {
     return engine::kernels::KvDtype::F16;
 }
 
+std::string bench_to_lower_ascii(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+std::string bench_preprocess_jinja_template(std::string_view raw) {
+    // 1. Strip HuggingFace {%[-]? generation [-]?%} / {%[-]? endgeneration [-]?%} tags cleanly (zero regex).
+    std::string s1;
+    s1.reserve(raw.size());
+    size_t pos = 0u;
+    while (pos < raw.size()) {
+        const size_t open = raw.find("{%", pos);
+        if (open == std::string_view::npos) {
+            s1.append(raw.substr(pos));
+            break;
+        }
+        const size_t close = raw.find("%}", open + 2u);
+        if (close == std::string_view::npos) {
+            s1.append(raw.substr(pos));
+            break;
+        }
+        std::string_view inner = raw.substr(open + 2u, close - (open + 2u));
+        bool strip_left = false;
+        if (!inner.empty() && inner.front() == '-') {
+            strip_left = true;
+            inner.remove_prefix(1u);
+        }
+        bool strip_right = false;
+        if (!inner.empty() && inner.back() == '-') {
+            strip_right = true;
+            inner.remove_suffix(1u);
+        }
+        while (!inner.empty() && std::isspace(static_cast<unsigned char>(inner.front()))) inner.remove_prefix(1u);
+        while (!inner.empty() && std::isspace(static_cast<unsigned char>(inner.back()))) inner.remove_suffix(1u);
+        if (inner == "generation" || inner == "endgeneration") {
+            std::string_view before = raw.substr(pos, open - pos);
+            if (strip_left) {
+                while (!before.empty() && std::isspace(static_cast<unsigned char>(before.back()))) before.remove_suffix(1u);
+            }
+            s1.append(before);
+            pos = close + 2u;
+            if (strip_right) {
+                while (pos < raw.size() && std::isspace(static_cast<unsigned char>(raw[pos]))) ++pos;
+            }
+            continue;
+        }
+        s1.append(raw.substr(pos, (close + 2u) - pos));
+        pos = close + 2u;
+    }
+
+    // 2. Rewrite `EXPR is [not] sameas (false|true|none)` cleanly via linear scan.
+    struct SameasPat {
+        std::string_view needle;
+        const char*      prefix;
+        const char*      mid;
+        const char*      suffix;
+    };
+    static constexpr SameasPat kPats[] = {
+        {" is not sameas false", "(", " is not boolean or ", ")"},
+        {" is sameas false",     "(", " is boolean and not ", ")"},
+        {" is not sameas true",  "(", " is not boolean or not ", ")"},
+        {" is sameas true",      "(", " is boolean and ", ")"},
+        {" is not sameas none",  "(", " is not none", ")"},
+        {" is sameas none",      "(", " is none", ")"},
+    };
+    std::string cur = std::move(s1);
+    for (const auto& pat : kPats) {
+        std::string next;
+        next.reserve(cur.size() + 32u);
+        size_t p = 0u;
+        while (p < cur.size()) {
+            const size_t hit = cur.find(pat.needle, p);
+            if (hit == std::string::npos) {
+                next.append(cur, p, std::string::npos);
+                break;
+            }
+            size_t expr_end = hit;
+            while (expr_end > p && cur[expr_end - 1u] == ' ') --expr_end;
+            size_t expr_start = expr_end;
+            while (expr_start > p) {
+                const char ch = cur[expr_start - 1u];
+                const unsigned char uch = static_cast<unsigned char>(ch);
+                if (std::isalnum(uch) == 0 && ch != '_' && ch != '.') break;
+                --expr_start;
+            }
+            if (expr_start < expr_end) {
+                next.append(cur, p, expr_start - p);
+                const std::string_view expr(cur.data() + expr_start, expr_end - expr_start);
+                next.append(pat.prefix);
+                next.append(expr);
+                next.append(pat.mid);
+                if (pat.needle.find("none") == std::string_view::npos) {
+                    next.append(expr);
+                }
+                next.append(pat.suffix);
+            } else {
+                next.append(cur, p, hit - p);
+                next.append(pat.needle);
+            }
+            p = hit + pat.needle.size();
+        }
+        cur = std::move(next);
+    }
+    return cur;
+}
+
+engine::bench::PromptFormatFn make_bench_chat_prompt_formatter(const engine::vocab::Tokenizer& tok) {
+    if (tok.chat_template().empty()) {
+        return {};
+    }
+    const std::string bos_str =
+        (tok.bos_token_id() >= 0) ? std::string(tok.token_text(tok.bos_token_id())) : std::string{};
+    const std::string eos_str =
+        (tok.eos_token_id() >= 0) ? std::string(tok.token_text(tok.eos_token_id())) : std::string{};
+
+    std::shared_ptr<minja::TemplateNode> root;
+    try {
+        const std::string processed = bench_preprocess_jinja_template(tok.chat_template());
+        root = minja::Parser::parse(processed, minja::Options{
+            /* .trim_blocks = */ true,
+            /* .lstrip_blocks = */ true,
+            /* .keep_trailing_newline = */ false,
+        });
+    } catch (const std::exception& ex) {
+        std::cerr << "[valinor-engine] warning: failed parsing GGUF chat_template for --bench ("
+                  << ex.what() << "); falling back to raw prompts\n";
+        return {};
+    }
+
+    // Fixed UTC timestamp keeps strftime_now() 100% deterministic across back-to-back A/B runs.
+    constexpr int64_t kBenchDeterministicEpochSec = 1772000000LL;
+    return [root = std::move(root), bos_str, eos_str](
+               std::string_view /*category*/,
+               std::string_view raw_prompt) -> std::string {
+        try {
+            nlohmann::ordered_json vars = nlohmann::ordered_json::object();
+            vars["messages"] = nlohmann::ordered_json::array({
+                {{"role", "user"}, {"content", std::string(raw_prompt)}},
+            });
+            vars["add_generation_prompt"] = true;
+            vars["bos_token"]             = bos_str;
+            vars["eos_token"]             = eos_str;
+
+            auto ctx = minja::Context::make(std::move(vars));
+            ctx->set("replace", minja::Value::callable(
+                [](const std::shared_ptr<minja::Context>&, minja::ArgumentsValue& args) -> minja::Value {
+                    if (args.args.size() < 3u) {
+                        throw std::runtime_error("replace filter requires (text, old, new)");
+                    }
+                    std::string str        = args.args[0].to_str();
+                    const std::string from = args.args[1].to_str();
+                    const std::string to   = args.args[2].to_str();
+                    int64_t max_repl       = -1;
+                    if (args.args.size() >= 4u && !args.args[3].is_null()) {
+                        max_repl = args.args[3].get<int64_t>();
+                    }
+                    if (from.empty()) return minja::Value(str);
+                    size_t p = 0u;
+                    while ((p = str.find(from, p)) != std::string::npos) {
+                        if (max_repl == 0) break;
+                        str.replace(p, from.size(), to);
+                        p += to.size();
+                        if (max_repl > 0) --max_repl;
+                    }
+                    return minja::Value(str);
+                }));
+            ctx->set("unique", minja::Value::callable(
+                [](const std::shared_ptr<minja::Context>&, minja::ArgumentsValue& args) -> minja::Value {
+                    if (args.args.empty() || !args.args[0].is_array()) {
+                        throw std::runtime_error("unique: iterable required");
+                    }
+                    const auto& items = args.args[0];
+                    const bool case_sensitive =
+                        args.has_named("case_sensitive") && args.get_named("case_sensitive").to_bool();
+                    std::unordered_set<std::string> seen;
+                    auto result = minja::Value::array();
+                    for (size_t i = 0u, n = items.size(); i < n; ++i) {
+                        const auto& item = items.at(i);
+                        std::string key  = item.is_string() ? item.get<std::string>() : item.dump();
+                        if (!case_sensitive && item.is_string()) key = bench_to_lower_ascii(key);
+                        if (seen.insert(key).second) result.push_back(item);
+                    }
+                    return result;
+                }));
+            ctx->set("sort", minja::Value::callable(
+                [](const std::shared_ptr<minja::Context>&, minja::ArgumentsValue& args) -> minja::Value {
+                    if (args.args.empty() || !args.args[0].is_array()) {
+                        throw std::runtime_error("sort: iterable required");
+                    }
+                    const auto& items = args.args[0];
+                    const bool reverse =
+                        args.has_named("reverse") && args.get_named("reverse").to_bool();
+                    const bool case_sensitive =
+                        args.has_named("case_sensitive") && args.get_named("case_sensitive").to_bool();
+                    std::string attr;
+                    if (args.has_named("attribute") && args.get_named("attribute").is_string()) {
+                        attr = args.get_named("attribute").get<std::string>();
+                    }
+                    struct Entry {
+                        minja::Value val;
+                        std::string  key;
+                    };
+                    std::vector<Entry> vec;
+                    vec.reserve(items.size());
+                    for (size_t i = 0u, n = items.size(); i < n; ++i) {
+                        minja::Value item = items.at(i);
+                        minja::Value k    = attr.empty() ? item : item.get(minja::Value(attr));
+                        std::string ks    = k.to_str();
+                        if (!case_sensitive) ks = bench_to_lower_ascii(ks);
+                        vec.push_back(Entry{item, std::move(ks)});
+                    }
+                    std::stable_sort(vec.begin(), vec.end(), [&](const Entry& a, const Entry& b) {
+                        return reverse ? (a.key > b.key) : (a.key < b.key);
+                    });
+                    auto result = minja::Value::array();
+                    for (auto& e : vec) result.push_back(std::move(e.val));
+                    return result;
+                }));
+            ctx->set("strftime_now", minja::Value::callable(
+                [](const std::shared_ptr<minja::Context>&, minja::ArgumentsValue& args) -> minja::Value {
+                    const std::string fmt =
+                        (!args.args.empty() && args.args[0].is_string())
+                            ? args.args[0].get<std::string>()
+                            : std::string("%Y-%m-%d");
+                    const std::time_t tt = static_cast<std::time_t>(kBenchDeterministicEpochSec);
+                    std::tm tm_buf{};
+#if defined(_WIN32)
+                    gmtime_s(&tm_buf, &tt);
+#else
+                    gmtime_r(&tt, &tm_buf);
+#endif
+                    char out[256]{};
+                    const size_t n = std::strftime(out, sizeof(out), fmt.c_str(), &tm_buf);
+                    return minja::Value(std::string(out, n));
+                }));
+            return root->render(ctx);
+        } catch (const std::exception& ex) {
+            std::cerr << "[valinor-engine] warning: chat_template render failed during --bench ("
+                      << ex.what() << "); falling back to raw prompt\n";
+            return {};
+        }
+    };
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -820,6 +1157,10 @@ int main(int argc, char** argv) {
     if (opts.auto_dry_run) {
         return run_autopilot_dry_run(opts, raw_args);
     }
+
+#if defined(_WIN32)
+    ScopedWinTimerPeriod win_timer_guard(1u);
+#endif
 
     if (opts.run_hw_cal) {
         auto cal_devs = engine::runtime::query_hip_device_info();
@@ -999,6 +1340,26 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Validate --bench-compare baseline JSON early (fail fast before 30B model load!)
+    std::optional<engine::bench::BenchReport> compare_baseline;
+    if (!opts.bench_compare_path.empty()) {
+        auto bl = engine::bench::load_bench_report_json(opts.bench_compare_path);
+        if (!bl.ok()) {
+            std::cerr << "[valinor-engine] failed loading --bench-compare baseline '"
+                      << opts.bench_compare_path.string() << "': " << bl.status().to_string() << "\n";
+            return 1;
+        }
+        compare_baseline = std::move(bl.value());
+    }
+
+    const uint32_t resolved_bench_concurrency = opts.run_bench
+        ? opts.bench_concurrency.value_or(engine::bench::resolve_default_concurrency(opts.bench_scale))
+        : 0u;
+    if (resolved_bench_concurrency > 1u) {
+        lcfg.max_parallel_slots = std::clamp<uint32_t>(
+            resolved_bench_concurrency, 1u, engine::runtime::kMaxParallelSlots);
+    }
+
     auto model_sum = core::read_gguf_summary(opts.model_path);
     std::optional<core::AutopilotPlan> active_plan;
     bool resolved_host_drafter_fc = false;
@@ -1021,6 +1382,9 @@ int main(int argc, char** argv) {
             inp.hw         = std::move(hw_res.value());
             inp.model      = model_sum.value();
             inp.overrides  = core::parse_user_overrides(raw_args, env);
+            if (lcfg.max_parallel_slots > 1u) {
+                inp.overrides.parallel_slots = static_cast<int32_t>(lcfg.max_parallel_slots);
+            }
             inp.config_dir = opts.auto_tune_dir.empty() ? core::default_config_dir(env) : opts.auto_tune_dir;
             if (!opts.draft_path.empty()) {
                 if (auto draft_sum = core::read_gguf_summary(opts.draft_path); draft_sum.ok()) {
@@ -1501,10 +1865,6 @@ int main(int argc, char** argv) {
     }
 
     if (opts.run_bench) {
-        if (muse == nullptr) {
-            std::cerr << "[valinor-engine] --bench currently requires MuseGlimmerRunner\n";
-            return 1;
-        }
         std::optional<engine::vocab::Tokenizer> tok_opt;
         if (auto tr = engine::vocab::Tokenizer::load_from_gguf_path(opts.model_path); tr.ok()) {
             tok_opt.emplace(std::move(tr.value()));
@@ -1513,7 +1873,7 @@ int main(int argc, char** argv) {
         std::string gpu_label;
         for (const auto& d : devs.value()) {
             if (d.device_id == device_id) {
-                gpu_label = std::to_string(muse->world_size()) + "x " + d.name + " (" + d.gcn_arch_name + ")";
+                gpu_label = std::to_string(runner->world_size()) + "x " + d.name + " (" + d.gcn_arch_name + ")";
                 break;
             }
         }
@@ -1531,24 +1891,90 @@ int main(int argc, char** argv) {
         }
 
         engine::bench::BenchConfig bcfg{};
-        bcfg.scale                  = opts.bench_scale;
-        bcfg.decode_tokens_override = opts.bench_decode_tokens;
-        bcfg.prefill_lengths        = opts.bench_prefill_lens;
-        bcfg.profile_roofline       = opts.profile_roofline;
-        bcfg.hardware_label         = gpu_label;
-        bcfg.quant_label            = quant_label;
-        bcfg.drafter_label          = drafter_label;
+        bcfg.scale                    = opts.bench_scale;
+        bcfg.decode_tokens_override   = opts.bench_decode_tokens;
+        bcfg.prefill_lengths          = opts.bench_prefill_lens;
+        bcfg.profile_roofline         = opts.profile_roofline;
+        bcfg.raw_prompts              = opts.bench_raw_prompts;
+        bcfg.pure_prefill             = opts.bench_pure_prefill;
+        bcfg.temperature              = opts.bench_temp.value_or(0.0f);
+        bcfg.seed                     = opts.bench_seed.value_or(opts.seed);
+        bcfg.concurrency              = resolved_bench_concurrency;
+        // CLI runs ~0.3s 512 MiB read-only + 224 MiB H2D calibration cleanly after releasing model VRAM
+        // so tight 16 GiB WDDM GPUs never incur pre-load CLR pool bloat or post-load OOM!
+        bcfg.auto_hw_cal              = false;
+        bcfg.hardware_label           = gpu_label;
+        bcfg.quant_label              = quant_label;
+        bcfg.drafter_label            = drafter_label;
+        if (!opts.bench_raw_prompts && tok_opt.has_value()) {
+            bcfg.prompt_formatter = make_bench_chat_prompt_formatter(*tok_opt);
+        }
 
-        auto bres = engine::bench::run_benchmark(*muse, tok_opt ? &(*tok_opt) : nullptr, bcfg);
+        auto bres = engine::bench::run_benchmark(*runner, tok_opt ? &(*tok_opt) : nullptr, bcfg);
         if (!bres.ok()) {
             std::cerr << "[valinor-engine] --bench failed: " << bres.status().to_string() << "\n";
             return 1;
         }
-        std::cout << engine::bench::format_bench_report_text(bres.value()) << "\n";
-        std::cout << engine::bench::format_bench_report_markdown(bres.value()) << "\n";
+        auto report = std::move(bres.value());
+
+        if (!opts.no_bench_hw_cal && opts.bench_scale != engine::bench::BenchScale::Toy) {
+            std::vector<int> cal_dev_ids;
+            if (!lcfg.world.ranks.empty()) {
+                for (const auto& rk : lcfg.world.ranks) {
+                    if (std::find(cal_dev_ids.begin(), cal_dev_ids.end(), rk.device_id) == cal_dev_ids.end()) {
+                        cal_dev_ids.push_back(rk.device_id);
+                    }
+                }
+            } else {
+                cal_dev_ids.push_back(device_id);
+            }
+            // Release model + drafter VRAM cleanly in strict reverse dependency order before 2x512 MiB cal.
+            runner->set_drafter(nullptr);
+            composite_drafter.reset();
+            dflash_drafter.reset();
+            suffix_drafter.reset();
+            grammar_matcher.reset();
+            grammar_cache.reset();
+            runner.reset();
+
+            double cal_read_gbps = 0.0;
+            double cal_h2d_gbps  = 0.0;
+            for (int cdev : cal_dev_ids) {
+                auto bw_res = engine::runtime::measure_gpu_bandwidth_512_mib(cdev, 2u, 5u);
+                if (bw_res.ok()) {
+                    cal_read_gbps += bw_res.value().read_only_512_mib_gbps;
+                    if (cal_h2d_gbps <= 0.0) {
+                        cal_h2d_gbps = bw_res.value().pcie_h2d_224_mib_gbps;
+                    }
+                } else {
+                    std::cerr << "[valinor-engine] warning: --bench hw-cal on GPU " << cdev
+                              << " skipped (" << bw_res.status().to_string() << ")\n";
+                }
+            }
+            if (cal_read_gbps > 0.0) {
+                engine::bench::apply_calibrated_bandwidth(report, cal_read_gbps, cal_h2d_gbps);
+                std::cerr << "[valinor-engine] --bench hw-cal: read_only=" << cal_read_gbps
+                          << " GB/s (" << cal_dev_ids.size() << " GPU(s)), pcie_h2d="
+                          << cal_h2d_gbps << " GB/s\n";
+            }
+        }
+
+        std::cout << engine::bench::format_bench_report_text(report) << "\n";
+        std::cout << engine::bench::format_bench_report_markdown(report) << "\n";
         if (!opts.bench_json_path.empty()) {
-            if (auto st = engine::bench::save_bench_report_json(opts.bench_json_path, bres.value()); !st.ok()) {
+            if (auto st = engine::bench::save_bench_report_json(opts.bench_json_path, report); !st.ok()) {
                 std::cerr << "[valinor-engine] failed saving --bench-json: " << st.to_string() << "\n";
+                return 1;
+            }
+        }
+        if (compare_baseline.has_value()) {
+            const auto cmp = engine::bench::compare_bench_reports(
+                *compare_baseline, report, opts.bench_max_regress_pct);
+            std::cout << engine::bench::format_bench_comparison_table(cmp) << "\n";
+            if (!cmp.passed) {
+                std::cerr << "[valinor-engine] --bench-compare FAILED ("
+                          << cmp.regressions.size() << " regression(s) > "
+                          << cmp.max_regress_pct << "%)\n";
                 return 1;
             }
         }

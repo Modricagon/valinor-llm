@@ -7744,22 +7744,30 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_header_step(
     return out;
 }
 
-core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
-    uint32_t seq_id,
-    int32_t anchor_token,
-    const SamplingConfig& sampling,
-    std::span<const int32_t> history_tokens) {
-    if (!loaded_) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseGlimmerRunner not loaded");
+namespace {
+struct ScopedFcStageReset {
+    IDrafter* d      = nullptr;
+    bool      active = false;
+    ~ScopedFcStageReset() noexcept {
+        if (active && d != nullptr) {
+            d->set_fc_staged_ready(false);
+        }
     }
-    if (drafter_ == nullptr) {
-        return core::Status::Error(core::ErrorCode::InvalidArgument, "speculative_step requires attached IDrafter");
-    }
+};
+} // namespace
 
-    runtime::HotLoopGuard hot_guard;
+core::Status MuseGlimmerRunner::flush_deferred_drafter_work(uint32_t seq_id) {
+    return flush_deferred_drafter_work_impl(seq_id, /*sync_stream=*/true);
+}
+
+core::Status MuseGlimmerRunner::flush_deferred_drafter_work_impl(uint32_t seq_id, bool sync_stream) {
+    if (!loaded_ || drafter_ == nullptr) {
+        return core::Status::Ok();
+    }
+    bool did_work = false;
 
     // 0a. Deferred drafter restoration & final-chunk prompt tap ingestion (moved out of prefill() TTFT!):
-    //     Runs lazily on the very first speculative_step() AFTER visible token #0 has already streamed!
+    //     Runs lazily on the very first speculative_step() (or explicitly when benchmarking full prefill+restore).
     if (pending_drafter_restore_ || drafter_->is_evicted()) {
         for (auto& rs : ranks_) {
             if (!rs.overflow_ffn_meta.empty()) {
@@ -7771,6 +7779,7 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
             return st;
         }
         pending_drafter_restore_ = false;
+        did_work = true;
     }
     bool staged_fc_for_pending = false;
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
@@ -7799,17 +7808,10 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
         }
         drafter_->set_fc_staged_ready(true);
         staged_fc_for_pending = true;
+        did_work = true;
     }
 #endif
-    struct ScopedFcStageReset {
-        IDrafter* d      = nullptr;
-        bool      active = false;
-        ~ScopedFcStageReset() noexcept {
-            if (active && d != nullptr) {
-                d->set_fc_staged_ready(false);
-            }
-        }
-    } pending_fc_guard{drafter_, staged_fc_for_pending};
+    ScopedFcStageReset pending_fc_guard{drafter_, staged_fc_for_pending};
 
     if (pending_prefill_tap_tokens_ > 0u) {
         const uint32_t tap_toks = pending_prefill_tap_tokens_;
@@ -7831,6 +7833,7 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
                     nullptr); !st.ok()) {
                 return st;
             }
+            did_work = true;
         }
     }
     // 0b. Immediately follow prefill taps with any deferred pre-TTFT header-step taps in exact order!
@@ -7851,6 +7854,7 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
                         hdr_sl.data()); !st.ok()) {
                     return st;
                 }
+                did_work = true;
             }
             if (auto st = drafter_->commit_accepted(
                     std::span<const int32_t>(hdr_tok.data(), hdr_cnt),
@@ -7873,6 +7877,36 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
             }
         }
 #endif
+    }
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (did_work && sync_stream && tp_world_.stream(0).valid()) {
+        if (auto st = tp_world_.stream(0).synchronize(); !st.ok()) {
+            return st;
+        }
+    }
+#else
+    (void)did_work;
+    (void)sync_stream;
+#endif
+    return core::Status::Ok();
+}
+
+core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
+    uint32_t seq_id,
+    int32_t anchor_token,
+    const SamplingConfig& sampling,
+    std::span<const int32_t> history_tokens) {
+    if (!loaded_) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseGlimmerRunner not loaded");
+    }
+    if (drafter_ == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "speculative_step requires attached IDrafter");
+    }
+
+    runtime::HotLoopGuard hot_guard;
+
+    if (auto st = flush_deferred_drafter_work_impl(seq_id, /*sync_stream=*/false); !st.ok()) {
+        return st;
     }
 
     // 0. DENSE_HOST_STREAM AsyncStaging optimization: overlap initial overflow FFN H2D DMA on the

@@ -109,14 +109,15 @@ public:
 
     // Live Roofline Profiler & Auto-Tune live controls (WP 1.9 — zero overhead when disabled)
     void set_profile_roofline(bool enabled) override;
-    [[nodiscard]] bool                           profile_roofline_enabled() const noexcept { return roofline_profiler_.is_enabled(); }
+    [[nodiscard]] bool                           profile_roofline_enabled() const noexcept override { return roofline_profiler_.is_enabled(); }
     [[nodiscard]] bench::RooflineProfiler&       roofline_profiler() noexcept { return roofline_profiler_; }
     [[nodiscard]] const bench::RooflineProfiler& roofline_profiler() const noexcept { return roofline_profiler_; }
+    [[nodiscard]] bench::RooflineProfiler*       roofline_profiler_ptr() noexcept override { return &roofline_profiler_; }
     void reset_roofline_profile() noexcept override { roofline_profiler_.reset(); }
-    void set_dma_timing_enabled(bool enabled) noexcept { dma_timing_enabled_ = enabled; }
-    [[nodiscard]] bool dma_timing_enabled() const noexcept { return dma_timing_enabled_; }
-    void reset_dma_timing() noexcept;
-    void flush_dma_timing(bool wait_all = false) noexcept;
+    void set_dma_timing_enabled(bool enabled) noexcept override { dma_timing_enabled_ = enabled; }
+    [[nodiscard]] bool dma_timing_enabled() const noexcept override { return dma_timing_enabled_; }
+    void reset_dma_timing() noexcept override;
+    void flush_dma_timing(bool wait_all = false) noexcept override;
     [[nodiscard]] std::optional<bench::RooflineSnapshot> roofline_snapshot() const override {
         const auto snap = roofline_profiler_.snapshot();
         if (snap.enabled || snap.total_ms > 0.0) {
@@ -129,8 +130,10 @@ public:
     [[nodiscard]] uint32_t gemm_split_k_override() const noexcept { return gemm_split_k_override_; }
     void set_tp_q8_prefill_threshold(uint32_t threshold) noexcept { tp_q8_prefill_threshold_ = threshold; }
     [[nodiscard]] uint32_t tp_q8_prefill_threshold() const noexcept { return tp_q8_prefill_threshold_; }
-    [[nodiscard]] uint64_t total_active_weight_bytes() const noexcept { return total_active_weight_bytes_; }
-    [[nodiscard]] double   peak_gddr_bandwidth_gbps() const noexcept { return roofline_profiler_.peak_gddr_gbps(); }
+    [[nodiscard]] uint64_t total_active_weight_bytes() const noexcept override { return total_active_weight_bytes_; }
+    [[nodiscard]] double   peak_gddr_bandwidth_gbps() const noexcept override { return roofline_profiler_.peak_gddr_gbps(); }
+    void set_peak_gddr_bandwidth_gbps(double gbps) noexcept override { roofline_profiler_.set_peak_gddr_gbps(gbps); }
+    [[nodiscard]] uint32_t max_parallel_slots() const noexcept override { return max_parallel_slots_; }
     [[nodiscard]] const EngineLoadConfig& load_config() const noexcept { return load_cfg_; }
 
     // Speculative decoding, XGrammar & DynamicPool integration (WP 1.7)
@@ -141,9 +144,9 @@ public:
     void set_grammar_matcher(spec::GrammarMatcher* grammar) noexcept { grammar_matcher_ = grammar; }
     void set_tree_config(const TreeConfig& cfg) noexcept override { tree_cfg_ = cfg; }
 
-    [[nodiscard]] IDrafter*             drafter() const noexcept { return drafter_; }
+    [[nodiscard]] IDrafter*             drafter() const noexcept override { return drafter_; }
     [[nodiscard]] spec::GrammarMatcher* grammar_matcher() const noexcept { return grammar_matcher_; }
-    [[nodiscard]] const TreeConfig&     tree_config() const noexcept { return tree_cfg_; }
+    [[nodiscard]] const TreeConfig&     tree_config() const noexcept override { return tree_cfg_; }
     [[nodiscard]] uint32_t              pending_prefill_tap_tokens() const noexcept { return pending_prefill_tap_tokens_; }
     [[nodiscard]] uint32_t              pending_header_tap_count() const noexcept { return pending_header_tap_count_; }
     [[nodiscard]] bool                  pending_drafter_restore() const noexcept { return pending_drafter_restore_; }
@@ -170,7 +173,7 @@ public:
     [[nodiscard]] uint32_t                     shared_lm_head_vocab_offset(uint32_t rank) const noexcept {
         return ranks_.at(rank).lm_head.config().vocab_offset;
     }
-    [[nodiscard]] int                          rank_device_id(uint32_t rank) const noexcept {
+    [[nodiscard]] int                          rank_device_id(uint32_t rank) const noexcept override {
         return ranks_.at(rank).device_id;
     }
     [[nodiscard]] const kernels::WeightTensor& shared_token_embd(uint32_t rank) const noexcept;
@@ -207,6 +210,8 @@ public:
                    : 0u;
     }
 
+    [[nodiscard]] core::Status flush_deferred_drafter_work(uint32_t seq_id) override;
+
     // Executes one complete speculative step inside HotLoopGuard:
     //   propose_tree -> optional XGrammar tree mask -> verify_tree(T=16 static HIP Graph) ->
     //   skip/invoke k_kv_compact_tail -> ingest_taps -> commit_accepted.
@@ -214,7 +219,7 @@ public:
         uint32_t seq_id,
         int32_t anchor_token,
         const SamplingConfig& sampling,
-        std::span<const int32_t> history_tokens = {});
+        std::span<const int32_t> history_tokens = {}) override;
 
     // Lightweight zero-drafter pre-TTFT speculative verification for hidden parser headers:
     // verifies `header_tree` in ONE compact target pass while keeping deferred prefill taps
@@ -648,6 +653,8 @@ private:
     uint32_t                                    tp_q8_prefill_threshold_  = 64u;
     uint64_t                                    total_active_weight_bytes_ = 0u;
     std::vector<uint32_t>                       grammar_mask_scratch_;
+    [[nodiscard]] core::Status flush_deferred_drafter_work_impl(uint32_t seq_id, bool sync_stream);
+
     void clear_pending_taps() noexcept {
         pending_prefill_tap_tokens_    = 0u;
         pending_prefill_tap_seq_id_    = 0u;

@@ -149,7 +149,8 @@ TEST_CASE("WP1.9 E2E: valinor-engine --bench --bench-quick --profile-roofline on
     const auto j = nlohmann::json::parse(read_text_file(json_out));
     CHECK(j.at("engine").get<std::string>() == "valinor-native");
     CHECK(j.at("speculative_active").get<bool>());
-    REQUIRE(j.at("categories").size() == 5u);
+    CHECK(j.at("bench_wall_ms").get<double>() > 0.0);
+    REQUIRE(j.at("categories").size() == 6u);
     for (const auto& cat : j.at("categories")) {
         CHECK(cat.at("generated_tokens").get<uint32_t>() > 0u);
         CHECK(cat.at("decode_tok_s").get<double>() > 0.0);
@@ -397,4 +398,154 @@ TEST_CASE("WP1.9 E2E: Server Live /dev/reconfigure profile_roofline & /api/snaps
 
     http->stop();
     scheduler->stop();
+}
+
+// ===========================================================================
+// 4. WP-B1 Tier 1 E2E: Concurrency, Pure-Prefill, Temp/Seed, PromptFormatFn & --bench-compare
+// ===========================================================================
+TEST_CASE("WP-B1 E2E: Tier 1 Concurrency, Pure-Prefill, Sampling, PromptFormatFn & --bench-compare Pass/Fail") {
+    const auto toy          = build_toy_muse_and_dflash2("wpb1_tier1");
+    const auto base_json    = toy.dir / "base.json";
+    const auto faster_json  = toy.dir / "faster_base.json";
+    const auto out_base     = toy.dir / "out_base.txt";
+    const auto out_pass     = toy.dir / "out_pass.txt";
+    const auto out_fail     = toy.dir / "out_fail.txt";
+
+    const std::filesystem::path bin(VALINOR_ENGINE_BIN_PATH);
+    REQUIRE(std::filesystem::exists(bin));
+
+    // 1. CLI run with concurrency=2, pure-prefill, raw-prompts, temp=0.7, seed=123, no-bench-hw-cal
+    const std::string cmd_base =
+        quote_arg(bin) +
+        " -m " + quote_arg(toy.model_path) +
+        " -md " + quote_arg(toy.draft_path) +
+        " --ctx 256" +
+        " --bench-scale toy" +
+        " --bench-prefill-lens 32,64" +
+        " --bench-concurrency 2" +
+        " --bench-raw-prompts" +
+        " --bench-pure-prefill" +
+        " --bench-temp 0.7 --bench-seed 123" +
+        " --no-bench-hw-cal" +
+        " --bench-json " + quote_arg(base_json) +
+        " > " + quote_arg(out_base) + " 2>&1";
+    const int rc_base = run_cli_cmd(cmd_base);
+    REQUIRE_MESSAGE(rc_base == 0, "WP-B1 toy base run failed (rc=" << rc_base << "):\n" << read_text_file(out_base));
+
+    auto parsed_base = parse_bench_report_json(read_text_file(base_json));
+    REQUIRE_MESSAGE(parsed_base.ok(), parsed_base.status().to_string());
+    const auto& br = parsed_base.value();
+    CHECK(br.categories.size() == 6u);
+    CHECK(br.pure_prefill);
+    CHECK_FALSE(br.chat_template_applied);
+    CHECK(br.temperature == doctest::Approx(0.7f));
+    CHECK(br.seed == 123u);
+    REQUIRE(br.concurrency.has_value());
+    CHECK(br.concurrency->n_slots == 2u);
+    CHECK(br.concurrency->steps > 0u);
+    CHECK(br.concurrency->generated_tokens == br.concurrency->n_slots * br.concurrency->steps);
+    CHECK(br.concurrency->aggregate_tok_s > 0.0);
+
+    // 2. --bench-compare PASS against baseline (generous tolerance for <5ms toy jitter)
+    const std::string cmd_pass =
+        quote_arg(bin) +
+        " -m " + quote_arg(toy.model_path) +
+        " -md " + quote_arg(toy.draft_path) +
+        " --ctx 256" +
+        " --bench-scale toy" +
+        " --bench-prefill-lens 32,64" +
+        " --bench-concurrency 2" +
+        " --bench-pure-prefill" +
+        " --no-bench-hw-cal" +
+        " --bench-compare " + quote_arg(base_json) +
+        " --bench-max-regress-pct 500.0" +
+        " > " + quote_arg(out_pass) + " 2>&1";
+    const int rc_pass = run_cli_cmd(cmd_pass);
+    const std::string pass_txt = read_text_file(out_pass);
+    REQUIRE_MESSAGE(rc_pass == 0, "--bench-compare expected PASS (rc=" << rc_pass << "):\n" << pass_txt);
+    CHECK(pass_txt.find("VERDICT: PASS") != std::string::npos);
+
+    // 3. --bench-compare FAIL against synthetic 10x-faster baseline (guarantees >2% regression -> exit 1!)
+    BenchReport synthetic_fast = br;
+    synthetic_fast.summary.update_p50_ms         *= 0.1;
+    synthetic_fast.summary.weighted_decode_tok_s *= 10.0;
+    for (auto& p : synthetic_fast.prefill) {
+        p.prefill_tok_s *= 10.0;
+    }
+    REQUIRE(save_bench_report_json(faster_json, synthetic_fast).ok());
+
+    const std::string cmd_fail =
+        quote_arg(bin) +
+        " -m " + quote_arg(toy.model_path) +
+        " -md " + quote_arg(toy.draft_path) +
+        " --ctx 256" +
+        " --bench-scale toy" +
+        " --bench-prefill-lens 32,64" +
+        " --bench-pure-prefill" +
+        " --no-bench-hw-cal" +
+        " --bench-compare " + quote_arg(faster_json) +
+        " --bench-max-regress-pct 2.0" +
+        " > " + quote_arg(out_fail) + " 2>&1";
+    const int rc_fail = run_cli_cmd(cmd_fail);
+    const std::string fail_txt = read_text_file(out_fail);
+    CHECK(rc_fail != 0);
+    CHECK(fail_txt.find("REGRESS") != std::string::npos);
+    CHECK(fail_txt.find("VERDICT: FAIL") != std::string::npos);
+
+    // 4. Direct C++ IModelRunner& call exercising PromptFormatFn callback vs raw_prompts toggle
+    auto devs = query_hip_device_info();
+    REQUIRE(devs.ok());
+    auto pref = select_preferred_hip_device(devs.value());
+    REQUIRE(pref.ok());
+    const int dev_id = pref.value();
+    GpuArch arch = GpuArch::Unknown;
+    for (const auto& d : devs.value()) {
+        if (d.device_id == dev_id) {
+            arch = d.arch;
+            break;
+        }
+    }
+    auto runner_res = ModelRegistry::global().create_for_gguf(toy.model_path);
+    REQUIRE(runner_res.ok());
+    std::unique_ptr<IModelRunner> irunner = std::move(runner_res.value());
+    EngineLoadConfig lcfg{};
+    lcfg.model_path         = toy.model_path;
+    lcfg.world              = WorldConfig::single_gpu(dev_id, arch);
+    lcfg.max_ctx            = 256u;
+    lcfg.max_parallel_slots = 2u;
+    lcfg.enable_graphs      = true;
+    REQUIRE(irunner->load(lcfg).ok());
+
+    auto tok_res = vocab::Tokenizer::load_from_gguf_path(toy.model_path);
+    REQUIRE(tok_res.ok());
+
+    uint32_t format_calls = 0u;
+    BenchConfig bcfg{};
+    bcfg.scale             = BenchScale::Toy;
+    bcfg.prefill_lengths   = {32u};
+    bcfg.concurrency       = 2u;
+    bcfg.concurrency_steps = 4u;
+    bcfg.auto_hw_cal       = false;
+    bcfg.raw_prompts       = false;
+    bcfg.prompt_formatter  = [&](std::string_view /*cat*/, std::string_view raw) -> std::string {
+        ++format_calls;
+        return "<|im_start|>user\n" + std::string(raw) + "<|im_end|>\n<|im_start|>assistant\n";
+    };
+    auto r1 = run_benchmark(*irunner, &tok_res.value(), bcfg);
+    REQUIRE_MESSAGE(r1.ok(), r1.status().to_string());
+    CHECK(format_calls == 6u);
+    CHECK(r1.value().chat_template_applied);
+    REQUIRE(r1.value().concurrency.has_value());
+    CHECK(r1.value().concurrency->n_slots == 2u);
+    CHECK(r1.value().concurrency->generated_tokens == 8u);
+
+    // Setting raw_prompts=true skips prompt_formatter completely
+    format_calls     = 0u;
+    bcfg.raw_prompts = true;
+    bcfg.concurrency = 0u;
+    auto r2 = run_benchmark(*irunner, &tok_res.value(), bcfg);
+    REQUIRE_MESSAGE(r2.ok(), r2.status().to_string());
+    CHECK(format_calls == 0u);
+    CHECK_FALSE(r2.value().chat_template_applied);
+    CHECK_FALSE(r2.value().concurrency.has_value());
 }

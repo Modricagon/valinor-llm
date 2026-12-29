@@ -312,31 +312,43 @@ TEST_CASE("WP1.9 CPU: BenchRunner Prompts, Scales, Clamping & Weighted Summary")
     CHECK_FALSE(parse_bench_scale("invalid").has_value());
 
     const auto prompts = builtin_bench_prompts();
-    REQUIRE(prompts.size() == 5u);
+    REQUIRE(prompts.size() == 6u);
     CHECK(prompts[0].category == "code");
-    CHECK(prompts[1].category == "math");
-    CHECK(prompts[2].category == "json");
-    CHECK(prompts[3].category == "file_edit");
-    CHECK(prompts[4].category == "chat");
+    CHECK(prompts[0].weight   == doctest::Approx(0.30));
+    CHECK(prompts[1].category == "reasoning");
+    CHECK(prompts[1].weight   == doctest::Approx(0.20));
+    CHECK(prompts[2].category == "prose");
+    CHECK(prompts[2].weight   == doctest::Approx(0.15));
+    CHECK(prompts[3].category == "json");
+    CHECK(prompts[3].weight   == doctest::Approx(0.15));
+    CHECK(prompts[4].category == "file_edit");
+    CHECK(prompts[4].weight   == doctest::Approx(0.10));
+    CHECK(prompts[5].category == "summarization");
+    CHECK(prompts[5].weight   == doctest::Approx(0.10));
+    double wsum = 0.0;
     for (const auto& p : prompts) {
         CHECK_FALSE(p.prompt_text.empty());
         CHECK(p.weight > 0.0);
+        wsum += p.weight;
     }
+    CHECK(wsum == doctest::Approx(1.0));
 
     // CSV parsing (valid & invalid cases)
-    auto ok_csv = parse_prefill_lengths_csv("2048, 8192, 16384, 32768");
+    auto ok_csv = parse_prefill_lengths_csv("1656, 6024, 11984, 23648");
     REQUIRE(ok_csv.ok());
-    CHECK(ok_csv.value() == std::vector<uint32_t>{2048u, 8192u, 16384u, 32768u});
+    CHECK(ok_csv.value() == std::vector<uint32_t>{1656u, 6024u, 11984u, 23648u});
 
     CHECK_FALSE(parse_prefill_lengths_csv("").ok());
     CHECK_FALSE(parse_prefill_lengths_csv("0,128").ok());
     CHECK_FALSE(parse_prefill_lengths_csv("128,abc").ok());
 
-    // Prefill length resolution & clamping
+    // Prefill length resolution & clamping (realistic non-power-of-two BetterBench depths)
     BenchConfig cfg{};
     cfg.scale = BenchScale::Standard;
-    CHECK(resolve_prefill_lengths(cfg, 65536u) == std::vector<uint32_t>{2048u, 8192u, 16384u, 32768u});
-    CHECK(resolve_prefill_lengths(cfg, 10000u) == std::vector<uint32_t>{2048u, 8192u});
+    CHECK(resolve_prefill_lengths(cfg, 65536u) == std::vector<uint32_t>{1656u, 6024u, 11984u, 23648u});
+    CHECK(resolve_prefill_lengths(cfg, 10000u) == std::vector<uint32_t>{1656u, 6024u});
+    cfg.scale = BenchScale::Quick;
+    CHECK(resolve_prefill_lengths(cfg, 32768u) == std::vector<uint32_t>{1656u, 6024u, 11984u, 23648u});
 
     // Small toy context clamps gracefully below max_ctx.
     auto small_lens = resolve_prefill_lengths(cfg, 256u);
@@ -1187,4 +1199,358 @@ TEST_CASE("WP1C.2 CPU: AutoTuner tp_draft_shard sweep ({false,true} when n_layer
     });
     REQUIRE(res_1g.ok());
     CHECK_FALSE(saw_true_1g);
+}
+
+// ===========================================================================
+// 6. WP-B1 Tier 1 Built-In Bench Upgrades — Concurrency, Calibrated Ceilings,
+//    Chat-Template Special Token Encoding, JSON Round-Trip & A/B Compare
+// ===========================================================================
+TEST_CASE("WP-B1 CPU: Concurrency Helpers, Special-Token Prompt Encode, JSON Round-Trip & A/B Compare") {
+    // 1. Default concurrency & step clamping
+    CHECK(resolve_default_concurrency(BenchScale::Standard) == 8u);
+    CHECK(resolve_default_concurrency(BenchScale::Quick)    == 0u);
+    CHECK(resolve_default_concurrency(BenchScale::Toy)      == 0u);
+
+    BenchConfig ccfg{};
+    CHECK(resolve_concurrency_steps(ccfg, 4096u, 32u) == 32u);
+    ccfg.concurrency_steps = 16u;
+    CHECK(resolve_concurrency_steps(ccfg, 4096u, 32u) == 16u);
+    ccfg.concurrency_steps = 0u;
+    CHECK(resolve_concurrency_steps(ccfg, 4096u, 32u) == 32u);
+    ccfg.concurrency_steps = 64u;
+    CHECK(resolve_concurrency_steps(ccfg, 50u, 32u) == 14u);
+    CHECK(resolve_concurrency_steps(ccfg, 36u, 32u) == 1u);
+
+    // 2. encode_bench_prompt with parse_special=true (chat-templated control tokens)
+    engine::vocab::TokenizerSpec tspec{};
+    tspec.model         = engine::vocab::TokenizerModel::ByteBpe;
+    tspec.pre_tokenizer = engine::vocab::PreTokenizerKind::DefaultGpt2;
+    tspec.tokens.resize(260u);
+    tspec.token_types.resize(260u, 1);
+    for (uint32_t i = 0u; i < 260u; ++i) {
+        if (i == 0u) {
+            tspec.tokens[i]      = "<|bos|>";
+            tspec.token_types[i] = 3;
+        } else if (i == 1u) {
+            tspec.tokens[i]      = "<|start|>";
+            tspec.token_types[i] = 3;
+        } else if (i >= 32u && i < 127u) {
+            tspec.tokens[i] = std::string(1u, static_cast<char>(i));
+        } else {
+            tspec.tokens[i] = "t_" + std::to_string(i);
+        }
+    }
+    tspec.bos_token_id  = 0;
+    tspec.add_bos_token = true;
+    auto tok_r = engine::vocab::Tokenizer::from_spec(std::move(tspec));
+    REQUIRE(tok_r.ok());
+    auto enc_sp = encode_bench_prompt(&tok_r.value(), "<|start|>hello world", 260u, 4u, 64u, 0u, true);
+    REQUIRE(enc_sp.size() >= 4u);
+    CHECK(std::find(enc_sp.begin(), enc_sp.end(), 1) != enc_sp.end());
+
+    // 3. Full BenchReport formatting (calibrated BW, concurrency, pure_prefill, chat_template) + JSON round-trip
+    BenchReport base{};
+    base.model_name               = "Muse-Glimmer-1.5-30B-Q4_K";
+    base.architecture             = "muse-glimmer";
+    base.hardware_label           = "1x Radeon RX 9070 XT (gfx1201)";
+    base.quant_label              = "Q4_K";
+    base.drafter_label            = "DFlash2";
+    base.date_label               = "2026-12-29";
+    base.scale                    = BenchScale::Quick;
+    base.world_size               = 1u;
+    base.max_ctx                  = 32768u;
+    base.speculative_active       = true;
+    base.chat_template_applied    = true;
+    base.pure_prefill             = false;
+    base.temperature              = 0.0f;
+    base.seed                     = 42u;
+    base.active_weight_bytes      = 15000000000ULL;
+    base.peak_gddr_gbps           = 562.5;
+    base.calibrated_read_gbps     = 562.5;
+    base.calibrated_pcie_h2d_gbps = 54.2;
+    base.bench_wall_ms            = 21450.0;
+
+    CategoryBenchResult cat{};
+    cat.category         = "summarization";
+    cat.weight           = 0.10;
+    cat.prompt_tokens    = 128u;
+    cat.generated_tokens = 64u;
+    cat.updates          = 12u;
+    cat.ttft_ms          = 95.0;
+    cat.decode_ms        = 420.0;
+    cat.decode_tok_s     = 152.4;
+    cat.tok_per_update   = 5.33;
+    cat.update_p50_ms    = 35.0;
+    cat.update_p99_ms    = 37.5;
+    cat.achieved_gbps    = 428.5;
+    cat.roofline_pct     = 76.2;
+    base.categories.push_back(cat);
+
+    base.prefill = {
+        {1656u,  610.0,  2714.8},
+        {6024u,  2280.0, 2642.1},
+        {11984u, 4590.0, 2610.9},
+        {23648u, 9320.0, 2537.3},
+    };
+    base.summary.total_generated_tokens = 384u;
+    base.summary.total_updates          = 72u;
+    base.summary.total_decode_ms        = 2520.0;
+    base.summary.weighted_decode_tok_s  = 155.0;
+    base.summary.peak_decode_tok_s      = 188.0;
+    base.summary.peak_category          = "code";
+    base.summary.weighted_tok_per_upd   = 5.33;
+    base.summary.update_p50_ms          = 35.0;
+    base.summary.update_p99_ms          = 38.0;
+    base.summary.mean_ttft_ms           = 95.0;
+    base.summary.achieved_gbps          = 428.5;
+    base.summary.roofline_pct           = 76.2;
+
+    ConcurrencyBenchResult cc{};
+    cc.n_slots          = 8u;
+    cc.steps            = 32u;
+    cc.generated_tokens = 256u;
+    cc.elapsed_ms       = 1120.0;
+    cc.aggregate_tok_s  = 228.57;
+    cc.step_p50_ms      = 34.8;
+    cc.step_p99_ms      = 38.2;
+    base.concurrency    = cc;
+
+    InEngineH2dSummary h2d{};
+    h2d.transfers                   = 300u;
+    h2d.total_bytes                 = 60000000000ULL;
+    h2d.total_ms                    = 1200.0;
+    h2d.in_engine_h2d_transfer_gbps = 50.0;
+    h2d.ffn_transfers               = 250u;
+    h2d.ffn_gbps                    = 50.4;
+    h2d.fc_transfers                = 50u;
+    h2d.fc_gbps                     = 48.0;
+    base.in_engine_h2d              = h2d;
+
+    const std::string txt = format_bench_report_text(base);
+    CHECK(txt.find("prompts=chat_template") != std::string::npos);
+    CHECK(txt.find("prefill=live_taps") != std::string::npos);
+    CHECK(txt.find("wall=21.45s") != std::string::npos);
+    CHECK(txt.find("[calibrated]") != std::string::npos);
+    CHECK(txt.find("Calib H2D: 54.20 GB/s") != std::string::npos);
+    CHECK(txt.find("Batched Concurrency Decode (8 slots x 32 steps)") != std::string::npos);
+
+    BenchReport pure_rep = base;
+    pure_rep.pure_prefill = true;
+    pure_rep.chat_template_applied = false;
+    const std::string pure_txt = format_bench_report_text(pure_rep);
+    CHECK(pure_txt.find("prompts=raw") != std::string::npos);
+    CHECK(pure_txt.find("prefill=pure_kernel") != std::string::npos);
+    CHECK(pure_txt.find("Cold Prefill Sweep (pure kernel)") != std::string::npos);
+
+    const std::string md = format_bench_report_markdown(base);
+    CHECK(md.find("#### Batched Concurrency Decode") != std::string::npos);
+    CHECK(md.find("| 8 | 32 | 256 |") != std::string::npos);
+
+    // JSON serialize -> save -> load -> parse round-trip
+    InMemoryFs fs;
+    REQUIRE(save_bench_report_json("/bench/base.json", base, &fs).ok());
+    auto loaded_res = load_bench_report_json("/bench/base.json", &fs);
+    REQUIRE_MESSAGE(loaded_res.ok(), loaded_res.status().to_string());
+    const auto& rt = loaded_res.value();
+    CHECK(rt.model_name == base.model_name);
+    CHECK(rt.scale == BenchScale::Quick);
+    CHECK(rt.chat_template_applied);
+    CHECK_FALSE(rt.pure_prefill);
+    CHECK(rt.temperature == doctest::Approx(0.0f));
+    CHECK(rt.seed == 42u);
+    CHECK(rt.calibrated_read_gbps == doctest::Approx(562.5));
+    CHECK(rt.calibrated_pcie_h2d_gbps == doctest::Approx(54.2));
+    CHECK(rt.bench_wall_ms == doctest::Approx(21450.0));
+    REQUIRE(rt.categories.size() == 1u);
+    CHECK(rt.categories[0].category == "summarization");
+    REQUIRE(rt.prefill.size() == 4u);
+    CHECK(rt.prefill[0].prompt_tokens == 1656u);
+    CHECK(rt.prefill[3].prefill_tok_s == doctest::Approx(2537.3));
+    CHECK(rt.summary.update_p50_ms == doctest::Approx(35.0));
+    CHECK(rt.summary.weighted_decode_tok_s == doctest::Approx(155.0));
+    REQUIRE(rt.concurrency.has_value());
+    CHECK(rt.concurrency->n_slots == 8u);
+    CHECK(rt.concurrency->aggregate_tok_s == doctest::Approx(228.57));
+    REQUIRE(rt.in_engine_h2d.has_value());
+    CHECK(rt.in_engine_h2d->in_engine_h2d_transfer_gbps == doctest::Approx(50.0));
+
+    // File-not-found & parse error edge cases (also covers all json_get_or missing/mismatch branches)
+    CHECK_FALSE(load_bench_report_json("/bench/missing.json", &fs).ok());
+    CHECK_FALSE(parse_bench_report_json("{not valid json").ok());
+    CHECK_FALSE(parse_bench_report_json("[1,2,3]").ok());
+
+    auto empty_ok = parse_bench_report_json("{}");
+    REQUIRE(empty_ok.ok());
+    CHECK(empty_ok.value().engine == "valinor-native");
+    CHECK_FALSE(empty_ok.value().concurrency.has_value());
+    CHECK_FALSE(empty_ok.value().in_engine_h2d.has_value());
+
+    const std::string bad_types = R"({
+        "engine": 123,
+        "world_size": "two",
+        "seed": "abc",
+        "speculative_active": "yes",
+        "temperature": "hot",
+        "peak_gddr_gbps": "fast",
+        "categories": [42],
+        "prefill": ["bad"],
+        "concurrency": {"n_slots": 0},
+        "in_engine_h2d": {"transfers": 0, "in_engine_h2d_transfer_gbps": 0.0}
+    })";
+    auto bad_ok = parse_bench_report_json(bad_types);
+    REQUIRE(bad_ok.ok());
+    CHECK(bad_ok.value().engine == "valinor-native");
+    CHECK(bad_ok.value().world_size == 1u);
+    CHECK(bad_ok.value().seed == 42u);
+    CHECK_FALSE(bad_ok.value().speculative_active);
+    CHECK(bad_ok.value().temperature == doctest::Approx(0.0f));
+    CHECK(bad_ok.value().peak_gddr_gbps == doctest::Approx(0.0));
+    CHECK(bad_ok.value().categories.empty());
+    CHECK(bad_ok.value().prefill.empty());
+    CHECK_FALSE(bad_ok.value().concurrency.has_value());
+    CHECK_FALSE(bad_ok.value().in_engine_h2d.has_value());
+
+    // Top-level-only in_engine_h2d_transfer_gbps fallback
+    auto top_h2d = parse_bench_report_json(R"({"in_engine_h2d_transfer_gbps": 49.5})");
+    REQUIRE(top_h2d.ok());
+    REQUIRE(top_h2d.value().in_engine_h2d.has_value());
+    CHECK(top_h2d.value().in_engine_h2d->in_engine_h2d_transfer_gbps == doctest::Approx(49.5));
+
+    // 4. compare_bench_reports & format_bench_comparison_table — PASS, IMPROVED & REGRESS cases
+    const auto cmp_same = compare_bench_reports(base, base, 2.0);
+    CHECK(cmp_same.passed);
+    CHECK(cmp_same.regressions.empty());
+    CHECK(cmp_same.deltas.size() == 8u); // p50, weighted_decode, 4 prefill depths, concurrency, h2d
+    const std::string same_tbl = format_bench_comparison_table(cmp_same);
+    CHECK(same_tbl.find("VERDICT: PASS") != std::string::npos);
+    CHECK(same_tbl.find("PASS") != std::string::npos);
+
+    BenchReport faster = base;
+    faster.summary.update_p50_ms                  = 33.25; // -5% latency -> improved
+    faster.summary.weighted_decode_tok_s          = 162.75; // +5% tok/s -> improved
+    faster.prefill[0].prefill_tok_s              *= 1.04;
+    faster.concurrency->aggregate_tok_s          *= 1.05;
+    faster.in_engine_h2d->in_engine_h2d_transfer_gbps *= 1.03;
+    const auto cmp_fast = compare_bench_reports(base, faster, 2.0);
+    CHECK(cmp_fast.passed);
+    const std::string fast_tbl = format_bench_comparison_table(cmp_fast);
+    CHECK(fast_tbl.find("IMPROVED") != std::string::npos);
+    CHECK(fast_tbl.find("VERDICT: PASS") != std::string::npos);
+
+    // Regression beyond 2.0% threshold across latency, decode, prefill, concurrency & H2D
+    BenchReport slower = base;
+    slower.summary.update_p50_ms                      = 36.12;  // +3.2% slower
+    slower.summary.weighted_decode_tok_s              = 149.5;  // -3.55% slower
+    slower.prefill[1].prefill_tok_s                  *= 0.96;   // -4.0% slower
+    slower.concurrency->aggregate_tok_s              *= 0.97;   // -3.0% slower
+    slower.in_engine_h2d->in_engine_h2d_transfer_gbps = 47.0;   // -6.0% slower
+    const auto cmp_slow = compare_bench_reports(base, slower, 2.0);
+    CHECK_FALSE(cmp_slow.passed);
+    CHECK(cmp_slow.regressions.size() == 5u);
+    const std::string slow_tbl = format_bench_comparison_table(cmp_slow);
+    CHECK(slow_tbl.find("REGRESS") != std::string::npos);
+    CHECK(slow_tbl.find("VERDICT: FAIL") != std::string::npos);
+
+    // Edge cases: null fields, wrong container types, zero-slot concurrency formatting, real FS load/save,
+    // mismatched concurrency slots, non-finite values & non-default BenchScale enum fallback.
+    CHECK(bench_scale_name(static_cast<BenchScale>(99)) == "standard");
+    CHECK(resolve_prefill_lengths(BenchConfig{}, 4u).empty());
+
+    const std::string null_and_wrong_containers = R"({
+        "engine": null,
+        "world_size": null,
+        "seed": null,
+        "speculative_active": null,
+        "temperature": null,
+        "peak_gddr_gbps": null,
+        "categories": "not_an_array",
+        "prefill": 123,
+        "summary": [],
+        "concurrency": "not_an_object",
+        "in_engine_h2d": []
+    })";
+    auto null_ok = parse_bench_report_json(null_and_wrong_containers);
+    REQUIRE(null_ok.ok());
+    CHECK(null_ok.value().engine == "valinor-native");
+    CHECK(null_ok.value().world_size == 1u);
+    CHECK(null_ok.value().categories.empty());
+
+    auto zero_xfer_h2d = parse_bench_report_json(
+        R"({"in_engine_h2d": {"transfers": 0, "in_engine_h2d_transfer_gbps": 44.5}})");
+    REQUIRE(zero_xfer_h2d.ok());
+    REQUIRE(zero_xfer_h2d.value().in_engine_h2d.has_value());
+    CHECK(zero_xfer_h2d.value().in_engine_h2d->in_engine_h2d_transfer_gbps == doctest::Approx(44.5));
+
+    // Zero-slot concurrency omitted in text, markdown & JSON; negative prefill formatted cleanly
+    BenchReport zero_cc = base;
+    zero_cc.concurrency = ConcurrencyBenchResult{}; // n_slots == 0
+    zero_cc.prefill     = {{1656u, 100.0, -50.0}};
+    CHECK(format_bench_report_text(zero_cc).find("Batched Concurrency Decode") == std::string::npos);
+    CHECK(format_bench_report_markdown(zero_cc).find("#### Batched Concurrency Decode") == std::string::npos);
+    CHECK(format_bench_report_markdown(zero_cc).find("-50") != std::string::npos);
+    CHECK_FALSE(nlohmann::json::parse(bench_report_to_json(zero_cc)).contains("concurrency"));
+
+    // Real filesystem save/load round-trip (default fs_ptr == nullptr)
+    const auto real_tmp = std::filesystem::temp_directory_path() / "valinor_wpb1_bench_rt.json";
+    REQUIRE(save_bench_report_json(real_tmp, base).ok());
+    auto real_loaded = load_bench_report_json(real_tmp);
+    std::error_code rm_ec;
+    std::filesystem::remove(real_tmp, rm_ec);
+    REQUIRE(real_loaded.ok());
+    CHECK(real_loaded.value().model_name == base.model_name);
+
+    // Edge cases: negative/NaN threshold defaults to 2.0; zero/non-finite values & mismatched slots skipped cleanly
+    BenchReport empty_cur{};
+    const auto cmp_empty = compare_bench_reports(base, empty_cur, -1.0);
+    CHECK(cmp_empty.max_regress_pct == doctest::Approx(2.0));
+    CHECK(cmp_empty.passed);
+    CHECK(cmp_empty.deltas.empty());
+
+    BenchReport edge_cur = base;
+    edge_cur.summary.update_p50_ms         = std::numeric_limits<double>::quiet_NaN();
+    edge_cur.summary.weighted_decode_tok_s = std::numeric_limits<double>::infinity();
+    edge_cur.prefill                       = {{9999u, 100.0, 5000.0}};
+    edge_cur.concurrency->n_slots          = 4u; // differs from baseline's 8
+    edge_cur.in_engine_h2d                 = std::nullopt;
+    BenchReport edge_base = base;
+    edge_base.summary.update_p50_ms        = std::numeric_limits<double>::quiet_NaN();
+    const auto cmp_edge = compare_bench_reports(edge_base, edge_cur, std::numeric_limits<double>::quiet_NaN());
+    CHECK(cmp_edge.max_regress_pct == doctest::Approx(2.0));
+    CHECK(cmp_edge.passed);
+    CHECK(cmp_edge.deltas.empty());
+
+    BenchReport no_cc_cur = base;
+    no_cc_cur.concurrency = std::nullopt;
+    const auto cmp_no_cc = compare_bench_reports(base, no_cc_cur, 2.0);
+    CHECK(cmp_no_cc.passed);
+
+    // Zero-slot concurrency on baseline side skipped cleanly
+    const auto cmp_zero_cc = compare_bench_reports(zero_cc, base, 2.0);
+    CHECK(cmp_zero_cc.passed);
+
+    // 5. apply_calibrated_bandwidth updates category, summary & roofline_profile ceilings cleanly
+    BenchReport cal_rep = base;
+    RooflineProfiler rprof;
+    rprof.set_enabled(true);
+    rprof.set_peak_gddr_gbps(640.0);
+    rprof.record_sample(Phase::Gemm, 1.0, 500000000ULL); // 500 GB/s
+    cal_rep.roofline = rprof.snapshot();
+    apply_calibrated_bandwidth(cal_rep, 625.0, 52.0);
+    CHECK(cal_rep.peak_gddr_gbps == doctest::Approx(625.0));
+    CHECK(cal_rep.calibrated_read_gbps == doctest::Approx(625.0));
+    CHECK(cal_rep.calibrated_pcie_h2d_gbps == doctest::Approx(52.0));
+    CHECK(cal_rep.summary.roofline_pct == doctest::Approx((cal_rep.summary.achieved_gbps / 625.0) * 100.0));
+    CHECK(cal_rep.categories[0].roofline_pct == doctest::Approx((cal_rep.categories[0].achieved_gbps / 625.0) * 100.0));
+    CHECK(cal_rep.roofline->peak_gddr_gbps == doctest::Approx(625.0));
+    CHECK(cal_rep.roofline->phases[static_cast<size_t>(Phase::Gemm)].roofline_pct == doctest::Approx(80.0));
+
+    // Non-positive / non-finite values are no-ops; absent roofline handled cleanly
+    BenchReport cal_noop = base;
+    cal_noop.roofline = std::nullopt;
+    apply_calibrated_bandwidth(cal_noop, 0.0, -5.0);
+    CHECK(cal_noop.peak_gddr_gbps == doctest::Approx(base.peak_gddr_gbps));
+    apply_calibrated_bandwidth(cal_noop, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity());
+    CHECK(cal_noop.peak_gddr_gbps == doctest::Approx(base.peak_gddr_gbps));
+    apply_calibrated_bandwidth(cal_noop, 600.0, 51.0);
+    CHECK(cal_noop.peak_gddr_gbps == doctest::Approx(600.0));
 }

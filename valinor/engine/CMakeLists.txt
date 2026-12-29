@@ -254,9 +254,10 @@ target_link_libraries(valinor-engine
         valinor::core
         valinor::json
         valinor::httplib
+        valinor::minja
         valinor::build_flags
 )
 
 if(WIN32)
-    target_link_libraries(valinor-engine PRIVATE ws2_32)
+    target_link_libraries(valinor-engine PRIVATE ws2_32 winmm)
 endif()

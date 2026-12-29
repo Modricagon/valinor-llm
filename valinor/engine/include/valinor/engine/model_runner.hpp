@@ -345,11 +345,38 @@ public:
 
     // Optional control-plane hooks (implemented by GPU runners and mock CPU runners)
     virtual void set_drafter(IDrafter* /*drafter*/) noexcept {}
+    [[nodiscard]] virtual IDrafter* drafter() const noexcept { return nullptr; }
     virtual void set_tree_config(const TreeConfig& /*cfg*/) noexcept {}
+    [[nodiscard]] virtual const TreeConfig& tree_config() const noexcept {
+        static const TreeConfig kDefault{};
+        return kDefault;
+    }
     virtual void set_profile_roofline(bool /*enabled*/) {}
+    [[nodiscard]] virtual bool profile_roofline_enabled() const noexcept { return false; }
     virtual void reset_roofline_profile() noexcept {}
+    [[nodiscard]] virtual bench::RooflineProfiler* roofline_profiler_ptr() noexcept { return nullptr; }
     [[nodiscard]] virtual std::optional<bench::RooflineSnapshot> roofline_snapshot() const {
         return std::nullopt;
+    }
+    virtual void set_dma_timing_enabled(bool /*enabled*/) noexcept {}
+    [[nodiscard]] virtual bool dma_timing_enabled() const noexcept { return false; }
+    virtual void reset_dma_timing() noexcept {}
+    virtual void flush_dma_timing(bool /*wait_all*/ = false) noexcept {}
+    [[nodiscard]] virtual uint64_t total_active_weight_bytes() const noexcept { return 0u; }
+    [[nodiscard]] virtual double peak_gddr_bandwidth_gbps() const noexcept { return 0.0; }
+    virtual void set_peak_gddr_bandwidth_gbps(double /*gbps*/) noexcept {}
+    [[nodiscard]] virtual uint32_t max_parallel_slots() const noexcept { return 1u; }
+    [[nodiscard]] virtual int rank_device_id(uint32_t /*rank*/) const noexcept { return 0; }
+    [[nodiscard]] virtual core::Status flush_deferred_drafter_work(uint32_t /*seq_id*/) {
+        return core::Status::Ok();
+    }
+    [[nodiscard]] virtual core::Result<StepOutput> speculative_step(
+        uint32_t /*seq_id*/,
+        int32_t /*anchor_token*/,
+        const SamplingConfig& /*sampling*/,
+        std::span<const int32_t> /*history_tokens*/ = {}) {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedHardware, "speculative_step not implemented");
     }
 
     // Optional zero-drafter pre-TTFT speculative verification for hidden parser headers:
