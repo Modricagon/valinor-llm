@@ -65,6 +65,7 @@ void log_message(LogLevel level, std::string_view tag, std::string_view message)
                  static_cast<int>(lvl.size()), lvl.data(),
                  static_cast<int>(tag.size()), tag.data(),
                  static_cast<int>(message.size()), message.data());
+    std::fflush(stderr);
 }
 
 void log_printf(LogLevel level, std::string_view tag, const char* fmt, ...) {

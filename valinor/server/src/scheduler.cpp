@@ -1,5 +1,6 @@
 #include "valinor/server/scheduler.hpp"
 
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/engine/models/muse_glimmer.hpp"
 #include "valinor/engine/spec/suffix_drafter.hpp"
 
@@ -479,6 +480,15 @@ ScopedVisionLeaseGuard::ScopedVisionLeaseGuard(
             st = encoder_->acquire_gpu_lease(*arena_);
             gpu_ready_ = st.ok();
         }
+    }
+    if (!gpu_ready_) {
+        (void)core::log_diag_warn(
+            "server",
+            "vision",
+            "Vision encoder GPU lease unavailable; downgraded to CPU ViT fallback",
+            "error=" + st.to_string() + " evicted_drafter=" + std::string(evicted_drafter_ ? "yes" : "no") +
+                " fallback=cpu_vit",
+            "Enable --mmproj-lazy-gpu, reduce --ctx-size for more VRAM headroom, or pass --no-mmproj-offload.");
     }
 }
 
@@ -1145,6 +1155,64 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
 }
 
 void ServerScheduler::fail_slot(SlotContext& slot, core::Status err) {
+    const uint32_t    sid         = slot.slot_id;
+    const std::string req_id      = slot.request_id;
+    const std::string phase_name  = (slot.phase == SlotPhase::Prefill)
+                                        ? "prefill"
+                                        : ((slot.phase == SlotPhase::Decode) ? "decode" : "idle");
+    const uint32_t    active_now  = count_active_slots();
+    const uint32_t    n_kv        = std::max(slot.seq_len_current, slot.prompt_processed);
+    const uint32_t    gen_toks    = slot.generated_tokens;
+
+    if (err.code == core::ErrorCode::OutOfMemory) {
+        const auto tel = runner_ ? runner_->telemetry() : engine::RunnerTelemetry{};
+        const uint32_t swa_win = runner_ ? runner_->kv_cache_fingerprint().swa_window : 0u;
+        const std::string ctx =
+            "slot=" + std::to_string(sid) +
+            " request_id=" + req_id +
+            " active_slots=" + std::to_string(active_now) +
+            " n_kv=" + std::to_string(n_kv) +
+            " blocks_used=" + std::to_string(tel.kv_blocks_used) + "/" + std::to_string(tel.kv_blocks_total) +
+            " swa_window=" + std::to_string(swa_win) +
+            " detail=" + err.to_string();
+        (void)core::log_diag_error(
+            "server",
+            "kv-pool",
+            "KV / SWA physical block pool exhausted",
+            ctx,
+            "Retry after active requests finish, or reduce --ctx-size (-c) / --parallel (-np) / use -ctk q8 -ctv q4.");
+    } else if (err.code == core::ErrorCode::Cancelled) {
+        (void)core::log_diag_info(
+            "server",
+            "slot",
+            "Active request aborted/cancelled",
+            "slot=" + std::to_string(sid) + " request_id=" + req_id + " phase=" + phase_name +
+                " prompt_processed=" + std::to_string(slot.prompt_processed) +
+                " generated_tokens=" + std::to_string(gen_toks) + " reason=" + err.message,
+            "Slot and KV blocks were released cleanly.");
+    } else {
+        const bool is_hip =
+            (err.message.find("hipError") != std::string::npos) ||
+            (err.message.find("HIP") != std::string::npos);
+        const bool is_gram =
+            (err.message.find("XGrammar") != std::string::npos) ||
+            (err.message.find("grammar") != std::string::npos);
+        const std::string_view sub = is_hip ? "hip" : (is_gram ? "xgrammar" : "inference");
+        const std::string_view fix = is_hip
+                                         ? "GPU runtime/TDR failure; retry with --no-graphs, inspect ROCm driver/GPU thermals, or restart valinor-server."
+                                         : (is_gram
+                                                ? "Verify response_format JSON Schema/grammar syntax and retry."
+                                                : "Inspect model/runtime error details above and retry or restart valinor-server.");
+        (void)core::log_diag_error(
+            "server",
+            sub,
+            "Inference slot failed during " + phase_name,
+            "slot=" + std::to_string(sid) + " request_id=" + req_id +
+                " n_kv=" + std::to_string(n_kv) + " generated_tokens=" + std::to_string(gen_toks) +
+                " error=" + err.to_string(),
+            fix);
+    }
+
     auto ch = slot.ch;
     park_slot_kv_on_finish(slot);
     reset_slot_idle(slot);
@@ -1297,7 +1365,21 @@ bool ServerScheduler::handle_slot_token(
 }
 
 void ServerScheduler::finish_slot_ok(SlotContext& slot) {
-    if (slot.ch && !slot.ch->cancelled.load(std::memory_order_acquire)) {
+    const bool was_cancelled = (slot.ch && slot.ch->cancelled.load(std::memory_order_acquire));
+    if (was_cancelled) {
+        const std::string_view phase_name =
+            (slot.phase == SlotPhase::Prefill) ? "prefill" : "decode";
+        (void)core::log_diag_info(
+            "server",
+            "slot",
+            "Client disconnected / request cancelled; releasing slot and KV blocks",
+            "slot=" + std::to_string(slot.slot_id) +
+                " request_id=" + slot.request_id +
+                " phase=" + std::string(phase_name) +
+                " prompt_processed=" + std::to_string(slot.prompt_processed) +
+                " generated_tokens=" + std::to_string(slot.generated_tokens),
+            "No action needed; slot and KV blocks freed cleanly.");
+    } else if (slot.ch) {
         const std::string tail = slot.detok ? slot.detok->flush() : std::string{};
         if (!slot.hit_stop_seq) {
             feed_slot_stop_holdback(slot, tail, true);
@@ -1393,7 +1475,7 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
         rec.n_tokens          = result.prompt_tokens + result.completion_tokens;
         rec.vision_images     = slot.vision_images;
         rec.truncated         = (result.finish_reason == "length");
-        rec.cancelled         = false;
+        rec.cancelled         = was_cancelled;
         rec.api_key_name      = slot.api_key_name;
         rec.finish_reason     = result.finish_reason;
         rec.client.ip         = slot.req.client_ip;
@@ -1414,7 +1496,29 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
 }
 
 void ServerScheduler::record_cancelled_slot(const SlotContext& slot) {
-    if (monitor_store_ == nullptr || slot.phase == SlotPhase::Idle) {
+    if (slot.ch) {
+        {
+            std::lock_guard<std::mutex> lk(slot.ch->mu);
+            slot.ch->closed = true;
+        }
+        slot.ch->cv.notify_all();
+    }
+    if (slot.phase == SlotPhase::Idle) {
+        return;
+    }
+    const std::string_view phase_name =
+        (slot.phase == SlotPhase::Prefill) ? "prefill" : "decode";
+    (void)core::log_diag_info(
+        "server",
+        "slot",
+        "Client disconnected / request cancelled; releasing slot and KV blocks",
+        "slot=" + std::to_string(slot.slot_id) +
+            " request_id=" + slot.request_id +
+            " phase=" + std::string(phase_name) +
+            " prompt_processed=" + std::to_string(slot.prompt_processed) +
+            " generated_tokens=" + std::to_string(slot.generated_tokens),
+        "No action needed; slot and KV blocks freed cleanly.");
+    if (monitor_store_ == nullptr) {
         return;
     }
     CompletedRequestRecord rec{};
@@ -1436,14 +1540,28 @@ void ServerScheduler::record_cancelled_slot(const SlotContext& slot) {
 
 bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const RuntimeConfigSnapshot& rc) {
     if (job.ch->cancelled.load(std::memory_order_acquire)) {
+        (void)core::log_diag_info(
+            "server",
+            "slot",
+            "Client disconnected / queued request cancelled before start",
+            "slot=" + std::to_string(slot.slot_id) +
+                " request_id=" + job.req.request_id +
+                " phase=queued prompt_processed=0 generated_tokens=0",
+            "No action needed; zero KV blocks were allocated.");
         push_event(
             job.ch,
             StreamEvent{StreamEvent::Kind::Error, {}, {},
-                        core::Status::Error(core::ErrorCode::InternalError, "request cancelled before start")},
+                        core::Status::Cancelled("request cancelled before start")},
             true);
         return false;
     }
     if (!runner_) {
+        (void)core::log_diag_warn(
+            "server",
+            "scheduler",
+            "Rejected request because no model is currently loaded",
+            "slot=" + std::to_string(slot.slot_id) + " request_id=" + job.req.request_id,
+            "Load a model via POST /api/models/load or restart valinor-server with -m <model.gguf>.");
         push_event(
             job.ch,
             StreamEvent{StreamEvent::Kind::Error, {}, {},
@@ -1457,11 +1575,25 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     if (req.is_chat) {
         auto rendered = chat_template_.render(req.chat_input);
         if (!rendered.ok()) {
+            (void)core::log_diag_warn(
+                "server",
+                "chat-template",
+                "Chat template render failed",
+                "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                    " error=" + rendered.status().to_string() + " fallback=none",
+                "Check chat message roles/content structure against the model's Jinja chat_template.");
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, rendered.status()}, true);
             return false;
         }
         auto tok_res = tokenizer_.encode_prompt(rendered.value(), true);
         if (!tok_res.ok()) {
+            (void)core::log_diag_error(
+                "server",
+                "tokenizer",
+                "Prompt tokenization failed",
+                "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                    " error=" + tok_res.status().to_string(),
+                "Verify prompt text is valid UTF-8 and the model tokenizer loaded cleanly.");
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, tok_res.status()}, true);
             return false;
         }
@@ -1471,6 +1603,13 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     } else {
         auto tok_res = tokenizer_.encode_prompt(req.raw_prompt, true);
         if (!tok_res.ok()) {
+            (void)core::log_diag_error(
+                "server",
+                "tokenizer",
+                "Raw prompt tokenization failed",
+                "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                    " error=" + tok_res.status().to_string(),
+                "Verify prompt text is valid UTF-8 and the model tokenizer loaded cleanly.");
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, tok_res.status()}, true);
             return false;
         }
@@ -1487,6 +1626,13 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     std::vector<engine::ImageEmbeddingSpan>                                   slot_image_spans;
     if (!req.images.empty()) {
         if (!vision_encoder_ || !vision_encoder_->loaded()) {
+            (void)core::log_diag_error(
+                "server",
+                "vision",
+                "Image input rejected because no vision projector (--mmproj) is loaded",
+                "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                    " images=" + std::to_string(req.images.size()),
+                "Restart valinor-server with --mmproj <mmproj.gguf> or omit image attachments.");
             push_event(
                 job.ch,
                 StreamEvent{StreamEvent::Kind::Error, {}, {},
@@ -1528,18 +1674,32 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         for (const auto& img_bytes : req.images) {
             auto enc = vision_encoder_->encode_image_bytes(img_bytes, use_arena, use_stream);
             if (!enc.ok()) {
+                (void)core::log_diag_error(
+                    "server",
+                    "vision",
+                    "Vision image encoding failed",
+                    "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                        " mmproj=" + cfg_.mmproj_path + " error=" + enc.status().to_string(),
+                    "Verify the image is valid PNG/JPEG/BMP/WebP and compatible with --mmproj.");
                 push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, enc.status()}, true);
                 return false;
             }
             if (enc.value()->projection_dim != runner_->spec().hidden_size) {
+                const std::string dim_msg =
+                    "vision projection_dim (" + std::to_string(enc.value()->projection_dim) +
+                    ") does not match model hidden_size (" +
+                    std::to_string(runner_->spec().hidden_size) + ")";
+                (void)core::log_diag_error(
+                    "server",
+                    "vision",
+                    "Vision projector dimension mismatch with loaded LLM",
+                    "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                        " mmproj=" + cfg_.mmproj_path + " detail=" + dim_msg,
+                    "Load the matching --mmproj projector GGUF for this model architecture.");
                 push_event(
                     job.ch,
                     StreamEvent{StreamEvent::Kind::Error, {}, {},
-                                core::Status::Error(
-                                    core::ErrorCode::InvalidArgument,
-                                    "vision projection_dim (" + std::to_string(enc.value()->projection_dim) +
-                                    ") does not match model hidden_size (" +
-                                    std::to_string(runner_->spec().hidden_size) + ")")},
+                                core::Status::Error(core::ErrorCode::InvalidArgument, dim_msg)},
                     true);
                 return false;
             }
@@ -1553,13 +1713,22 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
 
     const uint32_t max_ctx_limit = runner_->spec().max_ctx;
     if (max_ctx_limit > 0u && prompt_tokens.size() >= max_ctx_limit) {
+        (void)core::log_diag_warn(
+            "server",
+            "context",
+            "Prompt exceeds model context length",
+            "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                " prompt_tokens=" + std::to_string(prompt_tokens.size()) +
+                " max_ctx=" + std::to_string(max_ctx_limit),
+            "Shorten the prompt or restart valinor-server with a larger -c / --ctx-size value.");
         push_event(
             job.ch,
             StreamEvent{StreamEvent::Kind::Error, {}, {},
                         core::Status::Error(
                             core::ErrorCode::InvalidArgument,
-                            "prompt length (" + std::to_string(prompt_tokens.size()) +
-                            ") exceeds context limit (" + std::to_string(max_ctx_limit) + ")")},
+                            "context_length_exceeded: prompt length (" + std::to_string(prompt_tokens.size()) +
+                            " tokens) exceeds context limit (" + std::to_string(max_ctx_limit) +
+                            " tokens); shorten the prompt or increase -c / --ctx-size")},
             true);
         return false;
     }
@@ -1590,6 +1759,12 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         };
         if (!grammar_cache_.valid()) {
             rollback_loop_if_needed();
+            (void)core::log_diag_error(
+                "server",
+                "xgrammar",
+                "XGrammar compiler cache is not initialized",
+                "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) + " fallback=none",
+                "Ensure the loaded model has a valid tokenizer vocabulary or omit response_format constraints.");
             push_event(
                 job.ch,
                 StreamEvent{StreamEvent::Kind::Error, {}, {},
@@ -1600,6 +1775,13 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         auto m_res = grammar_cache_.create_matcher(*req.grammar_spec, false);
         if (!m_res.ok()) {
             rollback_loop_if_needed();
+            (void)core::log_diag_warn(
+                "server",
+                "xgrammar",
+                "XGrammar structured-output compilation failed",
+                "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                    " error=" + m_res.status().to_string() + " fallback=none",
+                "Fix the response_format JSON Schema / regex / EBNF syntax and resend the request.");
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, m_res.status()}, true);
             return false;
         }
@@ -2486,13 +2668,23 @@ void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
 }
 
 core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bool is_auto_reload) {
+    const bool        had_prior_model = (runner_ != nullptr);
+    const std::string prior_model_id  = cfg_.model_id;
+
     if (!model_loader_) {
+        const std::string prior_state =
+            had_prior_model ? ("retained (" + prior_model_id + ")") : std::string("unloaded");
+        (void)core::log_diag_error(
+            "server",
+            "hot-swap",
+            "Model hot-swap load failed: loader not configured",
+            "target_model=" + spec.model_path + " prior_model_state=" + prior_state,
+            "Start valinor-server with hot-swap model loading configured.");
         return core::Status::Error(
             core::ErrorCode::UnsupportedFormat,
-            "model hot-swap loader is not configured on this server");
+            "model hot-swap loader is not configured on this server (prior_model_state=" + prior_state + ")");
     }
 
-    const bool had_prior_model = (runner_ != nullptr);
     // Unload active model FIRST: guaranteed 0 peak overlap VRAM!
     if (had_prior_model) {
         unload_model_on_worker(spec.force, /*is_idle_unload=*/false);
@@ -2505,11 +2697,34 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
             idle_unloaded_ = true;
             sync_cached_model_state();
         }
-        return res.status();
+        const std::string prior_state =
+            had_prior_model
+                ? ("unloaded (prior model '" + prior_model_id + "' was cleanly unloaded; 0 MiB VRAM retained)")
+                : std::string("unloaded (no prior model was loaded)");
+        (void)core::log_diag_error(
+            "server",
+            "hot-swap",
+            "Model hot-swap load failed",
+            "target_model=" + spec.model_path + " error=" + res.status().to_string() +
+                " prior_model_state=" + prior_state,
+            "Verify the GGUF path, format/architecture compatibility, and VRAM budget, then retry POST /api/models/load.");
+        return core::Status::Error(
+            res.error_code(),
+            res.status().message + " (prior_model_state=" + prior_state + ")");
     }
     auto bundle = std::move(res.value());
     if (!bundle.runner) {
-        return core::Status::Error(core::ErrorCode::InternalError, "model loader returned null runner");
+        const std::string prior_state =
+            had_prior_model ? ("unloaded (prior model '" + prior_model_id + "' unloaded)") : std::string("unloaded");
+        (void)core::log_diag_error(
+            "server",
+            "hot-swap",
+            "Model hot-swap load failed: loader returned null runner",
+            "target_model=" + spec.model_path + " prior_model_state=" + prior_state,
+            "Inspect model loader configuration and retry POST /api/models/load.");
+        return core::Status::Error(
+            core::ErrorCode::InternalError,
+            "model loader returned null runner (prior_model_state=" + prior_state + ")");
     }
 
     runner_         = std::move(bundle.runner);

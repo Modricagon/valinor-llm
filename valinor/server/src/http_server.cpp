@@ -1,5 +1,6 @@
 #include "valinor/server/http_server.hpp"
 
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/monitor/assets.hpp"
 #include "valinor/server/protocol.hpp"
 
@@ -44,17 +45,76 @@ bool write_sse(httplib::DataSink& sink, const std::string& frame) {
     return sink.write(frame.data(), frame.size());
 }
 
-bool parse_json_body(const httplib::Request& req, httplib::Response& res, nlohmann::json& out) {
+bool parse_json_object_body(
+    const httplib::Request& req,
+    httplib::Response& res,
+    nlohmann::json& out,
+    bool allow_empty = false) {
     if (req.body.empty()) {
+        if (allow_empty) {
+            out = nlohmann::json::object();
+            return true;
+        }
+        (void)core::log_diag_warn(
+            "server",
+            "http-json",
+            "Empty JSON request body rejected",
+            "path=" + req.path + " bytes=0 fallback=none",
+            "Send a non-empty UTF-8 JSON object with Content-Type: application/json.");
         set_json_response(res, 400, format_error_json("invalid_request_error", "empty JSON request body"));
         return false;
     }
-    out = nlohmann::json::parse(req.body, nullptr, false);
-    if (out.is_discarded() || !out.is_object()) {
-        set_json_response(res, 400, format_error_json("invalid_request_error", "malformed JSON request body"));
+    try {
+        out = nlohmann::json::parse(req.body);
+    } catch (const nlohmann::json::parse_error& ex) {
+        const std::string detail = std::string(ex.what());
+        (void)core::log_diag_warn(
+            "server",
+            "http-json",
+            "Malformed JSON request body",
+            "path=" + req.path + " bytes=" + std::to_string(req.body.size()) +
+                " parse_error=" + detail + " fallback=none",
+            "Send a valid UTF-8 JSON object with Content-Type: application/json.");
+        set_json_response(
+            res,
+            400,
+            format_error_json("invalid_request_error", "malformed JSON request body: " + detail));
+        return false;
+    }
+    if (!out.is_object()) {
+        (void)core::log_diag_warn(
+            "server",
+            "http-json",
+            "JSON request body is not a JSON object",
+            "path=" + req.path + " bytes=" + std::to_string(req.body.size()) + " fallback=none",
+            "Send a top-level JSON object ({...}) with Content-Type: application/json.");
+        set_json_response(res, 400, format_error_json("invalid_request_error", "malformed JSON request body (expected JSON object)"));
         return false;
     }
     return true;
+}
+
+bool parse_json_body(const httplib::Request& req, httplib::Response& res, nlohmann::json& out) {
+    return parse_json_object_body(req, res, out, /*allow_empty=*/false);
+}
+
+std::string extract_presented_secret(const httplib::Request& req) {
+    const std::string auth_hdr = req.get_header_value("Authorization");
+    if (auth_hdr.size() > 7u) {
+        // Strip leading "Bearer " case-insensitively without ever logging the raw value directly.
+        std::string prefix = auth_hdr.substr(0u, 7u);
+        for (char& c : prefix) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (prefix == "bearer ") {
+            return auth_hdr.substr(7u);
+        }
+    }
+    const std::string xkey = req.get_header_value("x-api-key");
+    if (!xkey.empty()) {
+        return xkey;
+    }
+    return auth_hdr;
 }
 
 bool check_auth(
@@ -70,6 +130,13 @@ bool check_auth(
         req.get_header_value("Authorization"),
         req.get_header_value("x-api-key"));
     if (!out_auth.allowed) {
+        const std::string presented = extract_presented_secret(req);
+        (void)core::emit_diagnostic(core::format_auth_failure(
+            "server",
+            out_auth.error_message,
+            "",
+            presented,
+            req.path));
         set_json_response(res, 401, format_error_json("authentication_error", out_auth.error_message));
         return false;
     }
@@ -118,7 +185,16 @@ std::shared_ptr<QuotaLease> check_and_acquire_quota(
     const auto qres = api_keys->try_acquire_request(auth.key_name, auth.quota, estimated_tokens);
     if (!qres.allowed) {
         allowed_out = false;
-        res.set_header("Retry-After", std::to_string(std::max<uint32_t>(1u, qres.retry_after_sec)));
+        const uint32_t retry_s = std::max<uint32_t>(1u, qres.retry_after_sec);
+        (void)core::log_diag_warn(
+            "server",
+            "auth-quota",
+            "API key rate/concurrency quota exceeded",
+            "key_name=" + auth.key_name + " detail=\"" + qres.reason +
+                "\" retry_after_sec=" + std::to_string(retry_s),
+            "Wait Retry-After seconds or raise rpm/tpm/max_concurrent limits for key '" +
+                auth.key_name + "' in --api-key-file.");
+        res.set_header("Retry-After", std::to_string(retry_s));
         set_json_response(res, 429, format_error_json("rate_limit_error", qres.reason));
         return nullptr;
     }
@@ -139,8 +215,12 @@ int status_to_http_code(core::ErrorCode code, bool for_model_load = false) noexc
     }
 }
 
-std::string_view status_to_error_type(core::ErrorCode code) noexcept {
-    switch (code) {
+std::string_view status_to_error_type(const core::Status& st) noexcept {
+    if (st.code == core::ErrorCode::InvalidArgument &&
+        st.message.find("context_length_exceeded") != std::string::npos) {
+        return "context_length_exceeded";
+    }
+    switch (st.code) {
         case core::ErrorCode::InvalidArgument:
         case core::ErrorCode::CorruptFormat:
         case core::ErrorCode::UnsupportedFormat:  return "invalid_request_error";
@@ -151,6 +231,58 @@ std::string_view status_to_error_type(core::ErrorCode code) noexcept {
         case core::ErrorCode::Cancelled:          return "cancelled";
         default:                                  return "server_error";
     }
+}
+
+nlohmann::json build_status_error_json(const core::Status& st, int http_code) {
+    const std::string_view etype = status_to_error_type(st);
+    nlohmann::json j = format_error_json(etype, st.message);
+    if (etype == "context_length_exceeded") {
+        j["error"]["code"] = "context_length_exceeded";
+    }
+    if (http_code == 503) {
+        j["error"]["retryable"] = true;
+    }
+    return j;
+}
+
+void send_status_error_response(
+    const httplib::Request& req,
+    httplib::Response& res,
+    const core::Status& st,
+    bool for_model_load = false,
+    std::string_view subsystem = "http") {
+    const int http_code = status_to_http_code(st.code, for_model_load);
+    if (http_code == 503) {
+        res.set_header("Retry-After", "1");
+    }
+    if (http_code >= 500 || for_model_load) {
+        const std::string_view fix =
+            (http_code == 507)
+                ? "Reduce VRAM demand (--dense-host-stream, --ctx-size, -ctk q8 -ctv q4, disable -md, or smaller quant) and retry."
+                : ((http_code == 503)
+                       ? "Retry after Retry-After seconds, load a model via POST /api/models/load, or lower --ctx-size / --parallel."
+                       : "Inspect the server diagnostic details above, verify model/GPU health, and retry.");
+        (void)core::log_diag_error(
+            "server",
+            subsystem,
+            "HTTP " + std::to_string(http_code) + " error response on " + req.path,
+            "http_status=" + std::to_string(http_code) + " error=" + st.to_string(),
+            fix);
+    }
+    set_json_response(res, http_code, build_status_error_json(st, http_code));
+}
+
+void send_scheduler_unavailable(const httplib::Request& req, httplib::Response& res) {
+    (void)core::log_diag_error(
+        "server",
+        "http",
+        "HTTP 503: inference scheduler unavailable",
+        "path=" + req.path + " http_status=503",
+        "Wait for server startup to complete or restart valinor-server.");
+    res.set_header("Retry-After", "1");
+    nlohmann::json err = format_error_json("server_error", "scheduler unavailable");
+    err["error"]["retryable"] = true;
+    set_json_response(res, 503, err);
 }
 
 bool is_loopback_origin(std::string_view origin) noexcept {
@@ -410,7 +542,7 @@ void ValinorHttpServer::register_routes() {
             return;
         }
         if (scheduler_ == nullptr) {
-            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            send_scheduler_unavailable(req, res);
             return;
         }
         nlohmann::json body;
@@ -419,12 +551,24 @@ void ValinorHttpServer::register_routes() {
         }
         auto spec_res = parse_model_load_spec(body);
         if (!spec_res.ok()) {
-            set_json_response(res, 400, format_error_json("invalid_request_error", spec_res.status().message));
+            const std::string prior_state =
+                scheduler_->is_model_loaded() ? ("retained (" + scheduler_->model_id() + ")") : std::string("unloaded");
+            (void)core::log_diag_error(
+                "server",
+                "hot-swap",
+                "Rejected invalid /api/models/load payload",
+                "error=" + spec_res.status().to_string() + " prior_model_state=" + prior_state,
+                "Provide a valid JSON payload with a non-empty 'model' path and retry POST /api/models/load.");
+            set_json_response(
+                res,
+                400,
+                format_error_json(
+                    "invalid_request_error",
+                    spec_res.status().message + " (prior_model_state=" + prior_state + ")"));
             return;
         }
         if (auto st = scheduler_->load_model(spec_res.value()); !st.ok()) {
-            const int http_code = status_to_http_code(st.code, /*for_model_load=*/true);
-            set_json_response(res, http_code, format_error_json(status_to_error_type(st.code), st.message));
+            send_status_error_response(req, res, st, /*for_model_load=*/true, "hot-swap");
             return;
         }
         auto resp = format_model_status_json(scheduler_->model_status());
@@ -438,14 +582,13 @@ void ValinorHttpServer::register_routes() {
             return;
         }
         if (scheduler_ == nullptr) {
-            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            send_scheduler_unavailable(req, res);
             return;
         }
         bool force = false;
         if (!req.body.empty()) {
-            nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
-            if (body.is_discarded() || !body.is_object()) {
-                set_json_response(res, 400, format_error_json("invalid_request_error", "malformed JSON request body"));
+            nlohmann::json body;
+            if (!parse_json_object_body(req, res, body, /*allow_empty=*/true)) {
                 return;
             }
             if (body.contains("force")) {
@@ -457,7 +600,7 @@ void ValinorHttpServer::register_routes() {
             }
         }
         if (auto st = scheduler_->unload_model(force); !st.ok()) {
-            set_json_response(res, status_to_http_code(st.code), format_error_json(status_to_error_type(st.code), st.message));
+            send_status_error_response(req, res, st, /*for_model_load=*/false, "hot-swap");
             return;
         }
         const auto mstat = scheduler_->model_status();
@@ -560,10 +703,30 @@ void ValinorHttpServer::register_routes() {
         int    limit  = 50;
         double before = -1.0;
         if (req.has_param("limit")) {
-            try { limit = std::stoi(req.get_param_value("limit")); } catch (...) {}
+            const std::string raw = req.get_param_value("limit");
+            try {
+                limit = std::stoi(raw);
+            } catch (const std::exception& ex) {
+                (void)core::log_diag_warn(
+                    "server",
+                    "http",
+                    "Invalid 'limit' query parameter on GET /api/requests; using default limit=50",
+                    "raw_limit=" + raw + " error=" + std::string(ex.what()),
+                    "Pass an integer 'limit' query parameter (e.g. ?limit=50).");
+            }
         }
         if (req.has_param("before")) {
-            try { before = std::stod(req.get_param_value("before")); } catch (...) {}
+            const std::string raw = req.get_param_value("before");
+            try {
+                before = std::stod(raw);
+            } catch (const std::exception& ex) {
+                (void)core::log_diag_warn(
+                    "server",
+                    "http",
+                    "Invalid 'before' query parameter on GET /api/requests; ignoring cursor",
+                    "raw_before=" + raw + " error=" + std::string(ex.what()),
+                    "Pass a numeric UNIX epoch timestamp for 'before'.");
+            }
         }
         set_json_response(res, 200, monitor_store_->get_requests(limit, before));
     });
@@ -619,15 +782,14 @@ void ValinorHttpServer::register_routes() {
             return;
         }
         if (scheduler_ == nullptr) {
-            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            send_scheduler_unavailable(req, res);
             return;
         }
         engine::bench::BenchConfig bcfg{};
         bcfg.scale = engine::bench::BenchScale::Quick;
         if (!req.body.empty()) {
-            nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
-            if (body.is_discarded() || !body.is_object()) {
-                set_json_response(res, 400, format_error_json("invalid_request_error", "malformed JSON request body"));
+            nlohmann::json body;
+            if (!parse_json_object_body(req, res, body, /*allow_empty=*/true)) {
                 return;
             }
             if (body.contains("scale") && body["scale"].is_string()) {
@@ -647,8 +809,11 @@ void ValinorHttpServer::register_routes() {
             }
         }
         if (auto st = scheduler_->start_benchmark(std::move(bcfg)); !st.ok()) {
-            const int code = (st.code == core::ErrorCode::InvalidArgument) ? 409 : status_to_http_code(st.code);
-            set_json_response(res, code, format_error_json(code == 409 ? "server_busy" : status_to_error_type(st.code), st.message));
+            if (st.code == core::ErrorCode::InvalidArgument) {
+                set_json_response(res, 409, format_error_json("server_busy", st.message));
+            } else {
+                send_status_error_response(req, res, st, /*for_model_load=*/false, "bench");
+            }
             return;
         }
         const auto bs = scheduler_->benchmark_status();
@@ -684,15 +849,14 @@ void ValinorHttpServer::register_routes() {
             return;
         }
         if (scheduler_ == nullptr) {
-            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            send_scheduler_unavailable(req, res);
             return;
         }
         engine::bench::AutoTuneConfig tcfg{};
         tcfg.quick_mode = true;
         if (!req.body.empty()) {
-            nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
-            if (body.is_discarded() || !body.is_object()) {
-                set_json_response(res, 400, format_error_json("invalid_request_error", "malformed JSON request body"));
+            nlohmann::json body;
+            if (!parse_json_object_body(req, res, body, /*allow_empty=*/true)) {
                 return;
             }
             if (body.contains("quick") && body["quick"].is_boolean()) {
@@ -704,8 +868,11 @@ void ValinorHttpServer::register_routes() {
             }
         }
         if (auto st = scheduler_->start_auto_tune(std::move(tcfg)); !st.ok()) {
-            const int code = (st.code == core::ErrorCode::InvalidArgument) ? 409 : status_to_http_code(st.code);
-            set_json_response(res, code, format_error_json(code == 409 ? "server_busy" : status_to_error_type(st.code), st.message));
+            if (st.code == core::ErrorCode::InvalidArgument) {
+                set_json_response(res, 409, format_error_json("server_busy", st.message));
+            } else {
+                send_status_error_response(req, res, st, /*for_model_load=*/false, "autotune");
+            }
             return;
         }
         const auto ts = scheduler_->auto_tune_status();
@@ -797,6 +964,14 @@ void ValinorHttpServer::register_routes() {
         auto act_res = runtime_config_->apply_json(body);
         if (!act_res.ok()) {
             const int code = status_to_http_code(act_res.error_code());
+            if (code >= 500) {
+                (void)core::log_diag_error(
+                    "server",
+                    "reconfigure",
+                    "Failed applying /dev/reconfigure payload",
+                    "http_status=" + std::to_string(code) + " error=" + act_res.status().to_string(),
+                    "Inspect the /dev/reconfigure payload and server runtime state.");
+            }
             set_json_response(
                 res,
                 code,
@@ -807,7 +982,16 @@ void ValinorHttpServer::register_routes() {
         }
         if (scheduler_ != nullptr) {
             if (auto st = scheduler_->apply_reconfigure(act_res.value()); !st.ok()) {
-                set_json_response(res, status_to_http_code(st.code), format_error_json("reconfigure_error", st.message));
+                const int code = status_to_http_code(st.code);
+                if (code >= 500) {
+                    (void)core::log_diag_error(
+                        "server",
+                        "reconfigure",
+                        "Scheduler failed applying /dev/reconfigure action",
+                        "http_status=" + std::to_string(code) + " error=" + st.to_string(),
+                        "Inspect scheduler state and retry POST /dev/reconfigure.");
+                }
+                set_json_response(res, code, format_error_json("reconfigure_error", st.message));
                 return;
             }
         }
@@ -851,7 +1035,7 @@ void ValinorHttpServer::register_routes() {
             return;
         }
         if (scheduler_ == nullptr) {
-            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            send_scheduler_unavailable(req, res);
             return;
         }
 
@@ -880,10 +1064,7 @@ void ValinorHttpServer::register_routes() {
             auto r = handle->wait_for_result();
             if (!r.ok()) {
                 lease->release(0u);
-                set_json_response(
-                    res,
-                    status_to_http_code(r.error_code()),
-                    format_error_json(status_to_error_type(r.error_code()), r.status().message));
+                send_status_error_response(req, res, r.status());
                 return;
             }
             lease->release(static_cast<uint64_t>(r.value().prompt_tokens) + r.value().completion_tokens);
@@ -923,8 +1104,8 @@ void ValinorHttpServer::register_routes() {
                         return true;
                     } else {
                         lease->release(0u);
-                        const std::string err_frame = format_sse_data(
-                            format_error_json(status_to_error_type(ev.error.code), ev.error.message));
+                        const int http_code = status_to_http_code(ev.error.code);
+                        const std::string err_frame = format_sse_data(build_status_error_json(ev.error, http_code));
                         (void)write_sse(sink, err_frame);
                         (void)write_sse(sink, "data: [DONE]\n\n");
                         sink.done();
@@ -954,7 +1135,7 @@ void ValinorHttpServer::register_routes() {
             return;
         }
         if (scheduler_ == nullptr) {
-            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            send_scheduler_unavailable(req, res);
             return;
         }
 
@@ -983,10 +1164,7 @@ void ValinorHttpServer::register_routes() {
             auto r = handle->wait_for_result();
             if (!r.ok()) {
                 lease->release(0u);
-                set_json_response(
-                    res,
-                    status_to_http_code(r.error_code()),
-                    format_error_json(status_to_error_type(r.error_code()), r.status().message));
+                send_status_error_response(req, res, r.status());
                 return;
             }
             lease->release(static_cast<uint64_t>(r.value().prompt_tokens) + r.value().completion_tokens);
@@ -1054,9 +1232,10 @@ void ValinorHttpServer::register_routes() {
                         return true;
                     } else {
                         lease->release(0u);
+                        const int http_code = status_to_http_code(ev.error.code);
                         (void)write_sse(
                             sink,
-                            format_sse_data(format_error_json(status_to_error_type(ev.error.code), ev.error.message)));
+                            format_sse_data(build_status_error_json(ev.error, http_code)));
                         (void)write_sse(sink, "data: [DONE]\n\n");
                         sink.done();
                         return true;
@@ -1085,7 +1264,7 @@ void ValinorHttpServer::register_routes() {
             return;
         }
         if (scheduler_ == nullptr) {
-            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            send_scheduler_unavailable(req, res);
             return;
         }
 
@@ -1113,10 +1292,7 @@ void ValinorHttpServer::register_routes() {
             auto r = handle->wait_for_result();
             if (!r.ok()) {
                 lease->release(0u);
-                set_json_response(
-                    res,
-                    status_to_http_code(r.error_code()),
-                    format_error_json(status_to_error_type(r.error_code()), r.status().message));
+                send_status_error_response(req, res, r.status());
                 return;
             }
             lease->release(static_cast<uint64_t>(r.value().prompt_tokens) + r.value().completion_tokens);
@@ -1285,9 +1461,10 @@ void ValinorHttpServer::register_routes() {
                         return true;
                     } else {
                         lease->release(0u);
+                        const int http_code = status_to_http_code(ev.error.code);
                         (void)write_sse(
                             sink,
-                            format_sse_event("error", format_error_json(status_to_error_type(ev.error.code), ev.error.message)));
+                            format_sse_event("error", build_status_error_json(ev.error, http_code)));
                         sink.done();
                         return true;
                     }
@@ -1315,7 +1492,7 @@ void ValinorHttpServer::register_routes() {
             return;
         }
         if (scheduler_ == nullptr) {
-            set_json_response(res, 503, format_error_json("server_error", "scheduler unavailable"));
+            send_scheduler_unavailable(req, res);
             return;
         }
 
@@ -1343,10 +1520,7 @@ void ValinorHttpServer::register_routes() {
             auto r = handle->wait_for_result();
             if (!r.ok()) {
                 lease->release(0u);
-                set_json_response(
-                    res,
-                    status_to_http_code(r.error_code()),
-                    format_error_json(status_to_error_type(r.error_code()), r.status().message));
+                send_status_error_response(req, res, r.status());
                 return;
             }
             lease->release(static_cast<uint64_t>(r.value().prompt_tokens) + r.value().completion_tokens);
@@ -1426,9 +1600,10 @@ void ValinorHttpServer::register_routes() {
                         return true;
                     } else {
                         lease->release(0u);
+                        const int http_code = status_to_http_code(ev.error.code);
                         (void)write_sse(
                             sink,
-                            format_sse_event("error", format_error_json(status_to_error_type(ev.error.code), ev.error.message)));
+                            format_sse_event("error", build_status_error_json(ev.error, http_code)));
                         sink.done();
                         return true;
                     }

@@ -1,5 +1,7 @@
 #include "valinor/server/api_keys.hpp"
 
+#include "valinor/core/diagnostics.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -355,7 +357,19 @@ AuthResult ApiKeyStore::authorize(
     // Always check file hot-reload BEFORE checking auth_enabled() so a comment-only
     // open-access --api-key-file immediately enables auth when a key is added and
     // cleanly reverts to open access when all keys are removed.
-    (void)reload_if_changed(false);
+    if (auto rel = reload_if_changed(false); !rel.ok()) {
+        std::filesystem::path pcopy;
+        {
+            std::shared_lock<std::shared_mutex> plk(mu_);
+            pcopy = key_file_path_;
+        }
+        (void)core::log_diag_warn(
+            "server",
+            "auth",
+            "API key file hot-reload failed; retaining previous in-memory keys",
+            "path=" + pcopy.string() + " error=" + rel.status().to_string(),
+            "Verify --api-key-file exists and is readable; fix file permissions or restore the file.");
+    }
 
     std::shared_lock<std::shared_mutex> lk(mu_);
     if (!auth_enabled_) {

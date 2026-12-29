@@ -2,6 +2,7 @@
 #include "valinor/engine/models/standard_dense.hpp"
 
 #include "valinor/core/calibration.hpp"
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/core/fault_injector.hpp"
 #include "valinor/core/gguf.hpp"
 #include "valinor/core/hw_probe.hpp"
@@ -1387,27 +1388,47 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                 }
 #endif
                 if (local_free_b > 0ull && check_need_b > local_free_b) {
+                    const auto&    zb       = budget_res.value();
                     const uint64_t need_mib = (check_need_b + (1ull << 20u) - 1ull) >> 20u;
                     const uint64_t free_mib = local_free_b >> 20u;
+                    const uint64_t w_mib    = (zb.static_weights_bytes + (1ull << 20u) - 1ull) >> 20u;
+                    const uint64_t kv_mib   = (zb.state_and_kv_bytes + (1ull << 20u) - 1ull) >> 20u;
+                    const uint64_t sc_mib   = (zb.activation_scratch_bytes + (1ull << 20u) - 1ull) >> 20u;
+                    const uint64_t dyn_mib  = (zb.dynamic_pool_bytes + (1ull << 20u) - 1ull) >> 20u;
+                    const std::string gpu_name =
+                        (r < cfg.world.ranks.size() && !cfg.world.ranks[r].name.empty())
+                            ? cfg.world.ranks[r].name
+                            : std::string("AMD GPU");
+                    const std::string ctx =
+                        "GPU " + std::to_string(rs.device_id) + " (" + gpu_name + ") required=" +
+                        std::to_string(need_mib) + " MiB budget=" + std::to_string(free_mib) +
+                        " MiB (Weights=" + std::to_string(w_mib) + " + KV=" + std::to_string(kv_mib) +
+                        " + Scratch=" + std::to_string(sc_mib) + " + Draft+Vision=" + std::to_string(dyn_mib) +
+                        " MiB)";
+                    const std::string fix =
+                        "Enable --dense-host-stream, increase --overflow-ffn-layers, lower --ctx-size, "
+                        "use -ctk q8 -ctv q4, disable -md, or pick a smaller quant.";
+                    (void)core::log_diag_error(
+                        "engine",
+                        "vram",
+                        "Local VRAM guard blocked WDDM Shared spill",
+                        ctx,
+                        fix);
                     return core::Status::Error(
                         core::ErrorCode::OutOfMemory,
-                        "Local VRAM guard: required " + std::to_string(need_mib) +
-                        " MiB on GPU " + std::to_string(rs.device_id) +
-                        " exceeds available dedicated local VRAM (" + std::to_string(free_mib) +
-                        " MiB; refusing to spill into WDDM Shared system memory — enable --dense-host-stream, "
-                        "increase --overflow-ffn-layers, lower --ctx-size, or use -ctk q8 -ctv q4)");
+                        "Local VRAM guard: " + ctx + " (refusing to spill into WDDM Shared system memory); Fix: " + fix);
                 }
                 if (local_budget_b > 0ull && check_need_b > local_budget_b) {
                     const uint64_t need_mib = (check_need_b + (1ull << 20u) - 1ull) >> 20u;
                     const uint64_t bud_mib  = local_budget_b >> 20u;
-                    core::log_printf(
-                        core::LogLevel::Warn,
-                        "muse_glimmer",
-                        "Allocation (%llu MiB) exceeds conservative WDDM local budget (%llu MiB) "
-                        "but fits inside physical dedicated VRAM (%llu MiB free)",
-                        static_cast<unsigned long long>(need_mib),
-                        static_cast<unsigned long long>(bud_mib),
-                        static_cast<unsigned long long>(local_free_b >> 20u));
+                    (void)core::log_diag_warn(
+                        "engine",
+                        "vram",
+                        "Allocation exceeds conservative WDDM local budget but fits physical dedicated VRAM",
+                        "GPU " + std::to_string(rs.device_id) + " required=" + std::to_string(need_mib) +
+                            " MiB wddm_budget=" + std::to_string(bud_mib) +
+                            " MiB dedicated_free=" + std::to_string(local_free_b >> 20u) + " MiB",
+                        "If Windows compositor competes for VRAM, lower --ctx-size or enable --dense-host-stream.");
                 }
             }
         }

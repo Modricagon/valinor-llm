@@ -40,9 +40,16 @@ core::Result<std::unique_ptr<IModelRunner>> ModelRegistry::create_for_architectu
     std::string_view architecture) const {
     auto it = factories_.find(std::string(architecture));
     if (it == factories_.end()) {
+        std::string supported;
+        for (const auto& name : supported_architectures()) {
+            if (!supported.empty()) supported += ", ";
+            supported += name;
+        }
         return core::Status::Error(
             core::ErrorCode::UnsupportedFormat,
-            "ModelRegistry: unsupported architecture '" + std::string(architecture) + "'");
+            "ModelRegistry: unsupported architecture '" + std::string(architecture) +
+                "' for Valinor Native (supported: " + supported +
+                "); use a supported model or select Valinor Classic in valinor-launcher");
     }
     auto runner = it->second();
     if (!runner) {

@@ -229,10 +229,19 @@ core::Result<int32_t> PagedKvManager::acquire_from_pool(
     }
 
     if (victim_blk < 0) {
-        return core::Status::Error(
-            core::ErrorCode::OutOfMemory,
-            is_swa ? "PagedKvManager: SWA physical block pool exhausted"
-                   : "PagedKvManager: Full-Attention physical block pool exhausted");
+        const uint32_t total_blks = static_cast<uint32_t>(pool.size());
+        const uint32_t free_blks  = static_cast<uint32_t>(free_list.size());
+        const uint32_t used_blks  = (total_blks >= free_blks) ? (total_blks - free_blks) : total_blks;
+        std::string msg = is_swa
+                              ? "PagedKvManager: SWA physical block pool exhausted ("
+                              : "PagedKvManager: Full-Attention physical block pool exhausted (";
+        msg += "blocks_used=" + std::to_string(used_blks) + "/" + std::to_string(total_blks);
+        msg += " active_seqs=" + std::to_string(seqs_.size());
+        if (config_.swa_window > 0u) {
+            msg += " swa_window=" + std::to_string(config_.swa_window);
+        }
+        msg += "); retry after active slots finish or reduce --ctx-size / --parallel / use -ctk q8 -ctv q4";
+        return core::Status::Error(core::ErrorCode::OutOfMemory, std::move(msg));
     }
 
     if (!is_swa) {

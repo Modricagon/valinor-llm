@@ -1173,7 +1173,8 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     if (plan.model_tier == ModelSupportTier::Unsupported) {
         plan.supported     = false;
         plan.reject_reason = "Unsupported model architecture '" + model.architecture +
-                             "' for Valinor Native (supported: muse-glimmer, nemotron_h_moe, nemochonk, qwen4exp, hy_v4_flash, llama, qwen2, qwen3, mistral)";
+                             "' for Valinor Native (supported: muse-glimmer, nemotron_h_moe, nemochonk, qwen4exp, hy_v4_flash, llama, qwen2, qwen3, mistral); "
+                             "Fix: use a supported architecture or select Valinor Classic in valinor-launcher";
         return plan;
     }
 
@@ -1185,28 +1186,40 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         }
         plan.supported     = false;
         plan.reject_reason = "Model contains dropped legacy quantization format(s) [" + names +
-                             "] which are not supported by Valinor Native (ADR-0008); use Valinor Classic or a modern Tier-A quant";
+                             "] which are not supported by Valinor Native (ADR-0008); "
+                             "Fix: switch to a modern Tier-A quant (Q4_K_M, IQ4_KS, IQ3_S, Q8_0, BF16) or select Valinor Classic in valinor-launcher";
         return plan;
     }
 
     // 2. Filter candidate free GPUs and classify unsupported RDNA 2 / busy / iGPU hardware.
     std::vector<GpuDeviceInfo> free_supported_gpus;
-    bool saw_rdna2    = false;
-    bool saw_busy     = false;
-    bool saw_igpu     = false;
-    bool saw_unaccess = false;
+    std::vector<std::string>   rdna2_details;
+    std::vector<std::string>   busy_details;
+    std::vector<std::string>   unaccess_details;
+    std::vector<std::string>   igpu_details;
+
+    auto fmt_gpu_brief = [](const GpuDeviceInfo& g) -> std::string {
+        const std::string gname = g.name.empty() ? std::string(gpu_arch_name(g.arch)) : g.name;
+        std::string s = "GPU " + std::to_string(g.rocm_ordinal) + " (" + gname + ", " +
+                        std::to_string(g.vram_free_mib) + "/" + std::to_string(g.vram_total_mib) + " MiB free";
+        if (g.drm_render_minor >= 0) {
+            s += ", /dev/dri/renderD" + std::to_string(g.drm_render_minor);
+        }
+        s += ")";
+        return s;
+    };
 
     for (const auto& g_raw : hw.gpus) {
         if (!g_raw.render_accessible) {
-            saw_unaccess = true;
+            unaccess_details.push_back(fmt_gpu_brief(g_raw));
             continue;
         }
         if (g_raw.arch == GpuArch::Gfx103 && (g_raw.is_discrete || g_raw.vram_total_mib >= 7168)) {
-            saw_rdna2 = true;
+            rdna2_details.push_back(fmt_gpu_brief(g_raw));
             continue;
         }
         if (!g_raw.is_discrete && !g_raw.is_unified) {
-            saw_igpu = true;
+            igpu_details.push_back(fmt_gpu_brief(g_raw));
             continue;
         }
         if (!is_m1_supported_gpu_arch(g_raw.arch)) {
@@ -1224,24 +1237,42 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
             const uint64_t idle_free = (eff_budget > 0u) ? eff_budget : idle_cap;
             g.vram_free_mib = std::max(g.vram_free_mib, idle_free);
         } else if (!is_gpu_free_for_plan(g)) {
-            saw_busy = true;
+            busy_details.push_back(fmt_gpu_brief(g));
             continue;
         }
         free_supported_gpus.push_back(g);
     }
 
+    auto join_details = [](const std::vector<std::string>& items) -> std::string {
+        std::string out;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i > 0) out += "; ";
+            out += items[i];
+        }
+        return out;
+    };
+
     if (free_supported_gpus.empty()) {
         plan.supported = false;
-        if (saw_rdna2) {
-            plan.reject_reason = "Detected AMD RDNA 2 (gfx103x) GPU only; RDNA 2 primary-tier support arrives in Milestone 5 — select Valinor Classic in valinor-launcher";
-        } else if (saw_busy) {
-            plan.reject_reason = "All compatible AMD RDNA 3/4 GPUs are currently busy (insufficient free VRAM)";
-        } else if (saw_unaccess) {
-            plan.reject_reason = "AMD GPU KFD nodes found but /dev/dri/renderD* is inaccessible (container passthrough permission denied)";
-        } else if (saw_igpu) {
-            plan.reject_reason = "Only small integrated GPU detected (< 7 GiB VRAM); no compatible discrete RDNA 3/4 or Strix Halo UMA GPU available";
+        if (!rdna2_details.empty()) {
+            plan.reject_reason = "Detected AMD RDNA 2 (gfx103x) GPU only [" + join_details(rdna2_details) +
+                                 "]; RDNA 2 primary-tier support arrives in Milestone 5 — "
+                                 "Fix: select Valinor Classic in valinor-launcher";
+        } else if (!busy_details.empty()) {
+            plan.reject_reason = "All compatible AMD RDNA 3/4 GPUs are currently busy (insufficient free VRAM) [" +
+                                 join_details(busy_details) +
+                                 "]; Fix: close competing GPU processes, stop existing valinor-server, or pass --ignore-busy for dry-run estimation";
+        } else if (!unaccess_details.empty()) {
+            plan.reject_reason = "AMD GPU KFD nodes found [" + join_details(unaccess_details) +
+                                 "] but /dev/dri/renderD* is inaccessible (container passthrough permission denied); "
+                                 "Fix: add user to 'render'/'video' group, run 'chmod 666 /dev/dri/renderD*', or pass /dev/dri into LXC container config";
+        } else if (!igpu_details.empty()) {
+            plan.reject_reason = "Only small integrated GPU detected (< 7 GiB VRAM) [" + join_details(igpu_details) +
+                                 "]; no compatible discrete RDNA 3/4 or Strix Halo UMA GPU available; "
+                                 "Fix: check HIP_VISIBLE_DEVICES / display GPU assignment or run on a supported RDNA 3/4 GPU";
         } else {
-            plan.reject_reason = "No compatible AMD RDNA 3/4 (gfx11/gfx12) GPU detected";
+            plan.reject_reason = "No compatible AMD RDNA 3/4 (gfx11/gfx12) GPU detected; "
+                                 "Fix: verify AMD ROCm/HIP driver installation, /dev/kfd + /dev/dri permissions, and HIP_VISIBLE_DEVICES";
         }
         return plan;
     }
@@ -1714,21 +1745,48 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         (avail_ram_mib >= 8192) &&
         ((plan.world_size == 1 && min_rank_free_mib >= 10240) || user_forces_dense_stream);
 
+    auto rank_gpu_label = [&](size_t r) -> std::string {
+        const int ord = (r < plan.ranks.size()) ? plan.ranks[r].rocm_ordinal : 0;
+        std::string name;
+        for (const auto& g : hw.gpus) {
+            if (g.rocm_ordinal == ord && !g.name.empty()) {
+                name = g.name;
+                break;
+            }
+        }
+        if (name.empty() && r < plan.ranks.size()) {
+            name = std::string(gpu_arch_name(plan.ranks[r].arch));
+        }
+        return "GPU " + std::to_string(ord) + " (" + (name.empty() ? std::string("AMD GPU") : name) + ")";
+    };
+
     if (model.is_moe()) {
         if (dense_per_rank_mib + 2560.0 > static_cast<double>(min_rank_budget_mib)) {
+            const uint64_t w_mib   = static_cast<uint64_t>(std::ceil(dense_per_rank_mib));
+            const uint64_t req_mib = w_mib + 2560u;
             plan.supported     = false;
-            plan.reject_reason = "OOM guard: dense weights (" + std::to_string(static_cast<uint64_t>(dense_per_rank_mib)) +
-                                 " MiB/rank) + 2560 MiB runtime headroom exceed free VRAM (" +
-                                 std::to_string(min_rank_budget_mib) + " MiB/rank)";
+            plan.reject_reason = "OOM guard: " + rank_gpu_label(0u) + " requires " + std::to_string(req_mib) +
+                                 " MiB vs " + std::to_string(min_rank_budget_mib) +
+                                 " MiB budget (Weights=" + std::to_string(w_mib) +
+                                 " + KV+Scratch+Runtime=2560 + Draft=0 + Vision=0 MiB); "
+                                 "Fix: use a smaller quant, reduce --ctx-size / -ctk q8 -ctv q4, or enable multi-GPU --tp 2";
             return plan;
         }
     } else if (can_dense_host_stream) {
         const double min_resident_per_rank_mib = non_ffn_dense_mib / static_cast<double>(plan.world_size);
         if (min_resident_per_rank_mib + kDenseMinScratchMib + dense_min_kv_mib > static_cast<double>(min_rank_free_mib)) {
+            const uint64_t w_mib  = static_cast<uint64_t>(std::ceil(min_resident_per_rank_mib));
+            const uint64_t kv_mib = static_cast<uint64_t>(std::ceil(dense_min_kv_mib));
+            const uint64_t sc_mib = static_cast<uint64_t>(std::ceil(kDenseMinScratchMib));
+            const uint64_t req_m  = w_mib + kv_mib + sc_mib;
             plan.supported     = false;
-            plan.reject_reason = "OOM guard: non-FFN dense weights (" + std::to_string(static_cast<uint64_t>(min_resident_per_rank_mib)) +
-                                 " MiB/rank) + minimal KV/scratch headroom exceed free local VRAM (" +
-                                 std::to_string(min_rank_free_mib) + " MiB/rank)";
+            plan.reject_reason = "OOM guard: non-FFN dense weights on " + rank_gpu_label(0u) + " require " +
+                                 std::to_string(req_m) + " MiB vs " + std::to_string(min_rank_free_mib) +
+                                 " MiB budget (Weights=" + std::to_string(w_mib) +
+                                 " + KV=" + std::to_string(kv_mib) +
+                                 " + Scratch=" + std::to_string(sc_mib) +
+                                 " + Draft=0 + Vision=0 MiB); "
+                                 "Fix: use a smaller quant, lower --ctx-size, or enable multi-GPU --tp 2";
             return plan;
         }
     } else {
@@ -1738,11 +1796,19 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
             const double rank_w = rank_static_dense_at(r);
             const uint64_t rank_cap = user_forbids_dense_stream ? plan.ranks[r].vram_free_mib : rank_budget_mib_at(r);
             if (rank_w + kDenseMinScratchMib + dense_min_kv_mib > static_cast<double>(rank_cap)) {
+                const uint64_t w_mib  = static_cast<uint64_t>(std::ceil(rank_w));
+                const uint64_t kv_mib = static_cast<uint64_t>(std::ceil(dense_min_kv_mib));
+                const uint64_t sc_mib = static_cast<uint64_t>(std::ceil(kDenseMinScratchMib));
+                const uint64_t req_m  = w_mib + kv_mib + sc_mib;
                 plan.supported     = false;
-                plan.reject_reason = "OOM guard: dense model Rank " + std::to_string(r) + " (" +
-                                     std::to_string(static_cast<uint64_t>(std::ceil(rank_w))) +
-                                     " MiB/rank) + minimal KV/scratch headroom exceed free local VRAM (" +
-                                     std::to_string(rank_cap) + " MiB/rank)";
+                plan.reject_reason = "OOM guard: dense model Rank " + std::to_string(r) + " on " +
+                                     rank_gpu_label(r) + " requires " + std::to_string(req_m) +
+                                     " MiB vs " + std::to_string(rank_cap) +
+                                     " MiB budget (Weights=" + std::to_string(w_mib) +
+                                     " + KV=" + std::to_string(kv_mib) +
+                                     " + Scratch=" + std::to_string(sc_mib) +
+                                     " + Draft=0 + Vision=0 MiB); "
+                                     "Fix: enable --dense-host-stream, use a smaller quant, lower --ctx-size / -ctk q8 -ctv q4, or use multi-GPU --tp 2";
                 return plan;
             }
         }
@@ -2024,24 +2090,32 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                             " MiB available); falling back to ALL_VRAM local fit");
                     } else {
                         plan.supported     = false;
-                        plan.reject_reason = "OOM guard: DENSE_HOST_STREAM requires " +
+                        plan.reject_reason = "OOM guard: DENSE_HOST_STREAM on " + rank_gpu_label(0u) + " requires " +
                                              std::to_string(final_ram_mib) + " MiB streamed host weights + " +
                                              std::to_string(dense_eff_margin_est) +
                                              " MiB OS margin (" + std::to_string(final_ram_mib + dense_eff_margin_est) +
-                                             " MiB total) which exceeds available host RAM (" +
-                                             std::to_string(avail_ram_mib) +
-                                             " MiB); use a smaller quant or add system RAM";
+                                             " MiB total) vs " + std::to_string(avail_ram_mib) +
+                                             " MiB available host RAM (VRAM zones: Weights=" +
+                                             std::to_string(static_cast<uint64_t>(std::llround(best.static_w_mib))) +
+                                             " + KV=" + std::to_string(static_cast<uint64_t>(std::llround(best.kv_mib))) +
+                                             " + Scratch=" + std::to_string(static_cast<uint64_t>(std::llround(best.scratch_mib))) +
+                                             " + Draft=" + std::to_string(static_cast<uint64_t>(std::ceil(best.dyn_pool_mib))) +
+                                             " + Vision=0 MiB); Fix: use a smaller quant, close host apps to free RAM, or disable drafter (-md)";
                         return plan;
                     }
                 } else if (!vram_ok && !ov.overflow_ffn_layers.has_value() && !ov.n_ctx.has_value()) {
                     plan.supported     = false;
                     plan.reject_reason = "OOM guard: even with " + std::to_string(best.k) + "/" +
                                          std::to_string(model.block_count) +
-                                         " FFN layers streamed from host RAM, required local VRAM (" +
-                                         std::to_string(final_vram_mib) +
-                                         " MiB) exceeds usable local VRAM budget (" +
-                                         std::to_string(min_rank_budget_mib) +
-                                         " MiB); use a smaller quant or multi-GPU TP";
+                                         " FFN layers streamed from host RAM, " + rank_gpu_label(0u) +
+                                         " requires " + std::to_string(final_vram_mib) +
+                                         " MiB vs " + std::to_string(min_rank_budget_mib) +
+                                         " MiB budget (Weights=" +
+                                         std::to_string(static_cast<uint64_t>(std::llround(best.static_w_mib))) +
+                                         " + KV=" + std::to_string(static_cast<uint64_t>(std::llround(best.kv_mib))) +
+                                         " + Scratch=" + std::to_string(static_cast<uint64_t>(std::llround(best.scratch_mib))) +
+                                         " + Draft=" + std::to_string(static_cast<uint64_t>(std::ceil(best.dyn_pool_mib))) +
+                                         " + Vision=0 MiB); Fix: use a smaller quant, lower --ctx-size / -ctk q8 -ctv q4, disable -md, or use multi-GPU --tp 2";
                     return plan;
                 } else {
                     dense_host_stream_active        = true;
@@ -2176,12 +2250,21 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                             " with KV=q8/q4 (enable --dense-host-stream for larger context/drafter headroom)");
                         dense_tight_local_fit = true;
                     } else {
+                        const uint64_t w_mib  = static_cast<uint64_t>(std::ceil(rank_static_dense_at(0u)));
+                        const uint64_t kv_mib = static_cast<uint64_t>(std::ceil(estimate_tight_dense_kv_mib(
+                            model, 2048, 256, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots)));
+                        const uint64_t sc_mib = static_cast<uint64_t>(std::ceil(
+                            estimate_allvram_dense_scratch_mib(model, 256, plan.world_size)));
+                        const uint64_t req_m  = w_mib + kv_mib + sc_mib;
                         plan.supported     = false;
-                        plan.reject_reason = "OOM guard: ALL_VRAM dense fit requires > " +
+                        plan.reject_reason = "OOM guard: ALL_VRAM dense fit on " + rank_gpu_label(0u) +
+                                             " requires " + std::to_string(req_m) + " MiB vs " +
                                              std::to_string(min_rank_budget_mib) +
-                                             " MiB local VRAM even at ctx=2048, ubatch=256 (static weights ~" +
-                                             std::to_string(static_cast<uint64_t>(std::ceil(rank_static_dense_at(0u)))) +
-                                             " MiB/rank); use a smaller quant, more host RAM for DENSE_HOST_STREAM, or multi-GPU TP";
+                                             " MiB budget even at ctx=2048, ubatch=256 (Weights=" +
+                                             std::to_string(w_mib) + " + KV=" + std::to_string(kv_mib) +
+                                             " + Scratch=" + std::to_string(sc_mib) +
+                                             " + Draft=0 + Vision=0 MiB); "
+                                             "Fix: enable --dense-host-stream, use a smaller quant, lower --ctx-size, or use multi-GPU --tp 2";
                         return plan;
                     }
                 } else if (chosen_ctx <= 32768 && (rank_static_dense_at(0u) + 1536.0 > local_vram_cap_mib)) {
@@ -2678,11 +2761,15 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
 
         if (!all_ranks_within_budget(bad_rank, bad_req, bad_cap)) {
             plan.supported     = false;
-            plan.reject_reason = "OOM guard: Rank " + std::to_string(bad_rank) +
-                                 " requires " + std::to_string(bad_req) +
-                                 " MiB local VRAM which exceeds usable budget (" +
-                                 std::to_string(bad_cap) +
-                                 " MiB); use a smaller quant or add VRAM";
+            plan.reject_reason = "OOM guard: Rank " + std::to_string(bad_rank) + " on " +
+                                 rank_gpu_label(bad_rank) + " requires " + std::to_string(bad_req) +
+                                 " MiB vs " + std::to_string(bad_cap) +
+                                 " MiB budget (Weights=" + std::to_string(plan.planned_static_weights_mib) +
+                                 " + KV=" + std::to_string(plan.planned_state_kv_mib) +
+                                 " + Scratch=" + std::to_string(plan.planned_scratch_mib) +
+                                 " + Draft=" + std::to_string(plan.planned_dynamic_pool_mib) +
+                                 " + Vision=" + std::to_string(plan.planned_vision_extra_mib) +
+                                 " MiB); Fix: enable --dense-host-stream, lower --ctx-size / -ctk q8 -ctv q4, disable -md, or use a smaller quant";
         }
     }
     return plan;

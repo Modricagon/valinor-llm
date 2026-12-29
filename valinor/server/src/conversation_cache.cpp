@@ -1,5 +1,6 @@
 #include "valinor/server/conversation_cache.hpp"
 
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/core/fault_injector.hpp"
 #include "valinor/core/log.hpp"
 #include "valinor/core/sha256.hpp"
@@ -478,6 +479,12 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
     std::filesystem::create_directories(cfg_.dir, ec);
     if (ec) {
         effective_budget_bytes_.store(0u, std::memory_order_release);
+        (void)core::log_diag_warn(
+            "server",
+            "disk-cache",
+            "Failed to create disk KV cache directory; degrading gracefully without disk persistence (server continues serving)",
+            "path=" + cfg_.dir.string() + " os_error=" + ec.message(),
+            "Check directory permissions or pass --cache-disk-dir <writable_path> or --no-cache-disk.");
         return core::Status::Error(
             core::ErrorCode::IoError,
             "DiskKvCacheStore: failed creating cache directory " + cfg_.dir.string() + ": " + ec.message());
@@ -516,6 +523,12 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
         auto ver = engine::kv::verify_valkv_file(p, fp_or_null(expected_fp));
         if (!ver.ok()) {
             ++skipped;
+            (void)core::log_diag_warn(
+                "server",
+                "disk-cache",
+                "Skipping corrupt or incompatible .valkv cache file during startup scan; server continues serving",
+                "path=" + p.string() + " reason=" + ver.status().to_string(),
+                "Delete the corrupt .valkv file or clear --cache-disk-dir if warnings persist.");
             continue;
         }
         const auto& hdr = ver.value();
@@ -719,18 +732,34 @@ void DiskKvCacheStore::persist_one(const PendingWrite& item) {
     const auto&    blob      = blob_res.value();
     const uint64_t file_size = static_cast<uint64_t>(blob.size());
     const uint64_t budget    = effective_budget_bytes_.load(std::memory_order_acquire);
+    const std::filesystem::path final_path = cfg_.dir / (item.key_hex + ".valkv");
+    auto format_free_space = [&]() -> std::string {
+        if (mem_probe_ != nullptr) {
+            if (auto avail = mem_probe_->available_disk_bytes(cfg_.dir); avail.has_value()) {
+                return std::to_string(*avail / (1024ull * 1024ull)) + " MiB";
+            }
+        }
+        return "unknown";
+    };
     if (file_size > budget) {
+        (void)core::log_diag_warn(
+            "server",
+            "disk-cache",
+            "Skipping .valkv write exceeding disk cache budget or free-space cap; degrading gracefully (server continues serving)",
+            "path=" + final_path.string() + " snapshot_bytes=" + std::to_string(file_size) +
+                " budget_bytes=" + std::to_string(budget) + " free_disk=" + format_free_space(),
+            "Free disk space, raise --cache-disk <MiB>, or disable disk caching with --no-cache-disk.");
         return;
     }
 
-    const std::filesystem::path final_path = cfg_.dir / (item.key_hex + ".valkv");
     if (auto st = atomic_write_bytes(final_path, blob); !st.ok()) {
-        core::log_printf(
-            core::LogLevel::Warn,
-            "conversation_cache",
-            "DiskKvCacheStore write failed for %s: %s",
-            item.key_hex.c_str(),
-            st.to_string().c_str());
+        (void)core::log_diag_warn(
+            "server",
+            "disk-cache",
+            "Disk KV cache write failed; degrading gracefully without persisting snapshot (server continues serving)",
+            "path=" + final_path.string() + " os_error=" + st.to_string() +
+                " snapshot_bytes=" + std::to_string(file_size) + " free_disk=" + format_free_space(),
+            "Free disk space, verify write permissions on --cache-disk-dir, or disable with --no-cache-disk.");
         return;
     }
 
@@ -840,6 +869,12 @@ std::optional<RestoredPrefix> DiskKvCacheStore::lookup_and_load(
             c.path, fp_or_null(fp_copy), &hdr);
         if (!snap_res.ok()) {
             // File vanished or corrupted after startup scan: drop cleanly and try next candidate
+            (void)core::log_diag_warn(
+                "server",
+                "disk-cache",
+                "Corrupt or unreadable .valkv cache entry evicted on load; degrading gracefully to recompute (server continues serving)",
+                "path=" + c.path.string() + " reason=" + snap_res.status().to_string(),
+                "Corrupt entry was evicted automatically; check disk health or clear --cache-disk-dir if warnings persist.");
             std::lock_guard<std::mutex> lk(index_mu_);
             ++corrupt_skipped_total_;
             if (auto it = index_.find(c.key_hex); it != index_.end()) {
@@ -893,6 +928,12 @@ core::Result<engine::kv::KvPrefixSnapshot> DiskKvCacheStore::load_by_key(
     auto res = engine::kv::read_valkv_file(
         target_path, fp_or_null(fp_copy), &hdr);
     if (!res.ok()) {
+        (void)core::log_diag_warn(
+            "server",
+            "disk-cache",
+            "Corrupt or unreadable pinned .valkv cache file evicted; degrading gracefully (server continues serving)",
+            "path=" + target_path.string() + " reason=" + res.status().to_string(),
+            "Corrupt entry was evicted automatically; server will rebuild it on next prompt promotion.");
         std::lock_guard<std::mutex> lk(index_mu_);
         ++corrupt_skipped_total_;
         if (auto it = index_.find(key_hex); it != index_.end()) {
@@ -1031,11 +1072,12 @@ core::Status SystemPromptLearner::load(const engine::kv::KvCacheFingerprint& fp)
     const std::string_view sv(reinterpret_cast<const char*>(raw.value().data()), raw.value().size());
     auto j = nlohmann::json::parse(sv.begin(), sv.end(), nullptr, false);
     if (j.is_discarded() || !j.is_object() || !j.contains("prefixes") || !j["prefixes"].is_array()) {
-        core::log_printf(
-            core::LogLevel::Warn,
-            "conversation_cache",
-            "Ignoring malformed learned-prefixes.json at %s",
-            cfg_.store_path.string().c_str());
+        (void)core::log_diag_warn(
+            "server",
+            "disk-cache",
+            "Ignoring malformed learned-prefixes.json; degrading gracefully with empty table (server continues serving)",
+            "path=" + cfg_.store_path.string(),
+            "Delete or repair learned-prefixes.json, or pass --no-prompt-learn to disable prefix learning.");
         return core::Status::Ok();
     }
 
@@ -1251,6 +1293,13 @@ core::Status SystemPromptLearner::save_locked() const {
     if (st.ok()) {
         dirty_       = false;
         last_save_s_ = now_epoch_s();
+    } else {
+        (void)core::log_diag_warn(
+            "server",
+            "disk-cache",
+            "Failed writing learned-prefixes.json; degrading gracefully (server continues serving)",
+            "path=" + cfg_.store_path.string() + " os_error=" + st.to_string(),
+            "Check disk space and write permissions on the data directory, or pass --no-prompt-learn.");
     }
     return st;
 }

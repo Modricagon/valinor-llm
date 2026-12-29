@@ -82,8 +82,12 @@ public:
             return Status::Ok();
         }
         if (count > remaining()) {
-            return Status::Error(ErrorCode::CorruptFormat,
-                                 "unexpected EOF in GGUF file " + path_.string());
+            return Status::Error(
+                ErrorCode::CorruptFormat,
+                "unexpected EOF in GGUF file " + path_.string() +
+                    " at byte offset " + std::to_string(pos_) +
+                    " (needed " + std::to_string(count) + " bytes, remaining " +
+                    std::to_string(remaining()) + " of " + std::to_string(file_size_) + ")");
         }
 
         size_t written = 0;
@@ -98,8 +102,10 @@ public:
                 buf_     = std::move(res.value());
                 buf_pos_ = 0;
                 if (buf_.empty()) {
-                    return Status::Error(ErrorCode::CorruptFormat,
-                                         "short read in GGUF file " + path_.string());
+                    return Status::Error(
+                        ErrorCode::CorruptFormat,
+                        "short read in GGUF file " + path_.string() +
+                            " at byte offset " + std::to_string(pos_));
                 }
             }
             const size_t avail = buf_.size() - buf_pos_;
@@ -115,8 +121,12 @@ public:
 
     Status skip_bytes(uint64_t count) {
         if (count > remaining()) {
-            return Status::Error(ErrorCode::CorruptFormat,
-                                 "skip past EOF in GGUF file " + path_.string());
+            return Status::Error(
+                ErrorCode::CorruptFormat,
+                "skip past EOF in GGUF file " + path_.string() +
+                    " at byte offset " + std::to_string(pos_) +
+                    " (skip=" + std::to_string(count) + ", remaining=" +
+                    std::to_string(remaining()) + ")");
         }
         const uint64_t avail = buf_.size() - buf_pos_;
         if (count <= avail) {
@@ -149,8 +159,10 @@ public:
         }
         const uint64_t len = len_res.value();
         if (len > kMaxStringBytes || len > remaining()) {
-            return Status::Error(ErrorCode::CorruptFormat,
-                                 "invalid GGUF string length (" + std::to_string(len) + ")");
+            return Status::Error(
+                ErrorCode::CorruptFormat,
+                "invalid GGUF string length (" + std::to_string(len) + ") in " + path_.string() +
+                    " at byte offset " + std::to_string(pos_));
         }
         std::string s(static_cast<size_t>(len), '\0');
         if (len > 0) {
@@ -168,8 +180,10 @@ public:
         }
         const uint64_t len = len_res.value();
         if (len > kMaxStringBytes || len > remaining()) {
-            return Status::Error(ErrorCode::CorruptFormat,
-                                 "invalid GGUF string length in skipped array (" + std::to_string(len) + ")");
+            return Status::Error(
+                ErrorCode::CorruptFormat,
+                "invalid GGUF string length in skipped array (" + std::to_string(len) + ") in " +
+                    path_.string() + " at byte offset " + std::to_string(pos_));
         }
         return skip_bytes(len);
     }
@@ -665,8 +679,10 @@ Result<GgufFile> read_gguf_file(
     }
     const uint64_t file_size = size_res.value();
     if (file_size < 24) {
-        return Status::Error(ErrorCode::CorruptFormat,
-                             "GGUF file too small (< 24 bytes): " + path.string());
+        return Status::Error(
+            ErrorCode::CorruptFormat,
+            "GGUF file too small (< 24 bytes, size=" + std::to_string(file_size) +
+                " bytes at byte offset 0): " + path.string());
     }
 
     auto mtime_res = io.mtime_ns(path);
@@ -677,8 +693,9 @@ Result<GgufFile> read_gguf_file(
     auto magic_res = cur.read_le<uint32_t>();
     if (!magic_res.ok()) return magic_res.status();
     if (magic_res.value() != kGgufMagicLE) {
-        return Status::Error(ErrorCode::CorruptFormat,
-                             "invalid GGUF magic in " + path.string());
+        return Status::Error(
+            ErrorCode::CorruptFormat,
+            "invalid GGUF magic at byte offset 0 (expected 'GGUF') in " + path.string());
     }
 
     auto ver_res = cur.read_le<uint32_t>();
@@ -697,12 +714,16 @@ Result<GgufFile> read_gguf_file(
     const uint64_t n_tensors = nt_res.value();
     const uint64_t n_kv      = nkv_res.value();
     if (n_tensors > kMaxTensorCount) {
-        return Status::Error(ErrorCode::CorruptFormat,
-                             "GGUF tensor count exceeds safety limit (" + std::to_string(n_tensors) + ")");
+        return Status::Error(
+            ErrorCode::CorruptFormat,
+            "GGUF tensor count exceeds safety limit (" + std::to_string(n_tensors) +
+                ") at byte offset " + std::to_string(cur.pos()) + " in " + path.string());
     }
     if (n_kv > kMaxKvCount) {
-        return Status::Error(ErrorCode::CorruptFormat,
-                             "GGUF metadata KV count exceeds safety limit (" + std::to_string(n_kv) + ")");
+        return Status::Error(
+            ErrorCode::CorruptFormat,
+            "GGUF metadata KV count exceeds safety limit (" + std::to_string(n_kv) +
+                ") at byte offset " + std::to_string(cur.pos()) + " in " + path.string());
     }
 
     GgufFile out;
@@ -797,9 +818,11 @@ Result<GgufFile> read_gguf_file(
     out.header_hash = cur.header_hash();
 
     if (options.validate_tensor_bounds && out.data_offset > file_size) {
-        return Status::Error(ErrorCode::CorruptFormat,
-                             "GGUF data_offset (" + std::to_string(out.data_offset) +
-                             ") exceeds file size (" + std::to_string(file_size) + ")");
+        return Status::Error(
+            ErrorCode::CorruptFormat,
+            "GGUF data_offset (" + std::to_string(out.data_offset) +
+                ") exceeds file size (" + std::to_string(file_size) +
+                ") at byte offset " + std::to_string(cur.pos()) + " in " + path.string());
     }
 
     for (auto& t : out.tensors) {
@@ -812,8 +835,12 @@ Result<GgufFile> read_gguf_file(
         if (options.validate_tensor_bounds) {
             uint64_t end_off = 0;
             if (!checked_add_u64(abs_off, t.byte_size, end_off) || end_off > file_size) {
-                return Status::Error(ErrorCode::CorruptFormat,
-                                     "tensor data extends past EOF for " + t.name);
+                return Status::Error(
+                    ErrorCode::CorruptFormat,
+                    "tensor data extends past EOF for " + t.name +
+                        " at byte offset " + std::to_string(abs_off) +
+                        " (required_end=" + std::to_string(end_off) +
+                        ", file_size=" + std::to_string(file_size) + ") in " + path.string());
             }
         }
     }

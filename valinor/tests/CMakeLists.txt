@@ -97,6 +97,42 @@ if(WIN32 AND VALINOR_ENABLE_HIP AND HIP_BIN_INSTALL_DIR)
 endif()
 
 # ---------------------------------------------------------------------------
+# Layer 1 (WP-H5) — Structured Failure-Mode Diagnostics Fault Matrix (Mandate #6)
+# Exercises all 14 Mandatory Failure-Mode Diagnostic Matrix categories on CPU!
+# ---------------------------------------------------------------------------
+add_executable(valinor-test-failure-diagnostics
+    server/test_failure_diagnostics.cpp
+)
+add_dependencies(valinor-test-failure-diagnostics valinor-server)
+
+target_include_directories(valinor-test-failure-diagnostics
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+target_link_libraries(valinor-test-failure-diagnostics
+    PRIVATE
+        valinor::server_core
+        valinor::engine
+        valinor::core
+        valinor::httplib
+        valinor::json
+        valinor::doctest
+        valinor::build_flags
+)
+target_compile_definitions(valinor-test-failure-diagnostics
+    PRIVATE
+        VALINOR_SERVER_BIN_PATH="$<TARGET_FILE:valinor-server>"
+)
+
+add_test(NAME valinor-test-failure-diagnostics COMMAND valinor-test-failure-diagnostics)
+if(WIN32 AND VALINOR_ENABLE_HIP AND HIP_BIN_INSTALL_DIR)
+    set_tests_properties(valinor-test-failure-diagnostics PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+    )
+endif()
+
+# ---------------------------------------------------------------------------
 # Layer 2 & 3 — GPU Runtime, Kernel Matrix & Synthetic Toy-Model E2E (HIP ON)
 # ---------------------------------------------------------------------------
 if(VALINOR_ENABLE_HIP)
@@ -409,4 +445,29 @@ add_test(
 add_test(
     NAME check_cpu_portability_selftest
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_cpu_portability.py" --selftest
+)
+
+add_test(
+    NAME check_error_logging
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_error_logging.py" --root "${CMAKE_SOURCE_DIR}"
+)
+
+add_test(
+    NAME check_error_logging_selftest
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_error_logging.py" --selftest
+)
+
+add_test(
+    NAME check_ecosystem_sync
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_ecosystem_sync.py" --repo-root "${CMAKE_SOURCE_DIR}/.."
+)
+
+add_test(
+    NAME check_ecosystem_sync_selftest
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_ecosystem_sync.py" --selftest
+)
+
+add_test(
+    NAME test_dev_server_bench
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tests/python/test_dev_server_bench.py"
 )

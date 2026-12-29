@@ -1,6 +1,7 @@
 #include "valinor/engine/runtime/hip_raii.hpp"
 #include "valinor/engine/runtime/step_params.hpp"
 
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/core/log.hpp"
 
 #include <algorithm>
@@ -26,9 +27,16 @@ int hex_digit_value(char c) noexcept {
 }
 
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
-core::Status hip_error_to_status(hipError_t err, std::string_view context) {
+core::Status hip_error_to_status(hipError_t err, std::string_view context, int device_id = -1) {
     if (err == hipSuccess) {
         return core::Status::Ok();
+    }
+    int resolved_dev = device_id;
+    if (resolved_dev < 0 && context != "hipGetDevice" && context != "hipGetDeviceCount") {
+        int cur = -1;
+        if (hipGetDevice(&cur) == hipSuccess) {
+            resolved_dev = cur;
+        }
     }
     core::ErrorCode code = core::ErrorCode::InternalError;
     switch (err) {
@@ -49,17 +57,13 @@ core::Status hip_error_to_status(hipError_t err, std::string_view context) {
             code = core::ErrorCode::InternalError;
             break;
     }
-    std::string msg(context);
-    msg += ": ";
     const char* name = hipGetErrorName(err);
     const char* desc = hipGetErrorString(err);
-    msg += (name != nullptr) ? name : "hipError";
-    if (desc != nullptr && desc[0] != '\0') {
-        msg += " (";
-        msg += desc;
-        msg += ")";
-    }
-    return core::Status::Error(code, std::move(msg));
+    (void)core::emit_diagnostic(
+        core::format_hip_diagnostic("engine", context, resolved_dev, name, desc));
+    return core::Status::Error(
+        code,
+        core::format_hip_error_message(context, resolved_dev, name, desc));
 }
 
 core::Result<int> resolve_device_id(int device_id) {
@@ -127,6 +131,12 @@ void HotLoopGuard::record_violation(std::string_view operation) noexcept {
         "HotLoopGuard violation: '%.*s' called inside active inference hot loop",
         static_cast<int>(operation.size()),
         operation.data());
+    (void)core::log_diag_error(
+        "engine",
+        "runtime",
+        "HotLoopGuard violation: allocation/free attempted inside active inference hot loop",
+        "operation=" + std::string(operation),
+        "Pre-allocate all GPU/pinned buffers inside VramArena before entering the decode/prefill hot loop.");
 }
 
 // ---------------------------------------------------------------------------
@@ -249,7 +259,7 @@ core::Result<std::vector<HipDeviceInfo>> query_hip_device_info() {
         hipDeviceProp_t prop{};
         err = hipGetDeviceProperties(&prop, i);
         if (err != hipSuccess) {
-            return hip_error_to_status(err, "hipGetDeviceProperties");
+            return hip_error_to_status(err, "hipGetDeviceProperties", i);
         }
 
         HipDeviceInfo info{};
@@ -342,7 +352,7 @@ core::Result<HipDeviceGuard> HipDeviceGuard::make(int device_id) {
     if (prev != device_id) {
         hipError_t err = hipSetDevice(device_id);
         if (err != hipSuccess) {
-            return hip_error_to_status(err, "hipSetDevice");
+            return hip_error_to_status(err, "hipSetDevice", device_id);
         }
     }
     HipDeviceGuard g;
@@ -416,7 +426,7 @@ core::Result<HipStream> HipStream::create(int device_id, StreamKind kind, bool n
     const unsigned int flags = non_blocking ? hipStreamNonBlocking : hipStreamDefault;
     hipError_t err = hipStreamCreateWithFlags(&s.handle_, flags);
     if (err != hipSuccess) {
-        return hip_error_to_status(err, "hipStreamCreateWithFlags");
+        return hip_error_to_status(err, "hipStreamCreateWithFlags", dev.value());
     }
     s.device_id_ = dev.value();
     s.kind_      = kind;
@@ -438,7 +448,7 @@ core::Status HipStream::synchronize() const {
     if (!guard.ok()) {
         return guard.status();
     }
-    return hip_error_to_status(hipStreamSynchronize(handle_), "hipStreamSynchronize");
+    return hip_error_to_status(hipStreamSynchronize(handle_), "hipStreamSynchronize", device_id_);
 #else
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP runtime disabled");
 #endif
@@ -456,7 +466,7 @@ core::Result<bool> HipStream::query_complete() const {
     if (err == hipErrorNotReady) {
         return false;
     }
-    return hip_error_to_status(err, "hipStreamQuery");
+    return hip_error_to_status(err, "hipStreamQuery", device_id_);
 #else
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP runtime disabled");
 #endif
@@ -485,7 +495,8 @@ core::Status HipStream::wait(const HipEvent& event) const {
     }
     return hip_error_to_status(
         hipStreamWaitEvent(handle_, event.native_handle(), 0),
-        "hipStreamWaitEvent");
+        "hipStreamWaitEvent",
+        device_id_);
 #else
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP runtime disabled");
 #endif
@@ -714,7 +725,7 @@ core::Result<HipDeviceBuffer> HipDeviceBuffer::allocate(size_t size_bytes, int d
     err = hipMalloc(&buf.ptr_, size_bytes);
 #endif
     if (err != hipSuccess) {
-        return hip_error_to_status(err, uncached ? "hipExtMallocWithFlags" : "hipMalloc");
+        return hip_error_to_status(err, uncached ? "hipExtMallocWithFlags" : "hipMalloc", dev.value());
     }
     buf.size_bytes_ = size_bytes;
     buf.device_id_  = dev.value();
@@ -1041,7 +1052,7 @@ core::Status HipGraphExec::launch(const HipStream& stream) const {
     if (!guard.ok()) {
         return guard.status();
     }
-    return hip_error_to_status(hipGraphLaunch(exec_, stream.native_handle()), "hipGraphLaunch");
+    return hip_error_to_status(hipGraphLaunch(exec_, stream.native_handle()), "hipGraphLaunch", stream.device_id());
 #else
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP runtime disabled");
 #endif
@@ -1211,7 +1222,8 @@ core::Status HipFunction::launch(
             stream.native_handle(),
             kernel_params,
             extra),
-        "hipModuleLaunchKernel");
+        "hipModuleLaunchKernel",
+        stream.device_id());
 #else
     (void)shared_mem_bytes;
     (void)kernel_params;
