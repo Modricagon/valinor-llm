@@ -560,6 +560,14 @@ static std::vector<std::wstring> setup_win_rocm_paths(const std::string & custom
         // Managed TheRock 10.2 auto-install location
         add_rocm_root(fs::u8path(valinor_get_data_dir()) / L"rocm-10.2");
         add_rocm_root(fs::u8path(valinor_get_data_dir()) / L"rocm");
+        // Read-only fallback to default user LocalAppData when data-dir is overridden (e.g. --self-test-live)
+        if (!valinor_get_data_dir_override().empty()) {
+            wchar_t local_buf[MAX_PATH] = {};
+            if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local_buf))) {
+                add_rocm_root(fs::path(local_buf) / L"Valinor" / L"rocm-10.2");
+                add_rocm_root(fs::path(local_buf) / L"Valinor" / L"rocm");
+            }
+        }
 
         for (const wchar_t * env_name : { L"ROCM_PATH", L"HIP_PATH" }) {
             wchar_t buf[MAX_PATH * 2] = {};
@@ -2748,6 +2756,26 @@ void ValinorLauncherCore::vram_estimate_loop() {
                 base_args.push_back("--cache-disk");
                 base_args.push_back(std::to_string(cfg_.cache_disk_mib));
             }
+            if (cfg_.ubatch_fit_nkv == "on") {
+                base_args.push_back("--ubatch-fit-nkv");
+            } else if (cfg_.ubatch_fit_nkv == "off") {
+                base_args.push_back("--no-ubatch-fit-nkv");
+            }
+            if (cfg_.spec_skip_taps == "on") {
+                base_args.push_back("--spec-skip-prefill-taps");
+            } else if (cfg_.spec_skip_taps == "off") {
+                base_args.push_back("--no-spec-skip-prefill-taps");
+            }
+            if (cfg_.spec_prefill_evict >= 0) {
+                base_args.push_back("--spec-prefill-evict");
+                base_args.push_back(std::to_string(cfg_.spec_prefill_evict));
+            }
+            if (const std::string cfg_ov = valinor_get_config_dir_override(); !cfg_ov.empty()) {
+                env_ov.push_back({ "VALINOR_CONFIG_DIR", cfg_ov });
+            }
+            if (const std::string data_ov = valinor_get_data_dir_override(); !data_ov.empty()) {
+                env_ov.push_back({ "VALINOR_DATA_DIR", data_ov });
+            }
             // Forward recognized VRAM/streaming flags from extra_args so dry-run stays accurate
             if (!cfg_.extra_args.empty()) {
                 std::vector<std::string> extra;
@@ -2825,16 +2853,58 @@ void ValinorLauncherCore::vram_estimate_loop() {
 // ============================================================================
 // Valinor Native (Developer Preview) Eligibility & Launch Spec (ADR-0002 / ADR-0008)
 // ============================================================================
+bool valinor_is_native_supported_arch(const std::string & arch) {
+    const std::string a = to_lower_copy(trim_copy(arch));
+    return a == "muse-glimmer" || a == "muse_glimmer" ||
+           a == "llama" || a == "qwen2" || a == "qwen3" || a == "mistral";
+}
+
+bool valinor_is_pid_running(uint32_t pid) {
+    if (pid == 0) return false;
+#if defined(_WIN32)
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD) pid);
+    if (!h) return false;
+    DWORD code = 0;
+    const bool alive = (GetExitCodeProcess(h, &code) != 0) && (code == STILL_ACTIVE);
+    CloseHandle(h);
+    return alive;
+#else
+    return kill((pid_t) pid, 0) == 0;
+#endif
+}
+
+void ValinorLauncherCore::set_native_server_override(const std::string & path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    native_server_override_ = path;
+}
+
+void ValinorLauncherCore::force_refresh_vram_estimate() {
+    std::lock_guard<std::mutex> lk(mu_);
+    vram_estimate_.fingerprint.clear();
+    schedule_vram_estimate_locked();
+}
+
+uint32_t ValinorLauncherCore::last_server_pid() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_server_pid_;
+}
+
 NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(const LauncherConfig & c) const {
     NativeEngineEligibility el;
     std::error_code ec;
+    fs::path native_p;
+    if (!native_server_override_.empty()) {
+        native_p = fs::u8path(native_server_override_);
+    } else if (const char * env_bin = std::getenv("VALINOR_NATIVE_SERVER_BIN"); env_bin && env_bin[0]) {
+        native_p = fs::u8path(env_bin);
+    } else {
 #if defined(_WIN32)
-    fs::path native_p = fs::u8path(valinor_get_exe_dir()) / "valinor-server.exe";
-    el.native_exe_path = native_p.u8string();
+        native_p = fs::u8path(valinor_get_exe_dir()) / "valinor-server.exe";
 #else
-    fs::path native_p = fs::path(valinor_get_exe_dir()) / "valinor-server";
-    el.native_exe_path = native_p.string();
+        native_p = fs::path(valinor_get_exe_dir()) / "valinor-server";
 #endif
+    }
+    el.native_exe_path = native_p.u8string();
     el.binary_present = fs::is_regular_file(native_p, ec);
 
     // Check GPU architecture: RDNA 3 (gfx11xx) & RDNA 4 (gfx12xx) supported in M1;
@@ -2856,10 +2926,11 @@ NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(
     }
     el.gpu_supported = saw_rdna34;
 
-    // Check selected model architecture (Muse-Glimmer-1.5 in M1)
+    // Check selected model architecture (Muse-Glimmer-1.5 + Standard Dense: llama, qwen2, qwen3, mistral)
     const std::string arch_low = to_lower_copy(current_model_caps_.arch);
     const bool has_model       = !c.model_path.empty() && current_model_caps_.probed;
-    el.model_supported         = has_model && (arch_low == "muse-glimmer" || arch_low == "muse_glimmer");
+    const bool is_muse_arch    = (arch_low == "muse-glimmer" || arch_low == "muse_glimmer");
+    el.model_supported         = has_model && valinor_is_native_supported_arch(arch_low);
 
     // Check active 33-quant Tier-A matrix (zero dropped legacy/unsupported quants)
     el.quant_supported = el.model_supported &&
@@ -2871,20 +2942,25 @@ NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(
     std::string addon_reason;
     const bool has_mmproj = (!c.mmproj_path.empty() && c.mmproj_path != "__model_default__");
     if (has_mmproj) {
-        ValinorModelCaps mc = valinor_inspect_gguf_file(c.mmproj_path);
-        if (!mc.probed || !valinor_is_mmproj_compatible(current_model_caps_, c.model_path, mc, c.mmproj_path)) {
+        if (!is_muse_arch) {
             el.addons_supported = false;
-            addon_reason = "Selected Vision projector (--mmproj) is not compatible with Muse-Glimmer in Valinor Native. Clear Vision or use Valinor Classic.";
-        } else if (!mc.tensor_quants_checked || !mc.native_m1_quants_ok) {
-            el.addons_supported = false;
-            std::string mqlist;
-            for (size_t i = 0; i < mc.native_unsupported_quants.size(); ++i) {
-                if (i > 0) mqlist += ", ";
-                mqlist += mc.native_unsupported_quants[i];
+            addon_reason = "Vision projector (--mmproj) in Valinor Native is currently supported for Muse-Glimmer models only. Clear Vision or use Valinor Classic.";
+        } else {
+            ValinorModelCaps mc = valinor_inspect_gguf_file(c.mmproj_path);
+            if (!mc.probed || !valinor_is_mmproj_compatible(current_model_caps_, c.model_path, mc, c.mmproj_path)) {
+                el.addons_supported = false;
+                addon_reason = "Selected Vision projector (--mmproj) is not compatible with Muse-Glimmer in Valinor Native. Clear Vision or use Valinor Classic.";
+            } else if (!mc.tensor_quants_checked || !mc.native_m1_quants_ok) {
+                el.addons_supported = false;
+                std::string mqlist;
+                for (size_t i = 0; i < mc.native_unsupported_quants.size(); ++i) {
+                    if (i > 0) mqlist += ", ";
+                    mqlist += mc.native_unsupported_quants[i];
+                }
+                addon_reason = "Selected Vision projector (--mmproj) uses unsupported quant(s)" +
+                               (mqlist.empty() ? std::string("") : (" (" + mqlist + ")")) +
+                               "; Valinor Native supports all 33 active GGUF quants (F16, BF16, FP8, Q2_0..Q8_0, Q4_1, Q5_1, Q2_K..Q6_K, IQ1_S/IQ1_M, IQ2_*, IQ3_*, IQ4_*, IQ5_K, IQ6_K, MXFP4, NVFP4). Using Valinor Classic.";
             }
-            addon_reason = "Selected Vision projector (--mmproj) uses unsupported quant(s)" +
-                           (mqlist.empty() ? std::string("") : (" (" + mqlist + ")")) +
-                           "; Valinor Native supports all 33 active GGUF quants (F16, BF16, FP8, Q2_0..Q8_0, Q4_1, Q5_1, Q2_K..Q6_K, IQ1_S/IQ1_M, IQ2_*, IQ3_*, IQ4_*, IQ5_K, IQ6_K, MXFP4, NVFP4). Using Valinor Classic.";
         }
     }
     if (el.addons_supported && !c.draft_path.empty() && c.draft_path != "__model_default__") {
@@ -2919,9 +2995,9 @@ NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(
                 el.lock_reason = "Valinor Native (Developer Preview) requires a compatible AMD RDNA 3/4 (gfx11/gfx12) GPU. Using Valinor Classic.";
             }
         } else if (!has_model) {
-            el.lock_reason = "Select a Muse-Glimmer-1.5 GGUF model (all 33 active GGUF quants supported, incl. IQ1_S/IQ1_M, IQ2_*, IQ3_*, IQ4_*, Q4_1/Q5_1, Q*_K, MXFP4/NVFP4/FP8) to unlock Valinor Native (Developer Preview).";
+            el.lock_reason = "Select a supported GGUF model (Muse-Glimmer-1.5, llama, qwen2, qwen3, or mistral; all 33 active GGUF quants supported) to unlock Valinor Native (Developer Preview).";
         } else if (!el.model_supported) {
-            el.lock_reason = "Valinor Native (Developer Preview) currently supports Muse-Glimmer-1.5 (all 33 active GGUF quants) on RDNA 3/4 GPUs (selected model is '" +
+            el.lock_reason = "Valinor Native (Developer Preview) currently supports Muse-Glimmer-1.5 and Standard Dense (llama, qwen2, qwen3, mistral) on RDNA 3/4 GPUs (selected model is '" +
                              (current_model_caps_.arch.empty() ? "unknown" : current_model_caps_.arch) + "'). Using Valinor Classic.";
         } else if (!el.quant_supported) {
             std::string qlist;
@@ -3062,6 +3138,20 @@ void valinor_append_native_launch_args(
         args.push_back("--idle-unload-sec");
         args.push_back(std::to_string(c.idle_unload_sec));
     }
+    if (c.ubatch_fit_nkv == "on") {
+        args.push_back("--ubatch-fit-nkv");
+    } else if (c.ubatch_fit_nkv == "off") {
+        args.push_back("--no-ubatch-fit-nkv");
+    }
+    if (c.spec_skip_taps == "on") {
+        args.push_back("--spec-skip-prefill-taps");
+    } else if (c.spec_skip_taps == "off") {
+        args.push_back("--no-spec-skip-prefill-taps");
+    }
+    if (c.spec_prefill_evict >= 0) {
+        args.push_back("--spec-prefill-evict");
+        args.push_back(std::to_string(c.spec_prefill_evict));
+    }
 
     args.push_back("--host");
     args.push_back(c.host.empty() ? "127.0.0.1" : c.host);
@@ -3108,6 +3198,12 @@ LaunchSpec ValinorLauncherCore::build_launch_spec_locked(const LauncherConfig & 
             settings_.memd_socket,
             spec.args,
             spec.env_overrides);
+        if (const std::string cfg_ov = valinor_get_config_dir_override(); !cfg_ov.empty()) {
+            spec.env_overrides.push_back({ "VALINOR_CONFIG_DIR", cfg_ov });
+        }
+        if (const std::string data_ov = valinor_get_data_dir_override(); !data_ov.empty()) {
+            spec.env_overrides.push_back({ "VALINOR_DATA_DIR", data_ov });
+        }
         return spec;
     }
 
@@ -3554,9 +3650,10 @@ json ValinorLauncherCore::start_server() {
 
     {
         std::lock_guard<std::mutex> lk(mu_);
-        h_job_  = h_job;
-        h_proc_ = pi.hProcess;
-        h_pipe_ = h_read;
+        h_job_           = h_job;
+        h_proc_          = pi.hProcess;
+        h_pipe_          = h_read;
+        last_server_pid_ = (uint32_t) pi.dwProcessId;
         server_running_.store(true);
     }
 
@@ -3643,8 +3740,9 @@ json ValinorLauncherCore::start_server() {
     close(pipefd[1]);
     {
         std::lock_guard<std::mutex> lk(mu_);
-        child_pid_ = (int) pid;
-        pipe_fd_   = pipefd[0];
+        child_pid_       = (int) pid;
+        last_server_pid_ = (uint32_t) pid;
+        pipe_fd_         = pipefd[0];
         server_running_.store(true);
     }
 
@@ -3867,17 +3965,36 @@ json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_ca
     if (!auth_key.empty()) {
         req_headers["Authorization"] = "Bearer " + auth_key;
     }
+    const auto t_reconf_0 = std::chrono::steady_clock::now();
     auto res = valinor_local_http_request("POST", host, port, "/dev/reconfigure", payload.dump(), 15, req_headers);
+    const double rtt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_reconf_0).count();
     if (!res.ok) {
         return json { { "ok", false }, { "error", res.error } };
     }
     try {
         json resp = json::parse(res.body);
-        {
+        // Normalize Valinor Native response schema ({status:"ok", generation:N}) to match
+        // Launcher UI contract ({ok:bool, epoch:N, elapsed_ms:ms}).
+        if (resp.is_object()) {
+            if (!resp.contains("ok")) {
+                if (resp.contains("status") && resp["status"].is_string()) {
+                    resp["ok"] = (resp["status"].get<std::string>() == "ok");
+                } else {
+                    resp["ok"] = (res.status_code >= 200 && res.status_code < 300);
+                }
+            }
+            if (!resp.contains("epoch") && resp.contains("generation") && resp["generation"].is_number_unsigned()) {
+                resp["epoch"] = resp["generation"];
+            }
+            if (!resp.contains("elapsed_ms")) {
+                resp["elapsed_ms"] = rtt_ms;
+            }
+        }
+        if (resp.value("ok", false)) {
             std::lock_guard<std::mutex> lk(mu_);
             launched_cfg_ = new_cfg;
             save_persisted_state();
-            double ms = resp.value("elapsed_ms", 0.0);
+            double ms = resp.value("elapsed_ms", rtt_ms);
             char buf[160];
             std::snprintf(buf, sizeof(buf), "[launcher] Hot-reloaded live settings via /dev/reconfigure in %.1f ms (epoch %llu)",
                 ms, (unsigned long long) resp.value("epoch", (uint64_t) 0));

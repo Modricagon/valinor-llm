@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 
 #if defined(_WIN32)
@@ -275,8 +276,47 @@ std::string valinor_get_exe_dir() {
     return fs::u8path(valinor_get_exe_path()).parent_path().u8string();
 }
 
+namespace {
+std::mutex  g_dir_override_mu;
+std::string g_data_dir_override;
+std::string g_config_dir_override;
+} // namespace
+
+void valinor_set_data_dir_override(const std::string & dir) {
+    std::lock_guard<std::mutex> lk(g_dir_override_mu);
+    g_data_dir_override = dir;
+}
+
+void valinor_set_config_dir_override(const std::string & dir) {
+    std::lock_guard<std::mutex> lk(g_dir_override_mu);
+    g_config_dir_override = dir;
+}
+
+std::string valinor_get_data_dir_override() {
+    std::lock_guard<std::mutex> lk(g_dir_override_mu);
+    return g_data_dir_override;
+}
+
+std::string valinor_get_config_dir_override() {
+    std::lock_guard<std::mutex> lk(g_dir_override_mu);
+    return g_config_dir_override;
+}
+
 std::string valinor_get_data_dir() {
     std::error_code ec;
+    {
+        std::lock_guard<std::mutex> lk(g_dir_override_mu);
+        if (!g_data_dir_override.empty()) {
+            fs::path d = fs::u8path(g_data_dir_override);
+            fs::create_directories(d, ec);
+            return d.u8string();
+        }
+    }
+    if (const char * env_d = std::getenv("VALINOR_DATA_DIR"); env_d && env_d[0]) {
+        fs::path d = fs::u8path(env_d);
+        fs::create_directories(d, ec);
+        return d.u8string();
+    }
 #if defined(_WIN32)
     wchar_t buf[MAX_PATH] = {};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, buf))) {
@@ -302,6 +342,19 @@ std::string valinor_get_data_dir() {
 
 std::string valinor_get_config_dir() {
     std::error_code ec;
+    {
+        std::lock_guard<std::mutex> lk(g_dir_override_mu);
+        if (!g_config_dir_override.empty()) {
+            fs::path d = fs::u8path(g_config_dir_override);
+            fs::create_directories(d, ec);
+            return d.u8string();
+        }
+    }
+    if (const char * env_c = std::getenv("VALINOR_CONFIG_DIR"); env_c && env_c[0]) {
+        fs::path d = fs::u8path(env_c);
+        fs::create_directories(d, ec);
+        return d.u8string();
+    }
 #if defined(_WIN32)
     wchar_t buf[MAX_PATH] = {};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, buf))) {

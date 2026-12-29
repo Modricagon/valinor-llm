@@ -182,6 +182,11 @@ public:
     nlohmann::json get_cli_preview_json();
     nlohmann::json get_vram_estimate_json();
 
+    // Testability & override hooks (used by --self-test-live and CI)
+    void           set_native_server_override(const std::string & path);
+    void           force_refresh_vram_estimate();
+    uint32_t       last_server_pid() const;
+
     // Config updates & Autopilot
     nlohmann::json update_config(const nlohmann::json & patch, bool recompute_plan = true, bool overwrite_safe = false);
     nlohmann::json reset_safe_defaults();
@@ -298,6 +303,8 @@ private:
 
     // Server process state
     std::atomic<bool>           server_running_{ false };
+    std::string                 native_server_override_;
+    uint32_t                    last_server_pid_ = 0;
     ValinorLogState             log_state_;
     struct LogLine {
         uint64_t    seq = 0;
@@ -382,7 +389,9 @@ bool        valinor_apply_requests_json(
     const nlohmann::json & reqs_arr,
     ValinorLogState & log_state);
 
-// Pure Valinor Native CLI builder & dry-run VRAM estimate parser (unit-tested in --self-test)
+// Pure Valinor Native architecture eligibility, CLI builder & dry-run VRAM estimate parser (unit-tested in --self-test)
+bool        valinor_is_native_supported_arch(const std::string & arch);
+bool        valinor_is_pid_running(uint32_t pid);
 void        valinor_append_native_launch_args(
     const LauncherConfig & c,
     bool enable_hot_reload,

@@ -42,6 +42,29 @@ if(WIN32 AND VALINOR_ENABLE_HIP AND HIP_BIN_INSTALL_DIR)
 endif()
 
 # ---------------------------------------------------------------------------
+# Layer 1 (WP-H1) — Exhaustive Autopilot Hardware Matrix (Mandates #1 & #2)
+# ---------------------------------------------------------------------------
+add_executable(valinor-test-autopilot-matrix
+    unit/test_main.cpp
+    unit/test_autopilot_matrix.cpp
+)
+
+target_link_libraries(valinor-test-autopilot-matrix
+    PRIVATE
+        valinor::core
+        valinor::doctest
+        valinor::json
+        valinor::build_flags
+)
+
+add_test(NAME valinor-test-autopilot-matrix COMMAND valinor-test-autopilot-matrix)
+if(WIN32 AND VALINOR_ENABLE_HIP AND HIP_BIN_INSTALL_DIR)
+    set_tests_properties(valinor-test-autopilot-matrix PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+    )
+endif()
+
+# ---------------------------------------------------------------------------
 # Layer 4 (CPU-Only, Unconditional) — Multi-Protocol HTTP/SSE Server,
 # Auth Hot-Reload, /dev/reconfigure, XGrammar & 16-Stream Stress (B3)
 # Runs under Windows, Linux HIP, llvm-cov, ASan+UBSan, AND TSan!
@@ -376,4 +399,14 @@ add_test(
 add_test(
     NAME check_roofline_gate_selftest
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_roofline_gate.py" --selftest
+)
+
+add_test(
+    NAME check_cpu_portability
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_cpu_portability.py" --root "${CMAKE_SOURCE_DIR}"
+)
+
+add_test(
+    NAME check_cpu_portability_selftest
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_cpu_portability.py" --selftest
 )

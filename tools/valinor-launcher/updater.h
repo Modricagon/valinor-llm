@@ -54,8 +54,12 @@ bool valinor_is_remote_release_newer(
 // App install directories & rollback detection
 std::string valinor_get_exe_path();
 std::string valinor_get_exe_dir();
-std::string valinor_get_data_dir();    // %LOCALAPPDATA%\Valinor or ~/.local/share/valinor
-std::string valinor_get_config_dir();  // %APPDATA%\Valinor or ~/.config/valinor
+std::string valinor_get_data_dir();    // %LOCALAPPDATA%\Valinor or ~/.local/share/valinor (or override / VALINOR_DATA_DIR)
+std::string valinor_get_config_dir();  // %APPDATA%\Valinor or ~/.config/valinor (or override / VALINOR_CONFIG_DIR)
+void        valinor_set_data_dir_override(const std::string & dir);
+void        valinor_set_config_dir_override(const std::string & dir);
+std::string valinor_get_data_dir_override();
+std::string valinor_get_config_dir_override();
 bool        valinor_can_rollback();
 
 // Fetch manifest.json from the latest versioned GitHub Release and compare against VALINOR_GIT_SHA

@@ -9,16 +9,22 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -76,7 +82,12 @@ static void register_routes(httplib::Server & svr, ValinorLauncherCore & core) {
     // Core State & Telemetry
     svr.Get("/api/state",         [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_full_state_json()); });
     svr.Get("/api/telemetry",     [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_telemetry_json()); });
-    svr.Get("/api/vram-estimate", [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_vram_estimate_json()); });
+    svr.Get("/api/vram-estimate", [&](const httplib::Request & req, httplib::Response & res) {
+        if (req.has_param("refresh") && req.get_param_value("refresh") != "0") {
+            core.force_refresh_vram_estimate();
+        }
+        send_json(res, core.get_vram_estimate_json());
+    });
     svr.Get("/api/cli",           [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_cli_preview_json()); });
     svr.Get("/api/models",    [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_models_json()); });
     svr.Get("/api/profiles",  [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_profiles_json()); });
@@ -224,11 +235,703 @@ static void register_routes(httplib::Server & svr, ValinorLauncherCore & core) {
     svr.Post("/api/update/rollback", [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.trigger_rollback()); });
 }
 
+// ============================================================================
+// Minimal Clean-Room Synthetic Toy Muse-Glimmer GGUF v3 Writer (--self-test-live)
+// ============================================================================
+struct ToyGgufBinWriter {
+    std::vector<uint8_t> buf;
+    uint64_t kv_n = 0;
+
+    template <typename T>
+    void write_le(T v) {
+        uint8_t bytes[sizeof(T)];
+        std::memcpy(bytes, &v, sizeof(T));
+        buf.insert(buf.end(), bytes, bytes + sizeof(T));
+    }
+
+    void write_str(const std::string & s) {
+        write_le<uint64_t>((uint64_t) s.size());
+        buf.insert(buf.end(), s.begin(), s.end());
+    }
+
+    void write_kv_u32(const std::string & k, uint32_t v) {
+        write_str(k);
+        write_le<uint32_t>(4u); // GGUF_TYPE_UINT32
+        write_le<uint32_t>(v);
+        ++kv_n;
+    }
+
+    void write_kv_f32(const std::string & k, float v) {
+        write_str(k);
+        write_le<uint32_t>(6u); // GGUF_TYPE_FLOAT32
+        write_le<float>(v);
+        ++kv_n;
+    }
+
+    void write_kv_string(const std::string & k, const std::string & v) {
+        write_str(k);
+        write_le<uint32_t>(8u); // GGUF_TYPE_STRING
+        write_str(v);
+        ++kv_n;
+    }
+
+    void write_kv_bool_array(const std::string & k, const std::vector<bool> & arr) {
+        write_str(k);
+        write_le<uint32_t>(9u); // GGUF_TYPE_ARRAY
+        write_le<uint32_t>(7u); // GGUF_TYPE_BOOL
+        write_le<uint64_t>((uint64_t) arr.size());
+        for (bool b : arr) write_le<uint8_t>(b ? 1u : 0u);
+        ++kv_n;
+    }
+
+    void write_kv_string_array(const std::string & k, const std::vector<std::string> & arr) {
+        write_str(k);
+        write_le<uint32_t>(9u); // GGUF_TYPE_ARRAY
+        write_le<uint32_t>(8u); // GGUF_TYPE_STRING
+        write_le<uint64_t>((uint64_t) arr.size());
+        for (const auto & s : arr) write_str(s);
+        ++kv_n;
+    }
+
+    void pad_to(uint64_t align) {
+        const uint64_t rem = (uint64_t) buf.size() % align;
+        if (rem != 0) buf.resize(buf.size() + (size_t) (align - rem), 0u);
+    }
+};
+
+static uint16_t toy_f32_to_f16(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t exp = (int32_t) ((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t) sign;
+        mant = (mant | 0x00800000u) >> (1 - exp);
+        return (uint16_t) (sign | ((mant + 0x00001000u) >> 13));
+    }
+    if (exp >= 31) {
+        return (uint16_t) (sign | 0x7C00u);
+    }
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | ((mant + 0x00001000u) >> 13));
+}
+
+static bool write_synthetic_toy_muse_gguf(const std::filesystem::path & out_path, std::string & err_out) {
+    constexpr uint32_t kAlign  = 32u;
+    constexpr uint32_t n_lay   = 2u;
+    constexpr uint32_t H       = 256u;
+    constexpr uint32_t FFN     = 512u;
+    constexpr uint32_t n_hq    = 4u;
+    constexpr uint32_t n_hkv   = 2u;
+    constexpr uint32_t hd      = 64u;
+    constexpr uint32_t Q_DIM   = n_hq * hd;  // 256
+    constexpr uint32_t K_DIM   = n_hkv * hd; // 128
+    constexpr uint32_t V       = 512u;
+    constexpr uint32_t n_ctx   = 2048u;
+
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    auto next_f32 = [&](float scale) -> float {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        const uint64_t r = rng * 0x2545F4914F6CDD1DULL;
+        const float u = (float) ((r >> 40) & 0xFFFFFFu) / 16777216.0f; // [0, 1)
+        return (u * 2.0f - 1.0f) * scale;
+    };
+
+    struct StagedTensor {
+        std::string           name;
+        std::vector<uint64_t> dims;
+        uint32_t              qtype = 0; // 0=F32, 8=Q8_0
+        std::vector<uint8_t>  data;
+        uint64_t              rel_offset = 0;
+    };
+    std::vector<StagedTensor> tensors;
+
+    auto add_norm = [&](const std::string & name, uint32_t dim) {
+        StagedTensor t;
+        t.name  = name;
+        t.dims  = { dim };
+        t.qtype = 0u; // F32
+        t.data.resize((size_t) dim * sizeof(float));
+        for (uint32_t i = 0; i < dim; ++i) {
+            float v = 1.0f + next_f32(0.05f);
+            std::memcpy(t.data.data() + (size_t) i * sizeof(float), &v, sizeof(float));
+        }
+        tensors.push_back(std::move(t));
+    };
+
+    auto add_q8_0 = [&](const std::string & name, uint32_t rows, uint32_t cols, float scale_mult, bool suppress_eog_rows = false) {
+        StagedTensor t;
+        t.name  = name;
+        t.dims  = { cols, rows }; // GGUF [ne0 = cols, ne1 = rows]
+        t.qtype = 8u;             // Q8_0 (34 bytes per 32 weights)
+        const uint32_t nb_row = cols / 32u;
+        t.data.resize((size_t) rows * nb_row * 34u, 0u);
+        const float std_w = scale_mult / std::sqrt((float) cols);
+        for (uint32_t r = 0; r < rows; ++r) {
+            // Suppress EOG rows (<|eos|>=1, <|im_end|>=99) in output.weight so greedy decode never halts at 0 tokens
+            const bool zero_row = suppress_eog_rows && (r == 0u || r == 1u || r == 98u || r == 99u);
+            for (uint32_t b = 0; b < nb_row; ++b) {
+                float blk[32];
+                float amax = 0.0f;
+                for (uint32_t k = 0; k < 32u; ++k) {
+                    blk[k] = zero_row ? 0.0f : next_f32(std_w);
+                    amax = std::max(amax, std::fabs(blk[k]));
+                }
+                const float d = amax / 127.0f;
+                const uint16_t d16 = toy_f32_to_f16(d);
+                uint8_t * dst = t.data.data() + ((size_t) r * nb_row + b) * 34u;
+                std::memcpy(dst, &d16, 2u);
+                const float inv_d = (d > 1e-12f) ? (1.0f / d) : 0.0f;
+                for (uint32_t k = 0; k < 32u; ++k) {
+                    int q = (int) std::lround(blk[k] * inv_d);
+                    if (q < -127) q = -127;
+                    if (q >  127) q =  127;
+                    dst[2u + k] = (uint8_t) (int8_t) q;
+                }
+            }
+        }
+        tensors.push_back(std::move(t));
+    };
+
+    add_q8_0("token_embd.weight", V, H, 1.5f);
+    add_q8_0("output.weight",     V, H, 1.8f, /*suppress_eog_rows=*/true);
+    add_norm("output_norm.weight", H);
+
+    for (uint32_t l = 0; l < n_lay; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_q8_0(p + "attn_q.weight",      Q_DIM, H,     0.7f);
+        add_q8_0(p + "attn_k.weight",      K_DIM, H,     0.7f);
+        add_q8_0(p + "attn_v.weight",      K_DIM, H,     0.7f);
+        add_q8_0(p + "attn_gate.weight",   Q_DIM, H,     0.7f);
+        add_q8_0(p + "attn_output.weight", H,     Q_DIM, 0.5f);
+        add_q8_0(p + "ffn_gate.weight",    FFN,   H,     0.6f);
+        add_q8_0(p + "ffn_up.weight",      FFN,   H,     0.6f);
+        add_q8_0(p + "ffn_down.weight",    H,     FFN,   0.5f);
+        add_norm(p + "attn_norm.weight",           H);
+        add_norm(p + "ffn_norm.weight",            H);
+        add_norm(p + "post_attention_norm.weight", H);
+        add_norm(p + "post_ffw_norm.weight",       H);
+        add_norm(p + "attn_q_norm.weight",         hd);
+        add_norm(p + "attn_k_norm.weight",         hd);
+    }
+
+    uint64_t rel_cursor = 0;
+    for (auto & t : tensors) {
+        const uint64_t rem = rel_cursor % kAlign;
+        if (rem != 0) rel_cursor += (kAlign - rem);
+        t.rel_offset = rel_cursor;
+        rel_cursor  += t.data.size();
+    }
+
+    std::vector<std::string> vocab;
+    vocab.reserve(V);
+    for (uint32_t i = 0; i < V; ++i) {
+        if (i == 0u)       vocab.emplace_back("<|bos|>");
+        else if (i == 1u)  vocab.emplace_back("<|eos|>");
+        else if (i < 97u)  vocab.emplace_back(1, (char) (32 + (i - 2u)));
+        else if (i == 97u) vocab.emplace_back("\n");
+        else if (i == 98u) vocab.emplace_back("<|im_start|>");
+        else if (i == 99u) vocab.emplace_back("<|im_end|>");
+        else               vocab.emplace_back("tok_" + std::to_string(i));
+    }
+
+    ToyGgufBinWriter kv;
+    kv.write_kv_string("general.architecture", "muse-glimmer");
+    kv.write_kv_string("general.name", "Toy-Muse-Live-SelfTest");
+    kv.write_kv_u32("general.alignment", kAlign);
+    kv.write_kv_u32("general.file_type", 7u);
+    kv.write_kv_u32("muse-glimmer.block_count", n_lay);
+    kv.write_kv_u32("muse-glimmer.embedding_length", H);
+    kv.write_kv_u32("muse-glimmer.feed_forward_length", FFN);
+    kv.write_kv_u32("muse-glimmer.attention.head_count", n_hq);
+    kv.write_kv_u32("muse-glimmer.attention.head_count_kv", n_hkv);
+    kv.write_kv_u32("muse-glimmer.attention.key_length", hd);
+    kv.write_kv_u32("muse-glimmer.attention.value_length", hd);
+    kv.write_kv_u32("muse-glimmer.rope.dimension_count", hd);
+    kv.write_kv_f32("muse-glimmer.rope.freq_base", 500000.0f);
+    kv.write_kv_f32("muse-glimmer.rope.freq_base_swa", 500000.0f);
+    kv.write_kv_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f);
+    kv.write_kv_u32("muse-glimmer.attention.sliding_window", 32u);
+    kv.write_kv_bool_array("muse-glimmer.attention.sliding_window_pattern", { true, false });
+    kv.write_kv_f32("muse-glimmer.logit_scale", 0.5f);
+    kv.write_kv_f32("muse-glimmer.final_logit_softcapping", 20.0f);
+    kv.write_kv_u32("muse-glimmer.vocab_size", V);
+    kv.write_kv_u32("muse-glimmer.context_length", n_ctx);
+    kv.write_kv_string("tokenizer.ggml.model", "gpt2");
+    kv.write_kv_string("tokenizer.ggml.pre", "inkling2");
+    kv.write_kv_string_array("tokenizer.ggml.tokens", vocab);
+    kv.write_kv_string_array("tokenizer.ggml.merges", { "t h", "e r", "i n" });
+    kv.write_kv_u32("tokenizer.ggml.bos_token_id", 0u);
+    kv.write_kv_u32("tokenizer.ggml.eos_token_id", 1u);
+    kv.write_kv_string("tokenizer.chat_template",
+        "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}");
+
+    ToyGgufBinWriter file;
+    file.write_le<uint32_t>(0x46554747u); // "GGUF"
+    file.write_le<uint32_t>(3u);          // version 3
+    file.write_le<uint64_t>((uint64_t) tensors.size());
+    file.write_le<uint64_t>(kv.kv_n);
+    file.buf.insert(file.buf.end(), kv.buf.begin(), kv.buf.end());
+
+    for (const auto & t : tensors) {
+        file.write_str(t.name);
+        file.write_le<uint32_t>((uint32_t) t.dims.size());
+        for (uint64_t d : t.dims) file.write_le<uint64_t>(d);
+        file.write_le<uint32_t>(t.qtype);
+        file.write_le<uint64_t>(t.rel_offset);
+    }
+
+    file.pad_to(kAlign);
+    const size_t data_base = file.buf.size();
+    file.buf.resize(data_base + (size_t) rel_cursor, 0u);
+    for (const auto & t : tensors) {
+        std::memcpy(file.buf.data() + data_base + t.rel_offset, t.data.data(), t.data.size());
+    }
+
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        err_out = "Failed to open toy GGUF for writing: " + out_path.u8string();
+        return false;
+    }
+    ofs.write(reinterpret_cast<const char *>(file.buf.data()), (std::streamsize) file.buf.size());
+    if (!ofs.good()) {
+        err_out = "Failed while writing toy GGUF: " + out_path.u8string();
+        return false;
+    }
+    return true;
+}
+
+static int run_self_test_live(const std::string & server_bin_arg, const std::string & model_arg) {
+    namespace fs = std::filesystem;
+    const auto t_start = std::chrono::steady_clock::now();
+    auto elapsed_s = [&]() -> double {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    };
+
+    // Build an isolated temporary directory tree so user %APPDATA%\Valinor is NEVER touched.
+    std::error_code ec;
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+#if defined(_WIN32)
+    const uint32_t my_pid = (uint32_t) GetCurrentProcessId();
+#else
+    const uint32_t my_pid = (uint32_t) getpid();
+#endif
+    const fs::path tmp_root   = fs::temp_directory_path(ec) / ("valinor_launcher_live_" + std::to_string(my_pid) + "_" + std::to_string(now_ms));
+    const fs::path tmp_cfg    = tmp_root / "config";
+    const fs::path tmp_data   = tmp_root / "data";
+    const fs::path tmp_models = tmp_root / "models";
+    fs::create_directories(tmp_cfg / "profiles", ec);
+    fs::create_directories(tmp_data, ec);
+    fs::create_directories(tmp_models, ec);
+
+    struct TempDirGuard {
+        fs::path root;
+        ~TempDirGuard() {
+            valinor_set_config_dir_override("");
+            valinor_set_data_dir_override("");
+            std::error_code dec;
+            fs::remove_all(root, dec);
+        }
+    } guard{ tmp_root };
+
+    valinor_set_config_dir_override(tmp_cfg.u8string());
+    valinor_set_data_dir_override(tmp_data.u8string());
+
+    // Resolve server binary
+    fs::path server_bin;
+    if (!server_bin_arg.empty()) {
+        server_bin = fs::u8path(server_bin_arg);
+    } else {
+#if defined(_WIN32)
+        server_bin = fs::u8path(valinor_get_exe_dir()) / "valinor-server.exe";
+#else
+        server_bin = fs::path(valinor_get_exe_dir()) / "valinor-server";
+#endif
+    }
+    if (!fs::is_regular_file(server_bin, ec)) {
+        std::printf("SELF-TEST-LIVE FAIL | step=setup | server binary not found: %s\n", server_bin.u8string().c_str());
+        return 1;
+    }
+
+    // Resolve or synthesize ~1.6 MiB Muse-Glimmer GGUF
+    std::string model_path = model_arg;
+    if (model_path.empty()) {
+        fs::path toy_p = tmp_models / "toy-muse-glimmer-live.gguf";
+        std::string gerr;
+        if (!write_synthetic_toy_muse_gguf(toy_p, gerr)) {
+            std::printf("SELF-TEST-LIVE FAIL | step=setup | %s\n", gerr.c_str());
+            return 1;
+        }
+        model_path = toy_p.u8string();
+    } else if (!fs::is_regular_file(fs::u8path(model_path), ec)) {
+        std::printf("SELF-TEST-LIVE FAIL | step=setup | model file not found: %s\n", model_path.c_str());
+        return 1;
+    }
+
+    // Pre-write dirty/legacy launcher.json & legacy "Qwen4 35b" profile BEFORE booting LauncherCore
+    {
+        json legacy_launcher = {
+            { "schema", 1 },
+            { "active_profile", "Qwen4 35b" },
+            { "config", {
+                { "model_path", "" },
+                { "mmproj_lazy_gpu", "off" },
+                { "kv_preset", "q8_0 / q4_0" },
+                { "legacy_qwen4_ple_hack", true },
+                { "deprecated_moe_bias", 42 },
+            } },
+            { "settings", {
+                { "engine_mode", "native" },
+                { "auto_check_updates", false },
+                { "enable_hot_reload", true },
+                { "scan_dirs", json::array({ tmp_models.u8string() }) },
+            } },
+        };
+        std::ofstream ofs(tmp_cfg / "launcher.json", std::ios::trunc);
+        ofs << legacy_launcher.dump(2);
+
+        json legacy_prof = {
+            { "name", "Qwen4 35b" },
+            { "config", {
+                { "model_path", "C:/legacy/qwen4-35b-a3b.gguf" },
+                { "mmproj_lazy_gpu", "off" },
+                { "ple_ram", 1 },
+            } },
+        };
+        std::ofstream pfs(tmp_cfg / "profiles" / "Qwen4 35b.json", std::ios::trunc);
+        pfs << legacy_prof.dump(2);
+    }
+
+    ValinorLauncherCore core;
+    core.set_native_server_override(server_bin.u8string());
+    core.init(/*simulate_no_rocm=*/false);
+
+    httplib::Server svr;
+    register_routes(svr, core);
+    const int ui_port = svr.bind_to_any_port("127.0.0.1");
+    if (ui_port <= 0) {
+        core.shutdown();
+        std::printf("SELF-TEST-LIVE FAIL | step=setup | failed to bind launcher loopback port\n");
+        return 1;
+    }
+    std::thread http_thread([&]() { svr.listen_after_bind(); });
+
+    auto cleanup = [&]() {
+        core.stop_server();
+        svr.stop();
+        if (http_thread.joinable()) http_thread.join();
+        core.shutdown();
+    };
+
+    auto fail_live = [&](const char * step, const std::string & detail) -> int {
+        // Dump last few server logs to help diagnose any failure cleanly
+        json logs = core.get_logs_json(0);
+        std::string tail;
+        if (logs.contains("lines") && logs["lines"].is_array()) {
+            const auto & arr = logs["lines"];
+            const size_t start = arr.size() > 12 ? arr.size() - 12 : 0;
+            for (size_t i = start; i < arr.size(); ++i) {
+                if (!tail.empty()) tail += " || ";
+                tail += arr[i].value("text", "");
+            }
+        }
+        cleanup();
+        std::printf("SELF-TEST-LIVE FAIL | elapsed=%.2fs | step=%s | detail=%s | logs=%s\n",
+            elapsed_s(), step, detail.c_str(), tail.c_str());
+        return 1;
+    };
+
+    httplib::Client cli("127.0.0.1", ui_port);
+    cli.set_connection_timeout(5);
+    cli.set_read_timeout(30);
+
+    // ------------------------------------------------------------------------
+    // Assertion 1: Dirty/Legacy Config Migration
+    // ------------------------------------------------------------------------
+    {
+        auto r_st = cli.Get("/api/state");
+        if (!r_st || r_st->status != 200) {
+            return fail_live("migration", "GET /api/state failed");
+        }
+        json st = json::parse(r_st->body);
+        const int cache_disk = st["config"].value("cache_disk_mib", -1);
+        const std::string lazy_before = st["config"].value("mmproj_lazy_gpu", "");
+        const std::string act_prof = st.value("active_profile", "");
+        bool saw_qwen4_prof = false;
+        if (st.contains("profiles") && st["profiles"].is_array()) {
+            for (const auto & p : st["profiles"]) {
+                if (p.is_string() && p.get<std::string>() == "Qwen4 35b") saw_qwen4_prof = true;
+            }
+        }
+        if (cache_disk != 16384 || lazy_before != "off" || act_prof != "Qwen4 35b" || !saw_qwen4_prof) {
+            return fail_live("migration",
+                "unexpected migrated state: cache_disk_mib=" + std::to_string(cache_disk) +
+                " mmproj_lazy_gpu=" + lazy_before + " active_profile=" + act_prof);
+        }
+        auto r_rst = cli.Post("/api/reset-defaults", "{}", "application/json");
+        if (!r_rst || r_rst->status != 200) {
+            return fail_live("migration", "POST /api/reset-defaults failed");
+        }
+        json rst = json::parse(r_rst->body);
+        const std::string lazy_after = rst["state"]["config"].value("mmproj_lazy_gpu", "");
+        const int cache_after = rst["state"]["config"].value("cache_disk_mib", -1);
+        if (lazy_after != "auto" || cache_after != 16384) {
+            return fail_live("migration",
+                "safe reset failed: mmproj_lazy_gpu=" + lazy_after + " cache_disk_mib=" + std::to_string(cache_after));
+        }
+    }
+
+    // Reserve a guaranteed-free ephemeral port for valinor-server
+    int srv_port = 0;
+    {
+        httplib::Server port_probe;
+        srv_port = port_probe.bind_to_any_port("127.0.0.1");
+        port_probe.stop();
+    }
+    if (srv_port <= 0) {
+        return fail_live("lifecycle", "failed to allocate ephemeral port for valinor-server");
+    }
+
+    // ------------------------------------------------------------------------
+    // Assertion 2: Real Server Lifecycle & Readiness (STOPPED -> LOADING -> READY)
+    // ------------------------------------------------------------------------
+    uint32_t server_pid = 0;
+    {
+        json cfg_patch = {
+            { "patch", {
+                { "model_path", model_path },
+                { "host", "127.0.0.1" },
+                { "port", srv_port },
+                { "n_ctx", 2048 },
+                { "autopilot", true },
+                { "topology", 1 },
+                { "cache_disk_mib", 16384 },
+                { "parallel", 1 },
+            } },
+            { "recompute", true },
+            { "overwrite_safe", false },
+        };
+        auto r_cfg = cli.Post("/api/config", cfg_patch.dump(), "application/json");
+        if (!r_cfg || r_cfg->status != 200) {
+            return fail_live("lifecycle", "POST /api/config failed");
+        }
+        auto r_set = cli.Post("/api/settings", json({ { "engine_mode", "native" } }).dump(), "application/json");
+        if (!r_set || r_set->status != 200) {
+            return fail_live("lifecycle", "POST /api/settings failed");
+        }
+        json st0 = json::parse(r_set->body)["state"];
+        if (!st0["native_eligibility"].value("eligible", false) || st0.value("effective_engine", "") != "valinor-native") {
+            return fail_live("lifecycle",
+                "model/server not native-eligible: " + st0["native_eligibility"].value("lock_reason", "unknown"));
+        }
+        if (st0.value("phase", "") != "Stopped" || st0.value("server_running", true)) {
+            return fail_live("lifecycle", "expected initial phase Stopped, got " + st0.value("phase", ""));
+        }
+
+        auto r_start = cli.Post("/api/server/start", "{}", "application/json");
+        if (!r_start || r_start->status != 200) {
+            return fail_live("lifecycle", "POST /api/server/start HTTP failure");
+        }
+        json sj = json::parse(r_start->body);
+        if (!sj.value("ok", false)) {
+            return fail_live("lifecycle", "start_server error: " + sj.value("error", ""));
+        }
+        server_pid = core.last_server_pid();
+        if (server_pid == 0) {
+            return fail_live("lifecycle", "server_pid was 0 after start_server()");
+        }
+
+        const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+        bool reached_ready = false;
+        std::string last_phase;
+        while (std::chrono::steady_clock::now() < ready_deadline) {
+            auto r_st = cli.Get("/api/state");
+            if (r_st && r_st->status == 200) {
+                json st = json::parse(r_st->body);
+                last_phase = st.value("phase", "");
+                const bool running = st.value("server_running", false);
+                const bool loaded  = st.value("active_model_loaded", false);
+                const std::string eng = st.value("active_engine", "");
+                if (!running) {
+                    return fail_live("lifecycle", "valinor-server exited prematurely while loading");
+                }
+                if ((last_phase == "Ready (Idle)" || last_phase == "Ready") && loaded && eng == "valinor-native") {
+                    reached_ready = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!reached_ready) {
+            return fail_live("lifecycle", "timed out waiting for READY (last phase=" + last_phase + ")");
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Assertion 3: Busy-GPU Dry-Run Pre-Load VRAM Estimation
+    // ------------------------------------------------------------------------
+    uint64_t vram_total_mib = 0;
+    uint64_t vram_budget_mib = 0;
+    {
+        uint64_t rev_before = 0;
+        if (auto r_st = cli.Get("/api/state"); r_st && r_st->status == 200) {
+            rev_before = json::parse(r_st->body).value("vram_estimate_revision", (uint64_t) 0);
+        }
+        // Trigger a fresh dry-run WHILE valinor-server is running and holding GPU VRAM
+        auto r_trig = cli.Get("/api/vram-estimate?refresh=1");
+        if (!r_trig || r_trig->status != 200) {
+            return fail_live("busy_vram_est", "GET /api/vram-estimate?refresh=1 failed");
+        }
+
+        const auto vram_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        bool vram_done = false;
+        json vj;
+        while (std::chrono::steady_clock::now() < vram_deadline) {
+            auto r_st = cli.Get("/api/state");
+            auto r_vr = cli.Get("/api/vram-estimate");
+            if (r_st && r_st->status == 200 && r_vr && r_vr->status == 200) {
+                const uint64_t rev_now = json::parse(r_st->body).value("vram_estimate_revision", (uint64_t) 0);
+                vj = json::parse(r_vr->body);
+                if (!vj.value("pending", true) && rev_now >= rev_before + 2) {
+                    vram_done = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!vram_done) {
+            return fail_live("busy_vram_est", "timed out waiting for busy-GPU native-dry-run completion");
+        }
+        const bool avail = vj.value("available", false);
+        const std::string src = vj.value("source", "");
+        vram_total_mib  = vj.value("total_vram_mib", (uint64_t) 0);
+        vram_budget_mib = vj.value("budget_vram_mib", (uint64_t) 0);
+        const std::string sum = vj.value("summary", "");
+        if (!avail || src != "native-dry-run" || vram_total_mib == 0 || vram_budget_mib == 0 || sum.empty()) {
+            return fail_live("busy_vram_est", "unexpected vram-estimate payload: " + vj.dump());
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Assertion 4: Live Request -> Telemetry -> Launcher UI Round-Trip & Clean Shutdown
+    // ------------------------------------------------------------------------
+    double rep_pp_tps = 0.0;
+    double rep_tg_tps = 0.0;
+    double rep_draft_acc = 0.0;
+    size_t rep_reqs = 0;
+    {
+        httplib::Client srv_cli("127.0.0.1", srv_port);
+        srv_cli.set_connection_timeout(5);
+        srv_cli.set_read_timeout(30);
+
+        const char * prompts[2] = {
+            "Summarize AMD RDNA3 Wave32 compute shaders, cache hierarchy, and memory bandwidth cleanly.",
+            "Explain paged key value attention buffers and continuous batching for transformer inference."
+        };
+        for (int i = 0; i < 2; ++i) {
+            json req_body = {
+                { "model", "toy-muse-live" },
+                { "messages", json::array({ { { "role", "user" }, { "content", prompts[i] } } }) },
+                { "max_tokens", 16 },
+                { "temperature", 0.0 },
+                { "stream", false },
+            };
+            auto r_chat = srv_cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+            if (!r_chat || r_chat->status != 200) {
+                return fail_live("telemetry_roundtrip",
+                    "chat completion #" + std::to_string(i + 1) + " failed (status=" +
+                    std::to_string(r_chat ? r_chat->status : -1) + ")");
+            }
+            json cj = json::parse(r_chat->body);
+            if (!cj.contains("choices") || !cj["choices"].is_array() || cj["choices"].empty()) {
+                return fail_live("telemetry_roundtrip", "chat completion #" + std::to_string(i + 1) + " returned empty choices");
+            }
+        }
+
+        const auto tel_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        bool telem_ok = false;
+        json last_tel;
+        while (std::chrono::steady_clock::now() < tel_deadline) {
+            auto r_st  = cli.Get("/api/state");
+            auto r_tel = cli.Get("/api/telemetry");
+            if (r_st && r_st->status == 200 && r_tel && r_tel->status == 200) {
+                last_tel = json::parse(r_tel->body);
+                const auto & inf = last_tel["inference"];
+                const auto & reqs = last_tel["recent_requests"];
+                const double pp = inf.value("current_pp_tps", 0.0);
+                const double tg = inf.value("current_tg_tps", 0.0);
+                const double da = inf.value("last_draft_acc_pct", 0.0);
+                if (pp > 0.0 && reqs.is_array() && reqs.size() >= 2 &&
+                    std::isfinite(da) && da >= 0.0 && da <= 100.0) {
+                    bool all_nonzero = true;
+                    for (size_t k = 0; k < 2; ++k) {
+                        if (reqs[k].value("pp_tps", 0.0) <= 0.0 || reqs[k].value("tg_tps", 0.0) <= 0.0) {
+                            all_nonzero = false;
+                        }
+                    }
+                    if (all_nonzero) {
+                        rep_pp_tps    = pp;
+                        rep_tg_tps    = tg > 0.0 ? tg : reqs[0].value("tg_tps", 0.0);
+                        rep_draft_acc = da;
+                        rep_reqs      = reqs.size();
+                        telem_ok      = true;
+                        break;
+                    }
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+        if (!telem_ok) {
+            return fail_live("telemetry_roundtrip",
+                "Launcher telemetry did not reflect 2 completed requests with non-zero pp/tg: " +
+                last_tel.dump().substr(0, 400));
+        }
+
+        auto r_stop = cli.Post("/api/server/stop", "{}", "application/json");
+        if (!r_stop || r_stop->status != 200) {
+            return fail_live("clean_shutdown", "POST /api/server/stop failed");
+        }
+        const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < stop_deadline) {
+            if (!valinor_is_pid_running(server_pid)) {
+                auto r_st = cli.Get("/api/state");
+                if (r_st && r_st->status == 200 && !json::parse(r_st->body).value("server_running", true)) {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (valinor_is_pid_running(server_pid)) {
+            return fail_live("clean_shutdown", "orphaned valinor-server child process still alive (pid=" + std::to_string(server_pid) + ")");
+        }
+    }
+
+    cleanup();
+    std::printf(
+        "SELF-TEST-LIVE PASS | elapsed=%.2fs | migration=PASS | lifecycle=PASS | "
+        "busy_vram_est=PASS(%llu/%llu MiB) | telemetry_roundtrip=PASS(reqs=%zu, pp=%.1f, tg=%.1f, draft_acc=%.1f%%) | "
+        "clean_shutdown=PASS(pid=%u, orphans=0)\n",
+        elapsed_s(),
+        (unsigned long long) vram_total_mib,
+        (unsigned long long) vram_budget_mib,
+        rep_reqs,
+        rep_pp_tps,
+        rep_tg_tps,
+        rep_draft_acc,
+        server_pid);
+    return 0;
+}
+
 static int run_launcher_main(const std::vector<std::string> & args) {
     bool headless         = false;
     bool open_browser     = false;
     bool simulate_no_rocm = false;
     bool self_test        = false;
+    bool self_test_live   = false;
     bool cli_version      = false;
     bool cli_check_update = false;
     bool cli_update       = false;
@@ -236,6 +939,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
     std::string ui_host   = "127.0.0.1";
     int         ui_port   = 0; // 0 = ephemeral guaranteed-free port
     std::string test_model;
+    std::string server_bin;
 
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string & a = args[i];
@@ -243,6 +947,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         else if (a == "--open-browser")                     open_browser = true;
         else if (a == "--simulate-no-rocm")                 simulate_no_rocm = true;
         else if (a == "--self-test")                        self_test = true;
+        else if (a == "--self-test-live")                   self_test_live = true;
         else if (a == "--version" || a == "-v")             cli_version = true;
         else if (a == "--check-update")                     cli_check_update = true;
         else if (a == "--update")                           cli_update = true;
@@ -250,6 +955,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         else if ((a == "--ui-host" || a == "--bind") && i + 1 < args.size()) ui_host = args[++i];
         else if (a == "--ui-port" && i + 1 < args.size())   ui_port = std::atoi(args[++i].c_str());
         else if (a == "--model" && i + 1 < args.size())     test_model = args[++i];
+        else if (a == "--server-bin" && i + 1 < args.size()) server_bin = args[++i];
         else if (a == "--help" || a == "-h") {
             std::printf(
                 "Valinor Launcher (%s, built %s)\n"
@@ -263,10 +969,17 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 "  --update                Download, verify SHA-256, and apply update\n"
                 "  --rollback              Roll back to previous installed version\n"
                 "  --simulate-no-rocm      Test ROCm-not-found UI banner & downloader\n"
-                "  --self-test             Run non-interactive API & probe verification\n",
+                "  --self-test             Run non-interactive API & probe verification\n"
+                "  --self-test-live        Run real-binary live integration gate against valinor-server\n"
+                "  --server-bin <path>     Path to valinor-server binary (for --self-test-live)\n"
+                "  --model <path>          Optional GGUF model path (for --self-test / --self-test-live)\n",
                 valinor_build_git_short_sha().c_str(), valinor_build_date().c_str());
             return 0;
         }
+    }
+
+    if (self_test_live) {
+        return run_self_test_live(server_bin, test_model);
     }
 
     if (cli_version) {
@@ -374,7 +1087,11 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 json uj = json::parse(r_upd->body);
                 upd_schema_pass = !sj.contains("update_channel") &&
                                   uj.contains("info") && uj["info"].is_object() &&
-                                  !uj["info"].contains("channel");
+                                  !uj["info"].contains("channel") &&
+                                  uj["info"].contains("can_rollback") && uj["info"]["can_rollback"].is_boolean() &&
+                                  uj["info"]["can_rollback"].get<bool>() == valinor_can_rollback() &&
+                                  uj["info"].contains("current_commit") && uj["info"]["current_commit"].is_string() &&
+                                  uj["info"].contains("current_date") && uj["info"]["current_date"].is_string();
             } catch (...) {}
         }
         std::string ak_report;
@@ -654,7 +1371,19 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                                   has_arg(args_c, "--no-cache-disk") &&
                                   !has_arg(args_c, "--cache-disk");
 
-            native_cfg_pass = def_ok && ser_ok && miss_ok && rt_ok && cli_a_ok && cli_b_ok && cli_c_ok;
+            const bool arch_ok =
+                valinor_is_native_supported_arch("muse-glimmer") &&
+                valinor_is_native_supported_arch("muse_glimmer") &&
+                valinor_is_native_supported_arch("llama") &&
+                valinor_is_native_supported_arch("qwen2") &&
+                valinor_is_native_supported_arch("qwen3") &&
+                valinor_is_native_supported_arch("mistral") &&
+                !valinor_is_native_supported_arch("qwen4exp") &&
+                !valinor_is_native_supported_arch("nemochonk") &&
+                !valinor_is_native_supported_arch("hy_v4_flash") &&
+                !valinor_is_native_supported_arch("");
+
+            native_cfg_pass = def_ok && ser_ok && miss_ok && rt_ok && cli_a_ok && cli_b_ok && cli_c_ok && arch_ok;
         }
 
         // Verify Issues #3, #4, #5: Native snapshot prefill/decode/last/active_slots/draft clamping & /api/requests
@@ -1085,7 +1814,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     // Bind redirected pipes/files first, or attach parent console when invoked with CLI flags
     for (size_t i = 1; i < args.size(); ++i) {
-        if (args[i] == "--self-test" || args[i] == "--version" || args[i] == "-v" ||
+        if (args[i] == "--self-test" || args[i] == "--self-test-live" || args[i] == "--version" || args[i] == "-v" ||
             args[i] == "--check-update" || args[i] == "--update" || args[i] == "--rollback" ||
             args[i] == "--headless" || args[i] == "--help" || args[i] == "-h") {
             const bool out_redir = bind_redirected_std_stream(STD_OUTPUT_HANDLE, 1, stdout);

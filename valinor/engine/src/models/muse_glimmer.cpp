@@ -34,7 +34,7 @@ namespace {
 //   - bucket 0 (<= 1024 KV):       1-split dsplit on all layers (0 merge overhead)
 //   - bucket 1 (1025..4096 KV):    16-split GQA-4 on full layers, 1-split on SWA layers
 //   - bucket 2 (>  4096 KV):       32-split GQA-4 on full layers (256 WGs!), 1-split on SWA layers
-uint32_t wmma_fa2_kv_bucket(uint32_t T, uint32_t n_kv) noexcept {
+[[maybe_unused]] uint32_t wmma_fa2_kv_bucket(uint32_t T, uint32_t n_kv) noexcept {
     if (T < 8u || T > 16u || n_kv <= 1024u) {
         return 0u;
     }
@@ -44,11 +44,11 @@ uint32_t wmma_fa2_kv_bucket(uint32_t T, uint32_t n_kv) noexcept {
     return 2u;
 }
 
-uint32_t wmma_fa2_bucket_bits(uint32_t bucket) noexcept {
+[[maybe_unused]] uint32_t wmma_fa2_bucket_bits(uint32_t bucket) noexcept {
     return ((bucket & 1u) << 3u) | (((bucket >> 1u) & 1u) << 6u);
 }
 
-uint32_t wmma_fa2_bucket_hint(
+[[maybe_unused]] uint32_t wmma_fa2_bucket_hint(
     uint32_t bucket,
     uint32_t max_ctx,
     bool is_swa,
@@ -58,7 +58,7 @@ uint32_t wmma_fa2_bucket_hint(
     return is_swa ? std::min<uint32_t>(capped, swa_window) : capped;
 }
 
-uint32_t select_wmma_fa2_splits_for_bucket(
+[[maybe_unused]] uint32_t select_wmma_fa2_splits_for_bucket(
     uint32_t T,
     uint32_t n_head_q_local,
     uint32_t head_dim,

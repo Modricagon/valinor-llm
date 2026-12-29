@@ -393,7 +393,7 @@
           hint.textContent = lockReason || 'Locked to Valinor Classic for current model/GPU.';
           hint.title = lockReason;
         } else if (prefMode === 'native') {
-          hint.textContent = 'Using clean-room Valinor Native (Developer Preview) for Muse-Glimmer on RDNA 3/4.';
+          hint.textContent = 'Using clean-room Valinor Native (Developer Preview) on RDNA 3/4.';
           hint.title = '';
         } else {
           hint.textContent = 'Model & GPU are eligible for Valinor Native (Developer Preview).';

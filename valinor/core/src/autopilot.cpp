@@ -307,112 +307,160 @@ bool calibration_confirms_p2p(
     return true;
 }
 
+uint64_t effective_rank_vram_budget_mib(
+    const RankPlan& rp,
+    bool is_windows,
+    bool ignore_busy_gpus) noexcept {
+    if (is_windows) {
+        if (ignore_busy_gpus) {
+            return (rp.vram_budget_mib > 0u) ? rp.vram_budget_mib : rp.vram_free_mib;
+        }
+        return (rp.vram_budget_mib > 0u)
+                   ? std::min(rp.vram_free_mib, rp.vram_budget_mib)
+                   : rp.vram_free_mib;
+    }
+    return rp.vram_free_mib;
+}
+
+double estimate_rank_static_dense_mib(
+    double dense_mib,
+    double embed_mib,
+    double ffn_per_layer_mib,
+    int32_t world_size,
+    double w_share,
+    bool host_embed,
+    uint32_t host_stream_ffn_layers) noexcept {
+    double resident_dense = dense_mib;
+    if (host_embed) {
+        resident_dense = std::max(0.0, resident_dense - embed_mib);
+    }
+    if (host_stream_ffn_layers > 0u) {
+        resident_dense = std::max(
+            0.0, resident_dense - static_cast<double>(host_stream_ffn_layers) * ffn_per_layer_mib);
+    }
+    const double repl_embed =
+        (!host_embed && world_size >= 2) ? std::min(resident_dense, embed_mib) : 0.0;
+    return std::max(0.0, (resident_dense - repl_embed) * w_share + repl_embed);
+}
+
+struct RankVramZones {
+    uint64_t static_weights_mib = 0u;
+    uint64_t state_kv_mib       = 0u;
+    uint64_t scratch_mib        = 0u;
+    uint64_t dynamic_pool_mib   = 0u;
+};
+
+RankVramZones compute_rank_vram_zones(
+    const AutopilotPlan& plan,
+    const AutopilotInput& input,
+    size_t rank_idx) noexcept {
+    const auto& model = input.model;
+    const uint64_t raw_dense_b = (model.dense_bytes > 0u) ? model.dense_bytes : model.total_tensor_bytes;
+    const double   dense_mib   = static_cast<double>(raw_dense_b) / static_cast<double>(kBytesPerMib);
+    const double   embed_mib   = (model.embed_bytes > 0u)
+                                     ? (static_cast<double>(model.embed_bytes) / static_cast<double>(kBytesPerMib))
+                                     : ((model.architecture == "muse-glimmer") ? 722.0 : std::min(dense_mib * 0.12, 768.0));
+    const double   ffn_per_layer_mib =
+        (model.ffn_dense_bytes > 0u && model.block_count > 0u)
+            ? ((static_cast<double>(model.ffn_dense_bytes) / static_cast<double>(kBytesPerMib)) /
+               static_cast<double>(model.block_count))
+            : ((model.block_count > 0u)
+                   ? std::max(1.0, (std::max(0.0, dense_mib - embed_mib) * 0.78) / static_cast<double>(model.block_count))
+                   : 214.0);
+    const double w_share =
+        (rank_idx < plan.ranks.size() && plan.ranks[rank_idx].shard_weight > 0.0)
+            ? plan.ranks[rank_idx].shard_weight
+            : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
+
+    double static_w_mib = estimate_rank_static_dense_mib(
+        dense_mib, embed_mib, ffn_per_layer_mib, plan.world_size, w_share,
+        plan.host_embed, plan.host_stream_ffn_layers);
+    if (model.is_moe() && plan.host_arena_mode == HostArenaMode::AllVram) {
+        const double moe_mib = static_cast<double>(model.moe_expert_bytes) / static_cast<double>(kBytesPerMib);
+        const double exp_frac =
+            (rank_idx < plan.ranks.size() && plan.ranks[rank_idx].expert_pct > 0.0)
+                ? (plan.ranks[rank_idx].expert_pct / 100.0)
+                : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
+        static_w_mib += moe_mib * exp_frac;
+    }
+
+    const double kv_mib = !model.is_moe()
+                              ? estimate_tight_dense_kv_mib(
+                                    model, plan.n_ctx, plan.n_ubatch, plan.world_size,
+                                    plan.kv_k_dtype, plan.kv_v_dtype, plan.parallel_slots)
+                              : estimate_kv_per_rank_mib(
+                                    model, plan.n_ctx, plan.world_size,
+                                    plan.kv_k_dtype, plan.kv_v_dtype, plan.kv_host_sparse, plan.parallel_slots);
+
+    double scratch_mib = 0.0;
+    if (!model.is_moe()) {
+        const bool compact_scratch =
+            (plan.host_arena_mode == HostArenaMode::DenseHostStream) ||
+            plan.host_embed || (plan.host_stream_ffn_layers > 0u);
+        scratch_mib = compact_scratch
+                          ? (estimate_dense_prefill_slab_mib(model, plan.n_ubatch, plan.world_size) +
+                             estimate_compact_dense_decode_scratch_mib(model, plan.world_size))
+                          : estimate_allvram_dense_scratch_mib(model, plan.n_ubatch, plan.world_size);
+    } else {
+        scratch_mib = estimate_dense_prefill_slab_mib(
+                          model, std::min<int32_t>(plan.n_ubatch, 4096), plan.world_size) +
+                      estimate_compact_dense_decode_scratch_mib(model, plan.world_size);
+    }
+
+    const bool rank_hosts_drafter =
+        (plan.draft_kind != DraftKind::None) && input.drafter.has_value() &&
+        (rank_idx == 0u || plan.tp_draft_shard);
+    const double draft_mib = rank_hosts_drafter
+                                 ? estimate_drafter_vram_mib(
+                                       input.drafter, plan.world_size, plan.tp_draft_shard, plan.host_drafter_fc)
+                                 : 0.0;
+    const double staging_mib =
+        (plan.host_stream_ffn_layers > 0u)
+            ? (2.0 * (ffn_per_layer_mib / static_cast<double>(std::max<int32_t>(1, plan.world_size))) + 4.0)
+            : 0.0;
+    double dyn_mib = 2.0;
+    if (plan.prefill_slab_decode_staging && draft_mib > 0.0 && staging_mib > 0.0) {
+        dyn_mib = std::max(draft_mib, staging_mib) + 4.0;
+    } else if (draft_mib > 0.0 || staging_mib > 0.0) {
+        dyn_mib = draft_mib + staging_mib + 4.0;
+    }
+
+    RankVramZones z{};
+    z.static_weights_mib = static_cast<uint64_t>(std::llround(std::max(0.0, static_w_mib)));
+    z.state_kv_mib       = static_cast<uint64_t>(std::llround(std::max(0.0, kv_mib)));
+    z.scratch_mib        = static_cast<uint64_t>(std::llround(std::max(0.0, scratch_mib)));
+    z.dynamic_pool_mib   = static_cast<uint64_t>(std::ceil(dyn_mib));
+    return z;
+}
+
+uint64_t estimate_rank_total_vram_mib(
+    const AutopilotPlan& plan,
+    const AutopilotInput& input,
+    size_t rank_idx) noexcept {
+    const RankVramZones z = compute_rank_vram_zones(plan, input, rank_idx);
+    const uint64_t vis_u  = (rank_idx == 0u) ? plan.planned_vision_extra_mib : 0u;
+    return z.static_weights_mib + z.state_kv_mib + z.scratch_mib + z.dynamic_pool_mib + vis_u;
+}
+
 void populate_planned_vram_breakdown(
     AutopilotPlan& plan,
     const AutopilotInput& input,
     bool dense_host_stream_zones_populated) noexcept {
-    const auto& hw    = input.hw;
-    const auto& model = input.model;
-    const auto& ov    = input.overrides;
+    const auto& hw = input.hw;
+    const auto& ov = input.overrides;
 
     if (!plan.ranks.empty()) {
         const auto& rp0 = plan.ranks[0];
-        plan.planned_vram_total_mib = rp0.vram_total_mib;
-        if (hw.is_windows) {
-            if (ov.ignore_busy_gpus) {
-                plan.planned_vram_budget_mib =
-                    (rp0.vram_budget_mib > 0u) ? rp0.vram_budget_mib : rp0.vram_free_mib;
-            } else {
-                plan.planned_vram_budget_mib =
-                    (rp0.vram_budget_mib > 0u)
-                        ? std::min(rp0.vram_free_mib, rp0.vram_budget_mib)
-                        : rp0.vram_free_mib;
-            }
-        } else {
-            plan.planned_vram_budget_mib = rp0.vram_free_mib;
-        }
+        plan.planned_vram_total_mib  = rp0.vram_total_mib;
+        plan.planned_vram_budget_mib = effective_rank_vram_budget_mib(rp0, hw.is_windows, ov.ignore_busy_gpus);
     }
 
     if (!dense_host_stream_zones_populated) {
-        const uint64_t raw_dense_b = (model.dense_bytes > 0u) ? model.dense_bytes : model.total_tensor_bytes;
-        const double   dense_mib   = static_cast<double>(raw_dense_b) / static_cast<double>(kBytesPerMib);
-        const double   embed_mib   = (model.embed_bytes > 0u)
-                                         ? (static_cast<double>(model.embed_bytes) / static_cast<double>(kBytesPerMib))
-                                         : ((model.architecture == "muse-glimmer") ? 722.0 : std::min(dense_mib * 0.12, 768.0));
-        const double   ffn_per_layer_mib =
-            (model.ffn_dense_bytes > 0u && model.block_count > 0u)
-                ? ((static_cast<double>(model.ffn_dense_bytes) / static_cast<double>(kBytesPerMib)) /
-                   static_cast<double>(model.block_count))
-                : ((model.block_count > 0u)
-                       ? std::max(1.0, (std::max(0.0, dense_mib - embed_mib) * 0.78) / static_cast<double>(model.block_count))
-                       : 214.0);
-        const double w_share =
-            (!plan.ranks.empty() && plan.ranks[0].shard_weight > 0.0)
-                ? plan.ranks[0].shard_weight
-                : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
-
-        double resident_dense = dense_mib;
-        if (plan.host_embed) {
-            resident_dense = std::max(0.0, resident_dense - embed_mib);
-        }
-        if (plan.host_stream_ffn_layers > 0u) {
-            resident_dense = std::max(
-                0.0, resident_dense - static_cast<double>(plan.host_stream_ffn_layers) * ffn_per_layer_mib);
-        }
-        const double repl_embed =
-            (!plan.host_embed && plan.world_size >= 2) ? std::min(resident_dense, embed_mib) : 0.0;
-        double static_w_mib = (resident_dense - repl_embed) * w_share + repl_embed;
-        if (model.is_moe() && plan.host_arena_mode == HostArenaMode::AllVram) {
-            const double moe_mib = static_cast<double>(model.moe_expert_bytes) / static_cast<double>(kBytesPerMib);
-            const double exp_frac =
-                (!plan.ranks.empty() && plan.ranks[0].expert_pct > 0.0)
-                    ? (plan.ranks[0].expert_pct / 100.0)
-                    : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
-            static_w_mib += moe_mib * exp_frac;
-        }
-        plan.planned_static_weights_mib = static_cast<uint64_t>(std::llround(std::max(0.0, static_w_mib)));
-
-        const double kv_mib = !model.is_moe()
-                                  ? estimate_tight_dense_kv_mib(
-                                        model, plan.n_ctx, plan.n_ubatch, plan.world_size,
-                                        plan.kv_k_dtype, plan.kv_v_dtype, plan.parallel_slots)
-                                  : estimate_kv_per_rank_mib(
-                                        model, plan.n_ctx, plan.world_size,
-                                        plan.kv_k_dtype, plan.kv_v_dtype, plan.kv_host_sparse, plan.parallel_slots);
-        plan.planned_state_kv_mib = static_cast<uint64_t>(std::llround(std::max(0.0, kv_mib)));
-
-        double scratch_mib = 0.0;
-        if (!model.is_moe()) {
-            const bool compact_scratch =
-                (plan.host_arena_mode == HostArenaMode::DenseHostStream) ||
-                plan.host_embed || (plan.host_stream_ffn_layers > 0u);
-            scratch_mib = compact_scratch
-                              ? (estimate_dense_prefill_slab_mib(model, plan.n_ubatch, plan.world_size) +
-                                 estimate_compact_dense_decode_scratch_mib(model, plan.world_size))
-                              : estimate_allvram_dense_scratch_mib(model, plan.n_ubatch, plan.world_size);
-        } else {
-            scratch_mib = estimate_dense_prefill_slab_mib(
-                              model, std::min<int32_t>(plan.n_ubatch, 4096), plan.world_size) +
-                          estimate_compact_dense_decode_scratch_mib(model, plan.world_size);
-        }
-        plan.planned_scratch_mib = static_cast<uint64_t>(std::llround(std::max(0.0, scratch_mib)));
-
-        const bool has_drafter = (plan.draft_kind != DraftKind::None) && input.drafter.has_value();
-        const double draft_mib = has_drafter
-                                     ? estimate_drafter_vram_mib(
-                                           input.drafter, plan.world_size, plan.tp_draft_shard, plan.host_drafter_fc)
-                                     : 0.0;
-        const double staging_mib =
-            (plan.host_stream_ffn_layers > 0u)
-                ? (2.0 * (ffn_per_layer_mib / static_cast<double>(std::max<int32_t>(1, plan.world_size))) + 4.0)
-                : 0.0;
-        double dyn_mib = 2.0;
-        if (plan.prefill_slab_decode_staging && draft_mib > 0.0 && staging_mib > 0.0) {
-            dyn_mib = std::max(draft_mib, staging_mib) + 4.0;
-        } else if (draft_mib > 0.0 || staging_mib > 0.0) {
-            dyn_mib = draft_mib + staging_mib + 4.0;
-        }
-        plan.planned_dynamic_pool_mib = static_cast<uint64_t>(std::ceil(dyn_mib));
+        const RankVramZones z           = compute_rank_vram_zones(plan, input, 0u);
+        plan.planned_static_weights_mib = z.static_weights_mib;
+        plan.planned_state_kv_mib       = z.state_kv_mib;
+        plan.planned_scratch_mib        = z.scratch_mib;
+        plan.planned_dynamic_pool_mib   = z.dynamic_pool_mib;
         if (plan.dynamic_pool_bytes == 0u) {
             plan.dynamic_pool_bytes = plan.planned_dynamic_pool_mib * kBytesPerMib;
         }
@@ -1479,15 +1527,6 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
             }
         }
 
-        // Resolve RDNA 4 (gfx12) native WMMA quantized prefill path (CLI > Env > Autopilot).
-        if (ov.gfx12_native_wmma.has_value()) {
-            plan.gfx12_native_wmma     = *ov.gfx12_native_wmma;
-            plan.src_gfx12_native_wmma = ov.src_gfx12_native_wmma;
-        } else {
-            plan.gfx12_native_wmma     = should_auto_gfx12_native_wmma(plan.ranks);
-            plan.src_gfx12_native_wmma = SettingSource::Autopilot;
-        }
-
         // Compute calibrated bandwidth/VRAM-weighted asymmetric shard weights & MoE expert percentages.
         double total_bw   = 0.0;
         double total_vram = 0.0;
@@ -1525,6 +1564,15 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         for (size_t r = 0; r < plan.ranks.size(); ++r) {
             plan.ranks[r].expert_pct = (slabs[r] / slab_sum) * 100.0;
         }
+    }
+
+    // Resolve RDNA 4 (gfx12) native WMMA quantized prefill path (CLI > Env > Autopilot) for ALL topologies including --tp-same-gpu.
+    if (ov.gfx12_native_wmma.has_value()) {
+        plan.gfx12_native_wmma     = *ov.gfx12_native_wmma;
+        plan.src_gfx12_native_wmma = ov.src_gfx12_native_wmma;
+    } else {
+        plan.gfx12_native_wmma     = should_auto_gfx12_native_wmma(plan.ranks);
+        plan.src_gfx12_native_wmma = SettingSource::Autopilot;
     }
 
     // Apply tuned profile shard/expert weights if length matches world_size.
@@ -1620,6 +1668,34 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     const uint64_t total_ram_mib = hw.ram_total_mib > 0 ? hw.ram_total_mib : avail_ram_mib;
     const uint64_t in_use_mib    = total_ram_mib > avail_ram_mib ? (total_ram_mib - avail_ram_mib) : 0;
 
+    // Precompute base proportional host OS margin so DenseHostStream can enforce host RAM safety (WP-H1).
+    const double base_pct = hw.is_windows ? 0.10 : 0.085;
+    int64_t min_margin = (avail_ram_mib < 8192)
+                             ? floor_512(static_cast<int64_t>(avail_ram_mib / 3))
+                             : 2048;
+    int64_t base_margin = std::clamp<int64_t>(
+        floor_512(static_cast<int64_t>(std::llround(static_cast<double>(avail_ram_mib) * base_pct))),
+        min_margin,
+        10240);
+    if (plan.is_unified_apu) {
+        const int64_t uma_floor = (avail_ram_mib >= 12288)
+                                      ? 6144
+                                      : floor_512(static_cast<int64_t>(avail_ram_mib / 2));
+        base_margin = std::max<int64_t>(base_margin, uma_floor);
+    }
+    const int64_t dense_eff_margin_est = ov.arena_margin_mib.value_or(base_margin);
+
+    auto rank_budget_mib_at = [&](size_t r) -> uint64_t {
+        return effective_rank_vram_budget_mib(plan.ranks[r], hw.is_windows, ov.ignore_busy_gpus);
+    };
+    auto rank_static_dense_at = [&](size_t r) -> double {
+        const double w_share = (r < plan.ranks.size() && plan.ranks[r].shard_weight > 0.0)
+                                   ? plan.ranks[r].shard_weight
+                                   : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
+        return estimate_rank_static_dense_mib(
+            dense_mib, embed_mib, ffn_per_layer_mib, plan.world_size, w_share, false, 0u);
+    };
+
     // 6. Tight-VRAM OOM guard (supports WP 1B.2 DENSE_HOST_STREAM when discrete VRAM is 12+ GiB
     //    or explicitly requested, while still rejecting impossible configurations cleanly).
     constexpr double kDenseMinScratchMib = 192.0;
@@ -1656,13 +1732,19 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
             return plan;
         }
     } else {
-        // Require dense weights + minimal scratch/KV to fit in dedicated free local VRAM.
-        if (dense_per_rank_mib + kDenseMinScratchMib + dense_min_kv_mib > static_cast<double>(min_rank_free_mib)) {
-            plan.supported     = false;
-            plan.reject_reason = "OOM guard: dense model (" + std::to_string(static_cast<uint64_t>(dense_per_rank_mib)) +
-                                 " MiB/rank) + minimal KV/scratch headroom exceed free local VRAM (" +
-                                 std::to_string(min_rank_free_mib) + " MiB/rank)";
-            return plan;
+        // Require actual per-rank dense weights (including replicated embed in TP) + minimal scratch/KV
+        // to fit inside every rank's usable local VRAM.
+        for (size_t r = 0; r < plan.ranks.size(); ++r) {
+            const double rank_w = rank_static_dense_at(r);
+            const uint64_t rank_cap = user_forbids_dense_stream ? plan.ranks[r].vram_free_mib : rank_budget_mib_at(r);
+            if (rank_w + kDenseMinScratchMib + dense_min_kv_mib > static_cast<double>(rank_cap)) {
+                plan.supported     = false;
+                plan.reject_reason = "OOM guard: dense model Rank " + std::to_string(r) + " (" +
+                                     std::to_string(static_cast<uint64_t>(std::ceil(rank_w))) +
+                                     " MiB/rank) + minimal KV/scratch headroom exceed free local VRAM (" +
+                                     std::to_string(rank_cap) + " MiB/rank)";
+                return plan;
+            }
         }
     }
 
@@ -1675,24 +1757,42 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     KvDtype auto_kv_v = KvDtype::Q4;
     int32_t auto_ctx  = 65536;
     bool    dense_tight_local_fit = false;
+    int32_t dense_tight_ub_cap    = 0;
+    int32_t dense_stream_ub_chosen = 0;
     bool    dense_host_stream_active = false;
 
     if (!model.is_moe()) {
         // Dense model (Muse-Glimmer / generic dense): keep 100% inside local VRAM budget (0 MiB WDDM Shared spill).
         const double local_vram_cap_mib = static_cast<double>(min_rank_budget_mib);
-        const double w_plus_draft       = dense_per_rank_mib + draft_rank0_overhead_mib;
-        const double headroom_262_f16 =
-            local_vram_cap_mib - w_plus_draft -
-            estimate_kv_per_rank_mib(model, 262144, plan.world_size, KvDtype::F16, KvDtype::F16, false, plan.parallel_slots);
-        const double headroom_131_f16 =
-            local_vram_cap_mib - w_plus_draft -
-            estimate_kv_per_rank_mib(model, 131072, plan.world_size, KvDtype::F16, KvDtype::F16, false, plan.parallel_slots);
+        const double f16_scratch_4k     = estimate_allvram_dense_scratch_mib(model, 4096, plan.world_size);
 
-        if (!user_forces_dense_stream && headroom_262_f16 >= 1024.0) {
+        auto all_ranks_f16_headroom = [&](int32_t ctx_cand) -> double {
+            const int32_t eff_ctx = (model.context_length > 0 && ctx_cand > static_cast<int32_t>(model.context_length))
+                                        ? static_cast<int32_t>(model.context_length)
+                                        : ctx_cand;
+            const double kv_est = estimate_tight_dense_kv_mib(
+                model, eff_ctx, 4096, plan.world_size, KvDtype::F16, KvDtype::F16, plan.parallel_slots);
+            double min_headroom = 1e18;
+            for (size_t r = 0; r < plan.ranks.size(); ++r) {
+                const bool has_dr = (plan.draft_kind != DraftKind::None) && input.drafter.has_value() &&
+                                    (r == 0u || plan.tp_draft_shard);
+                const double dr_mib = has_dr
+                                          ? (estimate_drafter_vram_mib(input.drafter, plan.world_size, plan.tp_draft_shard, false) + 4.0)
+                                          : 2.0;
+                const double req = rank_static_dense_at(r) + dr_mib + kv_est + f16_scratch_4k;
+                min_headroom = std::min(min_headroom, static_cast<double>(rank_budget_mib_at(r)) - req);
+            }
+            return min_headroom;
+        };
+
+        const double headroom_262_f16 = all_ranks_f16_headroom(262144);
+        const double headroom_131_f16 = all_ranks_f16_headroom(131072);
+
+        if (!user_forces_dense_stream && headroom_262_f16 >= 512.0) {
             auto_kv_k = KvDtype::F16;
             auto_kv_v = KvDtype::F16;
             auto_ctx  = 262144;
-        } else if (!user_forces_dense_stream && headroom_131_f16 >= 768.0) {
+        } else if (!user_forces_dense_stream && headroom_131_f16 >= 384.0) {
             auto_kv_k = KvDtype::F16;
             auto_kv_v = KvDtype::F16;
             auto_ctx  = 131072;
@@ -1718,7 +1818,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                 model, target_ctx_for_fit, plan.world_size, eff_kv_k, eff_kv_v, false, plan.parallel_slots);
             constexpr double kDenseComfortableScratchMib = 384.0;
             const bool all_vram_fits_comfortably =
-                (dense_per_rank_mib + draft_rank0_overhead_mib + kv_fit_mib + kDenseComfortableScratchMib <= local_vram_cap_mib);
+                (rank_static_dense_at(0u) + draft_rank0_overhead_mib + kv_fit_mib + kDenseComfortableScratchMib <= local_vram_cap_mib);
 
             if (can_dense_host_stream && (user_forces_dense_stream || !all_vram_fits_comfortably)) {
                 // WP 1C.4 Exact Tight-VRAM DENSE_HOST_STREAM Layer Minimization:
@@ -1728,33 +1828,23 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                 //      evict drafter during prefill >= ub so DynamicPool provides full 2-slot prefill staging!)
                 //   4) Greedily minimize overflow FFN layers K using zero-drift host_drafter_fc and/or
                 //      compact split-scale KV q6/q4 ONLY when they strictly reduce K (honoring CLI/Env overrides!).
-                dense_host_stream_active    = true;
-                plan.host_arena_mode        = HostArenaMode::DenseHostStream;
-                plan.src_dense_host_stream  = ov.dense_host_stream.has_value() ? ov.src_dense_host_stream : SettingSource::Autopilot;
-                plan.host_embed             = ov.host_embed.value_or(true);
-                plan.src_host_embed         = ov.host_embed.has_value() ? ov.src_host_embed : SettingSource::Autopilot;
-
+                //   5) Verify BOTH local VRAM budget AND available host RAM safety (WP-H1 Mandates #1 & #2).
                 auto_ctx = target_ctx_for_fit;
-                const int32_t ub_est = ov.n_ubatch.value_or(
+                int32_t ub_est = ov.n_ubatch.value_or(
                     ov.n_batch.value_or((min_rank_budget_mib >= 14336) ? 2048 : 1024));
-                const double prefill_slab_mib = estimate_dense_prefill_slab_mib(model, ub_est, plan.world_size);
-                const double dec_scratch_mib  = estimate_compact_dense_decode_scratch_mib(model, plan.world_size);
-                const double scratch_est_mib  = prefill_slab_mib + dec_scratch_mib;
-                // Account for ~361 MiB ROCm/WDDM runtime overhead + ~70-88 MiB WDDM safety headroom on Windows
-                // (keeps K=6 Muse Q4_K + DFlash2 cleanly at higher-precision q8/q4 KV with 0 MiB WDDM spill!).
+                const bool host_embed_choice = ov.host_embed.value_or(true);
                 const double driver_safety_mib = hw.is_windows ? 430.0 : 384.0;
                 const double target_cap_mib    = std::max(4096.0, local_vram_cap_mib - driver_safety_mib);
                 const double base_w_mib        = std::max(
-                    0.0, dense_per_rank_mib - (plan.host_embed ? (embed_mib / static_cast<double>(plan.world_size)) : 0.0));
+                    0.0, dense_per_rank_mib - (host_embed_choice ? (embed_mib / static_cast<double>(plan.world_size)) : 0.0));
                 const double ffn_layer_rank_mib = ffn_per_layer_mib / static_cast<double>(plan.world_size);
                 const double staging_2slot_mib  = 2.0 * ffn_layer_rank_mib + 4.0;
                 const bool   evict_explicit_off =
                     ov.spec_prefill_evict_tokens.has_value() && (*ov.spec_prefill_evict_tokens == 0);
-                const bool   can_reuse_prefill_slab =
-                    (plan.world_size == 1) && (plan.parallel_slots == 1) &&
-                    !evict_explicit_off && (prefill_slab_mib >= ffn_layer_rank_mib);
-                const bool   has_drafter = (plan.draft_kind != DraftKind::None) && input.drafter.has_value();
-                const bool   has_fc      = has_drafter && (input.drafter->dflash_fc_bytes > 0u);
+                const double dflash_fc_mib =
+                    input.drafter.has_value()
+                        ? (static_cast<double>(input.drafter->dflash_fc_bytes) / static_cast<double>(kBytesPerMib))
+                        : 0.0;
 
                 struct TightPackCandidate {
                     KvDtype  kv_k           = KvDtype::Q8;
@@ -1767,118 +1857,277 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                     double   dyn_pool_mib   = 0.0;
                 };
 
-                auto eval_candidate = [&](KvDtype cand_k, bool cand_host_fc) -> TightPackCandidate {
-                    TightPackCandidate c{};
-                    c.kv_k        = cand_k;
-                    c.host_fc     = cand_host_fc;
-                    c.kv_mib      = estimate_tight_dense_kv_mib(
-                        model, auto_ctx, ub_est, plan.world_size, cand_k, eff_kv_v, plan.parallel_slots);
-                    c.scratch_mib = scratch_est_mib;
-                    const double draft_mib = has_drafter
-                                                 ? estimate_drafter_vram_mib(
-                                                       input.drafter, plan.world_size, plan.tp_draft_shard, cand_host_fc)
-                                                 : 0.0;
-                    const double dyn_k0   = has_drafter ? (draft_mib + 4.0) : 2.0;
-                    const double need_k0  = base_w_mib + c.kv_mib + c.scratch_mib + dyn_k0;
-
-                    if (ov.overflow_ffn_layers.has_value()) {
-                        c.k = std::min<uint32_t>(*ov.overflow_ffn_layers, model.block_count);
-                    } else if (need_k0 <= target_cap_mib) {
-                        c.k = 0u;
-                    } else {
-                        const double dyn_kpos = can_reuse_prefill_slab
-                                                    ? (std::max(draft_mib, staging_2slot_mib) + 4.0)
-                                                    : (draft_mib + staging_2slot_mib + 8.0);
-                        const double excess   = std::max(0.0, base_w_mib + c.kv_mib + c.scratch_mib + dyn_kpos - target_cap_mib);
-                        c.k = (ffn_layer_rank_mib > 0.0)
-                                  ? std::min<uint32_t>(
-                                        static_cast<uint32_t>(std::ceil(excess / ffn_layer_rank_mib)),
-                                        model.block_count)
-                                  : 0u;
-                    }
-                    c.uses_slab    = (c.k > 0u) && can_reuse_prefill_slab;
-                    c.dyn_pool_mib = (c.k == 0u)
-                                         ? dyn_k0
-                                         : (c.uses_slab
-                                                ? (std::max(draft_mib, staging_2slot_mib) + 4.0)
-                                                : (draft_mib + staging_2slot_mib + 8.0));
-                    c.static_w_mib = std::max(0.0, base_w_mib - static_cast<double>(c.k) * ffn_layer_rank_mib);
-                    return c;
+                auto cand_total_vram_mib = [](const TightPackCandidate& c) noexcept -> uint64_t {
+                    return static_cast<uint64_t>(std::llround(std::max(0.0, c.static_w_mib))) +
+                           static_cast<uint64_t>(std::llround(std::max(0.0, c.kv_mib))) +
+                           static_cast<uint64_t>(std::llround(std::max(0.0, c.scratch_mib))) +
+                           static_cast<uint64_t>(std::ceil(c.dyn_pool_mib));
                 };
 
-                const bool base_host_fc = ov.host_drafter_fc.value_or(false);
-                TightPackCandidate best = eval_candidate(eff_kv_k, base_host_fc);
+                auto cand_host_stream_mib = [&](const TightPackCandidate& c, bool dr_on) noexcept -> int64_t {
+                    double h = (host_embed_choice ? embed_mib : 0.0) +
+                               static_cast<double>(c.k) * ffn_per_layer_mib +
+                               ((dr_on && c.host_fc) ? dflash_fc_mib : 0.0);
+                    return static_cast<int64_t>(std::ceil(h));
+                };
 
-                if (!ov.overflow_ffn_layers.has_value() && best.k > 0u) {
-                    const bool allow_auto_fc = !ov.host_drafter_fc.has_value() && has_fc && !base_host_fc;
-                    const bool allow_auto_q6 = !ov.kv_k_dtype.has_value() && (eff_kv_k == KvDtype::Q8);
-                    if (allow_auto_fc) {
-                        const TightPackCandidate c_fc = eval_candidate(eff_kv_k, true);
-                        if (c_fc.k < best.k) {
-                            best = c_fc;
+                auto solve_best_pack = [&](int32_t cand_ctx, int32_t cand_ub, bool dr_on) -> TightPackCandidate {
+                    const double prefill_slab_mib = estimate_dense_prefill_slab_mib(model, cand_ub, plan.world_size);
+                    const double dec_scratch_mib  = estimate_compact_dense_decode_scratch_mib(model, plan.world_size);
+                    const double scratch_est_mib  = prefill_slab_mib + dec_scratch_mib;
+                    const bool   can_reuse_prefill_slab =
+                        (plan.world_size == 1) && (plan.parallel_slots == 1) &&
+                        !evict_explicit_off && (prefill_slab_mib >= ffn_layer_rank_mib);
+                    const bool has_fc = dr_on && input.drafter.has_value() && (input.drafter->dflash_fc_bytes > 0u);
+
+                    auto eval_candidate = [&](KvDtype cand_k, bool cand_host_fc) -> TightPackCandidate {
+                        TightPackCandidate c{};
+                        c.kv_k        = cand_k;
+                        c.host_fc     = dr_on && cand_host_fc;
+                        c.kv_mib      = estimate_tight_dense_kv_mib(
+                            model, cand_ctx, cand_ub, plan.world_size, cand_k, eff_kv_v, plan.parallel_slots);
+                        c.scratch_mib = scratch_est_mib;
+                        const double draft_mib = dr_on
+                                                     ? estimate_drafter_vram_mib(
+                                                           input.drafter, plan.world_size, plan.tp_draft_shard, c.host_fc)
+                                                     : 0.0;
+                        const double dyn_k0   = dr_on ? (draft_mib + 4.0) : 2.0;
+                        const double need_k0  = base_w_mib + c.kv_mib + c.scratch_mib + dyn_k0;
+
+                        if (ov.overflow_ffn_layers.has_value()) {
+                            c.k = std::min<uint32_t>(*ov.overflow_ffn_layers, model.block_count);
+                        } else if (need_k0 <= target_cap_mib) {
+                            c.k = 0u;
+                        } else {
+                            const double dyn_kpos = can_reuse_prefill_slab
+                                                        ? (std::max(draft_mib, staging_2slot_mib) + 4.0)
+                                                        : (draft_mib + staging_2slot_mib + 8.0);
+                            const double excess   = std::max(0.0, base_w_mib + c.kv_mib + c.scratch_mib + dyn_kpos - target_cap_mib);
+                            c.k = (ffn_layer_rank_mib > 0.0)
+                                      ? std::min<uint32_t>(
+                                            static_cast<uint32_t>(std::ceil(excess / ffn_layer_rank_mib)),
+                                            model.block_count)
+                                      : 0u;
+                        }
+                        c.uses_slab    = (c.k > 0u) && can_reuse_prefill_slab;
+                        c.dyn_pool_mib = (c.k == 0u)
+                                             ? dyn_k0
+                                             : (c.uses_slab
+                                                    ? (std::max(draft_mib, staging_2slot_mib) + 4.0)
+                                                    : (draft_mib + staging_2slot_mib + 8.0));
+                        c.static_w_mib = std::max(0.0, base_w_mib - static_cast<double>(c.k) * ffn_layer_rank_mib);
+                        return c;
+                    };
+
+                    const bool base_host_fc = dr_on && ov.host_drafter_fc.value_or(false);
+                    TightPackCandidate best_c = eval_candidate(eff_kv_k, base_host_fc);
+
+                    if (!ov.overflow_ffn_layers.has_value() && best_c.k > 0u) {
+                        const bool allow_auto_fc = !ov.host_drafter_fc.has_value() && has_fc && !base_host_fc;
+                        const bool allow_auto_q6 = !ov.kv_k_dtype.has_value() && (eff_kv_k == KvDtype::Q8);
+                        if (allow_auto_fc) {
+                            const TightPackCandidate c_fc = eval_candidate(eff_kv_k, true);
+                            if (c_fc.k < best_c.k) {
+                                best_c = c_fc;
+                            }
+                        }
+                        if (allow_auto_q6) {
+                            const TightPackCandidate c_q6 = eval_candidate(KvDtype::Q6, best_c.host_fc);
+                            if (c_q6.k < best_c.k) {
+                                best_c = c_q6;
+                            }
+                        }
+                        if (allow_auto_fc && allow_auto_q6) {
+                            const TightPackCandidate c_both = eval_candidate(KvDtype::Q6, true);
+                            if (c_both.k < best_c.k) {
+                                best_c = c_both;
+                            }
                         }
                     }
-                    if (allow_auto_q6) {
-                        const TightPackCandidate c_q6 = eval_candidate(KvDtype::Q6, best.host_fc);
-                        if (c_q6.k < best.k) {
-                            best = c_q6;
+                    return best_c;
+                };
+
+                bool dr_active = (plan.draft_kind != DraftKind::None) && input.drafter.has_value();
+                TightPackCandidate best = solve_best_pack(auto_ctx, ub_est, dr_active);
+
+                auto fits_vram_and_ram = [&](const TightPackCandidate& c, bool dr_on) -> bool {
+                    const bool vram_ok = cand_total_vram_mib(c) <= min_rank_budget_mib;
+                    const bool ram_ok  = (cand_host_stream_mib(c, dr_on) + dense_eff_margin_est <=
+                                          static_cast<int64_t>(avail_ram_mib));
+                    return vram_ok && ram_ok;
+                };
+
+                // If initial DENSE_HOST_STREAM pack overflows VRAM or available host RAM,
+                // progressively step down drafter and/or context/ubatch before rejecting cleanly.
+                if (!ov.overflow_ffn_layers.has_value() && !fits_vram_and_ram(best, dr_active)) {
+                    if (dr_active && !ov.draft_n_max.has_value()) {
+                        const TightPackCandidate no_dr = solve_best_pack(auto_ctx, ub_est, false);
+                        const bool improves_vram = (cand_total_vram_mib(best) > min_rank_budget_mib) &&
+                                                   (cand_total_vram_mib(no_dr) < cand_total_vram_mib(best));
+                        const bool improves_ram  = (cand_host_stream_mib(best, true) + dense_eff_margin_est >
+                                                    static_cast<int64_t>(avail_ram_mib)) &&
+                                                   (cand_host_stream_mib(no_dr, false) < cand_host_stream_mib(best, true));
+                        if (fits_vram_and_ram(no_dr, false) || improves_vram || improves_ram) {
+                            plan.warnings.push_back(
+                                "Drafter disabled for DENSE_HOST_STREAM fit (keeps local VRAM <= " +
+                                std::to_string(min_rank_budget_mib) + " MiB and host RAM <= " +
+                                std::to_string(avail_ram_mib) + " MiB)");
+                            plan.draft_kind     = DraftKind::None;
+                            plan.tp_draft_shard = false;
+                            dr_active           = false;
+                            best                = no_dr;
                         }
                     }
-                    if (allow_auto_fc && allow_auto_q6) {
-                        const TightPackCandidate c_both = eval_candidate(KvDtype::Q6, true);
-                        if (c_both.k < best.k) {
-                            best = c_both;
+
+                    if (!fits_vram_and_ram(best, dr_active)) {
+                        struct StepTier {
+                            int32_t ctx;
+                            int32_t ub;
+                        };
+                        const StepTier step_tiers[] = {
+                            {auto_ctx, 1024},
+                            {16384,    1024},
+                            {8192,      512},
+                            {4096,      512},
+                            {2048,      512},
+                            {2048,      256},
+                        };
+                        for (const auto& st : step_tiers) {
+                            const int32_t cand_ctx = ov.n_ctx.value_or(std::min(auto_ctx, st.ctx));
+                            const int32_t cand_ub  = ov.n_ubatch.has_value()
+                                                         ? *ov.n_ubatch
+                                                         : (ov.n_batch.has_value() ? *ov.n_batch : std::min(ub_est, st.ub));
+                            const TightPackCandidate stepped = solve_best_pack(cand_ctx, cand_ub, dr_active);
+                            if (fits_vram_and_ram(stepped, dr_active)) {
+                                auto_ctx = cand_ctx;
+                                ub_est   = cand_ub;
+                                best     = stepped;
+                                break;
+                            }
                         }
                     }
                 }
 
-                auto_kv_k                       = best.kv_k;
-                plan.host_drafter_fc            = best.host_fc;
-                plan.src_host_drafter_fc        = ov.host_drafter_fc.has_value() ? ov.src_host_drafter_fc : SettingSource::Autopilot;
-                plan.host_stream_ffn_layers     = best.k;
-                plan.src_overflow_ffn           = ov.overflow_ffn_layers.has_value() ? ov.src_overflow_ffn : SettingSource::Autopilot;
-                plan.prefill_slab_decode_staging = best.uses_slab;
-                plan.dynamic_pool_bytes         = static_cast<uint64_t>(std::ceil(best.dyn_pool_mib)) * kBytesPerMib;
-                plan.planned_static_weights_mib = static_cast<uint64_t>(std::llround(best.static_w_mib));
-                plan.planned_state_kv_mib       = static_cast<uint64_t>(std::llround(best.kv_mib));
-                plan.planned_scratch_mib        = static_cast<uint64_t>(std::llround(best.scratch_mib));
-                plan.planned_dynamic_pool_mib   = static_cast<uint64_t>(std::ceil(best.dyn_pool_mib));
+                const uint64_t final_vram_mib = cand_total_vram_mib(best);
+                const int64_t  final_ram_mib  = cand_host_stream_mib(best, dr_active);
+                const bool     vram_ok        = (final_vram_mib <= min_rank_budget_mib);
+                const bool     ram_ok         = (final_ram_mib + dense_eff_margin_est <= static_cast<int64_t>(avail_ram_mib));
 
-                plan.notes.push_back(
-                    "Enabled DENSE_HOST_STREAM (host_embed=" + std::string(plan.host_embed ? "on" : "off") +
-                    ", host_drafter_fc=" + std::string(plan.host_drafter_fc ? "on" : "off") +
-                    ", overflow_ffn_layers=" + std::to_string(plan.host_stream_ffn_layers) + "/" +
-                    std::to_string(model.block_count) +
-                    ", kv=" + std::string(kv_dtype_name(best.kv_k)) + "/" + std::string(kv_dtype_name(eff_kv_v)) +
-                    ", zones=" + std::to_string(plan.planned_static_weights_mib) + "/" +
-                    std::to_string(plan.planned_state_kv_mib) + "/" +
-                    std::to_string(plan.planned_scratch_mib) + "/" +
-                    std::to_string(plan.planned_dynamic_pool_mib) + " MiB" +
-                    ", dynamic_pool=" + std::to_string(plan.planned_dynamic_pool_mib) +
-                    " MiB) to fit strictly inside " + std::to_string(min_rank_budget_mib) +
-                    " MiB local VRAM budget (0 MiB WDDM Shared spill)");
-            } else {
+                if (!ram_ok && !user_forces_dense_stream) {
+                    // Host RAM is too small to pin the streamed dense weights; fall back to ALL_VRAM
+                    // if the model fits in VRAM without streaming, else reject cleanly!
+                    if (rank_static_dense_at(0u) + kDenseMinScratchMib + dense_min_kv_mib <= local_vram_cap_mib) {
+                        dense_host_stream_active = false;
+                        plan.warnings.push_back(
+                            "Skipped DENSE_HOST_STREAM (requires " + std::to_string(final_ram_mib + dense_eff_margin_est) +
+                            " MiB host RAM > " + std::to_string(avail_ram_mib) +
+                            " MiB available); falling back to ALL_VRAM local fit");
+                    } else {
+                        plan.supported     = false;
+                        plan.reject_reason = "OOM guard: DENSE_HOST_STREAM requires " +
+                                             std::to_string(final_ram_mib) + " MiB streamed host weights + " +
+                                             std::to_string(dense_eff_margin_est) +
+                                             " MiB OS margin (" + std::to_string(final_ram_mib + dense_eff_margin_est) +
+                                             " MiB total) which exceeds available host RAM (" +
+                                             std::to_string(avail_ram_mib) +
+                                             " MiB); use a smaller quant or add system RAM";
+                        return plan;
+                    }
+                } else if (!vram_ok && !ov.overflow_ffn_layers.has_value() && !ov.n_ctx.has_value()) {
+                    plan.supported     = false;
+                    plan.reject_reason = "OOM guard: even with " + std::to_string(best.k) + "/" +
+                                         std::to_string(model.block_count) +
+                                         " FFN layers streamed from host RAM, required local VRAM (" +
+                                         std::to_string(final_vram_mib) +
+                                         " MiB) exceeds usable local VRAM budget (" +
+                                         std::to_string(min_rank_budget_mib) +
+                                         " MiB); use a smaller quant or multi-GPU TP";
+                    return plan;
+                } else {
+                    dense_host_stream_active        = true;
+                    dense_stream_ub_chosen          = ub_est;
+                    plan.host_arena_mode            = HostArenaMode::DenseHostStream;
+                    plan.src_dense_host_stream      = ov.dense_host_stream.has_value() ? ov.src_dense_host_stream : SettingSource::Autopilot;
+                    plan.host_embed                 = host_embed_choice;
+                    plan.src_host_embed             = ov.host_embed.has_value() ? ov.src_host_embed : SettingSource::Autopilot;
+                    auto_kv_k                       = best.kv_k;
+                    plan.host_drafter_fc            = dr_active && best.host_fc;
+                    plan.src_host_drafter_fc        = ov.host_drafter_fc.has_value() ? ov.src_host_drafter_fc : SettingSource::Autopilot;
+                    plan.host_stream_ffn_layers     = best.k;
+                    plan.src_overflow_ffn           = ov.overflow_ffn_layers.has_value() ? ov.src_overflow_ffn : SettingSource::Autopilot;
+                    plan.prefill_slab_decode_staging = best.uses_slab;
+                    plan.dynamic_pool_bytes         = static_cast<uint64_t>(std::ceil(best.dyn_pool_mib)) * kBytesPerMib;
+                    plan.planned_static_weights_mib = static_cast<uint64_t>(std::llround(best.static_w_mib));
+                    plan.planned_state_kv_mib       = static_cast<uint64_t>(std::llround(best.kv_mib));
+                    plan.planned_scratch_mib        = static_cast<uint64_t>(std::llround(best.scratch_mib));
+                    plan.planned_dynamic_pool_mib   = static_cast<uint64_t>(std::ceil(best.dyn_pool_mib));
+
+                    plan.notes.push_back(
+                        "Enabled DENSE_HOST_STREAM (host_embed=" + std::string(plan.host_embed ? "on" : "off") +
+                        ", host_drafter_fc=" + std::string(plan.host_drafter_fc ? "on" : "off") +
+                        ", overflow_ffn_layers=" + std::to_string(plan.host_stream_ffn_layers) + "/" +
+                        std::to_string(model.block_count) +
+                        ", kv=" + std::string(kv_dtype_name(best.kv_k)) + "/" + std::string(kv_dtype_name(eff_kv_v)) +
+                        ", zones=" + std::to_string(plan.planned_static_weights_mib) + "/" +
+                        std::to_string(plan.planned_state_kv_mib) + "/" +
+                        std::to_string(plan.planned_scratch_mib) + "/" +
+                        std::to_string(plan.planned_dynamic_pool_mib) + " MiB" +
+                        ", dynamic_pool=" + std::to_string(plan.planned_dynamic_pool_mib) +
+                        " MiB) to fit strictly inside " + std::to_string(min_rank_budget_mib) +
+                        " MiB local VRAM budget (0 MiB WDDM Shared spill)");
+                }
+            }
+
+            if (!dense_host_stream_active) {
                 // ALL_VRAM tight-VRAM fit (either fits cleanly in ALL_VRAM, or user passed --no-dense-host-stream,
-                // or host RAM < 8 GiB / unified APU). Keep total VRAM strictly inside local budget (0 MiB Shared spill).
+                // or host RAM insufficient for streaming / unified APU). Keep total VRAM strictly inside local budget (0 MiB Shared spill).
                 plan.host_arena_mode        = HostArenaMode::AllVram;
                 plan.host_embed             = ov.host_embed.value_or(false);
+                plan.host_drafter_fc        = false;
                 plan.host_stream_ffn_layers = 0u;
                 plan.src_dense_host_stream  = ov.dense_host_stream.has_value() ? ov.src_dense_host_stream : SettingSource::Autopilot;
                 plan.src_host_embed         = ov.host_embed.has_value() ? ov.src_host_embed : SettingSource::Autopilot;
 
-                double eff_draft_mib = draft_rank0_overhead_mib;
-                const double min_kv_4k = estimate_kv_per_rank_mib(
-                    model, 4096, plan.world_size, auto_kv_k, auto_kv_v, false, plan.parallel_slots);
-                if (plan.draft_kind != DraftKind::None &&
-                    (dense_per_rank_mib + eff_draft_mib + min_kv_4k + kDenseMinScratchMib > local_vram_cap_mib)) {
+                const int32_t nominal_ub =
+                    (min_rank_budget_mib >= 18432) ? 4096 :
+                    (min_rank_budget_mib >= 12288) ? 2048 : 1024;
+
+                auto all_ranks_fit_allvram = [&](int32_t ctx_cand, int32_t ub_cand, bool dr_on, bool use_free_cap) -> bool {
+                    const double kv_mib = estimate_tight_dense_kv_mib(
+                        model, ctx_cand, ub_cand, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots);
+                    const double sc_mib = estimate_allvram_dense_scratch_mib(model, ub_cand, plan.world_size);
+                    for (size_t r = 0; r < plan.ranks.size(); ++r) {
+                        const bool r_has_dr = dr_on && input.drafter.has_value() && (r == 0u || plan.tp_draft_shard);
+                        const double dyn_mib = r_has_dr
+                                                   ? (estimate_drafter_vram_mib(input.drafter, plan.world_size, plan.tp_draft_shard, false) + 4.0)
+                                                   : 2.0;
+                        const uint64_t req_mib =
+                            static_cast<uint64_t>(std::llround(rank_static_dense_at(r))) +
+                            static_cast<uint64_t>(std::llround(kv_mib)) +
+                            static_cast<uint64_t>(std::llround(sc_mib)) +
+                            static_cast<uint64_t>(std::ceil(dyn_mib));
+                        const uint64_t cap_mib = use_free_cap ? plan.ranks[r].vram_free_mib : rank_budget_mib_at(r);
+                        if (req_mib > cap_mib) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+
+                bool dr_on = (plan.draft_kind != DraftKind::None) && input.drafter.has_value();
+                if (dr_on && !all_ranks_fit_allvram(4096, 512, true, false)) {
                     const uint64_t req_mib = static_cast<uint64_t>(
-                        std::ceil(dense_per_rank_mib + eff_draft_mib + min_kv_4k + kDenseMinScratchMib));
+                        std::ceil(rank_static_dense_at(0u) + draft_rank0_overhead_mib +
+                                  estimate_tight_dense_kv_mib(model, 4096, 512, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots) +
+                                  estimate_allvram_dense_scratch_mib(model, 512, plan.world_size)));
                     plan.warnings.push_back(
                         "Drafter disabled for ALL_VRAM local-VRAM fit (" + std::to_string(req_mib) +
                         " MiB exceeds " + std::to_string(min_rank_budget_mib) +
                         " MiB local VRAM budget; enable --dense-host-stream to run drafter with 0 MiB WDDM Shared spill)");
                     plan.draft_kind       = DraftKind::None;
-                    eff_draft_mib         = 0.0;
+                    plan.tp_draft_shard   = false;
+                    plan.host_drafter_fc  = false;
+                    dr_on                 = false;
                     dense_tight_local_fit = true;
                 }
 
@@ -1889,33 +2138,53 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                     if (cand > tier_max_ctx) {
                         continue;
                     }
-                    const double kv_mib = estimate_kv_per_rank_mib(
-                        model, cand, plan.world_size, auto_kv_k, auto_kv_v, false, plan.parallel_slots);
-                    if (dense_per_rank_mib + eff_draft_mib + kv_mib + kDenseMinScratchMib <= local_vram_cap_mib) {
+                    if (!dense_tight_local_fit && all_ranks_fit_allvram(cand, nominal_ub, dr_on, false)) {
                         chosen_ctx = cand;
                         fit_found  = true;
                         break;
                     }
+                    if (all_ranks_fit_allvram(cand, 512, dr_on, false)) {
+                        chosen_ctx            = cand;
+                        fit_found             = true;
+                        dense_tight_local_fit = true;
+                        break;
+                    }
+                    if (all_ranks_fit_allvram(cand, 256, dr_on, false)) {
+                        chosen_ctx            = cand;
+                        fit_found             = true;
+                        dense_tight_local_fit = true;
+                        dense_tight_ub_cap    = 256;
+                        break;
+                    }
                 }
                 if (!fit_found) {
-                    // Fallback to dedicated free VRAM when conservative DXGI budget is tighter than model weights
-                    for (int32_t cand : kCtxTiers) {
-                        if (cand > tier_max_ctx) {
-                            continue;
+                    if (user_forbids_dense_stream) {
+                        // Explicit --no-dense-host-stream fallback to dedicated free VRAM when conservative
+                        // DXGI budget is tighter than model weights (honest warning emitted).
+                        for (int32_t cand : kCtxTiers) {
+                            if (cand > tier_max_ctx) {
+                                continue;
+                            }
+                            if (all_ranks_fit_allvram(cand, 512, dr_on, true)) {
+                                chosen_ctx = cand;
+                                break;
+                            }
                         }
-                        const double kv_mib = estimate_kv_per_rank_mib(
-                            model, cand, plan.world_size, auto_kv_k, auto_kv_v, false, plan.parallel_slots);
-                        if (dense_per_rank_mib + eff_draft_mib + kv_mib + kDenseMinScratchMib <= static_cast<double>(min_rank_free_mib)) {
-                            chosen_ctx = cand;
-                            break;
-                        }
+                        plan.warnings.push_back(
+                            "Tight local VRAM budget (" + std::to_string(min_rank_budget_mib) +
+                            " MiB); capped context to " + std::to_string(chosen_ctx) +
+                            " with KV=q8/q4 (enable --dense-host-stream for larger context/drafter headroom)");
+                        dense_tight_local_fit = true;
+                    } else {
+                        plan.supported     = false;
+                        plan.reject_reason = "OOM guard: ALL_VRAM dense fit requires > " +
+                                             std::to_string(min_rank_budget_mib) +
+                                             " MiB local VRAM even at ctx=2048, ubatch=256 (static weights ~" +
+                                             std::to_string(static_cast<uint64_t>(std::ceil(rank_static_dense_at(0u)))) +
+                                             " MiB/rank); use a smaller quant, more host RAM for DENSE_HOST_STREAM, or multi-GPU TP";
+                        return plan;
                     }
-                    plan.warnings.push_back(
-                        "Tight local VRAM budget (" + std::to_string(min_rank_budget_mib) +
-                        " MiB); capped context to " + std::to_string(chosen_ctx) +
-                        " with KV=q8/q4 (enable --dense-host-stream for larger context/drafter headroom)");
-                    dense_tight_local_fit = true;
-                } else if (chosen_ctx <= 32768 && (dense_per_rank_mib + 1536.0 > local_vram_cap_mib)) {
+                } else if (chosen_ctx <= 32768 && (rank_static_dense_at(0u) + 1536.0 > local_vram_cap_mib)) {
                     dense_tight_local_fit = true;
                     plan.notes.push_back(
                         "Sized context=" + std::to_string(chosen_ctx) +
@@ -1968,19 +2237,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     plan.src_ctx    = ov.n_ctx.has_value() ? ov.src_ctx : SettingSource::Autopilot;
 
     // 8. Smooth Proportional Free-RAM Sizing (16 GB - 256+ GB, incl. 24/48/80/96/192 GB).
-
-    // Base proportional margin
-    const double base_pct = hw.is_windows ? 0.10 : 0.085;
-    int64_t min_margin = (avail_ram_mib < 8192)
-                             ? floor_512(static_cast<int64_t>(avail_ram_mib / 3))
-                             : (hw.is_windows ? 2048 : 2048);
-    int64_t base_margin = std::clamp<int64_t>(
-        floor_512(static_cast<int64_t>(std::llround(static_cast<double>(avail_ram_mib) * base_pct))),
-        min_margin,
-        10240);
-    if (plan.is_unified_apu) {
-        base_margin = std::max<int64_t>(base_margin, 6144);
-    }
+    // (base_margin and min_margin were precomputed above before step 7 so DenseHostStream shares identical margins.)
 
     // Check if MoE model fits 100% in VRAM (single-GPU all-VRAM MoE fit check).
     bool moe_all_vram = false;
@@ -2051,11 +2308,22 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     plan.arena_margin_mib = eff_margin;
 
     // 9. Long-context & prefill reclamation knobs (guarded so they never force PARTIAL streaming).
+    const double dense_host_stream_mib =
+        dense_host_stream_active
+            ? ((plan.host_embed ? embed_mib : 0.0) +
+               static_cast<double>(plan.host_stream_ffn_layers) * ffn_per_layer_mib +
+               ((plan.host_drafter_fc && plan.draft_kind != DraftKind::None && input.drafter.has_value())
+                    ? (static_cast<double>(input.drafter->dflash_fc_bytes) / static_cast<double>(kBytesPerMib))
+                    : 0.0))
+            : 0.0;
+
     // --mmproj-lazy-gpu (default ON on discrete GPUs when host RAM comfortably fits; OFF on Strix Halo UMA)
     const int64_t mmproj_mib = static_cast<int64_t>((ov.mmproj_bytes + kBytesPerMib - 1) / kBytesPerMib);
     bool auto_mmproj_lazy = false;
     if (ov.has_mmproj && !plan.is_unified_apu && !is_partial_streaming) {
-        const int64_t base_host_mib = model.is_moe() ? static_cast<int64_t>(std::ceil(moe_mib)) : 0;
+        const int64_t base_host_mib = model.is_moe()
+                                          ? (moe_all_vram ? 0 : static_cast<int64_t>(std::ceil(moe_mib)))
+                                          : static_cast<int64_t>(std::ceil(dense_host_stream_mib));
         const int64_t needed = base_host_mib + mmproj_mib + eff_margin + 2048;
         if (needed <= host_avail_after_extras) {
             auto_mmproj_lazy = true;
@@ -2110,11 +2378,6 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     // --spec-prefill-evict & --spec-skip-prefill-taps
     const bool has_dflash_or_dspine =
         (plan.draft_kind == DraftKind::DFlash2 || plan.draft_kind == DraftKind::DSpine);
-    const double dense_host_stream_mib =
-        dense_host_stream_active
-            ? ((plan.host_embed ? embed_mib : 0.0) +
-               static_cast<double>(plan.host_stream_ffn_layers) * ffn_per_layer_mib)
-            : 0.0;
     int32_t auto_spec_evict = 0;
     if (has_dflash_or_dspine && plan.parallel_slots == 1 && !plan.is_unified_apu && !is_partial_streaming) {
         if (model.is_moe() && !moe_all_vram) {
@@ -2204,7 +2467,11 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     int32_t auto_batch = 4096;
     if (!model.is_moe()) {
         if (dense_host_stream_active) {
-            auto_batch = (min_rank_budget_mib >= 14336) ? 2048 : 1024;
+            auto_batch = (dense_stream_ub_chosen > 0)
+                             ? dense_stream_ub_chosen
+                             : ((min_rank_budget_mib >= 14336) ? 2048 : 1024);
+        } else if (dense_tight_ub_cap > 0) {
+            auto_batch = dense_tight_ub_cap;
         } else if (dense_tight_local_fit) {
             auto_batch = 512;
         } else if (min_rank_budget_mib >= 18432) {
@@ -2341,7 +2608,83 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     const std::optional<int32_t> tuned_tail = active_tuned ? active_tuned->moe_tail_skip : std::nullopt;
     resolve_i32(ov.moe_tail_skip, ov.src_tail_skip, tuned_tail, auto_tail_skip, plan.moe_tail_skip, plan.src_tail_skip);
 
+    if (plan.draft_kind == DraftKind::None && !ov.tp_draft_shard.has_value()) {
+        plan.tp_draft_shard = false;
+    }
+
     populate_planned_vram_breakdown(plan, input, dense_host_stream_active);
+
+    // Final per-rank VRAM budget verification (WP-H1 Mandate #1: zero OOM-on-boot plans).
+    if (!user_forbids_dense_stream && !ov.n_ctx.has_value() && !ov.n_ubatch.has_value() &&
+        !ov.overflow_ffn_layers.has_value()) {
+        auto all_ranks_within_budget = [&](size_t& bad_rank, uint64_t& bad_req, uint64_t& bad_cap) -> bool {
+            for (size_t r = 0; r < plan.ranks.size(); ++r) {
+                const uint64_t cap = rank_budget_mib_at(r);
+                const uint64_t req = (r == 0u) ? plan.planned_total_vram_mib
+                                               : estimate_rank_total_vram_mib(plan, input, r);
+                if (cap > 0u && req > cap) {
+                    bad_rank = r;
+                    bad_req  = req;
+                    bad_cap  = cap;
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        size_t   bad_rank = 0u;
+        uint64_t bad_req  = 0u;
+        uint64_t bad_cap  = 0u;
+        if (!all_ranks_within_budget(bad_rank, bad_req, bad_cap) && !dense_host_stream_active) {
+            if (plan.draft_kind != DraftKind::None && !ov.draft_n_max.has_value()) {
+                plan.warnings.push_back(
+                    "Drafter disabled for per-rank local VRAM fit (Rank " + std::to_string(bad_rank) +
+                    " required " + std::to_string(bad_req) + " MiB > " + std::to_string(bad_cap) + " MiB budget)");
+                plan.draft_kind       = DraftKind::None;
+                plan.draft_n_max      = 0;
+                plan.tp_draft_shard   = false;
+                plan.host_drafter_fc  = false;
+                plan.dynamic_pool_bytes = 0u;
+                populate_planned_vram_breakdown(plan, input, false);
+            }
+            if (!all_ranks_within_budget(bad_rank, bad_req, bad_cap)) {
+                static constexpr int32_t kFallbackUb[]  = {1024, 512, 256};
+                static constexpr int32_t kFallbackCtx[] = {65536, 32768, 16384, 8192, 4096, 2048};
+                for (int32_t ub_c : kFallbackUb) {
+                    if (!ov.n_batch.has_value() && ub_c < plan.n_ubatch) {
+                        plan.n_ubatch = ub_c;
+                        plan.n_batch  = std::min(plan.n_batch, ub_c);
+                        plan.dynamic_pool_bytes = 0u;
+                        populate_planned_vram_breakdown(plan, input, false);
+                        if (all_ranks_within_budget(bad_rank, bad_req, bad_cap)) {
+                            break;
+                        }
+                    }
+                }
+                if (!all_ranks_within_budget(bad_rank, bad_req, bad_cap)) {
+                    for (int32_t ctx_c : kFallbackCtx) {
+                        if (ctx_c < plan.n_ctx) {
+                            plan.n_ctx = ctx_c;
+                            plan.dynamic_pool_bytes = 0u;
+                            populate_planned_vram_breakdown(plan, input, false);
+                            if (all_ranks_within_budget(bad_rank, bad_req, bad_cap)) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!all_ranks_within_budget(bad_rank, bad_req, bad_cap)) {
+            plan.supported     = false;
+            plan.reject_reason = "OOM guard: Rank " + std::to_string(bad_rank) +
+                                 " requires " + std::to_string(bad_req) +
+                                 " MiB local VRAM which exceeds usable budget (" +
+                                 std::to_string(bad_cap) +
+                                 " MiB); use a smaller quant or add VRAM";
+        }
+    }
     return plan;
 }
 

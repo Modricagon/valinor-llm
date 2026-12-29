@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Valinor Native Tier 2 Fast Real-Server Proxy Benchmark & Regression Guard.
 
-Clean-room, stdlib-only Python 3 benchmark harness (~60-85s end-to-end) exercising
-100% of the live valinor-server HTTP/SSE serving path across 5 phases:
-  - Phase 0: Pre-flight (/health, /v1/models, /api/snapshot) & optional binary
-             SHA-256 + --valinor-auto-dry-run --json consistency cross-check.
+Clean-room, stdlib-only Python 3 benchmark harness exercising 100% of the live
+valinor-server HTTP/SSE serving path across all phases:
+  - Phase 0: Pre-flight (/health, /v1/models, /api/snapshot), optional binary
+             SHA-256, and live Autopilot-vs-Actual VRAM allocation drift check
+             (--valinor-auto-dry-run --json --ignore-busy or --dry-run-json).
   - Phase 1: Single-stream HTTP/SSE decode across 6 BetterBench-weighted
              categories (code, reasoning, prose, json, file_edit, summarization)
              with unique per-request nonces, strict cached_tokens == 0 hygiene,
@@ -13,10 +14,15 @@ Clean-room, stdlib-only Python 3 benchmark harness (~60-85s end-to-end) exercisi
              (default 1656, 6024, 11984, 23648) with 1-shot tokenizer ratio
              self-calibration and cached_tokens == 0 assertion.
   - Phase 3: Multi-stream concurrency burst (default -np 8 or auto slot detection).
-  - Phase 4: Multi-turn prefix cache, SWA sliding-window block pool, and
-             unlimited max_tokens protocol guard (verifying warm prefix hit,
-             ancestor/continuation/divergent >SWA stability, and >256-token
-             finish_reason == "stop" completion when max_tokens is omitted).
+  - Phase 4A: Hermes 6-turn growing multi-turn cache hygiene & real temp=0.7
+              sampling torture (prefix-tree continuity, zero active-turn SSD
+              write storm, zero redundant RAM->VRAM re-upload, compact
+              learned-prefixes.json, temp=0.7 acceptance, unlimited max_tokens
+              & >SWA branch resilience).
+  - Phase 4B: Long-context decode scaling curve (512 -> 8K -> 16K -> 32K [-> 48K])
+              gated against physical KV-cache VRAM read bandwidth.
+  - Phase 4C: Live semantic telemetry contract on /api/snapshot?history=1,
+              /api/requests?limit=50, and /api/summary.
   - Background OS/VRAM observer (Windows direct PDH ctypes + DXGI snapshot,
     Linux DRM sysfs + snapshot) enforcing wddm_shared_spill_mib <= 0.1 MiB.
 
@@ -519,11 +525,30 @@ class HttpClient:
                 except Exception:
                     pass
 
+    def get_text(self, path: str, timeout: Optional[float] = None) -> Tuple[int, str, str]:
+        full_path = f"{self.base_path}{path}"
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            conn = self._open_conn(timeout=timeout)
+            conn.request("GET", full_path, headers=self._headers({"Accept": "text/plain, */*"}))
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            return int(resp.status), raw, ""
+        except Exception as exc:
+            return 0, "", f"GET {path} failed: {exc}"
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def post_chat_stream(
         self,
         payload: Dict[str, Any],
         burst_threshold_ms: float = 2.0,
         timeout: Optional[float] = None,
+        include_text: bool = False,
     ) -> Dict[str, Any]:
         """POST /v1/chat/completions with stream=true and capture per-chunk SSE timestamps."""
         full_path = f"{self.base_path}/v1/chat/completions"
@@ -708,7 +733,7 @@ class HttpClient:
             primary_pp_tps = timing_stats["client_pp_tps"]
 
         ok = sse_error is None
-        return {
+        out_rec: Dict[str, Any] = {
             "ok": ok,
             "http_status": http_status,
             "error": sse_error,
@@ -736,6 +761,10 @@ class HttpClient:
             "content_chars": sum(len(p) for p in content_parts),
             "reasoning_chars": sum(len(p) for p in reasoning_parts),
         }
+        if include_text:
+            out_rec["content_text"] = "".join(content_parts)
+            out_rec["reasoning_text"] = "".join(reasoning_parts)
+        return out_rec
 
 
 # ---------------------------------------------------------------------------
@@ -1230,7 +1259,15 @@ def summarize_os_vram_samples(
     """Summarize collected OS VRAM / WDDM samples into deterministic telemetry & pass/fail."""
     mib = 1024.0 * 1024.0
     pdh_all = [s["win_pdh"] for s in samples if isinstance(s.get("win_pdh"), dict)]
-    active_phases = {"phase1_decode", "phase2_prefill", "phase3_concurrency", "phase4_guards"}
+    active_phases = {
+        "phase1_decode",
+        "phase2_prefill",
+        "phase3_concurrency",
+        "phase4_guards",
+        "phase4a_hermes",
+        "phase4b_long_ctx",
+        "phase4c_telemetry",
+    }
     pdh_active = [
         s["win_pdh"]
         for s in samples
@@ -1431,6 +1468,724 @@ def summarize_os_vram_samples(
 
 
 # ---------------------------------------------------------------------------
+# Hardening Helpers: Phase 0 Drift, Prometheus, Cache Audit, Phase 4B & 4C
+# ---------------------------------------------------------------------------
+
+_PROM_LINE_RE = re.compile(
+    r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|[Nn][Aa][Nn]|[+-]?[Ii][Nn][Ff])$"
+)
+
+_KV_BYTES_PER_ELEM: Dict[str, float] = {
+    "f16": 2.0,
+    "fp16": 2.0,
+    "bf16": 2.0,
+    "fp8": 1.0,
+    "f8": 1.0,
+    "q8": 1.0625,
+    "q8_0": 1.0625,
+    "q6": 0.8125,
+    "q5": 0.6875,
+    "q4": 0.5625,
+    "q4_0": 0.5625,
+}
+
+
+def _finite_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return f
+
+
+def _unwrap_json_list(obj: Any) -> Optional[List[Any]]:
+    if isinstance(obj, list):
+        return obj
+    if isinstance(obj, dict) and isinstance(obj.get("data"), list):
+        return obj["data"]
+    return None
+
+
+def parse_prometheus_metrics(text: str) -> Dict[str, float]:
+    """Parse Prometheus text exposition lines into {metric_name: float_value}."""
+    out: Dict[str, float] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _PROM_LINE_RE.match(line)
+        if not m:
+            continue
+        name = m.group(1)
+        f = _finite_float(m.group(2))
+        if f is not None:
+            out[name] = f
+    return out
+
+
+def extract_actual_vram_mib(snapshot: Dict[str, Any]) -> Tuple[Optional[float], str]:
+    """Extract live GPU 0 loaded VRAM in MiB from /api/snapshot."""
+    mib = 1024.0 * 1024.0
+
+    gpus = snapshot.get("gpus")
+    if isinstance(gpus, list) and gpus and isinstance(gpus[0], dict):
+        used = _finite_float(gpus[0].get("vram_used"))
+        if used is not None and used > 0.0:
+            return round(used / mib, 2), "gpus[0].vram_used"
+
+    metrics = snapshot.get("metrics")
+    if isinstance(metrics, dict):
+        mem = metrics.get("memory")
+        if isinstance(mem, dict):
+            gpu0 = mem.get("GPU0")
+            if isinstance(gpu0, dict):
+                tot = _finite_float(gpu0.get("device_total"))
+                free = _finite_float(gpu0.get("device_free"))
+                if tot is not None and free is not None and tot > 0.0:
+                    used_b = max(0.0, tot - free)
+                    if used_b > 0.0:
+                        return round(used_b / mib, 2), "metrics.memory.GPU0"
+
+    for key in ("os_vram_used_bytes", "vram_used_bytes"):
+        val = _finite_float(snapshot.get(key))
+        if val is not None and val > 0.0:
+            return round(val / mib, 2), key
+
+    peak_loc = _finite_float(snapshot.get("peak_local_mib"))
+    if peak_loc is not None and peak_loc > 0.0:
+        return round(peak_loc, 2), "peak_local_mib"
+
+    return None, "unavailable"
+
+
+def evaluate_autopilot_vram_drift(
+    dry_run_plan: Dict[str, Any],
+    snapshot: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Evaluate Phase 0 Autopilot-vs-Actual VRAM allocation drift gate (WP-H1 §4)."""
+    zones = {
+        "static_weights_mib": round(float(_finite_float(dry_run_plan.get("planned_static_weights_mib")) or 0.0), 2),
+        "state_kv_mib": round(float(_finite_float(dry_run_plan.get("planned_state_kv_mib")) or 0.0), 2),
+        "scratch_mib": round(float(_finite_float(dry_run_plan.get("planned_scratch_mib")) or 0.0), 2),
+        "dynamic_pool_mib": round(float(_finite_float(dry_run_plan.get("planned_dynamic_pool_mib")) or 0.0), 2),
+        "vision_extra_mib": round(float(_finite_float(dry_run_plan.get("planned_vision_extra_mib")) or 0.0), 2),
+    }
+    planned_total = _finite_float(dry_run_plan.get("planned_total_vram_mib"))
+    if planned_total is None or planned_total <= 0.0:
+        planned_total = sum(zones.values())
+    planned_budget = float(_finite_float(dry_run_plan.get("planned_vram_budget_mib")) or 0.0)
+    actual_vram_mib, actual_src = extract_actual_vram_mib(snapshot)
+
+    if dry_run_plan.get("supported") is False:
+        rej = str(dry_run_plan.get("reject_reason") or "unsupported plan")
+        return {
+            "skipped": False,
+            "pass": False,
+            "passed": False,
+            "planned_total_vram_mib": round(float(planned_total), 2),
+            "planned_vram_budget_mib": round(planned_budget, 2),
+            "actual_vram_mib": actual_vram_mib,
+            "actual_vram_source": actual_src,
+            "drift_mib": None,
+            "drift_pct": None,
+            "zones": zones,
+            "under_estimate_fail": False,
+            "over_estimate_fail": False,
+            "detail": f"Autopilot dry-run reported supported=false: {rej}",
+        }
+
+    if planned_total <= 0.0 or actual_vram_mib is None or actual_vram_mib <= 0.0:
+        return {
+            "skipped": False,
+            "pass": False,
+            "passed": False,
+            "planned_total_vram_mib": round(float(planned_total), 2),
+            "planned_vram_budget_mib": round(planned_budget, 2),
+            "actual_vram_mib": actual_vram_mib,
+            "actual_vram_source": actual_src,
+            "drift_mib": None,
+            "drift_pct": None,
+            "zones": zones,
+            "under_estimate_fail": False,
+            "over_estimate_fail": False,
+            "detail": (
+                f"Cannot evaluate VRAM drift: planned_total_vram_mib={planned_total:.2f}, "
+                f"actual_vram_mib={actual_vram_mib} (source={actual_src})"
+            ),
+        }
+
+    drift_mib = actual_vram_mib - planned_total
+    drift_pct = (drift_mib / planned_total) * 100.0
+    under_est_fail = (actual_vram_mib > planned_total * 1.05) and ((actual_vram_mib - planned_total) > 256.0)
+    over_est_fail = (planned_total > actual_vram_mib * 1.15) and ((planned_total - actual_vram_mib) > 512.0)
+    passed = not (under_est_fail or over_est_fail)
+
+    if under_est_fail:
+        verdict_note = (
+            f"FAIL under-estimate: actual {actual_vram_mib:.1f} MiB > planned {planned_total:.1f} MiB "
+            f"(+{drift_mib:.1f} MiB / {drift_pct:+.2f}%; limit <= +5% or <= +256 MiB)"
+        )
+    elif over_est_fail:
+        verdict_note = (
+            f"FAIL over-estimate: planned {planned_total:.1f} MiB > actual {actual_vram_mib:.1f} MiB "
+            f"({drift_mib:+.1f} MiB / {drift_pct:+.2f}%; limit <= -15% or <= -512 MiB)"
+        )
+    else:
+        verdict_note = (
+            f"PASS: actual {actual_vram_mib:.1f} MiB ({actual_src}) vs planned {planned_total:.1f} MiB "
+            f"(budget {planned_budget:.1f} MiB, drift {drift_mib:+.1f} MiB / {drift_pct:+.2f}%)"
+        )
+
+    return {
+        "skipped": False,
+        "pass": passed,
+        "passed": passed,
+        "planned_total_vram_mib": round(planned_total, 2),
+        "planned_vram_budget_mib": round(planned_budget, 2),
+        "actual_vram_mib": round(actual_vram_mib, 2),
+        "actual_vram_source": actual_src,
+        "drift_mib": round(drift_mib, 2),
+        "drift_pct": round(drift_pct, 2),
+        "zones": zones,
+        "under_estimate_fail": under_est_fail,
+        "over_estimate_fail": over_est_fail,
+        "detail": verdict_note,
+    }
+
+
+def snapshot_cache_disk_dir(cache_disk_dir: Optional[pathlib.Path]) -> Dict[str, Any]:
+    """Capture a snapshot of all .valkv files (size & mtime_ns) in --cache-disk-dir."""
+    if cache_disk_dir is None:
+        return {"configured": False, "exists": False, "files": {}, "file_count": 0, "total_bytes": 0}
+    if not cache_disk_dir.is_dir():
+        return {
+            "configured": True,
+            "path": str(cache_disk_dir),
+            "exists": False,
+            "files": {},
+            "file_count": 0,
+            "total_bytes": 0,
+        }
+    files: Dict[str, Dict[str, int]] = {}
+    total_bytes = 0
+    for entry in sorted(cache_disk_dir.rglob("*.valkv")):
+        if not entry.is_file():
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        rel = entry.relative_to(cache_disk_dir).as_posix()
+        files[rel] = {"size_bytes": int(st.st_size), "mtime_ns": int(st.st_mtime_ns)}
+        total_bytes += int(st.st_size)
+    return {
+        "configured": True,
+        "path": str(cache_disk_dir),
+        "exists": True,
+        "files": files,
+        "file_count": len(files),
+        "total_bytes": total_bytes,
+    }
+
+
+def inspect_learned_prefixes_file(path: Optional[pathlib.Path]) -> Dict[str, Any]:
+    """Inspect learned-prefixes.json for compactness, line count, mtime_ns, and content digest."""
+    if path is None:
+        return {"configured": False, "exists": False}
+    if not path.is_file():
+        return {"configured": True, "path": str(path), "exists": False}
+    try:
+        st = path.stat()
+        raw = path.read_bytes()
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        line_count = len(lines) if text else 0
+        has_pretty_indent = ("\n  \"" in text) or ("\n    \"" in text)
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        valid_json = True
+        try:
+            json.loads(text)
+        except json.JSONDecodeError:
+            valid_json = False
+        return {
+            "configured": True,
+            "path": str(path),
+            "exists": True,
+            "size_bytes": int(st.st_size),
+            "mtime_ns": int(st.st_mtime_ns),
+            "line_count": line_count,
+            "has_pretty_indent": has_pretty_indent,
+            "valid_json": valid_json,
+            "sha256_prefix": digest,
+        }
+    except OSError as exc:
+        return {"configured": True, "path": str(path), "exists": False, "error": str(exc)}
+
+
+def _read_server_cache_counters(client: HttpClient) -> Dict[str, Any]:
+    """Fetch cache & spec counters from /api/snapshot and optional /metrics."""
+    out: Dict[str, Any] = {
+        "snapshot_ok": False,
+        "metrics_ok": False,
+        "cache_ram_hits_total": None,
+        "cache_disk_writes_bytes_total": None,
+        "cache_disk_entries": None,
+        "cache_disk_used_bytes": None,
+        "learned_prefixes_pinned": None,
+        "learned_prefix_hits_total": None,
+        "spec_steps_total": None,
+        "spec_accepted_tokens_total": None,
+    }
+    st_s, snap, _ = client.get_json("/api/snapshot", timeout=5.0)
+    if st_s == 200 and isinstance(snap, dict):
+        out["snapshot_ok"] = True
+        for key in (
+            "cache_ram_hits_total",
+            "cache_disk_writes_bytes_total",
+            "cache_disk_entries",
+            "cache_disk_used_bytes",
+            "learned_prefixes_pinned",
+            "learned_prefix_hits_total",
+        ):
+            v = _finite_float(snap.get(key))
+            if v is not None:
+                out[key] = int(v)
+        metrics_blk = snap.get("metrics") if isinstance(snap.get("metrics"), dict) else {}
+        spec_blk = metrics_blk.get("spec") if isinstance(metrics_blk.get("spec"), dict) else {}
+        if _finite_float(spec_blk.get("steps")) is not None:
+            out["spec_steps_total"] = int(spec_blk["steps"])
+
+    st_m, m_txt, _ = client.get_text("/metrics", timeout=5.0)
+    if st_m == 200 and m_txt:
+        out["metrics_ok"] = True
+        pm = parse_prometheus_metrics(m_txt)
+        prom_map = {
+            "valinor_cache_ram_hits_total": "cache_ram_hits_total",
+            "valinor_cache_disk_writes_bytes_total": "cache_disk_writes_bytes_total",
+            "valinor_cache_disk_entries": "cache_disk_entries",
+            "valinor_cache_disk_used_bytes": "cache_disk_used_bytes",
+            "valinor_learned_prefixes_pinned": "learned_prefixes_pinned",
+            "valinor_learned_prefix_hits_total": "learned_prefix_hits_total",
+            "valinor:spec_steps_total": "spec_steps_total",
+            "valinor:spec_accepted_tokens_total": "spec_accepted_tokens_total",
+        }
+        for prom_k, dst_k in prom_map.items():
+            if prom_k in pm and out[dst_k] is None:
+                out[dst_k] = int(pm[prom_k])
+    return out
+
+
+def estimate_kv_bytes_per_tok(
+    arch: str,
+    kv_k: str = "q8",
+    kv_v: str = "q4",
+    world_size: int = 1,
+    override_bpt: float = 0.0,
+) -> Tuple[float, float]:
+    """Return (full_attn_bytes_per_tok, swa_ramp_bytes_per_tok) for physical KV read time."""
+    if override_bpt > 0.0:
+        return float(override_bpt), 0.0
+
+    k_bpe = _KV_BYTES_PER_ELEM.get(kv_k.strip().lower(), 1.0625)
+    v_bpe = _KV_BYTES_PER_ELEM.get(kv_v.strip().lower(), 0.5625)
+    q8q4_ratio = (k_bpe + v_bpe) / (1.0625 + 0.5625)
+    arch_low = arch.strip().lower().replace("_", "-")
+
+    if arch_low == "muse-glimmer":
+        # Muse-Glimmer-1.5-30B: 13 full-attention layers (~1480 MiB at 262,144 tok Q8/Q4 = 5920 B/tok)
+        # plus 39 SWA-4096 layers (capped at 4096 tokens, ~16,224 B/tok ramp between 512 and 4096).
+        return round(5920.0 * q8q4_ratio, 2), round(16224.0 * q8q4_ratio, 2)
+    if arch_low == "nemotron-h-moe":
+        return round(1080.0 * q8q4_ratio, 2), 0.0
+    if arch_low == "nemochonk":
+        return round(3328.0 * q8q4_ratio, 2), 0.0
+    if arch_low == "hy-v4-flash":
+        k_ratio = k_bpe / 1.0625
+        return round(11120.0 * k_ratio, 2), 0.0
+    if arch_low == "qwen4exp":
+        return round(8320.0 * q8q4_ratio, 2), 0.0
+
+    # Generic 32-layer GQA-8 head_dim=128 dense model fallback
+    _ = world_size
+    return round(32.0 * 8.0 * 128.0 * (k_bpe + v_bpe), 2), 0.0
+
+
+def evaluate_long_ctx_decode_scaling(
+    curve: Sequence[Dict[str, Any]],
+    calibrated_read_gbps: float,
+    kv_bytes_per_tok: float,
+    swa_ramp_bytes_per_tok: float = 0.0,
+) -> Dict[str, Any]:
+    """Evaluate Phase 4B long-context decode scaling against physical KV read bandwidth."""
+    measured = [e for e in curve if not e.get("skipped")]
+    failed_reqs = [e for e in measured if not e.get("ok")]
+    ok_entries = [e for e in measured if e.get("ok") and float(e.get("step_p50_ms") or 0.0) > 0.0]
+
+    if len(ok_entries) < 2:
+        passed = (len(failed_reqs) == 0) and (len(measured) < 2)
+        return {
+            "pass": passed,
+            "passed": passed,
+            "base_kv_tokens": ok_entries[0]["kv_tokens"] if ok_entries else None,
+            "high_kv_tokens": None,
+            "base_step_p50_ms": ok_entries[0]["step_p50_ms"] if ok_entries else None,
+            "high_step_p50_ms": None,
+            "delta_ms": None,
+            "kv_bytes_read_at_len": 0,
+            "physical_kv_read_ms": 0.0,
+            "limit_ms": 1.5,
+            "detail": (
+                f"Only {len(ok_entries)} valid long-ctx decode depths measured (failed={len(failed_reqs)})"
+            ),
+        }
+
+    ok_sorted = sorted(ok_entries, key=lambda x: int(x.get("target_kv_tokens") or x.get("kv_tokens") or 0))
+    base_entry = ok_sorted[0]
+    # Prefer 32K point if measured, otherwise highest measured depth (>= 16K or highest available)
+    high_entry = ok_sorted[-1]
+    for e in ok_sorted:
+        if int(e.get("target_kv_tokens") or 0) == 32768:
+            high_entry = e
+            break
+
+    base_kv = int(base_entry.get("kv_tokens") or base_entry.get("target_kv_tokens") or 512)
+    high_kv = int(high_entry.get("kv_tokens") or high_entry.get("target_kv_tokens") or 32768)
+    base_ms = float(base_entry["step_p50_ms"])
+    high_ms = float(high_entry["step_p50_ms"])
+    delta_ms = high_ms - base_ms
+
+    delta_full_toks = max(0, high_kv - base_kv)
+    swa_ramp_toks = max(0, min(high_kv, 4096) - min(base_kv, 4096)) if swa_ramp_bytes_per_tok > 0.0 else 0
+    kv_bytes_read = int(round(delta_full_toks * kv_bytes_per_tok + swa_ramp_toks * swa_ramp_bytes_per_tok))
+    eff_bw_gbps = max(1.0, float(calibrated_read_gbps))
+    physical_kv_read_ms = (kv_bytes_read / (eff_bw_gbps * 1e9)) * 1000.0
+    limit_ms = max(1.5, 2.5 * physical_kv_read_ms)
+    passed = (len(failed_reqs) == 0) and (delta_ms <= limit_ms + 1e-9)
+
+    detail = (
+        f"kv {base_kv}->{high_kv} tok: step_p50 {base_ms:.2f}->{high_ms:.2f} ms "
+        f"(delta={delta_ms:+.2f} ms vs limit <= {limit_ms:.2f} ms; "
+        f"phys_kv_read={physical_kv_read_ms:.3f} ms for {kv_bytes_read / (1024.0 * 1024.0):.1f} MiB "
+        f"@ {eff_bw_gbps:.1f} GB/s)"
+    )
+    if failed_reqs:
+        detail += f"; {len(failed_reqs)} depth request(s) failed"
+
+    return {
+        "pass": passed,
+        "passed": passed,
+        "base_kv_tokens": base_kv,
+        "high_kv_tokens": high_kv,
+        "base_step_p50_ms": round(base_ms, 4),
+        "high_step_p50_ms": round(high_ms, 4),
+        "delta_ms": round(delta_ms, 4),
+        "kv_bytes_read_at_len": kv_bytes_read,
+        "physical_kv_read_ms": round(physical_kv_read_ms, 4),
+        "limit_ms": round(limit_ms, 4),
+        "detail": detail,
+    }
+
+
+def evaluate_phase4c_telemetry(
+    snapshot: Dict[str, Any],
+    requests_rows: Optional[Sequence[Dict[str, Any]]],
+    summary_doc: Optional[Dict[str, Any]],
+    expected_completed_requests: int,
+    cold_prefill_peak_tps: float,
+    strict_hardening: bool = False,
+) -> Dict[str, Any]:
+    """Evaluate Phase 4C 5 live semantic telemetry invariants (pure & unit-testable)."""
+    has_snap_rich = isinstance(snapshot, dict) and any(
+        k in snapshot for k in ("history", "metrics", "last")
+    )
+    endpoints_available = (requests_rows is not None) or (summary_doc is not None) or has_snap_rich
+
+    if not endpoints_available:
+        if strict_hardening:
+            return {
+                "skipped": False,
+                "endpoints_available": False,
+                "pass": False,
+                "passed": False,
+                "requests_expected": min(50, max(0, int(expected_completed_requests))),
+                "requests_observed": 0,
+                "cold_prefill_peak_tps": round(cold_prefill_peak_tps, 2),
+                "invariants": {},
+                "detail": "FAIL (--strict-hardening): /api/requests, /api/summary, and /api/snapshot?history=1 unavailable",
+            }
+        return {
+            "skipped": True,
+            "endpoints_available": False,
+            "pass": True,
+            "passed": True,
+            "requests_expected": min(50, max(0, int(expected_completed_requests))),
+            "requests_observed": 0,
+            "cold_prefill_peak_tps": round(cold_prefill_peak_tps, 2),
+            "invariants": {},
+            "detail": "skipped (server does not expose /api/requests or /api/snapshot?history=1)",
+        }
+
+    rows: List[Dict[str, Any]] = [r for r in (requests_rows or []) if isinstance(r, dict)]
+    invariants: Dict[str, Dict[str, Any]] = {}
+
+    # 1. 0.0 <= draft_acceptance <= 1.0 strictly across snapshot.metrics.spec, snapshot.last, summary, and every row
+    acc_violations: List[str] = []
+    acc_checked = 0
+
+    def _check_acc(label: str, raw_val: Any) -> None:
+        nonlocal acc_checked
+        if raw_val is None:
+            return
+        acc_checked += 1
+        fv = _finite_float(raw_val)
+        if fv is None or fv < 0.0 or fv > 1.0:
+            acc_violations.append(f"{label}={raw_val!r} (required 0.0 <= v <= 1.0)")
+
+    metrics_blk = snapshot.get("metrics") if isinstance(snapshot.get("metrics"), dict) else {}
+    spec_blk = metrics_blk.get("spec") if isinstance(metrics_blk.get("spec"), dict) else {}
+    _check_acc("metrics.spec.acceptance", spec_blk.get("acceptance"))
+
+    last_blk = snapshot.get("last") if isinstance(snapshot.get("last"), dict) else {}
+    _check_acc("last.draft_acceptance", last_blk.get("draft_acceptance"))
+
+    if isinstance(summary_doc, dict):
+        for skey in ("since_restart", "all"):
+            sub = summary_doc.get(skey)
+            if isinstance(sub, dict):
+                _check_acc(f"summary.{skey}.draft_acceptance", sub.get("draft_acceptance"))
+
+    for idx, r in enumerate(rows):
+        _check_acc(f"requests[{idx}].draft_acceptance", r.get("draft_acceptance"))
+
+    invariants["draft_acceptance_bounds"] = {
+        "pass": len(acc_violations) == 0,
+        "passed": len(acc_violations) == 0,
+        "checked_values": acc_checked,
+        "violations": acc_violations,
+        "detail": (
+            f"PASS ({acc_checked} draft_acceptance values strictly in [0.0, 1.0])"
+            if not acc_violations
+            else f"FAIL: {'; '.join(acc_violations[:5])}"
+        ),
+    }
+
+    # 2. draft_mean_len >= 1.0 whenever draft_steps > 0
+    ml_violations: List[str] = []
+    ml_checked = 0
+
+    def _check_mean_len(label: str, steps_raw: Any, ml_raw: Any) -> None:
+        nonlocal ml_checked
+        st_f = _finite_float(steps_raw)
+        if st_f is None or st_f <= 0.0:
+            return
+        ml_checked += 1
+        ml_f = _finite_float(ml_raw)
+        if ml_f is None or ml_f < 1.0:
+            ml_violations.append(f"{label}: draft_steps={int(st_f)} but draft_mean_len={ml_raw!r} (required >= 1.0)")
+
+    _check_mean_len("metrics.spec", spec_blk.get("steps"), spec_blk.get("mean_len"))
+    _check_mean_len("last", last_blk.get("draft_steps"), last_blk.get("draft_mean_len"))
+    for idx, r in enumerate(rows):
+        _check_mean_len(f"requests[{idx}]", r.get("draft_steps"), r.get("draft_mean_len"))
+
+    invariants["draft_mean_len_valid"] = {
+        "pass": len(ml_violations) == 0,
+        "passed": len(ml_violations) == 0,
+        "checked_entries": ml_checked,
+        "violations": ml_violations,
+        "detail": (
+            f"PASS ({ml_checked} entries with draft_steps > 0 have draft_mean_len >= 1.0)"
+            if not ml_violations
+            else f"FAIL: {'; '.join(ml_violations[:5])}"
+        ),
+    }
+
+    # 3. max(history.prefill) > 0.0 AND (last.prefill_tps > 0.0 OR >= 1 request row has prefill_tps > 0.0)
+    hist_blk = snapshot.get("history") if isinstance(snapshot.get("history"), dict) else {}
+    hist_pf_raw = hist_blk.get("prefill")
+    hist_pf_vals: List[float] = []
+    if isinstance(hist_pf_raw, list):
+        for x in hist_pf_raw:
+            fx = _finite_float(x)
+            if fx is not None:
+                hist_pf_vals.append(fx)
+    hist_pf_max = max(hist_pf_vals) if hist_pf_vals else 0.0
+    last_pf = _finite_float(last_blk.get("prefill_tps"))
+    row_pf_pos = sum(
+        1 for r in rows if (_finite_float(r.get("prefill_tps")) or 0.0) > 0.0
+    )
+    pf_hist_ok = (len(hist_pf_vals) > 0 and hist_pf_max > 0.0) and (
+        ((last_pf is not None) and last_pf > 0.0) or (row_pf_pos > 0)
+    )
+    invariants["prefill_history_alive"] = {
+        "pass": pf_hist_ok,
+        "passed": pf_hist_ok,
+        "history_prefill_len": len(hist_pf_vals),
+        "history_prefill_max": round(hist_pf_max, 2),
+        "last_prefill_tps": last_pf,
+        "requests_with_positive_prefill_tps": row_pf_pos,
+        "detail": (
+            f"PASS (max(history.prefill)={hist_pf_max:.1f}, last.prefill_tps={last_pf}, "
+            f"rows_with_prefill_tps={row_pf_pos})"
+            if pf_hist_ok
+            else f"FAIL (history.prefill len={len(hist_pf_vals)} max={hist_pf_max:.1f}, "
+            f"last.prefill_tps={last_pf}, rows_with_prefill_tps={row_pf_pos})"
+        ),
+    }
+
+    # 4. Honest uncached prefill speed on warm cached turns (reused > 2000, 0 < prompt_n < 400)
+    eff_cold_peak = float(cold_prefill_peak_tps)
+    if eff_cold_peak <= 0.0:
+        cold_row_pfs = [
+            float(_finite_float(r.get("prefill_tps")) or 0.0)
+            for r in rows
+            if int(_finite_float(r.get("reused")) or 0) == 0
+            and int(_finite_float(r.get("prompt_n")) or 0) >= 64
+            and (_finite_float(r.get("prefill_tps")) or 0.0) > 0.0
+        ]
+        if cold_row_pfs:
+            eff_cold_peak = max(cold_row_pfs)
+
+    warm_pf_cap = eff_cold_peak * 1.5 if eff_cold_peak > 0.0 else 0.0
+    warm_checked = 0
+    warm_max_tps = 0.0
+    warm_violations: List[str] = []
+    for idx, r in enumerate(rows):
+        reused = int(_finite_float(r.get("reused")) or 0)
+        prompt_n = int(_finite_float(r.get("prompt_n")) or 0)
+        prompt_tot = int(_finite_float(r.get("prompt_total")) or 0)
+        pf_tps = _finite_float(r.get("prefill_tps"))
+        if reused > 2000:
+            uncached_expected = max(0, prompt_tot - reused) if prompt_tot > 0 else prompt_n
+            if prompt_tot > 0 and prompt_n > (uncached_expected + 32):
+                warm_violations.append(
+                    f"requests[{idx}]: prompt_n={prompt_n} exceeds uncached (prompt_total={prompt_tot} - reused={reused}) + 32"
+                )
+            if (0 < prompt_n < 400) or (prompt_tot > 0 and 0 < uncached_expected < 400):
+                warm_checked += 1
+                if pf_tps is not None:
+                    warm_max_tps = max(warm_max_tps, pf_tps)
+                    if warm_pf_cap > 0.0 and pf_tps > warm_pf_cap + 1e-6:
+                        warm_violations.append(
+                            f"requests[{idx}]: reused={reused}, prompt_n={prompt_n}, "
+                            f"prefill_tps={pf_tps:.1f} > 1.5x cold_peak ({warm_pf_cap:.1f})"
+                        )
+
+    invariants["honest_uncached_prefill_speed"] = {
+        "pass": len(warm_violations) == 0,
+        "passed": len(warm_violations) == 0,
+        "warm_rows_checked": warm_checked,
+        "max_warm_prefill_tps": round(warm_max_tps, 2),
+        "cold_prefill_peak_tps": round(eff_cold_peak, 2),
+        "max_allowed_warm_prefill_tps": round(warm_pf_cap, 2),
+        "violations": warm_violations,
+        "detail": (
+            f"PASS ({warm_checked} warm rows checked, max_warm_pf={warm_max_tps:.1f} <= cap {warm_pf_cap:.1f} t/s)"
+            if not warm_violations
+            else f"FAIL: {'; '.join(warm_violations[:5])}"
+        ),
+    }
+
+    # 5. Request log completeness: len(/api/requests) >= min(50, N_completed) with non-null fields
+    expected_rows = min(50, max(0, int(expected_completed_requests)))
+    log_violations: List[str] = []
+    if requests_rows is None:
+        log_violations.append("/api/requests?limit=50 unavailable")
+    else:
+        if len(rows) < expected_rows:
+            log_violations.append(f"len(/api/requests)={len(rows)} < expected {expected_rows}")
+        for idx, r in enumerate(rows):
+            ts = _finite_float(r.get("t_start"))
+            te = _finite_float(r.get("t_end"))
+            if ts is None or te is None or te < ts:
+                log_violations.append(f"requests[{idx}]: invalid t_start={r.get('t_start')!r}, t_end={r.get('t_end')!r}")
+            gen_n = _finite_float(r.get("gen_n"))
+            if (gen_n is None or gen_n > 0.0) and _finite_float(r.get("decode_tps")) is None:
+                log_violations.append(f"requests[{idx}]: null decode_tps (gen_n={r.get('gen_n')!r})")
+            prompt_n = _finite_float(r.get("prompt_n"))
+            if prompt_n is not None and prompt_n > 0.0 and _finite_float(r.get("prefill_tps")) is None:
+                log_violations.append(f"requests[{idx}]: null prefill_tps with prompt_n={int(prompt_n)}")
+
+    invariants["request_log_completeness"] = {
+        "pass": len(log_violations) == 0,
+        "passed": len(log_violations) == 0,
+        "expected_rows": expected_rows,
+        "observed_rows": len(rows),
+        "violations": log_violations,
+        "detail": (
+            f"PASS ({len(rows)} rows >= expected {expected_rows}, all fields valid)"
+            if not log_violations
+            else f"FAIL: {'; '.join(log_violations[:5])}"
+        ),
+    }
+
+    all_passed = all(bool(inv["pass"]) for inv in invariants.values())
+    failed_names = [k for k, inv in invariants.items() if not inv["pass"]]
+    return {
+        "skipped": False,
+        "endpoints_available": True,
+        "pass": all_passed,
+        "passed": all_passed,
+        "requests_expected": expected_rows,
+        "requests_observed": len(rows),
+        "cold_prefill_peak_tps": round(eff_cold_peak, 2),
+        "invariants": invariants,
+        "detail": (
+            f"PASS (all {len(invariants)} live semantic telemetry invariants passed)"
+            if all_passed
+            else f"FAIL ({len(failed_names)}/{len(invariants)} failed: {', '.join(failed_names)})"
+        ),
+    }
+
+
+def _resolve_model_args(
+    model_arg: str,
+    model_path_arg: Optional[pathlib.Path],
+) -> Tuple[Optional[str], Optional[pathlib.Path]]:
+    """Disambiguate --model (OpenAI model ID vs GGUF path) and --model-path cleanly."""
+    raw = model_arg.strip()
+    if model_path_arg is not None:
+        # Explicit --model-path always wins for dry-run GGUF; keep --model as ID override unless identical path
+        if raw and (raw == str(model_path_arg) or raw.lower().endswith(".gguf")):
+            return None, model_path_arg
+        return (raw or None), model_path_arg
+
+    if not raw:
+        return None, None
+
+    looks_like_path = (
+        raw.lower().endswith(".gguf")
+        or ("/" in raw)
+        or ("\\" in raw)
+        or pathlib.Path(raw).is_file()
+    )
+    if looks_like_path:
+        return None, pathlib.Path(raw)
+    return raw, None
+
+
+def _parse_json_from_stdout(stdout_text: str) -> Dict[str, Any]:
+    """Parse JSON object from subprocess stdout, tolerating any leading log lines."""
+    txt = stdout_text.strip()
+    try:
+        obj = json.loads(txt)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    idx = txt.find("{")
+    if idx >= 0:
+        obj = json.loads(txt[idx:])
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError("subprocess output did not contain a valid JSON object")
+
+
+# ---------------------------------------------------------------------------
 # Phase Runners
 # ---------------------------------------------------------------------------
 
@@ -1441,8 +2196,14 @@ def run_phase0_preflight(
     server_exe: Optional[pathlib.Path],
     model_path: Optional[pathlib.Path],
     draft_path: Optional[pathlib.Path],
-) -> Tuple[Dict[str, Any], List[str]]:
-    """Phase 0: /health, /v1/models, /api/snapshot + optional Autopilot dry-run check."""
+    mmproj_path: Optional[pathlib.Path] = None,
+    dry_run_json_path: Optional[pathlib.Path] = None,
+    skip_phase0: bool = False,
+    max_ctx_override: int = 0,
+    kv_k_override: str = "",
+    kv_v_override: str = "",
+) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
+    """Phase 0: /health, /v1/models, /api/snapshot + live Autopilot VRAM drift check."""
     t0 = time.perf_counter()
     errors: List[str] = []
 
@@ -1472,6 +2233,14 @@ def run_phase0_preflight(
     if not snapshot_available:
         snapshot = {}
 
+    if max_model_len <= 0:
+        srv_blk = snapshot.get("server") if isinstance(snapshot.get("server"), dict) else {}
+        ctx_blk = snapshot.get("context") if isinstance(snapshot.get("context"), dict) else {}
+        if srv_blk.get("n_ctx"):
+            max_model_len = int(srv_blk["n_ctx"])
+        elif ctx_blk.get("n_ctx"):
+            max_model_len = int(ctx_blk["n_ctx"])
+
     model_id = model_override or discovered_model or str(snapshot.get("model") or health.get("model") or "default")
     arch = str(snapshot.get("arch") or health.get("arch") or "unknown")
     world_size = int(snapshot.get("world_size") or health.get("world_size") or 1)
@@ -1481,7 +2250,7 @@ def run_phase0_preflight(
     kv_blocks_total = int(snapshot.get("kv_blocks_total") or 0)
     vram_used_bytes = int(snapshot.get("vram_used_bytes") or 0)
 
-    # Optional binary SHA-256 + --valinor-auto-dry-run --json cross-check
+    # Optional binary SHA-256 + --valinor-auto-dry-run --json --ignore-busy / --dry-run-json drift check
     server_binary: Optional[Dict[str, Any]] = None
     dry_run_plan: Optional[Dict[str, Any]] = None
     autopilot_consistency: Dict[str, Any] = {
@@ -1490,9 +2259,16 @@ def run_phase0_preflight(
         "mismatches": [],
         "warnings": [],
     }
-    if server_exe is not None:
+    phase0_drift: Dict[str, Any] = {
+        "skipped": True,
+        "reason": "--skip-phase0" if skip_phase0 else "no --server-bin/--model or --dry-run-json provided",
+        "pass": True,
+        "passed": True,
+    }
+
+    if server_exe is not None and not skip_phase0:
         if not server_exe.is_file():
-            errors.append(f"--server-exe not found: {server_exe}")
+            errors.append(f"--server-exe/--server-bin not found: {server_exe}")
         else:
             st_stat = server_exe.stat()
             server_binary = {
@@ -1503,54 +2279,102 @@ def run_phase0_preflight(
                     st_stat.st_mtime, tz=datetime.timezone.utc
                 ).isoformat(),
             }
-            if model_path is not None:
-                cmd = [str(server_exe), "--valinor-auto-dry-run", "--json", "-m", str(model_path)]
-                if draft_path is not None:
-                    cmd.extend(["-md", str(draft_path)])
+
+    if not skip_phase0:
+        if dry_run_json_path is not None:
+            if not dry_run_json_path.is_file():
+                msg = f"--dry-run-json file not found: {dry_run_json_path}"
+                autopilot_consistency["checked"] = True
+                autopilot_consistency["passed"] = False
+                autopilot_consistency["mismatches"].append(msg)
+                phase0_drift = {"skipped": False, "pass": False, "passed": False, "detail": msg}
+                errors.append(msg)
+            else:
                 try:
-                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20.0, check=False)
-                    if proc.returncode != 0:
-                        autopilot_consistency["checked"] = True
-                        autopilot_consistency["passed"] = False
-                        autopilot_consistency["mismatches"].append(
-                            f"--valinor-auto-dry-run exited {proc.returncode}: {proc.stderr.strip()[:200]}"
-                        )
-                        errors.append(autopilot_consistency["mismatches"][-1])
-                    else:
-                        dry_run_plan = json.loads(proc.stdout)
-                        autopilot_consistency["checked"] = True
-                        if dry_run_plan.get("supported") is False:
-                            rej = str(dry_run_plan.get("reject_reason") or "")
-                            rej_low = rej.lower()
-                            if "currently busy" in rej_low or "insufficient free vram" in rej_low:
-                                # Expected when benchmarking against an already-loaded live server occupying the GPU
-                                autopilot_consistency["skipped_busy_gpu"] = True
-                                autopilot_consistency["warnings"].append(
-                                    f"autopilot dry-run skipped consistency check because live server occupies GPU: {rej}"
-                                )
-                            else:
-                                msg = f"autopilot dry-run unsupported: {rej}"
-                                autopilot_consistency["passed"] = False
-                                autopilot_consistency["mismatches"].append(msg)
-                                errors.append(msg)
-                        else:
-                            dr_ws = int(dry_run_plan.get("world_size") or 0)
-                            if dr_ws > 0 and world_size > 0 and dr_ws != world_size:
-                                msg = f"world_size mismatch: live={world_size} vs autopilot_dry_run={dr_ws}"
-                                autopilot_consistency["passed"] = False
-                                autopilot_consistency["mismatches"].append(msg)
-                                errors.append(msg)
-                            dr_ctx = int(dry_run_plan.get("n_ctx") or 0)
-                            if dr_ctx > 0 and max_model_len > 0 and dr_ctx != max_model_len:
-                                autopilot_consistency["warnings"].append(
-                                    f"n_ctx differs (explicit override?): live={max_model_len} vs autopilot_dry_run={dr_ctx}"
-                                )
+                    dry_run_plan = json.loads(dry_run_json_path.read_text(encoding="utf-8"))
+                    if not isinstance(dry_run_plan, dict):
+                        raise ValueError("dry-run JSON root is not an object")
                 except Exception as exc:
+                    msg = f"failed parsing --dry-run-json ({dry_run_json_path}): {exc}"
                     autopilot_consistency["checked"] = True
                     autopilot_consistency["passed"] = False
-                    msg = f"failed running --valinor-auto-dry-run --json: {exc}"
+                    autopilot_consistency["mismatches"].append(msg)
+                    phase0_drift = {"skipped": False, "pass": False, "passed": False, "detail": msg}
+                    errors.append(msg)
+        elif server_exe is not None and server_exe.is_file() and model_path is not None:
+            cmd = [str(server_exe), "--valinor-auto-dry-run", "--json", "--ignore-busy", "-m", str(model_path)]
+            if draft_path is not None:
+                cmd.extend(["-md", str(draft_path)])
+            if mmproj_path is not None:
+                cmd.extend(["--mmproj", str(mmproj_path)])
+            if max_ctx_override > 0:
+                cmd.extend(["-c", str(max_ctx_override)])
+            if kv_k_override:
+                cmd.extend(["--kv-k", kv_k_override])
+            if kv_v_override:
+                cmd.extend(["--kv-v", kv_v_override])
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20.0, check=False)
+                if proc.returncode != 0 and "--ignore-busy" in (proc.stderr or ""):
+                    # Fallback for older binaries lacking --ignore-busy
+                    cmd_fallback = [c for c in cmd if c != "--ignore-busy"]
+                    proc = subprocess.run(cmd_fallback, capture_output=True, text=True, timeout=20.0, check=False)
+                if proc.returncode != 0:
+                    autopilot_consistency["checked"] = True
+                    autopilot_consistency["passed"] = False
+                    msg = f"--valinor-auto-dry-run exited {proc.returncode}: {proc.stderr.strip()[:200]}"
+                    autopilot_consistency["mismatches"].append(msg)
+                    phase0_drift = {"skipped": False, "pass": False, "passed": False, "detail": msg}
+                    errors.append(msg)
+                else:
+                    dry_run_plan = _parse_json_from_stdout(proc.stdout)
+            except Exception as exc:
+                autopilot_consistency["checked"] = True
+                autopilot_consistency["passed"] = False
+                msg = f"failed running --valinor-auto-dry-run --json: {exc}"
+                autopilot_consistency["mismatches"].append(msg)
+                phase0_drift = {"skipped": False, "pass": False, "passed": False, "detail": msg}
+                errors.append(msg)
+
+        if isinstance(dry_run_plan, dict):
+            autopilot_consistency["checked"] = True
+            if dry_run_plan.get("supported") is False:
+                rej = str(dry_run_plan.get("reject_reason") or "")
+                rej_low = rej.lower()
+                if "currently busy" in rej_low or "insufficient free vram" in rej_low:
+                    autopilot_consistency["skipped_busy_gpu"] = True
+                    autopilot_consistency["warnings"].append(
+                        f"autopilot dry-run skipped consistency check because live server occupies GPU: {rej}"
+                    )
+                    phase0_drift = {
+                        "skipped": True,
+                        "reason": f"busy GPU rejected dry-run: {rej}",
+                        "pass": True,
+                        "passed": True,
+                    }
+                else:
+                    msg = f"autopilot dry-run unsupported: {rej}"
+                    autopilot_consistency["passed"] = False
+                    autopilot_consistency["mismatches"].append(msg)
+                    phase0_drift = evaluate_autopilot_vram_drift(dry_run_plan, snapshot)
+                    errors.append(msg)
+            else:
+                dr_ws = int(dry_run_plan.get("world_size") or 0)
+                if dr_ws > 0 and world_size > 0 and dr_ws != world_size:
+                    msg = f"world_size mismatch: live={world_size} vs autopilot_dry_run={dr_ws}"
+                    autopilot_consistency["passed"] = False
                     autopilot_consistency["mismatches"].append(msg)
                     errors.append(msg)
+                dr_ctx = int(dry_run_plan.get("n_ctx") or 0)
+                if dr_ctx > 0 and max_model_len > 0 and dr_ctx != max_model_len:
+                    autopilot_consistency["warnings"].append(
+                        f"n_ctx differs (explicit override?): live={max_model_len} vs autopilot_dry_run={dr_ctx}"
+                    )
+                phase0_drift = evaluate_autopilot_vram_drift(dry_run_plan, snapshot)
+                if not phase0_drift["pass"]:
+                    autopilot_consistency["passed"] = False
+                    autopilot_consistency["mismatches"].append(phase0_drift["detail"])
+                    errors.append(f"Phase 0 Autopilot VRAM drift failed: {phase0_drift['detail']}")
 
     elapsed_s = round(time.perf_counter() - t0, 3)
     phase0 = {
@@ -1570,8 +2394,9 @@ def run_phase0_preflight(
         "server_binary": server_binary,
         "autopilot_dry_run": dry_run_plan,
         "autopilot_consistency": autopilot_consistency,
+        "autopilot_drift": phase0_drift,
     }
-    return phase0, errors
+    return phase0, phase0_drift, errors
 
 
 def _make_cold_chat_payload(
@@ -2064,6 +2889,1003 @@ def run_phase3_concurrency(
     }, errors
 
 
+def run_phase4a_hermes_cache(
+    client: HttpClient,
+    model: str,
+    max_model_len: int,
+    target_prefix_tokens: int,
+    chars_per_token: float,
+    seed: int,
+    burst_threshold_ms: float,
+    active_draft_n_max: int,
+    greedy_tokens_per_update: float,
+    cache_disk_dir: Optional[pathlib.Path] = None,
+    learned_prefixes_path: Optional[pathlib.Path] = None,
+    strict_hardening: bool = False,
+    is_full_telemetry_server: bool = True,
+    on_phase_change: Optional[Callable[[str], None]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], int, List[str]]:
+    """Phase 4A: 6-turn Hermes growing multi-turn cache torture (temp=0.7) + >SWA resilience."""
+    if on_phase_change:
+        on_phase_change("phase4a_hermes")
+
+    t0 = time.perf_counter()
+    errors: List[str] = []
+    warnings: List[str] = []
+    completed_ok = 0
+
+    eff_prefix_tokens = max(128, int(target_prefix_tokens))
+    if max_model_len > 0:
+        if max_model_len >= 16384:
+            max_safe_prefix = max(128, int((max_model_len - 1536) * 0.50))
+            eff_prefix_tokens = min(eff_prefix_tokens, max_safe_prefix)
+            avail_growth = max(128, max_model_len - eff_prefix_tokens - 1400)
+            growth_t3 = min(max(64, int(round(eff_prefix_tokens * 0.42))), int(avail_growth * 0.46))
+            growth_t5 = min(max(64, int(round(eff_prefix_tokens * 0.50))), int(avail_growth * 0.50))
+        else:
+            max_safe_prefix = max(128, int((max_model_len - 768) * 0.45))
+            eff_prefix_tokens = min(eff_prefix_tokens, max_safe_prefix)
+            avail_growth = max(96, max_model_len - eff_prefix_tokens - 900)
+            growth_t3 = min(max(48, int(round(eff_prefix_tokens * 0.42))), max(48, int(avail_growth * 0.45)))
+            growth_t5 = min(max(48, int(round(eff_prefix_tokens * 0.50))), max(48, int(avail_growth * 0.45)))
+    else:
+        growth_t3 = max(64, int(round(eff_prefix_tokens * 0.42)))
+        growth_t5 = max(64, int(round(eff_prefix_tokens * 0.50)))
+
+    # Resolve learned-prefixes.json path (explicit flag or auto-discovered beside --cache-disk-dir)
+    eff_lp_path = learned_prefixes_path
+    if eff_lp_path is None and cache_disk_dir is not None:
+        for cand in (
+            cache_disk_dir / "learned-prefixes.json",
+            cache_disk_dir.parent / "learned-prefixes.json",
+        ):
+            if cand.is_file():
+                eff_lp_path = cand
+                break
+
+    # Capture BEFORE Turn 1 state
+    before_counters = _read_server_cache_counters(client)
+    before_disk = snapshot_cache_disk_dir(cache_disk_dir)
+    before_lp = inspect_learned_prefixes_file(eff_lp_path)
+
+    session_nonce = make_nonce()
+    shared_prefix = build_synthetic_document(
+        nonce=session_nonce,
+        target_tokens=eff_prefix_tokens,
+        chars_per_token=chars_per_token,
+        salt="p4-shared",
+    )
+
+    t3_tool_doc = build_synthetic_document(
+        nonce=session_nonce,
+        target_tokens=growth_t3,
+        chars_per_token=chars_per_token,
+        salt="p4-hermes-t3",
+    )
+    t5_tool_doc = build_synthetic_document(
+        nonce=session_nonce,
+        target_tokens=growth_t5,
+        chars_per_token=chars_per_token,
+        salt="p4-hermes-t5",
+    )
+
+    turn_prompts: List[Tuple[int, str, Optional[int], bool]] = [
+        (
+            1,
+            "Based on Section 1 of the reference manual above, state two key invariants in two short sentences.",
+            96,
+            False,
+        ),
+        (
+            2,
+            "Now based on Section 2 of the reference manual above, summarize the failure recovery check in two short sentences.",
+            96,
+            True,
+        ),
+        (
+            3,
+            f"Tool output [audit_log_batch_1]:\n{t3_tool_doc}\n\nIdentify the primary subsystem bottleneck reported in this log batch in two concise sentences.",
+            96,
+            False,
+        ),
+        (
+            4,
+            (
+                "Using the manual and audit log above, write a concise 3-part technical overview "
+                "(280 to 340 words total, strictly under 400 words) of paged KV caches and "
+                "sliding-window attention: (1) block tables, (2) radix prefix reuse, and "
+                "(3) bounded physical block reference counting. End immediately with a single "
+                "sentence starting with 'Conclusion:'."
+            ),
+            None,  # INTENTIONALLY OMIT max_tokens on Turn 4!
+            True,
+        ),
+        (
+            5,
+            f"Tool output [audit_log_batch_2]:\n{t5_tool_doc}\n\nList two concrete remediation steps implied by this second log batch in two concise sentences.",
+            96,
+            False,
+        ),
+        (
+            6,
+            "Provide a final one-sentence confirmation summarizing the overall readiness status across both audit batches.",
+            96,
+            True,
+        ),
+    ]
+
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": shared_prefix}]
+    turns: List[Dict[str, Any]] = []
+    lp_history: List[Dict[str, Any]] = [{"turn": 0, **before_lp}]
+    disk_turn_events: List[Dict[str, Any]] = []
+
+    prev_disk_files = dict(before_disk.get("files", {}))
+    prev_pinned = before_counters.get("learned_prefixes_pinned")
+    prev_disk_write_bytes = before_counters.get("cache_disk_writes_bytes_total")
+
+    for turn_num, user_content, max_tok, is_short_warm in turn_prompts:
+        messages.append({"role": "user", "content": user_content})
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": [dict(m) for m in messages],
+            "temperature": 0.7,
+            "top_p": 0.95,
+            "seed": int(seed + 100 + turn_num),
+            "stream": True,
+            "cache_prompt": True,
+        }
+        if max_tok is not None:
+            payload["max_tokens"] = int(max_tok)
+
+        rec = client.post_chat_stream(payload, burst_threshold_ms=burst_threshold_ms, include_text=True)
+        content_txt = str(rec.pop("content_text", "") or "")
+        reasoning_txt = str(rec.pop("reasoning_text", "") or "")
+        if rec["ok"]:
+            completed_ok += 1
+
+        # Append faithful assistant response for next turn's growing conversation
+        asst_msg: Dict[str, Any] = {
+            "role": "assistant",
+            "content": content_txt if content_txt else ("Acknowledged." if not reasoning_txt else ""),
+        }
+        if reasoning_txt:
+            asst_msg["reasoning_content"] = reasoning_txt
+        messages.append(asst_msg)
+
+        # Observe learned-prefixes.json & disk cache state after each turn
+        if eff_lp_path is None and cache_disk_dir is not None:
+            for cand in (
+                cache_disk_dir / "learned-prefixes.json",
+                cache_disk_dir.parent / "learned-prefixes.json",
+            ):
+                if cand.is_file():
+                    eff_lp_path = cand
+                    break
+        cur_lp = inspect_learned_prefixes_file(eff_lp_path)
+        lp_history.append({"turn": turn_num, **cur_lp})
+
+        cur_disk = snapshot_cache_disk_dir(cache_disk_dir)
+        cur_counters = _read_server_cache_counters(client) if (cache_disk_dir is not None or before_counters["snapshot_ok"] or before_counters["metrics_ok"]) else {}
+        cur_files = cur_disk.get("files", {})
+        changed_files: List[str] = []
+        changed_bytes = 0
+        for fname, meta in cur_files.items():
+            old_meta = prev_disk_files.get(fname)
+            if old_meta is None or old_meta["size_bytes"] != meta["size_bytes"] or old_meta["mtime_ns"] != meta["mtime_ns"]:
+                changed_files.append(fname)
+                changed_bytes += int(meta["size_bytes"])
+        cur_pinned = cur_counters.get("learned_prefixes_pinned") if cur_counters else None
+        pinned_step_delta = (
+            max(0, int(cur_pinned) - int(prev_pinned))
+            if (cur_pinned is not None and prev_pinned is not None)
+            else 0
+        )
+        cur_dw = cur_counters.get("cache_disk_writes_bytes_total") if cur_counters else None
+        dw_step_delta = (
+            max(0, int(cur_dw) - int(prev_disk_write_bytes))
+            if (cur_dw is not None and prev_disk_write_bytes is not None)
+            else 0
+        )
+        disk_turn_events.append(
+            {
+                "turn": turn_num,
+                "changed_valkv_files": changed_files,
+                "changed_valkv_bytes": changed_bytes,
+                "pinned_delta": pinned_step_delta,
+                "server_disk_write_bytes_delta": dw_step_delta,
+            }
+        )
+        prev_disk_files = dict(cur_files)
+        if cur_pinned is not None:
+            prev_pinned = cur_pinned
+        if cur_dw is not None:
+            prev_disk_write_bytes = cur_dw
+
+        turns.append(
+            {
+                "turn": turn_num,
+                "is_short_warm": is_short_warm,
+                "max_tokens_omitted": max_tok is None,
+                "ok": bool(rec["ok"]),
+                "http_status": int(rec["http_status"]),
+                "prompt_tokens": int(rec["prompt_tokens"]),
+                "cached_tokens": int(rec["cached_tokens"]),
+                "completion_tokens": int(rec["completion_tokens"]),
+                "finish_reason": rec.get("finish_reason"),
+                "ttft_ms": float(rec["ttft_ms"]),
+                "wall_ms": float(rec["wall_ms"]),
+                "decode_tps": float(rec["decode_tps"]),
+                "update_p50_ms": float(rec["update_p50_ms"]),
+                "tokens_per_update": float(rec["tokens_per_update"]),
+                "error": rec.get("error"),
+                "learned_prefixes_mtime_ns": cur_lp.get("mtime_ns"),
+                "learned_prefixes_sha256": cur_lp.get("sha256_prefix"),
+            }
+        )
+
+    # Capture AFTER Turn 6 state (before divergent SWA branch probes!)
+    after_chat_counters = _read_server_cache_counters(client)
+    after_chat_disk = snapshot_cache_disk_dir(cache_disk_dir)
+    after_chat_lp = inspect_learned_prefixes_file(eff_lp_path)
+
+    # Run >SWA Ancestor / Continuation / Divergent resilience probes (backward compatible with Phase 4 SWA checks!)
+    def _swa_branch_payload(sys_text: str, user_text: str, max_tok: int, req_seed: int) -> Dict[str, Any]:
+        return {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": sys_text},
+                {"role": "user", "content": user_text},
+            ],
+            "temperature": 0.7,
+            "top_p": 0.95,
+            "max_tokens": int(max_tok),
+            "seed": int(req_seed),
+            "stream": True,
+            "cache_prompt": True,
+        }
+
+    # 3a. Ancestor sub-prefix
+    ancestor_len = max(128, len(shared_prefix) // 3)
+    cut_nl = shared_prefix.rfind("\n", 0, ancestor_len)
+    ancestor_prefix = shared_prefix[: cut_nl + 1] if cut_nl > 64 else shared_prefix[:ancestor_len]
+    r3a = client.post_chat_stream(
+        _swa_branch_payload(ancestor_prefix, "State the primary goal of Section 1 in one sentence.", 32, seed + 120),
+        burst_threshold_ms=burst_threshold_ms,
+    )
+    if r3a["ok"]:
+        completed_ok += 1
+    t3a_ok = bool(r3a["ok"] and r3a["http_status"] == 200)
+
+    # 3b. Continuation past SWA window
+    cont_extra_tokens = max(64, eff_prefix_tokens // 4)
+    cont_addendum = build_synthetic_document(
+        nonce=session_nonce,
+        target_tokens=cont_extra_tokens,
+        chars_per_token=chars_per_token,
+        salt="p4-cont",
+    )
+    r3b = client.post_chat_stream(
+        _swa_branch_payload(
+            f"{shared_prefix}\n{cont_addendum}",
+            "Confirm that the appended addendum was processed in one short sentence.",
+            32,
+            seed + 121,
+        ),
+        burst_threshold_ms=burst_threshold_ms,
+    )
+    if r3b["ok"]:
+        completed_ok += 1
+    t3b_ok = bool(r3b["ok"] and r3b["http_status"] == 200)
+
+    # 3c. Divergent branch past SWA window
+    head_len = max(64, len(shared_prefix) // 12)
+    head_cut = shared_prefix.rfind("\n", 0, head_len)
+    shared_head = shared_prefix[: head_cut + 1] if head_cut > 32 else shared_prefix[:head_len]
+    div_body = build_synthetic_document(
+        nonce=make_nonce(),
+        target_tokens=max(96, int(eff_prefix_tokens * 0.75)),
+        chars_per_token=chars_per_token,
+        salt="p4-divergent",
+    )
+    r3c = client.post_chat_stream(
+        _swa_branch_payload(
+            f"{shared_head}\n{div_body}",
+            "Confirm that the divergent document branch was processed in one short sentence.",
+            32,
+            seed + 122,
+        ),
+        burst_threshold_ms=burst_threshold_ms,
+    )
+    if r3c["ok"]:
+        completed_ok += 1
+    t3c_ok = bool(r3c["ok"] and r3c["http_status"] == 200)
+
+    # -----------------------------------------------------------------------
+    # Evaluate all 6 Phase 4A Hard Invariants
+    # -----------------------------------------------------------------------
+    invariants: Dict[str, Dict[str, Any]] = {}
+
+    # Invariant 1: Prefix-tree continuity across Turns 2..6 (<= 32 tok tolerance)
+    server_accumulates_turns = all(
+        turns[i]["prompt_tokens"] >= (turns[i - 1]["prompt_tokens"] + turns[i - 1]["completion_tokens"] - 16)
+        for i in range(1, len(turns))
+        if turns[i]["ok"] and turns[i - 1]["ok"]
+    )
+    legacy_single_turn_mock = (
+        (not strict_hardening) and (not is_full_telemetry_server) and (not server_accumulates_turns)
+    )
+    cont_details: List[Dict[str, Any]] = []
+    cont_failures: List[str] = []
+    max_gap = 0
+    for i in range(1, len(turns)):
+        prev_t = turns[i - 1]
+        cur_t = turns[i]
+        prev_total = prev_t["prompt_tokens"] + prev_t["completion_tokens"]
+        actual_cached = cur_t["cached_tokens"]
+        gap = prev_total - actual_cached
+        if legacy_single_turn_mock:
+            t_ok = bool(cur_t["ok"] and cur_t["http_status"] == 200 and actual_cached > 0)
+        else:
+            t_ok = bool(
+                cur_t["ok"]
+                and cur_t["http_status"] == 200
+                and actual_cached > 0
+                and (gap <= 32 if prev_total > 32 else True)
+            )
+            max_gap = max(max_gap, gap)
+        cont_details.append(
+            {
+                "turn": cur_t["turn"],
+                "prev_total_tokens": prev_total,
+                "cached_tokens": actual_cached,
+                "gap_tokens": gap,
+                "passed": t_ok,
+            }
+        )
+        if not t_ok:
+            if not cur_t["ok"]:
+                cont_failures.append(f"Turn {cur_t['turn']} failed: {cur_t.get('error')}")
+            elif actual_cached <= 0:
+                cont_failures.append(f"Turn {cur_t['turn']} cached_tokens=0 (expected >= {max(1, prev_total - 32)})")
+            else:
+                cont_failures.append(
+                    f"Turn {cur_t['turn']} cached_tokens={actual_cached} < prev_total({prev_total}) - 32 (gap={gap})"
+                )
+    inv1_ok = len(cont_failures) == 0
+    invariants["prefix_tree_continuity"] = {
+        "pass": inv1_ok,
+        "passed": inv1_ok,
+        "tolerance_tokens": 32,
+        "max_gap_tokens": max_gap,
+        "legacy_single_turn_mock": legacy_single_turn_mock,
+        "per_turn": cont_details,
+        "detail": (
+            f"PASS (Turns 2-6 continuous prefix hits, max_gap={max_gap} tok <= 32)"
+            if inv1_ok
+            else f"FAIL: {'; '.join(cont_failures[:4])}"
+        ),
+    }
+    if not inv1_ok:
+        errors.append(f"Phase 4A prefix_tree_continuity failed: {'; '.join(cont_failures[:3])}")
+
+    # Invariant 2: Zero SSD write storm during active chat (Turns 1..6)
+    before_files_map = before_disk.get("files", {})
+    after_files_map = after_chat_disk.get("files", {})
+    new_or_mod_files: List[str] = []
+    new_or_mod_bytes = 0
+    for fname, meta in after_files_map.items():
+        old_meta = before_files_map.get(fname)
+        if old_meta is None or old_meta["size_bytes"] != meta["size_bytes"] or old_meta["mtime_ns"] != meta["mtime_ns"]:
+            new_or_mod_files.append(fname)
+            new_or_mod_bytes += int(meta["size_bytes"])
+
+    b_pin = before_counters.get("learned_prefixes_pinned")
+    a_pin = after_chat_counters.get("learned_prefixes_pinned")
+    pinned_delta = max(0, int(a_pin) - int(b_pin)) if (b_pin is not None and a_pin is not None) else 0
+    allowed_pinned_writes = min(1, pinned_delta)
+
+    b_dw = before_counters.get("cache_disk_writes_bytes_total")
+    a_dw = after_chat_counters.get("cache_disk_writes_bytes_total")
+    server_dw_delta = max(0, int(a_dw) - int(b_dw)) if (b_dw is not None and a_dw is not None) else 0
+
+    unpinned_file_writes = 0
+    unpinned_server_write_turns = 0
+    pinned_budget_left = allowed_pinned_writes
+    server_pinned_budget_left = allowed_pinned_writes
+    for ev in disk_turn_events:
+        n_files = len(ev["changed_valkv_files"])
+        dw_b = int(ev["server_disk_write_bytes_delta"])
+        ev_pin = int(ev["pinned_delta"])
+        if n_files > 0:
+            if ev_pin > 0 and pinned_budget_left > 0:
+                used_pin = min(1, pinned_budget_left)
+                pinned_budget_left -= used_pin
+                if n_files > used_pin:
+                    unpinned_file_writes += n_files - used_pin
+            else:
+                unpinned_file_writes += n_files
+        if dw_b > 0:
+            if ev_pin > 0 and server_pinned_budget_left > 0:
+                server_pinned_budget_left -= 1
+            else:
+                unpinned_server_write_turns += 1
+
+    ssd_failures: List[str] = []
+    if len(new_or_mod_files) > allowed_pinned_writes or unpinned_file_writes > 0:
+        ssd_failures.append(
+            f"active-turn .valkv writes in --cache-disk-dir: {len(new_or_mod_files)} file(s) "
+            f"({new_or_mod_bytes} B, unpinned_events={unpinned_file_writes}, allowed_pinned={allowed_pinned_writes}): "
+            f"{new_or_mod_files[:4]}"
+        )
+    if (allowed_pinned_writes == 0 and server_dw_delta > 0) or unpinned_server_write_turns > 0:
+        ssd_failures.append(
+            f"server cache_disk_writes_bytes_total increased by {server_dw_delta} B across active turns "
+            f"(unpinned_write_turns={unpinned_server_write_turns}, pinned_delta={pinned_delta})"
+        )
+    inv2_ok = len(ssd_failures) == 0
+    invariants["zero_ssd_write_storm"] = {
+        "pass": inv2_ok,
+        "passed": inv2_ok,
+        "cache_disk_dir_configured": cache_disk_dir is not None,
+        "new_or_modified_valkv_files": new_or_mod_files,
+        "new_or_modified_valkv_count": len(new_or_mod_files),
+        "new_or_modified_valkv_bytes": new_or_mod_bytes,
+        "server_disk_writes_bytes_delta": server_dw_delta,
+        "pinned_delta": pinned_delta,
+        "allowed_pinned_writes": allowed_pinned_writes,
+        "detail": (
+            f"PASS (0 unpinned .valkv writes; total_files_delta={len(new_or_mod_files)}, "
+            f"server_disk_writes_delta={server_dw_delta} B, pinned_delta={pinned_delta})"
+            if inv2_ok
+            else f"FAIL: {'; '.join(ssd_failures)}"
+        ),
+    }
+    if not inv2_ok:
+        errors.append(f"Phase 4A zero_ssd_write_storm failed: {'; '.join(ssd_failures)}")
+
+    # Invariant 3: Zero unnecessary RAM->VRAM re-uploads & warm Turn 2+ TTFT < 250 ms
+    b_ram = before_counters.get("cache_ram_hits_total")
+    a_ram = after_chat_counters.get("cache_ram_hits_total")
+    ram_hits_delta = max(0, int(a_ram) - int(b_ram)) if (b_ram is not None and a_ram is not None) else 0
+    short_warm_ttfts = [t["ttft_ms"] for t in turns[1:] if t["ok"] and t.get("is_short_warm")]
+    if not short_warm_ttfts:
+        short_warm_ttfts = [t["ttft_ms"] for t in turns[1:] if t["ok"]]
+    warm_ttft_p50 = round(statistics.median(short_warm_ttfts), 4) if short_warm_ttfts else None
+    warm_ttft_max = round(max(short_warm_ttfts), 4) if short_warm_ttfts else None
+
+    ram_failures: List[str] = []
+    if ram_hits_delta > 0:
+        ram_failures.append(f"cache_ram_hits_total increased by {ram_hits_delta} during in-VRAM single-user chat (required 0)")
+    if warm_ttft_p50 is None:
+        ram_failures.append("no successful warm turns to measure TTFT")
+    elif warm_ttft_p50 >= 250.0:
+        ram_failures.append(f"warm Turn 2+ TTFT p50={warm_ttft_p50:.2f} ms >= 250.0 ms limit (max={warm_ttft_max:.2f} ms)")
+    elif warm_ttft_p50 >= 150.0:
+        warnings.append(f"warm Turn 2+ TTFT p50={warm_ttft_p50:.2f} ms exceeds 150 ms target (< 250 ms hard limit)")
+    inv3_ok = len(ram_failures) == 0
+    invariants["zero_redundant_ram_reupload"] = {
+        "pass": inv3_ok,
+        "passed": inv3_ok,
+        "cache_ram_hits_delta": ram_hits_delta,
+        "warm_ttft_p50_ms": warm_ttft_p50,
+        "warm_ttft_max_ms": warm_ttft_max,
+        "short_warm_ttfts_ms": [round(x, 2) for x in short_warm_ttfts],
+        "target_ms": 150.0,
+        "limit_ms": 250.0,
+        "detail": (
+            f"PASS (cache_ram_hits_delta={ram_hits_delta}, warm_ttft_p50={warm_ttft_p50:.2f} ms < 250 ms)"
+            if (inv3_ok and warm_ttft_p50 is not None)
+            else f"FAIL: {'; '.join(ram_failures)}"
+        ),
+    }
+    if not inv3_ok:
+        errors.append(f"Phase 4A zero_redundant_ram_reupload failed: {'; '.join(ram_failures)}")
+
+    # Invariant 4: No TTFT learned-prefixes.json write stall or pretty-print bloat
+    lp_failures: List[str] = []
+    lp_present = any(bool(obs.get("exists")) for obs in lp_history)
+    lp_warm_advances = 0
+    lp_unpinned_warm_advances = 0
+    if lp_present:
+        latest_lp = after_chat_lp if after_chat_lp.get("exists") else next(
+            (o for o in reversed(lp_history) if o.get("exists")), {}
+        )
+        lc = int(latest_lp.get("line_count") or 0)
+        pretty = bool(latest_lp.get("has_pretty_indent"))
+        valid_j = bool(latest_lp.get("valid_json", True))
+        if not valid_j:
+            lp_failures.append("learned-prefixes.json is invalid JSON")
+        if lc > 3 or pretty:
+            lp_failures.append(
+                f"learned-prefixes.json is not compact JSON (line_count={lc} > 3 or pretty_indent={pretty})"
+            )
+
+        # Count how many warm turns (Turns 2..6) modified learned-prefixes.json
+        for idx in range(2, len(lp_history)):
+            prev_o = lp_history[idx - 1]
+            cur_o = lp_history[idx]
+            if not cur_o.get("exists"):
+                continue
+            changed = (
+                (not prev_o.get("exists"))
+                or (cur_o.get("mtime_ns") != prev_o.get("mtime_ns"))
+                or (cur_o.get("size_bytes") != prev_o.get("size_bytes"))
+                or (cur_o.get("sha256_prefix") != prev_o.get("sha256_prefix"))
+            )
+            if changed:
+                lp_warm_advances += 1
+                ev_idx = idx - 1  # disk_turn_events is 0-indexed for turn 1..6
+                ev_pin = int(disk_turn_events[ev_idx]["pinned_delta"]) if 0 <= ev_idx < len(disk_turn_events) else 0
+                if prev_o.get("exists") and ev_pin == 0:
+                    lp_unpinned_warm_advances += 1
+
+        if lp_warm_advances > max(1, allowed_pinned_writes) or (before_lp.get("exists") and lp_unpinned_warm_advances >= 2):
+            lp_failures.append(
+                f"learned-prefixes.json modified on {lp_warm_advances} warm turns "
+                f"(unpinned_warm_rewrites={lp_unpinned_warm_advances}; must not rewrite on every cache hit)"
+            )
+        elif before_lp.get("exists") and lp_unpinned_warm_advances >= 1 and pinned_delta == 0:
+            lp_failures.append(
+                f"learned-prefixes.json modified on warm cache-hit turn with pinned_delta=0 "
+                f"(warm_advances={lp_warm_advances})"
+            )
+
+    inv4_ok = len(lp_failures) == 0
+    invariants["no_learned_prefixes_stall"] = {
+        "pass": inv4_ok,
+        "passed": inv4_ok,
+        "path": str(eff_lp_path) if eff_lp_path is not None else None,
+        "file_present": lp_present,
+        "line_count": after_chat_lp.get("line_count") if after_chat_lp.get("exists") else None,
+        "size_bytes": after_chat_lp.get("size_bytes") if after_chat_lp.get("exists") else None,
+        "warm_turn_mtime_advances": lp_warm_advances,
+        "unpinned_warm_advances": lp_unpinned_warm_advances,
+        "detail": (
+            (
+                f"PASS (compact JSON line_count={after_chat_lp.get('line_count')}, "
+                f"warm_advances={lp_warm_advances})"
+                if lp_present
+                else "PASS (no learned-prefixes.json present)"
+            )
+            if inv4_ok
+            else f"FAIL: {'; '.join(lp_failures)}"
+        ),
+    }
+    if not inv4_ok:
+        errors.append(f"Phase 4A no_learned_prefixes_stall failed: {'; '.join(lp_failures)}")
+
+    # Invariant 5: Real-world temp=0.7 acceptance sanity (>= 2.0 when drafter active)
+    tpu_vals = [float(t["tokens_per_update"]) for t in turns if t["ok"] and float(t.get("tokens_per_update") or 0.0) > 0.0]
+    temp07_tpu = round(statistics.median(tpu_vals), 4) if tpu_vals else 0.0
+    drafter_active = (active_draft_n_max > 0) or (greedy_tokens_per_update > 1.3)
+    ratio_vs_greedy = (
+        round(temp07_tpu / greedy_tokens_per_update, 4)
+        if (greedy_tokens_per_update > 0.0 and temp07_tpu > 0.0)
+        else None
+    )
+    inv5_ok = (not drafter_active) or (temp07_tpu >= 2.0)
+    invariants["temp07_acceptance_sanity"] = {
+        "pass": inv5_ok,
+        "passed": inv5_ok,
+        "drafter_active": drafter_active,
+        "temp07_tokens_per_update_median": temp07_tpu,
+        "greedy_phase1_tokens_per_update_median": round(greedy_tokens_per_update, 4),
+        "ratio_vs_greedy": ratio_vs_greedy,
+        "min_required_when_drafter_active": 2.0,
+        "detail": (
+            f"PASS (temp=0.7 tok/upd={temp07_tpu:.2f} >= 2.0, greedy={greedy_tokens_per_update:.2f}, ratio={ratio_vs_greedy})"
+            if (inv5_ok and drafter_active)
+            else (
+                "PASS (no speculative drafter active)"
+                if inv5_ok
+                else f"FAIL (drafter active: temp=0.7 tok/upd={temp07_tpu:.2f} < 2.0; greedy={greedy_tokens_per_update:.2f})"
+            )
+        ),
+    }
+    if not inv5_ok:
+        errors.append(f"Phase 4A temp07_acceptance_sanity failed: {invariants['temp07_acceptance_sanity']['detail']}")
+
+    # Invariant 6: Unlimited max_tokens (Turn 4) & zero SWA pool-exhaustion errors across all turns
+    t4 = turns[3]
+    t4_ctok = int(t4["completion_tokens"])
+    t4_fr = t4.get("finish_reason")
+    t4_ok = bool(t4["ok"] and t4["http_status"] == 200 and t4_ctok > 256 and t4_fr == "stop")
+
+    all_turn_statuses = [
+        (f"hermes_turn_{t['turn']}", t["ok"], t["http_status"], t.get("error")) for t in turns
+    ] + [
+        ("swa_ancestor", t3a_ok, r3a["http_status"], r3a.get("error")),
+        ("swa_continuation", t3b_ok, r3b["http_status"], r3b.get("error")),
+        ("swa_divergent", t3c_ok, r3c["http_status"], r3c.get("error")),
+    ]
+    swa_pool_errors = [
+        f"{name}(HTTP {st}, {err})"
+        for name, ok_f, st, err in all_turn_statuses
+        if (not ok_f) or st in (500, 503)
+    ]
+    inv6_ok = t4_ok and (len(swa_pool_errors) == 0)
+    invariants["unlimited_max_tokens_and_swa_resilience"] = {
+        "pass": inv6_ok,
+        "passed": inv6_ok,
+        "turn4_http_status": t4["http_status"],
+        "turn4_completion_tokens": t4_ctok,
+        "turn4_finish_reason": t4_fr,
+        "swa_pool_error_count": len(swa_pool_errors),
+        "swa_pool_errors": swa_pool_errors,
+        "detail": (
+            f"PASS (Turn 4 HTTP {t4['http_status']} out={t4_ctok}t finish={t4_fr!r}; 0 SWA/5xx errors)"
+            if inv6_ok
+            else f"FAIL (Turn 4 ok={t4_ok} out={t4_ctok}t finish={t4_fr!r}; errors={swa_pool_errors[:4]})"
+        ),
+    }
+    if not t4_ok:
+        reason = t4.get("error") or f"completion_tokens={t4_ctok}, finish_reason={t4_fr!r}"
+        errors.append(f"Phase 4A turn4_unlimited_max_tokens failed (256-tok truncation guard): {reason}")
+    if not t3a_ok:
+        errors.append(f"Phase 4A turn3a_ancestor_subprefix failed (SWA/radix guard): {r3a.get('error')}")
+    if not t3b_ok:
+        errors.append(f"Phase 4A turn3b_continuation_prefix failed (SWA/radix guard): {r3b.get('error')}")
+    if not t3c_ok:
+        errors.append(f"Phase 4A turn3c_divergent_prefix failed (SWA/radix guard): {r3c.get('error')}")
+
+    # Build backward-compatible Phase 4 check dictionary (exact keys expected by check_roofline_gate & legacy tests!)
+    t1 = turns[0]
+    t2 = turns[1]
+    t1_ok = bool(t1["ok"] and t1["http_status"] == 200)
+    t2_hit_ok = bool(t2["ok"] and t2["http_status"] == 200 and t2["cached_tokens"] > 0 and cont_details[0]["passed"])
+    speedup = (
+        round(t1["ttft_ms"] / t2["ttft_ms"], 2)
+        if (t1["ttft_ms"] > 0.0 and t2["ttft_ms"] > 0.0)
+        else 0.0
+    )
+    legacy_checks: Dict[str, Dict[str, Any]] = {
+        "turn1_cold_prefix": {
+            "passed": t1_ok,
+            "http_status": t1["http_status"],
+            "prompt_tokens": t1["prompt_tokens"],
+            "cached_tokens": t1["cached_tokens"],
+            "completion_tokens": t1["completion_tokens"],
+            "ttft_ms": t1["ttft_ms"],
+            "error": t1.get("error"),
+            "detail": (
+                f"HTTP {t1['http_status']}, prompt={t1['prompt_tokens']} tok, "
+                f"cached={t1['cached_tokens']}, cold_ttft={t1['ttft_ms']:.2f} ms"
+                + (f" ({t1['error']})" if t1.get("error") else "")
+            ),
+        },
+        "turn2_warm_prefix_cache": {
+            "passed": t2_hit_ok,
+            "http_status": t2["http_status"],
+            "prompt_tokens": t2["prompt_tokens"],
+            "cached_tokens": t2["cached_tokens"],
+            "completion_tokens": t2["completion_tokens"],
+            "ttft_ms": t2["ttft_ms"],
+            "ttft_speedup_x": speedup,
+            "error": t2.get("error"),
+            "detail": (
+                f"HTTP {t2['http_status']}, prompt={t2['prompt_tokens']} tok, "
+                f"cached={t2['cached_tokens']} (required > 0), warm_ttft={t2['ttft_ms']:.2f} ms ({speedup:.2f}x vs cold)"
+                + (f" ({t2['error']})" if t2.get("error") else "")
+            ),
+        },
+        "turn3a_ancestor_subprefix": {
+            "passed": t3a_ok,
+            "http_status": r3a["http_status"],
+            "prompt_tokens": r3a["prompt_tokens"],
+            "cached_tokens": r3a["cached_tokens"],
+            "ttft_ms": r3a["ttft_ms"],
+            "error": r3a.get("error"),
+            "detail": (
+                f"HTTP {r3a['http_status']}, prompt={r3a['prompt_tokens']} tok, "
+                f"cached={r3a['cached_tokens']}, ttft={r3a['ttft_ms']:.2f} ms"
+                + (f" ({r3a['error']})" if r3a.get("error") else "")
+            ),
+        },
+        "turn3b_continuation_prefix": {
+            "passed": t3b_ok,
+            "http_status": r3b["http_status"],
+            "prompt_tokens": r3b["prompt_tokens"],
+            "cached_tokens": r3b["cached_tokens"],
+            "ttft_ms": r3b["ttft_ms"],
+            "error": r3b.get("error"),
+            "detail": (
+                f"HTTP {r3b['http_status']}, prompt={r3b['prompt_tokens']} tok, "
+                f"cached={r3b['cached_tokens']}, ttft={r3b['ttft_ms']:.2f} ms"
+                + (f" ({r3b['error']})" if r3b.get("error") else "")
+            ),
+        },
+        "turn3c_divergent_prefix": {
+            "passed": t3c_ok,
+            "http_status": r3c["http_status"],
+            "prompt_tokens": r3c["prompt_tokens"],
+            "cached_tokens": r3c["cached_tokens"],
+            "ttft_ms": r3c["ttft_ms"],
+            "error": r3c.get("error"),
+            "detail": (
+                f"HTTP {r3c['http_status']}, prompt={r3c['prompt_tokens']} tok, "
+                f"cached={r3c['cached_tokens']}, ttft={r3c['ttft_ms']:.2f} ms"
+                + (f" ({r3c['error']})" if r3c.get("error") else "")
+            ),
+        },
+        "turn4_unlimited_max_tokens": {
+            "passed": t4_ok,
+            "http_status": t4["http_status"],
+            "prompt_tokens": t4["prompt_tokens"],
+            "completion_tokens": t4_ctok,
+            "finish_reason": t4_fr,
+            "ttft_ms": t4["ttft_ms"],
+            "wall_ms": t4["wall_ms"],
+            "error": t4.get("error"),
+            "detail": (
+                f"HTTP {t4['http_status']}, completion_tokens={t4_ctok} (required > 256), "
+                f"finish_reason={t4_fr!r} (required 'stop')"
+                + (f" ({t4['error']})" if t4.get("error") else "")
+            ),
+        },
+    }
+
+    p4a_passed = all(bool(inv["pass"]) for inv in invariants.values()) and t1_ok and t3a_ok and t3b_ok and t3c_ok
+    elapsed_s = round(time.perf_counter() - t0, 3)
+
+    phase4a: Dict[str, Any] = {
+        "skipped": False,
+        "elapsed_s": elapsed_s,
+        "pass": p4a_passed,
+        "passed": p4a_passed,
+        "temperature": 0.7,
+        "top_p": 0.95,
+        "target_prefix_tokens": eff_prefix_tokens,
+        "actual_prefix_tokens": t1["prompt_tokens"],
+        "peak_turn_prompt_tokens": max((t["prompt_tokens"] for t in turns), default=0),
+        "cold_ttft_ms": t1["ttft_ms"],
+        "warm_ttft_ms": t2["ttft_ms"] if t2_hit_ok else None,
+        "warm_ttft_p50_ms": warm_ttft_p50,
+        "temp07_tokens_per_update_median": temp07_tpu,
+        "greedy_tokens_per_update_median": round(greedy_tokens_per_update, 4),
+        "temp07_vs_greedy_ratio": ratio_vs_greedy,
+        "swa_pool_errors": len(swa_pool_errors),
+        "turns": turns,
+        "swa_branch_checks": {
+            "ancestor": legacy_checks["turn3a_ancestor_subprefix"],
+            "continuation": legacy_checks["turn3b_continuation_prefix"],
+            "divergent": legacy_checks["turn3c_divergent_prefix"],
+        },
+        "invariants": invariants,
+        "before_counters": before_counters,
+        "after_counters": after_chat_counters,
+        "disk_dir_audit": {
+            "before": {"file_count": before_disk["file_count"], "total_bytes": before_disk["total_bytes"]},
+            "after": {"file_count": after_chat_disk["file_count"], "total_bytes": after_chat_disk["total_bytes"]},
+            "new_or_modified_files": new_or_mod_files,
+            "new_or_modified_bytes": new_or_mod_bytes,
+            "per_turn_events": disk_turn_events,
+        },
+        "learned_prefixes_audit": {
+            "path": str(eff_lp_path) if eff_lp_path is not None else None,
+            "before": before_lp,
+            "after": after_chat_lp,
+            "warm_turn_mtime_advances": lp_warm_advances,
+            "unpinned_warm_advances": lp_unpinned_warm_advances,
+        },
+        "warnings": warnings,
+        "detail": (
+            f"PASS (6-turn Hermes temp=0.7, peak={max((t['prompt_tokens'] for t in turns), default=0)}t, "
+            f"warm_ttft={warm_ttft_p50 if warm_ttft_p50 is not None else 0.0:.1f} ms, "
+            f"tok/upd={temp07_tpu:.2f}, ssd_writes={len(new_or_mod_files)}, ram_hits={ram_hits_delta})"
+            if p4a_passed
+            else f"FAIL ({', '.join(k for k, v in invariants.items() if not v['pass'])})"
+        ),
+    }
+    return phase4a, legacy_checks, completed_ok, errors
+
+
+def run_phase4b_long_ctx_decode(
+    client: HttpClient,
+    model: str,
+    arch: str,
+    world_size: int,
+    max_ctx: int,
+    chars_per_token: float,
+    seed: int,
+    burst_threshold_ms: float,
+    skip_phase4b: bool,
+    calibrated_read_gbps: float,
+    kv_bytes_per_tok_override: float,
+    kv_k_dtype: str = "q8",
+    kv_v_dtype: str = "q4",
+    strict_hardening: bool = False,
+    on_phase_change: Optional[Callable[[str], None]] = None,
+) -> Tuple[Dict[str, Any], int, List[str]]:
+    """Phase 4B: Long-context decode scaling curve (512 -> 8K -> 16K -> 32K [-> 48K])."""
+    if skip_phase4b:
+        return {
+            "skipped": True,
+            "reason": "--skip-phase4b",
+            "elapsed_s": 0.0,
+            "pass": True,
+            "passed": True,
+            "curve": [],
+            "detail": "skipped (--skip-phase4b)",
+        }, 0, []
+
+    if on_phase_change:
+        on_phase_change("phase4b_long_ctx")
+
+    t0 = time.perf_counter()
+    errors: List[str] = []
+    completed_ok = 0
+
+    candidate_lengths = [512, 8192, 16384, 32768]
+    if max_ctx >= 65536:
+        candidate_lengths.append(48000)
+
+    usable_lengths = [L for L in candidate_lengths if not (max_ctx > 0 and L > max_ctx - 512)]
+    if len(usable_lengths) < 2:
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        if strict_hardening:
+            msg = f"Phase 4B long-ctx decode requires >= 2 depths within n_ctx-512 (max_ctx={max_ctx})"
+            errors.append(msg)
+            return {
+                "skipped": False,
+                "elapsed_s": elapsed_s,
+                "pass": False,
+                "passed": False,
+                "max_ctx": max_ctx,
+                "curve": [],
+                "detail": msg,
+            }, 0, errors
+        return {
+            "skipped": True,
+            "reason": f"max_ctx={max_ctx} fits < 2 Phase 4B depths",
+            "elapsed_s": elapsed_s,
+            "pass": True,
+            "passed": True,
+            "max_ctx": max_ctx,
+            "curve": [],
+            "detail": f"skipped (max_ctx={max_ctx} fits < 2 Phase 4B depths)",
+        }, 0, []
+
+    kv_bpt, swa_bpt = estimate_kv_bytes_per_tok(
+        arch=arch,
+        kv_k=kv_k_dtype,
+        kv_v=kv_v_dtype,
+        world_size=world_size,
+        override_bpt=kv_bytes_per_tok_override,
+    )
+
+    curve: List[Dict[str, Any]] = []
+    for idx, target_len in enumerate(candidate_lengths):
+        if max_ctx > 0 and target_len > max_ctx - 512:
+            curve.append(
+                {
+                    "target_kv_tokens": target_len,
+                    "skipped": True,
+                    "reason": f"exceeds max_ctx {max_ctx} - 512",
+                }
+            )
+            continue
+
+        nonce = make_nonce()
+        wrapper_overhead = 115 if target_len >= 512 else 48
+        body_text = build_synthetic_document(
+            nonce=nonce,
+            target_tokens=max(64, target_len - wrapper_overhead),
+            chars_per_token=chars_per_token,
+            salt=f"p4b-lctx-{target_len}",
+        )
+        user_prompt = (
+            f"{body_text}\n\n"
+            "Write a clear 4-sentence technical summary of the subsystem invariants described above."
+        )
+        payload = _make_cold_chat_payload(
+            model=model,
+            nonce=nonce,
+            user_text=user_prompt,
+            max_tokens=64,
+            temperature=0.0,
+            seed=seed + 200 + idx,
+        )
+        rec = client.post_chat_stream(payload, burst_threshold_ms=burst_threshold_ms)
+        if rec["ok"]:
+            completed_ok += 1
+        else:
+            errors.append(f"Phase 4B long-ctx depth={target_len} failed: {rec.get('error')}")
+
+        dec_tps = float(rec.get("decode_tps") or 0.0)
+        ms_per_tok = round(1000.0 / dec_tps, 4) if dec_tps > 0.0 else 0.0
+        upd_p50 = float(rec.get("update_p50_ms") or 0.0)
+        step_p50 = upd_p50 if upd_p50 > 0.0 else ms_per_tok
+
+        curve.append(
+            {
+                "target_kv_tokens": target_len,
+                "kv_tokens": int(rec.get("prompt_tokens") or 0),
+                "skipped": False,
+                "ok": bool(rec["ok"]),
+                "http_status": int(rec["http_status"]),
+                "completion_tokens": int(rec.get("completion_tokens") or 0),
+                "ttft_ms": float(rec["ttft_ms"]),
+                "decode_tps": dec_tps,
+                "ms_per_tok": ms_per_tok,
+                "update_p50_ms": upd_p50,
+                "step_p50_ms": round(step_p50, 4),
+                "update_p99_ms": float(rec.get("update_p99_ms") or 0.0),
+                "tokens_per_update": float(rec.get("tokens_per_update") or 0.0),
+                "error": rec.get("error"),
+            }
+        )
+
+    eval_res = evaluate_long_ctx_decode_scaling(
+        curve=curve,
+        calibrated_read_gbps=calibrated_read_gbps,
+        kv_bytes_per_tok=kv_bpt,
+        swa_ramp_bytes_per_tok=swa_bpt,
+    )
+    if not eval_res["pass"]:
+        errors.append(f"Phase 4B long-context decode scaling failed: {eval_res['detail']}")
+
+    elapsed_s = round(time.perf_counter() - t0, 3)
+    phase4b: Dict[str, Any] = {
+        "skipped": False,
+        "elapsed_s": elapsed_s,
+        "max_ctx": max_ctx,
+        "calibrated_read_gbps": round(calibrated_read_gbps, 2),
+        "kv_bytes_per_tok": kv_bpt,
+        "swa_ramp_bytes_per_tok": swa_bpt,
+        "curve": curve,
+        **eval_res,
+    }
+    return phase4b, completed_ok, errors
+
+
+def run_phase4c_telemetry(
+    client: HttpClient,
+    expected_completed_requests: int,
+    cold_prefill_peak_tps: float,
+    strict_hardening: bool = False,
+    on_phase_change: Optional[Callable[[str], None]] = None,
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Phase 4C: Live semantic telemetry contract on /api/snapshot?history=1, /api/requests, /api/summary."""
+    if on_phase_change:
+        on_phase_change("phase4c_telemetry")
+
+    t0 = time.perf_counter()
+    errors: List[str] = []
+
+    st_snap, snap_doc, _ = client.get_json("/api/snapshot?history=1", timeout=10.0)
+    if st_snap != 200 or not isinstance(snap_doc, dict):
+        st_snap, snap_doc, _ = client.get_json("/api/snapshot", timeout=10.0)
+    snapshot = snap_doc if (st_snap == 200 and isinstance(snap_doc, dict)) else {}
+
+    st_req, req_raw, _ = client.get_json("/api/requests?limit=50", timeout=10.0)
+    requests_rows = _unwrap_json_list(req_raw) if st_req == 200 else None
+
+    st_sum, sum_doc, _ = client.get_json("/api/summary", timeout=10.0)
+    summary_doc = sum_doc if (st_sum == 200 and isinstance(sum_doc, dict)) else None
+
+    res = evaluate_phase4c_telemetry(
+        snapshot=snapshot,
+        requests_rows=requests_rows,
+        summary_doc=summary_doc,
+        expected_completed_requests=expected_completed_requests,
+        cold_prefill_peak_tps=cold_prefill_peak_tps,
+        strict_hardening=strict_hardening,
+    )
+    res["elapsed_s"] = round(time.perf_counter() - t0, 3)
+    res["http_statuses"] = {
+        "snapshot": st_snap,
+        "requests": st_req,
+        "summary": st_sum,
+    }
+    if not res["pass"]:
+        for k, inv in res.get("invariants", {}).items():
+            if not inv.get("pass", True):
+                errors.append(f"Phase 4C {k} failed: {inv.get('detail')}")
+        if not errors:
+            errors.append(f"Phase 4C telemetry failed: {res.get('detail')}")
+    return res, errors
+
+
 def run_phase4_guards(
     client: HttpClient,
     model: str,
@@ -2075,285 +3897,140 @@ def run_phase4_guards(
     burst_threshold_ms: float,
     no_phase4: bool,
     on_phase_change: Optional[Callable[[str], None]] = None,
-) -> Tuple[Dict[str, Any], List[str]]:
-    """Phase 4: Multi-turn prefix cache, >SWA window block-pool stability, and unlimited max_tokens guard."""
+    *,
+    arch: str = "unknown",
+    world_size: int = 1,
+    active_draft_n_max: int = 0,
+    greedy_tokens_per_update: float = 0.0,
+    cache_disk_dir: Optional[pathlib.Path] = None,
+    learned_prefixes_path: Optional[pathlib.Path] = None,
+    max_ctx_override: int = 0,
+    skip_phase4b: bool = False,
+    calibrated_read_gbps: float = 0.0,
+    kv_bytes_per_tok: float = 0.0,
+    kv_k_dtype: str = "q8",
+    kv_v_dtype: str = "q4",
+    strict_hardening: bool = False,
+    prior_completed_requests: int = 0,
+    cold_prefill_peak_tps: float = 0.0,
+    is_full_telemetry_server: bool = True,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], List[str]]:
+    """Orchestrate upgraded Phase 4 (4A Hermes Cache + 4B Long-Ctx Decode + 4C Live Telemetry)."""
+    _ = temperature
     if no_phase4:
-        return {
+        skipped_p4a: Dict[str, Any] = {
+            "skipped": True,
+            "elapsed_s": 0.0,
+            "pass": True,
+            "passed": True,
+            "invariants": {},
+            "detail": "skipped (--no-phase4)",
+        }
+        skipped_p4b: Dict[str, Any] = {
+            "skipped": True,
+            "elapsed_s": 0.0,
+            "pass": True,
+            "passed": True,
+            "curve": [],
+            "detail": "skipped (--no-phase4)",
+        }
+        skipped_p4c: Dict[str, Any] = {
+            "skipped": True,
+            "endpoints_available": False,
+            "elapsed_s": 0.0,
+            "pass": True,
+            "passed": True,
+            "invariants": {},
+            "detail": "skipped (--no-phase4)",
+        }
+        skipped_legacy: Dict[str, Any] = {
             "skipped": True,
             "elapsed_s": 0.0,
             "passed": True,
             "warm_ttft_ms": None,
             "checks": {},
-        }, []
-
-    if on_phase_change:
-        on_phase_change("phase4_guards")
+        }
+        return skipped_legacy, skipped_p4a, skipped_p4b, skipped_p4c, []
 
     t0 = time.perf_counter()
-    errors: List[str] = []
+    eff_max_ctx = max_ctx_override if max_ctx_override > 0 else max_model_len
 
-    # Auto-clamp shared prefix cleanly on small-context / tiny mock servers while
-    # staying strictly > 4096 SWA window on full-context servers (>= 8k ctx).
-    eff_prefix_tokens = max(128, int(target_prefix_tokens))
-    if max_model_len > 0:
-        max_safe = max(128, int((max_model_len - 512) * 0.72))
-        if eff_prefix_tokens > max_safe:
-            eff_prefix_tokens = max_safe
-
-    session_nonce = make_nonce()
-    shared_prefix = build_synthetic_document(
-        nonce=session_nonce,
-        target_tokens=eff_prefix_tokens,
+    phase4a, legacy_checks, p4a_ok_reqs, p4a_errs = run_phase4a_hermes_cache(
+        client=client,
+        model=model,
+        max_model_len=eff_max_ctx,
+        target_prefix_tokens=target_prefix_tokens,
         chars_per_token=chars_per_token,
-        salt="p4-shared",
-    )
-
-    def _chat_warm_payload(sys_text: str, user_text: str, max_tok: Optional[int], req_seed: int) -> Dict[str, Any]:
-        p: Dict[str, Any] = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": sys_text},
-                {"role": "user", "content": user_text},
-            ],
-            "temperature": float(temperature),
-            "seed": int(req_seed),
-            "stream": True,
-            "cache_prompt": True,
-        }
-        if max_tok is not None:
-            p["max_tokens"] = int(max_tok)
-        return p
-
-    checks: Dict[str, Dict[str, Any]] = {}
-
-    # 1. Turn 1 — Cold long shared prefix (~6,000 tok > 4096 SWA window)
-    r1 = client.post_chat_stream(
-        _chat_warm_payload(
-            shared_prefix,
-            "Based on Section 1 of the reference manual above, state two key invariants in two short sentences.",
-            max_tok=64,
-            req_seed=seed,
-        ),
+        seed=seed,
         burst_threshold_ms=burst_threshold_ms,
+        active_draft_n_max=active_draft_n_max,
+        greedy_tokens_per_update=greedy_tokens_per_update,
+        cache_disk_dir=cache_disk_dir,
+        learned_prefixes_path=learned_prefixes_path,
+        strict_hardening=strict_hardening,
+        is_full_telemetry_server=is_full_telemetry_server,
+        on_phase_change=on_phase_change,
     )
-    t1_ok = bool(r1["ok"] and r1["http_status"] == 200)
-    checks["turn1_cold_prefix"] = {
-        "passed": t1_ok,
-        "http_status": r1["http_status"],
-        "prompt_tokens": r1["prompt_tokens"],
-        "cached_tokens": r1["cached_tokens"],
-        "completion_tokens": r1["completion_tokens"],
-        "ttft_ms": r1["ttft_ms"],
-        "error": r1.get("error"),
-        "detail": (
-            f"HTTP {r1['http_status']}, prompt={r1['prompt_tokens']} tok, "
-            f"cached={r1['cached_tokens']}, cold_ttft={r1['ttft_ms']:.2f} ms"
-            + (f" ({r1['error']})" if r1.get("error") else "")
-        ),
-    }
-    if not t1_ok:
-        errors.append(f"Phase 4 turn1_cold_prefix failed: {r1.get('error')}")
 
-    # 2. Turn 2 — Repeated shared prefix (MUST hit prefix cache: cached_tokens > 0 + warm TTFT!)
-    r2 = client.post_chat_stream(
-        _chat_warm_payload(
-            shared_prefix,
-            "Based on Section 2 of the reference manual above, summarize the failure recovery check in two short sentences.",
-            max_tok=64,
-            req_seed=seed + 1,
-        ),
-        burst_threshold_ms=burst_threshold_ms,
-    )
-    t2_cache_hit = int(r2.get("cached_tokens") or 0) > 0
-    t2_ok = bool(r2["ok"] and r2["http_status"] == 200 and t2_cache_hit)
-    speedup = (
-        round(float(r1["ttft_ms"]) / float(r2["ttft_ms"]), 2)
-        if (float(r1.get("ttft_ms") or 0.0) > 0.0 and float(r2.get("ttft_ms") or 0.0) > 0.0)
-        else 0.0
-    )
-    checks["turn2_warm_prefix_cache"] = {
-        "passed": t2_ok,
-        "http_status": r2["http_status"],
-        "prompt_tokens": r2["prompt_tokens"],
-        "cached_tokens": r2["cached_tokens"],
-        "completion_tokens": r2["completion_tokens"],
-        "ttft_ms": r2["ttft_ms"],
-        "ttft_speedup_x": speedup,
-        "error": r2.get("error"),
-        "detail": (
-            f"HTTP {r2['http_status']}, prompt={r2['prompt_tokens']} tok, "
-            f"cached={r2['cached_tokens']} (required > 0), warm_ttft={r2['ttft_ms']:.2f} ms ({speedup:.2f}x vs cold)"
-            + (f" ({r2['error']})" if r2.get("error") else "")
-        ),
-    }
-    if not t2_ok:
-        reason = r2.get("error") or f"cached_tokens={r2['cached_tokens']} (expected > 0)"
-        errors.append(f"Phase 4 turn2_warm_prefix_cache failed: {reason}")
+    eff_bw = calibrated_read_gbps
+    if eff_bw <= 0.0:
+        eff_bw = (615.86 if sys.platform == "win32" else 782.64) * max(1, world_size)
 
-    # 3a. Ancestor sub-prefix (~2,000 tok = exact 1/3 prefix of shared_prefix)
-    ancestor_len = max(128, len(shared_prefix) // 3)
-    cut_nl = shared_prefix.rfind("\n", 0, ancestor_len)
-    ancestor_prefix = shared_prefix[: cut_nl + 1] if cut_nl > 64 else shared_prefix[:ancestor_len]
-    r3a = client.post_chat_stream(
-        _chat_warm_payload(
-            ancestor_prefix,
-            "State the primary goal of Section 1 in one sentence.",
-            max_tok=32,
-            req_seed=seed + 2,
-        ),
-        burst_threshold_ms=burst_threshold_ms,
-    )
-    t3a_ok = bool(r3a["ok"] and r3a["http_status"] == 200)
-    checks["turn3a_ancestor_subprefix"] = {
-        "passed": t3a_ok,
-        "http_status": r3a["http_status"],
-        "prompt_tokens": r3a["prompt_tokens"],
-        "cached_tokens": r3a["cached_tokens"],
-        "ttft_ms": r3a["ttft_ms"],
-        "error": r3a.get("error"),
-        "detail": (
-            f"HTTP {r3a['http_status']}, prompt={r3a['prompt_tokens']} tok, "
-            f"cached={r3a['cached_tokens']}, ttft={r3a['ttft_ms']:.2f} ms"
-            + (f" ({r3a['error']})" if r3a.get("error") else "")
-        ),
-    }
-    if not t3a_ok:
-        errors.append(f"Phase 4 turn3a_ancestor_subprefix failed (SWA/radix guard): {r3a.get('error')}")
-
-    # 3b. Continuation (~7,500 tok = shared_prefix + ~1,500 extra tokens)
-    cont_extra_tokens = max(64, eff_prefix_tokens // 4)
-    cont_addendum = build_synthetic_document(
-        nonce=session_nonce,
-        target_tokens=cont_extra_tokens,
+    phase4b, p4b_ok_reqs, p4b_errs = run_phase4b_long_ctx_decode(
+        client=client,
+        model=model,
+        arch=arch,
+        world_size=world_size,
+        max_ctx=eff_max_ctx,
         chars_per_token=chars_per_token,
-        salt="p4-cont",
-    )
-    continuation_prefix = f"{shared_prefix}\n{cont_addendum}"
-    r3b = client.post_chat_stream(
-        _chat_warm_payload(
-            continuation_prefix,
-            "Confirm that the appended addendum was processed in one short sentence.",
-            max_tok=32,
-            req_seed=seed + 3,
-        ),
+        seed=seed,
         burst_threshold_ms=burst_threshold_ms,
+        skip_phase4b=skip_phase4b,
+        calibrated_read_gbps=eff_bw,
+        kv_bytes_per_tok_override=kv_bytes_per_tok,
+        kv_k_dtype=kv_k_dtype,
+        kv_v_dtype=kv_v_dtype,
+        strict_hardening=strict_hardening,
+        on_phase_change=on_phase_change,
     )
-    t3b_ok = bool(r3b["ok"] and r3b["http_status"] == 200)
-    checks["turn3b_continuation_prefix"] = {
-        "passed": t3b_ok,
-        "http_status": r3b["http_status"],
-        "prompt_tokens": r3b["prompt_tokens"],
-        "cached_tokens": r3b["cached_tokens"],
-        "ttft_ms": r3b["ttft_ms"],
-        "error": r3b.get("error"),
-        "detail": (
-            f"HTTP {r3b['http_status']}, prompt={r3b['prompt_tokens']} tok, "
-            f"cached={r3b['cached_tokens']}, ttft={r3b['ttft_ms']:.2f} ms"
-            + (f" ({r3b['error']})" if r3b.get("error") else "")
-        ),
-    }
-    if not t3b_ok:
-        errors.append(f"Phase 4 turn3b_continuation_prefix failed (SWA/radix guard): {r3b.get('error')}")
 
-    # 3c. Divergent prompt (~5,000 tok = short shared head + brand-new body past SWA)
-    head_len = max(64, len(shared_prefix) // 12)
-    head_cut = shared_prefix.rfind("\n", 0, head_len)
-    shared_head = shared_prefix[: head_cut + 1] if head_cut > 32 else shared_prefix[:head_len]
-    div_body = build_synthetic_document(
-        nonce=make_nonce(),
-        target_tokens=max(96, int(eff_prefix_tokens * 0.75)),
-        chars_per_token=chars_per_token,
-        salt="p4-divergent",
+    total_expected_reqs = prior_completed_requests + p4a_ok_reqs + p4b_ok_reqs
+    phase4c, p4c_errs = run_phase4c_telemetry(
+        client=client,
+        expected_completed_requests=total_expected_reqs,
+        cold_prefill_peak_tps=cold_prefill_peak_tps,
+        strict_hardening=strict_hardening,
+        on_phase_change=on_phase_change,
     )
-    divergent_prefix = f"{shared_head}\n{div_body}"
-    r3c = client.post_chat_stream(
-        _chat_warm_payload(
-            divergent_prefix,
-            "Confirm that the divergent document branch was processed in one short sentence.",
-            max_tok=32,
-            req_seed=seed + 4,
-        ),
-        burst_threshold_ms=burst_threshold_ms,
-    )
-    t3c_ok = bool(r3c["ok"] and r3c["http_status"] == 200)
-    checks["turn3c_divergent_prefix"] = {
-        "passed": t3c_ok,
-        "http_status": r3c["http_status"],
-        "prompt_tokens": r3c["prompt_tokens"],
-        "cached_tokens": r3c["cached_tokens"],
-        "ttft_ms": r3c["ttft_ms"],
-        "error": r3c.get("error"),
-        "detail": (
-            f"HTTP {r3c['http_status']}, prompt={r3c['prompt_tokens']} tok, "
-            f"cached={r3c['cached_tokens']}, ttft={r3c['ttft_ms']:.2f} ms"
-            + (f" ({r3c['error']})" if r3c.get("error") else "")
-        ),
-    }
-    if not t3c_ok:
-        errors.append(f"Phase 4 turn3c_divergent_prefix failed (SWA/radix guard): {r3c.get('error')}")
 
-    # 4. Turn 4 — max_tokens OMITTED protocol guard (must produce > 256 tokens AND finish_reason == "stop")
-    t4_nonce = make_nonce()
-    t4_payload: Dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": f"Session {t4_nonce}. Be concise and direct; keep any reasoning brief and obey word budgets strictly.",
-            },
-            {
-                "role": "user",
-                "content": (
-                    f"[nonce={t4_nonce}] Write a concise 3-part technical overview "
-                    "(280 to 340 words total, strictly under 400 words) of paged KV caches and "
-                    "sliding-window attention: (1) block tables, (2) radix prefix reuse, and "
-                    "(3) bounded physical block reference counting. End immediately with a single "
-                    "sentence starting with 'Conclusion:'."
-                ),
-            },
-        ],
-        "temperature": float(temperature),
-        "seed": int(seed + 5),
-        "stream": True,
-        "cache_prompt": False,
-        # INTENTIONALLY OMITTING max_tokens / max_completion_tokens / n_predict!
+    checks = dict(legacy_checks)
+    checks["phase4a_hermes_cache"] = {
+        "passed": bool(phase4a["pass"]),
+        "detail": phase4a.get("detail", ""),
     }
-    r4 = client.post_chat_stream(t4_payload, burst_threshold_ms=burst_threshold_ms)
-    t4_ctok = int(r4.get("completion_tokens") or 0)
-    t4_fr = r4.get("finish_reason")
-    t4_ok = bool(r4["ok"] and r4["http_status"] == 200 and t4_ctok > 256 and t4_fr == "stop")
-    checks["turn4_unlimited_max_tokens"] = {
-        "passed": t4_ok,
-        "http_status": r4["http_status"],
-        "prompt_tokens": r4["prompt_tokens"],
-        "completion_tokens": t4_ctok,
-        "finish_reason": t4_fr,
-        "ttft_ms": r4["ttft_ms"],
-        "wall_ms": r4["wall_ms"],
-        "error": r4.get("error"),
-        "detail": (
-            f"HTTP {r4['http_status']}, completion_tokens={t4_ctok} (required > 256), "
-            f"finish_reason={t4_fr!r} (required 'stop')"
-            + (f" ({r4['error']})" if r4.get("error") else "")
-        ),
+    checks["phase4b_long_ctx_decode"] = {
+        "passed": bool(phase4b["pass"]),
+        "detail": phase4b.get("detail", ""),
     }
-    if not t4_ok:
-        reason = r4.get("error") or f"completion_tokens={t4_ctok}, finish_reason={t4_fr!r}"
-        errors.append(f"Phase 4 turn4_unlimited_max_tokens failed (256-tok truncation guard): {reason}")
+    checks["phase4c_telemetry"] = {
+        "passed": bool(phase4c["pass"]),
+        "detail": phase4c.get("detail", ""),
+    }
 
-    all_passed = all(bool(c["passed"]) for c in checks.values())
+    all_passed = bool(phase4a["pass"] and phase4b["pass"] and phase4c["pass"])
     elapsed_s = round(time.perf_counter() - t0, 3)
-    phase4 = {
+    phase4_legacy: Dict[str, Any] = {
         "skipped": False,
         "elapsed_s": elapsed_s,
-        "target_prefix_tokens": eff_prefix_tokens,
-        "actual_prefix_tokens": r1.get("prompt_tokens", 0),
-        "cold_ttft_ms": r1.get("ttft_ms"),
-        "warm_ttft_ms": r2.get("ttft_ms") if t2_ok else None,
+        "target_prefix_tokens": phase4a.get("target_prefix_tokens"),
+        "actual_prefix_tokens": phase4a.get("actual_prefix_tokens", 0),
+        "cold_ttft_ms": phase4a.get("cold_ttft_ms"),
+        "warm_ttft_ms": phase4a.get("warm_ttft_ms"),
         "passed": all_passed,
+        "pass": all_passed,
         "checks": checks,
     }
-    return phase4, errors
+    return phase4_legacy, phase4a, phase4b, phase4c, (p4a_errs + p4b_errs + p4c_errs)
 
 
 # ---------------------------------------------------------------------------
@@ -2482,10 +4159,14 @@ def compare_against_baseline(
 def format_terminal_summary(report: Dict[str, Any]) -> str:
     s = report["summary"]
     p0 = report["phase0_preflight"]
+    p0_drift = report.get("phase0_autopilot_drift", {})
     p1 = report["phase1_decode"]
     p2 = report["phase2_prefill"]
     p3 = report["phase3_concurrency"]
     p4 = report["phase4_guards"]
+    p4a = report.get("phase4a_hermes_cache", {})
+    p4b = report.get("phase4b_long_ctx_decode", {})
+    p4c = report.get("phase4c_telemetry", {})
     vram = report["os_vram_telemetry"]
 
     lines: List[str] = []
@@ -2496,6 +4177,9 @@ def format_terminal_summary(report: Dict[str, Any]) -> str:
         f"| wall={report['wall_time_s']:.1f}s"
     )
     lines.append("=" * 78)
+    if isinstance(p0_drift, dict) and not p0_drift.get("skipped", True):
+        lines.append(f"  Phase 0 Autopilot Drift: {p0_drift.get('detail', '')}")
+
     lines.append(
         f"  Decode (Phase 1, {p1['elapsed_s']:.1f}s): "
         f"weighted={s['weighted_decode_tps']:.2f} t/s | "
@@ -2538,6 +4222,21 @@ def format_terminal_summary(report: Dict[str, Any]) -> str:
             f"{'PASS' if p4['passed'] else 'FAIL'} | warm_ttft={w_str} (cached={t2_cached}t) | "
             f"unlimited_out={t4_ctok}t ({t4_fr})"
         )
+        if isinstance(p4a, dict) and not p4a.get("skipped"):
+            lines.append(f"    Phase 4A Hermes Cache ({p4a.get('elapsed_s', 0.0):.1f}s): {p4a.get('detail', '')}")
+        if isinstance(p4b, dict):
+            if p4b.get("skipped"):
+                lines.append(f"    Phase 4B Long-Ctx Decode: SKIPPED ({p4b.get('reason', '')})")
+            else:
+                lines.append(
+                    f"    Phase 4B Long-Ctx Decode ({p4b.get('elapsed_s', 0.0):.1f}s): "
+                    f"{'PASS' if p4b.get('pass') else 'FAIL'} | {p4b.get('detail', '')}"
+                )
+        if isinstance(p4c, dict):
+            if p4c.get("skipped"):
+                lines.append(f"    Phase 4C Live Telemetry: SKIPPED ({p4c.get('reason', '')})")
+            else:
+                lines.append(f"    Phase 4C Live Telemetry: {p4c.get('detail', '')}")
 
     spill = vram.get("wddm_shared_spill_mib")
     spill_str = f"{spill:.3f} MiB" if spill is not None else "n/a"
@@ -2571,9 +4270,13 @@ def format_terminal_summary(report: Dict[str, Any]) -> str:
 def format_markdown_summary(report: Dict[str, Any]) -> str:
     s = report["summary"]
     p0 = report["phase0_preflight"]
+    p0_drift = report.get("phase0_autopilot_drift", {})
     p1 = report["phase1_decode"]
     p3 = report["phase3_concurrency"]
     p4 = report["phase4_guards"]
+    p4a = report.get("phase4a_hermes_cache", {})
+    p4b = report.get("phase4b_long_ctx_decode", {})
+    p4c = report.get("phase4c_telemetry", {})
     vram = report["os_vram_telemetry"]
 
     md: List[str] = [
@@ -2603,8 +4306,16 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
         md.append(f"| Concurrency (`N={p3['concurrency']}`) Aggregate Decode | `{p3['aggregate_decode_tps']:.2f} tok/s` |")
     if vram.get("wddm_shared_spill_mib") is not None:
         md.append(f"| WDDM Shared Spill | `{vram['wddm_shared_spill_mib']:.3f} MiB` |")
+    if isinstance(p0_drift, dict) and not p0_drift.get("skipped", True):
+        md.append(f"| Phase 0 Autopilot VRAM Drift | `{'PASS' if p0_drift.get('pass') else 'FAIL'}` (`{p0_drift.get('drift_mib')} MiB` / `{p0_drift.get('drift_pct')}%`) |")
     md.append(f"| Cold Cache Violations | `{s['cold_cache_violations']}` |")
     md.append(f"| Phase 4 SWA/Cache/Protocol Guard | `{'PASS' if p4.get('passed') else 'FAIL'}` |")
+    if isinstance(p4a, dict) and not p4a.get("skipped"):
+        md.append(f"| Phase 4A Hermes Multi-Turn Cache | `{'PASS' if p4a.get('pass') else 'FAIL'}` |")
+    if isinstance(p4b, dict) and not p4b.get("skipped"):
+        md.append(f"| Phase 4B Long-Ctx Decode Scaling | `{'PASS' if p4b.get('pass') else 'FAIL'}` (`delta={p4b.get('delta_ms')} ms`) |")
+    if isinstance(p4c, dict) and not p4c.get("skipped"):
+        md.append(f"| Phase 4C Live Semantic Telemetry | `{'PASS' if p4c.get('pass') else 'FAIL'}` |")
 
     md.extend(["", "## Phase 1 Per-Category Breakdown", "", "| Category | Weight | Decode tok/s | Update p50 ms | Update p99 ms | tok/upd | Cold TTFT ms |", "|---|---:|---:|---:|---:|---:|---:|"])
     for cat, cm in p1["categories"].items():
@@ -2653,13 +4364,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--url", default="http://127.0.0.1:9931", help="Target valinor-server base URL")
     p.add_argument("--api-key", default="", help="Optional Bearer API key")
-    p.add_argument("--model", default="", help="Optional model ID override (auto-discovered via /v1/models)")
+    p.add_argument(
+        "--model",
+        default="",
+        help="Optional model ID override OR model GGUF path for Phase 0 --valinor-auto-dry-run",
+    )
     p.add_argument("--out", type=pathlib.Path, default=None, help="Output JSON report path")
     p.add_argument("--markdown-out", type=pathlib.Path, default=None, help="Optional Markdown summary path")
     p.add_argument("--baseline", type=pathlib.Path, default=None, help="Optional baseline JSON for regression gate")
-    p.add_argument("--server-exe", type=pathlib.Path, default=None, help="Optional valinor-server binary for SHA-256 & dry-run check")
+    p.add_argument(
+        "--server-exe",
+        "--server-bin",
+        dest="server_exe",
+        type=pathlib.Path,
+        default=None,
+        help="Optional valinor-server binary for SHA-256 & Phase 0 dry-run VRAM drift check",
+    )
     p.add_argument("--model-path", type=pathlib.Path, default=None, help="Optional model GGUF path for --valinor-auto-dry-run --json")
-    p.add_argument("--draft-path", type=pathlib.Path, default=None, help="Optional draft GGUF path for --valinor-auto-dry-run --json")
+    p.add_argument(
+        "--draft-path",
+        "--draft",
+        dest="draft_path",
+        type=pathlib.Path,
+        default=None,
+        help="Optional draft GGUF path for --valinor-auto-dry-run --json",
+    )
+    p.add_argument("--mmproj", type=pathlib.Path, default=None, help="Optional vision mmproj GGUF path for Phase 0 dry-run")
+    p.add_argument("--dry-run-json", type=pathlib.Path, default=None, help="Optional pre-generated --valinor-auto-dry-run --json file for Phase 0 drift check")
+    p.add_argument("--skip-phase0", action="store_true", help="Skip Phase 0 Autopilot-vs-Actual VRAM drift check")
+    p.add_argument("--kv-k", default="", help="Optional KV K dtype passthrough for Phase 0 dry-run & Phase 4B KV byte estimation")
+    p.add_argument("--kv-v", default="", help="Optional KV V dtype passthrough for Phase 0 dry-run & Phase 4B KV byte estimation")
 
     p.add_argument("--passes", type=int, default=2, help="Measured passes per Phase 1 category (default: 2)")
     p.add_argument("--warmup", type=int, default=1, help="Short warmup requests before Phase 1 (default: 1)")
@@ -2674,8 +4408,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--concurrency", default="8", help="Phase 3 concurrent stream count or 'auto' (default: 8)")
     p.add_argument("--no-concurrency", action="store_true", help="Skip Phase 3 concurrency burst")
-    p.add_argument("--no-phase4", action="store_true", help="Skip Phase 4 prefix cache, SWA & unlimited max_tokens guard")
-    p.add_argument("--phase4-prefix-tokens", type=int, default=6000, help="Phase 4 shared prefix token target (default: 6000)")
+    p.add_argument("--no-phase4", action="store_true", help="Skip Phase 4 (4A/4B/4C) cache, long-ctx & telemetry guards")
+    p.add_argument("--phase4-prefix-tokens", type=int, default=6000, help="Phase 4A shared prefix token target (default: 6000)")
+    p.add_argument("--cache-disk-dir", type=pathlib.Path, default=None, help="Server .valkv disk cache directory for Phase 4A SSD write-storm audit")
+    p.add_argument("--learned-prefixes-path", type=pathlib.Path, default=None, help="Server learned-prefixes.json path for Phase 4A compactness & stall audit")
+    p.add_argument("--max-ctx", type=int, default=0, help="Optional server context cap override for Phase 0 dry-run & Phase 4B depths")
+    p.add_argument("--skip-phase4b", action="store_true", help="Skip Phase 4B long-context decode scaling curve")
+    p.add_argument("--calibrated-read-gbps", type=float, default=0.0, help="Calibrated sustained VRAM read BW (GB/s) for Phase 4B physical KV read model")
+    p.add_argument("--kv-bytes-per-tok", type=float, default=0.0, help="Override full-attention KV bytes per token for Phase 4B physical KV read model")
+    p.add_argument("--strict-hardening", action="store_true", help="Fail if telemetry endpoints or multi-turn/long-ctx capabilities are absent")
 
     p.add_argument("--check-wddm-spill", action="store_true", help="Enforce Windows WDDM Shared spill <= 0.1 MiB & DXGI LocalBudget")
     p.add_argument("--server-pid", type=int, default=None, help="Optional Windows valinor-server PID override")
@@ -2696,16 +4437,30 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     client = HttpClient(args.url, api_key=args.api_key, timeout=args.timeout)
 
     all_failures: List[str] = []
+    model_id_override, resolved_model_path = _resolve_model_args(args.model, args.model_path)
 
-    # Phase 0: Pre-flight & Provenance
-    phase0, p0_errs = run_phase0_preflight(
+    # Phase 0: Pre-flight, Provenance & Autopilot-vs-Actual VRAM Drift Check
+    phase0, phase0_drift, p0_errs = run_phase0_preflight(
         client=client,
-        model_override=(args.model.strip() or None),
+        model_override=model_id_override,
         server_exe=args.server_exe,
-        model_path=args.model_path,
+        model_path=resolved_model_path,
         draft_path=args.draft_path,
+        mmproj_path=args.mmproj,
+        dry_run_json_path=args.dry_run_json,
+        skip_phase0=bool(args.skip_phase0),
+        max_ctx_override=int(args.max_ctx or 0),
+        kv_k_override=str(args.kv_k or "").strip(),
+        kv_v_override=str(args.kv_v or "").strip(),
     )
     all_failures.extend(p0_errs)
+
+    # Detect whether server exposes full Valinor telemetry endpoints (/api/requests or rich /api/snapshot)
+    preflight_snap = phase0.get("snapshot") if isinstance(phase0.get("snapshot"), dict) else {}
+    req_probe_st, _, _ = client.get_json("/api/requests?limit=1", timeout=5.0)
+    is_full_telemetry_server = (req_probe_st == 200) or any(
+        k in preflight_snap for k in ("history", "metrics", "last")
+    )
 
     # Start background OS/VRAM observer after Phase 0 confirms server is up
     observer = OsVramObserver(
@@ -2721,6 +4476,20 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     model_id = phase0["model"]
     max_model_len = int(phase0.get("max_model_len") or 0)
     detected_slots = int(phase0.get("slot_count") or 1)
+    dry_run_plan = phase0.get("autopilot_dry_run") if isinstance(phase0.get("autopilot_dry_run"), dict) else {}
+
+    eff_read_gbps = float(args.calibrated_read_gbps or 0.0)
+    if eff_read_gbps <= 0.0 and isinstance(dry_run_plan.get("ranks"), list) and dry_run_plan["ranks"]:
+        bw_sum = sum(
+            float(_finite_float(r.get("bandwidth_gbps")) or 0.0)
+            for r in dry_run_plan["ranks"]
+            if isinstance(r, dict)
+        )
+        if bw_sum > 0.0:
+            eff_read_gbps = bw_sum
+
+    eff_kv_k = str(args.kv_k or "").strip() or str(dry_run_plan.get("kv_k_dtype") or "q8")
+    eff_kv_v = str(args.kv_v or "").strip() or str(dry_run_plan.get("kv_v_dtype") or "q4")
 
     try:
         # Phase 1: Single-Stream HTTP/SSE Decode
@@ -2766,8 +4535,39 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         )
         all_failures.extend(p3_errs)
 
-        # Phase 4: Multi-Turn Prefix Cache, SWA & Protocol Guard
-        phase4, p4_errs = run_phase4_guards(
+        # Count completed requests & cold prefill peak ahead of Phase 4C
+        p1_ok_count = sum(1 for r in phase1.get("warmup_records", []) if r.get("ok")) + sum(
+            1 for recs in single_stream.values() for r in recs if r.get("ok")
+        )
+        p2_ok_count = (1 if (phase2.get("warmup") and int(phase2["warmup"].get("prompt_tokens") or 0) > 0) else 0) + sum(
+            int(e.get("runs") or 0) for e in prefill_list if not e.get("skipped")
+        )
+        p3_ok_count = int(phase3.get("ok_streams") or 0) if not phase3.get("skipped") else 0
+
+        cold_pf_candidates: List[float] = []
+        for entry in prefill_list:
+            if entry.get("skipped"):
+                continue
+            for v in entry.get("pp_tps", []):
+                fv = _finite_float(v)
+                if fv is not None and fv > 0.0:
+                    cold_pf_candidates.append(fv)
+            for v in entry.get("server_prompt_per_second", []):
+                fv = _finite_float(v)
+                if fv is not None and fv > 0.0:
+                    cold_pf_candidates.append(fv)
+        if not cold_pf_candidates:
+            for recs in single_stream.values():
+                for r in recs:
+                    if r.get("ok"):
+                        for k in ("server_pp_tps", "pp_tps"):
+                            fv = _finite_float(r.get(k))
+                            if fv is not None and fv > 0.0:
+                                cold_pf_candidates.append(fv)
+        cold_prefill_peak_tps = max(cold_pf_candidates) if cold_pf_candidates else 0.0
+
+        # Phase 4: 4A (Hermes Multi-Turn Cache) + 4B (Long-Ctx Decode) + 4C (Live Telemetry)
+        phase4, phase4a, phase4b, phase4c, p4_errs = run_phase4_guards(
             client=client,
             model=model_id,
             max_model_len=max_model_len,
@@ -2778,6 +4578,22 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             burst_threshold_ms=args.burst_threshold_ms,
             no_phase4=bool(args.no_phase4),
             on_phase_change=observer.set_phase,
+            arch=str(phase0.get("arch") or "unknown"),
+            world_size=int(phase0.get("world_size") or 1),
+            active_draft_n_max=int(phase0.get("active_draft_n_max") or 0),
+            greedy_tokens_per_update=float(phase1.get("tokens_per_update_median") or 0.0),
+            cache_disk_dir=args.cache_disk_dir,
+            learned_prefixes_path=args.learned_prefixes_path,
+            max_ctx_override=int(args.max_ctx or 0),
+            skip_phase4b=bool(args.skip_phase4b),
+            calibrated_read_gbps=eff_read_gbps,
+            kv_bytes_per_tok=float(args.kv_bytes_per_tok or 0.0),
+            kv_k_dtype=eff_kv_k,
+            kv_v_dtype=eff_kv_v,
+            strict_hardening=bool(args.strict_hardening),
+            prior_completed_requests=(p1_ok_count + p2_ok_count + p3_ok_count),
+            cold_prefill_peak_tps=cold_prefill_peak_tps,
+            is_full_telemetry_server=is_full_telemetry_server,
         )
         all_failures.extend(p4_errs)
     finally:
@@ -2789,6 +4605,34 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     total_cold_cache_violations = int(phase1.get("cold_cache_violations", 0)) + int(
         phase2.get("cold_cache_violations", 0)
     )
+
+    hardening_gates = {
+        "phase0_autopilot_drift": bool(phase0_drift.get("pass", True)),
+        "phase4a_hermes_cache": bool(phase4a.get("pass", True)),
+        "phase4b_long_ctx_decode": bool(phase4b.get("pass", True)),
+        "phase4c_telemetry": bool(phase4c.get("pass", True)),
+    }
+    failed_hardening_gates = [k for k, ok in hardening_gates.items() if not ok]
+    hardening_summary: Dict[str, Any] = {
+        "strict_hardening": bool(args.strict_hardening),
+        "phase0_autopilot_drift_passed": hardening_gates["phase0_autopilot_drift"],
+        "phase4a_hermes_cache_passed": hardening_gates["phase4a_hermes_cache"],
+        "phase4b_long_ctx_decode_passed": hardening_gates["phase4b_long_ctx_decode"],
+        "phase4c_telemetry_passed": hardening_gates["phase4c_telemetry"],
+        "all_hardening_passed": len(failed_hardening_gates) == 0,
+        "failed_gates": failed_hardening_gates,
+    }
+
+    phase4_agentic: Dict[str, Any] = {
+        "skipped": bool(phase4.get("skipped", False)),
+        "pass": bool(phase4.get("passed", True)),
+        "passed": bool(phase4.get("passed", True)),
+        "warm_ttft_ms": phase4.get("warm_ttft_ms"),
+        "phase4a_passed": bool(phase4a.get("pass", True)),
+        "phase4b_passed": bool(phase4b.get("pass", True)),
+        "phase4c_passed": bool(phase4c.get("pass", True)),
+        "checks": phase4.get("checks", {}),
+    }
 
     summary: Dict[str, Any] = {
         "weighted_decode_tps": phase1["weighted_decode_tps"],
@@ -2804,6 +4648,13 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         "dxgi_local_budget_mib": os_vram.get("dxgi_local_budget_mib"),
         "cold_cache_violations": total_cold_cache_violations,
         "phase4_passed": bool(phase4.get("passed", True)),
+        "phase0_autopilot_drift_passed": bool(phase0_drift.get("pass", True)),
+        "autopilot_vram_drift_mib": phase0_drift.get("drift_mib"),
+        "phase4a_passed": bool(phase4a.get("pass", True)),
+        "phase4b_passed": bool(phase4b.get("pass", True)),
+        "long_ctx_decode_delta_ms": phase4b.get("delta_ms"),
+        "phase4c_passed": bool(phase4c.get("pass", True)),
+        "hardening_passed": hardening_summary["all_hardening_passed"],
     }
     for entry in prefill_list:
         if not entry.get("skipped") and entry.get("summary_key"):
@@ -2833,6 +4684,11 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             "detail": "ok" if not p0_errs else "; ".join(p0_errs),
         },
         {
+            "name": "phase0_autopilot_drift",
+            "passed": bool(phase0_drift.get("pass", True)),
+            "detail": phase0_drift.get("detail") or phase0_drift.get("reason", "skipped"),
+        },
+        {
             "name": "cold_cache_hygiene",
             "passed": total_cold_cache_violations == 0,
             "detail": f"cold_cache_violations={total_cold_cache_violations} (required 0)",
@@ -2841,6 +4697,21 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             "name": "phase4_swa_cache_protocol",
             "passed": bool(phase4.get("passed", True)),
             "detail": "skipped" if phase4.get("skipped") else ("PASS" if phase4.get("passed") else "; ".join(p4_errs)),
+        },
+        {
+            "name": "phase4a_hermes_cache",
+            "passed": bool(phase4a.get("pass", True)),
+            "detail": phase4a.get("detail", ""),
+        },
+        {
+            "name": "phase4b_long_ctx_decode",
+            "passed": bool(phase4b.get("pass", True)),
+            "detail": phase4b.get("detail", ""),
+        },
+        {
+            "name": "phase4c_telemetry",
+            "passed": bool(phase4c.get("pass", True)),
+            "detail": phase4c.get("detail", ""),
         },
         {
             "name": "os_vram_wddm_spill",
@@ -2890,6 +4761,10 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             "concurrency": args.concurrency,
             "concurrency_skipped": bool(phase3.get("skipped")),
             "phase4_enabled": not args.no_phase4,
+            "phase4b_enabled": (not args.no_phase4) and (not args.skip_phase4b),
+            "strict_hardening": bool(args.strict_hardening),
+            "cache_disk_dir": str(args.cache_disk_dir) if args.cache_disk_dir is not None else None,
+            "learned_prefixes_path": str(args.learned_prefixes_path) if args.learned_prefixes_path is not None else None,
             "check_wddm_spill": bool(args.check_wddm_spill),
             "weights": dict(CATEGORY_WEIGHTS),
             "thresholds": {
@@ -2901,6 +4776,7 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             },
         },
         "phase0_preflight": phase0,
+        "phase0_autopilot_drift": phase0_drift,
         "summary": summary,
         "single_stream": single_stream,
         "phase1_decode": phase1,
@@ -2908,6 +4784,11 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         "phase2_prefill": phase2,
         "phase3_concurrency": phase3,
         "phase4_guards": phase4,
+        "phase4_agentic": phase4_agentic,
+        "phase4a_hermes_cache": phase4a,
+        "phase4b_long_ctx_decode": phase4b,
+        "phase4c_telemetry": phase4c,
+        "hardening_summary": hardening_summary,
         "os_vram_telemetry": os_vram,
         "guards": guards,
         "baseline_comparison": baseline_cmp,
