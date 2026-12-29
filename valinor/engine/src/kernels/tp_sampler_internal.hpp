@@ -36,6 +36,8 @@ namespace valinor::engine::kernels::detail {
     const runtime::HipStream& stream,
     const BatchSampleParams& params);
 
+[[nodiscard]] core::Status hip_preload_tp_sampler_module(const runtime::HipStream& stream);
+
 #endif
 
 } // namespace valinor::engine::kernels::detail

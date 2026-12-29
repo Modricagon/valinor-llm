@@ -235,4 +235,18 @@ core::Status launch_gpu_batch_sample(
 #endif
 }
 
+core::Status preload_tp_sampler_module(const runtime::HipStream& stream) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "preload_tp_sampler_module: invalid HipStream");
+    }
+    return detail::hip_preload_tp_sampler_module(stream);
+#else
+    (void)stream;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "preload_tp_sampler_module requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 } // namespace valinor::engine::kernels

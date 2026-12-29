@@ -416,4 +416,23 @@ core::Status hip_launch_kv_copy_block_partial(
     return check_hip_aux("k_kv_copy_block_partial");
 }
 
+namespace {
+__launch_bounds__(32)
+__global__ void k_tu_preload_fa2_aux_nop() {}
+} // namespace
+
+core::Status hip_preload_paged_fa2_aux(const runtime::HipStream& stream) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_tu_preload_fa2_aux_nop,
+        dim3(1u, 1u, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle());
+    return check_hip_aux("k_tu_preload_fa2_aux_nop");
+}
+
 } // namespace valinor::engine::kernels::detail

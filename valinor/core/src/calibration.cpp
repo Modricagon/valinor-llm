@@ -154,6 +154,9 @@ std::string serialize_calibration_json(const HardwareCalibration& cal) {
             {"arch", std::string(gpu_arch_name(g.arch))},
             {"gfx_target_version", g.gfx_target_version},
             {"gddr_bandwidth_gbps", g.gddr_bandwidth_gbps},
+            {"read_only_512_mib_gbps", g.read_only_512_mib_gbps},
+            {"d2d_copy_512_mib_gbps", g.d2d_copy_512_mib_gbps},
+            {"pcie_h2d_224_mib_gbps", g.pcie_h2d_224_mib_gbps},
             {"p2p_bandwidth_gbps", g.p2p_bandwidth_gbps},
             {"p2p_supported", g.p2p_supported},
             {"measured_on_gpu", g.measured_on_gpu},
@@ -197,13 +200,16 @@ Result<HardwareCalibration> deserialize_calibration_json(std::string_view json_t
                 return Status::Error(ErrorCode::CorruptFormat, "invalid GPU entry in calibration JSON");
             }
             GpuCalibration g;
-            g.rocm_ordinal        = item.value("rocm_ordinal", 0);
-            g.arch                = parse_gpu_arch_name(item.value("arch", std::string("unknown")));
-            g.gfx_target_version  = item.value("gfx_target_version", uint32_t{0});
-            g.gddr_bandwidth_gbps = item.value("gddr_bandwidth_gbps", 0.0);
-            g.p2p_bandwidth_gbps  = item.value("p2p_bandwidth_gbps", 0.0);
-            g.p2p_supported       = item.value("p2p_supported", false);
-            g.measured_on_gpu     = item.value("measured_on_gpu", false);
+            g.rocm_ordinal           = item.value("rocm_ordinal", 0);
+            g.arch                   = parse_gpu_arch_name(item.value("arch", std::string("unknown")));
+            g.gfx_target_version     = item.value("gfx_target_version", uint32_t{0});
+            g.gddr_bandwidth_gbps    = item.value("gddr_bandwidth_gbps", 0.0);
+            g.read_only_512_mib_gbps = item.value("read_only_512_mib_gbps", 0.0);
+            g.d2d_copy_512_mib_gbps  = item.value("d2d_copy_512_mib_gbps", 0.0);
+            g.pcie_h2d_224_mib_gbps  = item.value("pcie_h2d_224_mib_gbps", 0.0);
+            g.p2p_bandwidth_gbps     = item.value("p2p_bandwidth_gbps", 0.0);
+            g.p2p_supported          = item.value("p2p_supported", false);
+            g.measured_on_gpu        = item.value("measured_on_gpu", false);
             cal.gpus.push_back(g);
         }
     }

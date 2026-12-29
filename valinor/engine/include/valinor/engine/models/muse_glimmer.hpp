@@ -12,6 +12,7 @@
 #include "valinor/engine/runtime/graph_cache.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -112,6 +113,10 @@ public:
     [[nodiscard]] bench::RooflineProfiler&       roofline_profiler() noexcept { return roofline_profiler_; }
     [[nodiscard]] const bench::RooflineProfiler& roofline_profiler() const noexcept { return roofline_profiler_; }
     void reset_roofline_profile() noexcept override { roofline_profiler_.reset(); }
+    void set_dma_timing_enabled(bool enabled) noexcept { dma_timing_enabled_ = enabled; }
+    [[nodiscard]] bool dma_timing_enabled() const noexcept { return dma_timing_enabled_; }
+    void reset_dma_timing() noexcept;
+    void flush_dma_timing(bool wait_all = false) noexcept;
     [[nodiscard]] std::optional<bench::RooflineSnapshot> roofline_snapshot() const override {
         const auto snap = roofline_profiler_.snapshot();
         if (snap.enabled || snap.total_ms > 0.0) {
@@ -382,6 +387,30 @@ private:
         std::array<runtime::HipEvent, 2>        dma_done_events_{};
         std::array<runtime::HipEvent, 2>        compute_done_events_{};
         std::array<bool, 2>                     staging_slot_busy_{false, false};
+        struct DmaTimingSlot {
+            std::atomic<int64_t> start_ns{0};
+            std::atomic<int64_t> end_ns{0};
+            uint64_t             bytes  = 0u;
+            bool                 is_fc  = false;
+            bool                 active = false;
+        };
+        static constexpr size_t                 kMaxDmaTimingSlots  = 64u;
+        static constexpr uint32_t               kMaxDenseSyncSlots  = 16u;
+        struct alignas(64) DenseStreamSync {
+            alignas(64) uint64_t comp_done[kMaxDenseSyncSlots]{};
+            alignas(64) uint64_t dma_done_host[kMaxDenseSyncSlots]{};
+            alignas(64) uint64_t seq_copy_src[kMaxDenseSyncSlots]{};
+            alignas(64) uint64_t target_seq = 0u;
+        };
+        std::unique_ptr<DmaTimingSlot[]>        dma_timing_slots_{};
+        size_t                                  dma_timing_cursor_   = 0u;
+        runtime::HipPinnedBuffer                dense_sync_pinned_{};
+        runtime::HipDeviceBuffer                dma_done_dev_buf_{};
+        uint64_t*                               dma_done_dev_        = nullptr;
+        uint64_t                                dense_sync_seq_      = 0u;
+        uint64_t                                prefetched_dense_seq_ = 0u;
+        uint64_t                                fc_staged_dense_seq_  = 0u;
+        uint32_t                                fc_staged_dense_slot_ = 0u;
         runtime::DynamicLease                   staging_lease_{};
         uint32_t                                staging_slots_               = 0u; // 0 = direct mapped, 1 = 1-slot, 2 = 2-slot ping-pong
         uint64_t                                staging_slot_stride_         = 0u;
@@ -508,8 +537,17 @@ private:
     [[nodiscard]] bool         use_async_staging_for_decode() const noexcept;
     void                       ensure_staging_lease(RankState& rs, bool for_decode = false) noexcept;
     void                       release_staging_lease(RankState& rs) noexcept;
-    [[nodiscard]] core::Status enqueue_overflow_ffn_h2d(RankState& rs, const OverflowFfnMeta& meta, uint32_t slot);
+    [[nodiscard]] core::Status enqueue_overflow_ffn_h2d(
+        RankState& rs,
+        const OverflowFfnMeta& meta,
+        uint32_t slot,
+        uint64_t dense_signal_seq = 0u,
+        uint32_t dense_signal_idx = 0u,
+        bool wait_compute_event = true,
+        bool record_done_event = true);
     [[nodiscard]] core::Status pre_prefetch_overflow_ffn_for_decode(RankState& rs);
+    static void                dma_timing_start_cb(void* user_data) noexcept;
+    static void                dma_timing_end_cb(void* user_data) noexcept;
 
     [[nodiscard]] core::Status gather_full_logits_from_ranks(uint32_t T_lm);
     [[nodiscard]] core::Status apply_kv_cow_copies(std::span<const kv::BlockCopyOp> copies);
@@ -576,6 +614,13 @@ private:
     uint64_t                                    kv_compact_launches_       = 0;
     uint64_t                                    dense_stream_h2d_bytes_    = 0;
     uint64_t                                    dense_stream_h2d_transfers_ = 0;
+    bool                                        dma_timing_enabled_        = false;
+    uint64_t                                    dma_timed_ffn_transfers_   = 0;
+    uint64_t                                    dma_timed_ffn_bytes_       = 0;
+    double                                      dma_timed_ffn_ms_          = 0.0;
+    uint64_t                                    dma_timed_fc_transfers_    = 0;
+    uint64_t                                    dma_timed_fc_bytes_        = 0;
+    double                                      dma_timed_fc_ms_           = 0.0;
     uint64_t                                    prefill_taps_skipped_chunks_ = 0;
     uint64_t                                    ubatch_fit_invocations_    = 0;
     uint32_t                                    last_prefill_nkv_bucket_   = 0;

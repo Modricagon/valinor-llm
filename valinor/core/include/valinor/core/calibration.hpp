@@ -13,13 +13,16 @@
 namespace valinor::core {
 
 struct GpuCalibration {
-    int      rocm_ordinal        = 0;
-    GpuArch  arch                = GpuArch::Unknown;
-    uint32_t gfx_target_version  = 0;
-    double   gddr_bandwidth_gbps = 0.0;
-    double   p2p_bandwidth_gbps  = 0.0;
-    bool     p2p_supported       = false;
-    bool     measured_on_gpu     = false;
+    int      rocm_ordinal           = 0;
+    GpuArch  arch                   = GpuArch::Unknown;
+    uint32_t gfx_target_version     = 0;
+    double   gddr_bandwidth_gbps    = 0.0;
+    double   p2p_bandwidth_gbps     = 0.0;
+    bool     p2p_supported          = false;
+    bool     measured_on_gpu        = false;
+    double   read_only_512_mib_gbps = 0.0;
+    double   d2d_copy_512_mib_gbps  = 0.0;
+    double   pcie_h2d_224_mib_gbps  = 0.0;
 };
 
 struct HardwareCalibration {

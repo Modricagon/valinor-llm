@@ -59,6 +59,16 @@ namespace valinor::engine::kernels::detail {
     const runtime::StepParams* step_params_dev,
     uint32_t phase_id);
 
+[[nodiscard]] core::Status hip_launch_dense_stream_wait_dma(
+    const runtime::HipStream& stream,
+    const uint64_t* dma_done_dev,
+    const uint64_t* target_seq_dev);
+
+[[nodiscard]] core::Status hip_launch_dense_stream_signal_compute(
+    const runtime::HipStream& stream,
+    uint64_t* comp_done_dev,
+    const uint64_t* target_seq_dev);
+
 [[nodiscard]] core::Status hip_launch_logit_scale_softcap(
     const runtime::HipStream& stream,
     float* logits_f32,
@@ -78,6 +88,8 @@ namespace valinor::engine::kernels::detail {
 [[nodiscard]] core::Status hip_launch_loop_iter_condition(
     const runtime::HipStream& stream,
     const LoopIterConditionParams& params);
+
+[[nodiscard]] core::Status hip_preload_fused_ops_module(const runtime::HipStream& stream);
 
 #endif
 

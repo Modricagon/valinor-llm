@@ -87,10 +87,14 @@ struct GemmPeerPushF16 {
 // Epilogue symmetric per-32 Q8 quantize + 128-bit coalesced BAR1 peer push for T > 128 TP=2 prefill
 // (W_o, W_down): eliminates 54.5 MB FP32 round-trip and overlaps ~90% of BAR1 traffic with WMMA!
 struct GemmPeerPushQ8 {
-    int8_t*   local_dst_q      = nullptr; // Local cached [T, N] INT8 buffer
-    uint16_t* local_dst_scales = nullptr; // Local cached [T, N/32] FP16 scales
-    int8_t*   peer_dst_q       = nullptr; // Uncached BAR1 peer [T, N] INT8 buffer
-    uint16_t* peer_dst_scales  = nullptr; // Uncached BAR1 peer [T, N/32] FP16 scales
+    int8_t*                    local_dst_q        = nullptr; // Local cached [T, N] INT8 buffer
+    uint16_t*                  local_dst_scales   = nullptr; // Local cached [T, N/32] FP16 scales
+    int8_t*                    peer_dst_q         = nullptr; // Uncached BAR1 peer [T, N] INT8 buffer
+    uint16_t*                  peer_dst_scales    = nullptr; // Uncached BAR1 peer [T, N/32] FP16 scales
+    uint32_t*                  local_done_counter = nullptr; // Optional atomic WG completion counter (reset to 0 by last WG)
+    uint64_t*                  peer_signal_dev    = nullptr; // Optional peer uncached BAR1 signal word
+    const runtime::StepParams* step_params_dev    = nullptr; // Reads step_seq for (step_seq << 12 | phase_id)
+    uint32_t                   phase_id           = 0u;
 };
 
 // Pure-C++ Zone 1 eligibility predicates for fused GEMM epilogue peer-push paths.
@@ -101,7 +105,19 @@ struct GemmPeerPushQ8 {
     bool accumulate = false,
     uint32_t split_k_override = 0) noexcept;
 
+[[nodiscard]] bool can_fuse_gemm_prefill_peer_push_f16(
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    bool accumulate = false) noexcept;
+
 [[nodiscard]] bool can_fuse_gemm_peer_push_q8(
+    uint32_t N,
+    uint32_t K,
+    uint32_t T,
+    bool accumulate = false) noexcept;
+
+[[nodiscard]] bool can_fuse_gemm_prefill_128_peer_push_q8(
     uint32_t N,
     uint32_t K,
     uint32_t T,
@@ -246,5 +262,12 @@ private:
     uint32_t T,
     float* out_f32,
     float scale = 1.0f);
+
+// Pre-loads the HIP code object for a compiled quant TU (or splitk_reduce) onto stream.device_id() during load.
+[[nodiscard]] core::Status preload_quant_module(
+    const runtime::HipStream& stream,
+    QuantId quant);
+
+[[nodiscard]] core::Status preload_splitk_reduce_module(const runtime::HipStream& stream);
 
 } // namespace valinor::engine::kernels

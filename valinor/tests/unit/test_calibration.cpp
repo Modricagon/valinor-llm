@@ -76,10 +76,13 @@ TEST_CASE("Startup hardware micro-calibration completes within budget and round-
     opts.time_budget_ms   = 150;
     opts.gpu_calibrator   = [](const HardwareSnapshot&, std::vector<GpuCalibration>& gpus) {
         for (auto& g : gpus) {
-            g.gddr_bandwidth_gbps = 795.0;
-            g.p2p_supported       = true;
-            g.p2p_bandwidth_gbps  = 26.5;
-            g.measured_on_gpu     = true;
+            g.gddr_bandwidth_gbps    = 795.0;
+            g.read_only_512_mib_gbps = 795.0;
+            g.d2d_copy_512_mib_gbps  = 712.5;
+            g.pcie_h2d_224_mib_gbps  = 51.4;
+            g.p2p_supported          = true;
+            g.p2p_bandwidth_gbps     = 26.5;
+            g.measured_on_gpu        = true;
         }
     };
 
@@ -92,15 +95,21 @@ TEST_CASE("Startup hardware micro-calibration completes within budget and round-
     CHECK(r1.value().nvme_seq_read_gbps > 0.0);
     REQUIRE(r1.value().gpus.size() == 2);
     CHECK(r1.value().gpus[0].gddr_bandwidth_gbps == doctest::Approx(795.0));
+    CHECK(r1.value().gpus[0].read_only_512_mib_gbps == doctest::Approx(795.0));
+    CHECK(r1.value().gpus[0].d2d_copy_512_mib_gbps == doctest::Approx(712.5));
+    CHECK(r1.value().gpus[0].pcie_h2d_224_mib_gbps == doctest::Approx(51.4));
     CHECK(r1.value().gpus[1].arch == GpuArch::Gfx12);
     CHECK(r1.value().gpus[0].measured_on_gpu);
 
-    // Second run: hits disk cache instantly
+    // Second run: hits disk cache instantly and preserves separate read-only vs D2D copy vs H2D metrics
     opts.gpu_calibrator = nullptr;
     auto r2 = run_or_load_calibration(hw, opts);
     REQUIRE(r2.ok());
     CHECK(r2.value().from_cache);
     CHECK(r2.value().hardware_signature == r1.value().hardware_signature);
+    CHECK(r2.value().gpus[0].read_only_512_mib_gbps == doctest::Approx(795.0));
+    CHECK(r2.value().gpus[0].d2d_copy_512_mib_gbps == doctest::Approx(712.5));
+    CHECK(r2.value().gpus[0].pcie_h2d_224_mib_gbps == doctest::Approx(51.4));
     CHECK(r2.value().gpus[1].arch == GpuArch::Gfx12);
 
     // Hardware signature change triggers fresh calibration
@@ -211,6 +220,10 @@ TEST_CASE("Startup hardware micro-calibration completes within budget and round-
     CHECK(valid_arches.value().gpus[1].arch == GpuArch::Gfx12);
     CHECK(valid_arches.value().gpus[2].arch == GpuArch::Gfx103);
     CHECK(valid_arches.value().gpus[3].arch == GpuArch::Unknown);
+    // Legacy JSON without read_only_512_mib_gbps / d2d_copy_512_mib_gbps / pcie_h2d_224_mib_gbps defaults cleanly to 0.0
+    CHECK(valid_arches.value().gpus[0].read_only_512_mib_gbps == doctest::Approx(0.0));
+    CHECK(valid_arches.value().gpus[0].d2d_copy_512_mib_gbps == doctest::Approx(0.0));
+    CHECK(valid_arches.value().gpus[0].pcie_h2d_224_mib_gbps == doctest::Approx(0.0));
 
     // FaultInjector: P2P unavailable + disk full still returns valid in-memory calibration
     {

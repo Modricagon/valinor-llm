@@ -44,4 +44,6 @@ namespace valinor::engine::spec::detail {
     const runtime::StepParams* step_params_dev,
     uint64_t step_seq_fallback);
 
+[[nodiscard]] core::Status hip_preload_dflash2_module(const runtime::HipStream& stream);
+
 } // namespace valinor::engine::spec::detail

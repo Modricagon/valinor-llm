@@ -481,6 +481,47 @@ TEST_CASE("WP1.9 CPU: BenchRunner Prompts, Scales, Clamping & Weighted Summary")
     CHECK(parsed.at("prefill").size() == 4u);
     CHECK(parsed.at("summary").at("weighted_decode_tok_s").get<double>() == doctest::Approx(112.0));
     CHECK(parsed.at("roofline_profile").at("phases").at("GEMM").at("calls").get<uint64_t>() == 1u);
+    CHECK_FALSE(parsed.contains("in_engine_h2d"));
+    CHECK_FALSE(parsed.contains("in_engine_h2d_transfer_gbps"));
+
+    // Non-tautological in-engine H2D DMA telemetry formatting & JSON export (zero transfers omitted; active exported)
+    rep.in_engine_h2d = InEngineH2dSummary{};
+    CHECK_FALSE(nlohmann::json::parse(bench_report_to_json(rep)).contains("in_engine_h2d"));
+    CHECK(format_bench_report_text(rep).find("In-Engine H2D DMA:") == std::string::npos);
+
+    InEngineH2dSummary h2d{};
+    h2d.transfers                   = 455u;
+    h2d.total_bytes                 = 95568000000ULL;
+    h2d.total_ms                    = 1901.5;
+    h2d.in_engine_h2d_transfer_gbps = 50.26;
+    h2d.ffn_transfers               = 390u;
+    h2d.ffn_bytes                   = 87469000000ULL;
+    h2d.ffn_total_ms                = 1735.5;
+    h2d.ffn_gbps                    = 50.40;
+    h2d.fc_transfers                = 65u;
+    h2d.fc_bytes                    = 8099000000ULL;
+    h2d.fc_total_ms                 = 166.0;
+    h2d.fc_gbps                     = 48.81;
+    rep.in_engine_h2d               = h2d;
+
+    const std::string text_h2d = format_bench_report_text(rep);
+    CHECK(text_h2d.find("In-Engine H2D DMA: 50.26 GB/s") != std::string::npos);
+    CHECK(text_h2d.find("FFN=50.40 GB/s [390x]") != std::string::npos);
+    CHECK(text_h2d.find("FC=48.81 GB/s [65x]") != std::string::npos);
+
+    const auto parsed_h2d = nlohmann::json::parse(bench_report_to_json(rep));
+    CHECK(parsed_h2d.at("in_engine_h2d_transfer_gbps").get<double>() == doctest::Approx(50.26));
+    CHECK(parsed_h2d.at("in_engine_h2d").at("transfers").get<uint64_t>() == 455u);
+    CHECK(parsed_h2d.at("in_engine_h2d").at("ffn_gbps").get<double>() == doctest::Approx(50.40));
+    CHECK(parsed_h2d.at("in_engine_h2d").at("fc_gbps").get<double>() == doctest::Approx(48.81));
+
+    // Also cover FFN-only / neither-subbucket branches in text formatter
+    rep.in_engine_h2d->ffn_transfers = 0u;
+    rep.in_engine_h2d->fc_transfers  = 0u;
+    const std::string text_h2d_min = format_bench_report_text(rep);
+    CHECK(text_h2d_min.find("In-Engine H2D DMA: 50.26 GB/s") != std::string::npos);
+    CHECK(text_h2d_min.find("FFN=") == std::string::npos);
+    CHECK(text_h2d_min.find("FC=") == std::string::npos);
 
     InMemoryFs mfs;
     const std::filesystem::path out_p = "/tmp/bench_out.json";

@@ -826,7 +826,7 @@ TpWorkerPool::~TpWorkerPool() {
     if (!workers_.empty()) {
         {
             std::lock_guard<std::mutex> lock(dispatch_mu_);
-            stop_ = true;
+            stop_.store(true, std::memory_order_seq_cst);
         }
         dispatch_cv_.notify_all();
         for (auto& t : workers_) {
@@ -838,18 +838,37 @@ TpWorkerPool::~TpWorkerPool() {
 }
 
 void TpWorkerPool::worker_loop(uint32_t rank) {
+    constexpr uint32_t kFastSpinIters = 4096u;
     uint64_t seen_epoch = 0;
     for (;;) {
-        const RankTask* task = nullptr;
-        {
-            std::unique_lock<std::mutex> lock(dispatch_mu_);
-            dispatch_cv_.wait(lock, [&]() { return stop_ || dispatch_epoch_ != seen_epoch; });
-            if (stop_) {
-                return;
+        uint64_t cur_epoch = dispatch_epoch_.load(std::memory_order_acquire);
+        bool     stopping  = stop_.load(std::memory_order_acquire);
+        if (!stopping && cur_epoch == seen_epoch) {
+            for (uint32_t spin = 0u; spin < kFastSpinIters; ++spin) {
+                cpu_relax_pause();
+                cur_epoch = dispatch_epoch_.load(std::memory_order_acquire);
+                stopping  = stop_.load(std::memory_order_acquire);
+                if (stopping || cur_epoch != seen_epoch) {
+                    break;
+                }
             }
-            seen_epoch = dispatch_epoch_;
-            task       = active_task_;
         }
+        if (!stopping && cur_epoch == seen_epoch) {
+            std::unique_lock<std::mutex> lock(dispatch_mu_);
+            sleeping_workers_.fetch_add(1u, std::memory_order_seq_cst);
+            dispatch_cv_.wait(lock, [&]() {
+                return stop_.load(std::memory_order_seq_cst) ||
+                       dispatch_epoch_.load(std::memory_order_seq_cst) != seen_epoch;
+            });
+            sleeping_workers_.fetch_sub(1u, std::memory_order_relaxed);
+            cur_epoch = dispatch_epoch_.load(std::memory_order_acquire);
+            stopping  = stop_.load(std::memory_order_acquire);
+        }
+        if (stopping) {
+            return;
+        }
+        seen_epoch = cur_epoch;
+        const RankTask* task = active_task_.load(std::memory_order_relaxed);
         rank_statuses_[rank] = (*task)(rank);
         complete_barrier_.arrive_and_wait();
     }
@@ -863,15 +882,16 @@ core::Status TpWorkerPool::parallel_for_ranks(const RankTask& fn) {
         return fn(0);
     }
 
-    {
-        std::lock_guard<std::mutex> lock(dispatch_mu_);
-        active_task_ = &fn;
-        for (auto& st : rank_statuses_) {
-            st = core::Status::Ok();
-        }
-        ++dispatch_epoch_;
+    for (auto& st : rank_statuses_) {
+        st = core::Status::Ok();
     }
-    dispatch_cv_.notify_all();
+    active_task_.store(&fn, std::memory_order_relaxed);
+    const uint64_t next_epoch = dispatch_epoch_.load(std::memory_order_relaxed) + 1u;
+    dispatch_epoch_.store(next_epoch, std::memory_order_seq_cst);
+    if (sleeping_workers_.load(std::memory_order_seq_cst) > 0u) {
+        std::lock_guard<std::mutex> lock(dispatch_mu_);
+        dispatch_cv_.notify_all();
+    }
 
     rank_statuses_[0] = fn(0);
     complete_barrier_.arrive_and_wait();

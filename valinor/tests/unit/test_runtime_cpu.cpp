@@ -341,6 +341,8 @@ TEST_CASE("HIP RAII argument validation and fault injection paths") {
         int img = 0;
         CHECK(HipModule::load_data(&img, sizeof(img), 0).error_code() == ErrorCode::UnsupportedHardware);
         CHECK(HipModule::load_file("x.hsaco", 0).error_code() == ErrorCode::UnsupportedHardware);
+        CHECK(measure_gpu_bandwidth_512_mib(0, 1u, 1u).error_code() == ErrorCode::UnsupportedHardware);
+        CHECK_FALSE(static_cast<bool>(make_hip_gpu_calibrator_hook()));
     }
 }
 
@@ -1850,4 +1852,40 @@ TEST_CASE("WP1C.1 CPU: TP Q8 slab layout, threshold gate, and symmetric block-32
     const double rel_l2   = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
     CHECK(rmse < 2e-2);
     CHECK(rel_l2 < 1e-2);
+}
+
+TEST_CASE("M1C MED-2 Zone 1: TpWorkerPool Dekker hybrid spin-wake hot-burst & condvar sleep-wake") {
+    TpWorkerPool pool(4u);
+
+    // 1. Hot-burst fast-spin path (200 back-to-back dispatches without sleeping)
+    std::array<std::atomic<uint32_t>, 4> rank_hits{};
+    for (auto& c : rank_hits) {
+        c.store(0u, std::memory_order_relaxed);
+    }
+    for (uint32_t iter = 0u; iter < 200u; ++iter) {
+        auto st = pool.parallel_for_ranks([&](uint32_t rank) -> Status {
+            rank_hits[rank].fetch_add(1u, std::memory_order_relaxed);
+            return Status::Ok();
+        });
+        REQUIRE(st.ok());
+    }
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        CHECK(rank_hits[r].load(std::memory_order_relaxed) == 200u);
+    }
+
+    // 2. Sleep-then-wake condvar path (workers exhaust fast-spin and block in dispatch_cv_.wait)
+    for (uint32_t round = 0u; round < 5u; ++round) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        auto st = pool.parallel_for_ranks([&](uint32_t rank) -> Status {
+            rank_hits[rank].fetch_add(1u, std::memory_order_relaxed);
+            return Status::Ok();
+        });
+        REQUIRE(st.ok());
+    }
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        CHECK(rank_hits[r].load(std::memory_order_relaxed) == 205u);
+    }
+
+    // 3. Sleep again right before destructor so shutdown wakes sleeping workers cleanly under TSan
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
 }

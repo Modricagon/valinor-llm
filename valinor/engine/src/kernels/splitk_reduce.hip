@@ -519,4 +519,23 @@ core::Status launch_quantize_act_fp8_tok(
     return check_err("k_quantize_act_fp8_tok");
 }
 
+namespace {
+__launch_bounds__(32)
+__global__ void k_splitk_reduce_preload_nop() {}
+} // namespace
+
+core::Status hip_preload_splitk_reduce_module(const runtime::HipStream& stream) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_splitk_reduce_preload_nop,
+        dim3(1u, 1u, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle());
+    return check_err("k_splitk_reduce_preload_nop");
+}
+
 } // namespace valinor::engine::kernels::detail

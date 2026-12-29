@@ -214,4 +214,7 @@ struct BatchSampleParams {
     const runtime::HipStream& stream,
     const BatchSampleParams& params);
 
+// Pre-loads the tp_sampler HIP code object onto stream.device_id() during model load.
+[[nodiscard]] core::Status preload_tp_sampler_module(const runtime::HipStream& stream);
+
 } // namespace valinor::engine::kernels

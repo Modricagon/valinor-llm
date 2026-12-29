@@ -837,6 +837,8 @@ __global__ void k_m_turn_reg8k_q8(
     const float* __restrict__ pre_norm_w_f32,
     uint16_t* __restrict__ norm_out_f16,
     const runtime::StepParams* __restrict__ step_params_dev,
+    const uint64_t* __restrict__ wait_signal_dev,
+    uint32_t wait_phase_id,
     uint32_t H,
     float rms_eps,
     uint32_t mturn_flags) {
@@ -845,6 +847,20 @@ __global__ void k_m_turn_reg8k_q8(
 
     const uint32_t t        = blockIdx.x;
     const uint32_t tid      = threadIdx.x;
+    if (wait_signal_dev != nullptr && step_params_dev != nullptr) {
+        if (tid == 0u) {
+            const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(wait_phase_id);
+            while (__hip_atomic_load(
+                       const_cast<uint64_t*>(wait_signal_dev),
+                       __ATOMIC_ACQUIRE,
+                       __HIP_MEMORY_SCOPE_SYSTEM) < target) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_s_sleep(1);
+#endif
+            }
+        }
+        __syncthreads();
+    }
     const uint32_t H4       = H >> 2u;
     const size_t   row_off4 = static_cast<size_t>(t) * static_cast<size_t>(H4);
     const float    inv_h    = 1.0f / static_cast<float>(H);
@@ -960,6 +976,8 @@ __global__ void k_m_turn_q8(
     const float* __restrict__ pre_norm_w_f32,
     uint16_t* __restrict__ norm_out_f16,
     const runtime::StepParams* __restrict__ step_params_dev,
+    const uint64_t* __restrict__ wait_signal_dev,
+    uint32_t wait_phase_id,
     uint32_t H,
     float rms_eps,
     uint32_t mturn_flags) {
@@ -967,6 +985,20 @@ __global__ void k_m_turn_q8(
 
     const uint32_t t       = blockIdx.x;
     const uint32_t tid     = threadIdx.x;
+    if (wait_signal_dev != nullptr && step_params_dev != nullptr) {
+        if (tid == 0u) {
+            const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(wait_phase_id);
+            while (__hip_atomic_load(
+                       const_cast<uint64_t*>(wait_signal_dev),
+                       __ATOMIC_ACQUIRE,
+                       __HIP_MEMORY_SCOPE_SYSTEM) < target) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                __builtin_amdgcn_s_sleep(1);
+#endif
+            }
+        }
+        __syncthreads();
+    }
     const size_t   row_off = static_cast<size_t>(t) * static_cast<size_t>(H);
     const float    inv_h   = 1.0f / static_cast<float>(H);
 
@@ -1370,6 +1402,30 @@ __global__ void k_wait_peer_signal_u64(
             __builtin_amdgcn_s_sleep(1);
 #endif
         }
+    }
+}
+
+__launch_bounds__(32)
+__global__ void k_dense_stream_wait_dma(
+    uint64_t* __restrict__ dma_done_dev,
+    uint64_t* __restrict__ target_seq_dev) {
+    if (threadIdx.x == 0u && blockIdx.x == 0u) {
+        const uint64_t target = __hip_atomic_load(target_seq_dev, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(dma_done_dev, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < target) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_s_sleep(1);
+#endif
+        }
+    }
+}
+
+__launch_bounds__(32)
+__global__ void k_dense_stream_signal_compute(
+    uint64_t* __restrict__ comp_done_dev,
+    uint64_t* __restrict__ target_seq_dev) {
+    if (threadIdx.x == 0u && blockIdx.x == 0u) {
+        const uint64_t target = __hip_atomic_load(target_seq_dev, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(comp_done_dev, target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -1974,6 +2030,8 @@ core::Status hip_launch_m_turn(
                 params.pre_norm_w_f32,
                 static_cast<uint16_t*>(params.norm_out_f16),
                 params.step_params_dev,
+                params.wait_signal_dev,
+                params.wait_phase_id,
                 params.H,
                 params.rms_eps,
                 mturn_flags);
@@ -1996,6 +2054,8 @@ core::Status hip_launch_m_turn(
             params.pre_norm_w_f32,
             static_cast<uint16_t*>(params.norm_out_f16),
             params.step_params_dev,
+            params.wait_signal_dev,
+            params.wait_phase_id,
             params.H,
             params.rms_eps,
             mturn_flags);
@@ -2411,6 +2471,44 @@ core::Status hip_launch_wait_peer_signal_u64(
     return check_hip_launch("k_wait_peer_signal_u64");
 }
 
+core::Status hip_launch_dense_stream_wait_dma(
+    const runtime::HipStream& stream,
+    const uint64_t* dma_done_dev,
+    const uint64_t* target_seq_dev) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_dense_stream_wait_dma,
+        dim3(1u, 1u, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        const_cast<uint64_t*>(dma_done_dev),
+        const_cast<uint64_t*>(target_seq_dev));
+    return check_hip_launch("k_dense_stream_wait_dma");
+}
+
+core::Status hip_launch_dense_stream_signal_compute(
+    const runtime::HipStream& stream,
+    uint64_t* comp_done_dev,
+    const uint64_t* target_seq_dev) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_dense_stream_signal_compute,
+        dim3(1u, 1u, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        comp_done_dev,
+        const_cast<uint64_t*>(target_seq_dev));
+    return check_hip_launch("k_dense_stream_signal_compute");
+}
+
 core::Status hip_launch_logit_scale_softcap(
     const runtime::HipStream& stream,
     float* logits_f32,
@@ -2734,6 +2832,25 @@ core::Status hip_launch_loop_iter_condition(
         params.rms_eps,
         params.iter_rms_eps);
     return check_hip_launch("k_loop_iter_condition");
+}
+
+namespace {
+__launch_bounds__(32)
+__global__ void k_fused_ops_preload_nop() {}
+} // namespace
+
+core::Status hip_preload_fused_ops_module(const runtime::HipStream& stream) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_fused_ops_preload_nop,
+        dim3(1u, 1u, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle());
+    return check_hip_launch("k_fused_ops_preload_nop");
 }
 
 } // namespace valinor::engine::kernels::detail

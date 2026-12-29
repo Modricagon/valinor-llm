@@ -132,6 +132,8 @@ struct QuantKernelOps {
         const QkvgLaunchPack& pack,
         const uint8_t* x_fp8,
         const float* sx_tok) = nullptr;
+
+    core::Status (*preload_module)(const runtime::HipStream& stream) = nullptr;
 };
 
 // Lookup compiled QuantKernelOps (returns nullptr when disabled or HIP OFF).
@@ -179,6 +181,8 @@ struct QuantKernelOps {
     float* sx_tok,
     uint32_t T,
     uint32_t K);
+
+[[nodiscard]] core::Status hip_preload_splitk_reduce_module(const runtime::HipStream& stream);
 
 // Single-launch workgroup-uniform mixed-quant fused launchers (implemented in mixed_quant_fused.hip).
 [[nodiscard]] core::Status launch_mixed_swiglu_f16(

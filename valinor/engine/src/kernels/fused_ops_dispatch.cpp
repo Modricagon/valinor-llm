@@ -231,6 +231,36 @@ core::Status launch_wait_peer_signal_u64(
 #endif
 }
 
+core::Status launch_dense_stream_wait_dma(
+    const runtime::HipStream& stream,
+    const uint64_t* dma_done_dev,
+    const uint64_t* target_seq_dev) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid() || dma_done_dev == nullptr || target_seq_dev == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_dense_stream_wait_dma: invalid argument");
+    }
+    return detail::hip_launch_dense_stream_wait_dma(stream, dma_done_dev, target_seq_dev);
+#else
+    (void)stream; (void)dma_done_dev; (void)target_seq_dev;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "launch_dense_stream_wait_dma requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status launch_dense_stream_signal_compute(
+    const runtime::HipStream& stream,
+    uint64_t* comp_done_dev,
+    const uint64_t* target_seq_dev) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid() || comp_done_dev == nullptr || target_seq_dev == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_dense_stream_signal_compute: invalid argument");
+    }
+    return detail::hip_launch_dense_stream_signal_compute(stream, comp_done_dev, target_seq_dev);
+#else
+    (void)stream; (void)comp_done_dev; (void)target_seq_dev;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "launch_dense_stream_signal_compute requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 core::Status launch_logit_scale_softcap(
     const runtime::HipStream& stream,
     float* logits_f32,
@@ -367,6 +397,20 @@ core::Status launch_loop_iter_condition(
     return core::Status::Error(
         core::ErrorCode::UnsupportedHardware,
         "launch_loop_iter_condition requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
+core::Status preload_fused_ops_module(const runtime::HipStream& stream) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "preload_fused_ops_module: invalid HipStream");
+    }
+    return detail::hip_preload_fused_ops_module(stream);
+#else
+    (void)stream;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "preload_fused_ops_module requires VALINOR_ENABLE_HIP=ON");
 #endif
 }
 

@@ -1793,4 +1793,23 @@ core::Status hip_launch_gpu_batch_sample(
     return check_tp_launch("k_gpu_batch_sample");
 }
 
+namespace {
+__launch_bounds__(32)
+__global__ void k_tp_sampler_preload_nop() {}
+} // namespace
+
+core::Status hip_preload_tp_sampler_module(const runtime::HipStream& stream) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_tp_sampler_preload_nop,
+        dim3(1u, 1u, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle());
+    return check_tp_launch("k_tp_sampler_preload_nop");
+}
+
 } // namespace valinor::engine::kernels::detail

@@ -8,7 +8,9 @@
 #include "valinor/engine/blocks/norm_block.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/fused_ops.hpp"
+#include "valinor/engine/kernels/paged_attention.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
+#include "valinor/engine/kernels/tp_sampler.hpp"
 #include "valinor/engine/kv/paged_kv_manager.hpp"
 #include "valinor/engine/kv/radix_prefix_tree.hpp"
 #include "valinor/engine/loop_adapter.hpp"
@@ -1954,12 +1956,38 @@ TEST_CASE("WP1B.5 LoopAdapter GGUF parsing, validation, CPU reference & syntheti
         CHECK_FALSE(can_fuse_gemm_peer_push_q8(6656u, 2048u, 128u, false));  // T <= 128
         CHECK_FALSE(can_fuse_gemm_peer_push_q8(256u, 512u, 256u, false));    // T <= 256 && N < 4096
 
-        // Non-HIP / invalid-stream dispatch guards
+        // M1C MED-2 prefill peer-push F16 (T in [17..64]) & 128x64 Q8 (T in [65..128]) eligibility guards
+        CHECK(can_fuse_gemm_prefill_peer_push_f16(64u, 2048u, 17u, false));
+        CHECK(can_fuse_gemm_prefill_peer_push_f16(6656u, 9984u, 64u, false));
+        CHECK_FALSE(can_fuse_gemm_prefill_peer_push_f16(6656u, 2048u, 16u, false));  // T <= 16
+        CHECK_FALSE(can_fuse_gemm_prefill_peer_push_f16(6656u, 2048u, 65u, false));  // T > 64
+        CHECK_FALSE(can_fuse_gemm_prefill_peer_push_f16(6656u, 2048u, 32u, true));   // accumulate
+        CHECK_FALSE(can_fuse_gemm_prefill_peer_push_f16(6656u, 0u, 32u, false));     // K == 0
+        CHECK_FALSE(can_fuse_gemm_prefill_peer_push_f16(32u, 2048u, 32u, false));    // N < 64
+        CHECK_FALSE(can_fuse_gemm_prefill_peer_push_f16(6660u, 2048u, 32u, false));  // N % 64 != 0
+
+        CHECK(can_fuse_gemm_prefill_128_peer_push_q8(64u, 2048u, 65u, false));
+        CHECK(can_fuse_gemm_prefill_128_peer_push_q8(6656u, 9984u, 128u, false));
+        CHECK_FALSE(can_fuse_gemm_prefill_128_peer_push_q8(6656u, 2048u, 64u, false));   // T <= 64
+        CHECK_FALSE(can_fuse_gemm_prefill_128_peer_push_q8(6656u, 2048u, 129u, false));  // T > 128
+        CHECK_FALSE(can_fuse_gemm_prefill_128_peer_push_q8(6656u, 2048u, 96u, true));    // accumulate
+        CHECK_FALSE(can_fuse_gemm_prefill_128_peer_push_q8(6656u, 0u, 96u, false));      // K == 0
+        CHECK_FALSE(can_fuse_gemm_prefill_128_peer_push_q8(32u, 2048u, 96u, false));     // N < 64
+        CHECK_FALSE(can_fuse_gemm_prefill_128_peer_push_q8(6660u, 2048u, 96u, false));   // N % 64 != 0
+
+        // Non-HIP / invalid-stream dispatch guards (including eager module preloads & dense-stream barriers)
         HipStream dummy_stream{};
         WeightTensor dummy_w{};
         GemmPeerPushF16 pf16{};
         GemmPeerPushQ8  pq8{};
         CHECK_FALSE(gemm_f16_in_f32_out_peer_push_f16(dummy_stream, dummy_w, nullptr, nullptr, 1u, nullptr, 0u, pf16).ok());
         CHECK_FALSE(gemm_f16_in_f32_out_peer_push_q8(dummy_stream, dummy_w, nullptr, nullptr, 1u, nullptr, 0u, pq8).ok());
+        CHECK_FALSE(preload_quant_module(dummy_stream, QuantId::Q4_K).ok());
+        CHECK_FALSE(preload_splitk_reduce_module(dummy_stream).ok());
+        CHECK_FALSE(preload_fused_ops_module(dummy_stream).ok());
+        CHECK_FALSE(preload_paged_attention_module(dummy_stream, valinor::engine::kernels::KvDtype::Q6).ok());
+        CHECK_FALSE(preload_tp_sampler_module(dummy_stream).ok());
+        CHECK_FALSE(launch_dense_stream_wait_dma(dummy_stream, nullptr, nullptr).ok());
+        CHECK_FALSE(launch_dense_stream_signal_compute(dummy_stream, nullptr, nullptr).ok());
     }
 }

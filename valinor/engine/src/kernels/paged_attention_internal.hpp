@@ -89,6 +89,14 @@ namespace valinor::engine::kernels::detail {
     const runtime::HipStream& stream,
     const KvCopyBlockPartialParams& params);
 
+[[nodiscard]] core::Status hip_preload_paged_fa2_k_f16(const runtime::HipStream& stream);
+[[nodiscard]] core::Status hip_preload_paged_fa2_k_fp8(const runtime::HipStream& stream);
+[[nodiscard]] core::Status hip_preload_paged_fa2_k_q8(const runtime::HipStream& stream);
+[[nodiscard]] core::Status hip_preload_paged_fa2_k_q6(const runtime::HipStream& stream);
+[[nodiscard]] core::Status hip_preload_paged_fa2_k_q5(const runtime::HipStream& stream);
+[[nodiscard]] core::Status hip_preload_paged_fa2_k_q4(const runtime::HipStream& stream);
+[[nodiscard]] core::Status hip_preload_paged_fa2_aux(const runtime::HipStream& stream);
+
 #endif
 
 } // namespace valinor::engine::kernels::detail

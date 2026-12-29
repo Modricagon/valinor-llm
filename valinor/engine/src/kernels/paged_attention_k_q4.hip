@@ -16,4 +16,8 @@ core::Status hip_launch_paged_fa2_batched_k_q4(
     return fa2_dev::dispatch_fa2_batched_for_k<KvDtype::Q4>(stream, params, num_splits);
 }
 
+core::Status hip_preload_paged_fa2_k_q4(const runtime::HipStream& stream) {
+    return fa2_dev::preload_fa2_for_k<KvDtype::Q4>(stream);
+}
+
 } // namespace valinor::engine::kernels::detail

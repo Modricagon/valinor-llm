@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <utility>
 
 namespace valinor::engine::runtime {
@@ -1444,6 +1446,235 @@ core::Status BatchStepParamsBuffer::upload_async(const HipStream& stream) {
         return core::Status::Ok();
     }
     return device_.copy_from_host_async(pinned_.host_ptr(), sizeof(BatchStepParams), stream, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Live GPU Bandwidth Calibration (512 MiB Read-Only vs 512 MiB D2D Copy + H2D)
+// ---------------------------------------------------------------------------
+core::Result<GpuBandwidthCalibration> measure_gpu_bandwidth_512_mib(
+    int device_id,
+    uint32_t warmup_iters,
+    uint32_t measure_iters) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    auto dev = resolve_device_id(device_id);
+    if (!dev.ok()) {
+        return dev.status();
+    }
+    const int dev_id = dev.value();
+    auto guard = HipDeviceGuard::make(dev_id);
+    if (!guard.ok()) {
+        return guard.status();
+    }
+
+    hipDeviceProp_t prop{};
+    if (hipError_t err = hipGetDeviceProperties(&prop, dev_id); err != hipSuccess) {
+        return hip_error_to_status(err, "hipGetDeviceProperties(hw_cal)");
+    }
+
+    constexpr uint64_t kReadCopyBytes   = 512ull * 1024ull * 1024ull; // 512 MiB (> 6x MALL)
+    constexpr uint64_t kH2dLayerBytes   = 224'280'576ull;             // Muse-Glimmer 30B Q4_K FFN layer
+    constexpr uint32_t kGridBlocks      = 2048u;
+    constexpr uint32_t kSinkElems       = kGridBlocks * 8u;           // 8 Wave32 waves/block
+    constexpr uint32_t kBatchPerSample  = 4u;
+    const uint32_t     n_warm           = std::max<uint32_t>(1u, warmup_iters);
+    const uint32_t     n_meas           = std::max<uint32_t>(3u, measure_iters);
+
+    auto stream_res = HipStream::create(dev_id, StreamKind::PrimaryCompute, true);
+    if (!stream_res.ok()) {
+        return stream_res.status();
+    }
+    HipStream stream = std::move(stream_res.value());
+
+    auto dma_stream_res = HipStream::create(dev_id, StreamKind::Transfer, true);
+    if (!dma_stream_res.ok()) {
+        return dma_stream_res.status();
+    }
+    HipStream dma_stream = std::move(dma_stream_res.value());
+
+    auto src_res = HipDeviceBuffer::allocate(kReadCopyBytes, dev_id);
+    if (!src_res.ok()) {
+        return src_res.status();
+    }
+    HipDeviceBuffer src = std::move(src_res.value());
+
+    auto sink_res = HipDeviceBuffer::allocate(static_cast<size_t>(kSinkElems) * sizeof(uint32_t), dev_id);
+    if (!sink_res.ok()) {
+        return sink_res.status();
+    }
+    HipDeviceBuffer sink = std::move(sink_res.value());
+
+    if (auto st = src.memset_async(0xA5, kReadCopyBytes, stream); !st.ok()) {
+        return st;
+    }
+    if (auto st = sink.memset_async(0, sink.size_bytes(), stream); !st.ok()) {
+        return st;
+    }
+    if (auto st = stream.synchronize(); !st.ok()) {
+        return st;
+    }
+
+    auto median_of = [](std::vector<double>& vals) -> double {
+        std::sort(vals.begin(), vals.end());
+        const size_t n = vals.size();
+        if (n == 0u) return 0.0;
+        return (n & 1u) ? vals[n / 2u] : 0.5 * (vals[n / 2u - 1u] + vals[n / 2u]);
+    };
+
+    // 1. Sustained 512 MiB Read-Only VRAM bandwidth (never substituted with D2D copy!)
+    for (uint32_t w = 0u; w < n_warm; ++w) {
+        for (uint32_t b = 0u; b < kBatchPerSample; ++b) {
+            if (auto st = detail::launch_hw_cal_read_only_u4(
+                    src.data(), kReadCopyBytes, sink.as<uint32_t>(), kGridBlocks, stream); !st.ok()) {
+                return st;
+            }
+        }
+        if (auto st = stream.synchronize(); !st.ok()) {
+            return st;
+        }
+    }
+    std::vector<double> read_ms_samples;
+    read_ms_samples.reserve(n_meas);
+    for (uint32_t it = 0u; it < n_meas; ++it) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (uint32_t b = 0u; b < kBatchPerSample; ++b) {
+            if (auto st = detail::launch_hw_cal_read_only_u4(
+                    src.data(), kReadCopyBytes, sink.as<uint32_t>(), kGridBlocks, stream); !st.ok()) {
+                return st;
+            }
+        }
+        if (auto st = stream.synchronize(); !st.ok()) {
+            return st;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() /
+                          static_cast<double>(kBatchPerSample);
+        read_ms_samples.push_back(ms);
+    }
+
+    // 2. Sustained 512 MiB D2D Copy VRAM bandwidth (read + write = 2 * 512 MiB moved)
+    std::vector<double> copy_ms_samples;
+    copy_ms_samples.reserve(n_meas);
+    {
+        auto dst_res = HipDeviceBuffer::allocate(kReadCopyBytes, dev_id);
+        if (!dst_res.ok()) {
+            return dst_res.status();
+        }
+        HipDeviceBuffer dst = std::move(dst_res.value());
+        if (auto st = dst.memset_async(0x5A, kReadCopyBytes, stream); !st.ok()) {
+            return st;
+        }
+        if (auto st = stream.synchronize(); !st.ok()) {
+            return st;
+        }
+        for (uint32_t w = 0u; w < n_warm; ++w) {
+            for (uint32_t b = 0u; b < kBatchPerSample; ++b) {
+                if (auto st = dst.copy_from_device_async(src.data(), kReadCopyBytes, stream); !st.ok()) {
+                    return st;
+                }
+            }
+            if (auto st = stream.synchronize(); !st.ok()) {
+                return st;
+            }
+        }
+        for (uint32_t it = 0u; it < n_meas; ++it) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (uint32_t b = 0u; b < kBatchPerSample; ++b) {
+                if (auto st = dst.copy_from_device_async(src.data(), kReadCopyBytes, stream); !st.ok()) {
+                    return st;
+                }
+            }
+            if (auto st = stream.synchronize(); !st.ok()) {
+                return st;
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() /
+                              static_cast<double>(kBatchPerSample);
+            copy_ms_samples.push_back(ms);
+        }
+        // dst is destroyed here, freeing 512 MiB VRAM before pinned H2D test.
+    }
+
+    // 3. Layer-sized 224.28 MB Pinned Host-to-Device PCIe DMA bandwidth
+    std::vector<double> h2d_ms_samples;
+    h2d_ms_samples.reserve(n_meas);
+    {
+        auto pinned_res = HipPinnedBuffer::allocate(kH2dLayerBytes, kDefaultPinnedMallocFlags);
+        if (!pinned_res.ok()) {
+            return pinned_res.status();
+        }
+        HipPinnedBuffer pinned = std::move(pinned_res.value());
+        std::memset(pinned.host_ptr(), 0x3C, kH2dLayerBytes);
+
+        for (uint32_t w = 0u; w < n_warm; ++w) {
+            if (auto st = src.copy_from_host_async(pinned.host_ptr(), kH2dLayerBytes, dma_stream); !st.ok()) {
+                return st;
+            }
+            if (auto st = dma_stream.synchronize(); !st.ok()) {
+                return st;
+            }
+        }
+        for (uint32_t it = 0u; it < n_meas; ++it) {
+            const auto t0 = std::chrono::steady_clock::now();
+            if (auto st = src.copy_from_host_async(pinned.host_ptr(), kH2dLayerBytes, dma_stream); !st.ok()) {
+                return st;
+            }
+            if (auto st = dma_stream.synchronize(); !st.ok()) {
+                return st;
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            h2d_ms_samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+    }
+
+    GpuBandwidthCalibration out{};
+    out.device_id         = dev_id;
+    out.name              = prop.name;
+    out.gcn_arch_name     = prop.gcnArchName;
+    out.read_buffer_bytes = kReadCopyBytes;
+    out.copy_buffer_bytes = kReadCopyBytes;
+    out.h2d_buffer_bytes  = kH2dLayerBytes;
+    out.read_median_ms    = median_of(read_ms_samples);
+    out.copy_median_ms    = median_of(copy_ms_samples);
+    out.h2d_median_ms     = median_of(h2d_ms_samples);
+    if (out.read_median_ms > 0.0) {
+        out.read_only_512_mib_gbps = static_cast<double>(kReadCopyBytes) / (out.read_median_ms * 1e6);
+    }
+    if (out.copy_median_ms > 0.0) {
+        out.d2d_copy_512_mib_gbps = (2.0 * static_cast<double>(kReadCopyBytes)) / (out.copy_median_ms * 1e6);
+    }
+    if (out.h2d_median_ms > 0.0) {
+        out.pcie_h2d_224_mib_gbps = static_cast<double>(kH2dLayerBytes) / (out.h2d_median_ms * 1e6);
+    }
+    return out;
+#else
+    (void)device_id;
+    (void)warmup_iters;
+    (void)measure_iters;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "GPU bandwidth calibration requires HIP (VALINOR_ENABLE_HIP=ON)");
+#endif
+}
+
+core::GpuCalibratorHook make_hip_gpu_calibrator_hook() {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    return [](const core::HardwareSnapshot&, std::vector<core::GpuCalibration>& gpus) {
+        for (auto& g : gpus) {
+            auto cal = measure_gpu_bandwidth_512_mib(g.rocm_ordinal, 2u, 5u);
+            if (cal.ok()) {
+                g.read_only_512_mib_gbps = cal.value().read_only_512_mib_gbps;
+                g.d2d_copy_512_mib_gbps  = cal.value().d2d_copy_512_mib_gbps;
+                g.pcie_h2d_224_mib_gbps  = cal.value().pcie_h2d_224_mib_gbps;
+                if (g.read_only_512_mib_gbps > 0.0) {
+                    g.gddr_bandwidth_gbps = g.read_only_512_mib_gbps;
+                }
+                g.measured_on_gpu = true;
+            }
+        }
+    };
+#else
+    return {};
+#endif
 }
 
 } // namespace valinor::engine::runtime

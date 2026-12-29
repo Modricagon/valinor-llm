@@ -90,6 +90,8 @@ struct CliOptions {
     std::optional<bool>     spec_skip_prefill_taps;
 
     // Built-in Benchmark, Roofline Profiler & Live Auto-Tuner flags (WP 1.9)
+    bool                  run_hw_cal            = false;
+    std::filesystem::path hw_cal_json_path;
     bool                  run_bench             = false;
     engine::bench::BenchScale bench_scale       = engine::bench::BenchScale::Standard;
     uint32_t              bench_decode_tokens   = 0u;
@@ -174,6 +176,8 @@ void print_usage() {
         << "  --min-cosine <f>           Min allowed logit cosine similarity (default: 0.999)\n"
         << "  --require-logits           Fail --parity-check if ref lacks logits/top_logprobs\n"
         << "  --max-top-logprob-diff <f> Max allowed |logprob| diff for top-K logprobs (default: 0.5)\n"
+        << "  --hw-cal                   Run live 512 MiB Read-Only vs D2D Copy + 224 MB H2D GPU calibration\n"
+        << "  --hw-cal-json <path>       Export GPU hardware calibration JSON\n"
         << "  --bench                    Run built-in 5-category decode + cold prefill benchmark\n"
         << "  --bench-quick              Run quick built-in benchmark\n"
         << "  --bench-scale <mode>       Benchmark scale: standard | quick | toy\n"
@@ -444,6 +448,13 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             opts.dense_stream_decode = *dm;
         } else if (arg == "--allow-token-mismatch") {
             opts.thresholds.require_exact_tokens = false;
+        } else if (arg == "--hw-cal") {
+            opts.run_hw_cal = true;
+        } else if (arg == "--hw-cal-json") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.run_hw_cal       = true;
+            opts.hw_cal_json_path = std::filesystem::path(*v);
         } else if (arg == "--bench") {
             opts.run_bench = true;
         } else if (arg == "--bench-quick") {
@@ -808,6 +819,91 @@ int main(int argc, char** argv) {
 
     if (opts.auto_dry_run) {
         return run_autopilot_dry_run(opts, raw_args);
+    }
+
+    if (opts.run_hw_cal) {
+        auto cal_devs = engine::runtime::query_hip_device_info();
+        if (!cal_devs.ok()) {
+            std::cerr << "[valinor-engine] --hw-cal HIP device query failed: "
+                      << cal_devs.status().to_string() << "\n";
+            return 1;
+        }
+        std::vector<int> target_ids;
+        for (const auto& d : cal_devs.value()) {
+            if (d.wave32_valid && core::is_m1_supported_gpu_arch(d.arch) && !d.is_integrated) {
+                target_ids.push_back(d.device_id);
+            }
+        }
+        if (target_ids.empty()) {
+            auto pref_res = engine::runtime::select_preferred_hip_device(cal_devs.value());
+            if (!pref_res.ok()) {
+                std::cerr << "[valinor-engine] --hw-cal no supported Wave32 GPU found: "
+                          << pref_res.status().to_string() << "\n";
+                return 1;
+            }
+            target_ids.push_back(pref_res.value());
+        }
+
+        nlohmann::json root = nlohmann::json::object();
+        nlohmann::json gpus_json = nlohmann::json::array();
+        for (int dev_id : target_ids) {
+            auto bw_res = engine::runtime::measure_gpu_bandwidth_512_mib(dev_id, 2u, 7u);
+            if (!bw_res.ok()) {
+                std::cerr << "[valinor-engine] --hw-cal GPU " << dev_id << " failed: "
+                          << bw_res.status().to_string() << "\n";
+                return 1;
+            }
+            const auto& bw = bw_res.value();
+            std::cout << "[hw-cal] GPU " << bw.device_id << ": " << bw.name
+                      << " (" << bw.gcn_arch_name << ")\n"
+                      << "  read_only_512_mib_gbps : " << bw.read_only_512_mib_gbps
+                      << " GB/s (median " << bw.read_median_ms << " ms for "
+                      << (bw.read_buffer_bytes >> 20u) << " MiB)\n"
+                      << "  d2d_copy_512_mib_gbps  : " << bw.d2d_copy_512_mib_gbps
+                      << " GB/s (median " << bw.copy_median_ms << " ms for 2x"
+                      << (bw.copy_buffer_bytes >> 20u) << " MiB)\n"
+                      << "  pcie_h2d_224_mib_gbps  : " << bw.pcie_h2d_224_mib_gbps
+                      << " GB/s (median " << bw.h2d_median_ms << " ms for "
+                      << (static_cast<double>(bw.h2d_buffer_bytes) / (1024.0 * 1024.0)) << " MiB)\n";
+            gpus_json.push_back({
+                {"device_id", bw.device_id},
+                {"name", bw.name},
+                {"gcn_arch_name", bw.gcn_arch_name},
+                {"read_buffer_bytes", bw.read_buffer_bytes},
+                {"copy_buffer_bytes", bw.copy_buffer_bytes},
+                {"h2d_buffer_bytes", bw.h2d_buffer_bytes},
+                {"read_only_512_mib_gbps", bw.read_only_512_mib_gbps},
+                {"calibrated_sustained_read_gbps", bw.read_only_512_mib_gbps},
+                {"d2d_copy_512_mib_gbps", bw.d2d_copy_512_mib_gbps},
+                {"pcie_h2d_224_mib_gbps", bw.pcie_h2d_224_mib_gbps},
+                {"read_median_ms", bw.read_median_ms},
+                {"copy_median_ms", bw.copy_median_ms},
+                {"h2d_median_ms", bw.h2d_median_ms},
+            });
+        }
+        if (!gpus_json.empty()) {
+            root["read_only_512_mib_gbps"]         = gpus_json[0]["read_only_512_mib_gbps"];
+            root["calibrated_sustained_read_gbps"] = gpus_json[0]["read_only_512_mib_gbps"];
+            root["d2d_copy_512_mib_gbps"]          = gpus_json[0]["d2d_copy_512_mib_gbps"];
+            root["pcie_h2d_224_mib_gbps"]          = gpus_json[0]["pcie_h2d_224_mib_gbps"];
+        }
+        root["gpus"] = std::move(gpus_json);
+
+        if (!opts.hw_cal_json_path.empty()) {
+            core::RealFileSystem io;
+            const std::string jtext = root.dump(2) + "\n";
+            if (auto st = io.write_all(
+                    opts.hw_cal_json_path,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(jtext.data()), jtext.size())); !st.ok()) {
+                std::cerr << "[valinor-engine] failed writing --hw-cal-json: " << st.to_string() << "\n";
+                return 1;
+            }
+        } else if (opts.dry_run_json) {
+            std::cout << root.dump(2) << "\n";
+        }
+        if (opts.model_path.empty()) {
+            return 0;
+        }
     }
 
     if (opts.model_path.empty()) {

@@ -347,4 +347,35 @@ core::Status launch_kv_copy_block_partial(
 #endif
 }
 
+core::Status preload_paged_attention_module(
+    const runtime::HipStream& stream,
+    KvDtype k_dtype) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "preload_paged_attention_module: invalid HipStream");
+    }
+    core::Status st = core::Status::Ok();
+    switch (k_dtype) {
+        case KvDtype::F16: st = detail::hip_preload_paged_fa2_k_f16(stream); break;
+        case KvDtype::Fp8: st = detail::hip_preload_paged_fa2_k_fp8(stream); break;
+        case KvDtype::Q8:  st = detail::hip_preload_paged_fa2_k_q8(stream);  break;
+        case KvDtype::Q6:  st = detail::hip_preload_paged_fa2_k_q6(stream);  break;
+        case KvDtype::Q5:  st = detail::hip_preload_paged_fa2_k_q5(stream);  break;
+        case KvDtype::Q4:  st = detail::hip_preload_paged_fa2_k_q4(stream);  break;
+        default:
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "preload_paged_attention_module: unsupported k_dtype");
+    }
+    if (!st.ok()) {
+        return st;
+    }
+    return detail::hip_preload_paged_fa2_aux(stream);
+#else
+    (void)stream;
+    (void)k_dtype;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "preload_paged_attention_module requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 } // namespace valinor::engine::kernels

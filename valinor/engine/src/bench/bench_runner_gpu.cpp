@@ -31,11 +31,16 @@ core::Result<BenchReport> run_benchmark(
     }
 
     const bool prev_prof = runner.profile_roofline_enabled();
+    const bool prev_dma  = runner.dma_timing_enabled();
     struct ProfRestore {
         models::MuseGlimmerRunner* r;
-        bool                       prev;
-        ~ProfRestore() { r->set_profile_roofline(prev); }
-    } restore{&runner, prev_prof};
+        bool                       prev_prof;
+        bool                       prev_dma;
+        ~ProfRestore() {
+            r->set_profile_roofline(prev_prof);
+            r->set_dma_timing_enabled(prev_dma);
+        }
+    } restore{&runner, prev_prof, prev_dma};
 
     // Quick warmup pass (outside roofline measurement) so HIP graphs & caches are hot
     if (cfg.warmup_tokens > 0u) {
@@ -84,6 +89,8 @@ core::Result<BenchReport> run_benchmark(
     if (cfg.profile_roofline) {
         runner.reset_roofline_profile();
     }
+    runner.set_dma_timing_enabled(true);
+    runner.reset_dma_timing();
 
     BenchReport report{};
     report.model_name          = sp.model_name;
@@ -206,6 +213,29 @@ core::Result<BenchReport> run_benchmark(
 
     report.summary = compute_weighted_bench_summary(
         report.categories, report.active_weight_bytes, report.peak_gddr_gbps);
+
+    // Harvest genuine in-engine decode H2D DMA telemetry before cold prefill sweep!
+    runner.flush_dma_timing(true);
+    {
+        const auto tel = runner.telemetry();
+        if (tel.in_engine_h2d_timed_transfers > 0u) {
+            InEngineH2dSummary h2d{};
+            h2d.transfers                   = tel.in_engine_h2d_timed_transfers;
+            h2d.total_bytes                 = tel.in_engine_h2d_timed_bytes;
+            h2d.total_ms                    = tel.in_engine_h2d_timed_ms;
+            h2d.in_engine_h2d_transfer_gbps = tel.in_engine_h2d_transfer_gbps;
+            h2d.ffn_transfers               = tel.in_engine_h2d_ffn_transfers;
+            h2d.ffn_bytes                   = tel.in_engine_h2d_ffn_bytes;
+            h2d.ffn_total_ms                = tel.in_engine_h2d_ffn_ms;
+            h2d.ffn_gbps                    = tel.in_engine_h2d_ffn_gbps;
+            h2d.fc_transfers                = tel.in_engine_h2d_fc_transfers;
+            h2d.fc_bytes                    = tel.in_engine_h2d_fc_bytes;
+            h2d.fc_total_ms                 = tel.in_engine_h2d_fc_ms;
+            h2d.fc_gbps                     = tel.in_engine_h2d_fc_gbps;
+            report.in_engine_h2d            = h2d;
+        }
+    }
+    runner.set_dma_timing_enabled(false);
 
     // 2. Cold Prefill Sweep (clears KV + prefix cache before EVERY point!)
     const auto prefill_lens = resolve_prefill_lengths(cfg, sp.max_ctx);

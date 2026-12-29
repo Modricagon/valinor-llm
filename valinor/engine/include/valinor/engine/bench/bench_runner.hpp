@@ -93,6 +93,21 @@ struct BenchSummary {
     double      roofline_pct           = 0.0;
 };
 
+struct InEngineH2dSummary {
+    uint64_t transfers               = 0u;
+    uint64_t total_bytes             = 0u;
+    double   total_ms                = 0.0;
+    double   in_engine_h2d_transfer_gbps = 0.0;
+    uint64_t ffn_transfers           = 0u;
+    uint64_t ffn_bytes               = 0u;
+    double   ffn_total_ms            = 0.0;
+    double   ffn_gbps                = 0.0;
+    uint64_t fc_transfers            = 0u;
+    uint64_t fc_bytes                = 0u;
+    double   fc_total_ms             = 0.0;
+    double   fc_gbps                 = 0.0;
+};
+
 struct BenchReport {
     std::string                     engine              = "valinor-native";
     std::string                     model_name;
@@ -111,6 +126,7 @@ struct BenchReport {
     std::vector<PrefillBenchResult>  prefill;
     BenchSummary                    summary{};
     std::optional<RooflineSnapshot> roofline;
+    std::optional<InEngineH2dSummary> in_engine_h2d;
 };
 
 // Pure-C++ Zone 1 helpers

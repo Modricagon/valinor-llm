@@ -232,15 +232,16 @@ public:
 private:
     void worker_loop(uint32_t rank);
 
-    uint32_t                  world_size_ = 1;
-    std::vector<std::thread>  workers_;
-    std::mutex                dispatch_mu_;
-    std::condition_variable   dispatch_cv_;
-    uint64_t                  dispatch_epoch_ = 0;
-    bool                      stop_           = false;
-    const RankTask*           active_task_    = nullptr;
-    std::vector<core::Status> rank_statuses_;
-    TpBarrier                 complete_barrier_;
+    uint32_t                      world_size_ = 1;
+    std::vector<std::thread>      workers_;
+    std::mutex                    dispatch_mu_;
+    std::condition_variable       dispatch_cv_;
+    std::atomic<uint64_t>         dispatch_epoch_{0};
+    std::atomic<bool>             stop_{false};
+    std::atomic<const RankTask*>  active_task_{nullptr};
+    std::atomic<uint32_t>         sleeping_workers_{0};
+    std::vector<core::Status>     rank_statuses_;
+    TpBarrier                     complete_barrier_;
 };
 
 // ---------------------------------------------------------------------------

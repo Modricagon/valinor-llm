@@ -621,4 +621,23 @@ core::Status hip_launch_dflash2_publish_ready(
     return check_dflash_hip("k_dflash2_publish_ready");
 }
 
+namespace {
+__launch_bounds__(32)
+__global__ void k_dflash2_preload_nop() {}
+} // namespace
+
+core::Status hip_preload_dflash2_module(const runtime::HipStream& stream) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        k_dflash2_preload_nop,
+        dim3(1u, 1u, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle());
+    return check_dflash_hip("k_dflash2_preload_nop");
+}
+
 } // namespace valinor::engine::spec::detail

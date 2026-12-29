@@ -153,6 +153,46 @@ __global__ void k_mailbox_publish(
     mailbox_publish_device(mailbox, seq, n, next_anchor_id, flags);
 }
 
+// Sustained 512 MiB read-only GDDR bandwidth calibration kernel (Wave32, 0 VGPR spills, 0 LDS).
+// Uses 4x-unrolled coalesced 128-bit vector loads to saturate memory controllers without writes.
+__launch_bounds__(kReduceBlockSize)
+__global__ void k_hw_cal_read_only_u4(
+    const uint4* __restrict__ src,
+    uint64_t count_u4,
+    uint32_t* __restrict__ sink) {
+    const uint64_t tid    = static_cast<uint64_t>(blockIdx.x) * kReduceBlockSize + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kReduceBlockSize;
+    uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+    uint64_t i = tid;
+    const uint64_t stride4 = stride * 4ull;
+    for (; i + stride * 3ull < count_u4; i += stride4) {
+        const uint4 v0 = src[i];
+        const uint4 v1 = src[i + stride];
+        const uint4 v2 = src[i + stride * 2ull];
+        const uint4 v3 = src[i + stride * 3ull];
+        a0 ^= v0.x ^ v1.x ^ v2.x ^ v3.x;
+        a1 ^= v0.y ^ v1.y ^ v2.y ^ v3.y;
+        a2 ^= v0.z ^ v1.z ^ v2.z ^ v3.z;
+        a3 ^= v0.w ^ v1.w ^ v2.w ^ v3.w;
+    }
+    for (; i < count_u4; i += stride) {
+        const uint4 v = src[i];
+        a0 ^= v.x;
+        a1 ^= v.y;
+        a2 ^= v.z;
+        a3 ^= v.w;
+    }
+    uint32_t acc = a0 ^ a1 ^ a2 ^ a3;
+    acc ^= __shfl_xor(acc, 16);
+    acc ^= __shfl_xor(acc, 8);
+    acc ^= __shfl_xor(acc, 4);
+    acc ^= __shfl_xor(acc, 2);
+    acc ^= __shfl_xor(acc, 1);
+    if ((threadIdx.x & 31u) == 0u) {
+        sink[blockIdx.x * (kReduceBlockSize >> 5u) + (threadIdx.x >> 5u)] = acc;
+    }
+}
+
 core::Status check_launch_error(const char* name) {
     hipError_t err = hipGetLastError();
     if (err == hipSuccess) {
@@ -306,6 +346,33 @@ core::Status launch_mailbox_publish(
         tokens_dev,
         slots_dev);
     return check_launch_error("k_mailbox_publish");
+}
+
+core::Status launch_hw_cal_read_only_u4(
+    const void* src_dev,
+    uint64_t size_bytes,
+    uint32_t* sink_dev,
+    uint32_t grid_blocks,
+    const HipStream& stream) {
+    if (src_dev == nullptr || sink_dev == nullptr || size_bytes < sizeof(uint4) ||
+        grid_blocks == 0u || !stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_hw_cal_read_only_u4 invalid args");
+    }
+    auto guard = HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const uint64_t count_u4 = size_bytes / sizeof(uint4);
+    hipLaunchKernelGGL(
+        k_hw_cal_read_only_u4,
+        dim3(grid_blocks),
+        dim3(kReduceBlockSize),
+        0,
+        stream.native_handle(),
+        static_cast<const uint4*>(src_dev),
+        count_u4,
+        sink_dev);
+    return check_launch_error("k_hw_cal_read_only_u4");
 }
 
 } // namespace valinor::engine::runtime::detail

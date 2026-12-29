@@ -187,4 +187,9 @@ struct KvCopyBlockPartialParams {
     const runtime::HipStream& stream,
     const KvCopyBlockPartialParams& params);
 
+// Pre-loads the paged_attention HIP code object for `k_dtype` (+ aux) onto stream.device_id() during load.
+[[nodiscard]] core::Status preload_paged_attention_module(
+    const runtime::HipStream& stream,
+    KvDtype k_dtype);
+
 } // namespace valinor::engine::kernels

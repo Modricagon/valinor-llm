@@ -3596,6 +3596,31 @@ inline core::Status dispatch_fa2_batched_for_k(
     }
 }
 
+template <KvDtype K_T>
+__launch_bounds__(32)
+__global__ void k_tu_preload_fa2_nop() {}
+
+template <KvDtype K_T>
+inline core::Status preload_fa2_for_k(const runtime::HipStream& stream) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    hipLaunchKernelGGL(
+        HIP_KERNEL_NAME(k_tu_preload_fa2_nop<K_T>),
+        dim3(1u, 1u, 1u),
+        dim3(32u, 1u, 1u),
+        0,
+        stream.native_handle());
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        std::string msg("k_tu_preload_fa2_nop: ");
+        msg += hipGetErrorName(err);
+        return core::Status::Error(core::ErrorCode::InternalError, std::move(msg));
+    }
+    return core::Status::Ok();
+}
+
 } // namespace fa2_dev
 
 } // namespace valinor::engine::kernels::detail

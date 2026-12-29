@@ -4,18 +4,24 @@
 #include "test_runtime_gpu_kernels.hpp"
 
 #include "valinor/core/fault_injector.hpp"
+#include "valinor/engine/kernels/fused_ops.hpp"
+#include "valinor/engine/kernels/gemm.hpp"
+#include "valinor/engine/kernels/paged_attention.hpp"
+#include "valinor/engine/kernels/tp_sampler.hpp"
 #include "valinor/engine/runtime/graph_cache.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
 #include "valinor/engine/runtime/step_params.hpp"
 #include "valinor/engine/runtime/tp_world.hpp"
 #include "valinor/engine/runtime/vram_allocator.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace valinor::core;
@@ -839,5 +845,95 @@ TEST_CASE("GPU: WP1C.1 TpWorld::allreduce_sum_q8 N={2,3,4} P2P vs CoherentHost b
                 p2p_baseline = first_run;
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. M1C HIGH-1 & MED-2 Regression Tests:
+//    - Separate 512 MiB Read-Only vs D2D Copy + 224 MB PCIe H2D Calibration
+//    - Eager .hsaco module preloads
+//    - Coherent dense-stream DMA <-> compute handshake
+// ---------------------------------------------------------------------------
+TEST_CASE("GPU: M1C HIGH-1/MED-2 512 MiB BW Calibration, Module Preloads & Dense-Stream Coherent Sync") {
+    FaultInjector::instance().clear_all();
+    HotLoopGuard::reset_violation_count();
+    const int dev_id = pick_gpu_device();
+
+    // 1. Separate 512 MiB read-only vs 512 MiB D2D copy vs 224.28 MB H2D calibration (RAII zero-leak)
+    {
+        auto cal_res = measure_gpu_bandwidth_512_mib(dev_id, 1u, 3u);
+        REQUIRE_MESSAGE(cal_res.ok(), cal_res.status().to_string());
+        const auto& cal = cal_res.value();
+        CHECK(cal.device_id == dev_id);
+        CHECK(cal.read_buffer_bytes == (512ULL * 1024ULL * 1024ULL));
+        CHECK(cal.copy_buffer_bytes == (512ULL * 1024ULL * 1024ULL));
+        CHECK(cal.h2d_buffer_bytes == 224280576ULL);
+        CHECK(cal.read_median_ms > 0.0);
+        CHECK(cal.copy_median_ms > 0.0);
+        CHECK(cal.h2d_median_ms > 0.0);
+        CHECK(cal.read_only_512_mib_gbps > 50.0);
+        CHECK(cal.d2d_copy_512_mib_gbps > 50.0);
+        CHECK(cal.pcie_h2d_224_mib_gbps > 2.0);
+
+        auto hook = make_hip_gpu_calibrator_hook();
+        CHECK(static_cast<bool>(hook));
+    }
+
+    auto comp_stream = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    auto dma_stream  = HipStream::create(dev_id, StreamKind::Transfer);
+    REQUIRE(comp_stream.ok());
+    REQUIRE(dma_stream.ok());
+
+    // 2. Eager .hsaco module preloads succeed cleanly on valid stream & reject invalid stream
+    {
+        using namespace valinor::engine::kernels;
+        using KernelKvDtype = valinor::engine::kernels::KvDtype;
+        HipStream invalid_stream{};
+        CHECK_FALSE(preload_fused_ops_module(invalid_stream).ok());
+        CHECK_FALSE(preload_paged_attention_module(invalid_stream, KernelKvDtype::Q6).ok());
+        CHECK_FALSE(preload_tp_sampler_module(invalid_stream).ok());
+        CHECK_FALSE(preload_splitk_reduce_module(invalid_stream).ok());
+        CHECK_FALSE(preload_quant_module(invalid_stream, QuantId::Q4_K).ok());
+        CHECK_FALSE(launch_dense_stream_wait_dma(invalid_stream, nullptr, nullptr).ok());
+        CHECK_FALSE(launch_dense_stream_signal_compute(invalid_stream, nullptr, nullptr).ok());
+
+        REQUIRE(preload_fused_ops_module(comp_stream.value()).ok());
+        REQUIRE(preload_tp_sampler_module(comp_stream.value()).ok());
+        REQUIRE(preload_splitk_reduce_module(comp_stream.value()).ok());
+        for (KernelKvDtype kd : {KernelKvDtype::F16, KernelKvDtype::Fp8, KernelKvDtype::Q8,
+                                 KernelKvDtype::Q6, KernelKvDtype::Q5, KernelKvDtype::Q4}) {
+            REQUIRE(preload_paged_attention_module(comp_stream.value(), kd).ok());
+        }
+        for (QuantId q : {QuantId::Q4_K, QuantId::BF16, QuantId::Q8_0}) {
+            REQUIRE(preload_quant_module(comp_stream.value(), q).ok());
+        }
+        REQUIRE(comp_stream.value().synchronize().ok());
+    }
+
+    // 3. Coherent dense-stream wait/signal handshake across compute & async DMA streams
+    {
+        using namespace valinor::engine::kernels;
+        auto flags_res = HipPinnedBuffer::allocate(3u * sizeof(uint64_t), kCoherentPinnedMallocFlags);
+        REQUIRE_MESSAGE(flags_res.ok(), flags_res.status().to_string());
+        auto* h_flags = flags_res.value().host_as<volatile uint64_t>();
+        auto* d_flags = flags_res.value().device_as<uint64_t>();
+
+        h_flags[0] = 0u; // dma_done
+        h_flags[1] = 0u; // comp_done
+        h_flags[2] = 7u; // target_seq
+
+        REQUIRE(launch_dense_stream_wait_dma(comp_stream.value(), &d_flags[0], &d_flags[2]).ok());
+        REQUIRE(launch_dense_stream_signal_compute(comp_stream.value(), &d_flags[1], &d_flags[2]).ok());
+
+        // Compute stream must remain blocked until dma_done reaches target_seq == 7
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        CHECK(h_flags[1] == 0u);
+
+        // Release dma_done from dma_stream and verify compute stream unblocks & signals comp_done == 7
+        REQUIRE(launch_dense_stream_signal_compute(dma_stream.value(), &d_flags[0], &d_flags[2]).ok());
+        REQUIRE(dma_stream.value().synchronize().ok());
+        REQUIRE(comp_stream.value().synchronize().ok());
+        CHECK(h_flags[0] == 7u);
+        CHECK(h_flags[1] == 7u);
     }
 }

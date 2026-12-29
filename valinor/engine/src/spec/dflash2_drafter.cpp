@@ -11,6 +11,7 @@
 #include "valinor/engine/kernels/tp_sampler.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -1676,6 +1677,42 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
     draft_step_seq_ = 0u;
     evicted_        = false;
     loaded_         = true;
+
+    // Eagerly preload drafter HIP code objects (.hsaco) during load() to eliminate first-step lazy load stalls.
+    if (auto s_res = runtime::HipStream::create(cfg_.device_id, runtime::StreamKind::PrimaryCompute, true); s_res.ok()) {
+        const auto& strm = s_res.value();
+        std::vector<kernels::QuantId> used_quants;
+        auto add_q = [&](kernels::QuantId q) {
+            if (q == kernels::QuantId::Unknown) return;
+            if (std::find(used_quants.begin(), used_quants.end(), q) == used_quants.end()) {
+                used_quants.push_back(q);
+            }
+        };
+        add_q(W_fc_.quant);
+        add_q(W_selector_hidden_.quant);
+        add_q(W_embd_active_.quant);
+        add_q(W_lm_head_active_.quant);
+        for (const auto& l : layers_) {
+            add_q(l.W_q.quant);
+            add_q(l.W_k.quant);
+            add_q(l.W_v.quant);
+            add_q(l.W_o.quant);
+            add_q(l.W_ffn_gate.quant);
+            add_q(l.W_ffn_up.quant);
+            add_q(l.W_ffn_down.quant);
+            add_q(l.W_attn_conv_proj.quant);
+            add_q(l.W_ffn_conv_proj.quant);
+        }
+        (void)detail::hip_preload_dflash2_module(strm);
+        (void)kernels::preload_fused_ops_module(strm);
+        (void)kernels::preload_paged_attention_module(strm, kernels::KvDtype::F16);
+        (void)kernels::preload_tp_sampler_module(strm);
+        (void)kernels::preload_splitk_reduce_module(strm);
+        for (kernels::QuantId q : used_quants) {
+            (void)kernels::preload_quant_module(strm, q);
+        }
+        (void)strm.synchronize();
+    }
     return core::Status::Ok();
 #endif
 }
@@ -2265,10 +2302,13 @@ core::Status DFlash2Drafter::load_tp_sharded(
     }
 
     // 5. Lease DynamicPool weights + workspace on EVERY rank, upload weights, allocate StepParams & P2P inboxes
+    // Region A [0, 2048): 2-slot ping-pong (1024B/slot) for fast n_tokens <= 16 ingest (slots, tap_ptrs, StepParams)
+    // Region B [2048, ...): 8-slot StepParams ring (4096B) + tap_table + slots for multi-chunk n_tokens > 16 ingest
     constexpr size_t kMultiIngestMetaOffset = 2048u;
+    constexpr size_t kMultiIngestSpRingBytes = 8u * 512u;
     const size_t im_bytes = std::max<size_t>(
-        4096u,
-        kMultiIngestMetaOffset +
+        8192u,
+        kMultiIngestMetaOffset + kMultiIngestSpRingBytes +
         static_cast<size_t>(swa_ring_blocks_) * sizeof(int32_t) +
         static_cast<size_t>(n_taps) * sizeof(const uint16_t*) +
         static_cast<size_t>(kMaxIngestTokens) * sizeof(int32_t) + 256u);
@@ -2362,7 +2402,7 @@ core::Status DFlash2Drafter::load_tp_sharded(
                 align_up_256_u64(static_cast<uint64_t>(std::max<uint32_t>(B, 16u)) *
                                  std::max<uint32_t>(H, 4u * n_grp) * sizeof(uint16_t)));
             const size_t ingest_in_b = static_cast<size_t>(
-                align_up_256_u64(16ull * H * sizeof(uint16_t)));
+                align_up_256_u64(static_cast<uint64_t>(kMaxIngestTokens) * H * sizeof(uint16_t)));
             for (uint32_t si = 0u; si < 2u; ++si) {
                 auto db = runtime::HipDeviceBuffer::allocate(draft_in_b, rk.device_id, /*uncached=*/true);
                 auto ib = runtime::HipDeviceBuffer::allocate(ingest_in_b, rk.device_id, /*uncached=*/true);
@@ -2396,6 +2436,46 @@ core::Status DFlash2Drafter::load_tp_sharded(
     ingest_meta_slot_    = 0u;
     evicted_             = false;
     loaded_              = true;
+
+    // Eagerly preload drafter HIP code objects (.hsaco) on every TP rank during load_tp_sharded()!
+    if (!tp_ranks_.empty()) {
+        std::vector<kernels::QuantId> used_quants;
+        auto add_q = [&](kernels::QuantId q) {
+            if (q == kernels::QuantId::Unknown) return;
+            if (std::find(used_quants.begin(), used_quants.end(), q) == used_quants.end()) {
+                used_quants.push_back(q);
+            }
+        };
+        const auto& r0 = tp_ranks_[0];
+        add_q(r0.W_fc.quant);
+        add_q(r0.W_selector_hidden.quant);
+        add_q(r0.W_embd_active.quant);
+        add_q(r0.W_lm_head_active.quant);
+        for (const auto& l : r0.layers) {
+            add_q(l.W_q.quant);
+            add_q(l.W_k.quant);
+            add_q(l.W_v.quant);
+            add_q(l.W_o.quant);
+            add_q(l.W_ffn_gate.quant);
+            add_q(l.W_ffn_up.quant);
+            add_q(l.W_ffn_down.quant);
+            add_q(l.W_attn_conv_proj.quant);
+            add_q(l.W_ffn_conv_proj.quant);
+        }
+        (void)tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+            const auto& strm = *tp_ranks_[r].stream;
+            (void)detail::hip_preload_dflash2_module(strm);
+            (void)kernels::preload_fused_ops_module(strm);
+            (void)kernels::preload_paged_attention_module(strm, kernels::KvDtype::F16);
+            (void)kernels::preload_tp_sampler_module(strm);
+            (void)kernels::preload_splitk_reduce_module(strm);
+            for (kernels::QuantId q : used_quants) {
+                (void)kernels::preload_quant_module(strm, q);
+            }
+            return core::Status::Ok();
+        });
+        (void)tp_world_->synchronize_all();
+    }
     return core::Status::Ok();
 #endif
 }
@@ -2614,8 +2694,7 @@ core::Status DFlash2Drafter::ingest_taps(
             return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
         }
 
-        // Stage StepParams into THIS ping-pong host slot (+512) so back-to-back async ingest_taps()
-        // calls (e.g. deferred prefill taps <= 16 immediately followed by header taps) NEVER race!
+        // Stage StepParams into VRAM (keeps all 7 ingest kernel reads local in GDDR6 on Windows WDDM!)
         auto* isp = reinterpret_cast<runtime::StepParams*>(meta_h + 512u);
         *isp = runtime::StepParams{};
         isp->pos                = ctx_len_;
@@ -2637,9 +2716,6 @@ core::Status DFlash2Drafter::ingest_taps(
         const int32_t* slots_dev = (accepted_slots_opt != nullptr) ? ingest_slots_dev_ : nullptr;
 
         auto& mutable_stream = const_cast<runtime::HipStream&>(stream);
-        // Unify all multi-token accepted counts (2..16) into ONE static T_exec=16 graph (WMMA pads
-        // to 16 internally anyway, and k_dflash2_concat_taps/k_qkv_prep read sp_dev->n_tokens!):
-        // eliminates ~148 us per-count HIP Graph capture stalls during speculative decoding!
         const uint32_t T_exec = (n_tokens == 1u) ? 1u : 16u;
         const bool use_staged_fc = host_fc_active_ && fc_staged_ready_ && W_fc_staged_.valid();
         const runtime::GraphKey key{
@@ -2931,71 +3007,93 @@ core::Status DFlash2Drafter::ingest_taps_tp_sharded(
             ((accepted_slots_opt != nullptr) ? 1u : 0u) | (slot << 1u)};
 
         constexpr size_t kFastSlotStride = 1024u;
-        for (uint32_t r = 0u; r < 2u; ++r) {
-            auto& rk = tp_ranks_[r];
-            auto dg  = runtime::HipDeviceGuard::make(rk.device_id);
-            if (!dg.ok()) return dg.status();
+        const bool both_cached =
+            cfg_.enable_graphs &&
+            tp_ranks_[0].graph_cache.contains(key) &&
+            tp_ranks_[1].graph_cache.contains(key);
 
-            uint8_t* meta_h = rk.ingest_meta_pinned.host_as<uint8_t>() + static_cast<size_t>(slot) * kFastSlotStride;
-            if (accepted_slots_opt != nullptr) {
-                std::memcpy(meta_h, accepted_slots_opt, static_cast<size_t>(n_tokens) * sizeof(int32_t));
-            }
-            const void* const* r_taps = resolve_rank_tap_ptrs(r);
-            auto* ptrs_h = reinterpret_cast<const uint16_t**>(meta_h + 256u);
-            for (uint32_t i = 0u; i < n_taps; ++i) {
-                ptrs_h[i] = static_cast<const uint16_t*>(r_taps[i]);
-            }
-            hipError_t err = hipMemcpyAsync(
-                rk.ingest_slots_dev, meta_h, 256u + ptrs_bytes,
-                hipMemcpyHostToDevice, rk.stream->native_handle());
-            if (err != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
-            }
-
-            auto* isp = reinterpret_cast<runtime::StepParams*>(meta_h + 512u);
-            *isp = runtime::StepParams{};
-            isp->step_seq           = next_isq;
-            isp->pos                = ctx_len_;
-            isp->n_kv               = ctx_len_ + n_tokens;
-            isp->n_tokens           = n_tokens;
-            isp->swa_window         = spec_.sliding_window;
-            isp->kv_block_table_dev = rk.bt_dev;
-            hipError_t sp_err = hipMemcpyAsync(
-                rk.ingest_step_params.device_ptr(), isp, sizeof(runtime::StepParams),
-                hipMemcpyHostToDevice, rk.stream->native_handle());
-            if (sp_err != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(sp_err));
-            }
-        }
-
-        if (cfg_.enable_graphs) {
-            bool both_captured = true;
-            for (uint32_t r = 0u; r < 2u; ++r) {
+        // Single parallel pass: write coherent zero-copy ingest metadata + StepParams
+        // (ZERO hipMemcpyAsync / __amd_rocclr_copyBuffer blits!) and immediately replay if cached!
+        if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
                 auto& rk   = tp_ranks_[r];
                 auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
                 auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
                 if (!dg.ok()) return dg.status();
-                const auto* const* tap_table_dev = reinterpret_cast<const uint16_t* const*>(
-                    reinterpret_cast<const uint8_t*>(rk.ingest_slots_dev) + 256u);
-                const int32_t* slots_dev = (accepted_slots_opt != nullptr) ? rk.ingest_slots_dev : nullptr;
-                if (auto st = rk.graph_cache.capture_if_missing(
-                        key, strm, [&](runtime::HipStream& s) {
-                            return record_tp_ingest_rank_p2p(
-                                r, s, tap_table_dev, slots_dev, rk.ingest_step_params.device_ptr(), T_exec, slot);
-                        }); !st.ok()) {
-                    both_captured = false;
-                    break;
+
+                uint8_t* meta_h = rk.ingest_meta_pinned.host_as<uint8_t>() + static_cast<size_t>(slot) * kFastSlotStride;
+                if (accepted_slots_opt != nullptr) {
+                    std::memcpy(meta_h, accepted_slots_opt, static_cast<size_t>(n_tokens) * sizeof(int32_t));
                 }
+                const void* const* r_taps = resolve_rank_tap_ptrs(r);
+                auto* ptrs_h = reinterpret_cast<const uint16_t**>(meta_h + 256u);
+                for (uint32_t i = 0u; i < n_taps; ++i) {
+                    ptrs_h[i] = static_cast<const uint16_t*>(r_taps[i]);
+                }
+
+                auto* isp = reinterpret_cast<runtime::StepParams*>(meta_h + 512u);
+                *isp = runtime::StepParams{};
+                isp->step_seq           = next_isq;
+                isp->pos                = ctx_len_;
+                isp->n_kv               = ctx_len_ + n_tokens;
+                isp->n_tokens           = n_tokens;
+                isp->swa_window         = spec_.sliding_window;
+                isp->kv_block_table_dev = rk.bt_dev;
+                std::atomic_thread_fence(std::memory_order_release);
+
+                if (both_cached) {
+                    if (auto gst = rk.graph_cache.launch_cached(key, strm); !gst.ok()) {
+                        return gst;
+                    }
+                    strm.flush();
+                    return core::Status::Ok();
+                }
+                return core::Status::Ok();
+            }); !st.ok()) {
+            return st;
+        }
+        if (both_cached) {
+            ctx_len_             += n_tokens;
+            ctx_tokens_ingested_ += n_tokens;
+            return core::Status::Ok();
+        }
+
+        if (cfg_.enable_graphs) {
+            auto capture_ingest_rank = [&](uint32_t r) -> core::Status {
+                auto& rk   = tp_ranks_[r];
+                auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
+                auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                if (!dg.ok()) return dg.status();
+                const uint8_t* meta_dev = rk.ingest_meta_pinned.device_as<uint8_t>() + static_cast<size_t>(slot) * kFastSlotStride;
+                const auto* const* tap_table_dev = reinterpret_cast<const uint16_t* const*>(meta_dev + 256u);
+                const int32_t* slots_dev = (accepted_slots_opt != nullptr)
+                                               ? reinterpret_cast<const int32_t*>(meta_dev)
+                                               : nullptr;
+                const auto* sp_dev = reinterpret_cast<const runtime::StepParams*>(meta_dev + 512u);
+                return rk.graph_cache.capture_if_missing(
+                    key, strm, [&](runtime::HipStream& s) {
+                        return record_tp_ingest_rank_p2p(
+                            r, s, tap_table_dev, slots_dev, sp_dev, T_exec, slot);
+                    });
+            };
+            bool both_captured = false;
+            if (!tp_world_->config().same_gpu_virtual) {
+                both_captured = tp_world_->parallel_for_ranks(capture_ingest_rank).ok();
+            } else {
+                both_captured = capture_ingest_rank(0u).ok() && capture_ingest_rank(1u).ok();
             }
             if (both_captured) {
-                for (uint32_t r = 0u; r < 2u; ++r) {
-                    auto& rk   = tp_ranks_[r];
-                    auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
-                    auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
-                    if (!dg.ok()) return dg.status();
-                    if (auto st = rk.graph_cache.launch_cached(key, strm); !st.ok()) {
-                        return st;
-                    }
+                if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                        auto& rk   = tp_ranks_[r];
+                        auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
+                        auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                        if (!dg.ok()) return dg.status();
+                        if (auto gst = rk.graph_cache.launch_cached(key, strm); !gst.ok()) {
+                            return gst;
+                        }
+                        strm.flush();
+                        return core::Status::Ok();
+                    }); !st.ok()) {
+                    return st;
                 }
                 ctx_len_             += n_tokens;
                 ctx_tokens_ingested_ += n_tokens;
@@ -3009,11 +3107,14 @@ core::Status DFlash2Drafter::ingest_taps_tp_sharded(
                 auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
                 auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
                 if (!dg.ok()) return dg.status();
-                const auto* const* tap_table_dev = reinterpret_cast<const uint16_t* const*>(
-                    reinterpret_cast<const uint8_t*>(rk.ingest_slots_dev) + 256u);
-                const int32_t* slots_dev = (accepted_slots_opt != nullptr) ? rk.ingest_slots_dev : nullptr;
+                const uint8_t* meta_dev = rk.ingest_meta_pinned.device_as<uint8_t>() + static_cast<size_t>(slot) * kFastSlotStride;
+                const auto* const* tap_table_dev = reinterpret_cast<const uint16_t* const*>(meta_dev + 256u);
+                const int32_t* slots_dev = (accepted_slots_opt != nullptr)
+                                               ? reinterpret_cast<const int32_t*>(meta_dev)
+                                               : nullptr;
+                const auto* sp_dev = reinterpret_cast<const runtime::StepParams*>(meta_dev + 512u);
                 return record_tp_ingest_rank_p2p(
-                    r, strm, tap_table_dev, slots_dev, rk.ingest_step_params.device_ptr(), T_exec, slot);
+                    r, strm, tap_table_dev, slots_dev, sp_dev, T_exec, slot);
             }); !st.ok()) {
             return st;
         }
@@ -3022,8 +3123,10 @@ core::Status DFlash2Drafter::ingest_taps_tp_sharded(
         return core::Status::Ok();
     }
 
-    // Generic multi-rank / multi-chunk / --tp-same-gpu / non-P2P ingestion via TpWorld::allreduce_sum_fp32
-    constexpr size_t kMultiIngestMetaOffset = 2048u;
+    // Multi-token prompt tap ingestion (n_tokens > 16):
+    // Region B layout: [2048..6144) = 8-slot StepParams ring, [6144..) = tap_table + slots
+    constexpr size_t kMultiIngestSpOffset   = 2048u;
+    constexpr size_t kMultiIngestMetaOffset = 2048u + 8u * 512u;
     for (uint32_t r = 0u; r < tp_world_size_; ++r) {
         auto& rk = tp_ranks_[r];
         auto* tap_table_h = reinterpret_cast<const uint16_t**>(
@@ -3032,6 +3135,232 @@ core::Status DFlash2Drafter::ingest_taps_tp_sharded(
         for (uint32_t i = 0u; i < n_taps; ++i) {
             tap_table_h[i] = static_cast<const uint16_t*>(r_taps[i]);
         }
+    }
+
+    // Physical 2-GPU BAR1 P2P fast path for n_tokens > 16:
+    // eliminates ALL host-sync allreduce_sum_fp32 bubbles & fuses multi-layer W_k/W_v projections!
+    if (tp_p2p_active_) {
+        uint32_t cursor    = 0u;
+        uint32_t chunk_idx = 0u;
+        while (cursor < n_tokens) {
+            if (chunk_idx >= 8u && (chunk_idx & 7u) == 0u) {
+                if (auto st = tp_world_->synchronize_all(); !st.ok()) {
+                    return st;
+                }
+            }
+            const uint32_t chunk     = std::min<uint32_t>(kMaxIngestTokens, n_tokens - cursor);
+            const uint64_t next_isq  = ++ingest_step_seq_;
+            const uint32_t inbox_sl  = ingest_meta_slot_ & 1u;
+            ingest_meta_slot_       ^= 1u;
+            const uint32_t sp_slot   = chunk_idx & 7u;
+
+            if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                    auto& rk   = tp_ranks_[r];
+                    auto& peer = tp_ranks_[1u - r];
+                    auto& strm = *rk.stream;
+                    auto dg    = runtime::HipDeviceGuard::make(rk.device_id);
+                    if (!dg.ok()) return dg.status();
+
+                    const uint32_t KV_DIM_local = rk.kv_assign.kv_head_count * spec_.head_dim;
+                    auto* multi_base_h   = rk.ingest_meta_pinned.host_as<uint8_t>() + kMultiIngestMetaOffset;
+                    auto* multi_base_dev = rk.ingest_meta_pinned.device_as<uint8_t>() + kMultiIngestMetaOffset;
+                    const auto* const* tap_table_dev = reinterpret_cast<const uint16_t* const*>(multi_base_dev);
+                    const int32_t* slots_dev = nullptr;
+                    if (accepted_slots_opt != nullptr) {
+                        auto* slots_h = reinterpret_cast<int32_t*>(
+                            multi_base_h + align_up_256_u64(static_cast<uint64_t>(n_taps) * sizeof(const uint16_t*)));
+                        std::memcpy(slots_h, accepted_slots_opt + cursor, static_cast<size_t>(chunk) * sizeof(int32_t));
+                        hipError_t err = hipMemcpyAsync(
+                            rk.ingest_slots_dev, slots_h, static_cast<size_t>(chunk) * sizeof(int32_t),
+                            hipMemcpyHostToDevice, strm.native_handle());
+                        if (err != hipSuccess) {
+                            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                        }
+                        slots_dev = rk.ingest_slots_dev;
+                    }
+
+                    auto* isp_h = reinterpret_cast<runtime::StepParams*>(
+                        rk.ingest_meta_pinned.host_as<uint8_t>() + kMultiIngestSpOffset + static_cast<size_t>(sp_slot) * 512u);
+                    const auto* isp_dev = reinterpret_cast<const runtime::StepParams*>(
+                        rk.ingest_meta_pinned.device_as<uint8_t>() + kMultiIngestSpOffset + static_cast<size_t>(sp_slot) * 512u);
+                    *isp_h = runtime::StepParams{};
+                    isp_h->step_seq           = next_isq;
+                    isp_h->pos                = ctx_len_;
+                    isp_h->n_kv               = ctx_len_ + chunk;
+                    isp_h->n_tokens           = chunk;
+                    isp_h->swa_window         = spec_.sliding_window;
+                    isp_h->kv_block_table_dev = rk.bt_dev;
+                    std::atomic_thread_fence(std::memory_order_release);
+
+                    // 1. Concat local FC column shard + col-sharded W_fc GEMM (with fused BAR1 FP16 push + signal when chunk <= 64!)
+                    if (auto s = detail::hip_launch_dflash2_concat_taps(
+                            strm, tap_table_dev, slots_dev,
+                            static_cast<uint16_t*>(rk.concat_taps_f16), n_taps, chunk, H, cursor, nullptr,
+                            static_cast<uint32_t>(rk.fc_col_shard.start),
+                            static_cast<uint32_t>(rk.fc_col_shard.count())); !s.ok()) {
+                        return s;
+                    }
+                    void*       peer_inbox = peer.ingest_peer_inbox_buf[inbox_sl].data();
+                    const void* my_inbox   = rk.ingest_peer_inbox_buf[inbox_sl].data();
+                    const bool  fuse_fc_f16 = kernels::can_fuse_gemm_prefill_peer_push_f16(
+                        rk.W_fc.rows, rk.W_fc.cols, chunk, false);
+                    if (fuse_fc_f16) {
+                        kernels::GemmPeerPushF16 pp{};
+                        pp.peer_dst_f16       = peer_inbox;
+                        pp.local_done_counter = rk.ingest_counter_dev;
+                        pp.peer_signal_dev    = peer.ingest_signal_dev;
+                        pp.step_params_dev    = isp_dev;
+                        pp.phase_id           = 1u;
+                        pp.local_also_f16     = true;
+                        if (auto s = kernels::gemm_f16_in_f32_out_peer_push_f16(
+                                strm, rk.W_fc, rk.concat_taps_f16, rk.ctx_f32, chunk,
+                                rk.gemm_scratch, rk.gemm_scratch_b, pp, false, 1u); !s.ok()) {
+                            return s;
+                        }
+                    } else {
+                        if (auto s = kernels::gemm_f16_in_f32_out(
+                                strm, rk.W_fc, rk.concat_taps_f16, rk.ctx_f32, chunk,
+                                rk.gemm_scratch, rk.gemm_scratch_b, false); !s.ok()) {
+                            return s;
+                        }
+                        if (auto s = kernels::launch_push_peer_and_signal_f32_to_f16(
+                                strm, rk.ctx_f32, peer_inbox, static_cast<uint64_t>(chunk) * H,
+                                rk.ingest_counter_dev, peer.ingest_signal_dev, isp_dev, 1u); !s.ok()) {
+                            return s;
+                        }
+                    }
+
+                    // 2. Hardware BAR1 wait + fused AllReduce + enc.output_norm -> ctx_norm_f16
+                    {
+                        kernels::MTurnParams mt{};
+                        mt.residual_f32       = nullptr;
+                        mt.delta_f32          = rk.ctx_f32;
+                        mt.delta_peer_f16     = my_inbox;
+                        mt.pre_norm_w_f32     = rk.enc_output_norm_w;
+                        mt.norm_out_f16       = rk.ctx_norm_f16;
+                        mt.step_params_dev    = isp_dev;
+                        mt.T                  = chunk;
+                        mt.H                  = H;
+                        mt.rms_eps            = spec_.rms_eps;
+                        mt.peer_first_order   = (r == 1u);
+                        mt.local_delta_is_f16 = fuse_fc_f16;
+                        mt.replace_residual   = true;
+                        mt.wait_signal_dev    = rk.ingest_signal_dev;
+                        mt.wait_phase_id      = 1u;
+                        if (auto s = kernels::launch_m_turn(strm, mt); !s.ok()) {
+                            return s;
+                        }
+                    }
+
+                    // 3. Fused multi-layer W_k/W_v projection + per-layer SWA KV scatter
+                    const bool can_pack_all_kv =
+                        (spec_.n_layers >= 2u) &&
+                        (static_cast<uint64_t>(spec_.n_layers) * chunk <= kMaxIngestTokens);
+                    if (can_pack_all_kv) {
+                        const size_t slice_elems = static_cast<size_t>(chunk) * KV_DIM_local;
+                        auto* k_base = static_cast<uint16_t*>(rk.k_f16);
+                        auto* v_base = static_cast<uint16_t*>(rk.v_f16);
+                        std::vector<const kernels::WeightTensor*> weights;
+                        std::vector<void*>                        outs;
+                        weights.reserve(static_cast<size_t>(spec_.n_layers) * 2u);
+                        outs.reserve(static_cast<size_t>(spec_.n_layers) * 2u);
+                        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+                            weights.push_back(&rk.layers[l].W_k);
+                            outs.push_back(k_base + static_cast<size_t>(l) * slice_elems);
+                            weights.push_back(&rk.layers[l].W_v);
+                            outs.push_back(v_base + static_cast<size_t>(l) * slice_elems);
+                        }
+                        size_t m = 0u;
+                        while (m < weights.size()) {
+                            const size_t batch = std::min<size_t>(weights.size() - m, kernels::kMaxMultiGemmMats);
+                            if (batch >= 2u) {
+                                if (auto s = kernels::gemm_multi_f16_in_f16_out(
+                                        strm,
+                                        std::span<const kernels::WeightTensor* const>(weights.data() + m, batch),
+                                        rk.ctx_norm_f16,
+                                        std::span<void* const>(outs.data() + m, batch),
+                                        chunk, rk.gemm_scratch, rk.gemm_scratch_b); !s.ok()) {
+                                    return s;
+                                }
+                                m += batch;
+                            } else {
+                                if (auto s = kernels::gemm_f16_in_f16_out(
+                                        strm, *weights[m], rk.ctx_norm_f16, outs[m], chunk,
+                                        rk.gemm_scratch, rk.gemm_scratch_b, false); !s.ok()) {
+                                    return s;
+                                }
+                                m += 1u;
+                            }
+                        }
+                        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+                            const auto& layer = rk.layers[l];
+                            kernels::QkvPrepParams qp{};
+                            qp.k_in_f16        = k_base + static_cast<size_t>(l) * slice_elems;
+                            qp.v_in_f16        = v_base + static_cast<size_t>(l) * slice_elems;
+                            qp.k_pool          = layer.k_pool_dev;
+                            qp.v_pool          = layer.v_pool_dev;
+                            qp.k_norm_w_f32    = layer.k_norm_w;
+                            qp.block_table_dev = rk.bt_dev;
+                            qp.T               = chunk;
+                            qp.n_head_q        = 0u;
+                            qp.n_head_kv       = rk.kv_assign.kv_head_count;
+                            qp.head_dim        = spec_.head_dim;
+                            qp.rope_dim        = spec_.rope_dim;
+                            qp.pos_base        = ctx_len_;
+                            qp.swa_ring_blocks = swa_ring_blocks_;
+                            qp.rms_eps         = spec_.rms_eps;
+                            qp.freq_base       = spec_.rope_freq_base;
+                            qp.rope_mode       = cfg_.rope_mode;
+                            qp.k_dtype         = kernels::KvDtype::F16;
+                            qp.v_dtype         = kernels::KvDtype::F16;
+                            if (auto s = kernels::launch_qkv_prep(strm, qp); !s.ok()) {
+                                return s;
+                            }
+                        }
+                    } else {
+                        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
+                            const auto& layer = rk.layers[l];
+                            const kernels::WeightTensor* kv_w[2] = {&layer.W_k, &layer.W_v};
+                            void* kv_o[2]                        = {rk.k_f16, rk.v_f16};
+                            if (auto s = kernels::gemm_multi_f16_in_f16_out(
+                                    strm, kv_w, rk.ctx_norm_f16, kv_o, chunk,
+                                    rk.gemm_scratch, rk.gemm_scratch_b); !s.ok()) {
+                                return s;
+                            }
+                            kernels::QkvPrepParams qp{};
+                            qp.k_in_f16        = rk.k_f16;
+                            qp.v_in_f16        = rk.v_f16;
+                            qp.k_pool          = layer.k_pool_dev;
+                            qp.v_pool          = layer.v_pool_dev;
+                            qp.k_norm_w_f32    = layer.k_norm_w;
+                            qp.block_table_dev = rk.bt_dev;
+                            qp.T               = chunk;
+                            qp.n_head_q        = 0u;
+                            qp.n_head_kv       = rk.kv_assign.kv_head_count;
+                            qp.head_dim        = spec_.head_dim;
+                            qp.rope_dim        = spec_.rope_dim;
+                            qp.pos_base        = ctx_len_;
+                            qp.swa_ring_blocks = swa_ring_blocks_;
+                            qp.rms_eps         = spec_.rms_eps;
+                            qp.freq_base       = spec_.rope_freq_base;
+                            qp.rope_mode       = cfg_.rope_mode;
+                            qp.k_dtype         = kernels::KvDtype::F16;
+                            qp.v_dtype         = kernels::KvDtype::F16;
+                            if (auto s = kernels::launch_qkv_prep(strm, qp); !s.ok()) {
+                                return s;
+                            }
+                        }
+                    }
+                    return core::Status::Ok();
+                }); !st.ok()) {
+                return st;
+            }
+            ctx_len_             += chunk;
+            ctx_tokens_ingested_ += chunk;
+            cursor               += chunk;
+            ++chunk_idx;
+        }
+        return core::Status::Ok();
     }
 
     std::vector<float*> ctx_ptrs(tp_world_size_, nullptr);
@@ -4570,56 +4899,79 @@ core::Status DFlash2Drafter::propose_tree_tp_sharded(
     const uint64_t next_sq  = ++draft_step_seq_;
     const bool     short_kv = (B >= 8u && B <= 16u && (ctx_len_ + B) <= 192u);
 
-    // Upload static StepParams asynchronously to every rank
-    for (uint32_t r = 0u; r < tp_world_size_; ++r) {
-        auto& rk = tp_ranks_[r];
-        auto  dg = runtime::HipDeviceGuard::make(rk.device_id);
-        if (!dg.ok()) return dg.status();
-        auto* sp = rk.step_params.host_ptr();
-        sp->step_seq           = next_sq;
-        sp->pos                = ctx_len_;
-        sp->n_kv               = ctx_len_ + B;
-        sp->n_tokens           = B;
-        sp->seq_id             = static_cast<uint32_t>(anchor_token);
-        sp->swa_window         = spec_.sliding_window;
-        sp->kv_block_table_dev = rk.bt_dev;
-        sp->kv_write_slots_dev = nullptr;
-        sp->tree_mask_dev      = nullptr;
-        sp->mailbox_dev        = (r == 0u) ? mailbox_.device_ptr() : nullptr;
-        if (auto st = rk.step_params.upload_async(*rk.stream); !st.ok()) {
-            return st;
-        }
+    const uint32_t g_aux = (spec_.has_selector ? 1u : 0u) | (short_kv ? 2u : 0u);
+    const runtime::GraphKey key{kDFlashTpDraftGraphTag, B, g_aux};
+    const bool fast_draft_hit =
+        tp_p2p_active_ && cfg_.enable_graphs &&
+        tp_ranks_[0].graph_cache.contains(key) &&
+        tp_ranks_[1].graph_cache.contains(key);
+
+    // Upload static StepParams asynchronously to every rank in parallel
+    // (and immediately replay both GPUs' draft graphs in the SAME parallel pass when cached!)
+    if (auto st = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+            auto& rk   = tp_ranks_[r];
+            auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
+            auto  dg   = runtime::HipDeviceGuard::make(rk.device_id);
+            if (!dg.ok()) return dg.status();
+            auto* sp = rk.step_params.host_ptr();
+            sp->step_seq           = next_sq;
+            sp->pos                = ctx_len_;
+            sp->n_kv               = ctx_len_ + B;
+            sp->n_tokens           = B;
+            sp->seq_id             = static_cast<uint32_t>(anchor_token);
+            sp->swa_window         = spec_.sliding_window;
+            sp->kv_block_table_dev = rk.bt_dev;
+            sp->kv_write_slots_dev = nullptr;
+            sp->tree_mask_dev      = nullptr;
+            sp->mailbox_dev        = (r == 0u) ? mailbox_.device_ptr() : nullptr;
+            if (auto ust = rk.step_params.upload_async(strm); !ust.ok()) {
+                return ust;
+            }
+            if (fast_draft_hit) {
+                if (auto gst = rk.graph_cache.launch_cached(key, strm); !gst.ok()) {
+                    return gst;
+                }
+                strm.flush();
+                return core::Status::Ok();
+            }
+            return core::Status::Ok();
+        }); !st.ok()) {
+        return st;
     }
 
     if (tp_p2p_active_) {
-        const uint32_t g_aux = (spec_.has_selector ? 1u : 0u) | (short_kv ? 2u : 0u);
-        const runtime::GraphKey key{kDFlashTpDraftGraphTag, B, g_aux};
-        bool launched_graph = false;
+        bool launched_graph = fast_draft_hit;
 
-        if (cfg_.enable_graphs) {
-            bool both_captured = true;
-            for (uint32_t r = 0u; r < 2u; ++r) {
+        if (!launched_graph && cfg_.enable_graphs) {
+            auto capture_draft_rank = [&](uint32_t r) -> core::Status {
                 auto& rk   = tp_ranks_[r];
                 auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
                 auto  dg   = runtime::HipDeviceGuard::make(rk.device_id);
                 if (!dg.ok()) return dg.status();
-                if (auto st = rk.graph_cache.capture_if_missing(
-                        key, strm, [&](runtime::HipStream& s) {
-                            return record_tp2_p2p_draft_rank(r, s, B, short_kv);
-                        }); !st.ok()) {
-                    both_captured = false;
-                    break;
-                }
+                return rk.graph_cache.capture_if_missing(
+                    key, strm, [&](runtime::HipStream& s) {
+                        return record_tp2_p2p_draft_rank(r, s, B, short_kv);
+                    });
+            };
+            bool both_captured = false;
+            if (!tp_world_->config().same_gpu_virtual) {
+                both_captured = tp_world_->parallel_for_ranks(capture_draft_rank).ok();
+            } else {
+                both_captured = capture_draft_rank(0u).ok() && capture_draft_rank(1u).ok();
             }
             if (both_captured) {
-                for (uint32_t r = 0u; r < 2u; ++r) {
-                    auto& rk   = tp_ranks_[r];
-                    auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
-                    auto  dg   = runtime::HipDeviceGuard::make(rk.device_id);
-                    if (!dg.ok()) return dg.status();
-                    if (auto st = rk.graph_cache.launch_cached(key, strm); !st.ok()) {
-                        return st;
-                    }
+                if (auto lst = tp_world_->parallel_for_ranks([&](uint32_t r) -> core::Status {
+                        auto& rk   = tp_ranks_[r];
+                        auto& strm = const_cast<runtime::HipStream&>(*rk.stream);
+                        auto  dg   = runtime::HipDeviceGuard::make(rk.device_id);
+                        if (!dg.ok()) return dg.status();
+                        if (auto gst = rk.graph_cache.launch_cached(key, strm); !gst.ok()) {
+                            return gst;
+                        }
+                        strm.flush();
+                        return core::Status::Ok();
+                    }); !lst.ok()) {
+                    return lst;
                 }
                 launched_graph = true;
             }

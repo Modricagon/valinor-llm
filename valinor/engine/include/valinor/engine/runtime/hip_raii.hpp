@@ -1,5 +1,6 @@
 #pragma once
 
+#include "valinor/core/calibration.hpp"
 #include "valinor/core/fault_injector.hpp"
 #include "valinor/core/hw_probe.hpp"
 #include "valinor/core/result.hpp"
@@ -443,5 +444,41 @@ private:
     HipModuleHandle module_    = nullptr;
     int             device_id_ = -1;
 };
+
+// ---------------------------------------------------------------------------
+// Live GPU Bandwidth Calibration (512 MiB Read-Only vs 512 MiB D2D Copy + H2D)
+// Separately measures sustained read-only VRAM BW (never substituted with D2D copy)
+// and layer-sized pinned PCIe H2D DMA BW; frees all calibration buffers before return.
+// ---------------------------------------------------------------------------
+struct GpuBandwidthCalibration {
+    int         device_id              = 0;
+    std::string name;
+    std::string gcn_arch_name;
+    uint64_t    read_buffer_bytes      = 0;
+    uint64_t    copy_buffer_bytes      = 0;
+    uint64_t    h2d_buffer_bytes       = 0;
+    double      read_only_512_mib_gbps = 0.0;
+    double      d2d_copy_512_mib_gbps  = 0.0;
+    double      pcie_h2d_224_mib_gbps  = 0.0;
+    double      read_median_ms         = 0.0;
+    double      copy_median_ms         = 0.0;
+    double      h2d_median_ms          = 0.0;
+};
+
+[[nodiscard]] core::Result<GpuBandwidthCalibration> measure_gpu_bandwidth_512_mib(
+    int device_id = -1,
+    uint32_t warmup_iters = 2u,
+    uint32_t measure_iters = 7u);
+
+[[nodiscard]] core::GpuCalibratorHook make_hip_gpu_calibrator_hook();
+
+namespace detail {
+core::Status launch_hw_cal_read_only_u4(
+    const void* src_dev,
+    uint64_t size_bytes,
+    uint32_t* sink_dev,
+    uint32_t grid_blocks,
+    const HipStream& stream);
+} // namespace detail
 
 } // namespace valinor::engine::runtime

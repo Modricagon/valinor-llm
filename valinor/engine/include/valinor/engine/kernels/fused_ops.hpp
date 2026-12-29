@@ -139,6 +139,19 @@ struct PushPeerQ8Params {
     const runtime::StepParams* step_params_dev,
     uint32_t phase_id);
 
+// Single-graph DENSE_HOST_STREAM coherent SDMA handshake kernels (1 Wave32, 0 spills):
+//   - wait_dma spins acquire on dma_done_dev until >= *target_seq_dev (written by async SDMA H2D)
+//   - signal_compute stores *target_seq_dev release to comp_done_dev (polled by host to issue next H2D)
+[[nodiscard]] core::Status launch_dense_stream_wait_dma(
+    const runtime::HipStream& stream,
+    const uint64_t* dma_done_dev,
+    const uint64_t* target_seq_dev);
+
+[[nodiscard]] core::Status launch_dense_stream_signal_compute(
+    const runtime::HipStream& stream,
+    uint64_t* comp_done_dev,
+    const uint64_t* target_seq_dev);
+
 // Logit epilogue: for each element x in [T, vocab_local]:
 //   x = logit_scale * x;
 //   if (softcap > 0.0f) x = softcap * tanhf(x / softcap);
@@ -256,5 +269,8 @@ struct LoopIterConditionParams {
 [[nodiscard]] core::Status launch_loop_iter_condition(
     const runtime::HipStream& stream,
     const LoopIterConditionParams& params);
+
+// Pre-loads the fused_ops HIP code object onto stream.device_id() during model load.
+[[nodiscard]] core::Status preload_fused_ops_module(const runtime::HipStream& stream);
 
 } // namespace valinor::engine::kernels

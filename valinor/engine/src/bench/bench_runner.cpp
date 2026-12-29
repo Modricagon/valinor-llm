@@ -329,6 +329,20 @@ std::string format_bench_report_text(const BenchReport& r) {
         << " ms | mean TTFT=" << r.summary.mean_ttft_ms << " ms\n";
     oss << "  Roofline: " << std::setprecision(1) << r.summary.achieved_gbps
         << " GB/s / " << r.peak_gddr_gbps << " GB/s (" << r.summary.roofline_pct << "%)\n";
+    if (r.in_engine_h2d.has_value() && r.in_engine_h2d->transfers > 0u) {
+        const auto& h2d = *r.in_engine_h2d;
+        oss << "  In-Engine H2D DMA: " << std::setprecision(2) << h2d.in_engine_h2d_transfer_gbps
+            << " GB/s (" << h2d.transfers << " transfers, "
+            << std::setprecision(1) << (static_cast<double>(h2d.total_bytes) / (1024.0 * 1024.0)) << " MiB in "
+            << std::setprecision(2) << h2d.total_ms << " ms";
+        if (h2d.ffn_transfers > 0u) {
+            oss << "; FFN=" << std::setprecision(2) << h2d.ffn_gbps << " GB/s [" << h2d.ffn_transfers << "x]";
+        }
+        if (h2d.fc_transfers > 0u) {
+            oss << "; FC=" << std::setprecision(2) << h2d.fc_gbps << " GB/s [" << h2d.fc_transfers << "x]";
+        }
+        oss << ")\n";
+    }
 
     if (!r.prefill.empty()) {
         oss << "\nCold Prefill Sweep:\n";
@@ -488,6 +502,24 @@ std::string bench_report_to_json(const BenchReport& r) {
 
     if (r.roofline.has_value()) {
         j["roofline_profile"] = nlohmann::json::parse(format_roofline_json(*r.roofline));
+    }
+    if (r.in_engine_h2d.has_value() && r.in_engine_h2d->transfers > 0u) {
+        const auto& h2d = *r.in_engine_h2d;
+        j["in_engine_h2d_transfer_gbps"] = h2d.in_engine_h2d_transfer_gbps;
+        j["in_engine_h2d"] = {
+            {"transfers", h2d.transfers},
+            {"total_bytes", h2d.total_bytes},
+            {"total_ms", h2d.total_ms},
+            {"in_engine_h2d_transfer_gbps", h2d.in_engine_h2d_transfer_gbps},
+            {"ffn_transfers", h2d.ffn_transfers},
+            {"ffn_bytes", h2d.ffn_bytes},
+            {"ffn_total_ms", h2d.ffn_total_ms},
+            {"ffn_gbps", h2d.ffn_gbps},
+            {"fc_transfers", h2d.fc_transfers},
+            {"fc_bytes", h2d.fc_bytes},
+            {"fc_total_ms", h2d.fc_total_ms},
+            {"fc_gbps", h2d.fc_gbps},
+        };
     }
     j["markdown_table"] = format_bench_report_markdown(r);
     return j.dump(2);

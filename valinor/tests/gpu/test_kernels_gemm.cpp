@@ -2481,3 +2481,286 @@ TEST_CASE("GPU: MED-5 gemm_f16_in_f32_out_peer_push_f16 non-fused unsignaled fal
         CHECK(std::memcmp(h_ref.data(), h_got.data(), n_tail * sizeof(uint16_t)) == 0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// M1C HIGH-1 & MED-2 Regression Tests:
+//   1. k_swiglu_decode_wmma_shared_x (Q4_K K=2048, T=8 & T=16) numerical parity
+//   2. k_gemm_prefill_wmma_peer_f16 (T=32, 42, 64, local_also_f16 + BAR1 signal)
+//   3. k_gemm_prefill_wmma_128_peer_q8 (T=87, 128) & signaled 128x128 (T=257)
+//   4. k_m_turn_reg8k_q8 BAR1 acquire-wait handshake
+// ---------------------------------------------------------------------------
+TEST_CASE("GPU: M1C HIGH-1/MED-2 SwiGLU Shared-X, Prefill Peer-Push F16/Q8 & M-Turn Q8 BAR1 Wait") {
+    const int dev_id = pick_gpu_device();
+    auto stream = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream.ok());
+
+    auto scratch = HipDeviceBuffer::allocate(8ULL << 20, dev_id).value();
+    auto sp_buf  = StepParamsBuffer::create(dev_id, true).value();
+    auto sig_buf = HipDeviceBuffer::allocate(256u, dev_id, /*uncached=*/true).value();
+    auto* sig_u64 = sig_buf.as<uint64_t>();
+    auto* cnt_u32 = reinterpret_cast<uint32_t*>(sig_buf.as<uint8_t>() + 64u);
+
+    // 1. SwiGLU decode shared-X (Q4_K, K=2048 -> n_col_tiles=8, split_k=1, T=8 & T=16)
+    {
+        const uint32_t N = 256u;
+        const uint32_t K = 2048u;
+        auto Wg = create_synthetic_matrix(dev_id, QuantId::Q4_K, N, K, 0xC101u);
+        auto Wu = create_synthetic_matrix(dev_id, QuantId::Q4_K, N, K, 0xC102u);
+
+        for (uint32_t T : {8u, 16u}) {
+            CAPTURE(T);
+            const auto hx = make_synthetic_x_f16(T, K, 0xC110u + T);
+            auto dx = HipDeviceBuffer::allocate(hx.size() * sizeof(uint16_t), dev_id).value();
+            REQUIRE(dx.copy_from_host(hx.data(), hx.size() * sizeof(uint16_t)).ok());
+
+            const size_t elems = static_cast<size_t>(T) * N;
+            auto dg_ref = HipDeviceBuffer::allocate(elems * sizeof(float), dev_id).value();
+            auto du_ref = HipDeviceBuffer::allocate(elems * sizeof(float), dev_id).value();
+            auto dy_got = HipDeviceBuffer::allocate(elems * sizeof(uint16_t), dev_id).value();
+
+            REQUIRE(gemm_f16_in_f32_out(
+                stream.value(), Wg.tensor, dx.data(), dg_ref.as<float>(), T,
+                scratch.data(), scratch.size_bytes(), false, 1u).ok());
+            REQUIRE(gemm_f16_in_f32_out(
+                stream.value(), Wu.tensor, dx.data(), du_ref.as<float>(), T,
+                scratch.data(), scratch.size_bytes(), false, 1u).ok());
+            REQUIRE(gemm_swiglu_f16_in_f16_out(
+                stream.value(), Wg.tensor, Wu.tensor, dx.data(), dy_got.data(), T,
+                scratch.data(), scratch.size_bytes(), 1u).ok());
+            REQUIRE(stream.value().synchronize().ok());
+
+            std::vector<float>    hg(elems), hu(elems);
+            std::vector<uint16_t> hy(elems);
+            REQUIRE(dg_ref.copy_to_host(hg.data(), elems * sizeof(float)).ok());
+            REQUIRE(du_ref.copy_to_host(hu.data(), elems * sizeof(float)).ok());
+            REQUIRE(dy_got.copy_to_host(hy.data(), elems * sizeof(uint16_t)).ok());
+
+            std::vector<double> ref_wmma(elems);
+            std::vector<float>  got_f32(elems);
+            for (size_t i = 0; i < elems; ++i) {
+                const double g = static_cast<double>(hg[i]);
+                ref_wmma[i] = (g / (1.0 + std::exp(-g))) * static_cast<double>(hu[i]);
+                got_f32[i]  = f16_to_f32(hy[i]);
+                REQUIRE(std::isfinite(got_f32[i]));
+            }
+            check_allclose_f32(got_f32, ref_wmma, 3e-3, 3e-3, "swiglu_shared_x");
+        }
+    }
+
+    // 2. Fused Prefill Peer-Push F16 (T in [17..64], local_also_f16=true + BAR1 atomic signal)
+    {
+        const uint32_t N = 512u;
+        const uint32_t K = 512u;
+        for (QuantId q : {QuantId::Q4_K, QuantId::BF16}) {
+            auto W = create_synthetic_matrix(dev_id, q, N, K, 0xC200u + static_cast<uint32_t>(q));
+            for (uint32_t T : {32u, 42u, 64u}) {
+                CAPTURE(quant_id_name(q));
+                CAPTURE(T);
+                REQUIRE(can_fuse_gemm_prefill_peer_push_f16(N, K, T, false));
+
+                const auto hx = make_synthetic_x_f16(T, K, 0xC210u + T);
+                auto dx = HipDeviceBuffer::allocate(hx.size() * sizeof(uint16_t), dev_id).value();
+                REQUIRE(dx.copy_from_host(hx.data(), hx.size() * sizeof(uint16_t)).ok());
+
+                const size_t elems = static_cast<size_t>(T) * N;
+                auto dy_ref    = HipDeviceBuffer::allocate(elems * sizeof(float), dev_id).value();
+                auto dpeer_ref = HipDeviceBuffer::allocate(elems * sizeof(uint16_t), dev_id).value();
+                auto dloc_got  = HipDeviceBuffer::allocate(elems * sizeof(uint16_t), dev_id).value();
+                auto dpeer_got = HipDeviceBuffer::allocate(elems * sizeof(uint16_t), dev_id).value();
+
+                REQUIRE(sig_buf.memset_async(0, 256u, stream.value()).ok());
+                REQUIRE(dloc_got.memset_async(0x55, elems * sizeof(uint16_t), stream.value()).ok());
+                REQUIRE(dpeer_got.memset_async(0xAA, elems * sizeof(uint16_t), stream.value()).ok());
+
+                const uint32_t step_seq = 100u + T;
+                const uint32_t phase_id = 7u;
+                sp_buf.host_ptr()->step_seq = step_seq;
+                REQUIRE(sp_buf.upload_async(stream.value()).ok());
+
+                REQUIRE(gemm_f16_in_f32_out(
+                    stream.value(), W.tensor, dx.data(), dy_ref.as<float>(), T,
+                    scratch.data(), scratch.size_bytes(), false, 1u).ok());
+                REQUIRE(launch_push_peer_f32_to_f16(
+                    stream.value(), dy_ref.as<const float>(), dpeer_ref.data(), elems).ok());
+
+                GemmPeerPushF16 peer{};
+                peer.peer_dst_f16       = dpeer_got.data();
+                peer.local_done_counter = cnt_u32;
+                peer.peer_signal_dev    = sig_u64;
+                peer.step_params_dev    = sp_buf.device_ptr();
+                peer.phase_id           = phase_id;
+                peer.local_also_f16     = true;
+
+                REQUIRE(gemm_f16_in_f32_out_peer_push_f16(
+                    stream.value(), W.tensor, dx.data(), dloc_got.as<float>(), T,
+                    scratch.data(), scratch.size_bytes(), peer, false, 1u).ok());
+                REQUIRE(stream.value().synchronize().ok());
+
+                uint64_t got_sig = 0u;
+                uint32_t got_cnt = 999u;
+                REQUIRE(sig_buf.copy_to_host(&got_sig, sizeof(uint64_t), 0u).ok());
+                REQUIRE(sig_buf.copy_to_host(&got_cnt, sizeof(uint32_t), 64u).ok());
+                const uint64_t exp_sig = (static_cast<uint64_t>(step_seq) << 12u) | static_cast<uint64_t>(phase_id);
+                CHECK(got_sig == exp_sig);
+                CHECK(got_cnt == 0u);
+
+                std::vector<uint16_t> h_ref(elems), h_loc(elems), h_peer(elems);
+                REQUIRE(dpeer_ref.copy_to_host(h_ref.data(), elems * sizeof(uint16_t)).ok());
+                REQUIRE(dloc_got.copy_to_host(h_loc.data(), elems * sizeof(uint16_t)).ok());
+                REQUIRE(dpeer_got.copy_to_host(h_peer.data(), elems * sizeof(uint16_t)).ok());
+
+                // Local and peer FP16 outputs must be bit-identical
+                CHECK(std::memcmp(h_loc.data(), h_peer.data(), elems * sizeof(uint16_t)) == 0);
+                double max_diff = 0.0;
+                for (size_t i = 0; i < elems; ++i) {
+                    const float rv = f16_to_f32(h_ref[i]);
+                    const float gv = f16_to_f32(h_peer[i]);
+                    REQUIRE(std::isfinite(gv));
+                    max_diff = std::max<double>(max_diff, std::abs(static_cast<double>(gv) - static_cast<double>(rv)));
+                }
+                CHECK(max_diff < 5e-3);
+            }
+        }
+    }
+
+    // 3. Fused Prefill Peer-Push Q8: T=87, 128 (128x64) & T=257 (128x128) + BAR1 signal + M-Turn Q8 wait
+    {
+        const uint32_t N = 512u;
+        const uint32_t K = 512u;
+        for (QuantId q : {QuantId::Q4_K, QuantId::BF16}) {
+            auto W = create_synthetic_matrix(dev_id, q, N, K, 0xC300u + static_cast<uint32_t>(q));
+            for (uint32_t T : {87u, 128u, 257u}) {
+                CAPTURE(quant_id_name(q));
+                CAPTURE(T);
+                if (T <= 128u) {
+                    REQUIRE(can_fuse_gemm_prefill_128_peer_push_q8(N, K, T, false));
+                } else {
+                    REQUIRE(can_fuse_gemm_peer_push_q8(N, K, T, false));
+                }
+
+                const auto hx = make_synthetic_x_f16(T, K, 0xC310u + T);
+                auto dx = HipDeviceBuffer::allocate(hx.size() * sizeof(uint16_t), dev_id).value();
+                REQUIRE(dx.copy_from_host(hx.data(), hx.size() * sizeof(uint16_t)).ok());
+
+                const size_t elems    = static_cast<size_t>(T) * N;
+                const size_t n_blocks = (elems + 31u) / 32u;
+
+                auto dy_ref     = HipDeviceBuffer::allocate(elems * sizeof(float), dev_id).value();
+                auto dq_ref     = HipDeviceBuffer::allocate(elems * sizeof(int8_t), dev_id).value();
+                auto ds_ref     = HipDeviceBuffer::allocate(n_blocks * sizeof(uint16_t), dev_id).value();
+                auto dloc_q     = HipDeviceBuffer::allocate(elems * sizeof(int8_t), dev_id).value();
+                auto dloc_s     = HipDeviceBuffer::allocate(n_blocks * sizeof(uint16_t), dev_id).value();
+                auto dpeer_q    = HipDeviceBuffer::allocate(elems * sizeof(int8_t), dev_id).value();
+                auto dpeer_s    = HipDeviceBuffer::allocate(n_blocks * sizeof(uint16_t), dev_id).value();
+
+                REQUIRE(sig_buf.memset_async(0, 256u, stream.value()).ok());
+                REQUIRE(dloc_q.memset_async(0x55, elems, stream.value()).ok());
+                REQUIRE(dpeer_q.memset_async(0xAA, elems, stream.value()).ok());
+
+                const uint32_t step_seq = 200u + T;
+                const uint32_t phase_id = 11u;
+                sp_buf.host_ptr()->step_seq = step_seq;
+                REQUIRE(sp_buf.upload_async(stream.value()).ok());
+
+                REQUIRE(gemm_f16_in_f32_out(
+                    stream.value(), W.tensor, dx.data(), dy_ref.as<float>(), T,
+                    scratch.data(), scratch.size_bytes(), false, 1u).ok());
+                PushPeerQ8Params rqp{};
+                rqp.src_f32          = dy_ref.as<const float>();
+                rqp.local_dst_q      = dq_ref.as<int8_t>();
+                rqp.local_dst_scales = ds_ref.as<uint16_t>();
+                rqp.count            = elems;
+                REQUIRE(launch_push_peer_q8(stream.value(), rqp).ok());
+
+                GemmPeerPushQ8 pq8{};
+                pq8.local_dst_q        = dloc_q.as<int8_t>();
+                pq8.local_dst_scales   = dloc_s.as<uint16_t>();
+                pq8.peer_dst_q         = dpeer_q.as<int8_t>();
+                pq8.peer_dst_scales    = dpeer_s.as<uint16_t>();
+                pq8.local_done_counter = cnt_u32;
+                pq8.peer_signal_dev    = sig_u64;
+                pq8.step_params_dev    = sp_buf.device_ptr();
+                pq8.phase_id           = phase_id;
+
+                REQUIRE(gemm_f16_in_f32_out_peer_push_q8(
+                    stream.value(), W.tensor, dx.data(), nullptr, T,
+                    scratch.data(), scratch.size_bytes(), pq8, false, 1u).ok());
+                REQUIRE(stream.value().synchronize().ok());
+
+                uint64_t got_sig = 0u;
+                uint32_t got_cnt = 999u;
+                REQUIRE(sig_buf.copy_to_host(&got_sig, sizeof(uint64_t), 0u).ok());
+                REQUIRE(sig_buf.copy_to_host(&got_cnt, sizeof(uint32_t), 64u).ok());
+                const uint64_t exp_sig = (static_cast<uint64_t>(step_seq) << 12u) | static_cast<uint64_t>(phase_id);
+                CHECK(got_sig == exp_sig);
+                CHECK(got_cnt == 0u);
+
+                std::vector<int8_t>   h_ref_q(elems), h_loc_q(elems), h_peer_q(elems);
+                std::vector<uint16_t> h_ref_s(n_blocks), h_loc_s(n_blocks), h_peer_s(n_blocks);
+                REQUIRE(dq_ref.copy_to_host(h_ref_q.data(), elems).ok());
+                REQUIRE(ds_ref.copy_to_host(h_ref_s.data(), n_blocks * sizeof(uint16_t)).ok());
+                REQUIRE(dloc_q.copy_to_host(h_loc_q.data(), elems).ok());
+                REQUIRE(dloc_s.copy_to_host(h_loc_s.data(), n_blocks * sizeof(uint16_t)).ok());
+                REQUIRE(dpeer_q.copy_to_host(h_peer_q.data(), elems).ok());
+                REQUIRE(dpeer_s.copy_to_host(h_peer_s.data(), n_blocks * sizeof(uint16_t)).ok());
+
+                // Local and peer Q8 outputs must be bit-identical
+                CHECK(std::memcmp(h_loc_q.data(), h_peer_q.data(), elems) == 0);
+                CHECK(std::memcmp(h_loc_s.data(), h_peer_s.data(), n_blocks * sizeof(uint16_t)) == 0);
+
+                double sq_err = 0.0;
+                double sq_ref = 0.0;
+                for (size_t i = 0; i < elems; ++i) {
+                    const float rv = static_cast<float>(h_ref_q[i]) * f16_to_f32(h_ref_s[i >> 5u]);
+                    const float gv = static_cast<float>(h_peer_q[i]) * f16_to_f32(h_peer_s[i >> 5u]);
+                    REQUIRE(std::isfinite(gv));
+                    const double d = static_cast<double>(gv) - static_cast<double>(rv);
+                    sq_err += d * d;
+                    sq_ref += static_cast<double>(rv) * rv;
+                }
+                const double rmse = std::sqrt(sq_err / static_cast<double>(elems));
+                CHECK(rmse < 1.5e-2);
+                CHECK(sq_ref > 0.0);
+
+                // 4. Exercise M-Turn Q8 BAR1 acquire-wait (wait_signal_dev == sig_u64, already signaled above!)
+                if (q == QuantId::Q4_K && T == 87u) {
+                    auto dres_wait   = HipDeviceBuffer::allocate(elems * sizeof(float), dev_id).value();
+                    auto dres_nowait = HipDeviceBuffer::allocate(elems * sizeof(float), dev_id).value();
+                    auto dnorm_wait   = HipDeviceBuffer::allocate(elems * sizeof(uint16_t), dev_id).value();
+                    auto dnorm_nowait = HipDeviceBuffer::allocate(elems * sizeof(uint16_t), dev_id).value();
+                    std::vector<float> init_r(elems, 0.5f);
+                    REQUIRE(dres_wait.copy_from_host(init_r.data(), elems * sizeof(float)).ok());
+                    REQUIRE(dres_nowait.copy_from_host(init_r.data(), elems * sizeof(float)).ok());
+
+                    MTurnParams mp{};
+                    mp.residual_f32          = dres_nowait.as<float>();
+                    mp.delta_local_q8        = dloc_q.as<const int8_t>();
+                    mp.delta_local_q8_scales = dloc_s.as<const uint16_t>();
+                    mp.delta_peer_q8         = dpeer_q.as<const int8_t>();
+                    mp.delta_peer_q8_scales  = dpeer_s.as<const uint16_t>();
+                    mp.norm_out_f16          = dnorm_nowait.data();
+                    mp.step_params_dev       = sp_buf.device_ptr();
+                    mp.T                     = T;
+                    mp.H                     = N;
+                    REQUIRE(launch_m_turn(stream.value(), mp).ok());
+
+                    mp.residual_f32    = dres_wait.as<float>();
+                    mp.norm_out_f16    = dnorm_wait.data();
+                    mp.wait_signal_dev = sig_u64;
+                    mp.wait_phase_id   = phase_id;
+                    REQUIRE(launch_m_turn(stream.value(), mp).ok());
+                    REQUIRE(stream.value().synchronize().ok());
+
+                    std::vector<float>    hr0(elems), hr1(elems);
+                    std::vector<uint16_t> hn0(elems), hn1(elems);
+                    REQUIRE(dres_nowait.copy_to_host(hr0.data(), elems * sizeof(float)).ok());
+                    REQUIRE(dres_wait.copy_to_host(hr1.data(), elems * sizeof(float)).ok());
+                    REQUIRE(dnorm_nowait.copy_to_host(hn0.data(), elems * sizeof(uint16_t)).ok());
+                    REQUIRE(dnorm_wait.copy_to_host(hn1.data(), elems * sizeof(uint16_t)).ok());
+                    CHECK(std::memcmp(hr0.data(), hr1.data(), elems * sizeof(float)) == 0);
+                    CHECK(std::memcmp(hn0.data(), hn1.data(), elems * sizeof(uint16_t)) == 0);
+                }
+            }
+        }
+    }
+}
