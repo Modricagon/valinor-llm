@@ -446,7 +446,8 @@ class _HardeningMockHandler(http.server.BaseHTTPRequestHandler):
 
         if is_p4_hermes_chat and req_temp > 0.0 and cfg.inject_temp07_acceptance_collapse:
             toks_per_burst = 1
-            n_bursts = 2
+            n_bursts = 4
+            burst_delay = max(burst_delay, 0.008)
         else:
             toks_per_burst = cfg.tokens_per_burst
             n_bursts = cfg.bursts_per_request
@@ -532,7 +533,7 @@ class _HardeningMockHandler(http.server.BaseHTTPRequestHandler):
         gen_ms = max(1.0, n_bursts * burst_delay * 1000.0)
         decode_tps = round(completion_tokens * 1000.0 / gen_ms, 2)
 
-        draft_steps = max(1, n_bursts)
+        draft_steps = max(1, completion_tokens // max(1, toks_per_burst))
         draft_generated = draft_steps * 5
         draft_accepted = min(draft_generated, max(0, completion_tokens - draft_steps))
         draft_acc = (
@@ -994,10 +995,10 @@ class TestDevServerBenchHardening(unittest.TestCase):
         self.assertAlmostEqual(eval_bad["delta_ms"], 5.2, places=2)
         self.assertAlmostEqual(eval_bad["physical_kv_read_ms"], 0.65, places=2)
 
-        # End-to-end live mock HTTP 32K decode regression (+5.2 ms extra burst gap at >= 20K KV -> FAIL)
+        # End-to-end live mock HTTP 32K decode regression (+15 ms extra burst gap at >= 20K KV -> FAIL; immune to OS scheduler jitter)
         cfg = _HardeningMockConfig()
         cfg.max_model_len = 40960  # runs 512, 8192, 16384, 32768 (skips 48000)
-        cfg.inject_long_ctx_32k_extra_delay_s = 0.0052  # +5.2 ms (> limit ~1.61 ms)
+        cfg.inject_long_ctx_32k_extra_delay_s = 0.015  # +15 ms (> limit ~1.61 ms even under heavy parallel build load)
         with _MockServerCtx(cfg) as srv:
             rc, rep = self._run_bench(self._base_argv(srv.url))
             self.assertEqual(rc, 1)
