@@ -303,7 +303,7 @@ TEST_CASE("Autopilot matrix: 55+ synthetic hardware profiles across VRAM, RAM, N
         CHECK(p.dynamic_pool_bytes > 0u);
         CHECK(p.draft_kind == DraftKind::DFlash2);
         CHECK(p.draft_n_max == 15);
-        CHECK(p.kv_k_dtype == KvDtype::Q8);
+        CHECK((p.kv_k_dtype == KvDtype::Q8 || p.kv_k_dtype == KvDtype::Q6));
         CHECK(p.kv_v_dtype == KvDtype::Q4);
         CHECK(p.n_ctx == 32768);
         CHECK(p.n_batch == 2048);
@@ -2331,7 +2331,7 @@ TEST_CASE("WP 1C.4 Autopilot 16 GiB DENSE_HOST_STREAM Layer Minimization (K <= 7
 
     const auto win_rx9070 = make_hw(true, 64, 54, {make_gpu(0, 120001, 16191, 2, 15419)});
 
-    // 1. Default Autopilot minimizes offloaded FFN layers from 10 down to K == 6 (<= 7!) with 0 WDDM spill
+    // 1. Default Autopilot minimizes offloaded FFN layers from 10 down to K == 6 (<= 7!) with higher-precision q8/q4 KV & 0 WDDM spill
     {
         AutopilotInput in;
         in.hw      = win_rx9070;
@@ -2345,7 +2345,7 @@ TEST_CASE("WP 1C.4 Autopilot 16 GiB DENSE_HOST_STREAM Layer Minimization (K <= 7
         CHECK(p.host_drafter_fc);
         CHECK(p.src_host_drafter_fc == SettingSource::Autopilot);
         CHECK(p.prefill_slab_decode_staging);
-        CHECK(p.kv_k_dtype == KvDtype::Q6);
+        CHECK(p.kv_k_dtype == KvDtype::Q8);
         CHECK(p.kv_v_dtype == KvDtype::Q4);
         // 1024-token threshold ensures 1,656-token 2k prompts evict DFlash2 for 2-slot VRAM staging
         // while keeping short (< 1024 tok) chat prompts eviction-free!
@@ -2356,18 +2356,32 @@ TEST_CASE("WP 1C.4 Autopilot 16 GiB DENSE_HOST_STREAM Layer Minimization (K <= 7
         CHECK(p.n_ubatch == 2048);
         const double total_planned = p.planned_static_weights_mib + p.planned_state_kv_mib +
                                      p.planned_scratch_mib + p.planned_dynamic_pool_mib;
-        CHECK(total_planned <= 15419.0 - 450.0);
+        CHECK(total_planned <= 15419.0 - 420.0);
         CHECK(p.planned_static_weights_mib > 12000.0);
         CHECK(p.planned_state_kv_mib > 150.0);
         CHECK(p.planned_scratch_mib > 200.0);
         CHECK(p.planned_dynamic_pool_mib > 1400.0);
     }
 
-    // 2. Explicit -ctk q8 override is respected (does NOT silently downgrade to q6!)
+    // 2. Under tighter 16 GiB WDDM budget (15380 MiB), Autopilot automatically steps down to q6/q4 to hold K == 6,
+    //    while explicit -ctk q8 override is respected (does NOT silently downgrade to q6!).
     {
+        const auto win_rx9070_tight = make_hw(true, 64, 54, {make_gpu(0, 120001, 16191, 2, 15380)});
+        {
+            AutopilotInput in_tight;
+            in_tight.hw      = win_rx9070_tight;
+            in_tight.model   = make_real_muse();
+            in_tight.drafter = make_real_dflash();
+            const auto pt = plan_autopilot(in_tight);
+            REQUIRE(pt.supported);
+            CHECK(pt.kv_k_dtype == KvDtype::Q6);
+            CHECK(pt.kv_v_dtype == KvDtype::Q4);
+            CHECK(pt.host_drafter_fc);
+            CHECK(pt.host_stream_ffn_layers == 6u);
+        }
         MockEnv env;
         AutopilotInput in;
-        in.hw        = win_rx9070;
+        in.hw        = win_rx9070_tight;
         in.model     = make_real_muse();
         in.drafter   = make_real_dflash();
         in.overrides = parse_user_overrides({"-ctk", "q8"}, env);

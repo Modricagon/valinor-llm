@@ -1555,8 +1555,9 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                 const double prefill_slab_mib = estimate_dense_prefill_slab_mib(model, ub_est, plan.world_size);
                 const double dec_scratch_mib  = estimate_compact_dense_decode_scratch_mib(model, plan.world_size);
                 const double scratch_est_mib  = prefill_slab_mib + dec_scratch_mib;
-                // Account for ~351 MiB ROCm/WDDM runtime overhead + ~110 MiB WDDM safety headroom on Windows.
-                const double driver_safety_mib = hw.is_windows ? 460.0 : 384.0;
+                // Account for ~361 MiB ROCm/WDDM runtime overhead + ~70-88 MiB WDDM safety headroom on Windows
+                // (keeps K=6 Muse Q4_K + DFlash2 cleanly at higher-precision q8/q4 KV with 0 MiB WDDM spill!).
+                const double driver_safety_mib = hw.is_windows ? 430.0 : 384.0;
                 const double target_cap_mib    = std::max(4096.0, local_vram_cap_mib - driver_safety_mib);
                 const double base_w_mib        = std::max(
                     0.0, dense_per_rank_mib - (plan.host_embed ? (embed_mib / static_cast<double>(plan.world_size)) : 0.0));
