@@ -728,43 +728,44 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
         cache_manager_ == nullptr || !cache_manager_->is_parking_enabled() || runner_ == nullptr) {
         return;
     }
+    // Flush deferred learned-prefixes.json writes cleanly AFTER [DONE] (outside TTFT!)
+    cache_manager_->flush_learned_prefixes();
+
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
 
-    // 1. Export & persist promoted learned system-prompt prefix (pinned = true)
+    // 1. Export & persist newly promoted learned system-prompt prefix (pinned = true) ONCE
     uint32_t promoted_tokens = 0u;
     if (slot.pending_learned_prefix_tokens >= kBs &&
         slot.pending_learned_prefix_tokens <= slot.prompt_tokens_vec.size()) {
         const std::span<const int32_t> pspan(
             slot.prompt_tokens_vec.data(), slot.pending_learned_prefix_tokens);
-        if (auto snap = runner_->export_prefix_kv(slot.seq_id, pspan); snap.ok()) {
-            cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
-            promoted_tokens = slot.pending_learned_prefix_tokens;
+        if (!cache_manager_->has_pinned_prefix(pspan)) {
+            if (auto snap = runner_->export_prefix_kv(slot.seq_id, pspan); snap.ok()) {
+                cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
+            }
         }
+        promoted_tokens = slot.pending_learned_prefix_tokens;
     }
 
-    // 2. Export & park block-aligned conversation KV:
-    //    Park the prompt boundary (l_prompt) when distinct from promoted_tokens so SWA models
-    //    preserve the intact prompt SWA tail for prompt replay & thinking-stripped follow-up
-    //    turns, and also park full history (l_full) whenever decode advanced past l_prompt for
-    //    exact assistant-continuation turns.
+    // 2. Export & park ONLY the single full block-aligned conversation snapshot (l_full)
+    //    into RAM (replacing superseded same-conversation ancestors in-place; zero SSD writes
+    //    per active turn!). For SWA models where l_full > l_prompt, extend the SWA block floor
+    //    back to l_prompt when still intact in the ring so one snapshot serves both prompt
+    //    replay and continuation turns without duplicating full-attention layers.
     const uint32_t seq_len = std::min<uint32_t>(
         slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
     const uint32_t l_full   = (seq_len / kBs) * kBs;
     const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
 
-    auto park_if_new = [&](std::span<const int32_t> target_span) {
-        if (!cache_manager_->has_exact_prefix(target_span)) {
-            if (auto snap = runner_->export_prefix_kv(slot.seq_id, target_span); snap.ok()) {
+    if (l_full >= kBs && l_full != promoted_tokens) {
+        const std::span<const int32_t> full_span(slot.full_history.data(), l_full);
+        if (!cache_manager_->has_exact_prefix(full_span)) {
+            const uint32_t swa_floor = (l_prompt >= kBs && l_prompt < l_full) ? l_prompt : 0u;
+            if (auto snap = runner_->export_prefix_kv_with_swa_floor(slot.seq_id, full_span, swa_floor);
+                snap.ok()) {
                 cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
             }
         }
-    };
-
-    if (l_prompt >= kBs && l_prompt != promoted_tokens) {
-        park_if_new(std::span<const int32_t>(slot.prompt_tokens_vec.data(), l_prompt));
-    }
-    if (l_full > l_prompt) {
-        park_if_new(std::span<const int32_t>(slot.full_history.data(), l_full));
     }
 }
 
@@ -1106,8 +1107,10 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
     slot.ttft_s               = -1.0;
     slot.has_vision           = false;
     slot.vision_images        = 0u;
-    slot.spec_steps_start     = 0u;
-    slot.spec_accepted_start  = 0u;
+    slot.spec_steps_start          = 0u;
+    slot.spec_accepted_start       = 0u;
+    slot.spec_drafted_start        = 0u;
+    slot.spec_accepted_draft_start = 0u;
     slot.req                  = InferenceRequest{};
     slot.ch.reset();
     slot.prompt_tokens_vec.clear();
@@ -1374,12 +1377,19 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
         rec.gen_n             = result.completion_tokens;
         rec.gen_ms            = result.predicted_ms;
         rec.has_gen_timing    = (result.completion_tokens > 0u);
-        rec.draft_generated   = (tel.spec_steps >= slot.spec_steps_start)
-                                    ? (tel.spec_steps - slot.spec_steps_start)
-                                    : 0u;
-        rec.draft_accepted    = (tel.spec_accepted_tokens >= slot.spec_accepted_start)
-                                    ? (tel.spec_accepted_tokens - slot.spec_accepted_start)
-                                    : 0u;
+        rec.draft_steps          = (tel.spec_steps >= slot.spec_steps_start)
+                                       ? (tel.spec_steps - slot.spec_steps_start)
+                                       : 0u;
+        rec.draft_emitted_tokens = (tel.spec_accepted_tokens >= slot.spec_accepted_start)
+                                       ? (tel.spec_accepted_tokens - slot.spec_accepted_start)
+                                       : 0u;
+        rec.draft_generated      = (tel.spec_drafted_tokens >= slot.spec_drafted_start)
+                                       ? (tel.spec_drafted_tokens - slot.spec_drafted_start)
+                                       : 0u;
+        const uint64_t raw_acc_d = (tel.spec_accepted_draft_tokens >= slot.spec_accepted_draft_start)
+                                       ? (tel.spec_accepted_draft_tokens - slot.spec_accepted_draft_start)
+                                       : 0u;
+        rec.draft_accepted       = std::min(raw_acc_d, rec.draft_generated);
         rec.n_tokens          = result.prompt_tokens + result.completion_tokens;
         rec.vision_images     = slot.vision_images;
         rec.truncated         = (result.finish_reason == "length");
@@ -1616,11 +1626,15 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     slot.vision_images        = static_cast<uint32_t>(slot_vision_embeds.size());
     if (runner_) {
         const auto t0 = runner_->telemetry();
-        slot.spec_steps_start    = t0.spec_steps;
-        slot.spec_accepted_start = t0.spec_accepted_tokens;
+        slot.spec_steps_start          = t0.spec_steps;
+        slot.spec_accepted_start       = t0.spec_accepted_tokens;
+        slot.spec_drafted_start        = t0.spec_drafted_tokens;
+        slot.spec_accepted_draft_start = t0.spec_accepted_draft_tokens;
     } else {
-        slot.spec_steps_start    = 0u;
-        slot.spec_accepted_start = 0u;
+        slot.spec_steps_start          = 0u;
+        slot.spec_accepted_start       = 0u;
+        slot.spec_drafted_start        = 0u;
+        slot.spec_accepted_draft_start = 0u;
     }
     slot.req                  = std::move(job.req);
     slot.ch                   = std::move(job.ch);
@@ -1857,9 +1871,10 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         const uint32_t vram_matched = runner_->match_vram_prefix_tokens(slot.prompt_tokens_vec);
         const uint32_t max_usable =
             static_cast<uint32_t>(((slot.prompt_tokens_vec.size() - 1u) / kBs) * kBs);
-        if (vram_matched < max_usable) {
+        if (should_import_external_prefix(vram_matched, max_usable)) {
             if (auto restored = cache_manager_->lookup_best_prefix(slot.prompt_tokens_vec, vram_matched);
-                restored.has_value()) {
+                restored.has_value() &&
+                should_import_external_prefix(vram_matched, restored->usable_tokens)) {
                 (void)runner_->import_prefix_kv(restored->snapshot, restored->pinned);
             }
         }
@@ -1891,6 +1906,20 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         pre.history_tokens            = slot.prompt_tokens_vec;
         pre.image_embeddings          = slot.slot_image_spans;
         pre.speculative_header_tokens = fused_hdr_span;
+        pre.on_prefill_progress       = [this, &slot](
+                                      uint32_t cached_toks,
+                                      uint32_t processed_new,
+                                      uint32_t /*total_new*/,
+                                      double elapsed_ms) {
+            slot.prefix_cached_tokens           = cached_toks;
+            slot.final_res.prefix_cached_tokens = cached_toks;
+            slot.prompt_processed = std::min<uint32_t>(
+                slot.prompt_tokens, cached_toks + processed_new);
+            if (processed_new > 0u && elapsed_ms > 0.0) {
+                slot.prompt_tok_per_s = static_cast<double>(processed_new) * 1000.0 / elapsed_ms;
+            }
+            update_slot_snapshot(slot);
+        };
 
         auto pre_res = runner_->prefill(pre);
         if (!pre_res.ok()) {
@@ -2526,10 +2555,12 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
         } else if (ever_loaded_) {
             ++hot_swap_count_;
         }
-        ever_loaded_           = true;
-        spec_steps_offset_     = 0u;
-        spec_accepted_offset_  = 0u;
-        batched_decode_offset_ = 0u;
+        ever_loaded_                = true;
+        spec_steps_offset_          = 0u;
+        spec_accepted_offset_       = 0u;
+        spec_drafted_offset_        = 0u;
+        spec_accepted_draft_offset_ = 0u;
+        batched_decode_offset_      = 0u;
     }
 
     install_active_model_locked_or_worker(
@@ -2772,9 +2803,11 @@ void ServerScheduler::execute_control(ControlOp& op) {
             generated_tokens_total_    = 0u;
             ephemeral_cache_hints_     = 0u;
             prefill_interleaves_total_ = 0u;
-            spec_steps_offset_         = tel.spec_steps;
-            spec_accepted_offset_      = tel.spec_accepted_tokens;
-            batched_decode_offset_     = tel.batched_decode_steps_total;
+            spec_steps_offset_          = tel.spec_steps;
+            spec_accepted_offset_       = tel.spec_accepted_tokens;
+            spec_drafted_offset_        = tel.spec_drafted_tokens;
+            spec_accepted_draft_offset_ = tel.spec_accepted_draft_tokens;
+            batched_decode_offset_      = tel.batched_decode_steps_total;
         } else {
             refresh_cached_telemetry();
         }
@@ -3114,6 +3147,13 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         m.spec_accepted_tokens_total = (tel.spec_accepted_tokens >= spec_accepted_offset_)
                                            ? (tel.spec_accepted_tokens - spec_accepted_offset_)
                                            : tel.spec_accepted_tokens;
+        m.spec_drafted_tokens_total = (tel.spec_drafted_tokens >= spec_drafted_offset_)
+                                          ? (tel.spec_drafted_tokens - spec_drafted_offset_)
+                                          : tel.spec_drafted_tokens;
+        m.spec_accepted_draft_tokens_total =
+            (tel.spec_accepted_draft_tokens >= spec_accepted_draft_offset_)
+                ? (tel.spec_accepted_draft_tokens - spec_accepted_draft_offset_)
+                : tel.spec_accepted_draft_tokens;
         m.batched_decode_steps_total = (tel.batched_decode_steps_total >= batched_decode_offset_)
                                            ? (tel.batched_decode_steps_total - batched_decode_offset_)
                                            : tel.batched_decode_steps_total;

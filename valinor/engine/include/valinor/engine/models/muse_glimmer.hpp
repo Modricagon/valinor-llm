@@ -94,6 +94,10 @@ public:
     [[nodiscard]] core::Result<kv::KvPrefixSnapshot> export_prefix_kv(
         uint32_t seq_id,
         std::span<const int32_t> tokens) override;
+    [[nodiscard]] core::Result<kv::KvPrefixSnapshot> export_prefix_kv_with_swa_floor(
+        uint32_t seq_id,
+        std::span<const int32_t> tokens,
+        uint32_t min_swa_prefix_tokens) override;
     [[nodiscard]] core::Status import_prefix_kv(
         const kv::KvPrefixSnapshot& snap,
         bool pin_in_radix = false) override;
@@ -468,6 +472,7 @@ private:
 
     struct SeqTokenHistory {
         std::vector<int32_t> tokens;
+        bool                 allow_prefix_cache = true;
     };
 
     [[nodiscard]] core::Status execute_forward_batch(
@@ -620,8 +625,10 @@ private:
     uint64_t                                    decode_steps_total_        = 0;
     uint64_t                                    batched_decode_steps_total_ = 0;
     uint64_t                                    prefix_reused_total_       = 0;
-    uint64_t                                    spec_steps_                = 0;
-    uint64_t                                    spec_accepted_tokens_      = 0;
+    uint64_t                                    spec_steps_                 = 0;
+    uint64_t                                    spec_accepted_tokens_       = 0;
+    uint64_t                                    spec_drafted_tokens_        = 0;
+    uint64_t                                    spec_accepted_draft_tokens_ = 0;
     uint64_t                                    spec_spine_accepts_        = 0;
     uint64_t                                    spec_side_branch_accepts_  = 0;
     uint64_t                                    kv_compact_launches_       = 0;

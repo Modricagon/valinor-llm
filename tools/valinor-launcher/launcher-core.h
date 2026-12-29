@@ -7,6 +7,7 @@
 #include "valinor-autopilot.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -29,6 +30,7 @@ struct LauncherConfig {
     bool        autopilot   = true;
     int         ple_ram     = 0;             // 0=Auto, 1=Force RAM, 2=Force Disk
     int         n_ctx       = 65536;
+    int         cache_disk_mib = 16384;      // Valinor Native persistent smart KV disk cache cap in MiB (0 = Off)
     int         cache_ram   = 1024;
     std::string kv_preset   = "q8_0 / q4_0"; // "q8_0 / q4_0", "q8_0 / q8_0", "f16 / f16"
     int         topology    = 0;             // 0=Auto, 1=Single GPU, 2=Dual-GPU TP=2, 3=Same-GPU TP=2
@@ -115,6 +117,29 @@ struct NativeEngineEligibility {
     std::string lock_reason;
 };
 
+struct ValinorVramEstimate {
+    bool        available              = false;
+    bool        pending                = false;
+    bool        fits                   = true;
+    std::string source;                // "native-dry-run" | "classic-plan"
+    uint64_t    total_vram_mib         = 0;
+    uint64_t    budget_vram_mib        = 0;
+    uint64_t    gpu_total_mib          = 0;
+    uint64_t    weights_mib            = 0;
+    uint64_t    kv_mib                 = 0;
+    uint64_t    scratch_mib            = 0;
+    uint64_t    dynamic_mib            = 0;
+    uint64_t    vision_mib             = 0;
+    int         world_size             = 1;
+    int         host_stream_ffn_layers = 0;
+    bool        host_embed             = false;
+    bool        mmproj_lazy_gpu        = true;
+    bool        has_mmproj             = false;
+    std::string arena_mode;
+    std::string summary;
+    std::string fingerprint;
+};
+
 struct ApiKeyEntry {
     std::string id;
     std::string name;
@@ -155,6 +180,7 @@ public:
     nlohmann::json get_settings_json();
     nlohmann::json get_update_json();
     nlohmann::json get_cli_preview_json();
+    nlohmann::json get_vram_estimate_json();
 
     // Config updates & Autopilot
     nlohmann::json update_config(const nlohmann::json & patch, bool recompute_plan = true, bool overwrite_safe = false);
@@ -248,6 +274,14 @@ private:
     uint64_t                           models_revision_ = 0;
     bool                               models_scanning_ = false;
 
+    // Pre-load estimated VRAM state (computed asynchronously for Native dry-run)
+    ValinorVramEstimate         vram_estimate_;
+    std::string                 vram_estimate_target_fp_;
+    uint64_t                    vram_estimate_request_seq_ = 0;
+    uint64_t                    vram_estimate_revision_    = 0;
+    std::condition_variable     vram_cv_;
+    std::thread                 vram_thread_;
+
     // Live hardware monitor & telemetry history
     ValinorHwMonitor            hw_mon_;
     ValinorHwTelemetry          hw_telem_;
@@ -312,6 +346,10 @@ private:
     ConfigDiffSummary compute_diff_locked() const;
     std::string format_plan_summary_locked() const;
     std::string format_hw_banner_locked() const;
+    std::string compute_vram_estimate_fingerprint_locked() const;
+    ValinorVramEstimate compute_classic_vram_estimate_locked() const;
+    void schedule_vram_estimate_locked();
+    void vram_estimate_loop();
     nlohmann::json get_full_state_json_unlocked() const;
     nlohmann::json get_models_json_unlocked() const;
     void append_log_locked(const std::string & line);
@@ -340,3 +378,21 @@ bool        valinor_apply_snapshot_json(
     std::string & active_engine,
     int & active_loop_count,
     bool & active_model_loaded);
+bool        valinor_apply_requests_json(
+    const nlohmann::json & reqs_arr,
+    ValinorLogState & log_state);
+
+// Pure Valinor Native CLI builder & dry-run VRAM estimate parser (unit-tested in --self-test)
+void        valinor_append_native_launch_args(
+    const LauncherConfig & c,
+    bool enable_hot_reload,
+    const std::string & api_key_file,
+    bool use_memd,
+    const std::string & memd_socket,
+    std::vector<std::string> & args,
+    std::vector<std::pair<std::string, std::string>> & env_overrides);
+bool        valinor_parse_native_dry_run_vram_estimate(
+    const nlohmann::json & dry_json,
+    bool has_mmproj,
+    ValinorVramEstimate & out);
+nlohmann::json valinor_vram_estimate_to_json(const ValinorVramEstimate & est);

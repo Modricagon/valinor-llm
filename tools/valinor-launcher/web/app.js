@@ -56,6 +56,9 @@
   let lastLogSeq = 0;
   let totalLogLines = 0;
   let lastModelsRev = -1;
+  let lastVramEstRev = -1;
+  let vramPollTimer = null;
+  let vramPollAttempts = 0;
   let bannerDismissed = false;
   let toastTimer = null;
   let serverTransition = '';
@@ -405,6 +408,124 @@
   const isPhaseReady = p => (p === 'Ready (Idle)' || p === 'Ready' || p === 'Prefilling' || p === 'Decoding');
   const normalizeLoopbackUrl = u => String(u || '').replace(/^(https?:\/\/)(?:0\.0\.0\.0|\[::\]|::):/i, '$1127.0.0.1:');
 
+  /* ---- Pre-Load Estimated VRAM Banner ---- */
+  function renderVramEstimate(est) {
+    const box = $('vram-est-box');
+    const lbl = $('vram-est-label');
+    const readout = $('vram-est-readout');
+    const pill = $('vram-est-pill');
+    const barWrap = $('vram-est-bar-wrap');
+    const bar = $('vram-est-bar');
+    const sub = $('vram-est-sub');
+    if (!box || !lbl || !readout || !pill || !barWrap || !bar || !sub) return;
+
+    if (!est || !est.available) {
+      box.className = 'vram-est-box muted';
+      lbl.textContent = 'Est. VRAM';
+      readout.textContent = '—';
+      readout.title = '';
+      pill.hidden = true;
+      barWrap.hidden = true;
+      bar.style.width = '0%';
+      sub.textContent = 'Select a model to estimate VRAM usage';
+      return;
+    }
+
+    const totMib = Number(est.total_vram_mib) || 0;
+    const budMib = Number(est.budget_vram_mib) || 0;
+    const physMib = Number(est.gpu_total_mib) || 0;
+    const ws = Math.max(1, Number(est.world_size) || 1);
+    const totG = (totMib / 1024).toFixed(1);
+    const budG = (budMib / 1024).toFixed(1);
+    const physG = (physMib / 1024).toFixed(1);
+
+    lbl.textContent = ws > 1 ? ('Est. VRAM (×' + ws + ' GPUs)') : 'Est. VRAM (GPU 0)';
+    if (budMib > 0) {
+      readout.textContent = ws > 1
+        ? ('×' + ws + ' GPUs · ' + totG + ' / ' + budG + ' GiB per GPU')
+        : (totG + ' / ' + budG + ' GiB');
+      readout.title = (physMib > 0 ? ('Physical VRAM: ' + physG + ' GiB · Usable cap: ' + budG + ' GiB') : ('Usable cap: ' + budG + ' GiB')) +
+        (est.source === 'native-dry-run' ? ' · Source: Valinor Native dry-run' : ' · Source: Classic hardware plan');
+    } else {
+      readout.textContent = totG + ' GiB';
+      readout.title = est.source === 'native-dry-run' ? 'Source: Valinor Native dry-run' : 'Source: Classic hardware plan';
+    }
+
+    const pct = budMib > 0 ? (totMib / budMib) * 100 : 0;
+    const fits = est.fits !== false;
+    const streamedLayers = Math.max(0, Number(est.host_stream_ffn_layers) || 0);
+    const isOver = !fits || pct > 98;
+    const isWarn = !isOver && pct >= 85;
+
+    barWrap.hidden = false;
+    barWrap.className = 'vram-est-bar' + (isOver ? ' over' : (isWarn ? ' warn' : ''));
+    bar.style.width = Math.max(0, Math.min(100, pct)).toFixed(1) + '%';
+
+    pill.hidden = false;
+    if (est.pending) {
+      box.className = 'vram-est-box muted';
+      pill.className = 'tag';
+      pill.textContent = 'Updating…';
+    } else if (!fits) {
+      box.className = 'vram-est-box fit-over';
+      pill.className = 'tag danger-tag';
+      pill.textContent = 'Exceeds Local VRAM';
+    } else if (streamedLayers > 0) {
+      box.className = 'vram-est-box ' + (isWarn ? 'fit-warn' : 'fit-stream');
+      pill.className = 'tag aqua';
+      pill.textContent = 'Streamed · ' + streamedLayers + ' FFN layer' + (streamedLayers === 1 ? '' : 's');
+    } else if (est.host_embed) {
+      box.className = 'vram-est-box ' + (isWarn ? 'fit-warn' : 'fit-stream');
+      pill.className = 'tag aqua';
+      pill.textContent = 'Fits · Host Embed';
+    } else {
+      box.className = 'vram-est-box ' + (isWarn ? 'fit-warn' : 'fit-ok');
+      pill.className = 'tag dec';
+      pill.textContent = 'Fits';
+    }
+
+    if (!fits && est.summary) {
+      sub.textContent = est.summary;
+    } else {
+      const parts = [
+        'Weights ' + ((Number(est.weights_mib) || 0) / 1024).toFixed(1) + ' GiB',
+        'KV ' + ((Number(est.kv_mib) || 0) / 1024).toFixed(1) + ' GiB',
+        'Scratch ' + ((Number(est.scratch_mib) || 0) / 1024).toFixed(1) + ' GiB'
+      ];
+      if ((Number(est.dynamic_mib) || 0) > 0) {
+        parts.push('Draft/Pool ' + ((Number(est.dynamic_mib) || 0) / 1024).toFixed(1) + ' GiB');
+      }
+      if (est.has_mmproj) {
+        const vm = Number(est.vision_mib) || 0;
+        parts.push(vm === 0 && est.mmproj_lazy_gpu ? 'Vision 0.0 GiB (lazy)' : ('Vision ' + (vm / 1024).toFixed(1) + ' GiB'));
+      }
+      if (streamedLayers > 0) {
+        parts.push(streamedLayers + ' layer' + (streamedLayers === 1 ? '' : 's') + ' host-streamed');
+      }
+      sub.textContent = parts.join(' · ');
+    }
+
+    if (est.pending) {
+      scheduleVramEstimatePoll();
+    } else {
+      vramPollAttempts = 0;
+    }
+  }
+
+  function scheduleVramEstimatePoll() {
+    if (vramPollTimer || vramPollAttempts >= 25) return;
+    vramPollTimer = setTimeout(async () => {
+      vramPollTimer = null;
+      vramPollAttempts++;
+      try {
+        const v = await api('/api/vram-estimate');
+        if (STATE) STATE.vram_estimate = v;
+        if (typeof v.revision === 'number') lastVramEstRev = v.revision;
+        renderVramEstimate(v);
+      } catch (_) {}
+    }, 150);
+  }
+
   /* ---- Render Full Launcher State ---- */
   function renderState() {
     if (!STATE) return;
@@ -487,10 +608,24 @@
     renderLocalModels();
 
     // Core Config fields
+    if (typeof STATE.vram_estimate_revision === 'number') lastVramEstRev = STATE.vram_estimate_revision;
+    renderVramEstimate(STATE.vram_estimate);
     $('cfg-autopilot').checked = !!c.autopilot;
     $('wrap-ple-ram').hidden = !STATE.plan_has_ple;
     setSelectValue('cfg-ple-ram', c.ple_ram);
     setSelectValue('cfg-ctx', c.n_ctx);
+    setSelectValue('cfg-cache-disk', c.cache_disk_mib ?? 16384);
+    const isNativeEff = (STATE.effective_engine === 'valinor-native');
+    const diskTag = $('tag-cache-disk-mode');
+    if (diskTag) {
+      diskTag.className = isNativeEff ? 'tag aqua' : 'tag';
+      diskTag.textContent = isNativeEff ? 'Native' : 'Native only';
+      diskTag.title = isNativeEff
+        ? 'Smart KV disk cache is active for Valinor Native (--cache-disk)'
+        : 'Applies when Valinor Native engine is selected; ignored by Valinor Classic';
+    }
+    const diskWrap = $('wrap-cache-disk');
+    if (diskWrap) diskWrap.classList.toggle('classic-dim', !isNativeEff);
     setSelectValue('cfg-cache-ram', c.cache_ram);
     setSelectValue('cfg-kv-preset', c.kv_preset);
     setSelectValue('cfg-topology', c.topology);
@@ -649,6 +784,11 @@
         lastModelsRev = d.models_revision;
         api('/api/models').then(m => { MODELS = m; renderLocalModels(); }).catch(() => {});
       }
+      if (d.vram_estimate && typeof d.vram_estimate_revision === 'number' && d.vram_estimate_revision !== lastVramEstRev) {
+        lastVramEstRev = d.vram_estimate_revision;
+        if (STATE) STATE.vram_estimate = d.vram_estimate;
+        renderVramEstimate(d.vram_estimate);
+      }
       if (d.models_scanning) {
         $('scan-count').textContent = 'Scanning local GGUFs…';
       }
@@ -685,8 +825,12 @@
       $('kpi-tg-sub').textContent = inf.is_live_tg ? (inf.live_gen_tokens + ' tok live') : (inf.current_tg_tps > 0 ? 'Last request' : 'Idle');
       $('kpi-pp').textContent = fmtTps(inf.current_pp_tps);
       $('kpi-pp-sub').textContent = inf.is_live_pp ? (Math.round((inf.live_prompt_progress || 0) * 100) + '% prompt') : (inf.current_pp_tps > 0 ? 'Last prompt' : 'Idle');
-      $('kpi-draft').textContent = inf.has_draft_stats ? inf.last_draft_acc_pct.toFixed(1) + '%' : '—';
-      $('kpi-draft-sub').textContent = inf.has_draft_stats ? ('mean ' + inf.last_draft_mean_len.toFixed(2) + ' tok/step') : 'No drafter';
+      const draftPct = Math.max(0, Math.min(100, Number(inf.last_draft_acc_pct) || 0));
+      const draftMean = Number(inf.last_draft_mean_len) || 0;
+      $('kpi-draft').textContent = inf.has_draft_stats ? draftPct.toFixed(1) + '%' : '—';
+      $('kpi-draft-sub').textContent = inf.has_draft_stats
+        ? (draftMean > 0 ? ('mean ' + draftMean.toFixed(2) + ' tok/step') : 'Last request')
+        : 'No drafter';
       $('kpi-moe').textContent = inf.has_moe_stats ? inf.moe_hit_pct.toFixed(1) + '%' : '—';
       $('kpi-moe-sub').textContent = inf.has_moe_stats ? (inf.moe_pool_used + '/' + inf.moe_pool_cap + ' slots') : 'Pool idle';
 
@@ -835,10 +979,17 @@
         const doneRows = reqs.map(r => {
           const vt = visionTag(r.has_vision, r.vision_images);
           const timeCell = vt ? '<span class="req-time-cell">' + esc(r.timestamp) + vt + '</span>' : esc(r.timestamp);
-          return '<tr><td>' + timeCell + '</td><td>' + r.prompt_tokens + '</td><td>' + r.pp_tps.toFixed(1) + '</td>' +
-            '<td>' + r.gen_tokens + '</td><td style="color:var(--dec-hi);font-weight:700">' + r.tg_tps.toFixed(1) + '</td>' +
-            '<td>' + (r.has_draft ? r.draft_acc_pct.toFixed(0) + '% (' + r.draft_mean_len.toFixed(1) + ')' : '—') + '</td>' +
-            '<td>' + (r.total_ms / 1000).toFixed(1) + 's</td></tr>';
+          const ppTxt = (typeof r.pp_tps === 'number' && r.pp_tps > 0) ? r.pp_tps.toFixed(1) : '—';
+          const tgTxt = (typeof r.tg_tps === 'number' && r.tg_tps > 0) ? r.tg_tps.toFixed(1) : '—';
+          const dPct = Math.max(0, Math.min(100, Number(r.draft_acc_pct) || 0));
+          const dMean = Number(r.draft_mean_len) || 0;
+          const draftTxt = r.has_draft
+            ? (dMean > 0 ? (dPct.toFixed(0) + '% (' + dMean.toFixed(1) + ')') : (dPct.toFixed(0) + '%'))
+            : '—';
+          return '<tr><td>' + timeCell + '</td><td>' + r.prompt_tokens + '</td><td>' + ppTxt + '</td>' +
+            '<td>' + r.gen_tokens + '</td><td style="color:var(--dec-hi);font-weight:700">' + tgTxt + '</td>' +
+            '<td>' + draftTxt + '</td>' +
+            '<td>' + ((Number(r.total_ms) || 0) / 1000).toFixed(1) + 's</td></tr>';
         });
         $('req-tbody').innerHTML = liveRows.concat(doneRows).join('');
       }
@@ -1340,8 +1491,9 @@
     // Core Config inputs
     $('cfg-autopilot').addEventListener('change', e => patchConfig({ autopilot: e.target.checked }, { overwrite_safe: e.target.checked }));
     $('cfg-ple-ram').addEventListener('change',   e => patchConfig({ ple_ram: Number(e.target.value) }));
-    $('cfg-ctx').addEventListener('change',       e => patchConfig({ n_ctx: Number(e.target.value) }));
-    $('cfg-cache-ram').addEventListener('change', e => patchConfig({ cache_ram: Number(e.target.value) }));
+    $('cfg-ctx').addEventListener('change',        e => patchConfig({ n_ctx: Number(e.target.value) }));
+    $('cfg-cache-disk').addEventListener('change', e => patchConfig({ cache_disk_mib: Number(e.target.value) }));
+    $('cfg-cache-ram').addEventListener('change',  e => patchConfig({ cache_ram: Number(e.target.value) }));
     $('cfg-kv-preset').addEventListener('change', e => patchConfig({ kv_preset: e.target.value }));
     $('cfg-topology').addEventListener('change',  e => patchConfig({ topology: Number(e.target.value) }));
     $('cfg-draft-nmax').addEventListener('change',e => patchConfig({ draft_nmax: e.target.value }));

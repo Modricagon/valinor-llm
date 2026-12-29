@@ -105,6 +105,23 @@ struct RestoredPrefix {
     uint32_t swa_start_logical_blk,
     uint32_t num_swa_blocks) noexcept;
 
+// Pure Zone 1 helper: guards RAM/Disk -> VRAM H2D KV re-upload so we never pay a
+// multi-hundred-MB PCIe H2D transfer to save a trivial token delta over an existing VRAM hit.
+inline constexpr uint32_t kDefaultMinExternalPrefixImportGain = 256u;
+
+[[nodiscard]] inline bool should_import_external_prefix(
+    uint32_t vram_matched_tokens,
+    uint32_t candidate_usable_tokens,
+    uint32_t min_gain_tokens = kDefaultMinExternalPrefixImportGain) noexcept {
+    if (candidate_usable_tokens <= vram_matched_tokens) {
+        return false;
+    }
+    if (vram_matched_tokens == 0u) {
+        return true;
+    }
+    return (candidate_usable_tokens - vram_matched_tokens) >= min_gain_tokens;
+}
+
 // ---------------------------------------------------------------------------
 // Tier 2: OOM-Safe Host RAM KV Cache Pool (--cache-ram)
 // ---------------------------------------------------------------------------
@@ -115,7 +132,14 @@ public:
         uint64_t oom_margin_bytes = 1024ull * 1024ull * 1024ull,
         const IHostMemoryProbe* mem_probe = nullptr);
 
-    [[nodiscard]] bool put(engine::kv::KvPrefixSnapshot snap, bool pinned);
+    // Inserts `snap` into RAM. When inserting an unpinned strict extension of an existing
+    // unpinned conversation prefix, replaces the superseded ancestor(s) in-place (0 evictions!).
+    // Any genuinely displaced (non-ancestor) unpinned entries evicted for capacity are
+    // appended to `out_evicted` when non-null so the caller can spill them to Disk.
+    [[nodiscard]] bool put(
+        engine::kv::KvPrefixSnapshot snap,
+        bool pinned,
+        std::vector<engine::kv::KvPrefixSnapshot>* out_evicted = nullptr);
 
     [[nodiscard]] std::optional<RestoredPrefix> lookup_best(
         std::span<const int32_t> query_tokens,
@@ -123,8 +147,12 @@ public:
         uint32_t swa_window);
 
     [[nodiscard]] bool has_key(const std::string& key_hex) const;
+    [[nodiscard]] bool is_key_pinned(const std::string& key_hex) const;
     bool               set_pinned(const std::string& key_hex, bool pinned);
     void               clear();
+
+    // Exports cached snapshots ordered pinned-first, then newest LRU tick first (for clean shutdown flush).
+    [[nodiscard]] std::vector<std::pair<engine::kv::KvPrefixSnapshot, bool>> export_entries_newest_first() const;
 
     [[nodiscard]] uint64_t used_bytes() const noexcept;
     [[nodiscard]] uint64_t budget_bytes() const noexcept { return budget_bytes_; }
@@ -142,7 +170,10 @@ private:
         bool                         pinned   = false;
     };
 
-    bool evict_one_lru_locked(bool allow_pinned);
+    bool evict_one_lru_locked(
+        bool allow_pinned,
+        const std::vector<std::string>* skip_keys,
+        std::vector<engine::kv::KvPrefixSnapshot>* out_evicted);
 
     uint64_t                               budget_bytes_        = 0u;
     uint64_t                               oom_margin_bytes_    = 0u;
@@ -204,6 +235,7 @@ public:
         bool* out_pinned = nullptr);
 
     [[nodiscard]] bool     has_key(const std::string& key_hex) const;
+    [[nodiscard]] bool     is_key_pinned(const std::string& key_hex) const;
     [[nodiscard]] bool     is_running() const noexcept;
     [[nodiscard]] bool     enabled() const noexcept {
         return cfg_.enabled && effective_budget_bytes_.load(std::memory_order_acquire) > 0u;
@@ -308,9 +340,13 @@ struct PromptLearnDecision {
 
 class SystemPromptLearner {
 public:
+    static constexpr int64_t kHitSaveThrottleSec = 60;
+
     explicit SystemPromptLearner(
         PromptLearnerConfig cfg,
         const core::IClock* clock = nullptr);
+
+    ~SystemPromptLearner();
 
     [[nodiscard]] core::Status load(const engine::kv::KvCacheFingerprint& fp);
 
@@ -320,6 +356,8 @@ public:
 
     [[nodiscard]] std::vector<LearnedPrefixRecord> pinned_records_for_current_model() const;
     [[nodiscard]] core::Status                     save() const;
+    [[nodiscard]] core::Status                     flush_if_dirty();
+    [[nodiscard]] bool                             is_dirty() const noexcept;
 
     [[nodiscard]] uint64_t pinned_count() const noexcept;
     [[nodiscard]] uint64_t hits_total() const noexcept;
@@ -341,7 +379,9 @@ private:
     std::deque<std::vector<int32_t>>                     recent_prompts_;
     std::unordered_map<std::string, LearnedPrefixRecord> records_;       // Current model/fp records
     std::vector<LearnedPrefixRecord>                     other_records_; // Preserved records from other models
-    uint64_t                                             hits_total_ = 0u;
+    uint64_t                                             hits_total_  = 0u;
+    mutable bool                                         dirty_       = false;
+    mutable int64_t                                      last_save_s_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -364,6 +404,10 @@ public:
     void                       start();
     void                       stop();
     bool                       flush_disk(uint32_t timeout_ms = 5000u);
+    // Flushes top active RAM snapshots (not already on disk) + dirty learned-prefixes.json to disk.
+    // Called automatically on detach_model() and stop() so chats survive restarts with 1 clean write!
+    bool                       flush_to_disk(uint32_t timeout_ms = 5000u);
+    void                       flush_learned_prefixes();
 
     // Startup Pre-Warm: restores pinned learned prefixes matching loaded model into RAM + VRAM.
     [[nodiscard]] uint32_t prewarm_learned_prefixes(engine::IModelRunner& runner);
@@ -373,10 +417,13 @@ public:
         std::span<const int32_t> query_tokens,
         uint32_t vram_matched_tokens);
 
-    // Parks a KV prefix snapshot into RAM (if enabled) + non-blocking Disk async write queue.
+    // Parks a KV prefix snapshot into RAM (if enabled), replacing superseded same-conversation
+    // ancestors in-place. Writes to Disk ONLY on pinned promotion (once), genuine RAM eviction,
+    // or disk-only mode (ram_budget_bytes == 0).
     void park_snapshot(engine::kv::KvPrefixSnapshot snap, bool pinned);
 
     [[nodiscard]] bool has_exact_prefix(std::span<const int32_t> block_aligned_tokens) const;
+    [[nodiscard]] bool has_pinned_prefix(std::span<const int32_t> block_aligned_tokens) const;
 
     [[nodiscard]] PromptLearnDecision observe_prompt(
         std::span<const int32_t> prompt_tokens,

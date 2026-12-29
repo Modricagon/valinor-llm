@@ -4760,17 +4760,26 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         const auto* sp_dev = rs.step_params.device_ptr();
 
                         // 1. Embed + optional vision injection + Layer-0 Pre-Norm
-                        if (auto e = kernels::embed_lookup_repacked(
-                                st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
-                            return e;
+                        {
+                            bench::RooflineProfiler::ScopedGpuPhase p_emb(
+                                rprof, st, bench::Phase::Other,
+                                static_cast<uint64_t>(T) * spec_.hidden_size * sizeof(float));
+                            if (auto e = kernels::embed_lookup_repacked(
+                                    st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
+                                return e;
+                            }
+                            if (auto vi = inject_image_embeddings_after_lookup(rs, st, T); !vi.ok()) {
+                                return vi;
+                            }
                         }
-                        if (auto vi = inject_image_embeddings_after_lookup(rs, st, T); !vi.ok()) {
-                            return vi;
-                        }
-                        if (auto n = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
-                                st, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev,
-                                nullptr, nullptr, false, uses_muse_embed_norm()); !n.ok()) {
-                            return n;
+                        {
+                            bench::RooflineProfiler::ScopedGpuPhase p_norm(
+                                rprof, st, bench::Phase::Norm, tp_norm_bytes);
+                            if (auto n = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
+                                    st, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev,
+                                    nullptr, nullptr, false, uses_muse_embed_norm()); !n.ok()) {
+                                return n;
+                            }
                         }
 
                         blocks::AttentionScratchBuffers asc{};
@@ -4871,13 +4880,17 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                         return sg;
                                     }
                                 }
-                                if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
-                                        st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
-                                        sp_dev, nullptr, nullptr, false, false,
-                                        nullptr, (r == 1u), rs.peer_signal_dev, attn_phase, nullptr,
-                                        q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
-                                        q8_q_ptr(rs.peer_inbox_attn_f32), q8_s_ptr(rs.peer_inbox_attn_f32)); !mt.ok()) {
-                                    return mt;
+                                {
+                                    bench::RooflineProfiler::ScopedGpuPhase p_norm(
+                                        rprof, st, bench::Phase::Norm, tp_norm_bytes * 2u);
+                                    if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
+                                            st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
+                                            sp_dev, nullptr, nullptr, false, false,
+                                            nullptr, (r == 1u), rs.peer_signal_dev, attn_phase, nullptr,
+                                            q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
+                                            q8_q_ptr(rs.peer_inbox_attn_f32), q8_s_ptr(rs.peer_inbox_attn_f32)); !mt.ok()) {
+                                        return mt;
+                                    }
                                 }
                             } else if (use_tp_fp16) {
                                 if (!fuse_attn_f16) {
@@ -4888,14 +4901,18 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                         return p;
                                     }
                                 }
-                                if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
-                                        st, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
-                                        sp_dev, nullptr, nullptr, false, false,
-                                        nullptr, (r == 1u), rs.peer_signal_dev, attn_phase,
-                                        static_cast<const void*>(rs.peer_inbox_attn_f32),
-                                        nullptr, nullptr, nullptr, nullptr,
-                                        fuse_attn_f16); !mt.ok()) {
-                                    return mt;
+                                {
+                                    bench::RooflineProfiler::ScopedGpuPhase p_norm(
+                                        rprof, st, bench::Phase::Norm, tp_norm_bytes * 2u);
+                                    if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
+                                            st, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
+                                            sp_dev, nullptr, nullptr, false, false,
+                                            nullptr, (r == 1u), rs.peer_signal_dev, attn_phase,
+                                            static_cast<const void*>(rs.peer_inbox_attn_f32),
+                                            nullptr, nullptr, nullptr, nullptr,
+                                            fuse_attn_f16); !mt.ok()) {
+                                        return mt;
+                                    }
                                 }
                             } else {
                                 if (auto p = kernels::launch_push_peer_and_signal_f32(
@@ -4904,11 +4921,15 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                         sp_dev, attn_phase); !p.ok()) {
                                     return p;
                                 }
-                                if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
-                                        st, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
-                                        sp_dev, nullptr, nullptr, false, false,
-                                        rs.peer_inbox_attn_f32, (r == 1u), rs.peer_signal_dev, attn_phase); !mt.ok()) {
-                                    return mt;
+                                {
+                                    bench::RooflineProfiler::ScopedGpuPhase p_norm(
+                                        rprof, st, bench::Phase::Norm, tp_norm_bytes * 2u);
+                                    if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
+                                            st, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
+                                            sp_dev, nullptr, nullptr, false, false,
+                                            rs.peer_inbox_attn_f32, (r == 1u), rs.peer_signal_dev, attn_phase); !mt.ok()) {
+                                        return mt;
+                                    }
                                 }
                             }
 
@@ -4987,13 +5008,17 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                         return sg;
                                     }
                                 }
-                                if (auto mt = post_ffw_turn.forward_m_turn(
-                                        st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
-                                        sp_dev, tap_f16, nullptr, capture_taps, false,
-                                        nullptr, (r == 1u), rs.peer_signal_dev, ffn_phase, nullptr,
-                                        q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
-                                        q8_q_ptr(rs.peer_inbox_ffn_f32), q8_s_ptr(rs.peer_inbox_ffn_f32)); !mt.ok()) {
-                                    return mt;
+                                {
+                                    bench::RooflineProfiler::ScopedGpuPhase p_norm(
+                                        rprof, st, bench::Phase::Norm, tp_norm_bytes * 2u);
+                                    if (auto mt = post_ffw_turn.forward_m_turn(
+                                            st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
+                                            sp_dev, tap_f16, nullptr, capture_taps, false,
+                                            nullptr, (r == 1u), rs.peer_signal_dev, ffn_phase, nullptr,
+                                            q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
+                                            q8_q_ptr(rs.peer_inbox_ffn_f32), q8_s_ptr(rs.peer_inbox_ffn_f32)); !mt.ok()) {
+                                        return mt;
+                                    }
                                 }
                             } else if (use_tp_fp16) {
                                 if (!fuse_ffn_f16) {
@@ -5004,14 +5029,18 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                         return p;
                                     }
                                 }
-                                if (auto mt = post_ffw_turn.forward_m_turn(
-                                        st, rs.residual_f32, rs.sublayer_ffn_f32, rs.h_norm_f16, T,
-                                        sp_dev, tap_f16, nullptr, capture_taps, false,
-                                        nullptr, (r == 1u), rs.peer_signal_dev, ffn_phase,
-                                        static_cast<const void*>(rs.peer_inbox_ffn_f32),
-                                        nullptr, nullptr, nullptr, nullptr,
-                                        fuse_ffn_f16); !mt.ok()) {
-                                    return mt;
+                                {
+                                    bench::RooflineProfiler::ScopedGpuPhase p_norm(
+                                        rprof, st, bench::Phase::Norm, tp_norm_bytes * 2u);
+                                    if (auto mt = post_ffw_turn.forward_m_turn(
+                                            st, rs.residual_f32, rs.sublayer_ffn_f32, rs.h_norm_f16, T,
+                                            sp_dev, tap_f16, nullptr, capture_taps, false,
+                                            nullptr, (r == 1u), rs.peer_signal_dev, ffn_phase,
+                                            static_cast<const void*>(rs.peer_inbox_ffn_f32),
+                                            nullptr, nullptr, nullptr, nullptr,
+                                            fuse_ffn_f16); !mt.ok()) {
+                                        return mt;
+                                    }
                                 }
                             } else {
                                 if (auto p = kernels::launch_push_peer_and_signal_f32(
@@ -5020,11 +5049,15 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                         sp_dev, ffn_phase); !p.ok()) {
                                     return p;
                                 }
-                                if (auto mt = post_ffw_turn.forward_m_turn(
-                                        st, rs.residual_f32, rs.sublayer_ffn_f32, rs.h_norm_f16, T,
-                                        sp_dev, tap_f16, nullptr, capture_taps, false,
-                                        rs.peer_inbox_ffn_f32, (r == 1u), rs.peer_signal_dev, ffn_phase); !mt.ok()) {
-                                    return mt;
+                                {
+                                    bench::RooflineProfiler::ScopedGpuPhase p_norm(
+                                        rprof, st, bench::Phase::Norm, tp_norm_bytes * 2u);
+                                    if (auto mt = post_ffw_turn.forward_m_turn(
+                                            st, rs.residual_f32, rs.sublayer_ffn_f32, rs.h_norm_f16, T,
+                                            sp_dev, tap_f16, nullptr, capture_taps, false,
+                                            rs.peer_inbox_ffn_f32, (r == 1u), rs.peer_signal_dev, ffn_phase); !mt.ok()) {
+                                        return mt;
+                                    }
                                 }
                             }
                         }
@@ -5068,12 +5101,18 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             return ws;
                         }
                         const auto sp = make_dfs_sample_params();
-                        auto mst = blocks::LmHeadBlock::merge_ranks_and_sample(
-                            st,
-                            vtopk_ptr_table_pinned_.device_as<const kernels::VTopKRow* const>(),
-                            world_size,
-                            vtopk_merged_pinned_.device_as<kernels::VTopKRow>(),
-                            sp);
+                        core::Status mst = core::Status::Ok();
+                        {
+                            bench::RooflineProfiler::ScopedGpuPhase p_samp(
+                                rprof, st, bench::Phase::Sample,
+                                static_cast<uint64_t>(T_lm) * world_size * sizeof(kernels::VTopKRow));
+                            mst = blocks::LmHeadBlock::merge_ranks_and_sample(
+                                st,
+                                vtopk_ptr_table_pinned_.device_as<const kernels::VTopKRow* const>(),
+                                world_size,
+                                vtopk_merged_pinned_.device_as<kernels::VTopKRow>(),
+                                sp);
+                        }
                         st.flush();
                         return mst;
                     }); !pst.ok()) {
@@ -5093,16 +5132,25 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                 auto body = [&](runtime::HipStream& st) -> core::Status {
                     const auto* sp_dev = rs.step_params.device_ptr();
                     if (s == 0u) {
-                        if (auto e = kernels::embed_lookup_repacked(
-                                st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
-                            return e;
+                        {
+                            bench::RooflineProfiler::ScopedGpuPhase p_emb(
+                                rprof, st, bench::Phase::Other,
+                                static_cast<uint64_t>(T) * spec_.hidden_size * sizeof(float));
+                            if (auto e = kernels::embed_lookup_repacked(
+                                    st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
+                                return e;
+                            }
+                            if (auto vi = inject_image_embeddings_after_lookup(rs, st, T); !vi.ok()) {
+                                return vi;
+                            }
                         }
-                        if (auto vi = inject_image_embeddings_after_lookup(rs, st, T); !vi.ok()) {
-                            return vi;
-                        }
-                        if (auto n = rs.layers[step.layer_idx].pre_attn_norm.forward_m_turn(
-                                st, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm()); !n.ok()) {
-                            return n;
+                        {
+                            bench::RooflineProfiler::ScopedGpuPhase p_norm(
+                                rprof, st, bench::Phase::Norm, tp_norm_bytes);
+                            if (auto n = rs.layers[step.layer_idx].pre_attn_norm.forward_m_turn(
+                                    st, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm()); !n.ok()) {
+                                return n;
+                            }
                         }
                     } else {
                         const auto& prev_step  = schedule_[s - 1u];
@@ -5122,21 +5170,25 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                         blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
                             prev_layer.post_ffw_norm_w, next_pre_w, spec_.hidden_size, spec_.rms_eps});
                         // Peer's FFN partial was already pushed via posted BAR1 write into LOCAL peer_inbox_ffn!
-                        if (use_tp_q8) {
-                            if (auto mt = post_ffw_turn.forward_m_turn(
-                                    st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
-                                    sp_dev, tap_f16, nullptr, capture_taps, false,
-                                    nullptr, (r == 1u), nullptr, 0u, nullptr,
-                                    q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
-                                    q8_q_ptr(rs.peer_inbox_ffn_f32), q8_s_ptr(rs.peer_inbox_ffn_f32)); !mt.ok()) {
-                                return mt;
-                            }
-                        } else {
-                            if (auto mt = post_ffw_turn.forward_m_turn(
-                                    st, rs.residual_f32, rs.sublayer_ffn_f32, rs.h_norm_f16, T,
-                                    sp_dev, tap_f16, nullptr, capture_taps, false,
-                                    rs.peer_inbox_ffn_f32, (r == 1u)); !mt.ok()) {
-                                return mt;
+                        {
+                            bench::RooflineProfiler::ScopedGpuPhase p_norm(
+                                rprof, st, bench::Phase::Norm, tp_norm_bytes * 2u);
+                            if (use_tp_q8) {
+                                if (auto mt = post_ffw_turn.forward_m_turn(
+                                        st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
+                                        sp_dev, tap_f16, nullptr, capture_taps, false,
+                                        nullptr, (r == 1u), nullptr, 0u, nullptr,
+                                        q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
+                                        q8_q_ptr(rs.peer_inbox_ffn_f32), q8_s_ptr(rs.peer_inbox_ffn_f32)); !mt.ok()) {
+                                    return mt;
+                                }
+                            } else {
+                                if (auto mt = post_ffw_turn.forward_m_turn(
+                                        st, rs.residual_f32, rs.sublayer_ffn_f32, rs.h_norm_f16, T,
+                                        sp_dev, tap_f16, nullptr, capture_taps, false,
+                                        rs.peer_inbox_ffn_f32, (r == 1u)); !mt.ok()) {
+                                    return mt;
+                                }
                             }
                         }
                     }
@@ -5237,21 +5289,25 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     const auto& layer  = rs.layers[step.layer_idx];
                     const auto* sp_dev = rs.step_params.device_ptr();
                     // Peer's Attn partial was already pushed via posted BAR1 write into LOCAL peer_inbox_attn!
-                    if (use_tp_q8) {
-                        if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
-                                st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
-                                sp_dev, nullptr, nullptr, false, false,
-                                nullptr, (r == 1u), nullptr, 0u, nullptr,
-                                q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
-                                q8_q_ptr(rs.peer_inbox_attn_f32), q8_s_ptr(rs.peer_inbox_attn_f32)); !mt.ok()) {
-                            return mt;
-                        }
-                    } else {
-                        if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
-                                st, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
-                                sp_dev, nullptr, nullptr, false, false,
-                                rs.peer_inbox_attn_f32, (r == 1u)); !mt.ok()) {
-                            return mt;
+                    {
+                        bench::RooflineProfiler::ScopedGpuPhase p_norm(
+                            rprof, st, bench::Phase::Norm, tp_norm_bytes * 2u);
+                        if (use_tp_q8) {
+                            if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
+                                    st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
+                                    sp_dev, nullptr, nullptr, false, false,
+                                    nullptr, (r == 1u), nullptr, 0u, nullptr,
+                                    q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
+                                    q8_q_ptr(rs.peer_inbox_attn_f32), q8_s_ptr(rs.peer_inbox_attn_f32)); !mt.ok()) {
+                                return mt;
+                            }
+                        } else {
+                            if (auto mt = layer.post_attn_to_ffn.forward_m_turn(
+                                    st, rs.residual_f32, rs.sublayer_f32, rs.h_norm_f16, T,
+                                    sp_dev, nullptr, nullptr, false, false,
+                                    rs.peer_inbox_attn_f32, (r == 1u)); !mt.ok()) {
+                                return mt;
+                            }
                         }
                     }
                     const bool fuse_ffn_q8 =
@@ -5357,21 +5413,25 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     }
                     blocks::NormBlock post_ffw_turn(blocks::NormBlockConfig{
                         last_layer.post_ffw_norm_w, rs.output_norm_w, spec_.hidden_size, spec_.rms_eps});
-                    if (use_tp_q8) {
-                        if (auto mt = post_ffw_turn.forward_m_turn(
-                                st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
-                                rs.step_params.device_ptr(), tap_f16, nullptr, capture_taps, false,
-                                nullptr, (r == 1u), nullptr, 0u, nullptr,
-                                q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
-                                q8_q_ptr(rs.peer_inbox_ffn_f32), q8_s_ptr(rs.peer_inbox_ffn_f32)); !mt.ok()) {
-                            return mt;
-                        }
-                    } else {
-                        if (auto mt = post_ffw_turn.forward_m_turn(
-                                st, rs.residual_f32, rs.sublayer_ffn_f32, rs.h_norm_f16, T,
-                                rs.step_params.device_ptr(), tap_f16, nullptr, capture_taps, false,
-                                rs.peer_inbox_ffn_f32, (r == 1u)); !mt.ok()) {
-                            return mt;
+                    {
+                        bench::RooflineProfiler::ScopedGpuPhase p_norm(
+                            rprof, st, bench::Phase::Norm, tp_norm_bytes * 2u);
+                        if (use_tp_q8) {
+                            if (auto mt = post_ffw_turn.forward_m_turn(
+                                    st, rs.residual_f32, nullptr, rs.h_norm_f16, T,
+                                    rs.step_params.device_ptr(), tap_f16, nullptr, capture_taps, false,
+                                    nullptr, (r == 1u), nullptr, 0u, nullptr,
+                                    q8_q_ptr(rs.local_q8_slab_dev), q8_s_ptr(rs.local_q8_slab_dev),
+                                    q8_q_ptr(rs.peer_inbox_ffn_f32), q8_s_ptr(rs.peer_inbox_ffn_f32)); !mt.ok()) {
+                                return mt;
+                            }
+                        } else {
+                            if (auto mt = post_ffw_turn.forward_m_turn(
+                                    st, rs.residual_f32, rs.sublayer_ffn_f32, rs.h_norm_f16, T,
+                                    rs.step_params.device_ptr(), tap_f16, nullptr, capture_taps, false,
+                                    rs.peer_inbox_ffn_f32, (r == 1u)); !mt.ok()) {
+                                return mt;
+                            }
                         }
                     }
                     if (!run_lm_head) {
@@ -5429,6 +5489,9 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     return ws;
                 }
                 const auto sp = make_dfs_sample_params();
+                bench::RooflineProfiler::ScopedGpuPhase p_samp(
+                    prof_ptr, s0, bench::Phase::Sample,
+                    static_cast<uint64_t>(T_lm) * world_size * sizeof(kernels::VTopKRow));
                 if (auto st = blocks::LmHeadBlock::merge_ranks_and_sample(
                         s0,
                         vtopk_ptr_table_pinned_.device_as<const kernels::VTopKRow* const>(),
@@ -6006,6 +6069,11 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
     const bool want_tail_taps =
         !rank0_tap_ptrs_cache_.empty() && req.capture_taps;
     const uint32_t uncached = total_len - prefix_matched;
+    const auto t_prefill_start =
+        req.on_prefill_progress ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (req.on_prefill_progress) {
+        req.on_prefill_progress(prefix_matched, 0u, uncached, 0.0);
+    }
     const bool do_evict =
         (use_drafter || (has_drafter && has_overflow_ffn)) &&
         (load_cfg_.spec_prefill_evict_tokens > 0u) &&
@@ -6217,6 +6285,11 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
         cursor                += chunk;
         out.prefilled_tokens  += chunk;
         prefill_tokens_total_ += chunk;
+        if (req.on_prefill_progress) {
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_prefill_start).count();
+            req.on_prefill_progress(prefix_matched, out.prefilled_tokens, uncached, elapsed_ms);
+        }
     }
     if ((use_drafter || has_overflow_ffn) && has_drafter && drafter_->is_evicted()) {
         pending_drafter_restore_ = true;
@@ -6226,6 +6299,7 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
 
     // 3. Track sequence token history and register complete 16-token blocks in RadixPrefixTree
     auto& hist = seq_tokens_[req.seq_id];
+    hist.allow_prefix_cache = allow_prefix_cache;
     hist.tokens.assign(req.tokens.begin(), req.tokens.end());
     for (uint32_t hi = 0u; hi < verified_hdr_count; ++hi) {
         hist.tokens.push_back(req.speculative_header_tokens[hi]);
@@ -6513,6 +6587,7 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
         out.step_seq        = step_out.step_seq;
 
         auto& hist = seq_tokens_[req.seq_id];
+        hist.allow_prefix_cache = allow_prefix_cache;
         hist.tokens.assign(req.full_prompt_tokens.begin(), req.full_prompt_tokens.end());
         for (uint32_t hi = 0u; hi < verified_hdr_count; ++hi) {
             hist.tokens.push_back(req.speculative_header_tokens[hi]);
@@ -7524,8 +7599,13 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
     // Compact KV tail ONLY when a side branch was accepted (primary DFS spine == 0 launches, 0 copies!)
     const std::span<const int32_t> acc_slots(out.accepted_slots.data(), out.accepted_count);
     const bool is_spine = kernels::kv_compact_tail_is_noop(acc_slots);
+    const uint32_t proposed_draft = (validated.n_nodes > 1u) ? (validated.n_nodes - 1u) : 0u;
+    const uint32_t accepted_draft =
+        (out.accepted_count > 1u) ? std::min<uint32_t>(out.accepted_count - 1u, proposed_draft) : 0u;
     ++spec_steps_;
-    spec_accepted_tokens_ += out.accepted_count;
+    spec_accepted_tokens_       += out.accepted_count;
+    spec_drafted_tokens_        += proposed_draft;
+    spec_accepted_draft_tokens_ += accepted_draft;
 
     if (out.accepted_count > 0u && is_spine) {
         ++spec_spine_accepts_;
@@ -7573,13 +7653,21 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
         return st;
     }
 
-    // Keep sequence token history synchronized with committed KV cache tokens
+    // Keep sequence token history synchronized with committed KV cache tokens and register
+    // newly completed 16-token blocks in RadixPrefixTree so subsequent turns hit VRAM directly!
     auto& hist = seq_tokens_[seq_id];
+    const size_t prev_blocks = hist.tokens.size() / kernels::kKvBlockSize;
     for (uint32_t i = 0u; i < out.accepted_count; ++i) {
         const int32_t slot = out.accepted_slots[i];
         if (slot >= 0 && static_cast<uint32_t>(slot) < validated.n_nodes) {
             hist.tokens.push_back(validated.tokens[static_cast<size_t>(slot)]);
         }
+    }
+    if (hist.allow_prefix_cache && (hist.tokens.size() / kernels::kKvBlockSize) > prev_blocks) {
+        (void)prefix_tree_.insert_prefix(
+            hist.tokens,
+            kv_manager_.full_block_table(seq_id),
+            kv_manager_.swa_block_table(seq_id));
     }
 
     out.seq_len_after = final_len;
@@ -7678,8 +7766,13 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_header_step(
 
     const std::span<const int32_t> acc_slots(out.accepted_slots.data(), out.accepted_count);
     const bool is_spine = kernels::kv_compact_tail_is_noop(acc_slots);
+    const uint32_t proposed_draft = (validated.n_nodes > 1u) ? (validated.n_nodes - 1u) : 0u;
+    const uint32_t accepted_draft =
+        (out.accepted_count > 1u) ? std::min<uint32_t>(out.accepted_count - 1u, proposed_draft) : 0u;
     ++spec_steps_;
-    spec_accepted_tokens_ += out.accepted_count;
+    spec_accepted_tokens_       += out.accepted_count;
+    spec_drafted_tokens_        += proposed_draft;
+    spec_accepted_draft_tokens_ += accepted_draft;
 
     if (out.accepted_count > 0u && is_spine) {
         ++spec_spine_accepts_;
@@ -7725,11 +7818,18 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_header_step(
     }
 
     auto& hist = seq_tokens_[seq_id];
+    const size_t prev_blocks = hist.tokens.size() / kernels::kKvBlockSize;
     for (uint32_t i = 0u; i < out.accepted_count; ++i) {
         const int32_t slot = out.accepted_slots[i];
         if (slot >= 0 && static_cast<uint32_t>(slot) < validated.n_nodes) {
             hist.tokens.push_back(validated.tokens[static_cast<size_t>(slot)]);
         }
+    }
+    if (hist.allow_prefix_cache && (hist.tokens.size() / kernels::kKvBlockSize) > prev_blocks) {
+        (void)prefix_tree_.insert_prefix(
+            hist.tokens,
+            kv_manager_.full_block_table(seq_id),
+            kv_manager_.swa_block_table(seq_id));
     }
 
     if (out.accepted_count > 0u) {
@@ -8549,9 +8649,17 @@ core::Status MuseGlimmerRunner::unpin_vram_prefix(std::span<const int32_t> token
 core::Result<kv::KvPrefixSnapshot> MuseGlimmerRunner::export_prefix_kv(
     uint32_t seq_id,
     std::span<const int32_t> tokens) {
+    return export_prefix_kv_with_swa_floor(seq_id, tokens, 0u);
+}
+
+core::Result<kv::KvPrefixSnapshot> MuseGlimmerRunner::export_prefix_kv_with_swa_floor(
+    uint32_t seq_id,
+    std::span<const int32_t> tokens,
+    uint32_t min_swa_prefix_tokens) {
 #if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
     (void)seq_id;
     (void)tokens;
+    (void)min_swa_prefix_tokens;
     return core::Status::Error(
         core::ErrorCode::UnsupportedHardware,
         "MuseGlimmerRunner::export_prefix_kv requires VALINOR_ENABLE_HIP=ON");
@@ -8598,14 +8706,26 @@ core::Result<kv::KvPrefixSnapshot> MuseGlimmerRunner::export_prefix_kv(
                 const uint32_t swa_win   = kv_cfg.swa_window;
                 const uint32_t first_tok = (aligned_tokens > swa_win) ? (aligned_tokens - swa_win) : 0u;
                 const uint32_t first_blk = first_tok / kernels::kKvBlockSize;
+                uint32_t desired_start   = first_blk;
+                if (min_swa_prefix_tokens > 0u && min_swa_prefix_tokens < aligned_tokens) {
+                    const uint32_t min_aligned =
+                        (min_swa_prefix_tokens / kernels::kKvBlockSize) * kernels::kKvBlockSize;
+                    const uint32_t prompt_first_tok = (min_aligned > swa_win) ? (min_aligned - swa_win) : 0u;
+                    const uint32_t prompt_first_blk = prompt_first_tok / kernels::kKvBlockSize;
+                    if (prompt_first_blk < desired_start &&
+                        prompt_first_blk + ring >= total_seq_blocks &&
+                        (n_full_blocks - prompt_first_blk) <= ring) {
+                        desired_start = prompt_first_blk;
+                    }
+                }
                 // Include 1 extra preceding SWA block when still intact so exact-length replays
                 // (which leave 1 trailing token for LM head) also enjoy 100% valid SWA tail!
                 const uint32_t cand_start =
-                    (first_blk > 0u &&
-                     (first_blk - 1u) + ring >= total_seq_blocks &&
-                     (n_full_blocks - (first_blk - 1u)) <= ring)
-                        ? (first_blk - 1u)
-                        : first_blk;
+                    (desired_start > 0u &&
+                     (desired_start - 1u) + ring >= total_seq_blocks &&
+                     (n_full_blocks - (desired_start - 1u)) <= ring)
+                        ? (desired_start - 1u)
+                        : desired_start;
                 if (cand_start + ring >= total_seq_blocks && (n_full_blocks - cand_start) <= ring) {
                     bool all_valid = true;
                     swa_ids.clear();
@@ -8999,6 +9119,8 @@ RunnerTelemetry MuseGlimmerRunner::telemetry() const noexcept {
     t.hot_loop_violations        = runtime::HotLoopGuard::violation_count();
     t.spec_steps                 = spec_steps_;
     t.spec_accepted_tokens       = spec_accepted_tokens_;
+    t.spec_drafted_tokens        = spec_drafted_tokens_;
+    t.spec_accepted_draft_tokens = spec_accepted_draft_tokens_;
     t.spec_spine_accepts         = spec_spine_accepts_;
     t.spec_side_branch_accepts   = spec_side_branch_accepts_;
     t.kv_compact_launches        = kv_compact_launches_;

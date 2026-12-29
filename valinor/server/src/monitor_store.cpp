@@ -276,6 +276,15 @@ nlohmann::json describe_setting_fields(const MonitorSettings& s) {
     });
 }
 
+nlohmann::json draft_acceptance_or_null(uint64_t accepted, uint64_t generated) {
+    if (generated == 0u || accepted > generated) {
+        return nullptr;
+    }
+    const double ratio = std::clamp(
+        static_cast<double>(accepted) / static_cast<double>(generated), 0.0, 1.0);
+    return round_nd(ratio, 4);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -303,8 +312,10 @@ void MonitorStore::DailyRollup::accumulate(const CompletedRequestRecord& r) noex
         gen_n  += r.gen_n;
         gen_ms += r.gen_ms;
     }
-    draft_generated += static_cast<int64_t>(r.draft_generated);
-    draft_accepted  += static_cast<int64_t>(r.draft_accepted);
+    if (r.draft_generated > 0u && r.draft_accepted <= r.draft_generated) {
+        draft_generated += static_cast<int64_t>(r.draft_generated);
+        draft_accepted  += static_cast<int64_t>(r.draft_accepted);
+    }
     expert_hits     += static_cast<int64_t>(r.expert_hits);
     expert_probes   += static_cast<int64_t>(r.expert_probes);
     if (r.t_end >= r.t_start) {
@@ -365,7 +376,9 @@ nlohmann::json MonitorStore::DailyRollup::to_stats_json() const {
         {"decode_tps",       ratio_or_null(static_cast<double>(gen_n), gen_ms, 1000.0, 2)},
         {"prefill_tps",      pre_tps},
         {"prefill_tps_big",  use_big},
-        {"draft_acceptance", ratio_or_null(static_cast<double>(draft_accepted), static_cast<double>(draft_generated), 1.0, 4)},
+        {"draft_acceptance", draft_acceptance_or_null(
+                                 draft_accepted > 0 ? static_cast<uint64_t>(draft_accepted) : 0u,
+                                 draft_generated > 0 ? static_cast<uint64_t>(draft_generated) : 0u)},
         {"expert_hit_ratio", ratio_or_null(static_cast<double>(expert_hits), static_cast<double>(expert_probes), 1.0, 4)},
         {"last",             t_last > 0.0 ? nlohmann::json(round_nd(t_last, 3)) : nlohmann::json(nullptr)},
     };
@@ -462,8 +475,10 @@ void MonitorStore::load_from_disk_locked() {
             r.gen_n             = j_u32(j, "gen_n", 0u);
             r.gen_ms            = j_double(j, "gen_ms", 0.0);
             r.has_gen_timing    = j_bool(j, "has_gen_timing", r.gen_n > 0u);
-            r.draft_generated   = j_u64(j, "draft_generated", 0u);
-            r.draft_accepted    = j_u64(j, "draft_accepted", 0u);
+            r.draft_generated      = j_u64(j, "draft_generated", 0u);
+            r.draft_accepted       = j_u64(j, "draft_accepted", 0u);
+            r.draft_steps          = j_u64(j, "draft_steps", 0u);
+            r.draft_emitted_tokens = j_u64(j, "draft_emitted_tokens", 0u);
             r.expert_hits       = j_u64(j, "expert_hits", 0u);
             r.expert_probes     = j_u64(j, "expert_probes", 0u);
             r.n_tokens          = j_u32(j, "n_tokens", 0u);
@@ -502,8 +517,10 @@ void MonitorStore::append_record_disk_locked(const CompletedRequestRecord& r) co
         {"gen_n",             r.gen_n},
         {"gen_ms",            round_nd(r.gen_ms, 2)},
         {"has_gen_timing",    r.has_gen_timing},
-        {"draft_generated",   r.draft_generated},
-        {"draft_accepted",    r.draft_accepted},
+        {"draft_generated",      r.draft_generated},
+        {"draft_accepted",       r.draft_accepted},
+        {"draft_steps",          r.draft_steps},
+        {"draft_emitted_tokens", r.draft_emitted_tokens},
         {"expert_hits",       r.expert_hits},
         {"expert_probes",     r.expert_probes},
         {"n_tokens",          r.n_tokens},
@@ -592,6 +609,28 @@ void MonitorStore::record_request(CompletedRequestRecord rec) {
     if (requests_.size() > cfg_.max_in_memory_requests) {
         requests_.pop_front();
     }
+    const double now_s = now_unix_s();
+    if (rec.has_prompt_timing && rec.prompt_n > 0u && rec.prompt_ms > 0.0 &&
+        !hist_prefill_.empty() &&
+        std::abs(now_s - rec.t_end) <= static_cast<double>(window_s_)) {
+        const double prefill_tps = round_nd(
+            static_cast<double>(rec.prompt_n) * 1000.0 / rec.prompt_ms, 1);
+        if (prefill_tps > 0.0) {
+            const size_t k = std::min<size_t>(
+                hist_prefill_.size(),
+                std::clamp<size_t>(
+                    static_cast<size_t>(std::ceil(rec.prompt_ms / 1000.0)), 1u, 5u));
+            const size_t n = hist_prefill_.size();
+            for (size_t i = 0u; i < k; ++i) {
+                double& bucket = hist_prefill_[n - 1u - i];
+                if (prefill_tps > bucket) {
+                    bucket = prefill_tps;
+                }
+            }
+            pending_prefill_pulse_ = std::max(pending_prefill_pulse_, prefill_tps);
+            ++hist_seq_;
+        }
+    }
     append_record_disk_locked(rec);
 }
 
@@ -657,10 +696,15 @@ void MonitorStore::advance_history_locked(double now_s, const ServerMetricsSnaps
     for (int64_t i = 0; i < steps; ++i) {
         hist_prefill_.pop_front();
         hist_decode_.pop_front();
-        hist_prefill_.push_back(round_nd(sum_p, 1));
+        double p_val = round_nd(sum_p, 1);
+        if (i == 0 && pending_prefill_pulse_ > p_val) {
+            p_val = pending_prefill_pulse_;
+        }
+        hist_prefill_.push_back(p_val);
         hist_decode_.push_back(round_nd(sum_d, 2));
         ++hist_seq_;
     }
+    pending_prefill_pulse_ = 0.0;
     last_hist_sec_ = sec;
 }
 
@@ -716,8 +760,11 @@ nlohmann::json MonitorStore::record_to_json_locked(const CompletedRequestRecord&
         {"prompt_ms",        r.has_prompt_timing ? nlohmann::json(round_nd(r.prompt_ms, 2)) : nlohmann::json(nullptr)},
         {"gen_n",            r.has_gen_timing ? nlohmann::json(r.gen_n) : nlohmann::json(nullptr)},
         {"gen_ms",           r.has_gen_timing ? nlohmann::json(round_nd(r.gen_ms, 2)) : nlohmann::json(nullptr)},
-        {"draft_generated",  r.draft_generated},
-        {"draft_accepted",   r.draft_accepted},
+        {"draft_generated",      r.draft_generated},
+        {"draft_accepted",       r.draft_accepted},
+        {"draft_steps",          r.draft_steps},
+        {"draft_mean_len",       ratio_or_null(static_cast<double>(r.draft_emitted_tokens),
+                                               static_cast<double>(r.draft_steps), 1.0, 2)},
         {"expert_hits",      r.expert_hits},
         {"expert_probes",    r.expert_probes},
         {"n_tokens",         r.n_tokens},
@@ -735,7 +782,7 @@ nlohmann::json MonitorStore::record_to_json_locked(const CompletedRequestRecord&
         {"decode_tps",       (r.has_gen_timing && r.gen_n > 0u && r.gen_ms > 0.0)
                                  ? nlohmann::json(round_nd(static_cast<double>(r.gen_n) * 1000.0 / r.gen_ms, 2))
                                  : nlohmann::json(nullptr)},
-        {"draft_acceptance", ratio_or_null(static_cast<double>(r.draft_accepted), static_cast<double>(r.draft_generated), 1.0, 4)},
+        {"draft_acceptance", draft_acceptance_or_null(r.draft_accepted, r.draft_generated)},
         {"expert_hit_ratio", ratio_or_null(static_cast<double>(r.expert_hits), static_cast<double>(r.expert_probes), 1.0, 4)},
     };
 }
@@ -911,12 +958,14 @@ nlohmann::json MonitorStore::build_snapshot(
             {"evictions", snap.cache_ram_evictions_total + snap.cache_disk_evictions_total},
         }},
         {"spec", {
-            {"drafted",    snap.spec_steps_total},
-            {"accepted",   snap.spec_accepted_tokens_total},
-            {"acceptance", snap.spec_steps_total > 0u
-                               ? nlohmann::json(round_nd(static_cast<double>(snap.spec_accepted_tokens_total) /
-                                                         static_cast<double>(snap.spec_steps_total), 4))
-                               : nlohmann::json(nullptr)},
+            {"drafted",    snap.spec_drafted_tokens_total},
+            {"accepted",   std::min(snap.spec_accepted_draft_tokens_total, snap.spec_drafted_tokens_total)},
+            {"acceptance", draft_acceptance_or_null(
+                               std::min(snap.spec_accepted_draft_tokens_total, snap.spec_drafted_tokens_total),
+                               snap.spec_drafted_tokens_total)},
+            {"steps",      snap.spec_steps_total},
+            {"mean_len",   ratio_or_null(static_cast<double>(snap.spec_accepted_tokens_total),
+                                         static_cast<double>(snap.spec_steps_total), 1.0, 2)},
         }},
         {"totals", {
             {"prompt_tokens",    snap.prompt_tokens_total},
@@ -946,6 +995,7 @@ nlohmann::json MonitorStore::build_snapshot(
         {"prefill", hist_prefill_.empty() ? 0.0 : hist_prefill_.back()},
         {"decode",  hist_decode_.empty() ? 0.0 : hist_decode_.back()},
     };
+    pending_prefill_pulse_ = 0.0;
     out["ui"] = nlohmann::json{
         {"log_rows", settings_.log_rows},
     };
@@ -992,8 +1042,10 @@ nlohmann::json MonitorStore::compute_summary_locked(int64_t filter_pid) const {
             prompt_ms += r.prompt_ms;
         }
         reused += r.reused;
-        da     += static_cast<int64_t>(r.draft_accepted);
-        dg     += static_cast<int64_t>(r.draft_generated);
+        if (r.draft_generated > 0u && r.draft_accepted <= r.draft_generated) {
+            da += static_cast<int64_t>(r.draft_accepted);
+            dg += static_cast<int64_t>(r.draft_generated);
+        }
         eh     += static_cast<int64_t>(r.expert_hits);
         ep     += static_cast<int64_t>(r.expert_probes);
     }
@@ -1002,7 +1054,9 @@ nlohmann::json MonitorStore::compute_summary_locked(int64_t filter_pid) const {
         {"decode_tps",       ratio_or_null(static_cast<double>(gen_n), gen_ms, 1000.0, 2)},
         {"prefill_tps",      ratio_or_null(static_cast<double>(prompt_n), prompt_ms, 1000.0, 1)},
         {"reused_tokens",    reused},
-        {"draft_acceptance", ratio_or_null(static_cast<double>(da), static_cast<double>(dg), 1.0, 4)},
+        {"draft_acceptance", draft_acceptance_or_null(
+                                 da > 0 ? static_cast<uint64_t>(da) : 0u,
+                                 dg > 0 ? static_cast<uint64_t>(dg) : 0u)},
         {"expert_hit_ratio", ratio_or_null(static_cast<double>(eh), static_cast<double>(ep), 1.0, 4)},
     };
 }

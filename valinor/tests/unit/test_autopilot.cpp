@@ -2519,3 +2519,116 @@ TEST_CASE("WP 1C.4 Autopilot 16 GiB DENSE_HOST_STREAM Layer Minimization (K <= 7
     }
 }
 
+TEST_CASE("Track 1 Issue #2: --ignore-busy Dry-Run & Always-Populated Pre-Load VRAM Breakdown") {
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    MockEnv env;
+
+    // 1. Busy Windows 16 GiB RX 9070 XT (model already loaded -> vram_free=1200 MiB):
+    //    Without --ignore-busy -> rejected; WITH --ignore-busy -> supported with full VRAM breakdown!
+    {
+        auto busy_gpu = make_gpu(0, 120001, 16191, 14991, 15419); // free = 1200 MiB (< 25% of 16191!)
+        busy_gpu.vram_free_mib = 1200;
+        AutopilotInput in;
+        in.hw    = make_hw(true, 64, 48, {busy_gpu});
+        in.model = make_muse_q4k();
+        in.model.dense_bytes = 10500ULL * kMiB; // Ora-2.5bpw / IQ3_S class (fits ALL_VRAM!)
+        in.drafter = make_dflash2_draft();
+        in.overrides = parse_user_overrides({"--valinor-auto-dry-run", "--json"}, env);
+        CHECK_FALSE(in.overrides.ignore_busy_gpus);
+        const auto p_busy = plan_autopilot(in);
+        CHECK_FALSE(p_busy.supported);
+
+        in.overrides = parse_user_overrides({"--valinor-auto-dry-run", "--json", "--ignore-busy"}, env);
+        CHECK(in.overrides.ignore_busy_gpus);
+        const auto p_idle = plan_autopilot(in);
+        REQUIRE(p_idle.supported);
+        CHECK(p_idle.host_arena_mode == HostArenaMode::AllVram);
+        CHECK(p_idle.planned_static_weights_mib > 0u);
+        CHECK(p_idle.planned_state_kv_mib > 0u);
+        CHECK(p_idle.planned_scratch_mib > 0u);
+        CHECK(p_idle.planned_dynamic_pool_mib > 0u);
+        CHECK(p_idle.planned_vram_budget_mib == 15419u);
+        CHECK(p_idle.planned_vram_total_mib == 16191u);
+        CHECK(p_idle.planned_total_vram_mib ==
+              p_idle.planned_static_weights_mib + p_idle.planned_state_kv_mib +
+              p_idle.planned_scratch_mib + p_idle.planned_dynamic_pool_mib +
+              p_idle.planned_vision_extra_mib);
+
+        const auto js = nlohmann::json::parse(format_autopilot_plan_json(p_idle));
+        CHECK(js["supported"] == true);
+        CHECK(js["planned_static_weights_mib"].get<uint64_t>() == p_idle.planned_static_weights_mib);
+        CHECK(js["planned_state_kv_mib"].get<uint64_t>() == p_idle.planned_state_kv_mib);
+        CHECK(js["planned_scratch_mib"].get<uint64_t>() == p_idle.planned_scratch_mib);
+        CHECK(js["planned_dynamic_pool_mib"].get<uint64_t>() == p_idle.planned_dynamic_pool_mib);
+        CHECK(js["planned_vision_extra_mib"].get<uint64_t>() == p_idle.planned_vision_extra_mib);
+        CHECK(js["planned_total_vram_mib"].get<uint64_t>() == p_idle.planned_total_vram_mib);
+        CHECK(js["planned_vram_budget_mib"].get<uint64_t>() == 15419u);
+        CHECK(js["planned_vram_total_mib"].get<uint64_t>() == 16191u);
+        CHECK(js.contains("vram_fits"));
+        CHECK(js["vram_fits"].is_boolean());
+        const std::string txt = format_autopilot_plan_text(p_idle);
+        CHECK(txt.find("VRAM Zones:") != std::string::npos);
+        CHECK(txt.find("VisionExtra=") != std::string::npos);
+        CHECK(txt.find("budget=") != std::string::npos);
+    }
+
+    // 2. Busy Linux 2x 20 GiB 7900 XT TP=2 + mmproj with --ignore-busy:
+    //    restores idle VRAM to vram_total - 512, splits static weights across 2 ranks, populates vision_extra!
+    {
+        auto g0 = make_gpu(0, 110000, 20480, 19500);
+        auto g1 = make_gpu(1, 110000, 20480, 19500);
+        AutopilotInput in;
+        in.hw      = make_hw(false, 128, 100, {g0, g1});
+        in.model   = make_muse_q4k();
+        in.drafter = make_dflash2_draft();
+        in.overrides = parse_user_overrides({"--ignore-busy"}, env);
+        in.overrides.has_mmproj   = true;
+        in.overrides.mmproj_bytes = 950ULL * kMiB;
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.world_size == 2);
+        CHECK(p.planned_vram_total_mib == 20480u);
+        CHECK(p.planned_vram_budget_mib == 20480u - 512u);
+        CHECK(p.planned_static_weights_mib > 5000u);
+        CHECK(p.planned_static_weights_mib < 10000u); // Halved across TP=2 ranks!
+        CHECK(p.planned_state_kv_mib > 0u);
+        CHECK(p.planned_scratch_mib > 0u);
+        CHECK(p.planned_vision_extra_mib > 0u);
+        CHECK(p.planned_total_vram_mib <= p.planned_vram_budget_mib);
+        const auto js = nlohmann::json::parse(format_autopilot_plan_json(p));
+        CHECK(js["vram_fits"] == true);
+    }
+
+    // 3. MoE model (Qwen4-35B on 24 GiB) AND --valinor-auto off BOTH populate planned_*_mib!
+    {
+        AutopilotInput in_moe;
+        in_moe.hw    = make_hw(false, 64, 56, {make_gpu(0, 110000, 24576, 256)});
+        in_moe.model = make_qwen4_35b();
+        const auto pm = plan_autopilot(in_moe);
+        REQUIRE(pm.supported);
+        CHECK(pm.planned_static_weights_mib > 0u);
+        CHECK(pm.planned_state_kv_mib > 0u);
+        CHECK(pm.planned_scratch_mib > 0u);
+        CHECK(pm.planned_total_vram_mib ==
+              pm.planned_static_weights_mib + pm.planned_state_kv_mib +
+              pm.planned_scratch_mib + pm.planned_dynamic_pool_mib +
+              pm.planned_vision_extra_mib);
+
+        MockEnv off_env;
+        off_env.vars["VALINOR_AUTO"] = "0";
+        AutopilotInput in_off;
+        in_off.hw        = make_hw(true, 64, 48, {make_gpu(0, 120001, 16191, 200, 15419)});
+        in_off.model     = make_muse_q4k();
+        in_off.overrides = parse_user_overrides({"-c", "32768", "--ignore-busy"}, off_env);
+        const auto poff  = plan_autopilot(in_off);
+        REQUIRE(poff.supported);
+        CHECK(poff.autopilot_disabled);
+        CHECK(poff.planned_static_weights_mib > 0u);
+        CHECK(poff.planned_state_kv_mib > 0u);
+        CHECK(poff.planned_scratch_mib > 0u);
+        CHECK(poff.planned_vram_budget_mib == 15419u);
+        CHECK(poff.planned_vram_total_mib == 16191u);
+        CHECK(poff.planned_total_vram_mib > 0u);
+    }
+}
+

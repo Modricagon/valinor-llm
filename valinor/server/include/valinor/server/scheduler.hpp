@@ -299,8 +299,10 @@ private:
         double      ttft_s               = -1.0;
         bool        has_vision           = false;
         uint32_t    vision_images        = 0u;
-        uint64_t    spec_steps_start     = 0u;
-        uint64_t    spec_accepted_start  = 0u;
+        uint64_t    spec_steps_start          = 0u;
+        uint64_t    spec_accepted_start       = 0u;
+        uint64_t    spec_drafted_start        = 0u;
+        uint64_t    spec_accepted_draft_start = 0u;
 
         // Per-slot continuous-batching execution state (owned exclusively by worker thread)
         InferenceRequest                                   req{};
@@ -479,6 +481,8 @@ private:
     uint64_t                                  prefill_interleaves_total_  = 0u;
     uint64_t                                  spec_steps_offset_          = 0u;
     uint64_t                                  spec_accepted_offset_       = 0u;
+    uint64_t                                  spec_drafted_offset_        = 0u;
+    uint64_t                                  spec_accepted_draft_offset_ = 0u;
     uint64_t                                  batched_decode_offset_      = 0u;
     std::atomic<uint64_t>                     next_req_seq_{1u};
 };

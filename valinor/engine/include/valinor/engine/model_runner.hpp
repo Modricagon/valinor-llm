@@ -133,6 +133,9 @@ struct ForwardRequest {
     std::span<const int32_t>           history_tokens;             // Optional recent tokens for penalties
     std::span<const ImageEmbeddingSpan> image_embeddings;          // Optional multimodal FP16 embeddings (prefill)
     std::span<const int32_t>           speculative_header_tokens;  // Optional pre-TTFT hidden header chain verified causally in final prefill chunk
+    // Optional prefill progress callback: (cached_tokens, processed_new_tokens, total_new_tokens, elapsed_ms).
+    // Zero overhead when empty (e.g. --bench).
+    std::function<void(uint32_t, uint32_t, uint32_t, double)> on_prefill_progress;
 };
 
 struct StepOutput {
@@ -201,9 +204,11 @@ struct RunnerTelemetry {
     uint64_t                           graph_captures            = 0;
     uint64_t                           graph_direct_launches     = 0;
     uint64_t                           hot_loop_violations       = 0;
-    uint64_t                           spec_steps                = 0;
-    uint64_t                           spec_accepted_tokens      = 0;
-    uint64_t                           spec_spine_accepts        = 0; // Primary DFS spine -> k_kv_compact_tail skipped!
+    uint64_t                           spec_steps                 = 0;
+    uint64_t                           spec_accepted_tokens       = 0;
+    uint64_t                           spec_drafted_tokens        = 0; // Draft tokens proposed (excluding anchor/bonus)
+    uint64_t                           spec_accepted_draft_tokens = 0; // Proposed draft tokens accepted (<= spec_drafted_tokens)
+    uint64_t                           spec_spine_accepts         = 0; // Primary DFS spine -> k_kv_compact_tail skipped!
     uint64_t                           spec_side_branch_accepts  = 0; // Side branch -> k_kv_compact_tail invoked!
     uint64_t                           kv_compact_launches       = 0;
     uint32_t                           kv_blocks_used            = 0;
@@ -405,6 +410,16 @@ public:
         uint32_t /*seq_id*/,
         std::span<const int32_t> /*tokens*/) {
         return core::Status::Error(core::ErrorCode::UnsupportedFormat, "export_prefix_kv not implemented");
+    }
+    // Exports a single block-aligned KV snapshot for `tokens`, optionally extending the
+    // SWA block range back to cover the SWA window ending at `min_swa_prefix_tokens`
+    // (when those ring slots are still intact) so one snapshot serves both prompt replay
+    // and full-turn continuation without duplicating full-attention layers.
+    [[nodiscard]] virtual core::Result<kv::KvPrefixSnapshot> export_prefix_kv_with_swa_floor(
+        uint32_t seq_id,
+        std::span<const int32_t> tokens,
+        uint32_t /*min_swa_prefix_tokens*/) {
+        return export_prefix_kv(seq_id, tokens);
     }
     [[nodiscard]] virtual core::Status import_prefix_kv(
         const kv::KvPrefixSnapshot& /*snap*/,

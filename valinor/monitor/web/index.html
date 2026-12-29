@@ -210,11 +210,15 @@ function live(d) {
 
 /* ---- KPIs ---- */
 function kpis(d) {
-  const L = d.last || {}, m = d.metrics || {}, moe = Object.values(m.moe || {})[0] || {}, ctx = d.context || {}, sv = d.server || {};
+  const c = d.current || null, L = d.last || {}, m = d.metrics || {}, moe = Object.values(m.moe || {})[0] || {}, ctx = d.context || {}, sv = d.server || {};
   const fill = num(ctx.used) && num(ctx.n_ctx) ? ctx.used / ctx.n_ctx : null;
   const dftLabel = sv.drafter ? esc(sv.drafter) : 'Speculative';
+  const livePre = !!(c && num(c.prefill_rate) && c.prefill_rate > 0);
+  const preTitle = livePre ? (d.phase === 'prefill' ? 'Prefill, live' : 'Prefill, current') : 'Prefill, last request';
+  const preVal = livePre ? fmt(c.prefill_rate) : fmt(L.prefill_tps);
+  const preNew = livePre ? (d.phase === 'prefill' ? c.new_done_est : c.new_total) : L.prompt_n;
   $('kpis').innerHTML = [
-    ['Prefill, last request', fmt(L.prefill_tps), 'tok/s · ' + fmt(L.prompt_n) + ' new'],
+    [preTitle, preVal, 'tok/s · ' + fmt(preNew) + ' new'],
     ['Decode, last request', f1(L.decode_tps), 'tok/s'],
     ['Context fill', pc0(fill), num(fill) ? Math.round(ctx.used / 1000) + 'K / ' + Math.round(ctx.n_ctx / 1024) + 'K' : ''],
     ['Expert cache hit, since start', pc(moe.hit_ratio), ''],
@@ -235,11 +239,15 @@ function drawStrip() {
     arr.forEach((v, i) => { d += 'L' + x(i).toFixed(1) + ' ' + y(v).toFixed(1); });
     d += 'L' + (ml + iw) + ' ' + (y0 + lh) + 'Z';
     const cur = arr[arr.length - 1] || 0;
+    const peak = arr.reduce((a, b) => (b > a ? b : a), 0);
+    const rateTxt = cur > 0
+      ? ('  ' + (dp ? cur.toFixed(1) : fmt(cur)) + ' tok/s')
+      : (peak > 0 ? ('  peak ' + (dp ? peak.toFixed(1) : fmt(peak)) + ' tok/s') : '');
     return '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="' + col + '" stop-opacity=".50"/><stop offset="1" stop-color="' + col + '" stop-opacity=".03"/></linearGradient></defs>' +
       '<line x1="' + ml + '" x2="' + (ml + iw) + '" y1="' + (y0 + lh) + '" y2="' + (y0 + lh) + '" stroke="var(--line)"/>' +
       '<line x1="' + ml + '" x2="' + (ml + iw) + '" y1="' + y0 + '" y2="' + y0 + '" stroke="var(--line)" stroke-dasharray="2 4"/>' +
       '<path d="' + d + '" fill="url(#' + gid + ')" stroke="' + col + '" stroke-width="1.6" stroke-linejoin="round"/>' +
-      '<text x="' + ml + '" y="' + (y0 - 7) + '" style="fill:var(--ink);font-weight:600">' + name + (cur > 0 ? '  ' + (dp ? cur.toFixed(1) : fmt(cur)) + ' tok/s' : '') + '</text>' +
+      '<text x="' + ml + '" y="' + (y0 - 7) + '" style="fill:var(--ink);font-weight:600">' + name + rateTxt + '</text>' +
       '<text x="' + (W - 4) + '" y="' + (y0 + 4) + '" text-anchor="end">' + fmt(max) + '</text>' +
       '<text x="' + (W - 4) + '" y="' + (y0 + lh) + '" text-anchor="end">0</text>';
   };

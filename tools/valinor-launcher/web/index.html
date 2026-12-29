@@ -147,6 +147,24 @@
         </div>
       </div>
 
+      <!-- Pre-Load Estimated VRAM Banner -->
+      <div class="vram-est-box muted" id="vram-est-box">
+        <div class="vram-est-top">
+          <div class="vram-est-title">
+            <span id="vram-est-label">Est. VRAM</span>
+            <span class="tip-q" data-tip="vram_estimate" tabindex="0">?</span>
+          </div>
+          <div class="vram-est-right">
+            <b class="vram-est-readout" id="vram-est-readout">—</b>
+            <span class="tag" id="vram-est-pill" hidden></span>
+          </div>
+        </div>
+        <div class="vram-est-bar" id="vram-est-bar-wrap" hidden>
+          <span id="vram-est-bar" style="width:0%"></span>
+        </div>
+        <div class="vram-est-sub" id="vram-est-sub">Select a model to estimate VRAM usage</div>
+      </div>
+
       <div class="cfg-top-row">
         <label class="check-lbl">
           <input type="checkbox" id="cfg-autopilot">
@@ -185,6 +203,18 @@
             <option value="262144">262,144 (256K)</option>
             <option value="524288">524,288 (512K)</option>
             <option value="1048576">1,048,576 (1M)</option>
+          </select>
+        </div>
+
+        <div class="cfg-field" id="wrap-cache-disk">
+          <div class="field-lbl"><span class="name">KV Disk Cache</span> <span class="tag aqua" id="tag-cache-disk-mode" title="Active in Valinor Native engine">Native</span> <span class="tip-q" data-tip="cache_disk" tabindex="0">?</span></div>
+          <select id="cfg-cache-disk">
+            <option value="0">Off (No Disk Offload)</option>
+            <option value="4096">4 GiB (Smart)</option>
+            <option value="8192">8 GiB (Smart)</option>
+            <option value="16384">16 GiB (Smart · Default)</option>
+            <option value="32768">32 GiB (Smart)</option>
+            <option value="65536">64 GiB (Smart)</option>
           </select>
         </div>
 
@@ -233,9 +263,9 @@
           </select>
         </div>
 
-        <div class="cfg-field">
+        <div class="cfg-field span2">
           <div class="field-lbl"><span class="name">Host &amp; Port</span> <span class="tip-q" data-tip="host" tabindex="0">?</span> <span class="tip-q" data-tip="port" tabindex="0">?</span></div>
-          <div style="display:grid;grid-template-columns:1.4fr 1fr;gap:6px">
+          <div style="display:grid;grid-template-columns:1.5fr 1fr;gap:8px">
             <input type="text" id="cfg-host" class="mono" placeholder="127.0.0.1">
             <input type="number" id="cfg-port" min="1" max="65535" placeholder="18480">
           </div>
@@ -562,7 +592,7 @@
             </div>
             <div class="cfg-field">
               <div class="field-lbl"><span class="name">Lazy Vision GPU</span> <span class="tip-q" data-tip="mmproj_lazy_gpu" tabindex="0">?</span></div>
-              <select id="cfg-mmproj-lazy"><option value="auto">Auto</option><option value="on">Force On</option><option value="off">Force Off</option></select>
+              <select id="cfg-mmproj-lazy"><option value="auto">Auto (Recommended)</option><option value="on">Force On</option><option value="off">Force Off</option></select>
             </div>
             <div class="cfg-field">
               <div class="field-lbl"><span class="name">MoE Expert Cache</span> <span class="tip-q" data-tip="moe_cache" tabindex="0">?</span></div>

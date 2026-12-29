@@ -74,9 +74,10 @@ static void register_routes(httplib::Server & svr, ValinorLauncherCore & core) {
         });
 
     // Core State & Telemetry
-    svr.Get("/api/state",     [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_full_state_json()); });
-    svr.Get("/api/telemetry", [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_telemetry_json()); });
-    svr.Get("/api/cli",       [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_cli_preview_json()); });
+    svr.Get("/api/state",         [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_full_state_json()); });
+    svr.Get("/api/telemetry",     [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_telemetry_json()); });
+    svr.Get("/api/vram-estimate", [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_vram_estimate_json()); });
+    svr.Get("/api/cli",           [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_cli_preview_json()); });
     svr.Get("/api/models",    [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_models_json()); });
     svr.Get("/api/profiles",  [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_profiles_json()); });
     svr.Get("/api/api-keys",  [&](const httplib::Request &, httplib::Response & res) { send_json(res, core.get_api_keys_json()); });
@@ -361,6 +362,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         auto r_html  = cli.Get("/");
         auto r_state = cli.Get("/api/state");
         auto r_telem = cli.Get("/api/telemetry");
+        auto r_vram  = cli.Get("/api/vram-estimate");
         auto r_cli   = cli.Get("/api/cli");
         auto r_keys  = cli.Get("/api/api-keys");
         auto r_sets  = cli.Get("/api/settings");
@@ -587,6 +589,330 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                              lp1_ok && lp2_ok && lp3_err1 && lp3_err2;
         }
 
+        // Verify Issue #1 & #2A: mmproj_lazy_gpu default "auto" + cache_disk_mib default 16384 + Native CLI args
+        bool native_cfg_pass = false;
+        {
+            LauncherConfig def_cfg;
+            const bool def_ok = (def_cfg.mmproj_lazy_gpu == "auto") && (def_cfg.cache_disk_mib == 16384);
+
+            // JSON round-trip + missing key preserves 16384 default + invalid mmproj_lazy_gpu resets to auto
+            json jdef = launcher_config_to_json(def_cfg);
+            const bool ser_ok = jdef.value("cache_disk_mib", -1) == 16384 &&
+                                jdef.value("mmproj_lazy_gpu", "") == "auto";
+            LauncherConfig c_miss;
+            launcher_config_apply_patch(c_miss, json { { "n_ctx", 32768 }, { "mmproj_lazy_gpu", "invalid_val" } });
+            const bool miss_ok = (c_miss.cache_disk_mib == 16384) && (c_miss.mmproj_lazy_gpu == "auto");
+
+            LauncherConfig c_8g;
+            launcher_config_apply_patch(c_8g, json { { "cache_disk_mib", 8192 }, { "mmproj_lazy_gpu", "on" } });
+            const bool rt_ok = (c_8g.cache_disk_mib == 8192) && (c_8g.mmproj_lazy_gpu == "on");
+
+            auto has_arg = [](const std::vector<std::string> & v, const std::string & flag) {
+                for (const auto & a : v) if (a == flag) return true;
+                return false;
+            };
+            auto has_arg_pair = [](const std::vector<std::string> & v, const std::string & flag, const std::string & val) {
+                for (size_t i = 0; i + 1 < v.size(); ++i) {
+                    if (v[i] == flag && v[i + 1] == val) return true;
+                }
+                return false;
+            };
+
+            // Case A: default/auto mmproj_lazy_gpu + default 16384 cache_disk_mib -> NEVER emits --no-mmproj-lazy-gpu
+            LauncherConfig ca;
+            ca.model_path  = "muse.gguf";
+            ca.mmproj_path = "mmproj.gguf";
+            std::vector<std::string> args_a;
+            std::vector<std::pair<std::string, std::string>> env_a;
+            valinor_append_native_launch_args(ca, true, "keys.txt", false, "", args_a, env_a);
+            const bool cli_a_ok = has_arg_pair(args_a, "--mmproj", "mmproj.gguf") &&
+                                  !has_arg(args_a, "--no-mmproj-lazy-gpu") &&
+                                  has_arg_pair(args_a, "--cache-disk", "16384") &&
+                                  !has_arg(args_a, "--no-cache-disk");
+
+            // Case B: mmproj_lazy_gpu="on" + cache_disk_mib=8192
+            LauncherConfig cb = ca;
+            cb.mmproj_lazy_gpu = "on";
+            cb.cache_disk_mib  = 8192;
+            std::vector<std::string> args_b;
+            std::vector<std::pair<std::string, std::string>> env_b;
+            valinor_append_native_launch_args(cb, false, "keys.txt", false, "", args_b, env_b);
+            const bool cli_b_ok = has_arg(args_b, "--mmproj-lazy-gpu") &&
+                                  !has_arg(args_b, "--no-mmproj-lazy-gpu") &&
+                                  has_arg_pair(args_b, "--cache-disk", "8192") &&
+                                  !has_arg(args_b, "--no-cache-disk");
+
+            // Case C: mmproj_lazy_gpu="off" + cache_disk_mib=0
+            LauncherConfig cc = ca;
+            cc.mmproj_lazy_gpu = "off";
+            cc.cache_disk_mib  = 0;
+            std::vector<std::string> args_c;
+            std::vector<std::pair<std::string, std::string>> env_c;
+            valinor_append_native_launch_args(cc, false, "keys.txt", false, "", args_c, env_c);
+            const bool cli_c_ok = has_arg(args_c, "--no-mmproj-lazy-gpu") &&
+                                  !has_arg(args_c, "--mmproj-lazy-gpu") &&
+                                  has_arg(args_c, "--no-cache-disk") &&
+                                  !has_arg(args_c, "--cache-disk");
+
+            native_cfg_pass = def_ok && ser_ok && miss_ok && rt_ok && cli_a_ok && cli_b_ok && cli_c_ok;
+        }
+
+        // Verify Issues #3, #4, #5: Native snapshot prefill/decode/last/active_slots/draft clamping & /api/requests
+        bool native_telem_pass = false;
+        {
+            // 1. Prefill snapshot -> updates current_pp_tps + populates active_requests with vision
+            ValinorLogState nt_ls;
+            nt_ls.reset_for_start();
+            std::string nt_eng;
+            int nt_loop = 1;
+            bool nt_loaded = false;
+            const json snap_pre = {
+                { "engine", "valinor-native" },
+                { "model_loaded", true },
+                { "slots", json::array({ {
+                    { "slot_id", 0 }, { "state", "prefill" },
+                    { "prompt_tok_per_s", 1840.5 }, { "prompt_processed", 256 },
+                    { "prompt_progress", 0.5 }, { "vision", true }
+                } }) },
+                { "active_slots", json::array({ {
+                    { "slot", 0 }, { "task", "req-7" }, { "phase", "prefill" },
+                    { "t_start", 1798564200.0 }, { "elapsed_s", 0.25 },
+                    { "cached", 0 }, { "new_total", 512 }, { "new_done", 256 }, { "new_done_est", 256 },
+                    { "prefill_rate", 1840.5 }, { "prefill_rate_measured", true },
+                    { "decoded", 0 }, { "decode_rate", nullptr },
+                    { "has_vision", true }, { "vision_images", 2 }
+                } }) },
+                { "last", nullptr },
+            };
+            const bool p1_ok = valinor_apply_snapshot_json(snap_pre, "127.0.0.1", 18480, nt_ls, nt_eng, nt_loop, nt_loaded) &&
+                               nt_ls.current_pp_tps > 1800.0 &&
+                               nt_ls.active_requests.size() == 1 &&
+                               nt_ls.active_requests[0].phase == "prefill" &&
+                               nt_ls.active_requests[0].prompt_tokens == 256 &&
+                               nt_ls.active_requests[0].prompt_total == 512 &&
+                               nt_ls.active_requests[0].has_vision &&
+                               nt_ls.active_requests[0].vision_images == 2;
+
+            // 2. Fresh state seeing ONLY decode snapshot -> still picks up prompt_tok_per_s!
+            ValinorLogState dec_ls;
+            dec_ls.reset_for_start();
+            std::string dec_eng;
+            int dec_loop = 1;
+            bool dec_loaded = false;
+            const json snap_dec = {
+                { "engine", "valinor-native" },
+                { "model_loaded", true },
+                { "slots", json::array({ {
+                    { "slot_id", 0 }, { "state", "decode" },
+                    { "prompt_tok_per_s", 2150.0 }, { "decode_tok_per_s", 118.4 },
+                    { "generated_tokens", 64 }
+                } }) },
+                { "active_slots", json::array({ {
+                    { "slot", 0 }, { "task", 12 }, { "phase", "decode" },
+                    { "t_start", 1798564201.0 }, { "elapsed_s", 0.8 },
+                    { "new_total", 1024 }, { "new_done", 1024 },
+                    { "prefill_rate", 2150.0 }, { "prefill_rate_measured", true },
+                    { "decoded", 64 }, { "decode_rate", 118.4 },
+                    { "has_vision", false }, { "vision_images", 0 }
+                } }) },
+            };
+            const bool p2_ok = valinor_apply_snapshot_json(snap_dec, "127.0.0.1", 18480, dec_ls, dec_eng, dec_loop, dec_loaded) &&
+                               dec_ls.phase == ValinorServerPhase::DECODING &&
+                               dec_ls.current_pp_tps > 2100.0 &&
+                               dec_ls.current_tg_tps > 118.0 &&
+                               dec_ls.active_requests.size() == 1 &&
+                               dec_ls.active_requests[0].phase == "decode" &&
+                               dec_ls.active_requests[0].gen_tokens == 64;
+
+            // 3. Idle snapshot with last.prefill_tps + draft stats (and clamping >1.0 to 100.0%)
+            ValinorLogState idle_ls;
+            idle_ls.reset_for_start();
+            std::string idle_eng;
+            int idle_loop = 1;
+            bool idle_loaded = false;
+            const json snap_idle_last = {
+                { "engine", "valinor-native" },
+                { "model_loaded", true },
+                { "slots", json::array({ { { "slot_id", 0 }, { "state", "idle" } } }) },
+                { "active_slots", json::array() },
+                { "last", {
+                    { "task", 15 },
+                    { "prefill_tps", 1925.4 },
+                    { "decode_tps", 104.2 },
+                    { "draft_generated", 40 },
+                    { "draft_accepted", 29 },
+                    { "draft_acceptance", 0.725 },
+                    { "draft_mean_len", 3.9 },
+                } },
+            };
+            const bool p3_ok = valinor_apply_snapshot_json(snap_idle_last, "127.0.0.1", 18480, idle_ls, idle_eng, idle_loop, idle_loaded) &&
+                               idle_ls.phase == ValinorServerPhase::READY &&
+                               idle_ls.active_requests.empty() &&
+                               idle_ls.current_pp_tps > 1925.0 &&
+                               idle_ls.current_tg_tps > 104.0 &&
+                               idle_ls.has_draft_stats &&
+                               idle_ls.last_draft_acc_pct > 72.4 && idle_ls.last_draft_acc_pct < 72.6 &&
+                               idle_ls.last_draft_mean_len > 3.85 && idle_ls.last_draft_mean_len < 3.95;
+
+            // 4. Out-of-range draft_acceptance (> 1.0) MUST clamp to 100.0%, and null fields MUST NOT throw
+            ValinorLogState clamp_ls;
+            clamp_ls.reset_for_start();
+            std::string clamp_eng;
+            int clamp_loop = 1;
+            bool clamp_loaded = false;
+            const json snap_clamp = {
+                { "engine", "valinor-native" },
+                { "model_loaded", true },
+                { "slots", json::array({ { { "slot_id", 0 }, { "state", "idle" } } }) },
+                { "active_slots", json::array() },
+                { "last", {
+                    { "prefill_tps", nullptr },
+                    { "decode_tps", nullptr },
+                    { "draft_generated", 10 },
+                    { "draft_accepted", 18 },
+                    { "draft_acceptance", 1.85 },
+                    { "draft_mean_len", nullptr },
+                } },
+                { "metrics", {
+                    { "spec", { { "acceptance", 1.85 }, { "mean_len", 2.8 } } },
+                } },
+            };
+            const bool p4_ok = valinor_apply_snapshot_json(snap_clamp, "127.0.0.1", 18480, clamp_ls, clamp_eng, clamp_loop, clamp_loaded) &&
+                               clamp_ls.has_draft_stats &&
+                               clamp_ls.last_draft_acc_pct >= 99.9 && clamp_ls.last_draft_acc_pct <= 100.0 &&
+                               clamp_ls.last_draft_mean_len > 2.75 && clamp_ls.last_draft_mean_len < 2.85;
+
+            // 5. valinor_apply_requests_json converts Native /api/requests JSON cleanly
+            ValinorLogState req_ls;
+            req_ls.reset_for_start();
+            const json reqs_arr = json::array({
+                {
+                    { "task", 22 },
+                    { "t_start", 1798564210.0 },
+                    { "t_end", 1798564211.25 },
+                    { "prompt_total", 1024 },
+                    { "prompt_n", 768 },
+                    { "prompt_ms", 400.0 },
+                    { "prefill_tps", 1920.0 },
+                    { "gen_n", 85 },
+                    { "gen_ms", 850.0 },
+                    { "decode_tps", 100.0 },
+                    { "draft_generated", 30 },
+                    { "draft_accepted", 42 },
+                    { "draft_acceptance", 1.4 },
+                    { "draft_mean_len", 4.1 },
+                    { "has_vision", true },
+                    { "vision_images", 2 },
+                },
+                {
+                    { "task", 21 },
+                    { "t_start", 1798564200.0 },
+                    { "t_end", 1798564200.5 },
+                    { "prompt_total", 512 },
+                    { "prompt_n", 0 },
+                    { "prompt_ms", nullptr },
+                    { "prefill_tps", nullptr },
+                    { "gen_n", 25 },
+                    { "gen_ms", 250.0 },
+                    { "decode_tps", 100.0 },
+                    { "draft_generated", 0 },
+                    { "draft_accepted", 0 },
+                    { "draft_acceptance", nullptr },
+                    { "has_vision", false },
+                    { "vision_images", 0 },
+                },
+            });
+            const bool p5_ok = valinor_apply_requests_json(reqs_arr, req_ls) &&
+                               req_ls.recent_requests.size() == 2 &&
+                               req_ls.recent_requests[0].prompt_tokens == 768 &&
+                               req_ls.recent_requests[0].pp_tps > 1919.0 &&
+                               req_ls.recent_requests[0].gen_tokens == 85 &&
+                               req_ls.recent_requests[0].tg_tps > 99.0 &&
+                               req_ls.recent_requests[0].has_draft &&
+                               req_ls.recent_requests[0].draft_acc_pct <= 100.0 &&
+                               req_ls.recent_requests[0].draft_acc_pct >= 99.9 &&
+                               req_ls.recent_requests[0].draft_mean_len > 4.05 &&
+                               req_ls.recent_requests[0].has_vision &&
+                               req_ls.recent_requests[0].vision_images == 2 &&
+                               req_ls.recent_requests[0].total_ms > 1249.0 &&
+                               req_ls.recent_requests[1].prompt_tokens == 512 &&
+                               !req_ls.recent_requests[1].has_draft &&
+                               req_ls.recent_requests[1].pp_tps == 0.0;
+
+            native_telem_pass = p1_ok && p2_ok && p3_ok && p4_ok && p5_ok;
+        }
+
+        // Verify Issue #2B: Native dry-run JSON parsing into ValinorVramEstimate (full + ranks[0] fallback + reject)
+        bool vram_est_pass = false;
+        {
+            ValinorVramEstimate e1;
+            const json dry_full = {
+                { "supported", true },
+                { "reject_reason", "" },
+                { "world_size", 1 },
+                { "host_arena_mode", "WIN_PAGE_CACHE" },
+                { "host_embed", true },
+                { "host_stream_ffn_layers", 4 },
+                { "mmproj_lazy_gpu", true },
+                { "planned_static_weights_mib", 12300 },
+                { "planned_state_kv_mib", 1200 },
+                { "planned_scratch_mib", 256 },
+                { "planned_dynamic_pool_mib", 1100 },
+                { "planned_vision_extra_mib", 0 },
+                { "planned_total_vram_mib", 14856 },
+                { "planned_vram_budget_mib", 15400 },
+                { "planned_vram_total_mib", 16304 },
+                { "vram_fits", true },
+            };
+            const bool e1_ok = valinor_parse_native_dry_run_vram_estimate(dry_full, true, e1) &&
+                               e1.available && e1.fits &&
+                               e1.weights_mib == 12300 && e1.kv_mib == 1200 &&
+                               e1.scratch_mib == 256 && e1.dynamic_mib == 1100 &&
+                               e1.vision_mib == 0 && e1.total_vram_mib == 14856 &&
+                               e1.budget_vram_mib == 15400 && e1.gpu_total_mib == 16304 &&
+                               e1.host_stream_ffn_layers == 4 && e1.host_embed;
+
+            ValinorVramEstimate e2;
+            const json dry_fb = {
+                { "supported", true },
+                { "world_size", 2 },
+                { "planned_static_weights_mib", 8000 },
+                { "planned_state_kv_mib", 1500 },
+                { "planned_scratch_mib", 300 },
+                { "planned_dynamic_pool_mib", 900 },
+                { "ranks", json::array({ {
+                    { "rank", 0 }, { "vram_total_mib", 20464 }, { "vram_free_mib", 19800 }, { "vram_budget_mib", 19500 }
+                } }) },
+            };
+            const bool e2_ok = valinor_parse_native_dry_run_vram_estimate(dry_fb, false, e2) &&
+                               e2.available && e2.fits && e2.world_size == 2 &&
+                               e2.total_vram_mib == 10700 && e2.budget_vram_mib == 19500 &&
+                               e2.gpu_total_mib == 20464;
+
+            ValinorVramEstimate e3;
+            const json dry_over = {
+                { "supported", false },
+                { "reject_reason", "Model exceeds available VRAM budget" },
+                { "planned_static_weights_mib", 18000 },
+                { "planned_total_vram_mib", 19200 },
+                { "planned_vram_budget_mib", 15400 },
+                { "vram_fits", false },
+            };
+            const bool e3_ok = valinor_parse_native_dry_run_vram_estimate(dry_over, false, e3) &&
+                               e3.available && !e3.fits &&
+                               e3.summary == "Model exceeds available VRAM budget";
+
+            bool vram_ep_ok = false;
+            if (r_vram && r_vram->status == 200) {
+                try {
+                    json vj = json::parse(r_vram->body);
+                    vram_ep_ok = vj.is_object() && vj.contains("available") && vj.contains("fits") && vj.contains("total_vram_mib");
+                } catch (...) {}
+            }
+
+            vram_est_pass = e1_ok && e2_ok && e3_ok && vram_ep_ok;
+        }
+
         // Live loopback mock HTTP server test exercising real telemetry_loop() with ZERO stdout logs
         std::string live_probe_report;
         bool live_probe_pass = false;
@@ -609,8 +935,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                         { "engine", "valinor-native" },
                         { "model_loaded", true },
                         { "loop_count", 2 },
-                        { "slots", json::array({ { { "slot_id", 0 }, { "state", "decode" }, { "decode_tok_per_s", 111.5 }, { "generated_tokens", 37 } } }) },
-                        { "active_slots", json::array({ { { "slot", 0 }, { "phase", "decode" } } }) },
+                        { "slots", json::array({ { { "slot_id", 0 }, { "state", "decode" }, { "prompt_tok_per_s", 1750.0 }, { "decode_tok_per_s", 111.5 }, { "generated_tokens", 37 } } }) },
+                        { "active_slots", json::array({ { { "slot", 0 }, { "task", 7 }, { "phase", "decode" }, { "new_total", 256 }, { "new_done", 256 }, { "prefill_rate", 1750.0 }, { "decoded", 37 }, { "decode_rate", 111.5 } } }) },
                     }, 200);
                 } else {
                     send_json(res, {
@@ -619,7 +945,22 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                         { "loop_count", 2 },
                         { "slots", json::array({ { { "slot_id", 0 }, { "state", "idle" } } }) },
                         { "active_slots", json::array() },
+                        { "last", st >= 3 ? json { { "task", 7 }, { "t_end", 1798564222.0 }, { "prefill_tps", 1750.0 }, { "decode_tps", 111.5 }, { "draft_generated", 20 }, { "draft_accepted", 15 }, { "draft_acceptance", 0.75 }, { "draft_mean_len", 3.5 } } : json(nullptr) },
                     }, 200);
+                }
+            });
+            mock_srv.Get("/api/requests", [&](const httplib::Request &, httplib::Response & res) {
+                const int st = mock_stage.load();
+                if (st >= 3) {
+                    send_json(res, json::array({ {
+                        { "task", 7 }, { "t_start", 1798564220.0 }, { "t_end", 1798564222.0 },
+                        { "prompt_total", 256 }, { "prompt_n", 256 }, { "prompt_ms", 146.3 }, { "prefill_tps", 1750.0 },
+                        { "gen_n", 37 }, { "gen_ms", 331.8 }, { "decode_tps", 111.5 },
+                        { "draft_generated", 20 }, { "draft_accepted", 15 }, { "draft_acceptance", 0.75 }, { "draft_mean_len", 3.5 },
+                        { "has_vision", false }, { "vision_images", 0 },
+                    } }), 200);
+                } else {
+                    send_json(res, json::array(), 200);
                 }
             });
             const int mock_port = mock_srv.bind_to_any_port("127.0.0.1");
@@ -637,11 +978,13 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         bool pass = r_html && r_html->status == 200 &&
                     r_state && r_state->status == 200 &&
                     r_telem && r_telem->status == 200 &&
+                    r_vram && r_vram->status == 200 &&
                     r_cli && r_cli->status == 200 &&
                     r_keys && r_keys->status == 200 &&
                     upd_schema_pass && upd_cmp_pass && readiness_pass && live_probe_pass &&
+                    native_cfg_pass && native_telem_pass && vram_est_pass &&
                     ak_pass && vis_pass;
-        std::printf("SELF-TEST %s | url=%s | html=%d bytes | api_keys=%s | vision_log=%s | updater_schema=%s | updater_cmp=%s | readiness=%s | live_health_probe=%s | state=%s\n",
+        std::printf("SELF-TEST %s | url=%s | html=%d bytes | api_keys=%s | vision_log=%s | updater_schema=%s | updater_cmp=%s | readiness=%s | live_health_probe=%s | native_cfg=%s | native_telem=%s | vram_est=%s | state=%s\n",
             pass ? "PASS" : "FAIL",
             ui_url.c_str(),
             r_html ? (int) r_html->body.size() : -1,
@@ -651,6 +994,9 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             upd_cmp_pass ? "PASS" : "FAIL",
             readiness_pass ? "PASS" : "FAIL",
             live_probe_report.c_str(),
+            native_cfg_pass ? "PASS" : "FAIL",
+            native_telem_pass ? "PASS" : "FAIL",
+            vram_est_pass ? "PASS" : "FAIL",
             r_state ? r_state->body.substr(0, 320).c_str() : "ERR");
         svr.stop();
         if (http_thread.joinable()) http_thread.join();

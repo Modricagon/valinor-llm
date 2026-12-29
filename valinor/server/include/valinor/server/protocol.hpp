@@ -185,8 +185,10 @@ struct ServerMetricsSnapshot {
     uint64_t                  prompt_tokens_total        = 0u;
     uint64_t                  cached_tokens_total        = 0u;
     uint64_t                  generated_tokens_total     = 0u;
-    uint64_t                  spec_accepted_tokens_total = 0u;
-    uint64_t                  spec_steps_total           = 0u;
+    uint64_t                  spec_accepted_tokens_total       = 0u;
+    uint64_t                  spec_steps_total                 = 0u;
+    uint64_t                  spec_drafted_tokens_total        = 0u;
+    uint64_t                  spec_accepted_draft_tokens_total = 0u;
     uint32_t                  kv_blocks_used             = 0u;
     uint32_t                  kv_blocks_total            = 0u;
     uint64_t                  vram_used_bytes            = 0u;

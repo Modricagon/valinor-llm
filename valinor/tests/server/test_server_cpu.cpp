@@ -3144,10 +3144,13 @@ TEST_CASE("M1B Regressions: Post-Completion D2H Export Ordering, Zero-Export Col
         CHECK(srv->runner_raw->export_prefix_calls.load() >= 1u);
         REQUIRE(cm->flush_disk(5000u));
         CHECK(cm->stats().ram_entries >= 1u);
-        CHECK(cm->stats().disk_entries >= 1u);
+        // Issue #8: unpinned active turns stay in RAM with ZERO per-turn SSD writes;
+        // clean shutdown (scheduler->stop()) flushes active RAM entries to disk once!
+        CHECK(cm->stats().disk_entries == 0u);
 
         srv->http->stop();
         srv->scheduler->stop();
+        CHECK(cm->stats().disk_entries >= 1u);
         std::error_code ec;
         std::filesystem::remove_all(disk_dir, ec);
     }
@@ -5607,27 +5610,19 @@ TEST_CASE("Server CPU: SWA --cache-disk preserves prompt SWA tail across decode 
         CHECK(res1.value().completion_tokens == 64u);
         CHECK(res1.value().prefix_cached_tokens == 0u);
 
-        // Wait for post-[DONE] parking & verify both prompt (2128, blk 69) and full (2192, blk 73) exported
+        // Wait for post-[DONE] parking & verify ONE unified snapshot (2192 toks with SWA floor extended
+        // back to blk 69!) is exported & flushed to disk on clean stop (zero duplicate 550 MB export!).
         sched1.stop();
         const auto exports = raw_runner1->exported_prefix_snapshots();
-        bool saw_prompt_69 = false;
-        bool saw_full_73   = false;
-        for (const auto& [tok_len, swa_start] : exports) {
-            if (tok_len == 2128u && swa_start == 69u) {
-                saw_prompt_69 = true;
-            }
-            if (tok_len == 2192u && swa_start == 73u) {
-                saw_full_73 = true;
-            }
-        }
-        CHECK(saw_prompt_69);
-        CHECK(saw_full_73);
-        CHECK(cm1->stats().disk_entries == 2u);
+        REQUIRE(exports.size() == 1u);
+        CHECK(exports[0].first == 2192u);
+        CHECK(exports[0].second == 69u);
+        CHECK(cm1->stats().disk_entries == 1u);
     }
 
     // Session 2: Restart brand-new ServerScheduler + fresh MockModelRunner (empty VRAM & RAM)
     // against the same --cache-disk-dir and replay the 2,137-token prompt.
-    // Must restore l_prompt (2128, swa_start=69) from disk -> cached_tokens == 2128, disk_hits_total >= 1!
+    // Must restore from the single unified snapshot (2192, swa_start=69) -> cached_tokens == 2128!
     {
         auto cm2 = std::make_shared<ConversationCacheManager>(make_cfg());
         auto runner2 = std::make_unique<MockModelRunner>(
@@ -5648,7 +5643,7 @@ TEST_CASE("Server CPU: SWA --cache-disk preserves prompt SWA tail across decode 
             sc2, std::move(runner2), nullptr, tok, std::move(tmpl2.value()), &rcs2, nullptr, nullptr, nullptr, cm2);
         sched2.start();
 
-        CHECK(cm2->stats().disk_entries == 2u);
+        CHECK(cm2->stats().disk_entries == 1u);
 
         InferenceRequest req2{};
         req2.request_id  = "swa-warm-replay";
@@ -7043,4 +7038,243 @@ TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & 
 
     std::error_code ec;
     std::filesystem::remove_all(data_dir, ec);
+}
+
+TEST_CASE("Track 1 Issues #3, #5 & #7a: Sub-Second Prefill History Pulse, Draft Acceptance [0,1] & Legacy Clamping, Spec Prefix-Tree Reuse") {
+    struct StepClock final : public core::IClock {
+        int64_t steady = 1'000'000'000LL;
+        int64_t epoch  = 1'760'000'000'000'000'000LL;
+        int64_t steady_ns() const noexcept override { return steady; }
+        int64_t system_epoch_ns() const noexcept override { return epoch; }
+        void advance_sec(int64_t s) noexcept {
+            steady += s * 1'000'000'000LL;
+            epoch  += s * 1'000'000'000LL;
+        }
+    };
+
+    // 1. Issue #3: Sub-second prefill history pulsing in MonitorStore (both current-tick & next-tick!)
+    {
+        StepClock clk;
+        MonitorStoreConfig cfg{};
+        cfg.pid   = 5150;
+        cfg.clock = &clk;
+        MonitorStore store(cfg);
+
+        ServerMetricsSnapshot idle_ms{};
+        idle_ms.model_loaded = true;
+        idle_ms.model_id     = "Muse-Test";
+        const auto s0 = store.build_snapshot(idle_ms, /*include_history=*/true);
+        const uint64_t seq0 = s0["hist_seq"].get<uint64_t>();
+        CHECK(s0["sample"]["prefill"].get<double>() == doctest::Approx(0.0));
+
+        // Sub-second prefill completes (400 tokens in 100 ms => 4000 tok/s) between 1s ticks!
+        CompletedRequestRecord rec{};
+        rec.task_id           = "fast-pre-1";
+        rec.prompt_total      = 400u;
+        rec.prompt_n          = 400u;
+        rec.prompt_ms         = 100.0;
+        rec.has_prompt_timing = true;
+        rec.gen_n             = 20u;
+        rec.gen_ms            = 200.0;
+        rec.has_gen_timing    = true;
+        store.record_request(rec);
+
+        // Immediate SSE poll on same second sees hist_seq advance and sample.prefill == 4000.0!
+        const auto s1 = store.build_snapshot(idle_ms, /*include_history=*/true);
+        CHECK(s1["hist_seq"].get<uint64_t>() > seq0);
+        CHECK(s1["sample"]["prefill"].get<double>() == doctest::Approx(4000.0));
+        const auto hp = s1["history"]["prefill"].get<std::vector<double>>();
+        CHECK(hp.back() == doctest::Approx(4000.0));
+
+        // Second sub-second prefill where wall clock advances 1s BEFORE SSE polls -> pending pulse survives!
+        CompletedRequestRecord rec2{};
+        rec2.task_id           = "fast-pre-2";
+        rec2.prompt_total      = 600u;
+        rec2.prompt_n          = 600u;
+        rec2.prompt_ms         = 200.0; // 3000 tok/s
+        rec2.has_prompt_timing = true;
+        store.record_request(rec2);
+        clk.advance_sec(1);
+        const auto s2 = store.build_snapshot(idle_ms, /*include_history=*/false);
+        CHECK(s2["sample"]["prefill"].get<double>() == doctest::Approx(3000.0));
+        // Subsequent idle second returns cleanly to 0.0
+        clk.advance_sec(1);
+        const auto s3 = store.build_snapshot(idle_ms, /*include_history=*/false);
+        CHECK(s3["sample"]["prefill"].get<double>() == doctest::Approx(0.0));
+    }
+
+    // 2. Issue #5: Draft acceptance strictly in [0.0, 1.0], mean_len = emitted / steps, and legacy corrupt JSONL clamping!
+    {
+        const auto dir = make_temp_dir("t1_issue5_draft_clamp");
+        StepClock clk;
+        const double now_s = static_cast<double>(clk.epoch) / 1e9;
+
+        // Pre-seed requests.jsonl with ONE legacy pre-fix corrupt row (draft_accepted=55 > draft_generated=10 => old 550%!)
+        // and ONE valid post-fix row (draft_generated=30, draft_accepted=18, draft_steps=2, draft_emitted_tokens=20).
+        {
+            std::ofstream jf(dir / "requests.jsonl", std::ios::trunc);
+            const nlohmann::json legacy_row{
+                {"pid", 777},
+                {"task", "legacy-corrupt"},
+                {"t_start", now_s - 20.0},
+                {"t_end", now_s - 18.0},
+                {"prompt_total", 100},
+                {"prompt_n", 100},
+                {"prompt_ms", 50.0},
+                {"has_prompt_timing", true},
+                {"gen_n", 55},
+                {"gen_ms", 500.0},
+                {"has_gen_timing", true},
+                {"draft_generated", 10},
+                {"draft_accepted", 55}, // Pre-fix bug: accepted tokens > steps!
+            };
+            const nlohmann::json valid_row{
+                {"pid", 777},
+                {"task", "valid-postfix"},
+                {"t_start", now_s - 10.0},
+                {"t_end", now_s - 8.0},
+                {"prompt_total", 100},
+                {"prompt_n", 100},
+                {"prompt_ms", 50.0},
+                {"has_prompt_timing", true},
+                {"gen_n", 20},
+                {"gen_ms", 200.0},
+                {"has_gen_timing", true},
+                {"draft_generated", 30},
+                {"draft_accepted", 18},
+                {"draft_steps", 2},
+                {"draft_emitted_tokens", 20},
+            };
+            jf << legacy_row.dump() << '\n' << valid_row.dump() << '\n';
+        }
+
+        MonitorStoreConfig cfg{};
+        cfg.data_dir = dir;
+        cfg.pid      = 777;
+        cfg.clock    = &clk;
+        MonitorStore store(cfg);
+
+        const auto reqs = store.get_requests(10, -1.0);
+        REQUIRE(reqs.size() == 2u);
+        // Newest first: reqs[0] == valid-postfix, reqs[1] == legacy-corrupt
+        CHECK(reqs[0]["task"] == "valid-postfix");
+        CHECK(reqs[0]["draft_acceptance"].get<double>() == doctest::Approx(0.6));
+        CHECK(reqs[0]["draft_steps"].get<uint64_t>() == 2u);
+        CHECK(reqs[0]["draft_mean_len"].get<double>() == doctest::Approx(10.0));
+        CHECK(reqs[1]["task"] == "legacy-corrupt");
+        CHECK(reqs[1]["draft_acceptance"].is_null()); // NEVER > 1.0!
+
+        // Summary & Stats must exclude the legacy corrupt row so average stays exactly 0.6 (60%), never > 100%!
+        const auto sum = store.get_summary();
+        CHECK(sum["all"]["draft_acceptance"].get<double>() == doctest::Approx(0.6));
+        const auto stats = store.get_stats("all");
+        CHECK(stats["totals"]["draft_acceptance"].get<double>() == doctest::Approx(0.6));
+
+        // Live snapshot metrics.spec: drafted=15, accepted=4, steps=1, emitted=5 -> acceptance=4/15, mean_len=5.0!
+        ServerMetricsSnapshot ms{};
+        ms.model_loaded                     = true;
+        ms.spec_steps_total                 = 1u;
+        ms.spec_accepted_tokens_total       = 5u;
+        ms.spec_drafted_tokens_total        = 15u;
+        ms.spec_accepted_draft_tokens_total = 4u;
+        const auto snap = store.build_snapshot(ms, false);
+        CHECK(snap["metrics"]["spec"]["drafted"].get<uint64_t>() == 15u);
+        CHECK(snap["metrics"]["spec"]["accepted"].get<uint64_t>() == 4u);
+        CHECK(snap["metrics"]["spec"]["acceptance"].get<double>() == doctest::Approx(4.0 / 15.0).epsilon(1e-3));
+        CHECK(snap["metrics"]["spec"]["acceptance"].get<double>() <= 1.0);
+        CHECK(snap["metrics"]["spec"]["steps"].get<uint64_t>() == 1u);
+        CHECK(snap["metrics"]["spec"]["mean_len"].get<double>() == doctest::Approx(5.0));
+
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // 3. Issue #3 + #5 + #7a End-to-End through ServerScheduler with Speculative Decoding:
+    //    - Verifies prefill progress callback runs during prefill()
+    //    - Verifies speculative verify records drafted/accepted strictly <= 1.0
+    //    - Verifies speculative decode registers generated blocks in VRAM prefix cache -> Turn 2 has 0 import_prefix_calls!
+    {
+        auto tok = make_cpu_server_tokenizer();
+        // Script 32 generated tokens (2 full KV blocks!) + EOS
+        std::string gen_str;
+        for (int i = 0; i < 4; ++i) gen_str += "pqst6789"; // 32 unmerged byte tokens
+        engine::vocab::EncodeOptions eo{};
+        eo.add_bos = false; eo.add_eos = false; eo.parse_special = false;
+        auto gen_enc = tok.encode(gen_str, eo);
+        REQUIRE(gen_enc.ok());
+        REQUIRE(gen_enc.value().size() == 32u);
+        std::vector<int32_t> script = gen_enc.value();
+        script.push_back(tok.eos_token_id());
+
+        ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes     = 32ull * 1024ull * 1024ull;
+        ccfg.ram_oom_margin_bytes = 0u;
+        ccfg.disk_enabled         = false;
+        ccfg.prompt_learn_enabled = false;
+        auto cm = std::make_shared<ConversationCacheManager>(ccfg);
+
+        auto runner = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), /*max_ctx=*/1024u, tok.eos_token_id());
+        auto* raw_runner = runner.get();
+        raw_runner->set_scripted_tokens(script);
+
+        auto drafter = std::make_unique<MockDrafter>(gen_enc.value());
+        auto tmpl    = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl.ok());
+        RuntimeConfigStore rcs;
+        MonitorStore mon(MonitorStoreConfig{});
+
+        SchedulerConfig sc{};
+        sc.model_id  = "Mock-Spec-T1";
+        sc.num_slots = 1u;
+        ServerScheduler sched(
+            sc, std::move(runner), std::move(drafter), tok, std::move(tmpl.value()),
+            &rcs, nullptr, nullptr, nullptr, cm, {}, nullptr, nullptr, &mon);
+        sched.start();
+
+        std::string prompt1;
+        for (int i = 0; i < 4; ++i) prompt1 += "abcd5678"; // 32 unmerged prompt tokens (+1 BOS = 33)
+        InferenceRequest r1{};
+        r1.request_id = "spec-turn-1";
+        r1.is_chat    = false;
+        r1.raw_prompt = prompt1;
+        r1.max_tokens = 32u;
+        r1.sampling.base.temperature = 0.0f;
+        auto res1 = sched.submit(std::move(r1)).wait_for_result();
+        REQUIRE(res1.ok());
+        CHECK(res1.value().completion_tokens == 32u);
+
+        // Verify speculative draft acceptance strictly in [0.0, 1.0] AND prefill history pulsed!
+        const auto ms1 = sched.metrics_snapshot();
+        CHECK(ms1.spec_steps_total >= 1u);
+        CHECK(ms1.spec_drafted_tokens_total > 0u);
+        CHECK(ms1.spec_accepted_draft_tokens_total <= ms1.spec_drafted_tokens_total);
+        const auto snap1 = mon.build_snapshot(ms1, /*include_history=*/true);
+        REQUIRE(snap1["metrics"]["spec"]["acceptance"].is_number());
+        CHECK(snap1["metrics"]["spec"]["acceptance"].get<double>() >= 0.0);
+        CHECK(snap1["metrics"]["spec"]["acceptance"].get<double>() <= 1.0);
+        CHECK(snap1["metrics"]["spec"]["mean_len"].get<double>() >= 1.0);
+        const auto req_log = mon.get_requests(5, -1.0);
+        REQUIRE(req_log.size() == 1u);
+        REQUIRE(req_log[0]["draft_acceptance"].is_number());
+        CHECK(req_log[0]["draft_acceptance"].get<double>() <= 1.0);
+        CHECK(req_log[0]["draft_steps"].get<uint64_t>() >= 1u);
+
+        // Turn 2 extends Turn 1 (prompt1 + all 32 speculatively generated tokens + new user suffix)!
+        // Because speculative decode registered the newly completed 16-token blocks in VRAM prefix cache,
+        // Turn 2 MUST hit VRAM directly (>= 64 cached tokens) with ZERO RAM->VRAM import_prefix_kv!
+        raw_runner->set_scripted_tokens(script);
+        InferenceRequest r2{};
+        r2.request_id = "spec-turn-2";
+        r2.is_chat    = false;
+        r2.raw_prompt = prompt1 + gen_str + "xy";
+        r2.max_tokens = 4u;
+        r2.sampling.base.temperature = 0.0f;
+        auto res2 = sched.submit(std::move(r2)).wait_for_result();
+        REQUIRE(res2.ok());
+        CHECK(res2.value().prefix_cached_tokens >= 64u);
+        CHECK(raw_runner->import_prefix_calls.load() == 0u);
+
+        sched.stop();
+    }
 }

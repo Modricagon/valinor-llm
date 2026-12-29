@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,7 @@
 #else
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -81,6 +83,107 @@ static std::string current_datetime_str() {
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d",
         tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday, tm_val.tm_hour, tm_val.tm_min);
     return buf;
+}
+
+static std::string format_epoch_hhmmss(double epoch_s) {
+    if (!std::isfinite(epoch_s) || epoch_s <= 0.0) {
+        return current_hhmmss();
+    }
+    std::time_t tt = static_cast<std::time_t>(epoch_s);
+    std::tm tm_val = {};
+#if defined(_WIN32)
+    if (localtime_s(&tm_val, &tt) != 0) return current_hhmmss();
+#else
+    if (!localtime_r(&tt, &tm_val)) return current_hhmmss();
+#endif
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec);
+    return buf;
+}
+
+static double json_num(const json & j, const char * k, double def = 0.0) {
+    if (!j.is_object() || !j.contains(k) || !j[k].is_number()) return def;
+    const double v = j[k].get<double>();
+    return std::isfinite(v) ? v : def;
+}
+
+static int json_int(const json & j, const char * k, int def = 0) {
+    if (!j.is_object() || !j.contains(k)) return def;
+    if (j[k].is_number_integer()) return j[k].get<int>();
+    if (j[k].is_number()) {
+        const double v = j[k].get<double>();
+        return std::isfinite(v) ? static_cast<int>(std::llround(v)) : def;
+    }
+    return def;
+}
+
+static uint64_t json_u64(const json & j, const char * k, uint64_t def = 0) {
+    if (!j.is_object() || !j.contains(k)) return def;
+    if (j[k].is_number_unsigned()) return j[k].get<uint64_t>();
+    if (j[k].is_number_integer()) {
+        const int64_t v = j[k].get<int64_t>();
+        return v > 0 ? static_cast<uint64_t>(v) : def;
+    }
+    if (j[k].is_number()) {
+        const double v = j[k].get<double>();
+        return (std::isfinite(v) && v > 0.0) ? static_cast<uint64_t>(std::llround(v)) : def;
+    }
+    return def;
+}
+
+static bool json_bool(const json & j, const char * k, bool def = false) {
+    if (!j.is_object() || !j.contains(k) || !j[k].is_boolean()) return def;
+    return j[k].get<bool>();
+}
+
+static std::string json_str(const json & j, const char * k, const std::string & def = "") {
+    if (!j.is_object() || !j.contains(k) || !j[k].is_string()) return def;
+    return j[k].get<std::string>();
+}
+
+static int parse_task_id_json(const json & j, const char * k) {
+    if (!j.is_object() || !j.contains(k)) return -1;
+    if (j[k].is_number_integer()) return j[k].get<int>();
+    if (j[k].is_string()) {
+        const std::string s = j[k].get<std::string>();
+        // Extract trailing digits if formatted like "req-12" or plain "12"
+        size_t p = s.size();
+        while (p > 0 && std::isdigit((unsigned char) s[p - 1])) --p;
+        if (p < s.size()) {
+            return std::atoi(s.c_str() + p);
+        }
+    }
+    return -1;
+}
+
+static std::string format_gib_1(uint64_t mib) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.1f GiB", (double) mib / 1024.0);
+    return buf;
+}
+
+static std::string format_vram_breakdown_summary(const ValinorVramEstimate & est) {
+    std::ostringstream oss;
+    oss << "Weights " << format_gib_1(est.weights_mib)
+        << " · KV " << format_gib_1(est.kv_mib)
+        << " · Scratch " << format_gib_1(est.scratch_mib);
+    if (est.dynamic_mib > 0) {
+        oss << " · Draft/Pool " << format_gib_1(est.dynamic_mib);
+    }
+    if (est.has_mmproj) {
+        if (est.vision_mib == 0 && est.mmproj_lazy_gpu) {
+            oss << " · Vision 0.0 GiB (lazy)";
+        } else {
+            oss << " · Vision " << format_gib_1(est.vision_mib);
+        }
+    }
+    if (est.host_stream_ffn_layers > 0) {
+        oss << " · " << est.host_stream_ffn_layers
+            << (est.host_stream_ffn_layers == 1 ? " layer host-streamed" : " layers host-streamed");
+    } else if (est.host_embed) {
+        oss << " · Host embed";
+    }
+    return oss.str();
 }
 
 static void fill_secure_random(unsigned char * buf, size_t len) {
@@ -514,6 +617,208 @@ static std::vector<std::wstring> setup_win_rocm_paths(const std::string & custom
 }
 #endif
 
+static bool run_capture_process(
+    const std::string & exe_path,
+    const std::vector<std::string> & args,
+    const std::vector<std::pair<std::string, std::string>> & env_overrides,
+    const std::string & rocm_dir,
+    int timeout_ms,
+    std::string & stdout_out,
+    int & exit_code_out) {
+    stdout_out.clear();
+    exit_code_out = -1;
+    static constexpr size_t kMaxCaptureBytes = 1024 * 1024;
+#if defined(_WIN32)
+    (void) rocm_dir;
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength        = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE h_read = nullptr, h_write = nullptr;
+    if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
+        return false;
+    }
+    SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE h_nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    std::ostringstream cmd_oss;
+    cmd_oss << quote_cli_arg(exe_path);
+    for (const auto & a : args) cmd_oss << " " << quote_cli_arg(a);
+    std::wstring wcmd = to_wide(cmd_oss.str());
+
+    std::map<std::wstring, std::wstring> env_map;
+    if (LPWCH env_block = GetEnvironmentStringsW()) {
+        const wchar_t * p = env_block;
+        while (*p) {
+            std::wstring entry(p);
+            size_t eq = entry.find(L'=', 1);
+            if (eq != std::wstring::npos) {
+                env_map[entry.substr(0, eq)] = entry.substr(eq + 1);
+            }
+            p += entry.size() + 1;
+        }
+        FreeEnvironmentStringsW(env_block);
+    }
+    for (const auto & kv : env_overrides) {
+        env_map[to_wide(kv.first)] = to_wide(kv.second);
+    }
+    std::vector<wchar_t> env_buf;
+    for (const auto & kv : env_map) {
+        std::wstring line = kv.first + L"=" + kv.second;
+        env_buf.insert(env_buf.end(), line.begin(), line.end());
+        env_buf.push_back(L'\0');
+    }
+    env_buf.push_back(L'\0');
+
+    STARTUPINFOW si = {};
+    si.cb          = sizeof(si);
+    si.dwFlags     = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput  = h_write;
+    si.hStdError   = (h_nul != INVALID_HANDLE_VALUE) ? h_nul : h_write;
+    si.hStdInput   = (h_nul != INVALID_HANDLE_VALUE) ? h_nul : GetStdHandle(STD_INPUT_HANDLE);
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi = {};
+    BOOL ok = CreateProcessW(
+        nullptr, wcmd.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+        env_buf.data(), to_wide(valinor_get_exe_dir()).c_str(), &si, &pi);
+    CloseHandle(h_write);
+    if (h_nul != INVALID_HANDLE_VALUE) CloseHandle(h_nul);
+
+    if (!ok) {
+        CloseHandle(h_read);
+        return false;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(500, timeout_ms));
+    char buf[4096];
+    bool timed_out = false;
+    for (;;) {
+        DWORD avail = 0;
+        while (PeekNamedPipe(h_read, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD to_read = std::min<DWORD>(avail, (DWORD) sizeof(buf));
+            DWORD got = 0;
+            if (!ReadFile(h_read, buf, to_read, &got, nullptr) || got == 0) break;
+            if (stdout_out.size() < kMaxCaptureBytes) {
+                stdout_out.append(buf, std::min<size_t>(got, kMaxCaptureBytes - stdout_out.size()));
+            }
+        }
+        DWORD wait_rc = WaitForSingleObject(pi.hProcess, 15);
+        if (wait_rc == WAIT_OBJECT_0) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 500);
+            break;
+        }
+    }
+    // Final drain after process exits
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h_read, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) break;
+        DWORD got = 0;
+        if (!ReadFile(h_read, buf, std::min<DWORD>(avail, (DWORD) sizeof(buf)), &got, nullptr) || got == 0) break;
+        if (stdout_out.size() < kMaxCaptureBytes) {
+            stdout_out.append(buf, std::min<size_t>(got, kMaxCaptureBytes - stdout_out.size()));
+        }
+    }
+    DWORD ec = 1;
+    if (!timed_out && GetExitCodeProcess(pi.hProcess, &ec)) {
+        exit_code_out = (int) ec;
+    }
+    CloseHandle(h_read);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return !timed_out;
+#else
+    int pipefd[2] = { -1, -1 };
+    if (pipe(pipefd) != 0) return false;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        dup2(pipefd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            dup2(devnull, STDIN_FILENO);
+            close(devnull);
+        }
+        close(pipefd[0]);
+        close(pipefd[1]);
+
+        std::string ld_add = valinor_get_exe_dir();
+        if (!rocm_dir.empty() && rocm_dir[0] == '/') {
+            ld_add = rocm_dir + ":" + ld_add;
+        }
+        if (const char * cur_ld = std::getenv("LD_LIBRARY_PATH"); cur_ld && cur_ld[0]) {
+            ld_add += ":";
+            ld_add += cur_ld;
+        }
+        setenv("LD_LIBRARY_PATH", ld_add.c_str(), 1);
+        for (const auto & kv : env_overrides) {
+            setenv(kv.first.c_str(), kv.second.c_str(), 1);
+        }
+        std::vector<char *> argv;
+        argv.push_back(const_cast<char *>(exe_path.c_str()));
+        for (const auto & a : args) argv.push_back(const_cast<char *>(a.c_str()));
+        argv.push_back(nullptr);
+        execv(exe_path.c_str(), argv.data());
+        _exit(127);
+    }
+    close(pipefd[1]);
+    int flags = fcntl(pipefd[0], F_GETFL, 0);
+    if (flags >= 0) fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(500, timeout_ms));
+    char buf[4096];
+    bool timed_out = false;
+    bool eof = false;
+    while (!eof) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            timed_out = true;
+            kill(pid, SIGKILL);
+            break;
+        }
+        const int rem_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        struct pollfd pfd = { pipefd[0], POLLIN, 0 };
+        int pr = poll(&pfd, 1, std::min(50, std::max(1, rem_ms)));
+        if (pr > 0) {
+            for (;;) {
+                ssize_t n = read(pipefd[0], buf, sizeof(buf));
+                if (n > 0) {
+                    if (stdout_out.size() < kMaxCaptureBytes) {
+                        stdout_out.append(buf, std::min<size_t>((size_t) n, kMaxCaptureBytes - stdout_out.size()));
+                    }
+                } else if (n == 0) {
+                    eof = true;
+                    break;
+                } else {
+                    break;
+                }
+            }
+        } else if (pr < 0) {
+            break;
+        }
+    }
+    close(pipefd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!timed_out) {
+        exit_code_out = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+    return !timed_out;
+#endif
+}
+
 } // namespace
 
 // ============================================================================
@@ -529,6 +834,7 @@ json launcher_config_to_json(const LauncherConfig & c) {
         { "autopilot",            c.autopilot },
         { "ple_ram",              c.ple_ram },
         { "n_ctx",                c.n_ctx },
+        { "cache_disk_mib",       c.cache_disk_mib },
         { "cache_ram",            c.cache_ram },
         { "kv_preset",            c.kv_preset },
         { "topology",             c.topology },
@@ -596,6 +902,7 @@ void launcher_config_apply_patch(LauncherConfig & c, const json & j) {
     gb("autopilot", c.autopilot);
     gi("ple_ram", c.ple_ram);
     gi("n_ctx", c.n_ctx);
+    gi("cache_disk_mib", c.cache_disk_mib);
     gi("cache_ram", c.cache_ram);
     gs("kv_preset", c.kv_preset);
     gi("topology", c.topology);
@@ -649,6 +956,10 @@ void launcher_config_apply_patch(LauncherConfig & c, const json & j) {
 
     if (c.host.empty()) c.host = "127.0.0.1";
     if (c.port <= 0 || c.port > 65535) c.port = 18480;
+    if (c.cache_disk_mib < 0) c.cache_disk_mib = 0;
+    if (c.mmproj_lazy_gpu != "auto" && c.mmproj_lazy_gpu != "on" && c.mmproj_lazy_gpu != "off") {
+        c.mmproj_lazy_gpu = "auto";
+    }
     c.ple_ram  = std::clamp(c.ple_ram, 0, 2);
     c.topology = std::clamp(c.topology, 0, 3);
 }
@@ -749,49 +1060,190 @@ bool valinor_apply_snapshot_json(
         }
     };
 
+    const bool is_native_snap = (active_engine == "valinor-native") ||
+                                (snap.contains("slots") && snap["slots"].is_array());
+
     if (snap.contains("slots") && snap["slots"].is_array()) {
         // Valinor Native (and Unified Native+Classic) /api/snapshot slot format
-        bool any_dec = false, any_pre = false;
-        double best_pp = 0.0, best_tg = 0.0, best_prog = 0.0;
-        int best_gen = 0, best_ptok = 0;
+        bool any_dec = false, any_pre = false, any_vis = false;
+        double best_pp = 0.0, best_tg = 0.0, best_prog = 0.0, best_tok_per_upd = 0.0;
+        int best_gen = 0, best_ptok = 0, max_vis_images = 0;
+
         for (const auto & slot_j : snap["slots"]) {
             if (!slot_j.is_object()) continue;
-            const std::string st = slot_j.value("state", "idle");
+            const std::string st = json_str(slot_j, "state", "idle");
+            const double slot_pp = json_num(slot_j, "prompt_tok_per_s", 0.0);
             if (st == "decode") {
-                any_dec = true;
-                best_tg  = std::max(best_tg,  slot_j.value("decode_tok_per_s", 0.0));
-                best_gen = std::max(best_gen, slot_j.value("generated_tokens", 0));
+                any_dec  = true;
+                best_tg  = std::max(best_tg, json_num(slot_j, "decode_tok_per_s", 0.0));
+                best_gen = std::max(best_gen, json_int(slot_j, "generated_tokens", 0));
+                if (slot_pp > 0.0) best_pp = std::max(best_pp, slot_pp);
+                best_tok_per_upd = std::max(best_tok_per_upd, json_num(slot_j, "tok_per_upd", 0.0));
+                if (json_bool(slot_j, "vision", false)) any_vis = true;
             } else if (st == "prefill") {
-                any_pre = true;
-                best_pp   = std::max(best_pp,   slot_j.value("prompt_tok_per_s", 0.0));
-                best_ptok = std::max(best_ptok, slot_j.value("prompt_processed", 0));
-                best_prog = std::max(best_prog, slot_j.value("prompt_progress", 0.0));
+                any_pre   = true;
+                best_pp   = std::max(best_pp, slot_pp);
+                best_ptok = std::max(best_ptok, json_int(slot_j, "prompt_processed", 0));
+                best_prog = std::max(best_prog, json_num(slot_j, "prompt_progress", 0.0));
+                if (json_bool(slot_j, "vision", false)) any_vis = true;
             }
         }
+
+        // Populate log_state.active_requests directly from Native active_slots[]
+        if (snap.contains("active_slots") && snap["active_slots"].is_array() && is_native_snap) {
+            std::vector<ValinorActiveRequest> next_active;
+            const auto now_steady = std::chrono::steady_clock::now();
+            for (const auto & slot_j : snap["active_slots"]) {
+                if (!slot_j.is_object()) continue;
+                ValinorActiveRequest ar;
+                ar.slot_id = json_int(slot_j, "slot", -1);
+                ar.task_id = parse_task_id_json(slot_j, "task");
+                const std::string ph = json_str(slot_j, "phase", "prefill");
+                ar.phase = (ph == "decode") ? "decode" : "prefill";
+                const double t_start = json_num(slot_j, "t_start", 0.0);
+                ar.timestamp = format_epoch_hhmmss(t_start);
+                const double el_s = json_num(slot_j, "elapsed_s", 0.0);
+                ar.elapsed_ms = el_s > 0.0 ? el_s * 1000.0 : 0.0;
+                ar.started_at = now_steady - std::chrono::milliseconds(static_cast<int64_t>(ar.elapsed_ms));
+
+                const int new_total    = std::max(0, json_int(slot_j, "new_total", 0));
+                const int cached       = std::max(0, json_int(slot_j, "cached", 0));
+                const int new_done     = std::max(0, json_int(slot_j, "new_done", 0));
+                const int new_done_est = std::max(0, json_int(slot_j, "new_done_est", 0));
+                const int chunk_end    = std::max(0, json_int(slot_j, "chunk_end", 0));
+
+                ar.prompt_total = new_total > 0 ? new_total : (chunk_end > 0 ? chunk_end : cached);
+                if (ar.phase == "prefill") {
+                    const int done = new_done_est > 0 ? new_done_est : new_done;
+                    ar.prompt_tokens = done;
+                    if (ar.prompt_total > 0) {
+                        ar.prompt_progress = std::min(1.0, (double) ar.prompt_tokens / (double) ar.prompt_total);
+                    }
+                } else {
+                    ar.prompt_tokens = new_total > 0 ? new_total : (new_done > 0 ? new_done : cached);
+                    ar.prompt_progress = 1.0;
+                }
+
+                const double pr = json_num(slot_j, "prefill_rate", 0.0);
+                if (pr > 0.0) {
+                    ar.pp_tps     = pr;
+                    ar.pp_tps_est = !json_bool(slot_j, "prefill_rate_measured", true);
+                    best_pp       = std::max(best_pp, pr);
+                }
+                ar.gen_tokens = std::max(0, json_int(slot_j, "decoded", 0));
+                const double dr = json_num(slot_j, "decode_rate", 0.0);
+                if (dr > 0.0) {
+                    ar.tg_tps = dr;
+                    best_tg   = std::max(best_tg, dr);
+                }
+                const int vn = std::max(0, json_int(slot_j, "vision_images", 0));
+                ar.has_vision    = json_bool(slot_j, "has_vision", false) || vn > 0;
+                ar.vision_images = vn > 0 ? vn : (ar.has_vision ? 1 : 0);
+                if (ar.has_vision) {
+                    any_vis = true;
+                    max_vis_images = std::max(max_vis_images, ar.vision_images);
+                }
+
+                if (ar.phase == "decode") {
+                    any_dec  = true;
+                    best_gen = std::max(best_gen, ar.gen_tokens);
+                } else {
+                    any_pre   = true;
+                    best_ptok = std::max(best_ptok, ar.prompt_tokens);
+                    best_prog = std::max(best_prog, ar.prompt_progress);
+                }
+                next_active.push_back(std::move(ar));
+            }
+            log_state.active_requests = std::move(next_active);
+        }
+
         if (any_dec) {
             ensure_listening_url();
-            log_state.phase      = ValinorServerPhase::DECODING;
-            log_state.is_live_tg = true;
-            log_state.is_live_pp = false;
+            log_state.phase              = ValinorServerPhase::DECODING;
+            log_state.is_live_tg         = true;
+            log_state.is_live_pp         = false;
             if (best_tg > 0.0) log_state.current_tg_tps = best_tg;
+            if (best_pp > 0.0) log_state.current_pp_tps = best_pp;
             if (best_gen > 0)  log_state.live_gen_tokens = best_gen;
+            log_state.is_live_vision     = any_vis || (max_vis_images > 0);
+            log_state.live_vision_images = max_vis_images > 0 ? max_vis_images : (any_vis ? 1 : 0);
         } else if (any_pre) {
             ensure_listening_url();
-            log_state.phase      = ValinorServerPhase::PREFILLING;
-            log_state.is_live_pp = true;
-            log_state.is_live_tg = false;
+            log_state.phase              = ValinorServerPhase::PREFILLING;
+            log_state.is_live_pp         = true;
+            log_state.is_live_tg         = false;
             if (best_pp > 0.0)   log_state.current_pp_tps = best_pp;
             if (best_ptok > 0)   log_state.live_prompt_tokens = best_ptok;
             if (best_prog > 0.0) log_state.live_prompt_progress = best_prog;
+            log_state.is_live_vision     = any_vis || (max_vis_images > 0);
+            log_state.live_vision_images = max_vis_images > 0 ? max_vis_images : (any_vis ? 1 : 0);
         } else if (log_state.phase == ValinorServerPhase::DECODING ||
                    log_state.phase == ValinorServerPhase::PREFILLING ||
                    (active_model_loaded &&
                     (log_state.phase == ValinorServerPhase::LOADING ||
                      log_state.phase == ValinorServerPhase::STOPPED))) {
             ensure_listening_url();
-            log_state.phase      = ValinorServerPhase::READY;
-            log_state.is_live_pp = false;
-            log_state.is_live_tg = false;
+            log_state.phase              = ValinorServerPhase::READY;
+            log_state.is_live_pp         = false;
+            log_state.is_live_tg         = false;
+            log_state.is_live_vision     = false;
+            log_state.live_vision_images = 0;
+        }
+
+        // Persist last completed request speeds & draft stats when idle (or if not yet populated live)
+        if (snap.contains("last") && snap["last"].is_object()) {
+            const auto & last = snap["last"];
+            const double last_pp = json_num(last, "prefill_tps", 0.0);
+            if (!any_pre && best_pp <= 0.0 && last_pp > 0.0) {
+                log_state.current_pp_tps = last_pp;
+            }
+            const double last_tg = json_num(last, "decode_tps", 0.0);
+            if (!any_dec && last_tg > 0.0) {
+                log_state.current_tg_tps = last_tg;
+            }
+
+            const uint64_t dg = json_u64(last, "draft_generated", 0);
+            const uint64_t da = json_u64(last, "draft_accepted", 0);
+            if (last.contains("draft_acceptance") && last["draft_acceptance"].is_number()) {
+                const double raw_acc = last["draft_acceptance"].get<double>();
+                if (std::isfinite(raw_acc) && raw_acc >= 0.0) {
+                    log_state.has_draft_stats    = true;
+                    log_state.last_draft_acc_pct = std::clamp(raw_acc, 0.0, 1.0) * 100.0;
+                }
+            } else if (dg > 0) {
+                log_state.has_draft_stats    = true;
+                log_state.last_draft_acc_pct = std::clamp((double) da / (double) dg, 0.0, 1.0) * 100.0;
+            }
+            const double ml = json_num(last, "draft_mean_len", -1.0);
+            if (ml >= 0.0) {
+                log_state.last_draft_mean_len = ml;
+            } else if (log_state.has_draft_stats) {
+                const double ds = json_num(last, "draft_steps", 0.0);
+                if (ds > 0.0) {
+                    log_state.last_draft_mean_len = 1.0 + (double) da / ds;
+                }
+            }
+        }
+
+        // Fallback to snap["metrics"]["spec"] if draft stats or mean_len weren't in snap["last"]
+        if (snap.contains("metrics") && snap["metrics"].is_object() &&
+            snap["metrics"].contains("spec") && snap["metrics"]["spec"].is_object()) {
+            const auto & sp = snap["metrics"]["spec"];
+            if (!log_state.has_draft_stats && sp.contains("acceptance") && sp["acceptance"].is_number()) {
+                const double raw_acc = sp["acceptance"].get<double>();
+                if (std::isfinite(raw_acc) && raw_acc >= 0.0) {
+                    log_state.has_draft_stats    = true;
+                    log_state.last_draft_acc_pct = std::clamp(raw_acc, 0.0, 1.0) * 100.0;
+                }
+            }
+            if (log_state.last_draft_mean_len <= 0.0) {
+                double ml = json_num(sp, "mean_len", -1.0);
+                if (ml < 0.0) ml = json_num(sp, "draft_mean_len", -1.0);
+                if (ml > 0.0) log_state.last_draft_mean_len = ml;
+            }
+        }
+        if (log_state.has_draft_stats && log_state.last_draft_mean_len <= 0.0 && best_tok_per_upd > 0.0) {
+            log_state.last_draft_mean_len = best_tok_per_upd;
         }
     } else if (snap.contains("active_slots") && snap["active_slots"].is_array()) {
         if (!log_state.active_requests.empty()) {
@@ -801,8 +1253,8 @@ bool valinor_apply_snapshot_json(
             double best_prog = 0.0;
             for (const auto & slot_j : snap["active_slots"]) {
                 if (!slot_j.is_object()) continue;
-                const int tid = slot_j.value("task", -1);
-                const int sid = slot_j.value("slot", -1);
+                const int tid = parse_task_id_json(slot_j, "task");
+                const int sid = json_int(slot_j, "slot", -1);
                 ValinorActiveRequest * target = nullptr;
                 for (auto & ar : log_state.active_requests) {
                     if (tid >= 0 && ar.task_id == tid) { target = &ar; break; }
@@ -817,7 +1269,7 @@ bool valinor_apply_snapshot_json(
                 }
                 if (!target) continue; // never resurrect a request already released in logs
 
-                const std::string ph = slot_j.value("phase", "");
+                const std::string ph = json_str(slot_j, "phase", "");
                 if (ph == "prefill" || ph == "decode") {
                     target->phase = ph;
                 }
@@ -850,7 +1302,7 @@ bool valinor_apply_snapshot_json(
                     const double pr = slot_j["prefill_rate"].get<double>();
                     if (pr > 0.0) {
                         target->pp_tps     = pr;
-                        target->pp_tps_est = !slot_j.value("prefill_rate_measured", false);
+                        target->pp_tps_est = !json_bool(slot_j, "prefill_rate_measured", false);
                     }
                 }
                 if (slot_j.contains("decoded") && slot_j["decoded"].is_number_integer()) {
@@ -864,7 +1316,7 @@ bool valinor_apply_snapshot_json(
                     const double el = slot_j["elapsed_s"].get<double>();
                     if (el > 0.0) target->elapsed_ms = el * 1000.0;
                 }
-                const int vis_n = slot_j.value("vision_images", 0);
+                const int vis_n = json_int(slot_j, "vision_images", 0);
                 if (vis_n > 0) {
                     target->has_vision    = true;
                     target->vision_images = vis_n;
@@ -873,6 +1325,7 @@ bool valinor_apply_snapshot_json(
                     any_dec = true;
                     if (target->tg_tps > best_tg) best_tg = target->tg_tps;
                     if (target->gen_tokens > best_gen) best_gen = target->gen_tokens;
+                    if (target->pp_tps > best_pp) best_pp = target->pp_tps;
                 } else {
                     if (target->pp_tps > best_pp) best_pp = target->pp_tps;
                     if (target->prompt_tokens > best_ptok) best_ptok = target->prompt_tokens;
@@ -884,6 +1337,7 @@ bool valinor_apply_snapshot_json(
             log_state.is_live_pp = !any_dec;
             if (any_dec) {
                 if (best_tg > 0.0) log_state.current_tg_tps = best_tg;
+                if (best_pp > 0.0) log_state.current_pp_tps = best_pp;
                 if (best_gen > 0)  log_state.live_gen_tokens = best_gen;
             } else {
                 if (best_pp > 0.0)   log_state.current_pp_tps = best_pp;
@@ -909,6 +1363,184 @@ bool valinor_apply_snapshot_json(
     return true;
 }
 
+bool valinor_apply_requests_json(
+    const nlohmann::json & reqs_arr,
+    ValinorLogState & log_state) {
+    if (!reqs_arr.is_array()) {
+        return false;
+    }
+    std::deque<ValinorRequestRecord> next;
+    for (const auto & r : reqs_arr) {
+        if (!r.is_object()) continue;
+        if (next.size() >= ValinorLogState::MAX_RECENT_REQUESTS) break;
+
+        ValinorRequestRecord rec;
+        const double t_start = json_num(r, "t_start", 0.0);
+        const double t_end   = json_num(r, "t_end", 0.0);
+        rec.timestamp        = format_epoch_hhmmss(t_start > 0.0 ? t_start : t_end);
+        rec.task_id          = parse_task_id_json(r, "task");
+
+        const int prompt_n     = std::max(0, json_int(r, "prompt_n", 0));
+        const int prompt_total = std::max(0, json_int(r, "prompt_total", 0));
+        rec.prompt_tokens      = prompt_n > 0 ? prompt_n : prompt_total;
+        rec.prompt_ms          = std::max(0.0, json_num(r, "prompt_ms", 0.0));
+        rec.pp_tps             = std::max(0.0, json_num(r, "prefill_tps", 0.0));
+        if (rec.pp_tps <= 0.0 && prompt_n > 0 && rec.prompt_ms > 0.0) {
+            rec.pp_tps = (double) prompt_n * 1000.0 / rec.prompt_ms;
+        }
+
+        rec.gen_tokens = std::max(0, json_int(r, "gen_n", 0));
+        rec.gen_ms     = std::max(0.0, json_num(r, "gen_ms", 0.0));
+        rec.tg_tps     = std::max(0.0, json_num(r, "decode_tps", 0.0));
+        if (rec.tg_tps <= 0.0 && rec.gen_tokens > 0 && rec.gen_ms > 0.0) {
+            rec.tg_tps = (double) rec.gen_tokens * 1000.0 / rec.gen_ms;
+        }
+
+        rec.total_ms = (t_end > t_start && t_start > 0.0)
+            ? (t_end - t_start) * 1000.0
+            : (rec.prompt_ms + rec.gen_ms);
+
+        const uint64_t dg = json_u64(r, "draft_generated", 0);
+        const uint64_t da = json_u64(r, "draft_accepted", 0);
+        if (dg > 0) {
+            if (r.contains("draft_acceptance") && r["draft_acceptance"].is_number()) {
+                const double raw_acc = r["draft_acceptance"].get<double>();
+                if (std::isfinite(raw_acc) && raw_acc >= 0.0) {
+                    rec.has_draft     = true;
+                    rec.draft_acc_pct = std::clamp(raw_acc, 0.0, 1.0) * 100.0;
+                }
+            }
+            if (!rec.has_draft) {
+                rec.has_draft     = true;
+                rec.draft_acc_pct = std::clamp((double) da / (double) dg, 0.0, 1.0) * 100.0;
+            }
+            const double ml = json_num(r, "draft_mean_len", -1.0);
+            if (ml >= 0.0) {
+                rec.draft_mean_len = ml;
+            } else {
+                const double ds = json_num(r, "draft_steps", 0.0);
+                if (ds > 0.0) {
+                    rec.draft_mean_len = 1.0 + (double) da / ds;
+                }
+            }
+        }
+
+        const int vn      = std::max(0, json_int(r, "vision_images", 0));
+        rec.has_vision    = json_bool(r, "has_vision", false) || vn > 0;
+        rec.vision_images = vn > 0 ? vn : (rec.has_vision ? 1 : 0);
+
+        next.push_back(std::move(rec));
+    }
+    log_state.recent_requests = std::move(next);
+
+    // Keep top-level KPI readouts populated from newest completed request if not already set
+    if (!log_state.recent_requests.empty()) {
+        const auto & newest = log_state.recent_requests.front();
+        if (!log_state.is_live_pp && log_state.current_pp_tps <= 0.0 && newest.pp_tps > 0.0) {
+            log_state.current_pp_tps = newest.pp_tps;
+        }
+        if (!log_state.is_live_tg && log_state.current_tg_tps <= 0.0 && newest.tg_tps > 0.0) {
+            log_state.current_tg_tps = newest.tg_tps;
+        }
+        if (!log_state.has_draft_stats && newest.has_draft) {
+            log_state.has_draft_stats     = true;
+            log_state.last_draft_acc_pct  = newest.draft_acc_pct;
+            log_state.last_draft_mean_len = newest.draft_mean_len;
+        }
+    }
+    return true;
+}
+
+bool valinor_parse_native_dry_run_vram_estimate(
+    const nlohmann::json & dry_json,
+    bool has_mmproj,
+    ValinorVramEstimate & out) {
+    if (!dry_json.is_object()) {
+        return false;
+    }
+
+    ValinorVramEstimate est;
+    est.available              = true;
+    est.pending                = false;
+    est.source                 = "native-dry-run";
+    est.has_mmproj             = has_mmproj;
+    est.world_size             = std::max(1, json_int(dry_json, "world_size", 1));
+    est.arena_mode             = json_str(dry_json, "host_arena_mode", "");
+    est.host_embed             = json_bool(dry_json, "host_embed", false);
+    est.host_stream_ffn_layers = std::max(0, json_int(dry_json, "host_stream_ffn_layers", 0));
+    est.mmproj_lazy_gpu        = json_bool(dry_json, "mmproj_lazy_gpu", true);
+
+    est.weights_mib = json_u64(dry_json, "planned_static_weights_mib", 0);
+    est.kv_mib      = json_u64(dry_json, "planned_state_kv_mib", 0);
+    est.scratch_mib = json_u64(dry_json, "planned_scratch_mib", 0);
+    est.dynamic_mib = json_u64(dry_json, "planned_dynamic_pool_mib", 0);
+    est.vision_mib  = json_u64(dry_json, "planned_vision_extra_mib", 0);
+
+    uint64_t r0_budget = 0, r0_total = 0, r0_free = 0;
+    if (dry_json.contains("ranks") && dry_json["ranks"].is_array() &&
+        !dry_json["ranks"].empty() && dry_json["ranks"][0].is_object()) {
+        const auto & r0 = dry_json["ranks"][0];
+        r0_budget = json_u64(r0, "vram_budget_mib", 0);
+        r0_total  = json_u64(r0, "vram_total_mib", 0);
+        r0_free   = json_u64(r0, "vram_free_mib", 0);
+    }
+
+    est.gpu_total_mib = json_u64(dry_json, "planned_vram_total_mib", 0);
+    if (est.gpu_total_mib == 0) est.gpu_total_mib = r0_total;
+
+    est.budget_vram_mib = json_u64(dry_json, "planned_vram_budget_mib", 0);
+    if (est.budget_vram_mib == 0) {
+        est.budget_vram_mib = (r0_budget > 0) ? r0_budget : ((r0_free > 0) ? r0_free : r0_total);
+    }
+
+    est.total_vram_mib = json_u64(dry_json, "planned_total_vram_mib", 0);
+    if (est.total_vram_mib == 0) {
+        est.total_vram_mib = est.weights_mib + est.kv_mib + est.scratch_mib + est.dynamic_mib + est.vision_mib;
+    }
+
+    const bool supported           = json_bool(dry_json, "supported", true);
+    const std::string reject_reason = json_str(dry_json, "reject_reason", "");
+
+    if (dry_json.contains("vram_fits") && dry_json["vram_fits"].is_boolean()) {
+        est.fits = supported && dry_json["vram_fits"].get<bool>();
+    } else {
+        est.fits = supported && (est.budget_vram_mib == 0 || est.total_vram_mib <= est.budget_vram_mib);
+    }
+
+    if (!supported && !reject_reason.empty()) {
+        est.summary = reject_reason;
+    } else {
+        est.summary = format_vram_breakdown_summary(est);
+    }
+
+    out = std::move(est);
+    return true;
+}
+
+nlohmann::json valinor_vram_estimate_to_json(const ValinorVramEstimate & est) {
+    return json {
+        { "available",              est.available },
+        { "pending",                est.pending },
+        { "fits",                   est.fits },
+        { "source",                 est.source },
+        { "total_vram_mib",         est.total_vram_mib },
+        { "budget_vram_mib",        est.budget_vram_mib },
+        { "gpu_total_mib",          est.gpu_total_mib },
+        { "weights_mib",            est.weights_mib },
+        { "kv_mib",                 est.kv_mib },
+        { "scratch_mib",            est.scratch_mib },
+        { "dynamic_mib",            est.dynamic_mib },
+        { "vision_mib",             est.vision_mib },
+        { "world_size",             est.world_size },
+        { "host_stream_ffn_layers", est.host_stream_ffn_layers },
+        { "host_embed",             est.host_embed },
+        { "mmproj_lazy_gpu",        est.mmproj_lazy_gpu },
+        { "has_mmproj",             est.has_mmproj },
+        { "arena_mode",             est.arena_mode },
+        { "summary",                est.summary },
+    };
+}
+
 // ============================================================================
 // ValinorLauncherCore Lifecycle
 // ============================================================================
@@ -921,6 +1553,9 @@ ValinorLauncherCore::~ValinorLauncherCore() {
 }
 
 void ValinorLauncherCore::init(bool simulate_no_rocm) {
+    stop_bg_.store(false);
+    vram_thread_ = std::thread([this]() { vram_estimate_loop(); });
+
     {
         std::lock_guard<std::mutex> lk(mu_);
         simulate_no_rocm_ = simulate_no_rocm;
@@ -936,6 +1571,7 @@ void ValinorLauncherCore::init(bool simulate_no_rocm) {
             current_model_caps_ = valinor_inspect_gguf_file(cfg_.model_path);
         }
         recompute_plan_locked(/*overwrite_fields=*/false);
+        schedule_vram_estimate_locked();
     }
 
     // Scan local GGUFs asynchronously so startup is instant
@@ -956,20 +1592,28 @@ void ValinorLauncherCore::init(bool simulate_no_rocm) {
     }
 
     // 1 Hz hardware monitor background loop
-    stop_bg_.store(false);
     telem_thread_ = std::thread([this]() { telemetry_loop(); });
 }
 
 void ValinorLauncherCore::shutdown() {
-    stop_bg_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_bg_.store(true);
+    }
+    vram_cv_.notify_all();
     cancel_dl_.store(true);
     stop_server_internal();
+    if (vram_thread_.joinable()) vram_thread_.join();
     if (telem_thread_.joinable()) telem_thread_.join();
     if (update_thread_.joinable()) update_thread_.join();
     if (rocm_dl_thread_.joinable()) rocm_dl_thread_.join();
 }
 
 void ValinorLauncherCore::telemetry_loop() {
+    uint64_t    last_req_poll_gen = 0;
+    std::string last_req_sig;
+    auto        last_req_poll_at  = std::chrono::steady_clock::time_point{};
+
     while (!stop_bg_.load()) {
         ValinorHwTelemetry sample = hw_mon_.sample();
         {
@@ -1022,13 +1666,14 @@ void ValinorLauncherCore::telemetry_loop() {
         }
 
         // Always poll /health at 1 Hz while running (never gated on stdout logs, which
-        // may be pipe-buffered on Windows) and /api/snapshot for engine + live slot telemetry.
+        // may be pipe-buffered on Windows) and /api/snapshot (+ /api/requests for Native).
         std::string snap_host;
         int         snap_port = 0;
         std::string snap_key;
         uint64_t    probe_gen = 0;
         bool        want_health_probe = false;
         bool        want_snap_poll    = false;
+        bool        is_native_server  = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (server_running_.load() && has_launched_cfg_) {
@@ -1037,9 +1682,8 @@ void ValinorLauncherCore::telemetry_loop() {
                 snap_key          = launched_internal_api_key_;
                 probe_gen         = launch_generation_;
                 want_health_probe = true;
-                want_snap_poll    = !log_state_.active_requests.empty() ||
-                                    launched_engine_ == "valinor-native" ||
-                                    active_engine_ == "valinor-native";
+                is_native_server  = (launched_engine_ == "valinor-native" || active_engine_ == "valinor-native");
+                want_snap_poll    = !log_state_.active_requests.empty() || is_native_server;
             }
         }
         if (snap_port > 0 && !stop_bg_.load()) {
@@ -1058,22 +1702,58 @@ void ValinorLauncherCore::telemetry_loop() {
                         if (server_running_.load() && has_launched_cfg_ && launch_generation_ == probe_gen) {
                             valinor_apply_health_json(
                                 hj, snap_host, snap_port, log_state_, active_engine_, active_model_loaded_);
+                            if (active_engine_ == "valinor-native") {
+                                is_native_server = true;
+                                want_snap_poll   = true;
+                            }
                         }
                     } catch (...) {}
                 }
             }
+            std::string cur_last_sig;
             if (want_snap_poll && !stop_bg_.load() && health_status > 0) {
                 auto res = valinor_local_http_request("GET", snap_host, snap_port, "/api/snapshot", "", 1, hdrs);
                 if (res.ok && !res.body.empty()) {
                     try {
                         json snap = json::parse(res.body);
+                        if (snap.is_object() && snap.contains("last") && snap["last"].is_object()) {
+                            const auto & lj = snap["last"];
+                            cur_last_sig = std::to_string(parse_task_id_json(lj, "task")) + ":" +
+                                           std::to_string(json_num(lj, "t_end", 0.0));
+                        }
                         std::lock_guard<std::mutex> lk(mu_);
                         if (server_running_.load() && has_launched_cfg_ && launch_generation_ == probe_gen) {
                             valinor_apply_snapshot_json(
                                 snap, snap_host, snap_port, log_state_,
                                 active_engine_, active_loop_count_, active_model_loaded_);
+                            if (active_engine_ == "valinor-native") {
+                                is_native_server = true;
+                            }
                         }
                     } catch (...) {}
+                }
+            }
+            if (is_native_server && !stop_bg_.load() && health_status > 0) {
+                const auto now_tp = std::chrono::steady_clock::now();
+                const bool need_reqs =
+                    (last_req_poll_gen != probe_gen) ||
+                    (!cur_last_sig.empty() && cur_last_sig != last_req_sig) ||
+                    (last_req_poll_at == std::chrono::steady_clock::time_point{}) ||
+                    (now_tp - last_req_poll_at >= std::chrono::seconds(5));
+                if (need_reqs) {
+                    auto rres = valinor_local_http_request("GET", snap_host, snap_port, "/api/requests?limit=50", "", 1, hdrs);
+                    if (rres.ok && !rres.body.empty()) {
+                        try {
+                            json rarr = json::parse(rres.body);
+                            std::lock_guard<std::mutex> lk(mu_);
+                            if (server_running_.load() && has_launched_cfg_ && launch_generation_ == probe_gen) {
+                                valinor_apply_requests_json(rarr, log_state_);
+                            }
+                            last_req_poll_gen = probe_gen;
+                            last_req_sig      = cur_last_sig;
+                            last_req_poll_at  = now_tp;
+                        } catch (...) {}
+                    }
                 }
             }
         }
@@ -1635,6 +2315,8 @@ void ValinorLauncherCore::recompute_plan_locked(bool overwrite_fields) {
     else if (cfg_.topology == 3) { ov.tp_explicit = true; ov.tp_value = true; ov.tp_same_gpu_explicit = true; }
 
     if (cfg_.parallel > 0) { ov.parallel_explicit = true; ov.parallel_value = cfg_.parallel; }
+    if (cfg_.mmproj_lazy_gpu == "on")       { ov.mmproj_lazy_gpu_explicit = true; ov.mmproj_lazy_gpu_value = true; }
+    else if (cfg_.mmproj_lazy_gpu == "off") { ov.mmproj_lazy_gpu_explicit = true; ov.mmproj_lazy_gpu_value = false; }
 
     current_plan_ = valinor_compute_plan(hw_snap_, msnap, ov);
 
@@ -1729,6 +2411,415 @@ std::string ValinorLauncherCore::format_hw_banner_locked() const {
         oss << " · " << (int) ((double) hw_telem_.ram_total_mib / 1024.0 + 0.5) << " GiB RAM";
     }
     return oss.str();
+}
+
+// ============================================================================
+// Pre-Load Estimated VRAM (Native async dry-run + Classic plan fallback)
+// ============================================================================
+std::string ValinorLauncherCore::compute_vram_estimate_fingerprint_locked() const {
+    const std::string eff = effective_engine_locked(cfg_);
+    std::ostringstream oss;
+    oss << eff
+        << "|" << cfg_.model_path
+        << "|" << cfg_.draft_path
+        << "|" << cfg_.mmproj_path
+        << "|" << cfg_.n_ctx
+        << "|" << cfg_.kv_preset
+        << "|" << cfg_.topology
+        << "|" << (cfg_.autopilot ? 1 : 0)
+        << "|" << cfg_.mmproj_lazy_gpu
+        << "|" << cfg_.parallel
+        << "|" << cfg_.n_batch
+        << "|" << cfg_.n_ubatch
+        << "|" << cfg_.cache_disk_mib
+        << "|" << cfg_.kv_host_sparse
+        << "|" << cfg_.extra_args;
+    return oss.str();
+}
+
+ValinorVramEstimate ValinorLauncherCore::compute_classic_vram_estimate_locked() const {
+    ValinorVramEstimate est;
+    if (cfg_.model_path.empty()) {
+        return est;
+    }
+
+    est.available = true;
+    est.pending   = false;
+    est.source    = "classic-plan";
+    est.has_mmproj = (!cfg_.mmproj_path.empty());
+
+    // Resolve primary GPU physical VRAM and usable budget
+    uint64_t gpu_total = 0;
+    uint64_t gpu_budget = 0;
+    const valinor_gpu_info * best_hw = nullptr;
+    for (const auto & g : hw_snap_.gpus) {
+        if (!g.is_discrete && !g.is_unified) continue;
+        if (!best_hw ||
+            (g.is_discrete && !best_hw->is_discrete) ||
+            (g.is_discrete == best_hw->is_discrete && g.vram_total_mib > best_hw->vram_total_mib)) {
+            best_hw = &g;
+        }
+    }
+    if (best_hw) {
+        gpu_total = best_hw->vram_total_mib;
+        if (best_hw->vram_budget_mib > 0) {
+            gpu_budget = best_hw->vram_budget_mib;
+        } else if (gpu_total > 1024) {
+            gpu_budget = gpu_total - 768;
+        } else {
+            gpu_budget = gpu_total;
+        }
+    } else {
+        const ValinorGpuTelemetry * best_t = nullptr;
+        for (const auto & g : hw_telem_.all_gpus) {
+            if (!g.is_amd) continue;
+            if (!best_t ||
+                (g.is_discrete && !best_t->is_discrete) ||
+                (g.is_discrete == best_t->is_discrete && g.vram_total_mib > best_t->vram_total_mib)) {
+                best_t = &g;
+            }
+        }
+        if (best_t) {
+            gpu_total  = best_t->vram_total_mib;
+            gpu_budget = (gpu_total > 1024) ? (gpu_total - 768) : gpu_total;
+        }
+    }
+    est.gpu_total_mib   = gpu_total;
+    est.budget_vram_mib = gpu_budget;
+
+    int world = 1;
+    if (current_plan_.active && current_plan_.use_tp && !current_plan_.same_gpu_tp) {
+        world = 2;
+    } else if (cfg_.topology == 2) {
+        int amd_disc = 0;
+        for (const auto & g : hw_telem_.all_gpus) {
+            if (g.is_amd && g.is_discrete) ++amd_disc;
+        }
+        if (amd_disc >= 2) world = 2;
+    }
+    est.world_size = world;
+
+    // Resolve model byte sizes (prefer probed plan, fallback to local_files_ or file_size)
+    uint64_t total_bytes  = current_plan_.model.total_bytes;
+    uint64_t dense_bytes  = current_plan_.model.dense_bytes;
+    uint64_t expert_bytes = current_plan_.model.expert_bytes;
+    uint64_t draft_bytes  = current_plan_.model.draft_bytes;
+    uint64_t mmproj_bytes = current_plan_.model.mmproj_bytes;
+
+    if (total_bytes == 0) {
+        for (const auto & f : local_files_) {
+            if (f.path == cfg_.model_path && f.total_bytes > 0) {
+                total_bytes = f.total_bytes;
+                break;
+            }
+        }
+    }
+    std::error_code ec;
+    if (total_bytes == 0 && fs::is_regular_file(fs::u8path(cfg_.model_path), ec)) {
+        total_bytes = (uint64_t) fs::file_size(fs::u8path(cfg_.model_path), ec);
+    }
+    if (draft_bytes == 0 && !cfg_.draft_path.empty() && cfg_.draft_path != "__model_default__") {
+        if (fs::is_regular_file(fs::u8path(cfg_.draft_path), ec)) {
+            draft_bytes = (uint64_t) fs::file_size(fs::u8path(cfg_.draft_path), ec);
+        }
+    }
+    if (mmproj_bytes == 0 && !cfg_.mmproj_path.empty() && cfg_.mmproj_path != "__model_default__") {
+        if (fs::is_regular_file(fs::u8path(cfg_.mmproj_path), ec)) {
+            mmproj_bytes = (uint64_t) fs::file_size(fs::u8path(cfg_.mmproj_path), ec);
+        }
+    }
+
+    const uint64_t mib = 1024ULL * 1024ULL;
+    const uint64_t total_mib  = (total_bytes + mib - 1) / mib;
+    const uint64_t dense_mib  = (dense_bytes > 0) ? ((dense_bytes + mib - 1) / mib) : total_mib;
+    const uint64_t expert_mib = (expert_bytes + mib - 1) / mib;
+    const uint64_t draft_mib  = (draft_bytes + mib - 1) / mib;
+    const uint64_t mmproj_mib = (mmproj_bytes + mib - 1) / mib;
+
+    est.host_embed             = current_plan_.muse_host_embed;
+    est.host_stream_ffn_layers = std::max(0, current_plan_.muse_host_ffn_layers);
+    est.arena_mode             = current_plan_.host_tier_desc;
+
+    // Static weights per rank
+    uint64_t weights_per_rank = 0;
+    if (expert_mib > 0 && (current_plan_.add_cpu_moe || expert_mib + dense_mib > (gpu_budget > 0 ? gpu_budget * (uint64_t) world : 0))) {
+        weights_per_rank = (dense_mib + (uint64_t) world - 1) / (uint64_t) world;
+    } else {
+        weights_per_rank = (total_mib + (uint64_t) world - 1) / (uint64_t) world;
+        if (est.host_embed && weights_per_rank > 512) {
+            weights_per_rank -= std::min<uint64_t>(weights_per_rank / 10, 1200);
+        }
+        if (est.host_stream_ffn_layers > 0 && current_model_caps_.block_count > 0) {
+            const double frac = std::min(0.75, (double) est.host_stream_ffn_layers / (double) current_model_caps_.block_count * 0.72);
+            weights_per_rank = (uint64_t) std::llround((double) weights_per_rank * (1.0 - frac));
+        }
+    }
+    est.weights_mib = weights_per_rank;
+
+    // KV cache estimate per rank (architecture-aware for hybrid DeltaNet/Mamba/MLA models)
+    const uint64_t ctx      = (uint64_t) std::max(1024, cfg_.n_ctx);
+    const uint64_t n_layers = current_model_caps_.block_count > 0 ? (uint64_t) current_model_caps_.block_count : 32ULL;
+    const uint64_t n_embd   = current_model_caps_.embedding_length > 0 ? (uint64_t) current_model_caps_.embedding_length : 4096ULL;
+    const std::string arch_l = to_lower_copy(current_model_caps_.arch);
+    uint64_t kv_layers = n_layers;
+    uint64_t kv_dim    = std::clamp<uint64_t>(n_embd / 4ULL, 256ULL, 1024ULL);
+    if (arch_l == "qwen4exp") {
+        // Hybrid Gated-DeltaNet + periodic GQA attention (~1/4 layers hold KV cache, 2 KV heads x 256)
+        kv_layers = std::max<uint64_t>(1ULL, n_layers / 4ULL);
+        kv_dim    = 512ULL;
+    } else if (arch_l == "nemotron_h_moe" || arch_l == "nemotron_h") {
+        // Hybrid Mamba-2 + 6 NoPE GQA attention layers
+        kv_layers = std::min<uint64_t>(n_layers, 6ULL);
+        kv_dim    = 512ULL;
+    } else if (arch_l == "hy_v4_flash" || arch_l == "hy_v4") {
+        // Sparse MLA / SWA compressed latent KV
+        kv_layers = std::max<uint64_t>(1ULL, n_layers / 4ULL);
+        kv_dim    = 576ULL;
+    } else if (arch_l == "muse-glimmer" || arch_l == "muse_glimmer") {
+        kv_layers = n_layers;
+        kv_dim    = 1024ULL; // 8 KV heads x 128 head_dim
+    }
+    double kv_bpe = 1.625; // q8_0 / q4_0
+    if (cfg_.kv_preset == "q8_0 / q8_0") kv_bpe = 2.125;
+    else if (cfg_.kv_preset == "f16 / f16") kv_bpe = 4.0;
+    const double kv_bytes_total = (double) ctx * (double) kv_layers * (double) kv_dim * kv_bpe;
+    uint64_t kv_mib = (uint64_t) std::llround(kv_bytes_total / (double) mib / (double) world);
+    if (current_plan_.kv_host_sparse && current_plan_.kv_host_sparse_mib > 0) {
+        const uint64_t off = (uint64_t) current_plan_.kv_host_sparse_mib / (uint64_t) world;
+        kv_mib = kv_mib > off ? (kv_mib - off) : 0;
+    }
+    est.kv_mib = kv_mib;
+
+    // Scratch / compute buffer estimate
+    const int ub = std::max(512, cfg_.n_ubatch);
+    est.scratch_mib = (uint64_t) std::clamp(ub / 16, 192, 768);
+
+    // Dynamic pool (drafter + MoE cache pool / staging)
+    uint64_t dyn_mib = draft_mib > 0 ? (draft_mib + 128) : 0;
+    if (expert_mib > 0 && current_plan_.add_cpu_moe && gpu_budget > 0) {
+        const uint64_t base_used = est.weights_mib + est.kv_mib + est.scratch_mib + dyn_mib;
+        const uint64_t reserve   = (uint64_t) std::max(512, current_plan_.cache_reserve_mib);
+        if (gpu_budget > base_used + reserve) {
+            const uint64_t want_pool = std::min<uint64_t>((expert_mib + (uint64_t) world - 1) / (uint64_t) world,
+                                                          gpu_budget - base_used - reserve);
+            dyn_mib += want_pool;
+        }
+    }
+    est.dynamic_mib = dyn_mib;
+
+    // Vision projector VRAM
+    bool lazy_vis = (cfg_.mmproj_lazy_gpu == "on") ||
+                    (cfg_.mmproj_lazy_gpu == "auto" && current_plan_.mmproj_lazy_gpu);
+    est.mmproj_lazy_gpu = lazy_vis;
+    if (est.has_mmproj && !lazy_vis) {
+        est.vision_mib = mmproj_mib > 0 ? (mmproj_mib + 128) : 512;
+    } else {
+        est.vision_mib = 0;
+    }
+
+    est.total_vram_mib = est.weights_mib + est.kv_mib + est.scratch_mib + est.dynamic_mib + est.vision_mib;
+    est.fits           = (est.budget_vram_mib == 0) || (est.total_vram_mib <= est.budget_vram_mib);
+    est.summary        = format_vram_breakdown_summary(est);
+    return est;
+}
+
+void ValinorLauncherCore::schedule_vram_estimate_locked() {
+    if (cfg_.model_path.empty()) {
+        vram_estimate_ = ValinorVramEstimate{};
+        vram_estimate_target_fp_.clear();
+        ++vram_estimate_revision_;
+        return;
+    }
+
+    const std::string fp = compute_vram_estimate_fingerprint_locked();
+    if (fp == vram_estimate_.fingerprint && !vram_estimate_.pending) {
+        return;
+    }
+
+    const std::string eff = effective_engine_locked(cfg_);
+    if (eff != "valinor-native") {
+        vram_estimate_             = compute_classic_vram_estimate_locked();
+        vram_estimate_.fingerprint = fp;
+        vram_estimate_.pending     = false;
+        vram_estimate_target_fp_   = fp;
+        ++vram_estimate_revision_;
+        return;
+    }
+
+    // Native engine: seed immediately if empty so UI shows non-blank state, mark pending, wake worker thread
+    if (!vram_estimate_.available) {
+        vram_estimate_ = compute_classic_vram_estimate_locked();
+    }
+    vram_estimate_.pending   = true;
+    vram_estimate_target_fp_ = fp;
+    ++vram_estimate_request_seq_;
+    ++vram_estimate_revision_;
+    vram_cv_.notify_one();
+}
+
+void ValinorLauncherCore::vram_estimate_loop() {
+    uint64_t last_handled_seq = 0;
+    for (;;) {
+        std::string my_fp;
+        uint64_t    my_seq = 0;
+        std::string exe_path;
+        std::string rocm_dir;
+        std::vector<std::string> base_args;
+        std::vector<std::pair<std::string, std::string>> env_ov;
+        bool has_mmproj = false;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            vram_cv_.wait(lk, [&]() {
+                return stop_bg_.load() || vram_estimate_request_seq_ != last_handled_seq;
+            });
+            if (stop_bg_.load()) {
+                return;
+            }
+            my_seq           = vram_estimate_request_seq_;
+            last_handled_seq = my_seq;
+            my_fp            = vram_estimate_target_fp_;
+
+            const std::string eff = effective_engine_locked(cfg_);
+            if (eff != "valinor-native" || cfg_.model_path.empty()) {
+                continue;
+            }
+            auto el = evaluate_native_eligibility_locked(cfg_);
+            if (!el.binary_present) {
+                continue;
+            }
+            exe_path   = el.native_exe_path;
+            rocm_dir   = rocm_detected_dir_;
+            has_mmproj = (!cfg_.mmproj_path.empty() && cfg_.mmproj_path != "__model_default__");
+
+            base_args.push_back("--valinor-auto-dry-run");
+            base_args.push_back("--json");
+            base_args.push_back("-m");
+            base_args.push_back(cfg_.model_path);
+            if (!cfg_.draft_path.empty() && cfg_.draft_path != "__model_default__") {
+                base_args.push_back("-md");
+                base_args.push_back(cfg_.draft_path);
+            }
+            if (has_mmproj) {
+                base_args.push_back("--mmproj");
+                base_args.push_back(cfg_.mmproj_path);
+                if (cfg_.mmproj_lazy_gpu == "on") {
+                    base_args.push_back("--mmproj-lazy-gpu");
+                } else if (cfg_.mmproj_lazy_gpu == "off") {
+                    base_args.push_back("--no-mmproj-lazy-gpu");
+                }
+            }
+            if (!cfg_.autopilot) {
+                base_args.push_back("--valinor-auto");
+                base_args.push_back("off");
+            }
+            if (cfg_.n_ctx > 0) {
+                base_args.push_back("-c");
+                base_args.push_back(std::to_string(cfg_.n_ctx));
+            }
+            if (!cfg_.autopilot) {
+                std::string ctk = "q8", ctv = "q4";
+                if (cfg_.kv_preset == "q8_0 / q8_0") { ctk = "q8"; ctv = "q8"; }
+                else if (cfg_.kv_preset == "f16 / f16") { ctk = "f16"; ctv = "f16"; }
+                base_args.push_back("-ctk"); base_args.push_back(ctk);
+                base_args.push_back("-ctv"); base_args.push_back(ctv);
+            } else if (cfg_.kv_preset == "q8_0 / q8_0") {
+                base_args.push_back("-ctk"); base_args.push_back("q8");
+                base_args.push_back("-ctv"); base_args.push_back("q8");
+            } else if (cfg_.kv_preset == "f16 / f16") {
+                base_args.push_back("-ctk"); base_args.push_back("f16");
+                base_args.push_back("-ctv"); base_args.push_back("f16");
+            }
+            if (cfg_.topology == 1) {
+                base_args.push_back("--tp"); base_args.push_back("1");
+                env_ov.push_back({ "VALINOR_TP", "0" });
+            } else if (cfg_.topology == 2) {
+                base_args.push_back("--tp"); base_args.push_back("2");
+                env_ov.push_back({ "VALINOR_TP", "1" });
+            } else if (cfg_.topology == 3) {
+                base_args.push_back("--tp-same-gpu"); base_args.push_back("2");
+            }
+            if (cfg_.parallel > 0) {
+                base_args.push_back("-np");
+                base_args.push_back(std::to_string(cfg_.parallel));
+            }
+            if (cfg_.cache_disk_mib <= 0) {
+                base_args.push_back("--no-cache-disk");
+            } else {
+                base_args.push_back("--cache-disk");
+                base_args.push_back(std::to_string(cfg_.cache_disk_mib));
+            }
+            // Forward recognized VRAM/streaming flags from extra_args so dry-run stays accurate
+            if (!cfg_.extra_args.empty()) {
+                std::vector<std::string> extra;
+                split_extra_args(cfg_.extra_args, extra);
+                for (size_t i = 0; i < extra.size(); ++i) {
+                    const std::string & tok = extra[i];
+                    if (tok == "--dense-host-stream" || tok == "--no-dense-host-stream" ||
+                        tok == "--host-embed" || tok == "--no-host-embed" ||
+                        tok == "--host-drafter-fc" || tok == "--no-host-drafter-fc" ||
+                        tok == "--ubatch-fit-nkv" || tok == "--no-ubatch-fit-nkv" ||
+                        tok == "--spec-skip-prefill-taps" || tok == "--no-spec-skip-prefill-taps") {
+                        base_args.push_back(tok);
+                    } else if ((tok == "--overflow-ffn-layers" || tok == "--spec-prefill-evict") && i + 1 < extra.size()) {
+                        base_args.push_back(tok);
+                        base_args.push_back(extra[++i]);
+                    }
+                }
+            }
+        }
+
+        // Execute dry-run outside mutex! Try with --ignore-busy first (supported by Track 1),
+        // then retry without --ignore-busy for backwards compatibility with older valinor-server binaries.
+        auto try_dry_run = [&](bool with_ignore_busy, ValinorVramEstimate & parsed_out) -> bool {
+            std::vector<std::string> run_args = base_args;
+            if (with_ignore_busy) {
+                run_args.push_back("--ignore-busy");
+            }
+            std::string out_str;
+            int rc = -1;
+            if (!run_capture_process(exe_path, run_args, env_ov, rocm_dir, 6000, out_str, rc)) {
+                return false;
+            }
+            if (rc != 0 || out_str.empty()) {
+                return false;
+            }
+            const size_t lb = out_str.find('{');
+            const size_t rb = out_str.rfind('}');
+            if (lb == std::string::npos || rb == std::string::npos || rb < lb) {
+                return false;
+            }
+            try {
+                json dj = json::parse(out_str.substr(lb, rb - lb + 1));
+                return valinor_parse_native_dry_run_vram_estimate(dj, has_mmproj, parsed_out);
+            } catch (...) {
+                return false;
+            }
+        };
+
+        ValinorVramEstimate est;
+        bool ok = try_dry_run(/*with_ignore_busy=*/true, est);
+        if (!ok && !stop_bg_.load()) {
+            ok = try_dry_run(/*with_ignore_busy=*/false, est);
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_bg_.load()) return;
+        if (vram_estimate_request_seq_ != my_seq || vram_estimate_target_fp_ != my_fp) {
+            continue; // newer config arrived while dry-run was running
+        }
+        if (ok) {
+            est.fingerprint = my_fp;
+            est.pending     = false;
+            vram_estimate_  = std::move(est);
+        } else {
+            // Fallback cleanly to Classic math estimate so UI never sticks on "Updating…"
+            ValinorVramEstimate fb = compute_classic_vram_estimate_locked();
+            fb.fingerprint = my_fp;
+            fb.pending     = false;
+            vram_estimate_ = std::move(fb);
+        }
+        ++vram_estimate_revision_;
+    }
 }
 
 // ============================================================================
@@ -1861,128 +2952,162 @@ std::string ValinorLauncherCore::effective_engine_locked(const LauncherConfig & 
 // ============================================================================
 // Launch Spec & Hot-Reload Diff Engine
 // ============================================================================
+void valinor_append_native_launch_args(
+    const LauncherConfig & c,
+    bool enable_hot_reload,
+    const std::string & api_key_file,
+    bool use_memd,
+    const std::string & memd_socket,
+    std::vector<std::string> & args,
+    std::vector<std::pair<std::string, std::string>> & env_overrides) {
+    if (!c.model_path.empty()) {
+        args.push_back("-m");
+        args.push_back(c.model_path);
+    }
+    if (!c.draft_path.empty() && c.draft_path != "__model_default__") {
+        args.push_back("-md");
+        args.push_back(c.draft_path);
+        if (c.draft_nmax != "Auto" && !c.draft_nmax.empty()) {
+            int dn = std::atoi(c.draft_nmax.c_str());
+            if (dn > 0) {
+                args.push_back("--spec-draft-n-max");
+                args.push_back(std::to_string(std::min(dn, 15)));
+            }
+        }
+    }
+    if (!c.mmproj_path.empty() && c.mmproj_path != "__model_default__") {
+        args.push_back("--mmproj");
+        args.push_back(c.mmproj_path);
+        if (c.mmproj_lazy_gpu == "on") {
+            args.push_back("--mmproj-lazy-gpu");
+        } else if (c.mmproj_lazy_gpu == "off") {
+            args.push_back("--no-mmproj-lazy-gpu");
+        }
+        // "auto": omit both flags so Valinor Native Autopilot picks lazy on tight VRAM
+        // (and never forces eager --no-mmproj-lazy-gpu unless user explicitly selects "off").
+    }
+    if (!c.autopilot) {
+        args.push_back("--valinor-auto");
+        args.push_back("off");
+    }
+    if (c.n_ctx > 0) {
+        args.push_back("-c");
+        args.push_back(std::to_string(c.n_ctx));
+    }
+    if (c.cache_disk_mib <= 0) {
+        args.push_back("--no-cache-disk");
+    } else {
+        args.push_back("--cache-disk");
+        args.push_back(std::to_string(c.cache_disk_mib));
+    }
+    // H3: Do NOT unconditionally force -ctk q8 -ctv q4 when Autopilot is enabled and
+    // kv_preset is still at the Classic default ("q8_0 / q4_0" / "Auto"); let Native
+    // Autopilot select f16/f16 on 20+ GiB GPUs and q8/q4 on tight 16 GiB GPUs!
+    if (!c.autopilot) {
+        std::string ctk = "q8", ctv = "q4";
+        if (c.kv_preset == "q8_0 / q8_0") { ctk = "q8"; ctv = "q8"; }
+        else if (c.kv_preset == "f16 / f16") { ctk = "f16"; ctv = "f16"; }
+        args.push_back("-ctk"); args.push_back(ctk);
+        args.push_back("-ctv"); args.push_back(ctv);
+    } else if (c.kv_preset == "q8_0 / q8_0") {
+        args.push_back("-ctk"); args.push_back("q8");
+        args.push_back("-ctv"); args.push_back("q8");
+    } else if (c.kv_preset == "f16 / f16") {
+        args.push_back("-ctk"); args.push_back("f16");
+        args.push_back("-ctv"); args.push_back("f16");
+    }
+
+    if (c.parallel > 0) {
+        args.push_back("-np");
+        args.push_back(std::to_string(c.parallel));
+    }
+    if (c.env_disable_graphs == "1") {
+        args.push_back("--no-graphs");
+    }
+    if (c.topology == 1) {
+        args.push_back("--tp");
+        args.push_back("1");
+    } else if (c.topology == 2) {
+        args.push_back("--tp");
+        args.push_back("2");
+    } else if (c.topology == 3) {
+        args.push_back("--tp-same-gpu");
+        args.push_back("2");
+    }
+    if (c.decode_deadline_ms >= 0) {
+        args.push_back("--decode-deadline-ms");
+        args.push_back(std::to_string(c.decode_deadline_ms));
+    }
+    if (!c.loop_adapter_path.empty()) {
+        args.push_back("--loop-adapter");
+        args.push_back(c.loop_adapter_path);
+    }
+    if (c.loop_count >= 1) {
+        args.push_back("--loop-count");
+        args.push_back(std::to_string(c.loop_count));
+    }
+    if (c.loop_start >= 0) {
+        args.push_back("--loop-start");
+        args.push_back(std::to_string(c.loop_start));
+    }
+    if (c.loop_end > 0) {
+        args.push_back("--loop-end");
+        args.push_back(std::to_string(c.loop_end));
+    }
+    if (c.loop_kv_mode == "shared" || c.loop_kv_mode == "per_iter") {
+        args.push_back("--loop-kv-mode");
+        args.push_back(c.loop_kv_mode);
+    }
+    if (c.idle_unload_sec > 0) {
+        args.push_back("--idle-unload-sec");
+        args.push_back(std::to_string(c.idle_unload_sec));
+    }
+
+    args.push_back("--host");
+    args.push_back(c.host.empty() ? "127.0.0.1" : c.host);
+    args.push_back("--port");
+    args.push_back(std::to_string(c.port > 0 ? c.port : 18480));
+    if (!api_key_file.empty()) {
+        args.push_back("--api-key-file");
+        args.push_back(api_key_file);
+    }
+
+    if (enable_hot_reload) {
+        args.push_back("--enable-dev-reconfigure");
+        env_overrides.push_back({ "VALINOR_DEV_RECONFIGURE", "1" });
+    }
+    if (c.topology == 1) {
+        env_overrides.push_back({ "VALINOR_TP", "0" });
+    } else if (c.topology == 2) {
+        env_overrides.push_back({ "VALINOR_TP", "1" });
+    }
+#if !defined(_WIN32)
+    if (use_memd && !memd_socket.empty()) {
+        env_overrides.push_back({ "VALINOR_MEMD_SOCK", memd_socket });
+    }
+#else
+    (void) use_memd;
+    (void) memd_socket;
+#endif
+    if (!c.extra_args.empty()) {
+        split_extra_args(c.extra_args, args);
+    }
+}
+
 LaunchSpec ValinorLauncherCore::build_launch_spec_locked(const LauncherConfig & c) const {
     LaunchSpec spec;
     const std::string eff_engine = effective_engine_locked(c);
     if (eff_engine == "valinor-native") {
         auto el = evaluate_native_eligibility_locked(c);
         spec.server_exe = el.native_exe_path;
-
-        if (!c.model_path.empty()) {
-            spec.args.push_back("-m");
-            spec.args.push_back(c.model_path);
-        }
-        if (!c.draft_path.empty() && c.draft_path != "__model_default__") {
-            spec.args.push_back("-md");
-            spec.args.push_back(c.draft_path);
-            if (c.draft_nmax != "Auto" && !c.draft_nmax.empty()) {
-                int dn = std::atoi(c.draft_nmax.c_str());
-                if (dn > 0) {
-                    spec.args.push_back("--spec-draft-n-max");
-                    spec.args.push_back(std::to_string(std::min(dn, 15)));
-                }
-            }
-        }
-        if (!c.mmproj_path.empty() && c.mmproj_path != "__model_default__") {
-            spec.args.push_back("--mmproj");
-            spec.args.push_back(c.mmproj_path);
-            if (c.mmproj_lazy_gpu == "off") {
-                spec.args.push_back("--no-mmproj-lazy-gpu");
-            } else {
-                spec.args.push_back("--mmproj-lazy-gpu");
-            }
-        }
-        if (!c.autopilot) {
-            spec.args.push_back("--valinor-auto");
-            spec.args.push_back("off");
-        }
-        if (c.n_ctx > 0) {
-            spec.args.push_back("-c");
-            spec.args.push_back(std::to_string(c.n_ctx));
-        }
-        // H3: Do NOT unconditionally force -ctk q8 -ctv q4 when Autopilot is enabled and
-        // kv_preset is still at the Classic default ("q8_0 / q4_0" / "Auto"); let Native
-        // Autopilot select f16/f16 on 20+ GiB GPUs and q8/q4 on tight 16 GiB GPUs!
-        if (!c.autopilot) {
-            std::string ctk = "q8", ctv = "q4";
-            if (c.kv_preset == "q8_0 / q8_0") { ctk = "q8"; ctv = "q8"; }
-            else if (c.kv_preset == "f16 / f16") { ctk = "f16"; ctv = "f16"; }
-            spec.args.push_back("-ctk"); spec.args.push_back(ctk);
-            spec.args.push_back("-ctv"); spec.args.push_back(ctv);
-        } else if (c.kv_preset == "q8_0 / q8_0") {
-            spec.args.push_back("-ctk"); spec.args.push_back("q8");
-            spec.args.push_back("-ctv"); spec.args.push_back("q8");
-        } else if (c.kv_preset == "f16 / f16") {
-            spec.args.push_back("-ctk"); spec.args.push_back("f16");
-            spec.args.push_back("-ctv"); spec.args.push_back("f16");
-        }
-
-        if (c.env_disable_graphs == "1") {
-            spec.args.push_back("--no-graphs");
-        }
-        if (c.topology == 1) {
-            spec.args.push_back("--tp");
-            spec.args.push_back("1");
-        } else if (c.topology == 2) {
-            spec.args.push_back("--tp");
-            spec.args.push_back("2");
-        } else if (c.topology == 3) {
-            spec.args.push_back("--tp-same-gpu");
-            spec.args.push_back("2");
-        }
-        if (c.decode_deadline_ms >= 0) {
-            spec.args.push_back("--decode-deadline-ms");
-            spec.args.push_back(std::to_string(c.decode_deadline_ms));
-        }
-        if (!c.loop_adapter_path.empty()) {
-            spec.args.push_back("--loop-adapter");
-            spec.args.push_back(c.loop_adapter_path);
-        }
-        if (c.loop_count >= 1) {
-            spec.args.push_back("--loop-count");
-            spec.args.push_back(std::to_string(c.loop_count));
-        }
-        if (c.loop_start >= 0) {
-            spec.args.push_back("--loop-start");
-            spec.args.push_back(std::to_string(c.loop_start));
-        }
-        if (c.loop_end > 0) {
-            spec.args.push_back("--loop-end");
-            spec.args.push_back(std::to_string(c.loop_end));
-        }
-        if (c.loop_kv_mode == "shared" || c.loop_kv_mode == "per_iter") {
-            spec.args.push_back("--loop-kv-mode");
-            spec.args.push_back(c.loop_kv_mode);
-        }
-        if (c.idle_unload_sec > 0) {
-            spec.args.push_back("--idle-unload-sec");
-            spec.args.push_back(std::to_string(c.idle_unload_sec));
-        }
-
-        spec.args.push_back("--host");
-        spec.args.push_back(c.host.empty() ? "127.0.0.1" : c.host);
-        spec.args.push_back("--port");
-        spec.args.push_back(std::to_string(c.port > 0 ? c.port : 18480));
-        spec.args.push_back("--api-key-file");
-        spec.args.push_back(get_active_api_key_file_path().u8string());
-
-        if (settings_.enable_hot_reload) {
-            spec.args.push_back("--enable-dev-reconfigure");
-            spec.env_overrides.push_back({ "VALINOR_DEV_RECONFIGURE", "1" });
-        }
-        if (c.topology == 1) {
-            spec.env_overrides.push_back({ "VALINOR_TP", "0" });
-        } else if (c.topology == 2) {
-            spec.env_overrides.push_back({ "VALINOR_TP", "1" });
-        }
-#if !defined(_WIN32)
-        if (settings_.use_memd && !settings_.memd_socket.empty()) {
-            spec.env_overrides.push_back({ "VALINOR_MEMD_SOCK", settings_.memd_socket });
-        }
-#endif
-        if (!c.extra_args.empty()) {
-            split_extra_args(c.extra_args, spec.args);
-        }
+        valinor_append_native_launch_args(
+            c,
+            settings_.enable_hot_reload,
+            get_active_api_key_file_path().u8string(),
+            settings_.use_memd,
+            settings_.memd_socket,
+            spec.args,
+            spec.env_overrides);
         return spec;
     }
 
@@ -2197,6 +3322,7 @@ ConfigDiffSummary ValinorLauncherCore::compute_diff_locked() const {
     chk_cold("Autopilot",         a.autopilot != b.autopilot);
     chk_cold("PLE in RAM",        a.ple_ram != b.ple_ram);
     chk_cold("Context (-c)",      a.n_ctx != b.n_ctx);
+    chk_cold("KV Disk Cache",     a.cache_disk_mib != b.cache_disk_mib);
     chk_cold("Cache RAM",         a.cache_ram != b.cache_ram);
     chk_cold("KV Cache",          a.kv_preset != b.kv_preset);
     chk_cold("Topology",          a.topology != b.topology);
@@ -2834,6 +3960,7 @@ json ValinorLauncherCore::update_config(const json & patch, bool recompute_plan,
     if (recompute_plan) {
         recompute_plan_locked(auto_overwrite);
     }
+    schedule_vram_estimate_locked();
     save_persisted_state();
     return get_full_state_json_unlocked();
 }
@@ -2842,6 +3969,7 @@ json ValinorLauncherCore::reset_safe_defaults() {
     std::lock_guard<std::mutex> lk(mu_);
     cfg_.autopilot            = true;
     cfg_.ple_ram              = 0;
+    cfg_.cache_disk_mib       = 16384;
     cfg_.topology             = 0;
     cfg_.kv_preset            = "q8_0 / q4_0";
     cfg_.draft_nmax           = "Auto";
@@ -2881,6 +4009,7 @@ json ValinorLauncherCore::reset_safe_defaults() {
     cfg_.env_wres_fuse        = "auto";
     cfg_.env_moe_shadow_patch = "auto";
     recompute_plan_locked(true);
+    schedule_vram_estimate_locked();
     save_persisted_state();
     return get_full_state_json_unlocked();
 }
@@ -2918,6 +4047,7 @@ json ValinorLauncherCore::update_settings(const json & patch) {
             probe_rocm_locked(settings_.rocm_dir);
             recompute_plan_locked(false);
         }
+        schedule_vram_estimate_locked();
         save_persisted_state();
     }
     if (need_rescan) {
@@ -2966,6 +4096,7 @@ json ValinorLauncherCore::load_profile(const std::string & raw_name) {
                 active_profile_ = pn;
                 current_model_caps_ = cfg_.model_path.empty() ? ValinorModelCaps{} : valinor_inspect_gguf_file(cfg_.model_path);
                 recompute_plan_locked(false);
+                schedule_vram_estimate_locked();
                 save_persisted_state();
                 return json { { "ok", true }, { "state", get_full_state_json_unlocked() }, { "models", get_models_json_unlocked() } };
             }
@@ -3323,22 +4454,36 @@ bool ValinorLauncherCore::run_health_probe_self_test(
                s.value("active_loop_count", 0) == 2;
     }, 3500);
 
-    // Stage 2: mock unified /api/snapshot reports slot 0 in "decode" -> must transition to "Decoding"
+    // Stage 2: mock unified /api/snapshot reports slot 0 in "decode" -> must transition to "Decoding",
+    // populate active_requests AND surface current_pp_tps from decode snapshot!
     stage.store(2);
     const bool stage2_ok = wait_until([&]() {
         const json t = core.get_telemetry_json();
         return t.value("phase", "") == "Decoding" &&
                t.contains("inference") &&
-               t["inference"].value("live_gen_tokens", 0) == 37;
+               t["inference"].value("live_gen_tokens", 0) == 37 &&
+               t["inference"].value("current_pp_tps", 0.0) > 1700.0 &&
+               t.contains("active_requests") && t["active_requests"].is_array() &&
+               t["active_requests"].size() == 1;
     }, 3500);
 
-    // Stage 3: mock unified /api/snapshot returns slot 0 to "idle" -> must return to "Ready (Idle)"
+    // Stage 3: mock unified /api/snapshot returns slot 0 to "idle" + /api/requests returns completed task ->
+    // must return to "Ready (Idle)", clear active_requests, populate recent_requests and draft stats!
     stage.store(3);
     const bool stage3_ok = wait_until([&]() {
         const json t = core.get_telemetry_json();
         return t.value("phase", "") == "Ready (Idle)" &&
                t.contains("inference") &&
-               !t["inference"].value("is_live_tg", true);
+               !t["inference"].value("is_live_tg", true) &&
+               t["inference"].value("has_draft_stats", false) &&
+               t["inference"].value("last_draft_acc_pct", 0.0) > 74.9 &&
+               t["inference"].value("last_draft_acc_pct", 0.0) <= 100.0 &&
+               t["inference"].value("last_draft_mean_len", 0.0) > 3.4 &&
+               t.contains("active_requests") && t["active_requests"].is_array() &&
+               t["active_requests"].empty() &&
+               t.contains("recent_requests") && t["recent_requests"].is_array() &&
+               t["recent_requests"].size() == 1 &&
+               t["recent_requests"][0].value("pp_tps", 0.0) > 1700.0;
     }, 3500);
 
     core.stop_bg_.store(true);
@@ -3377,6 +4522,10 @@ json ValinorLauncherCore::rescan_local_models() {
         local_files_ = std::move(scanned);
         models_scanning_ = false;
         models_revision_++;
+        if (!cfg_.model_path.empty() && !vram_estimate_.pending && vram_estimate_.weights_mib == 0) {
+            vram_estimate_.fingerprint.clear();
+            schedule_vram_estimate_locked();
+        }
     }
     return get_models_json();
 }
@@ -3386,6 +4535,7 @@ json ValinorLauncherCore::set_rocm_dir(const std::string & dir) {
     settings_.rocm_dir = dir;
     bool ok = probe_rocm_locked(dir);
     recompute_plan_locked(false);
+    schedule_vram_estimate_locked();
     save_persisted_state();
     return json {
         { "ok", ok },
@@ -3400,6 +4550,7 @@ json ValinorLauncherCore::recheck_rocm() {
     std::lock_guard<std::mutex> lk(mu_);
     bool ok = probe_rocm_locked(settings_.rocm_dir);
     recompute_plan_locked(false);
+    schedule_vram_estimate_locked();
     return json {
         { "ok", ok },
         { "rocm_available", rocm_available_ },
@@ -3597,6 +4748,8 @@ json ValinorLauncherCore::get_full_state_json_unlocked() const {
         } },
         { "hw_banner",      format_hw_banner_locked() },
         { "plan_summary",   format_plan_summary_locked() },
+        { "vram_estimate",  valinor_vram_estimate_to_json(vram_estimate_) },
+        { "vram_estimate_revision", vram_estimate_revision_ },
         { "plan_has_ple",   current_plan_.has_ple || current_model_caps_.has_ple_hint },
         { "server_running", server_running_.load() },
         { "phase",          valinor_phase_label(log_state_.phase) },
@@ -3716,6 +4869,8 @@ json ValinorLauncherCore::get_telemetry_json() {
         { "last_error",      log_state_.last_error },
         { "models_revision", models_revision_ },
         { "models_scanning", models_scanning_ },
+        { "vram_estimate",   valinor_vram_estimate_to_json(vram_estimate_) },
+        { "vram_estimate_revision", vram_estimate_revision_ },
         { "inference", {
             { "current_pp_tps",      log_state_.current_pp_tps },
             { "current_tg_tps",      log_state_.current_tg_tps },
@@ -3904,4 +5059,11 @@ json ValinorLauncherCore::get_cli_preview_json() {
         oss << " " << quote_cli_arg(a);
     }
     return json { { "cli", oss.str() }, { "server_exe", spec.server_exe }, { "args", spec.args } };
+}
+
+json ValinorLauncherCore::get_vram_estimate_json() {
+    std::lock_guard<std::mutex> lk(mu_);
+    json j = valinor_vram_estimate_to_json(vram_estimate_);
+    j["revision"] = vram_estimate_revision_;
+    return j;
 }

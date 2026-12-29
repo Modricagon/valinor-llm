@@ -45,6 +45,16 @@ window.VALINOR_TOOLTIPS = {
     eli5: "How much conversation, code, or documents the AI can 'remember' at once. Bigger memory uses more VRAM/RAM.",
     good: "65K–131K for 16–20 GiB GPUs; 262K–512K+ for coding agents or dual-GPU / Host Sparse KV setups."
   },
+  cache_disk: {
+    title: "Smart KV Disk Cache (--cache-disk · Valinor Native)",
+    eli5: "Keeps your active chat turns in fast VRAM and system RAM (zero SSD thrash while chatting), and only persists promoted system prompts, RAM evictions, and clean shutdown checkpoints to SSD so huge conversations resume instantly across restarts.",
+    good: "16 GiB (Default) on Valinor Native for instant multi-chat resumes and zero cold-start reprefill; choose Off (0) to disable all disk offload."
+  },
+  vram_estimate: {
+    title: "Pre-Load Estimated VRAM",
+    eli5: "Calculates how much graphics memory (weights, KV cache, compute scratch, drafter/pool, and vision projector) your selected configuration will reserve on GPU 0 before you click Start Server.",
+    good: "Spotting tight 16 GiB fits, host-streamed FFN layers, or oversized context windows before loading a model."
+  },
   cache_ram: {
     title: "Prompt Cache RAM (--cache-ram)",
     eli5: "Saves recent conversations in system RAM so when you switch chats and come back, the AI doesn't have to re-read the whole history from scratch.",

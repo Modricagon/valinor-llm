@@ -49,8 +49,10 @@ struct CompletedRequestRecord {
     uint32_t          gen_n             = 0u;
     double            gen_ms            = 0.0;
     bool              has_gen_timing    = false;
-    uint64_t          draft_generated   = 0u;
-    uint64_t          draft_accepted    = 0u;
+    uint64_t          draft_generated      = 0u; // Proposed draft tokens (excluding anchor/bonus)
+    uint64_t          draft_accepted       = 0u; // Accepted draft tokens (<= draft_generated)
+    uint64_t          draft_steps          = 0u; // Speculative verification steps
+    uint64_t          draft_emitted_tokens = 0u; // Total emitted tokens across speculative steps (incl. bonus)
     uint64_t          expert_hits       = 0u;
     uint64_t          expert_probes     = 0u;
     uint32_t          n_tokens          = 0u;
@@ -183,6 +185,7 @@ private:
     int64_t                                 last_hist_sec_ = 0;
     std::deque<double>                      hist_prefill_;
     std::deque<double>                      hist_decode_;
+    double                                  pending_prefill_pulse_ = 0.0;
     double                                  last_hw_poll_s_ = -1.0;
     core::HardwareSnapshot                  last_hw_{};
     std::deque<CompletedRequestRecord>      requests_;

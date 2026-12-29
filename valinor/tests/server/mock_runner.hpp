@@ -321,73 +321,88 @@ public:
             return core::Status::Error(ec, "mock prefill error");
         }
 
+        const auto t_pre_start =
+            req.on_prefill_progress ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const uint32_t delay = step_delay_ms_.load(std::memory_order_acquire);
         if (delay > 0u) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay));
         }
 
-        std::lock_guard<std::mutex> lk(mu_);
-        seq_cursors_[req.seq_id] = 0u;
-        seq_lens_[req.seq_id]    = static_cast<uint32_t>(req.tokens.size());
-        seq_tokens_[req.seq_id].assign(req.tokens.begin(), req.tokens.end());
-
-        // Compute multi-turn prefix reuse against vram_prefixes_ (at 16-token block granularity)
         uint32_t matched = 0u;
-        if (req.use_prefix_cache) {
-            matched = match_vram_prefix_locked(req.tokens);
-            if (matched > 0u) {
-                ++prompt_cache_hits_;
-                prefix_reused_total_ += matched;
-            }
-        }
-        if (req.use_prefix_cache && req.tokens.size() >= 16u) {
-            const size_t aligned = (req.tokens.size() / 16u) * 16u;
-            insert_vram_prefix_locked(req.tokens.subspan(0u, aligned), false);
-        }
-
-        const int32_t next_tok = pick_next_token_locked(req.seq_id, req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
-        build_logits_locked(next_tok, req.grammar_bitmask);
-
-        if (roofline_.is_enabled()) {
-            roofline_.record_sample(engine::bench::Phase::Gemm, 0.25, 1024ull * 1024ull);
-            roofline_.record_sample(engine::bench::Phase::Attention, 0.10, 256ull * 1024ull);
-        }
-
-        prefill_tokens_total_ += req.tokens.size();
-        kv_blocks_used_        = static_cast<uint32_t>((req.tokens.size() + 15u) / 16u);
-        last_prefilled_tokens.store(static_cast<uint32_t>(req.tokens.size()) - matched, std::memory_order_release);
-        last_prefix_matched.store(matched, std::memory_order_release);
-        last_prefill_capture_taps.store(req.capture_taps, std::memory_order_release);
-        uint32_t vis_toks = 0u;
-        for (const auto& sp : req.image_embeddings) {
-            vis_toks += sp.n_tokens;
-        }
-        last_image_embedding_spans.store(static_cast<uint32_t>(req.image_embeddings.size()), std::memory_order_release);
-        last_image_tokens_total.store(vis_toks, std::memory_order_release);
-
+        uint32_t uncached_new = 0u;
         engine::StepOutput out{};
-        out.prefix_matched_tokens = matched;
-        out.prefilled_tokens      = static_cast<uint32_t>(req.tokens.size()) - matched;
-        out.seq_len_after         = static_cast<uint32_t>(req.tokens.size());
-        out.next_token            = next_tok;
-        out.accepted_count        = 1u;
-        out.accepted_tokens[0]    = next_tok;
-        if (enable_fused_prefill_header_.load(std::memory_order_acquire) &&
-            !req.speculative_header_tokens.empty()) {
-            int32_t cur_t = next_tok;
-            for (size_t hi = 0u; hi < req.speculative_header_tokens.size() &&
-                                 out.accepted_count < engine::runtime::CoherentMailbox::kMaxAcceptedTokens; ++hi) {
-                if (cur_t != req.speculative_header_tokens[hi]) {
-                    break;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            seq_cursors_[req.seq_id]      = 0u;
+            seq_lens_[req.seq_id]         = static_cast<uint32_t>(req.tokens.size());
+            seq_tokens_[req.seq_id].assign(req.tokens.begin(), req.tokens.end());
+            seq_allow_prefix_[req.seq_id] = req.use_prefix_cache;
+
+            // Compute multi-turn prefix reuse against vram_prefixes_ (at 16-token block granularity)
+            if (req.use_prefix_cache) {
+                matched = match_vram_prefix_locked(req.tokens);
+                if (matched > 0u) {
+                    ++prompt_cache_hits_;
+                    prefix_reused_total_ += matched;
                 }
-                ++seq_lens_[req.seq_id];
-                out.seq_len_after = seq_lens_[req.seq_id];
-                cur_t = pick_next_token_locked(req.seq_id, req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
-                out.accepted_tokens[out.accepted_count++] = cur_t;
-                out.next_token = cur_t;
             }
+            uncached_new = static_cast<uint32_t>(req.tokens.size()) - matched;
+            if (req.use_prefix_cache && req.tokens.size() >= 16u) {
+                const size_t aligned = (req.tokens.size() / 16u) * 16u;
+                insert_vram_prefix_locked(req.tokens.subspan(0u, aligned), false);
+            }
+
+            const int32_t next_tok = pick_next_token_locked(req.seq_id, req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
+            build_logits_locked(next_tok, req.grammar_bitmask);
+
+            if (roofline_.is_enabled()) {
+                roofline_.record_sample(engine::bench::Phase::Gemm, 0.25, 1024ull * 1024ull);
+                roofline_.record_sample(engine::bench::Phase::Attention, 0.10, 256ull * 1024ull);
+            }
+
+            prefill_tokens_total_ += req.tokens.size();
+            kv_blocks_used_        = static_cast<uint32_t>((req.tokens.size() + 15u) / 16u);
+            last_prefilled_tokens.store(uncached_new, std::memory_order_release);
+            last_prefix_matched.store(matched, std::memory_order_release);
+            last_prefill_capture_taps.store(req.capture_taps, std::memory_order_release);
+            uint32_t vis_toks = 0u;
+            for (const auto& sp : req.image_embeddings) {
+                vis_toks += sp.n_tokens;
+            }
+            last_image_embedding_spans.store(static_cast<uint32_t>(req.image_embeddings.size()), std::memory_order_release);
+            last_image_tokens_total.store(vis_toks, std::memory_order_release);
+
+            out.prefix_matched_tokens = matched;
+            out.prefilled_tokens      = uncached_new;
+            out.seq_len_after         = static_cast<uint32_t>(req.tokens.size());
+            out.next_token            = next_tok;
+            out.accepted_count        = 1u;
+            out.accepted_tokens[0]    = next_tok;
+            if (enable_fused_prefill_header_.load(std::memory_order_acquire) &&
+                !req.speculative_header_tokens.empty()) {
+                int32_t cur_t = next_tok;
+                for (size_t hi = 0u; hi < req.speculative_header_tokens.size() &&
+                                     out.accepted_count < engine::runtime::CoherentMailbox::kMaxAcceptedTokens; ++hi) {
+                    if (cur_t != req.speculative_header_tokens[hi]) {
+                        break;
+                    }
+                    ++seq_lens_[req.seq_id];
+                    out.seq_len_after = seq_lens_[req.seq_id];
+                    cur_t = pick_next_token_locked(req.seq_id, req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
+                    out.accepted_tokens[out.accepted_count++] = cur_t;
+                    out.next_token = cur_t;
+                }
+            }
+            out.step_seq              = ++step_seq_;
         }
-        out.step_seq              = ++step_seq_;
+        if (req.on_prefill_progress) {
+            req.on_prefill_progress(matched, 0u, uncached_new, 0.0);
+            const double elapsed_ms = std::max(
+                0.01,
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_pre_start).count());
+            req.on_prefill_progress(matched, uncached_new, uncached_new, elapsed_ms);
+        }
         return out;
     }
 
@@ -561,12 +576,36 @@ public:
                 break;
             }
         }
+        const uint32_t proposed = (tree.n_nodes > 1u) ? (tree.n_nodes - 1u) : 0u;
+        const uint32_t accepted_draft =
+            (accepted > 1u) ? std::min<uint32_t>(accepted - 1u, proposed) : 0u;
         out.accepted_count = accepted;
         out.next_token     = (accepted > 0u) ? out.accepted_tokens[accepted - 1u] : spec_.eos_token_id;
         out.step_seq       = ++step_seq_;
         ++spec_steps_;
-        spec_accepted_tokens_ += accepted;
+        spec_accepted_tokens_       += accepted;
+        spec_drafted_tokens_        += proposed;
+        spec_accepted_draft_tokens_ += accepted_draft;
         ++decode_steps_total_;
+
+        // Sync committed tokens and register newly completed 16-token blocks in VRAM prefix cache!
+        auto& stoks = seq_tokens_[seq_id];
+        const size_t prev_blocks = stoks.size() / 16u;
+        for (uint32_t i = 0u; i < accepted; ++i) {
+            const int32_t slot = out.accepted_slots[i];
+            if (slot >= 0 && static_cast<uint32_t>(slot) < tree.n_nodes) {
+                stoks.push_back(tree.tokens[static_cast<size_t>(slot)]);
+            }
+        }
+        seq_lens_[seq_id] = static_cast<uint32_t>(stoks.size());
+        out.seq_len_after = seq_lens_[seq_id];
+        const bool allow_pc = (seq_allow_prefix_.find(seq_id) == seq_allow_prefix_.end())
+                                  ? true
+                                  : seq_allow_prefix_[seq_id];
+        if (allow_pc && (stoks.size() / 16u) > prev_blocks) {
+            const size_t aligned = (stoks.size() / 16u) * 16u;
+            insert_vram_prefix_locked(std::span<const int32_t>(stoks.data(), aligned), false);
+        }
         return out;
     }
 
@@ -645,8 +684,15 @@ public:
     }
 
     [[nodiscard]] core::Result<engine::kv::KvPrefixSnapshot> export_prefix_kv(
-        uint32_t /*seq_id*/,
+        uint32_t seq_id,
         std::span<const int32_t> tokens) override {
+        return export_prefix_kv_with_swa_floor(seq_id, tokens, 0u);
+    }
+
+    [[nodiscard]] core::Result<engine::kv::KvPrefixSnapshot> export_prefix_kv_with_swa_floor(
+        uint32_t /*seq_id*/,
+        std::span<const int32_t> tokens,
+        uint32_t min_swa_prefix_tokens) override {
         if (fail_export_prefix_.load(std::memory_order_acquire)) {
             return core::Status::Error(core::ErrorCode::IoError, "mock export_prefix_kv failure");
         }
@@ -669,8 +715,14 @@ public:
         snap.tokens.assign(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(aligned));
         snap.num_full_blocks       = static_cast<uint32_t>(aligned / 16u);
         if (kv_fp_.swa_window > 0u) {
-            const uint32_t first_tok =
+            uint32_t first_tok =
                 (aligned > kv_fp_.swa_window) ? static_cast<uint32_t>(aligned - kv_fp_.swa_window) : 0u;
+            if (min_swa_prefix_tokens > 0u && min_swa_prefix_tokens < aligned) {
+                const uint32_t min_aligned = (min_swa_prefix_tokens / 16u) * 16u;
+                const uint32_t prompt_first_tok =
+                    (min_aligned > kv_fp_.swa_window) ? (min_aligned - kv_fp_.swa_window) : 0u;
+                first_tok = std::min(first_tok, prompt_first_tok);
+            }
             snap.swa_start_logical_blk = first_tok / 16u;
             snap.num_swa_blocks        = snap.num_full_blocks - snap.swa_start_logical_blk;
         } else {
@@ -785,6 +837,8 @@ public:
         t.prefix_reused_tokens_total = prefix_reused_total_;
         t.spec_steps                 = spec_steps_;
         t.spec_accepted_tokens       = spec_accepted_tokens_;
+        t.spec_drafted_tokens        = spec_drafted_tokens_;
+        t.spec_accepted_draft_tokens = spec_accepted_draft_tokens_;
         if (kv_override_active_) {
             t.kv_blocks_used        = kv_used_override_;
             t.kv_blocks_total       = kv_total_override_;
@@ -939,6 +993,7 @@ private:
     std::unordered_map<uint32_t, size_t>               seq_cursors_;
     std::unordered_map<uint32_t, uint32_t>             seq_lens_;
     std::unordered_map<uint32_t, std::vector<int32_t>> seq_tokens_;
+    std::unordered_map<uint32_t, bool>                 seq_allow_prefix_;
     std::vector<std::pair<std::vector<int32_t>, bool>> vram_prefixes_;
     std::vector<std::pair<uint32_t, uint32_t>>         exported_prefix_snapshots_;
     engine::kv::KvCacheFingerprint                     kv_fp_{};
@@ -952,6 +1007,8 @@ private:
     uint64_t                              prefix_reused_total_        = 0u;
     uint64_t                              spec_steps_                 = 0u;
     uint64_t                              spec_accepted_tokens_       = 0u;
+    uint64_t                              spec_drafted_tokens_        = 0u;
+    uint64_t                              spec_accepted_draft_tokens_ = 0u;
     uint32_t                              kv_blocks_used_             = 0u;
     bool                                  kv_override_active_         = false;
     uint32_t                              kv_used_override_           = 0u;

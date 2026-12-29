@@ -786,12 +786,17 @@ TEST_CASE("WP1B.4 SystemPromptLearner: Shared-Prefix Promotion, max_pinned, JSON
         CHECK(learner.pinned_count() == 0u);
 
         // Conv 2: shares exact 256-tok prefix with Conv 1 -> PROMOTED TO PINNED!
+        // Issue #7b: observe_prompt marks dirty without writing inside TTFT; flush_if_dirty writes compact JSON!
         clk.advance_sec(10);
         auto d2 = learner.observe_prompt(conv2);
         CHECK(d2.should_promote_pin);
         CHECK(d2.promote_prefix_tokens == 256u);
         CHECK(learner.pinned_count() == 1u);
         CHECK(learner.tracked_count() == 1u);
+        CHECK(learner.is_dirty());
+        CHECK_FALSE(std::filesystem::exists(store_path));
+        REQUIRE(learner.flush_if_dirty().ok());
+        CHECK_FALSE(learner.is_dirty());
         CHECK(std::filesystem::exists(store_path));
 
         // Conv 3: hits pinned prefix!
@@ -2438,5 +2443,223 @@ TEST_CASE("M1C Hotfix: SWA tail-only pinning, multi-turn ancestor safety, pin he
             CHECK(standalone.unpin_oldest_unreferenced_prefix());
             CHECK(standalone.pinned_prefix_count() == 0u);
         }
+    }
+}
+
+TEST_CASE("Track 1 Issues #7a, #7b & #8: Tiered Zero-SSD-Storm Lifecycle, Ancestor Replacement, Import Guard & Compact Learner") {
+    using namespace valinor::engine::kv;
+    using namespace valinor::server;
+
+    // 1. Issue #7a: should_import_external_prefix 256-token gain guard (prevents 600ms H2D copy for +32 tok)
+    CHECK(should_import_external_prefix(0u, 32u));
+    CHECK_FALSE(should_import_external_prefix(0u, 0u));
+    CHECK_FALSE(should_import_external_prefix(30000u, 30000u));
+    CHECK_FALSE(should_import_external_prefix(30000u, 30032u));
+    CHECK_FALSE(should_import_external_prefix(30000u, 30255u));
+    CHECK(should_import_external_prefix(30000u, 30256u));
+    CHECK(should_import_external_prefix(30000u, 32000u));
+
+    // 2. Issue #7a: RadixPrefixTree::insert_prefix partial trailing block past SWA ring boundary
+    {
+        PagedKvConfig kcfg{};
+        kcfg.n_layers                = 2u;
+        kcfg.n_head_kv               = 2u;
+        kcfg.head_dim                = 64u;
+        kcfg.k_dtype                 = valinor::engine::kernels::KvDtype::F16;
+        kcfg.v_dtype                 = valinor::engine::kernels::KvDtype::F16;
+        kcfg.total_full_blocks       = 16u;
+        kcfg.total_swa_blocks        = 16u;
+        kcfg.swa_window              = 32u; // ring = 32/16 + 1 = 3 blocks
+        kcfg.layer_is_swa            = {false, true};
+        auto km_res = PagedKvManager::create(kcfg);
+        REQUIRE(km_res.ok());
+        auto& km = km_res.value();
+        RadixPrefixTree tree(&km);
+
+        // Allocate `ring` full blocks + 3 partial trailing tokens (= 16*ring + 3 => ring+1 allocated blocks > ring).
+        // Block 0's SWA slot (0 % ring) has been overwritten by partial trailing block `ring`!
+        const uint32_t ring = km.config().swa_ring_blocks();
+        REQUIRE(ring >= 2u);
+        const auto toks_over = make_token_vec(9000, ring * 16u + 3u);
+        auto al = km.allocate_slots(1u, static_cast<uint32_t>(toks_over.size()));
+        REQUIRE(al.ok());
+        REQUIRE(tree.insert_prefix(toks_over, km.full_block_table(1u), km.swa_block_table(1u)).ok());
+        // Querying ring*16 + 1 tokens (matches `ring` complete blocks; SWA window 32 needs only the last 2 blocks intact!)
+        auto m_full = tree.match_prefix(std::span<const int32_t>(toks_over.data(), ring * 16u + 1u));
+        CHECK(m_full.matched_tokens == ring * 16u);
+        CHECK(m_full.swa_tail_valid);
+        // Querying 17 tokens (needs block 0's SWA slot which was overwritten by partial block `ring`!) -> swa_tail_valid MUST be false!
+        auto m17 = tree.match_prefix(std::span<const int32_t>(toks_over.data(), 17u));
+        CHECK(m17.matched_tokens == 16u);
+        CHECK_FALSE(m17.swa_tail_valid);
+    }
+
+    // 3. Issue #8: RamKvCachePool strict-extension in-place replacement + genuine displacement spillover
+    const auto fp = make_test_fp(1u, 0u, valinor::engine::kernels::KvDtype::F16, valinor::engine::kernels::KvDtype::F16, "t1-tiered");
+    {
+        auto t1 = make_token_vec(100, 32u);
+        auto t2 = t1;
+        for (int32_t i = 0; i < 32; ++i) t2.push_back(200 + i);
+        auto t3 = t2;
+        for (int32_t i = 0; i < 32; ++i) t3.push_back(300 + i);
+        auto other_conv = make_token_vec(90000, 64u);
+
+        auto s1 = make_test_snap(fp, t1, 4096u);
+        auto s2 = make_test_snap(fp, t2, 4096u);
+        auto s3 = make_test_snap(fp, t3, 4096u);
+        auto s_other = make_test_snap(fp, other_conv, 4096u);
+        const uint64_t one_sz = s3.approx_memory_bytes();
+
+        // Budget fits ~1.5 snapshots -> replacing ancestors in-place must NEVER evict or spill!
+        RamKvCachePool pool(one_sz + one_sz / 2u, 0u, nullptr);
+        std::vector<KvPrefixSnapshot> evicted;
+        REQUIRE(pool.put(s1, /*pinned=*/false, &evicted));
+        CHECK(pool.entry_count() == 1u);
+        CHECK(evicted.empty());
+        CHECK(pool.evictions_total() == 0u);
+
+        REQUIRE(pool.put(s2, /*pinned=*/false, &evicted));
+        CHECK(pool.entry_count() == 1u);
+        CHECK_FALSE(pool.has_key(s1.prefix_key_hex()));
+        CHECK(pool.has_key(s2.prefix_key_hex()));
+        CHECK(evicted.empty());
+        CHECK(pool.evictions_total() == 0u);
+
+        REQUIRE(pool.put(s3, /*pinned=*/false, &evicted));
+        CHECK(pool.entry_count() == 1u);
+        CHECK_FALSE(pool.has_key(s2.prefix_key_hex()));
+        CHECK(pool.has_key(s3.prefix_key_hex()));
+        CHECK(evicted.empty());
+        CHECK(pool.evictions_total() == 0u);
+
+        // Inserting an UNRELATED conversation genuinely displaces s3 into `evicted`!
+        REQUIRE(pool.put(s_other, /*pinned=*/false, &evicted));
+        CHECK(pool.entry_count() == 1u);
+        CHECK(pool.has_key(s_other.prefix_key_hex()));
+        CHECK(pool.evictions_total() == 1u);
+        REQUIRE(evicted.size() == 1u);
+        CHECK(evicted[0].prefix_key_hex() == s3.prefix_key_hex());
+    }
+
+    // 4. Issue #8: ConversationCacheManager — ZERO disk writes across active turns; writes ONLY on pin, genuine RAM eviction, or detach/stop!
+    {
+        const auto dir = make_clean_temp_dir("t1_zero_ssd_storm");
+        auto t_pin = make_token_vec(500, 32u);
+        auto t_a1  = make_token_vec(1000, 32u);
+        auto t_a2  = t_a1;
+        for (int32_t i = 0; i < 32; ++i) t_a2.push_back(2000 + i);
+        auto t_a3  = t_a2;
+        for (int32_t i = 0; i < 32; ++i) t_a3.push_back(3000 + i);
+        auto t_b1  = make_token_vec(7000, 64u);
+
+        auto s_pin = make_test_snap(fp, t_pin, 4096u);
+        auto s_a1  = make_test_snap(fp, t_a1, 4096u);
+        auto s_a2  = make_test_snap(fp, t_a2, 4096u);
+        auto s_a3  = make_test_snap(fp, t_a3, 4096u);
+        auto s_b1  = make_test_snap(fp, t_b1, 4096u);
+
+        ConversationCacheConfig cfg{};
+        // Fits s_pin + ONE unpinned conversation (s_a3 OR s_b1), NOT both unpinned conversations!
+        cfg.ram_budget_bytes     = s_pin.approx_memory_bytes() + s_a3.approx_memory_bytes() + 512u;
+        cfg.ram_oom_margin_bytes = 0u;
+        cfg.disk_enabled         = true;
+        cfg.disk_budget_bytes    = 64ull * 1024ull * 1024ull;
+        cfg.disk_dir             = dir;
+        cfg.prompt_learn_enabled = false;
+
+        ConversationCacheManager cm(cfg);
+        REQUIRE(cm.initialize(fp).ok());
+        cm.start();
+
+        // 3 consecutive unpinned turns of Conv A -> 1 RAM entry (in-place replacement), ZERO disk writes!
+        cm.park_snapshot(s_a1, false);
+        cm.park_snapshot(s_a2, false);
+        cm.park_snapshot(s_a3, false);
+        REQUIRE(cm.flush_disk(5000u));
+        CHECK(cm.stats().ram_entries == 1u);
+        CHECK(cm.stats().disk_entries == 0u);
+        CHECK(cm.stats().disk_writes_bytes_total == 0u);
+
+        // Pinning a system prompt writes it ONCE to disk; re-parking same pinned key does NOT write again!
+        cm.park_snapshot(s_pin, true);
+        REQUIRE(cm.flush_disk(5000u));
+        CHECK(cm.stats().disk_entries == 1u);
+        const uint64_t bytes_after_pin = cm.stats().disk_writes_bytes_total;
+        CHECK(bytes_after_pin > 0u);
+        cm.park_snapshot(s_pin, true);
+        REQUIRE(cm.flush_disk(5000u));
+        CHECK(cm.stats().disk_writes_bytes_total == bytes_after_pin);
+
+        // Unrelated Conv B genuinely displaces Conv A from RAM -> Conv A spills to Disk!
+        cm.park_snapshot(s_b1, false);
+        REQUIRE(cm.flush_disk(5000u));
+        CHECK(cm.stats().ram_evictions_total == 1u);
+        CHECK(cm.stats().disk_entries == 2u); // s_pin + displaced s_a3
+
+        // detach_model() cleanly flushes remaining active RAM entry (s_b1) to Disk!
+        cm.detach_model();
+        CHECK(cm.stats().disk_entries == 3u); // s_pin + s_a3 + flushed s_b1
+        cm.stop();
+
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // 5. Issue #7b: SystemPromptLearner compact JSON (no dump(2)) & 60-second hit-tick throttle (0 writes in observe_prompt)
+    {
+        const auto dir        = make_clean_temp_dir("t1_compact_learner");
+        const auto store_path = dir / "learned-prefixes.json";
+        FakeClock clk;
+        PromptLearnerConfig lcfg{};
+        lcfg.enabled    = true;
+        lcfg.store_path = store_path;
+        lcfg.min_tokens = 32u;
+        lcfg.min_hits   = 2u;
+        lcfg.max_pinned = 4u;
+
+        SystemPromptLearner learner(lcfg, &clk);
+        REQUIRE(learner.load(fp).ok());
+
+        auto p1 = make_token_vec(4000, 32u); p1.push_back(1);
+        auto p2 = make_token_vec(4000, 32u); p2.push_back(2);
+        auto p3 = make_token_vec(4000, 32u); p3.push_back(3);
+
+        (void)learner.observe_prompt(p1);
+        CHECK_FALSE(learner.is_dirty());
+        CHECK_FALSE(std::filesystem::exists(store_path));
+
+        auto d2 = learner.observe_prompt(p2);
+        CHECK(d2.should_promote_pin);
+        CHECK(learner.is_dirty());
+        CHECK_FALSE(std::filesystem::exists(store_path)); // NEVER writes inside observe_prompt!
+
+        REQUIRE(learner.flush_if_dirty().ok());
+        CHECK_FALSE(learner.is_dirty());
+        REQUIRE(std::filesystem::exists(store_path));
+
+        // Verify compact JSON on disk (no pretty-print "\n  " indentation!)
+        valinor::core::RealFileSystem rfs;
+        auto raw = rfs.read_all(store_path);
+        REQUIRE(raw.ok());
+        const std::string text(reinterpret_cast<const char*>(raw.value().data()), raw.value().size());
+        CHECK(text.find('\n') == std::string::npos);
+        CHECK(text.find("  ") == std::string::npos);
+
+        // Hit within < 60s does NOT mark dirty (avoids unnecessary rewrites on every turn!)
+        clk.advance_sec(15);
+        auto d3 = learner.observe_prompt(p3);
+        CHECK(d3.matched_pinned_prefix);
+        CHECK_FALSE(learner.is_dirty());
+
+        // Hit after >= 60s marks dirty (still deferred until flush_if_dirty!)
+        clk.advance_sec(50);
+        auto d4 = learner.observe_prompt(p3);
+        CHECK(d4.matched_pinned_prefix);
+        CHECK(learner.is_dirty());
+        REQUIRE(learner.flush_if_dirty().ok());
+        CHECK_FALSE(learner.is_dirty());
+
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
     }
 }

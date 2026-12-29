@@ -176,11 +176,18 @@ RamKvCachePool::RamKvCachePool(
       oom_margin_bytes_(oom_margin_bytes),
       mem_probe_(mem_probe) {}
 
-bool RamKvCachePool::evict_one_lru_locked(bool allow_pinned) {
+bool RamKvCachePool::evict_one_lru_locked(
+    bool allow_pinned,
+    const std::vector<std::string>* skip_keys,
+    std::vector<engine::kv::KvPrefixSnapshot>* out_evicted) {
     auto victim = entries_.end();
     uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
         if (!allow_pinned && it->second.pinned) {
+            continue;
+        }
+        if (skip_keys != nullptr &&
+            std::find(skip_keys->begin(), skip_keys->end(), it->first) != skip_keys->end()) {
             continue;
         }
         if (it->second.lru_tick < oldest_tick) {
@@ -192,12 +199,18 @@ bool RamKvCachePool::evict_one_lru_locked(bool allow_pinned) {
         return false;
     }
     used_bytes_ -= victim->second.bytes;
+    if (out_evicted != nullptr && !victim->second.pinned) {
+        out_evicted->push_back(std::move(victim->second.snapshot));
+    }
     entries_.erase(victim);
     ++evictions_total_;
     return true;
 }
 
-bool RamKvCachePool::put(engine::kv::KvPrefixSnapshot snap, bool pinned) {
+bool RamKvCachePool::put(
+    engine::kv::KvPrefixSnapshot snap,
+    bool pinned,
+    std::vector<engine::kv::KvPrefixSnapshot>* out_evicted) {
     if (budget_bytes_ == 0u || !snap.validate().ok()) {
         return false;
     }
@@ -216,15 +229,37 @@ bool RamKvCachePool::put(engine::kv::KvPrefixSnapshot snap, bool pinned) {
         return true;
     }
 
-    // Live OS free-RAM OOM guard: proactively evict unpinned entries if free host RAM is tight!
+    // When inserting an unpinned snapshot that strictly extends an existing unpinned
+    // conversation prefix (same chat advancing Turn N -> Turn N+1), identify superseded
+    // ancestor entries to replace in-place (zero eviction churn & zero SSD spill!).
+    std::vector<std::string> ancestor_keys;
+    uint64_t                 ancestor_bytes = 0u;
+    if (!pinned) {
+        const auto& new_toks = snap.tokens;
+        for (const auto& [k, entry] : entries_) {
+            if (entry.pinned) {
+                continue;
+            }
+            const auto& old_toks = entry.snapshot.tokens;
+            if (!old_toks.empty() && old_toks.size() < new_toks.size() &&
+                std::memcmp(old_toks.data(), new_toks.data(), old_toks.size() * sizeof(int32_t)) == 0) {
+                ancestor_keys.push_back(k);
+                ancestor_bytes += entry.bytes;
+            }
+        }
+    }
+
+    const std::vector<std::string>* skip_ptr = ancestor_keys.empty() ? nullptr : &ancestor_keys;
+
+    // Live OS free-RAM OOM guard: proactively evict unrelated unpinned entries if free host RAM is tight!
     if (mem_probe_ != nullptr) {
         if (auto avail = mem_probe_->available_ram_bytes(); avail.has_value()) {
             const uint64_t required = oom_margin_bytes_ + (pinned ? 0u : entry_bytes);
-            if (*avail < required) {
-                uint64_t freed = 0u;
+            if ((*avail + ancestor_bytes) < required) {
+                uint64_t freed = ancestor_bytes;
                 while ((*avail + freed) < required) {
                     const uint64_t before = used_bytes_;
-                    if (!evict_one_lru_locked(/*allow_pinned=*/false)) {
+                    if (!evict_one_lru_locked(/*allow_pinned=*/false, skip_ptr, out_evicted)) {
                         break;
                     }
                     freed += (before - used_bytes_);
@@ -237,12 +272,21 @@ bool RamKvCachePool::put(engine::kv::KvPrefixSnapshot snap, bool pinned) {
         }
     }
 
-    // Enforce configured RAM budget via LRU eviction (pinned entries protected from unpinned traffic)
-    while (used_bytes_ > budget_bytes_ - entry_bytes) {
-        if (!evict_one_lru_locked(/*allow_pinned=*/false)) {
-            if (!pinned || !evict_one_lru_locked(/*allow_pinned=*/true)) {
+    // Enforce configured RAM budget via LRU eviction (pinned entries protected from unpinned traffic;
+    // superseded ancestors are accounted for and replaced in-place rather than evicted to disk).
+    while ((used_bytes_ - ancestor_bytes) > (budget_bytes_ - entry_bytes)) {
+        if (!evict_one_lru_locked(/*allow_pinned=*/false, skip_ptr, out_evicted)) {
+            if (!pinned || !evict_one_lru_locked(/*allow_pinned=*/true, skip_ptr, out_evicted)) {
                 return false;
             }
+        }
+    }
+
+    // Replace superseded same-conversation unpinned ancestors in-place
+    for (const auto& ak : ancestor_keys) {
+        if (auto ait = entries_.find(ak); ait != entries_.end()) {
+            used_bytes_ -= ait->second.bytes;
+            entries_.erase(ait);
         }
     }
 
@@ -304,6 +348,12 @@ bool RamKvCachePool::has_key(const std::string& key_hex) const {
     return entries_.find(key_hex) != entries_.end();
 }
 
+bool RamKvCachePool::is_key_pinned(const std::string& key_hex) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = entries_.find(key_hex);
+    return it != entries_.end() && it->second.pinned;
+}
+
 bool RamKvCachePool::set_pinned(const std::string& key_hex, bool pinned) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = entries_.find(key_hex);
@@ -319,6 +369,28 @@ void RamKvCachePool::clear() {
     std::lock_guard<std::mutex> lk(mu_);
     entries_.clear();
     used_bytes_ = 0u;
+}
+
+std::vector<std::pair<engine::kv::KvPrefixSnapshot, bool>> RamKvCachePool::export_entries_newest_first() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<const Entry*> ordered;
+    ordered.reserve(entries_.size());
+    for (const auto& [k, entry] : entries_) {
+        (void)k;
+        ordered.push_back(&entry);
+    }
+    std::sort(ordered.begin(), ordered.end(), [](const Entry* a, const Entry* b) {
+        if (a->pinned != b->pinned) {
+            return a->pinned > b->pinned;
+        }
+        return a->lru_tick > b->lru_tick;
+    });
+    std::vector<std::pair<engine::kv::KvPrefixSnapshot, bool>> out;
+    out.reserve(ordered.size());
+    for (const Entry* e : ordered) {
+        out.emplace_back(e->snapshot, e->pinned);
+    }
+    return out;
 }
 
 uint64_t RamKvCachePool::used_bytes() const noexcept {
@@ -862,6 +934,22 @@ bool DiskKvCacheStore::has_key(const std::string& key_hex) const {
     return false;
 }
 
+bool DiskKvCacheStore::is_key_pinned(const std::string& key_hex) const {
+    {
+        std::lock_guard<std::mutex> lk(index_mu_);
+        if (const auto it = index_.find(key_hex); it != index_.end()) {
+            return it->second.pinned;
+        }
+    }
+    std::lock_guard<std::mutex> qlk(queue_mu_);
+    for (const auto& pw : write_queue_) {
+        if (pw.key_hex == key_hex && pw.pinned) {
+            return true;
+        }
+    }
+    return false;
+}
+
 uint64_t DiskKvCacheStore::used_bytes() const noexcept {
     std::lock_guard<std::mutex> lk(index_mu_);
     return used_bytes_;
@@ -907,17 +995,23 @@ SystemPromptLearner::SystemPromptLearner(
     cfg_.history_cap = std::max<size_t>(cfg_.history_cap, 1u);
 }
 
+SystemPromptLearner::~SystemPromptLearner() {
+    (void)flush_if_dirty();
+}
+
 int64_t SystemPromptLearner::now_epoch_s() const {
     return epoch_sec_from_clock(clock_);
 }
 
 core::Status SystemPromptLearner::load(const engine::kv::KvCacheFingerprint& fp) {
     std::lock_guard<std::mutex> lk(mu_);
-    fp_      = fp;
-    fp_hash_ = fp.is_valid() ? fp.fingerprint_hash() : std::string{};
+    fp_          = fp;
+    fp_hash_     = fp.is_valid() ? fp.fingerprint_hash() : std::string{};
     records_.clear();
     other_records_.clear();
     recent_prompts_.clear();
+    dirty_       = false;
+    last_save_s_ = now_epoch_s();
 
     if (!cfg_.enabled || cfg_.store_path.empty()) {
         return core::Status::Ok();
@@ -1032,7 +1126,7 @@ PromptLearnDecision SystemPromptLearner::observe_prompt(
         }
     }
 
-    bool dirty = false;
+    bool structural_change = false;
     auto maybe_promote = [&](LearnedPrefixRecord& rec) {
         if (rec.hit_count >= cfg_.min_hits) {
             rec.pinned                = true;
@@ -1040,6 +1134,7 @@ PromptLearnDecision SystemPromptLearner::observe_prompt(
             dec.promote_prefix_tokens = rec.token_count;
             dec.prefix_key_hex        = rec.prefix_key_hex;
             enforce_max_pinned_locked(rec.prefix_key_hex, dec.unpinned_evictions);
+            structural_change         = true;
         }
     };
 
@@ -1055,14 +1150,13 @@ PromptLearnDecision SystemPromptLearner::observe_prompt(
         rec.hit_count         = init_hits;
         rec.last_seen_s       = now_s;
         auto [it, _]          = records_.emplace(key, std::move(rec));
-        dirty                 = true;
+        structural_change     = true;
         maybe_promote(it->second);
     };
 
     if (best_match != nullptr) {
         ++best_match->hit_count;
         best_match->last_seen_s = now_s;
-        dirty = true;
         if (best_match->pinned) {
             dec.matched_pinned_prefix = true;
             dec.prefix_key_hex        = best_match->prefix_key_hex;
@@ -1097,8 +1191,11 @@ PromptLearnDecision SystemPromptLearner::observe_prompt(
         recent_prompts_.pop_front();
     }
 
-    if (dirty && !cfg_.store_path.empty()) {
-        (void)save_locked();
+    // Defer disk persistence out of TTFT critical path! Mark dirty immediately on structural
+    // changes (new candidate / promotion / eviction), or at most once every 60s for hit ticks.
+    if (structural_change ||
+        (best_match != nullptr && (now_s - last_save_s_) >= kHitSaveThrottleSec)) {
+        dirty_ = true;
     }
     return dec;
 }
@@ -1147,15 +1244,33 @@ core::Status SystemPromptLearner::save_locked() const {
         {"version",  1},
         {"prefixes", std::move(arr)},
     };
-    const std::string text = root.dump(2);
-    return atomic_write_bytes(
+    const std::string text = root.dump();
+    auto st = atomic_write_bytes(
         cfg_.store_path,
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
+    if (st.ok()) {
+        dirty_       = false;
+        last_save_s_ = now_epoch_s();
+    }
+    return st;
 }
 
 core::Status SystemPromptLearner::save() const {
     std::lock_guard<std::mutex> lk(mu_);
     return save_locked();
+}
+
+core::Status SystemPromptLearner::flush_if_dirty() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!dirty_ || cfg_.store_path.empty()) {
+        return core::Status::Ok();
+    }
+    return save_locked();
+}
+
+bool SystemPromptLearner::is_dirty() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return dirty_;
 }
 
 uint64_t SystemPromptLearner::pinned_count() const noexcept {
@@ -1230,7 +1345,7 @@ core::Status ConversationCacheManager::initialize(const engine::kv::KvCacheFinge
 }
 
 void ConversationCacheManager::detach_model() {
-    (void)disk_store_.flush(cfg_.disk_flush_timeout_ms);
+    (void)flush_to_disk(cfg_.disk_flush_timeout_ms);
     ram_pool_.clear();
     prewarmed_count_.store(0u, std::memory_order_release);
     fp_          = {};
@@ -1242,11 +1357,46 @@ void ConversationCacheManager::start() {
 }
 
 void ConversationCacheManager::stop() {
+    if (initialized_) {
+        (void)flush_to_disk(cfg_.disk_flush_timeout_ms);
+    } else {
+        (void)learner_.flush_if_dirty();
+    }
     disk_store_.stop();
 }
 
 bool ConversationCacheManager::flush_disk(uint32_t timeout_ms) {
+    (void)learner_.flush_if_dirty();
     return disk_store_.flush(timeout_ms);
+}
+
+bool ConversationCacheManager::flush_to_disk(uint32_t timeout_ms) {
+    (void)learner_.flush_if_dirty();
+    if (!initialized_ || !disk_store_.enabled()) {
+        return true;
+    }
+    if (cfg_.ram_budget_bytes > 0u) {
+        auto ram_entries        = ram_pool_.export_entries_newest_first();
+        const uint64_t budget_b = disk_store_.budget_bytes();
+        uint64_t enqueued_b     = 0u;
+        for (auto& [snap, is_pinned] : ram_entries) {
+            const std::string key = snap.prefix_key_hex();
+            if (disk_store_.has_key(key)) {
+                continue;
+            }
+            const uint64_t sz = snap.approx_memory_bytes();
+            if (budget_b > 0u && !is_pinned && enqueued_b + sz > budget_b) {
+                continue;
+            }
+            disk_store_.enqueue_write(std::move(snap), is_pinned);
+            enqueued_b += sz;
+        }
+    }
+    return disk_store_.flush(timeout_ms);
+}
+
+void ConversationCacheManager::flush_learned_prefixes() {
+    (void)learner_.flush_if_dirty();
 }
 
 uint32_t ConversationCacheManager::prewarm_learned_prefixes(engine::IModelRunner& runner) {
@@ -1303,15 +1453,34 @@ void ConversationCacheManager::park_snapshot(engine::kv::KvPrefixSnapshot snap, 
         return;
     }
     if (cfg_.ram_budget_bytes > 0u) {
-        if (disk_store_.enabled()) {
-            auto copy_for_ram = snap;
-            (void)ram_pool_.put(std::move(copy_for_ram), pinned);
-            disk_store_.enqueue_write(std::move(snap), pinned);
+        std::vector<engine::kv::KvPrefixSnapshot> evicted;
+        if (pinned) {
+            const std::string key       = snap.prefix_key_hex();
+            const bool        need_disk = disk_store_.enabled() && !disk_store_.has_key(key);
+            engine::kv::KvPrefixSnapshot disk_copy;
+            if (need_disk) {
+                disk_copy = snap;
+            }
+            (void)ram_pool_.put(std::move(snap), /*pinned=*/true, &evicted);
+            if (need_disk) {
+                disk_store_.enqueue_write(std::move(disk_copy), /*pinned=*/true);
+            }
         } else {
-            (void)ram_pool_.put(std::move(snap), pinned);
+            // Unpinned active conversation turn: keep in RAM only (replacing superseded
+            // same-conversation ancestors in-place); spill to Disk ONLY on genuine RAM eviction!
+            (void)ram_pool_.put(std::move(snap), /*pinned=*/false, &evicted);
+        }
+        if (disk_store_.enabled()) {
+            for (auto& ev : evicted) {
+                if (!disk_store_.has_key(ev.prefix_key_hex())) {
+                    disk_store_.enqueue_write(std::move(ev), /*pinned=*/false);
+                }
+            }
         }
     } else if (disk_store_.enabled()) {
-        disk_store_.enqueue_write(std::move(snap), pinned);
+        if (!disk_store_.has_key(snap.prefix_key_hex())) {
+            disk_store_.enqueue_write(std::move(snap), pinned);
+        }
     }
 }
 
@@ -1320,9 +1489,19 @@ bool ConversationCacheManager::has_exact_prefix(std::span<const int32_t> block_a
         return false;
     }
     const std::string key = engine::kv::KvPrefixSnapshot::compute_prefix_key_hex(fp_, block_aligned_tokens);
-    const bool ram_ok  = (cfg_.ram_budget_bytes == 0u) || ram_pool_.has_key(key);
-    const bool disk_ok = !disk_store_.enabled() || disk_store_.has_key(key);
-    return ram_ok && disk_ok;
+    const bool in_ram  = (cfg_.ram_budget_bytes > 0u) && ram_pool_.has_key(key);
+    const bool in_disk = disk_store_.enabled() && disk_store_.has_key(key);
+    return in_ram || in_disk;
+}
+
+bool ConversationCacheManager::has_pinned_prefix(std::span<const int32_t> block_aligned_tokens) const {
+    if (!initialized_ || !fp_.is_valid() || block_aligned_tokens.empty()) {
+        return false;
+    }
+    const std::string key = engine::kv::KvPrefixSnapshot::compute_prefix_key_hex(fp_, block_aligned_tokens);
+    const bool in_ram  = (cfg_.ram_budget_bytes > 0u) && ram_pool_.is_key_pinned(key);
+    const bool in_disk = disk_store_.enabled() && disk_store_.is_key_pinned(key);
+    return in_ram || in_disk;
 }
 
 PromptLearnDecision ConversationCacheManager::observe_prompt(

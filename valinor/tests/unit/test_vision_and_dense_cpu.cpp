@@ -987,21 +987,45 @@ TEST_CASE("WP1B.6 Zone 1: StandardDense metadata, registry, tokenizer qwen2/llam
         in.rank0_headroom_bytes = 350ull * kMiB;
         CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 0u);
 
-        // 16 GiB without drafter (small existing DynamicPool) => min(streaming, headroom)
+        // 16 GiB without drafter (small existing DynamicPool = 64 MiB, streaming = 280 MiB => deficit = 216 MiB)
         in.existing_dyn_pool_bytes = 64ull * kMiB;
-        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 280ull * kMiB);
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 216ull * kMiB);
+        CHECK_FALSE(should_downgrade_vision_to_lazy_gpu(in)); // already lazy
+        // When deficit (216 MiB) > headroom (150 MiB), add 0 so ViT cleanly falls back to CPU without OOM!
         in.rank0_headroom_bytes = 150ull * kMiB;
-        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 150ull * kMiB);
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 0u);
 
-        // Eager mode (--no-mmproj-lazy-gpu) on tight GPU: prefers streaming over OOM
+        // Issue #1 regression: Eager mode (--no-mmproj-lazy-gpu) on tight GPU where full_vram > headroom
+        // MUST auto-downgrade to lazy streaming GPU mode and NEVER exceed rank0_headroom_bytes!
         in.lazy_gpu                = false;
+        in.rank0_headroom_bytes    = 8000ull * kMiB; // Fits full 2000 MiB eagerly -> no downgrade!
+        CHECK_FALSE(should_downgrade_vision_to_lazy_gpu(in));
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 2000ull * kMiB);
+
+        // Ora-2.5bpw + DFlash2 + --no-mmproj-lazy-gpu on 16 GiB RX 9070 XT:
+        // full (2000 MiB) > headroom (400 MiB), existing DFlash2 pool (1535 MiB) >= streaming (280 MiB) => 0 extra!
         in.rank0_headroom_bytes    = 400ull * kMiB;
         in.existing_dyn_pool_bytes = 1535ull * kMiB;
-        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 280ull * kMiB);
-        in.rank0_headroom_bytes    = 120ull * kMiB;
+        CHECK(should_downgrade_vision_to_lazy_gpu(in));
         CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 0u);
+
+        // No drafter (existing = 64 MiB), tight headroom (400 MiB) >= deficit (216 MiB) => exact deficit 216 MiB!
+        in.existing_dyn_pool_bytes = 64ull * kMiB;
+        CHECK(should_downgrade_vision_to_lazy_gpu(in));
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 216ull * kMiB);
+
+        // Extreme tight headroom (120 MiB) < deficit (280 MiB with existing = 0) => 0 extra (CPU ViT fallback, 0 OOM!)
+        in.rank0_headroom_bytes    = 120ull * kMiB;
         in.existing_dyn_pool_bytes = 0u;
-        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 120ull * kMiB);
+        CHECK(should_downgrade_vision_to_lazy_gpu(in));
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 0u);
+
+        // Edge: !has_rank0_headroom or full == 0 never triggers downgrade
+        in.has_rank0_headroom = false;
+        CHECK_FALSE(should_downgrade_vision_to_lazy_gpu(in));
+        in.has_rank0_headroom = true;
+        in.full_vram_bytes    = 0u;
+        CHECK_FALSE(should_downgrade_vision_to_lazy_gpu(in));
     }
 }
 

@@ -84,6 +84,7 @@ struct ServerCliOptions {
     bool                  show_help             = false;
     bool                  auto_dry_run          = false;
     bool                  dry_run_json          = false;
+    bool                  ignore_busy_gpus      = false;
     bool                  valinor_auto          = true;
     bool                  no_initial_model      = false;
     bool                  allow_unloaded        = false;
@@ -173,6 +174,7 @@ void print_usage() {
         << "  --kv-v, -ctv <dtype>       V cache dtype: f16|fp8|q8|q6|q5|q4\n"
         << "  --valinor-auto <on|off>    Enable or disable Autopilot (default: on)\n"
         << "  --valinor-auto-dry-run     Print Autopilot hardware/memory plan and exit\n"
+        << "  --ignore-busy              Treat busy GPUs as idle during --valinor-auto-dry-run estimation\n"
         << "  --no-graphs                Disable static HIP Graph capture\n"
         << "  --tp <N>                   Physical N-GPU tensor parallel (1..N, overrides Autopilot)\n"
         << "  --tp-same-gpu [N]          Virtual N-rank TP on 1 GPU (default N=2)\n"
@@ -336,6 +338,8 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             opts.auto_dry_run = true;
         } else if (arg == "--json" || arg == "--valinor-auto-dry-run-json") {
             opts.dry_run_json = true;
+        } else if (arg == "--ignore-busy") {
+            opts.ignore_busy_gpus = true;
         } else if (arg == "--no-graphs") {
             opts.no_graphs = true;
         } else if (arg == "--tp") {
@@ -587,8 +591,58 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
         inp.overrides.has_mmproj   = true;
         inp.overrides.mmproj_bytes = std::filesystem::file_size(opts.mmproj_path, ec);
     }
+    inp.overrides.ignore_busy_gpus = inp.overrides.ignore_busy_gpus || opts.ignore_busy_gpus;
 
-    const auto plan = core::plan_autopilot(inp);
+    auto plan = core::plan_autopilot(inp);
+    if (plan.supported && !opts.mmproj_path.empty()) {
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        if (!opts.mmproj_offload) {
+            plan.planned_vision_extra_mib = 0u;
+            plan.planned_total_vram_mib   =
+                plan.planned_static_weights_mib + plan.planned_state_kv_mib +
+                plan.planned_scratch_mib + plan.planned_dynamic_pool_mib;
+        } else {
+            auto vis_est        = engine::vision::MuseVisionEncoder::estimate_required_dynamic_pool_bytes(opts.mmproj_path);
+            auto vis_stream_est = engine::vision::MuseVisionEncoder::estimate_streaming_dynamic_pool_bytes(opts.mmproj_path);
+            if (vis_est.ok() && vis_stream_est.ok()) {
+                uint64_t r0_cap_bytes = 0u;
+                if (plan.planned_vram_budget_mib > 0u) {
+                    const uint64_t safety_mib =
+                        (!plan.ranks.empty() && plan.ranks[0].vram_budget_mib > 0u) ? 128u : 256u;
+                    r0_cap_bytes = (plan.planned_vram_budget_mib > safety_mib)
+                                       ? ((plan.planned_vram_budget_mib - safety_mib) * kMiB)
+                                       : 0u;
+                }
+                const uint64_t existing_r0_dyn = plan.planned_dynamic_pool_mib * kMiB;
+                const uint64_t r0_pre_vision_bytes =
+                    (plan.planned_static_weights_mib + plan.planned_state_kv_mib +
+                     plan.planned_scratch_mib) * kMiB + existing_r0_dyn;
+
+                engine::vision::VisionPoolSizingInput vsin{};
+                vsin.full_vram_bytes         = vis_est.value();
+                vsin.streaming_vram_bytes    = vis_stream_est.value();
+                vsin.existing_dyn_pool_bytes = existing_r0_dyn;
+                vsin.has_rank0_headroom      = (r0_cap_bytes > 0u);
+                vsin.rank0_headroom_bytes    = (r0_cap_bytes > r0_pre_vision_bytes)
+                                                   ? (r0_cap_bytes - r0_pre_vision_bytes)
+                                                   : 0u;
+                vsin.lazy_gpu                = opts.mmproj_lazy_gpu.value_or(plan.active ? plan.mmproj_lazy_gpu : true);
+
+                const uint64_t vis_extra = engine::vision::compute_vision_dynamic_pool_extra_bytes(vsin);
+                if (engine::vision::should_downgrade_vision_to_lazy_gpu(vsin)) {
+                    plan.mmproj_lazy_gpu = true;
+                    plan.warnings.push_back(
+                        "Vision --no-mmproj-lazy-gpu exceeds Rank-0 local VRAM headroom; "
+                        "auto-downgraded to lazy streaming GPU mode.");
+                }
+                plan.planned_vision_extra_mib = (vis_extra + kMiB - 1u) / kMiB;
+                plan.planned_total_vram_mib   =
+                    plan.planned_static_weights_mib + plan.planned_state_kv_mib +
+                    plan.planned_scratch_mib + plan.planned_dynamic_pool_mib +
+                    plan.planned_vision_extra_mib;
+            }
+        }
+    }
     const auto t1   = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -1044,6 +1098,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     }
     const bool resolved_lazy =
         base_opts.mmproj_lazy_gpu.value_or(active_plan.has_value() ? active_plan->mmproj_lazy_gpu : true);
+    bool resolved_lazy_effective = resolved_lazy;
     const uint32_t resolved_ttl =
         base_opts.mmproj_gpu_ttl_sec.value_or(
             active_plan.has_value() ? static_cast<uint32_t>(std::max(0, active_plan->mmproj_gpu_ttl_sec)) : 30u);
@@ -1128,8 +1183,43 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                                        ? lcfg.world.ranks[0].shard_weight
                                        : (1.0 / static_cast<double>(std::max<uint32_t>(1u, lcfg.world.world_size)));
             const uint64_t rank0_static_b = static_cast<uint64_t>(static_cast<double>(dense_b) * w_share * 1.04);
-            const uint64_t kv_scratch_est = 768ull * kMiB;
-            r0_pre_vision_bytes = rank0_static_b + kv_scratch_est + existing_r0_dyn;
+            // Accurately estimate Rank-0 KV + scratch even when --valinor-auto off!
+            uint64_t kv_est_b = 512ull * kMiB;
+            if (ms.block_count > 0u && ms.head_count_kv > 0u) {
+                const uint32_t hd = (ms.key_length > 0u)
+                                        ? ms.key_length
+                                        : ((ms.embedding_length > 0u && ms.head_count > 0u)
+                                               ? (ms.embedding_length / ms.head_count)
+                                               : 128u);
+                const uint32_t ws = std::max<uint32_t>(1u, lcfg.world.world_size);
+                const uint32_t r0_kv_heads = std::max<uint32_t>(1u, (ms.head_count_kv + ws - 1u) / ws);
+                const uint64_t blk_b =
+                    engine::kernels::kv_block_bytes(lcfg.kv_k_dtype, r0_kv_heads, hd) +
+                    engine::kernels::kv_block_bytes(lcfg.kv_v_dtype, r0_kv_heads, hd);
+                uint32_t n_swa = 0u;
+                uint32_t n_full = ms.block_count;
+                if (ms.sliding_window > 0u) {
+                    if (ms.architecture == "muse-glimmer") {
+                        n_full = (ms.block_count + 3u) / 4u;
+                        n_swa  = ms.block_count - n_full;
+                    } else {
+                        n_full = 0u;
+                        n_swa  = ms.block_count;
+                    }
+                }
+                const uint32_t kBs = engine::kernels::kKvBlockSize;
+                const uint64_t full_blks =
+                    static_cast<uint64_t>((lcfg.max_ctx + kBs - 1u) / kBs) * std::max<uint32_t>(1u, lcfg.max_parallel_slots);
+                const uint64_t swa_toks = (ms.sliding_window > 0u)
+                                              ? (std::min<uint32_t>(lcfg.max_ctx, ms.sliding_window) + lcfg.max_prefill_chunk + kBs)
+                                              : 0u;
+                const uint64_t swa_blks =
+                    static_cast<uint64_t>((swa_toks + kBs - 1u) / kBs) * std::max<uint32_t>(1u, lcfg.max_parallel_slots);
+                kv_est_b = (static_cast<uint64_t>(n_full) * full_blks +
+                            static_cast<uint64_t>(n_swa) * swa_blks) * blk_b + 64ull * kMiB;
+            }
+            const uint64_t scratch_est_b = 512ull * kMiB;
+            r0_pre_vision_bytes = rank0_static_b + kv_est_b + scratch_est_b + existing_r0_dyn;
         }
 
         engine::vision::VisionPoolSizingInput vsin{};
@@ -1141,6 +1231,15 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         vsin.lazy_gpu                = resolved_lazy;
 
         const uint64_t vis_extra = engine::vision::compute_vision_dynamic_pool_extra_bytes(vsin);
+        if (engine::vision::should_downgrade_vision_to_lazy_gpu(vsin)) {
+            resolved_lazy_effective = true;
+            std::cerr << "[valinor-server] warning: --no-mmproj-lazy-gpu requires "
+                      << ((vsin.full_vram_bytes + kMiB - 1u) / kMiB)
+                      << " MiB but Rank-0 local VRAM headroom is "
+                      << (vsin.rank0_headroom_bytes / kMiB)
+                      << " MiB; downgrading vision encoder to lazy streaming GPU mode (extra="
+                      << ((vis_extra + kMiB - 1u) / kMiB) << " MiB).\n";
+        }
         lcfg.rank0_dynamic_pool_extra_bytes += vis_extra;
     }
 
@@ -1149,14 +1248,14 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     }
 
     // 3b. Optional clean-room Muse Vision Encoder (--mmproj, --mmproj-lazy-gpu, --mmproj-gpu-ttl)
-    //     Always loads into host RAM first (0 MiB VRAM); eager lease (if !resolved_lazy) runs AFTER Step 4
+    //     Always loads into host RAM first (0 MiB VRAM); eager lease (if !resolved_lazy_effective) runs AFTER Step 4
     //     so DFlash2 always secures its DynamicPool first without load-order contention.
     std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder;
     if (!mmproj_path.empty()) {
         auto vis = std::make_shared<engine::vision::MuseVisionEncoder>();
         engine::vision::MuseVisionConfig vcfg{};
         vcfg.mmproj_path     = mmproj_path;
-        vcfg.lazy_gpu        = resolved_lazy;
+        vcfg.lazy_gpu        = resolved_lazy_effective;
         vcfg.gpu_ttl_sec     = resolved_ttl;
         vcfg.offload_to_gpu  = base_opts.mmproj_offload;
         vcfg.cache_ram_bytes = base_opts.vision_cache_ram_mib * 1024ull * 1024ull;
@@ -1282,9 +1381,9 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             active_drafter = std::move(suffix_owner);
         }
 
-        // Eager vision GPU lease (only when --no-mmproj-lazy-gpu) runs AFTER drafter loads
+        // Eager vision GPU lease (only when --no-mmproj-lazy-gpu fits VRAM) runs AFTER drafter loads
         // so DFlash2 always claims its DynamicPool first without load-order contention.
-        if (vision_encoder && !resolved_lazy && base_opts.mmproj_offload &&
+        if (vision_encoder && !resolved_lazy_effective && base_opts.mmproj_offload &&
             muse->world_size() >= 1u && muse->rank_arena(0u).device_id() >= 0) {
             if (auto lst = vision_encoder->acquire_gpu_lease(muse->rank_arena(0u)); !lst.ok()) {
                 std::cerr << "[valinor-server] warning: eager vision GPU lease failed ("

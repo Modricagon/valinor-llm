@@ -632,6 +632,13 @@ core::Result<VisionDynamicPoolEstimate> estimate_vision_dynamic_pool_bytes_impl(
     return est;
 }
 
+bool should_downgrade_vision_to_lazy_gpu(const VisionPoolSizingInput& in) noexcept {
+    return !in.lazy_gpu &&
+           in.has_rank0_headroom &&
+           in.full_vram_bytes > 0u &&
+           in.full_vram_bytes > in.rank0_headroom_bytes;
+}
+
 uint64_t compute_vision_dynamic_pool_extra_bytes(const VisionPoolSizingInput& in) noexcept {
     if (in.full_vram_bytes == 0u) {
         return 0u;
@@ -646,19 +653,19 @@ uint64_t compute_vision_dynamic_pool_extra_bytes(const VisionPoolSizingInput& in
     if (in.rank0_headroom_bytes >= in.full_vram_bytes) {
         return in.full_vram_bytes;
     }
-    if (in.lazy_gpu) {
-        if (in.existing_dyn_pool_bytes >= stream_need) {
-            return 0u;
-        }
-        return std::min<uint64_t>(stream_need, in.rank0_headroom_bytes);
-    }
-    if (in.rank0_headroom_bytes >= stream_need) {
-        return stream_need;
-    }
+    // Tight VRAM (full_vram_bytes > rank0_headroom_bytes): even when lazy_gpu == false
+    // (--no-mmproj-lazy-gpu), automatically downgrade to lazy streaming GPU sizing so we
+    // never trip the Local VRAM guard.
     if (in.existing_dyn_pool_bytes >= stream_need) {
         return 0u;
     }
-    return in.rank0_headroom_bytes;
+    const uint64_t deficit = stream_need - in.existing_dyn_pool_bytes;
+    if (deficit <= in.rank0_headroom_bytes) {
+        return deficit;
+    }
+    // Even streaming mode exceeds available local VRAM headroom: add 0 extra bytes so
+    // MuseVisionEncoder cleanly falls back to CPU ViT without OOMing.
+    return 0u;
 }
 
 core::Result<uint64_t> MuseVisionEncoder::estimate_required_dynamic_pool_bytes(

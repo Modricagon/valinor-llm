@@ -394,7 +394,8 @@ core::Status RadixPrefixTree::insert_prefix(
 
     const bool     has_swa = (kv_manager_ != nullptr && kv_manager_->config().has_swa_layers() && !swa_block_table.empty());
     const uint32_t ring    = has_swa ? kv_manager_->config().swa_ring_blocks() : 0u;
-    const uint32_t swa_live_start = (has_swa && n_blocks > ring) ? (n_blocks - ring) : 0u;
+    const uint32_t alloc_blocks = static_cast<uint32_t>((tokens.size() + kBs - 1u) / kBs);
+    const uint32_t swa_live_start = (has_swa && alloc_blocks > ring) ? (alloc_blocks - ring) : 0u;
 
     Node* cur = root_.get();
     for (uint32_t b = 0u; b < n_blocks; ++b) {

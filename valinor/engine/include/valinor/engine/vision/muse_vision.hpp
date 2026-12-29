@@ -124,11 +124,18 @@ struct VisionPoolSizingInput {
     bool     lazy_gpu                = true;
 };
 
+// Returns true when eager (--no-mmproj-lazy-gpu) exceeds known Rank-0 VRAM headroom
+// and must automatically downgrade to lazy streaming GPU mode to avoid local VRAM OOM.
+[[nodiscard]] bool should_downgrade_vision_to_lazy_gpu(
+    const VisionPoolSizingInput& in) noexcept;
+
 // Pure Zone 1 Rank-0 DynamicPool extra-bytes policy for vision encoders:
 //   - Comfortable VRAM headroom => reserve full_vram_bytes for fast full-VRAM lease.
-//   - Tight VRAM + lazy_gpu => reuse existing DynamicPool (e.g. DFlash2) when it fits streaming_vram_bytes;
-//     otherwise add at most min(streaming_vram_bytes, rank0_headroom_bytes).
-//   - Tight VRAM + eager => prefer streaming_vram_bytes over OOM, capped to rank0_headroom_bytes.
+//   - Tight VRAM (full_vram_bytes > rank0_headroom_bytes), regardless of lazy_gpu =>
+//     automatically downgrade to lazy streaming GPU sizing:
+//       * existing_dyn_pool_bytes >= stream_need => 0 (reuse existing pool via transient lease)
+//       * (stream_need - existing_dyn_pool_bytes) <= rank0_headroom_bytes => exact deficit
+//       * otherwise => 0 (clean CPU ViT fallback without OOM)
 [[nodiscard]] uint64_t compute_vision_dynamic_pool_extra_bytes(
     const VisionPoolSizingInput& in) noexcept;
 
