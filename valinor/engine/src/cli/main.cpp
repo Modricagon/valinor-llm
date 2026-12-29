@@ -1486,16 +1486,24 @@ int main(int argc, char** argv) {
         const auto tp_devs = engine::runtime::filter_tp_hip_devices(devs.value(), preserve_order);
 
         uint32_t req_tp = opts.tp_world_size;
+        bool tp_env_explicit = false;
         if (req_tp == 0u) {
             if (auto vtp = env.get("VALINOR_TP"); vtp.has_value()) {
                 if (auto parsed = core::parse_valinor_tp_env(*vtp); parsed.has_value()) {
+                    tp_env_explicit = true;
                     if (parsed->explicit_world_size.has_value()) {
                         req_tp = static_cast<uint32_t>(*parsed->explicit_world_size);
                     } else if (parsed->enabled) {
                         req_tp = (tp_devs.size() >= 2u) ? static_cast<uint32_t>(tp_devs.size()) : 1u;
+                    } else {
+                        req_tp = 1u;
                     }
                 }
             }
+        }
+        if (req_tp == 0u && !tp_env_explicit && active_plan.has_value() &&
+            !active_plan->is_same_gpu_tp && active_plan->world_size >= 2) {
+            req_tp = static_cast<uint32_t>(active_plan->world_size);
         }
         if (req_tp >= 2u) {
             if (tp_devs.size() < req_tp) {

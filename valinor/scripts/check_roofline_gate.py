@@ -295,6 +295,25 @@ def collapse_update_gaps(gaps_ms: Sequence[float], burst_thresh_ms: float = 1.0)
     return out
 
 
+PROVENANCE_TIER_STANDARD = "tier3_official_betterbench"
+PROVENANCE_TIER_DEV_PROXY = "tier2_dev_proxy"
+
+
+def _depth_to_prefill_key(depth: int) -> Tuple[Optional[str], int]:
+    """Map exact or realistic BetterBench/Tier-2 token depths to (prefill_<N>k, bucket_depth)."""
+    if depth <= 0:
+        return None, 0
+    if depth <= 3000:
+        return "prefill_2k", 2000
+    if depth <= 9000:
+        return "prefill_8k", 8000
+    if depth <= 18000:
+        return "prefill_16k", 16000
+    if depth <= 36000:
+        return "prefill_32k", 32000
+    return None, depth
+
+
 # ---------------------------------------------------------------------------
 # 1. BetterBench v26.12.2.2 Parser, Provenance & Recomputation Auditor
 # ---------------------------------------------------------------------------
@@ -308,6 +327,21 @@ def audit_betterbench_json(
     """Parse BetterBench JSON, verify provenance/cold-hygiene, recompute all metrics."""
     checks: List[CheckResult] = []
     data = json.loads(path.read_text(encoding="utf-8"))
+
+    # 1a-0. Strict Tier 3 provenance firewall: reject Tier 2 dev-proxy JSONs in standard mode
+    prov_tier = str(data.get("provenance_tier", ""))
+    tool_name = str(data.get("tool", ""))
+    if prov_tier == PROVENANCE_TIER_DEV_PROXY or tool_name == "valinor_dev_server_bench":
+        checks.append(
+            CheckResult(
+                name=f"{topology_label}.tier3_provenance",
+                passed=False,
+                detail=(
+                    f"Rejected Tier 2 dev-proxy JSON (provenance_tier='{prov_tier}', tool='{tool_name}') "
+                    f"in standard Tier 3 mode; pass --dev-proxy for Tier 2 runs"
+                ),
+            )
+        )
 
     # 1a. Version check
     bb_ver = str(data.get("betterbench_version", ""))
@@ -533,7 +567,7 @@ def _compare_summary_block(
         (("weighted_decode_tps_median", "weighted_decode_tps", "decode_tps"), "decode_tps", 0.015, 0.2),
         (("weighted_update_p50_ms", "update_p50_ms", "p50_ms"), "p50_ms", 0.02, 0.5),
         (("weighted_update_p99_ms", "update_p99_ms", "p99_ms"), "p99_ms", 0.025, 0.6),
-        (("weighted_ttft_p50_ms", "ttft_p50_ms"), "ttft_cold_ms", 0.02, 1.0),
+        (("weighted_ttft_p50_ms", "cold_ttft_p50_ms", "ttft_p50_ms"), "ttft_cold_ms", 0.02, 1.0),
     ]
     for cand_keys, rec_key, rel_tol, abs_tol in field_map:
         for k in cand_keys:
@@ -543,6 +577,20 @@ def _compare_summary_block(
                 if actual > 0.0 and abs(claimed - actual) > max(abs_tol, actual * rel_tol):
                     mismatches.append(f"{prefix}.{k}={claimed:.2f} != recomputed {actual:.2f}")
                 break
+
+    # Flat prefill_<N>k_tps fields (dev_server_bench.py summary schema)
+    for sum_k, rec_key in (
+        ("prefill_2k_tps", "prefill_2k"),
+        ("prefill_8k_tps", "prefill_8k"),
+        ("prefill_16k_tps", "prefill_16k"),
+        ("prefill_32k_tps", "prefill_32k"),
+    ):
+        if sum_k in sblk and sblk[sum_k] is not None:
+            claimed = float(sblk[sum_k])
+            actual = recomputed.get(rec_key)
+            if actual is not None and float(actual) > 0.0:
+                if abs(claimed - float(actual)) > max(1.0, float(actual) * 0.015):
+                    mismatches.append(f"{prefix}.{sum_k}={claimed:.2f} != recomputed {float(actual):.2f}")
 
     # Prefill dict check inside summary block (e.g. win_perfmon.betterbench_metrics.prefill)
     pf = sblk.get("prefill")
@@ -554,6 +602,402 @@ def _compare_summary_block(
                 if claimed is not None and actual is not None and actual > 0.0:
                     if abs(float(claimed) - float(actual)) > max(1.0, float(actual) * 0.015):
                         mismatches.append(f"{prefix}.prefill.{depth_str}={float(claimed):.2f} != recomputed {float(actual):.2f}")
+
+
+# ---------------------------------------------------------------------------
+# 1b. Tier 2 Dev-Proxy (dev_server_bench.py) & Tier 1 (--bench-json) Parsers
+# ---------------------------------------------------------------------------
+
+def audit_dev_proxy_json(
+    path: pathlib.Path,
+    topology_label: str,
+    allow_warm_cache: bool = False,
+    waivers: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], List[CheckResult], Dict[str, Any]]:
+    """Parse dev_server_bench.py Tier 2 JSON, verify schema/guards/hygiene, recompute metrics."""
+    waivers = waivers or {}
+    checks: List[CheckResult] = []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in Tier 2 dev-proxy file: {path}")
+
+    # 1. Strict Tier 2 provenance & schema_version == 1 validation
+    prov_tier = data.get("provenance_tier")
+    schema_ver = data.get("schema_version")
+    prov_ok = (prov_tier == PROVENANCE_TIER_DEV_PROXY) and (schema_ver == 1)
+    checks.append(
+        CheckResult(
+            name=f"{topology_label}.dev_proxy_provenance",
+            passed=prov_ok,
+            detail=(
+                f"provenance_tier={prov_tier!r}, schema_version={schema_ver!r} "
+                f"(required provenance_tier='{PROVENANCE_TIER_DEV_PROXY}', schema_version=1)"
+            ),
+        )
+    )
+
+    cfg = data.get("config", {}) if isinstance(data.get("config"), dict) else {}
+    if "unique_nonce" in cfg:
+        nonce_ok = bool(cfg["unique_nonce"]) is True
+        checks.append(
+            CheckResult(
+                name=f"{topology_label}.unique_nonce",
+                passed=nonce_ok,
+                detail=f"config.unique_nonce={cfg['unique_nonce']}",
+            )
+        )
+
+    # 2. Phase 0 preflight health & Autopilot consistency guard
+    p0 = data.get("phase0_preflight")
+    if isinstance(p0, dict):
+        health = p0.get("health", {}) if isinstance(p0.get("health"), dict) else {}
+        h_status = str(health.get("status", ""))
+        m_loaded = health.get("model_loaded", True)
+        ac = p0.get("autopilot_consistency")
+        ac_ok = True if not isinstance(ac, dict) else bool(ac.get("passed", True))
+        p0_ok = (h_status == "ok") and bool(m_loaded) and ac_ok
+        checks.append(
+            CheckResult(
+                name=f"{topology_label}.preflight_health",
+                passed=p0_ok,
+                detail=(
+                    f"health.status={h_status!r}, model_loaded={m_loaded}, "
+                    f"autopilot_consistency_passed={ac_ok}"
+                ),
+            )
+        )
+
+    # 3. Cold-cache hygiene & independent Phase 1 recomputation from raw records
+    burst_thresh = float(cfg.get("burst_threshold_ms", 2.0))
+    weights_raw = cfg.get("weights") if isinstance(cfg.get("weights"), dict) else DEFAULT_BB_WEIGHTS
+    weights: Dict[str, float] = {str(k): float(v) for k, v in weights_raw.items() if float(v) > 0.0}
+    ss = data.get("single_stream", {}) if isinstance(data.get("single_stream"), dict) else {}
+
+    nonzero_cache_records = 0
+    total_checked_records = 0
+    failed_stream_requests = 0
+    per_record_mismatches: List[str] = []
+    cat_metrics: Dict[str, Dict[str, float]] = {}
+
+    for cat, recs in ss.items():
+        if not isinstance(recs, list):
+            continue
+        dec_vals: List[float] = []
+        ttft_vals: List[float] = []
+        all_update_gaps: List[float] = []
+        all_fallback_gaps: List[float] = []
+
+        for r in recs:
+            if not isinstance(r, dict):
+                continue
+            if not r.get("ok", True):
+                failed_stream_requests += 1
+                per_record_mismatches.append(f"{cat}/{r.get('prompt_id','?')}: request failed ({r.get('error')})")
+                continue
+
+            total_checked_records += 1
+            ct_cached = r.get("cached_tokens", 0)
+            if isinstance(ct_cached, list):
+                if any(int(x or 0) > 0 for x in ct_cached):
+                    nonzero_cache_records += 1
+            elif int(ct_cached or 0) > 0:
+                nonzero_cache_records += 1
+
+            rec_dec = float(r.get("decode_tps", 0.0))
+            rec_ttft = float(r.get("ttft_ms", 0.0))
+            rec_wall = float(r.get("wall_ms", 0.0))
+            rec_ctok = int(r.get("completion_tokens", 0))
+            rec_ptok = int(r.get("prompt_tokens", 0))
+            raw_gaps = [float(x) for x in r.get("update_gaps_ms", [])]
+
+            if rec_ctok > 1 and raw_gaps and sum(raw_gaps) > 0.0 and rec_dec > 0.0:
+                expected_dec = (rec_ctok - 1) / (sum(raw_gaps) / 1000.0)
+                rel_err_gaps = abs(rec_dec - expected_dec) / max(expected_dec, 1e-9)
+                alt_den = (rec_wall - rec_ttft) / 1000.0
+                rel_err_wall = (
+                    abs(rec_dec - ((rec_ctok - 1) / alt_den)) / max((rec_ctok - 1) / alt_den, 1e-9)
+                    if alt_den > 0.0
+                    else 1.0
+                )
+                if min(rel_err_gaps, rel_err_wall) > 0.025:
+                    per_record_mismatches.append(
+                        f"{cat}/{r.get('prompt_id','?')}: decode_tps={rec_dec:.2f} vs recomputed={expected_dec:.2f}"
+                    )
+
+            if rec_ptok > 0 and rec_ttft > 0.0 and "client_pp_tps" in r and float(r["client_pp_tps"]) > 0.0:
+                expected_pp = rec_ptok / (rec_ttft / 1000.0)
+                if abs(float(r["client_pp_tps"]) - expected_pp) / expected_pp > 0.02:
+                    per_record_mismatches.append(
+                        f"{cat}/{r.get('prompt_id','?')}: client_pp_tps={float(r['client_pp_tps']):.2f} vs recomputed={expected_pp:.2f}"
+                    )
+
+            dec_vals.append(rec_dec)
+            ttft_vals.append(rec_ttft)
+            # Recompute burst-collapsed gaps independently from raw gaps (matching dev_server_bench.py)
+            collapsed = collapse_update_gaps(raw_gaps, burst_thresh_ms=burst_thresh)
+            if any(g >= burst_thresh for g in raw_gaps):
+                all_update_gaps.extend(collapsed)
+            all_fallback_gaps.extend(raw_gaps)
+
+        if dec_vals:
+            gap_pool = all_update_gaps if all_update_gaps else all_fallback_gaps
+            cat_metrics[cat] = {
+                "decode_tps_median": statistics.median(dec_vals),
+                "ttft_p50_ms": statistics.median(ttft_vals) if ttft_vals else 0.0,
+                "update_p50_ms": percentile(gap_pool, 50.0) if gap_pool else 0.0,
+                "update_p99_ms": percentile(gap_pool, 99.0) if gap_pool else 0.0,
+            }
+
+    w_sum = 0.0
+    w_dec = 0.0
+    w_ttft = 0.0
+    w_p50 = 0.0
+    w_p99 = 0.0
+    for cat, w in weights.items():
+        if cat in cat_metrics:
+            w_dec += w * cat_metrics[cat]["decode_tps_median"]
+            w_ttft += w * cat_metrics[cat]["ttft_p50_ms"]
+            w_p50 += w * cat_metrics[cat]["update_p50_ms"]
+            w_p99 += w * cat_metrics[cat]["update_p99_ms"]
+            w_sum += w
+    if w_sum == 0.0 and cat_metrics:
+        for cm in cat_metrics.values():
+            w_dec += cm["decode_tps_median"]
+            w_ttft += cm["ttft_p50_ms"]
+            w_p50 += cm["update_p50_ms"]
+            w_p99 += cm["update_p99_ms"]
+            w_sum += 1.0
+
+    recomputed: Dict[str, Any] = {
+        "provenance_tier": str(prov_tier or ""),
+        "schema_version": schema_ver,
+        "decode_tps": round(w_dec / w_sum, 4) if w_sum > 0.0 else 0.0,
+        "p50_ms": round(w_p50 / w_sum, 4) if w_sum > 0.0 else 0.0,
+        "p99_ms": round(w_p99 / w_sum, 4) if w_sum > 0.0 else 0.0,
+        "ttft_cold_ms": round(w_ttft / w_sum, 4) if w_sum > 0.0 else 0.0,
+        "ttft_ms": round(w_ttft / w_sum, 4) if w_sum > 0.0 else 0.0,
+        "categories": cat_metrics,
+        "prefill": {},
+    }
+
+    # 4. Recompute Phase 2 prefill 2k/8k/16k/32k from raw per-run lists
+    prefill_raw = data.get("prefill", [])
+    if isinstance(prefill_raw, list):
+        for entry in prefill_raw:
+            if not isinstance(entry, dict) or entry.get("skipped"):
+                continue
+            target_depth = int(entry.get("target_depth", 0))
+            bucket_depth = int(entry.get("bucket_depth", 0))
+            rec_key, norm_bucket = _depth_to_prefill_key(bucket_depth if bucket_depth > 0 else target_depth)
+            ptoks = [int(x) for x in entry.get("prompt_tokens", [])]
+            ttfts = [float(x) for x in entry.get("ttft_ms", [])]
+            pptps = [float(x) for x in entry.get("pp_tps", [])]
+            srv_pps = entry.get("server_prompt_per_second", [])
+            cli_pps = entry.get("client_pp_tps", [])
+            cached = entry.get("cached_tokens", [])
+
+            for cval in cached:
+                total_checked_records += 1
+                if int(cval or 0) > 0:
+                    nonzero_cache_records += 1
+
+            for idx in range(min(len(ptoks), len(ttfts), len(pptps))):
+                if ptoks[idx] > 0 and ttfts[idx] > 0.0:
+                    exp_cli = ptoks[idx] / (ttfts[idx] / 1000.0)
+                    if isinstance(cli_pps, list) and idx < len(cli_pps) and float(cli_pps[idx]) > 0.0:
+                        if abs(float(cli_pps[idx]) - exp_cli) / exp_cli > 0.02:
+                            per_record_mismatches.append(
+                                f"prefill_{target_depth}[{idx}]: client_pp_tps={float(cli_pps[idx]):.2f} vs recomputed={exp_cli:.2f}"
+                            )
+                    srv_v = (
+                        float(srv_pps[idx])
+                        if (isinstance(srv_pps, list) and idx < len(srv_pps) and srv_pps[idx] is not None and float(srv_pps[idx]) > 0.0)
+                        else None
+                    )
+                    ref_pp = srv_v if srv_v is not None else exp_cli
+                    if abs(pptps[idx] - ref_pp) / max(ref_pp, 1e-9) > 0.02:
+                        per_record_mismatches.append(
+                            f"prefill_{target_depth}[{idx}]: pp_tps={pptps[idx]:.2f} vs expected={ref_pp:.2f}"
+                        )
+
+            if pptps:
+                med_pp = round(statistics.median(pptps), 4)
+                recomputed["prefill"][str(norm_bucket)] = med_pp
+                if rec_key:
+                    recomputed[rec_key] = med_pp
+
+    # Cold-cache check verdict (walked records + reported summary counter)
+    sblk_top = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    reported_cold_viol = int(sblk_top.get("cold_cache_violations") or 0)
+    if not allow_warm_cache:
+        checks.append(
+            CheckResult(
+                name=f"{topology_label}.cold_cache_hygiene",
+                passed=(nonzero_cache_records == 0 and reported_cold_viol == 0),
+                detail=(
+                    f"nonzero_cached_records={nonzero_cache_records}, "
+                    f"summary.cold_cache_violations={reported_cold_viol} across {total_checked_records} records (required 0)"
+                ),
+            )
+        )
+
+    # Summary consistency check
+    summary_mismatches: List[str] = list(per_record_mismatches)
+    if sblk_top:
+        _compare_summary_block(sblk_top, recomputed, summary_mismatches, f"{topology_label}.summary")
+        if sblk_top.get("warm_ttft_p50_ms") is not None:
+            recomputed["phase4_warm_ttft_ms"] = float(sblk_top["warm_ttft_p50_ms"])
+
+    checks.append(
+        CheckResult(
+            name=f"{topology_label}.metric_recomputation_consistency",
+            passed=(len(summary_mismatches) == 0 and recomputed["decode_tps"] > 0.0 and failed_stream_requests == 0),
+            detail=(
+                f"recomputed decode={recomputed['decode_tps']:.2f} t/s, "
+                f"p50={recomputed['p50_ms']:.2f} ms, p99={recomputed['p99_ms']:.2f} ms, "
+                f"cold_ttft={recomputed['ttft_cold_ms']:.2f} ms"
+                + (f"; MISMATCHES: {summary_mismatches[:4]}" if summary_mismatches else " (consistent)")
+            ),
+            metrics=recomputed,
+        )
+    )
+
+    # 5. Phase 3 concurrency extraction (when executed at N >= 8)
+    p3 = data.get("phase3_concurrency")
+    if isinstance(p3, dict) and not p3.get("skipped"):
+        p3_failed = int(p3.get("failed_streams") or 0)
+        p3_conc = int(p3.get("concurrency") or 0)
+        p3_agg = p3.get("aggregate_decode_tps")
+        checks.append(
+            CheckResult(
+                name=f"{topology_label}.phase3_concurrency_health",
+                passed=(p3_failed == 0 and p3_agg is not None and float(p3_agg) > 0.0),
+                detail=(
+                    f"concurrency={p3_conc}, ok_streams={p3.get('ok_streams', 0)}, "
+                    f"failed_streams={p3_failed}, aggregate_decode_tps={p3_agg}"
+                ),
+            )
+        )
+        if p3_conc >= 8 and p3_agg is not None and float(p3_agg) > 0.0:
+            recomputed["np8_tps"] = float(p3_agg)
+
+    # 6. Phase 4 SWA, Prefix Cache & Unlimited max_tokens Protocol Guard
+    p4_cell = f"{topology_label}.phase4_swa_cache_protocol"
+    p4 = data.get("phase4_guards")
+    p4_waiver = waivers.get(p4_cell, "")
+    if not isinstance(p4, dict) or p4.get("skipped"):
+        p4_passed = False
+        p4_detail = "phase4_guards missing or skipped in Tier 2 artifact (required for dev-proxy gate)"
+    else:
+        sub_checks = p4.get("checks", {}) if isinstance(p4.get("checks"), dict) else {}
+        failed_subs = [
+            f"{k}({v.get('detail', v.get('error', 'failed'))})"
+            for k, v in sub_checks.items()
+            if isinstance(v, dict) and not bool(v.get("passed", False))
+        ]
+        p4_passed = bool(p4.get("passed", False)) and (len(failed_subs) == 0) and (len(sub_checks) > 0)
+        p4_detail = (
+            f"all {len(sub_checks)} Phase 4 SWA/cache/protocol checks PASS"
+            if p4_passed
+            else f"Phase 4 guard FAIL: passed={p4.get('passed')}, failed_checks={failed_subs or ['none_recorded']}"
+        )
+    p4_waived = (not p4_passed) and bool(p4_waiver)
+    checks.append(
+        CheckResult(
+            name=p4_cell,
+            passed=(p4_passed or p4_waived),
+            waived=p4_waived,
+            waiver_reason=p4_waiver,
+            detail=p4_detail + (f" [WAIVED: {p4_waiver}]" if p4_waived else ""),
+        )
+    )
+
+    # 7. OS / VRAM telemetry observer guard
+    vram_tel = data.get("os_vram_telemetry")
+    if isinstance(vram_tel, dict):
+        vram_ok = bool(vram_tel.get("passed", True))
+        spill_raw = vram_tel.get("wddm_shared_spill_mib")
+        if spill_raw is not None and float(spill_raw) > 0.1 + 1e-9:
+            vram_ok = False
+        checks.append(
+            CheckResult(
+                name=f"{topology_label}.os_vram_telemetry",
+                passed=vram_ok,
+                detail=str(vram_tel.get("detail") or f"passed={vram_ok}, wddm_shared_spill_mib={spill_raw}"),
+            )
+        )
+
+    return recomputed, checks, data
+
+
+def parse_tier1_bench_json(path: pathlib.Path, model_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse valinor-engine --bench-json (Tier 1) to supply unprofiled step_p50 & H2D BW."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"Expected JSON object in Tier 1 bench JSON: {path}")
+
+    summary = doc.get("summary", {}) if isinstance(doc.get("summary"), dict) else {}
+    in_h2d = doc.get("in_engine_h2d", {}) if isinstance(doc.get("in_engine_h2d"), dict) else {}
+
+    out: Dict[str, Any] = {
+        "source": str(path),
+        "architecture": doc.get("architecture", ""),
+        "world_size": int(doc.get("world_size") or 1),
+        "bench_wall_ms": float(doc.get("bench_wall_ms") or 0.0),
+        "weighted_decode_tok_s": float(summary.get("weighted_decode_tok_s") or 0.0),
+        "engine_bench_unprofiled_step_p50_ms": float(summary.get("update_p50_ms") or 0.0),
+        "update_p99_ms": float(summary.get("update_p99_ms") or 0.0),
+        "mean_ttft_ms": float(summary.get("mean_ttft_ms") or 0.0),
+        "total_updates": int(summary.get("total_updates") or 0),
+        "has_roofline_profile": bool(doc.get("roofline_profile_phases") or doc.get("roofline")),
+        "dma_timing_active": int(in_h2d.get("transfers") or 0) > 0,
+        "prefill": {},
+    }
+
+    if doc.get("calibrated_read_gbps") is not None and float(doc["calibrated_read_gbps"]) > 0.0:
+        out["calibrated_read_gbps"] = float(doc["calibrated_read_gbps"])
+    if doc.get("calibrated_pcie_h2d_gbps") is not None and float(doc["calibrated_pcie_h2d_gbps"]) > 0.0:
+        out["calibrated_pcie_h2d_gbps"] = float(doc["calibrated_pcie_h2d_gbps"])
+
+    h2d_gbps = in_h2d.get("in_engine_h2d_transfer_gbps", doc.get("in_engine_h2d_transfer_gbps"))
+    if h2d_gbps is not None and float(h2d_gbps) > 0.0:
+        out["in_engine_h2d_transfer_gbps"] = float(h2d_gbps)
+
+    ffn_transfers = int(in_h2d.get("ffn_transfers") or 0)
+    fc_transfers = int(in_h2d.get("fc_transfers") or 0)
+    ffn_bytes_total = int(in_h2d.get("ffn_bytes") or 0)
+    fc_bytes_total = int(in_h2d.get("fc_bytes") or 0)
+    steps = fc_transfers if fc_transfers > 0 else out["total_updates"]
+    per_layer_bytes = int(model_cfg.get("per_ffn_layer_bytes", 224_280_576))
+
+    if steps > 0 and ffn_transfers > 0:
+        out["offloaded_ffn_layers"] = int(round(ffn_transfers / float(steps)))
+        out["ffn_h2d_bytes"] = int(round(ffn_bytes_total / float(steps))) if ffn_bytes_total > 0 else (out["offloaded_ffn_layers"] * per_layer_bytes)
+    elif steps > 0 and ffn_bytes_total > 0 and per_layer_bytes > 0:
+        out["ffn_h2d_bytes"] = int(round(ffn_bytes_total / float(steps)))
+        out["offloaded_ffn_layers"] = int(round(out["ffn_h2d_bytes"] / float(per_layer_bytes)))
+
+    if fc_transfers > 0 and fc_bytes_total > 0:
+        out["host_drafter_fc_bytes"] = int(round(fc_bytes_total / float(fc_transfers)))
+    elif steps > 0 and fc_bytes_total > 0:
+        out["host_drafter_fc_bytes"] = int(round(fc_bytes_total / float(steps)))
+
+    if "ffn_h2d_bytes" in out or "host_drafter_fc_bytes" in out:
+        out["total_h2d_bytes_incl_fc"] = int(out.get("ffn_h2d_bytes", 0)) + int(out.get("host_drafter_fc_bytes", 0))
+
+    pf_list = doc.get("prefill", [])
+    if isinstance(pf_list, list):
+        for entry in pf_list:
+            if not isinstance(entry, dict):
+                continue
+            ptok = int(entry.get("prompt_tokens") or 0)
+            tps = float(entry.get("prefill_tok_s") or 0.0)
+            rec_key, norm_bucket = _depth_to_prefill_key(ptok)
+            if tps > 0.0 and rec_key:
+                out["prefill"][str(norm_bucket)] = round(tps, 4)
+                out[rec_key] = round(tps, 4)
+
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1041,6 +1485,7 @@ def audit_win_perfmon_and_roofline(
     max_offloaded_layers: int = 7,
     waivers: Optional[Dict[str, str]] = None,
     hw_win_explicit_keys: Optional[Set[str]] = None,
+    tier1_win: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], List[CheckResult]]:
     """Verify WDDM 0 MiB spill, DXGI LocalBudget, offloaded layer cap & dual-ceiling roofline."""
     waivers = waivers or {}
@@ -1298,6 +1743,9 @@ def audit_win_perfmon_and_roofline(
     # Prefer unprofiled GPU engine step_p50_ms (apples-to-apples with linux_1x.roofline_decode_vram_read,
     # excluding HTTP/SSE framing), while transparently reporting end-to-end BetterBench HTTP step_p50_ms too!
     engine_step_p50_raw = dma_blk.get("engine_bench_unprofiled_step_p50_ms")
+    if (engine_step_p50_raw is None or float(engine_step_p50_raw) <= 0.0) and isinstance(tier1_win, dict):
+        if float(tier1_win.get("engine_bench_unprofiled_step_p50_ms") or 0.0) > 0.0:
+            engine_step_p50_raw = tier1_win["engine_bench_unprofiled_step_p50_ms"]
     bb_step_p50_ms = float(
         dma_blk.get(
             "measured_step_p50_ms",
@@ -1388,6 +1836,8 @@ def audit_win_perfmon_and_roofline(
 
     # Distinct in-engine H2D transfer BW verification (reject tautological standalone self-division!)
     in_engine_h2d_gbps = dma_blk.get("in_engine_h2d_transfer_gbps")
+    if in_engine_h2d_gbps is None and isinstance(tier1_win, dict):
+        in_engine_h2d_gbps = tier1_win.get("in_engine_h2d_transfer_gbps")
     legacy_h2d_gbps = dma_blk.get("measured_h2d_transfer_gbps")
     standalone_pcie_gbps = dma_blk.get("measured_pcie_h2d_gb_s")
 
@@ -1443,6 +1893,255 @@ def audit_win_perfmon_and_roofline(
         "T_pcie_ffn_only_ms": round(t_pcie_ffn_only_ms, 3),
         "T_pcie_dma_ms": round(t_pcie_dma_ms, 3),
         "T_vram_read_ms": round(t_vram_read_ms, 3),
+        "pcie_ffn_only_eff_pct": round(pcie_ffn_only_eff_pct, 2),
+        "pcie_eff_pct": round(pcie_eff_pct, 2),
+        "vram_eff_pct": round(vram_eff_pct, 2),
+        "dominant_eff_pct": round(dominant_eff_pct, 2),
+    }
+    return summary, checks
+
+
+def audit_win_dev_proxy_roofline(
+    win_dev_raw: Optional[Dict[str, Any]],
+    win_bb_metrics: Optional[Dict[str, Any]],
+    model_cfg: Dict[str, Any],
+    hw_win_cfg: Dict[str, Any],
+    max_offloaded_layers: int = 7,
+    waivers: Optional[Dict[str, str]] = None,
+    hw_win_explicit_keys: Optional[Set[str]] = None,
+    tier1_win: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], List[CheckResult]]:
+    """Evaluate Windows WDDM 0 MiB spill, DXGI LocalBudget & dual-ceiling roofline directly from Tier 2 + optional Tier 1."""
+    waivers = waivers or {}
+    explicit_keys = hw_win_explicit_keys or set()
+    checks: List[CheckResult] = []
+
+    raw = win_dev_raw if isinstance(win_dev_raw, dict) else {}
+    vram_tel = raw.get("os_vram_telemetry", {}) if isinstance(raw.get("os_vram_telemetry"), dict) else {}
+    p0 = raw.get("phase0_preflight", {}) if isinstance(raw.get("phase0_preflight"), dict) else {}
+    dry_run = p0.get("autopilot_dry_run", {}) if isinstance(p0.get("autopilot_dry_run"), dict) else {}
+
+    # 1. WDDM Shared spill & DXGI LocalBudget directly from Tier 2 os_vram_telemetry
+    spill_raw = vram_tel.get("wddm_shared_spill_mib")
+    spill_mib = float(spill_raw) if spill_raw is not None else -1.0
+    peak_local_mib = float(vram_tel.get("peak_local_mib") or vram_tel.get("peak_dedicated_mib") or 0.0)
+    dxgi_budget_mib = float(vram_tel.get("dxgi_local_budget_mib") or 0.0)
+
+    if win_dev_raw is not None:
+        checks.append(
+            CheckResult(
+                name="win_1x.wddm_shared_spill",
+                passed=(0.0 <= spill_mib <= 0.1),
+                detail=(
+                    f"wddm_shared_spill_mib={spill_mib:.3f} MiB (required <= 0.1 MiB; from Tier 2 os_vram_telemetry)"
+                    if spill_raw is not None
+                    else "os_vram_telemetry.wddm_shared_spill_mib missing in Tier 2 win_1x artifact"
+                ),
+            )
+        )
+        checks.append(
+            CheckResult(
+                name="win_1x.dxgi_local_budget",
+                passed=(peak_local_mib > 0.0 and dxgi_budget_mib > 0.0 and peak_local_mib < dxgi_budget_mib),
+                detail=(
+                    f"peak_local_usage={peak_local_mib:.2f} MiB < dxgi_local_budget={dxgi_budget_mib:.2f} MiB "
+                    f"(headroom={dxgi_budget_mib - peak_local_mib:.2f} MiB; from Tier 2 os_vram_telemetry)"
+                ),
+            )
+        )
+
+    # 2. Calibrated ceilings (CLI --hw-cal-win > Tier 1 calibrated > preset default; NEVER copy BW!)
+    if "pcie_h2d_gbps" in explicit_keys:
+        cal_pcie_gbps = float(hw_win_cfg["pcie_h2d_gbps"])
+        pcie_cal_source = "cli(--hw-cal-win)"
+    elif isinstance(tier1_win, dict) and float(tier1_win.get("calibrated_pcie_h2d_gbps") or 0.0) > 0.0:
+        cal_pcie_gbps = float(tier1_win["calibrated_pcie_h2d_gbps"])
+        pcie_cal_source = "tier1(--tier1-win)"
+    else:
+        cal_pcie_gbps = float(hw_win_cfg.get("pcie_h2d_gbps", 52.57))
+        pcie_cal_source = "preset_default"
+
+    if "sustained_read_gbps" in explicit_keys:
+        cal_vram_gbps = float(hw_win_cfg["sustained_read_gbps"])
+        vram_cal_source = "cli(--hw-cal-win)"
+    elif isinstance(tier1_win, dict) and float(tier1_win.get("calibrated_read_gbps") or 0.0) > 0.0:
+        cal_vram_gbps = float(tier1_win["calibrated_read_gbps"])
+        vram_cal_source = "tier1(--tier1-win)"
+    else:
+        cal_vram_gbps = float(hw_win_cfg.get("sustained_read_gbps", 615.86))
+        vram_cal_source = "preset_default"
+
+    # 3. Offloaded FFN layers & honest total H2D bytes (incl. host_drafter_fc)
+    per_layer_bytes = int(model_cfg.get("per_ffn_layer_bytes", 224_280_576))
+    offloaded_layers: Optional[int] = None
+    ffn_h2d_bytes = 0
+    fc_h2d_bytes = 0
+
+    if isinstance(tier1_win, dict) and "offloaded_ffn_layers" in tier1_win:
+        offloaded_layers = int(tier1_win["offloaded_ffn_layers"])
+        ffn_h2d_bytes = int(tier1_win.get("ffn_h2d_bytes", offloaded_layers * per_layer_bytes))
+        fc_h2d_bytes = int(tier1_win.get("host_drafter_fc_bytes", 0))
+    elif dry_run.get("active") and "host_stream_ffn_layers" in dry_run:
+        offloaded_layers = int(dry_run["host_stream_ffn_layers"])
+        ffn_h2d_bytes = offloaded_layers * per_layer_bytes
+
+    if offloaded_layers is not None:
+        layer_cell = "win_1x.offloaded_ffn_layers"
+        layers_ok = offloaded_layers <= max_offloaded_layers
+        w_reason = waivers.get(layer_cell, "")
+        layers_waived = (not layers_ok) and bool(w_reason)
+        checks.append(
+            CheckResult(
+                name=layer_cell,
+                passed=(layers_ok or layers_waived),
+                waived=layers_waived,
+                waiver_reason=w_reason,
+                detail=(
+                    f"offloaded_ffn_layers={offloaded_layers} <= {max_offloaded_layers}"
+                    + (f" [WAIVED: {w_reason}]" if layers_waived else "")
+                ),
+            )
+        )
+
+    total_h2d_bytes = ffn_h2d_bytes + fc_h2d_bytes
+    total_spec_bytes = int(model_cfg.get("total_spec_weight_bytes", 16_795_044_256))
+    vram_bytes = total_spec_bytes
+
+    # Choose genuinely unprofiled step_p50_ms:
+    # - Tier 2 live server runs with ZERO DMA HIP event timing overhead.
+    # - Tier 1 valinor-engine --bench-quick enables dma_timing_enabled(true) on DENSE_HOST_STREAM
+    #   to capture in_engine_h2d_transfer_gbps, adding ~0.5 ms WDDM event overhead.
+    tier2_p50_ms = float((win_bb_metrics or {}).get("p50_ms", 0.0))
+    tier1_p50_ms = float((tier1_win or {}).get("engine_bench_unprofiled_step_p50_ms", 0.0))
+    tier1_unprofiled = (
+        isinstance(tier1_win, dict)
+        and tier1_p50_ms > 0.0
+        and not bool(tier1_win.get("dma_timing_active", False))
+        and not bool(tier1_win.get("has_roofline_profile", False))
+    )
+    if tier1_unprofiled:
+        step_p50_ms = tier1_p50_ms
+        step_p50_src = "tier1_engine_unprofiled"
+    elif tier2_p50_ms > 0.0:
+        step_p50_ms = tier2_p50_ms
+        step_p50_src = "tier2_dev_proxy_http"
+    else:
+        step_p50_ms = tier1_p50_ms
+        step_p50_src = "tier1_engine_dma_timed"
+
+    t_pcie_ffn_only_ms = (ffn_h2d_bytes / (cal_pcie_gbps * 1e9)) * 1000.0 if (cal_pcie_gbps > 0 and ffn_h2d_bytes > 0) else 0.0
+    t_pcie_dma_ms = (total_h2d_bytes / (cal_pcie_gbps * 1e9)) * 1000.0 if (cal_pcie_gbps > 0 and total_h2d_bytes > 0) else 0.0
+    t_vram_read_ms = (vram_bytes / (cal_vram_gbps * 1e9)) * 1000.0 if cal_vram_gbps > 0 else 0.0
+
+    pcie_ffn_only_eff_pct = (t_pcie_ffn_only_ms / step_p50_ms * 100.0) if step_p50_ms > 0 else 0.0
+    pcie_eff_pct = (t_pcie_dma_ms / step_p50_ms * 100.0) if step_p50_ms > 0 else 0.0
+    vram_eff_pct = (t_vram_read_ms / step_p50_ms * 100.0) if step_p50_ms > 0 else 0.0
+    dominant_ms = max(t_pcie_dma_ms, t_vram_read_ms)
+    dominant_eff_pct = (dominant_ms / step_p50_ms * 100.0) if step_p50_ms > 0 else 0.0
+
+    fc_note = (
+        f" [FFN-only={ffn_h2d_bytes/1e9:.3f} GB/{t_pcie_ffn_only_ms:.2f} ms ({pcie_ffn_only_eff_pct:.2f}%), "
+        f"Total-incl-FC={total_h2d_bytes/1e9:.3f} GB/{t_pcie_dma_ms:.2f} ms ({pcie_eff_pct:.2f}%)]"
+        if fc_h2d_bytes > 0
+        else ""
+    )
+    t1_note = (
+        f"; tier1_dma_timed_p50={tier1_p50_ms:.2f} ms"
+        if (step_p50_src == "tier2_dev_proxy_http" and tier1_p50_ms > 0.0)
+        else ""
+    )
+
+    if total_h2d_bytes > 0 and t_pcie_dma_ms >= t_vram_read_ms:
+        regime = "PCIe_H2D_BOUND"
+        floor_pct = 80.0
+        roof_ok = step_p50_ms > 0.0 and pcie_eff_pct >= floor_pct - 1e-9
+        roof_detail = (
+            f"[{regime}] T_pcie={t_pcie_dma_ms:.2f} ms ({total_h2d_bytes/1e9:.3f} GB @ {cal_pcie_gbps:.2f} GB/s [{pcie_cal_source}]) "
+            f">= T_vram={t_vram_read_ms:.2f} ms ({vram_bytes/1e9:.3f} GB @ {cal_vram_gbps:.2f} GB/s [{vram_cal_source}]); "
+            f"step_p50={step_p50_ms:.2f} ms [{step_p50_src}] -> PCIe_eff={pcie_eff_pct:.2f}% (floor >= 80.0%), "
+            f"VRAM_eff={vram_eff_pct:.2f}%{t1_note}{fc_note}"
+        )
+    else:
+        regime = "VRAM_READ_BOUND_OVERLAPPED_H2D" if total_h2d_bytes > 0 else "VRAM_READ_BOUND"
+        floor_pct = 75.0
+        roof_ok = step_p50_ms > 0.0 and dominant_eff_pct >= floor_pct - 1e-9
+        roof_detail = (
+            f"[{regime}] T_vram={t_vram_read_ms:.2f} ms ({vram_bytes/1e9:.3f} GB @ {cal_vram_gbps:.2f} GB/s [{vram_cal_source}])"
+            + (
+                f" > T_pcie={t_pcie_dma_ms:.2f} ms ({total_h2d_bytes/1e9:.3f} GB @ {cal_pcie_gbps:.2f} GB/s [{pcie_cal_source}])"
+                if total_h2d_bytes > 0
+                else ""
+            )
+            + f"; step_p50={step_p50_ms:.2f} ms [{step_p50_src}] -> dominant_eff={dominant_eff_pct:.2f}% (floor >= 75.0%){t1_note}{fc_note}"
+        )
+
+    roof_cell = "win_1x.dense_host_stream_roofline"
+    roof_waiver = waivers.get(roof_cell, "")
+    roof_waived = (not roof_ok) and bool(roof_waiver)
+    checks.append(
+        CheckResult(
+            name=roof_cell,
+            passed=(roof_ok or roof_waived),
+            waived=roof_waived,
+            waiver_reason=roof_waiver,
+            detail=roof_detail + (f" [WAIVED: {roof_waiver}]" if roof_waived else ""),
+            metrics={
+                "regime": regime,
+                "vram_cal_gbps": round(cal_vram_gbps, 2),
+                "vram_cal_source": vram_cal_source,
+                "pcie_cal_gbps": round(cal_pcie_gbps, 2),
+                "pcie_cal_source": pcie_cal_source,
+                "ffn_h2d_bytes": ffn_h2d_bytes,
+                "host_drafter_fc_bytes": fc_h2d_bytes,
+                "total_h2d_bytes_incl_fc": total_h2d_bytes,
+                "T_pcie_ffn_only_ms": round(t_pcie_ffn_only_ms, 3),
+                "T_pcie_dma_ms": round(t_pcie_dma_ms, 3),
+                "T_vram_read_ms": round(t_vram_read_ms, 3),
+                "step_p50_ms": round(step_p50_ms, 3),
+                "step_p50_source": step_p50_src,
+                "pcie_ffn_only_eff_pct": round(pcie_ffn_only_eff_pct, 2),
+                "pcie_eff_pct": round(pcie_eff_pct, 2),
+                "vram_eff_pct": round(vram_eff_pct, 2),
+                "dominant_eff_pct": round(dominant_eff_pct, 2),
+            },
+        )
+    )
+
+    # 4. Distinct in-engine H2D transfer BW floor from --tier1-win (>= 80% of calibrated PCIe H2D)
+    if isinstance(tier1_win, dict) and tier1_win.get("in_engine_h2d_transfer_gbps") is not None:
+        in_eng_val = float(tier1_win["in_engine_h2d_transfer_gbps"])
+        xfer_eff = (in_eng_val / cal_pcie_gbps * 100.0) if cal_pcie_gbps > 0 else 0.0
+        checks.append(
+            CheckResult(
+                name="win_1x.h2d_transfer_bw_floor",
+                passed=(in_eng_val > 0.0 and xfer_eff >= 80.0 - 1e-9),
+                detail=(
+                    f"in_engine_h2d_transfer={in_eng_val:.2f} / "
+                    f"standalone_pcie_cal={cal_pcie_gbps:.2f} GB/s = {xfer_eff:.2f}% "
+                    f"(floor >= 80.0%; from --tier1-win)"
+                ),
+            )
+        )
+
+    summary = {
+        "source": "tier2_os_vram_telemetry" + (" + tier1_win" if tier1_win else ""),
+        "wddm_shared_spill_mib": spill_mib,
+        "peak_local_usage_mib": peak_local_mib,
+        "dxgi_local_budget_mib": dxgi_budget_mib,
+        "offloaded_ffn_layers": offloaded_layers,
+        "regime": regime,
+        "vram_cal_gbps": round(cal_vram_gbps, 2),
+        "vram_cal_source": vram_cal_source,
+        "pcie_cal_gbps": round(cal_pcie_gbps, 2),
+        "pcie_cal_source": pcie_cal_source,
+        "ffn_h2d_bytes": ffn_h2d_bytes,
+        "host_drafter_fc_bytes": fc_h2d_bytes,
+        "total_h2d_bytes_incl_fc": total_h2d_bytes,
+        "T_pcie_ffn_only_ms": round(t_pcie_ffn_only_ms, 3),
+        "T_pcie_dma_ms": round(t_pcie_dma_ms, 3),
+        "T_vram_read_ms": round(t_vram_read_ms, 3),
+        "step_p50_ms": round(step_p50_ms, 3),
+        "step_p50_source": step_p50_src,
         "pcie_ffn_only_eff_pct": round(pcie_ffn_only_eff_pct, 2),
         "pcie_eff_pct": round(pcie_eff_pct, 2),
         "vram_eff_pct": round(vram_eff_pct, 2),
@@ -1567,6 +2266,8 @@ def load_hw_cal_overrides(path: pathlib.Path) -> Dict[str, Any]:
             out["wmma_tflops"] = float(g0["calibrated_wmma_tflops"])
         if "pcie_h2d_gbps" in g0:
             out["pcie_h2d_gbps"] = float(g0["pcie_h2d_gbps"])
+        elif "pcie_h2d_224_mib_gbps" in g0:
+            out["pcie_h2d_gbps"] = float(g0["pcie_h2d_224_mib_gbps"])
 
     for src in (hw_alt, hw, doc):
         if not isinstance(src, dict):
@@ -1575,15 +2276,23 @@ def load_hw_cal_overrides(path: pathlib.Path) -> Dict[str, Any]:
             out["sustained_read_gbps"] = float(src["read_only_512_mib_gbps"])
         elif "calibrated_sustained_read_gbps" in src:
             out["sustained_read_gbps"] = float(src["calibrated_sustained_read_gbps"])
+        elif "calibrated_read_gbps" in src and float(src["calibrated_read_gbps"]) > 0.0:
+            out["sustained_read_gbps"] = float(src["calibrated_read_gbps"])
         elif "sustained_read_gbps" in src:
             out["sustained_read_gbps"] = float(src["sustained_read_gbps"])
         if "calibrated_wmma_tflops" in src:
             out["wmma_tflops"] = float(src["calibrated_wmma_tflops"])
+        elif "calibrated_fp8_wmma_tflops_preset" in src:
+            out["wmma_tflops"] = float(src["calibrated_fp8_wmma_tflops_preset"])
         elif "wmma_tflops" in src:
             out["wmma_tflops"] = float(src["wmma_tflops"])
-        if "calibrated_pcie_h2d_gbps" in src:
+        if "calibrated_pcie_h2d_gbps" in src and float(src["calibrated_pcie_h2d_gbps"]) > 0.0:
             out["pcie_h2d_gbps"] = float(src["calibrated_pcie_h2d_gbps"])
-        elif "pcie_h2d_gbps" in src:
+        elif "calibrated_pcie_h2d_gbps_224m" in src and float(src["calibrated_pcie_h2d_gbps_224m"]) > 0.0:
+            out["pcie_h2d_gbps"] = float(src["calibrated_pcie_h2d_gbps_224m"])
+        elif "pcie_h2d_224_mib_gbps" in src and float(src["pcie_h2d_224_mib_gbps"]) > 0.0:
+            out["pcie_h2d_gbps"] = float(src["pcie_h2d_224_mib_gbps"])
+        elif "pcie_h2d_gbps" in src and float(src["pcie_h2d_gbps"]) > 0.0:
             out["pcie_h2d_gbps"] = float(src["pcie_h2d_gbps"])
     return out
 
@@ -1604,7 +2313,9 @@ def parse_waivers(raw_waivers: Sequence[str]) -> Dict[str, str]:
 
 def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     checks: List[CheckResult] = []
+    dev_proxy = bool(cfg.get("dev_proxy", False))
     report: Dict[str, Any] = {
+        "provenance_tier": PROVENANCE_TIER_DEV_PROXY if dev_proxy else PROVENANCE_TIER_STANDARD,
         "preset": cfg.get("preset"),
         "waivers": cfg.get("waivers", {}),
         "metrics": {},
@@ -1717,22 +2428,58 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             if isinstance(probe_src.get(src_k), dict) and "ttft_p50_ms" in probe_src[src_k]:
                 ttft_probes[topo_k] = float(probe_src[src_k]["ttft_p50_ms"])
 
-    # Parse BetterBench JSONs
+    # Optional Tier 1 (valinor-engine --bench-json) inputs
+    tier1_map_cfg = {
+        "linux_1x": cfg.get("tier1_linux_1x"),
+        "linux_2x": cfg.get("tier1_linux_2x"),
+        "win_1x": cfg.get("tier1_win"),
+    }
+    tier1_metrics: Dict[str, Dict[str, Any]] = {}
+    for t_key, t_path in tier1_map_cfg.items():
+        if not t_path:
+            continue
+        parsed_t1 = parse_tier1_bench_json(pathlib.Path(t_path), model_cfg)
+        tier1_metrics[t_key] = parsed_t1
+        report.setdefault("tier1", {})[t_key] = parsed_t1
+
+    # Fallback hardware calibration from Tier 1 when explicit --hw-cal-* wasn't provided
+    if "linux_1x" in tier1_metrics and "sustained_read_gbps" not in hw_linux_explicit_keys:
+        if "calibrated_read_gbps" in tier1_metrics["linux_1x"] and not (
+            isinstance(rocprof_json_doc, dict) and isinstance(rocprof_json_doc.get("hw_cal"), dict)
+        ):
+            hw_linux["sustained_read_gbps"] = float(tier1_metrics["linux_1x"]["calibrated_read_gbps"])
+    if "win_1x" in tier1_metrics:
+        if "sustained_read_gbps" not in hw_win_explicit_keys and "calibrated_read_gbps" in tier1_metrics["win_1x"]:
+            hw_win["sustained_read_gbps"] = float(tier1_metrics["win_1x"]["calibrated_read_gbps"])
+        if "pcie_h2d_gbps" not in hw_win_explicit_keys and "calibrated_pcie_h2d_gbps" in tier1_metrics["win_1x"]:
+            hw_win["pcie_h2d_gbps"] = float(tier1_metrics["win_1x"]["calibrated_pcie_h2d_gbps"])
+
+    # Parse BetterBench (standard Tier 3) or dev_server_bench.py (--dev-proxy Tier 2) JSONs
     bb_map = {
         "linux_1x": cfg.get("bb_linux_1x"),
         "linux_2x": cfg.get("bb_linux_2x"),
         "win_1x": cfg.get("bb_win_1x"),
     }
     topo_metrics: Dict[str, Dict[str, Any]] = {}
+    dev_proxy_raw: Dict[str, Dict[str, Any]] = {}
     for topo_key, bb_path in bb_map.items():
         if not bb_path:
             continue
-        rec, bb_checks = audit_betterbench_json(
-            pathlib.Path(bb_path),
-            topology_label=topo_key,
-            min_version=min_bb_version,
-            allow_warm_cache=allow_warm_cache,
-        )
+        if dev_proxy:
+            rec, bb_checks, raw_doc = audit_dev_proxy_json(
+                pathlib.Path(bb_path),
+                topology_label=topo_key,
+                allow_warm_cache=allow_warm_cache,
+                waivers=waivers,
+            )
+            dev_proxy_raw[topo_key] = raw_doc
+        else:
+            rec, bb_checks = audit_betterbench_json(
+                pathlib.Path(bb_path),
+                topology_label=topo_key,
+                min_version=min_bb_version,
+                allow_warm_cache=allow_warm_cache,
+            )
         if topo_key in ttft_probes:
             rec["ttft_autopilot_ms"] = ttft_probes[topo_key]
             rec["ttft_ms"] = ttft_probes[topo_key]
@@ -1791,22 +2538,34 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         if isinstance(rocprof_json_doc, dict)
         else {}
     )
-    if "linux_1x" in topo_metrics or cal_roof_blk:
+    t1_l1 = tier1_metrics.get("linux_1x")
+    if "linux_1x" in topo_metrics or t1_l1 or (cal_roof_blk and not dev_proxy):
         sustained_read = float(hw_linux.get("sustained_read_gbps", 782.64))
         total_bytes = float(model_cfg.get("total_spec_weight_bytes", 16_795_044_256))
-        if "decode_target_plus_dflash2_gbps" in cal_roof_blk:
+        if t1_l1 and float(t1_l1.get("engine_bench_unprofiled_step_p50_ms") or 0.0) > 0.0:
+            p50_ms = float(t1_l1["engine_bench_unprofiled_step_p50_ms"])
+            eff_gbps = total_bytes / (p50_ms * 1e6)
+            l1_dec_src = "tier1_engine"
+        elif (not dev_proxy) and "decode_target_plus_dflash2_gbps" in cal_roof_blk:
             eff_gbps = float(cal_roof_blk["decode_target_plus_dflash2_gbps"])
-        else:
-            p50_ms = float(cal_roof_blk.get("decode_update_p50_ms", topo_metrics.get("linux_1x", {}).get("p50_ms", 0.0)))
+            l1_dec_src = "rocprof_json"
+        elif (not dev_proxy) and "decode_update_p50_ms" in cal_roof_blk:
+            p50_ms = float(cal_roof_blk["decode_update_p50_ms"])
             eff_gbps = (total_bytes / (p50_ms * 1e6)) if p50_ms > 0 else 0.0
+            l1_dec_src = "rocprof_json"
+        else:
+            p50_ms = float(topo_metrics.get("linux_1x", {}).get("p50_ms", 0.0))
+            eff_gbps = (total_bytes / (p50_ms * 1e6)) if p50_ms > 0 else 0.0
+            l1_dec_src = "tier2_http" if dev_proxy else "betterbench_http"
 
         read_ratio_pct = (eff_gbps / sustained_read * 100.0) if sustained_read > 0 else 0.0
         report["roofline"]["linux_1x_decode_read_pct"] = round(read_ratio_pct, 2)
+        src_suffix = f" [{l1_dec_src}]" if (dev_proxy or t1_l1) else ""
         checks.append(
             CheckResult(
                 name="linux_1x.roofline_decode_vram_read",
                 passed=(read_ratio_pct >= 75.0 - 1e-9),
-                detail=f"{eff_gbps:.2f} / {sustained_read:.2f} GB/s = {read_ratio_pct:.2f}% (floor >= 75.0%)",
+                detail=f"{eff_gbps:.2f} / {sustained_read:.2f} GB/s = {read_ratio_pct:.2f}% (floor >= 75.0%){src_suffix}",
             )
         )
 
@@ -1815,8 +2574,14 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         flops_per_tok = float(model_cfg.get("prefill_linear_flops_per_tok", 47_492_104_192)) + float(
             model_cfg.get("prefill_attn_flops_per_tok_at_2048", 872_415_232)
         )
-        if "prefill_2048_achieved_tflops" in cal_roof_blk:
+        if dev_proxy and "prefill_2k" in topo_metrics.get("linux_1x", {}):
+            pp2k = float(topo_metrics["linux_1x"]["prefill_2k"])
+            ach_tflops = pp2k * flops_per_tok / 1e12
+        elif (not dev_proxy) and "prefill_2048_achieved_tflops" in cal_roof_blk:
             ach_tflops = float(cal_roof_blk["prefill_2048_achieved_tflops"])
+        elif t1_l1 and "prefill_2k" in t1_l1:
+            pp2k = float(t1_l1["prefill_2k"])
+            ach_tflops = pp2k * flops_per_tok / 1e12
         else:
             pp2k = float(cal_roof_blk.get("prefill_2048_tok_s", topo_metrics.get("linux_1x", {}).get("prefill_2k", 0.0)))
             ach_tflops = pp2k * flops_per_tok / 1e12
@@ -1869,9 +2634,23 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             max_offloaded_layers=max_offloaded,
             waivers=waivers,
             hw_win_explicit_keys=hw_win_explicit_keys,
+            tier1_win=tier1_metrics.get("win_1x"),
         )
         report["roofline"]["win_1x_dense_host_stream"] = win_pf_summary
         checks.extend(win_pf_checks)
+    elif dev_proxy and ("win_1x" in dev_proxy_raw or "win_1x" in tier1_metrics):
+        win_dp_summary, win_dp_checks = audit_win_dev_proxy_roofline(
+            dev_proxy_raw.get("win_1x"),
+            topo_metrics.get("win_1x"),
+            model_cfg,
+            hw_win,
+            max_offloaded_layers=max_offloaded,
+            waivers=waivers,
+            hw_win_explicit_keys=hw_win_explicit_keys,
+            tier1_win=tier1_metrics.get("win_1x"),
+        )
+        report["roofline"]["win_1x_dense_host_stream"] = win_dp_summary
+        checks.extend(win_dp_checks)
 
     # Zone 1 llvm-cov report check
     if cfg.get("llvm_cov_report"):
@@ -2418,9 +3197,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--config", type=pathlib.Path, default=None, help="JSON gate configuration file")
     p.add_argument("--preset", choices=sorted(PRESETS.keys()), default=None, help="Built-in milestone gate preset")
-    p.add_argument("--bb-linux-1x", type=pathlib.Path, default=None, help="1x Linux BetterBench JSON")
-    p.add_argument("--bb-linux-2x", type=pathlib.Path, default=None, help="2x TP Linux BetterBench JSON")
-    p.add_argument("--bb-win-1x", type=pathlib.Path, default=None, help="1x Windows BetterBench JSON")
+    p.add_argument(
+        "--dev-proxy",
+        action="store_true",
+        help="Tier 2 dev-proxy mode: accept dev_server_bench.py JSONs (provenance_tier='tier2_dev_proxy', schema_version=1)",
+    )
+    p.add_argument("--bb-linux-1x", type=pathlib.Path, default=None, help="1x Linux BetterBench (or Tier 2 dev-proxy) JSON")
+    p.add_argument(
+        "--bb-linux-2x",
+        "--bb-linux-2x-tp",
+        dest="bb_linux_2x",
+        type=pathlib.Path,
+        default=None,
+        help="2x TP Linux BetterBench (or Tier 2 dev-proxy) JSON",
+    )
+    p.add_argument("--bb-win-1x", type=pathlib.Path, default=None, help="1x Windows BetterBench (or Tier 2 dev-proxy) JSON")
+    p.add_argument("--tier1-win", "--tier1-win-1x", dest="tier1_win", type=pathlib.Path, default=None, help="Optional 1x Windows Tier 1 valinor-engine --bench-json")
+    p.add_argument("--tier1-linux-1x", type=pathlib.Path, default=None, help="Optional 1x Linux Tier 1 valinor-engine --bench-json")
+    p.add_argument(
+        "--tier1-linux-2x-tp",
+        "--tier1-linux-2x",
+        dest="tier1_linux_2x",
+        type=pathlib.Path,
+        default=None,
+        help="Optional 2x TP Linux Tier 1 valinor-engine --bench-json",
+    )
     p.add_argument("--ttft-probe-json", type=pathlib.Path, default=None, help="Default-Autopilot warm TTFT probe JSON")
     p.add_argument("--np8-json", type=pathlib.Path, default=None, help="Multi-stream -np 8 concurrency JSON")
     p.add_argument("--legacy-baseline", type=pathlib.Path, default=None, help="Legacy baseline JSON override")
@@ -2469,6 +3270,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "bb_linux_1x": str(args.bb_linux_1x) if args.bb_linux_1x else None,
         "bb_linux_2x": str(args.bb_linux_2x) if args.bb_linux_2x else None,
         "bb_win_1x": str(args.bb_win_1x) if args.bb_win_1x else None,
+        "tier1_win": str(args.tier1_win) if args.tier1_win else None,
+        "tier1_linux_1x": str(args.tier1_linux_1x) if args.tier1_linux_1x else None,
+        "tier1_linux_2x": str(args.tier1_linux_2x) if args.tier1_linux_2x else None,
         "ttft_probe_json": str(args.ttft_probe_json) if args.ttft_probe_json else None,
         "np8_json": str(args.np8_json) if args.np8_json else None,
         "legacy_baseline_path": str(args.legacy_baseline) if args.legacy_baseline else None,
@@ -2492,6 +3296,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if v is not None:
             cfg[k] = v
 
+    if args.dev_proxy:
+        cfg["dev_proxy"] = True
     if args.strict_self:
         cfg["strict_self"] = True
     if args.allow_warm_cache:
