@@ -35,6 +35,7 @@ std::string_view phase_name(Phase phase) noexcept {
         case Phase::Draft:     return "Draft";
         case Phase::Sample:    return "Sample";
         case Phase::Other:     return "Other";
+        case Phase::LmHead:    return "LM_Head";
         case Phase::Count:     break;
     }
     return "Other";
@@ -120,6 +121,34 @@ core::Status RooflineProfiler::reserve_gpu_events(size_t max_pairs, int device_i
     event_pool_    = std::move(pool);
     event_device_  = device_id;
     pending_count_ = 0u;
+#if defined(_WIN32)
+    // Calibrate Windows WDDM stream submit+sync overhead once outside hot loops
+    // so steady_clock GPU-phase profiling avoids ROCm-on-Windows hipEventElapsedTime glitches.
+    win_sync_overhead_ms_ = 0.0;
+    {
+        auto st_res  = runtime::HipStream::create(device_id);
+        auto buf_res = runtime::HipDeviceBuffer::allocate(64u, device_id);
+        if (st_res.ok() && buf_res.ok()) {
+            auto& st  = st_res.value();
+            auto& buf = buf_res.value();
+            for (int w = 0; w < 5; ++w) {
+                (void)buf.memset_async(0, 4u, st);
+                (void)st.synchronize();
+            }
+            std::vector<double> ov;
+            ov.reserve(15u);
+            for (int it = 0; it < 15; ++it) {
+                const auto t0 = std::chrono::steady_clock::now();
+                (void)buf.memset_async(0, 4u, st);
+                (void)st.synchronize();
+                const auto t1 = std::chrono::steady_clock::now();
+                ov.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            }
+            std::sort(ov.begin(), ov.end());
+            win_sync_overhead_ms_ = std::clamp(compute_percentile_ms(ov, 50.0), 0.0, 0.080);
+        }
+    }
+#endif
     return core::Status::Ok();
 #else
     (void)max_pairs;
@@ -141,6 +170,16 @@ int32_t RooflineProfiler::begin_gpu_phase(
     }
     const size_t slot = pending_count_;
     auto& pair = event_pool_[slot];
+#if defined(_WIN32)
+    (void)stream.synchronize();
+    pair.host_t0           = std::chrono::steady_clock::now();
+    pair.host_ms           = -1.0;
+    pair.phase             = phase;
+    pair.theoretical_bytes = theoretical_bytes;
+    pair.closed            = false;
+    ++pending_count_;
+    return static_cast<int32_t>(slot);
+#else
     if (!pair.start.valid() || !pair.end.valid()) {
         return -1;
     }
@@ -152,6 +191,7 @@ int32_t RooflineProfiler::begin_gpu_phase(
     pair.closed            = false;
     ++pending_count_;
     return static_cast<int32_t>(slot);
+#endif
 #else
     (void)stream;
     (void)phase;
@@ -166,9 +206,17 @@ void RooflineProfiler::end_gpu_phase(const runtime::HipStream& stream, int32_t s
         return;
     }
     auto& pair = event_pool_[static_cast<size_t>(slot)];
+#if defined(_WIN32)
+    (void)stream.synchronize();
+    const auto t1 = std::chrono::steady_clock::now();
+    const double raw_ms = std::chrono::duration<double, std::milli>(t1 - pair.host_t0).count();
+    pair.host_ms = std::max(0.0, raw_ms - win_sync_overhead_ms_);
+    pair.closed  = true;
+#else
     if (pair.end.record(stream).ok()) {
         pair.closed = true;
     }
+#endif
 #else
     (void)stream;
     (void)slot;
@@ -180,6 +228,20 @@ void RooflineProfiler::flush_gpu_events() noexcept {
     if (pending_count_ == 0u) {
         return;
     }
+#if defined(_WIN32)
+    for (size_t i = 0u; i < pending_count_; ++i) {
+        auto& pair = event_pool_[i];
+        if (!pair.closed) {
+            continue;
+        }
+        if (std::isfinite(pair.host_ms) && pair.host_ms >= 0.0) {
+            record_sample(pair.phase, pair.host_ms, pair.theoretical_bytes);
+        }
+        pair.host_ms = -1.0;
+        pair.closed  = false;
+    }
+    pending_count_ = 0u;
+#else
     // Synchronize the last closed end event once so all preceding pairs are ready.
     for (size_t i = pending_count_; i > 0u; --i) {
         auto& pair = event_pool_[i - 1u];
@@ -200,6 +262,7 @@ void RooflineProfiler::flush_gpu_events() noexcept {
         pair.closed = false;
     }
     pending_count_ = 0u;
+#endif
 #else
     pending_count_ = 0u;
 #endif

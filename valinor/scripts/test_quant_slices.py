@@ -1,0 +1,950 @@
+#!/usr/bin/env python3
+"""Valinor Native 36-Slice Quant Verification Suite (Passes 1-5).
+
+Executes all 5 automated verification passes across the 33 pure + 3 mixed
+2-layer Muse-Glimmer slices (Plan 2 §3):
+
+  Pass 1 — Load & Wire Integrity:
+    Real MuseGlimmerRunner::load() across all 36 slices, verifying 0 OOM,
+    finite fp8_w_scale on every repacked matrix, 0.000 MiB WDDM Shared spill,
+    finite logits, and fast load latency.
+  Pass 2 — Real-Weight Numerical Accuracy & Monotonicity Ladder:
+    Evaluates a fixed 256-token mixed prose+code prompt against
+    muse-2L-BF16.gguf, computing exact full-vocabulary D_KL(P_BF16 || P_quant),
+    top-1 greedy match, 16-token greedy agreement, cosine similarity, and
+    bitrate-tier monotonicity.
+  Pass 3 — Execution-Path Equivalence:
+    3A: HIP Graph vs --no-graphs (100% bit-identical greedy + max |diff| <= 1e-4).
+    3B: On gfx12 (RDNA 4): --gfx12-native-wmma on vs off on T=256 prefill
+        (exact full-vocab D_KL(P_FP16 || P_FP8) <= 0.015 across all 36 slices).
+  Pass 4 — TP=2 Sharding Parity:
+    --tp-same-gpu 2 (or --tp 2 with --tp-mode physical) vs 1x GPU across all
+    36 slices (catches sub-block column-slicing bugs on 64/256-elem blocks).
+  Pass 5 — Compiler & ISA Rigor:
+    check_zero_spill.py (0 B private_segment_size) + check_isa_hazards.py
+    (0 VALUTransUseHazard violations).
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+import ctypes
+import dataclasses
+import json
+import math
+import os
+import pathlib
+import re
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+VPAR_MAGIC = 0x52415056  # "VPAR"
+
+# Fixed mixed prose + C++20 code prompt (~320 tokens; truncated cleanly to exact 256 tokens).
+FIXED_MIXED_PROMPT_TEXT = (
+    "In modern GPU inference engines, memory bandwidth determines single-stream decode latency "
+    "while matrix-multiply throughput dominates long-prompt prefill. Designing a clean-room "
+    "quantized tensor layout requires aligning weight tiles to 128-byte cache lines so every "
+    "Wave32 lane issues coalesced vector loads without bank conflicts or register spilling.\n\n"
+    "Consider the following C++20 ring buffer implementation used to stage asynchronous DMA "
+    "transfers across pinned host memory and device VRAM:\n\n"
+    "```cpp\n"
+    "#include <atomic>\n"
+    "#include <cstddef>\n"
+    "#include <cstdint>\n"
+    "#include <optional>\n\n"
+    "template <typename T, size_t Capacity>\n"
+    "class BoundedRingQueue {\n"
+    "    static_assert((Capacity & (Capacity - 1u)) == 0u, \"Capacity must be a power of two\");\n"
+    "public:\n"
+    "    bool try_push(const T& item) noexcept {\n"
+    "        const size_t head = head_.load(std::memory_order_relaxed);\n"
+    "        const size_t next = (head + 1u) & (Capacity - 1u);\n"
+    "        if (next == tail_.load(std::memory_order_acquire)) {\n"
+    "            return false;\n"
+    "        }\n"
+    "        slots_[head] = item;\n"
+    "        head_.store(next, std::memory_order_release);\n"
+    "        return true;\n"
+    "    }\n"
+    "    std::optional<T> try_pop() noexcept {\n"
+    "        const size_t tail = tail_.load(std::memory_order_relaxed);\n"
+    "        if (tail == head_.load(std::memory_order_acquire)) {\n"
+    "            return std::nullopt;\n"
+    "        }\n"
+    "        T out = slots_[tail];\n"
+    "        tail_.store((tail + 1u) & (Capacity - 1u), std::memory_order_release);\n"
+    "        return out;\n"
+    "    }\n"
+    "private:\n"
+    "    T slots_[Capacity]{};\n"
+    "    std::atomic<size_t> head_{0u};\n"
+    "    std::atomic<size_t> tail_{0u};\n"
+    "};\n"
+    "```\n\n"
+    "Explain why acquire-release ordering suffices on x86-64 and ARM64 hosts, how false sharing "
+    "between head_ and tail_ can be prevented with alignas(64), and how quantized GEMM kernels "
+    "amortize weight dequantization across sixteen verified speculative tokens in parallel."
+)
+
+
+@dataclasses.dataclass
+class VparDump:
+    model_name: str
+    prompt_tokens: List[int]
+    generated_tokens: List[int]
+    logits: array.array  # float32 array
+
+
+def parse_vpar_bin(path: pathlib.Path) -> VparDump:
+    raw = path.read_bytes()
+    if len(raw) < 12:
+        raise ValueError(f"VPAR file too small: {path}")
+    magic, ver, name_len = struct.unpack_from("<III", raw, 0)
+    if magic != VPAR_MAGIC or ver != 1:
+        raise ValueError(f"Invalid VPAR header in {path}: magic=0x{magic:08x}, ver={ver}")
+    cur = 12
+    model_name = raw[cur : cur + name_len].decode("utf-8", errors="replace")
+    cur += name_len
+
+    (n_prompt,) = struct.unpack_from("<I", raw, cur)
+    cur += 4
+    prompt_tokens = list(struct.unpack_from(f"<{n_prompt}i", raw, cur)) if n_prompt else []
+    cur += 4 * n_prompt
+
+    (n_gen,) = struct.unpack_from("<I", raw, cur)
+    cur += 4
+    gen_tokens = list(struct.unpack_from(f"<{n_gen}i", raw, cur)) if n_gen else []
+    cur += 4 * n_gen
+
+    (n_logits,) = struct.unpack_from("<I", raw, cur)
+    cur += 4
+    logits = array.array("f")
+    logits.frombytes(raw[cur : cur + 4 * n_logits])
+    if sys.byteorder != "little":
+        logits.byteswap()
+    if len(logits) != n_logits:
+        raise ValueError(f"Truncated VPAR logits in {path}: got {len(logits)}, expected {n_logits}")
+    return VparDump(model_name, prompt_tokens, gen_tokens, logits)
+
+
+def logits_all_finite(logits: array.array) -> bool:
+    return all(math.isfinite(x) for x in logits)
+
+
+def argmax_index(logits: array.array) -> int:
+    best_i = 0
+    best_v = logits[0]
+    for i, v in enumerate(logits):
+        if v > best_v:
+            best_v = v
+            best_i = i
+    return best_i
+
+
+def compare_logits(ref: array.array, act: array.array) -> Dict[str, Any]:
+    """Compute exact full-vocabulary D_KL(P_ref || P_act), cosine similarity, max |diff|, and argmax match."""
+    n = len(ref)
+    if n == 0 or len(act) != n:
+        return {
+            "finite": False,
+            "kl_div": float("inf"),
+            "cosine": 0.0,
+            "max_abs_diff": float("inf"),
+            "mean_abs_diff": float("inf"),
+            "ref_argmax": -1,
+            "act_argmax": -1,
+            "top1_match": False,
+        }
+    if not logits_all_finite(ref) or not logits_all_finite(act):
+        return {
+            "finite": False,
+            "kl_div": float("inf"),
+            "cosine": 0.0,
+            "max_abs_diff": float("inf"),
+            "mean_abs_diff": float("inf"),
+            "ref_argmax": -1,
+            "act_argmax": -1,
+            "top1_match": False,
+        }
+
+    max_p = max(ref)
+    max_q = max(act)
+    ref_argmax = ref.index(max_p)
+    act_argmax = act.index(max_q)
+
+    # Pass 1: log-partition functions, dot product, norms, and diffs
+    sum_exp_p = 0.0
+    sum_exp_q = 0.0
+    dot = 0.0
+    norm_p = 0.0
+    norm_q = 0.0
+    max_diff = 0.0
+    sum_diff = 0.0
+    exp = math.exp
+    fabs = math.fabs
+
+    for a, b in zip(ref, act):
+        sum_exp_p += exp(a - max_p)
+        sum_exp_q += exp(b - max_q)
+        dot += a * b
+        norm_p += a * a
+        norm_q += b * b
+        d = fabs(a - b)
+        if d > max_diff:
+            max_diff = d
+        sum_diff += d
+
+    log_z_p = max_p + math.log(sum_exp_p)
+    log_z_q = max_q + math.log(sum_exp_q)
+
+    # Pass 2: exact D_KL(P || Q) = sum_i P_i * (log P_i - log Q_i)
+    kl = 0.0
+    for a, b in zip(ref, act):
+        lp = a - log_z_p
+        if lp > -40.0:  # exp(-40) < 4.3e-18 (below float64 machine epsilon)
+            p = exp(lp)
+            lq = b - log_z_q
+            kl += p * (lp - lq)
+    if kl < 0.0 and kl > -1e-9:
+        kl = 0.0
+
+    denom = math.sqrt(norm_p) * math.sqrt(norm_q)
+    cosine = (dot / denom) if denom > 0.0 else (1.0 if max_diff == 0.0 else 0.0)
+    return {
+        "finite": True,
+        "kl_div": kl,
+        "cosine": cosine,
+        "max_abs_diff": max_diff,
+        "mean_abs_diff": sum_diff / n,
+        "ref_argmax": int(ref_argmax),
+        "act_argmax": int(act_argmax),
+        "top1_match": (ref_argmax == act_argmax),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Windows PDH WDDM Shared-Spill Monitor (discrete GPU LUID)
+# ---------------------------------------------------------------------------
+class _PdhFmtCounterValue(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("longValue", ctypes.c_long), ("doubleValue", ctypes.c_double), ("largeValue", ctypes.c_longlong)]
+    _fields_ = [("CStatus", ctypes.c_uint32), ("_pad", ctypes.c_uint32), ("u", _U)]
+
+
+class _PdhFmtCounterValueItemW(ctypes.Structure):
+    _fields_ = [("szName", ctypes.c_wchar_p), ("FmtValue", _PdhFmtCounterValue)]
+
+
+class WinWddmSpillSampler:
+    PDH_FMT_LARGE = 0x00000400
+    PDH_MORE_DATA = 0x800007D2
+
+    def __init__(self) -> None:
+        self.available = False
+        self._pdh: Any = None
+        self._query = ctypes.c_void_p(0)
+        self._counters: Dict[str, ctypes.c_void_p] = {}
+        if sys.platform != "win32":
+            return
+        try:
+            pdh = ctypes.WinDLL("pdh.dll")
+            pdh.PdhOpenQueryW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            pdh.PdhOpenQueryW.restype = ctypes.c_uint32
+            pdh.PdhAddEnglishCounterW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            pdh.PdhAddEnglishCounterW.restype = ctypes.c_uint32
+            pdh.PdhCollectQueryData.argtypes = [ctypes.c_void_p]
+            pdh.PdhCollectQueryData.restype = ctypes.c_uint32
+            pdh.PdhGetFormattedCounterArrayW.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p
+            ]
+            pdh.PdhGetFormattedCounterArrayW.restype = ctypes.c_uint32
+            pdh.PdhCloseQuery.argtypes = [ctypes.c_void_p]
+            pdh.PdhCloseQuery.restype = ctypes.c_uint32
+
+            q = ctypes.c_void_p(0)
+            if pdh.PdhOpenQueryW(None, None, ctypes.byref(q)) != 0:
+                return
+            for key, path in (
+                ("dedicated", r"\GPU Process Memory(*)\Dedicated Usage"),
+                ("local", r"\GPU Process Memory(*)\Local Usage"),
+                ("shared", r"\GPU Process Memory(*)\Shared Usage"),
+            ):
+                hc = ctypes.c_void_p(0)
+                if pdh.PdhAddEnglishCounterW(q, path, None, ctypes.byref(hc)) == 0:
+                    self._counters[key] = hc
+            if not self._counters:
+                pdh.PdhCloseQuery(q)
+                return
+            self._pdh = pdh
+            self._query = q
+            self.available = True
+        except Exception:
+            self.available = False
+
+    def _read_pid_by_luid(self, hc: ctypes.c_void_p, pid_prefix: str) -> Dict[str, int]:
+        buf_sz = ctypes.c_uint32(0)
+        count = ctypes.c_uint32(0)
+        st = self._pdh.PdhGetFormattedCounterArrayW(hc, self.PDH_FMT_LARGE, ctypes.byref(buf_sz), ctypes.byref(count), None)
+        if st != self.PDH_MORE_DATA or buf_sz.value == 0:
+            return {}
+        raw = ctypes.create_string_buffer(buf_sz.value)
+        st = self._pdh.PdhGetFormattedCounterArrayW(hc, self.PDH_FMT_LARGE, ctypes.byref(buf_sz), ctypes.byref(count), raw)
+        if st != 0 or count.value == 0:
+            return {}
+        arr_t = _PdhFmtCounterValueItemW * count.value
+        items = ctypes.cast(raw, ctypes.POINTER(arr_t)).contents
+        out: Dict[str, int] = {}
+        for i in range(count.value):
+            name = items[i].szName
+            if not name:
+                continue
+            low = name.lower()
+            if low.startswith(pid_prefix) and items[i].FmtValue.CStatus == 0:
+                val = int(items[i].FmtValue.u.largeValue)
+                if val >= 0:
+                    luid = low[len(pid_prefix):] or "default"
+                    out[luid] = out.get(luid, 0) + val
+        return out
+
+    def sample_spill_mib(self, pid: int) -> Optional[Tuple[float, float]]:
+        """Return (wddm_vram_demotion_spill_mib, pinned_shared_mib) for the discrete GPU LUID.
+
+        Matches dev_server_bench.py's canonical WDDM spill formula:
+        Dedicated Usage - Local Usage > 0 indicates actual VRAM-to-Shared demotion spill,
+        whereas Shared Usage alone includes intentional hipHostMalloc pinned DMA staging buffers.
+        """
+        if not self.available or pid <= 0:
+            return None
+        try:
+            if self._pdh.PdhCollectQueryData(self._query) != 0:
+                return None
+            prefix = f"pid_{pid}_"
+            ded = self._read_pid_by_luid(self._counters["dedicated"], prefix) if "dedicated" in self._counters else {}
+            loc = self._read_pid_by_luid(self._counters["local"], prefix) if "local" in self._counters else {}
+            shr = self._read_pid_by_luid(self._counters["shared"], prefix) if "shared" in self._counters else {}
+            luids = set(ded.keys()) | set(loc.keys()) | set(shr.keys())
+            if not luids:
+                return None
+            # Pick the discrete GPU LUID with largest Dedicated Usage (avoids iGPU UMA false positives).
+            primary = max(luids, key=lambda l: (ded.get(l, 0), loc.get(l, 0)))
+            mib = 1024.0 * 1024.0
+            ded_mib = ded.get(primary, 0) / mib
+            loc_mib = loc.get(primary, ded.get(primary, 0)) / mib
+            shr_mib = shr.get(primary, 0) / mib
+            demotion_mib = max(0.0, ded_mib - loc_mib)
+            return demotion_mib, shr_mib
+        except Exception:
+            return None
+
+    def close(self) -> None:
+        if self._pdh is not None and self._query.value:
+            try:
+                self._pdh.PdhCloseQuery(self._query)
+            except Exception:
+                pass
+            self._query = ctypes.c_void_p(0)
+        self.available = False
+
+
+def make_engine_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    if sys.platform == "win32":
+        local_app = env.get("LOCALAPPDATA", "")
+        rocm_bin = pathlib.Path(local_app) / "Valinor" / "rocm-10.2" / "bin"
+        if rocm_bin.is_dir():
+            env["PATH"] = str(rocm_bin) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def resolve_default_engine_bin(repo_valinor_dir: pathlib.Path) -> pathlib.Path:
+    exe = "valinor-engine.exe" if sys.platform == "win32" else "valinor-engine"
+    candidates = [
+        repo_valinor_dir.parent / "build-standalone" / "engine" / exe,
+        repo_valinor_dir / "build" / "engine" / exe,
+        repo_valinor_dir.parent / "build" / "engine" / exe,
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    return candidates[0]
+
+
+def detect_gpu_arch(engine_bin: pathlib.Path, any_slice_path: pathlib.Path, env: Dict[str, str]) -> Tuple[str, str]:
+    proc = subprocess.run(
+        [str(engine_bin), "--valinor-auto-dry-run", "--json", "-m", str(any_slice_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if proc.returncode == 0:
+        try:
+            d = json.loads(proc.stdout)
+            ranks = d.get("ranks", [])
+            if ranks:
+                arch = str(ranks[0].get("arch", "unknown"))
+                ver = str(ranks[0].get("gfx_target_version", ""))
+                return arch, ver
+        except Exception:
+            pass
+    return "unknown", ""
+
+
+def run_engine_capture(
+    cmd: List[str],
+    env: Dict[str, str],
+    spill_sampler: Optional[WinWddmSpillSampler] = None,
+    timeout_s: float = 120.0,
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    peak_spill_mib = 0.0
+    peak_shared_mib = 0.0
+    stop_evt = threading.Event()
+
+    def poll_spill() -> None:
+        nonlocal peak_spill_mib, peak_shared_mib
+        if spill_sampler is None or not spill_sampler.available:
+            return
+        while not stop_evt.is_set() and proc.poll() is None:
+            v = spill_sampler.sample_spill_mib(proc.pid)
+            if v is not None:
+                dem, shr = v
+                if dem > peak_spill_mib:
+                    peak_spill_mib = dem
+                if shr > peak_shared_mib:
+                    peak_shared_mib = shr
+            stop_evt.wait(0.05)
+
+    poller = threading.Thread(target=poll_spill, daemon=True)
+    poller.start()
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        stop_evt.set()
+        poller.join(timeout=1.0)
+        return {
+            "returncode": -1,
+            "stdout": stdout,
+            "stderr": stderr + "\n[TIMEOUT]",
+            "wall_ms": (time.perf_counter() - t0) * 1000.0,
+            "peak_spill_mib": peak_spill_mib,
+            "peak_shared_mib": peak_shared_mib,
+            "load_ms": None,
+            "fp8_scales_finite": False,
+        }
+    stop_evt.set()
+    poller.join(timeout=1.0)
+    wall_ms = (time.perf_counter() - t0) * 1000.0
+
+    load_ms = None
+    fp8_finite = True
+    m_load = re.search(r"loaded model in ([0-9.]+) ms \| fp8_scales_finite=(true|false)", stderr)
+    if m_load:
+        load_ms = float(m_load.group(1))
+        fp8_finite = (m_load.group(2) == "true")
+
+    return {
+        "returncode": proc.returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "wall_ms": wall_ms,
+        "peak_spill_mib": peak_spill_mib,
+        "peak_shared_mib": peak_shared_mib,
+        "load_ms": load_ms,
+        "fp8_scales_finite": fp8_finite,
+    }
+
+
+def accuracy_tier_limits(quant_name: str, bpw: float) -> Tuple[str, float, float]:
+    """Return (tier_name, max_kl_div, min_cosine) sanity bounds for real-weight Pass 2."""
+    if quant_name in ("BF16", "F16"):
+        return ("native16", 0.005, 0.999)
+    if bpw >= 8.0:
+        return ("8bit", 0.05, 0.995)
+    if bpw >= 6.0:
+        return ("6bit", 0.12, 0.992)
+    if bpw >= 5.0:
+        return ("5bit", 0.20, 0.985)
+    if bpw >= 4.0:
+        return ("4bit", 0.45, 0.965)
+    if bpw >= 3.0:
+        return ("3bit", 1.25, 0.920)
+    if bpw >= 2.0:
+        return ("2bit", 3.50, 0.800)
+    return ("1bit", 8.00, 0.650)
+
+
+def format_markdown_report(report: Dict[str, Any]) -> str:
+    lines: List[str] = []
+    lines.append("# Valinor Native 36-Slice Quant Verification Report (Passes 1–5)\n")
+    lines.append(f"- **Slice Dir:** `{report['slice_dir']}`")
+    lines.append(f"- **GPU Arch:** `{report['gpu_arch']}` (`{report['gfx_target_version']}`) | **Prompt Tokens:** `{report['prompt_len']}`")
+    lines.append(f"- **Pass 1 (Load/Wire/Spill):** `{'PASS' if report['pass1_passed'] else 'FAIL'}`")
+    lines.append(f"- **Pass 2 (Real-Weight Accuracy & Ladder):** `{'PASS' if report['pass2_passed'] else 'FAIL'}` (Monotonicity: `{'PASS' if report['monotonicity_passed'] else 'FAIL'}`)")
+    lines.append(f"- **Pass 3 (Graph == No-Graph & FP8 == FP16):** `{'PASS' if report['pass3_passed'] else 'FAIL'}`")
+    lines.append(f"- **Pass 4 (TP=2 Sharding Parity):** `{'SKIPPED' if report['pass4_skipped'] else ('PASS' if report['pass4_passed'] else 'FAIL')}`")
+    lines.append(f"- **Pass 5 (Zero-Spill & ISA Hazards):** `{'PASS' if report['pass5_passed'] else 'FAIL'}`")
+    lines.append(f"- **OVERALL:** **`{'PASS' if report['all_passed'] else 'FAIL'}`** ({report['wall_s']:.1f}s)\n")
+
+    lines.append("| Quant | BPW | Load (ms) | Shared Spill (MiB) | KL vs BF16 | Cos vs BF16 | Top1 | Graph==NoG maxΔ | FP8 vs FP16 KL | TP2 vs 1x KL | Status |")
+    lines.append("|---|---:|---:|---:|---:|---:|:---:|---:|---:|---:|:---:|")
+    for r in report["slices"]:
+        load_s = f"{r['load_ms']:.0f}" if r.get("load_ms") is not None else "—"
+        kl_s = f"{r['pass2_kl']:.5f}" if r.get("pass2_kl") is not None else "—"
+        cos_s = f"{r['pass2_cosine']:.5f}" if r.get("pass2_cosine") is not None else "—"
+        top1_s = "✓" if r.get("pass2_top1_match") else "✗"
+        ng_s = f"{r['pass3_nograph_max_diff']:.2e}" if r.get("pass3_nograph_max_diff") is not None else "—"
+        fp8_s = f"{r['pass3_fp8_kl']:.5f}" if r.get("pass3_fp8_kl") is not None else "N/A"
+        tp_s = f"{r['pass4_tp_kl']:.5f}" if r.get("pass4_tp_kl") is not None else ("SKIP" if report["pass4_skipped"] else "—")
+        status = "PASS" if r["overall_pass"] else "FAIL"
+        lines.append(
+            f"| `{r['quant_name']}` | {r['bpw']:.3f} | {load_s} | {r['peak_spill_mib']:.3f} | "
+            f"{kl_s} | {cos_s} | {top1_s} | {ng_s} | {fp8_s} | {tp_s} | **{status}** |"
+        )
+
+    if report.get("tier_medians"):
+        lines.append("\n## Bitrate Monotonicity Ladder (Median KL vs BF16)\n")
+        lines.append("| Tier | Slices | Median KL | Median Cosine |")
+        lines.append("|---|---:|---:|---:|")
+        for tm in report["tier_medians"]:
+            lines.append(f"| `{tm['tier']}` | {tm['count']} | {tm['median_kl']:.5f} | {tm['median_cosine']:.5f} |")
+
+    if report.get("failures"):
+        lines.append("\n## Failures / Anomalies\n")
+        for f in report["failures"]:
+            lines.append(f"- {f}")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    valinor_dir = pathlib.Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(description="Valinor Native 36-Slice Quant Verification Suite (Passes 1-5)")
+    parser.add_argument("--slice-dir", type=pathlib.Path, default=pathlib.Path(r"D:\Models\quant-slices-muse-2L"))
+    parser.add_argument("--engine-bin", type=pathlib.Path, default=resolve_default_engine_bin(valinor_dir))
+    parser.add_argument("--only", type=str, default="", help="Optional CSV of quant names to test (e.g. Q4_K,IQ2_XS)")
+    parser.add_argument("--skip-tp", action="store_true", help="Skip Pass 4 TP=2 sharding parity check")
+    parser.add_argument("--tp-mode", choices=("same-gpu", "physical"), default="same-gpu")
+    parser.add_argument("--ctx", type=int, default=2048)
+    parser.add_argument("--max-tokens", type=int, default=16)
+    parser.add_argument("--json", dest="json_out", type=pathlib.Path, default=None)
+    parser.add_argument("--markdown", dest="md_out", type=pathlib.Path, default=None)
+    args = parser.parse_args(argv)
+
+    t0_all = time.perf_counter()
+    manifest_path = args.slice_dir / "manifest.json"
+    if not manifest_path.is_file():
+        print(f"[test_quant_slices] ERROR: manifest.json not found at {manifest_path}", file=sys.stderr)
+        return 2
+    if not args.engine_bin.is_file():
+        print(f"[test_quant_slices] ERROR: engine binary not found at {args.engine_bin}", file=sys.stderr)
+        return 2
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    all_slices: List[Dict[str, Any]] = list(manifest.get("slices", []))
+    if not all_slices:
+        print("[test_quant_slices] ERROR: manifest contains 0 slices", file=sys.stderr)
+        return 2
+
+    only_set = {x.strip().upper() for x in args.only.split(",") if x.strip()} if args.only else set()
+    bf16_entry = next((s for s in all_slices if str(s.get("quant_name", "")).upper() == "BF16"), None)
+    if bf16_entry is None:
+        print("[test_quant_slices] ERROR: muse-2L-BF16.gguf entry missing from manifest.json", file=sys.stderr)
+        return 2
+
+    selected: List[Dict[str, Any]] = []
+    if only_set:
+        selected = [s for s in all_slices if str(s.get("quant_name", "")).upper() in only_set]
+        if not selected:
+            print(f"[test_quant_slices] ERROR: --only matched 0 slices from {sorted(only_set)}", file=sys.stderr)
+            return 2
+    else:
+        selected = all_slices
+
+    # Always put BF16 first so its golden logits are captured before comparing others.
+    ordered_slices = [bf16_entry] + [s for s in selected if s is not bf16_entry]
+    include_bf16_in_report = (not only_set) or ("BF16" in only_set)
+
+    env = make_engine_env()
+    bf16_path = args.slice_dir / bf16_entry["filename"]
+    gpu_arch, gfx_ver = detect_gpu_arch(args.engine_bin, bf16_path, env)
+    is_gfx12 = (gpu_arch.lower() == "gfx12")
+    print(f"[test_quant_slices] slices={len(selected)} (total manifest={len(all_slices)}) | arch={gpu_arch} ({gfx_ver}) | is_gfx12={is_gfx12}")
+
+    spill_sampler = WinWddmSpillSampler()
+    failures: List[str] = []
+    slice_results: List[Dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="valinor_qslice_test_") as tmp_s:
+        tmp_dir = pathlib.Path(tmp_s)
+
+        # Step 0: Tokenize fixed mixed prose+code prompt via BF16 GGUF to obtain exact 256 deterministic token IDs
+        tok_probe_bin = tmp_dir / "tok_probe.bin"
+        probe_res = run_engine_capture(
+            [
+                str(args.engine_bin),
+                "-m", str(bf16_path),
+                "--valinor-auto", "off",
+                "-c", str(args.ctx),
+                "-ub", "512",
+                "--prompt", FIXED_MIXED_PROMPT_TEXT,
+                "--max-tokens", "1",
+                "--dump-ref", str(tok_probe_bin),
+            ],
+            env=env,
+        )
+        if probe_res["returncode"] != 0 or not tok_probe_bin.is_file():
+            print(f"[test_quant_slices] ERROR: failed tokenizing fixed prompt on BF16:\n{probe_res['stderr']}", file=sys.stderr)
+            spill_sampler.close()
+            return 1
+        probe_vpar = parse_vpar_bin(tok_probe_bin)
+        prompt_ids = list(probe_vpar.prompt_tokens)
+        if len(prompt_ids) >= 256:
+            prompt_ids = prompt_ids[:256]
+        else:
+            # Deterministically repeat body tokens (skipping BOS) to reach exact 256 tokens
+            body = prompt_ids[1:] if len(prompt_ids) > 1 else prompt_ids
+            while len(prompt_ids) < 256:
+                prompt_ids.extend(body)
+            prompt_ids = prompt_ids[:256]
+        prompt_csv = ",".join(str(t) for t in prompt_ids)
+        print(f"[test_quant_slices] Locked fixed 256-token mixed prose+code prompt (first 6 IDs: {prompt_ids[:6]})")
+
+        bf16_ref: Optional[VparDump] = None
+
+        for idx, entry in enumerate(ordered_slices):
+            qname = str(entry["quant_name"])
+            fname = str(entry["filename"])
+            bpw = float(entry["bpw"])
+            fpath = args.slice_dir / fname
+            safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", qname)
+            print(f"[{idx + 1}/{len(ordered_slices)}] Verifying {qname} ({bpw:.3f} bpw)...", flush=True)
+
+            rec: Dict[str, Any] = {
+                "quant_name": qname,
+                "filename": fname,
+                "bpw": bpw,
+                "is_mixed": bool(entry.get("is_mixed", False)),
+                "load_ms": None,
+                "fp8_scales_finite": False,
+                "peak_spill_mib": 0.0,
+                "peak_shared_mib": 0.0,
+                "pass1_ok": False,
+                "pass2_ok": False,
+                "pass2_kl": None,
+                "pass2_cosine": None,
+                "pass2_top1_match": False,
+                "pass2_gen16_match_pct": 0.0,
+                "pass2_max_abs_diff": None,
+                "pass3_nograph_ok": False,
+                "pass3_nograph_tokens_exact": False,
+                "pass3_nograph_max_diff": None,
+                "pass3_fp8_ok": True,
+                "pass3_fp8_kl": None,
+                "pass3_fp8_cosine": None,
+                "pass4_tp_ok": True,
+                "pass4_tp_kl": None,
+                "pass4_tp_cosine": None,
+                "pass4_tp_max_diff": None,
+                "pass4_tp_top1_match": True,
+                "pass4_tp_gen_exact": True,
+                "overall_pass": False,
+                "notes": [],
+            }
+
+            # --- Pass 1 + Pass 2: Graph run (default --gfx12-native-wmma on when gfx12) ---
+            graph_bin = tmp_dir / f"{safe_tag}_graph.bin"
+            base_cmd = [
+                str(args.engine_bin),
+                "-m", str(fpath),
+                "--valinor-auto", "off",
+                "-c", str(args.ctx),
+                "-ub", "512",
+                "--prompt-ids", prompt_csv,
+                "--max-tokens", str(args.max_tokens),
+            ]
+            if is_gfx12:
+                base_cmd += ["--gfx12-native-wmma", "on"]
+
+            r1 = run_engine_capture(base_cmd + ["--dump-ref", str(graph_bin)], env=env, spill_sampler=spill_sampler)
+            rec["load_ms"] = r1["load_ms"]
+            rec["fp8_scales_finite"] = r1["fp8_scales_finite"]
+            rec["peak_spill_mib"] = round(r1["peak_spill_mib"], 4)
+            rec["peak_shared_mib"] = round(r1["peak_shared_mib"], 4)
+
+            if r1["returncode"] != 0 or not graph_bin.is_file():
+                rec["notes"].append(f"Pass1 failed rc={r1['returncode']}: {r1['stderr'].strip()[-200:]}")
+                failures.append(f"{qname}: Pass 1 load/forward failed (rc={r1['returncode']})")
+                if entry is not bf16_entry or include_bf16_in_report:
+                    slice_results.append(rec)
+                if entry is bf16_entry:
+                    print(f"[test_quant_slices] FATAL: BF16 reference slice failed!", file=sys.stderr)
+                    break
+                continue
+
+            v_graph = parse_vpar_bin(graph_bin)
+            logits_fin = logits_all_finite(v_graph.logits)
+            spill_ok = (r1["peak_spill_mib"] <= 0.1)
+            load_ok = (r1["load_ms"] is None) or (r1["load_ms"] < 30000.0)
+            if r1["load_ms"] is not None and r1["load_ms"] > 2000.0:
+                rec["notes"].append(f"load_ms={r1['load_ms']:.0f}ms (>2000ms NVMe target; disk I/O bound)")
+            rec["pass1_ok"] = logits_fin and r1["fp8_scales_finite"] and spill_ok and load_ok
+            if not rec["pass1_ok"]:
+                msg = (
+                    f"{qname}: Pass 1 failed (finite_logits={logits_fin}, fp8_scales_finite={r1['fp8_scales_finite']}, "
+                    f"wddm_spill={r1['peak_spill_mib']:.3f} MiB, load_ms={r1['load_ms']})"
+                )
+                rec["notes"].append(msg)
+                failures.append(msg)
+
+            if entry is bf16_entry:
+                bf16_ref = v_graph
+
+            # --- Pass 2: Real-Weight Numerical Accuracy vs BF16 ---
+            assert bf16_ref is not None
+            cmp_bf16 = compare_logits(bf16_ref.logits, v_graph.logits)
+            gen_matches = sum(1 for a, b in zip(bf16_ref.generated_tokens, v_graph.generated_tokens) if a == b)
+            gen_pct = (100.0 * gen_matches / max(1, len(bf16_ref.generated_tokens)))
+            tier_name, max_kl_lim, min_cos_lim = accuracy_tier_limits(qname, bpw)
+            rec["accuracy_tier"] = tier_name
+            rec["pass2_kl"] = cmp_bf16["kl_div"]
+            rec["pass2_cosine"] = cmp_bf16["cosine"]
+            rec["pass2_top1_match"] = cmp_bf16["top1_match"]
+            rec["pass2_gen16_match_pct"] = gen_pct
+            rec["pass2_max_abs_diff"] = cmp_bf16["max_abs_diff"]
+            rec["pass2_ok"] = (
+                cmp_bf16["finite"]
+                and cmp_bf16["kl_div"] <= max_kl_lim
+                and cmp_bf16["cosine"] >= min_cos_lim
+            )
+            if not rec["pass2_ok"]:
+                msg = (
+                    f"{qname}: Pass 2 accuracy anomaly (KL={cmp_bf16['kl_div']:.5f} > {max_kl_lim} or "
+                    f"cos={cmp_bf16['cosine']:.5f} < {min_cos_lim})"
+                )
+                rec["notes"].append(msg)
+                failures.append(msg)
+
+            # Skip Pass 3/4 on BF16 if user passed --only without BF16
+            if entry is bf16_entry and not include_bf16_in_report:
+                continue
+
+            # --- Pass 3A: HIP Graph vs --no-graphs ---
+            nograph_bin = tmp_dir / f"{safe_tag}_nograph.bin"
+            r3a = run_engine_capture(base_cmd + ["--no-graphs", "--dump-ref", str(nograph_bin)], env=env)
+            if r3a["returncode"] == 0 and nograph_bin.is_file():
+                v_ng = parse_vpar_bin(nograph_bin)
+                cmp_ng = compare_logits(v_graph.logits, v_ng.logits)
+                toks_exact = (v_graph.generated_tokens == v_ng.generated_tokens)
+                rec["pass3_nograph_tokens_exact"] = toks_exact
+                rec["pass3_nograph_max_diff"] = cmp_ng["max_abs_diff"]
+                rec["pass3_nograph_ok"] = cmp_ng["finite"] and toks_exact and (cmp_ng["max_abs_diff"] <= 1e-4)
+                if not rec["pass3_nograph_ok"]:
+                    msg = (
+                        f"{qname}: Pass 3A Graph vs --no-graphs mismatch "
+                        f"(tokens_exact={toks_exact}, max_diff={cmp_ng['max_abs_diff']:.2e})"
+                    )
+                    rec["notes"].append(msg)
+                    failures.append(msg)
+            else:
+                msg = f"{qname}: Pass 3A --no-graphs failed (rc={r3a['returncode']})"
+                rec["notes"].append(msg)
+                failures.append(msg)
+
+            # --- Pass 3B: On gfx12, --gfx12-native-wmma on vs off (D_KL <= 0.015) ---
+            if is_gfx12:
+                fp16pre_bin = tmp_dir / f"{safe_tag}_fp16pre.bin"
+                cmd_fp16 = [
+                    str(args.engine_bin),
+                    "-m", str(fpath),
+                    "--valinor-auto", "off",
+                    "-c", str(args.ctx),
+                    "-ub", "512",
+                    "--prompt-ids", prompt_csv,
+                    "--max-tokens", "1",
+                    "--gfx12-native-wmma", "off",
+                    "--dump-ref", str(fp16pre_bin),
+                ]
+                r3b = run_engine_capture(cmd_fp16, env=env)
+                if r3b["returncode"] == 0 and fp16pre_bin.is_file():
+                    v_fp16 = parse_vpar_bin(fp16pre_bin)
+                    cmp_fp8 = compare_logits(v_fp16.logits, v_graph.logits)
+                    rec["pass3_fp8_kl"] = cmp_fp8["kl_div"]
+                    rec["pass3_fp8_cosine"] = cmp_fp8["cosine"]
+                    rec["pass3_fp8_ok"] = cmp_fp8["finite"] and (cmp_fp8["kl_div"] <= 0.015)
+                    if not rec["pass3_fp8_ok"]:
+                        msg = (
+                            f"{qname}: Pass 3B FP8 vs FP16 prefill drift "
+                            f"(D_KL={cmp_fp8['kl_div']:.5f} > 0.015, cos={cmp_fp8['cosine']:.5f})"
+                        )
+                        rec["notes"].append(msg)
+                        failures.append(msg)
+                else:
+                    rec["pass3_fp8_ok"] = False
+                    msg = f"{qname}: Pass 3B --gfx12-native-wmma off failed (rc={r3b['returncode']})"
+                    rec["notes"].append(msg)
+                    failures.append(msg)
+
+            # --- Pass 4: TP=2 Sharding Parity vs 1x GPU ---
+            if not args.skip_tp:
+                tp_bin = tmp_dir / f"{safe_tag}_tp2.bin"
+                tp_flag = ["--tp-same-gpu", "2"] if args.tp_mode == "same-gpu" else ["--tp", "2"]
+                r4 = run_engine_capture(base_cmd + tp_flag + ["--dump-ref", str(tp_bin)], env=env)
+                if r4["returncode"] == 0 and tp_bin.is_file():
+                    v_tp = parse_vpar_bin(tp_bin)
+                    cmp_tp = compare_logits(v_graph.logits, v_tp.logits)
+                    rec["pass4_tp_kl"] = cmp_tp["kl_div"]
+                    rec["pass4_tp_cosine"] = cmp_tp["cosine"]
+                    rec["pass4_tp_max_diff"] = cmp_tp["max_abs_diff"]
+                    rec["pass4_tp_top1_match"] = cmp_tp["top1_match"]
+                    rec["pass4_tp_gen_exact"] = (v_graph.generated_tokens == v_tp.generated_tokens)
+                    rec["pass4_tp_ok"] = (
+                        cmp_tp["finite"]
+                        and cmp_tp["top1_match"]
+                        and cmp_tp["kl_div"] <= 0.015
+                        and cmp_tp["cosine"] >= 0.999
+                    )
+                    if not rec["pass4_tp_ok"]:
+                        msg = (
+                            f"{qname}: Pass 4 TP=2 parity failure "
+                            f"(top1={cmp_tp['top1_match']}, KL={cmp_tp['kl_div']:.5f}, "
+                            f"cos={cmp_tp['cosine']:.5f}, max_diff={cmp_tp['max_abs_diff']:.4f})"
+                        )
+                        rec["notes"].append(msg)
+                        failures.append(msg)
+                else:
+                    rec["pass4_tp_ok"] = False
+                    msg = f"{qname}: Pass 4 TP=2 failed (rc={r4['returncode']}): {r4['stderr'].strip()[-160:]}"
+                    rec["notes"].append(msg)
+                    failures.append(msg)
+
+            rec["overall_pass"] = (
+                rec["pass1_ok"]
+                and rec["pass2_ok"]
+                and rec["pass3_nograph_ok"]
+                and rec["pass3_fp8_ok"]
+                and rec["pass4_tp_ok"]
+            )
+            slice_results.append(rec)
+
+    spill_sampler.close()
+
+    # --- Pass 2 Bitrate Monotonicity Ladder (pure slices grouped by bitrate tier) ---
+    tier_order = ("native16", "8bit", "6bit", "5bit", "4bit", "3bit", "2bit", "1bit")
+    tier_medians: List[Dict[str, Any]] = []
+    for tname in tier_order:
+        rows = [
+            r for r in slice_results
+            if (not r["is_mixed"]) and r.get("accuracy_tier") == tname and r.get("pass2_kl") is not None
+        ]
+        if rows:
+            tier_medians.append({
+                "tier": tname,
+                "count": len(rows),
+                "median_kl": statistics.median(r["pass2_kl"] for r in rows),
+                "median_cosine": statistics.median(r["pass2_cosine"] for r in rows),
+            })
+
+    monotonicity_passed = True
+    # Allow tiny numerical noise tolerance (1e-4) between adjacent high-precision tiers
+    for i in range(1, len(tier_medians)):
+        prev = tier_medians[i - 1]
+        cur = tier_medians[i]
+        if cur["median_kl"] + 1e-4 < prev["median_kl"]:
+            monotonicity_passed = False
+            failures.append(
+                f"Monotonicity ladder inversion: tier {cur['tier']} median KL ({cur['median_kl']:.5f}) "
+                f"< higher-bitrate tier {prev['tier']} ({prev['median_kl']:.5f})"
+            )
+
+    # --- Pass 5: check_zero_spill.py + check_isa_hazards.py ---
+    scripts_dir = valinor_dir / "scripts"
+    zspill_cmd = [
+        sys.executable, str(scripts_dir / "check_zero_spill.py"),
+        "--require-non-empty",
+        "--input", str(args.engine_bin),
+    ]
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    llvm_bin_cand = pathlib.Path(local_app) / "Valinor" / "rocm-10.2" / "lib" / "llvm" / "bin"
+    if llvm_bin_cand.is_dir():
+        zspill_cmd += ["--llvm-bin", str(llvm_bin_cand)]
+
+    p5_spill = subprocess.run(zspill_cmd, capture_output=True, text=True, check=False)
+    p5_isa = subprocess.run(
+        [sys.executable, str(scripts_dir / "check_isa_hazards.py"), "--root", str(valinor_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    pass5_passed = (p5_spill.returncode == 0) and (p5_isa.returncode == 0)
+    if p5_spill.returncode != 0:
+        failures.append(f"Pass 5 check_zero_spill.py FAIL: {(p5_spill.stderr or p5_spill.stdout).strip()[-200:]}")
+    if p5_isa.returncode != 0:
+        failures.append(f"Pass 5 check_isa_hazards.py FAIL: {(p5_isa.stderr or p5_isa.stdout).strip()[-200:]}")
+
+    pass1_passed = all(r["pass1_ok"] for r in slice_results) and bool(slice_results)
+    pass2_passed = all(r["pass2_ok"] for r in slice_results) and monotonicity_passed and bool(slice_results)
+    pass3_passed = all(r["pass3_nograph_ok"] and r["pass3_fp8_ok"] for r in slice_results) and bool(slice_results)
+    pass4_passed = True if args.skip_tp else (all(r["pass4_tp_ok"] for r in slice_results) and bool(slice_results))
+    all_passed = pass1_passed and pass2_passed and pass3_passed and pass4_passed and pass5_passed
+
+    report: Dict[str, Any] = {
+        "tool": "valinor_test_quant_slices",
+        "schema_version": 1,
+        "slice_dir": str(args.slice_dir),
+        "engine_bin": str(args.engine_bin),
+        "gpu_arch": gpu_arch,
+        "gfx_target_version": gfx_ver,
+        "is_gfx12": is_gfx12,
+        "prompt_len": len(prompt_ids),
+        "prompt_ids": prompt_ids,
+        "slices_tested": len(slice_results),
+        "pass1_passed": pass1_passed,
+        "pass2_passed": pass2_passed,
+        "monotonicity_passed": monotonicity_passed,
+        "pass3_passed": pass3_passed,
+        "pass4_skipped": args.skip_tp,
+        "pass4_passed": pass4_passed,
+        "pass5_passed": pass5_passed,
+        "pass5_zero_spill_rc": p5_spill.returncode,
+        "pass5_zero_spill_out": p5_spill.stdout.strip(),
+        "pass5_isa_rc": p5_isa.returncode,
+        "pass5_isa_out": p5_isa.stdout.strip(),
+        "all_passed": all_passed,
+        "wall_s": round(time.perf_counter() - t0_all, 2),
+        "tier_medians": tier_medians,
+        "slices": slice_results,
+        "failures": failures,
+    }
+
+    md_text = format_markdown_report(report)
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if args.md_out is not None:
+        args.md_out.parent.mkdir(parents=True, exist_ok=True)
+        args.md_out.write_text(md_text, encoding="utf-8")
+
+    print("\n" + md_text)
+    return 0 if all_passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

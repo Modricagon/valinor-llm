@@ -468,6 +468,16 @@ add_test(
 )
 
 add_test(
+    NAME check_quant_parity
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_quant_parity.py" --root "${CMAKE_SOURCE_DIR}"
+)
+
+add_test(
+    NAME check_quant_parity_selftest
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_quant_parity.py" --selftest
+)
+
+add_test(
     NAME test_dev_server_bench
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tests/python/test_dev_server_bench.py"
 )

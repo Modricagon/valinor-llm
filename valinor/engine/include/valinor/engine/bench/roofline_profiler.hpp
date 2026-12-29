@@ -30,7 +30,8 @@ enum class Phase : uint8_t {
     Draft     = 4,
     Sample    = 5,
     Other     = 6,
-    Count     = 7,
+    LmHead    = 7,
+    Count     = 8,
 };
 
 inline constexpr size_t kPhaseCount = static_cast<size_t>(Phase::Count);
@@ -196,11 +197,13 @@ private:
     };
 
     struct EventPair {
-        runtime::HipEvent start;
-        runtime::HipEvent end;
-        Phase             phase             = Phase::Other;
-        uint64_t          theoretical_bytes = 0u;
-        bool              closed            = false;
+        runtime::HipEvent                     start;
+        runtime::HipEvent                     end;
+        std::chrono::steady_clock::time_point host_t0{};
+        double                                host_ms           = -1.0;
+        Phase                                 phase             = Phase::Other;
+        uint64_t                              theoretical_bytes = 0u;
+        bool                                  closed            = false;
     };
 
     std::atomic<bool>                    enabled_{false};
@@ -208,8 +211,9 @@ private:
     mutable std::mutex                   mu_;
     std::array<PhaseAccum, kPhaseCount>  accum_{};
     std::vector<EventPair>               event_pool_;
-    size_t                               pending_count_ = 0u;
-    int                                  event_device_  = -1;
+    size_t                               pending_count_        = 0u;
+    int                                  event_device_         = -1;
+    double                               win_sync_overhead_ms_ = 0.0;
 };
 
 [[nodiscard]] double compute_percentile_ms(std::vector<double>& sorted_ms, double pct) noexcept;

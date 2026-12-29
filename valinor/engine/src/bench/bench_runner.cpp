@@ -897,4 +897,466 @@ std::string format_bench_comparison_table(const BenchComparisonResult& cmp) {
     return oss.str();
 }
 
+// ---------------------------------------------------------------------------
+// WP-H3 All-33-Quant Gate Evaluator & Formatters (Zone 1)
+// ---------------------------------------------------------------------------
+
+void evaluate_quant_bench_gates(QuantBenchReport& report) {
+    report.gates = QuantBenchGates{};
+    double q4k_bpw = 4.5;
+    double q4k_sw_t16_ms = 0.0;
+    double q4k_sq_t16_ms = 0.0;
+    double q4k_sw_tflops = 0.0;
+    double q4k_sq_tflops = 0.0;
+
+    for (const auto& row : report.quants) {
+        if (row.quant_name == "Q4_K" && row.compiled) {
+            q4k_bpw       = row.bpw > 0.0 ? row.bpw : 4.5;
+            q4k_sw_t16_ms = row.swiglu.t16_ms;
+            q4k_sq_t16_ms = row.square.t16_ms;
+            q4k_sw_tflops = row.swiglu.t512_tflops;
+            q4k_sq_tflops = row.square.t512_tflops;
+            break;
+        }
+    }
+
+    for (auto& row : report.quants) {
+        if (!row.compiled) {
+            continue;
+        }
+        if (q4k_sw_tflops > 0.0) {
+            row.swiglu.t512_pct_of_q4k = (row.swiglu.t512_tflops / q4k_sw_tflops) * 100.0;
+        }
+        if (q4k_sq_tflops > 0.0) {
+            row.square.t512_pct_of_q4k = (row.square.t512_tflops / q4k_sq_tflops) * 100.0;
+        }
+
+        // Gate A (Monotonicity): lower-BPW block quants must not be > +10% slower than Q4_K at T=16
+        if (!row.is_native_float && row.bpw > 0.0 && row.bpw < q4k_bpw && q4k_sw_t16_ms > 0.0) {
+            const double limit_ms = q4k_sw_t16_ms * 1.10;
+            if (row.swiglu.t16_ms > limit_ms) {
+                report.gates.gate_a_passed = false;
+                std::ostringstream msg;
+                msg << std::fixed << std::setprecision(3)
+                    << row.quant_name << " (" << std::setprecision(2) << row.bpw
+                    << " bpw): SwiGLU T=16 " << std::setprecision(3) << row.swiglu.t16_ms
+                    << " ms > 1.10x Q4_K (" << limit_ms << " ms)";
+                report.gates.gate_a_failures.push_back(msg.str());
+            }
+        }
+        if (!row.is_native_float && row.bpw > 0.0 && row.bpw < q4k_bpw && q4k_sq_t16_ms > 0.0) {
+            const double sq_limit = q4k_sq_t16_ms * 1.10;
+            if (row.square.t16_ms > sq_limit) {
+                report.gates.gate_a_passed = false;
+                std::ostringstream msg;
+                msg << std::fixed << std::setprecision(3)
+                    << row.quant_name << " (" << std::setprecision(2) << row.bpw
+                    << " bpw): Square T=16 " << std::setprecision(3) << row.square.t16_ms
+                    << " ms > 1.10x Q4_K (" << sq_limit << " ms)";
+                report.gates.gate_a_failures.push_back(msg.str());
+            }
+        }
+
+        // Gate C (Prefill Parity): every active block quant >= 75% of Q4_K prefill TFLOPS
+        if (!row.is_native_float && q4k_sw_tflops > 0.0 && row.swiglu.t512_pct_of_q4k < 75.0) {
+            report.gates.gate_c_passed = false;
+            std::ostringstream msg;
+            msg << std::fixed << std::setprecision(1)
+                << row.quant_name << ": SwiGLU T=512 " << row.swiglu.t512_tflops
+                << " TFLOPS (" << row.swiglu.t512_pct_of_q4k << "% of Q4_K, min 75.0%)";
+            report.gates.gate_c_failures.push_back(msg.str());
+        }
+    }
+
+    // Gate B (Mixed-Quant Overhead): mixed SwiGLU & mixed QKVG within <= +12% of constituent average
+    for (auto& mp : report.mixed_pairs) {
+        auto check_overhead = [&](const char* label, double actual_ms, double ref_ms, double& out_pct) {
+            if (ref_ms <= 0.0 || actual_ms <= 0.0) {
+                out_pct = 0.0;
+                return;
+            }
+            out_pct = ((actual_ms - ref_ms) / ref_ms) * 100.0;
+            if (out_pct > 12.0) {
+                report.gates.gate_b_passed = false;
+                std::ostringstream msg;
+                msg << std::fixed << std::setprecision(1)
+                    << mp.name << " " << label << ": +" << out_pct << "% ("
+                    << std::setprecision(3) << actual_ms << " ms vs ref " << ref_ms << " ms, max +12.0%)";
+                report.gates.gate_b_failures.push_back(msg.str());
+            }
+        };
+        check_overhead("SwiGLU T=16",  mp.swiglu_t16_ms,  mp.swiglu_ref_t16_ms,  mp.swiglu_t16_overhead_pct);
+        check_overhead("SwiGLU T=512", mp.swiglu_t512_ms, mp.swiglu_ref_t512_ms, mp.swiglu_t512_overhead_pct);
+        check_overhead("QKVG T=16",    mp.qkvg_t16_ms,    mp.qkvg_ref_t16_ms,    mp.qkvg_t16_overhead_pct);
+        check_overhead("QKVG T=512",   mp.qkvg_t512_ms,   mp.qkvg_ref_t512_ms,   mp.qkvg_t512_overhead_pct);
+    }
+
+    report.gates.all_passed =
+        report.gates.gate_a_passed && report.gates.gate_b_passed && report.gates.gate_c_passed;
+}
+
+std::string format_quant_bench_text(const QuantBenchReport& r) {
+    std::ostringstream oss;
+    oss << std::fixed;
+    oss << "=== Valinor WP-H3 All-33-Quant GPU Micro-Roofline Sweep (--bench-quants) ===\n";
+    oss << "GPU: " << r.gpu_name << " (" << r.gcn_arch_name << ")"
+        << " | Calibrated Read BW: " << std::setprecision(1) << r.calibrated_read_gbps << " GB/s"
+        << " | gfx12 FP8 WMMA: " << (r.gfx12_native_wmma ? "on" : "off")
+        << " | L2 Flush: " << r.l2_flush_mb << " MiB"
+        << " | Wall: " << std::setprecision(2) << (r.wall_ms / 1000.0) << "s\n";
+    oss << "Shapes: Square=[" << r.square_n << "x" << r.square_k << "]"
+        << ", SwiGLU=2x[" << r.ffn_n << "x" << r.ffn_k << "], Prefill T=" << r.prefill_t << "\n\n";
+    oss << "Quant      BPW   SwiGLU T=1(ms)   GB/s   BW%  SwiGLU T=16(ms)   GB/s   BW%  T=512(ms)  TFLOPS  %Q4K   Sq T=16(ms)\n";
+    oss << "-------- ----- ---------------- ------ ----- ---------------- ------ ----- ---------- ------- ----- ------------\n";
+    for (const auto& q : r.quants) {
+        if (!q.compiled) {
+            continue;
+        }
+        oss << std::left << std::setw(8) << q.quant_name << ' '
+            << std::right << std::setw(5) << std::setprecision(2) << q.bpw << ' '
+            << std::setw(16) << std::setprecision(3) << q.swiglu.t1_ms << ' '
+            << std::setw(6) << std::setprecision(1) << q.swiglu.t1_gbps << ' '
+            << std::setw(4) << std::setprecision(0) << q.swiglu.t1_bw_pct << "% "
+            << std::setw(16) << std::setprecision(3) << q.swiglu.t16_ms << ' '
+            << std::setw(6) << std::setprecision(1) << q.swiglu.t16_gbps << ' '
+            << std::setw(4) << std::setprecision(0) << q.swiglu.t16_bw_pct << "% "
+            << std::setw(10) << std::setprecision(3) << q.swiglu.t512_ms << ' '
+            << std::setw(7) << std::setprecision(1) << q.swiglu.t512_tflops << ' '
+            << std::setw(4) << std::setprecision(0) << q.swiglu.t512_pct_of_q4k << "% "
+            << std::setw(12) << std::setprecision(3) << q.square.t16_ms << "\n";
+    }
+    if (!r.mixed_pairs.empty()) {
+        oss << "\nMixed-Quant Pairs (Gate B: <= +12.0% vs constituent average):\n";
+        oss << "Pair              SwiGLU T=16(ms)  Ovh%   SwiGLU T=512(ms)  Ovh%   QKVG T=16(ms)   Ovh%   QKVG T=512(ms)  Ovh%\n";
+        oss << "---------------- ---------------- ------ ----------------- ------ -------------- ------ ---------------- ------\n";
+        for (const auto& mp : r.mixed_pairs) {
+            oss << std::left << std::setw(16) << mp.name << ' '
+                << std::right << std::setw(16) << std::setprecision(3) << mp.swiglu_t16_ms << ' '
+                << std::showpos << std::setw(5) << std::setprecision(1) << mp.swiglu_t16_overhead_pct << "%" << std::noshowpos << ' '
+                << std::setw(17) << std::setprecision(3) << mp.swiglu_t512_ms << ' '
+                << std::showpos << std::setw(5) << std::setprecision(1) << mp.swiglu_t512_overhead_pct << "%" << std::noshowpos << ' '
+                << std::setw(14) << std::setprecision(3) << mp.qkvg_t16_ms << ' '
+                << std::showpos << std::setw(5) << std::setprecision(1) << mp.qkvg_t16_overhead_pct << "%" << std::noshowpos << ' '
+                << std::setw(16) << std::setprecision(3) << mp.qkvg_t512_ms << ' '
+                << std::showpos << std::setw(5) << std::setprecision(1) << mp.qkvg_t512_overhead_pct << "%" << std::noshowpos << "\n";
+        }
+    }
+    oss << "\nWP-H3 Hard Gates:\n";
+    oss << "  Gate A (Lower-BPW Monotonicity <= 1.10x Q4_K T=16): " << (r.gates.gate_a_passed ? "PASS" : "FAIL") << "\n";
+    for (const auto& f : r.gates.gate_a_failures) oss << "    - " << f << "\n";
+    oss << "  Gate B (Mixed-Quant Overhead <= +12%):              " << (r.gates.gate_b_passed ? "PASS" : "FAIL") << "\n";
+    for (const auto& f : r.gates.gate_b_failures) oss << "    - " << f << "\n";
+    oss << "  Gate C (Prefill Parity >= 75% Q4_K TFLOPS):         " << (r.gates.gate_c_passed ? "PASS" : "FAIL") << "\n";
+    for (const auto& f : r.gates.gate_c_failures) oss << "    - " << f << "\n";
+    oss << "  OVERALL: " << (r.gates.all_passed ? "PASS" : "FAIL") << "\n";
+    return oss.str();
+}
+
+std::string quant_bench_report_to_json(const QuantBenchReport& r) {
+    auto shape_json = [](const QuantShapeTiming& s) -> nlohmann::json {
+        return {
+            {"weight_bytes", s.weight_bytes},
+            {"t1_ms", s.t1_ms},
+            {"t1_eff_read_gbps", s.t1_gbps},
+            {"t1_bw_pct", s.t1_bw_pct},
+            {"t16_ms", s.t16_ms},
+            {"t16_eff_read_gbps", s.t16_gbps},
+            {"t16_bw_pct", s.t16_bw_pct},
+            {"t512_ms", s.t512_ms},
+            {"t512_eff_tflops", s.t512_tflops},
+            {"t512_pct_of_q4k", s.t512_pct_of_q4k},
+        };
+    };
+    nlohmann::json j;
+    j["tool"]                 = "valinor_bench_quants";
+    j["schema_version"]       = 1;
+    j["gpu_name"]             = r.gpu_name;
+    j["gcn_arch_name"]        = r.gcn_arch_name;
+    j["gfx12_native_wmma"]    = r.gfx12_native_wmma;
+    j["calibrated_read_gbps"] = r.calibrated_read_gbps;
+    j["l2_flush_mb"]          = r.l2_flush_mb;
+    j["shapes"] = {
+        {"square_n", r.square_n},
+        {"square_k", r.square_k},
+        {"ffn_n", r.ffn_n},
+        {"ffn_k", r.ffn_k},
+        {"prefill_t", r.prefill_t},
+    };
+    j["wall_ms"] = r.wall_ms;
+
+    nlohmann::json qarr = nlohmann::json::array();
+    for (const auto& q : r.quants) {
+        qarr.push_back({
+            {"quant_name", q.quant_name},
+            {"bpw", q.bpw},
+            {"is_native_float", q.is_native_float},
+            {"compiled", q.compiled},
+            {"square", shape_json(q.square)},
+            {"swiglu", shape_json(q.swiglu)},
+        });
+    }
+    j["quants"] = std::move(qarr);
+
+    nlohmann::json marr = nlohmann::json::array();
+    for (const auto& mp : r.mixed_pairs) {
+        marr.push_back({
+            {"name", mp.name},
+            {"quant_a", mp.quant_a},
+            {"quant_b", mp.quant_b},
+            {"swiglu_t16_ms", mp.swiglu_t16_ms},
+            {"swiglu_ref_t16_ms", mp.swiglu_ref_t16_ms},
+            {"swiglu_t16_overhead_pct", mp.swiglu_t16_overhead_pct},
+            {"swiglu_t512_ms", mp.swiglu_t512_ms},
+            {"swiglu_ref_t512_ms", mp.swiglu_ref_t512_ms},
+            {"swiglu_t512_overhead_pct", mp.swiglu_t512_overhead_pct},
+            {"qkvg_t16_ms", mp.qkvg_t16_ms},
+            {"qkvg_ref_t16_ms", mp.qkvg_ref_t16_ms},
+            {"qkvg_t16_overhead_pct", mp.qkvg_t16_overhead_pct},
+            {"qkvg_t512_ms", mp.qkvg_t512_ms},
+            {"qkvg_ref_t512_ms", mp.qkvg_ref_t512_ms},
+            {"qkvg_t512_overhead_pct", mp.qkvg_t512_overhead_pct},
+        });
+    }
+    j["mixed_pairs"] = std::move(marr);
+
+    j["gates"] = {
+        {"gate_a_passed", r.gates.gate_a_passed},
+        {"gate_b_passed", r.gates.gate_b_passed},
+        {"gate_c_passed", r.gates.gate_c_passed},
+        {"all_passed", r.gates.all_passed},
+        {"gate_a_failures", r.gates.gate_a_failures},
+        {"gate_b_failures", r.gates.gate_b_failures},
+        {"gate_c_failures", r.gates.gate_c_failures},
+    };
+    return j.dump(2);
+}
+
+// ---------------------------------------------------------------------------
+// WP-H4 Tier-1 Long-Context Decode Scaling Helpers (Zone 1)
+// ---------------------------------------------------------------------------
+
+uint64_t compute_kv_bytes_read_per_step(
+    const ModelSpec& spec,
+    kernels::KvDtype k_dtype,
+    kernels::KvDtype v_dtype,
+    uint32_t kv_len) noexcept {
+    if (spec.n_layers == 0u || spec.n_head_kv == 0u || spec.head_dim == 0u || kv_len == 0u) {
+        return 0u;
+    }
+    const uint64_t k_blk = kernels::kv_block_bytes(k_dtype, spec.n_head_kv, spec.head_dim);
+    const uint64_t v_blk = kernels::kv_block_bytes(v_dtype, spec.n_head_kv, spec.head_dim);
+    const uint64_t kv_blk_bytes = k_blk + v_blk;
+    uint64_t total = 0u;
+    for (uint32_t l = 0u; l < spec.n_layers; ++l) {
+        const bool is_swa = (l < spec.sliding_window_pattern.size()) && spec.sliding_window_pattern[l];
+        const uint32_t eff_len = (is_swa && spec.swa_window > 0u) ? std::min(kv_len, spec.swa_window) : kv_len;
+        const uint64_t blocks = (static_cast<uint64_t>(eff_len) + kernels::kKvBlockSize - 1u) / kernels::kKvBlockSize;
+        total += blocks * kv_blk_bytes;
+    }
+    return total;
+}
+
+void finalize_long_ctx_report(LongCtxBenchReport& report, double calibrated_read_gbps) noexcept {
+    if (calibrated_read_gbps > 0.0 && std::isfinite(calibrated_read_gbps)) {
+        report.calibrated_read_gbps = calibrated_read_gbps;
+    }
+    report.graph_thrash_captures = 0u;
+    for (const auto& pt : report.points) {
+        report.graph_thrash_captures += pt.graph_captures_delta;
+    }
+    if (report.points.size() >= 2u) {
+        const auto& first = report.points.front();
+        const auto& last  = report.points.back();
+        report.baseline_kv_tokens = first.kv_tokens;
+        report.max_kv_tokens      = last.kv_tokens;
+        report.delta_ms           = last.update_p50_ms - first.update_p50_ms;
+        report.delta_kv_bytes     = (last.kv_bytes_read > first.kv_bytes_read)
+                                        ? (last.kv_bytes_read - first.kv_bytes_read)
+                                        : 0u;
+        report.physical_kv_read_ms = (report.calibrated_read_gbps > 0.0)
+                                         ? (static_cast<double>(report.delta_kv_bytes) / (report.calibrated_read_gbps * 1.0e6))
+                                         : 0.0;
+        report.gate_limit_ms = std::max(1.5, 2.5 * report.physical_kv_read_ms);
+        report.passed        = (report.delta_ms <= report.gate_limit_ms);
+    } else {
+        report.passed = !report.points.empty();
+    }
+}
+
+std::string format_long_ctx_report_text(const LongCtxBenchReport& r) {
+    std::ostringstream oss;
+    oss << std::fixed;
+    oss << "=== Valinor WP-H4 Long-Context Decode Scaling Probe (--bench-long-ctx) ===\n";
+    oss << "Model: " << r.model_name << " (" << r.architecture << ") | "
+        << r.hardware_label << " | max_ctx=" << r.max_ctx
+        << " | spec=" << (r.speculative_active ? "on" : "off")
+        << " | cal_bw=" << std::setprecision(1) << r.calibrated_read_gbps << " GB/s\n\n";
+    oss << "KV_Tokens  Step_T  Updates  tok/upd   p50(ms)   p99(ms)    tok/s   KV_Read(MiB)  GraphCapDelta\n";
+    oss << "--------- ------- -------- -------- --------- --------- -------- ------------- --------------\n";
+    for (const auto& pt : r.points) {
+        oss << std::right << std::setw(9) << pt.kv_tokens << ' '
+            << std::setw(7) << pt.decode_tokens_step << ' '
+            << std::setw(8) << pt.updates << ' '
+            << std::setw(8) << std::setprecision(2) << pt.tok_per_update << ' '
+            << std::setw(9) << std::setprecision(3) << pt.update_p50_ms << ' '
+            << std::setw(9) << std::setprecision(3) << pt.update_p99_ms << ' '
+            << std::setw(8) << std::setprecision(1) << pt.decode_tok_s << ' '
+            << std::setw(13) << std::setprecision(2) << (static_cast<double>(pt.kv_bytes_read) / (1024.0 * 1024.0)) << ' '
+            << std::setw(14) << pt.graph_captures_delta << "\n";
+    }
+    oss << "\nScaling Verdict (" << r.baseline_kv_tokens << " -> " << r.max_kv_tokens << " KV):\n"
+        << "  delta_ms            : " << std::setprecision(3) << r.delta_ms << " ms\n"
+        << "  physical_kv_read_ms : " << std::setprecision(3) << r.physical_kv_read_ms << " ms"
+        << " (" << std::setprecision(2) << (static_cast<double>(r.delta_kv_bytes) / (1024.0 * 1024.0)) << " MiB delta)\n"
+        << "  gate_limit_ms       : " << std::setprecision(3) << r.gate_limit_ms << " ms (max(1.5, 2.5x physical))\n"
+        << "  verdict             : " << (r.passed ? "PASS" : "FAIL") << "\n";
+    return oss.str();
+}
+
+std::string long_ctx_report_to_json(const LongCtxBenchReport& r) {
+    nlohmann::json j;
+    j["tool"]                  = "valinor_bench_long_ctx";
+    j["schema_version"]        = 1;
+    j["model_name"]            = r.model_name;
+    j["architecture"]          = r.architecture;
+    j["hardware_label"]        = r.hardware_label;
+    j["world_size"]            = r.world_size;
+    j["max_ctx"]               = r.max_ctx;
+    j["speculative_active"]    = r.speculative_active;
+    j["calibrated_read_gbps"]  = r.calibrated_read_gbps;
+    j["baseline_kv_tokens"]    = r.baseline_kv_tokens;
+    j["max_kv_tokens"]         = r.max_kv_tokens;
+    j["delta_ms"]              = r.delta_ms;
+    j["delta_kv_bytes"]        = r.delta_kv_bytes;
+    j["physical_kv_read_ms"]   = r.physical_kv_read_ms;
+    j["gate_limit_ms"]         = r.gate_limit_ms;
+    j["graph_thrash_captures"] = r.graph_thrash_captures;
+    j["passed"]                = r.passed;
+    j["wall_ms"]               = r.wall_ms;
+    nlohmann::json pts = nlohmann::json::array();
+    for (const auto& pt : r.points) {
+        pts.push_back({
+            {"kv_tokens", pt.kv_tokens},
+            {"decode_tokens_step", pt.decode_tokens_step},
+            {"updates", pt.updates},
+            {"generated_tokens", pt.generated_tokens},
+            {"update_p50_ms", pt.update_p50_ms},
+            {"update_p99_ms", pt.update_p99_ms},
+            {"tok_per_update", pt.tok_per_update},
+            {"decode_tok_s", pt.decode_tok_s},
+            {"kv_bytes_read", pt.kv_bytes_read},
+            {"graph_captures_delta", pt.graph_captures_delta},
+        });
+    }
+    j["points"] = std::move(pts);
+    return j.dump(2);
+}
+
+// ---------------------------------------------------------------------------
+// 2-Layer Slice Roofline Helpers (Zone 1)
+// ---------------------------------------------------------------------------
+
+void apply_slice_calibrated_bw(SliceBenchReport& report, double calibrated_read_gbps) noexcept {
+    if (calibrated_read_gbps <= 0.0 || !std::isfinite(calibrated_read_gbps)) {
+        return;
+    }
+    report.calibrated_read_gbps = calibrated_read_gbps;
+    auto update_dec = [&](SliceDecodeMetrics& dm) noexcept {
+        dm.bw_pct             = (dm.eff_read_gbps / calibrated_read_gbps) * 100.0;
+        dm.mall_artifact_flag = (dm.eff_read_gbps > 1.05 * calibrated_read_gbps);
+    };
+    update_dec(report.decode_t1);
+    update_dec(report.decode_t16);
+}
+
+std::string format_slice_bench_text(const SliceBenchReport& r) {
+    std::ostringstream oss;
+    oss << std::fixed;
+    oss << "=== Valinor 2-Layer Quant-Slice Roofline (--bench-slice) ===\n";
+    oss << "Model: " << r.model_name << " | quant=" << r.quant_label
+        << " | n_layers=" << r.n_layers
+        << " | load=" << std::setprecision(1) << r.load_ms << " ms"
+        << " | fp8_scales_ok=" << (r.all_fp8_w_scales_finite ? "true" : "false")
+        << " | cal_bw=" << r.calibrated_read_gbps << " GB/s\n";
+    oss << "Weights: active=" << std::setprecision(2) << (static_cast<double>(r.active_weight_bytes) / 1e6)
+        << " MB | layer=" << (static_cast<double>(r.layer_weight_bytes) / 1e6)
+        << " MB | layer_params=" << r.layer_params << "\n";
+    oss << "  Decode T=1  : step_p50=" << std::setprecision(3) << r.decode_t1.step_p50_ms
+        << " ms | layer_gemm=" << r.decode_t1.layer_gemm_ms
+        << " ms | eff_bw=" << std::setprecision(1) << r.decode_t1.eff_read_gbps
+        << " GB/s (" << r.decode_t1.bw_pct << "%) | proj52L=" << std::setprecision(2) << r.decode_t1.projected_52l_step_ms << " ms"
+        << (r.decode_t1.mall_artifact_flag ? " [MALL_ARTIFACT]" : "") << "\n";
+    oss << "  Decode T=16 : step_p50=" << std::setprecision(3) << r.decode_t16.step_p50_ms
+        << " ms | layer_gemm=" << r.decode_t16.layer_gemm_ms
+        << " ms | eff_bw=" << std::setprecision(1) << r.decode_t16.eff_read_gbps
+        << " GB/s (" << r.decode_t16.bw_pct << "%) | proj52L=" << std::setprecision(2) << r.decode_t16.projected_52l_step_ms << " ms"
+        << (r.decode_t16.mall_artifact_flag ? " [MALL_ARTIFACT]" : "") << "\n";
+    oss << "  Prefill T=" << r.prefill_t512.T << ": elapsed_p50=" << std::setprecision(3) << r.prefill_t512.elapsed_p50_ms
+        << " ms | layer_gemm=" << r.prefill_t512.layer_gemm_ms
+        << " ms | eff_tflops=" << std::setprecision(2) << r.prefill_t512.eff_tflops
+        << " TFLOPS | tok/s=" << std::setprecision(1) << r.prefill_t512.prefill_tok_s << "\n";
+    return oss.str();
+}
+
+std::string slice_bench_report_to_json(const SliceBenchReport& r) {
+    auto dec_json = [](const SliceDecodeMetrics& d) -> nlohmann::json {
+        return {
+            {"T", d.T},
+            {"steps", d.steps},
+            {"step_p50_ms", d.step_p50_ms},
+            {"step_p99_ms", d.step_p99_ms},
+            {"layer_gemm_ms", d.layer_gemm_ms},
+            {"attention_ms", d.attention_ms},
+            {"norm_ms", d.norm_ms},
+            {"tp_p2p_ms", d.tp_p2p_ms},
+            {"lm_head_ms", d.lm_head_ms},
+            {"embed_ms", d.embed_ms},
+            {"sample_ms", d.sample_ms},
+            {"layer_total_ms", d.layer_total_ms},
+            {"outer_ms", d.outer_ms},
+            {"eff_read_gbps", d.eff_read_gbps},
+            {"bw_pct", d.bw_pct},
+            {"projected_52L_step_ms", d.projected_52l_step_ms},
+            {"mall_artifact_flag", d.mall_artifact_flag},
+        };
+    };
+    nlohmann::json j;
+    j["tool"]                    = "valinor_bench_slice";
+    j["schema_version"]          = 1;
+    j["model_name"]              = r.model_name;
+    j["architecture"]            = r.architecture;
+    j["quant_label"]             = r.quant_label;
+    j["hardware_label"]          = r.hardware_label;
+    j["world_size"]              = r.world_size;
+    j["n_layers"]                = r.n_layers;
+    j["max_ctx"]                 = r.max_ctx;
+    j["load_ms"]                 = r.load_ms;
+    j["all_fp8_w_scales_finite"] = r.all_fp8_w_scales_finite;
+    j["active_weight_bytes"]     = r.active_weight_bytes;
+    j["layer_weight_bytes"]      = r.layer_weight_bytes;
+    j["layer_params"]            = r.layer_params;
+    j["calibrated_read_gbps"]    = r.calibrated_read_gbps;
+    j["l2_flush_mb"]             = r.l2_flush_mb;
+    j["decode_t1"]               = dec_json(r.decode_t1);
+    j["decode_t16"]              = dec_json(r.decode_t16);
+    j["prefill_t512"] = {
+        {"T", r.prefill_t512.T},
+        {"iters", r.prefill_t512.iters},
+        {"elapsed_p50_ms", r.prefill_t512.elapsed_p50_ms},
+        {"prefill_tok_s", r.prefill_t512.prefill_tok_s},
+        {"layer_gemm_ms", r.prefill_t512.layer_gemm_ms},
+        {"attention_ms", r.prefill_t512.attention_ms},
+        {"norm_ms", r.prefill_t512.norm_ms},
+        {"tp_p2p_ms", r.prefill_t512.tp_p2p_ms},
+        {"lm_head_ms", r.prefill_t512.lm_head_ms},
+        {"embed_ms", r.prefill_t512.embed_ms},
+        {"sample_ms", r.prefill_t512.sample_ms},
+        {"layer_total_ms", r.prefill_t512.layer_total_ms},
+        {"outer_ms", r.prefill_t512.outer_ms},
+        {"eff_tflops", r.prefill_t512.eff_tflops},
+    };
+    j["wall_ms"] = r.wall_ms;
+    return j.dump(2);
+}
+
 } // namespace valinor::engine::bench

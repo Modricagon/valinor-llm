@@ -71,7 +71,7 @@ core::Status LmHeadBlock::forward_local_logits_and_vtopk(
     // 2. Split-row LM head GEMM -> FP32 local logits [T, vocab_local]
     {
         bench::RooflineProfiler::ScopedGpuPhase prof(
-            in.profiler, stream, bench::Phase::Gemm, weights_.W_lm_head.total_bytes());
+            in.profiler, stream, bench::Phase::LmHead, weights_.W_lm_head.total_bytes());
         if (auto st = kernels::gemm_f16_in_f32_out(
                 stream,
                 weights_.W_lm_head,

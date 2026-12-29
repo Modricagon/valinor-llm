@@ -171,6 +171,7 @@ TEST_CASE("WP1.9 CPU: RooflineProfiler Phase Names, Disabled Zero-Overhead & Sta
     CHECK(phase_name(Phase::Draft)     == "Draft");
     CHECK(phase_name(Phase::Sample)    == "Sample");
     CHECK(phase_name(Phase::Other)     == "Other");
+    CHECK(phase_name(Phase::LmHead)    == "LM_Head");
     CHECK(phase_name(Phase::Count)     == "Other");
 
     RooflineProfiler prof;
@@ -1553,4 +1554,189 @@ TEST_CASE("WP-B1 CPU: Concurrency Helpers, Special-Token Prompt Encode, JSON Rou
     CHECK(cal_noop.peak_gddr_gbps == doctest::Approx(base.peak_gddr_gbps));
     apply_calibrated_bandwidth(cal_noop, 600.0, 51.0);
     CHECK(cal_noop.peak_gddr_gbps == doctest::Approx(600.0));
+}
+
+// ===========================================================================
+// 6. WP-H3 / WP-H4 / Quant-Slice Zone 1 Pure-C++ Evaluators & Formatters
+// ===========================================================================
+TEST_CASE("WP-H3/H4 CPU: QuantBench Gates A/B/C, LongCtx Scaling & Slice Roofline Formatters") {
+    // 1. Clean passing QuantBenchReport (Gates A, B, C all PASS)
+    QuantBenchReport qr{};
+    qr.gpu_name             = "Radeon RX 9070 XT";
+    qr.gcn_arch_name        = "gfx1201";
+    qr.gfx12_native_wmma    = true;
+    qr.calibrated_read_gbps = 620.0;
+    qr.l2_flush_mb          = 128u;
+    qr.wall_ms              = 14200.0;
+
+    QuantBenchRow q4k{};
+    q4k.quant_name         = "Q4_K";
+    q4k.bpw                = 4.5;
+    q4k.compiled           = true;
+    q4k.square.weight_bytes = 25000000u;
+    q4k.square.t16_ms       = 0.050;
+    q4k.square.t512_tflops  = 160.0;
+    q4k.swiglu.weight_bytes = 150000000u;
+    q4k.swiglu.t1_ms        = 0.310;
+    q4k.swiglu.t1_gbps      = 483.0;
+    q4k.swiglu.t1_bw_pct    = 78.0;
+    q4k.swiglu.t16_ms       = 0.300;
+    q4k.swiglu.t16_gbps     = 500.0;
+    q4k.swiglu.t16_bw_pct   = 80.6;
+    q4k.swiglu.t512_ms      = 0.850;
+    q4k.swiglu.t512_tflops  = 160.0;
+
+    QuantBenchRow iq3s{};
+    iq3s.quant_name         = "IQ3_S";
+    iq3s.bpw                = 3.4375;
+    iq3s.compiled           = true;
+    iq3s.square.t16_ms      = 0.045;
+    iq3s.square.t512_tflops = 140.0;
+    iq3s.swiglu.t16_ms      = 0.260;
+    iq3s.swiglu.t512_ms     = 0.960;
+    iq3s.swiglu.t512_tflops = 141.0;
+
+    QuantBenchRow uncompiled{};
+    uncompiled.quant_name = "FAKE_OFF";
+    uncompiled.compiled   = false;
+
+    QuantBenchRow fp8{};
+    fp8.quant_name          = "FP8";
+    fp8.bpw                 = 8.0;
+    fp8.is_native_float     = true;
+    fp8.compiled            = true;
+    fp8.swiglu.t16_ms       = 0.550;
+    fp8.swiglu.t512_tflops  = 190.0;
+
+    qr.quants = {q4k, iq3s, uncompiled, fp8};
+
+    MixedQuantBenchRow mp{};
+    mp.name               = "IQ2_XXS+IQ3_S";
+    mp.quant_a            = "IQ2_XXS";
+    mp.quant_b            = "IQ3_S";
+    mp.swiglu_t16_ms      = 0.260;
+    mp.swiglu_ref_t16_ms  = 0.250; // +4.0% <= 12%
+    mp.swiglu_t512_ms     = 0.980;
+    mp.swiglu_ref_t512_ms = 0.950; // +3.2% <= 12%
+    mp.qkvg_t16_ms        = 0.105;
+    mp.qkvg_ref_t16_ms    = 0.100; // +5.0% <= 12%
+    mp.qkvg_t512_ms       = 0.420;
+    mp.qkvg_ref_t512_ms   = 0.400; // +5.0% <= 12%
+    qr.mixed_pairs        = {mp};
+
+    evaluate_quant_bench_gates(qr);
+    CHECK(qr.gates.gate_a_passed);
+    CHECK(qr.gates.gate_b_passed);
+    CHECK(qr.gates.gate_c_passed);
+    CHECK(qr.gates.all_passed);
+    CHECK(qr.quants[0].swiglu.t512_pct_of_q4k == doctest::Approx(100.0));
+    CHECK(qr.quants[1].swiglu.t512_pct_of_q4k == doctest::Approx((141.0 / 160.0) * 100.0));
+
+    const std::string qr_txt = format_quant_bench_text(qr);
+    CHECK(qr_txt.find("OVERALL: PASS") != std::string::npos);
+    CHECK(qr_txt.find("IQ2_XXS+IQ3_S") != std::string::npos);
+    const auto qr_j = nlohmann::json::parse(quant_bench_report_to_json(qr));
+    CHECK(qr_j.at("tool").get<std::string>() == "valinor_bench_quants");
+    CHECK(qr_j.at("gates").at("all_passed").get<bool>());
+    CHECK(qr_j.at("quants").size() == 4u);
+    CHECK(qr_j.at("mixed_pairs").size() == 1u);
+
+    // 2. Trigger ALL 3 Gate Failures (A: SwiGLU + Square slow, B: > +12% mixed overhead, C: < 75% Q4_K TFLOPS)
+    QuantBenchReport qr_fail = qr;
+    qr_fail.quants[1].swiglu.t16_ms       = 0.400; // > 1.10 * 0.300
+    qr_fail.quants[1].square.t16_ms       = 0.070; // > 1.10 * 0.050
+    qr_fail.quants[1].swiglu.t512_tflops  = 100.0; // 62.5% < 75%
+    qr_fail.mixed_pairs[0].swiglu_t16_ms  = 0.300; // +20% > 12%
+    qr_fail.mixed_pairs[0].qkvg_ref_t16_ms = 0.0;  // zero ref -> 0% overhead branch
+    evaluate_quant_bench_gates(qr_fail);
+    CHECK_FALSE(qr_fail.gates.gate_a_passed);
+    CHECK_FALSE(qr_fail.gates.gate_b_passed);
+    CHECK_FALSE(qr_fail.gates.gate_c_passed);
+    CHECK_FALSE(qr_fail.gates.all_passed);
+    CHECK(qr_fail.gates.gate_a_failures.size() == 2u);
+    CHECK(qr_fail.gates.gate_b_failures.size() == 1u);
+    CHECK(qr_fail.gates.gate_c_failures.size() == 1u);
+    const std::string qr_fail_txt = format_quant_bench_text(qr_fail);
+    CHECK(qr_fail_txt.find("OVERALL: FAIL") != std::string::npos);
+
+    // 3. Long-context KV byte computation & scaling verdict
+    engine::ModelSpec mspec{};
+    mspec.n_layers               = 4u;
+    mspec.n_head_kv              = 2u;
+    mspec.head_dim               = 256u;
+    mspec.swa_window             = 4096u;
+    mspec.sliding_window_pattern = {true, true, true, false}; // 3 SWA + 1 Full
+    CHECK(compute_kv_bytes_read_per_step(mspec, engine::kernels::KvDtype::F16, engine::kernels::KvDtype::F16, 0u) == 0u);
+    const uint64_t kv_512 = compute_kv_bytes_read_per_step(
+        mspec, engine::kernels::KvDtype::F16, engine::kernels::KvDtype::F16, 512u);
+    const uint64_t kv_32k = compute_kv_bytes_read_per_step(
+        mspec, engine::kernels::KvDtype::F16, engine::kernels::KvDtype::F16, 32768u);
+    CHECK(kv_512 > 0u);
+    CHECK(kv_32k > kv_512);
+
+    LongCtxBenchReport lcr{};
+    lcr.model_name         = "Muse-30B";
+    lcr.architecture       = "muse-glimmer";
+    lcr.hardware_label     = "1x RX 9070 XT";
+    lcr.max_ctx            = 65536u;
+    lcr.speculative_active = true;
+    lcr.points = {
+        LongCtxPointResult{512u,   16u, 16u, 64u, 30.0, 31.0, 4.0, 133.0, kv_512, 0u},
+        LongCtxPointResult{32768u, 16u, 16u, 64u, 30.8, 32.0, 4.0, 129.0, kv_32k, 0u},
+    };
+    finalize_long_ctx_report(lcr, 620.0);
+    CHECK(lcr.passed);
+    CHECK(lcr.delta_ms == doctest::Approx(0.8));
+    CHECK(lcr.physical_kv_read_ms > 0.0);
+    const std::string lc_txt = format_long_ctx_report_text(lcr);
+    CHECK(lc_txt.find("verdict             : PASS") != std::string::npos);
+    const auto lc_j = nlohmann::json::parse(long_ctx_report_to_json(lcr));
+    CHECK(lc_j.at("tool").get<std::string>() == "valinor_bench_long_ctx");
+    CHECK(lc_j.at("passed").get<bool>());
+
+    // Empty / single-point edge cases & failing slope
+    LongCtxBenchReport lcr_one{};
+    lcr_one.points = {LongCtxPointResult{512u, 1u, 16u, 16u, 10.0, 11.0, 1.0, 100.0, kv_512, 1u}};
+    finalize_long_ctx_report(lcr_one, 600.0);
+    CHECK(lcr_one.passed);
+    CHECK(lcr_one.graph_thrash_captures == 1u);
+
+    LongCtxBenchReport lcr_bad = lcr;
+    lcr_bad.points[1].update_p50_ms = 40.0; // +10 ms >> limit
+    finalize_long_ctx_report(lcr_bad, 620.0);
+    CHECK_FALSE(lcr_bad.passed);
+    CHECK(format_long_ctx_report_text(lcr_bad).find("verdict             : FAIL") != std::string::npos);
+
+    // 4. SliceBenchReport calibrated BW & MALL artifact detection
+    SliceBenchReport sr{};
+    sr.model_name              = "muse-2L-Q4_K";
+    sr.architecture            = "muse-glimmer";
+    sr.quant_label             = "Q4_K";
+    sr.n_layers                = 2u;
+    sr.max_ctx                 = 2048u;
+    sr.load_ms                 = 420.0;
+    sr.all_fp8_w_scales_finite = true;
+    sr.active_weight_bytes     = 1100000000ULL;
+    sr.layer_weight_bytes      = 544407552ULL;
+    sr.layer_params            = 970000000ULL;
+    sr.decode_t1.T             = 1u;
+    sr.decode_t1.eff_read_gbps = 500.0;
+    sr.decode_t16.T            = 16u;
+    sr.decode_t16.eff_read_gbps = 700.0; // > 1.05 * 620 -> MALL_ARTIFACT!
+    sr.prefill_t512.T          = 512u;
+    sr.prefill_t512.eff_tflops = 155.0;
+
+    apply_slice_calibrated_bw(sr, 0.0); // no-op
+    CHECK(sr.calibrated_read_gbps == doctest::Approx(0.0));
+    apply_slice_calibrated_bw(sr, 620.0);
+    CHECK(sr.calibrated_read_gbps == doctest::Approx(620.0));
+    CHECK_FALSE(sr.decode_t1.mall_artifact_flag);
+    CHECK(sr.decode_t16.mall_artifact_flag);
+    CHECK(sr.decode_t1.bw_pct == doctest::Approx((500.0 / 620.0) * 100.0));
+
+    const std::string sr_txt = format_slice_bench_text(sr);
+    CHECK(sr_txt.find("[MALL_ARTIFACT]") != std::string::npos);
+    const auto sr_j = nlohmann::json::parse(slice_bench_report_to_json(sr));
+    CHECK(sr_j.at("tool").get<std::string>() == "valinor_bench_slice");
+    CHECK(sr_j.at("decode_t16").at("mall_artifact_flag").get<bool>());
 }

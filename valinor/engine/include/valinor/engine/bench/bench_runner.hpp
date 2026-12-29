@@ -255,4 +255,233 @@ void apply_calibrated_bandwidth(
     const vocab::Tokenizer* tokenizer,
     const BenchConfig& cfg = {});
 
+// ---------------------------------------------------------------------------
+// WP-H3 All-33-Quant + Mixed-Quant GPU Micro-Roofline Sweep (--bench-quants)
+// ---------------------------------------------------------------------------
+struct QuantBenchConfig {
+    int      device_id      = -1;     // < 0 => preferred discrete Wave32 GPU
+    uint32_t square_n       = 6656u;  // Square GEMM rows (N)
+    uint32_t square_k       = 6656u;  // Square GEMM cols (K)
+    uint32_t ffn_n          = 19968u; // SwiGLU FFN intermediate rows (N)
+    uint32_t ffn_k          = 6656u;  // SwiGLU FFN hidden cols (K)
+    uint32_t prefill_t      = 512u;   // Prefill token count (T)
+    uint32_t decode_warmup  = 3u;
+    uint32_t decode_iters   = 8u;
+    uint32_t prefill_warmup = 2u;
+    uint32_t prefill_iters  = 5u;
+    uint32_t l2_flush_mb    = 128u;   // 0 => skip MALL/L2 flush between decode iters
+    bool     gfx12_wmma_on  = true;
+};
+
+struct QuantShapeTiming {
+    uint64_t weight_bytes    = 0u;
+    double   t1_ms           = 0.0;
+    double   t1_gbps         = 0.0;
+    double   t1_bw_pct       = 0.0;
+    double   t16_ms          = 0.0;
+    double   t16_gbps        = 0.0;
+    double   t16_bw_pct      = 0.0;
+    double   t512_ms         = 0.0;
+    double   t512_tflops     = 0.0;
+    double   t512_pct_of_q4k = 0.0;
+};
+
+struct QuantBenchRow {
+    std::string      quant_name;
+    double           bpw            = 0.0;
+    bool             is_native_float = false;
+    bool             compiled       = false;
+    QuantShapeTiming square{};
+    QuantShapeTiming swiglu{};
+};
+
+struct MixedQuantBenchRow {
+    std::string name;
+    std::string quant_a;
+    std::string quant_b;
+    double      swiglu_t16_ms           = 0.0;
+    double      swiglu_ref_t16_ms       = 0.0;
+    double      swiglu_t16_overhead_pct = 0.0;
+    double      swiglu_t512_ms          = 0.0;
+    double      swiglu_ref_t512_ms      = 0.0;
+    double      swiglu_t512_overhead_pct = 0.0;
+    double      qkvg_t16_ms             = 0.0;
+    double      qkvg_ref_t16_ms         = 0.0;
+    double      qkvg_t16_overhead_pct   = 0.0;
+    double      qkvg_t512_ms            = 0.0;
+    double      qkvg_ref_t512_ms        = 0.0;
+    double      qkvg_t512_overhead_pct  = 0.0;
+};
+
+struct QuantBenchGates {
+    bool                     gate_a_passed = true; // Lower-BPW T=16 ms <= 1.10 * Q4_K ms
+    bool                     gate_b_passed = true; // Mixed SwiGLU & QKVG <= +12% overhead
+    bool                     gate_c_passed = true; // Every block quant >= 75% Q4_K prefill TFLOPS
+    bool                     all_passed    = true;
+    std::vector<std::string> gate_a_failures;
+    std::vector<std::string> gate_b_failures;
+    std::vector<std::string> gate_c_failures;
+};
+
+struct QuantBenchReport {
+    std::string                     gpu_name;
+    std::string                     gcn_arch_name;
+    bool                            gfx12_native_wmma    = false;
+    double                          calibrated_read_gbps = 0.0;
+    uint32_t                        l2_flush_mb          = 0u;
+    uint32_t                        square_n             = 6656u;
+    uint32_t                        square_k             = 6656u;
+    uint32_t                        ffn_n                = 19968u;
+    uint32_t                        ffn_k                = 6656u;
+    uint32_t                        prefill_t            = 512u;
+    double                          wall_ms              = 0.0;
+    std::vector<QuantBenchRow>      quants;
+    std::vector<MixedQuantBenchRow> mixed_pairs;
+    QuantBenchGates                 gates{};
+};
+
+void evaluate_quant_bench_gates(QuantBenchReport& report);
+[[nodiscard]] std::string format_quant_bench_text(const QuantBenchReport& report);
+[[nodiscard]] std::string quant_bench_report_to_json(const QuantBenchReport& report);
+[[nodiscard]] core::Result<QuantBenchReport> run_quant_micro_roofline_bench(
+    const QuantBenchConfig& cfg = {});
+
+// ---------------------------------------------------------------------------
+// WP-H4 Tier-1 Long-Context Decode Scaling Probe (--bench-long-ctx)
+// ---------------------------------------------------------------------------
+struct LongCtxBenchConfig {
+    std::vector<uint32_t> depths               = {512u, 8192u, 16384u, 32768u};
+    uint32_t              warmup_updates       = 2u;
+    uint32_t              decode_updates       = 16u;
+    uint32_t              l2_flush_mb          = 0u;
+    double                calibrated_read_gbps = 0.0;
+    std::string           hardware_label;
+};
+
+struct LongCtxPointResult {
+    uint32_t kv_tokens           = 0u;
+    uint32_t decode_tokens_step  = 1u;
+    uint32_t updates             = 0u;
+    uint32_t generated_tokens    = 0u;
+    double   update_p50_ms       = 0.0;
+    double   update_p99_ms       = 0.0;
+    double   tok_per_update      = 1.0;
+    double   decode_tok_s        = 0.0;
+    uint64_t kv_bytes_read       = 0u;
+    uint64_t graph_captures_delta = 0u;
+};
+
+struct LongCtxBenchReport {
+    std::string                     model_name;
+    std::string                     architecture;
+    std::string                     hardware_label;
+    uint32_t                        world_size            = 1u;
+    uint32_t                        max_ctx               = 0u;
+    bool                            speculative_active    = false;
+    double                          calibrated_read_gbps  = 0.0;
+    std::vector<LongCtxPointResult> points;
+    uint32_t                        baseline_kv_tokens    = 0u;
+    uint32_t                        max_kv_tokens         = 0u;
+    double                          delta_ms              = 0.0;
+    uint64_t                        delta_kv_bytes        = 0u;
+    double                          physical_kv_read_ms   = 0.0;
+    double                          gate_limit_ms         = 1.5;
+    uint64_t                        graph_thrash_captures = 0u;
+    bool                            passed                = true;
+    double                          wall_ms               = 0.0;
+};
+
+[[nodiscard]] uint64_t compute_kv_bytes_read_per_step(
+    const ModelSpec& spec,
+    kernels::KvDtype k_dtype,
+    kernels::KvDtype v_dtype,
+    uint32_t kv_len) noexcept;
+void finalize_long_ctx_report(LongCtxBenchReport& report, double calibrated_read_gbps) noexcept;
+[[nodiscard]] std::string format_long_ctx_report_text(const LongCtxBenchReport& report);
+[[nodiscard]] std::string long_ctx_report_to_json(const LongCtxBenchReport& report);
+[[nodiscard]] core::Result<LongCtxBenchReport> run_long_ctx_benchmark(
+    IModelRunner& runner,
+    const LongCtxBenchConfig& cfg = {});
+
+// ---------------------------------------------------------------------------
+// 2-Layer Quant-Slice Roofline Profiler (--bench-slice, Rules A/B/C)
+// ---------------------------------------------------------------------------
+struct SliceBenchConfig {
+    uint32_t    warmup_steps         = 5u;
+    uint32_t    decode_steps         = 40u;
+    uint32_t    profile_decode_steps = 10u;
+    uint32_t    prefill_tokens       = 512u;
+    uint32_t    prefill_iters        = 6u;
+    uint32_t    l2_flush_mb          = 0u;
+    double      calibrated_read_gbps = 0.0;
+    double      load_ms              = 0.0;
+    std::string hardware_label;
+    std::string quant_label;
+};
+
+struct SliceDecodeMetrics {
+    uint32_t T                     = 1u;
+    uint32_t steps                 = 0u;
+    double   step_p50_ms           = 0.0;
+    double   step_p99_ms           = 0.0;
+    double   layer_gemm_ms         = 0.0;
+    double   attention_ms          = 0.0;
+    double   norm_ms               = 0.0;
+    double   tp_p2p_ms             = 0.0;
+    double   lm_head_ms            = 0.0;
+    double   embed_ms              = 0.0;
+    double   sample_ms             = 0.0;
+    double   layer_total_ms        = 0.0;
+    double   outer_ms              = 0.0;
+    double   eff_read_gbps         = 0.0;
+    double   bw_pct                = 0.0;
+    double   projected_52l_step_ms = 0.0;
+    bool     mall_artifact_flag    = false;
+};
+
+struct SlicePrefillMetrics {
+    uint32_t T              = 512u;
+    uint32_t iters          = 0u;
+    double   elapsed_p50_ms = 0.0;
+    double   prefill_tok_s  = 0.0;
+    double   layer_gemm_ms  = 0.0;
+    double   attention_ms   = 0.0;
+    double   norm_ms        = 0.0;
+    double   tp_p2p_ms      = 0.0;
+    double   lm_head_ms     = 0.0;
+    double   embed_ms       = 0.0;
+    double   sample_ms      = 0.0;
+    double   layer_total_ms = 0.0;
+    double   outer_ms       = 0.0;
+    double   eff_tflops     = 0.0;
+};
+
+struct SliceBenchReport {
+    std::string         model_name;
+    std::string         architecture;
+    std::string         quant_label;
+    std::string         hardware_label;
+    uint32_t            world_size              = 1u;
+    uint32_t            n_layers                = 0u;
+    uint32_t            max_ctx                 = 0u;
+    double              load_ms                 = 0.0;
+    bool                all_fp8_w_scales_finite = true;
+    uint64_t            active_weight_bytes     = 0u;
+    uint64_t            layer_weight_bytes      = 0u;
+    uint64_t            layer_params            = 0u;
+    double              calibrated_read_gbps    = 0.0;
+    uint32_t            l2_flush_mb             = 0u;
+    SliceDecodeMetrics  decode_t1{};
+    SliceDecodeMetrics  decode_t16{};
+    SlicePrefillMetrics prefill_t512{};
+    double              wall_ms                 = 0.0;
+};
+
+void apply_slice_calibrated_bw(SliceBenchReport& report, double calibrated_read_gbps) noexcept;
+[[nodiscard]] std::string format_slice_bench_text(const SliceBenchReport& report);
+[[nodiscard]] std::string slice_bench_report_to_json(const SliceBenchReport& report);
+[[nodiscard]] core::Result<SliceBenchReport> run_slice_benchmark(
+    IModelRunner& runner,
+    const SliceBenchConfig& cfg = {});
+
 } // namespace valinor::engine::bench

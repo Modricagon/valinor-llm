@@ -94,6 +94,7 @@ struct CliOptions {
     std::optional<core::Gfx12NativeWmmaMode> gfx12_native_wmma_mode;
     std::vector<double>   shard_weights;
     std::vector<int32_t>  prompt_ids;
+    std::string           prompt_text;
     uint32_t              max_tokens        = 16u;
     float                 temperature       = 0.0f;
     int32_t               top_k             = 0;
@@ -146,6 +147,16 @@ struct CliOptions {
     bool                    auto_tune_quick       = false;
     std::filesystem::path   auto_tune_dir;
     std::filesystem::path   auto_tune_json_path;
+
+    // WP-H3 / WP-H4 / Quant-Slice bench flags
+    bool                    run_bench_quants       = false;
+    bool                    bench_quants_enforce   = false;
+    std::filesystem::path   bench_quants_json_path;
+    bool                    run_bench_long_ctx     = false;
+    std::filesystem::path   bench_long_ctx_json_path;
+    bool                    run_bench_slice        = false;
+    std::optional<uint32_t> l2_flush_mb;
+    double                  calibrated_read_gbps   = 0.0;
 
     // Parity verification flags
     bool                  parity_check      = false;
@@ -200,6 +211,7 @@ void print_usage() {
         << "  --tp-q8-prefill-threshold <T> Token threshold for Q8 prefill AllReduce (default: 64, 0=off)\n"
         << "  --shard-weights <csv>      Calibrated asymmetric TP weights (e.g. 0.6,0.4)\n"
         << "  --prompt-ids <csv>         Comma-separated prompt token IDs (e.g. 1,2,3,4)\n"
+        << "  --prompt <text>            Prompt text tokenized via GGUF tokenizer\n"
         << "  --max-tokens <N>           Tokens to generate (default: 16)\n"
         << "  --temp <f>                 Sampling temperature (0.0 = deterministic greedy)\n"
         << "  --top-k <N>                Top-K sampling filter\n"
@@ -236,6 +248,14 @@ void print_usage() {
         << "  --bench-compare <path>     Compare --bench against baseline JSON and exit 1 on regression\n"
         << "  --bench-max-regress-pct <f> Max allowed regression % for --bench-compare (default: 2.0)\n"
         << "  --bench-json <path>        Export machine-readable benchmark report JSON\n"
+        << "  --bench-quants             Run WP-H3 all-33-quant + mixed-quant GPU micro-roofline sweep (~15-20s)\n"
+        << "  --bench-quants-json <path> Export --bench-quants report JSON\n"
+        << "  --bench-quants-enforce     Exit 1 if --bench-quants Gates A/B/C fail\n"
+        << "  --bench-long-ctx           Run WP-H4 Tier-1 512->32K KV decode scaling probe\n"
+        << "  --bench-long-ctx-json <p>  Export --bench-long-ctx report JSON\n"
+        << "  --bench-slice              Run 2-layer quant-slice Rule A/B/C roofline probe (T=1, T=16, T=512)\n"
+        << "  --l2-flush-mb <N>          Flush N MiB GPU L2/MALL scratch between timed decode iterations (0=off)\n"
+        << "  --calibrated-read-gbps <f> Override pre-calibrated sustained GPU read BW (GB/s)\n"
         << "  --profile-roofline         Enable live per-phase GPU/host Roofline Profiler\n"
         << "  --auto-tune                Run live coordinate-descent auto-tuner (0 disk reloads)\n"
         << "  --auto-tune-quick          Use fast mini-probes during --auto-tune\n"
@@ -362,6 +382,10 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
                 return false;
             }
             opts.prompt_ids = std::move(ids.value());
+        } else if (arg == "--prompt") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.prompt_text = std::string(*v);
         } else if (arg == "--max-tokens" || arg == "-n") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -576,6 +600,33 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.bench_max_regress_pct = std::stod(std::string(*v));
+        } else if (arg == "--bench-quants") {
+            opts.run_bench_quants = true;
+        } else if (arg == "--bench-quants-json") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.run_bench_quants       = true;
+            opts.bench_quants_json_path = std::filesystem::path(*v);
+        } else if (arg == "--bench-quants-enforce") {
+            opts.run_bench_quants     = true;
+            opts.bench_quants_enforce = true;
+        } else if (arg == "--bench-long-ctx") {
+            opts.run_bench_long_ctx = true;
+        } else if (arg == "--bench-long-ctx-json") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.run_bench_long_ctx       = true;
+            opts.bench_long_ctx_json_path = std::filesystem::path(*v);
+        } else if (arg == "--bench-slice") {
+            opts.run_bench_slice = true;
+        } else if (arg == "--l2-flush-mb") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.l2_flush_mb = static_cast<uint32_t>(std::stoul(std::string(*v)));
+        } else if (arg == "--calibrated-read-gbps") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.calibrated_read_gbps = std::stod(std::string(*v));
         } else if (arg == "--profile-roofline") {
             opts.profile_roofline = true;
         } else if (arg == "--auto-tune") {
@@ -1242,6 +1293,39 @@ int main(int argc, char** argv) {
         } else if (opts.dry_run_json) {
             std::cout << root.dump(2) << "\n";
         }
+        if (opts.model_path.empty() && !opts.run_bench_quants) {
+            return 0;
+        }
+    }
+
+    if (opts.run_bench_quants) {
+        engine::bench::QuantBenchConfig qcfg{};
+        qcfg.l2_flush_mb   = opts.l2_flush_mb.value_or(128u);
+        qcfg.gfx12_wmma_on = !opts.gfx12_native_wmma_mode.has_value() ||
+                             (*opts.gfx12_native_wmma_mode != core::Gfx12NativeWmmaMode::Off);
+        auto qres = engine::bench::run_quant_micro_roofline_bench(qcfg);
+        if (!qres.ok()) {
+            std::cerr << "[valinor-engine] --bench-quants failed: " << qres.status().to_string() << "\n";
+            return 1;
+        }
+        const auto& qrep = qres.value();
+        std::cout << engine::bench::format_quant_bench_text(qrep);
+        if (!opts.bench_quants_json_path.empty()) {
+            core::RealFileSystem io;
+            if (opts.bench_quants_json_path.has_parent_path() && !opts.bench_quants_json_path.parent_path().empty()) {
+                (void)io.create_directories(opts.bench_quants_json_path.parent_path());
+            }
+            const std::string jtext = engine::bench::quant_bench_report_to_json(qrep) + "\n";
+            if (auto st = io.write_all(
+                    opts.bench_quants_json_path,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(jtext.data()), jtext.size())); !st.ok()) {
+                std::cerr << "[valinor-engine] failed writing --bench-quants-json: " << st.to_string() << "\n";
+                return 1;
+            }
+        }
+        if (opts.bench_quants_enforce && !qrep.gates.all_passed) {
+            return 1;
+        }
         if (opts.model_path.empty()) {
             return 0;
         }
@@ -1290,6 +1374,19 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (opts.prompt_ids.empty() && !opts.prompt_text.empty()) {
+        auto tr = engine::vocab::Tokenizer::load_from_gguf_path(opts.model_path);
+        if (!tr.ok()) {
+            std::cerr << "[valinor-engine] failed loading tokenizer for --prompt: " << tr.status().to_string() << "\n";
+            return 1;
+        }
+        auto enc = tr.value().encode(opts.prompt_text, engine::vocab::EncodeOptions{true, false, false});
+        if (!enc.ok() || enc.value().empty()) {
+            std::cerr << "[valinor-engine] failed encoding --prompt text\n";
+            return 1;
+        }
+        opts.prompt_ids = std::move(enc.value());
+    }
     if (opts.prompt_ids.empty()) {
         opts.prompt_ids = {1, 2, 3, 4};
     }
@@ -1640,10 +1737,17 @@ int main(int argc, char** argv) {
                   << " spec_evict=" << lcfg.spec_prefill_evict_tokens << "\n";
     }
 
+    const auto t_load0 = std::chrono::steady_clock::now();
     if (auto st = runner->load(lcfg); !st.ok()) {
         std::cerr << "[valinor-engine] model load failed: " << st.to_string() << "\n";
         return 1;
     }
+    const auto t_load1 = std::chrono::steady_clock::now();
+    const double model_load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+    std::cerr << "[valinor-engine] loaded model in " << model_load_ms
+              << " ms | fp8_scales_finite=" << (runner->all_fp8_w_scales_finite() ? "true" : "false")
+              << " | layer_weight_bytes=" << runner->layer_weight_bytes()
+              << " | active_weight_bytes=" << runner->total_active_weight_bytes() << "\n";
 
     // Optional DFlash2 / Suffix / Composite drafter & XGrammar JSON Schema setup
     std::unique_ptr<engine::spec::DFlash2Drafter>   dflash_drafter;
@@ -1870,6 +1974,148 @@ int main(int argc, char** argv) {
         if (!opts.run_bench) {
             return 0;
         }
+    }
+
+    if (opts.run_bench_long_ctx) {
+        std::string gpu_label;
+        for (const auto& d : devs.value()) {
+            if (d.device_id == device_id) {
+                gpu_label = std::to_string(runner->world_size()) + "x " + d.name + " (" + d.gcn_arch_name + ")";
+                break;
+            }
+        }
+        engine::bench::LongCtxBenchConfig lccfg{};
+        lccfg.l2_flush_mb          = opts.l2_flush_mb.value_or(0u);
+        lccfg.calibrated_read_gbps = opts.calibrated_read_gbps;
+        lccfg.hardware_label       = gpu_label;
+
+        auto lcres = engine::bench::run_long_ctx_benchmark(*runner, lccfg);
+        if (!lcres.ok()) {
+            std::cerr << "[valinor-engine] --bench-long-ctx failed: " << lcres.status().to_string() << "\n";
+            return 1;
+        }
+        auto lcrep = std::move(lcres.value());
+
+        if (lcrep.calibrated_read_gbps <= 0.0 && !opts.no_bench_hw_cal) {
+            std::vector<int> cal_dev_ids;
+            if (!lcfg.world.ranks.empty()) {
+                for (const auto& rk : lcfg.world.ranks) {
+                    if (std::find(cal_dev_ids.begin(), cal_dev_ids.end(), rk.device_id) == cal_dev_ids.end()) {
+                        cal_dev_ids.push_back(rk.device_id);
+                    }
+                }
+            } else {
+                cal_dev_ids.push_back(device_id);
+            }
+            runner->set_drafter(nullptr);
+            composite_drafter.reset();
+            dflash_drafter.reset();
+            suffix_drafter.reset();
+            grammar_matcher.reset();
+            grammar_cache.reset();
+            runner.reset();
+
+            double cal_read_gbps = 0.0;
+            for (int cdev : cal_dev_ids) {
+                auto bw_res = engine::runtime::measure_gpu_bandwidth_512_mib(cdev, 2u, 5u);
+                if (bw_res.ok()) {
+                    cal_read_gbps += bw_res.value().read_only_512_mib_gbps;
+                }
+            }
+            if (cal_read_gbps > 0.0) {
+                engine::bench::finalize_long_ctx_report(lcrep, cal_read_gbps);
+            }
+        }
+
+        std::cout << engine::bench::format_long_ctx_report_text(lcrep);
+        if (!opts.bench_long_ctx_json_path.empty()) {
+            core::RealFileSystem io;
+            if (opts.bench_long_ctx_json_path.has_parent_path() && !opts.bench_long_ctx_json_path.parent_path().empty()) {
+                (void)io.create_directories(opts.bench_long_ctx_json_path.parent_path());
+            }
+            const std::string jtext = engine::bench::long_ctx_report_to_json(lcrep) + "\n";
+            if (auto st = io.write_all(
+                    opts.bench_long_ctx_json_path,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(jtext.data()), jtext.size())); !st.ok()) {
+                std::cerr << "[valinor-engine] failed writing --bench-long-ctx-json: " << st.to_string() << "\n";
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (opts.run_bench_slice) {
+        std::string gpu_label;
+        for (const auto& d : devs.value()) {
+            if (d.device_id == device_id) {
+                gpu_label = std::to_string(runner->world_size()) + "x " + d.name + " (" + d.gcn_arch_name + ")";
+                break;
+            }
+        }
+        std::string quant_label = "Native";
+        if (model_sum.ok()) {
+            quant_label = std::string(core::get_quant_type_info(model_sum.value().dominant_weight_quant).name);
+        }
+        engine::bench::SliceBenchConfig scfg{};
+        scfg.l2_flush_mb          = opts.l2_flush_mb.value_or(0u);
+        scfg.calibrated_read_gbps = opts.calibrated_read_gbps;
+        scfg.load_ms              = model_load_ms;
+        scfg.hardware_label       = gpu_label;
+        scfg.quant_label          = quant_label;
+
+        auto sres = engine::bench::run_slice_benchmark(*runner, scfg);
+        if (!sres.ok()) {
+            std::cerr << "[valinor-engine] --bench-slice failed: " << sres.status().to_string() << "\n";
+            return 1;
+        }
+        auto srep = std::move(sres.value());
+
+        if (srep.calibrated_read_gbps <= 0.0 && !opts.no_bench_hw_cal) {
+            std::vector<int> cal_dev_ids;
+            if (!lcfg.world.ranks.empty()) {
+                for (const auto& rk : lcfg.world.ranks) {
+                    if (std::find(cal_dev_ids.begin(), cal_dev_ids.end(), rk.device_id) == cal_dev_ids.end()) {
+                        cal_dev_ids.push_back(rk.device_id);
+                    }
+                }
+            } else {
+                cal_dev_ids.push_back(device_id);
+            }
+            runner->set_drafter(nullptr);
+            composite_drafter.reset();
+            dflash_drafter.reset();
+            suffix_drafter.reset();
+            grammar_matcher.reset();
+            grammar_cache.reset();
+            runner.reset();
+
+            double cal_read_gbps = 0.0;
+            for (int cdev : cal_dev_ids) {
+                auto bw_res = engine::runtime::measure_gpu_bandwidth_512_mib(cdev, 2u, 5u);
+                if (bw_res.ok()) {
+                    cal_read_gbps += bw_res.value().read_only_512_mib_gbps;
+                }
+            }
+            if (cal_read_gbps > 0.0) {
+                engine::bench::apply_slice_calibrated_bw(srep, cal_read_gbps);
+            }
+        }
+
+        std::cout << engine::bench::format_slice_bench_text(srep);
+        if (!opts.bench_json_path.empty()) {
+            core::RealFileSystem io;
+            if (opts.bench_json_path.has_parent_path() && !opts.bench_json_path.parent_path().empty()) {
+                (void)io.create_directories(opts.bench_json_path.parent_path());
+            }
+            const std::string jtext = engine::bench::slice_bench_report_to_json(srep) + "\n";
+            if (auto st = io.write_all(
+                    opts.bench_json_path,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(jtext.data()), jtext.size())); !st.ok()) {
+                std::cerr << "[valinor-engine] failed writing --bench-json for --bench-slice: " << st.to_string() << "\n";
+                return 1;
+            }
+        }
+        return 0;
     }
 
     if (opts.run_bench) {

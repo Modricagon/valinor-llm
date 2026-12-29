@@ -135,6 +135,11 @@ public:
     void set_tp_q8_prefill_threshold(uint32_t threshold) noexcept { tp_q8_prefill_threshold_ = threshold; }
     [[nodiscard]] uint32_t tp_q8_prefill_threshold() const noexcept { return tp_q8_prefill_threshold_; }
     [[nodiscard]] uint64_t total_active_weight_bytes() const noexcept override { return total_active_weight_bytes_; }
+    [[nodiscard]] uint64_t layer_weight_bytes() const noexcept override { return layer_weight_bytes_; }
+    [[nodiscard]] uint64_t layer_param_count() const noexcept override { return layer_param_count_; }
+    [[nodiscard]] bool     all_fp8_w_scales_finite() const noexcept override { return all_fp8_w_scales_finite_; }
+    [[nodiscard]] kernels::KvDtype kv_k_dtype() const noexcept override { return load_cfg_.kv_k_dtype; }
+    [[nodiscard]] kernels::KvDtype kv_v_dtype() const noexcept override { return load_cfg_.kv_v_dtype; }
     [[nodiscard]] double   peak_gddr_bandwidth_gbps() const noexcept override { return roofline_profiler_.peak_gddr_gbps(); }
     void set_peak_gddr_bandwidth_gbps(double gbps) noexcept override { roofline_profiler_.set_peak_gddr_gbps(gbps); }
     [[nodiscard]] uint32_t max_parallel_slots() const noexcept override { return max_parallel_slots_; }
@@ -664,6 +669,9 @@ private:
     uint32_t                                    gemm_split_k_override_    = 0u;
     uint32_t                                    tp_q8_prefill_threshold_  = 64u;
     uint64_t                                    total_active_weight_bytes_ = 0u;
+    uint64_t                                    layer_weight_bytes_        = 0u;
+    uint64_t                                    layer_param_count_         = 0u;
+    bool                                        all_fp8_w_scales_finite_   = true;
     std::vector<uint32_t>                       grammar_mask_scratch_;
     [[nodiscard]] core::Status flush_deferred_drafter_work_impl(uint32_t seq_id, bool sync_stream);
 

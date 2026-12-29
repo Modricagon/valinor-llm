@@ -368,6 +368,11 @@ public:
     virtual void reset_dma_timing() noexcept {}
     virtual void flush_dma_timing(bool /*wait_all*/ = false) noexcept {}
     [[nodiscard]] virtual uint64_t total_active_weight_bytes() const noexcept { return 0u; }
+    [[nodiscard]] virtual uint64_t layer_weight_bytes() const noexcept { return 0u; }
+    [[nodiscard]] virtual uint64_t layer_param_count() const noexcept { return 0u; }
+    [[nodiscard]] virtual bool     all_fp8_w_scales_finite() const noexcept { return true; }
+    [[nodiscard]] virtual kernels::KvDtype kv_k_dtype() const noexcept { return kernels::KvDtype::F16; }
+    [[nodiscard]] virtual kernels::KvDtype kv_v_dtype() const noexcept { return kernels::KvDtype::F16; }
     [[nodiscard]] virtual double peak_gddr_bandwidth_gbps() const noexcept { return 0.0; }
     virtual void set_peak_gddr_bandwidth_gbps(double /*gbps*/) noexcept {}
     [[nodiscard]] virtual uint32_t max_parallel_slots() const noexcept { return 1u; }

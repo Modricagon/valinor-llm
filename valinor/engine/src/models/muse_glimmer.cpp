@@ -568,12 +568,40 @@ void MuseGlimmerRunner::rebuild_schedule() {
 
 void MuseGlimmerRunner::recompute_active_weight_bytes() noexcept {
     total_active_weight_bytes_ = 0u;
+    layer_weight_bytes_        = 0u;
+    layer_param_count_         = 0u;
+    all_fp8_w_scales_finite_   = true;
+    auto check_wt = [&](const kernels::WeightTensor& w, bool count_layer) noexcept {
+        if (!w.valid()) {
+            return;
+        }
+        const bool ok_scale = std::isfinite(w.fp8_w_scale) && (w.fp8_w_scale > 0.0f);
+        if (!ok_scale) {
+            all_fp8_w_scales_finite_ = false;
+        }
+        if (count_layer) {
+            layer_weight_bytes_ += w.total_bytes();
+            layer_param_count_  += static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols);
+        }
+    };
     for (const auto& rs : ranks_) {
+        check_wt(rs.W_embd, false);
+        check_wt(rs.lm_head.weights().W_lm_head, false);
         total_active_weight_bytes_ += rs.lm_head.weights().W_lm_head.total_bytes();
         for (const auto& step : schedule_) {
             const auto& layer = rs.layers[step.layer_idx];
             const auto& aw    = layer.attn.weights();
             const auto& fw    = layer.ffn.weights();
+            check_wt(aw.W_q, true);
+            check_wt(aw.W_k, true);
+            check_wt(aw.W_v, true);
+            if (aw.has_gate) {
+                check_wt(aw.W_gate, true);
+            }
+            check_wt(aw.W_o, true);
+            check_wt(fw.W_gate, true);
+            check_wt(fw.W_up, true);
+            check_wt(fw.W_down, true);
             total_active_weight_bytes_ += aw.W_q.total_bytes() + aw.W_k.total_bytes() + aw.W_v.total_bytes() +
                                           (aw.has_gate ? aw.W_gate.total_bytes() : 0u) + aw.W_o.total_bytes();
             total_active_weight_bytes_ += fw.W_gate.total_bytes() + fw.W_up.total_bytes() + fw.W_down.total_bytes();
