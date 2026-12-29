@@ -78,6 +78,14 @@ struct MTurnParams {
     float* peer_dst_f32,
     uint64_t count);
 
+// Posted 128-bit BAR1 P2P write: converts `count` FP32 elements from local src_f32
+// into FP16 and writes to peer GPU's peer_dst_f16 (unsignaled fallback for non-fused GEMM).
+[[nodiscard]] core::Status launch_push_peer_f32_to_f16(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    void* peer_dst_f16,
+    uint64_t count);
+
 // Single-launch symmetric per-32-element subblock INT8 + FP16-scale quantize + coalesced
 // 128-bit posted BAR1 P2P write (3.76x less PCIe traffic than FP32, bit-identical r0 == r1!).
 struct PushPeerQ8Params {

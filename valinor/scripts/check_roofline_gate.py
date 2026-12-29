@@ -23,14 +23,14 @@ Stdlib-only Python 3 CLI enforcing Milestone Gate G1C -> G5 criteria:
        * peak_local_usage_mib < dxgi_local_budget_mib
        * offloaded_ffn_layers <= max_offloaded_layers (7 for Gate G1C)
        * Honest dual-ceiling accounting:
-         T_pcie_dma_ms = h2d_bytes / calibrated_pcie_h2d_gbps
-         T_vram_read_ms = vram_bytes / calibrated_vram_read_gbps
+         T_pcie_dma_ms = total_h2d_bytes_incl_fc / calibrated_pcie_h2d_gbps
+         T_vram_read_ms = vram_bytes / calibrated_vram_read_gbps (read-only 512 MiB, NEVER D2D copy BW)
          - When PCIe-bound (T_pcie_dma_ms >= T_vram_read_ms):
            T_pcie_dma_ms / step_p50_ms >= 0.80 (>= 80% PCIe H2D DMA floor).
          - When VRAM-bound / fully overlapped H2D (T_vram_read_ms > T_pcie_dma_ms,
            e.g. WP 1C.4 K=6): max(T_vram_read_ms, T_pcie_dma_ms) / step_p50_ms >= 0.75
-           AND measured_h2d_transfer_gbps / calibrated_pcie_h2d_gbps >= 0.80 when
-           per-transfer H2D BW is reported.
+           AND in_engine_h2d_transfer_gbps / calibrated_pcie_h2d_gbps >= 0.80 when
+           distinct in-engine DMA transfer BW is reported.
   5. rocprofv3 Sorted Interval-Union Overhead Gate + M1B Audit R2 LOW-R2-3 Fix:
      - Parses raw rocprofv3 kernel trace CSV (exact sorted interval-union across
        overlapping intervals) OR pre-summarized rocprofv3 JSON.
@@ -38,7 +38,9 @@ Stdlib-only Python 3 CLI enforcing Milestone Gate G1C -> G5 criteria:
        BEFORE flash so k_dflash2_* kernels are classified under Draft
        (sub-split into DraftCompute vs DraftNonCompute), NEVER misclassified
        under FlashAttention/FA2.
-     - Enforces non_gemm_non_fa_pct <= 15.0% AND max_scratch_size_bytes == 0.
+     - Enforces BOTH non_gemm_non_fa_pct <= 15.0% (active kernel union) AND
+       non_gemm_non_fa_wall_pct <= 15.0% (wall time incl. GPU idle bubbles) AND
+       max_scratch_size_bytes == 0.
   6. Zone 1 llvm-cov & Zero LCOV_EXCL Gate (ADR-0011 §2):
      - Parses llvm-cov export JSON OR llvm-cov report text table and enforces
        line_pct >= 95.0% AND branch_pct >= 90.0%.
@@ -104,7 +106,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
                 "arch": "gfx1100",
             },
             "win_1x": {
-                "sustained_read_gbps": 580.0,
+                "sustained_read_gbps": 615.86,
                 "pcie_h2d_gbps": 52.57,
                 "wmma_tflops": 195.0,
                 "arch": "gfx1201",
@@ -675,8 +677,10 @@ def classify_rocprof_kernel(kernel_name: str) -> Tuple[str, Optional[str]]:
 def analyze_rocprof_csv(
     csv_path: pathlib.Path,
     max_non_compute_pct: float = 15.0,
+    waivers: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, Any], List[CheckResult]]:
     """Parse raw rocprofv3 kernel trace CSV using exact sorted interval-union math."""
+    waivers = waivers or {}
     by_agent_all: Dict[str, List[Tuple[int, int]]] = {}
     by_agent_compute: Dict[str, List[Tuple[int, int]]] = {}
     by_agent_cats: Dict[str, Dict[str, List[Tuple[int, int]]]] = {}
@@ -801,15 +805,41 @@ def analyze_rocprof_csv(
     }
 
     label = f"rocprof_csv[{csv_path.name}]"
+    act_cell = f"{label}.non_gemm_non_fa_pct"
+    act_passed = total_dispatches > 0 and non_compute_active_pct <= max_non_compute_pct + 1e-9
+    act_waiver = waivers.get(act_cell, "")
+    act_waived = (not act_passed) and bool(act_waiver)
+
+    wall_cell = f"{label}.non_gemm_non_fa_wall_pct"
+    wall_passed = total_dispatches > 0 and non_compute_wall_pct <= max_non_compute_pct + 1e-9
+    wall_waiver = waivers.get(wall_cell, "")
+    wall_waived = (not wall_passed) and bool(wall_waiver)
+
     checks = [
         CheckResult(
-            name=f"{label}.non_gemm_non_fa_pct",
-            passed=(total_dispatches > 0 and non_compute_active_pct <= max_non_compute_pct + 1e-9),
+            name=act_cell,
+            passed=(act_passed or act_waived),
+            waived=act_waived,
+            waiver_reason=act_waiver,
             detail=(
                 f"non_gemm_non_fa={non_compute_active_pct:.2f}% active "
                 f"(wall_incl_idle={non_compute_wall_pct:.2f}%, Draft={summary['categories_ms']['Draft']:.3f} ms "
                 f"[compute={summary['categories_ms']['DraftCompute']:.3f}, non_compute={summary['categories_ms']['DraftNonCompute']:.3f}], "
                 f"limit <= {max_non_compute_pct:.1f}%)"
+                + (f" [WAIVED: {act_waiver}]" if act_waived else "")
+            ),
+            metrics=summary,
+        ),
+        CheckResult(
+            name=wall_cell,
+            passed=(wall_passed or wall_waived),
+            waived=wall_waived,
+            waiver_reason=wall_waiver,
+            detail=(
+                f"non_gemm_non_fa_wall={non_compute_wall_pct:.2f}% "
+                f"(active={non_compute_active_pct:.2f}%, idle_bubble={summary['idle_bubble_ms']:.3f} ms / "
+                f"{summary['wall_span_ms']:.3f} ms [{idle_pct:.2f}%], limit <= {max_non_compute_pct:.1f}%)"
+                + (f" [WAIVED: {wall_waiver}]" if wall_waived else "")
             ),
             metrics=summary,
         ),
@@ -852,12 +882,16 @@ def _reclassify_legacy_dflash_in_phase(phase_blk: Dict[str, Any]) -> Dict[str, A
     adjusted_non_compute_pct = (
         (adjusted_non_compute_ms / active_ms * 100.0) if active_ms > 0.0 else non_compute_pct
     )
-    adjusted_wall_pct = ((adjusted_non_compute_ms + idle_ms) / wall_ms * 100.0) if wall_ms > 0.0 else 0.0
+    if wall_ms > 0.0:
+        adjusted_wall_pct = (adjusted_non_compute_ms + idle_ms) / wall_ms * 100.0
+    else:
+        adjusted_wall_pct = float(phase_blk.get("non_gemm_non_fa_wall_pct", 0.0))
 
     return {
         "active_union_ms": active_ms,
         "wall_span_ms": wall_ms,
         "idle_bubble_ms": idle_ms,
+        "has_wall_timing": (wall_ms > 0.0 or "non_gemm_non_fa_wall_pct" in phase_blk),
         "orig_non_gemm_non_fa_pct": non_compute_pct,
         "adjusted_non_gemm_non_fa_ms": round(adjusted_non_compute_ms, 3),
         "adjusted_non_gemm_non_fa_pct": round(adjusted_non_compute_pct, 2),
@@ -940,6 +974,29 @@ def audit_rocprof_json(
                     metrics=adj,
                 )
             )
+            if adj.get("has_wall_timing", False):
+                wall_pct = adj["adjusted_non_gemm_non_fa_wall_pct"]
+                wall_cell = f"rocprof[{topo_key}].non_gemm_non_fa_wall_pct"
+                wall_passed = wall_pct <= max_non_compute_pct + 1e-9
+                wall_waiver = waivers.get(wall_cell, "")
+                wall_waived = (not wall_passed) and bool(wall_waiver)
+                idle_pct = (adj["idle_bubble_ms"] / adj["wall_span_ms"] * 100.0) if adj["wall_span_ms"] > 0.0 else 0.0
+                checks.append(
+                    CheckResult(
+                        name=wall_cell,
+                        passed=(wall_passed or wall_waived),
+                        waived=wall_waived,
+                        waiver_reason=wall_waiver,
+                        detail=(
+                            f"non_gemm_non_fa_wall={wall_pct:.2f}% "
+                            f"(active={pct:.2f}%, idle_bubble={adj['idle_bubble_ms']:.3f} ms / "
+                            f"{adj['wall_span_ms']:.3f} ms [{idle_pct:.2f}%], "
+                            f"limit <= {max_non_compute_pct:.1f}%){note}"
+                            + (f" [WAIVED: {wall_waiver}]" if wall_waived else "")
+                        ),
+                        metrics=adj,
+                    )
+                )
 
     return out, checks
 
@@ -955,9 +1012,11 @@ def audit_win_perfmon_and_roofline(
     hw_win_cfg: Dict[str, Any],
     max_offloaded_layers: int = 7,
     waivers: Optional[Dict[str, str]] = None,
+    hw_win_explicit_keys: Optional[Set[str]] = None,
 ) -> Tuple[Dict[str, Any], List[CheckResult]]:
     """Verify WDDM 0 MiB spill, DXGI LocalBudget, offloaded layer cap & dual-ceiling roofline."""
     waivers = waivers or {}
+    explicit_keys = hw_win_explicit_keys or set()
     data = json.loads(perfmon_path.read_text(encoding="utf-8"))
     checks: List[CheckResult] = []
 
@@ -1042,24 +1101,168 @@ def audit_win_perfmon_and_roofline(
     )
 
     # 4c. Honest Dual-Ceiling Physical Roofline Accounting (PCIe H2D vs VRAM READ)
-    hw_pcie_dict = data.get("hardware", {}).get("pcie_gen5_h2d_dma_measured_gb_s", {})
-    cal_pcie_gbps = float(
-        dma_blk.get(
-            "measured_pcie_h2d_gb_s",
-            hw_pcie_dict.get("224_3_mib_layer_sized", hw_win_cfg.get("pcie_h2d_gbps", 52.57))
-            if isinstance(hw_pcie_dict, dict)
-            else hw_win_cfg.get("pcie_h2d_gbps", 52.57),
-        )
-    )
-    cal_vram_gbps = float(
-        data.get("hardware", {}).get(
-            "calibrated_sustained_read_gbps",
-            hw_win_cfg.get("sustained_read_gbps", 580.0),
-        )
+    hw_blk = data.get("hardware", {}) if isinstance(data.get("hardware"), dict) else {}
+    hw_cal_blk = data.get("hw_cal", {}) if isinstance(data.get("hw_cal"), dict) else {}
+    raw_meas = (
+        hw_cal_blk.get("raw_live_measurements", {})
+        if isinstance(hw_cal_blk.get("raw_live_measurements"), dict)
+        else {}
     )
 
+    # Separate read-only 512 MiB benchmark vs D2D copy benchmark (NEVER substitute copy BW for read BW!)
+    raw_read_blk = (
+        raw_meas.get("read_only_512_mib", {})
+        if isinstance(raw_meas.get("read_only_512_mib"), dict)
+        else {}
+    )
+    read_only_512_mib_raw = (
+        hw_blk.get("read_only_512_mib_gbps")
+        if hw_blk.get("read_only_512_mib_gbps") is not None
+        else (
+            hw_cal_blk.get("read_only_512_mib_gbps")
+            if hw_cal_blk.get("read_only_512_mib_gbps") is not None
+            else raw_read_blk.get(
+                "read_only_512_mib_gbps",
+                raw_read_blk.get("median_read_gbps", raw_read_blk.get("median_gbps")),
+            )
+        )
+    )
+    read_only_512_mib = float(read_only_512_mib_raw) if read_only_512_mib_raw is not None else None
+
+    raw_copy_blk = (
+        raw_meas.get("d2d_copy_512_mib", {})
+        if isinstance(raw_meas.get("d2d_copy_512_mib"), dict)
+        else {}
+    )
+    d2d_copy_512_mib_raw = (
+        hw_blk.get("d2d_copy_512_mib_gbps")
+        if hw_blk.get("d2d_copy_512_mib_gbps") is not None
+        else (
+            hw_cal_blk.get("d2d_copy_512_mib_gbps")
+            if hw_cal_blk.get("d2d_copy_512_mib_gbps") is not None
+            else (
+                hw_cal_blk.get("calibrated_sustained_copy_gbps_512m")
+                if hw_cal_blk.get("calibrated_sustained_copy_gbps_512m") is not None
+                else (
+                    raw_copy_blk.get("median_effective_copy_gbps")
+                    if raw_copy_blk.get("median_effective_copy_gbps") is not None
+                    else dma_blk.get("measured_vram_sustained_copy_gb_s")
+                )
+            )
+        )
+    )
+    d2d_copy_512_mib = float(d2d_copy_512_mib_raw) if d2d_copy_512_mib_raw is not None else None
+
+    claimed_read_raw = (
+        hw_blk.get("calibrated_sustained_read_gbps")
+        if hw_blk.get("calibrated_sustained_read_gbps") is not None
+        else hw_cal_blk.get("calibrated_sustained_read_gbps")
+    )
+    claimed_read_gbps = float(claimed_read_raw) if claimed_read_raw is not None else None
+
+    cal_integrity_ok = True
+    cal_integrity_detail = ""
+    if read_only_512_mib is not None and read_only_512_mib <= 0.0:
+        cal_integrity_ok = False
+        cal_integrity_detail = f"invalid non-positive read_only_512_mib_gbps={read_only_512_mib}"
+    elif d2d_copy_512_mib is not None and read_only_512_mib is None:
+        if claimed_read_gbps is None:
+            cal_integrity_ok = False
+            cal_integrity_detail = (
+                f"d2d_copy_512_mib_gbps={d2d_copy_512_mib:.2f} reported without separate "
+                f"read_only_512_mib_gbps or calibrated_sustained_read_gbps (copy-BW fallback prohibited)"
+            )
+        elif abs(claimed_read_gbps - d2d_copy_512_mib) / max(abs(d2d_copy_512_mib), 1e-9) <= 0.001:
+            cal_integrity_ok = False
+            cal_integrity_detail = (
+                f"D2D-copy denominator substitution detected: calibrated_sustained_read_gbps="
+                f"{claimed_read_gbps:.2f} matches d2d_copy_512_mib_gbps={d2d_copy_512_mib:.2f} "
+                f"within 0.1% without separate read_only_512_mib_gbps benchmark"
+            )
+    elif (
+        read_only_512_mib is not None
+        and claimed_read_gbps is not None
+        and abs(claimed_read_gbps - read_only_512_mib) / max(abs(read_only_512_mib), 1e-9) > 0.01
+    ):
+        cal_integrity_ok = False
+        cal_integrity_detail = (
+            f"calibrated_sustained_read_gbps={claimed_read_gbps:.2f} contradicts "
+            f"read_only_512_mib_gbps={read_only_512_mib:.2f}"
+        )
+
+    if not cal_integrity_ok:
+        checks.append(
+            CheckResult(
+                name="win_1x.vram_read_calibration_integrity",
+                passed=False,
+                detail=cal_integrity_detail,
+            )
+        )
+    elif read_only_512_mib is not None:
+        checks.append(
+            CheckResult(
+                name="win_1x.vram_read_calibration_integrity",
+                passed=True,
+                detail=(
+                    f"separate read_only_512_mib_gbps={read_only_512_mib:.2f} GB/s verified"
+                    + (f" (d2d_copy_512_mib={d2d_copy_512_mib:.2f} GB/s)" if d2d_copy_512_mib is not None else "")
+                ),
+            )
+        )
+
+    # CLI --hw-cal-win ALWAYS takes precedence over values embedded in perfmon JSON
+    hw_pcie_dict = hw_blk.get("pcie_gen5_h2d_dma_measured_gb_s", {})
+    if "pcie_h2d_gbps" in explicit_keys:
+        cal_pcie_gbps = float(hw_win_cfg["pcie_h2d_gbps"])
+        pcie_cal_source = "cli(--hw-cal-win)"
+    else:
+        cal_pcie_gbps = float(
+            dma_blk.get(
+                "measured_pcie_h2d_gb_s",
+                hw_pcie_dict.get("224_3_mib_layer_sized", hw_win_cfg.get("pcie_h2d_gbps", 52.57))
+                if isinstance(hw_pcie_dict, dict)
+                else hw_win_cfg.get("pcie_h2d_gbps", 52.57),
+            )
+        )
+        pcie_cal_source = "artifact"
+
+    if "sustained_read_gbps" in explicit_keys:
+        cal_vram_gbps = float(hw_win_cfg["sustained_read_gbps"])
+        vram_cal_source = "cli(--hw-cal-win)"
+    elif read_only_512_mib is not None and cal_integrity_ok:
+        cal_vram_gbps = read_only_512_mib
+        vram_cal_source = "artifact(read_only_512_mib_gbps)"
+    elif claimed_read_gbps is not None and cal_integrity_ok:
+        cal_vram_gbps = claimed_read_gbps
+        vram_cal_source = "artifact(calibrated_sustained_read_gbps)"
+    else:
+        cal_vram_gbps = float(hw_win_cfg.get("sustained_read_gbps", 615.86))
+        vram_cal_source = "preset_default"
+
+    # Honest Total H2D byte accounting: include host_drafter_fc_bytes whenever host_drafter_fc is active!
     per_layer_bytes = int(model_cfg.get("per_ffn_layer_bytes", 224_280_576))
-    h2d_bytes = int(dma_blk.get("overflow_ffn_bytes", offloaded_layers * per_layer_bytes))
+    ffn_h2d_bytes = int(dma_blk.get("overflow_ffn_bytes", offloaded_layers * per_layer_bytes))
+    fc_h2d_bytes = int(dma_blk.get("host_drafter_fc_bytes", 0))
+    host_drafter_fc_active = bool(
+        auto_blk.get("host_drafter_fc", False)
+        or fc_h2d_bytes > 0
+        or ("total_h2d_bytes_per_step_incl_fc" in dma_blk)
+    )
+    if fc_h2d_bytes == 0 and host_drafter_fc_active:
+        if "total_h2d_bytes_per_step_incl_fc" in dma_blk:
+            fc_h2d_bytes = max(0, int(dma_blk["total_h2d_bytes_per_step_incl_fc"]) - ffn_h2d_bytes)
+        else:
+            vzones = auto_blk.get("vram_zones_mib", {}) if isinstance(auto_blk.get("vram_zones_mib"), dict) else {}
+            fc_mib = float(vzones.get("dflash_host_fc_pinned", 0.0))
+            if fc_mib > 0.0:
+                fc_h2d_bytes = int(round(fc_mib * 1024.0 * 1024.0))
+    if "total_h2d_bytes_per_step_incl_fc" in dma_blk:
+        total_h2d_bytes = max(int(dma_blk["total_h2d_bytes_per_step_incl_fc"]), ffn_h2d_bytes + fc_h2d_bytes)
+    elif host_drafter_fc_active:
+        total_h2d_bytes = ffn_h2d_bytes + fc_h2d_bytes
+    else:
+        total_h2d_bytes = ffn_h2d_bytes
+
     total_spec_bytes = int(model_cfg.get("total_spec_weight_bytes", 16_795_044_256))
     # Resident weights read from VRAM per speculative step (plus staged overflow reads from VRAM)
     vram_bytes = int(dma_blk.get("vram_read_bytes_per_step", total_spec_bytes))
@@ -1071,45 +1274,68 @@ def audit_win_perfmon_and_roofline(
         )
     )
 
-    t_pcie_dma_ms = (h2d_bytes / (cal_pcie_gbps * 1e9)) * 1000.0 if cal_pcie_gbps > 0 else 0.0
+    t_pcie_ffn_only_ms = (ffn_h2d_bytes / (cal_pcie_gbps * 1e9)) * 1000.0 if cal_pcie_gbps > 0 else 0.0
+    t_pcie_dma_ms = (total_h2d_bytes / (cal_pcie_gbps * 1e9)) * 1000.0 if cal_pcie_gbps > 0 else 0.0
     t_vram_read_ms = (vram_bytes / (cal_vram_gbps * 1e9)) * 1000.0 if cal_vram_gbps > 0 else 0.0
 
+    pcie_ffn_only_eff_pct = (t_pcie_ffn_only_ms / step_p50_ms * 100.0) if step_p50_ms > 0 else 0.0
     pcie_eff_pct = (t_pcie_dma_ms / step_p50_ms * 100.0) if step_p50_ms > 0 else 0.0
     vram_eff_pct = (t_vram_read_ms / step_p50_ms * 100.0) if step_p50_ms > 0 else 0.0
     dominant_ms = max(t_pcie_dma_ms, t_vram_read_ms)
     dominant_eff_pct = (dominant_ms / step_p50_ms * 100.0) if step_p50_ms > 0 else 0.0
+
+    fc_note = (
+        f" [FFN-only={ffn_h2d_bytes/1e9:.3f} GB/{t_pcie_ffn_only_ms:.2f} ms ({pcie_ffn_only_eff_pct:.2f}%), "
+        f"Total-incl-FC={total_h2d_bytes/1e9:.3f} GB/{t_pcie_dma_ms:.2f} ms ({pcie_eff_pct:.2f}%)]"
+        if fc_h2d_bytes > 0
+        else ""
+    )
 
     if t_pcie_dma_ms >= t_vram_read_ms:
         regime = "PCIe_H2D_BOUND"
         floor_pct = 80.0
         roof_ok = step_p50_ms > 0.0 and pcie_eff_pct >= floor_pct - 1e-9
         roof_detail = (
-            f"[{regime}] T_pcie={t_pcie_dma_ms:.2f} ms ({h2d_bytes/1e9:.3f} GB @ {cal_pcie_gbps:.2f} GB/s) "
-            f">= T_vram={t_vram_read_ms:.2f} ms ({vram_bytes/1e9:.3f} GB @ {cal_vram_gbps:.1f} GB/s); "
+            f"[{regime}] T_pcie={t_pcie_dma_ms:.2f} ms ({total_h2d_bytes/1e9:.3f} GB @ {cal_pcie_gbps:.2f} GB/s [{pcie_cal_source}]) "
+            f">= T_vram={t_vram_read_ms:.2f} ms ({vram_bytes/1e9:.3f} GB @ {cal_vram_gbps:.2f} GB/s [{vram_cal_source}]); "
             f"step_p50={step_p50_ms:.2f} ms -> PCIe_eff={pcie_eff_pct:.2f}% (floor >= 80.0%), "
-            f"VRAM_eff={vram_eff_pct:.2f}%"
+            f"VRAM_eff={vram_eff_pct:.2f}%{fc_note}"
         )
     else:
         regime = "VRAM_READ_BOUND_OVERLAPPED_H2D"
         floor_pct = 75.0
         roof_ok = step_p50_ms > 0.0 and dominant_eff_pct >= floor_pct - 1e-9
         roof_detail = (
-            f"[{regime}] T_vram={t_vram_read_ms:.2f} ms ({vram_bytes/1e9:.3f} GB @ {cal_vram_gbps:.1f} GB/s) "
-            f"> T_pcie={t_pcie_dma_ms:.2f} ms ({h2d_bytes/1e9:.3f} GB @ {cal_pcie_gbps:.2f} GB/s); "
+            f"[{regime}] T_vram={t_vram_read_ms:.2f} ms ({vram_bytes/1e9:.3f} GB @ {cal_vram_gbps:.2f} GB/s [{vram_cal_source}]) "
+            f"> T_pcie={t_pcie_dma_ms:.2f} ms ({total_h2d_bytes/1e9:.3f} GB @ {cal_pcie_gbps:.2f} GB/s [{pcie_cal_source}]); "
             f"step_p50={step_p50_ms:.2f} ms -> dominant_eff={dominant_eff_pct:.2f}% (floor >= 75.0%), "
-            f"PCIe_overlap_ratio={pcie_eff_pct:.2f}%"
+            f"PCIe_overlap_ratio={pcie_eff_pct:.2f}%{fc_note}"
         )
 
+    roof_cell = "win_1x.dense_host_stream_roofline"
+    roof_waiver = waivers.get(roof_cell, "")
+    roof_waived = (not roof_ok) and bool(roof_waiver)
     checks.append(
         CheckResult(
-            name="win_1x.dense_host_stream_roofline",
-            passed=roof_ok,
-            detail=roof_detail,
+            name=roof_cell,
+            passed=(roof_ok or roof_waived),
+            waived=roof_waived,
+            waiver_reason=roof_waiver,
+            detail=roof_detail + (f" [WAIVED: {roof_waiver}]" if roof_waived else ""),
             metrics={
                 "regime": regime,
+                "vram_cal_gbps": round(cal_vram_gbps, 2),
+                "vram_cal_source": vram_cal_source,
+                "pcie_cal_gbps": round(cal_pcie_gbps, 2),
+                "pcie_cal_source": pcie_cal_source,
+                "ffn_h2d_bytes": ffn_h2d_bytes,
+                "host_drafter_fc_bytes": fc_h2d_bytes,
+                "total_h2d_bytes_incl_fc": total_h2d_bytes,
+                "T_pcie_ffn_only_ms": round(t_pcie_ffn_only_ms, 3),
                 "T_pcie_dma_ms": round(t_pcie_dma_ms, 3),
                 "T_vram_read_ms": round(t_vram_read_ms, 3),
                 "step_p50_ms": round(step_p50_ms, 3),
+                "pcie_ffn_only_eff_pct": round(pcie_ffn_only_eff_pct, 2),
                 "pcie_eff_pct": round(pcie_eff_pct, 2),
                 "vram_eff_pct": round(vram_eff_pct, 2),
                 "dominant_eff_pct": round(dominant_eff_pct, 2),
@@ -1117,17 +1343,43 @@ def audit_win_perfmon_and_roofline(
         )
     )
 
-    # Optional per-transfer H2D BW verification when explicitly reported in VRAM-bound overlapped regime
-    per_transfer_h2d_gbps = dma_blk.get("measured_h2d_transfer_gbps")
-    if regime == "VRAM_READ_BOUND_OVERLAPPED_H2D" and per_transfer_h2d_gbps is not None:
-        xfer_eff = (float(per_transfer_h2d_gbps) / cal_pcie_gbps * 100.0) if cal_pcie_gbps > 0 else 0.0
+    # Distinct in-engine H2D transfer BW verification (reject tautological standalone self-division!)
+    in_engine_h2d_gbps = dma_blk.get("in_engine_h2d_transfer_gbps")
+    legacy_h2d_gbps = dma_blk.get("measured_h2d_transfer_gbps")
+    standalone_pcie_gbps = dma_blk.get("measured_pcie_h2d_gb_s")
+
+    if in_engine_h2d_gbps is not None:
+        in_eng_val = float(in_engine_h2d_gbps)
+        xfer_eff = (in_eng_val / cal_pcie_gbps * 100.0) if cal_pcie_gbps > 0 else 0.0
         checks.append(
             CheckResult(
                 name="win_1x.h2d_transfer_bw_floor",
-                passed=(xfer_eff >= 80.0 - 1e-9),
+                passed=(in_eng_val > 0.0 and xfer_eff >= 80.0 - 1e-9),
                 detail=(
-                    f"measured_h2d_transfer={float(per_transfer_h2d_gbps):.2f} / "
-                    f"{cal_pcie_gbps:.2f} GB/s = {xfer_eff:.2f}% (floor >= 80.0%)"
+                    f"in_engine_h2d_transfer={in_eng_val:.2f} / "
+                    f"standalone_pcie_cal={cal_pcie_gbps:.2f} GB/s = {xfer_eff:.2f}% (floor >= 80.0%)"
+                ),
+            )
+        )
+    elif legacy_h2d_gbps is not None:
+        leg_val = float(legacy_h2d_gbps)
+        ref_standalone = float(standalone_pcie_gbps) if standalone_pcie_gbps is not None else cal_pcie_gbps
+        is_tautological = (
+            ref_standalone > 0.0 and abs(leg_val - ref_standalone) / ref_standalone <= 0.001
+        )
+        checks.append(
+            CheckResult(
+                name="win_1x.h2d_transfer_bw_floor",
+                passed=False,
+                detail=(
+                    f"tautological H2D self-division rejected: measured_h2d_transfer_gbps={leg_val:.2f} "
+                    f"duplicates standalone measured_pcie_h2d_gb_s={ref_standalone:.2f} without distinct "
+                    f"in_engine_h2d_transfer_gbps measured inside valinor-engine DMA stream events"
+                    if is_tautological
+                    else (
+                        f"unverified measured_h2d_transfer_gbps={leg_val:.2f} without distinct "
+                        f"in_engine_h2d_transfer_gbps measured inside valinor-engine DMA stream events"
+                    )
                 ),
             )
         )
@@ -1138,8 +1390,17 @@ def audit_win_perfmon_and_roofline(
         "dxgi_local_budget_mib": dxgi_budget_mib,
         "offloaded_ffn_layers": offloaded_layers,
         "regime": regime,
+        "vram_cal_gbps": round(cal_vram_gbps, 2),
+        "vram_cal_source": vram_cal_source,
+        "pcie_cal_gbps": round(cal_pcie_gbps, 2),
+        "pcie_cal_source": pcie_cal_source,
+        "ffn_h2d_bytes": ffn_h2d_bytes,
+        "host_drafter_fc_bytes": fc_h2d_bytes,
+        "total_h2d_bytes_incl_fc": total_h2d_bytes,
+        "T_pcie_ffn_only_ms": round(t_pcie_ffn_only_ms, 3),
         "T_pcie_dma_ms": round(t_pcie_dma_ms, 3),
         "T_vram_read_ms": round(t_vram_read_ms, 3),
+        "pcie_ffn_only_eff_pct": round(pcie_ffn_only_eff_pct, 2),
         "pcie_eff_pct": round(pcie_eff_pct, 2),
         "vram_eff_pct": round(vram_eff_pct, 2),
         "dominant_eff_pct": round(dominant_eff_pct, 2),
@@ -1238,14 +1499,22 @@ def audit_zone1_lcov_excl(zone1_root: pathlib.Path) -> Tuple[int, List[str]]:
 # ---------------------------------------------------------------------------
 
 def load_hw_cal_overrides(path: pathlib.Path) -> Dict[str, Any]:
-    """Load calibrated GPU ceilings from either valinor hw-cal JSON or rocprofv3 summary JSON."""
+    """Load calibrated GPU ceilings from valinor hw-cal JSON or rocprofv3 summary JSON.
+
+    Never falls back to D2D copy bandwidth for sustained_read_gbps.
+    """
     doc = json.loads(path.read_text(encoding="utf-8"))
-    hw = doc.get("hw_cal", doc) if isinstance(doc, dict) else {}
+    if not isinstance(doc, dict):
+        return {}
+    hw = doc.get("hw_cal", doc) if isinstance(doc.get("hw_cal"), dict) else doc
+    hw_alt = doc.get("hardware", {}) if isinstance(doc.get("hardware"), dict) else {}
     out: Dict[str, Any] = {}
     gpus = hw.get("gpus", [])
     if isinstance(gpus, list) and gpus:
         g0 = gpus[0]
-        if "calibrated_sustained_read_gbps_512m" in g0:
+        if "read_only_512_mib_gbps" in g0:
+            out["sustained_read_gbps"] = float(g0["read_only_512_mib_gbps"])
+        elif "calibrated_sustained_read_gbps_512m" in g0:
             out["sustained_read_gbps"] = float(g0["calibrated_sustained_read_gbps_512m"])
         elif "gddr_bandwidth_gbps" in g0 and float(g0["gddr_bandwidth_gbps"]) > 0:
             out["sustained_read_gbps"] = float(g0["gddr_bandwidth_gbps"])
@@ -1255,12 +1524,24 @@ def load_hw_cal_overrides(path: pathlib.Path) -> Dict[str, Any]:
             out["wmma_tflops"] = float(g0["calibrated_wmma_tflops"])
         if "pcie_h2d_gbps" in g0:
             out["pcie_h2d_gbps"] = float(g0["pcie_h2d_gbps"])
-    if "calibrated_sustained_read_gbps" in hw:
-        out["sustained_read_gbps"] = float(hw["calibrated_sustained_read_gbps"])
-    if "calibrated_wmma_tflops" in hw:
-        out["wmma_tflops"] = float(hw["calibrated_wmma_tflops"])
-    if "calibrated_pcie_h2d_gbps" in hw:
-        out["pcie_h2d_gbps"] = float(hw["calibrated_pcie_h2d_gbps"])
+
+    for src in (hw_alt, hw, doc):
+        if not isinstance(src, dict):
+            continue
+        if "read_only_512_mib_gbps" in src:
+            out["sustained_read_gbps"] = float(src["read_only_512_mib_gbps"])
+        elif "calibrated_sustained_read_gbps" in src:
+            out["sustained_read_gbps"] = float(src["calibrated_sustained_read_gbps"])
+        elif "sustained_read_gbps" in src:
+            out["sustained_read_gbps"] = float(src["sustained_read_gbps"])
+        if "calibrated_wmma_tflops" in src:
+            out["wmma_tflops"] = float(src["calibrated_wmma_tflops"])
+        elif "wmma_tflops" in src:
+            out["wmma_tflops"] = float(src["wmma_tflops"])
+        if "calibrated_pcie_h2d_gbps" in src:
+            out["pcie_h2d_gbps"] = float(src["calibrated_pcie_h2d_gbps"])
+        elif "pcie_h2d_gbps" in src:
+            out["pcie_h2d_gbps"] = float(src["pcie_h2d_gbps"])
     return out
 
 
@@ -1316,11 +1597,17 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
 
     hw_linux = dict(preset.get("hw_cal_defaults", {}).get("linux_1x", {}))
     hw_win = dict(preset.get("hw_cal_defaults", {}).get("win_1x", {}))
+    hw_linux_explicit_keys: Set[str] = set()
+    hw_win_explicit_keys: Set[str] = set()
 
     if cfg.get("hw_cal_linux"):
-        hw_linux.update(load_hw_cal_overrides(pathlib.Path(cfg["hw_cal_linux"])))
+        ov_l = load_hw_cal_overrides(pathlib.Path(cfg["hw_cal_linux"]))
+        hw_linux.update(ov_l)
+        hw_linux_explicit_keys = set(ov_l.keys())
     if cfg.get("hw_cal_win"):
-        hw_win.update(load_hw_cal_overrides(pathlib.Path(cfg["hw_cal_win"])))
+        ov_w = load_hw_cal_overrides(pathlib.Path(cfg["hw_cal_win"]))
+        hw_win.update(ov_w)
+        hw_win_explicit_keys = set(ov_w.keys())
 
     # Load baselines (preset defaults overridden by explicit files/config dicts)
     legacy_base: Dict[str, Dict[str, float]] = json.loads(json.dumps(preset.get("legacy_baseline", {})))
@@ -1347,8 +1634,10 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     if cfg.get("rocprof_json"):
         rp_path = pathlib.Path(cfg["rocprof_json"])
         rocprof_json_doc = json.loads(rp_path.read_text(encoding="utf-8"))
-        if isinstance(rocprof_json_doc.get("hw_cal"), dict) and not cfg.get("hw_cal_linux"):
-            hw_linux.update(load_hw_cal_overrides(rp_path))
+        if isinstance(rocprof_json_doc.get("hw_cal"), dict):
+            for k, v in load_hw_cal_overrides(rp_path).items():
+                if k not in hw_linux_explicit_keys:
+                    hw_linux[k] = v
         rp_summary, rp_checks = audit_rocprof_json(
             rp_path,
             max_non_compute_pct=max_non_compute,
@@ -1363,6 +1652,7 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         csv_summary, csv_checks = analyze_rocprof_csv(
             pathlib.Path(csv_item),
             max_non_compute_pct=max_non_compute,
+            waivers=waivers,
         )
         report["rocprofv3"].setdefault("csv", []).append(csv_summary)
         checks.extend(csv_checks)
@@ -1530,6 +1820,7 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             hw_win,
             max_offloaded_layers=max_offloaded,
             waivers=waivers,
+            hw_win_explicit_keys=hw_win_explicit_keys,
         )
         report["roofline"]["win_1x_dense_host_stream"] = win_pf_summary
         checks.extend(win_pf_checks)
@@ -1673,16 +1964,46 @@ def _make_synthetic_win_perfmon(
     peak_local_mib: float = 15290.0,
     dxgi_budget_mib: float = 15419.46,
     pcie_gbps: float = 52.57,
-    measured_h2d_transfer_gbps: Optional[float] = 48.0,
+    read_only_512_mib_gbps: Optional[float] = 615.86,
+    calibrated_sustained_read_gbps: Optional[float] = 615.86,
+    d2d_copy_512_mib_gbps: Optional[float] = 563.82,
+    host_drafter_fc_bytes: int = 0,
+    in_engine_h2d_transfer_gbps: Optional[float] = 48.0,
+    measured_h2d_transfer_gbps: Optional[float] = None,
 ) -> None:
     per_layer_bytes = 224_280_576
+    ffn_bytes = offloaded_layers * per_layer_bytes
+    hw_sec: Dict[str, Any] = {
+        "dxgi_local_budget_mib": dxgi_budget_mib,
+        "pcie_gen5_h2d_dma_measured_gb_s": {"224_3_mib_layer_sized": pcie_gbps},
+    }
+    if calibrated_sustained_read_gbps is not None:
+        hw_sec["calibrated_sustained_read_gbps"] = calibrated_sustained_read_gbps
+    if read_only_512_mib_gbps is not None:
+        hw_sec["read_only_512_mib_gbps"] = read_only_512_mib_gbps
+    if d2d_copy_512_mib_gbps is not None:
+        hw_sec["d2d_copy_512_mib_gbps"] = d2d_copy_512_mib_gbps
+
+    dma_sec: Dict[str, Any] = {
+        "overflow_ffn_layers": offloaded_layers,
+        "overflow_ffn_bytes": ffn_bytes,
+        "measured_pcie_h2d_gb_s": pcie_gbps,
+        "measured_step_p50_ms": step_p50_ms,
+    }
+    if host_drafter_fc_bytes > 0:
+        dma_sec["host_drafter_fc_bytes"] = host_drafter_fc_bytes
+        dma_sec["total_h2d_bytes_per_step_incl_fc"] = ffn_bytes + host_drafter_fc_bytes
+    if in_engine_h2d_transfer_gbps is not None:
+        dma_sec["in_engine_h2d_transfer_gbps"] = in_engine_h2d_transfer_gbps
+    if measured_h2d_transfer_gbps is not None:
+        dma_sec["measured_h2d_transfer_gbps"] = measured_h2d_transfer_gbps
+
     doc: Dict[str, Any] = {
-        "hardware": {
-            "dxgi_local_budget_mib": dxgi_budget_mib,
-            "calibrated_sustained_read_gbps": 580.0,
-            "pcie_gen5_h2d_dma_measured_gb_s": {"224_3_mib_layer_sized": pcie_gbps},
+        "hardware": hw_sec,
+        "autopilot_config": {
+            "overflow_ffn_layers": offloaded_layers,
+            "host_drafter_fc": host_drafter_fc_bytes > 0,
         },
-        "autopilot_config": {"overflow_ffn_layers": offloaded_layers},
         "perfmon_vram_audit": {
             "wddm_shared_spill_proof": {
                 "valinor_proc_peak_local_mib": peak_local_mib,
@@ -1690,15 +2011,8 @@ def _make_synthetic_win_perfmon(
                 "wddm_vram_to_shared_spill_mib": spill_mib,
             }
         },
-        "pcie_gen5_dma_floor_analysis": {
-            "overflow_ffn_layers": offloaded_layers,
-            "overflow_ffn_bytes": offloaded_layers * per_layer_bytes,
-            "measured_pcie_h2d_gb_s": pcie_gbps,
-            "measured_step_p50_ms": step_p50_ms,
-        },
+        "pcie_gen5_dma_floor_analysis": dma_sec,
     }
-    if measured_h2d_transfer_gbps is not None:
-        doc["pcie_gen5_dma_floor_analysis"]["measured_h2d_transfer_gbps"] = measured_h2d_transfer_gbps
     path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
 
 
@@ -1721,8 +2035,8 @@ def run_selftest() -> int:
 
         _make_synthetic_bb_json(bb_l1, 210.0, 28.3, 185.0, {2000: 1475.0, 8000: 1410.0, 16000: 1385.0, 32000: 1345.0})
         _make_synthetic_bb_json(bb_l2, 304.0, 18.5, 132.0, {2000: 2700.0, 8000: 2660.0, 16000: 2610.0, 32000: 2490.0})
-        _make_synthetic_bb_json(bb_win, 148.5, 37.5, 145.0, {2000: 2740.0, 8000: 2620.0, 16000: 2520.0, 32000: 2350.0})
-        _make_synthetic_win_perfmon(win_pf, offloaded_layers=6, step_p50_ms=37.5, spill_mib=0.0, measured_h2d_transfer_gbps=48.0)
+        _make_synthetic_bb_json(bb_win, 158.0, 35.5, 145.0, {2000: 2740.0, 8000: 2620.0, 16000: 2520.0, 32000: 2350.0})
+        _make_synthetic_win_perfmon(win_pf, offloaded_layers=6, step_p50_ms=35.5, spill_mib=0.0, in_engine_h2d_transfer_gbps=48.0)
         ttft_probe.write_text(
             json.dumps({"linux_1x": {"ttft_p50_ms": 99.5}, "linux_2x": {"ttft_p50_ms": 68.0}}),
             encoding="utf-8",
@@ -1847,19 +2161,156 @@ def run_selftest() -> int:
 
         # Case 6b: Dual-ceiling roofline checks (PCIe-bound K=7 >=80% PASS / <80% FAIL; VRAM-bound K=6 low H2D xfer FAIL)
         win_pf_k7_ok = td / "win_pf_k7_ok.json"
-        _make_synthetic_win_perfmon(win_pf_k7_ok, offloaded_layers=7, step_p50_ms=36.0, spill_mib=0.0, measured_h2d_transfer_gbps=None)
+        _make_synthetic_win_perfmon(win_pf_k7_ok, offloaded_layers=7, step_p50_ms=36.0, spill_mib=0.0, in_engine_h2d_transfer_gbps=None)
         rc_k7_ok, rep_k7_ok = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_k7_ok)})
         assert rc_k7_ok == 0 and rep_k7_ok["roofline"]["win_1x_dense_host_stream"]["regime"] == "PCIe_H2D_BOUND"
 
         win_pf_k7_slow = td / "win_pf_k7_slow.json"
-        _make_synthetic_win_perfmon(win_pf_k7_slow, offloaded_layers=7, step_p50_ms=42.0, spill_mib=0.0, measured_h2d_transfer_gbps=None)
+        _make_synthetic_win_perfmon(win_pf_k7_slow, offloaded_layers=7, step_p50_ms=42.0, spill_mib=0.0, in_engine_h2d_transfer_gbps=None)
         rc_k7_slow, rep_k7_slow = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_k7_slow)})
         assert rc_k7_slow == 1 and any(c["name"] == "win_1x.dense_host_stream_roofline" and not c["passed"] for c in rep_k7_slow["checks"])
 
         win_pf_k6_low_xfer = td / "win_pf_k6_low_xfer.json"
-        _make_synthetic_win_perfmon(win_pf_k6_low_xfer, offloaded_layers=6, step_p50_ms=37.5, spill_mib=0.0, measured_h2d_transfer_gbps=35.0)
+        _make_synthetic_win_perfmon(win_pf_k6_low_xfer, offloaded_layers=6, step_p50_ms=35.5, spill_mib=0.0, in_engine_h2d_transfer_gbps=35.0)
         rc_k6_lx, rep_k6_lx = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_k6_low_xfer)})
         assert rc_k6_lx == 1 and any(c["name"] == "win_1x.h2d_transfer_bw_floor" and not c["passed"] for c in rep_k6_lx["checks"])
+
+        # Case 6d (HIGH-1): --hw-cal-win CLI override MUST take precedence over values embedded in perfmon JSON
+        win_pf_lowcal = td / "win_pf_lowcal.json"
+        _make_synthetic_win_perfmon(
+            win_pf_lowcal,
+            offloaded_layers=6,
+            step_p50_ms=37.53,
+            spill_mib=0.0,
+            read_only_512_mib_gbps=580.0,
+            calibrated_sustained_read_gbps=580.0,
+            d2d_copy_512_mib_gbps=549.57,
+            in_engine_h2d_transfer_gbps=48.0,
+        )
+        rc_lowcal, _ = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_lowcal)})
+        assert rc_lowcal == 0, "Expected 580 GB/s artifact to pass before --hw-cal-win override"
+        hw_cal_win_ov = td / "hw_cal_win_ov.json"
+        hw_cal_win_ov.write_text(json.dumps({"read_only_512_mib_gbps": 615.86}), encoding="utf-8")
+        rc_ov, rep_ov = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_lowcal), "hw_cal_win": str(hw_cal_win_ov)})
+        assert rc_ov == 1, "Expected --hw-cal-win=615.86 override to flip 37.53 ms K=6 from PASS to FAIL"
+        assert rep_ov["roofline"]["win_1x_dense_host_stream"]["vram_cal_gbps"] == 615.86
+        assert rep_ov["roofline"]["win_1x_dense_host_stream"]["vram_cal_source"] == "cli(--hw-cal-win)"
+
+        # Case 6e (HIGH-1): Copy-BW denominator substitution (missing read_only_512_mib_gbps and equal to d2d_copy) MUST FAIL
+        win_pf_copysub = td / "win_pf_copysub.json"
+        _make_synthetic_win_perfmon(
+            win_pf_copysub,
+            offloaded_layers=6,
+            step_p50_ms=35.0,
+            spill_mib=0.0,
+            read_only_512_mib_gbps=None,
+            calibrated_sustained_read_gbps=549.57,
+            d2d_copy_512_mib_gbps=549.57,
+            in_engine_h2d_transfer_gbps=48.0,
+        )
+        rc_csub, rep_csub = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_copysub)})
+        assert rc_csub == 1 and any(
+            c["name"] == "win_1x.vram_read_calibration_integrity" and not c["passed"] for c in rep_csub["checks"]
+        ), f"Copy-BW substitution must fail vram_read_calibration_integrity: {rep_csub}"
+
+        # Case 6f (HIGH-1): total_h2d_bytes_per_step_incl_fc flips borderline K=6 to PCIe_H2D_BOUND & enforces >= 80%
+        win_pf_fc_fail = td / "win_pf_fc_fail.json"
+        _make_synthetic_win_perfmon(
+            win_pf_fc_fail,
+            offloaded_layers=6,
+            step_p50_ms=36.0,
+            spill_mib=0.0,
+            pcie_gbps=51.42,
+            read_only_512_mib_gbps=615.86,
+            calibrated_sustained_read_gbps=615.86,
+            host_drafter_fc_bytes=124_600_320,
+            in_engine_h2d_transfer_gbps=48.0,
+        )
+        # Note: FFN-only 26.17ms < VRAM 27.27ms (75.75% >= 75% would pass!),
+        # but Total incl. FC = 28.59ms >= 27.27ms -> flips to PCIe_H2D_BOUND -> 28.59/36.0 = 79.43% < 80% -> FAIL!
+        rc_fc_f, rep_fc_f = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_fc_fail)})
+        assert rc_fc_f == 1
+        assert rep_fc_f["roofline"]["win_1x_dense_host_stream"]["regime"] == "PCIe_H2D_BOUND"
+        assert any(c["name"] == "win_1x.dense_host_stream_roofline" and not c["passed"] for c in rep_fc_f["checks"])
+
+        win_pf_fc_pass = td / "win_pf_fc_pass.json"
+        _make_synthetic_win_perfmon(
+            win_pf_fc_pass,
+            offloaded_layers=6,
+            step_p50_ms=35.5,
+            spill_mib=0.0,
+            pcie_gbps=51.42,
+            read_only_512_mib_gbps=615.86,
+            calibrated_sustained_read_gbps=615.86,
+            host_drafter_fc_bytes=124_600_320,
+            in_engine_h2d_transfer_gbps=48.0,
+        )
+        rc_fc_p, rep_fc_p = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_fc_pass)})
+        assert rc_fc_p == 0 and rep_fc_p["roofline"]["win_1x_dense_host_stream"]["regime"] == "PCIe_H2D_BOUND"
+
+        # Case 6g (HIGH-1): Tautological measured_h2d_transfer_gbps without in_engine_h2d_transfer_gbps MUST FAIL
+        win_pf_taut = td / "win_pf_taut.json"
+        _make_synthetic_win_perfmon(
+            win_pf_taut,
+            offloaded_layers=6,
+            step_p50_ms=35.5,
+            spill_mib=0.0,
+            pcie_gbps=51.42,
+            in_engine_h2d_transfer_gbps=None,
+            measured_h2d_transfer_gbps=51.42,
+        )
+        rc_taut, rep_taut = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_taut)})
+        assert rc_taut == 1 and any(
+            c["name"] == "win_1x.h2d_transfer_bw_floor" and not c["passed"] for c in rep_taut["checks"]
+        ), f"Tautological measured_h2d_transfer_gbps must fail: {rep_taut}"
+
+        # Case 6h (MED-2): rocprofv3 non_gemm_non_fa_wall_pct > 15% FAILS unless explicitly waived
+        roc_wall_json = td / "roc_wall.json"
+        roc_wall_json.write_text(
+            json.dumps(
+                {
+                    "rocprofv3_breakdowns": {
+                        "2x_rx7900xt_tp2": {
+                            "max_scratch_size_bytes": 0,
+                            "combined_bench": {
+                                "wall_span_ms": 1000.0,
+                                "active_union_ms": 888.7,
+                                "gpu_idle_bubble_ms": 111.3,
+                                "non_gemm_non_fa_active_ms": 73.9,
+                                "non_gemm_non_fa_pct": 8.32,
+                                "non_gemm_non_fa_wall_pct": 18.52,
+                            },
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_rw_fail, rep_rw_fail = run_gate({"rocprof_json": str(roc_wall_json)})
+        assert rc_rw_fail == 1 and any(
+            c["name"] == "rocprof[2x_rx7900xt_tp2].non_gemm_non_fa_wall_pct" and not c["passed"]
+            for c in rep_rw_fail["checks"]
+        ), f"rocprof wall > 15% must FAIL without waiver: {rep_rw_fail}"
+        rc_rw_waiv, rep_rw_waiv = run_gate(
+            {
+                "rocprof_json": str(roc_wall_json),
+                "waivers": {"rocprof[2x_rx7900xt_tp2].non_gemm_non_fa_wall_pct": "ADR-0011 test waiver"},
+            }
+        )
+        assert rc_rw_waiv == 0 and rep_rw_waiv["waived_checks"] == 1
+
+        roc_wall_csv = td / "roc_wall.csv"
+        roc_wall_csv.write_text(
+            "Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,Scratch_Size\n"
+            "Agent 1,k_swiglu_decode_wmma,0,750000,0\n"
+            "Agent 1,k_m_turn_reg8k,950000,1000000,0\n",
+            encoding="utf-8",
+        )
+        # Active union = 800us (non-compute 50/800 = 6.25% <= 15%), Wall = 1000us (idle 200 + 50 = 25.0% > 15%) -> FAIL!
+        rc_rc_fail, rep_rc_fail = run_gate({"rocprof_csv": [str(roc_wall_csv)]})
+        assert rc_rc_fail == 1 and any(
+            "non_gemm_non_fa_wall_pct" in c["name"] and not c["passed"] for c in rep_rc_fail["checks"]
+        )
 
         # Case 6c: 1x Linux VRAM-bound decode roofline < 75% -> FAIL
         bb_l1_slow = td / "bb_l1_slow.json"
@@ -1894,7 +2345,8 @@ def run_selftest() -> int:
     print(
         "[check_roofline_gate] self-test PASS "
         "(valid G1C, legacy <=2% + waiver, self-ratchet, BB hygiene/consistency, "
-        "rocprofv3 interval-union + LOW-R2-3 Draft, Win spill/layers/dual-roofline, llvm-cov + zero LCOV_EXCL)"
+        "rocprofv3 interval-union + wall-time gate + LOW-R2-3 Draft, Win spill/layers/dual-roofline/"
+        "hw-cal-win precedence/copy-BW ban/incl-FC/non-tautological H2D, llvm-cov + zero LCOV_EXCL)"
     )
     return 0
 

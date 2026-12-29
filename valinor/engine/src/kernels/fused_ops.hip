@@ -1213,6 +1213,32 @@ __global__ void k_push_peer_f32_scalar(
 }
 
 __launch_bounds__(256)
+__global__ void k_push_peer_f32_to_f16_vec8(
+    const float4* __restrict__ src4,
+    uint4* __restrict__ peer_dst_u4,
+    uint64_t n8) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+    if (idx < n8) {
+        const float4 a = src4[idx * 2ull];
+        const float4 b = src4[idx * 2ull + 1ull];
+        const uint2  p0 = pack_f32x4_to_u16x4(a.x, a.y, a.z, a.w);
+        const uint2  p1 = pack_f32x4_to_u16x4(b.x, b.y, b.z, b.w);
+        peer_dst_u4[idx] = make_uint4(p0.x, p0.y, p1.x, p1.y);
+    }
+}
+
+__launch_bounds__(256)
+__global__ void k_push_peer_f32_to_f16_scalar(
+    const float* __restrict__ src,
+    uint16_t* __restrict__ peer_dst,
+    uint64_t n) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+    if (idx < n) {
+        peer_dst[idx] = kv_f32_to_u16_f16(src[idx]);
+    }
+}
+
+__launch_bounds__(256)
 __global__ void k_push_peer_and_signal_f32_vec4(
     const float4* __restrict__ src4,
     float4* __restrict__ peer_dst4,
@@ -2153,6 +2179,45 @@ core::Status hip_launch_push_peer_f32(
         peer_dst_f32,
         count);
     return check_hip_launch("k_push_peer_f32_scalar");
+}
+
+core::Status hip_launch_push_peer_f32_to_f16(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    void* peer_dst_f16,
+    uint64_t count) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const bool aligned = ((count & 7ull) == 0ull) &&
+                         ((reinterpret_cast<uintptr_t>(src_f32) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(peer_dst_f16) & 15u) == 0u);
+    if (aligned) {
+        const uint64_t n8   = count >> 3u;
+        const uint32_t grid = static_cast<uint32_t>((n8 + 255ull) / 256ull);
+        hipLaunchKernelGGL(
+            k_push_peer_f32_to_f16_vec8,
+            dim3(grid, 1u, 1u),
+            dim3(256u, 1u, 1u),
+            0,
+            stream.native_handle(),
+            reinterpret_cast<const float4*>(src_f32),
+            reinterpret_cast<uint4*>(peer_dst_f16),
+            n8);
+        return check_hip_launch("k_push_peer_f32_to_f16_vec8");
+    }
+    const uint32_t grid = static_cast<uint32_t>((count + 255ull) / 256ull);
+    hipLaunchKernelGGL(
+        k_push_peer_f32_to_f16_scalar,
+        dim3(grid, 1u, 1u),
+        dim3(256u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        src_f32,
+        static_cast<uint16_t*>(peer_dst_f16),
+        count);
+    return check_hip_launch("k_push_peer_f32_to_f16_scalar");
 }
 
 core::Status hip_launch_push_peer_q8(

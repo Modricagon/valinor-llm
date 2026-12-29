@@ -84,6 +84,33 @@ core::Status launch_push_peer_f32(
 #endif
 }
 
+core::Status launch_push_peer_f32_to_f16(
+    const runtime::HipStream& stream,
+    const float* src_f32,
+    void* peer_dst_f16,
+    uint64_t count) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_f32_to_f16: invalid HipStream");
+    }
+    if (count == 0u) {
+        return core::Status::Ok();
+    }
+    if (src_f32 == nullptr || peer_dst_f16 == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_push_peer_f32_to_f16: null pointer");
+    }
+    return detail::hip_launch_push_peer_f32_to_f16(stream, src_f32, peer_dst_f16, count);
+#else
+    (void)stream;
+    (void)src_f32;
+    (void)peer_dst_f16;
+    (void)count;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_push_peer_f32_to_f16 requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 core::Status launch_push_peer_q8(
     const runtime::HipStream& stream,
     const PushPeerQ8Params& params) {

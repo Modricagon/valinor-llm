@@ -2360,3 +2360,124 @@ TEST_CASE("GPU: RDNA 4 (gfx12) native FP8 WMMA prefill, SwiGLU, QKVG, A/B parity
         }
     }
 }
+
+TEST_CASE("GPU: MED-5 gemm_f16_in_f32_out_peer_push_f16 non-fused unsignaled fallback writes exact FP16 peer output") {
+    const int dev_id = pick_gpu_device();
+    auto stream = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream.ok());
+
+    auto scratch = HipDeviceBuffer::allocate(16ULL << 20, dev_id).value();
+    auto sp_buf  = StepParamsBuffer::create(dev_id, true).value();
+    auto sig_buf = HipDeviceBuffer::allocate(256u, dev_id, /*uncached=*/true).value();
+    auto* sig_u64 = sig_buf.as<uint64_t>();
+    auto* cnt_u32 = reinterpret_cast<uint32_t*>(sig_buf.as<uint8_t>() + 64u);
+    REQUIRE(sig_buf.memset_async(0, 256u, stream.value()).ok());
+    REQUIRE(stream.value().synchronize().ok());
+
+    const uint32_t N = 512u;
+    const uint32_t K = 512u;
+
+    for (QuantId q : {QuantId::Q4_K, QuantId::BF16}) {
+        CAPTURE(quant_id_name(q));
+        auto W = create_synthetic_matrix(dev_id, q, N, K, 0xE5F16u + static_cast<uint32_t>(q));
+
+        // 1. T = 32 > 16 forces non-fused fallback path with peer_signal_dev == nullptr.
+        const uint32_t T = 32u;
+        REQUIRE_FALSE(can_fuse_gemm_peer_push_f16(N, K, T, /*accumulate=*/false, /*split_k=*/1u));
+
+        const auto hx = make_synthetic_x_f16(T, K, 0xE5A0u + static_cast<uint32_t>(q));
+        auto dx = HipDeviceBuffer::allocate(hx.size() * sizeof(uint16_t), dev_id).value();
+        REQUIRE(dx.copy_from_host(hx.data(), hx.size() * sizeof(uint16_t)).ok());
+
+        const size_t elems = static_cast<size_t>(T) * N;
+        auto dy_ref    = HipDeviceBuffer::allocate(elems * sizeof(float), dev_id).value();
+        auto dpeer_ref = HipDeviceBuffer::allocate(elems * sizeof(uint16_t), dev_id).value();
+        auto dy_got    = HipDeviceBuffer::allocate(elems * sizeof(float), dev_id).value();
+        auto dpeer_got = HipDeviceBuffer::allocate(elems * sizeof(uint16_t), dev_id).value();
+
+        // Pre-poison peer destination so any silently dropped write is caught immediately.
+        REQUIRE(dpeer_got.memset_async(0xAB, elems * sizeof(uint16_t), stream.value()).ok());
+
+        sp_buf.host_ptr()->step_seq = 42u;
+        REQUIRE(sp_buf.upload_async(stream.value()).ok());
+        REQUIRE(gemm_f16_in_f32_out(
+            stream.value(), W.tensor, dx.data(), dy_ref.as<float>(), T,
+            scratch.data(), scratch.size_bytes(), /*accumulate=*/false, 1u).ok());
+        REQUIRE(launch_push_peer_and_signal_f32_to_f16(
+            stream.value(), dy_ref.as<float>(), dpeer_ref.data(), elems,
+            cnt_u32, sig_u64, sp_buf.device_ptr(), 3u).ok());
+
+        GemmPeerPushF16 peer_unsig{};
+        peer_unsig.peer_dst_f16       = dpeer_got.data();
+        peer_unsig.local_done_counter = nullptr;
+        peer_unsig.peer_signal_dev    = nullptr;
+        peer_unsig.step_params_dev    = nullptr;
+        peer_unsig.phase_id           = 0u;
+        peer_unsig.local_also_f16     = false;
+
+        REQUIRE(gemm_f16_in_f32_out_peer_push_f16(
+            stream.value(), W.tensor, dx.data(), dy_got.as<float>(), T,
+            scratch.data(), scratch.size_bytes(), peer_unsig, /*accumulate=*/false, 1u).ok());
+        REQUIRE(stream.value().synchronize().ok());
+
+        std::vector<float>    h_ref_f32(elems), h_got_f32(elems);
+        std::vector<uint16_t> h_ref_p16(elems), h_got_p16(elems);
+        REQUIRE(dy_ref.copy_to_host(h_ref_f32.data(), elems * sizeof(float)).ok());
+        REQUIRE(dy_got.copy_to_host(h_got_f32.data(), elems * sizeof(float)).ok());
+        REQUIRE(dpeer_ref.copy_to_host(h_ref_p16.data(), elems * sizeof(uint16_t)).ok());
+        REQUIRE(dpeer_got.copy_to_host(h_got_p16.data(), elems * sizeof(uint16_t)).ok());
+
+        CHECK(std::memcmp(h_ref_f32.data(), h_got_f32.data(), elems * sizeof(float)) == 0);
+        CHECK(std::memcmp(h_ref_p16.data(), h_got_p16.data(), elems * sizeof(uint16_t)) == 0);
+
+        // 2. accumulate=true with T=4 also takes non-fused path with peer_signal_dev == nullptr.
+        const uint32_t T_acc = 4u;
+        const size_t elems_acc = static_cast<size_t>(T_acc) * N;
+        std::vector<float> init_y(elems_acc, 0.25f);
+        REQUIRE(dy_ref.copy_from_host(init_y.data(), elems_acc * sizeof(float)).ok());
+        REQUIRE(dy_got.copy_from_host(init_y.data(), elems_acc * sizeof(float)).ok());
+        REQUIRE(dpeer_got.memset_async(0xCD, elems_acc * sizeof(uint16_t), stream.value()).ok());
+
+        REQUIRE(gemm_f16_in_f32_out(
+            stream.value(), W.tensor, dx.data(), dy_ref.as<float>(), T_acc,
+            scratch.data(), scratch.size_bytes(), /*accumulate=*/true, 1u).ok());
+        REQUIRE(launch_push_peer_and_signal_f32_to_f16(
+            stream.value(), dy_ref.as<float>(), dpeer_ref.data(), elems_acc,
+            cnt_u32, sig_u64, sp_buf.device_ptr(), 4u).ok());
+        REQUIRE(gemm_f16_in_f32_out_peer_push_f16(
+            stream.value(), W.tensor, dx.data(), dy_got.as<float>(), T_acc,
+            scratch.data(), scratch.size_bytes(), peer_unsig, /*accumulate=*/true, 1u).ok());
+        REQUIRE(stream.value().synchronize().ok());
+
+        std::vector<uint16_t> h_ref_acc16(elems_acc), h_got_acc16(elems_acc);
+        REQUIRE(dpeer_ref.copy_to_host(h_ref_acc16.data(), elems_acc * sizeof(uint16_t)).ok());
+        REQUIRE(dpeer_got.copy_to_host(h_got_acc16.data(), elems_acc * sizeof(uint16_t)).ok());
+        CHECK(std::memcmp(h_ref_acc16.data(), h_got_acc16.data(), elems_acc * sizeof(uint16_t)) == 0);
+    }
+
+    // 3. Direct scalar-tail exercise for launch_push_peer_f32_to_f16 (non-multiple-of-8 count = 37).
+    {
+        const size_t n_tail = 37u;
+        std::vector<float> h_src(n_tail);
+        for (size_t i = 0; i < n_tail; ++i) {
+            h_src[i] = static_cast<float>(static_cast<int>(i) - 18) * 0.375f;
+        }
+        auto d_src     = HipDeviceBuffer::allocate(n_tail * sizeof(float), dev_id).value();
+        auto d_ref_f16 = HipDeviceBuffer::allocate(n_tail * sizeof(uint16_t), dev_id).value();
+        auto d_got_f16 = HipDeviceBuffer::allocate(n_tail * sizeof(uint16_t), dev_id).value();
+        REQUIRE(d_src.copy_from_host(h_src.data(), n_tail * sizeof(float)).ok());
+        REQUIRE(d_got_f16.memset_async(0x5A, n_tail * sizeof(uint16_t), stream.value()).ok());
+
+        REQUIRE(launch_push_peer_and_signal_f32_to_f16(
+            stream.value(), d_src.as<const float>(), d_ref_f16.data(), n_tail,
+            cnt_u32, sig_u64, sp_buf.device_ptr(), 5u).ok());
+        REQUIRE(launch_push_peer_f32_to_f16(
+            stream.value(), d_src.as<const float>(), d_got_f16.data(), n_tail).ok());
+        REQUIRE(stream.value().synchronize().ok());
+
+        std::vector<uint16_t> h_ref(n_tail), h_got(n_tail);
+        REQUIRE(d_ref_f16.copy_to_host(h_ref.data(), n_tail * sizeof(uint16_t)).ok());
+        REQUIRE(d_got_f16.copy_to_host(h_got.data(), n_tail * sizeof(uint16_t)).ok());
+        CHECK(std::memcmp(h_ref.data(), h_got.data(), n_tail * sizeof(uint16_t)) == 0);
+    }
+}

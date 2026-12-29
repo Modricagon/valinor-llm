@@ -36,7 +36,8 @@ import struct
 import subprocess
 import sys
 import tempfile
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import unittest.mock
+from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 
 CXX_HIP_EXTENSIONS: Set[str] = {
@@ -94,6 +95,12 @@ ASM_KEYWORD_RE = re.compile(r"\b(?:__asm__|__asm|asm)\b")
 ASM_QUALIFIER_RE = re.compile(
     r"(?:volatile|__volatile__|inline|__inline__|goto|__goto__)\b"
 )
+
+DEFINE_RE = re.compile(
+    r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:\(([^)]*)\))?(?:\s+(.*))?$"
+)
+IDENT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+TRANS_DELAY_DEP_RE = re.compile(r"TRANS32_DEP(?:_(\d+))?", re.IGNORECASE)
 
 VGPR_RE = re.compile(r"\bv(\d+)(?:\.[lh])?\b|\bv\[(\d+):(\d+)\]")
 INST_RE = re.compile(r"^\s*([a-zA-Z0-9_.]+)(?:\s+(.*))?$")
@@ -241,13 +248,62 @@ def _offset_to_line(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
-def _extract_asm_template_strings(block_text: str, base_offset: int) -> List[Tuple[int, str]]:
-    """Extract string literal fragments from the template portion of an asm(...) block.
+def collect_macro_definitions(stripped_source: str) -> Dict[str, List[str]]:
+    """Collect preprocessor #define NAME ... bodies (preserving multiline \\ continuations)."""
+    macros: Dict[str, List[str]] = {}
+    lines = stripped_source.splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        # Join backslash-continued preprocessor lines
+        if line.lstrip().startswith("#"):
+            parts = [line]
+            while parts[-1].rstrip().endswith("\\") and i + 1 < n:
+                parts[-1] = parts[-1].rstrip()[:-1]
+                i += 1
+                parts.append(lines[i])
+            joined = " ".join(parts)
+            m = DEFINE_RE.match(joined)
+            if m:
+                name = m.group(1)
+                body = (m.group(3) or "").strip()
+                macros.setdefault(name, []).append(body)
+        i += 1
+    return macros
+
+
+def _match_string_literal_prefix(text: str, pos: int) -> Optional[Tuple[int, bool]]:
+    """If text[pos:] begins a C++ string literal (normal or raw), return (quote_or_R_pos, is_raw)."""
+    n = len(text)
+    if pos >= n:
+        return None
+    # Check encoding prefixes: u8, u, U, L
+    p = pos
+    if text[p : p + 2] == "u8" and p + 2 < n and text[p + 2] in ('"', "R"):
+        p += 2
+    elif text[p] in ("u", "U", "L") and p + 1 < n and text[p + 1] in ('"', "R"):
+        p += 1
+    if p < n and text[p] == "R" and p + 1 < n and text[p + 1] == '"':
+        return p, True
+    if p < n and text[p] == '"':
+        return p, False
+    return None
+
+
+def _extract_asm_template_tokens(
+    block_text: str, base_offset: int
+) -> Tuple[List[Tuple[int, str]], List[Tuple[int, str, Optional[str]]]]:
+    """Extract string literals and unquoted macro references from an asm(...) template.
 
     Stops at the first unquoted ':' (start of output/input operand constraints) so
-    only the assembly template itself is checked, returning (offset_in_file, content).
+    only the assembly template itself is checked.
+    Returns:
+      - fragments: [(offset_in_file, decoded_string_content), ...]
+      - macro_refs: [(offset_in_file, ident_name, optional_call_args_str), ...]
     """
     fragments: List[Tuple[int, str]] = []
+    macro_refs: List[Tuple[int, str, Optional[str]]] = []
     n = len(block_text)
     i = 0
 
@@ -256,48 +312,199 @@ def _extract_asm_template_strings(block_text: str, base_offset: int) -> List[Tup
         if ch in " \t\r\n":
             i += 1
             continue
+        # Backslash line continuation inside a #define wrapping asm(...)
+        if ch == "\\" and i + 1 < n and block_text[i + 1] in "\r\n":
+            i += 2
+            continue
         if ch == ":":
             break
 
-        # C++ raw string literal inside asm(...)
-        if ch == "R" and i + 1 < n and block_text[i + 1] == '"':
-            lp = block_text.find("(", i + 2)
-            if lp != -1:
-                delim = block_text[i + 2 : lp]
-                end_marker = ")" + delim + '"'
-                end_pos = block_text.find(end_marker, lp + 1)
-                if end_pos != -1:
-                    fragments.append((base_offset + lp + 1, block_text[lp + 1 : end_pos]))
-                    i = end_pos + len(end_marker)
-                    continue
-
-        if ch == '"':
-            content_start = i + 1
-            i += 1
-            chars: List[str] = []
-            while i < n:
-                if block_text[i] == "\\" and i + 1 < n:
-                    esc = block_text[i + 1]
-                    if esc == "n":
-                        chars.append("\n")
-                    elif esc == "t":
-                        chars.append("\t")
-                    else:
-                        chars.append(esc)
-                    i += 2
-                    continue
-                if block_text[i] == '"':
+        lit = _match_string_literal_prefix(block_text, i)
+        if lit is not None:
+            lit_pos, is_raw = lit
+            if is_raw:
+                lp = block_text.find("(", lit_pos + 2)
+                if lp != -1:
+                    delim = block_text[lit_pos + 2 : lp]
+                    if len(delim) <= 16 and not any(c in delim for c in " \t\r\n\\()"):
+                        end_marker = ")" + delim + '"'
+                        end_pos = block_text.find(end_marker, lp + 1)
+                        if end_pos != -1:
+                            fragments.append((base_offset + lp + 1, block_text[lp + 1 : end_pos]))
+                            i = end_pos + len(end_marker)
+                            continue
+            else:
+                content_start = lit_pos + 1
+                i = content_start
+                chars: List[str] = []
+                while i < n:
+                    if block_text[i] == "\\" and i + 1 < n:
+                        esc = block_text[i + 1]
+                        if esc == "n":
+                            chars.append("\n")
+                        elif esc == "t":
+                            chars.append("\t")
+                        else:
+                            chars.append(esc)
+                        i += 2
+                        continue
+                    if block_text[i] == '"':
+                        i += 1
+                        break
+                    chars.append(block_text[i])
                     i += 1
-                    break
-                chars.append(block_text[i])
-                i += 1
-            fragments.append((base_offset + content_start, "".join(chars)))
-            continue
+                fragments.append((base_offset + content_start, "".join(chars)))
+                continue
 
-        # Skip any other token (e.g. macro name) before ':'
+        # Unquoted identifier token inside asm(...) template -> preprocessor macro reference!
+        if ch.isalpha() or ch == "_":
+            m_id = IDENT_TOKEN_RE.match(block_text, i)
+            if m_id:
+                ident = m_id.group(0)
+                ident_start = i
+                i = m_id.end()
+                # Capture optional function-like macro invocation arguments: MACRO(...)
+                arg_text: Optional[str] = None
+                k = i
+                while k < n and block_text[k] in " \t\r\n":
+                    k += 1
+                if k < n and block_text[k] == "(":
+                    depth = 1
+                    arg_start = k + 1
+                    k += 1
+                    while k < n and depth > 0:
+                        c = block_text[k]
+                        if c == '"':
+                            k += 1
+                            while k < n:
+                                if block_text[k] == "\\" and k + 1 < n:
+                                    k += 2
+                                    continue
+                                if block_text[k] == '"':
+                                    k += 1
+                                    break
+                                k += 1
+                            continue
+                        if c == "'":
+                            k += 1
+                            while k < n:
+                                if block_text[k] == "\\" and k + 1 < n:
+                                    k += 2
+                                    continue
+                                if block_text[k] == "'":
+                                    k += 1
+                                    break
+                                k += 1
+                            continue
+                        if c == "(":
+                            depth += 1
+                        elif c == ")":
+                            depth -= 1
+                            if depth == 0:
+                                arg_text = block_text[arg_start:k]
+                                k += 1
+                                break
+                        k += 1
+                    i = k
+                macro_refs.append((base_offset + ident_start, ident, arg_text))
+                continue
+
         i += 1
 
+    return fragments, macro_refs
+
+
+def _extract_asm_template_strings(block_text: str, base_offset: int) -> List[Tuple[int, str]]:
+    """Backwards-compatible wrapper returning only literal template string fragments."""
+    fragments, _ = _extract_asm_template_tokens(block_text, base_offset)
     return fragments
+
+
+def _expand_asm_macro_ref(
+    ident: str,
+    arg_text: Optional[str],
+    ref_offset: int,
+    macros: Dict[str, List[str]],
+    depth: int = 0,
+    visiting: FrozenSet[str] = frozenset(),
+) -> Tuple[List[Tuple[int, str]], List[Tuple[int, str]]]:
+    """Expand a macro reference inside an asm(...) template.
+
+    Returns (expanded_string_fragments, unverifiable_macro_errors).
+    """
+    fragments: List[Tuple[int, str]] = []
+    errors: List[Tuple[int, str]] = []
+
+    if ident in visiting or depth > 16:
+        errors.append((ref_offset, f"cyclic or excessively deep macro '{ident}' in inline asm template"))
+        return fragments, errors
+
+    bodies = macros.get(ident)
+    if not bodies:
+        errors.append(
+            (
+                ref_offset,
+                f"unresolvable macro identifier '{ident}' inside inline asm template "
+                f"(ADR-0011 §7 prohibits opaque/unverifiable inline asm macros)",
+            )
+        )
+        return fragments, errors
+
+    # Check function-like macro call arguments (catches e.g. STR(v_exp_f32) or EMIT("v_exp_f32"))
+    if arg_text:
+        arg_frags, arg_macros = _extract_asm_template_tokens(arg_text, ref_offset)
+        fragments.extend(arg_frags)
+        if TRANS_MNEMONIC_RE.search(arg_text):
+            fragments.append((ref_offset, arg_text))
+        for sub_off, sub_id, sub_args in arg_macros:
+            if TRANS_MNEMONIC_RE.search(sub_id):
+                fragments.append((ref_offset, sub_id))
+            elif sub_id in macros:
+                sf, se = _expand_asm_macro_ref(sub_id, sub_args, ref_offset, macros, depth + 1, visiting | {ident})
+                fragments.extend(sf)
+                errors.extend(se)
+
+    for body in bodies:
+        if not body:
+            continue
+        # Detect token-pasting / stringification smuggling (e.g. v_exp ## _f32 or #op)
+        pasted = re.sub(r"\s*##\s*", "", body)
+        if TRANS_MNEMONIC_RE.search(pasted):
+            fragments.append((ref_offset, pasted))
+            continue
+
+        body_frags, body_macros = _extract_asm_template_tokens(body, ref_offset)
+        for _, ftxt in body_frags:
+            fragments.append((ref_offset, ftxt))
+
+        has_preproc_op = ("#" in body)
+        for _, sub_id, sub_args in body_macros:
+            if TRANS_MNEMONIC_RE.search(sub_id):
+                fragments.append((ref_offset, sub_id))
+            elif sub_id in macros:
+                sf, se = _expand_asm_macro_ref(sub_id, sub_args, ref_offset, macros, depth + 1, visiting | {ident})
+                fragments.extend(sf)
+                errors.extend(se)
+            elif has_preproc_op and arg_text is not None:
+                # Macro parameter referenced in stringification/pasting; already scanned arg_text above,
+                # but if we cannot prove the full pasted result safe, fail closed.
+                errors.append(
+                    (
+                        ref_offset,
+                        f"unverifiable preprocessor token-paste/stringification macro '{ident}' "
+                        f"referencing '{sub_id}' in inline asm template",
+                    )
+                )
+            else:
+                errors.append(
+                    (
+                        ref_offset,
+                        f"macro '{ident}' expands to unresolvable identifier '{sub_id}' "
+                        f"inside inline asm template",
+                    )
+                )
+
+    return fragments, errors
 
 
 def _strip_asm_string_comments(asm_text: str) -> str:
@@ -445,27 +652,55 @@ def extract_inline_asm_blocks(stripped_source: str) -> List[Tuple[int, str]]:
     return blocks
 
 
-def scan_cxx_hip_source(text: str, rel_path: str) -> List[HazardFinding]:
+def scan_cxx_hip_source(
+    text: str,
+    rel_path: str,
+    extra_macros: Optional[Dict[str, List[str]]] = None,
+) -> List[HazardFinding]:
     """Scan a single C++/HIP source file for forbidden inline transcendental ASM."""
     findings: List[HazardFinding] = []
     stripped = strip_cxx_comments_preserve_lines(text)
+
+    # Merge file-local #define macros with optional cross-file corpus macros
+    macros: Dict[str, List[str]] = {}
+    if extra_macros:
+        for k, v in extra_macros.items():
+            macros[k] = list(v)
+    local_macros = collect_macro_definitions(stripped)
+    for k, v in local_macros.items():
+        lst = macros.setdefault(k, [])
+        for body in v:
+            if body not in lst:
+                lst.append(body)
+
     blocks = extract_inline_asm_blocks(stripped)
 
     for body_offset, body_text in blocks:
-        fragments = _extract_asm_template_strings(body_text, body_offset)
-        for frag_offset, frag_text in fragments:
+        literal_fragments, macro_refs = _extract_asm_template_tokens(body_text, body_offset)
+        all_fragments: List[Tuple[int, str, bool]] = [(off, txt, True) for off, txt in literal_fragments]
+        macro_errors: List[Tuple[int, str]] = []
+
+        for ref_off, ident, arg_text in macro_refs:
+            exp_frags, exp_errs = _expand_asm_macro_ref(ident, arg_text, ref_off, macros)
+            for ef_off, ef_txt in exp_frags:
+                all_fragments.append((ef_off, ef_txt, False))
+            macro_errors.extend(exp_errs)
+
+        block_trans_hits = 0
+        combined_clean_parts: List[str] = []
+        for frag_offset, frag_text, is_direct_literal in all_fragments:
             # Scan line-by-line within raw strings or single-line string fragments
             # so reported line numbers point directly at the offending instruction.
             clean_frag = _strip_asm_string_comments(frag_text)
+            combined_clean_parts.append(clean_frag)
             frag_base_line = _offset_to_line(stripped, frag_offset)
-            # If the source literal itself spanned multiple physical lines (raw string),
-            # count physical newlines in the original fragment up to the match.
             for m in TRANS_MNEMONIC_RE.finditer(clean_frag):
                 # Map match offset inside raw multi-line fragment when applicable
                 extra_lines = 0
-                if "\n" in text[frag_offset : frag_offset + len(frag_text)]:
+                if is_direct_literal and "\n" in text[frag_offset : frag_offset + len(frag_text)]:
                     extra_lines = clean_frag.count("\n", 0, m.start())
                 line_no = frag_base_line + extra_lines
+                block_trans_hits += 1
                 findings.append(
                     HazardFinding(
                         location=f"{rel_path}:{line_no}",
@@ -474,6 +709,35 @@ def scan_cxx_hip_source(text: str, rel_path: str) -> List[HazardFinding]:
                             f"forbidden inline transcendental '{m.group(0)}' inside asm block "
                             f"(ADR-0011 §7 VALUTransUseHazard ban; use LLVM/HIP intrinsics instead)"
                         ),
+                    )
+                )
+
+        # Also catch split-literal / split-macro concatenation (e.g. "v_exp" "_f32" or A B)
+        if block_trans_hits == 0 and len(combined_clean_parts) > 1:
+            combined = "".join(combined_clean_parts)
+            for m in TRANS_MNEMONIC_RE.finditer(combined):
+                line_no = _offset_to_line(stripped, body_offset)
+                block_trans_hits += 1
+                findings.append(
+                    HazardFinding(
+                        location=f"{rel_path}:{line_no}",
+                        kind="INLINE_TRANS_ASM",
+                        detail=(
+                            f"forbidden split-token inline transcendental '{m.group(0)}' inside asm block "
+                            f"(ADR-0011 §7 VALUTransUseHazard ban; use LLVM/HIP intrinsics instead)"
+                        ),
+                    )
+                )
+
+        # Fail closed on any unresolved/unverifiable macro inside an inline asm template
+        if block_trans_hits == 0:
+            for err_off, err_msg in macro_errors:
+                line_no = _offset_to_line(stripped, err_off)
+                findings.append(
+                    HazardFinding(
+                        location=f"{rel_path}:{line_no}",
+                        kind="UNVERIFIABLE_INLINE_ASM_MACRO",
+                        detail=err_msg,
                     )
                 )
     return findings
@@ -515,8 +779,8 @@ def _depctr_clears_va_vdst(operands: str) -> bool:
     return False
 
 
-def _parse_delay_alu_offsets(operands: str) -> Tuple[Set[int], Set[int]]:
-    """Return (trans_dep_offsets, valu_stall_offsets) 1-based after s_delay_alu."""
+def _parse_delay_alu_offsets(operands: str) -> Tuple[Dict[int, int], Set[int]]:
+    """Return (trans_dep_map {offset: min_dep_n}, valu_stall_offsets) 1-based after s_delay_alu."""
     skip_map = {
         "SAME": 0,
         "NEXT": 1,
@@ -525,26 +789,49 @@ def _parse_delay_alu_offsets(operands: str) -> Tuple[Set[int], Set[int]]:
         "SKIP_3": 4,
         "SKIP_4": 5,
     }
-    trans_offsets: Set[int] = set()
+    trans_deps: Dict[int, int] = {}
     valu_offsets: Set[int] = set()
+
+    def _record_trans(offset: int, dep_n: int) -> None:
+        if offset not in trans_deps or dep_n < trans_deps[offset]:
+            trans_deps[offset] = dep_n
+
     id0 = re.search(r"instid0\(([^)]+)\)", operands, re.IGNORECASE)
     id1 = re.search(r"instid1\(([^)]+)\)", operands, re.IGNORECASE)
     sk = re.search(r"instskip\(([^)]+)\)", operands, re.IGNORECASE)
     if id0:
         v0 = id0.group(1).upper()
-        if "TRANS32_DEP" in v0:
-            trans_offsets.add(1)
+        tm0 = TRANS_DELAY_DEP_RE.search(v0)
+        if tm0:
+            dep_n = max(1, int(tm0.group(1))) if tm0.group(1) else 1
+            _record_trans(1, dep_n)
         elif "VALU_DEP_" in v0:
             valu_offsets.add(1)
     if id1:
         v1 = id1.group(1).upper()
         skip_key = sk.group(1).strip().upper() if sk else "SAME"
         off1 = 1 + skip_map.get(skip_key, 0)
-        if "TRANS32_DEP" in v1:
-            trans_offsets.add(off1)
+        tm1 = TRANS_DELAY_DEP_RE.search(v1)
+        if tm1:
+            dep_n = max(1, int(tm1.group(1))) if tm1.group(1) else 1
+            _record_trans(off1, dep_n)
         elif "VALU_DEP_" in v1:
             valu_offsets.add(off1)
-    return trans_offsets, valu_offsets
+    return trans_deps, valu_offsets
+
+
+def _is_uncond_terminator(op: str) -> bool:
+    """Return True iff op is an unconditional AMDGPU control-flow terminator (or post-endpgm padding)."""
+    return (
+        op == "s_branch"
+        or op == "s_endpgm"
+        or op.startswith("s_endpgm_")
+        or op.startswith("s_setpc")
+        or op.startswith("s_swappc")
+        or op.startswith("s_rfe")
+        or op == "s_trap"
+        or op == "s_code_end"
+    )
 
 
 def _extract_valu_src_dst(code_line: str) -> Tuple[Set[int], Set[int]]:
@@ -612,10 +899,14 @@ def analyze_amdgpu_assembly(
     findings: List[HazardFinding] = []
     trans_count = 0
 
-    # pending[vgpr] = (trans_age, non_salu_age, total_age, stall_cycles, producer_line, producer_code)
-    pending: Dict[int, Tuple[int, int, int, int, int, str]] = {}
-    delay_trans_offsets: Set[int] = set()
+    # pending[vgpr] = (trans_age, non_salu_age, total_age, stall_cycles, producer_line, producer_code, trans_seq, prod_inst_idx)
+    pending: Dict[int, Tuple[int, int, int, int, int, str, int, int]] = {}
+    delay_trans_offsets: Dict[int, int] = {}
     delay_valu_offsets: Set[int] = set()
+    trans_seq = 0
+    inst_idx = 0
+    last_vmem_load_idx = -1
+    prev_uncond_term = True
     cur_func = "<top>"
 
     for line_no, raw_line in enumerate(lines_iter, start=1):
@@ -627,15 +918,20 @@ def analyze_amdgpu_assembly(
             if not code:
                 continue
 
-            # objdump function header or assembly label resets basic-block state
+            # objdump function header or assembly label: ONLY reset pending state when
+            # preceded by an unconditional control-flow terminator (fall-through labels
+            # preserve pending TRANS hazards!).
             if code.endswith(":"):
                 cur_func = code[:-1].strip()
-                pending.clear()
-                delay_trans_offsets.clear()
-                delay_valu_offsets.clear()
+                if prev_uncond_term:
+                    pending.clear()
+                    delay_trans_offsets.clear()
+                    delay_valu_offsets.clear()
+                    trans_seq = 0
+                    last_vmem_load_idx = -1
                 continue
 
-            # Ignore assembler directives (.text, .amdhsa_*, .globl, etc.)
+            # Ignore assembler directives (.text, .amdhsa_*, .globl, etc.) without changing prev_uncond_term
             if code.startswith("."):
                 continue
 
@@ -647,48 +943,85 @@ def analyze_amdgpu_assembly(
 
             # s_delay_alu does not consume an execution slot in its own target offset count
             if op == "s_delay_alu":
+                prev_uncond_term = False
                 t_off, v_off = _parse_delay_alu_offsets(operands)
-                delay_trans_offsets |= t_off
+                for off, dep_n in t_off.items():
+                    if off not in delay_trans_offsets or dep_n < delay_trans_offsets[off]:
+                        delay_trans_offsets[off] = dep_n
                 delay_valu_offsets |= v_off
                 continue
 
-            # Apply any s_delay_alu TRANS32_DEP_* / VALU_DEP_* targeting this instruction
-            guarded_here = 1 in delay_trans_offsets
+            # Apply any s_delay_alu TRANS32_DEP_N / VALU_DEP_* targeting this instruction
+            trans_dep_here = delay_trans_offsets.get(1)
             valu_stall_here = 1 in delay_valu_offsets
-            delay_trans_offsets = {off - 1 for off in delay_trans_offsets if off > 1}
+            delay_trans_offsets = {off - 1: dep for off, dep in delay_trans_offsets.items() if off > 1}
             delay_valu_offsets = {off - 1 for off in delay_valu_offsets if off > 1}
-            if guarded_here:
-                pending.clear()
-            elif valu_stall_here and is_gfx12 and pending:
+            if trans_dep_here is not None:
+                # Strict FIFO aging: TRANS32_DEP_N drains ONLY pending TRANS producers whose
+                # 1-based age from newest (trans_seq - prod_seq + 1) is >= N:
+                #   DEP_1 -> drains all; DEP_2 -> keeps 1 newest; DEP_3 -> keeps 2 newest; DEP_4 -> keeps 3 newest.
                 for r in list(pending.keys()):
-                    ta, nsa, tota, sc, pl, pc = pending[r]
-                    pending[r] = (ta, nsa, tota, sc + 3, pl, pc)
+                    prod_seq = pending[r][6]
+                    age_from_newest = trans_seq - prod_seq + 1
+                    if age_from_newest >= trans_dep_here:
+                        pending.pop(r, None)
+            if valu_stall_here and is_gfx12 and pending:
+                for r in list(pending.keys()):
+                    ta, nsa, tota, sc, pl, pc, pseq, pidx = pending[r]
+                    pending[r] = (ta, nsa, tota, sc + 3, pl, pc, pseq, pidx)
 
             if op in ("s_waitcnt_depctr", "s_wait_alu"):
+                prev_uncond_term = False
+                inst_idx += 1
                 if _depctr_clears_va_vdst(operands):
                     pending.clear()
                 elif is_gfx12:
                     # Non-va_vdst wait (e.g. depctr_sa_sdst(0)) still advances wave time
                     for r in list(pending.keys()):
-                        ta, nsa, tota, sc, pl, pc = pending[r]
-                        pending[r] = (ta, nsa, tota + 1, sc + 1, pl, pc)
+                        ta, nsa, tota, sc, pl, pc, pseq, pidx = pending[r]
+                        pending[r] = (ta, nsa, tota + 1, sc + 1, pl, pc, pseq, pidx)
                 continue
 
-            if op.startswith(
-                (
-                    "s_branch",
-                    "s_cbranch",
-                    "s_endpgm",
-                    "s_setpc",
-                    "s_swappc",
-                    "s_barrier",
-                    "s_wait_event",
-                )
-            ):
+            if _is_uncond_terminator(op):
                 pending.clear()
                 delay_trans_offsets.clear()
                 delay_valu_offsets.clear()
+                trans_seq = 0
+                last_vmem_load_idx = -1
+                prev_uncond_term = True
                 continue
+
+            if op.startswith(("s_barrier", "s_wait_event")):
+                pending.clear()
+                delay_trans_offsets.clear()
+                delay_valu_offsets.clear()
+                last_vmem_load_idx = -1
+                prev_uncond_term = False
+                continue
+
+            # Waiting on an active VMEM load issued STRICTLY AFTER a TRANS producer
+            # (s_waitcnt vmcnt(0) on GFX11 or s_wait_loadcnt 0x0 on GFX12) stalls the wave
+            # for full memory round-trip latency (>> 10-cycle TRANS32 latency), matching
+            # LLVM GCNHazardRecognizer::fixVALUTransUseHazard. Loads issued BEFORE the TRANS
+            # producer do NOT qualify (vmcnt may already be 0), and Tier-3 .s stays strict.
+            if not strict_tier3 and (
+                (op == "s_waitcnt" and re.search(r"\bvmcnt\(\s*0\s*\)", operands, re.IGNORECASE))
+                or (is_gfx12 and op == "s_wait_loadcnt" and operands.strip().lower() in ("0", "0x0"))
+            ):
+                prev_uncond_term = False
+                inst_idx += 1
+                if last_vmem_load_idx >= 0:
+                    for r in list(pending.keys()):
+                        prod_iidx = pending[r][7]
+                        if last_vmem_load_idx > prod_iidx:
+                            pending.pop(r, None)
+                    last_vmem_load_idx = -1
+                continue
+
+            prev_uncond_term = False
+            inst_idx += 1
+            if op.startswith(("global_load", "buffer_load", "flat_load", "scratch_load")):
+                last_vmem_load_idx = inst_idx
 
             if op == "s_nop":
                 try:
@@ -696,11 +1029,11 @@ def analyze_amdgpu_assembly(
                 except (ValueError, IndexError):
                     nop_cycles = 1
                 for r in list(pending.keys()):
-                    ta, nsa, tota, sc, pl, pc = pending[r]
+                    ta, nsa, tota, sc, pl, pc, pseq, pidx = pending[r]
                     if nsa + nop_cycles >= min_safe_non_salu:
                         pending.pop(r, None)
                     else:
-                        pending[r] = (ta, nsa + nop_cycles, tota + nop_cycles, sc + nop_cycles, pl, pc)
+                        pending[r] = (ta, nsa + nop_cycles, tota + nop_cycles, sc + nop_cycles, pl, pc, pseq, pidx)
                 continue
 
             bop = _base_mnemonic(op)
@@ -713,7 +1046,7 @@ def analyze_amdgpu_assembly(
             if is_valu and not is_trans:
                 for reg in sorted(srcs):
                     if reg in pending:
-                        ta, nsa, tota, sc, prod_line, prod_code = pending[reg]
+                        ta, nsa, tota, sc, prod_line, prod_code, _, _ = pending[reg]
                         safe = (
                             (nsa >= min_safe_non_salu)
                             or (ta >= 2)
@@ -737,14 +1070,14 @@ def analyze_amdgpu_assembly(
 
             # Advance pipeline counters for remaining pending TRANS writes
             for r in list(pending.keys()):
-                ta, nsa, tota, sc, pl, pc = pending[r]
+                ta, nsa, tota, sc, pl, pc, pseq, pidx = pending[r]
                 new_ta = ta + (1 if is_trans else 0)
                 new_nsa = nsa + (0 if is_salu else 1)
                 new_tota = tota + 1
                 if new_nsa >= min_safe_non_salu or new_ta >= 2 or (is_gfx12 and (new_tota + sc) >= 6):
                     pending.pop(r, None)
                 else:
-                    pending[r] = (new_ta, new_nsa, new_tota, sc, pl, pc)
+                    pending[r] = (new_ta, new_nsa, new_tota, sc, pl, pc, pseq, pidx)
 
             # Register overwrites clear old producer; new TRANS installs fresh producer
             if is_valu and not is_trans:
@@ -752,8 +1085,9 @@ def analyze_amdgpu_assembly(
                     pending.pop(reg, None)
             elif is_trans:
                 trans_count += 1
+                trans_seq += 1
                 for reg in dsts:
-                    pending[reg] = (0, 0, 0, 0, line_no, code)
+                    pending[reg] = (0, 0, 0, 0, line_no, code, trans_seq, inst_idx)
 
     return findings, trans_count
 
@@ -918,19 +1252,36 @@ def audit_disassembly_binary(
     code_objects_checked = 0
     total_trans = 0
 
-    # Case 1: Standalone AMDGPU .hsaco / .co code object
-    if binary_path.suffix.lower() in {".hsaco", ".co"}:
+    # Case 1: Standalone AMDGPU .hsaco / .co code object (ELF, not offload bundle)
+    raw_bytes = binary_path.read_bytes()
+    if binary_path.suffix.lower() in {".hsaco", ".co"} and not (
+        raw_bytes.startswith(BUNDLE_MAGIC) or raw_bytes.startswith(CCOB_MAGIC)
+    ):
         proc = subprocess.run(
             [objdump_exe, "-d", str(binary_path)],
             capture_output=True,
             text=True,
             check=False,
         )
-        if proc.returncode == 0 and proc.stdout:
-            arch = "gfx12" if "gfx12" in binary_path.name.lower() else "gfx11"
-            h, tcnt = analyze_amdgpu_assembly(proc.stdout, str(binary_path), arch=arch, strict_tier3=False)
-            findings.extend(h)
-            return findings, 1, tcnt
+        if proc.returncode != 0 or not proc.stdout:
+            return (
+                [
+                    HazardFinding(
+                        location=str(binary_path),
+                        kind="OBJDUMP_ERROR",
+                        detail=(
+                            f"llvm-objdump -d failed on standalone code object "
+                            f"(rc={proc.returncode}): {proc.stderr.strip() or 'empty disassembly'}"
+                        ),
+                    )
+                ],
+                0,
+                0,
+            )
+        arch = "gfx12" if "gfx12" in binary_path.name.lower() else "gfx11"
+        h, tcnt = analyze_amdgpu_assembly(proc.stdout, str(binary_path), arch=arch, strict_tier3=False)
+        findings.extend(h)
+        return findings, 1, tcnt
 
     # Case 2: Bundled ELF / PE executable or archive containing .hip_fatbin / CCOB
     if not bundler_exe:
@@ -942,7 +1293,6 @@ def audit_disassembly_binary(
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = pathlib.Path(tmp)
-        raw_bytes = binary_path.read_bytes()
         fatbin_bytes = raw_bytes
         if not (raw_bytes.startswith(BUNDLE_MAGIC) or raw_bytes.startswith(CCOB_MAGIC)):
             if objcopy_exe and binary_path.suffix.lower() not in {".a", ".lib"}:
@@ -979,6 +1329,18 @@ def audit_disassembly_binary(
                 text=True,
                 check=False,
             )
+            if ls.returncode != 0:
+                local_findings.append(
+                    HazardFinding(
+                        location=f"{binary_path.name}[bundle#{b_idx}]",
+                        kind="BUNDLE_LIST_ERROR",
+                        detail=(
+                            f"clang-offload-bundler --list failed (rc={ls.returncode}): "
+                            f"{ls.stderr.strip() or 'non-zero exit'}"
+                        ),
+                    )
+                )
+                return local_findings, local_objs, local_trans
             targets = [ln.strip() for ln in ls.stdout.splitlines() if "amdgcn" in ln]
             for t_idx, target in enumerate(targets):
                 out_hs = tmp_dir / f"bundle_{b_idx}_{t_idx}.hsaco"
@@ -996,6 +1358,17 @@ def audit_disassembly_binary(
                     check=False,
                 )
                 if unb.returncode != 0 or not out_hs.is_file() or out_hs.stat().st_size == 0:
+                    out_sz = out_hs.stat().st_size if out_hs.is_file() else 0
+                    local_findings.append(
+                        HazardFinding(
+                            location=f"{binary_path.name}[bundle#{b_idx}:{target}]",
+                            kind="UNBUNDLE_ERROR",
+                            detail=(
+                                f"clang-offload-bundler --unbundle failed (rc={unb.returncode}, "
+                                f"out_bytes={out_sz}): {unb.stderr.strip() or 'empty or missing output'}"
+                            ),
+                        )
+                    )
                     continue
                 od = subprocess.run(
                     [objdump_exe, "-d", str(out_hs)],
@@ -1004,6 +1377,16 @@ def audit_disassembly_binary(
                     check=False,
                 )
                 if od.returncode != 0 or not od.stdout:
+                    local_findings.append(
+                        HazardFinding(
+                            location=f"{binary_path.name}[bundle#{b_idx}:{target}]",
+                            kind="OBJDUMP_ERROR",
+                            detail=(
+                                f"llvm-objdump -d failed (rc={od.returncode}): "
+                                f"{od.stderr.strip() or 'empty disassembly'}"
+                            ),
+                        )
+                    )
                     continue
                 arch = target.split("--")[-1] if "--" in target else "gfx11"
                 label = f"{binary_path.name}[bundle#{b_idx}:{arch}]"
@@ -1033,20 +1416,29 @@ def audit_disassembly_binary(
 def audit_source_tree(root: pathlib.Path) -> Tuple[List[HazardFinding], int, int]:
     """Audit all C++/HIP and Tier-3 .s/.S files under root."""
     findings: List[HazardFinding] = []
-    cxx_count = 0
+    cxx_files: List[Tuple[str, str]] = []
+    corpus_macros: Dict[str, List[str]] = {}
     for path in iter_files_by_ext(root, CXX_HIP_EXTENSIONS):
-        cxx_count += 1
         rel = path.relative_to(root).as_posix()
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             findings.append(HazardFinding(rel, "IO_ERROR", f"failed to read: {exc}"))
             continue
-        findings.extend(scan_cxx_hip_source(text, rel))
+        cxx_files.append((rel, text))
+        stripped = strip_cxx_comments_preserve_lines(text)
+        for mname, mbodies in collect_macro_definitions(stripped).items():
+            lst = corpus_macros.setdefault(mname, [])
+            for b in mbodies:
+                if b not in lst:
+                    lst.append(b)
+
+    for rel, text in cxx_files:
+        findings.extend(scan_cxx_hip_source(text, rel, extra_macros=corpus_macros))
 
     tier3_findings, asm_count = audit_tier3_asm_files(root)
     findings.extend(tier3_findings)
-    return findings, cxx_count, asm_count
+    return findings, len(cxx_files), asm_count
 
 
 def run_selftest() -> int:
@@ -1189,9 +1581,203 @@ def run_selftest() -> int:
         h_dgood, t_dgood = analyze_amdgpu_assembly(disasm_good, "test.hsaco", arch="gfx1100")
         assert t_dgood == 1 and h_dgood == []
 
+        # 8. MED-3 T1: TRANS32_DEP_N strict FIFO aging (DEP_2 keeps newest pending, drains 2nd-newest)
+        t1_bad = (
+            "0000000000001000 <k_t1_bad>:\n"
+            "\tv_exp_f32_e32 v1, v0\n"
+            "\tv_exp_f32_e32 v2, v3\n"
+            "\ts_delay_alu instid0(TRANS32_DEP_2)\n"
+            "\tv_mul_f32_e32 v4, v2, v5\n"
+            "\ts_endpgm\n"
+        )
+        h_t1_bad, t_t1_bad = analyze_amdgpu_assembly(t1_bad, "t1_bad.hsaco", arch="gfx1100")
+        assert t_t1_bad == 2 and len(h_t1_bad) == 1 and h_t1_bad[0].kind == "VALU_TRANS_USE_HAZARD", (
+            f"T1 failed: expected TRANS32_DEP_2 to catch newest v2 hazard, got {h_t1_bad}"
+        )
+
+        t1_good = (
+            "0000000000001000 <k_t1_good>:\n"
+            "\tv_exp_f32_e32 v1, v0\n"
+            "\tv_exp_f32_e32 v2, v3\n"
+            "\ts_delay_alu instid0(TRANS32_DEP_2)\n"
+            "\tv_mul_f32_e32 v4, v1, v5\n"
+            "\ts_endpgm\n"
+        )
+        h_t1_good, t_t1_good = analyze_amdgpu_assembly(t1_good, "t1_good.hsaco", arch="gfx1100")
+        assert t_t1_good == 2 and h_t1_good == [], (
+            f"T1 failed: expected TRANS32_DEP_2 to allow 2nd-newest v1, got {h_t1_good}"
+        )
+
+        t1_dep3_bad = (
+            "0000000000001000 <k_t1_dep3_bad>:\n"
+            "\tv_exp_f32_e32 v1, v0\n"
+            "\tv_exp_f32_e32 v2, v3\n"
+            "\tv_exp_f32_e32 v6, v7\n"
+            "\ts_delay_alu instid0(TRANS32_DEP_3)\n"
+            "\tv_mul_f32_e32 v4, v2, v5\n"
+            "\ts_endpgm\n"
+        )
+        h_t1_d3, _ = analyze_amdgpu_assembly(t1_dep3_bad, "t1_d3.hsaco", arch="gfx1100")
+        assert len(h_t1_d3) == 1 and h_t1_d3[0].kind == "VALU_TRANS_USE_HAZARD", (
+            f"T1 failed: expected TRANS32_DEP_3 to keep 2nd-newest v2 pending, got {h_t1_d3}"
+        )
+
+        # 9. MED-3 T2: Fall-through basic-block labels preserve pending TRANS hazards;
+        #    labels after unconditional terminators (s_branch/s_endpgm/s_setpc_b64/s_trap/s_rfe_b64) reset state.
+        t2_fallthrough = (
+            "0000000000001000 <k_t2_fallthrough>:\n"
+            "\tv_exp_f32_e32 v1, v0\n"
+            ".Lfallthrough:\n"
+            "\tv_mul_f32_e32 v4, v1, v5\n"
+            "\ts_endpgm\n"
+        )
+        h_t2_ft, t_t2_ft = analyze_amdgpu_assembly(t2_fallthrough, "t2_ft.hsaco", arch="gfx1100")
+        assert t_t2_ft == 1 and len(h_t2_ft) == 1 and h_t2_ft[0].kind == "VALU_TRANS_USE_HAZARD", (
+            f"T2 failed: expected fall-through label to preserve TRANS hazard, got {h_t2_ft}"
+        )
+
+        t2_uncond = (
+            "0000000000001000 <k_t2_uncond>:\n"
+            "\tv_exp_f32_e32 v1, v0\n"
+            "\ts_branch .Ldone\n"
+            ".Ltarget:\n"
+            "\tv_mul_f32_e32 v4, v1, v5\n"
+            "\ts_endpgm\n"
+            "\ts_code_end\n"
+            "0000000000001040 <k_next_fn>:\n"
+            "\tv_mul_f32_e32 v4, v1, v5\n"
+            "\ts_endpgm\n"
+        )
+        h_t2_ok, _ = analyze_amdgpu_assembly(t2_uncond, "t2_ok.hsaco", arch="gfx1100")
+        assert h_t2_ok == [], f"T2 failed: label after unconditional terminator should clear state, got {h_t2_ok}"
+
+        # 9b. VMEM wait ordering: load BEFORE TRANS + s_waitcnt vmcnt(0) MUST STILL FAIL;
+        #     load STRICTLY AFTER TRANS + s_waitcnt vmcnt(0) PASSES (matching LLVM GCNHazardRecognizer).
+        vmem_before_bad = (
+            "0000000000001000 <k_vmem_before>:\n"
+            "\tglobal_load_b32 v2, v[4:5], off\n"
+            "\tv_exp_f32_e32 v1, v0\n"
+            "\ts_waitcnt vmcnt(0)\n"
+            "\tv_add_f32_e32 v3, v1, v2\n"
+            "\ts_endpgm\n"
+        )
+        h_vb, _ = analyze_amdgpu_assembly(vmem_before_bad, "vb.hsaco", arch="gfx1100")
+        assert len(h_vb) == 1 and h_vb[0].kind == "VALU_TRANS_USE_HAZARD", (
+            f"VMEM load BEFORE TRANS must not clear hazard on s_waitcnt vmcnt(0): {h_vb}"
+        )
+
+        vmem_after_ok = (
+            "0000000000001000 <k_vmem_after>:\n"
+            "\tv_exp_f32_e32 v1, v0\n"
+            "\tglobal_load_b32 v2, v[4:5], off\n"
+            "\ts_waitcnt vmcnt(0)\n"
+            "\tv_add_f32_e32 v3, v1, v2\n"
+            "\ts_endpgm\n"
+        )
+        h_va, _ = analyze_amdgpu_assembly(vmem_after_ok, "va.hsaco", arch="gfx1100")
+        assert h_va == [], f"VMEM load strictly AFTER TRANS + s_waitcnt vmcnt(0) should pass: {h_va}"
+
+        # 10. MED-3 T6: Macro-indirected inline ASM (same-file, cross-header, unknown macro, safe macro)
+        t6_same = (
+            "#define MY_EXP \"v_exp_f32 %0, %1\"\n"
+            "__device__ float f(float x) {\n"
+            "    float y;\n"
+            "    asm volatile(MY_EXP : \"=v\"(y) : \"v\"(x));\n"
+            "    return y;\n"
+            "}\n"
+        )
+        h_t6_same = scan_cxx_hip_source(t6_same, "t6_same.hip")
+        assert len(h_t6_same) >= 1 and h_t6_same[0].kind == "INLINE_TRANS_ASM", (
+            f"T6 failed: same-file macro inline ASM not caught: {h_t6_same}"
+        )
+
+        t6_dir = root / "t6_macro_tree"
+        t6_dir.mkdir()
+        (t6_dir / "macros.hpp").write_text("#define HDR_RCP \"v_rcp_f32 %0, %1\"\n", encoding="utf-8")
+        (t6_dir / "caller.hip").write_text(
+            "#include \"macros.hpp\"\n"
+            "__device__ float g(float x) {\n"
+            "    float y;\n"
+            "    asm volatile(HDR_RCP : \"=v\"(y) : \"v\"(x));\n"
+            "    return y;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        h_t6_hdr, _, _ = audit_source_tree(t6_dir)
+        assert any(f.kind == "INLINE_TRANS_ASM" for f in h_t6_hdr), (
+            f"T6 failed: cross-header macro inline ASM not caught: {h_t6_hdr}"
+        )
+
+        t6_unknown = (
+            "__device__ void u() {\n"
+            "    asm volatile(UNKNOWN_EXTERNAL_MACRO ::: \"memory\");\n"
+            "}\n"
+        )
+        h_t6_unk = scan_cxx_hip_source(t6_unknown, "t6_unknown.hip")
+        assert len(h_t6_unk) == 1 and h_t6_unk[0].kind == "UNVERIFIABLE_INLINE_ASM_MACRO", (
+            f"T6 failed: unknown macro in asm() must emit UNVERIFIABLE_INLINE_ASM_MACRO, got {h_t6_unk}"
+        )
+
+        t6_safe = (
+            "#define SAFE_WAIT \"s_waitcnt lgkmcnt(0)\"\n"
+            "__device__ void ok_wait() {\n"
+            "    asm volatile(SAFE_WAIT ::: \"memory\");\n"
+            "}\n"
+        )
+        h_t6_safe = scan_cxx_hip_source(t6_safe, "t6_safe.hip")
+        assert h_t6_safe == [], f"T6 failed: known safe macro should PASS, got {h_t6_safe}"
+
+        # 11. MED-3 Partial bundle unbundle / objdump failure MUST hard-fail (never silently continue)
+        fake_bin = root / "fake_fatbin.exe"
+        fake_bin.write_bytes(
+            BUNDLE_MAGIC + b"bundle_zero_payload" + BUNDLE_MAGIC + b"bundle_one_payload"
+        )
+        fake_tool_dir = root / "fake_llvm"
+        fake_tool_dir.mkdir()
+        fake_objdump = fake_tool_dir / "llvm-objdump"
+        fake_bundler = fake_tool_dir / "clang-offload-bundler"
+        fake_objdump.write_text("", encoding="utf-8")
+        fake_bundler.write_text("", encoding="utf-8")
+
+        def _make_mock_run(fail_stage: str):
+            def _mock_run(cmd, capture_output=True, text=True, check=False):
+                cmd_s = [str(c) for c in cmd]
+                exe = pathlib.Path(cmd_s[0]).name
+                if "clang-offload-bundler" in exe and "--list" in cmd_s:
+                    return subprocess.CompletedProcess(
+                        cmd_s, 0, stdout="hipv4-amdgcn-amd-amdhsa--gfx1100\n", stderr=""
+                    )
+                if "clang-offload-bundler" in exe and "--unbundle" in cmd_s:
+                    in_arg = next(a for a in cmd_s if a.startswith("--input="))
+                    out_arg = next(a for a in cmd_s if a.startswith("--output="))
+                    if fail_stage == "unbundle" and "bundle_1.bin" in in_arg:
+                        return subprocess.CompletedProcess(cmd_s, 1, stdout="", stderr="corrupt CCOB chunk")
+                    pathlib.Path(out_arg.split("=", 1)[1]).write_bytes(b"\x7fELFdummy")
+                    return subprocess.CompletedProcess(cmd_s, 0, stdout="", stderr="")
+                if "llvm-objdump" in exe:
+                    if fail_stage == "objdump" and "bundle_1_" in cmd_s[-1]:
+                        return subprocess.CompletedProcess(cmd_s, 1, stdout="", stderr="truncated ELF")
+                    return subprocess.CompletedProcess(cmd_s, 0, stdout=disasm_good, stderr="")
+                return subprocess.CompletedProcess(cmd_s, 1, stdout="", stderr="unexpected command")
+            return _mock_run
+
+        with unittest.mock.patch.object(subprocess, "run", side_effect=_make_mock_run("unbundle")):
+            f_unb, objs_unb, _ = audit_disassembly_binary(fake_bin, llvm_objdump=fake_objdump)
+        assert objs_unb == 1 and any(f.kind == "UNBUNDLE_ERROR" for f in f_unb), (
+            f"Partial unbundle failure must hard-fail with UNBUNDLE_ERROR, got objs={objs_unb}, findings={f_unb}"
+        )
+
+        with unittest.mock.patch.object(subprocess, "run", side_effect=_make_mock_run("objdump")):
+            f_od, objs_od, _ = audit_disassembly_binary(fake_bin, llvm_objdump=fake_objdump)
+        assert objs_od == 1 and any(f.kind == "OBJDUMP_ERROR" for f in f_od), (
+            f"Partial objdump failure must hard-fail with OBJDUMP_ERROR, got objs={objs_od}, findings={f_od}"
+        )
+
     print(
         "[check_isa_hazards] self-test PASS "
-        "(clean intrinsics/comments, single/multi-line inline ASM ban, Tier-3 .s hazards & kill-switch, disasm)"
+        "(clean intrinsics/comments, single/multi-line & macro inline ASM ban, "
+        "Tier-3 .s hazards & kill-switch, disasm T1 TRANS32_DEP_N FIFO, T2 fall-through labels, "
+        "T6 macro ASM, partial bundle hard-fail)"
     )
     return 0
 
@@ -1253,7 +1839,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             all_findings.extend(df)
             total_objs += objs
             total_trans += tcnt
-        if total_objs == 0 and not any(f.kind in ("IO_ERROR", "TOOL_MISSING") for f in all_findings):
+        if total_objs == 0 and not any(
+            f.kind in ("IO_ERROR", "TOOL_MISSING", "BUNDLE_LIST_ERROR", "UNBUNDLE_ERROR", "OBJDUMP_ERROR")
+            for f in all_findings
+        ):
             all_findings.append(
                 HazardFinding(
                     location=",".join(str(p) for p in args.disasm),

@@ -1,4 +1,5 @@
 #include "valinor/core/hw_probe.hpp"
+#include "valinor/core/fault_injector.hpp"
 #include "valinor/core/health_guard.hpp"
 
 #include <windows.h>
@@ -159,6 +160,7 @@ Result<HardwareSnapshot> probe_os_hardware(const IEnvProvider& env) {
 
         ScopedComPtr<IDXGIFactory1> fac;
         if (p_create && SUCCEEDED(p_create(kIidDxgiFactory1, reinterpret_cast<void**>(fac.put()))) && fac) {
+            std::set<std::pair<LONG, DWORD>> seen_luid;
             std::set<std::tuple<UINT, UINT, UINT>> seen_bdf;
             for (UINT i = 0;; ++i) {
                 ScopedComPtr<IDXGIAdapter1> ad;
@@ -174,6 +176,9 @@ Result<HardwareSnapshot> probe_os_hardware(const IEnvProvider& env) {
                     continue;
                 }
                 if (desc.VendorId != 0x1002 || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                    continue;
+                }
+                if (!seen_luid.insert({desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart}).second) {
                     continue;
                 }
 
@@ -311,10 +316,23 @@ namespace {
 
 struct CachedDxgiHealth {
     std::mutex                  mu;
-    bool                        initialized = false;
-    HMODULE                     h_dxgi      = nullptr;
-    IDXGIFactory1*              fac         = nullptr;
+    bool                        dll_loaded = false;
+    HMODULE                     h_dxgi     = nullptr;
+    IDXGIFactory1*              fac        = nullptr;
     std::vector<IDXGIAdapter3*> adapters;
+
+    void release_dxgi() noexcept {
+        for (IDXGIAdapter3* ad3 : adapters) {
+            if (ad3 != nullptr) {
+                ad3->Release();
+            }
+        }
+        adapters.clear();
+        if (fac != nullptr) {
+            fac->Release();
+            fac = nullptr;
+        }
+    }
 };
 
 CachedDxgiHealth& cached_dxgi_health() noexcept {
@@ -324,50 +342,66 @@ CachedDxgiHealth& cached_dxgi_health() noexcept {
     return *cache;
 }
 
-} // namespace
-
-Result<HealthReading> probe_os_health() {
-    HealthReading out{};
-    auto& cache = cached_dxgi_health();
-    std::lock_guard<std::mutex> lk(cache.mu);
-
-    if (!cache.initialized) {
-        cache.initialized = true;
-        cache.h_dxgi      = LoadLibraryA("dxgi.dll");
-        if (cache.h_dxgi) {
-            using CreateDxgiFn = HRESULT (WINAPI *)(REFIID, void**);
-            auto p_create = reinterpret_cast<CreateDxgiFn>(
-                GetProcAddress(cache.h_dxgi, "CreateDXGIFactory1"));
-            if (p_create &&
-                SUCCEEDED(p_create(kIidDxgiFactory1, reinterpret_cast<void**>(&cache.fac))) &&
-                cache.fac) {
-                for (UINT i = 0;; ++i) {
-                    ScopedComPtr<IDXGIAdapter1> ad;
-                    if (cache.fac->EnumAdapters1(i, ad.put()) == DXGI_ERROR_NOT_FOUND) {
-                        break;
-                    }
-                    DXGI_ADAPTER_DESC1 desc{};
-                    if (!ad || FAILED(ad->GetDesc1(&desc))) {
-                        continue;
-                    }
-                    if (desc.VendorId != 0x1002 || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
-                        desc.DedicatedVideoMemory < kMinDiscreteVramMib * kBytesPerMib) {
-                        continue;
-                    }
-                    ScopedComPtr<IDXGIAdapter3> ad3;
-                    if (SUCCEEDED(ad->QueryInterface(
-                            kIidDxgiAdapter3, reinterpret_cast<void**>(ad3.put()))) && ad3) {
-                        cache.adapters.push_back(ad3.detach());
-                    }
-                }
-            }
-        }
+void enumerate_dxgi_health_adapters(CachedDxgiHealth& cache) noexcept {
+    cache.release_dxgi();
+    if (!cache.dll_loaded) {
+        cache.dll_loaded = true;
+        cache.h_dxgi     = LoadLibraryA("dxgi.dll");
+    }
+    if (!cache.h_dxgi) {
+        return;
+    }
+    using CreateDxgiFn = HRESULT (WINAPI *)(REFIID, void**);
+    auto p_create = reinterpret_cast<CreateDxgiFn>(
+        GetProcAddress(cache.h_dxgi, "CreateDXGIFactory1"));
+    if (!p_create ||
+        FAILED(p_create(kIidDxgiFactory1, reinterpret_cast<void**>(&cache.fac))) ||
+        cache.fac == nullptr) {
+        cache.fac = nullptr;
+        return;
     }
 
+    std::set<std::pair<LONG, DWORD>> seen_luid;
+    for (UINT i = 0;; ++i) {
+        ScopedComPtr<IDXGIAdapter1> ad;
+        if (cache.fac->EnumAdapters1(i, ad.put()) == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (!ad || FAILED(ad->GetDesc1(&desc))) {
+            continue;
+        }
+        if (desc.VendorId != 0x1002 || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+            desc.DedicatedVideoMemory < kMinDiscreteVramMib * kBytesPerMib) {
+            continue;
+        }
+        // Deduplicate by AdapterLuid so duplicate DXGI entries never double-count or pick stale ordinals.
+        if (!seen_luid.insert({desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart}).second) {
+            continue;
+        }
+        ScopedComPtr<IDXGIAdapter3> ad3;
+        if (SUCCEEDED(ad->QueryInterface(
+                kIidDxgiAdapter3, reinterpret_cast<void**>(ad3.put()))) && ad3) {
+            cache.adapters.push_back(ad3.detach());
+        }
+    }
+}
+
+std::pair<HealthReading, bool> query_cached_dxgi_health(const CachedDxgiHealth& cache) noexcept {
+    HealthReading out{};
+    bool had_error = false;
     for (IDXGIAdapter3* ad3 : cache.adapters) {
         DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
-        if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi)) &&
-            vmi.Budget > 0) {
+        HRESULT hr = ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi);
+        if (FaultInjector::instance().has_active_faults() &&
+            !FaultInjector::instance().check(kFaultDxgiQueryVmiFail).ok()) {
+            hr = DXGI_ERROR_DEVICE_REMOVED;
+        }
+        if (hr != S_OK) {
+            had_error = true;
+            continue;
+        }
+        if (vmi.Budget > 0) {
             const double ratio =
                 static_cast<double>(vmi.CurrentUsage) / static_cast<double>(vmi.Budget);
             if (!out.vram_available || ratio > out.vram_pressure_ratio) {
@@ -379,6 +413,43 @@ Result<HealthReading> probe_os_health() {
                 out.vram_total_bytes    = static_cast<uint64_t>(vmi.Budget);
                 out.is_wddm_budget      = true;
             }
+        }
+    }
+    return {out, had_error};
+}
+
+} // namespace
+
+Result<HealthReading> probe_os_health() {
+    auto& cache = cached_dxgi_health();
+    std::lock_guard<std::mutex> lk(cache.mu);
+
+    // Check IDXGIFactory1::IsCurrent() on every poll to recover automatically from WDDM TDR / hotplug.
+    const bool factory_stale =
+        (cache.fac == nullptr) ||
+        (cache.fac->IsCurrent() == FALSE) ||
+        (FaultInjector::instance().has_active_faults() &&
+         !FaultInjector::instance().check(kFaultDxgiFactoryStale).ok());
+
+    bool refreshed = false;
+    if (factory_stale) {
+        enumerate_dxgi_health_adapters(cache);
+        refreshed = true;
+    }
+
+    auto [out, had_error] = query_cached_dxgi_health(cache);
+    if (had_error) {
+        if (!refreshed) {
+            // QueryVideoMemoryInfo returned a non-S_OK HRESULT (e.g. DXGI_ERROR_DEVICE_REMOVED /
+            // DXGI_ERROR_INVALID_CALL): release cached COM handles, re-enumerate once, and retry.
+            enumerate_dxgi_health_adapters(cache);
+            auto [retry_out, retry_err] = query_cached_dxgi_health(cache);
+            out = retry_out;
+            if (retry_err) {
+                cache.release_dxgi();
+            }
+        } else {
+            cache.release_dxgi();
         }
     }
 

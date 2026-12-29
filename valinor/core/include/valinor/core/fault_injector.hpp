@@ -17,8 +17,10 @@ inline constexpr std::string_view kFaultP2pUnavailable  = "p2p_unavailable";
 inline constexpr std::string_view kFaultDiskFull        = "disk_full";
 inline constexpr std::string_view kFaultIoReadFail      = "io_read_fail";
 inline constexpr std::string_view kFaultIoWriteFail     = "io_write_fail";
-inline constexpr std::string_view kFaultCorruptValcache = "corrupt_valcache";
-inline constexpr std::string_view kFaultHwProbeFail     = "hw_probe_fail";
+inline constexpr std::string_view kFaultCorruptValcache  = "corrupt_valcache";
+inline constexpr std::string_view kFaultHwProbeFail      = "hw_probe_fail";
+inline constexpr std::string_view kFaultDxgiFactoryStale = "dxgi_factory_stale";
+inline constexpr std::string_view kFaultDxgiQueryVmiFail = "dxgi_query_vmi_fail";
 
 class FaultInjector {
 public:

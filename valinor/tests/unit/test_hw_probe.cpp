@@ -248,6 +248,53 @@ TEST_CASE("probe_os_health cached fast-path returns consistent VRAM budget witho
         CHECK(second.value().is_wddm_budget);
         CHECK(second.value().vram_budget_mib > 0u);
         CHECK(second.value().vram_total_bytes > 0u);
+
+        // MED-4 regression 1: stale IDXGIFactory1 (!IsCurrent()) triggers clean re-enumeration.
+        {
+            ScopedFault stale_fault(kFaultDxgiFactoryStale);
+            auto recovered = probe_os_health();
+            REQUIRE(recovered.ok());
+            CHECK(recovered.value().vram_available);
+            CHECK(recovered.value().is_wddm_budget);
+            CHECK(recovered.value().vram_budget_mib > 0u);
+        }
+
+        // Subsequent poll after re-enumeration returns to cached fast-path (< 5 ms).
+        const auto t1 = std::chrono::steady_clock::now();
+        auto post_stale = probe_os_health();
+        const auto post_stale_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t1).count();
+        REQUIRE(post_stale.ok());
+        CHECK(post_stale.value().vram_available);
+        CHECK(post_stale_ms < 5.0);
+
+        // MED-4 regression 2: transient QueryVideoMemoryInfo() failure (WDDM TDR / DEVICE_REMOVED)
+        // releases cached COM objects, re-enumerates once via CreateDXGIFactory1, and retries cleanly.
+        {
+            ScopedFault vmi_once_fault(kFaultDxgiQueryVmiFail);
+            auto recovered = probe_os_health();
+            REQUIRE(recovered.ok());
+            CHECK(recovered.value().vram_available);
+            CHECK(recovered.value().is_wddm_budget);
+            CHECK(recovered.value().vram_budget_mib > 0u);
+        }
+
+        // MED-4 regression 3: persistent QueryVideoMemoryInfo() failure during ongoing TDR releases
+        // stale handles cleanly without crashing, and the next poll recovers once TDR clears.
+        {
+            ScopedFault vmi_always_fault(
+                kFaultDxgiQueryVmiFail,
+                Status::Error(ErrorCode::InjectedFault, "simulated ongoing TDR"),
+                /*always=*/true);
+            auto mid_tdr = probe_os_health();
+            REQUIRE(mid_tdr.ok());
+            CHECK_FALSE(mid_tdr.value().vram_available);
+        }
+        auto post_tdr = probe_os_health();
+        REQUIRE(post_tdr.ok());
+        CHECK(post_tdr.value().vram_available);
+        CHECK(post_tdr.value().is_wddm_budget);
+        CHECK(post_tdr.value().vram_budget_mib > 0u);
     }
 #else
     (void)elapsed_ms;

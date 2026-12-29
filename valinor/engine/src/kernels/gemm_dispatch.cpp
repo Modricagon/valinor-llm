@@ -498,7 +498,7 @@ core::Status gemm_f16_in_f32_out_peer_push_f16(
             stream, y_f32, peer.peer_dst_f16, elems,
             peer.local_done_counter, peer.peer_signal_dev, peer.step_params_dev, peer.phase_id);
     }
-    return core::Status::Ok();
+    return launch_push_peer_f32_to_f16(stream, y_f32, peer.peer_dst_f16, elems);
 #else
     (void)stream; (void)W; (void)x_f16; (void)y_f32; (void)T;
     (void)scratch; (void)scratch_bytes; (void)peer; (void)accumulate; (void)split_k_override;
