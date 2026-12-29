@@ -402,6 +402,9 @@
     syncSelect('set-engine-mode', 'set-engine-status');
   }
 
+  const isPhaseReady = p => (p === 'Ready (Idle)' || p === 'Ready' || p === 'Prefilling' || p === 'Decoding');
+  const normalizeLoopbackUrl = u => String(u || '').replace(/^(https?:\/\/)(?:0\.0\.0\.0|\[::\]|::):/i, '$1127.0.0.1:');
+
   /* ---- Render Full Launcher State ---- */
   function renderState() {
     if (!STATE) return;
@@ -409,6 +412,9 @@
     const running = STATE.server_running;
     const rocmOk = STATE.rocm && STATE.rocm.available;
 
+    if (serverTransition === 'starting' && running && isPhaseReady(STATE.phase)) {
+      serverTransition = '';
+    }
     const phase = !rocmOk ? 'Missing' : (serverTransition === 'stopping' ? 'Stopping…' : (STATE.phase || 'Stopped'));
     $('status-pill').className = 'pill ' + (serverTransition === 'stopping' ? 'Loading' : phase);
     $('status-text').textContent = !rocmOk ? 'ROCm Missing' : phase;
@@ -417,7 +423,7 @@
 
     updateStartStopButton(running, rocmOk);
 
-    const webUiReady = running && serverTransition !== 'stopping' && (phase === 'Ready' || phase === 'Prefilling' || phase === 'Decoding' || !!STATE.listening_url);
+    const webUiReady = running && serverTransition !== 'stopping' && (isPhaseReady(phase) || !!STATE.listening_url);
     $('btn-open-webui').disabled = !webUiReady;
 
     // API Keys tab badge inside Settings
@@ -651,12 +657,15 @@
       if (serverTransition === 'stopping' && !d.server_running) {
         serverTransition = '';
       }
+      if (serverTransition === 'starting' && d.server_running && isPhaseReady(d.phase)) {
+        serverTransition = '';
+      }
       const phase = !rocmOk ? 'Missing' : (serverTransition === 'stopping' ? 'Stopping…' : (d.phase || 'Stopped'));
       $('status-pill').className = 'pill ' + (serverTransition === 'stopping' ? 'Loading' : phase);
       $('status-text').textContent = !rocmOk ? 'ROCm Missing' : phase;
 
       updateStartStopButton(d.server_running, rocmOk);
-      $('btn-open-webui').disabled = !(d.server_running && serverTransition !== 'stopping' && (phase === 'Ready' || phase === 'Prefilling' || phase === 'Decoding' || !!d.listening_url));
+      $('btn-open-webui').disabled = !(d.server_running && serverTransition !== 'stopping' && (isPhaseReady(phase) || !!d.listening_url));
 
       const inf = d.inference || {};
       const liveVis = $('live-vision-badge');
@@ -904,10 +913,19 @@
           (info.remote_built_at ? ' (' + info.remote_built_at + ')' : '') +
           (info.notes ? '. ' + info.notes : '');
       } else if (info.checked) {
-        const curLabel = info.remote_tag
-          ? (info.remote_tag + ' · ' + (info.current_short_commit || 'unknown'))
-          : (info.current_short_commit || 'unknown');
-        $('upd-status-box').textContent = 'Up to date (' + curLabel + ').';
+        const curShort = (info.current_short_commit || 'unknown').toLowerCase();
+        const remShort = (info.remote_short_commit || '').toLowerCase();
+        const sameCommit = curShort && curShort !== 'unknown' && remShort &&
+          (curShort === remShort || remShort.startsWith(curShort) || curShort.startsWith(remShort));
+        if (!sameCommit && info.remote_tag) {
+          $('upd-status-box').textContent = 'Up to date (current build ' + (info.current_short_commit || 'unknown') +
+            ' is newer than latest release ' + info.remote_tag + ').';
+        } else {
+          const curLabel = info.remote_tag
+            ? (info.remote_tag + ' · ' + (info.current_short_commit || 'unknown'))
+            : (info.current_short_commit || 'unknown');
+          $('upd-status-box').textContent = 'Up to date (' + curLabel + ').';
+        }
       } else {
         $('upd-status-box').textContent = 'Click "Check Now" to check GitHub Releases.';
       }
@@ -1121,7 +1139,8 @@
     $('btn-open-webui').addEventListener('click', async () => {
       const c = STATE.config;
       const h = (c.host === '0.0.0.0' || c.host === '::') ? '127.0.0.1' : (c.host || '127.0.0.1');
-      const url = STATE.listening_url || ('http://' + h + ':' + c.port + '/');
+      const rawUrl = STATE.listening_url || ('http://' + h + ':' + c.port + '/');
+      const url = normalizeLoopbackUrl(rawUrl);
       await api('/api/open-url', 'POST', { url });
     });
 

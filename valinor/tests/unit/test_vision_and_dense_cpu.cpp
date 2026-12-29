@@ -928,14 +928,81 @@ TEST_CASE("WP1B.6 Zone 1: StandardDense metadata, registry, tokenizer qwen2/llam
         CHECK(qwen_pieces[1] == " capital");
     }
 
-    // 4. Embedded zero-npm monitor assets (incl. LOW-1 warm thermal pill fix)
-    CHECK(monitor::index_html().find("Valinor Native") != std::string_view::npos);
-    CHECK(monitor::style_css().find("--accent") != std::string_view::npos);
-    CHECK(monitor::app_js().find("/api/bench/run") != std::string_view::npos);
-    CHECK(monitor::app_js().find("/api/autotune/run") != std::string_view::npos);
-    CHECK(monitor::app_js().find("/api/snapshot") != std::string_view::npos);
-    CHECK(monitor::app_js().find("valinor_vision_gpu_resident_bytes") != std::string_view::npos);
-    CHECK(monitor::app_js().find("thState === 'warm'") != std::string_view::npos);
+    // 4. Embedded zero-npm Classic Valinor Web UI assets (all 8 files)
+    CHECK(monitor::index_html().find("Valinor") != std::string_view::npos);
+    CHECK(monitor::index_html().find("api/stream") != std::string_view::npos);
+    CHECK(monitor::chat_html().find("Direct Chat") != std::string_view::npos);
+    CHECK(monitor::stats_html().find("api/stats") != std::string_view::npos);
+    CHECK(monitor::settings_html().find("api/settings") != std::string_view::npos);
+    CHECK(monitor::style_css().find("--dec-g") != std::string_view::npos);
+    CHECK(monitor::common_js().find("api/snapshot") != std::string_view::npos);
+    CHECK(monitor::chat_js().find("v1/chat/completions") != std::string_view::npos);
+    CHECK(monitor::favicon_svg().find("<svg") != std::string_view::npos);
+
+    // 5. Issue #1: Vision streaming estimate, cache probe & Rank-0 DynamicPool headroom sizing policy
+    {
+        MemFs fs;
+        fs.files["/tiny_mmproj_est.gguf"] = build_tiny_mmproj_gguf(false, true);
+
+        auto full_est   = MuseVisionEncoder::estimate_required_dynamic_pool_bytes("/tiny_mmproj_est.gguf", &fs);
+        auto stream_est = MuseVisionEncoder::estimate_streaming_dynamic_pool_bytes("/tiny_mmproj_est.gguf", &fs);
+        REQUIRE(full_est.ok());
+        REQUIRE(stream_est.ok());
+        CHECK(stream_est.value() > 0u);
+        CHECK(stream_est.value() <= full_est.value());
+        CHECK_FALSE(MuseVisionEncoder::estimate_streaming_dynamic_pool_bytes("/missing.gguf", &fs).ok());
+
+        MuseVisionEncoder enc;
+        const auto png = make_test_png(16u, 16u, 100u, 150u, 200u);
+        CHECK_FALSE(enc.is_image_cached(png)); // unloaded => false
+        MuseVisionConfig vcfg{};
+        vcfg.mmproj_path    = "/tiny_mmproj_est.gguf";
+        vcfg.offload_to_gpu = false;
+        REQUIRE(enc.load(vcfg, &fs).ok());
+        CHECK(stream_est.value() == enc.streaming_vram_bytes());
+        CHECK(full_est.value() == enc.required_vram_bytes());
+        CHECK_FALSE(enc.is_image_cached(png));
+        const std::vector<uint8_t> bad_img = {0x01u, 0x02u};
+        CHECK_FALSE(enc.is_image_cached(bad_img));
+        REQUIRE(enc.encode_image_bytes(png).ok());
+        CHECK(enc.is_image_cached(png));
+
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        VisionPoolSizingInput in{};
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 0u); // full==0 => 0
+
+        in.full_vram_bytes         = 2000ull * kMiB;
+        in.streaming_vram_bytes    = 280ull * kMiB;
+        in.existing_dyn_pool_bytes = 1535ull * kMiB;
+        in.has_rank0_headroom      = false;
+        in.lazy_gpu                = true;
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 2000ull * kMiB);
+
+        // 20+ GiB GPU (comfortable headroom >= full) => full VRAM lazy lease
+        in.has_rank0_headroom   = true;
+        in.rank0_headroom_bytes = 8000ull * kMiB;
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 2000ull * kMiB);
+
+        // 16 GiB RX 9070 XT + 30B + DFlash2 (tight headroom, DFlash2 DynamicPool >= streaming) => 0 extra!
+        in.rank0_headroom_bytes = 350ull * kMiB;
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 0u);
+
+        // 16 GiB without drafter (small existing DynamicPool) => min(streaming, headroom)
+        in.existing_dyn_pool_bytes = 64ull * kMiB;
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 280ull * kMiB);
+        in.rank0_headroom_bytes = 150ull * kMiB;
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 150ull * kMiB);
+
+        // Eager mode (--no-mmproj-lazy-gpu) on tight GPU: prefers streaming over OOM
+        in.lazy_gpu                = false;
+        in.rank0_headroom_bytes    = 400ull * kMiB;
+        in.existing_dyn_pool_bytes = 1535ull * kMiB;
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 280ull * kMiB);
+        in.rank0_headroom_bytes    = 120ull * kMiB;
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 0u);
+        in.existing_dyn_pool_bytes = 0u;
+        CHECK(compute_vision_dynamic_pool_extra_bytes(in) == 120ull * kMiB);
+    }
 }
 
 TEST_CASE("M1B Audit MEDIUM-2 & LOW-4: Decompression Bomb Guard, Zero-Decode Turn-2 Cache Hit & Vision/Dense Edge Coverage") {

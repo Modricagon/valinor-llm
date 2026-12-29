@@ -15,8 +15,13 @@ add_custom_command(
     DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_assets.cmake"
         "${_monitor_web_dir}/index.html"
+        "${_monitor_web_dir}/chat.html"
+        "${_monitor_web_dir}/stats.html"
+        "${_monitor_web_dir}/settings.html"
         "${_monitor_web_dir}/style.css"
-        "${_monitor_web_dir}/app.js"
+        "${_monitor_web_dir}/common.js"
+        "${_monitor_web_dir}/chat.js"
+        "${_monitor_web_dir}/favicon.svg"
     COMMENT "[Valinor] Embedding zero-npm monitor web assets"
     VERBATIM
 )

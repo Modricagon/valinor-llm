@@ -4,24 +4,36 @@ endif()
 
 set(TARGET valinor-launcher)
 
-# Stamp Git SHA and build timestamp for self-update tracking against versioned releases
+# Stamp Git SHA and UTC ISO-8601 build timestamp at BUILD time (not stale configure time)
+# so incremental local builds always carry their real commit SHA and build timestamp.
 find_package(Git QUIET)
-set(VALINOR_GIT_SHA_VAL "unknown")
+set(LAUNCHER_BUILD_META_H "${CMAKE_CURRENT_BINARY_DIR}/valinor-build-meta.h")
+set(_valinor_sha_override "")
 if (DEFINED VALINOR_GIT_SHA_OVERRIDE AND NOT "${VALINOR_GIT_SHA_OVERRIDE}" STREQUAL "")
-    set(VALINOR_GIT_SHA_VAL "${VALINOR_GIT_SHA_OVERRIDE}")
-elseif (GIT_FOUND)
-    execute_process(
-        COMMAND ${GIT_EXECUTABLE} rev-parse HEAD
-        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-        OUTPUT_VARIABLE _valinor_sha
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET
-    )
-    if (NOT "${_valinor_sha}" STREQUAL "")
-        set(VALINOR_GIT_SHA_VAL "${_valinor_sha}")
-    endif()
+    set(_valinor_sha_override "${VALINOR_GIT_SHA_OVERRIDE}")
 endif()
-string(TIMESTAMP VALINOR_BUILD_DATE_VAL "%Y-%m-%dT%H:%M:%SZ" UTC)
+set(_valinor_date_override "")
+if (DEFINED VALINOR_BUILD_DATE_OVERRIDE AND NOT "${VALINOR_BUILD_DATE_OVERRIDE}" STREQUAL "")
+    set(_valinor_date_override "${VALINOR_BUILD_DATE_OVERRIDE}")
+endif()
+set(_valinor_git_exe "")
+if (GIT_FOUND)
+    set(_valinor_git_exe "${GIT_EXECUTABLE}")
+endif()
+
+add_custom_target(valinor-launcher-build-meta ALL
+    BYPRODUCTS ${LAUNCHER_BUILD_META_H}
+    COMMAND ${CMAKE_COMMAND}
+        "-DVALINOR_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+        "-DVALINOR_META_HEADER=${LAUNCHER_BUILD_META_H}"
+        "-DVALINOR_GIT_SHA_OVERRIDE=${_valinor_sha_override}"
+        "-DVALINOR_BUILD_DATE_OVERRIDE=${_valinor_date_override}"
+        "-DGIT_EXECUTABLE=${_valinor_git_exe}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/stamp-build-meta.cmake"
+    COMMENT "Stamping Valinor Launcher build metadata (Git SHA & UTC timestamp)"
+    VERBATIM
+)
+set_source_files_properties(${LAUNCHER_BUILD_META_H} PROPERTIES GENERATED TRUE)
 
 # Embed Launcher Web UI assets (zero npm/Node)
 set(LAUNCHER_ASSETS_CPP "${CMAKE_CURRENT_BINARY_DIR}/launcher-assets.cpp")
@@ -57,6 +69,7 @@ set(LAUNCHER_SOURCES
     hw-monitor.h
     ${LAUNCHER_ASSETS_CPP}
     ${LAUNCHER_ASSETS_H}
+    ${LAUNCHER_BUILD_META_H}
 )
 
 if (WIN32)
@@ -75,7 +88,7 @@ else()
     add_executable(${TARGET} ${LAUNCHER_SOURCES})
 endif()
 
-add_dependencies(${TARGET} valinor-launcher-assets)
+add_dependencies(${TARGET} valinor-launcher-assets valinor-launcher-build-meta)
 install(TARGETS ${TARGET} RUNTIME)
 
 target_include_directories(${TARGET} PRIVATE
@@ -85,11 +98,6 @@ target_include_directories(${TARGET} PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/ggml/include
     ${PROJECT_SOURCE_DIR}/vendor
-)
-
-target_compile_definitions(${TARGET} PRIVATE
-    VALINOR_GIT_SHA="${VALINOR_GIT_SHA_VAL}"
-    VALINOR_BUILD_DATE="${VALINOR_BUILD_DATE_VAL}"
 )
 
 if (DEFINED CMAKE_HIP_COMPILER_ROCM_ROOT AND NOT "${CMAKE_HIP_COMPILER_ROCM_ROOT}" STREQUAL "")

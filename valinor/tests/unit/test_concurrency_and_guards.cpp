@@ -991,7 +991,8 @@ TEST_CASE("WP1B.3 Zone 1: Batched FA2 split helpers, BatchDecodeMailbox, Autopil
         CHECK(prom.find("valinor_quota_rejections_total 4") != std::string::npos);
 
         const auto snap = format_snapshot_json(m);
-        CHECK(snap["active_slots"] == 6u);
+        CHECK(snap["active_slots"].is_array());
+        CHECK(snap["active_slot_count"] == 6u);
         CHECK(snap["queued_requests"] == 3u);
         CHECK(snap["active_draft_n_max"] == 0u);
         CHECK(snap["batched_decode_steps_total"] == 42u);

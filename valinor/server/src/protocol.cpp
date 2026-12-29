@@ -150,15 +150,21 @@ core::Status parse_response_format_grammar(
 }
 
 nlohmann::json build_timings_json(const InferenceResult& res) {
+    const uint32_t uncached_prompt =
+        (res.prompt_tokens > res.prefix_cached_tokens)
+            ? (res.prompt_tokens - res.prefix_cached_tokens)
+            : 0u;
     const double prompt_per_sec =
-        (res.prompt_ms > 0.0) ? (static_cast<double>(res.prompt_tokens) * 1000.0 / res.prompt_ms) : 0.0;
+        (res.prompt_ms > 0.0 && uncached_prompt > 0u)
+            ? (static_cast<double>(uncached_prompt) * 1000.0 / res.prompt_ms)
+            : 0.0;
     const double pred_per_sec =
         (res.predicted_ms > 0.0) ? (static_cast<double>(res.completion_tokens) * 1000.0 / res.predicted_ms) : 0.0;
     const double pred_per_tok_ms =
         (res.completion_tokens > 0u) ? (res.predicted_ms / static_cast<double>(res.completion_tokens)) : 0.0;
     return nlohmann::json{
         {"cache_n",                res.prefix_cached_tokens},
-        {"prompt_n",               res.prompt_tokens},
+        {"prompt_n",               uncached_prompt},
         {"prompt_ms",              res.prompt_ms},
         {"prompt_per_second",      prompt_per_sec},
         {"predicted_n",            res.completion_tokens},
@@ -1288,18 +1294,28 @@ std::string format_prometheus_metrics(const ServerMetricsSnapshot& m) {
 }
 
 nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
-    nlohmann::json slots_arr = nlohmann::json::array();
+    nlohmann::json slots_arr        = nlohmann::json::array();
+    nlohmann::json active_slots_arr = nlohmann::json::array();
     for (const auto& s : m.slots) {
         const double progress = (s.prompt_tokens > 0u)
                                     ? std::min(1.0, static_cast<double>(s.prompt_processed) /
                                                         static_cast<double>(s.prompt_tokens))
                                     : 0.0;
+        const uint32_t new_total =
+            (s.prompt_tokens > s.prefix_cached_tokens)
+                ? (s.prompt_tokens - s.prefix_cached_tokens)
+                : 0u;
+        const uint32_t new_done =
+            (s.prompt_processed > s.prefix_cached_tokens)
+                ? (s.prompt_processed - s.prefix_cached_tokens)
+                : 0u;
         slots_arr.push_back(nlohmann::json{
             {"slot_id",          s.slot_id},
             {"state",            std::string(slot_phase_name(s.phase))},
             {"request_id",       s.request_id},
             {"api_key",          s.api_key_name},
             {"prompt_tokens",    s.prompt_tokens},
+            {"cached_tokens",    s.prefix_cached_tokens},
             {"prompt_processed", s.prompt_processed},
             {"prompt_progress",  progress},
             {"generated_tokens", s.generated_tokens},
@@ -1308,6 +1324,35 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
             {"tok_per_upd",      s.spec_tok_per_upd},
             {"vision",           s.has_vision},
         });
+        if (s.phase != SlotPhase::Idle) {
+            const bool is_dec = (s.phase == SlotPhase::Decode);
+            active_slots_arr.push_back(nlohmann::json{
+                {"slot",                  s.slot_id},
+                {"task",                  s.request_id},
+                {"phase",                 std::string(slot_phase_name(s.phase))},
+                {"t_start",               static_cast<double>(s.t_start_epoch_ms) / 1000.0},
+                {"elapsed_s",             s.elapsed_s},
+                {"cached",                s.prefix_cached_tokens},
+                {"new_done",              is_dec ? new_total : new_done},
+                {"new_done_est",          is_dec ? new_total : new_done},
+                {"chunk_end",             is_dec ? nlohmann::json(nullptr) : nlohmann::json(new_total)},
+                {"new_total",             new_total},
+                {"chunks_done",           is_dec ? 1u : 0u},
+                {"chunks_total",          1u},
+                {"prefill_rate",          s.prompt_tok_per_s > 0.0 ? nlohmann::json(s.prompt_tok_per_s) : nlohmann::json(nullptr)},
+                {"prefill_rate_measured", s.prompt_tok_per_s > 0.0},
+                {"decoded",               s.generated_tokens},
+                {"decode_rate",           (is_dec && s.decode_tok_per_s > 0.0) ? nlohmann::json(s.decode_tok_per_s) : nlohmann::json(nullptr)},
+                {"ttft_s",                s.ttft_s >= 0.0 ? nlohmann::json(s.ttft_s) : nlohmann::json(nullptr)},
+                {"has_vision",            s.has_vision || s.vision_images > 0u},
+                {"vision_images",         s.vision_images > 0u ? s.vision_images : (s.has_vision ? 1u : 0u)},
+                {"client",                s.client_ip.empty() ? nlohmann::json(nullptr) : nlohmann::json(s.client_ip)},
+                {"client_name",           nullptr},
+                {"via",                   s.client_via.empty() ? nlohmann::json(nullptr) : nlohmann::json(s.client_via)},
+                {"site",                  s.client_site.empty() ? nlohmann::json(nullptr) : nlohmann::json(s.client_site)},
+                {"country",               s.client_country.empty() ? nlohmann::json(nullptr) : nlohmann::json(s.client_country)},
+            });
+        }
     }
     nlohmann::json out{
         {"engine",                     "valinor-native"},
@@ -1320,7 +1365,8 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
         {"hot_swap_count",             m.hot_swap_count},
         {"idle_unload_count",          m.idle_unload_count},
         {"auto_reload_count",          m.auto_reload_count},
-        {"active_slots",               m.active_slots},
+        {"active_slots",               std::move(active_slots_arr)},
+        {"active_slot_count",          m.active_slots},
         {"queued_requests",            m.queued_requests},
         {"active_draft_n_max",         m.active_draft_n_max},
         {"decode_deadline_ms",         m.decode_deadline_ms},

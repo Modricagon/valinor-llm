@@ -418,6 +418,8 @@ public:
         return core::Status::Ok();
     }
 
+    virtual void release_dense_staging_leases() noexcept {}
+
     [[nodiscard]] virtual const ModelSpec& spec() const noexcept = 0;
     [[nodiscard]] virtual RunnerTelemetry  telemetry() const noexcept = 0;
     [[nodiscard]] virtual uint32_t         world_size() const noexcept { return 1u; }

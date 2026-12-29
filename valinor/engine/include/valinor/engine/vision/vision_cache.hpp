@@ -67,6 +67,7 @@ public:
         : max_bytes_(max_bytes) {}
 
     [[nodiscard]] std::shared_ptr<const CachedVisionEmbedding> lookup(const VisionCacheKey& key);
+    [[nodiscard]] bool contains(const VisionCacheKey& key) const noexcept;
 
     // Inserts or updates an entry, evicting LRU entries as needed to stay <= max_bytes_.
     // Returns true if stored in cache, false if disabled (budget == 0) or entry exceeds budget.

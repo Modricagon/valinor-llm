@@ -8,7 +8,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -183,21 +185,96 @@ bool is_loopback_origin(std::string_view origin) noexcept {
     return true;
 }
 
+bool is_same_host_origin(std::string_view origin, std::string_view host) noexcept {
+    if (host.empty()) {
+        return false;
+    }
+    if (origin.starts_with("http://")) {
+        origin.remove_prefix(7u);
+    } else if (origin.starts_with("https://")) {
+        origin.remove_prefix(8u);
+    } else {
+        return false;
+    }
+    const size_t slash = origin.find('/');
+    if (slash != std::string_view::npos) {
+        origin = origin.substr(0u, slash);
+    }
+    return origin == host;
+}
+
 bool is_mutating_control_path(std::string_view path) noexcept {
     return path == "/api/models/load" ||
            path == "/api/models/unload" ||
            path == "/api/bench/run" ||
            path == "/api/autotune/run" ||
+           path == "/api/settings" ||
            path == "/dev/reconfigure";
+}
+
+void attach_client_info(
+    const MonitorStore* monitor_store,
+    const httplib::Request& req,
+    InferenceRequest& ireq) {
+    const std::string fhost = req.get_header_value("X-Forwarded-Host");
+    const auto ci = monitor_store->resolve_client(
+        req.remote_addr,
+        req.get_header_value("CF-Connecting-IP"),
+        req.get_header_value("X-Forwarded-For"),
+        req.get_header_value("X-Real-IP"),
+        fhost.empty() ? req.get_header_value("Host") : fhost,
+        req.get_header_value("CF-IPCountry"));
+    ireq.client_ip      = ci.ip;
+    ireq.client_via     = ci.via;
+    ireq.client_site    = ci.site;
+    ireq.client_country = ci.country;
+}
+
+ServerMetricsSnapshot safe_metrics_snapshot(const ServerScheduler* scheduler) {
+    return (scheduler != nullptr) ? scheduler->metrics_snapshot() : ServerMetricsSnapshot{};
 }
 
 } // namespace
 
 struct ValinorHttpServer::Impl {
-    httplib::Server   server;
-    std::thread       listen_thread;
-    std::atomic<bool> bound{false};
-    std::atomic<bool> started_async{false};
+    httplib::Server               server;
+    std::unique_ptr<MonitorStore> owned_monitor;
+    std::thread                   listen_thread;
+    std::thread                   ticker_thread;
+    std::mutex                    stop_mu;
+    std::condition_variable       stop_cv;
+    std::atomic<bool>             stopping{false};
+    std::atomic<bool>             bound{false};
+    std::atomic<bool>             started_async{false};
+
+    void start_ticker(MonitorStore* ms, ServerScheduler* sched) {
+        std::lock_guard<std::mutex> lk(stop_mu);
+        stopping.store(false, std::memory_order_release);
+        if (!ticker_thread.joinable()) {
+            ticker_thread = std::thread([this, ms, sched]() {
+                while (!stopping.load(std::memory_order_acquire)) {
+                    ms->tick_sample(safe_metrics_snapshot(sched));
+                    std::unique_lock<std::mutex> wlk(stop_mu);
+                    (void)stop_cv.wait_for(wlk, std::chrono::milliseconds(1000), [this]() {
+                        return stopping.load(std::memory_order_acquire);
+                    });
+                }
+            });
+        }
+    }
+
+    void stop_ticker() {
+        std::thread th;
+        {
+            std::lock_guard<std::mutex> lk(stop_mu);
+            stopping.store(true, std::memory_order_release);
+            th = std::move(ticker_thread);
+        }
+        stop_cv.notify_all();
+        if (th.joinable()) {
+            th.join();
+        }
+    }
 };
 
 ValinorHttpServer::ValinorHttpServer(
@@ -205,13 +282,21 @@ ValinorHttpServer::ValinorHttpServer(
     ServerScheduler* scheduler,
     RuntimeConfigStore* runtime_config,
     ApiKeyStore* api_keys,
-    const core::IClock* clock)
+    const core::IClock* clock,
+    MonitorStore* monitor_store)
     : cfg_(std::move(cfg)),
       scheduler_(scheduler),
       runtime_config_(runtime_config),
       api_keys_(api_keys),
       clock_(clock),
+      monitor_store_(monitor_store),
       impl_(std::make_unique<Impl>()) {
+    if (monitor_store_ == nullptr) {
+        MonitorStoreConfig mcfg{};
+        mcfg.clock = clock_;
+        impl_->owned_monitor = std::make_unique<MonitorStore>(std::move(mcfg));
+        monitor_store_       = impl_->owned_monitor.get();
+    }
     const uint32_t pool_threads = std::max<uint32_t>(32u, cfg_.http_threads);
     impl_->server.new_task_queue = [pool_threads]() {
         return new httplib::ThreadPool(pool_threads);
@@ -228,7 +313,8 @@ ValinorHttpServer::ValinorHttpServer(
         const std::string origin = req.get_header_value("Origin");
         if (is_mutating_control_path(req.path)) {
             if (!origin.empty()) {
-                if (is_loopback_origin(origin)) {
+                if (is_loopback_origin(origin) ||
+                    (req.path == "/api/settings" && is_same_host_origin(origin, req.get_header_value("Host")))) {
                     res.set_header("Access-Control-Allow-Origin", origin);
                     res.set_header("Vary", "Origin");
                 } else if (req.method == "POST") {
@@ -271,24 +357,28 @@ void ValinorHttpServer::register_routes() {
     });
 
     // -----------------------------------------------------------------------
-    // Unified Zero-NPM Monitor Web UI (enabled by default; opt-out --no-webui)
+    // Classic Valinor Zero-NPM Web UI (enabled by default; opt-out --no-webui)
     // -----------------------------------------------------------------------
     if (cfg_.enable_webui) {
-        srv.Get("/", [](const httplib::Request&, httplib::Response& res) {
-            const auto html = monitor::index_html();
-            res.status = 200;
-            res.set_content(html.data(), html.size(), "text/html; charset=utf-8");
-        });
-        srv.Get("/monitor/app.js", [](const httplib::Request&, httplib::Response& res) {
-            const auto js = monitor::app_js();
-            res.status = 200;
-            res.set_content(js.data(), js.size(), "application/javascript; charset=utf-8");
-        });
-        srv.Get("/monitor/style.css", [](const httplib::Request&, httplib::Response& res) {
-            const auto css = monitor::style_css();
-            res.status = 200;
-            res.set_content(css.data(), css.size(), "text/css; charset=utf-8");
-        });
+        auto serve_asset = [&](const char* path, std::string_view (*getter)() noexcept, const char* ctype) {
+            srv.Get(path, [getter, ctype](const httplib::Request&, httplib::Response& res) {
+                const auto body = getter();
+                res.status      = 200;
+                res.set_content(body.data(), body.size(), ctype);
+            });
+        };
+        serve_asset("/",              &monitor::index_html,    "text/html; charset=utf-8");
+        serve_asset("/index.html",    &monitor::index_html,    "text/html; charset=utf-8");
+        serve_asset("/chat",          &monitor::chat_html,     "text/html; charset=utf-8");
+        serve_asset("/chat.html",     &monitor::chat_html,     "text/html; charset=utf-8");
+        serve_asset("/stats",         &monitor::stats_html,    "text/html; charset=utf-8");
+        serve_asset("/stats.html",    &monitor::stats_html,    "text/html; charset=utf-8");
+        serve_asset("/settings",      &monitor::settings_html, "text/html; charset=utf-8");
+        serve_asset("/settings.html", &monitor::settings_html, "text/html; charset=utf-8");
+        serve_asset("/style.css",     &monitor::style_css,     "text/css; charset=utf-8");
+        serve_asset("/common.js",     &monitor::common_js,     "application/javascript; charset=utf-8");
+        serve_asset("/chat.js",       &monitor::chat_js,       "application/javascript; charset=utf-8");
+        serve_asset("/favicon.svg",   &monitor::favicon_svg,   "image/svg+xml");
     }
 
     // -----------------------------------------------------------------------
@@ -388,15 +478,136 @@ void ValinorHttpServer::register_routes() {
     });
 
     // -----------------------------------------------------------------------
-    // Control Plane: GET /api/snapshot (Launcher / Monitor live slot state)
+    // Control Plane: Classic Monitor & Live Telemetry APIs
     // -----------------------------------------------------------------------
+    srv.Get("/api/health", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        const bool loaded = scheduler_ != nullptr && scheduler_->is_model_loaded();
+        set_json_response(res, 200, nlohmann::json{
+            {"status",           "ok"},
+            {"engine",           "valinor-native"},
+            {"server",           loaded ? "up" : "idle"},
+            {"model_loaded",     loaded},
+            {"disk_persistence", monitor_store_->disk_persistence_enabled()},
+        });
+    });
+
     srv.Get("/api/snapshot", [this](const httplib::Request& req, httplib::Response& res) {
         AuthResult auth{};
         if (!check_auth(api_keys_, req, res, auth)) {
             return;
         }
-        const auto snap = scheduler_ ? scheduler_->metrics_snapshot() : ServerMetricsSnapshot{};
-        set_json_response(res, 200, format_snapshot_json(snap));
+        const auto snap      = safe_metrics_snapshot(scheduler_);
+        const bool with_hist = req.has_param("history");
+        set_json_response(res, 200, monitor_store_->build_snapshot(snap, with_hist));
+    });
+
+    srv.Get("/api/stream", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        set_sse_headers(res);
+        struct StreamCtx {
+            bool     sent_init   = false;
+            uint32_t last_window = 0u;
+        };
+        auto ctx = std::make_shared<StreamCtx>();
+        res.set_chunked_content_provider(
+            "text/event-stream; charset=utf-8",
+            [this, ctx](size_t, httplib::DataSink& sink) -> bool {
+                if (impl_->stopping.load(std::memory_order_acquire) || !sink.is_writable()) {
+                    sink.done();
+                    return false;
+                }
+                if (!ctx->sent_init) {
+                    ctx->sent_init   = true;
+                    ctx->last_window = monitor_store_->live_window_seconds();
+                    const auto snap  = safe_metrics_snapshot(scheduler_);
+                    return write_sse(sink, format_sse_event("init", monitor_store_->build_snapshot(snap, true)));
+                }
+
+                const bool busy   = scheduler_ != nullptr && scheduler_->is_busy();
+                const int wait_ms = std::max(100, static_cast<int>(monitor_store_->stream_interval_sec(busy) * 1000.0));
+                {
+                    std::unique_lock<std::mutex> lk(impl_->stop_mu);
+                    (void)impl_->stop_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [this]() {
+                        return impl_->stopping.load(std::memory_order_acquire);
+                    });
+                }
+                if (impl_->stopping.load(std::memory_order_acquire) || !sink.is_writable()) {
+                    sink.done();
+                    return false;
+                }
+                const uint32_t cur_win = monitor_store_->live_window_seconds();
+                const bool need_hist   = (cur_win != ctx->last_window);
+                ctx->last_window       = cur_win;
+                const auto snap        = safe_metrics_snapshot(scheduler_);
+                return write_sse(
+                    sink,
+                    format_sse_event(need_hist ? "init" : "snapshot", monitor_store_->build_snapshot(snap, need_hist)));
+            });
+    });
+
+    srv.Get("/api/requests", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        int    limit  = 50;
+        double before = -1.0;
+        if (req.has_param("limit")) {
+            try { limit = std::stoi(req.get_param_value("limit")); } catch (...) {}
+        }
+        if (req.has_param("before")) {
+            try { before = std::stod(req.get_param_value("before")); } catch (...) {}
+        }
+        set_json_response(res, 200, monitor_store_->get_requests(limit, before));
+    });
+
+    srv.Get("/api/summary", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        set_json_response(res, 200, monitor_store_->get_summary());
+    });
+
+    srv.Get("/api/stats", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        const std::string range = req.has_param("range") ? req.get_param_value("range") : std::string("7d");
+        set_json_response(res, 200, monitor_store_->get_stats(range));
+    });
+
+    srv.Get("/api/settings", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        set_json_response(res, 200, monitor_store_->get_settings(safe_metrics_snapshot(scheduler_)));
+    });
+
+    srv.Post("/api/settings", [this](const httplib::Request& req, httplib::Response& res) {
+        AuthResult auth{};
+        if (!check_auth(api_keys_, req, res, auth)) {
+            return;
+        }
+        nlohmann::json body;
+        if (!parse_json_body(req, res, body)) {
+            return;
+        }
+        auto upd = monitor_store_->update_settings(body, safe_metrics_snapshot(scheduler_));
+        if (!upd.ok()) {
+            set_json_response(res, 400, nlohmann::json{{"error", upd.status().message}});
+            return;
+        }
+        set_json_response(res, 200, upd.value());
     });
 
     // -----------------------------------------------------------------------
@@ -653,6 +864,7 @@ void ValinorHttpServer::register_routes() {
         auto ireq         = std::move(parsed.value());
         ireq.api_key_name = auth.key_name;
         ireq.priority     = auth.quota.priority;
+        attach_client_info(monitor_store_, req, ireq);
         bool quota_ok     = true;
         const uint64_t quota_est = quota_estimate_for_max_tokens(ireq.max_tokens);
         auto lease        = check_and_acquire_quota(api_keys_, auth, quota_est, res, quota_ok);
@@ -755,6 +967,7 @@ void ValinorHttpServer::register_routes() {
         auto ireq         = std::move(parsed.value());
         ireq.api_key_name = auth.key_name;
         ireq.priority     = auth.quota.priority;
+        attach_client_info(monitor_store_, req, ireq);
         bool quota_ok     = true;
         const uint64_t quota_est = quota_estimate_for_max_tokens(ireq.max_tokens);
         auto lease        = check_and_acquire_quota(api_keys_, auth, quota_est, res, quota_ok);
@@ -885,6 +1098,7 @@ void ValinorHttpServer::register_routes() {
         auto ireq         = std::move(parsed.value());
         ireq.api_key_name = auth.key_name;
         ireq.priority     = auth.quota.priority;
+        attach_client_info(monitor_store_, req, ireq);
         bool quota_ok     = true;
         const uint64_t quota_est = quota_estimate_for_max_tokens(ireq.max_tokens);
         auto lease        = check_and_acquire_quota(api_keys_, auth, quota_est, res, quota_ok);
@@ -1114,6 +1328,7 @@ void ValinorHttpServer::register_routes() {
         auto ireq         = std::move(parsed.value());
         ireq.api_key_name = auth.key_name;
         ireq.priority     = auth.quota.priority;
+        attach_client_info(monitor_store_, req, ireq);
         bool quota_ok     = true;
         const uint64_t quota_est = quota_estimate_for_max_tokens(ireq.max_tokens);
         auto lease        = check_and_acquire_quota(api_keys_, auth, quota_est, res, quota_ok);
@@ -1259,6 +1474,7 @@ core::Result<int> ValinorHttpServer::start_async() {
         return port_res.status();
     }
     if (!impl_->started_async.exchange(true, std::memory_order_acq_rel)) {
+        impl_->start_ticker(monitor_store_, scheduler_);
         impl_->listen_thread = std::thread([this]() {
             (void)impl_->server.listen_after_bind();
         });
@@ -1275,7 +1491,10 @@ core::Status ValinorHttpServer::run_blocking() {
     if (!port_res.ok()) {
         return port_res.status();
     }
-    if (!impl_->server.listen_after_bind()) {
+    impl_->start_ticker(monitor_store_, scheduler_);
+    const bool ok = impl_->server.listen_after_bind();
+    impl_->stop_ticker();
+    if (!ok) {
         return core::Status::Error(core::ErrorCode::IoError, "HTTP server listen loop terminated with error");
     }
     return core::Status::Ok();
@@ -1285,10 +1504,13 @@ void ValinorHttpServer::stop() {
     if (!impl_) {
         return;
     }
+    impl_->stopping.store(true, std::memory_order_release);
+    impl_->stop_cv.notify_all();
     impl_->server.stop();
     if (impl_->listen_thread.joinable()) {
         impl_->listen_thread.join();
     }
+    impl_->stop_ticker();
     impl_->started_async.store(false, std::memory_order_release);
     impl_->bound.store(false, std::memory_order_release);
 }

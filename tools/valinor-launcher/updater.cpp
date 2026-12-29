@@ -26,6 +26,12 @@
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
+#if defined(__has_include)
+#if __has_include("valinor-build-meta.h")
+#include "valinor-build-meta.h"
+#endif
+#endif
+
 #ifndef VALINOR_GIT_SHA
 #define VALINOR_GIT_SHA "unknown"
 #endif
@@ -34,6 +40,47 @@ using json = nlohmann::json;
 #endif
 
 namespace {
+
+static std::string trim_ascii(const std::string & s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace((unsigned char) s[a])) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace((unsigned char) s[b - 1])) --b;
+    return s.substr(a, b - a);
+}
+
+static bool parse_digits(const std::string & s, size_t pos, size_t len, int & out) {
+    if (pos + len > s.size()) return false;
+    int v = 0;
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = (unsigned char) s[pos + i];
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (int) (c - '0');
+    }
+    out = v;
+    return true;
+}
+
+static bool is_leap_year(int y) {
+    return (y % 4 == 0) && (y % 100 != 0 || y % 400 == 0);
+}
+
+static int days_in_month(int y, int m) {
+    static const int k_days[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (m < 1 || m > 12) return 0;
+    if (m == 2 && is_leap_year(y)) return 29;
+    return k_days[m - 1];
+}
+
+// Howard Hinnant's civil-to-days UTC formula: days since 1970-01-01 (no locale/TZ/mktime).
+static int64_t utc_days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= (m <= 2u) ? 1 : 0;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const uint64_t yoe = (uint64_t) (y - era * 400);
+    const uint64_t doy = (153u * (m + (m > 2u ? (unsigned) -3 : 9u)) + 2u) / 5u + d - 1u;
+    const uint64_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return era * 146097 + (int64_t) doe - 719468;
+}
 
 static std::string to_lower_hex(std::string s) {
     for (char & c : s) c = (char) std::tolower((unsigned char) c);
@@ -101,6 +148,105 @@ std::string valinor_build_git_short_sha() {
 
 std::string valinor_build_date() {
     return VALINOR_BUILD_DATE;
+}
+
+bool valinor_parse_utc_timestamp(const std::string & iso, int64_t & out_epoch_s) {
+    const std::string s = trim_ascii(iso);
+    if (s.size() < 10) return false;
+
+    int year = 0, month = 0, day = 0;
+    if (!parse_digits(s, 0, 4, year) || s[4] != '-' ||
+        !parse_digits(s, 5, 2, month) || s[7] != '-' ||
+        !parse_digits(s, 8, 2, day)) {
+        return false;
+    }
+    if (year < 1970 || year > 9999 || month < 1 || month > 12) return false;
+    const int dim = days_in_month(year, month);
+    if (day < 1 || day > dim) return false;
+
+    int hour = 0, minute = 0, second = 0;
+    int64_t tz_offset_s = 0;
+
+    if (s.size() > 10) {
+        const char sep = s[10];
+        if (sep != 'T' && sep != 't' && sep != ' ') return false;
+        if (s.size() < 19) return false;
+        if (!parse_digits(s, 11, 2, hour) || s[13] != ':' ||
+            !parse_digits(s, 14, 2, minute) || s[16] != ':' ||
+            !parse_digits(s, 17, 2, second)) {
+            return false;
+        }
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+            return false;
+        }
+
+        size_t pos = 19;
+        // Optional fractional seconds (e.g. ".123456")
+        if (pos < s.size() && s[pos] == '.') {
+            ++pos;
+            size_t frac_start = pos;
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+                ++pos;
+            }
+            if (pos == frac_start) return false;
+        }
+
+        // Optional timezone suffix: 'Z'/'z' or '+HH:MM'/'-HH:MM'/'±HHMM'
+        if (pos < s.size()) {
+            const char tz = s[pos];
+            if (tz == 'Z' || tz == 'z') {
+                if (pos + 1 != s.size()) return false;
+            } else if (tz == '+' || tz == '-') {
+                const int sign = (tz == '+') ? 1 : -1;
+                ++pos;
+                int tz_h = 0, tz_m = 0;
+                if (pos + 5 == s.size() && s[pos + 2] == ':') {
+                    if (!parse_digits(s, pos, 2, tz_h) || !parse_digits(s, pos + 3, 2, tz_m)) {
+                        return false;
+                    }
+                } else if (pos + 4 == s.size()) {
+                    if (!parse_digits(s, pos, 2, tz_h) || !parse_digits(s, pos + 2, 2, tz_m)) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+                if (tz_h < 0 || tz_h > 23 || tz_m < 0 || tz_m > 59) return false;
+                tz_offset_s = (int64_t) sign * ((int64_t) tz_h * 3600 + (int64_t) tz_m * 60);
+            } else {
+                return false;
+            }
+        }
+    }
+
+    const int64_t days = utc_days_from_civil((int64_t) year, (unsigned) month, (unsigned) day);
+    out_epoch_s = days * 86400LL + (int64_t) hour * 3600LL + (int64_t) minute * 60LL + (int64_t) second - tz_offset_s;
+    return true;
+}
+
+bool valinor_is_remote_release_newer(
+    const std::string & current_commit,
+    const std::string & current_date,
+    const std::string & remote_commit,
+    const std::string & remote_built_at) {
+    const std::string rem = to_lower_hex(trim_ascii(remote_commit));
+    if (rem.empty()) {
+        return false;
+    }
+    const std::string cur = to_lower_hex(trim_ascii(current_commit));
+    if (!cur.empty() && cur != "unknown" &&
+        (cur == rem || rem.rfind(cur, 0) == 0 || cur.rfind(rem, 0) == 0)) {
+        return false;
+    }
+    int64_t cur_epoch = 0;
+    int64_t rem_epoch = 0;
+    if (valinor_parse_utc_timestamp(current_date, cur_epoch) &&
+        valinor_parse_utc_timestamp(remote_built_at, rem_epoch)) {
+        if (rem_epoch <= cur_epoch) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string valinor_platform_asset_key() {
@@ -296,12 +442,10 @@ ValinorUpdateInfo valinor_check_for_update(const std::string & repo) {
             return info;
         }
 
-        const std::string cur = to_lower_hex(info.current_commit);
-        const std::string rem = to_lower_hex(info.remote_commit);
-        if (!rem.empty() && !info.asset_url.empty()) {
-            const bool same = (!cur.empty() && cur != "unknown" &&
-                               (cur == rem || rem.rfind(cur, 0) == 0 || cur.rfind(rem, 0) == 0));
-            info.update_available = !same;
+        if (!info.asset_url.empty()) {
+            info.update_available = valinor_is_remote_release_newer(
+                info.current_commit, info.current_date,
+                info.remote_commit, info.remote_built_at);
         }
     } catch (const std::exception & e) {
         info.error = std::string("Invalid manifest.json: ") + e.what();

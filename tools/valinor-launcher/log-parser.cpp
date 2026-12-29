@@ -76,6 +76,22 @@ static bool extract_int_after(const std::string & s, const char * needle, int & 
     return true;
 }
 
+static std::string normalize_listening_url(std::string url) {
+    auto replace_prefix = [&](const char * from, const char * to) {
+        const size_t n = std::strlen(from);
+        if (url.rfind(from, 0) == 0) {
+            url.replace(0, n, to);
+        }
+    };
+    replace_prefix("http://0.0.0.0:",  "http://127.0.0.1:");
+    replace_prefix("http://[::]:",     "http://127.0.0.1:");
+    replace_prefix("http://:::",       "http://127.0.0.1:");
+    replace_prefix("https://0.0.0.0:", "https://127.0.0.1:");
+    replace_prefix("https://[::]:",    "https://127.0.0.1:");
+    replace_prefix("https://:::",      "https://127.0.0.1:");
+    return url;
+}
+
 } // namespace
 
 const char * valinor_phase_label(ValinorServerPhase phase) {
@@ -190,24 +206,34 @@ bool ValinorLogState::feed_line(const std::string & line, const std::string & hh
         const size_t url_start = line.find("http", listen_pos);
         if (url_start != std::string::npos) {
             size_t url_end = line.find_first_of(" \r\n\t", url_start);
-            listening_url = line.substr(url_start, url_end == std::string::npos ? std::string::npos : url_end - url_start);
+            listening_url = normalize_listening_url(
+                line.substr(url_start, url_end == std::string::npos ? std::string::npos : url_end - url_start));
         }
         if (phase == ValinorServerPhase::LOADING || phase == ValinorServerPhase::STOPPED) {
             phase = ValinorServerPhase::READY;
         }
         changed = true;
-    } else if (line.find("llama_server: model loaded") != std::string::npos) {
+    } else if (line.find("llama_server: model loaded") != std::string::npos ||
+               (line.find("model loaded") != std::string::npos &&
+                line.find("not loaded") == std::string::npos &&
+                line.find("failed") == std::string::npos &&
+                line.find("error") == std::string::npos)) {
         if (phase == ValinorServerPhase::LOADING) {
             phase = ValinorServerPhase::READY;
             changed = true;
         }
     }
 
-    // 2. Fatal errors
+    // 2. Fatal errors (both Classic llama-server and Native valinor-server)
     if (line.find("exiting due to") != std::string::npos ||
         line.find("failed to load model") != std::string::npos ||
         line.find("model load failed") != std::string::npos ||
         line.find("bind failed") != std::string::npos ||
+        line.find("failed to bind") != std::string::npos ||
+        line.find("OutOfMemory") != std::string::npos ||
+        line.find("out of memory") != std::string::npos ||
+        line.find("stopped with error:") != std::string::npos ||
+        line.find("failed loading --api-key-file") != std::string::npos ||
         line.find("error: ") != std::string::npos) {
         last_error = line;
         changed = true;

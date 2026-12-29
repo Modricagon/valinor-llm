@@ -52,6 +52,11 @@ std::shared_ptr<const CachedVisionEmbedding> VisionEmbeddingCache::lookup(const 
     return it->second->value;
 }
 
+bool VisionEmbeddingCache::contains(const VisionCacheKey& key) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return max_bytes_ > 0u && index_.find(key) != index_.end();
+}
+
 bool VisionEmbeddingCache::insert(
     const VisionCacheKey& key,
     std::shared_ptr<const CachedVisionEmbedding> entry) {

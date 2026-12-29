@@ -770,6 +770,8 @@ TEST_CASE("WP1B.3 Layer 4 GPU E2E: Live --parallel 8 Multi-Slot HTTP/SSE Server 
     CHECK(snap->status == 200);
     const auto sj = nlohmann::json::parse(snap->body);
     CHECK(sj["slots"].size() == 8u);
+    CHECK(sj["active_slots"].is_array());
+    CHECK(sj["active_slot_count"].is_number_unsigned());
 
     auto met = cli.Get("/metrics");
     REQUIRE(met != nullptr);

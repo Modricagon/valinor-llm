@@ -653,6 +653,262 @@ void launcher_config_apply_patch(LauncherConfig & c, const json & j) {
     c.topology = std::clamp(c.topology, 0, 3);
 }
 
+std::string valinor_normalize_probe_host(const std::string & host) {
+    const std::string h = trim_copy(host);
+    if (h.empty() || h == "0.0.0.0" || h == "::" || h == "[::]" || h == "*") {
+        return "127.0.0.1";
+    }
+    return h;
+}
+
+static std::string format_probe_http_url(const std::string & host, int port) {
+    const std::string h = valinor_normalize_probe_host(host);
+    if (h.find(':') != std::string::npos && h.front() != '[') {
+        return "http://[" + h + "]:" + std::to_string(port);
+    }
+    return "http://" + h + ":" + std::to_string(port);
+}
+
+bool valinor_apply_health_json(
+    const nlohmann::json & hj,
+    const std::string & probe_host,
+    int probe_port,
+    ValinorLogState & log_state,
+    std::string & active_engine,
+    bool & active_model_loaded) {
+    if (!hj.is_object()) {
+        return false;
+    }
+
+    const std::string eng = (hj.contains("engine") && hj["engine"].is_string())
+        ? hj["engine"].get<std::string>() : "";
+    if (!eng.empty()) {
+        active_engine = eng;
+    } else if (active_engine.empty()) {
+        active_engine = (log_state.detected_engine == "valinor-native") ? "valinor-native" : "classic";
+    }
+
+    bool has_model_loaded = false;
+    bool model_loaded_val = true;
+    if (hj.contains("model_loaded") && hj["model_loaded"].is_boolean()) {
+        has_model_loaded = true;
+        model_loaded_val = hj["model_loaded"].get<bool>();
+    } else if (hj.contains("loaded") && hj["loaded"].is_boolean()) {
+        has_model_loaded = true;
+        model_loaded_val = hj["loaded"].get<bool>();
+    }
+
+    const std::string st = (hj.contains("status") && hj["status"].is_string())
+        ? hj["status"].get<std::string>() : "";
+
+    if (st == "ok" && model_loaded_val) {
+        active_model_loaded = true;
+        if (log_state.listening_url.empty() && probe_port > 0) {
+            log_state.listening_url = format_probe_http_url(probe_host, probe_port);
+        }
+        if (log_state.phase == ValinorServerPhase::LOADING ||
+            log_state.phase == ValinorServerPhase::STOPPED) {
+            log_state.phase = ValinorServerPhase::READY;
+        }
+        return true;
+    }
+
+    if (has_model_loaded && !model_loaded_val) {
+        active_model_loaded = false;
+    }
+    return false;
+}
+
+bool valinor_apply_snapshot_json(
+    const nlohmann::json & snap,
+    const std::string & probe_host,
+    int probe_port,
+    ValinorLogState & log_state,
+    std::string & active_engine,
+    int & active_loop_count,
+    bool & active_model_loaded) {
+    if (!snap.is_object()) {
+        return false;
+    }
+
+    if (snap.contains("engine") && snap["engine"].is_string()) {
+        active_engine = snap["engine"].get<std::string>();
+    }
+    if (snap.contains("loop_count") && snap["loop_count"].is_number_integer()) {
+        active_loop_count = std::max(1, snap["loop_count"].get<int>());
+    }
+    if (snap.contains("model_loaded") && snap["model_loaded"].is_boolean()) {
+        active_model_loaded = snap["model_loaded"].get<bool>();
+    } else if (snap.contains("loaded") && snap["loaded"].is_boolean()) {
+        active_model_loaded = snap["loaded"].get<bool>();
+    }
+
+    auto ensure_listening_url = [&]() {
+        if (log_state.listening_url.empty() && probe_port > 0) {
+            log_state.listening_url = format_probe_http_url(probe_host, probe_port);
+        }
+    };
+
+    if (snap.contains("slots") && snap["slots"].is_array()) {
+        // Valinor Native (and Unified Native+Classic) /api/snapshot slot format
+        bool any_dec = false, any_pre = false;
+        double best_pp = 0.0, best_tg = 0.0, best_prog = 0.0;
+        int best_gen = 0, best_ptok = 0;
+        for (const auto & slot_j : snap["slots"]) {
+            if (!slot_j.is_object()) continue;
+            const std::string st = slot_j.value("state", "idle");
+            if (st == "decode") {
+                any_dec = true;
+                best_tg  = std::max(best_tg,  slot_j.value("decode_tok_per_s", 0.0));
+                best_gen = std::max(best_gen, slot_j.value("generated_tokens", 0));
+            } else if (st == "prefill") {
+                any_pre = true;
+                best_pp   = std::max(best_pp,   slot_j.value("prompt_tok_per_s", 0.0));
+                best_ptok = std::max(best_ptok, slot_j.value("prompt_processed", 0));
+                best_prog = std::max(best_prog, slot_j.value("prompt_progress", 0.0));
+            }
+        }
+        if (any_dec) {
+            ensure_listening_url();
+            log_state.phase      = ValinorServerPhase::DECODING;
+            log_state.is_live_tg = true;
+            log_state.is_live_pp = false;
+            if (best_tg > 0.0) log_state.current_tg_tps = best_tg;
+            if (best_gen > 0)  log_state.live_gen_tokens = best_gen;
+        } else if (any_pre) {
+            ensure_listening_url();
+            log_state.phase      = ValinorServerPhase::PREFILLING;
+            log_state.is_live_pp = true;
+            log_state.is_live_tg = false;
+            if (best_pp > 0.0)   log_state.current_pp_tps = best_pp;
+            if (best_ptok > 0)   log_state.live_prompt_tokens = best_ptok;
+            if (best_prog > 0.0) log_state.live_prompt_progress = best_prog;
+        } else if (log_state.phase == ValinorServerPhase::DECODING ||
+                   log_state.phase == ValinorServerPhase::PREFILLING ||
+                   (active_model_loaded &&
+                    (log_state.phase == ValinorServerPhase::LOADING ||
+                     log_state.phase == ValinorServerPhase::STOPPED))) {
+            ensure_listening_url();
+            log_state.phase      = ValinorServerPhase::READY;
+            log_state.is_live_pp = false;
+            log_state.is_live_tg = false;
+        }
+    } else if (snap.contains("active_slots") && snap["active_slots"].is_array()) {
+        if (!log_state.active_requests.empty()) {
+            bool any_dec = false;
+            double best_pp = 0.0, best_tg = 0.0;
+            int best_gen = 0, best_ptok = 0;
+            double best_prog = 0.0;
+            for (const auto & slot_j : snap["active_slots"]) {
+                if (!slot_j.is_object()) continue;
+                const int tid = slot_j.value("task", -1);
+                const int sid = slot_j.value("slot", -1);
+                ValinorActiveRequest * target = nullptr;
+                for (auto & ar : log_state.active_requests) {
+                    if (tid >= 0 && ar.task_id == tid) { target = &ar; break; }
+                }
+                if (!target && sid >= 0) {
+                    for (auto & ar : log_state.active_requests) {
+                        if (ar.slot_id == sid) { target = &ar; break; }
+                    }
+                }
+                if (!target && log_state.active_requests.size() == 1) {
+                    target = &log_state.active_requests.front();
+                }
+                if (!target) continue; // never resurrect a request already released in logs
+
+                const std::string ph = slot_j.value("phase", "");
+                if (ph == "prefill" || ph == "decode") {
+                    target->phase = ph;
+                }
+                const bool is_pre = (target->phase == "prefill");
+                const int new_total = (slot_j.contains("new_total") && slot_j["new_total"].is_number_integer())
+                    ? slot_j["new_total"].get<int>() : 0;
+                const int new_done_est = (slot_j.contains("new_done_est") && slot_j["new_done_est"].is_number_integer())
+                    ? slot_j["new_done_est"].get<int>() : 0;
+                const int new_done = (slot_j.contains("new_done") && slot_j["new_done"].is_number_integer())
+                    ? slot_j["new_done"].get<int>() : 0;
+                const int chunk_end = (slot_j.contains("chunk_end") && slot_j["chunk_end"].is_number_integer())
+                    ? slot_j["chunk_end"].get<int>() : 0;
+                if (new_total > 0) {
+                    target->prompt_total = new_total;
+                } else if (chunk_end > target->prompt_total) {
+                    target->prompt_total = chunk_end;
+                }
+                if (is_pre) {
+                    const int done = new_done_est > 0 ? new_done_est : new_done;
+                    if (done > 0) target->prompt_tokens = done;
+                    if (target->prompt_total > 0) {
+                        target->prompt_progress = std::min(1.0, (double) target->prompt_tokens / (double) target->prompt_total);
+                    }
+                } else {
+                    const int ptok = new_total > 0 ? new_total : (new_done > 0 ? new_done : target->prompt_tokens);
+                    if (ptok > 0) target->prompt_tokens = ptok;
+                    target->prompt_progress = 1.0;
+                }
+                if (slot_j.contains("prefill_rate") && slot_j["prefill_rate"].is_number()) {
+                    const double pr = slot_j["prefill_rate"].get<double>();
+                    if (pr > 0.0) {
+                        target->pp_tps     = pr;
+                        target->pp_tps_est = !slot_j.value("prefill_rate_measured", false);
+                    }
+                }
+                if (slot_j.contains("decoded") && slot_j["decoded"].is_number_integer()) {
+                    target->gen_tokens = std::max(0, slot_j["decoded"].get<int>());
+                }
+                if (slot_j.contains("decode_rate") && slot_j["decode_rate"].is_number()) {
+                    const double dr = slot_j["decode_rate"].get<double>();
+                    if (dr > 0.0) target->tg_tps = dr;
+                }
+                if (slot_j.contains("elapsed_s") && slot_j["elapsed_s"].is_number()) {
+                    const double el = slot_j["elapsed_s"].get<double>();
+                    if (el > 0.0) target->elapsed_ms = el * 1000.0;
+                }
+                const int vis_n = slot_j.value("vision_images", 0);
+                if (vis_n > 0) {
+                    target->has_vision    = true;
+                    target->vision_images = vis_n;
+                }
+                if (!is_pre) {
+                    any_dec = true;
+                    if (target->tg_tps > best_tg) best_tg = target->tg_tps;
+                    if (target->gen_tokens > best_gen) best_gen = target->gen_tokens;
+                } else {
+                    if (target->pp_tps > best_pp) best_pp = target->pp_tps;
+                    if (target->prompt_tokens > best_ptok) best_ptok = target->prompt_tokens;
+                    if (target->prompt_progress > best_prog) best_prog = target->prompt_progress;
+                }
+            }
+            log_state.phase      = any_dec ? ValinorServerPhase::DECODING : ValinorServerPhase::PREFILLING;
+            log_state.is_live_tg = any_dec;
+            log_state.is_live_pp = !any_dec;
+            if (any_dec) {
+                if (best_tg > 0.0) log_state.current_tg_tps = best_tg;
+                if (best_gen > 0)  log_state.live_gen_tokens = best_gen;
+            } else {
+                if (best_pp > 0.0)   log_state.current_pp_tps = best_pp;
+                if (best_ptok > 0)   log_state.live_prompt_tokens = best_ptok;
+                if (best_prog > 0.0) log_state.live_prompt_progress = best_prog;
+            }
+        } else if (active_model_loaded && snap["active_slots"].empty() &&
+                   (log_state.phase == ValinorServerPhase::LOADING ||
+                    log_state.phase == ValinorServerPhase::STOPPED)) {
+            ensure_listening_url();
+            log_state.phase      = ValinorServerPhase::READY;
+            log_state.is_live_pp = false;
+            log_state.is_live_tg = false;
+        }
+    } else if (active_model_loaded &&
+               (log_state.phase == ValinorServerPhase::LOADING ||
+                log_state.phase == ValinorServerPhase::STOPPED)) {
+        ensure_listening_url();
+        log_state.phase      = ValinorServerPhase::READY;
+        log_state.is_live_pp = false;
+        log_state.is_live_tg = false;
+    }
+    return true;
+}
+
 // ============================================================================
 // ValinorLauncherCore Lifecycle
 // ============================================================================
@@ -765,21 +1021,25 @@ void ValinorLauncherCore::telemetry_loop() {
             push_hist(hist_disk_w_, sample.has_disk ? sample.disk_write_bps / 1e6 : 0.0);
         }
 
-        // Poll /health & /api/snapshot while running to confirm active engine
-        // ("valinor-native" vs "classic") and enrich active in-progress slot telemetry.
+        // Always poll /health at 1 Hz while running (never gated on stdout logs, which
+        // may be pipe-buffered on Windows) and /api/snapshot for engine + live slot telemetry.
         std::string snap_host;
         int         snap_port = 0;
         std::string snap_key;
+        uint64_t    probe_gen = 0;
         bool        want_health_probe = false;
         bool        want_snap_poll    = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (server_running_.load() && has_launched_cfg_ && !log_state_.listening_url.empty()) {
-                snap_host         = launched_cfg_.host;
+            if (server_running_.load() && has_launched_cfg_) {
+                snap_host         = valinor_normalize_probe_host(launched_cfg_.host);
                 snap_port         = launched_cfg_.port;
                 snap_key          = launched_internal_api_key_;
-                want_health_probe = active_engine_.empty();
-                want_snap_poll    = !log_state_.active_requests.empty() || launched_engine_ == "valinor-native";
+                probe_gen         = launch_generation_;
+                want_health_probe = true;
+                want_snap_poll    = !log_state_.active_requests.empty() ||
+                                    launched_engine_ == "valinor-native" ||
+                                    active_engine_ == "valinor-native";
             }
         }
         if (snap_port > 0 && !stop_bg_.load()) {
@@ -787,179 +1047,32 @@ void ValinorLauncherCore::telemetry_loop() {
             if (!snap_key.empty()) {
                 hdrs["Authorization"] = "Bearer " + snap_key;
             }
+            int health_status = 0;
             if (want_health_probe) {
                 auto hres = valinor_local_http_request("GET", snap_host, snap_port, "/health", "", 1, hdrs);
-                if (hres.ok && !hres.body.empty()) {
+                health_status = hres.status_code;
+                if (hres.status_code == 200 && !hres.body.empty()) {
                     try {
                         json hj = json::parse(hres.body);
-                        const std::string eng = hj.value("engine", "");
                         std::lock_guard<std::mutex> lk(mu_);
-                        if (!eng.empty()) {
-                            active_engine_ = eng;
-                        } else if (log_state_.detected_engine == "valinor-native") {
-                            active_engine_ = "valinor-native";
-                        } else {
-                            active_engine_ = "classic";
+                        if (server_running_.load() && has_launched_cfg_ && launch_generation_ == probe_gen) {
+                            valinor_apply_health_json(
+                                hj, snap_host, snap_port, log_state_, active_engine_, active_model_loaded_);
                         }
                     } catch (...) {}
                 }
             }
-            if (want_snap_poll && !stop_bg_.load()) {
+            if (want_snap_poll && !stop_bg_.load() && health_status > 0) {
                 auto res = valinor_local_http_request("GET", snap_host, snap_port, "/api/snapshot", "", 1, hdrs);
                 if (res.ok && !res.body.empty()) {
                     try {
                         json snap = json::parse(res.body);
-                        if (snap.contains("engine") && snap["engine"].is_string()) {
-                            std::lock_guard<std::mutex> lk(mu_);
-                            active_engine_ = snap["engine"].get<std::string>();
-                            if (snap.contains("loop_count") && snap["loop_count"].is_number_integer()) {
-                                active_loop_count_ = std::max(1, snap["loop_count"].get<int>());
-                            }
-                            if (snap.contains("model_loaded") && snap["model_loaded"].is_boolean()) {
-                                active_model_loaded_ = snap["model_loaded"].get<bool>();
-                            } else if (snap.contains("loaded") && snap["loaded"].is_boolean()) {
-                                active_model_loaded_ = snap["loaded"].get<bool>();
-                            }
-                        }
-                        if (snap.contains("slots") && snap["slots"].is_array()) {
-                            // Valinor Native /api/snapshot slot format
-                            std::lock_guard<std::mutex> lk(mu_);
-                            bool any_dec = false, any_pre = false;
-                            double best_pp = 0.0, best_tg = 0.0, best_prog = 0.0;
-                            int best_gen = 0, best_ptok = 0;
-                            for (const auto & slot_j : snap["slots"]) {
-                                if (!slot_j.is_object()) continue;
-                                const std::string st = slot_j.value("state", "idle");
-                                if (st == "decode") {
-                                    any_dec = true;
-                                    best_tg  = std::max(best_tg,  slot_j.value("decode_tok_per_s", 0.0));
-                                    best_gen = std::max(best_gen, slot_j.value("generated_tokens", 0));
-                                } else if (st == "prefill") {
-                                    any_pre = true;
-                                    best_pp   = std::max(best_pp,   slot_j.value("prompt_tok_per_s", 0.0));
-                                    best_ptok = std::max(best_ptok, slot_j.value("prompt_processed", 0));
-                                    best_prog = std::max(best_prog, slot_j.value("prompt_progress", 0.0));
-                                }
-                            }
-                            if (any_dec) {
-                                log_state_.phase      = ValinorServerPhase::DECODING;
-                                log_state_.is_live_tg = true;
-                                log_state_.is_live_pp = false;
-                                if (best_tg > 0.0) log_state_.current_tg_tps = best_tg;
-                                if (best_gen > 0)  log_state_.live_gen_tokens = best_gen;
-                            } else if (any_pre) {
-                                log_state_.phase      = ValinorServerPhase::PREFILLING;
-                                log_state_.is_live_pp = true;
-                                log_state_.is_live_tg = false;
-                                if (best_pp > 0.0)   log_state_.current_pp_tps = best_pp;
-                                if (best_ptok > 0)   log_state_.live_prompt_tokens = best_ptok;
-                                if (best_prog > 0.0) log_state_.live_prompt_progress = best_prog;
-                            } else if (log_state_.phase == ValinorServerPhase::DECODING ||
-                                       log_state_.phase == ValinorServerPhase::PREFILLING) {
-                                log_state_.phase      = ValinorServerPhase::READY;
-                                log_state_.is_live_pp = false;
-                                log_state_.is_live_tg = false;
-                            }
-                        } else if (snap.contains("active_slots") && snap["active_slots"].is_array()) {
                         std::lock_guard<std::mutex> lk(mu_);
-                        if (!log_state_.active_requests.empty()) {
-                            bool any_dec = false;
-                            double best_pp = 0.0, best_tg = 0.0;
-                            int best_gen = 0, best_ptok = 0;
-                            double best_prog = 0.0;
-                            for (const auto & slot_j : snap["active_slots"]) {
-                                if (!slot_j.is_object()) continue;
-                                const int tid = slot_j.value("task", -1);
-                                const int sid = slot_j.value("slot", -1);
-                                ValinorActiveRequest * target = nullptr;
-                                for (auto & ar : log_state_.active_requests) {
-                                    if (tid >= 0 && ar.task_id == tid) { target = &ar; break; }
-                                }
-                                if (!target && sid >= 0) {
-                                    for (auto & ar : log_state_.active_requests) {
-                                        if (ar.slot_id == sid) { target = &ar; break; }
-                                    }
-                                }
-                                if (!target && log_state_.active_requests.size() == 1) {
-                                    target = &log_state_.active_requests.front();
-                                }
-                                if (!target) continue; // never resurrect a request already released in logs
-
-                                const std::string ph = slot_j.value("phase", "");
-                                if (ph == "prefill" || ph == "decode") {
-                                    target->phase = ph;
-                                }
-                                const bool is_pre = (target->phase == "prefill");
-                                const int new_total = (slot_j.contains("new_total") && slot_j["new_total"].is_number_integer())
-                                    ? slot_j["new_total"].get<int>() : 0;
-                                const int new_done_est = (slot_j.contains("new_done_est") && slot_j["new_done_est"].is_number_integer())
-                                    ? slot_j["new_done_est"].get<int>() : 0;
-                                const int new_done = (slot_j.contains("new_done") && slot_j["new_done"].is_number_integer())
-                                    ? slot_j["new_done"].get<int>() : 0;
-                                const int chunk_end = (slot_j.contains("chunk_end") && slot_j["chunk_end"].is_number_integer())
-                                    ? slot_j["chunk_end"].get<int>() : 0;
-                                if (new_total > 0) {
-                                    target->prompt_total = new_total;
-                                } else if (chunk_end > target->prompt_total) {
-                                    target->prompt_total = chunk_end;
-                                }
-                                if (is_pre) {
-                                    const int done = new_done_est > 0 ? new_done_est : new_done;
-                                    if (done > 0) target->prompt_tokens = done;
-                                    if (target->prompt_total > 0) {
-                                        target->prompt_progress = std::min(1.0, (double) target->prompt_tokens / (double) target->prompt_total);
-                                    }
-                                } else {
-                                    const int ptok = new_total > 0 ? new_total : (new_done > 0 ? new_done : target->prompt_tokens);
-                                    if (ptok > 0) target->prompt_tokens = ptok;
-                                    target->prompt_progress = 1.0;
-                                }
-                                if (slot_j.contains("prefill_rate") && slot_j["prefill_rate"].is_number()) {
-                                    const double pr = slot_j["prefill_rate"].get<double>();
-                                    if (pr > 0.0) {
-                                        target->pp_tps     = pr;
-                                        target->pp_tps_est = !slot_j.value("prefill_rate_measured", false);
-                                    }
-                                }
-                                if (slot_j.contains("decoded") && slot_j["decoded"].is_number_integer()) {
-                                    target->gen_tokens = std::max(0, slot_j["decoded"].get<int>());
-                                }
-                                if (slot_j.contains("decode_rate") && slot_j["decode_rate"].is_number()) {
-                                    const double dr = slot_j["decode_rate"].get<double>();
-                                    if (dr > 0.0) target->tg_tps = dr;
-                                }
-                                if (slot_j.contains("elapsed_s") && slot_j["elapsed_s"].is_number()) {
-                                    const double el = slot_j["elapsed_s"].get<double>();
-                                    if (el > 0.0) target->elapsed_ms = el * 1000.0;
-                                }
-                                const int vis_n = slot_j.value("vision_images", 0);
-                                if (vis_n > 0) {
-                                    target->has_vision    = true;
-                                    target->vision_images = vis_n;
-                                }
-                                if (!is_pre) {
-                                    any_dec = true;
-                                    if (target->tg_tps > best_tg) best_tg = target->tg_tps;
-                                    if (target->gen_tokens > best_gen) best_gen = target->gen_tokens;
-                                } else {
-                                    if (target->pp_tps > best_pp) best_pp = target->pp_tps;
-                                    if (target->prompt_tokens > best_ptok) best_ptok = target->prompt_tokens;
-                                    if (target->prompt_progress > best_prog) best_prog = target->prompt_progress;
-                                }
-                            }
-                            log_state_.phase      = any_dec ? ValinorServerPhase::DECODING : ValinorServerPhase::PREFILLING;
-                            log_state_.is_live_tg = any_dec;
-                            log_state_.is_live_pp = !any_dec;
-                            if (any_dec) {
-                                if (best_tg > 0.0) log_state_.current_tg_tps = best_tg;
-                                if (best_gen > 0)  log_state_.live_gen_tokens = best_gen;
-                            } else {
-                                if (best_pp > 0.0)  log_state_.current_pp_tps = best_pp;
-                                if (best_ptok > 0)  log_state_.live_prompt_tokens = best_ptok;
-                                if (best_prog > 0.0) log_state_.live_prompt_progress = best_prog;
-                            }
+                        if (server_running_.load() && has_launched_cfg_ && launch_generation_ == probe_gen) {
+                            valinor_apply_snapshot_json(
+                                snap, snap_host, snap_port, log_state_,
+                                active_engine_, active_loop_count_, active_model_loaded_);
                         }
-                    }
                     } catch (...) {}
                 }
             }
@@ -2198,10 +2311,13 @@ json ValinorLauncherCore::start_server() {
         rocm_dir_copy = rocm_detected_dir_;
 
         log_state_.reset_for_start();
-        launched_cfg_    = cfg_;
-        has_launched_cfg_ = true;
-        launched_engine_ = effective_engine_locked(cfg_);
+        launched_cfg_        = cfg_;
+        has_launched_cfg_    = true;
+        launched_engine_     = effective_engine_locked(cfg_);
         active_engine_.clear();
+        active_model_loaded_ = false;
+        active_loop_count_   = 1;
+        ++launch_generation_;
         launched_api_keys_fingerprint_ = api_keys_fingerprint_locked();
         launched_internal_api_key_.clear();
         if (is_api_auth_active_locked()) {
@@ -2344,6 +2460,8 @@ json ValinorLauncherCore::start_server() {
         append_log_locked("[launcher] server exited (code " + std::to_string(exit_code) + ")");
         log_state_.mark_stopped();
         active_engine_.clear();
+        active_model_loaded_ = false;
+        active_loop_count_   = 1;
         server_running_.store(false);
         has_launched_cfg_ = false;
         if (h_pipe_) { CloseHandle((HANDLE) h_pipe_); h_pipe_ = nullptr; }
@@ -2431,6 +2549,8 @@ json ValinorLauncherCore::start_server() {
         append_log_locked("[launcher] server exited (code " + std::to_string(code) + ")");
         log_state_.mark_stopped();
         active_engine_.clear();
+        active_model_loaded_ = false;
+        active_loop_count_   = 1;
         server_running_.store(false);
         has_launched_cfg_ = false;
         if (pipe_fd_ >= 0) { close(pipe_fd_); pipe_fd_ = -1; }
@@ -3140,6 +3260,106 @@ bool ValinorLauncherCore::run_api_keys_self_test(std::string & report_out) {
 
     fs::remove_all(tmp_dir, ec);
     report_out = ok ? "PASS" : "FAIL";
+    return ok;
+}
+
+bool ValinorLauncherCore::run_health_probe_self_test(
+    int mock_port,
+    std::atomic<int> & stage,
+    const std::atomic<int> & health_hits,
+    std::string & report_out) {
+    if (mock_port <= 0) {
+        report_out = "FAIL(bad_port)";
+        return false;
+    }
+
+    ValinorLauncherCore core;
+    {
+        std::lock_guard<std::mutex> lk(core.mu_);
+        core.log_state_.reset_for_start(); // phase = LOADING, listening_url = "" (zero stdout!)
+        core.launched_cfg_.host    = "0.0.0.0"; // test wildcard normalization over real loopback TCP
+        core.launched_cfg_.port    = mock_port;
+        core.has_launched_cfg_     = true;
+        core.launched_engine_      = "valinor-native";
+        core.active_engine_.clear();
+        core.active_model_loaded_  = false;
+        core.active_loop_count_    = 1;
+        core.launch_generation_    = 1;
+        core.server_running_.store(true);
+    }
+
+    core.stop_bg_.store(false);
+    core.telem_thread_ = std::thread([&core]() { core.telemetry_loop(); });
+
+    auto wait_until = [&](auto && pred, int max_ms) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (pred()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return pred();
+    };
+
+    const std::string expected_url = "http://127.0.0.1:" + std::to_string(mock_port);
+
+    // Stage 0: mock /health returns 503 -> must remain "Loading Model..." with empty listening_url
+    const bool hit_loading = wait_until([&]() { return health_hits.load() >= 1; }, 3000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    const json t0 = core.get_telemetry_json();
+    const bool stage0_ok = hit_loading &&
+                           t0.value("phase", "") == "Loading Model..." &&
+                           t0.value("listening_url", "").empty();
+
+    // Stage 1: mock /health returns 200 OK (model_loaded: true) + unified /api/snapshot (all idle),
+    // with ZERO stdout ever emitted -> must transition to "Ready (Idle)"!
+    stage.store(1);
+    const bool stage1_ok = wait_until([&]() {
+        const json t = core.get_telemetry_json();
+        const json s = core.get_full_state_json();
+        return t.value("phase", "") == "Ready (Idle)" &&
+               t.value("listening_url", "") == expected_url &&
+               t.value("active_engine", "") == "valinor-native" &&
+               s.value("active_model_loaded", false) &&
+               s.value("active_loop_count", 0) == 2;
+    }, 3500);
+
+    // Stage 2: mock unified /api/snapshot reports slot 0 in "decode" -> must transition to "Decoding"
+    stage.store(2);
+    const bool stage2_ok = wait_until([&]() {
+        const json t = core.get_telemetry_json();
+        return t.value("phase", "") == "Decoding" &&
+               t.contains("inference") &&
+               t["inference"].value("live_gen_tokens", 0) == 37;
+    }, 3500);
+
+    // Stage 3: mock unified /api/snapshot returns slot 0 to "idle" -> must return to "Ready (Idle)"
+    stage.store(3);
+    const bool stage3_ok = wait_until([&]() {
+        const json t = core.get_telemetry_json();
+        return t.value("phase", "") == "Ready (Idle)" &&
+               t.contains("inference") &&
+               !t["inference"].value("is_live_tg", true);
+    }, 3500);
+
+    core.stop_bg_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(core.mu_);
+        core.server_running_.store(false);
+        core.has_launched_cfg_ = false;
+    }
+    if (core.telem_thread_.joinable()) {
+        core.telem_thread_.join();
+    }
+
+    const bool ok = stage0_ok && stage1_ok && stage2_ok && stage3_ok;
+    if (ok) {
+        report_out = "PASS";
+    } else {
+        report_out = "FAIL(s0=" + std::string(stage0_ok ? "1" : "0") +
+                     ",s1=" + (stage1_ok ? "1" : "0") +
+                     ",s2=" + (stage2_ok ? "1" : "0") +
+                     ",s3=" + (stage3_ok ? "1" : "0") + ")";
+    }
     return ok;
 }
 

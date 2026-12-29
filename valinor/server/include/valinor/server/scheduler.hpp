@@ -13,6 +13,7 @@
 #include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
 #include "valinor/server/conversation_cache.hpp"
+#include "valinor/server/monitor_store.hpp"
 #include "valinor/server/output_parser.hpp"
 #include "valinor/server/protocol.hpp"
 #include "valinor/server/reconfigure.hpp"
@@ -193,6 +194,37 @@ struct PreTtftHeaderCandidates {
     const PreTtftHeaderCandidates& candidates,
     uint32_t pad_to = engine::DraftTree::kMaxNodes);
 
+// Pure Zone 1 RAII guard for transient Vision GPU leasing:
+// Acquires `encoder->acquire_gpu_lease(*arena)` and, on OutOfMemory when a resident
+// drafter occupies DynamicPool (e.g. 16 GiB GPU with DFlash2), temporarily releases
+// optional dense staging and evicts the drafter, then releases vision & restores the
+// drafter unconditionally on scope exit.
+class ScopedVisionLeaseGuard {
+public:
+    ScopedVisionLeaseGuard(
+        engine::IModalityEncoder* encoder,
+        engine::IDrafter* drafter,
+        engine::runtime::VramArena* arena,
+        const engine::runtime::HipStream* stream,
+        std::function<void()> release_staging_cb = {}) noexcept;
+
+    ~ScopedVisionLeaseGuard() noexcept;
+
+    ScopedVisionLeaseGuard(const ScopedVisionLeaseGuard&) = delete;
+    ScopedVisionLeaseGuard& operator=(const ScopedVisionLeaseGuard&) = delete;
+
+    [[nodiscard]] bool acquired_gpu_lease() const noexcept { return gpu_ready_; }
+    [[nodiscard]] bool evicted_drafter() const noexcept { return evicted_drafter_; }
+
+private:
+    engine::IModalityEncoder*         encoder_         = nullptr;
+    engine::IDrafter*                 drafter_         = nullptr;
+    engine::runtime::VramArena*       arena_           = nullptr;
+    const engine::runtime::HipStream* stream_          = nullptr;
+    bool                              gpu_ready_       = false;
+    bool                              evicted_drafter_ = false;
+};
+
 class ServerScheduler {
 public:
     ServerScheduler(
@@ -208,7 +240,8 @@ public:
         std::shared_ptr<ConversationCacheManager> conversation_cache = nullptr,
         ModelLoaderFn model_loader = {},
         std::shared_ptr<void> initial_aux_owner = nullptr,
-        std::shared_ptr<engine::vision::MuseVisionEncoder> initial_vision_encoder = nullptr);
+        std::shared_ptr<engine::vision::MuseVisionEncoder> initial_vision_encoder = nullptr,
+        MonitorStore* monitor_store = nullptr);
 
     ~ServerScheduler();
 
@@ -255,13 +288,19 @@ private:
         SlotPhase   phase            = SlotPhase::Idle;
         std::string request_id;
         std::string api_key_name;
-        uint32_t    prompt_tokens    = 0u;
-        uint32_t    prompt_processed = 0u;
-        uint32_t    generated_tokens = 0u;
-        double      prompt_tok_per_s = 0.0;
-        double      decode_tok_per_s = 0.0;
-        double      spec_tok_per_upd = 0.0;
-        bool        has_vision       = false;
+        uint32_t    prompt_tokens        = 0u;
+        uint32_t    prefix_cached_tokens = 0u;
+        uint32_t    prompt_processed     = 0u;
+        uint32_t    generated_tokens     = 0u;
+        double      prompt_tok_per_s     = 0.0;
+        double      decode_tok_per_s     = 0.0;
+        double      spec_tok_per_upd     = 0.0;
+        int64_t     t_start_epoch_ms     = 0;
+        double      ttft_s               = -1.0;
+        bool        has_vision           = false;
+        uint32_t    vision_images        = 0u;
+        uint64_t    spec_steps_start     = 0u;
+        uint64_t    spec_accepted_start  = 0u;
 
         // Per-slot continuous-batching execution state (owned exclusively by worker thread)
         InferenceRequest                                   req{};
@@ -356,6 +395,7 @@ private:
     void dispatch_slot_deltas(SlotContext& slot, std::vector<OutputDelta>&& deltas);
     void feed_slot_stop_holdback(SlotContext& slot, std::string_view piece, bool is_final_flush);
     void finish_slot_ok(SlotContext& slot);
+    void record_cancelled_slot(const SlotContext& slot);
     void fail_slot(SlotContext& slot, core::Status err);
     void reset_slot_idle(SlotContext& slot);
     uint32_t count_active_slots() const noexcept;
@@ -378,6 +418,7 @@ private:
     std::shared_ptr<core::SystemHealthGuard>  health_guard_;
     const ApiKeyStore*                        api_keys_       = nullptr;
     std::shared_ptr<ConversationCacheManager> cache_manager_;
+    MonitorStore*                             monitor_store_  = nullptr;
     ParserFormat                              parser_format_  = ParserFormat::Plain;
     PreTtftHeaderCandidates                   pre_ttft_header_candidates_{};
 
@@ -431,7 +472,9 @@ private:
     uint32_t                                  active_draft_n_max_         = 0u;
     uint64_t                                  requests_total_             = 0u;
     uint64_t                                  prompt_tokens_total_        = 0u;
+    uint64_t                                  cached_tokens_total_        = 0u;
     uint64_t                                  generated_tokens_total_     = 0u;
+    std::string                               cached_drafter_name_;
     uint64_t                                  ephemeral_cache_hints_      = 0u;
     uint64_t                                  prefill_interleaves_total_  = 0u;
     uint64_t                                  spec_steps_offset_          = 0u;

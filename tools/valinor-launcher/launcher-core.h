@@ -175,8 +175,13 @@ public:
     nlohmann::json delete_api_key(const std::string & id);
     nlohmann::json get_api_key_secret(const std::string & id);
 
-    // Self-test helper (runs isolated in a temp directory without touching user config)
+    // Self-test helpers (isolated without touching user config or GPU)
     static bool run_api_keys_self_test(std::string & report_out);
+    static bool run_health_probe_self_test(
+        int mock_port,
+        std::atomic<int> & stage,
+        const std::atomic<int> & health_hits,
+        std::string & report_out);
 
     // Local GGUF auto-discovery
     nlohmann::json rescan_local_models();
@@ -227,6 +232,7 @@ private:
     std::string                active_engine_;   // Confirmed via /health or /api/snapshot ("classic" | "valinor-native")
     int                        active_loop_count_   = 1;
     bool                       active_model_loaded_ = false;
+    uint64_t                   launch_generation_   = 0;
     LauncherAppSettings        settings_;
     std::string                active_profile_;
     std::vector<std::string>   profile_names_;
@@ -316,3 +322,21 @@ private:
 // JSON helpers for LauncherConfig
 nlohmann::json launcher_config_to_json(const LauncherConfig & c);
 void           launcher_config_apply_patch(LauncherConfig & c, const nlohmann::json & j);
+
+// Pure probe/state helpers for /health and /api/snapshot polling (unit-tested in --self-test)
+std::string valinor_normalize_probe_host(const std::string & host);
+bool        valinor_apply_health_json(
+    const nlohmann::json & hj,
+    const std::string & probe_host,
+    int probe_port,
+    ValinorLogState & log_state,
+    std::string & active_engine,
+    bool & active_model_loaded);
+bool        valinor_apply_snapshot_json(
+    const nlohmann::json & snap,
+    const std::string & probe_host,
+    int probe_port,
+    ValinorLogState & log_state,
+    std::string & active_engine,
+    int & active_loop_count,
+    bool & active_model_loaded);

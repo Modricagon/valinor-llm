@@ -3,6 +3,7 @@
 #include "valinor/core/result.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/server/api_keys.hpp"
+#include "valinor/server/monitor_store.hpp"
 #include "valinor/server/reconfigure.hpp"
 #include "valinor/server/scheduler.hpp"
 
@@ -36,7 +37,8 @@ public:
         ServerScheduler* scheduler,
         RuntimeConfigStore* runtime_config,
         ApiKeyStore* api_keys = nullptr,
-        const core::IClock* clock = nullptr);
+        const core::IClock* clock = nullptr,
+        MonitorStore* monitor_store = nullptr);
 
     ~ValinorHttpServer();
 
@@ -67,6 +69,7 @@ private:
     RuntimeConfigStore*   runtime_config_ = nullptr;
     ApiKeyStore*          api_keys_       = nullptr;
     const core::IClock*   clock_          = nullptr;
+    MonitorStore*         monitor_store_  = nullptr;
     int                   bound_port_     = -1;
     std::unique_ptr<Impl> impl_;
 };

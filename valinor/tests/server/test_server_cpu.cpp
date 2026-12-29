@@ -87,6 +87,7 @@ struct CpuTestServer {
     std::unique_ptr<ApiKeyStore>             api_keys;
     std::shared_ptr<core::SystemHealthGuard> health_guard;
     std::shared_ptr<ConversationCacheManager> conversation_cache;
+    std::unique_ptr<MonitorStore>            monitor_store;
     MockModelRunner*                         runner_raw  = nullptr;
     MockDrafter*                             drafter_raw = nullptr;
     std::unique_ptr<ServerScheduler>         scheduler;
@@ -138,6 +139,11 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
     REQUIRE(srv->api_keys->configure_key_file(srv->key_file, 0).ok());
     srv->health_guard       = opts.health_guard;
     srv->conversation_cache = opts.conversation_cache;
+    {
+        MonitorStoreConfig mcfg{};
+        mcfg.clock = opts.clock;
+        srv->monitor_store = std::make_unique<MonitorStore>(std::move(mcfg));
+    }
 
     engine::vocab::Tokenizer          tok;
     ChatTemplateEngine                tmpl;
@@ -204,7 +210,8 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
         srv->conversation_cache,
         opts.model_loader,
         nullptr,
-        opts.vision_encoder);
+        opts.vision_encoder,
+        srv->monitor_store.get());
     srv->scheduler->start();
 
     HttpServerConfig hcfg{};
@@ -213,7 +220,7 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
     hcfg.http_threads = 32u;
     hcfg.enable_webui = opts.enable_webui;
     srv->http = std::make_unique<ValinorHttpServer>(
-        hcfg, srv->scheduler.get(), &srv->runtime_store, srv->api_keys.get(), opts.clock);
+        hcfg, srv->scheduler.get(), &srv->runtime_store, srv->api_keys.get(), opts.clock, srv->monitor_store.get());
 
     auto p_res = srv->http->start_async();
     REQUIRE(p_res.ok());
@@ -1221,7 +1228,8 @@ TEST_CASE("WP1B.3: Multi-Slot --parallel 8 Continuous Batching, 16-Stream SSE & 
             auto s = pc.Get("/api/snapshot");
             if (s && s->status == 200) {
                 const auto j = nlohmann::json::parse(s->body, nullptr, false);
-                if (!j.is_discarded() && j.contains("active_slots") && j["active_slots"].get<uint32_t>() >= 2u) {
+                if (!j.is_discarded() && j.contains("active_slots") && j["active_slots"].is_array() &&
+                    j["active_slots"].size() >= 2u && j.value("active_slot_count", 0u) >= 2u) {
                     saw_multi_active.store(true, std::memory_order_release);
                 }
             }
@@ -2867,31 +2875,37 @@ TEST_CASE("WP1B.6 Server CPU: Monitor Web UI, --no-webui, One-Click Bench/AutoTu
         CHECK_FALSE(parse_model_load_spec(nlohmann::json{{"model", "/m.gguf"}, {"mmproj", 123}}).ok());
     }
 
-    // 2. Embedded Monitor Web UI routes (ON by default) vs --no-webui (404)
+    // 2. Embedded Classic Valinor Web UI routes (ON by default) vs --no-webui (404)
     {
         CpuServerStartOptions on_opts{};
         on_opts.enable_webui = true;
         auto s_on = start_cpu_server_opts("wp1b6_webui_on", on_opts);
         httplib::Client cli("127.0.0.1", s_on->port);
-        auto r_root = cli.Get("/");
-        auto r_js   = cli.Get("/monitor/app.js");
-        auto r_css  = cli.Get("/monitor/style.css");
-        REQUIRE(r_root != nullptr);
-        REQUIRE(r_js != nullptr);
-        REQUIRE(r_css != nullptr);
-        CHECK(r_root->status == 200);
-        CHECK(r_root->body.find("Valinor Native") != std::string::npos);
-        CHECK(r_js->status == 200);
-        CHECK(r_js->body.find("/api/bench/run") != std::string::npos);
-        CHECK(r_css->status == 200);
+        for (const char* p : {"/", "/index.html", "/chat", "/chat.html", "/stats", "/stats.html",
+                              "/settings", "/settings.html", "/style.css", "/common.js", "/chat.js", "/favicon.svg"}) {
+            auto r = cli.Get(p);
+            REQUIRE(r != nullptr);
+            CHECK_MESSAGE(r->status == 200, "route=" << p);
+            CHECK_FALSE(r->body.empty());
+        }
+        CHECK(cli.Get("/")->body.find("Valinor") != std::string::npos);
+        CHECK(cli.Get("/chat")->body.find("Direct Chat") != std::string::npos);
+        CHECK(cli.Get("/stats")->body.find("api/stats") != std::string::npos);
+        CHECK(cli.Get("/settings")->body.find("api/settings") != std::string::npos);
+        CHECK(cli.Get("/common.js")->body.find("api/snapshot") != std::string::npos);
+        CHECK(cli.Get("/chat.js")->body.find("v1/chat/completions") != std::string::npos);
+        CHECK(cli.Get("/favicon.svg")->body.find("<svg") != std::string::npos);
 
         CpuServerStartOptions off_opts{};
         off_opts.enable_webui = false;
         auto s_off = start_cpu_server_opts("wp1b6_webui_off", off_opts);
         httplib::Client cli_off("127.0.0.1", s_off->port);
-        CHECK(cli_off.Get("/")->status == 404);
-        CHECK(cli_off.Get("/monitor/app.js")->status == 404);
-        CHECK(cli_off.Get("/monitor/style.css")->status == 404);
+        for (const char* p : {"/", "/index.html", "/chat", "/stats", "/settings",
+                              "/style.css", "/common.js", "/chat.js", "/favicon.svg"}) {
+            auto r = cli_off.Get(p);
+            REQUIRE(r != nullptr);
+            CHECK_MESSAGE(r->status == 404, "route=" << p);
+        }
     }
 
     // 3. Auth-protected One-Click /api/bench/run + /api/autotune/run + Vision Turn-1/Turn-2 SHA-256 Cache
@@ -5940,4 +5954,1012 @@ TEST_CASE("Hotfix: Omitted/null/-1 max_tokens defaults to kUnlimitedMaxTokens ac
             })},
         }, defs, "m").ok());
     }
+}
+
+TEST_CASE("Issue #1 Zone 1: ScopedVisionLeaseGuard RAII Transient Drafter Eviction & Restore") {
+    struct FakeModalityEncoder final : public engine::IModalityEncoder {
+        bool            resident         = false;
+        int             acquire_calls    = 0;
+        int             release_calls    = 0;
+        core::ErrorCode first_err        = core::ErrorCode::Ok;
+        core::ErrorCode retry_err        = core::ErrorCode::Ok;
+
+        core::Status acquire_gpu_lease(engine::runtime::VramArena&) override {
+            ++acquire_calls;
+            const auto ec = (acquire_calls == 1) ? first_err : retry_err;
+            if (ec == core::ErrorCode::Ok) {
+                resident = true;
+                return core::Status::Ok();
+            }
+            return core::Status::Error(ec, "fake acquire failure");
+        }
+        void release_gpu_lease() noexcept override {
+            ++release_calls;
+            resident = false;
+        }
+        bool     is_gpu_resident() const noexcept override { return resident; }
+        uint64_t required_vram_bytes() const noexcept override { return 1024u; }
+    };
+
+    struct CountingDrafter final : public engine::IDrafter {
+        bool evicted       = false;
+        bool fail_evict    = false;
+        int  evict_calls   = 0;
+        int  restore_calls = 0;
+
+        std::span<const uint32_t> target_tap_layers() const noexcept override { return {}; }
+        core::Status propose_tree(
+            const engine::runtime::HipStream&, int32_t, const void*, const engine::TreeConfig&, engine::DraftTree&) override {
+            return core::Status::Ok();
+        }
+        core::Status commit_accepted(std::span<const int32_t>, std::span<const int32_t>) override {
+            return core::Status::Ok();
+        }
+        core::Status evict_for_prefill() override {
+            ++evict_calls;
+            if (fail_evict) return core::Status::Error(core::ErrorCode::InternalError, "evict fail");
+            evicted = true;
+            return core::Status::Ok();
+        }
+        core::Status restore_after_prefill(const engine::runtime::HipStream&, engine::runtime::VramArena&) override {
+            ++restore_calls;
+            evicted = false;
+            return core::Status::Ok();
+        }
+        bool is_evicted() const noexcept override { return evicted; }
+    };
+
+    engine::runtime::VramArena arena;
+    engine::runtime::HipStream stream;
+
+    // 1. Null encoder or null arena => no-op
+    {
+        FakeModalityEncoder enc;
+        ScopedVisionLeaseGuard g1(nullptr, nullptr, &arena, &stream);
+        CHECK_FALSE(g1.acquired_gpu_lease());
+        CHECK_FALSE(g1.evicted_drafter());
+        ScopedVisionLeaseGuard g2(&enc, nullptr, nullptr, &stream);
+        CHECK_FALSE(g2.acquired_gpu_lease());
+    }
+
+    // 2. Already resident => immediate true, zero acquire/evict calls
+    {
+        FakeModalityEncoder enc;
+        enc.resident = true;
+        CountingDrafter df;
+        ScopedVisionLeaseGuard g(&enc, &df, &arena, &stream);
+        CHECK(g.acquired_gpu_lease());
+        CHECK_FALSE(g.evicted_drafter());
+        CHECK(enc.acquire_calls == 0);
+        CHECK(df.evict_calls == 0);
+    }
+
+    // 3. First acquire succeeds => no drafter eviction, lease stays active for TTL
+    {
+        FakeModalityEncoder enc;
+        CountingDrafter df;
+        {
+            ScopedVisionLeaseGuard g(&enc, &df, &arena, &stream);
+            CHECK(g.acquired_gpu_lease());
+            CHECK_FALSE(g.evicted_drafter());
+        }
+        CHECK(enc.resident);
+        CHECK(enc.release_calls == 0);
+        CHECK(df.evict_calls == 0);
+        CHECK(df.restore_calls == 0);
+    }
+
+    // 4. Tight 16 GiB GPU path: OOM -> release staging + evict DFlash2 -> retry succeeds -> RAII releases vision & restores DFlash2!
+    {
+        FakeModalityEncoder enc;
+        enc.first_err = core::ErrorCode::OutOfMemory;
+        enc.retry_err = core::ErrorCode::Ok;
+        CountingDrafter df;
+        int staging_releases = 0;
+        {
+            ScopedVisionLeaseGuard g(&enc, &df, &arena, &stream, [&]() { ++staging_releases; });
+            CHECK(g.acquired_gpu_lease());
+            CHECK(g.evicted_drafter());
+            CHECK(staging_releases == 1);
+            CHECK(df.evicted);
+            CHECK(enc.resident);
+            CHECK(enc.acquire_calls == 2);
+        }
+        CHECK_FALSE(enc.resident);
+        CHECK(enc.release_calls == 1);
+        CHECK_FALSE(df.evicted);
+        CHECK(df.restore_calls == 1);
+    }
+
+    // 5. OOM even after eviction -> acquired_gpu_lease()==false (clean CPU fallback) & RAII still restores drafter!
+    {
+        FakeModalityEncoder enc;
+        enc.first_err = core::ErrorCode::OutOfMemory;
+        enc.retry_err = core::ErrorCode::OutOfMemory;
+        CountingDrafter df;
+        {
+            ScopedVisionLeaseGuard g(&enc, &df, &arena, &stream);
+            CHECK_FALSE(g.acquired_gpu_lease());
+            CHECK(g.evicted_drafter());
+            CHECK(df.evicted);
+        }
+        CHECK_FALSE(df.evicted);
+        CHECK(df.restore_calls == 1);
+    }
+
+    // 6. Non-OOM error, null drafter, already-evicted drafter, or failed eviction => clean false, no restore
+    {
+        FakeModalityEncoder enc;
+        enc.first_err = core::ErrorCode::UnsupportedHardware;
+        CountingDrafter df;
+        ScopedVisionLeaseGuard g1(&enc, &df, &arena, &stream);
+        CHECK_FALSE(g1.acquired_gpu_lease());
+        CHECK(df.evict_calls == 0);
+
+        enc.first_err = core::ErrorCode::OutOfMemory;
+        enc.acquire_calls = 0;
+        df.evicted = true;
+        ScopedVisionLeaseGuard g2(&enc, &df, &arena, &stream);
+        CHECK_FALSE(g2.acquired_gpu_lease());
+        CHECK(df.evict_calls == 0);
+
+        df.evicted = false;
+        df.fail_evict = true;
+        enc.acquire_calls = 0;
+        ScopedVisionLeaseGuard g3(&enc, &df, &arena, &stream);
+        CHECK_FALSE(g3.acquired_gpu_lease());
+        CHECK_FALSE(g3.evicted_drafter());
+        CHECK(df.evict_calls == 1);
+        CHECK(df.restore_calls == 0);
+
+        // Null drafter on OOM => no crash, clean false
+        enc.acquire_calls = 0;
+        ScopedVisionLeaseGuard g4(&enc, nullptr, &arena, &stream);
+        CHECK_FALSE(g4.acquired_gpu_lease());
+        CHECK_FALSE(g4.evicted_drafter());
+
+        // Null stream with drafter eviction => releases vision lease cleanly without crashing
+        df.fail_evict = false;
+        enc.acquire_calls = 0;
+        enc.retry_err = core::ErrorCode::Ok;
+        {
+            ScopedVisionLeaseGuard g5(&enc, &df, &arena, nullptr);
+            CHECK(g5.acquired_gpu_lease());
+            CHECK(g5.evicted_drafter());
+        }
+        CHECK(enc.release_calls >= 1);
+    }
+}
+
+TEST_CASE("Issue #5 Zone 1: True Uncached Prefill Speed (Never Count Cache Re-Use)") {
+    // 1. Direct protocol timings & OpenAI usage check: 1024 total, 992 cached, 32 newly prefilled in 100 ms => ~320 tok/s!
+    {
+        InferenceResult res{};
+        res.request_id           = "chatcmpl-cached";
+        res.model                = "Muse-30B";
+        res.content              = "ok";
+        res.prompt_tokens        = 1024u;
+        res.prefix_cached_tokens = 992u;
+        res.completion_tokens    = 16u;
+        res.prompt_ms            = 100.0;
+        res.predicted_ms         = 200.0;
+
+        const auto j = format_openai_chat_json(res);
+        CHECK(j["usage"]["prompt_tokens"] == 1024u);
+        CHECK(j["usage"]["prompt_tokens_details"]["cached_tokens"] == 992u);
+        CHECK(j["timings"]["cache_n"] == 992u);
+        CHECK(j["timings"]["prompt_n"] == 32u);
+        CHECK(j["timings"]["prompt_per_second"].get<double>() == doctest::Approx(320.0).epsilon(0.001));
+        CHECK(j["timings"]["predicted_per_second"].get<double>() == doctest::Approx(80.0).epsilon(0.001));
+
+        // 0 cached => full cold prefill speed unchanged
+        res.prefix_cached_tokens = 0u;
+        const auto cold = format_openai_chat_json(res);
+        CHECK(cold["timings"]["cache_n"] == 0u);
+        CHECK(cold["timings"]["prompt_n"] == 1024u);
+        CHECK(cold["timings"]["prompt_per_second"].get<double>() == doctest::Approx(10240.0).epsilon(0.001));
+
+        // 100% cached => prompt_n=0, prompt_per_second=0.0
+        res.prefix_cached_tokens = 1024u;
+        const auto full_hit = format_openai_chat_json(res);
+        CHECK(full_hit["timings"]["prompt_n"] == 0u);
+        CHECK(full_hit["timings"]["prompt_per_second"].get<double>() == 0.0);
+    }
+
+    // 2. End-to-end scheduler + HTTP + /api/snapshot + /api/requests verification with Turn 1 cold vs Turn 2 warm cache hit
+    {
+        struct StepClock final : public core::IClock {
+            std::atomic<int64_t> steady{1'000'000'000LL};
+            std::atomic<int64_t> epoch{1'772'000'000'000'000'000LL};
+            int64_t steady_ns() const override { return steady.load(std::memory_order_acquire); }
+            int64_t system_epoch_ns() const override { return epoch.load(std::memory_order_acquire); }
+            void advance_ms(int64_t ms) {
+                steady.fetch_add(ms * 1'000'000LL, std::memory_order_acq_rel);
+                epoch.fetch_add(ms * 1'000'000LL, std::memory_order_acq_rel);
+            }
+        };
+        StepClock clk;
+
+        CpuServerStartOptions opts{};
+        opts.clock               = &clk;
+        opts.enable_prompt_cache = true;
+        opts.num_slots           = 2u;
+        opts.decode_deadline_ms  = 10u;
+        opts.interleave_prefill_chunk = 32u;
+        auto srv = start_cpu_server_opts("issue5_true_prefill", opts);
+        srv->runner_raw->set_scripted_tokens(encode_script(" to=user<|message|>done<|eot|>"));
+        srv->runner_raw->set_prefill_hook([&]() { clk.advance_ms(100); });
+
+        // Build a ~200-token repeated system prompt so Turn 2 reuses >150 cached tokens
+        std::string long_sys = "System context: ";
+        for (int i = 0; i < 60; ++i) {
+            long_sys += "alpha beta gamma delta ";
+        }
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(30);
+
+        // Turn 1 (cold)
+        const nlohmann::json req1{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", {
+                {{"role", "system"}, {"content", long_sys}},
+                {{"role", "user"},   {"content", "Turn one question."}},
+            }},
+            {"max_tokens", 8},
+        };
+        auto r1 = cli.Post("/v1/chat/completions", req1.dump(), "application/json");
+        REQUIRE(r1 != nullptr);
+        REQUIRE(r1->status == 200);
+        const auto j1 = nlohmann::json::parse(r1->body);
+        const uint32_t t1_total = j1["usage"]["prompt_tokens"].get<uint32_t>();
+        REQUIRE(t1_total > 100u);
+        CHECK(j1["timings"]["cache_n"].get<uint32_t>() == 0u);
+        CHECK(j1["timings"]["prompt_n"].get<uint32_t>() == t1_total);
+        const double t1_pps = j1["timings"]["prompt_per_second"].get<double>();
+        CHECK(t1_pps == doctest::Approx(static_cast<double>(t1_total) * 1000.0 / 100.0).epsilon(0.05));
+
+        // Turn 2 (warm prefix hit + small new suffix)
+        const nlohmann::json req2{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", {
+                {{"role", "system"}, {"content", long_sys}},
+                {{"role", "user"},   {"content", "Turn two follow up?"}},
+            }},
+            {"max_tokens", 8},
+        };
+        auto r2 = cli.Post("/v1/chat/completions", req2.dump(), "application/json");
+        REQUIRE(r2 != nullptr);
+        REQUIRE(r2->status == 200);
+        const auto j2 = nlohmann::json::parse(r2->body);
+        const uint32_t t2_total    = j2["usage"]["prompt_tokens"].get<uint32_t>();
+        const uint32_t t2_cached   = j2["timings"]["cache_n"].get<uint32_t>();
+        const uint32_t t2_uncached = j2["timings"]["prompt_n"].get<uint32_t>();
+        const double   t2_pps      = j2["timings"]["prompt_per_second"].get<double>();
+        REQUIRE(t2_cached > 100u);
+        CHECK(t2_uncached == t2_total - t2_cached);
+        CHECK(t2_uncached < t2_total / 2u);
+        // True uncached speed MUST be uncached / 0.1s, NEVER total / 0.1s!
+        const double expected_t2_pps = static_cast<double>(t2_uncached) * 1000.0 / 100.0;
+        const double inflated_pps    = static_cast<double>(t2_total) * 1000.0 / 100.0;
+        CHECK(t2_pps == doctest::Approx(expected_t2_pps).epsilon(0.05));
+        CHECK(t2_pps < inflated_pps * 0.5);
+
+        // Verify /api/snapshot last & /api/requests agree on true uncached prefill speed!
+        auto snap = cli.Get("/api/snapshot");
+        REQUIRE(snap != nullptr);
+        REQUIRE(snap->status == 200);
+        const auto sj = nlohmann::json::parse(snap->body);
+        REQUIRE(sj["last"].is_object());
+        CHECK(sj["last"]["reused"].get<uint32_t>() == t2_cached);
+        CHECK(sj["last"]["prompt_n"].get<uint32_t>() == t2_uncached);
+        CHECK(sj["last"]["prefill_tps"].get<double>() == doctest::Approx(expected_t2_pps).epsilon(0.05));
+
+        // Turn 3: exact duplicate of Turn 2 with elapsed_ms=0 => tests zero-duration prefill branch cleanly
+        srv->runner_raw->set_prefill_hook(nullptr);
+        auto r3 = cli.Post("/v1/chat/completions", req2.dump(), "application/json");
+        REQUIRE(r3 != nullptr);
+        REQUIRE(r3->status == 200);
+        const auto j3 = nlohmann::json::parse(r3->body);
+        CHECK(j3["timings"]["prompt_per_second"].get<double>() == 0.0);
+
+        // Scheduler idempotent start() + unloaded-model bench/autotune/submit error paths
+        srv->scheduler->start();
+    }
+
+    // 3. Standby/unloaded scheduler error paths (submit, bench, autotune fail cleanly with model_unloaded)
+    {
+        CpuServerStartOptions uopts{};
+        uopts.start_unloaded          = true;
+        uopts.dev_reconfigure_enabled = true;
+        auto srv = start_cpu_server_opts("issue5_unloaded_edges", uopts);
+        httplib::Client cli("127.0.0.1", srv->port);
+
+        auto ah = cli.Get("/api/health");
+        REQUIRE(ah != nullptr);
+        CHECK(ah->status == 200);
+        CHECK(nlohmann::json::parse(ah->body)["server"] == "idle");
+        CHECK(nlohmann::json::parse(ah->body)["model_loaded"] == false);
+
+        auto sb = cli.Post("/api/bench/run", "{}", "application/json");
+        REQUIRE(sb != nullptr);
+        CHECK((sb->status == 202 || sb->status == 200 || sb->status == 503));
+        for (int i = 0; i < 40; ++i) {
+            auto st = cli.Get("/api/bench/status");
+            if (st && st->status == 200 && st->body.find("failed") != std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        auto at = cli.Post("/api/autotune/run", "{}", "application/json");
+        REQUIRE(at != nullptr);
+        CHECK((at->status == 202 || at->status == 200 || at->status == 503));
+        for (int i = 0; i < 40; ++i) {
+            auto st = cli.Get("/api/autotune/status");
+            if (st && st->status == 200 && st->body.find("failed") != std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        // Direct scheduler-level unloaded contract checks (submit, start_benchmark, start_auto_tune)
+        CHECK(async_task_state_name(AsyncTaskState::Idle) == "idle");
+        {
+            InferenceRequest ureq{};
+            ureq.raw_prompt   = "hello";
+            ureq.max_tokens   = 4u;
+            auto h = srv->scheduler->submit(std::move(ureq));
+            auto r = h.wait_for_result();
+            CHECK_FALSE(r.ok());
+            CHECK(r.status().code == core::ErrorCode::ServiceUnavailable);
+        }
+        {
+            // Force start_benchmark / start_auto_tune directly on unloaded scheduler (worker-thread guard)
+            (void)srv->scheduler->start_benchmark();
+            for (int i = 0; i < 40 && srv->scheduler->benchmark_status().state == AsyncTaskState::Running; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            (void)srv->scheduler->start_auto_tune();
+            for (int i = 0; i < 40 && srv->scheduler->auto_tune_status().state == AsyncTaskState::Running; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+    }
+}
+
+TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & Live HTTP/SSE APIs") {
+    struct FakeClock final : public core::IClock {
+        int64_t steady = 1'000'000'000LL;
+        int64_t epoch  = 1'772'000'000'000'000'000LL;
+        int64_t steady_ns() const override { return steady; }
+        int64_t system_epoch_ns() const override { return epoch; }
+        void advance_sec(int64_t s) {
+            steady += s * 1'000'000'000LL;
+            epoch  += s * 1'000'000'000LL;
+        }
+    };
+    struct FakeHwProbe final : public core::IHwProbe {
+        core::HardwareSnapshot snap{};
+        core::Result<core::HardwareSnapshot> probe(const core::IEnvProvider&) const override {
+            return snap;
+        }
+    };
+
+    FakeClock   clk;
+    FakeHwProbe hwp;
+    hwp.snap.probed        = true;
+    hwp.snap.cpu_cores     = 16u;
+    hwp.snap.ram_total_mib = 65536u;
+    hwp.snap.ram_avail_mib = 48000u;
+    core::GpuDeviceInfo igpu{};
+    igpu.name           = "Radeon iGPU";
+    igpu.is_discrete    = false;
+    igpu.is_unified     = false;
+    igpu.vram_total_mib = 512u;
+    core::GpuDeviceInfo dgpu{};
+    dgpu.name           = "AMD Radeon RX 9070 XT";
+    dgpu.pci_bus_id     = "0000:03:00.0";
+    dgpu.is_discrete    = true;
+    dgpu.vram_total_mib = 16384u;
+    dgpu.vram_used_mib  = 14900u;
+    dgpu.vram_free_mib  = 1484u;
+    hwp.snap.gpus       = {igpu, dgpu};
+
+    const auto data_dir = make_temp_dir("issue3_monitor_store");
+    ServerMetricsSnapshot ms{};
+    ms.model_loaded             = true;
+    ms.model_id                 = "Muse-Glimmer-1.5-30B";
+    ms.architecture             = "muse-glimmer";
+    ms.world_size               = 1u;
+    ms.max_ctx                  = 32768u;
+    ms.drafter_name             = "DFlash2";
+    ms.kv_blocks_used           = 32u;
+    ms.kv_blocks_total          = 512u;
+    ms.vram_used_bytes          = 14900ull * 1024ull * 1024ull;
+    ms.vram_total_bytes         = 16384ull * 1024ull * 1024ull;
+    ms.temp_available           = true;
+    ms.max_temp_c               = 62.5;
+    ms.vision_loaded            = true;
+    ms.prompt_tokens_total      = 2000u;
+    ms.cached_tokens_total      = 1000u;
+    ms.generated_tokens_total   = 300u;
+    ms.spec_steps_total         = 40u;
+    ms.spec_accepted_tokens_total = 120u;
+    ms.cache_ram_budget_bytes   = 4096ull * 1024ull * 1024ull;
+
+    // 1. Direct MonitorStore lifecycle: record, proxy attribution, settings validation, rollups & disk reload
+    {
+        MonitorStoreConfig cfg{};
+        cfg.data_dir               = data_dir;
+        cfg.pid                    = 4242;
+        cfg.clock                  = &clk;
+        cfg.hw_probe               = &hwp;
+        cfg.max_in_memory_requests = 16u;
+        MonitorStore store(cfg);
+        CHECK(store.disk_persistence_enabled());
+        CHECK(store.pid() == 4242);
+
+        // Configure trusted proxy + client names + settings
+        auto upd = store.update_settings({
+            {"stream_busy_s", 0.3},
+            {"stream_idle_s", 1.5},
+            {"hardware_s", 2.0},
+            {"live_window_min", 5},
+            {"log_rows", 10},
+            {"retention_days", 30},
+            {"hardware", true},
+            {"disk_path", "C:\\models"},
+            {"resolve_dns", false},
+            {"proxies", nlohmann::json::array({"10.0.0.1", "10.0.0.1"})},
+            {"client_names", {{"192.168.1.25", "Workstation"}, {"::ffff:127.0.0.1", "Local"}}},
+        }, ms);
+        REQUIRE(upd.ok());
+        CHECK(upd.value()["changed"].size() == 10u);
+        CHECK(store.live_window_seconds() == 300u);
+        CHECK(store.stream_interval_sec(true) == doctest::Approx(0.3));
+        CHECK(store.stream_interval_sec(false) == doctest::Approx(1.5));
+
+        // Validation error branches on update_settings (all keys + no-op updates + size caps)
+        auto noop = store.update_settings({
+            {"stream_busy_s", 0.3},
+            {"log_rows", 10},
+            {"hardware", true},
+            {"disk_path", "C:\\models"},
+            {"client_names", {{"192.168.1.25", "Workstation"}, {"127.0.0.1", "Local"}}},
+            {"proxies", nlohmann::json::array({"10.0.0.1"})},
+        }, ms);
+        REQUIRE(noop.ok());
+        CHECK(noop.value()["changed"].empty());
+        CHECK_FALSE(store.update_settings(nlohmann::json::array(), ms).ok());
+        CHECK_FALSE(store.update_settings({{"unknown_key", 1}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"stream_busy_s", "bad"}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"stream_busy_s", 99.0}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"stream_idle_s", true}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"stream_idle_s", 0.01}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"hardware_s", 100.0}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"live_window_min", 0}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"log_rows", true}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"log_rows", 100}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"retention_days", -1}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"hardware", "yes"}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"resolve_dns", 1}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"disk_path", 123}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"disk_path", std::string(300, 'a')}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"client_names", "bad"}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"client_names", {{"1.2.3.4", 123}}}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"client_names", {{"", "EmptyIp"}}}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"client_names", {{std::string(70, '1'), "TooLongIp"}}}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"client_names", {{"1.2.3.4", ""}}}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"client_names", {{"1.2.3.4", std::string(45, 'x')}}}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"client_names", {{"not an ip!", "Name"}}}}, ms).ok());
+        {
+            nlohmann::json big_cn = nlohmann::json::object();
+            for (int i = 0; i < 201; ++i) {
+                big_cn["10.0." + std::to_string(i / 250) + "." + std::to_string(i % 250)] = "n";
+            }
+            CHECK_FALSE(store.update_settings({{"client_names", big_cn}}, ms).ok());
+            nlohmann::json big_px = nlohmann::json::array();
+            for (int i = 0; i < 21; ++i) {
+                big_px.push_back("10.0.0." + std::to_string(i + 1));
+            }
+            CHECK_FALSE(store.update_settings({{"proxies", big_px}}, ms).ok());
+        }
+        CHECK_FALSE(store.update_settings({{"proxies", "bad"}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"proxies", nlohmann::json::array({123})}}, ms).ok());
+        CHECK_FALSE(store.update_settings({{"proxies", nlohmann::json::array({"bad host"})}}, ms).ok());
+
+        // Client resolution: trusted proxy CF-Connecting-IP, X-Forwarded-For (multi & single), invalid fwd, IPv6 uppercase, untrusted peer
+        const auto c_cf = store.resolve_client(" ::ffff:10.0.0.1 ", " 192.168.1.25 ", "", "", "valinor.lan", "US");
+        CHECK(c_cf.ip == "192.168.1.25");
+        CHECK(c_cf.via == "10.0.0.1");
+        CHECK(c_cf.site == "valinor.lan");
+        CHECK(c_cf.country == "US");
+
+        const auto c_xff = store.resolve_client("10.0.0.1", "", "192.168.1.30, 10.0.0.2", "", "", "");
+        CHECK(c_xff.ip == "192.168.1.30");
+        const auto c_xff_single = store.resolve_client("10.0.0.1", "", "FE80::1", "", "", "");
+        CHECK(c_xff_single.ip == "FE80::1");
+        const auto c_xff_bad = store.resolve_client("10.0.0.1", "", "not-an-ip!", "", "", "");
+        CHECK(c_xff_bad.ip == "10.0.0.1");
+        const auto c_xri = store.resolve_client("10.0.0.1", "", "", "[::1]", "", "");
+        CHECK(c_xri.ip == "::1");
+        const auto c_unclosed = store.resolve_client("[127.0.0.1", "", "", "", "", "");
+        CHECK(c_unclosed.ip == "[127.0.0.1");
+        const auto c_raw = store.resolve_client("::ffff:127.0.0.1", "1.2.3.4", "", "", "", "");
+        CHECK(c_raw.ip == "127.0.0.1");
+        CHECK(c_raw.via.empty());
+        CHECK(store.resolve_client("").ip.empty());
+
+        // Empty-store get_stats("24h") & get_stats("all") before any requests exist!
+        {
+            const auto es24 = store.get_stats("24h");
+            CHECK(es24["totals"]["requests"].get<int64_t>() == 0);
+            CHECK(es24["clients_since"].is_null());
+            const auto esall = store.get_stats("all");
+            CHECK(esall["totals"]["requests"].get<int64_t>() == 0);
+        }
+
+        // Record old requests (> 30 days ago, two days for rollup merging + small prompt + different pid)
+        const double now_s = static_cast<double>(clk.epoch) / 1e9;
+        CompletedRequestRecord old_rec{};
+        old_rec.pid               = 9999; // non-current PID exercises filter_pid mismatch
+        old_rec.task_id           = "old-1";
+        old_rec.t_start           = now_s - 40.0 * 86400.0;
+        old_rec.t_end             = old_rec.t_start + 1.5;
+        old_rec.prompt_total      = 600u;
+        old_rec.reused            = 100u;
+        old_rec.prompt_n          = 500u;
+        old_rec.prompt_ms         = 200.0;
+        old_rec.has_prompt_timing = true;
+        old_rec.gen_n             = 64u;
+        old_rec.gen_ms            = 800.0;
+        old_rec.has_gen_timing    = true;
+        old_rec.client            = c_cf;
+        store.record_request(old_rec);
+        old_rec.task_id           = "old-2";
+        old_rec.t_start           = now_s - 40.0 * 86400.0 - 60.0; // earlier t_start exercises merge min
+        old_rec.t_end             = old_rec.t_start + 2.0;
+        store.record_request(old_rec);
+        // Small prompt (<256) old record on separate day => exercises use_big=false rollup path
+        CompletedRequestRecord old_small{};
+        old_small.pid               = 9999;
+        old_small.task_id           = "old-small";
+        old_small.t_start           = now_s - 42.0 * 86400.0;
+        old_small.t_end             = old_small.t_start + 0.5;
+        old_small.prompt_total      = 40u;
+        old_small.prompt_n          = 40u;
+        old_small.prompt_ms         = 20.0;
+        old_small.has_prompt_timing = true;
+        old_small.gen_n             = 10u;
+        old_small.gen_ms            = 100.0;
+        old_small.has_gen_timing    = true;
+        old_small.client            = c_xff;
+        store.record_request(old_small);
+
+        CompletedRequestRecord r_ok{};
+        r_ok.task_id           = "req-1";
+        r_ok.t_start           = now_s - 10.0;
+        r_ok.t_end             = now_s - 8.0;
+        r_ok.prompt_total      = 1024u;
+        r_ok.reused            = 512u;
+        r_ok.prompt_n          = 512u;
+        r_ok.prompt_ms         = 250.0;
+        r_ok.has_prompt_timing = true;
+        r_ok.gen_n             = 128u;
+        r_ok.gen_ms            = 1000.0;
+        r_ok.has_gen_timing    = true;
+        r_ok.draft_generated   = 40u;
+        r_ok.draft_accepted    = 30u;
+        r_ok.expert_hits       = 90u;
+        r_ok.expert_probes     = 100u;
+        r_ok.vision_images     = 1u;
+        r_ok.truncated         = true;
+        r_ok.client            = c_cf;
+        store.record_request(r_ok);
+
+        // Second & third normal requests (with default t_start/t_end/prompt_total auto-fill) so percentiles interpolate!
+        CompletedRequestRecord r_ok2{};
+        r_ok2.task_id           = "req-2";
+        r_ok2.reused            = 64u;
+        r_ok2.prompt_n          = 300u;
+        r_ok2.prompt_ms         = 150.0;
+        r_ok2.has_prompt_timing = true;
+        r_ok2.gen_n             = 80u;
+        r_ok2.gen_ms            = 500.0;
+        r_ok2.has_gen_timing    = true;
+        r_ok2.client            = c_xff;
+        store.record_request(r_ok2);
+
+        CompletedRequestRecord r_ok3{};
+        r_ok3.task_id           = "req-3";
+        r_ok3.t_start           = now_s - 7200.0;
+        r_ok3.t_end             = now_s - 7198.0;
+        r_ok3.prompt_n          = 400u;
+        r_ok3.prompt_ms         = 120.0;
+        r_ok3.has_prompt_timing = true;
+        r_ok3.gen_n             = 60u;
+        r_ok3.gen_ms            = 600.0;
+        r_ok3.has_gen_timing    = true;
+        store.record_request(r_ok3); // empty client IP branch
+
+        CompletedRequestRecord r_cancel{};
+        r_cancel.pid       = 9999; // non-current PID also exercises filter_pid mismatch in summary
+        r_cancel.task_id   = "req-cancel";
+        r_cancel.t_start   = now_s - 4.0;
+        r_cancel.t_end     = now_s - 5.0; // t_end < t_start guard + zero-timing cancel
+        r_cancel.cancelled = true;
+        r_cancel.client    = c_raw;
+        store.record_request(r_cancel);
+
+        CompletedRequestRecord r_zeroms{};
+        r_zeroms.task_id           = "req-zeroms";
+        r_zeroms.t_start           = now_s - 3.0;
+        r_zeroms.t_end             = now_s - 2.5;
+        r_zeroms.prompt_n          = 300u;
+        r_zeroms.prompt_ms         = 0.0;
+        r_zeroms.has_prompt_timing = true;
+        r_zeroms.gen_n             = 10u;
+        r_zeroms.gen_ms            = 0.0;
+        r_zeroms.has_gen_timing    = true;
+        store.record_request(r_zeroms);
+
+        // Trigger retention prune via retention_days update (folds old_rec into rollup!), then test retention_days=0
+        REQUIRE(store.update_settings({{"retention_days", 29}}, ms).ok());
+        REQUIRE(store.update_settings({{"retention_days", 0}}, ms).ok());
+        REQUIRE(store.update_settings({{"retention_days", 29}}, ms).ok());
+
+        // Exercise active slots (multi-slot prefill & decode) + history ring ticking
+        SlotSnapshot s0{};
+        s0.slot_id              = 0u;
+        s0.phase                = SlotPhase::Prefill;
+        s0.request_id           = "live-p0";
+        s0.prompt_tokens        = 512u;
+        s0.prefix_cached_tokens = 256u;
+        s0.prompt_processed     = 384u;
+        s0.prompt_tok_per_s     = 1500.0;
+        s0.client_ip            = "192.168.1.25";
+        SlotSnapshot s1{};
+        s1.slot_id              = 1u;
+        s1.phase                = SlotPhase::Decode;
+        s1.request_id           = "live-d1";
+        s1.prompt_tokens        = 256u;
+        s1.prompt_processed     = 256u;
+        s1.generated_tokens     = 40u;
+        s1.decode_tok_per_s     = 95.0;
+        s1.ttft_s               = 0.25;
+        s1.client_ip            = "127.0.0.1";
+        ms.slots        = {s0, s1};
+        ms.active_slots = 2u;
+
+        store.tick_sample(ms);
+        clk.advance_sec(3);
+        const auto snap_h = store.build_snapshot(ms, /*include_history=*/true);
+        CHECK(snap_h["phase"] == "decode");
+        CHECK(snap_h["active_slots"].is_array());
+        CHECK(snap_h["active_slots"].size() == 2u);
+        CHECK(snap_h["active_slots"][0]["client_name"] == "Workstation");
+        CHECK(snap_h["history"]["prefill"].size() == 300u);
+        CHECK(snap_h["history"]["decode"].size() == 300u);
+        CHECK(snap_h["hist_seq"].get<uint64_t>() >= 3u);
+        CHECK(snap_h["hardware"]["gpus"].size() == 1u);
+        CHECK(snap_h["hardware"]["gpus"][0]["name"] == "AMD Radeon RX 9070 XT");
+        CHECK(snap_h["server"]["has_vision"] == true);
+
+        // Fallback GPU VRAM reporting (0 GPUs with os_vram / 0-VRAM / TP=2 / empty model) + unnamed GPU + failing probe + custom env
+        {
+            struct FailHwProbe final : public core::IHwProbe {
+                bool fail = false;
+                core::HardwareSnapshot snap{};
+                core::Result<core::HardwareSnapshot> probe(const core::IEnvProvider&) const override {
+                    if (fail) {
+                        return core::Status::Error(core::ErrorCode::IoError, "probe error");
+                    }
+                    return snap;
+                }
+            };
+            struct StubEnv final : public core::IEnvProvider {
+                std::optional<std::string> get(std::string_view) const override { return std::nullopt; }
+            };
+            FailHwProbe fhw;
+            StubEnv     senv;
+            fhw.fail = true;
+            MonitorStoreConfig ecfg{};
+            ecfg.clock                  = &clk;
+            ecfg.hw_probe               = &fhw;
+            ecfg.env                    = &senv;
+            ecfg.max_in_memory_requests = 2u;
+            MonitorStore mem_store(ecfg);
+            CHECK_FALSE(mem_store.disk_persistence_enabled());
+            for (int i = 0; i < 4; ++i) {
+                CompletedRequestRecord mr{};
+                mr.task_id = "m-" + std::to_string(i);
+                mem_store.record_request(mr);
+            }
+            CHECK(mem_store.get_requests(1, -1.0).size() == 1u);
+            CHECK(mem_store.get_requests(10, -1.0).size() == 2u);
+
+            ServerMetricsSnapshot ms_os = ms;
+            ms_os.os_vram_total_bytes = 20480ull * 1024ull * 1024ull;
+            ms_os.os_vram_used_bytes  = 21000ull * 1024ull * 1024ull; // used > total => device_free=0 guard
+            ms_os.temp_available      = false;
+            ms_os.active_slots        = 0u;
+            ms_os.world_size          = 2u;
+            ms_os.model_id.clear();
+            ms_os.max_ctx             = 0u;
+            ms_os.slots.clear();
+            const auto ms_snap = mem_store.build_snapshot(ms_os, false);
+            CHECK(ms_snap["hardware"]["gpus"].size() == 1u);
+            CHECK(ms_snap["hardware"]["gpus"][0]["name"] == "Valinor GPU");
+            CHECK(ms_snap["server"]["topology"] == "TP=2");
+            CHECK(mem_store.get_settings(ms_os)["store"]["mode"] == "memory");
+
+            // 0 GPUs AND 0 VRAM total
+            ServerMetricsSnapshot ms_novram = ms_os;
+            ms_novram.vram_total_bytes    = 0u;
+            ms_novram.os_vram_total_bytes = 0u;
+            const auto snap_nv = mem_store.build_snapshot(ms_novram, false);
+            CHECK(snap_nv["hardware"]["gpus"].empty());
+
+            // Single unnamed unified GPU
+            fhw.fail = false;
+            core::GpuDeviceInfo ugpu{};
+            ugpu.is_unified     = true;
+            ugpu.vram_total_mib = 32768u;
+            fhw.snap.gpus       = {ugpu};
+            clk.advance_sec(20);
+            const auto snap_ug = mem_store.build_snapshot(ms_os, false);
+            CHECK(snap_ug["hardware"]["gpus"][0]["name"] == "AMD GPU");
+        }
+
+        // Multi-prefill aggregate & hardware=off branch
+        ms.slots[1].phase = SlotPhase::Prefill;
+        ms.slots[1].prompt_tok_per_s = 1200.0;
+        REQUIRE(store.update_settings({{"hardware", false}}, ms).ok());
+        const auto snap_nohw = store.build_snapshot(ms, false);
+        CHECK(snap_nohw["phase"] == "prefill");
+        CHECK(snap_nohw["current"]["prefill_rate"].get<double>() == doctest::Approx(2700.0));
+        CHECK(snap_nohw["hardware"].is_null());
+
+        // Requests, summary & stats across all range options
+        const auto reqs_all = store.get_requests(10, -1.0);
+        CHECK(reqs_all.size() == 5u);
+        const auto reqs_cap = store.get_requests(2, -1.0);
+        CHECK(reqs_cap.size() == 2u);
+        const auto reqs_before = store.get_requests(10, now_s - 6.0);
+        CHECK(reqs_before.size() == 2u);
+
+        const auto sum = store.get_summary();
+        CHECK(sum["since_restart"]["requests"].get<int64_t>() == 4);
+        CHECK(sum["all"]["requests"].get<int64_t>() == 5);
+
+        for (const char* rng : {"24h", "7d", "30d", "90d", "1y", "all", "invalid"}) {
+            const auto st = store.get_stats(rng);
+            CHECK(st["hours"].size() == 24u);
+            CHECK(st["totals"]["requests"].get<int64_t>() >= 4);
+        }
+        const auto st_all = store.get_stats("all");
+        CHECK(st_all["kept"]["rollup_days"].get<int64_t>() >= 1);
+        CHECK(st_all["clients"].size() >= 2u);
+        CHECK(st_all["perf"]["decode_tps"]["n"].get<int64_t>() == 3);
+        CHECK(st_all["perf"]["prefill_tps"]["n"].get<int64_t>() == 3);
+
+        // Append a corrupt line + extra rows beyond max_in_memory_requests to requests.jsonl & reload
+        // Also test corrupt settings.json (non-object, non-string entries) on reload!
+        {
+            std::ofstream corrupt(data_dir / "requests.jsonl", std::ios::app);
+            corrupt << "\nnot-valid-json\n";
+        }
+        MonitorStoreConfig rcfg_small = cfg;
+        rcfg_small.max_in_memory_requests = 3u;
+        MonitorStore reloaded(rcfg_small);
+        CHECK(reloaded.get_requests(10, -1.0).size() == 3u);
+        CHECK(reloaded.live_window_seconds() == 300u);
+
+        {
+            const auto bad_dir = make_temp_dir("issue3_bad_settings");
+            {
+                std::ofstream sf(bad_dir / "settings.json");
+                sf << R"({"client_names":{"1.2.3.4":123},"proxies":[999]})";
+            }
+            MonitorStoreConfig bcfg = cfg;
+            bcfg.data_dir = bad_dir;
+            MonitorStore bstore(bcfg);
+            {
+                std::ofstream sf(bad_dir / "settings.json", std::ios::trunc);
+                sf << "[]";
+            }
+            MonitorStore bstore2(bcfg);
+            std::error_code bec;
+            std::filesystem::remove_all(bad_dir, bec);
+        }
+    }
+
+    // 2. Live HTTP routes (/api/health, /api/snapshot?history=1, /api/stream SSE, /api/requests, /api/summary, /api/stats, /api/settings)
+    {
+        CpuServerStartOptions opts{};
+        opts.enable_webui             = true;
+        opts.initial_key_file_content = "sk-mon-key # admin\n";
+        auto srv = start_cpu_server_opts("issue3_http_monitor", opts);
+        srv->runner_raw->set_scripted_tokens(encode_script(" to=user<|message|>hello<|eot|>"));
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(10);
+        const httplib::Headers auth = {{"Authorization", "Bearer sk-mon-key"}};
+
+        // Auth checks on all Classic Monitor APIs vs always-open /health
+        CHECK(cli.Get("/health")->status == 200);
+        CHECK(cli.Get("/api/health")->status == 401);
+        CHECK(cli.Get("/api/stream")->status == 401);
+        CHECK(cli.Get("/api/requests")->status == 401);
+        CHECK(cli.Get("/api/summary")->status == 401);
+        CHECK(cli.Get("/api/stats")->status == 401);
+        CHECK(cli.Get("/api/settings")->status == 401);
+        CHECK(cli.Post("/api/settings", "{}", "application/json")->status == 401);
+
+        auto ah = cli.Get("/api/health", auth);
+        REQUIRE(ah != nullptr);
+        CHECK(ah->status == 200);
+        CHECK(nlohmann::json::parse(ah->body)["status"] == "ok");
+
+        // Run one completion (with X-Forwarded-Host header) to populate request history
+        httplib::Headers auth_xfh = auth;
+        auth_xfh.emplace("X-Forwarded-Host", "valinor.lan");
+        auto cr = cli.Post(
+            "/v1/chat/completions",
+            auth_xfh,
+            R"({"model":"Mock-Muse-CPU","messages":[{"role":"user","content":"Hi"}],"max_tokens":8})",
+            "application/json");
+        REQUIRE(cr != nullptr);
+        REQUIRE(cr->status == 200);
+
+        // /api/snapshot?history=1
+        auto sn = cli.Get("/api/snapshot?history=1", auth);
+        REQUIRE(sn != nullptr);
+        CHECK(sn->status == 200);
+        const auto sj = nlohmann::json::parse(sn->body);
+        CHECK(sj["engine"] == "valinor-native");
+        CHECK(sj["active_slots"].is_array());
+        CHECK(sj["history"]["prefill"].is_array());
+        CHECK(sj["last"].is_object());
+
+        // /api/requests (default, valid params, and invalid params), /api/summary, /api/stats (default & 24h)
+        CHECK(cli.Get("/api/requests", auth)->status == 200);
+        CHECK(cli.Get("/api/requests?limit=bad&before=bad", auth)->status == 200);
+        auto rq = cli.Get("/api/requests?limit=5&before=9999999999", auth);
+        REQUIRE(rq != nullptr);
+        CHECK(rq->status == 200);
+        CHECK(nlohmann::json::parse(rq->body).size() == 1u);
+
+        auto sm = cli.Get("/api/summary", auth);
+        REQUIRE(sm != nullptr);
+        CHECK(sm->status == 200);
+        CHECK(nlohmann::json::parse(sm->body)["since_restart"]["requests"] == 1);
+
+        CHECK(cli.Get("/api/stats", auth)->status == 200);
+        auto st = cli.Get("/api/stats?range=24h", auth);
+        REQUIRE(st != nullptr);
+        CHECK(st->status == 200);
+        CHECK(nlohmann::json::parse(st->body)["range"] == "24h");
+
+        // /api/settings GET & POST (valid + malformed JSON + 400 validation)
+        auto sg = cli.Get("/api/settings", auth);
+        REQUIRE(sg != nullptr);
+        CHECK(sg->status == 200);
+        CHECK(nlohmann::json::parse(sg->body)["fields"].size() == 11u);
+
+        auto sp_ok = cli.Post("/api/settings", auth, R"({"log_rows":15,"stream_idle_s":0.25})", "application/json");
+        REQUIRE(sp_ok != nullptr);
+        CHECK(sp_ok->status == 200);
+        CHECK(nlohmann::json::parse(sp_ok->body)["changed"].size() == 2u);
+
+        CHECK(cli.Post("/api/settings", auth, "{bad", "application/json")->status == 400);
+        auto sp_bad = cli.Post("/api/settings", auth, R"({"log_rows":999})", "application/json");
+        REQUIRE(sp_bad != nullptr);
+        CHECK(sp_bad->status == 400);
+
+        // /api/stream SSE: read `event: init`, `event: snapshot`, AND live `live_window_min` resize -> second `event: init`!
+        {
+            httplib::Request sreq;
+            sreq.method = "GET";
+            sreq.path   = "/api/stream";
+            sreq.headers = auth;
+            std::string sse_buf;
+            int frames_seen = 0;
+            bool resized = false;
+            sreq.content_receiver = [&](const char* data, size_t len, uint64_t, uint64_t) -> bool {
+                sse_buf.append(data, len);
+                size_t pos = 0u;
+                int cnt = 0;
+                while ((pos = sse_buf.find("\n\n", pos)) != std::string::npos) {
+                    ++cnt;
+                    pos += 2u;
+                }
+                frames_seen = cnt;
+                if (frames_seen == 2 && !resized) {
+                    resized = true;
+                    httplib::Client c2("127.0.0.1", srv->port);
+                    (void)c2.Post("/api/settings", auth, R"({"live_window_min":6})", "application/json");
+                }
+                return frames_seen < 3;
+            };
+            (void)cli.send(sreq);
+            CHECK(sse_buf.find("event: init\n") != std::string::npos);
+            CHECK(sse_buf.find("event: snapshot\n") != std::string::npos);
+            CHECK(sse_buf.find("\"history\":") != std::string::npos);
+        }
+
+        // Verify server stop() wakes an active /api/stream connection cleanly without hanging!
+        {
+            std::atomic<bool> got_init{false};
+            std::thread sse_th([&]() {
+                httplib::Client c3("127.0.0.1", srv->port);
+                c3.set_read_timeout(5);
+                httplib::Request r;
+                r.method  = "GET";
+                r.path    = "/api/stream";
+                r.headers = auth;
+                r.content_receiver = [&](const char*, size_t, uint64_t, uint64_t) -> bool {
+                    got_init.store(true, std::memory_order_release);
+                    return true;
+                };
+                (void)c3.send(r);
+            });
+            for (int i = 0; i < 100 && !got_init.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(got_init.load(std::memory_order_acquire));
+            srv->http->stop();
+            sse_th.join();
+        }
+    }
+
+    // 3. Open-access same-origin vs cross-origin CSRF guard on POST /api/settings + X-Forwarded-Host + run_blocking()
+    {
+        CpuServerStartOptions open_opts{};
+        open_opts.enable_webui = true;
+        auto srv = start_cpu_server_opts("issue3_settings_origin", open_opts);
+        httplib::Client cli("127.0.0.1", srv->port);
+
+        // Same-origin HTTP LAN Host (non-loopback) & X-Forwarded-Host => allowed
+        httplib::Headers h_http{{"Host", "192.168.10.20:9931"}, {"Origin", "http://192.168.10.20:9931/settings"}};
+        auto r1 = cli.Post("/api/settings", h_http, R"({"log_rows":14})", "application/json");
+        REQUIRE(r1 != nullptr);
+        CHECK(r1->status == 200);
+
+        httplib::Headers h_https{{"Host", "valinor.lan"}, {"Origin", "https://valinor.lan"}};
+        auto r2 = cli.Post("/api/settings", h_https, R"({"log_rows":16})", "application/json");
+        REQUIRE(r2 != nullptr);
+        CHECK(r2->status == 200);
+
+        // Non-http(s) Origin & cross-origin Origin => 403
+        httplib::Headers h_badscheme{{"Origin", "ftp://valinor.lan"}};
+        CHECK(cli.Post("/api/settings", h_badscheme, R"({"log_rows":16})", "application/json")->status == 403);
+        httplib::Headers h_evil{{"Origin", "http://evil.example"}};
+        CHECK(cli.Post("/api/settings", h_evil, R"({"log_rows":16})", "application/json")->status == 403);
+
+        // Verify ValinorHttpServer::run_blocking() + stop() lifecycle cleanly (no concurrent ticker double-join!)
+        HttpServerConfig bcfg{};
+        bcfg.host = "127.0.0.1";
+        bcfg.port = 0;
+        ValinorHttpServer b_http(bcfg, srv->scheduler.get(), nullptr);
+        auto bport = b_http.bind();
+        REQUIRE(bport.ok());
+        std::thread run_th([&]() { (void)b_http.run_blocking(); });
+        for (int i = 0; i < 100 && !b_http.is_running(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(b_http.is_running());
+        httplib::Client bcli("127.0.0.1", bport.value());
+        auto bh = bcli.Get("/health");
+        REQUIRE(bh != nullptr);
+        CHECK(bh->status == 200);
+        b_http.stop();
+        run_th.join();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(data_dir, ec);
 }

@@ -44,6 +44,10 @@ struct InferenceRequest {
     std::string                                request_id;
     std::string                                model;
     std::string                                api_key_name             = "anonymous";
+    std::string                                client_ip;
+    std::string                                client_via;
+    std::string                                client_site;
+    std::string                                client_country;
     ApiKeyPriority                             priority                 = ApiKeyPriority::Normal;
     bool                                       stream                   = false;
     bool                                       is_chat                  = true;
@@ -95,17 +99,26 @@ enum class SlotPhase : uint8_t {
 [[nodiscard]] std::string_view slot_phase_name(SlotPhase phase) noexcept;
 
 struct SlotSnapshot {
-    uint32_t    slot_id          = 0u;
-    SlotPhase   phase            = SlotPhase::Idle;
+    uint32_t    slot_id              = 0u;
+    SlotPhase   phase                = SlotPhase::Idle;
     std::string request_id;
     std::string api_key_name;
-    uint32_t    prompt_tokens    = 0u;
-    uint32_t    prompt_processed = 0u;
-    uint32_t    generated_tokens = 0u;
-    double      prompt_tok_per_s = 0.0;
-    double      decode_tok_per_s = 0.0;
-    double      spec_tok_per_upd = 0.0;
-    bool        has_vision       = false;
+    uint32_t    prompt_tokens        = 0u;
+    uint32_t    prompt_processed     = 0u;
+    uint32_t    generated_tokens     = 0u;
+    double      prompt_tok_per_s     = 0.0;
+    double      decode_tok_per_s     = 0.0;
+    double      spec_tok_per_upd     = 0.0;
+    bool        has_vision           = false;
+    uint32_t    prefix_cached_tokens = 0u;
+    int64_t     t_start_epoch_ms     = 0;
+    double      elapsed_s            = 0.0;
+    double      ttft_s               = -1.0;
+    uint32_t    vision_images        = 0u;
+    std::string client_ip;
+    std::string client_via;
+    std::string client_site;
+    std::string client_country;
 };
 
 enum class ModelState : uint8_t {
@@ -161,12 +174,16 @@ struct ServerMetricsSnapshot {
     std::string               model_id;
     std::string               architecture;
     uint32_t                  world_size                 = 1u;
+    uint32_t                  max_ctx                    = 0u;
+    std::string               drafter_name;
+    std::string               topology;
     uint32_t                  loop_count_active          = 1u;
     uint64_t                  hot_swap_count             = 0u;
     uint64_t                  idle_unload_count          = 0u;
     uint64_t                  auto_reload_count          = 0u;
     uint64_t                  requests_total             = 0u;
     uint64_t                  prompt_tokens_total        = 0u;
+    uint64_t                  cached_tokens_total        = 0u;
     uint64_t                  generated_tokens_total     = 0u;
     uint64_t                  spec_accepted_tokens_total = 0u;
     uint64_t                  spec_steps_total           = 0u;

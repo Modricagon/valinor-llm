@@ -18,6 +18,7 @@
 #include "valinor/server/conversation_cache.hpp"
 #include "valinor/server/http_server.hpp"
 #include "valinor/server/memd_client.hpp"
+#include "valinor/server/monitor_store.hpp"
 #include "valinor/server/reconfigure.hpp"
 #include "valinor/server/scheduler.hpp"
 
@@ -26,6 +27,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -1040,20 +1042,105 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     } else {
         lcfg.dynamic_pool_bytes = std::max<uint64_t>(lcfg.dynamic_pool_bytes, drafter_dyn_bytes + staging_2slot_bytes);
     }
+    const bool resolved_lazy =
+        base_opts.mmproj_lazy_gpu.value_or(active_plan.has_value() ? active_plan->mmproj_lazy_gpu : true);
+    const uint32_t resolved_ttl =
+        base_opts.mmproj_gpu_ttl_sec.value_or(
+            active_plan.has_value() ? static_cast<uint32_t>(std::max(0, active_plan->mmproj_gpu_ttl_sec)) : 30u);
+
     if (!mmproj_path.empty() && base_opts.mmproj_offload) {
         auto vis_est = engine::vision::MuseVisionEncoder::estimate_required_dynamic_pool_bytes(mmproj_path);
         if (!vis_est.ok()) {
             return vis_est.status();
         }
-        uint64_t vis_extra = vis_est.value();
-        // Bound Rank-0 vision DynamicPool safely against available VRAM headroom so tight GPUs
-        // gracefully fall back to layer-streaming mode (~256 MiB) instead of OOMing on load.
-        const uint64_t r0_free = (!lcfg.world.ranks.empty() && lcfg.world.ranks[0].vram_free_bytes > 0u)
-                                     ? lcfg.world.ranks[0].vram_free_bytes
-                                     : 0u;
-        if (r0_free > 0u && vis_extra > r0_free / 2u) {
-            vis_extra = std::min<uint64_t>(vis_extra, 320ull * 1024ull * 1024ull);
+        auto vis_stream_est = engine::vision::MuseVisionEncoder::estimate_streaming_dynamic_pool_bytes(mmproj_path);
+        if (!vis_stream_est.ok()) {
+            return vis_stream_est.status();
         }
+
+        // Compute Rank 0 dedicated local VRAM headroom before adding vision DynamicPool so
+        // tight 16 GiB GPUs (e.g. RX 9070 XT + 30B + DFlash2) reuse the existing DynamicPool
+        // via streaming mode + transient drafter eviction instead of tripping Local VRAM guard!
+        constexpr uint64_t kMiB = 1024ull * 1024ull;
+        uint64_t r0_cap_bytes = 0u;
+        if (active_plan.has_value() && !active_plan->ranks.empty()) {
+            const auto& rp0 = active_plan->ranks[0];
+            uint64_t cap_mib = rp0.vram_free_mib;
+            if (rp0.vram_budget_mib > 0u) {
+                cap_mib = (cap_mib > 0u) ? std::min(cap_mib, rp0.vram_budget_mib) : rp0.vram_budget_mib;
+            }
+            const uint64_t safety_mib = (rp0.vram_budget_mib > 0u) ? 128u : 256u;
+            r0_cap_bytes = (cap_mib > safety_mib) ? ((cap_mib - safety_mib) * kMiB) : 0u;
+        } else {
+            if (probed_gpus.empty()) {
+                if (auto hw_res = core::probe_os_hardware(env); hw_res.ok()) {
+                    probed_gpus = std::move(hw_res.value().gpus);
+                }
+            }
+            const core::GpuDeviceInfo* matched = nullptr;
+            const std::string r0_bdf = !lcfg.world.ranks.empty() ? lcfg.world.ranks[0].pci_bus_id : std::string{};
+            if (!r0_bdf.empty()) {
+                for (const auto& pg : probed_gpus) {
+                    if (pg.pci_bus_id == r0_bdf) {
+                        matched = &pg;
+                        break;
+                    }
+                }
+            }
+            if (matched == nullptr) {
+                for (const auto& pg : probed_gpus) {
+                    if (pg.is_discrete || pg.is_unified) {
+                        matched = &pg;
+                        break;
+                    }
+                }
+            }
+            if (matched != nullptr && matched->vram_free_mib > 0u) {
+                uint64_t cap_mib = matched->vram_free_mib;
+                if (matched->vram_budget_mib > 0u) {
+                    cap_mib = std::min(cap_mib, matched->vram_budget_mib);
+                }
+                const uint64_t safety_mib = (matched->vram_budget_mib > 0u) ? 128u : 256u;
+                r0_cap_bytes = (cap_mib > safety_mib) ? ((cap_mib - safety_mib) * kMiB) : 0u;
+            } else if (!lcfg.world.ranks.empty() && lcfg.world.ranks[0].vram_free_bytes > 256ull * kMiB) {
+                r0_cap_bytes = lcfg.world.ranks[0].vram_free_bytes - 256ull * kMiB;
+            }
+        }
+
+        const uint64_t existing_r0_dyn = lcfg.dynamic_pool_bytes + lcfg.rank0_dynamic_pool_extra_bytes;
+        uint64_t r0_pre_vision_bytes   = existing_r0_dyn;
+        if (active_plan.has_value() && active_plan->planned_static_weights_mib > 0u) {
+            r0_pre_vision_bytes =
+                (active_plan->planned_static_weights_mib +
+                 active_plan->planned_state_kv_mib +
+                 active_plan->planned_scratch_mib) * kMiB + existing_r0_dyn;
+        } else if (model_summary_res.ok()) {
+            const auto& ms = model_summary_res.value();
+            uint64_t dense_b = (ms.dense_bytes > 0u) ? ms.dense_bytes : ms.total_tensor_bytes;
+            if (lcfg.host_embed && dense_b > ms.embed_bytes) {
+                dense_b -= ms.embed_bytes;
+            }
+            if (lcfg.overflow_ffn_layers > 0u && ms.block_count > 0u && ms.ffn_dense_bytes > 0u) {
+                const uint64_t off_b = (ms.ffn_dense_bytes / ms.block_count) * lcfg.overflow_ffn_layers;
+                dense_b = (dense_b > off_b) ? (dense_b - off_b) : 0u;
+            }
+            const double w_share = (!lcfg.world.ranks.empty() && lcfg.world.ranks[0].shard_weight > 0.0)
+                                       ? lcfg.world.ranks[0].shard_weight
+                                       : (1.0 / static_cast<double>(std::max<uint32_t>(1u, lcfg.world.world_size)));
+            const uint64_t rank0_static_b = static_cast<uint64_t>(static_cast<double>(dense_b) * w_share * 1.04);
+            const uint64_t kv_scratch_est = 768ull * kMiB;
+            r0_pre_vision_bytes = rank0_static_b + kv_scratch_est + existing_r0_dyn;
+        }
+
+        engine::vision::VisionPoolSizingInput vsin{};
+        vsin.full_vram_bytes         = vis_est.value();
+        vsin.streaming_vram_bytes    = vis_stream_est.value();
+        vsin.existing_dyn_pool_bytes = existing_r0_dyn;
+        vsin.has_rank0_headroom      = (r0_cap_bytes > 0u);
+        vsin.rank0_headroom_bytes    = (r0_cap_bytes > r0_pre_vision_bytes) ? (r0_cap_bytes - r0_pre_vision_bytes) : 0u;
+        vsin.lazy_gpu                = resolved_lazy;
+
+        const uint64_t vis_extra = engine::vision::compute_vision_dynamic_pool_extra_bytes(vsin);
         lcfg.rank0_dynamic_pool_extra_bytes += vis_extra;
     }
 
@@ -1062,14 +1149,10 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     }
 
     // 3b. Optional clean-room Muse Vision Encoder (--mmproj, --mmproj-lazy-gpu, --mmproj-gpu-ttl)
+    //     Always loads into host RAM first (0 MiB VRAM); eager lease (if !resolved_lazy) runs AFTER Step 4
+    //     so DFlash2 always secures its DynamicPool first without load-order contention.
     std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder;
     if (!mmproj_path.empty()) {
-        const bool resolved_lazy =
-            base_opts.mmproj_lazy_gpu.value_or(active_plan.has_value() ? active_plan->mmproj_lazy_gpu : true);
-        const uint32_t resolved_ttl =
-            base_opts.mmproj_gpu_ttl_sec.value_or(
-                active_plan.has_value() ? static_cast<uint32_t>(std::max(0, active_plan->mmproj_gpu_ttl_sec)) : 30u);
-
         auto vis = std::make_shared<engine::vision::MuseVisionEncoder>();
         engine::vision::MuseVisionConfig vcfg{};
         vcfg.mmproj_path     = mmproj_path;
@@ -1079,16 +1162,6 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         vcfg.cache_ram_bytes = base_opts.vision_cache_ram_mib * 1024ull * 1024ull;
         if (auto vst = vis->load(vcfg); !vst.ok()) {
             return vst;
-        }
-        if (!resolved_lazy && base_opts.mmproj_offload) {
-            if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner.get())) {
-                if (muse->world_size() >= 1u && muse->rank_arena(0u).device_id() >= 0) {
-                    if (auto lst = vis->acquire_gpu_lease(muse->rank_arena(0u)); !lst.ok()) {
-                        std::cerr << "[valinor-server] warning: eager vision GPU lease failed ("
-                                  << lst.to_string() << "); falling back to lazy/CPU vision\n";
-                    }
-                }
-            }
         }
         vision_encoder = std::move(vis);
     }
@@ -1208,6 +1281,16 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         } else if (suffix_owner) {
             active_drafter = std::move(suffix_owner);
         }
+
+        // Eager vision GPU lease (only when --no-mmproj-lazy-gpu) runs AFTER drafter loads
+        // so DFlash2 always claims its DynamicPool first without load-order contention.
+        if (vision_encoder && !resolved_lazy && base_opts.mmproj_offload &&
+            muse->world_size() >= 1u && muse->rank_arena(0u).device_id() >= 0) {
+            if (auto lst = vision_encoder->acquire_gpu_lease(muse->rank_arena(0u)); !lst.ok()) {
+                std::cerr << "[valinor-server] warning: eager vision GPU lease failed ("
+                          << lst.to_string() << "); falling back to lazy/CPU vision\n";
+            }
+        }
     }
 
     if (out_meta != nullptr) {
@@ -1239,6 +1322,13 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
 } // namespace
 
 int main(int argc, char** argv) {
+    // Issue #2 (server half): force unbuffered stdout/stderr so piped launchers and redirected
+    // log files receive [valinor-server] listening=http://... and every status line immediately.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    std::cout << std::unitbuf;
+    std::cerr << std::unitbuf;
+
     ServerCliOptions         opts{};
     std::vector<std::string> raw_args;
     std::string              parse_err;
@@ -1416,6 +1506,20 @@ int main(int argc, char** argv) {
     scfg.idle_unload_sec        = opts.idle_unload_sec;
     scfg.auto_reload_on_request = opts.auto_reload_on_request;
 
+    // Classic Monitor Telemetry & Request History Store (shared by scheduler & HTTP server)
+    server::MonitorStoreConfig mcfg{};
+    {
+        const auto env_mon = env.get("VALINOR_MONITOR_DATA_DIR");
+        if (env_mon.has_value() && (*env_mon == "none" || *env_mon == "off" || *env_mon == "memory")) {
+            mcfg.data_dir.clear();
+        } else if (env_mon.has_value() && !env_mon->empty()) {
+            mcfg.data_dir = std::filesystem::path(*env_mon);
+        } else {
+            mcfg.data_dir = core::default_data_dir(env) / "monitor";
+        }
+    }
+    server::MonitorStore monitor_store(std::move(mcfg));
+
     server::ServerScheduler scheduler(
         scfg,
         std::move(init_bundle.runner),
@@ -1429,7 +1533,8 @@ int main(int argc, char** argv) {
         conv_cache,
         std::move(model_loader),
         std::move(init_bundle.aux_owner),
-        std::move(init_bundle.vision_encoder));
+        std::move(init_bundle.vision_encoder),
+        &monitor_store);
     scheduler.start();
 
     server::HttpServerConfig hcfg{};
@@ -1438,7 +1543,7 @@ int main(int argc, char** argv) {
     hcfg.http_threads = std::max<uint32_t>(32u, resolved_parallel * 4u);
     hcfg.enable_webui = !opts.no_webui;
 
-    server::ValinorHttpServer http_srv(hcfg, &scheduler, &runtime_store, &api_keys);
+    server::ValinorHttpServer http_srv(hcfg, &scheduler, &runtime_store, &api_keys, nullptr, &monitor_store);
     auto bind_res = http_srv.bind();
     if (!bind_res.ok()) {
         std::cerr << "[valinor-server] bind failed: " << bind_res.status().to_string() << "\n";

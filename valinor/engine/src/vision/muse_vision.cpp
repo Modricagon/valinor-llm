@@ -562,7 +562,12 @@ int64_t MuseVisionEncoder::now_steady_ns(const core::IClock* override_clk) const
     return rc.steady_ns();
 }
 
-core::Result<uint64_t> MuseVisionEncoder::estimate_required_dynamic_pool_bytes(
+struct VisionDynamicPoolEstimate {
+    uint64_t full_bytes      = 0u;
+    uint64_t streaming_bytes = 0u;
+};
+
+core::Result<VisionDynamicPoolEstimate> estimate_vision_dynamic_pool_bytes_impl(
     const std::filesystem::path& mmproj_path,
     const core::IFileSystem* fs) {
     core::RealFileSystem real_fs;
@@ -582,39 +587,116 @@ core::Result<uint64_t> MuseVisionEncoder::estimate_required_dynamic_pool_bytes(
     const auto& spec = spec_res.value();
     const auto& gguf = gguf_res.value();
 
-    uint64_t total_b = 65536ull;
     const uint32_t D = spec.hidden_size;
-    total_b += align_up_256(static_cast<uint64_t>(D) * 3u * spec.patch_size * spec.patch_size * sizeof(float));
-    total_b += 5ull * align_up_256(static_cast<uint64_t>(D) * sizeof(float)); // patch_b + pre/post_ln
-
-    auto add_mat = [&](std::string_view name) {
+    auto mat_bytes = [&](std::string_view name) -> uint64_t {
         if (const auto* ti = gguf.find_tensor(name); ti != nullptr && ti->n_dims >= 2u) {
             const auto q = kernels::quant_id_from_gguf(ti->quant_type);
-            total_b += align_up_256(kernels::repacked_matrix_bytes(
+            return align_up_256(kernels::repacked_matrix_bytes(
                 q, static_cast<uint32_t>(ti->dims[1]), static_cast<uint32_t>(ti->dims[0])));
         }
+        return 0u;
     };
-    add_mat("mm.0.weight");
-    add_mat("mm.1.weight");
-    add_mat("mm.2.weight");
-    total_b += align_up_256(static_cast<uint64_t>(spec.mm0_out) * sizeof(float));
-    total_b += align_up_256(static_cast<uint64_t>(spec.mm1_out) * sizeof(float));
-    total_b += align_up_256(static_cast<uint64_t>(spec.projection_dim) * sizeof(float));
 
+    uint64_t common_b = 8192ull;
+    common_b += align_up_256(static_cast<uint64_t>(D) * 3u * spec.patch_size * spec.patch_size * sizeof(float));
+    common_b += 5ull * align_up_256(static_cast<uint64_t>(D) * sizeof(float)); // patch_b + pre/post_ln
+    common_b += mat_bytes("mm.0.weight");
+    common_b += mat_bytes("mm.1.weight");
+    common_b += mat_bytes("mm.2.weight");
+    common_b += align_up_256(static_cast<uint64_t>(spec.mm0_out) * sizeof(float));
+    common_b += align_up_256(static_cast<uint64_t>(spec.mm1_out) * sizeof(float));
+    common_b += align_up_256(static_cast<uint64_t>(spec.projection_dim) * sizeof(float));
+
+    uint64_t max_layer_b = 0u;
+    uint64_t all_layer_b = 0u;
     for (uint32_t l = 0u; l < spec.n_layers; ++l) {
         const std::string p = "v.blk." + std::to_string(l) + ".";
-        add_mat(p + "attn_q.weight");
-        add_mat(p + "attn_k.weight");
-        add_mat(p + "attn_v.weight");
-        add_mat(p + "attn_out.weight");
-        add_mat(p + "ffn_up.weight");
-        add_mat(p + "ffn_down.weight");
-        total_b += 9ull * align_up_256(static_cast<uint64_t>(D) * sizeof(float));
-        total_b += align_up_256(static_cast<uint64_t>(spec.ffn_size) * sizeof(float));
+        uint64_t lb = 0u;
+        lb += mat_bytes(p + "attn_q.weight");
+        lb += mat_bytes(p + "attn_k.weight");
+        lb += mat_bytes(p + "attn_v.weight");
+        lb += mat_bytes(p + "attn_out.weight");
+        lb += mat_bytes(p + "ffn_up.weight");
+        lb += mat_bytes(p + "ffn_down.weight");
+        lb += 9ull * align_up_256(static_cast<uint64_t>(D) * sizeof(float));
+        lb += align_up_256(static_cast<uint64_t>(spec.ffn_size) * sizeof(float));
+        lb = align_up_256(lb + 2048ull);
+        max_layer_b = std::max(max_layer_b, lb);
+        all_layer_b += lb;
     }
 
-    total_b += compute_scratch_bytes(spec);
-    return align_up_256(total_b);
+    const uint64_t scratch_b = compute_scratch_bytes(spec);
+    VisionDynamicPoolEstimate est{};
+    est.full_bytes      = align_up_256(common_b + all_layer_b + scratch_b + 65536ull);
+    est.streaming_bytes = align_up_256(common_b + max_layer_b + scratch_b + 65536ull);
+    return est;
+}
+
+uint64_t compute_vision_dynamic_pool_extra_bytes(const VisionPoolSizingInput& in) noexcept {
+    if (in.full_vram_bytes == 0u) {
+        return 0u;
+    }
+    const uint64_t stream_need =
+        (in.streaming_vram_bytes > 0u)
+            ? std::min<uint64_t>(in.streaming_vram_bytes, in.full_vram_bytes)
+            : in.full_vram_bytes;
+    if (!in.has_rank0_headroom) {
+        return in.full_vram_bytes;
+    }
+    if (in.rank0_headroom_bytes >= in.full_vram_bytes) {
+        return in.full_vram_bytes;
+    }
+    if (in.lazy_gpu) {
+        if (in.existing_dyn_pool_bytes >= stream_need) {
+            return 0u;
+        }
+        return std::min<uint64_t>(stream_need, in.rank0_headroom_bytes);
+    }
+    if (in.rank0_headroom_bytes >= stream_need) {
+        return stream_need;
+    }
+    if (in.existing_dyn_pool_bytes >= stream_need) {
+        return 0u;
+    }
+    return in.rank0_headroom_bytes;
+}
+
+core::Result<uint64_t> MuseVisionEncoder::estimate_required_dynamic_pool_bytes(
+    const std::filesystem::path& mmproj_path,
+    const core::IFileSystem* fs) {
+    auto est = estimate_vision_dynamic_pool_bytes_impl(mmproj_path, fs);
+    if (!est.ok()) {
+        return est.status();
+    }
+    return est.value().full_bytes;
+}
+
+core::Result<uint64_t> MuseVisionEncoder::estimate_streaming_dynamic_pool_bytes(
+    const std::filesystem::path& mmproj_path,
+    const core::IFileSystem* fs) {
+    auto est = estimate_vision_dynamic_pool_bytes_impl(mmproj_path, fs);
+    if (!est.ok()) {
+        return est.status();
+    }
+    return est.value().streaming_bytes;
+}
+
+bool MuseVisionEncoder::is_image_cached(std::span<const uint8_t> raw_image_bytes) const {
+    if (!loaded_) {
+        return false;
+    }
+    auto dims_res = probe_image_dimensions(raw_image_bytes);
+    if (!dims_res.ok()) {
+        return false;
+    }
+    auto grid_res = compute_smart_resize_grid(
+        dims_res.value().height, dims_res.value().width, spec_.preprocess_config());
+    if (!grid_res.ok()) {
+        return false;
+    }
+    const auto key = compute_vision_cache_key(
+        raw_image_bytes, spec_.mmproj_fingerprint, grid_res.value().grid_h, grid_res.value().grid_w);
+    return cache_.contains(key);
 }
 
 core::Status MuseVisionEncoder::load(

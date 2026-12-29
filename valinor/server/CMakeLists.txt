@@ -9,6 +9,7 @@ add_library(valinor_server_core STATIC
     src/memd_client.cpp
     src/conversation_cache.cpp
     src/protocol.cpp
+    src/monitor_store.cpp
     src/scheduler.cpp
     src/http_server.cpp
 )

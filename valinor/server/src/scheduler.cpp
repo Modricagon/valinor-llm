@@ -31,12 +31,16 @@ int64_t now_steady_ns(const core::IClock* clk) {
     return rc.steady_ns();
 }
 
-int64_t now_epoch_sec(const core::IClock* clk) {
+int64_t now_epoch_ms(const core::IClock* clk) {
     if (clk != nullptr) {
-        return clk->system_epoch_ns() / 1'000'000'000LL;
+        return clk->system_epoch_ns() / 1'000'000LL;
     }
     core::RealClock rc;
-    return rc.system_epoch_ns() / 1'000'000'000LL;
+    return rc.system_epoch_ns() / 1'000'000LL;
+}
+
+int64_t now_epoch_sec(const core::IClock* clk) {
+    return now_epoch_ms(clk) / 1000LL;
 }
 
 void expand_vision_prompt_tokens(
@@ -442,6 +446,52 @@ void JobHandle::cancel() noexcept {
 }
 
 // ---------------------------------------------------------------------------
+// ScopedVisionLeaseGuard (Zone 1 Pure Host RAII)
+// ---------------------------------------------------------------------------
+ScopedVisionLeaseGuard::ScopedVisionLeaseGuard(
+    engine::IModalityEncoder* encoder,
+    engine::IDrafter* drafter,
+    engine::runtime::VramArena* arena,
+    const engine::runtime::HipStream* stream,
+    std::function<void()> release_staging_cb) noexcept
+    : encoder_(encoder),
+      drafter_(drafter),
+      arena_(arena),
+      stream_(stream) {
+    if (encoder_ == nullptr || arena_ == nullptr) {
+        return;
+    }
+    if (encoder_->is_gpu_resident()) {
+        gpu_ready_ = true;
+        return;
+    }
+    auto st = encoder_->acquire_gpu_lease(*arena_);
+    if (st.ok()) {
+        gpu_ready_ = true;
+        return;
+    }
+    if (st.code == core::ErrorCode::OutOfMemory && drafter_ != nullptr && !drafter_->is_evicted()) {
+        if (release_staging_cb) {
+            release_staging_cb();
+        }
+        if (drafter_->evict_for_prefill().ok()) {
+            evicted_drafter_ = true;
+            st = encoder_->acquire_gpu_lease(*arena_);
+            gpu_ready_ = st.ok();
+        }
+    }
+}
+
+ScopedVisionLeaseGuard::~ScopedVisionLeaseGuard() noexcept {
+    if (evicted_drafter_) {
+        encoder_->release_gpu_lease();
+        if (stream_ != nullptr) {
+            (void)drafter_->restore_after_prefill(*stream_, *arena_);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ServerScheduler
 // ---------------------------------------------------------------------------
 ServerScheduler::ServerScheduler(
@@ -457,7 +507,8 @@ ServerScheduler::ServerScheduler(
     std::shared_ptr<ConversationCacheManager> conversation_cache,
     ModelLoaderFn model_loader,
     std::shared_ptr<void> initial_aux_owner,
-    std::shared_ptr<engine::vision::MuseVisionEncoder> initial_vision_encoder)
+    std::shared_ptr<engine::vision::MuseVisionEncoder> initial_vision_encoder,
+    MonitorStore* monitor_store)
     : cfg_(std::move(cfg)),
       tokenizer_(std::move(tokenizer)),
       chat_template_(std::move(chat_template)),
@@ -470,7 +521,8 @@ ServerScheduler::ServerScheduler(
       clock_(clock),
       health_guard_(std::move(health_guard)),
       api_keys_(api_keys),
-      cache_manager_(std::move(conversation_cache)) {
+      cache_manager_(std::move(conversation_cache)),
+      monitor_store_(monitor_store) {
     cfg_.num_slots = std::clamp<uint32_t>(cfg_.num_slots, 1u, engine::runtime::kMaxParallelSlots);
     if (cfg_.interleave_prefill_chunk == 0u) {
         cfg_.interleave_prefill_chunk = 256u;
@@ -637,6 +689,9 @@ void ServerScheduler::sync_cached_model_state() {
         cached_model_id_          = cfg_.model_id;
         cached_model_path_        = cfg_.model_path;
         cached_draft_model_path_  = cfg_.draft_model_path;
+        cached_drafter_name_      = !cfg_.draft_model_path.empty()
+                                        ? std::string("DFlash2")
+                                        : (drafter_ ? std::string("Suffix") : std::string{});
         cached_mmproj_path_       = cfg_.mmproj_path;
         cached_loop_adapter_path_ = cfg_.loop_adapter_path;
         cached_vision_ref_        = vision_encoder_;
@@ -652,6 +707,7 @@ void ServerScheduler::sync_cached_model_state() {
         cached_model_id_.clear();
         cached_model_path_.clear();
         cached_draft_model_path_.clear();
+        cached_drafter_name_.clear();
         cached_mmproj_path_.clear();
         cached_loop_adapter_path_.clear();
         cached_vision_ref_.reset();
@@ -964,20 +1020,33 @@ void ServerScheduler::push_event(
 }
 
 void ServerScheduler::update_slot_snapshot(const SlotContext& slot) {
+    const double elapsed_s =
+        (slot.phase != SlotPhase::Idle && slot.t_start_ns > 0)
+            ? std::max(0.0, static_cast<double>(now_steady_ns(clock_) - slot.t_start_ns) / 1e9)
+            : 0.0;
     std::lock_guard<std::mutex> lk(state_mu_);
     if (slot.slot_id < slot_snapshots_.size()) {
-        auto& snap            = slot_snapshots_[slot.slot_id];
-        snap.slot_id          = slot.slot_id;
-        snap.phase            = slot.phase;
-        snap.request_id       = slot.request_id;
-        snap.api_key_name     = slot.api_key_name;
-        snap.prompt_tokens    = slot.prompt_tokens;
-        snap.prompt_processed = slot.prompt_processed;
-        snap.generated_tokens = slot.generated_tokens;
-        snap.prompt_tok_per_s = slot.prompt_tok_per_s;
-        snap.decode_tok_per_s = slot.decode_tok_per_s;
-        snap.spec_tok_per_upd = slot.spec_tok_per_upd;
-        snap.has_vision       = slot.has_vision;
+        auto& snap                = slot_snapshots_[slot.slot_id];
+        snap.slot_id              = slot.slot_id;
+        snap.phase                = slot.phase;
+        snap.request_id           = slot.request_id;
+        snap.api_key_name         = slot.api_key_name;
+        snap.client_ip            = slot.req.client_ip;
+        snap.client_via           = slot.req.client_via;
+        snap.client_site          = slot.req.client_site;
+        snap.client_country       = slot.req.client_country;
+        snap.prompt_tokens        = slot.prompt_tokens;
+        snap.prefix_cached_tokens = slot.prefix_cached_tokens;
+        snap.prompt_processed     = slot.prompt_processed;
+        snap.generated_tokens     = slot.generated_tokens;
+        snap.prompt_tok_per_s     = slot.prompt_tok_per_s;
+        snap.decode_tok_per_s     = slot.decode_tok_per_s;
+        snap.spec_tok_per_upd     = slot.spec_tok_per_upd;
+        snap.t_start_epoch_ms     = slot.t_start_epoch_ms;
+        snap.elapsed_s            = elapsed_s;
+        snap.ttft_s               = slot.ttft_s;
+        snap.has_vision           = slot.has_vision;
+        snap.vision_images        = slot.vision_images;
     }
 }
 
@@ -1027,12 +1096,18 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
     slot.request_id.clear();
     slot.api_key_name.clear();
     slot.prompt_tokens        = 0u;
+    slot.prefix_cached_tokens = 0u;
     slot.prompt_processed     = 0u;
     slot.generated_tokens     = 0u;
     slot.prompt_tok_per_s     = 0.0;
     slot.decode_tok_per_s     = 0.0;
     slot.spec_tok_per_upd     = 0.0;
+    slot.t_start_epoch_ms     = 0;
+    slot.ttft_s               = -1.0;
     slot.has_vision           = false;
+    slot.vision_images        = 0u;
+    slot.spec_steps_start     = 0u;
+    slot.spec_accepted_start  = 0u;
     slot.req                  = InferenceRequest{};
     slot.ch.reset();
     slot.prompt_tokens_vec.clear();
@@ -1169,8 +1244,14 @@ bool ServerScheduler::handle_slot_token(
         slot.phase               = SlotPhase::Decode;
         slot.prompt_processed    = slot.prompt_tokens;
         slot.final_res.prompt_ms = static_cast<double>(slot.t_first_ns - slot.t_start_ns) / 1e6;
-        if (slot.final_res.prompt_ms > 0.0) {
-            slot.prompt_tok_per_s = static_cast<double>(slot.prompt_tokens) * 1000.0 / slot.final_res.prompt_ms;
+        slot.ttft_s              = slot.final_res.prompt_ms / 1000.0;
+        const uint32_t cached    = std::max(slot.prefix_cached_tokens, slot.final_res.prefix_cached_tokens);
+        const uint32_t uncached_prompt =
+            (slot.prompt_tokens > cached) ? (slot.prompt_tokens - cached) : 0u;
+        if (slot.final_res.prompt_ms > 0.0 && uncached_prompt > 0u) {
+            slot.prompt_tok_per_s = static_cast<double>(uncached_prompt) * 1000.0 / slot.final_res.prompt_ms;
+        } else {
+            slot.prompt_tok_per_s = 0.0;
         }
     }
 
@@ -1242,6 +1323,7 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
     }
 
     const uint32_t prompt_toks = slot.final_res.prompt_tokens;
+    const uint32_t cached_toks = slot.final_res.prefix_cached_tokens;
     const uint32_t gen_toks    = slot.final_res.completion_tokens;
     const bool     ephem_hint  = slot.req.has_ephemeral_cache_hint;
     const uint32_t sid         = slot.slot_id;
@@ -1259,13 +1341,14 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
     }
 
     last_activity_ns_ = now_steady_ns(clock_);
+    const auto tel = runner_ ? runner_->telemetry() : engine::RunnerTelemetry{};
     {
-        const auto tel = runner_ ? runner_->telemetry() : engine::RunnerTelemetry{};
         std::lock_guard<std::mutex> lk(state_mu_);
         cached_tel_              = tel;
         cached_last_activity_ns_ = last_activity_ns_;
         ++requests_total_;
         prompt_tokens_total_    += prompt_toks;
+        cached_tokens_total_    += cached_toks;
         generated_tokens_total_ += gen_toks;
         if (ephem_hint) {
             ++ephemeral_cache_hints_;
@@ -1273,6 +1356,41 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
         if (sid < slot_snapshots_.size()) {
             slot_snapshots_[sid].spec_tok_per_upd = tel.spec_tok_per_update();
         }
+    }
+
+    if (monitor_store_ != nullptr) {
+        CompletedRequestRecord rec{};
+        rec.task_id           = result.request_id;
+        rec.t_start           = static_cast<double>(slot.t_start_epoch_ms) / 1000.0;
+        rec.t_end             = static_cast<double>(now_epoch_ms(clock_)) / 1000.0;
+        rec.model             = result.model;
+        rec.prompt_total      = result.prompt_tokens;
+        rec.reused            = result.prefix_cached_tokens;
+        rec.prompt_n          = (result.prompt_tokens > result.prefix_cached_tokens)
+                                    ? (result.prompt_tokens - result.prefix_cached_tokens)
+                                    : 0u;
+        rec.prompt_ms         = result.prompt_ms;
+        rec.has_prompt_timing = (result.prompt_ms > 0.0 || rec.prompt_n > 0u);
+        rec.gen_n             = result.completion_tokens;
+        rec.gen_ms            = result.predicted_ms;
+        rec.has_gen_timing    = (result.completion_tokens > 0u);
+        rec.draft_generated   = (tel.spec_steps >= slot.spec_steps_start)
+                                    ? (tel.spec_steps - slot.spec_steps_start)
+                                    : 0u;
+        rec.draft_accepted    = (tel.spec_accepted_tokens >= slot.spec_accepted_start)
+                                    ? (tel.spec_accepted_tokens - slot.spec_accepted_start)
+                                    : 0u;
+        rec.n_tokens          = result.prompt_tokens + result.completion_tokens;
+        rec.vision_images     = slot.vision_images;
+        rec.truncated         = (result.finish_reason == "length");
+        rec.cancelled         = false;
+        rec.api_key_name      = slot.api_key_name;
+        rec.finish_reason     = result.finish_reason;
+        rec.client.ip         = slot.req.client_ip;
+        rec.client.via        = slot.req.client_via;
+        rec.client.site       = slot.req.client_site;
+        rec.client.country    = slot.req.client_country;
+        monitor_store_->record_request(std::move(rec));
     }
 
     // Flush Completed/[DONE] to the HTTP client FIRST so D2H KV parking adds ZERO latency to TTFT/response!
@@ -1283,6 +1401,27 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
     // Export & park learned system-prompt prefixes and conversation KV BEFORE freeing seq_id!
     park_slot_kv_on_finish(slot);
     reset_slot_idle(slot);
+}
+
+void ServerScheduler::record_cancelled_slot(const SlotContext& slot) {
+    if (monitor_store_ == nullptr || slot.phase == SlotPhase::Idle) {
+        return;
+    }
+    CompletedRequestRecord rec{};
+    rec.task_id        = slot.request_id;
+    rec.t_start        = static_cast<double>(slot.t_start_epoch_ms) / 1000.0;
+    rec.t_end          = static_cast<double>(now_epoch_ms(clock_)) / 1000.0;
+    rec.model          = slot.final_res.model;
+    rec.prompt_total   = slot.prompt_tokens;
+    rec.reused         = slot.prefix_cached_tokens;
+    rec.vision_images  = slot.vision_images;
+    rec.cancelled      = true;
+    rec.api_key_name   = slot.api_key_name;
+    rec.client.ip      = slot.req.client_ip;
+    rec.client.via     = slot.req.client_via;
+    rec.client.site    = slot.req.client_site;
+    rec.client.country = slot.req.client_country;
+    monitor_store_->record_request(std::move(rec));
 }
 
 bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const RuntimeConfigSnapshot& rc) {
@@ -1349,17 +1488,35 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         }
         engine::runtime::VramArena*        arena0  = nullptr;
         const engine::runtime::HipStream*  stream0 = nullptr;
-        if (vision_encoder_->config().offload_to_gpu) {
-            if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
-                if (muse->world_size() >= 1u && muse->rank_arena(0u).device_id() >= 0) {
-                    arena0  = &muse->rank_arena(0u);
-                    stream0 = &muse->rank_stream(0u);
-                }
+        auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
+        if (vision_encoder_->config().offload_to_gpu && muse != nullptr &&
+            muse->world_size() >= 1u && muse->rank_arena(0u).device_id() >= 0) {
+            arena0  = &muse->rank_arena(0u);
+            stream0 = &muse->rank_stream(0u);
+        }
+        bool any_vision_cache_miss = false;
+        for (const auto& img_bytes : req.images) {
+            if (!vision_encoder_->is_image_cached(img_bytes)) {
+                any_vision_cache_miss = true;
+                break;
             }
         }
+        // Acquire GPU lease via RAII guard; on 16 GiB GPUs where DFlash2 owns DynamicPool,
+        // temporarily evicts DFlash2, runs streaming ViT, releases vision lease, and restores DFlash2!
+        ScopedVisionLeaseGuard vis_guard(
+            vision_encoder_.get(),
+            drafter_.get(),
+            any_vision_cache_miss ? arena0 : nullptr,
+            stream0,
+            std::bind(&engine::IModelRunner::release_dense_staging_leases, runner_.get()));
+        if (vis_guard.evicted_drafter()) {
+            drafter_owner_seq_id_ = 0u;
+        }
+        engine::runtime::VramArena*       use_arena  = vis_guard.acquired_gpu_lease() ? arena0 : nullptr;
+        const engine::runtime::HipStream* use_stream = vis_guard.acquired_gpu_lease() ? stream0 : nullptr;
         slot_vision_embeds.reserve(req.images.size());
         for (const auto& img_bytes : req.images) {
-            auto enc = vision_encoder_->encode_image_bytes(img_bytes, arena0, stream0);
+            auto enc = vision_encoder_->encode_image_bytes(img_bytes, use_arena, use_stream);
             if (!enc.ok()) {
                 push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, enc.status()}, true);
                 return false;
@@ -1448,11 +1605,23 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     slot.request_id           = req.request_id;
     slot.api_key_name         = req.api_key_name;
     slot.prompt_tokens        = static_cast<uint32_t>(prompt_tokens.size());
+    slot.prefix_cached_tokens = 0u;
     slot.prompt_processed     = 0u;
     slot.generated_tokens     = 0u;
     slot.prompt_tok_per_s     = 0.0;
     slot.decode_tok_per_s     = 0.0;
+    slot.t_start_epoch_ms     = now_epoch_ms(clock_);
+    slot.ttft_s               = -1.0;
     slot.has_vision           = req.has_vision_inputs || !slot_image_spans.empty();
+    slot.vision_images        = static_cast<uint32_t>(slot_vision_embeds.size());
+    if (runner_) {
+        const auto t0 = runner_->telemetry();
+        slot.spec_steps_start    = t0.spec_steps;
+        slot.spec_accepted_start = t0.spec_accepted_tokens;
+    } else {
+        slot.spec_steps_start    = 0u;
+        slot.spec_accepted_start = 0u;
+    }
     slot.req                  = std::move(job.req);
     slot.ch                   = std::move(job.ch);
     slot.prompt_tokens_vec    = std::move(prompt_tokens);
@@ -1645,6 +1814,7 @@ void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_
 
 void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slice, uint32_t slice_tokens) {
     if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
+        record_cancelled_slot(slot);
         park_slot_kv_on_finish(slot);
         reset_slot_idle(slot);
         return;
@@ -1765,11 +1935,21 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     }
 
     if (matched_tok > 0u) {
+        slot.prefix_cached_tokens           = matched_tok;
         slot.final_res.prefix_cached_tokens = matched_tok;
     }
     slot.seq_len_current = seq_after;
 
     if (!completed) {
+        const double elapsed_ms = static_cast<double>(now_steady_ns(clock_) - slot.t_start_ns) / 1e6;
+        const uint32_t newly_prefilled =
+            (slot.prompt_processed > slot.prefix_cached_tokens)
+                ? (slot.prompt_processed - slot.prefix_cached_tokens)
+                : 0u;
+        slot.prompt_tok_per_s =
+            (elapsed_ms > 0.0 && newly_prefilled > 0u)
+                ? (static_cast<double>(newly_prefilled) * 1000.0 / elapsed_ms)
+                : 0.0;
         update_slot_snapshot(slot);
         return;
     }
@@ -1895,6 +2075,7 @@ void ServerScheduler::step_decode_slots(
     if (decode_indices.size() == 1u) {
         auto& slot = slots_[decode_indices[0]];
         if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
+            record_cancelled_slot(slot);
             park_slot_kv_on_finish(slot);
             reset_slot_idle(slot);
             return;
@@ -2131,6 +2312,7 @@ void ServerScheduler::step_decode_slots(
     for (uint32_t sidx : decode_indices) {
         auto& slot = slots_[sidx];
         if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
+            record_cancelled_slot(slot);
             park_slot_kv_on_finish(slot);
             reset_slot_idle(slot);
             continue;
@@ -2586,6 +2768,7 @@ void ServerScheduler::execute_control(ControlOp& op) {
             cached_roofline_           = rf;
             requests_total_            = 0u;
             prompt_tokens_total_       = 0u;
+            cached_tokens_total_       = 0u;
             generated_tokens_total_    = 0u;
             ephemeral_cache_hints_     = 0u;
             prefill_interleaves_total_ = 0u;
@@ -2729,6 +2912,7 @@ void ServerScheduler::worker_loop() {
                 continue;
             }
             if (!s.ch || s.ch->cancelled.load(std::memory_order_acquire)) {
+                record_cancelled_slot(s);
                 reset_slot_idle(s);
                 continue;
             }
@@ -2881,6 +3065,11 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         m.model_id                  = cached_model_id_;
         m.architecture              = cached_architecture_;
         m.world_size                = cached_world_size_;
+        m.max_ctx                   = cached_max_ctx_;
+        m.drafter_name              = cached_drafter_name_;
+        m.topology                  = (cached_world_size_ >= 2u)
+                                          ? ("TP=" + std::to_string(cached_world_size_))
+                                          : std::string("1x GPU");
         m.loop_count_active         = cached_loop_count_active_;
         m.hot_swap_count            = hot_swap_count_;
         m.idle_unload_count         = idle_unload_count_;
@@ -2888,6 +3077,7 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         m.roofline_profile          = cached_roofline_;
         m.requests_total            = requests_total_;
         m.prompt_tokens_total       = prompt_tokens_total_;
+        m.cached_tokens_total       = cached_tokens_total_;
         m.generated_tokens_total    = generated_tokens_total_;
         m.ephemeral_cache_hints     = ephemeral_cache_hints_;
         m.prefill_interleaves_total = prefill_interleaves_total_;

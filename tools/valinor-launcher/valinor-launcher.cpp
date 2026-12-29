@@ -27,6 +27,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #include <shellapi.h>
 #endif
@@ -427,20 +429,228 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             const bool mode_ok = ls.host_moe_mode == "WIN_PAGE_CACHE";
             vis_pass = vis_pass && win_arena_ok && lin_arena_ok && mem_arena_ok && mode_ok;
         }
+        // Verify updater UTC timestamp parsing & anti-downgrade version comparison (Issue #4)
+        bool upd_cmp_pass = false;
+        {
+            int64_t t_z = 0, t_plus = 0, t_space = 0, t_tz = 0, t_frac = 0, t_date = 0, t_leap = 0, t_bad = 0, t_self = 0;
+            const bool parse_ok =
+                valinor_parse_utc_timestamp("2026-12-29T17:10:00Z", t_z) && (t_z == 1798564200LL) &&
+                valinor_parse_utc_timestamp("2026-12-29T17:10:00+00:00", t_plus) && (t_plus == t_z) &&
+                valinor_parse_utc_timestamp("2026-12-29 17:10:00", t_space) && (t_space == t_z) &&
+                valinor_parse_utc_timestamp("2026-12-29T12:10:00-05:00", t_tz) && (t_tz == t_z) &&
+                valinor_parse_utc_timestamp("2026-12-29T17:10:00.987Z", t_frac) && (t_frac == t_z) &&
+                valinor_parse_utc_timestamp("2026-12-29", t_date) && (t_date == 1798502400LL) &&
+                valinor_parse_utc_timestamp("2024-02-29T00:00:00Z", t_leap) &&
+                !valinor_parse_utc_timestamp("2026-02-29T00:00:00Z", t_bad) &&
+                !valinor_parse_utc_timestamp("", t_bad) &&
+                !valinor_parse_utc_timestamp("unknown", t_bad) &&
+                !valinor_parse_utc_timestamp("2026-13-01T00:00:00Z", t_bad) &&
+                !valinor_parse_utc_timestamp("2026-12-29T25:00:00Z", t_bad) &&
+                valinor_parse_utc_timestamp(valinor_build_date(), t_self) && (t_self > 1700000000LL);
+
+            const bool cmp_ok =
+                // Older remote release with different SHA -> NEVER offer downgrade
+                !valinor_is_remote_release_newer("0bc5bc2cb1111111", "2026-12-29T19:00:00Z", "deadbeef00000000", "2026-12-28T12:00:00Z") &&
+                // Equal timestamp with different SHA -> false
+                !valinor_is_remote_release_newer("0bc5bc2cb1111111", "2026-12-29T19:00:00Z", "deadbeef00000000", "2026-12-29T19:00:00+00:00") &&
+                // Newer remote release with different SHA -> true
+                valinor_is_remote_release_newer("0bc5bc2cb1111111", "2026-12-29T19:00:00Z", "feedface99999999", "2026-12-30T01:00:00Z") &&
+                // Same commit SHA (exact, short prefix either way, case-insensitive) -> false
+                !valinor_is_remote_release_newer("0bc5bc2cb1111111", "2026-12-28T00:00:00Z", "0BC5BC2CB1111111", "2026-12-30T00:00:00Z") &&
+                !valinor_is_remote_release_newer("0bc5bc2cb", "2026-12-28T00:00:00Z", "0bc5bc2cb1111111", "2026-12-30T00:00:00Z") &&
+                !valinor_is_remote_release_newer("0bc5bc2cb1111111", "2026-12-28T00:00:00Z", "0bc5bc2cb", "2026-12-30T00:00:00Z") &&
+                // Empty remote commit -> false
+                !valinor_is_remote_release_newer("0bc5bc2cb", "2026-12-28T00:00:00Z", "", "2026-12-30T00:00:00Z") &&
+                // Unparseable/empty timestamp fallback with different SHA -> true
+                valinor_is_remote_release_newer("0bc5bc2cb", "unknown", "deadbeef0", "2026-12-28T12:00:00Z") &&
+                valinor_is_remote_release_newer("0bc5bc2cb", "2026-12-29T19:00:00Z", "deadbeef0", "") &&
+                // Unknown local commit still respects newer local build timestamp
+                !valinor_is_remote_release_newer("unknown", "2026-12-29T19:00:00Z", "deadbeef0", "2026-12-28T12:00:00Z");
+
+            upd_cmp_pass = parse_ok && cmp_ok;
+        }
+
+        // Verify /health + /api/snapshot + log-parser LOADING -> READY transitions (Issue #2)
+        bool readiness_pass = false;
+        {
+            const bool host_norm_ok =
+                valinor_normalize_probe_host("") == "127.0.0.1" &&
+                valinor_normalize_probe_host("0.0.0.0") == "127.0.0.1" &&
+                valinor_normalize_probe_host("::") == "127.0.0.1" &&
+                valinor_normalize_probe_host("[::]") == "127.0.0.1" &&
+                valinor_normalize_probe_host("127.0.0.1") == "127.0.0.1" &&
+                valinor_normalize_probe_host("192.168.1.42") == "192.168.1.42";
+
+            // 1. Silent stdout -> /health HTTP 200 transitions LOADING -> READY and normalizes 0.0.0.0
+            ValinorLogState h_ls;
+            h_ls.reset_for_start();
+            std::string h_eng;
+            bool h_loaded = false;
+            const bool h1_ok = valinor_apply_health_json(
+                json { { "status", "ok" }, { "engine", "valinor-native" }, { "model_loaded", true } },
+                "0.0.0.0", 18480, h_ls, h_eng, h_loaded) &&
+                h_ls.phase == ValinorServerPhase::READY &&
+                h_ls.listening_url == "http://127.0.0.1:18480" &&
+                h_eng == "valinor-native" && h_loaded;
+
+            // 2. Standby /health (model_loaded: false) stays LOADING
+            ValinorLogState sb_ls;
+            sb_ls.reset_for_start();
+            std::string sb_eng;
+            bool sb_loaded = false;
+            const bool h2_ok = !valinor_apply_health_json(
+                json { { "status", "ok" }, { "engine", "valinor-native" }, { "model_loaded", false } },
+                "127.0.0.1", 18480, sb_ls, sb_eng, sb_loaded) &&
+                sb_ls.phase == ValinorServerPhase::LOADING &&
+                sb_eng == "valinor-native" && !sb_loaded;
+
+            // 3. Classic /health {"status":"ok"} (no model_loaded field) transitions LOADING -> READY
+            ValinorLogState cl_ls;
+            cl_ls.reset_for_start();
+            std::string cl_eng;
+            bool cl_loaded = false;
+            const bool h3_ok = valinor_apply_health_json(
+                json { { "status", "ok" } },
+                "::", 9931, cl_ls, cl_eng, cl_loaded) &&
+                cl_ls.phase == ValinorServerPhase::READY &&
+                cl_ls.listening_url == "http://127.0.0.1:9931" &&
+                cl_eng == "classic" && cl_loaded;
+
+            // 4. Ongoing DECODING is NOT clobbered back to READY by periodic /health probe
+            h_ls.phase = ValinorServerPhase::DECODING;
+            const bool h4_ok = valinor_apply_health_json(
+                json { { "status", "ok" }, { "engine", "valinor-native" }, { "model_loaded", true } },
+                "127.0.0.1", 18480, h_ls, h_eng, h_loaded) &&
+                h_ls.phase == ValinorServerPhase::DECODING;
+
+            // 5. Unified /api/snapshot with BOTH "slots" (Native) and "active_slots" (Classic) + model_loaded: true
+            ValinorLogState sn_ls;
+            sn_ls.reset_for_start();
+            std::string sn_eng;
+            int sn_loop = 1;
+            bool sn_loaded = false;
+            const json unified_idle = {
+                { "engine", "valinor-native" },
+                { "model_loaded", true },
+                { "loop_count", 2 },
+                { "slots", json::array({ { { "slot_id", 0 }, { "state", "idle" } } }) },
+                { "active_slots", json::array() },
+            };
+            const bool s1_ok = valinor_apply_snapshot_json(unified_idle, "0.0.0.0", 18480, sn_ls, sn_eng, sn_loop, sn_loaded) &&
+                sn_ls.phase == ValinorServerPhase::READY &&
+                sn_ls.listening_url == "http://127.0.0.1:18480" &&
+                sn_eng == "valinor-native" && sn_loop == 2 && sn_loaded;
+
+            const json unified_pre = {
+                { "engine", "valinor-native" },
+                { "model_loaded", true },
+                { "slots", json::array({ { { "slot_id", 0 }, { "state", "prefill" }, { "prompt_tok_per_s", 1500.0 }, { "prompt_processed", 512 }, { "prompt_progress", 0.5 } } }) },
+                { "active_slots", json::array({ { { "slot", 0 }, { "phase", "prefill" } } }) },
+            };
+            const bool s2_ok = valinor_apply_snapshot_json(unified_pre, "127.0.0.1", 18480, sn_ls, sn_eng, sn_loop, sn_loaded) &&
+                sn_ls.phase == ValinorServerPhase::PREFILLING && sn_ls.is_live_pp && sn_ls.live_prompt_tokens == 512;
+
+            const json unified_dec = {
+                { "engine", "valinor-native" },
+                { "model_loaded", true },
+                { "slots", json::array({ { { "slot_id", 0 }, { "state", "decode" }, { "decode_tok_per_s", 88.5 }, { "generated_tokens", 42 } } }) },
+                { "active_slots", json::array({ { { "slot", 0 }, { "phase", "decode" } } }) },
+            };
+            const bool s3_ok = valinor_apply_snapshot_json(unified_dec, "127.0.0.1", 18480, sn_ls, sn_eng, sn_loop, sn_loaded) &&
+                sn_ls.phase == ValinorServerPhase::DECODING && sn_ls.is_live_tg && sn_ls.live_gen_tokens == 42;
+
+            const bool s4_ok = valinor_apply_snapshot_json(unified_idle, "127.0.0.1", 18480, sn_ls, sn_eng, sn_loop, sn_loaded) &&
+                sn_ls.phase == ValinorServerPhase::READY && !sn_ls.is_live_tg && !sn_ls.is_live_pp;
+
+            // 6. Log parser checks for valinor-server listening, model loaded, and error lines
+            ValinorLogState lp1;
+            lp1.reset_for_start();
+            lp1.feed_line("[valinor-server] engine=valinor-native state=loaded listening=http://0.0.0.0:18480", "12:00:00");
+            const bool lp1_ok = lp1.phase == ValinorServerPhase::READY &&
+                                lp1.detected_engine == "valinor-native" &&
+                                lp1.listening_url == "http://127.0.0.1:18480";
+
+            ValinorLogState lp2;
+            lp2.reset_for_start();
+            lp2.feed_line("[valinor-server] model loaded in 1.42 s", "12:00:01");
+            const bool lp2_ok = lp2.phase == ValinorServerPhase::READY;
+
+            ValinorLogState lp3;
+            lp3.reset_for_start();
+            lp3.feed_line("[valinor-server] model load failed: OutOfMemory allocating KV cache", "12:00:02");
+            const bool lp3_err1 = lp3.phase == ValinorServerPhase::LOADING && lp3.last_error.find("OutOfMemory") != std::string::npos;
+            lp3.feed_line("[valinor-server] failed to bind 127.0.0.1:18480", "12:00:03");
+            const bool lp3_err2 = lp3.last_error.find("failed to bind") != std::string::npos;
+
+            readiness_pass = host_norm_ok && h1_ok && h2_ok && h3_ok && h4_ok &&
+                             s1_ok && s2_ok && s3_ok && s4_ok &&
+                             lp1_ok && lp2_ok && lp3_err1 && lp3_err2;
+        }
+
+        // Live loopback mock HTTP server test exercising real telemetry_loop() with ZERO stdout logs
+        std::string live_probe_report;
+        bool live_probe_pass = false;
+        {
+            httplib::Server mock_srv;
+            std::atomic<int> mock_stage{ 0 };
+            std::atomic<int> mock_health_hits{ 0 };
+            mock_srv.Get("/health", [&](const httplib::Request &, httplib::Response & res) {
+                mock_health_hits.fetch_add(1);
+                if (mock_stage.load() == 0) {
+                    send_json(res, { { "status", "loading" }, { "engine", "valinor-native" }, { "model_loaded", false } }, 503);
+                } else {
+                    send_json(res, { { "status", "ok" }, { "engine", "valinor-native" }, { "model_loaded", true } }, 200);
+                }
+            });
+            mock_srv.Get("/api/snapshot", [&](const httplib::Request &, httplib::Response & res) {
+                const int st = mock_stage.load();
+                if (st == 2) {
+                    send_json(res, {
+                        { "engine", "valinor-native" },
+                        { "model_loaded", true },
+                        { "loop_count", 2 },
+                        { "slots", json::array({ { { "slot_id", 0 }, { "state", "decode" }, { "decode_tok_per_s", 111.5 }, { "generated_tokens", 37 } } }) },
+                        { "active_slots", json::array({ { { "slot", 0 }, { "phase", "decode" } } }) },
+                    }, 200);
+                } else {
+                    send_json(res, {
+                        { "engine", "valinor-native" },
+                        { "model_loaded", st >= 1 },
+                        { "loop_count", 2 },
+                        { "slots", json::array({ { { "slot_id", 0 }, { "state", "idle" } } }) },
+                        { "active_slots", json::array() },
+                    }, 200);
+                }
+            });
+            const int mock_port = mock_srv.bind_to_any_port("127.0.0.1");
+            if (mock_port > 0) {
+                std::thread mock_thread([&mock_srv]() { mock_srv.listen_after_bind(); });
+                live_probe_pass = ValinorLauncherCore::run_health_probe_self_test(
+                    mock_port, mock_stage, mock_health_hits, live_probe_report);
+                mock_srv.stop();
+                if (mock_thread.joinable()) mock_thread.join();
+            } else {
+                live_probe_report = "FAIL(bind)";
+            }
+        }
+
         bool pass = r_html && r_html->status == 200 &&
                     r_state && r_state->status == 200 &&
                     r_telem && r_telem->status == 200 &&
                     r_cli && r_cli->status == 200 &&
                     r_keys && r_keys->status == 200 &&
-                    upd_schema_pass &&
+                    upd_schema_pass && upd_cmp_pass && readiness_pass && live_probe_pass &&
                     ak_pass && vis_pass;
-        std::printf("SELF-TEST %s | url=%s | html=%d bytes | api_keys=%s | vision_log=%s | updater_schema=%s | state=%s\n",
+        std::printf("SELF-TEST %s | url=%s | html=%d bytes | api_keys=%s | vision_log=%s | updater_schema=%s | updater_cmp=%s | readiness=%s | live_health_probe=%s | state=%s\n",
             pass ? "PASS" : "FAIL",
             ui_url.c_str(),
             r_html ? (int) r_html->body.size() : -1,
             ak_report.c_str(),
             vis_pass ? "PASS" : "FAIL",
             upd_schema_pass ? "PASS" : "FAIL",
+            upd_cmp_pass ? "PASS" : "FAIL",
+            readiness_pass ? "PASS" : "FAIL",
+            live_probe_report.c_str(),
             r_state ? r_state->body.substr(0, 320).c_str() : "ERR");
         svr.stop();
         if (http_thread.joinable()) http_thread.join();
@@ -482,6 +692,38 @@ static int run_launcher_main(const std::vector<std::string> & args) {
 } // namespace
 
 #if defined(_WIN32)
+static bool bind_redirected_std_stream(DWORD std_id, int target_fd, FILE * stream) {
+    HANDLE h = GetStdHandle(std_id);
+    if (!h || h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const DWORD ft = GetFileType(h);
+    if (ft != FILE_TYPE_PIPE && ft != FILE_TYPE_DISK) {
+        return false;
+    }
+    HANDLE dup_h = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup_h, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        return false;
+    }
+    int os_fd = _open_osfhandle(reinterpret_cast<intptr_t>(dup_h), _O_TEXT);
+    if (os_fd < 0) {
+        CloseHandle(dup_h);
+        return false;
+    }
+    FILE * fp = nullptr;
+    if (freopen_s(&fp, "NUL", "w", stream) != 0) {
+        _close(os_fd);
+        return false;
+    }
+    if (_dup2(os_fd, target_fd) != 0) {
+        _close(os_fd);
+        return false;
+    }
+    _close(os_fd);
+    std::setvbuf(stream, nullptr, _IONBF, 0);
+    return true;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR * wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -495,15 +737,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
         LocalFree(wargv);
     }
-    // Attach parent console when invoked with CLI flags (e.g. --self-test, --version, --check-update)
+    // Bind redirected pipes/files first, or attach parent console when invoked with CLI flags
     for (size_t i = 1; i < args.size(); ++i) {
         if (args[i] == "--self-test" || args[i] == "--version" || args[i] == "-v" ||
             args[i] == "--check-update" || args[i] == "--update" || args[i] == "--rollback" ||
             args[i] == "--headless" || args[i] == "--help" || args[i] == "-h") {
-            if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            const bool out_redir = bind_redirected_std_stream(STD_OUTPUT_HANDLE, 1, stdout);
+            const bool err_redir = bind_redirected_std_stream(STD_ERROR_HANDLE, 2, stderr);
+            if ((!out_redir || !err_redir) && AttachConsole(ATTACH_PARENT_PROCESS)) {
                 FILE * fp = nullptr;
-                freopen_s(&fp, "CONOUT$", "w", stdout);
-                freopen_s(&fp, "CONOUT$", "w", stderr);
+                if (!out_redir) freopen_s(&fp, "CONOUT$", "w", stdout);
+                if (!err_redir) freopen_s(&fp, "CONOUT$", "w", stderr);
             }
             break;
         }

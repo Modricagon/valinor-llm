@@ -184,6 +184,11 @@ public:
                    ? ranks_[rank].staging_lease_.size_bytes()
                    : 0u;
     }
+    void                                       release_dense_staging_leases() noexcept override {
+        for (auto& rs : ranks_) {
+            release_staging_lease(rs);
+        }
+    }
     [[nodiscard]] uint64_t                     host_embed_pinned_bytes() const noexcept {
         return host_embd_pinned_.valid() ? host_embd_pinned_.size_bytes() : 0u;
     }

@@ -115,6 +115,23 @@ struct VisionEncoderTelemetry {
     uint32_t gpu_ttl_sec        = 30u;
 };
 
+struct VisionPoolSizingInput {
+    uint64_t full_vram_bytes         = 0u;
+    uint64_t streaming_vram_bytes    = 0u;
+    uint64_t existing_dyn_pool_bytes = 0u;
+    uint64_t rank0_headroom_bytes    = 0u;
+    bool     has_rank0_headroom      = false;
+    bool     lazy_gpu                = true;
+};
+
+// Pure Zone 1 Rank-0 DynamicPool extra-bytes policy for vision encoders:
+//   - Comfortable VRAM headroom => reserve full_vram_bytes for fast full-VRAM lease.
+//   - Tight VRAM + lazy_gpu => reuse existing DynamicPool (e.g. DFlash2) when it fits streaming_vram_bytes;
+//     otherwise add at most min(streaming_vram_bytes, rank0_headroom_bytes).
+//   - Tight VRAM + eager => prefer streaming_vram_bytes over OOM, capped to rank0_headroom_bytes.
+[[nodiscard]] uint64_t compute_vision_dynamic_pool_extra_bytes(
+    const VisionPoolSizingInput& in) noexcept;
+
 class MuseVisionEncoder final : public IModalityEncoder {
 public:
     MuseVisionEncoder() = default;
@@ -132,6 +149,14 @@ public:
     [[nodiscard]] static core::Result<uint64_t> estimate_required_dynamic_pool_bytes(
         const std::filesystem::path& mmproj_path,
         const core::IFileSystem* fs = nullptr);
+
+    // Estimates DynamicPool bytes required for compact 1-layer-streaming GPU execution.
+    [[nodiscard]] static core::Result<uint64_t> estimate_streaming_dynamic_pool_bytes(
+        const std::filesystem::path& mmproj_path,
+        const core::IFileSystem* fs = nullptr);
+
+    // Pure SHA-256 RAM cache probe without pixel decode or GPU lease side effects.
+    [[nodiscard]] bool is_image_cached(std::span<const uint8_t> raw_image_bytes) const;
 
     // IModalityEncoder contract (ADR-0005, ADR-0009)
     [[nodiscard]] core::Status acquire_gpu_lease(runtime::VramArena& arena) override;

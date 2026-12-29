@@ -33,11 +33,23 @@ struct ValinorUpdateState {
     double      speed_bps        = 0.0;
 };
 
-// Build metadata stamped at CMake configure time
+// Build metadata stamped at build time (UTC ISO-8601 + Git HEAD SHA)
 std::string valinor_build_git_sha();
 std::string valinor_build_git_short_sha();
 std::string valinor_build_date();
 std::string valinor_platform_asset_key(); // "win-x64-hip" or "linux-x64-hip"
+
+// Parse UTC ISO-8601 timestamp ("YYYY-MM-DDTHH:MM:SSZ", "YYYY-MM-DDTHH:MM:SS+00:00",
+// "YYYY-MM-DD HH:MM:SS", or "YYYY-MM-DD") into Unix epoch seconds (pure UTC math).
+bool valinor_parse_utc_timestamp(const std::string & iso, int64_t & out_epoch_s);
+
+// Returns true only when remote release is a different commit AND is not older than
+// (or same timestamp as) the current build — prevents offering downgrades on local dev builds.
+bool valinor_is_remote_release_newer(
+    const std::string & current_commit,
+    const std::string & current_date,
+    const std::string & remote_commit,
+    const std::string & remote_built_at);
 
 // App install directories & rollback detection
 std::string valinor_get_exe_path();
