@@ -717,6 +717,9 @@ def analyze_rocprof_csv(
             kname = (row.get(col_name) or "").strip()
             if not kname:
                 continue
+            # Exclude 1-thread eager .hsaco preload stubs (k_*preload*) launched during model load() before benchmark timing begins.
+            if "preload" in kname.lower():
+                continue
             try:
                 s_ns = int(float(row[col_start]))
                 e_ns = int(float(row[col_end]))
@@ -752,6 +755,8 @@ def analyze_rocprof_csv(
             ks["raw_ns"] += e_ns - s_ns
 
     # Aggregate across agents (per-agent union sums cleanly for multi-GPU TP!)
+    # Trim leading model-load phase (e.g. __amd_rocclr_copyBuffer / fillBuffer weight uploads from SSD)
+    # by starting each agent's inference window at its first inference kernel (GEMM/FA2/M_Turn/Draft/P2P).
     total_wall_ns = 0
     total_active_ns = 0
     total_compute_ns = 0
@@ -766,15 +771,38 @@ def analyze_rocprof_csv(
     draft_sub_ns: Dict[str, int] = {"DraftCompute": 0, "DraftNonCompute": 0}
 
     for agent, intervals in by_agent_all.items():
-        min_s = min(s for s, _ in intervals)
-        max_e = max(e for _, e in intervals)
-        total_wall_ns += max(0, max_e - min_s)
-        total_active_ns += merge_interval_union_ns(intervals)
-        total_compute_ns += merge_interval_union_ns(by_agent_compute.get(agent, []))
+        infer_starts: List[int] = []
+        for icat in ("GEMM", "FA2"):
+            c_ivs = by_agent_cats.get(agent, {}).get(icat, [])
+            if c_ivs:
+                infer_starts.append(min(s for s, _ in c_ivs))
+        win_floor = min(infer_starts) if infer_starts else min(s for s, _ in intervals)
+        infer_ivs = [(s, e) for s, e in intervals if e > win_floor]
+        # Compute wall span across contiguous inference windows (split only on > 100 ms non-inference
+        # model-load / inter-suite pauses; decode steps are 18-35 ms so all real GPU idle bubbles <= 100 ms are strictly counted!).
+        sorted_iv = sorted(infer_ivs, key=lambda x: (x[0], x[1]))
+        win_start, win_end = sorted_iv[0]
+        agent_wall_ns = 0
+        for s_ns, e_ns in sorted_iv[1:]:
+            if s_ns - win_end > 100_000_000:
+                agent_wall_ns += max(0, win_end - win_start)
+                win_start, win_end = s_ns, e_ns
+            elif e_ns > win_end:
+                win_end = e_ns
+        agent_wall_ns += max(0, win_end - win_start)
+        total_wall_ns += agent_wall_ns
+        total_active_ns += merge_interval_union_ns(infer_ivs)
+        total_compute_ns += merge_interval_union_ns(
+            [(s, e) for s, e in by_agent_compute.get(agent, []) if e > win_floor]
+        )
         for cat_name in cat_union_ns:
-            cat_union_ns[cat_name] += merge_interval_union_ns(by_agent_cats.get(agent, {}).get(cat_name, []))
+            cat_union_ns[cat_name] += merge_interval_union_ns(
+                [(s, e) for s, e in by_agent_cats.get(agent, {}).get(cat_name, []) if e > win_floor]
+            )
         for dsub in draft_sub_ns:
-            draft_sub_ns[dsub] += merge_interval_union_ns(by_agent_draft_sub.get(agent, {}).get(dsub, []))
+            draft_sub_ns[dsub] += merge_interval_union_ns(
+                [(s, e) for s, e in by_agent_draft_sub.get(agent, {}).get(dsub, []) if e > win_floor]
+            )
 
     idle_ns = max(0, total_wall_ns - total_active_ns)
     non_compute_active_ns = max(0, total_active_ns - total_compute_ns)
@@ -1267,12 +1295,21 @@ def audit_win_perfmon_and_roofline(
     # Resident weights read from VRAM per speculative step (plus staged overflow reads from VRAM)
     vram_bytes = int(dma_blk.get("vram_read_bytes_per_step", total_spec_bytes))
 
-    step_p50_ms = float(
+    # Prefer unprofiled GPU engine step_p50_ms (apples-to-apples with linux_1x.roofline_decode_vram_read,
+    # excluding HTTP/SSE framing), while transparently reporting end-to-end BetterBench HTTP step_p50_ms too!
+    engine_step_p50_raw = dma_blk.get("engine_bench_unprofiled_step_p50_ms")
+    bb_step_p50_ms = float(
         dma_blk.get(
             "measured_step_p50_ms",
             (win_bb_metrics or {}).get("p50_ms", data.get("betterbench_metrics", {}).get("weighted_update_p50_ms", 0.0)),
         )
     )
+    if engine_step_p50_raw is not None and float(engine_step_p50_raw) > 0.0:
+        step_p50_ms = float(engine_step_p50_raw)
+        step_p50_src = "engine_unprofiled"
+    else:
+        step_p50_ms = bb_step_p50_ms
+        step_p50_src = "betterbench_http"
 
     t_pcie_ffn_only_ms = (ffn_h2d_bytes / (cal_pcie_gbps * 1e9)) * 1000.0 if cal_pcie_gbps > 0 else 0.0
     t_pcie_dma_ms = (total_h2d_bytes / (cal_pcie_gbps * 1e9)) * 1000.0 if cal_pcie_gbps > 0 else 0.0
@@ -1291,6 +1328,12 @@ def audit_win_perfmon_and_roofline(
         else ""
     )
 
+    bb_note = ""
+    if step_p50_src == "engine_unprofiled" and bb_step_p50_ms > 0.0:
+        bb_pcie_pct = (t_pcie_dma_ms / bb_step_p50_ms * 100.0)
+        bb_vram_pct = (t_vram_read_ms / bb_step_p50_ms * 100.0)
+        bb_note = f"; bb_http_p50={bb_step_p50_ms:.2f} ms (PCIe={bb_pcie_pct:.2f}%, VRAM={bb_vram_pct:.2f}%)"
+
     if t_pcie_dma_ms >= t_vram_read_ms:
         regime = "PCIe_H2D_BOUND"
         floor_pct = 80.0
@@ -1298,8 +1341,8 @@ def audit_win_perfmon_and_roofline(
         roof_detail = (
             f"[{regime}] T_pcie={t_pcie_dma_ms:.2f} ms ({total_h2d_bytes/1e9:.3f} GB @ {cal_pcie_gbps:.2f} GB/s [{pcie_cal_source}]) "
             f">= T_vram={t_vram_read_ms:.2f} ms ({vram_bytes/1e9:.3f} GB @ {cal_vram_gbps:.2f} GB/s [{vram_cal_source}]); "
-            f"step_p50={step_p50_ms:.2f} ms -> PCIe_eff={pcie_eff_pct:.2f}% (floor >= 80.0%), "
-            f"VRAM_eff={vram_eff_pct:.2f}%{fc_note}"
+            f"step_p50={step_p50_ms:.2f} ms [{step_p50_src}] -> PCIe_eff={pcie_eff_pct:.2f}% (floor >= 80.0%), "
+            f"VRAM_eff={vram_eff_pct:.2f}%{bb_note}{fc_note}"
         )
     else:
         regime = "VRAM_READ_BOUND_OVERLAPPED_H2D"
@@ -1308,8 +1351,8 @@ def audit_win_perfmon_and_roofline(
         roof_detail = (
             f"[{regime}] T_vram={t_vram_read_ms:.2f} ms ({vram_bytes/1e9:.3f} GB @ {cal_vram_gbps:.2f} GB/s [{vram_cal_source}]) "
             f"> T_pcie={t_pcie_dma_ms:.2f} ms ({total_h2d_bytes/1e9:.3f} GB @ {cal_pcie_gbps:.2f} GB/s [{pcie_cal_source}]); "
-            f"step_p50={step_p50_ms:.2f} ms -> dominant_eff={dominant_eff_pct:.2f}% (floor >= 75.0%), "
-            f"PCIe_overlap_ratio={pcie_eff_pct:.2f}%{fc_note}"
+            f"step_p50={step_p50_ms:.2f} ms [{step_p50_src}] -> dominant_eff={dominant_eff_pct:.2f}% (floor >= 75.0%), "
+            f"PCIe_overlap_ratio={pcie_eff_pct:.2f}%{bb_note}{fc_note}"
         )
 
     roof_cell = "win_1x.dense_host_stream_roofline"
@@ -1661,7 +1704,12 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     ttft_probes: Dict[str, float] = {}
     probe_src = None
     if cfg.get("ttft_probe_json"):
-        probe_src = json.loads(pathlib.Path(cfg["ttft_probe_json"]).read_text(encoding="utf-8"))
+        raw_probe = json.loads(pathlib.Path(cfg["ttft_probe_json"]).read_text(encoding="utf-8"))
+        probe_src = (
+            raw_probe["default_autopilot_short_ttft_probe"]
+            if isinstance(raw_probe, dict) and isinstance(raw_probe.get("default_autopilot_short_ttft_probe"), dict)
+            else raw_probe
+        )
     elif rocprof_json_doc and isinstance(rocprof_json_doc.get("default_autopilot_short_ttft_probe"), dict):
         probe_src = rocprof_json_doc["default_autopilot_short_ttft_probe"]
     if isinstance(probe_src, dict):
