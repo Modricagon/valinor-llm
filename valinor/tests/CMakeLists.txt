@@ -346,7 +346,7 @@ endif()
 add_test(NAME valinor-test-deps COMMAND valinor-test-deps)
 
 # ---------------------------------------------------------------------------
-# ADR-0002 Firewall & ADR-0003 Zero-Spill Script Verification Gates
+# ADR-0002 Firewall, ADR-0003 Zero-Spill & ADR-0011 ISA Hazard / Roofline Gates
 # ---------------------------------------------------------------------------
 add_test(
     NAME check_firewall
@@ -361,4 +361,19 @@ add_test(
 add_test(
     NAME check_zero_spill_selftest
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py" --self-test
+)
+
+add_test(
+    NAME check_isa_hazards
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_isa_hazards.py" --root "${CMAKE_SOURCE_DIR}"
+)
+
+add_test(
+    NAME check_isa_hazards_selftest
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_isa_hazards.py" --selftest
+)
+
+add_test(
+    NAME check_roofline_gate_selftest
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_roofline_gate.py" --selftest
 )

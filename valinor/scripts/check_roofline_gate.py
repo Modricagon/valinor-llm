@@ -1,0 +1,2025 @@
+#!/usr/bin/env python3
+"""ADR-0011 Automated Roofline, rocprofv3 Overhead, Coverage & Zero-Regression Gate.
+
+Stdlib-only Python 3 CLI enforcing Milestone Gate G1C -> G5 criteria:
+  1. BetterBench v26.12.2.2 provenance, cold-cache hygiene (cache_hits == 0,
+     unique_nonce == true), and independent recomputation of weighted decode
+     tok/s, burst-collapsed update p50/p99 ms, TTFT p50, and 2k/8k/16k/32k
+     prefill tok/s directly from raw per-prompt records (with consistency
+     checks against any embedded or companion summary blocks).
+  2. Zero-Regression-vs-Legacy (<= 2.0% tolerance, ADR-0011 §1) across every
+     headline cell on 1x Linux, 2x TP Linux, and 1x Windows (zero waivers by
+     default; explicit --waiver <cell>:<reason> required for any waiver).
+  3. No-Regression-vs-Self Ratchet (User Standing Rule 2026-12-28) against
+     ratcheted high-water marks (built-in Gate G1B 646fbfe9e baseline in
+     --preset muse-g1c; overridable via --self-baseline for G2-G5).
+  4. Calibrated Measured-Roofline Floors (ADR-0011 §2 & §6):
+     - 1x Linux VRAM-bound decode: >= 75.0% calibrated sustained READ VRAM BW.
+     - 1x Linux RDNA3 prefill: >= 65.0% calibrated FP16 WMMA.
+     - 1x Windows RDNA4 prefill: >= 65.0% calibrated FP8/native WMMA (or
+       >= 48.0% with --rdna4-fp16-unpack).
+     - 1x Windows DENSE_HOST_STREAM:
+       * wddm_shared_spill_mib <= 0.1 (0 MiB WDDM Shared spill)
+       * peak_local_usage_mib < dxgi_local_budget_mib
+       * offloaded_ffn_layers <= max_offloaded_layers (7 for Gate G1C)
+       * Honest dual-ceiling accounting:
+         T_pcie_dma_ms = h2d_bytes / calibrated_pcie_h2d_gbps
+         T_vram_read_ms = vram_bytes / calibrated_vram_read_gbps
+         - When PCIe-bound (T_pcie_dma_ms >= T_vram_read_ms):
+           T_pcie_dma_ms / step_p50_ms >= 0.80 (>= 80% PCIe H2D DMA floor).
+         - When VRAM-bound / fully overlapped H2D (T_vram_read_ms > T_pcie_dma_ms,
+           e.g. WP 1C.4 K=6): max(T_vram_read_ms, T_pcie_dma_ms) / step_p50_ms >= 0.75
+           AND measured_h2d_transfer_gbps / calibrated_pcie_h2d_gbps >= 0.80 when
+           per-transfer H2D BW is reported.
+  5. rocprofv3 Sorted Interval-Union Overhead Gate + M1B Audit R2 LOW-R2-3 Fix:
+     - Parses raw rocprofv3 kernel trace CSV (exact sorted interval-union across
+       overlapping intervals) OR pre-summarized rocprofv3 JSON.
+     - Explicitly closes M1B Audit R2 LOW-R2-3: matches dflash/dfly/dspine/draft
+       BEFORE flash so k_dflash2_* kernels are classified under Draft
+       (sub-split into DraftCompute vs DraftNonCompute), NEVER misclassified
+       under FlashAttention/FA2.
+     - Enforces non_gemm_non_fa_pct <= 15.0% AND max_scratch_size_bytes == 0.
+  6. Zone 1 llvm-cov & Zero LCOV_EXCL Gate (ADR-0011 §2):
+     - Parses llvm-cov export JSON OR llvm-cov report text table and enforces
+       line_pct >= 95.0% AND branch_pct >= 90.0%.
+     - Independently walks Zone 1 pure host sources/headers under --zone1-root
+       and FAILS if any LCOV_EXCL annotation exists (count > 0).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import dataclasses
+import json
+import math
+import pathlib
+import re
+import statistics
+import sys
+import tempfile
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+
+# ---------------------------------------------------------------------------
+# Authoritative Built-In Presets (Muse-Glimmer-1.5-30B Q4_K + DFlash2, G1C)
+# ---------------------------------------------------------------------------
+
+DEFAULT_BB_WEIGHTS: Dict[str, float] = {
+    "code": 0.30,
+    "reasoning": 0.20,
+    "prose": 0.15,
+    "json": 0.15,
+    "file_edit": 0.10,
+    "summarization": 0.10,
+}
+
+LOWER_IS_BETTER_METRICS: Set[str] = {
+    "p50_ms",
+    "p99_ms",
+    "ttft_ms",
+    "ttft_cold_ms",
+}
+
+PRESETS: Dict[str, Dict[str, Any]] = {
+    "muse-g1c": {
+        "description": "Gate G1C — Muse-Glimmer-1.5-30B INT4 (Q4_K) + DFlash2 (ADR-0011)",
+        "min_bb_version": "26.12.2.2",
+        "max_offloaded_layers": 7,
+        "max_non_compute_pct": 15.0,
+        "min_line_cov_pct": 95.0,
+        "min_branch_cov_pct": 90.0,
+        "model": {
+            "target_active_weight_bytes": 14_911_064_064,
+            "draft_gguf_bytes": 1_883_980_192,
+            "total_spec_weight_bytes": 16_795_044_256,
+            "per_ffn_layer_bytes": 224_280_576,
+            "prefill_linear_flops_per_tok": 47_492_104_192,
+            "prefill_attn_flops_per_tok_at_2048": 872_415_232,
+        },
+        "hw_cal_defaults": {
+            "linux_1x": {
+                "sustained_read_gbps": 782.64,
+                "wmma_tflops": 87.09,
+                "arch": "gfx1100",
+            },
+            "win_1x": {
+                "sustained_read_gbps": 580.0,
+                "pcie_h2d_gbps": 52.57,
+                "wmma_tflops": 195.0,
+                "arch": "gfx1201",
+            },
+        },
+        # Legacy Valinor v1.1.x authoritative baselines (G1B-evidence.md §2)
+        "legacy_baseline": {
+            "linux_1x": {
+                "decode_tps": 157.0,
+                "p50_ms": 37.4,
+                "p99_ms": 41.3,
+                "ttft_ms": 170.0,
+                "prefill_2k": 1309.0,
+                "prefill_8k": 1205.0,
+                "prefill_16k": 1205.0,
+                "prefill_32k": 1176.0,
+            },
+            "linux_2x": {
+                "decode_tps": 216.3,
+                "p50_ms": 26.8,
+                "p99_ms": 31.1,
+                "ttft_ms": 131.0,
+                "prefill_2k": 1928.0,
+                "prefill_8k": 1893.0,
+                "prefill_16k": 1956.0,
+                "prefill_32k": 1927.0,
+                "np8_tps": 365.0,
+            },
+            "win_1x": {
+                "decode_tps": 66.6,
+                "p50_ms": 90.1,
+                "ttft_ms": 317.0,
+                "prefill_2k": 1789.0,
+                "prefill_8k": 1699.0,
+                "prefill_16k": 1744.0,
+                "prefill_32k": 1730.0,
+            },
+        },
+        # User Standing Self-Ratchet high-water marks locked at Gate G1B (646fbfe9e)
+        "self_baseline": {
+            "linux_1x": {
+                "decode_tps": 203.16,
+                "p50_ms": 29.73,
+                "p99_ms": 31.49,
+                "ttft_ms": 100.32,
+                "prefill_2k": 1433.36,
+                "prefill_8k": 1396.53,
+                "prefill_16k": 1372.41,
+                "prefill_32k": 1332.53,
+            },
+            "linux_2x": {
+                "decode_tps": 284.17,
+                "p50_ms": 20.62,
+                "p99_ms": 22.42,
+                "ttft_ms": 69.23,
+                "prefill_2k": 1790.77,
+                "prefill_8k": 1746.64,
+                "prefill_16k": 1740.64,
+                "prefill_32k": 1698.26,
+                "np8_tps": 373.60,
+            },
+            "win_1x": {
+                "decode_tps": 112.00,
+                "p50_ms": 50.10,
+                "p99_ms": 63.60,
+                "ttft_ms": 158.80,
+                "prefill_2k": 1857.11,
+                "prefill_8k": 1857.10,
+                "prefill_16k": 1830.47,
+                "prefill_32k": 1772.25,
+            },
+        },
+        # Hard Milestone Gate G1C targets (MASTER-IMPLEMENTATION-PLAN-V2.md §5)
+        "hard_targets": {
+            "linux_1x": {
+                "decode_tps": 187.0,
+                "p99_ms": 34.5,
+                "ttft_ms": 143.0,
+                "prefill_2k": 1410.0,
+                "prefill_8k": 1336.0,
+                "prefill_16k": 1318.0,
+                "prefill_32k": 1274.0,
+            },
+            "linux_2x": {
+                "decode_tps": 285.0,
+                "p50_ms": 21.5,
+                "prefill_2k": 1950.0,
+                "prefill_8k": 1950.0,
+                "prefill_16k": 1950.0,
+                "prefill_32k": 1950.0,
+                "np8_tps": 365.0,
+            },
+            "win_1x": {
+                "decode_tps": 135.0,
+                "prefill_2k": 2200.0,
+                "prefill_8k": 2200.0,
+                "prefill_16k": 2200.0,
+                "prefill_32k": 1730.0,
+            },
+        },
+    },
+}
+
+
+# Exact Zone 1 pure host library scope (matching valinor/CMakeLists.txt & Gate G1/G1B llvm-cov)
+ZONE1_SOURCE_EXTENSIONS: Set[str] = {".h", ".hpp", ".hh", ".hxx", ".c", ".cc", ".cpp", ".cxx"}
+ZONE1_EXCLUDED_DIRS: Set[str] = {"third_party", "_deps", ".git", "__pycache__", "tests", "scripts"}
+# Zone 2 GPU/driver/OS glue files under engine/ that are outside pure host Zone 1
+ZONE2_ENGINE_SUBSTRINGS: Tuple[str, ...] = (
+    "muse_glimmer.cpp",
+    "muse_glimmer.hpp",
+    "dflash2_drafter.cpp",
+    "dflash2_drafter.hpp",
+    "attention_block.cpp",
+    "attention_block.hpp",
+    "dense_ffn_block.cpp",
+    "dense_ffn_block.hpp",
+    "lm_head_block.cpp",
+    "lm_head_block.hpp",
+    "norm_block.cpp",
+    "norm_block.hpp",
+    "kv_pool_buffers.cpp",
+    "kv_pool_buffers.hpp",
+    "hip_raii.cpp",
+    "hip_raii.hpp",
+    "vram_allocator.cpp",
+    "vram_allocator.hpp",
+    "tp_world.cpp",
+    "tp_world.hpp",
+    "gemm_dispatch.cpp",
+    "fused_ops_dispatch.cpp",
+    "paged_attention_dispatch.cpp",
+    "tp_sampler_dispatch.cpp",
+    "bench_runner_gpu.cpp",
+    "auto_tuner_gpu.cpp",
+    "stb_image_impl.cpp",
+    "/cli/main.cpp",
+)
+
+LCOV_EXCL_RE = re.compile(r"\bLCOV_EXCL(?:_BR)?(?:_LINE|_START|_STOP)?\b")
+
+
+@dataclasses.dataclass
+class CheckResult:
+    name: str
+    passed: bool
+    detail: str
+    waived: bool = False
+    waiver_reason: str = ""
+    metrics: Dict[str, Any] = dataclasses.field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Numeric & Statistical Helpers
+# ---------------------------------------------------------------------------
+
+def parse_version_tuple(version_str: str) -> Tuple[int, ...]:
+    nums = re.findall(r"\d+", str(version_str))
+    if not nums:
+        return (0,)
+    return tuple(int(x) for x in nums)
+
+
+def percentile(values: Sequence[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    k = (len(s) - 1) * max(0.0, min(100.0, pct)) / 100.0
+    lo = int(math.floor(k))
+    hi = min(lo + 1, len(s) - 1)
+    return s[lo] + (s[hi] - s[lo]) * (k - lo)
+
+
+def collapse_update_gaps(gaps_ms: Sequence[float], burst_thresh_ms: float = 1.0) -> List[float]:
+    """Collapse sub-ms SSE speculative token burst gaps into true inter-update intervals."""
+    out: List[float] = []
+    acc = 0.0
+    for g in gaps_ms:
+        val = float(g)
+        acc += val
+        if val >= burst_thresh_ms:
+            out.append(acc)
+            acc = 0.0
+    if not out and gaps_ms:
+        return [float(g) for g in gaps_ms]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 1. BetterBench v26.12.2.2 Parser, Provenance & Recomputation Auditor
+# ---------------------------------------------------------------------------
+
+def audit_betterbench_json(
+    path: pathlib.Path,
+    topology_label: str,
+    min_version: str = "26.12.2.2",
+    allow_warm_cache: bool = False,
+) -> Tuple[Dict[str, Any], List[CheckResult]]:
+    """Parse BetterBench JSON, verify provenance/cold-hygiene, recompute all metrics."""
+    checks: List[CheckResult] = []
+    data = json.loads(path.read_text(encoding="utf-8"))
+
+    # 1a. Version check
+    bb_ver = str(data.get("betterbench_version", ""))
+    ver_ok = bool(bb_ver) and parse_version_tuple(bb_ver) >= parse_version_tuple(min_version)
+    checks.append(
+        CheckResult(
+            name=f"{topology_label}.bb_version",
+            passed=ver_ok,
+            detail=f"betterbench_version='{bb_ver}' (required >= {min_version})",
+        )
+    )
+
+    # 1b. unique_nonce check (when present in config)
+    cfg = data.get("config", {}) if isinstance(data.get("config"), dict) else {}
+    if "unique_nonce" in cfg:
+        nonce_ok = bool(cfg["unique_nonce"]) is True
+        checks.append(
+            CheckResult(
+                name=f"{topology_label}.unique_nonce",
+                passed=nonce_ok,
+                detail=f"config.unique_nonce={cfg['unique_nonce']}",
+            )
+        )
+
+    # 1c. Cold-run hygiene (cache_hits == 0 and cached_tokens == 0 across all records)
+    nonzero_cache_records = 0
+    total_checked_records = 0
+
+    for top_key in ("cache_hits",):
+        if top_key in data and int(data[top_key] or 0) > 0:
+            nonzero_cache_records += int(data[top_key])
+    if isinstance(data.get("report"), dict) and "cache_hits" in data["report"]:
+        if int(data["report"]["cache_hits"] or 0) > 0:
+            nonzero_cache_records += int(data["report"]["cache_hits"])
+
+    # 1d. Recompute single_stream decode metrics from raw per-prompt records
+    weights_raw = cfg.get("weights") if isinstance(cfg.get("weights"), dict) else DEFAULT_BB_WEIGHTS
+    weights: Dict[str, float] = {str(k): float(v) for k, v in weights_raw.items() if float(v) > 0.0}
+    ss = data.get("single_stream", {}) if isinstance(data.get("single_stream"), dict) else {}
+
+    per_record_mismatches: List[str] = []
+    cat_metrics: Dict[str, Dict[str, float]] = {}
+
+    for cat, recs in ss.items():
+        if not isinstance(recs, list):
+            continue
+        ok_recs = [r for r in recs if isinstance(r, dict) and r.get("ok", True)]
+        if not ok_recs:
+            continue
+
+        dec_vals: List[float] = []
+        ttft_vals: List[float] = []
+        all_update_gaps: List[float] = []
+
+        for r in ok_recs:
+            total_checked_records += 1
+            ct_cached = r.get("cached_tokens", 0)
+            if isinstance(ct_cached, list):
+                if any(int(x or 0) > 0 for x in ct_cached):
+                    nonzero_cache_records += 1
+            elif int(ct_cached or 0) > 0:
+                nonzero_cache_records += 1
+
+            rec_dec = float(r.get("decode_tps", 0.0))
+            rec_ttft = float(r.get("ttft_ms", 0.0))
+            rec_wall = float(r.get("wall_ms", 0.0))
+            rec_ctok = int(r.get("completion_tokens", 0))
+            rec_ptok = int(r.get("prompt_tokens", 0))
+            gaps = [float(x) for x in r.get("update_gaps_ms", [])]
+
+            # Independent per-record math verification
+            if rec_ctok > 1 and gaps and sum(gaps) > 0.0 and rec_dec > 0.0:
+                expected_dec = (rec_ctok - 1) / (sum(gaps) / 1000.0)
+                # Also accept ctok / (wall - ttft) formula within 2%
+                rel_err_gaps = abs(rec_dec - expected_dec) / max(expected_dec, 1e-9)
+                alt_den = (rec_wall - rec_ttft) / 1000.0
+                rel_err_wall = (
+                    abs(rec_dec - ((rec_ctok - 1) / alt_den)) / max((rec_ctok - 1) / alt_den, 1e-9)
+                    if alt_den > 0.0
+                    else 1.0
+                )
+                if min(rel_err_gaps, rel_err_wall) > 0.025:
+                    per_record_mismatches.append(
+                        f"{cat}/{r.get('prompt_id','?')}: decode_tps={rec_dec:.2f} vs recomputed={expected_dec:.2f}"
+                    )
+
+            if rec_ptok > 0 and rec_ttft > 0.0 and "pp_tps" in r and float(r["pp_tps"]) > 0.0:
+                expected_pp = rec_ptok / (rec_ttft / 1000.0)
+                if abs(float(r["pp_tps"]) - expected_pp) / expected_pp > 0.02:
+                    per_record_mismatches.append(
+                        f"{cat}/{r.get('prompt_id','?')}: pp_tps={float(r['pp_tps']):.2f} vs recomputed={expected_pp:.2f}"
+                    )
+
+            dec_vals.append(rec_dec)
+            ttft_vals.append(rec_ttft)
+            all_update_gaps.extend(collapse_update_gaps(gaps, burst_thresh_ms=1.0))
+
+        cat_metrics[cat] = {
+            "decode_tps_median": statistics.median(dec_vals) if dec_vals else 0.0,
+            "ttft_p50_ms": statistics.median(ttft_vals) if ttft_vals else 0.0,
+            "update_p50_ms": percentile(all_update_gaps, 50.0) if all_update_gaps else 0.0,
+            "update_p99_ms": percentile(all_update_gaps, 99.0) if all_update_gaps else 0.0,
+        }
+
+    # Weighted summary across configured weights (or unweighted mean if custom categories)
+    w_sum = 0.0
+    w_dec = 0.0
+    w_ttft = 0.0
+    w_p50 = 0.0
+    w_p99 = 0.0
+    for cat, w in weights.items():
+        if cat in cat_metrics:
+            w_dec += w * cat_metrics[cat]["decode_tps_median"]
+            w_ttft += w * cat_metrics[cat]["ttft_p50_ms"]
+            w_p50 += w * cat_metrics[cat]["update_p50_ms"]
+            w_p99 += w * cat_metrics[cat]["update_p99_ms"]
+            w_sum += w
+    if w_sum == 0.0 and cat_metrics:
+        for cm in cat_metrics.values():
+            w_dec += cm["decode_tps_median"]
+            w_ttft += cm["ttft_p50_ms"]
+            w_p50 += cm["update_p50_ms"]
+            w_p99 += cm["update_p99_ms"]
+            w_sum += 1.0
+
+    recomputed: Dict[str, Any] = {
+        "betterbench_version": bb_ver,
+        "decode_tps": round(w_dec / w_sum, 4) if w_sum > 0.0 else 0.0,
+        "p50_ms": round(w_p50 / w_sum, 4) if w_sum > 0.0 else 0.0,
+        "p99_ms": round(w_p99 / w_sum, 4) if w_sum > 0.0 else 0.0,
+        "ttft_cold_ms": round(w_ttft / w_sum, 4) if w_sum > 0.0 else 0.0,
+        "ttft_ms": round(w_ttft / w_sum, 4) if w_sum > 0.0 else 0.0,
+        "categories": cat_metrics,
+        "prefill": {},
+    }
+
+    # 1e. Recompute prefill 2k/8k/16k/32k from raw per-run lists
+    depth_key_map = {
+        2000: "prefill_2k",
+        2048: "prefill_2k",
+        8000: "prefill_8k",
+        8192: "prefill_8k",
+        16000: "prefill_16k",
+        16384: "prefill_16k",
+        32000: "prefill_32k",
+        32768: "prefill_32k",
+    }
+    prefill_raw = data.get("prefill", [])
+    if isinstance(prefill_raw, list):
+        for entry in prefill_raw:
+            if not isinstance(entry, dict) or entry.get("skipped"):
+                continue
+            depth = int(entry.get("target_depth", 0))
+            ptoks = [int(x) for x in entry.get("prompt_tokens", [])]
+            ttfts = [float(x) for x in entry.get("ttft_ms", [])]
+            pptps = [float(x) for x in entry.get("pp_tps", [])]
+            cached = entry.get("cached_tokens", [])
+
+            for cval in cached:
+                total_checked_records += 1
+                if int(cval or 0) > 0:
+                    nonzero_cache_records += 1
+
+            for idx in range(min(len(ptoks), len(ttfts), len(pptps))):
+                if ptoks[idx] > 0 and ttfts[idx] > 0.0:
+                    exp_pp = ptoks[idx] / (ttfts[idx] / 1000.0)
+                    if abs(pptps[idx] - exp_pp) / exp_pp > 0.02:
+                        per_record_mismatches.append(
+                            f"prefill_{depth}[{idx}]: pp_tps={pptps[idx]:.2f} vs recomputed={exp_pp:.2f}"
+                        )
+
+            if pptps:
+                med_pp = round(statistics.median(pptps), 4)
+                recomputed["prefill"][str(depth)] = med_pp
+                if depth in depth_key_map:
+                    recomputed[depth_key_map[depth]] = med_pp
+
+    # Cold-cache check verdict
+    if not allow_warm_cache:
+        checks.append(
+            CheckResult(
+                name=f"{topology_label}.cold_cache_hygiene",
+                passed=(nonzero_cache_records == 0),
+                detail=(
+                    f"nonzero_cached_records={nonzero_cache_records} across {total_checked_records} records "
+                    f"(required 0)"
+                ),
+            )
+        )
+
+    # Embedded summary consistency check (if BetterBench JSON contains a summary/report block)
+    summary_mismatches: List[str] = list(per_record_mismatches)
+    for sum_key in ("summary", "report"):
+        sblk = data.get(sum_key)
+        if not isinstance(sblk, dict):
+            continue
+        _compare_summary_block(sblk, recomputed, summary_mismatches, f"{topology_label}.{sum_key}")
+
+    checks.append(
+        CheckResult(
+            name=f"{topology_label}.metric_recomputation_consistency",
+            passed=(len(summary_mismatches) == 0 and recomputed["decode_tps"] > 0.0),
+            detail=(
+                f"recomputed decode={recomputed['decode_tps']:.2f} t/s, "
+                f"p50={recomputed['p50_ms']:.2f} ms, p99={recomputed['p99_ms']:.2f} ms, "
+                f"cold_ttft={recomputed['ttft_cold_ms']:.2f} ms"
+                + (f"; MISMATCHES: {summary_mismatches[:4]}" if summary_mismatches else " (consistent)")
+            ),
+            metrics=recomputed,
+        )
+    )
+
+    return recomputed, checks
+
+
+def _compare_summary_block(
+    sblk: Dict[str, Any],
+    recomputed: Dict[str, Any],
+    mismatches: List[str],
+    prefix: str,
+) -> None:
+    field_map = [
+        (("weighted_decode_tps_median", "weighted_decode_tps", "decode_tps"), "decode_tps", 0.015, 0.2),
+        (("weighted_update_p50_ms", "update_p50_ms", "p50_ms"), "p50_ms", 0.02, 0.5),
+        (("weighted_update_p99_ms", "update_p99_ms", "p99_ms"), "p99_ms", 0.025, 0.6),
+        (("weighted_ttft_p50_ms", "ttft_p50_ms"), "ttft_cold_ms", 0.02, 1.0),
+    ]
+    for cand_keys, rec_key, rel_tol, abs_tol in field_map:
+        for k in cand_keys:
+            if k in sblk and sblk[k] is not None:
+                claimed = float(sblk[k])
+                actual = float(recomputed.get(rec_key, 0.0))
+                if actual > 0.0 and abs(claimed - actual) > max(abs_tol, actual * rel_tol):
+                    mismatches.append(f"{prefix}.{k}={claimed:.2f} != recomputed {actual:.2f}")
+                break
+
+    # Prefill dict check inside summary block (e.g. win_perfmon.betterbench_metrics.prefill)
+    pf = sblk.get("prefill")
+    if isinstance(pf, dict):
+        for depth_str, rec_key in (("2000", "prefill_2k"), ("8000", "prefill_8k"), ("16000", "prefill_16k"), ("32000", "prefill_32k")):
+            if depth_str in pf and isinstance(pf[depth_str], dict) and not pf[depth_str].get("skipped"):
+                claimed = pf[depth_str].get("pp_tps_median")
+                actual = recomputed.get(rec_key)
+                if claimed is not None and actual is not None and actual > 0.0:
+                    if abs(float(claimed) - float(actual)) > max(1.0, float(actual) * 0.015):
+                        mismatches.append(f"{prefix}.prefill.{depth_str}={float(claimed):.2f} != recomputed {float(actual):.2f}")
+
+
+# ---------------------------------------------------------------------------
+# 2. Regression & Target Evaluators (Legacy <= 2%, Self Ratchet, Hard Targets)
+# ---------------------------------------------------------------------------
+
+def evaluate_metric_comparison(
+    cell_id: str,
+    metric_name: str,
+    measured: float,
+    baseline: float,
+    tolerance_pct: float,
+    mode_label: str,
+    waivers: Dict[str, str],
+) -> CheckResult:
+    lower_better = metric_name in LOWER_IS_BETTER_METRICS
+    if lower_better:
+        limit = baseline * (1.0 + tolerance_pct / 100.0)
+        passed = measured <= limit + 1e-9
+        delta_pct = ((measured - baseline) / baseline) * 100.0 if baseline > 0 else 0.0
+        cmp_str = f"{measured:.2f} <= {limit:.2f} (base {baseline:.2f}, {delta_pct:+.2f}%, tol +{tolerance_pct:.1f}%)"
+    else:
+        limit = baseline * (1.0 - tolerance_pct / 100.0)
+        passed = measured >= limit - 1e-9
+        delta_pct = ((measured - baseline) / baseline) * 100.0 if baseline > 0 else 0.0
+        cmp_str = f"{measured:.2f} >= {limit:.2f} (base {baseline:.2f}, {delta_pct:+.2f}%, tol -{tolerance_pct:.1f}%)"
+
+    waiver_reason = waivers.get(cell_id) or waivers.get(f"{mode_label}:{cell_id}", "")
+    waived = (not passed) and bool(waiver_reason)
+    return CheckResult(
+        name=f"{mode_label}.{cell_id}",
+        passed=(passed or waived),
+        waived=waived,
+        waiver_reason=waiver_reason,
+        detail=cmp_str + (f" [WAIVED: {waiver_reason}]" if waived else ""),
+        metrics={
+            "measured": measured,
+            "baseline": baseline,
+            "limit": round(limit, 4),
+            "delta_pct": round(delta_pct, 2),
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. rocprofv3 Sorted Interval-Union Analyzer + M1B LOW-R2-3 Classifier Fix
+# ---------------------------------------------------------------------------
+
+def merge_interval_union_ns(intervals: Sequence[Tuple[int, int]]) -> int:
+    """Compute exact sorted interval-union length over possibly overlapping [start, end] spans."""
+    valid = [(s, e) for s, e in intervals if e > s]
+    if not valid:
+        return 0
+    valid.sort(key=lambda pair: (pair[0], pair[1]))
+    total = 0
+    cur_s, cur_e = valid[0]
+    for s, e in valid[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total += cur_e - cur_s
+    return total
+
+
+def classify_rocprof_kernel(kernel_name: str) -> Tuple[str, Optional[str]]:
+    """Classify a HIP kernel name into (category, draft_sub_category).
+
+    Explicitly closes M1B Audit R2 LOW-R2-3:
+      Matches dflash / dflash2 / dfly / dspine / k_draft BEFORE checking 'flash'
+      so speculative drafter kernels (k_dflash2_dyn_conv, k_dflash2_concat_taps,
+      k_dflash2_selector_score_lds, k_dflash2_publish_ready,
+      k_dflash2_assemble_block_tokens, etc.) are categorized under 'Draft'
+      (sub-split into 'DraftCompute' vs 'DraftNonCompute'), NEVER misclassified
+      under 'FA2' / 'FlashAttention'.
+    """
+    low = kernel_name.lower()
+
+    # 1. Draft kernels FIRST (LOW-R2-3: prevent 'dflash2' matching 'flash'!)
+    if any(tok in low for tok in ("dflash", "dfly", "dspine", "k_draft_", "draft_")):
+        if any(tok in low for tok in ("gemm", "wmma", "swiglu", "qkvg", "fa2", "fattn", "attn", "matmul")):
+            return "Draft", "DraftCompute"
+        return "Draft", "DraftNonCompute"
+
+    # 2. P2P / Tensor-Parallel AllReduce communication kernels
+    if any(
+        tok in low
+        for tok in (
+            "push_peer",
+            "tp_add_peer",
+            "allreduce",
+            "all_reduce",
+            "tp_reduce",
+            "tp_exchange",
+            "peer_signal",
+            "bar1_p2p",
+            "q8_allreduce",
+            "p2p_",
+        )
+    ):
+        return "P2P_AllReduce", None
+
+    # 3. FlashAttention / MLA / QSA kernels
+    if any(tok in low for tok in ("fa2", "fattn", "paged_attention", "flash_attn", "flashattention", "mla_", "qsa_")):
+        return "FA2", None
+
+    # 4. GEMM / WMMA / SwiGLU / QKVG / SplitK compute kernels
+    if any(tok in low for tok in ("gemm", "swiglu", "qkvg", "wmma", "splitk", "matmul", "mmvq", "mmq")):
+        return "GEMM", None
+
+    # 5. Fused boundary M-turn & QKV prep kernels
+    if any(tok in low for tok in ("m_turn", "qkv_prep", "rmsnorm_qkv")):
+        return "M_Turn", None
+
+    # 6. Norms, elementwise, sampling, embedding, copies, misc
+    return "Norm_Elementwise_Other", None
+
+
+def analyze_rocprof_csv(
+    csv_path: pathlib.Path,
+    max_non_compute_pct: float = 15.0,
+) -> Tuple[Dict[str, Any], List[CheckResult]]:
+    """Parse raw rocprofv3 kernel trace CSV using exact sorted interval-union math."""
+    by_agent_all: Dict[str, List[Tuple[int, int]]] = {}
+    by_agent_compute: Dict[str, List[Tuple[int, int]]] = {}
+    by_agent_cats: Dict[str, Dict[str, List[Tuple[int, int]]]] = {}
+    by_agent_draft_sub: Dict[str, Dict[str, List[Tuple[int, int]]]] = {}
+    kernel_stats: Dict[str, Dict[str, Any]] = {}
+    max_scratch_bytes = 0
+    total_dispatches = 0
+
+    with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if not reader.fieldnames:
+            raise ValueError(f"Empty rocprofv3 CSV: {csv_path}")
+        cols = {c.strip(): c for c in reader.fieldnames}
+
+        def pick_col(candidates: Sequence[str]) -> Optional[str]:
+            for cand in candidates:
+                for norm, orig in cols.items():
+                    if norm.lower() == cand.lower():
+                        return orig
+            return None
+
+        col_name = pick_col(("Kernel_Name", "KernelName", "Name", "kernel"))
+        col_start = pick_col(("Start_Timestamp", "BeginNs", "StartNs", "Start_Time", "start_ns"))
+        col_end = pick_col(("End_Timestamp", "EndNs", "End_Time", "end_ns"))
+        col_scratch = pick_col(("Scratch_Size", "Private_Segment_Size", "scratch_size", "private_segment_size"))
+        col_agent = pick_col(("Agent_Id", "GPU_ID", "Agent", "agent_id"))
+
+        if not col_name or not col_start or not col_end:
+            raise ValueError(
+                f"rocprofv3 CSV {csv_path} missing required columns (need Kernel_Name, Start_Timestamp, End_Timestamp; got {reader.fieldnames})"
+            )
+
+        for row in reader:
+            kname = (row.get(col_name) or "").strip()
+            if not kname:
+                continue
+            try:
+                s_ns = int(float(row[col_start]))
+                e_ns = int(float(row[col_end]))
+            except (TypeError, ValueError):
+                continue
+            if e_ns <= s_ns:
+                continue
+
+            agent = (row.get(col_agent) or "Agent 0").strip() if col_agent else "Agent 0"
+            if col_scratch and row.get(col_scratch):
+                try:
+                    scratch_val = int(float(row[col_scratch]))
+                    if scratch_val > max_scratch_bytes:
+                        max_scratch_bytes = scratch_val
+                except ValueError:
+                    pass
+
+            cat, draft_sub = classify_rocprof_kernel(kname)
+            total_dispatches += 1
+
+            by_agent_all.setdefault(agent, []).append((s_ns, e_ns))
+            by_agent_cats.setdefault(agent, {}).setdefault(cat, []).append((s_ns, e_ns))
+            if draft_sub:
+                by_agent_draft_sub.setdefault(agent, {}).setdefault(draft_sub, []).append((s_ns, e_ns))
+            if cat in ("GEMM", "FA2") or draft_sub == "DraftCompute":
+                by_agent_compute.setdefault(agent, []).append((s_ns, e_ns))
+
+            ks = kernel_stats.setdefault(
+                kname,
+                {"kernel": kname, "category": cat, "draft_sub": draft_sub, "dispatches": 0, "raw_ns": 0},
+            )
+            ks["dispatches"] += 1
+            ks["raw_ns"] += e_ns - s_ns
+
+    # Aggregate across agents (per-agent union sums cleanly for multi-GPU TP!)
+    total_wall_ns = 0
+    total_active_ns = 0
+    total_compute_ns = 0
+    cat_union_ns: Dict[str, int] = {
+        "GEMM": 0,
+        "FA2": 0,
+        "Draft": 0,
+        "M_Turn": 0,
+        "P2P_AllReduce": 0,
+        "Norm_Elementwise_Other": 0,
+    }
+    draft_sub_ns: Dict[str, int] = {"DraftCompute": 0, "DraftNonCompute": 0}
+
+    for agent, intervals in by_agent_all.items():
+        min_s = min(s for s, _ in intervals)
+        max_e = max(e for _, e in intervals)
+        total_wall_ns += max(0, max_e - min_s)
+        total_active_ns += merge_interval_union_ns(intervals)
+        total_compute_ns += merge_interval_union_ns(by_agent_compute.get(agent, []))
+        for cat_name in cat_union_ns:
+            cat_union_ns[cat_name] += merge_interval_union_ns(by_agent_cats.get(agent, {}).get(cat_name, []))
+        for dsub in draft_sub_ns:
+            draft_sub_ns[dsub] += merge_interval_union_ns(by_agent_draft_sub.get(agent, {}).get(dsub, []))
+
+    idle_ns = max(0, total_wall_ns - total_active_ns)
+    non_compute_active_ns = max(0, total_active_ns - total_compute_ns)
+    non_compute_active_pct = (non_compute_active_ns / total_active_ns * 100.0) if total_active_ns > 0 else 0.0
+    non_compute_wall_pct = ((non_compute_active_ns + idle_ns) / total_wall_ns * 100.0) if total_wall_ns > 0 else 0.0
+    idle_pct = (idle_ns / total_wall_ns * 100.0) if total_wall_ns > 0 else 0.0
+
+    summary: Dict[str, Any] = {
+        "source": str(csv_path),
+        "agents": sorted(by_agent_all.keys()),
+        "dispatches": total_dispatches,
+        "max_scratch_size_bytes": max_scratch_bytes,
+        "wall_span_ms": round(total_wall_ns / 1e6, 3),
+        "active_union_ms": round(total_active_ns / 1e6, 3),
+        "compute_union_ms": round(total_compute_ns / 1e6, 3),
+        "non_gemm_non_fa_active_ms": round(non_compute_active_ns / 1e6, 3),
+        "non_gemm_non_fa_pct": round(non_compute_active_pct, 2),
+        "non_gemm_non_fa_wall_pct": round(non_compute_wall_pct, 2),
+        "idle_bubble_ms": round(idle_ns / 1e6, 3),
+        "idle_bubble_pct": round(idle_pct, 2),
+        "categories_ms": {
+            **{k: round(v / 1e6, 3) for k, v in cat_union_ns.items()},
+            "DraftCompute": round(draft_sub_ns["DraftCompute"] / 1e6, 3),
+            "DraftNonCompute": round(draft_sub_ns["DraftNonCompute"] / 1e6, 3),
+            "IdleBubble": round(idle_ns / 1e6, 3),
+        },
+        "top_kernels": sorted(kernel_stats.values(), key=lambda x: x["raw_ns"], reverse=True)[:15],
+    }
+
+    label = f"rocprof_csv[{csv_path.name}]"
+    checks = [
+        CheckResult(
+            name=f"{label}.non_gemm_non_fa_pct",
+            passed=(total_dispatches > 0 and non_compute_active_pct <= max_non_compute_pct + 1e-9),
+            detail=(
+                f"non_gemm_non_fa={non_compute_active_pct:.2f}% active "
+                f"(wall_incl_idle={non_compute_wall_pct:.2f}%, Draft={summary['categories_ms']['Draft']:.3f} ms "
+                f"[compute={summary['categories_ms']['DraftCompute']:.3f}, non_compute={summary['categories_ms']['DraftNonCompute']:.3f}], "
+                f"limit <= {max_non_compute_pct:.1f}%)"
+            ),
+            metrics=summary,
+        ),
+        CheckResult(
+            name=f"{label}.max_scratch_size_bytes",
+            passed=(max_scratch_bytes == 0),
+            detail=f"max_scratch_size_bytes={max_scratch_bytes} (required 0)",
+        ),
+    ]
+    return summary, checks
+
+
+def _reclassify_legacy_dflash_in_phase(phase_blk: Dict[str, Any]) -> Dict[str, Any]:
+    """Audit pre-summarized rocprofv3 JSON phase and fix any LOW-R2-3 dflash2->FA misclassification."""
+    active_ms = float(phase_blk.get("active_union_ms", 0.0))
+    wall_ms = float(phase_blk.get("wall_span_ms", 0.0))
+    idle_ms = float(phase_blk.get("gpu_idle_bubble_ms", max(0.0, wall_ms - active_ms)))
+    non_compute_ms = float(phase_blk.get("non_gemm_non_fa_active_ms", 0.0))
+    non_compute_pct = float(phase_blk.get("non_gemm_non_fa_pct", 0.0))
+
+    reclassified_draft_non_compute_ms = 0.0
+    reclassified_draft_compute_ms = 0.0
+    reclassified_kernels: List[str] = []
+
+    for tk in phase_blk.get("top_kernels", []):
+        if not isinstance(tk, dict):
+            continue
+        kname = str(tk.get("kernel", ""))
+        orig_cat = str(tk.get("category", ""))
+        true_cat, draft_sub = classify_rocprof_kernel(kname)
+        if true_cat == "Draft" and orig_cat.lower() in ("flashattention", "fa2", "gemm"):
+            ms = float(tk.get("union_ms", 0.0))
+            if draft_sub == "DraftCompute":
+                reclassified_draft_compute_ms += ms
+            else:
+                reclassified_draft_non_compute_ms += ms
+            reclassified_kernels.append(f"{kname.split('::')[-1]}({ms:.3f}ms)")
+
+    adjusted_non_compute_ms = non_compute_ms + reclassified_draft_non_compute_ms
+    adjusted_non_compute_pct = (
+        (adjusted_non_compute_ms / active_ms * 100.0) if active_ms > 0.0 else non_compute_pct
+    )
+    adjusted_wall_pct = ((adjusted_non_compute_ms + idle_ms) / wall_ms * 100.0) if wall_ms > 0.0 else 0.0
+
+    return {
+        "active_union_ms": active_ms,
+        "wall_span_ms": wall_ms,
+        "idle_bubble_ms": idle_ms,
+        "orig_non_gemm_non_fa_pct": non_compute_pct,
+        "adjusted_non_gemm_non_fa_ms": round(adjusted_non_compute_ms, 3),
+        "adjusted_non_gemm_non_fa_pct": round(adjusted_non_compute_pct, 2),
+        "adjusted_non_gemm_non_fa_wall_pct": round(adjusted_wall_pct, 2),
+        "low_r2_3_reclassified_draft_non_compute_ms": round(reclassified_draft_non_compute_ms, 3),
+        "low_r2_3_reclassified_draft_compute_ms": round(reclassified_draft_compute_ms, 3),
+        "low_r2_3_reclassified_kernels": reclassified_kernels,
+    }
+
+
+def audit_rocprof_json(
+    json_path: pathlib.Path,
+    max_non_compute_pct: float = 15.0,
+    topology_filter: Optional[str] = None,
+    waivers: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], List[CheckResult]]:
+    """Audit pre-summarized rocprofv3 JSON (matching m1b_rocprofv3_summary.json schema)."""
+    waivers = waivers or {}
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    checks: List[CheckResult] = []
+    out: Dict[str, Any] = {"source": str(json_path), "topologies": {}}
+
+    breakdowns = data.get("rocprofv3_breakdowns")
+    if not isinstance(breakdowns, dict):
+        # Support flat single-topology rocprofv3 summary JSON too
+        breakdowns = {"default": data}
+
+    for topo_key, tdata in breakdowns.items():
+        if not isinstance(tdata, dict):
+            continue
+        if topology_filter and topology_filter != "all" and topo_key != topology_filter:
+            continue
+
+        max_scratch = int(tdata.get("max_scratch_size_bytes", 0))
+        checks.append(
+            CheckResult(
+                name=f"rocprof[{topo_key}].max_scratch_size_bytes",
+                passed=(max_scratch == 0),
+                detail=f"max_scratch_size_bytes={max_scratch} (required 0)",
+            )
+        )
+
+        # Find combined_bench (or aggregated.combined_bench for 2x TP)
+        phase_blk: Optional[Dict[str, Any]] = None
+        if isinstance(tdata.get("combined_bench"), dict):
+            phase_blk = tdata["combined_bench"]
+        elif isinstance(tdata.get("aggregated"), dict) and isinstance(tdata["aggregated"].get("combined_bench"), dict):
+            phase_blk = tdata["aggregated"]["combined_bench"]
+        elif "non_gemm_non_fa_pct" in tdata:
+            phase_blk = tdata
+
+        if phase_blk is not None:
+            adj = _reclassify_legacy_dflash_in_phase(phase_blk)
+            out["topologies"][topo_key] = {
+                "max_scratch_size_bytes": max_scratch,
+                **adj,
+            }
+            pct = adj["adjusted_non_gemm_non_fa_pct"]
+            cell_name = f"rocprof[{topo_key}].non_gemm_non_fa_pct"
+            passed = pct <= max_non_compute_pct + 1e-9
+            w_reason = waivers.get(cell_name, "")
+            waived = (not passed) and bool(w_reason)
+            note = ""
+            if adj["low_r2_3_reclassified_kernels"]:
+                note = (
+                    f"; LOW-R2-3 reclassified {len(adj['low_r2_3_reclassified_kernels'])} Draft kernels "
+                    f"(+{adj['low_r2_3_reclassified_draft_non_compute_ms']:.3f} ms -> {pct:.2f}% vs raw {adj['orig_non_gemm_non_fa_pct']:.2f}%)"
+                )
+            checks.append(
+                CheckResult(
+                    name=cell_name,
+                    passed=(passed or waived),
+                    waived=waived,
+                    waiver_reason=w_reason,
+                    detail=(
+                        f"non_gemm_non_fa={pct:.2f}% active (wall={adj['adjusted_non_gemm_non_fa_wall_pct']:.2f}%, "
+                        f"limit <= {max_non_compute_pct:.1f}%){note}"
+                        + (f" [WAIVED: {w_reason}]" if waived else "")
+                    ),
+                    metrics=adj,
+                )
+            )
+
+    return out, checks
+
+
+# ---------------------------------------------------------------------------
+# 4. Windows 16 GiB DENSE_HOST_STREAM PerfMon & Honest Dual-Ceiling Roofline
+# ---------------------------------------------------------------------------
+
+def audit_win_perfmon_and_roofline(
+    perfmon_path: pathlib.Path,
+    win_bb_metrics: Optional[Dict[str, Any]],
+    model_cfg: Dict[str, Any],
+    hw_win_cfg: Dict[str, Any],
+    max_offloaded_layers: int = 7,
+    waivers: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], List[CheckResult]]:
+    """Verify WDDM 0 MiB spill, DXGI LocalBudget, offloaded layer cap & dual-ceiling roofline."""
+    waivers = waivers or {}
+    data = json.loads(perfmon_path.read_text(encoding="utf-8"))
+    checks: List[CheckResult] = []
+
+    # Consistency check if both win_bb_metrics and perfmon.betterbench_metrics exist
+    if win_bb_metrics and isinstance(data.get("betterbench_metrics"), dict):
+        mismatches: List[str] = []
+        _compare_summary_block(data["betterbench_metrics"], win_bb_metrics, mismatches, "win_perfmon.betterbench_metrics")
+        checks.append(
+            CheckResult(
+                name="win_1x.perfmon_bb_consistency",
+                passed=(len(mismatches) == 0),
+                detail="PerfMon summary matches recomputed BetterBench JSON" if not mismatches else f"MISMATCHES: {mismatches}",
+            )
+        )
+
+    # 4a. WDDM Shared Spill & DXGI LocalBudget
+    spill_blk = data.get("perfmon_vram_audit", {}).get("wddm_shared_spill_proof", {})
+    if not spill_blk and "wddm_shared_spill_mib" in data:
+        spill_blk = data
+
+    spill_mib = float(
+        spill_blk.get(
+            "wddm_vram_to_shared_spill_mib",
+            spill_blk.get("wddm_shared_spill_mib", -1.0),
+        )
+    )
+    peak_local_mib = float(
+        spill_blk.get(
+            "valinor_proc_peak_local_mib",
+            spill_blk.get("peak_local_usage_mib", spill_blk.get("valinor_proc_peak_dedicated_mib", 0.0)),
+        )
+    )
+    dxgi_budget_mib = float(
+        spill_blk.get(
+            "dxgi_local_budget_mib",
+            data.get("hardware", {}).get("dxgi_local_budget_mib", 0.0),
+        )
+    )
+
+    checks.append(
+        CheckResult(
+            name="win_1x.wddm_shared_spill",
+            passed=(0.0 <= spill_mib <= 0.1),
+            detail=f"wddm_shared_spill_mib={spill_mib:.3f} MiB (required <= 0.1 MiB)",
+        )
+    )
+    checks.append(
+        CheckResult(
+            name="win_1x.dxgi_local_budget",
+            passed=(peak_local_mib > 0.0 and dxgi_budget_mib > 0.0 and peak_local_mib < dxgi_budget_mib),
+            detail=(
+                f"peak_local_usage={peak_local_mib:.2f} MiB < dxgi_local_budget={dxgi_budget_mib:.2f} MiB "
+                f"(headroom={dxgi_budget_mib - peak_local_mib:.2f} MiB)"
+            ),
+        )
+    )
+
+    # 4b. Offloaded FFN layer count
+    auto_blk = data.get("autopilot_config", {})
+    dma_blk = data.get("pcie_gen5_dma_floor_analysis", {})
+    offloaded_layers = int(
+        auto_blk.get(
+            "overflow_ffn_layers",
+            dma_blk.get("overflow_ffn_layers", data.get("offloaded_ffn_layers", 999)),
+        )
+    )
+    layer_cell = "win_1x.offloaded_ffn_layers"
+    layers_ok = offloaded_layers <= max_offloaded_layers
+    w_reason = waivers.get(layer_cell, "")
+    layers_waived = (not layers_ok) and bool(w_reason)
+    checks.append(
+        CheckResult(
+            name=layer_cell,
+            passed=(layers_ok or layers_waived),
+            waived=layers_waived,
+            waiver_reason=w_reason,
+            detail=(
+                f"offloaded_ffn_layers={offloaded_layers} <= {max_offloaded_layers}"
+                + (f" [WAIVED: {w_reason}]" if layers_waived else "")
+            ),
+        )
+    )
+
+    # 4c. Honest Dual-Ceiling Physical Roofline Accounting (PCIe H2D vs VRAM READ)
+    hw_pcie_dict = data.get("hardware", {}).get("pcie_gen5_h2d_dma_measured_gb_s", {})
+    cal_pcie_gbps = float(
+        dma_blk.get(
+            "measured_pcie_h2d_gb_s",
+            hw_pcie_dict.get("224_3_mib_layer_sized", hw_win_cfg.get("pcie_h2d_gbps", 52.57))
+            if isinstance(hw_pcie_dict, dict)
+            else hw_win_cfg.get("pcie_h2d_gbps", 52.57),
+        )
+    )
+    cal_vram_gbps = float(
+        data.get("hardware", {}).get(
+            "calibrated_sustained_read_gbps",
+            hw_win_cfg.get("sustained_read_gbps", 580.0),
+        )
+    )
+
+    per_layer_bytes = int(model_cfg.get("per_ffn_layer_bytes", 224_280_576))
+    h2d_bytes = int(dma_blk.get("overflow_ffn_bytes", offloaded_layers * per_layer_bytes))
+    total_spec_bytes = int(model_cfg.get("total_spec_weight_bytes", 16_795_044_256))
+    # Resident weights read from VRAM per speculative step (plus staged overflow reads from VRAM)
+    vram_bytes = int(dma_blk.get("vram_read_bytes_per_step", total_spec_bytes))
+
+    step_p50_ms = float(
+        dma_blk.get(
+            "measured_step_p50_ms",
+            (win_bb_metrics or {}).get("p50_ms", data.get("betterbench_metrics", {}).get("weighted_update_p50_ms", 0.0)),
+        )
+    )
+
+    t_pcie_dma_ms = (h2d_bytes / (cal_pcie_gbps * 1e9)) * 1000.0 if cal_pcie_gbps > 0 else 0.0
+    t_vram_read_ms = (vram_bytes / (cal_vram_gbps * 1e9)) * 1000.0 if cal_vram_gbps > 0 else 0.0
+
+    pcie_eff_pct = (t_pcie_dma_ms / step_p50_ms * 100.0) if step_p50_ms > 0 else 0.0
+    vram_eff_pct = (t_vram_read_ms / step_p50_ms * 100.0) if step_p50_ms > 0 else 0.0
+    dominant_ms = max(t_pcie_dma_ms, t_vram_read_ms)
+    dominant_eff_pct = (dominant_ms / step_p50_ms * 100.0) if step_p50_ms > 0 else 0.0
+
+    if t_pcie_dma_ms >= t_vram_read_ms:
+        regime = "PCIe_H2D_BOUND"
+        floor_pct = 80.0
+        roof_ok = step_p50_ms > 0.0 and pcie_eff_pct >= floor_pct - 1e-9
+        roof_detail = (
+            f"[{regime}] T_pcie={t_pcie_dma_ms:.2f} ms ({h2d_bytes/1e9:.3f} GB @ {cal_pcie_gbps:.2f} GB/s) "
+            f">= T_vram={t_vram_read_ms:.2f} ms ({vram_bytes/1e9:.3f} GB @ {cal_vram_gbps:.1f} GB/s); "
+            f"step_p50={step_p50_ms:.2f} ms -> PCIe_eff={pcie_eff_pct:.2f}% (floor >= 80.0%), "
+            f"VRAM_eff={vram_eff_pct:.2f}%"
+        )
+    else:
+        regime = "VRAM_READ_BOUND_OVERLAPPED_H2D"
+        floor_pct = 75.0
+        roof_ok = step_p50_ms > 0.0 and dominant_eff_pct >= floor_pct - 1e-9
+        roof_detail = (
+            f"[{regime}] T_vram={t_vram_read_ms:.2f} ms ({vram_bytes/1e9:.3f} GB @ {cal_vram_gbps:.1f} GB/s) "
+            f"> T_pcie={t_pcie_dma_ms:.2f} ms ({h2d_bytes/1e9:.3f} GB @ {cal_pcie_gbps:.2f} GB/s); "
+            f"step_p50={step_p50_ms:.2f} ms -> dominant_eff={dominant_eff_pct:.2f}% (floor >= 75.0%), "
+            f"PCIe_overlap_ratio={pcie_eff_pct:.2f}%"
+        )
+
+    checks.append(
+        CheckResult(
+            name="win_1x.dense_host_stream_roofline",
+            passed=roof_ok,
+            detail=roof_detail,
+            metrics={
+                "regime": regime,
+                "T_pcie_dma_ms": round(t_pcie_dma_ms, 3),
+                "T_vram_read_ms": round(t_vram_read_ms, 3),
+                "step_p50_ms": round(step_p50_ms, 3),
+                "pcie_eff_pct": round(pcie_eff_pct, 2),
+                "vram_eff_pct": round(vram_eff_pct, 2),
+                "dominant_eff_pct": round(dominant_eff_pct, 2),
+            },
+        )
+    )
+
+    # Optional per-transfer H2D BW verification when explicitly reported in VRAM-bound overlapped regime
+    per_transfer_h2d_gbps = dma_blk.get("measured_h2d_transfer_gbps")
+    if regime == "VRAM_READ_BOUND_OVERLAPPED_H2D" and per_transfer_h2d_gbps is not None:
+        xfer_eff = (float(per_transfer_h2d_gbps) / cal_pcie_gbps * 100.0) if cal_pcie_gbps > 0 else 0.0
+        checks.append(
+            CheckResult(
+                name="win_1x.h2d_transfer_bw_floor",
+                passed=(xfer_eff >= 80.0 - 1e-9),
+                detail=(
+                    f"measured_h2d_transfer={float(per_transfer_h2d_gbps):.2f} / "
+                    f"{cal_pcie_gbps:.2f} GB/s = {xfer_eff:.2f}% (floor >= 80.0%)"
+                ),
+            )
+        )
+
+    summary = {
+        "wddm_shared_spill_mib": spill_mib,
+        "peak_local_usage_mib": peak_local_mib,
+        "dxgi_local_budget_mib": dxgi_budget_mib,
+        "offloaded_ffn_layers": offloaded_layers,
+        "regime": regime,
+        "T_pcie_dma_ms": round(t_pcie_dma_ms, 3),
+        "T_vram_read_ms": round(t_vram_read_ms, 3),
+        "pcie_eff_pct": round(pcie_eff_pct, 2),
+        "vram_eff_pct": round(vram_eff_pct, 2),
+        "dominant_eff_pct": round(dominant_eff_pct, 2),
+    }
+    return summary, checks
+
+
+# ---------------------------------------------------------------------------
+# 5. Zone 1 llvm-cov & Zero LCOV_EXCL Auditor (ADR-0011 §2)
+# ---------------------------------------------------------------------------
+
+def _read_text_auto_encoding(path: pathlib.Path) -> str:
+    """Read UTF-8, UTF-8-BOM, or Windows PowerShell UTF-16LE/BE redirected text."""
+    raw_bytes = path.read_bytes()
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw_bytes.decode("utf-16", errors="replace")
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return raw_bytes.decode("utf-8-sig", errors="replace")
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def parse_llvm_cov_report(report_path: pathlib.Path) -> Tuple[float, float, str]:
+    """Parse either llvm-cov export JSON OR llvm-cov report text table -> (line_pct, branch_pct, fmt)."""
+    raw = _read_text_auto_encoding(report_path).strip()
+    if raw.startswith("{"):
+        doc = json.loads(raw)
+        data_list = doc.get("data", [])
+        if data_list and isinstance(data_list, list):
+            totals = data_list[0].get("totals", {})
+            line_pct = float(totals.get("lines", {}).get("percent", 0.0))
+            branch_pct = float(totals.get("branches", {}).get("percent", 0.0))
+            return line_pct, branch_pct, "llvm-cov-export-json"
+        if "lines" in doc and "branches" in doc:
+            return float(doc["lines"]["percent"]), float(doc["branches"]["percent"]), "json"
+        raise ValueError(f"Unrecognized llvm-cov JSON schema in {report_path}")
+
+    # Parse llvm-cov report text table TOTAL line:
+    # TOTAL  Regions  Missed  Cover%  Functions  Missed  Exec%  Lines  Missed  Cover%  Branches  Missed  Cover%
+    for line in reversed(raw.splitlines()):
+        s = line.strip()
+        if s.startswith("TOTAL"):
+            pcts = re.findall(r"(\d+(?:\.\d+)?)%", s)
+            if len(pcts) >= 4:
+                return float(pcts[2]), float(pcts[3]), "llvm-cov-report-text"
+            if len(pcts) == 3:
+                return float(pcts[2]), 0.0, "llvm-cov-report-text-no-branches"
+    raise ValueError(f"Could not find TOTAL coverage row in {report_path}")
+
+
+def iter_zone1_files(zone1_root: pathlib.Path) -> Iterable[pathlib.Path]:
+    """Yield every Zone 1 pure host library source/header file under valinor/."""
+    for path in sorted(zone1_root.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix not in ZONE1_SOURCE_EXTENSIONS:
+            continue
+        rel = path.relative_to(zone1_root)
+        parts = rel.parts
+        if any(p in ZONE1_EXCLUDED_DIRS or p.startswith("build") for p in parts[:-1]):
+            continue
+        rel_posix = rel.as_posix()
+        # Only core/, monitor/, server/, and Zone-1 pure host files in engine/
+        if parts[0] in ("core", "monitor", "server"):
+            if rel_posix == "server/src/main.cpp":
+                continue
+            yield path
+        elif parts[0] == "engine":
+            if any(sub in rel_posix for sub in ZONE2_ENGINE_SUBSTRINGS):
+                continue
+            yield path
+        elif len(parts) == 1:
+            # Support flat temp directories in --selftest or targeted subdir invocation
+            yield path
+
+
+def audit_zone1_lcov_excl(zone1_root: pathlib.Path) -> Tuple[int, List[str]]:
+    """Walk all Zone 1 pure host files and return (files_checked, list_of_LCOV_EXCL_hits)."""
+    checked = 0
+    hits: List[str] = []
+    for path in iter_zone1_files(zone1_root):
+        checked += 1
+        rel = path.relative_to(zone1_root).as_posix()
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for lno, line in enumerate(text.splitlines(), start=1):
+            m = LCOV_EXCL_RE.search(line)
+            if m:
+                hits.append(f"{rel}:{lno}: {m.group(0)} ({line.strip()})")
+    return checked, hits
+
+
+# ---------------------------------------------------------------------------
+# Hardware Calibration Loader
+# ---------------------------------------------------------------------------
+
+def load_hw_cal_overrides(path: pathlib.Path) -> Dict[str, Any]:
+    """Load calibrated GPU ceilings from either valinor hw-cal JSON or rocprofv3 summary JSON."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    hw = doc.get("hw_cal", doc) if isinstance(doc, dict) else {}
+    out: Dict[str, Any] = {}
+    gpus = hw.get("gpus", [])
+    if isinstance(gpus, list) and gpus:
+        g0 = gpus[0]
+        if "calibrated_sustained_read_gbps_512m" in g0:
+            out["sustained_read_gbps"] = float(g0["calibrated_sustained_read_gbps_512m"])
+        elif "gddr_bandwidth_gbps" in g0 and float(g0["gddr_bandwidth_gbps"]) > 0:
+            out["sustained_read_gbps"] = float(g0["gddr_bandwidth_gbps"])
+        if "peak_fp16_wmma_tflops_at_dpm_sclk" in g0:
+            out["wmma_tflops"] = float(g0["peak_fp16_wmma_tflops_at_dpm_sclk"])
+        elif "calibrated_wmma_tflops" in g0:
+            out["wmma_tflops"] = float(g0["calibrated_wmma_tflops"])
+        if "pcie_h2d_gbps" in g0:
+            out["pcie_h2d_gbps"] = float(g0["pcie_h2d_gbps"])
+    if "calibrated_sustained_read_gbps" in hw:
+        out["sustained_read_gbps"] = float(hw["calibrated_sustained_read_gbps"])
+    if "calibrated_wmma_tflops" in hw:
+        out["wmma_tflops"] = float(hw["calibrated_wmma_tflops"])
+    if "calibrated_pcie_h2d_gbps" in hw:
+        out["pcie_h2d_gbps"] = float(hw["calibrated_pcie_h2d_gbps"])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Gate Orchestrator
+# ---------------------------------------------------------------------------
+
+def parse_waivers(raw_waivers: Sequence[str]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for item in raw_waivers:
+        if ":" not in item:
+            raise ValueError(f"Invalid --waiver '{item}': expected '<cell>:<reason>'")
+        cell, reason = item.split(":", 1)
+        out[cell.strip()] = reason.strip()
+    return out
+
+
+def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    checks: List[CheckResult] = []
+    report: Dict[str, Any] = {
+        "preset": cfg.get("preset"),
+        "waivers": cfg.get("waivers", {}),
+        "metrics": {},
+        "roofline": {},
+        "rocprofv3": {},
+        "coverage": {},
+    }
+
+    preset_name = cfg.get("preset")
+    preset = PRESETS.get(preset_name, {}) if preset_name else {}
+
+    min_bb_version = str(cfg.get("min_bb_version") or preset.get("min_bb_version") or "26.12.2.2")
+    allow_warm_cache = bool(cfg.get("allow_warm_cache", False))
+    legacy_tol = float(cfg.get("legacy_tolerance_pct", 2.0))
+    self_tol = 0.0 if cfg.get("strict_self") else float(cfg.get("self_tolerance_pct", 2.0))
+    max_offloaded = int(
+        cfg["max_offloaded_layers"]
+        if cfg.get("max_offloaded_layers") is not None
+        else preset.get("max_offloaded_layers", 7)
+    )
+    max_non_compute = float(
+        cfg["max_non_compute_pct"]
+        if cfg.get("max_non_compute_pct") is not None
+        else preset.get("max_non_compute_pct", 15.0)
+    )
+    min_line_cov = float(cfg.get("min_line_cov", preset.get("min_line_cov_pct", 95.0)))
+    min_branch_cov = float(cfg.get("min_branch_cov", preset.get("min_branch_cov_pct", 90.0)))
+    rdna4_fp16_unpack = bool(cfg.get("rdna4_fp16_unpack", False))
+    waivers: Dict[str, str] = dict(cfg.get("waivers", {}))
+
+    model_cfg = dict(preset.get("model", {}))
+    model_cfg.update(cfg.get("model", {}))
+
+    hw_linux = dict(preset.get("hw_cal_defaults", {}).get("linux_1x", {}))
+    hw_win = dict(preset.get("hw_cal_defaults", {}).get("win_1x", {}))
+
+    if cfg.get("hw_cal_linux"):
+        hw_linux.update(load_hw_cal_overrides(pathlib.Path(cfg["hw_cal_linux"])))
+    if cfg.get("hw_cal_win"):
+        hw_win.update(load_hw_cal_overrides(pathlib.Path(cfg["hw_cal_win"])))
+
+    # Load baselines (preset defaults overridden by explicit files/config dicts)
+    legacy_base: Dict[str, Dict[str, float]] = json.loads(json.dumps(preset.get("legacy_baseline", {})))
+    if cfg.get("legacy_baseline_path"):
+        legacy_base.update(json.loads(pathlib.Path(cfg["legacy_baseline_path"]).read_text(encoding="utf-8")))
+    if isinstance(cfg.get("legacy_baseline"), dict):
+        for k, v in cfg["legacy_baseline"].items():
+            legacy_base.setdefault(k, {}).update(v)
+
+    self_base: Dict[str, Dict[str, float]] = json.loads(json.dumps(preset.get("self_baseline", {})))
+    if cfg.get("self_baseline_path"):
+        self_base.update(json.loads(pathlib.Path(cfg["self_baseline_path"]).read_text(encoding="utf-8")))
+    if isinstance(cfg.get("self_baseline"), dict):
+        for k, v in cfg["self_baseline"].items():
+            self_base.setdefault(k, {}).update(v)
+
+    hard_targets: Dict[str, Dict[str, float]] = json.loads(json.dumps(preset.get("hard_targets", {})))
+    if isinstance(cfg.get("hard_targets"), dict):
+        for k, v in cfg["hard_targets"].items():
+            hard_targets.setdefault(k, {}).update(v)
+
+    # Optional rocprofv3 JSON (also carries hw_cal, engine roofline, and default-Autopilot TTFT probes)
+    rocprof_json_doc: Optional[Dict[str, Any]] = None
+    if cfg.get("rocprof_json"):
+        rp_path = pathlib.Path(cfg["rocprof_json"])
+        rocprof_json_doc = json.loads(rp_path.read_text(encoding="utf-8"))
+        if isinstance(rocprof_json_doc.get("hw_cal"), dict) and not cfg.get("hw_cal_linux"):
+            hw_linux.update(load_hw_cal_overrides(rp_path))
+        rp_summary, rp_checks = audit_rocprof_json(
+            rp_path,
+            max_non_compute_pct=max_non_compute,
+            topology_filter=cfg.get("rocprof_topology"),
+            waivers=waivers,
+        )
+        report["rocprofv3"]["json"] = rp_summary
+        checks.extend(rp_checks)
+
+    # Raw rocprofv3 kernel trace CSV(s)
+    for csv_item in cfg.get("rocprof_csv", []):
+        csv_summary, csv_checks = analyze_rocprof_csv(
+            pathlib.Path(csv_item),
+            max_non_compute_pct=max_non_compute,
+        )
+        report["rocprofv3"].setdefault("csv", []).append(csv_summary)
+        checks.extend(csv_checks)
+
+    # Optional warm TTFT probe overrides (apples-to-apples default Autopilot --cache-prompt ON)
+    ttft_probes: Dict[str, float] = {}
+    probe_src = None
+    if cfg.get("ttft_probe_json"):
+        probe_src = json.loads(pathlib.Path(cfg["ttft_probe_json"]).read_text(encoding="utf-8"))
+    elif rocprof_json_doc and isinstance(rocprof_json_doc.get("default_autopilot_short_ttft_probe"), dict):
+        probe_src = rocprof_json_doc["default_autopilot_short_ttft_probe"]
+    if isinstance(probe_src, dict):
+        for src_k, topo_k in (("1x_rx7900xt", "linux_1x"), ("linux_1x", "linux_1x"), ("2x_rx7900xt_tp2", "linux_2x"), ("linux_2x", "linux_2x")):
+            if isinstance(probe_src.get(src_k), dict) and "ttft_p50_ms" in probe_src[src_k]:
+                ttft_probes[topo_k] = float(probe_src[src_k]["ttft_p50_ms"])
+
+    # Parse BetterBench JSONs
+    bb_map = {
+        "linux_1x": cfg.get("bb_linux_1x"),
+        "linux_2x": cfg.get("bb_linux_2x"),
+        "win_1x": cfg.get("bb_win_1x"),
+    }
+    topo_metrics: Dict[str, Dict[str, Any]] = {}
+    for topo_key, bb_path in bb_map.items():
+        if not bb_path:
+            continue
+        rec, bb_checks = audit_betterbench_json(
+            pathlib.Path(bb_path),
+            topology_label=topo_key,
+            min_version=min_bb_version,
+            allow_warm_cache=allow_warm_cache,
+        )
+        if topo_key in ttft_probes:
+            rec["ttft_autopilot_ms"] = ttft_probes[topo_key]
+            rec["ttft_ms"] = ttft_probes[topo_key]
+        topo_metrics[topo_key] = rec
+        report["metrics"][topo_key] = rec
+        checks.extend(bb_checks)
+
+    # Optional -np 8 multi-stream concurrency JSON
+    if cfg.get("np8_json"):
+        np8_doc = json.loads(pathlib.Path(cfg["np8_json"]).read_text(encoding="utf-8"))
+        cblk = np8_doc.get("concurrent_s8_np8", np8_doc)
+        np8_tps = float(cblk.get("best_chat_aggregate_decode_tok_per_s", cblk.get("np8_tps", 0.0)))
+        topo_metrics.setdefault("linux_2x", {})["np8_tps"] = np8_tps
+        report["metrics"].setdefault("linux_2x", {})["np8_tps"] = np8_tps
+
+    # Compare every measured topology cell against Legacy (<= 2%), Self-Ratchet, and Hard Targets
+    headline_keys = (
+        "decode_tps",
+        "p50_ms",
+        "p99_ms",
+        "ttft_ms",
+        "prefill_2k",
+        "prefill_8k",
+        "prefill_16k",
+        "prefill_32k",
+        "np8_tps",
+    )
+    for topo_key, metrics in topo_metrics.items():
+        for mkey in headline_keys:
+            if mkey not in metrics or metrics[mkey] is None:
+                continue
+            val = float(metrics[mkey])
+            cell_id = f"{topo_key}.{mkey}"
+            if mkey in legacy_base.get(topo_key, {}):
+                checks.append(
+                    evaluate_metric_comparison(
+                        cell_id, mkey, val, float(legacy_base[topo_key][mkey]), legacy_tol, "legacy", waivers
+                    )
+                )
+            if mkey in self_base.get(topo_key, {}):
+                checks.append(
+                    evaluate_metric_comparison(
+                        cell_id, mkey, val, float(self_base[topo_key][mkey]), self_tol, "self", waivers
+                    )
+                )
+            if mkey in hard_targets.get(topo_key, {}):
+                checks.append(
+                    evaluate_metric_comparison(
+                        cell_id, mkey, val, float(hard_targets[topo_key][mkey]), 0.0, "target", waivers
+                    )
+                )
+
+    # Calibrated Roofline: 1x Linux VRAM-bound decode (>= 75%) & RDNA3 FP16 WMMA prefill (>= 65%)
+    cal_roof_blk = (
+        rocprof_json_doc.get("calibrated_roofline_efficiency", {}).get("1x_rx7900xt_engine", {})
+        if isinstance(rocprof_json_doc, dict)
+        else {}
+    )
+    if "linux_1x" in topo_metrics or cal_roof_blk:
+        sustained_read = float(hw_linux.get("sustained_read_gbps", 782.64))
+        total_bytes = float(model_cfg.get("total_spec_weight_bytes", 16_795_044_256))
+        if "decode_target_plus_dflash2_gbps" in cal_roof_blk:
+            eff_gbps = float(cal_roof_blk["decode_target_plus_dflash2_gbps"])
+        else:
+            p50_ms = float(cal_roof_blk.get("decode_update_p50_ms", topo_metrics.get("linux_1x", {}).get("p50_ms", 0.0)))
+            eff_gbps = (total_bytes / (p50_ms * 1e6)) if p50_ms > 0 else 0.0
+
+        read_ratio_pct = (eff_gbps / sustained_read * 100.0) if sustained_read > 0 else 0.0
+        report["roofline"]["linux_1x_decode_read_pct"] = round(read_ratio_pct, 2)
+        checks.append(
+            CheckResult(
+                name="linux_1x.roofline_decode_vram_read",
+                passed=(read_ratio_pct >= 75.0 - 1e-9),
+                detail=f"{eff_gbps:.2f} / {sustained_read:.2f} GB/s = {read_ratio_pct:.2f}% (floor >= 75.0%)",
+            )
+        )
+
+        # 1x Linux RDNA3 prefill FP16 WMMA (>= 65%)
+        wmma_ceil = float(hw_linux.get("wmma_tflops", 87.09))
+        flops_per_tok = float(model_cfg.get("prefill_linear_flops_per_tok", 47_492_104_192)) + float(
+            model_cfg.get("prefill_attn_flops_per_tok_at_2048", 872_415_232)
+        )
+        if "prefill_2048_achieved_tflops" in cal_roof_blk:
+            ach_tflops = float(cal_roof_blk["prefill_2048_achieved_tflops"])
+        else:
+            pp2k = float(cal_roof_blk.get("prefill_2048_tok_s", topo_metrics.get("linux_1x", {}).get("prefill_2k", 0.0)))
+            ach_tflops = pp2k * flops_per_tok / 1e12
+        wmma_pct = (ach_tflops / wmma_ceil * 100.0) if wmma_ceil > 0 else 0.0
+        report["roofline"]["linux_1x_prefill_wmma_pct"] = round(wmma_pct, 2)
+        checks.append(
+            CheckResult(
+                name="linux_1x.roofline_prefill_rdna3_wmma",
+                passed=(wmma_pct >= 65.0 - 1e-9),
+                detail=f"{ach_tflops:.2f} / {wmma_ceil:.2f} TFLOPS = {wmma_pct:.2f}% (floor >= 65.0%)",
+            )
+        )
+
+    # Calibrated Roofline: 1x Windows RDNA4 prefill WMMA (>= 65% native / >= 48% if --rdna4-fp16-unpack)
+    if "win_1x" in topo_metrics and "prefill_2k" in topo_metrics["win_1x"]:
+        win_wmma_ceil = float(hw_win.get("wmma_tflops", 195.0))
+        flops_per_tok = float(model_cfg.get("prefill_linear_flops_per_tok", 47_492_104_192)) + float(
+            model_cfg.get("prefill_attn_flops_per_tok_at_2048", 872_415_232)
+        )
+        win_pp2k = float(topo_metrics["win_1x"]["prefill_2k"])
+        win_tflops = win_pp2k * flops_per_tok / 1e12
+        win_wmma_pct = (win_tflops / win_wmma_ceil * 100.0) if win_wmma_ceil > 0 else 0.0
+        rdna4_floor = 48.0 if rdna4_fp16_unpack else 65.0
+        cell_name = "win_1x.roofline_prefill_rdna4_wmma"
+        passed = win_wmma_pct >= rdna4_floor - 1e-9
+        w_reason = waivers.get(cell_name, "")
+        waived = (not passed) and bool(w_reason)
+        report["roofline"]["win_1x_prefill_wmma_pct"] = round(win_wmma_pct, 2)
+        checks.append(
+            CheckResult(
+                name=cell_name,
+                passed=(passed or waived),
+                waived=waived,
+                waiver_reason=w_reason,
+                detail=(
+                    f"{win_tflops:.2f} / {win_wmma_ceil:.2f} TFLOPS = {win_wmma_pct:.2f}% "
+                    f"(floor >= {rdna4_floor:.1f}%{' [fp16-unpack]' if rdna4_fp16_unpack else ' [native WMMA]'})"
+                    + (f" [WAIVED: {w_reason}]" if waived else "")
+                ),
+            )
+        )
+
+    # Windows PerfMon + DENSE_HOST_STREAM dual-ceiling roofline
+    if cfg.get("win_perfmon"):
+        win_pf_summary, win_pf_checks = audit_win_perfmon_and_roofline(
+            pathlib.Path(cfg["win_perfmon"]),
+            topo_metrics.get("win_1x"),
+            model_cfg,
+            hw_win,
+            max_offloaded_layers=max_offloaded,
+            waivers=waivers,
+        )
+        report["roofline"]["win_1x_dense_host_stream"] = win_pf_summary
+        checks.extend(win_pf_checks)
+
+    # Zone 1 llvm-cov report check
+    if cfg.get("llvm_cov_report"):
+        cov_path = pathlib.Path(cfg["llvm_cov_report"])
+        line_pct, branch_pct, cov_fmt = parse_llvm_cov_report(cov_path)
+        report["coverage"]["line_pct"] = line_pct
+        report["coverage"]["branch_pct"] = branch_pct
+        report["coverage"]["format"] = cov_fmt
+        checks.append(
+            CheckResult(
+                name="zone1.llvm_cov_line",
+                passed=(line_pct >= min_line_cov - 1e-9),
+                detail=f"line_cov={line_pct:.2f}% >= {min_line_cov:.1f}% ({cov_fmt})",
+            )
+        )
+        checks.append(
+            CheckResult(
+                name="zone1.llvm_cov_branch",
+                passed=(branch_pct >= min_branch_cov - 1e-9),
+                detail=f"branch_cov={branch_pct:.2f}% >= {min_branch_cov:.1f}% ({cov_fmt})",
+            )
+        )
+
+    # Zone 1 Zero LCOV_EXCL source audit
+    if cfg.get("zone1_root"):
+        zroot = pathlib.Path(cfg["zone1_root"]).resolve()
+        z_files, z_hits = audit_zone1_lcov_excl(zroot)
+        report["coverage"]["zone1_files_audited"] = z_files
+        report["coverage"]["zone1_lcov_excl_count"] = len(z_hits)
+        report["coverage"]["zone1_lcov_excl_hits"] = z_hits
+        checks.append(
+            CheckResult(
+                name="zone1.zero_lcov_excl",
+                passed=(len(z_hits) == 0 and z_files > 0),
+                detail=(
+                    f"LCOV_EXCL count={len(z_hits)} across {z_files} Zone 1 files (required 0)"
+                    + (f"; hits: {z_hits[:5]}" if z_hits else "")
+                ),
+            )
+        )
+
+    if not checks:
+        raise ValueError("No gate checks were requested (provide BetterBench/PerfMon/rocprofv3/coverage inputs or --selftest)")
+
+    failed_checks = [c for c in checks if not c.passed]
+    waived_checks = [c for c in checks if c.waived]
+    overall_pass = len(failed_checks) == 0
+
+    report["verdict"] = "PASS" if overall_pass else "FAIL"
+    report["total_checks"] = len(checks)
+    report["passed_checks"] = sum(1 for c in checks if c.passed)
+    report["failed_checks"] = len(failed_checks)
+    report["waived_checks"] = len(waived_checks)
+    report["checks"] = [dataclasses.asdict(c) for c in checks]
+
+    return (0 if overall_pass else 1), report
+
+
+# ---------------------------------------------------------------------------
+# Built-In Comprehensive Self-Test (--selftest)
+# ---------------------------------------------------------------------------
+
+def _make_synthetic_bb_json(
+    path: pathlib.Path,
+    decode_tps: float,
+    step_ms: float,
+    ttft_ms: float,
+    prefill_by_depth: Dict[int, float],
+    cached_tokens: int = 0,
+    unique_nonce: bool = True,
+    version: str = "26.12.2.2",
+    tamper_summary_decode: Optional[float] = None,
+) -> None:
+    ctok = 120
+    # 20 speculative bursts of 6 tokens each -> exact decode_tps
+    total_decode_ms = (ctok - 1) * 1000.0 / decode_tps
+    n_bursts = max(5, int(round(total_decode_ms / step_ms)))
+    burst_gap = total_decode_ms / n_bursts
+    gaps: List[float] = []
+    for _ in range(n_bursts):
+        gaps.append(burst_gap - 0.04)
+        gaps.extend([0.01, 0.01, 0.01, 0.01])
+
+    ss: Dict[str, List[Dict[str, Any]]] = {}
+    for cat in DEFAULT_BB_WEIGHTS:
+        ptok = 240
+        rec = {
+            "ok": True,
+            "category": cat,
+            "prompt_id": f"{cat}-0",
+            "ttft_ms": ttft_ms,
+            "update_gaps_ms": gaps,
+            "decode_tps": decode_tps,
+            "total_tps": ctok / ((ttft_ms + total_decode_ms) / 1000.0),
+            "pp_tps": ptok / (ttft_ms / 1000.0),
+            "prompt_tokens": ptok,
+            "completion_tokens": ctok,
+            "cached_tokens": cached_tokens,
+            "wall_ms": ttft_ms + total_decode_ms,
+        }
+        ss[cat] = [rec]
+
+    prefill_list = []
+    for depth, pp_tps in prefill_by_depth.items():
+        pt = int(depth * 0.8)
+        t_ms = pt * 1000.0 / pp_tps
+        prefill_list.append(
+            {
+                "target_depth": depth,
+                "prompt_tokens": [pt, pt],
+                "ttft_ms": [t_ms, t_ms],
+                "pp_tps": [pp_tps, pp_tps],
+                "cached_tokens": [cached_tokens, cached_tokens],
+            }
+        )
+
+    doc: Dict[str, Any] = {
+        "schema": 2,
+        "betterbench_version": version,
+        "config": {
+            "unique_nonce": unique_nonce,
+            "weights": DEFAULT_BB_WEIGHTS,
+        },
+        "single_stream": ss,
+        "prefill": prefill_list,
+    }
+    if tamper_summary_decode is not None:
+        doc["summary"] = {"weighted_decode_tps": tamper_summary_decode}
+
+    path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+
+def _make_synthetic_win_perfmon(
+    path: pathlib.Path,
+    offloaded_layers: int,
+    step_p50_ms: float,
+    spill_mib: float = 0.0,
+    peak_local_mib: float = 15290.0,
+    dxgi_budget_mib: float = 15419.46,
+    pcie_gbps: float = 52.57,
+    measured_h2d_transfer_gbps: Optional[float] = 48.0,
+) -> None:
+    per_layer_bytes = 224_280_576
+    doc: Dict[str, Any] = {
+        "hardware": {
+            "dxgi_local_budget_mib": dxgi_budget_mib,
+            "calibrated_sustained_read_gbps": 580.0,
+            "pcie_gen5_h2d_dma_measured_gb_s": {"224_3_mib_layer_sized": pcie_gbps},
+        },
+        "autopilot_config": {"overflow_ffn_layers": offloaded_layers},
+        "perfmon_vram_audit": {
+            "wddm_shared_spill_proof": {
+                "valinor_proc_peak_local_mib": peak_local_mib,
+                "dxgi_local_budget_mib": dxgi_budget_mib,
+                "wddm_vram_to_shared_spill_mib": spill_mib,
+            }
+        },
+        "pcie_gen5_dma_floor_analysis": {
+            "overflow_ffn_layers": offloaded_layers,
+            "overflow_ffn_bytes": offloaded_layers * per_layer_bytes,
+            "measured_pcie_h2d_gb_s": pcie_gbps,
+            "measured_step_p50_ms": step_p50_ms,
+        },
+    }
+    if measured_h2d_transfer_gbps is not None:
+        doc["pcie_gen5_dma_floor_analysis"]["measured_h2d_transfer_gbps"] = measured_h2d_transfer_gbps
+    path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+
+def run_selftest() -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        td = pathlib.Path(tmp)
+
+        # Create valid Gate G1C synthetic artifacts
+        bb_l1 = td / "bb_l1.json"
+        bb_l2 = td / "bb_l2.json"
+        bb_win = td / "bb_win.json"
+        win_pf = td / "win_pf.json"
+        ttft_probe = td / "ttft_probe.json"
+        roc_csv = td / "rocprof.csv"
+        cov_json = td / "cov.json"
+        cov_txt = td / "cov.txt"
+        z1_dir = td / "valinor_z1"
+        (z1_dir / "core" / "src").mkdir(parents=True)
+        (z1_dir / "core" / "src" / "clean.cpp").write_text("int f(int x) { return x > 0 ? x : -x; }\n", encoding="utf-8")
+
+        _make_synthetic_bb_json(bb_l1, 210.0, 28.3, 185.0, {2000: 1475.0, 8000: 1410.0, 16000: 1385.0, 32000: 1345.0})
+        _make_synthetic_bb_json(bb_l2, 304.0, 18.5, 132.0, {2000: 2700.0, 8000: 2660.0, 16000: 2610.0, 32000: 2490.0})
+        _make_synthetic_bb_json(bb_win, 148.5, 37.5, 145.0, {2000: 2740.0, 8000: 2620.0, 16000: 2520.0, 32000: 2350.0})
+        _make_synthetic_win_perfmon(win_pf, offloaded_layers=6, step_p50_ms=37.5, spill_mib=0.0, measured_h2d_transfer_gbps=48.0)
+        ttft_probe.write_text(
+            json.dumps({"linux_1x": {"ttft_p50_ms": 99.5}, "linux_2x": {"ttft_p50_ms": 68.0}}),
+            encoding="utf-8",
+        )
+
+        # Overlapping rocprofv3 CSV with k_dflash2_* kernels (tests interval-union + LOW-R2-3!)
+        # Intervals on Agent 1 (ns):
+        #   GEMM: [0, 800_000] and overlapping [400_000, 900_000] -> union = 900_000 ns (NOT 1_300_000!)
+        #   FA2:  [900_000, 950_000] -> 50_000 ns
+        #   Draft (k_dflash2_dyn_conv): [950_000, 970_000] -> 20_000 ns (DraftNonCompute, NOT FA2!)
+        #   M_Turn (k_m_turn_reg8k): [970_000, 1_000_000] -> 30_000 ns
+        # Total active union = 1_000_000 ns; compute (GEMM+FA2) = 950_000 ns -> non_compute = 5.00% <= 15%!
+        roc_csv.write_text(
+            "Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,Scratch_Size\n"
+            "Agent 1,k_swiglu_decode_wmma,0,800000,0\n"
+            "Agent 1,k_gemm_decode_wmma,400000,900000,0\n"
+            "Agent 1,k_paged_fa2_decode_wmma_dsplit,900000,950000,0\n"
+            "Agent 1,k_dflash2_dyn_conv,950000,970000,0\n"
+            "Agent 1,k_m_turn_reg8k,970000,1000000,0\n",
+            encoding="utf-8",
+        )
+        cov_json.write_text(
+            json.dumps({"data": [{"totals": {"lines": {"percent": 97.8}, "branches": {"percent": 90.9}}}]}),
+            encoding="utf-8",
+        )
+        cov_txt.write_text(
+            "Filename  Regions  Missed  Cover  Functions  Missed  Executed  Lines  Missed  Cover  Branches  Missed  Cover\n"
+            "TOTAL       1000      20   98.00%       100       0   100.00%   2000      40  98.00%      800      72  91.00%\n",
+            encoding="utf-8",
+        )
+
+        # Case 1: Full valid Gate G1C payload -> PASS
+        base_cfg: Dict[str, Any] = {
+            "preset": "muse-g1c",
+            "bb_linux_1x": str(bb_l1),
+            "bb_linux_2x": str(bb_l2),
+            "bb_win_1x": str(bb_win),
+            "ttft_probe_json": str(ttft_probe),
+            "win_perfmon": str(win_pf),
+            "rocprof_csv": [str(roc_csv)],
+            "llvm_cov_report": str(cov_json),
+            "zone1_root": str(z1_dir),
+        }
+        rc, rep = run_gate(base_cfg)
+        assert rc == 0, f"Expected valid Gate G1C payload to PASS, got failures: {[c for c in rep['checks'] if not c['passed']]}"
+        csv_rep = rep["rocprofv3"]["csv"][0]
+        assert abs(csv_rep["active_union_ms"] - 1.0) < 1e-6, f"Expected exact 1.0 ms union, got {csv_rep}"
+        assert abs(csv_rep["non_gemm_non_fa_pct"] - 5.0) < 1e-6, f"Expected exact 5.0% non-compute, got {csv_rep}"
+        assert abs(csv_rep["categories_ms"]["Draft"] - 0.02) < 1e-6, f"LOW-R2-3 failed: Draft != 0.02 ms: {csv_rep}"
+        assert abs(csv_rep["categories_ms"]["FA2"] - 0.05) < 1e-6, f"LOW-R2-3 failed: FA2 polluted by dflash2: {csv_rep}"
+
+        # Also verify llvm-cov text parser works identically (UTF-8 and Windows PowerShell UTF-16LE BOM)
+        rc_txt, _ = run_gate({**base_cfg, "llvm_cov_report": str(cov_txt)})
+        assert rc_txt == 0, "Expected llvm-cov UTF-8 text report to PASS"
+        cov_utf16 = td / "cov_utf16.txt"
+        cov_utf16.write_bytes(cov_txt.read_text(encoding="utf-8").encode("utf-16"))
+        rc_u16, _ = run_gate({**base_cfg, "llvm_cov_report": str(cov_utf16)})
+        assert rc_u16 == 0, "Expected llvm-cov UTF-16LE BOM text report to PASS"
+
+        # Case 2: Legacy regression > 2.0% -> FAIL, and PASS only with explicit --waiver
+        bb_l2_reg = td / "bb_l2_reg.json"
+        _make_synthetic_bb_json(bb_l2_reg, 304.0, 18.5, 132.0, {2000: 1800.0, 8000: 2660.0, 16000: 2610.0, 32000: 2490.0})
+        rc_reg, rep_reg = run_gate({**base_cfg, "bb_linux_2x": str(bb_l2_reg)})
+        assert rc_reg == 1, "Expected legacy regression > 2% to FAIL"
+        failed_names = {c["name"] for c in rep_reg["checks"] if not c["passed"]}
+        assert "legacy.linux_2x.prefill_2k" in failed_names and "target.linux_2x.prefill_2k" in failed_names
+
+        # Waiving linux_2x.prefill_2k turns it green
+        rc_waiv, rep_waiv = run_gate(
+            {**base_cfg, "bb_linux_2x": str(bb_l2_reg), "waivers": {"linux_2x.prefill_2k": "test-waiver"}}
+        )
+        assert rc_waiv == 0 and rep_waiv["waived_checks"] >= 2, f"Expected explicit waiver to PASS: {rep_waiv}"
+
+        # Case 3: Self-ratchet regression (beats legacy 157, beats G1C hard target 187, but trails G1B self 203.16 by >2%) -> FAIL
+        bb_l1_self_reg = td / "bb_l1_self_reg.json"
+        _make_synthetic_bb_json(bb_l1_self_reg, 192.0, 28.4, 185.0, {2000: 1475.0, 8000: 1410.0, 16000: 1385.0, 32000: 1345.0})
+        rc_sr, rep_sr = run_gate({**base_cfg, "bb_linux_1x": str(bb_l1_self_reg)})
+        assert rc_sr == 1
+        assert any(c["name"] == "self.linux_1x.decode_tps" and not c["passed"] for c in rep_sr["checks"])
+
+        # Case 4: BetterBench cache_hits > 0 -> FAIL; tampered summary -> FAIL
+        bb_warm = td / "bb_warm.json"
+        _make_synthetic_bb_json(bb_warm, 206.0, 28.4, 185.0, {2000: 1475.0}, cached_tokens=144)
+        rc_warm, rep_warm = run_gate({"bb_linux_1x": str(bb_warm)})
+        assert rc_warm == 1 and any(c["name"] == "linux_1x.cold_cache_hygiene" and not c["passed"] for c in rep_warm["checks"])
+
+        bb_tamp = td / "bb_tamp.json"
+        _make_synthetic_bb_json(bb_tamp, 206.0, 28.4, 185.0, {2000: 1475.0}, tamper_summary_decode=260.0)
+        rc_tamp, rep_tamp = run_gate({"bb_linux_1x": str(bb_tamp)})
+        assert rc_tamp == 1 and any(c["name"] == "linux_1x.metric_recomputation_consistency" and not c["passed"] for c in rep_tamp["checks"])
+
+        # Case 5: rocprofv3 overhead > 15% -> FAIL; scratch_size > 0 -> FAIL
+        roc_hi = td / "roc_hi.csv"
+        roc_hi.write_text(
+            "Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,Scratch_Size\n"
+            "Agent 1,k_swiglu_decode_wmma,0,800000,0\n"
+            "Agent 1,k_push_peer_f32_vec4,800000,1000000,0\n",
+            encoding="utf-8",
+        )
+        rc_rhi, rep_rhi = run_gate({"rocprof_csv": [str(roc_hi)]})
+        assert rc_rhi == 1 and any("non_gemm_non_fa_pct" in c["name"] and not c["passed"] for c in rep_rhi["checks"])
+
+        roc_spill = td / "roc_spill.csv"
+        roc_spill.write_text(
+            "Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,Scratch_Size\n"
+            "Agent 1,k_swiglu_decode_wmma,0,1000000,32\n",
+            encoding="utf-8",
+        )
+        rc_rsp, rep_rsp = run_gate({"rocprof_csv": [str(roc_spill)]})
+        assert rc_rsp == 1 and any("max_scratch_size_bytes" in c["name"] and not c["passed"] for c in rep_rsp["checks"])
+
+        # Case 6: Windows WDDM spill > 0 MiB OR offloaded_ffn_layers > 7 -> FAIL
+        win_pf_spill = td / "win_pf_spill.json"
+        _make_synthetic_win_perfmon(win_pf_spill, offloaded_layers=6, step_p50_ms=37.5, spill_mib=12.5)
+        rc_wsp, rep_wsp = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_spill)})
+        assert rc_wsp == 1 and any(c["name"] == "win_1x.wddm_shared_spill" and not c["passed"] for c in rep_wsp["checks"])
+
+        win_pf_k9 = td / "win_pf_k9.json"
+        _make_synthetic_win_perfmon(win_pf_k9, offloaded_layers=9, step_p50_ms=45.0, spill_mib=0.0)
+        rc_wk9, rep_wk9 = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_k9)})
+        assert rc_wk9 == 1 and any(c["name"] == "win_1x.offloaded_ffn_layers" and not c["passed"] for c in rep_wk9["checks"])
+
+        # Case 6b: Dual-ceiling roofline checks (PCIe-bound K=7 >=80% PASS / <80% FAIL; VRAM-bound K=6 low H2D xfer FAIL)
+        win_pf_k7_ok = td / "win_pf_k7_ok.json"
+        _make_synthetic_win_perfmon(win_pf_k7_ok, offloaded_layers=7, step_p50_ms=36.0, spill_mib=0.0, measured_h2d_transfer_gbps=None)
+        rc_k7_ok, rep_k7_ok = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_k7_ok)})
+        assert rc_k7_ok == 0 and rep_k7_ok["roofline"]["win_1x_dense_host_stream"]["regime"] == "PCIe_H2D_BOUND"
+
+        win_pf_k7_slow = td / "win_pf_k7_slow.json"
+        _make_synthetic_win_perfmon(win_pf_k7_slow, offloaded_layers=7, step_p50_ms=42.0, spill_mib=0.0, measured_h2d_transfer_gbps=None)
+        rc_k7_slow, rep_k7_slow = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_k7_slow)})
+        assert rc_k7_slow == 1 and any(c["name"] == "win_1x.dense_host_stream_roofline" and not c["passed"] for c in rep_k7_slow["checks"])
+
+        win_pf_k6_low_xfer = td / "win_pf_k6_low_xfer.json"
+        _make_synthetic_win_perfmon(win_pf_k6_low_xfer, offloaded_layers=6, step_p50_ms=37.5, spill_mib=0.0, measured_h2d_transfer_gbps=35.0)
+        rc_k6_lx, rep_k6_lx = run_gate({"preset": "muse-g1c", "win_perfmon": str(win_pf_k6_low_xfer)})
+        assert rc_k6_lx == 1 and any(c["name"] == "win_1x.h2d_transfer_bw_floor" and not c["passed"] for c in rep_k6_lx["checks"])
+
+        # Case 6c: 1x Linux VRAM-bound decode roofline < 75% -> FAIL
+        bb_l1_slow = td / "bb_l1_slow.json"
+        _make_synthetic_bb_json(bb_l1_slow, 204.0, 31.0, 185.0, {2000: 1475.0, 8000: 1410.0, 16000: 1385.0, 32000: 1345.0})
+        rc_l1_slow, rep_l1_slow = run_gate({"preset": "muse-g1c", "bb_linux_1x": str(bb_l1_slow), "ttft_probe_json": str(ttft_probe)})
+        assert rc_l1_slow == 1 and any(c["name"] == "linux_1x.roofline_decode_vram_read" and not c["passed"] for c in rep_l1_slow["checks"])
+
+        # Case 7: Zone 1 llvm-cov < 95% line OR < 90% branch OR LCOV_EXCL > 0 -> FAIL
+        cov_bad_line = td / "cov_bad_line.json"
+        cov_bad_line.write_text(
+            json.dumps({"data": [{"totals": {"lines": {"percent": 94.2}, "branches": {"percent": 91.5}}}]}),
+            encoding="utf-8",
+        )
+        rc_cl, rep_cl = run_gate({"llvm_cov_report": str(cov_bad_line)})
+        assert rc_cl == 1 and any(c["name"] == "zone1.llvm_cov_line" and not c["passed"] for c in rep_cl["checks"])
+
+        cov_bad_br = td / "cov_bad_br.json"
+        cov_bad_br.write_text(
+            json.dumps({"data": [{"totals": {"lines": {"percent": 97.5}, "branches": {"percent": 89.4}}}]}),
+            encoding="utf-8",
+        )
+        rc_cb, rep_cb = run_gate({"llvm_cov_report": str(cov_bad_br)})
+        assert rc_cb == 1 and any(c["name"] == "zone1.llvm_cov_branch" and not c["passed"] for c in rep_cb["checks"])
+
+        (z1_dir / "core" / "src" / "cheater.cpp").write_text(
+            "int dead() { return 0; } // " + "LCOV_" + "EXCL_LINE\n",
+            encoding="utf-8",
+        )
+        rc_ex, rep_ex = run_gate({"zone1_root": str(z1_dir)})
+        assert rc_ex == 1 and any(c["name"] == "zone1.zero_lcov_excl" and not c["passed"] for c in rep_ex["checks"])
+
+    print(
+        "[check_roofline_gate] self-test PASS "
+        "(valid G1C, legacy <=2% + waiver, self-ratchet, BB hygiene/consistency, "
+        "rocprofv3 interval-union + LOW-R2-3 Draft, Win spill/layers/dual-roofline, llvm-cov + zero LCOV_EXCL)"
+    )
+    return 0
+
+
+def print_human_summary(report: Dict[str, Any]) -> None:
+    verdict = report["verdict"]
+    print(
+        f"[check_roofline_gate] {verdict} "
+        f"({report['passed_checks']}/{report['total_checks']} passed, "
+        f"{report['failed_checks']} failed, {report['waived_checks']} waived)"
+    )
+    for chk in report["checks"]:
+        tag = "WAIV" if chk["waived"] else ("PASS" if chk["passed"] else "FAIL")
+        stream = sys.stdout if chk["passed"] else sys.stderr
+        print(f"  [{tag}] {chk['name']}: {chk['detail']}", file=stream)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Valinor ADR-0011 Automated Roofline, rocprofv3 Overhead, Coverage & Zero-Regression Gate"
+    )
+    p.add_argument("--config", type=pathlib.Path, default=None, help="JSON gate configuration file")
+    p.add_argument("--preset", choices=sorted(PRESETS.keys()), default=None, help="Built-in milestone gate preset")
+    p.add_argument("--bb-linux-1x", type=pathlib.Path, default=None, help="1x Linux BetterBench JSON")
+    p.add_argument("--bb-linux-2x", type=pathlib.Path, default=None, help="2x TP Linux BetterBench JSON")
+    p.add_argument("--bb-win-1x", type=pathlib.Path, default=None, help="1x Windows BetterBench JSON")
+    p.add_argument("--ttft-probe-json", type=pathlib.Path, default=None, help="Default-Autopilot warm TTFT probe JSON")
+    p.add_argument("--np8-json", type=pathlib.Path, default=None, help="Multi-stream -np 8 concurrency JSON")
+    p.add_argument("--legacy-baseline", type=pathlib.Path, default=None, help="Legacy baseline JSON override")
+    p.add_argument("--self-baseline", type=pathlib.Path, default=None, help="Self-ratchet baseline JSON override")
+    p.add_argument("--legacy-tolerance-pct", type=float, default=None, help="Max allowed legacy regression %% (default 2.0)")
+    p.add_argument("--self-tolerance-pct", type=float, default=None, help="Max allowed self-ratchet jitter %% (default 2.0)")
+    p.add_argument("--strict-self", action="store_true", help="Enforce 0.0%% tolerance against self-ratchet baseline")
+    p.add_argument("--waiver", action="append", default=[], help="Explicit cell waiver '<cell>:<reason>' (default: none)")
+    p.add_argument("--min-bb-version", type=str, default=None, help="Minimum BetterBench version (default 26.12.2.2)")
+    p.add_argument("--allow-warm-cache", action="store_true", help="Permit non-zero cache_hits on warm-cache suites")
+    p.add_argument("--hw-cal-linux", type=pathlib.Path, default=None, help="Linux hw-cal calibration JSON")
+    p.add_argument("--hw-cal-win", type=pathlib.Path, default=None, help="Windows hw-cal calibration JSON")
+    p.add_argument("--rdna4-fp16-unpack", action="store_true", help="Use 48%% RDNA4 WMMA floor for legacy FP16-unpack quants")
+    p.add_argument("--win-perfmon", type=pathlib.Path, default=None, help="Windows PerfMon + DXGI + PCIe DMA audit JSON")
+    p.add_argument("--max-offloaded-layers", type=int, default=None, help="Max host-offloaded FFN layers (default 7 for G1C)")
+    p.add_argument("--rocprof-csv", type=pathlib.Path, action="append", default=[], help="Raw rocprofv3 kernel trace CSV")
+    p.add_argument("--rocprof-json", type=pathlib.Path, default=None, help="Pre-summarized rocprofv3 JSON")
+    p.add_argument("--rocprof-topology", type=str, default=None, help="Filter rocprofv3 JSON topology (default: all)")
+    p.add_argument("--max-non-compute-pct", type=float, default=None, help="Max rocprofv3 non-GEMM/non-FA %% (default 15.0)")
+    p.add_argument("--llvm-cov-report", type=pathlib.Path, default=None, help="Zone 1 llvm-cov export JSON or report text")
+    p.add_argument("--min-line-cov", type=float, default=None, help="Minimum Zone 1 line coverage %% (default 95.0)")
+    p.add_argument("--min-branch-cov", type=float, default=None, help="Minimum Zone 1 branch coverage %% (default 90.0)")
+    p.add_argument("--zone1-root", type=pathlib.Path, default=None, help="valinor/ root directory for Zone 1 zero LCOV_EXCL check")
+    p.add_argument("--json-out", type=pathlib.Path, default=None, help="Optional path to write full JSON verdict report")
+    p.add_argument("--selftest", "--self-test", dest="selftest", action="store_true", help="Run built-in unit self-test")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.selftest:
+        return run_selftest()
+
+    cfg: Dict[str, Any] = {}
+    if args.config:
+        if not args.config.is_file():
+            print(f"[check_roofline_gate] ERROR: config not found: {args.config}", file=sys.stderr)
+            return 2
+        cfg.update(json.loads(args.config.read_text(encoding="utf-8")))
+
+    # CLI flags override config file values
+    cli_overrides = {
+        "preset": args.preset,
+        "bb_linux_1x": str(args.bb_linux_1x) if args.bb_linux_1x else None,
+        "bb_linux_2x": str(args.bb_linux_2x) if args.bb_linux_2x else None,
+        "bb_win_1x": str(args.bb_win_1x) if args.bb_win_1x else None,
+        "ttft_probe_json": str(args.ttft_probe_json) if args.ttft_probe_json else None,
+        "np8_json": str(args.np8_json) if args.np8_json else None,
+        "legacy_baseline_path": str(args.legacy_baseline) if args.legacy_baseline else None,
+        "self_baseline_path": str(args.self_baseline) if args.self_baseline else None,
+        "legacy_tolerance_pct": args.legacy_tolerance_pct,
+        "self_tolerance_pct": args.self_tolerance_pct,
+        "min_bb_version": args.min_bb_version,
+        "hw_cal_linux": str(args.hw_cal_linux) if args.hw_cal_linux else None,
+        "hw_cal_win": str(args.hw_cal_win) if args.hw_cal_win else None,
+        "win_perfmon": str(args.win_perfmon) if args.win_perfmon else None,
+        "max_offloaded_layers": args.max_offloaded_layers,
+        "rocprof_json": str(args.rocprof_json) if args.rocprof_json else None,
+        "rocprof_topology": args.rocprof_topology,
+        "max_non_compute_pct": args.max_non_compute_pct,
+        "llvm_cov_report": str(args.llvm_cov_report) if args.llvm_cov_report else None,
+        "min_line_cov": args.min_line_cov,
+        "min_branch_cov": args.min_branch_cov,
+        "zone1_root": str(args.zone1_root) if args.zone1_root else None,
+    }
+    for k, v in cli_overrides.items():
+        if v is not None:
+            cfg[k] = v
+
+    if args.strict_self:
+        cfg["strict_self"] = True
+    if args.allow_warm_cache:
+        cfg["allow_warm_cache"] = True
+    if args.rdna4_fp16_unpack:
+        cfg["rdna4_fp16_unpack"] = True
+    if args.rocprof_csv:
+        cfg.setdefault("rocprof_csv", [])
+        cfg["rocprof_csv"].extend(str(p) for p in args.rocprof_csv)
+
+    waivers = dict(cfg.get("waivers", {}))
+    if args.waiver:
+        waivers.update(parse_waivers(args.waiver))
+    cfg["waivers"] = waivers
+
+    try:
+        rc, report = run_gate(cfg)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"[check_roofline_gate] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    print_human_summary(report)
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
