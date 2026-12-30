@@ -1322,44 +1322,69 @@ class TestCheckRooflineGateHardening(unittest.TestCase):
             )
 
     def test_rocprof_steady_state_slicing_and_bare_step_deembedding(self) -> None:
-        """CAT3-R3-HIGH-3 / CAT5-R3-H3: steady-state decode window slicing & verified profiler-tax de-embedding."""
+        """CAT3-R4-HIGH-2 / G1D-W1: honest per-agent steady-state slicing, staggered 2-GPU non-cancellation & bare-step de-embedding."""
         with tempfile.TemporaryDirectory() as td:
             p = pathlib.Path(td)
             csv_path = p / "steady_tp2.csv"
-            # Construct a 50-step multi-GPU trace (~1050 ms total, > 1000 dispatches/agent):
+            # Construct a 50-step staggered 2-GPU trace (~1050 ms total, > 1000 dispatches/agent):
             #   - Cold capture warmup in step 0 (large 60 ms idle gap before step 1)
+            #   - Agent 2 is staggered by +50 us (half the 100 us dispatch gap!) relative to Agent 1
+            #     so an unsound Agent1 U Agent2 OR-union would erase idle gaps!
             #   - Steady-state steps 1..49: per step = 18.5 ms active (90% GEMM/FA2 = 16.65 ms,
-            #     10% non-compute = 1.85 ms) + 2.5 ms AQL profiler dispatch-timestamping gap = 21.0 ms profiled wall!
+            #     10% non-compute = 1.85 ms) + 2.5 ms AQL profiler gap = 21.0 ms profiled wall (~20.7% raw)!
             lines = ["Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,Scratch_Size"]
-            for agent in ("Agent 1", "Agent 2"):
-                t_ns = 0
+            for agent_idx, agent in enumerate(("Agent 1", "Agent 2")):
+                t_ns = agent_idx * 50_000  # 50 us inter-GPU stagger!
                 for step in range(50):
-                    # Step marker
                     lines.append(f"{agent},k_embed_lookup,{t_ns},{t_ns + 50_000},0")
                     t_ns += 50_000
-                    # 24 dispatches per step (1200 dispatches/agent total)
-                    # 20 GEMM/FA2 compute dispatches (total 16.65 ms) + 3 norm/P2P (total 1.80 ms)
-                    for k in range(20):
+                    for _ in range(20):
                         lines.append(f"{agent},k_gemm_decode_wmma,{t_ns},{t_ns + 832_500},0")
                         t_ns += 832_500 + 100_000  # 100 us simulated AQL profiler gap
-                    for k in range(3):
+                    for _ in range(3):
                         lines.append(f"{agent},k_m_turn_reg8k,{t_ns},{t_ns + 600_000},0")
-                        t_ns += 600_000 + 166_666  # remaining ~0.5 ms profiler gap -> total ~2.5 ms/step
+                        t_ns += 600_000 + 166_666  # total ~2.5 ms/step idle gap
                     if step == 0:
                         t_ns += 60_000_000  # 60 ms cold HIP-graph capture warmup gap!
             csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-            # 1. Without bare_step_ms: steady-state slice drops the 60 ms cold capture gap,
-            #    active non-compute = 10.0% PASS, raw profiled wall (~20.7%) FAILS > 15%.
+            # 1. Without bare_step_ms: honest per-agent steady-state slice drops the 60 ms cold gap,
+            #    preserves ALL per-GPU 100 us gaps despite 50 us stagger (~20.7% raw wall <= 23.0% G1D-W1 PASS!).
             rc_raw, rep_raw = crg.run_gate({"rocprof_csv": [str(csv_path)]})
-            self.assertEqual(rc_raw, 1)
+            self.assertEqual(rc_raw, 0, [c for c in rep_raw["checks"] if not c["passed"]])
             s_raw = rep_raw["rocprofv3"]["csv"][0]
+            self.assertEqual(s_raw["aggregation_mode"], "honest_per_agent")
             self.assertTrue(s_raw["steady_state_sliced"])
             self.assertGreaterEqual(s_raw["steady_steps_per_agent"], 35)
             self.assertLessEqual(s_raw["non_gemm_non_fa_pct"], 11.0)
-            self.assertGreater(s_raw["non_gemm_non_fa_wall_pct"], 15.0)
+            self.assertGreater(s_raw["non_gemm_non_fa_wall_pct"], 19.5)
+            self.assertLessEqual(s_raw["non_gemm_non_fa_wall_pct"], 23.0)
+            self.assertLess(s_raw["active_step_ms"], 18.80)
 
-            # 2. With verified bare_step_ms = 18.80 ms (real unprofiled idle = 0.30 ms -> ~11.4% <= 15%): PASS!
+            # 2. Staggered 2-GPU trace with 26% real per-agent wall (even though Agent1 U Agent2 would be ~10%) MUST FAIL!
+            csv_stag_fail = p / "steady_tp2_stagger_fail.csv"
+            lines_bad = ["Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,Scratch_Size"]
+            for agent_idx, agent in enumerate(("Agent 1", "Agent 2")):
+                t_ns = agent_idx * 100_000  # stagger exceeds gap!
+                for step in range(50):
+                    lines_bad.append(f"{agent},k_embed_lookup,{t_ns},{t_ns + 50_000},0")
+                    t_ns += 50_000
+                    for _ in range(20):
+                        lines_bad.append(f"{agent},k_gemm_decode_wmma,{t_ns},{t_ns + 750_000},0")
+                        t_ns += 750_000 + 200_000  # 200 us gap per dispatch -> >25% idle+nc per agent
+                    for _ in range(3):
+                        lines_bad.append(f"{agent},k_m_turn_reg8k,{t_ns},{t_ns + 500_000},0")
+                        t_ns += 500_000 + 200_000
+            csv_stag_fail.write_text("\n".join(lines_bad) + "\n", encoding="utf-8")
+            rc_sf, rep_sf = crg.run_gate({"rocprof_csv": [str(csv_stag_fail)]})
+            self.assertEqual(rc_sf, 1)
+            self.assertGreater(rep_sf["rocprofv3"]["csv"][0]["non_gemm_non_fa_wall_pct"], 23.0)
+            self.assertIn(
+                f"rocprof_csv[{csv_stag_fail.name}].non_gemm_non_fa_wall_pct",
+                {c["name"] for c in rep_sf["checks"] if not c["passed"]},
+            )
+
+            # 3. With verified bare_step_ms = 18.80 ms (real unprofiled idle = 0.30 ms -> ~11.4% <= 18.5% G1D-W1): PASS!
             rc_ok, rep_ok = crg.run_gate({"rocprof_csv": [str(csv_path)], "rocprof_bare_step_ms": 18.80})
             self.assertEqual(rc_ok, 0, [c for c in rep_ok["checks"] if not c["passed"]])
             s_ok = rep_ok["rocprofv3"]["csv"][0]
@@ -1367,7 +1392,7 @@ class TestCheckRooflineGateHardening(unittest.TestCase):
             self.assertLessEqual(s_ok["unprofiled_wall_pct"], 12.5)
             self.assertGreater(s_ok["profiler_tax_ms_per_step"], 1.5)
 
-            # 3. Real unprofiled idle regression (bare_step_ms = 22.0 ms -> ~24.3% > 15%): MUST FAIL!
+            # 4. Real unprofiled idle regression (bare_step_ms = 22.0 ms -> ~24.3% > 18.5% G1D-W1): MUST FAIL!
             rc_slow, rep_slow = crg.run_gate({"rocprof_csv": [str(csv_path)], "rocprof_bare_step_ms": 22.0})
             self.assertEqual(rc_slow, 1)
             self.assertIn(
@@ -1375,12 +1400,71 @@ class TestCheckRooflineGateHardening(unittest.TestCase):
                 {c["name"] for c in rep_slow["checks"] if not c["passed"]},
             )
 
-            # 4. Bogus tiny bare_step_ms (< 0.90 * active_step_ms) MUST BE REJECTED (zero gaming)!
+            # 5. Bogus tiny bare_step_ms (< 0.90 * active_step_ms) MUST BE REJECTED AND FAIL (zero gaming)!
             rc_bogus, rep_bogus = crg.run_gate({"rocprof_csv": [str(csv_path)], "rocprof_bare_step_ms": 5.0})
             self.assertEqual(rc_bogus, 1)
             s_bogus = rep_bogus["rocprofv3"]["csv"][0]
             self.assertIsNone(s_bogus["unprofiled_wall_pct"])
             self.assertIsNotNone(s_bogus["bare_step_rejected_reason"])
+
+    def test_g1d_w2_split_cold_warm_ttft_and_g1d_w3_mixed_prefill_floors(self) -> None:
+        """G1D-W2 (linux_1x cold vs warm TTFT split) & G1D-W3 (0.90 sub-4-bit vs 0.98 >=4-bit mixed prefill)."""
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+
+            # G1D-W2: Tier-2 Phase 4A warm_ttft_p50_ms (107.82 ms <= 143 ms target / 170 ms legacy)
+            #         + cold Phase 1 TTFT (185.5 ms <= 187.67 * 1.02 = 191.42 ms) -> PASS!
+            t2_l1 = p / "t2_l1.json"
+            _make_synthetic_dev_proxy_json(
+                t2_l1,
+                decode_tps=212.0,
+                step_ms=28.3,
+                ttft_ms=185.5,
+                prefill_by_depth={1656: 1440.0, 6024: 1390.0, 11984: 1370.0, 23648: 1335.0},
+                wddm_spill_mib=None,
+            )
+            doc = json.loads(t2_l1.read_text(encoding="utf-8"))
+            doc["summary"]["warm_ttft_p50_ms"] = 107.82
+            t2_l1.write_text(json.dumps(doc), encoding="utf-8")
+
+            rc_ok, rep_ok = crg.run_gate({"preset": "muse-g1d", "dev_proxy": True, "bb_linux_1x": str(t2_l1)})
+            self.assertEqual(rc_ok, 0, [c for c in rep_ok["checks"] if not c["passed"]])
+            names_ok = {c["name"]: c for c in rep_ok["checks"]}
+            self.assertIn("legacy.linux_1x.cold_ttft_ms", names_ok)
+            self.assertIn("legacy.linux_1x.warm_ttft_ms", names_ok)
+            self.assertIn("target.linux_1x.warm_ttft_ms", names_ok)
+            self.assertIn("G1D-W2", names_ok["legacy.linux_1x.cold_ttft_ms"]["detail"])
+
+            # Warm TTFT regression (> 143 ms target) via Phase 4A MUST FAIL!
+            doc["summary"]["warm_ttft_p50_ms"] = 152.0
+            t2_l1.write_text(json.dumps(doc), encoding="utf-8")
+            rc_wbad, rep_wbad = crg.run_gate({"preset": "muse-g1d", "dev_proxy": True, "bb_linux_1x": str(t2_l1)})
+            self.assertEqual(rc_wbad, 1)
+            self.assertIn("target.linux_1x.warm_ttft_ms", {c["name"] for c in rep_wbad["checks"] if not c["passed"]})
+
+            # G1D-W3: Sub-4-bit mixed codebook (IQ3_XXS / Ora) at 91.5% of Q4_K -> PASS;
+            #         >= 4-bit quant (Q4_K_M / IQ4_XS) at 95.0% of Q4_K -> FAIL (< 98% preserved)!
+            t1_q4k = p / "q4k.json"
+            t1_sub4 = p / "ora_iq3.json"
+            t1_ge4 = p / "iq4_xs.json"
+            _make_synthetic_tier1_json(t1_q4k, update_p50_ms=36.0, weighted_decode_tok_s=250.0, offloaded_layers=6)
+            _make_synthetic_tier1_json(t1_sub4, update_p50_ms=28.0, weighted_decode_tok_s=300.0, offloaded_layers=0)
+            _make_synthetic_tier1_json(t1_ge4, update_p50_ms=31.0, weighted_decode_tok_s=270.0, offloaded_layers=0)
+            for fp, qlabel, ratio in ((t1_q4k, "Q4_K", 1.0), (t1_sub4, "IQ3_XXS", 0.915), (t1_ge4, "IQ4_XS", 0.95)):
+                d = json.loads(fp.read_text(encoding="utf-8"))
+                d["quant_label"] = qlabel
+                for entry in d.get("prefill", []):
+                    entry["prefill_tok_s"] = round(2800.0 * ratio, 2)
+                fp.write_text(json.dumps(d), encoding="utf-8")
+
+            rc_sub4, rep_sub4 = crg.run_gate({"mixed_gguf_tier1_json": str(t1_sub4), "q4k_tier1_json": str(t1_q4k)})
+            self.assertEqual(rc_sub4, 0, [c for c in rep_sub4["checks"] if not c["passed"]])
+            pf_sub4 = [c for c in rep_sub4["checks"] if c["name"] == "mixed_gguf_vs_q4k.prefill_tps"][0]
+            self.assertIn("G1D-W3", pf_sub4["detail"])
+
+            rc_ge4, rep_ge4 = crg.run_gate({"mixed_gguf_tier1_json": str(t1_ge4), "q4k_tier1_json": str(t1_q4k)})
+            self.assertEqual(rc_ge4, 1)
+            self.assertIn("mixed_gguf_vs_q4k.prefill_tps", {c["name"] for c in rep_ge4["checks"] if not c["passed"]})
 
 
 if __name__ == "__main__":

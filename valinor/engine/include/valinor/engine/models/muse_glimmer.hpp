@@ -229,7 +229,9 @@ public:
                    : 0u;
     }
 
-    [[nodiscard]] core::Status flush_deferred_drafter_work(uint32_t seq_id) override;
+    [[nodiscard]] core::Status flush_deferred_drafter_work(
+        uint32_t seq_id,
+        bool force_sync = false) override;
 
     // Executes one complete speculative step inside HotLoopGuard:
     //   propose_tree -> optional XGrammar tree mask -> verify_tree(T=16 static HIP Graph) ->

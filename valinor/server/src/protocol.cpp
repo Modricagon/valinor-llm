@@ -927,10 +927,16 @@ nlohmann::json format_anthropic_message_json(const InferenceResult& res) {
             {"thinking", res.reasoning_content},
         });
     }
-    if (!res.content.empty() || (res.reasoning_content.empty() && res.tool_calls.empty())) {
+    std::string combined_text;
+    if (!res.commentary.empty() || !res.content.empty()) {
+        combined_text.reserve(res.commentary.size() + res.content.size());
+        combined_text.append(res.commentary);
+        combined_text.append(res.content);
+    }
+    if (!combined_text.empty() || (res.reasoning_content.empty() && res.tool_calls.empty())) {
         blocks.push_back(nlohmann::json{
             {"type", "text"},
-            {"text", res.content},
+            {"text", std::move(combined_text)},
         });
     }
     for (const auto& tc : res.tool_calls) {

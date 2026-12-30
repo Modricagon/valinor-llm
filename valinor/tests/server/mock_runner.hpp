@@ -922,7 +922,9 @@ public:
     std::atomic<uint64_t> kernel_toggles_calls{0u};
     std::atomic<bool>     last_disable_fusion{false};
     std::atomic<bool>     last_dense_f16{false};
-    [[nodiscard]] core::Status flush_deferred_drafter_work(uint32_t seq_id) override {
+    [[nodiscard]] core::Status flush_deferred_drafter_work(
+        uint32_t seq_id,
+        bool /*force_sync*/ = false) override {
         flush_deferred_drafter_calls.fetch_add(1u, std::memory_order_relaxed);
         last_flushed_drafter_seq.store(seq_id, std::memory_order_relaxed);
         return core::Status::Ok();

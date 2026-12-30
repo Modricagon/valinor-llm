@@ -385,7 +385,9 @@ public:
     virtual void set_peak_gddr_bandwidth_gbps(double /*gbps*/) noexcept {}
     [[nodiscard]] virtual uint32_t max_parallel_slots() const noexcept { return 1u; }
     [[nodiscard]] virtual int rank_device_id(uint32_t /*rank*/) const noexcept { return 0; }
-    [[nodiscard]] virtual core::Status flush_deferred_drafter_work(uint32_t /*seq_id*/) {
+    [[nodiscard]] virtual core::Status flush_deferred_drafter_work(
+        uint32_t /*seq_id*/,
+        bool /*force_sync*/ = false) {
         return core::Status::Ok();
     }
     [[nodiscard]] virtual core::Result<StepOutput> speculative_step(

@@ -2414,7 +2414,9 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         const uint32_t max_usable =
             static_cast<uint32_t>(((slot.prompt_tokens_vec.size() - 1u) / kBs) * kBs);
         if (should_import_external_prefix(vram_matched, max_usable)) {
-            if (auto restored = cache_manager_->lookup_best_prefix(slot.prompt_tokens_vec, vram_matched);
+            const uint32_t min_usable_floor =
+                vram_matched + kDefaultMinExternalPrefixImportGain - 1u;
+            if (auto restored = cache_manager_->lookup_best_prefix(slot.prompt_tokens_vec, min_usable_floor);
                 restored.has_value() &&
                 should_import_external_prefix(vram_matched, restored->usable_tokens)) {
                 (void)runner_->import_prefix_kv(restored->snapshot, restored->pinned);
@@ -2561,10 +2563,13 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         accepted_tokens[0] = chosen_tok;
     }
 
-    // CAT5-H2: Complete deferred drafter restoration, fc.weight staging, and prompt-tail
-    // tap ingestion BEFORE emitting token #0 so gap[0] matches steady-state decode latency.
+    // CAT5-H2 / CAT3-R4-HIGH-3: Complete fast in-VRAM tap ingestion & overlapped fc.weight
+    // staging BEFORE emitting token #0 so single-stream decode gap[0] matches steady-state
+    // latency. When the drafter was evicted during a long prefill (>= spec_prefill_evict_tokens),
+    // keep the ~29 ms PCIe restore_after_prefill() lazy on the first speculative_step() so
+    // user TTFT / prefill throughput is never blocked on reloading the drafter before token #0!
     if (attach_drafter && drafter_ != nullptr && drafter_owner_seq_id_ == slot.seq_id &&
-        runner_ != nullptr) {
+        runner_ != nullptr && !drafter_->is_evicted()) {
         if (auto fst = runner_->flush_deferred_drafter_work(slot.seq_id); !fst.ok()) {
             fail_slot(slot, fst);
             return;

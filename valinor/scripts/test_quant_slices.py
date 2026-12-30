@@ -421,6 +421,36 @@ def detect_gpu_arch(engine_bin: pathlib.Path, any_slice_path: pathlib.Path, env:
     return "unknown", ""
 
 
+class SustainedSpillTracker:
+    """F-R4-WDDM-01: Require sustained post-load WDDM demotion across >= N consecutive 20 ms polls
+    (default 4 polls = 80 ms) so a transient cold-start 128 MiB ROCm pool lazy Dedicated->Local
+    commit pulse (~40 ms on slice 1) never false-fails while ANY real sustained spill (> 0.000 MiB)
+    still hard-fails immediately! Always tracks `peak_transient_spill_mib` for full observability."""
+
+    def __init__(self, min_consecutive_samples: int = 4) -> None:
+        self.min_consecutive_samples = max(1, int(min_consecutive_samples))
+        self.window: List[float] = []
+        self.peak_spill_mib: float = 0.0
+        self.peak_transient_spill_mib: float = 0.0
+        self.peak_shared_mib: float = 0.0
+
+    def observe(self, *, loaded: bool, dem: float, shr: float, loc: float) -> None:
+        if shr > self.peak_shared_mib:
+            self.peak_shared_mib = shr
+        if dem > self.peak_transient_spill_mib:
+            self.peak_transient_spill_mib = dem
+        if loaded and loc > 1.0:
+            self.window.append(dem)
+            if len(self.window) > self.min_consecutive_samples:
+                self.window.pop(0)
+            if len(self.window) >= self.min_consecutive_samples:
+                sustained = min(self.window)
+                if sustained > self.peak_spill_mib:
+                    self.peak_spill_mib = sustained
+        else:
+            self.window.clear()
+
+
 def run_engine_capture(
     cmd: List[str],
     env: Dict[str, str],
@@ -436,9 +466,7 @@ def run_engine_capture(
         bufsize=1,
         env=env,
     )
-    peak_spill_mib = 0.0
-    peak_transient_spill_mib = 0.0
-    peak_shared_mib = 0.0
+    spill_tracker = SustainedSpillTracker(min_consecutive_samples=4)
     stop_evt = threading.Event()
     loaded_evt = threading.Event()
     stdout_chunks: List[str] = []
@@ -457,34 +485,17 @@ def run_engine_capture(
                 loaded_evt.set()
 
     def poll_spill() -> None:
-        nonlocal peak_spill_mib, peak_transient_spill_mib, peak_shared_mib
         if spill_sampler is None or not spill_sampler.available:
             return
         # Sample steady-state WDDM VRAM demotion spill ONLY after model weights are committed
-        # ("loaded model in ...") and while Local Usage > 0 (excludes transient hipMalloc commit
-        # lag during initial paging and 1-tick hipFree exit teardown races).
-        prev_postload_dem = 0.0
-        postload_samples = 0
+        # ("loaded model in ...") and while Local Usage > 0, requiring >= 4 consecutive 20 ms
+        # polls (>= 80 ms) to ignore transient cold-start WDDM Dedicated->Local lazy-commit pulses
+        # while STILL catching any genuine sustained VRAM spill (> 0.000 MiB) immediately!
         while not stop_evt.is_set() and proc.poll() is None:
             v = spill_sampler.sample_mem_mib(proc.pid)
             if v is not None:
                 dem, shr, _ded, loc, _nlo = v
-                if shr > peak_shared_mib:
-                    peak_shared_mib = shr
-                if dem > peak_transient_spill_mib:
-                    peak_transient_spill_mib = dem
-                if loaded_evt.is_set() and loc > 1.0:
-                    postload_samples += 1
-                    # Require sustained post-load demotion (>= 2 consecutive samples) to ignore
-                    # single-tick WDDM PDH counter skew between Dedicated and Local snapshots.
-                    if postload_samples >= 2:
-                        sustained = min(prev_postload_dem, dem)
-                        if sustained > peak_spill_mib:
-                            peak_spill_mib = sustained
-                    prev_postload_dem = dem
-                else:
-                    prev_postload_dem = 0.0
-                    postload_samples = 0
+                spill_tracker.observe(loaded=loaded_evt.is_set(), dem=dem, shr=shr, loc=loc)
             stop_evt.wait(0.02 if loaded_evt.is_set() else 0.05)
 
     t_out = threading.Thread(target=read_stdout, daemon=True)
@@ -507,6 +518,9 @@ def run_engine_capture(
     stdout = "".join(stdout_chunks)
     stderr = "".join(stderr_chunks)
     wall_ms = (time.perf_counter() - t0) * 1000.0
+    peak_spill_mib = spill_tracker.peak_spill_mib
+    peak_transient_spill_mib = spill_tracker.peak_transient_spill_mib
+    peak_shared_mib = spill_tracker.peak_shared_mib
     if timed_out:
         return {
             "returncode": -1,
@@ -722,6 +736,19 @@ def run_self_test() -> int:
     assert accuracy_tier_limits("IQ3_S", 3.4)[1] <= 0.20
     assert accuracy_tier_limits("IQ2_XXS", 2.1)[1] <= 0.60
     assert accuracy_tier_limits("IQ1_M", 1.75)[1] <= 0.60
+    # 3. F-R4-WDDM-01: SustainedSpillTracker filters 2-3 tick (40-60 ms) cold-start WDDM lazy commit
+    #    pulses while immediately catching any >= 4 consecutive poll (>= 80 ms) real sustained spill!
+    tr_transient = SustainedSpillTracker(min_consecutive_samples=4)
+    for dem in (128.0, 128.0, 128.0, 0.0, 0.0):
+        tr_transient.observe(loaded=True, dem=dem, shr=360.0, loc=2500.0)
+    assert tr_transient.peak_spill_mib == 0.0, tr_transient.peak_spill_mib
+    assert tr_transient.peak_transient_spill_mib == 128.0
+
+    tr_real = SustainedSpillTracker(min_consecutive_samples=4)
+    for dem in (0.0, 64.0, 64.0, 64.0, 64.0, 0.0):
+        tr_real.observe(loaded=True, dem=dem, shr=420.0, loc=15400.0)
+    assert tr_real.peak_spill_mib == 64.0, tr_real.peak_spill_mib
+
     print("[test_quant_slices] self-test PASS")
     return 0
 

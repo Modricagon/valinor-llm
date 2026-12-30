@@ -1519,16 +1519,16 @@ uint32_t ConversationCacheManager::prewarm_learned_prefixes(engine::IModelRunner
 
 std::optional<RestoredPrefix> ConversationCacheManager::lookup_best_prefix(
     std::span<const int32_t> query_tokens,
-    uint32_t vram_matched_tokens) {
+    uint32_t min_usable_tokens) {
     if (!initialized_) {
         return std::nullopt;
     }
     std::optional<RestoredPrefix> best;
     if (cfg_.ram_budget_bytes > 0u) {
-        best = ram_pool_.lookup_best(query_tokens, vram_matched_tokens, fp_.swa_window);
+        best = ram_pool_.lookup_best(query_tokens, min_usable_tokens, fp_.swa_window);
     }
 
-    const uint32_t floor_tokens = best.has_value() ? best->usable_tokens : vram_matched_tokens;
+    const uint32_t floor_tokens = best.has_value() ? best->usable_tokens : min_usable_tokens;
     if (disk_store_.enabled()) {
         if (auto disk_hit = disk_store_.lookup_and_load(query_tokens, floor_tokens); disk_hit.has_value()) {
             if (cfg_.ram_budget_bytes > 0u) {

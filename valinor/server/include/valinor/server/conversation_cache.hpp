@@ -109,7 +109,8 @@ struct RestoredPrefix {
     uint32_t num_swa_blocks) noexcept;
 
 // Pure Zone 1 helper: guards RAM/Disk -> VRAM H2D KV re-upload so we never pay a
-// multi-hundred-MB PCIe H2D transfer to save a trivial token delta over an existing VRAM hit.
+// multi-ten-MB PCIe H2D transfer (or pollute tight VRAM) to save a trivial token delta
+// (including a 32-token shared chat-template preamble when vram_matched_tokens == 0).
 inline constexpr uint32_t kDefaultMinExternalPrefixImportGain = 256u;
 
 [[nodiscard]] inline bool should_import_external_prefix(
@@ -118,9 +119,6 @@ inline constexpr uint32_t kDefaultMinExternalPrefixImportGain = 256u;
     uint32_t min_gain_tokens = kDefaultMinExternalPrefixImportGain) noexcept {
     if (candidate_usable_tokens <= vram_matched_tokens) {
         return false;
-    }
-    if (vram_matched_tokens == 0u) {
-        return true;
     }
     return (candidate_usable_tokens - vram_matched_tokens) >= min_gain_tokens;
 }
@@ -421,10 +419,10 @@ public:
     // Startup Pre-Warm: restores pinned learned prefixes matching loaded model into RAM + VRAM.
     [[nodiscard]] uint32_t prewarm_learned_prefixes(engine::IModelRunner& runner);
 
-    // Queries Tier 2 (RAM) then Tier 3 (Disk) for a prefix strictly longer than `vram_matched_tokens`.
+    // Queries Tier 2 (RAM) then Tier 3 (Disk) for a prefix strictly longer than `min_usable_tokens`.
     [[nodiscard]] std::optional<RestoredPrefix> lookup_best_prefix(
         std::span<const int32_t> query_tokens,
-        uint32_t vram_matched_tokens);
+        uint32_t min_usable_tokens);
 
     // Parks a KV prefix snapshot into RAM (if enabled), replacing superseded same-conversation
     // ancestors in-place. Writes to Disk ONLY on pinned promotion (once), genuine RAM eviction,

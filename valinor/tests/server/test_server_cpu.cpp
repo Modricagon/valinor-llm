@@ -8092,3 +8092,196 @@ TEST_CASE("Round 3 F-R3-KV-01: Lossless Multi-Turn Prefix Token-ID Retention Pre
     // "hellO" -> 5 byte tokens ("h","e","l","l","O" or "hell"+"O"=2 tokens) + 2 merged "hello"s -> strictly < t2_prompt_toks!
     CHECK(t2_edit_toks < t2_prompt_toks);
 }
+
+TEST_CASE("Round 4 F-R4-CACHE-01 / CAT4-R4-02 / CAT3-R4-HIGH-3: Sub-256 RAM/Disk guard, Anthropic commentary parity & evicted drafter TTFT bypass") {
+    // 1. F-R4-CACHE-01: Replicate W7c cold-entry 32-token shared preamble when vram_matched == 0.
+    //    A 32-token preamble match MUST NOT trigger a RAM/Disk hit (hits_total == 0, import_prefix_calls == 0),
+    //    while a >= 256-token match MUST hit and restore cleanly!
+    {
+        const auto disk_dir = make_temp_dir("r4_cache_01_min_gain");
+        ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes     = 32ull * 1024ull * 1024ull;
+        ccfg.ram_oom_margin_bytes = 0u;
+        ccfg.disk_enabled         = true;
+        ccfg.disk_budget_bytes    = 64ull * 1024ull * 1024ull;
+        ccfg.disk_dir             = disk_dir;
+        ccfg.prompt_learn_enabled = false;
+        auto cm = std::make_shared<ConversationCacheManager>(ccfg);
+
+        CpuServerStartOptions sopts{};
+        sopts.num_slots          = 1u;
+        sopts.conversation_cache = cm;
+        auto srv = start_cpu_server_opts("r4_cache_01", sopts);
+        srv->runner_raw->set_scripted_tokens(encode_script("ok<|end_of_text|>"));
+
+        const auto tok_ref = make_cpu_server_tokenizer();
+        // Build a 32-token shared preamble + 320-token conversation A + 320-token unrelated conversation B
+        std::string preamble;
+        for (int i = 0; i < 4; ++i) preamble += "abcd5678"; // 32 tokens
+        std::string conv_a_body;
+        for (int i = 0; i < 60; ++i) conv_a_body += "efgh1234"; // > 320 tokens
+        std::string conv_b_body;
+        for (int i = 0; i < 60; ++i) conv_b_body += "ijkl9012"; // > 320 tokens
+
+        // Park a pinned 352-token snapshot of (preamble + conv_a_body) directly into RAM + Disk,
+        // while keeping runner VRAM completely empty (vram_matched == 0, simulating Phase 2 32K eviction).
+        auto enc_a = tok_ref.encode(preamble + conv_a_body, {true, false, false});
+        REQUIRE(enc_a.ok());
+        REQUIRE(enc_a.value().size() >= 320u);
+        const uint32_t snap_toks = static_cast<uint32_t>((enc_a.value().size() / 16u) * 16u);
+        valinor::engine::kv::KvPrefixSnapshot snap{};
+        snap.fingerprint            = srv->runner_raw->kv_cache_fingerprint();
+        snap.tokens.assign(enc_a.value().begin(), enc_a.value().begin() + snap_toks);
+        snap.num_full_blocks        = snap_toks / 16u;
+        snap.num_swa_blocks         = 0u;
+        snap.swa_start_logical_blk  = 0u;
+        snap.rank_payloads.push_back(std::vector<uint8_t>(4096u, 0x11u));
+        cm->park_snapshot(std::move(snap), /*pinned=*/true);
+        REQUIRE(cm->flush_disk(5000u));
+        CHECK(cm->stats().ram_entries == 1u);
+        CHECK(cm->stats().disk_entries == 1u);
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_read_timeout(30);
+
+        // 1a. Unrelated cold prompt sharing ONLY the 32-token preamble -> MUST NOT hit RAM or Disk!
+        const nlohmann::json req_unrelated{
+            {"model", "Mock-Muse-CPU"},
+            {"prompt", preamble + conv_b_body},
+            {"max_tokens", 4},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto r_unrel = cli.Post("/v1/completions", req_unrelated.dump(), "application/json");
+        REQUIRE(r_unrel != nullptr);
+        REQUIRE(r_unrel->status == 200);
+        const auto j_unrel = nlohmann::json::parse(r_unrel->body);
+        CHECK(j_unrel["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() == 0u);
+        CHECK(srv->runner_raw->import_prefix_calls.load() == 0u);
+        CHECK(cm->stats().ram_hits_total == 0u);
+        CHECK(cm->stats().disk_hits_total == 0u);
+
+        // 1b. Related cold prompt sharing >= 256 tokens -> MUST hit RAM and import cleanly!
+        srv->runner_raw->clear_prefix_cache();
+        srv->runner_raw->set_scripted_tokens(encode_script("ok<|end_of_text|>"));
+        const nlohmann::json req_related{
+            {"model", "Mock-Muse-CPU"},
+            {"prompt", preamble + conv_a_body + "tail"},
+            {"max_tokens", 4},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto r_rel = cli.Post("/v1/completions", req_related.dump(), "application/json");
+        REQUIRE(r_rel != nullptr);
+        REQUIRE(r_rel->status == 200);
+        const auto j_rel = nlohmann::json::parse(r_rel->body);
+        CHECK(j_rel["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() >= 256u);
+        CHECK(srv->runner_raw->import_prefix_calls.load() == 1u);
+        CHECK(cm->stats().ram_hits_total == 1u);
+
+        srv->http->stop();
+        srv->scheduler->stop();
+        std::error_code ec;
+        std::filesystem::remove_all(disk_dir, ec);
+    }
+
+    // 2. CAT4-R4-02: Anthropic /v1/messages non-streaming JSON includes res.commentary in text
+    //    content blocks matching Anthropic SSE streaming!
+    {
+        auto srv = start_cpu_server("r4_anthropic_commentary");
+        const auto scripted = encode_script(
+            "<|start|>assistant to=self<|message|>thinking step<|eom|>"
+            "<|start|>assistant to=commentary<|message|>Checking logs.<|eom|>"
+            "<|start|>assistant to=user<|message|>All clear!<|eot|>");
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_read_timeout(30);
+
+        const nlohmann::json anth_nonstream{
+            {"model", "Mock-Muse-CPU"},
+            {"max_tokens", 128},
+            {"temperature", 0.0},
+            {"stream", false},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "status?"}}})},
+        };
+        srv->runner_raw->set_scripted_tokens(scripted);
+        auto r_ns = cli.Post("/v1/messages", anth_nonstream.dump(), "application/json");
+        REQUIRE(r_ns != nullptr);
+        REQUIRE(r_ns->status == 200);
+        const auto j_ns = nlohmann::json::parse(r_ns->body);
+        std::string ns_think, ns_text;
+        for (const auto& blk : j_ns["content"]) {
+            if (blk["type"] == "thinking") ns_think += blk["thinking"].get<std::string>();
+            if (blk["type"] == "text") ns_text += blk["text"].get<std::string>();
+        }
+        CHECK(ns_think == "thinking step");
+        CHECK(ns_text == "Checking logs.All clear!");
+
+        nlohmann::json anth_stream = anth_nonstream;
+        anth_stream["stream"] = true;
+        srv->runner_raw->set_scripted_tokens(scripted);
+        auto r_ss = cli.Post("/v1/messages", anth_stream.dump(), "application/json");
+        REQUIRE(r_ss != nullptr);
+        REQUIRE(r_ss->status == 200);
+        const auto frames = parse_sse_json_frames(r_ss->body);
+        std::string ss_think, ss_text;
+        for (const auto& f : frames) {
+            if (f.value("type", "") != "content_block_delta") continue;
+            const auto& d = f["delta"];
+            if (d.value("type", "") == "thinking_delta") ss_think += d.value("thinking", "");
+            if (d.value("type", "") == "text_delta") ss_text += d.value("text", "");
+        }
+        CHECK(ss_think == ns_think);
+        CHECK(ss_text == ns_text);
+
+        // Also verify commentary-only (empty final content) emits a non-empty text block
+        InferenceResult comm_only{};
+        comm_only.request_id = "msg_comm_only";
+        comm_only.model      = "Mock-Muse-CPU";
+        comm_only.commentary = "Pre-tool commentary.";
+        const auto j_comm = format_anthropic_message_json(comm_only);
+        REQUIRE(j_comm["content"].size() == 1u);
+        CHECK(j_comm["content"][0]["type"] == "text");
+        CHECK(j_comm["content"][0]["text"] == "Pre-tool commentary.");
+    }
+
+    // 3. CAT3-R4-HIGH-3: Evicted drafter skips blocking pre-token-0 flush_deferred_drafter_work
+    //    (keeping restore_after_prefill lazy outside TTFT), while resident drafter still flushes!
+    {
+        CpuServerStartOptions sopts{};
+        sopts.num_slots      = 1u;
+        sopts.attach_drafter = true;
+        auto srv = start_cpu_server_opts("r4_evicted_drafter_ttft", sopts);
+
+        const auto tok_ref = make_cpu_server_tokenizer();
+        auto encode_str = [&](const std::string& s) {
+            return tok_ref.encode(s, {false, false, true}).value();
+        };
+        srv->drafter_raw->set_draft_chain(encode_str("hello world "));
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_read_timeout(30);
+
+        // 3a. Resident drafter -> flush_deferred_drafter_work IS called before token #0
+        srv->runner_raw->set_scripted_tokens(encode_str("hello world<|end_of_text|>"));
+        const nlohmann::json req_multi{
+            {"model", "Mock-Muse-CPU"},
+            {"prompt", "short prompt"},
+            {"max_tokens", 16},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto r_res = cli.Post("/v1/completions", req_multi.dump(), "application/json");
+        REQUIRE(r_res != nullptr);
+        REQUIRE(r_res->status == 200);
+        CHECK(srv->runner_raw->flush_deferred_drafter_calls.load() == 1u);
+
+        // 3b. Evicted drafter -> scheduler skips pre-token-0 blocking restore flush!
+        REQUIRE(srv->drafter_raw->evict_for_prefill().ok());
+        REQUIRE(srv->drafter_raw->is_evicted());
+        srv->runner_raw->set_scripted_tokens(encode_str("hello world<|end_of_text|>"));
+        auto r_ev = cli.Post("/v1/completions", req_multi.dump(), "application/json");
+        REQUIRE(r_ev != nullptr);
+        REQUIRE(r_ev->status == 200);
+        CHECK(srv->runner_raw->flush_deferred_drafter_calls.load() == 1u);
+    }
+}

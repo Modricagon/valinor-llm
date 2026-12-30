@@ -151,7 +151,7 @@ core::Result<BenchReport> run_benchmark(
                     std::span<const int32_t>(&tok, 1u), std::span<const int32_t>(&s0, 1u)); !st.ok()) {
                 return st;
             }
-            if (auto st = runner.flush_deferred_drafter_work(900u); !st.ok()) {
+            if (auto st = runner.flush_deferred_drafter_work(900u, /*force_sync=*/true); !st.ok()) {
                 return st;
             }
         }
@@ -324,7 +324,7 @@ core::Result<BenchReport> run_benchmark(
                         std::span<const int32_t>(&cur_tok, 1u), std::span<const int32_t>(&s0, 1u)); !st.ok()) {
                     return st;
                 }
-                if (auto st = runner.flush_deferred_drafter_work(seq_id); !st.ok()) {
+                if (auto st = runner.flush_deferred_drafter_work(seq_id, /*force_sync=*/true); !st.ok()) {
                     return st;
                 }
             }
@@ -502,14 +502,14 @@ core::Result<BenchReport> run_benchmark(
                     std::span<const int32_t>(&tok0, 1u), std::span<const int32_t>(&s0, 1u)); !st.ok()) {
                 return st;
             }
-            if (auto st = runner.flush_deferred_drafter_work(pre_req.seq_id); !st.ok()) {
+            if (auto st = runner.flush_deferred_drafter_work(pre_req.seq_id, /*force_sync=*/true); !st.ok()) {
                 return st;
             }
         }
         const auto t1 = std::chrono::steady_clock::now();
         if (!capture_taps && runner.drafter() != nullptr && runner.drafter()->is_evicted()) {
             // Pure-prefill isolation: restore any evicted drafter outside timing.
-            if (auto st = runner.flush_deferred_drafter_work(pre_req.seq_id); !st.ok()) {
+            if (auto st = runner.flush_deferred_drafter_work(pre_req.seq_id, /*force_sync=*/true); !st.ok()) {
                 return st;
             }
         }
@@ -1400,7 +1400,7 @@ core::Result<LongCtxBenchReport> run_long_ctx_benchmark(
                     std::span<const int32_t>(&cur_tok, 1u), std::span<const int32_t>(&s0, 1u)); !st.ok()) {
                 return st;
             }
-            if (auto st = runner.flush_deferred_drafter_work(seq_id); !st.ok()) {
+            if (auto st = runner.flush_deferred_drafter_work(seq_id, /*force_sync=*/true); !st.ok()) {
                 return st;
             }
         }

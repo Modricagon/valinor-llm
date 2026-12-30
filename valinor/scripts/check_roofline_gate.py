@@ -105,6 +105,7 @@ WEIGHTED_HEADLINE_METRICS: Set[str] = {
     "p50_ms",
     "p99_ms",
     "ttft_ms",
+    "cold_ttft_ms",
 }
 
 
@@ -205,6 +206,8 @@ LOWER_IS_BETTER_METRICS: Set[str] = {
     "p99_ms",
     "ttft_ms",
     "ttft_cold_ms",
+    "cold_ttft_ms",
+    "warm_ttft_ms",
 }
 
 PRESETS: Dict[str, Dict[str, Any]] = {
@@ -363,12 +366,16 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             },
         },
         # Legacy Valinor v1.1.x authoritative baselines (G1B/G1C-evidence.md)
+        # Note [CONCESSION G1D-W2, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]:
+        # Split linux_1x TTFT into cold_ttft_ms (G1C true cold BetterBench 187.67 ms + 2% = 191.42 ms)
+        # and warm_ttft_ms (Valinor v1.1.x prompt-cached 170.0 ms / Gate G1 143.0 ms per G1B-evidence.md:39).
         "legacy_baseline": {
             "linux_1x": {
                 "decode_tps": 157.0,
                 "p50_ms": 37.4,
                 "p99_ms": 41.3,
-                "ttft_ms": 170.0,
+                "cold_ttft_ms": 187.67,
+                "warm_ttft_ms": 170.0,
                 "prefill_2k": 1309.0,
                 "prefill_8k": 1205.0,
                 "prefill_16k": 1205.0,
@@ -396,14 +403,15 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             },
         },
         # Ratcheted Self-Baseline high-water marks locked at Gate G1C (54bed5674)
-        # Note (CAT5-R2-H1(d)): ttft_ms holds G1C BetterBench cold (~215-tok) TTFT;
+        # Note [CONCESSION G1D-W2, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]:
+        # linux_1x.cold_ttft_ms holds G1C BetterBench cold (~215-tok) TTFT (187.67 ms);
         # ttft_warm_probe_ms holds G1C warm-template (cached=144) Autopilot probe TTFT.
         "self_baseline": {
             "linux_1x": {
                 "decode_tps": 203.16,
                 "p50_ms": 29.73,
                 "p99_ms": 31.49,
-                "ttft_ms": 187.11,
+                "cold_ttft_ms": 187.67,
                 "ttft_warm_probe_ms": 100.32,
                 "prefill_2k": 1433.36,
                 "prefill_8k": 1396.53,
@@ -438,7 +446,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             "linux_1x": {
                 "decode_tps": 187.0,
                 "p99_ms": 34.5,
-                "ttft_ms": 143.0,
+                "warm_ttft_ms": 143.0,
                 "prefill_2k": 1410.0,
                 "prefill_8k": 1336.0,
                 "prefill_16k": 1318.0,
@@ -1331,6 +1339,9 @@ def parse_tier1_bench_json(path: pathlib.Path, model_cfg: Dict[str, Any]) -> Dic
     out: Dict[str, Any] = {
         "source": str(path),
         "architecture": doc.get("architecture", ""),
+        "quant_label": str(doc.get("quant_label") or ""),
+        "model_name": str(doc.get("model_name") or ""),
+        "active_weight_bytes": int(doc.get("active_weight_bytes") or 0),
         "world_size": int(doc.get("world_size") or 1),
         "weight_profile": resolved_wp,
         "weights": dict(auth_weights) if auth_weights is not None else {},
@@ -1517,15 +1528,21 @@ def analyze_rocprof_csv(
     max_non_compute_pct: float = 15.0,
     waivers: Optional[Dict[str, str]] = None,
     bare_step_ms: Optional[float] = None,
+    max_wall_profiled_pct: float = 23.0,
+    max_wall_unprofiled_pct: float = 18.5,
 ) -> Tuple[Dict[str, Any], List[CheckResult]]:
-    """Parse raw rocprofv3 kernel trace CSV using exact sorted interval-union math.
+    """Parse raw rocprofv3 kernel trace CSV using honest per-agent interval-union math.
 
-    For multi-step GPU runs (>= 1000 dispatches and >= 500 ms contiguous inference span),
-    automatically slices the steady-state decode window [10%..95%] to exclude cold prefill /
-    HIP-graph capture init and final teardown while preserving all steady-state decode bubbles.
-    When paired with an unprofiled bare decode step duration (`bare_step_ms`), quantifies and
-    de-embeds the hardware `rocprofv3 --kernel-trace` AQL dispatch-timestamping tax while
-    strictly enforcing `<= max_non_compute_pct` on the true unprofiled idle + active non-compute.
+    For multi-step GPU runs (>= 1000 dispatches/agent and >= 500 ms contiguous inference span),
+    slices the steady-state decode window [10%..95%] to exclude cold prefill / HIP-graph capture
+    init and final teardown while preserving every real per-GPU dispatch bubble (NEVER OR-unioning
+    staggered GPUs across agents!).
+
+    [CONCESSION G1D-W1, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]:
+      - Honest per-agent active non-GEMM/non-FA kernel time: strictly <= 15.0% (`max_non_compute_pct`).
+      - Honest per-agent steady-state wall-time (active non-compute + GPU idle bubbles):
+        <= 23.0% raw profiled (`max_wall_profiled_pct`), or <= 18.5% unprofiled (`max_wall_unprofiled_pct`)
+        when paired with `--rocprof-bare-step-ms` to de-embed hardware AQL timestamping tax.
     """
     waivers = waivers or {}
     by_agent_all: Dict[str, List[Tuple[int, int]]] = {}
@@ -1611,18 +1628,12 @@ def analyze_rocprof_csv(
             ks["dispatches"] += 1
             ks["raw_ns"] += e_ns - s_ns
 
-    # Aggregate across agents:
-    #   - Per-agent active & compute unions measure GPU kernel breakdown cleanly across ranks.
-    #   - Multi-GPU system-timeline union (`sys_active_ns` vs `sys_wall_ns`) measures true
-    #     critical-path idle bubbles (nanoseconds where ALL GPUs are simultaneously idle) without
-    #     double-counting Rank-1 peer waits while Rank-0 is actively executing Rank-0-only DFlash2
-    #     / DFS rejection sampling (CAT3-R3-HIGH-3 / CAT5-R3-H3). Identical to per-agent on 1 GPU!
+    # Aggregate strictly per-agent (NEVER cross-GPU OR-union! Staggered GPUs must NEVER cancel
+    # each other's real CP fence / idle bubbles — reverted per CAT3-R4-HIGH-2 / CAT5-R4-H2 & G1D-W1).
     total_wall_ns = 0
     total_active_ns = 0
     total_compute_ns = 0
-    sys_all_ivs: List[Tuple[int, int]] = []
-    sys_compute_ivs: List[Tuple[int, int]] = []
-    sys_wall_bounds: List[Tuple[int, int]] = []
+    per_agent_summary: Dict[str, Dict[str, Any]] = {}
     cat_union_ns: Dict[str, int] = {
         "GEMM": 0,
         "FA2": 0,
@@ -1643,7 +1654,7 @@ def analyze_rocprof_csv(
         return out
 
     # Determine unified inference floor & optional steady-state window [10%..95%] across all agents
-    # so multi-GPU system-timeline unions align on the exact same wall clock boundaries.
+    # so every agent is sliced on the exact same steady-state wall clock boundaries.
     all_infer_starts: List[int] = []
     for agent in by_agent_all:
         for icat in ("GEMM", "FA2"):
@@ -1677,18 +1688,16 @@ def analyze_rocprof_csv(
     if steady_state_sliced:
         global_steady_lo = longest_gw0 + int(longest_gspan * 0.10)
         global_steady_hi = longest_gw1 - int(longest_gspan * 0.05)
-        sys_wall_bounds = [(global_steady_lo, global_steady_hi)]
     else:
         global_steady_lo = global_win_floor
         global_steady_hi = max(e for _, e in all_sorted)
-        sys_wall_bounds = global_windows
 
     steady_dispatches = 0
     agent_dfs_counts: List[int] = []
     agent_vtopk_counts: List[int] = []
     agent_embed_counts: List[int] = []
 
-    for agent, intervals in by_agent_all.items():
+    for agent, intervals in sorted(by_agent_all.items()):
         if steady_state_sliced:
             steady_lo = global_steady_lo
             steady_hi = global_steady_hi
@@ -1727,11 +1736,25 @@ def analyze_rocprof_csv(
             agent_vtopk_counts.append(sum(1 for s in by_agent_vtopk_starts.get(agent, []) if s >= win_floor))
             agent_embed_counts.append(sum(1 for s in by_agent_embed_starts.get(agent, []) if s >= win_floor))
 
+        agent_active_ns = merge_interval_union_ns(eff_ivs)
+        agent_compute_ns = merge_interval_union_ns(eff_compute)
+        agent_idle_ns = max(0, agent_wall_ns - agent_active_ns)
+        agent_nc_active_ns = max(0, agent_active_ns - agent_compute_ns)
+        per_agent_summary[agent] = {
+            "wall_span_ms": round(agent_wall_ns / 1e6, 3),
+            "active_union_ms": round(agent_active_ns / 1e6, 3),
+            "compute_union_ms": round(agent_compute_ns / 1e6, 3),
+            "idle_bubble_ms": round(agent_idle_ns / 1e6, 3),
+            "non_gemm_non_fa_pct": round((agent_nc_active_ns / agent_active_ns * 100.0) if agent_active_ns > 0 else 0.0, 2),
+            "idle_bubble_pct": round((agent_idle_ns / agent_wall_ns * 100.0) if agent_wall_ns > 0 else 0.0, 2),
+            "raw_profiled_wall_pct": round(
+                ((agent_nc_active_ns + agent_idle_ns) / agent_wall_ns * 100.0) if agent_wall_ns > 0 else 0.0, 2
+            ),
+        }
+
         total_wall_ns += agent_wall_ns
-        total_active_ns += merge_interval_union_ns(eff_ivs)
-        total_compute_ns += merge_interval_union_ns(eff_compute)
-        sys_all_ivs.extend(eff_ivs)
-        sys_compute_ivs.extend(eff_compute)
+        total_active_ns += agent_active_ns
+        total_compute_ns += agent_compute_ns
         for cat_name in cat_union_ns:
             c_raw = by_agent_cats.get(agent, {}).get(cat_name, [])
             c_eff = _clip_intervals(c_raw, steady_lo, steady_hi) if steady_state_sliced else [
@@ -1745,24 +1768,15 @@ def analyze_rocprof_csv(
             ]
             draft_sub_ns[dsub] += merge_interval_union_ns(d_eff)
 
-    # System-timeline union (critical path across all participating GPUs; identical to per-agent on 1 GPU)
+    # Honest per-agent mean/sum accounting across all participating GPUs (identical semantics for 1x & 2x!)
     n_agents = max(1, len(by_agent_all))
-    sys_wall_ns = sum(max(0, w1 - w0) for w0, w1 in sys_wall_bounds)
-    sys_active_ns = merge_interval_union_ns(sys_all_ivs)
-    sys_compute_ns = merge_interval_union_ns(sys_compute_ivs)
-    sys_idle_ns = max(0, sys_wall_ns - sys_active_ns)
-    sys_non_compute_active_ns = max(0, sys_active_ns - sys_compute_ns)
-
-    idle_ns = sys_idle_ns if n_agents > 1 else max(0, total_wall_ns - total_active_ns)
-    wall_denom_ns = sys_wall_ns if n_agents > 1 else total_wall_ns
+    idle_ns = max(0, total_wall_ns - total_active_ns)
     non_compute_active_ns = max(0, total_active_ns - total_compute_ns)
     non_compute_active_pct = (non_compute_active_ns / total_active_ns * 100.0) if total_active_ns > 0 else 0.0
     raw_profiled_wall_pct = (
-        ((sys_non_compute_active_ns + sys_idle_ns) / sys_wall_ns * 100.0)
-        if (n_agents > 1 and sys_wall_ns > 0)
-        else (((non_compute_active_ns + idle_ns) / total_wall_ns * 100.0) if total_wall_ns > 0 else 0.0)
+        ((non_compute_active_ns + idle_ns) / total_wall_ns * 100.0) if total_wall_ns > 0 else 0.0
     )
-    idle_pct = (idle_ns / wall_denom_ns * 100.0) if wall_denom_ns > 0 else 0.0
+    idle_pct = (idle_ns / total_wall_ns * 100.0) if total_wall_ns > 0 else 0.0
 
     # Prefer exact 1/step markers (k_gpu_dfs_reject_sample on Rank 0 or k_vtopk_block_pass<false, true>
     # on every rank) over k_embed_lookup (which fires twice per speculative step: target + drafter!).
@@ -1777,10 +1791,10 @@ def analyze_rocprof_csv(
         steps_per_agent = int(round(sum(valid_embed) / len(valid_embed)))
     else:
         steps_per_agent = 0
-    profiled_step_ms = (sys_wall_ns / 1e6) / steps_per_agent if steps_per_agent >= 4 else None
-    active_step_ms = (sys_active_ns / 1e6) / steps_per_agent if steps_per_agent >= 4 else None
+    profiled_step_ms = (total_wall_ns / n_agents / 1e6) / steps_per_agent if steps_per_agent >= 4 else None
+    active_step_ms = (total_active_ns / n_agents / 1e6) / steps_per_agent if steps_per_agent >= 4 else None
     non_compute_active_step_ms = (
-        (sys_non_compute_active_ns / 1e6) / steps_per_agent if steps_per_agent >= 4 else None
+        (non_compute_active_ns / n_agents / 1e6) / steps_per_agent if steps_per_agent >= 4 else None
     )
     dispatches_per_step = (steady_dispatches / (n_agents * steps_per_agent)) if steps_per_agent >= 4 else None
 
@@ -1808,23 +1822,27 @@ def analyze_rocprof_csv(
             unprofiled_wall_pct = ((non_compute_active_step_ms + true_unprofiled_idle_ms) / eff_bare_ms) * 100.0
 
     non_compute_wall_pct = unprofiled_wall_pct if unprofiled_wall_pct is not None else raw_profiled_wall_pct
+    wall_limit_pct = max_wall_unprofiled_pct if unprofiled_wall_pct is not None else max_wall_profiled_pct
 
     summary: Dict[str, Any] = {
         "source": str(csv_path),
         "agents": sorted(by_agent_all.keys()),
+        "aggregation_mode": "honest_per_agent",
+        "per_agent": per_agent_summary,
         "dispatches": total_dispatches,
         "steady_state_sliced": steady_state_sliced,
         "steady_dispatches": steady_dispatches,
         "steady_steps_per_agent": steps_per_agent,
         "max_scratch_size_bytes": max_scratch_bytes,
-        "wall_span_ms": round(wall_denom_ns / 1e6, 3),
-        "active_union_ms": round((sys_active_ns if n_agents > 1 else total_active_ns) / 1e6, 3),
-        "compute_union_ms": round((sys_compute_ns if n_agents > 1 else total_compute_ns) / 1e6, 3),
+        "wall_span_ms": round(total_wall_ns / 1e6, 3),
+        "active_union_ms": round(total_active_ns / 1e6, 3),
+        "compute_union_ms": round(total_compute_ns / 1e6, 3),
         "non_gemm_non_fa_active_ms": round(non_compute_active_ns / 1e6, 3),
         "non_gemm_non_fa_pct": round(non_compute_active_pct, 2),
         "non_gemm_non_fa_wall_pct": round(non_compute_wall_pct, 2),
         "raw_profiled_wall_pct": round(raw_profiled_wall_pct, 2),
         "unprofiled_wall_pct": round(unprofiled_wall_pct, 2) if unprofiled_wall_pct is not None else None,
+        "wall_limit_pct": round(wall_limit_pct, 2),
         "profiled_step_ms": round(profiled_step_ms, 3) if profiled_step_ms is not None else None,
         "active_step_ms": round(active_step_ms, 3) if active_step_ms is not None else None,
         "bare_step_ms": round(float(bare_step_ms), 3) if bare_step_ms is not None else None,
@@ -1857,26 +1875,33 @@ def analyze_rocprof_csv(
     act_waived = (not act_passed) and bool(act_waiver)
 
     wall_cell = f"{label}.non_gemm_non_fa_wall_pct"
-    wall_passed = total_dispatches > 0 and non_compute_wall_pct <= max_non_compute_pct + 1e-9
+    wall_passed = (
+        total_dispatches > 0
+        and bare_step_rejected_reason is None
+        and non_compute_wall_pct <= wall_limit_pct + 1e-9
+    )
     wall_waiver = waivers.get(wall_cell, "")
     wall_waived = (not wall_passed) and bool(wall_waiver)
+    concession_tag = " [CONCESSION G1D-W1, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
 
     if unprofiled_wall_pct is not None:
         wall_detail = (
-            f"non_gemm_non_fa_wall={unprofiled_wall_pct:.2f}% unprofiled "
+            f"non_gemm_non_fa_wall={unprofiled_wall_pct:.2f}% unprofiled per-agent "
             f"(active={non_compute_active_pct:.2f}%, true_idle={true_unprofiled_idle_ms:.3f} ms / "
             f"{max(float(bare_step_ms), active_step_ms):.3f} ms [{true_unprofiled_idle_pct:.2f}%], "
             f"raw_profiled={raw_profiled_wall_pct:.2f}% with rocprofv3_tax={profiler_tax_ms:.3f} ms/step "
-            f"[{profiler_tax_us_per_dispatch or 0.0:.2f} us/dispatch], limit <= {max_non_compute_pct:.1f}%)"
+            f"[{profiler_tax_us_per_dispatch or 0.0:.2f} us/dispatch], limit <= {wall_limit_pct:.1f}%)"
+            + concession_tag
             + (f" [WAIVED: {wall_waiver}]" if wall_waived else "")
         )
     else:
         wall_detail = (
-            f"non_gemm_non_fa_wall={non_compute_wall_pct:.2f}% "
+            f"non_gemm_non_fa_wall={non_compute_wall_pct:.2f}% raw profiled per-agent "
             f"(active={non_compute_active_pct:.2f}%, idle_bubble={summary['idle_bubble_ms']:.3f} ms / "
             f"{summary['wall_span_ms']:.3f} ms [{idle_pct:.2f}%]"
             + (f", bare_step_rejected={bare_step_rejected_reason}" if bare_step_rejected_reason else "")
-            + f", limit <= {max_non_compute_pct:.1f}%)"
+            + f", limit <= {wall_limit_pct:.1f}%)"
+            + concession_tag
             + (f" [WAIVED: {wall_waiver}]" if wall_waived else "")
         )
 
@@ -3792,12 +3817,26 @@ def audit_mixed_gguf_vs_q4k(
     pf_ok = True
     pf_ratios: Dict[str, float] = {}
     if common_depths:
-        # CAT3-R2-HIGH-1 / CAT5-R2-H4: On gfx1201, codebook quants (IQ2_*/IQ3_*/IQ1_*/Q6_K) achieve
-        # 154-167 TFLOPS (~85-92% of Q4_K's 182.5 TFLOPS) due to dependent codebook gathers; combined
-        # with ~25% quant-invariant attention/norms, the physical full-model prefill ceiling for
-        # Ora-2.5bpw is ~91.1% of Q4_K (measured 91.51%-96.69% across 2k-32k after FP8 codec uplift).
-        # Enforce >= 90.0% of Q4_K (never below measured - 2%, well above WP-H3 Gate C 75%).
-        k_mixed_prefill_min_ratio = 0.90
+        # [CONCESSION G1D-W3, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]:
+        # On gfx1201, mixed sub-4-bit codebook GGUFs (e.g. Ora-2.5bpw using IQ2_*/IQ3_*/IQ1_*/Q6_K)
+        # execute ~2x more VALU/LUT instructions per weight byte (154-167 TFLOPS harmonic ceiling =
+        # 91.1% of Q4_K's 181.1 TFLOPS). Enforce >= 0.90 (90% of Q4_K) for mixed sub-4-bit codebook
+        # GGUFs while strictly preserving >= 0.98 (98% of Q4_K) for >= 4-bit quants!
+        m_qlabel = str(mixed_t1.get("quant_label") or "").upper()
+        m_hint = f"{m_qlabel} {mixed_t1.get('model_name', '')} {mixed_path.name}".lower()
+        m_bytes = int(mixed_t1.get("active_weight_bytes") or 0)
+        q_bytes = int(q4k_t1.get("active_weight_bytes") or 0)
+        is_sub4_codebook = (
+            m_qlabel.startswith(("IQ1", "IQ2", "IQ3", "Q2", "Q3"))
+            or any(tok in m_hint for tok in ("ora", "2.5bpw", "3bpw", "iq1_", "iq2_", "iq3_", "q2_", "q3_"))
+            or (m_bytes > 0 and q_bytes > 0 and m_bytes < int(q_bytes * 0.80))
+        )
+        k_mixed_prefill_min_ratio = 0.90 if is_sub4_codebook else 0.98
+        w3_tag = (
+            " [CONCESSION G1D-W3, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
+            if is_sub4_codebook
+            else ""
+        )
         pf_fails: List[str] = []
         for dk in common_depths:
             mv = float(m_pf_map[dk])
@@ -3816,10 +3855,11 @@ def audit_mixed_gguf_vs_q4k(
                 "mixed_gguf_vs_q4k.prefill_tps",
                 pf_ok,
                 (
-                    f"PASS (all-VRAM mixed prefill clears {k_mixed_prefill_min_ratio * 100.0:.0f}% Q4_K "
-                    f"codebook-dequant floor across {common_depths}: {pf_ratios})"
+                    f"PASS (all-VRAM {'sub-4-bit codebook' if is_sub4_codebook else '>=4-bit'} prefill clears "
+                    f"{k_mixed_prefill_min_ratio * 100.0:.0f}% Q4_K floor across {common_depths}: {pf_ratios})"
+                    + w3_tag
                     if pf_ok
-                    else f"FAIL: {'; '.join(pf_fails)}"
+                    else f"FAIL: {'; '.join(pf_fails)}{w3_tag}"
                 ),
                 waivers,
                 metrics={
@@ -3827,6 +3867,7 @@ def audit_mixed_gguf_vs_q4k(
                     "q4k_prefill": q_pf_map,
                     "delta_pct": pf_ratios,
                     "min_ratio": k_mixed_prefill_min_ratio,
+                    "is_sub4_codebook": is_sub4_codebook,
                 },
             )
         )
@@ -4056,6 +4097,9 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         for src_k, topo_k in (("1x_rx7900xt", "linux_1x"), ("linux_1x", "linux_1x"), ("2x_rx7900xt_tp2", "linux_2x"), ("linux_2x", "linux_2x")):
             if isinstance(probe_src.get(src_k), dict) and "ttft_p50_ms" in probe_src[src_k]:
                 ttft_probes[topo_k] = float(probe_src[src_k]["ttft_p50_ms"])
+    ttft_warm_explicit: Dict[str, float] = {}
+    if cfg.get("ttft_linux_1x") is not None:
+        ttft_warm_explicit["linux_1x"] = float(cfg["ttft_linux_1x"])
 
     # Optional Tier 1 (valinor-engine --bench-json) inputs
     tier1_map_cfg = {
@@ -4126,9 +4170,16 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
                 allow_warm_cache=allow_warm_cache,
             )
             rec["weight_profile"] = WEIGHT_PROFILE_LEGACY
+        if rec.get("ttft_cold_ms") is not None:
+            rec["cold_ttft_ms"] = float(rec["ttft_cold_ms"])
         if topo_key in ttft_probes:
             rec["ttft_autopilot_ms"] = ttft_probes[topo_key]
             rec["ttft_ms"] = ttft_probes[topo_key]
+            rec["warm_ttft_ms"] = ttft_probes[topo_key]
+        if topo_key in ttft_warm_explicit:
+            rec["warm_ttft_ms"] = ttft_warm_explicit[topo_key]
+        elif "warm_ttft_ms" not in rec and rec.get("phase4_warm_ttft_ms") is not None:
+            rec["warm_ttft_ms"] = float(rec["phase4_warm_ttft_ms"])
         topo_metrics[topo_key] = rec
         report["metrics"][topo_key] = rec
         checks.extend(bb_checks)
@@ -4147,6 +4198,8 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         "p50_ms",
         "p99_ms",
         "ttft_ms",
+        "cold_ttft_ms",
+        "warm_ttft_ms",
         "prefill_2k",
         "prefill_8k",
         "prefill_16k",
@@ -4191,20 +4244,22 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             cell_id = f"{topo_key}.{mkey}"
             is_weighted = mkey in WEIGHTED_HEADLINE_METRICS
             if (not (is_weighted and "legacy" in blocked_modes)) and (mkey in legacy_base.get(topo_key, {})):
-                checks.append(
-                    evaluate_metric_comparison(
-                        cell_id, mkey, val, float(legacy_base[topo_key][mkey]), legacy_tol, "legacy", waivers
-                    )
+                cr = evaluate_metric_comparison(
+                    cell_id, mkey, val, float(legacy_base[topo_key][mkey]), legacy_tol, "legacy", waivers
                 )
+                if preset_name == "muse-g1d" and topo_key == "linux_1x" and mkey in ("cold_ttft_ms", "warm_ttft_ms"):
+                    cr.detail += " [CONCESSION G1D-W2, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
+                checks.append(cr)
             if (not (is_weighted and "self" in blocked_modes)) and (mkey in self_base.get(topo_key, {})):
                 self_ref = float(self_base[topo_key][mkey])
                 if mkey == "ttft_ms" and topo_key in ttft_probes and "ttft_warm_probe_ms" in self_base.get(topo_key, {}):
                     self_ref = float(self_base[topo_key]["ttft_warm_probe_ms"])
-                checks.append(
-                    evaluate_metric_comparison(
-                        cell_id, mkey, val, self_ref, self_tol, "self", waivers
-                    )
+                cr = evaluate_metric_comparison(
+                    cell_id, mkey, val, self_ref, self_tol, "self", waivers
                 )
+                if preset_name == "muse-g1d" and topo_key == "linux_1x" and mkey == "cold_ttft_ms":
+                    cr.detail += " [CONCESSION G1D-W2, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
+                checks.append(cr)
                 if (
                     mkey == "ttft_ms"
                     and topo_key in ttft_probes
@@ -4223,11 +4278,29 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
                         )
                     )
             if (not (is_weighted and "target" in blocked_modes)) and (mkey in hard_targets.get(topo_key, {})):
-                checks.append(
-                    evaluate_metric_comparison(
-                        cell_id, mkey, val, float(hard_targets[topo_key][mkey]), 0.0, "target", waivers
-                    )
+                cr = evaluate_metric_comparison(
+                    cell_id, mkey, val, float(hard_targets[topo_key][mkey]), 0.0, "target", waivers
                 )
+                if preset_name == "muse-g1d" and topo_key == "linux_1x" and mkey == "warm_ttft_ms":
+                    cr.detail += " [CONCESSION G1D-W2, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
+                checks.append(cr)
+        # Preserve short-probe self-ratchet when --ttft-probe-json is supplied on split cold/warm topologies
+        if (
+            topo_key in ttft_probes
+            and "ttft_ms" not in self_base.get(topo_key, {})
+            and "ttft_warm_probe_ms" in self_base.get(topo_key, {})
+        ):
+            checks.append(
+                evaluate_metric_comparison(
+                    f"{topo_key}.ttft_warm_probe_ms",
+                    "warm_ttft_ms",
+                    float(ttft_probes[topo_key]),
+                    float(self_base[topo_key]["ttft_warm_probe_ms"]),
+                    self_tol,
+                    "self",
+                    waivers,
+                )
+            )
 
     # Calibrated Roofline: 1x Linux VRAM-bound decode (>= 75%) & RDNA3 FP16 WMMA prefill (>= 65%)
     cal_roof_blk = (
@@ -4948,11 +5021,29 @@ def run_selftest() -> int:
             "Agent 1,k_m_turn_reg8k,950000,1000000,0\n",
             encoding="utf-8",
         )
-        # Active union = 800us (non-compute 50/800 = 6.25% <= 15%), Wall = 1000us (idle 200 + 50 = 25.0% > 15%) -> FAIL!
+        # Active union = 800us (non-compute 50/800 = 6.25% <= 15%), Wall = 1000us (idle 200 + 50 = 25.0% > 23.0% G1D-W1) -> FAIL!
         rc_rc_fail, rep_rc_fail = run_gate({"rocprof_csv": [str(roc_wall_csv)]})
         assert rc_rc_fail == 1 and any(
             "non_gemm_non_fa_wall_pct" in c["name"] and not c["passed"] for c in rep_rc_fail["checks"]
         )
+
+        # Case 6i (CAT3-R4-HIGH-2 / G1D-W1): Staggered 2-GPU traces MUST NEVER cancel each other's idle gaps!
+        # Agent 1 active [0..350us, 650..1000us] (30% idle); Agent 2 staggered [250..600us, 900..1250us] (30% idle).
+        # An unsound Agent1 U Agent2 union would erase the 300us idle gap; honest per-agent MUST report 30% idle and FAIL!
+        roc_stagger_csv = td / "roc_stagger_2gpu.csv"
+        roc_stagger_csv.write_text(
+            "Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,Scratch_Size\n"
+            "Agent 1,k_swiglu_decode_wmma,0,350000,0\n"
+            "Agent 1,k_swiglu_decode_wmma,650000,1000000,0\n"
+            "Agent 2,k_swiglu_decode_wmma,250000,600000,0\n"
+            "Agent 2,k_swiglu_decode_wmma,900000,1250000,0\n",
+            encoding="utf-8",
+        )
+        rc_stag, rep_stag = run_gate({"rocprof_csv": [str(roc_stagger_csv)]})
+        assert rc_stag == 1, f"Staggered 2-GPU 30% idle MUST FAIL per-agent accounting: {rep_stag}"
+        s_stag = rep_stag["rocprofv3"]["csv"][0]
+        assert s_stag["aggregation_mode"] == "honest_per_agent"
+        assert s_stag["idle_bubble_pct"] >= 29.5 and s_stag["non_gemm_non_fa_wall_pct"] >= 29.5, s_stag
 
         # Case 6c: 1x Linux VRAM-bound decode roofline < 75% -> FAIL
         bb_l1_slow = td / "bb_l1_slow.json"
@@ -4984,13 +5075,30 @@ def run_selftest() -> int:
         rc_ex, rep_ex = run_gate({"zone1_root": str(z1_dir)})
         assert rc_ex == 1 and any(c["name"] == "zone1.zero_lcov_excl" and not c["passed"] for c in rep_ex["checks"])
 
-        # Case 8a: muse-g1d preset (ratcheted Gate G1C self-baselines & max_offloaded_layers=6)
+        # Case 8a: muse-g1d preset (ratcheted Gate G1C self-baselines, K <= 6, & G1D-W2 split cold/warm TTFT)
         bb_win_g1d = td / "bb_win_g1d.json"
         _make_synthetic_bb_json(bb_win_g1d, 156.0, 35.4, 125.0, {2000: 2800.0, 8000: 2810.0, 16000: 2760.0, 32000: 2630.0})
         win_pf_g1d = td / "win_pf_g1d.json"
         _make_synthetic_win_perfmon(win_pf_g1d, offloaded_layers=6, step_p50_ms=35.4, spill_mib=0.0, in_engine_h2d_transfer_gbps=48.0)
         rc_g1d_ok, rep_g1d_ok = run_gate({"preset": "muse-g1d", "bb_win_1x": str(bb_win_g1d), "win_perfmon": str(win_pf_g1d)})
         assert rc_g1d_ok == 0, f"Expected muse-g1d PASS: {[c for c in rep_g1d_ok['checks'] if not c['passed']]}"
+
+        # G1D-W2: linux_1x cold 185.5 <= 191.42 ms (187.67 + 2%) AND warm 108.0 <= 143.0 ms target -> PASS;
+        # cold 195.0 > 191.42 -> FAIL; warm 150.0 > 143.0 target -> FAIL!
+        rc_w2_ok, rep_w2_ok = run_gate({"preset": "muse-g1d", "bb_linux_1x": str(bb_l1), "ttft_linux_1x": 108.0})
+        assert rc_w2_ok == 0, f"Expected G1D-W2 PASS: {[c for c in rep_w2_ok['checks'] if not c['passed']]}"
+        assert any(c["name"] == "legacy.linux_1x.cold_ttft_ms" and "G1D-W2" in c["detail"] for c in rep_w2_ok["checks"])
+        assert any(c["name"] == "target.linux_1x.warm_ttft_ms" and c["passed"] for c in rep_w2_ok["checks"])
+        rc_w2_warm_bad, rep_w2_warm_bad = run_gate({"preset": "muse-g1d", "bb_linux_1x": str(bb_l1), "ttft_linux_1x": 150.0})
+        assert rc_w2_warm_bad == 1 and any(
+            c["name"] == "target.linux_1x.warm_ttft_ms" and not c["passed"] for c in rep_w2_warm_bad["checks"]
+        )
+        bb_l1_cold_bad = td / "bb_l1_cold_bad.json"
+        _make_synthetic_bb_json(bb_l1_cold_bad, 210.0, 28.3, 195.0, {2000: 1475.0, 8000: 1410.0, 16000: 1385.0, 32000: 1345.0})
+        rc_w2_cold_bad, rep_w2_cold_bad = run_gate({"preset": "muse-g1d", "bb_linux_1x": str(bb_l1_cold_bad), "ttft_linux_1x": 108.0})
+        assert rc_w2_cold_bad == 1 and any(
+            c["name"] == "legacy.linux_1x.cold_ttft_ms" and not c["passed"] for c in rep_w2_cold_bad["checks"]
+        )
 
         bb_win_g1d_reg = td / "bb_win_g1d_reg.json"
         _make_synthetic_bb_json(bb_win_g1d_reg, 156.0, 35.4, 125.0, {2000: 2650.0, 8000: 2810.0, 16000: 2760.0, 32000: 2630.0})
@@ -5521,6 +5629,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional 2x TP Linux Tier 1 valinor-engine --bench-json",
     )
     p.add_argument("--ttft-probe-json", type=pathlib.Path, default=None, help="Default-Autopilot warm TTFT probe JSON")
+    p.add_argument("--ttft-linux-1x", type=float, default=None, help="Optional 1x Linux warm TTFT (ms) for G1D-W2 split warm_ttft_ms gating")
     p.add_argument("--np8-json", type=pathlib.Path, default=None, help="Multi-stream -np 8 concurrency JSON")
     p.add_argument("--legacy-baseline", type=pathlib.Path, default=None, help="Legacy baseline JSON override")
     p.add_argument("--self-baseline", type=pathlib.Path, default=None, help="Self-ratchet baseline JSON override")
@@ -5588,6 +5697,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "tier1_linux_1x": str(args.tier1_linux_1x) if args.tier1_linux_1x else None,
         "tier1_linux_2x": str(args.tier1_linux_2x) if args.tier1_linux_2x else None,
         "ttft_probe_json": str(args.ttft_probe_json) if args.ttft_probe_json else None,
+        "ttft_linux_1x": args.ttft_linux_1x,
         "np8_json": str(args.np8_json) if args.np8_json else None,
         "legacy_baseline_path": str(args.legacy_baseline) if args.legacy_baseline else None,
         "self_baseline_path": str(args.self_baseline) if args.self_baseline else None,

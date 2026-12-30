@@ -2473,9 +2473,13 @@ TEST_CASE("Track 1 Issues #7a, #7b & #8: Tiered Zero-SSD-Storm Lifecycle, Ancest
     using namespace valinor::engine::kv;
     using namespace valinor::server;
 
-    // 1. Issue #7a: should_import_external_prefix 256-token gain guard (prevents 600ms H2D copy for +32 tok)
-    CHECK(should_import_external_prefix(0u, 32u));
+    // 1. Issue #7a / F-R4-CACHE-01: should_import_external_prefix 256-token gain guard ALWAYS
+    //    applies (even when vram_matched == 0 -> never H2D-upload 17+ MB just for a 32-tok header!)
     CHECK_FALSE(should_import_external_prefix(0u, 0u));
+    CHECK_FALSE(should_import_external_prefix(0u, 32u));
+    CHECK_FALSE(should_import_external_prefix(0u, 255u));
+    CHECK(should_import_external_prefix(0u, 256u));
+    CHECK(should_import_external_prefix(0u, 1024u));
     CHECK_FALSE(should_import_external_prefix(30000u, 30000u));
     CHECK_FALSE(should_import_external_prefix(30000u, 30032u));
     CHECK_FALSE(should_import_external_prefix(30000u, 30255u));
@@ -2682,6 +2686,53 @@ TEST_CASE("Track 1 Issues #7a, #7b & #8: Tiered Zero-SSD-Storm Lifecycle, Ancest
         REQUIRE(learner.flush_if_dirty().ok());
         CHECK_FALSE(learner.is_dirty());
 
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // 6. F-R4-CACHE-01: Sub-256-token preamble match when vram_matched == 0 MUST NOT copy snapshots
+    //    or increment ram_hits_total / disk_hits_total when caller enforces kDefaultMinExternalPrefixImportGain!
+    {
+        const auto dir = make_clean_temp_dir("f_r4_cache_01_min_gain");
+        ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes     = 32ull * 1024ull * 1024ull;
+        ccfg.ram_oom_margin_bytes = 0u;
+        ccfg.disk_enabled         = true;
+        ccfg.disk_budget_bytes    = 64ull * 1024ull * 1024ull;
+        ccfg.disk_dir             = dir;
+        ccfg.prompt_learn_enabled = false;
+
+        ConversationCacheManager cm(ccfg);
+        REQUIRE(cm.initialize(fp).ok());
+        cm.start();
+
+        // Park a 320-token pinned conversation snapshot (representing Phase-1 multi-turn chat)
+        auto pinned_toks = make_token_vec(70000, 320u);
+        cm.park_snapshot(make_test_snap(fp, pinned_toks, 16384u), /*pinned=*/true);
+        REQUIRE(cm.flush_disk(5000u));
+        CHECK(cm.stats().ram_entries == 1u);
+        CHECK(cm.stats().disk_entries == 1u);
+
+        // Cold unrelated prompt sharing ONLY the first 32 tokens (default chat-template preamble)
+        std::vector<int32_t> cold_32_shared(pinned_toks.begin(), pinned_toks.begin() + 32u);
+        auto tail_unrelated = make_token_vec(90000, 320u);
+        cold_32_shared.insert(cold_32_shared.end(), tail_unrelated.begin(), tail_unrelated.end());
+
+        const uint32_t floor_vram0 = kDefaultMinExternalPrefixImportGain - 1u; // 255u
+        CHECK_FALSE(cm.lookup_best_prefix(cold_32_shared, floor_vram0).has_value());
+        CHECK(cm.stats().ram_hits_total == 0u);
+        CHECK(cm.stats().disk_hits_total == 0u);
+
+        // Prompt sharing >= 256 tokens (272 tokens) MUST hit cleanly!
+        std::vector<int32_t> warm_272_shared(pinned_toks.begin(), pinned_toks.begin() + 272u);
+        warm_272_shared.push_back(99999);
+        auto hit = cm.lookup_best_prefix(warm_272_shared, floor_vram0);
+        REQUIRE(hit.has_value());
+        CHECK(hit->usable_tokens == 272u);
+        CHECK(cm.stats().ram_hits_total == 1u);
+        CHECK(cm.stats().disk_hits_total == 0u);
+
+        cm.stop();
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }

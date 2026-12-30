@@ -4440,12 +4440,9 @@ core::Status launch_trait_qkvg_f16(
             // Small-N / split-group QKVG (rt <= 160, e.g. mixed-quant QKVG rt=144 & TP=2 QKVG rt=144):
             //   - RDNA 4 (gfx12) >=4-bit non-LDS-LUT traits (Q4_K/Q5_K/etc., kPayloadBytes >= 4096):
             //     4w_subblk (128t, 8 KiB LDS -> 256 WGs/wave -> 1 wave at rt=144, 0% rem_kt!).
-            //   - RDNA 4 (gfx12) sub-4-bit & LDS-LUT traits (IQ2_XXS/IQ3_S/IQ1_M/etc.):
-            //     K-tile-strided 8w_nt (256t, kPrefetchSB=false -> 1x header load per K-tile, 2x coop
-            //     LDS-LUT init bandwidth, 0% rem_kt imbalance, no sched_barrier stalling LDS gathers!).
-            //   - RDNA 3 (gfx11): 8w_subblk (256t) hides GDDR6 latency with 0% rem_kt imbalance, except
-            //     large-L0-LUT 512 B header traits (IQ3_S) where 8x uncached NT header fetch exceeds payload
-            //     (those fall through cleanly to 6w_nt with 1x header load per K-tile!).
+            //   - All other rt <= 160 traits (gfx12 sub-4-bit/LDS-LUT and all gfx11 rt <= 160):
+            //     compact 8 KiB 2-phase 8w_subblk (256t, 8 KiB LDS -> 1 wave at rt=144 on both gfx12
+            //     and gfx11, 2x cooperative LDS-LUT init bandwidth, 0% rem_kt imbalance!).
             constexpr uint32_t kMaxQkvgSubblkRt = 160u;
             constexpr bool kGfx12UsesLdsLut = HasLdsLut<Trait> && !LdsLutGfx11Only<Trait>;
             if constexpr (!kGfx12UsesLdsLut && (Trait::kPayloadBytes >= 4096u)) {
@@ -4471,20 +4468,22 @@ core::Status launch_trait_qkvg_f16(
                 return detail_launch::check_hip_launch("k_qkvg_decode_wmma_8w_subblk");
             }
             // On RDNA 3 (gfx11, 42 WGPs, 64 KiB LDS):
-            //   - Dense >=4-bit 1x QKVG (rt=288, ct=26): 1-wave 4w_subblk (128t, 8 KiB LDS -> 336 WGs/wave, 0% rem_kt!).
-            //   - Sub-4-bit 1x QKVG (rt <= 320): 6w_nt (192t, 1x header/K-tile) keeps Gate B <= +7% on gfx11!
+            //   - Dense >=4-bit 1x QKVG (160 < rt <= 320, e.g. Muse-Glimmer 1x rt=272/288):
+            //     1-wave 4w_nt + 1-sb prefetch (128t, 8 KiB LDS -> 336 WGs/wave, 1x NT header/K-tile,
+            //     95 VGPRs <= 96 -> max occupancy; beats both 4w_subblk's 4x NT header tax [CAT3-R4-HIGH-1]
+            //     and 6w_nt's 210+78 two-wave tail!).
+            //   - Sub-4-bit 1x QKVG (160 < rt <= 320): 6w_nt (192t, 1x NT header/K-tile) keeps Gate B <= +8%!
             if constexpr (Trait::kPayloadBytes >= 4096u) {
                 if (!is_gfx12 && aligned_k && pack.split_k == 1u &&
-                    pack.total_row_tiles > kMaxQkvgSubblkRt && pack.total_row_tiles <= 320u &&
-                    pack.n_col_tiles >= 16u) {
+                    pack.total_row_tiles <= 320u && pack.n_col_tiles >= 16u) {
                     hipLaunchKernelGGL(
-                        (k_qkvg_decode_wmma_4w_subblk<Trait, true>),
-                        dim3(pack.total_row_tiles, 1u),
+                        (k_qkvg_decode_wmma<Trait, true, 4u, true, true>),
+                        dim3(pack.total_row_tiles, pack.split_k),
                         dim3(128u),
                         0,
                         stream.native_handle(),
                         pack, x_ptr);
-                    return detail_launch::check_hip_launch("k_qkvg_decode_wmma_4w_subblk");
+                    return detail_launch::check_hip_launch("k_qkvg_decode_wmma_4w_nt_pref");
                 }
             }
             if (!is_gfx12 && aligned_k && pack.split_k == 1u && pack.total_row_tiles <= 320u && pack.n_col_tiles >= 16u) {

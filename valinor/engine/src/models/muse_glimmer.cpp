@@ -8102,13 +8102,15 @@ struct ScopedFcStageReset {
 };
 } // namespace
 
-core::Status MuseGlimmerRunner::flush_deferred_drafter_work(uint32_t seq_id) {
-    // CAT5-R3-B2: On ALL_VRAM setups where fc.weight is permanently VRAM-resident and the drafter
-    // is not evicted, enqueue ingest_taps asynchronously on stream(0) and flush the command queue
-    // WITHOUT a blocking host hipStreamSynchronize before token #0 (cutting ~6-11 ms from cold TTFT
-    // while pipelining smoothly into step #1!). Keep host sync only when drafter restore / host-FC
-    // staging is active so Windows DENSE_HOST_STREAM gap[0] stays bounded.
+core::Status MuseGlimmerRunner::flush_deferred_drafter_work(uint32_t seq_id, bool force_sync) {
+    // CAT5-R3-B2 / CAT5-R4-H3: On ALL_VRAM setups where fc.weight is permanently VRAM-resident and
+    // the drafter is not evicted, HTTP server requests enqueue ingest_taps asynchronously on stream(0)
+    // and flush the command queue so ingest_taps overlaps with SSE delivery of token #0 without a
+    // blocking host sync. Pass `force_sync = true` in Tier-1 micro-benchmarks (no HTTP/SSE overlap)
+    // so t_pre1..t_u0 cleanly separates ingest_taps from update[0], and always sync when drafter
+    // restore / host-FC staging is active so Windows DENSE_HOST_STREAM gap[0] stays bounded.
     const bool needs_host_sync =
+        force_sync ||
         pending_drafter_restore_ ||
         (drafter_ != nullptr &&
          (drafter_->is_evicted() ||

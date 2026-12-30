@@ -319,27 +319,25 @@ struct TraitIQ1M {
     }
 
     // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface (direct FP32->FP8, zero FP16 round-trip!)
-    struct RawHdrFp8 {
-        float d;
-        uint2 sc;
-    };
-    using Raw16Fp8 = uint2; // x = qs4, y = qh16
+    // CAT3-R4-MED-1: Keep RawHdrFp8 = float (1 VGPR instead of 3!) and load sc on new_kt (1/8 iters)
+    // in unpack_hdr_fp8_ptr so k_swiglu_prefill_gfx12_fp8_64x128 fits cleanly <= 128 VGPRs (0 B spill)!
+    using RawHdrFp8 = float;
+    using Raw16Fp8  = uint2; // x = qs4, y = qh16
 
     __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
-        RawHdrFp8 r{};
-        r.d  = reinterpret_cast<const float*>(tile_ptr)[lane];
-        r.sc = reinterpret_cast<const uint2*>(tile_ptr + 128u)[lane];
-        return r;
+        return reinterpret_cast<const float*>(tile_ptr)[lane];
     }
 
-    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8_ptr(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
         const RawHdrFp8& raw,
         float w_scale) {
         TileHeader h{};
-        h.d  = raw.d * w_scale;
-        h.sc = raw.sc;
+        h.d  = raw * w_scale;
+        h.sc = reinterpret_cast<const uint2*>(tile_ptr + 128u)[lane];
         return h;
     }
 
