@@ -149,9 +149,13 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
     bool silu_gate_mul = false) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
     using Codec = Gfx12Fp8Codec<Trait>;
+    // WP 1D.3: Physical tile-size-driven 2D L2/MALL CTA swizzle (zero QuantId branching):
+    //   - Large 16 KiB weight tiles (16 bpw) prioritize weight lockstep reuse across pid_n
+    //     (kGroupM = 1) so concurrent WGs hit 4 MiB L2 instead of thrashing the 64 MiB MALL.
+    //   - <= 8 KiB weight tiles (FP8 & compressed quants) use kGroupM = 8 for x_fp8 + W balance.
+    constexpr uint32_t kGroupM = (Trait::kTileBytes >= 16384u) ? 1u : 8u;
     const uint32_t grid_m = (N + 127u) >> 7u;
     const uint32_t grid_n = (T + 127u) >> 7u;
-    constexpr uint32_t kGroupM = 8u;
     const uint32_t linear_bid       = blockIdx.y * grid_m + blockIdx.x;
     const uint32_t num_pid_in_group = kGroupM * grid_n;
     const uint32_t group_id         = linear_bid / num_pid_in_group;
@@ -189,8 +193,8 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
     const uint32_t w_seg     = tid & 1u;  // 0..1 (16 weights/thread)
     const uint32_t w_row_abs = n_block + w_r;
     // w_r spans 16 aligned rows per wave and padded_rows is a multiple of 32 -> wave-uniform!
-    const bool     w_valid   = (wave_uniform_u32(w_row_abs) < padded_rows);
-    const uint32_t w_rt      = w_row_abs >> 5u;
+    const uint32_t w_rt      = (pid_m << 2u) + wave_uniform_u32(wid >> 1u);
+    const bool     w_valid   = ((w_rt << 5u) < padded_rows);
     const uint32_t w_rl      = w_row_abs & 31u;
     const uint8_t* w_base    = w_valid
                                    ? (W_planar + static_cast<size_t>(w_rt) * k_tiles * Trait::kTileBytes)
@@ -231,7 +235,7 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
 
         uint4 xv;
         if constexpr (kTiledAct) {
-            xv = *reinterpret_cast<const uint4*>(x_blk_base + tid * 16u);
+            xv = reinterpret_cast<const uint4*>(x_blk_base)[tid];
         } else {
             xv = (x_row_ptr != nullptr)
                      ? *reinterpret_cast<const uint4*>(x_row_ptr + w_seg * 16u)
@@ -242,7 +246,7 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
     }
     lds_barrier();
 
-    const bool     full_wg  = (t_block + 128u <= T);
+    const bool     full_wg  = (t_block + 128u <= T) && (n_block + 128u <= padded_rows);
     const uint32_t wave_t0  = wave_uniform_u32(t_block + w_n * 64u);
     const bool     act_n0   = (wave_t0 < T);
     const bool     act_n1   = (wave_t0 + 16u < T);
@@ -261,7 +265,7 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
         typename Codec::Raw16  next_raw{};
         uint4 next_xv = make_uint4(0u, 0u, 0u, 0u);
         if (has_next) {
-            if (w_valid) {
+            if (kFullWg || w_valid) {
                 if constexpr (!kAlwaysSameKt) {
                     if (new_kt) {
                         tp       = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
@@ -271,8 +275,8 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
                 next_raw = Codec::prefetch_16(tp, w_rl, n_sb * 2u + w_seg);
             }
             if constexpr (kTiledAct) {
-                next_xv = *reinterpret_cast<const uint4*>(
-                    x_blk_base + static_cast<size_t>(nxt_sb_abs) * 4096ull + tid * 16u);
+                const uint8_t* x_tile = x_blk_base + static_cast<size_t>(nxt_sb_abs) * 4096ull;
+                next_xv = reinterpret_cast<const uint4*>(x_tile)[tid];
             } else if constexpr (kFullWg) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + w_seg * 16u);
             } else if (x_row_ptr != nullptr) {
@@ -348,7 +352,7 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
         // 3. Decode prefetched weights to FP8 & write next LDS tile
         if (has_next) {
             uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
-            if (w_valid) {
+            if (kFullWg || w_valid) {
                 if constexpr (!kAlwaysSameKt) {
                     if (new_kt) {
                         hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
@@ -515,9 +519,9 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
     float inv_wu_scale) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
     using Codec = Gfx12Fp8Codec<Trait>;
+    constexpr uint32_t kGroupM = (Trait::kTileBytes >= 16384u) ? 1u : 8u;
     const uint32_t grid_m = (N + 63u) >> 6u;
     const uint32_t grid_n = (T + 127u) >> 7u;
-    constexpr uint32_t kGroupM = 8u;
     const uint32_t linear_bid       = blockIdx.y * grid_m + blockIdx.x;
     const uint32_t num_pid_in_group = kGroupM * grid_n;
     const uint32_t group_id         = linear_bid / num_pid_in_group;
@@ -554,13 +558,13 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
         }
     }
 
-    const bool     is_up     = (wave_uniform_u32(tid) >= 128u);
+    const bool     is_up     = (wave_uniform_u32(wid) >= 4u);
     const uint32_t w_tid     = tid & 127u;
     const uint32_t w_r       = w_tid >> 1u; // 0..63
     const uint32_t w_seg     = w_tid & 1u;  // 0..1
     const uint32_t w_row_abs = n_block + w_r;
-    const bool     w_valid   = (wave_uniform_u32(w_row_abs) < padded_rows);
-    const uint32_t w_rt      = w_row_abs >> 5u;
+    const uint32_t w_rt      = (pid_m << 1u) + wave_uniform_u32((wid & 3u) >> 1u);
+    const bool     w_valid   = ((w_rt << 5u) < padded_rows);
     const uint32_t w_rl      = w_row_abs & 31u;
     const uint8_t* w_src     = is_up ? W_up : W_gate;
     const float    w_scale   = is_up ? wu_scale : wg_scale;
@@ -613,7 +617,7 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
         }
         uint4 xv;
         if constexpr (kTiledAct) {
-            xv = *reinterpret_cast<const uint4*>(x_blk_base + tid * 16u);
+            xv = reinterpret_cast<const uint4*>(x_blk_base)[tid];
         } else {
             xv = (x_row_ptr != nullptr)
                      ? *reinterpret_cast<const uint4*>(x_row_ptr + x_seg * 16u)
@@ -624,7 +628,7 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
     }
     lds_barrier();
 
-    const bool     full_wg  = (t_block + 128u <= T);
+    const bool     full_wg  = (t_block + 128u <= T) && (n_block + 64u <= padded_rows);
     const uint32_t wave_t0  = wave_uniform_u32(t_block + w_n * 32u);
     const bool     act_t0   = (wave_t0 < T);
     const bool     act_t1   = (wave_t0 + 16u < T);
@@ -640,7 +644,7 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
         typename Codec::Raw16  next_raw{};
         uint4 next_xv = make_uint4(0u, 0u, 0u, 0u);
         if (has_next) {
-            if (w_valid) {
+            if (kFullWg || w_valid) {
                 if constexpr (!kAlwaysSameKt) {
                     if (new_kt) {
                         tp       = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
@@ -650,8 +654,8 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
                 next_raw = Codec::prefetch_16(tp, w_rl, n_sb * 2u + w_seg);
             }
             if constexpr (kTiledAct) {
-                next_xv = *reinterpret_cast<const uint4*>(
-                    x_blk_base + static_cast<size_t>(nxt_sb_abs) * 4096ull + tid * 16u);
+                const uint8_t* x_tile = x_blk_base + static_cast<size_t>(nxt_sb_abs) * 4096ull;
+                next_xv = reinterpret_cast<const uint4*>(x_tile)[tid];
             } else if constexpr (kFullWg) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + x_seg * 16u);
             } else if (x_row_ptr != nullptr) {
@@ -670,21 +674,23 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
                 const uint2    u0u = smem_wu[kCur][row0][wc];
                 const uint2    u1u = smem_wu[kCur][row1][wc];
                 const uint2    b0u = smem_x[kCur][tok0][wc];
-                const uint2    b1u = smem_x[kCur][tok1][wc];
                 const Int32x2  ag0 = {static_cast<int32_t>(g0u.x), static_cast<int32_t>(g0u.y)};
                 const Int32x2  ag1 = {static_cast<int32_t>(g1u.x), static_cast<int32_t>(g1u.y)};
                 const Int32x2  au0 = {static_cast<int32_t>(u0u.x), static_cast<int32_t>(u0u.y)};
                 const Int32x2  au1 = {static_cast<int32_t>(u1u.x), static_cast<int32_t>(u1u.y)};
                 const Int32x2  b0  = {static_cast<int32_t>(b0u.x), static_cast<int32_t>(b0u.y)};
-                const Int32x2  b1  = {static_cast<int32_t>(b1u.x), static_cast<int32_t>(b1u.y)};
                 acc_g[0][0] = wmma_f32_16x16x16_fp8_fp8(ag0, b0, acc_g[0][0]);
                 acc_g[1][0] = wmma_f32_16x16x16_fp8_fp8(ag1, b0, acc_g[1][0]);
                 acc_u[0][0] = wmma_f32_16x16x16_fp8_fp8(au0, b0, acc_u[0][0]);
                 acc_u[1][0] = wmma_f32_16x16x16_fp8_fp8(au1, b0, acc_u[1][0]);
+                __builtin_amdgcn_sched_barrier(0);
+                const uint2    b1u = smem_x[kCur][tok1][wc];
+                const Int32x2  b1  = {static_cast<int32_t>(b1u.x), static_cast<int32_t>(b1u.y)};
                 acc_g[0][1] = wmma_f32_16x16x16_fp8_fp8(ag0, b1, acc_g[0][1]);
                 acc_g[1][1] = wmma_f32_16x16x16_fp8_fp8(ag1, b1, acc_g[1][1]);
                 acc_u[0][1] = wmma_f32_16x16x16_fp8_fp8(au0, b1, acc_u[0][1]);
                 acc_u[1][1] = wmma_f32_16x16x16_fp8_fp8(au1, b1, acc_u[1][1]);
+                __builtin_amdgcn_sched_barrier(0);
             }
         } else if (act_t0) {
             #pragma unroll
@@ -717,7 +723,7 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
 
         if (has_next) {
             uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
-            if (w_valid) {
+            if (kFullWg || w_valid) {
                 if constexpr (!kAlwaysSameKt) {
                     if (new_kt) {
                         hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
@@ -838,7 +844,7 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
     split_mode = wave_uniform_u32(split_mode);
     strag_idx  = wave_uniform_u32(strag_idx);
     linear_bid = wave_uniform_u32(linear_bid);
-    constexpr uint32_t kGroupM = 8u;
+    constexpr uint32_t kGroupM = 8u; // Must match k_qkvg_fp8_straggler_add_f16!
     const uint32_t num_pid_in_group = kGroupM * grid_n;
     const uint32_t group_id         = linear_bid / num_pid_in_group;
     const uint32_t first_pid_m      = group_id * kGroupM;
@@ -890,8 +896,8 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
     const uint32_t w_r       = tid >> 1u;
     const uint32_t w_seg     = tid & 1u;
     const uint32_t w_row_abs = n_block + w_r;
-    const bool     w_valid   = (wave_uniform_u32(w_row_abs) < padded_row);
-    const uint32_t w_rt      = w_row_abs >> 5u;
+    const uint32_t w_rt      = (local_blk << 2u) + wave_uniform_u32(wid >> 1u);
+    const bool     w_valid   = ((w_rt << 5u) < padded_row);
     const uint32_t w_rl      = w_row_abs & 31u;
     const uint8_t* w_base    = w_valid
                                    ? (W_planar + static_cast<size_t>(w_rt) * k_tiles * Trait::kTileBytes)
@@ -939,8 +945,8 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
 
         uint4 xv;
         if constexpr (kTiledAct) {
-            xv = *reinterpret_cast<const uint4*>(
-                x_blk_base + static_cast<size_t>(sb_start) * 4096ull + tid * 16u);
+            const uint8_t* x_tile0 = x_blk_base + static_cast<size_t>(sb_start) * 4096ull;
+            xv = reinterpret_cast<const uint4*>(x_tile0)[tid];
         } else {
             xv = (x_row_ptr != nullptr)
                      ? *reinterpret_cast<const uint4*>(x_row_ptr + sb_start * 32u + w_seg * 16u)
@@ -951,7 +957,7 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
     }
     lds_barrier();
 
-    const bool     full_wg  = (t_block + 128u <= T);
+    const bool     full_wg  = (t_block + 128u <= T) && (n_block + 128u <= padded_row);
     const uint32_t wave_t0  = wave_uniform_u32(t_block + w_n * 64u);
     const bool     act_n0   = (wave_t0 < T);
     const bool     act_n1   = (wave_t0 + 16u < T);
@@ -969,7 +975,7 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
         typename Codec::Raw16  next_raw{};
         uint4 next_xv = make_uint4(0u, 0u, 0u, 0u);
         if (has_next) {
-            if (w_valid) {
+            if (kFullWg || w_valid) {
                 if constexpr (!kAlwaysSameKt) {
                     if (new_kt) {
                         tp       = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
@@ -979,8 +985,8 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
                 next_raw = Codec::prefetch_16(tp, w_rl, n_sb * 2u + w_seg);
             }
             if constexpr (kTiledAct) {
-                next_xv = *reinterpret_cast<const uint4*>(
-                    x_blk_base + static_cast<size_t>(nxt_sb_abs) * 4096ull + tid * 16u);
+                const uint8_t* x_tile = x_blk_base + static_cast<size_t>(nxt_sb_abs) * 4096ull;
+                next_xv = reinterpret_cast<const uint4*>(x_tile)[tid];
             } else if constexpr (kFullWg) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + w_seg * 16u);
             } else if (x_row_ptr != nullptr) {
@@ -1053,7 +1059,7 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
 
         if (has_next) {
             uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
-            if (w_valid) {
+            if (kFullWg || w_valid) {
                 if constexpr (!kAlwaysSameKt) {
                     if (new_kt) {
                         hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);

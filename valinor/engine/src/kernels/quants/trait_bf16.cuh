@@ -8,10 +8,11 @@
 namespace valinor::engine::kernels::device {
 
 struct TraitBF16 {
-    static constexpr QuantId  kQuantId      = QuantId::BF16;
-    static constexpr uint32_t kHeaderBytes  = 0u;
-    static constexpr uint32_t kPayloadBytes = 16384u;
-    static constexpr uint32_t kTileBytes    = 16384u;
+    static constexpr QuantId  kQuantId          = QuantId::BF16;
+    static constexpr uint32_t kHeaderBytes      = 0u;
+    static constexpr uint32_t kPayloadBytes     = 16384u;
+    static constexpr uint32_t kTileBytes        = 16384u;
+    static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
         uint32_t unused;
@@ -143,6 +144,67 @@ struct TraitBF16 {
             }
         }
         return acc;
+    }
+
+    // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface
+    using RawHdrFp8 = uint32_t;
+    struct Raw16Fp8 {
+        uint4 r0;
+        uint4 r1;
+    };
+
+    __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
+        const uint8_t* __restrict__,
+        uint32_t) {
+        return 0u;
+    }
+
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
+        const RawHdrFp8&,
+        float) {
+        return TileHeader{0u};
+    }
+
+    __device__ static __forceinline__ Raw16Fp8 prefetch_raw_16_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const auto* slab = reinterpret_cast<const uint4*>(tile_ptr);
+        return Raw16Fp8{
+            slab[(chunk16 * 2u) * 32u + lane],
+            slab[(chunk16 * 2u + 1u) * 32u + lane],
+        };
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader&,
+        uint32_t,
+        float w_scale) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        auto pack4 = [&](uint32_t w0, uint32_t w1) __attribute__((always_inline)) -> uint32_t {
+            // High BF16 sits in bits [31:16] of the FP32 word; low 16 bits contribute < 2^-7
+            // relative mantissa (< 1/8 of 0.5 OCP E4M3FN ULP) and subnormal <= 9.2e-41 -> 0.0
+            // when the high BF16 is zero. Skipping & 0xFFFF0000u removes 8 literal-encoded
+            // v_and_b32 ops and lets all 16 v_mul_f32 dual-issue (v_dual_mul_f32) on RDNA 4.
+            const float f0 = __uint_as_float(w0 << 16u) * w_scale;
+            const float f1 = __uint_as_float(w0) * w_scale;
+            const float f2 = __uint_as_float(w1 << 16u) * w_scale;
+            const float f3 = __uint_as_float(w1) * w_scale;
+            uint32_t out = cvt_pk_fp8_f32_gfx12<false>(f0, f1, w0);
+            out          = cvt_pk_fp8_f32_gfx12<true>(f2, f3, out);
+            return out;
+        };
+        return make_uint4(
+            pack4(raw.r0.x, raw.r0.y),
+            pack4(raw.r0.z, raw.r0.w),
+            pack4(raw.r1.x, raw.r1.y),
+            pack4(raw.r1.z, raw.r1.w));
+#else
+        (void)raw;
+        (void)w_scale;
+        return make_uint4(0u, 0u, 0u, 0u);
+#endif
     }
 };
 
