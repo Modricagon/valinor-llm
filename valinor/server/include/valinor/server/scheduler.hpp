@@ -314,6 +314,9 @@ private:
         InferenceRequest                                   req{};
         std::shared_ptr<JobHandle::Channel>                ch;
         std::vector<int32_t>                               prompt_tokens_vec;
+        std::string                                        rendered_prompt_text;
+        std::string                                        raw_generated_text;
+        std::vector<int32_t>                               raw_generated_tokens;
         std::vector<std::shared_ptr<const engine::vision::CachedVisionEmbedding>> slot_vision_embeds;
         std::vector<engine::ImageEmbeddingSpan>            slot_image_spans;
         uint32_t                                           prompt_cursor        = 0u;
@@ -442,12 +445,18 @@ private:
         bool                 pinned      = false;
     };
 
+    struct RecentTurnTokens {
+        std::string          exact_text;
+        std::vector<int32_t> exact_tokens;
+    };
+
     // Worker-owned hot-swap & idle-TTL tracking
     bool                                      ever_loaded_      = false;
     bool                                      idle_unloaded_    = false;
     ModelLoadSpec                             last_load_spec_{};
     int64_t                                   last_activity_ns_ = 0;
     std::vector<PendingIdlePark>              pending_idle_parks_;
+    std::deque<RecentTurnTokens>              recent_turn_tokens_;
 
     std::vector<SlotContext>                  slots_;
     uint32_t                                  drafter_owner_seq_id_  = 0u;

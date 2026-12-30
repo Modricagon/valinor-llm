@@ -441,9 +441,10 @@ public:
         uint32_t cur = std::min(req.cursor, total_len);
         uint32_t matched = 0u;
         if (cur == 0u) {
-            seq_cursors_[req.seq_id] = 0u;
-            seq_lens_[req.seq_id]    = 0u;
+            seq_cursors_[req.seq_id]      = 0u;
+            seq_lens_[req.seq_id]         = 0u;
             seq_tokens_[req.seq_id].assign(req.full_prompt_tokens.begin(), req.full_prompt_tokens.end());
+            seq_allow_prefix_[req.seq_id] = req.use_prefix_cache;
             if (req.use_prefix_cache) {
                 matched = match_vram_prefix_locked(req.full_prompt_tokens);
                 if (matched > 0u) {
@@ -504,6 +505,13 @@ public:
 
         ++decode_steps_total_;
         const uint32_t new_len = ++seq_lens_[req.seq_id];
+        if (!req.tokens.empty()) {
+            auto& stoks = seq_tokens_[req.seq_id];
+            stoks.insert(stoks.end(), req.tokens.begin(), req.tokens.end());
+            if (seq_allow_prefix_[req.seq_id] && stoks.size() >= 16u && (stoks.size() % 16u) == 0u) {
+                insert_vram_prefix_locked(std::span<const int32_t>(stoks.data(), stoks.size()), false);
+            }
+        }
         engine::StepOutput out{};
         out.prefilled_tokens = 1u;
         out.seq_len_after    = new_len;

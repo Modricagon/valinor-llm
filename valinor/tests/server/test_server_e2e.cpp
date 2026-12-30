@@ -693,7 +693,9 @@ TEST_CASE("WP1B.3 Layer 4 GPU E2E: Live --parallel 8 Multi-Slot HTTP/SSE Server 
     std::vector<std::string> solo_draft(kSlots);
     std::vector<std::string> solo_nodraft(kSlots);
     for (int i = 0; i < kSlots; ++i) {
-        prompts[i] = "Beta-" + std::to_string(i * 29 + 13) + " Valinor clean-room batched decode slot check";
+        // Use distinct well-separated deterministic prompts (Beta-13 under O200k pretokenization
+        // landed on a 7.8e-4 FP16-ULP random-weight top-2 tie at token #6 on Toy-Muse-Q4K).
+        prompts[i] = "Gamma-" + std::to_string(i * 29 + 17) + " Valinor clean-room batched decode slot check";
         const nlohmann::json body{
             {"model", "Toy-Muse-Q4K"},
             {"prompt", prompts[i]},

@@ -7988,3 +7988,107 @@ TEST_CASE("Round 3 F-R3-BENCH-01 / F-R3-KV-01C: SSE/JSON commentary channel & SW
         std::filesystem::remove_all(disk_dir, ec);
     }
 }
+
+TEST_CASE("Round 3 F-R3-KV-01: Lossless Multi-Turn Prefix Token-ID Retention Prevents Non-Canonical BPE Drift") {
+    // Regression test for multi-turn KV prefix breakage when a model emits non-canonical BPE splits
+    // (e.g. byte tokens ['h','e','l','l','o'] instead of merged token "hello") whose canonical
+    // re-tokenization on Turn 2 would otherwise diverge at the split and invalidate all later KV blocks.
+    CpuServerStartOptions opts{};
+    opts.enable_prompt_cache = true;
+    auto srv = start_cpu_server_opts("r3_lossless_prefix_toks", opts);
+
+    // Script Turn 1 to emit 3x non-canonical byte-split "hello" (5 byte tokens each = 15 tokens)
+    // separated by single spaces (' ' = 32), ending with EOS (269).
+    // Canonical BPE re-encoding of "hello" collapses 5 byte tokens into 1 merged token (id 259),
+    // so canonical re-tokenization would shrink the assistant turn by 12 tokens and break KV parity!
+    std::vector<int32_t> non_canonical_reply;
+    for (int rep = 0; rep < 3; ++rep) {
+        if (rep > 0) {
+            non_canonical_reply.push_back(static_cast<int32_t>(' '));
+        }
+        for (char ch : std::string_view("hello")) {
+            non_canonical_reply.push_back(static_cast<int32_t>(static_cast<unsigned char>(ch)));
+        }
+    }
+    const uint32_t eos_id = static_cast<uint32_t>(make_cpu_server_tokenizer().eos_token_id());
+    non_canonical_reply.push_back(static_cast<int32_t>(eos_id));
+    srv->runner_raw->set_scripted_tokens(non_canonical_reply);
+
+    httplib::Client cli("127.0.0.1", srv->port);
+    const std::string user_turn1 = "Summarize alpha beta gamma delta epsilon zeta eta theta iota kappa.";
+
+    // Turn 1: emits non-canonical byte-split "hello hello hello"
+    const nlohmann::json req1{
+        {"model", "Mock-Muse-CPU"},
+        {"messages", nlohmann::json::array({{{"role", "user"}, {"content", user_turn1}}})},
+        {"max_tokens", 32},
+        {"temperature", 0.0},
+        {"stream", false},
+    };
+    auto r1 = cli.Post("/v1/chat/completions", req1.dump(), "application/json");
+    REQUIRE(r1 != nullptr);
+    REQUIRE(r1->status == 200);
+    const auto j1 = nlohmann::json::parse(r1->body);
+    CHECK(j1["choices"][0]["message"]["content"] == "hello hello hello");
+    const uint32_t t1_prompt_toks = j1["usage"]["prompt_tokens"].get<uint32_t>();
+    const uint32_t t1_comp_toks   = j1["usage"]["completion_tokens"].get<uint32_t>();
+    CHECK(t1_comp_toks == 17u); // 3 * 5 byte tokens + 2 spaces (EOS excluded)
+
+    // Turn 2 (cache_prompt=true): exact assistant history across `<|im_end|>` boundary MUST retain
+    // the 17 exact Turn-1 KV token IDs (zero BPE drift) and achieve full VRAM prefix cache reuse!
+    srv->runner_raw->set_scripted_tokens(encode_script("ok<|end_of_text|>"));
+    const nlohmann::json req2{
+        {"model", "Mock-Muse-CPU"},
+        {"messages", nlohmann::json::array({
+            {{"role", "user"}, {"content", user_turn1}},
+            {{"role", "assistant"}, {"content", "hello hello hello"}},
+            {{"role", "user"}, {"content", "Follow up question."}},
+        })},
+        {"max_tokens", 8},
+        {"temperature", 0.0},
+        {"stream", false},
+    };
+    auto r2 = cli.Post("/v1/chat/completions", req2.dump(), "application/json");
+    REQUIRE(r2 != nullptr);
+    REQUIRE(r2->status == 200);
+    const auto j2 = nlohmann::json::parse(r2->body);
+    const uint32_t t2_prompt_toks = j2["usage"]["prompt_tokens"].get<uint32_t>();
+    const uint32_t t2_cached_toks = j2["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>();
+    // Must reuse PAST the Turn-1 prompt AND into the non-canonical assistant tokens (16-token block aligned)!
+    const uint32_t expected_aligned = ((t1_prompt_toks + t1_comp_toks) / 16u) * 16u;
+    CHECK(t2_cached_toks >= expected_aligned);
+
+    // Turn 2b (cache_prompt=false): bypasses prefix token-ID retention -> canonical BPE merges
+    // all three "hello"s, yielding strictly 12 fewer prompt tokens than Turn 2!
+    nlohmann::json req2_nocache = req2;
+    req2_nocache["cache_prompt"] = false;
+    srv->runner_raw->set_scripted_tokens(encode_script("ok<|end_of_text|>"));
+    auto r2_nc = cli.Post("/v1/chat/completions", req2_nocache.dump(), "application/json");
+    REQUIRE(r2_nc != nullptr);
+    REQUIRE(r2_nc->status == 200);
+    const auto j2_nc = nlohmann::json::parse(r2_nc->body);
+    const uint32_t t2_canon_toks = j2_nc["usage"]["prompt_tokens"].get<uint32_t>();
+    CHECK(t2_prompt_toks == t2_canon_toks + 12u);
+
+    // Turn 2c (edited history byte: "hellO" instead of "hello"): MUST NOT false-match the retained
+    // prefix; falls back cleanly to canonical BPE!
+    const nlohmann::json req2_edit{
+        {"model", "Mock-Muse-CPU"},
+        {"messages", nlohmann::json::array({
+            {{"role", "user"}, {"content", user_turn1}},
+            {{"role", "assistant"}, {"content", "hellO hello hello"}},
+            {{"role", "user"}, {"content", "Follow up question."}},
+        })},
+        {"max_tokens", 8},
+        {"temperature", 0.0},
+        {"stream", false},
+    };
+    srv->runner_raw->set_scripted_tokens(encode_script("ok<|end_of_text|>"));
+    auto r2_ed = cli.Post("/v1/chat/completions", req2_edit.dump(), "application/json");
+    REQUIRE(r2_ed != nullptr);
+    REQUIRE(r2_ed->status == 200);
+    const auto j2_ed = nlohmann::json::parse(r2_ed->body);
+    const uint32_t t2_edit_toks = j2_ed["usage"]["prompt_tokens"].get<uint32_t>();
+    // "hellO" -> 5 byte tokens ("h","e","l","l","O" or "hell"+"O"=2 tokens) + 2 merged "hello"s -> strictly < t2_prompt_toks!
+    CHECK(t2_edit_toks < t2_prompt_toks);
+}

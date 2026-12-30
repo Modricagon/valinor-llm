@@ -145,7 +145,9 @@ bool RadixPrefixTree::find_exact_path(
     return true;
 }
 
-PrefixMatchResult RadixPrefixTree::match_prefix(std::span<const int32_t> tokens) {
+PrefixMatchResult RadixPrefixTree::match_prefix(
+    std::span<const int32_t> tokens,
+    uint32_t min_swa_prefix_tokens) {
     ++stats_.match_calls;
 
     PrefixMatchResult res{};
@@ -186,7 +188,35 @@ PrefixMatchResult RadixPrefixTree::match_prefix(std::span<const int32_t> tokens)
     if (kv_manager_ != nullptr && kv_manager_->config().has_swa_layers() && res.matched_tokens > 0u) {
         const uint32_t valid_blocks = find_longest_valid_swa_prefix_blocks(matched_nodes);
         if (valid_blocks > 0u) {
-            const uint32_t first_blk = swa_tail_start_block(valid_blocks);
+            uint32_t first_blk = swa_tail_start_block(valid_blocks);
+            if (min_swa_prefix_tokens > 0u && min_swa_prefix_tokens < valid_blocks * kBs) {
+                const uint32_t min_blocks = min_swa_prefix_tokens / kBs;
+                const uint32_t floor_blk  = swa_tail_start_block(min_blocks);
+                const uint32_t ring       = kv_manager_->config().swa_ring_blocks();
+                if (floor_blk < first_blk && (ring == 0u || (valid_blocks - floor_blk) <= ring)) {
+                    bool span_live = true;
+                    for (uint32_t b = floor_blk; b < first_blk; ++b) {
+                        const Node* n = matched_nodes[b];
+                        if (n->swa_block_id < 0 ||
+                            kv_manager_->swa_block_generation(n->swa_block_id) != n->swa_gen) {
+                            span_live = false;
+                            break;
+                        }
+                    }
+                    if (span_live) {
+                        first_blk = floor_blk;
+                    }
+                }
+            }
+            if (min_swa_prefix_tokens > 0u && first_blk > 0u) {
+                const uint32_t ring = kv_manager_->config().swa_ring_blocks();
+                const Node* prev_n  = matched_nodes[first_blk - 1u];
+                if ((ring == 0u || (valid_blocks - (first_blk - 1u)) <= ring) &&
+                    prev_n->swa_block_id >= 0 &&
+                    kv_manager_->swa_block_generation(prev_n->swa_block_id) == prev_n->swa_gen) {
+                    --first_blk;
+                }
+            }
             res.full_block_ids.resize(valid_blocks);
             res.matched_tokens        = valid_blocks * kBs;
             res.swa_tail_valid        = true;

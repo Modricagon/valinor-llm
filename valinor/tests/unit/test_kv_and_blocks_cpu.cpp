@@ -2386,4 +2386,69 @@ TEST_CASE("Round 3 F-R3-KV-01A / F-R3-TOK-01: SWA free_seq logical LRU order & n
         REQUIRE(tree.unpin_prefix(p2).ok());
         CHECK(mgr.check_invariants());
     }
+
+    // 4. F-R3-KV-01(B) & F-R3-KV-01(D): insert_prefix() BEFORE trim_expired_swa_blocks() preserves
+    //    multi-slot SWA tail blocks [0..5] on 2172-tok prompts, and RadixPrefixTree::match_prefix()
+    //    honors min_swa_prefix_tokens (Source 2 swa_floor) when preceding SWA blocks are still live!
+    {
+        PagedKvConfig cfg{};
+        cfg.n_layers                = 2u;
+        cfg.n_head_kv               = 2u;
+        cfg.head_dim                = 64u;
+        cfg.total_full_blocks       = 256u;
+        cfg.total_swa_blocks        = 320u;
+        cfg.swa_window              = 2048u;
+        cfg.swa_extra_ring_blocks   = 128u; // base_ring=130, full ring=258 (mirrors multi-slot L6!)
+        cfg.min_unpinned_swa_blocks = 130u;
+        cfg.layer_is_swa            = {false, true};
+        REQUIRE(cfg.swa_ring_blocks() == 258u);
+
+        auto mgr_res = PagedKvManager::create(cfg);
+        REQUIRE(mgr_res.ok());
+        auto& mgr = mgr_res.value();
+        RadixPrefixTree tree(&mgr);
+
+        // Simulate probe 3a (2176 tokens = 136 blocks > base_ring=130):
+        // insert_prefix() MUST run BEFORE trim_expired_swa_blocks()!
+        const auto toks = make_seq_tokens(50000, 136u * kBs);
+        auto a1 = mgr.allocate_slots(1u, 136u * kBs);
+        REQUIRE(a1.ok());
+        REQUIRE(tree.insert_prefix(toks, mgr.full_block_table(1u), mgr.swa_block_table(1u)).ok());
+        CHECK(mgr.trim_expired_swa_blocks(1u) == 6u); // releases active refs on [0..5], keeping them cached!
+
+        // 2032-token prefix (127 blocks, SWA tail [0..126]) MUST stay 100% live and SWA-pinnable!
+        const std::span<const int32_t> p2032(toks.data(), 127u * kBs);
+        auto m2032 = tree.match_prefix(p2032);
+        CHECK(m2032.matched_tokens == 127u * kBs);
+        CHECK(m2032.swa_tail_valid);
+        CHECK(m2032.swa_start_logical_blk == 0u);
+        CHECK(m2032.swa_block_ids.size() == 127u);
+        REQUIRE(tree.pin_prefix(p2032).ok());
+        CHECK(tree.is_prefix_swa_pinned(p2032));
+
+        // F-R3-KV-01(D): match_prefix(full_136_blks, min_swa_prefix_tokens=2032) MUST extend
+        // swa_start_logical_blk from 8 (136 - 128) back to 0 so exact-prompt replays stay live!
+        auto m_no_floor = tree.match_prefix(toks, 0u);
+        CHECK(m_no_floor.matched_tokens == 136u * kBs);
+        CHECK(m_no_floor.swa_tail_valid);
+        CHECK(m_no_floor.swa_start_logical_blk == 8u);
+        CHECK(m_no_floor.swa_block_ids.size() == 128u);
+
+        auto m_with_floor = tree.match_prefix(toks, 127u * kBs);
+        CHECK(m_with_floor.matched_tokens == 136u * kBs);
+        CHECK(m_with_floor.swa_tail_valid);
+        CHECK(m_with_floor.swa_start_logical_blk == 0u);
+        CHECK(m_with_floor.swa_block_ids.size() == 136u);
+
+        // Also test 1-extra-block floor extension when floor_blk > 0 (e.g. 136 blks with floor=134 blks -> floor_blk=6 -> cand 5)
+        auto m_mid_floor = tree.match_prefix(toks, 134u * kBs);
+        CHECK(m_mid_floor.matched_tokens == 136u * kBs);
+        CHECK(m_mid_floor.swa_tail_valid);
+        CHECK(m_mid_floor.swa_start_logical_blk == 5u);
+        CHECK(m_mid_floor.swa_block_ids.size() == 131u);
+
+        REQUIRE(tree.unpin_prefix(p2032).ok());
+        REQUIRE(mgr.free_seq(1u).ok());
+        CHECK(mgr.check_invariants());
+    }
 }

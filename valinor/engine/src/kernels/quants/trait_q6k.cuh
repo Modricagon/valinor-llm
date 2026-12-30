@@ -204,11 +204,10 @@ struct TraitQ6K {
         return acc;
     }
 
-    // RDNA 4 (gfx12) software-pipelined native OCP FP8 E4M3FN prefill WMMA interface (CAT3-R2-HIGH-1)
-    struct RawHdrFp8 {
-        float d;
-        uint4 scales_u4;
-    };
+    // RDNA 4 (gfx12) software-pipelined native OCP FP8 E4M3FN prefill WMMA interface (CAT3-R3-HIGH-1)
+    // Keep RawHdrFp8 = float (1 VGPR instead of 5) and load scales_u4 on new_kt (1/8 iters) in
+    // unpack_hdr_fp8_ptr so k_swiglu_prefill_gfx12_fp8_64x128 fits cleanly <= 128 VGPRs (2 WGs/WGP)!
+    using RawHdrFp8 = float;
     struct Raw16Fp8 {
         uint2    ql;
         uint32_t qhw;
@@ -217,18 +216,17 @@ struct TraitQ6K {
     __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
-        RawHdrFp8 r{};
-        r.d         = reinterpret_cast<const float*>(tile_ptr)[lane];
-        r.scales_u4 = reinterpret_cast<const uint4*>(tile_ptr + 128u)[lane];
-        return r;
+        return reinterpret_cast<const float*>(tile_ptr)[lane];
     }
 
-    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
-        const RawHdrFp8& raw,
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8_ptr(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        RawHdrFp8 raw_d,
         float w_scale) {
         TileHeader h{};
-        h.d         = raw.d * w_scale;
-        h.scales_u4 = raw.scales_u4;
+        h.d         = raw_d * w_scale;
+        h.scales_u4 = reinterpret_cast<const uint4*>(tile_ptr + 128u)[lane];
         return h;
     }
 

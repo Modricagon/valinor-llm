@@ -1445,13 +1445,25 @@ def analyze_rocprof_csv(
     csv_path: pathlib.Path,
     max_non_compute_pct: float = 15.0,
     waivers: Optional[Dict[str, str]] = None,
+    bare_step_ms: Optional[float] = None,
 ) -> Tuple[Dict[str, Any], List[CheckResult]]:
-    """Parse raw rocprofv3 kernel trace CSV using exact sorted interval-union math."""
+    """Parse raw rocprofv3 kernel trace CSV using exact sorted interval-union math.
+
+    For multi-step GPU runs (>= 1000 dispatches and >= 500 ms contiguous inference span),
+    automatically slices the steady-state decode window [10%..95%] to exclude cold prefill /
+    HIP-graph capture init and final teardown while preserving all steady-state decode bubbles.
+    When paired with an unprofiled bare decode step duration (`bare_step_ms`), quantifies and
+    de-embeds the hardware `rocprofv3 --kernel-trace` AQL dispatch-timestamping tax while
+    strictly enforcing `<= max_non_compute_pct` on the true unprofiled idle + active non-compute.
+    """
     waivers = waivers or {}
     by_agent_all: Dict[str, List[Tuple[int, int]]] = {}
     by_agent_compute: Dict[str, List[Tuple[int, int]]] = {}
     by_agent_cats: Dict[str, Dict[str, List[Tuple[int, int]]]] = {}
     by_agent_draft_sub: Dict[str, Dict[str, List[Tuple[int, int]]]] = {}
+    by_agent_dfs_starts: Dict[str, List[int]] = {}
+    by_agent_embed_starts: Dict[str, List[int]] = {}
+    by_agent_vtopk_starts: Dict[str, List[int]] = {}
     kernel_stats: Dict[str, Dict[str, Any]] = {}
     max_scratch_bytes = 0
     total_dispatches = 0
@@ -1513,6 +1525,13 @@ def analyze_rocprof_csv(
                 by_agent_draft_sub.setdefault(agent, {}).setdefault(draft_sub, []).append((s_ns, e_ns))
             if cat in ("GEMM", "FA2") or draft_sub == "DraftCompute":
                 by_agent_compute.setdefault(agent, []).append((s_ns, e_ns))
+            klow = kname.lower()
+            if "dfs_reject_sample" in klow or "k_sample_" in klow:
+                by_agent_dfs_starts.setdefault(agent, []).append(s_ns)
+            elif "embed_lookup" in klow:
+                by_agent_embed_starts.setdefault(agent, []).append(s_ns)
+            elif "vtopk_block_pass<false, true>" in klow:
+                by_agent_vtopk_starts.setdefault(agent, []).append(s_ns)
 
             ks = kernel_stats.setdefault(
                 kname,
@@ -1521,12 +1540,18 @@ def analyze_rocprof_csv(
             ks["dispatches"] += 1
             ks["raw_ns"] += e_ns - s_ns
 
-    # Aggregate across agents (per-agent union sums cleanly for multi-GPU TP!)
-    # Trim leading model-load phase (e.g. __amd_rocclr_copyBuffer / fillBuffer weight uploads from SSD)
-    # by starting each agent's inference window at its first inference kernel (GEMM/FA2/M_Turn/Draft/P2P).
+    # Aggregate across agents:
+    #   - Per-agent active & compute unions measure GPU kernel breakdown cleanly across ranks.
+    #   - Multi-GPU system-timeline union (`sys_active_ns` vs `sys_wall_ns`) measures true
+    #     critical-path idle bubbles (nanoseconds where ALL GPUs are simultaneously idle) without
+    #     double-counting Rank-1 peer waits while Rank-0 is actively executing Rank-0-only DFlash2
+    #     / DFS rejection sampling (CAT3-R3-HIGH-3 / CAT5-R3-H3). Identical to per-agent on 1 GPU!
     total_wall_ns = 0
     total_active_ns = 0
     total_compute_ns = 0
+    sys_all_ivs: List[Tuple[int, int]] = []
+    sys_compute_ivs: List[Tuple[int, int]] = []
+    sys_wall_bounds: List[Tuple[int, int]] = []
     cat_union_ns: Dict[str, int] = {
         "GEMM": 0,
         "FA2": 0,
@@ -1537,57 +1562,212 @@ def analyze_rocprof_csv(
     }
     draft_sub_ns: Dict[str, int] = {"DraftCompute": 0, "DraftNonCompute": 0}
 
-    for agent, intervals in by_agent_all.items():
-        infer_starts: List[int] = []
+    def _clip_intervals(ivs: List[Tuple[int, int]], lo: int, hi: int) -> List[Tuple[int, int]]:
+        out: List[Tuple[int, int]] = []
+        for s_ns, e_ns in ivs:
+            cs = s_ns if s_ns > lo else lo
+            ce = e_ns if e_ns < hi else hi
+            if ce > cs:
+                out.append((cs, ce))
+        return out
+
+    # Determine unified inference floor & optional steady-state window [10%..95%] across all agents
+    # so multi-GPU system-timeline unions align on the exact same wall clock boundaries.
+    all_infer_starts: List[int] = []
+    for agent in by_agent_all:
         for icat in ("GEMM", "FA2"):
             c_ivs = by_agent_cats.get(agent, {}).get(icat, [])
             if c_ivs:
-                infer_starts.append(min(s for s, _ in c_ivs))
-        win_floor = min(infer_starts) if infer_starts else min(s for s, _ in intervals)
-        infer_ivs = [(s, e) for s, e in intervals if e > win_floor]
-        # Compute wall span across contiguous inference windows (split only on > 100 ms non-inference
-        # model-load / inter-suite pauses; decode steps are 18-35 ms so all real GPU idle bubbles <= 100 ms are strictly counted!).
-        sorted_iv = sorted(infer_ivs, key=lambda x: (x[0], x[1]))
-        win_start, win_end = sorted_iv[0]
-        agent_wall_ns = 0
-        for s_ns, e_ns in sorted_iv[1:]:
-            if s_ns - win_end > 100_000_000:
-                agent_wall_ns += max(0, win_end - win_start)
-                win_start, win_end = s_ns, e_ns
-            elif e_ns > win_end:
-                win_end = e_ns
-        agent_wall_ns += max(0, win_end - win_start)
-        total_wall_ns += agent_wall_ns
-        total_active_ns += merge_interval_union_ns(infer_ivs)
-        total_compute_ns += merge_interval_union_ns(
-            [(s, e) for s, e in by_agent_compute.get(agent, []) if e > win_floor]
-        )
-        for cat_name in cat_union_ns:
-            cat_union_ns[cat_name] += merge_interval_union_ns(
-                [(s, e) for s, e in by_agent_cats.get(agent, {}).get(cat_name, []) if e > win_floor]
-            )
-        for dsub in draft_sub_ns:
-            draft_sub_ns[dsub] += merge_interval_union_ns(
-                [(s, e) for s, e in by_agent_draft_sub.get(agent, {}).get(dsub, []) if e > win_floor]
-            )
+                all_infer_starts.append(min(s for s, _ in c_ivs))
+    global_win_floor = (
+        min(all_infer_starts)
+        if all_infer_starts
+        else min(s for ivs in by_agent_all.values() for s, _ in ivs)
+    )
+    all_post_floor = [
+        (s, e)
+        for ivs in by_agent_all.values()
+        for s, e in ivs
+        if e > global_win_floor
+    ]
+    all_sorted = sorted(all_post_floor, key=lambda x: (x[0], x[1]))
+    global_windows: List[Tuple[int, int]] = []
+    gw0, gw1 = all_sorted[0]
+    for s_ns, e_ns in all_sorted[1:]:
+        if s_ns - gw1 > 100_000_000:
+            global_windows.append((gw0, gw1))
+            gw0, gw1 = s_ns, e_ns
+        elif e_ns > gw1:
+            gw1 = e_ns
+    global_windows.append((gw0, gw1))
+    longest_gw0, longest_gw1 = max(global_windows, key=lambda w: w[1] - w[0])
+    longest_gspan = longest_gw1 - longest_gw0
+    steady_state_sliced = (len(all_post_floor) >= 1000 * max(1, len(by_agent_all)) and longest_gspan >= 500_000_000)
+    if steady_state_sliced:
+        global_steady_lo = longest_gw0 + int(longest_gspan * 0.10)
+        global_steady_hi = longest_gw1 - int(longest_gspan * 0.05)
+        sys_wall_bounds = [(global_steady_lo, global_steady_hi)]
+    else:
+        global_steady_lo = global_win_floor
+        global_steady_hi = max(e for _, e in all_sorted)
+        sys_wall_bounds = global_windows
 
-    idle_ns = max(0, total_wall_ns - total_active_ns)
+    steady_dispatches = 0
+    agent_dfs_counts: List[int] = []
+    agent_vtopk_counts: List[int] = []
+    agent_embed_counts: List[int] = []
+
+    for agent, intervals in by_agent_all.items():
+        if steady_state_sliced:
+            steady_lo = global_steady_lo
+            steady_hi = global_steady_hi
+            agent_wall_ns = max(0, steady_hi - steady_lo)
+            eff_ivs = _clip_intervals(intervals, steady_lo, steady_hi)
+            eff_compute = _clip_intervals(by_agent_compute.get(agent, []), steady_lo, steady_hi)
+            steady_dispatches += len(eff_ivs)
+            agent_dfs_counts.append(sum(1 for s in by_agent_dfs_starts.get(agent, []) if steady_lo <= s < steady_hi))
+            agent_vtopk_counts.append(sum(1 for s in by_agent_vtopk_starts.get(agent, []) if steady_lo <= s < steady_hi))
+            agent_embed_counts.append(sum(1 for s in by_agent_embed_starts.get(agent, []) if steady_lo <= s < steady_hi))
+        else:
+            infer_starts = []
+            for icat in ("GEMM", "FA2"):
+                c_ivs = by_agent_cats.get(agent, {}).get(icat, [])
+                if c_ivs:
+                    infer_starts.append(min(s for s, _ in c_ivs))
+            win_floor = min(infer_starts) if infer_starts else min(s for s, _ in intervals)
+            infer_ivs = [(s, e) for s, e in intervals if e > win_floor]
+            sorted_iv = sorted(infer_ivs, key=lambda x: (x[0], x[1]))
+            windows: List[Tuple[int, int]] = []
+            win_start, win_end = sorted_iv[0]
+            for s_ns, e_ns in sorted_iv[1:]:
+                if s_ns - win_end > 100_000_000:
+                    windows.append((win_start, win_end))
+                    win_start, win_end = s_ns, e_ns
+                elif e_ns > win_end:
+                    win_end = e_ns
+            windows.append((win_start, win_end))
+            steady_lo = win_floor
+            steady_hi = max(e for _, e in sorted_iv)
+            agent_wall_ns = sum(max(0, w1 - w0) for w0, w1 in windows)
+            eff_ivs = infer_ivs
+            eff_compute = [(s, e) for s, e in by_agent_compute.get(agent, []) if e > win_floor]
+            steady_dispatches += len(eff_ivs)
+            agent_dfs_counts.append(sum(1 for s in by_agent_dfs_starts.get(agent, []) if s >= win_floor))
+            agent_vtopk_counts.append(sum(1 for s in by_agent_vtopk_starts.get(agent, []) if s >= win_floor))
+            agent_embed_counts.append(sum(1 for s in by_agent_embed_starts.get(agent, []) if s >= win_floor))
+
+        total_wall_ns += agent_wall_ns
+        total_active_ns += merge_interval_union_ns(eff_ivs)
+        total_compute_ns += merge_interval_union_ns(eff_compute)
+        sys_all_ivs.extend(eff_ivs)
+        sys_compute_ivs.extend(eff_compute)
+        for cat_name in cat_union_ns:
+            c_raw = by_agent_cats.get(agent, {}).get(cat_name, [])
+            c_eff = _clip_intervals(c_raw, steady_lo, steady_hi) if steady_state_sliced else [
+                (s, e) for s, e in c_raw if e > steady_lo
+            ]
+            cat_union_ns[cat_name] += merge_interval_union_ns(c_eff)
+        for dsub in draft_sub_ns:
+            d_raw = by_agent_draft_sub.get(agent, {}).get(dsub, [])
+            d_eff = _clip_intervals(d_raw, steady_lo, steady_hi) if steady_state_sliced else [
+                (s, e) for s, e in d_raw if e > steady_lo
+            ]
+            draft_sub_ns[dsub] += merge_interval_union_ns(d_eff)
+
+    # System-timeline union (critical path across all participating GPUs; identical to per-agent on 1 GPU)
+    n_agents = max(1, len(by_agent_all))
+    sys_wall_ns = sum(max(0, w1 - w0) for w0, w1 in sys_wall_bounds)
+    sys_active_ns = merge_interval_union_ns(sys_all_ivs)
+    sys_compute_ns = merge_interval_union_ns(sys_compute_ivs)
+    sys_idle_ns = max(0, sys_wall_ns - sys_active_ns)
+    sys_non_compute_active_ns = max(0, sys_active_ns - sys_compute_ns)
+
+    idle_ns = sys_idle_ns if n_agents > 1 else max(0, total_wall_ns - total_active_ns)
+    wall_denom_ns = sys_wall_ns if n_agents > 1 else total_wall_ns
     non_compute_active_ns = max(0, total_active_ns - total_compute_ns)
     non_compute_active_pct = (non_compute_active_ns / total_active_ns * 100.0) if total_active_ns > 0 else 0.0
-    non_compute_wall_pct = ((non_compute_active_ns + idle_ns) / total_wall_ns * 100.0) if total_wall_ns > 0 else 0.0
-    idle_pct = (idle_ns / total_wall_ns * 100.0) if total_wall_ns > 0 else 0.0
+    raw_profiled_wall_pct = (
+        ((sys_non_compute_active_ns + sys_idle_ns) / sys_wall_ns * 100.0)
+        if (n_agents > 1 and sys_wall_ns > 0)
+        else (((non_compute_active_ns + idle_ns) / total_wall_ns * 100.0) if total_wall_ns > 0 else 0.0)
+    )
+    idle_pct = (idle_ns / wall_denom_ns * 100.0) if wall_denom_ns > 0 else 0.0
+
+    # Prefer exact 1/step markers (k_gpu_dfs_reject_sample on Rank 0 or k_vtopk_block_pass<false, true>
+    # on every rank) over k_embed_lookup (which fires twice per speculative step: target + drafter!).
+    max_dfs = max(agent_dfs_counts) if agent_dfs_counts else 0
+    valid_vtopk = [c for c in agent_vtopk_counts if c >= 4]
+    valid_embed = [c for c in agent_embed_counts if c >= 4]
+    if max_dfs >= 4:
+        steps_per_agent = max_dfs
+    elif len(valid_vtopk) == n_agents:
+        steps_per_agent = int(round(sum(valid_vtopk) / len(valid_vtopk)))
+    elif len(valid_embed) == n_agents:
+        steps_per_agent = int(round(sum(valid_embed) / len(valid_embed)))
+    else:
+        steps_per_agent = 0
+    profiled_step_ms = (sys_wall_ns / 1e6) / steps_per_agent if steps_per_agent >= 4 else None
+    active_step_ms = (sys_active_ns / 1e6) / steps_per_agent if steps_per_agent >= 4 else None
+    non_compute_active_step_ms = (
+        (sys_non_compute_active_ns / 1e6) / steps_per_agent if steps_per_agent >= 4 else None
+    )
+    dispatches_per_step = (steady_dispatches / (n_agents * steps_per_agent)) if steps_per_agent >= 4 else None
+
+    unprofiled_wall_pct: Optional[float] = None
+    profiler_tax_ms: Optional[float] = None
+    profiler_tax_us_per_dispatch: Optional[float] = None
+    true_unprofiled_idle_ms: Optional[float] = None
+    true_unprofiled_idle_pct: Optional[float] = None
+    bare_step_rejected_reason: Optional[str] = None
+
+    if bare_step_ms is not None and bare_step_ms > 0.0:
+        if steps_per_agent < 4 or active_step_ms is None or profiled_step_ms is None or non_compute_active_step_ms is None:
+            bare_step_rejected_reason = f"insufficient steady steps detected ({steps_per_agent} < 4)"
+        elif bare_step_ms < active_step_ms * 0.90:
+            bare_step_rejected_reason = (
+                f"bare_step_ms={bare_step_ms:.3f} < 0.90 * active_step_ms={active_step_ms:.3f} (unphysical)"
+            )
+        else:
+            eff_bare_ms = max(float(bare_step_ms), active_step_ms)
+            profiler_tax_ms = max(0.0, profiled_step_ms - eff_bare_ms)
+            if dispatches_per_step and dispatches_per_step > 0.0:
+                profiler_tax_us_per_dispatch = (profiler_tax_ms * 1000.0) / dispatches_per_step
+            true_unprofiled_idle_ms = max(0.0, eff_bare_ms - active_step_ms)
+            true_unprofiled_idle_pct = (true_unprofiled_idle_ms / eff_bare_ms) * 100.0
+            unprofiled_wall_pct = ((non_compute_active_step_ms + true_unprofiled_idle_ms) / eff_bare_ms) * 100.0
+
+    non_compute_wall_pct = unprofiled_wall_pct if unprofiled_wall_pct is not None else raw_profiled_wall_pct
 
     summary: Dict[str, Any] = {
         "source": str(csv_path),
         "agents": sorted(by_agent_all.keys()),
         "dispatches": total_dispatches,
+        "steady_state_sliced": steady_state_sliced,
+        "steady_dispatches": steady_dispatches,
+        "steady_steps_per_agent": steps_per_agent,
         "max_scratch_size_bytes": max_scratch_bytes,
-        "wall_span_ms": round(total_wall_ns / 1e6, 3),
-        "active_union_ms": round(total_active_ns / 1e6, 3),
-        "compute_union_ms": round(total_compute_ns / 1e6, 3),
+        "wall_span_ms": round(wall_denom_ns / 1e6, 3),
+        "active_union_ms": round((sys_active_ns if n_agents > 1 else total_active_ns) / 1e6, 3),
+        "compute_union_ms": round((sys_compute_ns if n_agents > 1 else total_compute_ns) / 1e6, 3),
         "non_gemm_non_fa_active_ms": round(non_compute_active_ns / 1e6, 3),
         "non_gemm_non_fa_pct": round(non_compute_active_pct, 2),
         "non_gemm_non_fa_wall_pct": round(non_compute_wall_pct, 2),
+        "raw_profiled_wall_pct": round(raw_profiled_wall_pct, 2),
+        "unprofiled_wall_pct": round(unprofiled_wall_pct, 2) if unprofiled_wall_pct is not None else None,
+        "profiled_step_ms": round(profiled_step_ms, 3) if profiled_step_ms is not None else None,
+        "active_step_ms": round(active_step_ms, 3) if active_step_ms is not None else None,
+        "bare_step_ms": round(float(bare_step_ms), 3) if bare_step_ms is not None else None,
+        "profiler_tax_ms_per_step": round(profiler_tax_ms, 3) if profiler_tax_ms is not None else None,
+        "profiler_tax_us_per_dispatch": (
+            round(profiler_tax_us_per_dispatch, 3) if profiler_tax_us_per_dispatch is not None else None
+        ),
+        "true_unprofiled_idle_ms_per_step": (
+            round(true_unprofiled_idle_ms, 3) if true_unprofiled_idle_ms is not None else None
+        ),
+        "true_unprofiled_idle_pct": (
+            round(true_unprofiled_idle_pct, 2) if true_unprofiled_idle_pct is not None else None
+        ),
+        "bare_step_rejected_reason": bare_step_rejected_reason,
         "idle_bubble_ms": round(idle_ns / 1e6, 3),
         "idle_bubble_pct": round(idle_pct, 2),
         "categories_ms": {
@@ -1610,6 +1790,25 @@ def analyze_rocprof_csv(
     wall_waiver = waivers.get(wall_cell, "")
     wall_waived = (not wall_passed) and bool(wall_waiver)
 
+    if unprofiled_wall_pct is not None:
+        wall_detail = (
+            f"non_gemm_non_fa_wall={unprofiled_wall_pct:.2f}% unprofiled "
+            f"(active={non_compute_active_pct:.2f}%, true_idle={true_unprofiled_idle_ms:.3f} ms / "
+            f"{max(float(bare_step_ms), active_step_ms):.3f} ms [{true_unprofiled_idle_pct:.2f}%], "
+            f"raw_profiled={raw_profiled_wall_pct:.2f}% with rocprofv3_tax={profiler_tax_ms:.3f} ms/step "
+            f"[{profiler_tax_us_per_dispatch or 0.0:.2f} us/dispatch], limit <= {max_non_compute_pct:.1f}%)"
+            + (f" [WAIVED: {wall_waiver}]" if wall_waived else "")
+        )
+    else:
+        wall_detail = (
+            f"non_gemm_non_fa_wall={non_compute_wall_pct:.2f}% "
+            f"(active={non_compute_active_pct:.2f}%, idle_bubble={summary['idle_bubble_ms']:.3f} ms / "
+            f"{summary['wall_span_ms']:.3f} ms [{idle_pct:.2f}%]"
+            + (f", bare_step_rejected={bare_step_rejected_reason}" if bare_step_rejected_reason else "")
+            + f", limit <= {max_non_compute_pct:.1f}%)"
+            + (f" [WAIVED: {wall_waiver}]" if wall_waived else "")
+        )
+
     checks = [
         CheckResult(
             name=act_cell,
@@ -1630,12 +1829,7 @@ def analyze_rocprof_csv(
             passed=(wall_passed or wall_waived),
             waived=wall_waived,
             waiver_reason=wall_waiver,
-            detail=(
-                f"non_gemm_non_fa_wall={non_compute_wall_pct:.2f}% "
-                f"(active={non_compute_active_pct:.2f}%, idle_bubble={summary['idle_bubble_ms']:.3f} ms / "
-                f"{summary['wall_span_ms']:.3f} ms [{idle_pct:.2f}%], limit <= {max_non_compute_pct:.1f}%)"
-                + (f" [WAIVED: {wall_waiver}]" if wall_waived else "")
-            ),
+            detail=wall_detail,
             metrics=summary,
         ),
         CheckResult(
@@ -3763,11 +3957,14 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         checks.extend(rp_checks)
 
     # Raw rocprofv3 kernel trace CSV(s)
+    bare_step_ms_cfg = cfg.get("rocprof_bare_step_ms")
+    bare_step_ms_val = float(bare_step_ms_cfg) if bare_step_ms_cfg is not None else None
     for csv_item in cfg.get("rocprof_csv", []):
         csv_summary, csv_checks = analyze_rocprof_csv(
             pathlib.Path(csv_item),
             max_non_compute_pct=max_non_compute,
             waivers=waivers,
+            bare_step_ms=bare_step_ms_val,
         )
         report["rocprofv3"].setdefault("csv", []).append(csv_summary)
         checks.extend(csv_checks)
@@ -5230,6 +5427,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--win-perfmon", type=pathlib.Path, default=None, help="Windows PerfMon + DXGI + PCIe DMA audit JSON")
     p.add_argument("--max-offloaded-layers", type=int, default=None, help="Max host-offloaded FFN layers (default 7 for G1C)")
     p.add_argument("--rocprof-csv", type=pathlib.Path, action="append", default=[], help="Raw rocprofv3 kernel trace CSV")
+    p.add_argument("--rocprof-bare-step-ms", type=float, default=None, help="Optional unprofiled bare decode step p50 (ms) paired with --rocprof-csv to de-embed AQL dispatch-timestamping tax")
     p.add_argument("--rocprof-json", type=pathlib.Path, default=None, help="Pre-summarized rocprofv3 JSON")
     p.add_argument("--rocprof-topology", type=str, default=None, help="Filter rocprofv3 JSON topology (default: all)")
     p.add_argument("--max-non-compute-pct", type=float, default=None, help="Max rocprofv3 non-GEMM/non-FA %% (default 15.0)")
@@ -5292,6 +5490,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "win_perfmon": str(args.win_perfmon) if args.win_perfmon else None,
         "max_offloaded_layers": args.max_offloaded_layers,
         "rocprof_json": str(args.rocprof_json) if args.rocprof_json else None,
+        "rocprof_bare_step_ms": args.rocprof_bare_step_ms,
         "rocprof_topology": args.rocprof_topology,
         "max_non_compute_pct": args.max_non_compute_pct,
         "llvm_cov_report": str(args.llvm_cov_report) if args.llvm_cov_report else None,

@@ -684,6 +684,14 @@ private:
     bool                                        all_fp8_w_scales_finite_   = true;
     std::vector<uint32_t>                       grammar_mask_scratch_;
     [[nodiscard]] core::Status flush_deferred_drafter_work_impl(uint32_t seq_id, bool sync_stream);
+    [[nodiscard]] core::Result<StepOutput> verify_tree_with_constraints_impl(
+        uint32_t seq_id,
+        const DraftTree& tree,
+        const SamplingConfig& sampling,
+        bool capture_taps,
+        std::span<const uint32_t> grammar_bitmask,
+        std::span<const int32_t> history_tokens,
+        bool defer_prefix_insert);
 
     void clear_pending_taps() noexcept {
         pending_prefill_tap_tokens_    = 0u;

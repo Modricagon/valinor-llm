@@ -55,7 +55,12 @@ public:
     // Matches complete 16-token blocks of `tokens` from root.
     // Never returns a false match even on identical 64-bit hashes (exact 16-token verification!).
     // Respects SWA boundary cleanly: verifies SWA tail block generations for hybrid SWA models.
-    [[nodiscard]] PrefixMatchResult match_prefix(std::span<const int32_t> tokens);
+    // When `min_swa_prefix_tokens > 0` (used by KV snapshot export), extends the returned SWA
+    // block range backwards down to `swa_tail_start_block(min_swa_prefix_tokens / 16)` whenever
+    // those preceding SWA blocks are still live in `kv_manager_` and fit within the SWA ring.
+    [[nodiscard]] PrefixMatchResult match_prefix(
+        std::span<const int32_t> tokens,
+        uint32_t min_swa_prefix_tokens = 0u);
 
     // Side-effect-free read-only probe of how many complete 16-token prefix blocks (with valid SWA tail)
     // are currently hot in VRAM without mutating stats or LRU timestamps.

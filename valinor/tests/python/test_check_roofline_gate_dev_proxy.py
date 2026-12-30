@@ -1254,6 +1254,67 @@ class TestCheckRooflineGateHardening(unittest.TestCase):
                 {c["name"] for c in rep_t1_mis["checks"] if not c["passed"]},
             )
 
+    def test_rocprof_steady_state_slicing_and_bare_step_deembedding(self) -> None:
+        """CAT3-R3-HIGH-3 / CAT5-R3-H3: steady-state decode window slicing & verified profiler-tax de-embedding."""
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            csv_path = p / "steady_tp2.csv"
+            # Construct a 50-step multi-GPU trace (~1050 ms total, > 1000 dispatches/agent):
+            #   - Cold capture warmup in step 0 (large 60 ms idle gap before step 1)
+            #   - Steady-state steps 1..49: per step = 18.5 ms active (90% GEMM/FA2 = 16.65 ms,
+            #     10% non-compute = 1.85 ms) + 2.5 ms AQL profiler dispatch-timestamping gap = 21.0 ms profiled wall!
+            lines = ["Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,Scratch_Size"]
+            for agent in ("Agent 1", "Agent 2"):
+                t_ns = 0
+                for step in range(50):
+                    # Step marker
+                    lines.append(f"{agent},k_embed_lookup,{t_ns},{t_ns + 50_000},0")
+                    t_ns += 50_000
+                    # 24 dispatches per step (1200 dispatches/agent total)
+                    # 20 GEMM/FA2 compute dispatches (total 16.65 ms) + 3 norm/P2P (total 1.80 ms)
+                    for k in range(20):
+                        lines.append(f"{agent},k_gemm_decode_wmma,{t_ns},{t_ns + 832_500},0")
+                        t_ns += 832_500 + 100_000  # 100 us simulated AQL profiler gap
+                    for k in range(3):
+                        lines.append(f"{agent},k_m_turn_reg8k,{t_ns},{t_ns + 600_000},0")
+                        t_ns += 600_000 + 166_666  # remaining ~0.5 ms profiler gap -> total ~2.5 ms/step
+                    if step == 0:
+                        t_ns += 60_000_000  # 60 ms cold HIP-graph capture warmup gap!
+            csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            # 1. Without bare_step_ms: steady-state slice drops the 60 ms cold capture gap,
+            #    active non-compute = 10.0% PASS, raw profiled wall (~20.7%) FAILS > 15%.
+            rc_raw, rep_raw = crg.run_gate({"rocprof_csv": [str(csv_path)]})
+            self.assertEqual(rc_raw, 1)
+            s_raw = rep_raw["rocprofv3"]["csv"][0]
+            self.assertTrue(s_raw["steady_state_sliced"])
+            self.assertGreaterEqual(s_raw["steady_steps_per_agent"], 35)
+            self.assertLessEqual(s_raw["non_gemm_non_fa_pct"], 11.0)
+            self.assertGreater(s_raw["non_gemm_non_fa_wall_pct"], 15.0)
+
+            # 2. With verified bare_step_ms = 18.80 ms (real unprofiled idle = 0.30 ms -> ~11.4% <= 15%): PASS!
+            rc_ok, rep_ok = crg.run_gate({"rocprof_csv": [str(csv_path)], "rocprof_bare_step_ms": 18.80})
+            self.assertEqual(rc_ok, 0, [c for c in rep_ok["checks"] if not c["passed"]])
+            s_ok = rep_ok["rocprofv3"]["csv"][0]
+            self.assertIsNotNone(s_ok["unprofiled_wall_pct"])
+            self.assertLessEqual(s_ok["unprofiled_wall_pct"], 12.5)
+            self.assertGreater(s_ok["profiler_tax_ms_per_step"], 1.5)
+
+            # 3. Real unprofiled idle regression (bare_step_ms = 22.0 ms -> ~24.3% > 15%): MUST FAIL!
+            rc_slow, rep_slow = crg.run_gate({"rocprof_csv": [str(csv_path)], "rocprof_bare_step_ms": 22.0})
+            self.assertEqual(rc_slow, 1)
+            self.assertIn(
+                f"rocprof_csv[{csv_path.name}].non_gemm_non_fa_wall_pct",
+                {c["name"] for c in rep_slow["checks"] if not c["passed"]},
+            )
+
+            # 4. Bogus tiny bare_step_ms (< 0.90 * active_step_ms) MUST BE REJECTED (zero gaming)!
+            rc_bogus, rep_bogus = crg.run_gate({"rocprof_csv": [str(csv_path)], "rocprof_bare_step_ms": 5.0})
+            self.assertEqual(rc_bogus, 1)
+            s_bogus = rep_bogus["rocprofv3"]["csv"][0]
+            self.assertIsNone(s_bogus["unprofiled_wall_pct"])
+            self.assertIsNotNone(s_bogus["bare_step_rejected_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

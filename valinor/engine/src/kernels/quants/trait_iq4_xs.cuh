@@ -112,8 +112,10 @@ struct TraitIQ4XS {
         uint32_t tid,
         uint32_t n_threads) {
 #if defined(__HIP_DEVICE_COMPILE__)
-        for (uint32_t i = tid; i < 256u; i += n_threads) {
-            lds_lut[i] = iq_dev::kDevIq4NlPairF16[i];
+        const auto* src4 = reinterpret_cast<const uint4*>(iq_dev::kDevIq4NlPairF16);
+        auto*       dst4 = reinterpret_cast<uint4*>(lds_lut);
+        for (uint32_t i = tid; i < 64u; i += n_threads) {
+            dst4[i] = src4[i];
         }
 #else
         (void)lds_lut; (void)tid; (void)n_threads;

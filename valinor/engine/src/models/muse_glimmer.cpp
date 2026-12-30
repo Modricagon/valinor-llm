@@ -6449,7 +6449,7 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
             }
             chunk_tap_tokens = chunk + verified_hdr_count;
         }
-        if (max_parallel_slots_ > 1u) {
+        if (max_parallel_slots_ > 1u && !is_last_chunk) {
             (void)kv_manager_.trim_expired_swa_blocks(req.seq_id);
         }
 
@@ -6514,6 +6514,9 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
             hist.tokens,
             kv_manager_.full_block_table(req.seq_id),
             kv_manager_.swa_block_table(req.seq_id));
+    }
+    if (max_parallel_slots_ > 1u) {
+        (void)kv_manager_.trim_expired_swa_blocks(req.seq_id);
     }
 
     return out;
@@ -6739,7 +6742,7 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
             }
             chunk_tap_tokens = chunk + verified_hdr_count;
         }
-        if (max_parallel_slots_ > 1u) {
+        if (max_parallel_slots_ > 1u && !is_last_overall) {
             (void)kv_manager_.trim_expired_swa_blocks(req.seq_id);
         }
 
@@ -6806,6 +6809,9 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
                 kv_manager_.full_block_table(req.seq_id),
                 kv_manager_.swa_block_table(req.seq_id));
         }
+        if (max_parallel_slots_ > 1u) {
+            (void)kv_manager_.trim_expired_swa_blocks(req.seq_id);
+        }
     }
     return out;
 }
@@ -6865,10 +6871,6 @@ core::Result<StepOutput> MuseGlimmerRunner::decode_step(const ForwardRequest& re
             out); !st.ok()) {
         return st;
     }
-    if (max_parallel_slots_ > 1u) {
-        (void)kv_manager_.trim_expired_swa_blocks(req.seq_id);
-    }
-
     out.prefilled_tokens = 1u;
     out.seq_len_after    = alloc.value().new_len;
     ++decode_steps_total_;
@@ -6880,6 +6882,9 @@ core::Result<StepOutput> MuseGlimmerRunner::decode_step(const ForwardRequest& re
             hist.tokens,
             kv_manager_.full_block_table(req.seq_id),
             kv_manager_.swa_block_table(req.seq_id));
+    }
+    if (max_parallel_slots_ > 1u) {
+        (void)kv_manager_.trim_expired_swa_blocks(req.seq_id);
     }
 
     return out;
@@ -7719,9 +7724,6 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
     out.seq_lens_after.resize(B);
     out.step_seq = next_seq;
     for (uint32_t b = 0u; b < B; ++b) {
-        if (max_parallel_slots_ > 1u) {
-            (void)kv_manager_.trim_expired_swa_blocks(req.items[b].seq_id);
-        }
         out.next_tokens[b]    = mb->sampled_tokens[b];
         out.seq_lens_after[b] = host_bsp.seq_lens[b];
 
@@ -7732,6 +7734,9 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                 hist.tokens,
                 kv_manager_.full_block_table(req.items[b].seq_id),
                 kv_manager_.swa_block_table(req.items[b].seq_id));
+        }
+        if (max_parallel_slots_ > 1u) {
+            (void)kv_manager_.trim_expired_swa_blocks(req.items[b].seq_id);
         }
     }
 
@@ -7763,6 +7768,18 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
     bool capture_taps,
     std::span<const uint32_t> grammar_bitmask,
     std::span<const int32_t> history_tokens) {
+    return verify_tree_with_constraints_impl(
+        seq_id, tree, sampling, capture_taps, grammar_bitmask, history_tokens, /*defer_prefix_insert=*/false);
+}
+
+core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints_impl(
+    uint32_t seq_id,
+    const DraftTree& tree,
+    const SamplingConfig& sampling,
+    bool capture_taps,
+    std::span<const uint32_t> grammar_bitmask,
+    std::span<const int32_t> history_tokens,
+    bool defer_prefix_insert) {
     if (!loaded_) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "MuseGlimmerRunner not loaded");
     }
@@ -7872,9 +7889,6 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
     if (auto st = kv_manager_.truncate_seq(seq_id, final_len); !st.ok()) {
         return st;
     }
-    if (max_parallel_slots_ > 1u) {
-        (void)kv_manager_.trim_expired_swa_blocks(seq_id);
-    }
 
     // Keep sequence token history synchronized with committed KV cache tokens and register
     // newly completed 16-token blocks in RadixPrefixTree so subsequent turns hit VRAM directly!
@@ -7886,11 +7900,16 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
             hist.tokens.push_back(validated.tokens[static_cast<size_t>(slot)]);
         }
     }
-    if (hist.allow_prefix_cache && (hist.tokens.size() / kernels::kKvBlockSize) > prev_blocks) {
-        (void)prefix_tree_.insert_prefix(
-            hist.tokens,
-            kv_manager_.full_block_table(seq_id),
-            kv_manager_.swa_block_table(seq_id));
+    if (!defer_prefix_insert) {
+        if (hist.allow_prefix_cache && (hist.tokens.size() / kernels::kKvBlockSize) > prev_blocks) {
+            (void)prefix_tree_.insert_prefix(
+                hist.tokens,
+                kv_manager_.full_block_table(seq_id),
+                kv_manager_.swa_block_table(seq_id));
+        }
+        if (max_parallel_slots_ > 1u) {
+            (void)kv_manager_.trim_expired_swa_blocks(seq_id);
+        }
     }
 
     out.seq_len_after = final_len;
@@ -8039,9 +8058,6 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_header_step(
     if (auto st = kv_manager_.truncate_seq(seq_id, final_len); !st.ok()) {
         return st;
     }
-    if (max_parallel_slots_ > 1u) {
-        (void)kv_manager_.trim_expired_swa_blocks(seq_id);
-    }
 
     auto& hist = seq_tokens_[seq_id];
     const size_t prev_blocks = hist.tokens.size() / kernels::kKvBlockSize;
@@ -8056,6 +8072,9 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_header_step(
             hist.tokens,
             kv_manager_.full_block_table(seq_id),
             kv_manager_.swa_block_table(seq_id));
+    }
+    if (max_parallel_slots_ > 1u) {
+        (void)kv_manager_.trim_expired_swa_blocks(seq_id);
     }
 
     if (out.accepted_count > 0u) {
@@ -8084,7 +8103,17 @@ struct ScopedFcStageReset {
 } // namespace
 
 core::Status MuseGlimmerRunner::flush_deferred_drafter_work(uint32_t seq_id) {
-    return flush_deferred_drafter_work_impl(seq_id, /*sync_stream=*/true);
+    // CAT5-R3-B2: On ALL_VRAM setups where fc.weight is permanently VRAM-resident and the drafter
+    // is not evicted, enqueue ingest_taps asynchronously on stream(0) and flush the command queue
+    // WITHOUT a blocking host hipStreamSynchronize before token #0 (cutting ~6-11 ms from cold TTFT
+    // while pipelining smoothly into step #1!). Keep host sync only when drafter restore / host-FC
+    // staging is active so Windows DENSE_HOST_STREAM gap[0] stays bounded.
+    const bool needs_host_sync =
+        pending_drafter_restore_ ||
+        (drafter_ != nullptr &&
+         (drafter_->is_evicted() ||
+          (drafter_->host_fc_src_ptr() != nullptr && drafter_->host_fc_bytes() > 0u)));
+    return flush_deferred_drafter_work_impl(seq_id, /*sync_stream=*/needs_host_sync);
 }
 
 core::Status MuseGlimmerRunner::flush_deferred_drafter_work_impl(uint32_t seq_id, bool sync_stream) {
@@ -8221,9 +8250,13 @@ core::Status MuseGlimmerRunner::flush_deferred_drafter_work_impl(uint32_t seq_id
 #endif
     }
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
-    if (did_work && sync_stream && tp_world_.stream(0).valid()) {
-        if (auto st = tp_world_.stream(0).synchronize(); !st.ok()) {
-            return st;
+    if (did_work && tp_world_.stream(0).valid()) {
+        if (sync_stream) {
+            if (auto st = tp_world_.stream(0).synchronize(); !st.ok()) {
+                return st;
+            }
+        } else {
+            tp_world_.stream(0).flush();
         }
     }
 #else
@@ -8331,36 +8364,72 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
         }
 
         // 3. Verify tree via T=16 static HIP Graph + GPU DFS rejection + CoherentMailbox
-        auto ver_res = verify_tree_with_constraints(
-            seq_id, tree, sampling, capture_taps, mask_span, history_tokens);
+        const bool defer_prefix_for_grammar = (grammar_matcher_ != nullptr && grammar_matcher_->valid());
+        const size_t pre_verify_blocks =
+            (seq_tokens_.find(seq_id) != seq_tokens_.end())
+                ? (seq_tokens_[seq_id].tokens.size() / kernels::kKvBlockSize)
+                : 0u;
+        auto ver_res = verify_tree_with_constraints_impl(
+            seq_id, tree, sampling, capture_taps, mask_span, history_tokens, defer_prefix_for_grammar);
         if (!ver_res.ok()) {
             return ver_res.status();
         }
         out = std::move(ver_res.value());
-    }
 
-    // 4. Advance grammar matcher along accepted tokens (truncating cleanly at termination)
-    if (grammar_matcher_ != nullptr && grammar_matcher_->valid()) {
-        uint32_t valid_acc = 0u;
-        for (uint32_t i = 0u; i < out.accepted_count; ++i) {
-            if (grammar_matcher_->is_terminated()) {
-                break;
+        // 4. Advance grammar matcher along accepted tokens (truncating kv_manager_ & seq_tokens_ cleanly!)
+        if (defer_prefix_for_grammar) {
+            uint32_t valid_acc = 0u;
+            for (uint32_t i = 0u; i < out.accepted_count; ++i) {
+                if (grammar_matcher_->is_terminated()) {
+                    break;
+                }
+                auto acc_r = grammar_matcher_->accept_token(out.accepted_tokens[i]);
+                if (!acc_r.ok()) {
+                    return acc_r.status();
+                }
+                if (!acc_r.value()) {
+                    break;
+                }
+                ++valid_acc;
+                if (grammar_matcher_->is_terminated()) {
+                    break;
+                }
             }
-            auto acc_r = grammar_matcher_->accept_token(out.accepted_tokens[i]);
-            if (!acc_r.ok()) {
-                return acc_r.status();
+            if (valid_acc > 0u && valid_acc < out.accepted_count) {
+                const uint32_t dropped = out.accepted_count - valid_acc;
+                const uint32_t truncated_len =
+                    (out.seq_len_after >= dropped) ? (out.seq_len_after - dropped) : 0u;
+                if (auto tr = kv_manager_.truncate_seq(seq_id, truncated_len); !tr.ok()) {
+                    return tr;
+                }
+                auto hit = seq_tokens_.find(seq_id);
+                if (hit != seq_tokens_.end() && hit->second.tokens.size() >= dropped) {
+                    hit->second.tokens.resize(hit->second.tokens.size() - dropped);
+                }
+                out.accepted_count = valid_acc;
+                out.next_token     = out.accepted_tokens[valid_acc - 1u];
+                out.seq_len_after  = truncated_len;
             }
-            if (!acc_r.value()) {
-                break;
+            auto hit = seq_tokens_.find(seq_id);
+            if (hit != seq_tokens_.end() && hit->second.allow_prefix_cache &&
+                (hit->second.tokens.size() / kernels::kKvBlockSize) > pre_verify_blocks) {
+                (void)prefix_tree_.insert_prefix(
+                    hit->second.tokens,
+                    kv_manager_.full_block_table(seq_id),
+                    kv_manager_.swa_block_table(seq_id));
             }
-            ++valid_acc;
-            if (grammar_matcher_->is_terminated()) {
-                break;
+            if (max_parallel_slots_ > 1u) {
+                (void)kv_manager_.trim_expired_swa_blocks(seq_id);
             }
         }
-        if (valid_acc > 0u && valid_acc < out.accepted_count) {
-            out.accepted_count = valid_acc;
-            out.next_token     = out.accepted_tokens[valid_acc - 1u];
+    }
+
+    // 4b. Advance grammar matcher for single-token decode fallback (when tree.n_nodes <= 1)
+    if (tree.n_nodes <= 1u && grammar_matcher_ != nullptr && grammar_matcher_->valid() &&
+        !grammar_matcher_->is_terminated() && out.accepted_count > 0u) {
+        auto acc_r = grammar_matcher_->accept_token(out.accepted_tokens[0]);
+        if (!acc_r.ok()) {
+            return acc_r.status();
         }
     }
 
@@ -9042,7 +9111,7 @@ core::Result<kv::KvPrefixSnapshot> MuseGlimmerRunner::export_prefix_kv_with_swa_
 
     // Source 2: RadixPrefixTree fallback (works even after free_seq or SWA ring advance on seq_id)
     if (!resolved) {
-        auto match = prefix_tree_.match_prefix(tokens.subspan(0u, aligned_tokens));
+        auto match = prefix_tree_.match_prefix(tokens.subspan(0u, aligned_tokens), min_swa_prefix_tokens);
         if (match.matched_tokens == aligned_tokens && (!has_swa || match.swa_tail_valid)) {
             if (has_full) {
                 full_ids = std::move(match.full_block_ids);
