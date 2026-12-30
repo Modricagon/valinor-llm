@@ -9,10 +9,11 @@
 namespace valinor::engine::kernels::device {
 
 struct TraitIQ4XS {
-    static constexpr QuantId  kQuantId      = QuantId::IQ4_XS;
-    static constexpr uint32_t kHeaderBytes  = 256u;
-    static constexpr uint32_t kPayloadBytes = 4096u;
-    static constexpr uint32_t kTileBytes    = 4352u;
+    static constexpr QuantId  kQuantId          = QuantId::IQ4_XS;
+    static constexpr uint32_t kHeaderBytes      = 256u;
+    static constexpr uint32_t kPayloadBytes     = 4096u;
+    static constexpr uint32_t kTileBytes        = 4352u;
+    static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
         float    d;
@@ -21,9 +22,8 @@ struct TraitIQ4XS {
     };
 
     struct Chunk32 {
-        uint4    qs;
-        float    dl;
-        uint32_t lut_bits;
+        uint4 qs;
+        float dl;
     };
 
     __device__ static __forceinline__ TileHeader load_header(
@@ -61,9 +61,8 @@ struct TraitIQ4XS {
         uint32_t sb) {
         Chunk32 c{};
         const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
-        c.qs       = payload[sb * 32u + lane];
-        c.dl       = get_sb_dl(h, sb);
-        c.lut_bits = iq_dev::iq4nl_lane_f16_bits(lane);
+        c.qs = payload[sb * 32u + lane];
+        c.dl = get_sb_dl(h, sb);
         return c;
     }
 
@@ -74,9 +73,8 @@ struct TraitIQ4XS {
         uint32_t sb) {
         Chunk32 c{};
         const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
-        c.qs       = load_u4_nt_dev(payload + sb * 32u + lane);
-        c.dl       = get_sb_dl(h, sb);
-        c.lut_bits = iq_dev::iq4nl_lane_f16_bits(lane);
+        c.qs = load_u4_nt_dev(payload + sb * 32u + lane);
+        c.dl = get_sb_dl(h, sb);
         return c;
     }
 
@@ -84,10 +82,11 @@ struct TraitIQ4XS {
         const Chunk32& c,
         uint32_t half_idx,
         _Float16 out[16]) {
-        const uint32_t w0 = (half_idx == 0u) ? c.qs.x : c.qs.z;
-        const uint32_t w1 = (half_idx == 0u) ? c.qs.y : c.qs.w;
-        iq_dev::decode_iq4nl_u32_8_f16(w0, c.dl, c.lut_bits, out);
-        iq_dev::decode_iq4nl_u32_8_f16(w1, c.dl, c.lut_bits, out + 8u);
+        const uint32_t w0       = (half_idx == 0u) ? c.qs.x : c.qs.z;
+        const uint32_t w1       = (half_idx == 0u) ? c.qs.y : c.qs.w;
+        const uint32_t lut_bits = iq_dev::iq4nl_lane_f16_bits();
+        iq_dev::decode_iq4nl_u32_8_f16(w0, c.dl, lut_bits, out);
+        iq_dev::decode_iq4nl_u32_8_f16(w1, c.dl, lut_bits, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -153,6 +152,53 @@ struct TraitIQ4XS {
             acc = fmaf(dl, sum_qx, acc);
         }
         return acc;
+    }
+
+    // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface
+    using RawHdrFp8 = uint2;
+    using Raw16Fp8  = uint2;
+
+    __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return reinterpret_cast<const uint2*>(tile_ptr)[lane];
+    }
+
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
+        const RawHdrFp8& raw,
+        float w_scale) {
+        TileHeader h{};
+        h.d        = u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu)) * w_scale;
+        h.scales_h = raw.x >> 16u;
+        h.scales_l = raw.y;
+        return h;
+    }
+
+    __device__ static __forceinline__ Raw16Fp8 prefetch_raw_16_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t half_idx = chunk16 & 1u;
+        const auto* payload_u2  = reinterpret_cast<const uint2*>(tile_ptr + kHeaderBytes);
+        return payload_u2[(sb * 32u + lane) * 2u + half_idx];
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        float) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        const float    dl       = get_sb_dl(h, chunk16 >> 1u);
+        const uint32_t lut_bits = iq_dev::iq4nl_lane_f32_bits();
+        const uint2    lo       = iq_dev::decode_iq4nl_shift_u32_8_fp8_gfx12(raw.x, dl, 0u, lut_bits);
+        const uint2    hi       = iq_dev::decode_iq4nl_shift_u32_8_fp8_gfx12(raw.y, dl, 0u, lut_bits);
+        return make_uint4(lo.x, lo.y, hi.x, hi.y);
+#else
+        (void)raw; (void)h; (void)chunk16;
+        return make_uint4(0u, 0u, 0u, 0u);
+#endif
     }
 };
 

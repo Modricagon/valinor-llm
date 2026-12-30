@@ -10,12 +10,13 @@ namespace valinor::engine::kernels::device {
 
 template <QuantId Q>
 struct TraitIQ3KSBase {
-    static constexpr QuantId  kQuantId      = Q;
-    static constexpr uint32_t kHeaderBytes  = 256u;
-    static constexpr uint32_t kQlOffset     = 256u;
-    static constexpr uint32_t kQhOffset     = 256u + 2048u;
-    static constexpr uint32_t kPayloadBytes = 3072u;
-    static constexpr uint32_t kTileBytes    = 3328u;
+    static constexpr QuantId  kQuantId          = Q;
+    static constexpr uint32_t kHeaderBytes      = 256u;
+    static constexpr uint32_t kQlOffset         = 256u;
+    static constexpr uint32_t kQhOffset         = 256u + 2048u;
+    static constexpr uint32_t kPayloadBytes     = 3072u;
+    static constexpr uint32_t kTileBytes        = 3328u;
+    static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
         float    d;
@@ -28,7 +29,6 @@ struct TraitIQ3KSBase {
         uint32_t qh;
         float    dl;
         uint32_t shift_flag;
-        uint32_t lut_bits;
     };
 
     __device__ static __forceinline__ TileHeader load_header(
@@ -71,7 +71,6 @@ struct TraitIQ3KSBase {
         c.qh         = reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset)[idx];
         c.dl         = get_sb_dl(h, sb);
         c.shift_flag = (h.extra >> (8u + sb)) & 1u;
-        c.lut_bits   = iq_dev::iq3nl_lane_f16_bits(lane);
         return c;
     }
 
@@ -86,7 +85,6 @@ struct TraitIQ3KSBase {
         c.qh         = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset) + idx);
         c.dl         = get_sb_dl(h, sb);
         c.shift_flag = (h.extra >> (8u + sb)) & 1u;
-        c.lut_bits   = iq_dev::iq3nl_lane_f16_bits(lane);
         return c;
     }
 
@@ -94,9 +92,10 @@ struct TraitIQ3KSBase {
         const Chunk32& c,
         uint32_t half_idx,
         _Float16 out[16]) {
-        const uint32_t ql_w  = (half_idx == 0u) ? c.ql.x : c.ql.y;
-        const uint32_t qh_16 = c.qh >> (half_idx * 16u);
-        iq_dev::decode_iq3nl_shift_16_f16(ql_w, qh_16, c.dl, c.shift_flag, c.lut_bits, out);
+        const uint32_t ql_w     = (half_idx == 0u) ? c.ql.x : c.ql.y;
+        const uint32_t qh_16    = c.qh >> (half_idx * 16u);
+        const uint32_t lut_bits = iq_dev::iq3nl_lane_f16_bits();
+        iq_dev::decode_iq3nl_shift_16_f16(ql_w, qh_16, c.dl, c.shift_flag, lut_bits, out);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -173,6 +172,56 @@ struct TraitIQ3KSBase {
             acc = fmaf(dl, sum_qx, acc);
         }
         return acc;
+    }
+
+    // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface
+    using RawHdrFp8 = uint2;
+    using Raw16Fp8  = uint2;
+
+    __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return reinterpret_cast<const uint2*>(tile_ptr)[lane];
+    }
+
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
+        const RawHdrFp8& raw,
+        float w_scale) {
+        TileHeader h{};
+        h.d      = u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu)) * w_scale;
+        h.extra  = raw.x >> 16u;
+        h.scales = raw.y;
+        return h;
+    }
+
+    __device__ static __forceinline__ Raw16Fp8 prefetch_raw_16_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t half_idx = chunk16 & 1u;
+        const uint32_t idx      = sb * 32u + lane;
+        const uint32_t ql_w     = reinterpret_cast<const uint32_t*>(tile_ptr + kQlOffset)[idx * 2u + half_idx];
+        const uint32_t qh_w     = reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset)[idx];
+        return make_uint2(ql_w, qh_w);
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        float) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t qh_16    = raw.y >> ((chunk16 & 1u) * 16u);
+        const float    dl       = get_sb_dl(h, sb);
+        const uint32_t sh       = (h.extra >> (8u + sb)) & 1u;
+        const uint32_t lut_bits = iq_dev::iq3nl_lane_f32_bits();
+        return iq_dev::decode_iq3nl_shift_16_fp8_gfx12(raw.x, qh_16, dl, sh, lut_bits);
+#else
+        (void)raw; (void)h; (void)chunk16;
+        return make_uint4(0u, 0u, 0u, 0u);
+#endif
     }
 };
 

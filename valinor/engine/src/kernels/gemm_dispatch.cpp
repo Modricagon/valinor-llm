@@ -46,6 +46,46 @@ bool is_device_gfx12(int dev_id) noexcept {
     return is_g12;
 }
 
+uint32_t get_device_cu_count(int dev_id) noexcept {
+    if (dev_id < 0 || dev_id >= 64) {
+        return 0u;
+    }
+    static std::atomic<uint32_t> g_cu[64]{};
+    const uint32_t cached = g_cu[dev_id].load(std::memory_order_acquire);
+    if (cached != 0u) {
+        return cached;
+    }
+    hipDeviceProp_t prop{};
+    uint32_t cus = 0u;
+    if (hipGetDeviceProperties(&prop, dev_id) == hipSuccess && prop.multiProcessorCount > 0) {
+        cus = static_cast<uint32_t>(prop.multiProcessorCount);
+    }
+    g_cu[dev_id].store(cus, std::memory_order_release);
+    return cus;
+}
+
+void maybe_enable_qkvg_fp8_straggler_split(
+    detail::QkvgLaunchPack& pack,
+    uint32_t cu_count,
+    void* strag_scratch,
+    size_t strag_scratch_bytes) noexcept {
+    if (strag_scratch == nullptr || cu_count < 8u || pack.n_col_tiles < 8u) {
+        return;
+    }
+    const uint32_t grid_n      = (pack.T + 127u) >> 7u;
+    const uint32_t total_tiles = pack.total_pref128_tiles * grid_n;
+    const uint32_t rem         = total_tiles % cu_count;
+    if (rem == 0u || rem > (cu_count >> 1u)) {
+        return;
+    }
+    const size_t needed = static_cast<size_t>(rem) * 128u * 128u * sizeof(uint16_t);
+    if (needed > strag_scratch_bytes) {
+        return;
+    }
+    pack.fp8_straggler_buf   = static_cast<uint16_t*>(strag_scratch);
+    pack.fp8_split_base_tile = total_tiles - rem;
+}
+
 core::Status prepare_gfx12_act_fp8(
     const runtime::HipStream& stream,
     const void* x_f16,
@@ -1000,32 +1040,50 @@ core::Status gemm_multi_f16_in_f16_out(
                 x_fp8  = x_fp8_mut;
                 sx_tok = sx_tok_mut;
             }
+            const uint32_t cu_count = get_device_cu_count(stream.device_id());
+            void*          strag_ptr   = nullptr;
+            size_t         strag_bytes = 0u;
+            if (has_prequant) {
+                strag_ptr   = scratch;
+                strag_bytes = scratch_bytes;
+            } else if (scratch != nullptr) {
+                const size_t used = static_cast<size_t>(align_up_256_size(fp8_req));
+                if (scratch_bytes > used) {
+                    strag_ptr   = static_cast<uint8_t*>(scratch) + used;
+                    strag_bytes = scratch_bytes - used;
+                }
+            }
             for (uint32_t g = 0u; g < n_groups; ++g) {
                 const auto& grp = groups[g];
                 const auto* ops = detail::find_quant_ops(grp.quant);
-                if (grp.count == 1u) {
+                detail::QkvgLaunchPack sub{};
+                sub.n_mats      = grp.count;
+                sub.K           = K;
+                sub.n_col_tiles = pack.n_col_tiles;
+                sub.T           = T;
+                sub.split_k     = 1u;
+                uint32_t p64_off  = 0u;
+                uint32_t p128_off = 0u;
+                for (uint32_t j = 0u; j < grp.count; ++j) {
+                    const uint32_t m = grp.indices[j];
+                    auto& d          = sub.mats[j];
+                    d                = pack.mats[m];
+                    d.tile_offset    = p64_off;
+                    d.tile128_offset = p128_off;
+                    d.partials       = nullptr;
+                    p64_off         += (d.rows + 63u) / 64u;
+                    p128_off        += (d.rows + 127u) / 128u;
+                }
+                sub.total_pref_tiles    = p64_off;
+                sub.total_pref128_tiles = p128_off;
+                maybe_enable_qkvg_fp8_straggler_split(sub, cu_count, strag_ptr, strag_bytes);
+                if (grp.count == 1u && sub.fp8_straggler_buf == nullptr) {
                     const uint32_t m = grp.indices[0];
                     if (auto gst = ops->gemm_f16_gfx12_fp8(
                             stream, *weights[m], x_fp8, sx_tok, outs[m], T, false, false); !gst.ok()) {
                         return gst;
                     }
                 } else {
-                    detail::QkvgLaunchPack sub{};
-                    sub.n_mats      = grp.count;
-                    sub.K           = K;
-                    sub.n_col_tiles = pack.n_col_tiles;
-                    sub.T           = T;
-                    sub.split_k     = 1u;
-                    uint32_t p128_off = 0u;
-                    for (uint32_t j = 0u; j < grp.count; ++j) {
-                        const uint32_t m = grp.indices[j];
-                        auto& d          = sub.mats[j];
-                        d                = pack.mats[m];
-                        d.tile128_offset = p128_off;
-                        d.partials       = nullptr;
-                        p128_off        += (d.rows + 127u) / 128u;
-                    }
-                    sub.total_pref128_tiles = p128_off;
                     if (auto gst = ops->qkvg_f16_gfx12_fp8(stream, sub, x_fp8, sx_tok); !gst.ok()) {
                         return gst;
                     }

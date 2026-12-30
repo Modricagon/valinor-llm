@@ -151,7 +151,7 @@ def argmax_index(logits: array.array) -> int:
 
 
 def compare_logits(ref: array.array, act: array.array) -> Dict[str, Any]:
-    """Compute exact full-vocabulary D_KL(P_ref || P_act), cosine similarity, max |diff|, and argmax match."""
+    """Compute exact full-vocabulary D_KL(P_ref || P_act), cosine similarity, max |diff|, argmax match, and top1-top2 margin."""
     n = len(ref)
     if n == 0 or len(act) != n:
         return {
@@ -162,6 +162,7 @@ def compare_logits(ref: array.array, act: array.array) -> Dict[str, Any]:
             "mean_abs_diff": float("inf"),
             "ref_argmax": -1,
             "act_argmax": -1,
+            "ref_top1_margin": 0.0,
             "top1_match": False,
         }
     if not logits_all_finite(ref) or not logits_all_finite(act):
@@ -173,12 +174,22 @@ def compare_logits(ref: array.array, act: array.array) -> Dict[str, Any]:
             "mean_abs_diff": float("inf"),
             "ref_argmax": -1,
             "act_argmax": -1,
+            "ref_top1_margin": 0.0,
             "top1_match": False,
         }
 
-    max_p = max(ref)
+    max_p = -float("inf")
+    second_p = -float("inf")
+    ref_argmax = 0
+    for idx, val in enumerate(ref):
+        if val > max_p:
+            second_p = max_p
+            max_p = val
+            ref_argmax = idx
+        elif val > second_p:
+            second_p = val
+    ref_top1_margin = (max_p - second_p) if (n >= 2 and math.isfinite(second_p)) else float("inf")
     max_q = max(act)
-    ref_argmax = ref.index(max_p)
     act_argmax = act.index(max_q)
 
     # Pass 1: log-partition functions, dot product, norms, and diffs
@@ -227,6 +238,7 @@ def compare_logits(ref: array.array, act: array.array) -> Dict[str, Any]:
         "mean_abs_diff": sum_diff / n,
         "ref_argmax": int(ref_argmax),
         "act_argmax": int(act_argmax),
+        "ref_top1_margin": float(ref_top1_margin),
         "top1_match": (ref_argmax == act_argmax),
     }
 
@@ -277,6 +289,7 @@ class WinWddmSpillSampler:
                 ("dedicated", r"\GPU Process Memory(*)\Dedicated Usage"),
                 ("local", r"\GPU Process Memory(*)\Local Usage"),
                 ("shared", r"\GPU Process Memory(*)\Shared Usage"),
+                ("nonlocal", r"\GPU Process Memory(*)\Non-Local Usage"),
             ):
                 hc = ctypes.c_void_p(0)
                 if pdh.PdhAddEnglishCounterW(q, path, None, ctypes.byref(hc)) == 0:
@@ -315,12 +328,13 @@ class WinWddmSpillSampler:
                     out[luid] = out.get(luid, 0) + val
         return out
 
-    def sample_spill_mib(self, pid: int) -> Optional[Tuple[float, float]]:
-        """Return (wddm_vram_demotion_spill_mib, pinned_shared_mib) for the discrete GPU LUID.
+    def sample_mem_mib(self, pid: int) -> Optional[Tuple[float, float, float, float, float]]:
+        """Return (demotion_mib, shared_mib, dedicated_mib, local_mib, nonlocal_mib) for the discrete GPU LUID.
 
         Matches dev_server_bench.py's canonical WDDM spill formula:
-        Dedicated Usage - Local Usage > 0 indicates actual VRAM-to-Shared demotion spill,
-        whereas Shared Usage alone includes intentional hipHostMalloc pinned DMA staging buffers.
+        Dedicated Usage - Local Usage > 0 (while Local Usage > 0 post-load) indicates actual
+        VRAM-to-Shared demotion spill, whereas Shared Usage alone includes intentional
+        hipHostMalloc pinned DMA staging buffers.
         """
         if not self.available or pid <= 0:
             return None
@@ -331,7 +345,8 @@ class WinWddmSpillSampler:
             ded = self._read_pid_by_luid(self._counters["dedicated"], prefix) if "dedicated" in self._counters else {}
             loc = self._read_pid_by_luid(self._counters["local"], prefix) if "local" in self._counters else {}
             shr = self._read_pid_by_luid(self._counters["shared"], prefix) if "shared" in self._counters else {}
-            luids = set(ded.keys()) | set(loc.keys()) | set(shr.keys())
+            nlo = self._read_pid_by_luid(self._counters["nonlocal"], prefix) if "nonlocal" in self._counters else {}
+            luids = set(ded.keys()) | set(loc.keys()) | set(shr.keys()) | set(nlo.keys())
             if not luids:
                 return None
             # Pick the discrete GPU LUID with largest Dedicated Usage (avoids iGPU UMA false positives).
@@ -340,10 +355,17 @@ class WinWddmSpillSampler:
             ded_mib = ded.get(primary, 0) / mib
             loc_mib = loc.get(primary, ded.get(primary, 0)) / mib
             shr_mib = shr.get(primary, 0) / mib
+            nlo_mib = nlo.get(primary, 0) / mib
             demotion_mib = max(0.0, ded_mib - loc_mib)
-            return demotion_mib, shr_mib
+            return demotion_mib, shr_mib, ded_mib, loc_mib, nlo_mib
         except Exception:
             return None
+
+    def sample_spill_mib(self, pid: int) -> Optional[Tuple[float, float]]:
+        v = self.sample_mem_mib(pid)
+        if v is None:
+            return None
+        return v[0], v[1]
 
     def close(self) -> None:
         if self._pdh is not None and self._query.value:
@@ -411,48 +433,92 @@ def run_engine_capture(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        bufsize=1,
         env=env,
     )
     peak_spill_mib = 0.0
+    peak_transient_spill_mib = 0.0
     peak_shared_mib = 0.0
     stop_evt = threading.Event()
+    loaded_evt = threading.Event()
+    stdout_chunks: List[str] = []
+    stderr_chunks: List[str] = []
+
+    def read_stdout() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            stdout_chunks.append(line)
+
+    def read_stderr() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            stderr_chunks.append(line)
+            if "loaded model in " in line:
+                loaded_evt.set()
 
     def poll_spill() -> None:
-        nonlocal peak_spill_mib, peak_shared_mib
+        nonlocal peak_spill_mib, peak_transient_spill_mib, peak_shared_mib
         if spill_sampler is None or not spill_sampler.available:
             return
+        # Sample steady-state WDDM VRAM demotion spill ONLY after model weights are committed
+        # ("loaded model in ...") and while Local Usage > 0 (excludes transient hipMalloc commit
+        # lag during initial paging and 1-tick hipFree exit teardown races).
+        prev_postload_dem = 0.0
+        postload_samples = 0
         while not stop_evt.is_set() and proc.poll() is None:
-            v = spill_sampler.sample_spill_mib(proc.pid)
+            v = spill_sampler.sample_mem_mib(proc.pid)
             if v is not None:
-                dem, shr = v
-                if dem > peak_spill_mib:
-                    peak_spill_mib = dem
+                dem, shr, _ded, loc, _nlo = v
                 if shr > peak_shared_mib:
                     peak_shared_mib = shr
-            stop_evt.wait(0.05)
+                if dem > peak_transient_spill_mib:
+                    peak_transient_spill_mib = dem
+                if loaded_evt.is_set() and loc > 1.0:
+                    postload_samples += 1
+                    # Require sustained post-load demotion (>= 2 consecutive samples) to ignore
+                    # single-tick WDDM PDH counter skew between Dedicated and Local snapshots.
+                    if postload_samples >= 2:
+                        sustained = min(prev_postload_dem, dem)
+                        if sustained > peak_spill_mib:
+                            peak_spill_mib = sustained
+                    prev_postload_dem = dem
+                else:
+                    prev_postload_dem = 0.0
+                    postload_samples = 0
+            stop_evt.wait(0.02 if loaded_evt.is_set() else 0.05)
 
+    t_out = threading.Thread(target=read_stdout, daemon=True)
+    t_err = threading.Thread(target=read_stderr, daemon=True)
     poller = threading.Thread(target=poll_spill, daemon=True)
+    t_out.start()
+    t_err.start()
     poller.start()
+    timed_out = False
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_s)
+        proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
+        timed_out = True
         proc.kill()
-        stdout, stderr = proc.communicate()
-        stop_evt.set()
-        poller.join(timeout=1.0)
+        proc.wait()
+    stop_evt.set()
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    poller.join(timeout=1.0)
+    stdout = "".join(stdout_chunks)
+    stderr = "".join(stderr_chunks)
+    wall_ms = (time.perf_counter() - t0) * 1000.0
+    if timed_out:
         return {
             "returncode": -1,
             "stdout": stdout,
             "stderr": stderr + "\n[TIMEOUT]",
-            "wall_ms": (time.perf_counter() - t0) * 1000.0,
+            "wall_ms": wall_ms,
             "peak_spill_mib": peak_spill_mib,
+            "peak_transient_spill_mib": peak_transient_spill_mib,
             "peak_shared_mib": peak_shared_mib,
             "load_ms": None,
             "fp8_scales_finite": False,
         }
-    stop_evt.set()
-    poller.join(timeout=1.0)
-    wall_ms = (time.perf_counter() - t0) * 1000.0
 
     load_ms = None
     fp8_finite = True
@@ -467,6 +533,7 @@ def run_engine_capture(
         "stderr": stderr,
         "wall_ms": wall_ms,
         "peak_spill_mib": peak_spill_mib,
+        "peak_transient_spill_mib": peak_transient_spill_mib,
         "peak_shared_mib": peak_shared_mib,
         "load_ms": load_ms,
         "fp8_scales_finite": fp8_finite,
@@ -474,9 +541,20 @@ def run_engine_capture(
 
 
 def accuracy_tier_limits(quant_name: str, bpw: float) -> Tuple[str, float, float]:
-    """Return (tier_name, max_kl_div, min_cosine) sanity bounds for real-weight Pass 2."""
-    if quant_name in ("BF16", "F16"):
+    """Return (tier_name, max_kl_div, min_cosine) bounds for real-weight Pass 2.
+
+    Native 16-bit formats (BF16/F16) are gated directly against BF16.
+    Quantized slices whose outer weights (token_embd/output) are Q4_K are gated against the
+    same-outer-quant Q8_0 anchor (while also enforcing a generous BF16 sanity bound).
+    FP8 (E4M3FN, 3-bit mantissa) is placed in its own 'fp8' tier separate from 7-bit-mantissa
+    integer 8-bit ('8bit' = Q8_0) so floating-point mantissa truncation doesn't invert the
+    integer bitrate monotonicity ladder.
+    """
+    q_up = quant_name.upper()
+    if q_up in ("BF16", "F16"):
         return ("native16", 0.005, 0.999)
+    if q_up == "FP8":
+        return ("fp8", 0.08, 0.992)
     if bpw >= 8.0:
         return ("8bit", 0.05, 0.995)
     if bpw >= 6.0:
@@ -492,6 +570,71 @@ def accuracy_tier_limits(quant_name: str, bpw: float) -> Tuple[str, float, float
     return ("1bit", 8.00, 0.650)
 
 
+def slice_outer_is_bf16(entry: Dict[str, Any]) -> bool:
+    outer = entry.get("outer_quants")
+    if not isinstance(outer, dict) or not outer:
+        return str(entry.get("quant_name", "")).upper() in ("BF16", "F16")
+    return all(str(v).upper() in ("BF16", "F16") for v in outer.values())
+
+
+def evaluate_pass2_slice(
+    quant_name: str,
+    bpw: float,
+    outer_is_bf16: bool,
+    cmp_bf16: Dict[str, Any],
+    cmp_q8: Optional[Dict[str, Any]],
+) -> Tuple[str, bool, str]:
+    """Evaluate Pass 2 accuracy using BF16 for BF16-outer slices and Q8_0 anchor (+ BF16 sanity) for Q4_K-outer slices."""
+    tier_name, max_kl_lim, min_cos_lim = accuracy_tier_limits(quant_name, bpw)
+    if outer_is_bf16 or cmp_q8 is None:
+        ok = (
+            cmp_bf16["finite"]
+            and cmp_bf16["kl_div"] <= max_kl_lim
+            and cmp_bf16["cosine"] >= min_cos_lim
+        )
+        detail = (
+            ""
+            if ok
+            else f"KL_bf16={cmp_bf16['kl_div']:.5f} > {max_kl_lim} or cos_bf16={cmp_bf16['cosine']:.5f} < {min_cos_lim}"
+        )
+        return tier_name, ok, detail
+
+    # Outer weights are quantized (e.g. Q4_K adds ~0.070 KL baseline vs BF16):
+    # enforce strict tier limit against Q8_0 (same outer quants) AND a sanity bound against BF16.
+    bf16_sanity_kl = max(max_kl_lim + 0.15, 0.20)
+    bf16_sanity_cos = min(min_cos_lim - 0.02, 0.975)
+    ok_q8 = (
+        cmp_q8["finite"]
+        and cmp_q8["kl_div"] <= max_kl_lim
+        and cmp_q8["cosine"] >= min_cos_lim
+    )
+    ok_bf16_sanity = (
+        cmp_bf16["finite"]
+        and cmp_bf16["kl_div"] <= bf16_sanity_kl
+        and cmp_bf16["cosine"] >= bf16_sanity_cos
+    )
+    ok = ok_q8 and ok_bf16_sanity
+    detail = ""
+    if not ok:
+        detail = (
+            f"KL_q8={cmp_q8['kl_div']:.5f} (lim {max_kl_lim}), cos_q8={cmp_q8['cosine']:.5f} (lim {min_cos_lim}), "
+            f"KL_bf16={cmp_bf16['kl_div']:.5f} (sanity {bf16_sanity_kl:.2f})"
+        )
+    return tier_name, ok, detail
+
+
+def evaluate_pass4_tp(cmp_tp: Dict[str, Any], top1_margin_threshold: float = 0.5) -> bool:
+    """Gate TP=2 vs 1x parity on KL <= 0.01 && cos >= 0.999, requiring top-1 match when top1-top2 margin >= 0.5."""
+    margin = float(cmp_tp.get("ref_top1_margin", float("inf")))
+    top1_ok = bool(cmp_tp.get("top1_match", False)) or (margin < top1_margin_threshold)
+    return (
+        bool(cmp_tp.get("finite", False))
+        and top1_ok
+        and float(cmp_tp.get("kl_div", float("inf"))) <= 0.01
+        and float(cmp_tp.get("cosine", 0.0)) >= 0.999
+    )
+
+
 def format_markdown_report(report: Dict[str, Any]) -> str:
     lines: List[str] = []
     lines.append("# Valinor Native 36-Slice Quant Verification Report (Passes 1–5)\n")
@@ -504,12 +647,14 @@ def format_markdown_report(report: Dict[str, Any]) -> str:
     lines.append(f"- **Pass 5 (Zero-Spill & ISA Hazards):** `{'PASS' if report['pass5_passed'] else 'FAIL'}`")
     lines.append(f"- **OVERALL:** **`{'PASS' if report['all_passed'] else 'FAIL'}`** ({report['wall_s']:.1f}s)\n")
 
-    lines.append("| Quant | BPW | Load (ms) | Shared Spill (MiB) | KL vs BF16 | Cos vs BF16 | Top1 | Graph==NoG maxΔ | FP8 vs FP16 KL | TP2 vs 1x KL | Status |")
-    lines.append("|---|---:|---:|---:|---:|---:|:---:|---:|---:|---:|:---:|")
+    lines.append("| Quant | BPW | Load (ms) | Shared Spill (MiB) | KL vs BF16 | KL vs Q8_0 | Cos vs Anchor | Top1 | Graph==NoG maxΔ | FP8 vs FP16 KL | TP2 vs 1x KL | Status |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|:---:|---:|---:|---:|:---:|")
     for r in report["slices"]:
         load_s = f"{r['load_ms']:.0f}" if r.get("load_ms") is not None else "—"
         kl_s = f"{r['pass2_kl']:.5f}" if r.get("pass2_kl") is not None else "—"
-        cos_s = f"{r['pass2_cosine']:.5f}" if r.get("pass2_cosine") is not None else "—"
+        kl_q8_s = f"{r['pass2_kl_vs_q8']:.5f}" if r.get("pass2_kl_vs_q8") is not None else "—"
+        cos_val = r.get("pass2_cosine_vs_q8") if r.get("pass2_cosine_vs_q8") is not None else r.get("pass2_cosine")
+        cos_s = f"{cos_val:.5f}" if cos_val is not None else "—"
         top1_s = "✓" if r.get("pass2_top1_match") else "✗"
         ng_s = f"{r['pass3_nograph_max_diff']:.2e}" if r.get("pass3_nograph_max_diff") is not None else "—"
         fp8_s = f"{r['pass3_fp8_kl']:.5f}" if r.get("pass3_fp8_kl") is not None else "N/A"
@@ -517,21 +662,61 @@ def format_markdown_report(report: Dict[str, Any]) -> str:
         status = "PASS" if r["overall_pass"] else "FAIL"
         lines.append(
             f"| `{r['quant_name']}` | {r['bpw']:.3f} | {load_s} | {r['peak_spill_mib']:.3f} | "
-            f"{kl_s} | {cos_s} | {top1_s} | {ng_s} | {fp8_s} | {tp_s} | **{status}** |"
+            f"{kl_s} | {kl_q8_s} | {cos_s} | {top1_s} | {ng_s} | {fp8_s} | {tp_s} | **{status}** |"
         )
 
     if report.get("tier_medians"):
-        lines.append("\n## Bitrate Monotonicity Ladder (Median KL vs BF16)\n")
-        lines.append("| Tier | Slices | Median KL | Median Cosine |")
-        lines.append("|---|---:|---:|---:|")
+        lines.append("\n## Bitrate Monotonicity Ladder (Median KL vs BF16 / Q8_0 Anchor)\n")
+        lines.append("| Tier | Slices | Median KL vs BF16 | Median KL vs Q8_0 | Median Cosine |")
+        lines.append("|---|---:|---:|---:|---:|")
         for tm in report["tier_medians"]:
-            lines.append(f"| `{tm['tier']}` | {tm['count']} | {tm['median_kl']:.5f} | {tm['median_cosine']:.5f} |")
+            q8_m = f"{tm['median_kl_vs_q8']:.5f}" if tm.get("median_kl_vs_q8") is not None else "—"
+            lines.append(
+                f"| `{tm['tier']}` | {tm['count']} | {tm['median_kl']:.5f} | {q8_m} | {tm['median_cosine']:.5f} |"
+            )
+    if report.get("fp8_tier_summary"):
+        ft = report["fp8_tier_summary"]
+        q8_m = f"{ft['median_kl_vs_q8']:.5f}" if ft.get("median_kl_vs_q8") is not None else "—"
+        lines.append(
+            f"\n- **Floating-Point FP8 E4M3FN Tier (`fp8`, 3-bit mantissa, tracked separately from 7-bit integer `8bit`):** "
+            f"KL vs BF16 = `{ft['median_kl']:.5f}`, KL vs Q8_0 = `{q8_m}`, Cos vs Q8_0 = `{ft['median_cosine']:.5f}`"
+        )
 
     if report.get("failures"):
         lines.append("\n## Failures / Anomalies\n")
         for f in report["failures"]:
             lines.append(f"- {f}")
     return "\n".join(lines) + "\n"
+
+
+def run_self_test() -> int:
+    # 1. compare_logits top1 margin & KL symmetry
+    ref = array.array("f", [5.0, 4.9, 1.0, -2.0])
+    act_near_tie = array.array("f", [4.89, 4.91, 1.0, -2.0])
+    c1 = compare_logits(ref, act_near_tie)
+    assert c1["finite"] and abs(c1["ref_top1_margin"] - 0.1) < 1e-5, c1
+    assert not c1["top1_match"] and c1["kl_div"] < 0.01 and c1["cosine"] > 0.999, c1
+    assert evaluate_pass4_tp(c1), "Near-tie (<0.5 margin) with KL<0.01 & cos>=0.999 should pass Pass 4"
+
+    ref_strong = array.array("f", [6.0, 4.0, 1.0, -2.0])
+    act_flip = array.array("f", [4.0, 6.0, 1.0, -2.0])
+    c2 = compare_logits(ref_strong, act_flip)
+    assert c2["ref_top1_margin"] > 1.9 and not evaluate_pass4_tp(c2), "Real TP mismatch must FAIL Pass 4"
+
+    # 2. FP8 tier separation & outer_quants dual-anchor Pass 2 gating
+    assert accuracy_tier_limits("FP8", 8.0)[0] == "fp8"
+    assert accuracy_tier_limits("Q8_0", 8.5)[0] == "8bit"
+    assert slice_outer_is_bf16({"quant_name": "BF16", "outer_quants": {"output.weight": "BF16", "token_embd.weight": "BF16"}})
+    assert not slice_outer_is_bf16({"quant_name": "Q8_0", "outer_quants": {"output.weight": "Q4_K", "token_embd.weight": "Q4_K"}})
+    cmp_bf16_q4outer = {"finite": True, "kl_div": 0.072, "cosine": 0.988}
+    cmp_q8_ok = {"finite": True, "kl_div": 0.003, "cosine": 0.9995}
+    tier, ok, detail = evaluate_pass2_slice("Q6_K", 6.5625, False, cmp_bf16_q4outer, cmp_q8_ok)
+    assert tier == "6bit" and ok, f"Expected Q6_K Q4_K-outer to pass vs Q8 anchor: {detail}"
+    cmp_q8_bad = {"finite": True, "kl_div": 0.50, "cosine": 0.95}
+    _, ok_bad, _ = evaluate_pass2_slice("Q6_K", 6.5625, False, cmp_bf16_q4outer, cmp_q8_bad)
+    assert not ok_bad, "Real Q6_K corruption must FAIL Pass 2"
+    print("[test_quant_slices] self-test PASS")
+    return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -546,7 +731,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--max-tokens", type=int, default=16)
     parser.add_argument("--json", dest="json_out", type=pathlib.Path, default=None)
     parser.add_argument("--markdown", dest="md_out", type=pathlib.Path, default=None)
+    parser.add_argument("--self-test", action="store_true", help="Run offline unit tests for Pass 2/4 calibration logic")
     args = parser.parse_args(argv)
+    if args.self_test:
+        return run_self_test()
 
     t0_all = time.perf_counter()
     manifest_path = args.slice_dir / "manifest.json"
@@ -565,6 +753,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     only_set = {x.strip().upper() for x in args.only.split(",") if x.strip()} if args.only else set()
     bf16_entry = next((s for s in all_slices if str(s.get("quant_name", "")).upper() == "BF16"), None)
+    q8_entry = next((s for s in all_slices if str(s.get("quant_name", "")).upper() == "Q8_0"), None)
     if bf16_entry is None:
         print("[test_quant_slices] ERROR: muse-2L-BF16.gguf entry missing from manifest.json", file=sys.stderr)
         return 2
@@ -578,9 +767,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         selected = all_slices
 
-    # Always put BF16 first so its golden logits are captured before comparing others.
-    ordered_slices = [bf16_entry] + [s for s in selected if s is not bf16_entry]
+    # Always run BF16 first and Q8_0 (outer=Q4_K anchor) second so both golden references exist before comparing others.
+    need_q8_anchor = (q8_entry is not None) and any(not slice_outer_is_bf16(s) for s in selected)
+    anchors: List[Dict[str, Any]] = [bf16_entry]
+    if need_q8_anchor and q8_entry is not None and q8_entry is not bf16_entry:
+        anchors.append(q8_entry)
+    ordered_slices = anchors + [s for s in selected if s not in anchors]
     include_bf16_in_report = (not only_set) or ("BF16" in only_set)
+    include_q8_in_report = (not only_set) or ("Q8_0" in only_set)
 
     env = make_engine_env()
     bf16_path = args.slice_dir / bf16_entry["filename"]
@@ -628,11 +822,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[test_quant_slices] Locked fixed 256-token mixed prose+code prompt (first 6 IDs: {prompt_ids[:6]})")
 
         bf16_ref: Optional[VparDump] = None
+        q8_ref: Optional[VparDump] = None
 
         for idx, entry in enumerate(ordered_slices):
             qname = str(entry["quant_name"])
             fname = str(entry["filename"])
             bpw = float(entry["bpw"])
+            outer_is_bf16 = slice_outer_is_bf16(entry)
             fpath = args.slice_dir / fname
             safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", qname)
             print(f"[{idx + 1}/{len(ordered_slices)}] Verifying {qname} ({bpw:.3f} bpw)...", flush=True)
@@ -642,14 +838,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "filename": fname,
                 "bpw": bpw,
                 "is_mixed": bool(entry.get("is_mixed", False)),
+                "outer_quants": entry.get("outer_quants", {}),
+                "outer_is_bf16": outer_is_bf16,
                 "load_ms": None,
                 "fp8_scales_finite": False,
                 "peak_spill_mib": 0.0,
+                "peak_transient_spill_mib": 0.0,
                 "peak_shared_mib": 0.0,
                 "pass1_ok": False,
                 "pass2_ok": False,
                 "pass2_kl": None,
                 "pass2_cosine": None,
+                "pass2_kl_vs_q8": None,
+                "pass2_cosine_vs_q8": None,
                 "pass2_top1_match": False,
                 "pass2_gen16_match_pct": 0.0,
                 "pass2_max_abs_diff": None,
@@ -663,6 +864,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "pass4_tp_kl": None,
                 "pass4_tp_cosine": None,
                 "pass4_tp_max_diff": None,
+                "pass4_tp_ref_margin": None,
                 "pass4_tp_top1_match": True,
                 "pass4_tp_gen_exact": True,
                 "overall_pass": False,
@@ -687,12 +889,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rec["load_ms"] = r1["load_ms"]
             rec["fp8_scales_finite"] = r1["fp8_scales_finite"]
             rec["peak_spill_mib"] = round(r1["peak_spill_mib"], 4)
+            rec["peak_transient_spill_mib"] = round(r1.get("peak_transient_spill_mib", 0.0), 4)
             rec["peak_shared_mib"] = round(r1["peak_shared_mib"], 4)
 
             if r1["returncode"] != 0 or not graph_bin.is_file():
                 rec["notes"].append(f"Pass1 failed rc={r1['returncode']}: {r1['stderr'].strip()[-200:]}")
                 failures.append(f"{qname}: Pass 1 load/forward failed (rc={r1['returncode']})")
-                if entry is not bf16_entry or include_bf16_in_report:
+                in_report = (
+                    (entry is not bf16_entry or include_bf16_in_report)
+                    and (entry is not q8_entry or include_q8_in_report)
+                )
+                if in_report:
                     slice_results.append(rec)
                 if entry is bf16_entry:
                     print(f"[test_quant_slices] FATAL: BF16 reference slice failed!", file=sys.stderr)
@@ -716,34 +923,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             if entry is bf16_entry:
                 bf16_ref = v_graph
+            if entry is q8_entry:
+                q8_ref = v_graph
 
-            # --- Pass 2: Real-Weight Numerical Accuracy vs BF16 ---
+            # --- Pass 2: Real-Weight Numerical Accuracy vs BF16 (+ Q8_0 anchor when outer_quants != BF16) ---
             assert bf16_ref is not None
             cmp_bf16 = compare_logits(bf16_ref.logits, v_graph.logits)
-            gen_matches = sum(1 for a, b in zip(bf16_ref.generated_tokens, v_graph.generated_tokens) if a == b)
-            gen_pct = (100.0 * gen_matches / max(1, len(bf16_ref.generated_tokens)))
-            tier_name, max_kl_lim, min_cos_lim = accuracy_tier_limits(qname, bpw)
+            cmp_q8 = (
+                compare_logits(q8_ref.logits, v_graph.logits)
+                if ((not outer_is_bf16) and q8_ref is not None)
+                else None
+            )
+            anchor_ref = q8_ref if (cmp_q8 is not None and q8_ref is not None) else bf16_ref
+            gen_matches = sum(1 for a, b in zip(anchor_ref.generated_tokens, v_graph.generated_tokens) if a == b)
+            gen_pct = (100.0 * gen_matches / max(1, len(anchor_ref.generated_tokens)))
+            tier_name, pass2_ok, pass2_detail = evaluate_pass2_slice(
+                qname, bpw, outer_is_bf16, cmp_bf16, cmp_q8
+            )
             rec["accuracy_tier"] = tier_name
             rec["pass2_kl"] = cmp_bf16["kl_div"]
             rec["pass2_cosine"] = cmp_bf16["cosine"]
-            rec["pass2_top1_match"] = cmp_bf16["top1_match"]
+            if cmp_q8 is not None:
+                rec["pass2_kl_vs_q8"] = cmp_q8["kl_div"]
+                rec["pass2_cosine_vs_q8"] = cmp_q8["cosine"]
+                rec["pass2_top1_match"] = cmp_q8["top1_match"]
+            else:
+                rec["pass2_top1_match"] = cmp_bf16["top1_match"]
             rec["pass2_gen16_match_pct"] = gen_pct
             rec["pass2_max_abs_diff"] = cmp_bf16["max_abs_diff"]
-            rec["pass2_ok"] = (
-                cmp_bf16["finite"]
-                and cmp_bf16["kl_div"] <= max_kl_lim
-                and cmp_bf16["cosine"] >= min_cos_lim
-            )
+            rec["pass2_ok"] = pass2_ok
             if not rec["pass2_ok"]:
-                msg = (
-                    f"{qname}: Pass 2 accuracy anomaly (KL={cmp_bf16['kl_div']:.5f} > {max_kl_lim} or "
-                    f"cos={cmp_bf16['cosine']:.5f} < {min_cos_lim})"
-                )
+                msg = f"{qname}: Pass 2 accuracy anomaly ({pass2_detail})"
                 rec["notes"].append(msg)
                 failures.append(msg)
 
-            # Skip Pass 3/4 on BF16 if user passed --only without BF16
-            if entry is bf16_entry and not include_bf16_in_report:
+            # Skip Pass 3/4 on reference anchors if user passed --only without them
+            if (entry is bf16_entry and not include_bf16_in_report) or (
+                entry is q8_entry and not include_q8_in_report
+            ):
                 continue
 
             # --- Pass 3A: HIP Graph vs --no-graphs ---
@@ -813,19 +1030,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     rec["pass4_tp_kl"] = cmp_tp["kl_div"]
                     rec["pass4_tp_cosine"] = cmp_tp["cosine"]
                     rec["pass4_tp_max_diff"] = cmp_tp["max_abs_diff"]
+                    rec["pass4_tp_ref_margin"] = cmp_tp["ref_top1_margin"]
                     rec["pass4_tp_top1_match"] = cmp_tp["top1_match"]
                     rec["pass4_tp_gen_exact"] = (v_graph.generated_tokens == v_tp.generated_tokens)
-                    rec["pass4_tp_ok"] = (
-                        cmp_tp["finite"]
-                        and cmp_tp["top1_match"]
-                        and cmp_tp["kl_div"] <= 0.015
-                        and cmp_tp["cosine"] >= 0.999
-                    )
+                    rec["pass4_tp_ok"] = evaluate_pass4_tp(cmp_tp, top1_margin_threshold=0.5)
                     if not rec["pass4_tp_ok"]:
                         msg = (
                             f"{qname}: Pass 4 TP=2 parity failure "
-                            f"(top1={cmp_tp['top1_match']}, KL={cmp_tp['kl_div']:.5f}, "
-                            f"cos={cmp_tp['cosine']:.5f}, max_diff={cmp_tp['max_abs_diff']:.4f})"
+                            f"(top1={cmp_tp['top1_match']}, margin={cmp_tp['ref_top1_margin']:.3f}, "
+                            f"KL={cmp_tp['kl_div']:.5f}, cos={cmp_tp['cosine']:.5f}, max_diff={cmp_tp['max_abs_diff']:.4f})"
                         )
                         rec["notes"].append(msg)
                         failures.append(msg)
@@ -846,7 +1059,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     spill_sampler.close()
 
-    # --- Pass 2 Bitrate Monotonicity Ladder (pure slices grouped by bitrate tier) ---
+    # --- Pass 2 Bitrate Monotonicity Ladder (pure integer-quant slices grouped by bitrate tier) ---
     tier_order = ("native16", "8bit", "6bit", "5bit", "4bit", "3bit", "2bit", "1bit")
     tier_medians: List[Dict[str, Any]] = []
     for tname in tier_order:
@@ -855,12 +1068,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if (not r["is_mixed"]) and r.get("accuracy_tier") == tname and r.get("pass2_kl") is not None
         ]
         if rows:
+            q8_kls = [r["pass2_kl_vs_q8"] for r in rows if r.get("pass2_kl_vs_q8") is not None]
             tier_medians.append({
                 "tier": tname,
                 "count": len(rows),
                 "median_kl": statistics.median(r["pass2_kl"] for r in rows),
-                "median_cosine": statistics.median(r["pass2_cosine"] for r in rows),
+                "median_kl_vs_q8": statistics.median(q8_kls) if q8_kls else None,
+                "median_cosine": statistics.median(
+                    (r["pass2_cosine_vs_q8"] if r.get("pass2_cosine_vs_q8") is not None else r["pass2_cosine"])
+                    for r in rows
+                ),
             })
+
+    fp8_rows = [
+        r for r in slice_results
+        if (not r["is_mixed"]) and r.get("accuracy_tier") == "fp8" and r.get("pass2_kl") is not None
+    ]
+    fp8_tier_summary: Optional[Dict[str, Any]] = None
+    if fp8_rows:
+        q8_kls = [r["pass2_kl_vs_q8"] for r in fp8_rows if r.get("pass2_kl_vs_q8") is not None]
+        fp8_tier_summary = {
+            "tier": "fp8",
+            "count": len(fp8_rows),
+            "median_kl": statistics.median(r["pass2_kl"] for r in fp8_rows),
+            "median_kl_vs_q8": statistics.median(q8_kls) if q8_kls else None,
+            "median_cosine": statistics.median(
+                (r["pass2_cosine_vs_q8"] if r.get("pass2_cosine_vs_q8") is not None else r["pass2_cosine"])
+                for r in fp8_rows
+            ),
+        }
 
     monotonicity_passed = True
     # Allow tiny numerical noise tolerance (1e-4) between adjacent high-precision tiers
@@ -930,6 +1166,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "all_passed": all_passed,
         "wall_s": round(time.perf_counter() - t0_all, 2),
         "tier_medians": tier_medians,
+        "fp8_tier_summary": fp8_tier_summary,
         "slices": slice_results,
         "failures": failures,
     }

@@ -19,8 +19,8 @@ struct TraitMXFP4 {
     };
 
     struct Chunk32 {
-        uint4 qs;
-        float d_half;
+        uint4    qs;
+        _Float16 d_half_x8; // 8 * 2^(e - 128) in exact binary16 for e in [101..140]
     };
 
     __device__ static __forceinline__ float e8m0_to_f32_half_dev(uint8_t e) {
@@ -32,18 +32,19 @@ struct TraitMXFP4 {
         return out;
     }
 
-    // Register-only OCP E2M1 (doubled) LUT via v_perm_b32 — ZERO LDS, ZERO scratch spill!
-    // Magnitudes for idx 0..7: {0, 1, 2, 3, 4, 6, 8, 12}; bit 3 is sign.
-    __device__ static __forceinline__ float fp4_e2m1_doubled_dev(uint32_t nibble) {
-        const uint32_t idx = nibble & 7u;
-#if defined(__HIP_DEVICE_COMPILE__)
-        const uint32_t mag = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, idx) & 0xFFu;
-#else
-        static constexpr uint8_t kMag[8] = {0u, 1u, 2u, 3u, 4u, 6u, 8u, 12u};
-        const uint32_t mag = kMag[idx];
-#endif
-        const int32_t sv = ((nibble & 8u) != 0u) ? -static_cast<int32_t>(mag) : static_cast<int32_t>(mag);
-        return static_cast<float>(sv);
+    __device__ static __forceinline__ _Float16 e8m0_to_f16_half_x8_dev(uint8_t e) {
+        const uint32_t eu = static_cast<uint32_t>(e);
+        uint16_t b16 = 0u;
+        if (eu >= 111u && eu <= 140u) {
+            b16 = static_cast<uint16_t>((eu - 110u) << 10u);
+        } else if (eu >= 101u && eu < 111u) {
+            b16 = static_cast<uint16_t>(1u << (eu - 101u));
+        } else if (eu > 140u && eu < 255u) {
+            b16 = 0x7BFFu; // clamp to max finite FP16
+        }
+        _Float16 out{};
+        __builtin_memcpy(&out, &b16, 2u);
+        return out;
     }
 
     __device__ static __forceinline__ TileHeader load_header(
@@ -62,12 +63,17 @@ struct TraitMXFP4 {
         return h;
     }
 
-    __device__ static __forceinline__ float get_sb_scale_half(
+    __device__ static __forceinline__ uint8_t get_sb_exp(
         const TileHeader& h,
         uint32_t sb) {
         const uint32_t w = (sb < 4u) ? h.e_u2.x : h.e_u2.y;
-        const uint8_t  e = static_cast<uint8_t>((w >> ((sb & 3u) * 8u)) & 0xFFu);
-        return e8m0_to_f32_half_dev(e);
+        return static_cast<uint8_t>((w >> ((sb & 3u) * 8u)) & 0xFFu);
+    }
+
+    __device__ static __forceinline__ float get_sb_scale_half(
+        const TileHeader& h,
+        uint32_t sb) {
+        return e8m0_to_f32_half_dev(get_sb_exp(h, sb));
     }
 
     __device__ static __forceinline__ Chunk32 load_chunk32(
@@ -77,8 +83,8 @@ struct TraitMXFP4 {
         uint32_t sb) {
         Chunk32 c{};
         const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
-        c.qs     = payload[sb * 32u + lane];
-        c.d_half = get_sb_scale_half(h, sb);
+        c.qs        = payload[sb * 32u + lane];
+        c.d_half_x8 = e8m0_to_f16_half_x8_dev(get_sb_exp(h, sb));
         return c;
     }
 
@@ -89,20 +95,9 @@ struct TraitMXFP4 {
         uint32_t sb) {
         Chunk32 c{};
         const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
-        c.qs     = load_u4_nt_dev(payload + sb * 32u + lane);
-        c.d_half = get_sb_scale_half(h, sb);
+        c.qs        = load_u4_nt_dev(payload + sb * 32u + lane);
+        c.d_half_x8 = e8m0_to_f16_half_x8_dev(get_sb_exp(h, sb));
         return c;
-    }
-
-    __device__ static __forceinline__ void decode_u32_8_f16(
-        uint32_t w,
-        float d_half,
-        _Float16* out8) {
-        #pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            const float qv = fp4_e2m1_doubled_dev((w >> (4u * i)) & 0x0Fu);
-            out8[i] = static_cast<_Float16>(qv * d_half);
-        }
     }
 
     __device__ static __forceinline__ void decode_half16_f16(
@@ -111,8 +106,8 @@ struct TraitMXFP4 {
         _Float16 out[16]) {
         const uint32_t w0 = (half_idx == 0u) ? c.qs.x : c.qs.z;
         const uint32_t w1 = (half_idx == 0u) ? c.qs.y : c.qs.w;
-        decode_u32_8_f16(w0, c.d_half, out);
-        decode_u32_8_f16(w1, c.d_half, out + 8u);
+        decode_fp4_e2m1_u32_8_f16<true>(w0, c.d_half_x8, out);
+        decode_fp4_e2m1_u32_8_f16<true>(w1, c.d_half_x8, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -125,9 +120,9 @@ struct TraitMXFP4 {
         const uint32_t half_idx = chunk16 & 1u;
         const auto* payload_u2  = reinterpret_cast<const uint2*>(tile_ptr + kHeaderBytes);
         const uint2    q        = payload_u2[(sb * 32u + lane) * 2u + half_idx];
-        const float    d_half   = get_sb_scale_half(h, sb);
-        decode_u32_8_f16(q.x, d_half, out);
-        decode_u32_8_f16(q.y, d_half, out + 8u);
+        const _Float16 dh_x8    = e8m0_to_f16_half_x8_dev(get_sb_exp(h, sb));
+        decode_fp4_e2m1_u32_8_f16<true>(q.x, dh_x8, out);
+        decode_fp4_e2m1_u32_8_f16<true>(q.y, dh_x8, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f32(
@@ -141,10 +136,14 @@ struct TraitMXFP4 {
         const auto* payload_u2  = reinterpret_cast<const uint2*>(tile_ptr + kHeaderBytes);
         const uint2    q        = payload_u2[(sb * 32u + lane) * 2u + half_idx];
         const float    d_half   = get_sb_scale_half(h, sb);
+        const _Float16 kOne     = static_cast<_Float16>(1.0f);
+        _Float16 q0[8], q1[8];
+        decode_fp4_e2m1_u32_8_f16<false>(q.x, kOne, q0);
+        decode_fp4_e2m1_u32_8_f16<false>(q.y, kOne, q1);
         #pragma unroll
         for (uint32_t i = 0; i < 8u; ++i) {
-            out[i]      = fp4_e2m1_doubled_dev((q.x >> (4u * i)) & 0x0Fu) * d_half;
-            out[i + 8u] = fp4_e2m1_doubled_dev((q.y >> (4u * i)) & 0x0Fu) * d_half;
+            out[i]      = static_cast<float>(q0[i]) * d_half;
+            out[i + 8u] = static_cast<float>(q1[i]) * d_half;
         }
     }
 
@@ -154,24 +153,25 @@ struct TraitMXFP4 {
         const _Float16* __restrict__ x_f16,
         uint32_t K,
         uint32_t k_tile_base) {
-        const TileHeader h = load_header(tile_ptr, lane);
+        const TileHeader h = load_header_nt(tile_ptr, lane);
         const auto* payload = reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes);
+        const _Float16 kOne = static_cast<_Float16>(1.0f);
         float acc = 0.0f;
         #pragma unroll 1
         for (uint32_t sb = 0; sb < 8u; ++sb) {
-            const uint4 qs     = payload[sb * 32u + lane];
+            const uint4 qs     = load_u4_nt_dev(payload + sb * 32u + lane);
             const float d_half = get_sb_scale_half(h, sb);
             const uint32_t words[4] = {qs.x, qs.y, qs.z, qs.w};
             float sum_qx = 0.0f;
             #pragma unroll
             for (uint32_t w = 0; w < 4u; ++w) {
+                _Float16 qh[8];
+                decode_fp4_e2m1_u32_8_f16<false>(words[w], kOne, qh);
                 float xv[8];
                 load_x8_f32(x_f16, K, k_tile_base + sb * 32u + w * 8u, xv);
-                const uint32_t pack = words[w];
                 #pragma unroll
                 for (uint32_t i = 0; i < 8u; ++i) {
-                    const float qv = fp4_e2m1_doubled_dev((pack >> (4u * i)) & 0x0Fu);
-                    sum_qx = fmaf(qv, xv[i], sum_qx);
+                    sum_qx = fmaf(static_cast<float>(qh[i]), xv[i], sum_qx);
                 }
             }
             acc = fmaf(d_half, sum_qx, acc);
@@ -180,7 +180,6 @@ struct TraitMXFP4 {
     }
 
     // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface
-    // Note: OCP E2M1 (1 mantissa bit) -> OCP E4M3FN (3 mantissa bits) is 100% lossless on weights!
     using RawHdrFp8 = uint2;
     using Raw16Fp8  = uint2;
 
@@ -215,25 +214,8 @@ struct TraitMXFP4 {
         float w_scale) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
         const float dh = get_sb_scale_half(h, chunk16 >> 1u) * w_scale;
-        auto pack8 = [&](uint32_t w) __attribute__((always_inline)) -> uint2 {
-            const float f0 = fp4_e2m1_doubled_dev((w >>  0u) & 0x0Fu) * dh;
-            const float f1 = fp4_e2m1_doubled_dev((w >>  4u) & 0x0Fu) * dh;
-            const float f2 = fp4_e2m1_doubled_dev((w >>  8u) & 0x0Fu) * dh;
-            const float f3 = fp4_e2m1_doubled_dev((w >> 12u) & 0x0Fu) * dh;
-            const float f4 = fp4_e2m1_doubled_dev((w >> 16u) & 0x0Fu) * dh;
-            const float f5 = fp4_e2m1_doubled_dev((w >> 20u) & 0x0Fu) * dh;
-            const float f6 = fp4_e2m1_doubled_dev((w >> 24u) & 0x0Fu) * dh;
-            const float f7 = fp4_e2m1_doubled_dev((w >> 28u) & 0x0Fu) * dh;
-            uint32_t p0 = 0u;
-            uint32_t p1 = 0u;
-            p0 = cvt_pk_fp8_f32_gfx12<false>(f0, f1, p0);
-            p0 = cvt_pk_fp8_f32_gfx12<true>(f2, f3, p0);
-            p1 = cvt_pk_fp8_f32_gfx12<false>(f4, f5, p1);
-            p1 = cvt_pk_fp8_f32_gfx12<true>(f6, f7, p1);
-            return make_uint2(p0, p1);
-        };
-        const uint2 lo = pack8(raw.x);
-        const uint2 hi = pack8(raw.y);
+        const uint2 lo = decode_fp4_e2m1_u32_8_fp8_gfx12(raw.x, dh);
+        const uint2 hi = decode_fp4_e2m1_u32_8_fp8_gfx12(raw.y, dh);
         return make_uint4(lo.x, lo.y, hi.x, hi.y);
 #else
         (void)raw; (void)h; (void)chunk16; (void)w_scale;

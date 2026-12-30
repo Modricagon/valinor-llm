@@ -54,6 +54,49 @@ __global__ void k_paged_fa2_merge(
     const float m_global = wave32_max((ls_lane > 0.0f) ? ms_lane : -INFINITY);
     const float w_lane   = (ls_lane > 0.0f) ? expf(ms_lane - m_global) : 0.0f;
     const float l_global = wave32_sum(ls_lane * w_lane);
+    const float inv_l    = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+
+    // Fast 128-bit vectorized path for head_dim == 128 (4x fewer memory transactions!)
+    if (n_sub == 4u) {
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const uint32_t d4 = lane * 4u;
+        for (uint32_t s = 0u; s < num_splits; ++s) {
+            const float w = __shfl(w_lane, static_cast<int>(s));
+            if (w == 0.0f) {
+                continue;
+            }
+            const float* src = scratch_f32 + (base_slot + s) * slot_stride;
+            const float4 v   = *reinterpret_cast<const float4*>(src + 4u + d4);
+            acc.x = fmaf(v.x, w, acc.x);
+            acc.y = fmaf(v.y, w, acc.y);
+            acc.z = fmaf(v.z, w, acc.z);
+            acc.w = fmaf(v.w, w, acc.w);
+        }
+        float v0 = acc.x * inv_l;
+        float v1 = acc.y * inv_l;
+        float v2 = acc.z * inv_l;
+        float v3 = acc.w * inv_l;
+        if (gate_f16 != nullptr) {
+            const uint2 g_raw = *reinterpret_cast<const uint2*>(gate_f16 + q_off + d4);
+            v0 *= merge_sigmoid_dev(kv_u16_f16_to_f32(static_cast<uint16_t>(g_raw.x & 0xFFFFu)));
+            v1 *= merge_sigmoid_dev(kv_u16_f16_to_f32(static_cast<uint16_t>(g_raw.x >> 16u)));
+            v2 *= merge_sigmoid_dev(kv_u16_f16_to_f32(static_cast<uint16_t>(g_raw.y & 0xFFFFu)));
+            v3 *= merge_sigmoid_dev(kv_u16_f16_to_f32(static_cast<uint16_t>(g_raw.y >> 16u)));
+        }
+        if (out_f16 != nullptr) {
+            const uint16_t h0 = kv_f32_to_u16_f16(v0);
+            const uint16_t h1 = kv_f32_to_u16_f16(v1);
+            const uint16_t h2 = kv_f32_to_u16_f16(v2);
+            const uint16_t h3 = kv_f32_to_u16_f16(v3);
+            *reinterpret_cast<uint2*>(out_f16 + q_off + d4) = make_uint2(
+                static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16u),
+                static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16u));
+        }
+        if (out_f32 != nullptr) {
+            *reinterpret_cast<float4*>(out_f32 + q_off + d4) = make_float4(v0, v1, v2, v3);
+        }
+        return;
+    }
 
     float o_acc[kMergeMaxSub];
     #pragma unroll
@@ -67,23 +110,15 @@ __global__ void k_paged_fa2_merge(
             continue;
         }
         const float* src = scratch_f32 + (base_slot + s) * slot_stride;
-        if (n_sub == 4u) {
-            o_acc[0] = fmaf(src[4u + lane], w, o_acc[0]);
-            o_acc[1] = fmaf(src[4u + 32u + lane], w, o_acc[1]);
-            o_acc[2] = fmaf(src[4u + 64u + lane], w, o_acc[2]);
-            o_acc[3] = fmaf(src[4u + 96u + lane], w, o_acc[3]);
-        } else {
-            #pragma unroll
-            for (uint32_t sb = 0u; sb < kMergeMaxSub; ++sb) {
-                if (sb < n_sub) {
-                    const uint32_t d = (sb << 5u) + lane;
-                    o_acc[sb] = fmaf(src[4u + d], w, o_acc[sb]);
-                }
+        #pragma unroll
+        for (uint32_t sb = 0u; sb < kMergeMaxSub; ++sb) {
+            if (sb < n_sub) {
+                const uint32_t d = (sb << 5u) + lane;
+                o_acc[sb] = fmaf(src[4u + d], w, o_acc[sb]);
             }
         }
     }
 
-    const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
     #pragma unroll
     for (uint32_t sb = 0u; sb < kMergeMaxSub; ++sb) {
         if (sb < n_sub) {

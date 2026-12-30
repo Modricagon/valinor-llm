@@ -16,6 +16,7 @@ struct TraitIQ1S {
     static constexpr uint32_t kQhOffset     = 128u + 1024u;
     static constexpr uint32_t kPayloadBytes = 1536u;
     static constexpr uint32_t kTileBytes    = 1664u;
+    static constexpr uint32_t kLutBytes     = sizeof(iq_dev::kDevGridIq1S); // 4 KiB LDS LUT (0 extra LDS!)
 
     struct TileHeader {
         float d;
@@ -24,9 +25,15 @@ struct TraitIQ1S {
     struct Chunk32 {
         uint32_t qs4;
         uint32_t qh16;
-        float    dl;
-        float    bias; // dl * (delta - 1.0f)
+        float    d; // defer scale/bias unpack to decode so load_chunk32_nt never stalls on qh16
     };
+
+    __device__ static __forceinline__ void load_lut_lds(
+        uint32_t* __restrict__ lds_lut,
+        uint32_t tid,
+        uint32_t n_threads) {
+        coop_load_lut_u4_lds(lds_lut, iq_dev::kDevGridIq1S, kLutBytes, tid, n_threads);
+    }
 
     __device__ static __forceinline__ TileHeader load_header(
         const uint8_t* __restrict__ tile_ptr,
@@ -44,6 +51,11 @@ struct TraitIQ1S {
         return h;
     }
 
+    __device__ static __forceinline__ void chunk_dl_bias(const Chunk32& c, float& dl, float& bias) {
+        dl   = c.d * static_cast<float>(2u * ((c.qh16 >> 12u) & 7u) + 1u);
+        bias = dl * ((c.qh16 & 0x8000u) ? -1.125f : -0.875f);
+    }
+
     __device__ static __forceinline__ Chunk32 load_chunk32(
         const uint8_t* __restrict__ tile_ptr,
         const TileHeader& h,
@@ -53,8 +65,7 @@ struct TraitIQ1S {
         const uint32_t idx = sb * 32u + lane;
         c.qs4  = reinterpret_cast<const uint32_t*>(tile_ptr + kQsOffset)[idx];
         c.qh16 = static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(tile_ptr + kQhOffset)[idx]);
-        c.dl   = h.d * static_cast<float>(2u * ((c.qh16 >> 12u) & 7u) + 1u);
-        c.bias = c.dl * ((c.qh16 & 0x8000u) ? -1.125f : -0.875f);
+        c.d    = h.d;
         return c;
     }
 
@@ -66,9 +77,9 @@ struct TraitIQ1S {
         Chunk32 c{};
         const uint32_t idx = sb * 32u + lane;
         c.qs4  = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr + kQsOffset) + idx);
-        c.qh16 = static_cast<uint32_t>(load_u16_nt_dev(reinterpret_cast<const uint16_t*>(tile_ptr + kQhOffset) + idx));
-        c.dl   = h.d * static_cast<float>(2u * ((c.qh16 >> 12u) & 7u) + 1u);
-        c.bias = c.dl * ((c.qh16 & 0x8000u) ? -1.125f : -0.875f);
+        // 512B qh slab (64B/sb): L1-cached so adjacent sb pairs share each 128B cache line.
+        c.qh16 = static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(tile_ptr + kQhOffset)[idx]);
+        c.d    = h.d;
         return c;
     }
 
@@ -85,12 +96,32 @@ struct TraitIQ1S {
         const Chunk32& c,
         uint32_t half_idx,
         _Float16 out[16]) {
+        float dl = 0.0f, bias = 0.0f;
+        chunk_dl_bias(c, dl, bias);
         const uint32_t l0 = half_idx * 2u;
         const uint32_t l1 = l0 + 1u;
         const uint32_t i0 = ((c.qs4 >> (8u * l0)) & 0xFFu) | (((c.qh16 >> (3u * l0)) & 7u) << 8u);
         const uint32_t i1 = ((c.qs4 >> (8u * l1)) & 0xFFu) | (((c.qh16 >> (3u * l1)) & 7u) << 8u);
-        decode_8_f16(i0, c.dl, c.bias, out);
-        decode_8_f16(i1, c.dl, c.bias, out + 8u);
+        decode_8_f16(i0, dl, bias, out);
+        decode_8_f16(i1, dl, bias, out + 8u);
+    }
+
+    __device__ static __forceinline__ void decode_half16_f16_lds(
+        const Chunk32& c,
+        uint32_t half_idx,
+        const uint32_t* __restrict__ lds_lut,
+        _Float16 out[16]) {
+        const auto*    lut_u16 = reinterpret_cast<const uint16_t*>(lds_lut);
+        const uint32_t l0 = half_idx * 2u;
+        const uint32_t l1 = l0 + 1u;
+        const uint32_t i0 = ((c.qs4 >> (8u * l0)) & 0xFFu) | (((c.qh16 >> (3u * l0)) & 7u) << 8u);
+        const uint32_t i1 = ((c.qs4 >> (8u * l1)) & 0xFFu) | (((c.qh16 >> (3u * l1)) & 7u) << 8u);
+        const uint32_t p0 = static_cast<uint32_t>(lut_u16[i0 & 2047u]);
+        const uint32_t p1 = static_cast<uint32_t>(lut_u16[i1 & 2047u]);
+        float dl = 0.0f, bias = 0.0f;
+        chunk_dl_bias(c, dl, bias);
+        decode_u16_2bit_8_f16(p0, dl, bias, out);
+        decode_u16_2bit_8_f16(p1, dl, bias, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -110,6 +141,8 @@ struct TraitIQ1S {
         uint32_t chunk16,
         float out[16]) {
         const Chunk32  c        = load_chunk32(tile_ptr, h, lane, chunk16 >> 1u);
+        float dl = 0.0f, bias = 0.0f;
+        chunk_dl_bias(c, dl, bias);
         const uint32_t half_idx = chunk16 & 1u;
         #pragma unroll
         for (uint32_t sub = 0u; sub < 2u; ++sub) {
@@ -119,9 +152,48 @@ struct TraitIQ1S {
             #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
                 const float u = static_cast<float>((packed >> (2u * j)) & 3u);
-                out[sub * 8u + j] = fmaf(u, c.dl, c.bias);
+                out[sub * 8u + j] = fmaf(u, dl, bias);
             }
         }
+    }
+
+    __device__ static __forceinline__ float dot_tile_t1_lds(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        const _Float16* __restrict__ x_f16,
+        uint32_t K,
+        uint32_t k_tile_base,
+        const uint32_t* __restrict__ lds_lut) {
+        const TileHeader h = load_header_nt(tile_ptr, lane);
+        const auto* qs_slab = reinterpret_cast<const uint32_t*>(tile_ptr + kQsOffset);
+        const auto* qh_slab = reinterpret_cast<const uint16_t*>(tile_ptr + kQhOffset);
+        const auto* lut_u16 = reinterpret_cast<const uint16_t*>(lds_lut);
+        float acc = 0.0f;
+        #pragma unroll 1
+        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+            const uint32_t idx   = sb * 32u + lane;
+            const uint32_t qs4   = load_u32_nt_dev(qs_slab + idx);
+            const uint32_t qh16  = static_cast<uint32_t>(qh_slab[idx]);
+            const float    dl    = h.d * static_cast<float>(2u * ((qh16 >> 12u) & 7u) + 1u);
+            const float    dm1   = (qh16 & 0x8000u) ? -1.125f : -0.875f;
+            float sum_ux = 0.0f;
+            float sum_x  = 0.0f;
+            #pragma unroll
+            for (uint32_t l = 0u; l < 4u; ++l) {
+                float xv[8];
+                load_x8_f32(x_f16, K, k_tile_base + sb * 32u + l * 8u, xv);
+                const uint32_t gi     = ((qs4 >> (8u * l)) & 0xFFu) | (((qh16 >> (3u * l)) & 7u) << 8u);
+                const uint32_t packed = static_cast<uint32_t>(lut_u16[gi & 2047u]);
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const float u = static_cast<float>((packed >> (2u * j)) & 3u);
+                    sum_ux = fmaf(u, xv[j], sum_ux);
+                    sum_x += xv[j];
+                }
+            }
+            acc = fmaf(dl, fmaf(dm1, sum_x, sum_ux), acc);
+        }
+        return acc;
     }
 
     __device__ static __forceinline__ float dot_tile_t1(
@@ -138,7 +210,7 @@ struct TraitIQ1S {
         for (uint32_t sb = 0u; sb < 8u; ++sb) {
             const uint32_t idx   = sb * 32u + lane;
             const uint32_t qs4   = load_u32_nt_dev(qs_slab + idx);
-            const uint32_t qh16  = static_cast<uint32_t>(load_u16_nt_dev(qh_slab + idx));
+            const uint32_t qh16  = static_cast<uint32_t>(qh_slab[idx]);
             const float    dl    = h.d * static_cast<float>(2u * ((qh16 >> 12u) & 7u) + 1u);
             const float    dm1   = (qh16 & 0x8000u) ? -1.125f : -0.875f;
             float sum_ux = 0.0f;

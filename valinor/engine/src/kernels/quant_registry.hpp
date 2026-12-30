@@ -35,6 +35,8 @@ struct QkvgLaunchPack {
     uint32_t    n_col_tiles         = 0;
     uint32_t    T                   = 0;
     uint32_t    split_k             = 1;
+    uint16_t*   fp8_straggler_buf   = nullptr; // Optional FP16 [n_strag, 128, 128] split-0 partials for straggler K-split
+    uint32_t    fp8_split_base_tile = 0;       // First linear tile index split 2-way across K (when fp8_straggler_buf != nullptr)
 };
 
 // Per-quant homogeneous kernel entry-point table (registered by each quants/<name>.hip TU).
@@ -172,6 +174,10 @@ struct QuantKernelOps {
     uint32_t split_k);
 
 [[nodiscard]] core::Status launch_splitk_reduce_qkvg_f16(
+    const runtime::HipStream& stream,
+    const QkvgLaunchPack& pack);
+
+[[nodiscard]] core::Status launch_qkvg_fp8_straggler_add_f16(
     const runtime::HipStream& stream,
     const QkvgLaunchPack& pack);
 

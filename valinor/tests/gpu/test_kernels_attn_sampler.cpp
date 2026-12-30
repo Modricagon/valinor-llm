@@ -2903,4 +2903,60 @@ TEST_CASE("GPU: Long-context WMMA GQA-4 Split-KV (num_splits=16/32 at n_kv=4096/
             }
         }
     }
+
+    // (D) Target-1 Regression: Muse-Glimmer GQA-16 (32Q / 2KV -> 8-wave k_paged_fa2_decode_wmma_gqa8)
+    //     + vectorized 128-bit D=128 k_paged_fa2_merge across F16/F16 & Q8/Q4 at 16/32 splits.
+    {
+        constexpr uint32_t kGqa16KvHeads = 2u;
+        for (const auto [k_dt, v_dt] : std::array<std::pair<KvDtype, KvDtype>, 2>{
+                 {{KvDtype::F16, KvDtype::F16}, {KvDtype::Q8, KvDtype::Q4}}}) {
+            auto fx16 = build_paged_kv_fixture(dev_id, kMaxKv, kGqa16KvHeads, D, k_dt, v_dt, 0x9070u);
+            for (const uint32_t n_kv : {512u, 4096u, 16384u}) {
+                CAPTURE(n_kv);
+                sp.host_ptr()->n_kv               = n_kv;
+                sp.host_ptr()->pos                = n_kv - T;
+                sp.host_ptr()->kv_block_table_dev = fx16.d_bt.as<int32_t>();
+                sp.host_ptr()->tree_mask_dev      = d_tmask.as<uint32_t>();
+                REQUIRE(sp.upload_async(stream).ok());
+
+                PagedAttentionParams p_gqa8{};
+                p_gqa8.q_f16           = d_q.data();
+                p_gqa8.k_pool          = fx16.d_k_pool.data();
+                p_gqa8.v_pool          = fx16.d_v_pool.data();
+                p_gqa8.gate_f16_opt    = d_gate.data();
+                p_gqa8.out_f16         = d_o16_split.data();
+                p_gqa8.out_f32         = d_o32_split.as<float>();
+                p_gqa8.step_params_dev = sp.device_ptr();
+                p_gqa8.scratch         = d_scratch.data();
+                p_gqa8.scratch_bytes   = sc_bytes;
+                p_gqa8.T               = T;
+                p_gqa8.n_head_q        = nHQ;
+                p_gqa8.n_head_kv       = kGqa16KvHeads;
+                p_gqa8.head_dim        = D;
+                p_gqa8.max_n_kv_hint   = n_kv;
+                p_gqa8.causal          = true;
+                p_gqa8.k_dtype         = k_dt;
+                p_gqa8.v_dtype         = v_dt;
+
+                PagedAttentionParams p_ref = p_gqa8;
+                p_ref.out_f16             = d_o16_ref1.data();
+                p_ref.out_f32             = d_o32_ref1.as<float>();
+                p_ref.num_splits_override = 1u;
+
+                REQUIRE(launch_paged_attention(stream, p_gqa8).ok());
+                REQUIRE(launch_paged_attention(stream, p_ref).ok());
+                REQUIRE(stream.synchronize().ok());
+
+                const auto got32 = download_vec<float>(d_o32_split, T * nHQ * D);
+                const auto ref32 = download_vec<float>(d_o32_ref1,  T * nHQ * D);
+                const auto got16 = download_vec<uint16_t>(d_o16_split, T * nHQ * D);
+                const auto ref16 = download_vec<uint16_t>(d_o16_ref1,  T * nHQ * D);
+                for (float v : got32) {
+                    REQUIRE(std::isfinite(v));
+                }
+                CHECK(max_abs_diff_f32(got32, ref32) < 2.5e-3f);
+                CHECK(max_abs_diff_f16(got16, ref16) < 4.5e-3f);
+            }
+        }
+    }
 }

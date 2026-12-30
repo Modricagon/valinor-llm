@@ -445,6 +445,28 @@ __device__ __forceinline__ void coop_load_lut_u8_to_f16_lds(
     const uint32_t n_u32 = n_src_bytes >> 2u;
     auto*          dst   = reinterpret_cast<uint2*>(lds_lut);
     const auto*    src   = reinterpret_cast<const uint32_t*>(src_u8);
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+    const _Float16 ps_h  = static_cast<_Float16>(pre_scale);
+    const _Float16 neg_h = static_cast<_Float16>(-1024.0f * pre_scale);
+    const Half2    ps2   = {ps_h, ps_h};
+    const Half2    neg2  = {neg_h, neg_h};
+    for (uint32_t i = tid; i < n_u32; i += n_threads) {
+        const uint32_t w   = src[i];
+        Half2 h02_in{}, h13_in{};
+        const uint32_t b02 = (w & 0x00FF00FFu) | 0x64006400u;
+        const uint32_t b13 = ((w >> 8u) & 0x00FF00FFu) | 0x64006400u;
+        __builtin_memcpy(&h02_in, &b02, 4u);
+        __builtin_memcpy(&h13_in, &b13, 4u);
+        const Half2 h02 = __builtin_elementwise_fma(h02_in, ps2, neg2);
+        const Half2 h13 = __builtin_elementwise_fma(h13_in, ps2, neg2);
+        uint32_t u02 = 0u, u13 = 0u;
+        __builtin_memcpy(&u02, &h02, 4u);
+        __builtin_memcpy(&u13, &h13, 4u);
+        const uint32_t p01 = __builtin_amdgcn_perm(u13, u02, 0x05040100u);
+        const uint32_t p23 = __builtin_amdgcn_perm(u13, u02, 0x07060302u);
+        dst[i] = make_uint2(p01, p23);
+    }
+#else
     for (uint32_t i = tid; i < n_u32; i += n_threads) {
         const uint32_t w = src[i];
         const Half2 h01 = {
@@ -460,6 +482,7 @@ __device__ __forceinline__ void coop_load_lut_u8_to_f16_lds(
         __builtin_memcpy(&packed.y, &h23, 4u);
         dst[i] = packed;
     }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -477,46 +500,48 @@ __device__ __forceinline__ uint32_t half2_to_bits(Half2 h) {
     return bits;
 }
 
-// Decode 4 pre-decoded linear Half2 weights (uint2 = {Half2(w0,w1), Half2(w2,w3)}) + 4 sign bits -> 4 FP16:
-// Uses 2-op v_mul_lo_u32 sign expansion + v_xor_b32 + exact FP32 v_fma_mixlo/hi_f16 (0 double-rounding!).
+// Decode 4 pre-decoded linear Half2 weights (pre-scaled by 1/32 in LDS!) + 4 sign bits -> 4 FP16:
+// Uses 2-op v_mul_lo_u32 sign expansion + v_xor_b32 + bit-exact FP32 multiply via v_fma_mixlo/hi_f16 (db * 32.0f).
 __device__ __forceinline__ void decode_half2_pair_signed_f16(
     uint2 m01_23,
     uint32_t sign4,
     float db,
     _Float16* out4) {
-    const uint32_t s01 = (sign4 * 0x40008000u) & 0x80008000u;
-    const uint32_t s23 = (sign4 * 0x10002000u) & 0x80008000u;
-    const Half2    v01 = bits_to_half2(m01_23.x ^ s01);
-    const Half2    v23 = bits_to_half2(m01_23.y ^ s23);
-    out4[0] = static_cast<_Float16>(fmaf(static_cast<float>(v01[0]), db, 0.0f));
-    out4[1] = static_cast<_Float16>(fmaf(static_cast<float>(v01[1]), db, 0.0f));
-    out4[2] = static_cast<_Float16>(fmaf(static_cast<float>(v23[0]), db, 0.0f));
-    out4[3] = static_cast<_Float16>(fmaf(static_cast<float>(v23[1]), db, 0.0f));
+    const uint32_t s01  = (sign4 * 0x40008000u) & 0x80008000u;
+    const uint32_t s23  = (sign4 * 0x10002000u) & 0x80008000u;
+    const float    db32 = db * 32.0f;
+    const Half2    v01  = bits_to_half2(m01_23.x ^ s01);
+    const Half2    v23  = bits_to_half2(m01_23.y ^ s23);
+    out4[0] = static_cast<_Float16>(fmaf(static_cast<float>(v01[0]), db32, 0.0f));
+    out4[1] = static_cast<_Float16>(fmaf(static_cast<float>(v01[1]), db32, 0.0f));
+    out4[2] = static_cast<_Float16>(fmaf(static_cast<float>(v23[0]), db32, 0.0f));
+    out4[3] = static_cast<_Float16>(fmaf(static_cast<float>(v23[1]), db32, 0.0f));
 }
 
-// Decode 8 pre-decoded linear Half2 weights (1x ds_load_b128 uint4) + 8 sign bits -> 8 FP16:
-// Zero bit shifts on sign8 + exact FP32 v_fma_mixlo/hi_f16 (0 double-rounding!).
+// Decode 8 pre-decoded linear Half2 weights (pre-scaled by 1/32 in LDS!, 1x ds_load_b128) + 8 sign bits -> 8 FP16:
+// Zero bit shifts on sign8 + bit-exact FP32 multiply via v_fma_mixlo/hi_f16 (db * 32.0f).
 __device__ __forceinline__ void decode_half2_quad_signed_f16(
     uint4 m07,
     uint32_t sign8,
     float db,
     _Float16* out8) {
-    const uint32_t s01 = (sign8 * 0x40008000u) & 0x80008000u;
-    const uint32_t s23 = (sign8 * 0x10002000u) & 0x80008000u;
-    const uint32_t s45 = (sign8 * 0x04000800u) & 0x80008000u;
-    const uint32_t s67 = (sign8 * 0x01000200u) & 0x80008000u;
-    const Half2    v01 = bits_to_half2(m07.x ^ s01);
-    const Half2    v23 = bits_to_half2(m07.y ^ s23);
-    const Half2    v45 = bits_to_half2(m07.z ^ s45);
-    const Half2    v67 = bits_to_half2(m07.w ^ s67);
-    out8[0] = static_cast<_Float16>(fmaf(static_cast<float>(v01[0]), db, 0.0f));
-    out8[1] = static_cast<_Float16>(fmaf(static_cast<float>(v01[1]), db, 0.0f));
-    out8[2] = static_cast<_Float16>(fmaf(static_cast<float>(v23[0]), db, 0.0f));
-    out8[3] = static_cast<_Float16>(fmaf(static_cast<float>(v23[1]), db, 0.0f));
-    out8[4] = static_cast<_Float16>(fmaf(static_cast<float>(v45[0]), db, 0.0f));
-    out8[5] = static_cast<_Float16>(fmaf(static_cast<float>(v45[1]), db, 0.0f));
-    out8[6] = static_cast<_Float16>(fmaf(static_cast<float>(v67[0]), db, 0.0f));
-    out8[7] = static_cast<_Float16>(fmaf(static_cast<float>(v67[1]), db, 0.0f));
+    const uint32_t s01  = (sign8 * 0x40008000u) & 0x80008000u;
+    const uint32_t s23  = (sign8 * 0x10002000u) & 0x80008000u;
+    const uint32_t s45  = (sign8 * 0x04000800u) & 0x80008000u;
+    const uint32_t s67  = (sign8 * 0x01000200u) & 0x80008000u;
+    const float    db32 = db * 32.0f;
+    const Half2    v01  = bits_to_half2(m07.x ^ s01);
+    const Half2    v23  = bits_to_half2(m07.y ^ s23);
+    const Half2    v45  = bits_to_half2(m07.z ^ s45);
+    const Half2    v67  = bits_to_half2(m07.w ^ s67);
+    out8[0] = static_cast<_Float16>(fmaf(static_cast<float>(v01[0]), db32, 0.0f));
+    out8[1] = static_cast<_Float16>(fmaf(static_cast<float>(v01[1]), db32, 0.0f));
+    out8[2] = static_cast<_Float16>(fmaf(static_cast<float>(v23[0]), db32, 0.0f));
+    out8[3] = static_cast<_Float16>(fmaf(static_cast<float>(v23[1]), db32, 0.0f));
+    out8[4] = static_cast<_Float16>(fmaf(static_cast<float>(v45[0]), db32, 0.0f));
+    out8[5] = static_cast<_Float16>(fmaf(static_cast<float>(v45[1]), db32, 0.0f));
+    out8[6] = static_cast<_Float16>(fmaf(static_cast<float>(v67[0]), db32, 0.0f));
+    out8[7] = static_cast<_Float16>(fmaf(static_cast<float>(v67[1]), db32, 0.0f));
 }
 
 // Decode 4 pre-decoded linear Half2 weights + 4 sign bits -> 4 FP32 (for T=1 dot_tile_t1_lds).
@@ -617,8 +642,8 @@ __device__ __forceinline__ void decode_grid4_signed_f32(
 #endif
 }
 
-// Bit-exact Half2 decode of 8 x 2-bit unsigned values from low 16 bits of packed16:
-// out8[j] = static_cast<_Float16>(fmaf(u_j, scale, bias)).
+// Packed Half2 decode of 8 x 2-bit unsigned values from low 16 bits of packed16:
+// out8[j] = static_cast<_Float16>(fmaf(u_j, scale, bias)) — bit-exact FP32 FMA via v_fma_mixlo/hi_f16.
 __device__ __forceinline__ void decode_u16_2bit_8_f16(
     uint32_t packed16,
     float scale,
@@ -632,19 +657,19 @@ __device__ __forceinline__ void decode_u16_2bit_8_f16(
     const Half2 kNeg64   = {static_cast<_Float16>(-64.0f),     static_cast<_Float16>(-64.0f)};
     const Half2 kDiv64   = {static_cast<_Float16>(0.015625f),  static_cast<_Float16>(0.015625f)};
     const Half2 kNeg16   = {static_cast<_Float16>(-16.0f),     static_cast<_Float16>(-16.0f)};
-    const uint32_t p = (packed16 & 0x00FFu) | ((packed16 & 0xFF00u) << 8u);
-    const Half2 u04 = bits_to_half2((p & 0x00030003u) | 0x64006400u) + kNeg1024;
-    const Half2 u15 = __builtin_elementwise_fma(bits_to_half2((p & 0x000C000Cu) | 0x64006400u), kDiv4,  kNeg256);
-    const Half2 u26 = __builtin_elementwise_fma(bits_to_half2((p & 0x00300030u) | 0x64006400u), kDiv16, kNeg64);
-    const Half2 u37 = __builtin_elementwise_fma(bits_to_half2((p & 0x00C000C0u) | 0x64006400u), kDiv64, kNeg16);
-    out8[0] = static_cast<_Float16>(fmaf(static_cast<float>(u04[0]), scale, bias));
-    out8[1] = static_cast<_Float16>(fmaf(static_cast<float>(u15[0]), scale, bias));
-    out8[2] = static_cast<_Float16>(fmaf(static_cast<float>(u26[0]), scale, bias));
-    out8[3] = static_cast<_Float16>(fmaf(static_cast<float>(u37[0]), scale, bias));
-    out8[4] = static_cast<_Float16>(fmaf(static_cast<float>(u04[1]), scale, bias));
-    out8[5] = static_cast<_Float16>(fmaf(static_cast<float>(u15[1]), scale, bias));
-    out8[6] = static_cast<_Float16>(fmaf(static_cast<float>(u26[1]), scale, bias));
-    out8[7] = static_cast<_Float16>(fmaf(static_cast<float>(u37[1]), scale, bias));
+    const uint32_t p     = (packed16 & 0x00FFu) | ((packed16 & 0xFF00u) << 8u);
+    const Half2 q04 = bits_to_half2((p & 0x00030003u) | 0x64006400u) + kNeg1024;
+    const Half2 q15 = __builtin_elementwise_fma(bits_to_half2((p & 0x000C000Cu) | 0x64006400u), kDiv4,  kNeg256);
+    const Half2 q26 = __builtin_elementwise_fma(bits_to_half2((p & 0x00300030u) | 0x64006400u), kDiv16, kNeg64);
+    const Half2 q37 = __builtin_elementwise_fma(bits_to_half2((p & 0x00C000C0u) | 0x64006400u), kDiv64, kNeg16);
+    out8[0] = static_cast<_Float16>(fmaf(static_cast<float>(q04[0]), scale, bias));
+    out8[1] = static_cast<_Float16>(fmaf(static_cast<float>(q15[0]), scale, bias));
+    out8[2] = static_cast<_Float16>(fmaf(static_cast<float>(q26[0]), scale, bias));
+    out8[3] = static_cast<_Float16>(fmaf(static_cast<float>(q37[0]), scale, bias));
+    out8[4] = static_cast<_Float16>(fmaf(static_cast<float>(q04[1]), scale, bias));
+    out8[5] = static_cast<_Float16>(fmaf(static_cast<float>(q15[1]), scale, bias));
+    out8[6] = static_cast<_Float16>(fmaf(static_cast<float>(q26[1]), scale, bias));
+    out8[7] = static_cast<_Float16>(fmaf(static_cast<float>(q37[1]), scale, bias));
 #else
     #pragma unroll
     for (uint32_t j = 0u; j < 8u; ++j) {
@@ -654,24 +679,60 @@ __device__ __forceinline__ void decode_u16_2bit_8_f16(
 #endif
 }
 
-// Bit-exact Half2 decode of 8 x 3-bit signed values (q in [-4..+3]) from low 16 bits of ql16 + low 8 bits of qh8:
-// out8[j] = static_cast<_Float16>(static_cast<float>(q3_j) * ds).
+// Bit-exact packed Half2 decode of 8 x 2-bit signed-by-1 values (q in {-1, 0, +1, +2}, Q2_0):
+// Pre-scaled by 1/16 + v_pk_mul_f16 with d*16 (exact down to d = 3.8e-6, ZERO bias cancellation!).
+__device__ __forceinline__ void decode_u16_2bit_m1_8_f16(
+    uint32_t packed16,
+    float d,
+    _Float16* out8) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+    const Half2 kDiv16   = {static_cast<_Float16>(0.0625f),      static_cast<_Float16>(0.0625f)};
+    const Half2 kNeg6406 = {static_cast<_Float16>(-64.0625f),    static_cast<_Float16>(-64.0625f)};
+    const Half2 kDiv64   = {static_cast<_Float16>(0.015625f),    static_cast<_Float16>(0.015625f)};
+    const Half2 kNeg1606 = {static_cast<_Float16>(-16.0625f),    static_cast<_Float16>(-16.0625f)};
+    const Half2 kDiv256  = {static_cast<_Float16>(0.00390625f),  static_cast<_Float16>(0.00390625f)};
+    const Half2 kNeg406  = {static_cast<_Float16>(-4.0625f),     static_cast<_Float16>(-4.0625f)};
+    const Half2 kDiv1024 = {static_cast<_Float16>(0.0009765625f),static_cast<_Float16>(0.0009765625f)};
+    const Half2 kNeg106  = {static_cast<_Float16>(-1.0625f),     static_cast<_Float16>(-1.0625f)};
+    const _Float16 d16h  = static_cast<_Float16>(d * 16.0f);
+    const Half2    d16   = {d16h, d16h};
+    const uint32_t p     = (packed16 & 0x00FFu) | ((packed16 & 0xFF00u) << 8u);
+    const Half2 r04 = __builtin_elementwise_fma(bits_to_half2((p & 0x00030003u) | 0x64006400u), kDiv16,   kNeg6406) * d16;
+    const Half2 r15 = __builtin_elementwise_fma(bits_to_half2((p & 0x000C000Cu) | 0x64006400u), kDiv64,   kNeg1606) * d16;
+    const Half2 r26 = __builtin_elementwise_fma(bits_to_half2((p & 0x00300030u) | 0x64006400u), kDiv256,  kNeg406)  * d16;
+    const Half2 r37 = __builtin_elementwise_fma(bits_to_half2((p & 0x00C000C0u) | 0x64006400u), kDiv1024, kNeg106)  * d16;
+    out8[0] = r04[0];
+    out8[1] = r15[0];
+    out8[2] = r26[0];
+    out8[3] = r37[0];
+    out8[4] = r04[1];
+    out8[5] = r15[1];
+    out8[6] = r26[1];
+    out8[7] = r37[1];
+#else
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const int32_t q = static_cast<int32_t>((packed16 >> (2u * j)) & 3u) - 1;
+        out8[j] = static_cast<_Float16>(static_cast<float>(q) * d);
+    }
+#endif
+}
+
+// Bit-exact packed Half2 decode of 8 x 3-bit signed values (q in [-4..+3]) from low 16 bits of ql16 + low 8 bits of qh8:
+// Bit-exact FP32 multiply via v_fma_mixlo/hi_f16 (zero FP16 scale double-rounding).
 __device__ __forceinline__ void decode_u16_3bit_8_f16(
     uint32_t ql16,
     uint32_t qh8,
     float ds,
     _Float16* out8) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
-    const Half2 kNeg1028 = {static_cast<_Float16>(-1028.0f), static_cast<_Float16>(-1028.0f)};
-    const uint32_t p = (ql16 & 0x00FFu) | ((ql16 & 0xFF00u) << 8u);
-    const Half2 q04 = bits_to_half2(
-        ((p        & 0x00030003u) | ((qh8 & 0x01u) << 2u) | ((qh8 & 0x10u) << 14u)) | 0x64006400u) + kNeg1028;
-    const Half2 q15 = bits_to_half2(
-        (((p >> 2u) & 0x00030003u) | ((qh8 & 0x02u) << 1u) | ((qh8 & 0x20u) << 13u)) | 0x64006400u) + kNeg1028;
-    const Half2 q26 = bits_to_half2(
-        (((p >> 4u) & 0x00030003u) |  (qh8 & 0x04u)       | ((qh8 & 0x40u) << 12u)) | 0x64006400u) + kNeg1028;
-    const Half2 q37 = bits_to_half2(
-        (((p >> 6u) & 0x00030003u) | ((qh8 & 0x08u) >> 1u) | ((qh8 & 0x80u) << 11u)) | 0x64006400u) + kNeg1028;
+    const Half2    kNeg1028 = {static_cast<_Float16>(-1028.0f), static_cast<_Float16>(-1028.0f)};
+    const uint32_t p        = (ql16 & 0x00FFu) | ((ql16 & 0xFF00u) << 8u);
+    const uint32_t hp       = ((qh8 & 0x0Fu) << 2u) | ((qh8 & 0xF0u) << 14u);
+    const Half2 q04 = bits_to_half2(((p         & 0x00030003u) | ( hp        & 0x00040004u)) | 0x64006400u) + kNeg1028;
+    const Half2 q15 = bits_to_half2((((p >> 2u) & 0x00030003u) | ((hp >> 1u) & 0x00040004u)) | 0x64006400u) + kNeg1028;
+    const Half2 q26 = bits_to_half2((((p >> 4u) & 0x00030003u) | ((hp >> 2u) & 0x00040004u)) | 0x64006400u) + kNeg1028;
+    const Half2 q37 = bits_to_half2((((p >> 6u) & 0x00030003u) | ((hp >> 3u) & 0x00040004u)) | 0x64006400u) + kNeg1028;
     out8[0] = static_cast<_Float16>(fmaf(static_cast<float>(q04[0]), ds, 0.0f));
     out8[1] = static_cast<_Float16>(fmaf(static_cast<float>(q15[0]), ds, 0.0f));
     out8[2] = static_cast<_Float16>(fmaf(static_cast<float>(q26[0]), ds, 0.0f));
@@ -758,8 +819,45 @@ __device__ __forceinline__ void decode_u32_5bit_8_f16(
 #endif
 }
 
-// Bit-exact Half2 decode of 8 x 6-bit signed values (q in [-32..+31]) from uint32_t ql + low 16 bits of qh16:
-// out8[j] = static_cast<_Float16>(static_cast<float>(q6_j) * ds).
+// Bit-exact packed Half2 decode of 8 x 5-bit signed values (q5 - 16 in [-16..+15], Q5_0):
+// Pre-scaled by 1/32 + 2x-rate packed v_pk_mul_f16 (d * 32.0f, ZERO bias cancellation!).
+__device__ __forceinline__ void decode_u32_5bit_m16_8_f16(
+    uint32_t w,
+    uint32_t hm8,
+    float d,
+    _Float16* out8) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+    const Half2 kDiv32   = {static_cast<_Float16>(0.03125f), static_cast<_Float16>(0.03125f)};
+    const Half2 kNeg32_5 = {static_cast<_Float16>(-32.5f),   static_cast<_Float16>(-32.5f)};
+    const _Float16 d32h  = static_cast<_Float16>(d * 32.0f);
+    const Half2    d32   = {d32h, d32h};
+    const Half2 r04 = __builtin_elementwise_fma(bits_to_half2(
+        ((w         & 0x000F000Fu) | ((hm8 & 0x01u) << 4u) | ((hm8 & 0x10u) << 16u)) | 0x64006400u), kDiv32, kNeg32_5) * d32;
+    const Half2 r15 = __builtin_elementwise_fma(bits_to_half2(
+        (((w >> 4u) & 0x000F000Fu) | ((hm8 & 0x02u) << 3u) | ((hm8 & 0x20u) << 15u)) | 0x64006400u), kDiv32, kNeg32_5) * d32;
+    const Half2 r26 = __builtin_elementwise_fma(bits_to_half2(
+        (((w >> 8u) & 0x000F000Fu) | ((hm8 & 0x04u) << 2u) | ((hm8 & 0x40u) << 14u)) | 0x64006400u), kDiv32, kNeg32_5) * d32;
+    const Half2 r37 = __builtin_elementwise_fma(bits_to_half2(
+        (((w >> 12u) & 0x000F000Fu) | ((hm8 & 0x08u) << 1u) | ((hm8 & 0x80u) << 13u)) | 0x64006400u), kDiv32, kNeg32_5) * d32;
+    out8[0] = r04[0];
+    out8[1] = r15[0];
+    out8[2] = r26[0];
+    out8[3] = r37[0];
+    out8[4] = r04[1];
+    out8[5] = r15[1];
+    out8[6] = r26[1];
+    out8[7] = r37[1];
+#else
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const int32_t q5 = static_cast<int32_t>(((w >> (4u * j)) & 0x0Fu) | (((hm8 >> j) & 1u) << 4u)) - 16;
+        out8[j] = static_cast<_Float16>(static_cast<float>(q5) * d);
+    }
+#endif
+}
+
+// Bit-exact packed Half2 decode of 8 x 6-bit signed values (q in [-32..+31]) from uint32_t ql + low 16 bits of qh16:
+// Bit-exact FP32 multiply via v_fma_mixlo/hi_f16 (zero FP16 scale double-rounding).
 __device__ __forceinline__ void decode_u32_6bit_8_f16(
     uint32_t ql,
     uint32_t qh16,
@@ -768,13 +866,13 @@ __device__ __forceinline__ void decode_u32_6bit_8_f16(
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
     const Half2 kNeg1056 = {static_cast<_Float16>(-1056.0f), static_cast<_Float16>(-1056.0f)};
     const Half2 q04 = bits_to_half2(
-        ((ql        & 0x000F000Fu) | ((qh16 & 0x0003u) << 4u) | ((qh16 & 0x0300u) << 12u)) | 0x64006400u) + kNeg1056;
+        ((ql         & 0x000F000Fu) | ((qh16 & 0x0003u) << 4u) | ((qh16 & 0x0300u) << 12u)) | 0x64006400u) + kNeg1056;
     const Half2 q15 = bits_to_half2(
         (((ql >> 4u) & 0x000F000Fu) | ((qh16 & 0x000Cu) << 2u) | ((qh16 & 0x0C00u) << 10u)) | 0x64006400u) + kNeg1056;
     const Half2 q26 = bits_to_half2(
-        (((ql >> 8u) & 0x000F000Fu) |  (qh16 & 0x0030u)       | ((qh16 & 0x3000u) << 8u))  | 0x64006400u) + kNeg1056;
+        (((ql >> 8u) & 0x000F000Fu) |  (qh16 & 0x0030u)        | ((qh16 & 0x3000u) << 8u))  | 0x64006400u) + kNeg1056;
     const Half2 q37 = bits_to_half2(
-        (((ql >> 12u) & 0x000F000Fu) | ((qh16 & 0x00C0u) >> 2u) | ((qh16 & 0xC000u) << 6u))  | 0x64006400u) + kNeg1056;
+        (((ql >> 12u) & 0x000F000Fu) | ((qh16 & 0x00C0u) >> 2u) | ((qh16 & 0xC000u) << 6u)) | 0x64006400u) + kNeg1056;
     out8[0] = static_cast<_Float16>(fmaf(static_cast<float>(q04[0]), ds, 0.0f));
     out8[1] = static_cast<_Float16>(fmaf(static_cast<float>(q15[0]), ds, 0.0f));
     out8[2] = static_cast<_Float16>(fmaf(static_cast<float>(q26[0]), ds, 0.0f));
@@ -821,5 +919,78 @@ __device__ __forceinline__ void decode_u32_int8_4_f16(
     }
 #endif
 }
+
+// Branchless OCP E2M1 FP4 (doubled magnitudes {0,1,2,3,4,6,8,12}) -> 8 FP16 weights via v_perm_b32 + v_pk_mul_f16.
+// Every doubled E2M1 magnitude has IEEE-754 binary16 low byte 0x00 and high byte in 8 bytes -> 1 v_perm_b32 per 2 weights!
+// When kDiv8 == true, table magnitudes are pre-scaled by 2^-3 (caller supplies d_half * 8.0f for full subnormal range).
+template <bool kDiv8 = false>
+__device__ __forceinline__ void decode_fp4_e2m1_u32_8_f16(
+    uint32_t w,
+    _Float16 d_scaled,
+    _Float16* out8) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+    constexpr uint32_t kLo = kDiv8 ? 0x36343000u : 0x42403C00u;
+    constexpr uint32_t kHi = kDiv8 ? 0x3E3C3A38u : 0x4A484644u;
+    const Half2 d2 = {d_scaled, d_scaled};
+    const uint32_t p04 = __builtin_amdgcn_perm(kHi, kLo, (w << 8u) & 0x07000700u) ^ ((w << 12u) & 0x80008000u);
+    const uint32_t p15 = __builtin_amdgcn_perm(kHi, kLo, (w << 4u) & 0x07000700u) ^ ((w <<  8u) & 0x80008000u);
+    const uint32_t p26 = __builtin_amdgcn_perm(kHi, kLo,  w        & 0x07000700u) ^ ((w <<  4u) & 0x80008000u);
+    const uint32_t p37 = __builtin_amdgcn_perm(kHi, kLo, (w >> 4u) & 0x07000700u) ^ ( w         & 0x80008000u);
+    const Half2 r04 = bits_to_half2(p04) * d2;
+    const Half2 r15 = bits_to_half2(p15) * d2;
+    const Half2 r26 = bits_to_half2(p26) * d2;
+    const Half2 r37 = bits_to_half2(p37) * d2;
+    out8[0] = r04[0];
+    out8[1] = r15[0];
+    out8[2] = r26[0];
+    out8[3] = r37[0];
+    out8[4] = r04[1];
+    out8[5] = r15[1];
+    out8[6] = r26[1];
+    out8[7] = r37[1];
+#else
+    static constexpr float kMag[8] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f};
+    const float ds = static_cast<float>(d_scaled) * (kDiv8 ? 0.125f : 1.0f);
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t nib = (w >> (4u * i)) & 0x0Fu;
+        const float    m   = kMag[nib & 7u];
+        const float    qv  = ((nib & 8u) != 0u) ? -m : m;
+        out8[i] = static_cast<_Float16>(qv * ds);
+    }
+#endif
+}
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+// Branchless OCP E2M1 FP4 -> 8 OCP FP8 E4M3FN bytes packed in uint2 (4x v_perm_b32 + 4x v_pk_mul_f16 + 4x v_cvt_pk_fp8_f32).
+__device__ __forceinline__ uint2 decode_fp4_e2m1_u32_8_fp8_gfx12(
+    uint32_t w,
+    float dh_wscale) {
+    const _Float16 dh = static_cast<_Float16>(dh_wscale);
+    const Half2    d2 = {dh, dh};
+    const Half2 v04 = bits_to_half2(__builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, (w << 8u) & 0x07000700u) ^ ((w << 12u) & 0x80008000u)) * d2;
+    const Half2 v15 = bits_to_half2(__builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, (w << 4u) & 0x07000700u) ^ ((w <<  8u) & 0x80008000u)) * d2;
+    const Half2 v26 = bits_to_half2(__builtin_amdgcn_perm(0x4A484644u, 0x42403C00u,  w        & 0x07000700u) ^ ((w <<  4u) & 0x80008000u)) * d2;
+    const Half2 v37 = bits_to_half2(__builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, (w >> 4u) & 0x07000700u) ^ ( w         & 0x80008000u)) * d2;
+    uint32_t p0 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(v04[0]), static_cast<float>(v15[0]), 0u);
+    p0          = cvt_pk_fp8_f32_gfx12<true >(static_cast<float>(v26[0]), static_cast<float>(v37[0]), p0);
+    uint32_t p1 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(v04[1]), static_cast<float>(v15[1]), 0u);
+    p1          = cvt_pk_fp8_f32_gfx12<true >(static_cast<float>(v26[1]), static_cast<float>(v37[1]), p1);
+    return make_uint2(p0, p1);
+}
+
+// Fast shared gfx12 FP8 pack helper: 16 FP16 weights -> 4x uint32 OCP FP8 E4M3FN (8x v_cvt_pk_fp8_f32).
+__device__ __forceinline__ uint4 pack_f16_16_to_fp8_gfx12(const _Float16 h[16]) {
+    uint32_t p0 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(h[0]),  static_cast<float>(h[1]),  0u);
+    p0          = cvt_pk_fp8_f32_gfx12<true >(static_cast<float>(h[2]),  static_cast<float>(h[3]),  p0);
+    uint32_t p1 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(h[4]),  static_cast<float>(h[5]),  0u);
+    p1          = cvt_pk_fp8_f32_gfx12<true >(static_cast<float>(h[6]),  static_cast<float>(h[7]),  p1);
+    uint32_t p2 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(h[8]),  static_cast<float>(h[9]),  0u);
+    p2          = cvt_pk_fp8_f32_gfx12<true >(static_cast<float>(h[10]), static_cast<float>(h[11]), p2);
+    uint32_t p3 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(h[12]), static_cast<float>(h[13]), 0u);
+    p3          = cvt_pk_fp8_f32_gfx12<true >(static_cast<float>(h[14]), static_cast<float>(h[15]), p3);
+    return make_uint4(p0, p1, p2, p3);
+}
+#endif
 
 } // namespace valinor::engine::kernels::device

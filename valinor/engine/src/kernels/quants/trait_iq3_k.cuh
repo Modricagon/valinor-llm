@@ -9,12 +9,13 @@
 namespace valinor::engine::kernels::device {
 
 struct TraitIQ3K {
-    static constexpr QuantId  kQuantId      = QuantId::IQ3_K;
-    static constexpr uint32_t kHeaderBytes  = 512u;
-    static constexpr uint32_t kQlOffset     = 512u;
-    static constexpr uint32_t kQhOffset     = 512u + 2048u;
-    static constexpr uint32_t kPayloadBytes = 3072u;
-    static constexpr uint32_t kTileBytes    = 3584u;
+    static constexpr QuantId  kQuantId          = QuantId::IQ3_K;
+    static constexpr uint32_t kHeaderBytes      = 512u;
+    static constexpr uint32_t kQlOffset         = 512u;
+    static constexpr uint32_t kQhOffset         = 512u + 2048u;
+    static constexpr uint32_t kPayloadBytes     = 3072u;
+    static constexpr uint32_t kTileBytes        = 3584u;
+    static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
         float    d;
@@ -28,7 +29,6 @@ struct TraitIQ3K {
         float    dl0;
         float    dl1;
         uint32_t shift_pair; // bit 0 = shift0, bit 1 = shift1
-        uint32_t lut_bits;
     };
 
     __device__ static __forceinline__ TileHeader unpack_header(const uint4& raw) {
@@ -62,6 +62,20 @@ struct TraitIQ3K {
         return h.d * static_cast<float>(neg ? -mag : mag);
     }
 
+    __device__ static __forceinline__ void get_sb_dl_pair(
+        const TileHeader& h,
+        uint32_t sb,
+        float& dl0,
+        float& dl1) {
+        const uint32_t w       = (sb < 4u) ? h.scales_l.x : h.scales_l.y;
+        const uint32_t sc_byte = (w >> ((sb & 3u) * 8u)) & 0xFFu;
+        const uint32_t signs   = h.extra_sh >> (16u + sb * 2u);
+        const float    m0      = h.d * static_cast<float>(2u * (sc_byte & 0x0Fu) + 1u);
+        const float    m1      = h.d * static_cast<float>(2u * (sc_byte >> 4u) + 1u);
+        dl0 = __uint_as_float(__float_as_uint(m0) ^ ((signs & 1u) << 31u));
+        dl1 = __uint_as_float(__float_as_uint(m1) ^ ((signs & 2u) << 30u));
+    }
+
     __device__ static __forceinline__ Chunk32 load_chunk32(
         const uint8_t* __restrict__ tile_ptr,
         const TileHeader& h,
@@ -71,10 +85,8 @@ struct TraitIQ3K {
         const uint32_t idx = sb * 32u + lane;
         c.ql         = reinterpret_cast<const uint2*>(tile_ptr + kQlOffset)[idx];
         c.qh         = reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset)[idx];
-        c.dl0        = get_sb16_dl(h, sb * 2u);
-        c.dl1        = get_sb16_dl(h, sb * 2u + 1u);
+        get_sb_dl_pair(h, sb, c.dl0, c.dl1);
         c.shift_pair = (h.extra_sh >> (sb * 2u)) & 3u;
-        c.lut_bits   = iq_dev::iq3nl_lane_f16_bits(lane);
         return c;
     }
 
@@ -87,10 +99,8 @@ struct TraitIQ3K {
         const uint32_t idx = sb * 32u + lane;
         c.ql         = load_u2_nt_dev(reinterpret_cast<const uint2*>(tile_ptr + kQlOffset) + idx);
         c.qh         = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset) + idx);
-        c.dl0        = get_sb16_dl(h, sb * 2u);
-        c.dl1        = get_sb16_dl(h, sb * 2u + 1u);
+        get_sb_dl_pair(h, sb, c.dl0, c.dl1);
         c.shift_pair = (h.extra_sh >> (sb * 2u)) & 3u;
-        c.lut_bits   = iq_dev::iq3nl_lane_f16_bits(lane);
         return c;
     }
 
@@ -98,11 +108,12 @@ struct TraitIQ3K {
         const Chunk32& c,
         uint32_t half_idx,
         _Float16 out[16]) {
-        const uint32_t ql_w  = (half_idx == 0u) ? c.ql.x : c.ql.y;
-        const uint32_t qh_16 = c.qh >> (half_idx * 16u);
-        const float    dl    = (half_idx == 0u) ? c.dl0 : c.dl1;
-        const uint32_t sh    = (c.shift_pair >> half_idx) & 1u;
-        iq_dev::decode_iq3nl_shift_16_f16(ql_w, qh_16, dl, sh, c.lut_bits, out);
+        const uint32_t ql_w     = (half_idx == 0u) ? c.ql.x : c.ql.y;
+        const uint32_t qh_16    = c.qh >> (half_idx * 16u);
+        const float    dl       = (half_idx == 0u) ? c.dl0 : c.dl1;
+        const uint32_t sh       = (c.shift_pair >> half_idx) & 1u;
+        const uint32_t lut_bits = iq_dev::iq3nl_lane_f16_bits();
+        iq_dev::decode_iq3nl_shift_16_f16(ql_w, qh_16, dl, sh, lut_bits, out);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -180,6 +191,53 @@ struct TraitIQ3K {
             }
         }
         return acc;
+    }
+
+    // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface
+    using RawHdrFp8 = uint4;
+    using Raw16Fp8  = uint2; // x = ql_w, y = qh_w (all 32 bits of sb; shifted by half_idx*16 in decode)
+
+    __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return reinterpret_cast<const uint4*>(tile_ptr)[lane];
+    }
+
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
+        const RawHdrFp8& raw,
+        float w_scale) {
+        TileHeader h = unpack_header(raw);
+        h.d *= w_scale;
+        return h;
+    }
+
+    __device__ static __forceinline__ Raw16Fp8 prefetch_raw_16_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t half_idx = chunk16 & 1u;
+        const uint32_t idx      = sb * 32u + lane;
+        const uint32_t ql_w     = reinterpret_cast<const uint32_t*>(tile_ptr + kQlOffset)[idx * 2u + half_idx];
+        const uint32_t qh_w     = reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset)[idx];
+        return make_uint2(ql_w, qh_w);
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        float) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        const uint32_t qh_16    = raw.y >> ((chunk16 & 1u) * 16u);
+        const float    dl       = get_sb16_dl(h, chunk16);
+        const uint32_t sh       = (h.extra_sh >> chunk16) & 1u;
+        const uint32_t lut_bits = iq_dev::iq3nl_lane_f32_bits();
+        return iq_dev::decode_iq3nl_shift_16_fp8_gfx12(raw.x, qh_16, dl, sh, lut_bits);
+#else
+        (void)raw; (void)h; (void)chunk16;
+        return make_uint4(0u, 0u, 0u, 0u);
+#endif
     }
 };
 

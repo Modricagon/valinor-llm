@@ -31,7 +31,7 @@ struct TraitIQ2XS {
         uint32_t* __restrict__ lds_lut,
         uint32_t tid,
         uint32_t n_threads) {
-        coop_load_lut_u8_to_f16_lds(lds_lut, iq_dev::kDevGridIq2Xs, sizeof(iq_dev::kDevGridIq2Xs), 1.0f, tid, n_threads);
+        coop_load_lut_u8_to_f16_lds(lds_lut, iq_dev::kDevGridIq2Xs, sizeof(iq_dev::kDevGridIq2Xs), 0.03125f, tid, n_threads);
     }
 
     __device__ static __forceinline__ TileHeader load_header(
@@ -122,8 +122,15 @@ struct TraitIQ2XS {
         _Float16 out[16]) {
         const uint32_t pair = (half_idx == 0u) ? c.qs.x : c.qs.y;
         const float    db   = (half_idx == 0u) ? c.db0 : c.db1;
-        decode_word8_f16_lds(pair & 0xFFFFu, db, lds_lut, out);
-        decode_word8_f16_lds(pair >> 16u, db, lds_lut, out + 8u);
+        const uint32_t w0   = pair & 0xFFFFu;
+        const uint32_t w1   = pair >> 16u;
+        const auto*    lut  = reinterpret_cast<const uint4*>(lds_lut);
+        const uint4    g0   = lut[w0 & 511u];
+        const uint4    g1   = lut[w1 & 511u];
+        const uint32_t s0   = iq_dev::ksigns_iq2xs_dev(w0 >> 9u);
+        const uint32_t s1   = iq_dev::ksigns_iq2xs_dev(w1 >> 9u);
+        decode_half2_quad_signed_f16(g0, s0, db, out);
+        decode_half2_quad_signed_f16(g1, s1, db, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -193,7 +200,7 @@ struct TraitIQ2XS {
                         sum_qx = fmaf(w[j], xv[j], sum_qx);
                     }
                 }
-                acc = fmaf(dbs[half], sum_qx, acc);
+                acc = fmaf(dbs[half] * 32.0f, sum_qx, acc);
             }
         }
         return acc;

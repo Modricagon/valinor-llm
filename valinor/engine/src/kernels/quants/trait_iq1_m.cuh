@@ -16,6 +16,7 @@ struct TraitIQ1M {
     static constexpr uint32_t kQhOffset     = 384u + 1024u;
     static constexpr uint32_t kPayloadBytes = 1536u;
     static constexpr uint32_t kTileBytes    = 1920u;
+    static constexpr uint32_t kLutBytes     = sizeof(iq_dev::kDevGridIq1S); // 4 KiB LDS LUT (0 extra LDS!)
 
     struct TileHeader {
         float d;
@@ -28,6 +29,13 @@ struct TraitIQ1M {
         float    dl1;
         float    dl2;
     };
+
+    __device__ static __forceinline__ void load_lut_lds(
+        uint32_t* __restrict__ lds_lut,
+        uint32_t tid,
+        uint32_t n_threads) {
+        coop_load_lut_u4_lds(lds_lut, iq_dev::kDevGridIq1S, kLutBytes, tid, n_threads);
+    }
 
     __device__ static __forceinline__ TileHeader load_header(
         const uint8_t* __restrict__ tile_ptr,
@@ -80,7 +88,8 @@ struct TraitIQ1M {
         Chunk32 c{};
         const uint32_t idx = sb * 32u + lane;
         c.qs4  = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr + kQsOffset) + idx);
-        c.qh16 = static_cast<uint32_t>(load_u16_nt_dev(reinterpret_cast<const uint16_t*>(tile_ptr + kQhOffset) + idx));
+        // 512B qh slab (64B/sb): L1-cached so adjacent sb pairs share each 128B cache line.
+        c.qh16 = static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(tile_ptr + kQhOffset)[idx]);
         get_sb_scales(h, sb, c.dl1, c.dl2);
         return c;
     }
@@ -109,6 +118,27 @@ struct TraitIQ1M {
         const float    dm1  = (nib1 & 8u) ? -1.125f : -0.875f;
         decode_8_f16(i0, dl, dm0, out);
         decode_8_f16(i1, dl, dm1, out + 8u);
+    }
+
+    __device__ static __forceinline__ void decode_half16_f16_lds(
+        const Chunk32& c,
+        uint32_t half_idx,
+        const uint32_t* __restrict__ lds_lut,
+        _Float16 out[16]) {
+        const auto*    lut_u16 = reinterpret_cast<const uint16_t*>(lds_lut);
+        const float    dl   = (half_idx == 0u) ? c.dl1 : c.dl2;
+        const uint32_t l0   = half_idx * 2u;
+        const uint32_t l1   = l0 + 1u;
+        const uint32_t nib0 = (c.qh16 >> (4u * l0)) & 0x0Fu;
+        const uint32_t nib1 = (c.qh16 >> (4u * l1)) & 0x0Fu;
+        const uint32_t i0   = ((c.qs4 >> (8u * l0)) & 0xFFu) | ((nib0 & 7u) << 8u);
+        const uint32_t i1   = ((c.qs4 >> (8u * l1)) & 0xFFu) | ((nib1 & 7u) << 8u);
+        const uint32_t p0   = static_cast<uint32_t>(lut_u16[i0 & 2047u]);
+        const uint32_t p1   = static_cast<uint32_t>(lut_u16[i1 & 2047u]);
+        const float    dm0  = (nib0 & 8u) ? -1.125f : -0.875f;
+        const float    dm1  = (nib1 & 8u) ? -1.125f : -0.875f;
+        decode_u16_2bit_8_f16(p0, dl, dl * dm0, out);
+        decode_u16_2bit_8_f16(p1, dl, dl * dm1, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -143,6 +173,55 @@ struct TraitIQ1M {
                 out[sub * 8u + j] = fmaf(u, dl, bias);
             }
         }
+    }
+
+    __device__ static __forceinline__ float dot_tile_t1_lds(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        const _Float16* __restrict__ x_f16,
+        uint32_t K,
+        uint32_t k_tile_base,
+        const uint32_t* __restrict__ lds_lut) {
+        const TileHeader h  = load_header_nt(tile_ptr, lane);
+        const auto* qs_slab = reinterpret_cast<const uint32_t*>(tile_ptr + kQsOffset);
+        const auto* qh_slab = reinterpret_cast<const uint16_t*>(tile_ptr + kQhOffset);
+        const auto* lut_u16 = reinterpret_cast<const uint16_t*>(lds_lut);
+        float acc = 0.0f;
+        #pragma unroll 1
+        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+            const uint32_t idx  = sb * 32u + lane;
+            const uint32_t qs4  = load_u32_nt_dev(qs_slab + idx);
+            const uint32_t qh16 = static_cast<uint32_t>(load_u16_nt_dev(qh_slab + idx));
+            float dl1 = 0.0f;
+            float dl2 = 0.0f;
+            get_sb_scales(h, sb, dl1, dl2);
+            const float dls[2] = {dl1, dl2};
+            #pragma unroll
+            for (uint32_t half = 0u; half < 2u; ++half) {
+                float half_sum = 0.0f;
+                #pragma unroll
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    const uint32_t l = half * 2u + sub;
+                    float xv[8];
+                    load_x8_f32(x_f16, K, k_tile_base + sb * 32u + l * 8u, xv);
+                    const uint32_t nib    = (qh16 >> (4u * l)) & 0x0Fu;
+                    const uint32_t gi     = ((qs4 >> (8u * l)) & 0xFFu) | ((nib & 7u) << 8u);
+                    const float    dm1    = (nib & 8u) ? -1.125f : -0.875f;
+                    const uint32_t packed = static_cast<uint32_t>(lut_u16[gi & 2047u]);
+                    float sum_ux = 0.0f;
+                    float sum_x  = 0.0f;
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        const float u = static_cast<float>((packed >> (2u * j)) & 3u);
+                        sum_ux = fmaf(u, xv[j], sum_ux);
+                        sum_x += xv[j];
+                    }
+                    half_sum += fmaf(dm1, sum_x, sum_ux);
+                }
+                acc = fmaf(dls[half], half_sum, acc);
+            }
+        }
+        return acc;
     }
 
     __device__ static __forceinline__ float dot_tile_t1(

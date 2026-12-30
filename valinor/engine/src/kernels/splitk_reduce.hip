@@ -152,6 +152,77 @@ __global__ void k_splitk_reduce_qkvg_f16(QkvgLaunchPack pack) {
     static_cast<uint16_t*>(mat.y_out)[idx] = device::f32_to_u16_f16(sum);
 }
 
+// Deadlock-free fixed-order FP16 reduction for 2-way K-split straggler tiles emitted by
+// k_qkvg_prefill_gfx12_fp8_128x128: adds split-0 partial tile [128x128] into split-1 Y_f16.
+__launch_bounds__(kReduceThreads)
+__global__ void k_qkvg_fp8_straggler_add_f16(QkvgLaunchPack pack) {
+    const uint32_t strag_idx  = blockIdx.x;
+    const uint32_t grid_m     = pack.total_pref128_tiles;
+    const uint32_t grid_n     = (pack.T + 127u) >> 7u;
+    const uint32_t linear_bid = pack.fp8_split_base_tile + strag_idx;
+    constexpr uint32_t kGroupM = 8u;
+    const uint32_t num_pid_in_group = kGroupM * grid_n;
+    const uint32_t group_id         = linear_bid / num_pid_in_group;
+    const uint32_t first_pid_m      = group_id * kGroupM;
+    const uint32_t group_size_m     = (first_pid_m + kGroupM <= grid_m) ? kGroupM : (grid_m - first_pid_m);
+    const uint32_t rem              = linear_bid - group_id * num_pid_in_group;
+    const uint32_t pid_m            = first_pid_m + (rem % group_size_m);
+    const uint32_t pid_n            = rem / group_size_m;
+
+    uint32_t mat_id = 0u;
+    for (uint32_t m = 1u; m < pack.n_mats; ++m) {
+        if (pid_m >= pack.mats[m].tile128_offset) {
+            mat_id = m;
+        }
+    }
+    const auto&     mat     = pack.mats[mat_id];
+    const uint32_t  n_block = (pid_m - mat.tile128_offset) << 7u;
+    const uint32_t  t_block = pid_n << 7u;
+    const uint32_t  T       = pack.T;
+    const uint32_t  N       = mat.rows;
+    auto*           Y_f16   = static_cast<uint16_t*>(mat.y_out);
+    const uint16_t* strag   = pack.fp8_straggler_buf + static_cast<size_t>(strag_idx) * 16384u;
+
+    const uint32_t tid = threadIdx.x;
+    const bool vec16_ok =
+        ((N & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(Y_f16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(strag) & 15u) == 0u) &&
+        (n_block + 128u <= N) &&
+        (t_block + 128u <= T);
+    if (vec16_ok) {
+        const auto* strag_u4 = reinterpret_cast<const uint4*>(strag);
+        #pragma unroll 4
+        for (uint32_t c = tid; c < 2048u; c += kReduceThreads) {
+            const uint32_t t_l   = c >> 4u;
+            const uint32_t n_l8  = (c & 15u) << 3u;
+            const size_t   y_off = static_cast<size_t>(t_block + t_l) * N + n_block + n_l8;
+            const uint4    a_u4  = strag_u4[c];
+            const uint4    b_u4  = *reinterpret_cast<const uint4*>(Y_f16 + y_off);
+            uint16_t a[8], b[8], out[8];
+            __builtin_memcpy(a, &a_u4, 16u);
+            __builtin_memcpy(b, &b_u4, 16u);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                out[e] = device::f32_to_u16_f16(device::u16_f16_to_f32(a[e]) + device::u16_f16_to_f32(b[e]));
+            }
+            uint4 res{};
+            __builtin_memcpy(&res, out, 16u);
+            *reinterpret_cast<uint4*>(Y_f16 + y_off) = res;
+        }
+    } else {
+        for (uint32_t idx = tid; idx < 16384u; idx += kReduceThreads) {
+            const uint32_t t_g = t_block + (idx >> 7u);
+            const uint32_t n_g = n_block + (idx & 127u);
+            if (t_g < T && n_g < N) {
+                const size_t y_off = static_cast<size_t>(t_g) * N + n_g;
+                Y_f16[y_off] = device::f32_to_u16_f16(
+                    device::u16_f16_to_f32(strag[idx]) + device::u16_f16_to_f32(Y_f16[y_off]));
+            }
+        }
+    }
+}
+
 core::Status check_err(const char* name) {
     hipError_t err = hipGetLastError();
     if (err == hipSuccess) {
@@ -296,6 +367,29 @@ core::Status launch_splitk_reduce_qkvg_f16(
         stream.native_handle(),
         pack);
     return check_err("k_splitk_reduce_qkvg_f16");
+}
+
+core::Status launch_qkvg_fp8_straggler_add_f16(
+    const runtime::HipStream& stream,
+    const QkvgLaunchPack& pack) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const uint32_t grid_n  = (pack.T + 127u) >> 7u;
+    const uint32_t n_total = pack.total_pref128_tiles * grid_n;
+    if (pack.fp8_straggler_buf == nullptr || pack.fp8_split_base_tile >= n_total) {
+        return core::Status::Ok();
+    }
+    const uint32_t n_strag = n_total - pack.fp8_split_base_tile;
+    hipLaunchKernelGGL(
+        k_qkvg_fp8_straggler_add_f16,
+        dim3(n_strag),
+        dim3(kReduceThreads),
+        0,
+        stream.native_handle(),
+        pack);
+    return check_err("k_qkvg_fp8_straggler_add_f16");
 }
 
 namespace {

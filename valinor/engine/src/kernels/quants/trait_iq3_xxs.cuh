@@ -10,13 +10,14 @@
 namespace valinor::engine::kernels::device {
 
 struct TraitIQ3XXS {
-    static constexpr QuantId  kQuantId      = QuantId::IQ3_XXS;
-    static constexpr uint32_t kHeaderBytes  = 128u;
-    static constexpr uint32_t kQsOffset     = 128u;
-    static constexpr uint32_t kAuxOffset    = 128u + 2048u;
-    static constexpr uint32_t kPayloadBytes = 3072u;
-    static constexpr uint32_t kTileBytes    = 3200u;
-    static constexpr uint32_t kLutBytes     = sizeof(iq_dev::kDevGridIq3Xxs) * 2u; // 2 KiB pre-decoded Half2 (0 extra LDS!)
+    static constexpr QuantId  kQuantId          = QuantId::IQ3_XXS;
+    static constexpr uint32_t kHeaderBytes      = 128u;
+    static constexpr uint32_t kQsOffset         = 128u;
+    static constexpr uint32_t kAuxOffset        = 128u + 2048u;
+    static constexpr uint32_t kPayloadBytes     = 3072u;
+    static constexpr uint32_t kTileBytes        = 3200u;
+    static constexpr uint32_t kLutBytes         = sizeof(iq_dev::kDevGridIq3Xxs) * 2u; // 2 KiB pre-decoded Half2 (0 extra LDS!)
+    static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
         float d;
@@ -32,7 +33,7 @@ struct TraitIQ3XXS {
         uint32_t* __restrict__ lds_lut,
         uint32_t tid,
         uint32_t n_threads) {
-        coop_load_lut_u8_to_f16_lds(lds_lut, iq_dev::kDevGridIq3Xxs, sizeof(iq_dev::kDevGridIq3Xxs), 1.0f, tid, n_threads);
+        coop_load_lut_u8_to_f16_lds(lds_lut, iq_dev::kDevGridIq3Xxs, sizeof(iq_dev::kDevGridIq3Xxs), 0.03125f, tid, n_threads);
     }
 
     __device__ static __forceinline__ TileHeader load_header(
@@ -195,7 +196,7 @@ struct TraitIQ3XXS {
                     sum_qx = fmaf(w[j], xv[j], sum_qx);
                 }
             }
-            acc = fmaf(db, sum_qx, acc);
+            acc = fmaf(db * 32.0f, sum_qx, acc);
         }
         return acc;
     }
@@ -238,6 +239,56 @@ struct TraitIQ3XXS {
             acc = fmaf(db, sum_qx, acc);
         }
         return acc;
+    }
+
+    // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface
+    using RawHdrFp8 = float;
+    using Raw16Fp8  = uint2; // x = qpair, y = aux32
+
+    __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return reinterpret_cast<const float*>(tile_ptr)[lane];
+    }
+
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
+        const RawHdrFp8& raw,
+        float w_scale) {
+        TileHeader h{};
+        h.d = raw * w_scale;
+        return h;
+    }
+
+    __device__ static __forceinline__ Raw16Fp8 prefetch_raw_16_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t half_idx = chunk16 & 1u;
+        const uint32_t idx      = sb * 32u + lane;
+        const uint32_t qpair    = reinterpret_cast<const uint32_t*>(tile_ptr + kQsOffset)[idx * 2u + half_idx];
+        const uint32_t aux32    = reinterpret_cast<const uint32_t*>(tile_ptr + kAuxOffset)[idx];
+        return make_uint2(qpair, aux32);
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        float) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        const uint32_t half_idx = chunk16 & 1u;
+        const float    db       = h.d * (0.5f + static_cast<float>(raw.y >> 28u)) * 0.5f;
+        const uint32_t l0       = half_idx * 2u;
+        const uint32_t l1       = l0 + 1u;
+        _Float16 h16[16];
+        decode_8_f16(raw.x & 0xFFu, (raw.x >> 8u) & 0xFFu, (raw.y >> (7u * l0)) & 0x7Fu, db, h16);
+        decode_8_f16((raw.x >> 16u) & 0xFFu, (raw.x >> 24u) & 0xFFu, (raw.y >> (7u * l1)) & 0x7Fu, db, h16 + 8u);
+        return pack_f16_16_to_fp8_gfx12(h16);
+#else
+        (void)raw; (void)h; (void)chunk16;
+        return make_uint4(0u, 0u, 0u, 0u);
+#endif
     }
 };
 

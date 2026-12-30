@@ -3260,3 +3260,197 @@ TEST_CASE("GPU: Equal-citizenship universal gfx12 FP8 prefill + mixed-quant QKVG
         }
     }
 }
+
+TEST_CASE("GPU: NVFP4 UE4M3 subnormal/NaN & MXFP4 E8M0 low-exponent edge-scale exactness regression") {
+    const int dev_id = pick_gpu_device();
+    auto stream = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream.ok());
+
+    constexpr uint32_t N = 64u;
+    constexpr uint32_t K = 256u;
+    auto scratch = HipDeviceBuffer::allocate(8ULL << 20, dev_id).value();
+
+    auto build_edge_matrix = [&](QuantId q, const std::vector<uint8_t>& scales) -> SyntheticMatrix {
+        SyntheticMatrix m{};
+        m.quant = q;
+        m.rows  = N;
+        m.cols  = K;
+        const size_t row_bytes = static_cast<size_t>(raw_gguf_row_bytes(q, K));
+        m.raw_gguf.assign(static_cast<size_t>(N) * row_bytes, 0u);
+        uint32_t rng = 0x51A7u ^ static_cast<uint32_t>(q);
+        for (uint32_t r = 0u; r < N; ++r) {
+            uint8_t* row = m.raw_gguf.data() + static_cast<size_t>(r) * row_bytes;
+            if (q == QuantId::NVFP4) {
+                for (uint32_t b = 0u; b < K / 64u; ++b) {
+                    uint8_t* blk = row + static_cast<size_t>(b) * 36u;
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        blk[s] = scales[(r * 16u + b * 4u + s) % scales.size()];
+                    }
+                    for (uint32_t i = 4u; i < 36u; ++i) {
+                        blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                    }
+                }
+            } else {
+                for (uint32_t b = 0u; b < K / 32u; ++b) {
+                    uint8_t* blk = row + static_cast<size_t>(b) * 17u;
+                    blk[0] = scales[(r * 8u + b) % scales.size()];
+                    for (uint32_t i = 1u; i < 17u; ++i) {
+                        blk[i] = static_cast<uint8_t>(next_rng(rng) & 0xFFu);
+                    }
+                }
+            }
+        }
+        m.dequant_ref.assign(static_cast<size_t>(N) * K, 0.0f);
+        for (uint32_t r = 0u; r < N; ++r) {
+            REQUIRE(dequantize_gguf_row_f32(
+                q,
+                std::span<const uint8_t>(m.raw_gguf.data() + static_cast<size_t>(r) * row_bytes, row_bytes),
+                K,
+                std::span<float>(m.dequant_ref.data() + static_cast<size_t>(r) * K, K)).ok());
+        }
+        const uint64_t rep_bytes = repacked_matrix_bytes(q, N, K);
+        m.repacked.assign(static_cast<size_t>(rep_bytes), 0u);
+        REQUIRE(repack_gguf_rows_to_tile32x256(q, m.raw_gguf, 0u, N, K, m.repacked).ok());
+        m.dev_buf = HipDeviceBuffer::allocate(static_cast<size_t>(rep_bytes), dev_id).value();
+        REQUIRE(m.dev_buf.copy_from_host(m.repacked.data(), static_cast<size_t>(rep_bytes)).ok());
+        m.tensor = WeightTensor::make_repacked(m.dev_buf.data(), N, K, q);
+        m.tensor.fp8_w_scale = compute_tile32x256_fp8_w_scale(q, m.repacked, N, K);
+        REQUIRE(m.tensor.valid());
+        return m;
+    };
+
+    // Exercise ALL NVFP4 UE4M3 subnormal codes (0x00..0x07), first normal (0x08), high bit masked (0x81),
+    // and NaN code (0x7F -> 0.0), plus MXFP4 E8M0 low exponents down to FP16 subnormal range (105..128) & 0x00/0xFF.
+    const std::vector<uint8_t> nv_scales = {0x00u, 0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u, 0x10u, 0x38u, 0x7Fu, 0x81u};
+    const std::vector<uint8_t> mx_scales = {0x00u, 108u, 112u, 113u, 114u, 115u, 116u, 120u, 127u, 130u};
+    auto W_nv = build_edge_matrix(QuantId::NVFP4, nv_scales);
+    auto W_mx = build_edge_matrix(QuantId::MXFP4, mx_scales);
+
+    for (const SyntheticMatrix* Wm : {&W_nv, &W_mx}) {
+        CAPTURE(quant_id_name(Wm->quant));
+        for (uint32_t T : {1u, 16u, 128u}) {
+            CAPTURE(T);
+            const auto hx = make_synthetic_x_f16(T, K, 9100u + T);
+            auto dx = HipDeviceBuffer::allocate(hx.size() * sizeof(uint16_t), dev_id).value();
+            auto dy = HipDeviceBuffer::allocate(static_cast<size_t>(T) * N * sizeof(float), dev_id).value();
+            REQUIRE(dx.copy_from_host(hx.data(), hx.size() * sizeof(uint16_t)).ok());
+            REQUIRE(gemm_f16_in_f32_out(
+                stream.value(), Wm->tensor, dx.data(), dy.as<float>(), T,
+                scratch.data(), scratch.size_bytes()).ok());
+            REQUIRE(stream.value().synchronize().ok());
+            std::vector<float> got(static_cast<size_t>(T) * N);
+            REQUIRE(dy.copy_to_host(got.data(), got.size() * sizeof(float)).ok());
+            const auto ref = cpu_gemm_ref(*Wm, hx, T);
+            for (size_t i = 0u; i < got.size(); ++i) {
+                REQUIRE(std::isfinite(got[i]));
+                const double tol = (T == 1u) ? (ref.fp32_acc_tol[i] + 1e-4) : (ref.wmma_bound[i] + 2e-3);
+                CHECK(std::abs(static_cast<double>(got[i]) - ref.wmma_f64[i]) <= tol);
+            }
+        }
+    }
+}
+
+TEST_CASE("GPU: gfx12 FP8 QKVG 2-way K-split straggler path (aligned + tail boundary + bit-exact determinism)") {
+    const int dev_id = pick_gpu_device();
+    hipDeviceProp_t prop{};
+    REQUIRE(hipGetDeviceProperties(&prop, dev_id) == hipSuccess);
+    if (std::strncmp(prop.gcnArchName, "gfx12", 5) != 0) {
+        return; // gfx12 native FP8 prefill path only
+    }
+    auto stream = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream.ok());
+
+    // Shape yielding 36 row-tiles per 2-matrix group -> 36 * 4 = 144 tiles at T=500..512
+    // (128 full-K + 16 straggler 2-way K-split tiles on 64-CU gfx1201!).
+    constexpr uint32_t Nq = 4096u;
+    constexpr uint32_t Nk = 512u;
+    constexpr uint32_t Nv = 512u;
+    constexpr uint32_t Ng = 4096u;
+    constexpr uint32_t K  = 2048u;
+
+    // 4 MiB scratch (exact size used by --bench-quants: 1.0 MiB x_fp8 + 3.0 MiB free tail >= 512 KiB straggler buf)
+    auto scratch = HipDeviceBuffer::allocate(4ULL << 20, dev_id).value();
+
+    struct PairCase { QuantId a; QuantId b; uint32_t T; uint32_t seed; };
+    const PairCase cases[] = {
+        {QuantId::Q4_K,    QuantId::Q5_K,  512u, 9301u}, // aligned vec16 straggler reduce
+        {QuantId::IQ2_XXS, QuantId::IQ3_S, 500u, 9401u}, // non-128-multiple T boundary straggler reduce
+    };
+
+    ScopedGfx12NativeWmma on(true);
+    for (const auto& tc : cases) {
+        CAPTURE(quant_id_name(tc.a));
+        CAPTURE(quant_id_name(tc.b));
+        CAPTURE(tc.T);
+        auto Wq = create_synthetic_matrix(dev_id, tc.a, Nq, K, tc.seed);
+        auto Wk = create_synthetic_matrix(dev_id, tc.a, Nk, K, tc.seed + 13u);
+        auto Wv = create_synthetic_matrix(dev_id, tc.b, Nv, K, tc.seed + 29u);
+        auto Wg = create_synthetic_matrix(dev_id, tc.b, Ng, K, tc.seed + 43u);
+
+        auto hx = make_synthetic_x_f16(tc.T, K, tc.seed + 71u);
+        for (uint16_t& h : hx) {
+            h = f32_to_f16(f16_to_f32(h) * 0.25f);
+        }
+        auto dx  = HipDeviceBuffer::allocate(hx.size() * sizeof(uint16_t), dev_id).value();
+        auto dq1 = HipDeviceBuffer::allocate(static_cast<size_t>(tc.T) * Nq * 2u, dev_id).value();
+        auto dk1 = HipDeviceBuffer::allocate(static_cast<size_t>(tc.T) * Nk * 2u, dev_id).value();
+        auto dv1 = HipDeviceBuffer::allocate(static_cast<size_t>(tc.T) * Nv * 2u, dev_id).value();
+        auto dg1 = HipDeviceBuffer::allocate(static_cast<size_t>(tc.T) * Ng * 2u, dev_id).value();
+        auto dq2 = HipDeviceBuffer::allocate(static_cast<size_t>(tc.T) * Nq * 2u, dev_id).value();
+        auto dk2 = HipDeviceBuffer::allocate(static_cast<size_t>(tc.T) * Nk * 2u, dev_id).value();
+        auto dv2 = HipDeviceBuffer::allocate(static_cast<size_t>(tc.T) * Nv * 2u, dev_id).value();
+        auto dg2 = HipDeviceBuffer::allocate(static_cast<size_t>(tc.T) * Ng * 2u, dev_id).value();
+        REQUIRE(dx.copy_from_host(hx.data(), hx.size() * sizeof(uint16_t)).ok());
+
+        REQUIRE(gemm_qkvg_f16_in_f16_out(
+            stream.value(), Wq.tensor, Wk.tensor, Wv.tensor, &Wg.tensor,
+            dx.data(), dq1.data(), dk1.data(), dv1.data(), dg1.data(),
+            tc.T, scratch.data(), scratch.size_bytes()).ok());
+        REQUIRE(gemm_qkvg_f16_in_f16_out(
+            stream.value(), Wq.tensor, Wk.tensor, Wv.tensor, &Wg.tensor,
+            dx.data(), dq2.data(), dk2.data(), dv2.data(), dg2.data(),
+            tc.T, scratch.data(), scratch.size_bytes()).ok());
+        REQUIRE(stream.value().synchronize().ok());
+
+        auto verify = [&](const SyntheticMatrix& W, HipDeviceBuffer& d1, HipDeviceBuffer& d2, const char* lbl) {
+            const size_t n = static_cast<size_t>(tc.T) * W.rows;
+            std::vector<uint16_t> h1(n), h2(n);
+            REQUIRE(d1.copy_to_host(h1.data(), n * 2u).ok());
+            REQUIRE(d2.copy_to_host(h2.data(), n * 2u).ok());
+            CHECK_MESSAGE(std::memcmp(h1.data(), h2.data(), n * 2u) == 0, lbl);
+
+            // Spot-check CPU reference across 4 strided tokens (first, mid, straggler tail, last token)
+            // covering EVERY row (including the last 128-row straggler tiles!).
+            const uint32_t sample_ts[4] = {0u, 128u, tc.T - 64u, tc.T - 1u};
+            double dot = 0.0, ng = 0.0, nr = 0.0, diff2 = 0.0;
+            for (uint32_t t : sample_ts) {
+                for (uint32_t r = 0u; r < W.rows; ++r) {
+                    double acc = 0.0;
+                    const float*    wr = W.dequant_ref.data() + static_cast<size_t>(r) * K;
+                    const uint16_t* xr = hx.data() + static_cast<size_t>(t) * K;
+                    for (uint32_t k = 0u; k < K; ++k) {
+                        acc += static_cast<double>(wr[k]) * static_cast<double>(f16_to_f32(xr[k]));
+                    }
+                    const float got = f16_to_f32(h1[static_cast<size_t>(t) * W.rows + r]);
+                    REQUIRE(std::isfinite(got));
+                    const double d = static_cast<double>(got) - acc;
+                    dot   += static_cast<double>(got) * acc;
+                    ng    += static_cast<double>(got) * static_cast<double>(got);
+                    nr    += acc * acc;
+                    diff2 += d * d;
+                }
+            }
+            const double cos_sim = dot / (std::sqrt(ng) * std::sqrt(nr) + 1e-12);
+            const double rel_err = std::sqrt(diff2 / (nr + 1e-12));
+            CAPTURE(lbl);
+            CAPTURE(cos_sim);
+            CAPTURE(rel_err);
+            CHECK(cos_sim >= 0.995);
+            CHECK(rel_err <= 0.08);
+        };
+        verify(Wq, dq1, dq2, "strag_q");
+        verify(Wk, dk1, dk2, "strag_k");
+        verify(Wv, dv1, dv2, "strag_v");
+        verify(Wg, dg1, dg2, "strag_g");
+    }
+}

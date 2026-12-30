@@ -12,8 +12,9 @@ struct TraitQ5K {
     static constexpr uint32_t kHeaderBytes  = 512u;
     static constexpr uint32_t kQsBytes      = 4096u;
     static constexpr uint32_t kQhOffset     = 512u + 4096u;
-    static constexpr uint32_t kPayloadBytes = 5120u;
-    static constexpr uint32_t kTileBytes    = 5632u;
+    static constexpr uint32_t kPayloadBytes     = 5120u;
+    static constexpr uint32_t kTileBytes        = 5632u;
+    static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
         float    d;
@@ -189,6 +190,71 @@ struct TraitQ5K {
             acc = fmaf(neg_dm, sum_x, acc);
         }
         return acc;
+    }
+
+    // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface
+    using RawHdrFp8 = uint4;
+    struct Raw16Fp8 {
+        uint2    q;
+        uint32_t qh;
+    };
+
+    __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return reinterpret_cast<const uint4*>(tile_ptr)[lane];
+    }
+
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
+        const RawHdrFp8& raw,
+        float w_scale) {
+        TileHeader h = unpack_header(raw);
+        h.d        *= w_scale;
+        h.neg_dmin *= w_scale;
+        return h;
+    }
+
+    __device__ static __forceinline__ Raw16Fp8 prefetch_raw_16_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t half_idx = chunk16 & 1u;
+        Raw16Fp8 r{};
+        r.q  = reinterpret_cast<const uint2*>(tile_ptr + kHeaderBytes)[(sb * 32u + lane) * 2u + half_idx];
+        r.qh = reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset)[sb * 32u + lane];
+        return r;
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        float) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        const uint32_t sb = chunk16 >> 1u;
+        const uint32_t hm = raw.qh >> ((chunk16 & 1u) * 16u);
+        float ds = 0.0f;
+        float neg_dm = 0.0f;
+        get_sb_scale_min(h, sb, ds, neg_dm);
+        auto pack8 = [&](uint32_t qw, uint32_t hm8) __attribute__((always_inline)) -> uint2 {
+            auto val_f = [&](uint32_t i) __attribute__((always_inline)) -> float {
+                const uint32_t q5 = ((qw >> (4u * i)) & 0x0Fu) | (((hm8 >> i) & 1u) << 4u);
+                return fmaf(static_cast<float>(q5), ds, neg_dm);
+            };
+            uint32_t p0 = cvt_pk_fp8_f32_gfx12<false>(val_f(0u), val_f(1u), 0u);
+            p0          = cvt_pk_fp8_f32_gfx12<true >(val_f(2u), val_f(3u), p0);
+            uint32_t p1 = cvt_pk_fp8_f32_gfx12<false>(val_f(4u), val_f(5u), 0u);
+            p1          = cvt_pk_fp8_f32_gfx12<true >(val_f(6u), val_f(7u), p1);
+            return make_uint2(p0, p1);
+        };
+        const uint2 lo = pack8(raw.q.x, hm & 0xFFu);
+        const uint2 hi = pack8(raw.q.y, (hm >> 8u) & 0xFFu);
+        return make_uint4(lo.x, lo.y, hi.x, hi.y);
+#else
+        (void)raw; (void)h; (void)chunk16;
+        return make_uint4(0u, 0u, 0u, 0u);
+#endif
     }
 };
 

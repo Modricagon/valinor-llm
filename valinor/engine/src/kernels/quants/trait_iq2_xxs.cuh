@@ -22,14 +22,14 @@ struct TraitIQ2XXS {
 
     struct Chunk32 {
         uint2 aux; // x = 4 x uint8 grid idx, y = 4 x 7b sign idx | (scale4 << 28)
-        float db;
+        float d;   // defer scale unpack to decode so load_chunk32_nt never stalls on aux.y
     };
 
     __device__ static __forceinline__ void load_lut_lds(
         uint32_t* __restrict__ lds_lut,
         uint32_t tid,
         uint32_t n_threads) {
-        coop_load_lut_u8_to_f16_lds(lds_lut, iq_dev::kDevGridIq2Xxs, sizeof(iq_dev::kDevGridIq2Xxs), 1.0f, tid, n_threads);
+        coop_load_lut_u8_to_f16_lds(lds_lut, iq_dev::kDevGridIq2Xxs, sizeof(iq_dev::kDevGridIq2Xxs), 0.03125f, tid, n_threads);
     }
 
     __device__ static __forceinline__ TileHeader load_header(
@@ -48,6 +48,10 @@ struct TraitIQ2XXS {
         return h;
     }
 
+    __device__ static __forceinline__ float chunk_db(const Chunk32& c) {
+        return c.d * (0.5f + static_cast<float>(c.aux.y >> 28u)) * 0.25f;
+    }
+
     __device__ static __forceinline__ Chunk32 load_chunk32(
         const uint8_t* __restrict__ tile_ptr,
         const TileHeader& h,
@@ -56,7 +60,7 @@ struct TraitIQ2XXS {
         Chunk32 c{};
         const auto* payload = reinterpret_cast<const uint2*>(tile_ptr + kHeaderBytes);
         c.aux = payload[sb * 32u + lane];
-        c.db  = h.d * (0.5f + static_cast<float>(c.aux.y >> 28u)) * 0.25f;
+        c.d   = h.d;
         return c;
     }
 
@@ -68,7 +72,7 @@ struct TraitIQ2XXS {
         Chunk32 c{};
         const auto* payload = reinterpret_cast<const uint2*>(tile_ptr + kHeaderBytes);
         c.aux = load_u2_nt_dev(payload + sb * 32u + lane);
-        c.db  = h.d * (0.5f + static_cast<float>(c.aux.y >> 28u)) * 0.25f;
+        c.d   = h.d;
         return c;
     }
 
@@ -98,10 +102,11 @@ struct TraitIQ2XXS {
         const Chunk32& c,
         uint32_t half_idx,
         _Float16 out[16]) {
+        const float    db = chunk_db(c);
         const uint32_t l0 = half_idx * 2u;
         const uint32_t l1 = l0 + 1u;
-        decode_8_f16((c.aux.x >> (8u * l0)) & 0xFFu, (c.aux.y >> (7u * l0)) & 0x7Fu, c.db, out);
-        decode_8_f16((c.aux.x >> (8u * l1)) & 0xFFu, (c.aux.y >> (7u * l1)) & 0x7Fu, c.db, out + 8u);
+        decode_8_f16((c.aux.x >> (8u * l0)) & 0xFFu, (c.aux.y >> (7u * l0)) & 0x7Fu, db, out);
+        decode_8_f16((c.aux.x >> (8u * l1)) & 0xFFu, (c.aux.y >> (7u * l1)) & 0x7Fu, db, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_half16_f16_lds(
@@ -109,10 +114,17 @@ struct TraitIQ2XXS {
         uint32_t half_idx,
         const uint32_t* __restrict__ lds_lut,
         _Float16 out[16]) {
+        const float    db = chunk_db(c);
         const uint32_t l0 = half_idx * 2u;
         const uint32_t l1 = l0 + 1u;
-        decode_8_f16_lds((c.aux.x >> (8u * l0)) & 0xFFu, (c.aux.y >> (7u * l0)) & 0x7Fu, c.db, lds_lut, out);
-        decode_8_f16_lds((c.aux.x >> (8u * l1)) & 0xFFu, (c.aux.y >> (7u * l1)) & 0x7Fu, c.db, lds_lut, out + 8u);
+        const auto*    lut4 = reinterpret_cast<const uint4*>(lds_lut);
+        // Issue BOTH 128-bit LDS grid loads back-to-back before sign/scale decode to halve s_wait_dscnt stalls!
+        const uint4    g0 = lut4[(c.aux.x >> (8u * l0)) & 0xFFu];
+        const uint4    g1 = lut4[(c.aux.x >> (8u * l1)) & 0xFFu];
+        const uint32_t s0 = iq_dev::ksigns_iq2xs_dev((c.aux.y >> (7u * l0)) & 0x7Fu);
+        const uint32_t s1 = iq_dev::ksigns_iq2xs_dev((c.aux.y >> (7u * l1)) & 0x7Fu);
+        decode_half2_quad_signed_f16(g0, s0, db, out);
+        decode_half2_quad_signed_f16(g1, s1, db, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -132,14 +144,15 @@ struct TraitIQ2XXS {
         uint32_t chunk16,
         float out[16]) {
         const Chunk32  c        = load_chunk32(tile_ptr, h, lane, chunk16 >> 1u);
+        const float    db       = chunk_db(c);
         const uint32_t half_idx = chunk16 & 1u;
         #pragma unroll
         for (uint32_t sub = 0u; sub < 2u; ++sub) {
             const uint32_t l     = half_idx * 2u + sub;
             const uint64_t g     = iq_dev::kDevGridIq2Xxs[(c.aux.x >> (8u * l)) & 0xFFu];
             const uint32_t signs = iq_dev::ksigns_iq2xs_dev((c.aux.y >> (7u * l)) & 0x7Fu);
-            decode_grid4_signed_f32(static_cast<uint32_t>(g), signs & 0x0Fu, c.db, out + sub * 8u);
-            decode_grid4_signed_f32(static_cast<uint32_t>(g >> 32u), signs >> 4u, c.db, out + sub * 8u + 4u);
+            decode_grid4_signed_f32(static_cast<uint32_t>(g), signs & 0x0Fu, db, out + sub * 8u);
+            decode_grid4_signed_f32(static_cast<uint32_t>(g >> 32u), signs >> 4u, db, out + sub * 8u + 4u);
         }
     }
 
@@ -172,7 +185,7 @@ struct TraitIQ2XXS {
                     sum_qx = fmaf(w[j], xv[j], sum_qx);
                 }
             }
-            acc = fmaf(db, sum_qx, acc);
+            acc = fmaf(db * 32.0f, sum_qx, acc);
         }
         return acc;
     }

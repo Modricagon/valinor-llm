@@ -8,12 +8,13 @@
 namespace valinor::engine::kernels::device {
 
 struct TraitQ5_0 {
-    static constexpr QuantId  kQuantId      = QuantId::Q5_0;
-    static constexpr uint32_t kHeaderBytes  = 512u;
-    static constexpr uint32_t kQsOffset     = 512u;
-    static constexpr uint32_t kQhOffset     = 512u + 4096u;
-    static constexpr uint32_t kPayloadBytes = 5120u;
-    static constexpr uint32_t kTileBytes    = 5632u;
+    static constexpr QuantId  kQuantId          = QuantId::Q5_0;
+    static constexpr uint32_t kHeaderBytes      = 512u;
+    static constexpr uint32_t kQsOffset         = 512u;
+    static constexpr uint32_t kQhOffset         = 512u + 4096u;
+    static constexpr uint32_t kPayloadBytes     = 5120u;
+    static constexpr uint32_t kTileBytes        = 5632u;
+    static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
         uint4 d_f16_u4; // 8 x uint16_t binary16 scales for the 8 x 32-elem blocks
@@ -92,9 +93,8 @@ struct TraitQ5_0 {
         const uint32_t w0 = (half_idx == 0u) ? c.qs.x : c.qs.z;
         const uint32_t w1 = (half_idx == 0u) ? c.qs.y : c.qs.w;
         const uint32_t hm = c.qh_mask >> (half_idx * 16u);
-        const float bias = -16.0f * c.d;
-        decode_u32_5bit_8_f16(w0, hm & 0xFFu, c.d, bias, out);
-        decode_u32_5bit_8_f16(w1, (hm >> 8u) & 0xFFu, c.d, bias, out + 8u);
+        decode_u32_5bit_m16_8_f16(w0, hm & 0xFFu, c.d, out);
+        decode_u32_5bit_m16_8_f16(w1, (hm >> 8u) & 0xFFu, c.d, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -110,9 +110,8 @@ struct TraitQ5_0 {
         const uint2    q    = qs_u2[(sb * 32u + lane) * 2u + half_idx];
         const uint32_t hm   = qh_slab[sb * 32u + lane] >> (half_idx * 16u);
         const float    d    = get_sb_scale(h, sb);
-        const float    bias = -16.0f * d;
-        decode_u32_5bit_8_f16(q.x, hm & 0xFFu, d, bias, out);
-        decode_u32_5bit_8_f16(q.y, (hm >> 8u) & 0xFFu, d, bias, out + 8u);
+        decode_u32_5bit_m16_8_f16(q.x, hm & 0xFFu, d, out);
+        decode_u32_5bit_m16_8_f16(q.y, (hm >> 8u) & 0xFFu, d, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f32(
@@ -172,6 +171,58 @@ struct TraitQ5_0 {
             acc = fmaf(d, fmaf(-16.0f, sum_x, sum_qx), acc);
         }
         return acc;
+    }
+
+    // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface
+    using RawHdrFp8 = uint4;
+    struct Raw16Fp8 {
+        uint2    q;
+        uint32_t qh;
+    };
+
+    __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return reinterpret_cast<const uint4*>(tile_ptr)[lane];
+    }
+
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
+        const RawHdrFp8& raw,
+        float) {
+        TileHeader h{};
+        h.d_f16_u4 = raw;
+        return h;
+    }
+
+    __device__ static __forceinline__ Raw16Fp8 prefetch_raw_16_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t half_idx = chunk16 & 1u;
+        const uint32_t idx      = sb * 32u + lane;
+        Raw16Fp8 r{};
+        r.q  = reinterpret_cast<const uint2*>(tile_ptr + kQsOffset)[idx * 2u + half_idx];
+        r.qh = reinterpret_cast<const uint32_t*>(tile_ptr + kQhOffset)[idx];
+        return r;
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        float w_scale) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        const uint32_t hm = raw.qh >> ((chunk16 & 1u) * 16u);
+        const float    d  = get_sb_scale(h, chunk16 >> 1u) * w_scale;
+        _Float16 h16[16];
+        decode_u32_5bit_m16_8_f16(raw.q.x, hm & 0xFFu, d, h16);
+        decode_u32_5bit_m16_8_f16(raw.q.y, (hm >> 8u) & 0xFFu, d, h16 + 8u);
+        return pack_f16_16_to_fp8_gfx12(h16);
+#else
+        (void)raw; (void)h; (void)chunk16; (void)w_scale;
+        return make_uint4(0u, 0u, 0u, 0u);
+#endif
     }
 };
 

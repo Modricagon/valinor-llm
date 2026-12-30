@@ -1,6 +1,8 @@
 // Clean-room device IQ codebook tables with per-table re-entrancy guards so any subset
 // of trait_*.cuh headers can be included in any order with zero unused-variable warnings.
 
+#include "kernels/wmma_adapter.cuh"
+
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
@@ -40,37 +42,33 @@ __device__ __forceinline__ int32_t iq4nl_val_dev(uint32_t idx4) {
 #endif
 }
 
-// Fast 1-op Wave32 cross-lane FP16 lookup for kvalues_iq4nl[0..15] via ds_bpermute (0 bank conflicts, 0 LDS!).
-// Safe whenever lanes 0..15 of the Wave32 are active (all GEMM decode/prefill/embed kernels).
-__device__ __forceinline__ uint32_t iq4nl_lane_f16_bits(uint32_t /*tile_row*/) {
-    const uint32_t hw_lane = threadIdx.x & 31u;
-    const _Float16 h = static_cast<_Float16>(static_cast<float>(iq4nl_val_dev(hw_lane & 15u)));
-    uint16_t b16 = 0u;
-    __builtin_memcpy(&b16, &h, 2u);
-    return static_cast<uint32_t>(b16);
+// Unused placeholder retained for API compatibility: IQ4 decode now uses zero-stall v_perm_b32 + v_bfi_b32
+// (ZERO ds_bpermute, ZERO s_wait_dscnt, ZERO lane-LUT VGPR, 100% WMMA-exact FP32 multiply via v_fma_mixlo/hi_f16).
+__device__ __forceinline__ uint32_t iq4nl_lane_f16_bits(uint32_t /*tile_row*/ = 0u) {
+    return 0u;
 }
 
-__device__ __forceinline__ void decode_iq4nl_u32_8_f16(
-    uint32_t w,
-    float dl,
-    uint32_t lut_f16_bits,
-    _Float16* out8) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
-    #pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        const uint32_t q    = (w >> (4u * i)) & 0x0Fu;
-        const uint32_t bits = static_cast<uint32_t>(
-            __builtin_amdgcn_ds_bpermute(static_cast<int>(q << 2u), static_cast<int>(lut_f16_bits)));
-        _Float16 h{};
-        __builtin_memcpy(&h, &bits, 2u);
-        out8[i] = static_cast<_Float16>(fmaf(static_cast<float>(h), dl, 0.0f));
-    }
+__device__ __forceinline__ uint32_t iq4nl_lane_f32_bits() {
+    return 0u;
+}
+
+// Lookup 4 x 4-bit IQ4 nibbles packed in 4 bytes of sel (each byte in 0..15) -> 4 unsigned bytes (q_i + 128).
+// Uses 2x v_perm_b32 + 1x v_mul_lo_u32 + 1x v_bfi_b32 — ZERO LDS, ZERO ds_bpermute, ZERO s_wait_dscnt!
+__device__ __forceinline__ uint32_t iq4nl_lookup4_u8_bias128(uint32_t sel) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t se7 = sel & 0x07070707u;
+    const uint32_t p0  = __builtin_amdgcn_perm(0x766A5D4Fu, 0x3F2D1801u, se7);
+    const uint32_t p1  = __builtin_amdgcn_perm(0xF1D9C5B5u, 0xA6998D81u, se7);
+    const uint32_t m   = ((sel >> 3u) & 0x01010101u) * 0xFFu;
+    return (p1 & m) | (p0 & ~m);
 #else
-    (void)lut_f16_bits;
+    uint32_t out = 0u;
     #pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        out8[i] = static_cast<_Float16>(static_cast<float>(iq4nl_val_dev((w >> (4u * i)) & 0x0Fu)) * dl);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t b = static_cast<uint32_t>(iq4nl_val_dev((sel >> (8u * i)) & 0x0Fu) + 128);
+        out |= (b & 0xFFu) << (8u * i);
     }
+    return out;
 #endif
 }
 
@@ -80,19 +78,26 @@ __device__ __forceinline__ void decode_iq4nl_shift_u32_8_f16(
     uint32_t shift_flag,
     uint32_t lut_f16_bits,
     _Float16* out8) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
-    const float bias = shift_flag ? (4.0f * dl) : 0.0f;
-    #pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        const uint32_t q    = (w >> (4u * i)) & 0x0Fu;
-        const uint32_t bits = static_cast<uint32_t>(
-            __builtin_amdgcn_ds_bpermute(static_cast<int>(q << 2u), static_cast<int>(lut_f16_bits)));
-        _Float16 h{};
-        __builtin_memcpy(&h, &bits, 2u);
-        out8[i] = static_cast<_Float16>(fmaf(static_cast<float>(h), dl, bias));
-    }
-#else
     (void)lut_f16_bits;
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+    // FP16(-1152.0) = 0xE480, FP16(-1148.0) = 0xE47C (exact!). Single branchless Half2 select avoids 4x f32->f16!
+    const uint32_t neg_bits = shift_flag ? 0xE47CE47Cu : 0xE480E480u;
+    const Half2    kNeg     = bits_to_half2(neg_bits);
+    const uint32_t be    = iq4nl_lookup4_u8_bias128(w & 0x0F0F0F0Fu);
+    const uint32_t bo    = iq4nl_lookup4_u8_bias128((w >> 4u) & 0x0F0F0F0Fu);
+    const Half2    q04   = bits_to_half2((be & 0x00FF00FFu) | 0x64006400u) + kNeg;
+    const Half2    q26   = bits_to_half2(((be >> 8u) & 0x00FF00FFu) | 0x64006400u) + kNeg;
+    const Half2    q15   = bits_to_half2((bo & 0x00FF00FFu) | 0x64006400u) + kNeg;
+    const Half2    q37   = bits_to_half2(((bo >> 8u) & 0x00FF00FFu) | 0x64006400u) + kNeg;
+    out8[0] = static_cast<_Float16>(fmaf(static_cast<float>(q04[0]), dl, 0.0f));
+    out8[1] = static_cast<_Float16>(fmaf(static_cast<float>(q15[0]), dl, 0.0f));
+    out8[2] = static_cast<_Float16>(fmaf(static_cast<float>(q26[0]), dl, 0.0f));
+    out8[3] = static_cast<_Float16>(fmaf(static_cast<float>(q37[0]), dl, 0.0f));
+    out8[4] = static_cast<_Float16>(fmaf(static_cast<float>(q04[1]), dl, 0.0f));
+    out8[5] = static_cast<_Float16>(fmaf(static_cast<float>(q15[1]), dl, 0.0f));
+    out8[6] = static_cast<_Float16>(fmaf(static_cast<float>(q26[1]), dl, 0.0f));
+    out8[7] = static_cast<_Float16>(fmaf(static_cast<float>(q37[1]), dl, 0.0f));
+#else
     const int32_t delta = static_cast<int32_t>(shift_flag << 2u);
     #pragma unroll
     for (uint32_t i = 0u; i < 8u; ++i) {
@@ -100,6 +105,38 @@ __device__ __forceinline__ void decode_iq4nl_shift_u32_8_f16(
     }
 #endif
 }
+
+__device__ __forceinline__ void decode_iq4nl_u32_8_f16(
+    uint32_t w,
+    float dl,
+    uint32_t lut_f16_bits,
+    _Float16* out8) {
+    decode_iq4nl_shift_u32_8_f16(w, dl, 0u, lut_f16_bits, out8);
+}
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+__device__ __forceinline__ uint2 decode_iq4nl_shift_u32_8_fp8_gfx12(
+    uint32_t w,
+    float dl_ws,
+    uint32_t shift_flag,
+    uint32_t lut_f32_bits) {
+    (void)lut_f32_bits;
+    // FP16(-1152.0) = 0xE480, FP16(-1148.0) = 0xE47C (exact!). Single branchless Half2 select avoids 4x f32->f16!
+    const uint32_t neg_bits = shift_flag ? 0xE47CE47Cu : 0xE480E480u;
+    const Half2    kNeg     = bits_to_half2(neg_bits);
+    const uint32_t be    = iq4nl_lookup4_u8_bias128(w & 0x0F0F0F0Fu);
+    const uint32_t bo    = iq4nl_lookup4_u8_bias128((w >> 4u) & 0x0F0F0F0Fu);
+    const Half2    q04   = bits_to_half2((be & 0x00FF00FFu) | 0x64006400u) + kNeg;
+    const Half2    q26   = bits_to_half2(((be >> 8u) & 0x00FF00FFu) | 0x64006400u) + kNeg;
+    const Half2    q15   = bits_to_half2((bo & 0x00FF00FFu) | 0x64006400u) + kNeg;
+    const Half2    q37   = bits_to_half2(((bo >> 8u) & 0x00FF00FFu) | 0x64006400u) + kNeg;
+    uint32_t p0 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(q04[0]) * dl_ws, static_cast<float>(q15[0]) * dl_ws, 0u);
+    p0          = cvt_pk_fp8_f32_gfx12<true >(static_cast<float>(q26[0]) * dl_ws, static_cast<float>(q37[0]) * dl_ws, p0);
+    uint32_t p1 = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(q04[1]) * dl_ws, static_cast<float>(q15[1]) * dl_ws, 0u);
+    p1          = cvt_pk_fp8_f32_gfx12<true >(static_cast<float>(q26[1]) * dl_ws, static_cast<float>(q37[1]) * dl_ws, p1);
+    return make_uint2(p0, p1);
+}
+#endif
 
 // Register-only 8-entry non-linear IQ3 LUT via v_perm_b32 (shifted table = unshifted + 4).
 __device__ __forceinline__ int32_t iq3nl_val_dev(uint32_t idx3, uint32_t shift_flag) {
@@ -113,12 +150,34 @@ __device__ __forceinline__ int32_t iq3nl_val_dev(uint32_t idx3, uint32_t shift_f
 #endif
 }
 
-__device__ __forceinline__ uint32_t iq3nl_lane_f16_bits(uint32_t /*tile_row*/) {
-    const uint32_t hw_lane = threadIdx.x & 31u;
-    const _Float16 h = static_cast<_Float16>(static_cast<float>(iq3nl_val_dev(hw_lane & 7u, 0u)));
-    uint16_t b16 = 0u;
-    __builtin_memcpy(&b16, &h, 2u);
-    return static_cast<uint32_t>(b16);
+// Unused placeholder retained for API compatibility: IQ3 decode uses zero-stall 4-wide v_perm_b32
+// (ZERO ds_bpermute, ZERO s_wait_dscnt, ZERO lane-LUT VGPR, 100% WMMA-exact FP32 multiply via v_fma_mixlo/hi_f16).
+__device__ __forceinline__ uint32_t iq3nl_lane_f16_bits(uint32_t /*tile_row*/ = 0u) {
+    return 0u;
+}
+
+__device__ __forceinline__ uint32_t iq3nl_lane_f32_bits() {
+    return 0u;
+}
+
+// Lookup 4 x 3-bit IQ3 weights from 8 low bits (ql8) + 4 high bits (qh4) -> 4 unsigned bytes (q_i + 128).
+// Uses 1x v_perm_b32 per 4 weights — ZERO LDS, ZERO ds_bpermute, ZERO s_wait_dscnt!
+__device__ __forceinline__ uint32_t iq3nl_lookup4_u8_bias128(uint32_t ql8, uint32_t qh4) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t s02 = ((ql8 & 0x33u) * 0x00001001u) & 0x00030003u;
+    const uint32_t s13 = ((ql8 & 0xCCu) * 0x00040040u) & 0x03000300u;
+    const uint32_t sh4 = (qh4 * 0x00810204u) & 0x04040404u;
+    return __builtin_amdgcn_perm(0xAF9C8D81u, 0x76695841u, s02 | s13 | sh4);
+#else
+    uint32_t out = 0u;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const uint32_t q = ((ql8 >> (2u * j)) & 3u) | (((qh4 >> j) & 1u) << 2u);
+        const uint32_t b = static_cast<uint32_t>(iq3nl_val_dev(q, 0u) + 128);
+        out |= (b & 0xFFu) << (8u * j);
+    }
+    return out;
+#endif
 }
 
 __device__ __forceinline__ void decode_iq3nl_shift_16_f16(
@@ -128,19 +187,22 @@ __device__ __forceinline__ void decode_iq3nl_shift_16_f16(
     uint32_t shift_flag,
     uint32_t lut_f16_bits,
     _Float16 out[16]) {
+    (void)lut_f16_bits;
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
-    const float bias = shift_flag ? (4.0f * dl) : 0.0f;
+    // FP16(-1152.0) = 0xE480, FP16(-1148.0) = 0xE47C (exact!). Single branchless Half2 select avoids 4x f32->f16!
+    const uint32_t neg_bits = shift_flag ? 0xE47CE47Cu : 0xE480E480u;
+    const Half2    kNeg     = bits_to_half2(neg_bits);
     #pragma unroll
-    for (uint32_t i = 0u; i < 16u; ++i) {
-        const uint32_t q    = ((ql_w >> (2u * i)) & 3u) | (((qh_16 >> i) & 1u) << 2u);
-        const uint32_t bits = static_cast<uint32_t>(
-            __builtin_amdgcn_ds_bpermute(static_cast<int>(q << 2u), static_cast<int>(lut_f16_bits)));
-        _Float16 h{};
-        __builtin_memcpy(&h, &bits, 2u);
-        out[i] = static_cast<_Float16>(fmaf(static_cast<float>(h), dl, bias));
+    for (uint32_t g = 0u; g < 4u; ++g) {
+        const uint32_t b4  = iq3nl_lookup4_u8_bias128((ql_w >> (8u * g)) & 0xFFu, (qh_16 >> (4u * g)) & 0x0Fu);
+        const Half2    q02 = bits_to_half2((b4 & 0x00FF00FFu) | 0x64006400u) + kNeg;
+        const Half2    q13 = bits_to_half2(((b4 >> 8u) & 0x00FF00FFu) | 0x64006400u) + kNeg;
+        out[4u * g + 0u] = static_cast<_Float16>(fmaf(static_cast<float>(q02[0]), dl, 0.0f));
+        out[4u * g + 1u] = static_cast<_Float16>(fmaf(static_cast<float>(q13[0]), dl, 0.0f));
+        out[4u * g + 2u] = static_cast<_Float16>(fmaf(static_cast<float>(q02[1]), dl, 0.0f));
+        out[4u * g + 3u] = static_cast<_Float16>(fmaf(static_cast<float>(q13[1]), dl, 0.0f));
     }
 #else
-    (void)lut_f16_bits;
     #pragma unroll
     for (uint32_t i = 0u; i < 16u; ++i) {
         const uint32_t q = ((ql_w >> (2u * i)) & 3u) | (((qh_16 >> i) & 1u) << 2u);
@@ -148,6 +210,29 @@ __device__ __forceinline__ void decode_iq3nl_shift_16_f16(
     }
 #endif
 }
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+__device__ __forceinline__ uint4 decode_iq3nl_shift_16_fp8_gfx12(
+    uint32_t ql_w,
+    uint32_t qh_16,
+    float dl_ws,
+    uint32_t shift_flag,
+    uint32_t lut_f32_bits) {
+    (void)lut_f32_bits;
+    // FP16(-1152.0) = 0xE480, FP16(-1148.0) = 0xE47C (exact!). Single branchless Half2 select avoids 4x f32->f16!
+    const uint32_t neg_bits = shift_flag ? 0xE47CE47Cu : 0xE480E480u;
+    const Half2    kNeg     = bits_to_half2(neg_bits);
+    auto pack4 = [&](uint32_t g) __attribute__((always_inline)) -> uint32_t {
+        const uint32_t b4  = iq3nl_lookup4_u8_bias128((ql_w >> (8u * g)) & 0xFFu, (qh_16 >> (4u * g)) & 0x0Fu);
+        const Half2    q02 = bits_to_half2((b4 & 0x00FF00FFu) | 0x64006400u) + kNeg;
+        const Half2    q13 = bits_to_half2(((b4 >> 8u) & 0x00FF00FFu) | 0x64006400u) + kNeg;
+        uint32_t p = cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(q02[0]) * dl_ws, static_cast<float>(q13[0]) * dl_ws, 0u);
+        p          = cvt_pk_fp8_f32_gfx12<true >(static_cast<float>(q02[1]) * dl_ws, static_cast<float>(q13[1]) * dl_ws, p);
+        return p;
+    };
+    return make_uint4(pack4(0u), pack4(1u), pack4(2u), pack4(3u));
+}
+#endif
 
 #endif // VALINOR_IQ_DEV_COMMON_DEFINED
 
@@ -161,6 +246,64 @@ static __device__ __constant__ int8_t kDevIq5NlBase[32] = {
 __device__ __forceinline__ int32_t iq5nl_val_dev(uint32_t idx5, uint32_t shift_flag) {
     return static_cast<int32_t>(kDevIq5NlBase[idx5 & 31u]) + static_cast<int32_t>(shift_flag << 1u);
 }
+
+static __device__ __constant__ float kDevIq5NlF32[32] = {
+    -126.0f, -114.0f, -103.0f,  -92.0f,  -83.0f,  -74.0f,  -65.0f,  -57.0f,
+     -50.0f,  -43.0f,  -36.0f,  -30.0f,  -24.0f,  -18.0f,  -12.0f,   -6.0f,
+      -1.0f,    5.0f,   11.0f,   17.0f,   23.0f,   29.0f,   36.0f,   43.0f,
+      51.0f,   59.0f,   68.0f,   77.0f,   87.0f,   97.0f,  109.0f,  121.0f,
+};
+
+// Direct L0-cached FP32 LUT (128B = 2 cache lines!) + fmaf eliminates all ds_bpermute / v_cvt_f32_i32 overhead!
+__device__ __forceinline__ uint32_t iq5nl_lane_f16_bits() {
+    return 0u;
+}
+
+__device__ __forceinline__ uint32_t iq5nl_lane_f32_bits() {
+    return 0u;
+}
+
+__device__ __forceinline__ void decode_iq5nl_shift_8_f16(
+    uint32_t w,
+    uint32_t hm8,
+    float dl,
+    uint32_t shift_flag,
+    uint32_t lut_f16_bits,
+    _Float16* out8) {
+    (void)lut_f16_bits;
+    const float bias = shift_flag ? (2.0f * dl) : 0.0f;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t q5 = ((w >> (4u * i)) & 0x0Fu) | (((hm8 >> i) & 1u) << 4u);
+        out8[i] = static_cast<_Float16>(fmaf(kDevIq5NlF32[q5], dl, bias));
+    }
+}
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+__device__ __forceinline__ uint2 decode_iq5nl_shift_8_fp8_gfx12(
+    uint32_t w,
+    uint32_t hm8,
+    float dl_ws,
+    uint32_t shift_flag,
+    uint32_t lut_f32_bits) {
+    (void)lut_f32_bits;
+    const float bias = shift_flag ? (2.0f * dl_ws) : 0.0f;
+    // kDevIq5NlF32[32] is 128 B = 1 single L0 cache line; batch 4 loads before cvt_pk_fp8.
+    const float t0 = kDevIq5NlF32[((w >>  0u) & 0x0Fu) | (((hm8 >> 0u) & 1u) << 4u)];
+    const float t1 = kDevIq5NlF32[((w >>  4u) & 0x0Fu) | (((hm8 >> 1u) & 1u) << 4u)];
+    const float t2 = kDevIq5NlF32[((w >>  8u) & 0x0Fu) | (((hm8 >> 2u) & 1u) << 4u)];
+    const float t3 = kDevIq5NlF32[((w >> 12u) & 0x0Fu) | (((hm8 >> 3u) & 1u) << 4u)];
+    uint32_t p0 = cvt_pk_fp8_f32_gfx12<false>(fmaf(t0, dl_ws, bias), fmaf(t1, dl_ws, bias), 0u);
+    p0          = cvt_pk_fp8_f32_gfx12<true >(fmaf(t2, dl_ws, bias), fmaf(t3, dl_ws, bias), p0);
+    const float t4 = kDevIq5NlF32[((w >> 16u) & 0x0Fu) | (((hm8 >> 4u) & 1u) << 4u)];
+    const float t5 = kDevIq5NlF32[((w >> 20u) & 0x0Fu) | (((hm8 >> 5u) & 1u) << 4u)];
+    const float t6 = kDevIq5NlF32[((w >> 24u) & 0x0Fu) | (((hm8 >> 6u) & 1u) << 4u)];
+    const float t7 = kDevIq5NlF32[((w >> 28u) & 0x0Fu) | (((hm8 >> 7u) & 1u) << 4u)];
+    uint32_t p1 = cvt_pk_fp8_f32_gfx12<false>(fmaf(t4, dl_ws, bias), fmaf(t5, dl_ws, bias), 0u);
+    p1          = cvt_pk_fp8_f32_gfx12<true >(fmaf(t6, dl_ws, bias), fmaf(t7, dl_ws, bias), p1);
+    return make_uint2(p0, p1);
+}
+#endif
 #endif
 
 #if (defined(VALINOR_NEED_IQ6NL_LUT) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ6NL_LUT_DEFINED)
@@ -175,6 +318,67 @@ static __device__ __constant__ int8_t kDevIq6NlBase[64] = {
 __device__ __forceinline__ int32_t iq6nl_val_dev(uint32_t idx6, uint32_t shift_flag) {
     return static_cast<int32_t>(kDevIq6NlBase[idx6 & 63u]) + static_cast<int32_t>(shift_flag & 1u);
 }
+
+static __device__ __constant__ float kDevIq6NlF32[64] = {
+    -127.0f, -121.0f, -115.0f, -109.0f, -104.0f,  -98.0f,  -93.0f,  -88.0f,
+     -84.0f,  -79.0f,  -74.0f,  -70.0f,  -66.0f,  -62.0f,  -58.0f,  -54.0f,
+     -51.0f,  -47.0f,  -44.0f,  -40.0f,  -37.0f,  -34.0f,  -31.0f,  -28.0f,
+     -25.0f,  -22.0f,  -19.0f,  -16.0f,  -13.0f,  -11.0f,   -8.0f,   -5.0f,
+      -2.0f,    0.0f,    3.0f,    6.0f,    9.0f,   12.0f,   14.0f,   17.0f,
+      20.0f,   23.0f,   27.0f,   30.0f,   33.0f,   36.0f,   40.0f,   44.0f,
+      47.0f,   51.0f,   55.0f,   59.0f,   63.0f,   68.0f,   72.0f,   77.0f,
+      82.0f,   87.0f,   92.0f,   98.0f,  103.0f,  109.0f,  115.0f,  121.0f,
+};
+
+// 128-byte aligned FP16 LUT = 32 Half2 pairs across 32 Wave32 lanes (all values exact integers in [-127, 121]!).
+alignas(128) static __device__ __constant__ _Float16 kDevIq6NlF16[64] = {
+    static_cast<_Float16>(-127.0f), static_cast<_Float16>(-121.0f), static_cast<_Float16>(-115.0f), static_cast<_Float16>(-109.0f),
+    static_cast<_Float16>(-104.0f), static_cast<_Float16>(-98.0f),  static_cast<_Float16>(-93.0f),  static_cast<_Float16>(-88.0f),
+    static_cast<_Float16>(-84.0f),  static_cast<_Float16>(-79.0f),  static_cast<_Float16>(-74.0f),  static_cast<_Float16>(-70.0f),
+    static_cast<_Float16>(-66.0f),  static_cast<_Float16>(-62.0f),  static_cast<_Float16>(-58.0f),  static_cast<_Float16>(-54.0f),
+    static_cast<_Float16>(-51.0f),  static_cast<_Float16>(-47.0f),  static_cast<_Float16>(-44.0f),  static_cast<_Float16>(-40.0f),
+    static_cast<_Float16>(-37.0f),  static_cast<_Float16>(-34.0f),  static_cast<_Float16>(-31.0f),  static_cast<_Float16>(-28.0f),
+    static_cast<_Float16>(-25.0f),  static_cast<_Float16>(-22.0f),  static_cast<_Float16>(-19.0f),  static_cast<_Float16>(-16.0f),
+    static_cast<_Float16>(-13.0f),  static_cast<_Float16>(-11.0f),  static_cast<_Float16>(-8.0f),   static_cast<_Float16>(-5.0f),
+    static_cast<_Float16>(-2.0f),   static_cast<_Float16>(0.0f),    static_cast<_Float16>(3.0f),    static_cast<_Float16>(6.0f),
+    static_cast<_Float16>(9.0f),    static_cast<_Float16>(12.0f),   static_cast<_Float16>(14.0f),   static_cast<_Float16>(17.0f),
+    static_cast<_Float16>(20.0f),   static_cast<_Float16>(23.0f),   static_cast<_Float16>(27.0f),   static_cast<_Float16>(30.0f),
+    static_cast<_Float16>(33.0f),   static_cast<_Float16>(36.0f),   static_cast<_Float16>(40.0f),   static_cast<_Float16>(44.0f),
+    static_cast<_Float16>(47.0f),   static_cast<_Float16>(51.0f),   static_cast<_Float16>(55.0f),   static_cast<_Float16>(59.0f),
+    static_cast<_Float16>(63.0f),   static_cast<_Float16>(68.0f),   static_cast<_Float16>(72.0f),   static_cast<_Float16>(77.0f),
+    static_cast<_Float16>(82.0f),   static_cast<_Float16>(87.0f),   static_cast<_Float16>(92.0f),   static_cast<_Float16>(98.0f),
+    static_cast<_Float16>(103.0f),  static_cast<_Float16>(109.0f),  static_cast<_Float16>(115.0f),  static_cast<_Float16>(121.0f),
+};
+
+__device__ __forceinline__ uint32_t iq6nl_lane_h2_bits() {
+    return 0u;
+}
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+__device__ __forceinline__ uint2 decode_iq6nl_shift_8_fp8_gfx12(
+    uint32_t ql_w,
+    uint32_t qh_16,
+    float dl_ws,
+    uint32_t shift_flag,
+    uint32_t lut_h2_bits) {
+    (void)lut_h2_bits;
+    const float bias = shift_flag ? dl_ws : 0.0f;
+    // Batch 4 single-cacheline FP16 LUT loads before cvt_pk_fp8 (v_fma_mix_f32 absorbs FP16->FP32 free!).
+    const _Float16 t0 = kDevIq6NlF16[((ql_w >>  0u) & 0x0Fu) | (((qh_16 >>  0u) & 3u) << 4u)];
+    const _Float16 t1 = kDevIq6NlF16[((ql_w >>  4u) & 0x0Fu) | (((qh_16 >>  2u) & 3u) << 4u)];
+    const _Float16 t2 = kDevIq6NlF16[((ql_w >>  8u) & 0x0Fu) | (((qh_16 >>  4u) & 3u) << 4u)];
+    const _Float16 t3 = kDevIq6NlF16[((ql_w >> 12u) & 0x0Fu) | (((qh_16 >>  6u) & 3u) << 4u)];
+    uint32_t p0 = cvt_pk_fp8_f32_gfx12<false>(fmaf(static_cast<float>(t0), dl_ws, bias), fmaf(static_cast<float>(t1), dl_ws, bias), 0u);
+    p0          = cvt_pk_fp8_f32_gfx12<true >(fmaf(static_cast<float>(t2), dl_ws, bias), fmaf(static_cast<float>(t3), dl_ws, bias), p0);
+    const _Float16 t4 = kDevIq6NlF16[((ql_w >> 16u) & 0x0Fu) | (((qh_16 >>  8u) & 3u) << 4u)];
+    const _Float16 t5 = kDevIq6NlF16[((ql_w >> 20u) & 0x0Fu) | (((qh_16 >> 10u) & 3u) << 4u)];
+    const _Float16 t6 = kDevIq6NlF16[((ql_w >> 24u) & 0x0Fu) | (((qh_16 >> 12u) & 3u) << 4u)];
+    const _Float16 t7 = kDevIq6NlF16[((ql_w >> 28u) & 0x0Fu) | (((qh_16 >> 14u) & 3u) << 4u)];
+    uint32_t p1 = cvt_pk_fp8_f32_gfx12<false>(fmaf(static_cast<float>(t4), dl_ws, bias), fmaf(static_cast<float>(t5), dl_ws, bias), 0u);
+    p1          = cvt_pk_fp8_f32_gfx12<true >(fmaf(static_cast<float>(t6), dl_ws, bias), fmaf(static_cast<float>(t7), dl_ws, bias), p1);
+    return make_uint2(p0, p1);
+}
+#endif
 #endif
 
 #if (defined(VALINOR_NEED_IQ2XXS_GRID) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ2XXS_GRID_DEFINED)

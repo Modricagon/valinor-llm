@@ -957,6 +957,13 @@ core::Result<QuantBenchReport> run_quant_micro_roofline_bench(const QuantBenchCo
 
         const bool do_flush = (cfg.l2_flush_mb > 0u);
         const double cal_bw = report.calibrated_read_gbps;
+        // Re-boost GPU clocks (~5 ms) after host-side CPU repack pause before timing sub-100us kernels.
+        if (do_flush) {
+            for (uint32_t b = 0u; b < 24u; ++b) {
+                if (auto st = flush_gpu_l2_mall(stream, l2_buf, l2_sink); !st.ok()) return st;
+            }
+            if (auto st = stream.synchronize(); !st.ok()) return st;
+        }
 
         // 2a. Square GEMM [square_n x square_k]
         row.square.weight_bytes = W_sq.total_bytes();
@@ -1065,6 +1072,13 @@ core::Result<QuantBenchReport> run_quant_micro_roofline_bench(const QuantBenchCo
                 mp.swiglu_ref_t16_ms  = 0.5 * (ra->swiglu.t16_ms + rb->swiglu.t16_ms);
                 mp.swiglu_ref_t512_ms = 0.5 * (ra->swiglu.t512_ms + rb->swiglu.t512_ms);
             }
+        }
+        // Re-boost GPU clocks (~5 ms) after dual host-side CPU repack pause before timing mixed SwiGLU T=16.
+        if (do_flush) {
+            for (uint32_t b = 0u; b < 24u; ++b) {
+                if (auto st = flush_gpu_l2_mall(stream, l2_buf, l2_sink); !st.ok()) return st;
+            }
+            if (auto st = stream.synchronize(); !st.ok()) return st;
         }
         {
             auto ms = time_gpu_kernel_median_ms(stream, l2_buf, l2_sink, do_flush, kDecodeBatch, flush_batch_ms, cfg.decode_warmup, cfg.decode_iters, [&]() {
