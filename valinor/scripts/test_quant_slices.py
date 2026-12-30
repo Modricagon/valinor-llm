@@ -550,24 +550,26 @@ def accuracy_tier_limits(quant_name: str, bpw: float) -> Tuple[str, float, float
     integer 8-bit ('8bit' = Q8_0) so floating-point mantissa truncation doesn't invert the
     integer bitrate monotonicity ladder.
     """
+    # CAT1-MED-2: Calibrated Pass 2 KL ceilings anchored to real 36-slice measurements
+    # (2x-4x safety margin above measured peaks, catching real quant bugs 5x-13x tighter).
     q_up = quant_name.upper()
     if q_up in ("BF16", "F16"):
         return ("native16", 0.005, 0.999)
     if q_up == "FP8":
-        return ("fp8", 0.08, 0.992)
+        return ("fp8", 0.05, 0.994)
     if bpw >= 8.0:
-        return ("8bit", 0.05, 0.995)
+        return ("8bit", 0.02, 0.997)
     if bpw >= 6.0:
-        return ("6bit", 0.12, 0.992)
+        return ("6bit", 0.02, 0.995)
     if bpw >= 5.0:
-        return ("5bit", 0.20, 0.985)
+        return ("5bit", 0.05, 0.992)
     if bpw >= 4.0:
-        return ("4bit", 0.45, 0.965)
+        return ("4bit", 0.10, 0.985)
     if bpw >= 3.0:
-        return ("3bit", 1.25, 0.920)
+        return ("3bit", 0.20, 0.960)
     if bpw >= 2.0:
-        return ("2bit", 3.50, 0.800)
-    return ("1bit", 8.00, 0.650)
+        return ("2bit", 0.60, 0.880)
+    return ("1bit", 0.60, 0.880)
 
 
 def slice_outer_is_bf16(entry: Dict[str, Any]) -> bool:
@@ -712,9 +714,14 @@ def run_self_test() -> int:
     cmp_q8_ok = {"finite": True, "kl_div": 0.003, "cosine": 0.9995}
     tier, ok, detail = evaluate_pass2_slice("Q6_K", 6.5625, False, cmp_bf16_q4outer, cmp_q8_ok)
     assert tier == "6bit" and ok, f"Expected Q6_K Q4_K-outer to pass vs Q8 anchor: {detail}"
-    cmp_q8_bad = {"finite": True, "kl_div": 0.50, "cosine": 0.95}
+    cmp_q8_bad = {"finite": True, "kl_div": 0.05, "cosine": 0.995}
     _, ok_bad, _ = evaluate_pass2_slice("Q6_K", 6.5625, False, cmp_bf16_q4outer, cmp_q8_bad)
-    assert not ok_bad, "Real Q6_K corruption must FAIL Pass 2"
+    assert not ok_bad, "Real Q6_K corruption (KL=0.05 > 0.02) must FAIL Pass 2"
+    # Verify tightened CAT1-MED-2 ceilings across 4/3/2/1-bit tiers
+    assert accuracy_tier_limits("Q4_K", 4.5)[1] <= 0.10
+    assert accuracy_tier_limits("IQ3_S", 3.4)[1] <= 0.20
+    assert accuracy_tier_limits("IQ2_XXS", 2.1)[1] <= 0.60
+    assert accuracy_tier_limits("IQ1_M", 1.75)[1] <= 0.60
     print("[test_quant_slices] self-test PASS")
     return 0
 
@@ -1017,11 +1024,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     cmp_fp8 = compare_logits(v_fp16.logits, v_graph.logits)
                     rec["pass3_fp8_kl"] = cmp_fp8["kl_div"]
                     rec["pass3_fp8_cosine"] = cmp_fp8["cosine"]
-                    rec["pass3_fp8_ok"] = cmp_fp8["finite"] and (cmp_fp8["kl_div"] <= 0.015)
+                    rec["pass3_fp8_ok"] = cmp_fp8["finite"] and (cmp_fp8["kl_div"] <= 0.010)
                     if not rec["pass3_fp8_ok"]:
                         msg = (
                             f"{qname}: Pass 3B FP8 vs FP16 prefill drift "
-                            f"(D_KL={cmp_fp8['kl_div']:.5f} > 0.015, cos={cmp_fp8['cosine']:.5f})"
+                            f"(D_KL={cmp_fp8['kl_div']:.5f} > 0.010, cos={cmp_fp8['cosine']:.5f})"
                         )
                         rec["notes"].append(msg)
                         failures.append(msg)
@@ -1135,8 +1142,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         zspill_cmd += ["--llvm-bin", str(llvm_bin_cand)]
 
     p5_spill = subprocess.run(zspill_cmd, capture_output=True, text=True, check=False)
+    isa_cmd = [
+        sys.executable,
+        str(scripts_dir / "check_isa_hazards.py"),
+        "--root", str(valinor_dir),
+        "--disasm", str(args.engine_bin),
+    ]
+    objdump_name = "llvm-objdump.exe" if sys.platform == "win32" else "llvm-objdump"
+    if (llvm_bin_cand / objdump_name).is_file():
+        isa_cmd += ["--llvm-objdump", str(llvm_bin_cand / objdump_name)]
     p5_isa = subprocess.run(
-        [sys.executable, str(scripts_dir / "check_isa_hazards.py"), "--root", str(valinor_dir)],
+        isa_cmd,
         capture_output=True,
         text=True,
         check=False,

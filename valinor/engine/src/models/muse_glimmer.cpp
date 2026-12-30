@@ -2771,6 +2771,7 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
     sp.top_k              = sampling.top_k;
     sp.top_p              = sampling.top_p;
     sp.min_p              = sampling.min_p;
+    sp.typical_p          = sampling.typical_p;
     sp.repeat_penalty     = sampling.repeat_penalty;
     sp.presence_penalty   = sampling.presence_penalty;
     sp.frequency_penalty  = sampling.frequency_penalty;
@@ -3447,6 +3448,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
         sp.top_k              = sampling.top_k;
         sp.top_p              = sampling.top_p;
         sp.min_p              = sampling.min_p;
+        sp.typical_p          = sampling.typical_p;
         sp.repeat_penalty     = sampling.repeat_penalty;
         sp.presence_penalty   = sampling.presence_penalty;
         sp.frequency_penalty  = sampling.frequency_penalty;
@@ -4166,6 +4168,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
         sp.top_k              = sampling.top_k;
         sp.top_p              = sampling.top_p;
         sp.min_p              = sampling.min_p;
+        sp.typical_p          = sampling.typical_p;
         sp.repeat_penalty     = sampling.repeat_penalty;
         sp.presence_penalty   = sampling.presence_penalty;
         sp.frequency_penalty  = sampling.frequency_penalty;
@@ -4261,11 +4264,18 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
     // so hardware BAR1 atomic peer signals (step_seq << 12 | phase_id) never collide!
     const uint64_t next_seq       = ++step_seq_;
     const bool     has_grammar    = !grammar_bitmask.empty();
-    const uint32_t hist_len       = static_cast<uint32_t>(std::min<size_t>(history_tokens.size(), spec_.max_ctx));
+    std::span<const int32_t> eff_history = history_tokens;
+    if (sampling.repeat_last_n == 0) {
+        eff_history = {};
+    } else if (sampling.repeat_last_n > 0 && static_cast<size_t>(sampling.repeat_last_n) < eff_history.size()) {
+        eff_history = eff_history.subspan(eff_history.size() - static_cast<size_t>(sampling.repeat_last_n));
+    }
+    const uint32_t hist_len       = static_cast<uint32_t>(std::min<size_t>(eff_history.size(), spec_.max_ctx));
     const bool     has_penalties  =
-        (sampling.repeat_penalty != 1.0f) ||
-        (sampling.presence_penalty != 0.0f) ||
-        (sampling.frequency_penalty != 0.0f);
+        (sampling.repeat_last_n != 0) &&
+        ((sampling.repeat_penalty != 1.0f) ||
+         (sampling.presence_penalty != 0.0f) ||
+         (sampling.frequency_penalty != 0.0f));
 
     const uint32_t world_size = tp_world_.world_size();
     const uint32_t grammar_stride_words =
@@ -4285,6 +4295,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
     bench::RooflineProfiler* prof_ptr = profiling ? &roofline_profiler_ : nullptr;
 
     const bool use_fused_tp2_p2p =
+        !disable_fusion_ &&
         (world_size == 2u) &&
         (tp_world_.select_strategy(T) == runtime::AllReduceStrategy::Bar1P2pDirect) &&
         core::FaultInjector::instance().check(runtime::kFaultP2pUnavailable).ok();
@@ -4382,7 +4393,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                 if (auto c = copy_h2d(rs.grammar_mask_dev, grammar_bitmask.data(), gw * sizeof(uint32_t)); !c.ok()) return c;
             }
             if (hist_len > 0u && has_penalties) {
-                if (auto c = copy_h2d(rs.history_tokens_dev, history_tokens.data(), hist_len * sizeof(int32_t)); !c.ok()) return c;
+                if (auto c = copy_h2d(rs.history_tokens_dev, eff_history.data(), hist_len * sizeof(int32_t)); !c.ok()) return c;
             }
 
             // Populate StepParams (static address read inside HIP Graphs!)
@@ -4406,6 +4417,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             sp->rng_counter        = sampling.rng_counter;
             sp->use_grammar_mask   = has_grammar ? 1u : 0u;
             sp->draft_n_nodes      = verify_sample ? n_tree_nodes : 1u;
+            sp->typical_p          = sampling.typical_p;
             sp->kv_block_table_dev = rs.kv_pools.full_block_table_dev();
             sp->kv_write_slots_dev = rs.kv_pools.write_slots_dev();
             sp->kv_seq_lens_dev    = nullptr;
@@ -4553,6 +4565,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                 sp.top_k              = sampling.top_k;
                 sp.top_p              = sampling.top_p;
                 sp.min_p              = sampling.min_p;
+                sp.typical_p          = sampling.typical_p;
                 sp.repeat_penalty     = sampling.repeat_penalty;
                 sp.presence_penalty   = sampling.presence_penalty;
                 sp.frequency_penalty  = sampling.frequency_penalty;
@@ -5832,6 +5845,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             sp.top_k              = sampling.top_k;
             sp.top_p              = sampling.top_p;
             sp.min_p              = sampling.min_p;
+            sp.typical_p          = sampling.typical_p;
             sp.repeat_penalty     = sampling.repeat_penalty;
             sp.presence_penalty   = sampling.presence_penalty;
             sp.frequency_penalty  = sampling.frequency_penalty;
@@ -6879,6 +6893,7 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
         meta.temperature       = item.sampling.temperature;
         meta.top_p             = item.sampling.top_p;
         meta.min_p             = item.sampling.min_p;
+        meta.typical_p         = item.sampling.typical_p;
         meta.top_k             = item.sampling.top_k;
         meta.repeat_penalty    = item.sampling.repeat_penalty;
         meta.frequency_penalty = item.sampling.frequency_penalty;
@@ -6887,23 +6902,28 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
         meta.rng_counter       = item.sampling.rng_counter;
 
         const bool slot_has_penalties =
-            (item.sampling.repeat_penalty != 1.0f) ||
-            (item.sampling.presence_penalty != 0.0f) ||
-            (item.sampling.frequency_penalty != 0.0f);
+            (item.sampling.repeat_last_n != 0) &&
+            ((item.sampling.repeat_penalty != 1.0f) ||
+             (item.sampling.presence_penalty != 0.0f) ||
+             (item.sampling.frequency_penalty != 0.0f));
         if (slot_has_penalties && !item.history_tokens.empty()) {
+            std::span<const int32_t> slot_hist = item.history_tokens;
+            if (item.sampling.repeat_last_n > 0 && static_cast<size_t>(item.sampling.repeat_last_n) < slot_hist.size()) {
+                slot_hist = slot_hist.subspan(slot_hist.size() - static_cast<size_t>(item.sampling.repeat_last_n));
+            }
             const uint32_t rem_hist =
                 (spec_.max_ctx > batch_history_host_.size())
                     ? (spec_.max_ctx - static_cast<uint32_t>(batch_history_host_.size()))
                     : 0u;
             const uint32_t take = std::min<uint32_t>(
-                static_cast<uint32_t>(item.history_tokens.size()), rem_hist);
-            const size_t src_off = item.history_tokens.size() - take;
+                static_cast<uint32_t>(slot_hist.size()), rem_hist);
+            const size_t src_off = slot_hist.size() - take;
             meta.history_offset  = static_cast<uint32_t>(batch_history_host_.size());
             meta.history_len     = take;
             batch_history_host_.insert(
                 batch_history_host_.end(),
-                item.history_tokens.begin() + static_cast<ptrdiff_t>(src_off),
-                item.history_tokens.end());
+                slot_hist.begin() + static_cast<ptrdiff_t>(src_off),
+                slot_hist.end());
         }
 
         if (!item.grammar_bitmask.empty() && grammar_mask_words_ > 0u) {
@@ -8090,6 +8110,15 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
     if (drafter_ == nullptr) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "speculative_step requires attached IDrafter");
     }
+    if (tree_cfg_.max_nodes == 0u) {
+        ForwardRequest dec{};
+        dec.seq_id           = seq_id;
+        dec.tokens           = std::span<const int32_t>(&anchor_token, 1u);
+        dec.sampling         = sampling;
+        dec.use_prefix_cache = true;
+        dec.history_tokens   = history_tokens;
+        return decode_step(dec);
+    }
 
     runtime::HotLoopGuard hot_guard;
 
@@ -8539,6 +8568,27 @@ void MuseGlimmerRunner::set_graphs_enabled(bool enabled) noexcept {
     load_cfg_.enable_graphs = enabled;
     for (auto& rs : ranks_) {
         rs.graph_cache.set_enabled(enabled);
+    }
+}
+
+void MuseGlimmerRunner::set_kernel_toggles(
+    bool disable_fusion,
+    bool dense_f16,
+    bool wres_fuse,
+    bool moe_shadow_patch) noexcept {
+    disable_fusion_   = disable_fusion;
+    dense_f16_        = dense_f16;
+    wres_fuse_        = wres_fuse;
+    moe_shadow_patch_ = moe_shadow_patch;
+
+    const bool eff_native_wmma = load_cfg_.gfx12_native_wmma && !dense_f16_ && !disable_fusion_;
+    kernels::set_gfx12_native_wmma_enabled(eff_native_wmma);
+    kernels::set_gfx12_tiled_act_enabled(load_cfg_.gfx12_tiled_act && eff_native_wmma && wres_fuse_ && !disable_fusion_);
+    tp_q8_prefill_threshold_ = disable_fusion_ ? 0u : load_cfg_.tp_q8_prefill_threshold;
+
+    reset_graphs();
+    if (drafter_ != nullptr) {
+        drafter_->reset_graphs();
     }
 }
 

@@ -623,7 +623,17 @@ runtime::CoherentMailbox cpu_reference_dfs_reject_sample(
         std::max<uint32_t>(1u, cfg.n_nodes),
         static_cast<uint32_t>(vtopk_rows.size()));
     const bool has_penalties =
-        (cfg.repeat_penalty != 1.0f) || (cfg.presence_penalty != 0.0f) || (cfg.frequency_penalty != 0.0f);
+        (cfg.repeat_last_n != 0) &&
+        ((cfg.repeat_penalty != 1.0f) || (cfg.presence_penalty != 0.0f) || (cfg.frequency_penalty != 0.0f));
+    const std::span<const int32_t> eff_history = [&]() -> std::span<const int32_t> {
+        if (cfg.repeat_last_n == 0 || history_tokens.empty()) {
+            return {};
+        }
+        if (cfg.repeat_last_n > 0 && static_cast<size_t>(cfg.repeat_last_n) < history_tokens.size()) {
+            return history_tokens.subspan(history_tokens.size() - static_cast<size_t>(cfg.repeat_last_n));
+        }
+        return history_tokens;
+    }();
 
     uint32_t cur            = 0u;
     uint32_t accepted_count = 0u;
@@ -650,7 +660,7 @@ runtime::CoherentMailbox cpu_reference_dfs_reject_sample(
             const int32_t tok = row.ids[i];
             if (has_penalties && tok >= 0 && std::isfinite(l)) {
                 uint32_t cnt = 0u;
-                for (int32_t h : history_tokens) {
+                for (int32_t h : eff_history) {
                     if (h == tok) {
                         ++cnt;
                     }
@@ -709,7 +719,7 @@ runtime::CoherentMailbox cpu_reference_dfs_reject_sample(
         probs.assign(active_k, 0.0f);
         const bool use_exact_lse =
             !has_penalties && (cfg.temperature == 1.0f) && (cfg.top_k <= 0) &&
-            (cfg.top_p >= 1.0f) && (cfg.min_p <= 0.0f) && std::isfinite(row.lse);
+            (cfg.top_p >= 1.0f) && (cfg.min_p <= 0.0f) && (cfg.typical_p >= 1.0f) && std::isfinite(row.lse);
 
         if (use_exact_lse) {
             for (uint32_t i = 0; i < active_k; ++i) {
@@ -746,6 +756,57 @@ runtime::CoherentMailbox cpu_reference_dfs_reject_sample(
                 cum += probs[m];
                 ++m;
                 if (cum >= cfg.top_p) {
+                    break;
+                }
+            }
+            kept = std::max<uint32_t>(1u, m);
+        }
+        if (cfg.typical_p > 0.0f && cfg.typical_p < 1.0f && kept > 1u) {
+            float sum_t = 0.0f;
+            for (uint32_t i = 0u; i < kept; ++i) {
+                sum_t += probs[i];
+            }
+            const float inv_t_norm = (sum_t > 0.0f) ? (1.0f / sum_t) : 0.0f;
+            float entropy = 0.0f;
+            for (uint32_t i = 0u; i < kept; ++i) {
+                probs[i] *= inv_t_norm;
+                if (probs[i] > 0.0f) {
+                    entropy -= probs[i] * std::log(probs[i]);
+                }
+            }
+            struct TypOrder {
+                float    neg_shift;
+                uint32_t orig_idx;
+            };
+            std::vector<TypOrder> ord(kept);
+            for (uint32_t i = 0u; i < kept; ++i) {
+                const float ns = (probs[i] > 0.0f)
+                                     ? -std::fabs(-std::log(probs[i]) - entropy)
+                                     : -std::numeric_limits<float>::infinity();
+                ord[i] = TypOrder{ns, i};
+            }
+            std::sort(ord.begin(), ord.end(), [](const TypOrder& a, const TypOrder& b) {
+                if (a.neg_shift != b.neg_shift) {
+                    return a.neg_shift > b.neg_shift;
+                }
+                return a.orig_idx < b.orig_idx;
+            });
+            std::vector<Cand>  re_cands(kept);
+            std::vector<float> re_probs(kept);
+            for (uint32_t i = 0u; i < kept; ++i) {
+                re_cands[i] = cands[ord[i].orig_idx];
+                re_probs[i] = probs[ord[i].orig_idx];
+            }
+            for (uint32_t i = 0u; i < kept; ++i) {
+                cands[i] = re_cands[i];
+                probs[i] = re_probs[i];
+            }
+            float    cum = 0.0f;
+            uint32_t m   = 0u;
+            while (m < kept) {
+                cum += probs[m];
+                ++m;
+                if (cum >= cfg.typical_p) {
                     break;
                 }
             }

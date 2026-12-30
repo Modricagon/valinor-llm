@@ -463,11 +463,14 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
         std::lock_guard<std::mutex> lk(index_mu_);
         expected_fp_ = expected_fp;
         index_.clear();
-        used_bytes_            = 0u;
-        hits_total_            = 0u;
-        writes_bytes_total_    = 0u;
-        evictions_total_       = 0u;
-        corrupt_skipped_total_ = 0u;
+        used_bytes_                  = 0u;
+        hits_total_                  = 0u;
+        writes_bytes_total_          = 0u;
+        pinned_writes_bytes_total_   = 0u;
+        unpinned_writes_bytes_total_ = 0u;
+        evictions_total_             = 0u;
+        corrupt_skipped_total_       = 0u;
+        incompatible_skipped_total_  = 0u;
     }
 
     if (!cfg_.enabled || cfg_.budget_bytes == 0u || cfg_.dir.empty()) {
@@ -504,7 +507,8 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
     // Scan existing *.valkv files (and clean up stale *.valkv.tmp files from previous crashes;
     // writer_thread_ is guaranteed stopped & joined above so zero in-flight temp files exist).
     std::vector<DiskEntry> scanned;
-    uint64_t               skipped = 0u;
+    uint64_t               corrupt_skipped      = 0u;
+    uint64_t               incompatible_skipped = 0u;
 
     for (const auto& dent : std::filesystem::directory_iterator(cfg_.dir, ec)) {
         if (!dent.is_regular_file(ec)) {
@@ -522,11 +526,18 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
 
         auto ver = engine::kv::verify_valkv_file(p, fp_or_null(expected_fp));
         if (!ver.ok()) {
-            ++skipped;
+            const bool is_fp_mismatch =
+                (ver.status().code == core::ErrorCode::InvalidArgument) &&
+                (ver.status().message.find("fingerprint mismatch") != std::string::npos);
+            if (is_fp_mismatch) {
+                ++incompatible_skipped;
+                continue;
+            }
+            ++corrupt_skipped;
             (void)core::log_diag_warn(
                 "server",
                 "disk-cache",
-                "Skipping corrupt or incompatible .valkv cache file during startup scan; server continues serving",
+                "Skipping corrupt or unreadable .valkv cache file during startup scan; server continues serving",
                 "path=" + p.string() + " reason=" + ver.status().to_string(),
                 "Delete the corrupt .valkv file or clear --cache-disk-dir if warnings persist.");
             continue;
@@ -548,6 +559,16 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
         scanned.push_back(std::move(de));
     }
 
+    if (incompatible_skipped > 0u) {
+        (void)core::log_diag_info(
+            "server",
+            "disk-cache",
+            "Skipped " + std::to_string(incompatible_skipped) +
+                " .valkv file(s) from other model/KV configurations (retained on disk for reuse when switching back).",
+            "dir=" + cfg_.dir.string() + " compatible=" + std::to_string(scanned.size()) +
+                " incompatible=" + std::to_string(incompatible_skipped));
+    }
+
     // Sort oldest -> newest so lru_tick preserves on-disk access recency across restarts!
     std::sort(scanned.begin(), scanned.end(), [](const DiskEntry& a, const DiskEntry& b) {
         return a.last_access_s < b.last_access_s;
@@ -555,7 +576,8 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
 
     {
         std::lock_guard<std::mutex> lk(index_mu_);
-        corrupt_skipped_total_ += skipped;
+        corrupt_skipped_total_      += corrupt_skipped;
+        incompatible_skipped_total_ += incompatible_skipped;
         for (auto& de : scanned) {
             de.lru_tick = ++tick_;
             auto it = index_.find(de.key_hex);
@@ -765,6 +787,11 @@ void DiskKvCacheStore::persist_one(const PendingWrite& item) {
 
     std::lock_guard<std::mutex> lk(index_mu_);
     writes_bytes_total_ += file_size;
+    if (item.pinned) {
+        pinned_writes_bytes_total_ += file_size;
+    } else {
+        unpinned_writes_bytes_total_ += file_size;
+    }
     DiskEntry de{};
     de.key_hex               = item.key_hex;
     de.path                  = final_path;
@@ -1011,6 +1038,16 @@ uint64_t DiskKvCacheStore::writes_bytes_total() const noexcept {
     return writes_bytes_total_;
 }
 
+uint64_t DiskKvCacheStore::pinned_writes_bytes_total() const noexcept {
+    std::lock_guard<std::mutex> lk(index_mu_);
+    return pinned_writes_bytes_total_;
+}
+
+uint64_t DiskKvCacheStore::unpinned_writes_bytes_total() const noexcept {
+    std::lock_guard<std::mutex> lk(index_mu_);
+    return unpinned_writes_bytes_total_;
+}
+
 uint64_t DiskKvCacheStore::evictions_total() const noexcept {
     std::lock_guard<std::mutex> lk(index_mu_);
     return evictions_total_;
@@ -1019,6 +1056,11 @@ uint64_t DiskKvCacheStore::evictions_total() const noexcept {
 uint64_t DiskKvCacheStore::corrupt_skipped_total() const noexcept {
     std::lock_guard<std::mutex> lk(index_mu_);
     return corrupt_skipped_total_;
+}
+
+uint64_t DiskKvCacheStore::incompatible_skipped_total() const noexcept {
+    std::lock_guard<std::mutex> lk(index_mu_);
+    return incompatible_skipped_total_;
 }
 
 // ---------------------------------------------------------------------------
@@ -1576,13 +1618,16 @@ ConversationCacheStats ConversationCacheManager::stats() const {
     s.ram_evictions_total        = ram_pool_.evictions_total();
     s.ram_oom_rejections_total   = ram_pool_.oom_rejections_total();
 
-    s.disk_used_bytes            = disk_store_.used_bytes();
-    s.disk_budget_bytes          = disk_store_.budget_bytes();
-    s.disk_entries               = disk_store_.entry_count();
-    s.disk_hits_total            = disk_store_.hits_total();
-    s.disk_writes_bytes_total    = disk_store_.writes_bytes_total();
-    s.disk_evictions_total       = disk_store_.evictions_total();
-    s.disk_corrupt_skipped_total = disk_store_.corrupt_skipped_total();
+    s.disk_used_bytes                  = disk_store_.used_bytes();
+    s.disk_budget_bytes                = disk_store_.budget_bytes();
+    s.disk_entries                     = disk_store_.entry_count();
+    s.disk_hits_total                  = disk_store_.hits_total();
+    s.disk_writes_bytes_total          = disk_store_.writes_bytes_total();
+    s.disk_pinned_writes_bytes_total   = disk_store_.pinned_writes_bytes_total();
+    s.disk_unpinned_writes_bytes_total = disk_store_.unpinned_writes_bytes_total();
+    s.disk_evictions_total             = disk_store_.evictions_total();
+    s.disk_corrupt_skipped_total       = disk_store_.corrupt_skipped_total();
+    s.disk_incompatible_skipped_total  = disk_store_.incompatible_skipped_total();
 
     s.learned_prefixes_pinned    = learner_.pinned_count();
     s.learned_prefixes_prewarmed = prewarmed_count_.load(std::memory_order_acquire);

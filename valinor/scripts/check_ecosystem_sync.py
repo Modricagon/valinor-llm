@@ -218,6 +218,11 @@ def extract_launcher_emitted_flags(
         findings.append(Finding("cli_parity", "ERROR", f"{rel_path}:1", "Could not locate valinor_append_native_launch_args()"))
     else:
         scan_push_backs(launcher_cpp, fn_app[0], fn_app[1], ("args",), "valinor_append_native_launch_args")
+        # Also extract value-flag emissions via helper lambdas like append_samp_opt("--temp", ...)
+        app_clean = strip_cpp_comments_preserve_lines(fn_app[0])
+        for hm in re.finditer(r'\bappend_samp_opt\s*\(\s*"(-{1,2}[A-Za-z0-9][A-Za-z0-9_-]*)"', app_clean):
+            ln = line_number_at(launcher_cpp, fn_app[1] + hm.start())
+            emitted.append((hm.group(1), "value", ln, "valinor_append_native_launch_args[samp]"))
 
     # 2. build_launch_spec_locked() Native branch only
     fn_spec = find_function_body(
@@ -250,6 +255,17 @@ def extract_launcher_emitted_flags(
         vbody, vstart, _ = fn_vram
         scan_push_backs(launcher_cpp, vbody, vstart, ("base_args", "run_args"), "vram_estimate_loop")
         vclean = strip_cpp_comments_preserve_lines(vbody)
+        # CAT4-04: Enforce shared dry-run/launch helper call so VRAM estimator cannot drift from launch!
+        if "valinor_append_native_launch_args(" not in vclean:
+            ln_v = line_number_at(launcher_cpp, vstart)
+            findings.append(
+                Finding(
+                    "cli_parity",
+                    "ERROR",
+                    f"{rel_path}:{ln_v}",
+                    "vram_estimate_loop() must call shared valinor_append_native_launch_args(..., /*dry_run=*/true) to prevent dry-run/launch flag drift",
+                )
+            )
         # Also extract whitelisted extra_args flags forwarded via tok == "--..."
         tok_if_re = re.compile(r"\b(?:else\s+)?if\s*\(([^)]*tok\s*==[^)]*)\)\s*\{")
         for m in tok_if_re.finditer(vclean):
@@ -264,6 +280,74 @@ def extract_launcher_emitted_flags(
                 emitted.append((tf, arity, ln, "vram_estimate_loop[extra_args]"))
 
     return emitted
+
+
+def check_hot_reload_parity(
+    repo_root: Path,
+    launcher_cpp: str,
+    lnc_rel: str,
+    findings: List[Finding],
+) -> int:
+    """CAT4-04: Verify every key emitted by trigger_hot_reload()[valinor-native] is accepted by RuntimeConfigStore::apply_json()."""
+    reconf_rel = "valinor/server/src/reconfigure.cpp"
+    reconf_cpp = read_text(repo_root, reconf_rel, findings, "cli_parity")
+    if reconf_cpp is None:
+        return 0
+
+    fn_apply = find_function_body(reconf_cpp, r"\bRuntimeConfigStore::apply_json\s*\([^{]*\)\s*\{")
+    if fn_apply is None:
+        findings.append(Finding("cli_parity", "ERROR", f"{reconf_rel}:1", "Could not locate RuntimeConfigStore::apply_json()"))
+        return 0
+    aclean = strip_cpp_comments_preserve_lines(fn_apply[0])
+    server_reconf_keys: Set[str] = set()
+    for pat in (
+        r'\b(?:body|j|obj)\.contains\s*\(\s*"([A-Za-z0-9_]+)"\s*\)',
+        r'\bparse_(?:float|i64|i32|u32|bool)_field\s*\([^,]+,\s*"([A-Za-z0-9_]+)"',
+        r'\bread_action_flag\s*\(\s*"([A-Za-z0-9_]+)"',
+        r'\b(?:key|k)\s*==\s*"([A-Za-z0-9_]+)"',
+        r'\b(?:body|j|obj)\[\s*"([A-Za-z0-9_]+)"\s*\]',
+    ):
+        for m in re.finditer(pat, aclean):
+            server_reconf_keys.add(m.group(1))
+    for arr_m in re.finditer(r"kFlatSamplingKeys\s*\[\s*\]\s*=\s*\{([^}]+)\}", aclean):
+        for sm in re.finditer(r'"([A-Za-z0-9_]+)"', arr_m.group(1)):
+            server_reconf_keys.add(sm.group(1))
+
+    fn_hr = find_function_body(launcher_cpp, r"\bValinorLauncherCore::trigger_hot_reload\s*\([^{]*\)\s*\{")
+    if fn_hr is None:
+        findings.append(Finding("cli_parity", "ERROR", f"{lnc_rel}:1", "Could not locate ValinorLauncherCore::trigger_hot_reload()"))
+        return 0
+    hclean = strip_cpp_comments_preserve_lines(fn_hr[0])
+    nat_if = re.search(r'if\s*\(\s*launched_engine_\s*==\s*"valinor-native"\s*\)\s*\{', hclean)
+    if nat_if is None:
+        findings.append(Finding("cli_parity", "ERROR", f"{lnc_rel}:1", "Missing valinor-native branch in trigger_hot_reload()"))
+        return 0
+    nat_body, _ = extract_braced_block(hclean, nat_if.end() - 1)
+    nat_base_off = fn_hr[1] + nat_if.end()
+
+    sent_keys: List[Tuple[str, int]] = []
+    for pat in (
+        r'\bpayload\[\s*"([A-Za-z0-9_]+)"\s*\]\s*=',
+        r'\bset_(?:f|i64)\s*\(\s*"([A-Za-z0-9_]+)"',
+    ):
+        for m in re.finditer(pat, nat_body):
+            ln = line_number_at(launcher_cpp, nat_base_off + m.start())
+            sent_keys.append((m.group(1), ln))
+
+    unique_sent: Set[str] = set()
+    for k, ln in sent_keys:
+        unique_sent.add(k)
+        if k not in server_reconf_keys:
+            findings.append(
+                Finding(
+                    "cli_parity",
+                    "ERROR",
+                    f"{lnc_rel}:{ln}",
+                    f"Launcher trigger_hot_reload()[valinor-native] sends /dev/reconfigure key '{k}' "
+                    f"which is NOT accepted by RuntimeConfigStore::apply_json() in {reconf_rel}",
+                )
+            )
+    return len(unique_sent)
 
 
 def check_cli_parity(repo_root: Path) -> CheckSummary:
@@ -310,6 +394,8 @@ def check_cli_parity(repo_root: Path) -> CheckSummary:
                 )
             )
 
+    reconf_keys_checked = check_hot_reload_parity(repo_root, launcher_cpp, lnc_rel, findings)
+
     return CheckSummary(
         "cli_parity",
         passed=not any(f.severity == "ERROR" for f in findings),
@@ -317,6 +403,7 @@ def check_cli_parity(repo_root: Path) -> CheckSummary:
             "server_flags_parsed": len(server_flags),
             "launcher_emissions_checked": len(emitted),
             "unique_launcher_flags": len(unique_checked),
+            "native_reconfigure_keys_verified": reconf_keys_checked,
         },
         findings=findings,
     )
@@ -934,6 +1021,19 @@ def check_updater_and_bundle_parity(repo_root: Path) -> CheckSummary:
             findings.append(
                 Finding("updater_bundle_parity", "ERROR", f"{pkg_lin_rel}:1", f"Linux package script missing binary '{bin_name}'")
             )
+    # 4E (CAT4-02): Enforce CPU portability (no non-portable x86-64-v3/v4/native/AVX flags) in release packaging scripts
+    forbidden_isa_re = re.compile(r"(?:-march=(?:native|x86-64-v[34])|-mavx\w*|/arch:AVX\w*)")
+    for rel_pkg, txt_pkg in ((pkg_win_rel, pkg_win), (pkg_lin_rel, pkg_lin)):
+        for m in forbidden_isa_re.finditer(txt_pkg):
+            ln = line_number_at(txt_pkg, m.start())
+            findings.append(
+                Finding(
+                    "updater_bundle_parity",
+                    "ERROR",
+                    f"{rel_pkg}:{ln}",
+                    f"Release packaging script contains forbidden non-portable ISA flag '{m.group(0)}' (must use portable -march=x86-64)",
+                )
+            )
 
     return CheckSummary(
         "updater_bundle_parity",
@@ -951,6 +1051,7 @@ def check_updater_and_bundle_parity(repo_root: Path) -> CheckSummary:
 # ---------------------------------------------------------------------------
 INSPECTED_FILES = [
     "valinor/server/src/main.cpp",
+    "valinor/server/src/reconfigure.cpp",
     "valinor/server/src/monitor_store.cpp",
     "valinor/server/src/protocol.cpp",
     "valinor/server/src/http_server.cpp",
@@ -984,10 +1085,20 @@ def run_all_checks(repo_root: Path) -> Tuple[bool, List[CheckSummary]]:
 def run_selftest(repo_root: Path) -> int:
     t0 = time.perf_counter()
 
+    # CAT4-03: Fail cleanly with structured diagnostic if any inspected file is missing
+    missing_files = [rel for rel in INSPECTED_FILES if not (repo_root / rel).is_file()]
+    if missing_files:
+        for rel in missing_files:
+            print(f"[SELFTEST FAIL] Missing required repo file: {rel}")
+        print(f"ECOSYSTEM_SYNC_SELFTEST FAIL (missing {len(missing_files)} required file(s))")
+        return 1
+
     def make_sandbox(base: Path, name: str) -> Path:
         dst = base / name
         for rel in INSPECTED_FILES:
             src_f = repo_root / rel
+            if not src_f.is_file():
+                raise FileNotFoundError(f"Missing required repo file: {rel}")
             dst_f = dst / rel
             dst_f.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_f, dst_f)
@@ -1071,6 +1182,18 @@ def run_selftest(repo_root: Path) -> int:
         msgs6 = [f.message for s in sums6 for f in s.findings]
         caught6 = (not ok6) and any("planned_total_vram_mib" in m for m in msgs6)
         results.append(("inject_renamed_dryrun_key", caught6, msgs6[0] if msgs6 else "MISSED"))
+
+        # Case 7 (CAT4-04): Inject bogus /dev/reconfigure key in trigger_hot_reload()[valinor-native] -> MUST FAIL
+        sb_hr = make_sandbox(tmp_path, "drift_reconf_key")
+        lnc_p7 = sb_hr / "tools/valinor-launcher/launcher-core.cpp"
+        htxt = lnc_p7.read_text(encoding="utf-8")
+        hr_anchor = 'payload["reset_metrics"]      = false;'
+        assert hr_anchor in htxt, "selftest anchor missing: reset_metrics in trigger_hot_reload"
+        lnc_p7.write_text(htxt.replace(hr_anchor, hr_anchor + '\n            payload["bogus_native_reconf_key"] = true;', 1), encoding="utf-8")
+        ok7, sums7 = run_all_checks(sb_hr)
+        msgs7 = [f.message for s in sums7 for f in s.findings]
+        caught7 = (not ok7) and any("bogus_native_reconf_key" in m for m in msgs7)
+        results.append(("inject_bogus_reconfigure_key", caught7, msgs7[0] if msgs7 else "MISSED"))
 
     elapsed = time.perf_counter() - t0
     all_passed = all(ok for _, ok, _ in results)

@@ -46,6 +46,7 @@ struct OutputParserConfig {
     ParserFormat format                     = ParserFormat::Plain;
     uint32_t     reasoning_budget_tokens    = 0u; // 0 = unlimited
     bool         emit_commentary_as_content = true;
+    bool         start_in_user_body         = false; // True when Muse prompt prefilled " to=user<|message|>"
 };
 
 // Public helper for XML entity decoding (&amp;, &quot;, &#39;, &apos;, &lt;, &gt;, numeric refs).

@@ -113,6 +113,7 @@ struct CpuServerStartOptions {
     uint32_t                                 decode_deadline_ms       = 0u;
     uint32_t                                 interleave_prefill_chunk = 256u;
     uint32_t                                 idle_unload_sec          = 0u;
+    uint32_t                                 idle_park_delay_ms       = 50u;
     bool                                     auto_reload_on_request   = true;
     std::string                              model_path;
     std::string                              mmproj_path;
@@ -195,6 +196,7 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
     scfg.auto_detect_parser       = false;
     scfg.forced_parser_format     = ParserFormat::MuseAtem;
     scfg.idle_unload_sec          = opts.idle_unload_sec;
+    scfg.idle_park_delay_ms       = opts.idle_park_delay_ms;
     scfg.auto_reload_on_request   = opts.auto_reload_on_request;
 
     srv->scheduler = std::make_unique<ServerScheduler>(
@@ -3136,11 +3138,17 @@ TEST_CASE("M1B Regressions: Post-Completion D2H Export Ordering, Zero-Export Col
         CHECK(export_count_at_first_token.load() == 0u);
         CHECK_FALSE(export_called_before_first_token.load());
 
-        // Wait briefly for post-Completed parking + reset_slot_idle to finish on worker thread
+        // Wait briefly for post-Completed reset_slot_idle on worker thread.
         for (int i = 0; i < 200 && srv->scheduler->is_busy(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         CHECK_FALSE(srv->scheduler->is_busy());
+        // CAT5-B1: NO synchronous D2H export stalls finish_slot_ok() while slot stays hot in VRAM!
+        CHECK(srv->runner_raw->export_prefix_calls.load() == 0u);
+        // Wait for deferred idle RAM parking (~300ms idle debounce) to export in background while idle!
+        for (int i = 0; i < 160 && srv->runner_raw->export_prefix_calls.load() == 0u; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
         CHECK(srv->runner_raw->export_prefix_calls.load() >= 1u);
         REQUIRE(cm->flush_disk(5000u));
         CHECK(cm->stats().ram_entries >= 1u);
@@ -4769,6 +4777,11 @@ TEST_CASE("M1B Audit BLOCKER-1: Scheduler Deep Branch Coverage (Regex Grammar Te
                 r.raw_prompt = sp + "q" + std::to_string(i);
                 r.max_tokens = 2u;
                 CHECK(sched.submit(std::move(r)).wait_for_result().ok());
+            }
+            // Advance clock past idle_park_delay_ms so deferred unpinned RAM export also runs while fail_export_prefix=true!
+            aclk.steady.fetch_add(2'500'000'000LL, std::memory_order_acq_rel);
+            for (int i = 0; i < 60 && raw_r->export_prefix_calls.load() < 2u; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
             raw_r->set_fail_export_prefix(false);
 
@@ -7065,6 +7078,7 @@ TEST_CASE("Track 1 Issues #3, #5 & #7a: Sub-Second Prefill History Pulse, Draft 
         idle_ms.model_id     = "Muse-Test";
         const auto s0 = store.build_snapshot(idle_ms, /*include_history=*/true);
         const uint64_t seq0 = s0["hist_seq"].get<uint64_t>();
+        const uint64_t rev0 = s0["hist_rev"].get<uint64_t>();
         CHECK(s0["sample"]["prefill"].get<double>() == doctest::Approx(0.0));
 
         // Sub-second prefill completes (400 tokens in 100 ms => 4000 tok/s) between 1s ticks!
@@ -7079,9 +7093,11 @@ TEST_CASE("Track 1 Issues #3, #5 & #7a: Sub-Second Prefill History Pulse, Draft 
         rec.has_gen_timing    = true;
         store.record_request(rec);
 
-        // Immediate SSE poll on same second sees hist_seq advance and sample.prefill == 4000.0!
+        // CAT4-07: Immediate SSE poll on same second keeps hist_seq stationary (no x-axis acceleration!),
+        // bumps hist_rev for in-place current-bucket update, and reports sample.prefill == 4000.0!
         const auto s1 = store.build_snapshot(idle_ms, /*include_history=*/true);
-        CHECK(s1["hist_seq"].get<uint64_t>() > seq0);
+        CHECK(s1["hist_seq"].get<uint64_t>() == seq0);
+        CHECK(s1["hist_rev"].get<uint64_t>() > rev0);
         CHECK(s1["sample"]["prefill"].get<double>() == doctest::Approx(4000.0));
         const auto hp = s1["history"]["prefill"].get<std::vector<double>>();
         CHECK(hp.back() == doctest::Approx(4000.0));
@@ -7276,5 +7292,182 @@ TEST_CASE("Track 1 Issues #3, #5 & #7a: Sub-Second Prefill History Pulse, Draft 
         CHECK(raw_runner->import_prefix_calls.load() == 0u);
 
         sched.stop();
+    }
+}
+
+TEST_CASE("Round 1 F2: CAT5-B1 Zero-Stall Warm Turns, Live Draft Pause, Full Hot-Reload & All-GPU MonitorStore") {
+    // 1. Live HTTP /dev/reconfigure across ALL 14+2 fields + draft_n_max=0 live pause + kernel toggles + CAT5-B1 warm turns!
+    {
+        const auto disk_dir = make_temp_dir("f2_hotreload_disk");
+        ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes     = 8u * 1024u * 1024u;
+        ccfg.disk_enabled         = true;
+        ccfg.disk_dir             = disk_dir;
+        ccfg.disk_budget_bytes    = 16u * 1024u * 1024u;
+        ccfg.prompt_learn_enabled = true;
+        ccfg.prompt_learn_min_hits = 2u;
+        ccfg.prompt_learn_min_tokens = 16u;
+        auto cm = std::make_shared<ConversationCacheManager>(ccfg);
+
+        CpuServerStartOptions opts{};
+        opts.attach_drafter          = true;
+        opts.dev_reconfigure_enabled = true;
+        opts.conversation_cache      = cm;
+        auto srv = start_cpu_server_opts("f2_hotreload", opts);
+
+        const auto tok_ref = make_cpu_server_tokenizer();
+        auto encode_str = [&](const std::string& s) {
+            return tok_ref.encode(s, {false, false, true}).value();
+        };
+        const std::vector<int32_t> draft_toks = encode_str("hello world hello world ");
+        srv->drafter_raw->set_draft_chain(draft_toks);
+        srv->runner_raw->set_scripted_tokens(encode_str("hello world hello world <|end_of_text|>"));
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_read_timeout(10, 0);
+
+        // Step A: Baseline speculative turn -> spec_steps_total increases!
+        const std::string sys_prompt = "System rules for warm multi-turn cache test alpha beta gamma delta epsilon zeta ";
+        auto post_chat = [&](const std::string& user_msg) {
+            const nlohmann::json body = {
+                {"model", "Mock-Muse-CPU"},
+                {"messages", {
+                    {{"role", "system"}, {"content", sys_prompt}},
+                    {{"role", "user"}, {"content", user_msg}},
+                }},
+                {"max_tokens", 32},
+                {"stream", false},
+            };
+            auto r = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            REQUIRE(r != nullptr);
+            REQUIRE(r->status == 200);
+            return nlohmann::json::parse(r->body);
+        };
+
+        (void)post_chat("turn one prompt");
+        const uint64_t spec_after_1 = srv->scheduler->metrics_snapshot().spec_steps_total;
+        CHECK(spec_after_1 >= 1u);
+
+        // CAT5-B1: Back-to-back Turn 2 right after Turn 1 -> ZERO unpinned export_prefix_kv stalls between turns!
+        const uint64_t exports_between = srv->runner_raw->export_prefix_calls.load();
+        CHECK(exports_between == 0u);
+
+        // Step B: Live hot-reload ALL 14+2 fields including draft_n_max = 0 (pause), reasoning = "off",
+        // reasoning_preserve = "off", reasoning_effort = "none", reasoning_budget = -1, all 12 sampling defaults,
+        // and all 4 kernel toggles!
+        const nlohmann::json reconf = {
+            {"reasoning", "off"},
+            {"reasoning_preserve", "off"},
+            {"reasoning_effort", "none"},
+            {"reasoning_budget", -1},
+            {"draft_n_max", 0},
+            {"default_temp", 0.0},
+            {"default_top_p", 0.9},
+            {"default_top_k", 30},
+            {"default_min_p", 0.03},
+            {"default_repeat_penalty", 1.12},
+            {"default_repeat_last_n", 96},
+            {"default_presence_penalty", 0.15},
+            {"default_frequency_penalty", 0.08},
+            {"default_dry_multiplier", 0.0},
+            {"default_xtc_probability", 0.0},
+            {"default_typical_p", 0.91},
+            {"default_seed", 777},
+            {"disable_fusion", true},
+            {"dense_f16", true},
+            {"wres_fuse", false},
+            {"moe_shadow_patch", true},
+        };
+        auto rr = cli.Post("/dev/reconfigure", reconf.dump(), "application/json");
+        REQUIRE(rr != nullptr);
+        REQUIRE(rr->status == 200);
+
+        // Verify Turn 2 runs with draft_n_max == 0 PAUSED (spec_steps_total does NOT increment!),
+        // kernel toggles propagated to runner, and sampling defaults applied to request!
+        srv->runner_raw->set_scripted_tokens(encode_str("direct user body reply<|end_of_text|>"));
+        const auto resp2 = post_chat("turn two paused");
+        CHECK(srv->scheduler->metrics_snapshot().spec_steps_total == spec_after_1);
+        CHECK(srv->runner_raw->kernel_toggles_calls.load() >= 1u);
+        CHECK(srv->runner_raw->last_disable_fusion.load() == true);
+        CHECK(srv->runner_raw->last_dense_f16.load() == true);
+        CHECK(srv->runner_raw->last_wres_fuse.load() == false);
+        CHECK(srv->runner_raw->last_moe_shadow_patch.load() == true);
+        const auto last_sc = srv->runner_raw->last_sampling_cfg();
+        CHECK(last_sc.repeat_penalty == doctest::Approx(1.12f));
+        CHECK(last_sc.repeat_last_n == 96);
+        CHECK(last_sc.presence_penalty == doctest::Approx(0.15f));
+        CHECK(last_sc.frequency_penalty == doctest::Approx(0.08f));
+        CHECK(last_sc.typical_p == doctest::Approx(0.91f));
+        CHECK(last_sc.rng_seed == 777ull);
+        CHECK(resp2["choices"][0]["message"]["content"].get<std::string>().find("direct user body reply") != std::string::npos);
+
+        // Step C: Raise draft_n_max back to 4 -> speculative drafting resumes live!
+        auto rr2 = cli.Post("/dev/reconfigure", nlohmann::json({{"draft_n_max", 4}, {"reasoning", "auto"}}).dump(), "application/json");
+        REQUIRE(rr2 != nullptr);
+        REQUIRE(rr2->status == 200);
+        srv->runner_raw->set_scripted_tokens(encode_str("hello world hello world <|end_of_text|>"));
+        (void)post_chat("turn three resumed");
+        CHECK(srv->scheduler->metrics_snapshot().spec_steps_total > spec_after_1);
+
+        // CAT5-H1: /api/snapshot exposes split pinned & unpinned disk write byte counters!
+        auto snap_res = cli.Get("/api/snapshot");
+        REQUIRE(snap_res != nullptr);
+        REQUIRE(snap_res->status == 200);
+        const auto snap_j = nlohmann::json::parse(snap_res->body);
+        REQUIRE(snap_j["metrics"]["cache"].contains("cache_disk_pinned_writes_bytes_total"));
+        REQUIRE(snap_j["metrics"]["cache"].contains("cache_disk_unpinned_writes_bytes_total"));
+        CHECK(snap_j["metrics"]["cache"]["cache_disk_writes_bytes_total"].get<uint64_t>() ==
+              snap_j["metrics"]["cache"]["cache_disk_pinned_writes_bytes_total"].get<uint64_t>() +
+              snap_j["metrics"]["cache"]["cache_disk_unpinned_writes_bytes_total"].get<uint64_t>());
+
+        srv->http->stop();
+        srv->scheduler->stop();
+        std::error_code ec;
+        std::filesystem::remove_all(disk_dir, ec);
+    }
+
+    // 2. F-MEM-01 & F-MEM-02: MonitorStore populates ALL GPUs (GPU0, GPU1, ...) & max_gpu_local_vram_used_mib
+    {
+        struct DualGpuMockProbe final : public core::IHwProbe {
+            core::Result<core::HardwareSnapshot> probe(const core::IEnvProvider&) const override {
+                core::HardwareSnapshot hw{};
+                hw.probed        = true;
+                hw.is_windows    = false;
+                hw.ram_total_mib = 65536u;
+                hw.ram_avail_mib = 40960u;
+                for (int i = 0; i < 2; ++i) {
+                    core::GpuDeviceInfo g{};
+                    g.device_index       = i;
+                    g.rocm_ordinal       = i;
+                    g.name               = "AMD Radeon RX 7900 XT";
+                    g.gfx_target_version = 110000u;
+                    g.arch               = core::GpuArch::Gfx11;
+                    g.vram_total_mib     = 20480u;
+                    g.vram_used_mib      = (i == 0 ? 10240u : 12288u);
+                    g.vram_free_mib      = g.vram_total_mib - g.vram_used_mib;
+                    g.is_discrete        = true;
+                    g.render_accessible  = true;
+                    g.is_free            = true;
+                    hw.gpus.push_back(g);
+                }
+                return hw;
+            }
+        };
+        DualGpuMockProbe dual_probe;
+        MonitorStoreConfig mcfg{};
+        mcfg.hw_probe = &dual_probe;
+        MonitorStore store(mcfg);
+
+        ServerMetricsSnapshot ms{};
+        ms.model_loaded = true;
+        ms.model_id     = "Dual-GPU-Test";
+        const auto snap = store.build_snapshot(ms, /*include_history=*/false);
+        REQUIRE(snap["metrics"]["memory"].contains("GPU0"));
+        REQUIRE(snap["metrics"]["memory"].contains("GPU1"));
+        CHECK(snap["metrics"]["memory"]["GPU0"]["local_vram_used_mib"].get<double>() == doctest::Approx(10240.0));
+        CHECK(snap["metrics"]["memory"]["GPU1"]["local_vram_used_mib"].get<double>() == doctest::Approx(12288.0));
+        CHECK(snap["metrics"]["max_gpu_local_vram_used_mib"].get<double>() == doctest::Approx(12288.0));
+        CHECK(snap["max_gpu_local_vram_used_mib"].get<double>() == doctest::Approx(12288.0));
+        CHECK(snap["metrics"]["memory"].size() == 2u);
     }
 }

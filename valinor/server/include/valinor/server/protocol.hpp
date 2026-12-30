@@ -60,6 +60,7 @@ struct InferenceRequest {
     std::vector<std::vector<uint8_t>>          images;
     uint32_t                                   max_tokens               = kUnlimitedMaxTokens;
     engine::spec::ExtendedSamplingConfig       sampling{};
+    bool                                       has_explicit_seed        = false;
     std::vector<std::string>                   stop_sequences;
     std::optional<engine::spec::GrammarSpec>   grammar_spec;
     uint32_t                                   reasoning_budget_tokens  = 0u;
@@ -226,9 +227,12 @@ struct ServerMetricsSnapshot {
     uint64_t                  cache_disk_budget_bytes          = 0u;
     uint64_t                  cache_disk_entries               = 0u;
     uint64_t                  cache_disk_hits_total            = 0u;
-    uint64_t                  cache_disk_writes_bytes_total    = 0u;
-    uint64_t                  cache_disk_evictions_total       = 0u;
-    uint64_t                  cache_disk_corrupt_skipped_total = 0u;
+    uint64_t                  cache_disk_writes_bytes_total          = 0u;
+    uint64_t                  cache_disk_pinned_writes_bytes_total   = 0u;
+    uint64_t                  cache_disk_unpinned_writes_bytes_total = 0u;
+    uint64_t                  cache_disk_evictions_total             = 0u;
+    uint64_t                  cache_disk_corrupt_skipped_total       = 0u;
+    uint64_t                  cache_disk_incompatible_skipped_total  = 0u;
     uint64_t                  learned_prefixes_pinned          = 0u;
     uint64_t                  learned_prefixes_prewarmed       = 0u;
     uint64_t                  learned_prefix_hits_total        = 0u;

@@ -698,6 +698,45 @@ TEST_CASE("ReferenceCPU: m_turn, softcap, qkv_prep, paged_attention, compaction,
         VTopKRow empty_row{};
         empty_row.k = 0u;
         CHECK(cpu_reference_dfs_reject_sample(std::span<const VTopKRow>(&empty_row, 1u), {}, {}, {}, {}, st_cfg).accepted_count == 0u);
+
+        // Round 1 F2: repeat_last_n windowing (0=disabled, >0=tail window, -1=full history) & typical_p filtering!
+        {
+            std::vector<VTopKRow> r_win(1u);
+            r_win[0] = make_row({{10, 6.0f}, {20, 5.0f}, {30, 1.0f}});
+            const std::vector<int32_t> long_hist = {10, 10, 99, 98, 97};
+
+            // repeat_last_n = 0 disables repetition penalties completely -> token 10 wins
+            CpuDfsSampleConfig win_cfg{};
+            win_cfg.n_nodes          = 1u;
+            win_cfg.temperature      = 0.0f;
+            win_cfg.repeat_penalty   = 3.0f;
+            win_cfg.presence_penalty = 2.0f;
+            win_cfg.repeat_last_n    = 0;
+            CHECK(cpu_reference_dfs_reject_sample(r_win, {}, {}, {}, long_hist, win_cfg).accepted_tokens[0] == 10);
+
+            // repeat_last_n = 3 sees only {99, 98, 97} -> token 10 is outside window -> token 10 wins
+            win_cfg.repeat_last_n = 3;
+            CHECK(cpu_reference_dfs_reject_sample(r_win, {}, {}, {}, long_hist, win_cfg).accepted_tokens[0] == 10);
+
+            // repeat_last_n = 4 includes token 10 -> penalized -> token 20 wins
+            win_cfg.repeat_last_n = 4;
+            CHECK(cpu_reference_dfs_reject_sample(r_win, {}, {}, {}, long_hist, win_cfg).accepted_tokens[0] == 20);
+
+            // typical_p filtering on DFS reference sampler (stochastic path, keeps closest-to-entropy tokens!)
+            std::vector<VTopKRow> r_typ(1u);
+            // Probabilities ~ [0.80, 0.12, 0.06, 0.02] -> entropy H ~ 0.67; token 0 has -log(0.80)=0.22 (dev 0.45),
+            // token 1 has -log(0.12)=2.12 (dev 1.45), so typical_p=0.5 keeps the single closest token (0) deterministically!
+            r_typ[0] = make_row({{100, 4.0f}, {101, 2.1f}, {102, 1.4f}, {103, 0.3f}});
+            CpuDfsSampleConfig typ_cfg{};
+            typ_cfg.n_nodes     = 1u;
+            typ_cfg.temperature = 1.0f;
+            typ_cfg.typical_p   = 0.5f;
+            typ_cfg.rng_seed    = 42ull;
+            typ_cfg.rng_counter = 7ull;
+            const auto mb_typ = cpu_reference_dfs_reject_sample(r_typ, {}, {}, {}, {}, typ_cfg);
+            CHECK(mb_typ.accepted_count == 1u);
+            CHECK(mb_typ.accepted_tokens[0] == 100);
+        }
     }
 }
 

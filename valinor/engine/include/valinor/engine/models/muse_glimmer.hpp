@@ -86,6 +86,11 @@ public:
     void clear_prefix_cache() noexcept override;
     void free_seq(uint32_t seq_id) noexcept override;
     void set_graphs_enabled(bool enabled) noexcept override;
+    void set_kernel_toggles(
+        bool disable_fusion,
+        bool dense_f16,
+        bool wres_fuse,
+        bool moe_shadow_patch) noexcept override;
     [[nodiscard]] core::Status set_loop_count(uint32_t loop_count) override;
 
     // Block-level KV snapshot export/import for --cache-ram, --cache-disk & prompt learning (WP 1B.4).
@@ -668,6 +673,10 @@ private:
     bench::RooflineProfiler                     roofline_profiler_{};
     uint32_t                                    gemm_split_k_override_    = 0u;
     uint32_t                                    tp_q8_prefill_threshold_  = 64u;
+    bool                                        disable_fusion_           = false;
+    bool                                        dense_f16_                = false;
+    bool                                        wres_fuse_                = true;
+    bool                                        moe_shadow_patch_         = false;
     uint64_t                                    total_active_weight_bytes_ = 0u;
     uint64_t                                    layer_weight_bytes_        = 0u;
     uint64_t                                    layer_param_count_         = 0u;

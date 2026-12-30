@@ -105,6 +105,8 @@ private:
         Node*                                             parent          = nullptr;
         // Bucketed by 64-bit hash so hash collisions coexist cleanly without clobbering!
         std::unordered_map<uint64_t, std::vector<std::unique_ptr<Node>>> children;
+
+        ~Node();
     };
 
     [[nodiscard]] uint32_t swa_tail_start_block(uint32_t n_blocks) const noexcept;

@@ -1991,3 +1991,66 @@ TEST_CASE("WP1B.5 LoopAdapter GGUF parsing, validation, CPU reference & syntheti
         CHECK_FALSE(launch_dense_stream_signal_compute(dummy_stream, nullptr, nullptr).ok());
     }
 }
+
+TEST_CASE("Regression: RadixPrefixTree 20,000-block deep chain uses O(1) stack on pin, evict & teardown") {
+    // Reproduces the exact Windows 1 MiB stack overflow (0xC0000005 in ntdll!RtlDispatchException)
+    // triggered when a 200K+ token prompt (~13,000+ blocks deep) undergoes eviction or destruction.
+    constexpr uint32_t kDeepBlocks = 20000u;
+    constexpr uint32_t kBs         = valinor::engine::kernels::kKvBlockSize;
+
+    PagedKvConfig cfg{};
+    cfg.n_layers          = 1u;
+    cfg.n_head_kv         = 1u;
+    cfg.head_dim          = 64u;
+    cfg.k_dtype           = valinor::engine::kernels::KvDtype::F16;
+    cfg.v_dtype           = valinor::engine::kernels::KvDtype::F16;
+    cfg.total_full_blocks = kDeepBlocks + 4u;
+    cfg.total_swa_blocks  = 0u;
+    cfg.swa_window        = 0u;
+    cfg.layer_is_swa      = {false};
+
+    auto mgr_res = PagedKvManager::create(cfg);
+    REQUIRE(mgr_res.ok());
+    auto& mgr = mgr_res.value();
+
+    std::vector<int32_t> deep_tokens(static_cast<size_t>(kDeepBlocks) * kBs);
+    for (size_t i = 0; i < deep_tokens.size(); ++i) {
+        deep_tokens[i] = static_cast<int32_t>((i % 30000u) + 1u);
+    }
+
+    {
+        RadixPrefixTree tree(&mgr);
+        mgr.set_full_block_evict_callback([&tree](int32_t bid) { tree.on_block_evicted(bid); });
+
+        auto alloc = mgr.allocate_slots(1u, static_cast<uint32_t>(deep_tokens.size()));
+        REQUIRE(alloc.ok());
+        REQUIRE(tree.insert_prefix(deep_tokens, alloc.value().full_block_table).ok());
+        const int32_t block0 = alloc.value().full_block_table[0];
+        REQUIRE(mgr.free_seq(1u).ok());
+        CHECK(tree.cached_block_count() == kDeepBlocks);
+
+        // Pin & unpin oldest unreferenced prefix across 20,000-block depth (iterative path walk)
+        REQUIRE(tree.pin_prefix(deep_tokens).ok());
+        CHECK(tree.pinned_prefix_count() == 1u);
+        CHECK(tree.unpin_oldest_unreferenced_prefix());
+        CHECK(tree.pinned_prefix_count() == 0u);
+
+        // LRU leaf eviction across 20,000-block depth (iterative collect_evictable_leaves)
+        CHECK(tree.evict_lru_blocks(1u) == 1u);
+        CHECK(tree.cached_block_count() == kDeepBlocks - 1u);
+
+        // Evicting block 0 tears down all 19,999 remaining blocks iteratively (exact crash path!)
+        tree.on_block_evicted(block0);
+        CHECK(tree.cached_block_count() == 0u);
+
+        // Re-insert deep chain and verify iterative Node::~Node() on scope exit (without calling clear)
+        auto alloc2 = mgr.allocate_slots(2u, static_cast<uint32_t>(deep_tokens.size()));
+        REQUIRE(alloc2.ok());
+        REQUIRE(tree.insert_prefix(deep_tokens, alloc2.value().full_block_table).ok());
+        REQUIRE(mgr.free_seq(2u).ok());
+        CHECK(tree.cached_block_count() == kDeepBlocks);
+        mgr.set_full_block_evict_callback({});
+    }
+
+    CHECK(mgr.check_invariants());
+}

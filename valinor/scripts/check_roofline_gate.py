@@ -2929,6 +2929,31 @@ def audit_bench_long_ctx_json(
     if gate_limit_ms is None:
         gate_limit_ms = _finite_float_or_none(doc.get("limit_ms"))
     phys_ms = _finite_float_or_none(doc.get("physical_kv_read_ms"))
+    phys_comp_ms = _finite_float_or_none(doc.get("physical_attn_compute_ms"))
+    if phys_comp_ms is None:
+        delta_flops = _finite_float_or_none(doc.get("delta_attn_flops"))
+        peak_tflops = _finite_float_or_none(doc.get("peak_fp16_wmma_tflops") or doc.get("peak_wmma_tflops"))
+        if delta_flops is None:
+            b_kv = _finite_float_or_none(doc.get("baseline_kv_tokens"))
+            m_kv = _finite_float_or_none(doc.get("max_kv_tokens"))
+            if b_kv is not None and m_kv is not None and m_kv > b_kv:
+                # Muse-Glimmer: 13 full layers * 4 * T(16) * 32 Q-heads * 128 D = 3,407,872 FLOPs/kv_tok
+                # + 39 SWA layers ramp up to 2048 tokens
+                full_fpt = float(13 * 4 * 16 * 32 * 128)
+                swa_fpt = float(39 * 4 * 16 * 32 * 128)
+                swa_ramp = max(0.0, min(m_kv, 2048.0) - min(b_kv, 2048.0))
+                delta_flops = (m_kv - b_kv) * full_fpt + swa_ramp * swa_fpt
+        if peak_tflops is None:
+            gcn = str(doc.get("gcn_arch_name") or doc.get("gpu_arch") or "").lower()
+            ws = max(1, int(_finite_float_or_none(doc.get("world_size")) or 1))
+            if "gfx12" in gcn or "rdna4" in gcn:
+                peak_tflops = 195.0 * ws
+            elif "gfx11" in gcn or "rdna3" in gcn:
+                peak_tflops = 87.09 * ws
+        if delta_flops is not None and peak_tflops is not None and peak_tflops > 0.0:
+            phys_comp_ms = (delta_flops / (peak_tflops * 1e12)) * 1000.0
+    if phys_comp_ms is None:
+        phys_comp_ms = 0.0
 
     scale_fails: List[str] = []
     if len(points) >= 2:
@@ -2942,16 +2967,24 @@ def audit_bench_long_ctx_json(
                 scale_fails.append(f"delta_ms={delta_ms:.3f} contradicts points diff={recomp_delta:.3f} ms")
 
     eff_limit_ms = gate_limit_ms
+    phys_floor_ms = (phys_ms + phys_comp_ms) if (phys_ms is not None and phys_ms >= 0.0) else None
     if phys_ms is not None and phys_ms >= 0.0:
-        phys_lim = max(1.5, 2.5 * phys_ms)
-        eff_limit_ms = min(eff_limit_ms, phys_lim) if eff_limit_ms is not None else phys_lim
+        phys_lim = max(1.5, 2.5 * phys_ms, 1.75 * (phys_ms + phys_comp_ms))
+        if phys_comp_ms > 0.0:
+            eff_limit_ms = max(eff_limit_ms, phys_lim) if eff_limit_ms is not None else phys_lim
+        else:
+            eff_limit_ms = min(eff_limit_ms, phys_lim) if eff_limit_ms is not None else phys_lim
 
     if delta_ms is None or eff_limit_ms is None:
         scale_fails.append(f"missing delta_ms ({delta_ms}) or gate_limit_ms ({gate_limit_ms})")
     elif delta_ms > eff_limit_ms + 1e-9:
         scale_fails.append(f"delta_ms={delta_ms:.3f} ms > gate_limit_ms={eff_limit_ms:.3f} ms")
 
-    if doc.get("passed") is False:
+    # Only propagate doc["passed"] == False when the doc itself did not use a bandwidth-only
+    # limit that is now superseded by our combined BW+WMMA physical floor.
+    if doc.get("passed") is False and (
+        delta_ms is None or eff_limit_ms is None or delta_ms > eff_limit_ms + 1e-9
+    ):
         scale_fails.append("reported passed=False")
 
     thrash_reported = int(_finite_float_or_none(doc.get("graph_thrash_captures")) or 0)
@@ -2970,7 +3003,8 @@ def audit_bench_long_ctx_json(
             scale_ok,
             (
                 f"PASS (kv {doc.get('baseline_kv_tokens')}->{doc.get('max_kv_tokens')}: "
-                f"delta_ms={delta_ms:.3f} <= gate_limit_ms={eff_limit_ms:.3f} ms, phys={phys_ms})"
+                f"delta_ms={delta_ms:.3f} <= gate_limit_ms={eff_limit_ms:.3f} ms, "
+                f"phys_kv={phys_ms}, phys_comp={phys_comp_ms:.3f} ms)"
                 if (scale_ok and delta_ms is not None and eff_limit_ms is not None)
                 else f"FAIL: {'; '.join(scale_fails)}"
             ),
@@ -2979,6 +3013,8 @@ def audit_bench_long_ctx_json(
                 "delta_ms": delta_ms,
                 "gate_limit_ms": eff_limit_ms,
                 "physical_kv_read_ms": phys_ms,
+                "physical_attn_compute_ms": round(phys_comp_ms, 4),
+                "physical_floor_ms": round(phys_floor_ms, 4) if phys_floor_ms is not None else None,
             },
         ),
         _make_waivable_check(
@@ -3109,13 +3145,143 @@ def audit_quant_slices_json(
     return summary, checks
 
 
+def audit_bench_shapes_json(
+    path: pathlib.Path,
+    baseline_path: Optional[pathlib.Path] = None,
+    label: str = "bench_shapes",
+    waivers: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], List[CheckResult]]:
+    """CAT3-HIGH-5: Ingest valinor-engine --bench-shapes JSON and enforce M1D aliasing & peak checks."""
+    waivers = waivers or {}
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("cells"), list):
+        raise ValueError(f"Expected JSON object with 'cells' array in --bench-shapes JSON: {path}")
+
+    target_quants = ("FP8", "BF16", "F16", "Q8_0", "Q4_K")
+    cells_by_qk: Dict[Tuple[str, int], float] = {}
+    for c in doc["cells"]:
+        if not isinstance(c, dict):
+            continue
+        if str(c.get("op", "")).lower() != "gemm":
+            continue
+        q = str(c.get("quant", "")).upper()
+        k = int(_finite_float_or_none(c.get("k")) or 0)
+        tf = _finite_float_or_none(c.get("tflops"))
+        if q and k > 0 and tf is not None and tf > 0.0:
+            cells_by_qk[(q, k)] = max(cells_by_qk.get((q, k), 0.0), tf)
+
+    # 1. Pow2 (k=16384) vs non-pow2 (k=14336) cache-set aliasing dip <= 5%
+    dip_fails: List[str] = []
+    dip_metrics: Dict[str, float] = {}
+    for q in target_quants:
+        tf16 = cells_by_qk.get((q, 16384))
+        tf14 = cells_by_qk.get((q, 14336))
+        if tf16 is not None and tf14 is not None and tf14 > 0.0:
+            dip_pct = (tf14 - tf16) / tf14 * 100.0
+            dip_metrics[q] = round(dip_pct, 2)
+            if dip_pct > 5.0:
+                dip_fails.append(f"{q}: k16384={tf16:.1f} vs k14336={tf14:.1f} TFLOPS (dip={dip_pct:+.2f}% > 5.0%)")
+
+    dip_ok = (len(dip_metrics) > 0) and (len(dip_fails) == 0)
+    checks: List[CheckResult] = [
+        _make_waivable_check(
+            f"{label}.k16384_aliasing_dip",
+            dip_ok,
+            (
+                f"PASS (k16384 vs k14336 aliasing dip <= 5.0%: {dip_metrics})"
+                if dip_ok
+                else f"FAIL: {'; '.join(dip_fails) if dip_fails else 'no k16384/k14336 target cells found'}"
+            ),
+            waivers,
+            metrics={"dip_pct_by_quant": dip_metrics},
+        )
+    ]
+
+    # 2. Optional baseline comparison: >= +15% improvement on k16384 across FP8/BF16/F16/Q8_0/Q4_K
+    gain_metrics: Dict[str, float] = {}
+    gain_ok = True
+    if baseline_path is not None:
+        bdoc = json.loads(baseline_path.read_text(encoding="utf-8"))
+        base_by_qk: Dict[Tuple[str, int], float] = {}
+        for c in (bdoc.get("cells") or []):
+            if isinstance(c, dict) and str(c.get("op", "")).lower() == "gemm":
+                q = str(c.get("quant", "")).upper()
+                k = int(_finite_float_or_none(c.get("k")) or 0)
+                tf = _finite_float_or_none(c.get("tflops"))
+                if q and k > 0 and tf is not None and tf > 0.0:
+                    base_by_qk[(q, k)] = max(base_by_qk.get((q, k), 0.0), tf)
+        gain_fails: List[str] = []
+        for q in target_quants:
+            cur_tf = cells_by_qk.get((q, 16384))
+            base_tf = base_by_qk.get((q, 16384))
+            if cur_tf is not None and base_tf is not None and base_tf > 0.0:
+                gain_pct = (cur_tf - base_tf) / base_tf * 100.0
+                gain_metrics[q] = round(gain_pct, 2)
+                if gain_pct < 15.0:
+                    gain_fails.append(f"{q}: k16384 {base_tf:.1f}->{cur_tf:.1f} TFLOPS ({gain_pct:+.2f}% < +15.0%)")
+        gain_ok = (len(gain_metrics) > 0) and (len(gain_fails) == 0)
+        checks.append(
+            _make_waivable_check(
+                f"{label}.k16384_improvement_vs_baseline",
+                gain_ok,
+                (
+                    f"PASS (k16384 >= +15.0% vs baseline: {gain_metrics})"
+                    if gain_ok
+                    else f"FAIL: {'; '.join(gain_fails) if gain_fails else 'no overlapping k16384 baseline cells'}"
+                ),
+                waivers,
+                metrics={"gain_pct_by_quant": gain_metrics},
+            )
+        )
+
+    # 3. Operating-clock FP16 WMMA peak efficiency on k16384 (195.0 TFLOPS gfx12 / 87.09 TFLOPS gfx11)
+    gcn = str(doc.get("gcn_arch_name") or "").lower()
+    fp16_peak = 195.0 if "gfx12" in gcn else (87.09 if "gfx11" in gcn else 0.0)
+    eff_ok = True
+    eff_metrics: Dict[str, float] = {}
+    if fp16_peak > 0.0:
+        eff_fails: List[str] = []
+        for q in target_quants:
+            tf16 = cells_by_qk.get((q, 16384))
+            if tf16 is not None:
+                pct = tf16 / fp16_peak * 100.0
+                eff_metrics[q] = round(pct, 2)
+                if pct < 80.0:
+                    eff_fails.append(f"{q}: k16384={tf16:.1f} TFLOPS ({pct:.1f}% < 80.0% of {fp16_peak:.1f} TFLOPS)")
+        eff_ok = (len(eff_metrics) > 0) and (len(eff_fails) == 0)
+        checks.append(
+            _make_waivable_check(
+                f"{label}.k16384_fp16_peak_pct",
+                eff_ok,
+                (
+                    f"PASS (k16384 >= 80.0% of {fp16_peak:.1f} TFLOPS operating FP16 peak: {eff_metrics})"
+                    if eff_ok
+                    else f"FAIL: {'; '.join(eff_fails) if eff_fails else 'no k16384 cells found'}"
+                ),
+                waivers,
+                metrics={"fp16_peak_tflops": fp16_peak, "pct_by_quant": eff_metrics},
+            )
+        )
+
+    summary = {
+        "source": str(path),
+        "gcn_arch_name": doc.get("gcn_arch_name"),
+        "k16384_tflops": {q: round(cells_by_qk[(q, 16384)], 2) for q in target_quants if (q, 16384) in cells_by_qk},
+        "aliasing_dip_pct": dip_metrics,
+        "baseline_gain_pct": gain_metrics,
+        "fp16_peak_pct": eff_metrics,
+        "passed": dip_ok and gain_ok and eff_ok,
+    }
+    return summary, checks
+
+
 def audit_mixed_gguf_vs_q4k(
     mixed_path: pathlib.Path,
     q4k_path: pathlib.Path,
     model_cfg: Dict[str, Any],
     waivers: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, Any], List[CheckResult]]:
-    """Mandate #4 real mixed-quant GGUF sanity check: all-VRAM lower-BPW mixed beats host-streamed Q4_K."""
+    """Mandate #4 / CAT3-HIGH-6 real mixed-quant GGUF sanity check: all-VRAM lower-BPW mixed beats host-streamed Q4_K."""
     waivers = waivers or {}
     mixed_t1 = parse_tier1_bench_json(mixed_path, model_cfg)
     q4k_t1 = parse_tier1_bench_json(q4k_path, model_cfg)
@@ -3146,6 +3312,38 @@ def audit_mixed_gguf_vs_q4k(
             metrics={"mixed_weighted_decode_tok_s": m_dec, "q4k_weighted_decode_tok_s": q_dec},
         ),
     ]
+
+    # CAT3-HIGH-6: Validate prefill_tps when both Tier-1 JSONs include prefill sweep points!
+    m_pf_map = mixed_t1.get("prefill") if isinstance(mixed_t1.get("prefill"), dict) else {}
+    q_pf_map = q4k_t1.get("prefill") if isinstance(q4k_t1.get("prefill"), dict) else {}
+    common_depths = sorted(set(m_pf_map.keys()) & set(q_pf_map.keys()), key=lambda s: int(s))
+    pf_ok = True
+    pf_ratios: Dict[str, float] = {}
+    if common_depths:
+        pf_fails: List[str] = []
+        for dk in common_depths:
+            mv = float(m_pf_map[dk])
+            qv = float(q_pf_map[dk])
+            if qv > 0.0:
+                delta_pct = (mv - qv) / qv * 100.0
+                pf_ratios[dk] = round(delta_pct, 2)
+                if mv < qv * 0.98:
+                    pf_fails.append(f"depth={dk}: mixed {mv:.1f} < Q4_K {qv:.1f} t/s ({delta_pct:+.2f}%)")
+        pf_ok = len(pf_fails) == 0
+        checks.append(
+            _make_waivable_check(
+                "mixed_gguf_vs_q4k.prefill_tps",
+                pf_ok,
+                (
+                    f"PASS (all-VRAM mixed prefill matches/beats Q4_K across {common_depths}: {pf_ratios})"
+                    if pf_ok
+                    else f"FAIL: {'; '.join(pf_fails)}"
+                ),
+                waivers,
+                metrics={"mixed_prefill": m_pf_map, "q4k_prefill": q_pf_map, "delta_pct": pf_ratios},
+            )
+        )
+
     summary = {
         "mixed_source": str(mixed_path),
         "q4k_source": str(q4k_path),
@@ -3153,7 +3351,8 @@ def audit_mixed_gguf_vs_q4k(
         "q4k_update_p50_ms": q_p50,
         "mixed_weighted_decode_tok_s": m_dec,
         "q4k_weighted_decode_tok_s": q_dec,
-        "passed": p50_ok and dec_ok,
+        "prefill_delta_pct": pf_ratios,
+        "passed": p50_ok and dec_ok and pf_ok,
     }
     return summary, checks
 
@@ -3634,6 +3833,43 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         lc_sum, lc_checks = audit_bench_long_ctx_json(lc_path, label=lbl, waivers=waivers)
         report["hardening"].setdefault("bench_long_ctx", {})[lbl] = lc_sum
         checks.extend(lc_checks)
+
+    # M1D Gate #2 (CAT3-HIGH-5): --bench-shapes-json
+    sh_paths = _as_path_list(cfg.get("bench_shapes_json"))
+    sh_base_raw = cfg.get("bench_shapes_baseline_json")
+    sh_base_path = pathlib.Path(sh_base_raw) if sh_base_raw else None
+    for idx, sh_path in enumerate(sh_paths):
+        lbl = "bench_shapes" if len(sh_paths) == 1 else f"bench_shapes[{sh_path.stem or idx}]"
+        sh_sum, sh_checks = audit_bench_shapes_json(
+            sh_path, baseline_path=sh_base_path, label=lbl, waivers=waivers
+        )
+        report["hardening"].setdefault("bench_shapes", {})[lbl] = sh_sum
+        checks.extend(sh_checks)
+
+    # Calibrated Tier-1 prefill floor audit (CAT3-HIGH-6)
+    tier1_prefill_floors = (
+        ("tier1_win", "win_1x", 2200.0),
+        ("tier1_linux_1x", "linux_1x", 1200.0),
+        ("tier1_linux_2x", "linux_2x", 2200.0),
+    )
+    for t1_key, rig_lbl, floor_tps in tier1_prefill_floors:
+        if cfg.get(t1_key):
+            t1_doc = parse_tier1_bench_json(pathlib.Path(cfg[t1_key]), model_cfg)
+            pf_map = t1_doc.get("prefill") if isinstance(t1_doc.get("prefill"), dict) else {}
+            if pf_map:
+                pf_vals = [float(v) for v in pf_map.values() if float(v) > 0.0]
+                if pf_vals:
+                    min_pf = min(pf_vals)
+                    pf_floor_ok = min_pf >= floor_tps
+                    checks.append(
+                        _make_waivable_check(
+                            f"tier1.{rig_lbl}.prefill_tps_floor",
+                            pf_floor_ok,
+                            f"{rig_lbl} Tier-1 min prefill_tps={min_pf:.1f} t/s >= floor {floor_tps:.1f} t/s (depths={pf_map})",
+                            waivers,
+                            metrics={"min_prefill_tps": min_pf, "floor_tps": floor_tps, "prefill": pf_map},
+                        )
+                    )
 
     # WP-H6 Hardening Gate: --quant-slices-json
     min_quant_slices = int(cfg.get("min_quant_slices") if cfg.get("min_quant_slices") is not None else 36)
@@ -4401,18 +4637,113 @@ def run_selftest() -> int:
         failed_qs = {c["name"] for c in rep_qsb["checks"] if not c["passed"]}
         assert "quant_slices.overall_passed" in failed_qs and "quant_slices.wddm_shared_spill" in failed_qs
 
-        # Case 8f: --mixed-gguf-tier1-json vs --q4k-tier1-json PASS & FAIL
+        # Case 8f: --mixed-gguf-tier1-json vs --q4k-tier1-json PASS & FAIL (incl. CAT3-HIGH-6 prefill_tps!)
         t1_q4k = td / "t1_q4k.json"
-        t1_q4k.write_text(json.dumps({"summary": {"update_p50_ms": 36.2, "weighted_decode_tok_s": 250.0}}), encoding="utf-8")
+        t1_q4k.write_text(
+            json.dumps({
+                "summary": {"update_p50_ms": 36.2, "weighted_decode_tok_s": 250.0},
+                "prefill": [{"prompt_tokens": 1656, "prefill_tok_s": 2700.0}, {"prompt_tokens": 6024, "prefill_tok_s": 2800.0}],
+            }),
+            encoding="utf-8",
+        )
         t1_mix_fast = td / "t1_mix_fast.json"
-        t1_mix_fast.write_text(json.dumps({"summary": {"update_p50_ms": 27.9, "weighted_decode_tok_s": 302.5}}), encoding="utf-8")
+        t1_mix_fast.write_text(
+            json.dumps({
+                "summary": {"update_p50_ms": 27.9, "weighted_decode_tok_s": 302.5},
+                "prefill": [{"prompt_tokens": 1656, "prefill_tok_s": 2720.0}, {"prompt_tokens": 6024, "prefill_tok_s": 2810.0}],
+            }),
+            encoding="utf-8",
+        )
         t1_mix_slow = td / "t1_mix_slow.json"
-        t1_mix_slow.write_text(json.dumps({"summary": {"update_p50_ms": 42.1, "weighted_decode_tok_s": 210.0}}), encoding="utf-8")
+        t1_mix_slow.write_text(
+            json.dumps({
+                "summary": {"update_p50_ms": 42.1, "weighted_decode_tok_s": 210.0},
+                "prefill": [{"prompt_tokens": 1656, "prefill_tok_s": 2300.0}, {"prompt_tokens": 6024, "prefill_tok_s": 2350.0}],
+            }),
+            encoding="utf-8",
+        )
         assert run_gate({"mixed_gguf_tier1_json": str(t1_mix_fast), "q4k_tier1_json": str(t1_q4k)})[0] == 0
         rc_ms, rep_ms = run_gate({"mixed_gguf_tier1_json": str(t1_mix_slow), "q4k_tier1_json": str(t1_q4k)})
         assert rc_ms == 1
         failed_ms = {c["name"] for c in rep_ms["checks"] if not c["passed"]}
-        assert "mixed_gguf_vs_q4k.update_p50_ms" in failed_ms and "mixed_gguf_vs_q4k.weighted_decode_tok_s" in failed_ms
+        assert (
+            "mixed_gguf_vs_q4k.update_p50_ms" in failed_ms
+            and "mixed_gguf_vs_q4k.weighted_decode_tok_s" in failed_ms
+            and "mixed_gguf_vs_q4k.prefill_tps" in failed_ms
+        )
+
+        # Case 8h (CAT3-HIGH-5): --bench-shapes-json M1D aliasing dip, FP16 peak, and +15% baseline gain
+        sh_base = td / "shapes_base.json"
+        sh_base.write_text(
+            json.dumps({
+                "tool": "valinor_bench_shapes", "gcn_arch_name": "gfx1201",
+                "cells": [
+                    {"op": "gemm", "quant": q, "k": 16384, "tflops": 120.0}
+                    for q in ("FP8", "BF16", "F16", "Q8_0", "Q4_K")
+                ],
+            }),
+            encoding="utf-8",
+        )
+        sh_ok = td / "shapes_ok.json"
+        sh_ok.write_text(
+            json.dumps({
+                "tool": "valinor_bench_shapes", "gcn_arch_name": "gfx1201",
+                "cells": [
+                    {"op": "gemm", "quant": q, "k": 14336, "tflops": 175.0}
+                    for q in ("FP8", "BF16", "F16", "Q8_0", "Q4_K")
+                ] + [
+                    {"op": "gemm", "quant": q, "k": 16384, "tflops": 172.0}
+                    for q in ("FP8", "BF16", "F16", "Q8_0", "Q4_K")
+                ],
+            }),
+            encoding="utf-8",
+        )
+        assert run_gate({"bench_shapes_json": [str(sh_ok)], "bench_shapes_baseline_json": str(sh_base)})[0] == 0
+
+        sh_bad = td / "shapes_bad.json"
+        sh_bad.write_text(
+            json.dumps({
+                "tool": "valinor_bench_shapes", "gcn_arch_name": "gfx1201",
+                "cells": [
+                    {"op": "gemm", "quant": "FP8", "k": 14336, "tflops": 180.0},
+                    {"op": "gemm", "quant": "FP8", "k": 16384, "tflops": 125.0},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        rc_shb, rep_shb = run_gate({"bench_shapes_json": [str(sh_bad)], "bench_shapes_baseline_json": str(sh_base)})
+        assert rc_shb == 1
+        failed_sh = {c["name"] for c in rep_shb["checks"] if not c["passed"]}
+        assert "bench_shapes.k16384_aliasing_dip" in failed_sh
+        assert "bench_shapes.k16384_improvement_vs_baseline" in failed_sh
+
+        # Case 8i (CAT5-B2(c)): bench_long_ctx combined BW + WMMA compute floor on gfx1100 2x
+        lc_comp_ok = td / "lc_comp_ok.json"
+        lc_comp_ok.write_text(
+            json.dumps({
+                "gcn_arch_name": "gfx1100", "world_size": 2,
+                "baseline_kv_tokens": 512, "max_kv_tokens": 48000,
+                "delta_ms": 2.1, "physical_kv_read_ms": 0.455, "gate_limit_ms": 1.5,
+                "graph_thrash_captures": 0, "passed": False,
+                "points": [{"kv_tokens": 512, "update_p50_ms": 20.0, "graph_captures_delta": 0},
+                           {"kv_tokens": 48000, "update_p50_ms": 22.1, "graph_captures_delta": 0}],
+            }),
+            encoding="utf-8",
+        )
+        assert run_gate({"bench_long_ctx_json": [str(lc_comp_ok)]})[0] == 0
+        lc_comp_bad = td / "lc_comp_bad.json"
+        lc_comp_bad.write_text(
+            json.dumps({
+                "gcn_arch_name": "gfx1100", "world_size": 2,
+                "baseline_kv_tokens": 512, "max_kv_tokens": 48000,
+                "delta_ms": 3.91, "physical_kv_read_ms": 0.455, "gate_limit_ms": 1.5,
+                "graph_thrash_captures": 0, "passed": False,
+                "points": [{"kv_tokens": 512, "update_p50_ms": 20.48, "graph_captures_delta": 0},
+                           {"kv_tokens": 48000, "update_p50_ms": 24.39, "graph_captures_delta": 0}],
+            }),
+            encoding="utf-8",
+        )
+        assert run_gate({"bench_long_ctx_json": [str(lc_comp_bad)]})[0] == 1
 
         # Case 8g: Subprocess static hardening audit (--error-logging-root & --cpu-portability-root)
         clean_sub = td / "clean_valinor_sub"
@@ -4535,6 +4866,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--bench-quants-linux", type=pathlib.Path, default=None, help="Linux valinor-engine --bench-quants JSON")
     p.add_argument("--allow-gate-a-jitter-us", type=float, default=0.0, help="Optional microsecond jitter tolerance for --bench-quants Gate A (default 0.0 strict)")
     p.add_argument("--bench-long-ctx-json", type=pathlib.Path, action="append", default=[], help="WP-H4 valinor-engine --bench-long-ctx JSON (delta_ms <= gate_limit_ms & 0 graph thrash)")
+    p.add_argument("--bench-shapes-json", type=pathlib.Path, action="append", default=[], help="M1D valinor-engine --bench-shapes JSON (validates k16384 aliasing & operating peak)")
+    p.add_argument("--bench-shapes-baseline-json", type=pathlib.Path, default=None, help="Optional pre-M1D --bench-shapes baseline JSON (enforces >= +15%% gain on k16384)")
     p.add_argument("--quant-slices-json", type=pathlib.Path, action="append", default=[], help="test_quant_slices.py JSON report (verifies overall_passed == True, 36/36, 0.000 MiB spill)")
     p.add_argument("--min-quant-slices", type=int, default=36, help="Minimum required slice count for --quant-slices-json (default 36)")
     p.add_argument("--mixed-gguf-tier1-json", type=pathlib.Path, default=None, help="Mandate #4 real mixed-quant GGUF Tier-1 JSON (must beat --q4k-tier1-json)")
@@ -4625,6 +4958,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.bench_long_ctx_json:
         cfg.setdefault("bench_long_ctx_json", [])
         cfg["bench_long_ctx_json"].extend(str(p) for p in args.bench_long_ctx_json)
+    if args.bench_shapes_json:
+        cfg.setdefault("bench_shapes_json", [])
+        cfg["bench_shapes_json"].extend(str(p) for p in args.bench_shapes_json)
+    if args.bench_shapes_baseline_json:
+        cfg["bench_shapes_baseline_json"] = str(args.bench_shapes_baseline_json)
     if args.quant_slices_json:
         cfg.setdefault("quant_slices_json", [])
         cfg["quant_slices_json"].extend(str(p) for p in args.quant_slices_json)

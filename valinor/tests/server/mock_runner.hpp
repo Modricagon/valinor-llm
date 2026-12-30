@@ -352,6 +352,7 @@ public:
                 insert_vram_prefix_locked(req.tokens.subspan(0u, aligned), false);
             }
 
+            last_sampling_cfg_ = req.sampling;
             const int32_t next_tok = pick_next_token_locked(req.seq_id, req.grammar_bitmask, req.sampling.rng_seed, req.sampling.rng_counter);
             build_logits_locked(next_tok, req.grammar_bitmask);
 
@@ -810,6 +811,23 @@ public:
         tree_config_updates.fetch_add(1u, std::memory_order_relaxed);
     }
 
+    void set_kernel_toggles(
+        bool disable_fusion,
+        bool dense_f16,
+        bool wres_fuse,
+        bool moe_shadow_patch) noexcept override {
+        last_disable_fusion.store(disable_fusion, std::memory_order_release);
+        last_dense_f16.store(dense_f16, std::memory_order_release);
+        last_wres_fuse.store(wres_fuse, std::memory_order_release);
+        last_moe_shadow_patch.store(moe_shadow_patch, std::memory_order_release);
+        kernel_toggles_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] engine::SamplingConfig last_sampling_cfg() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return last_sampling_cfg_;
+    }
+
     void set_profile_roofline(bool enabled) override {
         roofline_.set_enabled(enabled);
     }
@@ -876,6 +894,11 @@ public:
     std::atomic<uint32_t> last_image_embedding_spans{0u};
     std::atomic<uint32_t> last_image_tokens_total{0u};
     std::atomic<uint64_t> header_step_calls{0u};
+    std::atomic<uint64_t> kernel_toggles_calls{0u};
+    std::atomic<bool>     last_disable_fusion{false};
+    std::atomic<bool>     last_dense_f16{false};
+    std::atomic<bool>     last_wres_fuse{true};
+    std::atomic<bool>     last_moe_shadow_patch{false};
 
 private:
     uint32_t match_vram_prefix_locked(std::span<const int32_t> tokens) const noexcept {
@@ -1000,6 +1023,7 @@ private:
     std::vector<float>                    last_logits_;
     std::vector<engine::runtime::VramTelemetry> rank_vram_;
     engine::TreeConfig                    last_tree_cfg_{};
+    engine::SamplingConfig                last_sampling_cfg_{};
     engine::bench::RooflineProfiler       roofline_;
     uint64_t                              prefill_tokens_total_       = 0u;
     uint64_t                              decode_steps_total_         = 0u;

@@ -485,15 +485,20 @@ core::Result<CpuSampleResult> CpuFallbackSampler::sample(
         }
     }
 
-    // 3. Standard repeat / presence / frequency penalties over history_tokens
+    // 3. Standard repeat / presence / frequency penalties over repeat_last_n window
     const bool has_std_penalties =
-        (cfg.base.repeat_penalty != 1.0f) ||
-        (cfg.base.presence_penalty != 0.0f) ||
-        (cfg.base.frequency_penalty != 0.0f);
+        (cfg.base.repeat_last_n != 0) &&
+        ((cfg.base.repeat_penalty != 1.0f) ||
+         (cfg.base.presence_penalty != 0.0f) ||
+         (cfg.base.frequency_penalty != 0.0f));
     if (has_std_penalties && !history_tokens.empty()) {
+        std::span<const int32_t> pen_window = history_tokens;
+        if (cfg.base.repeat_last_n > 0 && static_cast<size_t>(cfg.base.repeat_last_n) < pen_window.size()) {
+            pen_window = pen_window.subspan(pen_window.size() - static_cast<size_t>(cfg.base.repeat_last_n));
+        }
         std::unordered_map<int32_t, uint32_t> counts;
-        counts.reserve(std::min<size_t>(history_tokens.size(), 1024u));
-        for (int32_t tok : history_tokens) {
+        counts.reserve(std::min<size_t>(pen_window.size(), 1024u));
+        for (int32_t tok : pen_window) {
             if (tok >= 0 && static_cast<uint32_t>(tok) < vocab_size) {
                 counts[tok] += 1u;
             }
@@ -653,6 +658,56 @@ core::Result<CpuSampleResult> CpuFallbackSampler::sample(
             cum += cands[m].prob;
             ++m;
             if (cum >= cfg.base.top_p) {
+                break;
+            }
+        }
+        kept = std::max<uint32_t>(1u, m);
+    }
+
+    // Locally Typical Sampling (Meister et al. 2023)
+    if (cfg.base.typical_p > 0.0f && cfg.base.typical_p < 1.0f && kept > 1u) {
+        double sum_t = 0.0;
+        for (uint32_t i = 0u; i < kept; ++i) {
+            sum_t += static_cast<double>(cands[i].prob);
+        }
+        const double inv_t_norm = (sum_t > 0.0) ? (1.0 / sum_t) : 0.0;
+        double entropy = 0.0;
+        for (uint32_t i = 0u; i < kept; ++i) {
+            cands[i].prob = static_cast<float>(static_cast<double>(cands[i].prob) * inv_t_norm);
+            if (cands[i].prob > 0.0f) {
+                entropy -= static_cast<double>(cands[i].prob) * std::log(static_cast<double>(cands[i].prob));
+            }
+        }
+        struct TypOrder {
+            float    neg_shift;
+            uint32_t orig_idx;
+        };
+        std::vector<TypOrder> ord(kept);
+        for (uint32_t i = 0u; i < kept; ++i) {
+            const float ns = (cands[i].prob > 0.0f)
+                                 ? -std::fabs(-std::log(cands[i].prob) - static_cast<float>(entropy))
+                                 : -std::numeric_limits<float>::infinity();
+            ord[i] = TypOrder{ns, i};
+        }
+        std::sort(ord.begin(), ord.end(), [](const TypOrder& a, const TypOrder& b) {
+            if (a.neg_shift != b.neg_shift) {
+                return a.neg_shift > b.neg_shift;
+            }
+            return a.orig_idx < b.orig_idx;
+        });
+        std::vector<Cand> re_cands(kept);
+        for (uint32_t i = 0u; i < kept; ++i) {
+            re_cands[i] = cands[ord[i].orig_idx];
+        }
+        for (uint32_t i = 0u; i < kept; ++i) {
+            cands[i] = re_cands[i];
+        }
+        float    cum = 0.0f;
+        uint32_t m   = 0u;
+        while (m < kept) {
+            cum += cands[m].prob;
+            ++m;
+            if (cum >= cfg.base.typical_p) {
                 break;
             }
         }

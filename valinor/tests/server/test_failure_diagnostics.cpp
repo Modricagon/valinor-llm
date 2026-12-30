@@ -1245,3 +1245,14 @@ TEST_CASE("WP-H5 Matrix Row 14: Client Cancellation -> Concise Log & Zero Leaked
     CHECK(logs.find("prompt_processed=") != std::string::npos);
     CHECK(logs.find("generated_tokens=") != std::string::npos);
 }
+
+TEST_CASE("SEH Win32 Exception Name Lookup Helper") {
+    CHECK(core::format_win32_exception_name(0xC0000005u) == "STATUS_ACCESS_VIOLATION");
+    CHECK(core::format_win32_exception_name(0xC00000FDu) == "STATUS_STACK_OVERFLOW");
+    CHECK(core::format_win32_exception_name(0xC000001Du) == "STATUS_ILLEGAL_INSTRUCTION");
+    CHECK(core::format_win32_exception_name(0xC0000094u) == "STATUS_INTEGER_DIVIDE_BY_ZERO");
+    CHECK(core::format_win32_exception_name(0xC0000006u) == "STATUS_IN_PAGE_ERROR");
+    CHECK(core::format_win32_exception_name(0xC0000374u) == "STATUS_HEAP_CORRUPTION");
+    CHECK(core::format_win32_exception_name(0xC0000409u) == "STATUS_STACK_BUFFER_OVERRUN");
+    CHECK(core::format_win32_exception_name(0xDEADBEEFu) == "UNKNOWN_EXCEPTION");
+}

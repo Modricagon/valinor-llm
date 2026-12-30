@@ -70,6 +70,8 @@ struct alignas(64) StepParams {
     uint64_t          rng_counter        = 0;
     uint32_t          use_grammar_mask   = 0;
     uint32_t          draft_n_nodes      = 0;
+    float             typical_p          = 1.0f;
+    uint32_t          reserved_pad0      = 0;
 
     // Device pointers bound once or updated per step
     int32_t*          kv_block_table_dev = nullptr;
@@ -128,7 +130,7 @@ struct alignas(64) BatchSlotSampleMeta {
     uint32_t history_len        = 0u;
     uint32_t use_grammar_mask   = 0u;
     uint32_t grammar_offset_u32 = 0u;
-    uint32_t reserved0          = 0u;
+    float    typical_p          = 1.0f;
     uint64_t rng_seed           = 0u;
     uint64_t rng_counter        = 0u;
 };

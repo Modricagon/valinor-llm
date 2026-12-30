@@ -3134,6 +3134,55 @@ void valinor_append_native_launch_args(
             args.push_back(std::to_string(c.idle_unload_sec));
         }
 
+        // Thinking / reasoning defaults (symmetric with live POST /dev/reconfigure)
+        if (c.reasoning == "on" || c.reasoning == "off") {
+            args.push_back("--reasoning");
+            args.push_back(c.reasoning);
+        }
+        if (c.reasoning_preserve == "on" || c.reasoning_preserve == "off") {
+            args.push_back("--reasoning-preserve");
+            args.push_back(c.reasoning_preserve);
+        }
+        if (!c.reasoning_effort.empty() && c.reasoning_effort != "default" && c.reasoning_effort != "auto") {
+            args.push_back("--reasoning-effort");
+            args.push_back(c.reasoning_effort);
+        }
+        if (c.reasoning_budget >= 0) {
+            args.push_back("--reasoning-budget");
+            args.push_back(std::to_string(c.reasoning_budget));
+        }
+
+        // Sampling defaults (symmetric with live POST /dev/reconfigure)
+        auto append_samp_opt = [&](const char * flag, const std::string & val) {
+            const std::string t = trim_copy(val);
+            if (!t.empty()) {
+                args.push_back(flag);
+                args.push_back(t);
+            }
+        };
+        append_samp_opt("--temp",              c.samp_temp);
+        append_samp_opt("--top-p",             c.samp_top_p);
+        append_samp_opt("--top-k",             c.samp_top_k);
+        append_samp_opt("--min-p",             c.samp_min_p);
+        append_samp_opt("--repeat-penalty",    c.samp_repeat_penalty);
+        append_samp_opt("--repeat-last-n",     c.samp_repeat_last_n);
+        append_samp_opt("--presence-penalty",  c.samp_presence_penalty);
+        append_samp_opt("--frequency-penalty", c.samp_frequency_penalty);
+        append_samp_opt("--dry-multiplier",    c.samp_dry_multiplier);
+        append_samp_opt("--xtc-probability",   c.samp_xtc_probability);
+        append_samp_opt("--typical-p",         c.samp_typical_p);
+        append_samp_opt("--seed",              c.samp_seed);
+
+        // Live-toggleable kernel overrides (symmetric with live POST /dev/reconfigure)
+        if (c.env_disable_fusion == "1")      args.push_back("--disable-fusion");
+        else if (c.env_disable_fusion == "0") args.push_back("--no-disable-fusion");
+        if (c.env_dense_f16 == "1")           args.push_back("--dense-f16");
+        else if (c.env_dense_f16 == "0")      args.push_back("--no-dense-f16");
+        if (c.env_wres_fuse == "1")           args.push_back("--wres-fuse");
+        else if (c.env_wres_fuse == "0")      args.push_back("--no-wres-fuse");
+        if (c.env_moe_shadow_patch == "1")      args.push_back("--moe-shadow-patch");
+        else if (c.env_moe_shadow_patch == "0") args.push_back("--no-moe-shadow-patch");
+
         args.push_back("--host");
         args.push_back(c.host.empty() ? "127.0.0.1" : c.host);
         args.push_back("--port");
@@ -3483,47 +3532,31 @@ ConfigDiffSummary ValinorLauncherCore::compute_diff_locked() const {
         else        diff.cold_fields.push_back("Draft n_max");
     }
 
-    // Hot-reloadable fields (via POST /dev/reconfigure in ~10-40 ms!)
-    // For Valinor Native, ONLY fields actually applied live by valinor-server's /dev/reconfigure
-    // are marked hot-reloadable; Classic-only fields are honestly classified as cold (restart required).
-    const bool is_native = (launched_engine_ == "valinor-native");
-    auto chk_classic_hot = [&](const char * name, bool changed) {
-        if (!changed) return;
-        if (is_native) diff.cold_fields.push_back(name);
-        else           diff.hot_fields.push_back(name);
-    };
-
-    chk_classic_hot("Thinking",          a.reasoning != b.reasoning);
-    if (a.reasoning_effort != b.reasoning_effort) {
-        const bool native_effort_ok =
-            (b.reasoning_effort == "default" || b.reasoning_effort == "low" ||
-             b.reasoning_effort == "medium"  || b.reasoning_effort == "high" ||
-             b.reasoning_effort == "xhigh");
-        if (!is_native || native_effort_ok) diff.hot_fields.push_back("Reasoning Level");
-        else                                diff.cold_fields.push_back("Reasoning Level");
-    }
-    chk_hot("Thinking Budget",           a.reasoning_budget != b.reasoning_budget);
-    chk_classic_hot("Preserve Thinking", a.reasoning_preserve != b.reasoning_preserve);
-    chk_hot("Decode Deadline",           a.decode_deadline_ms != b.decode_deadline_ms);
-    chk_hot("Loop Count",                a.loop_count != b.loop_count);
-    chk_hot("Idle Unload TTL",           a.idle_unload_sec != b.idle_unload_sec);
-    chk_hot("Temperature",               trim_copy(a.samp_temp) != trim_copy(b.samp_temp));
-    chk_hot("Top-P",                     trim_copy(a.samp_top_p) != trim_copy(b.samp_top_p));
-    chk_hot("Top-K",                     trim_copy(a.samp_top_k) != trim_copy(b.samp_top_k));
-    chk_hot("Min-P",                     trim_copy(a.samp_min_p) != trim_copy(b.samp_min_p));
-    chk_classic_hot("Repeat Penalty",    trim_copy(a.samp_repeat_penalty) != trim_copy(b.samp_repeat_penalty));
-    chk_classic_hot("Repeat Last N",     trim_copy(a.samp_repeat_last_n) != trim_copy(b.samp_repeat_last_n));
-    chk_classic_hot("Presence Penalty",  trim_copy(a.samp_presence_penalty) != trim_copy(b.samp_presence_penalty));
-    chk_classic_hot("Frequency Penalty", trim_copy(a.samp_frequency_penalty) != trim_copy(b.samp_frequency_penalty));
-    chk_classic_hot("DRY Multiplier",    trim_copy(a.samp_dry_multiplier) != trim_copy(b.samp_dry_multiplier));
-    chk_classic_hot("XTC Probability",   trim_copy(a.samp_xtc_probability) != trim_copy(b.samp_xtc_probability));
-    chk_classic_hot("Typical-P",         trim_copy(a.samp_typical_p) != trim_copy(b.samp_typical_p));
-    chk_classic_hot("Seed",              trim_copy(a.samp_seed) != trim_copy(b.samp_seed));
-    chk_hot("HIP Graphs",                a.env_disable_graphs != b.env_disable_graphs);
-    chk_classic_hot("Kernel Fusion",     a.env_disable_fusion != b.env_disable_fusion);
-    chk_classic_hot("Dense FP16 WMMA",   a.env_dense_f16 != b.env_dense_f16);
-    chk_classic_hot("WRES Fusion",       a.env_wres_fuse != b.env_wres_fuse);
-    chk_classic_hot("MoE Shadow Patch",  a.env_moe_shadow_patch != b.env_moe_shadow_patch);
+    // Hot-reloadable fields (via POST /dev/reconfigure in ~10-40 ms on BOTH Classic & Valinor Native!)
+    chk_hot("Thinking",          a.reasoning != b.reasoning);
+    chk_hot("Reasoning Level",   a.reasoning_effort != b.reasoning_effort);
+    chk_hot("Thinking Budget",   a.reasoning_budget != b.reasoning_budget);
+    chk_hot("Preserve Thinking", a.reasoning_preserve != b.reasoning_preserve);
+    chk_hot("Decode Deadline",   a.decode_deadline_ms != b.decode_deadline_ms);
+    chk_hot("Loop Count",        a.loop_count != b.loop_count);
+    chk_hot("Idle Unload TTL",   a.idle_unload_sec != b.idle_unload_sec);
+    chk_hot("Temperature",       trim_copy(a.samp_temp) != trim_copy(b.samp_temp));
+    chk_hot("Top-P",             trim_copy(a.samp_top_p) != trim_copy(b.samp_top_p));
+    chk_hot("Top-K",             trim_copy(a.samp_top_k) != trim_copy(b.samp_top_k));
+    chk_hot("Min-P",             trim_copy(a.samp_min_p) != trim_copy(b.samp_min_p));
+    chk_hot("Repeat Penalty",    trim_copy(a.samp_repeat_penalty) != trim_copy(b.samp_repeat_penalty));
+    chk_hot("Repeat Last N",     trim_copy(a.samp_repeat_last_n) != trim_copy(b.samp_repeat_last_n));
+    chk_hot("Presence Penalty",  trim_copy(a.samp_presence_penalty) != trim_copy(b.samp_presence_penalty));
+    chk_hot("Frequency Penalty", trim_copy(a.samp_frequency_penalty) != trim_copy(b.samp_frequency_penalty));
+    chk_hot("DRY Multiplier",    trim_copy(a.samp_dry_multiplier) != trim_copy(b.samp_dry_multiplier));
+    chk_hot("XTC Probability",   trim_copy(a.samp_xtc_probability) != trim_copy(b.samp_xtc_probability));
+    chk_hot("Typical-P",         trim_copy(a.samp_typical_p) != trim_copy(b.samp_typical_p));
+    chk_hot("Seed",              trim_copy(a.samp_seed) != trim_copy(b.samp_seed));
+    chk_hot("HIP Graphs",        a.env_disable_graphs != b.env_disable_graphs);
+    chk_hot("Kernel Fusion",     a.env_disable_fusion != b.env_disable_fusion);
+    chk_hot("Dense FP16 WMMA",   a.env_dense_f16 != b.env_dense_f16);
+    chk_hot("WRES Fusion",       a.env_wres_fuse != b.env_wres_fuse);
+    chk_hot("MoE Shadow Patch",  a.env_moe_shadow_patch != b.env_moe_shadow_patch);
 
     diff.has_changes      = !diff.hot_fields.empty() || !diff.cold_fields.empty();
     diff.requires_restart = !diff.cold_fields.empty();
@@ -3896,24 +3929,57 @@ json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_ca
             payload["clear_prompt_cache"] = clear_prompt_cache;
             payload["reset_metrics"]      = false;
             bool any_setting_sent         = false;
+            bool need_graph_reset         = false;
+
             if (launched_cfg_.env_disable_graphs != cfg_.env_disable_graphs) {
-                payload["no_graphs"]    = (cfg_.env_disable_graphs == "1");
+                payload["no_graphs"] = (cfg_.env_disable_graphs == "1");
+                need_graph_reset     = true;
+                any_setting_sent     = true;
+            }
+            if (launched_cfg_.env_disable_fusion != cfg_.env_disable_fusion) {
+                payload["disable_fusion"] = (cfg_.env_disable_fusion == "1");
+                need_graph_reset          = true;
+                any_setting_sent          = true;
+            }
+            if (launched_cfg_.env_dense_f16 != cfg_.env_dense_f16) {
+                payload["dense_f16"] = (cfg_.env_dense_f16 == "1");
+                need_graph_reset     = true;
+                any_setting_sent     = true;
+            }
+            if (launched_cfg_.env_wres_fuse != cfg_.env_wres_fuse) {
+                payload["wres_fuse"] = (cfg_.env_wres_fuse != "0");
+                need_graph_reset     = true;
+                any_setting_sent     = true;
+            }
+            if (launched_cfg_.env_moe_shadow_patch != cfg_.env_moe_shadow_patch) {
+                payload["moe_shadow_patch"] = (cfg_.env_moe_shadow_patch == "1");
+                need_graph_reset            = true;
+                any_setting_sent            = true;
+            }
+            if (need_graph_reset) {
                 payload["reset_graphs"] = true;
-                any_setting_sent        = true;
+            }
+
+            if (launched_cfg_.reasoning != cfg_.reasoning) {
+                payload["reasoning"] = cfg_.reasoning;
+                any_setting_sent     = true;
+            }
+            if (launched_cfg_.reasoning_preserve != cfg_.reasoning_preserve) {
+                payload["reasoning_preserve"] = cfg_.reasoning_preserve;
+                any_setting_sent              = true;
             }
             if (launched_cfg_.reasoning_effort != cfg_.reasoning_effort) {
-                if (cfg_.reasoning_effort == "default") {
+                if (cfg_.reasoning_effort == "default" || cfg_.reasoning_effort == "auto") {
                     payload["reasoning_effort"] = "high";
                     any_setting_sent            = true;
-                } else if (cfg_.reasoning_effort == "low" || cfg_.reasoning_effort == "medium" ||
+                } else if (cfg_.reasoning_effort == "none" || cfg_.reasoning_effort == "minimal" ||
+                           cfg_.reasoning_effort == "low"  || cfg_.reasoning_effort == "medium" ||
                            cfg_.reasoning_effort == "high" || cfg_.reasoning_effort == "xhigh") {
                     payload["reasoning_effort"] = cfg_.reasoning_effort;
                     any_setting_sent            = true;
                 }
             }
             if (launched_cfg_.reasoning_budget != cfg_.reasoning_budget) {
-                // Valinor Native /dev/reconfigure encodes unrestricted thinking budget as 0
-                // (rejects negative integers; output_parser disables the budget cap at 0).
                 payload["reasoning_budget"] = (cfg_.reasoning_budget < 0) ? 0 : cfg_.reasoning_budget;
                 any_setting_sent            = true;
             }
@@ -3953,14 +4019,35 @@ json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_ca
                     }
                 }
             };
-            set_f("default_temp",  launched_cfg_.samp_temp,  cfg_.samp_temp,  0.7);
-            set_f("default_top_p", launched_cfg_.samp_top_p, cfg_.samp_top_p, 0.95);
-            set_f("default_min_p", launched_cfg_.samp_min_p, cfg_.samp_min_p, 0.0);
-            if (trim_copy(launched_cfg_.samp_top_k) != trim_copy(cfg_.samp_top_k)) {
-                const std::string nk = trim_copy(cfg_.samp_top_k);
-                payload["default_top_k"] = nk.empty() ? 0 : std::max(0, std::atoi(nk.c_str()));
-                any_setting_sent         = true;
-            }
+            auto set_i64 = [&](const char * k, const std::string & old_v, const std::string & new_v, int64_t def_v, int64_t min_v) {
+                std::string o = trim_copy(old_v), n = trim_copy(new_v);
+                if (o != n) {
+                    if (n.empty()) {
+                        payload[k]       = def_v;
+                        any_setting_sent = true;
+                    } else {
+                        char * endp = nullptr;
+                        long long iv = std::strtoll(n.c_str(), &endp, 10);
+                        if (endp != n.c_str()) {
+                            payload[k]       = std::max<int64_t>(min_v, static_cast<int64_t>(iv));
+                            any_setting_sent = true;
+                        }
+                    }
+                }
+            };
+            set_f("default_temp",              launched_cfg_.samp_temp,              cfg_.samp_temp,              0.7);
+            set_f("default_top_p",             launched_cfg_.samp_top_p,             cfg_.samp_top_p,             0.9);
+            set_i64("default_top_k",           launched_cfg_.samp_top_k,             cfg_.samp_top_k,             40, 0);
+            set_f("default_min_p",             launched_cfg_.samp_min_p,             cfg_.samp_min_p,             0.05);
+            set_f("default_repeat_penalty",    launched_cfg_.samp_repeat_penalty,    cfg_.samp_repeat_penalty,    1.0);
+            set_i64("default_repeat_last_n",   launched_cfg_.samp_repeat_last_n,     cfg_.samp_repeat_last_n,     64, -1);
+            set_f("default_presence_penalty",  launched_cfg_.samp_presence_penalty,  cfg_.samp_presence_penalty,  0.0);
+            set_f("default_frequency_penalty", launched_cfg_.samp_frequency_penalty, cfg_.samp_frequency_penalty, 0.0);
+            set_f("default_dry_multiplier",    launched_cfg_.samp_dry_multiplier,    cfg_.samp_dry_multiplier,    0.0);
+            set_f("default_xtc_probability",   launched_cfg_.samp_xtc_probability,   cfg_.samp_xtc_probability,   0.0);
+            set_f("default_typical_p",         launched_cfg_.samp_typical_p,         cfg_.samp_typical_p,         1.0);
+            set_i64("default_seed",            launched_cfg_.samp_seed,              cfg_.samp_seed,              -1, -1);
+
             if (!clear_kv && !clear_prompt_cache && !any_setting_sent) {
                 return json { { "ok", false }, { "error", "No live-reconfigurable settings changed for Valinor Native." } };
             }
@@ -4771,16 +4858,16 @@ bool ValinorLauncherCore::run_hot_reload_self_test(
                        d.cold_fields.empty() && d.hot_fields.empty();
     }
 
-    // 1. Every Classic-only hot-reload field MUST be marked cold (requires_restart) in Valinor Native
-    //    and trigger_hot_reload() MUST refuse WITHOUT sending a no-op POST.
-    auto check_classic_only_cold = [&](const char * expected_field, auto mutator) -> bool {
+    // 1. ALL 14+2 hot-reload fields MUST classify as live hot-reloadable in Valinor Native
+    //    (ZERO false cold classification!) AND transmit their exact Native /dev/reconfigure keys!
+    auto check_native_hot = [&](const char * expected_field, const char * expected_key, auto mutator, auto payload_check) -> bool {
         reset_native_running(base);
         {
             std::lock_guard<std::mutex> lk(core.mu_);
             mutator(core.cfg_);
             auto d = core.compute_diff_locked();
-            if (!d.requires_restart || d.can_hot_reload || d.cold_fields.size() != 1 ||
-                d.cold_fields[0] != expected_field || !d.hot_fields.empty()) {
+            if (!d.can_hot_reload || d.requires_restart || !d.cold_fields.empty() ||
+                d.hot_fields.size() != 1 || d.hot_fields[0] != expected_field) {
                 return false;
             }
         }
@@ -4790,30 +4877,68 @@ bool ValinorLauncherCore::run_hot_reload_self_test(
             before_n = received_payloads.size();
         }
         const json res = core.trigger_hot_reload(false, false);
-        size_t after_n = 0;
-        {
-            std::lock_guard<std::mutex> lk(payloads_mu);
-            after_n = received_payloads.size();
+        std::lock_guard<std::mutex> lk(payloads_mu);
+        if (!res.value("ok", false) || received_payloads.size() != before_n + 1) {
+            return false;
         }
-        return !res.value("ok", true) && (after_n == before_n);
+        const json & p = received_payloads.back();
+        return p.contains(expected_key) && payload_check(p);
     };
 
-    const bool cold_all_ok =
-        check_classic_only_cold("Thinking",          [](LauncherConfig & c) { c.reasoning = "off"; }) &&
-        check_classic_only_cold("Preserve Thinking", [](LauncherConfig & c) { c.reasoning_preserve = "on"; }) &&
-        check_classic_only_cold("Repeat Penalty",    [](LauncherConfig & c) { c.samp_repeat_penalty = "1.1"; }) &&
-        check_classic_only_cold("Repeat Last N",     [](LauncherConfig & c) { c.samp_repeat_last_n = "128"; }) &&
-        check_classic_only_cold("Presence Penalty",  [](LauncherConfig & c) { c.samp_presence_penalty = "0.2"; }) &&
-        check_classic_only_cold("Frequency Penalty", [](LauncherConfig & c) { c.samp_frequency_penalty = "0.2"; }) &&
-        check_classic_only_cold("DRY Multiplier",    [](LauncherConfig & c) { c.samp_dry_multiplier = "0.5"; }) &&
-        check_classic_only_cold("XTC Probability",   [](LauncherConfig & c) { c.samp_xtc_probability = "0.1"; }) &&
-        check_classic_only_cold("Typical-P",         [](LauncherConfig & c) { c.samp_typical_p = "0.95"; }) &&
-        check_classic_only_cold("Seed",              [](LauncherConfig & c) { c.samp_seed = "42"; }) &&
-        check_classic_only_cold("Kernel Fusion",     [](LauncherConfig & c) { c.env_disable_fusion = "1"; }) &&
-        check_classic_only_cold("Dense FP16 WMMA",   [](LauncherConfig & c) { c.env_dense_f16 = "0"; }) &&
-        check_classic_only_cold("WRES Fusion",       [](LauncherConfig & c) { c.env_wres_fuse = "0"; }) &&
-        check_classic_only_cold("MoE Shadow Patch",  [](LauncherConfig & c) { c.env_moe_shadow_patch = "0"; }) &&
-        check_classic_only_cold("Reasoning Level",   [](LauncherConfig & c) { c.reasoning_effort = "none"; });
+    const bool native_parity_hot_ok =
+        check_native_hot("Thinking",          "reasoning",                 [](LauncherConfig & c) { c.reasoning = "off"; },
+                         [](const json & p) { return p.value("reasoning", "") == "off"; }) &&
+        check_native_hot("Preserve Thinking", "reasoning_preserve",        [](LauncherConfig & c) { c.reasoning_preserve = "on"; },
+                         [](const json & p) { return p.value("reasoning_preserve", "") == "on"; }) &&
+        check_native_hot("Reasoning Level",   "reasoning_effort",          [](LauncherConfig & c) { c.reasoning_effort = "none"; },
+                         [](const json & p) { return p.value("reasoning_effort", "") == "none"; }) &&
+        check_native_hot("Reasoning Level",   "reasoning_effort",          [](LauncherConfig & c) { c.reasoning_effort = "minimal"; },
+                         [](const json & p) { return p.value("reasoning_effort", "") == "minimal"; }) &&
+        check_native_hot("Repeat Penalty",    "default_repeat_penalty",    [](LauncherConfig & c) { c.samp_repeat_penalty = "1.1"; },
+                         [](const json & p) { return std::fabs(p.value("default_repeat_penalty", 0.0) - 1.1) < 1e-6; }) &&
+        check_native_hot("Repeat Last N",     "default_repeat_last_n",     [](LauncherConfig & c) { c.samp_repeat_last_n = "128"; },
+                         [](const json & p) { return p.value("default_repeat_last_n", 0) == 128; }) &&
+        check_native_hot("Presence Penalty",  "default_presence_penalty",  [](LauncherConfig & c) { c.samp_presence_penalty = "0.2"; },
+                         [](const json & p) { return std::fabs(p.value("default_presence_penalty", 0.0) - 0.2) < 1e-6; }) &&
+        check_native_hot("Frequency Penalty", "default_frequency_penalty", [](LauncherConfig & c) { c.samp_frequency_penalty = "0.2"; },
+                         [](const json & p) { return std::fabs(p.value("default_frequency_penalty", 0.0) - 0.2) < 1e-6; }) &&
+        check_native_hot("DRY Multiplier",    "default_dry_multiplier",    [](LauncherConfig & c) { c.samp_dry_multiplier = "0.5"; },
+                         [](const json & p) { return std::fabs(p.value("default_dry_multiplier", 0.0) - 0.5) < 1e-6; }) &&
+        check_native_hot("XTC Probability",   "default_xtc_probability",   [](LauncherConfig & c) { c.samp_xtc_probability = "0.1"; },
+                         [](const json & p) { return std::fabs(p.value("default_xtc_probability", 0.0) - 0.1) < 1e-6; }) &&
+        check_native_hot("Typical-P",         "default_typical_p",         [](LauncherConfig & c) { c.samp_typical_p = "0.95"; },
+                         [](const json & p) { return std::fabs(p.value("default_typical_p", 0.0) - 0.95) < 1e-6; }) &&
+        check_native_hot("Seed",              "default_seed",              [](LauncherConfig & c) { c.samp_seed = "42"; },
+                         [](const json & p) { return p.value("default_seed", -1) == 42; }) &&
+        check_native_hot("Kernel Fusion",     "disable_fusion",            [](LauncherConfig & c) { c.env_disable_fusion = "1"; },
+                         [](const json & p) { return p.value("disable_fusion", false) && p.value("reset_graphs", false); }) &&
+        check_native_hot("Dense FP16 WMMA",   "dense_f16",                 [](LauncherConfig & c) { c.env_dense_f16 = "1"; },
+                         [](const json & p) { return p.value("dense_f16", false) && p.value("reset_graphs", false); }) &&
+        check_native_hot("WRES Fusion",       "wres_fuse",                 [](LauncherConfig & c) { c.env_wres_fuse = "0"; },
+                         [](const json & p) { return !p.value("wres_fuse", true) && p.value("reset_graphs", false); }) &&
+        check_native_hot("MoE Shadow Patch",  "moe_shadow_patch",          [](LauncherConfig & c) { c.env_moe_shadow_patch = "1"; },
+                         [](const json & p) { return p.value("moe_shadow_patch", false) && p.value("reset_graphs", false); });
+
+    // 1B. Truly cold fields (e.g. n_ctx) STILL require restart and refuse without sending POST!
+    bool cold_guard_ok = false;
+    {
+        reset_native_running(base);
+        {
+            std::lock_guard<std::mutex> lk(core.mu_);
+            core.cfg_.n_ctx = base.n_ctx + 4096;
+            auto d = core.compute_diff_locked();
+            cold_guard_ok = d.requires_restart && !d.can_hot_reload &&
+                            d.cold_fields.size() == 1 && d.cold_fields[0] == "Context (-c)";
+        }
+        size_t before_n = 0;
+        {
+            std::lock_guard<std::mutex> lk(payloads_mu);
+            before_n = received_payloads.size();
+        }
+        const json res = core.trigger_hot_reload(false, false);
+        std::lock_guard<std::mutex> lk(payloads_mu);
+        cold_guard_ok = cold_guard_ok && !res.value("ok", true) && (received_payloads.size() == before_n);
+    }
 
     // 2. Classic mode STILL marks Classic-only fields as hot-reloadable (no regression!)
     bool classic_hot_ok = false;
@@ -4905,10 +5030,11 @@ bool ValinorLauncherCore::run_hot_reload_self_test(
         core.has_launched_cfg_ = false;
     }
 
-    const bool ok = zero_diff_ok && cold_all_ok && native_diff_ok && classic_hot_ok && step_a_ok && step_b_ok && step_c_ok;
+    const bool ok = zero_diff_ok && native_parity_hot_ok && cold_guard_ok && native_diff_ok && classic_hot_ok && step_a_ok && step_b_ok && step_c_ok;
     report_out = ok ? "PASS"
         : ("FAIL(z=" + std::string(zero_diff_ok ? "1" : "0") +
-           ",cold=" + (cold_all_ok ? "1" : "0") +
+           ",nhot=" + (native_parity_hot_ok ? "1" : "0") +
+           ",cguard=" + (cold_guard_ok ? "1" : "0") +
            ",ndiff=" + (native_diff_ok ? "1" : "0") +
            ",chot=" + (classic_hot_ok ? "1" : "0") +
            ",a=" + (step_a_ok ? "1" : "0") +

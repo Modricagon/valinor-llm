@@ -187,6 +187,7 @@ struct DfsSampleParams {
     int32_t                    top_k              = 0;       // <= 0 => disabled (uses all K from VTopKRow)
     float                      top_p              = 1.0f;    // >= 1.0 => disabled
     float                      min_p              = 0.0f;    // <= 0.0 => disabled
+    float                      typical_p          = 1.0f;    // >= 1.0 => disabled
     float                      repeat_penalty     = 1.0f;    // 1.0 => disabled
     float                      presence_penalty   = 0.0f;    // 0.0 => disabled
     float                      frequency_penalty  = 0.0f;    // 0.0 => disabled

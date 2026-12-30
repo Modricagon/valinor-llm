@@ -1148,5 +1148,37 @@ TEST_CASE("WP1.7 Zone 1 Edge Cases: TreeBuilder Tie-Breaks, Suffix Limits, XGram
         auto rs = CpuFallbackSampler::sample(sparse_l, sparse_cfg);
         REQUIRE(rs.ok());
         CHECK((rs.value().token_id == 0 || rs.value().token_id == 2));
+
+        // Round 1 F2: typical_p + repeat_last_n windowing in CpuFallbackSampler
+        {
+            const std::vector<float> logits = {4.0f, 2.1f, 1.4f, 0.3f, -5.0f};
+            ExtendedSamplingConfig ecfg{};
+            ecfg.base.temperature = 1.0f;
+            ecfg.base.typical_p   = 0.5f;
+            ecfg.base.rng_seed    = 42ull;
+            ecfg.base.rng_counter = 7ull;
+            auto cres = CpuFallbackSampler::sample(logits, ecfg);
+            REQUIRE(cres.ok());
+            CHECK(cres.value().token_id == 0);
+
+            ExtendedSamplingConfig rcfg{};
+            rcfg.base.temperature    = 0.0f;
+            rcfg.base.repeat_penalty = 5.0f;
+            rcfg.base.repeat_last_n  = 2;
+            const std::vector<int32_t> h4 = {0, 0, 3, 4};
+            auto c_out_win = CpuFallbackSampler::sample(logits, rcfg, h4);
+            REQUIRE(c_out_win.ok());
+            CHECK(c_out_win.value().token_id == 0);
+
+            rcfg.base.repeat_last_n = 4;
+            auto c_in_win = CpuFallbackSampler::sample(logits, rcfg, h4);
+            REQUIRE(c_in_win.ok());
+            CHECK(c_in_win.value().token_id == 1);
+
+            rcfg.base.repeat_last_n = 0;
+            auto c_dis_win = CpuFallbackSampler::sample(logits, rcfg, h4);
+            REQUIRE(c_dis_win.ok());
+            CHECK(c_dis_win.value().token_id == 0);
+        }
     }
 }

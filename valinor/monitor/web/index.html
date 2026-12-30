@@ -116,8 +116,12 @@ tr.run.decode td{background:color-mix(in srgb,var(--dec) 9%,transparent)}
 renderBrand('brand');
 
 let N = 600;
-let hp = new Array(N).fill(0), hd = new Array(N).fill(0), seq = 0, S = null, lastKey = null, lastMsg = 0, reqs = [], reqsLoaded = false, authLocked = false;
+let hp = new Array(N).fill(0), hd = new Array(N).fill(0), seq = 0, rev = 0, S = null, lastKey = null, lastMsg = 0, reqs = [], reqsLoaded = false, authLocked = false;
 let peakDiskBps = 200e6;
+function fmtDraft(acc, meanLen) {
+  if (!num(acc)) return '–';
+  return num(meanLen) && meanLen >= 1.0 ? pc0(acc) + ' (' + f1(meanLen) + ')' : pc0(acc);
+}
 
 /* ---- header, pill, banner ---- */
 function header(d) {
@@ -204,25 +208,28 @@ function live(d) {
   $('lg').textContent = fmt(L.gen_n);
   bar(L.prompt_n, L.prompt_n, L.gen_n);
   $('ttft').textContent = num(L.prompt_ms) ? secs(L.prompt_ms / 1000) : '–';
-  $('kv2').textContent = pc0(L.draft_acceptance);
+  $('kv2').textContent = fmtDraft(L.draft_acceptance, L.draft_mean_len);
   $('el').textContent = num(L.t_end) && num(L.t_start) ? secs(L.t_end - L.t_start) : '–';
 }
 
 /* ---- KPIs ---- */
 function kpis(d) {
-  const c = d.current || null, L = d.last || {}, m = d.metrics || {}, moe = Object.values(m.moe || {})[0] || {}, ctx = d.context || {}, sv = d.server || {};
+  const c = d.current || null, L = d.last || {}, m = d.metrics || {}, moe = Object.values(m.moe || {})[0] || {}, ctx = d.context || {}, sv = d.server || {}, spec = m.spec || {};
   const fill = num(ctx.used) && num(ctx.n_ctx) ? ctx.used / ctx.n_ctx : null;
-  const dftLabel = sv.drafter ? esc(sv.drafter) : 'Speculative';
+  const dftLabel = (sv.drafter ? esc(sv.drafter) : 'Speculative') + (num(spec.mean_len) && spec.mean_len >= 1.0 ? ' · ' + f1(spec.mean_len) + ' tok/step' : '');
   const livePre = !!(c && num(c.prefill_rate) && c.prefill_rate > 0);
   const preTitle = livePre ? (d.phase === 'prefill' ? 'Prefill, live' : 'Prefill, current') : 'Prefill, last request';
   const preVal = livePre ? fmt(c.prefill_rate) : fmt(L.prefill_tps);
   const preNew = livePre ? (d.phase === 'prefill' ? c.new_done_est : c.new_total) : L.prompt_n;
+  const liveDec = !!(c && (c.phase === 'decode' || d.phase === 'decode') && num(c.decode_rate) && c.decode_rate > 0);
+  const decTitle = liveDec ? 'Decode, live' : 'Decode, last request';
+  const decVal = liveDec ? f1(c.decode_rate) : f1(L.decode_tps);
   $('kpis').innerHTML = [
     [preTitle, preVal, 'tok/s · ' + fmt(preNew) + ' new'],
-    ['Decode, last request', f1(L.decode_tps), 'tok/s'],
+    [decTitle, decVal, 'tok/s'],
     ['Context fill', pc0(fill), num(fill) ? Math.round(ctx.used / 1000) + 'K / ' + Math.round(ctx.n_ctx / 1024) + 'K' : ''],
     ['Expert cache hit, since start', pc(moe.hit_ratio), ''],
-    ['Draft acceptance, since start', pc0((m.spec || {}).acceptance), dftLabel]
+    ['Draft acceptance, since start', pc0(spec.acceptance), dftLabel]
   ].map(k => '<div class="panel kpi"><div>' + k[0] + '</div><b>' + k[1] + '<small>' + k[2] + '</small></b></div>').join('');
 }
 
@@ -272,7 +279,7 @@ function rowHtml(r) {
   return '<tr><td>' + hm(r.t_start) + '</td><td>' + stCell + '</td><td title="' + esc((r.client || '') + (r.via ? ' · ' + viaText(r) : '')) + '">' +
     (r.client ? viaTag(r) + esc(r.client_name || r.client) : '<span class="m">–</span>') + '</td><td>' + fmt(r.prompt_total) + '</td><td>' + fmt(r.reused) +
     '</td><td>' + fmt(r.prompt_n) + '</td><td>' + fmt(r.gen_n) + '</td><td>' + fmt(r.prefill_tps) + '</td><td>' + f1(r.decode_tps) +
-    '</td><td>' + pc0(r.draft_acceptance) + '</td><td>' + pc(r.expert_hit_ratio) + '</td><td>' + (num(r.prompt_ms) ? secs(r.prompt_ms / 1000) : '–') +
+    '</td><td>' + fmtDraft(r.draft_acceptance, r.draft_mean_len) + '</td><td>' + pc(r.expert_hit_ratio) + '</td><td>' + (num(r.prompt_ms) ? secs(r.prompt_ms / 1000) : '–') +
     '</td><td>' + (num(r.t_end) ? secs(r.t_end - r.t_start) : '–') + '</td></tr>';
 }
 function runRowsHtml(d) {
@@ -490,20 +497,30 @@ apiStream('api/stream', {
       $('striph').textContent = 'Last ' + mins + ' minute' + (mins === 1 ? '' : 's');
       $('strip').setAttribute('aria-label', 'Prefill and decode rate over the last ' + mins + ' minutes');
     }
-    seq = d.hist_seq;
+    seq = d.hist_seq || 0;
+    rev = d.hist_rev || 0;
     drawStrip();
     apply(d);
     if (!reqsLoaded) { loadRequests(); loadSummary(); }
   },
   onSnapshot(d) {
+    let dirty = false;
     if (d.hist_seq > seq) {
       const n = Math.min(N, d.hist_seq - seq);
       for (let i = 0; i < n; i++) { hp.push(d.sample.prefill); hd.push(d.sample.decode); }
       hp = hp.slice(-N);
       hd = hd.slice(-N);
       seq = d.hist_seq;
-      drawStrip();
+      rev = d.hist_rev || rev;
+      dirty = true;
+    } else if ((d.hist_rev || 0) > rev && d.sample && hp.length) {
+      if (num(d.sample.prefill) && d.sample.prefill > hp[hp.length - 1]) {
+        hp[hp.length - 1] = d.sample.prefill;
+        dirty = true;
+      }
+      rev = d.hist_rev;
     }
+    if (dirty) drawStrip();
     apply(d);
   },
   onAuthError() {

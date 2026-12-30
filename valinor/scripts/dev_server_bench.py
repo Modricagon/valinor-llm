@@ -78,152 +78,96 @@ CATEGORY_PROMPTS: Dict[str, List[Tuple[str, str]]] = {
     "code": [
         (
             "code-lru-ttl",
-            "Implement a thread-safe generic LRU cache with per-entry TTL expiration in Python 3.11+ "
-            "using only the standard library (collections.OrderedDict and threading.RLock). "
-            "Include get(key), put(key, value, ttl_s), purge_expired(), and stats() returning hits, "
-            "misses, evictions, and current size. Follow with three concise unit test assertions.",
+            "Write a thread-safe Python 3.11+ LRU cache with per-entry TTL using OrderedDict and RLock "
+            "(get, put, purge_expired, stats) plus two concise unit assertions.",
         ),
         (
             "code-ring-buffer",
-            "Write a clean C++20 single-producer single-consumer bounded ring buffer class template "
-            "using std::atomic acquire/release memory ordering, power-of-two capacity masking, "
-            "try_push(const T&), try_pop(T&), size_approx(), and cache-line alignment via alignas(64). "
-            "Avoid dynamic allocation after construction and explain the memory ordering invariants briefly.",
+            "Write a C++20 SPSC bounded ring buffer template using std::atomic acquire/release, "
+            "power-of-two masking, try_push, try_pop, and alignas(64) with brief ordering notes.",
         ),
     ],
     "reasoning": [
         (
             "reasoning-scheduler",
-            "Four compute jobs (A, B, C, D) must run on two identical workers starting at t=0. "
-            "Job durations are A=7 min, B=4 min, C=5 min, D=6 min. Job C cannot start until B finishes, "
-            "and Job D cannot start until A has run for at least 3 minutes (assume non-preemptive jobs, "
-            "so D can only start at t>=3 when a worker is free). Prove the minimum possible makespan "
-            "step by step and give an explicit schedule table showing start and finish times.",
+            "Jobs A=7, B=4, C=5, D=6 min run non-preemptively on two identical workers from t=0. "
+            "C waits for B; D waits until t>=3 after A starts. Prove minimum makespan and give the schedule.",
         ),
         (
             "reasoning-combinatorics",
-            "A distributed storage cluster has 9 independent nodes arranged in 3 racks of 3 nodes each. "
-            "A quorum requires selecting 4 nodes such that no single rack contributes more than 2 nodes "
-            "and at least 1 node comes from Rack 1. Calculate the exact number of valid quorums step by step, "
-            "then verify your answer by subtracting invalid subsets from the unconstrained binomial count.",
+            "A cluster has 9 nodes in 3 racks of 3. Count 4-node quorums with <=2 nodes per rack and "
+            ">=1 node from Rack 1, then verify by subtracting invalid subsets from C(9,4).",
         ),
     ],
     "prose": [
         (
             "prose-subsea-cables",
-            "Write a clear, engaging technical essay explaining how modern transoceanic fiber-optic "
-            "submarine cables are engineered, laid across abyssal trenches, powered with high-voltage "
-            "direct current for erbium-doped optical repeaters, and repaired at sea when anchors or "
-            "underwater landslides sever a span. Keep the prose vivid, factual, and well-structured.",
+            "Write a concise technical essay explaining how subsea fiber cables are laid, powered with "
+            "high-voltage DC for optical repeaters, and repaired at sea after anchor cuts.",
         ),
         (
             "prose-clock-sync",
-            "Write a lucid narrative explaining why sub-microsecond time synchronization across "
-            "modern datacenters is surprisingly difficult, tracing the progression from quartz crystal "
-            "drift and NTP packet asymmetry to hardware-timestamped Precision Time Protocol (PTP) and "
-            "atomic clock references. Emphasize physical intuition over equations.",
+            "Explain clearly why sub-microsecond datacenter time sync is hard, tracing quartz drift "
+            "and NTP asymmetry through hardware-timestamped PTP and atomic references.",
         ),
     ],
     "json": [
         (
             "json-deploy-spec",
-            "Output ONLY a valid JSON object (no markdown fences) describing a 3-service production "
-            "inference deployment topology with top-level keys: cluster_name, region, services (array of "
-            "3 objects each containing name, replicas, port, health_check {path, interval_s, timeout_s}, "
-            "resources {cpu_cores, memory_gib, gpu_count}, and retry_policy {max_attempts, backoff_ms}), "
-            "and observability {metrics_port, log_level, trace_sample_rate}.",
+            "Output ONLY valid JSON (no markdown fences) for a 3-service inference deployment with keys: "
+            "cluster_name, region, services ([{name, replicas, port, gpu_count, health_path}]), and metrics_port.",
         ),
         (
             "json-telemetry-schema",
-            "Output ONLY a valid JSON object (no markdown fences) representing a benchmark run manifest "
-            "with top-level keys: run_id, environment {os, kernel, gpu_model, vram_gib, driver_version}, "
-            "workloads (array of 4 objects with id, prompt_tokens, output_tokens, ttft_ms, tok_per_sec, "
-            "status), and thresholds {max_ttft_ms, min_tok_per_sec, max_vram_spill_mib}.",
+            "Output ONLY valid JSON (no markdown fences) for a benchmark manifest with keys: "
+            "run_id, gpu_model, workloads ([{id, prompt_tokens, output_tokens, ttft_ms, tok_per_sec}]), and status.",
         ),
     ],
     "file_edit": [
         (
             "file-edit-pool",
-            "Review and fix the two bugs (an off-by-one capacity check and a missing lock around eviction) "
-            "in the following Python snippet. Output the complete corrected class and a two-bullet changelog.\n\n"
+            "Fix the off-by-one capacity check and missing lock in release() below; output the fixed class.\n\n"
             "```python\n"
-            "import threading\n"
             "class BlockPool:\n"
-            "    def __init__(self, max_blocks: int):\n"
-            "        self.max_blocks = max_blocks\n"
-            "        self.free = list(range(max_blocks))\n"
-            "        self.in_use = {}\n"
-            "        self.lock = threading.Lock()\n\n"
-            "    def allocate(self, owner: str) -> int:\n"
-            "        with self.lock:\n"
-            "            if len(self.free) <= 1:\n"
-            "                self._evict_oldest()\n"
-            "            blk = self.free.pop()\n"
-            "            self.in_use[blk] = owner\n"
-            "            return blk\n\n"
-            "    def _evict_oldest(self) -> None:\n"
-            "        if not self.in_use:\n"
-            "            raise RuntimeError('pool exhausted')\n"
-            "        oldest = next(iter(self.in_use))\n"
-            "        del self.in_use[oldest]\n"
-            "        self.free.append(oldest)\n\n"
-            "    def release(self, blk: int) -> None:\n"
-            "        if blk in self.in_use:\n"
-            "            del self.in_use[blk]\n"
-            "            self.free.append(blk)\n"
+            "    def __init__(self, n): self.free, self.used, self.lk = list(range(n)), {}, threading.Lock()\n"
+            "    def alloc(self, o):\n"
+            "        with self.lk:\n"
+            "            if len(self.free) <= 1: self.free.append(next(iter(self.used)))\n"
+            "            b = self.free.pop(); self.used[b] = o; return b\n"
+            "    def release(self, b):\n"
+            "        if b in self.used: del self.used[b]; self.free.append(b)\n"
             "```",
         ),
         (
             "file-edit-parser",
-            "Fix the chunk-boundary handling bug and resource leak in the Python SSE line parser below, "
-            "returning the complete fixed function and a concise explanation of both fixes.\n\n"
+            "Fix the file handle leak and 'data:' slice bug in this SSE parser; output the fixed function.\n\n"
             "```python\n"
-            "import json\n"
-            "def parse_sse_file(path: str):\n"
-            "    f = open(path, 'r', encoding='utf-8')\n"
-            "    events = []\n"
+            "def parse_sse(path):\n"
+            "    f = open(path, encoding='utf-8'); out = []\n"
             "    for raw in f:\n"
-            "        line = raw.strip()\n"
-            "        if not line.startswith('data:'):\n"
-            "            continue\n"
-            "        payload = line[6:]\n"
-            "        if payload == '[DONE]':\n"
-            "            return events\n"
-            "        events.append(json.loads(payload))\n"
-            "    return events\n"
+            "        s = raw.strip()\n"
+            "        if not s.startswith('data:'): continue\n"
+            "        p = s[6:]\n"
+            "        if p == '[DONE]': return out\n"
+            "        out.append(json.loads(p))\n"
+            "    return out\n"
             "```",
         ),
     ],
     "summarization": [
         (
             "summ-incident",
-            "Summarize the following incident report into three short sections: Root Cause, Timeline, "
-            "and Preventive Actions.\n\n"
-            "Incident Report IR-412: At 14:12 UTC on Tuesday, p99 inference latency across the West-2 "
-            "GPU cluster jumped from 42 ms to 390 ms while total request volume rose only 8%. Automated "
-            "alerts initially pointed to network saturation, but NIC telemetry showed 18% utilization. "
-            "At 14:21 UTC, on-call engineers inspected OS GPU memory counters and discovered that a "
-            "background container image pre-puller had enabled an experimental cache-pinning flag, "
-            "raising dedicated VRAM allocation from 15.1 GiB to 15.9 GiB on 16 GiB cards and triggering "
-            "page migration into host memory across PCIe. Rolling back the pre-puller config at 14:29 UTC "
-            "immediately restored local residency and returned p99 latency to 41 ms by 14:31 UTC. "
-            "No customer requests returned HTTP 5xx errors, though 112 streaming responses exceeded the "
-            "200 ms first-token SLO. Follow-up work includes adding an automated VRAM-spill gate in CI, "
-            "isolating maintenance daemons from GPU device nodes, and surfacing OS local-vs-shared memory "
-            "gauges in the primary health dashboard.",
+            "Summarize this incident into Root Cause, Timeline, and Prevention:\n\n"
+            "IR-412: At 14:12 UTC West-2 p99 latency jumped from 42 ms to 390 ms under flat traffic. "
+            "At 14:21 UTC engineers found a background container pre-puller raising VRAM use from 15.1 to "
+            "15.9 GiB on 16 GiB cards, causing PCIe spill. Rollback at 14:29 restored 41 ms p99 with zero 5xx.",
         ),
         (
             "summ-architecture",
-            "Produce a concise executive summary (4 bullet points max) of the following technical brief.\n\n"
-            "Technical Brief TB-089: Modern speculative decoding pipelines pair a compact draft model "
-            "with a full-size verifier so multiple candidate tokens are evaluated in a single forward "
-            "pass. On memory-bandwidth-bound GPUs, verifying 8 to 15 candidate tokens costs nearly the "
-            "same VRAM weight-read time as verifying a single token, multiplying effective output "
-            "throughput by 3x to 6x whenever draft acceptance remains high. However, long-context "
-            "prefills behave differently: during 8k to 32k token ingestion, compute intensity dominates "
-            "and keeping draft KV buffers or intermediate hidden-state taps resident can reduce available "
-            "scratch headroom. Evicting draft leases during large prefills and capturing only tail taps "
-            "preserves full prefill throughput while immediately restoring speculative speed during decode.",
+            "Summarize in 3 short bullets:\n\n"
+            "TB-089: Speculative decoding verifies 8-15 draft tokens in one bandwidth-bound decode pass for "
+            "3-6x speedup. During 8k-32k compute-bound prefills, evicting draft leases and capturing only tail "
+            "taps preserves full prefill speed and restores speculative decode immediately afterward.",
         ),
     ],
 }
@@ -1072,14 +1016,18 @@ def _sample_win_typeperf_fallback(server_pid: int, world_size: int = 1) -> Optio
 
 
 def _sample_linux_drm_sysfs() -> Optional[Dict[str, float]]:
-    """Lightweight stdlib Linux AMD GPU VRAM & temperature reader from /sys/class/drm."""
+    """Lightweight stdlib Linux AMD GPU VRAM & temperature reader from /sys/class/drm.
+
+    F-MEM-01: Reports max single-GPU VRAM as `vram_used_mib` / `vram_total_mib` so per-GPU
+    comparisons match single-GPU budgets, while exposing multi-GPU totals separately as
+    `aggregate_vram_used_mib` / `aggregate_vram_total_mib`.
+    """
     if not sys.platform.startswith("linux"):
         return None
-    vram_used_bytes = 0
-    vram_total_bytes = 0
+    per_gpu_used: List[int] = []
+    per_gpu_total: List[int] = []
     gtt_used_bytes = 0
     max_temp_c = 0.0
-    found = False
     for card_dir in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
         used_p = pathlib.Path(card_dir) / "mem_info_vram_used"
         tot_p = pathlib.Path(card_dir) / "mem_info_vram_total"
@@ -1089,9 +1037,8 @@ def _sample_linux_drm_sysfs() -> Optional[Dict[str, float]]:
                 u = int(used_p.read_text(encoding="utf-8").strip())
                 t = int(tot_p.read_text(encoding="utf-8").strip())
                 if t > 0:
-                    vram_used_bytes += u
-                    vram_total_bytes += t
-                    found = True
+                    per_gpu_used.append(u)
+                    per_gpu_total.append(t)
                 if gtt_p.is_file():
                     gtt_used_bytes += int(gtt_p.read_text(encoding="utf-8").strip())
             except (OSError, ValueError):
@@ -1104,12 +1051,15 @@ def _sample_linux_drm_sysfs() -> Optional[Dict[str, float]]:
                     max_temp_c = c
             except (OSError, ValueError):
                 pass
-    if not found:
+    if not per_gpu_total:
         return None
     mib = 1024.0 * 1024.0
     return {
-        "vram_used_mib": vram_used_bytes / mib,
-        "vram_total_mib": vram_total_bytes / mib,
+        "vram_used_mib": max(per_gpu_used) / mib,
+        "vram_total_mib": max(per_gpu_total) / mib,
+        "aggregate_vram_used_mib": sum(per_gpu_used) / mib,
+        "aggregate_vram_total_mib": sum(per_gpu_total) / mib,
+        "gpu_count": float(len(per_gpu_total)),
         "gtt_used_mib": gtt_used_bytes / mib,
         "max_temp_c": max_temp_c,
     }
@@ -1412,6 +1362,16 @@ def summarize_os_vram_samples(
     elif snap_peak_used_mib > 0.0:
         peak_local_mib = snap_peak_used_mib
 
+    peak_aggregate_vram_mib: Optional[float] = None
+    aggregate_vram_total_mib: Optional[float] = None
+    if drm_all:
+        agg_u = [float(d.get("aggregate_vram_used_mib", d["vram_used_mib"])) for d in drm_all]
+        agg_t = [float(d.get("aggregate_vram_total_mib", d["vram_total_mib"])) for d in drm_all]
+        if agg_u:
+            peak_aggregate_vram_mib = round(max(agg_u), 2)
+        if agg_t:
+            aggregate_vram_total_mib = round(max(agg_t), 2)
+
     # If snapshot explicitly reports higher spill than PDH, preserve the max (never hide a spill)
     if snap_spill_vals and wddm_shared_spill_mib is not None:
         wddm_shared_spill_mib = round(max(wddm_shared_spill_mib, max(snap_spill_vals)), 4)
@@ -1455,6 +1415,8 @@ def summarize_os_vram_samples(
         "raw_shared_delta_mib": raw_shared_delta_mib,
         "peak_dedicated_mib": peak_dedicated_mib,
         "peak_local_mib": peak_local_mib,
+        "peak_aggregate_vram_mib": peak_aggregate_vram_mib,
+        "aggregate_vram_total_mib": aggregate_vram_total_mib,
         "peak_shared_mib": peak_shared_mib,
         "dxgi_local_budget_mib": dxgi_budget_mib if dxgi_budget_mib > 0.0 else None,
         "local_headroom_mib": local_headroom_mib,
@@ -1528,27 +1490,48 @@ def parse_prometheus_metrics(text: str) -> Dict[str, float]:
 
 
 def extract_actual_vram_mib(snapshot: Dict[str, Any]) -> Tuple[Optional[float], str]:
-    """Extract live GPU 0 loaded VRAM in MiB from /api/snapshot."""
+    """Extract live peak per-GPU local loaded VRAM in MiB from /api/snapshot (F-MEM-01)."""
     mib = 1024.0 * 1024.0
 
+    max_local_mib = _finite_float(snapshot.get("max_gpu_local_vram_used_mib"))
+    if max_local_mib is not None and max_local_mib > 0.0:
+        return round(max_local_mib, 2), "max_gpu_local_vram_used_mib"
+
     gpus = snapshot.get("gpus")
-    if isinstance(gpus, list) and gpus and isinstance(gpus[0], dict):
-        used = _finite_float(gpus[0].get("vram_used"))
-        if used is not None and used > 0.0:
-            return round(used / mib, 2), "gpus[0].vram_used"
+    if isinstance(gpus, list) and gpus:
+        gpu_used_vals = [
+            float(_finite_float(g.get("vram_used")) or 0.0)
+            for g in gpus
+            if isinstance(g, dict) and (_finite_float(g.get("vram_used")) or 0.0) > 0.0
+        ]
+        if gpu_used_vals:
+            src = "max(gpus[].vram_used)" if len(gpu_used_vals) > 1 else "gpus[0].vram_used"
+            return round(max(gpu_used_vals) / mib, 2), src
 
     metrics = snapshot.get("metrics")
     if isinstance(metrics, dict):
+        m_max_loc = _finite_float(metrics.get("max_gpu_local_vram_used_mib"))
+        if m_max_loc is not None and m_max_loc > 0.0:
+            return round(m_max_loc, 2), "metrics.max_gpu_local_vram_used_mib"
         mem = metrics.get("memory")
-        if isinstance(mem, dict):
-            gpu0 = mem.get("GPU0")
-            if isinstance(gpu0, dict):
-                tot = _finite_float(gpu0.get("device_total"))
-                free = _finite_float(gpu0.get("device_free"))
+        if isinstance(mem, dict) and mem:
+            mem_used_vals: List[float] = []
+            for entry in mem.values():
+                if not isinstance(entry, dict):
+                    continue
+                loc_m = _finite_float(entry.get("local_vram_used_mib"))
+                if loc_m is not None and loc_m > 0.0:
+                    mem_used_vals.append(loc_m)
+                    continue
+                tot = _finite_float(entry.get("device_total"))
+                free = _finite_float(entry.get("device_free"))
                 if tot is not None and free is not None and tot > 0.0:
                     used_b = max(0.0, tot - free)
                     if used_b > 0.0:
-                        return round(used_b / mib, 2), "metrics.memory.GPU0"
+                        mem_used_vals.append(used_b / mib)
+            if mem_used_vals:
+                src = "max(metrics.memory.*)" if len(mem_used_vals) > 1 else "metrics.memory.GPU0"
+                return round(max(mem_used_vals), 2), src
 
     for key in ("os_vram_used_bytes", "vram_used_bytes"):
         val = _finite_float(snapshot.get(key))
@@ -1733,6 +1716,8 @@ def _read_server_cache_counters(client: HttpClient) -> Dict[str, Any]:
         "metrics_ok": False,
         "cache_ram_hits_total": None,
         "cache_disk_writes_bytes_total": None,
+        "cache_disk_pinned_writes_bytes_total": None,
+        "cache_disk_unpinned_writes_bytes_total": None,
         "cache_disk_entries": None,
         "cache_disk_used_bytes": None,
         "learned_prefixes_pinned": None,
@@ -1746,6 +1731,8 @@ def _read_server_cache_counters(client: HttpClient) -> Dict[str, Any]:
         for key in (
             "cache_ram_hits_total",
             "cache_disk_writes_bytes_total",
+            "cache_disk_pinned_writes_bytes_total",
+            "cache_disk_unpinned_writes_bytes_total",
             "cache_disk_entries",
             "cache_disk_used_bytes",
             "learned_prefixes_pinned",
@@ -1755,6 +1742,16 @@ def _read_server_cache_counters(client: HttpClient) -> Dict[str, Any]:
             if v is not None:
                 out[key] = int(v)
         metrics_blk = snap.get("metrics") if isinstance(snap.get("metrics"), dict) else {}
+        cache_blk = metrics_blk.get("cache") if isinstance(metrics_blk.get("cache"), dict) else {}
+        for key in (
+            "cache_disk_writes_bytes_total",
+            "cache_disk_pinned_writes_bytes_total",
+            "cache_disk_unpinned_writes_bytes_total",
+        ):
+            if out[key] is None:
+                v = _finite_float(cache_blk.get(key))
+                if v is not None:
+                    out[key] = int(v)
         spec_blk = metrics_blk.get("spec") if isinstance(metrics_blk.get("spec"), dict) else {}
         if _finite_float(spec_blk.get("steps")) is not None:
             out["spec_steps_total"] = int(spec_blk["steps"])
@@ -1766,6 +1763,8 @@ def _read_server_cache_counters(client: HttpClient) -> Dict[str, Any]:
         prom_map = {
             "valinor_cache_ram_hits_total": "cache_ram_hits_total",
             "valinor_cache_disk_writes_bytes_total": "cache_disk_writes_bytes_total",
+            "valinor_cache_disk_pinned_writes_bytes_total": "cache_disk_pinned_writes_bytes_total",
+            "valinor_cache_disk_unpinned_writes_bytes_total": "cache_disk_unpinned_writes_bytes_total",
             "valinor_cache_disk_entries": "cache_disk_entries",
             "valinor_cache_disk_used_bytes": "cache_disk_used_bytes",
             "valinor_learned_prefixes_pinned": "learned_prefixes_pinned",
@@ -1814,13 +1813,38 @@ def estimate_kv_bytes_per_tok(
     return round(32.0 * 8.0 * 128.0 * (k_bpe + v_bpe), 2), 0.0
 
 
+def estimate_attn_flops_per_kv_tok(
+    arch: str,
+    spec_tokens: int = 16,
+) -> Tuple[float, float]:
+    """Return (full_attn_flops_per_kv_tok, swa_ramp_flops_per_kv_tok) for a decode/verify step.
+
+    CAT5-B2(c): Each KV token attended across Q heads (T query tokens, head_dim D) costs
+    2 * 2 * T * n_head_q * D FLOPs (Q*K^T + P*V) per attention layer.
+    """
+    t = max(1, int(spec_tokens))
+    arch_low = arch.strip().lower().replace("_", "-")
+    if arch_low == "muse-glimmer":
+        # Muse-Glimmer-1.5-30B: 13 full layers + 39 SWA layers, n_head_q=32, head_dim=128
+        per_layer = float(4 * t * 32 * 128)
+        return per_layer * 13.0, per_layer * 39.0
+    if arch_low == "nemotron-h-moe":
+        return float(4 * t * 32 * 128 * 6), 0.0
+    if arch_low == "nemochonk":
+        return float(4 * t * 32 * 128 * 13), 0.0
+    return float(4 * t * 32 * 128 * 32), 0.0
+
+
 def evaluate_long_ctx_decode_scaling(
     curve: Sequence[Dict[str, Any]],
     calibrated_read_gbps: float,
     kv_bytes_per_tok: float,
     swa_ramp_bytes_per_tok: float = 0.0,
+    peak_wmma_tflops: float = 0.0,
+    attn_flops_per_kv_tok: float = 0.0,
+    swa_ramp_flops_per_kv_tok: float = 0.0,
 ) -> Dict[str, Any]:
-    """Evaluate Phase 4B long-context decode scaling against physical KV read bandwidth."""
+    """Evaluate Phase 4B long-context decode scaling against combined KV-BW + WMMA compute physics."""
     measured = [e for e in curve if not e.get("skipped")]
     failed_reqs = [e for e in measured if not e.get("ok")]
     ok_entries = [e for e in measured if e.get("ok") and float(e.get("step_p50_ms") or 0.0) > 0.0]
@@ -1837,6 +1861,8 @@ def evaluate_long_ctx_decode_scaling(
             "delta_ms": None,
             "kv_bytes_read_at_len": 0,
             "physical_kv_read_ms": 0.0,
+            "physical_attn_compute_ms": 0.0,
+            "physical_floor_ms": 0.0,
             "limit_ms": 1.5,
             "detail": (
                 f"Only {len(ok_entries)} valid long-ctx decode depths measured (failed={len(failed_reqs)})"
@@ -1863,14 +1889,29 @@ def evaluate_long_ctx_decode_scaling(
     kv_bytes_read = int(round(delta_full_toks * kv_bytes_per_tok + swa_ramp_toks * swa_ramp_bytes_per_tok))
     eff_bw_gbps = max(1.0, float(calibrated_read_gbps))
     physical_kv_read_ms = (kv_bytes_read / (eff_bw_gbps * 1e9)) * 1000.0
-    limit_ms = max(1.5, 2.5 * physical_kv_read_ms)
+
+    # CAT5-B2(c): Account for BOTH KV memory bandwidth AND attention WMMA compute FLOPs!
+    delta_attn_flops = 0.0
+    physical_attn_compute_ms = 0.0
+    if peak_wmma_tflops > 0.0 and attn_flops_per_kv_tok > 0.0:
+        swa_flop_toks = max(0, min(high_kv, 2048) - min(base_kv, 2048)) if swa_ramp_flops_per_kv_tok > 0.0 else 0
+        delta_attn_flops = delta_full_toks * attn_flops_per_kv_tok + swa_flop_toks * swa_ramp_flops_per_kv_tok
+        physical_attn_compute_ms = (delta_attn_flops / (float(peak_wmma_tflops) * 1e12)) * 1000.0
+
+    physical_floor_ms = physical_kv_read_ms + physical_attn_compute_ms
+    limit_ms = max(1.5, 2.5 * physical_kv_read_ms, 1.75 * physical_floor_ms)
     passed = (len(failed_reqs) == 0) and (delta_ms <= limit_ms + 1e-9)
 
+    comp_note = (
+        f" + attn_compute={physical_attn_compute_ms:.3f} ms @ {peak_wmma_tflops:.1f} TFLOPS"
+        if physical_attn_compute_ms > 0.0
+        else ""
+    )
     detail = (
         f"kv {base_kv}->{high_kv} tok: step_p50 {base_ms:.2f}->{high_ms:.2f} ms "
         f"(delta={delta_ms:+.2f} ms vs limit <= {limit_ms:.2f} ms; "
         f"phys_kv_read={physical_kv_read_ms:.3f} ms for {kv_bytes_read / (1024.0 * 1024.0):.1f} MiB "
-        f"@ {eff_bw_gbps:.1f} GB/s)"
+        f"@ {eff_bw_gbps:.1f} GB/s{comp_note})"
     )
     if failed_reqs:
         detail += f"; {len(failed_reqs)} depth request(s) failed"
@@ -1885,6 +1926,8 @@ def evaluate_long_ctx_decode_scaling(
         "delta_ms": round(delta_ms, 4),
         "kv_bytes_read_at_len": kv_bytes_read,
         "physical_kv_read_ms": round(physical_kv_read_ms, 4),
+        "physical_attn_compute_ms": round(physical_attn_compute_ms, 4),
+        "physical_floor_ms": round(physical_floor_ms, 4),
         "limit_ms": round(limit_ms, 4),
         "detail": detail,
     }
@@ -2202,6 +2245,9 @@ def run_phase0_preflight(
     max_ctx_override: int = 0,
     kv_k_override: str = "",
     kv_v_override: str = "",
+    tp_override: int = 0,
+    cache_ram_override: Optional[int] = None,
+    cache_disk_override: Optional[int] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
     """Phase 0: /health, /v1/models, /api/snapshot + live Autopilot VRAM drift check."""
     t0 = time.perf_counter()
@@ -2245,7 +2291,20 @@ def run_phase0_preflight(
     arch = str(snapshot.get("arch") or health.get("arch") or "unknown")
     world_size = int(snapshot.get("world_size") or health.get("world_size") or 1)
     slots_list = snapshot.get("slots") if isinstance(snapshot.get("slots"), list) else []
-    slot_count = len(slots_list) if slots_list else 1
+    srv_blk_p = snapshot.get("server") if isinstance(snapshot.get("server"), dict) else {}
+    slot_count = (
+        len(slots_list)
+        if slots_list
+        else int(
+            srv_blk_p.get("n_parallel")
+            or snapshot.get("parallel")
+            or snapshot.get("max_parallel_slots")
+            or health.get("parallel")
+            or health.get("n_parallel")
+            or 1
+        )
+    )
+    slot_count = max(1, slot_count)
     active_draft_n_max = int(snapshot.get("active_draft_n_max") or 0)
     kv_blocks_total = int(snapshot.get("kv_blocks_total") or 0)
     vram_used_bytes = int(snapshot.get("vram_used_bytes") or 0)
@@ -2302,17 +2361,33 @@ def run_phase0_preflight(
                     phase0_drift = {"skipped": False, "pass": False, "passed": False, "detail": msg}
                     errors.append(msg)
         elif server_exe is not None and server_exe.is_file() and model_path is not None:
+            # F-AUTO-03: Forward live topology (--tp), context (-c), KV dtypes, mmproj,
+            # drafter, and cache flags so Phase 0 dry-run matches the live server 1:1!
             cmd = [str(server_exe), "--valinor-auto-dry-run", "--json", "--ignore-busy", "-m", str(model_path)]
             if draft_path is not None:
                 cmd.extend(["-md", str(draft_path)])
             if mmproj_path is not None:
                 cmd.extend(["--mmproj", str(mmproj_path)])
-            if max_ctx_override > 0:
-                cmd.extend(["-c", str(max_ctx_override)])
+            eff_tp = int(tp_override) if int(tp_override or 0) > 0 else int(world_size or 0)
+            if eff_tp > 0:
+                cmd.extend(["--tp", str(eff_tp)])
+            eff_ctx_flag = int(max_ctx_override) if int(max_ctx_override or 0) > 0 else int(max_model_len or 0)
+            if eff_ctx_flag > 0:
+                cmd.extend(["-c", str(eff_ctx_flag)])
             if kv_k_override:
                 cmd.extend(["--kv-k", kv_k_override])
             if kv_v_override:
                 cmd.extend(["--kv-v", kv_v_override])
+            if cache_ram_override is not None:
+                if cache_ram_override <= 0:
+                    cmd.append("--no-cache-ram")
+                else:
+                    cmd.extend(["--cache-ram", str(cache_ram_override)])
+            if cache_disk_override is not None:
+                if cache_disk_override <= 0:
+                    cmd.append("--no-cache-disk")
+                else:
+                    cmd.extend(["--cache-disk", str(cache_disk_override)])
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20.0, check=False)
                 if proc.returncode != 0 and "--ignore-busy" in (proc.stderr or ""):
@@ -2785,6 +2860,28 @@ def run_phase3_concurrency(
         n_streams = detected_slots
     else:
         n_streams = max(1, int(concurrency_spec))
+        if detected_slots > 0 and n_streams > detected_slots:
+            # CAT5-B3: Hard-fail instead of silently serializing C streams onto N < C slots!
+            err_msg = (
+                f"Server started with --parallel {detected_slots} but benchmark requires concurrency {n_streams}"
+            )
+            return {
+                "skipped": False,
+                "passed": False,
+                "reason": err_msg,
+                "error": err_msg,
+                "elapsed_s": 0.0,
+                "concurrency": n_streams,
+                "detected_slots": detected_slots,
+                "ok_streams": 0,
+                "failed_streams": n_streams,
+                "aggregate_decode_tps": None,
+                "per_stream_decode_tps": {},
+                "update_p50_ms": None,
+                "update_p99_ms": None,
+                "ttft_p50_ms": None,
+                "records": [],
+            }, [err_msg]
 
     if on_phase_change:
         on_phase_change("phase3_concurrency")
@@ -2932,16 +3029,20 @@ def run_phase4a_hermes_cache(
         growth_t3 = max(64, int(round(eff_prefix_tokens * 0.42)))
         growth_t5 = max(64, int(round(eff_prefix_tokens * 0.50)))
 
-    # Resolve learned-prefixes.json path (explicit flag or auto-discovered beside --cache-disk-dir)
-    eff_lp_path = learned_prefixes_path
-    if eff_lp_path is None and cache_disk_dir is not None:
-        for cand in (
-            cache_disk_dir / "learned-prefixes.json",
-            cache_disk_dir.parent / "learned-prefixes.json",
-        ):
-            if cand.is_file():
-                eff_lp_path = cand
-                break
+    # Resolve learned-prefixes.json path (explicit flag, with auto-fallback beside --cache-disk-dir)
+    def _resolve_lp_path(explicit: Optional[pathlib.Path], disk_dir: Optional[pathlib.Path]) -> Optional[pathlib.Path]:
+        if explicit is not None and explicit.is_file():
+            return explicit
+        if disk_dir is not None:
+            for cand in (
+                disk_dir / "learned-prefixes.json",
+                disk_dir.parent / "learned-prefixes.json",
+            ):
+                if cand.is_file():
+                    return cand
+        return explicit
+
+    eff_lp_path = _resolve_lp_path(learned_prefixes_path, cache_disk_dir)
 
     # Capture BEFORE Turn 1 state
     before_counters = _read_server_cache_counters(client)
@@ -3053,14 +3154,7 @@ def run_phase4a_hermes_cache(
         messages.append(asst_msg)
 
         # Observe learned-prefixes.json & disk cache state after each turn
-        if eff_lp_path is None and cache_disk_dir is not None:
-            for cand in (
-                cache_disk_dir / "learned-prefixes.json",
-                cache_disk_dir.parent / "learned-prefixes.json",
-            ):
-                if cand.is_file():
-                    eff_lp_path = cand
-                    break
+        eff_lp_path = _resolve_lp_path(eff_lp_path, cache_disk_dir)
         cur_lp = inspect_learned_prefixes_file(eff_lp_path)
         lp_history.append({"turn": turn_num, **cur_lp})
 
@@ -3118,6 +3212,8 @@ def run_phase4a_hermes_cache(
                 "update_p50_ms": float(rec["update_p50_ms"]),
                 "tokens_per_update": float(rec["tokens_per_update"]),
                 "error": rec.get("error"),
+                "content_chars": len(content_txt),
+                "reasoning_chars": len(reasoning_txt),
                 "learned_prefixes_mtime_ns": cur_lp.get("mtime_ns"),
                 "learned_prefixes_sha256": cur_lp.get("sha256_prefix"),
             }
@@ -3288,25 +3384,45 @@ def run_phase4a_hermes_cache(
     a_dw = after_chat_counters.get("cache_disk_writes_bytes_total")
     server_dw_delta = max(0, int(a_dw) - int(b_dw)) if (b_dw is not None and a_dw is not None) else 0
 
+    b_unpin_dw = before_counters.get("cache_disk_unpinned_writes_bytes_total")
+    a_unpin_dw = after_chat_counters.get("cache_disk_unpinned_writes_bytes_total")
+    has_split_disk_counters = (b_unpin_dw is not None and a_unpin_dw is not None)
+    server_unpinned_dw_delta = max(0, int(a_unpin_dw) - int(b_unpin_dw)) if has_split_disk_counters else None
+
+    b_pin_dw = before_counters.get("cache_disk_pinned_writes_bytes_total")
+    a_pin_dw = after_chat_counters.get("cache_disk_pinned_writes_bytes_total")
+    server_pinned_dw_delta = (
+        max(0, int(a_pin_dw) - int(b_pin_dw)) if (b_pin_dw is not None and a_pin_dw is not None) else None
+    )
+
+    # CAT5-H1: Cumulative pinned-write credits across turns so Turn 2's async pinned
+    # .valkv flush landing during Turn 3 consumes Turn 2's 1 credit cleanly, while any
+    # unpinned write or excess write still hard-fails immediately!
     unpinned_file_writes = 0
     unpinned_server_write_turns = 0
-    pinned_budget_left = allowed_pinned_writes
-    server_pinned_budget_left = allowed_pinned_writes
+    file_pin_credits = 0
+    server_pin_credits = 0
+    file_pin_used_total = 0
+    server_pin_used_total = 0
     for ev in disk_turn_events:
         n_files = len(ev["changed_valkv_files"])
         dw_b = int(ev["server_disk_write_bytes_delta"])
         ev_pin = int(ev["pinned_delta"])
+        if ev_pin > 0:
+            add_f = max(0, min(ev_pin, allowed_pinned_writes - (file_pin_used_total + file_pin_credits)))
+            add_s = max(0, min(ev_pin, allowed_pinned_writes - (server_pin_used_total + server_pin_credits)))
+            file_pin_credits += add_f
+            server_pin_credits += add_s
         if n_files > 0:
-            if ev_pin > 0 and pinned_budget_left > 0:
-                used_pin = min(1, pinned_budget_left)
-                pinned_budget_left -= used_pin
-                if n_files > used_pin:
-                    unpinned_file_writes += n_files - used_pin
-            else:
-                unpinned_file_writes += n_files
+            used_pin = min(n_files, file_pin_credits)
+            file_pin_credits -= used_pin
+            file_pin_used_total += used_pin
+            if n_files > used_pin:
+                unpinned_file_writes += n_files - used_pin
         if dw_b > 0:
-            if ev_pin > 0 and server_pinned_budget_left > 0:
-                server_pinned_budget_left -= 1
+            if server_pin_credits > 0:
+                server_pin_credits -= 1
+                server_pin_used_total += 1
             else:
                 unpinned_server_write_turns += 1
 
@@ -3317,7 +3433,22 @@ def run_phase4a_hermes_cache(
             f"({new_or_mod_bytes} B, unpinned_events={unpinned_file_writes}, allowed_pinned={allowed_pinned_writes}): "
             f"{new_or_mod_files[:4]}"
         )
-    if (allowed_pinned_writes == 0 and server_dw_delta > 0) or unpinned_server_write_turns > 0:
+    if has_split_disk_counters:
+        if server_unpinned_dw_delta is not None and server_unpinned_dw_delta > 0:
+            ssd_failures.append(
+                f"server cache_disk_unpinned_writes_bytes_total increased by {server_unpinned_dw_delta} B across active turns (must be 0)"
+            )
+        if server_pinned_dw_delta is not None:
+            max_pinned_bytes = max(1, allowed_pinned_writes) * 512 * 1024 * 1024
+            if allowed_pinned_writes == 0 and server_pinned_dw_delta > 0:
+                ssd_failures.append(
+                    f"server cache_disk_pinned_writes_bytes_total increased by {server_pinned_dw_delta} B with pinned_delta=0"
+                )
+            elif server_pinned_dw_delta > max_pinned_bytes:
+                ssd_failures.append(
+                    f"server cache_disk_pinned_writes_bytes_total ({server_pinned_dw_delta} B) exceeded bound ({max_pinned_bytes} B)"
+                )
+    elif (allowed_pinned_writes == 0 and server_dw_delta > 0) or unpinned_server_write_turns > 0:
         ssd_failures.append(
             f"server cache_disk_writes_bytes_total increased by {server_dw_delta} B across active turns "
             f"(unpinned_write_turns={unpinned_server_write_turns}, pinned_delta={pinned_delta})"
@@ -3331,11 +3462,14 @@ def run_phase4a_hermes_cache(
         "new_or_modified_valkv_count": len(new_or_mod_files),
         "new_or_modified_valkv_bytes": new_or_mod_bytes,
         "server_disk_writes_bytes_delta": server_dw_delta,
+        "server_disk_pinned_writes_bytes_delta": server_pinned_dw_delta,
+        "server_disk_unpinned_writes_bytes_delta": server_unpinned_dw_delta,
         "pinned_delta": pinned_delta,
         "allowed_pinned_writes": allowed_pinned_writes,
         "detail": (
             f"PASS (0 unpinned .valkv writes; total_files_delta={len(new_or_mod_files)}, "
-            f"server_disk_writes_delta={server_dw_delta} B, pinned_delta={pinned_delta})"
+            f"server_disk_writes_delta={server_dw_delta} B, unpinned_bytes_delta={server_unpinned_dw_delta}, "
+            f"pinned_delta={pinned_delta})"
             if inv2_ok
             else f"FAIL: {'; '.join(ssd_failures)}"
         ),
@@ -3358,10 +3492,8 @@ def run_phase4a_hermes_cache(
         ram_failures.append(f"cache_ram_hits_total increased by {ram_hits_delta} during in-VRAM single-user chat (required 0)")
     if warm_ttft_p50 is None:
         ram_failures.append("no successful warm turns to measure TTFT")
-    elif warm_ttft_p50 >= 250.0:
-        ram_failures.append(f"warm Turn 2+ TTFT p50={warm_ttft_p50:.2f} ms >= 250.0 ms limit (max={warm_ttft_max:.2f} ms)")
     elif warm_ttft_p50 >= 150.0:
-        warnings.append(f"warm Turn 2+ TTFT p50={warm_ttft_p50:.2f} ms exceeds 150 ms target (< 250 ms hard limit)")
+        ram_failures.append(f"warm Turn 2+ TTFT p50={warm_ttft_p50:.2f} ms >= 150.0 ms limit (max={warm_ttft_max:.2f} ms)")
     inv3_ok = len(ram_failures) == 0
     invariants["zero_redundant_ram_reupload"] = {
         "pass": inv3_ok,
@@ -3371,9 +3503,9 @@ def run_phase4a_hermes_cache(
         "warm_ttft_max_ms": warm_ttft_max,
         "short_warm_ttfts_ms": [round(x, 2) for x in short_warm_ttfts],
         "target_ms": 150.0,
-        "limit_ms": 250.0,
+        "limit_ms": 150.0,
         "detail": (
-            f"PASS (cache_ram_hits_delta={ram_hits_delta}, warm_ttft_p50={warm_ttft_p50:.2f} ms < 250 ms)"
+            f"PASS (cache_ram_hits_delta={ram_hits_delta}, warm_ttft_p50={warm_ttft_p50:.2f} ms < 150 ms)"
             if (inv3_ok and warm_ttft_p50 is not None)
             else f"FAIL: {'; '.join(ram_failures)}"
         ),
@@ -3381,11 +3513,17 @@ def run_phase4a_hermes_cache(
     if not inv3_ok:
         errors.append(f"Phase 4A zero_redundant_ram_reupload failed: {'; '.join(ram_failures)}")
 
-    # Invariant 4: No TTFT learned-prefixes.json write stall or pretty-print bloat
+    # Invariant 4: No TTFT learned-prefixes.json write stall or pretty-print bloat (CAT5-H1)
     lp_failures: List[str] = []
     lp_present = any(bool(obs.get("exists")) for obs in lp_history)
+    after_pinned_total = int(a_pin) if a_pin is not None else 0
     lp_warm_advances = 0
     lp_unpinned_warm_advances = 0
+    if not lp_present and after_pinned_total > 0 and (learned_prefixes_path is not None or cache_disk_dir is not None):
+        lp_failures.append(
+            f"learned_prefixes_pinned={after_pinned_total} > 0 but learned-prefixes.json is missing or unreadable "
+            f"(checked path={eff_lp_path}, cache_disk_dir={cache_disk_dir})"
+        )
     if lp_present:
         latest_lp = after_chat_lp if after_chat_lp.get("exists") else next(
             (o for o in reversed(lp_history) if o.get("exists")), {}
@@ -3693,6 +3831,7 @@ def run_phase4b_long_ctx_decode(
     kv_bytes_per_tok_override: float,
     kv_k_dtype: str = "q8",
     kv_v_dtype: str = "q4",
+    peak_wmma_tflops: float = 0.0,
     strict_hardening: bool = False,
     on_phase_change: Optional[Callable[[str], None]] = None,
 ) -> Tuple[Dict[str, Any], int, List[str]]:
@@ -3815,11 +3954,15 @@ def run_phase4b_long_ctx_decode(
             }
         )
 
+    attn_fpt, swa_fpt = estimate_attn_flops_per_kv_tok(arch=arch, spec_tokens=16)
     eval_res = evaluate_long_ctx_decode_scaling(
         curve=curve,
         calibrated_read_gbps=calibrated_read_gbps,
         kv_bytes_per_tok=kv_bpt,
         swa_ramp_bytes_per_tok=swa_bpt,
+        peak_wmma_tflops=peak_wmma_tflops,
+        attn_flops_per_kv_tok=attn_fpt,
+        swa_ramp_flops_per_kv_tok=swa_fpt,
     )
     if not eval_res["pass"]:
         errors.append(f"Phase 4B long-context decode scaling failed: {eval_res['detail']}")
@@ -3907,6 +4050,7 @@ def run_phase4_guards(
     max_ctx_override: int = 0,
     skip_phase4b: bool = False,
     calibrated_read_gbps: float = 0.0,
+    peak_wmma_tflops: float = 0.0,
     kv_bytes_per_tok: float = 0.0,
     kv_k_dtype: str = "q8",
     kv_v_dtype: str = "q4",
@@ -3975,6 +4119,9 @@ def run_phase4_guards(
     eff_bw = calibrated_read_gbps
     if eff_bw <= 0.0:
         eff_bw = (615.86 if sys.platform == "win32" else 782.64) * max(1, world_size)
+    eff_tflops = peak_wmma_tflops
+    if eff_tflops <= 0.0:
+        eff_tflops = (195.0 if sys.platform == "win32" else 87.09) * max(1, world_size)
 
     phase4b, p4b_ok_reqs, p4b_errs = run_phase4b_long_ctx_decode(
         client=client,
@@ -3990,6 +4137,7 @@ def run_phase4_guards(
         kv_bytes_per_tok_override=kv_bytes_per_tok,
         kv_k_dtype=kv_k_dtype,
         kv_v_dtype=kv_v_dtype,
+        peak_wmma_tflops=eff_tflops,
         strict_hardening=strict_hardening,
         on_phase_change=on_phase_change,
     )
@@ -4394,6 +4542,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-phase0", action="store_true", help="Skip Phase 0 Autopilot-vs-Actual VRAM drift check")
     p.add_argument("--kv-k", default="", help="Optional KV K dtype passthrough for Phase 0 dry-run & Phase 4B KV byte estimation")
     p.add_argument("--kv-v", default="", help="Optional KV V dtype passthrough for Phase 0 dry-run & Phase 4B KV byte estimation")
+    p.add_argument("--tp", type=int, default=0, help="Optional TP world-size override for Phase 0 --valinor-auto-dry-run")
+    p.add_argument("--cache-ram", type=int, default=None, help="Optional --cache-ram MiB passthrough for Phase 0 dry-run")
+    p.add_argument("--cache-disk", type=int, default=None, help="Optional --cache-disk MiB passthrough for Phase 0 dry-run")
 
     p.add_argument("--passes", type=int, default=2, help="Measured passes per Phase 1 category (default: 2)")
     p.add_argument("--warmup", type=int, default=1, help="Short warmup requests before Phase 1 (default: 1)")
@@ -4452,6 +4603,9 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         max_ctx_override=int(args.max_ctx or 0),
         kv_k_override=str(args.kv_k or "").strip(),
         kv_v_override=str(args.kv_v or "").strip(),
+        tp_override=int(getattr(args, "tp", 0) or 0),
+        cache_ram_override=getattr(args, "cache_ram", None),
+        cache_disk_override=getattr(args, "cache_disk", None),
     )
     all_failures.extend(p0_errs)
 
@@ -4478,15 +4632,29 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     detected_slots = int(phase0.get("slot_count") or 1)
     dry_run_plan = phase0.get("autopilot_dry_run") if isinstance(phase0.get("autopilot_dry_run"), dict) else {}
 
+    live_ws = max(1, int(phase0.get("world_size") or 1))
     eff_read_gbps = float(args.calibrated_read_gbps or 0.0)
-    if eff_read_gbps <= 0.0 and isinstance(dry_run_plan.get("ranks"), list) and dry_run_plan["ranks"]:
-        bw_sum = sum(
-            float(_finite_float(r.get("bandwidth_gbps")) or 0.0)
-            for r in dry_run_plan["ranks"]
-            if isinstance(r, dict)
-        )
-        if bw_sum > 0.0:
-            eff_read_gbps = bw_sum
+    eff_wmma_tflops = 0.0
+    if isinstance(dry_run_plan.get("ranks"), list) and dry_run_plan["ranks"]:
+        # F-AUTO-03 / CAT5-B2(c): Clamp ranks[:live_ws] so 1x runs NEVER sum 2 GPUs' bandwidth or compute!
+        active_ranks = [r for r in dry_run_plan["ranks"][:live_ws] if isinstance(r, dict)]
+        if eff_read_gbps <= 0.0:
+            bw_sum = sum(float(_finite_float(r.get("bandwidth_gbps")) or 0.0) for r in active_ranks)
+            if bw_sum > 0.0:
+                eff_read_gbps = bw_sum
+        tf_sum = 0.0
+        for r in active_ranks:
+            tf = _finite_float(r.get("wmma_fp16_tflops") or r.get("wmma_tflops"))
+            if tf is not None and tf > 0.0:
+                tf_sum += float(tf)
+            else:
+                g_arch = str(r.get("gfx_arch") or r.get("arch") or "").lower()
+                if "gfx12" in g_arch or "rdna4" in g_arch:
+                    tf_sum += 195.0
+                elif "gfx11" in g_arch or "rdna3" in g_arch:
+                    tf_sum += 87.09
+        if tf_sum > 0.0:
+            eff_wmma_tflops = tf_sum
 
     eff_kv_k = str(args.kv_k or "").strip() or str(dry_run_plan.get("kv_k_dtype") or "q8")
     eff_kv_v = str(args.kv_v or "").strip() or str(dry_run_plan.get("kv_v_dtype") or "q4")
@@ -4587,6 +4755,7 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             max_ctx_override=int(args.max_ctx or 0),
             skip_phase4b=bool(args.skip_phase4b),
             calibrated_read_gbps=eff_read_gbps,
+            peak_wmma_tflops=eff_wmma_tflops,
             kv_bytes_per_tok=float(args.kv_bytes_per_tok or 0.0),
             kv_k_dtype=eff_kv_k,
             kv_v_dtype=eff_kv_v,

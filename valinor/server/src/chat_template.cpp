@@ -158,15 +158,50 @@ std::string format_utc_strftime(int64_t epoch_sec, const std::string& fmt) {
     return std::string(out, n);
 }
 
-// Normalizes messages so tool_call.function.arguments strings are deserialized into JSON objects.
-nlohmann::ordered_json normalize_messages_for_template(const nlohmann::ordered_json& messages) {
+std::string strip_leading_think_blocks(const std::string& text) {
+    std::string out = text;
+    while (true) {
+        size_t pos = 0u;
+        while (pos < out.size() && std::isspace(static_cast<unsigned char>(out[pos]))) {
+            ++pos;
+        }
+        if (out.compare(pos, 7u, "<think>") != 0) {
+            break;
+        }
+        const size_t close = out.find("</think>", pos + 7u);
+        if (close == std::string::npos) {
+            out.clear();
+            break;
+        }
+        size_t after = close + 8u;
+        while (after < out.size() && (out[after] == '\r' || out[after] == '\n')) {
+            ++after;
+        }
+        out.erase(0u, after);
+    }
+    return out;
+}
+
+// Normalizes messages so tool_call.function.arguments strings are deserialized into JSON objects,
+// and honors reasoning_preserve ("off" strips prior assistant reasoning_content / <think> blocks).
+nlohmann::ordered_json normalize_messages_for_template(
+    const nlohmann::ordered_json& messages,
+    std::string_view reasoning_preserve) {
     if (!messages.is_array()) {
         return nlohmann::ordered_json::array();
     }
+    const bool strip_prior_reasoning = (reasoning_preserve == "off");
     nlohmann::ordered_json out = messages;
     for (auto& msg : out) {
         if (!msg.is_object()) {
             continue;
+        }
+        if (strip_prior_reasoning && msg.value("role", std::string{}) == "assistant") {
+            msg.erase("reasoning_content");
+            msg.erase("reasoning");
+            if (msg.contains("content") && msg["content"].is_string()) {
+                msg["content"] = strip_leading_think_blocks(msg["content"].get<std::string>());
+            }
         }
         if (msg.contains("tool_calls") && msg["tool_calls"].is_array()) {
             for (auto& tc : msg["tool_calls"]) {
@@ -196,8 +231,9 @@ std::string render_chatml_fallback(const ChatTemplateInput& input, const std::st
     if (!bos_token.empty()) {
         out += bos_token;
     }
-    if (input.messages.is_array()) {
-        for (const auto& msg : input.messages) {
+    const auto normalized = normalize_messages_for_template(input.messages, input.reasoning_preserve);
+    if (normalized.is_array()) {
+        for (const auto& msg : normalized) {
             if (!msg.is_object()) {
                 continue;
             }
@@ -422,16 +458,28 @@ core::Result<std::string> ChatTemplateEngine::render(const ChatTemplateInput& in
     }
 
     nlohmann::ordered_json vars = nlohmann::ordered_json::object();
-    vars["messages"]              = normalize_messages_for_template(input.messages);
+    vars["messages"]              = normalize_messages_for_template(input.messages, input.reasoning_preserve);
     vars["add_generation_prompt"] = input.add_generation_prompt;
     vars["bos_token"]             = bos_token_;
     vars["eos_token"]             = eos_token_;
+
+    const bool thinking_disabled =
+        (input.reasoning_mode == "off") || (input.reasoning_effort == "none");
 
     if (input.tools.is_array() && !input.tools.empty()) {
         vars["tools"] = input.tools;
     }
     if (!input.reasoning_effort.empty()) {
-        vars["reasoning_effort"] = input.reasoning_effort;
+        if (is_muse_atem_ && (input.reasoning_effort == "none" || input.reasoning_effort == "minimal")) {
+            vars["reasoning_effort"] = "low";
+        } else {
+            vars["reasoning_effort"] = input.reasoning_effort;
+        }
+    }
+    if (thinking_disabled) {
+        vars["enable_thinking"] = false;
+    } else if (input.reasoning_mode == "on") {
+        vars["enable_thinking"] = true;
     }
     if (input.response_format.is_object() && !input.response_format.empty()) {
         vars["response_format"] = input.response_format;
@@ -455,7 +503,23 @@ core::Result<std::string> ChatTemplateEngine::render(const ChatTemplateInput& in
     try {
         auto ctx = minja::Context::make(std::move(vars));
         install_valinor_jinja_extensions(ctx, epoch_sec);
-        return impl_->root->render(ctx);
+        std::string rendered = impl_->root->render(ctx);
+        if (thinking_disabled && input.add_generation_prompt) {
+            if (is_muse_atem_) {
+                constexpr std::string_view kMuseGenSuffix = "<|start|>assistant";
+                if (rendered.size() >= kMuseGenSuffix.size() &&
+                    rendered.compare(rendered.size() - kMuseGenSuffix.size(), kMuseGenSuffix.size(), kMuseGenSuffix) == 0) {
+                    rendered += " to=user<|message|>";
+                }
+            } else if (has_think_tag_) {
+                if (rendered.size() >= 7u && rendered.compare(rendered.size() - 7u, 7u, "<think>") == 0) {
+                    rendered += "</think>\n";
+                } else if (rendered.size() >= 8u && rendered.compare(rendered.size() - 8u, 8u, "<think>\n") == 0) {
+                    rendered += "</think>\n";
+                }
+            }
+        }
+        return rendered;
     } catch (const std::exception& ex) {
         return core::Status::Error(
             core::ErrorCode::InvalidArgument,

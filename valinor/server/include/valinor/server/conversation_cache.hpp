@@ -76,13 +76,16 @@ struct ConversationCacheStats {
     uint64_t ram_evictions_total        = 0u;
     uint64_t ram_oom_rejections_total   = 0u;
 
-    uint64_t disk_used_bytes            = 0u;
-    uint64_t disk_budget_bytes          = 0u;
-    uint64_t disk_entries               = 0u;
-    uint64_t disk_hits_total            = 0u;
-    uint64_t disk_writes_bytes_total    = 0u;
-    uint64_t disk_evictions_total       = 0u;
-    uint64_t disk_corrupt_skipped_total = 0u;
+    uint64_t disk_used_bytes                 = 0u;
+    uint64_t disk_budget_bytes               = 0u;
+    uint64_t disk_entries                    = 0u;
+    uint64_t disk_hits_total                 = 0u;
+    uint64_t disk_writes_bytes_total         = 0u;
+    uint64_t disk_pinned_writes_bytes_total  = 0u;
+    uint64_t disk_unpinned_writes_bytes_total = 0u;
+    uint64_t disk_evictions_total            = 0u;
+    uint64_t disk_corrupt_skipped_total      = 0u;
+    uint64_t disk_incompatible_skipped_total = 0u;
 
     uint64_t learned_prefixes_pinned    = 0u;
     uint64_t learned_prefixes_prewarmed = 0u;
@@ -247,8 +250,11 @@ public:
     [[nodiscard]] uint64_t entry_count() const noexcept;
     [[nodiscard]] uint64_t hits_total() const noexcept;
     [[nodiscard]] uint64_t writes_bytes_total() const noexcept;
+    [[nodiscard]] uint64_t pinned_writes_bytes_total() const noexcept;
+    [[nodiscard]] uint64_t unpinned_writes_bytes_total() const noexcept;
     [[nodiscard]] uint64_t evictions_total() const noexcept;
     [[nodiscard]] uint64_t corrupt_skipped_total() const noexcept;
+    [[nodiscard]] uint64_t incompatible_skipped_total() const noexcept;
 
 private:
     struct DiskEntry {
@@ -288,10 +294,13 @@ private:
     std::unordered_map<std::string, DiskEntry> index_;
     uint64_t                                   used_bytes_             = 0u;
     uint64_t                                   tick_                   = 1u;
-    uint64_t                                   hits_total_             = 0u;
-    uint64_t                                   writes_bytes_total_     = 0u;
-    uint64_t                                   evictions_total_        = 0u;
-    uint64_t                                   corrupt_skipped_total_  = 0u;
+    uint64_t                                   hits_total_                 = 0u;
+    uint64_t                                   writes_bytes_total_         = 0u;
+    uint64_t                                   pinned_writes_bytes_total_  = 0u;
+    uint64_t                                   unpinned_writes_bytes_total_ = 0u;
+    uint64_t                                   evictions_total_            = 0u;
+    uint64_t                                   corrupt_skipped_total_      = 0u;
+    uint64_t                                   incompatible_skipped_total_ = 0u;
 
     mutable std::mutex                         queue_mu_;
     std::condition_variable                    queue_cv_;

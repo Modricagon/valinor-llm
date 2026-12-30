@@ -175,6 +175,7 @@ struct SchedulerConfig {
     bool               auto_detect_parser       = true;
     uint32_t           idle_unload_sec          = 0u;
     bool               auto_reload_on_request   = true;
+    uint32_t           idle_park_delay_ms       = 2000u; // Deferred idle D2H KV park delay (0 = immediate)
 };
 
 struct PreTtftHeaderCandidates {
@@ -327,6 +328,7 @@ private:
         bool                                               allow_prompt_cache   = true;
         uint32_t                                           pending_learned_prefix_tokens = 0u;
         bool                                               should_park_on_finish = false;
+        bool                                               skip_pre_ttft_header  = false;
         std::string                                        stop_pending;
         ParserFormat                                       effective_parser_fmt = ParserFormat::Plain;
         std::unique_ptr<StreamingOutputParser>             parser;
@@ -380,6 +382,8 @@ private:
         bool sync_cache_manager);
     void rebuild_grammar_cache_for_tokenizer();
     void park_slot_kv_on_finish(SlotContext& slot);
+    void enqueue_pending_idle_park(std::vector<int32_t> tokens, uint32_t l_full, uint32_t l_prompt, bool pinned = false);
+    void flush_pending_idle_parks(bool force_all);
     void sync_cached_model_state();
     [[nodiscard]] core::Status enqueue_control_and_wait(std::shared_ptr<ControlOp> op);
     void admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_t max_allowed_slots);
@@ -424,11 +428,20 @@ private:
     ParserFormat                              parser_format_  = ParserFormat::Plain;
     PreTtftHeaderCandidates                   pre_ttft_header_candidates_{};
 
+    struct PendingIdlePark {
+        std::vector<int32_t> tokens;
+        uint32_t             l_full      = 0u;
+        uint32_t             l_prompt    = 0u;
+        int64_t              ready_at_ns = 0;
+        bool                 pinned      = false;
+    };
+
     // Worker-owned hot-swap & idle-TTL tracking
     bool                                      ever_loaded_      = false;
     bool                                      idle_unloaded_    = false;
     ModelLoadSpec                             last_load_spec_{};
     int64_t                                   last_activity_ns_ = 0;
+    std::vector<PendingIdlePark>              pending_idle_parks_;
 
     std::vector<SlotContext>                  slots_;
     uint32_t                                  drafter_owner_seq_id_  = 0u;

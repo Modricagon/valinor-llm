@@ -641,10 +641,12 @@ void ServerScheduler::install_active_model_locked_or_worker(
             engine::TreeConfig tcfg{};
             tcfg.alpha     = rc.tree_alpha;
             tcfg.min_p     = rc.tree_min_p;
-            tcfg.max_nodes = std::clamp<uint32_t>(rc.draft_n_max, 1u, engine::DraftTree::kMaxNodes);
+            tcfg.max_nodes = std::min<uint32_t>(rc.draft_n_max, engine::DraftTree::kMaxNodes);
             tcfg.pad_to    = engine::DraftTree::kMaxNodes;
             runner_->set_tree_config(tcfg);
             last_applied_tree_n_ = tcfg.max_nodes;
+            runner_->set_kernel_toggles(
+                rc.disable_fusion, rc.dense_f16, rc.wres_fuse, rc.moe_shadow_patch);
             runner_->set_profile_roofline(rc.profile_roofline);
             runtime_config_->set_loop_count_silent(runner_->spec().loop_config.loop_count);
         }
@@ -732,6 +734,105 @@ void ServerScheduler::sync_cached_model_state() {
     }
 }
 
+void ServerScheduler::enqueue_pending_idle_park(
+    std::vector<int32_t> tokens,
+    uint32_t l_full,
+    uint32_t l_prompt,
+    bool pinned) {
+    if (l_full < engine::kernels::kKvBlockSize || tokens.size() < l_full) {
+        return;
+    }
+    tokens.resize(l_full);
+
+    // Replace any earlier pending snapshot that is superseded by this one so rapid multi-turn
+    // sessions (Turn 1 -> 2 -> 3 -> 4 -> 5) never queue duplicate exports. Never drop a queued
+    // pinned learned-prefix snapshot when enqueueing a newer unpinned turn!
+    for (auto it = pending_idle_parks_.begin(); it != pending_idle_parks_.end();) {
+        if (pinned) {
+            if (it->pinned && it->tokens == tokens) {
+                it = pending_idle_parks_.erase(it);
+                continue;
+            }
+        } else if (!it->pinned) {
+            const bool is_prefix =
+                (it->tokens.size() <= tokens.size()) &&
+                std::equal(it->tokens.begin(), it->tokens.end(), tokens.begin());
+            if (is_prefix) {
+                it = pending_idle_parks_.erase(it);
+                continue;
+            }
+        }
+        ++it;
+    }
+    constexpr size_t kMaxPendingParks = 8u;
+    if (pending_idle_parks_.size() >= kMaxPendingParks) {
+        auto evict_it = std::find_if(
+            pending_idle_parks_.begin(),
+            pending_idle_parks_.end(),
+            [](const PendingIdlePark& e) { return !e.pinned; });
+        pending_idle_parks_.erase(
+            evict_it != pending_idle_parks_.end() ? evict_it : pending_idle_parks_.begin());
+    }
+
+    PendingIdlePark p{};
+    p.tokens      = std::move(tokens);
+    p.l_full      = l_full;
+    p.l_prompt    = l_prompt;
+    p.ready_at_ns = now_steady_ns(clock_) +
+                    static_cast<int64_t>(cfg_.idle_park_delay_ms) * 1'000'000LL;
+    p.pinned      = pinned;
+    pending_idle_parks_.push_back(std::move(p));
+}
+
+void ServerScheduler::flush_pending_idle_parks(bool force_all) {
+    if (pending_idle_parks_.empty()) {
+        return;
+    }
+    if (cache_manager_ == nullptr || !cache_manager_->is_parking_enabled() || runner_ == nullptr) {
+        pending_idle_parks_.clear();
+        return;
+    }
+
+    constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
+    const int64_t now_ns   = now_steady_ns(clock_);
+
+    while (!pending_idle_parks_.empty()) {
+        if (!force_all) {
+            if (pending_idle_parks_.front().ready_at_ns > now_ns) {
+                break;
+            }
+            bool incoming_work = false;
+            {
+                std::lock_guard<std::mutex> lk(queue_mu_);
+                incoming_work = stop_requested_ || !control_queue_.empty() || !job_queue_.empty();
+            }
+            if (incoming_work) {
+                // Yield immediately to incoming requests so warm Turn N+1 suffers ZERO D2H stall!
+                break;
+            }
+        }
+
+        PendingIdlePark item = std::move(pending_idle_parks_.front());
+        pending_idle_parks_.erase(pending_idle_parks_.begin());
+
+        const std::span<const int32_t> full_span(item.tokens.data(), item.l_full);
+        if (item.pinned) {
+            if (!cache_manager_->has_pinned_prefix(full_span)) {
+                if (auto snap = runner_->export_prefix_kv(0u, full_span); snap.ok()) {
+                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
+                }
+            }
+        } else if (!cache_manager_->has_exact_prefix(full_span)) {
+            const uint32_t swa_floor =
+                (item.l_prompt >= kBs && item.l_prompt < item.l_full) ? item.l_prompt : 0u;
+            if (auto snap = runner_->export_prefix_kv_with_swa_floor(0u, full_span, swa_floor);
+                snap.ok()) {
+                cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
+            }
+        }
+    }
+}
+
 void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
     if (!slot.should_park_on_finish || !slot.allow_prompt_cache ||
         slot.restored_loop || !slot.slot_image_spans.empty() ||
@@ -743,38 +844,51 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
 
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
 
-    // 1. Export & persist newly promoted learned system-prompt prefix (pinned = true) ONCE
+    // 1. Export & persist newly promoted learned system-prompt prefix (pinned = true) ONCE.
+    //    Prefix is already pinned in VRAM prefix_tree_; defer the ~183 MB D2H export until idle
+    //    (or shutdown/unload) so Turn 2 -> Turn 3 incurs ZERO worker-thread stall (CAT5-B1)!
     uint32_t promoted_tokens = 0u;
     if (slot.pending_learned_prefix_tokens >= kBs &&
         slot.pending_learned_prefix_tokens <= slot.prompt_tokens_vec.size()) {
         const std::span<const int32_t> pspan(
             slot.prompt_tokens_vec.data(), slot.pending_learned_prefix_tokens);
         if (!cache_manager_->has_pinned_prefix(pspan)) {
-            if (auto snap = runner_->export_prefix_kv(slot.seq_id, pspan); snap.ok()) {
-                cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
+            if (cfg_.idle_park_delay_ms == 0u) {
+                if (auto snap = runner_->export_prefix_kv(slot.seq_id, pspan); snap.ok()) {
+                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
+                }
+            } else {
+                enqueue_pending_idle_park(
+                    slot.prompt_tokens_vec,
+                    slot.pending_learned_prefix_tokens,
+                    slot.pending_learned_prefix_tokens,
+                    /*pinned=*/true);
             }
         }
         promoted_tokens = slot.pending_learned_prefix_tokens;
     }
 
-    // 2. Export & park ONLY the single full block-aligned conversation snapshot (l_full)
-    //    into RAM (replacing superseded same-conversation ancestors in-place; zero SSD writes
-    //    per active turn!). For SWA models where l_full > l_prompt, extend the SWA block floor
-    //    back to l_prompt when still intact in the ring so one snapshot serves both prompt
-    //    replay and continuation turns without duplicating full-attention layers.
+    // 2. Unpinned conversation snapshot (l_full):
+    //    Blocks remain hot in VRAM prefix_tree_ for instant 0-copy Turn N+1 reuse!
+    //    Defer the ~183 MB D2H export until idle_park_delay_ms of idle time (or clean stop/unload)
+    //    so active multi-turn sessions incur ZERO worker-thread D2H stall between turns (CAT5-B1).
     const uint32_t seq_len = std::min<uint32_t>(
         slot.seq_len_current, static_cast<uint32_t>(slot.full_history.size()));
     const uint32_t l_full   = (seq_len / kBs) * kBs;
     const uint32_t l_prompt = (static_cast<uint32_t>(slot.prompt_tokens_vec.size()) / kBs) * kBs;
 
     if (l_full >= kBs && l_full != promoted_tokens) {
-        const std::span<const int32_t> full_span(slot.full_history.data(), l_full);
-        if (!cache_manager_->has_exact_prefix(full_span)) {
-            const uint32_t swa_floor = (l_prompt >= kBs && l_prompt < l_full) ? l_prompt : 0u;
-            if (auto snap = runner_->export_prefix_kv_with_swa_floor(slot.seq_id, full_span, swa_floor);
-                snap.ok()) {
-                cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
+        if (cfg_.idle_park_delay_ms == 0u) {
+            const std::span<const int32_t> full_span(slot.full_history.data(), l_full);
+            if (!cache_manager_->has_exact_prefix(full_span)) {
+                const uint32_t swa_floor = (l_prompt >= kBs && l_prompt < l_full) ? l_prompt : 0u;
+                if (auto snap = runner_->export_prefix_kv_with_swa_floor(slot.seq_id, full_span, swa_floor);
+                    snap.ok()) {
+                    cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/false);
+                }
             }
+        } else {
+            enqueue_pending_idle_park(slot.full_history, l_full, l_prompt);
         }
     }
 }
@@ -1142,6 +1256,7 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
     slot.allow_prompt_cache   = true;
     slot.pending_learned_prefix_tokens = 0u;
     slot.should_park_on_finish = false;
+    slot.skip_pre_ttft_header  = false;
     slot.stop_pending.clear();
     slot.parser.reset();
     slot.detok.reset();
@@ -1443,6 +1558,7 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
         }
     }
 
+    std::optional<CompletedRequestRecord> monitor_rec;
     if (monitor_store_ != nullptr) {
         CompletedRequestRecord rec{};
         rec.task_id           = result.request_id;
@@ -1482,15 +1598,20 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
         rec.client.via        = slot.req.client_via;
         rec.client.site       = slot.req.client_site;
         rec.client.country    = slot.req.client_country;
-        monitor_store_->record_request(std::move(rec));
+        monitor_rec           = std::move(rec);
     }
 
-    // Flush Completed/[DONE] to the HTTP client FIRST so D2H KV parking adds ZERO latency to TTFT/response!
+    // Flush Completed/[DONE] to the HTTP client FIRST so monitor recording & KV parking add ZERO
+    // latency to client completion (F-MEM-02 / CAT5-B1)!
     if (ch) {
         push_event(ch, StreamEvent{StreamEvent::Kind::Completed, {}, std::move(result), core::Status::Ok()}, true);
     }
 
-    // Export & park learned system-prompt prefixes and conversation KV BEFORE freeing seq_id!
+    if (monitor_store_ != nullptr && monitor_rec.has_value()) {
+        monitor_store_->record_request(std::move(*monitor_rec));
+    }
+
+    // Export newly promoted pinned prefixes (and enqueue deferred idle park) BEFORE freeing seq_id!
     park_slot_kv_on_finish(slot);
     reset_slot_idle(slot);
 }
@@ -1736,6 +1857,14 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     bool restored_loop = false;
     if (req.loop_count_override.has_value() && *req.loop_count_override != rc.loop_count) {
         if (auto st = runner_->set_loop_count(*req.loop_count_override); !st.ok()) {
+            (void)core::log_diag_warn(
+                "server",
+                "loop-lm",
+                "Per-request loop_count override rejected",
+                "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                    " loop_count=" + std::to_string(*req.loop_count_override) +
+                    " error=" + st.to_string(),
+                "Ensure loop_count is supported by the active model/adapter.");
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, st}, true);
             return false;
         }
@@ -1820,6 +1949,12 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     }
     slot.req                  = std::move(job.req);
     slot.ch                   = std::move(job.ch);
+    if (!slot.req.has_explicit_seed) {
+        const uint64_t mix = static_cast<uint64_t>(now_steady_ns(clock_)) ^
+                             (next_req_seq_.load(std::memory_order_relaxed) * 0x9E3779B97F4A7C15ULL) ^
+                             (static_cast<uint64_t>(slot.slot_id) << 32u);
+        slot.req.sampling.base.rng_seed = (mix != 0ULL) ? mix : 1ULL;
+    }
     slot.prompt_tokens_vec    = std::move(prompt_tokens);
     slot.slot_vision_embeds   = std::move(slot_vision_embeds);
     slot.slot_image_spans     = std::move(slot_image_spans);
@@ -1854,9 +1989,17 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
                                     ? parser_format_
                                     : ParserFormat::Plain;
 
+    const bool prefilled_user_body =
+        slot.req.is_chat &&
+        (slot.effective_parser_fmt == ParserFormat::MuseAtem) &&
+        chat_template_.is_muse_atem() &&
+        (slot.req.chat_input.reasoning_mode == "off" || slot.req.chat_input.reasoning_effort == "none");
+    slot.skip_pre_ttft_header = prefilled_user_body;
+
     OutputParserConfig pcfg{};
     pcfg.format                  = slot.effective_parser_fmt;
     pcfg.reasoning_budget_tokens = slot.req.reasoning_budget_tokens;
+    pcfg.start_in_user_body      = prefilled_user_body;
     slot.parser                  = std::make_unique<StreamingOutputParser>(pcfg);
     slot.detok                   = std::make_unique<engine::vocab::StreamingDetokenizer>(&tokenizer_);
     slot.matcher                 = std::move(matcher);
@@ -1919,6 +2062,12 @@ void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_
             const auto err = core::Status::Error(
                 core::ErrorCode::ServiceUnavailable,
                 "model_unloaded: no model is currently loaded");
+            (void)core::log_diag_warn(
+                "server",
+                "scheduler",
+                "Rejected queued requests because no model is loaded",
+                "rejected_count=" + std::to_string(rejected.size()),
+                "Load a model via POST /api/models/load or restart valinor-server with -m <model.gguf>.");
             for (auto& j : rejected) {
                 push_event(j.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, err}, true);
             }
@@ -2033,8 +2182,10 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     }
 
     const bool solo_slot = (count_active_slots() == 1u);
+    const bool draft_enabled_now =
+        (runtime_config_ == nullptr) || (runtime_config_->snapshot().draft_n_max > 0u);
     const bool attach_drafter =
-        solo_slot && !use_bounded_slice && (drafter_ != nullptr) &&
+        solo_slot && !use_bounded_slice && (drafter_ != nullptr) && draft_enabled_now &&
         !slot.use_cpu_fallback && (slot.effective_max_tokens > 1u);
     auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
 
@@ -2064,6 +2215,7 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
 
     std::span<const int32_t> fused_hdr_span{};
     if (slot.effective_parser_fmt != ParserFormat::Plain &&
+        !slot.skip_pre_ttft_header &&
         !pre_ttft_header_candidates_.sequences.empty() &&
         !slot.use_cpu_fallback && !has_grammar &&
         slot.effective_max_tokens > pre_ttft_header_candidates_.sequences[0].size()) {
@@ -2626,6 +2778,8 @@ void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
         }
     }
 
+    flush_pending_idle_parks(/*force_all=*/true);
+
     if (cache_manager_ != nullptr) {
         cache_manager_->detach_model();
     }
@@ -2815,6 +2969,12 @@ void ServerScheduler::run_bench_on_worker(const engine::bench::BenchConfig& cfg)
     std::lock_guard<std::mutex> lk(state_mu_);
     cached_last_activity_ns_ = last_activity_ns_;
     if (!res.ok()) {
+        (void)core::log_diag_warn(
+            "server",
+            "bench",
+            "Built-in benchmark failed",
+            "error=" + res.status().to_string(),
+            "Verify model state and VRAM headroom, then retry POST /api/bench/start.");
         bench_status_.state = AsyncTaskState::Failed;
         bench_status_.error = res.status().to_string();
     } else {
@@ -2927,6 +3087,12 @@ void ServerScheduler::run_autotune_on_worker(const engine::bench::AutoTuneConfig
     std::lock_guard<std::mutex> lk(state_mu_);
     cached_last_activity_ns_ = last_activity_ns_;
     if (!res.ok()) {
+        (void)core::log_diag_warn(
+            "server",
+            "autotune",
+            "Built-in auto-tune failed",
+            "error=" + res.status().to_string(),
+            "Verify model state and VRAM headroom, then retry POST /api/autotune/start.");
         autotune_status_.state = AsyncTaskState::Failed;
         autotune_status_.error = res.status().to_string();
     } else {
@@ -2954,6 +3120,10 @@ void ServerScheduler::execute_control(ControlOp& op) {
         const auto rc = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
 
         if (runner_) {
+            if (op.actions.kernel_toggles_changed) {
+                runner_->set_kernel_toggles(
+                    rc.disable_fusion, rc.dense_f16, rc.wres_fuse, rc.moe_shadow_patch);
+            }
             if (op.actions.graphs_toggled) {
                 runner_->set_graphs_enabled(!rc.no_graphs);
                 if (drafter_) {
@@ -2967,22 +3137,27 @@ void ServerScheduler::execute_control(ControlOp& op) {
                 }
             }
             if (op.actions.clear_kv) {
+                pending_idle_parks_.clear();
                 runner_->clear_kv();
                 drafter_owner_seq_id_ = 0u;
                 if (drafter_) {
                     drafter_->reset_state();
                 }
             } else if (op.actions.clear_prompt_cache) {
+                pending_idle_parks_.clear();
                 runner_->clear_prefix_cache();
             }
             if (op.actions.tree_config_changed) {
                 engine::TreeConfig tcfg{};
                 tcfg.alpha     = rc.tree_alpha;
                 tcfg.min_p     = rc.tree_min_p;
-                tcfg.max_nodes = std::clamp<uint32_t>(rc.draft_n_max, 1u, engine::DraftTree::kMaxNodes);
+                tcfg.max_nodes = std::min<uint32_t>(rc.draft_n_max, engine::DraftTree::kMaxNodes);
                 tcfg.pad_to    = engine::DraftTree::kMaxNodes;
                 runner_->set_tree_config(tcfg);
                 last_applied_tree_n_ = tcfg.max_nodes;
+                std::lock_guard<std::mutex> lk(state_mu_);
+                active_draft_n_max_ = compute_adaptive_draft_n_max(
+                    rc.draft_n_max, 1u, rc.draft_n_max, cfg_.adaptive_draft_curve);
             }
             if (op.actions.loop_count_changed) {
                 const uint32_t prev_lc = runner_->spec().loop_config.loop_count;
@@ -3043,6 +3218,12 @@ void ServerScheduler::worker_loop() {
         const bool has_active = (count_active_slots() > 0u);
         const auto rc_pre = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
 
+        // Evaluate deferred idle conversation KV parking (runs ONLY after idle_park_delay_ms
+        // with zero active slots and zero queued requests — eliminating active-turn D2H stalls!)
+        if (!has_active && !pending_idle_parks_.empty()) {
+            flush_pending_idle_parks(/*force_all=*/false);
+        }
+
         // Evaluate lazy Vision GPU TTL whenever all slots are idle (releases VRAM back to 0 MiB!)
         if (!has_active && vision_encoder_ != nullptr && vision_encoder_->loaded() &&
             vision_encoder_->config().lazy_gpu && vision_encoder_->is_gpu_resident()) {
@@ -3074,7 +3255,8 @@ void ServerScheduler::worker_loop() {
                 const bool vision_ttl_armed =
                     (vision_encoder_ != nullptr && vision_encoder_->loaded() &&
                      vision_encoder_->config().lazy_gpu && vision_encoder_->is_gpu_resident());
-                if (idle_timer_armed || vision_ttl_armed) {
+                const bool idle_park_armed  = !pending_idle_parks_.empty();
+                if (idle_timer_armed || vision_ttl_armed || idle_park_armed) {
                     int64_t wait_ms = 100LL;
                     if (idle_timer_armed) {
                         const int64_t now_ns  = now_steady_ns(clock_);
@@ -3084,6 +3266,11 @@ void ServerScheduler::worker_loop() {
                     }
                     if (vision_ttl_armed) {
                         wait_ms = std::min<int64_t>(wait_ms, 100LL);
+                    }
+                    if (idle_park_armed) {
+                        const int64_t now_ns = now_steady_ns(clock_);
+                        const int64_t rem_ns = std::max<int64_t>(0LL, pending_idle_parks_.front().ready_at_ns - now_ns);
+                        wait_ms = std::min<int64_t>(wait_ms, std::clamp<int64_t>((rem_ns + 999'999LL) / 1'000'000LL, 5LL, 100LL));
                     }
                     queue_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
                         return stop_requested_ || idle_check_requested_ || !control_queue_.empty() || !job_queue_.empty();
@@ -3114,6 +3301,8 @@ void ServerScheduler::worker_loop() {
                 }
             }
             if (stop_requested_ && !ctrl && !has_active && job_queue_.empty()) {
+                lk.unlock();
+                flush_pending_idle_parks(/*force_all=*/true);
                 break;
             }
         }
@@ -3129,6 +3318,7 @@ void ServerScheduler::worker_loop() {
                     fail_slot(s, core::Status::Error(core::ErrorCode::InternalError, "server shutting down"));
                 }
             }
+            flush_pending_idle_parks(/*force_all=*/true);
             break;
         }
 
@@ -3396,9 +3586,12 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         m.cache_disk_budget_bytes          = cs.disk_budget_bytes;
         m.cache_disk_entries               = cs.disk_entries;
         m.cache_disk_hits_total            = cs.disk_hits_total;
-        m.cache_disk_writes_bytes_total    = cs.disk_writes_bytes_total;
-        m.cache_disk_evictions_total       = cs.disk_evictions_total;
-        m.cache_disk_corrupt_skipped_total = cs.disk_corrupt_skipped_total;
+        m.cache_disk_writes_bytes_total          = cs.disk_writes_bytes_total;
+        m.cache_disk_pinned_writes_bytes_total   = cs.disk_pinned_writes_bytes_total;
+        m.cache_disk_unpinned_writes_bytes_total = cs.disk_unpinned_writes_bytes_total;
+        m.cache_disk_evictions_total             = cs.disk_evictions_total;
+        m.cache_disk_corrupt_skipped_total       = cs.disk_corrupt_skipped_total;
+        m.cache_disk_incompatible_skipped_total  = cs.disk_incompatible_skipped_total;
         m.learned_prefixes_pinned          = cs.learned_prefixes_pinned;
         m.learned_prefixes_prewarmed       = cs.learned_prefixes_prewarmed;
         m.learned_prefix_hits_total        = cs.learned_prefix_hits_total;

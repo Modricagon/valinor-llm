@@ -258,4 +258,10 @@ target_link_libraries(valinor-engine
 
 if(WIN32)
     target_link_libraries(valinor-engine PRIVATE ws2_32 winmm)
+    # Match Linux's 8 MiB thread stack reserve (Windows defaults to 1 MiB)
+    if(MSVC OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        target_link_options(valinor-engine PRIVATE /STACK:8388608)
+    else()
+        target_link_options(valinor-engine PRIVATE -Wl,/STACK:8388608)
+    endif()
 endif()

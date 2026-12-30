@@ -7,8 +7,47 @@ namespace valinor::server {
 
 namespace {
 
-bool is_valid_reasoning_effort(const std::string& v) noexcept {
-    return v == "low" || v == "medium" || v == "high" || v == "xhigh";
+bool is_valid_reasoning_mode(const std::string& v) noexcept {
+    return v == "auto" || v == "on" || v == "off";
+}
+
+bool normalize_reasoning_effort(const std::string& v, std::string& out) {
+    if (v == "none" || v == "minimal" || v == "low" || v == "medium" || v == "high" || v == "xhigh") {
+        out = v;
+        return true;
+    }
+    if (v == "default" || v == "auto") {
+        out = "high";
+        return true;
+    }
+    return false;
+}
+
+bool parse_bool_like(const nlohmann::json& j, bool& out) noexcept {
+    if (j.is_boolean()) {
+        out = j.get<bool>();
+        return true;
+    }
+    if (j.is_number_integer()) {
+        const int64_t n = j.get<int64_t>();
+        if (n == 0 || n == 1) {
+            out = (n != 0);
+            return true;
+        }
+        return false;
+    }
+    if (j.is_string()) {
+        const auto& s = j.get_ref<const std::string&>();
+        if (s == "1" || s == "true" || s == "on" || s == "yes") {
+            out = true;
+            return true;
+        }
+        if (s == "0" || s == "false" || s == "off" || s == "no") {
+            out = false;
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -48,25 +87,53 @@ nlohmann::json RuntimeConfigStore::to_json() const {
         env_j[k] = v;
     }
     return nlohmann::json{
-        {"enabled",            s.dev_reconfigure_enabled},
-        {"generation",         s.generation},
-        {"no_graphs",          s.no_graphs},
-        {"reasoning_effort",   s.reasoning_effort},
-        {"reasoning_budget",   s.reasoning_budget},
-        {"default_temp",       s.default_temp},
-        {"default_top_p",      s.default_top_p},
-        {"default_top_k",      s.default_top_k},
-        {"default_min_p",      s.default_min_p},
-        {"draft_n_max",        s.draft_n_max},
-        {"tree_alpha",         s.tree_alpha},
-        {"tree_min_p",         s.tree_min_p},
-        {"decode_deadline_ms",     s.decode_deadline_ms},
-        {"loop_count",             s.loop_count},
-        {"idle_unload_sec",        s.idle_unload_sec},
-        {"auto_reload_on_request", s.auto_reload_on_request},
-        {"enable_prompt_cache",    s.enable_prompt_cache},
-        {"profile_roofline",       s.profile_roofline},
-        {"env",                std::move(env_j)},
+        {"enabled",                   s.dev_reconfigure_enabled},
+        {"generation",                s.generation},
+        {"no_graphs",                 s.no_graphs},
+        {"reasoning",                 s.reasoning},
+        {"reasoning_preserve",        s.reasoning_preserve},
+        {"reasoning_effort",          s.reasoning_effort},
+        {"reasoning_budget",          s.reasoning_budget},
+        {"default_temp",              s.default_temp},
+        {"default_top_p",             s.default_top_p},
+        {"default_top_k",             s.default_top_k},
+        {"default_min_p",             s.default_min_p},
+        {"default_repeat_penalty",    s.default_repeat_penalty},
+        {"default_repeat_last_n",     s.default_repeat_last_n},
+        {"default_presence_penalty",  s.default_presence_penalty},
+        {"default_frequency_penalty", s.default_frequency_penalty},
+        {"default_dry_multiplier",    s.default_dry_multiplier},
+        {"default_xtc_probability",   s.default_xtc_probability},
+        {"default_typical_p",         s.default_typical_p},
+        {"default_seed",              s.default_seed},
+        {"sampling", {
+            {"temp",              s.default_temp},
+            {"top_p",             s.default_top_p},
+            {"top_k",             s.default_top_k},
+            {"min_p",             s.default_min_p},
+            {"repeat_penalty",    s.default_repeat_penalty},
+            {"repeat_last_n",     s.default_repeat_last_n},
+            {"presence_penalty",  s.default_presence_penalty},
+            {"frequency_penalty", s.default_frequency_penalty},
+            {"dry_multiplier",    s.default_dry_multiplier},
+            {"xtc_probability",   s.default_xtc_probability},
+            {"typical_p",         s.default_typical_p},
+            {"seed",              s.default_seed},
+        }},
+        {"draft_n_max",               s.draft_n_max},
+        {"tree_alpha",                s.tree_alpha},
+        {"tree_min_p",                s.tree_min_p},
+        {"decode_deadline_ms",        s.decode_deadline_ms},
+        {"loop_count",                s.loop_count},
+        {"idle_unload_sec",           s.idle_unload_sec},
+        {"auto_reload_on_request",    s.auto_reload_on_request},
+        {"enable_prompt_cache",       s.enable_prompt_cache},
+        {"profile_roofline",          s.profile_roofline},
+        {"disable_fusion",            s.disable_fusion},
+        {"dense_f16",                 s.dense_f16},
+        {"wres_fuse",                 s.wres_fuse},
+        {"moe_shadow_patch",          s.moe_shadow_patch},
+        {"env",                       std::move(env_j)},
     };
 }
 
@@ -82,8 +149,81 @@ core::Result<ReconfigureActions> RuntimeConfigStore::apply_json(const nlohmann::
             "feature_disabled: enable with --enable-dev-reconfigure or VALINOR_DEV_RECONFIGURE=1");
     }
 
-    RuntimeConfigSnapshot next = cfg_;
-    ReconfigureActions    act{};
+    const RuntimeConfigSnapshot defaults{};
+    RuntimeConfigSnapshot       next = cfg_;
+    ReconfigureActions          act{};
+
+    auto apply_sampling_field = [&](const char* key, const nlohmann::json& val) -> core::Status {
+        const std::string k(key);
+        if (k == "default_temp" || k == "temp") {
+            if (val.is_null()) { next.default_temp = defaults.default_temp; return core::Status::Ok(); }
+            if (!val.is_number()) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be numeric");
+            const float v = val.get<float>();
+            if (!std::isfinite(v) || v < 0.0f) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be >= 0");
+            next.default_temp = v;
+        } else if (k == "default_top_p" || k == "top_p") {
+            if (val.is_null()) { next.default_top_p = defaults.default_top_p; return core::Status::Ok(); }
+            if (!val.is_number()) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be numeric");
+            const float v = val.get<float>();
+            if (!std::isfinite(v) || !(v > 0.0f && v <= 1.0f)) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be in (0, 1]");
+            next.default_top_p = v;
+        } else if (k == "default_top_k" || k == "top_k") {
+            if (val.is_null()) { next.default_top_k = defaults.default_top_k; return core::Status::Ok(); }
+            if (!val.is_number_integer() || val.get<int64_t>() < 0) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be >= 0 integer");
+            next.default_top_k = static_cast<int32_t>(val.get<int64_t>());
+        } else if (k == "default_min_p" || k == "min_p") {
+            if (val.is_null()) { next.default_min_p = defaults.default_min_p; return core::Status::Ok(); }
+            if (!val.is_number()) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be numeric");
+            const float v = val.get<float>();
+            if (!std::isfinite(v) || !(v >= 0.0f && v <= 1.0f)) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be in [0, 1]");
+            next.default_min_p = v;
+        } else if (k == "default_repeat_penalty" || k == "repeat_penalty") {
+            if (val.is_null()) { next.default_repeat_penalty = defaults.default_repeat_penalty; return core::Status::Ok(); }
+            if (!val.is_number()) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be numeric");
+            const float v = val.get<float>();
+            if (!std::isfinite(v) || !(v > 0.0f)) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be > 0");
+            next.default_repeat_penalty = v;
+        } else if (k == "default_repeat_last_n" || k == "repeat_last_n") {
+            if (val.is_null()) { next.default_repeat_last_n = defaults.default_repeat_last_n; return core::Status::Ok(); }
+            if (!val.is_number_integer() || val.get<int64_t>() < -1) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be >= -1 integer");
+            next.default_repeat_last_n = static_cast<int32_t>(val.get<int64_t>());
+        } else if (k == "default_presence_penalty" || k == "presence_penalty") {
+            if (val.is_null()) { next.default_presence_penalty = defaults.default_presence_penalty; return core::Status::Ok(); }
+            if (!val.is_number()) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be numeric");
+            const float v = val.get<float>();
+            if (!std::isfinite(v)) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be finite");
+            next.default_presence_penalty = v;
+        } else if (k == "default_frequency_penalty" || k == "frequency_penalty") {
+            if (val.is_null()) { next.default_frequency_penalty = defaults.default_frequency_penalty; return core::Status::Ok(); }
+            if (!val.is_number()) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be numeric");
+            const float v = val.get<float>();
+            if (!std::isfinite(v)) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be finite");
+            next.default_frequency_penalty = v;
+        } else if (k == "default_dry_multiplier" || k == "dry_multiplier") {
+            if (val.is_null()) { next.default_dry_multiplier = defaults.default_dry_multiplier; return core::Status::Ok(); }
+            if (!val.is_number()) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be numeric");
+            const float v = val.get<float>();
+            if (!std::isfinite(v) || v < 0.0f) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be >= 0");
+            next.default_dry_multiplier = v;
+        } else if (k == "default_xtc_probability" || k == "xtc_probability") {
+            if (val.is_null()) { next.default_xtc_probability = defaults.default_xtc_probability; return core::Status::Ok(); }
+            if (!val.is_number()) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be numeric");
+            const float v = val.get<float>();
+            if (!std::isfinite(v) || !(v >= 0.0f && v <= 1.0f)) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be in [0, 1]");
+            next.default_xtc_probability = v;
+        } else if (k == "default_typical_p" || k == "typical_p") {
+            if (val.is_null()) { next.default_typical_p = defaults.default_typical_p; return core::Status::Ok(); }
+            if (!val.is_number()) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be numeric");
+            const float v = val.get<float>();
+            if (!std::isfinite(v) || !(v > 0.0f && v <= 1.0f)) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be in (0, 1]");
+            next.default_typical_p = v;
+        } else if (k == "default_seed" || k == "seed") {
+            if (val.is_null()) { next.default_seed = defaults.default_seed; return core::Status::Ok(); }
+            if (!val.is_number_integer() || val.get<int64_t>() < -1) return core::Status::Error(core::ErrorCode::InvalidArgument, k + " must be >= -1 integer");
+            next.default_seed = val.get<int64_t>();
+        }
+        return core::Status::Ok();
+    };
 
     if (body.contains("no_graphs")) {
         if (!body["no_graphs"].is_boolean()) {
@@ -95,67 +235,103 @@ core::Result<ReconfigureActions> RuntimeConfigStore::apply_json(const nlohmann::
             next.no_graphs     = v;
         }
     }
+    if (body.contains("reasoning")) {
+        if (body["reasoning"].is_null()) {
+            next.reasoning = defaults.reasoning;
+        } else if (!body["reasoning"].is_string()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "reasoning must be string");
+        } else {
+            const std::string v = body["reasoning"].get<std::string>();
+            if (!is_valid_reasoning_mode(v)) {
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    "reasoning must be one of: auto, on, off");
+            }
+            next.reasoning = v;
+        }
+    }
+    if (body.contains("reasoning_preserve")) {
+        if (body["reasoning_preserve"].is_null()) {
+            next.reasoning_preserve = defaults.reasoning_preserve;
+        } else if (!body["reasoning_preserve"].is_string()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "reasoning_preserve must be string");
+        } else {
+            const std::string v = body["reasoning_preserve"].get<std::string>();
+            if (!is_valid_reasoning_mode(v)) {
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    "reasoning_preserve must be one of: auto, on, off");
+            }
+            next.reasoning_preserve = v;
+        }
+    }
     if (body.contains("reasoning_effort")) {
-        if (!body["reasoning_effort"].is_string()) {
+        if (body["reasoning_effort"].is_null()) {
+            next.reasoning_effort = defaults.reasoning_effort;
+        } else if (!body["reasoning_effort"].is_string()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "reasoning_effort must be string");
+        } else {
+            std::string norm;
+            if (!normalize_reasoning_effort(body["reasoning_effort"].get<std::string>(), norm)) {
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    "reasoning_effort must be one of: none, minimal, low, medium, high, xhigh, default, auto");
+            }
+            next.reasoning_effort = std::move(norm);
         }
-        const std::string v = body["reasoning_effort"].get<std::string>();
-        if (!is_valid_reasoning_effort(v)) {
-            return core::Status::Error(
-                core::ErrorCode::InvalidArgument,
-                "reasoning_effort must be one of: low, medium, high, xhigh");
-        }
-        next.reasoning_effort = v;
     }
     if (body.contains("reasoning_budget")) {
-        if (!body["reasoning_budget"].is_number_integer() || body["reasoning_budget"].get<int64_t>() < 0) {
-            return core::Status::Error(core::ErrorCode::InvalidArgument, "reasoning_budget must be >= 0 integer");
+        if (body["reasoning_budget"].is_null()) {
+            next.reasoning_budget = defaults.reasoning_budget;
+        } else if (!body["reasoning_budget"].is_number_integer() || body["reasoning_budget"].get<int64_t>() < -1) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "reasoning_budget must be >= -1 integer");
+        } else {
+            const int64_t rb = body["reasoning_budget"].get<int64_t>();
+            next.reasoning_budget = (rb <= 0) ? 0u : static_cast<uint32_t>(rb);
         }
-        next.reasoning_budget = static_cast<uint32_t>(body["reasoning_budget"].get<int64_t>());
     }
-    if (body.contains("default_temp")) {
-        if (!body["default_temp"].is_number()) {
-            return core::Status::Error(core::ErrorCode::InvalidArgument, "default_temp must be numeric");
+
+    // Nested "sampling" object (applied first so explicit flat default_* keys override if both sent)
+    if (body.contains("sampling")) {
+        if (!body["sampling"].is_object()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "sampling must be a JSON object");
         }
-        const float v = body["default_temp"].get<float>();
-        if (!(v >= 0.0f)) {
-            return core::Status::Error(core::ErrorCode::InvalidArgument, "default_temp must be >= 0");
+        const auto& smp = body["sampling"];
+        static constexpr const char* kNestedKeys[] = {
+            "temp", "top_p", "top_k", "min_p", "repeat_penalty", "repeat_last_n",
+            "presence_penalty", "frequency_penalty", "dry_multiplier",
+            "xtc_probability", "typical_p", "seed",
+        };
+        for (const char* k : kNestedKeys) {
+            if (smp.contains(k)) {
+                if (auto st = apply_sampling_field(k, smp[k]); !st.ok()) {
+                    return st;
+                }
+            }
         }
-        next.default_temp = v;
     }
-    if (body.contains("default_top_p")) {
-        if (!body["default_top_p"].is_number()) {
-            return core::Status::Error(core::ErrorCode::InvalidArgument, "default_top_p must be numeric");
+    static constexpr const char* kFlatSamplingKeys[] = {
+        "default_temp", "default_top_p", "default_top_k", "default_min_p",
+        "default_repeat_penalty", "default_repeat_last_n",
+        "default_presence_penalty", "default_frequency_penalty",
+        "default_dry_multiplier", "default_xtc_probability",
+        "default_typical_p", "default_seed",
+    };
+    for (const char* k : kFlatSamplingKeys) {
+        if (body.contains(k)) {
+            if (auto st = apply_sampling_field(k, body[k]); !st.ok()) {
+                return st;
+            }
         }
-        const float v = body["default_top_p"].get<float>();
-        if (!(v > 0.0f && v <= 1.0f)) {
-            return core::Status::Error(core::ErrorCode::InvalidArgument, "default_top_p must be in (0, 1]");
-        }
-        next.default_top_p = v;
     }
-    if (body.contains("default_top_k")) {
-        if (!body["default_top_k"].is_number_integer() || body["default_top_k"].get<int64_t>() < 0) {
-            return core::Status::Error(core::ErrorCode::InvalidArgument, "default_top_k must be >= 0 integer");
-        }
-        next.default_top_k = static_cast<int32_t>(body["default_top_k"].get<int64_t>());
-    }
-    if (body.contains("default_min_p")) {
-        if (!body["default_min_p"].is_number()) {
-            return core::Status::Error(core::ErrorCode::InvalidArgument, "default_min_p must be numeric");
-        }
-        const float v = body["default_min_p"].get<float>();
-        if (!(v >= 0.0f && v <= 1.0f)) {
-            return core::Status::Error(core::ErrorCode::InvalidArgument, "default_min_p must be in [0, 1]");
-        }
-        next.default_min_p = v;
-    }
+
     if (body.contains("draft_n_max")) {
         if (!body["draft_n_max"].is_number_integer()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "draft_n_max must be integer");
         }
         const int64_t v = body["draft_n_max"].get<int64_t>();
-        if (v < 1 || v > 15) {
-            return core::Status::Error(core::ErrorCode::InvalidArgument, "draft_n_max must be in [1, 15]");
+        if (v < 0 || v > 15) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "draft_n_max must be in [0, 15]");
         }
         if (static_cast<uint32_t>(v) != next.draft_n_max) {
             act.tree_config_changed = true;
@@ -240,6 +416,20 @@ core::Result<ReconfigureActions> RuntimeConfigStore::apply_json(const nlohmann::
             next.profile_roofline        = v;
         }
     }
+
+    auto apply_kernel_toggle = [&](const char* key, const nlohmann::json& val, bool& dst, bool def_v) -> core::Status {
+        bool v = def_v;
+        if (!val.is_null() && !parse_bool_like(val, v)) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, std::string(key) + " must be boolean or 0/1");
+        }
+        if (v != dst) {
+            dst                        = v;
+            act.kernel_toggles_changed = true;
+            act.reset_graphs           = true;
+        }
+        return core::Status::Ok();
+    };
+
     if (body.contains("env")) {
         if (!body["env"].is_object()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "env must be a JSON object");
@@ -260,7 +450,29 @@ core::Result<ReconfigureActions> RuntimeConfigStore::apply_json(const nlohmann::
                     core::ErrorCode::InvalidArgument,
                     "env[" + k + "] must be string, integer, boolean, or null");
             }
+            if (k == "VALINOR_DISABLE_FUSION") {
+                if (auto st = apply_kernel_toggle(k.c_str(), v, next.disable_fusion, defaults.disable_fusion); !st.ok()) return st;
+            } else if (k == "VALINOR_DENSE_F16") {
+                if (auto st = apply_kernel_toggle(k.c_str(), v, next.dense_f16, defaults.dense_f16); !st.ok()) return st;
+            } else if (k == "VALINOR_WRES_FUSE") {
+                if (auto st = apply_kernel_toggle(k.c_str(), v, next.wres_fuse, defaults.wres_fuse); !st.ok()) return st;
+            } else if (k == "VALINOR_MOE_SHADOW_PATCH") {
+                if (auto st = apply_kernel_toggle(k.c_str(), v, next.moe_shadow_patch, defaults.moe_shadow_patch); !st.ok()) return st;
+            }
         }
+    }
+
+    if (body.contains("disable_fusion")) {
+        if (auto st = apply_kernel_toggle("disable_fusion", body["disable_fusion"], next.disable_fusion, defaults.disable_fusion); !st.ok()) return st;
+    }
+    if (body.contains("dense_f16")) {
+        if (auto st = apply_kernel_toggle("dense_f16", body["dense_f16"], next.dense_f16, defaults.dense_f16); !st.ok()) return st;
+    }
+    if (body.contains("wres_fuse")) {
+        if (auto st = apply_kernel_toggle("wres_fuse", body["wres_fuse"], next.wres_fuse, defaults.wres_fuse); !st.ok()) return st;
+    }
+    if (body.contains("moe_shadow_patch")) {
+        if (auto st = apply_kernel_toggle("moe_shadow_patch", body["moe_shadow_patch"], next.moe_shadow_patch, defaults.moe_shadow_patch); !st.ok()) return st;
     }
 
     auto read_action_flag = [&](const char* key, bool& dst) -> core::Status {
@@ -268,7 +480,7 @@ core::Result<ReconfigureActions> RuntimeConfigStore::apply_json(const nlohmann::
             if (!body[key].is_boolean()) {
                 return core::Status::Error(core::ErrorCode::InvalidArgument, std::string(key) + " must be boolean");
             }
-            dst = body[key].get<bool>();
+            dst = dst || body[key].get<bool>();
         }
         return core::Status::Ok();
     };

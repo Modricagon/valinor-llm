@@ -164,7 +164,7 @@ private:
     [[nodiscard]] nlohmann::json build_hardware_json_locked(const ServerMetricsSnapshot& snap) const;
 
     void advance_history_locked(double now_s, const ServerMetricsSnapshot& snap);
-    void refresh_hw_locked(double now_s);
+    void refresh_hw_if_due(double now_s);
     void resize_window_locked(uint32_t new_window_s);
     void prune_old_locked(double now_s);
     void load_from_disk_locked();
@@ -182,11 +182,13 @@ private:
     MonitorSettings                         settings_{};
     uint32_t                                window_s_      = 600u;
     uint64_t                                hist_seq_      = 0u;
+    uint64_t                                hist_rev_      = 0u;
     int64_t                                 last_hist_sec_ = 0;
     std::deque<double>                      hist_prefill_;
     std::deque<double>                      hist_decode_;
     double                                  pending_prefill_pulse_ = 0.0;
     double                                  last_hw_poll_s_ = -1.0;
+    bool                                    hw_probe_in_flight_ = false;
     core::HardwareSnapshot                  last_hw_{};
     std::deque<CompletedRequestRecord>      requests_;
     std::map<std::string, DailyRollup>      rollups_;

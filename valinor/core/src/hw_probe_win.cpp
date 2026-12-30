@@ -124,6 +124,10 @@ private:
 } // namespace
 
 Result<HardwareSnapshot> probe_os_hardware(const IEnvProvider& env) {
+    // Serialize DXGI/D3DKMT enumeration across threads (e.g. concurrent /api/snapshot & startup)
+    static auto* probe_mu = new std::mutex();
+    std::lock_guard<std::mutex> probe_lk(*probe_mu);
+
     HardwareSnapshot hw;
     hw.probed     = true;
     hw.is_windows = true;

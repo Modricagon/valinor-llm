@@ -17,12 +17,27 @@ nlohmann::ordered_json to_ordered(const nlohmann::json& j) {
 }
 
 void apply_default_sampling(
-    engine::spec::ExtendedSamplingConfig& dst,
+    InferenceRequest& req,
     const RuntimeConfigSnapshot& defaults) {
-    dst.base.temperature = defaults.default_temp;
-    dst.base.top_p       = defaults.default_top_p;
-    dst.base.top_k       = defaults.default_top_k;
-    dst.base.min_p       = defaults.default_min_p;
+    auto& dst = req.sampling;
+    dst.base.temperature       = defaults.default_temp;
+    dst.base.top_p             = defaults.default_top_p;
+    dst.base.top_k             = defaults.default_top_k;
+    dst.base.min_p             = defaults.default_min_p;
+    dst.base.typical_p         = defaults.default_typical_p;
+    dst.base.repeat_penalty    = defaults.default_repeat_penalty;
+    dst.base.repeat_last_n     = defaults.default_repeat_last_n;
+    dst.base.presence_penalty  = defaults.default_presence_penalty;
+    dst.base.frequency_penalty = defaults.default_frequency_penalty;
+    dst.dry_multiplier         = defaults.default_dry_multiplier;
+    dst.xtc_probability        = defaults.default_xtc_probability;
+    if (defaults.default_seed >= 0) {
+        dst.base.rng_seed     = static_cast<uint64_t>(defaults.default_seed);
+        req.has_explicit_seed = true;
+    } else {
+        dst.base.rng_seed     = 0u;
+        req.has_explicit_seed = false;
+    }
 }
 
 core::Status parse_common_sampling(
@@ -40,8 +55,15 @@ core::Status parse_common_sampling(
     if (body.contains("min_p") && body["min_p"].is_number()) {
         req.sampling.base.min_p = std::clamp(body["min_p"].get<float>(), 0.0f, 1.0f);
     }
+    if (body.contains("typical_p") && body["typical_p"].is_number()) {
+        const float tp = body["typical_p"].get<float>();
+        req.sampling.base.typical_p = (tp > 0.0f) ? std::min(1.0f, tp) : 1.0f;
+    }
     if (body.contains("repeat_penalty") && body["repeat_penalty"].is_number()) {
         req.sampling.base.repeat_penalty = std::max(0.1f, body["repeat_penalty"].get<float>());
+    }
+    if (body.contains("repeat_last_n") && body["repeat_last_n"].is_number_integer()) {
+        req.sampling.base.repeat_last_n = std::max<int32_t>(-1, static_cast<int32_t>(body["repeat_last_n"].get<int64_t>()));
     }
     if (body.contains("presence_penalty") && body["presence_penalty"].is_number()) {
         req.sampling.base.presence_penalty = body["presence_penalty"].get<float>();
@@ -49,8 +71,20 @@ core::Status parse_common_sampling(
     if (body.contains("frequency_penalty") && body["frequency_penalty"].is_number()) {
         req.sampling.base.frequency_penalty = body["frequency_penalty"].get<float>();
     }
+    if (body.contains("dry_multiplier") && body["dry_multiplier"].is_number()) {
+        req.sampling.dry_multiplier = std::max(0.0f, body["dry_multiplier"].get<float>());
+    }
+    if (body.contains("xtc_probability") && body["xtc_probability"].is_number()) {
+        req.sampling.xtc_probability = std::clamp(body["xtc_probability"].get<float>(), 0.0f, 1.0f);
+    }
     if (body.contains("seed") && body["seed"].is_number_integer()) {
-        req.sampling.base.rng_seed = static_cast<uint64_t>(body["seed"].get<int64_t>());
+        const int64_t sd = body["seed"].get<int64_t>();
+        if (sd >= 0) {
+            req.sampling.base.rng_seed = static_cast<uint64_t>(sd);
+            req.has_explicit_seed      = true;
+        } else {
+            req.has_explicit_seed      = false;
+        }
     }
     if (body.contains("stream") && body["stream"].is_boolean()) {
         req.stream = body["stream"].get<bool>();
@@ -285,7 +319,7 @@ core::Result<InferenceRequest> parse_openai_completions_request(
     req.protocol = ApiProtocol::OpenAiCompletions;
     req.is_chat  = false;
     req.model    = body.value("model", std::string(default_model));
-    apply_default_sampling(req.sampling, defaults);
+    apply_default_sampling(req, defaults);
 
     const auto& p = body["prompt"];
     if (p.is_string()) {
@@ -340,7 +374,7 @@ core::Result<InferenceRequest> parse_openai_chat_request(
     req.is_chat                 = true;
     req.model                   = body.value("model", std::string(default_model));
     req.reasoning_budget_tokens = defaults.reasoning_budget;
-    apply_default_sampling(req.sampling, defaults);
+    apply_default_sampling(req, defaults);
 
     nlohmann::ordered_json norm_msgs = nlohmann::ordered_json::array();
     for (const auto& m : body["messages"]) {
@@ -375,11 +409,24 @@ core::Result<InferenceRequest> parse_openai_chat_request(
 
     req.chat_input.messages              = std::move(norm_msgs);
     req.chat_input.add_generation_prompt = true;
+    req.chat_input.reasoning_mode        = defaults.reasoning;
+    req.chat_input.reasoning_preserve    = defaults.reasoning_preserve;
     req.chat_input.reasoning_effort      = body.value("reasoning_effort", defaults.reasoning_effort);
+    if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean()) {
+        req.chat_input.reasoning_mode = body["enable_thinking"].get<bool>() ? "on" : "off";
+    }
+    if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
+        const auto& ctk = body["chat_template_kwargs"];
+        if (ctk.contains("enable_thinking") && ctk["enable_thinking"].is_boolean()) {
+            req.chat_input.reasoning_mode = ctk["enable_thinking"].get<bool>() ? "on" : "off";
+        }
+    }
 
-    if (body.contains("reasoning_budget") && body["reasoning_budget"].is_number_integer() &&
-        body["reasoning_budget"].get<int64_t>() >= 0) {
-        req.reasoning_budget_tokens = static_cast<uint32_t>(body["reasoning_budget"].get<int64_t>());
+    if (body.contains("reasoning_budget") && body["reasoning_budget"].is_number_integer()) {
+        const int64_t rb = body["reasoning_budget"].get<int64_t>();
+        if (rb >= -1) {
+            req.reasoning_budget_tokens = (rb <= 0) ? 0u : static_cast<uint32_t>(rb);
+        }
     }
     if (body.contains("tools") && body["tools"].is_array()) {
         req.chat_input.tools = to_ordered(body["tools"]);
@@ -416,7 +463,7 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
     req.is_chat                 = true;
     req.model                   = body.value("model", std::string(default_model));
     req.reasoning_budget_tokens = defaults.reasoning_budget;
-    apply_default_sampling(req.sampling, defaults);
+    apply_default_sampling(req, defaults);
 
     req.max_tokens = parse_optional_max_tokens(body, {"max_tokens"}, 1u);
 
@@ -549,6 +596,8 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
 
     req.chat_input.messages              = std::move(msgs);
     req.chat_input.add_generation_prompt = true;
+    req.chat_input.reasoning_mode        = defaults.reasoning;
+    req.chat_input.reasoning_preserve    = defaults.reasoning_preserve;
     req.chat_input.reasoning_effort      = defaults.reasoning_effort;
 
     // Translate Anthropic `tools` ({name, description, input_schema})
@@ -622,7 +671,7 @@ core::Result<InferenceRequest> parse_openai_responses_request(
     req.is_chat                 = true;
     req.model                   = body.value("model", std::string(default_model));
     req.reasoning_budget_tokens = defaults.reasoning_budget;
-    apply_default_sampling(req.sampling, defaults);
+    apply_default_sampling(req, defaults);
 
     nlohmann::ordered_json msgs = nlohmann::ordered_json::array();
     if (body.contains("instructions") && body["instructions"].is_string() &&
@@ -714,6 +763,8 @@ core::Result<InferenceRequest> parse_openai_responses_request(
 
     req.chat_input.messages              = std::move(msgs);
     req.chat_input.add_generation_prompt = true;
+    req.chat_input.reasoning_mode        = defaults.reasoning;
+    req.chat_input.reasoning_preserve    = defaults.reasoning_preserve;
     req.chat_input.reasoning_effort      = defaults.reasoning_effort;
 
     if (body.contains("reasoning") && body["reasoning"].is_object()) {
@@ -1266,10 +1317,16 @@ std::string format_prometheus_metrics(const ServerMetricsSnapshot& m) {
         << "valinor_cache_disk_hits_total " << m.cache_disk_hits_total << "\n"
         << "# TYPE valinor_cache_disk_writes_bytes_total counter\n"
         << "valinor_cache_disk_writes_bytes_total " << m.cache_disk_writes_bytes_total << "\n"
+        << "# TYPE valinor_cache_disk_pinned_writes_bytes_total counter\n"
+        << "valinor_cache_disk_pinned_writes_bytes_total " << m.cache_disk_pinned_writes_bytes_total << "\n"
+        << "# TYPE valinor_cache_disk_unpinned_writes_bytes_total counter\n"
+        << "valinor_cache_disk_unpinned_writes_bytes_total " << m.cache_disk_unpinned_writes_bytes_total << "\n"
         << "# TYPE valinor_cache_disk_evictions_total counter\n"
         << "valinor_cache_disk_evictions_total " << m.cache_disk_evictions_total << "\n"
         << "# TYPE valinor_cache_disk_corrupt_skipped_total counter\n"
         << "valinor_cache_disk_corrupt_skipped_total " << m.cache_disk_corrupt_skipped_total << "\n"
+        << "# TYPE valinor_cache_disk_incompatible_skipped_total counter\n"
+        << "valinor_cache_disk_incompatible_skipped_total " << m.cache_disk_incompatible_skipped_total << "\n"
         << "# TYPE valinor_learned_prefixes_pinned gauge\n"
         << "valinor_learned_prefixes_pinned " << m.learned_prefixes_pinned << "\n"
         << "# TYPE valinor_learned_prefixes_prewarmed gauge\n"
@@ -1399,9 +1456,12 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
         {"cache_disk_budget_bytes",         m.cache_disk_budget_bytes},
         {"cache_disk_entries",              m.cache_disk_entries},
         {"cache_disk_hits_total",           m.cache_disk_hits_total},
-        {"cache_disk_writes_bytes_total",   m.cache_disk_writes_bytes_total},
-        {"cache_disk_evictions_total",      m.cache_disk_evictions_total},
-        {"cache_disk_corrupt_skipped_total", m.cache_disk_corrupt_skipped_total},
+        {"cache_disk_writes_bytes_total",          m.cache_disk_writes_bytes_total},
+        {"cache_disk_pinned_writes_bytes_total",   m.cache_disk_pinned_writes_bytes_total},
+        {"cache_disk_unpinned_writes_bytes_total", m.cache_disk_unpinned_writes_bytes_total},
+        {"cache_disk_evictions_total",             m.cache_disk_evictions_total},
+        {"cache_disk_corrupt_skipped_total",       m.cache_disk_corrupt_skipped_total},
+        {"cache_disk_incompatible_skipped_total",  m.cache_disk_incompatible_skipped_total},
         {"learned_prefixes_pinned",         m.learned_prefixes_pinned},
         {"learned_prefixes_prewarmed",      m.learned_prefixes_prewarmed},
         {"learned_prefix_hits_total",       m.learned_prefix_hits_total},

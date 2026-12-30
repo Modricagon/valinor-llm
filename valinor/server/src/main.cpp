@@ -73,6 +73,95 @@ private:
     UINT period_ms_ = 1u;
     bool active_    = false;
 };
+
+void write_stderr_raw(const char* text) noexcept {
+    if (text == nullptr) {
+        return;
+    }
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    DWORD len = 0u;
+    while (text[len] != '\0') {
+        ++len;
+    }
+    DWORD written = 0u;
+    (void)WriteFile(h, text, len, &written, nullptr);
+}
+
+void format_module_rva(void* addr, char* out, size_t out_sz) noexcept {
+    if (out == nullptr || out_sz == 0u) {
+        return;
+    }
+    out[0] = '\0';
+    HMODULE mod = nullptr;
+    if (addr != nullptr &&
+        GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            static_cast<LPCSTR>(addr),
+            &mod) &&
+        mod != nullptr) {
+        char path[MAX_PATH]{};
+        const DWORD n = GetModuleFileNameA(mod, path, MAX_PATH);
+        const char* base = path;
+        if (n > 0u) {
+            for (DWORD i = 0u; i < n; ++i) {
+                if (path[i] == '\\' || path[i] == '/') {
+                    base = path + i + 1u;
+                }
+            }
+        } else {
+            base = "<unknown>";
+        }
+        const auto rva = static_cast<unsigned long long>(
+            reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod));
+        (void)std::snprintf(out, out_sz, "%s+0x%llx", base, rva);
+    } else {
+        (void)std::snprintf(
+            out, out_sz, "0x%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addr)));
+    }
+}
+
+// Stack-only (0 heap allocations) SEH crash reporter so production crashes emit exact
+// exception code, faulting module+RVA, and stack frames to stderr before termination.
+LONG WINAPI valinor_unhandled_exception_filter(EXCEPTION_POINTERS* ep) noexcept {
+    char buf[512]{};
+    const DWORD code = (ep != nullptr && ep->ExceptionRecord != nullptr)
+                           ? ep->ExceptionRecord->ExceptionCode
+                           : 0u;
+    void* fault_addr = (ep != nullptr && ep->ExceptionRecord != nullptr)
+                           ? ep->ExceptionRecord->ExceptionAddress
+                           : nullptr;
+    char fault_loc[256]{};
+    format_module_rva(fault_addr, fault_loc, sizeof(fault_loc));
+    const auto name = core::format_win32_exception_name(static_cast<uint32_t>(code));
+    (void)std::snprintf(
+        buf,
+        sizeof(buf),
+        "\nFATAL [valinor-server] Unhandled Win32 exception: %.*s (0x%08lX) at %s | tid=%lu\n",
+        static_cast<int>(name.size()),
+        name.data(),
+        static_cast<unsigned long>(code),
+        fault_loc,
+        static_cast<unsigned long>(GetCurrentThreadId()));
+    write_stderr_raw(buf);
+
+    void* frames[32]{};
+    const USHORT n_frames = CaptureStackBackTrace(0u, 32u, frames, nullptr);
+    for (USHORT fi = 0u; fi < n_frames; ++fi) {
+        char frame_loc[256]{};
+        format_module_rva(frames[fi], frame_loc, sizeof(frame_loc));
+        (void)std::snprintf(
+            buf,
+            sizeof(buf),
+            "  #%02u %s\n",
+            static_cast<unsigned>(fi),
+            frame_loc);
+        write_stderr_raw(buf);
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 #endif
 
 volatile std::sig_atomic_t g_stop_requested = 0;
@@ -111,7 +200,28 @@ struct ServerCliOptions {
     bool                  enable_dev_reconfigure = false;
     std::optional<bool>   suffix_draft_override;
     std::optional<uint32_t> suffix_depth_override;
-    uint32_t              spec_draft_n_max      = 15u;
+    std::optional<uint32_t> spec_draft_n_max;
+    std::string           reasoning             = "auto";
+    std::string           reasoning_preserve    = "auto";
+    std::string           reasoning_effort      = "high";
+    uint32_t              reasoning_budget      = 0u;
+    float                 default_temp              = 0.7f;
+    float                 default_top_p             = 0.9f;
+    uint32_t              default_top_k             = 40u;
+    float                 default_min_p             = 0.05f;
+    float                 default_repeat_penalty    = 1.0f;
+    int32_t               default_repeat_last_n     = 64;
+    float                 default_presence_penalty  = 0.0f;
+    float                 default_frequency_penalty = 0.0f;
+    float                 default_dry_multiplier    = 0.0f;
+    float                 default_xtc_probability   = 0.0f;
+    float                 default_typical_p         = 1.0f;
+    int64_t               default_seed              = -1;
+    std::optional<bool>   disable_fusion;
+    std::optional<bool>   dense_f16;
+    std::optional<bool>   wres_fuse;
+    std::optional<bool>   moe_shadow_patch;
+    std::optional<std::string> monitor_data_dir;
     std::optional<bool>   ubatch_fit_nkv;
     std::optional<bool>   spec_skip_prefill_taps;
     std::optional<uint32_t> spec_prefill_evict;
@@ -193,7 +303,29 @@ void print_usage() {
         << "  --suffix-draft             Enable always-on zero-VRAM suffix/n-gram drafter (default: on)\n"
         << "  --no-suffix-draft          Disable zero-VRAM suffix/n-gram drafter\n"
         << "  --suffix-depth <N>         Max suffix draft continuation tokens (0 = off, default: 8)\n"
-        << "  --spec-draft-n-max <N>     Max speculative draft tree nodes (1..15, default: 15)\n"
+        << "  --spec-draft-n-max <N>     Max speculative draft tree nodes (0..15, 0=paused, default: 15)\n"
+        << "  --reasoning <mode>         Default thinking mode: auto | on | off (default: auto)\n"
+        << "  --reasoning-preserve <m>   Preserve prior thinking blocks: auto | on | off (default: auto)\n"
+        << "  --no-reasoning-preserve    Strip prior assistant thinking blocks in multi-turn history\n"
+        << "  --reasoning-effort <lvl>   Default reasoning effort: none|minimal|low|medium|high|xhigh\n"
+        << "  --reasoning-budget <N>     Default thinking token budget (0 or -1 = unrestricted)\n"
+        << "  --temp <F>                 Default sampling temperature (default: 0.7)\n"
+        << "  --top-p <F>                Default nucleus top_p (default: 0.9)\n"
+        << "  --top-k <N>                Default top_k (default: 40, 0 = off)\n"
+        << "  --min-p <F>                Default min_p (default: 0.05)\n"
+        << "  --repeat-penalty <F>       Default repeat penalty (default: 1.0)\n"
+        << "  --repeat-last-n <N>        Default repeat lookback window (-1 = full, 0 = off, default: 64)\n"
+        << "  --presence-penalty <F>     Default presence penalty (default: 0.0)\n"
+        << "  --frequency-penalty <F>    Default frequency penalty (default: 0.0)\n"
+        << "  --dry-multiplier <F>       Default DRY repetition penalty multiplier (default: 0.0)\n"
+        << "  --xtc-probability <F>      Default XTC probability (default: 0.0)\n"
+        << "  --typical-p <F>            Default locally typical sampling p (default: 1.0)\n"
+        << "  --seed <N>                 Default RNG seed (-1 = random per request, default: -1)\n"
+        << "  --disable-fusion           Disable fused decode kernel paths (live-toggleable)\n"
+        << "  --dense-f16                Force FP16 dense WMMA prefill path (live-toggleable)\n"
+        << "  --wres-fuse / --no-wres-fuse Toggle tiled-act / residual fusion (default: on)\n"
+        << "  --moe-shadow-patch         Enable MoE shadow patch toggle (live-toggleable)\n"
+        << "  --monitor-data-dir <path|none> Override Monitor telemetry/JSONL directory ('none' = in-memory)\n"
         << "  --spec-skip-prefill-taps   Skip non-tail prefill drafter taps\n"
         << "  --no-spec-skip-prefill-taps Disable skipping non-tail prefill drafter taps\n"
         << "  --spec-prefill-evict <N>   Evict drafter lease during prefills >= N tokens\n"
@@ -525,7 +657,169 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
         } else if (arg == "--spec-draft-n-max") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            if (!parse_u32(arg, *v, opts.spec_draft_n_max)) return false;
+            uint32_t parsed = 0u;
+            if (!parse_u32(arg, *v, parsed) || parsed > 15u) {
+                err = "invalid --spec-draft-n-max '" + std::string(*v) + "' (expected 0..15)";
+                return false;
+            }
+            opts.spec_draft_n_max = parsed;
+        } else if (arg == "--reasoning") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            if (*v != "auto" && *v != "on" && *v != "off") {
+                err = "invalid --reasoning '" + std::string(*v) + "' (expected auto|on|off)";
+                return false;
+            }
+            opts.reasoning = std::string(*v);
+        } else if (arg == "--reasoning-preserve") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            if (*v != "auto" && *v != "on" && *v != "off") {
+                err = "invalid --reasoning-preserve '" + std::string(*v) + "' (expected auto|on|off)";
+                return false;
+            }
+            opts.reasoning_preserve = std::string(*v);
+        } else if (arg == "--no-reasoning-preserve") {
+            opts.reasoning_preserve = "off";
+        } else if (arg == "--reasoning-effort") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            if (*v == "default" || *v == "auto") {
+                opts.reasoning_effort = "high";
+            } else if (*v == "none" || *v == "minimal" || *v == "low" ||
+                       *v == "medium" || *v == "high" || *v == "xhigh") {
+                opts.reasoning_effort = std::string(*v);
+            } else {
+                err = "invalid --reasoning-effort '" + std::string(*v) +
+                      "' (expected none|minimal|low|medium|high|xhigh|default|auto)";
+                return false;
+            }
+        } else if (arg == "--reasoning-budget") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            int64_t parsed = 0;
+            if (!parse_i64(arg, *v, parsed) || parsed < -1) {
+                err = "invalid --reasoning-budget '" + std::string(*v) + "' (expected >= -1)";
+                return false;
+            }
+            opts.reasoning_budget = (parsed <= 0) ? 0u : static_cast<uint32_t>(std::min<int64_t>(parsed, UINT32_MAX));
+        } else if (arg == "--temp") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            double d = 0.0;
+            if (!parse_f64(arg, *v, d) || d < 0.0) {
+                err = "invalid --temp '" + std::string(*v) + "' (expected >= 0)";
+                return false;
+            }
+            opts.default_temp = static_cast<float>(d);
+        } else if (arg == "--top-p") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            double d = 0.0;
+            if (!parse_f64(arg, *v, d) || d <= 0.0 || d > 1.0) {
+                err = "invalid --top-p '" + std::string(*v) + "' (expected (0, 1])";
+                return false;
+            }
+            opts.default_top_p = static_cast<float>(d);
+        } else if (arg == "--top-k") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            if (!parse_u32(arg, *v, opts.default_top_k)) return false;
+        } else if (arg == "--min-p") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            double d = 0.0;
+            if (!parse_f64(arg, *v, d) || d < 0.0 || d > 1.0) {
+                err = "invalid --min-p '" + std::string(*v) + "' (expected [0, 1])";
+                return false;
+            }
+            opts.default_min_p = static_cast<float>(d);
+        } else if (arg == "--repeat-penalty") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            double d = 0.0;
+            if (!parse_f64(arg, *v, d) || d <= 0.0) {
+                err = "invalid --repeat-penalty '" + std::string(*v) + "' (expected > 0)";
+                return false;
+            }
+            opts.default_repeat_penalty = static_cast<float>(d);
+        } else if (arg == "--repeat-last-n") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            int parsed = 0;
+            if (!parse_i32(arg, *v, parsed) || parsed < -1) {
+                err = "invalid --repeat-last-n '" + std::string(*v) + "' (expected >= -1)";
+                return false;
+            }
+            opts.default_repeat_last_n = parsed;
+        } else if (arg == "--presence-penalty") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            double d = 0.0;
+            if (!parse_f64(arg, *v, d)) return false;
+            opts.default_presence_penalty = static_cast<float>(d);
+        } else if (arg == "--frequency-penalty") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            double d = 0.0;
+            if (!parse_f64(arg, *v, d)) return false;
+            opts.default_frequency_penalty = static_cast<float>(d);
+        } else if (arg == "--dry-multiplier") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            double d = 0.0;
+            if (!parse_f64(arg, *v, d) || d < 0.0) {
+                err = "invalid --dry-multiplier '" + std::string(*v) + "' (expected >= 0)";
+                return false;
+            }
+            opts.default_dry_multiplier = static_cast<float>(d);
+        } else if (arg == "--xtc-probability") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            double d = 0.0;
+            if (!parse_f64(arg, *v, d) || d < 0.0 || d > 1.0) {
+                err = "invalid --xtc-probability '" + std::string(*v) + "' (expected [0, 1])";
+                return false;
+            }
+            opts.default_xtc_probability = static_cast<float>(d);
+        } else if (arg == "--typical-p" || arg == "--typical") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            double d = 0.0;
+            if (!parse_f64(arg, *v, d) || d <= 0.0 || d > 1.0) {
+                err = "invalid --typical-p '" + std::string(*v) + "' (expected (0, 1])";
+                return false;
+            }
+            opts.default_typical_p = static_cast<float>(d);
+        } else if (arg == "--seed") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            int64_t parsed = -1;
+            if (!parse_i64(arg, *v, parsed) || parsed < -1) {
+                err = "invalid --seed '" + std::string(*v) + "' (expected >= -1)";
+                return false;
+            }
+            opts.default_seed = parsed;
+        } else if (arg == "--disable-fusion") {
+            opts.disable_fusion = true;
+        } else if (arg == "--no-disable-fusion") {
+            opts.disable_fusion = false;
+        } else if (arg == "--dense-f16") {
+            opts.dense_f16 = true;
+        } else if (arg == "--no-dense-f16") {
+            opts.dense_f16 = false;
+        } else if (arg == "--wres-fuse") {
+            opts.wres_fuse = true;
+        } else if (arg == "--no-wres-fuse") {
+            opts.wres_fuse = false;
+        } else if (arg == "--moe-shadow-patch") {
+            opts.moe_shadow_patch = true;
+        } else if (arg == "--no-moe-shadow-patch") {
+            opts.moe_shadow_patch = false;
+        } else if (arg == "--monitor-data-dir") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.monitor_data_dir = std::string(*v);
         } else if (arg == "--spec-skip-prefill-taps") {
             opts.spec_skip_prefill_taps = true;
         } else if (arg == "--no-spec-skip-prefill-taps") {
@@ -1013,7 +1307,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     }
     float                    resolved_tree_alpha         = 0.7f;
     float                    resolved_tree_min_p         = 0.02f;
-    uint32_t                 resolved_draft_n_max        = base_opts.spec_draft_n_max;
+    uint32_t                 resolved_draft_n_max        = base_opts.spec_draft_n_max.value_or(15u);
     uint32_t                 resolved_tp                 = spec.tp.value_or(base_opts.tp_world_size.value_or(0u));
     bool                     resolved_suffix_draft       = base_opts.suffix_draft_override.value_or(true);
     uint32_t                 resolved_suffix_depth       = base_opts.suffix_depth_override.value_or(8u);
@@ -1143,7 +1437,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                 }
                 resolved_tree_alpha = static_cast<float>(plan.tree_alpha);
                 resolved_tree_min_p = static_cast<float>(plan.tree_min_p);
-                if (plan.draft_n_max > 0) {
+                if (!base_opts.spec_draft_n_max.has_value() && plan.draft_n_max > 0) {
                     resolved_draft_n_max = static_cast<uint32_t>(plan.draft_n_max);
                 }
                 if (!base_opts.suffix_draft_override.has_value()) {
@@ -1721,6 +2015,11 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    ULONG stack_guarantee = 65536u;
+    (void)SetThreadStackGuarantee(&stack_guarantee);
+    (void)SetUnhandledExceptionFilter(valinor_unhandled_exception_filter);
+#endif
     // Issue #2 (server half): force unbuffered stdout/stderr so piped launchers and redirected
     // log files receive [valinor-server] listening=http://... and every status line immediately.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1779,7 +2078,7 @@ int main(int argc, char** argv) {
     }
 
     LoadedBundleMeta init_meta{};
-    init_meta.resolved_draft_n_max    = opts.spec_draft_n_max;
+    init_meta.resolved_draft_n_max    = opts.spec_draft_n_max.value_or(15u);
     init_meta.resolved_suffix_draft   = opts.suffix_draft_override.value_or(true);
     init_meta.resolved_parallel       = opts.parallel_slots.value_or(1u);
     init_meta.resolved_cache_ram_mib  = opts.cache_ram_mib.value_or(
@@ -1822,19 +2121,39 @@ int main(int argc, char** argv) {
 
     // 5. Configure RuntimeConfigStore, ApiKeyStore, SystemHealthGuard, ServerScheduler & ValinorHttpServer
     server::RuntimeConfigSnapshot rcfg{};
-    rcfg.dev_reconfigure_enabled = opts.enable_dev_reconfigure;
-    rcfg.no_graphs               = opts.no_graphs;
-    rcfg.draft_n_max             = std::clamp<uint32_t>(init_meta.resolved_draft_n_max, 1u, 15u);
-    rcfg.tree_alpha              = init_meta.resolved_tree_alpha;
-    rcfg.tree_min_p              = init_meta.resolved_tree_min_p;
-    rcfg.decode_deadline_ms      = resolved_decode_deadline_ms;
-    rcfg.loop_count              = init_bundle.runner
-                                       ? std::max<uint32_t>(1u, init_bundle.runner->spec().loop_config.loop_count)
-                                       : std::max<uint32_t>(1u, opts.loop_count.value_or(1u));
-    rcfg.idle_unload_sec         = opts.idle_unload_sec;
-    rcfg.auto_reload_on_request  = opts.auto_reload_on_request;
-    rcfg.enable_prompt_cache     = opts.cache_prompt;
-    rcfg.profile_roofline        = opts.profile_roofline;
+    rcfg.dev_reconfigure_enabled   = opts.enable_dev_reconfigure;
+    rcfg.no_graphs                 = opts.no_graphs;
+    rcfg.draft_n_max               = std::min<uint32_t>(init_meta.resolved_draft_n_max, 15u);
+    rcfg.tree_alpha                = init_meta.resolved_tree_alpha;
+    rcfg.tree_min_p                = init_meta.resolved_tree_min_p;
+    rcfg.decode_deadline_ms        = resolved_decode_deadline_ms;
+    rcfg.loop_count                = init_bundle.runner
+                                         ? std::max<uint32_t>(1u, init_bundle.runner->spec().loop_config.loop_count)
+                                         : std::max<uint32_t>(1u, opts.loop_count.value_or(1u));
+    rcfg.idle_unload_sec           = opts.idle_unload_sec;
+    rcfg.auto_reload_on_request    = opts.auto_reload_on_request;
+    rcfg.enable_prompt_cache       = opts.cache_prompt;
+    rcfg.profile_roofline          = opts.profile_roofline;
+    rcfg.reasoning                 = opts.reasoning;
+    rcfg.reasoning_preserve        = opts.reasoning_preserve;
+    rcfg.reasoning_effort          = opts.reasoning_effort;
+    rcfg.reasoning_budget          = opts.reasoning_budget;
+    rcfg.default_temp              = opts.default_temp;
+    rcfg.default_top_p             = opts.default_top_p;
+    rcfg.default_top_k             = opts.default_top_k;
+    rcfg.default_min_p             = opts.default_min_p;
+    rcfg.default_repeat_penalty    = opts.default_repeat_penalty;
+    rcfg.default_repeat_last_n     = opts.default_repeat_last_n;
+    rcfg.default_presence_penalty  = opts.default_presence_penalty;
+    rcfg.default_frequency_penalty = opts.default_frequency_penalty;
+    rcfg.default_dry_multiplier    = opts.default_dry_multiplier;
+    rcfg.default_xtc_probability   = opts.default_xtc_probability;
+    rcfg.default_typical_p         = opts.default_typical_p;
+    rcfg.default_seed              = opts.default_seed;
+    rcfg.disable_fusion            = opts.disable_fusion.value_or(env.get_bool("VALINOR_DISABLE_FUSION", false));
+    rcfg.dense_f16                 = opts.dense_f16.value_or(env.get_bool("VALINOR_DENSE_F16", false));
+    rcfg.wres_fuse                 = opts.wres_fuse.value_or(env.get_bool("VALINOR_WRES_FUSE", true));
+    rcfg.moe_shadow_patch          = opts.moe_shadow_patch.value_or(env.get_bool("VALINOR_MOE_SHADOW_PATCH", false));
     server::RuntimeConfigStore runtime_store(rcfg);
 
     server::ApiKeyStore api_keys;
@@ -1930,13 +2249,27 @@ int main(int argc, char** argv) {
     scfg.auto_reload_on_request = opts.auto_reload_on_request;
 
     // Classic Monitor Telemetry & Request History Store (shared by scheduler & HTTP server)
+    // CAT4-06: Honor --monitor-data-dir, VALINOR_MONITOR_DATA_DIR, AND --config-dir isolation
+    // so isolated test/benchmark servers NEVER pollute the user's live requests.jsonl!
     server::MonitorStoreConfig mcfg{};
     {
-        const auto env_mon = env.get("VALINOR_MONITOR_DATA_DIR");
-        if (env_mon.has_value() && (*env_mon == "none" || *env_mon == "off" || *env_mon == "memory")) {
-            mcfg.data_dir.clear();
-        } else if (env_mon.has_value() && !env_mon->empty()) {
-            mcfg.data_dir = std::filesystem::path(*env_mon);
+        auto is_mem_only = [](std::string_view v) {
+            return v == "none" || v == "off" || v == "memory";
+        };
+        if (opts.monitor_data_dir.has_value()) {
+            if (is_mem_only(*opts.monitor_data_dir)) {
+                mcfg.data_dir.clear();
+            } else if (!opts.monitor_data_dir->empty()) {
+                mcfg.data_dir = std::filesystem::path(*opts.monitor_data_dir);
+            }
+        } else if (const auto env_mon = env.get("VALINOR_MONITOR_DATA_DIR"); env_mon.has_value() && !env_mon->empty()) {
+            if (is_mem_only(*env_mon)) {
+                mcfg.data_dir.clear();
+            } else {
+                mcfg.data_dir = std::filesystem::path(*env_mon);
+            }
+        } else if (!opts.config_dir.empty()) {
+            mcfg.data_dir = opts.config_dir / "monitor";
         } else {
             mcfg.data_dir = core::default_data_dir(env) / "monitor";
         }

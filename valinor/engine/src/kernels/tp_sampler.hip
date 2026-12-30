@@ -1009,6 +1009,7 @@ __global__ void k_gpu_dfs_reject_sample(
     int32_t top_k_fallback,
     float top_p_fallback,
     float min_p_fallback,
+    float typical_p_fallback,
     float repeat_penalty,
     float presence_penalty,
     float frequency_penalty,
@@ -1016,6 +1017,7 @@ __global__ void k_gpu_dfs_reject_sample(
     uint64_t rng_counter_fallback) {
     __shared__ float    s_logits[256];
     __shared__ int32_t  s_ids[256];
+    __shared__ int32_t  s_idx[256];
     __shared__ float    s_probs[256];
     __shared__ float    s_pres[256];
     __shared__ float    s_wave_f[kTpWaves];
@@ -1038,6 +1040,7 @@ __global__ void k_gpu_dfs_reject_sample(
     const int32_t  top_k       = (step_params_dev != nullptr) ? step_params_dev->top_k : top_k_fallback;
     const float    top_p       = (step_params_dev != nullptr) ? step_params_dev->top_p : top_p_fallback;
     const float    min_p       = (step_params_dev != nullptr) ? step_params_dev->min_p : min_p_fallback;
+    const float    typical_p   = (step_params_dev != nullptr) ? step_params_dev->typical_p : typical_p_fallback;
     const uint64_t rng_seed    = (step_params_dev != nullptr) ? step_params_dev->rng_seed : rng_seed_fallback;
     const uint64_t rng_counter = (step_params_dev != nullptr) ? step_params_dev->rng_counter : rng_counter_fallback;
 
@@ -1149,7 +1152,7 @@ __global__ void k_gpu_dfs_reject_sample(
                                       : K;
         const bool use_exact_lse =
             !has_penalties && (temperature == 1.0f) && (top_k <= 0) &&
-            (top_p >= 1.0f) && (min_p <= 0.0f) && isfinite(row.lse);
+            (top_p >= 1.0f) && (min_p <= 0.0f) && (typical_p >= 1.0f) && isfinite(row.lse);
 
         float p_val = 0.0f;
         if (use_exact_lse) {
@@ -1199,7 +1202,40 @@ __global__ void k_gpu_dfs_reject_sample(
         }
         __syncthreads();
 
-        const uint32_t kept = s_kept;
+        uint32_t kept = s_kept;
+        if (typical_p > 0.0f && typical_p < 1.0f && kept > 1u) {
+            const float sum_t = block256_sum_det((tid < kept) ? s_probs[tid] : 0.0f, s_wave_f);
+            const float inv_t = (sum_t > 0.0f) ? (1.0f / sum_t) : 0.0f;
+            const float p_norm = (tid < kept) ? (s_probs[tid] * inv_t) : 0.0f;
+            const float h_term = (p_norm > 0.0f) ? (-p_norm * logf(p_norm)) : 0.0f;
+            const float entropy = block256_sum_det(h_term, s_wave_f);
+            s_logits[tid] = (tid < kept && p_norm > 0.0f) ? (-fabsf(-logf(p_norm) - entropy)) : -INFINITY;
+            s_idx[tid]    = (tid < kept) ? static_cast<int32_t>(tid) : INT_MAX;
+            __syncthreads();
+            bitonic_sort_256_desc(s_logits, s_idx);
+            const int32_t ord    = s_idx[tid];
+            const bool    valid  = (tid < kept && ord >= 0 && ord < 256);
+            const int32_t new_id = valid ? s_ids[ord] : INT_MAX;
+            const float   new_p  = valid ? (s_probs[ord] * inv_t) : 0.0f;
+            __syncthreads();
+            s_ids[tid]   = new_id;
+            s_probs[tid] = new_p;
+            __syncthreads();
+            if (tid == 0u) {
+                float    cum = 0.0f;
+                uint32_t m   = 0u;
+                while (m < kept) {
+                    cum += s_probs[m];
+                    ++m;
+                    if (cum >= typical_p) {
+                        break;
+                    }
+                }
+                s_kept = (m > 0u) ? m : 1u;
+            }
+            __syncthreads();
+            kept = s_kept;
+        }
         if (!use_exact_lse) {
             const float pk       = (tid < kept) ? s_probs[tid] : 0.0f;
             const float sum_kept = block256_sum_det(pk, s_wave_f);
@@ -1324,6 +1360,7 @@ __global__ void k_gpu_batch_sample(
     uint32_t B) {
     __shared__ float    s_logits[256];
     __shared__ int32_t  s_ids[256];
+    __shared__ int32_t  s_idx[256];
     __shared__ float    s_probs[256];
     __shared__ float    s_wave_f[kTpWaves];
     __shared__ int32_t  s_wave_i[kTpWaves];
@@ -1356,6 +1393,7 @@ __global__ void k_gpu_batch_sample(
         const int32_t  top_k             = (metas != nullptr) ? metas[b].top_k : 0;
         const float    top_p             = (metas != nullptr) ? metas[b].top_p : 1.0f;
         const float    min_p             = (metas != nullptr) ? metas[b].min_p : 0.0f;
+        const float    typical_p         = (metas != nullptr) ? metas[b].typical_p : 1.0f;
         const float    repeat_penalty    = (metas != nullptr) ? metas[b].repeat_penalty : 1.0f;
         const float    frequency_penalty = (metas != nullptr) ? metas[b].frequency_penalty : 0.0f;
         const float    presence_penalty  = (metas != nullptr) ? metas[b].presence_penalty : 0.0f;
@@ -1409,7 +1447,7 @@ __global__ void k_gpu_batch_sample(
                                       : K;
         const bool use_exact_lse =
             !has_penalties && (temperature == 1.0f) && (top_k <= 0) &&
-            (top_p >= 1.0f) && (min_p <= 0.0f) && isfinite(row.lse);
+            (top_p >= 1.0f) && (min_p <= 0.0f) && (typical_p >= 1.0f) && isfinite(row.lse);
 
         float p_val = 0.0f;
         if (use_exact_lse) {
@@ -1458,7 +1496,40 @@ __global__ void k_gpu_batch_sample(
         }
         __syncthreads();
 
-        const uint32_t kept = s_kept;
+        uint32_t kept = s_kept;
+        if (typical_p > 0.0f && typical_p < 1.0f && kept > 1u) {
+            const float sum_t = block256_sum_det((tid < kept) ? s_probs[tid] : 0.0f, s_wave_f);
+            const float inv_t = (sum_t > 0.0f) ? (1.0f / sum_t) : 0.0f;
+            const float p_norm = (tid < kept) ? (s_probs[tid] * inv_t) : 0.0f;
+            const float h_term = (p_norm > 0.0f) ? (-p_norm * logf(p_norm)) : 0.0f;
+            const float entropy = block256_sum_det(h_term, s_wave_f);
+            s_logits[tid] = (tid < kept && p_norm > 0.0f) ? (-fabsf(-logf(p_norm) - entropy)) : -INFINITY;
+            s_idx[tid]    = (tid < kept) ? static_cast<int32_t>(tid) : INT_MAX;
+            __syncthreads();
+            bitonic_sort_256_desc(s_logits, s_idx);
+            const int32_t ord    = s_idx[tid];
+            const bool    valid  = (tid < kept && ord >= 0 && ord < 256);
+            const int32_t new_id = valid ? s_ids[ord] : INT_MAX;
+            const float   new_p  = valid ? (s_probs[ord] * inv_t) : 0.0f;
+            __syncthreads();
+            s_ids[tid]   = new_id;
+            s_probs[tid] = new_p;
+            __syncthreads();
+            if (tid == 0u) {
+                float    cum = 0.0f;
+                uint32_t m   = 0u;
+                while (m < kept) {
+                    cum += s_probs[m];
+                    ++m;
+                    if (cum >= typical_p) {
+                        break;
+                    }
+                }
+                s_kept = (m > 0u) ? m : 1u;
+            }
+            __syncthreads();
+            kept = s_kept;
+        }
         if (!use_exact_lse) {
             const float pk       = (tid < kept) ? s_probs[tid] : 0.0f;
             const float sum_kept = block256_sum_det(pk, s_wave_f);
@@ -1765,6 +1836,7 @@ core::Status hip_launch_gpu_dfs_reject_sample(
         params.top_k,
         params.top_p,
         params.min_p,
+        params.typical_p,
         params.repeat_penalty,
         params.presence_penalty,
         params.frequency_penalty,

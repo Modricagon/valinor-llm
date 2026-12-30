@@ -271,10 +271,17 @@ std::string unescape_xml_entities(std::string_view input) {
 }
 
 StreamingOutputParser::StreamingOutputParser(OutputParserConfig cfg) noexcept
-    : cfg_(cfg) {}
+    : cfg_(cfg) {
+    if (cfg_.format == ParserFormat::MuseAtem && cfg_.start_in_user_body) {
+        atem_state_     = AtemState::InBody;
+        atem_recipient_ = AtemRecipient::User;
+    }
+}
 
 void StreamingOutputParser::reset() noexcept {
-    atem_state_                = AtemState::ExpectHeader;
+    atem_state_                = (cfg_.format == ParserFormat::MuseAtem && cfg_.start_in_user_body)
+                                     ? AtemState::InBody
+                                     : AtemState::ExpectHeader;
     atem_recipient_            = AtemRecipient::User;
     atem_buf_.clear();
     atem_tool_name_.clear();

@@ -628,7 +628,7 @@ void MonitorStore::record_request(CompletedRequestRecord rec) {
                 }
             }
             pending_prefill_pulse_ = std::max(pending_prefill_pulse_, prefill_tps);
-            ++hist_seq_;
+            ++hist_rev_;
         }
     }
     append_record_disk_locked(rec);
@@ -708,33 +708,43 @@ void MonitorStore::advance_history_locked(double now_s, const ServerMetricsSnaps
     last_hist_sec_ = sec;
 }
 
-void MonitorStore::refresh_hw_locked(double now_s) {
-    if (!settings_.hardware) {
-        return;
+void MonitorStore::refresh_hw_if_due(double now_s) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!settings_.hardware || hw_probe_in_flight_) {
+            return;
+        }
+        if (last_hw_poll_s_ >= 0.0 && (now_s - last_hw_poll_s_) < settings_.hardware_s) {
+            return;
+        }
+        hw_probe_in_flight_ = true;
+        last_hw_poll_s_     = now_s;
     }
-    if (last_hw_poll_s_ >= 0.0 && (now_s - last_hw_poll_s_) < settings_.hardware_s) {
-        return;
-    }
-    last_hw_poll_s_ = now_s;
+
+    // Run OS DXGI/D3DKMT/sysfs probe OUTSIDE mu_ so request recording and snapshots never block (F-MEM-02)!
     core::RealEnvProvider real_env;
     const core::IEnvProvider& env = (cfg_.env != nullptr) ? *cfg_.env : real_env;
+    core::Result<core::HardwareSnapshot> probed =
+        core::Status::Error(core::ErrorCode::InternalError, "probe uninitialized");
     if (cfg_.hw_probe != nullptr) {
-        if (auto r = cfg_.hw_probe->probe(env); r.ok()) {
-            last_hw_ = std::move(r.value());
-        }
+        probed = cfg_.hw_probe->probe(env);
     } else {
         core::RealHwProbe real_probe;
-        if (auto r = real_probe.probe(env); r.ok()) {
-            last_hw_ = std::move(r.value());
-        }
+        probed = real_probe.probe(env);
     }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    if (probed.ok()) {
+        last_hw_ = std::move(probed.value());
+    }
+    hw_probe_in_flight_ = false;
 }
 
 void MonitorStore::tick_sample(const ServerMetricsSnapshot& snap) {
-    std::lock_guard<std::mutex> lk(mu_);
     const double now_s = now_unix_s();
+    refresh_hw_if_due(now_s);
+    std::lock_guard<std::mutex> lk(mu_);
     advance_history_locked(now_s, snap);
-    refresh_hw_locked(now_s);
 }
 
 std::string MonitorStore::lookup_client_name_locked(const std::string& ip) const {
@@ -793,6 +803,7 @@ nlohmann::json MonitorStore::build_hardware_json_locked(const ServerMetricsSnaps
     }
     nlohmann::json gpus = nlohmann::json::array();
     if (!last_hw_.gpus.empty()) {
+        size_t gpu_idx = 0u;
         for (size_t i = 0u; i < last_hw_.gpus.size(); ++i) {
             const auto& g = last_hw_.gpus[i];
             if (!g.is_discrete && !g.is_unified && last_hw_.gpus.size() > 1u) {
@@ -801,25 +812,29 @@ nlohmann::json MonitorStore::build_hardware_json_locked(const ServerMetricsSnaps
             const uint64_t total_b = g.vram_total_mib * 1024ull * 1024ull;
             const uint64_t used_b  = g.vram_used_mib * 1024ull * 1024ull;
             gpus.push_back(nlohmann::json{
-                {"label",      "GPU" + std::to_string(i)},
-                {"name",       g.name.empty() ? std::string("AMD GPU") : g.name},
-                {"pci",        g.pci_bus_id},
-                {"vram_used",  used_b},
-                {"vram_total", total_b},
-                {"temp_edge",  snap.temp_available ? nlohmann::json(round_nd(snap.max_temp_c, 1)) : nlohmann::json(nullptr)},
-                {"busy_pct",   snap.active_slots > 0u ? nlohmann::json(100) : nlohmann::json(0)},
+                {"label",                "GPU" + std::to_string(gpu_idx++)},
+                {"name",                 g.name.empty() ? std::string("AMD GPU") : g.name},
+                {"pci",                  g.pci_bus_id},
+                {"vram_used",            used_b},
+                {"vram_total",           total_b},
+                {"local_vram_used_mib",  g.vram_used_mib},
+                {"local_vram_total_mib", g.vram_total_mib},
+                {"temp_edge",            snap.temp_available ? nlohmann::json(round_nd(snap.max_temp_c, 1)) : nlohmann::json(nullptr)},
+                {"busy_pct",             snap.active_slots > 0u ? nlohmann::json(100) : nlohmann::json(0)},
             });
         }
     } else if (snap.vram_total_bytes > 0u || snap.os_vram_total_bytes > 0u) {
         const uint64_t v_tot = (snap.os_vram_total_bytes > 0u) ? snap.os_vram_total_bytes : snap.vram_total_bytes;
         const uint64_t v_use = (snap.os_vram_used_bytes > 0u) ? snap.os_vram_used_bytes : snap.vram_used_bytes;
         gpus.push_back(nlohmann::json{
-            {"label",      "GPU0"},
-            {"name",       "Valinor GPU"},
-            {"vram_used",  v_use},
-            {"vram_total", v_tot},
-            {"temp_edge",  snap.temp_available ? nlohmann::json(round_nd(snap.max_temp_c, 1)) : nlohmann::json(nullptr)},
-            {"busy_pct",   snap.active_slots > 0u ? nlohmann::json(100) : nlohmann::json(0)},
+            {"label",                "GPU0"},
+            {"name",                 "Valinor GPU"},
+            {"vram_used",            v_use},
+            {"vram_total",           v_tot},
+            {"local_vram_used_mib",  v_use / (1024ull * 1024ull)},
+            {"local_vram_total_mib", v_tot / (1024ull * 1024ull)},
+            {"temp_edge",            snap.temp_available ? nlohmann::json(round_nd(snap.max_temp_c, 1)) : nlohmann::json(nullptr)},
+            {"busy_pct",             snap.active_slots > 0u ? nlohmann::json(100) : nlohmann::json(0)},
         });
     }
 
@@ -846,10 +861,10 @@ nlohmann::json MonitorStore::build_hardware_json_locked(const ServerMetricsSnaps
 nlohmann::json MonitorStore::build_snapshot(
     const ServerMetricsSnapshot& snap,
     bool include_history) {
-    std::lock_guard<std::mutex> lk(mu_);
     const double now_s = now_unix_s();
+    refresh_hw_if_due(now_s);
+    std::lock_guard<std::mutex> lk(mu_);
     advance_history_locked(now_s, snap);
-    refresh_hw_locked(now_s);
 
     nlohmann::json out = format_snapshot_json(snap);
 
@@ -902,12 +917,36 @@ nlohmann::json MonitorStore::build_snapshot(
         : (snap.world_size >= 2u ? ("TP=" + std::to_string(snap.world_size)) : std::string("1x GPU"));
 
     nlohmann::json mem_map = nlohmann::json::object();
-    if (snap.vram_total_bytes > 0u || snap.os_vram_total_bytes > 0u) {
+    uint64_t max_gpu_local_vram_used_mib = 0u;
+    if (settings_.hardware && !last_hw_.gpus.empty()) {
+        size_t gpu_idx = 0u;
+        for (size_t i = 0u; i < last_hw_.gpus.size(); ++i) {
+            const auto& g = last_hw_.gpus[i];
+            if (!g.is_discrete && !g.is_unified && last_hw_.gpus.size() > 1u) {
+                continue;
+            }
+            const uint64_t tot_b  = g.vram_total_mib * 1024ull * 1024ull;
+            const uint64_t used_b = g.vram_used_mib * 1024ull * 1024ull;
+            max_gpu_local_vram_used_mib = std::max<uint64_t>(max_gpu_local_vram_used_mib, g.vram_used_mib);
+            mem_map["GPU" + std::to_string(gpu_idx++)] = nlohmann::json{
+                {"device_total",         tot_b},
+                {"device_free",          tot_b > used_b ? (tot_b - used_b) : 0u},
+                {"local_vram_used_mib",  g.vram_used_mib},
+                {"local_vram_total_mib", g.vram_total_mib},
+            };
+        }
+    }
+    if (mem_map.empty() && (snap.vram_total_bytes > 0u || snap.os_vram_total_bytes > 0u)) {
         const uint64_t tot_b  = (snap.os_vram_total_bytes > 0u) ? snap.os_vram_total_bytes : snap.vram_total_bytes;
         const uint64_t used_b = (snap.os_vram_used_bytes > 0u) ? snap.os_vram_used_bytes : snap.vram_used_bytes;
+        const uint64_t used_m = used_b / (1024ull * 1024ull);
+        const uint64_t tot_m  = tot_b / (1024ull * 1024ull);
+        max_gpu_local_vram_used_mib = used_m;
         mem_map["GPU0"] = nlohmann::json{
-            {"device_total", tot_b},
-            {"device_free",  tot_b > used_b ? (tot_b - used_b) : 0u},
+            {"device_total",         tot_b},
+            {"device_free",          tot_b > used_b ? (tot_b - used_b) : 0u},
+            {"local_vram_used_mib",  used_m},
+            {"local_vram_total_mib", tot_m},
         };
     }
 
@@ -948,8 +987,20 @@ nlohmann::json MonitorStore::build_snapshot(
             {"used_bytes",      0},
             {"has_moe",         false},
         }},
-        {"memory",               std::move(mem_map)},
-        {"host_available_bytes", host_avail_b > 0u ? nlohmann::json(host_avail_b) : nlohmann::json(nullptr)},
+        {"memory",                      std::move(mem_map)},
+        {"max_gpu_local_vram_used_mib", max_gpu_local_vram_used_mib},
+        {"host_available_bytes",        host_avail_b > 0u ? nlohmann::json(host_avail_b) : nlohmann::json(nullptr)},
+        {"cache", {
+            {"ram_used_bytes",                       snap.cache_ram_used_bytes},
+            {"disk_used_bytes",                      snap.cache_disk_used_bytes},
+            {"ram_entries",                          snap.cache_ram_entries},
+            {"disk_entries",                         snap.cache_disk_entries},
+            {"cache_disk_writes_bytes_total",        snap.cache_disk_writes_bytes_total},
+            {"cache_disk_pinned_writes_bytes_total", snap.cache_disk_pinned_writes_bytes_total},
+            {"cache_disk_unpinned_writes_bytes_total", snap.cache_disk_unpinned_writes_bytes_total},
+            {"cache_disk_corrupt_skipped_total",     snap.cache_disk_corrupt_skipped_total},
+            {"cache_disk_incompatible_skipped_total", snap.cache_disk_incompatible_skipped_total},
+        }},
         {"prompt_cache", {
             {"parked",    snap.cache_ram_entries + snap.cache_disk_entries},
             {"tokens",    snap.cached_tokens_total},
@@ -983,13 +1034,20 @@ nlohmann::json MonitorStore::build_snapshot(
         {"tokens_used",  kv_used_tokens},
     };
     out["cache"] = nlohmann::json{
-        {"ram_used_bytes",  snap.cache_ram_used_bytes},
-        {"disk_used_bytes", snap.cache_disk_used_bytes},
-        {"ram_entries",     snap.cache_ram_entries},
-        {"disk_entries",    snap.cache_disk_entries},
+        {"ram_used_bytes",                       snap.cache_ram_used_bytes},
+        {"disk_used_bytes",                      snap.cache_disk_used_bytes},
+        {"ram_entries",                          snap.cache_ram_entries},
+        {"disk_entries",                         snap.cache_disk_entries},
+        {"disk_writes_bytes_total",              snap.cache_disk_writes_bytes_total},
+        {"disk_pinned_writes_bytes_total",       snap.cache_disk_pinned_writes_bytes_total},
+        {"disk_unpinned_writes_bytes_total",     snap.cache_disk_unpinned_writes_bytes_total},
+        {"disk_corrupt_skipped_total",           snap.cache_disk_corrupt_skipped_total},
+        {"disk_incompatible_skipped_total",      snap.cache_disk_incompatible_skipped_total},
     };
+    out["max_gpu_local_vram_used_mib"] = max_gpu_local_vram_used_mib;
     out["summary"]  = compute_summary_locked(pid_);
     out["hist_seq"] = hist_seq_;
+    out["hist_rev"] = hist_rev_;
     out["window"]   = window_s_;
     out["sample"]   = nlohmann::json{
         {"prefill", hist_prefill_.empty() ? 0.0 : hist_prefill_.back()},

@@ -68,6 +68,8 @@ class _HardeningMockConfig:
         self.inject_drop_prefix_continuity_turn2 = False
         self.inject_ssd_write_storm_files = 0  # write N unpinned .valkv files during Turns 2..5
         self.inject_one_pinned_promotion = False  # healthy single pinned promotion on Turn 2
+        self.inject_async_pinned_promotion_turn2_to_turn3 = False  # CAT5-H1: pin Turn 2, .valkv lands Turn 3
+        self.inject_skip_learned_prefixes_write = False  # CAT5-H1: pin > 0 with missing learned-prefixes.json
         self.inject_ram_reupload_hits = 0
         self.inject_warm_ttft_stall_s = 0.0
         self.inject_pretty_learned_prefixes = False
@@ -88,6 +90,8 @@ class _HardeningMockConfig:
         self.hermes_turn_counter = 0
         self.cache_ram_hits_total = 0
         self.cache_disk_writes_bytes_total = 0
+        self.cache_disk_pinned_writes_bytes_total = 0
+        self.cache_disk_unpinned_writes_bytes_total = 0
         self.cache_disk_entries = 0
         self.learned_prefixes_pinned = 0
         self.learned_prefix_hits_total = 0
@@ -215,6 +219,10 @@ class _HardeningMockHandler(http.server.BaseHTTPRequestHandler):
                     f"valinor_cache_ram_hits_total {cfg.cache_ram_hits_total}",
                     "# TYPE valinor_cache_disk_writes_bytes_total counter",
                     f"valinor_cache_disk_writes_bytes_total {cfg.cache_disk_writes_bytes_total}",
+                    "# TYPE valinor_cache_disk_pinned_writes_bytes_total counter",
+                    f"valinor_cache_disk_pinned_writes_bytes_total {cfg.cache_disk_pinned_writes_bytes_total}",
+                    "# TYPE valinor_cache_disk_unpinned_writes_bytes_total counter",
+                    f"valinor_cache_disk_unpinned_writes_bytes_total {cfg.cache_disk_unpinned_writes_bytes_total}",
                     "# TYPE valinor_cache_disk_entries gauge",
                     f"valinor_cache_disk_entries {cfg.cache_disk_entries}",
                     "# TYPE valinor_learned_prefixes_pinned gauge",
@@ -293,7 +301,7 @@ class _HardeningMockHandler(http.server.BaseHTTPRequestHandler):
                     "model": cfg.model_id,
                     "arch": cfg.arch,
                     "world_size": cfg.world_size,
-                    "server": {"status": "up", "model": cfg.model_id, "n_ctx": cfg.max_model_len},
+                    "server": {"status": "up", "model": cfg.model_id, "n_ctx": cfg.max_model_len, "n_parallel": cfg.slot_count},
                     "context": {"n_ctx": cfg.max_model_len, "used": 256},
                     "active_draft_n_max": cfg.active_draft_n_max,
                     "kv_blocks_total": 4096,
@@ -307,12 +315,19 @@ class _HardeningMockHandler(http.server.BaseHTTPRequestHandler):
                     "dxgi_local_budget_mib": cfg.vram_total_mib,
                     "cache_ram_hits_total": cfg.cache_ram_hits_total,
                     "cache_disk_writes_bytes_total": cfg.cache_disk_writes_bytes_total,
+                    "cache_disk_pinned_writes_bytes_total": cfg.cache_disk_pinned_writes_bytes_total,
+                    "cache_disk_unpinned_writes_bytes_total": cfg.cache_disk_unpinned_writes_bytes_total,
                     "cache_disk_entries": cfg.cache_disk_entries,
                     "learned_prefixes_pinned": cfg.learned_prefixes_pinned,
                     "learned_prefix_hits_total": cfg.learned_prefix_hits_total,
                     "slots": [{"slot_id": i, "state": "idle"} for i in range(cfg.slot_count)],
                     "last": last_row,
                     "metrics": {
+                        "cache": {
+                            "cache_disk_writes_bytes_total": cfg.cache_disk_writes_bytes_total,
+                            "cache_disk_pinned_writes_bytes_total": cfg.cache_disk_pinned_writes_bytes_total,
+                            "cache_disk_unpinned_writes_bytes_total": cfg.cache_disk_unpinned_writes_bytes_total,
+                        },
                         "memory": {
                             "GPU0": {
                                 "device_total": tot_b,
@@ -410,14 +425,36 @@ class _HardeningMockHandler(http.server.BaseHTTPRequestHandler):
                     cfg.learned_prefixes_pinned += 1
                     cfg.cache_disk_entries += 1
                     cfg.cache_disk_writes_bytes_total += 4096
+                    cfg.cache_disk_pinned_writes_bytes_total += 4096
                     if cfg.cache_disk_dir is not None:
                         cfg.cache_disk_dir.mkdir(parents=True, exist_ok=True)
                         (cfg.cache_disk_dir / "pinned_sys.valkv").write_bytes(b"VALKV" + b"\x00" * 4091)
+                        if not cfg.inject_skip_learned_prefixes_write:
+                            lp_dst = cfg.learned_prefixes_path or (cfg.cache_disk_dir / "learned-prefixes.json")
+                            lp_dst.parent.mkdir(parents=True, exist_ok=True)
+                            lp_dst.write_text('{"prefixes":[{"hash":"sys","hits":2}]}', encoding="utf-8")
+
+                if cfg.inject_async_pinned_promotion_turn2_to_turn3:
+                    if turn_num == 2:
+                        cfg.learned_prefixes_pinned += 1
+                        if cfg.cache_disk_dir is not None and not cfg.inject_skip_learned_prefixes_write:
+                            cfg.cache_disk_dir.mkdir(parents=True, exist_ok=True)
+                            (cfg.cache_disk_dir / "learned-prefixes.json").write_text(
+                                '{"prefixes":[{"hash":"sys_async","hits":2}]}', encoding="utf-8"
+                            )
+                    elif turn_num == 3:
+                        cfg.cache_disk_entries += 1
+                        cfg.cache_disk_writes_bytes_total += 4096
+                        cfg.cache_disk_pinned_writes_bytes_total += 4096
+                        if cfg.cache_disk_dir is not None:
+                            cfg.cache_disk_dir.mkdir(parents=True, exist_ok=True)
+                            (cfg.cache_disk_dir / "pinned_sys_async.valkv").write_bytes(b"VALKV" + b"\x02" * 4091)
 
                 if cfg.inject_ssd_write_storm_files > 0 and (turn_num - 2) < cfg.inject_ssd_write_storm_files:
                     idx = turn_num - 1
                     cfg.cache_disk_entries += 1
                     cfg.cache_disk_writes_bytes_total += 8192
+                    cfg.cache_disk_unpinned_writes_bytes_total += 8192
                     if cfg.cache_disk_dir is not None:
                         cfg.cache_disk_dir.mkdir(parents=True, exist_ok=True)
                         (cfg.cache_disk_dir / f"active_turn_{idx}.valkv").write_bytes(b"VALKV" + b"\x01" * 8187)
@@ -1056,6 +1093,160 @@ class TestDevServerBenchHardening(unittest.TestCase):
             self.assertFalse(p4c["pass"])
             self.assertFalse(p4c["invariants"]["draft_mean_len_valid"]["pass"])
             self.assertFalse(p4c["invariants"]["request_log_completeness"]["pass"])
+
+    # 14. CAT5-H1 / CAT5-M2 regression: Turn-2 pin finishing async .valkv write on Turn 3 passes,
+    #     auto-discovers learned-prefixes.json in cache_disk_dir even when explicit path misses,
+    #     and FAILS if pinned > 0 with missing learned-prefixes.json!
+    def test_cat5_h1_async_pin_turn2_to_turn3_and_missing_lp_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # 14a: Async pin on Turn 2 -> .valkv lands on Turn 3 -> PASS (no false SSD-storm FAIL!)
+            async_dir = root / "async-kv"
+            async_dir.mkdir()
+            wrong_cfg_lp = root / "cfg" / "learned-prefixes.json"
+            cfg_async = _HardeningMockConfig()
+            cfg_async.cache_disk_dir = async_dir
+            cfg_async.inject_async_pinned_promotion_turn2_to_turn3 = True
+            with _MockServerCtx(cfg_async) as srv_a:
+                rc_a, rep_a = self._run_bench(
+                    self._base_argv(
+                        srv_a.url,
+                        [
+                            "--cache-disk-dir",
+                            str(async_dir),
+                            "--learned-prefixes-path",
+                            str(wrong_cfg_lp),
+                            "--skip-phase4b",
+                        ],
+                    )
+                )
+                self.assertEqual(rc_a, 0, rep_a["failures"])
+                inv_ssd = rep_a["phase4a_hermes_cache"]["invariants"]["zero_ssd_write_storm"]
+                inv_lp = rep_a["phase4a_hermes_cache"]["invariants"]["no_learned_prefixes_stall"]
+                self.assertTrue(inv_ssd["pass"])
+                self.assertEqual(inv_ssd["server_disk_unpinned_writes_bytes_delta"], 0)
+                self.assertEqual(inv_ssd["server_disk_pinned_writes_bytes_delta"], 4096)
+                self.assertTrue(inv_lp["pass"])
+                self.assertTrue(inv_lp["file_present"])
+
+            # 14b: pinned > 0 yet learned-prefixes.json missing everywhere -> MUST FAIL!
+            miss_dir = root / "miss-lp-kv"
+            miss_dir.mkdir()
+            cfg_miss = _HardeningMockConfig()
+            cfg_miss.cache_disk_dir = miss_dir
+            cfg_miss.inject_async_pinned_promotion_turn2_to_turn3 = True
+            cfg_miss.inject_skip_learned_prefixes_write = True
+            with _MockServerCtx(cfg_miss) as srv_m:
+                rc_m, rep_m = self._run_bench(
+                    self._base_argv(srv_m.url, ["--cache-disk-dir", str(miss_dir), "--skip-phase4b"])
+                )
+                self.assertEqual(rc_m, 1)
+                inv_lp_m = rep_m["phase4a_hermes_cache"]["invariants"]["no_learned_prefixes_stall"]
+                self.assertFalse(inv_lp_m["pass"])
+                self.assertFalse(inv_lp_m["file_present"])
+
+    # 15. CAT5-B3 regression: concurrency > detected_slots MUST hard-fail instead of serializing!
+    def test_cat5_b3_concurrency_exceeds_parallel_slots_fails(self) -> None:
+        cfg = _HardeningMockConfig()
+        cfg.slot_count = 1
+        with _MockServerCtx(cfg) as srv:
+            argv = [
+                "--url",
+                srv.url,
+                "--passes",
+                "1",
+                "--warmup",
+                "0",
+                "--max-tokens",
+                "12",
+                "--prefill-depths",
+                "64",
+                "--prefill-runs",
+                "1",
+                "--prefill-warmup",
+                "0",
+                "--concurrency",
+                "8",
+                "--no-phase4",
+                "--skip-phase0",
+                "--no-observer",
+            ]
+            rc, rep = self._run_bench(argv)
+            self.assertEqual(rc, 1)
+            self.assertFalse(rep["phase3_concurrency"]["passed"])
+            self.assertIn("--parallel 1", rep["phase3_concurrency"]["error"])
+            self.assertIn("concurrency 8", rep["phase3_concurrency"]["error"])
+
+    # 16. F-MEM-01 & CAT5-B2(c) unit regressions: per-GPU VRAM summary + combined BW & WMMA floor
+    def test_f_mem_01_and_cat5_b2_physics_regressions(self) -> None:
+        samples = [
+            {
+                "phase": "phase1_decode",
+                "linux_drm": {
+                    "vram_used_mib": 12299.0,
+                    "vram_total_mib": 20464.0,
+                    "aggregate_vram_used_mib": 24398.0,
+                    "aggregate_vram_total_mib": 40928.0,
+                    "gpu_count": 2.0,
+                    "max_temp_c": 68.0,
+                },
+                "snapshot": {"os_vram_total_mib": 20464.0, "os_vram_used_mib": 12299.0},
+            }
+        ]
+        os_sum = dsb.summarize_os_vram_samples(
+            samples=samples,
+            platform_name="linux",
+            observer_method="linux_drm_sysfs + snapshot",
+            server_pid=None,
+            check_wddm_spill=False,
+        )
+        self.assertEqual(os_sum["peak_local_mib"], 12299.0)
+        self.assertEqual(os_sum["peak_aggregate_vram_mib"], 24398.0)
+        self.assertGreater(os_sum["local_headroom_mib"], 8000.0)
+
+        snap_2x = {
+            "gpus": [
+                {"label": "GPU0", "vram_used": 12099 * 1024 * 1024},
+                {"label": "GPU1", "vram_used": 12299 * 1024 * 1024},
+            ]
+        }
+        v_mib, v_src = dsb.extract_actual_vram_mib(snap_2x)
+        self.assertAlmostEqual(v_mib or 0.0, 12299.0, places=1)
+        self.assertEqual(v_src, "max(gpus[].vram_used)")
+
+        f_fpt, swa_fpt = dsb.estimate_attn_flops_per_kv_tok("muse-glimmer", spec_tokens=16)
+        curve_ok = [
+            {"target_kv_tokens": 512, "kv_tokens": 512, "skipped": False, "ok": True, "step_p50_ms": 20.0},
+            {"target_kv_tokens": 48000, "kv_tokens": 48000, "skipped": False, "ok": True, "step_p50_ms": 22.0},
+        ]
+        ev_ok = dsb.evaluate_long_ctx_decode_scaling(
+            curve=curve_ok,
+            calibrated_read_gbps=1565.0,
+            kv_bytes_per_tok=14592.0,
+            swa_ramp_bytes_per_tok=0.0,
+            peak_wmma_tflops=174.18,
+            attn_flops_per_kv_tok=f_fpt,
+            swa_ramp_flops_per_kv_tok=swa_fpt,
+        )
+        self.assertTrue(ev_ok["pass"])
+        self.assertGreater(ev_ok["physical_attn_compute_ms"], 0.9)
+        self.assertGreater(ev_ok["physical_floor_ms"], ev_ok["physical_kv_read_ms"])
+
+        curve_bad = [
+            {"target_kv_tokens": 512, "kv_tokens": 512, "skipped": False, "ok": True, "step_p50_ms": 20.48},
+            {"target_kv_tokens": 48000, "kv_tokens": 48000, "skipped": False, "ok": True, "step_p50_ms": 24.39},
+        ]
+        ev_bad = dsb.evaluate_long_ctx_decode_scaling(
+            curve=curve_bad,
+            calibrated_read_gbps=1565.0,
+            kv_bytes_per_tok=14592.0,
+            swa_ramp_bytes_per_tok=0.0,
+            peak_wmma_tflops=174.18,
+            attn_flops_per_kv_tok=f_fpt,
+            swa_ramp_flops_per_kv_tok=swa_fpt,
+        )
+        self.assertFalse(ev_bad["pass"])
 
 
 if __name__ == "__main__":

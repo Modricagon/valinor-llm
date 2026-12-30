@@ -1,6 +1,7 @@
 #include <doctest.h>
 
 #include "valinor/core/autopilot.hpp"
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/core/fault_injector.hpp"
 #include "valinor/core/sha256.hpp"
 #include "valinor/core/sys_interfaces.hpp"
@@ -652,6 +653,9 @@ TEST_CASE("WP1B.4 Tier 3 DiskKvCacheStore: 15% Free-Disk Clamp, Async Write/Flus
         REQUIRE(store.flush(5000u));
         CHECK(store.entry_count() == 2u);
         CHECK(store.writes_bytes_total() >= one_file_b * 2u);
+        CHECK(store.pinned_writes_bytes_total() >= one_file_b);
+        CHECK(store.unpinned_writes_bytes_total() >= one_file_b);
+        CHECK(store.writes_bytes_total() == store.pinned_writes_bytes_total() + store.unpinned_writes_bytes_total());
         store.stop();
     }
 
@@ -682,9 +686,28 @@ TEST_CASE("WP1B.4 Tier 3 DiskKvCacheStore: 15% Free-Disk Clamp, Async Write/Flus
         dcfg.dir               = dir;
 
         DiskKvCacheStore store(dcfg, &clk, &probe);
-        REQUIRE(store.initialize(fp).ok());
-        CHECK(store.corrupt_skipped_total() == 4u); // trunc + badsha + othermodel + otherkv
-        CHECK(store.entry_count() == 2u);           // s1 + s2 survived!
+        {
+            valinor::core::ScopedDiagnosticCapture cap;
+            REQUIRE(store.initialize(fp).ok());
+            CHECK(store.corrupt_skipped_total() == 2u);      // trunc + badsha ONLY
+            CHECK(store.incompatible_skipped_total() == 2u); // othermodel + otherkv (quiet INFO!)
+            size_t warn_count = 0u;
+            size_t info_fp_count = 0u;
+            for (const auto& rec : cap.records()) {
+                if (rec.subsystem == "disk-cache" && rec.level == valinor::core::LogLevel::Warn) {
+                    ++warn_count;
+                    CHECK(rec.context.find("othermodel.valkv") == std::string::npos);
+                    CHECK(rec.context.find("otherkv.valkv") == std::string::npos);
+                }
+                if (rec.subsystem == "disk-cache" && rec.level == valinor::core::LogLevel::Info &&
+                    rec.what.find("Skipped 2 .valkv file(s) from other model/KV configurations") != std::string::npos) {
+                    ++info_fp_count;
+                }
+            }
+            CHECK(warn_count == 2u);
+            CHECK(info_fp_count == 1u);
+        }
+        CHECK(store.entry_count() == 2u); // s1 + s2 survived!
         CHECK_FALSE(std::filesystem::exists(dir / "stale.valkv.tmp"));
 
         // Lookup s1 from disk across restart -> exact match!
@@ -711,7 +734,7 @@ TEST_CASE("WP1B.4 Tier 3 DiskKvCacheStore: 15% Free-Disk Clamp, Async Write/Flus
         // Corrupt s3 on disk AFTER startup scan -> lookup_and_load & load_by_key recover cleanly!
         std::filesystem::remove(dir / (s3.prefix_key_hex() + ".valkv"));
         CHECK_FALSE(store.lookup_and_load(make_token_vec(300, 40u), 0u).has_value());
-        CHECK(store.corrupt_skipped_total() == 5u);
+        CHECK(store.corrupt_skipped_total() == 3u);
 
         CHECK_FALSE(store.load_by_key("missing").ok());
         auto s1_by_key = store.load_by_key(s1.prefix_key_hex());

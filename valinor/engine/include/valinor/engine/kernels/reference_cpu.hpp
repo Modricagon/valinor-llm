@@ -141,7 +141,9 @@ struct CpuDfsSampleConfig {
     int32_t  top_k             = 0;
     float    top_p             = 1.0f;
     float    min_p             = 0.0f;
+    float    typical_p         = 1.0f;
     float    repeat_penalty    = 1.0f;
+    int32_t  repeat_last_n     = -1; // -1 => full history, 0 => disabled, >0 => last N tokens
     float    presence_penalty  = 0.0f;
     float    frequency_penalty = 0.0f;
     uint64_t rng_seed          = 0;

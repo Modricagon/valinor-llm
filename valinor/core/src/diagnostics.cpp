@@ -359,4 +359,17 @@ DiagnosticRecord format_hip_diagnostic(
     return rec;
 }
 
+std::string_view format_win32_exception_name(uint32_t exception_code) noexcept {
+    switch (exception_code) {
+        case 0xC0000005u: return "STATUS_ACCESS_VIOLATION";
+        case 0xC00000FDu: return "STATUS_STACK_OVERFLOW";
+        case 0xC000001Du: return "STATUS_ILLEGAL_INSTRUCTION";
+        case 0xC0000094u: return "STATUS_INTEGER_DIVIDE_BY_ZERO";
+        case 0xC0000006u: return "STATUS_IN_PAGE_ERROR";
+        case 0xC0000374u: return "STATUS_HEAP_CORRUPTION";
+        case 0xC0000409u: return "STATUS_STACK_BUFFER_OVERRUN";
+        default:          return "UNKNOWN_EXCEPTION";
+    }
+}
+
 } // namespace valinor::core

@@ -1799,7 +1799,7 @@ TEST_CASE("WP1.8 Zone 1: ApiKeyStore, RuntimeConfigStore, MemdClient & Protocol 
         for (const auto& bad : std::vector<nlohmann::json>{
                  {{"no_graphs", "yes"}},
                  {{"reasoning_effort", 123}},
-                 {{"reasoning_budget", -1}},
+                 {{"reasoning_budget", -2}},
                  {{"default_temp", "hot"}},
                  {{"default_top_p", "high"}},
                  {{"default_top_k", -5}},
@@ -2726,7 +2726,8 @@ TEST_CASE("WP1.10B Zone 1: Tokenizer, ChatTemplate, OutputParser, ApiKeys & Reco
                  {{"default_top_p", 1.5}},
                  {{"default_top_k", "bad"}},
                  {{"default_min_p", -0.1}},
-                 {{"draft_n_max", 0}},
+                 {{"draft_n_max", -1}},
+                 {{"draft_n_max", 16}},
                  {{"tree_alpha", 1.5}},
                  {{"tree_min_p", 1.5}},
                  {{"decode_deadline_ms", "bad"}},
@@ -2840,4 +2841,325 @@ TEST_CASE("WP1.10B Zone 1: Tokenizer, ChatTemplate, OutputParser, ApiKeys & Reco
         CHECK(run_mock_memd("OK 1024\n", true).error_code() == core::ErrorCode::IoError);      // 0-size pipe fd
     }
 #endif
+}
+
+TEST_CASE("Round 1 F2: Full Live /dev/reconfigure Hot-Reload Parity, ChatTemplate, OutputParser & Protocol") {
+    using namespace valinor::server;
+
+    // 1. RuntimeConfigStore: all 14+2 hot-reload fields (flat + nested sampling + null resets + VALINOR_* env)
+    {
+        RuntimeConfigStore store;
+        RuntimeConfigSnapshot init{};
+        init.dev_reconfigure_enabled = true;
+        store.reset(init);
+
+        // Reasoning fields + draft_n_max = 0 live pause + reasoning_budget = -1 -> 0 normalization
+        auto r1 = store.apply_json({
+            {"reasoning", "off"},
+            {"reasoning_preserve", "off"},
+            {"reasoning_effort", "none"},
+            {"reasoning_budget", -1},
+            {"draft_n_max", 0},
+        });
+        REQUIRE(r1.ok());
+        CHECK(store.snapshot().reasoning == "off");
+        CHECK(store.snapshot().reasoning_preserve == "off");
+        CHECK(store.snapshot().reasoning_effort == "none");
+        CHECK(store.snapshot().reasoning_budget == 0u);
+        CHECK(store.snapshot().draft_n_max == 0u);
+
+        // reasoning_effort = "minimal", "default" -> "high", "auto" -> "high"
+        REQUIRE(store.apply_json({{"reasoning_effort", "minimal"}, {"reasoning", "on"}, {"reasoning_preserve", "on"}}).ok());
+        CHECK(store.snapshot().reasoning_effort == "minimal");
+        CHECK(store.snapshot().reasoning == "on");
+        CHECK(store.snapshot().reasoning_preserve == "on");
+        REQUIRE(store.apply_json({{"reasoning_effort", "default"}}).ok());
+        CHECK(store.snapshot().reasoning_effort == "high");
+        REQUIRE(store.apply_json({{"reasoning_effort", "auto"}}).ok());
+        CHECK(store.snapshot().reasoning_effort == "high");
+
+        // All 12 flat sampling defaults + 4 kernel toggles (triggers reset_graphs_requested & kernel_toggles_changed!)
+        auto r2 = store.apply_json({
+            {"default_temp", 0.65},
+            {"default_top_p", 0.88},
+            {"default_top_k", 32},
+            {"default_min_p", 0.04},
+            {"default_repeat_penalty", 1.15},
+            {"default_repeat_last_n", 128},
+            {"default_presence_penalty", 0.2},
+            {"default_frequency_penalty", 0.15},
+            {"default_dry_multiplier", 0.75},
+            {"default_xtc_probability", 0.12},
+            {"default_typical_p", 0.92},
+            {"default_seed", 4242},
+            {"disable_fusion", true},
+            {"dense_f16", "1"},
+            {"wres_fuse", 0},
+            {"moe_shadow_patch", "on"},
+        });
+        REQUIRE(r2.ok());
+        CHECK(r2.value().reset_graphs);
+        CHECK(r2.value().kernel_toggles_changed);
+        const auto s2 = store.snapshot();
+        CHECK(s2.default_temp == doctest::Approx(0.65f));
+        CHECK(s2.default_top_p == doctest::Approx(0.88f));
+        CHECK(s2.default_top_k == 32);
+        CHECK(s2.default_min_p == doctest::Approx(0.04f));
+        CHECK(s2.default_repeat_penalty == doctest::Approx(1.15f));
+        CHECK(s2.default_repeat_last_n == 128);
+        CHECK(s2.default_presence_penalty == doctest::Approx(0.2f));
+        CHECK(s2.default_frequency_penalty == doctest::Approx(0.15f));
+        CHECK(s2.default_dry_multiplier == doctest::Approx(0.75f));
+        CHECK(s2.default_xtc_probability == doctest::Approx(0.12f));
+        CHECK(s2.default_typical_p == doctest::Approx(0.92f));
+        CHECK(s2.default_seed == 4242);
+        CHECK(s2.disable_fusion == true);
+        CHECK(s2.dense_f16 == true);
+        CHECK(s2.wres_fuse == false);
+        CHECK(s2.moe_shadow_patch == true);
+
+        // Verify GET /dev/reconfigure JSON echoes both flat default_* AND nested sampling object
+        const auto j2 = store.to_json();
+        CHECK(j2["reasoning"] == "on");
+        CHECK(j2["reasoning_preserve"] == "on");
+        CHECK(j2["default_typical_p"].get<double>() == doctest::Approx(0.92));
+        CHECK(j2["sampling"]["typical_p"].get<double>() == doctest::Approx(0.92));
+        CHECK(j2["sampling"]["seed"].get<int64_t>() == 4242);
+        CHECK(j2["disable_fusion"] == true);
+        CHECK(j2["dense_f16"] == true);
+        CHECK(j2["wres_fuse"] == false);
+        CHECK(j2["moe_shadow_patch"] == true);
+
+        // Nested "sampling" with null resets each field back to its default!
+        auto r3 = store.apply_json({
+            {"sampling", {
+                {"temp", nullptr},
+                {"top_p", nullptr},
+                {"top_k", nullptr},
+                {"min_p", nullptr},
+                {"repeat_penalty", nullptr},
+                {"repeat_last_n", nullptr},
+                {"presence_penalty", nullptr},
+                {"frequency_penalty", nullptr},
+                {"dry_multiplier", nullptr},
+                {"xtc_probability", nullptr},
+                {"typical_p", nullptr},
+                {"seed", nullptr},
+            }},
+        });
+        REQUIRE(r3.ok());
+        const auto s3 = store.snapshot();
+        CHECK(s3.default_temp == doctest::Approx(0.7f));
+        CHECK(s3.default_top_p == doctest::Approx(0.95f));
+        CHECK(s3.default_top_k == 0);
+        CHECK(s3.default_min_p == doctest::Approx(0.0f));
+        CHECK(s3.default_repeat_penalty == doctest::Approx(1.0f));
+        CHECK(s3.default_repeat_last_n == 64);
+        CHECK(s3.default_presence_penalty == doctest::Approx(0.0f));
+        CHECK(s3.default_frequency_penalty == doctest::Approx(0.0f));
+        CHECK(s3.default_dry_multiplier == doctest::Approx(0.0f));
+        CHECK(s3.default_xtc_probability == doctest::Approx(0.0f));
+        CHECK(s3.default_typical_p == doctest::Approx(1.0f));
+        CHECK(s3.default_seed == -1);
+
+        // Nested "sampling" non-null overrides + VALINOR_* env kernel toggles
+        auto r4 = store.apply_json({
+            {"sampling", {
+                {"temp", 0.3},
+                {"top_p", 0.9},
+                {"top_k", 20},
+                {"min_p", 0.02},
+                {"repeat_penalty", 1.1},
+                {"repeat_last_n", -1},
+                {"presence_penalty", 0.1},
+                {"frequency_penalty", 0.05},
+                {"dry_multiplier", 0.5},
+                {"xtc_probability", 0.2},
+                {"typical_p", 0.85},
+                {"seed", 7},
+            }},
+            {"env", {
+                {"VALINOR_DISABLE_FUSION", "0"},
+                {"VALINOR_DENSE_F16", "false"},
+                {"VALINOR_WRES_FUSE", "true"},
+                {"VALINOR_MOE_SHADOW_PATCH", "off"},
+            }},
+        });
+        REQUIRE(r4.ok());
+        CHECK(r4.value().kernel_toggles_changed);
+        CHECK(r4.value().reset_graphs);
+        CHECK(store.snapshot().default_repeat_last_n == -1);
+        CHECK(store.snapshot().default_seed == 7);
+        CHECK(store.snapshot().disable_fusion == false);
+        CHECK(store.snapshot().dense_f16 == false);
+        CHECK(store.snapshot().wres_fuse == true);
+        CHECK(store.snapshot().moe_shadow_patch == false);
+
+        // Invalid values for every new field must fail atomically
+        for (const auto& bad : std::vector<nlohmann::json>{
+                 {{"reasoning", "maybe"}},
+                 {{"reasoning", 1}},
+                 {{"reasoning_preserve", "always"}},
+                 {{"reasoning_preserve", false}},
+                 {{"reasoning_effort", "ultra"}},
+                 {{"default_repeat_penalty", 0.0}},
+                 {{"default_repeat_penalty", "bad"}},
+                 {{"default_repeat_last_n", -2}},
+                 {{"default_repeat_last_n", "bad"}},
+                 {{"default_presence_penalty", "bad"}},
+                 {{"default_frequency_penalty", "bad"}},
+                 {{"default_dry_multiplier", -0.1}},
+                 {{"default_dry_multiplier", "bad"}},
+                 {{"default_xtc_probability", -0.1}},
+                 {{"default_xtc_probability", 1.1}},
+                 {{"default_xtc_probability", "bad"}},
+                 {{"default_typical_p", 0.0}},
+                 {{"default_typical_p", 1.2}},
+                 {{"default_typical_p", "bad"}},
+                 {{"default_seed", -2}},
+                 {{"default_seed", "bad"}},
+                 {{"sampling", "not-an-object"}},
+                 {{"sampling", {{"typical_p", 0.0}}}},
+                 {{"disable_fusion", "maybe"}},
+                 {{"dense_f16", nlohmann::json::array()}},
+                 {{"wres_fuse", 2}},
+                 {{"moe_shadow_patch", "bogus"}},
+                 {{"env", {{"VALINOR_DISABLE_FUSION", "bogus"}}}},
+                 {{"env", {{"VALINOR_DENSE_F16", "bogus"}}}},
+                 {{"env", {{"VALINOR_WRES_FUSE", "bogus"}}}},
+                 {{"env", {{"VALINOR_MOE_SHADOW_PATCH", "bogus"}}}},
+             }) {
+            CHECK_FALSE(store.apply_json(bad).ok());
+        }
+    }
+
+    // 2. ChatTemplateEngine: reasoning_preserve="off" strips <think> blocks, reasoning_effort="none" disables thinking
+    {
+        auto tmpl_res = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl_res.ok());
+        ChatTemplateInput inp{};
+        inp.add_generation_prompt = true;
+        inp.reasoning_mode        = "auto";
+        inp.reasoning_preserve    = "off";
+        inp.reasoning_effort      = "none";
+        inp.messages              = nlohmann::ordered_json::array({
+            {{"role", "user"}, {"content", "Hi"}},
+            {{"role", "assistant"}, {"content", "<think>secret chain</think>\nFinal answer."}},
+            {{"role", "user"}, {"content", "Next?"}},
+        });
+        auto rendered = tmpl_res.value().render(inp);
+        REQUIRE(rendered.ok());
+        CHECK(rendered.value().find("secret chain") == std::string::npos);
+        CHECK(rendered.value().find("Final answer.") != std::string::npos);
+
+        // Unclosed <think> block is also stripped when reasoning_preserve="off", and retained when "on"
+        inp.messages[1]["content"] = "<think>unclosed reasoning";
+        auto r_strip = tmpl_res.value().render(inp);
+        REQUIRE(r_strip.ok());
+        CHECK(r_strip.value().find("unclosed reasoning") == std::string::npos);
+
+        inp.reasoning_preserve = "on";
+        inp.reasoning_effort   = "minimal";
+        auto r_keep = tmpl_res.value().render(inp);
+        REQUIRE(r_keep.ok());
+        CHECK(r_keep.value().find("unclosed reasoning") != std::string::npos);
+
+        // Muse ATEM Jinja template: reasoning_mode="off" & reasoning_effort="none"/"minimal" prefill " to=user<|message|>"
+        const std::string muse_j =
+            "{% for m in messages %}<|start|>{{ m.role }}<|message|>{{ m.content }}<|end|>{% endfor %}"
+            "{% if add_generation_prompt %}<|start|>assistant{% endif %}{# <|start|>assistant to= #}";
+        auto muse_eng = ChatTemplateEngine::create(muse_j, "<|bos|>", "<|eos|>");
+        REQUIRE(muse_eng.ok());
+        REQUIRE(muse_eng.value().is_muse_atem());
+        ChatTemplateInput minp{};
+        minp.add_generation_prompt = true;
+        minp.reasoning_mode        = "off";
+        minp.reasoning_effort      = "none";
+        minp.messages              = nlohmann::ordered_json::array({{{"role", "user"}, {"content", "hi"}}});
+        auto mr = muse_eng.value().render(minp);
+        REQUIRE(mr.ok());
+        CHECK(mr.value().find("<|start|>assistant to=user<|message|>") != std::string::npos);
+
+        // Generic <think> Jinja template: reasoning_mode="off" closes <think> with </think>\n
+        const std::string think_j =
+            "{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% endfor %}"
+            "{% if add_generation_prompt %}assistant:<think>{% endif %}";
+        auto think_eng = ChatTemplateEngine::create(think_j, "", "");
+        REQUIRE(think_eng.ok());
+        auto tr = think_eng.value().render(minp);
+        REQUIRE(tr.ok());
+        CHECK(tr.value().find("<think></think>\n") != std::string::npos);
+        const std::string think_nl_j =
+            "{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% endfor %}"
+            "{% if add_generation_prompt %}assistant:<think>\n{% endif %}";
+        auto think_nl_eng = ChatTemplateEngine::create(think_nl_j, "", "");
+        REQUIRE(think_nl_eng.ok());
+        auto tr_nl = think_nl_eng.value().render(minp);
+        REQUIRE(tr_nl.ok());
+        CHECK(tr_nl.value().find("<think>\n</think>\n") != std::string::npos);
+        minp.reasoning_mode   = "on";
+        minp.reasoning_effort = "low";
+        auto tr_on = think_eng.value().render(minp);
+        REQUIRE(tr_on.ok());
+        CHECK(tr_on.value().find("</think>") == std::string::npos);
+    }
+
+    // 3. StreamingOutputParser: start_in_user_body emits direct content with empty reasoning
+    {
+        OutputParserConfig pcfg{};
+        pcfg.format             = ParserFormat::MuseAtem;
+        pcfg.start_in_user_body = true;
+        StreamingOutputParser parser(pcfg);
+        const auto d1 = parser.feed("Direct answer without thought");
+        const auto d2 = parser.finish();
+        std::string content, reasoning;
+        for (const auto& d : d1) {
+            if (d.kind == DeltaKind::Content) content += d.text;
+            if (d.kind == DeltaKind::Reasoning) reasoning += d.text;
+        }
+        for (const auto& d : d2) {
+            if (d.kind == DeltaKind::Content) content += d.text;
+            if (d.kind == DeltaKind::Reasoning) reasoning += d.text;
+        }
+        CHECK(reasoning.empty());
+        CHECK(content == "Direct answer without thought");
+    }
+
+    // 4. Protocol: per-request repeat_last_n / typical_p / seed + Prometheus pinned/unpinned disk counters
+    {
+        const nlohmann::json body = {
+            {"model", "Muse"},
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+            {"repeat_penalty", 1.1},
+            {"repeat_last_n", 96},
+            {"presence_penalty", 0.25},
+            {"frequency_penalty", 0.15},
+            {"dry_multiplier", 0.4},
+            {"xtc_probability", 0.1},
+            {"typical_p", 0.9},
+            {"seed", 12345},
+        };
+        RuntimeConfigSnapshot defaults{};
+        auto parsed = parse_openai_chat_request(body, defaults, "Muse");
+        REQUIRE(parsed.ok());
+        const auto& req = parsed.value();
+        CHECK(req.sampling.base.repeat_penalty == doctest::Approx(1.1f));
+        CHECK(req.sampling.base.repeat_last_n == 96);
+        CHECK(req.sampling.base.presence_penalty == doctest::Approx(0.25f));
+        CHECK(req.sampling.base.frequency_penalty == doctest::Approx(0.15f));
+        CHECK(req.sampling.dry_multiplier == doctest::Approx(0.4f));
+        CHECK(req.sampling.xtc_probability == doctest::Approx(0.1f));
+        CHECK(req.sampling.base.typical_p == doctest::Approx(0.9f));
+        CHECK(req.has_explicit_seed);
+        CHECK(req.sampling.base.rng_seed == 12345ull);
+
+        ServerMetricsSnapshot ms{};
+        ms.cache_disk_pinned_writes_bytes_total   = 4096u;
+        ms.cache_disk_unpinned_writes_bytes_total = 512u;
+        ms.cache_disk_writes_bytes_total          = 4608u;
+        const std::string prom = format_prometheus_metrics(ms);
+        CHECK(prom.find("valinor_cache_disk_pinned_writes_bytes_total 4096") != std::string::npos);
+        CHECK(prom.find("valinor_cache_disk_unpinned_writes_bytes_total 512") != std::string::npos);
+        CHECK(prom.find("valinor_cache_disk_writes_bytes_total 4608") != std::string::npos);
+    }
 }

@@ -115,4 +115,7 @@ private:
     const char* err_str,
     std::string_view remediation = {});
 
+// Pure Zone-1 symbolic name lookup for Windows SEH exception codes (0 heap allocations).
+[[nodiscard]] std::string_view format_win32_exception_name(uint32_t exception_code) noexcept;
+
 } // namespace valinor::core

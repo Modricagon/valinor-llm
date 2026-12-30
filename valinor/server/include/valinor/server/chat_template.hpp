@@ -27,10 +27,12 @@ struct ChatTemplateInput {
     nlohmann::ordered_json  messages;
     nlohmann::ordered_json  tools;
     bool                    add_generation_prompt = true;
-    std::string             reasoning_effort;      // e.g. "low"|"medium"|"high"|"xhigh"
-    nlohmann::ordered_json  response_format;       // Optional OpenAI response_format object
-    nlohmann::ordered_json  extra_context;         // Optional extra Jinja context variables
-    std::optional<int64_t>  epoch_seconds_override; // Deterministic clock override for tests
+    std::string             reasoning_mode        = "auto"; // "auto"|"on"|"off"
+    std::string             reasoning_preserve    = "auto"; // "auto"|"on"|"off"
+    std::string             reasoning_effort;               // e.g. "none"|"minimal"|"low"|"medium"|"high"|"xhigh"
+    nlohmann::ordered_json  response_format;                // Optional OpenAI response_format object
+    nlohmann::ordered_json  extra_context;                  // Optional extra Jinja context variables
+    std::optional<int64_t>  epoch_seconds_override;         // Deterministic clock override for tests
 };
 
 // Public Zone 1 linear-scan preprocessor helper (zero regex engine).

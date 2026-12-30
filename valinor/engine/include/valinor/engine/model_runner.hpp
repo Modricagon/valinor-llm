@@ -55,7 +55,9 @@ struct SamplingConfig {
     int32_t  top_k             = 0;
     float    top_p             = 1.0f;
     float    min_p             = 0.0f;
+    float    typical_p         = 1.0f; // >= 1.0 => disabled
     float    repeat_penalty    = 1.0f;
+    int32_t  repeat_last_n     = 64;   // 0 => disabled, -1 => full history, >0 => last N tokens
     float    presence_penalty  = 0.0f;
     float    frequency_penalty = 0.0f;
     uint64_t rng_seed          = 0;
@@ -344,6 +346,11 @@ public:
     virtual void clear_prefix_cache() noexcept {}
     virtual void free_seq(uint32_t seq_id) noexcept = 0;
     virtual void set_graphs_enabled(bool enabled) noexcept = 0;
+    virtual void set_kernel_toggles(
+        bool /*disable_fusion*/,
+        bool /*dense_f16*/,
+        bool /*wres_fuse*/,
+        bool /*moe_shadow_patch*/) noexcept {}
     [[nodiscard]] virtual core::Status set_loop_count(uint32_t loop_count) {
         (void)loop_count;
         return core::Status::Ok();
