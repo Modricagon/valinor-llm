@@ -124,18 +124,18 @@ def _approx_tokens(text: str) -> int:
 
 
 def _sleep_precise(seconds: float) -> None:
-    """Precise short wait avoiding Windows 15.6 ms timer quantization in fast tests."""
+    """Short wait that always releases the GIL so the loopback client thread can read each SSE chunk."""
     if seconds <= 0.0:
         return
     deadline = time.perf_counter() + seconds
-    if seconds > 0.025:
-        time.sleep(seconds - 0.015)
+    time.sleep(seconds)
     while time.perf_counter() < deadline:
-        pass
+        time.sleep(0)
 
 
 class _HardeningMockHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -446,7 +446,7 @@ class _HardeningMockHandler(http.server.BaseHTTPRequestHandler):
 
         if is_p4_hermes_chat and req_temp > 0.0 and cfg.inject_temp07_acceptance_collapse:
             toks_per_burst = 1
-            n_bursts = 4
+            n_bursts = 5
             burst_delay = max(burst_delay, 0.008)
         else:
             toks_per_burst = cfg.tokens_per_burst

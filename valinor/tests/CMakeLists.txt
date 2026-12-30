@@ -481,3 +481,13 @@ add_test(
     NAME test_dev_server_bench
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tests/python/test_dev_server_bench.py"
 )
+
+add_test(
+    NAME test_dev_server_bench_hardening
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/test_dev_server_bench.py"
+)
+
+add_test(
+    NAME test_check_roofline_gate_dev_proxy
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tests/python/test_check_roofline_gate_dev_proxy.py"
+)

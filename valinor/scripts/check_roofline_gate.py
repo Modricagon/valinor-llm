@@ -58,6 +58,7 @@ import math
 import pathlib
 import re
 import statistics
+import subprocess
 import sys
 import tempfile
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -180,6 +181,130 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             },
         },
         # Hard Milestone Gate G1C targets (MASTER-IMPLEMENTATION-PLAN-V2.md §5)
+        "hard_targets": {
+            "linux_1x": {
+                "decode_tps": 187.0,
+                "p99_ms": 34.5,
+                "ttft_ms": 143.0,
+                "prefill_2k": 1410.0,
+                "prefill_8k": 1336.0,
+                "prefill_16k": 1318.0,
+                "prefill_32k": 1274.0,
+            },
+            "linux_2x": {
+                "decode_tps": 285.0,
+                "p50_ms": 21.5,
+                "prefill_2k": 1950.0,
+                "prefill_8k": 1950.0,
+                "prefill_16k": 1950.0,
+                "prefill_32k": 1950.0,
+                "np8_tps": 365.0,
+            },
+            "win_1x": {
+                "decode_tps": 135.0,
+                "prefill_2k": 2200.0,
+                "prefill_8k": 2200.0,
+                "prefill_16k": 2200.0,
+                "prefill_32k": 1730.0,
+            },
+        },
+    },
+    "muse-g1d": {
+        "description": "Gate G1D — Muse-Glimmer-1.5-30B INT4 (Q4_K) + DFlash2 (Ratcheted Gate G1C Self-Baselines + WP-H1..H6 Hardening)",
+        "min_bb_version": "26.12.2.2",
+        "max_offloaded_layers": 6,
+        "max_non_compute_pct": 15.0,
+        "min_line_cov_pct": 95.0,
+        "min_branch_cov_pct": 90.0,
+        "model": {
+            "target_active_weight_bytes": 14_911_064_064,
+            "draft_gguf_bytes": 1_883_980_192,
+            "total_spec_weight_bytes": 16_795_044_256,
+            "per_ffn_layer_bytes": 224_280_576,
+            "prefill_linear_flops_per_tok": 47_492_104_192,
+            "prefill_attn_flops_per_tok_at_2048": 872_415_232,
+        },
+        "hw_cal_defaults": {
+            "linux_1x": {
+                "sustained_read_gbps": 782.64,
+                "wmma_tflops": 87.09,
+                "arch": "gfx1100",
+            },
+            "win_1x": {
+                "sustained_read_gbps": 615.86,
+                "pcie_h2d_gbps": 52.57,
+                "wmma_tflops": 195.0,
+                "arch": "gfx1201",
+            },
+        },
+        # Legacy Valinor v1.1.x authoritative baselines (G1B/G1C-evidence.md)
+        "legacy_baseline": {
+            "linux_1x": {
+                "decode_tps": 157.0,
+                "p50_ms": 37.4,
+                "p99_ms": 41.3,
+                "ttft_ms": 170.0,
+                "prefill_2k": 1309.0,
+                "prefill_8k": 1205.0,
+                "prefill_16k": 1205.0,
+                "prefill_32k": 1176.0,
+            },
+            "linux_2x": {
+                "decode_tps": 216.3,
+                "p50_ms": 26.8,
+                "p99_ms": 31.1,
+                "ttft_ms": 131.0,
+                "prefill_2k": 1928.0,
+                "prefill_8k": 1893.0,
+                "prefill_16k": 1956.0,
+                "prefill_32k": 1927.0,
+                "np8_tps": 365.0,
+            },
+            "win_1x": {
+                "decode_tps": 66.6,
+                "p50_ms": 90.1,
+                "ttft_ms": 317.0,
+                "prefill_2k": 1789.0,
+                "prefill_8k": 1699.0,
+                "prefill_16k": 1744.0,
+                "prefill_32k": 1730.0,
+            },
+        },
+        # Ratcheted Self-Baseline high-water marks locked at Gate G1C (54bed5674)
+        "self_baseline": {
+            "linux_1x": {
+                "decode_tps": 203.16,
+                "p50_ms": 29.73,
+                "p99_ms": 31.49,
+                "ttft_ms": 100.32,
+                "prefill_2k": 1433.36,
+                "prefill_8k": 1396.53,
+                "prefill_16k": 1372.41,
+                "prefill_32k": 1332.53,
+            },
+            "linux_2x": {
+                "decode_tps": 300.21,
+                "p50_ms": 19.97,
+                "p99_ms": 21.28,
+                "ttft_ms": 65.13,
+                "prefill_2k": 2446.80,
+                "prefill_8k": 2401.20,
+                "prefill_16k": 2350.20,
+                "prefill_32k": 2269.40,
+                "np8_tps": 368.97,
+            },
+            "win_1x": {
+                "decode_tps": 154.94,
+                "p50_ms": 35.70,
+                "p99_ms": 40.28,
+                "ttft_ms": 126.47,
+                "prefill_2k": 2736.90,
+                "prefill_8k": 2744.00,
+                "prefill_16k": 2687.30,
+                "prefill_32k": 2563.20,
+            },
+        },
+        # Hard Milestone Gate G1C/G1D targets
         "hard_targets": {
             "linux_1x": {
                 "decode_tps": 187.0,
@@ -613,6 +738,8 @@ def audit_dev_proxy_json(
     topology_label: str,
     allow_warm_cache: bool = False,
     waivers: Optional[Dict[str, str]] = None,
+    enforce_hardening: bool = False,
+    enforce_autopilot_drift: bool = False,
 ) -> Tuple[Dict[str, Any], List[CheckResult], Dict[str, Any]]:
     """Parse dev_server_bench.py Tier 2 JSON, verify schema/guards/hygiene, recompute metrics."""
     waivers = waivers or {}
@@ -924,6 +1051,18 @@ def audit_dev_proxy_json(
                 name=f"{topology_label}.os_vram_telemetry",
                 passed=vram_ok,
                 detail=str(vram_tel.get("detail") or f"passed={vram_ok}, wddm_shared_spill_mib={spill_raw}"),
+            )
+        )
+
+    # 8. WP-H6 Hardening Sections (Phase 0 Autopilot VRAM Drift + Phase 4A/4B/4C)
+    if enforce_hardening or enforce_autopilot_drift:
+        checks.extend(
+            audit_dev_proxy_hardening_sections(
+                data=data,
+                topology_label=topology_label,
+                waivers=waivers,
+                enforce_hardening=enforce_hardening,
+                enforce_autopilot_drift=enforce_autopilot_drift,
             )
         )
 
@@ -2298,6 +2437,776 @@ def load_hw_cal_overrides(path: pathlib.Path) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 6. WP-H6 Hardening Gates (Phase 0/4A/4B/4C, --bench-quants, --bench-long-ctx,
+#    36-Slice Quant Verification, Mixed-GGUF vs Q4_K, Static Subprocess Audits)
+# ---------------------------------------------------------------------------
+
+def _finite_float_or_none(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _as_path_list(raw: Any) -> List[pathlib.Path]:
+    if raw is None:
+        return []
+    if isinstance(raw, (str, pathlib.Path)):
+        return [pathlib.Path(raw)]
+    if isinstance(raw, (list, tuple)):
+        return [pathlib.Path(x) for x in raw if x is not None and str(x).strip()]
+    return []
+
+
+def _make_waivable_check(
+    name: str,
+    passed: bool,
+    detail: str,
+    waivers: Dict[str, str],
+    metrics: Optional[Dict[str, Any]] = None,
+) -> CheckResult:
+    w_reason = waivers.get(name, "")
+    waived = (not passed) and bool(w_reason)
+    return CheckResult(
+        name=name,
+        passed=(passed or waived),
+        waived=waived,
+        waiver_reason=w_reason,
+        detail=detail + (f" [WAIVED: {w_reason}]" if waived else ""),
+        metrics=metrics or {},
+    )
+
+
+def audit_dev_proxy_hardening_sections(
+    data: Dict[str, Any],
+    topology_label: str,
+    waivers: Optional[Dict[str, str]] = None,
+    enforce_hardening: bool = False,
+    enforce_autopilot_drift: bool = False,
+) -> List[CheckResult]:
+    """Audit WP-H1/WP-H4 hardening sections inside a dev_server_bench.py Tier-2 JSON."""
+    waivers = waivers or {}
+    checks: List[CheckResult] = []
+
+    # 8a. Phase 0 Autopilot-vs-Actual VRAM drift (enforced whenever present with skipped == False)
+    p0_blk = data.get("phase0_preflight") if isinstance(data.get("phase0_preflight"), dict) else {}
+    p0_drift = data.get("phase0_autopilot_drift")
+    if not isinstance(p0_drift, dict) and isinstance(p0_blk.get("autopilot_drift"), dict):
+        p0_drift = p0_blk["autopilot_drift"]
+
+    if (enforce_autopilot_drift or enforce_hardening) and isinstance(p0_drift, dict):
+        if not bool(p0_drift.get("skipped", False)):
+            drift_reasons: List[str] = []
+            passed_flag = bool(p0_drift.get("passed", p0_drift.get("pass", False)))
+            if not passed_flag:
+                drift_reasons.append(str(p0_drift.get("detail") or "phase0_autopilot_drift.passed is False"))
+            if bool(p0_drift.get("under_estimate_fail", False)):
+                drift_reasons.append("under_estimate_fail=True")
+            if bool(p0_drift.get("over_estimate_fail", False)):
+                drift_reasons.append("over_estimate_fail=True")
+
+            planned = _finite_float_or_none(p0_drift.get("planned_total_vram_mib"))
+            actual = _finite_float_or_none(p0_drift.get("actual_vram_mib"))
+            if planned is not None and actual is not None and planned > 0.0 and actual > 0.0:
+                if (actual > planned * 1.05) and ((actual - planned) > 256.0):
+                    drift_reasons.append(
+                        f"recomputed under-estimate: actual {actual:.1f} MiB > planned {planned:.1f} MiB "
+                        f"(+{actual - planned:.1f} MiB / +{(actual - planned) / planned * 100.0:.2f}%)"
+                    )
+                if (planned > actual * 1.15) and ((planned - actual) > 512.0):
+                    drift_reasons.append(
+                        f"recomputed over-estimate: planned {planned:.1f} MiB > actual {actual:.1f} MiB "
+                        f"(-{planned - actual:.1f} MiB / -{(planned - actual) / planned * 100.0:.2f}%)"
+                    )
+
+            drift_ok = len(drift_reasons) == 0
+            detail = (
+                str(p0_drift.get("detail") or f"PASS (actual={actual} MiB vs planned={planned} MiB)")
+                if drift_ok
+                else f"Phase 0 Autopilot VRAM drift FAIL: {'; '.join(dict.fromkeys(drift_reasons))}"
+            )
+            checks.append(
+                _make_waivable_check(
+                    f"{topology_label}.phase0_autopilot_drift",
+                    drift_ok,
+                    detail,
+                    waivers,
+                    metrics={
+                        "planned_total_vram_mib": planned,
+                        "actual_vram_mib": actual,
+                        "drift_mib": p0_drift.get("drift_mib"),
+                        "drift_pct": p0_drift.get("drift_pct"),
+                    },
+                )
+            )
+
+    if not enforce_hardening:
+        return checks
+
+    # 8b. Phase 4A Hermes Multi-Turn Cache Hygiene & Real temp=0.7 Sampling
+    p4a = data.get("phase4a_hermes_cache")
+    p4a_cell = f"{topology_label}.phase4a_hermes_cache"
+    if not isinstance(p4a, dict) or bool(p4a.get("skipped", False)):
+        checks.append(
+            _make_waivable_check(
+                p4a_cell,
+                False,
+                "phase4a_hermes_cache missing or skipped in Tier 2 artifact (required under --hardening)",
+                waivers,
+            )
+        )
+    else:
+        p4a_fails: List[str] = []
+        if not bool(p4a.get("passed", p4a.get("pass", False))):
+            p4a_fails.append(str(p4a.get("detail") or "phase4a_hermes_cache.passed is False"))
+        invs = p4a.get("invariants") if isinstance(p4a.get("invariants"), dict) else {}
+        for inv_name, inv_blk in invs.items():
+            if not isinstance(inv_blk, dict):
+                continue
+            if not bool(inv_blk.get("passed", inv_blk.get("pass", False))):
+                p4a_fails.append(f"{inv_name}({inv_blk.get('detail', 'failed')})")
+        # Independent anti-tamper invariants
+        ssd_inv = invs.get("zero_ssd_write_storm") if isinstance(invs.get("zero_ssd_write_storm"), dict) else {}
+        if ssd_inv:
+            allowed_pin = int(_finite_float_or_none(ssd_inv.get("allowed_pinned_writes")) or 0)
+            new_cnt = int(_finite_float_or_none(ssd_inv.get("new_or_modified_valkv_count")) or 0)
+            srv_dw = int(_finite_float_or_none(ssd_inv.get("server_disk_writes_bytes_delta")) or 0)
+            if new_cnt > allowed_pin:
+                p4a_fails.append(
+                    f"zero_ssd_write_storm: new_or_modified_valkv_count={new_cnt} > allowed_pinned_writes={allowed_pin}"
+                )
+            if allowed_pin == 0 and srv_dw > 0:
+                p4a_fails.append(
+                    f"zero_ssd_write_storm: server_disk_writes_bytes_delta={srv_dw} B > 0 with allowed_pinned=0"
+                )
+        ram_inv = invs.get("zero_redundant_ram_reupload") if isinstance(invs.get("zero_redundant_ram_reupload"), dict) else {}
+        if ram_inv:
+            ram_hits = int(_finite_float_or_none(ram_inv.get("cache_ram_hits_delta")) or 0)
+            if ram_hits > 0:
+                p4a_fails.append(f"zero_redundant_ram_reupload: cache_ram_hits_delta={ram_hits} > 0")
+        swa_inv = (
+            invs.get("unlimited_max_tokens_and_swa_resilience")
+            if isinstance(invs.get("unlimited_max_tokens_and_swa_resilience"), dict)
+            else {}
+        )
+        if swa_inv:
+            swa_errs = int(_finite_float_or_none(swa_inv.get("swa_pool_error_count")) or 0)
+            if swa_errs > 0:
+                p4a_fails.append(f"unlimited_max_tokens_and_swa_resilience: swa_pool_error_count={swa_errs} > 0")
+
+        p4a_ok = len(p4a_fails) == 0
+        checks.append(
+            _make_waivable_check(
+                p4a_cell,
+                p4a_ok,
+                (
+                    str(p4a.get("detail") or f"PASS ({len(invs)} Phase 4A Hermes cache invariants verified)")
+                    if p4a_ok
+                    else f"Phase 4A FAIL: {'; '.join(dict.fromkeys(p4a_fails[:5]))}"
+                ),
+                waivers,
+                metrics={"invariants_checked": len(invs)},
+            )
+        )
+
+    # 8c. Phase 4B Long-Context Decode Scaling (512 -> 32K)
+    p4b = data.get("phase4b_long_ctx_decode")
+    p4b_cell = f"{topology_label}.phase4b_long_ctx_decode"
+    if not isinstance(p4b, dict) or bool(p4b.get("skipped", False)):
+        checks.append(
+            _make_waivable_check(
+                p4b_cell,
+                False,
+                "phase4b_long_ctx_decode missing or skipped in Tier 2 artifact (required under --hardening)",
+                waivers,
+            )
+        )
+    else:
+        p4b_fails: List[str] = []
+        if not bool(p4b.get("passed", p4b.get("pass", False))):
+            p4b_fails.append(str(p4b.get("detail") or "phase4b_long_ctx_decode.passed is False"))
+        delta_ms = _finite_float_or_none(p4b.get("delta_ms"))
+        limit_ms = _finite_float_or_none(p4b.get("limit_ms"))
+        if limit_ms is None:
+            limit_ms = _finite_float_or_none(p4b.get("gate_limit_ms"))
+        phys_ms = _finite_float_or_none(p4b.get("physical_kv_read_ms"))
+        if delta_ms is not None and limit_ms is not None and delta_ms > limit_ms + 1e-9:
+            p4b_fails.append(f"delta_ms={delta_ms:.3f} ms > limit_ms={limit_ms:.3f} ms")
+        if delta_ms is not None and phys_ms is not None and phys_ms >= 0.0:
+            phys_lim = max(1.5, 2.5 * phys_ms)
+            if delta_ms > phys_lim + 1e-6:
+                p4b_fails.append(f"delta_ms={delta_ms:.3f} ms > max(1.5, 2.5*phys={phys_lim:.3f}) ms")
+        thrash = _finite_float_or_none(p4b.get("graph_thrash_captures"))
+        if thrash is not None and int(thrash) > 0:
+            p4b_fails.append(f"graph_thrash_captures={int(thrash)} (required 0)")
+        curve = p4b.get("curve") if isinstance(p4b.get("curve"), list) else []
+        for entry in curve:
+            if isinstance(entry, dict) and not entry.get("skipped") and entry.get("ok") is False:
+                p4b_fails.append(f"depth {entry.get('target_kv_tokens')} failed: {entry.get('error')}")
+
+        p4b_ok = len(p4b_fails) == 0
+        checks.append(
+            _make_waivable_check(
+                p4b_cell,
+                p4b_ok,
+                (
+                    str(p4b.get("detail") or f"PASS (delta_ms={delta_ms}, limit_ms={limit_ms})")
+                    if p4b_ok
+                    else f"Phase 4B FAIL: {'; '.join(dict.fromkeys(p4b_fails[:5]))}"
+                ),
+                waivers,
+                metrics={
+                    "delta_ms": delta_ms,
+                    "limit_ms": limit_ms,
+                    "physical_kv_read_ms": phys_ms,
+                },
+            )
+        )
+
+    # 8d. Phase 4C Live Semantic Telemetry Invariants
+    p4c = data.get("phase4c_telemetry")
+    p4c_cell = f"{topology_label}.phase4c_telemetry"
+    if not isinstance(p4c, dict) or bool(p4c.get("skipped", False)):
+        checks.append(
+            _make_waivable_check(
+                p4c_cell,
+                False,
+                "phase4c_telemetry missing or skipped in Tier 2 artifact (required under --hardening)",
+                waivers,
+            )
+        )
+    else:
+        p4c_fails: List[str] = []
+        if not bool(p4c.get("passed", p4c.get("pass", False))):
+            p4c_fails.append(str(p4c.get("detail") or "phase4c_telemetry.passed is False"))
+        invs_c = p4c.get("invariants") if isinstance(p4c.get("invariants"), dict) else {}
+        for inv_name, inv_blk in invs_c.items():
+            if not isinstance(inv_blk, dict):
+                continue
+            inv_ok = bool(inv_blk.get("passed", inv_blk.get("pass", False)))
+            inv_viols = inv_blk.get("violations") if isinstance(inv_blk.get("violations"), list) else []
+            if (not inv_ok) or len(inv_viols) > 0:
+                p4c_fails.append(f"{inv_name}({inv_blk.get('detail') or '; '.join(str(v) for v in inv_viols[:3])})")
+
+        # Anti-tamper direct draft_acceptance check if a snapshot/row value is embedded
+        for acc_key in ("draft_acceptance", "max_draft_acceptance"):
+            acc_v = _finite_float_or_none(p4c.get(acc_key))
+            if acc_v is not None and (acc_v < 0.0 or acc_v > 1.0):
+                p4c_fails.append(f"{acc_key}={acc_v} outside [0.0, 1.0]")
+
+        p4c_ok = len(p4c_fails) == 0
+        checks.append(
+            _make_waivable_check(
+                p4c_cell,
+                p4c_ok,
+                (
+                    str(p4c.get("detail") or f"PASS ({len(invs_c)} Phase 4C telemetry invariants verified)")
+                    if p4c_ok
+                    else f"Phase 4C FAIL: {'; '.join(dict.fromkeys(p4c_fails[:5]))}"
+                ),
+                waivers,
+                metrics={"invariants_checked": len(invs_c)},
+            )
+        )
+
+    # 8e. Hardening summary cross-check (catches any unexpected failed gate in hardening_summary)
+    hsum = data.get("hardening_summary")
+    if isinstance(hsum, dict) and hsum.get("all_hardening_passed") is False:
+        already_failed = any(not c.passed for c in checks)
+        if not already_failed:
+            fg = hsum.get("failed_gates") or ["unknown"]
+            checks.append(
+                _make_waivable_check(
+                    f"{topology_label}.hardening_summary",
+                    False,
+                    f"hardening_summary.all_hardening_passed=False (failed_gates={fg})",
+                    waivers,
+                )
+            )
+
+    return checks
+
+
+def audit_bench_quants_json(
+    path: pathlib.Path,
+    label: str = "bench_quants",
+    allow_gate_a_jitter_us: float = 0.0,
+    waivers: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], List[CheckResult]]:
+    """Ingest valinor-engine --bench-quants JSON and enforce WP-H3 Gates A/B/C."""
+    waivers = waivers or {}
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"Expected JSON object in --bench-quants JSON: {path}")
+
+    jitter_us = max(0.0, float(allow_gate_a_jitter_us))
+    jitter_ms = jitter_us / 1000.0
+    quants = doc.get("quants") if isinstance(doc.get("quants"), list) else []
+    mixed_pairs = doc.get("mixed_pairs") if isinstance(doc.get("mixed_pairs"), list) else []
+    gates_blk = doc.get("gates") if isinstance(doc.get("gates"), dict) else {}
+
+    compiled_quants = [q for q in quants if isinstance(q, dict) and bool(q.get("compiled", True))]
+    q4k_row = next((q for q in compiled_quants if str(q.get("quant_name", "")).upper() == "Q4_K"), None)
+
+    q4k_bpw = 4.5
+    q4k_sw_t16 = 0.0
+    q4k_sq_t16 = 0.0
+    q4k_sw_tflops = 0.0
+    if q4k_row is not None:
+        q4k_bpw = float(_finite_float_or_none(q4k_row.get("bpw")) or 4.5)
+        sw = q4k_row.get("swiglu") if isinstance(q4k_row.get("swiglu"), dict) else {}
+        sq = q4k_row.get("square") if isinstance(q4k_row.get("square"), dict) else {}
+        q4k_sw_t16 = float(_finite_float_or_none(sw.get("t16_ms")) or 0.0)
+        q4k_sq_t16 = float(_finite_float_or_none(sq.get("t16_ms")) or 0.0)
+        q4k_sw_tflops = float(_finite_float_or_none(sw.get("t512_eff_tflops")) or 0.0)
+
+    # Gate A: Lower-BPW Monotonicity <= 1.10x Q4_K at T=16 (+ optional jitter_ms)
+    gate_a_fails: List[str] = []
+    gate_a_jitter_notes: List[str] = []
+    for row in compiled_quants:
+        if bool(row.get("is_native_float", False)):
+            continue
+        qname = str(row.get("quant_name", "?"))
+        bpw = float(_finite_float_or_none(row.get("bpw")) or 0.0)
+        if not (0.0 < bpw < q4k_bpw):
+            continue
+        sw = row.get("swiglu") if isinstance(row.get("swiglu"), dict) else {}
+        sq = row.get("square") if isinstance(row.get("square"), dict) else {}
+        sw_t16 = _finite_float_or_none(sw.get("t16_ms"))
+        sq_t16 = _finite_float_or_none(sq.get("t16_ms"))
+
+        if q4k_sw_t16 > 0.0 and sw_t16 is not None:
+            strict_lim = q4k_sw_t16 * 1.10
+            eff_lim = strict_lim + jitter_ms
+            if sw_t16 > eff_lim + 1e-9:
+                gate_a_fails.append(
+                    f"{qname} ({bpw:.2f} bpw) SwiGLU T=16 {sw_t16:.4f} ms > {eff_lim:.4f} ms"
+                )
+            elif jitter_us > 0.0 and sw_t16 > strict_lim + 1e-9:
+                over_us = (sw_t16 - strict_lim) * 1000.0
+                gate_a_jitter_notes.append(f"{qname} SwiGLU +{over_us:.1f} us")
+
+        if q4k_sq_t16 > 0.0 and sq_t16 is not None:
+            strict_lim = q4k_sq_t16 * 1.10
+            eff_lim = strict_lim + jitter_ms
+            if sq_t16 > eff_lim + 1e-9:
+                gate_a_fails.append(
+                    f"{qname} ({bpw:.2f} bpw) Square T=16 {sq_t16:.4f} ms > {eff_lim:.4f} ms"
+                )
+            elif jitter_us > 0.0 and sq_t16 > strict_lim + 1e-9:
+                over_us = (sq_t16 - strict_lim) * 1000.0
+                gate_a_jitter_notes.append(f"{qname} Square +{over_us:.1f} us")
+
+    if not compiled_quants:
+        if gates_blk.get("gate_a_passed") is False:
+            gate_a_fails.extend(str(x) for x in (gates_blk.get("gate_a_failures") or ["gates.gate_a_passed=False"]))
+        elif "gate_a_passed" not in gates_blk:
+            gate_a_fails.append("no compiled quants or gates.gate_a_passed present")
+    elif jitter_us == 0.0 and gates_blk.get("gate_a_passed") is False and not gate_a_fails:
+        gate_a_fails.extend(str(x) for x in (gates_blk.get("gate_a_failures") or ["gates.gate_a_passed=False"]))
+
+    gate_a_ok = len(gate_a_fails) == 0
+    jitter_suffix = (
+        f" (within --allow-gate-a-jitter-us={jitter_us:.1f}: {', '.join(gate_a_jitter_notes)})"
+        if (gate_a_ok and gate_a_jitter_notes)
+        else ""
+    )
+
+    # Gate B: Mixed-Quant Overhead <= +12.0% vs constituent average
+    gate_b_fails: List[str] = []
+    for mp in mixed_pairs:
+        if not isinstance(mp, dict):
+            continue
+        mname = str(mp.get("name", "?"))
+        for lbl, act_k, ref_k, ovh_k in (
+            ("SwiGLU T=16", "swiglu_t16_ms", "swiglu_ref_t16_ms", "swiglu_t16_overhead_pct"),
+            ("SwiGLU T=512", "swiglu_t512_ms", "swiglu_ref_t512_ms", "swiglu_t512_overhead_pct"),
+            ("QKVG T=16", "qkvg_t16_ms", "qkvg_ref_t16_ms", "qkvg_t16_overhead_pct"),
+            ("QKVG T=512", "qkvg_t512_ms", "qkvg_ref_t512_ms", "qkvg_t512_overhead_pct"),
+        ):
+            act = _finite_float_or_none(mp.get(act_k))
+            ref = _finite_float_or_none(mp.get(ref_k))
+            if act is not None and ref is not None and act > 0.0 and ref > 0.0:
+                ovh = ((act - ref) / ref) * 100.0
+            else:
+                ovh = _finite_float_or_none(mp.get(ovh_k))
+            if ovh is not None and ovh > 12.0 + 1e-9:
+                gate_b_fails.append(f"{mname} {lbl}: {ovh:+.1f}% > +12.0%")
+
+    if gates_blk.get("gate_b_passed") is False and not gate_b_fails:
+        gate_b_fails.extend(str(x) for x in (gates_blk.get("gate_b_failures") or ["gates.gate_b_passed=False"]))
+    if not mixed_pairs and "gate_b_passed" not in gates_blk:
+        gate_b_fails.append("no mixed_pairs or gates.gate_b_passed present")
+    gate_b_ok = len(gate_b_fails) == 0
+
+    # Gate C: Prefill Parity >= 75.0% of Q4_K SwiGLU T=512 TFLOPS
+    gate_c_fails: List[str] = []
+    for row in compiled_quants:
+        if bool(row.get("is_native_float", False)):
+            continue
+        qname = str(row.get("quant_name", "?"))
+        sw = row.get("swiglu") if isinstance(row.get("swiglu"), dict) else {}
+        tflops = _finite_float_or_none(sw.get("t512_eff_tflops"))
+        if q4k_sw_tflops > 0.0 and tflops is not None:
+            pct = (tflops / q4k_sw_tflops) * 100.0
+        else:
+            pct = _finite_float_or_none(sw.get("t512_pct_of_q4k"))
+        if pct is not None and pct < 75.0 - 1e-9:
+            gate_c_fails.append(f"{qname} SwiGLU T=512 {pct:.1f}% of Q4_K < 75.0%")
+
+    if gates_blk.get("gate_c_passed") is False and not gate_c_fails:
+        gate_c_fails.extend(str(x) for x in (gates_blk.get("gate_c_failures") or ["gates.gate_c_passed=False"]))
+    if not compiled_quants and "gate_c_passed" not in gates_blk:
+        gate_c_fails.append("no compiled quants or gates.gate_c_passed present")
+    gate_c_ok = len(gate_c_fails) == 0
+
+    checks = [
+        _make_waivable_check(
+            f"{label}.gate_a_monotonicity",
+            gate_a_ok,
+            (
+                f"PASS ({len(compiled_quants)} quants, lower-BPW T=16 <= 1.10x Q4_K"
+                + (f" + {jitter_us:.1f} us" if jitter_us > 0.0 else "")
+                + f"){jitter_suffix}"
+                if gate_a_ok
+                else f"FAIL: {'; '.join(gate_a_fails[:5])}"
+            ),
+            waivers,
+        ),
+        _make_waivable_check(
+            f"{label}.gate_b_mixed_overhead",
+            gate_b_ok,
+            (
+                f"PASS ({len(mixed_pairs)} mixed pairs within <= +12.0% of constituent average)"
+                if gate_b_ok
+                else f"FAIL: {'; '.join(gate_b_fails[:5])}"
+            ),
+            waivers,
+        ),
+        _make_waivable_check(
+            f"{label}.gate_c_prefill_parity",
+            gate_c_ok,
+            (
+                f"PASS ({len(compiled_quants)} quants >= 75.0% of Q4_K SwiGLU T=512 TFLOPS)"
+                if gate_c_ok
+                else f"FAIL: {'; '.join(gate_c_fails[:5])}"
+            ),
+            waivers,
+        ),
+    ]
+    summary = {
+        "source": str(path),
+        "gpu_name": doc.get("gpu_name", ""),
+        "gcn_arch_name": doc.get("gcn_arch_name", ""),
+        "quants_checked": len(compiled_quants),
+        "mixed_pairs_checked": len(mixed_pairs),
+        "allow_gate_a_jitter_us": jitter_us,
+        "gate_a_passed": gate_a_ok,
+        "gate_b_passed": gate_b_ok,
+        "gate_c_passed": gate_c_ok,
+        "gate_a_jitter_notes": gate_a_jitter_notes,
+    }
+    return summary, checks
+
+
+def audit_bench_long_ctx_json(
+    path: pathlib.Path,
+    label: str = "bench_long_ctx",
+    waivers: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], List[CheckResult]]:
+    """Ingest valinor-engine --bench-long-ctx JSON and enforce delta_ms <= gate_limit_ms & 0 graph thrash."""
+    waivers = waivers or {}
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"Expected JSON object in --bench-long-ctx JSON: {path}")
+
+    points = doc.get("points") if isinstance(doc.get("points"), list) else []
+    delta_ms = _finite_float_or_none(doc.get("delta_ms"))
+    gate_limit_ms = _finite_float_or_none(doc.get("gate_limit_ms"))
+    if gate_limit_ms is None:
+        gate_limit_ms = _finite_float_or_none(doc.get("limit_ms"))
+    phys_ms = _finite_float_or_none(doc.get("physical_kv_read_ms"))
+
+    scale_fails: List[str] = []
+    if len(points) >= 2:
+        p_first = _finite_float_or_none(points[0].get("update_p50_ms"))
+        p_last = _finite_float_or_none(points[-1].get("update_p50_ms"))
+        if p_first is not None and p_last is not None:
+            recomp_delta = p_last - p_first
+            if delta_ms is None:
+                delta_ms = recomp_delta
+            elif abs(recomp_delta - delta_ms) > 0.05:
+                scale_fails.append(f"delta_ms={delta_ms:.3f} contradicts points diff={recomp_delta:.3f} ms")
+
+    eff_limit_ms = gate_limit_ms
+    if phys_ms is not None and phys_ms >= 0.0:
+        phys_lim = max(1.5, 2.5 * phys_ms)
+        eff_limit_ms = min(eff_limit_ms, phys_lim) if eff_limit_ms is not None else phys_lim
+
+    if delta_ms is None or eff_limit_ms is None:
+        scale_fails.append(f"missing delta_ms ({delta_ms}) or gate_limit_ms ({gate_limit_ms})")
+    elif delta_ms > eff_limit_ms + 1e-9:
+        scale_fails.append(f"delta_ms={delta_ms:.3f} ms > gate_limit_ms={eff_limit_ms:.3f} ms")
+
+    if doc.get("passed") is False:
+        scale_fails.append("reported passed=False")
+
+    thrash_reported = int(_finite_float_or_none(doc.get("graph_thrash_captures")) or 0)
+    thrash_points = sum(
+        int(_finite_float_or_none(pt.get("graph_captures_delta")) or 0)
+        for pt in points
+        if isinstance(pt, dict)
+    )
+    thrash_total = max(thrash_reported, thrash_points)
+    thrash_ok = thrash_total == 0
+
+    scale_ok = len(scale_fails) == 0
+    checks = [
+        _make_waivable_check(
+            f"{label}.scaling_delta_ms",
+            scale_ok,
+            (
+                f"PASS (kv {doc.get('baseline_kv_tokens')}->{doc.get('max_kv_tokens')}: "
+                f"delta_ms={delta_ms:.3f} <= gate_limit_ms={eff_limit_ms:.3f} ms, phys={phys_ms})"
+                if (scale_ok and delta_ms is not None and eff_limit_ms is not None)
+                else f"FAIL: {'; '.join(scale_fails)}"
+            ),
+            waivers,
+            metrics={
+                "delta_ms": delta_ms,
+                "gate_limit_ms": eff_limit_ms,
+                "physical_kv_read_ms": phys_ms,
+            },
+        ),
+        _make_waivable_check(
+            f"{label}.zero_graph_thrash",
+            thrash_ok,
+            f"graph_thrash_captures={thrash_total} (reported={thrash_reported}, points_sum={thrash_points}; required 0)",
+            waivers,
+            metrics={"graph_thrash_captures": thrash_total},
+        ),
+    ]
+    summary = {
+        "source": str(path),
+        "model_name": doc.get("model_name", ""),
+        "baseline_kv_tokens": doc.get("baseline_kv_tokens"),
+        "max_kv_tokens": doc.get("max_kv_tokens"),
+        "delta_ms": delta_ms,
+        "gate_limit_ms": eff_limit_ms,
+        "graph_thrash_captures": thrash_total,
+        "passed": scale_ok and thrash_ok,
+    }
+    return summary, checks
+
+
+def audit_quant_slices_json(
+    path: pathlib.Path,
+    label: str = "quant_slices",
+    min_slices: int = 36,
+    waivers: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], List[CheckResult]]:
+    """Ingest test_quant_slices.py JSON and verify overall_passed == True (36/36, 0.000 MiB spill)."""
+    waivers = waivers or {}
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"Expected JSON object in --quant-slices-json: {path}")
+
+    overall_fails: List[str] = []
+    has_overall = ("overall_passed" in doc) or ("all_passed" in doc)
+    if not has_overall:
+        overall_fails.append("missing overall_passed / all_passed verdict field")
+    else:
+        if "overall_passed" in doc and not bool(doc["overall_passed"]):
+            overall_fails.append("overall_passed=False")
+        if "all_passed" in doc and not bool(doc["all_passed"]):
+            overall_fails.append("all_passed=False")
+
+    pass4_skipped = bool(doc.get("pass4_skipped", False))
+    for pkey in ("pass1_passed", "pass2_passed", "monotonicity_passed", "pass3_passed", "pass4_passed", "pass5_passed"):
+        if pkey == "pass4_passed" and pass4_skipped:
+            continue
+        if pkey in doc and not bool(doc[pkey]):
+            overall_fails.append(f"{pkey}=False")
+
+    slices = doc.get("slices") if isinstance(doc.get("slices"), list) else []
+    total_slices = len(slices) if slices else int(_finite_float_or_none(doc.get("slices_tested")) or 0)
+    passed_slices = (
+        sum(1 for s in slices if isinstance(s, dict) and bool(s.get("overall_pass", False)))
+        if slices
+        else (total_slices if (has_overall and not overall_fails) else 0)
+    )
+    failed_slice_names = [
+        str(s.get("quant_name", "?"))
+        for s in slices
+        if isinstance(s, dict) and not bool(s.get("overall_pass", False))
+    ]
+    if total_slices < int(min_slices):
+        overall_fails.append(f"slices_tested={total_slices} < required {min_slices}")
+    if failed_slice_names:
+        overall_fails.append(f"failed slices ({len(failed_slice_names)}): {', '.join(failed_slice_names[:6])}")
+
+    doc_failures = doc.get("failures") if isinstance(doc.get("failures"), list) else []
+    if doc_failures:
+        overall_fails.append(f"{len(doc_failures)} failure(s): {doc_failures[0]}")
+
+    # WDDM shared spill check across all slices (<= 0.1 MiB, target 0.000 MiB)
+    spill_vals: List[float] = []
+    spilling_slices: List[str] = []
+    for s in slices:
+        if not isinstance(s, dict):
+            continue
+        sp = _finite_float_or_none(s.get("peak_spill_mib"))
+        if sp is not None:
+            spill_vals.append(sp)
+            if sp > 0.1 + 1e-9:
+                spilling_slices.append(f"{s.get('quant_name', '?')}={sp:.3f} MiB")
+    for top_sp_k in ("max_peak_spill_mib", "wddm_shared_spill_mib"):
+        tsp = _finite_float_or_none(doc.get(top_sp_k))
+        if tsp is not None:
+            spill_vals.append(tsp)
+            if tsp > 0.1 + 1e-9:
+                spilling_slices.append(f"{top_sp_k}={tsp:.3f} MiB")
+
+    max_spill_mib = max(spill_vals) if spill_vals else 0.0
+    spill_ok = (len(spilling_slices) == 0) and (max_spill_mib <= 0.1 + 1e-9)
+    overall_ok = len(overall_fails) == 0
+
+    checks = [
+        _make_waivable_check(
+            f"{label}.overall_passed",
+            overall_ok,
+            (
+                f"PASS ({passed_slices}/{total_slices} slices passed, arch={doc.get('gpu_arch', 'unknown')})"
+                if overall_ok
+                else f"FAIL ({passed_slices}/{total_slices}): {'; '.join(overall_fails[:5])}"
+            ),
+            waivers,
+            metrics={"passed_slices": passed_slices, "total_slices": total_slices},
+        ),
+        _make_waivable_check(
+            f"{label}.wddm_shared_spill",
+            spill_ok,
+            (
+                f"max_peak_spill_mib={max_spill_mib:.3f} MiB across {len(spill_vals)} slice(s) (required <= 0.1 MiB)"
+                if spill_ok
+                else f"WDDM shared spill detected: {', '.join(spilling_slices[:5])}"
+            ),
+            waivers,
+            metrics={"max_peak_spill_mib": round(max_spill_mib, 4)},
+        ),
+    ]
+    summary = {
+        "source": str(path),
+        "gpu_arch": doc.get("gpu_arch", ""),
+        "passed_slices": passed_slices,
+        "total_slices": total_slices,
+        "max_peak_spill_mib": round(max_spill_mib, 4),
+        "overall_passed": overall_ok and spill_ok,
+    }
+    return summary, checks
+
+
+def audit_mixed_gguf_vs_q4k(
+    mixed_path: pathlib.Path,
+    q4k_path: pathlib.Path,
+    model_cfg: Dict[str, Any],
+    waivers: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], List[CheckResult]]:
+    """Mandate #4 real mixed-quant GGUF sanity check: all-VRAM lower-BPW mixed beats host-streamed Q4_K."""
+    waivers = waivers or {}
+    mixed_t1 = parse_tier1_bench_json(mixed_path, model_cfg)
+    q4k_t1 = parse_tier1_bench_json(q4k_path, model_cfg)
+
+    m_p50 = float(mixed_t1.get("engine_bench_unprofiled_step_p50_ms") or 0.0)
+    q_p50 = float(q4k_t1.get("engine_bench_unprofiled_step_p50_ms") or 0.0)
+    m_dec = float(mixed_t1.get("weighted_decode_tok_s") or 0.0)
+    q_dec = float(q4k_t1.get("weighted_decode_tok_s") or 0.0)
+
+    p50_ok = (m_p50 > 0.0) and (q_p50 > 0.0) and (m_p50 < q_p50)
+    dec_ok = (m_dec > 0.0) and (q_dec > 0.0) and (m_dec > q_dec)
+    p50_delta_pct = ((m_p50 - q_p50) / q_p50 * 100.0) if q_p50 > 0.0 else 0.0
+    dec_delta_pct = ((m_dec - q_dec) / q_dec * 100.0) if q_dec > 0.0 else 0.0
+
+    checks = [
+        _make_waivable_check(
+            "mixed_gguf_vs_q4k.update_p50_ms",
+            p50_ok,
+            f"mixed update_p50_ms={m_p50:.2f} ms < Q4_K={q_p50:.2f} ms ({p50_delta_pct:+.2f}%)",
+            waivers,
+            metrics={"mixed_update_p50_ms": m_p50, "q4k_update_p50_ms": q_p50},
+        ),
+        _make_waivable_check(
+            "mixed_gguf_vs_q4k.weighted_decode_tok_s",
+            dec_ok,
+            f"mixed weighted_decode_tok_s={m_dec:.2f} t/s > Q4_K={q_dec:.2f} t/s ({dec_delta_pct:+.2f}%)",
+            waivers,
+            metrics={"mixed_weighted_decode_tok_s": m_dec, "q4k_weighted_decode_tok_s": q_dec},
+        ),
+    ]
+    summary = {
+        "mixed_source": str(mixed_path),
+        "q4k_source": str(q4k_path),
+        "mixed_update_p50_ms": m_p50,
+        "q4k_update_p50_ms": q_p50,
+        "mixed_weighted_decode_tok_s": m_dec,
+        "q4k_weighted_decode_tok_s": q_dec,
+        "passed": p50_ok and dec_ok,
+    }
+    return summary, checks
+
+
+def run_hardening_subprocess_audit(
+    check_name: str,
+    script_filename: str,
+    script_args: Sequence[str],
+    waivers: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, Any], CheckResult]:
+    """Run one of the WP-H1..H5 stdlib static audit scripts as a subprocess gate."""
+    waivers = waivers or {}
+    script_path = pathlib.Path(__file__).resolve().parent / script_filename
+    if not script_path.is_file():
+        chk = _make_waivable_check(
+            check_name,
+            False,
+            f"hardening audit script not found: {script_path}",
+            waivers,
+        )
+        return {"script": str(script_path), "returncode": 2, "passed": False}, chk
+
+    cmd = [sys.executable, str(script_path), *script_args]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False)
+    passed = proc.returncode == 0
+    out_lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    err_lines = [ln.strip() for ln in (proc.stderr or "").splitlines() if ln.strip()]
+    if passed:
+        headline = out_lines[-1] if out_lines else f"{script_filename} exited 0"
+    else:
+        headline = (
+            "; ".join(err_lines[:3])
+            if err_lines
+            else (out_lines[-1] if out_lines else f"{script_filename} exited {proc.returncode}")
+        )
+    chk = _make_waivable_check(
+        check_name,
+        passed,
+        f"rc={proc.returncode}: {headline}",
+        waivers,
+        metrics={"returncode": proc.returncode, "script": script_filename},
+    )
+    summary = {
+        "script": str(script_path),
+        "args": list(script_args),
+        "returncode": proc.returncode,
+        "passed": passed,
+        "summary": headline,
+    }
+    return summary, chk
+
+
+# ---------------------------------------------------------------------------
 # Gate Orchestrator
 # ---------------------------------------------------------------------------
 
@@ -2314,6 +3223,8 @@ def parse_waivers(raw_waivers: Sequence[str]) -> Dict[str, str]:
 def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     checks: List[CheckResult] = []
     dev_proxy = bool(cfg.get("dev_proxy", False))
+    enforce_hardening = bool(cfg.get("hardening", False))
+    enforce_autopilot_drift = bool(cfg.get("autopilot_drift", False))
     report: Dict[str, Any] = {
         "provenance_tier": PROVENANCE_TIER_DEV_PROXY if dev_proxy else PROVENANCE_TIER_STANDARD,
         "preset": cfg.get("preset"),
@@ -2322,6 +3233,7 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         "roofline": {},
         "rocprofv3": {},
         "coverage": {},
+        "hardening": {},
     }
 
     preset_name = cfg.get("preset")
@@ -2471,6 +3383,8 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
                 topology_label=topo_key,
                 allow_warm_cache=allow_warm_cache,
                 waivers=waivers,
+                enforce_hardening=enforce_hardening,
+                enforce_autopilot_drift=enforce_autopilot_drift,
             )
             dev_proxy_raw[topo_key] = raw_doc
         else:
@@ -2692,8 +3606,89 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             )
         )
 
+    # WP-H6 Hardening Gates: --bench-quants-json / --bench-quants-win / --bench-quants-linux
+    allow_gate_a_jitter_us = float(cfg.get("allow_gate_a_jitter_us") or 0.0)
+    bq_inputs: List[Tuple[str, pathlib.Path]] = []
+    raw_bq_list = _as_path_list(cfg.get("bench_quants_json"))
+    for idx, bq_path in enumerate(raw_bq_list):
+        lbl = "bench_quants" if len(raw_bq_list) == 1 else f"bench_quants[{bq_path.stem or idx}]"
+        bq_inputs.append((lbl, bq_path))
+    if cfg.get("bench_quants_win"):
+        bq_inputs.append(("bench_quants_win", pathlib.Path(cfg["bench_quants_win"])))
+    if cfg.get("bench_quants_linux"):
+        bq_inputs.append(("bench_quants_linux", pathlib.Path(cfg["bench_quants_linux"])))
+    for bq_label, bq_path in bq_inputs:
+        bq_sum, bq_checks = audit_bench_quants_json(
+            bq_path,
+            label=bq_label,
+            allow_gate_a_jitter_us=allow_gate_a_jitter_us,
+            waivers=waivers,
+        )
+        report["hardening"].setdefault("bench_quants", {})[bq_label] = bq_sum
+        checks.extend(bq_checks)
+
+    # WP-H6 Hardening Gate: --bench-long-ctx-json
+    lc_paths = _as_path_list(cfg.get("bench_long_ctx_json"))
+    for idx, lc_path in enumerate(lc_paths):
+        lbl = "bench_long_ctx" if len(lc_paths) == 1 else f"bench_long_ctx[{lc_path.stem or idx}]"
+        lc_sum, lc_checks = audit_bench_long_ctx_json(lc_path, label=lbl, waivers=waivers)
+        report["hardening"].setdefault("bench_long_ctx", {})[lbl] = lc_sum
+        checks.extend(lc_checks)
+
+    # WP-H6 Hardening Gate: --quant-slices-json
+    min_quant_slices = int(cfg.get("min_quant_slices") if cfg.get("min_quant_slices") is not None else 36)
+    qs_paths = _as_path_list(cfg.get("quant_slices_json"))
+    for idx, qs_path in enumerate(qs_paths):
+        lbl = "quant_slices" if len(qs_paths) == 1 else f"quant_slices[{qs_path.stem or idx}]"
+        qs_sum, qs_checks = audit_quant_slices_json(
+            qs_path,
+            label=lbl,
+            min_slices=min_quant_slices,
+            waivers=waivers,
+        )
+        report["hardening"].setdefault("quant_slices", {})[lbl] = qs_sum
+        checks.extend(qs_checks)
+
+    # WP-H6 Mandate #4 Real Mixed-Quant GGUF vs Host-Streamed Q4_K Tier-1 Sanity Check
+    mixed_t1_path = cfg.get("mixed_gguf_tier1_json")
+    q4k_t1_path = cfg.get("q4k_tier1_json")
+    if mixed_t1_path or q4k_t1_path:
+        eff_q4k_path = q4k_t1_path or cfg.get("tier1_win")
+        if not mixed_t1_path or not eff_q4k_path:
+            raise ValueError(
+                "--mixed-gguf-tier1-json requires --q4k-tier1-json (or --tier1-win) for Q4_K comparison"
+            )
+        mg_sum, mg_checks = audit_mixed_gguf_vs_q4k(
+            pathlib.Path(mixed_t1_path),
+            pathlib.Path(eff_q4k_path),
+            model_cfg=model_cfg,
+            waivers=waivers,
+        )
+        report["hardening"]["mixed_gguf_vs_q4k"] = mg_sum
+        checks.extend(mg_checks)
+
+    # WP-H6 Static Hardening Subprocess Audits
+    static_audit_specs = (
+        ("quant_parity_root", "hardening.quant_parity", "check_quant_parity.py", "--root"),
+        ("ecosystem_sync_root", "hardening.ecosystem_sync", "check_ecosystem_sync.py", "--repo-root"),
+        ("error_logging_root", "hardening.error_logging", "check_error_logging.py", "--root"),
+        ("cpu_portability_root", "hardening.cpu_portability", "check_cpu_portability.py", "--root"),
+    )
+    for cfg_key, chk_name, script_name, flag_name in static_audit_specs:
+        if cfg.get(cfg_key):
+            sa_sum, sa_chk = run_hardening_subprocess_audit(
+                chk_name,
+                script_name,
+                [flag_name, str(pathlib.Path(cfg[cfg_key]).resolve())],
+                waivers=waivers,
+            )
+            report["hardening"].setdefault("static_audits", {})[chk_name] = sa_sum
+            checks.append(sa_chk)
+
     if not checks:
-        raise ValueError("No gate checks were requested (provide BetterBench/PerfMon/rocprofv3/coverage inputs or --selftest)")
+        raise ValueError(
+            "No gate checks were requested (provide BetterBench/PerfMon/rocprofv3/coverage/hardening inputs or --selftest)"
+        )
 
     failed_checks = [c for c in checks if not c.passed]
     waived_checks = [c for c in checks if c.waived]
@@ -3169,11 +4164,274 @@ def run_selftest() -> int:
         rc_ex, rep_ex = run_gate({"zone1_root": str(z1_dir)})
         assert rc_ex == 1 and any(c["name"] == "zone1.zero_lcov_excl" and not c["passed"] for c in rep_ex["checks"])
 
+        # Case 8a: muse-g1d preset (ratcheted Gate G1C self-baselines & max_offloaded_layers=6)
+        bb_win_g1d = td / "bb_win_g1d.json"
+        _make_synthetic_bb_json(bb_win_g1d, 156.0, 35.4, 125.0, {2000: 2800.0, 8000: 2810.0, 16000: 2760.0, 32000: 2630.0})
+        win_pf_g1d = td / "win_pf_g1d.json"
+        _make_synthetic_win_perfmon(win_pf_g1d, offloaded_layers=6, step_p50_ms=35.4, spill_mib=0.0, in_engine_h2d_transfer_gbps=48.0)
+        rc_g1d_ok, rep_g1d_ok = run_gate({"preset": "muse-g1d", "bb_win_1x": str(bb_win_g1d), "win_perfmon": str(win_pf_g1d)})
+        assert rc_g1d_ok == 0, f"Expected muse-g1d PASS: {[c for c in rep_g1d_ok['checks'] if not c['passed']]}"
+
+        bb_win_g1d_reg = td / "bb_win_g1d_reg.json"
+        _make_synthetic_bb_json(bb_win_g1d_reg, 156.0, 35.4, 125.0, {2000: 2650.0, 8000: 2810.0, 16000: 2760.0, 32000: 2630.0})
+        rc_g1d_reg, rep_g1d_reg = run_gate({"preset": "muse-g1d", "bb_win_1x": str(bb_win_g1d_reg)})
+        assert rc_g1d_reg == 1 and any(c["name"] == "self.win_1x.prefill_2k" and not c["passed"] for c in rep_g1d_reg["checks"])
+
+        win_pf_k7_g1d = td / "win_pf_k7_g1d.json"
+        _make_synthetic_win_perfmon(win_pf_k7_g1d, offloaded_layers=7, step_p50_ms=35.5, spill_mib=0.0, in_engine_h2d_transfer_gbps=48.0)
+        rc_g1d_k7, rep_g1d_k7 = run_gate({"preset": "muse-g1d", "win_perfmon": str(win_pf_k7_g1d)})
+        assert rc_g1d_k7 == 1 and any(c["name"] == "win_1x.offloaded_ffn_layers" and not c["passed"] for c in rep_g1d_k7["checks"])
+
+        # Case 8b: WP-H6 --dev-proxy --hardening & --autopilot-drift (Phase 0 + 4A/4B/4C PASS & FAIL)
+        def _write_hardening_t2(
+            out_p: pathlib.Path,
+            *,
+            p0_pass: bool = True,
+            p0_actual: float = 15250.0,
+            p4a_ssd_writes: int = 0,
+            p4b_delta: float = 0.65,
+            p4c_acc_ok: bool = True,
+        ) -> None:
+            gaps = [35.0, 0.01, 0.01, 0.01, 0.01] * 8
+            ss = {
+                cat: [{
+                    "ok": True, "prompt_id": f"{cat}-0", "ttft_ms": 125.0, "wall_ms": 125.0 + sum(gaps),
+                    "prompt_tokens": 200, "completion_tokens": 41, "cached_tokens": 0,
+                    "update_gaps_ms": gaps, "decode_tps": 40.0 / (sum(gaps) / 1000.0),
+                    "client_pp_tps": 200.0 / 0.125, "pp_tps": 200.0 / 0.125,
+                }]
+                for cat in DEFAULT_BB_WEIGHTS
+            }
+            doc = {
+                "schema_version": 1,
+                "provenance_tier": PROVENANCE_TIER_DEV_PROXY,
+                "tool": "valinor_dev_server_bench",
+                "config": {"unique_nonce": True, "burst_threshold_ms": 2.0, "weights": DEFAULT_BB_WEIGHTS},
+                "phase0_preflight": {"health": {"status": "ok", "model_loaded": True}},
+                "phase0_autopilot_drift": {
+                    "skipped": False,
+                    "pass": p0_pass,
+                    "passed": p0_pass,
+                    "planned_total_vram_mib": 15200.0,
+                    "actual_vram_mib": p0_actual,
+                    "drift_mib": round(p0_actual - 15200.0, 2),
+                    "drift_pct": round((p0_actual - 15200.0) / 15200.0 * 100.0, 2),
+                    "under_estimate_fail": not p0_pass,
+                    "over_estimate_fail": False,
+                },
+                "single_stream": ss,
+                "prefill": [
+                    {
+                        "target_depth": 1656, "bucket_depth": 2000, "skipped": False,
+                        "prompt_tokens": [1656], "ttft_ms": [600.0], "pp_tps": [2760.0],
+                        "server_prompt_per_second": [2760.0], "client_pp_tps": [2760.0], "cached_tokens": [0],
+                    }
+                ],
+                "phase4_guards": {"skipped": False, "passed": True, "checks": {"turn1_cold_prefix": {"passed": True}}},
+                "phase4a_hermes_cache": {
+                    "skipped": False,
+                    "pass": p4a_ssd_writes == 0,
+                    "passed": p4a_ssd_writes == 0,
+                    "invariants": {
+                        "zero_ssd_write_storm": {
+                            "pass": p4a_ssd_writes == 0,
+                            "passed": p4a_ssd_writes == 0,
+                            "new_or_modified_valkv_count": p4a_ssd_writes,
+                            "server_disk_writes_bytes_delta": p4a_ssd_writes * 65536,
+                            "allowed_pinned_writes": 0,
+                        },
+                        "zero_redundant_ram_reupload": {"pass": True, "passed": True, "cache_ram_hits_delta": 0},
+                    },
+                },
+                "phase4b_long_ctx_decode": {
+                    "skipped": False,
+                    "pass": p4b_delta <= 1.5,
+                    "passed": p4b_delta <= 1.5,
+                    "delta_ms": p4b_delta,
+                    "limit_ms": 1.5,
+                    "physical_kv_read_ms": 0.45,
+                    "graph_thrash_captures": 0,
+                },
+                "phase4c_telemetry": {
+                    "skipped": False,
+                    "pass": p4c_acc_ok,
+                    "passed": p4c_acc_ok,
+                    "invariants": {
+                        "draft_acceptance_bounds": {
+                            "pass": p4c_acc_ok,
+                            "passed": p4c_acc_ok,
+                            "violations": [] if p4c_acc_ok else ["metrics.spec.acceptance=7.15 (required 0.0 <= v <= 1.0)"],
+                        },
+                    },
+                },
+                "os_vram_telemetry": {"wddm_shared_spill_mib": 0.0, "peak_local_mib": 15250.0, "dxgi_local_budget_mib": 15419.46, "passed": True},
+            }
+            out_p.write_text(json.dumps(doc), encoding="utf-8")
+
+        t2_ok = td / "t2_hardening_ok.json"
+        _write_hardening_t2(t2_ok)
+        rc_h_ok, rep_h_ok = run_gate({"dev_proxy": True, "hardening": True, "autopilot_drift": True, "bb_win_1x": str(t2_ok)})
+        assert rc_h_ok == 0, f"Expected --dev-proxy --hardening PASS: {[c for c in rep_h_ok['checks'] if not c['passed']]}"
+
+        t2_p0 = td / "t2_p0_fail.json"
+        _write_hardening_t2(t2_p0, p0_pass=False, p0_actual=16200.0)
+        rc_p0, rep_p0 = run_gate({"dev_proxy": True, "autopilot_drift": True, "bb_win_1x": str(t2_p0)})
+        assert rc_p0 == 1 and any(c["name"] == "win_1x.phase0_autopilot_drift" and not c["passed"] for c in rep_p0["checks"])
+
+        t2_4a = td / "t2_4a_fail.json"
+        _write_hardening_t2(t2_4a, p4a_ssd_writes=3)
+        rc_4a, rep_4a = run_gate({"dev_proxy": True, "hardening": True, "bb_win_1x": str(t2_4a)})
+        assert rc_4a == 1 and any(c["name"] == "win_1x.phase4a_hermes_cache" and not c["passed"] for c in rep_4a["checks"])
+
+        t2_4b = td / "t2_4b_fail.json"
+        _write_hardening_t2(t2_4b, p4b_delta=4.8)
+        rc_4b, rep_4b = run_gate({"dev_proxy": True, "hardening": True, "bb_win_1x": str(t2_4b)})
+        assert rc_4b == 1 and any(c["name"] == "win_1x.phase4b_long_ctx_decode" and not c["passed"] for c in rep_4b["checks"])
+
+        t2_4c = td / "t2_4c_fail.json"
+        _write_hardening_t2(t2_4c, p4c_acc_ok=False)
+        rc_4c, rep_4c = run_gate({"dev_proxy": True, "hardening": True, "bb_win_1x": str(t2_4c)})
+        assert rc_4c == 1 and any(c["name"] == "win_1x.phase4c_telemetry" and not c["passed"] for c in rep_4c["checks"])
+
+        # Case 8c: --bench-quants-json (Gates A/B/C + --allow-gate-a-jitter-us)
+        def _write_bq(out_p: pathlib.Path, iq_t16: float = 0.28, mix_t16: float = 0.31, iq_t512: float = 170.0) -> None:
+            doc = {
+                "tool": "valinor_bench_quants",
+                "schema_version": 1,
+                "gpu_name": "RX 9070 XT",
+                "gcn_arch_name": "gfx1201",
+                "quants": [
+                    {"quant_name": "Q4_K", "bpw": 4.5, "is_native_float": False, "compiled": True,
+                     "square": {"t16_ms": 0.10, "t512_eff_tflops": 200.0},
+                     "swiglu": {"t16_ms": 0.30, "t512_eff_tflops": 200.0, "t512_pct_of_q4k": 100.0}},
+                    {"quant_name": "IQ3_S", "bpw": 3.44, "is_native_float": False, "compiled": True,
+                     "square": {"t16_ms": 0.09, "t512_eff_tflops": 180.0},
+                     "swiglu": {"t16_ms": iq_t16, "t512_eff_tflops": iq_t512, "t512_pct_of_q4k": iq_t512 / 2.0}},
+                ],
+                "mixed_pairs": [
+                    {"name": "IQ2_XXS+IQ3_S",
+                     "swiglu_t16_ms": mix_t16, "swiglu_ref_t16_ms": 0.30, "swiglu_t16_overhead_pct": (mix_t16 - 0.30) / 0.30 * 100.0,
+                     "swiglu_t512_ms": 2.05, "swiglu_ref_t512_ms": 2.00, "swiglu_t512_overhead_pct": 2.5,
+                     "qkvg_t16_ms": 0.15, "qkvg_ref_t16_ms": 0.15, "qkvg_t16_overhead_pct": 0.0,
+                     "qkvg_t512_ms": 1.02, "qkvg_ref_t512_ms": 1.00, "qkvg_t512_overhead_pct": 2.0},
+                ],
+                "gates": {
+                    "gate_a_passed": iq_t16 <= 0.33,
+                    "gate_b_passed": ((mix_t16 - 0.30) / 0.30 * 100.0) <= 12.0,
+                    "gate_c_passed": (iq_t512 / 2.0) >= 75.0,
+                },
+            }
+            out_p.write_text(json.dumps(doc), encoding="utf-8")
+
+        bq_ok = td / "bq_ok.json"
+        _write_bq(bq_ok)
+        rc_bq_ok, _ = run_gate({"bench_quants_json": [str(bq_ok)]})
+        assert rc_bq_ok == 0
+
+        bq_jit = td / "bq_jit.json"
+        _write_bq(bq_jit, iq_t16=0.338)  # +8 us over 1.10 * 0.30 = 0.330 ms
+        rc_bq_strict, rep_bq_strict = run_gate({"bench_quants_json": [str(bq_jit)]})
+        assert rc_bq_strict == 1 and any(c["name"] == "bench_quants.gate_a_monotonicity" and not c["passed"] for c in rep_bq_strict["checks"])
+        rc_bq_waiv_jit, _ = run_gate({"bench_quants_json": [str(bq_jit)], "allow_gate_a_jitter_us": 15.0})
+        assert rc_bq_waiv_jit == 0
+
+        bq_bc_fail = td / "bq_bc_fail.json"
+        _write_bq(bq_bc_fail, mix_t16=0.38, iq_t512=120.0)
+        rc_bq_bc, rep_bq_bc = run_gate({"bench_quants_json": [str(bq_bc_fail)]})
+        assert rc_bq_bc == 1
+        failed_bc = {c["name"] for c in rep_bq_bc["checks"] if not c["passed"]}
+        assert "bench_quants.gate_b_mixed_overhead" in failed_bc and "bench_quants.gate_c_prefill_parity" in failed_bc
+
+        # Case 8d: --bench-long-ctx-json PASS & FAIL (delta > limit, graph thrash > 0)
+        lc_ok = td / "lc_ok.json"
+        lc_ok.write_text(
+            json.dumps({
+                "tool": "valinor_bench_long_ctx", "baseline_kv_tokens": 512, "max_kv_tokens": 32768,
+                "delta_ms": 0.42, "physical_kv_read_ms": 0.31, "gate_limit_ms": 1.5,
+                "graph_thrash_captures": 0, "passed": True,
+                "points": [{"kv_tokens": 512, "update_p50_ms": 20.0, "graph_captures_delta": 0},
+                           {"kv_tokens": 32768, "update_p50_ms": 20.42, "graph_captures_delta": 0}],
+            }),
+            encoding="utf-8",
+        )
+        assert run_gate({"bench_long_ctx_json": [str(lc_ok)]})[0] == 0
+
+        lc_bad = td / "lc_bad.json"
+        lc_bad.write_text(
+            json.dumps({
+                "tool": "valinor_bench_long_ctx", "baseline_kv_tokens": 512, "max_kv_tokens": 32768,
+                "delta_ms": 5.2, "physical_kv_read_ms": 0.31, "gate_limit_ms": 1.5,
+                "graph_thrash_captures": 4, "passed": False,
+                "points": [{"kv_tokens": 512, "update_p50_ms": 20.0, "graph_captures_delta": 0},
+                           {"kv_tokens": 32768, "update_p50_ms": 25.2, "graph_captures_delta": 4}],
+            }),
+            encoding="utf-8",
+        )
+        rc_lcb, rep_lcb = run_gate({"bench_long_ctx_json": [str(lc_bad)]})
+        assert rc_lcb == 1
+        failed_lc = {c["name"] for c in rep_lcb["checks"] if not c["passed"]}
+        assert "bench_long_ctx.scaling_delta_ms" in failed_lc and "bench_long_ctx.zero_graph_thrash" in failed_lc
+
+        # Case 8e: --quant-slices-json PASS (36/36, 0.000 MiB) & FAIL
+        qs_ok = td / "qs_ok.json"
+        qs_ok.write_text(
+            json.dumps({
+                "tool": "valinor_test_quant_slices", "gpu_arch": "gfx12", "slices_tested": 36,
+                "pass1_passed": True, "pass2_passed": True, "monotonicity_passed": True,
+                "pass3_passed": True, "pass4_passed": True, "pass5_passed": True,
+                "all_passed": True, "overall_passed": True, "failures": [],
+                "slices": [{"quant_name": f"Q{i}", "overall_pass": True, "peak_spill_mib": 0.0} for i in range(36)],
+            }),
+            encoding="utf-8",
+        )
+        assert run_gate({"quant_slices_json": [str(qs_ok)]})[0] == 0
+
+        qs_bad = td / "qs_bad.json"
+        qs_bad.write_text(
+            json.dumps({
+                "tool": "valinor_test_quant_slices", "gpu_arch": "gfx12", "slices_tested": 36,
+                "all_passed": False, "overall_passed": False, "failures": ["IQ1_M failed Pass 2"],
+                "slices": ([{"quant_name": f"Q{i}", "overall_pass": True, "peak_spill_mib": 0.0} for i in range(35)]
+                           + [{"quant_name": "IQ1_M", "overall_pass": False, "peak_spill_mib": 12.5}]),
+            }),
+            encoding="utf-8",
+        )
+        rc_qsb, rep_qsb = run_gate({"quant_slices_json": [str(qs_bad)]})
+        assert rc_qsb == 1
+        failed_qs = {c["name"] for c in rep_qsb["checks"] if not c["passed"]}
+        assert "quant_slices.overall_passed" in failed_qs and "quant_slices.wddm_shared_spill" in failed_qs
+
+        # Case 8f: --mixed-gguf-tier1-json vs --q4k-tier1-json PASS & FAIL
+        t1_q4k = td / "t1_q4k.json"
+        t1_q4k.write_text(json.dumps({"summary": {"update_p50_ms": 36.2, "weighted_decode_tok_s": 250.0}}), encoding="utf-8")
+        t1_mix_fast = td / "t1_mix_fast.json"
+        t1_mix_fast.write_text(json.dumps({"summary": {"update_p50_ms": 27.9, "weighted_decode_tok_s": 302.5}}), encoding="utf-8")
+        t1_mix_slow = td / "t1_mix_slow.json"
+        t1_mix_slow.write_text(json.dumps({"summary": {"update_p50_ms": 42.1, "weighted_decode_tok_s": 210.0}}), encoding="utf-8")
+        assert run_gate({"mixed_gguf_tier1_json": str(t1_mix_fast), "q4k_tier1_json": str(t1_q4k)})[0] == 0
+        rc_ms, rep_ms = run_gate({"mixed_gguf_tier1_json": str(t1_mix_slow), "q4k_tier1_json": str(t1_q4k)})
+        assert rc_ms == 1
+        failed_ms = {c["name"] for c in rep_ms["checks"] if not c["passed"]}
+        assert "mixed_gguf_vs_q4k.update_p50_ms" in failed_ms and "mixed_gguf_vs_q4k.weighted_decode_tok_s" in failed_ms
+
+        # Case 8g: Subprocess static hardening audit (--error-logging-root & --cpu-portability-root)
+        clean_sub = td / "clean_valinor_sub"
+        (clean_sub / "server" / "src").mkdir(parents=True)
+        (clean_sub / "server" / "src" / "ok.cpp").write_text("int ok_fn() { return 0; }\n", encoding="utf-8")
+        rc_sub_ok, _ = run_gate({"error_logging_root": str(clean_sub), "cpu_portability_root": str(clean_sub)})
+        assert rc_sub_ok == 0
+        (clean_sub / "server" / "src" / "bad.cpp").write_text(
+            "void bad() { try { throw 1; } catch (...) {} }\n", encoding="utf-8"
+        )
+        rc_sub_bad, rep_sub_bad = run_gate({"error_logging_root": str(clean_sub)})
+        assert rc_sub_bad == 1 and any(c["name"] == "hardening.error_logging" and not c["passed"] for c in rep_sub_bad["checks"])
+
     print(
         "[check_roofline_gate] self-test PASS "
-        "(valid G1C, legacy <=2% + waiver, self-ratchet, BB hygiene/consistency, "
+        "(valid G1C & G1D, legacy <=2% + waiver, self-ratchet, BB hygiene/consistency, "
         "rocprofv3 interval-union + wall-time gate + LOW-R2-3 Draft, Win spill/layers/dual-roofline/"
-        "hw-cal-win precedence/copy-BW ban/incl-FC/non-tautological H2D, llvm-cov + zero LCOV_EXCL)"
+        "hw-cal-win precedence/copy-BW ban/incl-FC/non-tautological H2D, llvm-cov + zero LCOV_EXCL, "
+        "WP-H6 hardening: Phase 0/4A/4B/4C, bench-quants A/B/C, bench-long-ctx, quant-slices 36/36, mixed-GGUF, static audits)"
     )
     return 0
 
@@ -3202,16 +4460,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Tier 2 dev-proxy mode: accept dev_server_bench.py JSONs (provenance_tier='tier2_dev_proxy', schema_version=1)",
     )
-    p.add_argument("--bb-linux-1x", type=pathlib.Path, default=None, help="1x Linux BetterBench (or Tier 2 dev-proxy) JSON")
+    p.add_argument(
+        "--hardening",
+        action="store_true",
+        help="Enforce WP-H1..H6 hardening sections (Phase 4A/4B/4C + Phase 0 drift if present) in --dev-proxy JSONs",
+    )
+    p.add_argument(
+        "--autopilot-drift",
+        action="store_true",
+        help="Explicitly enforce phase0_autopilot_drift.passed == True when present (skipped == False) in --dev-proxy JSONs",
+    )
+    p.add_argument(
+        "--bb-linux-1x",
+        "--tier2-linux-1x",
+        dest="bb_linux_1x",
+        type=pathlib.Path,
+        default=None,
+        help="1x Linux BetterBench (or Tier 2 dev-proxy) JSON",
+    )
     p.add_argument(
         "--bb-linux-2x",
         "--bb-linux-2x-tp",
+        "--tier2-linux-2x",
+        "--tier2-linux-2x-tp",
         dest="bb_linux_2x",
         type=pathlib.Path,
         default=None,
         help="2x TP Linux BetterBench (or Tier 2 dev-proxy) JSON",
     )
-    p.add_argument("--bb-win-1x", type=pathlib.Path, default=None, help="1x Windows BetterBench (or Tier 2 dev-proxy) JSON")
+    p.add_argument(
+        "--bb-win-1x",
+        "--tier2-win",
+        "--tier2-win-1x",
+        dest="bb_win_1x",
+        type=pathlib.Path,
+        default=None,
+        help="1x Windows BetterBench (or Tier 2 dev-proxy) JSON",
+    )
     p.add_argument("--tier1-win", "--tier1-win-1x", dest="tier1_win", type=pathlib.Path, default=None, help="Optional 1x Windows Tier 1 valinor-engine --bench-json")
     p.add_argument("--tier1-linux-1x", type=pathlib.Path, default=None, help="Optional 1x Linux Tier 1 valinor-engine --bench-json")
     p.add_argument(
@@ -3245,6 +4530,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-line-cov", type=float, default=None, help="Minimum Zone 1 line coverage %% (default 95.0)")
     p.add_argument("--min-branch-cov", type=float, default=None, help="Minimum Zone 1 branch coverage %% (default 90.0)")
     p.add_argument("--zone1-root", type=pathlib.Path, default=None, help="valinor/ root directory for Zone 1 zero LCOV_EXCL check")
+    p.add_argument("--bench-quants-json", type=pathlib.Path, action="append", default=[], help="WP-H3 valinor-engine --bench-quants JSON (enforces Gates A/B/C)")
+    p.add_argument("--bench-quants-win", type=pathlib.Path, default=None, help="Windows valinor-engine --bench-quants JSON")
+    p.add_argument("--bench-quants-linux", type=pathlib.Path, default=None, help="Linux valinor-engine --bench-quants JSON")
+    p.add_argument("--allow-gate-a-jitter-us", type=float, default=0.0, help="Optional microsecond jitter tolerance for --bench-quants Gate A (default 0.0 strict)")
+    p.add_argument("--bench-long-ctx-json", type=pathlib.Path, action="append", default=[], help="WP-H4 valinor-engine --bench-long-ctx JSON (delta_ms <= gate_limit_ms & 0 graph thrash)")
+    p.add_argument("--quant-slices-json", type=pathlib.Path, action="append", default=[], help="test_quant_slices.py JSON report (verifies overall_passed == True, 36/36, 0.000 MiB spill)")
+    p.add_argument("--min-quant-slices", type=int, default=36, help="Minimum required slice count for --quant-slices-json (default 36)")
+    p.add_argument("--mixed-gguf-tier1-json", type=pathlib.Path, default=None, help="Mandate #4 real mixed-quant GGUF Tier-1 JSON (must beat --q4k-tier1-json)")
+    p.add_argument("--q4k-tier1-json", type=pathlib.Path, default=None, help="Mandate #4 host-streamed Q4_K Tier-1 JSON baseline for --mixed-gguf-tier1-json")
+    p.add_argument("--quant-parity-root", type=pathlib.Path, default=None, help="valinor/ root directory to run check_quant_parity.py subprocess check")
+    p.add_argument("--ecosystem-sync-root", type=pathlib.Path, default=None, help="Repository root directory to run check_ecosystem_sync.py subprocess check")
+    p.add_argument("--error-logging-root", type=pathlib.Path, default=None, help="valinor/ root directory to run check_error_logging.py subprocess check")
+    p.add_argument("--cpu-portability-root", type=pathlib.Path, default=None, help="valinor/ root directory to run check_cpu_portability.py subprocess check")
     p.add_argument("--json-out", type=pathlib.Path, default=None, help="Optional path to write full JSON verdict report")
     p.add_argument("--selftest", "--self-test", dest="selftest", action="store_true", help="Run built-in unit self-test")
     return p
@@ -3291,6 +4589,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "min_line_cov": args.min_line_cov,
         "min_branch_cov": args.min_branch_cov,
         "zone1_root": str(args.zone1_root) if args.zone1_root else None,
+        "bench_quants_win": str(args.bench_quants_win) if args.bench_quants_win else None,
+        "bench_quants_linux": str(args.bench_quants_linux) if args.bench_quants_linux else None,
+        "allow_gate_a_jitter_us": args.allow_gate_a_jitter_us if args.allow_gate_a_jitter_us else None,
+        "min_quant_slices": args.min_quant_slices if args.min_quant_slices != 36 else None,
+        "mixed_gguf_tier1_json": str(args.mixed_gguf_tier1_json) if args.mixed_gguf_tier1_json else None,
+        "q4k_tier1_json": str(args.q4k_tier1_json) if args.q4k_tier1_json else None,
+        "quant_parity_root": str(args.quant_parity_root) if args.quant_parity_root else None,
+        "ecosystem_sync_root": str(args.ecosystem_sync_root) if args.ecosystem_sync_root else None,
+        "error_logging_root": str(args.error_logging_root) if args.error_logging_root else None,
+        "cpu_portability_root": str(args.cpu_portability_root) if args.cpu_portability_root else None,
     }
     for k, v in cli_overrides.items():
         if v is not None:
@@ -3298,6 +4606,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.dev_proxy:
         cfg["dev_proxy"] = True
+    if args.hardening:
+        cfg["hardening"] = True
+    if args.autopilot_drift:
+        cfg["autopilot_drift"] = True
     if args.strict_self:
         cfg["strict_self"] = True
     if args.allow_warm_cache:
@@ -3307,6 +4619,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.rocprof_csv:
         cfg.setdefault("rocprof_csv", [])
         cfg["rocprof_csv"].extend(str(p) for p in args.rocprof_csv)
+    if args.bench_quants_json:
+        cfg.setdefault("bench_quants_json", [])
+        cfg["bench_quants_json"].extend(str(p) for p in args.bench_quants_json)
+    if args.bench_long_ctx_json:
+        cfg.setdefault("bench_long_ctx_json", [])
+        cfg["bench_long_ctx_json"].extend(str(p) for p in args.bench_long_ctx_json)
+    if args.quant_slices_json:
+        cfg.setdefault("quant_slices_json", [])
+        cfg["quant_slices_json"].extend(str(p) for p in args.quant_slices_json)
 
     waivers = dict(cfg.get("waivers", {}))
     if args.waiver:

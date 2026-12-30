@@ -554,5 +554,510 @@ class TestCheckRooflineGateDevProxy(unittest.TestCase):
             self.assertIn("win_1x.metric_recomputation_consistency", {c["name"] for c in rep_tm["checks"] if not c["passed"]})
 
 
+def _attach_hardening_sections(
+    path: pathlib.Path,
+    *,
+    p0_skipped: bool = False,
+    p0_passed: bool = True,
+    p0_planned_mib: float = 15200.0,
+    p0_actual_mib: float = 15280.0,
+    p4a_passed: bool = True,
+    p4a_ssd_files: int = 0,
+    p4a_ssd_bytes: int = 0,
+    p4a_ram_hits: int = 0,
+    p4a_skipped: bool = False,
+    p4b_passed: bool = True,
+    p4b_delta_ms: float = 0.65,
+    p4b_limit_ms: float = 1.5,
+    p4b_phys_ms: float = 0.45,
+    p4b_thrash: int = 0,
+    p4b_skipped: bool = False,
+    p4c_passed: bool = True,
+    p4c_draft_acc_bad: bool = False,
+    p4c_skipped: bool = False,
+) -> None:
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    drift_mib = round(p0_actual_mib - p0_planned_mib, 2)
+    drift_pct = round((drift_mib / p0_planned_mib) * 100.0, 2) if p0_planned_mib > 0 else 0.0
+    under_fail = (not p0_skipped) and (p0_actual_mib > p0_planned_mib * 1.05) and ((p0_actual_mib - p0_planned_mib) > 256.0)
+    over_fail = (not p0_skipped) and (p0_planned_mib > p0_actual_mib * 1.15) and ((p0_planned_mib - p0_actual_mib) > 512.0)
+    eff_p0_pass = p0_passed and (not under_fail) and (not over_fail)
+    doc["phase0_autopilot_drift"] = {
+        "skipped": p0_skipped,
+        "pass": True if p0_skipped else eff_p0_pass,
+        "passed": True if p0_skipped else eff_p0_pass,
+        "planned_total_vram_mib": p0_planned_mib,
+        "actual_vram_mib": p0_actual_mib,
+        "drift_mib": drift_mib,
+        "drift_pct": drift_pct,
+        "under_estimate_fail": under_fail,
+        "over_estimate_fail": over_fail,
+        "detail": "PASS" if (p0_skipped or eff_p0_pass) else f"FAIL drift {drift_mib:+.1f} MiB ({drift_pct:+.2f}%)",
+    }
+
+    ssd_ok = p4a_passed and p4a_ssd_files == 0 and p4a_ssd_bytes == 0
+    ram_ok = p4a_ram_hits == 0
+    eff_4a = (not p4a_skipped) and p4a_passed and ssd_ok and ram_ok
+    doc["phase4a_hermes_cache"] = {
+        "skipped": p4a_skipped,
+        "pass": eff_4a,
+        "passed": eff_4a,
+        "invariants": {
+            "prefix_tree_continuity": {"pass": True, "passed": True, "detail": "PASS"},
+            "zero_ssd_write_storm": {
+                "pass": ssd_ok,
+                "passed": ssd_ok,
+                "new_or_modified_valkv_count": p4a_ssd_files,
+                "server_disk_writes_bytes_delta": p4a_ssd_bytes,
+                "allowed_pinned_writes": 0,
+                "detail": "PASS" if ssd_ok else f"FAIL: {p4a_ssd_files} .valkv files / {p4a_ssd_bytes} B written",
+            },
+            "zero_redundant_ram_reupload": {
+                "pass": ram_ok,
+                "passed": ram_ok,
+                "cache_ram_hits_delta": p4a_ram_hits,
+                "warm_ttft_p50_ms": 62.0,
+                "detail": "PASS" if ram_ok else f"FAIL: cache_ram_hits_delta={p4a_ram_hits}",
+            },
+            "no_learned_prefixes_stall": {"pass": True, "passed": True, "detail": "PASS"},
+            "temp07_acceptance_sanity": {"pass": True, "passed": True, "detail": "PASS"},
+            "unlimited_max_tokens_and_swa_resilience": {
+                "pass": True,
+                "passed": True,
+                "swa_pool_error_count": 0,
+                "detail": "PASS",
+            },
+        },
+        "detail": "PASS" if eff_4a else "FAIL phase4a",
+    }
+
+    eff_4b = (not p4b_skipped) and p4b_passed and (p4b_delta_ms <= p4b_limit_ms) and (p4b_thrash == 0)
+    doc["phase4b_long_ctx_decode"] = {
+        "skipped": p4b_skipped,
+        "pass": eff_4b,
+        "passed": eff_4b,
+        "base_kv_tokens": 512,
+        "high_kv_tokens": 32768,
+        "delta_ms": p4b_delta_ms,
+        "limit_ms": p4b_limit_ms,
+        "physical_kv_read_ms": p4b_phys_ms,
+        "graph_thrash_captures": p4b_thrash,
+        "curve": [
+            {"target_kv_tokens": 512, "kv_tokens": 512, "skipped": False, "ok": True, "step_p50_ms": 35.0},
+            {"target_kv_tokens": 32768, "kv_tokens": 32768, "skipped": False, "ok": True, "step_p50_ms": 35.0 + p4b_delta_ms},
+        ],
+        "detail": "PASS" if eff_4b else f"FAIL delta_ms={p4b_delta_ms} > {p4b_limit_ms}",
+    }
+
+    acc_ok = (not p4c_draft_acc_bad) and p4c_passed
+    eff_4c = (not p4c_skipped) and acc_ok
+    doc["phase4c_telemetry"] = {
+        "skipped": p4c_skipped,
+        "pass": eff_4c,
+        "passed": eff_4c,
+        "invariants": {
+            "draft_acceptance_bounds": {
+                "pass": acc_ok,
+                "passed": acc_ok,
+                "violations": [] if acc_ok else ["metrics.spec.acceptance=7.15 (required 0.0 <= v <= 1.0)"],
+                "detail": "PASS" if acc_ok else "FAIL: draft_acceptance=7.15 > 1.0",
+            },
+            "draft_mean_len_valid": {"pass": True, "passed": True, "violations": [], "detail": "PASS"},
+            "prefill_history_alive": {"pass": True, "passed": True, "violations": [], "detail": "PASS"},
+            "honest_uncached_prefill_speed": {"pass": True, "passed": True, "violations": [], "detail": "PASS"},
+            "request_log_completeness": {"pass": True, "passed": True, "violations": [], "detail": "PASS"},
+        },
+        "detail": "PASS" if eff_4c else "FAIL phase4c",
+    }
+    doc["hardening_summary"] = {
+        "strict_hardening": True,
+        "phase0_autopilot_drift_passed": True if p0_skipped else eff_p0_pass,
+        "phase4a_hermes_cache_passed": eff_4a,
+        "phase4b_long_ctx_decode_passed": eff_4b,
+        "phase4c_telemetry_passed": eff_4c,
+        "all_hardening_passed": (True if p0_skipped else eff_p0_pass) and eff_4a and eff_4b and eff_4c,
+        "failed_gates": [],
+    }
+    path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+
+def _make_synthetic_bench_quants_json(
+    path: pathlib.Path,
+    *,
+    iq3s_sw_t16_ms: float = 0.29,
+    iq3s_sq_t16_ms: float = 0.095,
+    mixed_sw_t16_ms: float = 0.31,
+    iq3s_t512_tflops: float = 175.0,
+) -> None:
+    q4k_sw_t16 = 0.30
+    q4k_sq_t16 = 0.10
+    q4k_sw_tflops = 200.0
+    ovh = ((mixed_sw_t16_ms - 0.30) / 0.30) * 100.0
+    pct_q4k = (iq3s_t512_tflops / q4k_sw_tflops) * 100.0
+    gate_a = (iq3s_sw_t16_ms <= q4k_sw_t16 * 1.10) and (iq3s_sq_t16_ms <= q4k_sq_t16 * 1.10)
+    gate_b = ovh <= 12.0
+    gate_c = pct_q4k >= 75.0
+    doc = {
+        "tool": "valinor_bench_quants",
+        "schema_version": 1,
+        "gpu_name": "AMD Radeon RX 9070 XT",
+        "gcn_arch_name": "gfx1201",
+        "gfx12_native_wmma": True,
+        "calibrated_read_gbps": 622.6,
+        "quants": [
+            {
+                "quant_name": "Q4_K", "bpw": 4.5, "is_native_float": False, "compiled": True,
+                "square": {"t1_ms": 0.08, "t16_ms": q4k_sq_t16, "t512_eff_tflops": 200.0, "t512_pct_of_q4k": 100.0},
+                "swiglu": {"t1_ms": 0.25, "t16_ms": q4k_sw_t16, "t512_eff_tflops": q4k_sw_tflops, "t512_pct_of_q4k": 100.0},
+            },
+            {
+                "quant_name": "IQ3_S", "bpw": 3.44, "is_native_float": False, "compiled": True,
+                "square": {"t1_ms": 0.075, "t16_ms": iq3s_sq_t16_ms, "t512_eff_tflops": 180.0, "t512_pct_of_q4k": 90.0},
+                "swiglu": {"t1_ms": 0.24, "t16_ms": iq3s_sw_t16_ms, "t512_eff_tflops": iq3s_t512_tflops, "t512_pct_of_q4k": pct_q4k},
+            },
+        ],
+        "mixed_pairs": [
+            {
+                "name": "IQ2_XXS+IQ3_S",
+                "swiglu_t16_ms": mixed_sw_t16_ms, "swiglu_ref_t16_ms": 0.30, "swiglu_t16_overhead_pct": ovh,
+                "swiglu_t512_ms": 2.04, "swiglu_ref_t512_ms": 2.00, "swiglu_t512_overhead_pct": 2.0,
+                "qkvg_t16_ms": 0.15, "qkvg_ref_t16_ms": 0.15, "qkvg_t16_overhead_pct": 0.0,
+                "qkvg_t512_ms": 1.03, "qkvg_ref_t512_ms": 1.00, "qkvg_t512_overhead_pct": 3.0,
+            }
+        ],
+        "gates": {
+            "gate_a_passed": gate_a,
+            "gate_b_passed": gate_b,
+            "gate_c_passed": gate_c,
+            "all_passed": gate_a and gate_b and gate_c,
+            "gate_a_failures": [] if gate_a else ["IQ3_S exceeded 1.10x Q4_K"],
+            "gate_b_failures": [] if gate_b else ["IQ2_XXS+IQ3_S exceeded +12%"],
+            "gate_c_failures": [] if gate_c else ["IQ3_S below 75% Q4_K TFLOPS"],
+        },
+    }
+    path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+
+def _make_synthetic_long_ctx_json(
+    path: pathlib.Path,
+    *,
+    delta_ms: float = 0.55,
+    physical_kv_read_ms: float = 0.40,
+    gate_limit_ms: float = 1.5,
+    graph_thrash_captures: int = 0,
+) -> None:
+    passed = (delta_ms <= gate_limit_ms) and (graph_thrash_captures == 0)
+    doc = {
+        "tool": "valinor_bench_long_ctx",
+        "schema_version": 1,
+        "model_name": "Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf",
+        "architecture": "muse-glimmer",
+        "baseline_kv_tokens": 512,
+        "max_kv_tokens": 32768,
+        "delta_ms": delta_ms,
+        "physical_kv_read_ms": physical_kv_read_ms,
+        "gate_limit_ms": gate_limit_ms,
+        "graph_thrash_captures": graph_thrash_captures,
+        "passed": passed,
+        "points": [
+            {"kv_tokens": 512, "update_p50_ms": 27.50, "graph_captures_delta": 0},
+            {"kv_tokens": 32768, "update_p50_ms": round(27.50 + delta_ms, 4), "graph_captures_delta": graph_thrash_captures},
+        ],
+    }
+    path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+
+def _make_synthetic_quant_slices_json(
+    path: pathlib.Path,
+    *,
+    num_slices: int = 36,
+    overall_passed: bool = True,
+    fail_slice_idx: Optional[int] = None,
+    spill_mib: float = 0.0,
+) -> None:
+    slices = []
+    for i in range(num_slices):
+        ok = (fail_slice_idx != i)
+        slices.append(
+            {
+                "quant_name": f"Q_{i:02d}",
+                "overall_pass": ok,
+                "peak_spill_mib": spill_mib if i == num_slices - 1 else 0.0,
+            }
+        )
+    all_ok = overall_passed and (fail_slice_idx is None) and (num_slices >= 36)
+    doc = {
+        "tool": "valinor_test_quant_slices",
+        "schema_version": 1,
+        "gpu_arch": "gfx12",
+        "slices_tested": num_slices,
+        "pass1_passed": all_ok,
+        "pass2_passed": all_ok,
+        "monotonicity_passed": all_ok,
+        "pass3_passed": all_ok,
+        "pass4_passed": all_ok,
+        "pass5_passed": all_ok,
+        "all_passed": all_ok,
+        "overall_passed": all_ok,
+        "slices": slices,
+        "failures": [] if all_ok else ["injected slice failure"],
+    }
+    path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+
+class TestCheckRooflineGateHardening(unittest.TestCase):
+    def _run_cli(self, argv: List[str]) -> Tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = crg.main(argv)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_muse_g1d_preset_ratchets_g1c_high_water_marks(self) -> None:
+        """muse-g1d enforces Gate G1C ratcheted self-baselines and K <= 6 while keeping muse-g1c intact."""
+        self.assertIn("muse-g1c", crg.PRESETS)
+        self.assertIn("muse-g1d", crg.PRESETS)
+        self.assertEqual(crg.PRESETS["muse-g1c"]["max_offloaded_layers"], 7)
+        self.assertEqual(crg.PRESETS["muse-g1d"]["max_offloaded_layers"], 6)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            t2_ok = p / "t2_win_g1d_ok.json"
+            t1_ok = p / "t1_win_g1d_ok.json"
+            _make_synthetic_dev_proxy_json(
+                t2_ok,
+                decode_tps=193.0,
+                step_ms=35.4,
+                ttft_ms=125.0,
+                prefill_by_depth={1656: 2860.0, 6024: 2870.0, 11984: 2830.0, 23648: 2690.0},
+            )
+            _attach_hardening_sections(t2_ok)
+            _make_synthetic_tier1_json(
+                t1_ok,
+                update_p50_ms=35.4,
+                weighted_decode_tok_s=252.0,
+                calibrated_read_gbps=622.22,
+                calibrated_pcie_h2d_gbps=51.61,
+                offloaded_layers=6,
+                in_engine_h2d_gbps=50.1,
+                prefill_2k=2860.0,
+            )
+            rc_ok, rep_ok = crg.run_gate(
+                {"preset": "muse-g1d", "dev_proxy": True, "hardening": True, "bb_win_1x": str(t2_ok), "tier1_win": str(t1_ok)}
+            )
+            self.assertEqual(rc_ok, 0, f"muse-g1d failed unexpectedly: {[c for c in rep_ok['checks'] if not c['passed']]}")
+
+            # Regress Win 2k prefill to 2650 (passes muse-g1c self 1857 & >=65% RDNA4 WMMA, FAILS muse-g1d ratcheted G1C self 2736.9!)
+            t2_reg = p / "t2_win_g1d_reg.json"
+            _make_synthetic_dev_proxy_json(
+                t2_reg,
+                decode_tps=193.0,
+                step_ms=35.4,
+                ttft_ms=125.0,
+                prefill_by_depth={1656: 2650.0, 6024: 2870.0, 11984: 2830.0, 23648: 2690.0},
+            )
+            rc_g1c, rep_g1c = crg.run_gate({"preset": "muse-g1c", "dev_proxy": True, "bb_win_1x": str(t2_reg)})
+            rc_g1d, rep_g1d = crg.run_gate({"preset": "muse-g1d", "dev_proxy": True, "bb_win_1x": str(t2_reg)})
+            self.assertEqual(rc_g1c, 0, f"muse-g1c failed unexpectedly: {[c for c in rep_g1c['checks'] if not c['passed']]}")
+            self.assertEqual(rc_g1d, 1)
+            self.assertIn("self.win_1x.prefill_2k", {c["name"] for c in rep_g1d["checks"] if not c["passed"]})
+
+    def test_hardening_dev_proxy_phase0_and_phase4abc_pass_and_fail(self) -> None:
+        """--hardening & --autopilot-drift catch Phase 0 VRAM drift, 4A SSD storm, 4B 32K decode, and 4C draft_acc > 1.0."""
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+
+            # 1. All hardening sections healthy -> PASS via CLI (also tests --tier2-win alias!)
+            t2_ok = p / "t2_ok.json"
+            out_ok = p / "rep_ok.json"
+            _make_synthetic_dev_proxy_json(t2_ok, ttft_ms=125.0)
+            _attach_hardening_sections(t2_ok)
+            rc_ok, _, _ = self._run_cli(
+                ["--preset", "muse-g1d", "--dev-proxy", "--hardening", "--autopilot-drift", "--tier2-win", str(t2_ok), "--json-out", str(out_ok)]
+            )
+            self.assertEqual(rc_ok, 0)
+            rep_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+            checked_names = {c["name"] for c in rep_ok["checks"]}
+            self.assertIn("win_1x.phase0_autopilot_drift", checked_names)
+            self.assertIn("win_1x.phase4a_hermes_cache", checked_names)
+            self.assertIn("win_1x.phase4b_long_ctx_decode", checked_names)
+            self.assertIn("win_1x.phase4c_telemetry", checked_names)
+
+            # 2. Phase 0 VRAM drift under-estimate failure (>5% AND >256 MiB)
+            t2_p0 = p / "t2_p0.json"
+            _make_synthetic_dev_proxy_json(t2_p0, ttft_ms=125.0)
+            _attach_hardening_sections(t2_p0, p0_passed=False, p0_planned_mib=14000.0, p0_actual_mib=15100.0)
+            rc_p0, rep_p0 = crg.run_gate({"dev_proxy": True, "autopilot_drift": True, "bb_win_1x": str(t2_p0)})
+            self.assertEqual(rc_p0, 1)
+            self.assertIn("win_1x.phase0_autopilot_drift", {c["name"] for c in rep_p0["checks"] if not c["passed"]})
+
+            # Phase 0 skipped == True does NOT falsely fail --autopilot-drift
+            t2_p0_skip = p / "t2_p0_skip.json"
+            _make_synthetic_dev_proxy_json(t2_p0_skip, ttft_ms=125.0)
+            _attach_hardening_sections(t2_p0_skip, p0_skipped=True)
+            rc_p0s, _ = crg.run_gate({"dev_proxy": True, "autopilot_drift": True, "bb_win_1x": str(t2_p0_skip)})
+            self.assertEqual(rc_p0s, 0)
+
+            # 3. Phase 4A SSD write storm failure (active-turn .valkv writes)
+            t2_4a = p / "t2_4a_ssd.json"
+            _make_synthetic_dev_proxy_json(t2_4a, ttft_ms=125.0)
+            _attach_hardening_sections(t2_4a, p4a_ssd_files=4, p4a_ssd_bytes=16_500_000_000)
+            rc_4a, rep_4a = crg.run_gate({"dev_proxy": True, "hardening": True, "bb_win_1x": str(t2_4a)})
+            self.assertEqual(rc_4a, 1)
+            self.assertIn("win_1x.phase4a_hermes_cache", {c["name"] for c in rep_4a["checks"] if not c["passed"]})
+
+            # 4. Phase 4B 32K long-context decode failure (delta_ms = 5.2 ms > 1.5 ms)
+            t2_4b = p / "t2_4b_32k.json"
+            _make_synthetic_dev_proxy_json(t2_4b, ttft_ms=125.0)
+            _attach_hardening_sections(t2_4b, p4b_delta_ms=5.2, p4b_limit_ms=1.5)
+            rc_4b, rep_4b = crg.run_gate({"dev_proxy": True, "hardening": True, "bb_win_1x": str(t2_4b)})
+            self.assertEqual(rc_4b, 1)
+            self.assertIn("win_1x.phase4b_long_ctx_decode", {c["name"] for c in rep_4b["checks"] if not c["passed"]})
+
+            # 5. Phase 4C draft_acceptance > 1.0 failure
+            t2_4c = p / "t2_4c_acc.json"
+            _make_synthetic_dev_proxy_json(t2_4c, ttft_ms=125.0)
+            _attach_hardening_sections(t2_4c, p4c_draft_acc_bad=True)
+            rc_4c, rep_4c = crg.run_gate({"dev_proxy": True, "hardening": True, "bb_win_1x": str(t2_4c)})
+            self.assertEqual(rc_4c, 1)
+            self.assertIn("win_1x.phase4c_telemetry", {c["name"] for c in rep_4c["checks"] if not c["passed"]})
+
+            # 6. Missing Phase 4A/4B/4C sections FAIL when --hardening is enabled (but PASS without --hardening!)
+            t2_legacy = p / "t2_no_hardening.json"
+            _make_synthetic_dev_proxy_json(t2_legacy, ttft_ms=125.0)
+            rc_no_h, _ = crg.run_gate({"dev_proxy": True, "bb_win_1x": str(t2_legacy)})
+            rc_with_h, rep_with_h = crg.run_gate({"dev_proxy": True, "hardening": True, "bb_win_1x": str(t2_legacy)})
+            self.assertEqual(rc_no_h, 0)
+            self.assertEqual(rc_with_h, 1)
+            failed_h = {c["name"] for c in rep_with_h["checks"] if not c["passed"]}
+            self.assertIn("win_1x.phase4a_hermes_cache", failed_h)
+            self.assertIn("win_1x.phase4b_long_ctx_decode", failed_h)
+            self.assertIn("win_1x.phase4c_telemetry", failed_h)
+
+    def test_bench_quants_long_ctx_slices_and_mixed_gguf_gates(self) -> None:
+        """Test --bench-quants-json, --bench-long-ctx-json, --quant-slices-json, and --mixed-gguf-tier1-json PASS & FAIL."""
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+
+            # 1. --bench-quants-json: PASS, Gate A jitter handling, Gate B fail, Gate C fail
+            bq_ok = p / "bq_ok.json"
+            _make_synthetic_bench_quants_json(bq_ok)
+            rc_bq_ok, _, _ = self._run_cli(["--bench-quants-json", str(bq_ok)])
+            self.assertEqual(rc_bq_ok, 0)
+
+            bq_gate_a_jit = p / "bq_a_jit.json"
+            _make_synthetic_bench_quants_json(bq_gate_a_jit, iq3s_sw_t16_ms=0.336)  # +6 us over 0.330 ms
+            rc_a_strict, _, _ = self._run_cli(["--bench-quants-json", str(bq_gate_a_jit)])
+            self.assertEqual(rc_a_strict, 1)
+            rc_a_allow, _, _ = self._run_cli(["--bench-quants-json", str(bq_gate_a_jit), "--allow-gate-a-jitter-us", "10.0"])
+            self.assertEqual(rc_a_allow, 0)
+            rc_a_still_fail, _, _ = self._run_cli(["--bench-quants-json", str(bq_gate_a_jit), "--allow-gate-a-jitter-us", "2.0"])
+            self.assertEqual(rc_a_still_fail, 1)
+
+            bq_b_fail = p / "bq_b_fail.json"
+            _make_synthetic_bench_quants_json(bq_b_fail, mixed_sw_t16_ms=0.36)  # +20% > +12%
+            rc_bf, rep_bf = crg.run_gate({"bench_quants_json": [str(bq_b_fail)]})
+            self.assertEqual(rc_bf, 1)
+            self.assertIn("bench_quants.gate_b_mixed_overhead", {c["name"] for c in rep_bf["checks"] if not c["passed"]})
+
+            bq_c_fail = p / "bq_c_fail.json"
+            _make_synthetic_bench_quants_json(bq_c_fail, iq3s_t512_tflops=130.0)  # 65% < 75%
+            rc_cf, rep_cf = crg.run_gate({"bench_quants_json": [str(bq_c_fail)]})
+            self.assertEqual(rc_cf, 1)
+            self.assertIn("bench_quants.gate_c_prefill_parity", {c["name"] for c in rep_cf["checks"] if not c["passed"]})
+
+            # 2. --bench-long-ctx-json: PASS, delta_ms FAIL, graph thrash FAIL
+            lc_ok = p / "lc_ok.json"
+            _make_synthetic_long_ctx_json(lc_ok, delta_ms=0.55, graph_thrash_captures=0)
+            rc_lc_ok, _, _ = self._run_cli(["--bench-long-ctx-json", str(lc_ok)])
+            self.assertEqual(rc_lc_ok, 0)
+
+            lc_slow = p / "lc_slow.json"
+            _make_synthetic_long_ctx_json(lc_slow, delta_ms=4.1, gate_limit_ms=1.5, graph_thrash_captures=0)
+            rc_lcs, rep_lcs = crg.run_gate({"bench_long_ctx_json": [str(lc_slow)]})
+            self.assertEqual(rc_lcs, 1)
+            self.assertIn("bench_long_ctx.scaling_delta_ms", {c["name"] for c in rep_lcs["checks"] if not c["passed"]})
+
+            lc_thrash = p / "lc_thrash.json"
+            _make_synthetic_long_ctx_json(lc_thrash, delta_ms=0.55, graph_thrash_captures=3)
+            rc_lct, rep_lct = crg.run_gate({"bench_long_ctx_json": [str(lc_thrash)]})
+            self.assertEqual(rc_lct, 1)
+            self.assertIn("bench_long_ctx.zero_graph_thrash", {c["name"] for c in rep_lct["checks"] if not c["passed"]})
+
+            # 3. --quant-slices-json: PASS (36/36, 0.000 MiB) & FAIL (failed slice, <36 slices, spill > 0.1 MiB)
+            qs_ok = p / "qs_ok.json"
+            _make_synthetic_quant_slices_json(qs_ok, num_slices=36, overall_passed=True, spill_mib=0.0)
+            rc_qs_ok, _, _ = self._run_cli(["--quant-slices-json", str(qs_ok)])
+            self.assertEqual(rc_qs_ok, 0)
+
+            qs_fail_slice = p / "qs_fail_slice.json"
+            _make_synthetic_quant_slices_json(qs_fail_slice, num_slices=36, overall_passed=False, fail_slice_idx=12)
+            rc_qsf, rep_qsf = crg.run_gate({"quant_slices_json": [str(qs_fail_slice)]})
+            self.assertEqual(rc_qsf, 1)
+            self.assertIn("quant_slices.overall_passed", {c["name"] for c in rep_qsf["checks"] if not c["passed"]})
+
+            qs_spill = p / "qs_spill.json"
+            _make_synthetic_quant_slices_json(qs_spill, num_slices=36, overall_passed=True, spill_mib=8.5)
+            rc_qss, rep_qss = crg.run_gate({"quant_slices_json": [str(qs_spill)]})
+            self.assertEqual(rc_qss, 1)
+            self.assertIn("quant_slices.wddm_shared_spill", {c["name"] for c in rep_qss["checks"] if not c["passed"]})
+
+            qs_short = p / "qs_short.json"
+            _make_synthetic_quant_slices_json(qs_short, num_slices=32, overall_passed=True, spill_mib=0.0)
+            rc_qsh, rep_qsh = crg.run_gate({"quant_slices_json": [str(qs_short)]})
+            self.assertEqual(rc_qsh, 1)
+            self.assertIn("quant_slices.overall_passed", {c["name"] for c in rep_qsh["checks"] if not c["passed"]})
+
+            # 4. --mixed-gguf-tier1-json vs --q4k-tier1-json PASS & FAIL
+            t1_q4k = p / "t1_q4k.json"
+            t1_ora = p / "t1_ora.json"
+            t1_slow = p / "t1_slow.json"
+            _make_synthetic_tier1_json(t1_q4k, update_p50_ms=36.2, weighted_decode_tok_s=250.6, offloaded_layers=6)
+            _make_synthetic_tier1_json(t1_ora, update_p50_ms=27.9, weighted_decode_tok_s=302.5, offloaded_layers=0)
+            _make_synthetic_tier1_json(t1_slow, update_p50_ms=41.5, weighted_decode_tok_s=205.0, offloaded_layers=0)
+
+            rc_m_ok, _, _ = self._run_cli(["--mixed-gguf-tier1-json", str(t1_ora), "--q4k-tier1-json", str(t1_q4k)])
+            self.assertEqual(rc_m_ok, 0)
+
+            rc_m_fail, rep_m_fail = crg.run_gate({"mixed_gguf_tier1_json": str(t1_slow), "q4k_tier1_json": str(t1_q4k)})
+            self.assertEqual(rc_m_fail, 1)
+            failed_m = {c["name"] for c in rep_m_fail["checks"] if not c["passed"]}
+            self.assertIn("mixed_gguf_vs_q4k.update_p50_ms", failed_m)
+            self.assertIn("mixed_gguf_vs_q4k.weighted_decode_tok_s", failed_m)
+
+    def test_static_hardening_subprocess_audits_pass_and_fail(self) -> None:
+        """Verify all 4 static hardening root flags execute real scripts and catch violations."""
+        valinor_root = SCRIPTS_DIR.parent
+        repo_root = valinor_root.parent
+
+        # Positive PASS on live repo/valinor tree for all 4 static audits
+        rc_all, _, _ = self._run_cli(
+            [
+                "--quant-parity-root", str(valinor_root),
+                "--ecosystem-sync-root", str(repo_root),
+                "--error-logging-root", str(valinor_root),
+                "--cpu-portability-root", str(valinor_root),
+            ]
+        )
+        self.assertEqual(rc_all, 0)
+
+        # Negative FAIL on injected error-logging & CPU portability violations in a temp fixture
+        with tempfile.TemporaryDirectory() as td:
+            bad_root = pathlib.Path(td) / "valinor_bad"
+            (bad_root / "server" / "src").mkdir(parents=True)
+            (bad_root / "CMakeLists.txt").write_text("add_compile_options(-march=native)\n", encoding="utf-8")
+            (bad_root / "server" / "src" / "bad.cpp").write_text(
+                "void f() { try { throw 1; } catch (...) {} }\n",
+                encoding="utf-8",
+            )
+            rc_bad, rep_bad = crg.run_gate(
+                {"error_logging_root": str(bad_root), "cpu_portability_root": str(bad_root)}
+            )
+            self.assertEqual(rc_bad, 1)
+            failed = {c["name"] for c in rep_bad["checks"] if not c["passed"]}
+            self.assertIn("hardening.error_logging", failed)
+            self.assertIn("hardening.cpu_portability", failed)
+
+
 if __name__ == "__main__":
     unittest.main()
