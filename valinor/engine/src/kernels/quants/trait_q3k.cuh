@@ -7,6 +7,21 @@
 
 namespace valinor::engine::kernels::device {
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+// 256-byte (4 L0 cache lines, 0.8% of RDNA 3 32 KiB L0 Vector Cache!) packed Half2 pair LUT for Q3_K:
+// idx = (ql4) | (qh2 << 4) -> Half2(q0 - 4, q1 - 4). Eliminates 48 VALU ops per 16 weights!
+alignas(64) static __device__ __constant__ uint32_t kDevQ3PairF16[64] = {
+    0xC400C400u, 0xC400C200u, 0xC400C000u, 0xC400BC00u, 0xC200C400u, 0xC200C200u, 0xC200C000u, 0xC200BC00u,
+    0xC000C400u, 0xC000C200u, 0xC000C000u, 0xC000BC00u, 0xBC00C400u, 0xBC00C200u, 0xBC00C000u, 0xBC00BC00u,
+    0xC4000000u, 0xC4003C00u, 0xC4004000u, 0xC4004200u, 0xC2000000u, 0xC2003C00u, 0xC2004000u, 0xC2004200u,
+    0xC0000000u, 0xC0003C00u, 0xC0004000u, 0xC0004200u, 0xBC000000u, 0xBC003C00u, 0xBC004000u, 0xBC004200u,
+    0x0000C400u, 0x0000C200u, 0x0000C000u, 0x0000BC00u, 0x3C00C400u, 0x3C00C200u, 0x3C00C000u, 0x3C00BC00u,
+    0x4000C400u, 0x4000C200u, 0x4000C000u, 0x4000BC00u, 0x4200C400u, 0x4200C200u, 0x4200C000u, 0x4200BC00u,
+    0x00000000u, 0x00003C00u, 0x00004000u, 0x00004200u, 0x3C000000u, 0x3C003C00u, 0x3C004000u, 0x3C004200u,
+    0x40000000u, 0x40003C00u, 0x40004000u, 0x40004200u, 0x42000000u, 0x42003C00u, 0x42004000u, 0x42004200u,
+};
+#endif
+
 struct TraitQ3K {
     static constexpr QuantId  kQuantId          = QuantId::Q3_K;
     static constexpr uint32_t kHeaderBytes      = 512u;
@@ -14,6 +29,9 @@ struct TraitQ3K {
     static constexpr uint32_t kQhOffset         = 512u + 2048u;
     static constexpr uint32_t kPayloadBytes     = 3072u;
     static constexpr uint32_t kTileBytes        = 3584u;
+    static constexpr uint32_t kLutBytes         = 256u;
+    static constexpr bool     kLdsLutGfx11Only  = true;
+    static constexpr bool     kNoLdsLutSwiglu   = true;
     static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
@@ -120,8 +138,67 @@ struct TraitQ3K {
         uint32_t qh_16,
         float ds,
         _Float16 out[16]) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+        const uint32_t qh_sh = qh_16 << 4u;
+        uint32_t p[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t idx = ((ql_w >> (4u * j)) & 0x0Fu) | ((qh_sh >> (2u * j)) & 0x30u);
+            p[j] = kDevQ3PairF16[idx];
+        }
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const Half2 h2 = bits_to_half2(p[j]);
+            out[2u * j + 0u] = static_cast<_Float16>(fmaf(static_cast<float>(h2[0]), ds, 0.0f));
+            out[2u * j + 1u] = static_cast<_Float16>(fmaf(static_cast<float>(h2[1]), ds, 0.0f));
+        }
+#else
         decode_u16_3bit_8_f16(ql_w & 0xFFFFu, qh_16 & 0xFFu, ds, out);
         decode_u16_3bit_8_f16(ql_w >> 16u, (qh_16 >> 8u) & 0xFFu, ds, out + 8u);
+#endif
+    }
+
+    __device__ static __forceinline__ void load_lut_lds(
+        uint32_t* __restrict__ lds_lut,
+        uint32_t tid,
+        uint32_t n_threads) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+        for (uint32_t i = tid; i < 64u; i += n_threads) {
+            lds_lut[i] = kDevQ3PairF16[i];
+        }
+#else
+        (void)lds_lut;
+        (void)tid;
+        (void)n_threads;
+#endif
+    }
+
+    __device__ static __forceinline__ void decode_half16_f16_lds(
+        const Chunk32& c,
+        uint32_t half_idx,
+        const uint32_t* __restrict__ lds_lut,
+        _Float16 out[16]) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+        const uint32_t ql_w  = (half_idx == 0u) ? c.ql.x : c.ql.y;
+        const uint32_t qh_16 = c.qh >> (half_idx * 16u);
+        const float    ds    = (half_idx == 0u) ? c.ds0 : c.ds1;
+        const uint32_t qh_sh = qh_16 << 4u;
+        uint32_t p[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t idx = ((ql_w >> (4u * j)) & 0x0Fu) | ((qh_sh >> (2u * j)) & 0x30u);
+            p[j] = lds_lut[idx];
+        }
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const Half2 h2 = bits_to_half2(p[j]);
+            out[2u * j + 0u] = static_cast<_Float16>(fmaf(static_cast<float>(h2[0]), ds, 0.0f));
+            out[2u * j + 1u] = static_cast<_Float16>(fmaf(static_cast<float>(h2[1]), ds, 0.0f));
+        }
+#else
+        (void)lds_lut;
+        decode_half16_f16(c, half_idx, out);
+#endif
     }
 
     __device__ static __forceinline__ void decode_half16_f16(

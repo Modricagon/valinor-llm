@@ -124,8 +124,11 @@ struct TraitIQ2S {
         const uint32_t l1 = l0 + 1u;
         const uint32_t i0 = ((c.qs_lo >> (8u * l0)) & 0xFFu) | (((c.qhb >> (2u * l0)) & 3u) << 8u);
         const uint32_t i1 = ((c.qs_lo >> (8u * l1)) & 0xFFu) | (((c.qhb >> (2u * l1)) & 3u) << 8u);
-        decode_8_f16(i0, (c.signs >> (8u * l0)) & 0xFFu, db, out);
-        decode_8_f16(i1, (c.signs >> (8u * l1)) & 0xFFu, db, out + 8u);
+        // Issue both L0-cached 64-bit codebook loads back-to-back before sign/scale decode!
+        const uint64_t g0 = iq_dev::kDevGridIq2S[i0 & 1023u];
+        const uint64_t g1 = iq_dev::kDevGridIq2S[i1 & 1023u];
+        decode_grid8_signed_f16(static_cast<uint32_t>(g0), static_cast<uint32_t>(g0 >> 32u), (c.signs >> (8u * l0)) & 0xFFu, db, out);
+        decode_grid8_signed_f16(static_cast<uint32_t>(g1), static_cast<uint32_t>(g1 >> 32u), (c.signs >> (8u * l1)) & 0xFFu, db, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_half16_f16_lds(
@@ -326,10 +329,15 @@ struct TraitIQ2S {
         const uint32_t l1       = l0 + 1u;
         const uint32_t i0       = ((raw.qs_lo >> (8u * l0)) & 0xFFu) | (((raw.qhb >> (2u * l0)) & 3u) << 8u);
         const uint32_t i1       = ((raw.qs_lo >> (8u * l1)) & 0xFFu) | (((raw.qhb >> (2u * l1)) & 3u) << 8u);
-        _Float16 h16[16];
-        decode_8_f16(i0, (raw.signs >> (8u * l0)) & 0xFFu, db, h16);
-        decode_8_f16(i1, (raw.signs >> (8u * l1)) & 0xFFu, db, h16 + 8u);
-        return pack_f16_16_to_fp8_gfx12(h16);
+        const uint64_t g0       = iq_dev::kDevGridIq2S[i0];
+        const uint64_t g1       = iq_dev::kDevGridIq2S[i1];
+        const uint32_t s0       = (raw.signs >> (8u * l0)) & 0xFFu;
+        const uint32_t s1       = (raw.signs >> (8u * l1)) & 0xFFu;
+        return make_uint4(
+            decode_grid4_signed_fp8_gfx12(static_cast<uint32_t>(g0),        s0 & 0x0Fu, db),
+            decode_grid4_signed_fp8_gfx12(static_cast<uint32_t>(g0 >> 32u), s0 >> 4u,   db),
+            decode_grid4_signed_fp8_gfx12(static_cast<uint32_t>(g1),        s1 & 0x0Fu, db),
+            decode_grid4_signed_fp8_gfx12(static_cast<uint32_t>(g1 >> 32u), s1 >> 4u,   db));
 #else
         (void)raw; (void)h; (void)chunk16;
         return make_uint4(0u, 0u, 0u, 0u);

@@ -67,24 +67,51 @@ uint32_t get_device_cu_count(int dev_id) noexcept {
 
 void maybe_enable_qkvg_fp8_straggler_split(
     detail::QkvgLaunchPack& pack,
-    uint32_t cu_count,
+    uint32_t cap_per_wave,
+    uint32_t max_ways,
     void* strag_scratch,
     size_t strag_scratch_bytes) noexcept {
-    if (strag_scratch == nullptr || cu_count < 8u || pack.n_col_tiles < 8u) {
+    if (strag_scratch == nullptr || cap_per_wave < 8u || pack.n_col_tiles < 8u || max_ways < 2u) {
         return;
     }
     const uint32_t grid_n      = (pack.T + 127u) >> 7u;
     const uint32_t total_tiles = pack.total_pref128_tiles * grid_n;
-    const uint32_t rem         = total_tiles % cu_count;
-    if (rem == 0u || rem > (cu_count >> 1u)) {
+    const uint32_t rem         = total_tiles % cap_per_wave;
+    if (rem == 0u || rem > (cap_per_wave >> 1u)) {
         return;
     }
-    const size_t needed = static_cast<size_t>(rem) * 128u * 128u * sizeof(uint16_t);
-    if (needed > strag_scratch_bytes) {
+    uint32_t ways = std::min(max_ways, std::min(cap_per_wave / rem, pack.n_col_tiles / 4u));
+    while (ways >= 2u) {
+        const size_t needed =
+            static_cast<size_t>(rem) * static_cast<size_t>(ways - 1u) * 128u * 128u * sizeof(uint16_t);
+        if (needed <= strag_scratch_bytes) {
+            pack.fp8_straggler_buf   = static_cast<uint16_t*>(strag_scratch);
+            pack.fp8_split_base_tile = total_tiles - rem;
+            pack.fp8_straggler_ways  = ways;
+            return;
+        }
+        --ways;
+    }
+}
+
+void maybe_enable_qkvg_fp16_straggler_split(
+    detail::QkvgLaunchPack& pack,
+    uint32_t cu_count,
+    void* strag_scratch,
+    size_t strag_scratch_bytes) noexcept {
+    if (pack.T <= 128u || pack.split_k != 1u || pack.total_pref_tiles < 2u ||
+        ((pack.total_pref_tiles & 1u) != 0u)) {
         return;
     }
-    pack.fp8_straggler_buf   = static_cast<uint16_t*>(strag_scratch);
-    pack.fp8_split_base_tile = total_tiles - rem;
+    for (uint32_t m = 0u; m < pack.n_mats; ++m) {
+        const uint32_t pt = (pack.mats[m].rows + 63u) / 64u;
+        if (((pack.mats[m].tile_offset & 1u) != 0u) || ((pt & 1u) != 0u)) {
+            return;
+        }
+    }
+    // k_qkvg_prefill_wmma_128x128 uses 20 KiB LDS -> 3 WGs per 64 KiB WGP (= 1.5 WGs/CU on RDNA 3).
+    const uint32_t cap_per_wave = (cu_count >= 2u) ? ((cu_count >> 1u) * 3u) : cu_count;
+    maybe_enable_qkvg_fp8_straggler_split(pack, cap_per_wave, 4u, strag_scratch, strag_scratch_bytes);
 }
 
 core::Status prepare_gfx12_act_fp8(
@@ -989,6 +1016,9 @@ core::Status gemm_multi_f16_in_f16_out(
         if (x_f16 == nullptr) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "gemm_multi: null x_f16 on non-FP8 fallback path");
         }
+        if (split_k == 1u && T > 128u && !is_device_gfx12(stream.device_id())) {
+            maybe_enable_qkvg_fp16_straggler_split(pack, get_device_cu_count(stream.device_id()), scratch, scratch_bytes);
+        }
         st = ops->qkvg_f16(stream, pack, x_f16);
     } else {
         // Grouped specialized per-quant dispatch for mixed-quant QKVG (eliminates 33-way switch megakernel):
@@ -1088,7 +1118,7 @@ core::Status gemm_multi_f16_in_f16_out(
                 }
                 sub.total_pref_tiles    = p64_off;
                 sub.total_pref128_tiles = p128_off;
-                maybe_enable_qkvg_fp8_straggler_split(sub, cu_count, strag_ptr, strag_bytes);
+                maybe_enable_qkvg_fp8_straggler_split(sub, cu_count, 2u, strag_ptr, strag_bytes);
                 if (grp.count == 1u && sub.fp8_straggler_buf == nullptr) {
                     const uint32_t m = grp.indices[0];
                     if (auto gst = ops->gemm_f16_gfx12_fp8(
@@ -1158,10 +1188,13 @@ core::Status gemm_multi_f16_in_f16_out(
                 auto*    sub_cur   = static_cast<uint8_t*>(scratch);
                 uint32_t dec_off   = 0u;
                 uint32_t pref_off  = 0u;
+                uint32_t p128_off  = 0u;
                 for (uint32_t j = 0u; j < grp.count; ++j) {
                     const uint32_t m = grp.indices[j];
                     auto& d          = sub.mats[j];
                     d                = pack.mats[m];
+                    d.tile128_offset = p128_off;
+                    p128_off        += (d.rows + 127u) / 128u;
                     if (T <= 16u) {
                         d.tile_offset = dec_off;
                         dec_off      += d.row_tiles;
@@ -1179,8 +1212,13 @@ core::Status gemm_multi_f16_in_f16_out(
                         d.partials = nullptr;
                     }
                 }
-                sub.total_row_tiles  = dec_off;
-                sub.total_pref_tiles = pref_off;
+                sub.total_row_tiles     = dec_off;
+                sub.total_pref_tiles    = pref_off;
+                sub.total_pref128_tiles = p128_off;
+                if (sub_sk == 1u && T > 128u && !g12_dev) {
+                    maybe_enable_qkvg_fp16_straggler_split(
+                        sub, get_device_cu_count(stream.device_id()), scratch, scratch_bytes);
+                }
                 if (auto gst = ops->qkvg_f16(stream, sub, x_f16); !gst.ok()) {
                     return gst;
                 }

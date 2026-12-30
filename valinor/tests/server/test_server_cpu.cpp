@@ -7471,3 +7471,44 @@ TEST_CASE("Round 1 F2: CAT5-B1 Zero-Stall Warm Turns, Live Draft Pause, Full Hot
         CHECK(snap["metrics"]["memory"].size() == 2u);
     }
 }
+
+TEST_CASE("Round 1 CAT5-H2: ServerScheduler flushes deferred drafter work strictly before token #0") {
+    CpuServerStartOptions sopts{};
+    sopts.attach_drafter = true;
+    sopts.num_slots      = 1u;
+    auto srv = start_cpu_server_opts("cat5_h2_flush_order", sopts);
+    srv->runner_raw->set_scripted_tokens({
+        static_cast<int32_t>('h'),
+        static_cast<int32_t>('i'),
+        srv->runner_raw->spec().eos_token_id,
+    });
+    srv->drafter_raw->set_draft_chain({static_cast<int32_t>('i')});
+
+    InferenceRequest req{};
+    req.protocol   = ApiProtocol::OpenAiCompletions;
+    req.is_chat    = false;
+    req.request_id = "cat5-h2-flush-order";
+    req.raw_prompt = "ab";
+    req.max_tokens = 8u;
+    req.stream     = true;
+    req.sampling.base.temperature = 0.0f;
+
+    JobHandle job = srv->scheduler->submit(std::move(req));
+    uint64_t flushes_at_first_delta = 0u;
+    bool     saw_delta              = false;
+    bool     saw_completed          = false;
+
+    StreamEvent ev{};
+    while (job.pop_event(ev)) {
+        if (ev.kind == StreamEvent::Kind::Delta && !saw_delta) {
+            saw_delta              = true;
+            flushes_at_first_delta = srv->runner_raw->flush_deferred_drafter_calls.load(std::memory_order_acquire);
+        }
+        if (ev.kind == StreamEvent::Kind::Completed) {
+            saw_completed = true;
+        }
+    }
+    REQUIRE(saw_delta);
+    REQUIRE(saw_completed);
+    CHECK(flushes_at_first_delta >= 1u);
+}

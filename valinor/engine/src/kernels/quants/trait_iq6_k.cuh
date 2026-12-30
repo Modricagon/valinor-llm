@@ -16,6 +16,7 @@ struct TraitIQ6K {
     static constexpr uint32_t kQhOffset         = 640u + 4096u;
     static constexpr uint32_t kPayloadBytes     = 6144u;
     static constexpr uint32_t kTileBytes        = 6784u;
+    static constexpr uint32_t kLutBytes         = 128u; // 64 x FP16 in LDS (0 extra LDS bytes; zero __constant__ stalls!)
     static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
@@ -105,11 +106,46 @@ struct TraitIQ6K {
         float dl,
         uint32_t shift_flag,
         _Float16* out8) {
-        #pragma unroll
-        for (uint32_t i = 0; i < 8u; ++i) {
-            const uint32_t q6 = ((ql_w >> (4u * i)) & 0x0Fu) | (((qh_16 >> (2u * i)) & 3u) << 4u);
-            out8[i] = static_cast<_Float16>(static_cast<float>(iq_dev::iq6nl_val_dev(q6, shift_flag)) * dl);
+        iq_dev::decode_iq6nl_shift_8_f16(ql_w, qh_16, dl, shift_flag, out8);
+    }
+
+    __device__ static __forceinline__ void load_lut_lds(
+        uint32_t* __restrict__ lds_lut,
+        uint32_t tid,
+        uint32_t /*n_threads*/) {
+        if (tid < 32u) {
+            lds_lut[tid] = reinterpret_cast<const uint32_t*>(iq_dev::kDevIq6NlF16)[tid];
         }
+    }
+
+    __device__ static __forceinline__ void decode_8_f16_lds(
+        uint32_t ql_w,
+        uint32_t qh_16,
+        float dl,
+        uint32_t shift_flag,
+        const _Float16* __restrict__ lut16,
+        _Float16* out8) {
+        const float bias = (shift_flag & 1u) ? dl : 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t q6 = ((ql_w >> (4u * i)) & 0x0Fu) | (((qh_16 >> (2u * i)) & 3u) << 4u);
+            out8[i] = static_cast<_Float16>(fmaf(static_cast<float>(lut16[q6]), dl, bias));
+        }
+    }
+
+    __device__ static __forceinline__ void decode_half16_f16_lds(
+        const Chunk32& c,
+        uint32_t half_idx,
+        const uint32_t* __restrict__ lds_lut,
+        _Float16 out[16]) {
+        const auto*    lut16 = reinterpret_cast<const _Float16*>(lds_lut);
+        const uint32_t w0    = (half_idx == 0u) ? c.ql.x : c.ql.z;
+        const uint32_t w1    = (half_idx == 0u) ? c.ql.y : c.ql.w;
+        const uint32_t qh_w  = (half_idx == 0u) ? c.qh.x : c.qh.y;
+        const float    dl    = (half_idx == 0u) ? c.dl0 : c.dl1;
+        const uint32_t sh    = (c.shift_pair >> half_idx) & 1u;
+        decode_8_f16_lds(w0, qh_w, dl, sh, lut16, out);
+        decode_8_f16_lds(w1, qh_w >> 16u, dl, sh, lut16, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_half16_f16(

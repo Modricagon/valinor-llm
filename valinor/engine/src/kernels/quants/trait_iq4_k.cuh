@@ -1,5 +1,6 @@
 #pragma once
 
+#define VALINOR_NEED_IQ4NL_LUT
 #include "iq_tables_dev.cuh"
 #include "kernels/wmma_adapter.cuh"
 #include "valinor/engine/kernels/weight_tensor.hpp"

@@ -937,10 +937,10 @@ void evaluate_quant_bench_gates(QuantBenchReport& report) {
             if (row.swiglu.t16_ms > limit_ms) {
                 report.gates.gate_a_passed = false;
                 std::ostringstream msg;
-                msg << std::fixed << std::setprecision(3)
+                msg << std::fixed
                     << row.quant_name << " (" << std::setprecision(2) << row.bpw
-                    << " bpw): SwiGLU T=16 " << std::setprecision(3) << row.swiglu.t16_ms
-                    << " ms > 1.10x Q4_K (" << limit_ms << " ms)";
+                    << " bpw): SwiGLU T=16 " << std::setprecision(4) << row.swiglu.t16_ms
+                    << " ms > 1.10x Q4_K (" << limit_ms << " ms; Q4_K=" << q4k_sw_t16_ms << " ms)";
                 report.gates.gate_a_failures.push_back(msg.str());
             }
         }
@@ -949,16 +949,17 @@ void evaluate_quant_bench_gates(QuantBenchReport& report) {
             if (row.square.t16_ms > sq_limit) {
                 report.gates.gate_a_passed = false;
                 std::ostringstream msg;
-                msg << std::fixed << std::setprecision(3)
+                msg << std::fixed
                     << row.quant_name << " (" << std::setprecision(2) << row.bpw
-                    << " bpw): Square T=16 " << std::setprecision(3) << row.square.t16_ms
-                    << " ms > 1.10x Q4_K (" << sq_limit << " ms)";
+                    << " bpw): Square T=16 " << std::setprecision(4) << row.square.t16_ms
+                    << " ms > 1.10x Q4_K (" << sq_limit << " ms; Q4_K=" << q4k_sq_t16_ms << " ms)";
                 report.gates.gate_a_failures.push_back(msg.str());
             }
         }
 
-        // Gate C (Prefill Parity): every active block quant >= 75% of Q4_K prefill TFLOPS
-        if (!row.is_native_float && q4k_sw_tflops > 0.0 && row.swiglu.t512_pct_of_q4k < 75.0) {
+        // Gate C (Prefill Parity): every active block quant + FP8 >= 75% of Q4_K prefill TFLOPS
+        if ((!row.is_native_float || row.quant_name == "FP8") && q4k_sw_tflops > 0.0 &&
+            row.swiglu.t512_pct_of_q4k < 75.0) {
             report.gates.gate_c_passed = false;
             std::ostringstream msg;
             msg << std::fixed << std::setprecision(1)
@@ -1220,6 +1221,17 @@ std::string long_ctx_report_to_json(const LongCtxBenchReport& r) {
     j["model_name"]            = r.model_name;
     j["architecture"]          = r.architecture;
     j["hardware_label"]        = r.hardware_label;
+    if (!r.gcn_arch_name.empty()) {
+        j["gcn_arch_name"]     = r.gcn_arch_name;
+    } else {
+        const auto pos = r.hardware_label.find("(gfx");
+        if (pos != std::string::npos) {
+            const auto end = r.hardware_label.find(')', pos);
+            if (end != std::string::npos && end > pos + 1u) {
+                j["gcn_arch_name"] = r.hardware_label.substr(pos + 1u, end - pos - 1u);
+            }
+        }
+    }
     j["world_size"]            = r.world_size;
     j["max_ctx"]               = r.max_ctx;
     j["speculative_active"]    = r.speculative_active;

@@ -2959,4 +2959,66 @@ TEST_CASE("GPU: Long-context WMMA GQA-4 Split-KV (num_splits=16/32 at n_kv=4096/
             }
         }
     }
+
+    // (E) Round 1 CAT3-BLOCKER-3 Regression:
+    //     1) 42-split k_paged_fa2_merge (2-pass Wave32 > 32 splits for 42-WGP RX 7900 XT TP=2: 16Q/1KV, D=128)
+    //     2) 2048-token SWA window on pipelined gqa8 (WGP-aligned split-KV vs single-pass dsplit reference)
+    {
+        constexpr uint32_t kTp2Hq  = 16u;
+        constexpr uint32_t kTp2Hkv = 1u;
+        const size_t sc42_bytes = paged_attention_required_scratch_bytes(T, kTp2Hq, D, kMaxKv, 42u);
+        auto d_sc42 = HipDeviceBuffer::allocate(sc42_bytes, dev_id).value();
+
+        for (const auto [k_dt, v_dt] : std::array<std::pair<KvDtype, KvDtype>, 2>{
+                 {{KvDtype::F16, KvDtype::F16}, {KvDtype::Q8, KvDtype::Q4}}}) {
+            auto fx_tp2 = build_paged_kv_fixture(dev_id, kMaxKv, kTp2Hkv, D, k_dt, v_dt, 0x7900u);
+            for (const uint32_t n_kv : {2048u, 16384u}) {
+                CAPTURE(n_kv);
+                sp.host_ptr()->n_kv               = n_kv;
+                sp.host_ptr()->pos                = n_kv - T;
+                sp.host_ptr()->kv_block_table_dev = fx_tp2.d_bt.as<int32_t>();
+                sp.host_ptr()->tree_mask_dev      = d_tmask.as<uint32_t>();
+                REQUIRE(sp.upload_async(stream).ok());
+
+                PagedAttentionParams p_test{};
+                p_test.q_f16           = d_q.data();
+                p_test.k_pool          = fx_tp2.d_k_pool.data();
+                p_test.v_pool          = fx_tp2.d_v_pool.data();
+                p_test.gate_f16_opt    = d_gate.data();
+                p_test.out_f16         = d_o16_split.data();
+                p_test.out_f32         = d_o32_split.as<float>();
+                p_test.step_params_dev = sp.device_ptr();
+                p_test.scratch         = d_sc42.data();
+                p_test.scratch_bytes   = sc42_bytes;
+                p_test.T               = T;
+                p_test.n_head_q        = kTp2Hq;
+                p_test.n_head_kv       = kTp2Hkv;
+                p_test.head_dim        = D;
+                p_test.max_n_kv_hint   = n_kv;
+                p_test.causal          = true;
+                p_test.k_dtype         = k_dt;
+                p_test.v_dtype         = v_dt;
+                p_test.num_splits_override = (n_kv == 16384u) ? 42u : 0u;
+
+                PagedAttentionParams p_ref = p_test;
+                p_ref.out_f16              = d_o16_ref1.data();
+                p_ref.out_f32              = d_o32_ref1.as<float>();
+                p_ref.num_splits_override  = 1u;
+
+                REQUIRE(launch_paged_attention(stream, p_test).ok());
+                REQUIRE(launch_paged_attention(stream, p_ref).ok());
+                REQUIRE(stream.synchronize().ok());
+
+                const auto got32 = download_vec<float>(d_o32_split, T * kTp2Hq * D);
+                const auto ref32 = download_vec<float>(d_o32_ref1,  T * kTp2Hq * D);
+                const auto got16 = download_vec<uint16_t>(d_o16_split, T * kTp2Hq * D);
+                const auto ref16 = download_vec<uint16_t>(d_o16_ref1,  T * kTp2Hq * D);
+                for (float v : got32) {
+                    REQUIRE(std::isfinite(v));
+                }
+                CHECK(max_abs_diff_f32(got32, ref32) < 2.5e-3f);
+                CHECK(max_abs_diff_f16(got16, ref16) < 4.5e-3f);
+            }
+        }
+    }
 }

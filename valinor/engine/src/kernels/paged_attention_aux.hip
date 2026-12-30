@@ -49,19 +49,37 @@ __global__ void k_paged_fa2_merge(
     const size_t base_slot   = (static_cast<size_t>(t) * n_head_q + h_q) * num_splits;
     const size_t q_off       = (static_cast<size_t>(t) * n_head_q + h_q) * head_dim;
 
-    const float ms_lane = (lane < num_splits) ? scratch_f32[(base_slot + lane) * slot_stride + 0u] : -INFINITY;
-    const float ls_lane = (lane < num_splits) ? scratch_f32[(base_slot + lane) * slot_stride + 1u] : 0.0f;
-    const float m_global = wave32_max((ls_lane > 0.0f) ? ms_lane : -INFINITY);
-    const float w_lane   = (ls_lane > 0.0f) ? expf(ms_lane - m_global) : 0.0f;
-    const float l_global = wave32_sum(ls_lane * w_lane);
-    const float inv_l    = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+    // Uniform wave fast path for <= 32 splits (zero second-pass load/exp/branch overhead);
+    // 2-pass Wave32 path cleanly supports 33..64 splits (e.g. 42 splits on 84-CU RX 7900 XT TP=2).
+    const float ms0 = (lane < num_splits) ? scratch_f32[(base_slot + lane) * slot_stride + 0u] : -INFINITY;
+    const float ls0 = (lane < num_splits) ? scratch_f32[(base_slot + lane) * slot_stride + 1u] : 0.0f;
+    float w0 = 0.0f;
+    float w1 = 0.0f;
+    float inv_l = 0.0f;
+    if (num_splits <= 32u) {
+        const float m_global = wave32_max((ls0 > 0.0f) ? ms0 : -INFINITY);
+        w0 = (ls0 > 0.0f) ? expf(ms0 - m_global) : 0.0f;
+        const float l_global = wave32_sum(ls0 * w0);
+        inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+    } else {
+        const uint32_t lane1 = lane + 32u;
+        const float ms1 = (lane1 < num_splits) ? scratch_f32[(base_slot + lane1) * slot_stride + 0u] : -INFINITY;
+        const float ls1 = (lane1 < num_splits) ? scratch_f32[(base_slot + lane1) * slot_stride + 1u] : 0.0f;
+        const float m_local  = fmaxf((ls0 > 0.0f) ? ms0 : -INFINITY, (ls1 > 0.0f) ? ms1 : -INFINITY);
+        const float m_global = wave32_max(m_local);
+        w0 = (ls0 > 0.0f) ? expf(ms0 - m_global) : 0.0f;
+        w1 = (ls1 > 0.0f) ? expf(ms1 - m_global) : 0.0f;
+        const float l_global = wave32_sum(ls0 * w0 + ls1 * w1);
+        inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+    }
 
     // Fast 128-bit vectorized path for head_dim == 128 (4x fewer memory transactions!)
     if (n_sub == 4u) {
         float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         const uint32_t d4 = lane * 4u;
-        for (uint32_t s = 0u; s < num_splits; ++s) {
-            const float w = __shfl(w_lane, static_cast<int>(s));
+        const uint32_t s_lo_end = (num_splits < 32u) ? num_splits : 32u;
+        for (uint32_t s = 0u; s < s_lo_end; ++s) {
+            const float w = __shfl(w0, static_cast<int>(s));
             if (w == 0.0f) {
                 continue;
             }
@@ -71,6 +89,20 @@ __global__ void k_paged_fa2_merge(
             acc.y = fmaf(v.y, w, acc.y);
             acc.z = fmaf(v.z, w, acc.z);
             acc.w = fmaf(v.w, w, acc.w);
+        }
+        if (num_splits > 32u) {
+            for (uint32_t s = 32u; s < num_splits; ++s) {
+                const float w = __shfl(w1, static_cast<int>(s - 32u));
+                if (w == 0.0f) {
+                    continue;
+                }
+                const float* src = scratch_f32 + (base_slot + s) * slot_stride;
+                const float4 v   = *reinterpret_cast<const float4*>(src + 4u + d4);
+                acc.x = fmaf(v.x, w, acc.x);
+                acc.y = fmaf(v.y, w, acc.y);
+                acc.z = fmaf(v.z, w, acc.z);
+                acc.w = fmaf(v.w, w, acc.w);
+            }
         }
         float v0 = acc.x * inv_l;
         float v1 = acc.y * inv_l;
@@ -105,7 +137,7 @@ __global__ void k_paged_fa2_merge(
     }
 
     for (uint32_t s = 0u; s < num_splits; ++s) {
-        const float w = __shfl(w_lane, static_cast<int>(s));
+        const float w = (s < 32u) ? __shfl(w0, static_cast<int>(s)) : __shfl(w1, static_cast<int>(s - 32u));
         if (w == 0.0f) {
             continue;
         }

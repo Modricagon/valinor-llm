@@ -33,8 +33,8 @@ namespace {
 // Smooth power-of-2 KV-length buckets for WMMA decode/verify (T in [8, 16]) so HIP Graphs
 // and --no-graphs execute bit-identical split counts across short, medium, and long KV:
 //   - bucket 0 (<= 1024 KV):       1-split dsplit on all layers (0 merge overhead)
-//   - bucket 1 (1025..4096 KV):    16-split GQA-4 on full layers, 1-split on SWA layers
-//   - bucket 2 (>  4096 KV):       32-split GQA-4 on full layers (256 WGs!), 1-split on SWA layers
+//   - bucket 1 (1025..4096 KV):    WGP-aligned split GQA-8 on full & 2048-token SWA layers
+//   - bucket 2 (>  4096 KV):       WGP-aligned split GQA-8 on full & 2048-token SWA layers
 [[maybe_unused]] uint32_t wmma_fa2_kv_bucket(uint32_t T, uint32_t n_kv) noexcept {
     if (T < 8u || T > 16u || n_kv <= 1024u) {
         return 0u;
@@ -66,12 +66,14 @@ namespace {
     uint32_t bucket,
     uint32_t max_ctx,
     bool is_swa,
-    uint32_t swa_window) noexcept {
+    uint32_t swa_window,
+    int device_id = -1) noexcept {
     if (T < 8u || T > 16u || (head_dim != 64u && head_dim != 128u)) {
         return 0u;
     }
-    const uint32_t eff_hint = wmma_fa2_bucket_hint(bucket, max_ctx, is_swa, swa_window);
-    return kernels::select_paged_attention_splits(T, n_head_q_local, head_dim, eff_hint, 0u);
+    const uint32_t eff_hint  = wmma_fa2_bucket_hint(bucket, max_ctx, is_swa, swa_window);
+    const uint32_t wgp_count = (device_id >= 0) ? kernels::query_paged_attention_device_wgp_count(device_id) : 0u;
+    return kernels::select_paged_attention_splits(T, n_head_q_local, head_dim, eff_hint, 0u, wgp_count);
 }
 
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
@@ -178,7 +180,7 @@ core::Status upload_bytes_to_device(
     }
     hipError_t err = hipMemcpy(dst_dev, src_host, bytes, hipMemcpyHostToDevice);
     if (err != hipSuccess) {
-        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        return runtime::hip_error_status(err, "MuseGlimmerRunner: hipMemcpy H2D");
     }
     return core::Status::Ok();
 }
@@ -1222,7 +1224,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                                 t_chk, rs.kv_assign.q_head_count, sp.head_dim, hint, 0u));
                         if (t_chk >= 8u) {
                             const uint32_t bkt2_sp = select_wmma_fa2_splits_for_bucket(
-                                t_chk, rs.kv_assign.q_head_count, sp.head_dim, 2u, sp.max_ctx, is_swa, sp.swa_window);
+                                t_chk, rs.kv_assign.q_head_count, sp.head_dim, 2u, sp.max_ctx, is_swa, sp.swa_window, rs.device_id);
                             max_fa2_scratch = std::max(
                                 max_fa2_scratch,
                                 kernels::paged_attention_required_scratch_bytes(
@@ -1558,7 +1560,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
             if (!dg.ok()) return dg.status();
             hipError_t merr = hipMemset(rs.peer_signal_dev, 0, 256u);
             if (merr != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(merr));
+                return runtime::hip_error_status(merr, "MuseGlimmerRunner: hipMemset(peer_signal_dev)", rs.device_id);
             }
         }
         rs.ffn_hidden_f16     = p_ffn.value();
@@ -1610,7 +1612,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                 layer_descs.size() * sizeof(kernels::KvCompactLayerDesc),
                 hipMemcpyHostToDevice);
             if (cerr != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(cerr));
+                return runtime::hip_error_status(cerr, "MuseGlimmerRunner: hipMemcpy(kv_compact_descs)", rs.device_id);
             }
         }
 
@@ -2496,7 +2498,7 @@ core::Status MuseGlimmerRunner::inject_image_embeddings_after_lookup(
                 hipMemcpyHostToDevice,
                 stream.native_handle());
             if (cerr != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(cerr));
+                return runtime::hip_error_status(cerr, "MuseGlimmerRunner::inject_image_embeddings: hipMemcpyAsync", stream.device_id());
             }
             if (auto st = stream.synchronize(); !st.ok()) {
                 return st;
@@ -2649,7 +2651,7 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
                                       : ((T <= 16u) ? spec_.max_ctx : 0u);
         ain.split_k_override    = gemm_split_k_override_;
         ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
+            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
         ain.x_fp8_prequant      = fuse_qkvg ? fused_x_fp8 : nullptr;
@@ -2981,7 +2983,7 @@ core::Status MuseGlimmerRunner::enqueue_overflow_ffn_h2d(
         dst, src, static_cast<size_t>(meta.total_bytes),
         hipMemcpyHostToDevice, rs.dma_stream_.native_handle());
     if (err != hipSuccess) {
-        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        return runtime::hip_error_status(err, "MuseGlimmerRunner: hipMemcpyAsync(overflow_ffn)", rs.device_id);
     }
     if (tslot != nullptr) {
         if (hipLaunchHostFunc(rs.dma_stream_.native_handle(), &dma_timing_end_cb, tslot) == hipSuccess) {
@@ -3000,7 +3002,7 @@ core::Status MuseGlimmerRunner::enqueue_overflow_ffn_h2d(
             hipMemcpyHostToDevice,
             rs.dma_stream_.native_handle());
         if (serr != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(serr));
+            return runtime::hip_error_status(serr, "MuseGlimmerRunner: hipMemcpyAsync(dense_sync_seq)", rs.device_id);
         }
     }
     if (record_done_event) {
@@ -3278,7 +3280,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
                                       : ((T <= 16u) ? spec_.max_ctx : 0u);
         ain.split_k_override    = gemm_split_k_override_;
         ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
+            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
         ain.x_fp8_prequant      = fuse_qkvg ? fused_x_fp8 : nullptr;
@@ -3502,7 +3504,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
             hipMemcpyHostToDevice,
             rs.dma_stream_.native_handle());
         if (cerr != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(cerr));
+            return runtime::hip_error_status(cerr, "MuseGlimmerRunner: hipMemcpyAsync(fc_weight_stage)", rs.device_id);
         }
         if (fc_tslot != nullptr) {
             if (hipLaunchHostFunc(rs.dma_stream_.native_handle(), &dma_timing_end_cb, fc_tslot) == hipSuccess) {
@@ -3521,7 +3523,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
                 hipMemcpyHostToDevice,
                 rs.dma_stream_.native_handle());
             if (s1 != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(s1));
+                return runtime::hip_error_status(s1, "MuseGlimmerRunner: hipMemcpyAsync(fc_sync_h2d)", rs.device_id);
             }
             hipError_t s2 = hipMemcpyAsync(
                 &sync->dma_done_host[fc_didx],
@@ -3530,7 +3532,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
                 hipMemcpyDeviceToHost,
                 rs.dma_stream_.native_handle());
             if (s2 != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(s2));
+                return runtime::hip_error_status(s2, "MuseGlimmerRunner: hipMemcpyAsync(fc_sync_d2h)", rs.device_id);
             }
         }
         dense_stream_h2d_bytes_ += drafter_->host_fc_bytes();
@@ -3829,7 +3831,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
             hipMemcpyHostToDevice,
             rs.dma_stream_.native_handle());
         if (err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            return runtime::hip_error_status(err, "MuseGlimmerRunner: hipMemcpyAsync(prefill_overflow_ffn)", rs.device_id);
         }
         if (auto rec = rs.dma_done_events_[ev_idx].record(rs.dma_stream_); !rec.ok()) {
             return rec;
@@ -3930,7 +3932,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
                                       : ((T <= 16u) ? spec_.max_ctx : 0u);
         ain.split_k_override    = gemm_split_k_override_;
         ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
+            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
         ain.lora_hook           = load_cfg_.lora_hook;
         ain.profiler            = prof;
         ain.x_fp8_prequant      = fuse_qkvg ? fused_x_fp8 : nullptr;
@@ -4219,7 +4221,7 @@ core::Status MuseGlimmerRunner::gather_full_logits_from_ranks(uint32_t T_lm) {
             static_cast<size_t>(v_local) * sizeof(float),
             hipMemcpyDeviceToHost);
         if (err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            return runtime::hip_error_status(err, "MuseGlimmerRunner::gather_full_logits: hipMemcpy D2H", rs.device_id);
         }
     }
     return core::Status::Ok();
@@ -4356,7 +4358,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     dst_dev, cur_h, bytes, hipMemcpyHostToDevice, stream.native_handle());
                 cur_h += align_up_256(bytes);
                 if (err != hipSuccess) {
-                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                    return runtime::hip_error_status(err, "MuseGlimmerRunner::execute_forward_batch: hipMemcpyAsync(meta)", stream.device_id());
                 }
                 return core::Status::Ok();
             };
@@ -4378,7 +4380,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                     rs.positions_dev, cur_h, packed_bytes, hipMemcpyHostToDevice, stream.native_handle());
                 cur_h += align_up_256(packed_bytes);
                 if (err != hipSuccess) {
-                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                    return runtime::hip_error_status(err, "MuseGlimmerRunner::execute_forward_batch: hipMemcpyAsync(verify_pack)", stream.device_id());
                 }
             } else {
                 if (auto c = copy_h2d(rs.active_tokens_dev, tokens.data(), T * sizeof(int32_t)); !c.ok()) return c;
@@ -4631,7 +4633,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                                           : spec_.max_ctx;
                             ain.split_k_override    = gemm_split_k_override_;
                             ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-                                T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
+                                T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
                             ain.lora_hook           = load_cfg_.lora_hook;
                             ain.profiler            = nullptr;
                             const uint32_t attn_phase = static_cast<uint32_t>(2u * s + 1u);
@@ -4918,7 +4920,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                                           : ((T <= 16u) ? spec_.max_ctx : 0u);
                             ain.split_k_override    = gemm_split_k_override_;
                             ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-                                T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
+                                T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
                             ain.lora_hook           = load_cfg_.lora_hook;
                             ain.profiler            = rprof;
 
@@ -5326,7 +5328,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                                   : ((T <= 16u) ? spec_.max_ctx : 0u);
                     ain.split_k_override    = gemm_split_k_override_;
                     ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-                        T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
+                        T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
                     ain.lora_hook           = load_cfg_.lora_hook;
                     ain.profiler         = rprof;
                     const bool fuse_attn_q8 =
@@ -5679,7 +5681,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                                       : ((T <= 16u) ? spec_.max_ctx : 0u);
                         ain.split_k_override    = gemm_split_k_override_;
                         ain.fa2_splits_override = select_wmma_fa2_splits_for_bucket(
-                            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window);
+                            T, rs.kv_assign.q_head_count, spec_.head_dim, fa2_kv_bkt, spec_.max_ctx, kvp.is_swa, spec_.swa_window, rs.device_id);
                         ain.lora_hook           = load_cfg_.lora_hook;
                         ain.profiler         = rprof;
                         if (auto lcst = emit_loop_conditioning_before_step(rs, strm, s, T); !lcst.ok()) {
@@ -6977,7 +6979,7 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                     dst_dev, pin_base + pin_off, bytes, hipMemcpyHostToDevice, stream.native_handle());
                 pin_off += bytes;
                 if (err != hipSuccess) {
-                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                    return runtime::hip_error_status(err, "MuseGlimmerRunner::decode_batch: hipMemcpyAsync(meta)", stream.device_id());
                 }
                 return core::Status::Ok();
             };
@@ -7733,7 +7735,7 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
                     rs.compact_slots_dev, h_slots, acc_slots.size() * sizeof(int32_t),
                     hipMemcpyHostToDevice, stream.native_handle());
                 if (err != hipSuccess) {
-                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                    return runtime::hip_error_status(err, "MuseGlimmerRunner: hipMemcpyAsync(compact_slots)", stream.device_id());
                 }
 
                 kernels::KvCompactTailBatchedParams bcp{};
@@ -7900,7 +7902,7 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_header_step(
                     rs.compact_slots_dev, h_slots, acc_slots.size() * sizeof(int32_t),
                     hipMemcpyHostToDevice, stream.native_handle());
                 if (err != hipSuccess) {
-                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                    return runtime::hip_error_status(err, "MuseGlimmerRunner: hipMemcpyAsync(compact_slots)", stream.device_id());
                 }
 
                 kernels::KvCompactTailBatchedParams bcp{};
@@ -8012,7 +8014,7 @@ core::Status MuseGlimmerRunner::flush_deferred_drafter_work_impl(uint32_t seq_id
             hipMemcpyHostToDevice,
             tp_world_.stream(0).native_handle());
         if (cerr != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(cerr));
+            return runtime::hip_error_status(cerr, "MuseGlimmerRunner::flush_deferred_drafter_work: hipMemcpyAsync(fc_weight)", rs0.device_id);
         }
         drafter_->set_fc_staged_ready(true);
         staged_fc_for_pending = true;
@@ -8382,6 +8384,11 @@ core::Result<MuseGlimmerRunner::GenerateResult> MuseGlimmerRunner::generate(cons
         return first_r.status();
     }
     int32_t cur_tok = first_r.value();
+    if (use_speculative && !check_is_eos(cur_tok) && opts.max_tokens > 1u) {
+        if (auto fst = flush_deferred_drafter_work(opts.seq_id); !fst.ok()) {
+            return fst;
+        }
+    }
     res.tokens.push_back(cur_tok);
     full_history.push_back(cur_tok);
 
@@ -8954,7 +8961,7 @@ core::Result<kv::KvPrefixSnapshot> MuseGlimmerRunner::export_prefix_kv_with_swa_
             }
             hipError_t serr = hipStreamSynchronize(stream);
             if (serr != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(serr));
+                return runtime::hip_error_status(serr, "MuseGlimmerRunner::kv_transfer: hipStreamSynchronize", rs.device_id);
             }
             for (const auto& sc : staged) {
                 std::memcpy(blob.data() + sc.blob_off, pin_base + sc.pinned_off, sc.bytes);
@@ -8986,7 +8993,7 @@ core::Result<kv::KvPrefixSnapshot> MuseGlimmerRunner::export_prefix_kv_with_swa_
                 hipError_t     cerr    = hipMemcpyAsync(
                     pin_base + pin_used, dev_u8 + dev_off, run_bytes, hipMemcpyDeviceToHost, stream);
                 if (cerr != hipSuccess) {
-                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(cerr));
+                    return runtime::hip_error_status(cerr, "MuseGlimmerRunner::export_prefix_kv: hipMemcpyAsync D2H", rs.device_id);
                 }
                 staged.push_back(StagedCopy{pin_used, blob_cursor, run_bytes});
                 pin_used    += run_bytes;
@@ -9163,7 +9170,7 @@ core::Status MuseGlimmerRunner::import_prefix_kv(
             }
             hipError_t serr = hipStreamSynchronize(stream);
             if (serr != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(serr));
+                return runtime::hip_error_status(serr, "MuseGlimmerRunner::kv_transfer: hipStreamSynchronize", rs.device_id);
             }
             pin_used = 0u;
             return core::Status::Ok();
@@ -9191,7 +9198,7 @@ core::Status MuseGlimmerRunner::import_prefix_kv(
                 hipError_t     cerr    = hipMemcpyAsync(
                     dev_u8 + dev_off, pin_base + pin_used, run_bytes, hipMemcpyHostToDevice, stream);
                 if (cerr != hipSuccess) {
-                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(cerr));
+                    return runtime::hip_error_status(cerr, "MuseGlimmerRunner::import_prefix_kv: hipMemcpyAsync H2D", rs.device_id);
                 }
                 pin_used    += run_bytes;
                 blob_cursor += run_bytes;

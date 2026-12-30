@@ -496,7 +496,14 @@ ScopedVisionLeaseGuard::~ScopedVisionLeaseGuard() noexcept {
     if (evicted_drafter_) {
         encoder_->release_gpu_lease();
         if (stream_ != nullptr) {
-            (void)drafter_->restore_after_prefill(*stream_, *arena_);
+            if (auto st = drafter_->restore_after_prefill(*stream_, *arena_); !st.ok()) {
+                (void)core::log_diag_warn(
+                    "server",
+                    "vision",
+                    "Failed to restore evicted drafter after vision GPU lease release",
+                    "error=" + st.to_string(),
+                    "Check GPU VRAM headroom / ROCm health or restart the server with --mmproj-lazy-gpu.");
+            }
         }
     }
 }
@@ -2350,6 +2357,16 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     if (slot.use_cpu_fallback || accepted_count == 0u) {
         accepted_count     = 1u;
         accepted_tokens[0] = chosen_tok;
+    }
+
+    // CAT5-H2: Complete deferred drafter restoration, fc.weight staging, and prompt-tail
+    // tap ingestion BEFORE emitting token #0 so gap[0] matches steady-state decode latency.
+    if (attach_drafter && drafter_ != nullptr && drafter_owner_seq_id_ == slot.seq_id &&
+        runner_ != nullptr) {
+        if (auto fst = runner_->flush_deferred_drafter_work(slot.seq_id); !fst.ok()) {
+            fail_slot(slot, fst);
+            return;
+        }
     }
 
     slot.phase = SlotPhase::Decode;

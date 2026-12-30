@@ -435,7 +435,7 @@ TEST_CASE("WeightTensor: 33 active Tier-A QuantId mappings, 128B tile alignment,
     CHECK(repacked_tile_bytes(QuantId::IQ4_NL)  == 4608u);
     CHECK(repacked_tile_bytes(QuantId::IQ4_XS)  == 4352u);
     CHECK(repacked_tile_bytes(QuantId::IQ4_K)   == 4608u);
-    CHECK(repacked_tile_bytes(QuantId::IQ4_KS)  == 4480u);
+    CHECK(repacked_tile_bytes(QuantId::IQ4_KS)  == 4608u);
     CHECK(repacked_tile_bytes(QuantId::IQ5_K)   == 5632u);
     CHECK(repacked_tile_bytes(QuantId::IQ6_K)   == 6784u);
     CHECK(repacked_tile_bytes(QuantId::Q4_1)    == 5120u);

@@ -1,5 +1,6 @@
 #pragma once
 
+#define VALINOR_NEED_IQ3NL_LUT
 #include "iq_tables_dev.cuh"
 #include "kernels/wmma_adapter.cuh"
 #include "valinor/engine/kernels/weight_tensor.hpp"
@@ -14,8 +15,9 @@ struct TraitIQ3K {
     static constexpr uint32_t kQlOffset         = 512u;
     static constexpr uint32_t kQhOffset         = 512u + 2048u;
     static constexpr uint32_t kPayloadBytes     = 3072u;
-    static constexpr uint32_t kTileBytes        = 3584u;
-    static constexpr bool     kSupportsGfx12Fp8 = true;
+    static constexpr uint32_t kTileBytes           = 3584u;
+    static constexpr bool     kSupportsGfx12Fp8    = true;
+    static constexpr bool     kPrefer2wSwigluGfx11 = true;
 
     struct TileHeader {
         float    d;
@@ -70,8 +72,9 @@ struct TraitIQ3K {
         const uint32_t w       = (sb < 4u) ? h.scales_l.x : h.scales_l.y;
         const uint32_t sc_byte = (w >> ((sb & 3u) * 8u)) & 0xFFu;
         const uint32_t signs   = h.extra_sh >> (16u + sb * 2u);
-        const float    m0      = h.d * static_cast<float>(2u * (sc_byte & 0x0Fu) + 1u);
-        const float    m1      = h.d * static_cast<float>(2u * (sc_byte >> 4u) + 1u);
+        const float    d2      = h.d + h.d;
+        const float    m0      = fmaf(static_cast<float>(sc_byte & 0x0Fu), d2, h.d);
+        const float    m1      = fmaf(static_cast<float>(sc_byte >> 4u), d2, h.d);
         dl0 = __uint_as_float(__float_as_uint(m0) ^ ((signs & 1u) << 31u));
         dl1 = __uint_as_float(__float_as_uint(m1) ^ ((signs & 2u) << 30u));
     }

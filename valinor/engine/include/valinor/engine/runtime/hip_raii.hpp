@@ -57,6 +57,15 @@ inline constexpr unsigned int kCoherentPinnedMallocFlags = 0x40000003u;
 #endif
 }
 
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+// Structured HIP failure conversion (WP-H5): captures hipGetErrorName + hipGetErrorString + GPU ID,
+// emits an actionable diagnostic line, and returns a Status whose message preserves symbolic 'hipError*'.
+[[nodiscard]] core::Status hip_error_status(
+    hipError_t err,
+    std::string_view context,
+    int device_id = -1);
+#endif
+
 // ---------------------------------------------------------------------------
 // HotLoopGuard — Enforces ADR-0005 zero mid-run hipMalloc / hipFree invariant
 // ---------------------------------------------------------------------------

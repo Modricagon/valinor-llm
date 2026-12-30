@@ -142,7 +142,7 @@ core::Status DenseFfnBlock::forward_down_with_weights(
         const size_t bytes = static_cast<size_t>(T) * cfg_.hidden_size * sizeof(float);
         hipError_t err = hipMemsetAsync(out_partial_f32, 0, bytes, stream.native_handle());
         if (err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            return runtime::hip_error_status(err, "DenseFfnBlock::forward: hipMemsetAsync", stream.device_id());
         }
         return core::Status::Ok();
 #else

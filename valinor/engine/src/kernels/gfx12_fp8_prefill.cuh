@@ -1210,7 +1210,7 @@ inline core::Status launch_gemm_f32_gfx12_fp8_impl(
     }
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
-        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        return runtime::hip_error_status(err, "k_gemm_prefill_gfx12_fp8_128x128(f32)", stream.device_id());
     }
     return core::Status::Ok();
 }
@@ -1263,7 +1263,7 @@ inline core::Status launch_gemm_f16_gfx12_fp8_impl(
     }
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
-        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        return runtime::hip_error_status(err, "k_gemm_prefill_gfx12_fp8_128x128(f16)", stream.device_id());
     }
     return core::Status::Ok();
 }
@@ -1306,7 +1306,7 @@ inline core::Status launch_swiglu_f16_gfx12_fp8_impl(
     }
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
-        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        return runtime::hip_error_status(err, "k_swiglu_prefill_gfx12_fp8_64x128", stream.device_id());
     }
     return core::Status::Ok();
 }
@@ -1348,7 +1348,7 @@ inline core::Status launch_qkvg_f16_gfx12_fp8_impl(
     }
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
-        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        return runtime::hip_error_status(err, "k_qkvg_prefill_gfx12_fp8_128x128", stream.device_id());
     }
     if (use_strag) {
         return detail::launch_qkvg_fp8_straggler_add_f16(stream, launch_pack);

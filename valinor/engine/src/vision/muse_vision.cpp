@@ -1,5 +1,6 @@
 #include "valinor/engine/vision/muse_vision.hpp"
 
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/core/sha256.hpp"
 #include "valinor/engine/kernels/gemm.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
@@ -305,7 +306,7 @@ core::Status h2d_copy(int device_id, void* dst, const void* src, size_t bytes) {
     if (!dg.ok()) return dg.status();
     const hipError_t err = hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
     if (err != hipSuccess) {
-        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        return runtime::hip_error_status(err, "MuseVisionEncoder: hipMemcpy H2D", device_id);
     }
     return core::Status::Ok();
 }
@@ -1498,7 +1499,7 @@ core::Result<CachedVisionEmbedding> MuseVisionEncoder::encode_preprocessed_gpu(
         out.fp16_embeddings.size() * sizeof(uint16_t),
         hipMemcpyDeviceToHost);
     if (cerr != hipSuccess) {
-        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(cerr));
+        return runtime::hip_error_status(cerr, "MuseVisionEncoder::encode_preprocessed_gpu: hipMemcpy D2H", stream.device_id());
     }
 
     last_used_steady_ns_.store(now_steady_ns(), std::memory_order_release);
@@ -1557,6 +1558,16 @@ core::Result<std::shared_ptr<const CachedVisionEmbedding>> MuseVisionEncoder::en
         if (gpu_r.ok()) {
             enc_res = std::move(gpu_r);
             ran_gpu = true;
+        } else {
+            (void)core::log_diag_warn(
+                "engine",
+                "vision",
+                "GPU ViT encode failed; falling back to CPU encoder",
+                "reason=" + gpu_r.status().to_string() +
+                    " grid=" + std::to_string(grid_res.value().grid_h) + "x" +
+                    std::to_string(grid_res.value().grid_w) +
+                    " device=" + std::to_string(stream->device_id()),
+                "Check GPU VRAM headroom / ROCm driver health or pass --mmproj-lazy-gpu.");
         }
     }
 #else

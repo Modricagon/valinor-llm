@@ -28,6 +28,26 @@ int hex_digit_value(char c) noexcept {
 
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
 core::Status hip_error_to_status(hipError_t err, std::string_view context, int device_id = -1) {
+    return hip_error_status(err, context, device_id);
+}
+
+core::Result<int> resolve_device_id(int device_id) {
+    if (device_id >= 0) {
+        return device_id;
+    }
+    int cur = 0;
+    hipError_t err = hipGetDevice(&cur);
+    if (err != hipSuccess) {
+        return hip_error_to_status(err, "hipGetDevice");
+    }
+    return cur;
+}
+#endif
+
+} // namespace
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+core::Status hip_error_status(hipError_t err, std::string_view context, int device_id) {
     if (err == hipSuccess) {
         return core::Status::Ok();
     }
@@ -65,21 +85,7 @@ core::Status hip_error_to_status(hipError_t err, std::string_view context, int d
         code,
         core::format_hip_error_message(context, resolved_dev, name, desc));
 }
-
-core::Result<int> resolve_device_id(int device_id) {
-    if (device_id >= 0) {
-        return device_id;
-    }
-    int cur = 0;
-    hipError_t err = hipGetDevice(&cur);
-    if (err != hipSuccess) {
-        return hip_error_to_status(err, "hipGetDevice");
-    }
-    return cur;
-}
 #endif
-
-} // namespace
 
 // ---------------------------------------------------------------------------
 // HotLoopGuard

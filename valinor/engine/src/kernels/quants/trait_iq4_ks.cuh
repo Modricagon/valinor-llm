@@ -1,5 +1,6 @@
 #pragma once
 
+#define VALINOR_NEED_IQ4NL_LUT
 #include "iq_tables_dev.cuh"
 #include "kernels/wmma_adapter.cuh"
 #include "valinor/engine/kernels/weight_tensor.hpp"
@@ -10,10 +11,11 @@ namespace valinor::engine::kernels::device {
 
 struct TraitIQ4KS {
     static constexpr QuantId  kQuantId          = QuantId::IQ4_KS;
-    static constexpr uint32_t kHeaderBytes      = 384u;
+    static constexpr uint32_t kHeaderBytes      = 512u; // 32 x 16B [d_f32, scales[8], pad4] -> 256B-aligned tiles!
     static constexpr uint32_t kPayloadBytes     = 4096u;
-    static constexpr uint32_t kTileBytes        = 4480u;
-    static constexpr bool     kSupportsGfx12Fp8 = true;
+    static constexpr uint32_t kTileBytes           = 4608u;
+    static constexpr bool     kSupportsGfx12Fp8    = true;
+    static constexpr bool     kPrefer4wSwigluGfx11 = true;
 
     struct TileHeader {
         float d;      // float32 super-scale (wire ID 48!)
@@ -26,22 +28,23 @@ struct TraitIQ4KS {
         uint32_t shift_flag;
     };
 
+    __device__ static __forceinline__ TileHeader unpack_header(const uint4& raw) {
+        TileHeader h{};
+        __builtin_memcpy(&h.d, &raw.x, sizeof(float));
+        h.scales = make_uint2(raw.y, raw.z);
+        return h;
+    }
+
     __device__ static __forceinline__ TileHeader load_header(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
-        TileHeader h{};
-        h.d      = reinterpret_cast<const float*>(tile_ptr)[lane];
-        h.scales = reinterpret_cast<const uint2*>(tile_ptr + 128u)[lane];
-        return h;
+        return unpack_header(reinterpret_cast<const uint4*>(tile_ptr)[lane]);
     }
 
     __device__ static __forceinline__ TileHeader load_header_nt(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
-        TileHeader h{};
-        h.d      = load_f32_nt_dev(reinterpret_cast<const float*>(tile_ptr) + lane);
-        h.scales = load_u2_nt_dev(reinterpret_cast<const uint2*>(tile_ptr + 128u) + lane);
-        return h;
+        return unpack_header(load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr) + lane));
     }
 
     __device__ static __forceinline__ uint32_t get_scale_byte(const TileHeader& h, uint32_t sb) {
@@ -159,27 +162,20 @@ struct TraitIQ4KS {
     }
 
     // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface
-    struct RawHdrFp8 {
-        float d;
-        uint2 scales;
-    };
-    using Raw16Fp8 = uint2;
+    using RawHdrFp8 = uint4;
+    using Raw16Fp8  = uint2;
 
     __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
-        RawHdrFp8 r{};
-        r.d      = reinterpret_cast<const float*>(tile_ptr)[lane];
-        r.scales = reinterpret_cast<const uint2*>(tile_ptr + 128u)[lane];
-        return r;
+        return reinterpret_cast<const uint4*>(tile_ptr)[lane];
     }
 
     __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
         const RawHdrFp8& raw,
         float w_scale) {
-        TileHeader h{};
-        h.d      = raw.d * w_scale;
-        h.scales = raw.scales;
+        TileHeader h = unpack_header(raw);
+        h.d *= w_scale;
         return h;
     }
 

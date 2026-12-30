@@ -376,6 +376,7 @@ struct LongCtxBenchReport {
     std::string                     model_name;
     std::string                     architecture;
     std::string                     hardware_label;
+    std::string                     gcn_arch_name;
     uint32_t                        world_size            = 1u;
     uint32_t                        max_ctx               = 0u;
     bool                            speculative_active    = false;

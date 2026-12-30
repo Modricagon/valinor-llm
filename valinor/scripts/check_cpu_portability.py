@@ -117,7 +117,11 @@ DISASM_AVX_OP_RE = re.compile(
     re.IGNORECASE,
 )
 # Mnemonic-level check (first token of disassembly instruction) catches 128-bit VEX AVX1 ops
-# (`vmovaps %xmm*`, `vaddps %xmm*`, `vxorps`, `vzeroupper`, etc.), F16C, and BMI1/BMI2/LZCNT/TZCNT.
+# (`vmovaps %xmm*`, `vaddps %xmm*`, `vxorps`, `vzeroupper`, etc.), F16C, and BMI1/BMI2/LZCNT.
+# Note: `tzcnt` (`F3 0F BC`) is intentionally excluded because LLVM lowers non-zero `cttz` to
+# `rep bsf` (`F3 0F BC`, printed as `tzcnt` by llvm-objdump) even under `-march=x86-64`; per
+# Intel SDM Vol. 2B / AMD APM, pre-BMI1 x86-64 CPUs ignore `F3` and execute `bsf` (no #UD,
+# identical result for non-zero inputs). `lzcnt` (`F3 0F BD`) IS banned because `bsr` differs.
 DISASM_NON_BASELINE_MNEMONIC_RE = re.compile(
     r"^(?:"
     r"v(?:zero(?:upper|all)|mov[a-z0-9]*|add[a-z0-9]*|sub[a-z0-9]*|mul[a-z0-9]*|div[a-z0-9]*|"
@@ -126,7 +130,7 @@ DISASM_NON_BASELINE_MNEMONIC_RE = re.compile(
     r"shuf[a-z0-9]*|unpck[a-z0-9]*|insert[a-z0-9]*|extract[a-z0-9]*|blend[a-z0-9]*|"
     r"broadcast[a-z0-9]*|perm[a-z0-9]*|gather[a-z0-9]*|scatter[a-z0-9]*|fm[a-z0-9]*|"
     r"fnm[a-z0-9]*|p[a-z0-9]+|round[a-z0-9]*|test[a-z0-9]*|maskmov[a-z0-9]*|lddqu)|"
-    r"(?:shlx|shrx|sarx|pext|pdep|bzhi|mulx|rorx|andn|bextr|blsi|blsmsk|blsr|tzcnt|lzcnt)[lwq]?|"
+    r"(?:shlx|shrx|sarx|pext|pdep|bzhi|mulx|rorx|andn|bextr|blsi|blsmsk|blsr|lzcnt)[lwq]?|"
     r"k(?:mov|add|and|andn|not|or|shiftl|shiftr|test|unpck|xnor|xor)[bwdq]"
     r")$",
     re.IGNORECASE,
@@ -136,13 +140,10 @@ DISASM_X86_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 # Third-party header-only runtime CPUID-dispatched SIMD helpers (e.g. nlohmann::json v3.12+
-# internal vector_utf8_run_avx2 gated by __attribute__((target("avx2"))) + runtime CPUID)
-# and nlohmann::json::detail::count_trailing_zeros (which lowers __builtin_ctzll on non-zero x
-# to F3 48 0F BC = `rep bsf`, architecturally backward-compatible with pre-BMI1 x86-64 CPUs
-# per Intel SDM Vol. 2B TZCNT, though llvm-objdump prints it as `tzcntq`).
+# internal vector_utf8_run_avx2 gated by __attribute__((target("avx2"))) + runtime CPUID).
 DISASM_THIRDPARTY_CPUID_FN_RE = re.compile(
-    r"(?:nlohmann|json_abi)[^\n]*(?:_avx2|_avx512|count_trailing_zeros)|"
-    r"(?:_avx2|_avx512|count_trailing_zeros)[^\n]*(?:nlohmann|json_abi)",
+    r"(?:nlohmann|json_abi)[^\n]*(?:_avx2|_avx512)|"
+    r"(?:_avx2|_avx512)[^\n]*(?:nlohmann|json_abi)",
     re.IGNORECASE,
 )
 
@@ -765,13 +766,13 @@ def run_selftest() -> int:
             "  10: vmovaps %xmm0, %xmm1\n"
             "  14: vcvtph2ps %xmm0, %xmm1\n"
             "  18: shlxq %rax, %rcx, %rdx\n"
-            "  1c: tzcntq %rax, %rcx\n"
+            "  1c: blsrq %rax, %rcx\n"
             "  20: lzcntl %eax, %ecx\n"
             "  24: pextq %rax, %rcx, %rdx\n"
             "  28: retq\n"
         )
         leaks = audit_disassembly_text(leaked_disasm, "kernel_sse42.o")
-        assert len(leaks) == 9, f"Expected 9 disassembly leaks (AVX2/AVX512/128b-VEX/F16C/BMI/TZCNT/LZCNT), got {leaks}"
+        assert len(leaks) == 9, f"Expected 9 disassembly leaks (AVX2/AVX512/128b-VEX/F16C/BMI1/BMI2/LZCNT), got {leaks}"
         # Same AVX2/AVX-512 instructions are explicitly allowed inside *_avx2.o / *_avx512.o
         assert audit_disassembly_text(leaked_disasm, "kernel_avx512.o") == []
         # Non-x86 object (e.g. aarch64) is never false-flagged

@@ -113,8 +113,15 @@ struct TraitIQ3XXS {
         const uint32_t qpair = (half_idx == 0u) ? c.qs.x : c.qs.y;
         const uint32_t l0    = half_idx * 2u;
         const uint32_t l1    = l0 + 1u;
-        decode_8_f16(qpair & 0xFFu, (qpair >> 8u) & 0xFFu, (c.aux32 >> (7u * l0)) & 0x7Fu, c.db, out);
-        decode_8_f16((qpair >> 16u) & 0xFFu, (qpair >> 24u) & 0xFFu, (c.aux32 >> (7u * l1)) & 0x7Fu, c.db, out + 8u);
+        // Issue all 4 L0-cached 32-bit codebook loads back-to-back before sign/scale decode!
+        const uint32_t g00 = iq_dev::kDevGridIq3Xxs[qpair & 0xFFu];
+        const uint32_t g01 = iq_dev::kDevGridIq3Xxs[(qpair >> 8u) & 0xFFu];
+        const uint32_t g10 = iq_dev::kDevGridIq3Xxs[(qpair >> 16u) & 0xFFu];
+        const uint32_t g11 = iq_dev::kDevGridIq3Xxs[(qpair >> 24u) & 0xFFu];
+        const uint32_t s0  = iq_dev::ksigns_iq2xs_dev((c.aux32 >> (7u * l0)) & 0x7Fu);
+        const uint32_t s1  = iq_dev::ksigns_iq2xs_dev((c.aux32 >> (7u * l1)) & 0x7Fu);
+        decode_grid8_signed_f16(g00, g01, s0, c.db, out);
+        decode_grid8_signed_f16(g10, g11, s1, c.db, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_half16_f16_lds(
@@ -122,11 +129,19 @@ struct TraitIQ3XXS {
         uint32_t half_idx,
         const uint32_t* __restrict__ lds_lut,
         _Float16 out[16]) {
-        const uint32_t qpair = (half_idx == 0u) ? c.qs.x : c.qs.y;
-        const uint32_t l0    = half_idx * 2u;
-        const uint32_t l1    = l0 + 1u;
-        decode_8_f16_lds(qpair & 0xFFu, (qpair >> 8u) & 0xFFu, (c.aux32 >> (7u * l0)) & 0x7Fu, c.db, lds_lut, out);
-        decode_8_f16_lds((qpair >> 16u) & 0xFFu, (qpair >> 24u) & 0xFFu, (c.aux32 >> (7u * l1)) & 0x7Fu, c.db, lds_lut, out + 8u);
+        const auto*    lut_u2 = reinterpret_cast<const uint2*>(lds_lut);
+        const uint32_t qpair  = (half_idx == 0u) ? c.qs.x : c.qs.y;
+        const uint32_t l0     = half_idx * 2u;
+        const uint32_t l1     = l0 + 1u;
+        // Issue all 4 ds_load_b64 lookups up front so hardware overlaps them behind 1 s_wait_dscnt!
+        const uint2 g00 = lut_u2[qpair & 0xFFu];
+        const uint2 g01 = lut_u2[(qpair >> 8u) & 0xFFu];
+        const uint2 g10 = lut_u2[(qpair >> 16u) & 0xFFu];
+        const uint2 g11 = lut_u2[(qpair >> 24u) & 0xFFu];
+        const uint32_t s0 = iq_dev::ksigns_iq2xs_dev((c.aux32 >> (7u * l0)) & 0x7Fu);
+        const uint32_t s1 = iq_dev::ksigns_iq2xs_dev((c.aux32 >> (7u * l1)) & 0x7Fu);
+        decode_half2_quad_signed_f16(make_uint4(g00.x, g00.y, g01.x, g01.y), s0, c.db, out);
+        decode_half2_quad_signed_f16(make_uint4(g10.x, g10.y, g11.x, g11.y), s1, c.db, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -281,10 +296,17 @@ struct TraitIQ3XXS {
         const float    db       = h.d * (0.5f + static_cast<float>(raw.y >> 28u)) * 0.5f;
         const uint32_t l0       = half_idx * 2u;
         const uint32_t l1       = l0 + 1u;
-        _Float16 h16[16];
-        decode_8_f16(raw.x & 0xFFu, (raw.x >> 8u) & 0xFFu, (raw.y >> (7u * l0)) & 0x7Fu, db, h16);
-        decode_8_f16((raw.x >> 16u) & 0xFFu, (raw.x >> 24u) & 0xFFu, (raw.y >> (7u * l1)) & 0x7Fu, db, h16 + 8u);
-        return pack_f16_16_to_fp8_gfx12(h16);
+        const uint32_t g00      = iq_dev::kDevGridIq3Xxs[raw.x & 0xFFu];
+        const uint32_t g01      = iq_dev::kDevGridIq3Xxs[(raw.x >> 8u) & 0xFFu];
+        const uint32_t g10      = iq_dev::kDevGridIq3Xxs[(raw.x >> 16u) & 0xFFu];
+        const uint32_t g11      = iq_dev::kDevGridIq3Xxs[(raw.x >> 24u) & 0xFFu];
+        const uint32_t s0       = iq_dev::ksigns_iq2xs_dev((raw.y >> (7u * l0)) & 0x7Fu);
+        const uint32_t s1       = iq_dev::ksigns_iq2xs_dev((raw.y >> (7u * l1)) & 0x7Fu);
+        return make_uint4(
+            decode_grid4_signed_fp8_gfx12(g00, s0 & 0x0Fu, db),
+            decode_grid4_signed_fp8_gfx12(g01, s0 >> 4u,   db),
+            decode_grid4_signed_fp8_gfx12(g10, s1 & 0x0Fu, db),
+            decode_grid4_signed_fp8_gfx12(g11, s1 >> 4u,   db));
 #else
         (void)raw; (void)h; (void)chunk16;
         return make_uint4(0u, 0u, 0u, 0u);

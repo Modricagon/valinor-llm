@@ -178,10 +178,11 @@ __global__ void k_qkvg_fp8_straggler_add_f16(QkvgLaunchPack pack) {
     const auto&     mat     = pack.mats[mat_id];
     const uint32_t  n_block = (pid_m - mat.tile128_offset) << 7u;
     const uint32_t  t_block = pid_n << 7u;
-    const uint32_t  T       = pack.T;
-    const uint32_t  N       = mat.rows;
-    auto*           Y_f16   = static_cast<uint16_t*>(mat.y_out);
-    const uint16_t* strag   = pack.fp8_straggler_buf + static_cast<size_t>(strag_idx) * 16384u;
+    const uint32_t  T          = pack.T;
+    const uint32_t  N          = mat.rows;
+    auto*           Y_f16      = static_cast<uint16_t*>(mat.y_out);
+    const uint32_t  n_partials = (pack.fp8_straggler_ways > 1u) ? (pack.fp8_straggler_ways - 1u) : 1u;
+    const uint16_t* strag      = pack.fp8_straggler_buf + static_cast<size_t>(strag_idx) * n_partials * 16384u;
 
     const uint32_t tid = threadIdx.x;
     const bool vec16_ok =
@@ -191,20 +192,32 @@ __global__ void k_qkvg_fp8_straggler_add_f16(QkvgLaunchPack pack) {
         (n_block + 128u <= N) &&
         (t_block + 128u <= T);
     if (vec16_ok) {
-        const auto* strag_u4 = reinterpret_cast<const uint4*>(strag);
         #pragma unroll 4
         for (uint32_t c = tid; c < 2048u; c += kReduceThreads) {
             const uint32_t t_l   = c >> 4u;
             const uint32_t n_l8  = (c & 15u) << 3u;
             const size_t   y_off = static_cast<size_t>(t_block + t_l) * N + n_block + n_l8;
-            const uint4    a_u4  = strag_u4[c];
             const uint4    b_u4  = *reinterpret_cast<const uint4*>(Y_f16 + y_off);
-            uint16_t a[8], b[8], out[8];
-            __builtin_memcpy(a, &a_u4, 16u);
+            uint16_t b[8], out[8];
             __builtin_memcpy(b, &b_u4, 16u);
+            float acc[8];
             #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                out[e] = device::f32_to_u16_f16(device::u16_f16_to_f32(a[e]) + device::u16_f16_to_f32(b[e]));
+                acc[e] = device::u16_f16_to_f32(b[e]);
+            }
+            for (uint32_t s = 0u; s < n_partials; ++s) {
+                const auto* strag_u4 = reinterpret_cast<const uint4*>(strag + static_cast<size_t>(s) * 16384u);
+                const uint4 a_u4     = strag_u4[c];
+                uint16_t a[8];
+                __builtin_memcpy(a, &a_u4, 16u);
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    acc[e] += device::u16_f16_to_f32(a[e]);
+                }
+            }
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                out[e] = device::f32_to_u16_f16(acc[e]);
             }
             uint4 res{};
             __builtin_memcpy(&res, out, 16u);
@@ -216,8 +229,11 @@ __global__ void k_qkvg_fp8_straggler_add_f16(QkvgLaunchPack pack) {
             const uint32_t n_g = n_block + (idx & 127u);
             if (t_g < T && n_g < N) {
                 const size_t y_off = static_cast<size_t>(t_g) * N + n_g;
-                Y_f16[y_off] = device::f32_to_u16_f16(
-                    device::u16_f16_to_f32(strag[idx]) + device::u16_f16_to_f32(Y_f16[y_off]));
+                float sum = device::u16_f16_to_f32(Y_f16[y_off]);
+                for (uint32_t s = 0u; s < n_partials; ++s) {
+                    sum += device::u16_f16_to_f32(strag[static_cast<size_t>(s) * 16384u + idx]);
+                }
+                Y_f16[y_off] = device::f32_to_u16_f16(sum);
             }
         }
     }

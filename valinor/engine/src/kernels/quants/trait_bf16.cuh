@@ -183,14 +183,12 @@ struct TraitBF16 {
         float w_scale) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
         auto pack4 = [&](uint32_t w0, uint32_t w1) __attribute__((always_inline)) -> uint32_t {
-            // High BF16 sits in bits [31:16] of the FP32 word; low 16 bits contribute < 2^-7
-            // relative mantissa (< 1/8 of 0.5 OCP E4M3FN ULP) and subnormal <= 9.2e-41 -> 0.0
-            // when the high BF16 is zero. Skipping & 0xFFFF0000u removes 8 literal-encoded
-            // v_and_b32 ops and lets all 16 v_mul_f32 dual-issue (v_dual_mul_f32) on RDNA 4.
+            // Mask low 16 bits on high BF16 lanes so arbitrary low-lane bit patterns
+            // can never leak into the high BF16 mantissa (exact IEEE BF16 -> FP32).
             const float f0 = __uint_as_float(w0 << 16u) * w_scale;
-            const float f1 = __uint_as_float(w0) * w_scale;
+            const float f1 = __uint_as_float(w0 & 0xFFFF0000u) * w_scale;
             const float f2 = __uint_as_float(w1 << 16u) * w_scale;
-            const float f3 = __uint_as_float(w1) * w_scale;
+            const float f3 = __uint_as_float(w1 & 0xFFFF0000u) * w_scale;
             uint32_t out = cvt_pk_fp8_f32_gfx12<false>(f0, f1, w0);
             out          = cvt_pk_fp8_f32_gfx12<true>(f2, f3, out);
             return out;

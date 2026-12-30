@@ -2,6 +2,7 @@
 #include "paged_attention_internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 namespace valinor::engine::kernels {
@@ -10,6 +11,7 @@ namespace {
 
 constexpr uint32_t kMaxAutoAttentionSplits     = 16u;
 constexpr uint32_t kMaxOverrideAttentionSplits = 32u;
+constexpr uint32_t kMaxWmmaAttentionSplits     = 64u;
 constexpr uint32_t kMinBlocksPerSplit          = 8u; // 128 tokens per split minimum
 
 inline uint64_t align_up_256_attn(uint64_t bytes) noexcept {
@@ -18,30 +20,77 @@ inline uint64_t align_up_256_attn(uint64_t bytes) noexcept {
 
 } // namespace
 
+uint32_t query_paged_attention_device_wgp_count(int device_id) noexcept {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (device_id < 0 || device_id >= 32) {
+        return 0u;
+    }
+    static std::atomic<uint32_t> g_wgp[32]{};
+    const uint32_t cached = g_wgp[device_id].load(std::memory_order_acquire);
+    if (cached != 0u) {
+        return cached;
+    }
+    hipDeviceProp_t prop{};
+    uint32_t wgps = 0u;
+    if (hipGetDeviceProperties(&prop, device_id) == hipSuccess && prop.multiProcessorCount > 0) {
+        wgps = static_cast<uint32_t>(prop.multiProcessorCount);
+    }
+    if (wgps > 0u) {
+        g_wgp[device_id].store(wgps, std::memory_order_release);
+    }
+    return wgps;
+#else
+    (void)device_id;
+    return 0u;
+#endif
+}
+
 uint32_t select_paged_attention_splits(
     uint32_t T,
     uint32_t n_head_q,
     uint32_t head_dim,
     uint32_t n_kv_hint,
-    uint32_t num_splits_override) noexcept {
+    uint32_t num_splits_override,
+    uint32_t wgp_count) noexcept {
     if (T == 0u || n_head_q == 0u || head_dim == 0u || T > 16u) {
         return 1u;
     }
+    const bool is_wmma_decode = (T >= 8u && (head_dim == 64u || head_dim == 128u));
     if (num_splits_override > 0u) {
-        return std::min<uint32_t>(std::max<uint32_t>(1u, num_splits_override), kMaxOverrideAttentionSplits);
+        const uint32_t max_cap = is_wmma_decode ? kMaxWmmaAttentionSplits : kMaxOverrideAttentionSplits;
+        return std::min<uint32_t>(std::max<uint32_t>(1u, num_splits_override), max_cap);
     }
     const uint32_t total_blocks = (n_kv_hint + kKvBlockSize - 1u) / kKvBlockSize;
-    // WMMA decode path (T in [8, 16], head_dim in {64, 128}): launches 1 WG per Q-head (dsplit,
-    // num_splits == 1) or 1 WG per 4-Q-head GQA group x num_splits (gqa, num_splits > 1) — NOT
-    // T * n_head_q WGs! Use smooth power-of-2 hardware thresholds:
-    //   - <= 64 blocks (1024 KV tokens, incl. SWA window=1024): 1 split (dsplit, 0 merge overhead)
-    //   - >  64 blocks (> 1024 KV tokens): ramp splits cleanly up to kMaxOverrideAttentionSplits (32)
-    //     at >= 16 blocks (256 KV tokens = 8 WMMA iters) per split to saturate 64-128+ CUs!
-    if (T >= 8u && (head_dim == 64u || head_dim == 128u)) {
-        constexpr uint32_t kWmmaShortKvMaxBlocks  = 64u; // 1024 KV tokens
-        constexpr uint32_t kWmmaMinBlocksPerSplit = 16u; // 256 KV tokens / split
+    // WMMA decode path (T in [8, 16], head_dim in {64, 128}):
+    //   - <= 64 blocks (1024 KV tokens): 1 split (dsplit, 0 merge overhead)
+    //   - >  64 blocks (> 1024 KV tokens, incl. 2048-token SWA layers!):
+    //     ramp splits to exact WGP wave multiples on pipelined gqa8 when wgp_count >= 16:
+    //       * SWA 2048 (128 blocks): 1 exact wave (min 4 blocks = 64 tok / split = 2 gqa8 iters!)
+    //         -> 42-WGP gfx1100: 1x -> 21 splits (84 WGs = 1.00 wave), TP=2 -> 32 splits (64 WGs, 4 blks/split);
+    //         -> 32-WGP gfx1201: 1x -> 16 splits (64 WGs = 1.00 wave), TP=2 -> 32 splits (64 WGs, 4 blks/split).
+    //       * Full-Attn (> 2048 KV):
+    //         -> 42-WGP gfx1100: 1x -> 21 splits (84 WGs = 1.00 wave), TP=2 -> 42 splits (84 WGs = 1.00 wave);
+    //         -> 32-WGP gfx1201: 1x -> 32 splits (128 WGs = 2.00 waves), TP=2 -> 32 splits (64 WGs = 1.00 wave).
+    if (is_wmma_decode) {
+        constexpr uint32_t kWmmaShortKvMaxBlocks  = 64u; // <= 1024 KV tokens -> dsplit; >= 2048 SWA -> pipelined gqa8!
+        constexpr uint32_t kWmmaMinBlocksPerSplit = 16u; // 256 KV tokens / split (legacy fallback without WGP count)
         if (total_blocks <= kWmmaShortKvMaxBlocks) {
             return 1u;
+        }
+        if (wgp_count >= 16u && n_head_q >= 8u && (n_head_q % 8u) == 0u) {
+            constexpr uint32_t kGqa8MinBlocksPerSplit = 4u; // 64 KV tokens (2 full 32-tok pipelined gqa8 iters!)
+            const uint32_t gqa8_groups  = n_head_q / 8u;
+            const uint32_t wgs_per_wave = wgp_count * 2u; // gqa8 (27.1 KiB LDS) -> 2 WGs/WGP
+            // SWA (<= 128 blocks = 2048 KV) & wide GPUs (>= 80 WGs/wave) / TP=2: 1 exact full wave;
+            // long full-attention (> 128 blocks) on 32-WGP GPUs at 1x full Q-head count: 2 exact waves (128 WGs).
+            const uint32_t target_wgs =
+                (total_blocks <= 128u || wgs_per_wave >= 80u || gqa8_groups <= 2u)
+                    ? wgs_per_wave
+                    : (wgs_per_wave * 2u);
+            const uint32_t desired = (target_wgs + gqa8_groups - 1u) / gqa8_groups;
+            const uint32_t max_s   = std::min<uint32_t>(
+                total_blocks / kGqa8MinBlocksPerSplit, kMaxWmmaAttentionSplits);
+            return std::max<uint32_t>(1u, std::min<uint32_t>(desired, max_s));
         }
         const uint32_t gqa_groups =
             (n_head_q >= 4u && (n_head_q % 4u) == 0u) ? (n_head_q / 4u) : n_head_q;
@@ -69,8 +118,10 @@ size_t paged_attention_required_scratch_bytes(
     uint32_t n_head_q,
     uint32_t head_dim,
     uint32_t n_kv_hint,
-    uint32_t num_splits_override) noexcept {
-    const uint32_t num_splits = select_paged_attention_splits(T, n_head_q, head_dim, n_kv_hint, num_splits_override);
+    uint32_t num_splits_override,
+    uint32_t wgp_count) noexcept {
+    const uint32_t num_splits = select_paged_attention_splits(
+        T, n_head_q, head_dim, n_kv_hint, num_splits_override, wgp_count);
     if (num_splits <= 1u) {
         return 0u;
     }
@@ -182,10 +233,11 @@ core::Status launch_paged_attention(
     if (params.swa_window > 0u) {
         n_kv_hint = std::min(n_kv_hint, params.swa_window);
     }
+    const uint32_t wgp_count = query_paged_attention_device_wgp_count(stream.device_id());
     const uint32_t num_splits = select_paged_attention_splits(
-        params.T, params.n_head_q, params.head_dim, n_kv_hint, params.num_splits_override);
+        params.T, params.n_head_q, params.head_dim, n_kv_hint, params.num_splits_override, wgp_count);
     const size_t req_scratch = paged_attention_required_scratch_bytes(
-        params.T, params.n_head_q, params.head_dim, n_kv_hint, params.num_splits_override);
+        params.T, params.n_head_q, params.head_dim, n_kv_hint, params.num_splits_override, wgp_count);
     if (req_scratch > 0u && (params.scratch == nullptr || params.scratch_bytes < req_scratch)) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: insufficient split-KV scratch");
     }

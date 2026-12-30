@@ -1,4 +1,5 @@
 #include "valinor/core/autopilot.hpp"
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/core/gguf.hpp"
 #include "valinor/core/hw_probe.hpp"
 #include "valinor/core/log.hpp"
@@ -23,7 +24,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +36,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -286,6 +291,80 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         return std::string_view(argv[++i]);
     };
 
+    auto try_parse_u32 = [&](std::string_view raw, std::string_view flag, uint32_t& out) -> bool {
+        if (raw.empty() || raw.front() == '-' || raw.front() == '+') {
+            err = "invalid unsigned integer for " + std::string(flag) + ": '" + std::string(raw) + "'";
+            return false;
+        }
+        uint32_t parsed = 0u;
+        const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), parsed);
+        if (ec != std::errc{} || ptr != raw.data() + raw.size()) {
+            err = "invalid or out-of-range uint32 for " + std::string(flag) + ": '" + std::string(raw) + "'";
+            return false;
+        }
+        out = parsed;
+        return true;
+    };
+
+    auto try_parse_u64 = [&](std::string_view raw, std::string_view flag, uint64_t& out) -> bool {
+        if (raw.empty() || raw.front() == '-' || raw.front() == '+') {
+            err = "invalid unsigned 64-bit integer for " + std::string(flag) + ": '" + std::string(raw) + "'";
+            return false;
+        }
+        uint64_t parsed = 0u;
+        const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), parsed);
+        if (ec != std::errc{} || ptr != raw.data() + raw.size()) {
+            err = "invalid or out-of-range uint64 for " + std::string(flag) + ": '" + std::string(raw) + "'";
+            return false;
+        }
+        out = parsed;
+        return true;
+    };
+
+    auto try_parse_i32 = [&](std::string_view raw, std::string_view flag, int32_t& out) -> bool {
+        if (raw.empty() || raw.front() == '+') {
+            err = "invalid integer for " + std::string(flag) + ": '" + std::string(raw) + "'";
+            return false;
+        }
+        int32_t parsed = 0;
+        const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), parsed);
+        if (ec != std::errc{} || ptr != raw.data() + raw.size()) {
+            err = "invalid or out-of-range int32 for " + std::string(flag) + ": '" + std::string(raw) + "'";
+            return false;
+        }
+        out = parsed;
+        return true;
+    };
+
+    auto try_parse_f64 = [&](std::string_view raw, std::string_view flag, double& out) -> bool {
+        if (raw.empty() || std::isspace(static_cast<unsigned char>(raw.front()))) {
+            err = "invalid floating-point number for " + std::string(flag) + ": '" + std::string(raw) + "'";
+            return false;
+        }
+        const std::string s(raw);
+        errno = 0;
+        char* end = nullptr;
+        const double parsed = std::strtod(s.c_str(), &end);
+        if (errno == ERANGE || end != s.c_str() + s.size() || !std::isfinite(parsed)) {
+            err = "invalid or out-of-range floating-point number for " + std::string(flag) + ": '" + s + "'";
+            return false;
+        }
+        out = parsed;
+        return true;
+    };
+
+    auto try_parse_f32 = [&](std::string_view raw, std::string_view flag, float& out) -> bool {
+        double d = 0.0;
+        if (!try_parse_f64(raw, flag, d) || std::fabs(d) > static_cast<double>(std::numeric_limits<float>::max())) {
+            if (err.empty()) {
+                err = "out-of-range float for " + std::string(flag) + ": '" + std::string(raw) + "'";
+            }
+            return false;
+        }
+        out = static_cast<float>(d);
+        return true;
+    };
+
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "-h" || arg == "--help") {
@@ -312,11 +391,15 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--ctx" || arg == "-c" || arg == "--ctx-size") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.n_ctx = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.n_ctx = val;
         } else if (arg == "-b" || arg == "--batch-size" || arg == "-ub" || arg == "--ubatch-size") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.n_ubatch = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.n_ubatch = val;
         } else if (arg == "--kv-k" || arg == "-ctk" || arg == "--cache-type-k") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -340,15 +423,17 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--tp") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.tp_world_size = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            if (!try_parse_u32(*v, arg, opts.tp_world_size)) return false;
         } else if (arg == "--tp-same-gpu") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.tp_same_gpu = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            if (!try_parse_u32(*v, arg, opts.tp_same_gpu)) return false;
         } else if (arg == "--tp-q8-prefill-threshold") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.tp_q8_prefill_threshold = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.tp_q8_prefill_threshold = val;
         } else if (arg == "--tp-draft-shard") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -407,27 +492,27 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--max-tokens" || arg == "-n") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.max_tokens = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            if (!try_parse_u32(*v, arg, opts.max_tokens)) return false;
         } else if (arg == "--temp") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.temperature = std::stof(std::string(*v));
+            if (!try_parse_f32(*v, arg, opts.temperature)) return false;
         } else if (arg == "--top-k") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.top_k = std::stoi(std::string(*v));
+            if (!try_parse_i32(*v, arg, opts.top_k)) return false;
         } else if (arg == "--top-p") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.top_p = std::stof(std::string(*v));
+            if (!try_parse_f32(*v, arg, opts.top_p)) return false;
         } else if (arg == "--min-p") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.min_p = std::stof(std::string(*v));
+            if (!try_parse_f32(*v, arg, opts.min_p)) return false;
         } else if (arg == "--seed") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.seed = std::stoull(std::string(*v));
+            if (!try_parse_u64(*v, arg, opts.seed)) return false;
         } else if (arg == "--loop-adapter") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -435,19 +520,27 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--loop-count") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.loop_count = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.loop_count = val;
         } else if (arg == "--loop-max-count") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.loop_max_count = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.loop_max_count = val;
         } else if (arg == "--loop-start") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.loop_start = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.loop_start = val;
         } else if (arg == "--loop-end") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.loop_end = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.loop_end = val;
         } else if (arg == "--loop-kv-mode") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -474,31 +567,37 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--max-logit-diff") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.thresholds.max_logit_diff = std::stof(std::string(*v));
+            if (!try_parse_f32(*v, arg, opts.thresholds.max_logit_diff)) return false;
         } else if (arg == "--min-cosine") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.thresholds.min_cosine = std::stod(std::string(*v));
+            if (!try_parse_f64(*v, arg, opts.thresholds.min_cosine)) return false;
         } else if (arg == "--require-logits") {
             opts.thresholds.require_logits = true;
         } else if (arg == "--max-top-logprob-diff") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.thresholds.max_top_logprob_diff = std::stof(std::string(*v));
+            if (!try_parse_f32(*v, arg, opts.thresholds.max_top_logprob_diff)) return false;
         } else if (arg == "--suffix-draft") {
             opts.suffix_draft = true;
         } else if (arg == "--spec-draft-n-max") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.spec_draft_n_max = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.spec_draft_n_max = val;
         } else if (arg == "--tree-alpha") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.tree_alpha = std::stof(std::string(*v));
+            float val = 0.0f;
+            if (!try_parse_f32(*v, arg, val)) return false;
+            opts.tree_alpha = val;
         } else if (arg == "--tree-min-p") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.tree_min_p = std::stof(std::string(*v));
+            float val = 0.0f;
+            if (!try_parse_f32(*v, arg, val)) return false;
+            opts.tree_min_p = val;
         } else if (arg == "--json-schema") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -506,7 +605,9 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--spec-prefill-evict") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.spec_prefill_evict = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.spec_prefill_evict = val;
         } else if (arg == "--spec-skip-prefill-taps") {
             opts.spec_skip_prefill_taps = true;
         } else if (arg == "--no-spec-skip-prefill-taps") {
@@ -530,7 +631,9 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--overflow-ffn-layers") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.overflow_ffn_layers = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.overflow_ffn_layers = val;
         } else if (arg == "--dense-stream-decode") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -567,7 +670,7 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--bench-decode-tokens") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.bench_decode_tokens = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            if (!try_parse_u32(*v, arg, opts.bench_decode_tokens)) return false;
         } else if (arg == "--bench-prefill-lens") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -588,18 +691,23 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--bench-temp") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.bench_temp = std::stof(std::string(*v));
+            float val = 0.0f;
+            if (!try_parse_f32(*v, arg, val)) return false;
+            opts.bench_temp = val;
         } else if (arg == "--bench-seed") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.bench_seed = std::stoull(std::string(*v));
+            uint64_t val = 0u;
+            if (!try_parse_u64(*v, arg, val)) return false;
+            opts.bench_seed = val;
         } else if (arg == "--bench-concurrency") {
             if (i + 1 < argc) {
                 const std::string_view next_sv(argv[i + 1]);
-                const bool is_uint = !next_sv.empty() &&
-                    std::all_of(next_sv.begin(), next_sv.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
-                if (is_uint) {
-                    opts.bench_concurrency = static_cast<uint32_t>(std::stoul(std::string(next_sv)));
+                const bool is_flag = !next_sv.empty() && next_sv.front() == '-';
+                if (!is_flag) {
+                    uint32_t val = 0u;
+                    if (!try_parse_u32(next_sv, arg, val)) return false;
+                    opts.bench_concurrency = val;
                     ++i;
                 } else {
                     opts.bench_concurrency = 8u;
@@ -617,7 +725,7 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--bench-max-regress-pct") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.bench_max_regress_pct = std::stod(std::string(*v));
+            if (!try_parse_f64(*v, arg, opts.bench_max_regress_pct)) return false;
         } else if (arg == "--bench-quants") {
             opts.run_bench_quants = true;
         } else if (arg == "--bench-quants-json") {
@@ -647,11 +755,13 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--l2-flush-mb") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.l2_flush_mb = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.l2_flush_mb = val;
         } else if (arg == "--calibrated-read-gbps") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.calibrated_read_gbps = std::stod(std::string(*v));
+            if (!try_parse_f64(*v, arg, opts.calibrated_read_gbps)) return false;
         } else if (arg == "--profile-roofline") {
             opts.profile_roofline = true;
         } else if (arg == "--auto-tune") {
@@ -670,11 +780,15 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--suffix-depth") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.suffix_depth = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.suffix_depth = val;
         } else if (arg == "--gemm-split-k") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.gemm_split_k = static_cast<uint32_t>(std::stoul(std::string(*v)));
+            uint32_t val = 0u;
+            if (!try_parse_u32(*v, arg, val)) return false;
+            opts.gemm_split_k = val;
         } else if (arg == "--no-suffix-draft") {
             opts.suffix_draft = false;
         } else {
@@ -749,7 +863,15 @@ core::Result<engine::ParitySample> fetch_ref_from_server(
         host = host.substr(0, slash);
     }
     if (const size_t colon = host.rfind(':'); colon != std::string::npos) {
-        port = std::stoi(host.substr(colon + 1));
+        const std::string port_s = host.substr(colon + 1);
+        uint32_t parsed_port = 0u;
+        const auto [ptr, ec] = std::from_chars(port_s.data(), port_s.data() + port_s.size(), parsed_port);
+        if (ec != std::errc{} || ptr != port_s.data() + port_s.size() || parsed_port == 0u || parsed_port > 65535u) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "invalid port in --ref-server URL: '" + server_url + "'");
+        }
+        port = static_cast<int>(parsed_port);
         host = host.substr(0, colon);
     }
 
@@ -1222,7 +1344,12 @@ int main(int argc, char** argv) {
     std::vector<std::string> raw_args;
     std::string              parse_err;
     if (!parse_args(argc, argv, opts, raw_args, parse_err)) {
-        std::cerr << "[valinor-engine] argument error: " << parse_err << "\n";
+        (void)core::log_diag_error(
+            "engine",
+            "cli",
+            "Invalid command-line argument",
+            parse_err,
+            "Run 'valinor-engine --help' to inspect valid flags and numeric ranges.");
         return 2;
     }
     if (opts.show_help || argc == 1) {

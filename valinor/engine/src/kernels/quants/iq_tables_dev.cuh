@@ -27,6 +27,17 @@ __device__ __forceinline__ uint32_t ksigns_iq2xs_dev(uint32_t idx7) {
     return low7 | (parity << 7u);
 }
 
+// Expand 4x 1-bit byte flags in 0x01010101 positions -> 0x00 / 0xFF per byte (0 borrows, 0 v_mul_lo_u32!).
+__device__ __forceinline__ uint32_t expand_byte_mask_u32(uint32_t xb) {
+    const uint32_t t = xb << 7u;
+    return (t - xb) | t;
+}
+
+#endif // VALINOR_IQ_DEV_COMMON_DEFINED
+
+#if (defined(VALINOR_NEED_IQ4NL_LUT) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ4NL_LUT_DEFINED)
+#define VALINOR_IQ4NL_LUT_DEFINED
+
 // Register-only 16-entry non-linear IQ4 LUT via v_perm_b32 (ZERO LDS, ZERO constant loads, ZERO spills).
 // Matches kvalues_iq4nl[0..15] == iq4k_values[0..15].
 __device__ __forceinline__ int32_t iq4nl_val_dev(uint32_t idx4) {
@@ -42,8 +53,7 @@ __device__ __forceinline__ int32_t iq4nl_val_dev(uint32_t idx4) {
 #endif
 }
 
-// Unused placeholder retained for API compatibility: IQ4 decode now uses zero-stall v_perm_b32 + v_bfi_b32
-// (ZERO ds_bpermute, ZERO s_wait_dscnt, ZERO lane-LUT VGPR, 100% WMMA-exact FP32 multiply via v_fma_mixlo/hi_f16).
+// Unused placeholder retained for API compatibility.
 __device__ __forceinline__ uint32_t iq4nl_lane_f16_bits(uint32_t /*tile_row*/ = 0u) {
     return 0u;
 }
@@ -53,13 +63,13 @@ __device__ __forceinline__ uint32_t iq4nl_lane_f32_bits() {
 }
 
 // Lookup 4 x 4-bit IQ4 nibbles packed in 4 bytes of sel (each byte in 0..15) -> 4 unsigned bytes (q_i + 128).
-// Uses 2x v_perm_b32 + 1x v_mul_lo_u32 + 1x v_bfi_b32 — ZERO LDS, ZERO ds_bpermute, ZERO s_wait_dscnt!
+// Uses 2x v_perm_b32 + full-rate mask expansion + 1x v_bfi_b32 — ZERO LDS, ZERO v_mul_lo_u32, ZERO s_wait_dscnt!
 __device__ __forceinline__ uint32_t iq4nl_lookup4_u8_bias128(uint32_t sel) {
 #if defined(__HIP_DEVICE_COMPILE__)
     const uint32_t se7 = sel & 0x07070707u;
     const uint32_t p0  = __builtin_amdgcn_perm(0x766A5D4Fu, 0x3F2D1801u, se7);
     const uint32_t p1  = __builtin_amdgcn_perm(0xF1D9C5B5u, 0xA6998D81u, se7);
-    const uint32_t m   = ((sel >> 3u) & 0x01010101u) * 0xFFu;
+    const uint32_t m   = expand_byte_mask_u32((sel >> 3u) & 0x01010101u);
     return (p1 & m) | (p0 & ~m);
 #else
     uint32_t out = 0u;
@@ -72,6 +82,78 @@ __device__ __forceinline__ uint32_t iq4nl_lookup4_u8_bias128(uint32_t sel) {
 #endif
 }
 
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+// 2 KiB (32 L0 cache lines, 6% of RDNA 3/4 32 KiB L0 Vector Cache!) packed Half2 pair LUT for IQ4NL:
+// idx = (byte) | (shift_flag << 8) -> Half2(iq4nl(lo4, sh), iq4nl(hi4, sh)).
+// Replaces 24 VALU ops per 8 weights with 4 L0-resident 32-bit loads + 8 bit-exact v_fma_mix (ZERO LDS!).
+alignas(64) static __device__ __constant__ uint32_t kDevIq4NlPairF16[512] = {
+    0xD7F0D7F0u, 0xD7F0D680u, 0xD7F0D530u, 0xD7F0D410u, 0xD7F0D220u, 0xD7F0D060u, 0xD7F0CD80u, 0xD7F0C900u,
+    0xD7F03C00u, 0xD7F04A80u, 0xD7F04E40u, 0xD7F050C0u, 0xD7F052A0u, 0xD7F05450u, 0xD7F05590u, 0xD7F05710u,
+    0xD680D7F0u, 0xD680D680u, 0xD680D530u, 0xD680D410u, 0xD680D220u, 0xD680D060u, 0xD680CD80u, 0xD680C900u,
+    0xD6803C00u, 0xD6804A80u, 0xD6804E40u, 0xD68050C0u, 0xD68052A0u, 0xD6805450u, 0xD6805590u, 0xD6805710u,
+    0xD530D7F0u, 0xD530D680u, 0xD530D530u, 0xD530D410u, 0xD530D220u, 0xD530D060u, 0xD530CD80u, 0xD530C900u,
+    0xD5303C00u, 0xD5304A80u, 0xD5304E40u, 0xD53050C0u, 0xD53052A0u, 0xD5305450u, 0xD5305590u, 0xD5305710u,
+    0xD410D7F0u, 0xD410D680u, 0xD410D530u, 0xD410D410u, 0xD410D220u, 0xD410D060u, 0xD410CD80u, 0xD410C900u,
+    0xD4103C00u, 0xD4104A80u, 0xD4104E40u, 0xD41050C0u, 0xD41052A0u, 0xD4105450u, 0xD4105590u, 0xD4105710u,
+    0xD220D7F0u, 0xD220D680u, 0xD220D530u, 0xD220D410u, 0xD220D220u, 0xD220D060u, 0xD220CD80u, 0xD220C900u,
+    0xD2203C00u, 0xD2204A80u, 0xD2204E40u, 0xD22050C0u, 0xD22052A0u, 0xD2205450u, 0xD2205590u, 0xD2205710u,
+    0xD060D7F0u, 0xD060D680u, 0xD060D530u, 0xD060D410u, 0xD060D220u, 0xD060D060u, 0xD060CD80u, 0xD060C900u,
+    0xD0603C00u, 0xD0604A80u, 0xD0604E40u, 0xD06050C0u, 0xD06052A0u, 0xD0605450u, 0xD0605590u, 0xD0605710u,
+    0xCD80D7F0u, 0xCD80D680u, 0xCD80D530u, 0xCD80D410u, 0xCD80D220u, 0xCD80D060u, 0xCD80CD80u, 0xCD80C900u,
+    0xCD803C00u, 0xCD804A80u, 0xCD804E40u, 0xCD8050C0u, 0xCD8052A0u, 0xCD805450u, 0xCD805590u, 0xCD805710u,
+    0xC900D7F0u, 0xC900D680u, 0xC900D530u, 0xC900D410u, 0xC900D220u, 0xC900D060u, 0xC900CD80u, 0xC900C900u,
+    0xC9003C00u, 0xC9004A80u, 0xC9004E40u, 0xC90050C0u, 0xC90052A0u, 0xC9005450u, 0xC9005590u, 0xC9005710u,
+    0x3C00D7F0u, 0x3C00D680u, 0x3C00D530u, 0x3C00D410u, 0x3C00D220u, 0x3C00D060u, 0x3C00CD80u, 0x3C00C900u,
+    0x3C003C00u, 0x3C004A80u, 0x3C004E40u, 0x3C0050C0u, 0x3C0052A0u, 0x3C005450u, 0x3C005590u, 0x3C005710u,
+    0x4A80D7F0u, 0x4A80D680u, 0x4A80D530u, 0x4A80D410u, 0x4A80D220u, 0x4A80D060u, 0x4A80CD80u, 0x4A80C900u,
+    0x4A803C00u, 0x4A804A80u, 0x4A804E40u, 0x4A8050C0u, 0x4A8052A0u, 0x4A805450u, 0x4A805590u, 0x4A805710u,
+    0x4E40D7F0u, 0x4E40D680u, 0x4E40D530u, 0x4E40D410u, 0x4E40D220u, 0x4E40D060u, 0x4E40CD80u, 0x4E40C900u,
+    0x4E403C00u, 0x4E404A80u, 0x4E404E40u, 0x4E4050C0u, 0x4E4052A0u, 0x4E405450u, 0x4E405590u, 0x4E405710u,
+    0x50C0D7F0u, 0x50C0D680u, 0x50C0D530u, 0x50C0D410u, 0x50C0D220u, 0x50C0D060u, 0x50C0CD80u, 0x50C0C900u,
+    0x50C03C00u, 0x50C04A80u, 0x50C04E40u, 0x50C050C0u, 0x50C052A0u, 0x50C05450u, 0x50C05590u, 0x50C05710u,
+    0x52A0D7F0u, 0x52A0D680u, 0x52A0D530u, 0x52A0D410u, 0x52A0D220u, 0x52A0D060u, 0x52A0CD80u, 0x52A0C900u,
+    0x52A03C00u, 0x52A04A80u, 0x52A04E40u, 0x52A050C0u, 0x52A052A0u, 0x52A05450u, 0x52A05590u, 0x52A05710u,
+    0x5450D7F0u, 0x5450D680u, 0x5450D530u, 0x5450D410u, 0x5450D220u, 0x5450D060u, 0x5450CD80u, 0x5450C900u,
+    0x54503C00u, 0x54504A80u, 0x54504E40u, 0x545050C0u, 0x545052A0u, 0x54505450u, 0x54505590u, 0x54505710u,
+    0x5590D7F0u, 0x5590D680u, 0x5590D530u, 0x5590D410u, 0x5590D220u, 0x5590D060u, 0x5590CD80u, 0x5590C900u,
+    0x55903C00u, 0x55904A80u, 0x55904E40u, 0x559050C0u, 0x559052A0u, 0x55905450u, 0x55905590u, 0x55905710u,
+    0x5710D7F0u, 0x5710D680u, 0x5710D530u, 0x5710D410u, 0x5710D220u, 0x5710D060u, 0x5710CD80u, 0x5710C900u,
+    0x57103C00u, 0x57104A80u, 0x57104E40u, 0x571050C0u, 0x571052A0u, 0x57105450u, 0x57105590u, 0x57105710u,
+    0xD7B0D7B0u, 0xD7B0D640u, 0xD7B0D4F0u, 0xD7B0D3A0u, 0xD7B0D1A0u, 0xD7B0CFC0u, 0xD7B0CC80u, 0xD7B0C600u,
+    0xD7B04500u, 0xD7B04C40u, 0xD7B04F40u, 0xD7B05140u, 0xD7B05320u, 0xD7B05490u, 0xD7B055D0u, 0xD7B05750u,
+    0xD640D7B0u, 0xD640D640u, 0xD640D4F0u, 0xD640D3A0u, 0xD640D1A0u, 0xD640CFC0u, 0xD640CC80u, 0xD640C600u,
+    0xD6404500u, 0xD6404C40u, 0xD6404F40u, 0xD6405140u, 0xD6405320u, 0xD6405490u, 0xD64055D0u, 0xD6405750u,
+    0xD4F0D7B0u, 0xD4F0D640u, 0xD4F0D4F0u, 0xD4F0D3A0u, 0xD4F0D1A0u, 0xD4F0CFC0u, 0xD4F0CC80u, 0xD4F0C600u,
+    0xD4F04500u, 0xD4F04C40u, 0xD4F04F40u, 0xD4F05140u, 0xD4F05320u, 0xD4F05490u, 0xD4F055D0u, 0xD4F05750u,
+    0xD3A0D7B0u, 0xD3A0D640u, 0xD3A0D4F0u, 0xD3A0D3A0u, 0xD3A0D1A0u, 0xD3A0CFC0u, 0xD3A0CC80u, 0xD3A0C600u,
+    0xD3A04500u, 0xD3A04C40u, 0xD3A04F40u, 0xD3A05140u, 0xD3A05320u, 0xD3A05490u, 0xD3A055D0u, 0xD3A05750u,
+    0xD1A0D7B0u, 0xD1A0D640u, 0xD1A0D4F0u, 0xD1A0D3A0u, 0xD1A0D1A0u, 0xD1A0CFC0u, 0xD1A0CC80u, 0xD1A0C600u,
+    0xD1A04500u, 0xD1A04C40u, 0xD1A04F40u, 0xD1A05140u, 0xD1A05320u, 0xD1A05490u, 0xD1A055D0u, 0xD1A05750u,
+    0xCFC0D7B0u, 0xCFC0D640u, 0xCFC0D4F0u, 0xCFC0D3A0u, 0xCFC0D1A0u, 0xCFC0CFC0u, 0xCFC0CC80u, 0xCFC0C600u,
+    0xCFC04500u, 0xCFC04C40u, 0xCFC04F40u, 0xCFC05140u, 0xCFC05320u, 0xCFC05490u, 0xCFC055D0u, 0xCFC05750u,
+    0xCC80D7B0u, 0xCC80D640u, 0xCC80D4F0u, 0xCC80D3A0u, 0xCC80D1A0u, 0xCC80CFC0u, 0xCC80CC80u, 0xCC80C600u,
+    0xCC804500u, 0xCC804C40u, 0xCC804F40u, 0xCC805140u, 0xCC805320u, 0xCC805490u, 0xCC8055D0u, 0xCC805750u,
+    0xC600D7B0u, 0xC600D640u, 0xC600D4F0u, 0xC600D3A0u, 0xC600D1A0u, 0xC600CFC0u, 0xC600CC80u, 0xC600C600u,
+    0xC6004500u, 0xC6004C40u, 0xC6004F40u, 0xC6005140u, 0xC6005320u, 0xC6005490u, 0xC60055D0u, 0xC6005750u,
+    0x4500D7B0u, 0x4500D640u, 0x4500D4F0u, 0x4500D3A0u, 0x4500D1A0u, 0x4500CFC0u, 0x4500CC80u, 0x4500C600u,
+    0x45004500u, 0x45004C40u, 0x45004F40u, 0x45005140u, 0x45005320u, 0x45005490u, 0x450055D0u, 0x45005750u,
+    0x4C40D7B0u, 0x4C40D640u, 0x4C40D4F0u, 0x4C40D3A0u, 0x4C40D1A0u, 0x4C40CFC0u, 0x4C40CC80u, 0x4C40C600u,
+    0x4C404500u, 0x4C404C40u, 0x4C404F40u, 0x4C405140u, 0x4C405320u, 0x4C405490u, 0x4C4055D0u, 0x4C405750u,
+    0x4F40D7B0u, 0x4F40D640u, 0x4F40D4F0u, 0x4F40D3A0u, 0x4F40D1A0u, 0x4F40CFC0u, 0x4F40CC80u, 0x4F40C600u,
+    0x4F404500u, 0x4F404C40u, 0x4F404F40u, 0x4F405140u, 0x4F405320u, 0x4F405490u, 0x4F4055D0u, 0x4F405750u,
+    0x5140D7B0u, 0x5140D640u, 0x5140D4F0u, 0x5140D3A0u, 0x5140D1A0u, 0x5140CFC0u, 0x5140CC80u, 0x5140C600u,
+    0x51404500u, 0x51404C40u, 0x51404F40u, 0x51405140u, 0x51405320u, 0x51405490u, 0x514055D0u, 0x51405750u,
+    0x5320D7B0u, 0x5320D640u, 0x5320D4F0u, 0x5320D3A0u, 0x5320D1A0u, 0x5320CFC0u, 0x5320CC80u, 0x5320C600u,
+    0x53204500u, 0x53204C40u, 0x53204F40u, 0x53205140u, 0x53205320u, 0x53205490u, 0x532055D0u, 0x53205750u,
+    0x5490D7B0u, 0x5490D640u, 0x5490D4F0u, 0x5490D3A0u, 0x5490D1A0u, 0x5490CFC0u, 0x5490CC80u, 0x5490C600u,
+    0x54904500u, 0x54904C40u, 0x54904F40u, 0x54905140u, 0x54905320u, 0x54905490u, 0x549055D0u, 0x54905750u,
+    0x55D0D7B0u, 0x55D0D640u, 0x55D0D4F0u, 0x55D0D3A0u, 0x55D0D1A0u, 0x55D0CFC0u, 0x55D0CC80u, 0x55D0C600u,
+    0x55D04500u, 0x55D04C40u, 0x55D04F40u, 0x55D05140u, 0x55D05320u, 0x55D05490u, 0x55D055D0u, 0x55D05750u,
+    0x5750D7B0u, 0x5750D640u, 0x5750D4F0u, 0x5750D3A0u, 0x5750D1A0u, 0x5750CFC0u, 0x5750CC80u, 0x5750C600u,
+    0x57504500u, 0x57504C40u, 0x57504F40u, 0x57505140u, 0x57505320u, 0x57505490u, 0x575055D0u, 0x57505750u,
+};
+#endif
+
 __device__ __forceinline__ void decode_iq4nl_shift_u32_8_f16(
     uint32_t w,
     float dl,
@@ -80,6 +162,24 @@ __device__ __forceinline__ void decode_iq4nl_shift_u32_8_f16(
     _Float16* out8) {
     (void)lut_f16_bits;
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+    const uint32_t sh8 = shift_flag << 8u;
+    const uint32_t p0  = kDevIq4NlPairF16[(w & 0xFFu) | sh8];
+    const uint32_t p1  = kDevIq4NlPairF16[((w >> 8u) & 0xFFu) | sh8];
+    const uint32_t p2  = kDevIq4NlPairF16[((w >> 16u) & 0xFFu) | sh8];
+    const uint32_t p3  = kDevIq4NlPairF16[(w >> 24u) | sh8];
+    const Half2 h0 = bits_to_half2(p0);
+    const Half2 h1 = bits_to_half2(p1);
+    const Half2 h2 = bits_to_half2(p2);
+    const Half2 h3 = bits_to_half2(p3);
+    out8[0] = static_cast<_Float16>(fmaf(static_cast<float>(h0[0]), dl, 0.0f));
+    out8[1] = static_cast<_Float16>(fmaf(static_cast<float>(h0[1]), dl, 0.0f));
+    out8[2] = static_cast<_Float16>(fmaf(static_cast<float>(h1[0]), dl, 0.0f));
+    out8[3] = static_cast<_Float16>(fmaf(static_cast<float>(h1[1]), dl, 0.0f));
+    out8[4] = static_cast<_Float16>(fmaf(static_cast<float>(h2[0]), dl, 0.0f));
+    out8[5] = static_cast<_Float16>(fmaf(static_cast<float>(h2[1]), dl, 0.0f));
+    out8[6] = static_cast<_Float16>(fmaf(static_cast<float>(h3[0]), dl, 0.0f));
+    out8[7] = static_cast<_Float16>(fmaf(static_cast<float>(h3[1]), dl, 0.0f));
+#elif defined(__HIP_DEVICE_COMPILE__)
     // FP16(-1152.0) = 0xE480, FP16(-1148.0) = 0xE47C (exact!). Single branchless Half2 select avoids 4x f32->f16!
     const uint32_t neg_bits = shift_flag ? 0xE47CE47Cu : 0xE480E480u;
     const Half2    kNeg     = bits_to_half2(neg_bits);
@@ -138,6 +238,11 @@ __device__ __forceinline__ uint2 decode_iq4nl_shift_u32_8_fp8_gfx12(
 }
 #endif
 
+#endif // VALINOR_IQ4NL_LUT_DEFINED
+
+#if (defined(VALINOR_NEED_IQ3NL_LUT) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ3NL_LUT_DEFINED)
+#define VALINOR_IQ3NL_LUT_DEFINED
+
 // Register-only 8-entry non-linear IQ3 LUT via v_perm_b32 (shifted table = unshifted + 4).
 __device__ __forceinline__ int32_t iq3nl_val_dev(uint32_t idx3, uint32_t shift_flag) {
     const uint32_t q = idx3 & 7u;
@@ -150,8 +255,7 @@ __device__ __forceinline__ int32_t iq3nl_val_dev(uint32_t idx3, uint32_t shift_f
 #endif
 }
 
-// Unused placeholder retained for API compatibility: IQ3 decode uses zero-stall 4-wide v_perm_b32
-// (ZERO ds_bpermute, ZERO s_wait_dscnt, ZERO lane-LUT VGPR, 100% WMMA-exact FP32 multiply via v_fma_mixlo/hi_f16).
+// Unused placeholder retained for API compatibility.
 __device__ __forceinline__ uint32_t iq3nl_lane_f16_bits(uint32_t /*tile_row*/ = 0u) {
     return 0u;
 }
@@ -161,12 +265,12 @@ __device__ __forceinline__ uint32_t iq3nl_lane_f32_bits() {
 }
 
 // Lookup 4 x 3-bit IQ3 weights from 8 low bits (ql8) + 4 high bits (qh4) -> 4 unsigned bytes (q_i + 128).
-// Uses 1x v_perm_b32 per 4 weights — ZERO LDS, ZERO ds_bpermute, ZERO s_wait_dscnt!
+// Uses 3x full-rate 1-cycle v_mul_u32_u24 + 1x v_perm_b32 — ZERO LDS, ZERO v_mul_lo_u32, ZERO s_wait_dscnt!
 __device__ __forceinline__ uint32_t iq3nl_lookup4_u8_bias128(uint32_t ql8, uint32_t qh4) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    const uint32_t s02 = ((ql8 & 0x33u) * 0x00001001u) & 0x00030003u;
-    const uint32_t s13 = ((ql8 & 0xCCu) * 0x00040040u) & 0x03000300u;
-    const uint32_t sh4 = (qh4 * 0x00810204u) & 0x04040404u;
+    const uint32_t s02 = static_cast<uint32_t>(__umul24(ql8 & 0x33u, 0x00001001u)) & 0x00030003u;
+    const uint32_t s13 = static_cast<uint32_t>(__umul24(ql8 & 0xCCu, 0x00040040u)) & 0x03000300u;
+    const uint32_t sh4 = static_cast<uint32_t>(__umul24(qh4 & 0x0Fu, 0x00810204u)) & 0x04040404u;
     return __builtin_amdgcn_perm(0xAF9C8D81u, 0x76695841u, s02 | s13 | sh4);
 #else
     uint32_t out = 0u;
@@ -180,6 +284,30 @@ __device__ __forceinline__ uint32_t iq3nl_lookup4_u8_bias128(uint32_t ql8, uint3
 #endif
 }
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+// 512-byte (8 L0 cache lines, 1.5% of RDNA 3 32 KiB L0 Vector Cache!) packed Half2 pair LUT for IQ3NL:
+// idx = (ql4) | (qh2 << 4) | (shift_flag << 6) -> Half2(iq3nl(q0, sh), iq3nl(q1, sh)).
+// Eliminates 12x v_mul_u32_u24 + 4x v_perm + 8x Half2 adds with ZERO LDS bank conflicts!
+alignas(64) static __device__ __constant__ uint32_t kDevIq3NlPairF16[128] = {
+    0xD3E0D3E0u, 0xD3E0D100u, 0xD3E0CDC0u, 0xD3E0C900u, 0xD100D3E0u, 0xD100D100u, 0xD100CDC0u, 0xD100C900u,
+    0xCDC0D3E0u, 0xCDC0D100u, 0xCDC0CDC0u, 0xCDC0C900u, 0xC900D3E0u, 0xC900D100u, 0xC900CDC0u, 0xC900C900u,
+    0xD3E03C00u, 0xD3E04A80u, 0xD3E04F00u, 0xD3E051E0u, 0xD1003C00u, 0xD1004A80u, 0xD1004F00u, 0xD10051E0u,
+    0xCDC03C00u, 0xCDC04A80u, 0xCDC04F00u, 0xCDC051E0u, 0xC9003C00u, 0xC9004A80u, 0xC9004F00u, 0xC90051E0u,
+    0x3C00D3E0u, 0x3C00D100u, 0x3C00CDC0u, 0x3C00C900u, 0x4A80D3E0u, 0x4A80D100u, 0x4A80CDC0u, 0x4A80C900u,
+    0x4F00D3E0u, 0x4F00D100u, 0x4F00CDC0u, 0x4F00C900u, 0x51E0D3E0u, 0x51E0D100u, 0x51E0CDC0u, 0x51E0C900u,
+    0x3C003C00u, 0x3C004A80u, 0x3C004F00u, 0x3C0051E0u, 0x4A803C00u, 0x4A804A80u, 0x4A804F00u, 0x4A8051E0u,
+    0x4F003C00u, 0x4F004A80u, 0x4F004F00u, 0x4F0051E0u, 0x51E03C00u, 0x51E04A80u, 0x51E04F00u, 0x51E051E0u,
+    0xD360D360u, 0xD360D080u, 0xD360CCC0u, 0xD360C600u, 0xD080D360u, 0xD080D080u, 0xD080CCC0u, 0xD080C600u,
+    0xCCC0D360u, 0xCCC0D080u, 0xCCC0CCC0u, 0xCCC0C600u, 0xC600D360u, 0xC600D080u, 0xC600CCC0u, 0xC600C600u,
+    0xD3604500u, 0xD3604C40u, 0xD3605000u, 0xD3605260u, 0xD0804500u, 0xD0804C40u, 0xD0805000u, 0xD0805260u,
+    0xCCC04500u, 0xCCC04C40u, 0xCCC05000u, 0xCCC05260u, 0xC6004500u, 0xC6004C40u, 0xC6005000u, 0xC6005260u,
+    0x4500D360u, 0x4500D080u, 0x4500CCC0u, 0x4500C600u, 0x4C40D360u, 0x4C40D080u, 0x4C40CCC0u, 0x4C40C600u,
+    0x5000D360u, 0x5000D080u, 0x5000CCC0u, 0x5000C600u, 0x5260D360u, 0x5260D080u, 0x5260CCC0u, 0x5260C600u,
+    0x45004500u, 0x45004C40u, 0x45005000u, 0x45005260u, 0x4C404500u, 0x4C404C40u, 0x4C405000u, 0x4C405260u,
+    0x50004500u, 0x50004C40u, 0x50005000u, 0x50005260u, 0x52604500u, 0x52604C40u, 0x52605000u, 0x52605260u,
+};
+#endif
+
 __device__ __forceinline__ void decode_iq3nl_shift_16_f16(
     uint32_t ql_w,
     uint32_t qh_16,
@@ -188,7 +316,23 @@ __device__ __forceinline__ void decode_iq3nl_shift_16_f16(
     uint32_t lut_f16_bits,
     _Float16 out[16]) {
     (void)lut_f16_bits;
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    // Issue all 8 L0-resident 512B pair-LUT loads back-to-back before bit-exact v_fma_mix scaling!
+    const uint32_t sh6   = shift_flag << 6u;
+    const uint32_t qh_sh = qh_16 << 4u;
+    uint32_t p[8];
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint32_t idx = ((ql_w >> (4u * j)) & 0x0Fu) | ((qh_sh >> (2u * j)) & 0x30u) | sh6;
+        p[j] = kDevIq3NlPairF16[idx];
+    }
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const Half2 h2 = bits_to_half2(p[j]);
+        out[2u * j + 0u] = static_cast<_Float16>(fmaf(static_cast<float>(h2[0]), dl, 0.0f));
+        out[2u * j + 1u] = static_cast<_Float16>(fmaf(static_cast<float>(h2[1]), dl, 0.0f));
+    }
+#elif defined(__HIP_DEVICE_COMPILE__)
     // FP16(-1152.0) = 0xE480, FP16(-1148.0) = 0xE47C (exact!). Single branchless Half2 select avoids 4x f32->f16!
     const uint32_t neg_bits = shift_flag ? 0xE47CE47Cu : 0xE480E480u;
     const Half2    kNeg     = bits_to_half2(neg_bits);
@@ -233,28 +377,70 @@ __device__ __forceinline__ uint4 decode_iq3nl_shift_16_fp8_gfx12(
     return make_uint4(pack4(0u), pack4(1u), pack4(2u), pack4(3u));
 }
 #endif
-
-#endif // VALINOR_IQ_DEV_COMMON_DEFINED
+#endif // VALINOR_IQ3NL_LUT_DEFINED
 
 #if (defined(VALINOR_NEED_IQ5NL_LUT) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ5NL_LUT_DEFINED)
 #define VALINOR_IQ5NL_LUT_DEFINED
-static __device__ __constant__ int8_t kDevIq5NlBase[32] = {
-    -126, -114, -103,  -92,  -83,  -74,  -65,  -57,  -50,  -43,  -36,  -30,  -24,  -18,  -12,   -6,
-      -1,    5,   11,   17,   23,   29,   36,   43,   51,   59,   68,   77,   87,   97,  109,  121,
-};
-
-__device__ __forceinline__ int32_t iq5nl_val_dev(uint32_t idx5, uint32_t shift_flag) {
-    return static_cast<int32_t>(kDevIq5NlBase[idx5 & 31u]) + static_cast<int32_t>(shift_flag << 1u);
+// Register-only 32-entry non-linear IQ5 LUT via 4x v_perm_b32 + 3x v_bfi_b32 (ZERO constant loads, ZERO LDS!).
+// Lookup 4 x 5-bit IQ5 indices packed in 4 bytes of sel5 (each byte in 0..31) -> 4 unsigned bytes (q_i + 128).
+__device__ __forceinline__ uint32_t iq5nl_lookup4_u8_bias128(uint32_t sel5) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t se7 = sel5 & 0x07070707u;
+    const uint32_t m3  = expand_byte_mask_u32((sel5 >> 3u) & 0x01010101u);
+    const uint32_t m4  = expand_byte_mask_u32((sel5 >> 4u) & 0x01010101u);
+    const uint32_t p0  = __builtin_amdgcn_perm(0x473F362Du, 0x24190E02u, se7);
+    const uint32_t p1  = __builtin_amdgcn_perm(0x7A746E68u, 0x625C554Eu, se7);
+    const uint32_t lo  = (p1 & m3) | (p0 & ~m3);
+    const uint32_t p2  = __builtin_amdgcn_perm(0xABA49D97u, 0x918B857Fu, se7);
+    const uint32_t p3  = __builtin_amdgcn_perm(0xF9EDE1D7u, 0xCDC4BBB3u, se7);
+    const uint32_t hi  = (p3 & m3) | (p2 & ~m3);
+    return (hi & m4) | (lo & ~m4);
+#else
+    static constexpr int8_t kLut[32] = {
+        -126, -114, -103,  -92,  -83,  -74,  -65,  -57,  -50,  -43,  -36,  -30,  -24,  -18,  -12,   -6,
+          -1,    5,   11,   17,   23,   29,   36,   43,   51,   59,   68,   77,   87,   97,  109,  121,
+    };
+    uint32_t out = 0u;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t b = static_cast<uint32_t>(static_cast<int32_t>(kLut[(sel5 >> (8u * i)) & 31u]) + 128);
+        out |= (b & 0xFFu) << (8u * i);
+    }
+    return out;
+#endif
 }
 
-static __device__ __constant__ float kDevIq5NlF32[32] = {
+// 64-byte aligned FP16 LUT (1 single gfx11/gfx12 cache line; also copied into 64B LDS LUT for T=16 decode!)
+alignas(64) static __device__ __constant__ _Float16 kDevIq5NlF16[32] = {
+    static_cast<_Float16>(-126.0f), static_cast<_Float16>(-114.0f), static_cast<_Float16>(-103.0f), static_cast<_Float16>(-92.0f),
+    static_cast<_Float16>(-83.0f),  static_cast<_Float16>(-74.0f),  static_cast<_Float16>(-65.0f),  static_cast<_Float16>(-57.0f),
+    static_cast<_Float16>(-50.0f),  static_cast<_Float16>(-43.0f),  static_cast<_Float16>(-36.0f),  static_cast<_Float16>(-30.0f),
+    static_cast<_Float16>(-24.0f),  static_cast<_Float16>(-18.0f),  static_cast<_Float16>(-12.0f),  static_cast<_Float16>(-6.0f),
+    static_cast<_Float16>(-1.0f),   static_cast<_Float16>(5.0f),    static_cast<_Float16>(11.0f),   static_cast<_Float16>(17.0f),
+    static_cast<_Float16>(23.0f),   static_cast<_Float16>(29.0f),   static_cast<_Float16>(36.0f),   static_cast<_Float16>(43.0f),
+    static_cast<_Float16>(51.0f),   static_cast<_Float16>(59.0f),   static_cast<_Float16>(68.0f),   static_cast<_Float16>(77.0f),
+    static_cast<_Float16>(87.0f),   static_cast<_Float16>(97.0f),   static_cast<_Float16>(109.0f),  static_cast<_Float16>(121.0f),
+};
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+// On RDNA 4 (gfx12), 128 B = 1 single L0 vector cache line served at full speed (beating 11-op v_perm tree!).
+alignas(128) static __device__ __constant__ float kDevIq5NlF32[32] = {
     -126.0f, -114.0f, -103.0f,  -92.0f,  -83.0f,  -74.0f,  -65.0f,  -57.0f,
      -50.0f,  -43.0f,  -36.0f,  -30.0f,  -24.0f,  -18.0f,  -12.0f,   -6.0f,
       -1.0f,    5.0f,   11.0f,   17.0f,   23.0f,   29.0f,   36.0f,   43.0f,
       51.0f,   59.0f,   68.0f,   77.0f,   87.0f,   97.0f,  109.0f,  121.0f,
 };
+#endif
 
-// Direct L0-cached FP32 LUT (128B = 2 cache lines!) + fmaf eliminates all ds_bpermute / v_cvt_f32_i32 overhead!
+__device__ __forceinline__ int32_t iq5nl_val_dev(uint32_t idx5, uint32_t shift_flag) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    return static_cast<int32_t>(kDevIq5NlF32[idx5 & 31u]) + static_cast<int32_t>(shift_flag << 1u);
+#else
+    const uint32_t b = iq5nl_lookup4_u8_bias128(idx5 & 31u) & 0xFFu;
+    return static_cast<int32_t>(b) - 128 + static_cast<int32_t>(shift_flag << 1u);
+#endif
+}
+
 __device__ __forceinline__ uint32_t iq5nl_lane_f16_bits() {
     return 0u;
 }
@@ -271,12 +457,41 @@ __device__ __forceinline__ void decode_iq5nl_shift_8_f16(
     uint32_t lut_f16_bits,
     _Float16* out8) {
     (void)lut_f16_bits;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    // Zero-constant-load register LUT + bit-exact FP32 multiply via v_fma_mixlo/hi_f16!
+    // FP16(-1152.0) = 0xE480, FP16(-1150.0) = 0xE47E (+2 shift).
+    const uint32_t neg_bits = shift_flag ? 0xE47EE47Eu : 0xE480E480u;
+    const Half2    kNeg     = bits_to_half2(neg_bits);
+    const uint32_t he       = static_cast<uint32_t>(__umul24(hm8 & 0x55u, 0x00410410u)) & 0x10101010u;
+    const uint32_t ho       = static_cast<uint32_t>(__umul24((hm8 >> 1u) & 0x55u, 0x00410410u)) & 0x10101010u;
+    const uint32_t be       = iq5nl_lookup4_u8_bias128((w & 0x0F0F0F0Fu) | he);
+    const uint32_t bo       = iq5nl_lookup4_u8_bias128(((w >> 4u) & 0x0F0F0F0Fu) | ho);
+    const Half2    q04      = bits_to_half2((be & 0x00FF00FFu) | 0x64006400u) + kNeg;
+    const Half2    q26      = bits_to_half2(((be >> 8u) & 0x00FF00FFu) | 0x64006400u) + kNeg;
+    const Half2    q15      = bits_to_half2((bo & 0x00FF00FFu) | 0x64006400u) + kNeg;
+    const Half2    q37      = bits_to_half2(((bo >> 8u) & 0x00FF00FFu) | 0x64006400u) + kNeg;
+    out8[0] = static_cast<_Float16>(fmaf(static_cast<float>(q04[0]), dl, 0.0f));
+    out8[1] = static_cast<_Float16>(fmaf(static_cast<float>(q15[0]), dl, 0.0f));
+    out8[2] = static_cast<_Float16>(fmaf(static_cast<float>(q26[0]), dl, 0.0f));
+    out8[3] = static_cast<_Float16>(fmaf(static_cast<float>(q37[0]), dl, 0.0f));
+    out8[4] = static_cast<_Float16>(fmaf(static_cast<float>(q04[1]), dl, 0.0f));
+    out8[5] = static_cast<_Float16>(fmaf(static_cast<float>(q15[1]), dl, 0.0f));
+    out8[6] = static_cast<_Float16>(fmaf(static_cast<float>(q26[1]), dl, 0.0f));
+    out8[7] = static_cast<_Float16>(fmaf(static_cast<float>(q37[1]), dl, 0.0f));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
     const float bias = shift_flag ? (2.0f * dl) : 0.0f;
     #pragma unroll
     for (uint32_t i = 0u; i < 8u; ++i) {
         const uint32_t q5 = ((w >> (4u * i)) & 0x0Fu) | (((hm8 >> i) & 1u) << 4u);
         out8[i] = static_cast<_Float16>(fmaf(kDevIq5NlF32[q5], dl, bias));
     }
+#else
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t q5 = ((w >> (4u * i)) & 0x0Fu) | (((hm8 >> i) & 1u) << 4u);
+        out8[i] = static_cast<_Float16>(static_cast<float>(iq5nl_val_dev(q5, shift_flag)) * dl);
+    }
+#endif
 }
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
@@ -288,7 +503,6 @@ __device__ __forceinline__ uint2 decode_iq5nl_shift_8_fp8_gfx12(
     uint32_t lut_f32_bits) {
     (void)lut_f32_bits;
     const float bias = shift_flag ? (2.0f * dl_ws) : 0.0f;
-    // kDevIq5NlF32[32] is 128 B = 1 single L0 cache line; batch 4 loads before cvt_pk_fp8.
     const float t0 = kDevIq5NlF32[((w >>  0u) & 0x0Fu) | (((hm8 >> 0u) & 1u) << 4u)];
     const float t1 = kDevIq5NlF32[((w >>  4u) & 0x0Fu) | (((hm8 >> 1u) & 1u) << 4u)];
     const float t2 = kDevIq5NlF32[((w >>  8u) & 0x0Fu) | (((hm8 >> 2u) & 1u) << 4u)];
@@ -308,29 +522,47 @@ __device__ __forceinline__ uint2 decode_iq5nl_shift_8_fp8_gfx12(
 
 #if (defined(VALINOR_NEED_IQ6NL_LUT) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ6NL_LUT_DEFINED)
 #define VALINOR_IQ6NL_LUT_DEFINED
-static __device__ __constant__ int8_t kDevIq6NlBase[64] = {
-    -127, -121, -115, -109, -104,  -98,  -93,  -88,  -84,  -79,  -74,  -70,  -66,  -62,  -58,  -54,
-     -51,  -47,  -44,  -40,  -37,  -34,  -31,  -28,  -25,  -22,  -19,  -16,  -13,  -11,   -8,   -5,
-      -2,    0,    3,    6,    9,   12,   14,   17,   20,   23,   27,   30,   33,   36,   40,   44,
-      47,   51,   55,   59,   63,   68,   72,   77,   82,   87,   92,   98,  103,  109,  115,  121,
-};
-
-__device__ __forceinline__ int32_t iq6nl_val_dev(uint32_t idx6, uint32_t shift_flag) {
-    return static_cast<int32_t>(kDevIq6NlBase[idx6 & 63u]) + static_cast<int32_t>(shift_flag & 1u);
+// Register-only 64-entry non-linear IQ6 LUT via 8x v_perm_b32 + 7x v_bfi_b32 (ZERO constant loads, ZERO LDS!).
+// Lookup 4 x 6-bit IQ6 indices packed in 4 bytes of sel6 (each byte in 0..63) -> 4 unsigned bytes (q_i + 128).
+__device__ __forceinline__ uint32_t iq6nl_lookup4_u8_bias128(uint32_t sel6) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t se7 = sel6 & 0x07070707u;
+    const uint32_t m3  = expand_byte_mask_u32((sel6 >> 3u) & 0x01010101u);
+    const uint32_t m4  = expand_byte_mask_u32((sel6 >> 4u) & 0x01010101u);
+    const uint32_t m5  = expand_byte_mask_u32((sel6 >> 5u) & 0x01010101u);
+    const uint32_t p0  = __builtin_amdgcn_perm(0x28231E18u, 0x130D0701u, se7);
+    const uint32_t p1  = __builtin_amdgcn_perm(0x4A46423Eu, 0x3A36312Cu, se7);
+    const uint32_t q01 = (p1 & m3) | (p0 & ~m3);
+    const uint32_t p2  = __builtin_amdgcn_perm(0x64615E5Bu, 0x5854514Du, se7);
+    const uint32_t p3  = __builtin_amdgcn_perm(0x7B787573u, 0x706D6A67u, se7);
+    const uint32_t q23 = (p3 & m3) | (p2 & ~m3);
+    const uint32_t lo  = (q23 & m4) | (q01 & ~m4);
+    const uint32_t p4  = __builtin_amdgcn_perm(0x918E8C89u, 0x8683807Eu, se7);
+    const uint32_t p5  = __builtin_amdgcn_perm(0xACA8A4A1u, 0x9E9B9794u, se7);
+    const uint32_t q45 = (p5 & m3) | (p4 & ~m3);
+    const uint32_t p6  = __builtin_amdgcn_perm(0xCDC8C4BFu, 0xBBB7B3AFu, se7);
+    const uint32_t p7  = __builtin_amdgcn_perm(0xF9F3EDE7u, 0xE2DCD7D2u, se7);
+    const uint32_t q67 = (p7 & m3) | (p6 & ~m3);
+    const uint32_t hi  = (q67 & m4) | (q45 & ~m4);
+    return (hi & m5) | (lo & ~m5);
+#else
+    static constexpr int8_t kLut[64] = {
+        -127, -121, -115, -109, -104,  -98,  -93,  -88,  -84,  -79,  -74,  -70,  -66,  -62,  -58,  -54,
+         -51,  -47,  -44,  -40,  -37,  -34,  -31,  -28,  -25,  -22,  -19,  -16,  -13,  -11,   -8,   -5,
+          -2,    0,    3,    6,    9,   12,   14,   17,   20,   23,   27,   30,   33,   36,   40,   44,
+          47,   51,   55,   59,   63,   68,   72,   77,   82,   87,   92,   98,  103,  109,  115,  121,
+    };
+    uint32_t out = 0u;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t b = static_cast<uint32_t>(static_cast<int32_t>(kLut[(sel6 >> (8u * i)) & 63u]) + 128);
+        out |= (b & 0xFFu) << (8u * i);
+    }
+    return out;
+#endif
 }
 
-static __device__ __constant__ float kDevIq6NlF32[64] = {
-    -127.0f, -121.0f, -115.0f, -109.0f, -104.0f,  -98.0f,  -93.0f,  -88.0f,
-     -84.0f,  -79.0f,  -74.0f,  -70.0f,  -66.0f,  -62.0f,  -58.0f,  -54.0f,
-     -51.0f,  -47.0f,  -44.0f,  -40.0f,  -37.0f,  -34.0f,  -31.0f,  -28.0f,
-     -25.0f,  -22.0f,  -19.0f,  -16.0f,  -13.0f,  -11.0f,   -8.0f,   -5.0f,
-      -2.0f,    0.0f,    3.0f,    6.0f,    9.0f,   12.0f,   14.0f,   17.0f,
-      20.0f,   23.0f,   27.0f,   30.0f,   33.0f,   36.0f,   40.0f,   44.0f,
-      47.0f,   51.0f,   55.0f,   59.0f,   63.0f,   68.0f,   72.0f,   77.0f,
-      82.0f,   87.0f,   92.0f,   98.0f,  103.0f,  109.0f,  115.0f,  121.0f,
-};
-
-// 128-byte aligned FP16 LUT = 32 Half2 pairs across 32 Wave32 lanes (all values exact integers in [-127, 121]!).
+// 128-byte aligned FP16 LUT (1 single gfx12 L0 cache line; also copied into 128B LDS LUT for T=16 decode!)
 alignas(128) static __device__ __constant__ _Float16 kDevIq6NlF16[64] = {
     static_cast<_Float16>(-127.0f), static_cast<_Float16>(-121.0f), static_cast<_Float16>(-115.0f), static_cast<_Float16>(-109.0f),
     static_cast<_Float16>(-104.0f), static_cast<_Float16>(-98.0f),  static_cast<_Float16>(-93.0f),  static_cast<_Float16>(-88.0f),
@@ -350,11 +582,73 @@ alignas(128) static __device__ __constant__ _Float16 kDevIq6NlF16[64] = {
     static_cast<_Float16>(103.0f),  static_cast<_Float16>(109.0f),  static_cast<_Float16>(115.0f),  static_cast<_Float16>(121.0f),
 };
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+// On RDNA 3 (gfx11), 64 B = 1 single L0 vector cache line (hits 83%+ Q4_K TFLOPS on T=512 prefill!).
+alignas(64) static __device__ __constant__ int8_t kDevIq6NlI8[64] = {
+    -127, -121, -115, -109, -104,  -98,  -93,  -88,  -84,  -79,  -74,  -70,  -66,  -62,  -58,  -54,
+     -51,  -47,  -44,  -40,  -37,  -34,  -31,  -28,  -25,  -22,  -19,  -16,  -13,  -11,   -8,   -5,
+      -2,    0,    3,    6,    9,   12,   14,   17,   20,   23,   27,   30,   33,   36,   40,   44,
+      47,   51,   55,   59,   63,   68,   72,   77,   82,   87,   92,   98,  103,  109,  115,  121,
+};
+#endif
+
+__device__ __forceinline__ int32_t iq6nl_val_dev(uint32_t idx6, uint32_t shift_flag) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    return static_cast<int32_t>(kDevIq6NlF16[idx6 & 63u]) + static_cast<int32_t>(shift_flag & 1u);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    return static_cast<int32_t>(kDevIq6NlI8[idx6 & 63u]) + static_cast<int32_t>(shift_flag & 1u);
+#else
+    const uint32_t b = iq6nl_lookup4_u8_bias128(idx6 & 63u) & 0xFFu;
+    return static_cast<int32_t>(b) - 128 + static_cast<int32_t>(shift_flag & 1u);
+#endif
+}
+
 __device__ __forceinline__ uint32_t iq6nl_lane_h2_bits() {
     return 0u;
 }
 
+__device__ __forceinline__ void decode_iq6nl_shift_8_f16(
+    uint32_t ql_w,
+    uint32_t qh_16,
+    float dl,
+    uint32_t shift_flag,
+    _Float16* out8) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    // Single 64B L0 cache line for T=512 prefill (83%+ Q4_K TFLOPS); T=16 decode uses 128B LDS LUT!
+    const float bias = (shift_flag & 1u) ? dl : 0.0f;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t q6 = ((ql_w >> (4u * i)) & 0x0Fu) | (((qh_16 >> (2u * i)) & 3u) << 4u);
+        out8[i] = static_cast<_Float16>(fmaf(static_cast<float>(kDevIq6NlI8[q6]), dl, bias));
+    }
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    const float bias = (shift_flag & 1u) ? dl : 0.0f;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t q6 = ((ql_w >> (4u * i)) & 0x0Fu) | (((qh_16 >> (2u * i)) & 3u) << 4u);
+        out8[i] = static_cast<_Float16>(fmaf(static_cast<float>(kDevIq6NlF16[q6]), dl, bias));
+    }
+#else
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t q6 = ((ql_w >> (4u * i)) & 0x0Fu) | (((qh_16 >> (2u * i)) & 3u) << 4u);
+        out8[i] = static_cast<_Float16>(static_cast<float>(iq6nl_val_dev(q6, shift_flag)) * dl);
+    }
+#endif
+}
+
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+alignas(128) static __device__ __constant__ float kDevIq6NlF32[64] = {
+    -127.0f, -121.0f, -115.0f, -109.0f, -104.0f,  -98.0f,  -93.0f,  -88.0f,
+     -84.0f,  -79.0f,  -74.0f,  -70.0f,  -66.0f,  -62.0f,  -58.0f,  -54.0f,
+     -51.0f,  -47.0f,  -44.0f,  -40.0f,  -37.0f,  -34.0f,  -31.0f,  -28.0f,
+     -25.0f,  -22.0f,  -19.0f,  -16.0f,  -13.0f,  -11.0f,   -8.0f,   -5.0f,
+      -2.0f,    0.0f,    3.0f,    6.0f,    9.0f,   12.0f,   14.0f,   17.0f,
+      20.0f,   23.0f,   27.0f,   30.0f,   33.0f,   36.0f,   40.0f,   44.0f,
+      47.0f,   51.0f,   55.0f,   59.0f,   63.0f,   68.0f,   72.0f,   77.0f,
+      82.0f,   87.0f,   92.0f,   98.0f,  103.0f,  109.0f,  115.0f,  121.0f,
+};
+
 __device__ __forceinline__ uint2 decode_iq6nl_shift_8_fp8_gfx12(
     uint32_t ql_w,
     uint32_t qh_16,
@@ -362,20 +656,20 @@ __device__ __forceinline__ uint2 decode_iq6nl_shift_8_fp8_gfx12(
     uint32_t shift_flag,
     uint32_t lut_h2_bits) {
     (void)lut_h2_bits;
-    const float bias = shift_flag ? dl_ws : 0.0f;
-    // Batch 4 single-cacheline FP16 LUT loads before cvt_pk_fp8 (v_fma_mix_f32 absorbs FP16->FP32 free!).
-    const _Float16 t0 = kDevIq6NlF16[((ql_w >>  0u) & 0x0Fu) | (((qh_16 >>  0u) & 3u) << 4u)];
-    const _Float16 t1 = kDevIq6NlF16[((ql_w >>  4u) & 0x0Fu) | (((qh_16 >>  2u) & 3u) << 4u)];
-    const _Float16 t2 = kDevIq6NlF16[((ql_w >>  8u) & 0x0Fu) | (((qh_16 >>  4u) & 3u) << 4u)];
-    const _Float16 t3 = kDevIq6NlF16[((ql_w >> 12u) & 0x0Fu) | (((qh_16 >>  6u) & 3u) << 4u)];
-    uint32_t p0 = cvt_pk_fp8_f32_gfx12<false>(fmaf(static_cast<float>(t0), dl_ws, bias), fmaf(static_cast<float>(t1), dl_ws, bias), 0u);
-    p0          = cvt_pk_fp8_f32_gfx12<true >(fmaf(static_cast<float>(t2), dl_ws, bias), fmaf(static_cast<float>(t3), dl_ws, bias), p0);
-    const _Float16 t4 = kDevIq6NlF16[((ql_w >> 16u) & 0x0Fu) | (((qh_16 >>  8u) & 3u) << 4u)];
-    const _Float16 t5 = kDevIq6NlF16[((ql_w >> 20u) & 0x0Fu) | (((qh_16 >> 10u) & 3u) << 4u)];
-    const _Float16 t6 = kDevIq6NlF16[((ql_w >> 24u) & 0x0Fu) | (((qh_16 >> 12u) & 3u) << 4u)];
-    const _Float16 t7 = kDevIq6NlF16[((ql_w >> 28u) & 0x0Fu) | (((qh_16 >> 14u) & 3u) << 4u)];
-    uint32_t p1 = cvt_pk_fp8_f32_gfx12<false>(fmaf(static_cast<float>(t4), dl_ws, bias), fmaf(static_cast<float>(t5), dl_ws, bias), 0u);
-    p1          = cvt_pk_fp8_f32_gfx12<true >(fmaf(static_cast<float>(t6), dl_ws, bias), fmaf(static_cast<float>(t7), dl_ws, bias), p1);
+    const float    bias  = (shift_flag & 1u) ? dl_ws : 0.0f;
+    const uint32_t qh_sh = qh_16 << 4u;
+    const float t0 = kDevIq6NlF32[((ql_w >>  0u) & 0x0Fu) | ((qh_sh >>  0u) & 0x30u)];
+    const float t1 = kDevIq6NlF32[((ql_w >>  4u) & 0x0Fu) | ((qh_sh >>  2u) & 0x30u)];
+    const float t2 = kDevIq6NlF32[((ql_w >>  8u) & 0x0Fu) | ((qh_sh >>  4u) & 0x30u)];
+    const float t3 = kDevIq6NlF32[((ql_w >> 12u) & 0x0Fu) | ((qh_sh >>  6u) & 0x30u)];
+    const float t4 = kDevIq6NlF32[((ql_w >> 16u) & 0x0Fu) | ((qh_sh >>  8u) & 0x30u)];
+    const float t5 = kDevIq6NlF32[((ql_w >> 20u) & 0x0Fu) | ((qh_sh >> 10u) & 0x30u)];
+    const float t6 = kDevIq6NlF32[((ql_w >> 24u) & 0x0Fu) | ((qh_sh >> 12u) & 0x30u)];
+    const float t7 = kDevIq6NlF32[((ql_w >> 28u) & 0x0Fu) | ((qh_sh >> 14u) & 0x30u)];
+    uint32_t p0 = cvt_pk_fp8_f32_gfx12<false>(fmaf(t0, dl_ws, bias), fmaf(t1, dl_ws, bias), 0u);
+    p0          = cvt_pk_fp8_f32_gfx12<true >(fmaf(t2, dl_ws, bias), fmaf(t3, dl_ws, bias), p0);
+    uint32_t p1 = cvt_pk_fp8_f32_gfx12<false>(fmaf(t4, dl_ws, bias), fmaf(t5, dl_ws, bias), 0u);
+    p1          = cvt_pk_fp8_f32_gfx12<true >(fmaf(t6, dl_ws, bias), fmaf(t7, dl_ws, bias), p1);
     return make_uint2(p0, p1);
 }
 #endif
@@ -953,6 +1247,140 @@ alignas(16) static __device__ __constant__ uint32_t kDevGridIq3S[512] = {
     0x0F050701u, 0x0F050B03u, 0x0F070105u, 0x0F070705u, 0x0F07070Bu, 0x0F070B07u, 0x0F090103u, 0x0F09010Bu,
     0x0F090307u, 0x0F090501u, 0x0F090B01u, 0x0F0B0505u, 0x0F0B0905u, 0x0F0D0105u, 0x0F0D0703u, 0x0F0F0101u,
 };
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+// 4 KiB (64 L0 cache lines, 12.5% of RDNA 3 32 KiB L0 Vector Cache!) pre-decoded Half2 IQ3_S codebook:
+// eliminates 20 byte->Half2 VALU ops per 16 weights with ZERO LDS bank conflicts!
+alignas(64) static __device__ __constant__ uint2 kDevGridIq3SF16[512] = {
+    {0x3C003C00u, 0x3C003C00u}, {0x3C004200u, 0x3C003C00u}, {0x3C004500u, 0x3C003C00u}, {0x3C004980u, 0x3C003C00u},
+    {0x3C004B80u, 0x3C003C00u}, {0x42003C00u, 0x3C003C00u}, {0x42004200u, 0x3C003C00u}, {0x42004500u, 0x3C003C00u},
+    {0x42004880u, 0x3C003C00u}, {0x42004A80u, 0x3C003C00u}, {0x45003C00u, 0x3C003C00u}, {0x45004200u, 0x3C003C00u},
+    {0x45004980u, 0x3C003C00u}, {0x47004700u, 0x3C003C00u}, {0x48803C00u, 0x3C003C00u}, {0x48804500u, 0x3C003C00u},
+    {0x48804980u, 0x3C003C00u}, {0x48804B80u, 0x3C003C00u}, {0x49804200u, 0x3C003C00u}, {0x49804700u, 0x3C003C00u},
+    {0x4A803C00u, 0x3C003C00u}, {0x4A804500u, 0x3C003C00u}, {0x4B804200u, 0x3C003C00u}, {0x4B804880u, 0x3C003C00u},
+    {0x4B804B80u, 0x3C003C00u}, {0x3C003C00u, 0x3C004200u}, {0x3C004200u, 0x3C004200u}, {0x3C004500u, 0x3C004200u},
+    {0x3C004880u, 0x3C004200u}, {0x42003C00u, 0x3C004200u}, {0x42004200u, 0x3C004200u}, {0x42004980u, 0x3C004200u},
+    {0x45003C00u, 0x3C004200u}, {0x45004700u, 0x3C004200u}, {0x45004B80u, 0x3C004200u}, {0x47004200u, 0x3C004200u},
+    {0x47004980u, 0x3C004200u}, {0x48804880u, 0x3C004200u}, {0x4A804200u, 0x3C004200u}, {0x4A804980u, 0x3C004200u},
+    {0x4B804500u, 0x3C004200u}, {0x3C003C00u, 0x3C004500u}, {0x3C004200u, 0x3C004500u}, {0x3C004980u, 0x3C004500u},
+    {0x3C004B80u, 0x3C004500u}, {0x42003C00u, 0x3C004500u}, {0x42004700u, 0x3C004500u}, {0x42004A80u, 0x3C004500u},
+    {0x45004200u, 0x3C004500u}, {0x45004980u, 0x3C004500u}, {0x47003C00u, 0x3C004500u}, {0x47004880u, 0x3C004500u},
+    {0x48804500u, 0x3C004500u}, {0x48804980u, 0x3C004500u}, {0x48804B80u, 0x3C004500u}, {0x49804200u, 0x3C004500u},
+    {0x49804700u, 0x3C004500u}, {0x4B803C00u, 0x3C004500u}, {0x4B804700u, 0x3C004500u}, {0x3C004700u, 0x3C004700u},
+    {0x42004200u, 0x3C004700u}, {0x42004980u, 0x3C004700u}, {0x45003C00u, 0x3C004700u}, {0x45004500u, 0x3C004700u},
+    {0x47004200u, 0x3C004700u}, {0x47004700u, 0x3C004700u}, {0x47004A80u, 0x3C004700u}, {0x48804880u, 0x3C004700u},
+    {0x49803C00u, 0x3C004700u}, {0x49804500u, 0x3C004700u}, {0x4A804B80u, 0x3C004700u}, {0x4B804200u, 0x3C004700u},
+    {0x4B804980u, 0x3C004700u}, {0x3C003C00u, 0x3C004880u}, {0x42004700u, 0x3C004880u}, {0x42004B80u, 0x3C004880u},
+    {0x45004200u, 0x3C004880u}, {0x45004880u, 0x3C004880u}, {0x47004500u, 0x3C004880u}, {0x48803C00u, 0x3C004880u},
+    {0x48804700u, 0x3C004880u}, {0x49804200u, 0x3C004880u}, {0x4B803C00u, 0x3C004880u}, {0x3C004500u, 0x3C004980u},
+    {0x3C004880u, 0x3C004980u}, {0x45003C00u, 0x3C004980u}, {0x45004500u, 0x3C004980u}, {0x45004A80u, 0x3C004980u},
+    {0x47004700u, 0x3C004980u}, {0x48804200u, 0x3C004980u}, {0x48804980u, 0x3C004980u}, {0x48804B80u, 0x3C004980u},
+    {0x4A804A80u, 0x3C004980u}, {0x4B804700u, 0x3C004980u}, {0x3C004A80u, 0x3C004A80u}, {0x42004200u, 0x3C004A80u},
+    {0x42004700u, 0x3C004A80u}, {0x47004200u, 0x3C004A80u}, {0x49804500u, 0x3C004A80u}, {0x4B804200u, 0x3C004A80u},
+    {0x3C003C00u, 0x3C004B80u}, {0x3C004500u, 0x3C004B80u}, {0x3C004880u, 0x3C004B80u}, {0x45003C00u, 0x3C004B80u},
+    {0x45004500u, 0x3C004B80u}, {0x45004A80u, 0x3C004B80u}, {0x47004700u, 0x3C004B80u}, {0x49803C00u, 0x3C004B80u},
+    {0x49804880u, 0x3C004B80u}, {0x3C003C00u, 0x42003C00u}, {0x3C004200u, 0x42003C00u}, {0x3C004500u, 0x42003C00u},
+    {0x3C004880u, 0x42003C00u}, {0x42003C00u, 0x42003C00u}, {0x42004200u, 0x42003C00u}, {0x42004700u, 0x42003C00u},
+    {0x42004980u, 0x42003C00u}, {0x42004B80u, 0x42003C00u}, {0x45003C00u, 0x42003C00u}, {0x45004500u, 0x42003C00u},
+    {0x47004200u, 0x42003C00u}, {0x47004880u, 0x42003C00u}, {0x47004A80u, 0x42003C00u}, {0x49804880u, 0x42003C00u},
+    {0x49804A80u, 0x42003C00u}, {0x4A804200u, 0x42003C00u}, {0x4B804500u, 0x42003C00u}, {0x3C003C00u, 0x42004200u},
+    {0x3C004200u, 0x42004200u}, {0x3C004700u, 0x42004200u}, {0x3C004A80u, 0x42004200u}, {0x42003C00u, 0x42004200u},
+    {0x42004880u, 0x42004200u}, {0x45004200u, 0x42004200u}, {0x47003C00u, 0x42004200u}, {0x47004700u, 0x42004200u},
+    {0x48804200u, 0x42004200u}, {0x49803C00u, 0x42004200u}, {0x49804500u, 0x42004200u}, {0x4B803C00u, 0x42004200u},
+    {0x4B804A80u, 0x42004200u}, {0x3C003C00u, 0x42004500u}, {0x42004500u, 0x42004500u}, {0x42004980u, 0x42004500u},
+    {0x42004B80u, 0x42004500u}, {0x45003C00u, 0x42004500u}, {0x45004880u, 0x42004500u}, {0x47004500u, 0x42004500u},
+    {0x48803C00u, 0x42004500u}, {0x48804700u, 0x42004500u}, {0x49804980u, 0x42004500u}, {0x4A803C00u, 0x42004500u},
+    {0x4B804500u, 0x42004500u}, {0x3C004200u, 0x42004700u}, {0x3C004880u, 0x42004700u}, {0x3C004B80u, 0x42004700u},
+    {0x42003C00u, 0x42004700u}, {0x42004700u, 0x42004700u}, {0x45004200u, 0x42004700u}, {0x45004B80u, 0x42004700u},
+    {0x47003C00u, 0x42004700u}, {0x47004880u, 0x42004700u}, {0x48804200u, 0x42004700u}, {0x4A804500u, 0x42004700u},
+    {0x4B803C00u, 0x42004700u}, {0x3C004700u, 0x42004880u}, {0x3C004980u, 0x42004880u}, {0x42004500u, 0x42004880u},
+    {0x42004880u, 0x42004880u}, {0x47004200u, 0x42004880u}, {0x47004700u, 0x42004880u}, {0x48804500u, 0x42004880u},
+    {0x48804A80u, 0x42004880u}, {0x49803C00u, 0x42004880u}, {0x49804880u, 0x42004880u}, {0x3C004200u, 0x42004980u},
+    {0x42003C00u, 0x42004980u}, {0x42004700u, 0x42004980u}, {0x45004200u, 0x42004980u}, {0x47003C00u, 0x42004980u},
+    {0x47004500u, 0x42004980u}, {0x49804200u, 0x42004980u}, {0x45003C00u, 0x42004A80u}, {0x45004880u, 0x42004A80u},
+    {0x45004B80u, 0x42004A80u}, {0x48804880u, 0x42004A80u}, {0x48804A80u, 0x42004A80u}, {0x3C004200u, 0x42004B80u},
+    {0x3C004700u, 0x42004B80u}, {0x42003C00u, 0x42004B80u}, {0x42004500u, 0x42004B80u}, {0x45004200u, 0x42004B80u},
+    {0x47004980u, 0x42004B80u}, {0x48804200u, 0x42004B80u}, {0x4A804500u, 0x42004B80u}, {0x4B803C00u, 0x42004B80u},
+    {0x3C003C00u, 0x45003C00u}, {0x3C004200u, 0x45003C00u}, {0x3C004700u, 0x45003C00u}, {0x3C004980u, 0x45003C00u},
+    {0x3C004B80u, 0x45003C00u}, {0x42003C00u, 0x45003C00u}, {0x42004500u, 0x45003C00u}, {0x42004880u, 0x45003C00u},
+    {0x42004A80u, 0x45003C00u}, {0x45004200u, 0x45003C00u}, {0x45004700u, 0x45003C00u}, {0x45004B80u, 0x45003C00u},
+    {0x47003C00u, 0x45003C00u}, {0x47004500u, 0x45003C00u}, {0x48804200u, 0x45003C00u}, {0x48804700u, 0x45003C00u},
+    {0x48804980u, 0x45003C00u}, {0x49803C00u, 0x45003C00u}, {0x49804500u, 0x45003C00u}, {0x4A804B80u, 0x45003C00u},
+    {0x4B803C00u, 0x45003C00u}, {0x4B804700u, 0x45003C00u}, {0x4B804980u, 0x45003C00u}, {0x3C003C00u, 0x45004200u},
+    {0x3C004500u, 0x45004200u}, {0x42003C00u, 0x45004200u}, {0x42004700u, 0x45004200u}, {0x42004B80u, 0x45004200u},
+    {0x45004500u, 0x45004200u}, {0x45004980u, 0x45004200u}, {0x47004200u, 0x45004200u}, {0x47004880u, 0x45004200u},
+    {0x48804500u, 0x45004200u}, {0x49804200u, 0x45004200u}, {0x3C004200u, 0x45004500u}, {0x3C004880u, 0x45004500u},
+    {0x3C004B80u, 0x45004500u}, {0x45004200u, 0x45004500u}, {0x45004700u, 0x45004500u}, {0x47003C00u, 0x45004500u},
+    {0x47004B80u, 0x45004500u}, {0x48804200u, 0x45004500u}, {0x49804700u, 0x45004500u}, {0x49804B80u, 0x45004500u},
+    {0x4B804200u, 0x45004500u}, {0x4B804880u, 0x45004500u}, {0x3C003C00u, 0x45004700u}, {0x3C004500u, 0x45004700u},
+    {0x3C004980u, 0x45004700u}, {0x42004200u, 0x45004700u}, {0x45004500u, 0x45004700u}, {0x45004880u, 0x45004700u},
+    {0x47004200u, 0x45004700u}, {0x47004700u, 0x45004700u}, {0x48804500u, 0x45004700u}, {0x49803C00u, 0x45004700u},
+    {0x4A804A80u, 0x45004700u}, {0x3C004200u, 0x45004880u}, {0x3C004B80u, 0x45004880u}, {0x45003C00u, 0x45004880u},
+    {0x45004700u, 0x45004880u}, {0x47004500u, 0x45004880u}, {0x47004980u, 0x45004880u}, {0x48804200u, 0x45004880u},
+    {0x4B804500u, 0x45004880u}, {0x4B804980u, 0x45004880u}, {0x3C004880u, 0x45004980u}, {0x42004200u, 0x45004980u},
+    {0x45004500u, 0x45004980u}, {0x47004B80u, 0x45004980u}, {0x48803C00u, 0x45004980u}, {0x49804700u, 0x45004980u},
+    {0x4B803C00u, 0x45004980u}, {0x3C003C00u, 0x45004A80u}, {0x3C004500u, 0x45004A80u}, {0x3C004B80u, 0x45004A80u},
+    {0x45004200u, 0x45004A80u}, {0x49804980u, 0x45004A80u}, {0x4A804200u, 0x45004A80u}, {0x3C004980u, 0x45004B80u},
+    {0x42004200u, 0x45004B80u}, {0x45004A80u, 0x45004B80u}, {0x47003C00u, 0x45004B80u}, {0x48804700u, 0x45004B80u},
+    {0x49803C00u, 0x45004B80u}, {0x3C004500u, 0x47003C00u}, {0x42004200u, 0x47003C00u}, {0x42004700u, 0x47003C00u},
+    {0x42004980u, 0x47003C00u}, {0x42004B80u, 0x47003C00u}, {0x45004500u, 0x47003C00u}, {0x47004200u, 0x47003C00u},
+    {0x47004700u, 0x47003C00u}, {0x47004980u, 0x47003C00u}, {0x48804500u, 0x47003C00u}, {0x48804880u, 0x47003C00u},
+    {0x48804B80u, 0x47003C00u}, {0x49804200u, 0x47003C00u}, {0x4A804700u, 0x47003C00u}, {0x4B804200u, 0x47003C00u},
+    {0x3C004200u, 0x47004200u}, {0x3C004700u, 0x47004200u}, {0x3C004980u, 0x47004200u}, {0x42004880u, 0x47004200u},
+    {0x45004200u, 0x47004200u}, {0x45004700u, 0x47004200u}, {0x48803C00u, 0x47004200u}, {0x4A803C00u, 0x47004200u},
+    {0x4B804500u, 0x47004200u}, {0x4B804A80u, 0x47004200u}, {0x3C003C00u, 0x47004500u}, {0x42004500u, 0x47004500u},
+    {0x45003C00u, 0x47004500u}, {0x47004500u, 0x47004500u}, {0x47004880u, 0x47004500u}, {0x49803C00u, 0x47004500u},
+    {0x3C004200u, 0x47004700u}, {0x42003C00u, 0x47004700u}, {0x42004880u, 0x47004700u}, {0x45004200u, 0x47004700u},
+    {0x45004700u, 0x47004700u}, {0x45004B80u, 0x47004700u}, {0x47003C00u, 0x47004700u}, {0x48804200u, 0x47004700u},
+    {0x48804700u, 0x47004700u}, {0x48804B80u, 0x47004700u}, {0x49804980u, 0x47004700u}, {0x4B804700u, 0x47004700u},
+    {0x3C004700u, 0x47004880u}, {0x42004200u, 0x47004880u}, {0x42004A80u, 0x47004880u}, {0x45004500u, 0x47004880u},
+    {0x47004200u, 0x47004880u}, {0x49804500u, 0x47004880u}, {0x4A803C00u, 0x47004880u}, {0x4A804880u, 0x47004880u},
+    {0x3C004200u, 0x47004980u}, {0x42003C00u, 0x47004980u}, {0x42004500u, 0x47004980u}, {0x45004980u, 0x47004980u},
+    {0x47004500u, 0x47004980u}, {0x48804880u, 0x47004980u}, {0x49804A80u, 0x47004980u}, {0x4B804700u, 0x47004980u},
+    {0x42004A80u, 0x47004A80u}, {0x48804200u, 0x47004A80u}, {0x3C004200u, 0x47004B80u}, {0x3C004700u, 0x47004B80u},
+    {0x45003C00u, 0x47004B80u}, {0x45004500u, 0x47004B80u}, {0x47004980u, 0x47004B80u}, {0x3C003C00u, 0x48803C00u},
+    {0x3C004880u, 0x48803C00u}, {0x42004500u, 0x48803C00u}, {0x45003C00u, 0x48803C00u}, {0x45004880u, 0x48803C00u},
+    {0x45004B80u, 0x48803C00u}, {0x47004500u, 0x48803C00u}, {0x48804200u, 0x48803C00u}, {0x49803C00u, 0x48803C00u},
+    {0x4B803C00u, 0x48803C00u}, {0x3C004500u, 0x48804200u}, {0x3C004B80u, 0x48804200u}, {0x42004200u, 0x48804200u},
+    {0x42004700u, 0x48804200u}, {0x45004500u, 0x48804200u}, {0x47003C00u, 0x48804200u}, {0x47004980u, 0x48804200u},
+    {0x48804700u, 0x48804200u}, {0x49804200u, 0x48804200u}, {0x49804980u, 0x48804200u}, {0x3C004200u, 0x48804500u},
+    {0x3C004700u, 0x48804500u}, {0x42003C00u, 0x48804500u}, {0x42004980u, 0x48804500u}, {0x45004200u, 0x48804500u},
+    {0x47004700u, 0x48804500u}, {0x48803C00u, 0x48804500u}, {0x49804B80u, 0x48804500u}, {0x4A804500u, 0x48804500u},
+    {0x4B803C00u, 0x48804500u}, {0x3C004880u, 0x48804700u}, {0x42004200u, 0x48804700u}, {0x42004700u, 0x48804700u},
+    {0x45003C00u, 0x48804700u}, {0x45004500u, 0x48804700u}, {0x47004200u, 0x48804700u}, {0x47004980u, 0x48804700u},
+    {0x3C003C00u, 0x48804880u}, {0x3C004500u, 0x48804880u}, {0x45004880u, 0x48804880u}, {0x47004B80u, 0x48804880u},
+    {0x48803C00u, 0x48804880u}, {0x4B804200u, 0x48804880u}, {0x3C004980u, 0x48804980u}, {0x3C004B80u, 0x48804980u},
+    {0x45004200u, 0x48804980u}, {0x4A804500u, 0x48804980u}, {0x42004700u, 0x48804A80u}, {0x47004880u, 0x48804A80u},
+    {0x4A803C00u, 0x48804A80u}, {0x42003C00u, 0x48804B80u}, {0x42004980u, 0x48804B80u}, {0x47003C00u, 0x48804B80u},
+    {0x48804700u, 0x48804B80u}, {0x49804200u, 0x48804B80u}, {0x3C004500u, 0x49803C00u}, {0x42003C00u, 0x49803C00u},
+    {0x42004880u, 0x49803C00u}, {0x45004500u, 0x49803C00u}, {0x48803C00u, 0x49803C00u}, {0x48804880u, 0x49803C00u},
+    {0x48804B80u, 0x49803C00u}, {0x49804500u, 0x49803C00u}, {0x4A804A80u, 0x49803C00u}, {0x4B804880u, 0x49803C00u},
+    {0x3C004200u, 0x49804200u}, {0x3C004700u, 0x49804200u}, {0x3C004980u, 0x49804200u}, {0x42004500u, 0x49804200u},
+    {0x45004200u, 0x49804200u}, {0x47004500u, 0x49804200u}, {0x4B804500u, 0x49804200u}, {0x3C003C00u, 0x49804500u},
+    {0x42004200u, 0x49804500u}, {0x45004700u, 0x49804500u}, {0x47003C00u, 0x49804500u}, {0x47004A80u, 0x49804500u},
+    {0x49804700u, 0x49804500u}, {0x3C004500u, 0x49804700u}, {0x3C004B80u, 0x49804700u}, {0x42003C00u, 0x49804700u},
+    {0x45004B80u, 0x49804700u}, {0x48804880u, 0x49804700u}, {0x49804200u, 0x49804700u}, {0x4A804980u, 0x49804700u},
+    {0x4B804700u, 0x49804700u}, {0x3C004200u, 0x49804880u}, {0x3C004880u, 0x49804880u}, {0x45003C00u, 0x49804880u},
+    {0x47004500u, 0x49804880u}, {0x48804A80u, 0x49804880u}, {0x42004500u, 0x49804980u}, {0x45004A80u, 0x49804980u},
+    {0x49804200u, 0x49804980u}, {0x49804700u, 0x49804980u}, {0x48804500u, 0x49804A80u}, {0x3C004500u, 0x49804B80u},
+    {0x3C004880u, 0x49804B80u}, {0x45004500u, 0x49804B80u}, {0x42004200u, 0x4A803C00u}, {0x42004700u, 0x4A803C00u},
+    {0x42004980u, 0x4A803C00u}, {0x47004200u, 0x4A803C00u}, {0x47004700u, 0x4A803C00u}, {0x4A803C00u, 0x4A803C00u},
+    {0x3C003C00u, 0x4A804200u}, {0x45003C00u, 0x4A804200u}, {0x45004B80u, 0x4A804200u}, {0x4A804880u, 0x4A804200u},
+    {0x42004500u, 0x4A804500u}, {0x47004880u, 0x4A804500u}, {0x48804500u, 0x4A804500u}, {0x49804980u, 0x4A804500u},
+    {0x4A804500u, 0x4A804500u}, {0x4B803C00u, 0x4A804500u}, {0x3C003C00u, 0x4A804700u}, {0x42004880u, 0x4A804700u},
+    {0x45004200u, 0x4A804700u}, {0x48803C00u, 0x4A804700u}, {0x45004980u, 0x4A804880u}, {0x48804700u, 0x4A804880u},
+    {0x4A804500u, 0x4A804880u}, {0x3C003C00u, 0x4A804980u}, {0x3C004700u, 0x4A804980u}, {0x47004880u, 0x4A804980u},
+    {0x4A803C00u, 0x4A804980u}, {0x3C004980u, 0x4A804A80u}, {0x48803C00u, 0x4A804A80u}, {0x42004200u, 0x4A804B80u},
+    {0x42004700u, 0x4A804B80u}, {0x3C003C00u, 0x4B803C00u}, {0x3C004880u, 0x4B803C00u}, {0x3C004B80u, 0x4B803C00u},
+    {0x45003C00u, 0x4B803C00u}, {0x45004500u, 0x4B803C00u}, {0x47004A80u, 0x4B803C00u}, {0x48803C00u, 0x4B803C00u},
+    {0x49804880u, 0x4B803C00u}, {0x4A804500u, 0x4B803C00u}, {0x3C004500u, 0x4B804200u}, {0x42004200u, 0x4B804200u},
+    {0x45004880u, 0x4B804200u}, {0x48804700u, 0x4B804200u}, {0x48804980u, 0x4B804200u}, {0x3C004200u, 0x4B804500u},
+    {0x3C004880u, 0x4B804500u}, {0x42003C00u, 0x4B804500u}, {0x42004A80u, 0x4B804500u}, {0x45004200u, 0x4B804500u},
+    {0x47003C00u, 0x4B804500u}, {0x49804200u, 0x4B804500u}, {0x3C004500u, 0x4B804700u}, {0x47004500u, 0x4B804700u},
+    {0x47004980u, 0x4B804700u}, {0x49804700u, 0x4B804700u}, {0x3C004200u, 0x4B804880u}, {0x3C004980u, 0x4B804880u},
+    {0x42004700u, 0x4B804880u}, {0x45003C00u, 0x4B804880u}, {0x49803C00u, 0x4B804880u}, {0x45004500u, 0x4B804980u},
+    {0x48804500u, 0x4B804980u}, {0x3C004500u, 0x4B804A80u}, {0x47004200u, 0x4B804A80u}, {0x3C003C00u, 0x4B804B80u},
+};
+#endif
 #endif
 
 #if (defined(VALINOR_NEED_IQ1S_GRID) || defined(VALINOR_NEED_ALL_IQ_TABLES)) && !defined(VALINOR_IQ1S_GRID_DEFINED)

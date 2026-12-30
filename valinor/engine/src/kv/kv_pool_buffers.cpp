@@ -145,7 +145,7 @@ core::Status KvPoolBuffers::upload_step_tables_async(
                 hipMemcpyHostToDevice, stream.native_handle());
             if (err != hipSuccess) {
                 cached_full_bt_len_ = 0u;
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                return runtime::hip_error_status(err, "KvPoolBuffers::upload_step_tables_async(full_bt)", stream.device_id());
             }
             cached_full_bt_len_ = full_bt.size();
         }
@@ -161,7 +161,7 @@ core::Status KvPoolBuffers::upload_step_tables_async(
                 hipMemcpyHostToDevice, stream.native_handle());
             if (err != hipSuccess) {
                 cached_swa_bt_len_ = 0u;
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                return runtime::hip_error_status(err, "KvPoolBuffers::upload_step_tables_async(swa_bt)", stream.device_id());
             }
             cached_swa_bt_len_ = swa_bt.size();
         }
@@ -172,7 +172,7 @@ core::Status KvPoolBuffers::upload_step_tables_async(
             write_slots_dev_, h_ws, write_slots.size() * sizeof(int32_t),
             hipMemcpyHostToDevice, stream.native_handle());
         if (err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            return runtime::hip_error_status(err, "KvPoolBuffers::upload_step_tables_async(write_slots)", stream.device_id());
         }
     }
     return core::Status::Ok();
@@ -219,7 +219,7 @@ core::Status KvPoolBuffers::upload_batch_tables_async(
             batch_full_bt_dev_, h_full, packed_full_bt.size() * sizeof(int32_t),
             hipMemcpyHostToDevice, stream.native_handle());
         if (err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            return runtime::hip_error_status(err, "KvPoolBuffers::upload_batch_tables_async(full_bt)", stream.device_id());
         }
     }
     if (!packed_swa_bt.empty()) {
@@ -228,7 +228,7 @@ core::Status KvPoolBuffers::upload_batch_tables_async(
             batch_swa_bt_dev_, h_swa, packed_swa_bt.size() * sizeof(int32_t),
             hipMemcpyHostToDevice, stream.native_handle());
         if (err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            return runtime::hip_error_status(err, "KvPoolBuffers::upload_batch_tables_async(swa_bt)", stream.device_id());
         }
     }
     return core::Status::Ok();

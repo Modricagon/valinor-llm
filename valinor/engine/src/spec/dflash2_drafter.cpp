@@ -1110,7 +1110,7 @@ core::Status DFlash2Drafter::init_tp_rank_static_tables(TpShardRank& rk, const r
         err = hipMemcpy(rk.bt_dev, bt_staging_pinned_.host_ptr(), bytes, hipMemcpyHostToDevice);
     }
     if (err != hipSuccess) {
-        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        return runtime::hip_error_status(err, "DFlash2Drafter: hipMemcpy(rk.bt_dev)", rk.device_id);
     }
     return core::Status::Ok();
 #else
@@ -1137,7 +1137,7 @@ core::Status DFlash2Drafter::init_workspace_static_tables(const runtime::HipStre
         err = hipMemcpy(bt_dev_, bt_staging_pinned_.host_ptr(), bytes, hipMemcpyHostToDevice);
     }
     if (err != hipSuccess) {
-        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+        return runtime::hip_error_status(err, "DFlash2Drafter: hipMemcpy(bt_dev_)", cfg_.device_id);
     }
     return core::Status::Ok();
 #else
@@ -1569,7 +1569,7 @@ core::Status DFlash2Drafter::load(const DFlash2LoadConfig& cfg) {
             static_cast<size_t>(weights_slab_bytes_),
             hipMemcpyHostToDevice);
         if (err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            return runtime::hip_error_status(err, "DFlash2Drafter: hipMemcpy(weights_slab)", cfg_.device_id);
         }
     }
 
@@ -2440,7 +2440,7 @@ core::Status DFlash2Drafter::load_tp_sharded(
                 static_cast<size_t>(rk.weights_slab_bytes),
                 hipMemcpyHostToDevice);
             if (err != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                return runtime::hip_error_status(err, "DFlash2Drafter: hipMemcpy(rk.weights_slab)", rk.device_id);
             }
         }
         if (cfg_.evict_for_prefill_enabled) {
@@ -2493,7 +2493,7 @@ core::Status DFlash2Drafter::load_tp_sharded(
             if (!dg.ok()) return dg.status();
             hipError_t merr = hipMemset(sb, 0, 256u);
             if (merr != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(merr));
+                return runtime::hip_error_status(merr, "DFlash2Drafter: hipMemset(peer_signal)");
             }
         }
     }
@@ -2761,7 +2761,7 @@ core::Status DFlash2Drafter::ingest_taps(
             ingest_slots_dev_, meta_h, 256u + ptrs_bytes,
             hipMemcpyHostToDevice, stream.native_handle());
         if (err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            return runtime::hip_error_status(err, "DFlash2Drafter::ingest_taps: hipMemcpyAsync(meta)", stream.device_id());
         }
 
         // Stage StepParams into VRAM (keeps all 7 ingest kernel reads local in GDDR6 on Windows WDDM!)
@@ -2778,7 +2778,7 @@ core::Status DFlash2Drafter::ingest_taps(
             ingest_step_params_.device_ptr(), isp, sizeof(runtime::StepParams),
             hipMemcpyHostToDevice, stream.native_handle());
         if (sp_err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(sp_err));
+            return runtime::hip_error_status(sp_err, "DFlash2Drafter::ingest_taps: hipMemcpyAsync(StepParams)", stream.device_id());
         }
 
         const auto* const* tap_table_dev = reinterpret_cast<const uint16_t* const*>(
@@ -2830,7 +2830,7 @@ core::Status DFlash2Drafter::ingest_taps(
                 ingest_slots_dev_, slots_h, static_cast<size_t>(chunk) * sizeof(int32_t),
                 hipMemcpyHostToDevice, stream.native_handle());
             if (err != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                return runtime::hip_error_status(err, "DFlash2Drafter::ingest_taps: hipMemcpyAsync(slots)", stream.device_id());
             }
             slots_dev = ingest_slots_dev_;
         }
@@ -3244,7 +3244,7 @@ core::Status DFlash2Drafter::ingest_taps_tp_sharded(
                             rk.ingest_slots_dev, slots_h, static_cast<size_t>(chunk) * sizeof(int32_t),
                             hipMemcpyHostToDevice, strm.native_handle());
                         if (err != hipSuccess) {
-                            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                            return runtime::hip_error_status(err, "DFlash2Drafter::ingest_taps_tp_sharded: hipMemcpyAsync(slots)", strm.device_id());
                         }
                         slots_dev = rk.ingest_slots_dev;
                     }
@@ -3461,7 +3461,7 @@ core::Status DFlash2Drafter::ingest_taps_tp_sharded(
                         rk.ingest_slots_dev, slots_h, static_cast<size_t>(chunk) * sizeof(int32_t),
                         hipMemcpyHostToDevice, strm.native_handle());
                     if (err != hipSuccess) {
-                        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                        return runtime::hip_error_status(err, "DFlash2Drafter::ingest_taps_tp_sharded: hipMemcpyAsync(slots_multi)", strm.device_id());
                     }
                     slots_dev = rk.ingest_slots_dev;
                 }
@@ -3878,7 +3878,7 @@ core::Status DFlash2Drafter::launch_tp_lm_head_and_selector(
                                       draft_hidden_f16, cfg_.device_id,
                                       hidden_bytes, peer.stream->native_handle());
         if (cp_err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(cp_err));
+            return runtime::hip_error_status(cp_err, "DFlash2Drafter: hipMemcpyPeerAsync(draft_hidden)", peer.stream->device_id());
         }
         if (auto st = kernels::gemm_f16_in_f32_out(
                 *peer.stream, peer.W_lm_head, peer.hidden_f16_dev, peer.logits_f32_dev,
@@ -4045,7 +4045,7 @@ core::Status DFlash2Drafter::propose_tree(
 
     // Replay or capture static DFlash2 HIP Graph (honoring --no-graphs toggle!)
     auto& mutable_stream = const_cast<runtime::HipStream&>(stream);
-    const bool     short_kv = (B >= 8u && B <= 16u && (ctx_len_ + B) <= 192u);
+    const bool     short_kv = (B >= 8u && B <= 16u && (ctx_len_ + B) <= 1024u);
     const uint32_t g_aux    = (spec_.has_selector ? 1u : 0u) |
                               (tp_lm_active_ ? 2u : 0u) |
                               (short_kv ? 4u : 0u);
@@ -4651,7 +4651,7 @@ core::Status DFlash2Drafter::run_tp_generic_draft(uint32_t B, bool short_kv) {
                     local_cols * sizeof(float), B,
                     hipMemcpyDeviceToHost, strm.native_handle());
                 if (err != hipSuccess) {
-                    return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                    return runtime::hip_error_status(err, "DFlash2Drafter: hipMemcpy2DAsync D2H", strm.device_id());
                 }
                 return strm.synchronize();
             }); !st.ok()) {
@@ -4667,7 +4667,7 @@ core::Status DFlash2Drafter::run_tp_generic_draft(uint32_t B, bool short_kv) {
                 static_cast<size_t>(B) * total_d * sizeof(float),
                 hipMemcpyHostToDevice, strm.native_handle());
             if (err != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                return runtime::hip_error_status(err, "DFlash2Drafter: hipMemcpyAsync H2D", strm.device_id());
             }
             return core::Status::Ok();
         });
@@ -4967,7 +4967,7 @@ core::Status DFlash2Drafter::propose_tree_tp_sharded(
 #else
     (void)stream;
     const uint64_t next_sq  = ++draft_step_seq_;
-    const bool     short_kv = (B >= 8u && B <= 16u && (ctx_len_ + B) <= 192u);
+    const bool     short_kv = (B >= 8u && B <= 16u && (ctx_len_ + B) <= 1024u);
 
     const uint32_t g_aux = (spec_.has_selector ? 1u : 0u) | (short_kv ? 2u : 0u);
     const runtime::GraphKey key{kDFlashTpDraftGraphTag, B, g_aux};
@@ -5182,7 +5182,7 @@ core::Status DFlash2Drafter::restore_after_prefill(
                 hipMemcpyHostToDevice,
                 r_strm.native_handle());
             if (err != hipSuccess) {
-                return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                return runtime::hip_error_status(err, "DFlash2Drafter::restore_after_prefill: hipMemcpyAsync(tp)", r_strm.device_id());
             }
             bind_tp_rank_weight_pointers(rk, rk.weights_lease.as<uint8_t>());
             bind_tp_rank_workspace_pointers(rk, rk.workspace_lease.as<uint8_t>());
@@ -5240,7 +5240,7 @@ core::Status DFlash2Drafter::restore_after_prefill(
             hipMemcpyHostToDevice,
             stream.native_handle());
         if (err != hipSuccess) {
-            return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+            return runtime::hip_error_status(err, "DFlash2Drafter::restore_after_prefill: hipMemcpyAsync", stream.device_id());
         }
     }
 

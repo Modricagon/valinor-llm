@@ -103,7 +103,7 @@ endif()
 add_executable(valinor-test-failure-diagnostics
     server/test_failure_diagnostics.cpp
 )
-add_dependencies(valinor-test-failure-diagnostics valinor-server)
+add_dependencies(valinor-test-failure-diagnostics valinor-server valinor-engine)
 
 target_include_directories(valinor-test-failure-diagnostics
     PRIVATE
@@ -123,6 +123,7 @@ target_link_libraries(valinor-test-failure-diagnostics
 target_compile_definitions(valinor-test-failure-diagnostics
     PRIVATE
         VALINOR_SERVER_BIN_PATH="$<TARGET_FILE:valinor-server>"
+        VALINOR_ENGINE_BIN_PATH="$<TARGET_FILE:valinor-engine>"
 )
 
 add_test(NAME valinor-test-failure-diagnostics COMMAND valinor-test-failure-diagnostics)

@@ -15,8 +15,9 @@ struct TraitIQ1M {
     static constexpr uint32_t kQsOffset     = 384u;
     static constexpr uint32_t kQhOffset     = 384u + 1024u;
     static constexpr uint32_t kPayloadBytes = 1536u;
-    static constexpr uint32_t kTileBytes    = 1920u;
-    static constexpr uint32_t kLutBytes     = sizeof(iq_dev::kDevGridIq1S); // 4 KiB LDS LUT (0 extra LDS!)
+    static constexpr uint32_t kTileBytes        = 1920u;
+    static constexpr uint32_t kLutBytes         = sizeof(iq_dev::kDevGridIq1S); // 4 KiB LDS LUT (0 extra LDS!)
+    static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
         float d;
@@ -114,10 +115,13 @@ struct TraitIQ1M {
         const uint32_t nib1 = (c.qh16 >> (4u * l1)) & 0x0Fu;
         const uint32_t i0   = ((c.qs4 >> (8u * l0)) & 0xFFu) | ((nib0 & 7u) << 8u);
         const uint32_t i1   = ((c.qs4 >> (8u * l1)) & 0xFFu) | ((nib1 & 7u) << 8u);
+        // Issue both L0-cached 16-bit codebook loads back-to-back before scale/bias decode!
+        const uint32_t p0   = static_cast<uint32_t>(iq_dev::kDevGridIq1S[i0 & 2047u]);
+        const uint32_t p1   = static_cast<uint32_t>(iq_dev::kDevGridIq1S[i1 & 2047u]);
         const float    dm0  = (nib0 & 8u) ? -1.125f : -0.875f;
         const float    dm1  = (nib1 & 8u) ? -1.125f : -0.875f;
-        decode_8_f16(i0, dl, dm0, out);
-        decode_8_f16(i1, dl, dm1, out + 8u);
+        decode_u16_2bit_8_f16(p0, dl, dl * dm0, out);
+        decode_u16_2bit_8_f16(p1, dl, dl * dm1, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_half16_f16_lds(
@@ -269,6 +273,69 @@ struct TraitIQ1M {
             }
         }
         return acc;
+    }
+
+    // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface (direct FP32->FP8, zero FP16 round-trip!)
+    struct RawHdrFp8 {
+        float d;
+        uint2 sc;
+    };
+    using Raw16Fp8 = uint2; // x = qs4, y = qh16
+
+    __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        RawHdrFp8 r{};
+        r.d  = reinterpret_cast<const float*>(tile_ptr)[lane];
+        r.sc = reinterpret_cast<const uint2*>(tile_ptr + 128u)[lane];
+        return r;
+    }
+
+    __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
+        const RawHdrFp8& raw,
+        float w_scale) {
+        TileHeader h{};
+        h.d  = raw.d * w_scale;
+        h.sc = raw.sc;
+        return h;
+    }
+
+    __device__ static __forceinline__ Raw16Fp8 prefetch_raw_16_fp8(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t chunk16) {
+        const uint32_t idx  = (chunk16 >> 1u) * 32u + lane;
+        const uint32_t qs4  = reinterpret_cast<const uint32_t*>(tile_ptr + kQsOffset)[idx];
+        const uint32_t qh16 = static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(tile_ptr + kQhOffset)[idx]);
+        return make_uint2(qs4, qh16);
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        float) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        const uint32_t sb       = chunk16 >> 1u;
+        const uint32_t half_idx = chunk16 & 1u;
+        float dl1 = 0.0f, dl2 = 0.0f;
+        get_sb_scales(h, sb, dl1, dl2);
+        const float    dl   = (half_idx == 0u) ? dl1 : dl2;
+        const uint32_t l0   = half_idx * 2u;
+        const uint32_t l1   = l0 + 1u;
+        const uint32_t nib0 = (raw.y >> (4u * l0)) & 0x0Fu;
+        const uint32_t nib1 = (raw.y >> (4u * l1)) & 0x0Fu;
+        const uint32_t i0   = ((raw.x >> (8u * l0)) & 0xFFu) | ((nib0 & 7u) << 8u);
+        const uint32_t i1   = ((raw.x >> (8u * l1)) & 0xFFu) | ((nib1 & 7u) << 8u);
+        const uint32_t p0   = static_cast<uint32_t>(iq_dev::kDevGridIq1S[i0 & 2047u]);
+        const uint32_t p1   = static_cast<uint32_t>(iq_dev::kDevGridIq1S[i1 & 2047u]);
+        const uint2    lo   = decode_u16_2bit_8_fp8_gfx12(p0, dl, dl * ((nib0 & 8u) ? -1.125f : -0.875f));
+        const uint2    hi   = decode_u16_2bit_8_fp8_gfx12(p1, dl, dl * ((nib1 & 8u) ? -1.125f : -0.875f));
+        return make_uint4(lo.x, lo.y, hi.x, hi.y);
+#else
+        (void)raw; (void)h; (void)chunk16;
+        return make_uint4(0u, 0u, 0u, 0u);
+#endif
     }
 };
 

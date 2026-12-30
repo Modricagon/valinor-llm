@@ -11,11 +11,10 @@ namespace valinor::engine::kernels::device {
 
 struct TraitIQ3S {
     static constexpr QuantId  kQuantId          = QuantId::IQ3_S;
-    static constexpr uint32_t kHeaderBytes      = 256u;
-    static constexpr uint32_t kQsOffset         = 256u;
-    static constexpr uint32_t kSignsOffset      = 256u + 2048u;
-    static constexpr uint32_t kQhOffset         = 256u + 3072u;
-    static constexpr uint32_t kPayloadBytes     = 3328u;
+    static constexpr uint32_t kHeaderBytes      = 512u; // 32 x 16B [d, scales, qh[8]] -> 1x 128-bit load/tile!
+    static constexpr uint32_t kQsOffset         = 512u;
+    static constexpr uint32_t kSignsOffset      = 512u + 2048u;
+    static constexpr uint32_t kPayloadBytes     = 3072u;
     static constexpr uint32_t kTileBytes        = 3584u;
     static constexpr uint32_t kLutBytes         = sizeof(iq_dev::kDevGridIq3S) * 2u; // 4 KiB pre-decoded Half2 (0 extra LDS!)
     static constexpr bool     kSupportsGfx12Fp8 = true;
@@ -23,6 +22,7 @@ struct TraitIQ3S {
     struct TileHeader {
         float    d;
         uint32_t scales; // 8 x 4-bit scales packed in nibble order sb = 0..7
+        uint2    qh;     // 8 x 1-byte high grid bits (qh.x = sb 0..3, qh.y = sb 4..7)
     };
 
     struct Chunk32 {
@@ -39,29 +39,34 @@ struct TraitIQ3S {
         coop_load_lut_u8_to_f16_lds(lds_lut, iq_dev::kDevGridIq3S, sizeof(iq_dev::kDevGridIq3S), 0.03125f, tid, n_threads);
     }
 
-    __device__ static __forceinline__ TileHeader load_header(
-        const uint8_t* __restrict__ tile_ptr,
-        uint32_t lane) {
-        const uint2 raw = reinterpret_cast<const uint2*>(tile_ptr)[lane];
+    __device__ static __forceinline__ TileHeader unpack_header(const uint4& raw) {
         TileHeader h{};
         __builtin_memcpy(&h.d, &raw.x, sizeof(float));
         h.scales = raw.y;
+        h.qh     = make_uint2(raw.z, raw.w);
         return h;
+    }
+
+    __device__ static __forceinline__ TileHeader load_header(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return unpack_header(reinterpret_cast<const uint4*>(tile_ptr)[lane]);
     }
 
     __device__ static __forceinline__ TileHeader load_header_nt(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
-        const uint2 raw = load_u2_nt_dev(reinterpret_cast<const uint2*>(tile_ptr) + lane);
-        TileHeader h{};
-        __builtin_memcpy(&h.d, &raw.x, sizeof(float));
-        h.scales = raw.y;
-        return h;
+        return unpack_header(load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr) + lane));
     }
 
     __device__ static __forceinline__ float get_sb_db(const TileHeader& h, uint32_t sb) {
         const uint32_t sc4 = (h.scales >> (4u * sb)) & 0x0Fu;
         return h.d * static_cast<float>(1u + 2u * sc4);
+    }
+
+    __device__ static __forceinline__ uint32_t get_sb_qhb(const TileHeader& h, uint32_t sb) {
+        const uint32_t w = (sb < 4u) ? h.qh.x : h.qh.y;
+        return (w >> ((sb & 3u) * 8u)) & 0xFFu;
     }
 
     __device__ static __forceinline__ Chunk32 load_chunk32(
@@ -73,7 +78,7 @@ struct TraitIQ3S {
         const uint32_t idx = sb * 32u + lane;
         c.qs    = reinterpret_cast<const uint2*>(tile_ptr + kQsOffset)[idx];
         c.signs = reinterpret_cast<const uint32_t*>(tile_ptr + kSignsOffset)[idx];
-        c.qhb   = static_cast<uint32_t>(tile_ptr[kQhOffset + idx]);
+        c.qhb   = get_sb_qhb(h, sb);
         c.db    = get_sb_db(h, sb);
         return c;
     }
@@ -87,8 +92,7 @@ struct TraitIQ3S {
         const uint32_t idx = sb * 32u + lane;
         c.qs    = load_u2_nt_dev(reinterpret_cast<const uint2*>(tile_ptr + kQsOffset) + idx);
         c.signs = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr + kSignsOffset) + idx);
-        // kQhOffset is only 256 B/tile (2 L1 cache lines across all 8 sub-blocks): keep cached in L1!
-        c.qhb   = static_cast<uint32_t>(tile_ptr[kQhOffset + idx]);
+        c.qhb   = get_sb_qhb(h, sb);
         c.db    = get_sb_db(h, sb);
         return c;
     }
@@ -124,14 +128,28 @@ struct TraitIQ3S {
         uint32_t half_idx,
         _Float16 out[16]) {
         const uint32_t qpair = (half_idx == 0u) ? c.qs.x : c.qs.y;
-        const uint32_t l0    = half_idx * 2u;
-        const uint32_t l1    = l0 + 1u;
-        const uint32_t i00   = (qpair & 0xFFu) | (((c.qhb >> (2u * l0)) & 1u) << 8u);
-        const uint32_t i01   = ((qpair >> 8u) & 0xFFu) | (((c.qhb >> (2u * l0 + 1u)) & 1u) << 8u);
-        const uint32_t i10   = ((qpair >> 16u) & 0xFFu) | (((c.qhb >> (2u * l1)) & 1u) << 8u);
-        const uint32_t i11   = ((qpair >> 24u) & 0xFFu) | (((c.qhb >> (2u * l1 + 1u)) & 1u) << 8u);
-        decode_8_f16(i00, i01, (c.signs >> (8u * l0)) & 0xFFu, c.db, out);
-        decode_8_f16(i10, i11, (c.signs >> (8u * l1)) & 0xFFu, c.db, out + 8u);
+        const uint32_t qh4   = c.qhb >> (half_idx * 4u);
+        const uint32_t s16   = c.signs >> (half_idx * 16u);
+        const uint32_t i00   = (qpair & 0xFFu) | ((qh4 & 1u) << 8u);
+        const uint32_t i01   = ((qpair >> 8u) & 0xFFu) | ((qh4 & 2u) << 7u);
+        const uint32_t i10   = ((qpair >> 16u) & 0xFFu) | ((qh4 & 4u) << 6u);
+        const uint32_t i11   = ((qpair >> 24u) & 0xFFu) | ((qh4 & 8u) << 5u);
+        // Issue all 4 L0-cached codebook loads back-to-back before sign/scale decode!
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+        const uint2 g00 = iq_dev::kDevGridIq3SF16[i00];
+        const uint2 g01 = iq_dev::kDevGridIq3SF16[i01];
+        const uint2 g10 = iq_dev::kDevGridIq3SF16[i10];
+        const uint2 g11 = iq_dev::kDevGridIq3SF16[i11];
+        decode_half2_quad_signed_unit_f16(make_uint4(g00.x, g00.y, g01.x, g01.y), s16 & 0xFFu, c.db, out);
+        decode_half2_quad_signed_unit_f16(make_uint4(g10.x, g10.y, g11.x, g11.y), (s16 >> 8u) & 0xFFu, c.db, out + 8u);
+#else
+        const uint32_t g00 = iq_dev::kDevGridIq3S[i00];
+        const uint32_t g01 = iq_dev::kDevGridIq3S[i01];
+        const uint32_t g10 = iq_dev::kDevGridIq3S[i10];
+        const uint32_t g11 = iq_dev::kDevGridIq3S[i11];
+        decode_grid8_signed_f16(g00, g01, s16 & 0xFFu, c.db, out);
+        decode_grid8_signed_f16(g10, g11, (s16 >> 8u) & 0xFFu, c.db, out + 8u);
+#endif
     }
 
     __device__ static __forceinline__ void decode_half16_f16_lds(
@@ -152,10 +170,8 @@ struct TraitIQ3S {
         const uint2 g01 = lut_u2[i01];
         const uint2 g10 = lut_u2[i10];
         const uint2 g11 = lut_u2[i11];
-        decode_half2_pair_signed_f16(g00, s16 & 0x0Fu,        c.db, out);
-        decode_half2_pair_signed_f16(g01, (s16 >> 4u) & 0x0Fu, c.db, out + 4u);
-        decode_half2_pair_signed_f16(g10, (s16 >> 8u) & 0x0Fu, c.db, out + 8u);
-        decode_half2_pair_signed_f16(g11, (s16 >> 12u) & 0x0Fu, c.db, out + 12u);
+        decode_half2_quad_signed_f16(make_uint4(g00.x, g00.y, g01.x, g01.y), s16 & 0xFFu, c.db, out);
+        decode_half2_quad_signed_f16(make_uint4(g10.x, g10.y, g11.x, g11.y), (s16 >> 8u) & 0xFFu, c.db, out + 8u);
     }
 
     __device__ static __forceinline__ void decode_16_f16(
@@ -200,7 +216,6 @@ struct TraitIQ3S {
         const TileHeader h = load_header_nt(tile_ptr, lane);
         const auto* qs_slab    = reinterpret_cast<const uint2*>(tile_ptr + kQsOffset);
         const auto* signs_slab = reinterpret_cast<const uint32_t*>(tile_ptr + kSignsOffset);
-        const auto* qh_slab    = tile_ptr + kQhOffset;
         const auto* lut_u2     = reinterpret_cast<const uint2*>(lds_lut);
         float acc = 0.0f;
         #pragma unroll 1
@@ -208,7 +223,7 @@ struct TraitIQ3S {
             const uint32_t idx   = sb * 32u + lane;
             const uint2    qs    = load_u2_nt_dev(qs_slab + idx);
             const uint32_t signs = load_u32_nt_dev(signs_slab + idx);
-            const uint32_t qhb   = static_cast<uint32_t>(load_u8_nt_dev(qh_slab + idx));
+            const uint32_t qhb   = get_sb_qhb(h, sb);
             const float    db    = get_sb_db(h, sb);
             const uint32_t qp[2] = {qs.x, qs.y};
             float sum_qx = 0.0f;
@@ -245,14 +260,13 @@ struct TraitIQ3S {
         const TileHeader h = load_header_nt(tile_ptr, lane);
         const auto* qs_slab    = reinterpret_cast<const uint2*>(tile_ptr + kQsOffset);
         const auto* signs_slab = reinterpret_cast<const uint32_t*>(tile_ptr + kSignsOffset);
-        const auto* qh_slab    = tile_ptr + kQhOffset;
         float acc = 0.0f;
         #pragma unroll 1
         for (uint32_t sb = 0u; sb < 8u; ++sb) {
             const uint32_t idx   = sb * 32u + lane;
             const uint2    qs    = load_u2_nt_dev(qs_slab + idx);
             const uint32_t signs = load_u32_nt_dev(signs_slab + idx);
-            const uint32_t qhb   = static_cast<uint32_t>(load_u8_nt_dev(qh_slab + idx));
+            const uint32_t qhb   = get_sb_qhb(h, sb);
             const float    db    = get_sb_db(h, sb);
             const uint32_t qp[2] = {qs.x, qs.y};
             float sum_qx = 0.0f;
@@ -281,26 +295,23 @@ struct TraitIQ3S {
     }
 
     // RDNA 4 (gfx12) software-pipelined OCP FP8 E4M3FN prefill WMMA interface
-    using RawHdrFp8 = uint2;
+    using RawHdrFp8 = uint4;
     struct Raw16Fp8 {
         uint32_t qpair;
         uint32_t signs;
-        uint32_t qhb;
     };
 
     __device__ static __forceinline__ RawHdrFp8 prefetch_raw_hdr_fp8(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
-        return reinterpret_cast<const uint2*>(tile_ptr)[lane];
+        return reinterpret_cast<const uint4*>(tile_ptr)[lane];
     }
 
     __device__ static __forceinline__ TileHeader unpack_hdr_fp8(
         const RawHdrFp8& raw,
         float w_scale) {
-        TileHeader h{};
-        __builtin_memcpy(&h.d, &raw.x, sizeof(float));
-        h.d     *= w_scale;
-        h.scales = raw.y;
+        TileHeader h = unpack_header(raw);
+        h.d *= w_scale;
         return h;
     }
 
@@ -314,7 +325,6 @@ struct TraitIQ3S {
         Raw16Fp8 r{};
         r.qpair = reinterpret_cast<const uint32_t*>(tile_ptr + kQsOffset)[idx * 2u + half_idx];
         r.signs = reinterpret_cast<const uint32_t*>(tile_ptr + kSignsOffset)[idx];
-        r.qhb   = static_cast<uint32_t>(tile_ptr[kQhOffset + idx]);
         return r;
     }
 
@@ -327,16 +337,24 @@ struct TraitIQ3S {
         const uint32_t sb       = chunk16 >> 1u;
         const uint32_t half_idx = chunk16 & 1u;
         const float    db       = get_sb_db(h, sb);
+        const uint32_t qhb      = get_sb_qhb(h, sb);
         const uint32_t l0       = half_idx * 2u;
         const uint32_t l1       = l0 + 1u;
-        const uint32_t i00      = (raw.qpair & 0xFFu) | (((raw.qhb >> (2u * l0)) & 1u) << 8u);
-        const uint32_t i01      = ((raw.qpair >> 8u) & 0xFFu) | (((raw.qhb >> (2u * l0 + 1u)) & 1u) << 8u);
-        const uint32_t i10      = ((raw.qpair >> 16u) & 0xFFu) | (((raw.qhb >> (2u * l1)) & 1u) << 8u);
-        const uint32_t i11      = ((raw.qpair >> 24u) & 0xFFu) | (((raw.qhb >> (2u * l1 + 1u)) & 1u) << 8u);
-        _Float16 h16[16];
-        decode_8_f16(i00, i01, (raw.signs >> (8u * l0)) & 0xFFu, db, h16);
-        decode_8_f16(i10, i11, (raw.signs >> (8u * l1)) & 0xFFu, db, h16 + 8u);
-        return pack_f16_16_to_fp8_gfx12(h16);
+        const uint32_t i00      = (raw.qpair & 0xFFu) | (((qhb >> (2u * l0)) & 1u) << 8u);
+        const uint32_t i01      = ((raw.qpair >> 8u) & 0xFFu) | (((qhb >> (2u * l0 + 1u)) & 1u) << 8u);
+        const uint32_t i10      = ((raw.qpair >> 16u) & 0xFFu) | (((qhb >> (2u * l1)) & 1u) << 8u);
+        const uint32_t i11      = ((raw.qpair >> 24u) & 0xFFu) | (((qhb >> (2u * l1 + 1u)) & 1u) << 8u);
+        const uint32_t g00      = iq_dev::kDevGridIq3S[i00];
+        const uint32_t g01      = iq_dev::kDevGridIq3S[i01];
+        const uint32_t g10      = iq_dev::kDevGridIq3S[i10];
+        const uint32_t g11      = iq_dev::kDevGridIq3S[i11];
+        const uint32_t s0       = (raw.signs >> (8u * l0)) & 0xFFu;
+        const uint32_t s1       = (raw.signs >> (8u * l1)) & 0xFFu;
+        return make_uint4(
+            decode_grid4_signed_fp8_gfx12(g00, s0 & 0x0Fu, db),
+            decode_grid4_signed_fp8_gfx12(g01, s0 >> 4u,   db),
+            decode_grid4_signed_fp8_gfx12(g10, s1 & 0x0Fu, db),
+            decode_grid4_signed_fp8_gfx12(g11, s1 >> 4u,   db));
 #else
         (void)raw; (void)h; (void)chunk16;
         return make_uint4(0u, 0u, 0u, 0u);

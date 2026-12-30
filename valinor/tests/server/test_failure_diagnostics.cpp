@@ -101,13 +101,13 @@ struct SubprocessResult {
     std::string stderr_text;
 };
 
-SubprocessResult run_server_cli(
+SubprocessResult run_cli_binary(
+    const std::string& bin_path,
     const std::filesystem::path& tmp_dir,
     const std::string& tag,
     const std::string& quoted_args) {
     const std::filesystem::path out_file = tmp_dir / (tag + ".stdout.txt");
     const std::filesystem::path err_file = tmp_dir / (tag + ".stderr.txt");
-    const std::string bin_path(VALINOR_SERVER_BIN_PATH);
 
     std::string cmd;
 #if defined(_WIN32)
@@ -126,6 +126,13 @@ SubprocessResult run_server_cli(
 #endif
     res.stderr_text = read_text_file(err_file);
     return res;
+}
+
+SubprocessResult run_server_cli(
+    const std::filesystem::path& tmp_dir,
+    const std::string& tag,
+    const std::string& quoted_args) {
+    return run_cli_binary(std::string(VALINOR_SERVER_BIN_PATH), tmp_dir, tag, quoted_args);
 }
 #endif
 
@@ -1256,3 +1263,21 @@ TEST_CASE("SEH Win32 Exception Name Lookup Helper") {
     CHECK(core::format_win32_exception_name(0xC0000409u) == "STATUS_STACK_BUFFER_OVERRUN");
     CHECK(core::format_win32_exception_name(0xDEADBEEFu) == "UNKNOWN_EXCEPTION");
 }
+
+#if defined(VALINOR_ENGINE_BIN_PATH)
+TEST_CASE("Round 1 F-DIAG-02: valinor-engine invalid numeric CLI flags exit cleanly with code 2 (never terminate)") {
+    const auto tmp = make_temp_dir("f_diag_02_engine_cli");
+    const std::string bin(VALINOR_ENGINE_BIN_PATH);
+    for (const auto& [tag, args] : std::vector<std::pair<std::string, std::string>>{
+             {"bad_ctx", "--ctx-size abc"},
+             {"overflow_tp", "--tp 99999999999999999999"},
+             {"bad_temp", "--temp notanumber"},
+         }) {
+        const auto r = run_cli_binary(bin, tmp, tag, args);
+        CHECK_MESSAGE(r.exit_code == 2, "tag=" << tag << " stderr=" << r.stderr_text);
+        assert_actionable_diagnostic_line(r.stderr_text, "[valinor-engine] ERROR [cli]");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+}
+#endif

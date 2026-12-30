@@ -324,7 +324,7 @@ core::Status TpWorld::allreduce_sum_fp32(
                         hipMemcpyDeviceToDevice,
                         streams_[r].native_handle());
                     if (err != hipSuccess) {
-                        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                        return hip_error_status(err, "TpWorld::allreduce_sum_f32: hipMemcpyAsync D2D", streams_[r].device_id());
                     }
                     return core::Status::Ok();
                 }); !st.ok()) {
@@ -353,7 +353,7 @@ core::Status TpWorld::allreduce_sum_fp32(
                         hipMemcpyDeviceToHost,
                         streams_[r].native_handle());
                     if (err != hipSuccess) {
-                        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                        return hip_error_status(err, "TpWorld::allreduce_sum_f32: hipMemcpyAsync D2H", streams_[r].device_id());
                     }
                     return streams_[r].synchronize();
                 }); !st.ok()) {
@@ -381,7 +381,7 @@ core::Status TpWorld::allreduce_sum_fp32(
                         hipMemcpyHostToDevice,
                         streams_[r].native_handle());
                     if (err != hipSuccess) {
-                        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                        return hip_error_status(err, "TpWorld::allreduce_sum_f32: hipMemcpyAsync H2D", streams_[r].device_id());
                     }
                     return streams_[r].synchronize();
                 }); !st.ok()) {
@@ -505,7 +505,7 @@ core::Status TpWorld::allreduce_sum_fp16(
                         hipMemcpyDeviceToDevice,
                         streams_[r].native_handle());
                     if (err != hipSuccess) {
-                        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                        return hip_error_status(err, "TpWorld::allreduce_sum_f32: hipMemcpyAsync D2D", streams_[r].device_id());
                     }
                     return core::Status::Ok();
                 }); !st.ok()) {
@@ -532,7 +532,7 @@ core::Status TpWorld::allreduce_sum_fp16(
                         hipMemcpyDeviceToHost,
                         streams_[r].native_handle());
                     if (err != hipSuccess) {
-                        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                        return hip_error_status(err, "TpWorld::allreduce_sum_f32: hipMemcpyAsync D2H", streams_[r].device_id());
                     }
                     return streams_[r].synchronize();
                 }); !st.ok()) {
@@ -560,7 +560,7 @@ core::Status TpWorld::allreduce_sum_fp16(
                         hipMemcpyHostToDevice,
                         streams_[r].native_handle());
                     if (err != hipSuccess) {
-                        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                        return hip_error_status(err, "TpWorld::allreduce_sum_f32: hipMemcpyAsync H2D", streams_[r].device_id());
                     }
                     return streams_[r].synchronize();
                 }); !st.ok()) {
@@ -721,7 +721,7 @@ core::Status TpWorld::allreduce_sum_q8(
                         hipMemcpyDeviceToHost,
                         streams_[r].native_handle());
                     if (err != hipSuccess) {
-                        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                        return hip_error_status(err, "TpWorld::allreduce_sum_f32: hipMemcpyAsync D2H", streams_[r].device_id());
                     }
                     return streams_[r].synchronize();
                 }); !st.ok()) {
@@ -751,7 +751,7 @@ core::Status TpWorld::allreduce_sum_q8(
                         hipMemcpyHostToDevice,
                         streams_[r].native_handle());
                     if (err != hipSuccess) {
-                        return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
+                        return hip_error_status(err, "TpWorld::allreduce_sum_f32: hipMemcpyAsync H2D", streams_[r].device_id());
                     }
                     return streams_[r].synchronize();
                 }); !st.ok()) {

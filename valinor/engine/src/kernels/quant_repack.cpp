@@ -1040,18 +1040,18 @@ void repack_row_into_tile_iq3_xxs(const uint8_t* blk, uint8_t* tile, uint32_t la
 }
 
 void repack_row_into_tile_iq3_s(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
-    // Header (256B): 32 x 8B [float d (4B), scales[4] (4B)]
-    // Payload (3328B @ 256): qs[8][32]x8B (2048B) + signs[8][32]x4B (1024B) + qh[8][32]x1B (256B)
+    // Header (512B): 32 x 16B [float d (4B), scales[4] (4B), qh[8] (8B)] — single 128-bit load per tile!
+    // Payload (3072B @ 512): qs[8][32]x8B (2048B) + signs[8][32]x4B (1024B)
     const float d = f16_to_f32(read_le16(blk));
-    write_le32(tile + lane * 8u, std::bit_cast<uint32_t>(d));
-    std::memcpy(tile + lane * 8u + 4u, blk + 106u, 4u);
-    uint8_t* qs_slab    = tile + 256u;
-    uint8_t* signs_slab = tile + 256u + 2048u;
-    uint8_t* qh_slab    = tile + 256u + 3072u;
+    uint8_t* hdr = tile + lane * 16u;
+    write_le32(hdr, std::bit_cast<uint32_t>(d));
+    std::memcpy(hdr + 4u, blk + 106u, 4u);
+    std::memcpy(hdr + 8u, blk + 66u, 8u);
+    uint8_t* qs_slab    = tile + 512u;
+    uint8_t* signs_slab = tile + 512u + 2048u;
     for (uint32_t sb = 0; sb < 8u; ++sb) {
         std::memcpy(qs_slab + (sb * 32u + lane) * 8u, blk + 2u + sb * 8u, 8u);
         std::memcpy(signs_slab + (sb * 32u + lane) * 4u, blk + 74u + sb * 4u, 4u);
-        qh_slab[sb * 32u + lane] = blk[66u + sb];
     }
 }
 
@@ -1131,11 +1131,12 @@ void repack_row_into_tile_iq4_k(const uint8_t* blk, uint8_t* tile, uint32_t lane
 }
 
 void repack_row_into_tile_iq4_ks(const uint8_t* blk, uint8_t* tile, uint32_t lane) noexcept {
-    // Header (384B): 32 x float32 d (128B) + 32 x 8B scales (256B)
-    // Payload (4096B @ 384): 8 sub-blocks x 32 lanes x 16B (linear-K nibbles)
-    std::memcpy(tile + lane * 4u, blk + 0u, 4u);
-    std::memcpy(tile + 128u + lane * 8u, blk + 4u, 8u);
-    uint8_t* payload = tile + 384u;
+    // Header (512B): 32 x 16B [d_f32 (4B), scales[8] (8B), pad (4B)] -> 256B-aligned tiles!
+    // Payload (4096B @ 512): 8 sub-blocks x 32 lanes x 16B (linear-K nibbles)
+    uint8_t* hdr = tile + lane * 16u;
+    std::memcpy(hdr, blk, 12u);
+    std::memset(hdr + 12u, 0, 4u);
+    uint8_t* payload = tile + 512u;
     for (uint32_t sb = 0; sb < 8u; ++sb) {
         pack_split32_nibbles_linear(blk + 12u + sb * 16u, payload + (sb * 32u + lane) * 16u);
     }
@@ -2400,17 +2401,18 @@ core::Status dequantize_tile32x256_row_f32(
                 break;
             }
             case QuantId::IQ3_S: {
-                const float    d          = std::bit_cast<float>(read_le32(tile + lane * 8u));
-                const uint8_t* scales     = tile + lane * 8u + 4u;
-                const uint8_t* qs_slab    = tile + 256u;
-                const uint8_t* signs_slab = tile + 256u + 2048u;
-                const uint8_t* qh_slab    = tile + 256u + 3072u;
+                const uint8_t* hdr        = tile + lane * 16u;
+                const float    d          = std::bit_cast<float>(read_le32(hdr));
+                const uint8_t* scales     = hdr + 4u;
+                const uint8_t* qh         = hdr + 8u;
+                const uint8_t* qs_slab    = tile + 512u;
+                const uint8_t* signs_slab = tile + 512u + 2048u;
                 for (uint32_t sb = 0; sb < 8u; ++sb) {
                     const uint32_t sc4  = ((sb & 1u) == 0u) ? (scales[sb >> 1u] & 0x0Fu) : (scales[sb >> 1u] >> 4u);
                     const float    db   = d * static_cast<float>(1u + 2u * sc4);
                     const uint8_t* qs   = qs_slab + (sb * 32u + lane) * 8u;
                     const uint8_t* sg   = signs_slab + (sb * 32u + lane) * 4u;
-                    const uint32_t qh_b = qh_slab[sb * 32u + lane];
+                    const uint32_t qh_b = qh[sb];
                     for (uint32_t l = 0; l < 4u; ++l) {
                         const uint32_t idx1 = static_cast<uint32_t>(qs[2u * l]) |
                                               (((qh_b >> (2u * l)) & 1u) << 8u);
@@ -2582,9 +2584,10 @@ core::Status dequantize_tile32x256_row_f32(
                 break;
             }
             case QuantId::IQ4_KS: {
-                const float    d       = std::bit_cast<float>(read_le32(tile + lane * 4u));
-                const uint8_t* scales  = tile + 128u + lane * 8u;
-                const uint8_t* payload = tile + 384u;
+                const uint8_t* hdr     = tile + lane * 16u;
+                const float    d       = std::bit_cast<float>(read_le32(hdr));
+                const uint8_t* scales  = hdr + 4u;
+                const uint8_t* payload = tile + 512u;
                 for (uint32_t sb = 0; sb < 8u; ++sb) {
                     const uint8_t  scb = scales[sb];
                     const int8_t*  lut = (scb & 1u) ? (iq_tables::kValuesIq4K + 16) : iq_tables::kValuesIq4K;
@@ -3135,8 +3138,9 @@ float compute_tile32x256_fp8_w_scale(
                         repacked_bytes.data() +
                         (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
                     for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
-                        const float    d      = std::fabs(std::bit_cast<float>(read_le32(tile + lane * 8u)));
-                        const uint8_t* scales = tile + lane * 8u + 4u;
+                        const uint8_t* hdr    = tile + lane * 16u;
+                        const float    d      = std::fabs(std::bit_cast<float>(read_le32(hdr)));
+                        const uint8_t* scales = hdr + 4u;
                         uint32_t       max_sc = 0u;
                         for (uint32_t i = 0u; i < 4u; ++i) {
                             max_sc = std::max(max_sc, std::max<uint32_t>(scales[i] & 0x0Fu, scales[i] >> 4u));
@@ -3255,8 +3259,9 @@ float compute_tile32x256_fp8_w_scale(
                         repacked_bytes.data() +
                         (static_cast<size_t>(rt) * n_col_tiles + ct) * tile_bytes;
                     for (uint32_t lane = 0u; lane < valid_lanes; ++lane) {
-                        const float    d      = std::fabs(std::bit_cast<float>(read_le32(tile + lane * 4u)));
-                        const uint8_t* scales = tile + 128u + lane * 8u;
+                        const uint8_t* hdr    = tile + lane * 16u;
+                        const float    d      = std::fabs(std::bit_cast<float>(read_le32(hdr)));
+                        const uint8_t* scales = hdr + 4u;
                         for (uint32_t sb = 0u; sb < 8u; ++sb) {
                             const int32_t ls = static_cast<int32_t>(scales[sb] & 254u) - 127;
                             max_abs = std::max(max_abs, d * std::fabs(static_cast<float>(ls)) * 127.0f);

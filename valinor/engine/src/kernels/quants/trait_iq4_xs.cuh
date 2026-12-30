@@ -1,5 +1,6 @@
 #pragma once
 
+#define VALINOR_NEED_IQ4NL_LUT
 #include "iq_tables_dev.cuh"
 #include "kernels/wmma_adapter.cuh"
 #include "valinor/engine/kernels/weight_tensor.hpp"
@@ -12,8 +13,9 @@ struct TraitIQ4XS {
     static constexpr QuantId  kQuantId          = QuantId::IQ4_XS;
     static constexpr uint32_t kHeaderBytes      = 256u;
     static constexpr uint32_t kPayloadBytes     = 4096u;
-    static constexpr uint32_t kTileBytes        = 4352u;
-    static constexpr bool     kSupportsGfx12Fp8 = true;
+    static constexpr uint32_t kTileBytes          = 4352u;
+    static constexpr bool     kSupportsGfx12Fp8   = true;
+    static constexpr bool     kPrefer4wSwigluGfx11 = true;
 
     struct TileHeader {
         float    d;

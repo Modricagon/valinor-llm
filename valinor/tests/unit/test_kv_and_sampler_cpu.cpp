@@ -265,9 +265,9 @@ TEST_CASE("Kernels Planning: split-KV selector, VTopK block selector, compact no
     CHECK(select_paged_attention_splits(0u, 32u, 128u, 4096u) == 1u);
     CHECK(select_paged_attention_splits(17u, 32u, 128u, 4096u) == 1u); // Prefill always 1
     CHECK(select_paged_attention_splits(1u, 32u, 128u, 128u) == 1u);   // Short KV
-    // WMMA decode (T in [8, 16], D in {64, 128}): smooth power-of-2 Split-KV scaling (Issue #7c)
-    //   <= 1024 KV (incl. SWA window=1024): 1 split (dsplit, zero merge overhead)
-    //   2048 -> 8, 4096 -> 16, >= 8192 -> 32 splits (saturates 64-128+ CUs via GQA-4)
+    // WMMA decode (T in [8, 16], D in {64, 128}): smooth Split-KV scaling
+    //   <= 1024 KV (64 blocks): 1 split (dsplit, zero merge overhead)
+    //   >= 2048 KV (incl. 2048 SWA!): pipelined gqa8 with WGP-aligned exact wave multiples when wgp_count > 0
     CHECK(select_paged_attention_splits(16u, 32u, 128u, 512u) == 1u);
     CHECK(select_paged_attention_splits(16u, 32u, 128u, 1024u) == 1u);
     CHECK(select_paged_attention_splits(16u, 32u, 128u, 2048u) == 8u);
@@ -275,15 +275,33 @@ TEST_CASE("Kernels Planning: split-KV selector, VTopK block selector, compact no
     CHECK(select_paged_attention_splits(16u, 32u, 128u, 8192u) == 32u);
     CHECK(select_paged_attention_splits(16u, 32u, 128u, 32768u) == 32u);
     CHECK(select_paged_attention_splits(16u, 32u, 128u, 49152u) == 32u);
-    // TP=2 shard (n_head_q = 16 -> 4 GQA-4 groups) and T=8 / D=64 also scale smoothly!
+    // TP=2 shard (n_head_q = 16) and T=8 / D=64 also scale smoothly!
     CHECK(select_paged_attention_splits(16u, 16u, 128u, 1024u) == 1u);
     CHECK(select_paged_attention_splits(16u, 16u, 128u, 2048u) == 8u);
     CHECK(select_paged_attention_splits(16u, 16u, 128u, 4096u) == 16u);
     CHECK(select_paged_attention_splits(16u, 16u, 128u, 32768u) == 32u);
+    // WGP-aligned exact wave multiples (CAT3-BLOCKER-3 / CAT5-B2):
+    //   - SWA 2048 (128 blocks) -> pipelined gqa8 (1 exact wave; TP=2 clamped to 32 splits = 4 blocks/split!)
+    //   - Full-Attn 32K (42-WGP RX 7900 XT): 1x -> 21 splits (84 WGs = 1.00 wave), TP=2 -> 42 splits (84 WGs = 1.00 wave!)
+    //   - Full-Attn 32K (32-WGP RX 9070 XT): 1x -> 32 splits (128 WGs = 2.00 waves), TP=2 -> 32 splits (64 WGs = 1.00 wave!)
+    //   - Full-Attn 32K (48-WGP RX 7900 XTX): 1x -> 24 splits (96 WGs = 1.00 wave), TP=2 -> 48 splits (96 WGs = 1.00 wave!)
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 2048u,  0u, 42u) == 21u);
+    CHECK(select_paged_attention_splits(16u, 16u, 128u, 2048u,  0u, 42u) == 32u);
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 2048u,  0u, 32u) == 16u);
+    CHECK(select_paged_attention_splits(16u, 16u, 128u, 2048u,  0u, 32u) == 32u);
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 32768u, 0u, 42u) == 21u);
+    CHECK(select_paged_attention_splits(16u, 16u, 128u, 32768u, 0u, 42u) == 42u);
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 32768u, 0u, 32u) == 32u);
+    CHECK(select_paged_attention_splits(16u, 16u, 128u, 32768u, 0u, 32u) == 32u);
+    CHECK(select_paged_attention_splits(16u, 32u, 128u, 32768u, 0u, 48u) == 24u);
+    CHECK(select_paged_attention_splits(16u, 16u, 128u, 32768u, 0u, 48u) == 48u);
+    CHECK(select_paged_attention_splits(16u, 16u, 128u, 32768u, 42u, 42u) == 42u);
     CHECK(select_paged_attention_splits(8u,  32u, 64u,  4096u) == 16u);
     CHECK(select_paged_attention_splits(16u, 32u, 128u, 4096u, 1u) == 1u); // Override honored
     CHECK(paged_attention_required_scratch_bytes(16u, 32u, 128u, 1024u) == 0u);
+    CHECK(paged_attention_required_scratch_bytes(16u, 32u, 128u, 2048u) > 0u);
     CHECK(paged_attention_required_scratch_bytes(16u, 32u, 128u, 32768u) > 0u);
+    CHECK(paged_attention_required_scratch_bytes(16u, 16u, 128u, 32768u, 0u, 42u) > 0u);
     // T=1 non-speculative decode remains unchanged
     CHECK(select_paged_attention_splits(1u, 32u, 128u, 3584u) == 8u);
     CHECK(select_paged_attention_splits(1u, 32u, 128u, 3584u, 6u) == 6u);

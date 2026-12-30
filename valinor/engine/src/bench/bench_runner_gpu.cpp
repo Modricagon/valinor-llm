@@ -1771,9 +1771,7 @@ core::Result<ShapeBenchReport> run_shape_aliasing_bench(const ShapeBenchConfig& 
 
     hipDeviceProp_t prop{};
     if (const hipError_t herr = hipGetDeviceProperties(&prop, dev_id); herr != hipSuccess) {
-        return core::Status::Error(
-            core::ErrorCode::InternalError,
-            std::string("run_shape_aliasing_bench: hipGetDeviceProperties failed: ") + hipGetErrorString(herr));
+        return runtime::hip_error_status(herr, "run_shape_aliasing_bench: hipGetDeviceProperties", dev_id);
     }
 
     const std::vector<ShapeBenchSpec> specs = cfg.shapes.empty() ? default_shape_aliasing_specs() : cfg.shapes;

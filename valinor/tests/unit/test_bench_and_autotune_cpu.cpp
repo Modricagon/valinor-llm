@@ -1777,3 +1777,56 @@ TEST_CASE("WP-H3/H4 CPU: QuantBench Gates A/B/C, LongCtx Scaling & Slice Rooflin
     REQUIRE(sbr_j.at("cells").size() == 1u);
     CHECK(sbr_j.at("cells")[0].at("tile_pow2").get<bool>());
 }
+
+TEST_CASE("Round 1 CAT3-LOW-10 & CAT3-HIGH-4: QuantBench Gate A 4-decimal formatting and FP8 Gate C enforcement") {
+    QuantBenchReport r{};
+    QuantBenchRow q4k{};
+    q4k.quant_name          = "Q4_K";
+    q4k.compiled            = true;
+    q4k.is_native_float     = false;
+    q4k.bpw                 = 4.50;
+    q4k.swiglu.t16_ms       = 0.2000;
+    q4k.square.t16_ms       = 0.0430;
+    q4k.swiglu.t512_tflops  = 180.0;
+    q4k.square.t512_tflops  = 180.0;
+
+    QuantBenchRow iq4ks{};
+    iq4ks.quant_name         = "IQ4_KS";
+    iq4ks.compiled           = true;
+    iq4ks.is_native_float    = false;
+    iq4ks.bpw                = 4.38;
+    iq4ks.swiglu.t16_ms      = 0.2305; // > 1.10 * 0.2000 = 0.2200
+    iq4ks.square.t16_ms      = 0.0480; // > 1.10 * 0.0430 = 0.0473
+    iq4ks.swiglu.t512_tflops = 175.0;
+    iq4ks.square.t512_tflops = 175.0;
+
+    QuantBenchRow fp8{};
+    fp8.quant_name           = "FP8";
+    fp8.compiled             = true;
+    fp8.is_native_float      = true;
+    fp8.bpw                  = 8.00;
+    fp8.swiglu.t16_ms        = 0.3600;
+    fp8.square.t16_ms        = 0.0650;
+    fp8.swiglu.t512_tflops   = 134.0; // 74.4% < 75.0% -> must FAIL Gate C!
+    fp8.square.t512_tflops   = 134.0;
+
+    r.quants = {q4k, iq4ks, fp8};
+    evaluate_quant_bench_gates(r);
+    CHECK_FALSE(r.gates.gate_a_passed);
+    CHECK_FALSE(r.gates.gate_c_passed);
+    CHECK_FALSE(r.gates.all_passed);
+    REQUIRE(r.gates.gate_a_failures.size() == 2u);
+    CHECK(r.gates.gate_a_failures[0].find("0.2305 ms > 1.10x Q4_K (0.2200 ms; Q4_K=0.2000 ms)") != std::string::npos);
+    CHECK(r.gates.gate_a_failures[1].find("0.0480 ms > 1.10x Q4_K (0.0473 ms; Q4_K=0.0430 ms)") != std::string::npos);
+    REQUIRE(r.gates.gate_c_failures.size() == 1u);
+    CHECK(r.gates.gate_c_failures[0].find("FP8:") != std::string::npos);
+
+    // Passing FP8 (>= 75% Q4_K) + passing IQ4_KS clears all gates.
+    r.quants[1].swiglu.t16_ms     = 0.2150;
+    r.quants[1].square.t16_ms     = 0.0450;
+    r.quants[2].swiglu.t512_tflops = 165.0;
+    evaluate_quant_bench_gates(r);
+    CHECK(r.gates.gate_a_passed);
+    CHECK(r.gates.gate_c_passed);
+    CHECK(r.gates.all_passed);
+}

@@ -2421,7 +2421,7 @@ __global__ void k_paged_fa2_decode_wmma_gqa(
                                   (blk_kv0 >= tile_kv_start_hi) &&
                                   (blk_kv0 + 32u <= tile_kv_end_lo);
 
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__GFX11__)
         constexpr bool kUseFastCompactGqa = (HEAD_DIM == 128u);
 #else
         constexpr bool kUseFastCompactGqa = false;
@@ -3320,10 +3320,14 @@ __global__ void k_paged_fa2_decode_wmma_dsplit(
     constexpr uint32_t kNSub    = HEAD_DIM / 32u;
 
     __shared__ uint32_t tmask_lds[16];
+    __shared__ float    l_lds[16];
     __shared__ _Float16 vt_lds[HEAD_DIM][kPStride]; // 10.24 KiB
     __shared__ union {
         _Float16 k_lds[32][kQStride];               //  8.70 KiB
-        _Float16 p_lds[kFa2Waves][16][kPStride];    //  5.12 KiB (reuses k_lds after Barrier 2!)
+        struct {
+            _Float16 p_lds[16][kPStride];           //  1.28 KiB (shared across all 4 waves!)
+            float    alpha[16];                     //  0.06 KiB (per-token rescale factor!)
+        } soft;
     } kp_lds;
     __shared__ float s_part[kFa2Waves][16][33];     //  8.45 KiB (padded stride 33 -> 0 bank conflicts!)
 
@@ -3394,13 +3398,9 @@ __global__ void k_paged_fa2_decode_wmma_dsplit(
                                                  : n_kv_dyn);
 
     Float8 o_acc[2] = {wmma_zero_acc(), wmma_zero_acc()};
-    float  m_row[8];
-    float  l_row[8];
-    #pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        m_row[i] = -INFINITY;
-        l_row[i] = 0.0f;
-    }
+    const uint32_t i_base = wave_id * 2u; // Each of the 4 waves owns 4 of the 16 query tokens (4x faster softmax!)
+    float m_row[2] = {-INFINITY, -INFINITY};
+    float l_row[2] = {0.0f, 0.0f};
 
     const uint32_t kv_tok     = wmma_out_col(lane);
     const float    scale_log2 = scale * 1.44269504088896340736f;
@@ -3408,21 +3408,21 @@ __global__ void k_paged_fa2_decode_wmma_dsplit(
     const uint32_t local_t0   = (wave_id & 1u) * 8u;
     const uint32_t lds_t0     = wave_id * 8u;
 
-    // Hoist per-row mask & SWA bounds outside the KV block loop (zero per-block __popc / LDS tmask reads!)
-    uint32_t row_tm[8];
-    uint32_t row_r_start[8];
-    uint32_t row_r_end[8];
+    // Hoist per-row mask & SWA bounds for this wave's 4 owned query tokens (saves 18 VGPRs vs [8]!)
+    uint32_t row_tm[2];
+    uint32_t row_r_start[2];
+    uint32_t row_r_end[2];
     #pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        const uint32_t t       = wmma_out_row(lane, i);
+    for (uint32_t il = 0u; il < 2u; ++il) {
+        const uint32_t t       = wmma_out_row(lane, i_base + il);
         const uint32_t tm      = has_tree ? tmask_lds[t] : 0u;
         const uint32_t q_depth = (has_tree && tm != 0u) ? (static_cast<uint32_t>(__popc(tm)) - 1u) : t;
         const uint32_t q_pos   = q_base_dyn + q_depth;
-        row_tm[i]      = tm;
-        row_r_start[i] = (swa_window > 0u && q_pos >= swa_window) ? (q_pos - swa_window + 1u) : 0u;
-        row_r_end[i]   = (!has_tree && (causal_flag != 0u))
-                             ? ((q_pos + 1u < n_kv_dyn) ? (q_pos + 1u) : n_kv_dyn)
-                             : n_kv_dyn;
+        row_tm[il]      = tm;
+        row_r_start[il] = (swa_window > 0u && q_pos >= swa_window) ? (q_pos - swa_window + 1u) : 0u;
+        row_r_end[il]   = (!has_tree && (causal_flag != 0u))
+                              ? ((q_pos + 1u < n_kv_dyn) ? (q_pos + 1u) : n_kv_dyn)
+                              : n_kv_dyn;
     }
 
     for (uint32_t b = b_min; b < b_max; b += 2u) {
@@ -3676,75 +3676,73 @@ __global__ void k_paged_fa2_decode_wmma_dsplit(
         }
         lds_barrier(); // All waves finished reading kp_lds.k_lds AND writing s_part!
 
-        // 3. Fused 32-token online softmax -> per-wave kp_lds.p_lds[wave_id] (ZERO extra barrier!)
+        // 3. 4-wave split-token 32-token online softmax (each wave owns 4 of the 16 query tokens ->
+        //    4x fewer s_part LDS reads, 4x fewer DPP reductions, and 4x fewer 1/4-rate v_exp_f32!)
         if (both_interior) {
-            // 2x4 horizontally interleaved DPP reductions + back-to-back v_exp_f32 (hides 12-cycle trans latency!)
+            float s0[2], s1[2], mb[2];
             #pragma unroll
-            for (uint32_t g = 0u; g < 8u; g += 4u) {
-                float s0[4], s1[4], mb[4];
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    const uint32_t t = wmma_out_row(lane, g + j);
-                    s0[j] = ((s_part[0][t][kv_tok] + s_part[1][t][kv_tok]) +
-                             (s_part[2][t][kv_tok] + s_part[3][t][kv_tok])) * scale_log2;
-                    s1[j] = ((s_part[0][t][16u + kv_tok] + s_part[1][t][16u + kv_tok]) +
-                             (s_part[2][t][16u + kv_tok] + s_part[3][t][16u + kv_tok])) * scale_log2;
-                    mb[j] = fmaxf(s0[j], s1[j]);
-                }
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) { mb[j] = fmaxf(mb[j], fa2_dpp_f32<0xB1>(mb[j])); }
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) { mb[j] = fmaxf(mb[j], fa2_dpp_f32<0x4E>(mb[j])); }
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) { mb[j] = fmaxf(mb[j], fa2_dpp_f32<0x141>(mb[j])); }
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) { mb[j] = fmaxf(mb[j], fa2_dpp_f32<0x140>(mb[j])); }
+            for (uint32_t il = 0u; il < 2u; ++il) {
+                const uint32_t t = wmma_out_row(lane, i_base + il);
+                s0[il] = ((s_part[0][t][kv_tok] + s_part[1][t][kv_tok]) +
+                          (s_part[2][t][kv_tok] + s_part[3][t][kv_tok])) * scale_log2;
+                s1[il] = ((s_part[0][t][16u + kv_tok] + s_part[1][t][16u + kv_tok]) +
+                          (s_part[2][t][16u + kv_tok] + s_part[3][t][16u + kv_tok])) * scale_log2;
+                mb[il] = fmaxf(s0[il], s1[il]);
+            }
+            #pragma unroll
+            for (uint32_t il = 0u; il < 2u; ++il) { mb[il] = fmaxf(mb[il], fa2_dpp_f32<0xB1>(mb[il])); }
+            #pragma unroll
+            for (uint32_t il = 0u; il < 2u; ++il) { mb[il] = fmaxf(mb[il], fa2_dpp_f32<0x4E>(mb[il])); }
+            #pragma unroll
+            for (uint32_t il = 0u; il < 2u; ++il) { mb[il] = fmaxf(mb[il], fa2_dpp_f32<0x141>(mb[il])); }
+            #pragma unroll
+            for (uint32_t il = 0u; il < 2u; ++il) { mb[il] = fmaxf(mb[il], fa2_dpp_f32<0x140>(mb[il])); }
 
-                const bool any_upd = (mb[0] > m_row[g + 0u]) || (mb[1] > m_row[g + 1u]) ||
-                                     (mb[2] > m_row[g + 2u]) || (mb[3] > m_row[g + 3u]);
-                if (__any(any_upd)) {
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 4u; ++j) {
-                        const float m_new = fmaxf(m_row[g + j], mb[j]);
-                        const float alpha = (l_row[g + j] > 0.0f) ? fa2_fast_exp2f(m_row[g + j] - m_new) : 0.0f;
-                        o_acc[0][g + j] *= alpha;
-                        o_acc[1][g + j] *= alpha;
-                        l_row[g + j]    *= alpha;
-                        m_row[g + j]     = m_new;
-                    }
+            #pragma unroll
+            for (uint32_t il = 0u; il < 2u; ++il) {
+                const uint32_t t      = wmma_out_row(lane, i_base + il);
+                const bool     do_upd = (mb[il] > m_row[il]);
+                float          alpha  = 1.0f;
+                if (do_upd) {
+                    alpha     = (l_row[il] > 0.0f) ? fa2_fast_exp2f(m_row[il] - mb[il]) : 0.0f;
+                    l_row[il] *= alpha;
+                    m_row[il]  = mb[il];
                 }
-                float p0[4], p1[4], ls[4];
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    p0[j] = fa2_fast_exp2f(s0[j] - m_row[g + j]);
-                    p1[j] = fa2_fast_exp2f(s1[j] - m_row[g + j]);
-                    ls[j] = p0[j] + p1[j];
+                if (kv_tok == 0u) {
+                    kp_lds.soft.alpha[t] = alpha;
                 }
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) { ls[j] += fa2_dpp_f32<0xB1>(ls[j]); }
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) { ls[j] += fa2_dpp_f32<0x4E>(ls[j]); }
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) { ls[j] += fa2_dpp_f32<0x141>(ls[j]); }
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) { ls[j] += fa2_dpp_f32<0x140>(ls[j]); }
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    const uint32_t t = wmma_out_row(lane, g + j);
-                    l_row[g + j] += ls[j];
-                    kp_lds.p_lds[wave_id][t][kv_tok]       = static_cast<_Float16>(p0[j]);
-                    kp_lds.p_lds[wave_id][t][16u + kv_tok] = static_cast<_Float16>(p1[j]);
-                }
+            }
+            float p0[2], p1[2], ls[2];
+            #pragma unroll
+            for (uint32_t il = 0u; il < 2u; ++il) {
+                p0[il] = fa2_fast_exp2f(s0[il] - m_row[il]);
+                p1[il] = fa2_fast_exp2f(s1[il] - m_row[il]);
+                ls[il] = p0[il] + p1[il];
+            }
+            #pragma unroll
+            for (uint32_t il = 0u; il < 2u; ++il) { ls[il] += fa2_dpp_f32<0xB1>(ls[il]); }
+            #pragma unroll
+            for (uint32_t il = 0u; il < 2u; ++il) { ls[il] += fa2_dpp_f32<0x4E>(ls[il]); }
+            #pragma unroll
+            for (uint32_t il = 0u; il < 2u; ++il) { ls[il] += fa2_dpp_f32<0x141>(ls[il]); }
+            #pragma unroll
+            for (uint32_t il = 0u; il < 2u; ++il) { ls[il] += fa2_dpp_f32<0x140>(ls[il]); }
+            #pragma unroll
+            for (uint32_t il = 0u; il < 2u; ++il) {
+                const uint32_t t = wmma_out_row(lane, i_base + il);
+                l_row[il] += ls[il];
+                kp_lds.soft.p_lds[t][kv_tok]       = static_cast<_Float16>(p0[il]);
+                kp_lds.soft.p_lds[t][16u + kv_tok] = static_cast<_Float16>(p1[il]);
             }
         } else {
             const uint32_t kv_pos0 = blk_kv0_0 + kv_tok;
             const uint32_t kv_pos1 = blk_kv0_1 + kv_tok;
-            #pragma unroll 1
-            for (uint32_t i = 0u; i < 8u; ++i) {
-                const uint32_t t       = wmma_out_row(lane, i);
-                const uint32_t tm      = row_tm[i];
-                const uint32_t r_start = row_r_start[i];
-                const uint32_t r_end   = row_r_end[i];
+            #pragma unroll
+            for (uint32_t il = 0u; il < 2u; ++il) {
+                const uint32_t t       = wmma_out_row(lane, i_base + il);
+                const uint32_t tm      = row_tm[il];
+                const uint32_t r_start = row_r_start[il];
+                const uint32_t r_end   = row_r_end[il];
                 bool valid0 = interior_0;
                 if (!valid0) {
                     valid0 = (t < T) && (kv_pos0 >= r_start) && (kv_pos0 < r_end);
@@ -3771,33 +3769,41 @@ __global__ void k_paged_fa2_decode_wmma_dsplit(
                 const float s1    = valid1 ? (s1_tot * scale_log2) : -INFINITY;
                 const float m_blk = fa2_reduce16_max(fmaxf(s0, s1));
 
-                float p0 = 0.0f;
-                float p1 = 0.0f;
+                float alpha = 1.0f;
+                float p0    = 0.0f;
+                float p1    = 0.0f;
                 if (isfinite(m_blk)) {
-                    const float m_new = fmaxf(m_row[i], m_blk);
-                    const float alpha = (l_row[i] > 0.0f) ? fa2_fast_exp2f(m_row[i] - m_new) : 0.0f;
-                    o_acc[0][i] *= alpha;
-                    o_acc[1][i] *= alpha;
+                    const float m_new = fmaxf(m_row[il], m_blk);
+                    alpha = (l_row[il] > 0.0f) ? fa2_fast_exp2f(m_row[il] - m_new) : 0.0f;
                     p0 = isfinite(s0) ? fa2_fast_exp2f(s0 - m_new) : 0.0f;
                     p1 = isfinite(s1) ? fa2_fast_exp2f(s1 - m_new) : 0.0f;
                     const float l_blk = fa2_reduce16_sum(p0 + p1);
-                    l_row[i] = fmaf(l_row[i], alpha, l_blk);
-                    m_row[i] = m_new;
+                    l_row[il] = fmaf(l_row[il], alpha, l_blk);
+                    m_row[il] = m_new;
                 }
-                kp_lds.p_lds[wave_id][t][kv_tok]       = static_cast<_Float16>(p0);
-                kp_lds.p_lds[wave_id][t][16u + kv_tok] = static_cast<_Float16>(p1);
+                if (kv_tok == 0u) {
+                    kp_lds.soft.alpha[t] = alpha;
+                }
+                kp_lds.soft.p_lds[t][kv_tok]       = static_cast<_Float16>(p0);
+                kp_lds.soft.p_lds[t][16u + kv_tok] = static_cast<_Float16>(p1);
             }
         }
-        wave_lds_fence();
+        lds_barrier();
 
-        // 4. Each wave computes O_slice += P0 @ V0 + P1 @ V1 over its 32 dims!
+        // 4. Each wave rescales its O_slice and computes O_slice += P0 @ V0 + P1 @ V1 over its 32 dims!
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const float alpha = kp_lds.soft.alpha[wmma_out_row(lane, i)];
+            o_acc[0][i] *= alpha;
+            o_acc[1][i] *= alpha;
+        }
         {
-            const WmmaFragAB pf0 = wmma_load_frag_lds(&kp_lds.p_lds[wave_id][0][0], kPStride, lane);
+            const WmmaFragAB pf0 = wmma_load_frag_lds(&kp_lds.soft.p_lds[0][0], kPStride, lane);
             o_acc[0] = wmma_f32_16x16x16_f16(pf0, wmma_load_frag_lds(&vt_lds[(db0 + 0u) * 16u][0], kPStride, lane), o_acc[0]);
             o_acc[1] = wmma_f32_16x16x16_f16(pf0, wmma_load_frag_lds(&vt_lds[(db0 + 1u) * 16u][0], kPStride, lane), o_acc[1]);
         }
         if (has_b1) {
-            const WmmaFragAB pf1 = wmma_load_frag_lds(&kp_lds.p_lds[wave_id][0][16], kPStride, lane);
+            const WmmaFragAB pf1 = wmma_load_frag_lds(&kp_lds.soft.p_lds[0][16], kPStride, lane);
             o_acc[0] = wmma_f32_16x16x16_f16(pf1, wmma_load_frag_lds(&vt_lds[(db0 + 0u) * 16u][16], kPStride, lane), o_acc[0]);
             o_acc[1] = wmma_f32_16x16x16_f16(pf1, wmma_load_frag_lds(&vt_lds[(db0 + 1u) * 16u][16], kPStride, lane), o_acc[1]);
         }
@@ -3806,7 +3812,13 @@ __global__ void k_paged_fa2_decode_wmma_dsplit(
         }
     }
 
-    // 5. Direct per-wave register epilogue (ZERO cross-wave LDS reduction, compact VGPRs!)
+    // 5. Publish per-token l_row from each owning wave -> direct per-wave register epilogue!
+    if (kv_tok == 0u) {
+        l_lds[wmma_out_row(lane, i_base + 0u)] = l_row[0];
+        l_lds[wmma_out_row(lane, i_base + 1u)] = l_row[1];
+    }
+    lds_barrier();
+
     const uint32_t col = wmma_out_col(lane);
     #pragma unroll 1
     for (uint32_t i = 0u; i < 8u; ++i) {
@@ -3814,7 +3826,8 @@ __global__ void k_paged_fa2_decode_wmma_dsplit(
         if (t >= T) {
             continue;
         }
-        const float  inv_l = (l_row[i] > 0.0f) ? fa2_fast_rcpf(l_row[i]) : 0.0f;
+        const float  l_val = l_lds[t];
+        const float  inv_l = (l_val > 0.0f) ? fa2_fast_rcpf(l_val) : 0.0f;
         const size_t q_off = (static_cast<size_t>(t) * n_head_q + h_q) * HEAD_DIM;
         #pragma unroll
         for (uint32_t k = 0u; k < 2u; ++k) {
@@ -3848,13 +3861,14 @@ inline core::Status launch_fa2_pair(
                                        ? params.gqa_ratio_override
                                        : (params.n_head_q / params.n_head_kv);
         // GQA-8 pipelined 8-wave 32-token/iter kernel halves KV reads, dequants, and V-transposes
-        // on GQA-8/GQA-16 models whenever split count saturates CUs (>= 96 WGs, e.g. 4 x 32 = 128 WGs)!
-        // GQA-4 32-token/iter kernel handles GQA-4 models and narrower TP shards.
+        // on GQA-8/GQA-16 models whenever split count saturates CUs (>= 64 WGs, unlocking TP=2
+        // 2x32=64 on gfx1201 & 2x42=84 on 84-CU gfx1100 as well as 1x 4x21=84 / 4x32=128!).
+        // GQA-4 32-token/iter kernel handles GQA-4 models and narrower shards.
         // For short KV (num_splits == 1u, head_dim == 128), D-split 4-wave launches 1 WG/Q-head
         // (32 WGs vs 8!) with 4x cooperative K/V load and ZERO epilogue reduction!
         const bool use_gqa8 = (num_splits > 1u) && (gqa_ratio >= 8u) && ((gqa_ratio % 8u) == 0u) &&
                               ((params.n_head_q % 8u) == 0u) && ((params.gqa_q_offset % 8u) == 0u) &&
-                              ((params.n_head_q / 8u) * num_splits >= 96u);
+                              ((params.n_head_q / 8u) * num_splits >= 64u);
         const bool use_gqa4 = (num_splits > 1u) && (gqa_ratio >= 4u) && ((gqa_ratio % 4u) == 0u) &&
                               ((params.n_head_q % 4u) == 0u) && ((params.gqa_q_offset % 4u) == 0u);
         if (use_gqa8) {

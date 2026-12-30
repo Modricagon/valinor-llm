@@ -46,21 +46,25 @@ struct PagedAttentionParams {
 };
 
 // Pure-C++ deterministic split-KV selector & scratch size calculator (Zone 1 testable).
-// For prefill (T > 16) always returns 1. For decode (T <= 16), chooses num_splits in [1..32]
-// to saturate CUs deterministically without atomicAdd.
+// For prefill (T > 16) always returns 1. For decode (T <= 16), chooses num_splits in [1..64]
+// (WGP-aligned exact wave multiples for WMMA decode when wgp_count > 0) without atomicAdd.
+[[nodiscard]] uint32_t query_paged_attention_device_wgp_count(int device_id) noexcept;
+
 [[nodiscard]] uint32_t select_paged_attention_splits(
     uint32_t T,
     uint32_t n_head_q,
     uint32_t head_dim,
     uint32_t n_kv_hint,
-    uint32_t num_splits_override = 0) noexcept;
+    uint32_t num_splits_override = 0,
+    uint32_t wgp_count = 0) noexcept;
 
 [[nodiscard]] size_t paged_attention_required_scratch_bytes(
     uint32_t T,
     uint32_t n_head_q,
     uint32_t head_dim,
     uint32_t n_kv_hint,
-    uint32_t num_splits_override = 0) noexcept;
+    uint32_t num_splits_override = 0,
+    uint32_t wgp_count = 0) noexcept;
 
 [[nodiscard]] core::Status launch_paged_attention(
     const runtime::HipStream& stream,
