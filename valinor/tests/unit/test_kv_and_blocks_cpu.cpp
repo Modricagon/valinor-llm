@@ -2134,3 +2134,69 @@ TEST_CASE("Regression F-R2-KV-01 / CAT5-R2-B2: RadixPrefixTree backtracks to lon
     CHECK(m4.swa_tail_valid);
     CHECK(mgr.check_invariants());
 }
+
+TEST_CASE("Regression CAT5-R2-B1: Multi-slot SWA pool allows full 4096-tok prefill chunks via single-active headroom + trim") {
+    constexpr uint32_t kBs            = kernels::kKvBlockSize; // 16
+    constexpr uint32_t kSwaWin        = 2048u;
+    constexpr uint32_t kMaxBatch      = 4096u;
+    constexpr uint32_t kParallelSlots = 8u;
+
+    PagedKvConfig cfg{};
+    cfg.n_layers              = 2u;
+    cfg.n_head_kv             = 2u;
+    cfg.head_dim              = 128u;
+    cfg.total_full_blocks     = 4608u;
+    cfg.swa_window            = kSwaWin;
+    cfg.swa_extra_ring_blocks = kMaxBatch / kBs; // 256 blocks
+    cfg.layer_is_swa          = {false, true};
+
+    const uint32_t base_ring = cfg.swa_base_ring_blocks();
+    const uint32_t full_ring = cfg.swa_ring_blocks();
+    REQUIRE(base_ring == 130u);
+    REQUIRE(full_ring == 386u);
+
+    // Allocate swa_extra_ring_blocks ONCE for the single actively prefilling sequence!
+    cfg.total_swa_blocks        = base_ring * (kParallelSlots + 2u) + cfg.swa_extra_ring_blocks;
+    cfg.min_unpinned_swa_blocks = kParallelSlots * base_ring + cfg.swa_extra_ring_blocks + 4u;
+    REQUIRE(cfg.validate().ok());
+
+    // 1. max_safe_prefill_chunk MUST stay 4096 at all prompt positions (no 544-token clamping!)
+    for (uint32_t pos : {0u, 2048u, 2592u, 4096u, 8192u, 16384u, 24576u, 32768u}) {
+        CHECK(cfg.max_safe_prefill_chunk(pos, kMaxBatch) == kMaxBatch);
+    }
+
+    auto mgr_res = PagedKvManager::create(cfg);
+    REQUIRE(mgr_res.ok());
+    auto& mgr = mgr_res.value();
+
+    // Pinned SWA budget must still fit a full 128-block pinned system prompt!
+    CHECK(mgr.available_swa_pin_budget() >= 128u);
+
+    // 2. All 8 concurrent sequences grow past swa_window via 4096-tok chunks + trim_expired_swa_blocks
+    //    with ZERO OOM and active_swa_blocks bounded strictly by (kParallelSlots * base_ring)!
+    for (uint32_t sid = 1u; sid <= kParallelSlots; ++sid) {
+        // Two 4096-token chunks -> 8192 tokens (512 blocks > full_ring 386, testing modular wrap!)
+        for (uint32_t ch = 0u; ch < 2u; ++ch) {
+            auto a = mgr.allocate_slots(sid, kMaxBatch);
+            REQUIRE(a.ok());
+            const uint32_t freed = mgr.trim_expired_swa_blocks(sid);
+            CHECK(freed > 0u);
+        }
+        // Further 1-token decode crossing a block boundary trims cleanly too.
+        for (uint32_t d = 0u; d < 20u; ++d) {
+            auto a = mgr.allocate_slots(sid, 1u);
+            REQUIRE(a.ok());
+            (void)mgr.trim_expired_swa_blocks(sid);
+        }
+        CHECK(mgr.check_invariants());
+    }
+    CHECK(mgr.stats().active_swa_blocks == kParallelSlots * base_ring);
+
+    // 3. Unknown seq_id and no-op early-length trim are safe.
+    CHECK(mgr.trim_expired_swa_blocks(9999u) == 0u);
+    REQUIRE(mgr.free_seq(1u).ok());
+    auto short_a = mgr.allocate_slots(100u, 512u);
+    REQUIRE(short_a.ok());
+    CHECK(mgr.trim_expired_swa_blocks(100u) == 0u);
+    CHECK(mgr.check_invariants());
+}

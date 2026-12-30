@@ -2593,76 +2593,79 @@ core::Status DFlash2Drafter::record_ingest_chunk(
     }
 
     // 3. Project context K & V into every draft layer's sliding-window KV ring!
-    // When all layers' K/V fit inside ingest_k_f16_/ingest_v_f16_ (always true for chunk <= 16 decode updates!),
-    // fuse up to kMaxMultiGemmMats (12) projections into ONE launch (5 layers = 10 mats -> 1 launch!).
-    const bool can_pack_kv =
-        (chunk <= 16u) && (spec_.n_layers >= 2u) &&
-        (static_cast<uint64_t>(spec_.n_layers) * chunk <= max_ingest_tokens_);
-    if (can_pack_kv) {
+    // CAT5-R2-H1(a): Pack multiple layers' W_k & W_v into gemm_multi_f16_in_f16_out for BOTH
+    // decode (chunk <= 16) AND warm/cold prefill tap ingestion (chunk > 16) — collapsing
+    // 10 tiny N=256 launches into 1 launch (chunk <= 102) or 3 launches (chunk = 225)!
+    const uint32_t max_layers_buf = (chunk > 0u) ? (max_ingest_tokens_ / chunk) : 0u;
+    const uint32_t max_layers_mat = std::max<uint32_t>(1u, static_cast<uint32_t>(kernels::kMaxMultiGemmMats / 2u));
+    uint32_t layers_per_batch = std::min<uint32_t>(spec_.n_layers, std::min<uint32_t>(max_layers_buf, max_layers_mat));
+    std::array<uint32_t, kernels::kMaxMultiGemmMats> scratch_rows{};
+    while (layers_per_batch > 0u) {
+        const size_t n_mats = static_cast<size_t>(layers_per_batch) * 2u;
+        for (size_t i = 0u; i < n_mats; ++i) {
+            scratch_rows[i] = KV_DIM;
+        }
+        if (kernels::gemm_multi_required_scratch_bytes(
+                std::span<const uint32_t>(scratch_rows.data(), n_mats), H, chunk) <= ingest_gemm_scratch_b_) {
+            break;
+        }
+        --layers_per_batch;
+    }
+    if (layers_per_batch >= 1u) {
         const size_t slice_elems = static_cast<size_t>(chunk) * KV_DIM;
         auto* k_base = static_cast<uint16_t*>(ingest_k_f16_);
         auto* v_base = static_cast<uint16_t*>(ingest_v_f16_);
+        std::array<const kernels::WeightTensor*, kernels::kMaxMultiGemmMats> weights{};
+        std::array<void*, kernels::kMaxMultiGemmMats>                        outs{};
 
-        std::vector<const kernels::WeightTensor*> weights;
-        std::vector<void*>                        outs;
-        weights.reserve(static_cast<size_t>(spec_.n_layers) * 2u);
-        outs.reserve(static_cast<size_t>(spec_.n_layers) * 2u);
-        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
-            weights.push_back(&layers_[l].W_k);
-            outs.push_back(k_base + static_cast<size_t>(l) * slice_elems);
-            weights.push_back(&layers_[l].W_v);
-            outs.push_back(v_base + static_cast<size_t>(l) * slice_elems);
-        }
-        size_t m = 0u;
-        while (m < weights.size()) {
-            const size_t batch = std::min<size_t>(weights.size() - m, kernels::kMaxMultiGemmMats);
-            if (batch >= 2u) {
-                if (auto st = kernels::gemm_multi_f16_in_f16_out(
-                        stream,
-                        std::span<const kernels::WeightTensor* const>(weights.data() + m, batch),
-                        ctx_norm_f16_,
-                        std::span<void* const>(outs.data() + m, batch),
-                        chunk, ingest_gemm_scratch_, ingest_gemm_scratch_b_); !st.ok()) {
-                    return st;
-                }
-                m += batch;
-            } else {
-                if (auto st = kernels::gemm_f16_in_f16_out(
-                        stream, *weights[m], ctx_norm_f16_, outs[m], chunk,
-                        ingest_gemm_scratch_, ingest_gemm_scratch_b_, false); !st.ok()) {
-                    return st;
-                }
-                m += 1u;
+        uint32_t l0 = 0u;
+        while (l0 < spec_.n_layers) {
+            const uint32_t l_cnt = std::min<uint32_t>(layers_per_batch, spec_.n_layers - l0);
+            const size_t   n_m   = static_cast<size_t>(l_cnt) * 2u;
+            for (uint32_t bi = 0u; bi < l_cnt; ++bi) {
+                const uint32_t l = l0 + bi;
+                weights[static_cast<size_t>(bi) * 2u + 0u] = &layers_[l].W_k;
+                outs[static_cast<size_t>(bi) * 2u + 0u]    = k_base + static_cast<size_t>(bi) * slice_elems;
+                weights[static_cast<size_t>(bi) * 2u + 1u] = &layers_[l].W_v;
+                outs[static_cast<size_t>(bi) * 2u + 1u]    = v_base + static_cast<size_t>(bi) * slice_elems;
             }
-        }
-
-        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
-            const auto& layer = layers_[l];
-            kernels::QkvPrepParams qp{};
-            qp.q_in_f16        = nullptr;
-            qp.q_out_f16       = nullptr;
-            qp.k_in_f16        = k_base + static_cast<size_t>(l) * slice_elems;
-            qp.v_in_f16        = v_base + static_cast<size_t>(l) * slice_elems;
-            qp.k_pool          = layer.k_pool_dev;
-            qp.v_pool          = layer.v_pool_dev;
-            qp.k_norm_w_f32    = layer.k_norm_w;
-            qp.step_params_dev = sp_dev;
-            qp.block_table_dev = bt_dev_;
-            qp.T               = chunk;
-            qp.n_head_q        = 0u;
-            qp.n_head_kv       = spec_.n_head_kv;
-            qp.head_dim        = spec_.head_dim;
-            qp.rope_dim        = spec_.rope_dim;
-            qp.pos_base        = pos_base;
-            qp.swa_ring_blocks = swa_ring_blocks_;
-            qp.rms_eps         = spec_.rms_eps;
-            qp.freq_base       = spec_.rope_freq_base;
-            qp.rope_mode       = cfg_.rope_mode;
-            qp.k_dtype         = kernels::KvDtype::F16;
-            qp.v_dtype         = kernels::KvDtype::F16;
-            if (auto st = kernels::launch_qkv_prep(stream, qp); !st.ok()) {
+            if (auto st = kernels::gemm_multi_f16_in_f16_out(
+                    stream,
+                    std::span<const kernels::WeightTensor* const>(weights.data(), n_m),
+                    ctx_norm_f16_,
+                    std::span<void* const>(outs.data(), n_m),
+                    chunk, ingest_gemm_scratch_, ingest_gemm_scratch_b_); !st.ok()) {
                 return st;
             }
+            for (uint32_t bi = 0u; bi < l_cnt; ++bi) {
+                const auto& layer = layers_[l0 + bi];
+                kernels::QkvPrepParams qp{};
+                qp.q_in_f16        = nullptr;
+                qp.q_out_f16       = nullptr;
+                qp.k_in_f16        = k_base + static_cast<size_t>(bi) * slice_elems;
+                qp.v_in_f16        = v_base + static_cast<size_t>(bi) * slice_elems;
+                qp.k_pool          = layer.k_pool_dev;
+                qp.v_pool          = layer.v_pool_dev;
+                qp.k_norm_w_f32    = layer.k_norm_w;
+                qp.step_params_dev = sp_dev;
+                qp.block_table_dev = bt_dev_;
+                qp.T               = chunk;
+                qp.n_head_q        = 0u;
+                qp.n_head_kv       = spec_.n_head_kv;
+                qp.head_dim        = spec_.head_dim;
+                qp.rope_dim        = spec_.rope_dim;
+                qp.pos_base        = pos_base;
+                qp.swa_ring_blocks = swa_ring_blocks_;
+                qp.rms_eps         = spec_.rms_eps;
+                qp.freq_base       = spec_.rope_freq_base;
+                qp.rope_mode       = cfg_.rope_mode;
+                qp.k_dtype         = kernels::KvDtype::F16;
+                qp.v_dtype         = kernels::KvDtype::F16;
+                if (auto st = kernels::launch_qkv_prep(stream, qp); !st.ok()) {
+                    return st;
+                }
+            }
+            l0 += l_cnt;
         }
         return core::Status::Ok();
     }
@@ -2744,7 +2747,9 @@ core::Status DFlash2Drafter::ingest_taps(
     // 2-slot ping-pong staging region [0, 2048) completely disjoint from multi-chunk [2048, ...)!
     const size_t ptrs_bytes = static_cast<size_t>(n_taps) * sizeof(const uint16_t*);
     const size_t max_dev_bytes = static_cast<size_t>(max_ingest_tokens_) * sizeof(int32_t);
-    if (n_tokens <= 16u && (256u + ptrs_bytes) <= max_dev_bytes) {
+    const bool fc_ptr_matches_graph =
+        !host_fc_active_ || !fc_staged_ready_ || (W_fc_staged_.data == cfg_.fc_stage_vram_ptr);
+    if (n_tokens <= 16u && (256u + ptrs_bytes) <= max_dev_bytes && fc_ptr_matches_graph) {
         constexpr size_t kFastSlotStride = 1024u;
         const size_t host_off = (ingest_meta_slot_ & 1u) * kFastSlotStride;
         ingest_meta_slot_ ^= 1u;
@@ -2929,70 +2934,75 @@ core::Status DFlash2Drafter::record_tp_ingest_rank_p2p(
     }
 
     // 4. Project local KV heads into every layer's local SWA KV ring (HALF as many KV heads per rank!)
-    const bool can_pack_kv =
-        (chunk <= 16u) && (spec_.n_layers >= 2u) &&
-        (static_cast<uint64_t>(spec_.n_layers) * chunk <= kMaxIngestTokens);
-    if (can_pack_kv) {
+    // CAT5-R2-H1(a): Pack multiple layers' W_k & W_v into gemm_multi_f16_in_f16_out for ALL chunk sizes.
+    const uint32_t max_layers_buf = (chunk > 0u) ? (kMaxIngestTokens / chunk) : 0u;
+    const uint32_t max_layers_mat = std::max<uint32_t>(1u, static_cast<uint32_t>(kernels::kMaxMultiGemmMats / 2u));
+    uint32_t layers_per_batch = std::min<uint32_t>(spec_.n_layers, std::min<uint32_t>(max_layers_buf, max_layers_mat));
+    std::array<uint32_t, kernels::kMaxMultiGemmMats> scratch_rows{};
+    while (layers_per_batch > 0u) {
+        const size_t n_mats = static_cast<size_t>(layers_per_batch) * 2u;
+        for (size_t i = 0u; i < n_mats; ++i) {
+            scratch_rows[i] = KV_DIM_local;
+        }
+        if (kernels::gemm_multi_required_scratch_bytes(
+                std::span<const uint32_t>(scratch_rows.data(), n_mats), H, chunk) <= rk.gemm_scratch_b) {
+            break;
+        }
+        --layers_per_batch;
+    }
+    if (layers_per_batch >= 1u) {
         const size_t slice_elems = static_cast<size_t>(chunk) * KV_DIM_local;
         auto* k_base = static_cast<uint16_t*>(rk.k_f16);
         auto* v_base = static_cast<uint16_t*>(rk.v_f16);
-        std::vector<const kernels::WeightTensor*> weights;
-        std::vector<void*>                        outs;
-        weights.reserve(static_cast<size_t>(spec_.n_layers) * 2u);
-        outs.reserve(static_cast<size_t>(spec_.n_layers) * 2u);
-        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
-            weights.push_back(&rk.layers[l].W_k);
-            outs.push_back(k_base + static_cast<size_t>(l) * slice_elems);
-            weights.push_back(&rk.layers[l].W_v);
-            outs.push_back(v_base + static_cast<size_t>(l) * slice_elems);
-        }
-        size_t m = 0u;
-        while (m < weights.size()) {
-            const size_t batch = std::min<size_t>(weights.size() - m, kernels::kMaxMultiGemmMats);
-            if (batch >= 2u) {
-                if (auto st = kernels::gemm_multi_f16_in_f16_out(
-                        stream,
-                        std::span<const kernels::WeightTensor* const>(weights.data() + m, batch),
-                        rk.ctx_norm_f16,
-                        std::span<void* const>(outs.data() + m, batch),
-                        chunk, rk.gemm_scratch, rk.gemm_scratch_b); !st.ok()) {
-                    return st;
-                }
-                m += batch;
-            } else {
-                if (auto st = kernels::gemm_f16_in_f16_out(
-                        stream, *weights[m], rk.ctx_norm_f16, outs[m], chunk,
-                        rk.gemm_scratch, rk.gemm_scratch_b, false); !st.ok()) {
-                    return st;
-                }
-                m += 1u;
+        std::array<const kernels::WeightTensor*, kernels::kMaxMultiGemmMats> weights{};
+        std::array<void*, kernels::kMaxMultiGemmMats>                        outs{};
+
+        uint32_t l0 = 0u;
+        while (l0 < spec_.n_layers) {
+            const uint32_t l_cnt = std::min<uint32_t>(layers_per_batch, spec_.n_layers - l0);
+            const size_t   n_m   = static_cast<size_t>(l_cnt) * 2u;
+            for (uint32_t bi = 0u; bi < l_cnt; ++bi) {
+                const uint32_t l = l0 + bi;
+                weights[static_cast<size_t>(bi) * 2u + 0u] = &rk.layers[l].W_k;
+                outs[static_cast<size_t>(bi) * 2u + 0u]    = k_base + static_cast<size_t>(bi) * slice_elems;
+                weights[static_cast<size_t>(bi) * 2u + 1u] = &rk.layers[l].W_v;
+                outs[static_cast<size_t>(bi) * 2u + 1u]    = v_base + static_cast<size_t>(bi) * slice_elems;
             }
-        }
-        for (uint32_t l = 0u; l < spec_.n_layers; ++l) {
-            const auto& layer = rk.layers[l];
-            kernels::QkvPrepParams qp{};
-            qp.k_in_f16        = k_base + static_cast<size_t>(l) * slice_elems;
-            qp.v_in_f16        = v_base + static_cast<size_t>(l) * slice_elems;
-            qp.k_pool          = layer.k_pool_dev;
-            qp.v_pool          = layer.v_pool_dev;
-            qp.k_norm_w_f32    = layer.k_norm_w;
-            qp.step_params_dev = sp_dev;
-            qp.block_table_dev = rk.bt_dev;
-            qp.T               = chunk;
-            qp.n_head_q        = 0u;
-            qp.n_head_kv       = rk.kv_assign.kv_head_count;
-            qp.head_dim        = spec_.head_dim;
-            qp.rope_dim        = spec_.rope_dim;
-            qp.pos_base        = ctx_len_;
-            qp.swa_ring_blocks = swa_ring_blocks_;
-            qp.rms_eps         = spec_.rms_eps;
-            qp.freq_base       = spec_.rope_freq_base;
-            qp.rope_mode       = cfg_.rope_mode;
-            qp.k_dtype         = kernels::KvDtype::F16;
-            qp.v_dtype         = kernels::KvDtype::F16;
-            if (auto st = kernels::launch_qkv_prep(stream, qp); !st.ok()) {
+            if (auto st = kernels::gemm_multi_f16_in_f16_out(
+                    stream,
+                    std::span<const kernels::WeightTensor* const>(weights.data(), n_m),
+                    rk.ctx_norm_f16,
+                    std::span<void* const>(outs.data(), n_m),
+                    chunk, rk.gemm_scratch, rk.gemm_scratch_b); !st.ok()) {
                 return st;
             }
+            for (uint32_t bi = 0u; bi < l_cnt; ++bi) {
+                const auto& layer = rk.layers[l0 + bi];
+                kernels::QkvPrepParams qp{};
+                qp.k_in_f16        = k_base + static_cast<size_t>(bi) * slice_elems;
+                qp.v_in_f16        = v_base + static_cast<size_t>(bi) * slice_elems;
+                qp.k_pool          = layer.k_pool_dev;
+                qp.v_pool          = layer.v_pool_dev;
+                qp.k_norm_w_f32    = layer.k_norm_w;
+                qp.step_params_dev = sp_dev;
+                qp.block_table_dev = rk.bt_dev;
+                qp.T               = chunk;
+                qp.n_head_q        = 0u;
+                qp.n_head_kv       = rk.kv_assign.kv_head_count;
+                qp.head_dim        = spec_.head_dim;
+                qp.rope_dim        = spec_.rope_dim;
+                qp.pos_base        = ctx_len_;
+                qp.swa_ring_blocks = swa_ring_blocks_;
+                qp.rms_eps         = spec_.rms_eps;
+                qp.freq_base       = spec_.rope_freq_base;
+                qp.rope_mode       = cfg_.rope_mode;
+                qp.k_dtype         = kernels::KvDtype::F16;
+                qp.v_dtype         = kernels::KvDtype::F16;
+                if (auto st = kernels::launch_qkv_prep(stream, qp); !st.ok()) {
+                    return st;
+                }
+            }
+            l0 += l_cnt;
         }
         return core::Status::Ok();
     }
@@ -5305,6 +5315,17 @@ uint64_t DFlash2Drafter::host_fc_bytes() const noexcept {
 
 void DFlash2Drafter::set_fc_staged_ready(bool ready) noexcept {
     fc_staged_ready_ = host_fc_active_ && ready;
+}
+
+void DFlash2Drafter::set_fc_staged_ptr(void* dev_ptr) noexcept {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!host_fc_active_ || !W_fc_staged_.valid()) {
+        return;
+    }
+    W_fc_staged_.data = (dev_ptr != nullptr) ? dev_ptr : cfg_.fc_stage_vram_ptr;
+#else
+    (void)dev_ptr;
+#endif
 }
 
 void DFlash2Drafter::set_graphs_enabled(bool enabled) noexcept {

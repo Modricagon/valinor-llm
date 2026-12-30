@@ -32,6 +32,11 @@ struct TraitIQ3S {
         float    db;
     };
 
+    struct RawChunkNt {
+        uint2    qs;
+        uint32_t signs;
+    };
+
     __device__ static __forceinline__ void load_lut_lds(
         uint32_t* __restrict__ lds_lut,
         uint32_t tid,
@@ -47,6 +52,12 @@ struct TraitIQ3S {
         return h;
     }
 
+    __device__ static __forceinline__ uint4 load_raw_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr) + lane);
+    }
+
     __device__ static __forceinline__ TileHeader load_header(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
@@ -56,7 +67,7 @@ struct TraitIQ3S {
     __device__ static __forceinline__ TileHeader load_header_nt(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
-        return unpack_header(load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr) + lane));
+        return unpack_header(load_raw_header_nt(tile_ptr, lane));
     }
 
     __device__ static __forceinline__ float get_sb_db(const TileHeader& h, uint32_t sb) {
@@ -67,6 +78,28 @@ struct TraitIQ3S {
     __device__ static __forceinline__ uint32_t get_sb_qhb(const TileHeader& h, uint32_t sb) {
         const uint32_t w = (sb < 4u) ? h.qh.x : h.qh.y;
         return (w >> ((sb & 3u) * 8u)) & 0xFFu;
+    }
+
+    __device__ static __forceinline__ RawChunkNt load_raw_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t sb) {
+        const uint32_t idx = sb * 32u + lane;
+        return RawChunkNt{
+            load_u2_nt_dev(reinterpret_cast<const uint2*>(tile_ptr + kQsOffset) + idx),
+            load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr + kSignsOffset) + idx)};
+    }
+
+    __device__ static __forceinline__ Chunk32 make_chunk32(
+        const RawChunkNt& raw,
+        const TileHeader& h,
+        uint32_t sb) {
+        Chunk32 c{};
+        c.qs    = raw.qs;
+        c.signs = raw.signs;
+        c.qhb   = get_sb_qhb(h, sb);
+        c.db    = get_sb_db(h, sb);
+        return c;
     }
 
     __device__ static __forceinline__ Chunk32 load_chunk32(
@@ -88,13 +121,7 @@ struct TraitIQ3S {
         const TileHeader& h,
         uint32_t lane,
         uint32_t sb) {
-        Chunk32 c{};
-        const uint32_t idx = sb * 32u + lane;
-        c.qs    = load_u2_nt_dev(reinterpret_cast<const uint2*>(tile_ptr + kQsOffset) + idx);
-        c.signs = load_u32_nt_dev(reinterpret_cast<const uint32_t*>(tile_ptr + kSignsOffset) + idx);
-        c.qhb   = get_sb_qhb(h, sb);
-        c.db    = get_sb_db(h, sb);
-        return c;
+        return make_chunk32(load_raw_chunk32_nt(tile_ptr, lane, sb), h, sb);
     }
 
     __device__ static __forceinline__ void decode_8_f16(
@@ -328,8 +355,40 @@ struct TraitIQ3S {
         return r;
     }
 
-    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+    struct Grid16Fp8 {
+        uint32_t g00;
+        uint32_t g01;
+        uint32_t g10;
+        uint32_t g11;
+    };
+
+    __device__ static __forceinline__ Grid16Fp8 prefetch_grid_16_fp8(
         const Raw16Fp8& raw,
+        const TileHeader& h,
+        uint32_t chunk16) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        const uint32_t sb  = chunk16 >> 1u;
+        const uint32_t qhb = get_sb_qhb(h, sb);
+        const uint32_t l0  = (chunk16 & 1u) * 2u;
+        const uint32_t l1  = l0 + 1u;
+        const uint32_t i00 = (raw.qpair & 0xFFu) | (((qhb >> (2u * l0)) & 1u) << 8u);
+        const uint32_t i01 = ((raw.qpair >> 8u) & 0xFFu) | (((qhb >> (2u * l0 + 1u)) & 1u) << 8u);
+        const uint32_t i10 = ((raw.qpair >> 16u) & 0xFFu) | (((qhb >> (2u * l1)) & 1u) << 8u);
+        const uint32_t i11 = ((raw.qpair >> 24u) & 0xFFu) | (((qhb >> (2u * l1 + 1u)) & 1u) << 8u);
+        return Grid16Fp8{
+            iq_dev::kDevGridIq3S[i00],
+            iq_dev::kDevGridIq3S[i01],
+            iq_dev::kDevGridIq3S[i10],
+            iq_dev::kDevGridIq3S[i11]};
+#else
+        (void)raw; (void)h; (void)chunk16;
+        return Grid16Fp8{};
+#endif
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8_with_grid(
+        const Raw16Fp8& raw,
+        const Grid16Fp8& grid,
         const TileHeader& h,
         uint32_t chunk16,
         float) {
@@ -337,28 +396,26 @@ struct TraitIQ3S {
         const uint32_t sb       = chunk16 >> 1u;
         const uint32_t half_idx = chunk16 & 1u;
         const float    db       = get_sb_db(h, sb);
-        const uint32_t qhb      = get_sb_qhb(h, sb);
         const uint32_t l0       = half_idx * 2u;
         const uint32_t l1       = l0 + 1u;
-        const uint32_t i00      = (raw.qpair & 0xFFu) | (((qhb >> (2u * l0)) & 1u) << 8u);
-        const uint32_t i01      = ((raw.qpair >> 8u) & 0xFFu) | (((qhb >> (2u * l0 + 1u)) & 1u) << 8u);
-        const uint32_t i10      = ((raw.qpair >> 16u) & 0xFFu) | (((qhb >> (2u * l1)) & 1u) << 8u);
-        const uint32_t i11      = ((raw.qpair >> 24u) & 0xFFu) | (((qhb >> (2u * l1 + 1u)) & 1u) << 8u);
-        const uint32_t g00      = iq_dev::kDevGridIq3S[i00];
-        const uint32_t g01      = iq_dev::kDevGridIq3S[i01];
-        const uint32_t g10      = iq_dev::kDevGridIq3S[i10];
-        const uint32_t g11      = iq_dev::kDevGridIq3S[i11];
         const uint32_t s0       = (raw.signs >> (8u * l0)) & 0xFFu;
+        const uint2    lo       = decode_grid8_signed_fp8_gfx12(grid.g00, grid.g01, s0, db);
+        __builtin_amdgcn_sched_barrier(0);
         const uint32_t s1       = (raw.signs >> (8u * l1)) & 0xFFu;
-        return make_uint4(
-            decode_grid4_signed_fp8_gfx12(g00, s0 & 0x0Fu, db),
-            decode_grid4_signed_fp8_gfx12(g01, s0 >> 4u,   db),
-            decode_grid4_signed_fp8_gfx12(g10, s1 & 0x0Fu, db),
-            decode_grid4_signed_fp8_gfx12(g11, s1 >> 4u,   db));
+        const uint2    hi       = decode_grid8_signed_fp8_gfx12(grid.g10, grid.g11, s1, db);
+        return make_uint4(lo.x, lo.y, hi.x, hi.y);
 #else
-        (void)raw; (void)h; (void)chunk16;
+        (void)raw; (void)grid; (void)h; (void)chunk16;
         return make_uint4(0u, 0u, 0u, 0u);
 #endif
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        float w_scale) {
+        return decode_raw_16_fp8_with_grid(raw, prefetch_grid_16_fp8(raw, h, chunk16), h, chunk16, w_scale);
     }
 };
 

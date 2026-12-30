@@ -291,8 +291,28 @@ struct TraitIQ2XS {
         return payload[(sb * 32u + lane) * 2u + half_idx];
     }
 
-    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+    struct Grid16Fp8 {
+        uint64_t g0;
+        uint64_t g1;
+    };
+
+    __device__ static __forceinline__ Grid16Fp8 prefetch_grid_16_fp8(
         const Raw16Fp8& raw,
+        const TileHeader&,
+        uint32_t) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        return Grid16Fp8{
+            iq_dev::kDevGridIq2Xs[raw & 511u],
+            iq_dev::kDevGridIq2Xs[(raw >> 16u) & 511u]};
+#else
+        (void)raw;
+        return Grid16Fp8{};
+#endif
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8_with_grid(
+        const Raw16Fp8& raw,
+        const Grid16Fp8& grid,
         const TileHeader& h,
         uint32_t chunk16,
         float) {
@@ -301,21 +321,26 @@ struct TraitIQ2XS {
         const uint32_t half_idx = chunk16 & 1u;
         const uint32_t sc       = get_scale_byte(h, sb);
         const float    db       = h.d * (0.5f + static_cast<float>((half_idx == 0u) ? (sc & 0x0Fu) : (sc >> 4u))) * 0.25f;
-        const uint32_t w0       = raw & 0xFFFFu;
-        const uint32_t w1       = raw >> 16u;
-        const uint64_t g0       = iq_dev::kDevGridIq2Xs[w0 & 511u];
-        const uint64_t g1       = iq_dev::kDevGridIq2Xs[w1 & 511u];
-        const uint32_t s0       = iq_dev::ksigns_iq2xs_dev(w0 >> 9u);
-        const uint32_t s1       = iq_dev::ksigns_iq2xs_dev(w1 >> 9u);
-        return make_uint4(
-            decode_grid4_signed_fp8_gfx12(static_cast<uint32_t>(g0),        s0 & 0x0Fu, db),
-            decode_grid4_signed_fp8_gfx12(static_cast<uint32_t>(g0 >> 32u), s0 >> 4u,   db),
-            decode_grid4_signed_fp8_gfx12(static_cast<uint32_t>(g1),        s1 & 0x0Fu, db),
-            decode_grid4_signed_fp8_gfx12(static_cast<uint32_t>(g1 >> 32u), s1 >> 4u,   db));
+        const uint32_t s0       = iq_dev::ksigns_iq2xs_dev((raw & 0xFFFFu) >> 9u);
+        const uint2    lo       = decode_grid8_signed_fp8_gfx12(
+            static_cast<uint32_t>(grid.g0), static_cast<uint32_t>(grid.g0 >> 32u), s0, db);
+        __builtin_amdgcn_sched_barrier(0);
+        const uint32_t s1       = iq_dev::ksigns_iq2xs_dev(raw >> 25u);
+        const uint2    hi       = decode_grid8_signed_fp8_gfx12(
+            static_cast<uint32_t>(grid.g1), static_cast<uint32_t>(grid.g1 >> 32u), s1, db);
+        return make_uint4(lo.x, lo.y, hi.x, hi.y);
 #else
-        (void)raw; (void)h; (void)chunk16;
+        (void)raw; (void)grid; (void)h; (void)chunk16;
         return make_uint4(0u, 0u, 0u, 0u);
 #endif
+    }
+
+    __device__ static __forceinline__ uint4 decode_raw_16_fp8(
+        const Raw16Fp8& raw,
+        const TileHeader& h,
+        uint32_t chunk16,
+        float w_scale) {
+        return decode_raw_16_fp8_with_grid(raw, prefetch_grid_16_fp8(raw, h, chunk16), h, chunk16, w_scale);
     }
 };
 

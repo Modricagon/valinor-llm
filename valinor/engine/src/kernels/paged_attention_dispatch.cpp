@@ -52,34 +52,42 @@ uint32_t select_paged_attention_splits(
     uint32_t n_kv_hint,
     uint32_t num_splits_override,
     uint32_t wgp_count) noexcept {
-    if (T == 0u || n_head_q == 0u || head_dim == 0u || T > 16u) {
+    if (T == 0u || n_head_q == 0u || head_dim == 0u || T > 128u) {
         return 1u;
     }
-    const bool is_wmma_decode = (T >= 8u && (head_dim == 64u || head_dim == 128u));
+    const bool is_wmma_decode        = (T >= 8u && T <= 16u && (head_dim == 64u || head_dim == 128u));
+    const bool is_wmma_small_prefill = (T > 16u && T <= 128u && (head_dim == 64u || head_dim == 128u));
+    if (T > 16u && !is_wmma_small_prefill) {
+        return 1u;
+    }
     if (num_splits_override > 0u) {
-        const uint32_t max_cap = is_wmma_decode ? kMaxWmmaAttentionSplits : kMaxOverrideAttentionSplits;
+        const uint32_t max_cap =
+            (is_wmma_decode || is_wmma_small_prefill) ? kMaxWmmaAttentionSplits : kMaxOverrideAttentionSplits;
         return std::min<uint32_t>(std::max<uint32_t>(1u, num_splits_override), max_cap);
     }
     const uint32_t total_blocks = (n_kv_hint + kKvBlockSize - 1u) / kKvBlockSize;
-    // WMMA decode path (T in [8, 16], head_dim in {64, 128}):
-    //   - <= 64 blocks (1024 KV tokens): 1 split (dsplit, 0 merge overhead)
-    //   - >  64 blocks (> 1024 KV tokens, incl. 2048-token SWA layers!):
-    //     ramp splits to exact WGP wave multiples on pipelined gqa8 when wgp_count >= 16:
-    //       * SWA 2048 (128 blocks): 1 exact wave (min 4 blocks = 64 tok / split = 2 gqa8 iters!)
-    //         -> 42-WGP gfx1100: 1x -> 21 splits (84 WGs = 1.00 wave), TP=2 -> 32 splits (64 WGs, 4 blks/split);
-    //         -> 32-WGP gfx1201: 1x -> 16 splits (64 WGs = 1.00 wave), TP=2 -> 32 splits (64 WGs, 4 blks/split).
-    //       * Full-Attn (> 2048 KV):
-    //         -> 42-WGP gfx1100: 1x -> 21 splits (84 WGs = 1.00 wave), TP=2 -> 42 splits (84 WGs = 1.00 wave);
-    //         -> 32-WGP gfx1201: 1x -> 32 splits (128 WGs = 2.00 waves), TP=2 -> 32 splits (64 WGs = 1.00 wave).
-    if (is_wmma_decode) {
-        constexpr uint32_t kWmmaShortKvMaxBlocks  = 64u; // <= 1024 KV tokens -> dsplit; >= 2048 SWA -> pipelined gqa8!
-        constexpr uint32_t kWmmaMinBlocksPerSplit = 16u; // 256 KV tokens / split (legacy fallback without WGP count)
-        if (total_blocks <= kWmmaShortKvMaxBlocks) {
+    // WMMA decode path (T in [8, 16], head_dim in {64, 128}) & warm small-prefill split-KV
+    // (17 <= T <= 128 when n_kv >= 2048, CAT5-R2-H1(b)):
+    //   - T <= 16 & <= 64 blocks (1024 KV tokens): 1 split (dsplit, 0 merge overhead)
+    //   - 17 <= T <= 128 & < 128 blocks (< 2048 KV tokens): 1 split (prefill_wmma, 0 merge overhead)
+    //   - >= threshold: ramp splits across q_tiles = ceil(T/16) to saturate all WGPs on pipelined gqa8
+    //     while capping T * num_splits <= 16 * ref16_splits so zero extra split-KV scratch VRAM is required!
+    if (is_wmma_decode || is_wmma_small_prefill) {
+        constexpr uint32_t kWmmaShortKvMaxBlocks  = 64u;  // <= 1024 KV tokens -> dsplit; >= 2048 SWA -> pipelined gqa8!
+        constexpr uint32_t kWarmPrefillMinBlocks  = 128u; // >= 2048 KV tokens -> split-KV for 17 <= T <= 128!
+        constexpr uint32_t kWmmaMinBlocksPerSplit = 16u;  // 256 KV tokens / split (legacy fallback without WGP count)
+        if (is_wmma_small_prefill) {
+            if (total_blocks < kWarmPrefillMinBlocks) {
+                return 1u;
+            }
+        } else if (total_blocks <= kWmmaShortKvMaxBlocks) {
             return 1u;
         }
+        const uint32_t q_tiles = (T + 15u) / 16u;
         if (wgp_count >= 16u && n_head_q >= 8u && (n_head_q % 8u) == 0u) {
             constexpr uint32_t kGqa8MinBlocksPerSplit = 4u; // 64 KV tokens (2 full 32-tok pipelined gqa8 iters!)
             const uint32_t gqa8_groups  = n_head_q / 8u;
+            const uint32_t base_wgs     = gqa8_groups * q_tiles;
             const uint32_t wgs_per_wave = wgp_count * 2u; // gqa8 (27.1 KiB LDS) -> 2 WGs/WGP
             // SWA (<= 128 blocks = 2048 KV) & wide GPUs (>= 80 WGs/wave) / TP=2: 1 exact full wave;
             // long full-attention (> 128 blocks) on 32-WGP GPUs at 1x full Q-head count: 2 exact waves (128 WGs).
@@ -87,17 +95,30 @@ uint32_t select_paged_attention_splits(
                 (total_blocks <= 128u || wgs_per_wave >= 80u || gqa8_groups <= 2u)
                     ? wgs_per_wave
                     : (wgs_per_wave * 2u);
-            const uint32_t desired = (target_wgs + gqa8_groups - 1u) / gqa8_groups;
-            const uint32_t max_s   = std::min<uint32_t>(
+            const uint32_t desired = (target_wgs + base_wgs - 1u) / base_wgs;
+            uint32_t max_s = std::min<uint32_t>(
                 total_blocks / kGqa8MinBlocksPerSplit, kMaxWmmaAttentionSplits);
+            if (is_wmma_small_prefill) {
+                const uint32_t ref16_des = (target_wgs + gqa8_groups - 1u) / gqa8_groups;
+                const uint32_t ref16_s   = std::max<uint32_t>(1u, std::min<uint32_t>(ref16_des, max_s));
+                const uint32_t sc_cap    = std::max<uint32_t>(1u, (16u * ref16_s) / T);
+                max_s                    = std::min<uint32_t>(max_s, sc_cap);
+            }
             return std::max<uint32_t>(1u, std::min<uint32_t>(desired, max_s));
         }
         const uint32_t gqa_groups =
             (n_head_q >= 4u && (n_head_q % 4u) == 0u) ? (n_head_q / 4u) : n_head_q;
+        const uint32_t base_wgs   = gqa_groups * q_tiles;
         const uint32_t target_wgs = 256u;
-        const uint32_t desired    = (target_wgs + gqa_groups - 1u) / gqa_groups;
-        const uint32_t max_s      = std::min<uint32_t>(
+        const uint32_t desired    = (target_wgs + base_wgs - 1u) / base_wgs;
+        uint32_t max_s            = std::min<uint32_t>(
             total_blocks / kWmmaMinBlocksPerSplit, kMaxOverrideAttentionSplits);
+        if (is_wmma_small_prefill) {
+            const uint32_t ref16_des = (target_wgs + gqa_groups - 1u) / gqa_groups;
+            const uint32_t ref16_s   = std::max<uint32_t>(1u, std::min<uint32_t>(ref16_des, max_s));
+            const uint32_t sc_cap    = std::max<uint32_t>(1u, (16u * ref16_s) / T);
+            max_s                    = std::min<uint32_t>(max_s, sc_cap);
+        }
         return std::max<uint32_t>(1u, std::min<uint32_t>(desired, max_s));
     }
     if (total_blocks < (kMinBlocksPerSplit * 2u)) {
@@ -234,10 +255,17 @@ core::Status launch_paged_attention(
         n_kv_hint = std::min(n_kv_hint, params.swa_window);
     }
     const uint32_t wgp_count = query_paged_attention_device_wgp_count(stream.device_id());
-    const uint32_t num_splits = select_paged_attention_splits(
-        params.T, params.n_head_q, params.head_dim, n_kv_hint, params.num_splits_override, wgp_count);
-    const size_t req_scratch = paged_attention_required_scratch_bytes(
-        params.T, params.n_head_q, params.head_dim, n_kv_hint, params.num_splits_override, wgp_count);
+    const bool disallow_split_17_128 = (params.T > 16u && params.tree_mask_dev != nullptr);
+    const uint32_t num_splits = disallow_split_17_128
+                                    ? 1u
+                                    : select_paged_attention_splits(
+                                          params.T, params.n_head_q, params.head_dim, n_kv_hint,
+                                          params.num_splits_override, wgp_count);
+    const size_t req_scratch = disallow_split_17_128
+                                   ? 0u
+                                   : paged_attention_required_scratch_bytes(
+                                         params.T, params.n_head_q, params.head_dim, n_kv_hint,
+                                         params.num_splits_override, wgp_count);
     if (req_scratch > 0u && (params.scratch == nullptr || params.scratch_bytes < req_scratch)) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "launch_paged_attention: insufficient split-KV scratch");
     }
@@ -256,7 +284,10 @@ core::Status launch_paged_attention(
     if (!st.ok()) {
         return st;
     }
-    if (params.T <= 16u && num_splits > 1u) {
+    const bool ran_split_wmma_17_128 =
+        (params.T > 16u && params.T <= 128u && params.tree_mask_dev == nullptr &&
+         (params.head_dim == 64u || params.head_dim == 128u));
+    if ((params.T <= 16u || ran_split_wmma_17_128) && num_splits > 1u) {
         return detail::hip_launch_paged_fa2_merge(stream, params, num_splits);
     }
     return core::Status::Ok();

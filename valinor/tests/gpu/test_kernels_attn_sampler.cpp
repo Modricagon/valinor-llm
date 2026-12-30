@@ -3021,4 +3021,87 @@ TEST_CASE("GPU: Long-context WMMA GQA-4 Split-KV (num_splits=16/32 at n_kv=4096/
             }
         }
     }
+
+    // (F) Round 2 CAT5-R2-H1(b) Regression:
+    //     Warm small-prefill Split-KV WMMA (17 <= T <= 128 when n_kv >= 2048) matches single-split
+    //     k_paged_fa2_prefill_wmma across non-multiple-of-16 T (24, 31, 91, 117), Full & SWA 2048,
+    //     1x (32Q/2KV) & TP=2 (16Q/1KV), F16 & Q8/Q4, within tight FP16 WMMA tolerance & zero extra scratch!
+    {
+        constexpr uint32_t kMaxWarmT = 128u;
+        const uint32_t wgp_cnt = query_paged_attention_device_wgp_count(dev_id);
+        const size_t sc16_bytes = paged_attention_required_scratch_bytes(16u, nHQ, D, kMaxKv, 0u, wgp_cnt);
+        for (uint32_t tw : {24u, 31u, 64u, 91u, 117u, 128u}) {
+            CHECK(select_paged_attention_splits(tw, nHQ, D, 512u, 0u, wgp_cnt) == 1u); // Short KV stays unsplit
+            CHECK(select_paged_attention_splits(tw, nHQ, D, 2048u, 0u, wgp_cnt) >= 2u);
+            CHECK(select_paged_attention_splits(tw, nHQ, D, 16384u, 0u, wgp_cnt) >= 2u);
+            CHECK(paged_attention_required_scratch_bytes(tw, nHQ, D, kMaxKv, 0u, wgp_cnt) <= sc16_bytes);
+        }
+
+        std::vector<uint16_t> h_qw(kMaxWarmT * nHQ * D);
+        std::vector<uint16_t> h_gatew(kMaxWarmT * nHQ * D);
+        uint32_t rng_w = 0xC475u;
+        for (auto& v : h_qw)    { v = f32_to_f16(rand_f32(rng_w, 0.35f)); }
+        for (auto& v : h_gatew) { v = f32_to_f16(rand_f32(rng_w, 0.70f)); }
+        auto d_qw       = HipDeviceBuffer::allocate(h_qw.size() * sizeof(uint16_t), dev_id).value();
+        auto d_gatew    = HipDeviceBuffer::allocate(h_gatew.size() * sizeof(uint16_t), dev_id).value();
+        auto d_o16_wsp  = HipDeviceBuffer::allocate(kMaxWarmT * nHQ * D * sizeof(uint16_t), dev_id).value();
+        auto d_o32_wsp  = HipDeviceBuffer::allocate(kMaxWarmT * nHQ * D * sizeof(float), dev_id).value();
+        auto d_o16_wref = HipDeviceBuffer::allocate(kMaxWarmT * nHQ * D * sizeof(uint16_t), dev_id).value();
+        auto d_o32_wref = HipDeviceBuffer::allocate(kMaxWarmT * nHQ * D * sizeof(float), dev_id).value();
+        auto d_scw      = HipDeviceBuffer::allocate(std::max<size_t>(sc16_bytes, 256u), dev_id).value();
+        REQUIRE(d_qw.copy_from_host(h_qw.data(), h_qw.size() * sizeof(uint16_t)).ok());
+        REQUIRE(d_gatew.copy_from_host(h_gatew.data(), h_gatew.size() * sizeof(uint16_t)).ok());
+
+        for (const auto [k_dt, v_dt] : std::array<std::pair<KvDtype, KvDtype>, 2>{
+                 {{KvDtype::F16, KvDtype::F16}, {KvDtype::Q8, KvDtype::Q4}}}) {
+            auto fx_w = build_paged_kv_fixture(dev_id, kMaxKv, nHKV, D, k_dt, v_dt, 0x517Bu);
+            for (const uint32_t tw : {24u, 31u, 91u, 117u}) {
+                for (const uint32_t swa_w : {0u, 2048u}) {
+                    const uint32_t n_kv = (swa_w > 0u) ? 4096u : 8192u;
+                    CAPTURE(tw);
+                    CAPTURE(swa_w);
+                    CAPTURE(n_kv);
+                    PagedAttentionParams p_split{};
+                    p_split.q_f16           = d_qw.data();
+                    p_split.k_pool          = fx_w.d_k_pool.data();
+                    p_split.v_pool          = fx_w.d_v_pool.data();
+                    p_split.gate_f16_opt    = d_gatew.data();
+                    p_split.out_f16         = d_o16_wsp.data();
+                    p_split.out_f32         = d_o32_wsp.as<float>();
+                    p_split.block_table_dev = fx_w.d_bt.as<int32_t>();
+                    p_split.scratch         = d_scw.data();
+                    p_split.scratch_bytes   = sc16_bytes;
+                    p_split.T               = tw;
+                    p_split.n_head_q        = nHQ;
+                    p_split.n_head_kv       = nHKV;
+                    p_split.head_dim        = D;
+                    p_split.n_kv            = n_kv;
+                    p_split.q_pos_base      = n_kv - tw;
+                    p_split.swa_window      = swa_w;
+                    p_split.causal          = true;
+                    p_split.k_dtype         = k_dt;
+                    p_split.v_dtype         = v_dt;
+
+                    PagedAttentionParams p_ref = p_split;
+                    p_ref.out_f16              = d_o16_wref.data();
+                    p_ref.out_f32              = d_o32_wref.as<float>();
+                    p_ref.num_splits_override  = 1u;
+
+                    REQUIRE(launch_paged_attention(stream, p_split).ok());
+                    REQUIRE(launch_paged_attention(stream, p_ref).ok());
+                    REQUIRE(stream.synchronize().ok());
+
+                    const auto got32 = download_vec<float>(d_o32_wsp, tw * nHQ * D);
+                    const auto ref32 = download_vec<float>(d_o32_wref, tw * nHQ * D);
+                    const auto got16 = download_vec<uint16_t>(d_o16_wsp, tw * nHQ * D);
+                    const auto ref16 = download_vec<uint16_t>(d_o16_wref, tw * nHQ * D);
+                    for (float v : got32) {
+                        REQUIRE(std::isfinite(v));
+                    }
+                    CHECK(max_abs_diff_f32(got32, ref32) < 2.5e-3f);
+                    CHECK(max_abs_diff_f16(got16, ref16) < 4.5e-3f);
+                }
+            }
+        }
+    }
 }

@@ -26,13 +26,35 @@ inline constexpr bool has_gfx12_fp8_v = has_gfx12_fp8<Trait>::value;
 
 struct Gfx12Fp8EmptyRaw {};
 
+template <typename Trait, typename = void>
+struct has_gfx12_fp8_grid_prefetch : std::false_type {};
+
+template <typename Trait>
+struct has_gfx12_fp8_grid_prefetch<Trait, std::void_t<typename Trait::Grid16Fp8>>
+    : std::true_type {};
+
+template <typename Trait>
+inline constexpr bool has_gfx12_fp8_grid_prefetch_v = has_gfx12_fp8_grid_prefetch<Trait>::value;
+
+template <typename Trait, bool kHasGrid = has_gfx12_fp8_grid_prefetch_v<Trait>>
+struct TraitGrid16Fp8OrEmpty {
+    using type = Gfx12Fp8EmptyRaw;
+};
+
+template <typename Trait>
+struct TraitGrid16Fp8OrEmpty<Trait, true> {
+    using type = typename Trait::Grid16Fp8;
+};
+
 template <typename Trait, bool kNative = has_gfx12_fp8_v<Trait>>
 struct Gfx12Fp8Codec;
 
 template <typename Trait>
 struct Gfx12Fp8Codec<Trait, true> {
+    static constexpr bool kHasGridPrefetch = has_gfx12_fp8_grid_prefetch_v<Trait>;
     using RawHdr = typename Trait::RawHdrFp8;
     using Raw16  = typename Trait::Raw16Fp8;
+    using Grid16 = typename TraitGrid16Fp8OrEmpty<Trait>::type;
 
     __device__ static __forceinline__ RawHdr prefetch_hdr(const uint8_t* __restrict__ tp, uint32_t rl) {
         return Trait::prefetch_raw_hdr_fp8(tp, rl);
@@ -50,14 +72,31 @@ struct Gfx12Fp8Codec<Trait, true> {
         uint32_t chunk16) {
         return Trait::prefetch_raw_16_fp8(tp, rl, chunk16);
     }
+    __device__ static __forceinline__ Grid16 prefetch_grid_16(
+        const Raw16& raw_q,
+        const typename Trait::TileHeader& hdr,
+        uint32_t chunk16) {
+        if constexpr (kHasGridPrefetch) {
+            return Trait::prefetch_grid_16_fp8(raw_q, hdr, chunk16);
+        } else {
+            (void)raw_q; (void)hdr; (void)chunk16;
+            return {};
+        }
+    }
     __device__ static __forceinline__ uint4 decode_16(
         const uint8_t* __restrict__ /*tp*/,
         uint32_t /*rl*/,
         const Raw16& raw_q,
+        const Grid16& grid_q,
         const typename Trait::TileHeader& hdr,
         uint32_t chunk16,
         float w_scale) {
-        return Trait::decode_raw_16_fp8(raw_q, hdr, chunk16, w_scale);
+        if constexpr (kHasGridPrefetch) {
+            return Trait::decode_raw_16_fp8_with_grid(raw_q, grid_q, hdr, chunk16, w_scale);
+        } else {
+            (void)grid_q;
+            return Trait::decode_raw_16_fp8(raw_q, hdr, chunk16, w_scale);
+        }
     }
 };
 
@@ -66,8 +105,10 @@ struct Gfx12Fp8Codec<Trait, true> {
 // directly via 8 hardware v_cvt_pk_fp8_f32 instructions!
 template <typename Trait>
 struct Gfx12Fp8Codec<Trait, false> {
+    static constexpr bool kHasGridPrefetch = false;
     using RawHdr = Gfx12Fp8EmptyRaw;
     using Raw16  = Gfx12Fp8EmptyRaw;
+    using Grid16 = Gfx12Fp8EmptyRaw;
 
     __device__ static __forceinline__ RawHdr prefetch_hdr(const uint8_t* __restrict__ /*tp*/, uint32_t /*rl*/) {
         return {};
@@ -85,10 +126,17 @@ struct Gfx12Fp8Codec<Trait, false> {
         uint32_t /*chunk16*/) {
         return {};
     }
+    __device__ static __forceinline__ Grid16 prefetch_grid_16(
+        const Raw16& /*raw_q*/,
+        const typename Trait::TileHeader& /*hdr*/,
+        uint32_t /*chunk16*/) {
+        return {};
+    }
     __device__ static __forceinline__ uint4 decode_16(
         const uint8_t* __restrict__ tp,
         uint32_t rl,
         const Raw16& /*raw_q*/,
+        const Grid16& /*grid_q*/,
         const typename Trait::TileHeader& hdr,
         uint32_t chunk16,
         float w_scale) {
@@ -225,10 +273,11 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
     {
         uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
         if (w_valid) {
-            const auto raw_h = Codec::prefetch_hdr(tp, w_rl);
-            hdr              = Codec::unpack_hdr(tp, w_rl, raw_h, w_scale);
-            const auto raw_q = Codec::prefetch_16(tp, w_rl, w_seg);
-            w_fp8            = Codec::decode_16(tp, w_rl, raw_q, hdr, w_seg, w_scale);
+            const auto raw_h  = Codec::prefetch_hdr(tp, w_rl);
+            hdr               = Codec::unpack_hdr(tp, w_rl, raw_h, w_scale);
+            const auto raw_q  = Codec::prefetch_16(tp, w_rl, w_seg);
+            const auto grid_q = Codec::prefetch_grid_16(raw_q, hdr, w_seg);
+            w_fp8             = Codec::decode_16(tp, w_rl, raw_q, grid_q, hdr, w_seg, w_scale);
         }
         smem_w[0][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
         smem_w[0][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
@@ -286,6 +335,9 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
 
         // 2. Execute 2 K-steps (up to 16 FP8 WMMAs/wave) on current LDS buffer.
         //    kFullWg == true eliminates all inner accumulator PHI nodes & register copies!
+        //    CAT3-R2-HIGH-1: Between k=0 and k=1 WMMAs, launch dependent __constant__ codebook
+        //    gathers (Codec::prefetch_grid_16) so 100% of LUT gather latency hides behind k=1 WMMAs!
+        typename Codec::Grid16 next_grid{};
         if constexpr (kFullWg) {
             // Stream B fragments 2-at-a-time with sched_barrier between k=0 and k=1 so VGPR count
             // stays <= 128 -> unlocks 3 WGs/CU (192 WGs/wave on RX 9070 XT, fitting all 144 WGs of
@@ -314,6 +366,16 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
                 acc[1][2] = wmma_f32_16x16x16_fp8_fp8(a1, b2, acc[1][2]);
                 acc[0][3] = wmma_f32_16x16x16_fp8_fp8(a0, b3, acc[0][3]);
                 acc[1][3] = wmma_f32_16x16x16_fp8_fp8(a1, b3, acc[1][3]);
+                if constexpr (Codec::kHasGridPrefetch) {
+                    if (k == 0 && has_next) {
+                        if constexpr (!kAlwaysSameKt) {
+                            if (new_kt) {
+                                hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
+                            }
+                        }
+                        next_grid = Codec::prefetch_grid_16(next_raw, hdr, n_sb * 2u + w_seg);
+                    }
+                }
                 __builtin_amdgcn_sched_barrier(0);
             }
         } else if (act_n0) {
@@ -346,24 +408,45 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
                     acc[0][3] = wmma_f32_16x16x16_fp8_fp8(a0, b3, acc[0][3]);
                     acc[1][3] = wmma_f32_16x16x16_fp8_fp8(a1, b3, acc[1][3]);
                 }
+                if constexpr (Codec::kHasGridPrefetch) {
+                    if (k == 0 && has_next && w_valid) {
+                        if constexpr (!kAlwaysSameKt) {
+                            if (new_kt) {
+                                hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
+                            }
+                        }
+                        next_grid = Codec::prefetch_grid_16(next_raw, hdr, n_sb * 2u + w_seg);
+                    }
+                }
+            }
+        } else {
+            if constexpr (Codec::kHasGridPrefetch) {
+                if (has_next && w_valid) {
+                    if constexpr (!kAlwaysSameKt) {
+                        if (new_kt) {
+                            hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
+                        }
+                    }
+                    next_grid = Codec::prefetch_grid_16(next_raw, hdr, n_sb * 2u + w_seg);
+                }
             }
         }
 
-        // 3. Decode prefetched weights to FP8 & write next LDS tile
+        // 3. Store prefetched X first (frees next_xv 4 VGPRs before decode_16!), then decode weights to FP8
         if (has_next) {
+            smem_x[kNxt][w_r][ws0] = make_uint2(next_xv.x, next_xv.y);
+            smem_x[kNxt][w_r][ws1] = make_uint2(next_xv.z, next_xv.w);
             uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
             if (kFullWg || w_valid) {
-                if constexpr (!kAlwaysSameKt) {
+                if constexpr (!Codec::kHasGridPrefetch && !kAlwaysSameKt) {
                     if (new_kt) {
                         hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
                     }
                 }
-                w_fp8 = Codec::decode_16(tp, w_rl, next_raw, hdr, n_sb * 2u + w_seg, w_scale);
+                w_fp8 = Codec::decode_16(tp, w_rl, next_raw, next_grid, hdr, n_sb * 2u + w_seg, w_scale);
             }
             smem_w[kNxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
             smem_w[kNxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
-            smem_x[kNxt][w_r][ws0] = make_uint2(next_xv.x, next_xv.y);
-            smem_x[kNxt][w_r][ws1] = make_uint2(next_xv.z, next_xv.w);
         }
 
         lds_barrier();
@@ -603,10 +686,11 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
     {
         uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
         if (w_valid) {
-            const auto raw_h = Codec::prefetch_hdr(tp, w_rl);
-            hdr              = Codec::unpack_hdr(tp, w_rl, raw_h, w_scale);
-            const auto raw_q = Codec::prefetch_16(tp, w_rl, w_seg);
-            w_fp8            = Codec::decode_16(tp, w_rl, raw_q, hdr, w_seg, w_scale);
+            const auto raw_h  = Codec::prefetch_hdr(tp, w_rl);
+            hdr               = Codec::unpack_hdr(tp, w_rl, raw_h, w_scale);
+            const auto raw_q  = Codec::prefetch_16(tp, w_rl, w_seg);
+            const auto grid_q = Codec::prefetch_grid_16(raw_q, hdr, w_seg);
+            w_fp8             = Codec::decode_16(tp, w_rl, raw_q, grid_q, hdr, w_seg, w_scale);
         }
         if (is_up) {
             smem_wu[0][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
@@ -665,6 +749,8 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
 
         // Execute 2 K-steps (up to 16 FP8 WMMAs/wave: 8 gate + 8 up).
         // kFullWg == true eliminates all inner accumulator PHI nodes & register copies!
+        // CAT3-R2-HIGH-1: Between k=0 and k=1 WMMAs, issue dependent __constant__ codebook gathers!
+        typename Codec::Grid16 next_grid{};
         if constexpr (kFullWg) {
             #pragma unroll
             for (int k = 0; k < 2; ++k) {
@@ -690,6 +776,20 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
                 acc_g[1][1] = wmma_f32_16x16x16_fp8_fp8(ag1, b1, acc_g[1][1]);
                 acc_u[0][1] = wmma_f32_16x16x16_fp8_fp8(au0, b1, acc_u[0][1]);
                 acc_u[1][1] = wmma_f32_16x16x16_fp8_fp8(au1, b1, acc_u[1][1]);
+                if (k == 0 && has_next) {
+                    // Store next_xv early into smem_x[kNxt] before grid prefetch / k=1 WMMAs
+                    // to free 4 VGPRs and keep codebook SwiGLU kernels <= 128 VGPRs (2 WGs/WGP!).
+                    smem_x[kNxt][x_r][xs0] = make_uint2(next_xv.x, next_xv.y);
+                    smem_x[kNxt][x_r][xs1] = make_uint2(next_xv.z, next_xv.w);
+                    if constexpr (Codec::kHasGridPrefetch) {
+                        if constexpr (!kAlwaysSameKt) {
+                            if (new_kt) {
+                                hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
+                            }
+                        }
+                        next_grid = Codec::prefetch_grid_16(next_raw, hdr, n_sb * 2u + w_seg);
+                    }
+                }
                 __builtin_amdgcn_sched_barrier(0);
             }
         } else if (act_t0) {
@@ -718,18 +818,47 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
                     acc_u[0][1] = wmma_f32_16x16x16_fp8_fp8(au0, b1, acc_u[0][1]);
                     acc_u[1][1] = wmma_f32_16x16x16_fp8_fp8(au1, b1, acc_u[1][1]);
                 }
+                if (k == 0 && has_next) {
+                    smem_x[kNxt][x_r][xs0] = make_uint2(next_xv.x, next_xv.y);
+                    smem_x[kNxt][x_r][xs1] = make_uint2(next_xv.z, next_xv.w);
+                    if constexpr (Codec::kHasGridPrefetch) {
+                        if (w_valid) {
+                            if constexpr (!kAlwaysSameKt) {
+                                if (new_kt) {
+                                    hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
+                                }
+                            }
+                            next_grid = Codec::prefetch_grid_16(next_raw, hdr, n_sb * 2u + w_seg);
+                        }
+                    }
+                }
+            }
+        } else {
+            if (has_next) {
+                smem_x[kNxt][x_r][xs0] = make_uint2(next_xv.x, next_xv.y);
+                smem_x[kNxt][x_r][xs1] = make_uint2(next_xv.z, next_xv.w);
+                if constexpr (Codec::kHasGridPrefetch) {
+                    if (w_valid) {
+                        if constexpr (!kAlwaysSameKt) {
+                            if (new_kt) {
+                                hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
+                            }
+                        }
+                        next_grid = Codec::prefetch_grid_16(next_raw, hdr, n_sb * 2u + w_seg);
+                    }
+                }
             }
         }
 
         if (has_next) {
             uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
             if (kFullWg || w_valid) {
-                if constexpr (!kAlwaysSameKt) {
+                if constexpr (!Codec::kHasGridPrefetch && !kAlwaysSameKt) {
                     if (new_kt) {
                         hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
                     }
                 }
-                w_fp8 = Codec::decode_16(tp, w_rl, next_raw, hdr, n_sb * 2u + w_seg, w_scale);
+                w_fp8 = Codec::decode_16(tp, w_rl, next_raw, next_grid, hdr, n_sb * 2u + w_seg, w_scale);
             }
             if (is_up) {
                 smem_wu[kNxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
@@ -738,8 +867,6 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
                 smem_wg[kNxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
                 smem_wg[kNxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
             }
-            smem_x[kNxt][x_r][xs0] = make_uint2(next_xv.x, next_xv.y);
-            smem_x[kNxt][x_r][xs1] = make_uint2(next_xv.z, next_xv.w);
         }
 
         lds_barrier();
@@ -935,10 +1062,11 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
     {
         uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
         if (w_valid) {
-            const auto raw_h = Codec::prefetch_hdr(tp, w_rl);
-            hdr              = Codec::unpack_hdr(tp, w_rl, raw_h, w_scale);
-            const auto raw_q = Codec::prefetch_16(tp, w_rl, w_seg);
-            w_fp8            = Codec::decode_16(tp, w_rl, raw_q, hdr, w_seg, w_scale);
+            const auto raw_h  = Codec::prefetch_hdr(tp, w_rl);
+            hdr               = Codec::unpack_hdr(tp, w_rl, raw_h, w_scale);
+            const auto raw_q  = Codec::prefetch_16(tp, w_rl, w_seg);
+            const auto grid_q = Codec::prefetch_grid_16(raw_q, hdr, w_seg);
+            w_fp8             = Codec::decode_16(tp, w_rl, raw_q, grid_q, hdr, w_seg, w_scale);
         }
         smem_w[0][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
         smem_w[0][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
@@ -994,6 +1122,7 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
             }
         }
 
+        typename Codec::Grid16 next_grid{};
         if constexpr (kFullWg) {
             // Stream B fragments 2-at-a-time with sched_barrier between k=0 and k=1 so VGPR count
             // stays <= 128 -> unlocks 3 WGs/CU (192 WGs/wave on RX 9070 XT, fitting all 144 WGs of
@@ -1022,6 +1151,16 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
                 acc[1][2] = wmma_f32_16x16x16_fp8_fp8(a1, b2, acc[1][2]);
                 acc[0][3] = wmma_f32_16x16x16_fp8_fp8(a0, b3, acc[0][3]);
                 acc[1][3] = wmma_f32_16x16x16_fp8_fp8(a1, b3, acc[1][3]);
+                if constexpr (Codec::kHasGridPrefetch) {
+                    if (k == 0 && has_next) {
+                        if constexpr (!kAlwaysSameKt) {
+                            if (new_kt) {
+                                hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
+                            }
+                        }
+                        next_grid = Codec::prefetch_grid_16(next_raw, hdr, n_sb * 2u + w_seg);
+                    }
+                }
                 __builtin_amdgcn_sched_barrier(0);
             }
         } else if (act_n0) {
@@ -1054,23 +1193,44 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
                     acc[0][3] = wmma_f32_16x16x16_fp8_fp8(a0, b3, acc[0][3]);
                     acc[1][3] = wmma_f32_16x16x16_fp8_fp8(a1, b3, acc[1][3]);
                 }
+                if constexpr (Codec::kHasGridPrefetch) {
+                    if (k == 0 && has_next && w_valid) {
+                        if constexpr (!kAlwaysSameKt) {
+                            if (new_kt) {
+                                hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
+                            }
+                        }
+                        next_grid = Codec::prefetch_grid_16(next_raw, hdr, n_sb * 2u + w_seg);
+                    }
+                }
+            }
+        } else {
+            if constexpr (Codec::kHasGridPrefetch) {
+                if (has_next && w_valid) {
+                    if constexpr (!kAlwaysSameKt) {
+                        if (new_kt) {
+                            hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
+                        }
+                    }
+                    next_grid = Codec::prefetch_grid_16(next_raw, hdr, n_sb * 2u + w_seg);
+                }
             }
         }
 
         if (has_next) {
+            smem_x[kNxt][w_r][ws0] = make_uint2(next_xv.x, next_xv.y);
+            smem_x[kNxt][w_r][ws1] = make_uint2(next_xv.z, next_xv.w);
             uint4 w_fp8 = make_uint4(0u, 0u, 0u, 0u);
             if (kFullWg || w_valid) {
-                if constexpr (!kAlwaysSameKt) {
+                if constexpr (!Codec::kHasGridPrefetch && !kAlwaysSameKt) {
                     if (new_kt) {
                         hdr = Codec::unpack_hdr(tp, w_rl, next_hdr, w_scale);
                     }
                 }
-                w_fp8 = Codec::decode_16(tp, w_rl, next_raw, hdr, n_sb * 2u + w_seg, w_scale);
+                w_fp8 = Codec::decode_16(tp, w_rl, next_raw, next_grid, hdr, n_sb * 2u + w_seg, w_scale);
             }
             smem_w[kNxt][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
             smem_w[kNxt][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
-            smem_x[kNxt][w_r][ws0] = make_uint2(next_xv.x, next_xv.y);
-            smem_x[kNxt][w_r][ws1] = make_uint2(next_xv.z, next_xv.w);
         }
 
         lds_barrier();

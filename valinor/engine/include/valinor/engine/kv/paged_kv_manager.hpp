@@ -41,7 +41,10 @@ struct PagedKvConfig {
     [[nodiscard]] bool is_layer_swa(uint32_t layer_idx) const noexcept;
     [[nodiscard]] KvBackingMode backing_for_layer(uint32_t layer_idx) const noexcept;
 
-    // Strictly bounded SWA ring size per sequence: ceil(swa_window / block_size) + 2.
+    // Strictly bounded steady-state SWA ring size per sequence: ceil(swa_window / block_size) + 2.
+    [[nodiscard]] uint32_t swa_base_ring_blocks() const noexcept;
+
+    // Total per-sequence SWA ring slots (steady-state base ring + active prefill chunk headroom).
     [[nodiscard]] uint32_t swa_ring_blocks() const noexcept;
 
     // Maximum collision-free prefill chunk size at start_pos given the SWA ring size.
@@ -152,6 +155,11 @@ public:
 
     [[nodiscard]] core::Status truncate_seq(uint32_t seq_id, uint32_t new_len);
     [[nodiscard]] core::Status free_seq(uint32_t seq_id);
+
+    // Release expired SWA ring slots strictly older than the live swa_base_ring_blocks() window
+    // after a step/chunk completes so multi-slot pools only hold swa_extra_ring_blocks ONCE
+    // for the single actively prefilling sequence (CAT5-R2-B1).
+    uint32_t trim_expired_swa_blocks(uint32_t seq_id) noexcept;
 
     // Free blocks plus unreferenced cached blocks that can be evicted cleanly without OOM.
     [[nodiscard]] uint32_t reclaimable_full_blocks() const noexcept;

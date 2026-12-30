@@ -270,6 +270,7 @@ public:
     [[nodiscard]] void*       host_fc_stage_dst_ptr() const noexcept override;
     [[nodiscard]] uint64_t    host_fc_bytes() const noexcept override;
     void                      set_fc_staged_ready(bool ready) noexcept override;
+    void                      set_fc_staged_ptr(void* dev_ptr) noexcept override;
 
     void set_graphs_enabled(bool enabled) noexcept override;
     void reset_graphs() noexcept override;

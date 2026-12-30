@@ -217,6 +217,7 @@ public:
     [[nodiscard]] virtual void*       host_fc_stage_dst_ptr() const noexcept { return nullptr; }
     [[nodiscard]] virtual uint64_t    host_fc_bytes() const noexcept { return 0u; }
     virtual void                      set_fc_staged_ready(bool /*ready*/) noexcept {}
+    virtual void                      set_fc_staged_ptr(void* /*dev_ptr*/) noexcept {}
 
     virtual void set_graphs_enabled(bool /*enabled*/) noexcept {}
     virtual void reset_graphs() noexcept {}

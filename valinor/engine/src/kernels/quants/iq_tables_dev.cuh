@@ -82,10 +82,10 @@ __device__ __forceinline__ uint32_t iq4nl_lookup4_u8_bias128(uint32_t sel) {
 #endif
 }
 
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
-// 2 KiB (32 L0 cache lines, 6% of RDNA 3/4 32 KiB L0 Vector Cache!) packed Half2 pair LUT for IQ4NL:
+#if defined(__HIP_DEVICE_COMPILE__)
+// 2 KiB (512 x Half2) packed Half2 pair LUT for IQ4NL:
 // idx = (byte) | (shift_flag << 8) -> Half2(iq4nl(lo4, sh), iq4nl(hi4, sh)).
-// Replaces 24 VALU ops per 8 weights with 4 L0-resident 32-bit loads + 8 bit-exact v_fma_mix (ZERO LDS!).
+// Used via __constant__ L0 VC on gfx11 and cooperatively loaded into 2 KiB LDS on gfx12 (zero L0 VC bank stalls!).
 alignas(64) static __device__ __constant__ uint32_t kDevIq4NlPairF16[512] = {
     0xD7F0D7F0u, 0xD7F0D680u, 0xD7F0D530u, 0xD7F0D410u, 0xD7F0D220u, 0xD7F0D060u, 0xD7F0CD80u, 0xD7F0C900u,
     0xD7F03C00u, 0xD7F04A80u, 0xD7F04E40u, 0xD7F050C0u, 0xD7F052A0u, 0xD7F05450u, 0xD7F05590u, 0xD7F05710u,
@@ -161,7 +161,7 @@ __device__ __forceinline__ void decode_iq4nl_shift_u32_8_f16(
     uint32_t lut_f16_bits,
     _Float16* out8) {
     (void)lut_f16_bits;
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
     const uint32_t sh8 = shift_flag << 8u;
     const uint32_t p0  = kDevIq4NlPairF16[(w & 0xFFu) | sh8];
     const uint32_t p1  = kDevIq4NlPairF16[((w >> 8u) & 0xFFu) | sh8];
@@ -284,10 +284,10 @@ __device__ __forceinline__ uint32_t iq3nl_lookup4_u8_bias128(uint32_t ql8, uint3
 #endif
 }
 
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
-// 512-byte (8 L0 cache lines, 1.5% of RDNA 3 32 KiB L0 Vector Cache!) packed Half2 pair LUT for IQ3NL:
+#if defined(__HIP_DEVICE_COMPILE__)
+// 512-byte (8 L0 cache lines) packed Half2 pair LUT for IQ3NL:
 // idx = (ql4) | (qh2 << 4) | (shift_flag << 6) -> Half2(iq3nl(q0, sh), iq3nl(q1, sh)).
-// Eliminates 12x v_mul_u32_u24 + 4x v_perm + 8x Half2 adds with ZERO LDS bank conflicts!
+// On gfx11: read directly from 32 KiB L0 VC (auto-bypasses LDS > 256 B); on gfx12: loaded into 512 B LDS!
 alignas(64) static __device__ __constant__ uint32_t kDevIq3NlPairF16[128] = {
     0xD3E0D3E0u, 0xD3E0D100u, 0xD3E0CDC0u, 0xD3E0C900u, 0xD100D3E0u, 0xD100D100u, 0xD100CDC0u, 0xD100C900u,
     0xCDC0D3E0u, 0xCDC0D100u, 0xCDC0CDC0u, 0xCDC0C900u, 0xC900D3E0u, 0xC900D100u, 0xC900CDC0u, 0xC900C900u,

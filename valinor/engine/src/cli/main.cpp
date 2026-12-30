@@ -161,6 +161,7 @@ struct CliOptions {
     bool                    run_bench_shapes       = false;
     std::filesystem::path   bench_shapes_json_path;
     bool                    run_bench_long_ctx     = false;
+    bool                    bench_long_ctx_enforce = false;
     std::filesystem::path   bench_long_ctx_json_path;
     bool                    run_bench_slice        = false;
     std::optional<uint32_t> l2_flush_mb;
@@ -265,6 +266,7 @@ void print_usage() {
         << "  --bench-shapes-json <path> Export --bench-shapes report JSON\n"
         << "  --bench-long-ctx           Run WP-H4 Tier-1 512->32K KV decode scaling probe\n"
         << "  --bench-long-ctx-json <p>  Export --bench-long-ctx report JSON\n"
+        << "  --bench-long-ctx-enforce   Exit 1 if --bench-long-ctx unified BW+WMMA gate or zero-thrash fails\n"
         << "  --bench-slice              Run 2-layer quant-slice Rule A/B/C roofline probe (T=1, T=16, T=512)\n"
         << "  --l2-flush-mb <N>          Flush N MiB GPU L2/MALL scratch between timed decode iterations (0=off)\n"
         << "  --calibrated-read-gbps <f> Override pre-calibrated sustained GPU read BW (GB/s)\n"
@@ -745,6 +747,9 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             opts.bench_shapes_json_path = std::filesystem::path(*v);
         } else if (arg == "--bench-long-ctx") {
             opts.run_bench_long_ctx = true;
+        } else if (arg == "--bench-long-ctx-enforce") {
+            opts.run_bench_long_ctx     = true;
+            opts.bench_long_ctx_enforce = true;
         } else if (arg == "--bench-long-ctx-json") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -2205,9 +2210,11 @@ int main(int argc, char** argv) {
 
     if (opts.run_bench_long_ctx) {
         std::string gpu_label;
+        std::string gcn_arch;
         for (const auto& d : devs.value()) {
             if (d.device_id == device_id) {
                 gpu_label = std::to_string(runner->world_size()) + "x " + d.name + " (" + d.gcn_arch_name + ")";
+                gcn_arch  = d.gcn_arch_name;
                 break;
             }
         }
@@ -2215,6 +2222,7 @@ int main(int argc, char** argv) {
         lccfg.l2_flush_mb          = opts.l2_flush_mb.value_or(0u);
         lccfg.calibrated_read_gbps = opts.calibrated_read_gbps;
         lccfg.hardware_label       = gpu_label;
+        lccfg.gcn_arch_name        = gcn_arch;
 
         auto lcres = engine::bench::run_long_ctx_benchmark(*runner, lccfg);
         if (!lcres.ok()) {
@@ -2267,6 +2275,9 @@ int main(int argc, char** argv) {
                 std::cerr << "[valinor-engine] failed writing --bench-long-ctx-json: " << st.to_string() << "\n";
                 return 1;
             }
+        }
+        if (opts.bench_long_ctx_enforce && (!lcrep.passed || lcrep.graph_thrash_captures > 0u)) {
+            return 1;
         }
         return 0;
     }

@@ -1946,6 +1946,8 @@ __global__ void k_paged_fa2_decode_wmma(
     __shared__ DecodeSmem smem;
 
     const uint32_t h_q      = blockIdx.x;
+    const uint32_t t_base   = blockIdx.y * 16u;
+    const uint32_t T_tile   = (T > t_base) ? ((T - t_base < 16u) ? (T - t_base) : 16u) : 0u;
     const uint32_t split_id = blockIdx.z;
     const uint32_t tid      = threadIdx.x;
     const uint32_t wave_id  = tid >> 5u;
@@ -1956,42 +1958,43 @@ __global__ void k_paged_fa2_decode_wmma(
                                    ? ((gqa_q_offset + h_q) / gqa_ratio - gqa_kv_offset)
                                    : (h_q / gqa_ratio);
 
-    const uint32_t  n_kv_dyn   = (step_params_dev != nullptr) ? step_params_dev->n_kv : n_kv_fallback;
-    const uint32_t  q_base_dyn = (step_params_dev != nullptr) ? step_params_dev->pos : q_pos_base_fallback;
-    const int32_t*  bt         = (block_table_override != nullptr)
-                                     ? block_table_override
-                                     : ((step_params_dev != nullptr) ? step_params_dev->kv_block_table_dev : nullptr);
-    const uint32_t* tmask      = (tree_mask_override != nullptr)
-                                     ? tree_mask_override
-                                     : ((step_params_dev != nullptr) ? step_params_dev->tree_mask_dev : nullptr);
+    const uint32_t  n_kv_dyn        = (step_params_dev != nullptr) ? step_params_dev->n_kv : n_kv_fallback;
+    const uint32_t  q_base_dyn      = (step_params_dev != nullptr) ? step_params_dev->pos : q_pos_base_fallback;
+    const uint32_t  q_tile_base_dyn = q_base_dyn + t_base;
+    const int32_t*  bt              = (block_table_override != nullptr)
+                                          ? block_table_override
+                                          : ((step_params_dev != nullptr) ? step_params_dev->kv_block_table_dev : nullptr);
+    const uint32_t* tmask           = (tree_mask_override != nullptr)
+                                          ? tree_mask_override
+                                          : ((step_params_dev != nullptr) ? step_params_dev->tree_mask_dev : nullptr);
 
     const bool     has_tree = (tmask != nullptr);
     const uint32_t n_prefix = (has_tree && n_kv_dyn >= T) ? (n_kv_dyn - T) : 0u;
 
-    // 1. Cooperatively load Q[0..T-1, h_q, 0..HEAD_DIM-1] into q_lds[16][kQStride] & tmask_lds[16]
+    // 1. Cooperatively load Q[t_base..t_base+T_tile-1, h_q, 0..HEAD_DIM-1] into q_lds[16][kQStride] & tmask_lds[16]
     if (tid < 16u) {
-        tmask_lds[tid] = (has_tree && tid < T) ? tmask[tid] : 0u;
+        tmask_lds[tid] = (has_tree && tid < T_tile) ? tmask[t_base + tid] : 0u;
     }
     for (uint32_t t = wave_id; t < 16u; t += kFa2Waves) {
         if constexpr (HEAD_DIM == 128u) {
-            const uint2 val = (t < T)
-                ? reinterpret_cast<const uint2*>(q_f16 + (static_cast<size_t>(t) * n_head_q + h_q) * 128u)[lane]
+            const uint2 val = (t < T_tile)
+                ? reinterpret_cast<const uint2*>(q_f16 + (static_cast<size_t>(t_base + t) * n_head_q + h_q) * 128u)[lane]
                 : make_uint2(0u, 0u);
             *reinterpret_cast<uint2*>(&q_lds[t][lane * 4u]) = val;
         } else {
-            const uint32_t val = (t < T)
-                ? reinterpret_cast<const uint32_t*>(q_f16 + (static_cast<size_t>(t) * n_head_q + h_q) * 64u)[lane]
+            const uint32_t val = (t < T_tile)
+                ? reinterpret_cast<const uint32_t*>(q_f16 + (static_cast<size_t>(t_base + t) * n_head_q + h_q) * 64u)[lane]
                 : 0u;
             *reinterpret_cast<uint32_t*>(&q_lds[t][lane * 2u]) = val;
         }
     }
     lds_barrier();
 
-    // 2. Compute block range for this split across all T tokens (clamping tree verify to live draft_n_nodes!)
-    const uint32_t tile_kv_start  = (swa_window > 0u && q_base_dyn >= swa_window)
-                                        ? (q_base_dyn - swa_window + 1u)
+    // 2. Compute block range for this split across this Q-tile (clamping tree verify to live draft_n_nodes!)
+    const uint32_t tile_kv_start  = (swa_window > 0u && q_tile_base_dyn >= swa_window)
+                                        ? (q_tile_base_dyn - swa_window + 1u)
                                         : 0u;
-    const uint32_t q_pos_hi       = q_base_dyn + (T - 1u);
+    const uint32_t q_pos_hi       = q_tile_base_dyn + ((T_tile > 0u) ? (T_tile - 1u) : 0u);
     const uint32_t tree_valid_end = (has_tree && step_params_dev != nullptr && step_params_dev->draft_n_nodes > 0u)
                                         ? (n_prefix + step_params_dev->draft_n_nodes)
                                         : n_kv_dyn;
@@ -2073,12 +2076,12 @@ __global__ void k_paged_fa2_decode_wmma(
             const uint32_t t       = wmma_out_row(lane, i);
             const uint32_t tm      = has_tree ? tmask_lds[t] : 0u;
             const uint32_t q_depth = (has_tree && tm != 0u) ? (static_cast<uint32_t>(__popc(tm)) - 1u) : t;
-            const uint32_t q_pos   = q_base_dyn + q_depth;
+            const uint32_t q_pos   = q_tile_base_dyn + q_depth;
             const uint32_t r_start = (swa_window > 0u && q_pos >= swa_window) ? (q_pos - swa_window + 1u) : 0u;
             const uint32_t r_end   = (!has_tree && (causal_flag != 0u))
                                          ? ((q_pos + 1u < n_kv_dyn) ? (q_pos + 1u) : n_kv_dyn)
                                          : n_kv_dyn;
-            bool valid = (t < T) && (kv_pos >= r_start) && (kv_pos < r_end);
+            bool valid = (t < T_tile) && (kv_pos >= r_start) && (kv_pos < r_end);
             if (valid && has_tree && kv_pos >= n_prefix) {
                 const uint32_t tree_idx = kv_pos - n_prefix;
                 valid = (tree_idx < 32u) && (((tm >> tree_idx) & 1u) != 0u);
@@ -2196,7 +2199,8 @@ __global__ void k_paged_fa2_decode_wmma(
         lds_barrier();
 
         // All 4 waves cooperatively reduce & emit tokens t = wave_id, wave_id+4, ...
-        for (uint32_t t = wave_id; t < T; t += kFa2Waves) {
+        for (uint32_t t = wave_id; t < T_tile; t += kFa2Waves) {
+            const size_t t_global = static_cast<size_t>(t_base + t);
             float m_tot = -INFINITY;
             #pragma unroll
             for (uint32_t w = 0u; w < kFa2Waves; ++w) {
@@ -2213,7 +2217,7 @@ __global__ void k_paged_fa2_decode_wmma(
 
             if (num_splits == 1u) {
                 const float  inv_l = (l_tot > 0.0f) ? fa2_fast_rcpf(l_tot) : 0.0f;
-                const size_t q_off = (static_cast<size_t>(t) * n_head_q + h_q) * HEAD_DIM;
+                const size_t q_off = (t_global * n_head_q + h_q) * HEAD_DIM;
                 for (uint32_t d_local = lane; d_local < kHalfD; d_local += 32u) {
                     const uint32_t d = half * kHalfD + d_local;
                     float o_val = smem.red.o[0][t][d_local] * w_sc0 +
@@ -2233,7 +2237,7 @@ __global__ void k_paged_fa2_decode_wmma(
                 }
             } else {
                 const size_t slot_stride = static_cast<size_t>(HEAD_DIM) + 4u;
-                const size_t slot_idx    = (static_cast<size_t>(t) * n_head_q + h_q) * num_splits + split_id;
+                const size_t slot_idx    = (t_global * n_head_q + h_q) * num_splits + split_id;
                 float*       dst         = scratch_f32 + slot_idx * slot_stride;
                 if (half == 0u && lane == 0u) {
                     dst[0] = (l_tot > 0.0f) ? (m_tot * kLn2) : -INFINITY;
@@ -2302,6 +2306,8 @@ __global__ void k_paged_fa2_decode_wmma_gqa(
     __shared__ GqaDecodeSmem smem;
 
     const uint32_t h_group  = blockIdx.x;
+    const uint32_t t_base   = blockIdx.y * 16u;
+    const uint32_t T_tile   = (T > t_base) ? ((T - t_base < 16u) ? (T - t_base) : 16u) : 0u;
     const uint32_t split_id = blockIdx.z;
     const uint32_t tid      = threadIdx.x;
     const uint32_t wave_id  = tid >> 5u;
@@ -2313,34 +2319,35 @@ __global__ void k_paged_fa2_decode_wmma_gqa(
                                    ? ((gqa_q_offset + h_group * kFa2Waves) / gqa_ratio - gqa_kv_offset)
                                    : ((h_group * kFa2Waves) / gqa_ratio);
 
-    const uint32_t  n_kv_dyn   = (step_params_dev != nullptr) ? step_params_dev->n_kv : n_kv_fallback;
-    const uint32_t  q_base_dyn = (step_params_dev != nullptr) ? step_params_dev->pos : q_pos_base_fallback;
-    const int32_t*  bt         = (block_table_override != nullptr)
-                                     ? block_table_override
-                                     : ((step_params_dev != nullptr) ? step_params_dev->kv_block_table_dev : nullptr);
-    const uint32_t* tmask      = (tree_mask_override != nullptr)
-                                     ? tree_mask_override
-                                     : ((step_params_dev != nullptr) ? step_params_dev->tree_mask_dev : nullptr);
+    const uint32_t  n_kv_dyn        = (step_params_dev != nullptr) ? step_params_dev->n_kv : n_kv_fallback;
+    const uint32_t  q_base_dyn      = (step_params_dev != nullptr) ? step_params_dev->pos : q_pos_base_fallback;
+    const uint32_t  q_tile_base_dyn = q_base_dyn + t_base;
+    const int32_t*  bt              = (block_table_override != nullptr)
+                                          ? block_table_override
+                                          : ((step_params_dev != nullptr) ? step_params_dev->kv_block_table_dev : nullptr);
+    const uint32_t* tmask           = (tree_mask_override != nullptr)
+                                          ? tree_mask_override
+                                          : ((step_params_dev != nullptr) ? step_params_dev->tree_mask_dev : nullptr);
 
     const bool     has_tree = (tmask != nullptr);
     const uint32_t n_prefix = (has_tree && n_kv_dyn >= T) ? (n_kv_dyn - T) : 0u;
 
     // 1. Each wave loads its own Q head once into q_reg[kDBlocks] via q_stage (ZERO ds_load for Q in loop!)
     if (tid < 16u) {
-        tmask_lds[tid] = (has_tree && tid < T) ? tmask[tid] : 0u;
+        tmask_lds[tid] = (has_tree && tid < T_tile) ? tmask[t_base + tid] : 0u;
     }
     for (uint32_t t = 0u; t < 16u; ++t) {
         if constexpr (HEAD_DIM == 128u) {
             uint2 val = make_uint2(0u, 0u);
-            if (t < T) {
-                const size_t q_off = (static_cast<size_t>(t) * n_head_q + h_q) * 128u;
+            if (t < T_tile) {
+                const size_t q_off = (static_cast<size_t>(t_base + t) * n_head_q + h_q) * 128u;
                 val = reinterpret_cast<const uint2*>(q_f16 + q_off)[lane];
             }
             *reinterpret_cast<uint2*>(&smem.q_stage[wave_id][t][lane * 4u]) = val;
         } else {
             uint32_t val = 0u;
-            if (t < T) {
-                const size_t q_off = (static_cast<size_t>(t) * n_head_q + h_q) * 64u;
+            if (t < T_tile) {
+                const size_t q_off = (static_cast<size_t>(t_base + t) * n_head_q + h_q) * 64u;
                 val = reinterpret_cast<const uint32_t*>(q_f16 + q_off)[lane];
             }
             *reinterpret_cast<uint32_t*>(&smem.q_stage[wave_id][t][lane * 2u]) = val;
@@ -2354,11 +2361,11 @@ __global__ void k_paged_fa2_decode_wmma_gqa(
     }
     lds_barrier();
 
-    // 2. Compute block range & interior fast-path bounds across all T tokens
-    const uint32_t tile_kv_start    = (swa_window > 0u && q_base_dyn >= swa_window)
-                                          ? (q_base_dyn - swa_window + 1u)
+    // 2. Compute block range & interior fast-path bounds across this Q-tile
+    const uint32_t tile_kv_start    = (swa_window > 0u && q_tile_base_dyn >= swa_window)
+                                          ? (q_tile_base_dyn - swa_window + 1u)
                                           : 0u;
-    const uint32_t q_pos_hi         = q_base_dyn + (T - 1u);
+    const uint32_t q_pos_hi         = q_tile_base_dyn + ((T_tile > 0u) ? (T_tile - 1u) : 0u);
     const uint32_t tile_kv_start_hi = (swa_window > 0u && q_pos_hi >= swa_window)
                                           ? (q_pos_hi - swa_window + 1u)
                                           : 0u;
@@ -2371,9 +2378,9 @@ __global__ void k_paged_fa2_decode_wmma_gqa(
     const uint32_t tile_kv_end_lo   = has_tree
                                           ? n_prefix
                                           : ((causal_flag != 0u)
-                                                 ? ((q_base_dyn + 1u < n_kv_dyn) ? (q_base_dyn + 1u) : n_kv_dyn)
+                                                 ? ((q_tile_base_dyn + 1u < n_kv_dyn) ? (q_tile_base_dyn + 1u) : n_kv_dyn)
                                                  : n_kv_dyn);
-    const bool     tile_full_t      = (T == 16u);
+    const bool     tile_full_t      = (T_tile == 16u);
 
     const uint32_t b_min     = tile_kv_start / kKvBlockSize;
     const uint32_t b_max     = (tile_kv_end > tile_kv_start)
@@ -2569,17 +2576,17 @@ __global__ void k_paged_fa2_decode_wmma_gqa(
             } else {
                 const uint32_t tm      = has_tree ? tmask_lds[t] : 0u;
                 const uint32_t q_depth = (has_tree && tm != 0u) ? (static_cast<uint32_t>(__popc(tm)) - 1u) : t;
-                const uint32_t q_pos   = q_base_dyn + q_depth;
+                const uint32_t q_pos   = q_tile_base_dyn + q_depth;
                 const uint32_t r_start = (swa_window > 0u && q_pos >= swa_window) ? (q_pos - swa_window + 1u) : 0u;
                 const uint32_t r_end   = (!has_tree && (causal_flag != 0u))
                                              ? ((q_pos + 1u < n_kv_dyn) ? (q_pos + 1u) : n_kv_dyn)
                                              : n_kv_dyn;
-                bool valid0 = (t < T) && (kv_pos0 >= r_start) && (kv_pos0 < r_end);
+                bool valid0 = (t < T_tile) && (kv_pos0 >= r_start) && (kv_pos0 < r_end);
                 if (valid0 && has_tree && kv_pos0 >= n_prefix) {
                     const uint32_t tree_idx = kv_pos0 - n_prefix;
                     valid0 = (tree_idx < 32u) && (((tm >> tree_idx) & 1u) != 0u);
                 }
-                bool valid1 = (t < T) && has_b1 && (kv_pos1 >= r_start) && (kv_pos1 < r_end);
+                bool valid1 = (t < T_tile) && has_b1 && (kv_pos1 >= r_start) && (kv_pos1 < r_end);
                 if (valid1 && has_tree && kv_pos1 >= n_prefix) {
                     const uint32_t tree_idx = kv_pos1 - n_prefix;
                     valid1 = (tree_idx < 32u) && (((tm >> tree_idx) & 1u) != 0u);
@@ -2637,11 +2644,11 @@ __global__ void k_paged_fa2_decode_wmma_gqa(
         #pragma unroll 1
         for (uint32_t i = 0u; i < 8u; ++i) {
             const uint32_t t = wmma_out_row(lane, i);
-            if (t >= T) {
+            if (t >= T_tile) {
                 continue;
             }
             const float  inv_l = (l_row[i] > 0.0f) ? fa2_fast_rcpf(l_row[i]) : 0.0f;
-            const size_t q_off = (static_cast<size_t>(t) * n_head_q + h_q) * HEAD_DIM;
+            const size_t q_off = (static_cast<size_t>(t_base + t) * n_head_q + h_q) * HEAD_DIM;
             #pragma unroll
             for (uint32_t db = 0u; db < kDBlocks; ++db) {
                 const uint32_t d = db * 16u + col;
@@ -2664,10 +2671,10 @@ __global__ void k_paged_fa2_decode_wmma_gqa(
         #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
             const uint32_t t = wmma_out_row(lane, i);
-            if (t >= T) {
+            if (t >= T_tile) {
                 continue;
             }
-            const size_t slot_idx = (static_cast<size_t>(t) * n_head_q + h_q) * num_splits + split_id;
+            const size_t slot_idx = (static_cast<size_t>(t_base + t) * n_head_q + h_q) * num_splits + split_id;
             float*       dst      = scratch_f32 + slot_idx * slot_stride;
             if (col == 0u) {
                 dst[0] = (l_row[i] > 0.0f) ? (m_row[i] * kLn2) : -INFINITY;
@@ -2736,6 +2743,8 @@ __global__ void k_paged_fa2_decode_wmma_gqa8(
     __shared__ Gqa8DecodeSmem smem;
 
     const uint32_t h_group  = blockIdx.x;
+    const uint32_t t_base   = blockIdx.y * 16u;
+    const uint32_t T_tile   = (T > t_base) ? ((T - t_base < 16u) ? (T - t_base) : 16u) : 0u;
     const uint32_t split_id = blockIdx.z;
     const uint32_t tid      = threadIdx.x;
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -2751,20 +2760,21 @@ __global__ void k_paged_fa2_decode_wmma_gqa8(
                                    ? ((gqa_q_offset + h_group * 8u) / gqa_ratio - gqa_kv_offset)
                                    : ((h_group * 8u) / gqa_ratio);
 
-    const uint32_t  n_kv_dyn   = (step_params_dev != nullptr) ? step_params_dev->n_kv : n_kv_fallback;
-    const uint32_t  q_base_dyn = (step_params_dev != nullptr) ? step_params_dev->pos : q_pos_base_fallback;
-    const int32_t*  bt         = (block_table_override != nullptr)
-                                     ? block_table_override
-                                     : ((step_params_dev != nullptr) ? step_params_dev->kv_block_table_dev : nullptr);
-    const uint32_t* tmask      = (tree_mask_override != nullptr)
-                                     ? tree_mask_override
-                                     : ((step_params_dev != nullptr) ? step_params_dev->tree_mask_dev : nullptr);
+    const uint32_t  n_kv_dyn        = (step_params_dev != nullptr) ? step_params_dev->n_kv : n_kv_fallback;
+    const uint32_t  q_base_dyn      = (step_params_dev != nullptr) ? step_params_dev->pos : q_pos_base_fallback;
+    const uint32_t  q_tile_base_dyn = q_base_dyn + t_base;
+    const int32_t*  bt              = (block_table_override != nullptr)
+                                          ? block_table_override
+                                          : ((step_params_dev != nullptr) ? step_params_dev->kv_block_table_dev : nullptr);
+    const uint32_t* tmask           = (tree_mask_override != nullptr)
+                                          ? tree_mask_override
+                                          : ((step_params_dev != nullptr) ? step_params_dev->tree_mask_dev : nullptr);
 
     const bool     has_tree = (tmask != nullptr);
     const uint32_t n_prefix = (has_tree && n_kv_dyn >= T) ? (n_kv_dyn - T) : 0u;
 
     if (tid < 16u) {
-        tmask_lds[tid] = (has_tree && tid < T) ? tmask[tid] : 0u;
+        tmask_lds[tid] = (has_tree && tid < T_tile) ? tmask[t_base + tid] : 0u;
     }
 
     // 1. Load 8 Q heads in 2 passes (4 waves per pass) directly into per-wave q_reg[kDBlocks]
@@ -2777,15 +2787,15 @@ __global__ void k_paged_fa2_decode_wmma_gqa8(
             for (uint32_t t = 0u; t < 16u; ++t) {
                 if constexpr (HEAD_DIM == 128u) {
                     uint2 val = make_uint2(0u, 0u);
-                    if (t < T) {
-                        const size_t q_off = (static_cast<size_t>(t) * n_head_q + h_q) * 128u;
+                    if (t < T_tile) {
+                        const size_t q_off = (static_cast<size_t>(t_base + t) * n_head_q + h_q) * 128u;
                         val = reinterpret_cast<const uint2*>(q_f16 + q_off)[lane];
                     }
                     *reinterpret_cast<uint2*>(&smem.q_stage[sub_w][t][lane * 4u]) = val;
                 } else {
                     uint32_t val = 0u;
-                    if (t < T) {
-                        const size_t q_off = (static_cast<size_t>(t) * n_head_q + h_q) * 64u;
+                    if (t < T_tile) {
+                        const size_t q_off = (static_cast<size_t>(t_base + t) * n_head_q + h_q) * 64u;
                         val = reinterpret_cast<const uint32_t*>(q_f16 + q_off)[lane];
                     }
                     *reinterpret_cast<uint32_t*>(&smem.q_stage[sub_w][t][lane * 2u]) = val;
@@ -2801,10 +2811,10 @@ __global__ void k_paged_fa2_decode_wmma_gqa8(
     }
 
     // 2. Block range & interior fast-path bounds
-    const uint32_t tile_kv_start    = (swa_window > 0u && q_base_dyn >= swa_window)
-                                          ? (q_base_dyn - swa_window + 1u)
+    const uint32_t tile_kv_start    = (swa_window > 0u && q_tile_base_dyn >= swa_window)
+                                          ? (q_tile_base_dyn - swa_window + 1u)
                                           : 0u;
-    const uint32_t q_pos_hi         = q_base_dyn + (T - 1u);
+    const uint32_t q_pos_hi         = q_tile_base_dyn + ((T_tile > 0u) ? (T_tile - 1u) : 0u);
     const uint32_t tile_kv_start_hi = (swa_window > 0u && q_pos_hi >= swa_window)
                                           ? (q_pos_hi - swa_window + 1u)
                                           : 0u;
@@ -2817,9 +2827,9 @@ __global__ void k_paged_fa2_decode_wmma_gqa8(
     const uint32_t tile_kv_end_lo   = has_tree
                                           ? n_prefix
                                           : ((causal_flag != 0u)
-                                                 ? ((q_base_dyn + 1u < n_kv_dyn) ? (q_base_dyn + 1u) : n_kv_dyn)
+                                                 ? ((q_tile_base_dyn + 1u < n_kv_dyn) ? (q_tile_base_dyn + 1u) : n_kv_dyn)
                                                  : n_kv_dyn);
-    const bool     tile_full_t      = (T == 16u);
+    const bool     tile_full_t      = (T_tile == 16u);
 
     const uint32_t b_min     = tile_kv_start / kKvBlockSize;
     const uint32_t b_max     = (tile_kv_end > tile_kv_start)
@@ -3131,17 +3141,17 @@ __global__ void k_paged_fa2_decode_wmma_gqa8(
                 const uint32_t t       = wmma_out_row(lane, i);
                 const uint32_t tm      = has_tree ? tmask_lds[t] : 0u;
                 const uint32_t q_depth = (has_tree && tm != 0u) ? (static_cast<uint32_t>(__popc(tm)) - 1u) : t;
-                const uint32_t q_pos   = q_base_dyn + q_depth;
+                const uint32_t q_pos   = q_tile_base_dyn + q_depth;
                 const uint32_t r_start = (swa_window > 0u && q_pos >= swa_window) ? (q_pos - swa_window + 1u) : 0u;
                 const uint32_t r_end   = (!has_tree && (causal_flag != 0u))
                                              ? ((q_pos + 1u < n_kv_dyn) ? (q_pos + 1u) : n_kv_dyn)
                                              : n_kv_dyn;
-                bool valid0 = (t < T) && (kv_pos0 >= r_start) && (kv_pos0 < r_end);
+                bool valid0 = (t < T_tile) && (kv_pos0 >= r_start) && (kv_pos0 < r_end);
                 if (valid0 && has_tree && kv_pos0 >= n_prefix) {
                     const uint32_t tree_idx = kv_pos0 - n_prefix;
                     valid0 = (tree_idx < 32u) && (((tm >> tree_idx) & 1u) != 0u);
                 }
-                bool valid1 = (t < T) && has_b1 && (kv_pos1 >= r_start) && (kv_pos1 < r_end);
+                bool valid1 = (t < T_tile) && has_b1 && (kv_pos1 >= r_start) && (kv_pos1 < r_end);
                 if (valid1 && has_tree && kv_pos1 >= n_prefix) {
                     const uint32_t tree_idx = kv_pos1 - n_prefix;
                     valid1 = (tree_idx < 32u) && (((tm >> tree_idx) & 1u) != 0u);
@@ -3267,8 +3277,8 @@ __global__ void k_paged_fa2_decode_wmma_gqa8(
         #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
             const uint32_t t = wmma_out_row(lane, i);
-            if (t < T) {
-                const size_t slot_idx = (static_cast<size_t>(t) * n_head_q + h_q) * num_splits + split_id;
+            if (t < T_tile) {
+                const size_t slot_idx = (static_cast<size_t>(t_base + t) * n_head_q + h_q) * num_splits + split_id;
                 float*       dst      = scratch_f32 + slot_idx * slot_stride;
                 if (col == 0u) {
                     dst[0] = (l_row[i] > 0.0f) ? (m_row[i] * kLn2) : -INFINITY;
@@ -3856,23 +3866,28 @@ inline core::Status launch_fa2_pair(
         return guard.status();
     }
     const float eff_scale = (params.scale > 0.0f) ? params.scale : (1.0f / std::sqrt(static_cast<float>(params.head_dim)));
-    if (params.T >= 8u && params.T <= 16u && (params.head_dim == 128u || params.head_dim == 64u)) {
+    const bool use_split_wmma_warm =
+        (params.T > 16u && params.T <= 128u && num_splits > 1u && params.tree_mask_dev == nullptr);
+    if (((params.T >= 8u && params.T <= 16u) || use_split_wmma_warm) &&
+        (params.head_dim == 128u || params.head_dim == 64u)) {
+        const uint32_t num_q_tiles = (params.T + 15u) / 16u;
         const uint32_t gqa_ratio = (params.gqa_ratio_override > 0u)
                                        ? params.gqa_ratio_override
                                        : (params.n_head_q / params.n_head_kv);
         // GQA-8 pipelined 8-wave 32-token/iter kernel halves KV reads, dequants, and V-transposes
         // on GQA-8/GQA-16 models whenever split count saturates CUs (>= 64 WGs, unlocking TP=2
-        // 2x32=64 on gfx1201 & 2x42=84 on 84-CU gfx1100 as well as 1x 4x21=84 / 4x32=128!).
+        // 2x32=64 on gfx1201 & 2x42=84 on 84-CU gfx1100 as well as 1x 4x21=84 / 4x32=128,
+        // and warm small-prefill 17 <= T <= 128 over long KV via grid.y = ceil(T/16)!).
         // GQA-4 32-token/iter kernel handles GQA-4 models and narrower shards.
         // For short KV (num_splits == 1u, head_dim == 128), D-split 4-wave launches 1 WG/Q-head
         // (32 WGs vs 8!) with 4x cooperative K/V load and ZERO epilogue reduction!
         const bool use_gqa8 = (num_splits > 1u) && (gqa_ratio >= 8u) && ((gqa_ratio % 8u) == 0u) &&
                               ((params.n_head_q % 8u) == 0u) && ((params.gqa_q_offset % 8u) == 0u) &&
-                              ((params.n_head_q / 8u) * num_splits >= 64u);
+                              ((params.n_head_q / 8u) * num_q_tiles * num_splits >= 64u);
         const bool use_gqa4 = (num_splits > 1u) && (gqa_ratio >= 4u) && ((gqa_ratio % 4u) == 0u) &&
                               ((params.n_head_q % 4u) == 0u) && ((params.gqa_q_offset % 4u) == 0u);
         if (use_gqa8) {
-            const dim3 grid(params.n_head_q / 8u, 1u, num_splits);
+            const dim3 grid(params.n_head_q / 8u, num_q_tiles, num_splits);
             if (params.head_dim == 128u) {
                 hipLaunchKernelGGL(
                     HIP_KERNEL_NAME(k_paged_fa2_decode_wmma_gqa8<K_T, V_T, 128u>),
@@ -3935,7 +3950,7 @@ inline core::Status launch_fa2_pair(
                     params.causal ? 1u : 0u);
             }
         } else if (use_gqa4) {
-            const dim3 grid(params.n_head_q / 4u, 1u, num_splits);
+            const dim3 grid(params.n_head_q / 4u, num_q_tiles, num_splits);
             if (params.head_dim == 128u) {
                 hipLaunchKernelGGL(
                     HIP_KERNEL_NAME(k_paged_fa2_decode_wmma_gqa<K_T, V_T, 128u>),
@@ -4028,7 +4043,7 @@ inline core::Status launch_fa2_pair(
         } else if (params.head_dim == 128u) {
             hipLaunchKernelGGL(
                 HIP_KERNEL_NAME(k_paged_fa2_decode_wmma<K_T, V_T, 128u>),
-                dim3(params.n_head_q, 1u, num_splits),
+                dim3(params.n_head_q, num_q_tiles, num_splits),
                 dim3(kFa2Threads, 1u, 1u),
                 0,
                 stream.native_handle(),
@@ -4058,7 +4073,7 @@ inline core::Status launch_fa2_pair(
         } else {
             hipLaunchKernelGGL(
                 HIP_KERNEL_NAME(k_paged_fa2_decode_wmma<K_T, V_T, 64u>),
-                dim3(params.n_head_q, 1u, num_splits),
+                dim3(params.n_head_q, num_q_tiles, num_splits),
                 dim3(kFa2Threads, 1u, 1u),
                 0,
                 stream.native_handle(),

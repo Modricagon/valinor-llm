@@ -1830,3 +1830,98 @@ TEST_CASE("Round 1 CAT3-LOW-10 & CAT3-HIGH-4: QuantBench Gate A 4-decimal format
     CHECK(r.gates.gate_c_passed);
     CHECK(r.gates.all_passed);
 }
+
+TEST_CASE("Round 2 CAT3-R2-HIGH-2 & CAT3-R2-LOW-1: Unified dynamic BW+WMMA LongCtx gate & ShapeBench FP16 operating peak") {
+    // 1. Dynamic ModelSpec attention FLOPs across hybrid SWA + Full layers (Muse-Glimmer 52L: 13 Full + 39 SWA)
+    engine::ModelSpec muse{};
+    muse.n_layers    = 52u;
+    muse.n_head_q    = 32u;
+    muse.n_head_kv   = 2u;
+    muse.head_dim    = 128u;
+    muse.swa_window  = 2048u;
+    muse.sliding_window_pattern.assign(52u, true);
+    for (uint32_t l = 3u; l < 52u; l += 4u) {
+        muse.sliding_window_pattern[l] = false; // 13 full layers
+    }
+    CHECK(compute_attn_flops_per_step(muse, 0u, 512u) == 0u);
+    CHECK(compute_attn_flops_per_step(muse, 16u, 0u) == 0u);
+    const uint64_t f_512  = compute_attn_flops_per_step(muse, 16u, 512u);
+    const uint64_t f_48k  = compute_attn_flops_per_step(muse, 16u, 48000u);
+    const uint64_t kv_512 = compute_kv_bytes_read_per_step(muse, engine::kernels::KvDtype::Q8, engine::kernels::KvDtype::Q4, 512u);
+    const uint64_t kv_48k = compute_kv_bytes_read_per_step(muse, engine::kernels::KvDtype::Q8, engine::kernels::KvDtype::Q4, 48000u);
+    CHECK(f_48k - f_512 == 177536499712ULL);
+
+    CHECK(estimate_fp16_operating_wmma_peak_tflops("gfx1100", 1u) == doctest::Approx(87.09));
+    CHECK(estimate_fp16_operating_wmma_peak_tflops("gfx1100", 2u) == doctest::Approx(174.18));
+    CHECK(estimate_fp16_operating_wmma_peak_tflops("gfx1201", 1u) == doctest::Approx(195.0));
+    CHECK(estimate_fp16_operating_wmma_peak_tflops("unknown", 1u) == doctest::Approx(0.0));
+
+    // 2. 1x gfx1100 (87.09 TF FP16): phys_kv ~0.894 ms + phys_comp ~2.039 ms -> unified limit ~5.13 ms!
+    LongCtxBenchReport r1x{};
+    r1x.model_name         = "Muse-30B";
+    r1x.architecture       = "muse-glimmer";
+    r1x.hardware_label     = "1x RX 7900 XT (gfx1100)";
+    r1x.world_size         = 1u;
+    r1x.max_ctx            = 65536u;
+    r1x.speculative_active = true;
+    r1x.points = {
+        LongCtxPointResult{512u,   16u, 16u, 80u, 28.500, 29.2, 5.0, 175.0, kv_512, 0u, f_512},
+        LongCtxPointResult{48000u, 16u, 16u, 80u, 31.101, 32.0, 5.0, 160.0, kv_48k, 0u, f_48k},
+    };
+    finalize_long_ctx_report(r1x, 774.4);
+    CHECK(r1x.gcn_arch_name == "gfx1100");
+    CHECK(r1x.delta_attn_flops == 177536499712ULL);
+    CHECK(r1x.physical_attn_compute_ms == doctest::Approx(177536499712.0 / (87.09 * 1e9)).epsilon(1e-3));
+    CHECK(r1x.physical_total_ms == doctest::Approx(r1x.physical_kv_read_ms + r1x.physical_attn_compute_ms));
+    CHECK(r1x.gate_limit_ms == doctest::Approx(1.75 * r1x.physical_total_ms));
+    CHECK(r1x.passed);
+
+    const auto j1x = nlohmann::json::parse(long_ctx_report_to_json(r1x));
+    CHECK(j1x.at("delta_attn_flops").get<uint64_t>() == 177536499712ULL);
+    CHECK(j1x.at("physical_attn_compute_ms").get<double>() == doctest::Approx(r1x.physical_attn_compute_ms));
+    CHECK(j1x.at("physical_total_ms").get<double>() == doctest::Approx(r1x.physical_total_ms));
+    CHECK(j1x.at("limit_ms").get<double>() == doctest::Approx(r1x.gate_limit_ms));
+    CHECK(j1x.at("passed").get<bool>());
+
+    // 3. Model-agnostic fallback path (non-Muse model populated via layer counts when point attn_flops == 0)
+    LongCtxBenchReport r_other{};
+    r_other.gcn_arch_name      = "gfx1100";
+    r_other.world_size         = 2u;
+    r_other.n_full_attn_layers = 6u;
+    r_other.n_swa_attn_layers  = 0u;
+    r_other.n_head_q           = 32u;
+    r_other.head_dim           = 128u;
+    r_other.points = {
+        LongCtxPointResult{512u,   16u, 16u, 80u, 20.00, 20.5, 5.0, 250.0, 10000000ULL, 0u, 0u},
+        LongCtxPointResult{48000u, 16u, 16u, 80u, 21.40, 22.0, 5.0, 230.0, 700000000ULL, 0u, 0u},
+    };
+    finalize_long_ctx_report(r_other, 1550.0);
+    const uint64_t exp_other_flops =
+        static_cast<uint64_t>(48000u - 512u) * 6ull * 4ull * 16ull * 32ull * 128ull;
+    CHECK(r_other.delta_attn_flops == exp_other_flops);
+    CHECK(r_other.physical_attn_compute_ms == doctest::Approx(static_cast<double>(exp_other_flops) / (174.18 * 1e9)).epsilon(1e-3));
+    CHECK(r_other.passed);
+    r_other.points[1].update_p50_ms = 21.60; // 1.60 ms > ~1.53 ms unified floor -> FAIL
+    finalize_long_ctx_report(r_other, 1550.0);
+    CHECK_FALSE(r_other.passed);
+
+    // 4. ShapeBenchReport exposes BOTH FP16 operating peak % (195 TF on gfx12) and FP8 peak %
+    ShapeBenchReport sbr{};
+    sbr.gpu_name          = "RX 9070 XT";
+    sbr.gcn_arch_name     = "gfx1201";
+    sbr.wgp_count         = 32u;
+    sbr.cu_count          = 64u;
+    sbr.clock_mhz         = 2400.0;
+    sbr.wmma_peak_tflops  = 314.5728;
+    sbr.gfx12_native_wmma = true;
+    sbr.gfx12_tiled_act   = true;
+    sbr.cells.push_back(ShapeBenchCell{
+        "k16384_4096x16384", "gemm", "Q4_K", 2048u, 4096u, 16384u, 4608u, false, true, 37748736ULL, 1.60, 170.0, 54.04
+    });
+    const std::string stxt = format_shape_bench_text(sbr);
+    CHECK(stxt.find("fp16_op_peak=195.0 TF") != std::string::npos);
+    CHECK(stxt.find("FP16Peak%") != std::string::npos);
+    const auto sj = nlohmann::json::parse(shape_bench_report_to_json(sbr));
+    CHECK(sj.at("fp16_operating_peak_tflops").get<double>() == doctest::Approx(195.0));
+    CHECK(sj.at("cells")[0].at("fp16_peak_pct").get<double>() == doctest::Approx((170.0 / 195.0) * 100.0));
+}

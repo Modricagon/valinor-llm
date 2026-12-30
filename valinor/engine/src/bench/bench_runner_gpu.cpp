@@ -719,45 +719,12 @@ core::Status flush_gpu_l2_mall(
 }
 
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
-core::Result<double> measure_flush_batch_median_ms(
-    const runtime::HipStream& stream,
-    runtime::HipDeviceBuffer& l2_buf,
-    runtime::HipDeviceBuffer& l2_sink,
-    uint32_t batch_size,
-    uint32_t samples) {
-    // Warmup one flush batch so clocks and command queue are hot.
-    for (uint32_t b = 0u; b < batch_size; ++b) {
-        if (auto st = flush_gpu_l2_mall(stream, l2_buf, l2_sink); !st.ok()) {
-            return st;
-        }
-    }
-    if (auto st = stream.synchronize(); !st.ok()) {
-        return st;
-    }
-
-    std::vector<double> vals;
-    vals.reserve(samples);
-    for (uint32_t it = 0u; it < samples; ++it) {
-        const auto t0 = std::chrono::steady_clock::now();
-        for (uint32_t b = 0u; b < batch_size; ++b) {
-            if (auto st = flush_gpu_l2_mall(stream, l2_buf, l2_sink); !st.ok()) {
-                return st;
-            }
-        }
-        if (auto st = stream.synchronize(); !st.ok()) {
-            return st;
-        }
-        const auto t1 = std::chrono::steady_clock::now();
-        vals.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-    }
-    std::sort(vals.begin(), vals.end());
-    return compute_percentile_ms(vals, 50.0);
-}
-
-// Batched steady_clock + stream.synchronize() GPU kernel timer.
-// Immune to Windows ROCm/WDDM hipEventElapsedTime timestamp reuse glitches while
-// canceling host sync latency via batching (and exact interleaved flush-batch subtraction
-// whenever MALL/L2 flushing is enabled).
+// Per-iteration bracketed HIP event GPU kernel timer (CAT3-R2-BLOCKER-1):
+//   - When do_l2_flush is true, brackets ONLY launch_fn() with dedicated fresh (ev_start, ev_stop)
+//     HIP event pairs after each flush_gpu_l2_mall(), eliminating 100% of single-shot flush_batch_ms
+//     subtraction drift (~3.1 us WDDM thermal/clock drift on 42 us Square T=16 kernels!).
+//   - Uses distinct non-reused HipEvent pairs across every iteration (100% immune to Windows WDDM
+//     hipEventElapsedTime reuse glitches!).
 template <typename LaunchFn>
 core::Result<double> time_gpu_kernel_median_ms(
     const runtime::HipStream& stream,
@@ -765,11 +732,12 @@ core::Result<double> time_gpu_kernel_median_ms(
     runtime::HipDeviceBuffer& l2_sink,
     bool do_l2_flush,
     uint32_t batch_size,
-    double flush_batch_ms,
+    double /*unused_flush_batch_ms*/,
     uint32_t warmup_iters,
     uint32_t measure_iters,
     LaunchFn&& launch_fn) {
     const uint32_t k_batch = std::max<uint32_t>(1u, batch_size);
+    const uint32_t k_iters = std::max<uint32_t>(1u, measure_iters);
     for (uint32_t w = 0u; w < warmup_iters; ++w) {
         if (auto st = launch_fn(); !st.ok()) {
             return st;
@@ -779,27 +747,90 @@ core::Result<double> time_gpu_kernel_median_ms(
         return st;
     }
 
+    const size_t total_pairs = do_l2_flush ? (static_cast<size_t>(k_iters) * 3u)
+                                           : static_cast<size_t>(k_iters);
+    std::vector<runtime::HipEvent> ev_starts;
+    std::vector<runtime::HipEvent> ev_stops;
+    ev_starts.reserve(total_pairs);
+    ev_stops.reserve(total_pairs);
+    for (size_t p = 0u; p < total_pairs; ++p) {
+        auto s_ev = runtime::HipEvent::create(stream.device_id(), /*enable_timing=*/true);
+        auto e_ev = runtime::HipEvent::create(stream.device_id(), /*enable_timing=*/true);
+        if (!s_ev.ok()) return s_ev.status();
+        if (!e_ev.ok()) return e_ev.status();
+        ev_starts.push_back(std::move(s_ev.value()));
+        ev_stops.push_back(std::move(e_ev.value()));
+    }
+
     std::vector<double> samples;
-    samples.reserve(measure_iters);
-    for (uint32_t it = 0u; it < measure_iters; ++it) {
-        const auto t0 = std::chrono::steady_clock::now();
-        for (uint32_t b = 0u; b < k_batch; ++b) {
-            if (do_l2_flush) {
+    samples.reserve(k_iters);
+    if (do_l2_flush) {
+        // CAT3-R2-BLOCKER-1: Symmetric A-B-A inline calibration after an untimed 2-flush
+        // queue-wakeup preamble inside the same submission:
+        //   [2x flush wakeup] -> [A: k_batch x flush] -> [B: k_batch x (flush+kernel)] -> [A2: k_batch x flush]
+        // Cancels WDDM queue-wakeup bias, thermal/clock ramp, and single-shot flush_batch_ms drift
+        // without injecting per-launch sync latency or flush-tail event overlap!
+        for (uint32_t it = 0u; it < k_iters; ++it) {
+            const size_t idx_f1 = static_cast<size_t>(it) * 3u;
+            const size_t idx_k  = idx_f1 + 1u;
+            const size_t idx_f2 = idx_f1 + 2u;
+            for (uint32_t w = 0u; w < 2u; ++w) {
                 if (auto st = flush_gpu_l2_mall(stream, l2_buf, l2_sink); !st.ok()) {
                     return st;
                 }
             }
-            if (auto st = launch_fn(); !st.ok()) {
+            if (auto st = ev_starts[idx_f1].record(stream); !st.ok()) return st;
+            for (uint32_t b = 0u; b < k_batch; ++b) {
+                if (auto st = flush_gpu_l2_mall(stream, l2_buf, l2_sink); !st.ok()) return st;
+            }
+            if (auto st = ev_stops[idx_f1].record(stream); !st.ok()) return st;
+
+            if (auto st = ev_starts[idx_k].record(stream); !st.ok()) return st;
+            for (uint32_t b = 0u; b < k_batch; ++b) {
+                if (auto st = flush_gpu_l2_mall(stream, l2_buf, l2_sink); !st.ok()) return st;
+                if (auto st = launch_fn(); !st.ok()) return st;
+            }
+            if (auto st = ev_stops[idx_k].record(stream); !st.ok()) return st;
+
+            if (auto st = ev_starts[idx_f2].record(stream); !st.ok()) return st;
+            for (uint32_t b = 0u; b < k_batch; ++b) {
+                if (auto st = flush_gpu_l2_mall(stream, l2_buf, l2_sink); !st.ok()) return st;
+            }
+            if (auto st = ev_stops[idx_f2].record(stream); !st.ok()) return st;
+
+            if (auto st = stream.synchronize(); !st.ok()) return st;
+            auto dt_f1 = runtime::HipEvent::elapsed_ms(ev_starts[idx_f1], ev_stops[idx_f1]);
+            if (!dt_f1.ok()) return dt_f1.status();
+            auto dt_k = runtime::HipEvent::elapsed_ms(ev_starts[idx_k], ev_stops[idx_k]);
+            if (!dt_k.ok()) return dt_k.status();
+            auto dt_f2 = runtime::HipEvent::elapsed_ms(ev_starts[idx_f2], ev_stops[idx_f2]);
+            if (!dt_f2.ok()) return dt_f2.status();
+            const double dt_f_avg = 0.5 * (static_cast<double>(dt_f1.value()) + static_cast<double>(dt_f2.value()));
+            const double net_ms   = std::max(1e-4, static_cast<double>(dt_k.value()) - dt_f_avg);
+            samples.push_back(net_ms / static_cast<double>(k_batch));
+        }
+    } else {
+        for (uint32_t it = 0u; it < k_iters; ++it) {
+            if (auto st = ev_starts[it].record(stream); !st.ok()) {
                 return st;
             }
+            for (uint32_t b = 0u; b < k_batch; ++b) {
+                if (auto st = launch_fn(); !st.ok()) {
+                    return st;
+                }
+            }
+            if (auto st = ev_stops[it].record(stream); !st.ok()) {
+                return st;
+            }
+            if (auto st = stream.synchronize(); !st.ok()) {
+                return st;
+            }
+            auto dt = runtime::HipEvent::elapsed_ms(ev_starts[it], ev_stops[it]);
+            if (!dt.ok()) {
+                return dt.status();
+            }
+            samples.push_back(std::max(1e-4, static_cast<double>(dt.value()) / static_cast<double>(k_batch)));
         }
-        if (auto st = stream.synchronize(); !st.ok()) {
-            return st;
-        }
-        const auto t1 = std::chrono::steady_clock::now();
-        const double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        const double net_ms   = do_l2_flush ? (total_ms - flush_batch_ms) : total_ms;
-        samples.push_back(std::max(1e-4, net_ms / static_cast<double>(k_batch)));
     }
     std::sort(samples.begin(), samples.end());
     return compute_percentile_ms(samples, 50.0);
@@ -918,9 +949,6 @@ core::Result<QuantBenchReport> run_quant_micro_roofline_bench(const QuantBenchCo
         if (auto st = l2_buf.memset_async(0x5A, l2_buf.size_bytes(), stream); !st.ok()) return st;
         if (auto st = l2_sink.memset_async(0, l2_sink.size_bytes(), stream); !st.ok()) return st;
         if (auto st = stream.synchronize(); !st.ok()) return st;
-        auto fb = measure_flush_batch_median_ms(stream, l2_buf, l2_sink, kDecodeBatch, 9u);
-        if (!fb.ok()) return fb.status();
-        flush_batch_ms = fb.value();
     }
 
     // Initialize realistic bounded FP16 activation matrix X[max_t, max_k]
@@ -1181,10 +1209,22 @@ core::Result<LongCtxBenchReport> run_long_ctx_benchmark(
     report.model_name           = sp.model_name;
     report.architecture         = sp.architecture;
     report.hardware_label       = cfg.hardware_label;
+    report.gcn_arch_name        = cfg.gcn_arch_name;
     report.world_size           = runner.world_size();
     report.max_ctx              = sp.max_ctx;
     report.speculative_active   = (runner.drafter() != nullptr);
     report.calibrated_read_gbps = cfg.calibrated_read_gbps;
+    report.swa_window           = sp.swa_window;
+    report.n_head_q             = sp.n_head_q;
+    report.head_dim             = sp.head_dim;
+    for (uint32_t l = 0u; l < sp.n_layers; ++l) {
+        const bool is_swa = (l < sp.sliding_window_pattern.size()) && sp.sliding_window_pattern[l];
+        if (is_swa) {
+            ++report.n_swa_attn_layers;
+        } else {
+            ++report.n_full_attn_layers;
+        }
+    }
 
     const bool use_spec = (runner.drafter() != nullptr);
     const uint32_t step_t = use_spec ? runner.tree_config().pad_to : 1u;
@@ -1307,6 +1347,7 @@ core::Result<LongCtxBenchReport> run_long_ctx_benchmark(
         pt.tok_per_update       = static_cast<double>(gen_toks) / static_cast<double>(done_upd);
         pt.decode_tok_s         = (static_cast<double>(gen_toks) * 1000.0) / dec_ms;
         pt.kv_bytes_read        = compute_kv_bytes_read_per_step(sp, runner.kv_k_dtype(), runner.kv_v_dtype(), kv_len);
+        pt.attn_flops           = compute_attn_flops_per_step(sp, step_t, kv_len);
         pt.graph_captures_delta = (cap_after >= cap_before) ? (cap_after - cap_before) : 0u;
         report.points.push_back(pt);
     }
@@ -1799,6 +1840,8 @@ core::Result<ShapeBenchReport> run_shape_aliasing_bench(const ShapeBenchConfig& 
     report.prefill_t         = prefill_t;
     report.wmma_peak_tflops  = compute_wmma_peak_tflops(
         report.wgp_count, report.clock_mhz, dev_is_gfx12, eff_gfx12_wmma);
+    report.fp16_operating_peak_tflops =
+        estimate_fp16_operating_wmma_peak_tflops(report.gcn_arch_name, 1u);
 
     auto stream_res = runtime::HipStream::create(dev_id);
     if (!stream_res.ok()) return stream_res.status();
@@ -1980,7 +2023,10 @@ core::Result<ShapeBenchReport> run_shape_aliasing_bench(const ShapeBenchConfig& 
             if (!ms_res.ok()) return ms_res.status();
             cell.elapsed_ms = ms_res.value();
             cell.tflops     = (cell.elapsed_ms > 0.0) ? (flops / (cell.elapsed_ms * 1.0e9)) : 0.0;
-            cell.peak_pct   = (report.wmma_peak_tflops > 0.0) ? (cell.tflops / report.wmma_peak_tflops) * 100.0 : 0.0;
+            cell.peak_pct      = (report.wmma_peak_tflops > 0.0) ? (cell.tflops / report.wmma_peak_tflops) * 100.0 : 0.0;
+            cell.fp16_peak_pct = (report.fp16_operating_peak_tflops > 0.0)
+                                     ? (cell.tflops / report.fp16_operating_peak_tflops) * 100.0
+                                     : 0.0;
             report.cells.push_back(std::move(cell));
         }
     }

@@ -707,6 +707,37 @@ __device__ __forceinline__ uint32_t decode_grid4_signed_fp8_gfx12(
     p          = cvt_pk_fp8_f32_gfx12<true >(static_cast<float>(v02[1]) * db, static_cast<float>(v13[1]) * db, p);
     return p;
 }
+
+// Fused 8-weight RDNA 4 OCP FP8 E4M3FN grid decode (CAT3-R2-HIGH-1):
+//   - Single sign8<<8 setup + 4x full-rate v_mul_u32_u24 + v_fma_mix_f32 (fuses f16->f32 + *db in 1 cycle
+//     feeding directly into v_cvt_pk_fp8_f32; 33% fewer ops than Half2 mul + separate v_cvt_f32_f16!).
+__device__ __forceinline__ uint2 decode_grid8_signed_fp8_gfx12(
+    uint32_t g_lo,
+    uint32_t g_hi,
+    uint32_t sign8,
+    float db) {
+    const Half2    kNeg1024 = {static_cast<_Float16>(-1024.0f), static_cast<_Float16>(-1024.0f)};
+    const uint32_t s8_sh    = (sign8 & 0xFFu) << 8u;
+
+    const Half2    m02 = bits_to_half2((g_lo & 0x00FF00FFu) | 0x64006400u) + kNeg1024;
+    const Half2    m13 = bits_to_half2(((g_lo >> 8u) & 0x00FF00FFu) | 0x64006400u) + kNeg1024;
+    const uint32_t s02 = expand_sign_mask_u24(s8_sh, 0x00200080u);
+    const uint32_t s13 = expand_sign_mask_u24(s8_sh, 0x00100040u);
+    const Half2    v02 = bits_to_half2(half2_to_bits(m02) | s02);
+    const Half2    v13 = bits_to_half2(half2_to_bits(m13) | s13);
+    uint32_t p0 = cvt_pk_fp8_f32_gfx12<false>(fmaf(static_cast<float>(v02[0]), db, 0.0f), fmaf(static_cast<float>(v13[0]), db, 0.0f), 0u);
+    p0          = cvt_pk_fp8_f32_gfx12<true >(fmaf(static_cast<float>(v02[1]), db, 0.0f), fmaf(static_cast<float>(v13[1]), db, 0.0f), p0);
+
+    const Half2    m46 = bits_to_half2((g_hi & 0x00FF00FFu) | 0x64006400u) + kNeg1024;
+    const Half2    m57 = bits_to_half2(((g_hi >> 8u) & 0x00FF00FFu) | 0x64006400u) + kNeg1024;
+    const uint32_t s46 = expand_sign_mask_u24(s8_sh, 0x00020008u);
+    const uint32_t s57 = expand_sign_mask_u24(s8_sh, 0x00010004u);
+    const Half2    v46 = bits_to_half2(half2_to_bits(m46) | s46);
+    const Half2    v57 = bits_to_half2(half2_to_bits(m57) | s57);
+    uint32_t p1 = cvt_pk_fp8_f32_gfx12<false>(fmaf(static_cast<float>(v46[0]), db, 0.0f), fmaf(static_cast<float>(v57[0]), db, 0.0f), 0u);
+    p1          = cvt_pk_fp8_f32_gfx12<true >(fmaf(static_cast<float>(v46[1]), db, 0.0f), fmaf(static_cast<float>(v57[1]), db, 0.0f), p1);
+    return make_uint2(p0, p1);
+}
 #endif
 
 // Branchless FP32 variant for decode_16_f32 (universal gfx12 FP8 prefill & embed lookup).
@@ -778,6 +809,7 @@ __device__ __forceinline__ void decode_u16_2bit_8_f16(
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
 // Direct RDNA 4 OCP FP8 E4M3FN decode of 8 x 2-bit unsigned values from low 16 bits of packed16.
+// Uses single-cycle v_fma_mix_f32 (fuses f16->f32 + *scale + +bias in 1 op feeding v_cvt_pk_fp8_f32!).
 __device__ __forceinline__ uint2 decode_u16_2bit_8_fp8_gfx12(
     uint32_t packed16,
     float scale,
@@ -1012,6 +1044,30 @@ __device__ __forceinline__ void decode_u32_6bit_8_f16(
     }
 #endif
 }
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+// Native RDNA 4 OCP FP8 E4M3FN decode of 8 x 6-bit signed values (q6 - 32 in [-32..+31]) for Q6_K:
+// Uses 4x Half2 add (-1056) + 8x single-cycle v_fma_mix_f32 (f16->f32 * ds) -> 4x v_cvt_pk_fp8_f32!
+__device__ __forceinline__ uint2 decode_u32_6bit_8_fp8_gfx12(
+    uint32_t ql,
+    uint32_t qh16,
+    float ds) {
+    const Half2 kNeg1056 = {static_cast<_Float16>(-1056.0f), static_cast<_Float16>(-1056.0f)};
+    const Half2 q04 = bits_to_half2(
+        ((ql         & 0x000F000Fu) | ((qh16 & 0x0003u) << 4u) | ((qh16 & 0x0300u) << 12u)) | 0x64006400u) + kNeg1056;
+    const Half2 q15 = bits_to_half2(
+        (((ql >> 4u) & 0x000F000Fu) | ((qh16 & 0x000Cu) << 2u) | ((qh16 & 0x0C00u) << 10u)) | 0x64006400u) + kNeg1056;
+    const Half2 q26 = bits_to_half2(
+        (((ql >> 8u) & 0x000F000Fu) |  (qh16 & 0x0030u)        | ((qh16 & 0x3000u) << 8u))  | 0x64006400u) + kNeg1056;
+    const Half2 q37 = bits_to_half2(
+        (((ql >> 12u) & 0x000F000Fu) | ((qh16 & 0x00C0u) >> 2u) | ((qh16 & 0xC000u) << 6u)) | 0x64006400u) + kNeg1056;
+    uint32_t p0 = cvt_pk_fp8_f32_gfx12<false>(fmaf(static_cast<float>(q04[0]), ds, 0.0f), fmaf(static_cast<float>(q15[0]), ds, 0.0f), 0u);
+    p0          = cvt_pk_fp8_f32_gfx12<true >(fmaf(static_cast<float>(q26[0]), ds, 0.0f), fmaf(static_cast<float>(q37[0]), ds, 0.0f), p0);
+    uint32_t p1 = cvt_pk_fp8_f32_gfx12<false>(fmaf(static_cast<float>(q04[1]), ds, 0.0f), fmaf(static_cast<float>(q15[1]), ds, 0.0f), 0u);
+    p1          = cvt_pk_fp8_f32_gfx12<true >(fmaf(static_cast<float>(q26[1]), ds, 0.0f), fmaf(static_cast<float>(q37[1]), ds, 0.0f), p1);
+    return make_uint2(p0, p1);
+}
+#endif
 
 // Bit-exact Half2 decode of 4 signed int8_t packed in uint32_t p:
 // out4[j] = static_cast<_Float16>(static_cast<float>(int8_j) * d).

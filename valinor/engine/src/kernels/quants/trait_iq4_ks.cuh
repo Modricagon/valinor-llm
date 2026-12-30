@@ -14,7 +14,10 @@ struct TraitIQ4KS {
     static constexpr uint32_t kHeaderBytes      = 512u; // 32 x 16B [d_f32, scales[8], pad4] -> 256B-aligned tiles!
     static constexpr uint32_t kPayloadBytes     = 4096u;
     static constexpr uint32_t kTileBytes           = 4608u;
+    // 2 KiB (512 x Half2) pair LUT in LDS: 6 KiB total LDS <= 8 KiB -> full 8 WGs/WGP (1 wave for rt=208)!
+    static constexpr uint32_t kLutBytes            = 2048u;
     static constexpr bool     kSupportsGfx12Fp8    = true;
+    // On gfx11 (RDNA 3), fused 4-wave SwiGLU stays <= 96 VGPRs (16 waves/SIMD) vs 8-wave register pressure.
     static constexpr bool     kPrefer4wSwigluGfx11 = true;
 
     struct TileHeader {
@@ -41,10 +44,35 @@ struct TraitIQ4KS {
         return unpack_header(reinterpret_cast<const uint4*>(tile_ptr)[lane]);
     }
 
+    __device__ static __forceinline__ uint4 load_raw_header_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane) {
+        return load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr) + lane);
+    }
+
     __device__ static __forceinline__ TileHeader load_header_nt(
         const uint8_t* __restrict__ tile_ptr,
         uint32_t lane) {
-        return unpack_header(load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr) + lane));
+        return unpack_header(load_raw_header_nt(tile_ptr, lane));
+    }
+
+    __device__ static __forceinline__ uint4 load_raw_chunk32_nt(
+        const uint8_t* __restrict__ tile_ptr,
+        uint32_t lane,
+        uint32_t sb) {
+        return load_u4_nt_dev(reinterpret_cast<const uint4*>(tile_ptr + kHeaderBytes) + sb * 32u + lane);
+    }
+
+    __device__ static __forceinline__ Chunk32 make_chunk32(
+        const uint4& raw_qs,
+        const TileHeader& h,
+        uint32_t sb) {
+        Chunk32 c{};
+        const uint32_t scb = get_scale_byte(h, sb);
+        c.qs         = raw_qs;
+        c.dl         = h.d * static_cast<float>(static_cast<int32_t>(scb & 254u) - 127);
+        c.shift_flag = scb & 1u;
+        return c;
     }
 
     __device__ static __forceinline__ uint32_t get_scale_byte(const TileHeader& h, uint32_t sb) {
@@ -78,6 +106,44 @@ struct TraitIQ4KS {
         c.dl         = h.d * static_cast<float>(static_cast<int32_t>(scb & 254u) - 127);
         c.shift_flag = scb & 1u;
         return c;
+    }
+
+    __device__ static __forceinline__ void load_lut_lds(
+        uint32_t* __restrict__ lds_lut,
+        uint32_t tid,
+        uint32_t n_threads) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        for (uint32_t i = tid; i < 512u; i += n_threads) {
+            lds_lut[i] = iq_dev::kDevIq4NlPairF16[i];
+        }
+#else
+        (void)lds_lut; (void)tid; (void)n_threads;
+#endif
+    }
+
+    __device__ static __forceinline__ void decode_half16_f16_lds(
+        const Chunk32& c,
+        uint32_t half_idx,
+        const uint32_t* __restrict__ lds_lut,
+        _Float16 out[16]) {
+        const uint32_t w0  = (half_idx == 0u) ? c.qs.x : c.qs.z;
+        const uint32_t w1  = (half_idx == 0u) ? c.qs.y : c.qs.w;
+        const uint32_t sh8 = c.shift_flag << 8u;
+        const uint32_t p0  = lds_lut[(w0 & 0xFFu) | sh8];
+        const uint32_t p1  = lds_lut[((w0 >> 8u) & 0xFFu) | sh8];
+        const uint32_t p2  = lds_lut[((w0 >> 16u) & 0xFFu) | sh8];
+        const uint32_t p3  = lds_lut[(w0 >> 24u) | sh8];
+        const uint32_t p4  = lds_lut[(w1 & 0xFFu) | sh8];
+        const uint32_t p5  = lds_lut[((w1 >> 8u) & 0xFFu) | sh8];
+        const uint32_t p6  = lds_lut[((w1 >> 16u) & 0xFFu) | sh8];
+        const uint32_t p7  = lds_lut[(w1 >> 24u) | sh8];
+        const uint32_t ps[8] = {p0, p1, p2, p3, p4, p5, p6, p7};
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const Half2 h2 = bits_to_half2(ps[j]);
+            out[2u * j + 0u] = static_cast<_Float16>(fmaf(static_cast<float>(h2[0]), c.dl, 0.0f));
+            out[2u * j + 1u] = static_cast<_Float16>(fmaf(static_cast<float>(h2[1]), c.dl, 0.0f));
+        }
     }
 
     __device__ static __forceinline__ void decode_half16_f16(

@@ -991,17 +991,25 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         kv_cfg.total_full_blocks = kv_cfg.has_full_layers()
                                        ? std::max<uint32_t>(max_full_blocks_seq_ + 32u, max_parallel_slots_ * 16u + 32u)
                                        : 0u;
-        const uint32_t swa_prefill_cap = (max_parallel_slots_ >= 4u)
-                                             ? std::min<uint32_t>(max_batch_tokens_, 512u)
-                                             : max_batch_tokens_;
-        kv_cfg.swa_extra_ring_blocks = (sp.swa_window >= 256u) ? (swa_prefill_cap / kernels::kKvBlockSize) : 0u;
-        const uint32_t swa_ring_n    = kv_cfg.swa_ring_blocks();
-        kv_cfg.total_swa_blocks      = (swa_ring_n > 0u) ? (swa_ring_n * (max_parallel_slots_ + 2u)) : 0u;
+        // CAT5-R2-B1: Only ONE slot actively runs a large prefill chunk at a time, and expired SWA
+        // ring slots outside swa_base_ring are trimmed after each step/chunk. Allocate the full
+        // max_batch_tokens_ prefill headroom ONCE instead of clamping swa_prefill_cap to 512!
+        kv_cfg.swa_extra_ring_blocks = (sp.swa_window >= 256u) ? (max_batch_tokens_ / kernels::kKvBlockSize) : 0u;
+        const uint32_t swa_base_ring = kv_cfg.swa_base_ring_blocks();
+        kv_cfg.total_swa_blocks      = (swa_base_ring > 0u)
+                                           ? (swa_base_ring * (max_parallel_slots_ + 2u) + kv_cfg.swa_extra_ring_blocks)
+                                           : 0u;
     }
-    const uint32_t swa_ring = kv_cfg.swa_ring_blocks();
-    kv_cfg.min_unpinned_swa_blocks = (swa_ring > 0u)
-                                         ? std::min<uint32_t>(kv_cfg.total_swa_blocks, max_parallel_slots_ * swa_ring + 4u)
-                                         : 0u;
+    const uint32_t swa_ring      = kv_cfg.swa_ring_blocks();
+    const uint32_t swa_base_ring = kv_cfg.swa_base_ring_blocks();
+    kv_cfg.min_unpinned_swa_blocks =
+        (swa_ring > 0u)
+            ? std::min<uint32_t>(
+                  kv_cfg.total_swa_blocks,
+                  (max_parallel_slots_ == 1u)
+                      ? (swa_ring + 4u)
+                      : (max_parallel_slots_ * swa_base_ring + kv_cfg.swa_extra_ring_blocks + 4u))
+            : 0u;
 
     auto kv_mgr_res = kv::PagedKvManager::create(kv_cfg);
     if (!kv_mgr_res.ok()) {
@@ -1235,6 +1243,17 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
                         max_fa2_scratch,
                         kernels::paged_attention_batched_required_scratch_bytes(
                             t_chk, rs.kv_assign.q_head_count, sp.head_dim, hint, 0u));
+                }
+                const uint32_t wgp_cnt = kernels::query_paged_attention_device_wgp_count(rs.device_id);
+                const bool     is_swa  = sp.sliding_window_pattern[l];
+                const uint32_t hint    = is_swa ? std::min(sp.max_ctx, sp.swa_window) : sp.max_ctx;
+                for (const uint32_t t_warm : {32u, 64u, 96u, 128u}) {
+                    if (t_warm <= max_batch_tokens_) {
+                        max_fa2_scratch = std::max(
+                            max_fa2_scratch,
+                            kernels::paged_attention_required_scratch_bytes(
+                                t_warm, rs.kv_assign.q_head_count, sp.head_dim, hint, 0u, wgp_cnt));
+                    }
                 }
             }
         }
@@ -2879,6 +2898,7 @@ void MuseGlimmerRunner::ensure_staging_lease(RankState& rs, bool for_decode) noe
     rs.prefetched_first_ov_  = false;
     rs.prefetched_dense_seq_ = 0u;
     rs.fc_staged_in_slot0_   = false;
+    rs.fc_staged_ptr_        = nullptr;
     rs.fc_staged_dense_seq_  = 0u;
     rs.fc_staged_dense_slot_ = 0u;
 }
@@ -2909,6 +2929,7 @@ void MuseGlimmerRunner::release_staging_lease(RankState& rs) noexcept {
     rs.prefetched_first_ov_       = false;
     rs.prefetched_dense_seq_      = 0u;
     rs.fc_staged_in_slot0_        = false;
+    rs.fc_staged_ptr_             = nullptr;
     rs.fc_staged_dense_seq_       = 0u;
     rs.fc_staged_dense_slot_      = 0u;
 }
@@ -2955,6 +2976,7 @@ core::Status MuseGlimmerRunner::enqueue_overflow_ffn_h2d(
     }
     if (slot == 0u) {
         rs.fc_staged_in_slot0_   = false;
+        rs.fc_staged_ptr_        = nullptr;
         rs.fc_staged_dense_seq_  = 0u;
         rs.fc_staged_dense_slot_ = 0u;
     }
@@ -3543,6 +3565,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
         rs.dma_stream_.flush();
         rs.staging_slot_busy_[0] = true;
         rs.fc_staged_in_slot0_   = true;
+        rs.fc_staged_ptr_        = drafter_->host_fc_stage_dst_ptr();
         rs.fc_staged_dense_seq_  = fc_dseq;
         rs.fc_staged_dense_slot_ = fc_didx;
         return core::Status::Ok();
@@ -3824,6 +3847,7 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
             }
         }
         rs.fc_staged_in_slot0_ = false;
+        rs.fc_staged_ptr_      = nullptr;
         const hipError_t err = hipMemcpyAsync(
             stage_dst,
             host_base + host_off,
@@ -4097,6 +4121,36 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
             if (auto h2d = enqueue_ov_initial(rs.overflow_ffn_meta[ov_steps[k + 1u].ov_idx]); !h2d.ok()) {
                 return h2d;
             }
+        } else if (capture_taps && run_lm_head && drafter_ != nullptr && !drafter_->is_evicted() &&
+                   drafter_->host_fc_src_ptr() != nullptr && drafter_->host_fc_bytes() > 0u &&
+                   plan.stage_capacity >= drafter_->host_fc_bytes() &&
+                   (plan.stage_offset + drafter_->host_fc_bytes() <= rs.prefill_slab_bytes_)) {
+            // CAT5-R2-H1(a): Overlap host-pinned DFlash2 fc.weight H2D on dma_stream_ with all
+            // remaining VRAM tail layers + LM Head + sampling so flush_deferred_drafter_work()
+            // incurs ZERO synchronous PCIe H2D stall before emitting token #0!
+            if (auto ws = rs.dma_stream_.wait(rs.compute_done_events_[0]); !ws.ok()) {
+                return ws;
+            }
+            const hipError_t cerr = hipMemcpyAsync(
+                stage_dst,
+                drafter_->host_fc_src_ptr(),
+                static_cast<size_t>(drafter_->host_fc_bytes()),
+                hipMemcpyHostToDevice,
+                rs.dma_stream_.native_handle());
+            if (cerr != hipSuccess) {
+                return runtime::hip_error_status(cerr, "MuseGlimmerRunner: hipMemcpyAsync(prefill_fc_weight_stage)", rs.device_id);
+            }
+            if (auto rec_fc = rs.dma_done_events_[0].record(rs.dma_stream_); !rec_fc.ok()) {
+                return rec_fc;
+            }
+            rs.dma_stream_.flush();
+            dense_stream_h2d_bytes_ += drafter_->host_fc_bytes();
+            ++dense_stream_h2d_transfers_;
+            rs.staging_slot_busy_[0] = true;
+            rs.fc_staged_in_slot0_   = true;
+            rs.fc_staged_ptr_        = stage_dst;
+            rs.fc_staged_dense_seq_  = 0u;
+            rs.fc_staged_dense_slot_ = 0u;
         }
     }
 
@@ -4128,8 +4182,52 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
         const size_t lm_tok_offset = (T > T_lm) ? static_cast<size_t>(T - T_lm) : 0u;
         void* lm_in_f16 = static_cast<uint16_t*>(sv.h_norm_f16) + lm_tok_offset * spec_.hidden_size;
 
+        // Fallback overlap for huge chunks where stage_capacity < host_fc_bytes: evacuate the tiny
+        // [T_lm, H] LM-head input out of prefill_slab_dev_ into decode rs.h_norm_f16, then overlap
+        // fc.weight H2D into prefill_slab_dev_ concurrently with LM Head + sampling!
+        if (!rs.fc_staged_in_slot0_ && capture_taps && drafter_ != nullptr && !drafter_->is_evicted() &&
+            drafter_->host_fc_src_ptr() != nullptr && drafter_->host_fc_bytes() > 0u &&
+            drafter_->host_fc_stage_dst_ptr() == rs.prefill_slab_dev_ &&
+            rs.prefill_slab_bytes_ >= drafter_->host_fc_bytes() &&
+            rs.h_norm_f16 != nullptr && T_lm <= max_lm_tokens_) {
+            const size_t lm_bytes = static_cast<size_t>(T_lm) * spec_.hidden_size * sizeof(uint16_t);
+            const hipError_t cpy_lm = hipMemcpyAsync(
+                rs.h_norm_f16, lm_in_f16, lm_bytes, hipMemcpyDeviceToDevice, stream.native_handle());
+            if (cpy_lm != hipSuccess) {
+                return runtime::hip_error_status(cpy_lm, "MuseGlimmerRunner: hipMemcpyAsync(lm_in_evac)", rs.device_id);
+            }
+            lm_in_f16 = rs.h_norm_f16;
+            if (auto rec_lm = rs.compute_done_events_[0].record(stream); !rec_lm.ok()) {
+                return rec_lm;
+            }
+            stream.flush();
+            if (auto ws = rs.dma_stream_.wait(rs.compute_done_events_[0]); !ws.ok()) {
+                return ws;
+            }
+            const hipError_t cerr = hipMemcpyAsync(
+                rs.prefill_slab_dev_,
+                drafter_->host_fc_src_ptr(),
+                static_cast<size_t>(drafter_->host_fc_bytes()),
+                hipMemcpyHostToDevice,
+                rs.dma_stream_.native_handle());
+            if (cerr != hipSuccess) {
+                return runtime::hip_error_status(cerr, "MuseGlimmerRunner: hipMemcpyAsync(prefill_fc_lm_overlap)", rs.device_id);
+            }
+            if (auto rec_fc = rs.dma_done_events_[0].record(rs.dma_stream_); !rec_fc.ok()) {
+                return rec_fc;
+            }
+            rs.dma_stream_.flush();
+            dense_stream_h2d_bytes_ += drafter_->host_fc_bytes();
+            ++dense_stream_h2d_transfers_;
+            rs.staging_slot_busy_[0] = true;
+            rs.fc_staged_in_slot0_   = true;
+            rs.fc_staged_ptr_        = rs.prefill_slab_dev_;
+            rs.fc_staged_dense_seq_  = 0u;
+            rs.fc_staged_dense_slot_ = 0u;
+        }
+
         blocks::LmHeadLocalInputs lmin{};
-        lmin.residual_f32         = sv.residual_f32 + lm_tok_offset * spec_.hidden_size;
+        lmin.residual_f32         = nullptr;
         lmin.norm_f16_buf         = lm_in_f16;
         lmin.logits_local_f32     = rs.logits_f32;
         lmin.vtopk_local_dev      = rs.vtopk_local_pinned.device_as<kernels::VTopKRow>();
@@ -6351,6 +6449,9 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
             }
             chunk_tap_tokens = chunk + verified_hdr_count;
         }
+        if (max_parallel_slots_ > 1u) {
+            (void)kv_manager_.trim_expired_swa_blocks(req.seq_id);
+        }
 
         if (capture_this_chunk && drafter_wants_taps) {
             const bool chunk_used_host_taps =
@@ -6638,6 +6739,9 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
             }
             chunk_tap_tokens = chunk + verified_hdr_count;
         }
+        if (max_parallel_slots_ > 1u) {
+            (void)kv_manager_.trim_expired_swa_blocks(req.seq_id);
+        }
 
         if (capture_chunk && drafter_wants_taps) {
             const bool chunk_used_host_taps =
@@ -6760,6 +6864,9 @@ core::Result<StepOutput> MuseGlimmerRunner::decode_step(const ForwardRequest& re
             req.history_tokens,
             out); !st.ok()) {
         return st;
+    }
+    if (max_parallel_slots_ > 1u) {
+        (void)kv_manager_.trim_expired_swa_blocks(req.seq_id);
     }
 
     out.prefilled_tokens = 1u;
@@ -7612,6 +7719,9 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
     out.seq_lens_after.resize(B);
     out.step_seq = next_seq;
     for (uint32_t b = 0u; b < B; ++b) {
+        if (max_parallel_slots_ > 1u) {
+            (void)kv_manager_.trim_expired_swa_blocks(req.items[b].seq_id);
+        }
         out.next_tokens[b]    = mb->sampled_tokens[b];
         out.seq_lens_after[b] = host_bsp.seq_lens[b];
 
@@ -7761,6 +7871,9 @@ core::Result<StepOutput> MuseGlimmerRunner::verify_tree_with_constraints(
     const uint32_t final_len = base_pos + out.accepted_count;
     if (auto st = kv_manager_.truncate_seq(seq_id, final_len); !st.ok()) {
         return st;
+    }
+    if (max_parallel_slots_ > 1u) {
+        (void)kv_manager_.trim_expired_swa_blocks(seq_id);
     }
 
     // Keep sequence token history synchronized with committed KV cache tokens and register
@@ -7926,6 +8039,9 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_header_step(
     if (auto st = kv_manager_.truncate_seq(seq_id, final_len); !st.ok()) {
         return st;
     }
+    if (max_parallel_slots_ > 1u) {
+        (void)kv_manager_.trim_expired_swa_blocks(seq_id);
+    }
 
     auto& hist = seq_tokens_[seq_id];
     const size_t prev_blocks = hist.tokens.size() / kernels::kKvBlockSize;
@@ -7961,6 +8077,7 @@ struct ScopedFcStageReset {
     ~ScopedFcStageReset() noexcept {
         if (active && d != nullptr) {
             d->set_fc_staged_ready(false);
+            d->set_fc_staged_ptr(nullptr);
         }
     }
 };
@@ -7996,29 +8113,43 @@ core::Status MuseGlimmerRunner::flush_deferred_drafter_work_impl(uint32_t seq_id
     const bool has_pending_taps = (pending_prefill_tap_tokens_ > 0u) || (pending_header_tap_count_ > 0u);
     if (has_pending_taps && ranks_.size() == 1u &&
         drafter_->host_fc_src_ptr() != nullptr &&
-        drafter_->host_fc_bytes() > 0u &&
-        drafter_->host_fc_stage_dst_ptr() != nullptr &&
-        drafter_->host_fc_stage_dst_ptr() == ranks_[0].prefill_slab_dev_ &&
-        ranks_[0].prefill_slab_bytes_ >= drafter_->host_fc_bytes()) {
-        // Stage host-pinned DFlash2 fc.weight ONCE into idle prefill_slab_dev_ (~2.4 ms H2D)
-        // so multi-chunk 2048-token prompt tap ingestion reads fc.weight at full GDDR6 speed!
+        drafter_->host_fc_bytes() > 0u) {
         auto& rs0 = ranks_[0];
-        auto  dg  = runtime::HipDeviceGuard::make(rs0.device_id);
-        if (!dg.ok()) {
-            return dg.status();
+        if (rs0.fc_staged_in_slot0_ && rs0.fc_staged_ptr_ != nullptr) {
+            // CAT5-R2-H1(a): fc.weight H2D was already overlapped on dma_stream_ during tail prefill!
+            if (auto ws = tp_world_.stream(0).wait(rs0.dma_done_events_[0]); !ws.ok()) {
+                return ws;
+            }
+            drafter_->set_fc_staged_ptr(rs0.fc_staged_ptr_);
+            drafter_->set_fc_staged_ready(true);
+            staged_fc_for_pending     = true;
+            rs0.fc_staged_in_slot0_   = false;
+            rs0.fc_staged_ptr_        = nullptr;
+            rs0.fc_staged_dense_seq_  = 0u;
+            rs0.fc_staged_dense_slot_ = 0u;
+            did_work                  = true;
+        } else if (drafter_->host_fc_stage_dst_ptr() != nullptr &&
+                   drafter_->host_fc_stage_dst_ptr() == rs0.prefill_slab_dev_ &&
+                   rs0.prefill_slab_bytes_ >= drafter_->host_fc_bytes()) {
+            // Fallback synchronous stage into idle prefill_slab_dev_ when not overlapped during prefill.
+            auto dg = runtime::HipDeviceGuard::make(rs0.device_id);
+            if (!dg.ok()) {
+                return dg.status();
+            }
+            hipError_t cerr = hipMemcpyAsync(
+                drafter_->host_fc_stage_dst_ptr(),
+                drafter_->host_fc_src_ptr(),
+                static_cast<size_t>(drafter_->host_fc_bytes()),
+                hipMemcpyHostToDevice,
+                tp_world_.stream(0).native_handle());
+            if (cerr != hipSuccess) {
+                return runtime::hip_error_status(cerr, "MuseGlimmerRunner::flush_deferred_drafter_work: hipMemcpyAsync(fc_weight)", rs0.device_id);
+            }
+            drafter_->set_fc_staged_ptr(nullptr);
+            drafter_->set_fc_staged_ready(true);
+            staged_fc_for_pending = true;
+            did_work              = true;
         }
-        hipError_t cerr = hipMemcpyAsync(
-            drafter_->host_fc_stage_dst_ptr(),
-            drafter_->host_fc_src_ptr(),
-            static_cast<size_t>(drafter_->host_fc_bytes()),
-            hipMemcpyHostToDevice,
-            tp_world_.stream(0).native_handle());
-        if (cerr != hipSuccess) {
-            return runtime::hip_error_status(cerr, "MuseGlimmerRunner::flush_deferred_drafter_work: hipMemcpyAsync(fc_weight)", rs0.device_id);
-        }
-        drafter_->set_fc_staged_ready(true);
-        staged_fc_for_pending = true;
-        did_work = true;
     }
 #endif
     ScopedFcStageReset pending_fc_guard{drafter_, staged_fc_for_pending};
@@ -8075,6 +8206,7 @@ core::Status MuseGlimmerRunner::flush_deferred_drafter_work_impl(uint32_t seq_id
     }
     if (staged_fc_for_pending) {
         drafter_->set_fc_staged_ready(false);
+        drafter_->set_fc_staged_ptr(nullptr);
         pending_fc_guard.active = false;
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
         auto& rs0 = ranks_[0];
@@ -8255,9 +8387,11 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
                     return ws;
                 }
             }
+            drafter_->set_fc_staged_ptr(rs0.fc_staged_ptr_);
             drafter_->set_fc_staged_ready(true);
             used_staged_fc            = true;
             rs0.fc_staged_in_slot0_   = false;
+            rs0.fc_staged_ptr_        = nullptr;
             rs0.fc_staged_dense_seq_  = 0u;
             rs0.fc_staged_dense_slot_ = 0u;
         }
@@ -8273,6 +8407,7 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
         }
         if (used_staged_fc) {
             drafter_->set_fc_staged_ready(false);
+            drafter_->set_fc_staged_ptr(nullptr);
             step_fc_guard.active = false;
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
             auto& rs0 = ranks_[0];
@@ -8860,7 +8995,16 @@ core::Result<kv::KvPrefixSnapshot> MuseGlimmerRunner::export_prefix_kv_with_swa_
                     if (prompt_first_blk < desired_start &&
                         prompt_first_blk + ring >= total_seq_blocks &&
                         (n_full_blocks - prompt_first_blk) <= ring) {
-                        desired_start = prompt_first_blk;
+                        bool span_live = true;
+                        for (uint32_t b = prompt_first_blk; b < desired_start; ++b) {
+                            if (sbt[b % ring] < 0) {
+                                span_live = false;
+                                break;
+                            }
+                        }
+                        if (span_live) {
+                            desired_start = prompt_first_blk;
+                        }
                     }
                 }
                 // Include 1 extra preceding SWA block when still intact so exact-length replays
@@ -8868,7 +9012,8 @@ core::Result<kv::KvPrefixSnapshot> MuseGlimmerRunner::export_prefix_kv_with_swa_
                 const uint32_t cand_start =
                     (desired_start > 0u &&
                      (desired_start - 1u) + ring >= total_seq_blocks &&
-                     (n_full_blocks - (desired_start - 1u)) <= ring)
+                     (n_full_blocks - (desired_start - 1u)) <= ring &&
+                     sbt[(desired_start - 1u) % ring] >= 0)
                         ? (desired_start - 1u)
                         : desired_start;
                 if (cand_start + ring >= total_seq_blocks && (n_full_blocks - cand_start) <= ring) {

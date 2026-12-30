@@ -263,7 +263,15 @@ TEST_CASE("KvLayout: OCP FP8 E4M3FN exact edge cases and all-6 KvDtype encode/de
 TEST_CASE("Kernels Planning: split-KV selector, VTopK block selector, compact noop, and Philox4x32") {
     // Split-KV selector
     CHECK(select_paged_attention_splits(0u, 32u, 128u, 4096u) == 1u);
-    CHECK(select_paged_attention_splits(17u, 32u, 128u, 4096u) == 1u); // Prefill always 1
+    CHECK(select_paged_attention_splits(129u, 32u, 128u, 4096u) == 1u); // Large prefill (>128) always 1
+    CHECK(select_paged_attention_splits(17u, 32u, 128u, 1024u) == 1u);  // Warm small prefill short KV (<2048) -> 1
+    // CAT5-R2-H1(b): Warm small-prefill split-KV (17 <= T <= 128, n_kv >= 2048) saturates WGPs within T=16 scratch!
+    CHECK(select_paged_attention_splits(24u, 32u, 128u, 8192u, 0u, 32u) == 16u);
+    CHECK(select_paged_attention_splits(64u, 32u, 128u, 8192u, 0u, 32u) == 8u);
+    CHECK(select_paged_attention_splits(117u, 32u, 128u, 16384u, 0u, 32u) == 4u);
+    CHECK(select_paged_attention_splits(24u, 16u, 128u, 16384u, 0u, 42u) == 21u);
+    CHECK(paged_attention_required_scratch_bytes(117u, 32u, 128u, 16384u, 0u, 32u) <=
+          paged_attention_required_scratch_bytes(16u, 32u, 128u, 16384u, 0u, 32u));
     CHECK(select_paged_attention_splits(1u, 32u, 128u, 128u) == 1u);   // Short KV
     // WMMA decode (T in [8, 16], D in {64, 128}): smooth Split-KV scaling
     //   <= 1024 KV (64 blocks): 1 split (dsplit, zero merge overhead)

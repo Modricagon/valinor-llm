@@ -420,6 +420,12 @@ void CompositeDrafter::set_fc_staged_ready(bool ready) noexcept {
     }
 }
 
+void CompositeDrafter::set_fc_staged_ptr(void* dev_ptr) noexcept {
+    if (neural_ != nullptr) {
+        neural_->set_fc_staged_ptr(dev_ptr);
+    }
+}
+
 void CompositeDrafter::set_graphs_enabled(bool enabled) noexcept {
     if (neural_ != nullptr) {
         neural_->set_graphs_enabled(enabled);

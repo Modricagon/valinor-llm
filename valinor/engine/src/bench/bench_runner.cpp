@@ -1157,9 +1157,59 @@ uint64_t compute_kv_bytes_read_per_step(
     return total;
 }
 
+uint64_t compute_attn_flops_per_step(
+    const ModelSpec& spec,
+    uint32_t step_t,
+    uint32_t kv_len) noexcept {
+    if (spec.n_layers == 0u || spec.n_head_q == 0u || spec.head_dim == 0u || step_t == 0u || kv_len == 0u) {
+        return 0u;
+    }
+    const uint64_t flops_per_layer_tok =
+        4ull * static_cast<uint64_t>(step_t) * static_cast<uint64_t>(spec.n_head_q) * static_cast<uint64_t>(spec.head_dim);
+    uint64_t total = 0u;
+    for (uint32_t l = 0u; l < spec.n_layers; ++l) {
+        const bool is_swa = (l < spec.sliding_window_pattern.size()) && spec.sliding_window_pattern[l];
+        const uint32_t eff_len = (is_swa && spec.swa_window > 0u) ? std::min(kv_len, spec.swa_window) : kv_len;
+        total += static_cast<uint64_t>(eff_len) * flops_per_layer_tok;
+    }
+    return total;
+}
+
+double estimate_fp16_operating_wmma_peak_tflops(
+    std::string_view gcn_arch_name,
+    uint32_t world_size) noexcept {
+    std::string low;
+    low.reserve(gcn_arch_name.size());
+    for (unsigned char c : gcn_arch_name) {
+        low.push_back(static_cast<char>(std::tolower(c)));
+    }
+    const double ws = static_cast<double>(std::max<uint32_t>(1u, world_size));
+    if (low.find("gfx12") != std::string::npos || low.find("rdna4") != std::string::npos) {
+        return 195.0 * ws;
+    }
+    if (low.find("gfx11") != std::string::npos || low.find("rdna3") != std::string::npos) {
+        return 87.09 * ws;
+    }
+    return 0.0;
+}
+
 void finalize_long_ctx_report(LongCtxBenchReport& report, double calibrated_read_gbps) noexcept {
     if (calibrated_read_gbps > 0.0 && std::isfinite(calibrated_read_gbps)) {
         report.calibrated_read_gbps = calibrated_read_gbps;
+    }
+    if (report.gcn_arch_name.empty()) {
+        const auto pos = report.hardware_label.find("(gfx");
+        if (pos != std::string::npos) {
+            const auto end = report.hardware_label.find(')', pos);
+            if (end != std::string::npos && end > pos + 1u) {
+                report.gcn_arch_name = report.hardware_label.substr(pos + 1u, end - pos - 1u);
+            }
+        }
+    }
+    if (report.peak_fp16_wmma_tflops <= 0.0 || !std::isfinite(report.peak_fp16_wmma_tflops)) {
+        report.peak_fp16_wmma_tflops = estimate_fp16_operating_wmma_peak_tflops(
+            report.gcn_arch_name.empty() ? std::string_view(report.hardware_label) : std::string_view(report.gcn_arch_name),
+            report.world_size);
     }
     report.graph_thrash_captures = 0u;
     for (const auto& pt : report.points) {
@@ -1177,8 +1227,38 @@ void finalize_long_ctx_report(LongCtxBenchReport& report, double calibrated_read
         report.physical_kv_read_ms = (report.calibrated_read_gbps > 0.0)
                                          ? (static_cast<double>(report.delta_kv_bytes) / (report.calibrated_read_gbps * 1.0e6))
                                          : 0.0;
-        report.gate_limit_ms = std::max(1.5, 2.5 * report.physical_kv_read_ms);
-        report.passed        = (report.delta_ms <= report.gate_limit_ms);
+        if (last.attn_flops > first.attn_flops) {
+            report.delta_attn_flops = last.attn_flops - first.attn_flops;
+        } else if ((report.n_full_attn_layers > 0u || report.n_swa_attn_layers > 0u) &&
+                   report.n_head_q > 0u && report.head_dim > 0u && last.kv_tokens > first.kv_tokens) {
+            const uint64_t step_t = std::max<uint32_t>(1u, last.decode_tokens_step);
+            const uint64_t fpt = 4ull * step_t * static_cast<uint64_t>(report.n_head_q) * static_cast<uint64_t>(report.head_dim);
+            const uint64_t full_delta = static_cast<uint64_t>(last.kv_tokens - first.kv_tokens) *
+                                        static_cast<uint64_t>(report.n_full_attn_layers) * fpt;
+            uint64_t swa_delta = 0u;
+            if (report.n_swa_attn_layers > 0u && report.swa_window > 0u) {
+                const uint32_t s0 = std::min(first.kv_tokens, report.swa_window);
+                const uint32_t s1 = std::min(last.kv_tokens, report.swa_window);
+                if (s1 > s0) {
+                    swa_delta = static_cast<uint64_t>(s1 - s0) *
+                                static_cast<uint64_t>(report.n_swa_attn_layers) * fpt;
+                }
+            }
+            report.delta_attn_flops = full_delta + swa_delta;
+        } else {
+            report.delta_attn_flops = 0u;
+        }
+        report.physical_attn_compute_ms =
+            (report.peak_fp16_wmma_tflops > 0.0 && report.delta_attn_flops > 0u)
+                ? (static_cast<double>(report.delta_attn_flops) / (report.peak_fp16_wmma_tflops * 1.0e9))
+                : 0.0;
+        report.physical_total_ms = report.physical_kv_read_ms + report.physical_attn_compute_ms;
+        // Unified physical BW + FP16 WMMA attention compute floor (CAT3-R2-HIGH-2 / CAT5-R2-M1):
+        // matches check_roofline_gate.py 1:1 with zero model-hardcoded constants!
+        const double bw_lim    = 2.5 * report.physical_kv_read_ms;
+        const double total_lim = (report.physical_attn_compute_ms > 0.0) ? (1.75 * report.physical_total_ms) : 0.0;
+        report.gate_limit_ms   = std::max({1.5, bw_lim, total_lim});
+        report.passed          = (report.delta_ms <= report.gate_limit_ms);
     } else {
         report.passed = !report.points.empty();
     }
@@ -1209,20 +1289,25 @@ std::string format_long_ctx_report_text(const LongCtxBenchReport& r) {
         << "  delta_ms            : " << std::setprecision(3) << r.delta_ms << " ms\n"
         << "  physical_kv_read_ms : " << std::setprecision(3) << r.physical_kv_read_ms << " ms"
         << " (" << std::setprecision(2) << (static_cast<double>(r.delta_kv_bytes) / (1024.0 * 1024.0)) << " MiB delta)\n"
-        << "  gate_limit_ms       : " << std::setprecision(3) << r.gate_limit_ms << " ms (max(1.5, 2.5x physical))\n"
+        << "  physical_attn_ms    : " << std::setprecision(3) << r.physical_attn_compute_ms << " ms"
+        << " (" << std::setprecision(2) << (static_cast<double>(r.delta_attn_flops) * 1.0e-9) << " GFLOPs @ "
+        << std::setprecision(1) << r.peak_fp16_wmma_tflops << " TF FP16)\n"
+        << "  physical_total_ms   : " << std::setprecision(3) << r.physical_total_ms << " ms\n"
+        << "  gate_limit_ms       : " << std::setprecision(3) << r.gate_limit_ms
+        << " ms (max(1.5, 2.5x kv, 1.75x (kv+attn)))\n"
         << "  verdict             : " << (r.passed ? "PASS" : "FAIL") << "\n";
     return oss.str();
 }
 
 std::string long_ctx_report_to_json(const LongCtxBenchReport& r) {
     nlohmann::json j;
-    j["tool"]                  = "valinor_bench_long_ctx";
-    j["schema_version"]        = 1;
-    j["model_name"]            = r.model_name;
-    j["architecture"]          = r.architecture;
-    j["hardware_label"]        = r.hardware_label;
+    j["tool"]                     = "valinor_bench_long_ctx";
+    j["schema_version"]           = 2;
+    j["model_name"]               = r.model_name;
+    j["architecture"]             = r.architecture;
+    j["hardware_label"]           = r.hardware_label;
     if (!r.gcn_arch_name.empty()) {
-        j["gcn_arch_name"]     = r.gcn_arch_name;
+        j["gcn_arch_name"]        = r.gcn_arch_name;
     } else {
         const auto pos = r.hardware_label.find("(gfx");
         if (pos != std::string::npos) {
@@ -1232,19 +1317,29 @@ std::string long_ctx_report_to_json(const LongCtxBenchReport& r) {
             }
         }
     }
-    j["world_size"]            = r.world_size;
-    j["max_ctx"]               = r.max_ctx;
-    j["speculative_active"]    = r.speculative_active;
-    j["calibrated_read_gbps"]  = r.calibrated_read_gbps;
-    j["baseline_kv_tokens"]    = r.baseline_kv_tokens;
-    j["max_kv_tokens"]         = r.max_kv_tokens;
-    j["delta_ms"]              = r.delta_ms;
-    j["delta_kv_bytes"]        = r.delta_kv_bytes;
-    j["physical_kv_read_ms"]   = r.physical_kv_read_ms;
-    j["gate_limit_ms"]         = r.gate_limit_ms;
-    j["graph_thrash_captures"] = r.graph_thrash_captures;
-    j["passed"]                = r.passed;
-    j["wall_ms"]               = r.wall_ms;
+    j["world_size"]               = r.world_size;
+    j["max_ctx"]                  = r.max_ctx;
+    j["speculative_active"]       = r.speculative_active;
+    j["calibrated_read_gbps"]     = r.calibrated_read_gbps;
+    j["n_full_attn_layers"]       = r.n_full_attn_layers;
+    j["n_swa_attn_layers"]        = r.n_swa_attn_layers;
+    j["swa_window"]               = r.swa_window;
+    j["n_head_q"]                 = r.n_head_q;
+    j["head_dim"]                 = r.head_dim;
+    j["baseline_kv_tokens"]       = r.baseline_kv_tokens;
+    j["max_kv_tokens"]            = r.max_kv_tokens;
+    j["delta_ms"]                 = r.delta_ms;
+    j["delta_kv_bytes"]           = r.delta_kv_bytes;
+    j["delta_attn_flops"]         = r.delta_attn_flops;
+    j["peak_fp16_wmma_tflops"]    = r.peak_fp16_wmma_tflops;
+    j["physical_kv_read_ms"]      = r.physical_kv_read_ms;
+    j["physical_attn_compute_ms"] = r.physical_attn_compute_ms;
+    j["physical_total_ms"]        = r.physical_total_ms;
+    j["gate_limit_ms"]            = r.gate_limit_ms;
+    j["limit_ms"]                 = r.gate_limit_ms;
+    j["graph_thrash_captures"]    = r.graph_thrash_captures;
+    j["passed"]                   = r.passed;
+    j["wall_ms"]                  = r.wall_ms;
     nlohmann::json pts = nlohmann::json::array();
     for (const auto& pt : r.points) {
         pts.push_back({
@@ -1257,6 +1352,7 @@ std::string long_ctx_report_to_json(const LongCtxBenchReport& r) {
             {"tok_per_update", pt.tok_per_update},
             {"decode_tok_s", pt.decode_tok_s},
             {"kv_bytes_read", pt.kv_bytes_read},
+            {"attn_flops", pt.attn_flops},
             {"graph_captures_delta", pt.graph_captures_delta},
         });
     }
@@ -1422,13 +1518,17 @@ double compute_wmma_peak_tflops(
 }
 
 std::string format_shape_bench_text(const ShapeBenchReport& r) {
+    const double fp16_op_peak = (r.fp16_operating_peak_tflops > 0.0)
+                                    ? r.fp16_operating_peak_tflops
+                                    : estimate_fp16_operating_wmma_peak_tflops(r.gcn_arch_name, 1u);
     std::ostringstream oss;
     oss << std::fixed;
     oss << "=== Valinor RDNA 4 Stride-Aliasing Roofline Sweep (--bench-shapes) ===\n";
     oss << "GPU: " << r.gpu_name << " (" << r.gcn_arch_name
         << ", " << r.cu_count << " CUs / " << r.wgp_count << " WGPs @ " << std::setprecision(1) << r.clock_mhz << " MHz)"
         << " | T=" << r.prefill_t
-        << " | wmma_peak=" << std::setprecision(1) << r.wmma_peak_tflops << " TFLOPS"
+        << " | fp16_op_peak=" << std::setprecision(1) << fp16_op_peak << " TF"
+        << " | wmma_peak=" << std::setprecision(1) << r.wmma_peak_tflops << " TF"
         << " | gfx12_fp8=" << (r.gfx12_native_wmma ? "on" : "off")
         << " | gfx12_tiled_act=" << (r.gfx12_tiled_act ? "on" : "off")
         << " | wall=" << std::setprecision(2) << (r.wall_ms / 1000.0) << " s\n";
@@ -1440,10 +1540,14 @@ std::string format_shape_bench_text(const ShapeBenchReport& r) {
         << std::setw(8) << "TileB"
         << std::setw(9) << "Time(ms)"
         << std::setw(10) << "TFLOPS"
-        << std::setw(9) << "Peak%"
+        << std::setw(11) << "FP16Peak%"
+        << std::setw(10) << "FP8Peak%"
         << "\n";
-    oss << std::string(84, '-') << "\n";
+    oss << std::string(96, '-') << "\n";
     for (const auto& c : r.cells) {
+        const double fp16_pct = (c.fp16_peak_pct > 0.0)
+                                    ? c.fp16_peak_pct
+                                    : ((fp16_op_peak > 0.0) ? (c.tflops / fp16_op_peak) * 100.0 : 0.0);
         oss << std::left << std::setw(20) << c.shape_name
             << std::setw(7) << c.op_name
             << std::setw(7) << c.quant_name
@@ -1452,28 +1556,36 @@ std::string format_shape_bench_text(const ShapeBenchReport& r) {
             << std::setw(8) << c.tile_bytes
             << std::setw(9) << std::setprecision(3) << c.elapsed_ms
             << std::setw(10) << std::setprecision(2) << c.tflops
-            << std::setw(8) << std::setprecision(1) << c.peak_pct << "%"
+            << std::setw(10) << std::setprecision(1) << fp16_pct << "%"
+            << std::setw(9) << std::setprecision(1) << c.peak_pct << "%"
             << "\n";
     }
     return oss.str();
 }
 
 std::string shape_bench_report_to_json(const ShapeBenchReport& r) {
+    const double fp16_op_peak = (r.fp16_operating_peak_tflops > 0.0)
+                                    ? r.fp16_operating_peak_tflops
+                                    : estimate_fp16_operating_wmma_peak_tflops(r.gcn_arch_name, 1u);
     nlohmann::json j;
-    j["tool"]              = "valinor_bench_shapes";
-    j["schema_version"]    = 1;
-    j["gpu_name"]          = r.gpu_name;
-    j["gcn_arch_name"]     = r.gcn_arch_name;
-    j["wgp_count"]         = r.wgp_count;
-    j["cu_count"]          = r.cu_count;
-    j["clock_mhz"]         = r.clock_mhz;
-    j["wmma_peak_tflops"]  = r.wmma_peak_tflops;
-    j["gfx12_native_wmma"] = r.gfx12_native_wmma;
-    j["gfx12_tiled_act"]   = r.gfx12_tiled_act;
-    j["prefill_t"]         = r.prefill_t;
-    j["wall_ms"]           = r.wall_ms;
+    j["tool"]                       = "valinor_bench_shapes";
+    j["schema_version"]             = 1;
+    j["gpu_name"]                   = r.gpu_name;
+    j["gcn_arch_name"]              = r.gcn_arch_name;
+    j["wgp_count"]                  = r.wgp_count;
+    j["cu_count"]                   = r.cu_count;
+    j["clock_mhz"]                  = r.clock_mhz;
+    j["wmma_peak_tflops"]           = r.wmma_peak_tflops;
+    j["fp16_operating_peak_tflops"] = fp16_op_peak;
+    j["gfx12_native_wmma"]          = r.gfx12_native_wmma;
+    j["gfx12_tiled_act"]            = r.gfx12_tiled_act;
+    j["prefill_t"]                  = r.prefill_t;
+    j["wall_ms"]                    = r.wall_ms;
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& c : r.cells) {
+        const double fp16_pct = (c.fp16_peak_pct > 0.0)
+                                    ? c.fp16_peak_pct
+                                    : ((fp16_op_peak > 0.0) ? (c.tflops / fp16_op_peak) * 100.0 : 0.0);
         arr.push_back({
             {"shape_name", c.shape_name},
             {"op", c.op_name},
@@ -1488,6 +1600,7 @@ std::string shape_bench_report_to_json(const ShapeBenchReport& r) {
             {"elapsed_ms", c.elapsed_ms},
             {"tflops", c.tflops},
             {"peak_pct", c.peak_pct},
+            {"fp16_peak_pct", fp16_pct},
         });
     }
     j["cells"] = std::move(arr);

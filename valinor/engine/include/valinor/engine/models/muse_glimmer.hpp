@@ -442,6 +442,7 @@ private:
         bool                                    prefetched_first_ov_         = false;
         bool                                    staging_uses_prefill_slab_   = false;
         bool                                    fc_staged_in_slot0_          = false;
+        void*                                   fc_staged_ptr_               = nullptr;
 
         [[nodiscard]] void* staging_slot_ptr(uint32_t slot) const noexcept {
             if (staging_uses_prefill_slab_) {

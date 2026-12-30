@@ -118,18 +118,19 @@ double estimate_tight_dense_kv_mib(
             ? (full_seq_blks + (use_tight_kv ? 8u : 32u))
             : std::max<uint32_t>(full_seq_blks + 32u, par * 16u + 32u);
     const uint32_t ub_u32 = static_cast<uint32_t>(std::max<int32_t>(16, ubatch));
-    const uint32_t swa_prefill_cap = (par >= 4u) ? std::min<uint32_t>(ub_u32, 512u) : ub_u32;
-    const uint32_t swa_ring_1 = (swa_w > 0u)
-                                    ? ((swa_w + 15u) / 16u + 2u + ((swa_w >= 256u) ? (swa_prefill_cap / 16u) : 0u))
-                                    : 0u;
+    const uint32_t swa_base_ring = (swa_w > 0u) ? ((swa_w + 15u) / 16u + 2u) : 0u;
+    const uint32_t swa_extra_ring = (swa_w >= 256u) ? (ub_u32 / 16u) : 0u;
+    const uint32_t swa_ring_1 = (swa_base_ring > 0u) ? (swa_base_ring + swa_extra_ring) : 0u;
     uint32_t total_swa_blks = 0u;
-    if (swa_ring_1 > 0u) {
+    if (swa_base_ring > 0u) {
         if (par == 1u) {
             total_swa_blks = use_tight_kv
                                  ? (swa_ring_1 + 8u)
                                  : (swa_ring_1 * ((layers >= 32u) ? 2u : 4u));
         } else {
-            total_swa_blks = swa_ring_1 * (par + 2u);
+            // Only ONE slot runs a large prefill chunk at a time; expired SWA ring slots outside
+            // swa_base_ring are trimmed immediately after each step/chunk (CAT5-R2-B1).
+            total_swa_blks = swa_base_ring * (par + 2u) + swa_extra_ring;
         }
     }
     const double bytes_per_blk =

@@ -106,12 +106,20 @@ KvBackingMode PagedKvConfig::backing_for_layer(uint32_t layer_idx) const noexcep
     return layer_backing[layer_idx];
 }
 
-uint32_t PagedKvConfig::swa_ring_blocks() const noexcept {
+uint32_t PagedKvConfig::swa_base_ring_blocks() const noexcept {
     if (!has_swa_layers() || swa_window == 0u) {
         return 0u;
     }
     const uint32_t bs = (block_size > 0u) ? block_size : kernels::kKvBlockSize;
-    return ((swa_window + bs - 1u) / bs) + 2u + swa_extra_ring_blocks;
+    return ((swa_window + bs - 1u) / bs) + 2u;
+}
+
+uint32_t PagedKvConfig::swa_ring_blocks() const noexcept {
+    const uint32_t base = swa_base_ring_blocks();
+    if (base == 0u) {
+        return 0u;
+    }
+    return base + swa_extra_ring_blocks;
 }
 
 uint32_t PagedKvConfig::max_safe_prefill_chunk(uint32_t start_pos, uint32_t max_chunk) const noexcept {
@@ -811,6 +819,42 @@ core::Status PagedKvManager::free_seq(uint32_t seq_id) {
     }
     seqs_.erase(it);
     return core::Status::Ok();
+}
+
+uint32_t PagedKvManager::trim_expired_swa_blocks(uint32_t seq_id) noexcept {
+    if (!config_.has_swa_layers() || config_.swa_extra_ring_blocks == 0u) {
+        return 0u;
+    }
+    auto it = seqs_.find(seq_id);
+    if (it == seqs_.end()) {
+        return 0u;
+    }
+    auto&          seq       = it->second;
+    const uint32_t ring      = config_.swa_ring_blocks();
+    const uint32_t base_ring = config_.swa_base_ring_blocks();
+    if (ring == 0u || base_ring == 0u || seq.swa_blocks.size() != ring) {
+        return 0u;
+    }
+    const uint32_t bs           = (config_.block_size > 0u) ? config_.block_size : kernels::kKvBlockSize;
+    const uint32_t alloc_blocks = (seq.seq_len + bs - 1u) / bs;
+    if (alloc_blocks <= base_ring) {
+        return 0u;
+    }
+    const uint32_t keep_start = alloc_blocks - base_ring;
+    const uint32_t start_r    = keep_start % ring;
+    const uint32_t end_r      = alloc_blocks % ring; // base_ring < ring strictly since swa_extra_ring_blocks > 0
+    uint32_t       freed      = 0u;
+    for (uint32_t r = 0u; r < ring; ++r) {
+        const bool is_live = (start_r < end_r) ? (r >= start_r && r < end_r)
+                                               : (r >= start_r || r < end_r);
+        if (!is_live && seq.swa_blocks[r] >= 0) {
+            const int32_t blk = seq.swa_blocks[r];
+            seq.swa_blocks[r] = -1;
+            (void)release_swa_block(blk);
+            ++freed;
+        }
+    }
+    return freed;
 }
 
 uint32_t PagedKvManager::reclaimable_full_blocks() const noexcept {

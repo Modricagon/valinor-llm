@@ -357,19 +357,21 @@ struct LongCtxBenchConfig {
     uint32_t              l2_flush_mb          = 0u;
     double                calibrated_read_gbps = 0.0;
     std::string           hardware_label;
+    std::string           gcn_arch_name;
 };
 
 struct LongCtxPointResult {
-    uint32_t kv_tokens           = 0u;
-    uint32_t decode_tokens_step  = 1u;
-    uint32_t updates             = 0u;
-    uint32_t generated_tokens    = 0u;
-    double   update_p50_ms       = 0.0;
-    double   update_p99_ms       = 0.0;
-    double   tok_per_update      = 1.0;
-    double   decode_tok_s        = 0.0;
-    uint64_t kv_bytes_read       = 0u;
+    uint32_t kv_tokens            = 0u;
+    uint32_t decode_tokens_step   = 1u;
+    uint32_t updates              = 0u;
+    uint32_t generated_tokens     = 0u;
+    double   update_p50_ms        = 0.0;
+    double   update_p99_ms        = 0.0;
+    double   tok_per_update       = 1.0;
+    double   decode_tok_s         = 0.0;
+    uint64_t kv_bytes_read        = 0u;
     uint64_t graph_captures_delta = 0u;
+    uint64_t attn_flops           = 0u;
 };
 
 struct LongCtxBenchReport {
@@ -377,20 +379,29 @@ struct LongCtxBenchReport {
     std::string                     architecture;
     std::string                     hardware_label;
     std::string                     gcn_arch_name;
-    uint32_t                        world_size            = 1u;
-    uint32_t                        max_ctx               = 0u;
-    bool                            speculative_active    = false;
-    double                          calibrated_read_gbps  = 0.0;
+    uint32_t                        world_size               = 1u;
+    uint32_t                        max_ctx                  = 0u;
+    bool                            speculative_active       = false;
+    double                          calibrated_read_gbps     = 0.0;
     std::vector<LongCtxPointResult> points;
-    uint32_t                        baseline_kv_tokens    = 0u;
-    uint32_t                        max_kv_tokens         = 0u;
-    double                          delta_ms              = 0.0;
-    uint64_t                        delta_kv_bytes        = 0u;
-    double                          physical_kv_read_ms   = 0.0;
-    double                          gate_limit_ms         = 1.5;
-    uint64_t                        graph_thrash_captures = 0u;
-    bool                            passed                = true;
-    double                          wall_ms               = 0.0;
+    uint32_t                        baseline_kv_tokens       = 0u;
+    uint32_t                        max_kv_tokens            = 0u;
+    double                          delta_ms                 = 0.0;
+    uint64_t                        delta_kv_bytes           = 0u;
+    double                          physical_kv_read_ms      = 0.0;
+    double                          gate_limit_ms            = 1.5;
+    uint64_t                        graph_thrash_captures    = 0u;
+    bool                            passed                   = true;
+    double                          wall_ms                  = 0.0;
+    uint32_t                        n_full_attn_layers       = 0u;
+    uint32_t                        n_swa_attn_layers        = 0u;
+    uint32_t                        swa_window               = 0u;
+    uint32_t                        n_head_q                 = 0u;
+    uint32_t                        head_dim                 = 0u;
+    uint64_t                        delta_attn_flops         = 0u;
+    double                          peak_fp16_wmma_tflops    = 0.0;
+    double                          physical_attn_compute_ms = 0.0;
+    double                          physical_total_ms        = 0.0;
 };
 
 [[nodiscard]] uint64_t compute_kv_bytes_read_per_step(
@@ -398,6 +409,13 @@ struct LongCtxBenchReport {
     kernels::KvDtype k_dtype,
     kernels::KvDtype v_dtype,
     uint32_t kv_len) noexcept;
+[[nodiscard]] uint64_t compute_attn_flops_per_step(
+    const ModelSpec& spec,
+    uint32_t step_t,
+    uint32_t kv_len) noexcept;
+[[nodiscard]] double estimate_fp16_operating_wmma_peak_tflops(
+    std::string_view gcn_arch_name,
+    uint32_t world_size = 1u) noexcept;
 void finalize_long_ctx_report(LongCtxBenchReport& report, double calibrated_read_gbps) noexcept;
 [[nodiscard]] std::string format_long_ctx_report_text(const LongCtxBenchReport& report);
 [[nodiscard]] std::string long_ctx_report_to_json(const LongCtxBenchReport& report);
@@ -526,19 +544,21 @@ struct ShapeBenchCell {
     bool        tile_pow2    = false;
     bool        k_pow2       = false;
     uint64_t    weight_bytes = 0u;
-    double      elapsed_ms   = 0.0;
-    double      tflops       = 0.0;
-    double      peak_pct     = 0.0;
+    double      elapsed_ms    = 0.0;
+    double      tflops        = 0.0;
+    double      peak_pct      = 0.0;
+    double      fp16_peak_pct = 0.0;
 };
 
 struct ShapeBenchReport {
     std::string                 gpu_name;
     std::string                 gcn_arch_name;
-    uint32_t                    wgp_count         = 0u; // hipDeviceProp_t::multiProcessorCount on RDNA (1 WGP = 2 CUs)
-    uint32_t                    cu_count          = 0u; // Physical CUs (2 * wgp_count on RDNA)
-    double                      clock_mhz         = 0.0;
-    double                      wmma_peak_tflops  = 0.0;
-    bool                        gfx12_native_wmma = false;
+    uint32_t                    wgp_count                  = 0u; // hipDeviceProp_t::multiProcessorCount on RDNA (1 WGP = 2 CUs)
+    uint32_t                    cu_count                   = 0u; // Physical CUs (2 * wgp_count on RDNA)
+    double                      clock_mhz                  = 0.0;
+    double                      wmma_peak_tflops           = 0.0;
+    double                      fp16_operating_peak_tflops = 0.0;
+    bool                        gfx12_native_wmma          = false;
     bool                        gfx12_tiled_act   = false;
     uint32_t                    prefill_t         = 2048u;
     double                      wall_ms           = 0.0;

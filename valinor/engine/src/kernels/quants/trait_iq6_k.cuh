@@ -16,7 +16,8 @@ struct TraitIQ6K {
     static constexpr uint32_t kQhOffset         = 640u + 4096u;
     static constexpr uint32_t kPayloadBytes     = 6144u;
     static constexpr uint32_t kTileBytes        = 6784u;
-    static constexpr uint32_t kLutBytes         = 128u; // 64 x FP16 in LDS (0 extra LDS bytes; zero __constant__ stalls!)
+    static constexpr uint32_t kLutBytes         = 128u; // 64 x FP16 in LDS on gfx11 (0 extra LDS bytes; zero __constant__ stalls!)
+    static constexpr bool     kLdsLutGfx11Only  = true; // On gfx12, avoid LDS coop-init + pipe contention (CAT3-R2-MED-1)
     static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
