@@ -5,6 +5,7 @@
 #include <functional>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <vector>
 
 struct ValinorUpdateInfo {
     bool        checked          = false;
@@ -60,6 +61,9 @@ void        valinor_set_data_dir_override(const std::string & dir);
 void        valinor_set_config_dir_override(const std::string & dir);
 std::string valinor_get_data_dir_override();
 std::string valinor_get_config_dir_override();
+void        valinor_set_relaunch_args(const std::vector<std::string> & args);
+std::vector<std::string> valinor_get_relaunch_args();
+bool        valinor_is_valid_sha256_hex(const std::string & sha);
 bool        valinor_can_rollback();
 
 // Fetch manifest.json from the latest versioned GitHub Release and compare against VALINOR_GIT_SHA

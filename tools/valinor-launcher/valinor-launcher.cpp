@@ -650,7 +650,7 @@ static int run_self_test_live(const std::string & server_bin_arg, const std::str
     cli.set_read_timeout(30);
 
     // ------------------------------------------------------------------------
-    // Assertion 1: Dirty/Legacy Config Migration
+    // Assertion 1: Dirty/Legacy Config Migration (CAT4-08 auto-migration v1 -> v2)
     // ------------------------------------------------------------------------
     {
         auto r_st = cli.Get("/api/state");
@@ -659,7 +659,7 @@ static int run_self_test_live(const std::string & server_bin_arg, const std::str
         }
         json st = json::parse(r_st->body);
         const int cache_disk = st["config"].value("cache_disk_mib", -1);
-        const std::string lazy_before = st["config"].value("mmproj_lazy_gpu", "");
+        const std::string lazy_migrated = st["config"].value("mmproj_lazy_gpu", "");
         const std::string act_prof = st.value("active_profile", "");
         bool saw_qwen4_prof = false;
         if (st.contains("profiles") && st["profiles"].is_array()) {
@@ -667,10 +667,15 @@ static int run_self_test_live(const std::string & server_bin_arg, const std::str
                 if (p.is_string() && p.get<std::string>() == "Qwen4 35b") saw_qwen4_prof = true;
             }
         }
-        if (cache_disk != 16384 || lazy_before != "off" || act_prof != "Qwen4 35b" || !saw_qwen4_prof) {
+        if (cache_disk != 16384 || lazy_migrated != "auto" || act_prof != "Qwen4 35b" || !saw_qwen4_prof) {
             return fail_live("migration",
                 "unexpected migrated state: cache_disk_mib=" + std::to_string(cache_disk) +
-                " mmproj_lazy_gpu=" + lazy_before + " active_profile=" + act_prof);
+                " mmproj_lazy_gpu=" + lazy_migrated + " active_profile=" + act_prof);
+        }
+        // Verify explicit post-migration "off" is respected, and Reset Defaults restores "auto"
+        auto r_off = cli.Post("/api/config", json({ { "patch", { { "mmproj_lazy_gpu", "off" } } } }).dump(), "application/json");
+        if (!r_off || r_off->status != 200 || json::parse(r_off->body)["state"]["config"].value("mmproj_lazy_gpu", "") != "off") {
+            return fail_live("migration", "explicit post-migration mmproj_lazy_gpu=off was not respected");
         }
         auto r_rst = cli.Post("/api/reset-defaults", "{}", "application/json");
         if (!r_rst || r_rst->status != 200) {
@@ -938,6 +943,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
     bool cli_rollback     = false;
     std::string ui_host   = "127.0.0.1";
     int         ui_port   = 0; // 0 = ephemeral guaranteed-free port
+    bool        has_ui_host = false;
+    bool        has_ui_port = false;
     std::string test_model;
     std::string server_bin;
 
@@ -952,8 +959,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         else if (a == "--check-update")                     cli_check_update = true;
         else if (a == "--update")                           cli_update = true;
         else if (a == "--rollback")                         cli_rollback = true;
-        else if ((a == "--ui-host" || a == "--bind") && i + 1 < args.size()) ui_host = args[++i];
-        else if (a == "--ui-port" && i + 1 < args.size())   ui_port = std::atoi(args[++i].c_str());
+        else if ((a == "--ui-host" || a == "--bind") && i + 1 < args.size()) { ui_host = args[++i]; has_ui_host = true; }
+        else if (a == "--ui-port" && i + 1 < args.size())   { ui_port = std::atoi(args[++i].c_str()); has_ui_port = true; }
         else if (a == "--model" && i + 1 < args.size())     test_model = args[++i];
         else if (a == "--server-bin" && i + 1 < args.size()) server_bin = args[++i];
         else if (a == "--help" || a == "-h") {
@@ -976,6 +983,22 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 valinor_build_git_short_sha().c_str(), valinor_build_date().c_str());
             return 0;
         }
+    }
+
+    // Preserve runtime headless/UI-bind flags across self-update & rollback relaunch (CAT4-09)
+    {
+        std::vector<std::string> relaunch_args;
+        if (headless)     relaunch_args.push_back("--headless");
+        if (open_browser) relaunch_args.push_back("--open-browser");
+        if (has_ui_host) {
+            relaunch_args.push_back("--ui-host");
+            relaunch_args.push_back(ui_host);
+        }
+        if (has_ui_port && ui_port > 0) {
+            relaunch_args.push_back("--ui-port");
+            relaunch_args.push_back(std::to_string(ui_port));
+        }
+        valinor_set_relaunch_args(relaunch_args);
     }
 
     if (self_test_live) {
@@ -1040,6 +1063,55 @@ static int run_launcher_main(const std::vector<std::string> & args) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
+    // CAT4-06: Isolate --self-test inside a fresh temp directory BEFORE constructing LauncherCore
+    // so live %APPDATA%\Valinor\launcher.json and api-keys.active.txt are NEVER read or modified.
+    struct SelfTestDirGuard {
+        std::filesystem::path root;
+        bool active = false;
+        ~SelfTestDirGuard() {
+            if (active) {
+                valinor_set_config_dir_override("");
+                valinor_set_data_dir_override("");
+                std::error_code dec;
+                std::filesystem::remove_all(root, dec);
+            }
+        }
+    } self_test_guard;
+
+    if (self_test) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+#if defined(_WIN32)
+        const uint32_t my_pid = (uint32_t) GetCurrentProcessId();
+#else
+        const uint32_t my_pid = (uint32_t) getpid();
+#endif
+        const fs::path tmp_root = fs::temp_directory_path(ec) /
+            ("valinor_launcher_selftest_" + std::to_string(my_pid) + "_" + std::to_string(now_ms));
+        const fs::path tmp_cfg  = tmp_root / "config";
+        const fs::path tmp_data = tmp_root / "data";
+        fs::create_directories(tmp_cfg / "profiles", ec);
+        fs::create_directories(tmp_data, ec);
+        {
+            json init_j = {
+                { "schema", 1 },
+                { "config_schema_version", 2 },
+                { "settings", {
+                    { "auto_check_updates", false },
+                    { "scan_dirs", json::array() },
+                } },
+            };
+            std::ofstream ofs(tmp_cfg / "launcher.json", std::ios::trunc);
+            ofs << init_j.dump(2);
+        }
+        valinor_set_config_dir_override(tmp_cfg.u8string());
+        valinor_set_data_dir_override(tmp_data.u8string());
+        self_test_guard.root   = tmp_root;
+        self_test_guard.active = true;
+    }
+
     ValinorLauncherCore core;
     core.init(simulate_no_rocm);
 
@@ -1080,6 +1152,30 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         auto r_keys  = cli.Get("/api/api-keys");
         auto r_sets  = cli.Get("/api/settings");
         auto r_upd   = cli.Get("/api/update");
+        auto r_tips  = cli.Get("/tooltips.js");
+        bool isolation_pass = false;
+        bool tooltip_pass   = false;
+        if (r_sets && r_sets->status == 200 && r_state && r_state->status == 200) {
+            try {
+                json sj = json::parse(r_sets->body);
+                json stj = json::parse(r_state->body);
+                const std::string cfg_d  = sj.value("config_dir", "");
+                const std::string data_d = sj.value("data_dir", "");
+                const std::string root_s = self_test_guard.root.u8string();
+                isolation_pass = !root_s.empty() &&
+                                 cfg_d.find(root_s) != std::string::npos &&
+                                 data_d.find(root_s) != std::string::npos &&
+                                 stj.value("active_profile", "NONEMPTY").empty();
+            } catch (...) {}
+        }
+        if (r_tips && r_tips->status == 200) {
+            const std::string & tb = r_tips->body;
+            tooltip_pass = tb.find("Muse-Glimmer") != std::string::npos &&
+                           tb.find("Llama") != std::string::npos &&
+                           tb.find("Qwen2") != std::string::npos &&
+                           tb.find("Qwen3") != std::string::npos &&
+                           tb.find("Mistral") != std::string::npos;
+        }
         bool upd_schema_pass = false;
         if (r_sets && r_sets->status == 200 && r_upd && r_upd->status == 200) {
             try {
@@ -1187,6 +1283,42 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 !valinor_is_remote_release_newer("unknown", "2026-12-29T19:00:00Z", "deadbeef0", "2026-12-28T12:00:00Z");
 
             upd_cmp_pass = parse_ok && cmp_ok;
+        }
+
+        // Verify CAT4-09: Updater fail-closed SHA-256 rejection + relaunch flag preservation
+        bool upd_hardening_pass = false;
+        {
+            const bool hex_ok =
+                valinor_is_valid_sha256_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") &&
+                !valinor_is_valid_sha256_hex("") &&
+                !valinor_is_valid_sha256_hex("deadbeef") &&
+                !valinor_is_valid_sha256_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz");
+
+            ValinorUpdateInfo empty_sha_info;
+            empty_sha_info.asset_url    = "https://127.0.0.1:1/never-fetched.zip";
+            empty_sha_info.asset_sha256 = "";
+            bool should_exit = false;
+            std::string err_empty;
+            const bool reject_empty = !valinor_download_and_apply_update(
+                empty_sha_info, nullptr, nullptr, nullptr, should_exit, err_empty) &&
+                !should_exit &&
+                err_empty.find("SHA-256") != std::string::npos;
+
+            ValinorUpdateInfo bad_sha_info = empty_sha_info;
+            bad_sha_info.asset_sha256 = "not_a_valid_sha256";
+            std::string err_bad;
+            const bool reject_bad = !valinor_download_and_apply_update(
+                bad_sha_info, nullptr, nullptr, nullptr, should_exit, err_bad) &&
+                !should_exit &&
+                err_bad.find("SHA-256") != std::string::npos;
+
+            const auto saved_rargs = valinor_get_relaunch_args();
+            const std::vector<std::string> want_rargs = { "--headless", "--ui-host", "0.0.0.0", "--ui-port", "18488" };
+            valinor_set_relaunch_args(want_rargs);
+            const bool rargs_ok = (valinor_get_relaunch_args() == want_rargs);
+            valinor_set_relaunch_args(saved_rargs);
+
+            upd_hardening_pass = hex_ok && reject_empty && reject_bad && rargs_ok;
         }
 
         // Verify /health + /api/snapshot + log-parser LOADING -> READY transitions (Issue #2)
@@ -1335,7 +1467,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 return false;
             };
 
-            // Case A: default/auto mmproj_lazy_gpu + default 16384 cache_disk_mib -> NEVER emits --no-mmproj-lazy-gpu
+            // Case A: default/auto mmproj_lazy_gpu + default 16384 cache_disk_mib + default 1024 cache_ram
+            //         -> NEVER emits --no-mmproj-lazy-gpu; DOES emit --cache-ram 1024; omits -b/-ub at Autopilot 8192 baseline
             LauncherConfig ca;
             ca.model_path  = "muse.gguf";
             ca.mmproj_path = "mmproj.gguf";
@@ -1345,31 +1478,80 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             const bool cli_a_ok = has_arg_pair(args_a, "--mmproj", "mmproj.gguf") &&
                                   !has_arg(args_a, "--no-mmproj-lazy-gpu") &&
                                   has_arg_pair(args_a, "--cache-disk", "16384") &&
-                                  !has_arg(args_a, "--no-cache-disk");
+                                  !has_arg(args_a, "--no-cache-disk") &&
+                                  has_arg_pair(args_a, "--cache-ram", "1024") &&
+                                  !has_arg(args_a, "--no-cache-ram") &&
+                                  !has_arg(args_a, "-b") &&
+                                  !has_arg(args_a, "-ub");
 
-            // Case B: mmproj_lazy_gpu="on" + cache_disk_mib=8192
+            // Case B: mmproj_lazy_gpu="on" + cache_disk_mib=8192 + cache_ram=4096 + explicit -b/-ub + draft_nmax="0"
             LauncherConfig cb = ca;
             cb.mmproj_lazy_gpu = "on";
             cb.cache_disk_mib  = 8192;
+            cb.cache_ram       = 4096;
+            cb.n_batch         = 4096;
+            cb.n_ubatch        = 1024;
+            cb.draft_path      = "draft.gguf";
+            cb.draft_nmax      = "0";
             std::vector<std::string> args_b;
             std::vector<std::pair<std::string, std::string>> env_b;
             valinor_append_native_launch_args(cb, false, "keys.txt", false, "", args_b, env_b);
             const bool cli_b_ok = has_arg(args_b, "--mmproj-lazy-gpu") &&
                                   !has_arg(args_b, "--no-mmproj-lazy-gpu") &&
                                   has_arg_pair(args_b, "--cache-disk", "8192") &&
-                                  !has_arg(args_b, "--no-cache-disk");
+                                  !has_arg(args_b, "--no-cache-disk") &&
+                                  has_arg_pair(args_b, "--cache-ram", "4096") &&
+                                  has_arg_pair(args_b, "-b", "4096") &&
+                                  has_arg_pair(args_b, "-ub", "1024") &&
+                                  has_arg_pair(args_b, "--spec-draft-n-max", "0");
 
-            // Case C: mmproj_lazy_gpu="off" + cache_disk_mib=0
+            // Case C: mmproj_lazy_gpu="off" + cache_disk_mib=0 + cache_ram=0 + autopilot=false (emits -b 8192 -ub 8192)
             LauncherConfig cc = ca;
             cc.mmproj_lazy_gpu = "off";
             cc.cache_disk_mib  = 0;
+            cc.cache_ram       = 0;
+            cc.autopilot       = false;
             std::vector<std::string> args_c;
             std::vector<std::pair<std::string, std::string>> env_c;
             valinor_append_native_launch_args(cc, false, "keys.txt", false, "", args_c, env_c);
             const bool cli_c_ok = has_arg(args_c, "--no-mmproj-lazy-gpu") &&
                                   !has_arg(args_c, "--mmproj-lazy-gpu") &&
                                   has_arg(args_c, "--no-cache-disk") &&
-                                  !has_arg(args_c, "--cache-disk");
+                                  !has_arg(args_c, "--cache-disk") &&
+                                  has_arg(args_c, "--no-cache-ram") &&
+                                  !has_arg(args_c, "--cache-ram") &&
+                                  has_arg_pair(args_c, "-b", "8192") &&
+                                  has_arg_pair(args_c, "-ub", "8192");
+
+            // Case D (CAT4-04 dry-run <-> launch parity): loop flags, cache-ram, -b/-ub, draft_nmax,
+            // and VRAM-affecting extra_args forwarded identically in dry_run=true while Classic-only flags are skipped!
+            LauncherConfig cd = cb;
+            cd.loop_adapter_path = "loop.gguf";
+            cd.loop_count        = 2;
+            cd.loop_start        = 4;
+            cd.loop_end          = 12;
+            cd.loop_kv_mode      = "per_iter";
+            cd.extra_args        = "--kv-k q8 --no-mmproj-offload --gfx12-tiled-act off --tp-draft-shard off --mlock";
+            std::vector<std::string> args_d_dry;
+            std::vector<std::pair<std::string, std::string>> env_d_dry;
+            valinor_append_native_launch_args(cd, true, "keys.txt", false, "", args_d_dry, env_d_dry, /*dry_run=*/true);
+            const bool cli_d_ok = has_arg_pair(args_d_dry, "--cache-ram", "4096") &&
+                                  has_arg_pair(args_d_dry, "-b", "4096") &&
+                                  has_arg_pair(args_d_dry, "-ub", "1024") &&
+                                  has_arg_pair(args_d_dry, "--spec-draft-n-max", "0") &&
+                                  has_arg_pair(args_d_dry, "--loop-adapter", "loop.gguf") &&
+                                  has_arg_pair(args_d_dry, "--loop-count", "2") &&
+                                  has_arg_pair(args_d_dry, "--loop-start", "4") &&
+                                  has_arg_pair(args_d_dry, "--loop-end", "12") &&
+                                  has_arg_pair(args_d_dry, "--loop-kv-mode", "per_iter") &&
+                                  has_arg_pair(args_d_dry, "--kv-k", "q8") &&
+                                  has_arg(args_d_dry, "--no-mmproj-offload") &&
+                                  has_arg_pair(args_d_dry, "--gfx12-tiled-act", "off") &&
+                                  has_arg_pair(args_d_dry, "--tp-draft-shard", "off") &&
+                                  !has_arg(args_d_dry, "--mlock") &&
+                                  !has_arg(args_d_dry, "--host") &&
+                                  !has_arg(args_d_dry, "--port") &&
+                                  !has_arg(args_d_dry, "--api-key-file");
 
             const bool arch_ok =
                 valinor_is_native_supported_arch("muse-glimmer") &&
@@ -1383,7 +1565,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 !valinor_is_native_supported_arch("hy_v4_flash") &&
                 !valinor_is_native_supported_arch("");
 
-            native_cfg_pass = def_ok && ser_ok && miss_ok && rt_ok && cli_a_ok && cli_b_ok && cli_c_ok && arch_ok;
+            native_cfg_pass = def_ok && ser_ok && miss_ok && rt_ok && cli_a_ok && cli_b_ok && cli_c_ok && cli_d_ok && arch_ok;
         }
 
         // Verify Issues #3, #4, #5: Native snapshot prefill/decode/last/active_slots/draft clamping & /api/requests
@@ -1483,7 +1665,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                                idle_ls.last_draft_acc_pct > 72.4 && idle_ls.last_draft_acc_pct < 72.6 &&
                                idle_ls.last_draft_mean_len > 3.85 && idle_ls.last_draft_mean_len < 3.95;
 
-            // 4. Out-of-range draft_acceptance (> 1.0) MUST clamp to 100.0%, and null fields MUST NOT throw
+            // 4. Out-of-range draft_acceptance (> 1.0) with valid counts MUST clamp to 100.0%, and null fields MUST NOT throw
             ValinorLogState clamp_ls;
             clamp_ls.reset_for_start();
             std::string clamp_eng;
@@ -1498,7 +1680,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     { "prefill_tps", nullptr },
                     { "decode_tps", nullptr },
                     { "draft_generated", 10 },
-                    { "draft_accepted", 18 },
+                    { "draft_accepted", 10 },
                     { "draft_acceptance", 1.85 },
                     { "draft_mean_len", nullptr },
                 } },
@@ -1511,7 +1693,49 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                                clamp_ls.last_draft_acc_pct >= 99.9 && clamp_ls.last_draft_acc_pct <= 100.0 &&
                                clamp_ls.last_draft_mean_len > 2.75 && clamp_ls.last_draft_mean_len < 2.85;
 
-            // 5. valinor_apply_requests_json converts Native /api/requests JSON cleanly
+            // 4B (CAT4-05 regression): Corrupt legacy JSONL row with draft_acceptance: null and draft_accepted > draft_generated
+            //    MUST yield has_draft_stats == false & 0.0 (NEVER fabricate 100.0%!)
+            ValinorLogState corrupt_ls;
+            corrupt_ls.reset_for_start();
+            corrupt_ls.has_draft_stats    = true;
+            corrupt_ls.last_draft_acc_pct = 80.0;
+            std::string corrupt_eng;
+            int corrupt_loop = 1;
+            bool corrupt_loaded = false;
+            const json snap_corrupt_null = {
+                { "engine", "valinor-native" },
+                { "model_loaded", true },
+                { "slots", json::array({ { { "slot_id", 0 }, { "state", "idle" } } }) },
+                { "active_slots", json::array() },
+                { "last", {
+                    { "draft_acceptance", nullptr },
+                    { "draft_accepted", 159 },
+                    { "draft_generated", 39 },
+                    { "draft_mean_len", nullptr },
+                } },
+                { "metrics", {
+                    { "spec", { { "acceptance", 0.99 }, { "mean_len", 4.0 } } },
+                } },
+            };
+            const bool p4b_null_ok = valinor_apply_snapshot_json(snap_corrupt_null, "127.0.0.1", 18480, corrupt_ls, corrupt_eng, corrupt_loop, corrupt_loaded) &&
+                                     !corrupt_ls.has_draft_stats &&
+                                     corrupt_ls.last_draft_acc_pct == 0.0;
+            const json snap_corrupt_gt = {
+                { "engine", "valinor-native" },
+                { "model_loaded", true },
+                { "slots", json::array({ { { "slot_id", 0 }, { "state", "idle" } } }) },
+                { "active_slots", json::array() },
+                { "last", {
+                    { "draft_acceptance", 1.85 },
+                    { "draft_accepted", 159 },
+                    { "draft_generated", 39 },
+                } },
+            };
+            const bool p4b_gt_ok = valinor_apply_snapshot_json(snap_corrupt_gt, "127.0.0.1", 18480, corrupt_ls, corrupt_eng, corrupt_loop, corrupt_loaded) &&
+                                   !corrupt_ls.has_draft_stats &&
+                                   corrupt_ls.last_draft_acc_pct == 0.0;
+
+            // 5. valinor_apply_requests_json converts Native /api/requests JSON cleanly (incl. CAT4-05 corrupt legacy rows)
             ValinorLogState req_ls;
             req_ls.reset_for_start();
             const json reqs_arr = json::array({
@@ -1527,7 +1751,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     { "gen_ms", 850.0 },
                     { "decode_tps", 100.0 },
                     { "draft_generated", 30 },
-                    { "draft_accepted", 42 },
+                    { "draft_accepted", 30 },
                     { "draft_acceptance", 1.4 },
                     { "draft_mean_len", 4.1 },
                     { "has_vision", true },
@@ -1550,9 +1774,43 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     { "has_vision", false },
                     { "vision_images", 0 },
                 },
+                {
+                    { "task", 20 },
+                    { "t_start", 1798564190.0 },
+                    { "t_end", 1798564191.0 },
+                    { "prompt_total", 256 },
+                    { "prompt_n", 256 },
+                    { "gen_n", 40 },
+                    { "decode_tps", 80.0 },
+                    { "draft_acceptance", nullptr },
+                    { "draft_accepted", 159 },
+                    { "draft_generated", 39 },
+                },
+                {
+                    { "task", 19 },
+                    { "t_start", 1798564180.0 },
+                    { "t_end", 1798564181.0 },
+                    { "prompt_total", 256 },
+                    { "prompt_n", 256 },
+                    { "gen_n", 40 },
+                    { "decode_tps", 80.0 },
+                    { "draft_accepted", 159 },
+                    { "draft_generated", 39 },
+                },
+                {
+                    { "task", 18 },
+                    { "t_start", 1798564170.0 },
+                    { "t_end", 1798564171.0 },
+                    { "prompt_total", 256 },
+                    { "prompt_n", 256 },
+                    { "gen_n", 40 },
+                    { "decode_tps", 80.0 },
+                    { "draft_accepted", 15 },
+                    { "draft_generated", 20 },
+                },
             });
             const bool p5_ok = valinor_apply_requests_json(reqs_arr, req_ls) &&
-                               req_ls.recent_requests.size() == 2 &&
+                               req_ls.recent_requests.size() == 5 &&
                                req_ls.recent_requests[0].prompt_tokens == 768 &&
                                req_ls.recent_requests[0].pp_tps > 1919.0 &&
                                req_ls.recent_requests[0].gen_tokens == 85 &&
@@ -1566,9 +1824,16 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                                req_ls.recent_requests[0].total_ms > 1249.0 &&
                                req_ls.recent_requests[1].prompt_tokens == 512 &&
                                !req_ls.recent_requests[1].has_draft &&
-                               req_ls.recent_requests[1].pp_tps == 0.0;
+                               req_ls.recent_requests[1].pp_tps == 0.0 &&
+                               !req_ls.recent_requests[2].has_draft &&
+                               req_ls.recent_requests[2].draft_acc_pct == 0.0 &&
+                               !req_ls.recent_requests[3].has_draft &&
+                               req_ls.recent_requests[3].draft_acc_pct == 0.0 &&
+                               req_ls.recent_requests[4].has_draft &&
+                               req_ls.recent_requests[4].draft_acc_pct > 74.9 &&
+                               req_ls.recent_requests[4].draft_acc_pct < 75.1;
 
-            native_telem_pass = p1_ok && p2_ok && p3_ok && p4_ok && p5_ok;
+            native_telem_pass = p1_ok && p2_ok && p3_ok && p4_ok && p4b_null_ok && p4b_gt_ok && p5_ok;
         }
 
         // Verify Issue #2B: Native dry-run JSON parsing into ValinorVramEstimate (full + ranks[0] fallback + reject)
@@ -1643,12 +1908,20 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         }
 
         // Live loopback mock HTTP server test exercising real telemetry_loop() with ZERO stdout logs
+        // AND real trigger_hot_reload() / compute_diff_locked() (CAT4-04) + legacy config migration (CAT4-08)
         std::string live_probe_report;
         bool live_probe_pass = false;
+        std::string hot_reload_report;
+        bool hot_reload_pass = false;
+        std::string migration_report;
+        bool migration_pass = ValinorLauncherCore::run_legacy_migration_self_test(migration_report);
         {
             httplib::Server mock_srv;
             std::atomic<int> mock_stage{ 0 };
             std::atomic<int> mock_health_hits{ 0 };
+            std::atomic<uint64_t> mock_reconf_gen{ 0 };
+            std::mutex reconf_mu;
+            std::vector<json> reconf_payloads;
             mock_srv.Get("/health", [&](const httplib::Request &, httplib::Response & res) {
                 mock_health_hits.fetch_add(1);
                 if (mock_stage.load() == 0) {
@@ -1692,15 +1965,31 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     send_json(res, json::array(), 200);
                 }
             });
+            mock_srv.Post("/dev/reconfigure", [&](const httplib::Request & req, httplib::Response & res) {
+                try {
+                    json body = json::parse(req.body);
+                    {
+                        std::lock_guard<std::mutex> lk(reconf_mu);
+                        reconf_payloads.push_back(std::move(body));
+                    }
+                    const uint64_t gen = mock_reconf_gen.fetch_add(1) + 1;
+                    send_json(res, { { "status", "ok" }, { "generation", gen } }, 200);
+                } catch (...) {
+                    send_json(res, { { "status", "error" } }, 400);
+                }
+            });
             const int mock_port = mock_srv.bind_to_any_port("127.0.0.1");
             if (mock_port > 0) {
                 std::thread mock_thread([&mock_srv]() { mock_srv.listen_after_bind(); });
                 live_probe_pass = ValinorLauncherCore::run_health_probe_self_test(
                     mock_port, mock_stage, mock_health_hits, live_probe_report);
+                hot_reload_pass = ValinorLauncherCore::run_hot_reload_self_test(
+                    mock_port, reconf_payloads, reconf_mu, hot_reload_report);
                 mock_srv.stop();
                 if (mock_thread.joinable()) mock_thread.join();
             } else {
                 live_probe_report = "FAIL(bind)";
+                hot_reload_report = "FAIL(bind)";
             }
         }
 
@@ -1710,22 +1999,29 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     r_vram && r_vram->status == 200 &&
                     r_cli && r_cli->status == 200 &&
                     r_keys && r_keys->status == 200 &&
-                    upd_schema_pass && upd_cmp_pass && readiness_pass && live_probe_pass &&
+                    isolation_pass && tooltip_pass &&
+                    upd_schema_pass && upd_cmp_pass && upd_hardening_pass &&
+                    readiness_pass && live_probe_pass && hot_reload_pass && migration_pass &&
                     native_cfg_pass && native_telem_pass && vram_est_pass &&
                     ak_pass && vis_pass;
-        std::printf("SELF-TEST %s | url=%s | html=%d bytes | api_keys=%s | vision_log=%s | updater_schema=%s | updater_cmp=%s | readiness=%s | live_health_probe=%s | native_cfg=%s | native_telem=%s | vram_est=%s | state=%s\n",
+        std::printf("SELF-TEST %s | url=%s | html=%d bytes | isolated=%s | api_keys=%s | vision_log=%s | updater_schema=%s | updater_cmp=%s | updater_hardening=%s | readiness=%s | live_health_probe=%s | hot_reload=%s | legacy_migration=%s | native_cfg=%s | native_telem=%s | vram_est=%s | tooltips=%s | state=%s\n",
             pass ? "PASS" : "FAIL",
             ui_url.c_str(),
             r_html ? (int) r_html->body.size() : -1,
+            isolation_pass ? "PASS" : "FAIL",
             ak_report.c_str(),
             vis_pass ? "PASS" : "FAIL",
             upd_schema_pass ? "PASS" : "FAIL",
             upd_cmp_pass ? "PASS" : "FAIL",
+            upd_hardening_pass ? "PASS" : "FAIL",
             readiness_pass ? "PASS" : "FAIL",
             live_probe_report.c_str(),
+            hot_reload_report.c_str(),
+            migration_report.c_str(),
             native_cfg_pass ? "PASS" : "FAIL",
             native_telem_pass ? "PASS" : "FAIL",
             vram_est_pass ? "PASS" : "FAIL",
+            tooltip_pass ? "PASS" : "FAIL",
             r_state ? r_state->body.substr(0, 320).c_str() : "ERR");
         svr.stop();
         if (http_thread.joinable()) http_thread.join();

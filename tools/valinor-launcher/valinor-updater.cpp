@@ -75,11 +75,37 @@ static int run_hidden(const std::wstring & cmdline) {
     return (int) code;
 }
 
-static void launch_detached(const fs::path & exe_path) {
+static std::wstring quote_win_arg(const std::wstring & s) {
+    if (!s.empty() && s.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+        return s;
+    }
+    std::wstring out = L"\"";
+    for (auto it = s.begin(); ; ++it) {
+        size_t num_bs = 0;
+        while (it != s.end() && *it == L'\\') { ++it; ++num_bs; }
+        if (it == s.end()) {
+            out.append(num_bs * 2, L'\\');
+            break;
+        } else if (*it == L'"') {
+            out.append(num_bs * 2 + 1, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(num_bs, L'\\');
+            out.push_back(*it);
+        }
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+static void launch_detached(const fs::path & exe_path, const std::vector<std::wstring> & relaunch_args) {
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
     std::wstring cmd = L"\"" + exe_path.wstring() + L"\"";
+    for (const auto & ra : relaunch_args) {
+        cmd += L" " + quote_win_arg(ra);
+    }
     if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
             DETACHED_PROCESS, nullptr, exe_path.parent_path().wstring().c_str(), &si, &pi)) {
         CloseHandle(pi.hThread);
@@ -100,6 +126,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     fs::path app_dir;
     fs::path archive_path;
     fs::path relaunch_path;
+    std::vector<std::wstring> relaunch_args;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
@@ -115,6 +142,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             archive_path = fs::path(argv[++i]);
         } else if (a == L"--relaunch" && i + 1 < argc) {
             relaunch_path = fs::path(argv[++i]);
+        } else if (a == L"--relaunch-arg" && i + 1 < argc) {
+            relaunch_args.push_back(argv[++i]);
         }
     }
     LocalFree(argv);
@@ -157,7 +186,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         retry_rename(tmp_dir, prev_dir);
         log_line(log_file, "Rollback succeeded; relaunching...");
         if (!relaunch_path.empty()) {
-            launch_detached(relaunch_path);
+            launch_detached(relaunch_path, relaunch_args);
         }
         return 0;
     }
@@ -183,7 +212,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (rc != 0) {
             log_line(log_file, "ERROR: archive extraction failed");
             fs::remove_all(new_dir, ec);
-            if (!relaunch_path.empty()) launch_detached(relaunch_path);
+            if (!relaunch_path.empty()) launch_detached(relaunch_path, relaunch_args);
             return 7;
         }
 
@@ -197,10 +226,23 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 }
             }
         }
-        if (!fs::is_regular_file(payload_dir / L"valinor-launcher.exe", ec)) {
-            log_line(log_file, "ERROR: extracted archive missing valinor-launcher.exe");
+        auto is_nonempty_file = [](const fs::path & p) {
+            std::error_code fec;
+            return fs::is_regular_file(p, fec) && fs::file_size(p, fec) > 0;
+        };
+        const bool has_launcher      = is_nonempty_file(payload_dir / L"valinor-launcher.exe");
+        const bool has_native_server = is_nonempty_file(payload_dir / L"valinor-server.exe");
+        const bool has_classic_srv   = is_nonempty_file(payload_dir / L"llama-server.exe");
+        const bool app_had_native    = is_nonempty_file(app_dir / L"valinor-server.exe");
+        if (!has_launcher || (!has_native_server && !has_classic_srv) || (app_had_native && !has_native_server)) {
+            const std::string reason = !has_launcher
+                ? "missing valinor-launcher.exe"
+                : ((!has_native_server && !has_classic_srv)
+                    ? "missing server binary (valinor-server.exe / llama-server.exe)"
+                    : "missing valinor-server.exe required for Native bundle");
+            log_line(log_file, "ERROR: extracted archive invalid (" + reason + ")");
             fs::remove_all(new_dir, ec);
-            if (!relaunch_path.empty()) launch_detached(relaunch_path);
+            if (!relaunch_path.empty()) launch_detached(relaunch_path, relaunch_args);
             return 8;
         }
 
@@ -209,7 +251,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (!retry_rename(app_dir, prev_dir)) {
             log_line(log_file, "ERROR: failed to move app_dir to .prev (file locked?)");
             fs::remove_all(new_dir, ec);
-            if (!relaunch_path.empty()) launch_detached(relaunch_path);
+            if (!relaunch_path.empty()) launch_detached(relaunch_path, relaunch_args);
             return 9;
         }
 
@@ -217,7 +259,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             log_line(log_file, "ERROR: failed to move new payload to app_dir; restoring .prev");
             retry_rename(prev_dir, app_dir);
             fs::remove_all(new_dir, ec);
-            if (!relaunch_path.empty()) launch_detached(relaunch_path);
+            if (!relaunch_path.empty()) launch_detached(relaunch_path, relaunch_args);
             return 10;
         }
 
@@ -228,7 +270,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
         log_line(log_file, "Update applied cleanly! Relaunching...");
         if (!relaunch_path.empty()) {
-            launch_detached(relaunch_path);
+            launch_detached(relaunch_path, relaunch_args);
         }
         return 0;
     }

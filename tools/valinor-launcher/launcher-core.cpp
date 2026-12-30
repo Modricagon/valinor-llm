@@ -1199,6 +1199,7 @@ bool valinor_apply_snapshot_json(
         }
 
         // Persist last completed request speeds & draft stats when idle (or if not yet populated live)
+        bool last_draft_invalidated = false;
         if (snap.contains("last") && snap["last"].is_object()) {
             const auto & last = snap["last"];
             const double last_pp = json_num(last, "prefill_tps", 0.0);
@@ -1212,29 +1213,39 @@ bool valinor_apply_snapshot_json(
 
             const uint64_t dg = json_u64(last, "draft_generated", 0);
             const uint64_t da = json_u64(last, "draft_accepted", 0);
-            if (last.contains("draft_acceptance") && last["draft_acceptance"].is_number()) {
+            const bool corrupt_draft_counts = (dg > 0 && da > dg);
+            const bool explicit_null_acc = last.contains("draft_acceptance") && last["draft_acceptance"].is_null();
+            if (corrupt_draft_counts || explicit_null_acc) {
+                last_draft_invalidated        = true;
+                log_state.has_draft_stats     = false;
+                log_state.last_draft_acc_pct  = 0.0;
+                log_state.last_draft_mean_len = 0.0;
+            } else if (last.contains("draft_acceptance") && last["draft_acceptance"].is_number()) {
                 const double raw_acc = last["draft_acceptance"].get<double>();
                 if (std::isfinite(raw_acc) && raw_acc >= 0.0) {
                     log_state.has_draft_stats    = true;
                     log_state.last_draft_acc_pct = std::clamp(raw_acc, 0.0, 1.0) * 100.0;
                 }
-            } else if (dg > 0) {
+            } else if (!last.contains("draft_acceptance") && dg > 0 && da <= dg) {
                 log_state.has_draft_stats    = true;
                 log_state.last_draft_acc_pct = std::clamp((double) da / (double) dg, 0.0, 1.0) * 100.0;
             }
-            const double ml = json_num(last, "draft_mean_len", -1.0);
-            if (ml >= 0.0) {
-                log_state.last_draft_mean_len = ml;
-            } else if (log_state.has_draft_stats) {
-                const double ds = json_num(last, "draft_steps", 0.0);
-                if (ds > 0.0) {
-                    log_state.last_draft_mean_len = 1.0 + (double) da / ds;
+            if (log_state.has_draft_stats) {
+                const double ml = json_num(last, "draft_mean_len", -1.0);
+                if (ml >= 0.0) {
+                    log_state.last_draft_mean_len = ml;
+                } else {
+                    const double ds = json_num(last, "draft_steps", 0.0);
+                    if (ds > 0.0) {
+                        log_state.last_draft_mean_len = 1.0 + (double) da / ds;
+                    }
                 }
             }
         }
 
         // Fallback to snap["metrics"]["spec"] if draft stats or mean_len weren't in snap["last"]
-        if (snap.contains("metrics") && snap["metrics"].is_object() &&
+        if (!last_draft_invalidated &&
+            snap.contains("metrics") && snap["metrics"].is_object() &&
             snap["metrics"].contains("spec") && snap["metrics"]["spec"].is_object()) {
             const auto & sp = snap["metrics"]["spec"];
             if (!log_state.has_draft_stats && sp.contains("acceptance") && sp["acceptance"].is_number()) {
@@ -1410,25 +1421,28 @@ bool valinor_apply_requests_json(
 
         const uint64_t dg = json_u64(r, "draft_generated", 0);
         const uint64_t da = json_u64(r, "draft_accepted", 0);
-        if (dg > 0) {
+        const bool corrupt_draft_counts = (dg > 0 && da > dg);
+        const bool explicit_null_acc = r.contains("draft_acceptance") && r["draft_acceptance"].is_null();
+        if (!corrupt_draft_counts && !explicit_null_acc) {
             if (r.contains("draft_acceptance") && r["draft_acceptance"].is_number()) {
                 const double raw_acc = r["draft_acceptance"].get<double>();
                 if (std::isfinite(raw_acc) && raw_acc >= 0.0) {
                     rec.has_draft     = true;
                     rec.draft_acc_pct = std::clamp(raw_acc, 0.0, 1.0) * 100.0;
                 }
-            }
-            if (!rec.has_draft) {
+            } else if (!r.contains("draft_acceptance") && dg > 0 && da <= dg) {
                 rec.has_draft     = true;
                 rec.draft_acc_pct = std::clamp((double) da / (double) dg, 0.0, 1.0) * 100.0;
             }
-            const double ml = json_num(r, "draft_mean_len", -1.0);
-            if (ml >= 0.0) {
-                rec.draft_mean_len = ml;
-            } else {
-                const double ds = json_num(r, "draft_steps", 0.0);
-                if (ds > 0.0) {
-                    rec.draft_mean_len = 1.0 + (double) da / ds;
+            if (rec.has_draft) {
+                const double ml = json_num(r, "draft_mean_len", -1.0);
+                if (ml >= 0.0) {
+                    rec.draft_mean_len = ml;
+                } else {
+                    const double ds = json_num(r, "draft_steps", 0.0);
+                    if (ds > 0.0) {
+                        rec.draft_mean_len = 1.0 + (double) da / ds;
+                    }
                 }
             }
         }
@@ -2106,10 +2120,19 @@ void ValinorLauncherCore::load_persisted_state() {
     fs::path p = fs::u8path(valinor_get_config_dir()) / "launcher.json";
     std::ifstream ifs(p);
     if (!ifs.is_open()) return;
+    bool migrated_legacy_cfg = false;
     try {
         json root = json::parse(ifs);
+        const int cfg_schema_ver = (root.contains("config_schema_version") && root["config_schema_version"].is_number_integer())
+            ? root["config_schema_version"].get<int>() : 1;
         if (root.contains("config")) {
             launcher_config_apply_patch(cfg_, root["config"]);
+        }
+        if (cfg_schema_ver < 2 && cfg_.autopilot && cfg_.mmproj_lazy_gpu == "off") {
+            cfg_.mmproj_lazy_gpu = "auto";
+            migrated_legacy_cfg  = true;
+            append_log_locked("[launcher] Migrated legacy launcher.json (config_schema_version " +
+                              std::to_string(cfg_schema_ver) + " -> 2): mmproj_lazy_gpu \"off\" -> \"auto\".");
         }
         if (root.contains("active_profile") && root["active_profile"].is_string()) {
             active_profile_ = root["active_profile"].get<std::string>();
@@ -2151,6 +2174,10 @@ void ValinorLauncherCore::load_persisted_state() {
         }
     } catch (...) {
     }
+    ifs.close();
+    if (migrated_legacy_cfg) {
+        save_persisted_state();
+    }
 }
 
 void ValinorLauncherCore::save_persisted_state() {
@@ -2161,6 +2188,7 @@ void ValinorLauncherCore::save_persisted_state() {
 
     json root = {
         { "schema", 1 },
+        { "config_schema_version", 2 },
         { "active_profile", active_profile_ },
         { "config", launcher_config_to_json(cfg_) },
         { "settings", {
@@ -2430,6 +2458,7 @@ std::string ValinorLauncherCore::compute_vram_estimate_fingerprint_locked() cons
     oss << eff
         << "|" << cfg_.model_path
         << "|" << cfg_.draft_path
+        << "|" << cfg_.draft_nmax
         << "|" << cfg_.mmproj_path
         << "|" << cfg_.n_ctx
         << "|" << cfg_.kv_preset
@@ -2439,8 +2468,17 @@ std::string ValinorLauncherCore::compute_vram_estimate_fingerprint_locked() cons
         << "|" << cfg_.parallel
         << "|" << cfg_.n_batch
         << "|" << cfg_.n_ubatch
+        << "|" << cfg_.cache_ram
         << "|" << cfg_.cache_disk_mib
         << "|" << cfg_.kv_host_sparse
+        << "|" << cfg_.ubatch_fit_nkv
+        << "|" << cfg_.spec_skip_taps
+        << "|" << cfg_.spec_prefill_evict
+        << "|" << cfg_.loop_adapter_path
+        << "|" << cfg_.loop_count
+        << "|" << cfg_.loop_start
+        << "|" << cfg_.loop_end
+        << "|" << cfg_.loop_kv_mode
         << "|" << cfg_.extra_args;
     return oss.str();
 }
@@ -2701,98 +2739,20 @@ void ValinorLauncherCore::vram_estimate_loop() {
 
             base_args.push_back("--valinor-auto-dry-run");
             base_args.push_back("--json");
-            base_args.push_back("-m");
-            base_args.push_back(cfg_.model_path);
-            if (!cfg_.draft_path.empty() && cfg_.draft_path != "__model_default__") {
-                base_args.push_back("-md");
-                base_args.push_back(cfg_.draft_path);
-            }
-            if (has_mmproj) {
-                base_args.push_back("--mmproj");
-                base_args.push_back(cfg_.mmproj_path);
-                if (cfg_.mmproj_lazy_gpu == "on") {
-                    base_args.push_back("--mmproj-lazy-gpu");
-                } else if (cfg_.mmproj_lazy_gpu == "off") {
-                    base_args.push_back("--no-mmproj-lazy-gpu");
-                }
-            }
-            if (!cfg_.autopilot) {
-                base_args.push_back("--valinor-auto");
-                base_args.push_back("off");
-            }
-            if (cfg_.n_ctx > 0) {
-                base_args.push_back("-c");
-                base_args.push_back(std::to_string(cfg_.n_ctx));
-            }
-            if (!cfg_.autopilot) {
-                std::string ctk = "q8", ctv = "q4";
-                if (cfg_.kv_preset == "q8_0 / q8_0") { ctk = "q8"; ctv = "q8"; }
-                else if (cfg_.kv_preset == "f16 / f16") { ctk = "f16"; ctv = "f16"; }
-                base_args.push_back("-ctk"); base_args.push_back(ctk);
-                base_args.push_back("-ctv"); base_args.push_back(ctv);
-            } else if (cfg_.kv_preset == "q8_0 / q8_0") {
-                base_args.push_back("-ctk"); base_args.push_back("q8");
-                base_args.push_back("-ctv"); base_args.push_back("q8");
-            } else if (cfg_.kv_preset == "f16 / f16") {
-                base_args.push_back("-ctk"); base_args.push_back("f16");
-                base_args.push_back("-ctv"); base_args.push_back("f16");
-            }
-            if (cfg_.topology == 1) {
-                base_args.push_back("--tp"); base_args.push_back("1");
-                env_ov.push_back({ "VALINOR_TP", "0" });
-            } else if (cfg_.topology == 2) {
-                base_args.push_back("--tp"); base_args.push_back("2");
-                env_ov.push_back({ "VALINOR_TP", "1" });
-            } else if (cfg_.topology == 3) {
-                base_args.push_back("--tp-same-gpu"); base_args.push_back("2");
-            }
-            if (cfg_.parallel > 0) {
-                base_args.push_back("-np");
-                base_args.push_back(std::to_string(cfg_.parallel));
-            }
-            if (cfg_.cache_disk_mib <= 0) {
-                base_args.push_back("--no-cache-disk");
-            } else {
-                base_args.push_back("--cache-disk");
-                base_args.push_back(std::to_string(cfg_.cache_disk_mib));
-            }
-            if (cfg_.ubatch_fit_nkv == "on") {
-                base_args.push_back("--ubatch-fit-nkv");
-            } else if (cfg_.ubatch_fit_nkv == "off") {
-                base_args.push_back("--no-ubatch-fit-nkv");
-            }
-            if (cfg_.spec_skip_taps == "on") {
-                base_args.push_back("--spec-skip-prefill-taps");
-            } else if (cfg_.spec_skip_taps == "off") {
-                base_args.push_back("--no-spec-skip-prefill-taps");
-            }
-            if (cfg_.spec_prefill_evict >= 0) {
-                base_args.push_back("--spec-prefill-evict");
-                base_args.push_back(std::to_string(cfg_.spec_prefill_evict));
-            }
+            valinor_append_native_launch_args(
+                cfg_,
+                /*enable_hot_reload=*/false,
+                /*api_key_file=*/"",
+                /*use_memd=*/false,
+                /*memd_socket=*/"",
+                base_args,
+                env_ov,
+                /*dry_run=*/true);
             if (const std::string cfg_ov = valinor_get_config_dir_override(); !cfg_ov.empty()) {
                 env_ov.push_back({ "VALINOR_CONFIG_DIR", cfg_ov });
             }
             if (const std::string data_ov = valinor_get_data_dir_override(); !data_ov.empty()) {
                 env_ov.push_back({ "VALINOR_DATA_DIR", data_ov });
-            }
-            // Forward recognized VRAM/streaming flags from extra_args so dry-run stays accurate
-            if (!cfg_.extra_args.empty()) {
-                std::vector<std::string> extra;
-                split_extra_args(cfg_.extra_args, extra);
-                for (size_t i = 0; i < extra.size(); ++i) {
-                    const std::string & tok = extra[i];
-                    if (tok == "--dense-host-stream" || tok == "--no-dense-host-stream" ||
-                        tok == "--host-embed" || tok == "--no-host-embed" ||
-                        tok == "--host-drafter-fc" || tok == "--no-host-drafter-fc" ||
-                        tok == "--ubatch-fit-nkv" || tok == "--no-ubatch-fit-nkv" ||
-                        tok == "--spec-skip-prefill-taps" || tok == "--no-spec-skip-prefill-taps") {
-                        base_args.push_back(tok);
-                    } else if ((tok == "--overflow-ffn-layers" || tok == "--spec-prefill-evict") && i + 1 < extra.size()) {
-                        base_args.push_back(tok);
-                        base_args.push_back(extra[++i]);
-                    }
-                }
             }
         }
 
@@ -3035,7 +2995,8 @@ void valinor_append_native_launch_args(
     bool use_memd,
     const std::string & memd_socket,
     std::vector<std::string> & args,
-    std::vector<std::pair<std::string, std::string>> & env_overrides) {
+    std::vector<std::pair<std::string, std::string>> & env_overrides,
+    bool dry_run) {
     if (!c.model_path.empty()) {
         args.push_back("-m");
         args.push_back(c.model_path);
@@ -3045,7 +3006,7 @@ void valinor_append_native_launch_args(
         args.push_back(c.draft_path);
         if (c.draft_nmax != "Auto" && !c.draft_nmax.empty()) {
             int dn = std::atoi(c.draft_nmax.c_str());
-            if (dn > 0) {
+            if (dn >= 0) {
                 args.push_back("--spec-draft-n-max");
                 args.push_back(std::to_string(std::min(dn, 15)));
             }
@@ -3069,6 +3030,22 @@ void valinor_append_native_launch_args(
     if (c.n_ctx > 0) {
         args.push_back("-c");
         args.push_back(std::to_string(c.n_ctx));
+    }
+    // Emit -b / -ub when Autopilot is disabled or explicitly changed from the Classic 8192 baseline
+    // so Advanced Config takes effect without clobbering Native Autopilot's tight-VRAM ubatch sizing.
+    if (c.n_batch > 0 && (!c.autopilot || c.n_batch != 8192)) {
+        args.push_back("-b");
+        args.push_back(std::to_string(c.n_batch));
+    }
+    if (c.n_ubatch > 0 && (!c.autopilot || c.n_ubatch != 8192)) {
+        args.push_back("-ub");
+        args.push_back(std::to_string(c.n_ubatch));
+    }
+    if (c.cache_ram == 0) {
+        args.push_back("--no-cache-ram");
+    } else if (c.cache_ram > 0) {
+        args.push_back("--cache-ram");
+        args.push_back(std::to_string(c.cache_ram));
     }
     if (c.cache_disk_mib <= 0) {
         args.push_back("--no-cache-disk");
@@ -3097,22 +3074,20 @@ void valinor_append_native_launch_args(
         args.push_back("-np");
         args.push_back(std::to_string(c.parallel));
     }
-    if (c.env_disable_graphs == "1") {
+    if (!dry_run && c.env_disable_graphs == "1") {
         args.push_back("--no-graphs");
     }
     if (c.topology == 1) {
         args.push_back("--tp");
         args.push_back("1");
+        env_overrides.push_back({ "VALINOR_TP", "0" });
     } else if (c.topology == 2) {
         args.push_back("--tp");
         args.push_back("2");
+        env_overrides.push_back({ "VALINOR_TP", "1" });
     } else if (c.topology == 3) {
         args.push_back("--tp-same-gpu");
         args.push_back("2");
-    }
-    if (c.decode_deadline_ms >= 0) {
-        args.push_back("--decode-deadline-ms");
-        args.push_back(std::to_string(c.decode_deadline_ms));
     }
     if (!c.loop_adapter_path.empty()) {
         args.push_back("--loop-adapter");
@@ -3134,10 +3109,6 @@ void valinor_append_native_launch_args(
         args.push_back("--loop-kv-mode");
         args.push_back(c.loop_kv_mode);
     }
-    if (c.idle_unload_sec > 0) {
-        args.push_back("--idle-unload-sec");
-        args.push_back(std::to_string(c.idle_unload_sec));
-    }
     if (c.ubatch_fit_nkv == "on") {
         args.push_back("--ubatch-fit-nkv");
     } else if (c.ubatch_fit_nkv == "off") {
@@ -3153,34 +3124,86 @@ void valinor_append_native_launch_args(
         args.push_back(std::to_string(c.spec_prefill_evict));
     }
 
-    args.push_back("--host");
-    args.push_back(c.host.empty() ? "127.0.0.1" : c.host);
-    args.push_back("--port");
-    args.push_back(std::to_string(c.port > 0 ? c.port : 18480));
-    if (!api_key_file.empty()) {
-        args.push_back("--api-key-file");
-        args.push_back(api_key_file);
-    }
+    if (!dry_run) {
+        if (c.decode_deadline_ms >= 0) {
+            args.push_back("--decode-deadline-ms");
+            args.push_back(std::to_string(c.decode_deadline_ms));
+        }
+        if (c.idle_unload_sec > 0) {
+            args.push_back("--idle-unload-sec");
+            args.push_back(std::to_string(c.idle_unload_sec));
+        }
 
-    if (enable_hot_reload) {
-        args.push_back("--enable-dev-reconfigure");
-        env_overrides.push_back({ "VALINOR_DEV_RECONFIGURE", "1" });
-    }
-    if (c.topology == 1) {
-        env_overrides.push_back({ "VALINOR_TP", "0" });
-    } else if (c.topology == 2) {
-        env_overrides.push_back({ "VALINOR_TP", "1" });
-    }
+        args.push_back("--host");
+        args.push_back(c.host.empty() ? "127.0.0.1" : c.host);
+        args.push_back("--port");
+        args.push_back(std::to_string(c.port > 0 ? c.port : 18480));
+        if (!api_key_file.empty()) {
+            args.push_back("--api-key-file");
+            args.push_back(api_key_file);
+        }
+
+        if (enable_hot_reload) {
+            args.push_back("--enable-dev-reconfigure");
+            env_overrides.push_back({ "VALINOR_DEV_RECONFIGURE", "1" });
+        }
 #if !defined(_WIN32)
-    if (use_memd && !memd_socket.empty()) {
-        env_overrides.push_back({ "VALINOR_MEMD_SOCK", memd_socket });
-    }
+        if (use_memd && !memd_socket.empty()) {
+            env_overrides.push_back({ "VALINOR_MEMD_SOCK", memd_socket });
+        }
 #else
-    (void) use_memd;
-    (void) memd_socket;
+        (void) use_memd;
+        (void) memd_socket;
 #endif
-    if (!c.extra_args.empty()) {
-        split_extra_args(c.extra_args, args);
+        if (!c.extra_args.empty()) {
+            split_extra_args(c.extra_args, args);
+        }
+    } else if (!c.extra_args.empty()) {
+        // Forward all recognized dry-run-safe / VRAM-affecting Native CLI flags from extra_args
+        // so dry-run stays 1:1 with launch while skipping Classic-only flags that would fail parsing.
+        std::vector<std::string> extra;
+        split_extra_args(c.extra_args, extra);
+        for (size_t i = 0; i < extra.size(); ++i) {
+            const std::string & tok = extra[i];
+            if (tok == "--dense-host-stream" || tok == "--no-dense-host-stream" ||
+                tok == "--host-embed" || tok == "--no-host-embed" ||
+                tok == "--host-drafter-fc" || tok == "--no-host-drafter-fc" ||
+                tok == "--ubatch-fit-nkv" || tok == "--no-ubatch-fit-nkv" ||
+                tok == "--spec-skip-prefill-taps" || tok == "--no-spec-skip-prefill-taps" ||
+                tok == "--no-mmproj-offload" ||
+                tok == "--mmproj-lazy-gpu" || tok == "--no-mmproj-lazy-gpu" ||
+                tok == "--no-tp-draft-shard" ||
+                tok == "--no-gfx12-tiled-act" ||
+                tok == "--no-gfx12-native-wmma" ||
+                tok == "--no-cache-ram" || tok == "--no-cache-disk" ||
+                tok == "--no-valinor-auto" || tok == "--no-graphs" ||
+                tok == "--suffix-draft" || tok == "--no-suffix-draft") {
+                args.push_back(tok);
+            } else if ((tok == "--overflow-ffn-layers" || tok == "--spec-prefill-evict" ||
+                        tok == "--spec-draft-n-max" ||
+                        tok == "--kv-k" || tok == "-ctk" || tok == "--cache-type-k" ||
+                        tok == "--kv-v" || tok == "-ctv" || tok == "--cache-type-v" ||
+                        tok == "--tp" || tok == "--tp-q8-prefill-threshold" || tok == "--tp-draft-shard" ||
+                        tok == "--gfx12-tiled-act" || tok == "--gfx12-native-wmma" ||
+                        tok == "-b" || tok == "--batch-size" || tok == "-ub" || tok == "--ubatch-size" ||
+                        tok == "-c" || tok == "--ctx-size" || tok == "--ctx" ||
+                        tok == "-np" || tok == "--parallel" ||
+                        tok == "--cache-ram" || tok == "--cache-disk" ||
+                        tok == "--mmproj-gpu-ttl" || tok == "--vision-cache-ram" ||
+                        tok == "--dense-stream-decode" || tok == "--suffix-depth" ||
+                        tok == "--valinor-auto" ||
+                        tok == "--loop-adapter" || tok == "--loop-count" || tok == "--loop-max-count" ||
+                        tok == "--loop-start" || tok == "--loop-end" || tok == "--loop-kv-mode" ||
+                        tok == "--config-dir") && i + 1 < extra.size()) {
+                args.push_back(tok);
+                args.push_back(extra[++i]);
+            } else if (tok == "--tp-same-gpu") {
+                args.push_back(tok);
+                if (i + 1 < extra.size() && !extra[i + 1].empty() && extra[i + 1][0] != '-') {
+                    args.push_back(extra[++i]);
+                }
+            }
+        }
     }
 }
 
@@ -3461,30 +3484,46 @@ ConfigDiffSummary ValinorLauncherCore::compute_diff_locked() const {
     }
 
     // Hot-reloadable fields (via POST /dev/reconfigure in ~10-40 ms!)
-    chk_hot("Thinking",          a.reasoning != b.reasoning);
-    chk_hot("Reasoning Level",   a.reasoning_effort != b.reasoning_effort);
-    chk_hot("Thinking Budget",   a.reasoning_budget != b.reasoning_budget);
-    chk_hot("Preserve Thinking", a.reasoning_preserve != b.reasoning_preserve);
-    chk_hot("Decode Deadline",   a.decode_deadline_ms != b.decode_deadline_ms);
-    chk_hot("Loop Count",        a.loop_count != b.loop_count);
-    chk_hot("Idle Unload TTL",   a.idle_unload_sec != b.idle_unload_sec);
-    chk_hot("Temperature",       trim_copy(a.samp_temp) != trim_copy(b.samp_temp));
-    chk_hot("Top-P",             trim_copy(a.samp_top_p) != trim_copy(b.samp_top_p));
-    chk_hot("Top-K",             trim_copy(a.samp_top_k) != trim_copy(b.samp_top_k));
-    chk_hot("Min-P",             trim_copy(a.samp_min_p) != trim_copy(b.samp_min_p));
-    chk_hot("Repeat Penalty",    trim_copy(a.samp_repeat_penalty) != trim_copy(b.samp_repeat_penalty));
-    chk_hot("Repeat Last N",     trim_copy(a.samp_repeat_last_n) != trim_copy(b.samp_repeat_last_n));
-    chk_hot("Presence Penalty",  trim_copy(a.samp_presence_penalty) != trim_copy(b.samp_presence_penalty));
-    chk_hot("Frequency Penalty", trim_copy(a.samp_frequency_penalty) != trim_copy(b.samp_frequency_penalty));
-    chk_hot("DRY Multiplier",    trim_copy(a.samp_dry_multiplier) != trim_copy(b.samp_dry_multiplier));
-    chk_hot("XTC Probability",   trim_copy(a.samp_xtc_probability) != trim_copy(b.samp_xtc_probability));
-    chk_hot("Typical-P",         trim_copy(a.samp_typical_p) != trim_copy(b.samp_typical_p));
-    chk_hot("Seed",              trim_copy(a.samp_seed) != trim_copy(b.samp_seed));
-    chk_hot("HIP Graphs",        a.env_disable_graphs != b.env_disable_graphs);
-    chk_hot("Kernel Fusion",     a.env_disable_fusion != b.env_disable_fusion);
-    chk_hot("Dense FP16 WMMA",   a.env_dense_f16 != b.env_dense_f16);
-    chk_hot("WRES Fusion",       a.env_wres_fuse != b.env_wres_fuse);
-    chk_hot("MoE Shadow Patch",  a.env_moe_shadow_patch != b.env_moe_shadow_patch);
+    // For Valinor Native, ONLY fields actually applied live by valinor-server's /dev/reconfigure
+    // are marked hot-reloadable; Classic-only fields are honestly classified as cold (restart required).
+    const bool is_native = (launched_engine_ == "valinor-native");
+    auto chk_classic_hot = [&](const char * name, bool changed) {
+        if (!changed) return;
+        if (is_native) diff.cold_fields.push_back(name);
+        else           diff.hot_fields.push_back(name);
+    };
+
+    chk_classic_hot("Thinking",          a.reasoning != b.reasoning);
+    if (a.reasoning_effort != b.reasoning_effort) {
+        const bool native_effort_ok =
+            (b.reasoning_effort == "default" || b.reasoning_effort == "low" ||
+             b.reasoning_effort == "medium"  || b.reasoning_effort == "high" ||
+             b.reasoning_effort == "xhigh");
+        if (!is_native || native_effort_ok) diff.hot_fields.push_back("Reasoning Level");
+        else                                diff.cold_fields.push_back("Reasoning Level");
+    }
+    chk_hot("Thinking Budget",           a.reasoning_budget != b.reasoning_budget);
+    chk_classic_hot("Preserve Thinking", a.reasoning_preserve != b.reasoning_preserve);
+    chk_hot("Decode Deadline",           a.decode_deadline_ms != b.decode_deadline_ms);
+    chk_hot("Loop Count",                a.loop_count != b.loop_count);
+    chk_hot("Idle Unload TTL",           a.idle_unload_sec != b.idle_unload_sec);
+    chk_hot("Temperature",               trim_copy(a.samp_temp) != trim_copy(b.samp_temp));
+    chk_hot("Top-P",                     trim_copy(a.samp_top_p) != trim_copy(b.samp_top_p));
+    chk_hot("Top-K",                     trim_copy(a.samp_top_k) != trim_copy(b.samp_top_k));
+    chk_hot("Min-P",                     trim_copy(a.samp_min_p) != trim_copy(b.samp_min_p));
+    chk_classic_hot("Repeat Penalty",    trim_copy(a.samp_repeat_penalty) != trim_copy(b.samp_repeat_penalty));
+    chk_classic_hot("Repeat Last N",     trim_copy(a.samp_repeat_last_n) != trim_copy(b.samp_repeat_last_n));
+    chk_classic_hot("Presence Penalty",  trim_copy(a.samp_presence_penalty) != trim_copy(b.samp_presence_penalty));
+    chk_classic_hot("Frequency Penalty", trim_copy(a.samp_frequency_penalty) != trim_copy(b.samp_frequency_penalty));
+    chk_classic_hot("DRY Multiplier",    trim_copy(a.samp_dry_multiplier) != trim_copy(b.samp_dry_multiplier));
+    chk_classic_hot("XTC Probability",   trim_copy(a.samp_xtc_probability) != trim_copy(b.samp_xtc_probability));
+    chk_classic_hot("Typical-P",         trim_copy(a.samp_typical_p) != trim_copy(b.samp_typical_p));
+    chk_classic_hot("Seed",              trim_copy(a.samp_seed) != trim_copy(b.samp_seed));
+    chk_hot("HIP Graphs",                a.env_disable_graphs != b.env_disable_graphs);
+    chk_classic_hot("Kernel Fusion",     a.env_disable_fusion != b.env_disable_fusion);
+    chk_classic_hot("Dense FP16 WMMA",   a.env_dense_f16 != b.env_dense_f16);
+    chk_classic_hot("WRES Fusion",       a.env_wres_fuse != b.env_wres_fuse);
+    chk_classic_hot("MoE Shadow Patch",  a.env_moe_shadow_patch != b.env_moe_shadow_patch);
 
     diff.has_changes      = !diff.hot_fields.empty() || !diff.cold_fields.empty();
     diff.requires_restart = !diff.cold_fields.empty();
@@ -3554,6 +3593,8 @@ json ValinorLauncherCore::start_server() {
             launched_boot_draft_nmax_ = 0;
         } else if (cfg_.draft_nmax != "Auto" && !cfg_.draft_nmax.empty()) {
             launched_boot_draft_nmax_ = std::atoi(cfg_.draft_nmax.c_str());
+        } else if (launched_engine_ == "valinor-native") {
+            launched_boot_draft_nmax_ = 15;
         } else {
             launched_boot_draft_nmax_ = current_plan_.spec_n_max > 0 ? current_plan_.spec_n_max : 7;
         }
@@ -3854,44 +3895,74 @@ json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_ca
             payload["clear_kv"]           = clear_kv;
             payload["clear_prompt_cache"] = clear_prompt_cache;
             payload["reset_metrics"]      = false;
+            bool any_setting_sent         = false;
             if (launched_cfg_.env_disable_graphs != cfg_.env_disable_graphs) {
                 payload["no_graphs"]    = (cfg_.env_disable_graphs == "1");
                 payload["reset_graphs"] = true;
+                any_setting_sent        = true;
             }
-            if (launched_cfg_.reasoning_effort != cfg_.reasoning_effort &&
-                (cfg_.reasoning_effort == "low" || cfg_.reasoning_effort == "medium" ||
-                 cfg_.reasoning_effort == "high" || cfg_.reasoning_effort == "xhigh")) {
-                payload["reasoning_effort"] = cfg_.reasoning_effort;
+            if (launched_cfg_.reasoning_effort != cfg_.reasoning_effort) {
+                if (cfg_.reasoning_effort == "default") {
+                    payload["reasoning_effort"] = "high";
+                    any_setting_sent            = true;
+                } else if (cfg_.reasoning_effort == "low" || cfg_.reasoning_effort == "medium" ||
+                           cfg_.reasoning_effort == "high" || cfg_.reasoning_effort == "xhigh") {
+                    payload["reasoning_effort"] = cfg_.reasoning_effort;
+                    any_setting_sent            = true;
+                }
             }
-            if (launched_cfg_.reasoning_budget != cfg_.reasoning_budget && cfg_.reasoning_budget >= 0) {
-                payload["reasoning_budget"] = cfg_.reasoning_budget;
+            if (launched_cfg_.reasoning_budget != cfg_.reasoning_budget) {
+                // Valinor Native /dev/reconfigure encodes unrestricted thinking budget as 0
+                // (rejects negative integers; output_parser disables the budget cap at 0).
+                payload["reasoning_budget"] = (cfg_.reasoning_budget < 0) ? 0 : cfg_.reasoning_budget;
+                any_setting_sent            = true;
             }
-            if (launched_cfg_.decode_deadline_ms != cfg_.decode_deadline_ms && cfg_.decode_deadline_ms >= 0) {
-                payload["decode_deadline_ms"] = cfg_.decode_deadline_ms;
+            if (launched_cfg_.decode_deadline_ms != cfg_.decode_deadline_ms) {
+                const int eff_deadline = (cfg_.decode_deadline_ms < 0)
+                    ? (cfg_.parallel > 1 ? 50 : 0)
+                    : cfg_.decode_deadline_ms;
+                payload["decode_deadline_ms"] = eff_deadline;
+                any_setting_sent              = true;
             }
             if (launched_cfg_.loop_count != cfg_.loop_count) {
                 payload["loop_count"] = std::max(1, cfg_.loop_count);
+                any_setting_sent      = true;
             }
             if (launched_cfg_.idle_unload_sec != cfg_.idle_unload_sec) {
                 payload["idle_unload_sec"] = std::max(0, cfg_.idle_unload_sec);
+                any_setting_sent           = true;
             }
             if (launched_cfg_.draft_nmax != cfg_.draft_nmax) {
-                int dn = (cfg_.draft_nmax == "Auto") ? 15 : std::clamp(std::atoi(cfg_.draft_nmax.c_str()), 1, 15);
+                int dn = (cfg_.draft_nmax == "Auto") ? 15 : std::clamp(std::atoi(cfg_.draft_nmax.c_str()), 0, 15);
                 payload["draft_n_max"] = dn;
+                any_setting_sent       = true;
             }
-            auto set_f = [&](const char * k, const std::string & old_v, const std::string & new_v) {
+            auto set_f = [&](const char * k, const std::string & old_v, const std::string & new_v, double def_v) {
                 std::string o = trim_copy(old_v), n = trim_copy(new_v);
-                if (o != n && !n.empty()) {
-                    char * endp = nullptr;
-                    double dv = std::strtod(n.c_str(), &endp);
-                    if (endp != n.c_str()) payload[k] = dv;
+                if (o != n) {
+                    if (n.empty()) {
+                        payload[k]       = def_v;
+                        any_setting_sent = true;
+                    } else {
+                        char * endp = nullptr;
+                        double dv = std::strtod(n.c_str(), &endp);
+                        if (endp != n.c_str() && std::isfinite(dv)) {
+                            payload[k]       = dv;
+                            any_setting_sent = true;
+                        }
+                    }
                 }
             };
-            set_f("default_temp",  launched_cfg_.samp_temp,  cfg_.samp_temp);
-            set_f("default_top_p", launched_cfg_.samp_top_p, cfg_.samp_top_p);
-            set_f("default_min_p", launched_cfg_.samp_min_p, cfg_.samp_min_p);
-            if (trim_copy(launched_cfg_.samp_top_k) != trim_copy(cfg_.samp_top_k) && !trim_copy(cfg_.samp_top_k).empty()) {
-                payload["default_top_k"] = std::max(0, std::atoi(cfg_.samp_top_k.c_str()));
+            set_f("default_temp",  launched_cfg_.samp_temp,  cfg_.samp_temp,  0.7);
+            set_f("default_top_p", launched_cfg_.samp_top_p, cfg_.samp_top_p, 0.95);
+            set_f("default_min_p", launched_cfg_.samp_min_p, cfg_.samp_min_p, 0.0);
+            if (trim_copy(launched_cfg_.samp_top_k) != trim_copy(cfg_.samp_top_k)) {
+                const std::string nk = trim_copy(cfg_.samp_top_k);
+                payload["default_top_k"] = nk.empty() ? 0 : std::max(0, std::atoi(nk.c_str()));
+                any_setting_sent         = true;
+            }
+            if (!clear_kv && !clear_prompt_cache && !any_setting_sent) {
+                return json { { "ok", false }, { "error", "No live-reconfigurable settings changed for Valinor Native." } };
             }
         } else {
         payload["wait"]               = true;
@@ -4183,7 +4254,11 @@ json ValinorLauncherCore::save_profile(const std::string & raw_name) {
     fs::path dst = pdir / (sanitize_profile_filename(name) + ".json");
     std::ofstream ofs(dst);
     if (!ofs.is_open()) return json { { "ok", false }, { "error", "Could not save profile file" } };
-    json pj = { { "name", name }, { "config", launcher_config_to_json(cfg_) } };
+    json pj = {
+        { "name", name },
+        { "config_schema_version", 2 },
+        { "config", launcher_config_to_json(cfg_) },
+    };
     ofs << pj.dump(2);
     ofs.close();
     active_profile_ = name;
@@ -4208,7 +4283,13 @@ json ValinorLauncherCore::load_profile(const std::string & raw_name) {
             std::string pn = pj.value("name", e.path().stem().u8string());
             if (to_lower_copy(pn) == to_lower_copy(name)) {
                 LauncherConfig next;
+                const int prof_ver = (pj.contains("config_schema_version") && pj["config_schema_version"].is_number_integer())
+                    ? pj["config_schema_version"].get<int>() : 1;
                 if (pj.contains("config")) launcher_config_apply_patch(next, pj["config"]);
+                if (prof_ver < 2 && next.autopilot && next.mmproj_lazy_gpu == "off") {
+                    next.mmproj_lazy_gpu = "auto";
+                    append_log_locked("[launcher] Migrated legacy profile \"" + pn + "\" (v1 -> v2): mmproj_lazy_gpu \"off\" -> \"auto\".");
+                }
                 cfg_ = std::move(next);
                 active_profile_ = pn;
                 current_model_caps_ = cfg_.model_path.empty() ? ValinorModelCaps{} : valinor_inspect_gguf_file(cfg_.model_path);
@@ -4622,6 +4703,321 @@ bool ValinorLauncherCore::run_health_probe_self_test(
                      ",s2=" + (stage2_ok ? "1" : "0") +
                      ",s3=" + (stage3_ok ? "1" : "0") + ")";
     }
+    return ok;
+}
+
+bool ValinorLauncherCore::run_hot_reload_self_test(
+    int mock_port,
+    std::vector<nlohmann::json> & received_payloads,
+    std::mutex & payloads_mu,
+    std::string & report_out) {
+    if (mock_port <= 0) {
+        report_out = "FAIL(bad_port)";
+        return false;
+    }
+
+    std::error_code ec;
+    const fs::path dummy_srv = fs::u8path(valinor_get_config_dir()) / "mock-valinor-server.bin";
+    {
+        std::ofstream ofs(dummy_srv, std::ios::binary | std::ios::trunc);
+        ofs << "mock";
+    }
+    struct DummySrvGuard {
+        fs::path p;
+        ~DummySrvGuard() { std::error_code dec; fs::remove(p, dec); }
+    } dummy_guard{ dummy_srv };
+
+    ValinorLauncherCore core;
+    auto reset_native_running = [&](const LauncherConfig & base_cfg) {
+        std::lock_guard<std::mutex> lk(core.mu_);
+        core.native_server_override_                   = dummy_srv.u8string();
+        core.hw_snap_.gpus.clear();
+        valinor_gpu_info g{};
+        g.arch        = VALINOR_GPU_RDNA4;
+        g.is_discrete = true;
+        core.hw_snap_.gpus.push_back(g);
+        core.current_model_caps_.probed                = true;
+        core.current_model_caps_.arch                  = "muse-glimmer";
+        core.current_model_caps_.tensor_quants_checked = true;
+        core.current_model_caps_.native_m1_quants_ok   = true;
+        core.settings_.engine_mode                     = "native";
+        core.settings_.enable_hot_reload               = true;
+        core.cfg_                                      = base_cfg;
+        core.launched_cfg_                             = base_cfg;
+        core.has_launched_cfg_                         = true;
+        core.launched_engine_                          = "valinor-native";
+        core.launched_boot_draft_nmax_                 = 15;
+        core.server_running_.store(true);
+    };
+
+    LauncherConfig base;
+    base.model_path       = "mock-muse.gguf";
+    base.host             = "127.0.0.1";
+    base.port             = mock_port;
+    base.draft_path       = "__model_default__";
+    base.draft_nmax       = "Auto";
+    base.reasoning_budget = 4096;
+    base.reasoning_effort = "high";
+    base.samp_temp        = "0.7";
+    base.loop_count       = 1;
+    reset_native_running(base);
+
+    // 0. Sanity: zero diff when unchanged (effective_engine == "valinor-native")
+    bool zero_diff_ok = false;
+    {
+        std::lock_guard<std::mutex> lk(core.mu_);
+        auto d = core.compute_diff_locked();
+        zero_diff_ok = !d.has_changes && !d.requires_restart && !d.can_hot_reload &&
+                       d.cold_fields.empty() && d.hot_fields.empty();
+    }
+
+    // 1. Every Classic-only hot-reload field MUST be marked cold (requires_restart) in Valinor Native
+    //    and trigger_hot_reload() MUST refuse WITHOUT sending a no-op POST.
+    auto check_classic_only_cold = [&](const char * expected_field, auto mutator) -> bool {
+        reset_native_running(base);
+        {
+            std::lock_guard<std::mutex> lk(core.mu_);
+            mutator(core.cfg_);
+            auto d = core.compute_diff_locked();
+            if (!d.requires_restart || d.can_hot_reload || d.cold_fields.size() != 1 ||
+                d.cold_fields[0] != expected_field || !d.hot_fields.empty()) {
+                return false;
+            }
+        }
+        size_t before_n = 0;
+        {
+            std::lock_guard<std::mutex> lk(payloads_mu);
+            before_n = received_payloads.size();
+        }
+        const json res = core.trigger_hot_reload(false, false);
+        size_t after_n = 0;
+        {
+            std::lock_guard<std::mutex> lk(payloads_mu);
+            after_n = received_payloads.size();
+        }
+        return !res.value("ok", true) && (after_n == before_n);
+    };
+
+    const bool cold_all_ok =
+        check_classic_only_cold("Thinking",          [](LauncherConfig & c) { c.reasoning = "off"; }) &&
+        check_classic_only_cold("Preserve Thinking", [](LauncherConfig & c) { c.reasoning_preserve = "on"; }) &&
+        check_classic_only_cold("Repeat Penalty",    [](LauncherConfig & c) { c.samp_repeat_penalty = "1.1"; }) &&
+        check_classic_only_cold("Repeat Last N",     [](LauncherConfig & c) { c.samp_repeat_last_n = "128"; }) &&
+        check_classic_only_cold("Presence Penalty",  [](LauncherConfig & c) { c.samp_presence_penalty = "0.2"; }) &&
+        check_classic_only_cold("Frequency Penalty", [](LauncherConfig & c) { c.samp_frequency_penalty = "0.2"; }) &&
+        check_classic_only_cold("DRY Multiplier",    [](LauncherConfig & c) { c.samp_dry_multiplier = "0.5"; }) &&
+        check_classic_only_cold("XTC Probability",   [](LauncherConfig & c) { c.samp_xtc_probability = "0.1"; }) &&
+        check_classic_only_cold("Typical-P",         [](LauncherConfig & c) { c.samp_typical_p = "0.95"; }) &&
+        check_classic_only_cold("Seed",              [](LauncherConfig & c) { c.samp_seed = "42"; }) &&
+        check_classic_only_cold("Kernel Fusion",     [](LauncherConfig & c) { c.env_disable_fusion = "1"; }) &&
+        check_classic_only_cold("Dense FP16 WMMA",   [](LauncherConfig & c) { c.env_dense_f16 = "0"; }) &&
+        check_classic_only_cold("WRES Fusion",       [](LauncherConfig & c) { c.env_wres_fuse = "0"; }) &&
+        check_classic_only_cold("MoE Shadow Patch",  [](LauncherConfig & c) { c.env_moe_shadow_patch = "0"; }) &&
+        check_classic_only_cold("Reasoning Level",   [](LauncherConfig & c) { c.reasoning_effort = "none"; });
+
+    // 2. Classic mode STILL marks Classic-only fields as hot-reloadable (no regression!)
+    bool classic_hot_ok = false;
+    {
+        std::lock_guard<std::mutex> lk(core.mu_);
+        core.settings_.engine_mode       = "classic";
+        core.settings_.enable_hot_reload = true;
+        core.cfg_                        = base;
+        core.launched_cfg_               = base;
+        core.launched_engine_            = "classic";
+        core.cfg_.samp_repeat_penalty    = "1.12";
+        core.cfg_.env_disable_fusion     = "1";
+        auto d = core.compute_diff_locked();
+        classic_hot_ok = d.can_hot_reload && !d.requires_restart && d.cold_fields.empty() && d.hot_fields.size() == 2;
+    }
+
+    // 3. Native hot-reload end-to-end over loopback HTTP:
+    //    Step A: reasoning_budget 4096 -> -1 (Unrestricted -> 0), env_disable_graphs -> "1",
+    //            samp_temp -> "0.35", loop_count -> 2
+    reset_native_running(base);
+    bool native_diff_ok = false;
+    {
+        std::lock_guard<std::mutex> lk(core.mu_);
+        core.cfg_.reasoning_budget   = -1;
+        core.cfg_.env_disable_graphs = "1";
+        core.cfg_.samp_temp          = "0.35";
+        core.cfg_.loop_count         = 2;
+        auto d = core.compute_diff_locked();
+        native_diff_ok = d.can_hot_reload && !d.requires_restart && d.cold_fields.empty() && d.hot_fields.size() == 4;
+    }
+    size_t idx_before = 0;
+    {
+        std::lock_guard<std::mutex> lk(payloads_mu);
+        idx_before = received_payloads.size();
+    }
+    const json r1 = core.trigger_hot_reload(false, false);
+    bool step_a_ok = false;
+    {
+        std::lock_guard<std::mutex> lk(payloads_mu);
+        if (r1.value("ok", false) && received_payloads.size() == idx_before + 1) {
+            const json & p = received_payloads.back();
+            step_a_ok = p.contains("reasoning_budget") && p["reasoning_budget"].is_number_integer() &&
+                        p["reasoning_budget"].get<int>() == 0 &&
+                        p.value("no_graphs", false) &&
+                        p.value("reset_graphs", false) &&
+                        p.value("loop_count", 0) == 2 &&
+                        std::fabs(p.value("default_temp", 0.0) - 0.35) < 1e-6;
+        }
+    }
+
+    //    Step B: Draft n_max = 0 (Pause Draft) emits draft_n_max: 0 (NEVER clamped to 1!)
+    {
+        std::lock_guard<std::mutex> lk(core.mu_);
+        core.launched_cfg_.draft_nmax  = "7";
+        core.cfg_.draft_nmax           = "0";
+        core.launched_boot_draft_nmax_ = 15;
+    }
+    {
+        std::lock_guard<std::mutex> lk(payloads_mu);
+        idx_before = received_payloads.size();
+    }
+    const json r2 = core.trigger_hot_reload(false, false);
+    bool step_b_ok = false;
+    {
+        std::lock_guard<std::mutex> lk(payloads_mu);
+        if (r2.value("ok", false) && received_payloads.size() == idx_before + 1) {
+            const json & p = received_payloads.back();
+            step_b_ok = p.contains("draft_n_max") && p["draft_n_max"].is_number_integer() &&
+                        p["draft_n_max"].get<int>() == 0;
+        }
+    }
+
+    //    Step C: No-op call (no changes, clear_kv=false, clear_prompt_cache=false) refuses cleanly
+    //            WITHOUT sending an HTTP POST!
+    {
+        std::lock_guard<std::mutex> lk(payloads_mu);
+        idx_before = received_payloads.size();
+    }
+    const json r3 = core.trigger_hot_reload(false, false);
+    bool step_c_ok = false;
+    {
+        std::lock_guard<std::mutex> lk(payloads_mu);
+        step_c_ok = !r3.value("ok", true) && (received_payloads.size() == idx_before);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(core.mu_);
+        core.server_running_.store(false);
+        core.has_launched_cfg_ = false;
+    }
+
+    const bool ok = zero_diff_ok && cold_all_ok && native_diff_ok && classic_hot_ok && step_a_ok && step_b_ok && step_c_ok;
+    report_out = ok ? "PASS"
+        : ("FAIL(z=" + std::string(zero_diff_ok ? "1" : "0") +
+           ",cold=" + (cold_all_ok ? "1" : "0") +
+           ",ndiff=" + (native_diff_ok ? "1" : "0") +
+           ",chot=" + (classic_hot_ok ? "1" : "0") +
+           ",a=" + (step_a_ok ? "1" : "0") +
+           ",b=" + (step_b_ok ? "1" : "0") +
+           ",c=" + (step_c_ok ? "1" : "0") + ")");
+    return ok;
+}
+
+bool ValinorLauncherCore::run_legacy_migration_self_test(std::string & report_out) {
+    const std::string prev_cfg  = valinor_get_config_dir_override();
+    const std::string prev_data = valinor_get_data_dir_override();
+
+    std::error_code ec;
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const fs::path tmp_root = fs::temp_directory_path(ec) / ("valinor_migration_selftest_" + std::to_string(now_ms));
+    const fs::path tmp_cfg  = tmp_root / "cfg";
+    const fs::path tmp_data = tmp_root / "data";
+    fs::create_directories(tmp_cfg / "profiles", ec);
+    fs::create_directories(tmp_data, ec);
+
+    struct RestoreGuard {
+        std::string pc, pd;
+        fs::path    root;
+        ~RestoreGuard() {
+            valinor_set_config_dir_override(pc);
+            valinor_set_data_dir_override(pd);
+            std::error_code dec;
+            fs::remove_all(root, dec);
+        }
+    } guard{ prev_cfg, prev_data, tmp_root };
+
+    valinor_set_config_dir_override(tmp_cfg.u8string());
+    valinor_set_data_dir_override(tmp_data.u8string());
+
+    // Case 1: Legacy v1 launcher.json (missing config_schema_version) + autopilot:true + mmproj_lazy_gpu:"off"
+    //         MUST auto-migrate to "auto", log migration note, and persist config_schema_version: 2.
+    {
+        json leg = {
+            { "schema", 1 },
+            { "config", { { "autopilot", true }, { "mmproj_lazy_gpu", "off" } } },
+        };
+        std::ofstream ofs(tmp_cfg / "launcher.json", std::ios::trunc);
+        ofs << leg.dump(2);
+    }
+    bool c1_ok = false;
+    {
+        ValinorLauncherCore core;
+        {
+            std::lock_guard<std::mutex> lk(core.mu_);
+            core.load_persisted_state();
+            bool saw_log = false;
+            for (const auto & l : core.log_lines_) {
+                if (l.text.find("Migrated legacy launcher.json") != std::string::npos) saw_log = true;
+            }
+            c1_ok = (core.cfg_.mmproj_lazy_gpu == "auto") && saw_log;
+        }
+        std::ifstream ifs(tmp_cfg / "launcher.json");
+        if (c1_ok && ifs.is_open()) {
+            json saved = json::parse(ifs);
+            c1_ok = saved.value("config_schema_version", 0) == 2 &&
+                    saved["config"].value("mmproj_lazy_gpu", "") == "auto";
+        } else {
+            c1_ok = false;
+        }
+    }
+
+    // Case 2: Post-migration v2 launcher.json with explicit autopilot:true + mmproj_lazy_gpu:"off"
+    //         MUST preserve "off"!
+    {
+        json v2 = {
+            { "schema", 1 },
+            { "config_schema_version", 2 },
+            { "config", { { "autopilot", true }, { "mmproj_lazy_gpu", "off" } } },
+        };
+        std::ofstream ofs(tmp_cfg / "launcher.json", std::ios::trunc);
+        ofs << v2.dump(2);
+    }
+    bool c2_ok = false;
+    {
+        ValinorLauncherCore core;
+        std::lock_guard<std::mutex> lk(core.mu_);
+        core.load_persisted_state();
+        c2_ok = (core.cfg_.mmproj_lazy_gpu == "off");
+    }
+
+    // Case 3: Legacy v1 launcher.json with autopilot:false + mmproj_lazy_gpu:"off"
+    //         MUST preserve manual user's "off"!
+    {
+        json leg_man = {
+            { "schema", 1 },
+            { "config", { { "autopilot", false }, { "mmproj_lazy_gpu", "off" } } },
+        };
+        std::ofstream ofs(tmp_cfg / "launcher.json", std::ios::trunc);
+        ofs << leg_man.dump(2);
+    }
+    bool c3_ok = false;
+    {
+        ValinorLauncherCore core;
+        std::lock_guard<std::mutex> lk(core.mu_);
+        core.load_persisted_state();
+        c3_ok = (!core.cfg_.autopilot && core.cfg_.mmproj_lazy_gpu == "off");
+    }
+
+    const bool ok = c1_ok && c2_ok && c3_ok;
+    report_out = ok ? "PASS"
+        : ("FAIL(v1_auto=" + std::string(c1_ok ? "1" : "0") +
+           ",v2_off=" + (c2_ok ? "1" : "0") +
+           ",v1_manual=" + (c3_ok ? "1" : "0") + ")");
     return ok;
 }
 

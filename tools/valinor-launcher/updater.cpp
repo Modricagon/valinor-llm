@@ -107,6 +107,29 @@ static std::string to_utf8(const std::wstring & w) {
     return s;
 }
 
+static std::wstring quote_win_arg(const std::wstring & s) {
+    if (!s.empty() && s.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+        return s;
+    }
+    std::wstring out = L"\"";
+    for (auto it = s.begin(); ; ++it) {
+        size_t num_bs = 0;
+        while (it != s.end() && *it == L'\\') { ++it; ++num_bs; }
+        if (it == s.end()) {
+            out.append(num_bs * 2, L'\\');
+            break;
+        } else if (*it == L'"') {
+            out.append(num_bs * 2 + 1, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(num_bs, L'\\');
+            out.push_back(*it);
+        }
+    }
+    out.push_back(L'"');
+    return out;
+}
+
 static int run_hidden_command_win(const std::wstring & cmdline) {
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
@@ -277,9 +300,10 @@ std::string valinor_get_exe_dir() {
 }
 
 namespace {
-std::mutex  g_dir_override_mu;
-std::string g_data_dir_override;
-std::string g_config_dir_override;
+std::mutex               g_dir_override_mu;
+std::string              g_data_dir_override;
+std::string              g_config_dir_override;
+std::vector<std::string> g_relaunch_args;
 } // namespace
 
 void valinor_set_data_dir_override(const std::string & dir) {
@@ -300,6 +324,25 @@ std::string valinor_get_data_dir_override() {
 std::string valinor_get_config_dir_override() {
     std::lock_guard<std::mutex> lk(g_dir_override_mu);
     return g_config_dir_override;
+}
+
+void valinor_set_relaunch_args(const std::vector<std::string> & args) {
+    std::lock_guard<std::mutex> lk(g_dir_override_mu);
+    g_relaunch_args = args;
+}
+
+std::vector<std::string> valinor_get_relaunch_args() {
+    std::lock_guard<std::mutex> lk(g_dir_override_mu);
+    return g_relaunch_args;
+}
+
+bool valinor_is_valid_sha256_hex(const std::string & sha) {
+    const std::string s = trim_ascii(sha);
+    if (s.size() != 64) return false;
+    for (char c : s) {
+        if (!std::isxdigit((unsigned char) c)) return false;
+    }
+    return true;
 }
 
 std::string valinor_get_data_dir() {
@@ -527,6 +570,15 @@ bool valinor_download_and_apply_update(
         return false;
     }
 
+    const std::string expected_sha256 = to_lower_hex(trim_ascii(info.asset_sha256));
+    if (!valinor_is_valid_sha256_hex(expected_sha256)) {
+        err_out = expected_sha256.empty()
+            ? "Refusing update: release manifest is missing required SHA-256 checksum"
+            : "Refusing update: release manifest has invalid SHA-256 checksum (expected 64 hex chars)";
+        emit("error", err_out);
+        return false;
+    }
+
     std::error_code ec;
     fs::path updates_dir = fs::u8path(valinor_get_data_dir()) / "updates";
     fs::create_directories(updates_dir, ec);
@@ -552,19 +604,20 @@ bool valinor_download_and_apply_update(
         return false;
     }
 
-    // Verify SHA-256 checksum
+    // Verify SHA-256 checksum (fail-closed: never skip verification)
     emit("verifying", "Verifying SHA-256 checksum...");
-    if (!info.asset_sha256.empty()) {
+    {
         std::string sha_err;
         std::string actual = valinor_sha256_file(archive_path.u8string(), sha_err);
         if (actual.empty()) {
-            err_out = sha_err;
+            fs::remove(archive_path, ec);
+            err_out = sha_err.empty() ? "Failed to compute SHA-256 checksum of downloaded archive" : sha_err;
             emit("error", err_out);
             return false;
         }
-        if (to_lower_hex(actual) != to_lower_hex(info.asset_sha256)) {
+        if (to_lower_hex(actual) != expected_sha256) {
             fs::remove(archive_path, ec);
-            err_out = "SHA-256 mismatch! Expected " + info.asset_sha256.substr(0, 12) + "..., got " + actual.substr(0, 12) + "...";
+            err_out = "SHA-256 mismatch! Expected " + expected_sha256.substr(0, 12) + "..., got " + actual.substr(0, 12) + "...";
             emit("error", err_out);
             return false;
         }
@@ -598,6 +651,9 @@ bool valinor_download_and_apply_update(
         + L" --app-dir \"" + app_dir.wstring() + L"\""
         + L" --archive \"" + archive_path.wstring() + L"\""
         + L" --relaunch \"" + (app_dir / L"valinor-launcher.exe").wstring() + L"\"";
+    for (const auto & ra : valinor_get_relaunch_args()) {
+        cmd += L" --relaunch-arg " + quote_win_arg(to_wide(ra));
+    }
 
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
@@ -660,9 +716,21 @@ bool valinor_download_and_apply_update(
             }
         }
     }
-    if (!fs::is_regular_file(payload_root / "valinor-launcher", ec)) {
+    auto is_nonempty_bin = [](const fs::path & p) {
+        std::error_code fec;
+        return fs::is_regular_file(p, fec) && fs::file_size(p, fec) > 0;
+    };
+    const bool has_launcher      = is_nonempty_bin(payload_root / "valinor-launcher");
+    const bool has_native_server = is_nonempty_bin(payload_root / "valinor-server");
+    const bool has_classic_srv   = is_nonempty_bin(payload_root / "llama-server");
+    const bool cur_had_native    = is_nonempty_bin(fs::path(valinor_get_exe_dir()) / "valinor-server");
+    if (!has_launcher || (!has_native_server && !has_classic_srv) || (cur_had_native && !has_native_server)) {
         fs::remove_all(stage_dir, ec);
-        err_out = "Extracted update archive is missing valinor-launcher";
+        err_out = !has_launcher
+            ? "Extracted update archive is missing valinor-launcher"
+            : ((!has_native_server && !has_classic_srv)
+                ? "Extracted update archive is missing server binary (valinor-server / llama-server)"
+                : "Extracted update archive is missing valinor-server required for Native bundle");
         emit("error", err_out);
         return false;
     }
@@ -728,13 +796,21 @@ bool valinor_download_and_apply_update(
     const std::string disp_ver = !info.remote_tag.empty() ? info.remote_tag : ver_id;
     emit("restarting", "Updated to " + disp_ver + ". Relaunching...");
 
-    // Spawn new launcher detached and exit cleanly
+    // Spawn new launcher detached (preserving headless / UI bind flags) and exit cleanly
     std::string new_exe = (cur_link / "valinor-launcher").string();
+    const std::vector<std::string> rargs = valinor_get_relaunch_args();
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
         usleep(350000);
-        execl(new_exe.c_str(), new_exe.c_str(), (char *) nullptr);
+        std::vector<char *> argv;
+        argv.reserve(rargs.size() + 2);
+        argv.push_back(const_cast<char *>(new_exe.c_str()));
+        for (const auto & a : rargs) {
+            argv.push_back(const_cast<char *>(a.c_str()));
+        }
+        argv.push_back(nullptr);
+        execv(new_exe.c_str(), argv.data());
         _exit(127);
     }
     should_exit_out = true;
@@ -773,6 +849,9 @@ bool valinor_trigger_rollback(
         + L" --wait-pid " + std::to_wstring(pid)
         + L" --app-dir \"" + app_dir.wstring() + L"\""
         + L" --relaunch \"" + (app_dir / L"valinor-launcher.exe").wstring() + L"\"";
+    for (const auto & ra : valinor_get_relaunch_args()) {
+        cmd += L" --relaunch-arg " + quote_win_arg(to_wide(ra));
+    }
 
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
@@ -810,11 +889,19 @@ bool valinor_trigger_rollback(
     }
 
     std::string exe = (cur_link / "valinor-launcher").string();
+    const std::vector<std::string> rargs = valinor_get_relaunch_args();
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
         usleep(350000);
-        execl(exe.c_str(), exe.c_str(), (char *) nullptr);
+        std::vector<char *> argv;
+        argv.reserve(rargs.size() + 2);
+        argv.push_back(const_cast<char *>(exe.c_str()));
+        for (const auto & a : rargs) {
+            argv.push_back(const_cast<char *>(a.c_str()));
+        }
+        argv.push_back(nullptr);
+        execv(exe.c_str(), argv.data());
         _exit(127);
     }
     should_exit_out = true;

@@ -213,6 +213,12 @@ public:
         std::atomic<int> & stage,
         const std::atomic<int> & health_hits,
         std::string & report_out);
+    static bool run_hot_reload_self_test(
+        int mock_port,
+        std::vector<nlohmann::json> & received_payloads,
+        std::mutex & payloads_mu,
+        std::string & report_out);
+    static bool run_legacy_migration_self_test(std::string & report_out);
 
     // Local GGUF auto-discovery
     nlohmann::json rescan_local_models();
@@ -399,7 +405,8 @@ void        valinor_append_native_launch_args(
     bool use_memd,
     const std::string & memd_socket,
     std::vector<std::string> & args,
-    std::vector<std::pair<std::string, std::string>> & env_overrides);
+    std::vector<std::pair<std::string, std::string>> & env_overrides,
+    bool dry_run = false);
 bool        valinor_parse_native_dry_run_vram_estimate(
     const nlohmann::json & dry_json,
     bool has_mmproj,
