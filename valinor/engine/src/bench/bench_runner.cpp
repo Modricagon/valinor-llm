@@ -1359,4 +1359,127 @@ std::string slice_bench_report_to_json(const SliceBenchReport& r) {
     return j.dump(2);
 }
 
+// ---------------------------------------------------------------------------
+// WP 1D.1 RDNA 4 Stride-Aliasing Microbenchmark Helpers (Zone 1)
+// ---------------------------------------------------------------------------
+
+std::string_view shape_bench_op_name(ShapeBenchOp op) noexcept {
+    switch (op) {
+        case ShapeBenchOp::Gemm:   return "gemm";
+        case ShapeBenchOp::SwiGlu: return "swiglu";
+        case ShapeBenchOp::Qkvg:   return "qkvg";
+    }
+    return "unknown";
+}
+
+std::vector<ShapeBenchSpec> default_shape_aliasing_specs() {
+    return {
+        // 1. Transformer width sweep (N = 4096, K = 2048..16384)
+        {"k2048_4096x2048",    ShapeBenchOp::Gemm,   4096u,  2048u, {0u, 0u, 0u, 0u}},
+        {"k4096_4096x4096",    ShapeBenchOp::Gemm,   4096u,  4096u, {0u, 0u, 0u, 0u}},
+        {"k5120_4096x5120",    ShapeBenchOp::Gemm,   4096u,  5120u, {0u, 0u, 0u, 0u}},
+        {"k6144_4096x6144",    ShapeBenchOp::Gemm,   4096u,  6144u, {0u, 0u, 0u, 0u}},
+        {"k8192_4096x8192",    ShapeBenchOp::Gemm,   4096u,  8192u, {0u, 0u, 0u, 0u}},
+        {"k14336_4096x14336",  ShapeBenchOp::Gemm,   4096u, 14336u, {0u, 0u, 0u, 0u}},
+        {"k16384_4096x16384",  ShapeBenchOp::Gemm,   4096u, 16384u, {0u, 0u, 0u, 0u}},
+        // 2. Exact Muse-Glimmer-1.5-30B prefill shapes
+        {"muse_w_qkvg",        ShapeBenchOp::Qkvg,   9216u,  6656u, {4096u, 512u, 512u, 4096u}},
+        {"muse_w_o",           ShapeBenchOp::Gemm,   6656u,  4096u, {0u, 0u, 0u, 0u}},
+        {"muse_swiglu",        ShapeBenchOp::SwiGlu, 19968u, 6656u, {0u, 0u, 0u, 0u}},
+        {"muse_w_down",        ShapeBenchOp::Gemm,   6656u, 19968u, {0u, 0u, 0u, 0u}},
+        // 3. Upcoming M2 Cascade-3-30B-A3B shapes
+        {"cascade3_2688x4096", ShapeBenchOp::Gemm,   2688u,  4096u, {0u, 0u, 0u, 0u}},
+        {"cascade3_4096x2816", ShapeBenchOp::Gemm,   4096u,  2816u, {0u, 0u, 0u, 0u}},
+    };
+}
+
+double compute_wmma_peak_tflops(
+    uint32_t wgp_count,
+    double clock_mhz,
+    bool is_gfx12,
+    bool fp8_wmma_active) noexcept {
+    if (wgp_count == 0u || clock_mhz <= 0.0 || !std::isfinite(clock_mhz)) {
+        return 0.0;
+    }
+    // On RDNA (gfx10/11/12), hipDeviceProp_t::multiProcessorCount reports WGPs (1 WGP = 2 CUs = 4 SIMD32).
+    // Dense WMMA FLOPs / WGP / cycle:
+    //   RDNA 4 (gfx12): FP8 = 4096 (2048/CU), FP16 = 2048 (1024/CU)
+    //   RDNA 3 (gfx11): FP16 = 1024 (512/CU)
+    const double flops_per_wgp_cycle = is_gfx12 ? (fp8_wmma_active ? 4096.0 : 2048.0) : 1024.0;
+    return static_cast<double>(wgp_count) * (clock_mhz * 1.0e6) * flops_per_wgp_cycle * 1.0e-12;
+}
+
+std::string format_shape_bench_text(const ShapeBenchReport& r) {
+    std::ostringstream oss;
+    oss << std::fixed;
+    oss << "=== Valinor RDNA 4 Stride-Aliasing Roofline Sweep (--bench-shapes) ===\n";
+    oss << "GPU: " << r.gpu_name << " (" << r.gcn_arch_name
+        << ", " << r.cu_count << " CUs / " << r.wgp_count << " WGPs @ " << std::setprecision(1) << r.clock_mhz << " MHz)"
+        << " | T=" << r.prefill_t
+        << " | wmma_peak=" << std::setprecision(1) << r.wmma_peak_tflops << " TFLOPS"
+        << " | gfx12_fp8=" << (r.gfx12_native_wmma ? "on" : "off")
+        << " | gfx12_tiled_act=" << (r.gfx12_tiled_act ? "on" : "off")
+        << " | wall=" << std::setprecision(2) << (r.wall_ms / 1000.0) << " s\n";
+    oss << std::left << std::setw(20) << "Shape"
+        << std::setw(7) << "Op"
+        << std::setw(7) << "Quant"
+        << std::right << std::setw(7) << "N"
+        << std::setw(7) << "K"
+        << std::setw(8) << "TileB"
+        << std::setw(9) << "Time(ms)"
+        << std::setw(10) << "TFLOPS"
+        << std::setw(9) << "Peak%"
+        << "\n";
+    oss << std::string(84, '-') << "\n";
+    for (const auto& c : r.cells) {
+        oss << std::left << std::setw(20) << c.shape_name
+            << std::setw(7) << c.op_name
+            << std::setw(7) << c.quant_name
+            << std::right << std::setw(7) << c.n
+            << std::setw(7) << c.k
+            << std::setw(8) << c.tile_bytes
+            << std::setw(9) << std::setprecision(3) << c.elapsed_ms
+            << std::setw(10) << std::setprecision(2) << c.tflops
+            << std::setw(8) << std::setprecision(1) << c.peak_pct << "%"
+            << "\n";
+    }
+    return oss.str();
+}
+
+std::string shape_bench_report_to_json(const ShapeBenchReport& r) {
+    nlohmann::json j;
+    j["tool"]              = "valinor_bench_shapes";
+    j["schema_version"]    = 1;
+    j["gpu_name"]          = r.gpu_name;
+    j["gcn_arch_name"]     = r.gcn_arch_name;
+    j["wgp_count"]         = r.wgp_count;
+    j["cu_count"]          = r.cu_count;
+    j["clock_mhz"]         = r.clock_mhz;
+    j["wmma_peak_tflops"]  = r.wmma_peak_tflops;
+    j["gfx12_native_wmma"] = r.gfx12_native_wmma;
+    j["gfx12_tiled_act"]   = r.gfx12_tiled_act;
+    j["prefill_t"]         = r.prefill_t;
+    j["wall_ms"]           = r.wall_ms;
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& c : r.cells) {
+        arr.push_back({
+            {"shape_name", c.shape_name},
+            {"op", c.op_name},
+            {"quant", c.quant_name},
+            {"t", c.t},
+            {"n", c.n},
+            {"k", c.k},
+            {"tile_bytes", c.tile_bytes},
+            {"tile_pow2", c.tile_pow2},
+            {"k_pow2", c.k_pow2},
+            {"weight_bytes", c.weight_bytes},
+            {"elapsed_ms", c.elapsed_ms},
+            {"tflops", c.tflops},
+            {"peak_pct", c.peak_pct},
+        });
+    }
+    j["cells"] = std::move(arr);
+    return j.dump(2);
+}
+
 } // namespace valinor::engine::bench

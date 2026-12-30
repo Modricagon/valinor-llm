@@ -133,7 +133,7 @@ __device__ __forceinline__ uint32_t wave_uniform_u32(uint32_t v) {
 //    - Software-pipelined global prefetch overlapped with v_wmma_f32_16x16x16_fp8_fp8
 //    - Supports both FP32 and FP16 output, accumulate=true/false, and partial N/T tails
 // ---------------------------------------------------------------------------
-template <typename Trait, bool kOutF16, bool kAccumulate>
+template <typename Trait, bool kOutF16, bool kAccumulate, bool kTiledAct = false>
 __launch_bounds__(256, 2)
 __global__ void k_gemm_prefill_gfx12_fp8_128x128(
     const uint8_t* __restrict__ W_planar,
@@ -196,8 +196,16 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
                                    ? (W_planar + static_cast<size_t>(w_rt) * k_tiles * Trait::kTileBytes)
                                    : nullptr;
 
-    const uint32_t t_g_load  = t_block + w_r;
-    const uint8_t* x_row_ptr = (t_g_load < T) ? (x_fp8 + static_cast<size_t>(t_g_load) * K) : nullptr;
+    const uint32_t total_sb   = k_tiles * 8u;
+    const uint32_t t_g_load   = t_block + w_r;
+    const uint8_t* x_row_ptr  = nullptr;
+    const uint8_t* x_blk_base = nullptr;
+    if constexpr (kTiledAct) {
+        x_blk_base = x_fp8 + static_cast<size_t>(pid_n) * total_sb * 4096ull;
+        (void)t_g_load;
+    } else {
+        x_row_ptr = (t_g_load < T) ? (x_fp8 + static_cast<size_t>(t_g_load) * K) : nullptr;
+    }
 
     const uint32_t ws0 = gfx12_fp8_swiz8(w_r, w_seg * 2u + 0u);
     const uint32_t ws1 = gfx12_fp8_swiz8(w_r, w_seg * 2u + 1u);
@@ -221,9 +229,14 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
         smem_w[0][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
         smem_w[0][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
 
-        const uint4 xv = (x_row_ptr != nullptr)
-                             ? *reinterpret_cast<const uint4*>(x_row_ptr + w_seg * 16u)
-                             : make_uint4(0u, 0u, 0u, 0u);
+        uint4 xv;
+        if constexpr (kTiledAct) {
+            xv = *reinterpret_cast<const uint4*>(x_blk_base + tid * 16u);
+        } else {
+            xv = (x_row_ptr != nullptr)
+                     ? *reinterpret_cast<const uint4*>(x_row_ptr + w_seg * 16u)
+                     : make_uint4(0u, 0u, 0u, 0u);
+        }
         smem_x[0][w_r][ws0] = make_uint2(xv.x, xv.y);
         smem_x[0][w_r][ws1] = make_uint2(xv.z, xv.w);
     }
@@ -236,7 +249,6 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
     const bool     act_n2   = (wave_t0 + 32u < T);
     const bool     act_n3   = (wave_t0 + 48u < T);
 
-    const uint32_t total_sb = k_tiles * 8u;
     auto run_step = [&]<uint32_t kCur, bool kAlwaysNext, bool kAlwaysSameKt, bool kFullWg>(uint32_t sb_cur) __attribute__((always_inline)) {
         constexpr uint32_t kNxt   = kCur ^ 1u;
         const uint32_t nxt_sb_abs = sb_cur + 1u;
@@ -258,7 +270,10 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
                 }
                 next_raw = Codec::prefetch_16(tp, w_rl, n_sb * 2u + w_seg);
             }
-            if constexpr (kFullWg) {
+            if constexpr (kTiledAct) {
+                next_xv = *reinterpret_cast<const uint4*>(
+                    x_blk_base + static_cast<size_t>(nxt_sb_abs) * 4096ull + tid * 16u);
+            } else if constexpr (kFullWg) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + w_seg * 16u);
             } else if (x_row_ptr != nullptr) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + w_seg * 16u);
@@ -482,7 +497,7 @@ __global__ void k_gemm_prefill_gfx12_fp8_128x128(
 //    - 16 KiB XOR-swizzled double-buffered LDS + lds_barrier() + 2D L2 swizzle
 //    - Computes silu_f32(gate) * up directly in registers -> 0 intermediate DRAM traffic!
 // ---------------------------------------------------------------------------
-template <typename Trait>
+template <typename Trait, bool kTiledAct = false>
 __launch_bounds__(256, 2)
 __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
     const uint8_t* __restrict__ W_gate,
@@ -556,12 +571,20 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
     const uint32_t ws0 = gfx12_fp8_swiz8(w_r, w_seg * 2u + 0u);
     const uint32_t ws1 = gfx12_fp8_swiz8(w_r, w_seg * 2u + 1u);
 
-    const uint32_t x_r       = tid >> 1u; // 0..127
-    const uint32_t x_seg     = tid & 1u;  // 0..1
-    const uint32_t xs0       = gfx12_fp8_swiz8(x_r, x_seg * 2u + 0u);
-    const uint32_t xs1       = gfx12_fp8_swiz8(x_r, x_seg * 2u + 1u);
-    const uint32_t t_g_load  = t_block + x_r;
-    const uint8_t* x_row_ptr = (t_g_load < T) ? (x_fp8 + static_cast<size_t>(t_g_load) * K) : nullptr;
+    const uint32_t total_sb   = k_tiles * 8u;
+    const uint32_t x_r        = tid >> 1u; // 0..127
+    const uint32_t x_seg      = tid & 1u;  // 0..1
+    const uint32_t xs0        = gfx12_fp8_swiz8(x_r, x_seg * 2u + 0u);
+    const uint32_t xs1        = gfx12_fp8_swiz8(x_r, x_seg * 2u + 1u);
+    const uint32_t t_g_load   = t_block + x_r;
+    const uint8_t* x_row_ptr  = nullptr;
+    const uint8_t* x_blk_base = nullptr;
+    if constexpr (kTiledAct) {
+        x_blk_base = x_fp8 + static_cast<size_t>(pid_n) * total_sb * 4096ull;
+        (void)t_g_load;
+    } else {
+        x_row_ptr = (t_g_load < T) ? (x_fp8 + static_cast<size_t>(t_g_load) * K) : nullptr;
+    }
 
     const uint32_t row0  = w_m * 32u + r16;
     const uint32_t row1  = row0 + 16u;
@@ -588,9 +611,14 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
             smem_wg[0][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
             smem_wg[0][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
         }
-        const uint4 xv = (x_row_ptr != nullptr)
-                             ? *reinterpret_cast<const uint4*>(x_row_ptr + x_seg * 16u)
-                             : make_uint4(0u, 0u, 0u, 0u);
+        uint4 xv;
+        if constexpr (kTiledAct) {
+            xv = *reinterpret_cast<const uint4*>(x_blk_base + tid * 16u);
+        } else {
+            xv = (x_row_ptr != nullptr)
+                     ? *reinterpret_cast<const uint4*>(x_row_ptr + x_seg * 16u)
+                     : make_uint4(0u, 0u, 0u, 0u);
+        }
         smem_x[0][x_r][xs0] = make_uint2(xv.x, xv.y);
         smem_x[0][x_r][xs1] = make_uint2(xv.z, xv.w);
     }
@@ -601,7 +629,6 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
     const bool     act_t0   = (wave_t0 < T);
     const bool     act_t1   = (wave_t0 + 16u < T);
 
-    const uint32_t total_sb = k_tiles * 8u;
     auto run_step = [&]<uint32_t kCur, bool kAlwaysNext, bool kAlwaysSameKt, bool kFullWg>(uint32_t sb_cur) __attribute__((always_inline)) {
         constexpr uint32_t kNxt   = kCur ^ 1u;
         const uint32_t nxt_sb_abs = sb_cur + 1u;
@@ -622,7 +649,10 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
                 }
                 next_raw = Codec::prefetch_16(tp, w_rl, n_sb * 2u + w_seg);
             }
-            if constexpr (kFullWg) {
+            if constexpr (kTiledAct) {
+                next_xv = *reinterpret_cast<const uint4*>(
+                    x_blk_base + static_cast<size_t>(nxt_sb_abs) * 4096ull + tid * 16u);
+            } else if constexpr (kFullWg) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + x_seg * 16u);
             } else if (x_row_ptr != nullptr) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + x_seg * 16u);
@@ -777,7 +807,7 @@ __global__ void k_swiglu_prefill_gfx12_fp8_64x128(
 //    - Single launch sharing one x_fp8 + sx_tok quantize pass across up to 4 matrices
 //    - Uses identical 128x128 double-buffered XOR-swizzled FP8 engine
 // ---------------------------------------------------------------------------
-template <typename Trait>
+template <typename Trait, bool kTiledAct = false>
 __launch_bounds__(256, 2)
 __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
     detail::QkvgLaunchPack pack,
@@ -867,8 +897,16 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
                                    ? (W_planar + static_cast<size_t>(w_rt) * k_tiles * Trait::kTileBytes)
                                    : nullptr;
 
-    const uint32_t t_g_load  = t_block + w_r;
-    const uint8_t* x_row_ptr = (t_g_load < T) ? (x_fp8 + static_cast<size_t>(t_g_load) * K) : nullptr;
+    const uint32_t total_sb   = k_tiles * 8u;
+    const uint32_t t_g_load   = t_block + w_r;
+    const uint8_t* x_row_ptr  = nullptr;
+    const uint8_t* x_blk_base = nullptr;
+    if constexpr (kTiledAct) {
+        x_blk_base = x_fp8 + static_cast<size_t>(pid_n) * total_sb * 4096ull;
+        (void)t_g_load;
+    } else {
+        x_row_ptr = (t_g_load < T) ? (x_fp8 + static_cast<size_t>(t_g_load) * K) : nullptr;
+    }
 
     const uint32_t ws0 = gfx12_fp8_swiz8(w_r, w_seg * 2u + 0u);
     const uint32_t ws1 = gfx12_fp8_swiz8(w_r, w_seg * 2u + 1u);
@@ -899,9 +937,15 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
         smem_w[0][w_r][ws0] = make_uint2(w_fp8.x, w_fp8.y);
         smem_w[0][w_r][ws1] = make_uint2(w_fp8.z, w_fp8.w);
 
-        const uint4 xv = (x_row_ptr != nullptr)
-                             ? *reinterpret_cast<const uint4*>(x_row_ptr + sb_start * 32u + w_seg * 16u)
-                             : make_uint4(0u, 0u, 0u, 0u);
+        uint4 xv;
+        if constexpr (kTiledAct) {
+            xv = *reinterpret_cast<const uint4*>(
+                x_blk_base + static_cast<size_t>(sb_start) * 4096ull + tid * 16u);
+        } else {
+            xv = (x_row_ptr != nullptr)
+                     ? *reinterpret_cast<const uint4*>(x_row_ptr + sb_start * 32u + w_seg * 16u)
+                     : make_uint4(0u, 0u, 0u, 0u);
+        }
         smem_x[0][w_r][ws0] = make_uint2(xv.x, xv.y);
         smem_x[0][w_r][ws1] = make_uint2(xv.z, xv.w);
     }
@@ -934,7 +978,10 @@ __global__ void k_qkvg_prefill_gfx12_fp8_128x128(
                 }
                 next_raw = Codec::prefetch_16(tp, w_rl, n_sb * 2u + w_seg);
             }
-            if constexpr (kFullWg) {
+            if constexpr (kTiledAct) {
+                next_xv = *reinterpret_cast<const uint4*>(
+                    x_blk_base + static_cast<size_t>(nxt_sb_abs) * 4096ull + tid * 16u);
+            } else if constexpr (kFullWg) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + w_seg * 16u);
             } else if (x_row_ptr != nullptr) {
                 next_xv = *reinterpret_cast<const uint4*>(x_row_ptr + nxt_sb_abs * 32u + w_seg * 16u);
@@ -1127,15 +1174,30 @@ inline core::Status launch_gemm_f32_gfx12_fp8_impl(
     const float inv_ws  = 1.0f / w_scale;
     const dim3  grid((W.rows + 127u) / 128u, (T + 127u) / 128u);
     const dim3  block(256u);
-    if (accumulate) {
+    const bool  tiled   = is_gfx12_tiled_act_enabled();
+    if (tiled) {
+        if (accumulate) {
+            hipLaunchKernelGGL(
+                (k_gemm_prefill_gfx12_fp8_128x128<Trait, false, true, true>),
+                grid, block, 0, stream.native_handle(),
+                static_cast<const uint8_t*>(W.data), x_fp8, sx_tok, static_cast<void*>(y_f32),
+                T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws, false);
+        } else {
+            hipLaunchKernelGGL(
+                (k_gemm_prefill_gfx12_fp8_128x128<Trait, false, false, true>),
+                grid, block, 0, stream.native_handle(),
+                static_cast<const uint8_t*>(W.data), x_fp8, sx_tok, static_cast<void*>(y_f32),
+                T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws, false);
+        }
+    } else if (accumulate) {
         hipLaunchKernelGGL(
-            (k_gemm_prefill_gfx12_fp8_128x128<Trait, false, true>),
+            (k_gemm_prefill_gfx12_fp8_128x128<Trait, false, true, false>),
             grid, block, 0, stream.native_handle(),
             static_cast<const uint8_t*>(W.data), x_fp8, sx_tok, static_cast<void*>(y_f32),
             T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws, false);
     } else {
         hipLaunchKernelGGL(
-            (k_gemm_prefill_gfx12_fp8_128x128<Trait, false, false>),
+            (k_gemm_prefill_gfx12_fp8_128x128<Trait, false, false, false>),
             grid, block, 0, stream.native_handle(),
             static_cast<const uint8_t*>(W.data), x_fp8, sx_tok, static_cast<void*>(y_f32),
             T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws, false);
@@ -1165,15 +1227,30 @@ inline core::Status launch_gemm_f16_gfx12_fp8_impl(
     const float inv_ws  = 1.0f / w_scale;
     const dim3  grid((W.rows + 127u) / 128u, (T + 127u) / 128u);
     const dim3  block(256u);
-    if (accumulate) {
+    const bool  tiled   = is_gfx12_tiled_act_enabled();
+    if (tiled) {
+        if (accumulate) {
+            hipLaunchKernelGGL(
+                (k_gemm_prefill_gfx12_fp8_128x128<Trait, true, true, true>),
+                grid, block, 0, stream.native_handle(),
+                static_cast<const uint8_t*>(W.data), x_fp8, sx_tok, y_f16,
+                T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws, false);
+        } else {
+            hipLaunchKernelGGL(
+                (k_gemm_prefill_gfx12_fp8_128x128<Trait, true, false, true>),
+                grid, block, 0, stream.native_handle(),
+                static_cast<const uint8_t*>(W.data), x_fp8, sx_tok, y_f16,
+                T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws, silu_gate_mul);
+        }
+    } else if (accumulate) {
         hipLaunchKernelGGL(
-            (k_gemm_prefill_gfx12_fp8_128x128<Trait, true, true>),
+            (k_gemm_prefill_gfx12_fp8_128x128<Trait, true, true, false>),
             grid, block, 0, stream.native_handle(),
             static_cast<const uint8_t*>(W.data), x_fp8, sx_tok, y_f16,
             T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws, false);
     } else {
         hipLaunchKernelGGL(
-            (k_gemm_prefill_gfx12_fp8_128x128<Trait, true, false>),
+            (k_gemm_prefill_gfx12_fp8_128x128<Trait, true, false, false>),
             grid, block, 0, stream.native_handle(),
             static_cast<const uint8_t*>(W.data), x_fp8, sx_tok, y_f16,
             T, W.rows, W.cols, W.padded_rows, w_scale, inv_ws, silu_gate_mul);
@@ -1202,14 +1279,25 @@ inline core::Status launch_swiglu_f16_gfx12_fp8_impl(
     const float wu_s   = (Trait::kQuantId == QuantId::FP8 || W_up.fp8_w_scale <= 0.0f) ? 1.0f : W_up.fp8_w_scale;
     const dim3  grid((W_gate.rows + 63u) / 64u, (T + 127u) / 128u);
     const dim3  block(256u);
-    hipLaunchKernelGGL(
-        (k_swiglu_prefill_gfx12_fp8_64x128<Trait>),
-        grid, block, 0, stream.native_handle(),
-        static_cast<const uint8_t*>(W_gate.data),
-        static_cast<const uint8_t*>(W_up.data),
-        x_fp8, sx_tok, static_cast<uint16_t*>(y_f16),
-        T, W_gate.rows, W_gate.cols, W_gate.padded_rows,
-        wg_s, 1.0f / wg_s, wu_s, 1.0f / wu_s);
+    if (is_gfx12_tiled_act_enabled()) {
+        hipLaunchKernelGGL(
+            (k_swiglu_prefill_gfx12_fp8_64x128<Trait, true>),
+            grid, block, 0, stream.native_handle(),
+            static_cast<const uint8_t*>(W_gate.data),
+            static_cast<const uint8_t*>(W_up.data),
+            x_fp8, sx_tok, static_cast<uint16_t*>(y_f16),
+            T, W_gate.rows, W_gate.cols, W_gate.padded_rows,
+            wg_s, 1.0f / wg_s, wu_s, 1.0f / wu_s);
+    } else {
+        hipLaunchKernelGGL(
+            (k_swiglu_prefill_gfx12_fp8_64x128<Trait, false>),
+            grid, block, 0, stream.native_handle(),
+            static_cast<const uint8_t*>(W_gate.data),
+            static_cast<const uint8_t*>(W_up.data),
+            x_fp8, sx_tok, static_cast<uint16_t*>(y_f16),
+            T, W_gate.rows, W_gate.cols, W_gate.padded_rows,
+            wg_s, 1.0f / wg_s, wu_s, 1.0f / wu_s);
+    }
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
         return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));
@@ -1241,10 +1329,17 @@ inline core::Status launch_qkvg_f16_gfx12_fp8_impl(
     const dim3 grid = use_strag
                           ? dim3(n_total + (n_total - pack.fp8_split_base_tile), 1u)
                           : dim3(pack.total_pref128_tiles, grid_y);
-    hipLaunchKernelGGL(
-        (k_qkvg_prefill_gfx12_fp8_128x128<Trait>),
-        grid, dim3(256u), 0, stream.native_handle(),
-        launch_pack, x_fp8, sx_tok);
+    if (is_gfx12_tiled_act_enabled()) {
+        hipLaunchKernelGGL(
+            (k_qkvg_prefill_gfx12_fp8_128x128<Trait, true>),
+            grid, dim3(256u), 0, stream.native_handle(),
+            launch_pack, x_fp8, sx_tok);
+    } else {
+        hipLaunchKernelGGL(
+            (k_qkvg_prefill_gfx12_fp8_128x128<Trait, false>),
+            grid, dim3(256u), 0, stream.native_handle(),
+            launch_pack, x_fp8, sx_tok);
+    }
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
         return core::Status::Error(core::ErrorCode::InternalError, hipGetErrorString(err));

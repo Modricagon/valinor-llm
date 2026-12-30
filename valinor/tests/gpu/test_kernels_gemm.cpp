@@ -3454,3 +3454,265 @@ TEST_CASE("GPU: gfx12 FP8 QKVG 2-way K-split straggler path (aligned + tail boun
         verify(Wg, dg1, dg2, "strag_g");
     }
 }
+
+TEST_CASE("GPU: WP 1D.2 Contiguous-Tiled x_fp8 vs Row-Major Bit-Exact (memcmp == 0) Parity Matrix") {
+    const int dev_id = pick_gpu_device();
+    auto stream = HipStream::create(dev_id, StreamKind::PrimaryCompute);
+    REQUIRE(stream.ok());
+
+    const bool is_gfx12 = is_gfx12_device(dev_id);
+    if (!is_gfx12) {
+        return; // RDNA 4 (gfx12) FP8 prefill specific test; gfx1100 exercises FP16-unpack path unaffected by tiled act
+    }
+
+    ScopedGfx12NativeWmma wmma_on(true);
+
+    // 1. Single-matrix GEMM (f16_out & f32_out, accumulate=false/true) across aligned & unaligned T and
+    //    both reg-cached (K<=4096) & 2-pass (K>4096) quantizer widths + representative quants!
+    {
+        struct ShapeQ {
+            QuantId  q;
+            uint32_t N;
+            uint32_t K;
+        };
+        const std::vector<ShapeQ> cases = {
+            {QuantId::Q4_K,    256u, 2048u},
+            {QuantId::FP8,     256u, 4096u},
+            {QuantId::BF16,    256u, 5120u},
+            {QuantId::MXFP4,   256u, 6144u},
+            {QuantId::IQ3_S,   256u, 14336u},
+            {QuantId::IQ2_XXS, 256u, 16384u},
+        };
+        const uint32_t test_ts[] = {65u, 128u, 129u, 255u, 513u, 1656u, 2048u};
+        const size_t max_scratch_b = gfx12_act_fp8_required_bytes(2048u, 16384u) + (4ull << 20);
+        auto scratch = HipDeviceBuffer::allocate(max_scratch_b, dev_id).value();
+
+        uint32_t seed = 0x1D200001u;
+        for (const auto& sc : cases) {
+            if (!is_quant_compiled(sc.q)) {
+                continue;
+            }
+            CAPTURE(quant_id_name(sc.q));
+            CAPTURE(sc.K);
+            const auto W = create_synthetic_matrix(dev_id, sc.q, sc.N, sc.K, seed++);
+
+            // Sweep ALL 7 aligned/unaligned T values on Q4_K (K=2048) & IQ2_XXS (K=16384),
+            // and representative unaligned+aligned T values on every other width/quant!
+            const std::vector<uint32_t> ts_for_case =
+                (sc.q == QuantId::Q4_K || sc.q == QuantId::IQ2_XXS)
+                    ? std::vector<uint32_t>(std::begin(test_ts), std::end(test_ts))
+                    : std::vector<uint32_t>{129u, 255u, 1656u, 2048u};
+
+            for (uint32_t T : ts_for_case) {
+                CAPTURE(T);
+                const auto hx = make_synthetic_x_f16(T, sc.K, seed++);
+                auto dx = HipDeviceBuffer::allocate(hx.size() * sizeof(uint16_t), dev_id).value();
+                REQUIRE(dx.copy_from_host(hx.data(), hx.size() * sizeof(uint16_t)).ok());
+
+                const size_t out_n = static_cast<size_t>(T) * sc.N;
+                auto dy16_row = HipDeviceBuffer::allocate(out_n * sizeof(uint16_t), dev_id).value();
+                auto dy16_til = HipDeviceBuffer::allocate(out_n * sizeof(uint16_t), dev_id).value();
+                auto dy32_row = HipDeviceBuffer::allocate(out_n * sizeof(float), dev_id).value();
+                auto dy32_til = HipDeviceBuffer::allocate(out_n * sizeof(float), dev_id).value();
+
+                // Seed initial output buffers for accumulate=true testing
+                std::vector<uint16_t> init16(out_n);
+                std::vector<float>    init32(out_n);
+                for (size_t i = 0u; i < out_n; ++i) {
+                    const float v = static_cast<float>(static_cast<int>(i % 19u) - 9) * 0.05f;
+                    init16[i] = f32_to_f16(v);
+                    init32[i] = v;
+                }
+
+                for (bool acc : {false, true}) {
+                    CAPTURE(acc);
+                    if (acc) {
+                        REQUIRE(dy16_row.copy_from_host(init16.data(), out_n * sizeof(uint16_t)).ok());
+                        REQUIRE(dy16_til.copy_from_host(init16.data(), out_n * sizeof(uint16_t)).ok());
+                        REQUIRE(dy32_row.copy_from_host(init32.data(), out_n * sizeof(float)).ok());
+                        REQUIRE(dy32_til.copy_from_host(init32.data(), out_n * sizeof(float)).ok());
+                    }
+                    {
+                        ScopedGfx12TiledAct g_row(false);
+                        // Poison scratch with non-zero bytes first to catch any missing tail zero-pad!
+                        REQUIRE(scratch.memset_async(0xA5, gfx12_act_fp8_required_bytes(T, sc.K), stream.value()).ok());
+                        REQUIRE(gemm_f16_in_f16_out(stream.value(), W.tensor, dx.data(), dy16_row.data(), T, scratch.data(), scratch.size_bytes(), acc).ok());
+                        REQUIRE(gemm_f16_in_f32_out(stream.value(), W.tensor, dx.data(), dy32_row.as<float>(), T, scratch.data(), scratch.size_bytes(), acc).ok());
+                    }
+                    {
+                        ScopedGfx12TiledAct g_til(true);
+                        REQUIRE(scratch.memset_async(0x5A, gfx12_act_fp8_required_bytes(T, sc.K), stream.value()).ok());
+                        REQUIRE(gemm_f16_in_f16_out(stream.value(), W.tensor, dx.data(), dy16_til.data(), T, scratch.data(), scratch.size_bytes(), acc).ok());
+                        REQUIRE(gemm_f16_in_f32_out(stream.value(), W.tensor, dx.data(), dy32_til.as<float>(), T, scratch.data(), scratch.size_bytes(), acc).ok());
+                    }
+                    REQUIRE(stream.value().synchronize().ok());
+
+                    std::vector<uint16_t> h16_r(out_n), h16_t(out_n);
+                    std::vector<float>    h32_r(out_n), h32_t(out_n);
+                    REQUIRE(dy16_row.copy_to_host(h16_r.data(), out_n * sizeof(uint16_t)).ok());
+                    REQUIRE(dy16_til.copy_to_host(h16_t.data(), out_n * sizeof(uint16_t)).ok());
+                    REQUIRE(dy32_row.copy_to_host(h32_r.data(), out_n * sizeof(float)).ok());
+                    REQUIRE(dy32_til.copy_to_host(h32_t.data(), out_n * sizeof(float)).ok());
+                    CHECK_MESSAGE(std::memcmp(h16_r.data(), h16_t.data(), out_n * sizeof(uint16_t)) == 0, "gemm_f16 tiled vs row-major");
+                    CHECK_MESSAGE(std::memcmp(h32_r.data(), h32_t.data(), out_n * sizeof(float)) == 0, "gemm_f32 tiled vs row-major");
+                }
+            }
+        }
+    }
+
+    // 2. SwiGLU (homogeneous & mixed-quant), QKVG (homogeneous, mixed-quant, & 2-way K-split straggler),
+    //    AND fused k_m_turn_reg8k<true, true> vs <true, false> bit-exact parity across aligned & unaligned T!
+    {
+        constexpr uint32_t K = 4096u;
+        const auto W_q4k_a = create_synthetic_matrix(dev_id, QuantId::Q4_K,  256u, K, 0x1D210001u);
+        const auto W_q4k_b = create_synthetic_matrix(dev_id, QuantId::Q4_K,  256u, K, 0x1D210002u);
+        const auto W_q4k_k = create_synthetic_matrix(dev_id, QuantId::Q4_K,  128u, K, 0x1D210003u);
+        const auto W_fp8_a = create_synthetic_matrix(dev_id, QuantId::FP8,   256u, K, 0x1D210004u);
+        const auto W_iq3_k = create_synthetic_matrix(dev_id, QuantId::IQ3_S, 128u, K, 0x1D210005u);
+
+        auto scratch = HipDeviceBuffer::allocate(64ull << 20, dev_id).value();
+        uint32_t seed = 0x1D220001u;
+
+        for (uint32_t T : {128u, 129u, 255u, 513u, 1656u}) {
+            CAPTURE(T);
+            const auto hx = make_synthetic_x_f16(T, K, seed++);
+            auto dx = HipDeviceBuffer::allocate(hx.size() * sizeof(uint16_t), dev_id).value();
+            REQUIRE(dx.copy_from_host(hx.data(), hx.size() * sizeof(uint16_t)).ok());
+
+            auto cmp16 = [&](HipDeviceBuffer& a, HipDeviceBuffer& b, size_t elems, const char* lbl) {
+                std::vector<uint16_t> ha(elems), hb(elems);
+                REQUIRE(a.copy_to_host(ha.data(), elems * 2u).ok());
+                REQUIRE(b.copy_to_host(hb.data(), elems * 2u).ok());
+                CHECK_MESSAGE(std::memcmp(ha.data(), hb.data(), elems * 2u) == 0, lbl);
+            };
+
+            // 2a. Homogeneous SwiGLU & Mixed-Quant SwiGLU
+            auto dsw_r = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 256u * 2u, dev_id).value();
+            auto dsw_t = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 256u * 2u, dev_id).value();
+            {
+                ScopedGfx12TiledAct g_r(false);
+                REQUIRE(gemm_swiglu_f16_in_f16_out(stream.value(), W_q4k_a.tensor, W_q4k_b.tensor, dx.data(), dsw_r.data(), T, scratch.data(), scratch.size_bytes()).ok());
+            }
+            {
+                ScopedGfx12TiledAct g_t(true);
+                REQUIRE(scratch.memset_async(0x7E, gfx12_act_fp8_required_bytes(T, K), stream.value()).ok());
+                REQUIRE(gemm_swiglu_f16_in_f16_out(stream.value(), W_q4k_a.tensor, W_q4k_b.tensor, dx.data(), dsw_t.data(), T, scratch.data(), scratch.size_bytes()).ok());
+            }
+            REQUIRE(stream.value().synchronize().ok());
+            cmp16(dsw_r, dsw_t, static_cast<size_t>(T) * 256u, "swiglu_homog_tiled_vs_row");
+
+            {
+                ScopedGfx12TiledAct g_r(false);
+                REQUIRE(gemm_swiglu_f16_in_f16_out(stream.value(), W_q4k_a.tensor, W_fp8_a.tensor, dx.data(), dsw_r.data(), T, scratch.data(), scratch.size_bytes()).ok());
+            }
+            {
+                ScopedGfx12TiledAct g_t(true);
+                REQUIRE(scratch.memset_async(0x7E, gfx12_act_fp8_required_bytes(T, K), stream.value()).ok());
+                REQUIRE(gemm_swiglu_f16_in_f16_out(stream.value(), W_q4k_a.tensor, W_fp8_a.tensor, dx.data(), dsw_t.data(), T, scratch.data(), scratch.size_bytes()).ok());
+            }
+            REQUIRE(stream.value().synchronize().ok());
+            cmp16(dsw_r, dsw_t, static_cast<size_t>(T) * 256u, "swiglu_mixed_tiled_vs_row");
+
+            // 2b. Homogeneous QKVG & Mixed-Quant QKVG (exercises 2-way K-split straggler path on non-CU-multiple tiles!)
+            auto dq_r = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 256u * 2u, dev_id).value();
+            auto dk_r = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 128u * 2u, dev_id).value();
+            auto dv_r = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 128u * 2u, dev_id).value();
+            auto dg_r = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 256u * 2u, dev_id).value();
+            auto dq_t = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 256u * 2u, dev_id).value();
+            auto dk_t = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 128u * 2u, dev_id).value();
+            auto dv_t = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 128u * 2u, dev_id).value();
+            auto dg_t = HipDeviceBuffer::allocate(static_cast<size_t>(T) * 256u * 2u, dev_id).value();
+
+            {
+                ScopedGfx12TiledAct g_r(false);
+                REQUIRE(gemm_qkvg_f16_in_f16_out(stream.value(), W_q4k_a.tensor, W_q4k_k.tensor, W_q4k_k.tensor, &W_q4k_b.tensor,
+                    dx.data(), dq_r.data(), dk_r.data(), dv_r.data(), dg_r.data(), T, scratch.data(), scratch.size_bytes()).ok());
+            }
+            {
+                ScopedGfx12TiledAct g_t(true);
+                REQUIRE(scratch.memset_async(0x7E, gfx12_act_fp8_required_bytes(T, K), stream.value()).ok());
+                REQUIRE(gemm_qkvg_f16_in_f16_out(stream.value(), W_q4k_a.tensor, W_q4k_k.tensor, W_q4k_k.tensor, &W_q4k_b.tensor,
+                    dx.data(), dq_t.data(), dk_t.data(), dv_t.data(), dg_t.data(), T, scratch.data(), scratch.size_bytes()).ok());
+            }
+            REQUIRE(stream.value().synchronize().ok());
+            cmp16(dq_r, dq_t, static_cast<size_t>(T) * 256u, "qkvg_homog_q");
+            cmp16(dk_r, dk_t, static_cast<size_t>(T) * 128u, "qkvg_homog_k");
+            cmp16(dv_r, dv_t, static_cast<size_t>(T) * 128u, "qkvg_homog_v");
+            cmp16(dg_r, dg_t, static_cast<size_t>(T) * 256u, "qkvg_homog_g");
+
+            {
+                ScopedGfx12TiledAct g_r(false);
+                REQUIRE(gemm_qkvg_f16_in_f16_out(stream.value(), W_q4k_a.tensor, W_iq3_k.tensor, W_q4k_k.tensor, &W_fp8_a.tensor,
+                    dx.data(), dq_r.data(), dk_r.data(), dv_r.data(), dg_r.data(), T, scratch.data(), scratch.size_bytes()).ok());
+            }
+            {
+                ScopedGfx12TiledAct g_t(true);
+                REQUIRE(scratch.memset_async(0x7E, gfx12_act_fp8_required_bytes(T, K), stream.value()).ok());
+                REQUIRE(gemm_qkvg_f16_in_f16_out(stream.value(), W_q4k_a.tensor, W_iq3_k.tensor, W_q4k_k.tensor, &W_fp8_a.tensor,
+                    dx.data(), dq_t.data(), dk_t.data(), dv_t.data(), dg_t.data(), T, scratch.data(), scratch.size_bytes()).ok());
+            }
+            REQUIRE(stream.value().synchronize().ok());
+            cmp16(dq_r, dq_t, static_cast<size_t>(T) * 256u, "qkvg_mixed_q");
+            cmp16(dk_r, dk_t, static_cast<size_t>(T) * 128u, "qkvg_mixed_k");
+            cmp16(dv_r, dv_t, static_cast<size_t>(T) * 128u, "qkvg_mixed_v");
+            cmp16(dg_r, dg_t, static_cast<size_t>(T) * 256u, "qkvg_mixed_g");
+
+            // 2c. Fused k_m_turn_reg8k<true, true> vs <true, false> -> pre-quantized QKVG & SwiGLU (memcmp == 0!)
+            std::vector<float> h_res(static_cast<size_t>(T) * K);
+            std::vector<float> h_pre_w(K, 1.0f);
+            for (size_t i = 0u; i < h_res.size(); ++i) {
+                h_res[i] = f16_to_f32(hx[i]);
+            }
+            const size_t fp8_req_b = gfx12_act_fp8_required_bytes(T, K);
+            auto d_res   = HipDeviceBuffer::allocate(h_res.size() * sizeof(float), dev_id).value();
+            auto d_pre_w = HipDeviceBuffer::allocate(K * sizeof(float), dev_id).value();
+            auto d_fp8_r = HipDeviceBuffer::allocate(fp8_req_b, dev_id).value();
+            auto d_fp8_t = HipDeviceBuffer::allocate(fp8_req_b, dev_id).value();
+            REQUIRE(d_res.copy_from_host(h_res.data(), h_res.size() * sizeof(float)).ok());
+            REQUIRE(d_pre_w.copy_from_host(h_pre_w.data(), K * sizeof(float)).ok());
+
+            auto* x_r = d_fp8_r.as<uint8_t>();
+            auto* s_r = reinterpret_cast<float*>(x_r + gfx12_act_fp8_sx_offset(T, K));
+            auto* x_t = d_fp8_t.as<uint8_t>();
+            auto* s_t = reinterpret_cast<float*>(x_t + gfx12_act_fp8_sx_offset(T, K));
+
+            MTurnParams mt{};
+            mt.residual_f32   = d_res.as<float>();
+            mt.pre_norm_w_f32 = d_pre_w.as<const float>();
+            mt.T              = T;
+            mt.H              = K;
+            mt.rms_eps        = 1e-5f;
+
+            {
+                ScopedGfx12TiledAct g_r(false);
+                REQUIRE(d_fp8_r.memset_async(0x7E, fp8_req_b, stream.value()).ok());
+                MTurnParams mt_r = mt;
+                mt_r.x_fp8_out   = x_r;
+                mt_r.sx_tok_out  = s_r;
+                REQUIRE(launch_m_turn(stream.value(), mt_r).ok());
+                REQUIRE(gemm_qkvg_f16_in_f16_out(stream.value(), W_q4k_a.tensor, W_iq3_k.tensor, W_q4k_k.tensor, &W_fp8_a.tensor,
+                    nullptr, dq_r.data(), dk_r.data(), dv_r.data(), dg_r.data(), T, scratch.data(), scratch.size_bytes(), 0u, x_r, s_r).ok());
+                REQUIRE(gemm_swiglu_f16_in_f16_out(stream.value(), W_q4k_a.tensor, W_q4k_b.tensor,
+                    nullptr, dsw_r.data(), T, scratch.data(), scratch.size_bytes(), 0u, x_r, s_r).ok());
+            }
+            {
+                ScopedGfx12TiledAct g_t(true);
+                REQUIRE(d_fp8_t.memset_async(0x7E, fp8_req_b, stream.value()).ok());
+                MTurnParams mt_t = mt;
+                mt_t.x_fp8_out   = x_t;
+                mt_t.sx_tok_out  = s_t;
+                REQUIRE(launch_m_turn(stream.value(), mt_t).ok());
+                REQUIRE(gemm_qkvg_f16_in_f16_out(stream.value(), W_q4k_a.tensor, W_iq3_k.tensor, W_q4k_k.tensor, &W_fp8_a.tensor,
+                    nullptr, dq_t.data(), dk_t.data(), dv_t.data(), dg_t.data(), T, scratch.data(), scratch.size_bytes(), 0u, x_t, s_t).ok());
+                REQUIRE(gemm_swiglu_f16_in_f16_out(stream.value(), W_q4k_a.tensor, W_q4k_b.tensor,
+                    nullptr, dsw_t.data(), T, scratch.data(), scratch.size_bytes(), 0u, x_t, s_t).ok());
+            }
+            REQUIRE(stream.value().synchronize().ok());
+            cmp16(dq_r, dq_t, static_cast<size_t>(T) * 256u, "mturn_fused_qkvg_q");
+            cmp16(dk_r, dk_t, static_cast<size_t>(T) * 128u, "mturn_fused_qkvg_k");
+            cmp16(dv_r, dv_t, static_cast<size_t>(T) * 128u, "mturn_fused_qkvg_v");
+            cmp16(dg_r, dg_t, static_cast<size_t>(T) * 256u, "mturn_fused_qkvg_g");
+            cmp16(dsw_r, dsw_t, static_cast<size_t>(T) * 256u, "mturn_fused_swiglu");
+        }
+    }
+}

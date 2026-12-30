@@ -1739,4 +1739,41 @@ TEST_CASE("WP-H3/H4 CPU: QuantBench Gates A/B/C, LongCtx Scaling & Slice Rooflin
     const auto sr_j = nlohmann::json::parse(slice_bench_report_to_json(sr));
     CHECK(sr_j.at("tool").get<std::string>() == "valinor_bench_slice");
     CHECK(sr_j.at("decode_t16").at("mall_artifact_flag").get<bool>());
+
+    // 5. WP 1D.1 Shape-Aliasing Roofline helpers (--bench-shapes)
+    CHECK(shape_bench_op_name(ShapeBenchOp::Gemm) == "gemm");
+    CHECK(shape_bench_op_name(ShapeBenchOp::SwiGlu) == "swiglu");
+    CHECK(shape_bench_op_name(ShapeBenchOp::Qkvg) == "qkvg");
+    CHECK(shape_bench_op_name(static_cast<ShapeBenchOp>(99)) == "unknown");
+
+    const auto specs = default_shape_aliasing_specs();
+    CHECK(specs.size() == 13u);
+    CHECK(compute_wmma_peak_tflops(0u, 2400.0, true, true) == doctest::Approx(0.0));
+    CHECK(compute_wmma_peak_tflops(32u, 0.0, true, true) == doctest::Approx(0.0));
+    CHECK(compute_wmma_peak_tflops(32u, 2400.0, true, true) == doctest::Approx(314.5728).epsilon(1e-3));
+    CHECK(compute_wmma_peak_tflops(32u, 2400.0, true, false) == doctest::Approx(157.2864).epsilon(1e-3));
+    CHECK(compute_wmma_peak_tflops(42u, 2400.0, false, false) == doctest::Approx(103.2192).epsilon(1e-3));
+
+    ShapeBenchReport sbr{};
+    sbr.gpu_name          = "Test-RDNA4";
+    sbr.gcn_arch_name     = "gfx1201";
+    sbr.wgp_count         = 32u;
+    sbr.cu_count          = 64u;
+    sbr.clock_mhz         = 2400.0;
+    sbr.wmma_peak_tflops  = 314.5728;
+    sbr.gfx12_native_wmma = true;
+    sbr.gfx12_tiled_act   = true;
+    sbr.prefill_t         = 2048u;
+    sbr.wall_ms           = 3500.0;
+    sbr.cells.push_back(ShapeBenchCell{
+        "k16384_4096x16384", "gemm", "FP8", 2048u, 4096u, 16384u, 8192u, true, true, 67108864ULL, 1.50, 183.25, 58.3
+    });
+    const std::string sbr_txt = format_shape_bench_text(sbr);
+    CHECK(sbr_txt.find("gfx12_tiled_act=on") != std::string::npos);
+    CHECK(sbr_txt.find("k16384_4096x16384") != std::string::npos);
+    const auto sbr_j = nlohmann::json::parse(shape_bench_report_to_json(sbr));
+    CHECK(sbr_j.at("tool").get<std::string>() == "valinor_bench_shapes");
+    CHECK(sbr_j.at("gfx12_tiled_act").get<bool>());
+    REQUIRE(sbr_j.at("cells").size() == 1u);
+    CHECK(sbr_j.at("cells")[0].at("tile_pow2").get<bool>());
 }

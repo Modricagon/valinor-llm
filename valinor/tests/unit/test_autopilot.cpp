@@ -2632,3 +2632,121 @@ TEST_CASE("Track 1 Issue #2: --ignore-busy Dry-Run & Always-Populated Pre-Load V
     }
 }
 
+TEST_CASE("WP 1D.2 Autopilot --gfx12-tiled-act / VALINOR_GFX12_TILED_ACT parsing, precedence & JSON") {
+    // 1. Mode parser covers all valid/invalid tokens
+    CHECK(parse_gfx12_tiled_act_mode("auto") == Gfx12TiledActMode::Auto);
+    CHECK(parse_gfx12_tiled_act_mode("AUTO") == Gfx12TiledActMode::Auto);
+    CHECK(parse_gfx12_tiled_act_mode("on") == Gfx12TiledActMode::On);
+    CHECK(parse_gfx12_tiled_act_mode("1") == Gfx12TiledActMode::On);
+    CHECK(parse_gfx12_tiled_act_mode("true") == Gfx12TiledActMode::On);
+    CHECK(parse_gfx12_tiled_act_mode("yes") == Gfx12TiledActMode::On);
+    CHECK(parse_gfx12_tiled_act_mode("off") == Gfx12TiledActMode::Off);
+    CHECK(parse_gfx12_tiled_act_mode("0") == Gfx12TiledActMode::Off);
+    CHECK(parse_gfx12_tiled_act_mode("false") == Gfx12TiledActMode::Off);
+    CHECK(parse_gfx12_tiled_act_mode("no") == Gfx12TiledActMode::Off);
+    CHECK_FALSE(parse_gfx12_tiled_act_mode("bogus").has_value());
+    CHECK_FALSE(parse_gfx12_tiled_act_mode("").has_value());
+
+    // 2. Auto-enable policy: ON only when gfx12 rank present AND gfx12_native_wmma is active
+    RankPlan r12{};
+    r12.arch = GpuArch::Gfx12;
+    RankPlan r11{};
+    r11.arch = GpuArch::Gfx11;
+    CHECK(should_auto_gfx12_tiled_act({r12}, true));
+    CHECK_FALSE(should_auto_gfx12_tiled_act({r12}, false));
+    CHECK_FALSE(should_auto_gfx12_tiled_act({r11}, true));
+    CHECK_FALSE(should_auto_gfx12_tiled_act({}, true));
+
+    // 3. Env & CLI override precedence (CLI > Env > Autopilot)
+    {
+        MockEnv env_off;
+        env_off.vars["VALINOR_GFX12_TILED_ACT"] = "off";
+        const auto ov_env = parse_user_overrides({}, env_off);
+        REQUIRE(ov_env.gfx12_tiled_act.has_value());
+        CHECK_FALSE(*ov_env.gfx12_tiled_act);
+        CHECK(ov_env.src_gfx12_tiled_act == SettingSource::Env);
+
+        const auto ov_cli_on = parse_user_overrides({"--gfx12-tiled-act", "on"}, env_off);
+        REQUIRE(ov_cli_on.gfx12_tiled_act.has_value());
+        CHECK(*ov_cli_on.gfx12_tiled_act);
+        CHECK(ov_cli_on.src_gfx12_tiled_act == SettingSource::Cli);
+
+        const auto ov_cli_auto = parse_user_overrides({"--gfx12-tiled-act", "auto"}, env_off);
+        CHECK_FALSE(ov_cli_auto.gfx12_tiled_act.has_value());
+        CHECK(ov_cli_auto.src_gfx12_tiled_act == SettingSource::Default);
+
+        MockEnv env_auto;
+        env_auto.vars["VALINOR_GFX12_TILED_ACT"] = "auto";
+        const auto ov_env_auto = parse_user_overrides({}, env_auto);
+        CHECK_FALSE(ov_env_auto.gfx12_tiled_act.has_value());
+        CHECK(ov_env_auto.src_gfx12_tiled_act == SettingSource::Default);
+
+        MockEnv env_on;
+        env_on.vars["VALINOR_GFX12_TILED_ACT"] = "1";
+        const auto ov_no_cli = parse_user_overrides({"--no-gfx12-tiled-act"}, env_on);
+        REQUIRE(ov_no_cli.gfx12_tiled_act.has_value());
+        CHECK_FALSE(*ov_no_cli.gfx12_tiled_act);
+        CHECK(ov_no_cli.src_gfx12_tiled_act == SettingSource::Cli);
+    }
+
+    // 4. End-to-end AutopilotPlan resolution on gfx12 vs gfx11, text & JSON output, and --valinor-auto off
+    {
+        MockEnv empty_env;
+        AutopilotInput in12;
+        in12.hw    = make_hw(true, 64, 54, {make_gpu(0, 120001, 16191, 200, 15419)});
+        in12.model = make_muse_q4k();
+        const auto p12 = plan_autopilot(in12);
+        REQUIRE(p12.supported);
+        CHECK(p12.gfx12_native_wmma);
+        CHECK(p12.gfx12_tiled_act);
+        CHECK(p12.src_gfx12_tiled_act == SettingSource::Autopilot);
+        const std::string txt12 = format_autopilot_plan_text(p12);
+        CHECK(txt12.find("gfx12_tiled_act=on (autopilot)") != std::string::npos);
+        const auto j12 = nlohmann::json::parse(format_autopilot_plan_json(p12));
+        CHECK(j12.at("gfx12_tiled_act").get<bool>());
+        CHECK(j12.at("gfx12_tiled_act_source").get<std::string>() == "autopilot");
+
+        // Turning off --gfx12-native-wmma auto-disables gfx12_tiled_act
+        AutopilotInput in12_nowmma = in12;
+        in12_nowmma.overrides      = parse_user_overrides({"--no-gfx12-native-wmma"}, empty_env);
+        const auto p12_nw          = plan_autopilot(in12_nowmma);
+        REQUIRE(p12_nw.supported);
+        CHECK_FALSE(p12_nw.gfx12_native_wmma);
+        CHECK_FALSE(p12_nw.gfx12_tiled_act);
+        CHECK(p12_nw.src_gfx12_tiled_act == SettingSource::Autopilot);
+
+        // Explicit --gfx12-tiled-act off kill switch keeps gfx12_native_wmma ON and disables tiled act
+        AutopilotInput in12_kill = in12;
+        in12_kill.overrides      = parse_user_overrides({"--gfx12-tiled-act", "off"}, empty_env);
+        const auto p12_kill      = plan_autopilot(in12_kill);
+        REQUIRE(p12_kill.supported);
+        CHECK(p12_kill.gfx12_native_wmma);
+        CHECK_FALSE(p12_kill.gfx12_tiled_act);
+        CHECK(p12_kill.src_gfx12_tiled_act == SettingSource::Cli);
+
+        // RDNA 3 (gfx1100): auto OFF
+        AutopilotInput in11;
+        in11.hw    = make_hw(false, 64, 56, {make_gpu(0, 110000, 20480, 256)});
+        in11.model = make_muse_q4k();
+        const auto p11 = plan_autopilot(in11);
+        REQUIRE(p11.supported);
+        CHECK_FALSE(p11.gfx12_native_wmma);
+        CHECK_FALSE(p11.gfx12_tiled_act);
+        CHECK(p11.src_gfx12_tiled_act == SettingSource::Autopilot);
+
+        // --valinor-auto off preserves Default on gfx12 and honors explicit CLI override
+        MockEnv off_env;
+        off_env.vars["VALINOR_AUTO"] = "0";
+        AutopilotInput in_off = in12;
+        in_off.overrides      = parse_user_overrides({}, off_env);
+        const auto poff_def   = plan_autopilot(in_off);
+        CHECK(poff_def.gfx12_tiled_act);
+        CHECK(poff_def.src_gfx12_tiled_act == SettingSource::Default);
+
+        in_off.overrides    = parse_user_overrides({"--no-gfx12-tiled-act"}, off_env);
+        const auto poff_cli = plan_autopilot(in_off);
+        CHECK_FALSE(poff_cli.gfx12_tiled_act);
+        CHECK(poff_cli.src_gfx12_tiled_act == SettingSource::Cli);
+    }
+}
+

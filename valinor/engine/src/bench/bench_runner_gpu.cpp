@@ -500,6 +500,7 @@ core::Result<BenchReport> run_benchmark(
 // ---------------------------------------------------------------------------
 namespace {
 
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
 uint32_t bench_xorshift32(uint32_t& s) noexcept {
     s ^= s << 13u;
     s ^= s >> 17u;
@@ -695,6 +696,7 @@ core::Result<kernels::WeightTensor> upload_synthetic_repacked_matrix(
 
 constexpr uint32_t kFlushGridBlocks = 512u;
 constexpr size_t   kFlushSinkBytes  = static_cast<size_t>(kFlushGridBlocks) * 8u * sizeof(uint32_t);
+#endif
 
 core::Status flush_gpu_l2_mall(
     const runtime::HipStream& stream,
@@ -711,10 +713,12 @@ core::Status flush_gpu_l2_mall(
     return l2_buf.memset_async(0, l2_buf.size_bytes(), stream);
 #else
     (void)stream;
+    (void)l2_sink;
     return core::Status::Ok();
 #endif
 }
 
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
 core::Result<double> measure_flush_batch_median_ms(
     const runtime::HipStream& stream,
     runtime::HipDeviceBuffer& l2_buf,
@@ -800,6 +804,7 @@ core::Result<double> time_gpu_kernel_median_ms(
     std::sort(samples.begin(), samples.end());
     return compute_percentile_ms(samples, 50.0);
 }
+#endif
 
 } // namespace
 
@@ -848,10 +853,12 @@ core::Result<QuantBenchReport> run_quant_micro_roofline_bench(const QuantBenchCo
     }
     report.calibrated_read_gbps = cal_res.value().read_only_512_mib_gbps;
 
-    const bool dev_is_gfx12 = kernels::is_gfx12_device(dev_id);
+    const bool dev_is_gfx12   = kernels::is_gfx12_device(dev_id);
     const bool eff_gfx12_wmma = cfg.gfx12_wmma_on && dev_is_gfx12;
-    report.gfx12_native_wmma = eff_gfx12_wmma;
+    const bool eff_tiled_act  = cfg.gfx12_tiled_act_on && eff_gfx12_wmma;
+    report.gfx12_native_wmma  = eff_gfx12_wmma;
     kernels::ScopedGfx12NativeWmma wmma_guard(eff_gfx12_wmma);
+    kernels::ScopedGfx12TiledAct   tiled_guard(eff_tiled_act);
 
     auto stream_res = runtime::HipStream::create(dev_id);
     if (!stream_res.ok()) return stream_res.status();
@@ -1735,6 +1742,258 @@ core::Result<SliceBenchReport> run_slice_benchmark(
     const auto t1_all = std::chrono::steady_clock::now();
     report.wall_ms = std::chrono::duration<double, std::milli>(t1_all - t0_all).count();
     return report;
+}
+
+// ---------------------------------------------------------------------------
+// WP 1D.1 RDNA 4 Stride-Aliasing Microbenchmark & Roofline Diagnostic (--bench-shapes)
+// ---------------------------------------------------------------------------
+core::Result<ShapeBenchReport> run_shape_aliasing_bench(const ShapeBenchConfig& cfg) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    const auto t_all0 = std::chrono::steady_clock::now();
+
+    auto devs_res = runtime::query_hip_device_info();
+    if (!devs_res.ok()) {
+        return devs_res.status();
+    }
+    int dev_id = cfg.device_id;
+    if (dev_id < 0) {
+        auto pref = runtime::select_preferred_hip_device(devs_res.value());
+        if (!pref.ok()) {
+            return pref.status();
+        }
+        dev_id = pref.value();
+    }
+
+    auto dev_guard = runtime::HipDeviceGuard::make(dev_id);
+    if (!dev_guard.ok()) {
+        return dev_guard.status();
+    }
+
+    hipDeviceProp_t prop{};
+    if (const hipError_t herr = hipGetDeviceProperties(&prop, dev_id); herr != hipSuccess) {
+        return core::Status::Error(
+            core::ErrorCode::InternalError,
+            std::string("run_shape_aliasing_bench: hipGetDeviceProperties failed: ") + hipGetErrorString(herr));
+    }
+
+    const std::vector<ShapeBenchSpec> specs = cfg.shapes.empty() ? default_shape_aliasing_specs() : cfg.shapes;
+    const uint32_t prefill_t = std::max<uint32_t>(128u, cfg.prefill_t);
+
+    const bool dev_is_gfx12   = kernels::is_gfx12_device(dev_id);
+    const bool eff_gfx12_wmma = cfg.gfx12_wmma_on && dev_is_gfx12;
+    const bool eff_tiled_act  = cfg.gfx12_tiled_act_on && eff_gfx12_wmma;
+    kernels::ScopedGfx12NativeWmma wmma_guard(eff_gfx12_wmma);
+    kernels::ScopedGfx12TiledAct   tiled_guard(eff_tiled_act);
+
+    ShapeBenchReport report{};
+    for (const auto& d : devs_res.value()) {
+        if (d.device_id == dev_id) {
+            report.gpu_name      = d.name;
+            report.gcn_arch_name = d.gcn_arch_name;
+            break;
+        }
+    }
+    report.wgp_count         = static_cast<uint32_t>(std::max(0, prop.multiProcessorCount));
+    report.cu_count          = report.wgp_count * 2u;
+    report.clock_mhz         = static_cast<double>(std::max(0, prop.clockRate)) / 1000.0;
+    report.gfx12_native_wmma = eff_gfx12_wmma;
+    report.gfx12_tiled_act   = eff_tiled_act;
+    report.prefill_t         = prefill_t;
+    report.wmma_peak_tflops  = compute_wmma_peak_tflops(
+        report.wgp_count, report.clock_mhz, dev_is_gfx12, eff_gfx12_wmma);
+
+    auto stream_res = runtime::HipStream::create(dev_id);
+    if (!stream_res.ok()) return stream_res.status();
+    auto stream = std::move(stream_res.value());
+
+    // Compute upper buffer bounds across all requested shapes and quants.
+    size_t max_mat_bytes = 0u;
+    uint32_t max_n       = 0u;
+    uint32_t max_k       = 0u;
+    uint32_t max_qkvg_r[4] = {0u, 0u, 0u, 0u};
+    for (const auto& sp : specs) {
+        max_k = std::max(max_k, sp.k);
+        if (sp.op == ShapeBenchOp::Qkvg) {
+            uint64_t sum_bf16 = 0u;
+            uint32_t sum_n    = 0u;
+            for (int m = 0; m < 4; ++m) {
+                sum_n += sp.qkvg_rows[m];
+                max_qkvg_r[m] = std::max(max_qkvg_r[m], sp.qkvg_rows[m]);
+                sum_bf16 += kernels::repacked_matrix_bytes(kernels::QuantId::BF16, sp.qkvg_rows[m], sp.k);
+            }
+            max_n         = std::max(max_n, sum_n);
+            max_mat_bytes = std::max<size_t>(max_mat_bytes, static_cast<size_t>(sum_bf16));
+        } else {
+            max_n         = std::max(max_n, sp.n);
+            max_mat_bytes = std::max<size_t>(
+                max_mat_bytes,
+                static_cast<size_t>(kernels::repacked_matrix_bytes(kernels::QuantId::BF16, sp.n, sp.k)));
+        }
+    }
+
+    auto wa_res = runtime::HipDeviceBuffer::allocate(max_mat_bytes, dev_id);
+    auto wb_res = runtime::HipDeviceBuffer::allocate(max_mat_bytes, dev_id);
+    auto x_res  = runtime::HipDeviceBuffer::allocate(static_cast<size_t>(prefill_t) * max_k * sizeof(uint16_t), dev_id);
+    auto y_res  = runtime::HipDeviceBuffer::allocate(static_cast<size_t>(prefill_t) * max_n * sizeof(uint16_t), dev_id);
+    if (!wa_res.ok()) return wa_res.status();
+    if (!wb_res.ok()) return wb_res.status();
+    if (!x_res.ok())  return x_res.status();
+    if (!y_res.ok())  return y_res.status();
+    auto w_a_buf = std::move(wa_res.value());
+    auto w_b_buf = std::move(wb_res.value());
+    auto x_buf   = std::move(x_res.value());
+    auto y_buf   = std::move(y_res.value());
+
+    runtime::HipDeviceBuffer qkvg_out_bufs[4];
+    for (int m = 0; m < 4; ++m) {
+        if (max_qkvg_r[m] > 0u) {
+            auto ob = runtime::HipDeviceBuffer::allocate(
+                static_cast<size_t>(prefill_t) * max_qkvg_r[m] * sizeof(uint16_t), dev_id);
+            if (!ob.ok()) return ob.status();
+            qkvg_out_bufs[m] = std::move(ob.value());
+        }
+    }
+
+    const size_t scratch_b = std::max<size_t>(
+        kernels::gfx12_act_fp8_required_bytes(prefill_t, max_k),
+        4ull * 1024ull * 1024ull);
+    auto scr_res = runtime::HipDeviceBuffer::allocate(scratch_b, dev_id);
+    if (!scr_res.ok()) return scr_res.status();
+    auto scratch_buf = std::move(scr_res.value());
+
+    // Initialize realistic bounded FP16 activation matrix X[prefill_t, max_k]
+    {
+        std::vector<uint16_t> x_host(static_cast<size_t>(prefill_t) * max_k);
+        uint32_t xrng = 0x2468ACE1u;
+        for (size_t i = 0u; i < x_host.size(); ++i) {
+            const float v = (static_cast<int>(bench_xorshift32(xrng) % 201u) - 100) * 0.01f;
+            x_host[i] = kernels::f32_to_f16(v);
+        }
+        if (auto st = x_buf.copy_from_host(x_host.data(), x_host.size() * sizeof(uint16_t)); !st.ok()) {
+            return st;
+        }
+    }
+
+    // Representative stride-aliasing sweep quants:
+    //   non-pow2 tiles: Q4_K (4608 B), Q8_0 (8704 B), MXFP4 (4352 B)
+    //   pow2 tiles:     FP8 (8192 B), BF16 (16384 B), F16 (16384 B)
+    static constexpr kernels::QuantId kSweepQuants[6] = {
+        kernels::QuantId::Q4_K,
+        kernels::QuantId::Q8_0,
+        kernels::QuantId::MXFP4,
+        kernels::QuantId::FP8,
+        kernels::QuantId::BF16,
+        kernels::QuantId::F16,
+    };
+
+    auto is_pow2_u32 = [](uint32_t v) noexcept -> bool {
+        return v != 0u && (v & (v - 1u)) == 0u;
+    };
+
+    runtime::HipDeviceBuffer dummy_l2;
+    runtime::HipDeviceBuffer dummy_sink;
+    constexpr uint32_t kPrefillBatch = 3u;
+    report.cells.reserve(specs.size() * 6u);
+
+    for (size_t qi = 0u; qi < 6u; ++qi) {
+        const kernels::QuantId q = kSweepQuants[qi];
+        if (!kernels::is_quant_compiled(q)) {
+            continue;
+        }
+        const uint32_t tile_b = static_cast<uint32_t>(kernels::repacked_matrix_bytes(q, 32u, 256u));
+
+        for (size_t si = 0u; si < specs.size(); ++si) {
+            const auto& sp = specs[si];
+            ShapeBenchCell cell{};
+            cell.shape_name = sp.name;
+            cell.op_name    = std::string(shape_bench_op_name(sp.op));
+            cell.quant_name = std::string(kernels::quant_id_name(q));
+            cell.t          = prefill_t;
+            cell.k          = sp.k;
+            cell.tile_bytes = tile_b;
+            cell.tile_pow2  = is_pow2_u32(tile_b);
+            cell.k_pow2     = is_pow2_u32(sp.k);
+
+            double flops = 0.0;
+            core::Result<double> ms_res = core::Status::Error(core::ErrorCode::InternalError, "uninitialized");
+
+            if (sp.op == ShapeBenchOp::Gemm) {
+                cell.n = sp.n;
+                auto w_res = upload_synthetic_repacked_matrix(
+                    q, sp.n, sp.k, 7001u + static_cast<uint32_t>(qi * 97u + si * 13u), w_a_buf, 0u, stream);
+                if (!w_res.ok()) return w_res.status();
+                const auto W = w_res.value();
+                cell.weight_bytes = W.total_bytes();
+                flops = 2.0 * static_cast<double>(prefill_t) * static_cast<double>(sp.n) * static_cast<double>(sp.k);
+                ms_res = time_gpu_kernel_median_ms(
+                    stream, dummy_l2, dummy_sink, false, kPrefillBatch, 0.0,
+                    cfg.warmup_iters, cfg.measure_iters, [&]() {
+                        return kernels::gemm_f16_in_f16_out(
+                            stream, W, x_buf.data(), y_buf.data(), prefill_t,
+                            scratch_buf.data(), scratch_buf.size_bytes(), false, 0u);
+                    });
+            } else if (sp.op == ShapeBenchOp::SwiGlu) {
+                cell.n = sp.n;
+                auto wg_res = upload_synthetic_repacked_matrix(
+                    q, sp.n, sp.k, 8009u + static_cast<uint32_t>(qi * 97u + si * 13u), w_a_buf, 0u, stream);
+                auto wu_res = upload_synthetic_repacked_matrix(
+                    q, sp.n, sp.k, 9011u + static_cast<uint32_t>(qi * 97u + si * 13u), w_b_buf, 0u, stream);
+                if (!wg_res.ok()) return wg_res.status();
+                if (!wu_res.ok()) return wu_res.status();
+                const auto Wg = wg_res.value();
+                const auto Wu = wu_res.value();
+                cell.weight_bytes = Wg.total_bytes() + Wu.total_bytes();
+                flops = 4.0 * static_cast<double>(prefill_t) * static_cast<double>(sp.n) * static_cast<double>(sp.k);
+                ms_res = time_gpu_kernel_median_ms(
+                    stream, dummy_l2, dummy_sink, false, kPrefillBatch, 0.0,
+                    cfg.warmup_iters, cfg.measure_iters, [&]() {
+                        return kernels::gemm_swiglu_f16_in_f16_out(
+                            stream, Wg, Wu, x_buf.data(), y_buf.data(), prefill_t,
+                            scratch_buf.data(), scratch_buf.size_bytes(), 0u);
+                    });
+            } else {
+                uint32_t sum_n = 0u;
+                size_t   off   = 0u;
+                kernels::WeightTensor wqkvg[4];
+                for (int m = 0; m < 4; ++m) {
+                    sum_n += sp.qkvg_rows[m];
+                    auto wm_res = upload_synthetic_repacked_matrix(
+                        q, sp.qkvg_rows[m], sp.k,
+                        10007u + static_cast<uint32_t>(qi * 97u + si * 13u + m * 7u),
+                        w_a_buf, off, stream);
+                    if (!wm_res.ok()) return wm_res.status();
+                    wqkvg[m] = wm_res.value();
+                    off += static_cast<size_t>(wqkvg[m].total_bytes());
+                }
+                cell.n            = sum_n;
+                cell.weight_bytes = off;
+                flops = 2.0 * static_cast<double>(prefill_t) * static_cast<double>(sum_n) * static_cast<double>(sp.k);
+                ms_res = time_gpu_kernel_median_ms(
+                    stream, dummy_l2, dummy_sink, false, kPrefillBatch, 0.0,
+                    cfg.warmup_iters, cfg.measure_iters, [&]() {
+                        return kernels::gemm_qkvg_f16_in_f16_out(
+                            stream, wqkvg[0], wqkvg[1], wqkvg[2], &wqkvg[3], x_buf.data(),
+                            qkvg_out_bufs[0].data(), qkvg_out_bufs[1].data(),
+                            qkvg_out_bufs[2].data(), qkvg_out_bufs[3].data(),
+                            prefill_t, scratch_buf.data(), scratch_buf.size_bytes(), 0u);
+                    });
+            }
+
+            if (!ms_res.ok()) return ms_res.status();
+            cell.elapsed_ms = ms_res.value();
+            cell.tflops     = (cell.elapsed_ms > 0.0) ? (flops / (cell.elapsed_ms * 1.0e9)) : 0.0;
+            cell.peak_pct   = (report.wmma_peak_tflops > 0.0) ? (cell.tflops / report.wmma_peak_tflops) * 100.0 : 0.0;
+            report.cells.push_back(std::move(cell));
+        }
+    }
+
+    const auto t_all1 = std::chrono::steady_clock::now();
+    report.wall_ms = std::chrono::duration<double, std::milli>(t_all1 - t_all0).count();
+    return report;
+#else
+    (void)cfg;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "--bench-shapes requires VALINOR_ENABLE_HIP=ON");
+#endif
 }
 
 } // namespace valinor::engine::bench

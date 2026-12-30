@@ -213,7 +213,9 @@ private:
     std::vector<EventPair>               event_pool_;
     size_t                               pending_count_        = 0u;
     int                                  event_device_         = -1;
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP && defined(_WIN32)
     double                               win_sync_overhead_ms_ = 0.0;
+#endif
 };
 
 [[nodiscard]] double compute_percentile_ms(std::vector<double>& sorted_ms, double pct) noexcept;

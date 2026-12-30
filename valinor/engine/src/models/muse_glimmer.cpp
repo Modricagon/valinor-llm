@@ -2233,6 +2233,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     load_cfg_.max_parallel_slots  = max_parallel_slots_;
     tp_q8_prefill_threshold_      = cfg.tp_q8_prefill_threshold;
     kernels::set_gfx12_native_wmma_enabled(cfg.gfx12_native_wmma);
+    kernels::set_gfx12_tiled_act_enabled(cfg.gfx12_tiled_act && cfg.gfx12_native_wmma);
     loaded_   = true;
     rebuild_kv_fingerprint();
     step_seq_ = 0u;

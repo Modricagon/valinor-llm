@@ -123,9 +123,13 @@ struct GemmPeerPushQ8 {
     uint32_t T,
     bool accumulate = false) noexcept;
 
-// RDNA 4 (gfx12) native OCP FP8 E4M3FN WMMA prefill path (ADR-0003, Gate G1C):
-// Pure-C++ Zone 1 scratch sizing, eligibility predicate, and Tier-1 runtime kill switch.
+// RDNA 4 (gfx12) native OCP FP8 E4M3FN WMMA prefill path (ADR-0003, Gate G1C / WP 1D.2):
+// Pure-C++ Zone 1 scratch sizing, eligibility predicate, and Tier-1 runtime kill switches.
 inline constexpr uint32_t kGfx12NativeWmmaMinTokens = 128u;
+
+[[nodiscard]] inline constexpr uint32_t gfx12_act_fp8_padded_tokens(uint32_t T) noexcept {
+    return (T == 0u) ? 0u : ((T + 127u) & ~127u);
+}
 
 [[nodiscard]] size_t gfx12_act_fp8_required_bytes(uint32_t T, uint32_t K) noexcept;
 [[nodiscard]] size_t gfx12_act_fp8_sx_offset(uint32_t T, uint32_t K) noexcept;
@@ -145,6 +149,9 @@ inline constexpr uint32_t kGfx12NativeWmmaMinTokens = 128u;
 void               set_gfx12_native_wmma_enabled(bool enabled) noexcept;
 [[nodiscard]] bool is_gfx12_native_wmma_enabled() noexcept;
 
+void               set_gfx12_tiled_act_enabled(bool enabled) noexcept;
+[[nodiscard]] bool is_gfx12_tiled_act_enabled() noexcept;
+
 // Move-only RAII scope guard for clean A/B toggling (e.g. Layer-2 parity tests).
 class ScopedGfx12NativeWmma {
 public:
@@ -157,6 +164,23 @@ public:
     }
     ScopedGfx12NativeWmma(const ScopedGfx12NativeWmma&)            = delete;
     ScopedGfx12NativeWmma& operator=(const ScopedGfx12NativeWmma&) = delete;
+
+private:
+    bool prev_ = false;
+};
+
+// RAII scope guard for clean A/B toggling of WP 1D.2 contiguous-tiled x_fp8 activations.
+class ScopedGfx12TiledAct {
+public:
+    explicit ScopedGfx12TiledAct(bool enabled) noexcept
+        : prev_(is_gfx12_tiled_act_enabled()) {
+        set_gfx12_tiled_act_enabled(enabled);
+    }
+    ~ScopedGfx12TiledAct() noexcept {
+        set_gfx12_tiled_act_enabled(prev_);
+    }
+    ScopedGfx12TiledAct(const ScopedGfx12TiledAct&)            = delete;
+    ScopedGfx12TiledAct& operator=(const ScopedGfx12TiledAct&) = delete;
 
 private:
     bool prev_ = false;

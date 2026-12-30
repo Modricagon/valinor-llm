@@ -638,8 +638,8 @@ TEST_CASE("VRAM enums, alignment helpers, BumpLedger, and PrefillScratchConfig")
         CHECK(p_full.stage_offset + full_b <= slab_b);
         CHECK(p_full.stage_capacity == slab_b - p_full.stage_offset);
 
-        // T=210 & T=256 (BetterBench single_stream short prompts): GateUpThenDown fits cleanly!
-        for (uint32_t t_short : {210u, 256u, 720u}) {
+        // T=210, T=256, T=704 (short prompts; WP 1D.2 128-row FP8 padding moves exact GateUpThenDown crossover from 726 to 716):
+        for (uint32_t t_short : {210u, 256u, 704u}) {
             const auto p_gu = plan_prefill_slab_tail_staging(
                 slab_b, t_short, 6656u, 4096u, 512u, 19968u, false, gu_b, one_mat_b, full_b);
             CHECK(p_gu.mode == PrefillTailStageMode::GateUpThenDown);
@@ -649,6 +649,19 @@ TEST_CASE("VRAM enums, alignment helpers, BumpLedger, and PrefillScratchConfig")
             CHECK(p_gu.stage_offset + one_mat_b <= slab_b);
             // Verify strict disjointness from every active prefill region
             CHECK(p_gu.stage_offset >= p_gu.active_layout.sublayer_off + p_gu.active_layout.swiglu_fp8_scratch_b);
+        }
+
+        // WP 1D.2: Verify unaligned T=1656 pads FP8 scratch to T_pad=1664 safely, while T=2048/512 add 0 extra bytes!
+        {
+            const auto lo_1656 = compute_dense_prefill_slab_layout(1656u, 6656u, 4096u, 512u, 19968u, false);
+            CHECK(lo_1656.wdown_fp8_scratch_b >= 1664ULL * 19968ULL + 1656ULL * sizeof(float));
+            CHECK(lo_1656.swiglu_fp8_scratch_b >= 1664ULL * 6656ULL + 1656ULL * sizeof(float));
+            CHECK(lo_1656.attn_fp8_scratch_b >= 1664ULL * 6656ULL + 1656ULL * sizeof(float));
+
+            // T=2048 & T=512 are exact multiples of 128 -> zero extra VRAM in ActivationScratch!
+            CHECK(lo.total_bytes == 231743488ULL);
+            const auto lo_512 = compute_dense_prefill_slab_layout(512u, 6656u, 4096u, 512u, 19968u, false);
+            CHECK(lo_512.wdown_fp8_scratch_b == 512ULL * 19968ULL + 2048ULL);
         }
 
         // T=800 & T=1023: gate+up no longer fits, DownOnly still fits cleanly!

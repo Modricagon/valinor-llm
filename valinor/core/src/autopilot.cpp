@@ -130,7 +130,9 @@ double estimate_dense_prefill_slab_mib(
     const GgufModelSummary& model,
     int32_t ubatch,
     int32_t world_size) noexcept {
-    const double T   = static_cast<double>(std::max<int32_t>(16, ubatch));
+    const uint64_t t_u64  = static_cast<uint64_t>(std::max<int32_t>(16, ubatch));
+    const double   T      = static_cast<double>(t_u64);
+    const double   T_fp8  = static_cast<double>((t_u64 >= 128ull) ? ((t_u64 + 127ull) & ~127ull) : t_u64);
     const double H   = static_cast<double>(model.embedding_length > 0u ? model.embedding_length : 6656u);
     const double hd  = static_cast<double>(model.key_length > 0u ? model.key_length : 128u);
     const double tp  = static_cast<double>(std::max<int32_t>(1, world_size));
@@ -139,11 +141,11 @@ double estimate_dense_prefill_slab_mib(
     const double FFN = static_cast<double>(model.feed_forward_length > 0u ? model.feed_forward_length : 19968u) / tp;
 
     const double res_b   = T * H * 4.0;
-    const double reg1_b  = std::max(T * H * 2.0, T * FFN + T * 4.0);
+    const double reg1_b  = std::max(T * H * 2.0, T_fp8 * FFN + T * 4.0);
     const double qkvgao  = T * (3.0 * Q + 2.0 * KV) * 2.0;
-    const double attn_s  = T * std::max(H, Q) + T * 4.0;
+    const double attn_s  = T_fp8 * std::max(H, Q) + T * 4.0;
     const double reg2_b  = std::max(T * FFN * 2.0, qkvgao + attn_s);
-    const double reg3_b  = std::max(T * H * 4.0, T * H + T * 4.0);
+    const double reg3_b  = std::max(T * H * 4.0, T_fp8 * H + T * 4.0);
     return (res_b + reg1_b + reg2_b + reg3_b) / static_cast<double>(kBytesPerMib);
 }
 
@@ -623,6 +625,17 @@ std::optional<Gfx12NativeWmmaMode> parse_gfx12_native_wmma_mode(std::string_view
     return (*m == TpDraftShardMode::On) ? Gfx12NativeWmmaMode::On : Gfx12NativeWmmaMode::Off;
 }
 
+std::optional<Gfx12TiledActMode> parse_gfx12_tiled_act_mode(std::string_view value) noexcept {
+    auto m = parse_tp_draft_shard_mode(value);
+    if (!m.has_value()) {
+        return std::nullopt;
+    }
+    if (*m == TpDraftShardMode::Auto) {
+        return Gfx12TiledActMode::Auto;
+    }
+    return (*m == TpDraftShardMode::On) ? Gfx12TiledActMode::On : Gfx12TiledActMode::Off;
+}
+
 bool should_auto_gfx12_native_wmma(const std::vector<RankPlan>& ranks) noexcept {
     for (const auto& r : ranks) {
         if (r.arch == GpuArch::Gfx12) {
@@ -630,6 +643,10 @@ bool should_auto_gfx12_native_wmma(const std::vector<RankPlan>& ranks) noexcept 
         }
     }
     return false;
+}
+
+bool should_auto_gfx12_tiled_act(const std::vector<RankPlan>& ranks, bool gfx12_native_wmma) noexcept {
+    return gfx12_native_wmma && should_auto_gfx12_native_wmma(ranks);
 }
 
 std::optional<ParsedTpEnv> parse_valinor_tp_env(std::string_view value) noexcept {
@@ -790,6 +807,17 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
             } else {
                 ov.gfx12_native_wmma     = (*m == Gfx12NativeWmmaMode::On);
                 ov.src_gfx12_native_wmma = SettingSource::Env;
+            }
+        }
+    }
+    if (auto vta = env.get("VALINOR_GFX12_TILED_ACT"); vta.has_value()) {
+        if (auto m = parse_gfx12_tiled_act_mode(*vta); m.has_value()) {
+            if (*m == Gfx12TiledActMode::Auto) {
+                ov.gfx12_tiled_act     = std::nullopt;
+                ov.src_gfx12_tiled_act = SettingSource::Default;
+            } else {
+                ov.gfx12_tiled_act     = (*m == Gfx12TiledActMode::On);
+                ov.src_gfx12_tiled_act = SettingSource::Env;
             }
         }
     }
@@ -993,6 +1021,21 @@ UserOverrides parse_user_overrides(const std::vector<std::string>& args, const I
         } else if (key == "--no-gfx12-native-wmma") {
             ov.gfx12_native_wmma     = false;
             ov.src_gfx12_native_wmma = SettingSource::Cli;
+        } else if (key == "--gfx12-tiled-act") {
+            if (auto v = take_value(); v.has_value()) {
+                if (auto m = parse_gfx12_tiled_act_mode(*v); m.has_value()) {
+                    if (*m == Gfx12TiledActMode::Auto) {
+                        ov.gfx12_tiled_act     = std::nullopt;
+                        ov.src_gfx12_tiled_act = SettingSource::Default;
+                    } else {
+                        ov.gfx12_tiled_act     = (*m == Gfx12TiledActMode::On);
+                        ov.src_gfx12_tiled_act = SettingSource::Cli;
+                    }
+                }
+            }
+        } else if (key == "--no-gfx12-tiled-act") {
+            ov.gfx12_tiled_act     = false;
+            ov.src_gfx12_tiled_act = SettingSource::Cli;
         } else if (key == "--moe-tail-skip") {
             cli_i32(0, ov.moe_tail_skip, &ov.src_tail_skip);
         } else if (key == "--loop-count") {
@@ -1374,6 +1417,10 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
             plan.src_gfx12_native_wmma = ov.gfx12_native_wmma.has_value()
                                              ? ov.src_gfx12_native_wmma
                                              : SettingSource::Default;
+            plan.gfx12_tiled_act       = ov.gfx12_tiled_act.value_or(plan.gfx12_native_wmma && has_gfx12);
+            plan.src_gfx12_tiled_act   = ov.gfx12_tiled_act.has_value()
+                                             ? ov.src_gfx12_tiled_act
+                                             : SettingSource::Default;
         }
         plan.moe_tail_skip         = ov.moe_tail_skip.value_or(0);
         plan.src_tail_skip         = ov.moe_tail_skip.has_value() ? ov.src_tail_skip : SettingSource::Default;
@@ -1604,6 +1651,13 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     } else {
         plan.gfx12_native_wmma     = should_auto_gfx12_native_wmma(plan.ranks);
         plan.src_gfx12_native_wmma = SettingSource::Autopilot;
+    }
+    if (ov.gfx12_tiled_act.has_value()) {
+        plan.gfx12_tiled_act     = *ov.gfx12_tiled_act;
+        plan.src_gfx12_tiled_act = ov.src_gfx12_tiled_act;
+    } else {
+        plan.gfx12_tiled_act     = should_auto_gfx12_tiled_act(plan.ranks, plan.gfx12_native_wmma);
+        plan.src_gfx12_tiled_act = SettingSource::Autopilot;
     }
 
     // Apply tuned profile shard/expert weights if length matches world_size.
@@ -2856,6 +2910,8 @@ std::string format_autopilot_plan_text(const AutopilotPlan& plan) {
         << " (" << setting_source_name(plan.src_tp_q8_prefill_threshold) << ")"
         << " gfx12_native_wmma=" << (plan.gfx12_native_wmma ? "on" : "off")
         << " (" << setting_source_name(plan.src_gfx12_native_wmma) << ")"
+        << " gfx12_tiled_act=" << (plan.gfx12_tiled_act ? "on" : "off")
+        << " (" << setting_source_name(plan.src_gfx12_tiled_act) << ")"
         << " tuned_profile=" << (plan.tuned_profile_applied ? plan.tuned_profile_key : "none") << "\n";
     for (const auto& n : plan.notes) {
         oss << "Note:         " << n << "\n";
@@ -2930,6 +2986,8 @@ std::string format_autopilot_plan_json(const AutopilotPlan& plan) {
     j["tp_q8_prefill_threshold_source"] = std::string(setting_source_name(plan.src_tp_q8_prefill_threshold));
     j["gfx12_native_wmma"]              = plan.gfx12_native_wmma;
     j["gfx12_native_wmma_source"]       = std::string(setting_source_name(plan.src_gfx12_native_wmma));
+    j["gfx12_tiled_act"]                = plan.gfx12_tiled_act;
+    j["gfx12_tiled_act_source"]         = std::string(setting_source_name(plan.src_gfx12_tiled_act));
     j["tuned_profile_applied"] = plan.tuned_profile_applied;
     j["tuned_profile_key"]     = plan.tuned_profile_key;
     j["moe_tail_skip"]       = plan.moe_tail_skip;

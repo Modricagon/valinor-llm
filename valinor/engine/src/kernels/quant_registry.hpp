@@ -188,7 +188,8 @@ struct QuantKernelOps {
     uint8_t* x_fp8,
     float* sx_tok,
     uint32_t T,
-    uint32_t K);
+    uint32_t K,
+    bool tiled_layout = false);
 
 [[nodiscard]] core::Status hip_preload_splitk_reduce_module(const runtime::HipStream& stream);
 

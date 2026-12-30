@@ -547,6 +547,271 @@ __global__ void k_quantize_act_fp8_tok(
 #endif
 }
 
+// WP 1D.2: Contiguous-tiled FP16 -> OCP FP8 E4M3FN per-token quantizer (gfx12).
+// Layout: [T_pad / 128, K / 32, 128, 32] (each 4 KiB tile is 128 tokens x 32 K-cols contiguous).
+//   - 1 Wave32 per token (8 tokens per 256-thread CTA, grid = T_pad / 8)
+//   - Pure __shfl_xor wave amax reduction (0 LDS barriers for amax)
+//   - Double-buffered bank-conflict-free LDS transpose s_fp8[2][8][36] (4.5 KiB)
+//     emitting 1 contiguous 256 B wave store per superblock with branchless tail zero-padding!
+template <uint32_t kMaxChunks256, uint32_t kMinBlocks>
+__launch_bounds__(256, kMinBlocks)
+__global__ void k_quantize_act_fp8_tok_tiled_reg(
+    const _Float16* __restrict__ X,
+    uint8_t* __restrict__ x_fp8,
+    float* __restrict__ sx_tok,
+    uint32_t T,
+    uint32_t K) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t wid      = tid >> 5u;
+    const uint32_t lane     = tid & 31u;
+    const uint32_t t        = (blockIdx.x << 3u) + wid;
+    const bool     valid_t  = (t < T);
+    const uint32_t n_chunks = K >> 8u;
+    const uint32_t total_sb = n_chunks << 3u;
+
+    uint4 cache[kMaxChunks256];
+    float amax = 0.0f;
+
+    if (valid_t) {
+        const auto* row_u4 = reinterpret_cast<const uint4*>(X + static_cast<size_t>(t) * K);
+        #pragma unroll
+        for (uint32_t it = 0u; it < kMaxChunks256; ++it) {
+            if (it < n_chunks) {
+                const uint4 raw = row_u4[(it << 5u) + lane];
+                cache[it]       = raw;
+                _Float16 h[8];
+                __builtin_memcpy(h, &raw, 16u);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    amax = fmaxf(amax, fabsf(static_cast<float>(h[j])));
+                }
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, d, 32));
+        }
+        if (lane == 0u) {
+            sx_tok[t] = (amax > 1e-30f) ? (amax * (1.0f / 240.0f)) : 0.0f;
+        }
+    }
+
+    const float    inv_s      = (valid_t && amax > 1e-30f) ? (240.0f / amax) : 0.0f;
+    const uint32_t t_blk      = blockIdx.x >> 4u;
+    const uint32_t t_loc_base = (blockIdx.x & 15u) << 3u;
+    uint8_t* const x_blk_base = x_fp8
+                              + static_cast<size_t>(t_blk) * total_sb * 4096ull
+                              + static_cast<size_t>(t_loc_base) * 32ull;
+
+    __shared__ uint2 s_fp8[2][8][36];
+    const uint32_t tok_in_cta = lane >> 2u;
+    const uint32_t r_col      = (wid << 2u) | (lane & 3u);
+
+    #pragma unroll
+    for (uint32_t it = 0u; it < kMaxChunks256; ++it) {
+        if (it < n_chunks) {
+            const uint32_t buf    = it & 1u;
+            uint2          packed = make_uint2(0u, 0u);
+            if (valid_t) {
+                _Float16 h[8];
+                __builtin_memcpy(h, &cache[it], 16u);
+                uint32_t p0 = 0u;
+                uint32_t p1 = 0u;
+                p0 = device::cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(h[0]) * inv_s, static_cast<float>(h[1]) * inv_s, p0);
+                p0 = device::cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(h[2]) * inv_s, static_cast<float>(h[3]) * inv_s, p0);
+                p1 = device::cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(h[4]) * inv_s, static_cast<float>(h[5]) * inv_s, p1);
+                p1 = device::cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(h[6]) * inv_s, static_cast<float>(h[7]) * inv_s, p1);
+                packed = make_uint2(p0, p1);
+            }
+            s_fp8[buf][wid][lane] = packed;
+            device::lds_barrier();
+            const uint2    v      = s_fp8[buf][tok_in_cta][r_col];
+            const uint32_t sb_abs = (it << 3u) + wid;
+            reinterpret_cast<uint2*>(x_blk_base + static_cast<size_t>(sb_abs) * 4096ull)[lane] = v;
+        }
+    }
+#else
+    (void)X; (void)x_fp8; (void)sx_tok; (void)T; (void)K;
+#endif
+}
+
+// Single-pass register-cached tiled quantizer for medium-to-large K (4096 < K <= 20480,
+// e.g. K=5120/6144/6656/8192/14336/16384/19968 W_down): avoids 2nd DRAM read of X (> 64 MiB MALL)
+// while keeping VGPR usage <= 64 (0 spills) and high WGP occupancy so concurrent tokens write-combine
+// inside L2 into contiguous 4 KiB (t_blk, sb_abs) tiles.
+template <uint32_t kIters, uint32_t kMinBlocks>
+__launch_bounds__(256, kMinBlocks)
+__global__ void k_quantize_act_fp8_tok_tiled_1tok(
+    const _Float16* __restrict__ X,
+    uint8_t* __restrict__ x_fp8,
+    float* __restrict__ sx_tok,
+    uint32_t T,
+    uint32_t K) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    const uint32_t t         = blockIdx.x;
+    const uint32_t tid       = threadIdx.x;
+    const uint32_t k8        = K >> 3u;
+    const uint32_t total_sb  = K >> 5u;
+    const uint32_t t_blk     = t >> 7u;
+    const uint32_t t_loc     = t & 127u;
+    uint8_t* const x_row_blk = x_fp8
+                             + static_cast<size_t>(t_blk) * total_sb * 4096ull
+                             + static_cast<size_t>(t_loc) * 32ull;
+
+    if (t >= T) {
+        #pragma unroll
+        for (uint32_t it = 0u; it < kIters; ++it) {
+            const uint32_t i = tid + it * 256u;
+            if (i < k8) {
+                const uint32_t sb_abs = i >> 2u;
+                const uint32_t w8     = i & 3u;
+                *reinterpret_cast<uint2*>(x_row_blk + static_cast<size_t>(sb_abs) * 4096ull + w8 * 8u) =
+                    make_uint2(0u, 0u);
+            }
+        }
+        return;
+    }
+
+    const auto* row_u4 = reinterpret_cast<const uint4*>(X + static_cast<size_t>(t) * K);
+    uint4 cache[kIters];
+    float amax = 0.0f;
+
+    #pragma unroll
+    for (uint32_t it = 0u; it < kIters; ++it) {
+        const uint32_t i = tid + it * 256u;
+        if (i < k8) {
+            const uint4 raw = row_u4[i];
+            cache[it]       = raw;
+            _Float16 h[8];
+            __builtin_memcpy(h, &raw, 16u);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                amax = fmaxf(amax, fabsf(static_cast<float>(h[j])));
+            }
+        }
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, d, 32));
+    }
+    __shared__ float s_max[8];
+    if ((tid & 31u) == 0u) {
+        s_max[tid >> 5u] = amax;
+    }
+    device::lds_barrier();
+    if (tid == 0u) {
+        float m = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            m = fmaxf(m, s_max[w]);
+        }
+        s_max[0]  = m;
+        sx_tok[t] = (m > 1e-30f) ? (m * (1.0f / 240.0f)) : 0.0f;
+    }
+    device::lds_barrier();
+
+    const float m     = s_max[0];
+    const float inv_s = (m > 1e-30f) ? (240.0f / m) : 0.0f;
+
+    #pragma unroll
+    for (uint32_t it = 0u; it < kIters; ++it) {
+        const uint32_t i = tid + it * 256u;
+        if (i < k8) {
+            _Float16 h[8];
+            __builtin_memcpy(h, &cache[it], 16u);
+            uint32_t p0 = 0u;
+            uint32_t p1 = 0u;
+            p0 = device::cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(h[0]) * inv_s, static_cast<float>(h[1]) * inv_s, p0);
+            p0 = device::cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(h[2]) * inv_s, static_cast<float>(h[3]) * inv_s, p0);
+            p1 = device::cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(h[4]) * inv_s, static_cast<float>(h[5]) * inv_s, p1);
+            p1 = device::cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(h[6]) * inv_s, static_cast<float>(h[7]) * inv_s, p1);
+            const uint32_t sb_abs = i >> 2u;
+            const uint32_t w8     = i & 3u;
+            *reinterpret_cast<uint2*>(x_row_blk + static_cast<size_t>(sb_abs) * 4096ull + w8 * 8u) =
+                make_uint2(p0, p1);
+        }
+    }
+#else
+    (void)X; (void)x_fp8; (void)sx_tok; (void)T; (void)K;
+#endif
+}
+
+// Two-pass zero-spill contiguous-tiled quantizer for ultra-wide K > 20480.
+__launch_bounds__(256, 4)
+__global__ void k_quantize_act_fp8_tok_tiled(
+    const _Float16* __restrict__ X,
+    uint8_t* __restrict__ x_fp8,
+    float* __restrict__ sx_tok,
+    uint32_t T,
+    uint32_t K) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t wid      = tid >> 5u;
+    const uint32_t lane     = tid & 31u;
+    const uint32_t t        = (blockIdx.x << 3u) + wid;
+    const bool     valid_t  = (t < T);
+    const uint32_t n_chunks = K >> 8u;
+    const uint32_t total_sb = n_chunks << 3u;
+    const auto*    row_u4   = valid_t ? reinterpret_cast<const uint4*>(X + static_cast<size_t>(t) * K) : nullptr;
+
+    float amax = 0.0f;
+    if (valid_t) {
+        for (uint32_t it = 0u; it < n_chunks; ++it) {
+            const uint4 raw = row_u4[(it << 5u) + lane];
+            _Float16 h[8];
+            __builtin_memcpy(h, &raw, 16u);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                amax = fmaxf(amax, fabsf(static_cast<float>(h[j])));
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, d, 32));
+        }
+        if (lane == 0u) {
+            sx_tok[t] = (amax > 1e-30f) ? (amax * (1.0f / 240.0f)) : 0.0f;
+        }
+    }
+
+    const float    inv_s      = (valid_t && amax > 1e-30f) ? (240.0f / amax) : 0.0f;
+    const uint32_t t_blk      = blockIdx.x >> 4u;
+    const uint32_t t_loc_base = (blockIdx.x & 15u) << 3u;
+    uint8_t* const x_blk_base = x_fp8
+                              + static_cast<size_t>(t_blk) * total_sb * 4096ull
+                              + static_cast<size_t>(t_loc_base) * 32ull;
+
+    __shared__ uint2 s_fp8[2][8][36];
+    const uint32_t tok_in_cta = lane >> 2u;
+    const uint32_t r_col      = (wid << 2u) | (lane & 3u);
+
+    for (uint32_t it = 0u; it < n_chunks; ++it) {
+        const uint32_t buf    = it & 1u;
+        uint2          packed = make_uint2(0u, 0u);
+        if (valid_t) {
+            const uint4 raw = row_u4[(it << 5u) + lane];
+            _Float16 h[8];
+            __builtin_memcpy(h, &raw, 16u);
+            uint32_t p0 = 0u;
+            uint32_t p1 = 0u;
+            p0 = device::cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(h[0]) * inv_s, static_cast<float>(h[1]) * inv_s, p0);
+            p0 = device::cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(h[2]) * inv_s, static_cast<float>(h[3]) * inv_s, p0);
+            p1 = device::cvt_pk_fp8_f32_gfx12<false>(static_cast<float>(h[4]) * inv_s, static_cast<float>(h[5]) * inv_s, p1);
+            p1 = device::cvt_pk_fp8_f32_gfx12<true>(static_cast<float>(h[6]) * inv_s, static_cast<float>(h[7]) * inv_s, p1);
+            packed = make_uint2(p0, p1);
+        }
+        s_fp8[buf][wid][lane] = packed;
+        device::lds_barrier();
+        const uint2    v      = s_fp8[buf][tok_in_cta][r_col];
+        const uint32_t sb_abs = (it << 3u) + wid;
+        reinterpret_cast<uint2*>(x_blk_base + static_cast<size_t>(sb_abs) * 4096ull)[lane] = v;
+    }
+#else
+    (void)X; (void)x_fp8; (void)sx_tok; (void)T; (void)K;
+#endif
+}
+
 } // namespace
 
 core::Status launch_quantize_act_fp8_tok(
@@ -555,10 +820,87 @@ core::Status launch_quantize_act_fp8_tok(
     uint8_t* x_fp8,
     float* sx_tok,
     uint32_t T,
-    uint32_t K) {
+    uint32_t K,
+    bool tiled_layout) {
+    if (T == 0u) {
+        return core::Status::Ok();
+    }
     auto guard = runtime::HipDeviceGuard::make(stream.device_id());
     if (!guard.ok()) {
         return guard.status();
+    }
+    if (tiled_layout) {
+        if (K == 0u || (K & 255u) != 0u) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "launch_quantize_act_fp8_tok: tiled layout requires K > 0 and K % 256 == 0");
+        }
+        const uint32_t t_pad    = gfx12_act_fp8_padded_tokens(T);
+        const uint32_t grid     = t_pad >> 3u;
+        const uint32_t n_chunks = K >> 8u;
+        const uint32_t k8       = K >> 3u;
+        if (n_chunks <= 8u) {
+            hipLaunchKernelGGL(
+                (k_quantize_act_fp8_tok_tiled_reg<8u, 4u>),
+                dim3(grid),
+                dim3(256u),
+                0,
+                stream.native_handle(),
+                static_cast<const _Float16*>(x_f16),
+                x_fp8,
+                sx_tok,
+                T,
+                K);
+        } else if (n_chunks <= 16u) {
+            hipLaunchKernelGGL(
+                (k_quantize_act_fp8_tok_tiled_reg<16u, 2u>),
+                dim3(grid),
+                dim3(256u),
+                0,
+                stream.native_handle(),
+                static_cast<const _Float16*>(x_f16),
+                x_fp8,
+                sx_tok,
+                T,
+                K);
+        } else if (k8 <= 1024u) {
+            hipLaunchKernelGGL(
+                (k_quantize_act_fp8_tok_tiled_1tok<4u, 4u>),
+                dim3(t_pad),
+                dim3(256u),
+                0,
+                stream.native_handle(),
+                static_cast<const _Float16*>(x_f16),
+                x_fp8,
+                sx_tok,
+                T,
+                K);
+        } else if (k8 <= 2560u) {
+            hipLaunchKernelGGL(
+                (k_quantize_act_fp8_tok_tiled_1tok<10u, 2u>),
+                dim3(t_pad),
+                dim3(256u),
+                0,
+                stream.native_handle(),
+                static_cast<const _Float16*>(x_f16),
+                x_fp8,
+                sx_tok,
+                T,
+                K);
+        } else {
+            hipLaunchKernelGGL(
+                k_quantize_act_fp8_tok_tiled,
+                dim3(grid),
+                dim3(256u),
+                0,
+                stream.native_handle(),
+                static_cast<const _Float16*>(x_f16),
+                x_fp8,
+                sx_tok,
+                T,
+                K);
+        }
+        return check_err("k_quantize_act_fp8_tok_tiled");
     }
     const uint32_t k8 = K >> 3u;
     if (k8 <= 512u) {

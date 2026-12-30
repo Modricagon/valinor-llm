@@ -1364,25 +1364,50 @@ TEST_CASE("QuantRepack & GemmDispatch: error validation, split-K selection, and 
 }
 
 TEST_CASE("QuantRepack & GEMM: gfx12 native FP8 prefill scale estimator, scratch sizing & kill switch") {
-    // 1. gfx12_act_fp8_required_bytes & gfx12_act_fp8_sx_offset (in-place h_norm_f16 fit invariant)
+    // 1. gfx12_act_fp8_padded_tokens, gfx12_act_fp8_required_bytes & gfx12_act_fp8_sx_offset (WP 1D.2 T_pad bounds)
+    CHECK(gfx12_act_fp8_padded_tokens(0u) == 0u);
+    CHECK(gfx12_act_fp8_padded_tokens(1u) == 128u);
+    CHECK(gfx12_act_fp8_padded_tokens(127u) == 128u);
+    CHECK(gfx12_act_fp8_padded_tokens(128u) == 128u);
+    CHECK(gfx12_act_fp8_padded_tokens(129u) == 256u);
+    CHECK(gfx12_act_fp8_padded_tokens(1656u) == 1664u);
+    CHECK(gfx12_act_fp8_padded_tokens(2048u) == 2048u);
     CHECK(gfx12_act_fp8_required_bytes(0u, 6656u) == 0u);
     CHECK(gfx12_act_fp8_required_bytes(128u, 0u) == 0u);
     CHECK(gfx12_act_fp8_sx_offset(0u, 6656u) == 0u);
     CHECK(gfx12_act_fp8_sx_offset(128u, 0u) == 0u);
     CHECK(gfx12_act_fp8_sx_offset(128u, 256u) == align_up_256(128ull * 256ull));
+    CHECK(gfx12_act_fp8_sx_offset(129u, 512u) == align_up_256(256ull * 512ull));
+    CHECK(gfx12_act_fp8_sx_offset(1656u, 6656u) == align_up_256(1664ull * 6656ull));
     CHECK(gfx12_act_fp8_sx_offset(2048u, 6656u) == align_up_256(2048ull * 6656ull));
     CHECK(gfx12_act_fp8_required_bytes(128u, 256u) == align_up_256(128ull * 256ull) + align_up_256(128ull * 4ull));
+    CHECK(gfx12_act_fp8_required_bytes(1656u, 6656u) == align_up_256(1664ull * 6656ull) + align_up_256(1656ull * 4ull));
     CHECK(gfx12_act_fp8_required_bytes(2048u, 6656u) == align_up_256(2048ull * 6656ull) + align_up_256(2048ull * 4ull));
     for (uint32_t T : {128u, 148u, 256u, 1656u, 2048u}) {
         for (uint32_t K : {256u, 4096u, 6656u, 8192u}) {
+            const size_t t_pad   = gfx12_act_fp8_padded_tokens(T);
             const size_t sx_off  = gfx12_act_fp8_sx_offset(T, K);
             const size_t req_b   = gfx12_act_fp8_required_bytes(T, K);
             const size_t hnorm_b = static_cast<size_t>(T) * K * sizeof(uint16_t);
             CHECK((sx_off & 255u) == 0u);
-            CHECK(sx_off >= static_cast<size_t>(T) * K);
+            CHECK(sx_off >= t_pad * K);
             CHECK(req_b >= sx_off + static_cast<size_t>(T) * sizeof(float));
             CHECK(req_b <= hnorm_b); // Guarantees fused k_m_turn FP8 output fits inside h_norm_f16!
         }
+    }
+    // Verify ScopedGfx12TiledAct RAII toggle & restoration
+    {
+        const bool orig_tiled = is_gfx12_tiled_act_enabled();
+        {
+            ScopedGfx12TiledAct g_on(true);
+            CHECK(is_gfx12_tiled_act_enabled());
+            {
+                ScopedGfx12TiledAct g_off(false);
+                CHECK_FALSE(is_gfx12_tiled_act_enabled());
+            }
+            CHECK(is_gfx12_tiled_act_enabled());
+        }
+        CHECK(is_gfx12_tiled_act_enabled() == orig_tiled);
     }
     CHECK_FALSE(is_gfx12_device(-1));
     CHECK_FALSE(is_gfx12_device(64));

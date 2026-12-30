@@ -92,6 +92,7 @@ struct CliOptions {
     std::optional<uint32_t> tp_q8_prefill_threshold;
     std::optional<core::TpDraftShardMode> tp_draft_shard_mode;
     std::optional<core::Gfx12NativeWmmaMode> gfx12_native_wmma_mode;
+    std::optional<core::Gfx12TiledActMode> gfx12_tiled_act_mode;
     std::vector<double>   shard_weights;
     std::vector<int32_t>  prompt_ids;
     std::string           prompt_text;
@@ -148,10 +149,12 @@ struct CliOptions {
     std::filesystem::path   auto_tune_dir;
     std::filesystem::path   auto_tune_json_path;
 
-    // WP-H3 / WP-H4 / Quant-Slice bench flags
+    // WP-H3 / WP-H4 / Quant-Slice / WP 1D.1 Shape-Aliasing bench flags
     bool                    run_bench_quants       = false;
     bool                    bench_quants_enforce   = false;
     std::filesystem::path   bench_quants_json_path;
+    bool                    run_bench_shapes       = false;
+    std::filesystem::path   bench_shapes_json_path;
     bool                    run_bench_long_ctx     = false;
     std::filesystem::path   bench_long_ctx_json_path;
     bool                    run_bench_slice        = false;
@@ -208,6 +211,8 @@ void print_usage() {
         << "  --no-tp-draft-shard        Disable TP drafter sharding (Rank-0-only kill switch)\n"
         << "  --gfx12-native-wmma <m>    RDNA 4 (gfx12) native FP8 WMMA prefill: auto | on | off (default: auto)\n"
         << "  --no-gfx12-native-wmma     Disable gfx12 native WMMA prefill (FP16-unpack kill switch)\n"
+        << "  --gfx12-tiled-act <m>      RDNA 4 (gfx12) contiguous-tiled x_fp8 prefill: auto | on | off (default: auto)\n"
+        << "  --no-gfx12-tiled-act       Disable gfx12 tiled x_fp8 activation layout (row-major kill switch)\n"
         << "  --tp-q8-prefill-threshold <T> Token threshold for Q8 prefill AllReduce (default: 64, 0=off)\n"
         << "  --shard-weights <csv>      Calibrated asymmetric TP weights (e.g. 0.6,0.4)\n"
         << "  --prompt-ids <csv>         Comma-separated prompt token IDs (e.g. 1,2,3,4)\n"
@@ -251,6 +256,8 @@ void print_usage() {
         << "  --bench-quants             Run WP-H3 all-33-quant + mixed-quant GPU micro-roofline sweep (~15-20s)\n"
         << "  --bench-quants-json <path> Export --bench-quants report JSON\n"
         << "  --bench-quants-enforce     Exit 1 if --bench-quants Gates A/B/C fail\n"
+        << "  --bench-shapes             Run WP 1D.1 RDNA 4 stride-aliasing prefill shape sweep (T=2048)\n"
+        << "  --bench-shapes-json <path> Export --bench-shapes report JSON\n"
         << "  --bench-long-ctx           Run WP-H4 Tier-1 512->32K KV decode scaling probe\n"
         << "  --bench-long-ctx-json <p>  Export --bench-long-ctx report JSON\n"
         << "  --bench-slice              Run 2-layer quant-slice Rule A/B/C roofline probe (T=1, T=16, T=512)\n"
@@ -364,6 +371,17 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             opts.gfx12_native_wmma_mode = *m;
         } else if (arg == "--no-gfx12-native-wmma") {
             opts.gfx12_native_wmma_mode = core::Gfx12NativeWmmaMode::Off;
+        } else if (arg == "--gfx12-tiled-act") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto m = core::parse_gfx12_tiled_act_mode(*v);
+            if (!m.has_value()) {
+                err = "invalid --gfx12-tiled-act mode: " + std::string(*v) + " (expected auto|on|off)";
+                return false;
+            }
+            opts.gfx12_tiled_act_mode = *m;
+        } else if (arg == "--no-gfx12-tiled-act") {
+            opts.gfx12_tiled_act_mode = core::Gfx12TiledActMode::Off;
         } else if (arg == "--shard-weights") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -610,6 +628,13 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--bench-quants-enforce") {
             opts.run_bench_quants     = true;
             opts.bench_quants_enforce = true;
+        } else if (arg == "--bench-shapes") {
+            opts.run_bench_shapes = true;
+        } else if (arg == "--bench-shapes-json") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.run_bench_shapes       = true;
+            opts.bench_shapes_json_path = std::filesystem::path(*v);
         } else if (arg == "--bench-long-ctx") {
             opts.run_bench_long_ctx = true;
         } else if (arg == "--bench-long-ctx-json") {
@@ -1293,16 +1318,43 @@ int main(int argc, char** argv) {
         } else if (opts.dry_run_json) {
             std::cout << root.dump(2) << "\n";
         }
-        if (opts.model_path.empty() && !opts.run_bench_quants) {
+        if (opts.model_path.empty() && !opts.run_bench_quants && !opts.run_bench_shapes) {
             return 0;
         }
     }
 
+    auto resolve_bench_gfx12_wmma = [&]() -> bool {
+        core::RealEnvProvider env_b;
+        bool on = true;
+        if (auto vgw = env_b.get("VALINOR_GFX12_NATIVE_WMMA"); vgw.has_value()) {
+            if (auto m = core::parse_gfx12_native_wmma_mode(*vgw); m.has_value() && *m != core::Gfx12NativeWmmaMode::Auto) {
+                on = (*m == core::Gfx12NativeWmmaMode::On);
+            }
+        }
+        if (opts.gfx12_native_wmma_mode.has_value() && *opts.gfx12_native_wmma_mode != core::Gfx12NativeWmmaMode::Auto) {
+            on = (*opts.gfx12_native_wmma_mode == core::Gfx12NativeWmmaMode::On);
+        }
+        return on;
+    };
+    auto resolve_bench_gfx12_tiled = [&]() -> bool {
+        core::RealEnvProvider env_b;
+        bool on = true;
+        if (auto vta = env_b.get("VALINOR_GFX12_TILED_ACT"); vta.has_value()) {
+            if (auto m = core::parse_gfx12_tiled_act_mode(*vta); m.has_value() && *m != core::Gfx12TiledActMode::Auto) {
+                on = (*m == core::Gfx12TiledActMode::On);
+            }
+        }
+        if (opts.gfx12_tiled_act_mode.has_value() && *opts.gfx12_tiled_act_mode != core::Gfx12TiledActMode::Auto) {
+            on = (*opts.gfx12_tiled_act_mode == core::Gfx12TiledActMode::On);
+        }
+        return on;
+    };
+
     if (opts.run_bench_quants) {
         engine::bench::QuantBenchConfig qcfg{};
-        qcfg.l2_flush_mb   = opts.l2_flush_mb.value_or(128u);
-        qcfg.gfx12_wmma_on = !opts.gfx12_native_wmma_mode.has_value() ||
-                             (*opts.gfx12_native_wmma_mode != core::Gfx12NativeWmmaMode::Off);
+        qcfg.l2_flush_mb        = opts.l2_flush_mb.value_or(128u);
+        qcfg.gfx12_wmma_on      = resolve_bench_gfx12_wmma();
+        qcfg.gfx12_tiled_act_on = resolve_bench_gfx12_tiled();
         auto qres = engine::bench::run_quant_micro_roofline_bench(qcfg);
         if (!qres.ok()) {
             std::cerr << "[valinor-engine] --bench-quants failed: " << qres.status().to_string() << "\n";
@@ -1325,6 +1377,35 @@ int main(int argc, char** argv) {
         }
         if (opts.bench_quants_enforce && !qrep.gates.all_passed) {
             return 1;
+        }
+        if (opts.model_path.empty() && !opts.run_bench_shapes) {
+            return 0;
+        }
+    }
+
+    if (opts.run_bench_shapes) {
+        engine::bench::ShapeBenchConfig scfg{};
+        scfg.gfx12_wmma_on      = resolve_bench_gfx12_wmma();
+        scfg.gfx12_tiled_act_on = resolve_bench_gfx12_tiled();
+        auto sres = engine::bench::run_shape_aliasing_bench(scfg);
+        if (!sres.ok()) {
+            std::cerr << "[valinor-engine] --bench-shapes failed: " << sres.status().to_string() << "\n";
+            return 1;
+        }
+        const auto& srep = sres.value();
+        std::cout << engine::bench::format_shape_bench_text(srep);
+        if (!opts.bench_shapes_json_path.empty()) {
+            core::RealFileSystem io;
+            if (opts.bench_shapes_json_path.has_parent_path() && !opts.bench_shapes_json_path.parent_path().empty()) {
+                (void)io.create_directories(opts.bench_shapes_json_path.parent_path());
+            }
+            const std::string jtext = engine::bench::shape_bench_report_to_json(srep) + "\n";
+            if (auto st = io.write_all(
+                    opts.bench_shapes_json_path,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(jtext.data()), jtext.size())); !st.ok()) {
+                std::cerr << "[valinor-engine] failed writing --bench-shapes-json: " << st.to_string() << "\n";
+                return 1;
+            }
         }
         if (opts.model_path.empty()) {
             return 0;
@@ -1435,6 +1516,21 @@ int main(int argc, char** argv) {
                                          ? default_g12
                                          : (*opts.gfx12_native_wmma_mode == core::Gfx12NativeWmmaMode::On);
         }
+        // Resolve RDNA 4 (gfx12) contiguous-tiled x_fp8 activation layout (CLI > Env > Autopilot > arch auto)
+        const bool default_tiled = default_g12 && lcfg.gfx12_native_wmma;
+        lcfg.gfx12_tiled_act = default_tiled;
+        if (auto vta = env_q8.get("VALINOR_GFX12_TILED_ACT"); vta.has_value()) {
+            if (auto m = core::parse_gfx12_tiled_act_mode(*vta); m.has_value()) {
+                lcfg.gfx12_tiled_act = (*m == core::Gfx12TiledActMode::Auto)
+                                           ? default_tiled
+                                           : (*m == core::Gfx12TiledActMode::On);
+            }
+        }
+        if (opts.gfx12_tiled_act_mode.has_value()) {
+            lcfg.gfx12_tiled_act = (*opts.gfx12_tiled_act_mode == core::Gfx12TiledActMode::Auto)
+                                       ? default_tiled
+                                       : (*opts.gfx12_tiled_act_mode == core::Gfx12TiledActMode::On);
+        }
     }
 
     // Validate --bench-compare baseline JSON early (fail fast before 30B model load!)
@@ -1533,6 +1629,10 @@ int main(int argc, char** argv) {
                 if (!opts.gfx12_native_wmma_mode.has_value() ||
                     *opts.gfx12_native_wmma_mode == core::Gfx12NativeWmmaMode::Auto) {
                     lcfg.gfx12_native_wmma = plan.gfx12_native_wmma;
+                }
+                if (!opts.gfx12_tiled_act_mode.has_value() ||
+                    *opts.gfx12_tiled_act_mode == core::Gfx12TiledActMode::Auto) {
+                    lcfg.gfx12_tiled_act = plan.gfx12_tiled_act;
                 }
                 if (const auto orig_draft = opts.draft_path;
                     core::apply_autopilot_draft_decision(plan, opts.draft_path)) {

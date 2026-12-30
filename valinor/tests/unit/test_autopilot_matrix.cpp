@@ -458,6 +458,15 @@ void check_four_invariants(
         CHECK(plan.src_gfx12_native_wmma == in.overrides.src_gfx12_native_wmma);
     }
 
+    // 4a-bis. gfx12_tiled_act (WP 1D.2)
+    if (!in.overrides.gfx12_tiled_act.has_value()) {
+        CHECK(plan.src_gfx12_tiled_act == SettingSource::Autopilot);
+        CHECK(plan.gfx12_tiled_act == should_auto_gfx12_tiled_act(plan.ranks, plan.gfx12_native_wmma));
+    } else {
+        CHECK(plan.gfx12_tiled_act == *in.overrides.gfx12_tiled_act);
+        CHECK(plan.src_gfx12_tiled_act == in.overrides.src_gfx12_tiled_act);
+    }
+
     // 4b. tp_draft_shard
     if (!in.overrides.tp_draft_shard.has_value() && !plan.tuned_profile_applied) {
         CHECK(plan.src_tp_draft_shard == SettingSource::Autopilot);

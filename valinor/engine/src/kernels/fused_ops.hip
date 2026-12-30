@@ -264,7 +264,8 @@ __device__ __forceinline__ float4 read_delta_q8_f4(
 //   - kEmitFp8 == false: bit-identical decode/non-FP8 path (zero extra VGPRs/branches)
 //   - kEmitFp8 == true (gfx12): fuses per-token OCP FP8 E4M3FN quantization (bit-exact with FP16 round-trip!)
 //     directly out of VGPRs, eliminating both the h_norm_f16 DRAM write and standalone quantizer launch!
-template <bool kEmitFp8>
+//   - kTiledFp8 == true (WP 1D.2): emits [T_pad/128, H/32, 128, 32] contiguous tiles with tail zero-padding.
+template <bool kEmitFp8, bool kTiledFp8 = false>
 __launch_bounds__(kMTurnRegThreads)
 __global__ void k_m_turn_reg8k(
     float* __restrict__ residual_f32,
@@ -281,6 +282,7 @@ __global__ void k_m_turn_reg8k(
     const runtime::StepParams* __restrict__ step_params_dev,
     const uint64_t* __restrict__ wait_signal_dev,
     uint32_t wait_phase_id,
+    uint32_t T,
     uint32_t H,
     float rms_eps,
     uint32_t mturn_flags) {
@@ -288,7 +290,7 @@ __global__ void k_m_turn_reg8k(
         (void)residual_f32; (void)delta_f32; (void)delta_peer_f32; (void)delta_peer_f16;
         (void)post_norm_w_f32; (void)tap_out_f16; (void)tap_out_f32; (void)pre_norm_w_f32;
         (void)norm_out_f16; (void)x_fp8_out; (void)sx_tok_out; (void)step_params_dev;
-        (void)wait_signal_dev; (void)wait_phase_id; (void)H; (void)rms_eps; (void)mturn_flags;
+        (void)wait_signal_dev; (void)wait_phase_id; (void)T; (void)H; (void)rms_eps; (void)mturn_flags;
         return;
     } else {
         __shared__ float s_wave_post[kMTurnRegWaves];
@@ -298,9 +300,39 @@ __global__ void k_m_turn_reg8k(
             (void)x_fp8_out;
             (void)sx_tok_out;
         }
+        if constexpr (!(kEmitFp8 && kTiledFp8)) {
+            (void)T;
+        }
 
         const uint32_t t   = blockIdx.x;
         const uint32_t tid = threadIdx.x;
+
+        // WP 1D.2: Tail blocks [T, T_pad) zero-fill their disjoint tiled x_fp8 rows directly
+        // without touching residual/delta/sx_tok or waiting on TP peer signals.
+        if constexpr (kEmitFp8 && kTiledFp8) {
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__GFX12__)
+            if (t >= T) {
+                const uint32_t H4        = H >> 2u;
+                const uint32_t total_sb  = H >> 5u;
+                const uint32_t t_blk     = t >> 7u;
+                const uint32_t t_loc     = t & 127u;
+                uint8_t* const row_blk_0 = x_fp8_out
+                                         + static_cast<size_t>(t_blk) * total_sb * 4096ull
+                                         + static_cast<size_t>(t_loc) * 32ull;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t h4 = tid + k * kMTurnRegThreads;
+                    if (h4 < H4) {
+                        const uint32_t sb_abs  = h4 >> 3u;
+                        const uint32_t w_in_sb = h4 & 7u;
+                        *reinterpret_cast<uint32_t*>(
+                            row_blk_0 + static_cast<size_t>(sb_abs) * 4096ull + w_in_sb * 4u) = 0u;
+                    }
+                }
+                return;
+            }
+#endif
+        }
         if (wait_signal_dev != nullptr && step_params_dev != nullptr) {
             if (tid == 0u) {
                 const uint64_t target = (step_params_dev->step_seq << 12u) | static_cast<uint64_t>(wait_phase_id);
@@ -506,14 +538,35 @@ __global__ void k_m_turn_reg8k(
             if (tid == 0u) {
                 sx_tok_out[t] = (m > 1e-30f) ? (m * (1.0f / 240.0f)) : 0.0f;
             }
-            const float inv_s   = (m > 1e-30f) ? (240.0f / m) : 0.0f;
-            auto*       fp8_u32 = reinterpret_cast<uint32_t*>(x_fp8_out) + row_off4;
-            #pragma unroll
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                const uint32_t h4 = tid + k * kMTurnRegThreads;
-                if (h4 < H4) {
-                    const float4 hv = reg[k];
-                    fp8_u32[h4] = pack_f32x4_to_fp8x4_gfx12(hv.x, hv.y, hv.z, hv.w, inv_s);
+            const float inv_s = (m > 1e-30f) ? (240.0f / m) : 0.0f;
+            if constexpr (kTiledFp8) {
+                const uint32_t total_sb  = H >> 5u;
+                const uint32_t t_blk     = t >> 7u;
+                const uint32_t t_loc     = t & 127u;
+                uint8_t* const row_blk_0 = x_fp8_out
+                                         + static_cast<size_t>(t_blk) * total_sb * 4096ull
+                                         + static_cast<size_t>(t_loc) * 32ull;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t h4 = tid + k * kMTurnRegThreads;
+                    if (h4 < H4) {
+                        const float4   hv      = reg[k];
+                        const uint32_t sb_abs  = h4 >> 3u;
+                        const uint32_t w_in_sb = h4 & 7u;
+                        *reinterpret_cast<uint32_t*>(
+                            row_blk_0 + static_cast<size_t>(sb_abs) * 4096ull + w_in_sb * 4u) =
+                            pack_f32x4_to_fp8x4_gfx12(hv.x, hv.y, hv.z, hv.w, inv_s);
+                    }
+                }
+            } else {
+                auto* fp8_u32 = reinterpret_cast<uint32_t*>(x_fp8_out) + row_off4;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t h4 = tid + k * kMTurnRegThreads;
+                    if (h4 < H4) {
+                        const float4 hv = reg[k];
+                        fp8_u32[h4] = pack_f32x4_to_fp8x4_gfx12(hv.x, hv.y, hv.z, hv.w, inv_s);
+                    }
                 }
             }
 #endif
@@ -2087,8 +2140,42 @@ core::Status hip_launch_m_turn(
                 core::ErrorCode::UnsupportedHardware,
                 "launch_m_turn: fused FP8 output requires RDNA4 (gfx12) GPU");
         }
+        const bool tiled_fp8 = is_gfx12_tiled_act_enabled();
+        if (tiled_fp8) {
+            if ((params.H & 31u) != 0u) {
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    "launch_m_turn: tiled FP8 output requires H % 32 == 0");
+            }
+            const uint32_t t_pad = gfx12_act_fp8_padded_tokens(params.T);
+            hipLaunchKernelGGL(
+                (k_m_turn_reg8k<true, true>),
+                dim3(t_pad, 1u, 1u),
+                dim3(kMTurnRegThreads, 1u, 1u),
+                0,
+                stream.native_handle(),
+                params.residual_f32,
+                params.delta_f32,
+                params.delta_peer_f32,
+                static_cast<const uint16_t*>(params.delta_peer_f16),
+                params.post_norm_w_f32,
+                static_cast<uint16_t*>(params.tap_out_f16),
+                params.tap_out_f32,
+                params.pre_norm_w_f32,
+                static_cast<uint16_t*>(params.norm_out_f16),
+                params.x_fp8_out,
+                params.sx_tok_out,
+                params.step_params_dev,
+                params.wait_signal_dev,
+                params.wait_phase_id,
+                params.T,
+                params.H,
+                params.rms_eps,
+                mturn_flags);
+            return check_hip_launch("k_m_turn_reg8k<true, true>");
+        }
         hipLaunchKernelGGL(
-            (k_m_turn_reg8k<true>),
+            (k_m_turn_reg8k<true, false>),
             dim3(params.T, 1u, 1u),
             dim3(kMTurnRegThreads, 1u, 1u),
             0,
@@ -2107,15 +2194,16 @@ core::Status hip_launch_m_turn(
             params.step_params_dev,
             params.wait_signal_dev,
             params.wait_phase_id,
+            params.T,
             params.H,
             params.rms_eps,
             mturn_flags);
-        return check_hip_launch("k_m_turn_reg8k<true>");
+        return check_hip_launch("k_m_turn_reg8k<true, false>");
     }
 
     if (can_fast_reg8k) {
         hipLaunchKernelGGL(
-            (k_m_turn_reg8k<false>),
+            (k_m_turn_reg8k<false, false>),
             dim3(params.T, 1u, 1u),
             dim3(kMTurnRegThreads, 1u, 1u),
             0,
@@ -2134,6 +2222,7 @@ core::Status hip_launch_m_turn(
             params.step_params_dev,
             params.wait_signal_dev,
             params.wait_phase_id,
+            params.T,
             params.H,
             params.rms_eps,
             mturn_flags);

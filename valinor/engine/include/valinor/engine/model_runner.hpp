@@ -115,6 +115,7 @@ struct EngineLoadConfig {
     uint32_t              spec_prefill_evict_tokens  = 0u;    // >0: evict drafter DynamicLease during prefills >= N tokens
     uint32_t              tp_q8_prefill_threshold    = 64u;   // >=N tokens uses symmetric Q8 prefill AllReduce (0 = disabled)
     bool                  gfx12_native_wmma          = false; // RDNA 4 (gfx12) native OCP FP8 WMMA prefill fast path (T >= 128)
+    bool                  gfx12_tiled_act            = false; // RDNA 4 (gfx12) contiguous-tiled x_fp8 activation layout (WP 1D.2)
 };
 
 struct ImageEmbeddingSpan {

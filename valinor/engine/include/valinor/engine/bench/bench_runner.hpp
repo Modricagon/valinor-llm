@@ -271,6 +271,7 @@ struct QuantBenchConfig {
     uint32_t prefill_iters  = 5u;
     uint32_t l2_flush_mb    = 128u;   // 0 => skip MALL/L2 flush between decode iters
     bool     gfx12_wmma_on  = true;
+    bool     gfx12_tiled_act_on = true;
 };
 
 struct QuantShapeTiming {
@@ -483,5 +484,75 @@ void apply_slice_calibrated_bw(SliceBenchReport& report, double calibrated_read_
 [[nodiscard]] core::Result<SliceBenchReport> run_slice_benchmark(
     IModelRunner& runner,
     const SliceBenchConfig& cfg = {});
+
+// ---------------------------------------------------------------------------
+// WP 1D.1 RDNA 4 Stride-Aliasing Microbenchmark & Roofline Diagnostic (--bench-shapes)
+// ---------------------------------------------------------------------------
+enum class ShapeBenchOp : uint8_t {
+    Gemm   = 0, // Y[T, N] = X[T, K] * W[N, K]^T       (FLOPs = 2 * T * N * K)
+    SwiGlu = 1, // Y[T, N] = SwiGLU(X[T, K], Wg, Wu)   (FLOPs = 4 * T * N * K)
+    Qkvg   = 2, // Q/K/V/G = X[T, K] * [Wq,Wk,Wv,Wg]^T (FLOPs = 2 * T * sum(rows) * K)
+};
+
+[[nodiscard]] std::string_view shape_bench_op_name(ShapeBenchOp op) noexcept;
+
+struct ShapeBenchSpec {
+    std::string  name;
+    ShapeBenchOp op           = ShapeBenchOp::Gemm;
+    uint32_t     n            = 4096u;
+    uint32_t     k            = 4096u;
+    uint32_t     qkvg_rows[4] = {0u, 0u, 0u, 0u};
+};
+
+struct ShapeBenchConfig {
+    int                         device_id          = -1; // < 0 => preferred discrete Wave32 GPU
+    uint32_t                    prefill_t          = 2048u;
+    uint32_t                    warmup_iters       = 3u;
+    uint32_t                    measure_iters      = 7u;
+    bool                        gfx12_wmma_on      = true;
+    bool                        gfx12_tiled_act_on = true;
+    std::vector<ShapeBenchSpec> shapes; // empty => default_shape_aliasing_specs()
+};
+
+struct ShapeBenchCell {
+    std::string shape_name;
+    std::string op_name;
+    std::string quant_name;
+    uint32_t    t            = 2048u;
+    uint32_t    n            = 0u;
+    uint32_t    k            = 0u;
+    uint32_t    tile_bytes   = 0u;
+    bool        tile_pow2    = false;
+    bool        k_pow2       = false;
+    uint64_t    weight_bytes = 0u;
+    double      elapsed_ms   = 0.0;
+    double      tflops       = 0.0;
+    double      peak_pct     = 0.0;
+};
+
+struct ShapeBenchReport {
+    std::string                 gpu_name;
+    std::string                 gcn_arch_name;
+    uint32_t                    wgp_count         = 0u; // hipDeviceProp_t::multiProcessorCount on RDNA (1 WGP = 2 CUs)
+    uint32_t                    cu_count          = 0u; // Physical CUs (2 * wgp_count on RDNA)
+    double                      clock_mhz         = 0.0;
+    double                      wmma_peak_tflops  = 0.0;
+    bool                        gfx12_native_wmma = false;
+    bool                        gfx12_tiled_act   = false;
+    uint32_t                    prefill_t         = 2048u;
+    double                      wall_ms           = 0.0;
+    std::vector<ShapeBenchCell> cells;
+};
+
+[[nodiscard]] std::vector<ShapeBenchSpec> default_shape_aliasing_specs();
+[[nodiscard]] double compute_wmma_peak_tflops(
+    uint32_t wgp_count,
+    double clock_mhz,
+    bool is_gfx12,
+    bool fp8_wmma_active) noexcept;
+[[nodiscard]] std::string format_shape_bench_text(const ShapeBenchReport& report);
+[[nodiscard]] std::string shape_bench_report_to_json(const ShapeBenchReport& report);
+[[nodiscard]] core::Result<ShapeBenchReport> run_shape_aliasing_bench(
+    const ShapeBenchConfig& cfg = {});
 
 } // namespace valinor::engine::bench

@@ -231,10 +231,13 @@ DensePrefillSlabLayout compute_dense_prefill_slab_layout(
     const uint64_t ffn_b  = up256(T * FFN * sizeof(uint16_t));
     const uint64_t sub_b  = up256(T * H * sizeof(float));
 
+    // WP 1D.2: Contiguous-tiled gfx12 x_fp8 uses T_pad = align_up_128(T) for T >= 128
+    // (0 extra bytes whenever max_batch_tokens is a multiple of 128 such as 512 / 2048!).
+    const uint64_t T_fp8         = (T >= 128ull) ? ((T + 127ull) & ~127ull) : T;
     const uint64_t scale_b       = up256(T * sizeof(float));
-    const uint64_t wdown_fp8_b   = up256(T * FFN) + scale_b;
-    const uint64_t swiglu_fp8_b  = up256(T * H) + scale_b;
-    const uint64_t attn_fp8_b    = up256(T * std::max<uint64_t>(H, Q)) + scale_b;
+    const uint64_t wdown_fp8_b   = up256(T_fp8 * FFN) + scale_b;
+    const uint64_t swiglu_fp8_b  = up256(T_fp8 * H) + scale_b;
+    const uint64_t attn_fp8_b    = up256(T_fp8 * std::max<uint64_t>(H, Q)) + scale_b;
 
     DensePrefillSlabLayout lo{};
     uint64_t cur = 0ull;

@@ -25,6 +25,7 @@ uint64_t align_up_256_size(uint64_t bytes) noexcept {
 }
 
 std::atomic<bool> g_gfx12_native_wmma_enabled{false};
+std::atomic<bool> g_gfx12_tiled_act_enabled{false};
 
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
 bool is_device_gfx12(int dev_id) noexcept {
@@ -95,10 +96,11 @@ core::Status prepare_gfx12_act_fp8(
     uint8_t*& out_x_fp8,
     float*& out_sx_tok) {
     auto* base       = static_cast<uint8_t*>(scratch);
-    const size_t x_b = static_cast<size_t>(align_up_256_size(static_cast<uint64_t>(T) * K));
+    const size_t x_b = gfx12_act_fp8_sx_offset(T, K);
     out_x_fp8        = base;
     out_sx_tok       = reinterpret_cast<float*>(base + x_b);
-    return detail::launch_quantize_act_fp8_tok(stream, x_f16, out_x_fp8, out_sx_tok, T, K);
+    return detail::launch_quantize_act_fp8_tok(
+        stream, x_f16, out_x_fp8, out_sx_tok, T, K, is_gfx12_tiled_act_enabled());
 }
 #endif
 
@@ -466,14 +468,16 @@ size_t gfx12_act_fp8_sx_offset(uint32_t T, uint32_t K) noexcept {
     if (T == 0u || K == 0u) {
         return 0u;
     }
-    return static_cast<size_t>(align_up_256_size(static_cast<uint64_t>(T) * K));
+    const uint64_t t_pad = static_cast<uint64_t>(gfx12_act_fp8_padded_tokens(T));
+    return static_cast<size_t>(align_up_256_size(t_pad * K));
 }
 
 size_t gfx12_act_fp8_required_bytes(uint32_t T, uint32_t K) noexcept {
     if (T == 0u || K == 0u) {
         return 0u;
     }
-    const uint64_t x_bytes  = align_up_256_size(static_cast<uint64_t>(T) * K);
+    const uint64_t t_pad    = static_cast<uint64_t>(gfx12_act_fp8_padded_tokens(T));
+    const uint64_t x_bytes  = align_up_256_size(t_pad * K);
     const uint64_t sx_bytes = align_up_256_size(static_cast<uint64_t>(T) * sizeof(float));
     return static_cast<size_t>(x_bytes + sx_bytes);
 }
@@ -514,6 +518,14 @@ void set_gfx12_native_wmma_enabled(bool enabled) noexcept {
 
 bool is_gfx12_native_wmma_enabled() noexcept {
     return g_gfx12_native_wmma_enabled.load(std::memory_order_acquire);
+}
+
+void set_gfx12_tiled_act_enabled(bool enabled) noexcept {
+    g_gfx12_tiled_act_enabled.store(enabled, std::memory_order_release);
+}
+
+bool is_gfx12_tiled_act_enabled() noexcept {
+    return g_gfx12_tiled_act_enabled.load(std::memory_order_acquire);
 }
 
 core::Status gemm_f16_in_f32_out_peer_push_f16(
