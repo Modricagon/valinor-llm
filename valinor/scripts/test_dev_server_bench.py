@@ -1437,6 +1437,61 @@ class TestDevServerBenchHardening(unittest.TestCase):
             self.assertEqual(cmp_old["baseline_weight_profile"], "legacy_bb6")
             self.assertTrue(any("--legacy" in e for e in errs_old))
 
+    def test_19_sse_commentary_channel_and_cold_payload_hygiene(self) -> None:
+        """F-R3-BENCH-01 / CAT5-R3-B2: SSE commentary deltas parsed & cold payload stays concise."""
+        payload = dsb._make_cold_chat_payload(
+            model="muse", nonce="abcdef0123456789", user_text="Hello world.",
+            max_tokens=64, temperature=0.0, seed=42,
+        )
+        self.assertEqual(len(payload["messages"]), 1)
+        self.assertEqual(payload["messages"][0]["role"], "user")
+        self.assertIn("[abcdef01]", payload["messages"][0]["content"])
+        self.assertFalse(payload["cache_prompt"])
+
+        # Verify HttpClient.post_chat_stream captures delta["commentary"] alongside content/reasoning
+        class _CommentaryHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                if n > 0:
+                    _ = self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                chunks = [
+                    {"choices": [{"delta": {"reasoning_content": "plan"}}]},
+                    {"choices": [{"delta": {"commentary": "Checking files."}}]},
+                    {"choices": [{"delta": {"content": "Done!"}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 16, "completion_tokens": 3}},
+                ]
+                for c in chunks:
+                    data = f"data: {json.dumps(c)}\n\n".encode("utf-8")
+                    self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                done = b"data: [DONE]\n\n"
+                self.wfile.write(f"{len(done):x}\r\n".encode("ascii") + done + b"\r\n0\r\n\r\n")
+                self.wfile.flush()
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), _CommentaryHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            cli = dsb.HttpClient(f"http://127.0.0.1:{port}", timeout=5.0)
+            rec = cli.post_chat_stream({"model": "m", "messages": [], "stream": True}, include_text=True)
+            self.assertTrue(rec["ok"])
+            self.assertEqual(rec["reasoning_text"], "plan")
+            self.assertEqual(rec["commentary_text"], "Checking files.")
+            self.assertEqual(rec["content_text"], "Done!")
+            self.assertEqual(rec["commentary_chars"], len("Checking files."))
+            self.assertEqual(rec["delta_chunks"], 3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

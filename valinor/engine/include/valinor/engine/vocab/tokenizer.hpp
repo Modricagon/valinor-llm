@@ -33,10 +33,11 @@ enum class TokenizerModel : uint8_t {
 };
 
 enum class PreTokenizerKind : uint8_t {
-    Inkling2    = 0, // Muse-Glimmer-1.5
-    Llama3      = 1, // llama3 / llama4 / llama-bpe
+    Inkling2    = 0, // Muse-Glimmer-1.5 (uses o200k_base pre-tokenization rules)
+    Llama3      = 1, // llama3 / llama-bpe / smaug-bpe
     Qwen2       = 2, // qwen2 / deepseek-r1-qwen
     DefaultGpt2 = 3, // default / gpt2
+    O200k       = 4, // llama4 / gpt-4o / o200k / o200k_base / inkling2
 };
 
 enum class TokenType : int32_t {

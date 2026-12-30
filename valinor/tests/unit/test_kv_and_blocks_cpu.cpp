@@ -2200,3 +2200,190 @@ TEST_CASE("Regression CAT5-R2-B1: Multi-slot SWA pool allows full 4096-tok prefi
     CHECK(mgr.trim_expired_swa_blocks(100u) == 0u);
     CHECK(mgr.check_invariants());
 }
+
+TEST_CASE("Round 3 F-R3-KV-01A / F-R3-TOK-01: SWA free_seq logical LRU order & non-destructive recycling") {
+    constexpr uint32_t kBs      = kernels::kKvBlockSize; // 16
+    constexpr uint32_t kSwaWin  = 2048u;
+    constexpr uint32_t kRing    = 258u;  // 130 base + 128 extra (exact W7a tight-KV geometry!)
+    constexpr uint32_t kSeqBlks = 392u;  // 6,272 tokens (> ring=258 so logical block 258 wraps to slot 0!)
+
+    // 1. F-R3-KV-01A: free_seq() MUST release SWA blocks in ascending logical block order so
+    //    logical block 258 (258 % 258 == 0, first SWA tail block of a 6176-tok system prompt!)
+    //    gets a HIGHER lru_tick than obsolete logical blocks 134..257 and is NOT evicted first!
+    {
+        PagedKvConfig cfg{};
+        cfg.n_layers                = 2u;
+        cfg.n_head_kv               = 2u;
+        cfg.head_dim                = 64u;
+        cfg.total_full_blocks       = 512u;
+        cfg.total_swa_blocks        = 266u; // ring (258) + 8 free headroom (exact W7a pool!)
+        cfg.swa_window              = kSwaWin;
+        cfg.swa_extra_ring_blocks   = 128u;
+        cfg.min_unpinned_swa_blocks = 262u;
+        cfg.layer_is_swa            = {false, true};
+        REQUIRE(cfg.swa_ring_blocks() == kRing);
+
+        auto mgr_res = PagedKvManager::create(cfg);
+        REQUIRE(mgr_res.ok());
+        auto& mgr = mgr_res.value();
+        RadixPrefixTree tree(&mgr);
+
+        const auto toks = make_seq_tokens(50000, kSeqBlks * kBs);
+        // Allocate in 128-block chunks (matching prefill ubatch)
+        auto a1 = mgr.allocate_slots(1u, 128u * kBs);
+        REQUIRE(a1.ok());
+        auto a2 = mgr.allocate_slots(1u, 128u * kBs);
+        REQUIRE(a2.ok());
+        auto a3 = mgr.allocate_slots(1u, (kSeqBlks - 256u) * kBs);
+        REQUIRE(a3.ok());
+        REQUIRE(tree.insert_prefix(toks, a3.value().full_block_table, a3.value().swa_block_table).ok());
+
+        // Capture physical SWA blocks for logical blocks 134..257 vs 258..391 before free_seq()
+        const auto sbt = mgr.swa_block_table(1u);
+        REQUIRE(sbt.size() == kRing);
+        const int32_t phys_lb_134 = sbt[134u % kRing];
+        const int32_t phys_lb_257 = sbt[257u % kRing];
+        const int32_t phys_lb_258 = sbt[258u % kRing]; // slot 0!
+        const int32_t phys_lb_391 = sbt[391u % kRing];
+        REQUIRE(phys_lb_134 >= 0);
+        REQUIRE(phys_lb_257 >= 0);
+        REQUIRE(phys_lb_258 >= 0);
+        REQUIRE(phys_lb_391 >= 0);
+        const uint64_t gen_258_before = mgr.swa_block_generation(phys_lb_258);
+
+        REQUIRE(mgr.free_seq(1u).ok());
+        // Strict chronological LRU ordering: lb 134 < lb 257 < lb 258 < lb 391!
+        CHECK(mgr.swa_block_lru_tick(phys_lb_134) < mgr.swa_block_lru_tick(phys_lb_257));
+        CHECK(mgr.swa_block_lru_tick(phys_lb_257) < mgr.swa_block_lru_tick(phys_lb_258));
+        CHECK(mgr.swa_block_lru_tick(phys_lb_258) < mgr.swa_block_lru_tick(phys_lb_391));
+        CHECK(mgr.swa_block_lru_tick(-1) == 0u);
+        CHECK(mgr.swa_block_lru_tick(999999) == 0u);
+
+        // Exhaust all 8 free blocks + trigger 10 LRU evictions (simulating Turn 2 on W7a):
+        // logical block 134 MUST be the very first evicted, and logical block 258 MUST survive intact!
+        std::vector<int32_t> temp_blks;
+        for (uint32_t i = 0u; i < 18u; ++i) {
+            auto b = mgr.acquire_swa_block();
+            REQUIRE(b.ok());
+            temp_blks.push_back(b.value());
+        }
+        CHECK(temp_blks[8] == phys_lb_134);
+        CHECK(mgr.swa_block_generation(phys_lb_258) == gen_258_before);
+        // The 6,176-token system prompt (386 blocks, SWA tail [258..385]) is STILL 100% live in RadixPrefixTree!
+        const std::span<const int32_t> sys_6176(toks.data(), 386u * kBs);
+        CHECK(tree.peek_prefix_match_tokens(sys_6176) == 386u * kBs);
+        for (int32_t b : temp_blks) {
+            REQUIRE(mgr.release_swa_block(b).ok());
+        }
+
+        // Also verify free_seq() & trim_expired_swa_blocks() after truncate_seq() on a wrapped sequence!
+        auto at = mgr.allocate_slots(2u, 200u * kBs);
+        REQUIRE(at.ok());
+        auto at2 = mgr.allocate_slots(2u, 100u * kBs); // 300 blocks > ring=258 -> wrapped!
+        REQUIRE(at2.ok());
+        REQUIRE(mgr.truncate_seq(2u, 150u * kBs).ok()); // 150 < ring=258, leaves slots [150..257] populated!
+        CHECK(mgr.trim_expired_swa_blocks(2u) > 0u);
+        REQUIRE(mgr.free_seq(2u).ok());
+        auto at3 = mgr.allocate_slots(3u, 200u * kBs);
+        REQUIRE(at3.ok());
+        auto at4 = mgr.allocate_slots(3u, 100u * kBs);
+        REQUIRE(at4.ok());
+        REQUIRE(mgr.truncate_seq(3u, 100u * kBs).ok()); // Leaves slots [100..257] populated for free_seq()!
+        REQUIRE(mgr.free_seq(3u).ok());
+        CHECK(mgr.check_invariants());
+    }
+
+    // 2. F-R3-TOK-01: allocate_slots() prefers evicting globally older idle cached SWA blocks
+    //    instead of punching an in-place recycled hole through the active sequence's own cached prefix!
+    {
+        PagedKvConfig cfg{};
+        cfg.n_layers            = 2u;
+        cfg.n_head_kv           = 2u;
+        cfg.head_dim            = 64u;
+        cfg.total_full_blocks   = 128u;
+        cfg.total_swa_blocks    = 12u; // ring = 6 (swa_window=64 -> 4+2=6), 2x ring total
+        cfg.swa_window          = 64u;
+        cfg.layer_is_swa        = {false, true};
+        REQUIRE(cfg.swa_ring_blocks() == 6u);
+
+        auto mgr_res = PagedKvManager::create(cfg);
+        REQUIRE(mgr_res.ok());
+        auto& mgr = mgr_res.value();
+        RadixPrefixTree tree(&mgr);
+
+        // Old request 1 caches 6 SWA blocks (fills half the pool with older idle cached blocks)
+        const auto old_toks = make_seq_tokens(100, 6u * kBs);
+        auto a_old = mgr.allocate_slots(1u, 6u * kBs);
+        REQUIRE(a_old.ok());
+        REQUIRE(tree.insert_prefix(old_toks, a_old.value().full_block_table, a_old.value().swa_block_table).ok());
+        REQUIRE(mgr.free_seq(1u).ok());
+
+        // Active conversation Turn 1 caches 6 SWA blocks (now swa_free_ is completely EMPTY!)
+        const auto conv_toks = make_seq_tokens(2000, 6u * kBs);
+        auto a_c1 = mgr.allocate_slots(2u, 6u * kBs);
+        REQUIRE(a_c1.ok());
+        REQUIRE(tree.insert_prefix(conv_toks, a_c1.value().full_block_table, a_c1.value().swa_block_table).ok());
+        REQUIRE(mgr.stats().free_swa_blocks == 0u);
+        const int32_t conv_swa_blk0 = a_c1.value().swa_block_table[0];
+        const uint64_t gen_conv0    = mgr.swa_block_generation(conv_swa_blk0);
+        REQUIRE(mgr.free_seq(2u).ok());
+
+        // Turn 2 attaches conversation prefix (retains its 6 newer SWA blocks) and grows by 2 blocks,
+        // wrapping slot 0..1 while swa_free_ is empty: pin old_toks block 0 so pin_refs>0 is skipped,
+        // while unpinned older blocks are still evicted instead of recycling conv_swa_blk0 in place!
+        REQUIRE(mgr.pin_swa_block(a_old.value().swa_block_table[0]).ok());
+        auto m_c = tree.match_prefix(conv_toks);
+        REQUIRE(m_c.matched_tokens == 6u * kBs);
+        REQUIRE(mgr.attach_prefix(3u, m_c.matched_tokens, m_c.full_block_ids, m_c.swa_block_ids, m_c.swa_start_logical_blk).ok());
+        auto a_c2 = mgr.allocate_slots(3u, 2u * kBs);
+        REQUIRE(a_c2.ok());
+        CHECK(a_c2.value().swa_recycled_count == 0u);
+        CHECK(mgr.swa_block_generation(conv_swa_blk0) == gen_conv0);
+        REQUIRE(mgr.unpin_swa_block(a_old.value().swa_block_table[0]).ok());
+        REQUIRE(mgr.free_seq(3u).ok());
+        CHECK(mgr.check_invariants());
+    }
+
+    // 3. RadixPrefixTree::pin_prefix() SWA-pin upgrade & is_prefix_swa_pinned()
+    {
+        PagedKvConfig cfg{};
+        cfg.n_layers                = 2u;
+        cfg.n_head_kv               = 2u;
+        cfg.head_dim                = 64u;
+        cfg.total_full_blocks       = 32u;
+        cfg.total_swa_blocks        = 12u; // ring=6, budget=6 (enough for 1x 4-blk tail, NOT 2x 4-blk tails)
+        cfg.swa_window              = 64u;
+        cfg.min_unpinned_swa_blocks = 6u;
+        cfg.layer_is_swa            = {false, true};
+        auto mgr_res = PagedKvManager::create(cfg);
+        REQUIRE(mgr_res.ok());
+        auto& mgr = mgr_res.value();
+        RadixPrefixTree tree(&mgr);
+
+        const auto p1 = make_seq_tokens(700, 4u * kBs);
+        const auto p2 = make_seq_tokens(900, 4u * kBs);
+        auto a1 = mgr.allocate_slots(1u, 4u * kBs);
+        REQUIRE(a1.ok());
+        REQUIRE(tree.insert_prefix(p1, a1.value().full_block_table, a1.value().swa_block_table).ok());
+        REQUIRE(mgr.free_seq(1u).ok());
+        auto a2 = mgr.allocate_slots(2u, 4u * kBs);
+        REQUIRE(a2.ok());
+        REQUIRE(tree.insert_prefix(p2, a2.value().full_block_table, a2.value().swa_block_table).ok());
+        REQUIRE(mgr.free_seq(2u).ok());
+
+        REQUIRE(tree.pin_prefix(p1).ok());
+        CHECK(tree.is_prefix_swa_pinned(p1));
+        REQUIRE(tree.pin_prefix(p1).ok()); // Idempotent!
+        // p2 exceeds remaining SWA budget (6 - 4 = 2 < 4) -> Full-only pin initially
+        REQUIRE(tree.pin_prefix(p2).ok());
+        CHECK(tree.is_prefix_pinned(p2));
+        CHECK_FALSE(tree.is_prefix_swa_pinned(p2));
+        // Unpinning p1 frees budget -> re-pinning p2 upgrades SWA pin cleanly without double-counting!
+        REQUIRE(tree.unpin_prefix(p1).ok());
+        REQUIRE(tree.pin_prefix(p2).ok());
+        CHECK(tree.is_prefix_swa_pinned(p2));
+        CHECK(tree.pinned_prefix_count() == 1u);
+        REQUIRE(tree.unpin_prefix(p2).ok());
+        CHECK(mgr.check_invariants());
+    }
+}

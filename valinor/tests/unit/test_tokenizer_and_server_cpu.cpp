@@ -2574,7 +2574,7 @@ TEST_CASE("WP1.10B Zone 1: Tokenizer, ChatTemplate, OutputParser, ApiKeys & Reco
         auto t1 = Tokenizer::from_gguf_file(make_wire_kv("bpe", "inkling2"));
         REQUIRE(t1.ok());
         CHECK(t1.value().model_type() == TokenizerModel::ByteBpe);
-        CHECK(t1.value().pre_tokenizer() == PreTokenizerKind::Inkling2);
+        CHECK(t1.value().pre_tokenizer() == PreTokenizerKind::O200k);
         CHECK(t1.value().decode_token_bytes(4, false) == "\n");
         CHECK(t1.value().is_eog(2, true));  // eom_token_id
         CHECK(t1.value().is_eog(3, false)); // eot_token_id
@@ -2582,7 +2582,13 @@ TEST_CASE("WP1.10B Zone 1: Tokenizer, ChatTemplate, OutputParser, ApiKeys & Reco
         auto t2 = Tokenizer::from_gguf_file(make_wire_kv("", "llama4"));
         REQUIRE(t2.ok());
         CHECK(t2.value().model_type() == TokenizerModel::ByteBpe);
-        CHECK(t2.value().pre_tokenizer() == PreTokenizerKind::Llama3);
+        CHECK(t2.value().pre_tokenizer() == PreTokenizerKind::O200k);
+
+        for (const char* o200k_name : {"gpt-4o", "gpt4o", "o200k", "o200k_base"}) {
+            auto to = Tokenizer::from_gguf_file(make_wire_kv("gpt2", o200k_name));
+            REQUIRE(to.ok());
+            CHECK(to.value().pre_tokenizer() == PreTokenizerKind::O200k);
+        }
 
         auto t3 = Tokenizer::from_gguf_file(make_wire_kv("spm", "llama-bpe"));
         REQUIRE(t3.ok());
@@ -3347,5 +3353,162 @@ TEST_CASE("Round 2 CAT4-R2-01 / CAT4-R2-05 / CAT5-R2-H2: Signed reasoning_budget
             "<|start|>assistant to=commentary<|message|>Alt check.<|eom|>") != std::string::npos);
         CHECK(rendered.value().find(
             "<|start|>assistant to=commentary<|message|>Only commentary.<|eom|>") != std::string::npos);
+    }
+}
+
+TEST_CASE("Round 3 CAT5-R3-B1 / F-R3-TOK-01 / CAT4-R3-02: True O200k Pre-Tokenizer & Anthropic thinking.enabled") {
+    // 1. PreTokenizerKind::O200k: contractions stay attached to preceding word, CamelCase splits,
+    //    punctuation+slash+newline runs stay grouped, 1..3 digit chunks, Unicode scripts & marks!
+    {
+        const auto p_contr = pretokenize_dfa(
+            "Let's check it's don't doesn't can't I'm we're they've you'll didn't I'd WE'RE!",
+            PreTokenizerKind::O200k);
+        REQUIRE(p_contr.size() == 14u);
+        CHECK(p_contr[0] == "Let's");
+        CHECK(p_contr[1] == " check");
+        CHECK(p_contr[2] == " it's");
+        CHECK(p_contr[3] == " don't");
+        CHECK(p_contr[4] == " doesn't");
+        CHECK(p_contr[5] == " can't");
+        CHECK(p_contr[6] == " I'm");
+        CHECK(p_contr[7] == " we're");
+        CHECK(p_contr[8] == " they've");
+        CHECK(p_contr[9] == " you'll");
+        CHECK(p_contr[10] == " didn't");
+        CHECK(p_contr[11] == " I'd");
+        CHECK(p_contr[12] == " WE'RE");
+        CHECK(p_contr[13] == "!");
+
+        // CamelCase splits at lowercase -> uppercase boundary (exact o200k_base two-branch word rule)
+        const auto p_camel = pretokenize_dfa(
+            "PagedKv RadixPrefixTree vLLM OpenAI HTMLParser", PreTokenizerKind::O200k);
+        REQUIRE(p_camel.size() == 10u);
+        CHECK(p_camel[0] == "Paged");
+        CHECK(p_camel[1] == "Kv");
+        CHECK(p_camel[2] == " Radix");
+        CHECK(p_camel[3] == "Prefix");
+        CHECK(p_camel[4] == "Tree");
+        CHECK(p_camel[5] == " v");
+        CHECK(p_camel[6] == "LLM");
+        CHECK(p_camel[7] == " Open");
+        CHECK(p_camel[8] == "AI");
+        CHECK(p_camel[9] == " HTMLParser");
+
+        // Punctuation + trailing slash/newline runs ( ?[^\s\p{L}\p{N}]+[\r\n/]* )
+        const auto p_punct = pretokenize_dfa("foo;\n// bar\n */\n https://a/b", PreTokenizerKind::O200k);
+        REQUIRE(p_punct.size() >= 8u);
+        CHECK(p_punct[0] == "foo");
+        CHECK(p_punct[1] == ";\n//");
+        CHECK(p_punct[2] == " bar");
+        CHECK(p_punct[3] == "\n");
+        CHECK(p_punct[4] == " */\n");
+        CHECK(p_punct[5] == " https");
+        CHECK(p_punct[6] == "://");
+
+        // Numbers (1..3 digits), whitespace lookahead, Unicode cased scripts & combining marks
+        const std::string uni =
+            "1234567   \t\t\v\f\r\n"
+            "\xC4\x80\xC4\x81 \xC5\x81\xC5\x82 "       // Latin Ext-A AltEvenUp (Āā) & AltOddUp (Łł)
+            "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 " // Cyrillic Привет
+            "A\xE4\xB8\xAD""B a\xE4\xB8\xAD e\xCC\x81""A \xCC\x81""a \xCC\x81 " // Mixed CJK+Upper/Lower, marks
+            "\xC2\xA0\xEF\xBC\x91\xEF\xBC\x92\xEF\xBC\x93\xEF\xBC\x94" // NBSP + fullwidth digits
+            "\xF0\xB0\x80\x80"                         // Above table max (U+30000)
+            "\xFF\xFE";                                // Invalid UTF-8 bytes
+        const auto p_uni = pretokenize_dfa(uni, PreTokenizerKind::O200k);
+        std::string joined;
+        for (auto sv : p_uni) joined.append(sv);
+        CHECK(joined == uni);
+        CHECK(p_uni[0] == "123");
+        CHECK(p_uni[1] == "456");
+        CHECK(p_uni[2] == "7");
+        CHECK(p_uni[3] == "   \t\t\v\f\r\n");
+
+        // Exact BPE merge round-trip idempotency for single-token contractions!
+        TokenizerSpec sp{};
+        sp.model         = TokenizerModel::ByteBpe;
+        sp.pre_tokenizer = PreTokenizerKind::O200k;
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            sp.tokens.push_back(gpt2_bytes_to_unicode(std::string(1u, static_cast<char>(b))));
+        }
+        auto add_tok = [&](const std::string& raw) -> int32_t {
+            const int32_t id = static_cast<int32_t>(sp.tokens.size());
+            sp.tokens.push_back(gpt2_bytes_to_unicode(raw));
+            return id;
+        };
+        auto add_merge = [&](const std::string& a, const std::string& b) {
+            sp.merges.push_back(gpt2_bytes_to_unicode(a) + " " + gpt2_bytes_to_unicode(b));
+        };
+        const int32_t id_sp_i    = add_tok(" i");
+        const int32_t id_sp_it   = add_tok(" it");
+        const int32_t id_apos_s  = add_tok("'s");
+        const int32_t id_sp_its  = add_tok(" it's");
+        const int32_t id_sp_d    = add_tok(" d");
+        const int32_t id_sp_do   = add_tok(" do");
+        const int32_t id_sp_don  = add_tok(" don");
+        const int32_t id_apos_t  = add_tok("'t");
+        const int32_t id_sp_dont = add_tok(" don't");
+        const int32_t id_sp_I    = add_tok(" I");
+        const int32_t id_apos_m  = add_tok("'m");
+        const int32_t id_sp_Im   = add_tok(" I'm");
+        (void)id_sp_i; (void)id_sp_it; (void)id_apos_s; (void)id_sp_d; (void)id_sp_do;
+        (void)id_sp_don; (void)id_apos_t; (void)id_sp_I; (void)id_apos_m;
+
+        add_merge(" ", "i");
+        add_merge(" i", "t");
+        add_merge("'", "s");
+        add_merge(" it", "'s");
+        add_merge(" ", "d");
+        add_merge(" d", "o");
+        add_merge(" do", "n");
+        add_merge("'", "t");
+        add_merge(" don", "'t");
+        add_merge(" ", "I");
+        add_merge("'", "m");
+        add_merge(" I", "'m");
+
+        auto tok_res = Tokenizer::from_spec(sp);
+        REQUIRE(tok_res.ok());
+        const auto& tok_o200k = tok_res.value();
+
+        const std::vector<int32_t> expected_ids = {id_sp_its, id_sp_dont, id_sp_Im};
+        const std::string decoded = tok_o200k.decode(expected_ids, true);
+        CHECK(decoded == " it's don't I'm");
+        auto reenc = tok_o200k.encode(decoded, EncodeOptions{false, false, false});
+        REQUIRE(reenc.ok());
+        CHECK(reenc.value() == expected_ids); // Exact 1-token contraction round-trip!
+
+        // Compare against Llama3 on the exact same vocab: Llama3 splits contractions before merges!
+        sp.pre_tokenizer = PreTokenizerKind::Llama3;
+        auto tok_l3 = Tokenizer::from_spec(sp);
+        REQUIRE(tok_l3.ok());
+        auto l3_enc = tok_l3.value().encode(decoded, EncodeOptions{false, false, false});
+        REQUIRE(l3_enc.ok());
+        CHECK(l3_enc.value().size() == 6u); // Proof that Llama3 broke contractions into 2 tokens each!
+    }
+
+    // 2. CAT4-R3-02: Anthropic thinking.enabled overrides server default reasoning="off" & budget=0!
+    {
+        RuntimeConfigSnapshot defs{};
+        defs.reasoning        = "off";
+        defs.reasoning_budget = 0;
+
+        // 2a: thinking.enabled without explicit budget_tokens -> reasoning_mode="on", budget=-1 (unrestricted)
+        auto r_en = parse_anthropic_messages_request({
+            {"messages", {{{"role", "user"}, {"content", "reason through this"}}}},
+            {"thinking", {{"type", "enabled"}}},
+        }, defs, "m");
+        REQUIRE(r_en.ok());
+        CHECK(r_en.value().chat_input.reasoning_mode == "on");
+        CHECK(r_en.value().reasoning_budget_tokens == -1);
+
+        // 2b: thinking.enabled WITH explicit budget_tokens -> reasoning_mode="on", budget=512, effort="medium"
+        auto r_en_cap = parse_anthropic_messages_request({
+            {"messages", {{{"role", "user"}, {"content", "reason briefly"}}}},
+            {"thinking", {{"type", "enabled"}, {"budget_tokens", 512}}},
+        }, defs, "m");
+        REQUIRE(r_en_cap.ok());
+        CHECK(r_en_cap.value().chat_input.reasoning_mode == "on");
+        CHECK(r_en_cap.value().reasoning_budget_tokens == 512);
+        CHECK(r_en_cap.value().chat_input.reasoning_effort == "medium");
     }
 }

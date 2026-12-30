@@ -248,19 +248,21 @@ core::Status RadixPrefixTree::pin_prefix(std::span<const int32_t> tokens) {
     if (!find_exact_path(tokens, path)) {
         return core::Status::Error(core::ErrorCode::NotFound, "pin_prefix: prefix not present in tree");
     }
-    if (path.back()->pinned_leaf) {
-        return core::Status::Ok();
-    }
 
-    const uint32_t n_blocks      = static_cast<uint32_t>(path.size());
-    path.back()->pinned_leaf     = true;
-    path.back()->pinned_leaf_swa = false;
-    ++pinned_prefix_count_;
-    for (Node* n : path) {
-        if (n->full_pin_refs == 0u && kv_manager_ != nullptr && n->full_block_id >= 0) {
-            (void)kv_manager_->pin_block(n->full_block_id);
+    const uint32_t n_blocks = static_cast<uint32_t>(path.size());
+    if (!path.back()->pinned_leaf) {
+        path.back()->pinned_leaf     = true;
+        path.back()->pinned_leaf_swa = false;
+        ++pinned_prefix_count_;
+        for (Node* n : path) {
+            if (n->full_pin_refs == 0u && kv_manager_ != nullptr && n->full_block_id >= 0) {
+                (void)kv_manager_->pin_block(n->full_block_id);
+            }
+            ++n->full_pin_refs;
         }
-        ++n->full_pin_refs;
+    }
+    if (path.back()->pinned_leaf_swa) {
+        return core::Status::Ok();
     }
 
     // For hybrid SWA models, pin ONLY the exact SWA tail [tail_start, n_blocks) and ONLY when
@@ -424,6 +426,11 @@ bool RadixPrefixTree::unpin_oldest_unreferenced_prefix() {
 bool RadixPrefixTree::is_prefix_pinned(std::span<const int32_t> tokens) const noexcept {
     std::vector<Node*> path;
     return find_exact_path(tokens, path) && path.back()->pinned_leaf;
+}
+
+bool RadixPrefixTree::is_prefix_swa_pinned(std::span<const int32_t> tokens) const noexcept {
+    std::vector<Node*> path;
+    return find_exact_path(tokens, path) && path.back()->pinned_leaf_swa;
 }
 
 core::Status RadixPrefixTree::insert_prefix(

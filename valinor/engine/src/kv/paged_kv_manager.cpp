@@ -500,6 +500,22 @@ uint64_t PagedKvManager::swa_block_generation(int32_t block_id) const noexcept {
     return swa_pool_[static_cast<size_t>(block_id)].generation;
 }
 
+uint64_t PagedKvManager::swa_block_lru_tick(int32_t block_id) const noexcept {
+    if (block_id < 0 || static_cast<size_t>(block_id) >= swa_pool_.size()) {
+        return 0u;
+    }
+    return swa_pool_[static_cast<size_t>(block_id)].lru_tick;
+}
+
+bool PagedKvManager::has_older_reclaimable_swa_block(uint64_t than_tick) const noexcept {
+    for (const auto& m : swa_pool_) {
+        if (m.active_refs == 0u && m.cached && m.pin_refs == 0u && m.lru_tick < than_tick) {
+            return true;
+        }
+    }
+    return false;
+}
+
 core::Status PagedKvManager::attach_prefix(
     uint32_t seq_id,
     uint32_t matched_tokens,
@@ -682,7 +698,9 @@ core::Result<SlotAllocationResult> PagedKvManager::allocate_slots(
             } else {
                 // Recycling existing SWA ring slot!
                 const auto& meta = swa_pool_[static_cast<size_t>(cur)];
-                if (meta.active_refs > 1u || meta.pin_refs > 0u || (meta.cached && !swa_free_.empty())) {
+                const bool preserve_cached_swa =
+                    meta.cached && (!swa_free_.empty() || has_older_reclaimable_swa_block(meta.lru_tick));
+                if (meta.active_refs > 1u || meta.pin_refs > 0u || preserve_cached_swa) {
                     // Copy-on-recycle: preserve shared or cached prefix SWA block cleanly
                     auto blk = acquire_swa_block();
                     if (!blk.ok()) {
@@ -809,12 +827,33 @@ core::Status PagedKvManager::free_seq(uint32_t seq_id) {
     if (it == seqs_.end()) {
         return core::Status::Error(core::ErrorCode::NotFound, "free_seq: unknown seq_id");
     }
-    for (int32_t blk : it->second.full_blocks) {
+    auto& seq = it->second;
+    for (int32_t blk : seq.full_blocks) {
         (void)release_block(blk);
     }
-    for (int32_t blk : it->second.swa_blocks) {
-        if (blk >= 0) {
-            (void)release_swa_block(blk);
+    // Release SWA ring blocks in ascending logical-block chronological order (F-R3-KV-01A)
+    // so older wrapped logical blocks receive lower lru_tick and the youngest SWA tail
+    // (including logical block `ring`, which wraps to slot 0!) stays protected at the MRU end.
+    const uint32_t ring = static_cast<uint32_t>(seq.swa_blocks.size());
+    if (ring > 0u) {
+        const uint32_t bs           = (config_.block_size > 0u) ? config_.block_size : kernels::kKvBlockSize;
+        const uint32_t alloc_blocks = (seq.seq_len + bs - 1u) / bs;
+        if (alloc_blocks < ring) {
+            // Release any obsolete post-truncation slots >= alloc_blocks first (lowest lru_tick).
+            for (uint32_t r = alloc_blocks; r < ring; ++r) {
+                if (seq.swa_blocks[r] >= 0) {
+                    (void)release_swa_block(seq.swa_blocks[r]);
+                    seq.swa_blocks[r] = -1;
+                }
+            }
+        }
+        const uint32_t oldest_lb = (alloc_blocks > ring) ? (alloc_blocks - ring) : 0u;
+        for (uint32_t lb = oldest_lb; lb < alloc_blocks; ++lb) {
+            const uint32_t ridx = lb % ring;
+            if (seq.swa_blocks[ridx] >= 0) {
+                (void)release_swa_block(seq.swa_blocks[ridx]);
+                seq.swa_blocks[ridx] = -1;
+            }
         }
     }
     seqs_.erase(it);
@@ -841,15 +880,23 @@ uint32_t PagedKvManager::trim_expired_swa_blocks(uint32_t seq_id) noexcept {
         return 0u;
     }
     const uint32_t keep_start = alloc_blocks - base_ring;
-    const uint32_t start_r    = keep_start % ring;
-    const uint32_t end_r      = alloc_blocks % ring; // base_ring < ring strictly since swa_extra_ring_blocks > 0
+    const uint32_t oldest_lb  = (alloc_blocks > ring) ? (alloc_blocks - ring) : 0u;
     uint32_t       freed      = 0u;
-    for (uint32_t r = 0u; r < ring; ++r) {
-        const bool is_live = (start_r < end_r) ? (r >= start_r && r < end_r)
-                                               : (r >= start_r || r < end_r);
-        if (!is_live && seq.swa_blocks[r] >= 0) {
-            const int32_t blk = seq.swa_blocks[r];
-            seq.swa_blocks[r] = -1;
+    if (alloc_blocks < ring) {
+        for (uint32_t r = alloc_blocks; r < ring; ++r) {
+            if (seq.swa_blocks[r] >= 0) {
+                const int32_t blk = seq.swa_blocks[r];
+                seq.swa_blocks[r] = -1;
+                (void)release_swa_block(blk);
+                ++freed;
+            }
+        }
+    }
+    for (uint32_t lb = oldest_lb; lb < keep_start; ++lb) {
+        const uint32_t ridx = lb % ring;
+        if (seq.swa_blocks[ridx] >= 0) {
+            const int32_t blk = seq.swa_blocks[ridx];
+            seq.swa_blocks[ridx] = -1;
             (void)release_swa_block(blk);
             ++freed;
         }

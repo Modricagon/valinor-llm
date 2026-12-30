@@ -625,6 +625,7 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
         const auto& th = body["thinking"];
         const std::string ttype = th.value("type", std::string{});
         if (ttype == "enabled") {
+            req.chat_input.reasoning_mode = "on";
             if (th.contains("budget_tokens") && th["budget_tokens"].is_number_integer() &&
                 th["budget_tokens"].get<int64_t>() > 0) {
                 const int64_t bt = std::min<int64_t>(
@@ -638,6 +639,8 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
                 } else {
                     req.chat_input.reasoning_effort = "high";
                 }
+            } else {
+                req.reasoning_budget_tokens = -1;
             }
         } else if (ttype == "disabled") {
             req.chat_input.reasoning_mode   = "off";
@@ -860,6 +863,9 @@ nlohmann::json format_openai_chat_json(const InferenceResult& res) {
     };
     if (!res.reasoning_content.empty()) {
         msg["reasoning_content"] = res.reasoning_content;
+    }
+    if (!res.commentary.empty()) {
+        msg["commentary"] = res.commentary;
     }
     if (!res.tool_calls.empty()) {
         nlohmann::json tcs = nlohmann::json::array();

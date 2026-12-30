@@ -137,6 +137,7 @@ public:
     [[nodiscard]] uint32_t              swa_block_ref_count(int32_t block_id) const noexcept;
     [[nodiscard]] bool                  is_swa_block_pinned(int32_t block_id) const noexcept;
     [[nodiscard]] uint64_t              swa_block_generation(int32_t block_id) const noexcept;
+    [[nodiscard]] uint64_t              swa_block_lru_tick(int32_t block_id) const noexcept;
 
     // --- Sequence lifecycle & O(1) prefix sharing ---
     [[nodiscard]] core::Status attach_prefix(
@@ -209,6 +210,8 @@ private:
         std::vector<BlockMeta>& pool,
         std::vector<int32_t>& free_list,
         int32_t block_id);
+
+    [[nodiscard]] bool has_older_reclaimable_swa_block(uint64_t than_tick) const noexcept;
 
     PagedKvConfig                         config_{};
     std::vector<BlockMeta>                full_pool_;

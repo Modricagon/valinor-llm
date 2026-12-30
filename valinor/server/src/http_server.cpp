@@ -1199,7 +1199,9 @@ void ValinorHttpServer::register_routes() {
                 while (handle->pop_event(ev)) {
                     if (ev.kind == StreamEvent::Kind::Delta) {
                         nlohmann::json delta = nlohmann::json::object();
-                        if (ev.delta.kind == DeltaKind::Content) {
+                        if (ev.delta.is_commentary) {
+                            delta["commentary"] = ev.delta.text;
+                        } else if (ev.delta.kind == DeltaKind::Content) {
                             delta["content"] = ev.delta.text;
                         } else if (ev.delta.kind == DeltaKind::Reasoning) {
                             delta["reasoning_content"] = ev.delta.text;

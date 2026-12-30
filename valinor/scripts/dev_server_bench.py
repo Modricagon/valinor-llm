@@ -147,10 +147,10 @@ LEGACY_CATEGORY_PROMPTS: Dict[str, List[Tuple[str, str]]] = {
     "file_edit": [
         (
             "file-edit-pool",
-            "Fix the off-by-one capacity check and missing lock in release() below; output the fixed class.\n\n"
+            "Fix the off-by-one check and missing lock in release(); output only the fixed class.\n\n"
             "```python\n"
             "class BlockPool:\n"
-            "    def __init__(self, n): self.free, self.used, self.lk = list(range(n)), {}, threading.Lock()\n"
+            "    def __init__(self, n): self.free, self.used, self.lk = list(range(n)), {}, Lock()\n"
             "    def alloc(self, o):\n"
             "        with self.lk:\n"
             "            if len(self.free) <= 1: self.free.append(next(iter(self.used)))\n"
@@ -161,12 +161,11 @@ LEGACY_CATEGORY_PROMPTS: Dict[str, List[Tuple[str, str]]] = {
         ),
         (
             "file-edit-parser",
-            "Fix the file handle leak and 'data:' slice bug in this SSE parser; output the fixed function.\n\n"
+            "Fix the file leak and 'data:' slice bug; output only the fixed function.\n\n"
             "```python\n"
             "def parse_sse(path):\n"
             "    f = open(path, encoding='utf-8'); out = []\n"
-            "    for raw in f:\n"
-            "        s = raw.strip()\n"
+            "    for s in map(str.strip, f):\n"
             "        if not s.startswith('data:'): continue\n"
             "        p = s[6:]\n"
             "        if p == '[DONE]': return out\n"
@@ -178,17 +177,17 @@ LEGACY_CATEGORY_PROMPTS: Dict[str, List[Tuple[str, str]]] = {
     "summarization": [
         (
             "summ-incident",
-            "Summarize this incident into Root Cause, Timeline, and Prevention:\n\n"
-            "IR-412: At 14:12 UTC West-2 p99 latency jumped from 42 ms to 390 ms under flat traffic. "
-            "At 14:21 UTC engineers found a background container pre-puller raising VRAM use from 15.1 to "
-            "15.9 GiB on 16 GiB cards, causing PCIe spill. Rollback at 14:29 restored 41 ms p99 with zero 5xx.",
+            "Summarize into Root Cause, Timeline, and Prevention:\n\n"
+            "IR-412: At 14:12 UTC West-2 p99 jumped 42->390 ms. At 14:21 a container pre-puller "
+            "raised VRAM from 15.1 to 15.9 GiB on 16 GiB cards, causing PCIe spill. "
+            "Rollback at 14:29 restored 41 ms p99 with zero 5xx.",
         ),
         (
             "summ-architecture",
             "Summarize in 3 short bullets:\n\n"
-            "TB-089: Speculative decoding verifies 8-15 draft tokens in one bandwidth-bound decode pass for "
-            "3-6x speedup. During 8k-32k compute-bound prefills, evicting draft leases and capturing only tail "
-            "taps preserves full prefill speed and restores speculative decode immediately afterward.",
+            "TB-089: Speculative decode verifies 8-15 draft tokens per pass for 3-6x speedup. "
+            "On 8k-32k prefills, evicting draft leases and capturing tail taps preserves prefill "
+            "speed and restores speculative decode immediately.",
         ),
     ],
 }
@@ -640,6 +639,7 @@ class HttpClient:
         delta_timestamps: List[float] = []
         content_parts: List[str] = []
         reasoning_parts: List[str] = []
+        commentary_parts: List[str] = []
         finish_reason: Optional[str] = None
         usage: Dict[str, Any] = {}
         timings: Dict[str, Any] = {}
@@ -719,14 +719,18 @@ class HttpClient:
                     delta = c0.get("delta") if isinstance(c0.get("delta"), dict) else {}
                     c_txt = delta.get("content")
                     r_txt = delta.get("reasoning_content")
+                    comm_txt = delta.get("commentary")
                     has_content = isinstance(c_txt, str) and len(c_txt) > 0
                     has_reasoning = isinstance(r_txt, str) and len(r_txt) > 0
-                    if has_content or has_reasoning:
+                    has_commentary = isinstance(comm_txt, str) and len(comm_txt) > 0
+                    if has_content or has_reasoning or has_commentary:
                         delta_timestamps.append(time.perf_counter())
                         if has_content:
                             content_parts.append(c_txt)
                         if has_reasoning:
                             reasoning_parts.append(r_txt)
+                        if has_commentary:
+                            commentary_parts.append(comm_txt)
                     fr = c0.get("finish_reason")
                     if fr is not None:
                         finish_reason = str(fr)
@@ -835,10 +839,12 @@ class HttpClient:
             "timings": timings,
             "content_chars": sum(len(p) for p in content_parts),
             "reasoning_chars": sum(len(p) for p in reasoning_parts),
+            "commentary_chars": sum(len(p) for p in commentary_parts),
         }
         if include_text:
             out_rec["content_text"] = "".join(content_parts)
             out_rec["reasoning_text"] = "".join(reasoning_parts)
+            out_rec["commentary_text"] = "".join(commentary_parts)
         return out_rec
 
 
@@ -2618,8 +2624,7 @@ def _make_cold_chat_payload(
     return {
         "model": model,
         "messages": [
-            {"role": "system", "content": f"Session {nonce}. You are a precise technical assistant."},
-            {"role": "user", "content": f"[nonce={nonce}] {user_text}"},
+            {"role": "user", "content": f"[{nonce[:8]}] {user_text}"},
         ],
         "max_tokens": int(max_tokens),
         "temperature": float(temperature),
@@ -3315,16 +3320,19 @@ def run_phase4a_hermes_cache(
         rec = client.post_chat_stream(payload, burst_threshold_ms=burst_threshold_ms, include_text=True)
         content_txt = str(rec.pop("content_text", "") or "")
         reasoning_txt = str(rec.pop("reasoning_text", "") or "")
+        commentary_txt = str(rec.pop("commentary_text", "") or "")
         if rec["ok"]:
             completed_ok += 1
 
         # Append faithful assistant response for next turn's growing conversation
         asst_msg: Dict[str, Any] = {
             "role": "assistant",
-            "content": content_txt if content_txt else ("Acknowledged." if not reasoning_txt else ""),
+            "content": content_txt if content_txt else ("Acknowledged." if not (reasoning_txt or commentary_txt) else ""),
         }
         if reasoning_txt:
             asst_msg["reasoning_content"] = reasoning_txt
+        if commentary_txt:
+            asst_msg["commentary"] = commentary_txt
         messages.append(asst_msg)
 
         # Observe learned-prefixes.json & disk cache state after each turn

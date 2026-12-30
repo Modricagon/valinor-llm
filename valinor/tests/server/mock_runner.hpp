@@ -249,8 +249,13 @@ public:
         fail_decode_batch_.store(fail, std::memory_order_release);
     }
 
-    void set_fail_export_prefix(bool fail) noexcept {
+    void set_fail_export_prefix(bool fail, core::ErrorCode code = core::ErrorCode::IoError) noexcept {
+        fail_export_prefix_code_.store(static_cast<uint8_t>(code), std::memory_order_release);
         fail_export_prefix_.store(fail, std::memory_order_release);
+    }
+
+    void set_suppress_vram_prefix_match(bool suppress) noexcept {
+        suppress_vram_prefix_match_.store(suppress, std::memory_order_release);
     }
 
     void set_overflow_ffn_layer_count(uint32_t n) noexcept {
@@ -684,6 +689,9 @@ public:
     }
 
     [[nodiscard]] uint32_t match_vram_prefix_tokens(std::span<const int32_t> tokens) const override {
+        if (suppress_vram_prefix_match_.load(std::memory_order_acquire)) {
+            return 0u;
+        }
         std::lock_guard<std::mutex> lk(mu_);
         return match_vram_prefix_locked(tokens);
     }
@@ -700,7 +708,9 @@ public:
         uint32_t min_swa_prefix_tokens) override {
         if (fail_export_prefix_.load(std::memory_order_acquire)) {
             export_prefix_failed_calls.fetch_add(1u, std::memory_order_relaxed);
-            return core::Status::Error(core::ErrorCode::IoError, "mock export_prefix_kv failure");
+            const auto ec = static_cast<core::ErrorCode>(
+                fail_export_prefix_code_.load(std::memory_order_acquire));
+            return core::Status::Error(ec, "mock export_prefix_kv failure");
         }
         const size_t aligned = (tokens.size() / 16u) * 16u;
         if (aligned == 0u) {
@@ -1066,6 +1076,8 @@ private:
     std::atomic<bool>                     fail_decode_{false};
     std::atomic<bool>                     fail_decode_batch_{false};
     std::atomic<bool>                     fail_export_prefix_{false};
+    std::atomic<uint8_t>                  fail_export_prefix_code_{static_cast<uint8_t>(core::ErrorCode::IoError)};
+    std::atomic<bool>                     suppress_vram_prefix_match_{false};
     std::atomic<uint32_t>                 overflow_ffn_layer_count_{0u};
     std::atomic<bool>                     fail_verify_{false};
     std::atomic<bool>                     fail_loop_count_{false};

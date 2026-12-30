@@ -92,36 +92,33 @@ void write_stderr_raw(const char* text) noexcept {
     (void)WriteFile(h, text, len, &written, nullptr);
 }
 
+// Pre-cached main executable image bounds populated once at startup in install_crash_handler()
+// so format_module_rva() NEVER calls GetModuleHandleExA (which acquires LdrpLoaderLock!)
+// inside the Win32 SEH exception filter (F-R3-SEH-01).
+struct CachedSelfModule {
+    uintptr_t base = 0u;
+    uintptr_t end  = 0u;
+    char      name[MAX_PATH]{};
+};
+
+CachedSelfModule g_self_module{};
+
 void format_module_rva(void* addr, char* out, size_t out_sz) noexcept {
     if (out == nullptr || out_sz == 0u) {
         return;
     }
     out[0] = '\0';
-    HMODULE mod = nullptr;
+    const auto ip = reinterpret_cast<uintptr_t>(addr);
     if (addr != nullptr &&
-        GetModuleHandleExA(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            static_cast<LPCSTR>(addr),
-            &mod) &&
-        mod != nullptr) {
-        char path[MAX_PATH]{};
-        const DWORD n = GetModuleFileNameA(mod, path, MAX_PATH);
-        const char* base = path;
-        if (n > 0u) {
-            for (DWORD i = 0u; i < n; ++i) {
-                if (path[i] == '\\' || path[i] == '/') {
-                    base = path + i + 1u;
-                }
-            }
-        } else {
-            base = "<unknown>";
-        }
-        const auto rva = static_cast<unsigned long long>(
-            reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod));
-        (void)std::snprintf(out, out_sz, "%s+0x%llx", base, rva);
+        g_self_module.base != 0u &&
+        g_self_module.end > g_self_module.base &&
+        ip >= g_self_module.base &&
+        ip < g_self_module.end) {
+        const auto rva = static_cast<unsigned long long>(ip - g_self_module.base);
+        const char* mod_name = (g_self_module.name[0] != '\0') ? g_self_module.name : "valinor-server.exe";
+        (void)std::snprintf(out, out_sz, "%s+0x%llx", mod_name, rva);
     } else {
-        (void)std::snprintf(
-            out, out_sz, "0x%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addr)));
+        (void)std::snprintf(out, out_sz, "0x%llx", static_cast<unsigned long long>(ip));
     }
 }
 
@@ -169,6 +166,35 @@ LONG WINAPI valinor_unhandled_exception_filter(EXCEPTION_POINTERS* ep) noexcept 
         write_stderr_raw(buf);
     }
     return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void install_crash_handler() noexcept {
+    HMODULE self_mod = GetModuleHandleA(nullptr);
+    if (self_mod != nullptr) {
+        const auto base    = reinterpret_cast<uintptr_t>(self_mod);
+        g_self_module.base = base;
+        const auto* dos    = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+                base + static_cast<uintptr_t>(dos->e_lfanew));
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                g_self_module.end = base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage);
+            }
+        }
+        char path[MAX_PATH]{};
+        const DWORD n        = GetModuleFileNameA(self_mod, path, MAX_PATH);
+        const char* mod_name = "valinor-server.exe";
+        if (n > 0u) {
+            mod_name = path;
+            for (DWORD i = 0u; i < n; ++i) {
+                if (path[i] == '\\' || path[i] == '/') {
+                    mod_name = path + i + 1u;
+                }
+            }
+        }
+        (void)std::snprintf(g_self_module.name, sizeof(g_self_module.name), "%s", mod_name);
+    }
+    (void)SetUnhandledExceptionFilter(valinor_unhandled_exception_filter);
 }
 #endif
 
@@ -316,7 +342,7 @@ void print_usage() {
         << "  --reasoning-preserve <m>   Preserve prior thinking blocks: auto | on | off (default: auto)\n"
         << "  --no-reasoning-preserve    Strip prior assistant thinking blocks in multi-turn history\n"
         << "  --reasoning-effort <lvl>   Default reasoning effort: none|minimal|low|medium|high|xhigh\n"
-        << "  --reasoning-budget <N>     Default thinking token budget (0 or -1 = unrestricted)\n"
+        << "  --reasoning-budget <N>     Default thinking token budget (-1 = unrestricted, 0 = immediate end, >0 = max thinking tokens)\n"
         << "  --temp <F>                 Default sampling temperature (default: 0.7)\n"
         << "  --top-p <F>                Default nucleus top_p (default: 0.9)\n"
         << "  --top-k <N>                Default top_k (default: 40, 0 = off)\n"
@@ -2027,7 +2053,7 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
     ULONG stack_guarantee = 65536u;
     (void)SetThreadStackGuarantee(&stack_guarantee);
-    (void)SetUnhandledExceptionFilter(valinor_unhandled_exception_filter);
+    install_crash_handler();
 #endif
     // Issue #2 (server half): force unbuffered stdout/stderr so piped launchers and redirected
     // log files receive [valinor-server] listening=http://... and every status line immediately.

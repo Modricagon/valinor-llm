@@ -81,6 +81,7 @@ struct InferenceResult {
     int64_t                        created_unix         = 0;
     std::string                    content;
     std::string                    reasoning_content;
+    std::string                    commentary;
     std::vector<ToolCallDelta>     tool_calls;
     std::string                    finish_reason        = "stop"; // "stop" | "length" | "tool_calls"
     uint32_t                       prompt_tokens        = 0u;

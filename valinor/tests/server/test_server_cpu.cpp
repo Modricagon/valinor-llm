@@ -7628,6 +7628,16 @@ TEST_CASE("Round 2 F-R2-CONC-01 / F-R2-CONC-02 / CAT5-R2-B3 / CAT5-R2-B4 / CAT4-
         act.reset_graphs = true;
         const auto race_st = srv->scheduler->apply_reconfigure(act);
         CHECK(race_st.code == core::ErrorCode::Cancelled);
+
+        // F-R3-CONC-02: start_benchmark() and start_auto_tune() MUST also return Cancelled
+        // while stop() is joining worker_ (never falling through to unsynchronized execute_control)!
+        const auto bench_race_st = srv->scheduler->start_benchmark();
+        CHECK(bench_race_st.code == core::ErrorCode::Cancelled);
+        CHECK(srv->scheduler->benchmark_status().state == AsyncTaskState::Failed);
+
+        const auto tune_race_st = srv->scheduler->start_auto_tune();
+        CHECK(tune_race_st.code == core::ErrorCode::Cancelled);
+        CHECK(srv->scheduler->auto_tune_status().state == AsyncTaskState::Failed);
         {
             std::lock_guard<std::mutex> lk(gate_mu);
             release_flush = true;
@@ -7852,5 +7862,129 @@ TEST_CASE("Round 2 F-R2-CONC-01 / F-R2-CONC-02 / CAT5-R2-B3 / CAT5-R2-B4 / CAT4-
         const auto snap2 = store.build_snapshot(ms, false);
         CHECK(probe.calls.load() == 2);
         REQUIRE(snap2["metrics"]["memory"].contains("GPU0"));
+    }
+}
+
+TEST_CASE("Round 3 F-R3-BENCH-01 / F-R3-KV-01C: SSE/JSON commentary channel & SWA un-exportable prefix hygiene") {
+    // 1. F-R3-BENCH-01: Muse ATEM to=commentary deltas stream as delta["commentary"] in SSE
+    //    and populate message["commentary"] in non-streaming JSON for lossless multi-turn replay!
+    {
+        auto srv = start_cpu_server("r3_commentary_wiring");
+        srv->runner_raw->set_scripted_tokens(encode_script(
+            "<|start|>assistant to=self<|message|>thinking step<|eom|>"
+            "<|start|>assistant to=commentary<|message|>Checking logs.<|eom|>"
+            "<|start|>assistant to=user<|message|>All clear!<|eot|>"));
+
+        httplib::Client cli("127.0.0.1", srv->port);
+
+        // 1a: Non-streaming JSON /v1/chat/completions
+        const nlohmann::json body_nonstream{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", {{{"role", "user"}, {"content", "status?"}}}},
+            {"stream", false},
+            {"max_tokens", 128},
+            {"temperature", 0.0},
+        };
+        auto r1 = cli.Post("/v1/chat/completions", body_nonstream.dump(), "application/json");
+        REQUIRE(r1 != nullptr);
+        REQUIRE(r1->status == 200);
+        auto j1 = nlohmann::json::parse(r1->body);
+        const auto& msg1 = j1["choices"][0]["message"];
+        CHECK(msg1.value("reasoning_content", "") == "thinking step");
+        CHECK(msg1.value("commentary", "") == "Checking logs.");
+        CHECK(msg1.value("content", "") == "All clear!");
+
+        // 1b: Streaming SSE /v1/chat/completions
+        nlohmann::json body_stream = body_nonstream;
+        body_stream["stream"] = true;
+        auto r2 = cli.Post("/v1/chat/completions", body_stream.dump(), "application/json");
+        REQUIRE(r2 != nullptr);
+        REQUIRE(r2->status == 200);
+        const auto frames = parse_sse_json_frames(r2->body);
+        std::string got_r, got_comm, got_c;
+        for (const auto& f : frames) {
+            if (!f.contains("choices") || f["choices"].empty()) continue;
+            const auto& d = f["choices"][0]["delta"];
+            if (d.contains("reasoning_content")) got_r += d["reasoning_content"].get<std::string>();
+            if (d.contains("commentary")) got_comm += d["commentary"].get<std::string>();
+            if (d.contains("content")) got_c += d["content"].get<std::string>();
+        }
+        CHECK(got_r == "thinking step");
+        CHECK(got_comm == "Checking logs.");
+        CHECK(got_c == "All clear!");
+    }
+
+    // 2. F-R3-KV-01C: SWA wrapped-out prefix is NOT queued for guaranteed-NotFound export,
+    //    and unpinned evictions / deferred NotFound degrade cleanly!
+    {
+        const auto disk_dir = make_temp_dir("r3_swa_hygiene");
+        ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes        = 4u * 1024u * 1024u;
+        ccfg.disk_enabled            = true;
+        ccfg.disk_dir                = disk_dir;
+        ccfg.disk_budget_bytes       = 8u * 1024u * 1024u;
+        ccfg.prompt_learn_enabled    = true;
+        ccfg.prompt_learn_min_hits   = 2u;
+        ccfg.prompt_learn_min_tokens = 16u;
+        ccfg.prompt_learn_max_pinned = 1u; // Force unpinned_evictions on 2nd distinct prefix!
+        auto cm = std::make_shared<ConversationCacheManager>(ccfg);
+
+        CpuServerStartOptions opts{};
+        opts.idle_park_delay_ms = 5000u;
+        opts.conversation_cache = cm;
+        auto srv = start_cpu_server_opts("r3_swa_hygiene_srv", opts);
+        srv->runner_raw->set_swa_window(64u);
+        srv->runner_raw->set_scripted_tokens(encode_script("ok<|end_of_text|>"));
+
+        auto submit_turn = [&](const std::string& prompt) {
+            InferenceRequest req{};
+            req.protocol   = ApiProtocol::OpenAiCompletions;
+            req.is_chat    = false;
+            req.raw_prompt = prompt;
+            req.max_tokens = 4u;
+            req.sampling.base.temperature = 0.0f;
+            auto r = srv->scheduler->submit(std::move(req)).wait_for_result();
+            REQUIRE(r.ok());
+        };
+
+        // Prefix A promoted on Turn 2 -> queued in pending_idle_parks_
+        const std::string pA = "Shared prefix alpha one two three four five six seven eight nine ten ";
+        submit_turn(pA + "q1");
+        submit_turn(pA + "q2");
+        CHECK(srv->runner_raw->pin_vram_calls.load() >= 1u);
+
+        // Prefix B promoted on Turn 4 -> evicts Prefix A from pinned set AND prunes Prefix A's stale pending park!
+        const std::string pB = "Different prefix beta eleven twelve thirteen fourteen fifteen sixteen ";
+        submit_turn(pB + "q1");
+        submit_turn(pB + "q2");
+
+        // Trigger deferred pinned export returning NotFound (INFO path: evicted between turns)
+        srv->runner_raw->set_fail_export_prefix(true, core::ErrorCode::NotFound);
+        srv->scheduler->stop();
+        CHECK(srv->runner_raw->export_prefix_failed_calls.load() >= 1u);
+
+        // Wrapped-out SWA short LCP (match_vram_prefix_tokens returns 0 < promote):
+        // on_slot_prefill_complete MUST NOT pin or queue an un-exportable pinned export!
+        auto srv2 = start_cpu_server_opts("r3_swa_wrapped_srv", opts);
+        srv2->runner_raw->set_swa_window(64u);
+        srv2->runner_raw->set_suppress_vram_prefix_match(true);
+        srv2->runner_raw->set_scripted_tokens(encode_script("ok<|end_of_text|>"));
+        auto submit_turn2 = [&](const std::string& prompt) {
+            InferenceRequest req{};
+            req.protocol   = ApiProtocol::OpenAiCompletions;
+            req.is_chat    = false;
+            req.raw_prompt = prompt;
+            req.max_tokens = 4u;
+            req.sampling.base.temperature = 0.0f;
+            auto r = srv2->scheduler->submit(std::move(req)).wait_for_result();
+            REQUIRE(r.ok());
+        };
+        const std::string pC = "Wrapped short prefix gamma seventeen eighteen nineteen twenty one two ";
+        submit_turn2(pC + "long tail a");
+        submit_turn2(pC + "long tail b");
+        CHECK(srv2->runner_raw->pin_vram_calls.load() == 0u);
+        srv2->scheduler->stop();
+        std::error_code ec;
+        std::filesystem::remove_all(disk_dir, ec);
     }
 }

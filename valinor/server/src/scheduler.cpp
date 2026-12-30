@@ -860,6 +860,12 @@ void ServerScheduler::flush_pending_idle_parks(bool force_all) {
             if (!cache_manager_->has_pinned_prefix(full_span)) {
                 if (auto snap = runner_->export_prefix_kv(0u, full_span); snap.ok()) {
                     cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
+                } else if (snap.error_code() == core::ErrorCode::NotFound) {
+                    (void)core::log_diag_info(
+                        "server",
+                        "kv-cache",
+                        "Skipped deferred pinned prefix KV export after SWA/VRAM eviction",
+                        "prefix_tokens=" + std::to_string(item.l_full));
                 } else {
                     (void)core::log_diag_warn(
                         "server",
@@ -919,11 +925,23 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
                         "Prefix remains tracked in metadata and will retry on future promotion.");
                 }
             } else {
-                enqueue_pending_idle_park(
-                    slot.prompt_tokens_vec,
-                    slot.pending_learned_prefix_tokens,
-                    slot.pending_learned_prefix_tokens,
-                    /*pinned=*/true);
+                const uint32_t swa_window = std::max(
+                    runner_->spec().swa_window, runner_->kv_cache_fingerprint().swa_window);
+                bool can_defer_vram = true;
+                if (swa_window > 0u && slot.prompt_tokens_vec.size() > slot.pending_learned_prefix_tokens) {
+                    const std::span<const int32_t> probe_span(
+                        slot.prompt_tokens_vec.data(),
+                        static_cast<size_t>(slot.pending_learned_prefix_tokens) + 1u);
+                    can_defer_vram =
+                        (runner_->match_vram_prefix_tokens(probe_span) >= slot.pending_learned_prefix_tokens);
+                }
+                if (can_defer_vram) {
+                    enqueue_pending_idle_park(
+                        slot.prompt_tokens_vec,
+                        slot.pending_learned_prefix_tokens,
+                        slot.pending_learned_prefix_tokens,
+                        /*pinned=*/true);
+                }
             }
         }
         promoted_tokens = slot.pending_learned_prefix_tokens;
@@ -1115,15 +1133,25 @@ core::Status ServerScheduler::start_benchmark(engine::bench::BenchConfig cfg) {
         bench_status_.report_json.clear();
         bench_status_.markdown.clear();
     }
-    bool is_running = false;
+    bool run_inline = false;
+    bool cancelled  = false;
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
-        is_running = running_ && !stop_requested_;
-        if (is_running) {
+        if (stop_requested_) {
+            cancelled = true;
+        } else if (running_) {
             control_queue_.push_back(op);
+        } else {
+            run_inline = true;
         }
     }
-    if (!is_running) {
+    if (cancelled) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        bench_status_.state = AsyncTaskState::Failed;
+        bench_status_.error = "scheduler shutting down";
+        return core::Status::Cancelled("scheduler shutting down");
+    }
+    if (run_inline) {
         execute_control(*op);
     } else {
         queue_cv_.notify_one();
@@ -1156,15 +1184,25 @@ core::Status ServerScheduler::start_auto_tune(engine::bench::AutoTuneConfig cfg)
         autotune_status_.report_json.clear();
         autotune_status_.saved_profile_path.clear();
     }
-    bool is_running = false;
+    bool run_inline = false;
+    bool cancelled  = false;
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
-        is_running = running_ && !stop_requested_;
-        if (is_running) {
+        if (stop_requested_) {
+            cancelled = true;
+        } else if (running_) {
             control_queue_.push_back(op);
+        } else {
+            run_inline = true;
         }
     }
-    if (!is_running) {
+    if (cancelled) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        autotune_status_.state = AsyncTaskState::Failed;
+        autotune_status_.error = "scheduler shutting down";
+        return core::Status::Cancelled("scheduler shutting down");
+    }
+    if (run_inline) {
         execute_control(*op);
     } else {
         queue_cv_.notify_one();
@@ -1409,7 +1447,12 @@ void ServerScheduler::fail_slot(SlotContext& slot, core::Status err) {
 
 void ServerScheduler::dispatch_slot_deltas(SlotContext& slot, std::vector<OutputDelta>&& deltas) {
     for (auto& d : deltas) {
-        if (d.kind == DeltaKind::Content) {
+        if (d.is_commentary) {
+            slot.final_res.commentary.append(d.text);
+            if (!d.text.empty()) {
+                slot.has_emitted_visible_sse = true;
+            }
+        } else if (d.kind == DeltaKind::Content) {
             slot.final_res.content.append(d.text);
             if (!d.text.empty()) {
                 slot.has_emitted_visible_sse = true;
@@ -2497,6 +2540,13 @@ void ServerScheduler::on_slot_prefill_complete(SlotContext& slot) {
     for (const auto& [old_key, old_toks] : learn.unpinned_evictions) {
         (void)runner_->unpin_vram_prefix(old_toks);
         cache_manager_->unpin_prefix_key(old_key);
+        for (auto pit = pending_idle_parks_.begin(); pit != pending_idle_parks_.end();) {
+            if (pit->pinned && pit->tokens == old_toks) {
+                pit = pending_idle_parks_.erase(pit);
+            } else {
+                ++pit;
+            }
+        }
     }
 
     if (learn.promote_prefix_tokens >= kBs &&
@@ -2504,8 +2554,20 @@ void ServerScheduler::on_slot_prefill_complete(SlotContext& slot) {
         const std::span<const int32_t> pspan(slot.prompt_tokens_vec.data(), learn.promote_prefix_tokens);
         if (learn.should_promote_pin ||
             (learn.matched_pinned_prefix && !cache_manager_->has_pinned_prefix(pspan))) {
-            (void)runner_->pin_vram_prefix(pspan);
-            slot.pending_learned_prefix_tokens = learn.promote_prefix_tokens;
+            const uint32_t swa_window = std::max(
+                runner_->spec().swa_window, runner_->kv_cache_fingerprint().swa_window);
+            bool swa_tail_resident = true;
+            if (swa_window > 0u && slot.prompt_tokens_vec.size() > learn.promote_prefix_tokens) {
+                const std::span<const int32_t> probe_span(
+                    slot.prompt_tokens_vec.data(),
+                    static_cast<size_t>(learn.promote_prefix_tokens) + 1u);
+                swa_tail_resident =
+                    (runner_->match_vram_prefix_tokens(probe_span) >= learn.promote_prefix_tokens);
+            }
+            if (swa_tail_resident) {
+                (void)runner_->pin_vram_prefix(pspan);
+                slot.pending_learned_prefix_tokens = learn.promote_prefix_tokens;
+            }
         }
     }
 
@@ -3049,6 +3111,7 @@ void ServerScheduler::run_bench_on_worker(const engine::bench::BenchConfig& cfg)
         res = run_generic_runner_benchmark(*runner_, tok_ptr, cfg, clock_);
     }
 
+    pending_idle_parks_.clear();
     runner_->clear_kv();
     drafter_owner_seq_id_ = 0u;
     if (drafter_) {
@@ -3167,6 +3230,7 @@ void ServerScheduler::run_autotune_on_worker(const engine::bench::AutoTuneConfig
         res = engine::bench::run_auto_tune(cfg, eval);
     }
 
+    pending_idle_parks_.clear();
     runner_->clear_kv();
     drafter_owner_seq_id_ = 0u;
     if (drafter_) {

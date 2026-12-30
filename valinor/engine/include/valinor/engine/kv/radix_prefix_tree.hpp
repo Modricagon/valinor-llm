@@ -67,6 +67,7 @@ public:
     [[nodiscard]] core::Status unpin_prefix(std::span<const int32_t> tokens);
     [[nodiscard]] bool         unpin_oldest_unreferenced_prefix();
     [[nodiscard]] bool         is_prefix_pinned(std::span<const int32_t> tokens) const noexcept;
+    [[nodiscard]] bool         is_prefix_swa_pinned(std::span<const int32_t> tokens) const noexcept;
     [[nodiscard]] size_t       pinned_prefix_count() const noexcept { return pinned_prefix_count_; }
 
     // Inserts complete 16-token blocks of `tokens` mapped to `full_block_ids`.

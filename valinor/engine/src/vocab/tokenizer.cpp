@@ -188,12 +188,518 @@ TokenizerModel parse_model_kind(std::string_view name) noexcept {
     return TokenizerModel::Unknown;
 }
 
+// ---------------------------------------------------------------------------
+// Clean-Room Unicode Category Tables for O200k (GPT-4o / Llama-4) Pre-Tokenizer
+//   Derived from public Unicode Standard General Categories (Lu/Lt, Ll, Lm/Lo,
+//   M, N, Zs/Zl/Zp). Binary-searched in O(log R) with zero regex dependencies.
+// ---------------------------------------------------------------------------
+enum class O200kCat : uint8_t {
+    Other       = 0, // Punctuation / Symbols / Control / Invalid UTF-8
+    Upper       = 1, // \p{Lu} | \p{Lt}
+    Lower       = 2, // \p{Ll}
+    OtherLetter = 3, // \p{Lm} | \p{Lo}
+    Mark        = 4, // \p{Mn} | \p{Mc} | \p{Me}
+    Number      = 5, // \p{Nd} | \p{Nl} | \p{No}
+    Whitespace  = 6, // \p{Zs} | \p{Zl} | \p{Zp} | \t \v \f U+0085
+    AltEvenUp   = 7, // Alternating Lu/Ll range (even cp => Upper, odd => Lower)
+    AltOddUp    = 8, // Alternating Lu/Ll range (odd cp => Upper, even => Lower)
+    Newline     = 9, // \r | \n
+};
+
+struct CpCatRange {
+    uint32_t lo;
+    uint32_t hi;
+    O200kCat cat;
+};
+
+O200kCat classify_o200k_cp(uint32_t cp, bool valid) noexcept {
+    if (!valid) {
+        return O200kCat::Other;
+    }
+    if (cp < 0x80u) {
+        if (cp == '\n' || cp == '\r') {
+            return O200kCat::Newline;
+        }
+        if (cp == ' ' || cp == '\t' || cp == '\v' || cp == '\f') {
+            return O200kCat::Whitespace;
+        }
+        if (cp >= 'A' && cp <= 'Z') {
+            return O200kCat::Upper;
+        }
+        if (cp >= 'a' && cp <= 'z') {
+            return O200kCat::Lower;
+        }
+        if (cp >= '0' && cp <= '9') {
+            return O200kCat::Number;
+        }
+        return O200kCat::Other;
+    }
+
+    static constexpr auto kO200kRanges = std::to_array<CpCatRange>({
+        // Latin-1 Supplement
+        {0x0085u, 0x0085u, O200kCat::Whitespace},
+        {0x00A0u, 0x00A0u, O200kCat::Whitespace},
+        {0x00AAu, 0x00AAu, O200kCat::OtherLetter},
+        {0x00B2u, 0x00B3u, O200kCat::Number},
+        {0x00B5u, 0x00B5u, O200kCat::Lower},
+        {0x00B9u, 0x00B9u, O200kCat::Number},
+        {0x00BAu, 0x00BAu, O200kCat::OtherLetter},
+        {0x00BCu, 0x00BEu, O200kCat::Number},
+        {0x00C0u, 0x00D6u, O200kCat::Upper},
+        {0x00D8u, 0x00DEu, O200kCat::Upper},
+        {0x00DFu, 0x00F6u, O200kCat::Lower},
+        {0x00F8u, 0x00FFu, O200kCat::Lower},
+        // Latin Extended-A
+        {0x0100u, 0x0137u, O200kCat::AltEvenUp},
+        {0x0138u, 0x0138u, O200kCat::Lower},
+        {0x0139u, 0x0148u, O200kCat::AltOddUp},
+        {0x0149u, 0x0149u, O200kCat::Lower},
+        {0x014Au, 0x0177u, O200kCat::AltEvenUp},
+        {0x0178u, 0x0178u, O200kCat::Upper},
+        {0x0179u, 0x017Eu, O200kCat::AltOddUp},
+        {0x017Fu, 0x017Fu, O200kCat::Lower},
+        // Latin Extended-B
+        {0x0180u, 0x0180u, O200kCat::Lower},
+        {0x0181u, 0x0182u, O200kCat::Upper},
+        {0x0183u, 0x0183u, O200kCat::Lower},
+        {0x0184u, 0x0184u, O200kCat::Upper},
+        {0x0185u, 0x0185u, O200kCat::Lower},
+        {0x0186u, 0x0187u, O200kCat::Upper},
+        {0x0188u, 0x0188u, O200kCat::Lower},
+        {0x0189u, 0x018Bu, O200kCat::Upper},
+        {0x018Cu, 0x018Du, O200kCat::Lower},
+        {0x018Eu, 0x0191u, O200kCat::Upper},
+        {0x0192u, 0x0192u, O200kCat::Lower},
+        {0x0193u, 0x0194u, O200kCat::Upper},
+        {0x0195u, 0x0195u, O200kCat::Lower},
+        {0x0196u, 0x0198u, O200kCat::Upper},
+        {0x0199u, 0x019Bu, O200kCat::Lower},
+        {0x019Cu, 0x019Du, O200kCat::Upper},
+        {0x019Eu, 0x019Eu, O200kCat::Lower},
+        {0x019Fu, 0x01A0u, O200kCat::Upper},
+        {0x01A1u, 0x01A1u, O200kCat::Lower},
+        {0x01A2u, 0x01A7u, O200kCat::AltEvenUp},
+        {0x01A8u, 0x01A8u, O200kCat::Lower},
+        {0x01A9u, 0x01A9u, O200kCat::Upper},
+        {0x01AAu, 0x01ABu, O200kCat::Lower},
+        {0x01ACu, 0x01ACu, O200kCat::Upper},
+        {0x01ADu, 0x01ADu, O200kCat::Lower},
+        {0x01AEu, 0x01AFu, O200kCat::Upper},
+        {0x01B0u, 0x01B0u, O200kCat::Lower},
+        {0x01B1u, 0x01B3u, O200kCat::Upper},
+        {0x01B4u, 0x01B4u, O200kCat::Lower},
+        {0x01B5u, 0x01B5u, O200kCat::Upper},
+        {0x01B6u, 0x01B6u, O200kCat::Lower},
+        {0x01B7u, 0x01B8u, O200kCat::Upper},
+        {0x01B9u, 0x01BAu, O200kCat::Lower},
+        {0x01BBu, 0x01BBu, O200kCat::OtherLetter},
+        {0x01BCu, 0x01BCu, O200kCat::Upper},
+        {0x01BDu, 0x01BFu, O200kCat::Lower},
+        {0x01C0u, 0x01C3u, O200kCat::OtherLetter},
+        {0x01C4u, 0x01C5u, O200kCat::Upper},
+        {0x01C6u, 0x01C6u, O200kCat::Lower},
+        {0x01C7u, 0x01C8u, O200kCat::Upper},
+        {0x01C9u, 0x01C9u, O200kCat::Lower},
+        {0x01CAu, 0x01CBu, O200kCat::Upper},
+        {0x01CCu, 0x01CCu, O200kCat::Lower},
+        {0x01CDu, 0x01DCu, O200kCat::AltOddUp},
+        {0x01DDu, 0x01DDu, O200kCat::Lower},
+        {0x01DEu, 0x01EFu, O200kCat::AltEvenUp},
+        {0x01F0u, 0x01F0u, O200kCat::Lower},
+        {0x01F1u, 0x01F2u, O200kCat::Upper},
+        {0x01F3u, 0x01F3u, O200kCat::Lower},
+        {0x01F4u, 0x01F4u, O200kCat::Upper},
+        {0x01F5u, 0x01F5u, O200kCat::Lower},
+        {0x01F6u, 0x01F8u, O200kCat::Upper},
+        {0x01F9u, 0x01F9u, O200kCat::Lower},
+        {0x01FAu, 0x0233u, O200kCat::AltEvenUp},
+        {0x0234u, 0x0239u, O200kCat::Lower},
+        {0x023Au, 0x023Bu, O200kCat::Upper},
+        {0x023Cu, 0x023Cu, O200kCat::Lower},
+        {0x023Du, 0x023Eu, O200kCat::Upper},
+        {0x023Fu, 0x0240u, O200kCat::Lower},
+        {0x0241u, 0x0241u, O200kCat::Upper},
+        {0x0242u, 0x0242u, O200kCat::Lower},
+        {0x0243u, 0x0246u, O200kCat::Upper},
+        {0x0247u, 0x024Fu, O200kCat::AltEvenUp},
+        // IPA, Spacing Modifiers, Combining Diacritical Marks
+        {0x0250u, 0x02AFu, O200kCat::Lower},
+        {0x02B0u, 0x02C1u, O200kCat::OtherLetter},
+        {0x02C6u, 0x02D1u, O200kCat::OtherLetter},
+        {0x02E0u, 0x02E4u, O200kCat::OtherLetter},
+        {0x0300u, 0x036Fu, O200kCat::Mark},
+        // Greek & Coptic
+        {0x0370u, 0x0373u, O200kCat::AltEvenUp},
+        {0x0376u, 0x0377u, O200kCat::AltEvenUp},
+        {0x037Bu, 0x037Du, O200kCat::Lower},
+        {0x037Fu, 0x037Fu, O200kCat::Upper},
+        {0x0386u, 0x0386u, O200kCat::Upper},
+        {0x0388u, 0x038Au, O200kCat::Upper},
+        {0x038Cu, 0x038Cu, O200kCat::Upper},
+        {0x038Eu, 0x038Fu, O200kCat::Upper},
+        {0x0390u, 0x0390u, O200kCat::Lower},
+        {0x0391u, 0x03A1u, O200kCat::Upper},
+        {0x03A3u, 0x03ABu, O200kCat::Upper},
+        {0x03ACu, 0x03CEu, O200kCat::Lower},
+        {0x03CFu, 0x03CFu, O200kCat::Upper},
+        {0x03D0u, 0x03D1u, O200kCat::Lower},
+        {0x03D2u, 0x03D4u, O200kCat::Upper},
+        {0x03D5u, 0x03D7u, O200kCat::Lower},
+        {0x03D8u, 0x03EFu, O200kCat::AltEvenUp},
+        {0x03F0u, 0x03F3u, O200kCat::Lower},
+        {0x03F4u, 0x03F4u, O200kCat::Upper},
+        {0x03F5u, 0x03F5u, O200kCat::Lower},
+        {0x03F7u, 0x03F8u, O200kCat::AltOddUp},
+        {0x03F9u, 0x03FAu, O200kCat::Upper},
+        {0x03FBu, 0x03FCu, O200kCat::Lower},
+        {0x03FDu, 0x03FFu, O200kCat::Upper},
+        // Cyrillic
+        {0x0400u, 0x042Fu, O200kCat::Upper},
+        {0x0430u, 0x045Fu, O200kCat::Lower},
+        {0x0460u, 0x0481u, O200kCat::AltEvenUp},
+        {0x0483u, 0x0489u, O200kCat::Mark},
+        {0x048Au, 0x04BFu, O200kCat::AltEvenUp},
+        {0x04C0u, 0x04C0u, O200kCat::Upper},
+        {0x04C1u, 0x04CEu, O200kCat::AltOddUp},
+        {0x04CFu, 0x04CFu, O200kCat::Lower},
+        {0x04D0u, 0x052Fu, O200kCat::AltEvenUp},
+        // Armenian, Hebrew, Arabic, Syriac, Thaana
+        {0x0531u, 0x0556u, O200kCat::Upper},
+        {0x0560u, 0x0588u, O200kCat::Lower},
+        {0x0591u, 0x05BDu, O200kCat::Mark},
+        {0x05BFu, 0x05BFu, O200kCat::Mark},
+        {0x05C1u, 0x05C2u, O200kCat::Mark},
+        {0x05C4u, 0x05C5u, O200kCat::Mark},
+        {0x05C7u, 0x05C7u, O200kCat::Mark},
+        {0x05D0u, 0x05F2u, O200kCat::OtherLetter},
+        {0x0610u, 0x061Au, O200kCat::Mark},
+        {0x0620u, 0x064Au, O200kCat::OtherLetter},
+        {0x064Bu, 0x065Fu, O200kCat::Mark},
+        {0x0660u, 0x0669u, O200kCat::Number},
+        {0x066Eu, 0x066Fu, O200kCat::OtherLetter},
+        {0x0670u, 0x0670u, O200kCat::Mark},
+        {0x0671u, 0x06D3u, O200kCat::OtherLetter},
+        {0x06D5u, 0x06D5u, O200kCat::OtherLetter},
+        {0x06D6u, 0x06EDu, O200kCat::Mark},
+        {0x06EEu, 0x06EFu, O200kCat::OtherLetter},
+        {0x06F0u, 0x06F9u, O200kCat::Number},
+        {0x06FAu, 0x06FCu, O200kCat::OtherLetter},
+        {0x0710u, 0x072Fu, O200kCat::OtherLetter},
+        {0x0730u, 0x074Au, O200kCat::Mark},
+        {0x074Du, 0x07A5u, O200kCat::OtherLetter},
+        {0x07A6u, 0x07B0u, O200kCat::Mark},
+        {0x07B1u, 0x07B1u, O200kCat::OtherLetter},
+        // Indic, Thai, Lao, Tibetan, Myanmar, Georgian, Hangul Jamo, Ethiopic, Khmer
+        {0x0900u, 0x0963u, O200kCat::OtherLetter},
+        {0x0966u, 0x096Fu, O200kCat::Number},
+        {0x0971u, 0x09E3u, O200kCat::OtherLetter},
+        {0x09E6u, 0x09EFu, O200kCat::Number},
+        {0x09F0u, 0x0A65u, O200kCat::OtherLetter},
+        {0x0A66u, 0x0A6Fu, O200kCat::Number},
+        {0x0A70u, 0x0AE5u, O200kCat::OtherLetter},
+        {0x0AE6u, 0x0AEFu, O200kCat::Number},
+        {0x0AF0u, 0x0B65u, O200kCat::OtherLetter},
+        {0x0B66u, 0x0B6Fu, O200kCat::Number},
+        {0x0B70u, 0x0BE5u, O200kCat::OtherLetter},
+        {0x0BE6u, 0x0BEFu, O200kCat::Number},
+        {0x0BF0u, 0x0C65u, O200kCat::OtherLetter},
+        {0x0C66u, 0x0C6Fu, O200kCat::Number},
+        {0x0C70u, 0x0CE5u, O200kCat::OtherLetter},
+        {0x0CE6u, 0x0CEFu, O200kCat::Number},
+        {0x0CF0u, 0x0D65u, O200kCat::OtherLetter},
+        {0x0D66u, 0x0D6Fu, O200kCat::Number},
+        {0x0D70u, 0x0E4Fu, O200kCat::OtherLetter},
+        {0x0E50u, 0x0E59u, O200kCat::Number},
+        {0x0E5Au, 0x0ECFu, O200kCat::OtherLetter},
+        {0x0ED0u, 0x0ED9u, O200kCat::Number},
+        {0x0EDCu, 0x0F1Fu, O200kCat::OtherLetter},
+        {0x0F20u, 0x0F33u, O200kCat::Number},
+        {0x0F35u, 0x103Fu, O200kCat::OtherLetter},
+        {0x1040u, 0x1049u, O200kCat::Number},
+        {0x1050u, 0x109Fu, O200kCat::OtherLetter},
+        {0x10A0u, 0x10C5u, O200kCat::Upper},
+        {0x10D0u, 0x10FAu, O200kCat::Lower},
+        {0x1100u, 0x135Fu, O200kCat::OtherLetter},
+        {0x1680u, 0x1680u, O200kCat::Whitespace},
+        {0x1780u, 0x17D3u, O200kCat::OtherLetter},
+        {0x17E0u, 0x17E9u, O200kCat::Number},
+        {0x1AB0u, 0x1AFFu, O200kCat::Mark},
+        {0x1DC0u, 0x1DFFu, O200kCat::Mark},
+        // Latin Extended Additional & Greek Extended
+        {0x1E00u, 0x1E95u, O200kCat::AltEvenUp},
+        {0x1E96u, 0x1E9Du, O200kCat::Lower},
+        {0x1E9Eu, 0x1E9Eu, O200kCat::Upper},
+        {0x1E9Fu, 0x1E9Fu, O200kCat::Lower},
+        {0x1EA0u, 0x1EFFu, O200kCat::AltEvenUp},
+        {0x1F00u, 0x1F07u, O200kCat::Lower},
+        {0x1F08u, 0x1F0Fu, O200kCat::Upper},
+        {0x1F10u, 0x1F15u, O200kCat::Lower},
+        {0x1F18u, 0x1F1Du, O200kCat::Upper},
+        {0x1F20u, 0x1F27u, O200kCat::Lower},
+        {0x1F28u, 0x1F2Fu, O200kCat::Upper},
+        {0x1F30u, 0x1F37u, O200kCat::Lower},
+        {0x1F38u, 0x1F3Fu, O200kCat::Upper},
+        {0x1F40u, 0x1F45u, O200kCat::Lower},
+        {0x1F48u, 0x1F4Du, O200kCat::Upper},
+        {0x1F50u, 0x1F57u, O200kCat::Lower},
+        {0x1F59u, 0x1F5Fu, O200kCat::Upper},
+        {0x1F60u, 0x1F67u, O200kCat::Lower},
+        {0x1F68u, 0x1F6Fu, O200kCat::Upper},
+        {0x1F70u, 0x1F7Du, O200kCat::Lower},
+        {0x1F80u, 0x1F87u, O200kCat::Lower},
+        {0x1F88u, 0x1F8Fu, O200kCat::Upper},
+        {0x1F90u, 0x1F97u, O200kCat::Lower},
+        {0x1F98u, 0x1F9Fu, O200kCat::Upper},
+        {0x1FA0u, 0x1FA7u, O200kCat::Lower},
+        {0x1FA8u, 0x1FAFu, O200kCat::Upper},
+        {0x1FB0u, 0x1FB7u, O200kCat::Lower},
+        {0x1FB8u, 0x1FBCu, O200kCat::Upper},
+        {0x1FC2u, 0x1FC7u, O200kCat::Lower},
+        {0x1FC8u, 0x1FCCu, O200kCat::Upper},
+        {0x1FD0u, 0x1FD7u, O200kCat::Lower},
+        {0x1FD8u, 0x1FDBu, O200kCat::Upper},
+        {0x1FE0u, 0x1FE7u, O200kCat::Lower},
+        {0x1FE8u, 0x1FECu, O200kCat::Upper},
+        {0x1FF2u, 0x1FF7u, O200kCat::Lower},
+        {0x1FF8u, 0x1FFCu, O200kCat::Upper},
+        // Whitespace, Superscripts/Subscripts, Marks, Numbers
+        {0x2000u, 0x200Au, O200kCat::Whitespace},
+        {0x2028u, 0x2029u, O200kCat::Whitespace},
+        {0x202Fu, 0x202Fu, O200kCat::Whitespace},
+        {0x205Fu, 0x205Fu, O200kCat::Whitespace},
+        {0x2070u, 0x2070u, O200kCat::Number},
+        {0x2074u, 0x2079u, O200kCat::Number},
+        {0x2080u, 0x2089u, O200kCat::Number},
+        {0x20D0u, 0x20FFu, O200kCat::Mark},
+        {0x2150u, 0x2188u, O200kCat::Number},
+        {0x2460u, 0x249Bu, O200kCat::Number},
+        // CJK, Kana, Hangul, Latin Ligatures, Variation Selectors, Fullwidth, Math
+        {0x3000u, 0x3000u, O200kCat::Whitespace},
+        {0x3005u, 0x3006u, O200kCat::OtherLetter},
+        {0x3007u, 0x3007u, O200kCat::Number},
+        {0x3040u, 0x30FFu, O200kCat::OtherLetter},
+        {0x3131u, 0x318Eu, O200kCat::OtherLetter},
+        {0x3400u, 0x4DBFu, O200kCat::OtherLetter},
+        {0x4E00u, 0x9FFFu, O200kCat::OtherLetter},
+        {0xAC00u, 0xD7AFu, O200kCat::OtherLetter},
+        {0xFB00u, 0xFB06u, O200kCat::Lower},
+        {0xFE00u, 0xFE0Fu, O200kCat::Mark},
+        {0xFE20u, 0xFE2Fu, O200kCat::Mark},
+        {0xFF10u, 0xFF19u, O200kCat::Number},
+        {0xFF21u, 0xFF3Au, O200kCat::Upper},
+        {0xFF41u, 0xFF5Au, O200kCat::Lower},
+        {0xFF66u, 0xFF9Fu, O200kCat::OtherLetter},
+        {0x1D400u, 0x1D419u, O200kCat::Upper},
+        {0x1D41Au, 0x1D433u, O200kCat::Lower},
+        {0x1D434u, 0x1D44Du, O200kCat::Upper},
+        {0x1D44Eu, 0x1D467u, O200kCat::Lower},
+        {0x20000u, 0x2CEAFu, O200kCat::OtherLetter},
+    });
+
+    size_t lo = 0u;
+    size_t hi = kO200kRanges.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2u;
+        if (kO200kRanges[mid].hi < cp) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < kO200kRanges.size() && cp >= kO200kRanges[lo].lo) {
+        const O200kCat cat = kO200kRanges[lo].cat;
+        if (cat == O200kCat::AltEvenUp) {
+            return ((cp & 1u) == 0u) ? O200kCat::Upper : O200kCat::Lower;
+        }
+        if (cat == O200kCat::AltOddUp) {
+            return ((cp & 1u) == 1u) ? O200kCat::Upper : O200kCat::Lower;
+        }
+        return cat;
+    }
+    return O200kCat::Other;
+}
+
+bool is_o200k_word_prefix(O200kCat c) noexcept {
+    // [^\r\n\p{L}\p{N}] — everything except Newline, Letter (Upper/Lower/OtherLetter), Number
+    return c == O200kCat::Other || c == O200kCat::Whitespace || c == O200kCat::Mark;
+}
+
+bool is_o200k_lower_group(O200kCat c) noexcept {
+    // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+    return c == O200kCat::Lower || c == O200kCat::OtherLetter || c == O200kCat::Mark;
+}
+
+std::vector<std::string_view> pretokenize_o200k_dfa(std::string_view text) {
+    std::vector<std::string_view> pieces;
+    pieces.reserve(text.size() / 4u + 4u);
+
+    const size_t n = text.size();
+
+    // Branch 1: [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    auto try_rule1 = [&](size_t start) noexcept -> size_t {
+        size_t i               = start;
+        size_t last_shared_end = start;
+        while (i < n) {
+            const auto d       = decode_utf8_at(text, i);
+            const O200kCat cat = classify_o200k_cp(d.codepoint, d.valid);
+            if (cat == O200kCat::Upper) {
+                i += d.length;
+            } else if (cat == O200kCat::OtherLetter || cat == O200kCat::Mark) {
+                i += d.length;
+                last_shared_end = i;
+            } else {
+                break;
+            }
+        }
+        if (i < n) {
+            const auto d = decode_utf8_at(text, i);
+            if (classify_o200k_cp(d.codepoint, d.valid) == O200kCat::Lower) {
+                size_t j = i + d.length;
+                while (j < n) {
+                    const auto dj = decode_utf8_at(text, j);
+                    if (!is_o200k_lower_group(classify_o200k_cp(dj.codepoint, dj.valid))) {
+                        break;
+                    }
+                    j += dj.length;
+                }
+                return j + match_contraction_len(text, j, true);
+            }
+        }
+        if (last_shared_end > start) {
+            return last_shared_end + match_contraction_len(text, last_shared_end, true);
+        }
+        return 0u;
+    };
+
+    // Branch 2: [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    // Invoked only when Branch 1 did not match at either (pos+len) or pos, so any match is Upper+.
+    auto try_rule2 = [&](size_t start) noexcept -> size_t {
+        const auto d0 = decode_utf8_at(text, start);
+        if (classify_o200k_cp(d0.codepoint, d0.valid) != O200kCat::Upper) {
+            return 0u;
+        }
+        size_t i = start + d0.length;
+        while (i < n) {
+            const auto di = decode_utf8_at(text, i);
+            if (classify_o200k_cp(di.codepoint, di.valid) != O200kCat::Upper) {
+                break;
+            }
+            i += di.length;
+        }
+        return i + match_contraction_len(text, i, true);
+    };
+
+    size_t pos = 0u;
+    while (pos < n) {
+        const auto d0     = decode_utf8_at(text, pos);
+        const O200kCat c0 = classify_o200k_cp(d0.codepoint, d0.valid);
+        const bool pref   = is_o200k_word_prefix(c0);
+        const size_t p1   = pos + d0.length;
+
+        // 1 & 2. Case-aware words with optional leading non-letter/non-number prefix and trailing contraction
+        size_t word_end = 0u;
+        if (pref && p1 < n) {
+            word_end = try_rule1(p1);
+        }
+        if (word_end == 0u) {
+            word_end = try_rule1(pos);
+        }
+        if (word_end == 0u && pref && p1 < n) {
+            word_end = try_rule2(p1);
+        }
+        if (word_end == 0u) {
+            word_end = try_rule2(pos);
+        }
+        if (word_end > pos) {
+            pieces.push_back(text.substr(pos, word_end - pos));
+            pos = word_end;
+            continue;
+        }
+
+        // 3. Numbers: \p{N}{1,3}
+        if (c0 == O200kCat::Number) {
+            size_t end   = p1;
+            size_t count = 1u;
+            while (end < n && count < 3u) {
+                const auto dn = decode_utf8_at(text, end);
+                if (classify_o200k_cp(dn.codepoint, dn.valid) != O200kCat::Number) {
+                    break;
+                }
+                end += dn.length;
+                ++count;
+            }
+            pieces.push_back(text.substr(pos, end - pos));
+            pos = end;
+            continue;
+        }
+
+        // 4. Punctuation / Symbols:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+        size_t punct_start = n;
+        if (c0 == O200kCat::Other) {
+            punct_start = pos;
+        } else if (d0.codepoint == ' ' && p1 < n) {
+            const auto d1 = decode_utf8_at(text, p1);
+            if (classify_o200k_cp(d1.codepoint, d1.valid) == O200kCat::Other) {
+                punct_start = p1;
+            }
+        }
+        if (punct_start < n) {
+            size_t end = punct_start;
+            while (end < n) {
+                const auto dn = decode_utf8_at(text, end);
+                if (classify_o200k_cp(dn.codepoint, dn.valid) != O200kCat::Other) {
+                    break;
+                }
+                end += dn.length;
+            }
+            while (end < n && (text[end] == '\r' || text[end] == '\n' || text[end] == '/')) {
+                ++end;
+            }
+            pieces.push_back(text.substr(pos, end - pos));
+            pos = end;
+            continue;
+        }
+
+        // 5, 6, 7. Whitespace & Newlines: \s*[\r\n]+ | \s+(?!\S) | \s+
+        size_t ws_end        = pos;
+        size_t last_nl_end   = pos;
+        size_t last_ws_start = pos;
+        size_t ws_count      = 0u;
+        while (ws_end < n) {
+            const auto dn      = decode_utf8_at(text, ws_end);
+            const O200kCat cn  = classify_o200k_cp(dn.codepoint, dn.valid);
+            if (cn != O200kCat::Whitespace && cn != O200kCat::Newline) {
+                break;
+            }
+            last_ws_start = ws_end;
+            ws_end       += dn.length;
+            ++ws_count;
+            if (cn == O200kCat::Newline) {
+                last_nl_end = ws_end;
+            }
+        }
+        if (last_nl_end > pos) {
+            pieces.push_back(text.substr(pos, last_nl_end - pos));
+            pos = last_nl_end;
+        } else if (ws_end < n && ws_count >= 2u) {
+            pieces.push_back(text.substr(pos, last_ws_start - pos));
+            pos = last_ws_start;
+        } else {
+            pieces.push_back(text.substr(pos, ws_end - pos));
+            pos = ws_end;
+        }
+    }
+
+    return pieces;
+}
+
 PreTokenizerKind parse_pre_kind(std::string_view name) noexcept {
     const std::string low = to_lower_ascii(name);
-    if (low == "inkling2") {
-        return PreTokenizerKind::Inkling2;
+    if (low == "llama4" || low == "gpt-4o" || low == "gpt4o" ||
+        low == "o200k" || low == "o200k_base" || low == "inkling2") {
+        return PreTokenizerKind::O200k;
     }
-    if (low == "llama3" || low == "llama4" || low == "llama-bpe" || low == "smaug-bpe") {
+    if (low == "llama3" || low == "llama-bpe" || low == "smaug-bpe") {
         return PreTokenizerKind::Llama3;
     }
     if (low == "qwen2" || low == "deepseek-r1-qwen") {
@@ -379,14 +885,17 @@ std::string gpt2_unicode_to_bytes(std::string_view encoded_utf8) {
 std::vector<std::string_view> pretokenize_dfa(
     std::string_view text,
     PreTokenizerKind kind) {
-    std::vector<std::string_view> pieces;
     if (text.empty()) {
-        return pieces;
+        return {};
     }
+    if (kind == PreTokenizerKind::O200k || kind == PreTokenizerKind::Inkling2) {
+        return pretokenize_o200k_dfa(text);
+    }
+
+    std::vector<std::string_view> pieces;
     pieces.reserve(text.size() / 4u + 4u);
 
     const bool is_default  = (kind == PreTokenizerKind::DefaultGpt2);
-    const bool is_inkling2 = (kind == PreTokenizerKind::Inkling2);
     const bool case_ins    = !is_default;
     const size_t max_num_chunk =
         (kind == PreTokenizerKind::Qwen2)
@@ -397,19 +906,16 @@ std::vector<std::string_view> pretokenize_dfa(
     const size_t n = text.size();
     while (pos < n) {
         // 1. Standalone leading contractions ('s, 't, 're, 've, 'm, 'll, 'd)
-        if (!is_inkling2) {
-            if (const size_t clen = match_contraction_len(text, pos, case_ins); clen > 0u) {
-                pieces.push_back(text.substr(pos, clen));
-                pos += clen;
-                continue;
-            }
+        if (const size_t clen = match_contraction_len(text, pos, case_ins); clen > 0u) {
+            pieces.push_back(text.substr(pos, clen));
+            pos += clen;
+            continue;
         }
 
         const auto d0      = decode_utf8_at(text, pos);
         const CharClass c0 = classify_cp(d0.codepoint, d0.valid);
 
         // 2. Letters: [^\r\n\p{L}\p{N}]?\p{L}+  (or ' '?\p{L}+ for default GPT-2)
-        //    Inkling2 attaches trailing English contractions ('s|'t|'re|'ve|'m|'ll|'d) to the word.
         if (c0 == CharClass::Letter) {
             size_t end = pos + d0.length;
             while (end < n) {
@@ -418,9 +924,6 @@ std::vector<std::string_view> pretokenize_dfa(
                     break;
                 }
                 end += dn.length;
-            }
-            if (is_inkling2) {
-                end += match_contraction_len(text, end, true);
             }
             pieces.push_back(text.substr(pos, end - pos));
             pos = end;
@@ -442,9 +945,6 @@ std::vector<std::string_view> pretokenize_dfa(
                         break;
                     }
                     end += dn.length;
-                }
-                if (is_inkling2) {
-                    end += match_contraction_len(text, end, true);
                 }
                 pieces.push_back(text.substr(pos, end - pos));
                 pos = end;
@@ -771,6 +1271,8 @@ core::Result<Tokenizer> Tokenizer::from_gguf_file(const core::GgufFile& gguf) {
         spec.add_bos_token = ab->as_bool().value_or(false);
     } else if (spec.bos_token_id >= 0 &&
                (spec.pre_tokenizer == PreTokenizerKind::Llama3 ||
+                spec.pre_tokenizer == PreTokenizerKind::O200k ||
+                spec.pre_tokenizer == PreTokenizerKind::Inkling2 ||
                 spec.model == TokenizerModel::SentencePiece)) {
         spec.add_bos_token = true;
     }
