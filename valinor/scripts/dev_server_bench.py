@@ -58,7 +58,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 
 SCHEMA_VERSION = 1
@@ -67,6 +67,10 @@ TOOL_NAME = "valinor_dev_server_bench"
 
 WEIGHT_PROFILE_AGENTIC = "agentic_v1"
 WEIGHT_PROFILE_LEGACY = "legacy_bb6"
+
+DEFAULT_AGENTIC_MAX_TOKENS = 2048
+DEFAULT_LEGACY_MAX_TOKENS = 192
+DEFAULT_AGENTIC_REASONING_EFFORT = "medium"
 
 # ADR-0012 default internal weighting (`agentic_v1`, 8 categories, sum = 1.00)
 AGENTIC_CATEGORY_WEIGHTS: Dict[str, float] = {
@@ -192,76 +196,110 @@ LEGACY_CATEGORY_PROMPTS: Dict[str, List[Tuple[str, str]]] = {
     ],
 }
 
-# ADR-0012 default 8-category agentic prompt suite (`agentic_v1`).
+# ADR-0012 Rev 2 default 8-category agentic prompt suite (`agentic_v1`).
 # Each category carries 2 distinct calibrated prompts so passes=2 exercises varied tokens
 # even in deterministic greedy (temp=0, seed=42) mode.
-AGENTIC_CATEGORY_PROMPTS: Dict[str, List[Tuple[str, str]]] = {
+# - `chat`: 4-turn short conversational scripts (~10-25 words per user message)
+# - `thinking`: crisp ~40-65-word non-echoing engineering RCA / design trade-off prompts
+PromptPayload = Union[str, List[str]]
+
+AGENTIC_CATEGORY_PROMPTS: Dict[str, List[Tuple[str, PromptPayload]]] = {
     "chat": [
         (
             "chat-homelab-upgrades",
-            "I'm setting up a quiet home workstation that runs local coding assistants, a couple of Docker "
-            "media services, and nightly backups to an external NAS. Right now it has 64 GB of DDR5 RAM "
-            "and a single 2 TB NVMe drive, and I'm debating whether to spend my remaining budget on a "
-            "second NVMe drive for local model weights or put that money toward quieter case fans and a "
-            "battery UPS first. Can you walk me through how you'd prioritize those upgrades in plain, "
-            "everyday terms, what annoying failure modes I'd actually notice day to day if I skip the "
-            "UPS, and two or three quick questions I should ask myself before ordering parts?",
+            [
+                "I'm building a quiet home server for local coding models and backups. "
+                "Should I buy a second NVMe drive or a UPS first?",
+                "Makes sense. What battery size would I actually need for a 300-watt "
+                "machine to shut down cleanly during a power blip?",
+                "Got it. Once the UPS is covered, is it better to separate the OS and "
+                "model weights onto two drives?",
+                "Thanks! What single monthly maintenance check would you put on a reminder "
+                "so those backups don't silently fail?",
+            ],
         ),
         (
             "chat-travel-workflow",
-            "I'm heading out on a ten-day trip with a thin laptop and spotty hotel Wi-Fi, and I still "
-            "want to review a few pull requests, take structured reading notes, and draft a short project "
-            "update without constantly fighting flaky connections. I usually rely on cloud IDEs and "
-            "browser tabs for everything, so I'm not sure what breaks first once you go semi-offline. "
-            "Could you talk me through a simple, low-friction setup I can test tonight in under thirty "
-            "minutes, point out one or two sneaky gotchas people always forget before boarding, and "
-            "suggest a lightweight backup habit so I don't lose notes on the road?",
+            [
+                "I'm traveling for ten days with flaky hotel Wi-Fi. What's the simplest "
+                "offline workflow for reviewing pull requests and taking notes?",
+                "Nice. Is there anything easy to forget before boarding that usually "
+                "breaks when git or local docs go offline?",
+                "Good catch. How would you back up those markdown notes on the road "
+                "without relying on constant cloud sync?",
+                "Sounds easy enough. When I get back online, what's the cleanest way to "
+                "sync everything without merge headaches?",
+            ],
         ),
     ],
     "thinking": [
         (
             "thinking-p99-spike-rca",
-            "Reason carefully step by step before recommending a fix for this production incident: after "
-            "deploying a connection-pool refactor, our API service keeps median latency steady at 18 ms, "
-            "yet p99 latency spikes to 2.4 seconds every five minutes right when a background telemetry "
-            "job flushes batches. CPU usage stays under 35%, heap memory is flat, and database query "
-            "plans did not change, while active socket counts briefly double during each spike. Trace "
-            "the most plausible root causes, compare the trade-offs of tightening pool checkout timeouts "
-            "versus isolating the background flusher onto its own pool, and lay out a quick verification "
-            "plan to prove the cause before rolling out a patch.",
+            "After a connection-pool refactor, our API holds 18 ms median latency, but p99 spikes "
+            "to 2.4 s every five minutes when a background metrics job flushes. CPU stays low, heap "
+            "is flat, and SQL plans didn't change, yet active sockets briefly double. Diagnose the "
+            "likely cause, weigh timeout tuning versus pool isolation, and outline a quick verification test.",
         ),
         (
             "thinking-cache-eviction-design",
-            "Think through the architectural trade-offs before choosing a design: our multi-tenant "
-            "inference service shares one fixed VRAM block pool between interactive chat sessions (short "
-            "turns, strict TTFT SLA) and batch document summarizers (long 24K-token prompts, flexible "
-            "latency). Whenever three batch jobs arrive together, interactive p99 TTFT triples because "
-            "warm chat prefixes get evicted and must be re-prefilled from scratch. Analyze how simple "
-            "LRU fails here, compare partitioned pools against priority-weighted eviction with a reserved "
-            "interactive floor, identify two edge cases that could starve batch jobs, and recommend a "
-            "rollout plan with concrete guardrails.",
+            "Our multi-tenant inference server shares one VRAM KV block pool between interactive "
+            "chats (strict TTFT SLA) and 24K-token batch summarizers. Whenever three batch jobs "
+            "overlap, chat p99 TTFT triples as warm prefixes get evicted. Explain why plain LRU "
+            "fails, compare partitioned pools against a reserved interactive floor, note one "
+            "batch-starvation risk, and recommend a safe rollout.",
         ),
     ],
-    "code": LEGACY_CATEGORY_PROMPTS["code"],
-    "prose": LEGACY_CATEGORY_PROMPTS["prose"],
-    "file_edit": LEGACY_CATEGORY_PROMPTS["file_edit"],
-    "summarization": LEGACY_CATEGORY_PROMPTS["summarization"],
+    "code": list(LEGACY_CATEGORY_PROMPTS["code"]),
+    "prose": list(LEGACY_CATEGORY_PROMPTS["prose"]),
+    "file_edit": list(LEGACY_CATEGORY_PROMPTS["file_edit"]),
+    "summarization": list(LEGACY_CATEGORY_PROMPTS["summarization"]),
     "math": [
-        ("math-scheduler", LEGACY_CATEGORY_PROMPTS["reasoning"][0][1]),
+        (
+            "math-odd-sum-quadratic",
+            "Prove step by step that the sum of the first n odd positive integers equals n^2, "
+            "then solve 3x^2 - 14x + 8 = 0 and verify both roots.",
+        ),
         ("math-combinatorics", LEGACY_CATEGORY_PROMPTS["reasoning"][1][1]),
     ],
-    "json": LEGACY_CATEGORY_PROMPTS["json"],
+    "json": list(LEGACY_CATEGORY_PROMPTS["json"]),
 }
 
-CATEGORY_PROMPTS: Dict[str, List[Tuple[str, str]]] = AGENTIC_CATEGORY_PROMPTS
+CATEGORY_PROMPTS: Dict[str, List[Tuple[str, PromptPayload]]] = AGENTIC_CATEGORY_PROMPTS
+
+
+def resolve_phase1_max_tokens(max_tokens_arg: Optional[int], legacy_weights: bool = False) -> int:
+    """Resolve Phase 1 max_tokens per ADR-0012 Rev 2 (2048 default in agentic_v1; 192 in --legacy)."""
+    if max_tokens_arg is not None:
+        return max(1, int(max_tokens_arg))
+    return DEFAULT_LEGACY_MAX_TOKENS if legacy_weights else DEFAULT_AGENTIC_MAX_TOKENS
+
+
+def resolve_phase1_reasoning_effort(
+    reasoning_effort_arg: Optional[str], legacy_weights: bool = False
+) -> Optional[str]:
+    """Resolve Phase 1 reasoning_effort per ADR-0012 Rev 2.
+
+    In `agentic_v1` mode, default to `'medium'` so reasoning-effort-aware models (e.g. Muse-Glimmer
+    where server-default `high` = 256 consumes ~2,200-2,900 thinking tokens before emitting content)
+    still perform genuine chain-of-thought reasoning (~400-1,050 tokens) AND emit full category
+    content cleanly inside `max_tokens = 2048`. Non-effort templates ignore the field cleanly.
+    In `--legacy` mode, omit `reasoning_effort` completely to preserve exact prior legacy payloads.
+    Pass `--reasoning-effort server` to omit the field explicitly in `agentic_v1` mode.
+    """
+    if reasoning_effort_arg is not None:
+        cleaned = str(reasoning_effort_arg).strip().lower()
+        if not cleaned or cleaned in ("server", "default", "unset"):
+            return None
+        return cleaned
+    return None if legacy_weights else DEFAULT_AGENTIC_REASONING_EFFORT
 
 
 def resolve_weight_profile_spec(
     legacy_weights: bool = False,
-) -> Tuple[str, Dict[str, float], Dict[str, List[Tuple[str, str]]]]:
+) -> Tuple[str, Dict[str, float], Dict[str, List[Tuple[str, PromptPayload]]]]:
     """Return (weight_profile, category_weights, category_prompts) per ADR-0012."""
     if legacy_weights:
-        return WEIGHT_PROFILE_LEGACY, dict(LEGACY_CATEGORY_WEIGHTS), LEGACY_CATEGORY_PROMPTS
+        return WEIGHT_PROFILE_LEGACY, dict(LEGACY_CATEGORY_WEIGHTS), {k: list(v) for k, v in LEGACY_CATEGORY_PROMPTS.items()}
     return WEIGHT_PROFILE_AGENTIC, dict(AGENTIC_CATEGORY_WEIGHTS), AGENTIC_CATEGORY_PROMPTS
 
 
@@ -2620,8 +2658,9 @@ def _make_cold_chat_payload(
     max_tokens: int,
     temperature: float,
     seed: int,
+    reasoning_effort: Optional[str] = None,
 ) -> Dict[str, Any]:
-    return {
+    payload: Dict[str, Any] = {
         "model": model,
         "messages": [
             {"role": "user", "content": f"[{nonce[:8]}] {user_text}"},
@@ -2632,6 +2671,191 @@ def _make_cold_chat_payload(
         "stream": True,
         "cache_prompt": False,
     }
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
+    return payload
+
+
+def _run_multiturn_chat_pass(
+    client: HttpClient,
+    model: str,
+    cat: str,
+    pid: str,
+    p_idx: int,
+    turns: Sequence[str],
+    max_tokens: int,
+    temperature: float,
+    seed: int,
+    burst_threshold_ms: float,
+    reasoning_effort: Optional[str] = None,
+) -> Tuple[Dict[str, Any], int, List[str]]:
+    """Execute a sequential multi-turn dialogue (Turn 1 cold nonce, Turns 2..N warm prefix reuse)."""
+    nonce = make_nonce()
+    messages: List[Dict[str, Any]] = []
+    turn_recs: List[Dict[str, Any]] = []
+    pass_errors: List[str] = []
+    cold_cache_violations = 0
+
+    for turn_idx, user_text in enumerate(turns):
+        user_content = f"[{nonce[:8]}] {user_text}" if turn_idx == 0 else user_text
+        messages.append({"role": "user", "content": user_content})
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": [dict(m) for m in messages],
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+            "seed": int(seed + p_idx * 16 + turn_idx),
+            "stream": True,
+            "cache_prompt": True,
+        }
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
+        t_rec = client.post_chat_stream(payload, burst_threshold_ms=burst_threshold_ms, include_text=True)
+        content_txt = str(t_rec.pop("content_text", "") or "")
+        _reasoning_txt = str(t_rec.pop("reasoning_text", "") or "")
+        commentary_txt = str(t_rec.pop("commentary_text", "") or "")
+        t_rec["turn"] = turn_idx + 1
+        t_rec["user_words"] = len(user_text.split())
+        turn_recs.append(t_rec)
+
+        if not t_rec["ok"]:
+            pass_errors.append(f"Phase 1 {cat}[{p_idx}] turn {turn_idx + 1} failed: {t_rec.get('error')}")
+            break
+
+        # Turn 1 must be strictly cold (cached_tokens == 0); Turns 2..N expect warm KV prefix reuse.
+        if turn_idx == 0:
+            t1_cached = int(t_rec.get("cached_tokens") or 0)
+            if t1_cached > 0:
+                cold_cache_violations += 1
+                pass_errors.append(
+                    f"Phase 1 cold-cache violation in {cat}[{p_idx}] turn 1: cached_tokens={t1_cached} > 0"
+                )
+
+        reply_clean = content_txt.strip()
+        if not reply_clean:
+            reply_clean = commentary_txt.strip() or "Understood."
+        messages.append({"role": "assistant", "content": reply_clean})
+
+    ok_turns = [t for t in turn_recs if t["ok"]]
+    all_ok = (len(ok_turns) == len(turns)) and (len(ok_turns) > 0)
+    t1 = turn_recs[0] if turn_recs else {}
+    warm_turns = ok_turns[1:]
+
+    cold_ttft_ms = float(t1.get("ttft_ms") or 0.0)
+    cold_cached = int(t1.get("cached_tokens") or 0)
+    cold_ptok = int(t1.get("prompt_tokens") or 0)
+    cold_cli_pp = float(t1.get("client_pp_tps") or 0.0)
+    cold_srv_pp = t1.get("server_pp_tps")
+    cold_pp = float(t1.get("pp_tps") or 0.0)
+
+    warm_ttfts_ms = [float(t["ttft_ms"]) for t in warm_turns]
+    warm_cached_tokens = [int(t.get("cached_tokens") or 0) for t in warm_turns]
+    warm_ttft_p50_ms = round(statistics.median(warm_ttfts_ms), 4) if warm_ttfts_ms else None
+
+    total_ctok = sum(int(t.get("completion_tokens") or 0) for t in ok_turns)
+    total_ptok = sum(int(t.get("prompt_tokens") or 0) for t in ok_turns)
+    total_wall_ms = round(sum(float(t.get("wall_ms") or 0.0) for t in turn_recs), 4)
+    total_content_chars = sum(int(t.get("content_chars") or 0) for t in ok_turns)
+    total_reasoning_chars = sum(int(t.get("reasoning_chars") or 0) for t in ok_turns)
+    total_commentary_chars = sum(int(t.get("commentary_chars") or 0) for t in ok_turns)
+    finish_reasons = [t.get("finish_reason") for t in ok_turns]
+
+    agg_raw_gaps: List[float] = []
+    agg_collapsed_gaps: List[float] = []
+    agg_num_updates = 0
+    agg_decode_span_s = 0.0
+    agg_decode_tokens = 0
+    for t in ok_turns:
+        t_raw = [float(g) for g in t.get("update_gaps_ms", [])]
+        t_col = [float(g) for g in t.get("collapsed_gaps_ms", [])]
+        agg_raw_gaps.extend(t_raw)
+        agg_collapsed_gaps.extend(t_col)
+        agg_num_updates += int(t.get("num_collapsed_updates") or 0)
+        t_ctok = int(t.get("completion_tokens") or 0)
+        t_span_s = sum(t_raw) / 1000.0
+        if t_ctok > 1 and t_span_s > 0.0:
+            agg_decode_tokens += t_ctok - 1
+            agg_decode_span_s += t_span_s
+
+    if agg_decode_tokens > 0 and agg_decode_span_s > 0.0:
+        agg_decode_tps = agg_decode_tokens / agg_decode_span_s
+    elif total_ctok > 0 and total_wall_ms > 0.0:
+        agg_decode_tps = total_ctok / (total_wall_ms / 1000.0)
+    else:
+        agg_decode_tps = 0.0
+
+    gap_basis = agg_collapsed_gaps if agg_collapsed_gaps else agg_raw_gaps
+    agg_p50 = percentile(gap_basis, 50.0) if gap_basis else 0.0
+    agg_p99 = percentile(gap_basis, 99.0) if gap_basis else 0.0
+    agg_tpu = (total_ctok / agg_num_updates) if (total_ctok > 0 and agg_num_updates > 0) else 0.0
+    agg_total_tps = (total_ctok / (total_wall_ms / 1000.0)) if (total_ctok > 0 and total_wall_ms > 0.0) else 0.0
+
+    compact_turns = [
+        {
+            "turn": t["turn"],
+            "user_words": t.get("user_words", 0),
+            "ok": bool(t["ok"]),
+            "http_status": int(t.get("http_status") or 0),
+            "error": t.get("error"),
+            "prompt_tokens": int(t.get("prompt_tokens") or 0),
+            "cached_tokens": int(t.get("cached_tokens") or 0),
+            "completion_tokens": int(t.get("completion_tokens") or 0),
+            "ttft_ms": float(t.get("ttft_ms") or 0.0),
+            "wall_ms": float(t.get("wall_ms") or 0.0),
+            "decode_tps": float(t.get("decode_tps") or 0.0),
+            "update_p50_ms": float(t.get("update_p50_ms") or 0.0),
+            "update_p99_ms": float(t.get("update_p99_ms") or 0.0),
+            "tokens_per_update": float(t.get("tokens_per_update") or 0.0),
+            "num_collapsed_updates": int(t.get("num_collapsed_updates") or 0),
+            "update_gaps_ms": list(t.get("update_gaps_ms", [])),
+            "collapsed_gaps_ms": list(t.get("collapsed_gaps_ms", [])),
+            "content_chars": int(t.get("content_chars") or 0),
+            "reasoning_chars": int(t.get("reasoning_chars") or 0),
+            "commentary_chars": int(t.get("commentary_chars") or 0),
+            "finish_reason": t.get("finish_reason"),
+        }
+        for t in turn_recs
+    ]
+
+    combined: Dict[str, Any] = {
+        "ok": all_ok,
+        "http_status": int(turn_recs[-1].get("http_status") or 0) if turn_recs else 0,
+        "error": next((t.get("error") for t in turn_recs if not t.get("ok")), None),
+        "category": cat,
+        "prompt_id": f"{pid}-p{p_idx}",
+        "nonce": nonce,
+        "multi_turn": True,
+        "turn_count": len(turns),
+        "completed_turns": len(ok_turns),
+        "ttft_ms": round(cold_ttft_ms, 4),
+        "warm_ttft_p50_ms": warm_ttft_p50_ms,
+        "warm_ttfts_ms": [round(x, 4) for x in warm_ttfts_ms],
+        "warm_cached_tokens": warm_cached_tokens,
+        "wall_ms": total_wall_ms,
+        "prompt_tokens": cold_ptok,
+        "total_prompt_tokens": total_ptok,
+        "completion_tokens": total_ctok,
+        "cached_tokens": cold_cached,
+        "finish_reason": finish_reasons[-1] if finish_reasons else None,
+        "finish_reasons": finish_reasons,
+        "delta_chunks": sum(int(t.get("delta_chunks") or 0) for t in ok_turns),
+        "update_gaps_ms": agg_raw_gaps,
+        "collapsed_gaps_ms": agg_collapsed_gaps,
+        "num_collapsed_updates": agg_num_updates,
+        "update_p50_ms": round(agg_p50, 4),
+        "update_p99_ms": round(agg_p99, 4),
+        "tokens_per_update": round(agg_tpu, 4),
+        "decode_tps": round(agg_decode_tps, 4),
+        "total_tps": round(agg_total_tps, 4),
+        "client_pp_tps": round(cold_cli_pp, 4),
+        "server_pp_tps": cold_srv_pp,
+        "pp_tps": round(cold_pp, 4),
+        "content_chars": total_content_chars,
+        "reasoning_chars": total_reasoning_chars,
+        "commentary_chars": total_commentary_chars,
+        "turns": compact_turns,
+    }
+    return combined, cold_cache_violations, pass_errors
 
 
 def run_phase1_decode(
@@ -2645,8 +2869,9 @@ def run_phase1_decode(
     burst_threshold_ms: float,
     on_phase_change: Optional[Callable[[str], None]] = None,
     legacy_weights: bool = False,
+    reasoning_effort: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]], List[str]]:
-    """Phase 1: ADR-0012 weighted single-stream HTTP/SSE decode categories."""
+    """Phase 1: ADR-0012 Rev 2 weighted single-stream HTTP/SSE decode categories."""
     weight_profile, active_weights, active_prompts = resolve_weight_profile_spec(legacy_weights)
     t0 = time.perf_counter()
     errors: List[str] = []
@@ -2677,48 +2902,98 @@ def run_phase1_decode(
     single_stream: Dict[str, List[Dict[str, Any]]] = {}
     cat_summary: Dict[str, Dict[str, Any]] = {}
     cold_cache_violations = 0
+    all_chat_warm_ttfts: List[float] = []
 
     for cat, weight in active_weights.items():
         prompts = active_prompts[cat]
         cat_recs: List[Dict[str, Any]] = []
         dec_vals: List[float] = []
         ttft_vals: List[float] = []
+        warm_ttft_vals: List[float] = []
+        warm_cached_vals: List[int] = []
         all_collapsed_gaps: List[float] = []
         all_fallback_gaps: List[float] = []
         tpu_vals: List[float] = []
+        ctok_vals: List[int] = []
         cached_list: List[int] = []
+        content_chars_total = 0
+        reasoning_chars_total = 0
+        commentary_chars_total = 0
+        content_chars_per_pass: List[int] = []
+        finish_reasons: List[Optional[str]] = []
+        turns_per_pass = 1
 
         for p_idx in range(max(1, passes)):
-            pid, ptext = prompts[p_idx % len(prompts)]
-            nonce = make_nonce()
-            payload = _make_cold_chat_payload(
-                model=model,
-                nonce=nonce,
-                user_text=ptext,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                seed=seed + p_idx,
-            )
-            rec = client.post_chat_stream(payload, burst_threshold_ms=burst_threshold_ms)
-            rec["category"] = cat
-            rec["prompt_id"] = f"{pid}-p{p_idx}"
-            rec["nonce"] = nonce
-            cat_recs.append(rec)
-
-            if not rec["ok"]:
-                errors.append(f"Phase 1 {cat}[{p_idx}] failed: {rec.get('error')}")
-                continue
-
-            ct_cached = int(rec.get("cached_tokens") or 0)
-            cached_list.append(ct_cached)
-            if ct_cached > 0:
-                cold_cache_violations += 1
-                errors.append(
-                    f"Phase 1 cold-cache violation in {cat}[{p_idx}]: cached_tokens={ct_cached} > 0"
+            pid, pspec = prompts[p_idx % len(prompts)]
+            is_multi = isinstance(pspec, (list, tuple)) and len(pspec) > 1
+            if is_multi:
+                turns_per_pass = len(pspec)
+                rec, mt_cold_viol, mt_errs = _run_multiturn_chat_pass(
+                    client=client,
+                    model=model,
+                    cat=cat,
+                    pid=pid,
+                    p_idx=p_idx,
+                    turns=pspec,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    seed=seed,
+                    burst_threshold_ms=burst_threshold_ms,
+                    reasoning_effort=reasoning_effort,
                 )
+                cold_cache_violations += mt_cold_viol
+                errors.extend(mt_errs)
+                cat_recs.append(rec)
+                if not rec["ok"]:
+                    continue
+                cached_list.append(int(rec.get("cached_tokens") or 0))
+                w_ttfts = [float(x) for x in rec.get("warm_ttfts_ms", [])]
+                warm_ttft_vals.extend(w_ttfts)
+                if cat == "chat":
+                    all_chat_warm_ttfts.extend(w_ttfts)
+                warm_cached_vals.extend(int(x) for x in rec.get("warm_cached_tokens", []))
+                finish_reasons.extend(rec.get("finish_reasons", []))
+            else:
+                ptext = pspec[0] if isinstance(pspec, (list, tuple)) else str(pspec)
+                nonce = make_nonce()
+                payload = _make_cold_chat_payload(
+                    model=model,
+                    nonce=nonce,
+                    user_text=ptext,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    seed=seed + p_idx,
+                    reasoning_effort=reasoning_effort,
+                )
+                rec = client.post_chat_stream(payload, burst_threshold_ms=burst_threshold_ms)
+                rec["category"] = cat
+                rec["prompt_id"] = f"{pid}-p{p_idx}"
+                rec["nonce"] = nonce
+                cat_recs.append(rec)
+
+                if not rec["ok"]:
+                    errors.append(f"Phase 1 {cat}[{p_idx}] failed: {rec.get('error')}")
+                    continue
+
+                ct_cached = int(rec.get("cached_tokens") or 0)
+                cached_list.append(ct_cached)
+                if ct_cached > 0:
+                    cold_cache_violations += 1
+                    errors.append(
+                        f"Phase 1 cold-cache violation in {cat}[{p_idx}]: cached_tokens={ct_cached} > 0"
+                    )
+                finish_reasons.append(rec.get("finish_reason"))
 
             dec_vals.append(float(rec["decode_tps"]))
             ttft_vals.append(float(rec["ttft_ms"]))
+            ctok_vals.append(int(rec.get("completion_tokens") or 0))
+            c_ch = int(rec.get("content_chars") or 0)
+            r_ch = int(rec.get("reasoning_chars") or 0)
+            cm_ch = int(rec.get("commentary_chars") or 0)
+            content_chars_total += c_ch
+            reasoning_chars_total += r_ch
+            commentary_chars_total += cm_ch
+            content_chars_per_pass.append(c_ch)
             all_collapsed_gaps.extend(float(g) for g in rec.get("collapsed_gaps_ms", []))
             all_fallback_gaps.extend(float(g) for g in rec.get("update_gaps_ms", []))
             if float(rec.get("tokens_per_update", 0.0)) > 0.0:
@@ -2726,17 +3001,82 @@ def run_phase1_decode(
 
         single_stream[cat] = cat_recs
         gap_pool = all_collapsed_gaps if all_collapsed_gaps else all_fallback_gaps
-        cat_summary[cat] = {
+        csum: Dict[str, Any] = {
             "weight": weight,
             "passes": len(cat_recs),
             "ok_passes": len(dec_vals),
+            "turns_per_pass": turns_per_pass,
+            "completion_tokens_median": round(statistics.median(ctok_vals), 1) if ctok_vals else 0.0,
             "decode_tps_median": round(statistics.median(dec_vals), 4) if dec_vals else 0.0,
             "ttft_p50_ms": round(statistics.median(ttft_vals), 4) if ttft_vals else 0.0,
             "update_p50_ms": round(percentile(gap_pool, 50.0), 4) if gap_pool else 0.0,
             "update_p99_ms": round(percentile(gap_pool, 99.0), 4) if gap_pool else 0.0,
             "tokens_per_update_median": round(statistics.median(tpu_vals), 4) if tpu_vals else 0.0,
             "cached_tokens": cached_list,
+            "content_chars": content_chars_total,
+            "content_chars_min": min(content_chars_per_pass) if content_chars_per_pass else 0,
+            "reasoning_chars": reasoning_chars_total,
+            "commentary_chars": commentary_chars_total,
+            "finish_reasons": finish_reasons,
         }
+        if turns_per_pass > 1:
+            csum["warm_ttft_p50_ms"] = round(statistics.median(warm_ttft_vals), 4) if warm_ttft_vals else None
+            csum["warm_cached_tokens"] = warm_cached_vals
+        cat_summary[cat] = csum
+
+    # ADR-0012 Rev 2 Sanity Guard (`agentic_content_emission`):
+    # In agentic_v1 mode (when max_tokens >= 512 / default 2048), flag FAIL if any category
+    # ends with content_chars == 0 (catches silent <think> truncation immediately!).
+    # Explicitly NOT enforced in --legacy mode (max_tokens = 192 intentionally truncates thinking models).
+    guard_enforced = (not legacy_weights) and (int(max_tokens) >= 512)
+    zero_content_cats: List[str] = []
+    zero_content_violations: List[str] = []
+    for cat in active_weights:
+        cat_zero = False
+        for rec in single_stream.get(cat, []):
+            if not rec.get("ok"):
+                continue
+            if int(rec.get("content_chars") or 0) <= 0:
+                cat_zero = True
+                zero_content_violations.append(
+                    f"{cat} ({rec.get('prompt_id')}): content_chars=0 "
+                    f"(reasoning_chars={rec.get('reasoning_chars', 0)}, finish_reason={rec.get('finish_reason')!r})"
+                )
+            elif rec.get("multi_turn") and isinstance(rec.get("turns"), list):
+                for t in rec["turns"]:
+                    if t.get("ok") and int(t.get("content_chars") or 0) <= 0:
+                        cat_zero = True
+                        zero_content_violations.append(
+                            f"{cat} ({rec.get('prompt_id')} turn {t.get('turn')}): content_chars=0 "
+                            f"(reasoning_chars={t.get('reasoning_chars', 0)}, finish_reason={t.get('finish_reason')!r})"
+                        )
+        if cat_zero:
+            zero_content_cats.append(cat)
+
+    content_guard_passed = (not guard_enforced) or (len(zero_content_violations) == 0)
+    if guard_enforced and not content_guard_passed:
+        errors.append(
+            f"Phase 1 agentic_content_emission guard failed ({len(zero_content_violations)} zero-content output(s)): "
+            + "; ".join(zero_content_violations[:4])
+        )
+    content_emission_guard: Dict[str, Any] = {
+        "name": "agentic_content_emission",
+        "enforced": guard_enforced,
+        "max_tokens": int(max_tokens),
+        "passed": content_guard_passed,
+        "zero_content_categories": zero_content_cats,
+        "violations": zero_content_violations,
+        "detail": (
+            f"PASS (all {len(active_weights)} categories emitted content_chars > 0 at max_tokens={max_tokens})"
+            if (guard_enforced and content_guard_passed)
+            else (
+                f"FAIL: {len(zero_content_violations)} zero-content output(s) in {zero_content_cats}: "
+                + "; ".join(zero_content_violations[:3])
+                if guard_enforced
+                else f"not enforced (profile={weight_profile}, max_tokens={max_tokens})"
+            )
+        ),
+    }
 
     # Weighted roll-up against declared ADR-0012 weight profile
     w_sum = 0.0
@@ -2755,10 +3095,13 @@ def run_phase1_decode(
             w_tpu += weight * cm["tokens_per_update_median"]
             w_sum += weight
 
+    chat_warm_ttft_p50_ms = round(statistics.median(all_chat_warm_ttfts), 4) if all_chat_warm_ttfts else None
     elapsed_s = round(time.perf_counter() - t0, 3)
     phase1 = {
         "weight_profile": weight_profile,
         "weights": dict(active_weights),
+        "max_tokens": int(max_tokens),
+        "reasoning_effort": reasoning_effort,
         "elapsed_s": elapsed_s,
         "warmup_records": warmup_records,
         "categories": cat_summary,
@@ -2767,7 +3110,9 @@ def run_phase1_decode(
         "update_p99_ms": round(w_p99 / w_sum, 4) if w_sum > 0.0 else 0.0,
         "tokens_per_update_median": round(w_tpu / w_sum, 4) if w_sum > 0.0 else 0.0,
         "cold_ttft_p50_ms": round(w_ttft / w_sum, 4) if w_sum > 0.0 else 0.0,
+        "chat_warm_ttft_p50_ms": chat_warm_ttft_p50_ms,
         "cold_cache_violations": cold_cache_violations,
+        "content_emission_guard": content_emission_guard,
     }
     return phase1, single_stream, errors
 
@@ -2783,8 +3128,24 @@ def run_phase2_prefill(
     seed: int,
     burst_threshold_ms: float,
     on_phase_change: Optional[Callable[[str], None]] = None,
+    skip_prefill: bool = False,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], float, List[str]]:
     """Phase 2: Fast cold prefill sweep with 1-shot tokenizer ratio self-calibration."""
+    if skip_prefill:
+        return (
+            {
+                "skipped": True,
+                "reason": "--skip-prefill",
+                "elapsed_s": 0.0,
+                "calibrated_chars_per_token": 4.0,
+                "warmup": None,
+                "depths": {},
+                "cold_cache_violations": 0,
+            },
+            [],
+            4.0,
+            [],
+        )
     t0 = time.perf_counter()
     if on_phase_change:
         on_phase_change("phase2_prefill")
@@ -4550,22 +4911,31 @@ def format_terminal_summary(report: Dict[str, Any]) -> str:
         lines.append(f"  Phase 0 Autopilot Drift: {p0_drift.get('detail', '')}")
 
     wp = report.get("weight_profile") or p1.get("weight_profile") or WEIGHT_PROFILE_AGENTIC
+    max_tok_disp = p1.get("max_tokens") or report.get("config", {}).get("max_tokens")
+    chat_w_ttft = p1.get("chat_warm_ttft_p50_ms")
+    chat_w_str = f" | chat_warm_ttft={chat_w_ttft:.1f} ms" if chat_w_ttft is not None else ""
     lines.append(
-        f"  Decode (Phase 1, {p1['elapsed_s']:.1f}s, profile={wp}): "
+        f"  Decode (Phase 1, {p1['elapsed_s']:.1f}s, profile={wp}, max_tokens={max_tok_disp}): "
         f"weighted={s['weighted_decode_tps']:.2f} t/s | "
         f"upd_p50={s['update_p50_ms']:.2f} ms | upd_p99={s['update_p99_ms']:.2f} ms | "
-        f"tok/upd={s['tokens_per_update_median']:.2f} | cold_ttft={s['cold_ttft_p50_ms']:.1f} ms"
+        f"tok/upd={s['tokens_per_update_median']:.2f} | cold_ttft={s['cold_ttft_p50_ms']:.1f} ms{chat_w_str}"
     )
+    ce_guard = p1.get("content_emission_guard")
+    if isinstance(ce_guard, dict) and ce_guard.get("enforced"):
+        lines.append(f"    Content Emission Guard: {ce_guard.get('detail', '')}")
 
-    pf_parts: List[str] = []
-    for entry in report["prefill"]:
-        if entry.get("skipped"):
-            pf_parts.append(f"{entry['label']}=SKIP")
-        else:
-            pf_parts.append(
-                f"{entry['label']}({int(round(entry.get('prompt_tokens_median', 0)))}t)={entry.get('pp_tps_median', 0.0):.1f} t/s"
-            )
-    lines.append(f"  Prefill (Phase 2, {p2['elapsed_s']:.1f}s): " + " | ".join(pf_parts))
+    if p2.get("skipped"):
+        lines.append(f"  Prefill (Phase 2): SKIPPED ({p2.get('reason', '--skip-prefill')})")
+    else:
+        pf_parts: List[str] = []
+        for entry in report["prefill"]:
+            if entry.get("skipped"):
+                pf_parts.append(f"{entry['label']}=SKIP")
+            else:
+                pf_parts.append(
+                    f"{entry['label']}({int(round(entry.get('prompt_tokens_median', 0)))}t)={entry.get('pp_tps_median', 0.0):.1f} t/s"
+                )
+        lines.append(f"  Prefill (Phase 2, {p2['elapsed_s']:.1f}s): " + " | ".join(pf_parts))
 
     if p3.get("skipped"):
         lines.append(f"  Concurrency (Phase 3): SKIPPED ({p3.get('reason', '')})")
@@ -4677,10 +5047,11 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
         "",
         "| Metric | Value |",
         "|---|---:|",
-        f"| Weighted Decode (`{wp}`, `temp={report['config']['temperature']}`) | `{s['weighted_decode_tps']:.2f} tok/s` |",
+        f"| Weighted Decode (`{wp}`, `max_tokens={report['config']['max_tokens']}`, `temp={report['config']['temperature']}`) | `{s['weighted_decode_tps']:.2f} tok/s` |",
         f"| Update Latency `p50` / `p99` | `{s['update_p50_ms']:.2f} ms` / `{s['update_p99_ms']:.2f} ms` |",
         f"| Tokens per Update (median) | `{s['tokens_per_update_median']:.2f}` |",
         f"| Cold TTFT `p50` | `{s['cold_ttft_p50_ms']:.2f} ms` |",
+        f"| Chat Warm TTFT `p50` (Turns 2-4) | `{s['chat_warm_ttft_p50_ms']:.2f} ms` |" if s.get("chat_warm_ttft_p50_ms") is not None else "| Chat Warm TTFT `p50` (Turns 2-4) | `n/a` |",
         f"| Warm Prefix TTFT (Phase 4) | `{s['warm_ttft_p50_ms']:.2f} ms` |" if s.get("warm_ttft_p50_ms") is not None else "| Warm Prefix TTFT (Phase 4) | `n/a` |",
     ]
     for entry in report["prefill"]:
@@ -4707,11 +5078,23 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
     if isinstance(p4c, dict) and not p4c.get("skipped"):
         md.append(f"| Phase 4C Live Semantic Telemetry | `{'PASS' if p4c.get('pass') else 'FAIL'}` |")
 
-    md.extend(["", "## Phase 1 Per-Category Breakdown", "", "| Category | Weight | Decode tok/s | Update p50 ms | Update p99 ms | tok/upd | Cold TTFT ms |", "|---|---:|---:|---:|---:|---:|---:|"])
+    ce_guard = p1.get("content_emission_guard")
+    if isinstance(ce_guard, dict) and ce_guard.get("enforced"):
+        md.append(f"| Agentic Content Emission Guard (`content_chars > 0`) | `{'PASS' if ce_guard.get('passed') else 'FAIL'}` |")
+
+    md.extend([
+        "",
+        "## Phase 1 Per-Category Breakdown",
+        "",
+        "| Category | Weight | Decode tok/s | Update p50 ms | Update p99 ms | tok/upd | Cold TTFT ms | Content Chars | Reasoning Chars | Finish |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ])
     for cat, cm in p1["categories"].items():
+        frs = ",".join(str(x or "?") for x in cm.get("finish_reasons", [])) or "-"
         md.append(
             f"| `{cat}` | {cm['weight']:.2f} | {cm['decode_tps_median']:.2f} | {cm['update_p50_ms']:.2f} | "
-            f"{cm['update_p99_ms']:.2f} | {cm['tokens_per_update_median']:.2f} | {cm['ttft_p50_ms']:.2f} |"
+            f"{cm['update_p99_ms']:.2f} | {cm['tokens_per_update_median']:.2f} | {cm['ttft_p50_ms']:.2f} | "
+            f"{int(cm.get('content_chars', 0))} | {int(cm.get('reasoning_chars', 0))} | `{frs}` |"
         )
 
     bc = report.get("baseline_comparison")
@@ -4801,16 +5184,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (default: 0.0 greedy)")
     p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42)")
-    p.add_argument("--max-tokens", type=int, default=192, help="Max completion tokens for Phase 1 decode (default: 192)")
+    p.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Max completion tokens for Phase 1 decode (default: 2048 for agentic_v1; 192 for --legacy)",
+    )
+    p.add_argument(
+        "--reasoning-effort",
+        type=str,
+        default=None,
+        help="Optional Phase 1 reasoning_effort override (default: 'medium' for agentic_v1, server default for --legacy; pass 'server' to omit)",
+    )
     p.add_argument("--burst-threshold-ms", type=float, default=2.0, help="SSE speculative burst-collapse threshold in ms (default: 2.0)")
 
     p.add_argument("--prefill-depths", default="1656,6024,11984,23648", help="Comma-separated Phase 2 prefill token depths")
     p.add_argument("--prefill-runs", type=int, default=2, help="Measured cold runs per prefill depth (default: 2)")
     p.add_argument("--prefill-warmup", type=int, default=1, help="Warmup runs at first prefill depth (default: 1)")
+    p.add_argument("--skip-prefill", action="store_true", help="Skip Phase 2 cold prefill sweep")
 
     p.add_argument("--concurrency", default="auto", help="Phase 3 concurrent stream count or 'auto' (default: auto = min(8, detected_slots))")
-    p.add_argument("--no-concurrency", action="store_true", help="Skip Phase 3 concurrency burst")
-    p.add_argument("--no-phase4", action="store_true", help="Skip Phase 4 (4A/4B/4C) cache, long-ctx & telemetry guards")
+    p.add_argument("--no-concurrency", "--skip-concurrency", dest="no_concurrency", action="store_true", help="Skip Phase 3 concurrency burst")
+    p.add_argument("--no-phase4", "--skip-phase4", dest="no_phase4", action="store_true", help="Skip Phase 4 (4A/4B/4C) cache, long-ctx & telemetry guards")
     p.add_argument("--phase4-prefix-tokens", type=int, default=6000, help="Phase 4A shared prefix token target (default: 6000)")
     p.add_argument("--cache-disk-dir", type=pathlib.Path, default=None, help="Server .valkv disk cache directory for Phase 4A SSD write-storm audit")
     p.add_argument("--learned-prefixes-path", type=pathlib.Path, default=None, help="Server learned-prefixes.json path for Phase 4A compactness & stall audit")
@@ -4912,6 +5307,9 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
 
     legacy_weights = bool(getattr(args, "legacy", False))
     weight_profile, active_weights, _ = resolve_weight_profile_spec(legacy_weights)
+    eff_max_tokens = resolve_phase1_max_tokens(getattr(args, "max_tokens", None), legacy_weights)
+    eff_reasoning_effort = resolve_phase1_reasoning_effort(getattr(args, "reasoning_effort", None), legacy_weights)
+    skip_prefill = bool(getattr(args, "skip_prefill", False))
 
     try:
         # Phase 1: Single-Stream HTTP/SSE Decode
@@ -4922,10 +5320,11 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             warmup=args.warmup,
             temperature=args.temp,
             seed=args.seed,
-            max_tokens=args.max_tokens,
+            max_tokens=eff_max_tokens,
             burst_threshold_ms=args.burst_threshold_ms,
             on_phase_change=observer.set_phase,
             legacy_weights=legacy_weights,
+            reasoning_effort=eff_reasoning_effort,
         )
         all_failures.extend(p1_errs)
 
@@ -4941,6 +5340,7 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             seed=args.seed,
             burst_threshold_ms=args.burst_threshold_ms,
             on_phase_change=observer.set_phase,
+            skip_prefill=skip_prefill,
         )
         all_failures.extend(p2_errs)
 
@@ -4959,8 +5359,11 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         all_failures.extend(p3_errs)
 
         # Count completed requests & cold prefill peak ahead of Phase 4C
+        # Multi-turn chat passes send N sequential HTTP turns; count each completed turn!
         p1_ok_count = sum(1 for r in phase1.get("warmup_records", []) if r.get("ok")) + sum(
-            1 for recs in single_stream.values() for r in recs if r.get("ok")
+            (int(r.get("completed_turns") or 0) if r.get("multi_turn") else (1 if r.get("ok") else 0))
+            for recs in single_stream.values()
+            for r in recs
         )
         p2_ok_count = (1 if (phase2.get("warmup") and int(phase2["warmup"].get("prompt_tokens") or 0) > 0) else 0) + sum(
             int(e.get("runs") or 0) for e in prefill_list if not e.get("skipped")
@@ -5062,14 +5465,18 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         "checks": phase4.get("checks", {}),
     }
 
+    content_guard = phase1.get("content_emission_guard", {"enforced": False, "passed": True, "detail": "not evaluated"})
     summary: Dict[str, Any] = {
         "weight_profile": weight_profile,
+        "max_tokens": eff_max_tokens,
         "weighted_decode_tps": phase1["weighted_decode_tps"],
         "update_p50_ms": phase1["update_p50_ms"],
         "update_p99_ms": phase1["update_p99_ms"],
         "tokens_per_update_median": phase1["tokens_per_update_median"],
         "cold_ttft_p50_ms": phase1["cold_ttft_p50_ms"],
+        "chat_warm_ttft_p50_ms": phase1.get("chat_warm_ttft_p50_ms"),
         "warm_ttft_p50_ms": phase4.get("warm_ttft_ms"),
+        "agentic_content_emission_passed": bool(content_guard.get("passed", True)),
         "concurrency_aggregate_decode_tps": phase3.get("aggregate_decode_tps"),
         "concurrency_streams": phase3.get("concurrency", 0) if not phase3.get("skipped") else 0,
         "wddm_shared_spill_mib": os_vram.get("wddm_shared_spill_mib"),
@@ -5122,6 +5529,11 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             "name": "cold_cache_hygiene",
             "passed": total_cold_cache_violations == 0,
             "detail": f"cold_cache_violations={total_cold_cache_violations} (required 0)",
+        },
+        {
+            "name": "agentic_content_emission",
+            "passed": bool(content_guard.get("passed", True)),
+            "detail": str(content_guard.get("detail", "")),
         },
         {
             "name": "phase4_swa_cache_protocol",
@@ -5184,10 +5596,12 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             "warmup": args.warmup,
             "temperature": args.temp,
             "seed": args.seed,
-            "max_tokens": args.max_tokens,
+            "max_tokens": eff_max_tokens,
+            "reasoning_effort": eff_reasoning_effort,
             "unique_nonce": True,
             "burst_threshold_ms": args.burst_threshold_ms,
             "prefill_depths": depths,
+            "prefill_skipped": skip_prefill,
             "prefill_runs": args.prefill_runs,
             "prefill_warmup": args.prefill_warmup,
             "concurrency": args.concurrency,

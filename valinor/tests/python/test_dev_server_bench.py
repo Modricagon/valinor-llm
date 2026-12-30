@@ -48,6 +48,7 @@ class _MockServerConfig:
         self.inject_phase4_swa_503 = False
         self.inject_phase4_swa_sse_error = False
         self.inject_phase4_truncate_256 = False
+        self.inject_reasoning_only_substring: Optional[str] = None
         self.inject_wddm_spill_mib: Optional[float] = 0.0
         self.peak_local_mib: float = 14800.0
         self.dxgi_local_budget_mib: float = 15419.46
@@ -61,6 +62,8 @@ class _MockServerConfig:
         # Request tracking
         self.lock = threading.Lock()
         self.seen_system_prefixes: Dict[str, int] = {}
+        self.seen_chat_first_msgs: Dict[str, int] = {}
+        self.recorded_posts: List[Dict[str, Any]] = []
         self.request_count = 0
 
 
@@ -213,18 +216,27 @@ class _MockValinorHandler(http.server.BaseHTTPRequestHandler):
 
         with cfg.lock:
             cfg.request_count += 1
+            cfg.recorded_posts.append(body)
             cached_tokens = 0
             if cache_prompt and is_p4_shared and not is_p4_div:
                 prev = cfg.seen_system_prefixes.get(sys_text, 0)
                 if prev > 0 and not cfg.inject_phase4_warm_miss:
                     cached_tokens = max(16, int(len(sys_text) / 4.0) - 16)
                 cfg.seen_system_prefixes[sys_text] = prev + 1
+            elif cache_prompt and messages and messages[0].get("role") == "user":
+                first_u = str(messages[0].get("content", ""))
+                prev_c = cfg.seen_chat_first_msgs.get(first_u, 0)
+                if prev_c > 0:
+                    cached_tokens = max(16, est_prompt_tokens - 16)
+                cfg.seen_chat_first_msgs[first_u] = prev_c + 1
 
         if not cache_prompt:
             if is_prefill_sweep and cfg.inject_cold_cache_hit_phase2:
                 cached_tokens = 128
             elif (not is_prefill_sweep) and max_tokens_present and req_max_tokens >= 64 and cfg.inject_cold_cache_hit_phase1:
                 cached_tokens = 64
+        elif len(messages) == 1 and (not is_p4_shared) and max_tokens_present and req_max_tokens >= 64 and cfg.inject_cold_cache_hit_phase1:
+            cached_tokens = 64
 
         # Synthetic SWA HTTP 503 failure on Phase 4 continuation
         if is_p4_cont and cfg.inject_phase4_swa_503:
@@ -293,12 +305,19 @@ class _MockValinorHandler(http.server.BaseHTTPRequestHandler):
             n_bursts = 2 if (is_prefill_sweep or req_max_tokens <= 64) else cfg.bursts_per_request
             toks_per_burst = cfg.tokens_per_burst
             completion_tokens = n_bursts * toks_per_burst
+            emit_reasoning_only = bool(
+                cfg.inject_reasoning_only_substring
+                and cfg.inject_reasoning_only_substring in user_text
+            )
             for b in range(n_bursts):
                 if b > 0:
                     time.sleep(cfg.burst_delay_s)
                 for t in range(toks_per_burst):
                     # First burst emits reasoning_content on token 0 to verify both delta fields work
-                    delta_key = "reasoning_content" if (b == 0 and t == 0) else "content"
+                    if emit_reasoning_only:
+                        delta_key = "reasoning_content"
+                    else:
+                        delta_key = "reasoning_content" if (b == 0 and t == 0) else "content"
                     emit_sse(
                         {
                             "id": "chatcmpl-mock",
@@ -711,6 +730,58 @@ class TestDevServerBench(unittest.TestCase):
                 "run_concurrency": False,
             },
         )
+
+    # 8. ADR-0012 Rev 2: multi-turn 4-turn chat, default max_tokens=2048 vs --legacy 192, content_chars > 0 guard
+    def test_adr0012_rev2_multiturn_chat_max_tokens_and_content_guard(self) -> None:
+        cfg = _MockServerConfig()
+        with _MockServerContext(cfg) as srv:
+            # 8a. Default agentic_v1 (no --max-tokens) -> 2048, 4-turn chat with warm Turns 2-4, content guard PASS
+            args_ag = dsb.build_arg_parser().parse_args([
+                "--url", srv.url, "--passes", "1", "--warmup", "0",
+                "--skip-prefill", "--skip-concurrency", "--skip-phase4",
+                "--no-observer", "--skip-phase0", "--timeout", "15.0",
+            ])
+            rc_ag, rep_ag = dsb.run_benchmark(args_ag)
+            self.assertEqual(rc_ag, 0, rep_ag["failures"])
+            self.assertEqual(rep_ag["weight_profile"], "agentic_v1")
+            self.assertEqual(rep_ag["config"]["max_tokens"], 2048)
+            self.assertTrue(rep_ag["phase1_decode"]["content_emission_guard"]["enforced"])
+            self.assertTrue(rep_ag["phase1_decode"]["content_emission_guard"]["passed"])
+            chat_rec = rep_ag["single_stream"]["chat"][0]
+            self.assertTrue(chat_rec["multi_turn"])
+            self.assertEqual(chat_rec["turn_count"], 4)
+            self.assertEqual(chat_rec["cached_tokens"], 0)
+            self.assertEqual(chat_rec["turns"][0]["cached_tokens"], 0)
+            self.assertTrue(all(t["cached_tokens"] > 0 for t in chat_rec["turns"][1:]))
+            self.assertIsNotNone(rep_ag["summary"]["chat_warm_ttft_p50_ms"])
+            self.assertEqual([len(p["messages"]) for p in cfg.recorded_posts[:4]], [1, 3, 5, 7])
+            self.assertTrue(all(p["max_tokens"] == 2048 for p in cfg.recorded_posts))
+
+            # 8b. --legacy (no --max-tokens) -> 192, 6 single-turn categories, guard NOT enforced
+            cfg.recorded_posts.clear()
+            args_leg = dsb.build_arg_parser().parse_args([
+                "--url", srv.url, "--legacy", "--passes", "1", "--warmup", "0",
+                "--skip-prefill", "--skip-concurrency", "--skip-phase4",
+                "--no-observer", "--skip-phase0", "--timeout", "15.0",
+            ])
+            rc_leg, rep_leg = dsb.run_benchmark(args_leg)
+            self.assertEqual(rc_leg, 0, rep_leg["failures"])
+            self.assertEqual(rep_leg["weight_profile"], "legacy_bb6")
+            self.assertEqual(rep_leg["config"]["max_tokens"], 192)
+            self.assertEqual(len(cfg.recorded_posts), 6)
+            self.assertTrue(all(p["max_tokens"] == 192 for p in cfg.recorded_posts))
+            self.assertFalse(rep_leg["phase1_decode"]["content_emission_guard"]["enforced"])
+
+            # 8c. Reasoning-only zero-content output -> FAIL in agentic_v1 (2048), PASS in --legacy (192)
+            cfg.inject_reasoning_only_substring = "Output ONLY valid JSON"
+            rc_fail, rep_fail = dsb.run_benchmark(args_ag)
+            self.assertEqual(rc_fail, 1)
+            self.assertFalse(rep_fail["phase1_decode"]["content_emission_guard"]["passed"])
+            self.assertIn("json", rep_fail["phase1_decode"]["content_emission_guard"]["zero_content_categories"])
+
+            rc_leg_ok, rep_leg_ok = dsb.run_benchmark(args_leg)
+            self.assertEqual(rc_leg_ok, 0, rep_leg_ok["failures"])
+            self.assertTrue(rep_leg_ok["phase1_decode"]["content_emission_guard"]["passed"])
 
 
 if __name__ == "__main__":

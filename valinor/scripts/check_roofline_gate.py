@@ -969,11 +969,15 @@ def audit_dev_proxy_json(
                 continue
 
             total_checked_records += 1
+            turns_raw = r.get("turns") if (r.get("multi_turn") and isinstance(r.get("turns"), list) and r.get("turns")) else None
             ct_cached = r.get("cached_tokens", 0)
             if isinstance(ct_cached, list):
                 if any(int(x or 0) > 0 for x in ct_cached):
                     nonzero_cache_records += 1
             elif int(ct_cached or 0) > 0:
+                nonzero_cache_records += 1
+            elif turns_raw is not None and isinstance(turns_raw[0], dict) and int(turns_raw[0].get("cached_tokens") or 0) > 0:
+                # Multi-turn chat: Turn 1 must start strictly cold; Turns 2..N reuse KV prefix cleanly.
                 nonzero_cache_records += 1
 
             rec_dec = float(r.get("decode_tps", 0.0))
@@ -983,19 +987,45 @@ def audit_dev_proxy_json(
             rec_ptok = int(r.get("prompt_tokens", 0))
             raw_gaps = [float(x) for x in r.get("update_gaps_ms", [])]
 
-            if rec_ctok > 1 and raw_gaps and sum(raw_gaps) > 0.0 and rec_dec > 0.0:
-                expected_dec = (rec_ctok - 1) / (sum(raw_gaps) / 1000.0)
-                rel_err_gaps = abs(rec_dec - expected_dec) / max(expected_dec, 1e-9)
-                alt_den = (rec_wall - rec_ttft) / 1000.0
-                rel_err_wall = (
-                    abs(rec_dec - ((rec_ctok - 1) / alt_den)) / max((rec_ctok - 1) / alt_den, 1e-9)
-                    if alt_den > 0.0
-                    else 1.0
-                )
-                if min(rel_err_gaps, rel_err_wall) > 0.025:
-                    per_record_mismatches.append(
-                        f"{cat}/{r.get('prompt_id','?')}: decode_tps={rec_dec:.2f} vs recomputed={expected_dec:.2f}"
+            if turns_raw is not None:
+                ok_turns = [t for t in turns_raw if isinstance(t, dict) and t.get("ok", True)]
+                t_dec_toks = 0
+                t_gap_ms_sum = 0.0
+                for t in ok_turns:
+                    t_raw = [float(x) for x in t.get("update_gaps_ms", [])]
+                    t_ct = int(t.get("completion_tokens", 0))
+                    if t_ct > 1 and t_raw and sum(t_raw) > 0.0:
+                        t_dec_toks += t_ct - 1
+                        t_gap_ms_sum += sum(t_raw)
+                    t_col = collapse_update_gaps(t_raw, burst_thresh_ms=burst_thresh)
+                    if any(g >= burst_thresh for g in t_raw):
+                        all_update_gaps.extend(t_col)
+                    all_fallback_gaps.extend(t_raw)
+                if t_dec_toks > 0 and t_gap_ms_sum > 0.0 and rec_dec > 0.0:
+                    expected_dec = t_dec_toks / (t_gap_ms_sum / 1000.0)
+                    if abs(rec_dec - expected_dec) / max(expected_dec, 1e-9) > 0.025:
+                        per_record_mismatches.append(
+                            f"{cat}/{r.get('prompt_id','?')}: multi-turn decode_tps={rec_dec:.2f} vs recomputed={expected_dec:.2f}"
+                        )
+            else:
+                if rec_ctok > 1 and raw_gaps and sum(raw_gaps) > 0.0 and rec_dec > 0.0:
+                    expected_dec = (rec_ctok - 1) / (sum(raw_gaps) / 1000.0)
+                    rel_err_gaps = abs(rec_dec - expected_dec) / max(expected_dec, 1e-9)
+                    alt_den = (rec_wall - rec_ttft) / 1000.0
+                    rel_err_wall = (
+                        abs(rec_dec - ((rec_ctok - 1) / alt_den)) / max((rec_ctok - 1) / alt_den, 1e-9)
+                        if alt_den > 0.0
+                        else 1.0
                     )
+                    if min(rel_err_gaps, rel_err_wall) > 0.025:
+                        per_record_mismatches.append(
+                            f"{cat}/{r.get('prompt_id','?')}: decode_tps={rec_dec:.2f} vs recomputed={expected_dec:.2f}"
+                        )
+                # Recompute burst-collapsed gaps independently from raw gaps (matching dev_server_bench.py)
+                collapsed = collapse_update_gaps(raw_gaps, burst_thresh_ms=burst_thresh)
+                if any(g >= burst_thresh for g in raw_gaps):
+                    all_update_gaps.extend(collapsed)
+                all_fallback_gaps.extend(raw_gaps)
 
             if rec_ptok > 0 and rec_ttft > 0.0 and "client_pp_tps" in r and float(r["client_pp_tps"]) > 0.0:
                 expected_pp = rec_ptok / (rec_ttft / 1000.0)
@@ -1006,11 +1036,6 @@ def audit_dev_proxy_json(
 
             dec_vals.append(rec_dec)
             ttft_vals.append(rec_ttft)
-            # Recompute burst-collapsed gaps independently from raw gaps (matching dev_server_bench.py)
-            collapsed = collapse_update_gaps(raw_gaps, burst_thresh_ms=burst_thresh)
-            if any(g >= burst_thresh for g in raw_gaps):
-                all_update_gaps.extend(collapsed)
-            all_fallback_gaps.extend(raw_gaps)
 
         if dec_vals:
             gap_pool = all_update_gaps if all_update_gaps else all_fallback_gaps
@@ -1054,6 +1079,52 @@ def audit_dev_proxy_json(
         "categories": cat_metrics,
         "prefill": {},
     }
+
+    # 3b. ADR-0012 Rev 2 agentic_content_emission sanity guard (agentic_v1 with max_tokens >= 512)
+    p1_blk = data.get("phase1_decode") if isinstance(data.get("phase1_decode"), dict) else {}
+    ce_guard = p1_blk.get("content_emission_guard") if isinstance(p1_blk.get("content_emission_guard"), dict) else None
+    cfg_max_tok = int(cfg.get("max_tokens") or p1_blk.get("max_tokens") or 0)
+    any_content_chars_recorded = any(
+        isinstance(r, dict) and ("content_chars" in r)
+        for recs in ss.values()
+        if isinstance(recs, list)
+        for r in recs
+    )
+    enforce_ce = (
+        resolved_wp == WEIGHT_PROFILE_AGENTIC
+        and (
+            (ce_guard is not None and bool(ce_guard.get("enforced")))
+            or (cfg_max_tok >= 512 and any_content_chars_recorded)
+        )
+    )
+    if enforce_ce:
+        ce_violations: List[str] = []
+        if ce_guard is not None and not bool(ce_guard.get("passed", True)):
+            ce_violations.append(str(ce_guard.get("detail") or "content_emission_guard.passed=false"))
+        for cat, recs in ss.items():
+            if not isinstance(recs, list):
+                continue
+            for r in recs:
+                if not isinstance(r, dict) or not r.get("ok", True):
+                    continue
+                if "content_chars" in r and int(r.get("content_chars") or 0) <= 0:
+                    ce_violations.append(f"{cat}/{r.get('prompt_id','?')}: content_chars=0")
+                if r.get("multi_turn") and isinstance(r.get("turns"), list):
+                    for t in r["turns"]:
+                        if isinstance(t, dict) and t.get("ok", True) and "content_chars" in t and int(t.get("content_chars") or 0) <= 0:
+                            ce_violations.append(f"{cat}/{r.get('prompt_id','?')}[turn {t.get('turn','?')}]: content_chars=0")
+        ce_ok = len(ce_violations) == 0
+        checks.append(
+            CheckResult(
+                name=f"{topology_label}.agentic_content_emission",
+                passed=ce_ok,
+                detail=(
+                    f"PASS (all agentic_v1 categories emitted content_chars > 0 at max_tokens={cfg_max_tok or 'default'})"
+                    if ce_ok
+                    else f"FAIL: {'; '.join(ce_violations[:4])}"
+                ),
+            )
+        )
 
     # 4. Recompute Phase 2 prefill 2k/8k/16k/32k from raw per-run lists
     prefill_raw = data.get("prefill", [])
@@ -5291,41 +5362,79 @@ def run_selftest() -> int:
         rc_sub_bad, rep_sub_bad = run_gate({"error_logging_root": str(clean_sub)})
         assert rc_sub_bad == 1 and any(c["name"] == "hardening.error_logging" and not c["passed"] for c in rep_sub_bad["checks"])
 
-        # Case 8h: ADR-0012 agentic_v1 vs legacy_bb6 profile recomputation & cross-profile mismatch rejection
+        # Case 8h: ADR-0012 Rev 2 agentic_v1 (max_tokens=2048, multi-turn chat, content_chars > 0) vs legacy_bb6
         t2_agentic = td / "t2_agentic_v1.json"
         ag_gaps = [30.0, 0.01, 0.01, 0.01, 0.01] * 8
         ag_ss = {}
         for idx_c, cat in enumerate(AGENTIC_CATEGORY_WEIGHTS):
             dec = 160.0 + idx_c * 10.0
-            c_dur_ms = 40.0 * 1000.0 / dec
-            ag_ss[cat] = [{
-                "ok": True, "prompt_id": f"{cat}-0", "ttft_ms": 110.0, "wall_ms": 110.0 + c_dur_ms,
-                "prompt_tokens": 200, "completion_tokens": 41, "cached_tokens": 0,
-                "update_gaps_ms": ag_gaps, "decode_tps": dec,
-                "client_pp_tps": 200.0 / 0.11, "pp_tps": 200.0 / 0.11,
-            }]
+            if cat == "chat":
+                t_gaps = [30.0, 0.01, 0.01, 0.01, 0.01] * 2  # 10 gaps = 60.08 ms -> 10 tok / 0.06008 s
+                turn_ctok = 11
+                t_dec = (turn_ctok - 1) / (sum(t_gaps) / 1000.0)
+                turns = [
+                    {
+                        "turn": ti + 1, "ok": True, "prompt_tokens": 60 + ti * 40,
+                        "cached_tokens": 0 if ti == 0 else (48 + ti * 32),
+                        "completion_tokens": turn_ctok, "ttft_ms": 110.0 if ti == 0 else 42.0,
+                        "wall_ms": (110.0 if ti == 0 else 42.0) + sum(t_gaps),
+                        "update_gaps_ms": list(t_gaps), "decode_tps": round(t_dec, 4),
+                        "content_chars": 120, "reasoning_chars": 60, "finish_reason": "stop",
+                    }
+                    for ti in range(4)
+                ]
+                ag_ss[cat] = [{
+                    "ok": True, "prompt_id": "chat-0", "multi_turn": True, "turn_count": 4, "completed_turns": 4,
+                    "ttft_ms": 110.0, "warm_ttft_p50_ms": 42.0, "wall_ms": sum(t["wall_ms"] for t in turns),
+                    "prompt_tokens": 60, "completion_tokens": turn_ctok * 4, "cached_tokens": 0,
+                    "update_gaps_ms": [g for t in turns for g in t["update_gaps_ms"]],
+                    "decode_tps": round(t_dec, 4), "client_pp_tps": 60.0 / 0.11, "pp_tps": 60.0 / 0.11,
+                    "content_chars": 480, "reasoning_chars": 240, "finish_reason": "stop", "turns": turns,
+                }]
+            else:
+                c_dur_ms = 40.0 * 1000.0 / dec
+                ag_ss[cat] = [{
+                    "ok": True, "prompt_id": f"{cat}-0", "ttft_ms": 110.0, "wall_ms": 110.0 + c_dur_ms,
+                    "prompt_tokens": 200, "completion_tokens": 41, "cached_tokens": 0,
+                    "update_gaps_ms": ag_gaps, "decode_tps": dec,
+                    "client_pp_tps": 200.0 / 0.11, "pp_tps": 200.0 / 0.11,
+                    "content_chars": 180, "reasoning_chars": 90, "finish_reason": "stop",
+                }]
         exp_ag_dec = sum(AGENTIC_CATEGORY_WEIGHTS[c] * ag_ss[c][0]["decode_tps"] for c in AGENTIC_CATEGORY_WEIGHTS)
-        t2_agentic.write_text(
-            json.dumps({
-                "schema_version": 1,
-                "provenance_tier": PROVENANCE_TIER_DEV_PROXY,
-                "tool": "valinor_dev_server_bench",
-                "weight_profile": WEIGHT_PROFILE_AGENTIC,
-                "weights": AGENTIC_CATEGORY_WEIGHTS,
-                "config": {"unique_nonce": True, "burst_threshold_ms": 2.0, "weight_profile": WEIGHT_PROFILE_AGENTIC, "weights": AGENTIC_CATEGORY_WEIGHTS},
-                "phase0_preflight": {"health": {"status": "ok", "model_loaded": True}},
-                "summary": {"weighted_decode_tps": round(exp_ag_dec, 4), "cold_cache_violations": 0},
-                "single_stream": ag_ss,
-                "prefill": [],
-                "phase4_guards": {"skipped": False, "passed": True, "checks": {"turn1_cold_prefix": {"passed": True}}},
-                "os_vram_telemetry": {"wddm_shared_spill_mib": 0.0, "passed": True},
-            }),
-            encoding="utf-8",
-        )
+        t2_ag_obj = {
+            "schema_version": 1,
+            "provenance_tier": PROVENANCE_TIER_DEV_PROXY,
+            "tool": "valinor_dev_server_bench",
+            "weight_profile": WEIGHT_PROFILE_AGENTIC,
+            "weights": AGENTIC_CATEGORY_WEIGHTS,
+            "config": {
+                "unique_nonce": True, "burst_threshold_ms": 2.0, "max_tokens": 2048,
+                "weight_profile": WEIGHT_PROFILE_AGENTIC, "weights": AGENTIC_CATEGORY_WEIGHTS,
+            },
+            "phase0_preflight": {"health": {"status": "ok", "model_loaded": True}},
+            "phase1_decode": {
+                "weight_profile": WEIGHT_PROFILE_AGENTIC, "max_tokens": 2048,
+                "content_emission_guard": {"name": "agentic_content_emission", "enforced": True, "passed": True, "detail": "PASS"},
+            },
+            "summary": {"weighted_decode_tps": round(exp_ag_dec, 4), "cold_cache_violations": 0},
+            "single_stream": ag_ss,
+            "prefill": [],
+            "phase4_guards": {"skipped": False, "passed": True, "checks": {"turn1_cold_prefix": {"passed": True}}},
+            "os_vram_telemetry": {"wddm_shared_spill_mib": 0.0, "passed": True},
+        }
+        t2_agentic.write_text(json.dumps(t2_ag_obj), encoding="utf-8")
         ag_rec, ag_chks, _ = audit_dev_proxy_json(t2_agentic, "win_1x")
         assert ag_rec["weight_profile"] == WEIGHT_PROFILE_AGENTIC
         assert abs(ag_rec["decode_tps"] - exp_ag_dec) < 1e-2
         assert all(c.passed for c in ag_chks)
+        assert any(c.name == "win_1x.agentic_content_emission" and c.passed for c in ag_chks)
+        # Zero-content agentic_v1 output at max_tokens=2048 MUST FAIL agentic_content_emission!
+        t2_ag_zero = td / "t2_agentic_zero_content.json"
+        zero_obj = json.loads(json.dumps(t2_ag_obj))
+        zero_obj["single_stream"]["json"][0]["content_chars"] = 0
+        t2_ag_zero.write_text(json.dumps(zero_obj), encoding="utf-8")
+        _, z_chks, _ = audit_dev_proxy_json(t2_ag_zero, "win_1x")
+        assert any(c.name == "win_1x.agentic_content_emission" and not c.passed for c in z_chks)
         # Comparing agentic_v1 report against legacy_bb6 preset muse-g1d MUST FAIL loudly
         rc_ag_mis, rep_ag_mis = run_gate({"preset": "muse-g1d", "dev_proxy": True, "bb_win_1x": str(t2_agentic)})
         assert rc_ag_mis == 1 and any(c["name"] == "win_1x.weight_profile_mismatch" and not c["passed"] for c in rep_ag_mis["checks"])

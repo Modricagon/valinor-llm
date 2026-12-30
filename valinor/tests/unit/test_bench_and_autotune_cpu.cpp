@@ -315,13 +315,42 @@ TEST_CASE("WP1.9 CPU: BenchRunner Prompts, Scales, Clamping & Weighted Summary")
     CHECK(bench_weight_profile_name(false) == "agentic_v1");
     CHECK(bench_weight_profile_name(true)  == "legacy_bb6");
 
-    // ADR-0012 default internal profile: `agentic_v1` (8 categories, sum == 1.00)
+    auto count_words = [](std::string_view sv) -> size_t {
+        size_t n = 0u;
+        bool in_word = false;
+        for (unsigned char c : sv) {
+            if (std::isspace(c)) {
+                in_word = false;
+            } else if (!in_word) {
+                in_word = true;
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    // ADR-0012 Rev 2 default internal profile: `agentic_v1` (8 categories, sum == 1.00)
     const auto prompts = builtin_bench_prompts();
     REQUIRE(prompts.size() == 8u);
     CHECK(prompts[0].category == "chat");
     CHECK(prompts[0].weight   == doctest::Approx(0.25));
+    // Rev 2: `chat` is a 4-turn short conversational script (~10-25 words/turn)
+    REQUIRE(prompts[0].turns.size() == 4u);
+    CHECK(prompts[0].turns[0] == prompts[0].prompt_text);
+    for (const auto& turn : prompts[0].turns) {
+        const size_t wc = count_words(turn);
+        CHECK(wc >= 10u);
+        CHECK(wc <= 25u);
+    }
     CHECK(prompts[1].category == "thinking");
     CHECK(prompts[1].weight   == doctest::Approx(0.20));
+    CHECK(prompts[1].turns.empty());
+    // Rev 2: `thinking` is concise & non-echoing (~40-65 words)
+    {
+        const size_t twc = count_words(prompts[1].prompt_text);
+        CHECK(twc >= 40u);
+        CHECK(twc <= 65u);
+    }
     CHECK(prompts[2].category == "code");
     CHECK(prompts[2].weight   == doctest::Approx(0.15));
     CHECK(prompts[3].category == "prose");
@@ -335,10 +364,13 @@ TEST_CASE("WP1.9 CPU: BenchRunner Prompts, Scales, Clamping & Weighted Summary")
     CHECK(prompts[7].category == "json");
     CHECK(prompts[7].weight   == doctest::Approx(0.05));
     double wsum = 0.0;
-    for (const auto& p : prompts) {
-        CHECK_FALSE(p.prompt_text.empty());
-        CHECK(p.weight > 0.0);
-        wsum += p.weight;
+    for (size_t pi = 0u; pi < prompts.size(); ++pi) {
+        CHECK_FALSE(prompts[pi].prompt_text.empty());
+        CHECK(prompts[pi].weight > 0.0);
+        if (pi > 0u) {
+            CHECK(prompts[pi].turns.empty());
+        }
+        wsum += prompts[pi].weight;
     }
     CHECK(wsum == doctest::Approx(1.0));
 
@@ -348,7 +380,7 @@ TEST_CASE("WP1.9 CPU: BenchRunner Prompts, Scales, Clamping & Weighted Summary")
     CHECK(ag_weights.at("thinking") == doctest::Approx(0.20));
     CHECK(ag_weights.at("math")     == doctest::Approx(0.05));
 
-    // ADR-0012 `--legacy` profile: `legacy_bb6` (exact prior 6 categories, sum == 1.00)
+    // ADR-0012 `--legacy` profile: `legacy_bb6` (exact prior 6 categories, single-turn, sum == 1.00)
     const auto leg_prompts = builtin_bench_prompts(true);
     REQUIRE(leg_prompts.size() == 6u);
     CHECK(leg_prompts[0].category == "code");
@@ -363,9 +395,16 @@ TEST_CASE("WP1.9 CPU: BenchRunner Prompts, Scales, Clamping & Weighted Summary")
     CHECK(leg_prompts[4].weight   == doctest::Approx(0.10));
     CHECK(leg_prompts[5].category == "summarization");
     CHECK(leg_prompts[5].weight   == doctest::Approx(0.10));
+    CHECK(leg_prompts[0].prompt_text == prompts[2].prompt_text);
+    CHECK(leg_prompts[1].prompt_text == prompts[6].prompt_text);
+    CHECK(leg_prompts[2].prompt_text == prompts[3].prompt_text);
+    CHECK(leg_prompts[3].prompt_text == prompts[7].prompt_text);
+    CHECK(leg_prompts[4].prompt_text == prompts[4].prompt_text);
+    CHECK(leg_prompts[5].prompt_text == prompts[5].prompt_text);
     double leg_wsum = 0.0;
     for (const auto& p : leg_prompts) {
         CHECK_FALSE(p.prompt_text.empty());
+        CHECK(p.turns.empty());
         CHECK(p.weight > 0.0);
         leg_wsum += p.weight;
     }
@@ -412,16 +451,50 @@ TEST_CASE("WP1.9 CPU: BenchRunner Prompts, Scales, Clamping & Weighted Summary")
     cfg.skip_prefill_sweep = true;
     CHECK(resolve_prefill_lengths(cfg, 65536u).empty());
 
-    // Decode token resolution (clamped to max_ctx - 32)
+    // Decode token resolution (ADR-0012 Rev 2: 2048 default in agentic_v1; exact 128/64/16 in --legacy)
     BenchConfig dcfg{};
     dcfg.scale = BenchScale::Standard;
-    CHECK(resolve_decode_tokens(dcfg, 4096u) == 128u);
+    CHECK(resolve_decode_tokens(dcfg, 4096u) == 2048u);
     dcfg.scale = BenchScale::Quick;
-    CHECK(resolve_decode_tokens(dcfg, 4096u) == 64u);
+    CHECK(resolve_decode_tokens(dcfg, 4096u) == 2048u);
+    CHECK(resolve_decode_tokens(dcfg, 512u)  == 16u);
     dcfg.scale = BenchScale::Toy;
     CHECK(resolve_decode_tokens(dcfg, 4096u) == 16u);
+
+    // Legacy mode preserves exact prior token budgets bit-for-bit
+    BenchConfig lcfg{};
+    lcfg.legacy_weights = true;
+    lcfg.scale          = BenchScale::Standard;
+    CHECK(resolve_decode_tokens(lcfg, 4096u) == 128u);
+    lcfg.scale          = BenchScale::Quick;
+    CHECK(resolve_decode_tokens(lcfg, 4096u) == 64u);
+    CHECK(resolve_decode_tokens(lcfg, 512u)  == 16u);
+    lcfg.scale          = BenchScale::Toy;
+    CHECK(resolve_decode_tokens(lcfg, 4096u) == 16u);
+
+    // Explicit overrides win on both profiles and clamp to max_ctx - 32
+    dcfg.scale                  = BenchScale::Standard;
     dcfg.decode_tokens_override = 200u;
-    CHECK(resolve_decode_tokens(dcfg, 128u) == 96u);
+    dcfg.decode_tokens_explicit = true;
+    CHECK(resolve_decode_tokens(dcfg, 128u)  == 96u);
+    CHECK(resolve_decode_tokens(dcfg, 4096u) == 200u);
+    dcfg.decode_tokens_override = 0u;
+    dcfg.decode_tokens_explicit = true;
+    CHECK(resolve_decode_tokens(dcfg, 4096u) == 2048u);
+
+    // Multi-turn reply extraction & fallback raw dialogue formatting (ADR-0012 Rev 2)
+    CHECK(extract_bench_assistant_reply("to=self<|message|>plan<|eom|>to=user<|message|>  Buy a UPS first.  <|eom|>") ==
+          "Buy a UPS first.");
+    CHECK(extract_bench_assistant_reply("<think>step 1</think>\n  Use 600VA minimum.<|eot|>") ==
+          "Use 600VA minimum.");
+    CHECK(extract_bench_assistant_reply("  Plain answer.<|im_end|>") == "Plain answer.");
+    CHECK(extract_bench_assistant_reply("   <|eot|>  ") == "Understood.");
+    const std::string raw_dlg = format_bench_raw_dialogue({
+        {"user", "Hi"},
+        {"assistant", "Hello!"},
+        {"user", "Next question?"},
+    });
+    CHECK(raw_dlg == "User: Hi\nAssistant: Hello!\nUser: Next question?\nAssistant: ");
 
     // Prompt encoding & cold prefill token builder
     auto enc = encode_bench_prompt(nullptr, "hello world", 512u, 12u, 32u, 3u);
@@ -1603,34 +1676,48 @@ TEST_CASE("ADR-0012 CPU: weight_profile & weights JSON Round-Trip, Legacy Infere
     ag.model_name     = "Muse-Glimmer-1.5-30B-Q4_K";
     ag.architecture   = "muse-glimmer";
     ag.weight_profile = std::string(kWeightProfileAgenticV1);
+    ag.max_tokens     = kDefaultAgenticMaxTokens;
     ag.weights        = builtin_bench_weights(false);
     for (const auto& spec : builtin_bench_prompts(false)) {
         CategoryBenchResult c{};
         c.category     = std::string(spec.category);
         c.weight       = spec.weight;
+        c.turns        = spec.turns.empty() ? 1u : static_cast<uint32_t>(spec.turns.size());
+        c.ttft_ms      = 120.0;
+        c.warm_ttft_ms = (c.turns > 1u) ? 45.0 : 0.0;
         c.decode_tok_s = 160.0;
         ag.categories.push_back(std::move(c));
     }
     ag.summary.weighted_decode_tok_s = 160.0;
     ag.summary.update_p50_ms         = 34.0;
 
-    CHECK(format_bench_report_text(ag).find("weight_profile=agentic_v1") != std::string::npos);
+    const std::string ag_txt = format_bench_report_text(ag);
+    CHECK(ag_txt.find("weight_profile=agentic_v1") != std::string::npos);
+    CHECK(ag_txt.find("max_tok=2048") != std::string::npos);
     CHECK(format_bench_report_markdown(ag).find("weight_profile=`agentic_v1`") != std::string::npos);
 
     const std::string ag_json_str = bench_report_to_json(ag);
     const auto ag_j = nlohmann::json::parse(ag_json_str);
     CHECK(ag_j.at("weight_profile").get<std::string>() == "agentic_v1");
+    CHECK(ag_j.at("max_tokens").get<uint32_t>() == 2048u);
     REQUIRE(ag_j.at("weights").is_object());
     CHECK(ag_j.at("weights").size() == 8u);
     CHECK(ag_j.at("weights").at("chat").get<double>() == doctest::Approx(0.25));
     CHECK(ag_j.at("weights").at("thinking").get<double>() == doctest::Approx(0.20));
     CHECK(ag_j.at("weights").at("math").get<double>() == doctest::Approx(0.05));
+    CHECK(ag_j.at("categories")[0].at("turns").get<uint32_t>() == 4u);
+    CHECK(ag_j.at("categories")[0].at("warm_ttft_ms").get<double>() == doctest::Approx(45.0));
+    CHECK_FALSE(ag_j.at("categories")[1].contains("warm_ttft_ms"));
 
     auto ag_rt = parse_bench_report_json(ag_json_str);
     REQUIRE(ag_rt.ok());
     CHECK(ag_rt.value().weight_profile == "agentic_v1");
+    CHECK(ag_rt.value().max_tokens == 2048u);
     REQUIRE(ag_rt.value().weights.size() == 8u);
     CHECK(ag_rt.value().weights.at("chat") == doctest::Approx(0.25));
+    REQUIRE(ag_rt.value().categories.size() == 8u);
+    CHECK(ag_rt.value().categories[0].turns == 4u);
+    CHECK(ag_rt.value().categories[0].warm_ttft_ms == doctest::Approx(45.0));
 
     // 2. legacy_bb6 report round-trips cleanly (including empty-weights fallback on empty categories)
     BenchReport leg{};

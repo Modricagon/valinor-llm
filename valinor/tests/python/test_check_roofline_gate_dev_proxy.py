@@ -1123,7 +1123,7 @@ class TestCheckRooflineGateHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = pathlib.Path(td)
 
-            # 2. Tier 2 agentic_v1 independent weighted recomputation
+            # 2. Tier 2 agentic_v1 Rev 2 (max_tokens=2048, multi-turn 4-turn chat, content_chars > 0)
             per_cat_tps = {
                 "chat": 150.0,
                 "thinking": 170.0,
@@ -1134,17 +1134,47 @@ class TestCheckRooflineGateHardening(unittest.TestCase):
                 "math": 180.0,
                 "json": 240.0,
             }
-            exp_ag_tps = sum(crg.AGENTIC_CATEGORY_WEIGHTS[c] * per_cat_tps[c] for c in crg.AGENTIC_CATEGORY_WEIGHTS)
             ss_ag: Dict[str, List[Dict[str, Any]]] = {}
             gaps = [34.0, 0.01, 0.01, 0.01, 0.01] * 8
             for cat, tps in per_cat_tps.items():
-                dur_ms = 40.0 * 1000.0 / tps
-                ss_ag[cat] = [{
-                    "ok": True, "http_status": 200, "error": None, "category": cat, "prompt_id": f"{cat}-0",
-                    "ttft_ms": 115.0, "wall_ms": 115.0 + dur_ms, "prompt_tokens": 200, "completion_tokens": 41,
-                    "cached_tokens": 0, "update_gaps_ms": gaps, "decode_tps": tps,
-                    "client_pp_tps": 200.0 / 0.115, "pp_tps": 200.0 / 0.115,
-                }]
+                if cat == "chat":
+                    t_gaps = [34.0, 0.01, 0.01, 0.01, 0.01] * 2  # 68.08 ms per turn
+                    turn_ctok = 11
+                    chat_tps = (turn_ctok - 1) / (sum(t_gaps) / 1000.0)
+                    per_cat_tps["chat"] = round(chat_tps, 4)
+                    turns = [
+                        {
+                            "turn": ti + 1, "ok": True, "http_status": 200,
+                            "prompt_tokens": 55 + ti * 45,
+                            "cached_tokens": 0 if ti == 0 else (40 + ti * 35),
+                            "completion_tokens": turn_ctok,
+                            "ttft_ms": 115.0 if ti == 0 else 44.0,
+                            "wall_ms": (115.0 if ti == 0 else 44.0) + sum(t_gaps),
+                            "update_gaps_ms": list(t_gaps), "decode_tps": round(chat_tps, 4),
+                            "content_chars": 140, "reasoning_chars": 70, "finish_reason": "stop",
+                        }
+                        for ti in range(4)
+                    ]
+                    ss_ag[cat] = [{
+                        "ok": True, "http_status": 200, "error": None, "category": "chat", "prompt_id": "chat-0",
+                        "multi_turn": True, "turn_count": 4, "completed_turns": 4,
+                        "ttft_ms": 115.0, "warm_ttft_p50_ms": 44.0, "wall_ms": sum(t["wall_ms"] for t in turns),
+                        "prompt_tokens": 55, "completion_tokens": turn_ctok * 4, "cached_tokens": 0,
+                        "update_gaps_ms": [g for t in turns for g in t["update_gaps_ms"]],
+                        "decode_tps": round(chat_tps, 4),
+                        "client_pp_tps": 55.0 / 0.115, "pp_tps": 55.0 / 0.115,
+                        "content_chars": 560, "reasoning_chars": 280, "finish_reason": "stop", "turns": turns,
+                    }]
+                else:
+                    dur_ms = 40.0 * 1000.0 / tps
+                    ss_ag[cat] = [{
+                        "ok": True, "http_status": 200, "error": None, "category": cat, "prompt_id": f"{cat}-0",
+                        "ttft_ms": 115.0, "wall_ms": 115.0 + dur_ms, "prompt_tokens": 200, "completion_tokens": 41,
+                        "cached_tokens": 0, "update_gaps_ms": gaps, "decode_tps": tps,
+                        "client_pp_tps": 200.0 / 0.115, "pp_tps": 200.0 / 0.115,
+                        "content_chars": 210, "reasoning_chars": 100, "finish_reason": "stop",
+                    }]
+            exp_ag_tps = sum(crg.AGENTIC_CATEGORY_WEIGHTS[c] * per_cat_tps[c] for c in crg.AGENTIC_CATEGORY_WEIGHTS)
             t2_ag = p / "t2_agentic_v1.json"
             t2_ag_doc: Dict[str, Any] = {
                 "schema_version": 1,
@@ -1155,16 +1185,29 @@ class TestCheckRooflineGateHardening(unittest.TestCase):
                 "config": {
                     "unique_nonce": True,
                     "burst_threshold_ms": 2.0,
+                    "max_tokens": 2048,
                     "weight_profile": "agentic_v1",
                     "weights": dict(crg.AGENTIC_CATEGORY_WEIGHTS),
                 },
                 "phase0_preflight": {"health": {"status": "ok", "model_loaded": True, "world_size": 1}},
+                "phase1_decode": {
+                    "weight_profile": "agentic_v1",
+                    "max_tokens": 2048,
+                    "chat_warm_ttft_p50_ms": 44.0,
+                    "content_emission_guard": {
+                        "name": "agentic_content_emission",
+                        "enforced": True,
+                        "passed": True,
+                        "detail": "PASS",
+                    },
+                },
                 "summary": {
                     "weight_profile": "agentic_v1",
                     "weighted_decode_tps": round(exp_ag_tps, 4),
                     "update_p50_ms": 34.04,
                     "update_p99_ms": 34.04,
                     "cold_ttft_p50_ms": 115.0,
+                    "chat_warm_ttft_p50_ms": 44.0,
                     "cold_cache_violations": 0,
                     "phase4_passed": True,
                 },
@@ -1185,6 +1228,30 @@ class TestCheckRooflineGateHardening(unittest.TestCase):
             self.assertEqual(rec_ag["weight_profile"], "agentic_v1")
             self.assertAlmostEqual(rec_ag["decode_tps"], exp_ag_tps, places=2)
             self.assertTrue(all(c.passed for c in chks_ag), [c for c in chks_ag if not c.passed])
+            self.assertTrue(any(c.name == "win_1x.agentic_content_emission" and c.passed for c in chks_ag))
+
+            # 2b. Zero-content agentic_v1 turn or category MUST FAIL win_1x.agentic_content_emission!
+            t2_zero_cat = p / "t2_zero_cat.json"
+            z_doc = json.loads(json.dumps(t2_ag_doc))
+            z_doc["single_stream"]["json"][0]["content_chars"] = 0
+            t2_zero_cat.write_text(json.dumps(z_doc), encoding="utf-8")
+            _, chks_zc, _ = crg.audit_dev_proxy_json(t2_zero_cat, "win_1x")
+            self.assertIn("win_1x.agentic_content_emission", {c.name for c in chks_zc if not c.passed})
+
+            t2_zero_turn = p / "t2_zero_turn.json"
+            zt_doc = json.loads(json.dumps(t2_ag_doc))
+            zt_doc["single_stream"]["chat"][0]["turns"][2]["content_chars"] = 0
+            t2_zero_turn.write_text(json.dumps(zt_doc), encoding="utf-8")
+            _, chks_zt, _ = crg.audit_dev_proxy_json(t2_zero_turn, "win_1x")
+            self.assertIn("win_1x.agentic_content_emission", {c.name for c in chks_zt if not c.passed})
+
+            # 2c. Multi-turn chat Turn 1 cached_tokens > 0 MUST FAIL cold_cache_hygiene!
+            t2_t1_warm = p / "t2_t1_warm.json"
+            tw_doc = json.loads(json.dumps(t2_ag_doc))
+            tw_doc["single_stream"]["chat"][0]["turns"][0]["cached_tokens"] = 32
+            t2_t1_warm.write_text(json.dumps(tw_doc), encoding="utf-8")
+            _, chks_tw, _ = crg.audit_dev_proxy_json(t2_t1_warm, "win_1x")
+            self.assertIn("win_1x.cold_cache_hygiene", {c.name for c in chks_tw if not c.passed})
 
             # 3. Tampered weights map inside Tier 2 agentic_v1 JSON MUST FAIL weight_profile_consistency!
             t2_tampered = p / "t2_tampered_weights.json"

@@ -525,6 +525,7 @@ TEST_CASE("WP-B1 E2E: Tier 1 Concurrency, Pure-Prefill, Sampling, PromptFormatFn
     REQUIRE(tok_res.ok());
 
     uint32_t format_calls = 0u;
+    uint32_t max_chat_msgs = 0u;
     BenchConfig bcfg{};
     bcfg.scale             = BenchScale::Toy;
     bcfg.prefill_lengths   = {32u};
@@ -532,21 +533,35 @@ TEST_CASE("WP-B1 E2E: Tier 1 Concurrency, Pure-Prefill, Sampling, PromptFormatFn
     bcfg.concurrency_steps = 4u;
     bcfg.auto_hw_cal       = false;
     bcfg.raw_prompts       = false;
-    bcfg.prompt_formatter  = [&](std::string_view /*cat*/, std::string_view raw) -> std::string {
+    bcfg.conversation_formatter = [&](std::string_view cat, const std::vector<BenchChatMessage>& msgs) -> std::string {
         ++format_calls;
-        return "<|im_start|>user\n" + std::string(raw) + "<|im_end|>\n<|im_start|>assistant\n";
+        if (cat == "chat") {
+            max_chat_msgs = std::max<uint32_t>(max_chat_msgs, static_cast<uint32_t>(msgs.size()));
+        }
+        std::string out;
+        for (const auto& m : msgs) {
+            out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+        }
+        out += "<|im_start|>assistant\n";
+        return out;
     };
     auto r1 = run_benchmark(*irunner, &tok_res.value(), bcfg);
     REQUIRE_MESSAGE(r1.ok(), r1.status().to_string());
-    CHECK(format_calls == 8u);
+    // ADR-0012 Rev 2: chat runs 4 turns + 7 single-turn categories = 11 formatted prompts; Turn 4 has 7 messages (4 user + 3 assistant)
+    CHECK(format_calls == 11u);
+    CHECK(max_chat_msgs == 7u);
     CHECK(r1.value().weight_profile == "agentic_v1");
     CHECK(r1.value().weights.size() == 8u);
+    REQUIRE(r1.value().categories.size() == 8u);
+    CHECK(r1.value().categories[0].category == "chat");
+    CHECK(r1.value().categories[0].turns == 4u);
+    CHECK(r1.value().categories[0].warm_ttft_ms > 0.0);
     CHECK(r1.value().chat_template_applied);
     REQUIRE(r1.value().concurrency.has_value());
     CHECK(r1.value().concurrency->n_slots == 2u);
     CHECK(r1.value().concurrency->generated_tokens == 8u);
 
-    // Setting legacy_weights=true runs exact 6-category legacy_bb6 corpus & weights
+    // Setting legacy_weights=true runs exact 6-category single-turn legacy_bb6 corpus & weights
     format_calls        = 0u;
     bcfg.legacy_weights = true;
     bcfg.concurrency    = 0u;
@@ -556,9 +571,10 @@ TEST_CASE("WP-B1 E2E: Tier 1 Concurrency, Pure-Prefill, Sampling, PromptFormatFn
     CHECK(r_leg.value().weight_profile == "legacy_bb6");
     CHECK(r_leg.value().weights.size() == 6u);
     CHECK(r_leg.value().categories.size() == 6u);
+    CHECK(r_leg.value().categories[0].turns == 1u);
     CHECK_FALSE(compare_bench_reports(r_leg.value(), r1.value(), 2.0).passed);
 
-    // Setting raw_prompts=true skips prompt_formatter completely
+    // Setting raw_prompts=true skips formatters completely
     format_calls        = 0u;
     bcfg.legacy_weights = false;
     bcfg.raw_prompts    = true;

@@ -102,6 +102,7 @@ struct CliOptions {
     std::vector<int32_t>  prompt_ids;
     std::string           prompt_text;
     uint32_t              max_tokens        = 16u;
+    bool                  max_tokens_explicit = false;
     float                 temperature       = 0.0f;
     int32_t               top_k             = 0;
     float                 top_p             = 1.0f;
@@ -138,6 +139,7 @@ struct CliOptions {
     bool                    run_bench             = false;
     engine::bench::BenchScale bench_scale         = engine::bench::BenchScale::Standard;
     uint32_t                bench_decode_tokens   = 0u;
+    bool                    bench_decode_tokens_explicit = false;
     std::vector<uint32_t>   bench_prefill_lens;
     std::filesystem::path   bench_json_path;
     bool                    bench_raw_prompts     = false;
@@ -250,7 +252,8 @@ void print_usage() {
         << "  --bench-quick              Run quick built-in benchmark (8 categories by default; 6 with --legacy)\n"
         << "  --legacy, --bench-legacy   Use exact 6-category legacy_bb6 corpus & weights (ADR-0012) for historical comparison\n"
         << "  --bench-scale <mode>       Benchmark scale: standard | quick | toy\n"
-        << "  --bench-decode-tokens <N>  Override generated tokens per benchmark category\n"
+        << "  --bench-max-tokens <N>     Override max decode tokens per benchmark category (default: 2048 agentic_v1, 128/64 --legacy)\n"
+        << "  --bench-decode-tokens <N>  Alias for --bench-max-tokens\n"
         << "  --bench-prefill-lens <csv> Cold prefill lengths CSV (default: 1656,6024,11984,23648)\n"
         << "  --bench-raw-prompts        Skip GGUF chat-template prompt wrapping during --bench\n"
         << "  --bench-pure-prefill       Disable drafter tap capture/restore during --bench cold prefill sweep\n"
@@ -497,6 +500,7 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             auto v = require_next(i, arg);
             if (!v) return false;
             if (!try_parse_u32(*v, arg, opts.max_tokens)) return false;
+            opts.max_tokens_explicit = true;
         } else if (arg == "--temp") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -671,10 +675,11 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             }
             opts.run_bench   = true;
             opts.bench_scale = *sc;
-        } else if (arg == "--bench-decode-tokens") {
+        } else if (arg == "--bench-decode-tokens" || arg == "--bench-max-tokens") {
             auto v = require_next(i, arg);
             if (!v) return false;
             if (!try_parse_u32(*v, arg, opts.bench_decode_tokens)) return false;
+            opts.bench_decode_tokens_explicit = true;
         } else if (arg == "--bench-prefill-lens") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -1208,7 +1213,9 @@ std::string bench_preprocess_jinja_template(std::string_view raw) {
     return cur;
 }
 
-engine::bench::PromptFormatFn make_bench_chat_prompt_formatter(const engine::vocab::Tokenizer& tok) {
+engine::bench::ConversationFormatFn make_bench_chat_conversation_formatter(
+    const engine::vocab::Tokenizer& tok,
+    std::string_view                reasoning_effort = {}) {
     if (tok.chat_template().empty()) {
         return {};
     }
@@ -1233,17 +1240,23 @@ engine::bench::PromptFormatFn make_bench_chat_prompt_formatter(const engine::voc
 
     // Fixed UTC timestamp keeps strftime_now() 100% deterministic across back-to-back A/B runs.
     constexpr int64_t kBenchDeterministicEpochSec = 1772000000LL;
-    return [root = std::move(root), bos_str, eos_str](
+    const std::string effort_str(reasoning_effort);
+    return [root = std::move(root), bos_str, eos_str, effort_str](
                std::string_view /*category*/,
-               std::string_view raw_prompt) -> std::string {
+               const std::vector<engine::bench::BenchChatMessage>& messages) -> std::string {
         try {
             nlohmann::ordered_json vars = nlohmann::ordered_json::object();
-            vars["messages"] = nlohmann::ordered_json::array({
-                {{"role", "user"}, {"content", std::string(raw_prompt)}},
-            });
+            nlohmann::ordered_json arr  = nlohmann::ordered_json::array();
+            for (const auto& m : messages) {
+                arr.push_back({{"role", m.role}, {"content", m.content}});
+            }
+            vars["messages"]              = std::move(arr);
             vars["add_generation_prompt"] = true;
             vars["bos_token"]             = bos_str;
             vars["eos_token"]             = eos_str;
+            if (!effort_str.empty()) {
+                vars["reasoning_effort"] = effort_str;
+            }
 
             auto ctx = minja::Context::make(std::move(vars));
             ctx->set("replace", minja::Value::callable(
@@ -2399,7 +2412,13 @@ int main(int argc, char** argv) {
 
         engine::bench::BenchConfig bcfg{};
         bcfg.scale                    = opts.bench_scale;
-        bcfg.decode_tokens_override   = opts.bench_decode_tokens;
+        if (opts.bench_decode_tokens_explicit) {
+            bcfg.decode_tokens_override = opts.bench_decode_tokens;
+            bcfg.decode_tokens_explicit = true;
+        } else if (opts.max_tokens_explicit) {
+            bcfg.decode_tokens_override = opts.max_tokens;
+            bcfg.decode_tokens_explicit = true;
+        }
         bcfg.prefill_lengths          = opts.bench_prefill_lens;
         bcfg.profile_roofline         = opts.profile_roofline;
         bcfg.raw_prompts              = opts.bench_raw_prompts;
@@ -2415,7 +2434,9 @@ int main(int argc, char** argv) {
         bcfg.quant_label              = quant_label;
         bcfg.drafter_label            = drafter_label;
         if (!opts.bench_raw_prompts && tok_opt.has_value()) {
-            bcfg.prompt_formatter = make_bench_chat_prompt_formatter(*tok_opt);
+            bcfg.conversation_formatter = make_bench_chat_conversation_formatter(
+                *tok_opt,
+                opts.bench_legacy ? std::string_view{} : std::string_view{"medium"});
         }
 
         auto bres = engine::bench::run_benchmark(*runner, tok_opt ? &(*tok_opt) : nullptr, bcfg);

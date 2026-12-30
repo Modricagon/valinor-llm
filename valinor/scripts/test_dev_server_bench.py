@@ -83,6 +83,8 @@ class _HardeningMockConfig:
         self.inject_zero_prefill_history = False
         self.inject_inflated_warm_prefill_tps: Optional[float] = None  # e.g. 50000.0
         self.inject_truncate_request_log = False
+        self.inject_reasoning_only_substring: Optional[str] = None  # emits reasoning_content ONLY (content_chars=0)
+        self.recorded_post_bodies: List[Dict[str, Any]] = []
 
         # Live mutable server state
         self.lock = threading.Lock()
@@ -368,6 +370,8 @@ class _HardeningMockHandler(http.server.BaseHTTPRequestHandler):
         t_req_start = time.time()
         clen = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(clen).decode("utf-8"))
+        with cfg.lock:
+            cfg.recorded_post_bodies.append(body)
         messages = body.get("messages", [])
         sys_text = next((str(m.get("content", "")) for m in messages if m.get("role") == "system"), "")
         last_user = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
@@ -545,6 +549,11 @@ class _HardeningMockHandler(http.server.BaseHTTPRequestHandler):
                         }
                     )
         else:
+            emit_reasoning_only = bool(
+                cfg.inject_reasoning_only_substring
+                and cfg.inject_reasoning_only_substring in last_user
+            )
+            delta_field = "reasoning_content" if emit_reasoning_only else "content"
             for b in range(n_bursts):
                 if b > 0:
                     _sleep_precise(burst_delay)
@@ -556,7 +565,7 @@ class _HardeningMockHandler(http.server.BaseHTTPRequestHandler):
                             "id": "chatcmpl-mock",
                             "object": "chat.completion.chunk",
                             "model": cfg.model_id,
-                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                            "choices": [{"index": 0, "delta": {delta_field: piece}, "finish_reason": None}],
                         }
                     )
 
@@ -1339,6 +1348,29 @@ class TestDevServerBenchHardening(unittest.TestCase):
         for cat in dsb.LEGACY_CATEGORY_WEIGHTS:
             self.assertEqual(len(dsb.LEGACY_CATEGORY_PROMPTS[cat]), 2)
 
+        # Verify ADR-0012 Rev 2 prompt structure & word counts
+        for _pid, turns in dsb.AGENTIC_CATEGORY_PROMPTS["chat"]:
+            self.assertIsInstance(turns, list)
+            self.assertEqual(len(turns), 4)
+            for turn_txt in turns:
+                wc = len(turn_txt.split())
+                self.assertGreaterEqual(wc, 10, turn_txt)
+                self.assertLessEqual(wc, 25, turn_txt)
+        for _pid, think_txt in dsb.AGENTIC_CATEGORY_PROMPTS["thinking"]:
+            self.assertIsInstance(think_txt, str)
+            twc = len(think_txt.split())
+            self.assertGreaterEqual(twc, 40, think_txt)
+            self.assertLessEqual(twc, 65, think_txt)
+        for cat, plist in dsb.LEGACY_CATEGORY_PROMPTS.items():
+            for _pid, ptxt in plist:
+                self.assertIsInstance(ptxt, str, f"legacy {cat} must stay single-turn")
+
+        # Verify default max_tokens resolution: 2048 in agentic_v1, 192 in --legacy, explicit override wins
+        self.assertEqual(dsb.resolve_phase1_max_tokens(None, False), 2048)
+        self.assertEqual(dsb.resolve_phase1_max_tokens(None, True), 192)
+        self.assertEqual(dsb.resolve_phase1_max_tokens(512, False), 512)
+        self.assertEqual(dsb.resolve_phase1_max_tokens(512, True), 512)
+
         cfg = _HardeningMockConfig()
         with _MockServerCtx(cfg) as srv, tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
@@ -1347,14 +1379,14 @@ class TestDevServerBenchHardening(unittest.TestCase):
             leg_json = tdp / "legacy_bb6.json"
             leg_md = tdp / "legacy_bb6.md"
 
-            # 18a. Default run -> agentic_v1 (8 categories)
+            # 18a. Default run (NO --max-tokens) -> agentic_v1 (8 categories, max_tokens=2048, 4-turn chat, content guard PASS!)
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc_ag = dsb.main([
                     "--url", srv.url,
-                    "--passes", "1", "--warmup", "0", "--max-tokens", "32",
-                    "--prefill-depths", "256", "--prefill-runs", "1", "--prefill-warmup", "0",
-                    "--no-concurrency", "--no-phase4", "--no-observer", "--skip-phase0",
+                    "--passes", "1", "--warmup", "0",
+                    "--skip-prefill", "--skip-concurrency", "--skip-phase4",
+                    "--no-observer", "--skip-phase0",
                     "--out", str(ag_json), "--markdown-out", str(ag_md),
                 ])
             term_ag = buf.getvalue()
@@ -1363,18 +1395,49 @@ class TestDevServerBenchHardening(unittest.TestCase):
             self.assertEqual(ag_doc["weight_profile"], "agentic_v1")
             self.assertEqual(ag_doc["weights"], dsb.AGENTIC_CATEGORY_WEIGHTS)
             self.assertEqual(ag_doc["config"]["weight_profile"], "agentic_v1")
+            self.assertEqual(ag_doc["config"]["max_tokens"], 2048)
+            self.assertTrue(ag_doc["config"]["prefill_skipped"])
             self.assertFalse(ag_doc["config"]["legacy_weights"])
             self.assertEqual(ag_doc["phase1_decode"]["weight_profile"], "agentic_v1")
+            self.assertEqual(ag_doc["phase1_decode"]["max_tokens"], 2048)
+            self.assertTrue(ag_doc["phase1_decode"]["content_emission_guard"]["enforced"])
+            self.assertTrue(ag_doc["phase1_decode"]["content_emission_guard"]["passed"])
+            self.assertIsNotNone(ag_doc["phase1_decode"]["chat_warm_ttft_p50_ms"])
+            self.assertIsNotNone(ag_doc["summary"]["chat_warm_ttft_p50_ms"])
             self.assertEqual(set(ag_doc["single_stream"].keys()), set(dsb.AGENTIC_CATEGORY_WEIGHTS.keys()))
             self.assertIn("profile=agentic_v1", term_ag)
+            self.assertIn("max_tokens=2048", term_ag)
             self.assertIn("`agentic_v1`", ag_md.read_text(encoding="utf-8"))
 
-            # 18b. --legacy run -> legacy_bb6 (exact 6 categories)
+            # Verify 4-turn chat execution: Turn 1 cold (cached=0), Turns 2-4 warm reuse + growing messages + 4-turn decode agg
+            chat_rec = ag_doc["single_stream"]["chat"][0]
+            self.assertTrue(chat_rec["multi_turn"])
+            self.assertEqual(chat_rec["turn_count"], 4)
+            self.assertEqual(chat_rec["completed_turns"], 4)
+            self.assertEqual(chat_rec["cached_tokens"], 0)
+            self.assertEqual(len(chat_rec["turns"]), 4)
+            self.assertEqual(chat_rec["turns"][0]["cached_tokens"], 0)
+            self.assertEqual(chat_rec["ttft_ms"], chat_rec["turns"][0]["ttft_ms"])
+            self.assertGreater(chat_rec["turns"][1]["cached_tokens"], 0)
+            self.assertGreater(chat_rec["turns"][2]["cached_tokens"], chat_rec["turns"][1]["cached_tokens"])
+            self.assertGreater(chat_rec["turns"][3]["cached_tokens"], chat_rec["turns"][2]["cached_tokens"])
+            self.assertEqual(chat_rec["completion_tokens"], sum(t["completion_tokens"] for t in chat_rec["turns"]))
+            self.assertEqual(chat_rec["num_collapsed_updates"], sum(t["num_collapsed_updates"] for t in chat_rec["turns"]))
+            # Verify server actually received growing 1 -> 3 -> 5 -> 7 messages with real assistant replies & max_tokens=2048
+            chat_posts = [b for b in cfg.recorded_post_bodies[:4]]
+            self.assertEqual([len(b["messages"]) for b in chat_posts], [1, 3, 5, 7])
+            self.assertTrue(all(b["max_tokens"] == 2048 for b in chat_posts))
+            self.assertTrue(all(b["cache_prompt"] is True for b in chat_posts))
+            self.assertEqual(chat_posts[1]["messages"][1]["role"], "assistant")
+            self.assertTrue(len(chat_posts[1]["messages"][1]["content"]) > 0)
+
+            # 18b. --legacy run (NO --max-tokens) -> legacy_bb6 (exact 6 categories, max_tokens=192, content guard NOT enforced)
+            cfg.recorded_post_bodies.clear()
             buf2 = io.StringIO()
             with contextlib.redirect_stdout(buf2):
                 rc_leg = dsb.main([
                     "--url", srv.url, "--legacy",
-                    "--passes", "1", "--warmup", "0", "--max-tokens", "32",
+                    "--passes", "1", "--warmup", "0",
                     "--prefill-depths", "256", "--prefill-runs", "1", "--prefill-warmup", "0",
                     "--no-concurrency", "--no-phase4", "--no-observer", "--skip-phase0",
                     "--out", str(leg_json), "--markdown-out", str(leg_md),
@@ -1385,11 +1448,46 @@ class TestDevServerBenchHardening(unittest.TestCase):
             self.assertEqual(leg_doc["weight_profile"], "legacy_bb6")
             self.assertEqual(leg_doc["weights"], dsb.LEGACY_CATEGORY_WEIGHTS)
             self.assertEqual(leg_doc["config"]["weight_profile"], "legacy_bb6")
+            self.assertEqual(leg_doc["config"]["max_tokens"], 192)
             self.assertTrue(leg_doc["config"]["legacy_weights"])
             self.assertEqual(leg_doc["phase1_decode"]["weight_profile"], "legacy_bb6")
+            self.assertFalse(leg_doc["phase1_decode"]["content_emission_guard"]["enforced"])
+            self.assertTrue(leg_doc["phase1_decode"]["content_emission_guard"]["passed"])
             self.assertEqual(set(leg_doc["single_stream"].keys()), set(dsb.LEGACY_CATEGORY_WEIGHTS.keys()))
+            self.assertTrue(all(b["max_tokens"] == 192 for b in cfg.recorded_post_bodies[:6]))
             self.assertIn("profile=legacy_bb6", term_leg)
+            self.assertIn("max_tokens=192", term_leg)
             self.assertIn("`legacy_bb6`", leg_md.read_text(encoding="utf-8"))
+
+            # 18b-2. Red-team content_chars == 0 guard: FAILS in agentic_v1 (max_tokens=2048), NOT enforced in --legacy!
+            cfg_zero = _HardeningMockConfig()
+            cfg_zero.inject_reasoning_only_substring = "Output ONLY valid JSON"
+            with _MockServerCtx(cfg_zero) as srv_z:
+                rc_z_ag, rep_z_ag = self._run_bench([
+                    "--url", srv_z.url,
+                    "--passes", "1", "--warmup", "0",
+                    "--skip-prefill", "--skip-concurrency", "--skip-phase4",
+                    "--no-observer", "--skip-phase0",
+                ])
+                self.assertEqual(rc_z_ag, 1)
+                ce_g = rep_z_ag["phase1_decode"]["content_emission_guard"]
+                self.assertTrue(ce_g["enforced"])
+                self.assertFalse(ce_g["passed"])
+                self.assertIn("json", ce_g["zero_content_categories"])
+                self.assertEqual(rep_z_ag["phase1_decode"]["categories"]["json"]["content_chars"], 0)
+                self.assertGreater(rep_z_ag["phase1_decode"]["categories"]["json"]["reasoning_chars"], 0)
+                self.assertTrue(any("agentic_content_emission" in f for f in rep_z_ag["failures"]))
+
+                # Same reasoning-only JSON response in --legacy (max_tokens=192) MUST PASS (guard not enforced)!
+                rc_z_leg, rep_z_leg = self._run_bench([
+                    "--url", srv_z.url, "--legacy",
+                    "--passes", "1", "--warmup", "0",
+                    "--skip-prefill", "--skip-concurrency", "--skip-phase4",
+                    "--no-observer", "--skip-phase0",
+                ])
+                self.assertEqual(rc_z_leg, 0, rep_z_leg["failures"])
+                self.assertFalse(rep_z_leg["phase1_decode"]["content_emission_guard"]["enforced"])
+                self.assertTrue(rep_z_leg["phase1_decode"]["content_emission_guard"]["passed"])
 
             # 18c. Cross-profile --baseline mismatch MUST FAIL loudly in BOTH directions!
             mismatch_out = tdp / "mismatch.json"
@@ -1447,6 +1545,18 @@ class TestDevServerBenchHardening(unittest.TestCase):
         self.assertEqual(payload["messages"][0]["role"], "user")
         self.assertIn("[abcdef01]", payload["messages"][0]["content"])
         self.assertFalse(payload["cache_prompt"])
+        self.assertNotIn("reasoning_effort", payload)
+
+        # ADR-0012 Rev 2 reasoning_effort resolution: 'medium' default in agentic_v1, omitted in --legacy or 'server'
+        self.assertEqual(dsb.resolve_phase1_reasoning_effort(None, legacy_weights=False), "medium")
+        self.assertIsNone(dsb.resolve_phase1_reasoning_effort(None, legacy_weights=True))
+        self.assertIsNone(dsb.resolve_phase1_reasoning_effort("server", legacy_weights=False))
+        self.assertEqual(dsb.resolve_phase1_reasoning_effort("high", legacy_weights=False), "high")
+        payload_med = dsb._make_cold_chat_payload(
+            model="muse", nonce="abcdef0123456789", user_text="Hello world.",
+            max_tokens=2048, temperature=0.0, seed=42, reasoning_effort="medium",
+        )
+        self.assertEqual(payload_med["reasoning_effort"], "medium")
 
         # Verify HttpClient.post_chat_stream captures delta["commentary"] alongside content/reasoning
         class _CommentaryHandler(http.server.BaseHTTPRequestHandler):

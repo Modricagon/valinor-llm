@@ -35,12 +35,13 @@ namespace valinor::engine::bench {
 
 inline constexpr std::string_view kWeightProfileAgenticV1 = "agentic_v1";
 inline constexpr std::string_view kWeightProfileLegacyBb6 = "legacy_bb6";
+inline constexpr uint32_t         kDefaultAgenticMaxTokens = 2048u;
 
 [[nodiscard]] std::string_view bench_weight_profile_name(bool legacy) noexcept;
 
 enum class BenchScale : uint8_t {
-    Standard = 0, // 128 decode tokens/category, prefill {1656, 6024, 11984, 23648}, default concurrency 8
-    Quick    = 1, // 64 decode tokens/category (auto-clamped on tiny models), prefill {1656, 6024, 11984, 23648}
+    Standard = 0, // 2048 max tokens (EOS-stopped) in agentic_v1 / 128 in legacy_bb6; prefill {1656, 6024, 11984, 23648}; default concurrency 8
+    Quick    = 1, // 2048 max tokens (EOS-stopped) in agentic_v1 / 64 in legacy_bb6 (16 on <=512 ctx); prefill {1656, 6024, 11984, 23648}
     Toy      = 2, // 16 decode tokens/category, prefill {32, 64} (<1s E2E!)
 };
 
@@ -48,14 +49,21 @@ enum class BenchScale : uint8_t {
 [[nodiscard]] std::optional<BenchScale> parse_bench_scale(std::string_view text) noexcept;
 
 struct BenchPromptSpec {
-    std::string_view category;
-    std::string_view prompt_text;
-    double           weight = 1.0;
+    std::string_view         category;
+    std::string_view         prompt_text;
+    double                   weight = 1.0;
+    std::vector<std::string> turns = {}; // Optional: empty = single-turn prompt_text; non-empty = sequential multi-turn user messages
+};
+using BenchPrompt = BenchPromptSpec;
+
+struct BenchChatMessage {
+    std::string role;    // "user" or "assistant"
+    std::string content;
 };
 
-// Returns deterministic benchmark prompt corpus & category weights (ADR-0012):
+// Returns deterministic benchmark prompt corpus & category weights (ADR-0012 Rev 2):
 //   legacy == false (`agentic_v1`, 8 categories, sum = 1.00):
-//     chat (0.25), thinking (0.20), code (0.15), prose (0.10),
+//     chat (0.25, 4-turn dialogue), thinking (0.20), code (0.15), prose (0.10),
 //     file_edit (0.10), summarization (0.10), math (0.05), json (0.05).
 //   legacy == true (`legacy_bb6`, exact prior 6 categories, sum = 1.00):
 //     code (0.30), reasoning (0.20), prose (0.15), json (0.15), file_edit (0.10), summarization (0.10).
@@ -66,10 +74,17 @@ struct BenchPromptSpec {
 // Returning an empty string falls back to raw prompt text.
 using PromptFormatFn = std::function<std::string(std::string_view /*category*/, std::string_view /*raw_prompt*/)>;
 
+// Optional callback wrapping a multi-turn conversation with the model's real chat template.
+// Returning an empty string falls back to PromptFormatFn or raw dialogue formatting.
+using ConversationFormatFn = std::function<std::string(
+    std::string_view /*category*/,
+    const std::vector<BenchChatMessage>& /*messages*/)>;
+
 struct BenchConfig {
     BenchScale            scale                   = BenchScale::Standard;
-    uint32_t              decode_tokens_override  = 0u; // 0 = auto from scale
-    std::vector<uint32_t> prefill_lengths;              // empty = default for scale
+    uint32_t              decode_tokens_override  = 0u;    // 0 = auto from weight_profile + scale
+    bool                  decode_tokens_explicit  = false; // true when CLI/caller explicitly passed --bench-max-tokens / --bench-decode-tokens / --max-tokens
+    std::vector<uint32_t> prefill_lengths;                 // empty = default for scale
     bool                  profile_roofline        = false;
     bool                  skip_prefill_sweep      = false;
     bool                  raw_prompts             = false; // --bench-raw-prompts escape hatch
@@ -84,6 +99,7 @@ struct BenchConfig {
     double                calibrated_pcie_h2d_gbps = 0.0;  // Pre-measured calibrated 224 MiB PCIe H2D ceiling (if >0)
     uint32_t              warmup_tokens           = 2u;
     PromptFormatFn        prompt_formatter;
+    ConversationFormatFn  conversation_formatter;
     std::string           hardware_label;
     std::string           quant_label;
     std::string           drafter_label;
@@ -96,7 +112,9 @@ struct CategoryBenchResult {
     uint32_t    prompt_tokens       = 0u;
     uint32_t    generated_tokens    = 0u;
     uint32_t    updates             = 0u;
-    double      ttft_ms             = 0.0;
+    uint32_t    turns               = 1u;  // 1 = single-turn; >1 = sequential multi-turn dialogue
+    double      ttft_ms             = 0.0; // Cold Turn 1 TTFT only
+    double      warm_ttft_ms        = 0.0; // Median warm TTFT for Turns 2..N (0.0 for single-turn)
     double      decode_ms           = 0.0;
     double      decode_tok_s        = 0.0;
     double      tok_per_update      = 1.0;
@@ -166,6 +184,7 @@ struct BenchReport {
     BenchScale                            scale                    = BenchScale::Standard;
     uint32_t                              world_size               = 1u;
     uint32_t                              max_ctx                  = 0u;
+    uint32_t                              max_tokens               = 0u;
     bool                                  speculative_active       = false;
     bool                                  chat_template_applied    = false;
     bool                                  pure_prefill             = false;
@@ -239,6 +258,14 @@ struct BenchComparisonResult {
     uint32_t length,
     uint32_t vocab_size,
     uint32_t seed = 0x56414C31u);
+
+// Extracts clean user-facing assistant reply text from raw decoded model output
+// (strips Muse ATEM `to=self` headers or `<think>...</think>` blocks and trailing EOG tags).
+[[nodiscard]] std::string extract_bench_assistant_reply(std::string_view raw_text);
+
+// Formats a multi-turn conversation into a plain fallback dialogue transcript when
+// no Jinja chat template callback is active.
+[[nodiscard]] std::string format_bench_raw_dialogue(const std::vector<BenchChatMessage>& messages);
 
 [[nodiscard]] BenchSummary compute_weighted_bench_summary(
     const std::vector<CategoryBenchResult>& categories,

@@ -94,24 +94,28 @@ std::vector<BenchPromptSpec> builtin_bench_prompts(bool legacy) {
                 "Write a clean C++20 lock-free ring buffer with power-of-two capacity, "
                 "acquire/release atomics, try_push, try_pop, and unit tests.",
                 0.30,
+                {},
             },
             {
                 "reasoning",
                 "Prove step by step that the sum of the first n odd positive integers equals n^2, "
                 "then solve 3x^2 - 14x + 8 = 0 and verify both roots.",
                 0.20,
+                {},
             },
             {
                 "prose",
                 "Write three vivid paragraphs describing an early autumn morning in a quiet coastal "
                 "lighthouse town as the fog lifts off the harbor and fishing boats head out to sea.",
                 0.15,
+                {},
             },
             {
                 "json",
                 "Output a valid JSON object listing four AMD RDNA GPUs with fields name, arch, "
                 "vram_gib, bandwidth_gbps, and recommended_quant.",
                 0.15,
+                {},
             },
             {
                 "file_edit",
@@ -122,6 +126,7 @@ std::vector<BenchPromptSpec> builtin_bench_prompts(bool legacy) {
                 "  return out;\n"
                 "}\nProvide the updated C++20 function and a brief diff summary.",
                 0.10,
+                {},
             },
             {
                 "summarization",
@@ -135,46 +140,51 @@ std::vector<BenchPromptSpec> builtin_bench_prompts(bool legacy) {
                 "28.5 ms to 18.8 ms on dual GPUs while maintaining identical greedy token outputs across "
                 "single-GPU and multi-GPU runs.",
                 0.10,
+                {},
             },
         };
     }
 
-    // ADR-0012 default internal profile: `agentic_v1` (8 categories, weights sum to 1.00)
+    // ADR-0012 Rev 2 default internal profile: `agentic_v1` (8 categories, weights sum to 1.00)
+    //   - `chat`: 4 sequential short conversational user turns (~10-25 words each)
+    //   - `thinking`: concise non-echoing ~40-65-word engineering diagnosis / trade-off prompt
+    constexpr std::string_view kChatTurn1 =
+        "I'm building a quiet home server for local coding models and backups. "
+        "Should I buy a second NVMe drive or a UPS first?";
     return {
         {
             "chat",
-            "I'm putting together a quiet home server that mostly runs local coding assistants, "
-            "a couple of Docker media services, and nightly backups to an external drive. Right "
-            "now I have 64 GB of RAM and a single 2 TB NVMe SSD, and I'm trying to decide whether "
-            "to add a second SSD for model storage or put that budget toward better case airflow "
-            "and a UPS first. Can you walk me through how you'd prioritize those upgrades in plain "
-            "language, what practical failure modes I'd actually notice day to day if I skip the "
-            "UPS, and two or three quick questions I should answer for myself before ordering parts?",
+            kChatTurn1,
             0.25,
+            {
+                std::string(kChatTurn1),
+                "Makes sense. What battery size would I actually need for a 300-watt machine to shut down cleanly during a power blip?",
+                "Got it. Once the UPS is covered, is it better to separate the OS and model weights onto two drives?",
+                "Thanks! What single monthly maintenance check would you put on a reminder so those backups don't silently fail?",
+            },
         },
         {
             "thinking",
-            "Think through this production incident step by step before recommending a fix: after "
-            "rolling out a connection-pool refactor, our API service keeps normal median latency at "
-            "18 ms, yet p99 latency spikes to 2.4 seconds every five minutes right when a background "
-            "metrics job flushes batches. CPU remains below 35%, heap memory is flat, and SQL query "
-            "plans did not change, while active socket counts briefly double during each spike. "
-            "Analyze the most plausible root causes, compare the trade-offs of tightening pool "
-            "timeouts versus isolating the background worker onto a dedicated pool, and outline a "
-            "concise verification plan to confirm the root cause before deploying.",
+            "After a connection-pool refactor, our API holds 18 ms median latency, but p99 spikes to "
+            "2.4 s every five minutes when a background metrics job flushes. CPU stays low, heap is "
+            "flat, and SQL plans didn't change, yet active sockets briefly double. Diagnose the likely "
+            "cause, weigh timeout tuning versus pool isolation, and outline a quick verification test.",
             0.20,
+            {},
         },
         {
             "code",
             "Write a clean C++20 lock-free ring buffer with power-of-two capacity, "
             "acquire/release atomics, try_push, try_pop, and unit tests.",
             0.15,
+            {},
         },
         {
             "prose",
             "Write three vivid paragraphs describing an early autumn morning in a quiet coastal "
             "lighthouse town as the fog lifts off the harbor and fishing boats head out to sea.",
             0.10,
+            {},
         },
         {
             "file_edit",
@@ -185,6 +195,7 @@ std::vector<BenchPromptSpec> builtin_bench_prompts(bool legacy) {
             "  return out;\n"
             "}\nProvide the updated C++20 function and a brief diff summary.",
             0.10,
+            {},
         },
         {
             "summarization",
@@ -198,18 +209,21 @@ std::vector<BenchPromptSpec> builtin_bench_prompts(bool legacy) {
             "28.5 ms to 18.8 ms on dual GPUs while maintaining identical greedy token outputs across "
             "single-GPU and multi-GPU runs.",
             0.10,
+            {},
         },
         {
             "math",
             "Prove step by step that the sum of the first n odd positive integers equals n^2, "
             "then solve 3x^2 - 14x + 8 = 0 and verify both roots.",
             0.05,
+            {},
         },
         {
             "json",
             "Output a valid JSON object listing four AMD RDNA GPUs with fields name, arch, "
             "vram_gib, bandwidth_gbps, and recommended_quant.",
             0.05,
+            {},
         },
     };
 }
@@ -321,12 +335,22 @@ std::vector<uint32_t> resolve_prefill_lengths(const BenchConfig& cfg, uint32_t m
 }
 
 uint32_t resolve_decode_tokens(const BenchConfig& cfg, uint32_t max_ctx) noexcept {
-    uint32_t target = cfg.decode_tokens_override;
+    uint32_t target = (cfg.decode_tokens_explicit || cfg.decode_tokens_override > 0u)
+                          ? cfg.decode_tokens_override
+                          : 0u;
     if (target == 0u) {
-        switch (cfg.scale) {
-            case BenchScale::Standard: target = 128u; break;
-            case BenchScale::Quick:    target = (max_ctx <= 512u) ? 16u : 64u; break;
-            case BenchScale::Toy:      target = 16u; break;
+        if (cfg.scale == BenchScale::Toy) {
+            target = 16u;
+        } else if (!cfg.legacy_weights) {
+            // ADR-0012 Rev 2: agentic_v1 defaults to max_tokens = 2048 (stopping naturally on EOS)
+            // so thinking models complete </think> and emit real category output.
+            target = (cfg.scale == BenchScale::Quick && max_ctx <= 512u)
+                         ? 16u
+                         : kDefaultAgenticMaxTokens;
+        } else if (cfg.scale == BenchScale::Standard) {
+            target = 128u;
+        } else {
+            target = (max_ctx <= 512u) ? 16u : 64u;
         }
     }
     const uint32_t budget = (max_ctx > 48u) ? (max_ctx - 32u) : std::max<uint32_t>(4u, max_ctx / 2u);
@@ -404,6 +428,49 @@ std::vector<int32_t> build_cold_prefill_tokens(uint32_t length, uint32_t vocab_s
         state ^= (state << 5u);
         out.push_back(static_cast<int32_t>(2u + (state % std::max<uint32_t>(1u, safe_vocab - 2u))));
     }
+    return out;
+}
+
+std::string extract_bench_assistant_reply(std::string_view raw_text) {
+    constexpr std::string_view kAtemUser = "to=user<|message|>";
+    std::string_view body = raw_text;
+    if (const size_t atem_pos = body.rfind(kAtemUser); atem_pos != std::string_view::npos) {
+        body.remove_prefix(atem_pos + kAtemUser.size());
+    } else if (const size_t think_end = body.rfind("</think>"); think_end != std::string_view::npos) {
+        body.remove_prefix(think_end + 8u);
+    }
+    constexpr std::string_view kStopTags[] = {
+        "<|eom|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|end_of_text|>", "<|endoftext|>", "</s>",
+    };
+    size_t cut = body.size();
+    for (const auto tag : kStopTags) {
+        if (const size_t p = body.find(tag); p != std::string_view::npos && p < cut) {
+            cut = p;
+        }
+    }
+    body = body.substr(0u, cut);
+    while (!body.empty() && std::isspace(static_cast<unsigned char>(body.front()))) {
+        body.remove_prefix(1u);
+    }
+    while (!body.empty() && std::isspace(static_cast<unsigned char>(body.back()))) {
+        body.remove_suffix(1u);
+    }
+    if (body.empty()) {
+        return "Understood.";
+    }
+    return std::string(body);
+}
+
+std::string format_bench_raw_dialogue(const std::vector<BenchChatMessage>& messages) {
+    std::string out;
+    for (const auto& m : messages) {
+        if (!out.empty()) {
+            out.push_back('\n');
+        }
+        out.append(m.role == "assistant" ? "Assistant: " : "User: ");
+        out.append(m.content);
+    }
+    out.append("\nAssistant: ");
     return out;
 }
 
@@ -490,6 +557,9 @@ std::string format_bench_report_text(const BenchReport& r) {
         << " | prefill=" << (r.pure_prefill ? "pure_kernel" : "live_taps")
         << " | temp=" << std::setprecision(2) << r.temperature
         << " | seed=" << r.seed;
+    if (r.max_tokens > 0u) {
+        oss << " | max_tok=" << r.max_tokens;
+    }
     if (r.bench_wall_ms > 0.0) {
         oss << " | wall=" << std::setprecision(2) << (r.bench_wall_ms / 1000.0) << "s";
     }
@@ -690,6 +760,9 @@ std::string bench_report_to_json(const BenchReport& r) {
     j["scale"]                    = std::string(bench_scale_name(r.scale));
     j["world_size"]               = r.world_size;
     j["max_ctx"]                  = r.max_ctx;
+    if (r.max_tokens > 0u) {
+        j["max_tokens"]           = r.max_tokens;
+    }
     j["speculative_active"]       = r.speculative_active;
     j["chat_template_applied"]    = r.chat_template_applied;
     j["pure_prefill"]             = r.pure_prefill;
@@ -703,12 +776,13 @@ std::string bench_report_to_json(const BenchReport& r) {
 
     nlohmann::json cats = nlohmann::json::array();
     for (const auto& c : r.categories) {
-        cats.push_back({
+        nlohmann::json cobj = {
             {"category", c.category},
             {"weight", c.weight},
             {"prompt_tokens", c.prompt_tokens},
             {"generated_tokens", c.generated_tokens},
             {"updates", c.updates},
+            {"turns", c.turns},
             {"ttft_ms", c.ttft_ms},
             {"decode_ms", c.decode_ms},
             {"decode_tok_s", c.decode_tok_s},
@@ -717,7 +791,11 @@ std::string bench_report_to_json(const BenchReport& r) {
             {"update_p99_ms", c.update_p99_ms},
             {"achieved_gbps", c.achieved_gbps},
             {"roofline_pct", c.roofline_pct},
-        });
+        };
+        if (c.turns > 1u || c.warm_ttft_ms > 0.0) {
+            cobj["warm_ttft_ms"] = c.warm_ttft_ms;
+        }
+        cats.push_back(std::move(cobj));
     }
     j["categories"] = std::move(cats);
 
@@ -811,6 +889,7 @@ core::Result<BenchReport> parse_bench_report_json(std::string_view json_text) {
                                      .value_or(BenchScale::Standard);
     r.world_size               = json_get_or<uint32_t>(j, "world_size", 1u);
     r.max_ctx                  = json_get_or<uint32_t>(j, "max_ctx", 0u);
+    r.max_tokens               = json_get_or<uint32_t>(j, "max_tokens", 0u);
     r.speculative_active       = json_get_or<bool>(j, "speculative_active", false);
     r.chat_template_applied    = json_get_or<bool>(j, "chat_template_applied", false);
     r.pure_prefill             = json_get_or<bool>(j, "pure_prefill", false);
@@ -833,7 +912,9 @@ core::Result<BenchReport> parse_bench_report_json(std::string_view json_text) {
             c.prompt_tokens    = json_get_or<uint32_t>(item, "prompt_tokens", 0u);
             c.generated_tokens = json_get_or<uint32_t>(item, "generated_tokens", 0u);
             c.updates          = json_get_or<uint32_t>(item, "updates", 0u);
+            c.turns            = json_get_or<uint32_t>(item, "turns", 1u);
             c.ttft_ms          = json_get_or<double>(item, "ttft_ms", 0.0);
+            c.warm_ttft_ms     = json_get_or<double>(item, "warm_ttft_ms", 0.0);
             c.decode_ms        = json_get_or<double>(item, "decode_ms", 0.0);
             c.decode_tok_s     = json_get_or<double>(item, "decode_tok_s", 0.0);
             c.tok_per_update   = json_get_or<double>(item, "tok_per_update", 1.0);

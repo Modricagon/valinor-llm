@@ -25,6 +25,16 @@ double compute_gbps_gpu(uint64_t bytes, double ms) noexcept {
     return static_cast<double>(bytes) / (ms * 1.0e6);
 }
 
+bool is_bench_eog_token(
+    int32_t token_id,
+    const vocab::Tokenizer* tokenizer,
+    int32_t spec_eos_id) noexcept {
+    if (tokenizer != nullptr && tokenizer->valid() && tokenizer->is_eog(token_id)) {
+        return true;
+    }
+    return (spec_eos_id >= 0 && token_id == spec_eos_id);
+}
+
 struct CalibratedCeilings {
     double read_gbps     = 0.0;
     double pcie_h2d_gbps = 0.0;
@@ -192,127 +202,242 @@ core::Result<BenchReport> run_benchmark(
     report.calibrated_pcie_h2d_gbps = cal.pcie_h2d_gbps;
 
     const uint32_t target_gen = resolve_decode_tokens(cfg, sp.max_ctx);
-    const uint32_t max_prompt = (sp.max_ctx > target_gen + 24u) ? (sp.max_ctx - target_gen - 20u) : 8u;
+    const bool     stop_on_eos = !cfg.legacy_weights;
+    report.max_tokens          = target_gen;
     const auto prompts        = builtin_bench_prompts(cfg.legacy_weights);
     for (const auto& spec : prompts) {
         report.weights[std::string(spec.category)] = spec.weight;
     }
 
-    // 1. Weighted Decode Sweep (ADR-0012: 8-category agentic_v1 default, or 6-category legacy_bb6 with --legacy)
+    // 1. Weighted Decode Sweep (ADR-0012 Rev 2: 8-category agentic_v1 default with 4-turn chat
+    //    and max_tokens=2048 EOS-stopped, or exact 6-category legacy_bb6 with --legacy)
     for (size_t idx = 0u; idx < prompts.size(); ++idx) {
         const auto& spec = prompts[idx];
+        // Clear KV & prefix cache ONLY before Turn 1 so Turn 1 starts strictly cold while
+        // multi-turn conversations (e.g., 4-turn `chat`) reuse the warm KV prefix across Turns 2..N.
         runner.clear_kv();
         runner.clear_prefix_cache();
 
-        std::string formatted_prompt;
-        std::string_view prompt_sv = spec.prompt_text;
-        bool parse_special = false;
-        if (!cfg.raw_prompts && cfg.prompt_formatter) {
-            formatted_prompt = cfg.prompt_formatter(spec.category, spec.prompt_text);
-            if (!formatted_prompt.empty()) {
-                prompt_sv                  = formatted_prompt;
-                parse_special              = true;
-                report.chat_template_applied = true;
-            }
-        }
-
-        const uint32_t seq_id = static_cast<uint32_t>(100u + idx);
-        auto prompt_ids = encode_bench_prompt(
-            tokenizer, prompt_sv, sp.vocab_size, 16u, max_prompt, static_cast<uint32_t>(idx + 1u), parse_special);
-
-        SamplingConfig base_samp{};
-        base_samp.temperature = report.temperature;
-        base_samp.rng_seed    = cfg.seed + static_cast<uint64_t>(idx);
-        base_samp.rng_counter = 0u;
-
-        ForwardRequest pre_req{};
-        pre_req.seq_id           = seq_id;
-        pre_req.tokens           = prompt_ids;
-        pre_req.sampling         = base_samp;
-        pre_req.capture_taps     = (runner.drafter() != nullptr);
-        pre_req.use_prefix_cache = false;
-
-        // True TTFT includes prefill() + commit_accepted() + deferred drafter tap/restore setup.
-        const auto t_pre0 = std::chrono::steady_clock::now();
-        auto pre_res = runner.prefill(pre_req);
-        if (!pre_res.ok()) {
-            return pre_res.status();
-        }
-        int32_t cur_tok = pre_res.value().next_token;
-        if (runner.drafter() != nullptr) {
-            const int32_t s0 = 0;
-            if (auto st = runner.drafter()->commit_accepted(
-                    std::span<const int32_t>(&cur_tok, 1u), std::span<const int32_t>(&s0, 1u)); !st.ok()) {
-                return st;
-            }
-            if (auto st = runner.flush_deferred_drafter_work(seq_id); !st.ok()) {
-                return st;
-            }
-        }
-        const auto t_pre1 = std::chrono::steady_clock::now();
-        const double ttft_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+        const bool is_multi_turn = (spec.turns.size() > 1u);
+        const size_t n_turns     = is_multi_turn ? spec.turns.size() : 1u;
 
         CategoryBenchResult cres{};
-        cres.category      = std::string(spec.category);
-        cres.weight        = spec.weight;
-        cres.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
-        cres.ttft_ms       = ttft_ms;
+        cres.category = std::string(spec.category);
+        cres.weight   = spec.weight;
+        cres.turns    = static_cast<uint32_t>(n_turns);
         cres.update_latencies_ms.reserve(target_gen);
 
-        uint32_t generated      = 0u;
-        uint32_t updates        = 0u;
-        uint32_t cur_len        = pre_res.value().seq_len_after;
-        const uint32_t tree_pad = runner.tree_config().pad_to;
-
-        const auto t_dec0 = std::chrono::steady_clock::now();
-        while (generated < target_gen) {
-            SamplingConfig step_samp = base_samp;
-            step_samp.rng_counter    = static_cast<uint64_t>(updates) + 1u;
-            const auto t_u0          = std::chrono::steady_clock::now();
-            if (runner.drafter() != nullptr && (cur_len + tree_pad <= sp.max_ctx)) {
-                auto sr = runner.speculative_step(seq_id, cur_tok, step_samp);
-                if (!sr.ok()) {
-                    return sr.status();
-                }
-                const uint32_t acc = std::max<uint32_t>(1u, sr.value().accepted_count);
-                generated += std::min<uint32_t>(acc, target_gen - generated);
-                cur_tok    = sr.value().next_token;
-                cur_len    = sr.value().seq_len_after;
-            } else {
-                if (cur_len + 1u > sp.max_ctx) {
-                    break;
-                }
-                ForwardRequest dec{};
-                dec.seq_id           = seq_id;
-                dec.tokens           = std::span<const int32_t>(&cur_tok, 1u);
-                dec.sampling         = step_samp;
-                dec.use_prefix_cache = false;
-                auto dr = runner.decode_step(dec);
-                if (!dr.ok()) {
-                    return dr.status();
-                }
-                generated += 1u;
-                cur_tok    = dr.value().next_token;
-                cur_len    = dr.value().seq_len_after;
-            }
-            const auto t_u1 = std::chrono::steady_clock::now();
-            cres.update_latencies_ms.push_back(std::chrono::duration<double, std::milli>(t_u1 - t_u0).count());
-            ++updates;
+        std::vector<BenchChatMessage> messages;
+        if (is_multi_turn) {
+            messages.reserve(n_turns * 2u);
         }
-        const auto t_dec1 = std::chrono::steady_clock::now();
-        runner.free_seq(seq_id);
 
-        cres.generated_tokens = generated;
-        cres.updates          = updates;
-        cres.decode_ms        = std::max(1e-6, std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count());
-        cres.decode_tok_s     = (static_cast<double>(generated) * 1000.0) / cres.decode_ms;
-        cres.tok_per_update   = (updates > 0u) ? (static_cast<double>(generated) / static_cast<double>(updates)) : 1.0;
+        uint32_t total_generated = 0u;
+        uint32_t total_updates   = 0u;
+        double   total_decode_ms = 0.0;
+        std::vector<double> warm_ttfts_ms;
+        if (is_multi_turn) {
+            warm_ttfts_ms.reserve(n_turns - 1u);
+        }
+
+        const uint32_t tree_pad = runner.tree_config().pad_to;
+        const uint32_t seq_id   = static_cast<uint32_t>(100u + idx);
+
+        for (size_t turn_idx = 0u; turn_idx < n_turns; ++turn_idx) {
+            const std::string_view user_turn_sv =
+                is_multi_turn ? std::string_view(spec.turns[turn_idx]) : spec.prompt_text;
+            if (is_multi_turn) {
+                messages.push_back(BenchChatMessage{"user", std::string(user_turn_sv)});
+            }
+
+            std::string formatted_prompt;
+            std::string_view prompt_sv = user_turn_sv;
+            bool parse_special = false;
+            if (!cfg.raw_prompts) {
+                if (cfg.conversation_formatter) {
+                    if (is_multi_turn) {
+                        formatted_prompt = cfg.conversation_formatter(spec.category, messages);
+                    } else {
+                        std::vector<BenchChatMessage> single_msg{
+                            BenchChatMessage{"user", std::string(user_turn_sv)}};
+                        formatted_prompt = cfg.conversation_formatter(spec.category, single_msg);
+                    }
+                } else if (cfg.prompt_formatter) {
+                    if (is_multi_turn && messages.size() > 1u) {
+                        formatted_prompt = cfg.prompt_formatter(spec.category, format_bench_raw_dialogue(messages));
+                    } else {
+                        formatted_prompt = cfg.prompt_formatter(spec.category, user_turn_sv);
+                    }
+                }
+                if (!formatted_prompt.empty()) {
+                    prompt_sv                    = formatted_prompt;
+                    parse_special                = true;
+                    report.chat_template_applied = true;
+                }
+            }
+            if (formatted_prompt.empty() && is_multi_turn && messages.size() > 1u) {
+                formatted_prompt = format_bench_raw_dialogue(messages);
+                prompt_sv        = formatted_prompt;
+            }
+
+            const uint32_t min_decode_headroom = std::min<uint32_t>(target_gen, 16u);
+            const uint32_t max_prompt =
+                (sp.max_ctx > min_decode_headroom + 8u)
+                    ? (sp.max_ctx - min_decode_headroom - 4u)
+                    : 8u;
+            const uint32_t seed_off = static_cast<uint32_t>(idx * 16u + turn_idx + 1u);
+            auto prompt_ids = encode_bench_prompt(
+                tokenizer, prompt_sv, sp.vocab_size, 16u, max_prompt, seed_off, parse_special);
+
+            if (turn_idx == 0u) {
+                cres.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
+            }
+
+            const uint32_t avail_ctx =
+                (sp.max_ctx > static_cast<uint32_t>(prompt_ids.size()) + 1u)
+                    ? (sp.max_ctx - static_cast<uint32_t>(prompt_ids.size()) - 1u)
+                    : 1u;
+            const uint32_t turn_target_gen = std::max<uint32_t>(1u, std::min<uint32_t>(target_gen, avail_ctx));
+
+            SamplingConfig base_samp{};
+            base_samp.temperature = report.temperature;
+            base_samp.rng_seed    = cfg.seed + static_cast<uint64_t>(idx * 16u + turn_idx);
+            base_samp.rng_counter = 0u;
+
+            ForwardRequest pre_req{};
+            pre_req.seq_id           = seq_id;
+            pre_req.tokens           = prompt_ids;
+            pre_req.sampling         = base_samp;
+            pre_req.capture_taps     = (runner.drafter() != nullptr);
+            pre_req.use_prefix_cache = is_multi_turn;
+
+            // True TTFT includes prefill() + commit_accepted() + deferred drafter tap/restore setup.
+            const auto t_pre0 = std::chrono::steady_clock::now();
+            auto pre_res = runner.prefill(pre_req);
+            if (!pre_res.ok()) {
+                return pre_res.status();
+            }
+            int32_t cur_tok = pre_res.value().next_token;
+            if (runner.drafter() != nullptr) {
+                const int32_t s0 = 0;
+                if (auto st = runner.drafter()->commit_accepted(
+                        std::span<const int32_t>(&cur_tok, 1u), std::span<const int32_t>(&s0, 1u)); !st.ok()) {
+                    return st;
+                }
+                if (auto st = runner.flush_deferred_drafter_work(seq_id); !st.ok()) {
+                    return st;
+                }
+            }
+            const auto t_pre1 = std::chrono::steady_clock::now();
+            const double turn_ttft_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+            if (turn_idx == 0u) {
+                cres.ttft_ms = turn_ttft_ms;
+            } else {
+                warm_ttfts_ms.push_back(turn_ttft_ms);
+            }
+
+            std::vector<int32_t> turn_gen_tokens;
+            if (is_multi_turn) {
+                turn_gen_tokens.reserve(std::min<uint32_t>(turn_target_gen + 1u, 2049u));
+                if (!is_bench_eog_token(cur_tok, tokenizer, sp.eos_token_id)) {
+                    turn_gen_tokens.push_back(cur_tok);
+                }
+            }
+
+            uint32_t turn_generated = 0u;
+            uint32_t turn_updates   = 0u;
+            uint32_t cur_len        = pre_res.value().seq_len_after;
+            bool     hit_eos        = false;
+
+            const auto t_dec0 = std::chrono::steady_clock::now();
+            while (turn_generated < turn_target_gen && !hit_eos) {
+                SamplingConfig step_samp = base_samp;
+                step_samp.rng_counter    = static_cast<uint64_t>(turn_updates) + 1u;
+                const auto t_u0          = std::chrono::steady_clock::now();
+                if (runner.drafter() != nullptr && (cur_len + tree_pad <= sp.max_ctx)) {
+                    auto sr = runner.speculative_step(seq_id, cur_tok, step_samp);
+                    if (!sr.ok()) {
+                        return sr.status();
+                    }
+                    const uint32_t raw_acc = std::max<uint32_t>(1u, sr.value().accepted_count);
+                    const uint32_t limit   = std::min<uint32_t>(raw_acc, turn_target_gen - turn_generated);
+                    uint32_t step_added    = 0u;
+                    for (uint32_t ai = 0u; ai < limit; ++ai) {
+                        const int32_t tok =
+                            (ai < sr.value().accepted_count) ? sr.value().accepted_tokens[ai] : sr.value().next_token;
+                        ++step_added;
+                        if (stop_on_eos && is_bench_eog_token(tok, tokenizer, sp.eos_token_id)) {
+                            hit_eos = true;
+                            break;
+                        }
+                        if (is_multi_turn) {
+                            turn_gen_tokens.push_back(tok);
+                        }
+                    }
+                    turn_generated += step_added;
+                    cur_tok         = sr.value().next_token;
+                    cur_len         = sr.value().seq_len_after;
+                } else {
+                    if (cur_len + 1u > sp.max_ctx) {
+                        break;
+                    }
+                    ForwardRequest dec{};
+                    dec.seq_id           = seq_id;
+                    dec.tokens           = std::span<const int32_t>(&cur_tok, 1u);
+                    dec.sampling         = step_samp;
+                    dec.use_prefix_cache = is_multi_turn;
+                    auto dr = runner.decode_step(dec);
+                    if (!dr.ok()) {
+                        return dr.status();
+                    }
+                    turn_generated += 1u;
+                    cur_tok         = dr.value().next_token;
+                    cur_len         = dr.value().seq_len_after;
+                    if (stop_on_eos && is_bench_eog_token(cur_tok, tokenizer, sp.eos_token_id)) {
+                        hit_eos = true;
+                    } else if (is_multi_turn) {
+                        turn_gen_tokens.push_back(cur_tok);
+                    }
+                }
+                const auto t_u1 = std::chrono::steady_clock::now();
+                cres.update_latencies_ms.push_back(std::chrono::duration<double, std::milli>(t_u1 - t_u0).count());
+                ++turn_updates;
+            }
+            const auto t_dec1 = std::chrono::steady_clock::now();
+            runner.free_seq(seq_id);
+
+            total_generated += turn_generated;
+            total_updates   += turn_updates;
+            total_decode_ms += std::max(1e-6, std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count());
+
+            if (is_multi_turn && (turn_idx + 1u) < n_turns) {
+                std::string raw_reply;
+                if (tokenizer != nullptr && tokenizer->valid() && !turn_gen_tokens.empty()) {
+                    raw_reply = tokenizer->decode(turn_gen_tokens, /*skip_special=*/false);
+                }
+                messages.push_back(BenchChatMessage{"assistant", extract_bench_assistant_reply(raw_reply)});
+            }
+        }
+
+        if (!warm_ttfts_ms.empty()) {
+            std::sort(warm_ttfts_ms.begin(), warm_ttfts_ms.end());
+            cres.warm_ttft_ms = compute_percentile_ms(warm_ttfts_ms, 50.0);
+        }
+
+        cres.generated_tokens = total_generated;
+        cres.updates          = total_updates;
+        cres.decode_ms        = std::max(1e-6, total_decode_ms);
+        cres.decode_tok_s     = (static_cast<double>(total_generated) * 1000.0) / cres.decode_ms;
+        cres.tok_per_update   = (total_updates > 0u)
+                                    ? (static_cast<double>(total_generated) / static_cast<double>(total_updates))
+                                    : 1.0;
 
         auto sorted_lat = cres.update_latencies_ms;
         std::sort(sorted_lat.begin(), sorted_lat.end());
         cres.update_p50_ms = compute_percentile_ms(sorted_lat, 50.0);
         cres.update_p99_ms = compute_percentile_ms(sorted_lat, 99.0);
-        cres.achieved_gbps = compute_gbps_gpu(static_cast<uint64_t>(updates) * report.active_weight_bytes, cres.decode_ms);
+        cres.achieved_gbps = compute_gbps_gpu(
+            static_cast<uint64_t>(total_updates) * report.active_weight_bytes, cres.decode_ms);
         cres.roofline_pct =
             (report.peak_gddr_gbps > 0.0) ? (cres.achieved_gbps / report.peak_gddr_gbps) * 100.0 : 0.0;
 
