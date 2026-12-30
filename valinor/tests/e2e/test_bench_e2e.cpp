@@ -148,9 +148,12 @@ TEST_CASE("WP1.9 E2E: valinor-engine --bench --bench-quick --profile-roofline on
     REQUIRE(std::filesystem::exists(json_out));
     const auto j = nlohmann::json::parse(read_text_file(json_out));
     CHECK(j.at("engine").get<std::string>() == "valinor-native");
+    CHECK(j.at("weight_profile").get<std::string>() == "agentic_v1");
+    REQUIRE(j.at("weights").is_object());
+    CHECK(j.at("weights").size() == 8u);
     CHECK(j.at("speculative_active").get<bool>());
     CHECK(j.at("bench_wall_ms").get<double>() > 0.0);
-    REQUIRE(j.at("categories").size() == 6u);
+    REQUIRE(j.at("categories").size() == 8u);
     for (const auto& cat : j.at("categories")) {
         CHECK(cat.at("generated_tokens").get<uint32_t>() > 0u);
         CHECK(cat.at("decode_tok_s").get<double>() > 0.0);
@@ -435,7 +438,9 @@ TEST_CASE("WP-B1 E2E: Tier 1 Concurrency, Pure-Prefill, Sampling, PromptFormatFn
     auto parsed_base = parse_bench_report_json(read_text_file(base_json));
     REQUIRE_MESSAGE(parsed_base.ok(), parsed_base.status().to_string());
     const auto& br = parsed_base.value();
-    CHECK(br.categories.size() == 6u);
+    CHECK(br.weight_profile == "agentic_v1");
+    CHECK(br.weights.size() == 8u);
+    CHECK(br.categories.size() == 8u);
     CHECK(br.pure_prefill);
     CHECK_FALSE(br.chat_template_applied);
     CHECK(br.temperature == doctest::Approx(0.7f));
@@ -533,16 +538,31 @@ TEST_CASE("WP-B1 E2E: Tier 1 Concurrency, Pure-Prefill, Sampling, PromptFormatFn
     };
     auto r1 = run_benchmark(*irunner, &tok_res.value(), bcfg);
     REQUIRE_MESSAGE(r1.ok(), r1.status().to_string());
-    CHECK(format_calls == 6u);
+    CHECK(format_calls == 8u);
+    CHECK(r1.value().weight_profile == "agentic_v1");
+    CHECK(r1.value().weights.size() == 8u);
     CHECK(r1.value().chat_template_applied);
     REQUIRE(r1.value().concurrency.has_value());
     CHECK(r1.value().concurrency->n_slots == 2u);
     CHECK(r1.value().concurrency->generated_tokens == 8u);
 
+    // Setting legacy_weights=true runs exact 6-category legacy_bb6 corpus & weights
+    format_calls        = 0u;
+    bcfg.legacy_weights = true;
+    bcfg.concurrency    = 0u;
+    auto r_leg = run_benchmark(*irunner, &tok_res.value(), bcfg);
+    REQUIRE_MESSAGE(r_leg.ok(), r_leg.status().to_string());
+    CHECK(format_calls == 6u);
+    CHECK(r_leg.value().weight_profile == "legacy_bb6");
+    CHECK(r_leg.value().weights.size() == 6u);
+    CHECK(r_leg.value().categories.size() == 6u);
+    CHECK_FALSE(compare_bench_reports(r_leg.value(), r1.value(), 2.0).passed);
+
     // Setting raw_prompts=true skips prompt_formatter completely
-    format_calls     = 0u;
-    bcfg.raw_prompts = true;
-    bcfg.concurrency = 0u;
+    format_calls        = 0u;
+    bcfg.legacy_weights = false;
+    bcfg.raw_prompts    = true;
+    bcfg.concurrency    = 0u;
     auto r2 = run_benchmark(*irunner, &tok_res.value(), bcfg);
     REQUIRE_MESSAGE(r2.ok(), r2.status().to_string());
     CHECK(format_calls == 0u);

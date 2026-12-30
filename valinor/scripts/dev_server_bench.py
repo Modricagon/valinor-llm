@@ -6,10 +6,13 @@ valinor-server HTTP/SSE serving path across all phases:
   - Phase 0: Pre-flight (/health, /v1/models, /api/snapshot), optional binary
              SHA-256, and live Autopilot-vs-Actual VRAM allocation drift check
              (--valinor-auto-dry-run --json --ignore-busy or --dry-run-json).
-  - Phase 1: Single-stream HTTP/SSE decode across 6 BetterBench-weighted
-             categories (code, reasoning, prose, json, file_edit, summarization)
-             with unique per-request nonces, strict cached_tokens == 0 hygiene,
-             and exact 1:1 burst-collapsed SSE update gap math (2.0 ms threshold).
+  - Phase 1: Single-stream HTTP/SSE decode across ADR-0012 weighted categories
+             (default `agentic_v1` 8 categories: chat, thinking, code, prose,
+             file_edit, summarization, math, json; or `--legacy` `legacy_bb6`
+             exact 6 categories: code, reasoning, prose, json, file_edit,
+             summarization) with unique per-request nonces, strict
+             cached_tokens == 0 hygiene, and exact 1:1 burst-collapsed SSE
+             update gap math (2.0 ms threshold).
   - Phase 2: Fast cold prefill sweep at realistic non-power-of-two depths
              (default 1656, 6024, 11984, 23648) with 1-shot tokenizer ratio
              self-calibration and cached_tokens == 0 assertion.
@@ -62,7 +65,23 @@ SCHEMA_VERSION = 1
 PROVENANCE_TIER = "tier2_dev_proxy"
 TOOL_NAME = "valinor_dev_server_bench"
 
-CATEGORY_WEIGHTS: Dict[str, float] = {
+WEIGHT_PROFILE_AGENTIC = "agentic_v1"
+WEIGHT_PROFILE_LEGACY = "legacy_bb6"
+
+# ADR-0012 default internal weighting (`agentic_v1`, 8 categories, sum = 1.00)
+AGENTIC_CATEGORY_WEIGHTS: Dict[str, float] = {
+    "chat": 0.25,
+    "thinking": 0.20,
+    "code": 0.15,
+    "prose": 0.10,
+    "file_edit": 0.10,
+    "summarization": 0.10,
+    "math": 0.05,
+    "json": 0.05,
+}
+
+# Exact prior 6-category BetterBench-aligned weighting (`legacy_bb6`, `--legacy`, sum = 1.00)
+LEGACY_CATEGORY_WEIGHTS: Dict[str, float] = {
     "code": 0.30,
     "reasoning": 0.20,
     "prose": 0.15,
@@ -71,10 +90,12 @@ CATEGORY_WEIGHTS: Dict[str, float] = {
     "summarization": 0.10,
 }
 
-# Realistic BetterBench-aligned 6-category prompt suite.
-# Each category carries 2 distinct prompts so passes=2 exercises varied tokens
-# even in deterministic greedy (temp=0, seed=42) mode.
-CATEGORY_PROMPTS: Dict[str, List[Tuple[str, str]]] = {
+# Default module-level alias points to ADR-0012 `agentic_v1`
+CATEGORY_WEIGHTS: Dict[str, float] = AGENTIC_CATEGORY_WEIGHTS
+
+# Exact prior 6-category BetterBench-aligned prompt suite (`--legacy` / `legacy_bb6`).
+# Preserved bit-for-bit for historical Gate G1C/G1D apples-to-apples comparisons.
+LEGACY_CATEGORY_PROMPTS: Dict[str, List[Tuple[str, str]]] = {
     "code": [
         (
             "code-lru-ttl",
@@ -172,15 +193,125 @@ CATEGORY_PROMPTS: Dict[str, List[Tuple[str, str]]] = {
     ],
 }
 
+# ADR-0012 default 8-category agentic prompt suite (`agentic_v1`).
+# Each category carries 2 distinct calibrated prompts so passes=2 exercises varied tokens
+# even in deterministic greedy (temp=0, seed=42) mode.
+AGENTIC_CATEGORY_PROMPTS: Dict[str, List[Tuple[str, str]]] = {
+    "chat": [
+        (
+            "chat-homelab-upgrades",
+            "I'm setting up a quiet home workstation that runs local coding assistants, a couple of Docker "
+            "media services, and nightly backups to an external NAS. Right now it has 64 GB of DDR5 RAM "
+            "and a single 2 TB NVMe drive, and I'm debating whether to spend my remaining budget on a "
+            "second NVMe drive for local model weights or put that money toward quieter case fans and a "
+            "battery UPS first. Can you walk me through how you'd prioritize those upgrades in plain, "
+            "everyday terms, what annoying failure modes I'd actually notice day to day if I skip the "
+            "UPS, and two or three quick questions I should ask myself before ordering parts?",
+        ),
+        (
+            "chat-travel-workflow",
+            "I'm heading out on a ten-day trip with a thin laptop and spotty hotel Wi-Fi, and I still "
+            "want to review a few pull requests, take structured reading notes, and draft a short project "
+            "update without constantly fighting flaky connections. I usually rely on cloud IDEs and "
+            "browser tabs for everything, so I'm not sure what breaks first once you go semi-offline. "
+            "Could you talk me through a simple, low-friction setup I can test tonight in under thirty "
+            "minutes, point out one or two sneaky gotchas people always forget before boarding, and "
+            "suggest a lightweight backup habit so I don't lose notes on the road?",
+        ),
+    ],
+    "thinking": [
+        (
+            "thinking-p99-spike-rca",
+            "Reason carefully step by step before recommending a fix for this production incident: after "
+            "deploying a connection-pool refactor, our API service keeps median latency steady at 18 ms, "
+            "yet p99 latency spikes to 2.4 seconds every five minutes right when a background telemetry "
+            "job flushes batches. CPU usage stays under 35%, heap memory is flat, and database query "
+            "plans did not change, while active socket counts briefly double during each spike. Trace "
+            "the most plausible root causes, compare the trade-offs of tightening pool checkout timeouts "
+            "versus isolating the background flusher onto its own pool, and lay out a quick verification "
+            "plan to prove the cause before rolling out a patch.",
+        ),
+        (
+            "thinking-cache-eviction-design",
+            "Think through the architectural trade-offs before choosing a design: our multi-tenant "
+            "inference service shares one fixed VRAM block pool between interactive chat sessions (short "
+            "turns, strict TTFT SLA) and batch document summarizers (long 24K-token prompts, flexible "
+            "latency). Whenever three batch jobs arrive together, interactive p99 TTFT triples because "
+            "warm chat prefixes get evicted and must be re-prefilled from scratch. Analyze how simple "
+            "LRU fails here, compare partitioned pools against priority-weighted eviction with a reserved "
+            "interactive floor, identify two edge cases that could starve batch jobs, and recommend a "
+            "rollout plan with concrete guardrails.",
+        ),
+    ],
+    "code": LEGACY_CATEGORY_PROMPTS["code"],
+    "prose": LEGACY_CATEGORY_PROMPTS["prose"],
+    "file_edit": LEGACY_CATEGORY_PROMPTS["file_edit"],
+    "summarization": LEGACY_CATEGORY_PROMPTS["summarization"],
+    "math": [
+        ("math-scheduler", LEGACY_CATEGORY_PROMPTS["reasoning"][0][1]),
+        ("math-combinatorics", LEGACY_CATEGORY_PROMPTS["reasoning"][1][1]),
+    ],
+    "json": LEGACY_CATEGORY_PROMPTS["json"],
+}
+
+CATEGORY_PROMPTS: Dict[str, List[Tuple[str, str]]] = AGENTIC_CATEGORY_PROMPTS
+
+
+def resolve_weight_profile_spec(
+    legacy_weights: bool = False,
+) -> Tuple[str, Dict[str, float], Dict[str, List[Tuple[str, str]]]]:
+    """Return (weight_profile, category_weights, category_prompts) per ADR-0012."""
+    if legacy_weights:
+        return WEIGHT_PROFILE_LEGACY, dict(LEGACY_CATEGORY_WEIGHTS), LEGACY_CATEGORY_PROMPTS
+    return WEIGHT_PROFILE_AGENTIC, dict(AGENTIC_CATEGORY_WEIGHTS), AGENTIC_CATEGORY_PROMPTS
+
+
+def infer_doc_weight_profile(doc: Any) -> Optional[str]:
+    """Extract or infer weight_profile ('agentic_v1' or 'legacy_bb6') from a report/baseline JSON."""
+    if not isinstance(doc, dict):
+        return None
+    for candidate in (
+        doc.get("weight_profile"),
+        (doc.get("config") or {}).get("weight_profile") if isinstance(doc.get("config"), dict) else None,
+        (doc.get("phase1_decode") or {}).get("weight_profile") if isinstance(doc.get("phase1_decode"), dict) else None,
+        (doc.get("summary") or {}).get("weight_profile") if isinstance(doc.get("summary"), dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+
+    key_sources: List[Any] = [
+        doc.get("weights"),
+        (doc.get("config") or {}).get("weights") if isinstance(doc.get("config"), dict) else None,
+        (doc.get("phase1_decode") or {}).get("weights") if isinstance(doc.get("phase1_decode"), dict) else None,
+        (doc.get("phase1_decode") or {}).get("categories") if isinstance(doc.get("phase1_decode"), dict) else None,
+        doc.get("single_stream"),
+        doc.get("categories"),
+    ]
+    for src in key_sources:
+        keys: List[str] = []
+        if isinstance(src, dict):
+            keys = [str(k) for k in src.keys()]
+        elif isinstance(src, list):
+            keys = [str(item.get("category", "")) for item in src if isinstance(item, dict)]
+        if not keys:
+            continue
+        kset = set(keys)
+        if "reasoning" in kset:
+            return WEIGHT_PROFILE_LEGACY
+        if kset & {"chat", "thinking", "math"}:
+            return WEIGHT_PROFILE_AGENTIC
+    return None
+
+
 CONCURRENCY_PROMPTS: List[str] = [
-    "Explain how hash table open addressing differs from separate chaining in three concise sentences.",
-    "List four advantages of paged KV cache allocation over contiguous per-sequence buffers.",
-    "Briefly describe how TCP congestion control uses AIMD to converge toward fair bandwidth sharing.",
-    "Explain why B-trees outperform binary search trees on block-oriented NVMe storage.",
-    "Summarize the difference between acquire-release and sequentially consistent atomic operations.",
-    "Explain how radix trees accelerate shared prompt prefix matching in multi-turn LLM serving.",
-    "Describe why SIMD warp/wavefront divergence reduces GPU ALU utilization on branch-heavy code.",
-    "Briefly explain the trade-off between FP8 and INT4 weight quantization for decode bandwidth.",
+    "Provide a detailed multi-section technical explanation comparing hash table open addressing (linear probing, quadratic probing, Robin Hood hashing) against separate chaining, including cache locality, load-factor cliffs, deletion tombstones, and memory allocator overhead.",
+    "Provide a detailed multi-section technical explanation of paged KV cache allocation versus contiguous per-sequence buffers, covering physical block tables, internal fragmentation bounds, copy-on-write prefix sharing, and sliding-window block recycling.",
+    "Provide a detailed multi-section technical explanation of TCP congestion control from AIMD and slow start through CUBIC and BBR, including queue buildup, packet-loss signals, bandwidth-delay product sizing, and fairness trade-offs.",
+    "Provide a detailed multi-section technical explanation of why B-trees and B+ trees outperform binary search trees on block-oriented NVMe storage, covering node fanout, page-aligned I/O, write amplification, and crash-consistent copy-on-write updates.",
+    "Provide a detailed multi-section technical explanation comparing acquire-release memory ordering against sequential consistency in C++20 atomics, including hardware store buffers, ARM versus x86 fence costs, and lock-free producer-consumer invariants.",
+    "Provide a detailed multi-section technical explanation of how radix trees accelerate shared prompt prefix matching in multi-turn LLM serving, covering block-aligned node keys, reference-counted pinning, LRU eviction ordering, and partial-match fallback.",
+    "Provide a detailed multi-section technical explanation of how SIMD warp and Wave32 wavefront divergence degrades GPU ALU utilization on branch-heavy code, covering execution masks, reconvergence stacks, predication, and data-layout sorting mitigations.",
+    "Provide a detailed multi-section technical explanation of the trade-offs between FP8, INT4, and mixed-precision weight quantization for LLM decode bandwidth and prefill compute, covering group scales, outlier sensitivity, dequant ALU overhead, and roofline balance.",
 ]
 
 # Non-repetitive technical paragraph templates for realistic prefill & Phase 4 prefix generation.
@@ -2508,8 +2639,10 @@ def run_phase1_decode(
     max_tokens: int,
     burst_threshold_ms: float,
     on_phase_change: Optional[Callable[[str], None]] = None,
+    legacy_weights: bool = False,
 ) -> Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]], List[str]]:
-    """Phase 1: 6 BetterBench-weighted single-stream HTTP/SSE decode categories."""
+    """Phase 1: ADR-0012 weighted single-stream HTTP/SSE decode categories."""
+    weight_profile, active_weights, active_prompts = resolve_weight_profile_spec(legacy_weights)
     t0 = time.perf_counter()
     errors: List[str] = []
     warmup_records: List[Dict[str, Any]] = []
@@ -2540,8 +2673,8 @@ def run_phase1_decode(
     cat_summary: Dict[str, Dict[str, Any]] = {}
     cold_cache_violations = 0
 
-    for cat, weight in CATEGORY_WEIGHTS.items():
-        prompts = CATEGORY_PROMPTS[cat]
+    for cat, weight in active_weights.items():
+        prompts = active_prompts[cat]
         cat_recs: List[Dict[str, Any]] = []
         dec_vals: List[float] = []
         ttft_vals: List[float] = []
@@ -2600,14 +2733,14 @@ def run_phase1_decode(
             "cached_tokens": cached_list,
         }
 
-    # Weighted roll-up matching BetterBench 6-category weights
+    # Weighted roll-up against declared ADR-0012 weight profile
     w_sum = 0.0
     w_dec = 0.0
     w_p50 = 0.0
     w_p99 = 0.0
     w_ttft = 0.0
     w_tpu = 0.0
-    for cat, weight in CATEGORY_WEIGHTS.items():
+    for cat, weight in active_weights.items():
         cm = cat_summary.get(cat)
         if cm and cm["ok_passes"] > 0:
             w_dec += weight * cm["decode_tps_median"]
@@ -2619,6 +2752,8 @@ def run_phase1_decode(
 
     elapsed_s = round(time.perf_counter() - t0, 3)
     phase1 = {
+        "weight_profile": weight_profile,
+        "weights": dict(active_weights),
         "elapsed_s": elapsed_s,
         "warmup_records": warmup_records,
         "categories": cat_summary,
@@ -2892,17 +3027,46 @@ def run_phase3_concurrency(
     barrier = threading.Barrier(n_streams)
     errors: List[str] = []
 
+    # Shared system prefix warmed once ahead of the N-stream burst (matches BetterBench / G1C
+    # multi-stream serving methodology: all N concurrent users share the system+template prefix
+    # while running distinct user prompts so interleaved prefill does not artificially stagger
+    # decode start by 4 slices/stream).
+    phase3_nonce = make_nonce()
+    shared_sys = (
+        f"You are a systems architecture engineer participating in a concurrent serving benchmark "
+        f"[p3_session={phase3_nonce}]. Write thorough, well-structured technical explanations "
+        f"covering design trade-offs, failure modes, and concrete implementation details."
+    )
+    warm_payload: Dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": shared_sys},
+            {"role": "user", "content": "Acknowledge readiness in one word."},
+        ],
+        "max_tokens": 8,
+        "temperature": temperature,
+        "seed": int(seed),
+        "stream": True,
+        "cache_prompt": True,
+    }
+    warm_rec = client.post_chat_stream(warm_payload, burst_threshold_ms=burst_threshold_ms)
+    warmup_ok = bool(warm_rec.get("ok"))
+
     def _worker(idx: int) -> Dict[str, Any]:
         nonce = make_nonce()
         prompt = CONCURRENCY_PROMPTS[idx % len(CONCURRENCY_PROMPTS)]
-        payload = _make_cold_chat_payload(
-            model=model,
-            nonce=nonce,
-            user_text=prompt,
-            max_tokens=256,
-            temperature=temperature,
-            seed=seed + idx,
-        )
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": shared_sys},
+                {"role": "user", "content": f"[stream={idx}:{nonce[:8]}] {prompt}"},
+            ],
+            "max_tokens": 256,
+            "temperature": temperature,
+            "seed": int(seed + idx),
+            "stream": True,
+            "cache_prompt": True,
+        }
         try:
             barrier.wait(timeout=10.0)
         except threading.BrokenBarrierError:
@@ -2968,7 +3132,8 @@ def run_phase3_concurrency(
         "reason": "",
         "elapsed_s": elapsed_s,
         "concurrency": n_streams,
-        "max_tokens": 64,
+        "max_tokens": 256,
+        "warmup_ok": warmup_ok,
         "ok_streams": len(ok_recs),
         "failed_streams": len(failed_recs),
         "total_completion_tokens": total_ctok,
@@ -4250,8 +4415,36 @@ def compare_against_baseline(
     max_decode_regress_pct: float = 3.0,
     max_ttft_regress_pct: float = 5.0,
     max_ttft_regress_ms: float = 5.0,
+    current_weight_profile: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
-    """Evaluate Section 4.3 regression thresholds against a baseline JSON."""
+    """Evaluate Section 4.3 regression thresholds against a baseline JSON (with ADR-0012 profile guard)."""
+    base_wp = infer_doc_weight_profile(baseline_doc)
+    cur_wp = current_weight_profile or (
+        str(measured_summary.get("weight_profile")).strip()
+        if isinstance(measured_summary.get("weight_profile"), str) and measured_summary.get("weight_profile")
+        else None
+    )
+    if base_wp and cur_wp and base_wp != cur_wp:
+        hint = (
+            "Pass --legacy to compare against legacy_bb6 baselines."
+            if base_wp == WEIGHT_PROFILE_LEGACY
+            else f"Omit --legacy or provide a '{cur_wp}' baseline JSON."
+        )
+        msg = (
+            f"Baseline weight_profile mismatch ({baseline_path}): baseline uses '{base_wp}' "
+            f"but current run uses '{cur_wp}'. Cannot compare weighted decode metrics across profiles. {hint}"
+        )
+        return {
+            "baseline_path": baseline_path,
+            "baseline_weight_profile": base_wp,
+            "current_weight_profile": cur_wp,
+            "profile_mismatch": True,
+            "checked_metrics": 0,
+            "passed": False,
+            "deltas": [],
+            "error": msg,
+        }, [msg]
+
     base = _extract_baseline_summary(baseline_doc)
     deltas: List[Dict[str, Any]] = []
     failures: List[str] = []
@@ -4310,6 +4503,9 @@ def compare_against_baseline(
     passed = len(failures) == 0
     return {
         "baseline_path": baseline_path,
+        "baseline_weight_profile": base_wp,
+        "current_weight_profile": cur_wp,
+        "profile_mismatch": False,
         "checked_metrics": len(deltas),
         "passed": passed,
         "deltas": deltas,
@@ -4345,8 +4541,9 @@ def format_terminal_summary(report: Dict[str, Any]) -> str:
     if isinstance(p0_drift, dict) and not p0_drift.get("skipped", True):
         lines.append(f"  Phase 0 Autopilot Drift: {p0_drift.get('detail', '')}")
 
+    wp = report.get("weight_profile") or p1.get("weight_profile") or WEIGHT_PROFILE_AGENTIC
     lines.append(
-        f"  Decode (Phase 1, {p1['elapsed_s']:.1f}s): "
+        f"  Decode (Phase 1, {p1['elapsed_s']:.1f}s, profile={wp}): "
         f"weighted={s['weighted_decode_tps']:.2f} t/s | "
         f"upd_p50={s['update_p50_ms']:.2f} ms | upd_p99={s['update_p99_ms']:.2f} ms | "
         f"tok/upd={s['tokens_per_update_median']:.2f} | cold_ttft={s['cold_ttft_p50_ms']:.1f} ms"
@@ -4426,10 +4623,12 @@ def format_terminal_summary(report: Dict[str, Any]) -> str:
     )
 
     bc = report.get("baseline_comparison")
-    if isinstance(bc, dict) and bc.get("deltas"):
+    if isinstance(bc, dict) and (bc.get("deltas") or bc.get("profile_mismatch")):
         lines.append("-" * 78)
         lines.append(f"  Baseline Comparison ({bc['baseline_path']}) -> {'PASS' if bc['passed'] else 'FAIL'}:")
-        for d in bc["deltas"]:
+        if bc.get("profile_mismatch"):
+            lines.append(f"    [FAIL] weight_profile        : {bc.get('error', 'mismatch')}")
+        for d in bc.get("deltas", []):
             mark = "PASS" if d["passed"] else "FAIL"
             lines.append(f"    [{mark}] {d['metric']:<22s}: {d['detail']}")
 
@@ -4454,10 +4653,14 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
     p4c = report.get("phase4c_telemetry", {})
     vram = report["os_vram_telemetry"]
 
+    wp = report.get("weight_profile") or p1.get("weight_profile") or WEIGHT_PROFILE_AGENTIC
+    weights_map = report.get("weights") or p1.get("weights") or {}
+    weights_inline = ", ".join(f"`{k}`={v:.2f}" for k, v in weights_map.items())
     md: List[str] = [
         f"# Valinor Native Tier 2 Dev Server Proxy Report (`{report['verdict']}`)",
         "",
         f"- **Provenance Tier:** `{report['provenance_tier']}` (schema v{report['schema_version']})",
+        f"- **Weight Profile:** `{wp}`" + (f" ({weights_inline})" if weights_inline else ""),
         f"- **Model:** `{p0['model']}` (`{p0['arch']}`, `TP={p0['world_size']}`, `ctx={p0['max_model_len']}`)",
         f"- **Timestamp (UTC):** `{report['timestamp_utc']}`",
         f"- **Total Wall Time:** `{report['wall_time_s']:.2f} s`",
@@ -4466,7 +4669,7 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
         "",
         "| Metric | Value |",
         "|---|---:|",
-        f"| Weighted Decode (`temp={report['config']['temperature']}`) | `{s['weighted_decode_tps']:.2f} tok/s` |",
+        f"| Weighted Decode (`{wp}`, `temp={report['config']['temperature']}`) | `{s['weighted_decode_tps']:.2f} tok/s` |",
         f"| Update Latency `p50` / `p99` | `{s['update_p50_ms']:.2f} ms` / `{s['update_p99_ms']:.2f} ms` |",
         f"| Tokens per Update (median) | `{s['tokens_per_update_median']:.2f}` |",
         f"| Cold TTFT `p50` | `{s['cold_ttft_p50_ms']:.2f} ms` |",
@@ -4504,12 +4707,16 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
         )
 
     bc = report.get("baseline_comparison")
-    if isinstance(bc, dict) and bc.get("deltas"):
-        md.extend(["", f"## Baseline Comparison (`{bc['baseline_path']}`)", "", "| Metric | Measured | Baseline | Delta % | Status |", "|---|---:|---:|---:|:---:|"])
-        for d in bc["deltas"]:
-            md.append(
-                f"| `{d['metric']}` | {d['measured']:.2f} | {d['baseline']:.2f} | {d['delta_pct']:+.2f}% | {'PASS' if d['passed'] else 'FAIL'} |"
-            )
+    if isinstance(bc, dict) and (bc.get("deltas") or bc.get("profile_mismatch")):
+        md.extend(["", f"## Baseline Comparison (`{bc['baseline_path']}`)", ""])
+        if bc.get("profile_mismatch"):
+            md.append(f"- **FAIL (Weight Profile Mismatch):** {bc.get('error', '')}")
+        if bc.get("deltas"):
+            md.extend(["| Metric | Measured | Baseline | Delta % | Status |", "|---|---:|---:|---:|:---:|"])
+            for d in bc["deltas"]:
+                md.append(
+                    f"| `{d['metric']}` | {d['measured']:.2f} | {d['baseline']:.2f} | {d['delta_pct']:+.2f}% | {'PASS' if d['passed'] else 'FAIL'} |"
+                )
 
     if report.get("failures"):
         md.extend(["", "## Failures", ""])
@@ -4579,6 +4786,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--passes", type=int, default=2, help="Measured passes per Phase 1 category (default: 2)")
     p.add_argument("--warmup", type=int, default=1, help="Short warmup requests before Phase 1 (default: 1)")
+    p.add_argument(
+        "--legacy",
+        action="store_true",
+        help="Use exact 6-category legacy_bb6 corpus & weights (ADR-0012) for Gate G1C/G1D historical baseline comparison",
+    )
     p.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (default: 0.0 greedy)")
     p.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42)")
     p.add_argument("--max-tokens", type=int, default=192, help="Max completion tokens for Phase 1 decode (default: 192)")
@@ -4690,6 +4902,9 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     eff_kv_k = str(args.kv_k or "").strip() or str(dry_run_plan.get("kv_k_dtype") or "q8")
     eff_kv_v = str(args.kv_v or "").strip() or str(dry_run_plan.get("kv_v_dtype") or "q4")
 
+    legacy_weights = bool(getattr(args, "legacy", False))
+    weight_profile, active_weights, _ = resolve_weight_profile_spec(legacy_weights)
+
     try:
         # Phase 1: Single-Stream HTTP/SSE Decode
         phase1, single_stream, p1_errs = run_phase1_decode(
@@ -4702,6 +4917,7 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             max_tokens=args.max_tokens,
             burst_threshold_ms=args.burst_threshold_ms,
             on_phase_change=observer.set_phase,
+            legacy_weights=legacy_weights,
         )
         all_failures.extend(p1_errs)
 
@@ -4741,7 +4957,11 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         p2_ok_count = (1 if (phase2.get("warmup") and int(phase2["warmup"].get("prompt_tokens") or 0) > 0) else 0) + sum(
             int(e.get("runs") or 0) for e in prefill_list if not e.get("skipped")
         )
-        p3_ok_count = int(phase3.get("ok_streams") or 0) if not phase3.get("skipped") else 0
+        p3_ok_count = (
+            (int(phase3.get("ok_streams") or 0) + (1 if phase3.get("warmup_ok") else 0))
+            if not phase3.get("skipped")
+            else 0
+        )
 
         cold_pf_candidates: List[float] = []
         for entry in prefill_list:
@@ -4835,6 +5055,7 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
     }
 
     summary: Dict[str, Any] = {
+        "weight_profile": weight_profile,
         "weighted_decode_tps": phase1["weighted_decode_tps"],
         "update_p50_ms": phase1["update_p50_ms"],
         "update_p99_ms": phase1["update_p99_ms"],
@@ -4874,6 +5095,7 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
                 max_decode_regress_pct=args.max_decode_regress_pct,
                 max_ttft_regress_pct=args.max_ttft_regress_pct,
                 max_ttft_regress_ms=args.max_ttft_regress_ms,
+                current_weight_profile=weight_profile,
             )
             all_failures.extend(b_errs)
 
@@ -4936,6 +5158,8 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
         "schema_version": SCHEMA_VERSION,
         "provenance_tier": PROVENANCE_TIER,
         "tool": TOOL_NAME,
+        "weight_profile": weight_profile,
+        "weights": dict(active_weights),
         "timestamp_utc": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(),
         "host": {
             "hostname": platform.node(),
@@ -4966,7 +5190,9 @@ def run_benchmark(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
             "cache_disk_dir": str(args.cache_disk_dir) if args.cache_disk_dir is not None else None,
             "learned_prefixes_path": str(args.learned_prefixes_path) if args.learned_prefixes_path is not None else None,
             "check_wddm_spill": bool(args.check_wddm_spill),
-            "weights": dict(CATEGORY_WEIGHTS),
+            "weight_profile": weight_profile,
+            "legacy_weights": legacy_weights,
+            "weights": dict(active_weights),
             "thresholds": {
                 "max_regress_pct": args.max_regress_pct,
                 "max_decode_regress_pct": args.max_decode_regress_pct,

@@ -699,6 +699,7 @@ public:
         std::span<const int32_t> tokens,
         uint32_t min_swa_prefix_tokens) override {
         if (fail_export_prefix_.load(std::memory_order_acquire)) {
+            export_prefix_failed_calls.fetch_add(1u, std::memory_order_relaxed);
             return core::Status::Error(core::ErrorCode::IoError, "mock export_prefix_kv failure");
         }
         const size_t aligned = (tokens.size() / 16u) * 16u;
@@ -891,6 +892,7 @@ public:
     std::atomic<bool>     drafter_attached{false};
     std::atomic<uint64_t> tree_config_updates{0u};
     std::atomic<uint64_t> export_prefix_calls{0u};
+    std::atomic<uint64_t> export_prefix_failed_calls{0u};
     std::atomic<uint64_t> import_prefix_calls{0u};
     std::atomic<uint64_t> pin_vram_calls{0u};
     std::atomic<uint32_t> last_prefilled_tokens{0u};

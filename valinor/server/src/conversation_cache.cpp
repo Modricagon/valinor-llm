@@ -1243,6 +1243,7 @@ PromptLearnDecision SystemPromptLearner::observe_prompt(
         best_match->last_seen_s = now_s;
         if (best_match->pinned) {
             dec.matched_pinned_prefix = true;
+            dec.promote_prefix_tokens = best_match->token_count;
             dec.prefix_key_hex        = best_match->prefix_key_hex;
             ++hits_total_;
         } else {

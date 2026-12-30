@@ -748,12 +748,25 @@ __device__ __forceinline__ void run_gemm_decode_wmma_8w_subblk_body(
     }
 #else
     // RDNA 3 (gfx11, 8-VGPR Half16 frags): keep live VGPRs <= 96 (32 waves/WGP!) by holding only 1 tile!
+    // All 8 waves in the workgroup read the exact same tile header (`tile_ptr[0..kHeaderBytes)`):
+    //   - Traits without a large (>= 4 KiB) L0-resident codebook LUT (non-LUT, LDS-LUT, or <= 2 KiB LUT,
+    //     with kHeaderBytes >= 512): cache the shared header via L0/L1 (`load_header`) to eliminate
+    //     8x redundant `slc dlc` fetches!
+    //   - Traits with a large (>= 4 KiB) L0-resident codebook LUT (`kLutBytes > 2048 B`):
+    //     only cache the header when header traffic dominates payload (`kHeaderBytes * 5 > kPayloadBytes`,
+    //     where 8x bypass exceeds 1.6x payload); otherwise keep `load_header_nt` so headers never evict
+    //     hot multi-KiB codebook LUT lines from RDNA 3's 32 KiB L0 cache!
+    constexpr bool kUsesLargeL0Lut =
+        HasLdsLut<Trait> && !kUseLdsLutDecode<Trait> && (TraitLdsLutWords<Trait>::value > 512u);
+    constexpr bool kCacheSharedHeader =
+        (Trait::kHeaderBytes >= 512u) &&
+        (!kUsesLargeL0Lut || (Trait::kHeaderBytes * 5u > Trait::kPayloadBytes));
     #pragma unroll 1
     for (uint32_t kt = 0u; kt < n_col_tiles; ++kt) {
         typename Trait::TileHeader hdr;
         typename Trait::Chunk32    c;
         if constexpr (kUseNT && HasNonTemporalDecode<Trait>) {
-            hdr = Trait::load_header_nt(tile_ptr, lane);
+            hdr = kCacheSharedHeader ? Trait::load_header(tile_ptr, lane) : Trait::load_header_nt(tile_ptr, lane);
             c   = Trait::load_chunk32_nt(tile_ptr, hdr, lane, wave_id);
         } else {
             hdr = Trait::load_header(tile_ptr, lane);

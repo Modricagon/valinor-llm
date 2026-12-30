@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -17,8 +18,11 @@
 namespace valinor::engine::bench {
 
 // ---------------------------------------------------------------------------
-// Built-In Zero-Python Fast Benchmark (`valinor-engine --bench`) — ADR-0009 / Tier 1
-//   - 6 BetterBench-weighted decode categories:
+// Built-In Zero-Python Fast Benchmark (`valinor-engine --bench`) — ADR-0009 / ADR-0012 / Tier 1
+//   - Default (`agentic_v1`, 8 categories, sum = 1.00):
+//     chat (0.25), thinking (0.20), code (0.15), prose (0.10),
+//     file_edit (0.10), summarization (0.10), math (0.05), json (0.05)
+//   - Legacy (`--legacy` / `--bench-legacy`, `legacy_bb6`, exact 6 categories):
 //     code (0.30), reasoning (0.20), prose (0.15), json (0.15), file_edit (0.10), summarization (0.10)
 //   - Optional chat-template prompt wrapping (with --bench-raw-prompts escape hatch)
 //   - Cold prefill sweep (default realistic depths: 1656, 6024, 11984, 23648 clamped to max_ctx)
@@ -28,6 +32,11 @@ namespace valinor::engine::bench {
 //   - Auto-calibrated hardware ceilings (--hw-cal) + built-in A/B regression comparator (--bench-compare)
 //   - Architecture-agnostic IModelRunner& entrypoint + Markdown & JSON export
 // ---------------------------------------------------------------------------
+
+inline constexpr std::string_view kWeightProfileAgenticV1 = "agentic_v1";
+inline constexpr std::string_view kWeightProfileLegacyBb6 = "legacy_bb6";
+
+[[nodiscard]] std::string_view bench_weight_profile_name(bool legacy) noexcept;
 
 enum class BenchScale : uint8_t {
     Standard = 0, // 128 decode tokens/category, prefill {1656, 6024, 11984, 23648}, default concurrency 8
@@ -44,9 +53,14 @@ struct BenchPromptSpec {
     double           weight = 1.0;
 };
 
-// Returns the 6 BetterBench-weighted deterministic benchmark categories:
-//   code (0.30), reasoning (0.20), prose (0.15), json (0.15), file_edit (0.10), summarization (0.10).
-[[nodiscard]] std::vector<BenchPromptSpec> builtin_bench_prompts();
+// Returns deterministic benchmark prompt corpus & category weights (ADR-0012):
+//   legacy == false (`agentic_v1`, 8 categories, sum = 1.00):
+//     chat (0.25), thinking (0.20), code (0.15), prose (0.10),
+//     file_edit (0.10), summarization (0.10), math (0.05), json (0.05).
+//   legacy == true (`legacy_bb6`, exact prior 6 categories, sum = 1.00):
+//     code (0.30), reasoning (0.20), prose (0.15), json (0.15), file_edit (0.10), summarization (0.10).
+[[nodiscard]] std::vector<BenchPromptSpec> builtin_bench_prompts(bool legacy = false);
+[[nodiscard]] std::map<std::string, double> builtin_bench_weights(bool legacy = false);
 
 // Optional callback wrapping raw category prompts with the model's real chat template.
 // Returning an empty string falls back to raw prompt text.
@@ -60,6 +74,7 @@ struct BenchConfig {
     bool                  skip_prefill_sweep      = false;
     bool                  raw_prompts             = false; // --bench-raw-prompts escape hatch
     bool                  pure_prefill            = false; // --bench-pure-prefill kernel-only isolation
+    bool                  legacy_weights          = false; // --legacy / --bench-legacy (legacy_bb6 6-cat mode)
     float                 temperature             = 0.0f;  // 0.0 = deterministic greedy
     uint64_t              seed                    = 42u;   // Deterministic Philox RNG seed
     uint32_t              concurrency             = 0u;    // 0 = disabled; >0 runs N slots x concurrency_steps decode_batch
@@ -146,6 +161,8 @@ struct BenchReport {
     std::string                           quant_label;
     std::string                           drafter_label;
     std::string                           date_label;
+    std::string                           weight_profile           = std::string(kWeightProfileAgenticV1);
+    std::map<std::string, double>         weights;
     BenchScale                            scale                    = BenchScale::Standard;
     uint32_t                              world_size               = 1u;
     uint32_t                              max_ctx                  = 0u;
@@ -181,9 +198,15 @@ struct BenchMetricDelta {
 struct BenchComparisonResult {
     double                        max_regress_pct = 2.0;
     bool                          passed          = true;
+    bool                          profile_mismatch = false;
+    std::string                   baseline_weight_profile;
+    std::string                   current_weight_profile;
     std::vector<BenchMetricDelta> deltas;
     std::vector<std::string>      regressions;
 };
+
+// Resolves effective weight_profile from report metadata (or infers from weights/categories for pre-ADR-0012 JSONs).
+[[nodiscard]] std::string resolve_bench_weight_profile(const BenchReport& report);
 
 // Pure-C++ Zone 1 helpers
 [[nodiscard]] core::Result<std::vector<uint32_t>> parse_prefill_lengths_csv(std::string_view csv);

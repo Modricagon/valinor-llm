@@ -2499,11 +2499,14 @@ void ServerScheduler::on_slot_prefill_complete(SlotContext& slot) {
         cache_manager_->unpin_prefix_key(old_key);
     }
 
-    if (learn.should_promote_pin && learn.promote_prefix_tokens >= kBs &&
+    if (learn.promote_prefix_tokens >= kBs &&
         learn.promote_prefix_tokens <= slot.prompt_tokens_vec.size()) {
         const std::span<const int32_t> pspan(slot.prompt_tokens_vec.data(), learn.promote_prefix_tokens);
-        (void)runner_->pin_vram_prefix(pspan);
-        slot.pending_learned_prefix_tokens = learn.promote_prefix_tokens;
+        if (learn.should_promote_pin ||
+            (learn.matched_pinned_prefix && !cache_manager_->has_pinned_prefix(pspan))) {
+            (void)runner_->pin_vram_prefix(pspan);
+            slot.pending_learned_prefix_tokens = learn.promote_prefix_tokens;
+        }
     }
 
     // 2. Defer ALL GPU D2H export_prefix_kv() calls until finish_slot_ok() AFTER [DONE] is flushed!

@@ -1319,6 +1319,123 @@ class TestDevServerBenchHardening(unittest.TestCase):
             # Default CLI --concurrency is "auto"
             parsed = dsb.build_arg_parser().parse_args(["--url", srv.url])
             self.assertEqual(parsed.concurrency, "auto")
+            self.assertFalse(parsed.legacy)
+
+    # 18. ADR-0012: Default `agentic_v1` (8 categories), `--legacy` `legacy_bb6` (exact 6 categories),
+    #     JSON/Markdown/terminal `weight_profile` + `weights`, and `--baseline` cross-profile rejection!
+    def test_adr0012_agentic_v1_legacy_bb6_and_baseline_mismatch(self) -> None:
+        self.assertEqual(
+            set(dsb.AGENTIC_CATEGORY_WEIGHTS.keys()),
+            {"chat", "thinking", "code", "prose", "file_edit", "summarization", "math", "json"},
+        )
+        self.assertAlmostEqual(sum(dsb.AGENTIC_CATEGORY_WEIGHTS.values()), 1.0, places=6)
+        self.assertEqual(
+            set(dsb.LEGACY_CATEGORY_WEIGHTS.keys()),
+            {"code", "reasoning", "prose", "json", "file_edit", "summarization"},
+        )
+        self.assertAlmostEqual(sum(dsb.LEGACY_CATEGORY_WEIGHTS.values()), 1.0, places=6)
+        for cat in dsb.AGENTIC_CATEGORY_WEIGHTS:
+            self.assertEqual(len(dsb.AGENTIC_CATEGORY_PROMPTS[cat]), 2)
+        for cat in dsb.LEGACY_CATEGORY_WEIGHTS:
+            self.assertEqual(len(dsb.LEGACY_CATEGORY_PROMPTS[cat]), 2)
+
+        cfg = _HardeningMockConfig()
+        with _MockServerCtx(cfg) as srv, tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            ag_json = tdp / "agentic_v1.json"
+            ag_md = tdp / "agentic_v1.md"
+            leg_json = tdp / "legacy_bb6.json"
+            leg_md = tdp / "legacy_bb6.md"
+
+            # 18a. Default run -> agentic_v1 (8 categories)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_ag = dsb.main([
+                    "--url", srv.url,
+                    "--passes", "1", "--warmup", "0", "--max-tokens", "32",
+                    "--prefill-depths", "256", "--prefill-runs", "1", "--prefill-warmup", "0",
+                    "--no-concurrency", "--no-phase4", "--no-observer", "--skip-phase0",
+                    "--out", str(ag_json), "--markdown-out", str(ag_md),
+                ])
+            term_ag = buf.getvalue()
+            self.assertEqual(rc_ag, 0, term_ag)
+            ag_doc = json.loads(ag_json.read_text(encoding="utf-8"))
+            self.assertEqual(ag_doc["weight_profile"], "agentic_v1")
+            self.assertEqual(ag_doc["weights"], dsb.AGENTIC_CATEGORY_WEIGHTS)
+            self.assertEqual(ag_doc["config"]["weight_profile"], "agentic_v1")
+            self.assertFalse(ag_doc["config"]["legacy_weights"])
+            self.assertEqual(ag_doc["phase1_decode"]["weight_profile"], "agentic_v1")
+            self.assertEqual(set(ag_doc["single_stream"].keys()), set(dsb.AGENTIC_CATEGORY_WEIGHTS.keys()))
+            self.assertIn("profile=agentic_v1", term_ag)
+            self.assertIn("`agentic_v1`", ag_md.read_text(encoding="utf-8"))
+
+            # 18b. --legacy run -> legacy_bb6 (exact 6 categories)
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc_leg = dsb.main([
+                    "--url", srv.url, "--legacy",
+                    "--passes", "1", "--warmup", "0", "--max-tokens", "32",
+                    "--prefill-depths", "256", "--prefill-runs", "1", "--prefill-warmup", "0",
+                    "--no-concurrency", "--no-phase4", "--no-observer", "--skip-phase0",
+                    "--out", str(leg_json), "--markdown-out", str(leg_md),
+                ])
+            term_leg = buf2.getvalue()
+            self.assertEqual(rc_leg, 0, term_leg)
+            leg_doc = json.loads(leg_json.read_text(encoding="utf-8"))
+            self.assertEqual(leg_doc["weight_profile"], "legacy_bb6")
+            self.assertEqual(leg_doc["weights"], dsb.LEGACY_CATEGORY_WEIGHTS)
+            self.assertEqual(leg_doc["config"]["weight_profile"], "legacy_bb6")
+            self.assertTrue(leg_doc["config"]["legacy_weights"])
+            self.assertEqual(leg_doc["phase1_decode"]["weight_profile"], "legacy_bb6")
+            self.assertEqual(set(leg_doc["single_stream"].keys()), set(dsb.LEGACY_CATEGORY_WEIGHTS.keys()))
+            self.assertIn("profile=legacy_bb6", term_leg)
+            self.assertIn("`legacy_bb6`", leg_md.read_text(encoding="utf-8"))
+
+            # 18c. Cross-profile --baseline mismatch MUST FAIL loudly in BOTH directions!
+            mismatch_out = tdp / "mismatch.json"
+            buf3 = io.StringIO()
+            with contextlib.redirect_stdout(buf3):
+                rc_mis1 = dsb.main([
+                    "--url", srv.url,
+                    "--passes", "1", "--warmup", "0", "--max-tokens", "32",
+                    "--prefill-depths", "256", "--prefill-runs", "1", "--prefill-warmup", "0",
+                    "--no-concurrency", "--no-phase4", "--no-observer", "--skip-phase0",
+                    "--baseline", str(leg_json),
+                    "--out", str(mismatch_out),
+                ])
+            self.assertEqual(rc_mis1, 1)
+            mis_doc = json.loads(mismatch_out.read_text(encoding="utf-8"))
+            self.assertTrue(mis_doc["baseline_comparison"]["profile_mismatch"])
+            self.assertFalse(mis_doc["baseline_comparison"]["passed"])
+            self.assertTrue(any("weight_profile mismatch" in f for f in mis_doc["failures"]))
+            self.assertIn("--legacy", buf3.getvalue())
+
+            # Reverse direction: --legacy run compared against agentic_v1 baseline -> rc=1!
+            cmp_rev, errs_rev = dsb.compare_against_baseline(
+                measured_summary=leg_doc["summary"],
+                baseline_doc=ag_doc,
+                baseline_path=str(ag_json),
+                current_weight_profile="legacy_bb6",
+            )
+            self.assertFalse(cmp_rev["passed"])
+            self.assertTrue(cmp_rev["profile_mismatch"])
+            self.assertTrue(any("weight_profile mismatch" in e for e in errs_rev))
+
+            # Pre-ADR-0012 untagged legacy JSON (weights has "reasoning") rejected against agentic_v1!
+            pre_adr_legacy = {
+                "config": {"weights": dict(dsb.LEGACY_CATEGORY_WEIGHTS)},
+                "summary": {"weighted_decode_tps": 200.0},
+            }
+            cmp_old, errs_old = dsb.compare_against_baseline(
+                measured_summary=ag_doc["summary"],
+                baseline_doc=pre_adr_legacy,
+                baseline_path="pre_adr_legacy.json",
+                current_weight_profile="agentic_v1",
+            )
+            self.assertFalse(cmp_old["passed"])
+            self.assertTrue(cmp_old["profile_mismatch"])
+            self.assertEqual(cmp_old["baseline_weight_profile"], "legacy_bb6")
+            self.assertTrue(any("--legacy" in e for e in errs_old))
 
 
 if __name__ == "__main__":

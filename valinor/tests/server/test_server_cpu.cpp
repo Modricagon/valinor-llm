@@ -7686,7 +7686,7 @@ TEST_CASE("Round 2 F-R2-CONC-01 / F-R2-CONC-02 / CAT5-R2-B3 / CAT5-R2-B4 / CAT4-
 
         // Turn 2 promotes sys_ok -> immediate pinned export runs right after [DONE] despite 2000ms idle delay!
         submit_turn(sys_ok + "turn 2");
-        for (int i = 0; i < 60 &&
+        for (int i = 0; i < 200 &&
                         (srv->runner_raw->export_prefix_calls.load() < 1u ||
                          cm->stats().disk_pinned_writes_bytes_total == 0u);
              ++i) {
@@ -7704,9 +7704,14 @@ TEST_CASE("Round 2 F-R2-CONC-01 / F-R2-CONC-02 / CAT5-R2-B3 / CAT5-R2-B4 / CAT4-
         srv->runner_raw->set_fail_export_prefix(true);
         submit_turn(sys_fail + "turn 1");
         submit_turn(sys_fail + "turn 2");
+        // Wait deterministically for Turn 2's failed pinned export attempt before clearing the fault!
+        for (int i = 0; i < 200 && srv->runner_raw->export_prefix_failed_calls.load() < 1u; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(srv->runner_raw->export_prefix_failed_calls.load() >= 1u);
         srv->runner_raw->set_fail_export_prefix(false);
         submit_turn(sys_fail + "turn 3");
-        for (int i = 0; i < 60 &&
+        for (int i = 0; i < 200 &&
                         (srv->runner_raw->export_prefix_calls.load() < 2u ||
                          cm->stats().disk_entries < 2u);
              ++i) {

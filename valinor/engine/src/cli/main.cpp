@@ -142,6 +142,7 @@ struct CliOptions {
     std::filesystem::path   bench_json_path;
     bool                    bench_raw_prompts     = false;
     bool                    bench_pure_prefill    = false;
+    bool                    bench_legacy          = false;
     std::optional<float>    bench_temp;
     std::optional<uint64_t> bench_seed;
     std::optional<uint32_t> bench_concurrency;
@@ -245,8 +246,9 @@ void print_usage() {
         << "  --max-top-logprob-diff <f> Max allowed |logprob| diff for top-K logprobs (default: 0.5)\n"
         << "  --hw-cal                   Run live 512 MiB Read-Only vs D2D Copy + 224 MB H2D GPU calibration\n"
         << "  --hw-cal-json <path>       Export GPU hardware calibration JSON\n"
-        << "  --bench                    Run built-in 6-category BetterBench-weighted decode + prefill + concurrency benchmark\n"
-        << "  --bench-quick              Run quick built-in benchmark (6 categories, realistic prefill depths)\n"
+        << "  --bench                    Run built-in 8-category agentic_v1 decode + prefill + concurrency benchmark\n"
+        << "  --bench-quick              Run quick built-in benchmark (8 categories by default; 6 with --legacy)\n"
+        << "  --legacy, --bench-legacy   Use exact 6-category legacy_bb6 corpus & weights (ADR-0012) for historical comparison\n"
         << "  --bench-scale <mode>       Benchmark scale: standard | quick | toy\n"
         << "  --bench-decode-tokens <N>  Override generated tokens per benchmark category\n"
         << "  --bench-prefill-lens <csv> Cold prefill lengths CSV (default: 1656,6024,11984,23648)\n"
@@ -690,6 +692,8 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             opts.bench_raw_prompts = true;
         } else if (arg == "--bench-pure-prefill") {
             opts.bench_pure_prefill = true;
+        } else if (arg == "--legacy" || arg == "--bench-legacy") {
+            opts.bench_legacy = true;
         } else if (arg == "--bench-temp") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -1674,6 +1678,17 @@ int main(int argc, char** argv) {
                       << opts.bench_compare_path.string() << "': " << bl.status().to_string() << "\n";
             return 1;
         }
+        const std::string base_wp = engine::bench::resolve_bench_weight_profile(bl.value());
+        const std::string cur_wp(engine::bench::bench_weight_profile_name(opts.bench_legacy));
+        if (!base_wp.empty() && base_wp != cur_wp) {
+            std::cerr << "[valinor-engine] --bench-compare weight_profile mismatch: baseline '"
+                      << opts.bench_compare_path.string() << "' uses '" << base_wp
+                      << "', but current run uses '" << cur_wp << "'. "
+                      << (base_wp == engine::bench::kWeightProfileLegacyBb6
+                              ? "Pass --legacy (or --bench-legacy) to compare against legacy_bb6 baselines.\n"
+                              : "Omit --legacy or provide a matching baseline JSON.\n");
+            return 1;
+        }
         compare_baseline = std::move(bl.value());
     }
 
@@ -2389,6 +2404,7 @@ int main(int argc, char** argv) {
         bcfg.profile_roofline         = opts.profile_roofline;
         bcfg.raw_prompts              = opts.bench_raw_prompts;
         bcfg.pure_prefill             = opts.bench_pure_prefill;
+        bcfg.legacy_weights           = opts.bench_legacy;
         bcfg.temperature              = opts.bench_temp.value_or(0.0f);
         bcfg.seed                     = opts.bench_seed.value_or(opts.seed);
         bcfg.concurrency              = resolved_bench_concurrency;

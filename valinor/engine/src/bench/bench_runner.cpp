@@ -82,31 +82,99 @@ std::optional<BenchScale> parse_bench_scale(std::string_view text) noexcept {
     return std::nullopt;
 }
 
-std::vector<BenchPromptSpec> builtin_bench_prompts() {
+std::string_view bench_weight_profile_name(bool legacy) noexcept {
+    return legacy ? kWeightProfileLegacyBb6 : kWeightProfileAgenticV1;
+}
+
+std::vector<BenchPromptSpec> builtin_bench_prompts(bool legacy) {
+    if (legacy) {
+        return {
+            {
+                "code",
+                "Write a clean C++20 lock-free ring buffer with power-of-two capacity, "
+                "acquire/release atomics, try_push, try_pop, and unit tests.",
+                0.30,
+            },
+            {
+                "reasoning",
+                "Prove step by step that the sum of the first n odd positive integers equals n^2, "
+                "then solve 3x^2 - 14x + 8 = 0 and verify both roots.",
+                0.20,
+            },
+            {
+                "prose",
+                "Write three vivid paragraphs describing an early autumn morning in a quiet coastal "
+                "lighthouse town as the fog lifts off the harbor and fishing boats head out to sea.",
+                0.15,
+            },
+            {
+                "json",
+                "Output a valid JSON object listing four AMD RDNA GPUs with fields name, arch, "
+                "vram_gib, bandwidth_gbps, and recommended_quant.",
+                0.15,
+            },
+            {
+                "file_edit",
+                "Refactor the following function to return early on empty input and avoid copies:\n"
+                "std::vector<int> scale_vec(std::vector<int> v, int k) {\n"
+                "  std::vector<int> out;\n"
+                "  for (size_t i = 0; i < v.size(); ++i) out.push_back(v[i] * k);\n"
+                "  return out;\n"
+                "}\nProvide the updated C++20 function and a brief diff summary.",
+                0.10,
+            },
+            {
+                "summarization",
+                "Summarize the following release note in four concise bullet points focusing on "
+                "memory, throughput, and compatibility:\n"
+                "Version 2.4 introduces paged key-value cache blocks with copy-on-write radix prefix "
+                "sharing, cutting memory fragmentation by 38% during concurrent long-context serving. "
+                "Sliding-window attention layers recycle physical blocks automatically once tokens exit "
+                "the 4096-token window, keeping VRAM flat on multi-turn chats. Tensor-parallel decode "
+                "uses fused FP16 peer reduction over PCIe P2P, lowering median update latency from "
+                "28.5 ms to 18.8 ms on dual GPUs while maintaining identical greedy token outputs across "
+                "single-GPU and multi-GPU runs.",
+                0.10,
+            },
+        };
+    }
+
+    // ADR-0012 default internal profile: `agentic_v1` (8 categories, weights sum to 1.00)
     return {
+        {
+            "chat",
+            "I'm putting together a quiet home server that mostly runs local coding assistants, "
+            "a couple of Docker media services, and nightly backups to an external drive. Right "
+            "now I have 64 GB of RAM and a single 2 TB NVMe SSD, and I'm trying to decide whether "
+            "to add a second SSD for model storage or put that budget toward better case airflow "
+            "and a UPS first. Can you walk me through how you'd prioritize those upgrades in plain "
+            "language, what practical failure modes I'd actually notice day to day if I skip the "
+            "UPS, and two or three quick questions I should answer for myself before ordering parts?",
+            0.25,
+        },
+        {
+            "thinking",
+            "Think through this production incident step by step before recommending a fix: after "
+            "rolling out a connection-pool refactor, our API service keeps normal median latency at "
+            "18 ms, yet p99 latency spikes to 2.4 seconds every five minutes right when a background "
+            "metrics job flushes batches. CPU remains below 35%, heap memory is flat, and SQL query "
+            "plans did not change, while active socket counts briefly double during each spike. "
+            "Analyze the most plausible root causes, compare the trade-offs of tightening pool "
+            "timeouts versus isolating the background worker onto a dedicated pool, and outline a "
+            "concise verification plan to confirm the root cause before deploying.",
+            0.20,
+        },
         {
             "code",
             "Write a clean C++20 lock-free ring buffer with power-of-two capacity, "
             "acquire/release atomics, try_push, try_pop, and unit tests.",
-            0.30,
-        },
-        {
-            "reasoning",
-            "Prove step by step that the sum of the first n odd positive integers equals n^2, "
-            "then solve 3x^2 - 14x + 8 = 0 and verify both roots.",
-            0.20,
+            0.15,
         },
         {
             "prose",
             "Write three vivid paragraphs describing an early autumn morning in a quiet coastal "
             "lighthouse town as the fog lifts off the harbor and fishing boats head out to sea.",
-            0.15,
-        },
-        {
-            "json",
-            "Output a valid JSON object listing four AMD RDNA GPUs with fields name, arch, "
-            "vram_gib, bandwidth_gbps, and recommended_quant.",
-            0.15,
+            0.10,
         },
         {
             "file_edit",
@@ -131,7 +199,55 @@ std::vector<BenchPromptSpec> builtin_bench_prompts() {
             "single-GPU and multi-GPU runs.",
             0.10,
         },
+        {
+            "math",
+            "Prove step by step that the sum of the first n odd positive integers equals n^2, "
+            "then solve 3x^2 - 14x + 8 = 0 and verify both roots.",
+            0.05,
+        },
+        {
+            "json",
+            "Output a valid JSON object listing four AMD RDNA GPUs with fields name, arch, "
+            "vram_gib, bandwidth_gbps, and recommended_quant.",
+            0.05,
+        },
     };
+}
+
+std::map<std::string, double> builtin_bench_weights(bool legacy) {
+    std::map<std::string, double> out;
+    for (const auto& p : builtin_bench_prompts(legacy)) {
+        out.emplace(std::string(p.category), p.weight);
+    }
+    return out;
+}
+
+std::string resolve_bench_weight_profile(const BenchReport& r) {
+    if (!r.weight_profile.empty()) {
+        return r.weight_profile;
+    }
+    auto classify_key = [](std::string_view k) noexcept -> std::string_view {
+        if (k == "reasoning") {
+            return kWeightProfileLegacyBb6;
+        }
+        if (k == "chat" || k == "thinking" || k == "math") {
+            return kWeightProfileAgenticV1;
+        }
+        return {};
+    };
+    for (const auto& [k, _] : r.weights) {
+        const auto hit = classify_key(k);
+        if (!hit.empty()) {
+            return std::string(hit);
+        }
+    }
+    for (const auto& c : r.categories) {
+        const auto hit = classify_key(c.category);
+        if (!hit.empty()) {
+            return std::string(hit);
+        }
+    }
+    return {};
 }
 
 core::Result<std::vector<uint32_t>> parse_prefill_lengths_csv(std::string_view csv) {
@@ -368,7 +484,9 @@ std::string format_bench_report_text(const BenchReport& r) {
         << " | spec=" << (r.speculative_active ? (r.drafter_label.empty() ? "active" : r.drafter_label) : "off")
         << "\n";
     oss << std::fixed;
-    oss << "Mode:         prompts=" << (r.chat_template_applied ? "chat_template" : "raw")
+    const std::string wp = resolve_bench_weight_profile(r);
+    oss << "Mode:         weight_profile=" << (wp.empty() ? std::string(kWeightProfileAgenticV1) : wp)
+        << " | prompts=" << (r.chat_template_applied ? "chat_template" : "raw")
         << " | prefill=" << (r.pure_prefill ? "pure_kernel" : "live_taps")
         << " | temp=" << std::setprecision(2) << r.temperature
         << " | seed=" << r.seed;
@@ -449,7 +567,9 @@ std::string format_bench_report_text(const BenchReport& r) {
 std::string format_bench_report_markdown(const BenchReport& r) {
     std::ostringstream oss;
     oss << std::fixed;
-    oss << "### Valinor Native Benchmark — " << r.model_name << " (`" << r.architecture << "`)\n\n";
+    const std::string wp = resolve_bench_weight_profile(r);
+    oss << "### Valinor Native Benchmark — " << r.model_name << " (`" << r.architecture
+        << "`, weight_profile=`" << (wp.empty() ? std::string(kWeightProfileAgenticV1) : wp) << "`)\n\n";
     oss << "| Hardware Config (GPU(s), RAM, PCIe Gen, CPU) | Quant(s) Tested | Decode (Weighted Avg / Peak) | Prefill (by Prompt Size) | Commit / Date |\n";
     oss << "|---|---|---|---|---|\n";
 
@@ -548,7 +668,25 @@ std::string bench_report_to_json(const BenchReport& r) {
     j["hardware_label"]           = r.hardware_label;
     j["quant_label"]              = r.quant_label;
     j["drafter_label"]            = r.drafter_label;
+    const std::string wp          = resolve_bench_weight_profile(r);
+    const std::string resolved_wp = wp.empty() ? std::string(kWeightProfileAgenticV1) : wp;
     j["date_label"]               = r.date_label;
+    j["weight_profile"]           = resolved_wp;
+    nlohmann::json wobj           = nlohmann::json::object();
+    if (!r.weights.empty()) {
+        for (const auto& [k, v] : r.weights) {
+            wobj[k] = v;
+        }
+    } else if (!r.categories.empty()) {
+        for (const auto& c : r.categories) {
+            wobj[c.category] = c.weight;
+        }
+    } else {
+        for (const auto& [k, v] : builtin_bench_weights(resolved_wp == kWeightProfileLegacyBb6)) {
+            wobj[k] = v;
+        }
+    }
+    j["weights"]                  = std::move(wobj);
     j["scale"]                    = std::string(bench_scale_name(r.scale));
     j["world_size"]               = r.world_size;
     j["max_ctx"]                  = r.max_ctx;
@@ -661,6 +799,14 @@ core::Result<BenchReport> parse_bench_report_json(std::string_view json_text) {
     r.quant_label              = json_get_or<std::string>(j, "quant_label", "");
     r.drafter_label            = json_get_or<std::string>(j, "drafter_label", "");
     r.date_label               = json_get_or<std::string>(j, "date_label", "");
+    r.weight_profile           = json_get_or<std::string>(j, "weight_profile", "");
+    if (const auto wit = j.find("weights"); wit != j.end() && wit->is_object()) {
+        for (auto it = wit->begin(); it != wit->end(); ++it) {
+            if (it.value().is_number()) {
+                r.weights[it.key()] = it.value().get<double>();
+            }
+        }
+    }
     r.scale                    = parse_bench_scale(json_get_or<std::string>(j, "scale", "standard"))
                                      .value_or(BenchScale::Standard);
     r.world_size               = json_get_or<uint32_t>(j, "world_size", 1u);
@@ -768,6 +914,15 @@ core::Result<BenchReport> parse_bench_report_json(std::string_view json_text) {
         r.in_engine_h2d                 = h2d;
     }
 
+    if (r.weights.empty() && !r.categories.empty()) {
+        for (const auto& c : r.categories) {
+            r.weights[c.category] = c.weight;
+        }
+    }
+    if (r.weight_profile.empty()) {
+        r.weight_profile = resolve_bench_weight_profile(r);
+    }
+
     return r;
 }
 
@@ -808,7 +963,20 @@ BenchComparisonResult compare_bench_reports(
     const BenchReport& current,
     double max_regress_pct) {
     BenchComparisonResult cmp{};
-    cmp.max_regress_pct = (std::isfinite(max_regress_pct) && max_regress_pct >= 0.0) ? max_regress_pct : 2.0;
+    cmp.max_regress_pct         = (std::isfinite(max_regress_pct) && max_regress_pct >= 0.0) ? max_regress_pct : 2.0;
+    const std::string base_wp   = resolve_bench_weight_profile(baseline);
+    const std::string cur_wp    = resolve_bench_weight_profile(current);
+    cmp.baseline_weight_profile = base_wp;
+    cmp.current_weight_profile  = cur_wp;
+    if (!base_wp.empty() && !cur_wp.empty() && base_wp != cur_wp) {
+        cmp.profile_mismatch = true;
+        cmp.passed           = false;
+        cmp.regressions.push_back(
+            "weight_profile mismatch: baseline='" + base_wp + "' vs current='" + cur_wp +
+            "' (cannot compare weighted decode scores across profiles; pass --legacy for legacy_bb6 or regenerate baseline on " +
+            cur_wp + ")");
+        return cmp;
+    }
 
     auto add_metric = [&](std::string name, std::string unit, double base_val, double cur_val, bool higher_is_better) {
         if (base_val <= 0.0 || cur_val <= 0.0 || !std::isfinite(base_val) || !std::isfinite(cur_val)) {
@@ -875,6 +1043,14 @@ std::string format_bench_comparison_table(const BenchComparisonResult& cmp) {
     oss << std::fixed;
     oss << "=== Valinor Native Benchmark A/B Comparison (max_regress="
         << std::setprecision(2) << cmp.max_regress_pct << "%) ===\n";
+    if (cmp.profile_mismatch) {
+        oss << "VERDICT: FAIL (weight_profile mismatch: baseline='" << cmp.baseline_weight_profile
+            << "' vs current='" << cmp.current_weight_profile << "'):\n";
+        for (const auto& reg : cmp.regressions) {
+            oss << "  - " << reg << "\n";
+        }
+        return oss.str();
+    }
     oss << "Metric                         Baseline       Current     Delta%   Status\n";
     oss << "---------------------------- ------------ ------------ ---------- ---------\n";
     for (const auto& d : cmp.deltas) {

@@ -1100,6 +1100,160 @@ class TestCheckRooflineGateHardening(unittest.TestCase):
             self.assertIn("hardening.error_logging", failed)
             self.assertIn("hardening.cpu_portability", failed)
 
+    def test_adr0012_profiles_tier1_tier2_tier3_and_mismatch_rejection(self) -> None:
+        """ADR-0012: agentic_v1 & legacy_bb6 recomputation, Tier 3 preservation, and mismatch rejection."""
+        # 1. Tier 3 DEFAULT_BB_WEIGHTS preserved unchanged
+        self.assertEqual(
+            crg.DEFAULT_BB_WEIGHTS,
+            {
+                "code": 0.30,
+                "reasoning": 0.20,
+                "prose": 0.15,
+                "json": 0.15,
+                "file_edit": 0.10,
+                "summarization": 0.10,
+            },
+        )
+        self.assertAlmostEqual(sum(crg.AGENTIC_CATEGORY_WEIGHTS.values()), 1.0, places=6)
+        self.assertEqual(
+            set(crg.AGENTIC_CATEGORY_WEIGHTS.keys()),
+            {"chat", "thinking", "code", "prose", "file_edit", "summarization", "math", "json"},
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+
+            # 2. Tier 2 agentic_v1 independent weighted recomputation
+            per_cat_tps = {
+                "chat": 150.0,
+                "thinking": 170.0,
+                "code": 220.0,
+                "prose": 160.0,
+                "file_edit": 210.0,
+                "summarization": 190.0,
+                "math": 180.0,
+                "json": 240.0,
+            }
+            exp_ag_tps = sum(crg.AGENTIC_CATEGORY_WEIGHTS[c] * per_cat_tps[c] for c in crg.AGENTIC_CATEGORY_WEIGHTS)
+            ss_ag: Dict[str, List[Dict[str, Any]]] = {}
+            gaps = [34.0, 0.01, 0.01, 0.01, 0.01] * 8
+            for cat, tps in per_cat_tps.items():
+                dur_ms = 40.0 * 1000.0 / tps
+                ss_ag[cat] = [{
+                    "ok": True, "http_status": 200, "error": None, "category": cat, "prompt_id": f"{cat}-0",
+                    "ttft_ms": 115.0, "wall_ms": 115.0 + dur_ms, "prompt_tokens": 200, "completion_tokens": 41,
+                    "cached_tokens": 0, "update_gaps_ms": gaps, "decode_tps": tps,
+                    "client_pp_tps": 200.0 / 0.115, "pp_tps": 200.0 / 0.115,
+                }]
+            t2_ag = p / "t2_agentic_v1.json"
+            t2_ag_doc: Dict[str, Any] = {
+                "schema_version": 1,
+                "provenance_tier": "tier2_dev_proxy",
+                "tool": "valinor_dev_server_bench",
+                "weight_profile": "agentic_v1",
+                "weights": dict(crg.AGENTIC_CATEGORY_WEIGHTS),
+                "config": {
+                    "unique_nonce": True,
+                    "burst_threshold_ms": 2.0,
+                    "weight_profile": "agentic_v1",
+                    "weights": dict(crg.AGENTIC_CATEGORY_WEIGHTS),
+                },
+                "phase0_preflight": {"health": {"status": "ok", "model_loaded": True, "world_size": 1}},
+                "summary": {
+                    "weight_profile": "agentic_v1",
+                    "weighted_decode_tps": round(exp_ag_tps, 4),
+                    "update_p50_ms": 34.04,
+                    "update_p99_ms": 34.04,
+                    "cold_ttft_p50_ms": 115.0,
+                    "cold_cache_violations": 0,
+                    "phase4_passed": True,
+                },
+                "single_stream": ss_ag,
+                "prefill": [],
+                "phase3_concurrency": {"skipped": True, "reason": "--no-concurrency"},
+                "phase4_guards": {"skipped": False, "passed": True, "checks": {"turn1_cold_prefix": {"passed": True}}},
+                "os_vram_telemetry": {
+                    "wddm_shared_spill_mib": 0.0,
+                    "peak_local_mib": 15200.0,
+                    "dxgi_local_budget_mib": 15419.46,
+                    "passed": True,
+                },
+            }
+            t2_ag.write_text(json.dumps(t2_ag_doc), encoding="utf-8")
+
+            rec_ag, chks_ag, _ = crg.audit_dev_proxy_json(t2_ag, "win_1x")
+            self.assertEqual(rec_ag["weight_profile"], "agentic_v1")
+            self.assertAlmostEqual(rec_ag["decode_tps"], exp_ag_tps, places=2)
+            self.assertTrue(all(c.passed for c in chks_ag), [c for c in chks_ag if not c.passed])
+
+            # 3. Tampered weights map inside Tier 2 agentic_v1 JSON MUST FAIL weight_profile_consistency!
+            t2_tampered = p / "t2_tampered_weights.json"
+            bad_doc = json.loads(json.dumps(t2_ag_doc))
+            bad_doc["weights"]["chat"] = 0.45
+            bad_doc["config"]["weights"]["chat"] = 0.45
+            t2_tampered.write_text(json.dumps(bad_doc), encoding="utf-8")
+            _, chks_tamper, _ = crg.audit_dev_proxy_json(t2_tampered, "win_1x")
+            self.assertIn("win_1x.weight_profile_consistency", {c.name for c in chks_tamper if not c.passed})
+
+            # 4. Cross-profile comparison: agentic_v1 report vs legacy_bb6 Gate G1D preset MUST FAIL loudly!
+            rc_mis, rep_mis = crg.run_gate({"preset": "muse-g1d", "dev_proxy": True, "bb_win_1x": str(t2_ag)})
+            self.assertEqual(rc_mis, 1)
+            self.assertIn("win_1x.weight_profile_mismatch", {c["name"] for c in rep_mis["checks"] if not c["passed"]})
+
+            # 5. Matching agentic_v1 custom baseline passes cleanly!
+            ag_base = p / "agentic_baseline.json"
+            ag_base.write_text(
+                json.dumps({"weight_profile": "agentic_v1", "win_1x": {"decode_tps": 175.0}}),
+                encoding="utf-8",
+            )
+            rc_ag_ok, rep_ag_ok = crg.run_gate({
+                "dev_proxy": True,
+                "bb_win_1x": str(t2_ag),
+                "self_baseline_path": str(ag_base),
+            })
+            self.assertEqual(rc_ag_ok, 0, [c for c in rep_ag_ok["checks"] if not c["passed"]])
+
+            # 6. Tier 1 weight_profile audit & mixed-vs-Q4K cross-profile mismatch rejection
+            t1_ag = p / "t1_ag.json"
+            t1_leg = p / "t1_leg.json"
+            t1_ag.write_text(
+                json.dumps({
+                    "architecture": "muse-glimmer",
+                    "world_size": 1,
+                    "weight_profile": "agentic_v1",
+                    "weights": dict(crg.AGENTIC_CATEGORY_WEIGHTS),
+                    "categories": [
+                        {"category": c, "weight": w, "decode_tok_s": per_cat_tps[c]}
+                        for c, w in crg.AGENTIC_CATEGORY_WEIGHTS.items()
+                    ],
+                    "summary": {"weighted_decode_tok_s": round(exp_ag_tps, 4), "update_p50_ms": 27.5},
+                }),
+                encoding="utf-8",
+            )
+            t1_leg.write_text(
+                json.dumps({
+                    "architecture": "muse-glimmer",
+                    "world_size": 1,
+                    "weight_profile": "legacy_bb6",
+                    "weights": dict(crg.LEGACY_CATEGORY_WEIGHTS),
+                    "categories": [
+                        {"category": c, "weight": w, "decode_tok_s": 160.0}
+                        for c, w in crg.LEGACY_CATEGORY_WEIGHTS.items()
+                    ],
+                    "summary": {"weighted_decode_tok_s": 160.0, "update_p50_ms": 35.0},
+                }),
+                encoding="utf-8",
+            )
+            rc_t1_mis, rep_t1_mis = crg.run_gate({
+                "mixed_gguf_tier1_json": str(t1_ag),
+                "q4k_tier1_json": str(t1_leg),
+            })
+            self.assertEqual(rc_t1_mis, 1)
+            self.assertIn(
+                "mixed_gguf_vs_q4k.weight_profile_match",
+                {c["name"] for c in rep_t1_mis["checks"] if not c["passed"]},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

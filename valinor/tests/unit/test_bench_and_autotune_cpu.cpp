@@ -312,20 +312,28 @@ TEST_CASE("WP1.9 CPU: BenchRunner Prompts, Scales, Clamping & Weighted Summary")
     CHECK(parse_bench_scale("Toy")      == BenchScale::Toy);
     CHECK_FALSE(parse_bench_scale("invalid").has_value());
 
+    CHECK(bench_weight_profile_name(false) == "agentic_v1");
+    CHECK(bench_weight_profile_name(true)  == "legacy_bb6");
+
+    // ADR-0012 default internal profile: `agentic_v1` (8 categories, sum == 1.00)
     const auto prompts = builtin_bench_prompts();
-    REQUIRE(prompts.size() == 6u);
-    CHECK(prompts[0].category == "code");
-    CHECK(prompts[0].weight   == doctest::Approx(0.30));
-    CHECK(prompts[1].category == "reasoning");
+    REQUIRE(prompts.size() == 8u);
+    CHECK(prompts[0].category == "chat");
+    CHECK(prompts[0].weight   == doctest::Approx(0.25));
+    CHECK(prompts[1].category == "thinking");
     CHECK(prompts[1].weight   == doctest::Approx(0.20));
-    CHECK(prompts[2].category == "prose");
+    CHECK(prompts[2].category == "code");
     CHECK(prompts[2].weight   == doctest::Approx(0.15));
-    CHECK(prompts[3].category == "json");
-    CHECK(prompts[3].weight   == doctest::Approx(0.15));
+    CHECK(prompts[3].category == "prose");
+    CHECK(prompts[3].weight   == doctest::Approx(0.10));
     CHECK(prompts[4].category == "file_edit");
     CHECK(prompts[4].weight   == doctest::Approx(0.10));
     CHECK(prompts[5].category == "summarization");
     CHECK(prompts[5].weight   == doctest::Approx(0.10));
+    CHECK(prompts[6].category == "math");
+    CHECK(prompts[6].weight   == doctest::Approx(0.05));
+    CHECK(prompts[7].category == "json");
+    CHECK(prompts[7].weight   == doctest::Approx(0.05));
     double wsum = 0.0;
     for (const auto& p : prompts) {
         CHECK_FALSE(p.prompt_text.empty());
@@ -333,6 +341,39 @@ TEST_CASE("WP1.9 CPU: BenchRunner Prompts, Scales, Clamping & Weighted Summary")
         wsum += p.weight;
     }
     CHECK(wsum == doctest::Approx(1.0));
+
+    const auto ag_weights = builtin_bench_weights(false);
+    REQUIRE(ag_weights.size() == 8u);
+    CHECK(ag_weights.at("chat")     == doctest::Approx(0.25));
+    CHECK(ag_weights.at("thinking") == doctest::Approx(0.20));
+    CHECK(ag_weights.at("math")     == doctest::Approx(0.05));
+
+    // ADR-0012 `--legacy` profile: `legacy_bb6` (exact prior 6 categories, sum == 1.00)
+    const auto leg_prompts = builtin_bench_prompts(true);
+    REQUIRE(leg_prompts.size() == 6u);
+    CHECK(leg_prompts[0].category == "code");
+    CHECK(leg_prompts[0].weight   == doctest::Approx(0.30));
+    CHECK(leg_prompts[1].category == "reasoning");
+    CHECK(leg_prompts[1].weight   == doctest::Approx(0.20));
+    CHECK(leg_prompts[2].category == "prose");
+    CHECK(leg_prompts[2].weight   == doctest::Approx(0.15));
+    CHECK(leg_prompts[3].category == "json");
+    CHECK(leg_prompts[3].weight   == doctest::Approx(0.15));
+    CHECK(leg_prompts[4].category == "file_edit");
+    CHECK(leg_prompts[4].weight   == doctest::Approx(0.10));
+    CHECK(leg_prompts[5].category == "summarization");
+    CHECK(leg_prompts[5].weight   == doctest::Approx(0.10));
+    double leg_wsum = 0.0;
+    for (const auto& p : leg_prompts) {
+        CHECK_FALSE(p.prompt_text.empty());
+        CHECK(p.weight > 0.0);
+        leg_wsum += p.weight;
+    }
+    CHECK(leg_wsum == doctest::Approx(1.0));
+    const auto leg_weights = builtin_bench_weights(true);
+    REQUIRE(leg_weights.size() == 6u);
+    CHECK(leg_weights.at("code")      == doctest::Approx(0.30));
+    CHECK(leg_weights.at("reasoning") == doctest::Approx(0.20));
 
     // CSV parsing (valid & invalid cases)
     auto ok_csv = parse_prefill_lengths_csv("1656, 6024, 11984, 23648");
@@ -1554,6 +1595,132 @@ TEST_CASE("WP-B1 CPU: Concurrency Helpers, Special-Token Prompt Encode, JSON Rou
     CHECK(cal_noop.peak_gddr_gbps == doctest::Approx(base.peak_gddr_gbps));
     apply_calibrated_bandwidth(cal_noop, 600.0, 51.0);
     CHECK(cal_noop.peak_gddr_gbps == doctest::Approx(600.0));
+}
+
+TEST_CASE("ADR-0012 CPU: weight_profile & weights JSON Round-Trip, Legacy Inference & Mismatch Guard") {
+    // 1. Default agentic_v1 report round-trips weight_profile & all 8 weights
+    BenchReport ag{};
+    ag.model_name     = "Muse-Glimmer-1.5-30B-Q4_K";
+    ag.architecture   = "muse-glimmer";
+    ag.weight_profile = std::string(kWeightProfileAgenticV1);
+    ag.weights        = builtin_bench_weights(false);
+    for (const auto& spec : builtin_bench_prompts(false)) {
+        CategoryBenchResult c{};
+        c.category     = std::string(spec.category);
+        c.weight       = spec.weight;
+        c.decode_tok_s = 160.0;
+        ag.categories.push_back(std::move(c));
+    }
+    ag.summary.weighted_decode_tok_s = 160.0;
+    ag.summary.update_p50_ms         = 34.0;
+
+    CHECK(format_bench_report_text(ag).find("weight_profile=agentic_v1") != std::string::npos);
+    CHECK(format_bench_report_markdown(ag).find("weight_profile=`agentic_v1`") != std::string::npos);
+
+    const std::string ag_json_str = bench_report_to_json(ag);
+    const auto ag_j = nlohmann::json::parse(ag_json_str);
+    CHECK(ag_j.at("weight_profile").get<std::string>() == "agentic_v1");
+    REQUIRE(ag_j.at("weights").is_object());
+    CHECK(ag_j.at("weights").size() == 8u);
+    CHECK(ag_j.at("weights").at("chat").get<double>() == doctest::Approx(0.25));
+    CHECK(ag_j.at("weights").at("thinking").get<double>() == doctest::Approx(0.20));
+    CHECK(ag_j.at("weights").at("math").get<double>() == doctest::Approx(0.05));
+
+    auto ag_rt = parse_bench_report_json(ag_json_str);
+    REQUIRE(ag_rt.ok());
+    CHECK(ag_rt.value().weight_profile == "agentic_v1");
+    REQUIRE(ag_rt.value().weights.size() == 8u);
+    CHECK(ag_rt.value().weights.at("chat") == doctest::Approx(0.25));
+
+    // 2. legacy_bb6 report round-trips cleanly (including empty-weights fallback on empty categories)
+    BenchReport leg{};
+    leg.model_name     = "Muse-Glimmer-1.5-30B-Q4_K";
+    leg.architecture   = "muse-glimmer";
+    leg.weight_profile = std::string(kWeightProfileLegacyBb6);
+    leg.summary.weighted_decode_tok_s = 185.0;
+    leg.summary.update_p50_ms         = 34.0;
+    CHECK(format_bench_report_text(leg).find("weight_profile=legacy_bb6") != std::string::npos);
+    const std::string leg_json_str = bench_report_to_json(leg);
+    const auto leg_j = nlohmann::json::parse(leg_json_str);
+    CHECK(leg_j.at("weight_profile").get<std::string>() == "legacy_bb6");
+    REQUIRE(leg_j.at("weights").is_object());
+    CHECK(leg_j.at("weights").size() == 6u);
+    CHECK(leg_j.at("weights").at("code").get<double>() == doctest::Approx(0.30));
+    CHECK(leg_j.at("weights").at("reasoning").get<double>() == doctest::Approx(0.20));
+
+    auto leg_rt = parse_bench_report_json(leg_json_str);
+    REQUIRE(leg_rt.ok());
+    CHECK(leg_rt.value().weight_profile == "legacy_bb6");
+    CHECK(leg_rt.value().weights.size() == 6u);
+
+    // 3. Pre-ADR-0012 JSON inference (missing weight_profile inferred from categories or weights)
+    auto old_leg = parse_bench_report_json(R"({
+        "categories": [
+            {"category": "code", "weight": 0.30, "decode_tok_s": 200.0},
+            {"category": "reasoning", "weight": 0.20, "decode_tok_s": 170.0}
+        ],
+        "summary": {"weighted_decode_tok_s": 188.0, "update_p50_ms": 34.0}
+    })");
+    REQUIRE(old_leg.ok());
+    CHECK(old_leg.value().weight_profile == "legacy_bb6");
+    CHECK(old_leg.value().weights.at("reasoning") == doctest::Approx(0.20));
+
+    auto inferred_ag_from_weights = parse_bench_report_json(R"({
+        "weights": {"code": 0.15, "chat": 0.25, "bad": "ignored"},
+        "summary": {"weighted_decode_tok_s": 165.0}
+    })");
+    REQUIRE(inferred_ag_from_weights.ok());
+    CHECK(inferred_ag_from_weights.value().weight_profile == "agentic_v1");
+    CHECK(inferred_ag_from_weights.value().weights.count("bad") == 0u);
+
+    auto inferred_ag_from_cats = parse_bench_report_json(R"({
+        "weights": ["not_an_object"],
+        "categories": [
+            {"category": "code", "weight": 0.15, "decode_tok_s": 190.0},
+            {"category": "thinking", "weight": 0.20, "decode_tok_s": 150.0}
+        ]
+    })");
+    REQUIRE(inferred_ag_from_cats.ok());
+    CHECK(inferred_ag_from_cats.value().weight_profile == "agentic_v1");
+
+    // Direct resolve_bench_weight_profile from categories-only (empty weight_profile & empty weights)
+    BenchReport cats_only_math{};
+    cats_only_math.weight_profile.clear();
+    CategoryBenchResult cm_other{};
+    cm_other.category = "code";
+    CategoryBenchResult cm_math{};
+    cm_math.category  = "math";
+    cats_only_math.categories.push_back(cm_other);
+    CHECK(resolve_bench_weight_profile(cats_only_math).empty());
+    cats_only_math.categories.push_back(cm_math);
+    CHECK(resolve_bench_weight_profile(cats_only_math) == "agentic_v1");
+
+    BenchReport untagged{};
+    untagged.weight_profile.clear();
+    CHECK(resolve_bench_weight_profile(untagged).empty());
+    CHECK(format_bench_report_text(untagged).find("weight_profile=agentic_v1") != std::string::npos);
+    CHECK(format_bench_report_markdown(untagged).find("weight_profile=`agentic_v1`") != std::string::npos);
+    CHECK(nlohmann::json::parse(bench_report_to_json(untagged)).at("weight_profile").get<std::string>() == "agentic_v1");
+    CHECK(compare_bench_reports(untagged, ag_rt.value(), 2.0).passed);
+    CHECK(compare_bench_reports(ag_rt.value(), untagged, 2.0).passed);
+
+    // 4. compare_bench_reports rejects cross-profile comparison (legacy_bb6 vs agentic_v1) loudly!
+    const auto cmp_mismatch = compare_bench_reports(leg_rt.value(), ag_rt.value(), 2.0);
+    CHECK_FALSE(cmp_mismatch.passed);
+    CHECK(cmp_mismatch.profile_mismatch);
+    CHECK(cmp_mismatch.baseline_weight_profile == "legacy_bb6");
+    CHECK(cmp_mismatch.current_weight_profile  == "agentic_v1");
+    CHECK(cmp_mismatch.deltas.empty());
+    REQUIRE(cmp_mismatch.regressions.size() == 1u);
+    CHECK(cmp_mismatch.regressions[0].find("weight_profile mismatch") != std::string::npos);
+    const std::string mismatch_tbl = format_bench_comparison_table(cmp_mismatch);
+    CHECK(mismatch_tbl.find("VERDICT: FAIL (weight_profile mismatch") != std::string::npos);
+    CHECK(mismatch_tbl.find("--legacy") != std::string::npos);
+
+    // Matching legacy_bb6 baseline vs legacy_bb6 current passes cleanly
+    const auto cmp_leg_ok = compare_bench_reports(leg_rt.value(), old_leg.value(), 2.0);
+    CHECK(cmp_leg_ok.passed);
+    CHECK_FALSE(cmp_leg_ok.profile_mismatch);
 }
 
 // ===========================================================================

@@ -178,6 +178,7 @@ core::Result<BenchReport> run_benchmark(
     report.quant_label              = cfg.quant_label;
     report.drafter_label            = cfg.drafter_label;
     report.date_label               = cfg.date_label;
+    report.weight_profile           = std::string(bench_weight_profile_name(cfg.legacy_weights));
     report.scale                    = cfg.scale;
     report.world_size               = runner.world_size();
     report.max_ctx                  = sp.max_ctx;
@@ -192,9 +193,12 @@ core::Result<BenchReport> run_benchmark(
 
     const uint32_t target_gen = resolve_decode_tokens(cfg, sp.max_ctx);
     const uint32_t max_prompt = (sp.max_ctx > target_gen + 24u) ? (sp.max_ctx - target_gen - 20u) : 8u;
-    const auto prompts        = builtin_bench_prompts();
+    const auto prompts        = builtin_bench_prompts(cfg.legacy_weights);
+    for (const auto& spec : prompts) {
+        report.weights[std::string(spec.category)] = spec.weight;
+    }
 
-    // 1. 6-Category BetterBench-Weighted Decode Sweep
+    // 1. Weighted Decode Sweep (ADR-0012: 8-category agentic_v1 default, or 6-category legacy_bb6 with --legacy)
     for (size_t idx = 0u; idx < prompts.size(); ++idx) {
         const auto& spec = prompts[idx];
         runner.clear_kv();

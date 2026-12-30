@@ -23,8 +23,10 @@ struct TraitIQ2M {
     static constexpr bool     kSupportsGfx12Fp8 = true;
 
     struct TileHeader {
-        float    d;
-        uint32_t s0, s1, s2, s3; // 16 x uint8 unsigned 6-bit scales (4B aligned -> 20B total, unlocks shared-X SwiGLU!)
+        float    d8; // Pre-scaled d * 0.125f (exact power-of-two exponent shift)
+        uint32_t w0; // Packed lo-4-bit scales for wi in {0, 2} (zero-cost alias of raw.y)
+        uint32_t w1; // Packed lo-4-bit scales for wi in {1, 3} (zero-cost alias of raw.z)
+        uint32_t w2; // Packed hi-2-bit scales for wi in {0..3} (zero-cost alias of raw.w)
     };
 
     struct Chunk32 {
@@ -55,14 +57,10 @@ struct TraitIQ2M {
 
     __device__ static __forceinline__ TileHeader unpack_header(const uint4& raw) {
         TileHeader h{};
-        h.d = u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
-        const uint32_t w0 = raw.y;
-        const uint32_t w1 = raw.z;
-        const uint32_t w2 = raw.w;
-        h.s0 = (w0 & 0x0F0F0F0Fu) | ((w2 & 0x03030303u) << 4u);
-        h.s1 = (w1 & 0x0F0F0F0Fu) | (((w2 >> 2u) & 0x03030303u) << 4u);
-        h.s2 = ((w0 >> 4u) & 0x0F0F0F0Fu) | (((w2 >> 4u) & 0x03030303u) << 4u);
-        h.s3 = ((w1 >> 4u) & 0x0F0F0F0Fu) | (((w2 >> 6u) & 0x03030303u) << 4u);
+        h.d8 = u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu)) * 0.125f;
+        h.w0 = raw.y;
+        h.w1 = raw.z;
+        h.w2 = raw.w;
         return h;
     }
 
@@ -85,18 +83,14 @@ struct TraitIQ2M {
     }
 
     __device__ static __forceinline__ float get_sb16_db(const TileHeader& h, uint32_t sb16) {
-        const uint32_t wi = sb16 >> 2u;
-        const uint32_t bi = sb16 & 3u;
-        uint32_t w = h.s0;
-        if (wi == 1u) {
-            w = h.s1;
-        } else if (wi == 2u) {
-            w = h.s2;
-        } else if (wi == 3u) {
-            w = h.s3;
-        }
-        const uint32_t sc6 = (w >> (bi * 8u)) & 0x3Fu;
-        return h.d * (0.5f + static_cast<float>(sc6)) * 0.125f;
+        const uint32_t wi    = sb16 >> 2u;
+        const uint32_t base  = (sb16 & 3u) * 8u;
+        const uint32_t w_lo  = (wi & 1u) ? h.w1 : h.w0;
+        const uint32_t lo_sh = (wi & 2u) << 1u;
+        const uint32_t hi_sh = wi * 2u;
+        const uint32_t sc6   = ((w_lo >> (base + lo_sh)) & 0x0Fu) |
+                               (((h.w2 >> (base + hi_sh)) & 0x03u) << 4u);
+        return h.d8 * (0.5f + static_cast<float>(sc6));
     }
 
     __device__ static __forceinline__ void get_sb_db_pair(
@@ -104,16 +98,17 @@ struct TraitIQ2M {
         uint32_t sb,
         float& db0,
         float& db1) {
-        const uint32_t wi  = sb >> 1u;
-        const uint32_t w01 = (wi & 1u) ? h.s1 : h.s0;
-        const uint32_t w23 = (wi & 1u) ? h.s3 : h.s2;
-        const uint32_t w   = (wi & 2u) ? w23 : w01;
-        const uint32_t sh  = (sb & 1u) * 16u;
-        const uint32_t sc0 = (w >> sh) & 0x3Fu;
-        const uint32_t sc1 = (w >> (sh + 8u)) & 0x3Fu;
-        const float    d8  = h.d * 0.125f;
-        db0 = d8 * (0.5f + static_cast<float>(sc0));
-        db1 = d8 * (0.5f + static_cast<float>(sc1));
+        const uint32_t wi    = sb >> 1u;
+        const uint32_t sh    = (sb & 1u) * 16u;
+        const uint32_t w_lo  = (wi & 1u) ? h.w1 : h.w0;
+        const uint32_t lo_sh = (wi & 2u) << 1u;
+        const uint32_t hi_sh = wi * 2u;
+        const uint32_t sc0   = ((w_lo >> (sh + lo_sh)) & 0x0Fu) |
+                               (((h.w2 >> (sh + hi_sh)) & 0x03u) << 4u);
+        const uint32_t sc1   = ((w_lo >> (sh + 8u + lo_sh)) & 0x0Fu) |
+                               (((h.w2 >> (sh + 8u + hi_sh)) & 0x03u) << 4u);
+        db0 = h.d8 * (0.5f + static_cast<float>(sc0));
+        db1 = h.d8 * (0.5f + static_cast<float>(sc1));
     }
 
     __device__ static __forceinline__ Chunk32 load_chunk32(
@@ -349,7 +344,7 @@ struct TraitIQ2M {
         const RawHdrFp8& raw,
         float w_scale) {
         TileHeader h = unpack_header(raw);
-        h.d *= w_scale;
+        h.d8 *= w_scale;
         return h;
     }
 

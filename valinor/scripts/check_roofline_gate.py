@@ -77,6 +77,129 @@ DEFAULT_BB_WEIGHTS: Dict[str, float] = {
     "summarization": 0.10,
 }
 
+# ADR-0012 internal Tier 1 / Tier 2 authoritative weight profiles.
+# Tier 3 official BetterBench JSONs ALWAYS retain DEFAULT_BB_WEIGHTS unchanged.
+WEIGHT_PROFILE_AGENTIC = "agentic_v1"
+WEIGHT_PROFILE_LEGACY = "legacy_bb6"
+
+AGENTIC_CATEGORY_WEIGHTS: Dict[str, float] = {
+    "chat": 0.25,
+    "thinking": 0.20,
+    "code": 0.15,
+    "prose": 0.10,
+    "file_edit": 0.10,
+    "summarization": 0.10,
+    "math": 0.05,
+    "json": 0.05,
+}
+
+LEGACY_CATEGORY_WEIGHTS: Dict[str, float] = dict(DEFAULT_BB_WEIGHTS)
+
+AUTHORITATIVE_WEIGHT_PROFILES: Dict[str, Dict[str, float]] = {
+    WEIGHT_PROFILE_AGENTIC: AGENTIC_CATEGORY_WEIGHTS,
+    WEIGHT_PROFILE_LEGACY: LEGACY_CATEGORY_WEIGHTS,
+}
+
+WEIGHTED_HEADLINE_METRICS: Set[str] = {
+    "decode_tps",
+    "p50_ms",
+    "p99_ms",
+    "ttft_ms",
+}
+
+
+def resolve_weight_profile(
+    doc: Dict[str, Any],
+) -> Tuple[Optional[str], Optional[Dict[str, float]], Optional[str]]:
+    """Resolve ADR-0012 weight_profile & verify declared weights against authoritative map.
+
+    Returns (profile_name, authoritative_weights, error_message_or_None).
+    """
+    cfg = doc.get("config") if isinstance(doc.get("config"), dict) else {}
+    p1 = doc.get("phase1_decode") if isinstance(doc.get("phase1_decode"), dict) else {}
+    sblk = doc.get("summary") if isinstance(doc.get("summary"), dict) else {}
+
+    declared: Optional[str] = None
+    for cand in (
+        doc.get("weight_profile"),
+        cfg.get("weight_profile"),
+        p1.get("weight_profile"),
+        sblk.get("weight_profile"),
+    ):
+        if isinstance(cand, str) and cand.strip():
+            declared = cand.strip()
+            break
+
+    reported_weights: Optional[Dict[str, float]] = None
+    for w_cand in (doc.get("weights"), cfg.get("weights"), p1.get("weights")):
+        if isinstance(w_cand, dict) and w_cand:
+            reported_weights = {str(k): float(v) for k, v in w_cand.items()}
+            break
+
+    inferred: Optional[str] = None
+    key_sources: List[Any] = [
+        reported_weights,
+        p1.get("categories"),
+        doc.get("single_stream"),
+        doc.get("categories"),
+    ]
+    for src in key_sources:
+        keys: List[str] = []
+        if isinstance(src, dict):
+            keys = [str(k) for k in src.keys()]
+        elif isinstance(src, list):
+            keys = [str(item.get("category", "")) for item in src if isinstance(item, dict)]
+        if not keys:
+            continue
+        kset = set(keys)
+        if "reasoning" in kset:
+            inferred = WEIGHT_PROFILE_LEGACY
+            break
+        if kset & {"chat", "thinking", "math"}:
+            inferred = WEIGHT_PROFILE_AGENTIC
+            break
+
+    profile = declared or inferred
+    if profile is None:
+        return None, None, None
+
+    if profile not in AUTHORITATIVE_WEIGHT_PROFILES:
+        return (
+            profile,
+            None,
+            f"unrecognized weight_profile={profile!r} (expected one of {sorted(AUTHORITATIVE_WEIGHT_PROFILES)})",
+        )
+
+    auth_weights = dict(AUTHORITATIVE_WEIGHT_PROFILES[profile])
+    if declared and inferred and declared != inferred:
+        return (
+            profile,
+            auth_weights,
+            f"declared weight_profile={declared!r} conflicts with category set implying {inferred!r}",
+        )
+
+    if reported_weights is not None:
+        if set(reported_weights.keys()) != set(auth_weights.keys()):
+            return (
+                profile,
+                auth_weights,
+                f"reported weights keys {sorted(reported_weights.keys())} do not match "
+                f"authoritative '{profile}' keys {sorted(auth_weights.keys())}",
+            )
+        bad_vals = [
+            f"{k}: reported={reported_weights[k]:.4f} != auth={auth_weights[k]:.4f}"
+            for k in sorted(auth_weights.keys())
+            if abs(float(reported_weights[k]) - float(auth_weights[k])) > 1e-6
+        ]
+        if bad_vals:
+            return (
+                profile,
+                auth_weights,
+                f"reported weights mismatch authoritative '{profile}': {'; '.join(bad_vals)}",
+            )
+
+    return profile, auth_weights, None
+
 LOWER_IS_BETTER_METRICS: Set[str] = {
     "p50_ms",
     "p99_ms",
@@ -87,6 +210,7 @@ LOWER_IS_BETTER_METRICS: Set[str] = {
 PRESETS: Dict[str, Dict[str, Any]] = {
     "muse-g1c": {
         "description": "Gate G1C — Muse-Glimmer-1.5-30B INT4 (Q4_K) + DFlash2 (ADR-0011)",
+        "baseline_weight_profile": WEIGHT_PROFILE_LEGACY,
         "min_bb_version": "26.12.2.2",
         "max_offloaded_layers": 7,
         "max_non_compute_pct": 15.0,
@@ -211,6 +335,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "muse-g1d": {
         "description": "Gate G1D — Muse-Glimmer-1.5-30B INT4 (Q4_K) + DFlash2 (Ratcheted Gate G1C Self-Baselines + WP-H1..H6 Hardening)",
+        "baseline_weight_profile": WEIGHT_PROFILE_LEGACY,
         "min_bb_version": "26.12.2.2",
         "max_offloaded_layers": 6,
         "max_non_compute_pct": 15.0,
@@ -798,10 +923,27 @@ def audit_dev_proxy_json(
             )
         )
 
-    # 3. Cold-cache hygiene & independent Phase 1 recomputation from raw records
+    # 3. Cold-cache hygiene, ADR-0012 weight_profile audit & independent Phase 1 recomputation
     burst_thresh = float(cfg.get("burst_threshold_ms", 2.0))
-    weights_raw = cfg.get("weights") if isinstance(cfg.get("weights"), dict) else DEFAULT_BB_WEIGHTS
-    weights: Dict[str, float] = {str(k): float(v) for k, v in weights_raw.items() if float(v) > 0.0}
+    resolved_wp, auth_weights, wp_err = resolve_weight_profile(data)
+    if resolved_wp is not None or wp_err is not None:
+        checks.append(
+            CheckResult(
+                name=f"{topology_label}.weight_profile_consistency",
+                passed=(wp_err is None and auth_weights is not None),
+                detail=(
+                    f"weight_profile={resolved_wp!r} matches authoritative ADR-0012 weights "
+                    f"({len(auth_weights or {})} categories, sum={sum((auth_weights or {}).values()):.2f})"
+                    if (wp_err is None and auth_weights is not None)
+                    else f"FAIL: {wp_err}"
+                ),
+            )
+        )
+    if auth_weights is not None:
+        weights: Dict[str, float] = dict(auth_weights)
+    else:
+        weights_raw = cfg.get("weights") if isinstance(cfg.get("weights"), dict) else DEFAULT_BB_WEIGHTS
+        weights = {str(k): float(v) for k, v in weights_raw.items() if float(v) > 0.0}
     ss = data.get("single_stream", {}) if isinstance(data.get("single_stream"), dict) else {}
 
     nonzero_cache_records = 0
@@ -902,6 +1044,8 @@ def audit_dev_proxy_json(
     recomputed: Dict[str, Any] = {
         "provenance_tier": str(prov_tier or ""),
         "schema_version": schema_ver,
+        "weight_profile": resolved_wp,
+        "weights": dict(weights),
         "decode_tps": round(w_dec / w_sum, 4) if w_sum > 0.0 else 0.0,
         "p50_ms": round(w_p50 / w_sum, 4) if w_sum > 0.0 else 0.0,
         "p99_ms": round(w_p99 / w_sum, 4) if w_sum > 0.0 else 0.0,
@@ -1081,13 +1225,49 @@ def parse_tier1_bench_json(path: pathlib.Path, model_cfg: Dict[str, Any]) -> Dic
 
     summary = doc.get("summary", {}) if isinstance(doc.get("summary"), dict) else {}
     in_h2d = doc.get("in_engine_h2d", {}) if isinstance(doc.get("in_engine_h2d"), dict) else {}
+    resolved_wp, auth_weights, wp_err = resolve_weight_profile(doc)
+
+    recomputed_w_dec: Optional[float] = None
+    weighted_decode_err: Optional[str] = None
+    cats_raw = doc.get("categories")
+    if isinstance(cats_raw, list) and cats_raw and auth_weights is not None:
+        w_sum = 0.0
+        w_acc = 0.0
+        cat_weight_mismatches: List[str] = []
+        for item in cats_raw:
+            if not isinstance(item, dict):
+                continue
+            cname = str(item.get("category", ""))
+            if cname not in auth_weights:
+                cat_weight_mismatches.append(f"unexpected category {cname!r} for profile {resolved_wp!r}")
+                continue
+            aw = float(auth_weights[cname])
+            if "weight" in item and abs(float(item["weight"]) - aw) > 1e-6:
+                cat_weight_mismatches.append(f"{cname}: weight={float(item['weight']):.4f} != auth={aw:.4f}")
+            w_acc += aw * float(item.get("decode_tok_s") or 0.0)
+            w_sum += aw
+        if cat_weight_mismatches and wp_err is None:
+            wp_err = "; ".join(cat_weight_mismatches)
+        if w_sum > 0.0:
+            recomputed_w_dec = round(w_acc / w_sum, 4)
+            rep_w_dec = float(summary.get("weighted_decode_tok_s") or 0.0)
+            if rep_w_dec > 0.0 and abs(rep_w_dec - recomputed_w_dec) / max(recomputed_w_dec, 1e-9) > 0.015:
+                weighted_decode_err = (
+                    f"reported summary.weighted_decode_tok_s={rep_w_dec:.2f} != "
+                    f"recomputed({resolved_wp})={recomputed_w_dec:.2f}"
+                )
 
     out: Dict[str, Any] = {
         "source": str(path),
         "architecture": doc.get("architecture", ""),
         "world_size": int(doc.get("world_size") or 1),
+        "weight_profile": resolved_wp,
+        "weights": dict(auth_weights) if auth_weights is not None else {},
+        "weight_profile_error": wp_err,
+        "recomputed_weighted_decode_tok_s": recomputed_w_dec,
+        "weighted_decode_mismatch_error": weighted_decode_err,
         "bench_wall_ms": float(doc.get("bench_wall_ms") or 0.0),
-        "weighted_decode_tok_s": float(summary.get("weighted_decode_tok_s") or 0.0),
+        "weighted_decode_tok_s": recomputed_w_dec if recomputed_w_dec is not None else float(summary.get("weighted_decode_tok_s") or 0.0),
         "engine_bench_unprofiled_step_p50_ms": float(summary.get("update_p50_ms") or 0.0),
         "update_p99_ms": float(summary.get("update_p99_ms") or 0.0),
         "mean_ttft_ms": float(summary.get("mean_ttft_ms") or 0.0),
@@ -3284,17 +3464,46 @@ def audit_mixed_gguf_vs_q4k(
     mixed_t1 = parse_tier1_bench_json(mixed_path, model_cfg)
     q4k_t1 = parse_tier1_bench_json(q4k_path, model_cfg)
 
+    m_wp = mixed_t1.get("weight_profile")
+    q_wp = q4k_t1.get("weight_profile")
+    wp_mismatch = bool(m_wp and q_wp and m_wp != q_wp)
+    wp_err_detail = (
+        f"weight_profile mismatch: mixed uses '{m_wp}' vs Q4_K uses '{q_wp}' — "
+        "both Tier-1 reports must use the same ADR-0012 weight_profile"
+        if wp_mismatch
+        else (
+            mixed_t1.get("weight_profile_error")
+            or q4k_t1.get("weight_profile_error")
+            or mixed_t1.get("weighted_decode_mismatch_error")
+            or q4k_t1.get("weighted_decode_mismatch_error")
+        )
+    )
+    wp_ok = (not wp_mismatch) and (wp_err_detail is None)
+
     m_p50 = float(mixed_t1.get("engine_bench_unprofiled_step_p50_ms") or 0.0)
     q_p50 = float(q4k_t1.get("engine_bench_unprofiled_step_p50_ms") or 0.0)
     m_dec = float(mixed_t1.get("weighted_decode_tok_s") or 0.0)
     q_dec = float(q4k_t1.get("weighted_decode_tok_s") or 0.0)
 
     p50_ok = (m_p50 > 0.0) and (q_p50 > 0.0) and (m_p50 < q_p50)
-    dec_ok = (m_dec > 0.0) and (q_dec > 0.0) and (m_dec > q_dec)
+    dec_ok = wp_ok and (m_dec > 0.0) and (q_dec > 0.0) and (m_dec > q_dec)
     p50_delta_pct = ((m_p50 - q_p50) / q_p50 * 100.0) if q_p50 > 0.0 else 0.0
     dec_delta_pct = ((m_dec - q_dec) / q_dec * 100.0) if q_dec > 0.0 else 0.0
 
-    checks = [
+    checks: List[CheckResult] = []
+    if m_wp or q_wp or not wp_ok:
+        checks.append(
+            CheckResult(
+                name="mixed_gguf_vs_q4k.weight_profile_match",
+                passed=wp_ok,
+                detail=(
+                    f"both Tier-1 reports use weight_profile={m_wp or q_wp!r}"
+                    if wp_ok
+                    else f"FAIL: {wp_err_detail}"
+                ),
+            )
+        )
+    checks.extend([
         _make_waivable_check(
             "mixed_gguf_vs_q4k.update_p50_ms",
             p50_ok,
@@ -3309,7 +3518,7 @@ def audit_mixed_gguf_vs_q4k(
             waivers,
             metrics={"mixed_weighted_decode_tok_s": m_dec, "q4k_weighted_decode_tok_s": q_dec},
         ),
-    ]
+    ])
 
     # CAT3-HIGH-6: Validate prefill_tps when both Tier-1 JSONs include prefill sweep points!
     m_pf_map = mixed_t1.get("prefill") if isinstance(mixed_t1.get("prefill"), dict) else {}
@@ -3360,12 +3569,14 @@ def audit_mixed_gguf_vs_q4k(
     summary = {
         "mixed_source": str(mixed_path),
         "q4k_source": str(q4k_path),
+        "mixed_weight_profile": m_wp,
+        "q4k_weight_profile": q_wp,
         "mixed_update_p50_ms": m_p50,
         "q4k_update_p50_ms": q_p50,
         "mixed_weighted_decode_tok_s": m_dec,
         "q4k_weighted_decode_tok_s": q_dec,
         "prefill_delta_pct": pf_ratios,
-        "passed": p50_ok and dec_ok and pf_ok,
+        "passed": wp_ok and p50_ok and dec_ok and pf_ok,
     }
     return summary, checks
 
@@ -3488,24 +3699,50 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         hw_win_explicit_keys = set(ov_w.keys())
 
     # Load baselines (preset defaults overridden by explicit files/config dicts)
+    preset_wp: Optional[str] = cfg.get("baseline_weight_profile") or preset.get("baseline_weight_profile")
+    legacy_wp: Optional[str] = preset_wp
+    self_wp: Optional[str] = preset_wp
+    target_wp: Optional[str] = preset_wp
+
     legacy_base: Dict[str, Dict[str, float]] = json.loads(json.dumps(preset.get("legacy_baseline", {})))
     if cfg.get("legacy_baseline_path"):
-        legacy_base.update(json.loads(pathlib.Path(cfg["legacy_baseline_path"]).read_text(encoding="utf-8")))
+        lb_raw = json.loads(pathlib.Path(cfg["legacy_baseline_path"]).read_text(encoding="utf-8"))
+        if isinstance(lb_raw, dict):
+            if isinstance(lb_raw.get("weight_profile"), str) and lb_raw["weight_profile"].strip():
+                legacy_wp = lb_raw["weight_profile"].strip()
+            for k, v in lb_raw.items():
+                if isinstance(v, dict):
+                    legacy_base[k] = v
     if isinstance(cfg.get("legacy_baseline"), dict):
+        if isinstance(cfg["legacy_baseline"].get("weight_profile"), str) and cfg["legacy_baseline"]["weight_profile"].strip():
+            legacy_wp = cfg["legacy_baseline"]["weight_profile"].strip()
         for k, v in cfg["legacy_baseline"].items():
-            legacy_base.setdefault(k, {}).update(v)
+            if isinstance(v, dict):
+                legacy_base.setdefault(k, {}).update(v)
 
     self_base: Dict[str, Dict[str, float]] = json.loads(json.dumps(preset.get("self_baseline", {})))
     if cfg.get("self_baseline_path"):
-        self_base.update(json.loads(pathlib.Path(cfg["self_baseline_path"]).read_text(encoding="utf-8")))
+        sb_raw = json.loads(pathlib.Path(cfg["self_baseline_path"]).read_text(encoding="utf-8"))
+        if isinstance(sb_raw, dict):
+            if isinstance(sb_raw.get("weight_profile"), str) and sb_raw["weight_profile"].strip():
+                self_wp = sb_raw["weight_profile"].strip()
+            for k, v in sb_raw.items():
+                if isinstance(v, dict):
+                    self_base[k] = v
     if isinstance(cfg.get("self_baseline"), dict):
+        if isinstance(cfg["self_baseline"].get("weight_profile"), str) and cfg["self_baseline"]["weight_profile"].strip():
+            self_wp = cfg["self_baseline"]["weight_profile"].strip()
         for k, v in cfg["self_baseline"].items():
-            self_base.setdefault(k, {}).update(v)
+            if isinstance(v, dict):
+                self_base.setdefault(k, {}).update(v)
 
     hard_targets: Dict[str, Dict[str, float]] = json.loads(json.dumps(preset.get("hard_targets", {})))
     if isinstance(cfg.get("hard_targets"), dict):
+        if isinstance(cfg["hard_targets"].get("weight_profile"), str) and cfg["hard_targets"]["weight_profile"].strip():
+            target_wp = cfg["hard_targets"]["weight_profile"].strip()
         for k, v in cfg["hard_targets"].items():
-            hard_targets.setdefault(k, {}).update(v)
+            if isinstance(v, dict):
+                hard_targets.setdefault(k, {}).update(v)
 
     # Optional rocprofv3 JSON (also carries hw_cal, engine roofline, and default-Autopilot TTFT probes)
     rocprof_json_doc: Optional[Dict[str, Any]] = None
@@ -3565,6 +3802,20 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         parsed_t1 = parse_tier1_bench_json(pathlib.Path(t_path), model_cfg)
         tier1_metrics[t_key] = parsed_t1
         report.setdefault("tier1", {})[t_key] = parsed_t1
+        t1_wp = parsed_t1.get("weight_profile")
+        t1_err = parsed_t1.get("weight_profile_error") or parsed_t1.get("weighted_decode_mismatch_error")
+        if t1_wp is not None or t1_err is not None:
+            checks.append(
+                CheckResult(
+                    name=f"{t_key}.tier1_weight_profile_consistency",
+                    passed=(t1_err is None),
+                    detail=(
+                        f"Tier-1 weight_profile={t1_wp!r} verified consistent"
+                        if t1_err is None
+                        else f"FAIL: {t1_err}"
+                    ),
+                )
+            )
 
     # Fallback hardware calibration from Tier 1 when explicit --hw-cal-* wasn't provided
     if "linux_1x" in tier1_metrics and "sustained_read_gbps" not in hw_linux_explicit_keys:
@@ -3606,6 +3857,7 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
                 min_version=min_bb_version,
                 allow_warm_cache=allow_warm_cache,
             )
+            rec["weight_profile"] = WEIGHT_PROFILE_LEGACY
         if topo_key in ttft_probes:
             rec["ttft_autopilot_ms"] = ttft_probes[topo_key]
             rec["ttft_ms"] = ttft_probes[topo_key]
@@ -3634,18 +3886,49 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         "np8_tps",
     )
     for topo_key, metrics in topo_metrics.items():
+        measured_wp = metrics.get("weight_profile")
+        has_weighted_measured = any(
+            (m in metrics and metrics[m] is not None) for m in WEIGHTED_HEADLINE_METRICS
+        )
+        mismatched_sources: List[str] = []
+        blocked_modes: Set[str] = set()
+        if measured_wp and has_weighted_measured:
+            for mode_lbl, expected_wp, base_map in (
+                ("legacy", legacy_wp, legacy_base),
+                ("self", self_wp, self_base),
+                ("target", target_wp, hard_targets),
+            ):
+                base_topo = base_map.get(topo_key, {})
+                has_weighted_base = any(m in base_topo for m in WEIGHTED_HEADLINE_METRICS)
+                if has_weighted_base and expected_wp and measured_wp != expected_wp:
+                    blocked_modes.add(mode_lbl)
+                    mismatched_sources.append(f"{mode_lbl}={expected_wp}")
+        if mismatched_sources:
+            checks.append(
+                CheckResult(
+                    name=f"{topo_key}.weight_profile_mismatch",
+                    passed=False,
+                    detail=(
+                        f"weight_profile mismatch on {topo_key}: measured '{measured_wp}' vs baseline(s) "
+                        f"[{', '.join(mismatched_sources)}]. Cannot compare weighted decode metrics across "
+                        f"ADR-0012 profiles — re-run dev_server_bench.py with --legacy for legacy_bb6 "
+                        f"Gate G1C/G1D baselines, or supply matching '{measured_wp}' baselines."
+                    ),
+                )
+            )
         for mkey in headline_keys:
             if mkey not in metrics or metrics[mkey] is None:
                 continue
             val = float(metrics[mkey])
             cell_id = f"{topo_key}.{mkey}"
-            if mkey in legacy_base.get(topo_key, {}):
+            is_weighted = mkey in WEIGHTED_HEADLINE_METRICS
+            if (not (is_weighted and "legacy" in blocked_modes)) and (mkey in legacy_base.get(topo_key, {})):
                 checks.append(
                     evaluate_metric_comparison(
                         cell_id, mkey, val, float(legacy_base[topo_key][mkey]), legacy_tol, "legacy", waivers
                     )
                 )
-            if mkey in self_base.get(topo_key, {}):
+            if (not (is_weighted and "self" in blocked_modes)) and (mkey in self_base.get(topo_key, {})):
                 self_ref = float(self_base[topo_key][mkey])
                 if mkey == "ttft_ms" and topo_key in ttft_probes and "ttft_warm_probe_ms" in self_base.get(topo_key, {}):
                     self_ref = float(self_base[topo_key]["ttft_warm_probe_ms"])
@@ -3671,7 +3954,7 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
                             waivers,
                         )
                     )
-            if mkey in hard_targets.get(topo_key, {}):
+            if (not (is_weighted and "target" in blocked_modes)) and (mkey in hard_targets.get(topo_key, {})):
                 checks.append(
                     evaluate_metric_comparison(
                         cell_id, mkey, val, float(hard_targets[topo_key][mkey]), 0.0, "target", waivers
@@ -4811,12 +5094,51 @@ def run_selftest() -> int:
         rc_sub_bad, rep_sub_bad = run_gate({"error_logging_root": str(clean_sub)})
         assert rc_sub_bad == 1 and any(c["name"] == "hardening.error_logging" and not c["passed"] for c in rep_sub_bad["checks"])
 
+        # Case 8h: ADR-0012 agentic_v1 vs legacy_bb6 profile recomputation & cross-profile mismatch rejection
+        t2_agentic = td / "t2_agentic_v1.json"
+        ag_gaps = [30.0, 0.01, 0.01, 0.01, 0.01] * 8
+        ag_ss = {}
+        for idx_c, cat in enumerate(AGENTIC_CATEGORY_WEIGHTS):
+            dec = 160.0 + idx_c * 10.0
+            c_dur_ms = 40.0 * 1000.0 / dec
+            ag_ss[cat] = [{
+                "ok": True, "prompt_id": f"{cat}-0", "ttft_ms": 110.0, "wall_ms": 110.0 + c_dur_ms,
+                "prompt_tokens": 200, "completion_tokens": 41, "cached_tokens": 0,
+                "update_gaps_ms": ag_gaps, "decode_tps": dec,
+                "client_pp_tps": 200.0 / 0.11, "pp_tps": 200.0 / 0.11,
+            }]
+        exp_ag_dec = sum(AGENTIC_CATEGORY_WEIGHTS[c] * ag_ss[c][0]["decode_tps"] for c in AGENTIC_CATEGORY_WEIGHTS)
+        t2_agentic.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "provenance_tier": PROVENANCE_TIER_DEV_PROXY,
+                "tool": "valinor_dev_server_bench",
+                "weight_profile": WEIGHT_PROFILE_AGENTIC,
+                "weights": AGENTIC_CATEGORY_WEIGHTS,
+                "config": {"unique_nonce": True, "burst_threshold_ms": 2.0, "weight_profile": WEIGHT_PROFILE_AGENTIC, "weights": AGENTIC_CATEGORY_WEIGHTS},
+                "phase0_preflight": {"health": {"status": "ok", "model_loaded": True}},
+                "summary": {"weighted_decode_tps": round(exp_ag_dec, 4), "cold_cache_violations": 0},
+                "single_stream": ag_ss,
+                "prefill": [],
+                "phase4_guards": {"skipped": False, "passed": True, "checks": {"turn1_cold_prefix": {"passed": True}}},
+                "os_vram_telemetry": {"wddm_shared_spill_mib": 0.0, "passed": True},
+            }),
+            encoding="utf-8",
+        )
+        ag_rec, ag_chks, _ = audit_dev_proxy_json(t2_agentic, "win_1x")
+        assert ag_rec["weight_profile"] == WEIGHT_PROFILE_AGENTIC
+        assert abs(ag_rec["decode_tps"] - exp_ag_dec) < 1e-2
+        assert all(c.passed for c in ag_chks)
+        # Comparing agentic_v1 report against legacy_bb6 preset muse-g1d MUST FAIL loudly
+        rc_ag_mis, rep_ag_mis = run_gate({"preset": "muse-g1d", "dev_proxy": True, "bb_win_1x": str(t2_agentic)})
+        assert rc_ag_mis == 1 and any(c["name"] == "win_1x.weight_profile_mismatch" and not c["passed"] for c in rep_ag_mis["checks"])
+
     print(
         "[check_roofline_gate] self-test PASS "
         "(valid G1C & G1D, legacy <=2% + waiver, self-ratchet, BB hygiene/consistency, "
         "rocprofv3 interval-union + wall-time gate + LOW-R2-3 Draft, Win spill/layers/dual-roofline/"
         "hw-cal-win precedence/copy-BW ban/incl-FC/non-tautological H2D, llvm-cov + zero LCOV_EXCL, "
-        "WP-H6 hardening: Phase 0/4A/4B/4C, bench-quants A/B/C, bench-long-ctx, quant-slices 36/36, mixed-GGUF, static audits)"
+        "WP-H6 hardening: Phase 0/4A/4B/4C, bench-quants A/B/C, bench-long-ctx, quant-slices 36/36, mixed-GGUF, static audits, ADR-0012 profiles)"
     )
     return 0
 
