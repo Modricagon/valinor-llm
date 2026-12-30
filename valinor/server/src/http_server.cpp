@@ -1105,6 +1105,14 @@ void ValinorHttpServer::register_routes() {
                     } else {
                         lease->release(0u);
                         const int http_code = status_to_http_code(ev.error.code);
+                        if (http_code >= 500) {
+                            (void)core::log_diag_error(
+                                "server",
+                                "sse",
+                                "SSE /v1/completions stream failed with server error",
+                                "http_status=" + std::to_string(http_code) + " error=" + ev.error.to_string(),
+                                "Inspect preceding scheduler/engine diagnostics for the root cause.");
+                        }
                         const std::string err_frame = format_sse_data(build_status_error_json(ev.error, http_code));
                         (void)write_sse(sink, err_frame);
                         (void)write_sse(sink, "data: [DONE]\n\n");
@@ -1233,6 +1241,14 @@ void ValinorHttpServer::register_routes() {
                     } else {
                         lease->release(0u);
                         const int http_code = status_to_http_code(ev.error.code);
+                        if (http_code >= 500) {
+                            (void)core::log_diag_error(
+                                "server",
+                                "sse",
+                                "SSE /v1/chat/completions stream failed with server error",
+                                "http_status=" + std::to_string(http_code) + " error=" + ev.error.to_string(),
+                                "Inspect preceding scheduler/engine diagnostics for the root cause.");
+                        }
                         (void)write_sse(
                             sink,
                             format_sse_data(build_status_error_json(ev.error, http_code)));
@@ -1462,6 +1478,14 @@ void ValinorHttpServer::register_routes() {
                     } else {
                         lease->release(0u);
                         const int http_code = status_to_http_code(ev.error.code);
+                        if (http_code >= 500) {
+                            (void)core::log_diag_error(
+                                "server",
+                                "sse",
+                                "SSE /v1/messages stream failed with server error",
+                                "http_status=" + std::to_string(http_code) + " error=" + ev.error.to_string(),
+                                "Inspect preceding scheduler/engine diagnostics for the root cause.");
+                        }
                         (void)write_sse(
                             sink,
                             format_sse_event("error", build_status_error_json(ev.error, http_code)));
@@ -1601,6 +1625,14 @@ void ValinorHttpServer::register_routes() {
                     } else {
                         lease->release(0u);
                         const int http_code = status_to_http_code(ev.error.code);
+                        if (http_code >= 500) {
+                            (void)core::log_diag_error(
+                                "server",
+                                "sse",
+                                "SSE /v1/responses stream failed with server error",
+                                "http_status=" + std::to_string(http_code) + " error=" + ev.error.to_string(),
+                                "Inspect preceding scheduler/engine diagnostics for the root cause.");
+                        }
                         (void)write_sse(
                             sink,
                             format_sse_event("error", build_status_error_json(ev.error, http_code)));

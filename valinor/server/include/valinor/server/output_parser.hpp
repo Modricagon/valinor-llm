@@ -37,14 +37,15 @@ struct ToolCallDelta {
 };
 
 struct OutputDelta {
-    DeltaKind     kind = DeltaKind::Content;
+    DeltaKind     kind          = DeltaKind::Content;
+    bool          is_commentary = false; // True when sourced from Muse ATEM `to=commentary`
     std::string   text;
     ToolCallDelta tool_call;
 };
 
 struct OutputParserConfig {
     ParserFormat format                     = ParserFormat::Plain;
-    uint32_t     reasoning_budget_tokens    = 0u; // 0 = unlimited
+    int32_t      reasoning_budget_tokens    = -1; // -1 = unrestricted, 0 = immediate end, > 0 = max thinking tokens
     bool         emit_commentary_as_content = true;
     bool         start_in_user_body         = false; // True when Muse prompt prefilled " to=user<|message|>"
 };
@@ -102,7 +103,7 @@ private:
     void finish_generic_think(std::vector<OutputDelta>& out);
     void emit_generic_tool_json(std::string_view body, std::vector<OutputDelta>& out);
 
-    void emit_text(DeltaKind kind, std::string_view text, std::vector<OutputDelta>& out);
+    void emit_text(DeltaKind kind, std::string_view text, std::vector<OutputDelta>& out, bool is_commentary = false);
 
     OutputParserConfig cfg_{};
 

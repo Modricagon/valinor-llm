@@ -7512,3 +7512,340 @@ TEST_CASE("Round 1 CAT5-H2: ServerScheduler flushes deferred drafter work strict
     REQUIRE(saw_completed);
     CHECK(flushes_at_first_delta >= 1u);
 }
+
+TEST_CASE("Round 2 F-R2-CONC-01 / F-R2-CONC-02 / CAT5-R2-B3 / CAT5-R2-B4 / CAT4-R2-01 / F-R2-SEH-01 regressions") {
+    // 1. CAT5-R2-B4: compute_interleave_prefill_chunk honors decode_deadline_ms (~64 tok @ 50 ms)
+    CHECK(compute_interleave_prefill_chunk(0u, 0u) == 128u);
+    CHECK(compute_interleave_prefill_chunk(128u, 0u) == 128u);
+    CHECK(compute_interleave_prefill_chunk(128u, 50u) == 64u);
+    CHECK(compute_interleave_prefill_chunk(256u, 50u) == 64u);
+    CHECK(compute_interleave_prefill_chunk(128u, 100u) == 128u);
+    CHECK(compute_interleave_prefill_chunk(128u, 25u) == 32u);
+    CHECK(compute_interleave_prefill_chunk(128u, 10u) == 16u);
+    CHECK(compute_interleave_prefill_chunk(8u, 50u) == 8u);
+
+    // 2. F-R2-CONC-01 / CAT5-R2-B3: PendingIdlePark MUST gate on true continuous idle time
+    //    (now_ns - last_activity_ns_ >= idle_park_delay_ms), NOT stale enqueue ready_at_ns!
+    //    Plus F-R2-CONC-02: enqueue_control_and_wait() returns Cancelled while stop() is joining worker_.
+    {
+        struct R2FakeClock final : public core::IClock {
+            std::atomic<int64_t> steady{10'000'000'000LL};
+            std::atomic<int64_t> epoch{1'772'000'000'000'000'000LL};
+            int64_t steady_ns() const override { return steady.load(std::memory_order_acquire); }
+            int64_t system_epoch_ns() const override { return epoch.load(std::memory_order_acquire); }
+            void advance_ms(int64_t ms) {
+                steady.fetch_add(ms * 1'000'000LL, std::memory_order_acq_rel);
+                epoch.fetch_add(ms * 1'000'000LL, std::memory_order_acq_rel);
+            }
+        } clk;
+
+        const auto disk_dir = make_temp_dir("r2_idle_park_debounce");
+        ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes        = 8u * 1024u * 1024u;
+        ccfg.disk_enabled            = true;
+        ccfg.disk_dir                = disk_dir;
+        ccfg.disk_budget_bytes       = 16u * 1024u * 1024u;
+        ccfg.prompt_learn_enabled    = true;
+        ccfg.prompt_learn_min_hits   = 2u;
+        ccfg.prompt_learn_min_tokens = 16u;
+        auto cm = std::make_shared<ConversationCacheManager>(ccfg);
+
+        CpuServerStartOptions opts{};
+        opts.dev_reconfigure_enabled = true;
+        opts.idle_park_delay_ms      = 2000u;
+        opts.clock                   = &clk;
+        opts.conversation_cache      = cm;
+        auto srv = start_cpu_server_opts("r2_idle_park", opts);
+
+        const auto tok_ref = make_cpu_server_tokenizer();
+        auto encode_str = [&](const std::string& s) {
+            return tok_ref.encode(s, {false, false, true}).value();
+        };
+        srv->runner_raw->set_scripted_tokens(encode_str("ack reply<|end_of_text|>"));
+
+        auto submit_turn = [&](const std::string& prompt) {
+            InferenceRequest req{};
+            req.protocol   = ApiProtocol::OpenAiCompletions;
+            req.is_chat    = false;
+            req.raw_prompt = prompt;
+            req.max_tokens = 8u;
+            req.sampling.base.temperature = 0.0f;
+            auto r = srv->scheduler->submit(std::move(req)).wait_for_result();
+            REQUIRE(r.ok());
+        };
+
+        const std::string sys_prefix =
+            "Shared system prompt alpha beta gamma delta epsilon zeta eta theta iota kappa ";
+        // Turn 1 at t = 10.0s -> enqueues pending park with ready_at_ns = 12.0s
+        submit_turn(sys_prefix + "turn one query");
+        CHECK(srv->runner_raw->export_prefix_calls.load() == 0u);
+
+        // Turn 2 starts at t = 10.5s, promotes learned prefix, and runs for 3.0s (> 2.0s delay!)
+        // so it finishes at t = 13.5s (well past Turn 1's ready_at_ns = 12.0s!).
+        clk.advance_ms(500);
+        srv->runner_raw->set_prefill_hook([&]() { clk.advance_ms(3000); });
+        submit_turn(sys_prefix + "turn two query");
+        srv->runner_raw->set_prefill_hook({});
+
+        // At t = 14.0s (only 500 ms idle since Turn 2 ended < 2000 ms), NO export may fire!
+        clk.advance_ms(500);
+        srv->scheduler->trigger_idle_check();
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        CHECK(srv->runner_raw->export_prefix_calls.load() == 0u);
+
+        // At t = 16.5s (3000 ms true continuous idle >= 2000 ms), deferred export fires cleanly!
+        clk.advance_ms(2500);
+        srv->scheduler->trigger_idle_check();
+        for (int i = 0; i < 60 && srv->runner_raw->export_prefix_calls.load() == 0u; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(srv->runner_raw->export_prefix_calls.load() >= 1u);
+
+        // F-R2-CONC-02: Enqueue a new deferred park whose flush inside stop() pauses in export_prefix_hook,
+        // then call apply_reconfigure() concurrently while stop_requested_ == true -> MUST return Cancelled
+        // instead of executing inline concurrently with worker_!
+        submit_turn("Distinct prefix one two three four five six seven eight nine ten eleven ");
+        std::mutex              gate_mu;
+        std::condition_variable gate_cv;
+        bool                    in_flush = false;
+        bool                    release_flush = false;
+        srv->runner_raw->set_export_prefix_hook([&]() {
+            {
+                std::lock_guard<std::mutex> lk(gate_mu);
+                in_flush = true;
+            }
+            gate_cv.notify_all();
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return release_flush; });
+        });
+
+        std::thread stopper([&]() { srv->scheduler->stop(); });
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            REQUIRE(gate_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return in_flush; }));
+        }
+        ReconfigureActions act{};
+        act.reset_graphs = true;
+        const auto race_st = srv->scheduler->apply_reconfigure(act);
+        CHECK(race_st.code == core::ErrorCode::Cancelled);
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            release_flush = true;
+        }
+        gate_cv.notify_all();
+        stopper.join();
+        srv->runner_raw->set_export_prefix_hook({});
+        std::error_code ec;
+        std::filesystem::remove_all(disk_dir, ec);
+    }
+
+    // 2b. CAT5-R2-B3 tight-KV DENSE_HOST_STREAM (overflow_ffn_layer_count > 0):
+    //     Promoted pinned prefix MUST export immediately after [DONE] while slot SWA blocks are still live
+    //     (never silently dropping to 0 .valkv files), AND degrade gracefully with a warning if export fails.
+    {
+        const auto disk_dir = make_temp_dir("r2_dense_stream_pin");
+        ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes          = 4ULL * 1024ULL * 1024ULL;
+        ccfg.disk_enabled              = true;
+        ccfg.disk_budget_bytes         = 4ULL * 1024ULL * 1024ULL;
+        ccfg.disk_dir                  = disk_dir;
+        ccfg.prompt_learn_enabled      = true;
+        ccfg.prompt_learn_min_hits     = 2u;
+        ccfg.prompt_learn_min_tokens   = 16u;
+        ccfg.prompt_learn_max_pinned   = 4u;
+        auto cm = std::make_shared<ConversationCacheManager>(ccfg);
+
+        CpuServerStartOptions opts{};
+        opts.num_slots          = 1u;
+        opts.idle_park_delay_ms = 2000u;
+        opts.conversation_cache = cm;
+        auto srv = start_cpu_server_opts("r2_dense_stream_pin_srv", opts);
+        srv->runner_raw->set_overflow_ffn_layer_count(6u);
+
+        const auto tok_ref = make_cpu_server_tokenizer();
+        auto encode_str = [&](const std::string& s) {
+            return tok_ref.encode(s, {false, false, true}).value();
+        };
+        srv->runner_raw->set_scripted_tokens(encode_str("ok<|end_of_text|>"));
+
+        auto submit_turn = [&](const std::string& prompt) {
+            InferenceRequest req{};
+            req.protocol   = ApiProtocol::OpenAiCompletions;
+            req.is_chat    = false;
+            req.raw_prompt = prompt;
+            req.max_tokens = 8u;
+            req.sampling.base.temperature = 0.0f;
+            auto r = srv->scheduler->submit(std::move(req)).wait_for_result();
+            REQUIRE(r.ok());
+        };
+
+        const std::string sys_ok =
+            "Tight KV system prompt alpha beta gamma delta epsilon zeta eta theta iota kappa ";
+        submit_turn(sys_ok + "turn 1");
+        CHECK(srv->runner_raw->export_prefix_calls.load() == 0u);
+
+        // Turn 2 promotes sys_ok -> immediate pinned export runs right after [DONE] despite 2000ms idle delay!
+        submit_turn(sys_ok + "turn 2");
+        for (int i = 0; i < 60 &&
+                        (srv->runner_raw->export_prefix_calls.load() < 1u ||
+                         cm->stats().disk_pinned_writes_bytes_total == 0u);
+             ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(srv->runner_raw->export_prefix_calls.load() == 1u);
+        const auto m_after = cm->stats();
+        CHECK(m_after.disk_pinned_writes_bytes_total > 0u);
+        CHECK(m_after.disk_entries >= 1u);
+
+        // Export failure on a second promoted prefix degrades gracefully without crashing,
+        // and recovers cleanly when export succeeds on a subsequent turn.
+        const std::string sys_fail =
+            "Second tight KV system prompt lambda mu nu xi omicron pi rho sigma tau upsilon ";
+        srv->runner_raw->set_fail_export_prefix(true);
+        submit_turn(sys_fail + "turn 1");
+        submit_turn(sys_fail + "turn 2");
+        srv->runner_raw->set_fail_export_prefix(false);
+        submit_turn(sys_fail + "turn 3");
+        for (int i = 0; i < 60 &&
+                        (srv->runner_raw->export_prefix_calls.load() < 2u ||
+                         cm->stats().disk_entries < 2u);
+             ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(srv->runner_raw->export_prefix_calls.load() >= 2u);
+        CHECK(cm->stats().disk_entries >= 2u);
+
+        srv->scheduler->stop();
+        std::error_code ec;
+        std::filesystem::remove_all(disk_dir, ec);
+    }
+
+    // 3. CAT4-R2-01: End-to-end signed reasoning_budget (-1 vs 0) & Anthropic thinking.disabled
+    {
+        // Install GenericThink parser format via chat template containing <think>
+        const auto tok_ref = make_cpu_server_tokenizer();
+        auto encode_str = [&](const std::string& s) {
+            return tok_ref.encode(s, {false, false, true}).value();
+        };
+        const std::string think_tmpl =
+            "{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% endfor %}"
+            "{% if add_generation_prompt %}assistant:<think>{% endif %}";
+        auto tmpl_res = ChatTemplateEngine::create(think_tmpl, "", "");
+        REQUIRE(tmpl_res.ok());
+
+        RuntimeConfigStore rstore;
+        RuntimeConfigSnapshot init{};
+        init.dev_reconfigure_enabled = true;
+        init.default_temp            = 0.0f;
+        rstore.reset(init);
+
+        auto runner = std::make_unique<MockModelRunner>(
+            static_cast<uint32_t>(tok_ref.vocab_size()), 2048u, tok_ref.eos_token_id());
+        auto* raw_runner = runner.get();
+        SchedulerConfig scfg{};
+        scfg.model_id           = "Think-Test";
+        scfg.num_slots          = 1u;
+        scfg.auto_detect_parser = true;
+        ServerScheduler sched(scfg, std::move(runner), nullptr, tok_ref, std::move(tmpl_res.value()), &rstore);
+        sched.start();
+
+        // 3a: reasoning_budget = 0 -> immediate end, zero reasoning_content emitted!
+        REQUIRE(rstore.apply_json({{"reasoning_budget", 0}}).ok());
+        CHECK(rstore.to_json()["reasoning_budget"].get<int32_t>() == 0);
+        raw_runner->set_scripted_tokens(encode_str("<think>secret thought</think>direct answer<|end_of_text|>"));
+        auto req0 = parse_openai_chat_request({
+            {"messages", {{{"role", "user"}, {"content", "hello"}}}},
+            {"max_tokens", 64},
+        }, rstore.snapshot(), "Think-Test");
+        REQUIRE(req0.ok());
+        CHECK(req0.value().reasoning_budget_tokens == 0);
+        auto res0 = sched.submit(std::move(req0.value())).wait_for_result();
+        REQUIRE(res0.ok());
+        CHECK(res0.value().reasoning_content.empty());
+        CHECK(res0.value().content == "direct answer");
+
+        // 3b: reasoning_budget = -1 -> unrestricted, full reasoning_content emitted!
+        REQUIRE(rstore.apply_json({{"reasoning_budget", -1}}).ok());
+        CHECK(rstore.to_json()["reasoning_budget"].get<int32_t>() == -1);
+        raw_runner->set_scripted_tokens(encode_str("<think>full thought</think>full answer<|end_of_text|>"));
+        auto req_u = parse_openai_chat_request({
+            {"messages", {{{"role", "user"}, {"content", "hello"}}}},
+            {"max_tokens", 64},
+        }, rstore.snapshot(), "Think-Test");
+        REQUIRE(req_u.ok());
+        CHECK(req_u.value().reasoning_budget_tokens == -1);
+        auto res_u = sched.submit(std::move(req_u.value())).wait_for_result();
+        REQUIRE(res_u.ok());
+        CHECK(res_u.value().reasoning_content == "full thought");
+        CHECK(res_u.value().content == "full answer");
+
+        // 3c: Anthropic thinking.disabled -> reasoning_mode="off", reasoning_budget=0, zero thinking emitted!
+        raw_runner->set_scripted_tokens(encode_str("<think>nope</think>clean anthropic<|end_of_text|>"));
+        auto req_a = parse_anthropic_messages_request({
+            {"messages", {{{"role", "user"}, {"content", "hello"}}}},
+            {"thinking", {{"type", "disabled"}}},
+            {"max_tokens", 64},
+        }, rstore.snapshot(), "Think-Test");
+        REQUIRE(req_a.ok());
+        CHECK(req_a.value().chat_input.reasoning_mode == "off");
+        CHECK(req_a.value().reasoning_budget_tokens == 0);
+        auto res_a = sched.submit(std::move(req_a.value())).wait_for_result();
+        REQUIRE(res_a.ok());
+        CHECK(res_a.value().reasoning_content.empty());
+        CHECK(res_a.value().content == "clean anthropic");
+
+        sched.stop();
+    }
+
+    // 4. F-R2-SEH-01: MonitorStore HwProbeInFlightGuard resets hw_probe_in_flight_ if IHwProbe::probe() throws!
+    {
+        struct ThrowingOnceProbe final : public core::IHwProbe {
+            std::atomic<int> calls{0};
+            core::Result<core::HardwareSnapshot> probe(const core::IEnvProvider&) const override {
+                const int n = const_cast<ThrowingOnceProbe*>(this)->calls.fetch_add(1) + 1;
+                if (n == 1) {
+                    throw std::runtime_error("simulated transient probe exception");
+                }
+                core::HardwareSnapshot hw{};
+                hw.ram_total_mib = 32768u;
+                hw.ram_avail_mib = 20000u;
+                core::GpuDeviceInfo g{};
+                g.device_index   = 0;
+                g.name           = "Recovered GPU";
+                g.vram_total_mib = 16384u;
+                g.vram_used_mib  = 4096u;
+                g.vram_free_mib  = 12288u;
+                g.is_discrete    = true;
+                g.is_free        = true;
+                hw.gpus.push_back(g);
+                return hw;
+            }
+        } probe;
+
+        struct StepClock final : public core::IClock {
+            std::atomic<int64_t> epoch{1'772'000'000'000'000'000LL};
+            int64_t steady_ns() const override { return epoch.load(); }
+            int64_t system_epoch_ns() const override { return epoch.load(); }
+        } clk;
+
+        MonitorStoreConfig mcfg{};
+        mcfg.hw_probe = &probe;
+        mcfg.clock    = &clk;
+        MonitorStore store(mcfg);
+
+        ServerMetricsSnapshot ms{};
+        ms.model_loaded = true;
+        bool threw = false;
+        try {
+            (void)store.build_snapshot(ms, false);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+        // Advance past hardware_s poll interval and retry: must NOT stay wedged with hw_probe_in_flight_ == true!
+        clk.epoch.fetch_add(5'000'000'000LL);
+        const auto snap2 = store.build_snapshot(ms, false);
+        CHECK(probe.calls.load() == 2);
+        REQUIRE(snap2["metrics"]["memory"].contains("GPU0"));
+    }
+}

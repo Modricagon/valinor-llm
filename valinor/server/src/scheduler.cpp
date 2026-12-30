@@ -10,6 +10,16 @@
 #include <limits>
 #include <utility>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace valinor::server {
 
 namespace {
@@ -272,6 +282,20 @@ uint32_t compute_adaptive_draft_n_max(
         slot_cap = std::min<uint32_t>(base_n_max, curve.high_concurrency_max);
     }
     return std::min<uint32_t>(slot_cap, pressure_cap);
+}
+
+uint32_t compute_interleave_prefill_chunk(
+    uint32_t configured_chunk,
+    uint32_t decode_deadline_ms) noexcept {
+    const uint32_t base = (configured_chunk > 0u) ? configured_chunk : 128u;
+    if (decode_deadline_ms == 0u) {
+        return base;
+    }
+    // Scale prefill slice to stay inside decode_deadline_ms (~64 tok @ 50 ms, <= 128 tok max),
+    // snapped to a KV block multiple (16 tokens) for clean BM=64/128 tile alignment.
+    const uint64_t scaled  = (static_cast<uint64_t>(decode_deadline_ms) * 64ULL) / 50ULL;
+    const uint32_t snapped = static_cast<uint32_t>(std::clamp<uint64_t>(scaled & ~15ULL, 16ULL, 128ULL));
+    return std::min<uint32_t>(base, snapped);
 }
 
 size_t select_next_queued_job_index(
@@ -542,7 +566,7 @@ ServerScheduler::ServerScheduler(
       monitor_store_(monitor_store) {
     cfg_.num_slots = std::clamp<uint32_t>(cfg_.num_slots, 1u, engine::runtime::kMaxParallelSlots);
     if (cfg_.interleave_prefill_chunk == 0u) {
-        cfg_.interleave_prefill_chunk = 256u;
+        cfg_.interleave_prefill_chunk = 128u;
     }
 
     const uint32_t n_slots = cfg_.num_slots;
@@ -791,6 +815,15 @@ void ServerScheduler::enqueue_pending_idle_park(
     pending_idle_parks_.push_back(std::move(p));
 }
 
+int64_t ServerScheduler::next_idle_park_due_ns() const noexcept {
+    const int64_t delay_ns    = static_cast<int64_t>(cfg_.idle_park_delay_ms) * 1'000'000LL;
+    const int64_t idle_due_ns = last_activity_ns_ + delay_ns;
+    if (pending_idle_parks_.empty()) {
+        return idle_due_ns;
+    }
+    return std::max(pending_idle_parks_.front().ready_at_ns, idle_due_ns);
+}
+
 void ServerScheduler::flush_pending_idle_parks(bool force_all) {
     if (pending_idle_parks_.empty()) {
         return;
@@ -801,11 +834,11 @@ void ServerScheduler::flush_pending_idle_parks(bool force_all) {
     }
 
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
-    const int64_t now_ns   = now_steady_ns(clock_);
 
     while (!pending_idle_parks_.empty()) {
         if (!force_all) {
-            if (pending_idle_parks_.front().ready_at_ns > now_ns) {
+            const int64_t now_ns = now_steady_ns(clock_);
+            if (next_idle_park_due_ns() > now_ns) {
                 break;
             }
             bool incoming_work = false;
@@ -827,6 +860,14 @@ void ServerScheduler::flush_pending_idle_parks(bool force_all) {
             if (!cache_manager_->has_pinned_prefix(full_span)) {
                 if (auto snap = runner_->export_prefix_kv(0u, full_span); snap.ok()) {
                     cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
+                } else {
+                    (void)core::log_diag_warn(
+                        "server",
+                        "kv-cache",
+                        "Deferred pinned prefix KV export failed",
+                        "prefix_tokens=" + std::to_string(item.l_full) +
+                            " error=" + snap.status().to_string(),
+                        "Prefix remains tracked in metadata and will re-export on future promotion.");
                 }
             }
         } else if (!cache_manager_->has_exact_prefix(full_span)) {
@@ -852,17 +893,30 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
 
     // 1. Export & persist newly promoted learned system-prompt prefix (pinned = true) ONCE.
-    //    Prefix is already pinned in VRAM prefix_tree_; defer the ~183 MB D2H export until idle
-    //    (or shutdown/unload) so Turn 2 -> Turn 3 incurs ZERO worker-thread stall (CAT5-B1)!
+    //    On ALL_VRAM rigs, SWA tail is pinned in VRAM prefix_tree_ so we defer the ~183 MB D2H
+    //    export until true server idle (or clean unload/shutdown). On tight-KV DENSE_HOST_STREAM
+    //    rigs (overflow_ffn_layer_count > 0), SWA pin headroom is too small to pin the 2048-tok
+    //    SWA tail, so export immediately AFTER [DONE] while slot.seq_id's SWA blocks are still live!
     uint32_t promoted_tokens = 0u;
     if (slot.pending_learned_prefix_tokens >= kBs &&
         slot.pending_learned_prefix_tokens <= slot.prompt_tokens_vec.size()) {
         const std::span<const int32_t> pspan(
             slot.prompt_tokens_vec.data(), slot.pending_learned_prefix_tokens);
         if (!cache_manager_->has_pinned_prefix(pspan)) {
-            if (cfg_.idle_park_delay_ms == 0u) {
+            const bool immediate_pinned_export =
+                (cfg_.idle_park_delay_ms == 0u) ||
+                (runner_->telemetry().overflow_ffn_layer_count > 0u);
+            if (immediate_pinned_export) {
                 if (auto snap = runner_->export_prefix_kv(slot.seq_id, pspan); snap.ok()) {
                     cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
+                } else {
+                    (void)core::log_diag_warn(
+                        "server",
+                        "kv-cache",
+                        "Pinned prefix KV export failed on turn completion",
+                        "prefix_tokens=" + std::to_string(slot.pending_learned_prefix_tokens) +
+                            " error=" + snap.status().to_string(),
+                        "Prefix remains tracked in metadata and will retry on future promotion.");
                 }
             } else {
                 enqueue_pending_idle_park(
@@ -965,7 +1019,8 @@ void ServerScheduler::stop() {
     }
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
-        running_ = false;
+        running_        = false;
+        stop_requested_ = false;
     }
 }
 
@@ -994,16 +1049,20 @@ JobHandle ServerScheduler::submit(InferenceRequest req) {
 }
 
 core::Status ServerScheduler::enqueue_control_and_wait(std::shared_ptr<ControlOp> op) {
-    bool is_running = false;
+    bool run_inline = false;
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
-        is_running = running_ && !stop_requested_;
-        if (is_running) {
+        if (stop_requested_) {
+            return core::Status::Cancelled("scheduler shutting down");
+        }
+        if (running_) {
             control_queue_.push_back(op);
+        } else {
+            run_inline = true;
         }
     }
 
-    if (!is_running) {
+    if (run_inline) {
         execute_control(*op);
         return op->status;
     }
@@ -1335,6 +1394,11 @@ void ServerScheduler::fail_slot(SlotContext& slot, core::Status err) {
             fix);
     }
 
+    last_activity_ns_ = now_steady_ns(clock_);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        cached_last_activity_ns_ = last_activity_ns_;
+    }
     auto ch = slot.ch;
     park_slot_kv_on_finish(slot);
     reset_slot_idle(slot);
@@ -1701,7 +1765,11 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     const auto& req = job.req;
     std::vector<int32_t> prompt_tokens;
     if (req.is_chat) {
-        auto rendered = chat_template_.render(req.chat_input);
+        ChatTemplateInput tmpl_in = req.chat_input;
+        if (req.reasoning_budget_tokens == 0) {
+            tmpl_in.reasoning_mode = "off";
+        }
+        auto rendered = chat_template_.render(tmpl_in);
         if (!rendered.ok()) {
             (void)core::log_diag_warn(
                 "server",
@@ -2000,7 +2068,9 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         slot.req.is_chat &&
         (slot.effective_parser_fmt == ParserFormat::MuseAtem) &&
         chat_template_.is_muse_atem() &&
-        (slot.req.chat_input.reasoning_mode == "off" || slot.req.chat_input.reasoning_effort == "none");
+        (slot.req.chat_input.reasoning_mode == "off" ||
+         slot.req.chat_input.reasoning_effort == "none" ||
+         slot.req.reasoning_budget_tokens == 0);
     slot.skip_pre_ttft_header = prefilled_user_body;
 
     OutputParserConfig pcfg{};
@@ -3229,6 +3299,10 @@ void ServerScheduler::execute_control(ControlOp& op) {
 }
 
 void ServerScheduler::worker_loop() {
+#if defined(_WIN32)
+    ULONG stack_guarantee = 65536u;
+    (void)SetThreadStackGuarantee(&stack_guarantee);
+#endif
     while (true) {
         std::shared_ptr<ControlOp> ctrl;
         bool block_new_admissions = false;
@@ -3286,7 +3360,7 @@ void ServerScheduler::worker_loop() {
                     }
                     if (idle_park_armed) {
                         const int64_t now_ns = now_steady_ns(clock_);
-                        const int64_t rem_ns = std::max<int64_t>(0LL, pending_idle_parks_.front().ready_at_ns - now_ns);
+                        const int64_t rem_ns = std::max<int64_t>(0LL, next_idle_park_due_ns() - now_ns);
                         wait_ms = std::min<int64_t>(wait_ms, std::clamp<int64_t>((rem_ns + 999'999LL) / 1'000'000LL, 5LL, 100LL));
                     }
                     queue_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
@@ -3396,11 +3470,16 @@ void ServerScheduler::worker_loop() {
                 const uint32_t p_slot_id = prefill_indices[prefill_rr_cursor_ % prefill_indices.size()];
                 ++prefill_rr_cursor_;
                 const bool use_bounded_slice = has_decoding && (deadline_ms > 0u);
+                const uint32_t eff_slice = use_bounded_slice
+                                               ? compute_interleave_prefill_chunk(
+                                                     cfg_.interleave_prefill_chunk, deadline_ms)
+                                               : cfg_.interleave_prefill_chunk;
                 if (use_bounded_slice) {
                     std::lock_guard<std::mutex> lk(state_mu_);
                     ++prefill_interleaves_total_;
                 }
-                step_prefill_slot(slots_[p_slot_id], use_bounded_slice, cfg_.interleave_prefill_chunk);
+                step_prefill_slot(slots_[p_slot_id], use_bounded_slice, eff_slice);
+                last_activity_ns_ = now_steady_ns(clock_);
             }
         }
 
@@ -3426,6 +3505,7 @@ void ServerScheduler::worker_loop() {
             if (!active_decode.empty()) {
                 step_decode_slots(active_decode, rc, eff_n_max);
                 last_decode_tick_ns_ = now_steady_ns(clock_);
+                last_activity_ns_    = last_decode_tick_ns_;
                 refresh_cached_telemetry();
             }
         } else {

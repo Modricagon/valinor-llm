@@ -3147,7 +3147,7 @@ void valinor_append_native_launch_args(
             args.push_back("--reasoning-effort");
             args.push_back(c.reasoning_effort);
         }
-        if (c.reasoning_budget >= 0) {
+        if (c.reasoning_budget >= -1) {
             args.push_back("--reasoning-budget");
             args.push_back(std::to_string(c.reasoning_budget));
         }
@@ -3932,27 +3932,32 @@ json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_ca
             bool need_graph_reset         = false;
 
             if (launched_cfg_.env_disable_graphs != cfg_.env_disable_graphs) {
-                payload["no_graphs"] = (cfg_.env_disable_graphs == "1");
+                payload["no_graphs"] = (cfg_.env_disable_graphs == "1") ? json(true)
+                    : ((cfg_.env_disable_graphs == "0") ? json(false) : json(nullptr));
                 need_graph_reset     = true;
                 any_setting_sent     = true;
             }
             if (launched_cfg_.env_disable_fusion != cfg_.env_disable_fusion) {
-                payload["disable_fusion"] = (cfg_.env_disable_fusion == "1");
+                payload["disable_fusion"] = (cfg_.env_disable_fusion == "1") ? json(true)
+                    : ((cfg_.env_disable_fusion == "0") ? json(false) : json(nullptr));
                 need_graph_reset          = true;
                 any_setting_sent          = true;
             }
             if (launched_cfg_.env_dense_f16 != cfg_.env_dense_f16) {
-                payload["dense_f16"] = (cfg_.env_dense_f16 == "1");
+                payload["dense_f16"] = (cfg_.env_dense_f16 == "1") ? json(true)
+                    : ((cfg_.env_dense_f16 == "0") ? json(false) : json(nullptr));
                 need_graph_reset     = true;
                 any_setting_sent     = true;
             }
             if (launched_cfg_.env_wres_fuse != cfg_.env_wres_fuse) {
-                payload["wres_fuse"] = (cfg_.env_wres_fuse != "0");
+                payload["wres_fuse"] = (cfg_.env_wres_fuse == "1") ? json(true)
+                    : ((cfg_.env_wres_fuse == "0") ? json(false) : json(nullptr));
                 need_graph_reset     = true;
                 any_setting_sent     = true;
             }
             if (launched_cfg_.env_moe_shadow_patch != cfg_.env_moe_shadow_patch) {
-                payload["moe_shadow_patch"] = (cfg_.env_moe_shadow_patch == "1");
+                payload["moe_shadow_patch"] = (cfg_.env_moe_shadow_patch == "1") ? json(true)
+                    : ((cfg_.env_moe_shadow_patch == "0") ? json(false) : json(nullptr));
                 need_graph_reset            = true;
                 any_setting_sent            = true;
             }
@@ -3980,7 +3985,7 @@ json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_ca
                 }
             }
             if (launched_cfg_.reasoning_budget != cfg_.reasoning_budget) {
-                payload["reasoning_budget"] = (cfg_.reasoning_budget < 0) ? 0 : cfg_.reasoning_budget;
+                payload["reasoning_budget"] = std::max(-1, cfg_.reasoning_budget);
                 any_setting_sent            = true;
             }
             if (launched_cfg_.decode_deadline_ms != cfg_.decode_deadline_ms) {
@@ -4956,8 +4961,8 @@ bool ValinorLauncherCore::run_hot_reload_self_test(
     }
 
     // 3. Native hot-reload end-to-end over loopback HTTP:
-    //    Step A: reasoning_budget 4096 -> -1 (Unrestricted -> 0), env_disable_graphs -> "1",
-    //            samp_temp -> "0.35", loop_count -> 2
+    //    Step A: reasoning_budget 4096 -> -1 (Unrestricted stays -1, NEVER collapsed to 0!),
+    //            env_disable_graphs -> "1", samp_temp -> "0.35", loop_count -> 2
     reset_native_running(base);
     bool native_diff_ok = false;
     {
@@ -4981,12 +4986,74 @@ bool ValinorLauncherCore::run_hot_reload_self_test(
         if (r1.value("ok", false) && received_payloads.size() == idx_before + 1) {
             const json & p = received_payloads.back();
             step_a_ok = p.contains("reasoning_budget") && p["reasoning_budget"].is_number_integer() &&
-                        p["reasoning_budget"].get<int>() == 0 &&
+                        p["reasoning_budget"].get<int>() == -1 &&
                         p.value("no_graphs", false) &&
                         p.value("reset_graphs", false) &&
                         p.value("loop_count", 0) == 2 &&
                         std::fabs(p.value("default_temp", 0.0) - 0.35) < 1e-6;
         }
+    }
+
+    //    Step A2 (CAT4-R2-01 & CAT4-R2-04):
+    //      - reasoning_budget -1 -> 0 sends 0 (Immediate End, distinct from -1!),
+    //      - reasoning_budget 0 -> 64 sends 64 (capped),
+    //      - resetting env_disable_graphs "1" -> "auto" sends JSON null,
+    //      - CLI valinor_append_native_launch_args emits --reasoning-budget -1, 0, and 64 verbatim!
+    bool step_rb_ok = false;
+    {
+        {
+            std::lock_guard<std::mutex> lk(core.mu_);
+            core.cfg_.reasoning_budget   = 0;
+            core.cfg_.env_disable_graphs = "auto";
+        }
+        {
+            std::lock_guard<std::mutex> lk(payloads_mu);
+            idx_before = received_payloads.size();
+        }
+        const json r_zero = core.trigger_hot_reload(false, false);
+        bool zero_ok = false;
+        {
+            std::lock_guard<std::mutex> lk(payloads_mu);
+            if (r_zero.value("ok", false) && received_payloads.size() == idx_before + 1) {
+                const json & p = received_payloads.back();
+                zero_ok = p.contains("reasoning_budget") && p["reasoning_budget"].is_number_integer() &&
+                          p["reasoning_budget"].get<int>() == 0 &&
+                          p.contains("no_graphs") && p["no_graphs"].is_null();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(core.mu_);
+            core.cfg_.reasoning_budget = 64;
+        }
+        {
+            std::lock_guard<std::mutex> lk(payloads_mu);
+            idx_before = received_payloads.size();
+        }
+        const json r_cap = core.trigger_hot_reload(false, false);
+        bool cap_ok = false;
+        {
+            std::lock_guard<std::mutex> lk(payloads_mu);
+            if (r_cap.value("ok", false) && received_payloads.size() == idx_before + 1) {
+                const json & p = received_payloads.back();
+                cap_ok = p.contains("reasoning_budget") && p["reasoning_budget"].is_number_integer() &&
+                         p["reasoning_budget"].get<int>() == 64;
+            }
+        }
+        auto check_cli_rb = [&](int val, const char * expected) -> bool {
+            LauncherConfig tc = base;
+            tc.reasoning_budget = val;
+            std::vector<std::string> args;
+            std::vector<std::pair<std::string, std::string>> envs;
+            valinor_append_native_launch_args(tc, true, "", false, "", args, envs, /*dry_run=*/false);
+            for (size_t i = 0; i + 1 < args.size(); ++i) {
+                if (args[i] == "--reasoning-budget") {
+                    return args[i + 1] == expected;
+                }
+            }
+            return false;
+        };
+        step_rb_ok = zero_ok && cap_ok &&
+                     check_cli_rb(-1, "-1") && check_cli_rb(0, "0") && check_cli_rb(64, "64");
     }
 
     //    Step B: Draft n_max = 0 (Pause Draft) emits draft_n_max: 0 (NEVER clamped to 1!)
@@ -5030,7 +5097,7 @@ bool ValinorLauncherCore::run_hot_reload_self_test(
         core.has_launched_cfg_ = false;
     }
 
-    const bool ok = zero_diff_ok && native_parity_hot_ok && cold_guard_ok && native_diff_ok && classic_hot_ok && step_a_ok && step_b_ok && step_c_ok;
+    const bool ok = zero_diff_ok && native_parity_hot_ok && cold_guard_ok && native_diff_ok && classic_hot_ok && step_a_ok && step_rb_ok && step_b_ok && step_c_ok;
     report_out = ok ? "PASS"
         : ("FAIL(z=" + std::string(zero_diff_ok ? "1" : "0") +
            ",nhot=" + (native_parity_hot_ok ? "1" : "0") +
@@ -5038,6 +5105,7 @@ bool ValinorLauncherCore::run_hot_reload_self_test(
            ",ndiff=" + (native_diff_ok ? "1" : "0") +
            ",chot=" + (classic_hot_ok ? "1" : "0") +
            ",a=" + (step_a_ok ? "1" : "0") +
+           ",rb=" + (step_rb_ok ? "1" : "0") +
            ",b=" + (step_b_ok ? "1" : "0") +
            ",c=" + (step_c_ok ? "1" : "0") + ")");
     return ok;

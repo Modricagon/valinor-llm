@@ -809,7 +809,7 @@ TEST_CASE("WP1.8: StreamingOutputParser ATEM & <think> 1-byte-at-a-time streamin
         "<|start|>assistant to=user<|message|>It is sunny!<|eot|>";
 
     auto run_atem = [&](size_t step_size) {
-        StreamingOutputParser p(OutputParserConfig{ParserFormat::MuseAtem, 0u, true});
+        StreamingOutputParser p(OutputParserConfig{ParserFormat::MuseAtem, -1, true});
         std::string content;
         std::string reasoning;
         std::vector<ToolCallDelta> tools;
@@ -860,7 +860,7 @@ TEST_CASE("WP1.8: StreamingOutputParser ATEM & <think> 1-byte-at-a-time streamin
 
     // Plain fallback on non-ATEM text (e.g. Toy-Muse) + reasoning_budget_tokens enforcement
     {
-        StreamingOutputParser p(OutputParserConfig{ParserFormat::MuseAtem, 0u, true});
+        StreamingOutputParser p(OutputParserConfig{ParserFormat::MuseAtem, -1, true});
         std::string out;
         for (char ch : std::string("testing plain text")) {
             for (const auto& d : p.feed(std::string_view(&ch, 1u))) out += d.text;
@@ -869,7 +869,7 @@ TEST_CASE("WP1.8: StreamingOutputParser ATEM & <think> 1-byte-at-a-time streamin
         CHECK(out == "testing plain text");
     }
     {
-        StreamingOutputParser p(OutputParserConfig{ParserFormat::MuseAtem, 2u, true});
+        StreamingOutputParser p(OutputParserConfig{ParserFormat::MuseAtem, 2, true});
         (void)p.feed(" to=self<|message|>");
         CHECK(p.in_reasoning());
         CHECK_FALSE(p.note_token_generated());
@@ -884,7 +884,7 @@ TEST_CASE("WP1.8: StreamingOutputParser ATEM & <think> 1-byte-at-a-time streamin
     // Generic <think>...</think> + <tool_call>{...}</tool_call> 1-byte-at-a-time invariance
     const std::string think_stream =
         "<think>step 1</think>Hello <tool_call>{\"name\":\"search\",\"arguments\":{\"q\":\"rocm\"}}</tool_call> world!";
-    StreamingOutputParser gt(OutputParserConfig{ParserFormat::GenericThink, 0u, true});
+    StreamingOutputParser gt(OutputParserConfig{ParserFormat::GenericThink, -1, true});
     std::string gc, gr;
     std::vector<ToolCallDelta> gtools;
     for (char ch : think_stream) {
@@ -1148,7 +1148,7 @@ TEST_CASE("WP1.8: OpenAI, Anthropic, Responses & Control-Plane protocol formatte
         }, defaults, "muse-1.5");
         REQUIRE(r.ok());
         CHECK(r.value().has_ephemeral_cache_hint);
-        CHECK(r.value().reasoning_budget_tokens == 512u);
+        CHECK(r.value().reasoning_budget_tokens == 512);
         CHECK(r.value().chat_input.reasoning_effort == "medium");
         CHECK(r.value().chat_input.tools.size() == 1u);
         CHECK(r.value().stop_sequences.size() == 1u);
@@ -1660,7 +1660,7 @@ TEST_CASE("WP1.8 Zone 1: OutputParser exhaustive ATEM, GenericThink, Plain & XML
     // ATEM edge cases: commentary as reasoning, floats/exponents/invalid numbers, single quotes, stray tags,
     // oversized header, 64+ spaces, <|start|> mid-body, JSON {"name":...,"arguments":...}, finish in all states!
     {
-        StreamingOutputParser p(OutputParserConfig{ParserFormat::MuseAtem, 0u, false});
+        StreamingOutputParser p(OutputParserConfig{ParserFormat::MuseAtem, -1, false});
         const std::string s =
             "<|eom|> to=commentary<|message|>comm<|start|>assistant to=tool<|message|>"
             "<atem:function_calls><atem:invoke name='f'>"
@@ -1746,7 +1746,7 @@ TEST_CASE("WP1.8 Zone 1: OutputParser exhaustive ATEM, GenericThink, Plain & XML
     // GenericThink edge cases: nested function JSON, bad JSON tool fallback, missing name fallback,
     // finish() inside <think> and <tool_call>, and reasoning budget
     {
-        StreamingOutputParser g(OutputParserConfig{ParserFormat::GenericThink, 1u, true});
+        StreamingOutputParser g(OutputParserConfig{ParserFormat::GenericThink, 1, true});
         (void)g.feed("<think>a");
         CHECK(g.in_reasoning());
         CHECK(g.note_token_generated());
@@ -2662,7 +2662,7 @@ TEST_CASE("WP1.10B Zone 1: Tokenizer, ChatTemplate, OutputParser, ApiKeys & Reco
         CHECK(unescape_xml_entities("&#x1f600;&#x110000;&#x;&#9a;&#;&lt;&gt;&amp;&quot;&apos;") ==
               "\xF0\x9F\x98\x80&#x110000;&#x;&#9a;&#;<>&\"'");
 
-        StreamingOutputParser p_comm(OutputParserConfig{ParserFormat::MuseAtem, 0u, false});
+        StreamingOutputParser p_comm(OutputParserConfig{ParserFormat::MuseAtem, -1, false});
         (void)p_comm.feed(" to=commentary<|message|>thinking");
         CHECK(p_comm.in_reasoning());
 
@@ -2853,7 +2853,7 @@ TEST_CASE("Round 1 F2: Full Live /dev/reconfigure Hot-Reload Parity, ChatTemplat
         init.dev_reconfigure_enabled = true;
         store.reset(init);
 
-        // Reasoning fields + draft_n_max = 0 live pause + reasoning_budget = -1 -> 0 normalization
+        // Reasoning fields + draft_n_max = 0 live pause + signed reasoning_budget = -1 (unrestricted)
         auto r1 = store.apply_json({
             {"reasoning", "off"},
             {"reasoning_preserve", "off"},
@@ -2865,7 +2865,7 @@ TEST_CASE("Round 1 F2: Full Live /dev/reconfigure Hot-Reload Parity, ChatTemplat
         CHECK(store.snapshot().reasoning == "off");
         CHECK(store.snapshot().reasoning_preserve == "off");
         CHECK(store.snapshot().reasoning_effort == "none");
-        CHECK(store.snapshot().reasoning_budget == 0u);
+        CHECK(store.snapshot().reasoning_budget == -1);
         CHECK(store.snapshot().draft_n_max == 0u);
 
         // reasoning_effort = "minimal", "default" -> "high", "auto" -> "high"
@@ -2950,9 +2950,9 @@ TEST_CASE("Round 1 F2: Full Live /dev/reconfigure Hot-Reload Parity, ChatTemplat
         REQUIRE(r3.ok());
         const auto s3 = store.snapshot();
         CHECK(s3.default_temp == doctest::Approx(0.7f));
-        CHECK(s3.default_top_p == doctest::Approx(0.95f));
-        CHECK(s3.default_top_k == 0);
-        CHECK(s3.default_min_p == doctest::Approx(0.0f));
+        CHECK(s3.default_top_p == doctest::Approx(0.9f));
+        CHECK(s3.default_top_k == 40);
+        CHECK(s3.default_min_p == doctest::Approx(0.05f));
         CHECK(s3.default_repeat_penalty == doctest::Approx(1.0f));
         CHECK(s3.default_repeat_last_n == 64);
         CHECK(s3.default_presence_penalty == doctest::Approx(0.0f));
@@ -3161,5 +3161,191 @@ TEST_CASE("Round 1 F2: Full Live /dev/reconfigure Hot-Reload Parity, ChatTemplat
         CHECK(prom.find("valinor_cache_disk_pinned_writes_bytes_total 4096") != std::string::npos);
         CHECK(prom.find("valinor_cache_disk_unpinned_writes_bytes_total 512") != std::string::npos);
         CHECK(prom.find("valinor_cache_disk_writes_bytes_total 4608") != std::string::npos);
+    }
+}
+
+TEST_CASE("Round 2 CAT4-R2-01 / CAT4-R2-05 / CAT5-R2-H2: Signed reasoning_budget, Anthropic thinking.disabled & ATEM commentary") {
+    using namespace valinor::server;
+
+    // 1. RuntimeConfigStore: -1 (unrestricted) vs 0 (immediate end) vs 64 (cap) vs < -1 (rejected) + null resets
+    {
+        RuntimeConfigStore store;
+        RuntimeConfigSnapshot init{};
+        init.dev_reconfigure_enabled = true;
+        store.reset(init);
+        CHECK(store.snapshot().reasoning_budget == -1);
+        CHECK(store.to_json()["reasoning_budget"].get<int32_t>() == -1);
+
+        REQUIRE(store.apply_json({{"reasoning_budget", 0}}).ok());
+        CHECK(store.snapshot().reasoning_budget == 0);
+        CHECK(store.to_json()["reasoning_budget"].get<int32_t>() == 0);
+
+        REQUIRE(store.apply_json({{"reasoning_budget", 64}}).ok());
+        CHECK(store.snapshot().reasoning_budget == 64);
+        CHECK(store.to_json()["reasoning_budget"].get<int32_t>() == 64);
+
+        REQUIRE(store.apply_json({{"reasoning_budget", -1}}).ok());
+        CHECK(store.snapshot().reasoning_budget == -1);
+        CHECK(store.to_json()["reasoning_budget"].get<int32_t>() == -1);
+
+        REQUIRE(store.apply_json({{"reasoning_budget", 32}}).ok());
+        REQUIRE(store.apply_json({{"reasoning_budget", nullptr}}).ok());
+        CHECK(store.snapshot().reasoning_budget == -1);
+
+        CHECK_FALSE(store.apply_json({{"reasoning_budget", -2}}).ok());
+
+        // CAT4-R2-04: no_graphs null resets cleanly back to default (false)
+        REQUIRE(store.apply_json({{"no_graphs", true}}).ok());
+        CHECK(store.snapshot().no_graphs);
+        auto r_ng_null = store.apply_json({{"no_graphs", nullptr}});
+        REQUIRE(r_ng_null.ok());
+        CHECK(r_ng_null.value().graphs_toggled);
+        CHECK_FALSE(store.snapshot().no_graphs);
+    }
+
+    // 2. StreamingOutputParser: -1 unrestricted vs 0 immediate-end vs 64 cap
+    {
+        // -1 = unrestricted
+        StreamingOutputParser p_unlim(OutputParserConfig{ParserFormat::GenericThink, -1, true});
+        CHECK_FALSE(p_unlim.reasoning_budget_exceeded());
+        auto d_open = p_unlim.feed("<think>step ");
+        CHECK(p_unlim.in_reasoning());
+        for (int i = 0; i < 100; ++i) {
+            CHECK_FALSE(p_unlim.note_token_generated());
+        }
+        CHECK_FALSE(p_unlim.reasoning_budget_exceeded());
+        auto d_more = p_unlim.feed("more</think>final");
+        std::string r_txt, c_txt;
+        for (const auto& d : d_open) if (d.kind == DeltaKind::Reasoning) r_txt += d.text;
+        for (const auto& d : d_more) {
+            if (d.kind == DeltaKind::Reasoning) r_txt += d.text;
+            if (d.kind == DeltaKind::Content) c_txt += d.text;
+        }
+        CHECK(r_txt == "step more");
+        CHECK(c_txt == "final");
+
+        // 0 = immediate end (zero reasoning tokens emitted!)
+        StreamingOutputParser p_zero(OutputParserConfig{ParserFormat::GenericThink, 0, true});
+        CHECK(p_zero.reasoning_budget_exceeded());
+        auto dz = p_zero.feed("<think>hidden thought");
+        CHECK(p_zero.in_reasoning());
+        CHECK(p_zero.note_token_generated());
+        CHECK(p_zero.reasoning_tokens_used() == 0u);
+        auto dz2 = p_zero.feed(" more</think>visible answer");
+        auto dzf = p_zero.finish();
+        std::string zr, zc;
+        for (const auto& vec : {dz, dz2, dzf}) {
+            for (const auto& d : vec) {
+                if (d.kind == DeltaKind::Reasoning) zr += d.text;
+                if (d.kind == DeltaKind::Content) zc += d.text;
+            }
+        }
+        CHECK(zr.empty());
+        CHECK(zc == "visible answer");
+        p_zero.reset();
+        CHECK(p_zero.reasoning_budget_exceeded());
+
+        // 64 = exact token cap
+        StreamingOutputParser p_cap(OutputParserConfig{ParserFormat::MuseAtem, 64, true});
+        (void)p_cap.feed(" to=self<|message|>");
+        CHECK(p_cap.in_reasoning());
+        for (int i = 0; i < 63; ++i) {
+            CHECK_FALSE(p_cap.note_token_generated());
+        }
+        CHECK(p_cap.note_token_generated());
+        CHECK(p_cap.reasoning_budget_exceeded());
+        CHECK(p_cap.feed("suppressed").empty());
+    }
+
+    // 3. Protocol: OpenAI reasoning_budget (-1 vs 0 vs 64) & Anthropic thinking.disabled
+    {
+        RuntimeConfigSnapshot defs{};
+        CHECK(defs.reasoning_budget == -1);
+        CHECK(defs.default_top_p == doctest::Approx(0.9f));
+        CHECK(defs.default_top_k == 40);
+        CHECK(defs.default_min_p == doctest::Approx(0.05f));
+
+        auto r_unlim = parse_openai_chat_request({
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+            {"reasoning_budget", -1},
+        }, defs, "m");
+        REQUIRE(r_unlim.ok());
+        CHECK(r_unlim.value().reasoning_budget_tokens == -1);
+
+        auto r_zero = parse_openai_chat_request({
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+            {"reasoning_budget", 0},
+        }, defs, "m");
+        REQUIRE(r_zero.ok());
+        CHECK(r_zero.value().reasoning_budget_tokens == 0);
+
+        auto r_cap = parse_openai_chat_request({
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+            {"reasoning_budget", 64},
+        }, defs, "m");
+        REQUIRE(r_cap.ok());
+        CHECK(r_cap.value().reasoning_budget_tokens == 64);
+
+        auto r_anth_dis = parse_anthropic_messages_request({
+            {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+            {"thinking", {{"type", "disabled"}}},
+        }, defs, "m");
+        REQUIRE(r_anth_dis.ok());
+        CHECK(r_anth_dis.value().chat_input.reasoning_mode == "off");
+        CHECK(r_anth_dis.value().reasoning_budget_tokens == 0);
+    }
+
+    // 4. CAT5-R2-H2: OutputParser tags to=commentary deltas & ChatTemplate reconstructs to=commentary + to=user losslessly
+    {
+        StreamingOutputParser p(OutputParserConfig{ParserFormat::MuseAtem, -1, true});
+        auto ds = p.feed(
+            " to=self<|message|>plan<|eom|>"
+            "<|start|>assistant to=commentary<|message|>Checking files.<|eom|>"
+            "<|start|>assistant to=user<|message|>Done!<|eot|>");
+        auto df = p.finish();
+        ds.insert(ds.end(), df.begin(), df.end());
+        REQUIRE(ds.size() == 3u);
+        CHECK(ds[0].kind == DeltaKind::Reasoning);
+        CHECK_FALSE(ds[0].is_commentary);
+        CHECK(ds[1].kind == DeltaKind::Content);
+        CHECK(ds[1].is_commentary);
+        CHECK(ds[1].text == "Checking files.");
+        CHECK(ds[2].kind == DeltaKind::Content);
+        CHECK_FALSE(ds[2].is_commentary);
+        CHECK(ds[2].text == "Done!");
+
+        const std::string atem_tmpl =
+            "{%- for m in messages %}"
+            "{%- if m.role == 'assistant' %}"
+            "{%- if m.reasoning_content is defined and m.reasoning_content %}"
+            "<|start|>assistant to=self<|message|>{{ m.reasoning_content }}<|eom|>"
+            "{%- endif %}"
+            "{%- set rec = m.recipient if m.recipient is defined else 'user' %}"
+            "<|start|>assistant to={{ rec }}<|message|>{{ m.content }}"
+            "{{ '<|eot|>' if rec == 'user' else '<|eom|>' }}"
+            "{%- else %}"
+            "<|start|>{{ m.role }}<|message|>{{ m.content }}<|eot|>"
+            "{%- endif %}"
+            "{%- endfor %}";
+        auto eng = ChatTemplateEngine::create(atem_tmpl, "", "");
+        REQUIRE(eng.ok());
+        ChatTemplateInput ci{};
+        ci.add_generation_prompt = false;
+        ci.messages = nlohmann::ordered_json::array({
+            {{"role", "user"}, {"content", "check"}},
+            {{"role", "assistant"}, {"reasoning_content", "plan"}, {"commentary", "Checking files."}, {"content", "Done!"}},
+            {{"role", "assistant"}, {"reasoning", "alt-plan"}, {"commentary", "Alt check."}, {"content", nlohmann::ordered_json::array({{{"type", "text"}, {"text", "Alt done!"}}})}},
+            {{"role", "assistant"}, {"commentary", "Only commentary."}, {"content", ""}},
+        });
+        auto rendered = eng.value().render(ci);
+        REQUIRE(rendered.ok());
+        CHECK(rendered.value().find(
+            "<|start|>assistant to=self<|message|>plan<|eom|>"
+            "<|start|>assistant to=commentary<|message|>Checking files.<|eom|>"
+            "<|start|>assistant to=user<|message|>Done!<|eot|>") != std::string::npos);
+        CHECK(rendered.value().find(
+            "<|start|>assistant to=commentary<|message|>Alt check.<|eom|>") != std::string::npos);
+        CHECK(rendered.value().find(
+            "<|start|>assistant to=commentary<|message|>Only commentary.<|eom|>") != std::string::npos);
     }
 }

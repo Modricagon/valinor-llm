@@ -1029,17 +1029,59 @@ class TestCheckRooflineGateHardening(unittest.TestCase):
         """Verify all 4 static hardening root flags execute real scripts and catch violations."""
         valinor_root = SCRIPTS_DIR.parent
         repo_root = valinor_root.parent
-
-        # Positive PASS on live repo/valinor tree for all 4 static audits
-        rc_all, _, _ = self._run_cli(
-            [
-                "--quant-parity-root", str(valinor_root),
-                "--ecosystem-sync-root", str(repo_root),
-                "--error-logging-root", str(valinor_root),
-                "--cpu-portability-root", str(valinor_root),
-            ]
+        has_monorepo = (
+            (repo_root / "tools" / "valinor-launcher" / "launcher-core.cpp").is_file()
+            and (repo_root / "scripts" / "package-linux.sh").is_file()
         )
+
+        # Positive PASS on live tree (guards parent-monorepo ecosystem sync when standalone /valinor/)
+        cli_args = [
+            "--quant-parity-root", str(valinor_root),
+            "--error-logging-root", str(valinor_root),
+            "--cpu-portability-root", str(valinor_root),
+        ]
+        if has_monorepo:
+            cli_args.extend(["--ecosystem-sync-root", str(repo_root)])
+        rc_all, _, _ = self._run_cli(cli_args)
         self.assertEqual(rc_all, 0)
+
+        # CAT5-R2-H1(d): Verify muse-g1d compares cold Phase 1 TTFT against cold G1C baseline
+        # (187.11 ms Linux 1x / 110.79 ms Linux 2x) while still enforcing warm probe ratchet
+        # (100.32 / 65.13 ms) whenever --ttft-probe-json is supplied!
+        with tempfile.TemporaryDirectory() as td_ttft:
+            pt = pathlib.Path(td_ttft)
+            t2_l2_cold = pt / "t2_l2_cold.json"
+            _make_synthetic_dev_proxy_json(
+                t2_l2_cold,
+                decode_tps=310.0,
+                step_ms=19.8,
+                ttft_ms=111.5,  # within +2% of 110.79 ms cold baseline (would fail 65.13 ms warm!)
+                prefill_by_depth={1656: 2450.0, 6024: 2410.0, 11984: 2355.0, 23648: 2275.0},
+                wddm_spill_mib=None,
+                concurrency_n=8,
+                concurrency_agg_tps=372.0,
+                world_size=2,
+            )
+            rc_cold_ok, rep_cold_ok = crg.run_gate(
+                {"preset": "muse-g1d", "dev_proxy": True, "bb_linux_2x": str(t2_l2_cold)}
+            )
+            self.assertEqual(
+                rc_cold_ok,
+                0,
+                f"muse-g1d cold TTFT regression: {[c for c in rep_cold_ok['checks'] if not c['passed']]}",
+            )
+            probe_bad = pt / "probe_bad.json"
+            probe_bad.write_text(json.dumps({"linux_2x": {"ttft_p50_ms": 72.0}}), encoding="utf-8")
+            rc_warm_fail, rep_warm_fail = crg.run_gate(
+                {
+                    "preset": "muse-g1d",
+                    "dev_proxy": True,
+                    "bb_linux_2x": str(t2_l2_cold),
+                    "ttft_probe_json": str(probe_bad),
+                }
+            )
+            self.assertEqual(rc_warm_fail, 1)
+            self.assertIn("self.linux_2x.ttft_ms", {c["name"] for c in rep_warm_fail["checks"] if not c["passed"]})
 
         # Negative FAIL on injected error-logging & CPU portability violations in a temp fixture
         with tempfile.TemporaryDirectory() as td:

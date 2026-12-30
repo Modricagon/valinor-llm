@@ -293,6 +293,8 @@ if ($LlvmObjdump -and (Test-Path $LlvmObjdump)) {
         $requirePat = $null
         $requireDesc = $null
         switch ($bin.Name) {
+            "valinor-server.exe"         { $banPat = $PatAvxComp;    $tierDesc = "baseline x86-64 Valinor Native server (no AVX/AVX2/AVX-512/VNNI/AMX compute)" }
+            "valinor-engine.exe"         { $banPat = $PatAvxComp;    $tierDesc = "baseline x86-64 Valinor Native engine (no AVX/AVX2/AVX-512/VNNI/AMX compute)" }
             "ggml-cpu.dll"               { $banPat = $PatAvxComp;    $tierDesc = "baseline x86-64 dispatcher (no AVX/AVX2/AVX-512/VNNI/AMX compute)" }
             "ggml-cpu-sse42.dll"         { $banPat = $PatAvxComp;    $tierDesc = "SSE4.2 variant (no AVX/AVX2/AVX-512/VNNI/AMX compute)" }
             "ggml-cpu-haswell.dll"       { $banPat = $PatNoV3Plus;   $tierDesc = "Haswell/Zen1-3 AVX2 variant"; $requirePat = '\bymm([0-9]|1[0-5])\b'; $requireDesc = "AVX2 ymm0-15" }

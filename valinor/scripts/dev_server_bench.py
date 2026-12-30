@@ -2374,6 +2374,8 @@ def run_phase0_preflight(
             eff_ctx_flag = int(max_ctx_override) if int(max_ctx_override or 0) > 0 else int(max_model_len or 0)
             if eff_ctx_flag > 0:
                 cmd.extend(["-c", str(eff_ctx_flag)])
+            if slot_count > 1:
+                cmd.extend(["--parallel", str(slot_count)])
             if kv_k_override:
                 cmd.extend(["--kv-k", kv_k_override])
             if kv_v_override:
@@ -2857,7 +2859,7 @@ def run_phase3_concurrency(
                 "ttft_p50_ms": None,
                 "records": [],
             }, []
-        n_streams = detected_slots
+        n_streams = min(8, detected_slots)
     else:
         n_streams = max(1, int(concurrency_spec))
         if detected_slots > 0 and n_streams > detected_slots:
@@ -2897,7 +2899,7 @@ def run_phase3_concurrency(
             model=model,
             nonce=nonce,
             user_text=prompt,
-            max_tokens=64,
+            max_tokens=256,
             temperature=temperature,
             seed=seed + idx,
         )
@@ -3126,15 +3128,22 @@ def run_phase4a_hermes_cache(
 
     for turn_num, user_content, max_tok, is_short_warm in turn_prompts:
         messages.append({"role": "user", "content": user_content})
+        # CAT5-R2-H2: Turns 1..5 are fed back into subsequent turns' chat history, so use
+        # greedy temperature=0.0 to avoid artificial stochastic BPE non-canonical split gaps.
+        # Turn 6 (final turn, not fed back) + SWA branch probes 3a/3b/3c run at real-world
+        # temperature=0.7, top_p=0.95 to validate non-greedy speculative acceptance sanity!
+        is_final_turn = (turn_num == len(turn_prompts))
+        turn_temp = 0.7 if is_final_turn else 0.0
         payload: Dict[str, Any] = {
             "model": model,
             "messages": [dict(m) for m in messages],
-            "temperature": 0.7,
-            "top_p": 0.95,
+            "temperature": turn_temp,
             "seed": int(seed + 100 + turn_num),
             "stream": True,
             "cache_prompt": True,
         }
+        if turn_temp > 0.0:
+            payload["top_p"] = 0.95
         if max_tok is not None:
             payload["max_tokens"] = int(max_tok)
 
@@ -3199,6 +3208,7 @@ def run_phase4a_hermes_cache(
             {
                 "turn": turn_num,
                 "is_short_warm": is_short_warm,
+                "temperature": turn_temp,
                 "max_tokens_omitted": max_tok is None,
                 "ok": bool(rec["ok"]),
                 "http_status": int(rec["http_status"]),
@@ -3477,7 +3487,7 @@ def run_phase4a_hermes_cache(
     if not inv2_ok:
         errors.append(f"Phase 4A zero_ssd_write_storm failed: {'; '.join(ssd_failures)}")
 
-    # Invariant 3: Zero unnecessary RAM->VRAM re-uploads & warm Turn 2+ TTFT < 250 ms
+    # Invariant 3: Zero unnecessary RAM->VRAM re-uploads & warm Turn 2+ TTFT < 150 ms
     b_ram = before_counters.get("cache_ram_hits_total")
     a_ram = after_chat_counters.get("cache_ram_hits_total")
     ram_hits_delta = max(0, int(a_ram) - int(b_ram)) if (b_ram is not None and a_ram is not None) else 0
@@ -3593,7 +3603,14 @@ def run_phase4a_hermes_cache(
         errors.append(f"Phase 4A no_learned_prefixes_stall failed: {'; '.join(lp_failures)}")
 
     # Invariant 5: Real-world temp=0.7 acceptance sanity (>= 2.0 when drafter active)
-    tpu_vals = [float(t["tokens_per_update"]) for t in turns if t["ok"] and float(t.get("tokens_per_update") or 0.0) > 0.0]
+    # Measured strictly on temperature > 0.0 chat turns (Turn 6) so greedy turns never mask collapse!
+    tpu_vals = [
+        float(t["tokens_per_update"])
+        for t in turns
+        if t["ok"] and float(t.get("temperature") or 0.0) > 0.0 and float(t.get("tokens_per_update") or 0.0) > 0.0
+    ]
+    if not tpu_vals:
+        tpu_vals = [float(t["tokens_per_update"]) for t in turns if t["ok"] and float(t.get("tokens_per_update") or 0.0) > 0.0]
     temp07_tpu = round(statistics.median(tpu_vals), 4) if tpu_vals else 0.0
     drafter_active = (active_draft_n_max > 0) or (greedy_tokens_per_update > 1.3)
     ratio_vs_greedy = (
@@ -4347,13 +4364,23 @@ def format_terminal_summary(report: Dict[str, Any]) -> str:
 
     if p3.get("skipped"):
         lines.append(f"  Concurrency (Phase 3): SKIPPED ({p3.get('reason', '')})")
-    else:
-        ps = p3.get("per_stream_decode_tps", {})
+    elif p3.get("aggregate_decode_tps") is None or not p3.get("passed", True):
+        err_txt = p3.get("error") or p3.get("reason") or "failed"
         lines.append(
-            f"  Concurrency (Phase 3, {p3['elapsed_s']:.1f}s, N={p3['concurrency']}): "
-            f"agg={p3['aggregate_decode_tps']:.1f} t/s | "
+            f"  Concurrency (Phase 3, {p3.get('elapsed_s', 0.0):.1f}s, N={p3.get('concurrency', 0)}): "
+            f"FAIL ({err_txt})"
+        )
+    else:
+        ps = p3.get("per_stream_decode_tps") or {}
+        agg_v = p3.get("aggregate_decode_tps")
+        p99_v = p3.get("update_p99_ms")
+        agg_str = f"{agg_v:.1f} t/s" if agg_v is not None else "n/a"
+        p99_str = f"{p99_v:.2f} ms" if p99_v is not None else "n/a"
+        lines.append(
+            f"  Concurrency (Phase 3, {p3.get('elapsed_s', 0.0):.1f}s, N={p3.get('concurrency', 0)}): "
+            f"agg={agg_str} | "
             f"stream min/med/max={ps.get('min', 0.0):.1f}/{ps.get('median', 0.0):.1f}/{ps.get('max', 0.0):.1f} t/s | "
-            f"upd_p99={p3.get('update_p99_ms', 0.0):.2f} ms"
+            f"upd_p99={p99_str}"
         )
 
     if p4.get("skipped"):
@@ -4451,7 +4478,11 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
                 f"| Cold Prefill `{entry['label']}` (`~{int(round(entry.get('prompt_tokens_median', 0)))}` tok) | `{entry.get('pp_tps_median', 0.0):.2f} tok/s` |"
             )
     if not p3.get("skipped"):
-        md.append(f"| Concurrency (`N={p3['concurrency']}`) Aggregate Decode | `{p3['aggregate_decode_tps']:.2f} tok/s` |")
+        agg_v = p3.get("aggregate_decode_tps")
+        if agg_v is not None:
+            md.append(f"| Concurrency (`N={p3['concurrency']}`) Aggregate Decode | `{agg_v:.2f} tok/s` |")
+        else:
+            md.append(f"| Concurrency (`N={p3['concurrency']}`) Aggregate Decode | `FAIL ({p3.get('error', 'n/a')})` |")
     if vram.get("wddm_shared_spill_mib") is not None:
         md.append(f"| WDDM Shared Spill | `{vram['wddm_shared_spill_mib']:.3f} MiB` |")
     if isinstance(p0_drift, dict) and not p0_drift.get("skipped", True):
@@ -4557,7 +4588,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--prefill-runs", type=int, default=2, help="Measured cold runs per prefill depth (default: 2)")
     p.add_argument("--prefill-warmup", type=int, default=1, help="Warmup runs at first prefill depth (default: 1)")
 
-    p.add_argument("--concurrency", default="8", help="Phase 3 concurrent stream count or 'auto' (default: 8)")
+    p.add_argument("--concurrency", default="auto", help="Phase 3 concurrent stream count or 'auto' (default: auto = min(8, detected_slots))")
     p.add_argument("--no-concurrency", action="store_true", help="Skip Phase 3 concurrency burst")
     p.add_argument("--no-phase4", action="store_true", help="Skip Phase 4 (4A/4B/4C) cache, long-ctx & telemetry guards")
     p.add_argument("--phase4-prefix-tokens", type=int, default=6000, help="Phase 4A shared prefix token target (default: 6000)")

@@ -1,6 +1,7 @@
 #include "valinor/server/reconfigure.hpp"
 
 #include <cmath>
+#include <limits>
 #include <mutex>
 
 namespace valinor::server {
@@ -226,10 +227,13 @@ core::Result<ReconfigureActions> RuntimeConfigStore::apply_json(const nlohmann::
     };
 
     if (body.contains("no_graphs")) {
-        if (!body["no_graphs"].is_boolean()) {
-            return core::Status::Error(core::ErrorCode::InvalidArgument, "no_graphs must be boolean");
+        bool v = defaults.no_graphs;
+        if (!body["no_graphs"].is_null()) {
+            if (!body["no_graphs"].is_boolean()) {
+                return core::Status::Error(core::ErrorCode::InvalidArgument, "no_graphs must be boolean");
+            }
+            v = body["no_graphs"].get<bool>();
         }
-        const bool v = body["no_graphs"].get<bool>();
         if (v != next.no_graphs) {
             act.graphs_toggled = true;
             next.no_graphs     = v;
@@ -283,11 +287,14 @@ core::Result<ReconfigureActions> RuntimeConfigStore::apply_json(const nlohmann::
     if (body.contains("reasoning_budget")) {
         if (body["reasoning_budget"].is_null()) {
             next.reasoning_budget = defaults.reasoning_budget;
-        } else if (!body["reasoning_budget"].is_number_integer() || body["reasoning_budget"].get<int64_t>() < -1) {
+        } else if (!body["reasoning_budget"].is_number_integer()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "reasoning_budget must be >= -1 integer");
         } else {
             const int64_t rb = body["reasoning_budget"].get<int64_t>();
-            next.reasoning_budget = (rb <= 0) ? 0u : static_cast<uint32_t>(rb);
+            if (rb < -1 || rb > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+                return core::Status::Error(core::ErrorCode::InvalidArgument, "reasoning_budget must be >= -1 integer");
+            }
+            next.reasoning_budget = static_cast<int32_t>(rb);
         }
     }
 

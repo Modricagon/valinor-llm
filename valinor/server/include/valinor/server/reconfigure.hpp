@@ -25,11 +25,11 @@ struct RuntimeConfigSnapshot {
     std::string reasoning                 = "auto"; // "auto" | "on" | "off"
     std::string reasoning_preserve        = "auto"; // "auto" | "on" | "off"
     std::string reasoning_effort          = "high"; // "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
-    uint32_t    reasoning_budget          = 0u;     // 0 (or -1 normalized) = unrestricted
+    int32_t     reasoning_budget          = -1;     // -1 = unrestricted, 0 = immediate end, > 0 = max thinking tokens
     float       default_temp              = 0.7f;
-    float       default_top_p             = 0.95f;
-    int32_t     default_top_k             = 0;
-    float       default_min_p             = 0.0f;
+    float       default_top_p             = 0.9f;
+    int32_t     default_top_k             = 40;
+    float       default_min_p             = 0.05f;
     float       default_repeat_penalty    = 1.0f;
     int32_t     default_repeat_last_n     = 64;
     float       default_presence_penalty  = 0.0f;

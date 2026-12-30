@@ -271,7 +271,8 @@ std::string unescape_xml_entities(std::string_view input) {
 }
 
 StreamingOutputParser::StreamingOutputParser(OutputParserConfig cfg) noexcept
-    : cfg_(cfg) {
+    : cfg_(cfg),
+      reasoning_budget_exceeded_(cfg.reasoning_budget_tokens == 0) {
     if (cfg_.format == ParserFormat::MuseAtem && cfg_.start_in_user_body) {
         atem_state_     = AtemState::InBody;
         atem_recipient_ = AtemRecipient::User;
@@ -291,7 +292,7 @@ void StreamingOutputParser::reset() noexcept {
     think_tool_body_.clear();
     next_tool_call_index_      = 0u;
     reasoning_tokens_used_     = 0u;
-    reasoning_budget_exceeded_ = false;
+    reasoning_budget_exceeded_ = (cfg_.reasoning_budget_tokens == 0);
 }
 
 bool StreamingOutputParser::in_reasoning() const noexcept {
@@ -312,8 +313,13 @@ bool StreamingOutputParser::note_token_generated() noexcept {
     if (!in_reasoning()) {
         return false;
     }
+    if (cfg_.reasoning_budget_tokens == 0) {
+        reasoning_budget_exceeded_ = true;
+        return true;
+    }
     ++reasoning_tokens_used_;
-    if (cfg_.reasoning_budget_tokens > 0u && reasoning_tokens_used_ >= cfg_.reasoning_budget_tokens) {
+    if (cfg_.reasoning_budget_tokens > 0 &&
+        reasoning_tokens_used_ >= static_cast<uint32_t>(cfg_.reasoning_budget_tokens)) {
         reasoning_budget_exceeded_ = true;
         return true;
     }
@@ -323,20 +329,22 @@ bool StreamingOutputParser::note_token_generated() noexcept {
 void StreamingOutputParser::emit_text(
     DeltaKind kind,
     std::string_view text,
-    std::vector<OutputDelta>& out) {
+    std::vector<OutputDelta>& out,
+    bool is_commentary) {
     if (text.empty()) {
         return;
     }
     if (kind == DeltaKind::Reasoning && reasoning_budget_exceeded_) {
         return;
     }
-    if (!out.empty() && out.back().kind == kind) {
+    if (!out.empty() && out.back().kind == kind && out.back().is_commentary == is_commentary) {
         out.back().text.append(text);
         return;
     }
     OutputDelta d{};
-    d.kind = kind;
-    d.text = std::string(text);
+    d.kind          = kind;
+    d.is_commentary = is_commentary;
+    d.text          = std::string(text);
     out.push_back(std::move(d));
 }
 
@@ -588,7 +596,8 @@ void StreamingOutputParser::feed_muse_atem(std::string_view chunk, std::vector<O
                     emit_text(
                         cfg_.emit_commentary_as_content ? DeltaKind::Content : DeltaKind::Reasoning,
                         span,
-                        out);
+                        out,
+                        /*is_commentary=*/true);
                     break;
                 case AtemRecipient::User:
                     emit_text(DeltaKind::Content, span, out);
@@ -651,7 +660,8 @@ void StreamingOutputParser::finish_muse_atem(std::vector<OutputDelta>& out) {
                     emit_text(
                         cfg_.emit_commentary_as_content ? DeltaKind::Content : DeltaKind::Reasoning,
                         atem_buf_,
-                        out);
+                        out,
+                        /*is_commentary=*/true);
                     break;
                 case AtemRecipient::User:
                     emit_text(DeltaKind::Content, atem_buf_, out);

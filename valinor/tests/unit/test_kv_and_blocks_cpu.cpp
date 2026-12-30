@@ -2054,3 +2054,83 @@ TEST_CASE("Regression: RadixPrefixTree 20,000-block deep chain uses O(1) stack o
 
     CHECK(mgr.check_invariants());
 }
+
+TEST_CASE("Regression F-R2-KV-01 / CAT5-R2-B2: RadixPrefixTree backtracks to longest live SWA ancestor") {
+    // Reproduces win_tier2_ora Turn 5: a 6,160-token (385-block) pinned system prompt lives in
+    // VRAM (full blocks [0..384] + pinned SWA tail [257..384]), followed by a deeper Turn 4
+    // continuation up to 12,352 tokens (772 blocks) whose SWA ring wraps and recycles unpinned
+    // intermediate SWA blocks [385..513]. When Turn 5 diverges at block 600 (9,600 tokens),
+    // BOTH peek_prefix_match_tokens() and match_prefix() MUST backtrack in O(L) to the live
+    // 6,160-token pinned ancestor instead of collapsing to 0 tokens / triggering a false RAM hit!
+    constexpr uint32_t kBs            = valinor::engine::kernels::kKvBlockSize;
+    constexpr uint32_t kSysBlocks     = 385u; // 6,160 tokens
+    constexpr uint32_t kTurn4Blocks   = 772u; // 12,352 tokens
+    constexpr uint32_t kTurn5DivBlks  = 600u; // 9,600 tokens
+    constexpr uint32_t kSwaWinToks    = 2048u;
+    constexpr uint32_t kSwaTailBlocks = kSwaWinToks / kBs; // 128 blocks
+
+    PagedKvConfig cfg{};
+    cfg.n_layers              = 2u;
+    cfg.n_head_kv             = 2u;
+    cfg.head_dim              = 64u;
+    cfg.k_dtype               = valinor::engine::kernels::KvDtype::F16;
+    cfg.v_dtype               = valinor::engine::kernels::KvDtype::F16;
+    cfg.total_full_blocks     = 900u;
+    cfg.total_swa_blocks      = 516u; // 2x ring (258) -> room for 128 pinned SWA + 258 active ring
+    cfg.swa_window            = kSwaWinToks;
+    cfg.swa_extra_ring_blocks = 128u; // ring = 130 + 128 = 258 blocks
+    cfg.layer_is_swa          = {false, true};
+
+    auto mgr_res = PagedKvManager::create(cfg);
+    REQUIRE(mgr_res.ok());
+    auto& mgr = mgr_res.value();
+    RadixPrefixTree tree(&mgr);
+
+    // 1. Insert & pin 6,160-token system prompt (blocks [0..384], SWA tail [257..384])
+    const auto full_t4 = make_seq_tokens(10000, kTurn4Blocks * kBs);
+    const std::span<const int32_t> sys_span(full_t4.data(), kSysBlocks * kBs);
+    auto a_sys = mgr.allocate_slots(1u, static_cast<uint32_t>(sys_span.size()));
+    REQUIRE(a_sys.ok());
+    REQUIRE(tree.insert_prefix(sys_span, a_sys.value().full_block_table, a_sys.value().swa_block_table).ok());
+    REQUIRE(tree.pin_prefix(sys_span).ok());
+    REQUIRE(mgr.free_seq(1u).ok());
+    CHECK(tree.peek_prefix_match_tokens(sys_span) == kSysBlocks * kBs);
+
+    // 2. Extend seq 2 from the pinned 6,160-token prefix all the way to 12,352 tokens (772 blocks).
+    //    Ring size is 258 blocks, so advancing to block 772 naturally wraps and recycles unpinned
+    //    intermediate SWA blocks [385..513] while pinned SWA blocks [257..384] remain protected!
+    auto m_sys = tree.match_prefix(sys_span);
+    REQUIRE(m_sys.matched_tokens == kSysBlocks * kBs);
+    REQUIRE(m_sys.swa_tail_valid);
+    REQUIRE(mgr.attach_prefix(2u, m_sys.matched_tokens, m_sys.full_block_ids, m_sys.swa_block_ids, m_sys.swa_start_logical_blk).ok());
+    auto a_t4 = mgr.allocate_slots(2u, (kTurn4Blocks - kSysBlocks) * kBs);
+    REQUIRE(a_t4.ok());
+    REQUIRE(tree.insert_prefix(full_t4, a_t4.value().full_block_table, a_t4.value().swa_block_table).ok());
+    REQUIRE(mgr.free_seq(2u).ok());
+
+    // 3. Turn 5 prompt shares 600 blocks (9,600 tokens) with Turn 4, then diverges!
+    //    At block 600, SWA tail [472..599] includes stale/unmapped blocks [472..513],
+    //    so BOTH peek and match MUST backtrack cleanly to the pinned 6,160-token ancestor!
+    std::vector<int32_t> turn5(full_t4.begin(), full_t4.begin() + static_cast<std::ptrdiff_t>(kTurn5DivBlks * kBs));
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        turn5.push_back(900000 + static_cast<int32_t>(i));
+    }
+
+    const uint32_t peeked = tree.peek_prefix_match_tokens(turn5);
+    CHECK(peeked == kSysBlocks * kBs);
+
+    auto m5 = tree.match_prefix(turn5);
+    CHECK(m5.matched_tokens == kSysBlocks * kBs);
+    CHECK(m5.swa_tail_valid);
+    CHECK(m5.full_block_ids.size() == kSysBlocks);
+    CHECK(m5.swa_start_logical_blk == kSysBlocks - kSwaTailBlocks);
+    CHECK(m5.swa_block_ids.size() == kSwaTailBlocks);
+    CHECK(m5.swa_recompute_start == kSysBlocks * kBs);
+
+    // 4. Full Turn 4 continuation itself STILL matches all 12,352 tokens (its SWA tail [644..771] is live!)
+    CHECK(tree.peek_prefix_match_tokens(full_t4) == kTurn4Blocks * kBs);
+    auto m4 = tree.match_prefix(full_t4);
+    CHECK(m4.matched_tokens == kTurn4Blocks * kBs);
+    CHECK(m4.swa_tail_valid);
+    CHECK(mgr.check_invariants());
+}

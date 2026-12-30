@@ -271,12 +271,15 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             },
         },
         # Ratcheted Self-Baseline high-water marks locked at Gate G1C (54bed5674)
+        # Note (CAT5-R2-H1(d)): ttft_ms holds G1C BetterBench cold (~215-tok) TTFT;
+        # ttft_warm_probe_ms holds G1C warm-template (cached=144) Autopilot probe TTFT.
         "self_baseline": {
             "linux_1x": {
                 "decode_tps": 203.16,
                 "p50_ms": 29.73,
                 "p99_ms": 31.49,
-                "ttft_ms": 100.32,
+                "ttft_ms": 187.11,
+                "ttft_warm_probe_ms": 100.32,
                 "prefill_2k": 1433.36,
                 "prefill_8k": 1396.53,
                 "prefill_16k": 1372.41,
@@ -286,7 +289,8 @@ PRESETS: Dict[str, Dict[str, Any]] = {
                 "decode_tps": 300.21,
                 "p50_ms": 19.97,
                 "p99_ms": 21.28,
-                "ttft_ms": 65.13,
+                "ttft_ms": 110.79,
+                "ttft_warm_probe_ms": 65.13,
                 "prefill_2k": 2446.80,
                 "prefill_8k": 2401.20,
                 "prefill_16k": 2350.20,
@@ -3633,11 +3637,31 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
                     )
                 )
             if mkey in self_base.get(topo_key, {}):
+                self_ref = float(self_base[topo_key][mkey])
+                if mkey == "ttft_ms" and topo_key in ttft_probes and "ttft_warm_probe_ms" in self_base.get(topo_key, {}):
+                    self_ref = float(self_base[topo_key]["ttft_warm_probe_ms"])
                 checks.append(
                     evaluate_metric_comparison(
-                        cell_id, mkey, val, float(self_base[topo_key][mkey]), self_tol, "self", waivers
+                        cell_id, mkey, val, self_ref, self_tol, "self", waivers
                     )
                 )
+                if (
+                    mkey == "ttft_ms"
+                    and topo_key in ttft_probes
+                    and "ttft_warm_probe_ms" in self_base.get(topo_key, {})
+                    and metrics.get("ttft_cold_ms") is not None
+                ):
+                    checks.append(
+                        evaluate_metric_comparison(
+                            f"{topo_key}.ttft_cold_ms",
+                            "ttft_ms",
+                            float(metrics["ttft_cold_ms"]),
+                            float(self_base[topo_key]["ttft_ms"]),
+                            self_tol,
+                            "self",
+                            waivers,
+                        )
+                    )
             if mkey in hard_targets.get(topo_key, {}):
                 checks.append(
                     evaluate_metric_comparison(

@@ -74,6 +74,33 @@ uint32_t RadixPrefixTree::swa_tail_start_block(uint32_t n_blocks) const noexcept
     return static_cast<uint32_t>(first_tok / kBs);
 }
 
+uint32_t RadixPrefixTree::find_longest_valid_swa_prefix_blocks(
+    std::span<const Node* const> matched_nodes) const noexcept {
+    // O(L) exact backward backtracking: since swa_tail_start_block(c) is monotonically
+    // non-decreasing in c, if block `bad_blk` in [first_blk(cand), cand) has an evicted or
+    // missing SWA generation, EVERY candidate length in (bad_blk, cand] also includes bad_blk
+    // in its SWA tail and cannot be valid. Jumping directly to cand = bad_blk visits each
+    // block at most once while returning the longest matched ancestor with a 100% live SWA tail.
+    uint32_t cand = static_cast<uint32_t>(matched_nodes.size());
+    while (cand > 0u) {
+        const uint32_t first_blk = swa_tail_start_block(cand);
+        uint32_t       bad_blk   = cand;
+        for (uint32_t b = cand; b-- > first_blk;) {
+            const Node* node = matched_nodes[b];
+            if (node->swa_block_id < 0 ||
+                kv_manager_->swa_block_generation(node->swa_block_id) != node->swa_gen) {
+                bad_blk = b;
+                break;
+            }
+        }
+        if (bad_blk == cand) {
+            return cand;
+        }
+        cand = bad_blk;
+    }
+    return 0u;
+}
+
 RadixPrefixTree::Node* RadixPrefixTree::find_exact_child(
     Node* parent,
     std::span<const int32_t> blk_span,
@@ -128,7 +155,7 @@ PrefixMatchResult RadixPrefixTree::match_prefix(std::span<const int32_t> tokens)
         return res;
     }
 
-    std::vector<Node*> matched_nodes;
+    std::vector<const Node*> matched_nodes;
     matched_nodes.reserve(n_blocks);
 
     Node* cur = root_.get();
@@ -152,35 +179,32 @@ PrefixMatchResult RadixPrefixTree::match_prefix(std::span<const int32_t> tokens)
     }
 
     res.matched_tokens = static_cast<uint32_t>(matched_nodes.size()) * kBs;
-    stats_.matched_tokens_total += res.matched_tokens;
 
-    // Verify SWA tail validity for hybrid SWA models (ADR-0005 / WP 1.5)
+    // Verify SWA tail validity for hybrid SWA models (ADR-0005 / WP 1.5).
+    // If the deepest full-attention match has stale/recycled SWA blocks, backtrack in O(L)
+    // to the longest ancestor whose SWA tail is still 100% live (e.g. a pinned system prompt).
     if (kv_manager_ != nullptr && kv_manager_->config().has_swa_layers() && res.matched_tokens > 0u) {
-        const uint32_t first_blk = swa_tail_start_block(static_cast<uint32_t>(matched_nodes.size()));
-
-        bool all_swa_valid = true;
-        std::vector<int32_t> swa_ids;
-        swa_ids.reserve(matched_nodes.size() - first_blk);
-        for (size_t b = first_blk; b < matched_nodes.size(); ++b) {
-            const Node* node = matched_nodes[b];
-            if (node->swa_block_id < 0 ||
-                kv_manager_->swa_block_generation(node->swa_block_id) != node->swa_gen) {
-                all_swa_valid = false;
-                break;
-            }
-            swa_ids.push_back(node->swa_block_id);
-        }
-
-        res.swa_tail_valid = all_swa_valid;
-        if (all_swa_valid) {
+        const uint32_t valid_blocks = find_longest_valid_swa_prefix_blocks(matched_nodes);
+        if (valid_blocks > 0u) {
+            const uint32_t first_blk = swa_tail_start_block(valid_blocks);
+            res.full_block_ids.resize(valid_blocks);
+            res.matched_tokens        = valid_blocks * kBs;
+            res.swa_tail_valid        = true;
             res.swa_start_logical_blk = first_blk;
-            res.swa_block_ids         = std::move(swa_ids);
-            res.swa_recompute_start   = res.matched_tokens;
+            res.swa_block_ids.clear();
+            res.swa_block_ids.reserve(valid_blocks - first_blk);
+            for (uint32_t b = first_blk; b < valid_blocks; ++b) {
+                res.swa_block_ids.push_back(matched_nodes[b]->swa_block_id);
+            }
+            res.swa_recompute_start = res.matched_tokens;
         } else {
-            res.swa_recompute_start = first_blk * kBs;
+            const uint32_t first_blk = swa_tail_start_block(static_cast<uint32_t>(matched_nodes.size()));
+            res.swa_tail_valid       = false;
+            res.swa_recompute_start  = first_blk * kBs;
         }
     }
 
+    stats_.matched_tokens_total += res.matched_tokens;
     return res;
 }
 
@@ -214,14 +238,7 @@ uint32_t RadixPrefixTree::peek_prefix_match_tokens(std::span<const int32_t> toke
         return 0u;
     }
     if (kv_manager_ != nullptr && kv_manager_->config().has_swa_layers()) {
-        const uint32_t first_blk = swa_tail_start_block(static_cast<uint32_t>(matched_nodes.size()));
-        for (size_t b = first_blk; b < matched_nodes.size(); ++b) {
-            const Node* node = matched_nodes[b];
-            if (node->swa_block_id < 0 ||
-                kv_manager_->swa_block_generation(node->swa_block_id) != node->swa_gen) {
-                return 0u;
-            }
-        }
+        return find_longest_valid_swa_prefix_blocks(matched_nodes) * kBs;
     }
     return matched_tokens;
 }

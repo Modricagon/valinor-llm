@@ -26,11 +26,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -125,7 +127,13 @@ void format_module_rva(void* addr, char* out, size_t out_sz) noexcept {
 
 // Stack-only (0 heap allocations) SEH crash reporter so production crashes emit exact
 // exception code, faulting module+RVA, and stack frames to stderr before termination.
+std::atomic_flag g_seh_in_progress = ATOMIC_FLAG_INIT;
+
 LONG WINAPI valinor_unhandled_exception_filter(EXCEPTION_POINTERS* ep) noexcept {
+    if (g_seh_in_progress.test_and_set(std::memory_order_acq_rel)) {
+        write_stderr_raw("\nFATAL [valinor-server] Re-entrant Win32 exception during crash dump; aborting.\n");
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
     char buf[512]{};
     const DWORD code = (ep != nullptr && ep->ExceptionRecord != nullptr)
                            ? ep->ExceptionRecord->ExceptionCode
@@ -204,7 +212,7 @@ struct ServerCliOptions {
     std::string           reasoning             = "auto";
     std::string           reasoning_preserve    = "auto";
     std::string           reasoning_effort      = "high";
-    uint32_t              reasoning_budget      = 0u;
+    int32_t               reasoning_budget      = -1;
     float                 default_temp              = 0.7f;
     float                 default_top_p             = 0.9f;
     uint32_t              default_top_k             = 40u;
@@ -465,7 +473,7 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             const std::string s(val);
             size_t idx = 0u;
             const double v = std::stod(s, &idx);
-            if (idx != s.size()) {
+            if (idx != s.size() || !std::isfinite(v)) {
                 err = "invalid number '" + s + "' for " + std::string(flag);
                 return false;
             }
@@ -697,12 +705,13 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
         } else if (arg == "--reasoning-budget") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            int64_t parsed = 0;
-            if (!parse_i64(arg, *v, parsed) || parsed < -1) {
+            int64_t parsed = -1;
+            if (!parse_i64(arg, *v, parsed) || parsed < -1 ||
+                parsed > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
                 err = "invalid --reasoning-budget '" + std::string(*v) + "' (expected >= -1)";
                 return false;
             }
-            opts.reasoning_budget = (parsed <= 0) ? 0u : static_cast<uint32_t>(std::min<int64_t>(parsed, UINT32_MAX));
+            opts.reasoning_budget = static_cast<int32_t>(parsed);
         } else if (arg == "--temp") {
             auto v = require_next(i, arg);
             if (!v) return false;

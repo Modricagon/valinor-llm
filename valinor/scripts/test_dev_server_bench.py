@@ -1177,6 +1177,22 @@ class TestDevServerBenchHardening(unittest.TestCase):
             self.assertFalse(rep["phase3_concurrency"]["passed"])
             self.assertIn("--parallel 1", rep["phase3_concurrency"]["error"])
             self.assertIn("concurrency 8", rep["phase3_concurrency"]["error"])
+            # CAT1-R2-MED-1 / CAT4-R2-07: format_terminal_summary & format_markdown_summary
+            # MUST handle None aggregate_decode_tps / update_p99_ms cleanly without TypeError!
+            term_summary = dsb.format_terminal_summary(rep)
+            md_summary = dsb.format_markdown_summary(rep)
+            self.assertIn("Concurrency (Phase 3", term_summary)
+            self.assertIn("FAIL", term_summary)
+            self.assertIn("FAIL", md_summary)
+
+            # CAT5-R2-B4: --concurrency auto cleanly skips on 1-slot tight-VRAM server!
+            argv_auto = list(argv)
+            idx_c = argv_auto.index("--concurrency")
+            argv_auto[idx_c + 1] = "auto"
+            rc_auto, rep_auto = self._run_bench(argv_auto)
+            self.assertEqual(rc_auto, 0, rep_auto["failures"])
+            self.assertTrue(rep_auto["phase3_concurrency"]["skipped"])
+            self.assertIn("SKIPPED", dsb.format_terminal_summary(rep_auto))
 
     # 16. F-MEM-01 & CAT5-B2(c) unit regressions: per-GPU VRAM summary + combined BW & WMMA floor
     def test_f_mem_01_and_cat5_b2_physics_regressions(self) -> None:
@@ -1247,6 +1263,62 @@ class TestDevServerBenchHardening(unittest.TestCase):
             swa_ramp_flops_per_kv_tok=swa_fpt,
         )
         self.assertFalse(ev_bad["pass"])
+
+    # 17. F-R2-AUTO-01 & CAT5-R2-B4 regression: Phase 0 dry-run forwards --parallel <slots>
+    #     and --concurrency auto defaults to min(8, detected_slots)!
+    def test_f_r2_auto_01_parallel_dry_run_and_phase3_auto_cap(self) -> None:
+        from unittest import mock
+
+        captured_cmds: List[List[str]] = []
+
+        def _fake_run(cmd: List[str], **_kwargs: Any) -> Any:
+            captured_cmds.append(list(cmd))
+
+            class _Proc:
+                returncode = 0
+                stderr = ""
+                stdout = json.dumps(
+                    {
+                        "world_size": 2,
+                        "parallel_slots": 8,
+                        "max_ctx": 8192,
+                        "planned_total_vram_mib": 15200.0,
+                        "ranks": [{"bandwidth_gbps": 782.0}, {"bandwidth_gbps": 782.0}],
+                    }
+                )
+
+            return _Proc()
+
+        cfg = _HardeningMockConfig()
+        cfg.slot_count = 8
+        cfg.world_size = 2
+        with _MockServerCtx(cfg) as srv, tempfile.TemporaryDirectory() as td:
+            fake_exe = pathlib.Path(td) / "valinor-server"
+            fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_model = pathlib.Path(td) / "mock.gguf"
+            fake_model.write_bytes(b"GGUF")
+            client = dsb.HttpClient(srv.url, timeout=10.0)
+            with mock.patch.object(dsb.subprocess, "run", side_effect=_fake_run):
+                p0, _drift, errs = dsb.run_phase0_preflight(
+                    client=client,
+                    model_override=None,
+                    server_exe=fake_exe,
+                    model_path=fake_model,
+                    draft_path=None,
+                    mmproj_path=None,
+                    dry_run_json_path=None,
+                    skip_phase0=False,
+                )
+            self.assertEqual(p0["slot_count"], 8)
+            self.assertEqual(len(captured_cmds), 1)
+            cmd = captured_cmds[0]
+            self.assertIn("--parallel", cmd)
+            self.assertEqual(cmd[cmd.index("--parallel") + 1], "8")
+            self.assertEqual(errs, [])
+
+            # Default CLI --concurrency is "auto"
+            parsed = dsb.build_arg_parser().parse_args(["--url", srv.url])
+            self.assertEqual(parsed.concurrency, "auto")
 
 
 if __name__ == "__main__":

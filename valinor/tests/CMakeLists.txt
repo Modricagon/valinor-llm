@@ -493,7 +493,7 @@ add_test(
 )
 
 # Standalone /valinor/ builds (ADR-0002) have no parent monorepo; only register the
-# cross-repo ecosystem sync gate when sibling launcher and packaging scripts exist.
+# cross-repo ecosystem sync gates when sibling launcher and packaging scripts exist.
 if(EXISTS "${_valinor_parent_dir}/tools/valinor-launcher/launcher-core.cpp" AND
    EXISTS "${_valinor_parent_dir}/scripts/package-linux.sh")
     add_test(
@@ -501,12 +501,12 @@ if(EXISTS "${_valinor_parent_dir}/tools/valinor-launcher/launcher-core.cpp" AND
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_ecosystem_sync.py"
             --repo-root "${_valinor_parent_dir}"
     )
+    add_test(
+        NAME check_ecosystem_sync_selftest
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_ecosystem_sync.py"
+            --repo-root "${_valinor_parent_dir}" --selftest
+    )
 endif()
-
-add_test(
-    NAME check_ecosystem_sync_selftest
-    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_ecosystem_sync.py" --selftest
-)
 
 add_test(
     NAME check_quant_parity

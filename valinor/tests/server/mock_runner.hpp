@@ -253,6 +253,10 @@ public:
         fail_export_prefix_.store(fail, std::memory_order_release);
     }
 
+    void set_overflow_ffn_layer_count(uint32_t n) noexcept {
+        overflow_ffn_layer_count_.store(n, std::memory_order_release);
+    }
+
     void set_fail_verify(bool fail) noexcept {
         fail_verify_.store(fail, std::memory_order_release);
     }
@@ -868,6 +872,7 @@ public:
         }
         t.prompt_cache_entries       = prompt_cache_entries_;
         t.prompt_cache_hits          = prompt_cache_hits_;
+        t.overflow_ffn_layer_count   = overflow_ffn_layer_count_.load(std::memory_order_acquire);
         t.rank_vram                  = rank_vram_;
         return t;
     }
@@ -1059,6 +1064,7 @@ private:
     std::atomic<bool>                     fail_decode_{false};
     std::atomic<bool>                     fail_decode_batch_{false};
     std::atomic<bool>                     fail_export_prefix_{false};
+    std::atomic<uint32_t>                 overflow_ffn_layer_count_{0u};
     std::atomic<bool>                     fail_verify_{false};
     std::atomic<bool>                     fail_loop_count_{false};
     std::atomic<bool>                     fail_logits_{false};

@@ -722,6 +722,18 @@ void MonitorStore::refresh_hw_if_due(double now_s) {
     }
 
     // Run OS DXGI/D3DKMT/sysfs probe OUTSIDE mu_ so request recording and snapshots never block (F-MEM-02)!
+    struct HwProbeInFlightGuard {
+        std::mutex& mu;
+        bool&       flag;
+        bool        active = true;
+        ~HwProbeInFlightGuard() noexcept {
+            if (active) {
+                std::lock_guard<std::mutex> lk(mu);
+                flag = false;
+            }
+        }
+    } guard{mu_, hw_probe_in_flight_, true};
+
     core::RealEnvProvider real_env;
     const core::IEnvProvider& env = (cfg_.env != nullptr) ? *cfg_.env : real_env;
     core::Result<core::HardwareSnapshot> probed =
@@ -738,6 +750,7 @@ void MonitorStore::refresh_hw_if_due(double now_s) {
         last_hw_ = std::move(probed.value());
     }
     hw_probe_in_flight_ = false;
+    guard.active        = false;
 }
 
 void MonitorStore::tick_sample(const ServerMetricsSnapshot& snap) {

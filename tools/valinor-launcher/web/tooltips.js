@@ -256,21 +256,21 @@ window.VALINOR_TOOLTIPS = {
     hot: true
   },
   env_dense_f16: {
-    title: "Dense FP16 WMMA (GGML_CUDA_DENSE_F16)",
-    eli5: "Uses AMD RDNA3/4 dedicated matrix cores for fast dense prompt processing instead of slower integer paths.",
-    good: "Auto/On gives a huge prefill speedup on RX 7000 and RX 9000 cards. Hot-reloadable live!",
+    title: "Dense FP16 WMMA (--dense-f16 / GGML_CUDA_DENSE_F16)",
+    eli5: "Controls dense matrix-core prefill precision. In Valinor Native on RDNA 4 (RX 9000), Auto uses faster native FP8 WMMA while forcing On (1) switches prefill back to FP16 WMMA. In Classic mode on RDNA 3/4, Auto/On enables FP16 WMMA.",
+    good: "Keep Auto for peak prefill speed on both RX 7000 and RX 9000 cards; toggle On (1) live only for FP16 vs FP8 A/B checks!",
     hot: true
   },
   env_wres_fuse: {
-    title: "WRES Fusion (GGML_CUDA_WRES_FUSE)",
-    eli5: "Fuses residual addition and normalization kernels on the GPU to save memory bandwidth.",
+    title: "WRES / Tiled Activation Fusion (--wres-fuse / GGML_CUDA_WRES_FUSE)",
+    eli5: "In Valinor Native on RDNA 4 (RX 9000), enables contiguous tiled FP8 activation packing during prefill; in Classic mode, fuses residual addition and normalization kernels.",
     good: "Keep Auto/On for speed; toggle live with Hot Reload for A/B testing.",
     hot: true
   },
   env_moe_shadow_patch: {
-    title: "MoE Shadow Patch (GGML_CUDA_MOE_SHADOW_PATCH)",
-    eli5: "Updates cached MoE expert pointers cleanly in-place so HIP graphs don't need full recapture on expert swaps.",
-    good: "Auto/On for smooth MoE decode throughput. Hot-reloadable live!",
+    title: "MoE Shadow Patch (--moe-shadow-patch / GGML_CUDA_MOE_SHADOW_PATCH)",
+    eli5: "Applies to Mixture-of-Experts (MoE) architectures: updates cached expert pointers cleanly in-place so HIP graphs don't need full recapture on expert swaps (no-op on dense models like Muse-Glimmer).",
+    good: "Keep Auto/On for MoE models. Hot-reloadable live!",
     hot: true
   },
   samp_temp: {

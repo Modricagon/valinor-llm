@@ -110,6 +110,8 @@ private:
     };
 
     [[nodiscard]] uint32_t swa_tail_start_block(uint32_t n_blocks) const noexcept;
+    [[nodiscard]] uint32_t find_longest_valid_swa_prefix_blocks(
+        std::span<const Node* const> matched_nodes) const noexcept;
     Node* find_exact_child(
         Node* parent,
         std::span<const int32_t> blk_span,

@@ -58,6 +58,11 @@ struct QueueCandidateInfo {
     int64_t now_ns,
     int64_t aging_step_ns = 5'000'000'000LL) noexcept;
 
+// Dynamic prefill chunk cap when interleaving with active decode slots under --decode-deadline-ms.
+[[nodiscard]] uint32_t compute_interleave_prefill_chunk(
+    uint32_t configured_chunk,
+    uint32_t decode_deadline_ms) noexcept;
+
 // ---------------------------------------------------------------------------
 // Continuous-Batching Slot-Indexed ServerScheduler (ADR-0007, ADR-0009, TSan-Clean)
 //   - SlotContext[S] array (S = 1..32 concurrent slots, --parallel / -np)
@@ -166,7 +171,7 @@ struct SchedulerConfig {
     std::filesystem::path config_dir;
     ModelLoadSpec         initial_load_spec{};
     uint32_t           num_slots                = 1u;   // Clamped [1, 32]
-    uint32_t           interleave_prefill_chunk = 256u; // Bounded prefill slice when interleaving with active decode
+    uint32_t           interleave_prefill_chunk = 128u; // Bounded prefill slice when interleaving with active decode
     int64_t            priority_aging_step_ns   = 5'000'000'000LL;
     AdaptiveDraftCurve adaptive_draft_curve{};
     bool               enable_grammar_cache     = true;
@@ -383,6 +388,7 @@ private:
     void rebuild_grammar_cache_for_tokenizer();
     void park_slot_kv_on_finish(SlotContext& slot);
     void enqueue_pending_idle_park(std::vector<int32_t> tokens, uint32_t l_full, uint32_t l_prompt, bool pinned = false);
+    [[nodiscard]] int64_t next_idle_park_due_ns() const noexcept;
     void flush_pending_idle_parks(bool force_all);
     void sync_cached_model_state();
     [[nodiscard]] core::Status enqueue_control_and_wait(std::shared_ptr<ControlOp> op);

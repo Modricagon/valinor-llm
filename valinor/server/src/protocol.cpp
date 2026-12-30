@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -424,8 +425,8 @@ core::Result<InferenceRequest> parse_openai_chat_request(
 
     if (body.contains("reasoning_budget") && body["reasoning_budget"].is_number_integer()) {
         const int64_t rb = body["reasoning_budget"].get<int64_t>();
-        if (rb >= -1) {
-            req.reasoning_budget_tokens = (rb <= 0) ? 0u : static_cast<uint32_t>(rb);
+        if (rb >= -1 && rb <= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+            req.reasoning_budget_tokens = static_cast<int32_t>(rb);
         }
     }
     if (body.contains("tools") && body["tools"].is_array()) {
@@ -626,18 +627,22 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
         if (ttype == "enabled") {
             if (th.contains("budget_tokens") && th["budget_tokens"].is_number_integer() &&
                 th["budget_tokens"].get<int64_t>() > 0) {
-                req.reasoning_budget_tokens = static_cast<uint32_t>(th["budget_tokens"].get<int64_t>());
-                if (req.reasoning_budget_tokens <= 256u) {
+                const int64_t bt = std::min<int64_t>(
+                    th["budget_tokens"].get<int64_t>(),
+                    static_cast<int64_t>(std::numeric_limits<int32_t>::max()));
+                req.reasoning_budget_tokens = static_cast<int32_t>(bt);
+                if (req.reasoning_budget_tokens <= 256) {
                     req.chat_input.reasoning_effort = "low";
-                } else if (req.reasoning_budget_tokens <= 1024u) {
+                } else if (req.reasoning_budget_tokens <= 1024) {
                     req.chat_input.reasoning_effort = "medium";
                 } else {
                     req.chat_input.reasoning_effort = "high";
                 }
             }
         } else if (ttype == "disabled") {
+            req.chat_input.reasoning_mode   = "off";
             req.chat_input.reasoning_effort = "low";
-            req.reasoning_budget_tokens     = 0u;
+            req.reasoning_budget_tokens     = 0;
         }
     }
 

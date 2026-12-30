@@ -166,6 +166,7 @@ if [ -n "$OBJDUMP_BIN" ]; then
         REQ_RE=""
         TIER="portable x86-64-v3"
         case "$bname" in
+            valinor-server|valinor-engine) BAN_RE="$PAT_AVX";       TIER="baseline x86-64 Valinor Native" ;;
             libggml-cpu.so*)             BAN_RE="$PAT_AVX";         TIER="baseline x86-64 dispatcher" ;;
             libggml-cpu-sse42.so)        BAN_RE="$PAT_AVX";         TIER="SSE4.2 variant" ;;
             libggml-cpu-haswell.so)      BAN_RE="$PAT_NO_V3PLUS";   REQ_RE='\bymm([0-9]|1[0-5])\b'; TIER="Haswell/Zen1-3 AVX2 variant" ;;

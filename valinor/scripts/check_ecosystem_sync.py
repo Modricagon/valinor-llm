@@ -212,6 +212,52 @@ def extract_launcher_emitted_flags(
             emitted.append((flag, emitted_arity, ln, fn_label))
             i += 1
 
+    def scan_extra_args_tok_checks(
+        full_text: str,
+        clean_body: str,
+        base_offset: int,
+        fn_label: str,
+    ) -> None:
+        """Extract whitelisted extra_args flags checked via `tok == "--..."` (balanced parens)."""
+        idx = 0
+        n = len(clean_body)
+        if_re = re.compile(r"\b(?:else\s+)?if\s*\(")
+        while idx < n:
+            m = if_re.search(clean_body, idx)
+            if m is None:
+                break
+            depth = 0
+            pos = m.end() - 1
+            end_paren = -1
+            while pos < n:
+                ch = clean_body[pos]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end_paren = pos
+                        break
+                pos += 1
+            if end_paren < 0:
+                idx = m.end()
+                continue
+            cond = clean_body[m.end() : end_paren]
+            brace_pos = end_paren + 1
+            while brace_pos < n and clean_body[brace_pos].isspace():
+                brace_pos += 1
+            if brace_pos >= n or clean_body[brace_pos] != "{":
+                idx = end_paren + 1
+                continue
+            b_body, _ = extract_braced_block(clean_body, brace_pos)
+            tok_flags = re.findall(r'tok\s*==\s*"(-{1,2}[A-Za-z0-9][A-Za-z0-9_-]*)"', cond)
+            if tok_flags:
+                arity = "value" if "extra[++i]" in b_body else "bool"
+                ln = line_number_at(full_text, base_offset + m.start())
+                for tf in tok_flags:
+                    emitted.append((tf, arity, ln, fn_label))
+            idx = brace_pos + 1
+
     # 1. valinor_append_native_launch_args()
     fn_app = find_function_body(launcher_cpp, r"\bvoid\s+valinor_append_native_launch_args\s*\([^{]*\)\s*\{")
     if fn_app is None:
@@ -223,6 +269,10 @@ def extract_launcher_emitted_flags(
         for hm in re.finditer(r'\bappend_samp_opt\s*\(\s*"(-{1,2}[A-Za-z0-9][A-Za-z0-9_-]*)"', app_clean):
             ln = line_number_at(launcher_cpp, fn_app[1] + hm.start())
             emitted.append((hm.group(1), "value", ln, "valinor_append_native_launch_args[samp]"))
+        # CAT4-R2-03: Scan whitelisted dry-run extra_args flags inside valinor_append_native_launch_args()
+        scan_extra_args_tok_checks(
+            launcher_cpp, app_clean, fn_app[1], "valinor_append_native_launch_args[extra_args]"
+        )
 
     # 2. build_launch_spec_locked() Native branch only
     fn_spec = find_function_body(
@@ -266,18 +316,7 @@ def extract_launcher_emitted_flags(
                     "vram_estimate_loop() must call shared valinor_append_native_launch_args(..., /*dry_run=*/true) to prevent dry-run/launch flag drift",
                 )
             )
-        # Also extract whitelisted extra_args flags forwarded via tok == "--..."
-        tok_if_re = re.compile(r"\b(?:else\s+)?if\s*\(([^)]*tok\s*==[^)]*)\)\s*\{")
-        for m in tok_if_re.finditer(vclean):
-            cond = m.group(1)
-            tok_flags = re.findall(r'tok\s*==\s*"(-{1,2}[A-Za-z0-9][A-Za-z0-9_-]*)"', cond)
-            if not tok_flags:
-                continue
-            b_body, _ = extract_braced_block(vclean, m.end() - 1)
-            arity = "value" if "extra[++i]" in b_body else "bool"
-            ln = line_number_at(launcher_cpp, vstart + m.start())
-            for tf in tok_flags:
-                emitted.append((tf, arity, ln, "vram_estimate_loop[extra_args]"))
+        scan_extra_args_tok_checks(launcher_cpp, vclean, vstart, "vram_estimate_loop[extra_args]")
 
     return emitted
 
@@ -347,6 +386,28 @@ def check_hot_reload_parity(
                     f"which is NOT accepted by RuntimeConfigStore::apply_json() in {reconf_rel}",
                 )
             )
+    # CAT4-R2-03: Cross-check that every field marked hot via chk_hot(...) in compute_diff_locked()
+    # is actually handled in trigger_hot_reload()[valinor-native].
+    fn_diff = find_function_body(
+        launcher_cpp,
+        r"\bValinorLauncherCore::compute_diff_locked\s*\(\s*\)\s*const\s*\{",
+    )
+    if fn_diff is not None:
+        dclean = strip_cpp_comments_preserve_lines(fn_diff[0])
+        for hm in re.finditer(r'\bchk_hot\s*\(\s*"([^"]+)"\s*,[^;]*\ba\.([A-Za-z0-9_]+)\b', dclean):
+            label, fld = hm.group(1), hm.group(2)
+            if f"cfg_.{fld}" not in nat_body:
+                ln = line_number_at(launcher_cpp, fn_diff[1] + hm.start())
+                findings.append(
+                    Finding(
+                        "cli_parity",
+                        "ERROR",
+                        f"{lnc_rel}:{ln}",
+                        f"Field '{fld}' ('{label}') is classified hot in compute_diff_locked() "
+                        f"but NOT referenced in trigger_hot_reload()[valinor-native]",
+                    )
+                )
+
     return len(unique_sent)
 
 
@@ -1082,26 +1143,199 @@ def run_all_checks(repo_root: Path) -> Tuple[bool, List[CheckSummary]]:
     return all_ok, summaries
 
 
+def _synthesize_standalone_monorepo_siblings(valinor_repo_root: Path, dst: Path) -> None:
+    """Synthesize minimal clean-room sibling files in a temp sandbox when running --selftest
+    inside a standalone /valinor/ checkout lacking parent monorepo tools/ and scripts/."""
+    gguf_hpp = (valinor_repo_root / "valinor/core/include/valinor/core/gguf.hpp").read_text(encoding="utf-8")
+    reg_cpp = (valinor_repo_root / "valinor/engine/src/model_runner.cpp").read_text(encoding="utf-8")
+
+    # Dynamically extract active Tier-A quant IDs & names from valinor/core/gguf.hpp
+    enum_blk = find_function_body(gguf_hpp, r"\benum\s+class\s+GgufQuantType\s*:\s*uint32_t\s*\{")
+    enum_map: Dict[str, int] = {}
+    if enum_blk is not None:
+        for m in re.finditer(r"\b([A-Za-z0-9_]+)\s*=\s*(\d+)\s*,", strip_cpp_comments_preserve_lines(enum_blk[0])):
+            enum_map[m.group(1)] = int(m.group(2))
+    arr_blk = find_function_body(gguf_hpp, r"\bkActiveTierAQuants\s*=\s*\{")
+    tier_a: List[Tuple[int, str]] = []
+    if arr_blk is not None:
+        for m in re.finditer(r"GgufQuantType::([A-Za-z0-9_]+)", strip_cpp_comments_preserve_lines(arr_blk[0])):
+            qn = m.group(1)
+            if qn in enum_map:
+                tier_a.append((enum_map[qn], qn))
+    tier_a.sort()
+
+    # Dynamically extract runnable architectures from valinor/engine/src/model_runner.cpp
+    runnable: List[str] = []
+    fn_reg = find_function_body(reg_cpp, r"\bModelRegistry&\s+ModelRegistry::global\s*\(\s*\)\s*\{")
+    if fn_reg is not None:
+        rclean = strip_cpp_comments_preserve_lines(fn_reg[0])
+        for m in re.finditer(r'register_architecture\s*\(\s*"([a-zA-Z0-9_-]+)"', rclean):
+            if m.group(1) not in runnable:
+                runnable.append(m.group(1))
+        for m in re.finditer(r"\{([^}]*)\}", rclean):
+            if "dense_arch" in rclean[max(0, m.start() - 40) : m.start()]:
+                for sm in re.finditer(r'"([a-zA-Z0-9_-]+)"', m.group(1)):
+                    if sm.group(1) not in runnable:
+                        runnable.append(sm.group(1))
+
+    arch_expr = " ||\n        ".join(f'a == "{a}"' for a in runnable) if runnable else 'a == "muse-glimmer"'
+    case_accept = "\n".join(f"        case {qid}: // {qn}" for qid, qn in tier_a)
+    case_label = "\n".join(f'        case {qid}: return "{qn}";' for qid, qn in tier_a)
+
+    mock_files: Dict[str, str] = {
+        "tools/valinor-launcher/launcher-core.cpp": f"""
+void valinor_append_native_launch_args(const LauncherConfig & c, std::vector<std::string> & args) {{
+    if (c.no_graphs) {{
+        args.push_back("--no-graphs");
+    }}
+    for (size_t i = 0; i < extra.size(); ++i) {{
+        const std::string & tok = extra[i];
+        if (tok == "--no-graphs") {{
+            args.push_back(tok);
+        }} else if ((tok == "--tp") && i + 1 < extra.size()) {{
+            args.push_back(tok);
+            args.push_back(extra[++i]);
+        }}
+    }}
+}}
+LaunchSpec ValinorLauncherCore::build_launch_spec_locked(const LauncherConfig & c) const {{
+    LaunchSpec spec;
+    if (eff_engine == "valinor-native") {{
+        valinor_append_native_launch_args(c, spec.args);
+    }}
+    return spec;
+}}
+void ValinorLauncherCore::vram_estimate_loop() {{
+    std::vector<std::string> base_args;
+    valinor_append_native_launch_args(c, base_args);
+}}
+bool valinor_is_native_supported_arch(const std::string & a) {{
+    return {arch_expr};
+}}
+NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(const LauncherConfig & c) const {{
+    (void)valinor_is_native_supported_arch(c.arch);
+    return {{}};
+}}
+bool valinor_parse_native_dry_run_vram_estimate(const nlohmann::json & dry_json) {{
+    return dry_json.contains("planned_total_vram_mib");
+}}
+bool valinor_apply_requests_json(const nlohmann::json & r) {{
+    return r.contains("prefill_tps");
+}}
+bool valinor_apply_snapshot_json(const nlohmann::json & snap) {{
+    return snap.contains("phase");
+}}
+nlohmann::json valinor_vram_estimate_to_json() {{
+    return nlohmann::json{{
+        {{"available", true}}, {{"pending", false}}, {{"fits", true}}, {{"source", "native"}},
+        {{"total_vram_mib", 0}}, {{"budget_vram_mib", 0}}, {{"weights_mib", 0}}, {{"kv_mib", 0}},
+        {{"scratch_mib", 0}}, {{"dynamic_mib", 0}}, {{"vision_mib", 0}}, {{"summary", ""}}
+    }};
+}}
+json ValinorLauncherCore::get_telemetry_json() {{
+    return json{{
+        {{"current_pp_tps", 0}}, {{"current_tg_tps", 0}}, {{"last_draft_acc_pct", 0}},
+        {{"last_draft_mean_len", 0}}, {{"recent_requests", json::array()}}, {{"active_requests", json::array()}}
+    }};
+}}
+ConfigDiff ValinorLauncherCore::compute_diff_locked() const {{
+    ConfigDiff diff;
+    chk_hot("Thinking", a.reasoning != b.reasoning);
+    return diff;
+}}
+json ValinorLauncherCore::trigger_hot_reload(bool clear_kv, bool clear_prompt_cache) {{
+    json payload;
+    if (launched_engine_ == "valinor-native") {{
+        payload["clear_kv"]           = clear_kv;
+        payload["clear_prompt_cache"] = clear_prompt_cache;
+        payload["reset_metrics"]      = false;
+        if (launched_cfg_.reasoning != cfg_.reasoning) {{
+            payload["reasoning"] = cfg_.reasoning;
+        }}
+    }}
+    return json{{ {{"status", "ok"}}, {{"generation", 1}} }};
+}}
+""",
+        "tools/valinor-launcher/gguf-scanner.cpp": f"""
+bool is_native_tier_a_weight_quant(uint32_t t) {{
+    switch (t) {{
+{case_accept}
+        case 0:
+            return true;
+        default:
+            return false;
+    }}
+}}
+std::string gguf_quant_type_label(uint32_t t) {{
+    switch (t) {{
+{case_label}
+        default: return "UNKNOWN";
+    }}
+}}
+""",
+        "tools/valinor-launcher/updater.cpp": """
+// Standalone mock updater symbols
+void valinor_parse_utc_timestamp() {}
+void valinor_is_remote_release_newer() {}
+void valinor_can_rollback() {}
+void valinor_trigger_rollback() {}
+const char* kSha = VALINOR_GIT_SHA;
+const char* kDate = VALINOR_BUILD_DATE;
+""",
+        "tools/valinor-launcher/valinor-launcher.cpp": """
+// Standalone mock launcher self-test
+void run_tests() {
+    valinor_is_remote_release_newer("a", "b", "c", "d");
+    valinor_is_remote_release_newer("a", "b", "c", "d");
+    valinor_is_remote_release_newer("a", "b", "c", "d");
+    valinor_is_remote_release_newer("a", "b", "c", "d");
+    const char* s1 = "can_rollback";
+    const char* s2 = "--self-test-live";
+}
+""",
+        "tools/valinor-launcher/CMakeLists.txt": "add_custom_target(valinor-launcher-build-meta COMMAND cmake -P stamp-build-meta.cmake)\n",
+        "tools/valinor-launcher/stamp-build-meta.cmake": "#define VALINOR_GIT_SHA \"0000000\"\n#define VALINOR_BUILD_DATE \"2026-01-01T00:00:00Z\"\n",
+        "tools/valinor-launcher/web/app.js": "// standalone mock\n",
+        "scripts/package-win.ps1": "# -march=x86-64 valinor-launcher.exe valinor-updater.exe valinor-server.exe valinor-engine.exe\n",
+        "scripts/package-linux.sh": "# -march=x86-64 valinor-launcher valinor-server valinor-engine\n",
+    }
+    for rel, content in mock_files.items():
+        dst_f = dst / rel
+        dst_f.parent.mkdir(parents=True, exist_ok=True)
+        dst_f.write_text(content, encoding="utf-8")
+
+
 def run_selftest(repo_root: Path) -> int:
     t0 = time.perf_counter()
 
-    # CAT4-03: Fail cleanly with structured diagnostic if any inspected file is missing
-    missing_files = [rel for rel in INSPECTED_FILES if not (repo_root / rel).is_file()]
-    if missing_files:
-        for rel in missing_files:
-            print(f"[SELFTEST FAIL] Missing required repo file: {rel}")
-        print(f"ECOSYSTEM_SYNC_SELFTEST FAIL (missing {len(missing_files)} required file(s))")
+    # Check required in-tree /valinor/ files first; fail cleanly if repo_root is invalid.
+    valinor_files = [rel for rel in INSPECTED_FILES if rel.startswith("valinor/")]
+    sibling_files = [rel for rel in INSPECTED_FILES if not rel.startswith("valinor/")]
+    missing_valinor = [rel for rel in valinor_files if not (repo_root / rel).is_file()]
+    if missing_valinor:
+        for rel in missing_valinor:
+            print(f"[SELFTEST FAIL] Missing required valinor file: {rel}")
+        print(f"ECOSYSTEM_SYNC_SELFTEST FAIL (missing {len(missing_valinor)} required file(s))")
         return 1
+
+    missing_siblings = [rel for rel in sibling_files if not (repo_root / rel).is_file()]
+    standalone_mode = len(missing_siblings) > 0
 
     def make_sandbox(base: Path, name: str) -> Path:
         dst = base / name
-        for rel in INSPECTED_FILES:
+        for rel in valinor_files:
             src_f = repo_root / rel
-            if not src_f.is_file():
-                raise FileNotFoundError(f"Missing required repo file: {rel}")
             dst_f = dst / rel
             dst_f.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_f, dst_f)
+        if standalone_mode:
+            _synthesize_standalone_monorepo_siblings(repo_root, dst)
+        else:
+            for rel in sibling_files:
+                src_f = repo_root / rel
+                dst_f = dst / rel
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_f, dst_f)
         return dst
 
     results: List[Tuple[str, bool, str]] = []
@@ -1194,6 +1428,19 @@ def run_selftest(repo_root: Path) -> int:
         msgs7 = [f.message for s in sums7 for f in s.findings]
         caught7 = (not ok7) and any("bogus_native_reconf_key" in m for m in msgs7)
         results.append(("inject_bogus_reconfigure_key", caught7, msgs7[0] if msgs7 else "MISSED"))
+
+        # Case 8 (CAT4-R2-03): Inject bogus flag in extra_args `tok ==` whitelist inside
+        # valinor_append_native_launch_args() -> MUST FAIL!
+        sb_ex = make_sandbox(tmp_path, "drift_extra_args")
+        lnc_p8 = sb_ex / "tools/valinor-launcher/launcher-core.cpp"
+        etxt = lnc_p8.read_text(encoding="utf-8")
+        ex_anchor = 'tok == "--no-graphs"'
+        assert ex_anchor in etxt, "selftest anchor missing: tok == --no-graphs"
+        lnc_p8.write_text(etxt.replace(ex_anchor, ex_anchor + ' || tok == "--bogus-extra-flag"', 1), encoding="utf-8")
+        ok8, sums8 = run_all_checks(sb_ex)
+        msgs8 = [f.message for s in sums8 for f in s.findings]
+        caught8 = (not ok8) and any("--bogus-extra-flag" in m for m in msgs8)
+        results.append(("inject_bogus_extra_args_flag", caught8, msgs8[0] if msgs8 else "MISSED"))
 
     elapsed = time.perf_counter() - t0
     all_passed = all(ok for _, ok, _ in results)

@@ -183,7 +183,9 @@ std::string strip_leading_think_blocks(const std::string& text) {
 }
 
 // Normalizes messages so tool_call.function.arguments strings are deserialized into JSON objects,
-// and honors reasoning_preserve ("off" strips prior assistant reasoning_content / <think> blocks).
+// honors reasoning_preserve ("off" strips prior assistant reasoning_content / <think> blocks),
+// and preserves lossless Muse ATEM `to=commentary` + `to=user` boundaries when an assistant turn
+// carries both commentary and user content without tool_calls.
 nlohmann::ordered_json normalize_messages_for_template(
     const nlohmann::ordered_json& messages,
     std::string_view reasoning_preserve) {
@@ -191,12 +193,15 @@ nlohmann::ordered_json normalize_messages_for_template(
         return nlohmann::ordered_json::array();
     }
     const bool strip_prior_reasoning = (reasoning_preserve == "off");
-    nlohmann::ordered_json out = messages;
-    for (auto& msg : out) {
-        if (!msg.is_object()) {
+    nlohmann::ordered_json out = nlohmann::ordered_json::array();
+    for (const auto& raw_msg : messages) {
+        if (!raw_msg.is_object()) {
+            out.push_back(raw_msg);
             continue;
         }
-        if (strip_prior_reasoning && msg.value("role", std::string{}) == "assistant") {
+        nlohmann::ordered_json msg = raw_msg;
+        const bool is_assistant = (msg.value("role", std::string{}) == "assistant");
+        if (strip_prior_reasoning && is_assistant) {
             msg.erase("reasoning_content");
             msg.erase("reasoning");
             if (msg.contains("content") && msg["content"].is_string()) {
@@ -222,6 +227,44 @@ nlohmann::ordered_json normalize_messages_for_template(
                 }
             }
         }
+
+        // Lossless Muse ATEM `to=commentary` + `to=user` turn reconstruction (CAT5-R2-H2):
+        // when an assistant message has an explicit non-empty `commentary` channel alongside
+        // user `content` (and no tool_calls), expand into two consecutive assistant turns so
+        // the ATEM template emits `<|start|>assistant to=commentary<|message|>...<|eom|>`
+        // followed by `<|start|>assistant to=user<|message|>...<|eot|>`.
+        const bool has_tool_calls =
+            msg.contains("tool_calls") && msg["tool_calls"].is_array() && !msg["tool_calls"].empty();
+        if (is_assistant && !has_tool_calls &&
+            msg.contains("commentary") && msg["commentary"].is_string() &&
+            !msg["commentary"].get_ref<const std::string&>().empty()) {
+            const std::string comm_text = msg["commentary"].get<std::string>();
+            msg.erase("commentary");
+            const bool has_user_content =
+                msg.contains("content") &&
+                ((msg["content"].is_string() && !msg["content"].get_ref<const std::string&>().empty()) ||
+                 (msg["content"].is_array() && !msg["content"].empty()));
+            if (has_user_content) {
+                nlohmann::ordered_json comm_msg = nlohmann::ordered_json::object();
+                comm_msg["role"]                = "assistant";
+                comm_msg["recipient"]           = "commentary";
+                comm_msg["content"]             = comm_text;
+                if (msg.contains("reasoning_content")) {
+                    comm_msg["reasoning_content"] = std::move(msg["reasoning_content"]);
+                    msg.erase("reasoning_content");
+                }
+                if (msg.contains("reasoning")) {
+                    comm_msg["reasoning"] = std::move(msg["reasoning"]);
+                    msg.erase("reasoning");
+                }
+                out.push_back(std::move(comm_msg));
+                out.push_back(std::move(msg));
+                continue;
+            }
+            msg["recipient"] = "commentary";
+            msg["content"]   = comm_text;
+        }
+        out.push_back(std::move(msg));
     }
     return out;
 }
