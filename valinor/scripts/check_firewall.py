@@ -27,6 +27,7 @@ SOURCE_EXTENSIONS = {
     ".cu", ".cuh", ".hip",
     ".s", ".S",
     ".cmake",
+    ".py",
 }
 
 EXCLUDED_DIRS = {
@@ -39,12 +40,21 @@ EXCLUDED_DIRS = {
 # Patterns are compiled dynamically so this script can self-verify cleanly.
 FORBIDDEN_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     ("parent-dir #include", re.compile(r'#\s*include\s*[<"]\.\./')),
-    ("parent-dir CMake path", re.compile(r'(?:add_subdirectory|include|target_include_directories)\s*\([^)]*\.\./', re.IGNORECASE)),
+    (
+        "parent-dir CMake path",
+        re.compile(
+            r'(?:add_subdirectory|include|target_include_directories|add_test|set|file)\s*\([^)]*(?:\.\./|/\.\.(?:["\')\s;]|$))',
+            re.IGNORECASE,
+        ),
+    ),
     ("legacy tensor lib token", re.compile(r'\b' + 'gg' + 'ml' + r'[a-z0-9_]*', re.IGNORECASE)),
     ("legacy engine prefix", re.compile(r'\b' + 'lla' + 'ma_' + r'[a-z0-9_]*', re.IGNORECASE)),
+    ("legacy quantize/server binary", re.compile(r'\b' + 'lla' + r'ma-(?:quantize|server)\b', re.IGNORECASE)),
     ("legacy engine header", re.compile(r'[<"/\\]' + 'lla' + 'ma' + r'\.h\b', re.IGNORECASE)),
     ("legacy common/ include or path", re.compile(r'(?:#\s*include\s*[<"]|\b)' + 'com' + 'mon/', re.IGNORECASE)),
     ("legacy vendor/ include or path", re.compile(r'(?:#\s*include\s*[<"]|\b)' + 'ven' + 'dor/', re.IGNORECASE)),
+    ("external Strata path/token", re.compile(r'\b' + 'Strata' + r'Build\b|\bsaatvik-viniak-' + r'Strata\b', re.IGNORECASE)),
+    ("external Pyroclast path/token", re.compile(r'\b' + 'pyro' + r'clast\b', re.IGNORECASE)),
     ("CUDA arch macro", re.compile(r'__' + 'CU' + 'DA_ARCH__')),
     ("forbidden rocBLAS", re.compile(r'\broc' + 'blas\b', re.IGNORECASE)),
     ("forbidden hipBLAS/hipBLASLt", re.compile(r'\bhip' + 'blas(?:lt)?\b', re.IGNORECASE)),
@@ -53,6 +63,11 @@ FORBIDDEN_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     ("forbidden RCCL", re.compile(r'\brc' + 'cl\b', re.IGNORECASE)),
     ("forbidden Wave64 dead code", re.compile(r'\bwave' + r'64\b|warpSize\s*==\s*64', re.IGNORECASE)),
 ]
+
+CMAKE_PARENT_DIR_RE = re.compile(
+    r'(?:add_subdirectory|include|target_include_directories|add_test|set|file)\s*\([^)]*(?:\.\./|/\.\.(?:["\')\s;]|$))',
+    re.IGNORECASE | re.DOTALL,
+)
 
 FETCHCONTENT_BLOCK_RE = re.compile(
     r'FetchContent_Declare\s*\(\s*([A-Za-z0-9_.-]+)(.*?)\)',
@@ -67,8 +82,11 @@ def is_excluded_dir(name: str) -> bool:
 
 
 def iter_audited_files(root: pathlib.Path) -> Iterable[pathlib.Path]:
+    self_path = pathlib.Path(__file__).resolve()
     for path in sorted(root.rglob("*")):
         if not path.is_file():
+            continue
+        if path.resolve() == self_path:
             continue
         rel_parts = path.relative_to(root).parts
         if any(is_excluded_dir(part) for part in rel_parts[:-1]):
@@ -92,9 +110,9 @@ def audit_source_files(root: pathlib.Path) -> List[str]:
                     violations.append(
                         f"{rel}:{line_no}: forbidden {label}: {line.strip()}"
                     )
-        # Check multi-line CMake parent-directory references as well.
+        # Check multi-line CMake parent-directory references (including add_test COMMAND ".../..")
         if path.name == "CMakeLists.txt" or path.suffix == ".cmake":
-            if re.search(r'(?:add_subdirectory|include|target_include_directories)\s*\([^)]*\.\./', text, re.IGNORECASE):
+            if CMAKE_PARENT_DIR_RE.search(text):
                 violations.append(f"{rel}: forbidden multi-line parent-dir CMake reference")
     return violations
 
@@ -166,7 +184,7 @@ def run_self_test() -> int:
         (root / "ok.cpp").write_text('#include "valinor/core/log.hpp"\nint f() { return 32; }\n', encoding="utf-8")
         assert run_firewall_audit(root) == [], "Expected clean temp tree to pass"
 
-        # Inject violations and verify detection
+        # Inject violations in C++ and verify detection
         (root / "bad.cpp").write_text(
             '#include "../evil.h"\n'
             'int x = ' + 'gg' + 'ml_init();\n'
@@ -177,9 +195,34 @@ def run_self_test() -> int:
         )
         v = run_firewall_audit(root)
         assert len(v) >= 5, f"Expected >=5 violations, got {v}"
+        (root / "bad.cpp").unlink()
+
+        # CAT1-HIGH-1 regression: .py files MUST be audited (catch llama-quantize, StrataBuild, ggml, pyroclast)
+        (root / "bad_tool.py").write_text(
+            'EXE = "' + 'lla' + 'ma-quantize.exe"\n'
+            'SITE = r"C:\\Users\\x\\' + 'Strata' + 'Build\\rocm"\n'
+            'KIND = "' + 'GG' + 'ML_TYPE_Q4_K"\n'
+            'DIR = r"M:\\' + 'pyro' + 'clast\\model.gguf"\n',
+            encoding="utf-8",
+        )
+        v_py = run_firewall_audit(root)
+        assert len(v_py) >= 4, f"Expected >=4 Python firewall violations, got {v_py}"
+        (root / "bad_tool.py").unlink()
+
+        # CAT1-HIGH-3 regression: CMake add_test parent-dir traversal "${CMAKE_SOURCE_DIR}/.." MUST be caught!
+        (root / "tests").mkdir()
+        (root / "tests" / "CMakeLists.txt").write_text(
+            'add_test(\n'
+            '    NAME bad_escape\n'
+            '    COMMAND python3 foo.py --repo-root "${CMAKE_SOURCE_DIR}/.."\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        v_cm = run_firewall_audit(root)
+        assert any("parent-dir CMake" in item for item in v_cm), f"Expected parent-dir CMake violation, got {v_cm}"
+        (root / "tests" / "CMakeLists.txt").unlink()
 
         # Unpinned tag check
-        (root / "bad.cpp").unlink()
         (root / "CMakeLists.txt").write_text(
             'FetchContent_Declare(gooddep GIT_REPOSITORY https://example.com/x.git GIT_TAG v1.0.0)\n',
             encoding="utf-8",

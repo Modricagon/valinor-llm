@@ -52,7 +52,7 @@ EXCLUDED_DIRS: Set[str] = {
     "scripts",
 }
 
-AUDITED_SUBDIRS: Tuple[str, ...] = ("server", "engine")
+AUDITED_SUBDIRS: Tuple[str, ...] = ("core", "server", "engine")
 
 # Diagnostic / flushed stderr emission markers recognized inside an error handler block.
 LOG_EMISSION_RE = re.compile(
@@ -105,6 +105,8 @@ DIRECT_RAW_HIP_RE = re.compile(
 )
 
 HIP_SYMBOLIC_RE = re.compile(r"\bhipGetError(?:Name|String)\s*\(")
+HIP_GET_ERROR_STRING_RE = re.compile(r"\bhipGetErrorString\s*\(")
+HIP_GET_ERROR_NAME_RE = re.compile(r"\bhipGetErrorName\s*\(")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -481,12 +483,43 @@ def _check_raw_hip_error_codes(
     return violations
 
 
+def _check_bare_hip_error_string(
+    clean: str,
+    mask: str,
+    rel_path: str,
+) -> List[LoggingViolation]:
+    """Flag bare hipGetErrorString(err) calls lacking hipGetErrorName(...) in the same block (F-DIAG-01)."""
+    violations: List[LoggingViolation] = []
+    seen_lines: Set[int] = set()
+    for m in HIP_GET_ERROR_STRING_RE.finditer(clean):
+        blk_start, blk_end = find_enclosing_brace_span(mask, m.start())
+        blk_text = clean[blk_start:blk_end]
+        if HIP_GET_ERROR_NAME_RE.search(blk_text):
+            continue
+        line_no = _offset_to_line(clean, m.start())
+        if line_no not in seen_lines:
+            seen_lines.add(line_no)
+            violations.append(
+                LoggingViolation(
+                    location=f"{rel_path}:{line_no}",
+                    kind="BARE_HIP_ERROR_STRING",
+                    detail=(
+                        "bare hipGetErrorString(...) without hipGetErrorName(...) omits symbolic "
+                        "'hipError*' name and GPU diagnostic context (use runtime::hip_error_status() / "
+                        "format_hip_diagnostic() or pair with hipGetErrorName())"
+                    ),
+                )
+            )
+    return violations
+
+
 def audit_source_text(text: str, rel_path: str) -> List[LoggingViolation]:
     clean, mask = strip_cxx_comments_and_strings(text)
     violations: List[LoggingViolation] = []
     violations.extend(_check_unlogged_http_5xx(clean, mask, rel_path))
     violations.extend(_check_empty_catch_blocks(text, clean, mask, rel_path))
     violations.extend(_check_raw_hip_error_codes(clean, mask, rel_path))
+    violations.extend(_check_bare_hip_error_string(clean, mask, rel_path))
     return violations
 
 
@@ -526,10 +559,20 @@ def audit_tree(root: pathlib.Path) -> Tuple[List[LoggingViolation], int]:
 def run_selftest() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
+        (root / "core" / "src").mkdir(parents=True)
         (root / "server" / "src").mkdir(parents=True)
         (root / "engine" / "src" / "runtime").mkdir(parents=True)
 
         # 1. Clean fixture (logged HTTP 500, logged catch, documented intentional catch, symbolic HIP error)
+        clean_core = root / "core" / "src" / "clean_core.cpp"
+        clean_core.write_text(
+            "void probe_ok() {\n"
+            "    try { work(); } catch (const std::exception& ex) {\n"
+            "        core::log_diag_warn(\"core\", \"probe\", \"err\", ex.what(), \"Fix\");\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
         clean_server = root / "server" / "src" / "http_clean.cpp"
         clean_server.write_text(
             "void handle(Response& res, Status st) {\n"
@@ -561,7 +604,7 @@ def run_selftest() -> int:
         )
         v_clean, n_clean = audit_tree(root)
         assert v_clean == [], f"Expected clean fixture to pass, got: {v_clean}"
-        assert n_clean == 2, f"Expected 2 files audited, got {n_clean}"
+        assert n_clean == 3, f"Expected 3 files audited, got {n_clean}"
         assert main(["--root", str(root)]) == 0, "Expected CLI exit 0 on clean fixture"
 
         # 2. Violation 1: Unlogged HTTP 500 / dynamic 5xx / res.status = 503
@@ -636,9 +679,36 @@ def run_selftest() -> int:
         assert main(["--root", str(root)]) == 1, "Expected exit 1 on raw numeric hipError_t"
         bad_hip.unlink()
 
+        # 5. Violation 4 (F-DIAG-01): Bare hipGetErrorString(err) without hipGetErrorName(err)
+        bare_hip = root / "engine" / "src" / "runtime" / "bare_hip.cpp"
+        bare_hip.write_text(
+            "Status bad_bare(hipError_t err) {\n"
+            "    if (err != hipSuccess) {\n"
+            "        return Status::Error(ErrorCode::InternalError, hipGetErrorString(err));\n"
+            "    }\n"
+            "    return Status::Ok();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        v4, _ = audit_tree(root)
+        assert len(v4) == 1 and v4[0].kind == "BARE_HIP_ERROR_STRING", (
+            f"Expected 1 BARE_HIP_ERROR_STRING violation, got: {v4}"
+        )
+        assert main(["--root", str(root)]) == 1, "Expected exit 1 on bare hipGetErrorString"
+        bare_hip.unlink()
+
+        # 6. Violation 5 (F-DIAG-03): core/src/ is audited too (empty catch in core/src/ caught!)
+        bad_core = root / "core" / "src" / "bad_core.cpp"
+        bad_core.write_text("void f() { try { g(); } catch (...) {} }\n", encoding="utf-8")
+        v5, _ = audit_tree(root)
+        assert len(v5) == 1 and v5[0].kind == "EMPTY_CATCH_BLOCK", (
+            f"Expected 1 EMPTY_CATCH_BLOCK violation in core/src, got: {v5}"
+        )
+        bad_core.unlink()
+
         assert main(["--root", str(root)]) == 0, "Expected exit 0 after removing injected violations"
 
-    print("[check_error_logging] self-test PASS (clean + UNLOGGED_HTTP_5XX + EMPTY_CATCH_BLOCK + RAW_HIP_ERROR_CODE)")
+    print("[check_error_logging] self-test PASS (clean + UNLOGGED_HTTP_5XX + EMPTY_CATCH_BLOCK + RAW_HIP_ERROR_CODE + BARE_HIP_ERROR_STRING + core/)")
     return 0
 
 
@@ -675,7 +745,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  - {v.location} [{v.kind}]: {v.detail}", file=sys.stderr)
         return 1
 
-    print(f"[check_error_logging] PASS ({checked} server/engine files audited, 0 violations)")
+    print(f"[check_error_logging] PASS ({checked} core/server/engine files audited, 0 violations)")
     return 0
 
 

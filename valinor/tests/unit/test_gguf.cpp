@@ -3,6 +3,7 @@
 #include "valinor/core/fault_injector.hpp"
 #include "valinor/core/gguf.hpp"
 
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -900,25 +901,112 @@ TEST_CASE("GGUF corrupt, truncated, bad-magic, deep-nesting, and overflow reject
     CHECK(compute_tensor_byte_size(GgufQuantType::F32, std::array<uint64_t, 2>{1ULL << 40, 1ULL << 30}).error_code() == ErrorCode::Overflow);
 }
 
-TEST_CASE("Real Muse-Glimmer GGUF header read-only smoke test (skips gracefully if absent)") {
-    const std::filesystem::path muse_path =
-        R"(M:\pyroclast\Muse-Glimmer-1.5-30B-INT4\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf)";
+TEST_CASE("Synthetic 52-layer Muse-Glimmer GGUF summary & optional env-gated real GGUF smoke test") {
+    // 1. Deterministic host-independent synthetic 52-layer Muse-Glimmer Q4_K GGUF header summary
+    //    (covers all summary fields & dominant quant histogram branches identically on Windows & Linux CI!)
+    {
+        TempDirGuard tmp("valinor_test_gguf_synth_muse");
+        RealFileSystem fs;
+
+        GgufBuilder b(3);
+        b.add_string("general.architecture", "muse-glimmer");
+        b.add_string("general.name", "Muse-Glimmer-Synthetic-52L");
+        b.add_scalar<uint32_t>("muse-glimmer.block_count", GgufValueType::Uint32, 52u);
+        b.add_scalar<uint32_t>("muse-glimmer.embedding_length", GgufValueType::Uint32, 6656u);
+        b.add_scalar<uint32_t>("muse-glimmer.feed_forward_length", GgufValueType::Uint32, 19968u);
+        b.add_scalar<uint32_t>("muse-glimmer.attention.head_count", GgufValueType::Uint32, 32u);
+        b.add_scalar<uint32_t>("muse-glimmer.attention.head_count_kv", GgufValueType::Uint32, 2u);
+        b.add_scalar<uint32_t>("muse-glimmer.attention.key_length", GgufValueType::Uint32, 128u);
+        b.add_scalar<uint32_t>("muse-glimmer.attention.sliding_window", GgufValueType::Uint32, 2048u);
+        b.add_scalar<uint32_t>("muse-glimmer.context_length", GgufValueType::Uint32, 262144u);
+        b.add_tensor("token_embd.weight", {256, 64}, GgufQuantType::Q4_K);
+        b.add_tensor("blk.0.attn_q.weight", {256, 256}, GgufQuantType::Q4_K);
+        b.add_tensor("blk.0.attn_norm.weight", {256}, GgufQuantType::F32);
+        b.add_tensor("blk.0.ffn_gate.weight", {256, 512}, GgufQuantType::Q4_K);
+        b.add_tensor("blk.0.ffn_up.weight", {256, 512}, GgufQuantType::Q4_K);
+        b.add_tensor("blk.0.ffn_down.weight", {512, 256}, GgufQuantType::Q4_K);
+        b.add_tensor("output.weight", {256, 64}, GgufQuantType::Q6_K);
+
+        const auto p = tmp.dir / "synth_muse_52l.gguf";
+        REQUIRE(fs.write_all(p, b.build()).ok());
+
+        auto sum_res = read_gguf_summary(p);
+        REQUIRE(sum_res.ok());
+        const auto& sum = sum_res.value();
+        CHECK(sum.gguf_version == 3u);
+        CHECK(sum.architecture == "muse-glimmer");
+        CHECK(sum.block_count == 52u);
+        CHECK(sum.embedding_length == 6656u);
+        CHECK(sum.feed_forward_length == 19968u);
+        CHECK(sum.head_count == 32u);
+        CHECK(sum.head_count_kv == 2u);
+        CHECK(sum.key_length == 128u);
+        CHECK(sum.sliding_window == 2048u);
+        CHECK(sum.context_length == 262144u);
+        CHECK(sum.dominant_weight_quant == GgufQuantType::Q4_K);
+        CHECK(sum.embed_bytes > 0u);
+        CHECK(sum.ffn_dense_bytes > 0u);
+        CHECK(sum.q4k_dense_bytes > 0u);
+        CHECK(sum.dense_bytes > sum.ffn_dense_bytes);
+        CHECK_FALSE(sum.has_dropped_legacy_quants());
+        CHECK_FALSE(sum.is_moe());
+
+        // Exercise empty string metadata, large skipped string/array (> cursor chunk size),
+        // zero-alignment rejection, and malformed split filename edge cases.
+        GgufBuilder edge_b(3);
+        edge_b.add_string("general.architecture", "muse-glimmer");
+        edge_b.add_string("custom.empty_str", "");
+        edge_b.add_string("custom.big_skip", std::string(100000u, 'X')); // > 64 KiB reader buffer
+        edge_b.add_u8_array("custom.big_u8_arr", std::vector<uint8_t>(100000u, 7u));
+        edge_b.add_nested_array("custom.nested_skip", {{1u, 2u}, {3u, 4u}});
+        edge_b.add_tensor("w0", {32}, GgufQuantType::F32);
+        const auto edge_p = tmp.dir / "edge_skip.gguf";
+        REQUIRE(fs.write_all(edge_p, edge_b.build()).ok());
+        auto edge_res = read_gguf_summary(edge_p);
+        REQUIRE(edge_res.ok());
+        CHECK(edge_res.value().architecture == "muse-glimmer");
+
+        // Alignment == 0 must be rejected as CorruptFormat
+        GgufBuilder zero_align_b(3);
+        zero_align_b.add_scalar<uint32_t>("general.alignment", GgufValueType::Uint32, 0u);
+        zero_align_b.add_tensor("w0", {32}, GgufQuantType::F32);
+        const auto za_p = tmp.dir / "zero_align.gguf";
+        REQUIRE(fs.write_all(za_p, zero_align_b.build()).ok());
+        CHECK(read_gguf_summary(za_p).error_code() == ErrorCode::CorruptFormat);
+
+        // Split filename edge cases: "-of-" at offset < 2 and "--of-" with empty shard digits
+        const auto bad_s1 = tmp.dir / "-of-00002.gguf";
+        const auto bad_s2 = tmp.dir / "a--of-00002.gguf";
+        REQUIRE(fs.write_all(bad_s1, edge_b.build()).ok());
+        REQUIRE(fs.write_all(bad_s2, edge_b.build()).ok());
+        auto r_s1 = read_gguf_sharded(bad_s1);
+        auto r_s2 = read_gguf_sharded(bad_s2);
+        REQUIRE(r_s1.ok());
+        REQUIRE(r_s2.ok());
+        CHECK(r_s1.value().shards.size() == 1u);
+        CHECK(r_s2.value().shards.size() == 1u);
+    }
+
+    // 2. Optional env-gated real-model header smoke test (zero hardcoded personal paths!)
+    const char* env_path = std::getenv("VALINOR_TEST_MODEL_PATH");
+    if (env_path == nullptr || env_path[0] == '\0') {
+        return;
+    }
+    const std::filesystem::path model_path(env_path);
     RealFileSystem fs;
-    if (!fs.is_regular_file(muse_path)) {
-        MESSAGE("Skipping real Muse GGUF test (file not present on host): " << muse_path.string());
+    if (!fs.is_regular_file(model_path)) {
+        MESSAGE("Skipping optional VALINOR_TEST_MODEL_PATH GGUF test (absent): " << model_path.string());
         return;
     }
 
-    auto sum_res = read_gguf_summary(muse_path);
+    auto sum_res = read_gguf_summary(model_path);
     REQUIRE(sum_res.ok());
     const auto& sum = sum_res.value();
-    CHECK(sum.gguf_version == 3);
-    CHECK(sum.architecture == "muse-glimmer");
-    CHECK(sum.block_count == 52);
-    CHECK(sum.dominant_weight_quant == GgufQuantType::Q4_K);
-    CHECK(sum.dense_bytes > 10ULL * 1024 * 1024 * 1024);
+    CHECK(sum.gguf_version >= 2u);
+    CHECK_FALSE(sum.architecture.empty());
+    CHECK(sum.block_count > 0u);
+    CHECK(sum.total_tensor_bytes > 0u);
     CHECK_FALSE(sum.has_dropped_legacy_quants());
-    CHECK_FALSE(sum.is_moe());
 }
 
 TEST_CASE("WP 1C.4 GGUF summary tracks DFlash2 selector_codebook_bytes and dflash_fc_bytes") {

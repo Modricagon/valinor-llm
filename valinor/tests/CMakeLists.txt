@@ -186,6 +186,7 @@ if(VALINOR_ENABLE_HIP)
     )
 
     add_test(NAME valinor-test-runtime COMMAND valinor-test-runtime)
+    set_tests_properties(valinor-test-runtime PROPERTIES RESOURCE_LOCK gpu)
     if(WIN32 AND HIP_BIN_INSTALL_DIR)
         set_tests_properties(valinor-test-runtime PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
@@ -212,6 +213,7 @@ if(VALINOR_ENABLE_HIP)
     )
 
     add_test(NAME valinor-test-kernels-gemm COMMAND valinor-test-kernels-gemm)
+    set_tests_properties(valinor-test-kernels-gemm PROPERTIES RESOURCE_LOCK gpu)
     if(WIN32 AND HIP_BIN_INSTALL_DIR)
         set_tests_properties(valinor-test-kernels-gemm PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
@@ -233,6 +235,7 @@ if(VALINOR_ENABLE_HIP)
     )
 
     add_test(NAME valinor-test-kernels-attn-sampler COMMAND valinor-test-kernels-attn-sampler)
+    set_tests_properties(valinor-test-kernels-attn-sampler PROPERTIES RESOURCE_LOCK gpu)
     if(WIN32 AND HIP_BIN_INSTALL_DIR)
         set_tests_properties(valinor-test-kernels-attn-sampler PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
@@ -261,6 +264,7 @@ if(VALINOR_ENABLE_HIP)
     )
 
     add_test(NAME valinor-test-e2e COMMAND valinor-test-e2e)
+    set_tests_properties(valinor-test-e2e PROPERTIES RESOURCE_LOCK gpu)
     if(WIN32 AND HIP_BIN_INSTALL_DIR)
         set_tests_properties(valinor-test-e2e PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
@@ -290,6 +294,7 @@ if(VALINOR_ENABLE_HIP)
     )
 
     add_test(NAME valinor-test-spec-e2e COMMAND valinor-test-spec-e2e)
+    set_tests_properties(valinor-test-spec-e2e PROPERTIES RESOURCE_LOCK gpu)
     if(WIN32 AND HIP_BIN_INSTALL_DIR)
         set_tests_properties(valinor-test-spec-e2e PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
@@ -322,6 +327,7 @@ if(VALINOR_ENABLE_HIP)
     )
 
     add_test(NAME valinor-test-server COMMAND valinor-test-server)
+    set_tests_properties(valinor-test-server PROPERTIES RESOURCE_LOCK gpu)
     if(WIN32 AND HIP_BIN_INSTALL_DIR)
         set_tests_properties(valinor-test-server PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
@@ -353,6 +359,7 @@ if(VALINOR_ENABLE_HIP)
     )
 
     add_test(NAME valinor-test-bench-e2e COMMAND valinor-test-bench-e2e)
+    set_tests_properties(valinor-test-bench-e2e PROPERTIES RESOURCE_LOCK gpu)
     if(WIN32 AND HIP_BIN_INSTALL_DIR)
         set_tests_properties(valinor-test-bench-e2e PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
@@ -437,9 +444,36 @@ add_test(
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_roofline_gate.py" --selftest
 )
 
+get_filename_component(_valinor_parent_dir "${CMAKE_SOURCE_DIR}" DIRECTORY)
+
+set(_cpu_port_extra_args "")
+if(EXISTS "${_valinor_parent_dir}/scripts/package-linux.sh")
+    list(APPEND _cpu_port_extra_args --repo-root "${_valinor_parent_dir}")
+endif()
+find_program(_valinor_llvm_objdump
+    NAMES llvm-objdump
+    PATHS "${VALINOR_LLVM_BIN_DIR}"
+    NO_DEFAULT_PATH
+)
+if(NOT _valinor_llvm_objdump)
+    find_program(_valinor_llvm_objdump NAMES llvm-objdump)
+endif()
+if(_valinor_llvm_objdump)
+    get_filename_component(_valinor_objdump_dir "${_valinor_llvm_objdump}" DIRECTORY)
+    list(APPEND _cpu_port_extra_args
+        --llvm-bin "${_valinor_objdump_dir}"
+        --obj-dir "${CMAKE_BINARY_DIR}/core"
+        --obj-dir "${CMAKE_BINARY_DIR}/engine"
+        --obj-dir "${CMAKE_BINARY_DIR}/server"
+        --obj-dir "${CMAKE_BINARY_DIR}/monitor"
+    )
+endif()
+
 add_test(
     NAME check_cpu_portability
-    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_cpu_portability.py" --root "${CMAKE_SOURCE_DIR}"
+    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_cpu_portability.py"
+        --root "${CMAKE_SOURCE_DIR}"
+        ${_cpu_port_extra_args}
 )
 
 add_test(
@@ -457,10 +491,16 @@ add_test(
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_error_logging.py" --selftest
 )
 
-add_test(
-    NAME check_ecosystem_sync
-    COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_ecosystem_sync.py" --repo-root "${CMAKE_SOURCE_DIR}/.."
-)
+# Standalone /valinor/ builds (ADR-0002) have no parent monorepo; only register the
+# cross-repo ecosystem sync gate when sibling launcher and packaging scripts exist.
+if(EXISTS "${_valinor_parent_dir}/tools/valinor-launcher/launcher-core.cpp" AND
+   EXISTS "${_valinor_parent_dir}/scripts/package-linux.sh")
+    add_test(
+        NAME check_ecosystem_sync
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/check_ecosystem_sync.py"
+            --repo-root "${_valinor_parent_dir}"
+    )
+endif()
 
 add_test(
     NAME check_ecosystem_sync_selftest

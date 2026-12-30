@@ -151,8 +151,8 @@ set "PATH=$RocmPath\bin;$RocmPath\lib\llvm\bin;$(Split-Path $NinjaExe);%PATH%"
   -DCMAKE_PREFIX_PATH="$RocmCmake" ^
   -DCMAKE_C_COMPILER="$ClangC" ^
   -DCMAKE_CXX_COMPILER="$ClangCXX" ^
-  -DCMAKE_C_FLAGS="-march=x86-64-v3" ^
-  -DCMAKE_CXX_FLAGS="-march=x86-64-v3"
+  -DCMAKE_C_FLAGS="-march=x86-64" ^
+  -DCMAKE_CXX_FLAGS="-march=x86-64"
 if errorlevel 1 exit /b 1
 "$CmakeExe" --build "$FullNativeBuildDir" --target valinor-server valinor-engine
 "@

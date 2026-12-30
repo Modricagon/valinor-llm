@@ -359,7 +359,13 @@ def format_scorecard_markdown(report: Dict[str, Any]) -> str:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     valinor_dir = pathlib.Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description="Valinor Native 36-Row Quant-Slice Roofline Scorecard Runner")
-    parser.add_argument("--slice-dir", type=pathlib.Path, default=pathlib.Path(r"D:\Models\quant-slices-muse-2L"))
+    default_slice_dir = os.environ.get("VALINOR_QUANT_SLICE_DIR")
+    parser.add_argument(
+        "--slice-dir",
+        type=pathlib.Path,
+        default=pathlib.Path(default_slice_dir) if default_slice_dir else None,
+        help="Directory containing quant-slice GGUFs and manifest.json (or set VALINOR_QUANT_SLICE_DIR)",
+    )
     parser.add_argument("--engine-bin", type=pathlib.Path, default=resolve_default_engine_bin(valinor_dir))
     parser.add_argument("--only", type=str, default="", help="Optional CSV of quant names to benchmark")
     parser.add_argument("--l2-flush-mb", type=int, default=0, help="Rule B MALL flush MiB between decode iterations (0=off)")
@@ -370,6 +376,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     t0_all = time.perf_counter()
+    if args.slice_dir is None:
+        print(
+            "[bench_quant_slices] ERROR: --slice-dir is required (or set VALINOR_QUANT_SLICE_DIR)",
+            file=sys.stderr,
+        )
+        return 2
     manifest_path = args.slice_dir / "manifest.json"
     if not manifest_path.is_file():
         print(f"[bench_quant_slices] ERROR: manifest.json not found at {manifest_path}", file=sys.stderr)

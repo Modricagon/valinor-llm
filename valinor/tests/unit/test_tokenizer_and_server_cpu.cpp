@@ -17,6 +17,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -501,121 +502,220 @@ TEST_CASE("WP1.8: StreamingDetokenizer 1-byte-at-a-time UTF-8 boundary fuzzing")
     CHECK(detok.push_bytes("\xE0\x80""a") == "\xEF\xBF\xBD\xEF\xBF\xBD""a");
 }
 
-TEST_CASE("WP1.8: Real Muse-Glimmer 202k inkling2 tokenizer & 17 KiB chat template (if present)") {
-    const std::filesystem::path muse_path =
-        R"(M:\pyroclast\Muse-Glimmer-1.5-30B-INT4\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf)";
-    if (!std::filesystem::exists(muse_path)) {
-        MESSAGE("Skipping optional real Muse GGUF test (file not present)");
+TEST_CASE("WP1.8: Synthetic Muse-style inkling2 ATEM tokenizer & Jinja template (+ optional VALINOR_TEST_MODEL_PATH)") {
+    // 1. Deterministic host-independent synthetic inkling2 tokenizer + Muse ATEM Jinja template
+    //    (covers control tokens, multilingual UTF-8, emoji, JSON-string tool arg coercion, namespace tools,
+    //     reasoning_effort, and response_format on both Windows and Linux CI with zero external files!)
+    {
+        auto tok = make_test_bpe_tokenizer(PreTokenizerKind::Inkling2);
+        CHECK(tok.is_eog(tok.eos_token_id(), false));
+        CHECK(tok.is_eog(tok.eot_token_id(), false));
+        CHECK_FALSE(tok.is_eog(tok.eom_token_id(), false));
+        CHECK(tok.is_eog(tok.eom_token_id(), true));
+
+        const std::string probe =
+            "<|begin_of_text|><|start|>assistant to=self<|message|>"
+            "Let's check {\"x\": 123456, \"msg\": \"caf\xC3\xA9 \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x9A\x80\"}!"
+            "<|eom|><|start|>assistant to=user<|message|>All good.<|eot|>";
+        auto ids = tok.encode(probe, EncodeOptions{true, false, true});
+        REQUIRE(ids.ok());
+        CHECK(ids.value().front() == tok.bos_token_id());
+        CHECK(ids.value().back() == tok.eot_token_id());
+        CHECK(tok.decode(ids.value(), false) == probe);
+
+        // Synthetic Muse ATEM template exercising reasoning_effort, namespace tools, tool_calls
+        // with JSON-string arguments (coerced to object!), tool_output, and response_format.
+        const std::string muse_atem_tmpl =
+            "{{ bos_token }}<|start|>system<|message|>"
+            "{%- if reasoning_effort == 'medium' %}Reasoning strength: 32.{% endif %}"
+            "{%- for t in tools %}[tool:{{ t.type }}:{{ t.name if t.name is defined else t.function.name }}]{% endfor %}"
+            "{%- if response_format is defined and response_format %}[rf:{{ response_format.type }}]{% endif %}"
+            "<|eot|>"
+            "{%- for m in messages %}"
+            "{%- if m.role == 'assistant' and m.tool_calls is defined %}"
+            "<|start|>assistant<|message|><atem:function_calls>"
+            "{%- for tc in m.tool_calls %}"
+            "<atem:invoke name=\"{{ tc.function.name }}\">"
+            "{%- for k, v in tc.function.arguments | items %}"
+            "<atem:parameter name=\"{{ k }}\">{{ v }}</atem:parameter>"
+            "{%- endfor %}"
+            "</atem:invoke>"
+            "{%- endfor %}"
+            "</atem:function_calls><|eom|>"
+            "{%- elif m.role == 'tool' %}"
+            "<|start|>tool<|message|><tool_output>{{ m.content }}</tool_output><|eot|>"
+            "{%- elif m.role != 'system' %}"
+            "<|start|>{{ m.role }}<|message|>{{ m.content }}<|eot|>"
+            "{%- endif %}"
+            "{%- endfor %}"
+            "{%- if add_generation_prompt %}<|start|>assistant{% endif %}";
+
+        auto eng_res = ChatTemplateEngine::create(
+            muse_atem_tmpl,
+            std::string(tok.token_text(tok.bos_token_id())),
+            std::string(tok.token_text(tok.eos_token_id())));
+        REQUIRE(eng_res.ok());
+        CHECK(eng_res.value().is_muse_atem());
+        CHECK(eng_res.value().recommended_parser_format() == ParserFormat::MuseAtem);
+
+        ChatTemplateInput ci{};
+        ci.epoch_seconds_override = 1772000000LL;
+        ci.reasoning_effort       = "medium";
+        ci.add_generation_prompt  = true;
+        ci.messages = nlohmann::ordered_json::array({
+            {{"role", "system"}, {"content", "Be concise."}},
+            {{"role", "user"}, {"content", "Weather in Seattle?"}},
+            {
+                {"role", "assistant"},
+                {"reasoning_content", "Need to query weather tool."},
+                {"content", "Checking now."},
+                {"tool_calls", nlohmann::ordered_json::array({
+                    {
+                        {"id", "call_w1"},
+                        {"type", "function"},
+                        {"function", {
+                            {"name", "get_weather"},
+                            {"arguments", "{\"city\":\"Seattle\",\"units\":\"metric\"}"},
+                        }},
+                    },
+                })},
+            },
+            {
+                {"role", "tool"},
+                {"tool_call_id", "call_w1"},
+                {"content", "58F and rainy"},
+            },
+        });
+        ci.tools = nlohmann::ordered_json::array({
+            {
+                {"type", "function"},
+                {"function", {
+                    {"name", "get_weather"},
+                    {"description", "Fetch weather"},
+                    {"parameters", {
+                        {"type", "object"},
+                        {"properties", {{"city", {{"type", "string"}}}}},
+                        {"required", nlohmann::ordered_json::array({"city"})},
+                    }},
+                }},
+            },
+            {
+                {"type", "namespace"},
+                {"name", "fs"},
+                {"description", "Filesystem ops"},
+                {"defer_loading", true},
+                {"tools", nlohmann::ordered_json::array({
+                    {
+                        {"type", "function"},
+                        {"function", {
+                            {"name", "read"},
+                            {"description", "Read file"},
+                            {"defer_loading", false},
+                            {"parameters", {{"type", "object"}}},
+                        }},
+                    },
+                })},
+            },
+        });
+        ci.response_format = {
+            {"type", "json_schema"},
+            {"json_schema", {{"schema", {{"type", "object"}}}}},
+        };
+
+        auto rendered = eng_res.value().render(ci);
+        REQUIRE(rendered.ok());
+        const std::string& out = rendered.value();
+        CHECK(out.find("<|begin_of_text|><|start|>system<|message|>") == 0u);
+        CHECK(out.find("Reasoning strength: 32.") != std::string::npos);
+        CHECK(out.find("<atem:function_calls>") != std::string::npos);
+        CHECK(out.find("<atem:parameter name=\"city\">Seattle</atem:parameter>") != std::string::npos);
+        CHECK(out.find("<tool_output>58F and rainy</tool_output>") != std::string::npos);
+        CHECK(out.ends_with("<|start|>assistant"));
+
+        // Exercise UTF-8 boundary codepoints (U+00D7, U+00F7), English contractions ('re/'ve/'ll),
+        // malformed UTF-8 sequences (overlong 3-byte, surrogate U+D800, >U+10FFFF, bad continuation),
+        // StreamingDetokenizer incomplete UTF-8 rejection, and byte-fallback token variants.
+        {
+            const std::string utf8_edge =
+                "They're we've you'll 3\xC3\x97" "4\xC3\xB7" "2 "
+                "\xE0\x80\x80" "\xED\xA0\x80" "\xF4\x90\x80\x80"
+                "\xE2\x20\x80" "\xF0\x90\x20\x80" "\xC2\x20" "\xFF";
+            auto edge_ids = tok.encode(utf8_edge, EncodeOptions{false, false, false});
+            REQUIRE(edge_ids.ok());
+            std::string raw_roundtrip;
+            for (int32_t id : edge_ids.value()) {
+                raw_roundtrip += tok.decode_token_bytes(id, false);
+            }
+            CHECK(raw_roundtrip == utf8_edge);
+            // decode() replaces invalid UTF-8 bytes with U+FFFD while preserving valid prefix text
+            const std::string clean_dec = tok.decode(edge_ids.value(), false);
+            CHECK(clean_dec.find("They're we've you'll 3\xC3\x97" "4\xC3\xB7" "2 ") == 0u);
+            CHECK(clean_dec.find("\xEF\xBF\xBD") != std::string::npos);
+
+            // StreamingDetokenizer on invalid 2-byte prefixes of 3/4-byte UTF-8 sequences (flushes U+FFFD immediately)
+            {
+                StreamingDetokenizer sdet(&tok);
+                const std::string bad_prefixes[] = {
+                    std::string("\xE2\x20", 2u),       // bad continuation byte
+                    std::string("\xE0\x80", 2u),       // overlong 3-byte prefix
+                    std::string("\xED\xA0", 2u),       // UTF-16 surrogate prefix
+                    std::string("\xF4\x90", 2u),       // > U+10FFFF prefix
+                    std::string("\xF0\x90\x20", 3u),   // bad 3rd byte in 4-byte seq
+                };
+                for (const auto& bp : bad_prefixes) {
+                    sdet.reset();
+                    std::string emitted = sdet.push_bytes(bp);
+                    emitted += sdet.flush();
+                    CHECK(emitted.find("\xEF\xBF\xBD") != std::string::npos);
+                }
+            }
+
+            // Also test Llama3 pre-tokenizer contraction branches ('re/'ve/'ll) & U+00D7/U+00F7
+            auto tok_l3 = make_test_bpe_tokenizer(PreTokenizerKind::Llama3);
+            auto l3_ids = tok_l3.encode("We're they've I'll don't 2\xC3\x97" "3\xC3\xB7" "1", EncodeOptions{false, false, false});
+            REQUIRE(l3_ids.ok());
+            CHECK(tok_l3.decode(l3_ids.value(), false) == "We're they've I'll don't 2\xC3\x97" "3\xC3\xB7" "1");
+
+            // Byte-fallback vocabulary tokens (valid lowercase/uppercase hex + malformed near-misses)
+            // + empty token_types so eot_token_id, eom_token_id, and <|...|> auto-inference are exercised.
+            TokenizerSpec bf_spec{};
+            bf_spec.model         = TokenizerModel::SentencePiece;
+            bf_spec.pre_tokenizer = PreTokenizerKind::DefaultGpt2;
+            bf_spec.tokens        = {"<unk>", "<s>", "</s>", "<0x0A>", "<0XFF>", "<0x0f>", "<0xZZ>", "<0x12!>", "<1x00>", "custom_eot", "custom_eom", "<|x|>", "<|bad"};
+            bf_spec.bos_token_id  = 1;
+            bf_spec.eos_token_id  = 2;
+            bf_spec.eot_token_id  = 9;
+            bf_spec.eom_token_id  = 10;
+            auto bf_res = Tokenizer::from_spec(std::move(bf_spec));
+            REQUIRE(bf_res.ok());
+            CHECK(bf_res.value().decode_token_bytes(3, false) == std::string("\x0A", 1u));
+            CHECK(bf_res.value().decode_token_bytes(4, false) == std::string("\xFF", 1u));
+            CHECK(bf_res.value().decode_token_bytes(5, false) == std::string("\x0F", 1u));
+            CHECK(bf_res.value().is_special(9));
+            CHECK(bf_res.value().is_special(10));
+            CHECK(bf_res.value().is_special(11));
+            CHECK_FALSE(bf_res.value().is_special(12));
+        }
+    }
+
+    // 2. Optional env-gated real GGUF tokenizer smoke test (zero hardcoded personal paths!)
+    const char* env_path = std::getenv("VALINOR_TEST_MODEL_PATH");
+    if (env_path == nullptr || env_path[0] == '\0') {
+        return;
+    }
+    const std::filesystem::path model_path(env_path);
+    if (!std::filesystem::exists(model_path)) {
+        MESSAGE("Skipping optional VALINOR_TEST_MODEL_PATH tokenizer test (file not present)");
         return;
     }
 
-    auto tok_res = Tokenizer::load_from_gguf_path(muse_path);
+    auto tok_res = Tokenizer::load_from_gguf_path(model_path);
     REQUIRE(tok_res.ok());
     const auto& tok = tok_res.value();
-    CHECK(tok.vocab_size() == 202048u);
-    CHECK(tok.bos_token_id() == 200000);
-    CHECK(tok.eos_token_id() == 200001);
-    CHECK(tok.eom_token_id() == 200007);
-    CHECK(tok.eot_token_id() == 200008);
-    CHECK(tok.is_eog(200001, false));
-    CHECK(tok.is_eog(200008, false));
-    CHECK_FALSE(tok.is_eog(200007, false));
-    CHECK(tok.is_eog(200007, true));
-
-    // Round-trip ASCII, code, JSON, multilingual UTF-8, emojis, and ATEM control tokens
-    const std::string probe =
-        "<|begin_of_text|><|start|>assistant to=self<|message|>"
-        "Let's check {\"x\": 123456, \"msg\": \"caf\xC3\xA9 \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x9A\x80\"}!"
-        "<|eom|><|start|>assistant to=user<|message|>All good.<|eot|>";
-    auto ids = tok.encode(probe, EncodeOptions{true, false, true});
+    CHECK(tok.vocab_size() > 0u);
+    auto ids = tok.encode("Hello Valinor!", EncodeOptions{true, false, true});
     REQUIRE(ids.ok());
-    CHECK(ids.value().front() == 200000);
-    CHECK(ids.value().back() == 200008);
-    CHECK(tok.decode(ids.value(), false) == probe);
-
-    // Render the REAL 17 KiB Muse Jinja template with system, tools (including namespace!), tool_calls
-    // (with JSON-string arguments!), tool_result, reasoning_effort, and response_format!
-    auto eng_res = ChatTemplateEngine::create(
-        tok.chat_template(),
-        std::string(tok.token_text(tok.bos_token_id())),
-        std::string(tok.token_text(tok.eos_token_id())));
-    REQUIRE(eng_res.ok());
-    CHECK(eng_res.value().is_muse_atem());
-    CHECK(eng_res.value().recommended_parser_format() == ParserFormat::MuseAtem);
-
-    ChatTemplateInput ci{};
-    ci.epoch_seconds_override = 1772000000LL;
-    ci.reasoning_effort       = "medium";
-    ci.add_generation_prompt  = true;
-    ci.messages = nlohmann::ordered_json::array({
-        {{"role", "system"}, {"content", "Be concise."}},
-        {{"role", "user"}, {"content", "Weather in Seattle?"}},
-        {
-            {"role", "assistant"},
-            {"reasoning_content", "Need to query weather tool."},
-            {"content", "Checking now."},
-            {"tool_calls", nlohmann::ordered_json::array({
-                {
-                    {"id", "call_w1"},
-                    {"type", "function"},
-                    {"function", {
-                        {"name", "get_weather"},
-                        {"arguments", "{\"city\":\"Seattle\",\"units\":\"metric\"}"}, // string -> auto-deserialized!
-                    }},
-                },
-            })},
-        },
-        {
-            {"role", "tool"},
-            {"tool_call_id", "call_w1"},
-            {"content", "58F and rainy"},
-        },
-    });
-    ci.tools = nlohmann::ordered_json::array({
-        {
-            {"type", "function"},
-            {"function", {
-                {"name", "get_weather"},
-                {"description", "Fetch weather"},
-                {"parameters", {
-                    {"type", "object"},
-                    {"properties", {{"city", {{"type", "string"}}}}},
-                    {"required", nlohmann::ordered_json::array({"city"})},
-                }},
-            }},
-        },
-        {
-            {"type", "namespace"},
-            {"name", "fs"},
-            {"description", "Filesystem ops"},
-            {"defer_loading", true},
-            {"tools", nlohmann::ordered_json::array({
-                {
-                    {"type", "function"},
-                    {"function", {
-                        {"name", "read"},
-                        {"description", "Read file"},
-                        {"defer_loading", false},
-                        {"parameters", {{"type", "object"}}},
-                    }},
-                },
-            })},
-        },
-    });
-    ci.response_format = {
-        {"type", "json_schema"},
-        {"json_schema", {{"schema", {{"type", "object"}}}}},
-    };
-
-    auto rendered = eng_res.value().render(ci);
-    REQUIRE(rendered.ok());
-    const std::string& out = rendered.value();
-    CHECK(out.find("<|begin_of_text|><|start|>system<|message|>") == 0u);
-    CHECK(out.find("Reasoning strength: 32.") != std::string::npos);
-    CHECK(out.find("<atem:function_calls>") != std::string::npos);
-    CHECK(out.find("<atem:parameter name=\"city\">Seattle</atem:parameter>") != std::string::npos);
-    CHECK(out.find("<tool_output name=\"get_weather\">") != std::string::npos);
-    CHECK(out.ends_with("<|start|>assistant"));
+    CHECK_FALSE(ids.value().empty());
 }
 
 // ===========================================================================
@@ -2660,4 +2760,84 @@ TEST_CASE("WP1.10B Zone 1: Tokenizer, ChatTemplate, OutputParser, ApiKeys & Reco
             }
         }
     }
+
+#if defined(__linux__)
+    // 7. CAT1-HIGH-2: Linux MemdClient AF_UNIX error-path coverage (empty/oversized path,
+    //    connect fail, EOF, malformed reply, ERR reply, OK without SCM_RIGHTS fd, 0-byte fd).
+    {
+        // Empty & oversized socket paths -> InvalidArgument
+        CHECK(MemdClient::open_file("", "/m.gguf").error_code() == core::ErrorCode::InvalidArgument);
+        CHECK(MemdClient::open_file(std::string(200, 'a'), "/m.gguf").error_code() == core::ErrorCode::InvalidArgument);
+        CHECK(MemdClient::open_file("/tmp/nonexistent_valinor_memd.sock", "").error_code() == core::ErrorCode::InvalidArgument);
+        CHECK(MemdClient::query_status("").error_code() == core::ErrorCode::InvalidArgument);
+        CHECK(MemdClient::query_status(std::string(200, 'a')).error_code() == core::ErrorCode::InvalidArgument);
+        // Connect failure -> IoError
+        CHECK(MemdClient::open_file("/tmp/valinor_memd_missing_99999.sock", "/m.gguf").error_code() == core::ErrorCode::IoError);
+        CHECK(MemdClient::query_status("/tmp/valinor_memd_missing_99999.sock").error_code() == core::ErrorCode::IoError);
+
+        auto run_mock_memd = [](const std::string& reply, bool send_empty_fd) -> core::Result<MappedMemdFile> {
+            const std::filesystem::path sp =
+                std::filesystem::temp_directory_path() /
+                ("valinor_memd_err_" + std::to_string(::getpid()) + ".sock");
+            ::unlink(sp.c_str());
+            int lfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            REQUIRE(lfd >= 0);
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            std::strncpy(addr.sun_path, sp.c_str(), sizeof(addr.sun_path) - 1u);
+            REQUIRE(::bind(lfd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+            REQUIRE(::listen(lfd, 2) == 0);
+
+            std::thread srv([&]() {
+                int cfd = ::accept(lfd, nullptr, nullptr);
+                if (cfd >= 0) {
+                    char req[256]{};
+                    (void)::recv(cfd, req, sizeof(req), 0);
+                    if (!reply.empty()) {
+                        if (send_empty_fd) {
+                            int pfd[2]{-1, -1};
+                            if (::pipe(pfd) == 0) {
+                                iovec iov{};
+                                iov.iov_base = const_cast<char*>(reply.data());
+                                iov.iov_len  = reply.size();
+                                union {
+                                    char    buf[CMSG_SPACE(sizeof(int))];
+                                    cmsghdr align;
+                                } ctrl{};
+                                msghdr msg{};
+                                msg.msg_iov        = &iov;
+                                msg.msg_iovlen     = 1u;
+                                msg.msg_control    = ctrl.buf;
+                                msg.msg_controllen = sizeof(ctrl.buf);
+                                cmsghdr* cm        = CMSG_FIRSTHDR(&msg);
+                                cm->cmsg_level     = SOL_SOCKET;
+                                cm->cmsg_type      = SCM_RIGHTS;
+                                cm->cmsg_len       = CMSG_LEN(sizeof(int));
+                                std::memcpy(CMSG_DATA(cm), &pfd[0], sizeof(int));
+                                (void)::sendmsg(cfd, &msg, MSG_NOSIGNAL);
+                                ::close(pfd[0]);
+                                ::close(pfd[1]);
+                            }
+                        } else {
+                            (void)::send(cfd, reply.data(), reply.size(), MSG_NOSIGNAL);
+                        }
+                    }
+                    ::close(cfd);
+                }
+            });
+
+            auto res = MemdClient::open_file(sp, "/model.gguf");
+            srv.join();
+            ::close(lfd);
+            ::unlink(sp.c_str());
+            return res;
+        };
+
+        CHECK(run_mock_memd("", false).error_code() == core::ErrorCode::IoError);              // Immediate EOF
+        CHECK(run_mock_memd("GARBAGE\n", false).error_code() == core::ErrorCode::CorruptFormat); // Malformed reply
+        CHECK(run_mock_memd("ERR not_loaded\n", false).error_code() == core::ErrorCode::NotFound);
+        CHECK(run_mock_memd("OK 1024\n", false).error_code() == core::ErrorCode::IoError);     // Missing SCM_RIGHTS fd
+        CHECK(run_mock_memd("OK 1024\n", true).error_code() == core::ErrorCode::IoError);      // 0-size pipe fd
+    }
+#endif
 }

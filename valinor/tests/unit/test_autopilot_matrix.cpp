@@ -1018,4 +1018,71 @@ TEST_CASE("WP-H1 Matrix 4: Regression Guards for Tight-RAM DenseHostStream, Tigh
         CHECK(p.arena_margin_mib <= 6144);
         check_four_invariants(in, p, "strix-halo-32g-tight-ram");
     }
+
+    // 6. F-AUTO-04 Cross-Layer Runtime Allocation Parity Guard:
+    //    Independently verify plan_autopilot() against MuseGlimmerRunner/DFlash2Drafter/TpWorld
+    //    runtime formulas (2x SWA ring, 5x tap_bufs_f16, TP P2P scratch + inboxes, Rank-0 codebooks,
+    //    and ROCm/WDDM runtime overhead) so planned_total_vram_mib can NEVER drift silently from hardware!
+    {
+        const auto muse = models[2].summary; // muse-INT4-Q4_K (14,947 MiB, 52L, H=6656, FFN=19968)
+        GgufModelSummary real_dflash = drafters[2].summary.value();
+        real_dflash.total_tensor_bytes      = 1788ULL * kMiB;
+        real_dflash.selector_codebook_bytes = 200ULL * kMiB;
+        real_dflash.dflash_fc_bytes         = 119ULL * kMiB;
+
+        // 6a. Linux 2x RX 7900 XT (ALL_VRAM TP=2, 262k F16, ub=4096):
+        //     Independent runtime tally:
+        //       Static    = (14947 - 722) * 0.5 + 722 = 7,834.5 MiB
+        //       KV        = (13 * 16420 + 39 * 772) * 8 KiB = 1,902.9 MiB (EXACT 17,192 blocks)
+        //       Scratch   = Arena (~800) + TP P2P/inboxes (~325) + Rank-0 codebooks (200) + ROCm (~340) = ~1,665 MiB
+        //       DynPool   = (1588 + 62) / 2 + 4 = 829 MiB
+        //       Total     = ~12,232 MiB vs live CT 121 2x actual 12,299 MiB (+0.55% drift!)
+        AutopilotInput in_2x;
+        in_2x.hw      = make_hw(false, 16u, 128u * 1024u, 100u * 1024u, {
+            make_gpu(0, 110000u, 20464u, 29u),
+            make_gpu(1, 110000u, 20464u, 29u),
+        });
+        in_2x.model   = muse;
+        in_2x.drafter = real_dflash;
+        const auto p2x = plan_autopilot(in_2x);
+        REQUIRE(p2x.supported);
+        check_four_invariants(in_2x, p2x, "f-auto-04-ct121-2x-parity");
+        const uint64_t expected_kv_2x_mib =
+            static_cast<uint64_t>(std::llround(((13.0 * 16420.0 + 39.0 * 772.0) * 8192.0) / kBytesPerMibD));
+        CHECK(std::abs(static_cast<int64_t>(p2x.planned_state_kv_mib) - static_cast<int64_t>(expected_kv_2x_mib)) <= 4);
+        CHECK(p2x.planned_total_vram_mib >= 12050u);
+        CHECK(p2x.planned_total_vram_mib <= 12500u);
+
+        // 6b. Windows 1x RX 9070 XT (16,191 total / 15,419 budget, K=6 DenseHostStream):
+        //     Independent runtime tally: Static (~12,942) + KV (~245) + ArenaScratch (~254) +
+        //     WinDriver (~350) + DynPool (~1,534) = ~15,325 MiB vs live 15,339 MiB (+0.09% drift!)
+        AutopilotInput in_win;
+        in_win.hw      = make_hw(true, 16u, 64u * 1024u, 48u * 1024u, {
+            make_gpu(0, 120001u, 16191u, 2u, 15419u),
+        });
+        in_win.model   = muse;
+        in_win.drafter = real_dflash;
+        const auto pwin = plan_autopilot(in_win);
+        REQUIRE(pwin.supported);
+        check_four_invariants(in_win, pwin, "f-auto-04-win-9070xt-parity");
+        CHECK(pwin.host_stream_ffn_layers == 6u);
+        CHECK(pwin.planned_total_vram_mib >= 15200u);
+        CHECK(pwin.planned_total_vram_mib <= 15419u);
+
+        // 6c. Vision headroom on ALL_VRAM (Ora-2.5bpw on 16 GiB RX 9070 XT) MUST include taps + Win driver (~350 MiB)
+        //     so main.cpp's rank0_headroom_bytes never inherits ~493 MiB of phantom headroom!
+        AutopilotInput in_vis = in_win;
+        in_vis.model                  = models[0].summary; // muse-Ora-2.5bpw (12,288 MiB)
+        in_vis.overrides.has_mmproj   = true;
+        in_vis.overrides.mmproj_bytes = 1200ULL * kMiB;
+        in_vis.overrides.mmproj_lazy_gpu = false;
+        in_vis.overrides.src_mmproj_lazy = SettingSource::Cli;
+        const auto pvis = plan_autopilot(in_vis);
+        REQUIRE(pvis.supported);
+        check_four_invariants(in_vis, pvis, "f-auto-04-vision-no-phantom-headroom");
+        // Scratch on ALL_VRAM with 5-layer DFlash2 MUST include both taps and Windows runtime overhead!
+        if (pvis.host_arena_mode == HostArenaMode::AllVram && pvis.draft_kind != DraftKind::None) {
+            CHECK(pvis.planned_scratch_mib >= 600u);
+        }
+    }
 }

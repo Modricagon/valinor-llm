@@ -722,7 +722,13 @@ def run_self_test() -> int:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     valinor_dir = pathlib.Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description="Valinor Native 36-Slice Quant Verification Suite (Passes 1-5)")
-    parser.add_argument("--slice-dir", type=pathlib.Path, default=pathlib.Path(r"D:\Models\quant-slices-muse-2L"))
+    default_slice_dir = os.environ.get("VALINOR_QUANT_SLICE_DIR")
+    parser.add_argument(
+        "--slice-dir",
+        type=pathlib.Path,
+        default=pathlib.Path(default_slice_dir) if default_slice_dir else None,
+        help="Directory containing quant-slice GGUFs and manifest.json (or set VALINOR_QUANT_SLICE_DIR)",
+    )
     parser.add_argument("--engine-bin", type=pathlib.Path, default=resolve_default_engine_bin(valinor_dir))
     parser.add_argument("--only", type=str, default="", help="Optional CSV of quant names to test (e.g. Q4_K,IQ2_XS)")
     parser.add_argument("--skip-tp", action="store_true", help="Skip Pass 4 TP=2 sharding parity check")
@@ -737,6 +743,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_self_test()
 
     t0_all = time.perf_counter()
+    if args.slice_dir is None:
+        print(
+            "[test_quant_slices] ERROR: --slice-dir is required (or set VALINOR_QUANT_SLICE_DIR)",
+            file=sys.stderr,
+        )
+        return 2
     manifest_path = args.slice_dir / "manifest.json"
     if not manifest_path.is_file():
         print(f"[test_quant_slices] ERROR: manifest.json not found at {manifest_path}", file=sys.stderr)

@@ -2356,10 +2356,13 @@ TEST_CASE("WP 1C.4 Autopilot 16 GiB DENSE_HOST_STREAM Layer Minimization (K <= 7
         CHECK(p.n_ubatch == 2048);
         const double total_planned = p.planned_static_weights_mib + p.planned_state_kv_mib +
                                      p.planned_scratch_mib + p.planned_dynamic_pool_mib;
-        CHECK(total_planned <= 15419.0 - 420.0);
+        // planned_scratch_mib now includes ~350 MiB Windows WDDM/HIP runtime/code-object overhead,
+        // so total_planned (~15,325 MiB) tracks real OS VRAM (15,339 MiB) within <1% while leaving >70 MiB headroom!
+        CHECK(total_planned <= 15419.0 - 70.0);
+        CHECK(total_planned >= 15200.0);
         CHECK(p.planned_static_weights_mib > 12000.0);
         CHECK(p.planned_state_kv_mib > 150.0);
-        CHECK(p.planned_scratch_mib > 200.0);
+        CHECK(p.planned_scratch_mib > 500.0);
         CHECK(p.planned_dynamic_pool_mib > 1400.0);
     }
 
@@ -2573,7 +2576,8 @@ TEST_CASE("Track 1 Issue #2: --ignore-busy Dry-Run & Always-Populated Pre-Load V
     }
 
     // 2. Busy Linux 2x 20 GiB 7900 XT TP=2 + mmproj with --ignore-busy:
-    //    restores idle VRAM to vram_total - 512, splits static weights across 2 ranks, populates vision_extra!
+    //    uniformly normalizes idle VRAM to vram_total - 256, splits static weights across 2 ranks,
+    //    and obeys CAT4-08 mmproj_lazy_gpu streaming headroom (0 when dynamic_pool >= 320, >0 when eager)!
     {
         auto g0 = make_gpu(0, 110000, 20480, 19500);
         auto g1 = make_gpu(1, 110000, 20480, 19500);
@@ -2588,15 +2592,35 @@ TEST_CASE("Track 1 Issue #2: --ignore-busy Dry-Run & Always-Populated Pre-Load V
         REQUIRE(p.supported);
         CHECK(p.world_size == 2);
         CHECK(p.planned_vram_total_mib == 20480u);
-        CHECK(p.planned_vram_budget_mib == 20480u - 512u);
+        CHECK(p.planned_vram_budget_mib == 20480u - 256u);
         CHECK(p.planned_static_weights_mib > 5000u);
         CHECK(p.planned_static_weights_mib < 10000u); // Halved across TP=2 ranks!
         CHECK(p.planned_state_kv_mib > 0u);
         CHECK(p.planned_scratch_mib > 0u);
-        CHECK(p.planned_vision_extra_mib > 0u);
+        CHECK(p.mmproj_lazy_gpu);
+        CHECK(p.planned_vision_extra_mib == 0u); // CAT4-08: lazy streaming reuses DynamicPool (>= 320 MiB)!
         CHECK(p.planned_total_vram_mib <= p.planned_vram_budget_mib);
         const auto js = nlohmann::json::parse(format_autopilot_plan_json(p));
         CHECK(js["vram_fits"] == true);
+
+        // With explicit --no-mmproj-lazy-gpu (eager resident vision), full vision VRAM is reserved!
+        AutopilotInput in_eager = in;
+        in_eager.overrides = parse_user_overrides({"--ignore-busy", "--no-mmproj-lazy-gpu"}, env);
+        in_eager.overrides.has_mmproj   = true;
+        in_eager.overrides.mmproj_bytes = 950ULL * kMiB;
+        const auto p_eager = plan_autopilot(in_eager);
+        REQUIRE(p_eager.supported);
+        CHECK_FALSE(p_eager.mmproj_lazy_gpu);
+        CHECK(p_eager.planned_vision_extra_mib == 950u + 160u);
+        CHECK(p_eager.planned_total_vram_mib <= p_eager.planned_vram_budget_mib);
+
+        // With lazy GPU enabled and NO drafter (dynamic_pool=2 MiB < 320 MiB), streaming extra = 318 MiB!
+        AutopilotInput in_nodraft = in;
+        in_nodraft.drafter = std::nullopt;
+        const auto p_nodraft = plan_autopilot(in_nodraft);
+        REQUIRE(p_nodraft.supported);
+        CHECK(p_nodraft.mmproj_lazy_gpu);
+        CHECK(p_nodraft.planned_vision_extra_mib == 320u - p_nodraft.planned_dynamic_pool_mib);
     }
 
     // 3. MoE model (Qwen4-35B on 24 GiB) AND --valinor-auto off BOTH populate planned_*_mib!
@@ -2747,6 +2771,283 @@ TEST_CASE("WP 1D.2 Autopilot --gfx12-tiled-act / VALINOR_GFX12_TILED_ACT parsing
         const auto poff_cli = plan_autopilot(in_off);
         CHECK_FALSE(poff_cli.gfx12_tiled_act);
         CHECK(poff_cli.src_gfx12_tiled_act == SettingSource::Cli);
+    }
+}
+
+TEST_CASE("Round 1 Audit Regressions (F-AUTO-01, F-AUTO-02, F-AUTO-04, CAT4-01, CAT4-08): Live Hardware VRAM Parity & --ignore-busy") {
+    auto make_real_muse_q4k = []() {
+        GgufModelSummary m = make_muse_q4k();
+        m.embedding_length    = 6656;
+        m.feed_forward_length = 19968;
+        m.head_count          = 32;
+        m.head_count_kv       = 2;
+        m.key_length          = 128;
+        m.sliding_window      = 2048;
+        m.vocab_size          = 202048;
+        m.dense_bytes         = 14947ULL * kMiB;
+        m.total_tensor_bytes  = 14947ULL * kMiB;
+        m.embed_bytes         = 722ULL * kMiB;
+        m.ffn_dense_bytes     = 11122ULL * kMiB;
+        return m;
+    };
+    auto make_real_dflash_ct121 = []() {
+        // Real Muse-Glimmer DFlash2 Q4_K GGUF on CT 121 / Windows:
+        // body+fc = 1,588 MiB, selector codebooks = 200 MiB (total = 1,788 MiB), fc = 119 MiB.
+        GgufModelSummary d = make_dflash2_draft(1788ULL * kMiB);
+        d.block_count             = 5;
+        d.selector_codebook_bytes = 200ULL * kMiB;
+        d.dflash_fc_bytes         = 119ULL * kMiB;
+        return d;
+    };
+
+    // 1. F-AUTO-02 / CAT4-01 (Windows): Busy RX 9070 XT (16,191 MiB total) whose WDDM DXGI Local.Budget
+    //    shrank to 12,540 MiB (77.45% >= old broken 75% floor!) under a live 30B model.
+    //    With --ignore-busy, Autopilot MUST restore ~15,419 MiB idle budget and plan K=6 (NOT K=21!),
+    //    matching live OS VRAM (15,339 MiB) within < 1.5%!
+    {
+        auto busy_wddm = make_gpu(0, 120001, 16191, 15339, 12540);
+        busy_wddm.vram_free_mib = 852;
+        AutopilotInput in;
+        in.hw      = make_hw(true, 64, 48, {busy_wddm});
+        in.model   = make_real_muse_q4k();
+        in.drafter = make_real_dflash_ct121();
+        in.overrides.ignore_busy_gpus = true;
+
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.host_arena_mode == HostArenaMode::DenseHostStream);
+        CHECK(p.planned_vram_budget_mib == 15419u);
+        CHECK(p.host_stream_ffn_layers == 6u);
+        CHECK(p.n_ubatch == 2048);
+        CHECK(p.prefill_slab_decode_staging);
+        CHECK(p.planned_total_vram_mib <= p.planned_vram_budget_mib);
+        // Live Windows OS VRAM = 15,339 MiB; must stay within < 2% drift!
+        const double drift_pct =
+            std::abs(15339.0 - static_cast<double>(p.planned_total_vram_mib)) /
+            static_cast<double>(p.planned_total_vram_mib) * 100.0;
+        MESSAGE("Win 1x RX 9070 XT Q4_K planned: K=" << p.host_stream_ffn_layers
+                << " total=" << p.planned_total_vram_mib
+                << " MiB (W=" << p.planned_static_weights_mib
+                << " KV=" << p.planned_state_kv_mib
+                << " S=" << p.planned_scratch_mib
+                << " D=" << p.planned_dynamic_pool_mib
+                << " budget=" << p.planned_vram_budget_mib
+                << ", drift_vs_15339=" << drift_pct << "%)");
+        CHECK(drift_pct < 2.0);
+    }
+
+    // 2. F-AUTO-02 (Linux): CT 121 2x 20,464 MiB RX 7900 XT with GPU 0 busy (500 MiB free) and
+    //    GPU 1 idle (20,435 MiB free) + --ignore-busy MUST NOT invert Rank 0/1 or skew shard weights!
+    {
+        auto g0_busy = make_gpu(0, 110000, 20464, 19964); // 500 MiB free
+        auto g1_idle = make_gpu(1, 110000, 20464, 29);    // 20,435 MiB free
+        AutopilotInput in;
+        in.hw      = make_hw(false, 128, 100, {g0_busy, g1_idle});
+        in.model   = make_real_muse_q4k();
+        in.drafter = make_real_dflash_ct121();
+        in.overrides.ignore_busy_gpus = true;
+
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        REQUIRE(p.world_size == 2);
+        REQUIRE(p.ranks.size() == 2u);
+        CHECK(p.ranks[0].rocm_ordinal == 0);
+        CHECK(p.ranks[1].rocm_ordinal == 1);
+        CHECK(p.ranks[0].vram_free_mib == 20464u - 256u);
+        CHECK(p.ranks[1].vram_free_mib == 20464u - 256u);
+        CHECK(p.ranks[0].shard_weight == doctest::Approx(0.500).epsilon(1e-6));
+        CHECK(p.ranks[1].shard_weight == doctest::Approx(0.500).epsilon(1e-6));
+        CHECK(p.ranks[0].expert_pct == doctest::Approx(50.0).epsilon(1e-4));
+        CHECK(p.ranks[1].expert_pct == doctest::Approx(50.0).epsilon(1e-4));
+    }
+
+    // 3. F-AUTO-01 / F-AUTO-04: Exact CT 121 2x RX 7900 XT (live OS GPU0=12,299 MiB) &
+    //    CT 121 1x RX 7900 XT (live OS GPU0=20,156 MiB) VRAM parity (< 2% drift!)
+    {
+        // CT 121 2x TP (262k F16 KV, ub=4096, sharded DFlash2, Rank-0 200 MiB selector codebooks)
+        AutopilotInput in2;
+        in2.hw = make_hw(false, 128, 100, {
+            make_gpu(0, 110000, 20464, 29),
+            make_gpu(1, 110000, 20464, 29),
+        });
+        in2.model   = make_real_muse_q4k();
+        in2.drafter = make_real_dflash_ct121();
+        const auto p2 = plan_autopilot(in2);
+        REQUIRE(p2.supported);
+        CHECK(p2.world_size == 2);
+        CHECK(p2.host_arena_mode == HostArenaMode::AllVram);
+        CHECK(p2.n_ctx == 262144);
+        CHECK(p2.kv_k_dtype == KvDtype::F16);
+        CHECK(p2.kv_v_dtype == KvDtype::F16);
+        CHECK(p2.tp_draft_shard);
+        // Cross-check ALL_VRAM 2x SWA KV block count matches MuseGlimmerRunner (17,192 blocks -> ~1,903 MiB)
+        CHECK(p2.planned_state_kv_mib >= 1895u);
+        CHECK(p2.planned_state_kv_mib <= 1915u);
+        // Cross-check Scratch includes tap_bufs_f16 (260) + TP P2P/inboxes (325) + codebooks (200) + ROCm runtime (340)
+        CHECK(p2.planned_scratch_mib >= 1600u);
+        CHECK(p2.planned_scratch_mib <= 1750u);
+        const double drift2_pct =
+            std::abs(12299.0 - static_cast<double>(p2.planned_total_vram_mib)) /
+            static_cast<double>(p2.planned_total_vram_mib) * 100.0;
+        MESSAGE("CT121 2x Q4_K planned: total=" << p2.planned_total_vram_mib
+                << " MiB (W=" << p2.planned_static_weights_mib
+                << " KV=" << p2.planned_state_kv_mib
+                << " S=" << p2.planned_scratch_mib
+                << " D=" << p2.planned_dynamic_pool_mib
+                << " budget=" << p2.planned_vram_budget_mib
+                << ", drift_vs_12299=" << drift2_pct << "%)");
+        CHECK(drift2_pct < 2.0);
+        CHECK(p2.planned_total_vram_mib <= p2.planned_vram_budget_mib);
+
+        // CT 121 1x (--tp 1, 131k F16 KV, ub=4096, DFlash2 + 200 MiB codebooks)
+        AutopilotInput in1 = in2;
+        in1.overrides.tp_world_size = 1;
+        in1.overrides.tp_enabled    = false;
+        in1.overrides.src_tp        = SettingSource::Cli;
+        const auto p1 = plan_autopilot(in1);
+        REQUIRE(p1.supported);
+        CHECK(p1.world_size == 1);
+        CHECK(p1.host_arena_mode == HostArenaMode::AllVram);
+        CHECK(p1.n_ctx == 131072);
+        CHECK(p1.kv_k_dtype == KvDtype::F16);
+        CHECK(p1.kv_v_dtype == KvDtype::F16);
+        // Cross-check ALL_VRAM 1x KV block count matches MuseGlimmerRunner (9,000 blocks -> ~2,142 MiB)
+        CHECK(p1.planned_state_kv_mib >= 2135u);
+        CHECK(p1.planned_state_kv_mib <= 2150u);
+        const double drift1_pct =
+            std::abs(20156.0 - static_cast<double>(p1.planned_total_vram_mib)) /
+            static_cast<double>(p1.planned_total_vram_mib) * 100.0;
+        MESSAGE("CT121 1x Q4_K planned: total=" << p1.planned_total_vram_mib
+                << " MiB (W=" << p1.planned_static_weights_mib
+                << " KV=" << p1.planned_state_kv_mib
+                << " S=" << p1.planned_scratch_mib
+                << " D=" << p1.planned_dynamic_pool_mib
+                << " budget=" << p1.planned_vram_budget_mib
+                << ", drift_vs_20156=" << drift1_pct << "%)");
+        CHECK(drift1_pct < 2.0);
+        CHECK(p1.planned_total_vram_mib <= p1.planned_vram_budget_mib);
+
+        // Also verify CT 121 1x with --ignore-busy while GPU 0 is busy (20,156 MiB used) gives identical plan!
+        AutopilotInput in1_busy = in1;
+        in1_busy.hw = make_hw(false, 128, 100, {
+            make_gpu(0, 110000, 20464, 20156),
+            make_gpu(1, 110000, 20464, 29),
+        });
+        in1_busy.overrides.ignore_busy_gpus = true;
+        const auto p1_busy = plan_autopilot(in1_busy);
+        REQUIRE(p1_busy.supported);
+        CHECK(p1_busy.world_size == 1);
+        CHECK(p1_busy.n_ctx == 131072);
+        CHECK(p1_busy.kv_k_dtype == KvDtype::F16);
+        CHECK(p1_busy.planned_total_vram_mib == p1.planned_total_vram_mib);
+    }
+
+    // 4. CAT4-08: Direct plan_autopilot() with mmproj_lazy_gpu=true on budget==0 (--valinor-auto off)
+    //    and tight/roomy budgets respects lazy vs eager vision extra MiB.
+    {
+        AutopilotInput in;
+        in.hw = make_hw(false, 128, 100, {make_gpu(0, 110000, 24576, 256)});
+        in.model = make_real_muse_q4k();
+        in.overrides.has_mmproj      = true;
+        in.overrides.mmproj_bytes    = 1200ULL * kMiB;
+        in.overrides.mmproj_lazy_gpu = true;
+        in.overrides.src_mmproj_lazy = SettingSource::Cli;
+        const auto p_lazy = plan_autopilot(in);
+        REQUIRE(p_lazy.supported);
+        CHECK(p_lazy.mmproj_lazy_gpu);
+        // No drafter -> dynamic_pool=2 MiB -> streaming vision extra = 320 - 2 = 318 MiB (NOT full 1360 MiB!)
+        CHECK(p_lazy.planned_vision_extra_mib == 320u - p_lazy.planned_dynamic_pool_mib);
+
+        // With budget == 0 (manual synthetic rank without budget), lazy still caps at streaming_vis!
+        AutopilotInput in_nobudget = in;
+        in_nobudget.hw.gpus[0].vram_total_mib = 0;
+        in_nobudget.hw.gpus[0].vram_free_mib  = 0;
+        in_nobudget.hw.gpus[0].is_discrete    = true;
+        in_nobudget.overrides.auto_enabled     = false;
+        in_nobudget.overrides.ignore_busy_gpus = true;
+        const auto p_nb_lazy = plan_autopilot(in_nobudget);
+        REQUIRE(p_nb_lazy.supported);
+        CHECK(p_nb_lazy.planned_vision_extra_mib == 320u - p_nb_lazy.planned_dynamic_pool_mib);
+
+        in_nobudget.overrides.mmproj_lazy_gpu = false;
+        const auto p_nb_eager = plan_autopilot(in_nobudget);
+        REQUIRE(p_nb_eager.supported);
+        CHECK(p_nb_eager.planned_vision_extra_mib == 1200u + 160u);
+    }
+
+    // 5. Additional edge-case coverage: malformed numeric double overrides, small-layer non-muse
+    //    dense models with unknown head counts, DSpine/Other drafters, and Linux Rank-0 selector
+    //    codebook spill under tight budgets or DenseHostStream overrides.
+    {
+        MockEnv bad_env;
+        bad_env.vars["VALINOR_TREE_ALPHA"] = "";
+        bad_env.vars["VALINOR_TREE_MIN_P"] = "abc";
+        const auto ov_bad = parse_user_overrides({"--tree-alpha", "nan"}, bad_env);
+        CHECK_FALSE(ov_bad.tree_alpha.has_value());
+        CHECK_FALSE(ov_bad.tree_min_p.has_value());
+
+        // Small non-muse dense model (layers=16 < 32, swa_window=128 < 256, head_count=0, head_count_kv=0, parallel=2)
+        AutopilotInput small_in;
+        small_in.hw = make_hw(false, 64, 56, {make_gpu(0, 110000, 16384, 256)});
+        small_in.model = make_real_muse_q4k();
+        small_in.model.architecture       = "llama";
+        small_in.model.block_count        = 16u;
+        small_in.model.sliding_window     = 128u;
+        small_in.model.head_count         = 0u;
+        small_in.model.head_count_kv      = 0u;
+        small_in.model.dense_bytes        = 4096ULL * kMiB;
+        small_in.model.ffn_dense_bytes    = 2560ULL * kMiB;
+        small_in.model.total_tensor_bytes = 4096ULL * kMiB;
+        small_in.overrides.parallel_slots = 2;
+        small_in.overrides.n_ubatch       = 64; // < 128 to exercise unrounded T_fp8 branch
+        small_in.overrides.src_ubatch     = SettingSource::Cli;
+        // Drafter classified as DSpine, then Other
+        GgufModelSummary dspine_dr{};
+        dspine_dr.architecture       = "dspine";
+        dspine_dr.draft_kind         = DraftKind::DSpine;
+        dspine_dr.total_tensor_bytes = 512ULL * kMiB;
+        dspine_dr.dense_bytes        = 512ULL * kMiB;
+        small_in.drafter             = dspine_dr;
+        const auto p_dspine = plan_autopilot(small_in);
+        REQUIRE(p_dspine.supported);
+        CHECK(p_dspine.draft_kind == DraftKind::DSpine);
+
+        small_in.drafter->architecture = "custom_drafter";
+        small_in.drafter->draft_kind   = DraftKind::Other;
+        const auto p_other = plan_autopilot(small_in);
+        REQUIRE(p_other.supported);
+        CHECK(p_other.draft_kind == DraftKind::Other);
+
+        // Linux Rank-0 selector codebook spill when budget is tight (pre + cb + 64 > budget)
+        // AND when host_embed / host_drafter_fc / host_stream_ffn_layers are explicitly enabled.
+        AutopilotInput cb_in;
+        cb_in.hw      = make_hw(false, 128, 100, {make_gpu(0, 110000, 18600, 200)});
+        cb_in.model   = make_real_muse_q4k();
+        cb_in.drafter = make_real_dflash_ct121();
+        cb_in.overrides.n_ctx      = 8192;
+        cb_in.overrides.src_ctx    = SettingSource::Cli;
+        cb_in.overrides.kv_k_dtype = KvDtype::Q8;
+        cb_in.overrides.kv_v_dtype = KvDtype::Q4;
+        cb_in.overrides.src_kv_k   = SettingSource::Cli;
+        cb_in.overrides.src_kv_v   = SettingSource::Cli;
+        const auto p_cb_tight = plan_autopilot(cb_in);
+        REQUIRE(p_cb_tight.supported);
+        CHECK(p_cb_tight.planned_total_vram_mib <= p_cb_tight.planned_vram_budget_mib);
+
+        // Explicit host_embed, then explicit host_drafter_fc, then explicit overflow_ffn_layers
+        AutopilotInput cb_he = cb_in;
+        cb_he.hw = make_hw(false, 128, 100, {make_gpu(0, 110000, 24576, 256)});
+        cb_he.overrides.host_embed = true;
+        cb_he.overrides.src_host_embed = SettingSource::Cli;
+        REQUIRE(plan_autopilot(cb_he).supported);
+
+        AutopilotInput cb_fc = cb_in;
+        cb_fc.hw = make_hw(false, 128, 100, {make_gpu(0, 110000, 24576, 256)});
+        cb_fc.overrides.dense_host_stream = true;
+        cb_fc.overrides.src_dense_host_stream = SettingSource::Cli;
+        cb_fc.overrides.overflow_ffn_layers = 2u;
+        cb_fc.overrides.src_overflow_ffn = SettingSource::Cli;
+        REQUIRE(plan_autopilot(cb_fc).supported);
     }
 }
 

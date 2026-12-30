@@ -1636,5 +1636,118 @@ TEST_CASE("QuantRepack & GEMM: gfx12 native FP8 prefill scale estimator, scratch
             const float s_mx = compute_tile32x256_fp8_w_scale(QuantId::MXFP4, rep, rows, cols);
             CHECK(s_mx == 512.0f);
         }
+
+        // CAT1-HIGH-2 equal-citizenship matrix: exercise compute_tile32x256_fp8_w_scale() across
+        // ALL 33 active Tier-A quants (non-zero valid 33x256 matrices with partial tail tile,
+        // plus all-zero 32x256 matrices -> 1.0f, non-multiple-of-256 F16/BF16 with NaN/Inf, and clamps).
+        {
+            uint32_t seed = 0x51A7E101u;
+            for (QuantId q : kAllTierAQuantIds) {
+                CAPTURE(quant_id_name(q));
+                // 1) All-zero 32x256 -> exact 1.0f fallback
+                {
+                    const uint32_t rows = 32u;
+                    const uint32_t cols = 256u;
+                    std::vector<uint8_t> zero_rep(static_cast<size_t>(repacked_matrix_bytes(q, rows, cols)), 0u);
+                    CHECK(compute_tile32x256_fp8_w_scale(q, zero_rep, rows, cols) == 1.0f);
+                }
+
+                // 2) Non-zero synthetic 33x256 matrix (tests full 32-row tile + 1-row partial tail tile!)
+                {
+                    const uint32_t rows = 33u;
+                    const uint32_t cols = 256u;
+                    const auto raw = make_synthetic_gguf_matrix(q, rows, cols, seed);
+                    seed += 7919u;
+                    std::vector<uint8_t> rep(static_cast<size_t>(repacked_matrix_bytes(q, rows, cols)), 0u);
+                    REQUIRE(repack_gguf_rows_to_tile32x256(q, raw, 0u, rows, cols, rep).ok());
+                    const float s = compute_tile32x256_fp8_w_scale(q, rep, rows, cols);
+                    CHECK(std::isfinite(s));
+                    CHECK(s >= std::ldexp(1.0f, -12));
+                    CHECK(s <= 16384.0f);
+                    int exp = 0;
+                    CHECK(std::frexp(s, &exp) == 0.5f); // Strict IEEE-754 power of two!
+                    if (q == QuantId::FP8) {
+                        CHECK(s == 1.0f);
+                    }
+                }
+            }
+
+            // 3) F16 & BF16 non-multiple-of-256 cols (33x264) + NaN/Inf filtering + extreme exponent clamps
+            for (QuantId q : {QuantId::F16, QuantId::BF16}) {
+                CAPTURE(quant_id_name(q));
+                const uint32_t rows = 33u;
+                const uint32_t cols = 264u;
+                const uint64_t rb   = raw_gguf_row_bytes(q, cols);
+                std::vector<uint8_t> raw(static_cast<size_t>(rb * rows), 0u);
+                const uint16_t val_bits = (q == QuantId::BF16) ? f32_to_bf16(0.5f) : f32_to_f16(0.5f);
+                const uint16_t nan_bits = (q == QuantId::BF16) ? uint16_t{0x7FC0u} : uint16_t{0x7E00u};
+                const uint16_t inf_bits = (q == QuantId::BF16) ? uint16_t{0x7F80u} : uint16_t{0x7C00u};
+                put_le16(raw.data() + 0u, val_bits);
+                put_le16(raw.data() + 2u, nan_bits);
+                put_le16(raw.data() + 4u, inf_bits);
+                put_le16(raw.data() + static_cast<size_t>(32u) * rb + 260u * 2u, val_bits);
+                std::vector<uint8_t> rep(static_cast<size_t>(repacked_matrix_bytes(q, rows, cols)), 0u);
+                REQUIRE(repack_gguf_rows_to_tile32x256(q, raw, 0u, rows, cols, rep).ok());
+                // NaN/Inf ignored -> max_abs == 0.5f -> 240 / 0.5 = 480 -> floor pow2 = 256.0f
+                CHECK(compute_tile32x256_fp8_w_scale(q, rep, rows, cols) == 256.0f);
+
+                // Extreme tiny finite weight -> clamped at +14 (16384.0f)
+                std::fill(raw.begin(), raw.end(), uint8_t{0u});
+                const uint16_t tiny_bits = (q == QuantId::BF16) ? f32_to_bf16(1e-7f) : uint16_t{0x0001u};
+                put_le16(raw.data(), tiny_bits);
+                REQUIRE(repack_gguf_rows_to_tile32x256(q, raw, 0u, rows, cols, rep).ok());
+                CHECK(compute_tile32x256_fp8_w_scale(q, rep, rows, cols) == 16384.0f);
+
+                // Extreme large finite weight -> clamped at -12 (1/4096) for BF16, <= 1.0f for F16
+                std::fill(raw.begin(), raw.end(), uint8_t{0u});
+                const uint16_t huge_bits = (q == QuantId::BF16) ? f32_to_bf16(1e9f) : f32_to_f16(65504.0f);
+                put_le16(raw.data(), huge_bits);
+                REQUIRE(repack_gguf_rows_to_tile32x256(q, raw, 0u, rows, cols, rep).ok());
+                const float s_huge = compute_tile32x256_fp8_w_scale(q, rep, rows, cols);
+                CHECK(s_huge <= 0.01f);
+                if (q == QuantId::BF16) {
+                    CHECK(s_huge == std::ldexp(1.0f, -12));
+                }
+            }
+
+            // 4) Partial-column tail truncation in dequantize_tile32x256_row_f32 across ALL 33 Tier-A quants
+            //    (verifies cols=1 and cols=255 match cols=256 bit-for-bit without out-of-bounds writes,
+            //     plus invalid-shape and undersized-buffer guards).
+            {
+                std::vector<uint8_t> dummy_rep(static_cast<size_t>(repacked_tile_bytes(QuantId::Q4_K)), 0u);
+                std::vector<float>   dummy_dst(256u, 0.0f);
+                CHECK(dequantize_tile32x256_row_f32(QuantId::Q4_K, dummy_rep, 0u, 256u, 0u, dummy_dst).code ==
+                      valinor::core::ErrorCode::InvalidArgument);
+                CHECK(dequantize_tile32x256_row_f32(QuantId::Q4_K, dummy_rep, 1u, 0u, 0u, dummy_dst).code ==
+                      valinor::core::ErrorCode::InvalidArgument);
+                CHECK(dequantize_tile32x256_row_f32(QuantId::Q4_K, dummy_rep, 1u, 256u, 1u, dummy_dst).code ==
+                      valinor::core::ErrorCode::InvalidArgument);
+                std::vector<float> tiny_dst(4u, 0.0f);
+                CHECK(dequantize_tile32x256_row_f32(QuantId::Q4_K, dummy_rep, 1u, 256u, 0u, tiny_dst).code ==
+                      valinor::core::ErrorCode::InvalidArgument);
+
+                uint32_t tail_seed = 0x7A110001u;
+                for (QuantId q : kAllTierAQuantIds) {
+                    CAPTURE(quant_id_name(q));
+                    const auto raw = make_synthetic_gguf_matrix(q, 1u, 256u, tail_seed);
+                    tail_seed += 3571u;
+                    std::vector<uint8_t> rep(static_cast<size_t>(repacked_matrix_bytes(q, 1u, 256u)), 0u);
+                    REQUIRE(repack_gguf_rows_to_tile32x256(q, raw, 0u, 1u, 256u, rep).ok());
+
+                    std::vector<float> full_row(256u, 0.0f);
+                    REQUIRE(dequantize_tile32x256_row_f32(q, rep, 1u, 256u, 0u, full_row).ok());
+
+                    std::vector<float> one_col(1u, -999.0f);
+                    REQUIRE(dequantize_tile32x256_row_f32(q, rep, 1u, 1u, 0u, one_col).ok());
+                    CHECK(one_col[0] == full_row[0]);
+
+                    std::vector<float> odd_cols(255u, -999.0f);
+                    REQUIRE(dequantize_tile32x256_row_f32(q, rep, 1u, 255u, 0u, odd_cols).ok());
+                    for (uint32_t c = 0u; c < 255u; ++c) {
+                        CHECK(odd_cols[c] == full_row[c]);
+                    }
+                }
+            }
+        }
     }
 }

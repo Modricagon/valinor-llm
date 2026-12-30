@@ -67,20 +67,26 @@ MULTI_ISA_TU_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Forbidden global ISA flags in CMake files.
+# Forbidden global ISA flags in CMake and packaging scripts.
 FORBIDDEN_ISA_FLAG_RE = re.compile(
-    r"(?:(?<=[\s\"'(;])|^)("
+    r"(?:(?<=[\s\"'(;=])|^)("
     r"-march=native|"
     r"-mtune=native|"
     r"-mcpu=native|"
     r"-march=x86-64-v[34]|"
-    r"-march=(?:znver\d+|skylake(?:-avx512)?|icelake-[a-z]+|tigerlake|alderlake|raptorlake|sapphirerapids|emerald-rapids|graniterapids|haswell|broadwell|cannonlake|cascadelake|cooperlake)|"
+    r"-march=(?:znver\d+|zen[1-9]\d*|skylake(?:-avx512)?|icelake-[a-z]+|tigerlake|alderlake|raptorlake|meteorlake|arrowlake|lunarlake|sapphirerapids|emerald-rapids|graniterapids|diamondrapids|haswell|broadwell|cannonlake|cascadelake|cooperlake|armv9[a-z0-9.+-]*)|"
+    r"-mcpu=(?:neoverse-[a-z0-9]+|apple-m[0-9a-z]+|cortex-x[0-9a-z]+)|"
+    r"-mavx10(?:\.[0-9]+)?[a-z0-9_-]*|"
     r"-mavx512[a-z0-9_-]*|"
     r"-mavx2\b|"
     r"-mavx\b|"
     r"-mfma\b|"
     r"-mf16c\b|"
-    r"/arch:AVX(?:2|512)?\b"
+    r"-mbmi2?\b|"
+    r"-mlzcnt\b|"
+    r"-msve[a-z0-9_-]*|"
+    r"[-/]arch:AVX(?:2|512|10(?:\.[0-9]+)?)?\b|"
+    r"-Xclang\s+-target-feature\s+-Xclang\s+\+(?:avx[a-z0-9.]*|fma|f16c|bmi2?|lzcnt|sve[a-z0-9]*)"
     r")(?=$|[\s\"');,])",
     re.IGNORECASE,
 )
@@ -91,18 +97,38 @@ SET_SOURCE_PROPS_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
-# Forbidden unguarded C++ pragma target forcing AVX2/AVX-512 in baseline files.
+# Forbidden unguarded C++ target pragmas and function attributes forcing higher ISA in baseline files.
+_HIGHER_ISA_TARGET_TOK = r"(?:avx512[a-z0-9_-]*|avx10(?:\.[0-9]+)?|avx2|avx|fma|f16c|bmi2?|lzcnt|sve[0-9]*)"
 FORBIDDEN_CXX_PRAGMA_RE = re.compile(
-    r"^\s*#\s*pragma\s+(?:GCC|clang)\s+target\s*\([^)]*(?:avx2|avx512|fma)",
+    r"(?:"
+    r"^\s*#\s*pragma\s+(?:GCC|clang)\s+target\s*\([^)]*\b" + _HIGHER_ISA_TARGET_TOK + r"\b|"
+    r"__attribute__\s*\(\s*\(\s*(?:__)?target(?:__)?\s*\([^)]*\b" + _HIGHER_ISA_TARGET_TOK + r"\b|"
+    r"\[\[\s*(?:gnu|clang)\s*::\s*target\s*\([^)]*\b" + _HIGHER_ISA_TARGET_TOK + r"\b"
+    r")",
     re.IGNORECASE,
 )
 
-# Disassembly AVX2/AVX-512/FMA leak patterns (x86-64 AT&T and Intel syntax).
+# Disassembly AVX1/AVX2/AVX-512/FMA/F16C/BMI/LZCNT/TZCNT leak patterns (x86-64 AT&T and Intel syntax).
 DISASM_AVX_REG_RE = re.compile(r"\b(?:%[yz]mm\d+|[yz]mm\d+|\{%k[1-7]\})\b", re.IGNORECASE)
 DISASM_AVX_OP_RE = re.compile(
     r"\b(?:vfmadd[0-9a-z]*|vfmsub[0-9a-z]*|vfnmadd[0-9a-z]*|vfnmsub[0-9a-z]*|"
     r"vpbroadcast[a-z0-9]*|vperm2i128|vperm2f128|vpdpbusd[s]?|vgather[a-z0-9]*|"
-    r"kmov[bwdq])\b",
+    r"vcvtph2ps|vcvtps2ph|kmov[bwdq])\b",
+    re.IGNORECASE,
+)
+# Mnemonic-level check (first token of disassembly instruction) catches 128-bit VEX AVX1 ops
+# (`vmovaps %xmm*`, `vaddps %xmm*`, `vxorps`, `vzeroupper`, etc.), F16C, and BMI1/BMI2/LZCNT/TZCNT.
+DISASM_NON_BASELINE_MNEMONIC_RE = re.compile(
+    r"^(?:"
+    r"v(?:zero(?:upper|all)|mov[a-z0-9]*|add[a-z0-9]*|sub[a-z0-9]*|mul[a-z0-9]*|div[a-z0-9]*|"
+    r"sqrt[a-z0-9]*|rcp[a-z0-9]*|rsqrt[a-z0-9]*|min[a-z0-9]*|max[a-z0-9]*|and[a-z0-9]*|"
+    r"or[a-z0-9]*|xor[a-z0-9]*|cmp[a-z0-9]*|comi[a-z0-9]*|ucomi[a-z0-9]*|cvt[a-z0-9]*|"
+    r"shuf[a-z0-9]*|unpck[a-z0-9]*|insert[a-z0-9]*|extract[a-z0-9]*|blend[a-z0-9]*|"
+    r"broadcast[a-z0-9]*|perm[a-z0-9]*|gather[a-z0-9]*|scatter[a-z0-9]*|fm[a-z0-9]*|"
+    r"fnm[a-z0-9]*|p[a-z0-9]+|round[a-z0-9]*|test[a-z0-9]*|maskmov[a-z0-9]*|lddqu)|"
+    r"(?:shlx|shrx|sarx|pext|pdep|bzhi|mulx|rorx|andn|bextr|blsi|blsmsk|blsr|tzcnt|lzcnt)[lwq]?|"
+    r"k(?:mov|add|and|andn|not|or|shiftl|shiftr|test|unpck|xnor|xor)[bwdq]"
+    r")$",
     re.IGNORECASE,
 )
 DISASM_X86_HINT_RE = re.compile(
@@ -110,9 +136,13 @@ DISASM_X86_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 # Third-party header-only runtime CPUID-dispatched SIMD helpers (e.g. nlohmann::json v3.12+
-# internal vector_utf8_run_avx2 gated by __attribute__((target("avx2"))) + runtime CPUID).
+# internal vector_utf8_run_avx2 gated by __attribute__((target("avx2"))) + runtime CPUID)
+# and nlohmann::json::detail::count_trailing_zeros (which lowers __builtin_ctzll on non-zero x
+# to F3 48 0F BC = `rep bsf`, architecturally backward-compatible with pre-BMI1 x86-64 CPUs
+# per Intel SDM Vol. 2B TZCNT, though llvm-objdump prints it as `tzcntq`).
 DISASM_THIRDPARTY_CPUID_FN_RE = re.compile(
-    r"(?:nlohmann|json_abi)[^\n]*(?:_avx2|_avx512)|(?:_avx2|_avx512)[^\n]*(?:nlohmann|json_abi)",
+    r"(?:nlohmann|json_abi)[^\n]*(?:_avx2|_avx512|count_trailing_zeros)|"
+    r"(?:_avx2|_avx512|count_trailing_zeros)[^\n]*(?:nlohmann|json_abi)",
     re.IGNORECASE,
 )
 
@@ -380,8 +410,58 @@ def audit_cxx_text(
     return violations
 
 
+def audit_python_text(text: str, rel_path: str, is_test_file: bool = False) -> List[PortabilityViolation]:
+    """Audit a Python script under valinor/ for hardcoded personal/test-rig paths."""
+    if is_test_file:
+        return []
+    violations: List[PortabilityViolation] = []
+    # Strip # comments outside quotes (same line-preserving scanner as CMake).
+    clean = strip_cmake_comments_preserve_lines(text)
+    for line_no, line in enumerate(clean.splitlines(), start=1):
+        for label, pat in HARDCODED_HOST_PATTERNS:
+            if pat.search(line):
+                violations.append(
+                    PortabilityViolation(
+                        location=f"{rel_path}:{line_no}",
+                        kind="HARDCODED_HOST_PATH",
+                        detail=f"{label}: {line.strip()}",
+                    )
+                )
+    return violations
+
+
+def audit_packaging_scripts(repo_root: pathlib.Path) -> Tuple[List[PortabilityViolation], int]:
+    """Audit monorepo release packaging scripts (package-win.ps1, package-linux.sh) for forbidden global ISA flags."""
+    violations: List[PortabilityViolation] = []
+    checked = 0
+    for rel in ("scripts/package-win.ps1", "scripts/package-linux.sh"):
+        p = repo_root / rel
+        if not p.is_file():
+            continue
+        checked += 1
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            violations.append(PortabilityViolation(rel, "READ_ERROR", str(exc)))
+            continue
+        clean = strip_cmake_comments_preserve_lines(text)
+        for m in FORBIDDEN_ISA_FLAG_RE.finditer(clean):
+            line_no = _offset_to_line(clean, m.start(1))
+            violations.append(
+                PortabilityViolation(
+                    location=f"{rel}:{line_no}",
+                    kind="GLOBAL_ISA_FLAG",
+                    detail=(
+                        f"forbidden non-portable ISA flag '{m.group(1)}' in release packaging script "
+                        f"(use portable '-march=x86-64' or '-march=x86-64-v2')"
+                    ),
+                )
+            )
+    return violations, checked
+
+
 def audit_disassembly_text(disasm_text: str, obj_label: str) -> List[PortabilityViolation]:
-    """Inspect llvm-objdump -d output for AVX2/AVX-512/FMA instruction leakage in a baseline object."""
+    """Inspect llvm-objdump -d output for AVX1/AVX2/AVX-512/FMA/F16C/BMI/LZCNT/TZCNT leaks in a baseline object."""
     if MULTI_ISA_TU_SUFFIX_RE.search(obj_label):
         return []
 
@@ -411,16 +491,29 @@ def audit_disassembly_text(disasm_text: str, obj_label: str) -> List[Portability
         if not addr_clean or not all(c in "0123456789abcdefABCDEF" for c in addr_clean):
             continue
 
+        insn_tokens = insn_part.strip().split()
+        mnemonic = ""
+        for tok in insn_tokens:
+            if tok.lower() in {"lock", "rep", "repe", "repz", "repne", "repnz", "data16", "rex64"}:
+                continue
+            mnemonic = tok
+            break
+
         reg_m = DISASM_AVX_REG_RE.search(insn_part)
         op_m = DISASM_AVX_OP_RE.search(insn_part)
-        if reg_m or op_m:
-            token = reg_m.group(0) if reg_m else op_m.group(0)  # type: ignore[union-attr]
+        mnem_m = DISASM_NON_BASELINE_MNEMONIC_RE.match(mnemonic) if mnemonic else None
+        if reg_m or op_m or mnem_m:
+            token = (
+                reg_m.group(0)
+                if reg_m
+                else (op_m.group(0) if op_m else mnemonic)
+            )
             violations.append(
                 PortabilityViolation(
                     location=f"{obj_label}:{line_no}",
                     kind="OBJ_ISA_LEAK",
                     detail=(
-                        f"AVX2/AVX-512/FMA leak ('{token}') in baseline host object "
+                        f"non-baseline x86-64-v2 ISA leak ('{token}') in baseline host object "
                         f"inside {current_fn}: {insn_part.strip()}"
                     ),
                 )
@@ -506,11 +599,17 @@ def audit_objects(
 
 
 def iter_audited_source_files(root: pathlib.Path) -> Iterable[pathlib.Path]:
+    self_path = pathlib.Path(__file__).resolve()
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
+        if path.resolve() == self_path:
+            continue
         rel_parts = path.relative_to(root).parts
         if any(is_excluded_dir(part) for part in rel_parts[:-1]):
+            continue
+        if path.suffix == ".py":
+            yield path
             continue
         if is_under_dir(rel_parts, "scripts"):
             continue
@@ -533,6 +632,8 @@ def audit_tree(root: pathlib.Path) -> Tuple[List[PortabilityViolation], int]:
             continue
         if path.name == "CMakeLists.txt" or path.suffix == ".cmake":
             violations.extend(audit_cmake_text(text, rel, check_hardcoded=not is_test))
+        elif path.suffix == ".py":
+            violations.extend(audit_python_text(text, rel, is_test_file=is_test))
         else:
             violations.extend(audit_cxx_text(text, rel, is_test_file=is_test))
     return violations, checked
@@ -575,20 +676,24 @@ def run_selftest() -> int:
         assert clean_v == [], f"Expected clean temp tree to pass, got: {clean_v}"
         assert clean_n == 4, f"Expected 4 files audited, got {clean_n}"
 
-        # 2. Inject global -march=native & -mavx2 & /arch:AVX512 in CMake -> MUST FAIL
+        # 2. Inject global -march=native, -mavx2, /arch:AVX512, -arch:AVX2, -mbmi2, -mcpu=neoverse-v2, -msve -> MUST FAIL
         (root / "CMakeLists.txt").write_text(
-            "target_compile_options(app PRIVATE -march=native -mavx2 /arch:AVX512)\n"
+            "target_compile_options(app PRIVATE -march=native -mavx2 /arch:AVX512 -arch:AVX2 -mbmi2 -mcpu=neoverse-v2 -msve2)\n"
             "set_source_files_properties(core/src/clean.cpp PROPERTIES COMPILE_OPTIONS \"-mfma\")\n",
             encoding="utf-8",
         )
         isa_v, _ = audit_tree(root)
         isa_kinds = [v.kind for v in isa_v]
-        assert isa_kinds.count("GLOBAL_ISA_FLAG") == 4, f"Expected 4 GLOBAL_ISA_FLAG violations, got {isa_v}"
+        assert isa_kinds.count("GLOBAL_ISA_FLAG") == 8, f"Expected 8 GLOBAL_ISA_FLAG violations, got {isa_v}"
 
-        # 3. Restore clean CMake; inject hardcoded test-rig paths, CPU model strings, PCIe Gen5, and pragma
+        # 3. Restore clean CMake; inject hardcoded test-rig paths, CPU model strings, PCIe Gen5, pragmas & attributes
         (root / "CMakeLists.txt").write_text("project(clean_test LANGUAGES CXX)\n", encoding="utf-8")
         (root / "core" / "src" / "dirty.cpp").write_text(
             '#pragma GCC target("avx2")\n'
+            '__attribute__((target("avx2"))) int attr_leak() { return 1; }\n'
+            '[[gnu::target("avx512f")]] int gnu_attr_leak() { return 2; }\n'
+            '[[clang::target("fma")]] int clang_attr_leak() { return 3; }\n'
+            '#pragma GCC target("f16c")\n'
             'const char* p1 = "C:\\\\Users\\\\Chris\\\\models\\\\a.gguf";\n'
             'const char* p2 = "C:\\\\Models\\\\b.gguf";\n'
             'const char* p3 = "/root/valinor/model.gguf";\n'
@@ -602,18 +707,45 @@ def run_selftest() -> int:
         )
         dirty_v, _ = audit_tree(root)
         dirty_kinds = {v.kind for v in dirty_v}
-        assert "UNGUARDED_ISA_PRAGMA" in dirty_kinds, f"Missing UNGUARDED_ISA_PRAGMA: {dirty_v}"
+        assert [v.kind for v in dirty_v].count("UNGUARDED_ISA_PRAGMA") == 5, (
+            f"Expected 5 UNGUARDED_ISA_PRAGMA/target-attr violations, got {dirty_v}"
+        )
         assert "HARDCODED_HOST_PATH" in dirty_kinds, f"Missing HARDCODED_HOST_PATH: {dirty_v}"
         assert "HARDCODED_CPU_MODEL" in dirty_kinds, f"Missing HARDCODED_CPU_MODEL: {dirty_v}"
         assert "HARDCODED_PCIE_GEN5" in dirty_kinds, f"Missing HARDCODED_PCIE_GEN5: {dirty_v}"
-        assert len(dirty_v) >= 10, f"Expected >= 10 dirty violations, got {len(dirty_v)}: {dirty_v}"
+        assert len(dirty_v) >= 14, f"Expected >= 14 dirty violations, got {len(dirty_v)}: {dirty_v}"
+
+        # 3b. CAT1-MED-1: Python files under valinor/scripts/ with hardcoded D:\Models\ MUST FAIL!
+        (root / "scripts").mkdir(exist_ok=True)
+        (root / "scripts" / "dirty_tool.py").write_text(
+            'DEFAULT_DIR = r"D:\\Models\\quant-slices"\n',
+            encoding="utf-8",
+        )
+        py_v, _ = audit_tree(root)
+        assert any(v.location.startswith("scripts/dirty_tool.py") and v.kind == "HARDCODED_HOST_PATH" for v in py_v), (
+            f"Expected HARDCODED_HOST_PATH in Python script, got {py_v}"
+        )
+        (root / "scripts" / "dirty_tool.py").unlink()
+
+        # 3c. CAT4-02: Packaging script with -march=x86-64-v3 MUST FAIL under --repo-root!
+        pkg_root = root / "fake_repo"
+        (pkg_root / "scripts").mkdir(parents=True)
+        (pkg_root / "scripts" / "package-win.ps1").write_text(
+            '-DCMAKE_CXX_FLAGS="-march=x86-64-v3"\n',
+            encoding="utf-8",
+        )
+        pkg_v, pkg_n = audit_packaging_scripts(pkg_root)
+        assert pkg_n == 1 and len(pkg_v) == 1 and pkg_v[0].kind == "GLOBAL_ISA_FLAG", (
+            f"Expected 1 packaging GLOBAL_ISA_FLAG violation, got {pkg_v}"
+        )
+        shutil.rmtree(pkg_root)
 
         # 4. Verify CLI exit code 1 on dirty tree and exit code 0 on clean tree
         assert main(["--root", str(root)]) == 1, "Expected exit code 1 on dirty tree"
         (root / "core" / "src" / "dirty.cpp").unlink()
         assert main(["--root", str(root)]) == 0, "Expected exit code 0 on clean tree"
 
-        # 5. Disassembly ISA leak checks (SSE4.2 clean vs AVX2/AVX-512 leak vs allowed *_avx2.o)
+        # 5. Disassembly ISA leak checks (SSE4.2 clean vs AVX1 128-bit VEX / F16C / BMI / AVX2 / AVX-512 leaks)
         clean_disasm = (
             "kernel_sse42.o: file format elf64-x86-64\n"
             "0000000000000000 <dot_sse42>:\n"
@@ -630,10 +762,16 @@ def run_selftest() -> int:
             "   0: vmovups (%rcx), %ymm0\n"
             "   4: vfmadd231ps (%rdx), %ymm0, %ymm1\n"
             "   a: vmovaps %zmm0, (%r8){%k1}\n"
-            "  10: retq\n"
+            "  10: vmovaps %xmm0, %xmm1\n"
+            "  14: vcvtph2ps %xmm0, %xmm1\n"
+            "  18: shlxq %rax, %rcx, %rdx\n"
+            "  1c: tzcntq %rax, %rcx\n"
+            "  20: lzcntl %eax, %ecx\n"
+            "  24: pextq %rax, %rcx, %rdx\n"
+            "  28: retq\n"
         )
         leaks = audit_disassembly_text(leaked_disasm, "kernel_sse42.o")
-        assert len(leaks) == 3, f"Expected 3 disassembly leaks, got {leaks}"
+        assert len(leaks) == 9, f"Expected 9 disassembly leaks (AVX2/AVX512/128b-VEX/F16C/BMI/TZCNT/LZCNT), got {leaks}"
         # Same AVX2/AVX-512 instructions are explicitly allowed inside *_avx2.o / *_avx512.o
         assert audit_disassembly_text(leaked_disasm, "kernel_avx512.o") == []
         # Non-x86 object (e.g. aarch64) is never false-flagged
@@ -672,6 +810,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Path to valinor/ root directory",
     )
     parser.add_argument(
+        "--repo-root",
+        type=pathlib.Path,
+        default=None,
+        help="Optional monorepo root directory to also audit scripts/package-{win.ps1,linux.sh}",
+    )
+    parser.add_argument(
         "--obj",
         action="append",
         type=pathlib.Path,
@@ -705,6 +849,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     root = args.root.resolve()
     violations, checked_files = audit_tree(root)
+
+    if args.repo_root is not None:
+        pkg_v, pkg_n = audit_packaging_scripts(args.repo_root.resolve())
+        violations.extend(pkg_v)
+        checked_files += pkg_n
 
     obj_inputs = list(args.obj) + list(args.obj_dir)
     inspected_objs = 0

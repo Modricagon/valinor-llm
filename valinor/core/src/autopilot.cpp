@@ -96,7 +96,8 @@ double estimate_tight_dense_kv_mib(
     int32_t world_size,
     KvDtype kv_k,
     KvDtype kv_v,
-    int32_t parallel_slots) noexcept {
+    int32_t parallel_slots,
+    bool tight_single_kv = false) noexcept {
     const uint32_t layers = std::max<uint32_t>(1u, model.block_count);
     const uint32_t n_kv_h = std::max<uint32_t>(1u, model.head_count_kv ? model.head_count_kv : 2u);
     const uint32_t head_d = std::max<uint32_t>(64u, model.key_length ? model.key_length : 128u);
@@ -110,13 +111,27 @@ double estimate_tight_dense_kv_mib(
                                      ? layers
                                      : ((model.architecture == "muse-glimmer") ? std::max<uint32_t>(1u, layers / 4u) : 0u);
     const uint32_t swa_layers  = layers - full_layers;
+    const bool     use_tight_kv = tight_single_kv && (par == 1u) && (layers >= 32u);
     const uint32_t full_seq_blks = (static_cast<uint32_t>(std::max<int32_t>(16, n_ctx)) + 15u) / 16u + 4u;
-    const uint32_t total_full_blks = full_seq_blks + ((par == 1u) ? 8u : 32u);
+    const uint32_t total_full_blks =
+        (par == 1u)
+            ? (full_seq_blks + (use_tight_kv ? 8u : 32u))
+            : std::max<uint32_t>(full_seq_blks + 32u, par * 16u + 32u);
     const uint32_t ub_u32 = static_cast<uint32_t>(std::max<int32_t>(16, ubatch));
-    const uint32_t swa_ring_1 = (swa_w > 0u) ? ((swa_w + 15u) / 16u + 2u + ub_u32 / 16u) : 0u;
-    const uint32_t total_swa_blks = (swa_ring_1 > 0u)
-                                        ? ((par == 1u) ? (swa_ring_1 + 8u) : (swa_ring_1 * (par + 2u)))
-                                        : 0u;
+    const uint32_t swa_prefill_cap = (par >= 4u) ? std::min<uint32_t>(ub_u32, 512u) : ub_u32;
+    const uint32_t swa_ring_1 = (swa_w > 0u)
+                                    ? ((swa_w + 15u) / 16u + 2u + ((swa_w >= 256u) ? (swa_prefill_cap / 16u) : 0u))
+                                    : 0u;
+    uint32_t total_swa_blks = 0u;
+    if (swa_ring_1 > 0u) {
+        if (par == 1u) {
+            total_swa_blks = use_tight_kv
+                                 ? (swa_ring_1 + 8u)
+                                 : (swa_ring_1 * ((layers >= 32u) ? 2u : 4u));
+        } else {
+            total_swa_blks = swa_ring_1 * (par + 2u);
+        }
+    }
     const double bytes_per_blk =
         16.0 * static_cast<double>(local_kv_h) * static_cast<double>(head_d) *
         (kv_bytes_per_elem(kv_k) + kv_bytes_per_elem(kv_v));
@@ -149,38 +164,142 @@ double estimate_dense_prefill_slab_mib(
     return (res_b + reg1_b + reg2_b + reg3_b) / static_cast<double>(kBytesPerMib);
 }
 
+uint32_t estimate_drafter_tap_layers(
+    DraftKind kind,
+    const std::optional<GgufModelSummary>& drafter) noexcept {
+    if (kind == DraftKind::None || !drafter.has_value()) {
+        return 0u;
+    }
+    if (drafter->block_count > 0u) {
+        return std::clamp<uint32_t>(drafter->block_count, 1u, 8u);
+    }
+    switch (kind) {
+        case DraftKind::DFlash2:
+        case DraftKind::DSpine:
+        case DraftKind::DSpine2: return 5u;
+        case DraftKind::DFly2:   return 2u;
+        case DraftKind::Mtp:
+        case DraftKind::Other:   return 1u;
+        case DraftKind::None:    return 0u;
+    }
+    return 0u;
+}
+
 double estimate_compact_dense_decode_scratch_mib(
     const GgufModelSummary& model,
-    int32_t world_size) noexcept {
-    const double tp    = static_cast<double>(std::max<int32_t>(1, world_size));
-    const double vocab = static_cast<double>(model.vocab_size > 0u ? model.vocab_size : 202048u) / tp;
-    const double ffn   = static_cast<double>(model.feed_forward_length > 0u ? model.feed_forward_length : 19968u) / tp;
-    // Decode T<=16: logits [16, vocab] + FFN SwiGLU sk=4 scratch [2*4*16*ffn*4] + tiny decode acts/taps/meta (~8 MiB)
-    const double logits_mib = (16.0 * vocab * 4.0) / static_cast<double>(kBytesPerMib);
-    const double swiglu_mib = (8.0 * 16.0 * ffn * 4.0) / static_cast<double>(kBytesPerMib);
-    return logits_mib + swiglu_mib + 8.0;
+    int32_t world_size,
+    int32_t parallel_slots = 1,
+    int32_t n_ctx = 32768) noexcept {
+    const double tp      = static_cast<double>(std::max<int32_t>(1, world_size));
+    const double vocab   = static_cast<double>(model.vocab_size > 0u ? model.vocab_size : 202048u) / tp;
+    const double ffn     = static_cast<double>(model.feed_forward_length > 0u ? model.feed_forward_length : 19968u) / tp;
+    const double q_heads = std::max(1.0, static_cast<double>(model.head_count > 0u ? model.head_count : 32u) / tp);
+    const double hd      = static_cast<double>(model.key_length > 0u ? model.key_length : 128u);
+    const double max_lm  = std::max<double>(16.0, static_cast<double>(std::max<int32_t>(1, parallel_slots)));
+    // Decode logits [max_lm, vocab] + FFN SwiGLU sk=4 scratch + Split-KV FA2 scratch + vtopk/metadata
+    const double logits_mib = (max_lm * vocab * 4.0) / static_cast<double>(kBytesPerMib);
+    const double swiglu_mib = (8.0 * max_lm * ffn * 4.0) / static_cast<double>(kBytesPerMib);
+    const double fa2_splits = (n_ctx >= 32768) ? 32.0 : ((n_ctx >= 8192) ? 16.0 : 8.0);
+    const double fa2_mib    = (max_lm * q_heads * fa2_splits * (hd + 4.0) * 4.0) / static_cast<double>(kBytesPerMib);
+    const double meta_mib   = 2.0 + (static_cast<double>(std::max<int32_t>(1, n_ctx)) * 4.0) / static_cast<double>(kBytesPerMib);
+    return logits_mib + swiglu_mib + fa2_mib + meta_mib;
 }
 
 double estimate_allvram_dense_scratch_mib(
     const GgufModelSummary& model,
     int32_t ubatch,
-    int32_t world_size) noexcept {
-    const double T   = static_cast<double>(std::max<int32_t>(16, ubatch));
-    const double H   = static_cast<double>(model.embedding_length > 0u ? model.embedding_length : 6656u);
-    const double hd  = static_cast<double>(model.key_length > 0u ? model.key_length : 128u);
-    const double tp  = static_cast<double>(std::max<int32_t>(1, world_size));
-    const double Q   = static_cast<double>(model.head_count > 0u ? model.head_count : 32u) * hd / tp;
-    const double KV  = static_cast<double>(model.head_count_kv > 0u ? model.head_count_kv : 2u) * hd / tp;
-    const double FFN = static_cast<double>(model.feed_forward_length > 0u ? model.feed_forward_length : 19968u) / tp;
+    int32_t world_size,
+    int32_t parallel_slots = 1,
+    int32_t n_ctx = 32768,
+    uint32_t tap_layers = 0u) noexcept {
+    const double T      = static_cast<double>(std::max<int32_t>(16, ubatch));
+    const double max_lm = std::max<double>(16.0, static_cast<double>(std::max<int32_t>(1, parallel_slots)));
+    const double H      = static_cast<double>(model.embedding_length > 0u ? model.embedding_length : 6656u);
+    const double hd     = static_cast<double>(model.key_length > 0u ? model.key_length : 128u);
+    const double tp     = static_cast<double>(std::max<int32_t>(1, world_size));
+    const double Q      = static_cast<double>(model.head_count > 0u ? model.head_count : 32u) * hd / tp;
+    const double KV     = static_cast<double>(model.head_count_kv > 0u ? model.head_count_kv : 2u) * hd / tp;
+    const double FFN    = static_cast<double>(model.feed_forward_length > 0u ? model.feed_forward_length : 19968u) / tp;
 
-    const double acts_b =
+    double acts_b =
+        static_cast<double>(kBytesPerMib) +
         T * H * 4.0 +
         T * H * 2.0 +
         T * (3.0 * Q + 2.0 * KV) * 2.0 +
-        T * H * (world_size >= 2 ? 16.0 : 4.0) +
+        T * H * 4.0 +
         T * FFN * 2.0;
+    if (world_size == 2) {
+        // sublayer_ffn_f32 (4 B/elem) + local_q8_slab_dev (int8 + fp16 scale per 32 elems = 1.0625 B/elem)
+        acts_b += T * H * (4.0 + 1.0625);
+    }
+    if (tap_layers > 0u) {
+        // tap_bufs_f16 (T * H * 2) + header_tap_bufs_f16 (max_lm * H * 2) per tapped layer
+        acts_b += static_cast<double>(tap_layers) * (T + max_lm) * H * 2.0;
+    }
     return acts_b / static_cast<double>(kBytesPerMib) +
-           estimate_compact_dense_decode_scratch_mib(model, world_size);
+           estimate_compact_dense_decode_scratch_mib(model, world_size, parallel_slots, n_ctx);
+}
+
+double estimate_tp_external_vram_mib(
+    const GgufModelSummary& model,
+    int32_t ubatch,
+    int32_t world_size,
+    bool has_drafter,
+    bool tp_draft_shard) noexcept {
+    if (world_size < 2) {
+        return 0.0;
+    }
+    const double T = static_cast<double>(std::max<int32_t>(16, ubatch));
+    const double H = static_cast<double>(model.embedding_length > 0u ? model.embedding_length : 6656u);
+    // TpWorld::p2p_scratch_ (allocated per rank for all world_size >= 2)
+    double ext_mib = std::max(4.0, (T * H * 4.0) / static_cast<double>(kBytesPerMib));
+    if (world_size == 2) {
+        // MuseGlimmerRunner peer_inbox_attn_buf + peer_inbox_ffn_buf (2 * T * H * sizeof(float))
+        ext_mib += (2.0 * T * H * 4.0) / static_cast<double>(kBytesPerMib);
+        if (has_drafter && tp_draft_shard) {
+            // DFlash2 draft_peer_inbox_buf[2] + ingest_peer_inbox_buf[2] (kMaxIngestTokens = 512)
+            ext_mib += (2.0 * (16.0 + 512.0) * H * 2.0) / static_cast<double>(kBytesPerMib);
+        }
+    }
+    return ext_mib;
+}
+
+double estimate_runtime_driver_overhead_mib(
+    bool is_windows,
+    bool is_same_gpu_tp,
+    int32_t world_size) noexcept {
+    // ROCm/HIP driver context + preloaded .hsaco code-object resident VRAM baseline
+    // (~350 MiB Windows WDDM/HIP, ~340 MiB Linux ROCm; shared across virtual ranks in --tp-same-gpu).
+    const double base = is_windows ? 350.0 : 340.0;
+    if (is_same_gpu_tp && world_size > 1) {
+        return base / static_cast<double>(world_size);
+    }
+    return base;
+}
+
+double estimate_rank0_selector_codebook_vram_mib(
+    const AutopilotPlan& plan,
+    const AutopilotInput& input,
+    size_t rank_idx,
+    double pre_codebook_mib,
+    uint64_t rank_budget_mib) noexcept {
+    if (rank_idx != 0u || input.hw.is_windows || plan.is_same_gpu_tp ||
+        plan.draft_kind == DraftKind::None || !input.drafter.has_value() ||
+        input.drafter->selector_codebook_bytes == 0u) {
+        return 0.0;
+    }
+    if (plan.host_arena_mode != HostArenaMode::AllVram ||
+        plan.host_embed || plan.host_drafter_fc || plan.host_stream_ffn_layers > 0u) {
+        return 0.0;
+    }
+    const double cb_mib =
+        static_cast<double>(input.drafter->selector_codebook_bytes) / static_cast<double>(kBytesPerMib);
+    // Matches server/src/main.cpp:1615-1627: promote selector codebooks into Rank-0 VRAM on Linux
+    // ALL_VRAM only when headroom remains above Arena + runtime overhead.
+    if (rank_budget_mib > 0u && (pre_codebook_mib + cb_mib + 64.0 > static_cast<double>(rank_budget_mib))) {
+        return 0.0;
+    }
+    return cb_mib;
 }
 
 double estimate_drafter_vram_mib(
@@ -386,32 +505,46 @@ RankVramZones compute_rank_vram_zones(
         static_w_mib += moe_mib * exp_frac;
     }
 
+    const bool compact_dense_vram =
+        !model.is_moe() && (plan.world_size == 1) &&
+        ((plan.host_arena_mode == HostArenaMode::DenseHostStream) ||
+         plan.host_embed || (plan.host_stream_ffn_layers > 0u));
+    const bool compact_scratch =
+        !model.is_moe() &&
+        ((plan.host_arena_mode == HostArenaMode::DenseHostStream) ||
+         plan.host_embed || (plan.host_stream_ffn_layers > 0u));
+    const bool has_active_drafter =
+        (plan.draft_kind != DraftKind::None) && input.drafter.has_value();
+    const uint32_t tap_layers = estimate_drafter_tap_layers(plan.draft_kind, input.drafter);
+
     const double kv_mib = !model.is_moe()
                               ? estimate_tight_dense_kv_mib(
                                     model, plan.n_ctx, plan.n_ubatch, plan.world_size,
-                                    plan.kv_k_dtype, plan.kv_v_dtype, plan.parallel_slots)
+                                    plan.kv_k_dtype, plan.kv_v_dtype, plan.parallel_slots,
+                                    compact_dense_vram)
                               : estimate_kv_per_rank_mib(
                                     model, plan.n_ctx, plan.world_size,
                                     plan.kv_k_dtype, plan.kv_v_dtype, plan.kv_host_sparse, plan.parallel_slots);
 
     double scratch_mib = 0.0;
     if (!model.is_moe()) {
-        const bool compact_scratch =
-            (plan.host_arena_mode == HostArenaMode::DenseHostStream) ||
-            plan.host_embed || (plan.host_stream_ffn_layers > 0u);
         scratch_mib = compact_scratch
                           ? (estimate_dense_prefill_slab_mib(model, plan.n_ubatch, plan.world_size) +
-                             estimate_compact_dense_decode_scratch_mib(model, plan.world_size))
-                          : estimate_allvram_dense_scratch_mib(model, plan.n_ubatch, plan.world_size);
+                             estimate_compact_dense_decode_scratch_mib(model, plan.world_size, plan.parallel_slots, plan.n_ctx))
+                          : estimate_allvram_dense_scratch_mib(
+                                model, plan.n_ubatch, plan.world_size, plan.parallel_slots, plan.n_ctx, tap_layers);
     } else {
         scratch_mib = estimate_dense_prefill_slab_mib(
                           model, std::min<int32_t>(plan.n_ubatch, 4096), plan.world_size) +
-                      estimate_compact_dense_decode_scratch_mib(model, plan.world_size);
+                      estimate_compact_dense_decode_scratch_mib(model, plan.world_size, plan.parallel_slots, plan.n_ctx);
     }
+    scratch_mib += estimate_tp_external_vram_mib(
+        model, plan.n_ubatch, plan.world_size, has_active_drafter, plan.tp_draft_shard);
+    scratch_mib += estimate_runtime_driver_overhead_mib(
+        input.hw.is_windows, plan.is_same_gpu_tp, plan.world_size);
 
     const bool rank_hosts_drafter =
-        (plan.draft_kind != DraftKind::None) && input.drafter.has_value() &&
-        (rank_idx == 0u || plan.tp_draft_shard);
+        has_active_drafter && (rank_idx == 0u || plan.tp_draft_shard);
     const double draft_mib = rank_hosts_drafter
                                  ? estimate_drafter_vram_mib(
                                        input.drafter, plan.world_size, plan.tp_draft_shard, plan.host_drafter_fc)
@@ -426,6 +559,14 @@ RankVramZones compute_rank_vram_zones(
     } else if (draft_mib > 0.0 || staging_mib > 0.0) {
         dyn_mib = draft_mib + staging_mib + 4.0;
     }
+
+    const uint64_t rank_budget_mib =
+        (rank_idx < plan.ranks.size())
+            ? effective_rank_vram_budget_mib(plan.ranks[rank_idx], input.hw.is_windows, input.overrides.ignore_busy_gpus)
+            : 0u;
+    const double pre_cb_mib = static_w_mib + kv_mib + scratch_mib + dyn_mib;
+    scratch_mib += estimate_rank0_selector_codebook_vram_mib(
+        plan, input, rank_idx, pre_cb_mib, rank_budget_mib);
 
     RankVramZones z{};
     z.static_weights_mib = static_cast<uint64_t>(std::llround(std::max(0.0, static_w_mib)));
@@ -480,13 +621,19 @@ void populate_planned_vram_breakdown(
             plan.planned_scratch_mib + plan.planned_dynamic_pool_mib;
         const uint64_t safety_mib = hw.is_windows ? 128u : 256u;
         if (plan.planned_vram_budget_mib == 0u) {
-            plan.planned_vision_extra_mib = full_vis_mib;
+            if (!plan.mmproj_lazy_gpu) {
+                plan.planned_vision_extra_mib = full_vis_mib;
+            } else if (plan.planned_dynamic_pool_mib < stream_vis_mib) {
+                plan.planned_vision_extra_mib = stream_vis_mib - plan.planned_dynamic_pool_mib;
+            } else {
+                plan.planned_vision_extra_mib = 0u;
+            }
         } else {
             const uint64_t cap_mib = (plan.planned_vram_budget_mib > safety_mib)
                                          ? (plan.planned_vram_budget_mib - safety_mib)
                                          : 0u;
             const uint64_t headroom_mib = (cap_mib > pre_vis_mib) ? (cap_mib - pre_vis_mib) : 0u;
-            if (headroom_mib >= full_vis_mib) {
+            if (!plan.mmproj_lazy_gpu && headroom_mib >= full_vis_mib) {
                 plan.planned_vision_extra_mib = full_vis_mib;
             } else if (plan.planned_dynamic_pool_mib >= stream_vis_mib) {
                 plan.planned_vision_extra_mib = 0u;
@@ -1270,15 +1417,23 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         }
         GpuDeviceInfo g = g_raw;
         if (ov.ignore_busy_gpus) {
-            const uint64_t idle_cap =
-                (g.vram_total_mib > 512u) ? (g.vram_total_mib - 512u) : g.vram_total_mib;
-            uint64_t eff_budget = g.vram_budget_mib;
-            if (eff_budget > 0u && g.vram_total_mib > 0u && (eff_budget * 4u) < (g.vram_total_mib * 3u)) {
-                eff_budget = (g.vram_total_mib > 1024u) ? (g.vram_total_mib - 1024u) : g.vram_total_mib;
-                g.vram_budget_mib = eff_budget;
+            if (hw.is_windows) {
+                // Under WDDM, a secondary dry-run process sees a shrunk DXGI Local.Budget
+                // (e.g. 12,540 MiB = 77.5% on a busy 16,191 MiB RX 9070 XT). Restore the
+                // idle DXGI budget estimate unconditionally (16,191 - 772 = 15,419 MiB).
+                const uint64_t win_reserve =
+                    std::min<uint64_t>(772u, std::max<uint64_t>(512u, g.vram_total_mib / 20u));
+                const uint64_t idle_win_budget =
+                    (g.vram_total_mib > 1024u) ? (g.vram_total_mib - win_reserve) : g.vram_total_mib;
+                g.vram_budget_mib = std::max(g.vram_budget_mib, idle_win_budget);
+                g.vram_free_mib   = (g.vram_budget_mib > 0u) ? g.vram_budget_mib : g.vram_free_mib;
+            } else {
+                // Normalize ALL supported Linux GPUs uniformly so mixed busy+idle identical
+                // cards preserve natural ordinal order (rank 0 = ordinal 0, 50/50 shard weights).
+                const uint64_t idle_linux_free =
+                    (g.vram_total_mib > 256u) ? (g.vram_total_mib - 256u) : g.vram_total_mib;
+                g.vram_free_mib = idle_linux_free;
             }
-            const uint64_t idle_free = (eff_budget > 0u) ? eff_budget : idle_cap;
-            g.vram_free_mib = std::max(g.vram_free_mib, idle_free);
         } else if (!is_gpu_free_for_plan(g)) {
             busy_details.push_back(fmt_gpu_brief(g));
             continue;
@@ -1884,18 +2039,27 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     if (!model.is_moe()) {
         // Dense model (Muse-Glimmer / generic dense): keep 100% inside local VRAM budget (0 MiB WDDM Shared spill).
         const double local_vram_cap_mib = static_cast<double>(min_rank_budget_mib);
-        const double f16_scratch_4k     = estimate_allvram_dense_scratch_mib(model, 4096, plan.world_size);
+        const bool   has_init_drafter   = (plan.draft_kind != DraftKind::None) && input.drafter.has_value();
+        const uint32_t init_tap_layers  = estimate_drafter_tap_layers(plan.draft_kind, input.drafter);
+        const double drv_ovh_mib =
+            estimate_runtime_driver_overhead_mib(hw.is_windows, plan.is_same_gpu_tp, plan.world_size);
 
         auto all_ranks_f16_headroom = [&](int32_t ctx_cand) -> double {
             const int32_t eff_ctx = (model.context_length > 0 && ctx_cand > static_cast<int32_t>(model.context_length))
                                         ? static_cast<int32_t>(model.context_length)
                                         : ctx_cand;
             const double kv_est = estimate_tight_dense_kv_mib(
-                model, eff_ctx, 4096, plan.world_size, KvDtype::F16, KvDtype::F16, plan.parallel_slots);
+                model, eff_ctx, 4096, plan.world_size, KvDtype::F16, KvDtype::F16, plan.parallel_slots,
+                /*tight_single_kv=*/false);
+            const double f16_scratch_4k =
+                estimate_allvram_dense_scratch_mib(
+                    model, 4096, plan.world_size, plan.parallel_slots, eff_ctx, init_tap_layers) +
+                estimate_tp_external_vram_mib(
+                    model, 4096, plan.world_size, has_init_drafter, plan.tp_draft_shard) +
+                drv_ovh_mib;
             double min_headroom = 1e18;
             for (size_t r = 0; r < plan.ranks.size(); ++r) {
-                const bool has_dr = (plan.draft_kind != DraftKind::None) && input.drafter.has_value() &&
-                                    (r == 0u || plan.tp_draft_shard);
+                const bool has_dr = has_init_drafter && (r == 0u || plan.tp_draft_shard);
                 const double dr_mib = has_dr
                                           ? (estimate_drafter_vram_mib(input.drafter, plan.world_size, plan.tp_draft_shard, false) + 4.0)
                                           : 2.0;
@@ -1908,11 +2072,13 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         const double headroom_262_f16 = all_ranks_f16_headroom(262144);
         const double headroom_131_f16 = all_ranks_f16_headroom(131072);
 
-        if (!user_forces_dense_stream && headroom_262_f16 >= 512.0) {
+        // Runtime driver/code-object overhead (340-350 MiB) is already accounted for inside req,
+        // so 256 / 128 MiB represents true safety headroom above actual OS VRAM usage.
+        if (!user_forces_dense_stream && headroom_262_f16 >= 256.0) {
             auto_kv_k = KvDtype::F16;
             auto_kv_v = KvDtype::F16;
             auto_ctx  = 262144;
-        } else if (!user_forces_dense_stream && headroom_131_f16 >= 384.0) {
+        } else if (!user_forces_dense_stream && headroom_131_f16 >= 128.0) {
             auto_kv_k = KvDtype::F16;
             auto_kv_v = KvDtype::F16;
             auto_ctx  = 131072;
@@ -1934,11 +2100,19 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                 ov.n_ctx.value_or((model.context_length > 0 && default_stream_ctx > static_cast<int32_t>(model.context_length))
                                       ? static_cast<int32_t>(model.context_length)
                                       : default_stream_ctx);
-            const double kv_fit_mib = estimate_kv_per_rank_mib(
-                model, target_ctx_for_fit, plan.world_size, eff_kv_k, eff_kv_v, false, plan.parallel_slots);
-            constexpr double kDenseComfortableScratchMib = 384.0;
+            const int32_t fit_ub = (min_rank_budget_mib >= 18432) ? 4096 :
+                                   (min_rank_budget_mib >= 12288) ? 2048 : 1024;
+            const double kv_fit_mib = estimate_tight_dense_kv_mib(
+                model, target_ctx_for_fit, fit_ub, plan.world_size, eff_kv_k, eff_kv_v, plan.parallel_slots,
+                /*tight_single_kv=*/false);
+            const double comfortable_scratch_mib =
+                estimate_allvram_dense_scratch_mib(
+                    model, fit_ub, plan.world_size, plan.parallel_slots, target_ctx_for_fit, init_tap_layers) +
+                estimate_tp_external_vram_mib(
+                    model, fit_ub, plan.world_size, has_init_drafter, plan.tp_draft_shard) +
+                drv_ovh_mib;
             const bool all_vram_fits_comfortably =
-                (rank_static_dense_at(0u) + draft_rank0_overhead_mib + kv_fit_mib + kDenseComfortableScratchMib <= local_vram_cap_mib);
+                (rank_static_dense_at(0u) + draft_rank0_overhead_mib + kv_fit_mib + comfortable_scratch_mib <= local_vram_cap_mib);
 
             if (can_dense_host_stream && (user_forces_dense_stream || !all_vram_fits_comfortably)) {
                 // WP 1C.4 Exact Tight-VRAM DENSE_HOST_STREAM Layer Minimization:
@@ -1967,20 +2141,21 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                         : 0.0;
 
                 struct TightPackCandidate {
-                    KvDtype  kv_k           = KvDtype::Q8;
-                    bool     host_fc        = false;
-                    uint32_t k              = 0u;
-                    bool     uses_slab      = false;
-                    double   static_w_mib   = 0.0;
-                    double   kv_mib         = 0.0;
-                    double   scratch_mib    = 0.0;
-                    double   dyn_pool_mib   = 0.0;
+                    KvDtype  kv_k             = KvDtype::Q8;
+                    bool     host_fc          = false;
+                    uint32_t k                = 0u;
+                    bool     uses_slab        = false;
+                    double   static_w_mib     = 0.0;
+                    double   kv_mib           = 0.0;
+                    double   scratch_mib      = 0.0;
+                    double   ext_overhead_mib = 0.0;
+                    double   dyn_pool_mib     = 0.0;
                 };
 
                 auto cand_total_vram_mib = [](const TightPackCandidate& c) noexcept -> uint64_t {
                     return static_cast<uint64_t>(std::llround(std::max(0.0, c.static_w_mib))) +
                            static_cast<uint64_t>(std::llround(std::max(0.0, c.kv_mib))) +
-                           static_cast<uint64_t>(std::llround(std::max(0.0, c.scratch_mib))) +
+                           static_cast<uint64_t>(std::llround(std::max(0.0, c.scratch_mib + c.ext_overhead_mib))) +
                            static_cast<uint64_t>(std::ceil(c.dyn_pool_mib));
                 };
 
@@ -1993,8 +2168,12 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
 
                 auto solve_best_pack = [&](int32_t cand_ctx, int32_t cand_ub, bool dr_on) -> TightPackCandidate {
                     const double prefill_slab_mib = estimate_dense_prefill_slab_mib(model, cand_ub, plan.world_size);
-                    const double dec_scratch_mib  = estimate_compact_dense_decode_scratch_mib(model, plan.world_size);
+                    const double dec_scratch_mib  = estimate_compact_dense_decode_scratch_mib(
+                        model, plan.world_size, plan.parallel_slots, cand_ctx);
                     const double scratch_est_mib  = prefill_slab_mib + dec_scratch_mib;
+                    const double ext_ovh_mib      =
+                        drv_ovh_mib +
+                        estimate_tp_external_vram_mib(model, cand_ub, plan.world_size, dr_on, plan.tp_draft_shard);
                     const bool   can_reuse_prefill_slab =
                         (plan.world_size == 1) && (plan.parallel_slots == 1) &&
                         !evict_explicit_off && (prefill_slab_mib >= ffn_layer_rank_mib);
@@ -2002,11 +2181,13 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
 
                     auto eval_candidate = [&](KvDtype cand_k, bool cand_host_fc) -> TightPackCandidate {
                         TightPackCandidate c{};
-                        c.kv_k        = cand_k;
-                        c.host_fc     = dr_on && cand_host_fc;
-                        c.kv_mib      = estimate_tight_dense_kv_mib(
-                            model, cand_ctx, cand_ub, plan.world_size, cand_k, eff_kv_v, plan.parallel_slots);
-                        c.scratch_mib = scratch_est_mib;
+                        c.kv_k             = cand_k;
+                        c.host_fc          = dr_on && cand_host_fc;
+                        c.kv_mib           = estimate_tight_dense_kv_mib(
+                            model, cand_ctx, cand_ub, plan.world_size, cand_k, eff_kv_v, plan.parallel_slots,
+                            /*tight_single_kv=*/(plan.world_size == 1));
+                        c.scratch_mib      = scratch_est_mib;
+                        c.ext_overhead_mib = ext_ovh_mib;
                         const double draft_mib = dr_on
                                                      ? estimate_drafter_vram_mib(
                                                            input.drafter, plan.world_size, plan.tp_draft_shard, c.host_fc)
@@ -2152,7 +2333,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                                              " MiB available host RAM (VRAM zones: Weights=" +
                                              std::to_string(static_cast<uint64_t>(std::llround(best.static_w_mib))) +
                                              " + KV=" + std::to_string(static_cast<uint64_t>(std::llround(best.kv_mib))) +
-                                             " + Scratch=" + std::to_string(static_cast<uint64_t>(std::llround(best.scratch_mib))) +
+                                             " + Scratch=" + std::to_string(static_cast<uint64_t>(std::llround(best.scratch_mib + best.ext_overhead_mib))) +
                                              " + Draft=" + std::to_string(static_cast<uint64_t>(std::ceil(best.dyn_pool_mib))) +
                                              " + Vision=0 MiB); Fix: use a smaller quant, close host apps to free RAM, or disable drafter (-md)";
                         return plan;
@@ -2167,7 +2348,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                                          " MiB budget (Weights=" +
                                          std::to_string(static_cast<uint64_t>(std::llround(best.static_w_mib))) +
                                          " + KV=" + std::to_string(static_cast<uint64_t>(std::llround(best.kv_mib))) +
-                                         " + Scratch=" + std::to_string(static_cast<uint64_t>(std::llround(best.scratch_mib))) +
+                                         " + Scratch=" + std::to_string(static_cast<uint64_t>(std::llround(best.scratch_mib + best.ext_overhead_mib))) +
                                          " + Draft=" + std::to_string(static_cast<uint64_t>(std::ceil(best.dyn_pool_mib))) +
                                          " + Vision=0 MiB); Fix: use a smaller quant, lower --ctx-size / -ctk q8 -ctv q4, disable -md, or use multi-GPU --tp 2";
                     return plan;
@@ -2187,7 +2368,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                     plan.dynamic_pool_bytes         = static_cast<uint64_t>(std::ceil(best.dyn_pool_mib)) * kBytesPerMib;
                     plan.planned_static_weights_mib = static_cast<uint64_t>(std::llround(best.static_w_mib));
                     plan.planned_state_kv_mib       = static_cast<uint64_t>(std::llround(best.kv_mib));
-                    plan.planned_scratch_mib        = static_cast<uint64_t>(std::llround(best.scratch_mib));
+                    plan.planned_scratch_mib        = static_cast<uint64_t>(std::llround(best.scratch_mib + best.ext_overhead_mib));
                     plan.planned_dynamic_pool_mib   = static_cast<uint64_t>(std::ceil(best.dyn_pool_mib));
 
                     plan.notes.push_back(
@@ -2221,9 +2402,16 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                     (min_rank_budget_mib >= 12288) ? 2048 : 1024;
 
                 auto all_ranks_fit_allvram = [&](int32_t ctx_cand, int32_t ub_cand, bool dr_on, bool use_free_cap) -> bool {
+                    const uint32_t cand_taps = dr_on ? estimate_drafter_tap_layers(plan.draft_kind, input.drafter) : 0u;
                     const double kv_mib = estimate_tight_dense_kv_mib(
-                        model, ctx_cand, ub_cand, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots);
-                    const double sc_mib = estimate_allvram_dense_scratch_mib(model, ub_cand, plan.world_size);
+                        model, ctx_cand, ub_cand, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots,
+                        /*tight_single_kv=*/false);
+                    const double sc_mib =
+                        estimate_allvram_dense_scratch_mib(
+                            model, ub_cand, plan.world_size, plan.parallel_slots, ctx_cand, cand_taps) +
+                        estimate_tp_external_vram_mib(
+                            model, ub_cand, plan.world_size, dr_on, plan.tp_draft_shard) +
+                        drv_ovh_mib;
                     for (size_t r = 0; r < plan.ranks.size(); ++r) {
                         const bool r_has_dr = dr_on && input.drafter.has_value() && (r == 0u || plan.tp_draft_shard);
                         const double dyn_mib = r_has_dr
@@ -2244,10 +2432,13 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
 
                 bool dr_on = (plan.draft_kind != DraftKind::None) && input.drafter.has_value();
                 if (dr_on && !all_ranks_fit_allvram(4096, 512, true, false)) {
+                    const uint32_t dr_taps = estimate_drafter_tap_layers(plan.draft_kind, input.drafter);
                     const uint64_t req_mib = static_cast<uint64_t>(
                         std::ceil(rank_static_dense_at(0u) + draft_rank0_overhead_mib +
-                                  estimate_tight_dense_kv_mib(model, 4096, 512, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots) +
-                                  estimate_allvram_dense_scratch_mib(model, 512, plan.world_size)));
+                                  estimate_tight_dense_kv_mib(model, 4096, 512, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots, false) +
+                                  estimate_allvram_dense_scratch_mib(model, 512, plan.world_size, plan.parallel_slots, 4096, dr_taps) +
+                                  estimate_tp_external_vram_mib(model, 512, plan.world_size, true, plan.tp_draft_shard) +
+                                  drv_ovh_mib));
                     plan.warnings.push_back(
                         "Drafter disabled for ALL_VRAM local-VRAM fit (" + std::to_string(req_mib) +
                         " MiB exceeds " + std::to_string(min_rank_budget_mib) +
@@ -2304,11 +2495,14 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                             " with KV=q8/q4 (enable --dense-host-stream for larger context/drafter headroom)");
                         dense_tight_local_fit = true;
                     } else {
+                        const uint32_t fail_taps = dr_on ? estimate_drafter_tap_layers(plan.draft_kind, input.drafter) : 0u;
                         const uint64_t w_mib  = static_cast<uint64_t>(std::ceil(rank_static_dense_at(0u)));
                         const uint64_t kv_mib = static_cast<uint64_t>(std::ceil(estimate_tight_dense_kv_mib(
-                            model, 2048, 256, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots)));
+                            model, 2048, 256, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots, false)));
                         const uint64_t sc_mib = static_cast<uint64_t>(std::ceil(
-                            estimate_allvram_dense_scratch_mib(model, 256, plan.world_size)));
+                            estimate_allvram_dense_scratch_mib(model, 256, plan.world_size, plan.parallel_slots, 2048, fail_taps) +
+                            estimate_tp_external_vram_mib(model, 256, plan.world_size, dr_on, plan.tp_draft_shard) +
+                            drv_ovh_mib));
                         const uint64_t req_m  = w_mib + kv_mib + sc_mib;
                         plan.supported     = false;
                         plan.reject_reason = "OOM guard: ALL_VRAM dense fit on " + rank_gpu_label(0u) +
