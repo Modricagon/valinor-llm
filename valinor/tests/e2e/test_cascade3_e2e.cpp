@@ -676,3 +676,486 @@ TEST_CASE("WP 2.2B Toy Cascade-3: Active LoraHook Modifies Logits Cleanly & Inac
     CHECK(restored.tokens == base.tokens);
     CHECK(std::memcmp(restored.first_logits.data(), base.first_logits.data(), base.first_logits.size() * sizeof(float)) == 0);
 }
+
+// ===========================================================================
+// 7. M2-C2 Regression: Drafter Eviction Recovery After Cancelled Long Prefill
+// ===========================================================================
+TEST_CASE("M2-C2 Toy Cascade-3: Drafter Eviction Recovery After Cancelled Long Prefill") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto dir = c3_temp_dir();
+
+    const auto model_path = dir / "toy_c3_c2_evict_model.gguf";
+    const auto draft_path = dir / "toy_c3_c2_evict_dflash.gguf";
+
+    ToyCascade3Config mcfg{};
+    mcfg.mixed_quants = false;
+    mcfg.seed         = 0xCA5C0008ULL;
+    REQUIRE(write_toy_cascade3_gguf(model_path, mcfg).ok());
+
+    ToyDFlash2Config dcfg{};
+    dcfg.n_layers           = 2u;
+    dcfg.hidden_size        = mcfg.hidden_size;
+    dcfg.ffn_size           = 512u;
+    dcfg.n_head_q           = 4u;
+    dcfg.n_head_kv          = 2u;
+    dcfg.head_dim           = 64u;
+    dcfg.vocab_size         = mcfg.vocab_size;
+    dcfg.block_size         = 8u;
+    dcfg.conv_kernel_size   = 2u;
+    dcfg.conv_group_size    = 16u;
+    dcfg.selector_rank      = 32u;
+    dcfg.selector_top_k     = 8u;
+    dcfg.target_layers      = {0u, 1u, 2u};
+    dcfg.mask_token_id      = 18u;
+    dcfg.causal             = true;
+    dcfg.use_q4_0_codebooks = true;
+    REQUIRE(write_toy_dflash2_gguf(draft_path, dcfg).ok());
+
+    auto dyn_r = DFlash2Drafter::estimate_required_dynamic_pool_bytes(draft_path, 1u, false, false, 512u);
+    REQUIRE_MESSAGE(dyn_r.ok(), dyn_r.status().to_string());
+
+    auto runner = make_nemotron_h_moe_runner();
+    EngineLoadConfig lcfg{};
+    lcfg.model_path                = model_path;
+    lcfg.world                     = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx                   = 256u;
+    lcfg.max_parallel_slots        = 2u;
+    lcfg.kv_k_dtype                = KernelsKvDtype::F16;
+    lcfg.kv_v_dtype                = KernelsKvDtype::F16;
+    lcfg.enable_graphs             = true;
+    lcfg.capture_full_logits       = false;
+    lcfg.dynamic_pool_bytes        = dyn_r.value();
+    lcfg.tap_layers                = dcfg.target_layers;
+    lcfg.spec_skip_prefill_taps    = true;
+    lcfg.spec_prefill_evict_tokens = 24u;
+    REQUIRE_MESSAGE(runner->load(lcfg).ok(), "NemotronHMoeRunner::load failed");
+
+    const std::vector<int32_t> short_prompt = {5, 17, 33, 49, 65, 81, 97, 113};
+    std::vector<int32_t> long_prompt(36u);
+    std::vector<int32_t> long_prompt2(32u);
+    for (size_t i = 0u; i < long_prompt.size(); ++i) {
+        long_prompt[i] = static_cast<int32_t>(2u + (i * 13u + 7u) % 400u);
+    }
+    for (size_t i = 0u; i < long_prompt2.size(); ++i) {
+        long_prompt2[i] = static_cast<int32_t>(2u + (i * 17u + 19u) % 400u);
+    }
+
+    // Exact target-only baselines (drafter detached)
+    const auto short_base = run_greedy(*runner, 0u, short_prompt, 10u, false, false);
+    runner->clear_kv();
+    const auto long2_base = run_greedy(*runner, 0u, long_prompt2, 10u, false, false);
+    runner->clear_kv();
+
+    DFlash2LoadConfig dlcfg{};
+    dlcfg.draft_path                = draft_path;
+    dlcfg.device_id                 = dev;
+    dlcfg.vram_arena                = runner->rank_arena_ptr(0u);
+    dlcfg.shared_token_embd         = runner->shared_token_embd_tensor();
+    dlcfg.shared_lm_head            = runner->shared_lm_head_tensor();
+    dlcfg.evict_for_prefill_enabled = true;
+    dlcfg.enable_graphs             = true;
+
+    auto drafter = std::make_unique<DFlash2Drafter>();
+    auto dl_st   = drafter->load(dlcfg);
+    REQUIRE_MESSAGE(dl_st.ok(), dl_st.to_string());
+
+    TreeConfig tcfg_spec{};
+    tcfg_spec.max_nodes = 7u;
+    tcfg_spec.pad_to    = 8u;
+    runner->set_drafter(drafter.get());
+    runner->set_tree_config(tcfg_spec);
+
+    // 7A. Trigger eviction on a long prompt (>= 24 tokens), then immediately cancel via free_seq()
+    //     BEFORE any speculative_step(). Subsequent normal short drafted request MUST recover and succeed!
+    {
+        ForwardRequest long_pre{};
+        long_pre.seq_id               = 0u;
+        long_pre.tokens               = long_prompt;
+        long_pre.sampling.temperature = 0.0f;
+        long_pre.capture_taps         = true;
+        long_pre.use_prefix_cache     = false;
+        auto pre_r = runner->prefill(long_pre);
+        REQUIRE_MESSAGE(pre_r.ok(), pre_r.status().to_string());
+        CHECK(drafter->is_evicted());
+        CHECK(runner->telemetry().spec_prefill_evict_cycles >= 1u);
+
+        // Simulate client disconnect / immediate max_tokens==1 stop before first speculative step
+        runner->free_seq(0u);
+        CHECK(drafter->is_evicted());
+
+        IModelRunner::SimpleGenerateOptions short_opts{};
+        short_opts.seq_id               = 1u;
+        short_opts.prompt_tokens        = short_prompt;
+        short_opts.max_tokens           = 10u;
+        short_opts.sampling.temperature = 0.0f;
+        short_opts.use_prefix_cache     = false;
+        auto short_res = runner->generate_simple(short_opts);
+        REQUIRE_MESSAGE(short_res.ok(), short_res.status().to_string());
+        CHECK_FALSE(drafter->is_evicted());
+        CHECK(drafter->stats().restorations >= 1u);
+        CHECK(short_res.value().tokens == short_base.tokens);
+    }
+
+    // 7B. Trigger eviction on a long prompt, cancel via free_seq(), then immediately run ANOTHER
+    //     long drafted prompt -> must keep drafter evicted during prefill, defer restore, and succeed!
+    {
+        runner->clear_kv();
+        ForwardRequest long_pre{};
+        long_pre.seq_id               = 0u;
+        long_pre.tokens               = long_prompt;
+        long_pre.sampling.temperature = 0.0f;
+        long_pre.capture_taps         = true;
+        long_pre.use_prefix_cache     = false;
+        auto pre_r = runner->prefill(long_pre);
+        REQUIRE_MESSAGE(pre_r.ok(), pre_r.status().to_string());
+        CHECK(drafter->is_evicted());
+
+        runner->free_seq(0u);
+        CHECK(drafter->is_evicted());
+
+        IModelRunner::SimpleGenerateOptions long2_opts{};
+        long2_opts.seq_id               = 1u;
+        long2_opts.prompt_tokens        = long_prompt2;
+        long2_opts.max_tokens           = 10u;
+        long2_opts.sampling.temperature = 0.0f;
+        long2_opts.use_prefix_cache     = false;
+        auto long2_res = runner->generate_simple(long2_opts);
+        REQUIRE_MESSAGE(long2_res.ok(), long2_res.status().to_string());
+        CHECK_FALSE(drafter->is_evicted());
+        CHECK(long2_res.value().tokens == long2_base.tokens);
+    }
+
+    // 7C. Evict -> clear_kv() -> flush_deferred_drafter_work() must still restore even after clear_kv()!
+    {
+        ForwardRequest long_pre{};
+        long_pre.seq_id               = 0u;
+        long_pre.tokens               = long_prompt;
+        long_pre.sampling.temperature = 0.0f;
+        long_pre.capture_taps         = true;
+        long_pre.use_prefix_cache     = false;
+        REQUIRE(runner->prefill(long_pre).ok());
+        CHECK(drafter->is_evicted());
+
+        runner->clear_kv();
+        CHECK(drafter->is_evicted());
+        auto fst = runner->flush_deferred_drafter_work(0u, /*force_sync=*/true);
+        REQUIRE_MESSAGE(fst.ok(), fst.to_string());
+        CHECK_FALSE(drafter->is_evicted());
+    }
+
+    runner->set_drafter(nullptr);
+}
+
+// ===========================================================================
+// 8. M2-C6 Regression: Batched Decode Honors repeat_last_n Identically to Solo Decode
+// ===========================================================================
+TEST_CASE("M2-C6 Toy Cascade-3: Batched Decode Honors repeat_last_n Identically to Solo Decode") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = c3_temp_dir() / "toy_c3_c6_repeat_last_n.gguf";
+
+    ToyCascade3Config tcfg{};
+    tcfg.seed = 0xCA5C000AULL;
+    REQUIRE(write_toy_cascade3_gguf(gguf_path, tcfg).ok());
+
+    auto runner = make_nemotron_h_moe_runner();
+    EngineLoadConfig lcfg{};
+    lcfg.model_path          = gguf_path;
+    lcfg.world               = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx             = 256u;
+    lcfg.max_parallel_slots  = 4u;
+    lcfg.kv_k_dtype          = KernelsKvDtype::F16;
+    lcfg.kv_v_dtype          = KernelsKvDtype::F16;
+    lcfg.enable_graphs       = true;
+    lcfg.capture_full_logits = false;
+    REQUIRE(runner->load(lcfg).ok());
+
+    const std::vector<int32_t> prompt = {3, 19, 41, 73, 105, 137};
+
+    // Determine the exact unpenalized next token after step 0 so we can craft histories that
+    // unambiguously separate repeat_last_n == 0, small positive repeat_last_n, and repeat_last_n < 0.
+    const auto base = run_greedy(*runner, 0u, prompt, 2u, false, false);
+    REQUIRE(base.tokens.size() == 2u);
+    const int32_t seed_tok   = base.tokens[0];
+    const int32_t natural_t1 = base.tokens[1];
+
+    // History A: natural_t1 appears heavily in the older prefix [0..11], followed by 8 distinct
+    // non-matching tokens at the tail [12..19].
+    std::vector<int32_t> hist_old_match;
+    hist_old_match.reserve(20u);
+    for (int i = 0; i < 12; ++i) {
+        hist_old_match.push_back(natural_t1);
+    }
+    for (int i = 0; i < 8; ++i) {
+        hist_old_match.push_back((natural_t1 + 1 + i) % static_cast<int32_t>(tcfg.vocab_size));
+    }
+
+    // History B: natural_t1 appears at the very tail of history.
+    std::vector<int32_t> hist_tail_match = {
+        (natural_t1 + 2) % static_cast<int32_t>(tcfg.vocab_size),
+        (natural_t1 + 3) % static_cast<int32_t>(tcfg.vocab_size),
+        (natural_t1 + 4) % static_cast<int32_t>(tcfg.vocab_size),
+        natural_t1,
+    };
+
+    struct SlotCase {
+        int32_t                     repeat_last_n = 0;
+        const std::vector<int32_t>* history       = nullptr;
+        bool                        expect_natural = false;
+    };
+    const std::array<SlotCase, 4> cases = {{
+        {0,  &hist_tail_match, true},  // repeat_last_n == 0 disables penalties completely!
+        {4,  &hist_old_match,  true},  // window=4 excludes older natural_t1!
+        {-1, &hist_old_match,  false}, // full history includes older natural_t1 -> penalized away!
+        {1,  &hist_tail_match, false}, // window=1 includes tail natural_t1 -> penalized away!
+    }};
+
+    auto make_penalized_sampling = [](int32_t rln) {
+        SamplingConfig sc{};
+        sc.temperature       = 0.0f;
+        sc.repeat_penalty    = 5.0f;
+        sc.presence_penalty  = 10.0f;
+        sc.frequency_penalty = 10.0f;
+        sc.repeat_last_n     = rln;
+        return sc;
+    };
+
+    // 1. Collect solo decode_step() reference outputs for every case
+    std::array<int32_t, 4> solo_toks{};
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        runner->clear_kv();
+        ForwardRequest pre{};
+        pre.seq_id           = 0u;
+        pre.tokens           = prompt;
+        pre.use_prefix_cache = false;
+        auto pr = runner->prefill(pre);
+        REQUIRE(pr.ok());
+        REQUIRE(pr.value().next_token == seed_tok);
+
+        ForwardRequest dec{};
+        dec.seq_id           = 0u;
+        dec.tokens           = std::span<const int32_t>(&seed_tok, 1u);
+        dec.sampling         = make_penalized_sampling(cases[b].repeat_last_n);
+        dec.history_tokens   = *cases[b].history;
+        dec.use_prefix_cache = false;
+        auto dr = runner->decode_step(dec);
+        REQUIRE_MESSAGE(dr.ok(), dr.status().to_string());
+        solo_toks[b] = dr.value().next_token;
+
+        CAPTURE(b);
+        if (cases[b].expect_natural) {
+            CHECK(solo_toks[b] == natural_t1);
+        } else {
+            CHECK(solo_toks[b] != natural_t1);
+        }
+    }
+
+    // 2. Run all 4 cases simultaneously in ONE decode_batch(B=4) call -> MUST match solo bit-identically!
+    runner->clear_kv();
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        ForwardRequest pre{};
+        pre.seq_id           = b;
+        pre.tokens           = prompt;
+        pre.use_prefix_cache = false;
+        auto pr = runner->prefill(pre);
+        REQUIRE(pr.ok());
+        REQUIRE(pr.value().next_token == seed_tok);
+    }
+
+    std::array<BatchDecodeItem, 4> items{};
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        items[b].seq_id           = b;
+        items[b].token_id         = seed_tok;
+        items[b].sampling         = make_penalized_sampling(cases[b].repeat_last_n);
+        items[b].history_tokens   = *cases[b].history;
+        items[b].use_prefix_cache = false;
+    }
+    BatchDecodeRequest breq{};
+    breq.items = items;
+    auto br = runner->decode_batch(breq);
+    REQUIRE_MESSAGE(br.ok(), br.status().to_string());
+    REQUIRE(br.value().next_tokens.size() == 4u);
+
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        CAPTURE(b);
+        CHECK(br.value().next_tokens[b] == solo_toks[b]);
+        if (cases[b].expect_natural) {
+            CHECK(br.value().next_tokens[b] == natural_t1);
+        } else {
+            CHECK(br.value().next_tokens[b] != natural_t1);
+        }
+    }
+}
+
+// ===========================================================================
+// 9. M2-M4 Regression: Batched Decode Saves Recurrent Prefix Checkpoints for Warm Multi-Turn Reuse
+// ===========================================================================
+TEST_CASE("M2-M4 Toy Cascade-3: Batched Decode Saves Recurrent Prefix Checkpoints for Warm Multi-Turn Reuse") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = c3_temp_dir() / "toy_c3_m4_batch_ckpt.gguf";
+
+    ToyCascade3Config tcfg{};
+    tcfg.seed = 0xCA5C0009ULL;
+    REQUIRE(write_toy_cascade3_gguf(gguf_path, tcfg).ok());
+
+    auto runner = make_nemotron_h_moe_runner();
+    EngineLoadConfig lcfg{};
+    lcfg.model_path          = gguf_path;
+    lcfg.world               = WorldConfig::single_gpu(dev, arch);
+    lcfg.max_ctx             = 256u;
+    lcfg.max_parallel_slots  = 2u;
+    lcfg.kv_k_dtype          = KernelsKvDtype::F16;
+    lcfg.kv_v_dtype          = KernelsKvDtype::F16;
+    lcfg.enable_graphs       = true;
+    lcfg.capture_full_logits = false;
+    REQUIRE(runner->load(lcfg).ok());
+
+    // Turn 1 prompts: 20 tokens (slot 0) and 18 tokens (slot 1) -> both > 16 and < 32,
+    // so crossing block boundary 32 happens STRICTLY inside decode_batch(B=2)!
+    std::vector<int32_t> turn1_a(20u);
+    std::vector<int32_t> turn1_b(18u);
+    for (size_t i = 0u; i < turn1_a.size(); ++i) {
+        turn1_a[i] = static_cast<int32_t>(2u + (i * 7u + 3u) % 400u);
+    }
+    for (size_t i = 0u; i < turn1_b.size(); ++i) {
+        turn1_b[i] = static_cast<int32_t>(2u + (i * 13u + 11u) % 400u);
+    }
+
+    SamplingConfig greedy{};
+    greedy.temperature = 0.0f;
+
+    ForwardRequest pre_a{};
+    pre_a.seq_id           = 0u;
+    pre_a.tokens           = turn1_a;
+    pre_a.sampling         = greedy;
+    pre_a.use_prefix_cache = true;
+    auto pra = runner->prefill(pre_a);
+    REQUIRE_MESSAGE(pra.ok(), pra.status().to_string());
+
+    ForwardRequest pre_b{};
+    pre_b.seq_id           = 1u;
+    pre_b.tokens           = turn1_b;
+    pre_b.sampling         = greedy;
+    pre_b.use_prefix_cache = true;
+    auto prb = runner->prefill(pre_b);
+    REQUIRE_MESSAGE(prb.ok(), prb.status().to_string());
+
+    std::vector<int32_t> seq_a = turn1_a;
+    std::vector<int32_t> seq_b = turn1_b;
+    int32_t cur_a = pra.value().next_token;
+    int32_t cur_b = prb.value().next_token;
+
+    // Advance both slots by 16 batched decode steps -> lengths reach 36 and 34 (crossing 32!).
+    for (uint32_t step = 0u; step < 16u; ++step) {
+        std::array<BatchDecodeItem, 2> items{};
+        items[0].seq_id           = 0u;
+        items[0].token_id         = cur_a;
+        items[0].sampling         = greedy;
+        items[0].use_prefix_cache = true;
+        items[1].seq_id           = 1u;
+        items[1].token_id         = cur_b;
+        items[1].sampling         = greedy;
+        items[1].use_prefix_cache = true;
+
+        BatchDecodeRequest breq{};
+        breq.items = items;
+        auto br = runner->decode_batch(breq);
+        REQUIRE_MESSAGE(br.ok(), br.status().to_string());
+        REQUIRE(br.value().next_tokens.size() == 2u);
+        seq_a.push_back(cur_a);
+        seq_b.push_back(cur_b);
+        cur_a = br.value().next_tokens[0];
+        cur_b = br.value().next_tokens[1];
+    }
+
+    // Mirror scheduler completion: promote checkpoints into prefix cache, then free active seqs!
+    runner->promote_decoded_prefix(0u, static_cast<uint32_t>(seq_a.size()));
+    runner->promote_decoded_prefix(1u, static_cast<uint32_t>(seq_b.size()));
+    runner->free_seq(0u);
+    runner->free_seq(1u);
+
+    // Turn 2 prompts extend each Turn-1 prompt + batched-decoded response with a new user turn.
+    std::vector<int32_t> turn2_a = seq_a;
+    std::vector<int32_t> turn2_b = seq_b;
+    for (int32_t extra : {91, 92, 93, 94, 95}) {
+        turn2_a.push_back(extra);
+        turn2_b.push_back(extra + 10);
+    }
+
+    // Warm prefix cache MUST match all 32 tokens (including the batched-decoded answer tokens)!
+    CHECK(runner->match_vram_prefix_tokens(turn2_a) == 32u);
+    CHECK(runner->match_vram_prefix_tokens(turn2_b) == 32u);
+
+    auto run_warm_turn2 = [&](uint32_t sid, const std::vector<int32_t>& prompt_t2) {
+        ForwardRequest pre{};
+        pre.seq_id           = sid;
+        pre.tokens           = prompt_t2;
+        pre.sampling         = greedy;
+        pre.use_prefix_cache = true;
+        auto pr = runner->prefill(pre);
+        REQUIRE_MESSAGE(pr.ok(), pr.status().to_string());
+        CHECK(pr.value().prefix_matched_tokens == 32u);
+        CHECK(pr.value().prefilled_tokens == static_cast<uint32_t>(prompt_t2.size()) - 32u);
+
+        std::vector<int32_t> out = {pr.value().next_token};
+        int32_t tok = pr.value().next_token;
+        for (uint32_t s = 1u; s < 6u; ++s) {
+            ForwardRequest dec{};
+            dec.seq_id           = sid;
+            dec.tokens           = std::span<const int32_t>(&tok, 1u);
+            dec.sampling         = greedy;
+            dec.use_prefix_cache = true;
+            auto dr = runner->decode_step(dec);
+            REQUIRE(dr.ok());
+            tok = dr.value().next_token;
+            out.push_back(tok);
+        }
+        return out;
+    };
+
+    const auto warm_a = run_warm_turn2(0u, turn2_a);
+    const auto warm_b = run_warm_turn2(1u, turn2_b);
+
+    // Exact parity against cold monolithic prefills (proves batched recurrent checkpoints are exact!)
+    runner->clear_kv();
+    const auto cold_a = run_greedy(*runner, 0u, turn2_a, 6u, /*use_prefix_cache=*/false, false);
+    runner->clear_kv();
+    const auto cold_b = run_greedy(*runner, 0u, turn2_b, 6u, /*use_prefix_cache=*/false, false);
+    CHECK(warm_a == cold_a.tokens);
+    CHECK(warm_b == cold_b.tokens);
+
+    // Negative check: sequences with use_prefix_cache = false must NOT write checkpoints or cache entries.
+    runner->clear_kv();
+    pre_a.use_prefix_cache = false;
+    pre_b.use_prefix_cache = false;
+    pra = runner->prefill(pre_a);
+    prb = runner->prefill(pre_b);
+    REQUIRE((pra.ok() && prb.ok()));
+    cur_a = pra.value().next_token;
+    cur_b = prb.value().next_token;
+    for (uint32_t step = 0u; step < 16u; ++step) {
+        std::array<BatchDecodeItem, 2> items{};
+        items[0].seq_id           = 0u;
+        items[0].token_id         = cur_a;
+        items[0].sampling         = greedy;
+        items[0].use_prefix_cache = false;
+        items[1].seq_id           = 1u;
+        items[1].token_id         = cur_b;
+        items[1].sampling         = greedy;
+        items[1].use_prefix_cache = false;
+        BatchDecodeRequest breq{};
+        breq.items = items;
+        auto br = runner->decode_batch(breq);
+        REQUIRE(br.ok());
+        cur_a = br.value().next_tokens[0];
+        cur_b = br.value().next_tokens[1];
+    }
+    runner->promote_decoded_prefix(0u, 36u);
+    runner->promote_decoded_prefix(1u, 34u);
+    runner->free_seq(0u);
+    runner->free_seq(1u);
+    CHECK(runner->match_vram_prefix_tokens(turn2_a) == 0u);
+    CHECK(runner->match_vram_prefix_tokens(turn2_b) == 0u);
+}

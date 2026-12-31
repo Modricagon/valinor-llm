@@ -23,6 +23,91 @@
 namespace valinor::engine::models {
 
 // ---------------------------------------------------------------------------
+// Zone-1 Pure Helpers Shared by NemotronHMoeRunner (Eviction, Penalties, Checkpoints)
+// ---------------------------------------------------------------------------
+enum class Cascade3PrefillDrafterAction : uint8_t {
+    None               = 0, // No drafter or not capturing taps (leave eviction state unchanged)
+    UseResident        = 1, // Drafter is already resident and does not need eviction
+    RestoreNow         = 2, // Drafter was left evicted from an earlier turn; restore before taps
+    EvictNow           = 3, // Drafter is resident and prompt meets eviction threshold; evict now
+    KeepAlreadyEvicted = 4, // Drafter is already evicted and prompt meets eviction threshold
+};
+
+[[nodiscard]] inline Cascade3PrefillDrafterAction plan_cascade3_prefill_drafter_action(
+    bool want_taps,
+    bool drafter_present,
+    bool drafter_currently_evicted,
+    uint32_t evict_threshold_tokens,
+    uint32_t new_prefill_tokens) noexcept {
+    if (!want_taps || !drafter_present) {
+        return Cascade3PrefillDrafterAction::None;
+    }
+    const bool needs_evict = (evict_threshold_tokens > 0u) && (new_prefill_tokens >= evict_threshold_tokens);
+    if (needs_evict) {
+        return drafter_currently_evicted
+                   ? Cascade3PrefillDrafterAction::KeepAlreadyEvicted
+                   : Cascade3PrefillDrafterAction::EvictNow;
+    }
+    return drafter_currently_evicted
+               ? Cascade3PrefillDrafterAction::RestoreNow
+               : Cascade3PrefillDrafterAction::UseResident;
+}
+
+struct PenaltyHistorySlice {
+    std::span<const int32_t> tokens{};
+    float                    repeat_penalty    = 1.0f;
+    float                    presence_penalty  = 0.0f;
+    float                    frequency_penalty = 0.0f;
+    bool                     active            = false;
+};
+
+[[nodiscard]] inline PenaltyHistorySlice resolve_penalty_history_window(
+    const SamplingConfig& sampling,
+    std::span<const int32_t> history_tokens,
+    uint32_t max_gpu_history_tokens,
+    bool enabled = true) noexcept {
+    PenaltyHistorySlice out{};
+    const bool has_penalties =
+        enabled && (sampling.repeat_last_n != 0) &&
+        ((sampling.repeat_penalty != 1.0f) ||
+         (sampling.presence_penalty != 0.0f) ||
+         (sampling.frequency_penalty != 0.0f));
+    if (!has_penalties) {
+        return out;
+    }
+    out.active            = true;
+    out.repeat_penalty    = sampling.repeat_penalty;
+    out.presence_penalty  = sampling.presence_penalty;
+    out.frequency_penalty = sampling.frequency_penalty;
+    if (history_tokens.empty() || max_gpu_history_tokens == 0u) {
+        return out;
+    }
+    size_t window = history_tokens.size();
+    if (sampling.repeat_last_n > 0) {
+        window = std::min<size_t>(window, static_cast<size_t>(sampling.repeat_last_n));
+    }
+    window     = std::min<size_t>(window, static_cast<size_t>(max_gpu_history_tokens));
+    out.tokens = history_tokens.subspan(history_tokens.size() - window, window);
+    return out;
+}
+
+[[nodiscard]] inline bool should_save_recurrent_block_checkpoint(
+    uint32_t n_mamba_layers,
+    bool allow_prefix_cache,
+    uint32_t new_seq_len,
+    uint32_t max_existing_ckpt_len,
+    uint32_t last_snap_len = 0u,
+    uint32_t block_size = kernels::kKvBlockSize) noexcept {
+    if (n_mamba_layers == 0u || !allow_prefix_cache || block_size == 0u || new_seq_len == 0u) {
+        return false;
+    }
+    if ((new_seq_len % block_size) != 0u) {
+        return false;
+    }
+    return new_seq_len > max_existing_ckpt_len && new_seq_len > last_snap_len;
+}
+
+// ---------------------------------------------------------------------------
 // NemotronHMoeRunner — Clean-Room Hybrid Mamba-2 + NoPE GQA + ReLU² MoE Runner
 //   Target architecture: "nemotron_h_moe" (Nemotron-Labs-Cascade-3-30B-A3B & 3L slices)
 //   - Composes verified clean-room NormBlock, RecurrentBlock + RecurrentStatePool,
@@ -482,7 +567,8 @@ private:
         return pending_header_tap_count_ > 0u && pending_header_tap_seq_id_ == seq_id;
     }
     [[nodiscard]] bool has_deferred_drafter_work(uint32_t seq_id) const noexcept {
-        return has_pending_prefill_taps(seq_id) || pending_drafter_restore_;
+        return has_pending_prefill_taps(seq_id) || pending_drafter_restore_ ||
+               (drafter_ != nullptr && drafter_->is_evicted());
     }
 
     // Model & runtime state

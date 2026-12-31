@@ -6,6 +6,7 @@
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/mamba2.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
+#include "valinor/engine/models/nemotron_h_moe.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
 
 #include <algorithm>
@@ -1343,4 +1344,168 @@ TEST_CASE("WP2.1 RecurrentBlock validation, scratch planners, and host guard pat
     CHECK(RecurrentBlock::allreduce_output(default_world, {}, 1u, cfg.d_model).ok());
     CHECK(RecurrentBlock::allreduce_output(default_world, {}, 0u, cfg.d_model).ok());
     CHECK(RecurrentBlock::allreduce_output(default_world, {}, 1u, 0u).ok());
+}
+
+TEST_CASE("M2 Lane B Zone-1: Cascade-3 eviction action planner, repeat_last_n window, and recurrent checkpoint guard") {
+    using namespace valinor::engine::models;
+
+    // 1. C2: plan_cascade3_prefill_drafter_action — exhaustive matrix
+    CHECK(plan_cascade3_prefill_drafter_action(false, true, true, 16384u, 20000u) ==
+          Cascade3PrefillDrafterAction::None);
+    CHECK(plan_cascade3_prefill_drafter_action(true, false, false, 16384u, 20000u) ==
+          Cascade3PrefillDrafterAction::None);
+    CHECK(plan_cascade3_prefill_drafter_action(true, true, false, 0u, 20000u) ==
+          Cascade3PrefillDrafterAction::UseResident);
+    CHECK(plan_cascade3_prefill_drafter_action(true, true, false, 16384u, 16383u) ==
+          Cascade3PrefillDrafterAction::UseResident);
+    CHECK(plan_cascade3_prefill_drafter_action(true, true, true, 0u, 20000u) ==
+          Cascade3PrefillDrafterAction::RestoreNow);
+    CHECK(plan_cascade3_prefill_drafter_action(true, true, true, 16384u, 64u) ==
+          Cascade3PrefillDrafterAction::RestoreNow);
+    CHECK(plan_cascade3_prefill_drafter_action(true, true, false, 16384u, 16384u) ==
+          Cascade3PrefillDrafterAction::EvictNow);
+    CHECK(plan_cascade3_prefill_drafter_action(true, true, true, 16384u, 16384u) ==
+          Cascade3PrefillDrafterAction::KeepAlreadyEvicted);
+    CHECK(plan_cascade3_prefill_drafter_action(true, true, true, 16384u, 32768u) ==
+          Cascade3PrefillDrafterAction::KeepAlreadyEvicted);
+
+    // 2. C2: NemotronHMoeRunner::set_drafter / clear_kv preserve evicted state via clear_pending_taps()
+    {
+        class MockEvictDrafter final : public IDrafter {
+        public:
+            bool evicted = false;
+            [[nodiscard]] std::span<const uint32_t> target_tap_layers() const noexcept override { return {}; }
+            [[nodiscard]] Status propose_tree(const HipStream&, int32_t, const void*, const TreeConfig&, DraftTree&) override {
+                return Status::Ok();
+            }
+            [[nodiscard]] Status commit_accepted(std::span<const int32_t>, std::span<const int32_t>) override {
+                return Status::Ok();
+            }
+            [[nodiscard]] Status evict_for_prefill() override {
+                evicted = true;
+                return Status::Ok();
+            }
+            [[nodiscard]] Status restore_after_prefill(const HipStream&, VramArena&) override {
+                evicted = false;
+                return Status::Ok();
+            }
+            [[nodiscard]] bool is_evicted() const noexcept override { return evicted; }
+        };
+
+        NemotronHMoeRunner runner;
+        MockEvictDrafter   mock_drafter;
+        CHECK_FALSE(runner.can_run_pre_ttft_header_step(0u));
+        mock_drafter.evicted = false;
+        runner.set_drafter(&mock_drafter);
+        CHECK_FALSE(runner.can_run_pre_ttft_header_step(0u));
+
+        mock_drafter.evicted = true;
+        CHECK(runner.can_run_pre_ttft_header_step(0u));
+        runner.set_drafter(&mock_drafter); // exercises clear_pending_taps() with evicted drafter
+        CHECK(runner.can_run_pre_ttft_header_step(0u));
+
+        mock_drafter.evicted = false;
+        runner.set_drafter(&mock_drafter); // exercises clear_pending_taps() with resident drafter
+        CHECK_FALSE(runner.can_run_pre_ttft_header_step(0u));
+
+        runner.set_drafter(nullptr);
+        CHECK_FALSE(runner.can_run_pre_ttft_header_step(0u));
+    }
+
+    // 3. C6: resolve_penalty_history_window — exact solo/batched parity across all modes
+    {
+        const std::vector<int32_t> hist = {10, 20, 30, 40, 50, 60, 70, 80};
+
+        // Disabled by caller (e.g., compute_logits == false)
+        SamplingConfig sc{};
+        sc.repeat_penalty = 1.25f;
+        sc.repeat_last_n  = 4;
+        const auto off = resolve_penalty_history_window(sc, hist, 256u, /*enabled=*/false);
+        CHECK_FALSE(off.active);
+        CHECK(off.tokens.empty());
+        CHECK(off.repeat_penalty == doctest::Approx(1.0f));
+        CHECK(off.presence_penalty == doctest::Approx(0.0f));
+        CHECK(off.frequency_penalty == doctest::Approx(0.0f));
+
+        // Disabled by repeat_last_n == 0 even with all penalties active
+        sc.repeat_penalty    = 1.5f;
+        sc.presence_penalty  = 0.4f;
+        sc.frequency_penalty = 0.2f;
+        sc.repeat_last_n     = 0;
+        const auto zero_win = resolve_penalty_history_window(sc, hist, 256u, /*enabled=*/true);
+        CHECK_FALSE(zero_win.active);
+        CHECK(zero_win.tokens.empty());
+        CHECK(zero_win.repeat_penalty == doctest::Approx(1.0f));
+        CHECK(zero_win.presence_penalty == doctest::Approx(0.0f));
+        CHECK(zero_win.frequency_penalty == doctest::Approx(0.0f));
+
+        // Neutral penalties -> inactive, zero history uploaded
+        SamplingConfig neutral{};
+        neutral.repeat_last_n = 64;
+        const auto neut = resolve_penalty_history_window(neutral, hist, 256u, true);
+        CHECK_FALSE(neut.active);
+        CHECK(neut.tokens.empty());
+
+        // Presence-only penalty with positive repeat_last_n < hist.size()
+        SamplingConfig pres{};
+        pres.presence_penalty = 0.5f;
+        pres.repeat_last_n    = 3;
+        const auto p_win = resolve_penalty_history_window(pres, hist, 256u, true);
+        CHECK(p_win.active);
+        CHECK(p_win.presence_penalty == doctest::Approx(0.5f));
+        REQUIRE(p_win.tokens.size() == 3u);
+        CHECK(p_win.tokens[0] == 60);
+        CHECK(p_win.tokens[1] == 70);
+        CHECK(p_win.tokens[2] == 80);
+
+        // Frequency-only penalty with repeat_last_n > hist.size() -> full history
+        SamplingConfig freq{};
+        freq.frequency_penalty = 0.3f;
+        freq.repeat_last_n     = 64;
+        const auto f_win = resolve_penalty_history_window(freq, hist, 256u, true);
+        CHECK(f_win.active);
+        CHECK(f_win.frequency_penalty == doctest::Approx(0.3f));
+        REQUIRE(f_win.tokens.size() == hist.size());
+        CHECK(f_win.tokens.front() == 10);
+        CHECK(f_win.tokens.back() == 80);
+
+        // Negative repeat_last_n (-1) -> full history capped to max_gpu_history_tokens
+        SamplingConfig full_neg{};
+        full_neg.repeat_penalty = 1.2f;
+        full_neg.repeat_last_n  = -1;
+        const auto neg_cap = resolve_penalty_history_window(full_neg, hist, 5u, true);
+        CHECK(neg_cap.active);
+        REQUIRE(neg_cap.tokens.size() == 5u);
+        CHECK(neg_cap.tokens.front() == 40);
+        CHECK(neg_cap.tokens.back() == 80);
+
+        // Positive repeat_last_n exceeding GPU cap -> capped to max_gpu_history_tokens
+        SamplingConfig pos_cap_sc = full_neg;
+        pos_cap_sc.repeat_last_n  = 7;
+        const auto pos_cap = resolve_penalty_history_window(pos_cap_sc, hist, 4u, true);
+        CHECK(pos_cap.active);
+        REQUIRE(pos_cap.tokens.size() == 4u);
+        CHECK(pos_cap.tokens.front() == 50);
+
+        // Empty history or zero GPU cap -> active flags kept, empty span
+        const auto empty_h = resolve_penalty_history_window(full_neg, {}, 256u, true);
+        CHECK(empty_h.active);
+        CHECK(empty_h.tokens.empty());
+        const auto zero_cap = resolve_penalty_history_window(full_neg, hist, 0u, true);
+        CHECK(zero_cap.active);
+        CHECK(zero_cap.tokens.empty());
+    }
+
+    // 4. M4: should_save_recurrent_block_checkpoint — boundary & guard matrix
+    CHECK_FALSE(should_save_recurrent_block_checkpoint(0u, true, 16u, 0u, 0u));
+    CHECK_FALSE(should_save_recurrent_block_checkpoint(23u, false, 16u, 0u, 0u));
+    CHECK_FALSE(should_save_recurrent_block_checkpoint(23u, true, 16u, 0u, 0u, 0u));
+    CHECK_FALSE(should_save_recurrent_block_checkpoint(23u, true, 0u, 0u, 0u));
+    CHECK_FALSE(should_save_recurrent_block_checkpoint(23u, true, 15u, 0u, 0u));
+    CHECK_FALSE(should_save_recurrent_block_checkpoint(23u, true, 17u, 0u, 0u));
+    CHECK_FALSE(should_save_recurrent_block_checkpoint(23u, true, 16u, 16u, 0u));
+    CHECK_FALSE(should_save_recurrent_block_checkpoint(23u, true, 16u, 0u, 16u));
+    CHECK(should_save_recurrent_block_checkpoint(23u, true, 16u, 0u, 0u));
+    CHECK(should_save_recurrent_block_checkpoint(23u, true, 32u, 16u, 16u));
+    CHECK(should_save_recurrent_block_checkpoint(23u, true, 48u, 32u, 16u));
 }

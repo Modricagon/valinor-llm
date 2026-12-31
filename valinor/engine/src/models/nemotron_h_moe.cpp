@@ -417,7 +417,7 @@ void NemotronHMoeRunner::clear_pending_taps() noexcept {
     pending_prefill_tap_seq_id_     = 0u;
     pending_header_tap_count_       = 0u;
     pending_header_tap_seq_id_      = 0u;
-    pending_drafter_restore_        = false;
+    pending_drafter_restore_        = (drafter_ != nullptr && drafter_->is_evicted());
     pending_prefill_taps_in_pinned_ = false;
 }
 
@@ -3203,22 +3203,9 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                               : 0u;
     const uint64_t next_sq = ++step_seq_;
     const bool use_grammar = compute_logits && !grammar_bitmask.empty();
-    const bool has_penalties =
-        compute_logits && (sampling.repeat_last_n != 0) &&
-        ((sampling.repeat_penalty != 1.0f) ||
-         (sampling.presence_penalty != 0.0f) ||
-         (sampling.frequency_penalty != 0.0f));
-    std::span<const int32_t> eff_history = history_tokens;
-    if (!has_penalties) {
-        eff_history = {};
-    } else if (sampling.repeat_last_n > 0 &&
-               static_cast<size_t>(sampling.repeat_last_n) < eff_history.size()) {
-        eff_history = eff_history.subspan(eff_history.size() - static_cast<size_t>(sampling.repeat_last_n));
-    }
-    const uint32_t hist_len = has_penalties
-                                  ? std::min<uint32_t>(static_cast<uint32_t>(eff_history.size()),
-                                                       ranks_[0].max_history_tokens)
-                                  : 0u;
+    const auto pen = resolve_penalty_history_window(
+        sampling, history_tokens, ranks_[0].max_history_tokens, compute_logits);
+    const uint32_t hist_len = static_cast<uint32_t>(pen.tokens.size());
 
     // 1. Upload StepParams, KV block tables, active_tokens, and optional verify/grammar/history metadata
     if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
@@ -3289,8 +3276,7 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                 if (auto st = stage_copy(rs.grammar_mask_dev, grammar_bitmask.data(), copy_w * sizeof(uint32_t)); !st.ok()) return st;
             }
             if (hist_len > 0u) {
-                const int32_t* h_src = eff_history.data() + (eff_history.size() - hist_len);
-                if (auto st = stage_copy(rs.history_tokens_dev, h_src, static_cast<size_t>(hist_len) * sizeof(int32_t)); !st.ok()) return st;
+                if (auto st = stage_copy(rs.history_tokens_dev, pen.tokens.data(), static_cast<size_t>(hist_len) * sizeof(int32_t)); !st.ok()) return st;
             }
 
             auto* sp = rs.step_params.host_ptr();
@@ -3310,9 +3296,9 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
             sp->min_p              = sampling.min_p;
             sp->top_k              = sampling.top_k;
             sp->typical_p          = sampling.typical_p;
-            sp->repeat_penalty     = has_penalties ? sampling.repeat_penalty : 1.0f;
-            sp->presence_penalty   = has_penalties ? sampling.presence_penalty : 0.0f;
-            sp->frequency_penalty  = has_penalties ? sampling.frequency_penalty : 0.0f;
+            sp->repeat_penalty     = pen.repeat_penalty;
+            sp->presence_penalty   = pen.presence_penalty;
+            sp->frequency_penalty  = pen.frequency_penalty;
             sp->history_len        = hist_len;
             sp->rng_seed           = sampling.rng_seed;
             sp->rng_counter        = sampling.rng_counter;
@@ -4045,17 +4031,37 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
     const uint32_t n_new = total_n - matched_tokens;
     const bool want_taps = req.capture_taps && (drafter_ != nullptr) && !tap_layer_to_slot_.empty();
 
-    // Optional drafter eviction during long prefills
+    // Optional drafter eviction during long prefills (and clean recovery if a previous
+    // evicted prefill was cancelled or ended before its first speculative step).
     bool evicted_for_prefill = false;
-    if (want_taps && drafter_ != nullptr) {
+    const auto drafter_action = plan_cascade3_prefill_drafter_action(
+        want_taps,
+        drafter_ != nullptr,
+        drafter_ != nullptr && drafter_->is_evicted(),
+        load_cfg_.spec_prefill_evict_tokens,
+        n_new);
+    if (drafter_action != Cascade3PrefillDrafterAction::None) {
+        if (drafter_action == Cascade3PrefillDrafterAction::RestoreNow) {
+            if (auto st = drafter_->restore_after_prefill(tp_world_.stream(0u), ranks_[0].arena); !st.ok()) {
+                return st;
+            }
+            pending_drafter_restore_ = false;
+        }
         drafter_->reset_state();
         (void)drafter_->observe_prompt(req.tokens);
-        if (load_cfg_.spec_prefill_evict_tokens > 0u && n_new >= load_cfg_.spec_prefill_evict_tokens &&
-            !drafter_->is_evicted()) {
+        if (drafter_action == Cascade3PrefillDrafterAction::EvictNow) {
             if (drafter_->evict_for_prefill().ok()) {
                 evicted_for_prefill      = true;
                 pending_drafter_restore_ = true;
                 ++spec_prefill_evict_cycles_;
+            }
+        } else if (drafter_action == Cascade3PrefillDrafterAction::KeepAlreadyEvicted) {
+            evicted_for_prefill      = true;
+            pending_drafter_restore_ = true;
+        } else {
+            evicted_for_prefill = drafter_->is_evicted();
+            if (evicted_for_prefill) {
+                pending_drafter_restore_ = true;
             }
         }
     }
@@ -4065,10 +4071,11 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
                                      ? (((total_n - 1u) / kernels::kKvBlockSize) * kernels::kKvBlockSize)
                                      : 0u;
 
+    const bool use_pinned_tap_pool = evicted_for_prefill && !ranks_[0].prefill_tap_bufs_f16.empty();
     const uint32_t tap_tail_cap = want_taps
                                       ? std::min<uint32_t>(
                                             drafter_->tap_tail_window(),
-                                            evicted_for_prefill ? 2048u : max_tap_tokens_)
+                                            use_pinned_tap_pool ? 2048u : max_tap_tokens_)
                                       : 0u;
     uint32_t tap_window_start =
         (want_taps && tap_tail_cap > 0u && total_n > tap_tail_cap)
@@ -4117,11 +4124,10 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
         }
         // If capturing taps into fixed-size tap_bufs_f16 (or pinned buffer), cap chunk to remaining tap capacity
         const bool chunk_in_tap_window = want_taps && (cursor + chunk > tap_window_start);
-        if (chunk_in_tap_window && !evicted_for_prefill && chunk > max_tap_tokens_) {
+        if (chunk_in_tap_window && !use_pinned_tap_pool && chunk > max_tap_tokens_) {
             chunk = max_tap_tokens_;
         }
-        if (chunk_in_tap_window && evicted_for_prefill && !ranks_[0].prefill_tap_bufs_f16.empty() &&
-            tap_pin_cursor + chunk > 2048u) {
+        if (chunk_in_tap_window && use_pinned_tap_pool && tap_pin_cursor + chunk > 2048u) {
             chunk = std::max<uint32_t>(1u, 2048u - tap_pin_cursor);
         }
 
@@ -4137,7 +4143,7 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
         const auto& alloc = alloc_res.value();
         if (auto st = execute_cow_copies(alloc.cow_copies); !st.ok()) return st;
 
-        const bool use_pinned_taps = do_tap_chunk && evicted_for_prefill && !ranks_[0].prefill_tap_bufs_f16.empty();
+        const bool use_pinned_taps = do_tap_chunk && use_pinned_tap_pool;
         if (auto st = execute_forward_batch(
                 req.seq_id,
                 rec_slot,
@@ -4183,12 +4189,16 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
             }
         }
 
-        // Stream captured chunk taps into DFlash2 immediately (if not evicted) or track pinned tap count
+        // Stream captured chunk taps into DFlash2 immediately (if resident) or defer until restore
         if (do_tap_chunk) {
             if (use_pinned_taps) {
                 tap_pin_cursor += chunk;
                 collected_taps  = tap_pin_cursor;
-            } else if (!evicted_for_prefill && drafter_ != nullptr) {
+            } else if (evicted_for_prefill || (drafter_ != nullptr && drafter_->is_evicted())) {
+                if (is_final_chunk && chunk <= max_tap_tokens_) {
+                    collected_taps = chunk;
+                }
+            } else if (drafter_ != nullptr) {
                 auto tptrs = tap_buffers_dev(0u);
                 if (auto st = drafter_->ingest_taps(
                         tp_world_.stream(0u), tptrs.data(),
@@ -4221,7 +4231,10 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
     if (evicted_for_prefill && collected_taps > 0u) {
         pending_prefill_tap_tokens_     = collected_taps;
         pending_prefill_tap_seq_id_     = req.seq_id;
-        pending_prefill_taps_in_pinned_ = true;
+        pending_prefill_taps_in_pinned_ = use_pinned_tap_pool;
+    }
+    if (drafter_ != nullptr && drafter_->is_evicted()) {
+        pending_drafter_restore_ = true;
     }
 
     prefill_tokens_total_ += n_new;
@@ -4421,11 +4434,13 @@ core::Result<StepOutput> NemotronHMoeRunner::decode_step(const ForwardRequest& r
 
     ++decode_steps_total_;
     seq_tokens_[req.seq_id].push_back(req.tokens[0]);
-    if (n_mamba_layers_ > 0u &&
-        (alloc.new_len % kernels::kKvBlockSize) == 0u &&
-        alloc.new_len > seq_ckpt_ring_[req.seq_id].max_len()) {
-        const auto allow_it = seq_allow_prefix_cache_.find(req.seq_id);
-        if (allow_it != seq_allow_prefix_cache_.end() && allow_it->second) {
+    {
+        const auto allow_it      = seq_allow_prefix_cache_.find(req.seq_id);
+        const bool allow_pc      = (allow_it != seq_allow_prefix_cache_.end()) && allow_it->second;
+        const auto snap_it       = seq_last_snap_len_.find(req.seq_id);
+        const uint32_t last_snap = (snap_it != seq_last_snap_len_.end()) ? snap_it->second : 0u;
+        if (should_save_recurrent_block_checkpoint(
+                n_mamba_layers_, allow_pc, alloc.new_len, seq_ckpt_ring_[req.seq_id].max_len(), last_snap)) {
             (void)save_rec_checkpoint_all_ranks(req.seq_id, rec_slot, alloc.new_len);
         }
     }
@@ -4856,24 +4871,23 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
         std::memcpy(packed_bt.data() + static_cast<size_t>(b) * stride,
                     alloc.full_block_table.data(), n_copy * sizeof(int32_t));
 
-        auto& m            = metas[b];
-        m.temperature      = item.sampling.temperature;
-        m.top_p            = item.sampling.top_p;
-        m.min_p            = item.sampling.min_p;
-        m.top_k            = item.sampling.top_k;
-        m.repeat_penalty   = item.sampling.repeat_penalty;
-        m.frequency_penalty = item.sampling.frequency_penalty;
-        m.presence_penalty  = item.sampling.presence_penalty;
-        m.typical_p        = item.sampling.typical_p;
-        m.rng_seed         = item.sampling.rng_seed;
-        m.rng_counter      = item.sampling.rng_counter;
-        if (!item.history_tokens.empty()) {
-            const uint32_t hlen = std::min<uint32_t>(
-                static_cast<uint32_t>(item.history_tokens.size()), ranks_[0].max_history_tokens);
+        const auto pen = resolve_penalty_history_window(
+            item.sampling, item.history_tokens, ranks_[0].max_history_tokens, /*enabled=*/true);
+        auto& m             = metas[b];
+        m.temperature       = item.sampling.temperature;
+        m.top_p             = item.sampling.top_p;
+        m.min_p             = item.sampling.min_p;
+        m.top_k             = item.sampling.top_k;
+        m.repeat_penalty    = pen.repeat_penalty;
+        m.frequency_penalty = pen.frequency_penalty;
+        m.presence_penalty  = pen.presence_penalty;
+        m.typical_p         = item.sampling.typical_p;
+        m.rng_seed          = item.sampling.rng_seed;
+        m.rng_counter       = item.sampling.rng_counter;
+        if (!pen.tokens.empty()) {
             m.history_offset = static_cast<uint32_t>(packed_hist.size());
-            m.history_len    = hlen;
-            const auto* src  = item.history_tokens.data() + (item.history_tokens.size() - hlen);
-            packed_hist.insert(packed_hist.end(), src, src + hlen);
+            m.history_len    = static_cast<uint32_t>(pen.tokens.size());
+            packed_hist.insert(packed_hist.end(), pen.tokens.begin(), pen.tokens.end());
         }
         if (!item.grammar_bitmask.empty()) {
             m.use_grammar_mask   = 1u;
@@ -5258,9 +5272,33 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
     out.seq_lens_after.resize(B);
     out.step_seq = bmb->completed_seq;
     for (uint32_t b = 0u; b < B; ++b) {
+        const uint32_t sid    = req.items[b].seq_id;
         out.next_tokens[b]    = bmb->sampled_tokens[b];
         out.seq_lens_after[b] = seq_lens[b];
-        seq_tokens_[req.items[b].seq_id].push_back(req.items[b].token_id);
+        seq_tokens_[sid].push_back(req.items[b].token_id);
+
+        const auto allow_it      = seq_allow_prefix_cache_.find(sid);
+        const bool allow_pc      = (allow_it != seq_allow_prefix_cache_.end()) && allow_it->second;
+        const auto snap_it       = seq_last_snap_len_.find(sid);
+        const uint32_t last_snap = (snap_it != seq_last_snap_len_.end()) ? snap_it->second : 0u;
+        if (should_save_recurrent_block_checkpoint(
+                n_mamba_layers_, allow_pc, seq_lens[b], seq_ckpt_ring_[sid].max_len(), last_snap)) {
+            (void)save_rec_checkpoint_all_ranks(sid, rec_slots[b], seq_lens[b]);
+        } else if (n_mamba_layers_ == 0u && allow_pc &&
+                   (seq_lens[b] % kernels::kKvBlockSize) == 0u &&
+                   seq_lens[b] > last_snap) {
+            const auto tok_it = seq_tokens_.find(sid);
+            if (tok_it != seq_tokens_.end() && tok_it->second.size() >= seq_lens[b]) {
+                const uint32_t n_blks = seq_lens[b] / kernels::kKvBlockSize;
+                const auto bt = kv_mgr_.full_block_table(sid);
+                if (bt.size() >= n_blks) {
+                    (void)prefix_tree_.insert_prefix(
+                        std::span<const int32_t>(tok_it->second.data(), seq_lens[b]),
+                        std::span<const int32_t>(bt.data(), n_blks));
+                    seq_last_snap_len_[sid] = seq_lens[b];
+                }
+            }
+        }
     }
     return out;
 #endif
@@ -5421,9 +5459,11 @@ core::Status NemotronHMoeRunner::flush_deferred_drafter_work(uint32_t seq_id, bo
         clear_pending_taps();
         return core::Status::Ok();
     }
-    if (pending_drafter_restore_ && drafter_->is_evicted()) {
-        if (auto st = drafter_->restore_after_prefill(tp_world_.stream(0u), ranks_[0].arena); !st.ok()) {
-            return st;
+    if (pending_drafter_restore_ || drafter_->is_evicted()) {
+        if (drafter_->is_evicted()) {
+            if (auto st = drafter_->restore_after_prefill(tp_world_.stream(0u), ranks_[0].arena); !st.ok()) {
+                return st;
+            }
         }
         pending_drafter_restore_ = false;
     }
@@ -5432,7 +5472,7 @@ core::Status NemotronHMoeRunner::flush_deferred_drafter_work(uint32_t seq_id, bo
                                ? std::vector<const void*>(ranks_[0].prefill_tap_bufs_f16.begin(),
                                                           ranks_[0].prefill_tap_bufs_f16.end())
                                : tap_buffers_dev(0u);
-        if (!tptrs.empty()) {
+        if (!tptrs.empty() && !drafter_->is_evicted()) {
             if (auto st = drafter_->ingest_taps(
                     tp_world_.stream(0u), tptrs.data(),
                     static_cast<uint32_t>(tptrs.size()), pending_prefill_tap_tokens_, nullptr); !st.ok()) {
@@ -5444,7 +5484,7 @@ core::Status NemotronHMoeRunner::flush_deferred_drafter_work(uint32_t seq_id, bo
     }
     if (has_pending_header_taps(seq_id)) {
         const auto hptrs = header_tap_buffers_dev(0u);
-        if (!hptrs.empty()) {
+        if (!hptrs.empty() && !drafter_->is_evicted()) {
             if (auto st = drafter_->ingest_taps(
                     tp_world_.stream(0u), hptrs.data(),
                     static_cast<uint32_t>(hptrs.size()), pending_header_tap_count_, nullptr); !st.ok()) {
@@ -5498,7 +5538,7 @@ core::Result<StepOutput> NemotronHMoeRunner::speculative_step(
         dec.history_tokens   = history_tokens;
         auto dr = decode_step(dec);
         if (!dr.ok()) return dr.status();
-        if (!tap_layer_to_slot_.empty()) {
+        if (!tap_layer_to_slot_.empty() && !drafter_->is_evicted()) {
             const auto tptrs = tap_buffers_dev(0u);
             const int32_t s0 = 0;
             (void)drafter_->ingest_taps(tp_world_.stream(0u), tptrs.data(),
@@ -5561,7 +5601,7 @@ core::Result<StepOutput> NemotronHMoeRunner::speculative_step(
         }
     }
 
-    if (!tap_layer_to_slot_.empty()) {
+    if (!tap_layer_to_slot_.empty() && !drafter_->is_evicted()) {
         const auto tptrs = tap_buffers_dev(0u);
         if (auto st = drafter_->ingest_taps(
                 tp_world_.stream(0u), tptrs.data(),
@@ -6085,7 +6125,8 @@ void NemotronHMoeRunner::free_seq(uint32_t seq_id) noexcept {
         seq_to_rec_slot_.erase(it);
     }
     if (pending_prefill_tap_seq_id_ == seq_id) {
-        pending_prefill_tap_tokens_ = 0u;
+        pending_prefill_tap_tokens_     = 0u;
+        pending_prefill_taps_in_pinned_ = false;
     }
     if (pending_header_tap_seq_id_ == seq_id) {
         pending_header_tap_count_ = 0u;
