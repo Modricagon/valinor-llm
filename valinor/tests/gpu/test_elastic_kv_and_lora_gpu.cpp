@@ -1106,6 +1106,7 @@ TEST_CASE("WP2.3B GPU: LoraHook::apply_embedding_delta (TokenEmbd) parity, multi
                 s, static_cast<const int32_t*>(d_toks.data()), T,
                 static_cast<float*>(d_graph.value().data()), hidden_size, vocab_size);
         }).ok());
+        REQUIRE(stream.synchronize().ok());
         REQUIRE(d_graph.value().copy_from_host(h_res_base.data(), T * hidden_size * sizeof(float)).ok());
         REQUIRE(gcache.execute_or_capture(gkey, stream, [&](HipStream& s) {
             return hook.apply_embedding_delta(
@@ -1115,6 +1116,8 @@ TEST_CASE("WP2.3B GPU: LoraHook::apply_embedding_delta (TokenEmbd) parity, multi
         CHECK(gcache.stats().hits == 1u);
         REQUIRE(stream.synchronize().ok());
         const auto h_graph = download_vec<float>(d_graph.value(), T * hidden_size);
-        CHECK(std::memcmp(h_eager.data(), h_graph.data(), h_eager.size() * sizeof(float)) == 0);
+        CHECK_MESSAGE(
+            std::memcmp(h_eager.data(), h_graph.data(), h_eager.size() * sizeof(float)) == 0,
+            "max_abs_diff=" << max_abs_diff_f32(h_eager, h_graph));
     }
 }
