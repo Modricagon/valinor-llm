@@ -14,8 +14,7 @@ Saving a file reloads the page. Changes to `mock-backend.mjs`, `server.mjs` or `
 |---|---|
 | `mock-backend.mjs` | Fake backend. Same routes and JSON as `launcher-core.cpp`, with simulated requests, telemetry and logs |
 | `server.mjs` | One port, one backend and one localStorage per UI |
-| `designs.json` | The UIs and their ports. `stack` is the shipping UI in `../web`, so edits there show up here and in the next build |
-| `designs/<id>/` | One alternative design: `index.html`, `style.css`, `app.js` |
+| `designs.json` | The UIs and their ports. `stack` is the shipping UI in `../web`, so edits there show up here and in the next build. To compare another UI, add its folder and a port |
 | `shot.mjs` | Headless screenshot and console-error check |
 
 This folder is a sibling of `web/` on purpose: CMake embeds everything under `web/` into the binary.

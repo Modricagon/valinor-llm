@@ -1,9 +1,7 @@
 {
   "gallery_port": 4870,
   "designs": [
-    { "id": "stack", "name": "Stack",      "port": 4874, "dir": "../web",    "looks": { "light": "day", "dark": "night" },
-      "blurb": "The launcher UI. Each GPU is a tower drawn to scale, with the parts of the model stacked inside it." },
-    { "id": "b",     "name": "B: Horizon", "port": 4873, "dir": "designs/b", "looks": { "light": "day", "dark": "night" },
-      "blurb": "Your setup is a sentence you click to edit, above a horizon line that shows VRAM fit or live requests." }
+    { "id": "stack", "name": "Stack", "port": 4874, "dir": "../web", "looks": { "light": "day", "dark": "night" },
+      "blurb": "The launcher UI. Each GPU is a tower drawn to scale, with the parts of the model stacked inside it." }
   ]
 }
