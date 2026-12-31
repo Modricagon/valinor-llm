@@ -578,6 +578,16 @@ core::Result<std::string> ChatTemplateEngine::render(const ChatTemplateInput& in
 
     try {
         auto ctx = minja::Context::make(std::move(vars));
+        // Break minja MacroNode self-referential shared_ptr<Context> cycles on scope exit
+        // (including exceptions) so templates defining `{% macro %}` never leak request context.
+        struct CtxCycleBreaker {
+            std::shared_ptr<minja::Context>& ctx_ref;
+            ~CtxCycleBreaker() {
+                for (const auto& k : ctx_ref->keys()) {
+                    ctx_ref->set(k, minja::Value());
+                }
+            }
+        } ctx_guard{ctx};
         install_valinor_jinja_extensions(ctx, epoch_sec);
         std::string rendered = impl_->root->render(ctx);
         if (thinking_disabled && input.add_generation_prompt) {
