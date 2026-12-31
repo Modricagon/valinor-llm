@@ -1897,9 +1897,9 @@ TEST_CASE("WP1.8 Zone 1: ChatTemplateEngine filters, errors & edge branches") {
 }
 
 TEST_CASE("WP1.8 Zone 1: OutputParser exhaustive ATEM, GenericThink, Plain & XML entity edge cases") {
-    // 2/3/4-byte numeric XML entities & malformed entities
+    // 2/3/4-byte numeric XML entities, out-of-range (>U+10FFFF -> U+FFFD) & malformed entities
     CHECK(unescape_xml_entities("&#233;&#20013;&#x1F680;&#xZZ;&#abc;&#x99999999;&unclosed") ==
-          "\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x9A\x80&#xZZ;&#abc;&#x99999999;&unclosed");
+          "\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x9A\x80&#xZZ;&#abc;\xEF\xBF\xBD&unclosed");
 
     // Plain format
     {
@@ -2923,7 +2923,7 @@ TEST_CASE("WP1.10B Zone 1: Tokenizer, ChatTemplate, OutputParser, ApiKeys & Reco
     // 3. OutputParser: lowercase hex, invalid entities, malformed ATEM XML/JSON, commentary-as-reasoning
     {
         CHECK(unescape_xml_entities("&#x1f600;&#x110000;&#x;&#9a;&#;&lt;&gt;&amp;&quot;&apos;") ==
-              "\xF0\x9F\x98\x80&#x110000;&#x;&#9a;&#;<>&\"'");
+              "\xF0\x9F\x98\x80\xEF\xBF\xBD&#x;&#9a;&#;<>&\"'");
 
         StreamingOutputParser p_comm(OutputParserConfig{ParserFormat::MuseAtem, -1, false});
         (void)p_comm.feed(" to=commentary<|message|>thinking");
@@ -4630,5 +4630,431 @@ TEST_CASE("Cascade-3 XML tool calling: special-token detok, real GGUF Jinja roun
         const auto parsed_back = nlohmann::json::parse(
             j_lp_chat.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
         CHECK(parsed_back["choices"][0]["logprobs"]["content"][0]["top_logprobs"][0]["token"] == "\xEF\xBF\xBD\xEF\xBF\xBD");
+    }
+}
+
+TEST_CASE("M2 Audit Lane E (H7): surrogate & out-of-range XML entities decode to U+FFFD without throwing") {
+    // 1. H7: UTF-16 surrogate & out-of-range numeric XML entities MUST decode to U+FFFD and NEVER throw!
+    {
+        CHECK(unescape_xml_entities("&#xD800;") == "\xEF\xBF\xBD");
+        CHECK(unescape_xml_entities("&#xD83D;") == "\xEF\xBF\xBD");
+        CHECK(unescape_xml_entities("&#xDFFF;") == "\xEF\xBF\xBD");
+        CHECK(unescape_xml_entities("&#55296;") == "\xEF\xBF\xBD");
+        CHECK(unescape_xml_entities("&#57343;") == "\xEF\xBF\xBD");
+        CHECK(unescape_xml_entities("&#x110000;") == "\xEF\xBF\xBD");
+        CHECK(unescape_xml_entities("&#x100000000;") == "\xEF\xBF\xBD");
+        CHECK(unescape_xml_entities("&#9999999999;") == "\xEF\xBF\xBD");
+
+        const std::string atem_surrogate =
+            " to=write_file<|message|>"
+            "<atem:function_calls>"
+            "<atem:invoke name=\"write_file\">"
+            "<atem:parameter name=\"text\">hi &#xD800; mid &#xD83D; end &#x110000;</atem:parameter>"
+            "</atem:invoke>"
+            "</atem:function_calls><|eom|>";
+        StreamingOutputParser p(OutputParserConfig{ParserFormat::MuseAtem});
+        std::vector<OutputDelta> deltas;
+        REQUIRE_NOTHROW(deltas = p.feed(atem_surrogate));
+        auto tail = p.finish();
+        deltas.insert(deltas.end(), tail.begin(), tail.end());
+        REQUIRE(deltas.size() == 1u);
+        CHECK(deltas[0].kind == DeltaKind::ToolCall);
+        CHECK(deltas[0].tool_call.name == "write_file");
+        const auto args = nlohmann::ordered_json::parse(deltas[0].tool_call.arguments);
+        CHECK(args["text"] == "hi \xEF\xBF\xBD mid \xEF\xBF\xBD end \xEF\xBF\xBD");
+
+        // Also guard raw invalid UTF-8 bytes fed directly into ATEM & XML tool arguments (zero throw!)
+        const std::string atem_raw_bad =
+            std::string(" to=echo<|message|><atem:function_calls><atem:invoke name=\"echo\">"
+                        "<atem:parameter name=\"raw\">a\x80\xFF""b</atem:parameter>"
+                        "</atem:invoke></atem:function_calls><|eom|>");
+        StreamingOutputParser p_raw(OutputParserConfig{ParserFormat::MuseAtem});
+        std::vector<OutputDelta> raw_deltas;
+        REQUIRE_NOTHROW(raw_deltas = p_raw.feed(atem_raw_bad));
+        REQUIRE(raw_deltas.size() == 1u);
+        CHECK(nlohmann::ordered_json::parse(raw_deltas[0].tool_call.arguments)["raw"] == "a\xEF\xBF\xBD\xEF\xBF\xBD""b");
+
+        const std::string xml_raw_bad =
+            std::string("<tool_call><function=echo><parameter=raw>a\x80\xFF""b</parameter></function></tool_call>");
+        StreamingOutputParser p_xraw(OutputParserConfig{ParserFormat::GenericThink});
+        std::vector<OutputDelta> xraw_deltas;
+        REQUIRE_NOTHROW(xraw_deltas = p_xraw.feed(xml_raw_bad));
+        REQUIRE(xraw_deltas.size() == 1u);
+        CHECK(nlohmann::ordered_json::parse(xraw_deltas[0].tool_call.arguments)["raw"] == "a\xEF\xBF\xBD\xEF\xBF\xBD""b");
+    }
+}
+
+TEST_CASE("M2 Audit Lane E (M2): XML tool nesting literal </parameter></function> & declared-tool bare <function=> guard") {
+    // 2. M2: XML tool call nesting (`</parameter>\n</function>` inside write_file) & bare prose `<function=example>`
+    {
+        const nlohmann::ordered_json tools = nlohmann::ordered_json::array({
+            {
+                {"type", "function"},
+                {"function", {
+                    {"name", "search_files"},
+                    {"parameters", {{"type", "object"}, {"properties", {
+                        {"path", {{"type", "string"}}},
+                        {"pattern", {{"type", "string"}}},
+                    }}}},
+                }},
+            },
+            {
+                {"type", "function"},
+                {"function", {
+                    {"name", "write_file"},
+                    {"parameters", {{"type", "object"}, {"properties", {
+                        {"path", {{"type", "string"}}},
+                        {"content", {{"type", "string"}}},
+                        {"mode", {{"type", "string"}}},
+                    }}}},
+                }},
+            },
+        });
+        const auto schemas = extract_tool_param_schemas(tools);
+        REQUIRE(schemas != nullptr);
+
+        auto run_chunks = [](OutputParserConfig cfg, std::string_view text, size_t step) {
+            StreamingOutputParser p(cfg);
+            struct Out {
+                std::string                reasoning;
+                std::string                content;
+                std::vector<ToolCallDelta> calls;
+            } res;
+            for (size_t i = 0u; i < text.size(); i += step) {
+                const size_t n = std::min(step, text.size() - i);
+                for (const auto& d : p.feed(text.substr(i, n))) {
+                    if (d.kind == DeltaKind::Reasoning) res.reasoning += d.text;
+                    else if (d.kind == DeltaKind::Content) res.content += d.text;
+                    else if (d.kind == DeltaKind::ToolCall) res.calls.push_back(d.tool_call);
+                }
+            }
+            for (const auto& d : p.finish()) {
+                if (d.kind == DeltaKind::Reasoning) res.reasoning += d.text;
+                else if (d.kind == DeltaKind::Content) res.content += d.text;
+                else if (d.kind == DeltaKind::ToolCall) res.calls.push_back(d.tool_call);
+            }
+            return res;
+        };
+
+        OutputParserConfig cfg{};
+        cfg.format                    = ParserFormat::GenericThink;
+        cfg.allow_bare_xml_tool_calls = true;
+        cfg.tool_param_schemas        = schemas;
+
+        // 2a-i. write_file containing literal `</parameter>\n</function>` + trailing code + second parameter
+        const std::string literal_close_call =
+            "<tool_call>\n"
+            "<function=write_file>\n"
+            "<parameter=path>\n"
+            "parser.cpp\n"
+            "</parameter>\n"
+            "<parameter=content>\n"
+            "// parser snippet:\n"
+            "</parameter>\n"
+            "</function>\n"
+            "const int x = 42;\n"
+            "</parameter>\n"
+            "<parameter=mode>\n"
+            "overwrite\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n";
+        for (size_t step : {size_t{1}, size_t{3}, size_t{7}, literal_close_call.size()}) {
+            const auto out = run_chunks(cfg, literal_close_call, step);
+            CHECK(out.content.empty());
+            REQUIRE(out.calls.size() == 1u);
+            CHECK(out.calls[0].name == "write_file");
+            const auto args = nlohmann::ordered_json::parse(out.calls[0].arguments);
+            CHECK(args["path"] == "parser.cpp");
+            CHECK(args["content"] == "// parser snippet:\n</parameter>\n</function>\nconst int x = 42;");
+            CHECK(args["mode"] == "overwrite");
+        }
+
+        // 2a-ii. write_file whose ENTIRE content is literal `</parameter>\n</function>` at end of function
+        const std::string exact_close_call =
+            "<tool_call>\n"
+            "<function=write_file>\n"
+            "<parameter=content>\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n";
+        for (size_t step : {size_t{1}, size_t{5}, exact_close_call.size()}) {
+            const auto out = run_chunks(cfg, exact_close_call, step);
+            CHECK(out.content.empty());
+            REQUIRE(out.calls.size() == 1u);
+            const auto args = nlohmann::ordered_json::parse(out.calls[0].arguments);
+            CHECK(args["content"] == "</parameter>\n</function>");
+        }
+
+        // 2a-iii. write_file containing a FULL nested `<tool_call><function=search_files><parameter=path>...</parameter></function></tool_call>` example
+        const std::string nested_example_call =
+            "<tool_call>\n"
+            "<function=write_file>\n"
+            "<parameter=path>\n"
+            "docs/example.md\n"
+            "</parameter>\n"
+            "<parameter=content>\n"
+            "Example:\n"
+            "<tool_call>\n"
+            "<function=search_files>\n"
+            "<parameter=path>\n"
+            "/tmp\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n"
+            "End.\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n";
+        const std::string expected_nested_content =
+            "Example:\n"
+            "<tool_call>\n"
+            "<function=search_files>\n"
+            "<parameter=path>\n"
+            "/tmp\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n"
+            "End.";
+        for (size_t step : {size_t{1}, size_t{3}, size_t{7}, nested_example_call.size()}) {
+            const auto out = run_chunks(cfg, nested_example_call, step);
+            CHECK(out.content.empty());
+            REQUIRE(out.calls.size() == 1u);
+            CHECK(out.calls[0].name == "write_file");
+            const auto args = nlohmann::ordered_json::parse(out.calls[0].arguments);
+            CHECK(args["path"] == "docs/example.md");
+            CHECK(args["content"] == expected_nested_content);
+        }
+
+        // 2a-iv. Bare `<function=write_file>` containing a nested `<function=search_files>...</function>` example
+        const std::string bare_nested =
+            "<function=write_file>\n"
+            "<parameter=content>\n"
+            "<function=search_files>\n"
+            "<parameter=path>\n/src\n</parameter>\n"
+            "</function>\n"
+            "</parameter>\n"
+            "</function>\nDone.";
+        for (size_t step : {size_t{1}, size_t{4}, bare_nested.size()}) {
+            const auto out = run_chunks(cfg, bare_nested, step);
+            CHECK(out.content == "\nDone.");
+            REQUIRE(out.calls.size() == 1u);
+            CHECK(out.calls[0].name == "write_file");
+            const auto args = nlohmann::ordered_json::parse(out.calls[0].arguments);
+            CHECK(args["content"] == "<function=search_files>\n<parameter=path>\n/src\n</parameter>\n</function>");
+        }
+
+        // 2a-v. Missing `</parameter>` inside `<tool_call>` before `</function></tool_call>` must NOT swallow later text!
+        const std::string unclosed_param_call =
+            "<tool_call>\n<function=search_files>\n<parameter=path>\n/tmp\n</function>\n</tool_call>\nAfter text.";
+        for (size_t step : {size_t{1}, size_t{4}, unclosed_param_call.size()}) {
+            const auto out = run_chunks(cfg, unclosed_param_call, step);
+            CHECK(out.content == "\nAfter text.");
+            REQUIRE(out.calls.size() == 1u);
+            CHECK(out.calls[0].name == "search_files");
+            CHECK(nlohmann::ordered_json::parse(out.calls[0].arguments)["path"] == "/tmp");
+        }
+
+        // 2a-vi. Unclosed literal `<function=example>` inside `<parameter=content>` + unclosed first param before closed second param
+        {
+            const std::string unclosed_fn_in_param =
+                "<tool_call>\n<function=write_file>\n<parameter=content>\n"
+                "Syntax: </function>\n<function=example> without close\n"
+                "</parameter>\n</function>\n</tool_call>\n";
+            const auto out = run_chunks(cfg, unclosed_fn_in_param, 3u);
+            CHECK(out.content.empty());
+            REQUIRE(out.calls.size() == 1u);
+            CHECK(nlohmann::ordered_json::parse(out.calls[0].arguments)["content"] ==
+                  "Syntax: </function>\n<function=example> without close");
+
+            const std::string unclosed_then_closed_param =
+                "<tool_call>\n<function=search_files>\n"
+                "<parameter=pattern>\nfirst_unclosed\n"
+                "<parameter=path>\n/closed_second\n</parameter>\n"
+                "</function>\n</tool_call>\n";
+            const auto out2 = run_chunks(cfg, unclosed_then_closed_param, 3u);
+            REQUIRE(out2.calls.size() == 1u);
+            const auto a2 = nlohmann::ordered_json::parse(out2.calls[0].arguments);
+            CHECK(a2["pattern"] == "first_unclosed");
+            CHECK(a2["path"] == "/closed_second");
+
+            // Bare call ending with `</parameter></tool_call>` (no `</function>`) + invalid quote/space idents
+            const auto out3 = run_chunks(
+                cfg,
+                "<function=search_files><parameter=bad\"k>x</parameter><parameter=bad'k>x</parameter>"
+                "<parameter=bad k>x</parameter><parameter=path>/ok</parameter></tool_call>",
+                5u);
+            REQUIRE(out3.calls.size() == 1u);
+            CHECK(nlohmann::ordered_json::parse(out3.calls[0].arguments)["path"] == "/ok");
+
+            const auto out4 = run_chunks(
+                cfg,
+                "<function=search_files><parameter=path>/a</parameter></tool_call><tool_call><function=search_files><parameter=path>/b</parameter></function></tool_call>",
+                7u);
+            CHECK(out4.calls.size() >= 1u);
+
+            const auto out5 = run_chunks(
+                cfg,
+                "<function=search_files><parameter=path>/a</parameter></tool_call><function=search_files><parameter=path>/b</parameter></function>",
+                7u);
+            CHECK(out5.calls.size() >= 1u);
+
+            const auto out6 = run_chunks(
+                cfg,
+                "<function=search_files><parameter=path>literal </parameter></tool_call> still inside</parameter></function>",
+                5u);
+            REQUIRE(out6.calls.size() == 1u);
+            CHECK(nlohmann::ordered_json::parse(out6.calls[0].arguments)["path"] ==
+                  "literal </parameter></tool_call> still inside");
+        }
+
+        // 2b. Prose mentioning undeclared `<function=example>` MUST stay plain Content, while declared `<function=search_files>` parses as ToolCall!
+        const std::string prose_only =
+            "To invoke a tool, write <function=example> followed by parameters.";
+        for (size_t step : {size_t{1}, size_t{3}, size_t{7}, prose_only.size()}) {
+            const auto out = run_chunks(cfg, prose_only, step);
+            CHECK(out.calls.empty());
+            CHECK(out.content == prose_only);
+        }
+
+        const std::string prose_and_real_bare =
+            "<think>plan</think>\nUse <function=example> as syntax, or run:\n"
+            "<function=search_files>\n<parameter=path>\n/repo\n</parameter>\n</function>\n";
+        for (size_t step : {size_t{1}, size_t{3}, prose_and_real_bare.size()}) {
+            const auto out = run_chunks(cfg, prose_and_real_bare, step);
+            CHECK(out.reasoning == "plan");
+            CHECK(out.content == "\nUse <function=example> as syntax, or run:\n");
+            REQUIRE(out.calls.size() == 1u);
+            CHECK(out.calls[0].name == "search_files");
+            CHECK(nlohmann::ordered_json::parse(out.calls[0].arguments)["path"] == "/repo");
+        }
+
+        // Undeclared bare `<function=example>` right after `</think>\n` preserves leading newline as Content!
+        const auto prose_after_think = run_chunks(cfg, "<think>r</think>\n<function=example> ok", 1u);
+        CHECK(prose_after_think.calls.empty());
+        CHECK(prose_after_think.reasoning == "r");
+        CHECK(prose_after_think.content == "\n<function=example> ok");
+
+        // Unclosed `<function=foo\n<think>r</think>` and >128-byte `<function=...` fall back to plain Content
+        const auto unclosed_then_think = run_chunks(cfg, "<function=bad\n<think>hi</think>end", 1u);
+        CHECK(unclosed_then_think.calls.empty());
+        CHECK(unclosed_then_think.reasoning == "hi");
+        CHECK(unclosed_then_think.content == "<function=bad\nend");
+
+        const std::string long_bare = "<function=" + std::string(140u, 'a') + " tail";
+        const auto long_out = run_chunks(cfg, long_bare, 5u);
+        CHECK(long_out.calls.empty());
+        CHECK(long_out.content == long_bare);
+    }
+}
+
+TEST_CASE("M2 Audit Lane E (L1): protocol JSON wrong types in tool_choice.type & arguments return InvalidArgument") {
+    // 3. L1: Wrong JSON types in `tool_choice.type`, `arguments`, etc. MUST return InvalidArgument (HTTP 400) with ZERO exceptions!
+    {
+        RuntimeConfigSnapshot defs{};
+        const std::vector<nlohmann::json> bad_types = {
+            5,
+            true,
+            nlohmann::json::array({"function"}),
+            nlohmann::json::object({{"k", "v"}}),
+            nullptr,
+        };
+
+        for (const auto& bad : bad_types) {
+            // OpenAI Chat: tool_choice.type
+            std::optional<core::Result<InferenceRequest>> r_chat;
+            REQUIRE_NOTHROW(r_chat.emplace(parse_openai_chat_request({
+                {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+                {"tool_choice", {{"type", bad}}},
+            }, defs, "m")));
+            CHECK_FALSE(r_chat->ok());
+            CHECK(r_chat->error_code() == core::ErrorCode::InvalidArgument);
+
+            // Anthropic Messages: tool_choice.type
+            std::optional<core::Result<InferenceRequest>> r_anth;
+            REQUIRE_NOTHROW(r_anth.emplace(parse_anthropic_messages_request({
+                {"messages", {{{"role", "user"}, {"content", "hi"}}}},
+                {"tool_choice", {{"type", bad}}},
+            }, defs, "m")));
+            CHECK_FALSE(r_anth->ok());
+            CHECK(r_anth->error_code() == core::ErrorCode::InvalidArgument);
+
+            // OpenAI Responses: tool_choice.type
+            std::optional<core::Result<InferenceRequest>> r_resp;
+            REQUIRE_NOTHROW(r_resp.emplace(parse_openai_responses_request({
+                {"input", "hi"},
+                {"tool_choice", {{"type", bad}}},
+            }, defs, "m")));
+            CHECK_FALSE(r_resp->ok());
+            CHECK(r_resp->error_code() == core::ErrorCode::InvalidArgument);
+        }
+
+        // OpenAI Responses: function_call.arguments with integer / array / bool / null -> InvalidArgument (HTTP 400)
+        for (const auto& bad_args : std::vector<nlohmann::json>{42, true, nlohmann::json::array({1, 2}), nullptr}) {
+            std::optional<core::Result<InferenceRequest>> r;
+            REQUIRE_NOTHROW(r.emplace(parse_openai_responses_request({
+                {"input", nlohmann::json::array({
+                    {{"type", "function_call"}, {"call_id", "c0"}, {"name", "fn"}, {"arguments", bad_args}},
+                })},
+            }, defs, "m")));
+            CHECK_FALSE(r->ok());
+            CHECK(r->error_code() == core::ErrorCode::InvalidArgument);
+        }
+
+        // OpenAI Responses: object-valued function_call.arguments serializes safely with zero throw!
+        {
+            std::optional<core::Result<InferenceRequest>> r_obj;
+            REQUIRE_NOTHROW(r_obj.emplace(parse_openai_responses_request({
+                {"input", nlohmann::json::array({
+                    {{"type", "function_call"}, {"call_id", "c0"}, {"name", "fn"}, {"arguments", {{"path", "/a"}}}},
+                })},
+            }, defs, "m")));
+            REQUIRE(r_obj->ok());
+            CHECK(r_obj->value().chat_input.messages[0]["tool_calls"][0]["function"]["arguments"] == R"({"path":"/a"})");
+        }
+
+        // OpenAI Responses: non-string call_id / name / output & response_format.type -> InvalidArgument (HTTP 400)
+        for (const auto& bad_body : std::vector<nlohmann::json>{
+                 {{"input", nlohmann::json::array({{{"type", "function_call"}, {"call_id", 123}, {"name", "fn"}}})}},
+                 {{"input", nlohmann::json::array({{{"type", "function_call"}, {"call_id", "c0"}, {"name", 123}}})}},
+                 {{"input", nlohmann::json::array({{{"type", "function_call_output"}, {"call_id", 123}, {"output", "ok"}}})}},
+                 {{"input", nlohmann::json::array({{{"type", "function_call_output"}, {"call_id", "c0"}, {"output", 123}}})}},
+                 {{"input", "hi"}, {"text", {{"format", {{"type", 123}}}}}},
+             }) {
+            std::optional<core::Result<InferenceRequest>> r;
+            REQUIRE_NOTHROW(r.emplace(parse_openai_responses_request(bad_body, defs, "m")));
+            CHECK_FALSE(r->ok());
+            CHECK(r->error_code() == core::ErrorCode::InvalidArgument);
+        }
+
+        // Omitted optional string fields (`tool_choice: {}`, `function_call` without call_id/name/arguments) use defaults cleanly
+        {
+            std::optional<core::Result<InferenceRequest>> r_def;
+            REQUIRE_NOTHROW(r_def.emplace(parse_openai_responses_request({
+                {"input", nlohmann::json::array({
+                    {{"type", "function_call"}},
+                    {{"type", "function_call_output"}},
+                })},
+                {"tool_choice", nlohmann::json::object()},
+            }, defs, "m")));
+            REQUIRE(r_def->ok());
+            CHECK(r_def->value().tool_choice == "auto");
+            CHECK(r_def->value().chat_input.messages[0]["tool_calls"][0]["id"] == "call_0");
+            CHECK(r_def->value().chat_input.messages[0]["tool_calls"][0]["function"]["arguments"] == "{}");
+        }
+
+        // Non-string optional fields (`model`, `reasoning_effort`, `role`, etc.) MUST NEVER throw!
+        {
+            std::optional<core::Result<InferenceRequest>> r;
+            REQUIRE_NOTHROW(r.emplace(parse_openai_chat_request({
+                {"model", 123},
+                {"reasoning_effort", nullptr},
+                {"messages", {{{"role", "user"}, {"content", nlohmann::json::array({{{"type", 99}, {"text", "hi"}}})}}}},
+            }, defs, "fallback-m")));
+            REQUIRE(r->ok());
+            CHECK(r->value().model == "fallback-m");
+        }
     }
 }

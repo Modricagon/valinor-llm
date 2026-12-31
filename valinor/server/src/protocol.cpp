@@ -15,8 +15,39 @@ namespace valinor::server {
 
 namespace {
 
+std::string safe_dump_json(const nlohmann::json& j) {
+    return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 nlohmann::ordered_json to_ordered(const nlohmann::json& j) {
-    return nlohmann::ordered_json::parse(j.dump());
+    return nlohmann::ordered_json::parse(safe_dump_json(j));
+}
+
+std::string string_or_default(
+    const nlohmann::json& obj,
+    const char* key,
+    std::string_view fallback) {
+    if (obj.contains(key) && obj[key].is_string()) {
+        return obj[key].get<std::string>();
+    }
+    return std::string(fallback);
+}
+
+core::Status read_optional_string_field(
+    const nlohmann::json& obj,
+    const char* key,
+    std::string_view fallback,
+    std::string& out,
+    const char* err_msg) {
+    if (!obj.contains(key)) {
+        out.assign(fallback);
+        return core::Status::Ok();
+    }
+    if (!obj[key].is_string()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, err_msg);
+    }
+    out = obj[key].get<std::string>();
+    return core::Status::Ok();
 }
 
 void apply_default_sampling(
@@ -272,7 +303,12 @@ core::Status parse_response_format_grammar(
         return core::Status::Ok();
     }
     req.chat_input.response_format = to_ordered(rf);
-    const std::string type = rf.value("type", std::string{});
+    std::string type;
+    if (auto st = read_optional_string_field(
+            rf, "type", "", type, "response_format.type must be a string");
+        !st.ok()) {
+        return st;
+    }
     if (type == "json_object") {
         req.grammar_spec = engine::spec::GrammarSpec::json_builtin();
     } else if (type == "json_schema") {
@@ -288,7 +324,7 @@ core::Status parse_response_format_grammar(
                 core::ErrorCode::InvalidArgument,
                 "response_format json_schema missing schema object");
         }
-        req.grammar_spec = engine::spec::GrammarSpec::json_schema(schema_obj->dump());
+        req.grammar_spec = engine::spec::GrammarSpec::json_schema(safe_dump_json(*schema_obj));
     }
     return core::Status::Ok();
 }
@@ -355,7 +391,7 @@ core::Result<std::vector<uint8_t>> extract_anthropic_image_bytes(const nlohmann:
             "anthropic image block missing source object");
     }
     const auto& src = blk["source"];
-    const std::string stype = src.value("type", std::string{});
+    const std::string stype = string_or_default(src, "type", "");
     if (stype == "base64") {
         if (!src.contains("data") || !src["data"].is_string()) {
             return core::Status::Error(
@@ -416,19 +452,24 @@ uint8_t extract_param_type_mask(const nlohmann::ordered_json& prop) noexcept {
     return mask;
 }
 
-void parse_tool_choice_field(const nlohmann::json& tc, InferenceRequest& req) {
+core::Status parse_tool_choice_field(const nlohmann::json& tc, InferenceRequest& req) {
     if (tc.is_string()) {
         const std::string val = tc.get<std::string>();
         if (!val.empty()) {
             req.tool_choice = (val == "any") ? std::string("required") : val;
             req.tool_choice_name.clear();
         }
-        return;
+        return core::Status::Ok();
     }
     if (!tc.is_object()) {
-        return;
+        return core::Status::Ok();
     }
-    const std::string ttype = tc.value("type", std::string{});
+    std::string ttype;
+    if (auto st = read_optional_string_field(
+            tc, "type", "", ttype, "tool_choice.type must be a string");
+        !st.ok()) {
+        return st;
+    }
     if (ttype == "none" || ttype == "auto") {
         req.tool_choice = ttype;
         req.tool_choice_name.clear();
@@ -448,6 +489,7 @@ void parse_tool_choice_field(const nlohmann::json& tc, InferenceRequest& req) {
             req.tool_choice_name = std::move(name);
         }
     }
+    return core::Status::Ok();
 }
 
 uint32_t parse_optional_max_tokens(
@@ -538,7 +580,7 @@ core::Result<InferenceRequest> parse_openai_completions_request(
     InferenceRequest req{};
     req.protocol = ApiProtocol::OpenAiCompletions;
     req.is_chat  = false;
-    req.model    = body.value("model", std::string(default_model));
+    req.model    = string_or_default(body, "model", default_model);
     apply_default_sampling(req, defaults);
 
     const auto& p = body["prompt"];
@@ -572,7 +614,7 @@ core::Result<InferenceRequest> parse_openai_completions_request(
             return st;
         }
     } else if (body.contains("json_schema") && body["json_schema"].is_object()) {
-        req.grammar_spec = engine::spec::GrammarSpec::json_schema(body["json_schema"].dump());
+        req.grammar_spec = engine::spec::GrammarSpec::json_schema(safe_dump_json(body["json_schema"]));
     }
 
     return req;
@@ -592,7 +634,7 @@ core::Result<InferenceRequest> parse_openai_chat_request(
     InferenceRequest req{};
     req.protocol                = ApiProtocol::OpenAiChatCompletions;
     req.is_chat                 = true;
-    req.model                   = body.value("model", std::string(default_model));
+    req.model                   = string_or_default(body, "model", default_model);
     req.reasoning_budget_tokens = defaults.reasoning_budget;
     apply_default_sampling(req, defaults);
 
@@ -609,7 +651,7 @@ core::Result<InferenceRequest> parse_openai_chat_request(
                 if (!part.is_object()) {
                     continue;
                 }
-                const std::string ptype = part.value("type", std::string{});
+                const std::string ptype = string_or_default(part, "type", "");
                 if (ptype == "image_url" || ptype == "input_image" || ptype == "image") {
                     auto img_res = extract_openai_image_bytes(part);
                     if (!img_res.ok()) {
@@ -631,7 +673,7 @@ core::Result<InferenceRequest> parse_openai_chat_request(
     req.chat_input.add_generation_prompt = true;
     req.chat_input.reasoning_mode        = defaults.reasoning;
     req.chat_input.reasoning_preserve    = defaults.reasoning_preserve;
-    req.chat_input.reasoning_effort      = body.value("reasoning_effort", defaults.reasoning_effort);
+    req.chat_input.reasoning_effort      = string_or_default(body, "reasoning_effort", defaults.reasoning_effort);
     if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string() &&
         !body["reasoning_effort"].get_ref<const std::string&>().empty()) {
         req.has_explicit_reasoning_effort = true;
@@ -656,7 +698,9 @@ core::Result<InferenceRequest> parse_openai_chat_request(
         req.chat_input.tools = to_ordered(body["tools"]);
     }
     if (body.contains("tool_choice")) {
-        parse_tool_choice_field(body["tool_choice"], req);
+        if (auto st = parse_tool_choice_field(body["tool_choice"], req); !st.ok()) {
+            return st;
+        }
     }
     req.max_tokens = parse_optional_max_tokens(body, {"max_completion_tokens", "max_tokens", "n_predict"}, 0u);
 
@@ -685,7 +729,7 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
     InferenceRequest req{};
     req.protocol                = ApiProtocol::AnthropicMessages;
     req.is_chat                 = true;
-    req.model                   = body.value("model", std::string(default_model));
+    req.model                   = string_or_default(body, "model", default_model);
     req.reasoning_budget_tokens = defaults.reasoning_budget;
     apply_default_sampling(req, defaults);
 
@@ -706,7 +750,7 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
             for (const auto& blk : sys) {
                 if (!blk.is_object()) continue;
                 if (blk.contains("cache_control") && blk["cache_control"].is_object() &&
-                    blk["cache_control"].value("type", std::string{}) == "ephemeral") {
+                    string_or_default(blk["cache_control"], "type", "") == "ephemeral") {
                     req.has_ephemeral_cache_hint = true;
                 }
                 if (blk.contains("text") && blk["text"].is_string()) {
@@ -726,7 +770,7 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
     // Translate Anthropic messages (text, thinking, tool_use, tool_result)
     for (const auto& m : body["messages"]) {
         if (!m.is_object()) continue;
-        const std::string role = m.value("role", std::string("user"));
+        const std::string role = string_or_default(m, "role", "user");
         if (!m.contains("content") || m["content"].is_string()) {
             msgs.push_back(nlohmann::ordered_json{
                 {"role", role},
@@ -748,10 +792,10 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
         for (const auto& blk : m["content"]) {
             if (!blk.is_object()) continue;
             if (blk.contains("cache_control") && blk["cache_control"].is_object() &&
-                blk["cache_control"].value("type", std::string{}) == "ephemeral") {
+                string_or_default(blk["cache_control"], "type", "") == "ephemeral") {
                 req.has_ephemeral_cache_hint = true;
             }
-            const std::string btype = blk.value("type", std::string{});
+            const std::string btype = string_or_default(blk, "type", "");
             if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
                 const std::string t = blk["text"].get<std::string>();
                 text_accum += t;
@@ -771,10 +815,10 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
                 nlohmann::ordered_json input_obj =
                     blk.contains("input") ? to_ordered(blk["input"]) : nlohmann::ordered_json::object();
                 tool_calls.push_back(nlohmann::ordered_json{
-                    {"id", blk.value("id", std::string("call_0"))},
+                    {"id", string_or_default(blk, "id", "call_0")},
                     {"type", "function"},
                     {"function", {
-                        {"name", blk.value("name", std::string{})},
+                        {"name", string_or_default(blk, "name", "")},
                         {"arguments", std::move(input_obj)},
                     }},
                 });
@@ -790,12 +834,12 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
                             }
                         }
                     } else {
-                        result_text = blk["content"].dump();
+                        result_text = safe_dump_json(blk["content"]);
                     }
                 }
                 tool_results.push_back(nlohmann::ordered_json{
                     {"role", "tool"},
-                    {"tool_call_id", blk.value("tool_call_id", std::string{})},
+                    {"tool_call_id", string_or_default(blk, "tool_call_id", "")},
                     {"content", std::move(result_text)},
                 });
             }
@@ -834,8 +878,8 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
             tools.push_back(nlohmann::ordered_json{
                 {"type", "function"},
                 {"function", {
-                    {"name", t.value("name", std::string{})},
-                    {"description", t.value("description", std::string{})},
+                    {"name", string_or_default(t, "name", "")},
+                    {"description", string_or_default(t, "description", "")},
                     {"parameters", std::move(params)},
                 }},
             });
@@ -843,13 +887,15 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
         req.chat_input.tools = std::move(tools);
     }
     if (body.contains("tool_choice")) {
-        parse_tool_choice_field(body["tool_choice"], req);
+        if (auto st = parse_tool_choice_field(body["tool_choice"], req); !st.ok()) {
+            return st;
+        }
     }
 
     // Translate Anthropic `thinking: {"type":"enabled", "budget_tokens": N}`
     if (body.contains("thinking") && body["thinking"].is_object()) {
         const auto& th = body["thinking"];
-        const std::string ttype = th.value("type", std::string{});
+        const std::string ttype = string_or_default(th, "type", "");
         if (ttype == "enabled") {
             req.chat_input.reasoning_mode = "on";
             if (th.contains("budget_tokens") && th["budget_tokens"].is_number_integer() &&
@@ -903,7 +949,7 @@ core::Result<InferenceRequest> parse_openai_responses_request(
     InferenceRequest req{};
     req.protocol                = ApiProtocol::OpenAiResponses;
     req.is_chat                 = true;
-    req.model                   = body.value("model", std::string(default_model));
+    req.model                   = string_or_default(body, "model", default_model);
     req.reasoning_budget_tokens = defaults.reasoning_budget;
     apply_default_sampling(req, defaults);
 
@@ -932,18 +978,43 @@ core::Result<InferenceRequest> parse_openai_responses_request(
                 continue;
             }
             if (!item.is_object()) continue;
-            const std::string itype = item.value("type", std::string("message"));
+            const std::string itype = string_or_default(item, "type", "message");
             if (itype == "function_call") {
+                std::string call_id;
+                if (auto st = read_optional_string_field(
+                        item, "call_id", "call_0", call_id, "function_call.call_id must be a string");
+                    !st.ok()) {
+                    return st;
+                }
+                std::string fn_name;
+                if (auto st = read_optional_string_field(
+                        item, "name", "", fn_name, "function_call.name must be a string");
+                    !st.ok()) {
+                    return st;
+                }
+                std::string fn_args = "{}";
+                if (item.contains("arguments")) {
+                    const auto& av = item["arguments"];
+                    if (av.is_string()) {
+                        fn_args = av.get<std::string>();
+                    } else if (av.is_object()) {
+                        fn_args = safe_dump_json(av);
+                    } else {
+                        return core::Status::Error(
+                            core::ErrorCode::InvalidArgument,
+                            "function_call.arguments must be a string or JSON object");
+                    }
+                }
                 msgs.push_back(nlohmann::ordered_json{
                     {"role", "assistant"},
                     {"content", nullptr},
                     {"tool_calls", nlohmann::ordered_json::array({
                         nlohmann::ordered_json{
-                            {"id", item.value("call_id", std::string("call_0"))},
+                            {"id", std::move(call_id)},
                             {"type", "function"},
                             {"function", {
-                                {"name", item.value("name", std::string{})},
-                                {"arguments", item.value("arguments", std::string("{}"))},
+                                {"name", std::move(fn_name)},
+                                {"arguments", std::move(fn_args)},
                             }},
                         },
                     })},
@@ -951,10 +1022,22 @@ core::Result<InferenceRequest> parse_openai_responses_request(
                 continue;
             }
             if (itype == "function_call_output") {
+                std::string call_id;
+                if (auto st = read_optional_string_field(
+                        item, "call_id", "", call_id, "function_call_output.call_id must be a string");
+                    !st.ok()) {
+                    return st;
+                }
+                std::string output;
+                if (auto st = read_optional_string_field(
+                        item, "output", "", output, "function_call_output.output must be a string");
+                    !st.ok()) {
+                    return st;
+                }
                 msgs.push_back(nlohmann::ordered_json{
                     {"role", "tool"},
-                    {"tool_call_id", item.value("call_id", std::string{})},
-                    {"content", item.value("output", std::string{})},
+                    {"tool_call_id", std::move(call_id)},
+                    {"content", std::move(output)},
                 });
                 continue;
             }
@@ -971,7 +1054,7 @@ core::Result<InferenceRequest> parse_openai_responses_request(
                 });
                 continue;
             }
-            const std::string role = item.value("role", std::string("user"));
+            const std::string role = string_or_default(item, "role", "user");
             std::string text;
             nlohmann::ordered_json parts = nlohmann::ordered_json::array();
             bool has_item_images = false;
@@ -981,7 +1064,7 @@ core::Result<InferenceRequest> parse_openai_responses_request(
                 } else if (item["content"].is_array()) {
                     for (const auto& part : item["content"]) {
                         if (!part.is_object()) continue;
-                        const std::string ptype = part.value("type", std::string{});
+                        const std::string ptype = string_or_default(part, "type", "");
                         if (ptype == "input_image" || ptype == "image_url" || ptype == "image") {
                             auto img_res = extract_openai_image_bytes(part);
                             if (!img_res.ok()) {
@@ -1036,8 +1119,8 @@ core::Result<InferenceRequest> parse_openai_responses_request(
                 tools.push_back(nlohmann::ordered_json{
                     {"type", "function"},
                     {"function", {
-                        {"name", t.value("name", std::string{})},
-                        {"description", t.value("description", std::string{})},
+                        {"name", string_or_default(t, "name", "")},
+                        {"description", string_or_default(t, "description", "")},
                         {"parameters", t.contains("parameters") ? to_ordered(t["parameters"]) : nlohmann::ordered_json::object()},
                     }},
                 });
@@ -1046,7 +1129,9 @@ core::Result<InferenceRequest> parse_openai_responses_request(
         req.chat_input.tools = std::move(tools);
     }
     if (body.contains("tool_choice")) {
-        parse_tool_choice_field(body["tool_choice"], req);
+        if (auto st = parse_tool_choice_field(body["tool_choice"], req); !st.ok()) {
+            return st;
+        }
     }
     if (body.contains("text") && body["text"].is_object() && body["text"].contains("format")) {
         if (auto st = parse_response_format_grammar(body["text"]["format"], req); !st.ok()) {
