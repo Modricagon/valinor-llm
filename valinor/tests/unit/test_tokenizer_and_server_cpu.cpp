@@ -2069,6 +2069,45 @@ TEST_CASE("WP1.8 Zone 1: ApiKeyStore, RuntimeConfigStore, MemdClient & Protocol 
         CHECK(format_anthropic_message_json(ir3)["stop_reason"] == "end_turn");
         CHECK(format_openai_responses_json(ir3)["output"].size() == 1u);
 
+        // Partial-UTF-8 tokens in logprobs: sanitize before JSON map insertion so /v1/completions
+        // top_logprobs never emits duplicate U+FFFD keys and deterministically keeps the highest
+        // logprob on collision; SSE helpers also replace invalid UTF-8 bytes rather than throwing.
+        InferenceResult ir_utf8{};
+        ir_utf8.request_id    = "r_utf8";
+        ir_utf8.model         = "m";
+        ir_utf8.content       = "\xF0\x9F\xA6\x9C";
+        ir_utf8.finish_reason = "stop";
+        ir_utf8.logprobs.push_back(TokenLogprobEntry{
+            "\xF0", 1, -0.1f, {{"\x9F", -1.5f}, {"\xA6", -0.2f}, {"ok", -2.0f}}});
+        ir_utf8.logprobs.push_back(TokenLogprobEntry{
+            "\x9F", 2, -0.1f, {{"\x9F", -0.2f}, {"\xA6", -1.5f}}});
+
+        const auto j_cmpl_utf8 = format_openai_completions_json(ir_utf8);
+        const std::string cmpl_wire = j_cmpl_utf8.dump();
+        CHECK(j_cmpl_utf8["choices"][0]["logprobs"]["tokens"][0] == "\xEF\xBF\xBD");
+        CHECK(j_cmpl_utf8["choices"][0]["logprobs"]["top_logprobs"][0].size() == 2u);
+        CHECK(j_cmpl_utf8["choices"][0]["logprobs"]["top_logprobs"][0]["\xEF\xBF\xBD"].get<float>() == doctest::Approx(-0.2f));
+        CHECK(j_cmpl_utf8["choices"][0]["logprobs"]["top_logprobs"][1].size() == 1u);
+        CHECK(j_cmpl_utf8["choices"][0]["logprobs"]["top_logprobs"][1]["\xEF\xBF\xBD"].get<float>() == doctest::Approx(-0.2f));
+        // Confirm wire JSON has no duplicate U+FFFD keys in top_logprobs[1]
+        const std::string top1_wire = j_cmpl_utf8["choices"][0]["logprobs"]["top_logprobs"][1].dump();
+        const size_t first_fffd = top1_wire.find("\xEF\xBF\xBD");
+        REQUIRE(first_fffd != std::string::npos);
+        CHECK(top1_wire.find("\xEF\xBF\xBD", first_fffd + 3u) == std::string::npos);
+        CHECK(!cmpl_wire.empty());
+
+        const auto j_chat_utf8 = format_openai_chat_json(ir_utf8);
+        CHECK(!j_chat_utf8.dump().empty());
+        CHECK(j_chat_utf8["choices"][0]["logprobs"]["content"][0]["token"] == "\xEF\xBF\xBD");
+        CHECK(j_chat_utf8["choices"][0]["logprobs"]["content"][0]["top_logprobs"].size() == 3u);
+        CHECK(j_chat_utf8["choices"][0]["logprobs"]["content"][0]["top_logprobs"][0]["token"] == "\xEF\xBF\xBD");
+        CHECK(j_chat_utf8["choices"][0]["logprobs"]["content"][0]["top_logprobs"][1]["token"] == "\xEF\xBF\xBD");
+
+        const std::string sse_data_utf8 = format_sse_data(nlohmann::json{{"raw", "\xF0"}});
+        CHECK(sse_data_utf8.find("\xEF\xBF\xBD") != std::string::npos);
+        const std::string sse_ev_utf8 = format_sse_event("delta", nlohmann::json{{"raw", "\x9F"}});
+        CHECK(sse_ev_utf8.find("\xEF\xBF\xBD") != std::string::npos);
+
         // ATEM malformed XML attributes edge cases (prefix collision `xname`, unquoted, unclosed, missing `>`)
         StreamingOutputParser px(OutputParserConfig{ParserFormat::MuseAtem});
         const auto dx = px.feed(

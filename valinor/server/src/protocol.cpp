@@ -1,6 +1,7 @@
 #include "valinor/server/protocol.hpp"
 
 #include "valinor/engine/vision/image_preprocess.hpp"
+#include "valinor/engine/vocab/tokenizer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,13 @@ namespace {
 
 nlohmann::ordered_json to_ordered(const nlohmann::json& j) {
     return nlohmann::ordered_json::parse(j.dump());
+}
+
+std::string sanitize_utf8_token(std::string_view raw) {
+    engine::vocab::StreamingDetokenizer detok{};
+    std::string out = detok.push_bytes(raw);
+    out += detok.flush();
+    return out;
 }
 
 void apply_default_sampling(
@@ -823,11 +831,15 @@ nlohmann::json format_openai_completions_json(const InferenceResult& res) {
         nlohmann::json token_lps  = nlohmann::json::array();
         nlohmann::json top_lps    = nlohmann::json::array();
         for (const auto& lp : res.logprobs) {
-            tokens.push_back(lp.token);
+            tokens.push_back(sanitize_utf8_token(lp.token));
             token_lps.push_back(lp.logprob);
             nlohmann::json top_map = nlohmann::json::object();
             for (const auto& [alt_tok, alt_lp] : lp.top_alternatives) {
-                top_map[alt_tok] = alt_lp;
+                const std::string key = sanitize_utf8_token(alt_tok);
+                const auto it         = top_map.find(key);
+                if (it == top_map.end() || alt_lp > it->get<float>()) {
+                    top_map[key] = alt_lp;
+                }
             }
             top_lps.push_back(std::move(top_map));
         }
@@ -892,10 +904,13 @@ nlohmann::json format_openai_chat_json(const InferenceResult& res) {
         for (const auto& lp : res.logprobs) {
             nlohmann::json alts = nlohmann::json::array();
             for (const auto& [alt_tok, alt_lp] : lp.top_alternatives) {
-                alts.push_back(nlohmann::json{{"token", alt_tok}, {"logprob", alt_lp}});
+                alts.push_back(nlohmann::json{
+                    {"token",   sanitize_utf8_token(alt_tok)},
+                    {"logprob", alt_lp},
+                });
             }
             lp_arr.push_back(nlohmann::json{
-                {"token",        lp.token},
+                {"token",        sanitize_utf8_token(lp.token)},
                 {"logprob",      lp.logprob},
                 {"top_logprobs", std::move(alts)},
             });
@@ -1023,7 +1038,7 @@ nlohmann::json format_openai_responses_json(const InferenceResult& res) {
 }
 
 std::string format_sse_data(const nlohmann::json& payload) {
-    return "data: " + payload.dump() + "\n\n";
+    return "data: " + payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n\n";
 }
 
 std::string format_sse_event(std::string_view event_name, const nlohmann::json& payload) {
@@ -1031,7 +1046,7 @@ std::string format_sse_event(std::string_view event_name, const nlohmann::json& 
     out.append("event: ");
     out.append(event_name);
     out.append("\ndata: ");
-    out.append(payload.dump());
+    out.append(payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
     out.append("\n\n");
     return out;
 }
