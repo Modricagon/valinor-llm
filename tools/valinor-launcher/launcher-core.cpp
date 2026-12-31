@@ -1,5 +1,6 @@
 #include "launcher-core.h"
 #include "http-client.h"
+#include "valinor-kv-estimate.h"
 
 #include <algorithm>
 #include <cctype>
@@ -501,13 +502,13 @@ static std::string kv_type_to_classic_flag(const std::string & t) {
     return "";
 }
 
-static double kv_type_bytes_per_elem(const std::string & t, bool is_k) {
+static double kv_type_bytes_per_elem(const std::string & t, bool auto_is_q8, bool native_engine) {
     const std::string n = normalize_kv_type(t, "auto");
     if (n == "f16")  return 2.0;
-    if (n == "q8_0") return 1.0625;
-    if (n == "q6_0") return 0.875;
-    if (n == "q4_0") return 0.625;
-    return is_k ? 1.0625 : 0.625; // auto sum = 1.6875
+    if (n == "q8_0") return VALINOR_KV_BPE_Q8_0;
+    if (n == "q6_0") return native_engine ? 0.875 : VALINOR_KV_BPE_Q8_0; // Classic falls back to q8_0 (kv_type_to_classic_flag)
+    if (n == "q4_0") return VALINOR_KV_BPE_Q4_0;
+    return auto_is_q8 ? VALINOR_KV_BPE_Q8_0 : VALINOR_KV_BPE_Q4_0;
 }
 
 static void apply_vram_ram_baseline_defaults(LauncherConfig & cfg, uint64_t vram_total_mib, uint64_t vram_free_mib, uint64_t ram_avail_mib) {
@@ -1234,6 +1235,9 @@ bool valinor_apply_snapshot_json(
                 const int vn = std::max(0, json_int(slot_j, "vision_images", 0));
                 ar.has_vision    = json_bool(slot_j, "has_vision", false) || vn > 0;
                 ar.vision_images = vn > 0 ? vn : (ar.has_vision ? 1 : 0);
+                ar.client_ip     = json_str(slot_j, "client");
+                ar.client_name   = json_str(slot_j, "client_name");
+                ar.api_key_name  = json_str(slot_j, "api_key_name");
                 if (ar.has_vision) {
                     any_vis = true;
                     max_vis_images = std::max(max_vis_images, ar.vision_images);
@@ -1429,6 +1433,9 @@ bool valinor_apply_snapshot_json(
                     target->has_vision    = true;
                     target->vision_images = vis_n;
                 }
+                target->client_ip    = json_str(slot_j, "client");
+                target->client_name  = json_str(slot_j, "client_name");
+                target->api_key_name = json_str(slot_j, "api_key_name");
                 if (!is_pre) {
                     any_dec = true;
                     if (target->tg_tps > best_tg) best_tg = target->tg_tps;
@@ -1543,6 +1550,9 @@ bool valinor_apply_requests_json(
         const int vn      = std::max(0, json_int(r, "vision_images", 0));
         rec.has_vision    = json_bool(r, "has_vision", false) || vn > 0;
         rec.vision_images = vn > 0 ? vn : (rec.has_vision ? 1 : 0);
+        rec.client_ip     = json_str(r, "client");
+        rec.client_name   = json_str(r, "client_name");
+        rec.api_key_name  = json_str(r, "api_key_name");
 
         next.push_back(std::move(rec));
     }
@@ -1564,6 +1574,32 @@ bool valinor_apply_requests_json(
         }
     }
     return true;
+}
+
+bool valinor_apply_request_senders_json(
+    const nlohmann::json & reqs_arr,
+    uint32_t server_pid,
+    ValinorLogState & log_state) {
+    if (!reqs_arr.is_array() || server_pid == 0) {
+        return false;
+    }
+    bool any = false;
+    for (const auto & r : reqs_arr) {
+        // The monitor also returns saved rows of earlier server processes, whose task ids overlap with this one's.
+        if (!r.is_object() || json_u64(r, "pid", 0) != server_pid) continue;
+        const int tid = parse_task_id_json(r, "task");
+        const std::string ip = json_str(r, "client");
+        if (tid < 0 || ip.empty()) continue;
+        for (auto & rec : log_state.recent_requests) {
+            if (rec.earlier_run) break; // newest first
+            if (rec.task_id != tid || !rec.client_ip.empty()) continue;
+            rec.client_ip    = ip;
+            rec.client_name  = json_str(r, "client_name");
+            rec.api_key_name = json_str(r, "api_key_name");
+            any = true;
+        }
+    }
+    return any;
 }
 
 bool valinor_parse_native_dry_run_vram_estimate(
@@ -1633,6 +1669,38 @@ bool valinor_parse_native_dry_run_vram_estimate(
     return true;
 }
 
+ValinorKvEstimate valinor_estimate_kv(const ValinorKvQuery & q) {
+    const double mib   = 1024.0 * 1024.0;
+    const int    world = std::max(1, q.world);
+    const int    ctx   = std::max(512, q.n_ctx);
+    const double k_bpe = kv_type_bytes_per_elem(q.kv_type_k, /*auto_is_q8=*/true, q.native_engine);
+    const double v_bpe = kv_type_bytes_per_elem(q.kv_type_v, q.auto_v_is_q8, q.native_engine);
+
+    std::string arch = to_lower_copy(q.arch);
+    if (arch == "muse_glimmer") arch = "muse-glimmer";
+    if (arch == "nemotron_h")   arch = "nemotron_h_moe";
+    if (arch == "hy_v4")        arch = "hy_v4_flash";
+
+    double full = 0.0, kept = 0.0; // MiB per GPU, without and with host offload
+    if (valinor_kv_arch_is_measured(arch)) {
+        full = valinor_kv_rank_mib(arch, q.expert_count, ctx, world > 1, /*host_sparse=*/false, k_bpe, v_bpe, q.parallel);
+        kept = q.host_sparse ? valinor_kv_rank_mib(arch, q.expert_count, ctx, world > 1, /*host_sparse=*/true, k_bpe, v_bpe, q.parallel) : full;
+    } else {
+        // Any other model: every layer caches the whole context. The KV width is not probed, so assume 1/4 of the embedding.
+        const double layers = q.block_count > 0 ? (double) q.block_count : 32.0;
+        const double width  = (double) std::clamp<uint32_t>((q.embedding_length > 0 ? q.embedding_length : 4096u) / 4u, 256u, 1024u);
+        full = kept = (double) ctx * layers * width * (k_bpe + v_bpe) / mib / (double) world;
+    }
+    if (q.host_all) {
+        kept = std::min(kept, 1.0); // KV pools reside in pinned host RAM (~1 MiB tables in VRAM)
+    }
+
+    ValinorKvEstimate out;
+    out.vram_mib = (uint64_t) std::llround(kept);
+    out.host_mib = (uint64_t) std::llround(std::max(0.0, full - kept) * (double) world);
+    return out;
+}
+
 nlohmann::json valinor_vram_estimate_to_json(const ValinorVramEstimate & est) {
     return json {
         { "available",              est.available },
@@ -1642,8 +1710,11 @@ nlohmann::json valinor_vram_estimate_to_json(const ValinorVramEstimate & est) {
         { "total_vram_mib",         est.total_vram_mib },
         { "budget_vram_mib",        est.budget_vram_mib },
         { "gpu_total_mib",          est.gpu_total_mib },
+        { "idle_budget_mib",        est.idle_budget_mib },
+        { "other_vram_mib",         est.other_vram_mib },
         { "weights_mib",            est.weights_mib },
         { "kv_mib",                 est.kv_mib },
+        { "kv_host_mib",            est.kv_host_mib },
         { "scratch_mib",            est.scratch_mib },
         { "dynamic_mib",            est.dynamic_mib },
         { "vision_mib",             est.vision_mib },
@@ -1681,6 +1752,7 @@ void ValinorLauncherCore::init(bool simulate_no_rocm) {
 
         hw_mon_.init();
         hw_telem_ = hw_mon_.sample();
+        track_other_vram_locked(hw_telem_);
 
         probe_rocm_locked(settings_.rocm_dir);
 
@@ -1730,12 +1802,26 @@ void ValinorLauncherCore::telemetry_loop() {
     uint64_t    last_req_poll_gen = 0;
     std::string last_req_sig;
     auto        last_req_poll_at  = std::chrono::steady_clock::time_point{};
+    uint64_t    sender_gen        = 0;  // Classic: newest finished request without a sender, and how often we asked
+    int         sender_task       = -1;
+    int         sender_tries      = 0;
 
     while (!stop_bg_.load()) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            hw_mon_.set_server_pid(server_running_.load() ? last_server_pid_ : 0);
+        }
         ValinorHwTelemetry sample = hw_mon_.sample();
         {
             std::lock_guard<std::mutex> lk(mu_);
+            track_other_vram_locked(sample);
             hw_telem_ = sample;
+            if (other_vram_moved_locked()) {
+                recompute_plan_locked(/*overwrite_fields=*/false);
+                plan_other_vram_ = prev_other_vram_;
+                vram_estimate_.fingerprint.clear();
+                schedule_vram_estimate_locked();
+            }
             engine_ram_mib_ = 0;
             if (server_running_.load()) {
 #if defined(_WIN32)
@@ -1783,7 +1869,8 @@ void ValinorLauncherCore::telemetry_loop() {
         }
 
         // Always poll /health at 1 Hz while running (never gated on stdout logs, which
-        // may be pipe-buffered on Windows) and /api/snapshot (+ /api/requests for Native).
+        // may be pipe-buffered on Windows) and /api/snapshot (+ /api/requests: always for Native, and for Classic
+        // after a request finishes, to learn who sent it).
         std::string snap_host;
         int         snap_port = 0;
         std::string snap_key;
@@ -1846,6 +1933,35 @@ void ValinorLauncherCore::telemetry_loop() {
                             if (active_engine_ == "valinor-native") {
                                 is_native_server = true;
                             }
+                        }
+                    } catch (...) {}
+                }
+            }
+            uint32_t sender_pid = 0;
+            if (!is_native_server) {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (const auto & rec : log_state_.recent_requests) {
+                    if (rec.earlier_run) break;
+                    if (rec.task_id < 0 || !rec.client_ip.empty()) continue;
+                    if (sender_gen != probe_gen || sender_task != rec.task_id) {
+                        sender_gen   = probe_gen;
+                        sender_task  = rec.task_id;
+                        sender_tries = 0;
+                    }
+                    // Not every request has a sender (warm-up, extra answers of one request), so give up after a few.
+                    if (sender_tries < 4) sender_pid = last_server_pid_;
+                    break;
+                }
+            }
+            if (sender_pid != 0 && !stop_bg_.load() && health_status > 0) {
+                ++sender_tries;
+                auto rres = valinor_local_http_request("GET", snap_host, snap_port, "/api/requests?limit=80", "", 1, hdrs);
+                if (rres.ok && !rres.body.empty()) {
+                    try {
+                        json rarr = json::parse(rres.body);
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (launch_generation_ == probe_gen) {
+                            valinor_apply_request_senders_json(rarr, sender_pid, log_state_);
                         }
                     } catch (...) {}
                 }
@@ -2400,6 +2516,92 @@ void ValinorLauncherCore::refresh_profile_list_locked() {
 // ============================================================================
 // Autopilot Plan Calculation
 // ============================================================================
+void valinor_apply_other_vram(valinor_gpu_info & g, uint64_t other_mib, uint64_t & budget_seen) {
+    budget_seen     = std::max(budget_seen, g.vram_budget_mib);
+    g.vram_used_mib = std::min(other_mib, g.vram_total_mib);
+    g.vram_free_mib = g.vram_total_mib - g.vram_used_mib;
+    if (budget_seen > 0) {
+        g.vram_budget_mib = std::max<uint64_t>(1, std::min(budget_seen, g.vram_free_mib)); // 0 would mean "not reported"
+    }
+    g.is_free = valinor_gpu_is_free_for_plan(g);
+}
+
+// Splits what is in use into our own server and everything else.
+void ValinorLauncherCore::track_other_vram_locked(ValinorHwTelemetry & sample) const {
+    const bool running = server_running_.load();
+    const bool loading = running && log_state_.phase == ValinorServerPhase::LOADING;
+    for (size_t i = 0; i < sample.all_gpus.size(); ++i) {
+        auto & g = sample.all_gpus[i];
+        if (!running) {
+            g.other_vram_mib = g.vram_used_mib;
+        } else if (loading || g.server_vram_mib < 0) {
+            // The two readings are not taken at the same instant, which matters while memory is being filled.
+            const uint64_t last = i < hw_telem_.all_gpus.size() ? hw_telem_.all_gpus[i].other_vram_mib : g.vram_used_mib;
+            g.other_vram_mib = std::min(last, g.vram_used_mib);
+        } else {
+            g.other_vram_mib = g.vram_used_mib - std::min(g.vram_used_mib, (uint64_t) g.server_vram_mib);
+        }
+    }
+}
+
+// The probe counts our own running server as used memory. Plan for what will be there once it has stopped.
+void ValinorLauncherCore::apply_other_vram_locked() {
+    std::vector<const ValinorGpuTelemetry *> amd;
+    plan_other_vram_.clear();
+    for (const auto & t : hw_telem_.all_gpus) {
+        plan_other_vram_.push_back(t.other_vram_mib);
+        if (t.is_amd) amd.push_back(&t);
+    }
+    const auto same_card = [](const ValinorGpuTelemetry * t, const valinor_gpu_info & g) {
+        const uint64_t a = t->vram_total_mib, b = g.vram_total_mib;
+        return (a > b ? a - b : b - a) <= 64;
+    };
+    for (auto & g : hw_snap_.gpus) {
+        const ValinorGpuTelemetry * hit = nullptr;
+        if (g.kfd_index >= 0 && g.kfd_index < (int) amd.size() && same_card(amd[(size_t) g.kfd_index], g)) {
+            hit = amd[(size_t) g.kfd_index];
+        } else {
+            for (const auto * t : amd) {
+                if (same_card(t, g)) { hit = t; break; }
+            }
+        }
+        if (hit) valinor_apply_other_vram(g, hit->other_vram_mib, vram_budget_seen_[g.kfd_index]);
+    }
+}
+
+// True when other apps took or freed enough VRAM that the plan and the estimate should be made again.
+bool ValinorLauncherCore::other_vram_moved_locked() {
+    std::vector<uint64_t> now;
+    bool moved = false, settled = true;
+    for (size_t i = 0; i < hw_telem_.all_gpus.size(); ++i) {
+        const auto & g = hw_telem_.all_gpus[i];
+        const uint64_t cur = g.other_vram_mib;
+        now.push_back(cur);
+        if (!g.is_amd || (!g.is_discrete && g.vram_total_mib < 16384)) continue; // small integrated GPUs are never planned for
+        const auto away = [cur](const std::vector<uint64_t> & v, size_t k) { return k >= v.size() ? 0 : cur > v[k] ? cur - v[k] : v[k] - cur; };
+        moved   = moved || away(plan_other_vram_, i) >= 192;
+        settled = settled && away(prev_other_vram_, i) < 96;
+    }
+    prev_other_vram_ = std::move(now);
+    if (cfg_.model_path.empty()) {
+        return false;
+    }
+    const auto t = std::chrono::steady_clock::now();
+    if (server_running_.load()) {
+        // A loaded model stays as it is. Only settings waiting for a restart depend on what is free.
+        if (!moved || log_state_.phase == ValinorServerPhase::LOADING || !compute_diff_locked().requires_restart) return false;
+    } else if (!moved && !showing_launched_estimate_) {
+        return false;
+    }
+    // While another app is still filling its memory, look every few seconds. The Native estimate starts a process.
+    const bool slow = !settled || effective_engine_locked(cfg_) == "valinor-native";
+    if (slow && last_vram_replan_ != std::chrono::steady_clock::time_point{} && t - last_vram_replan_ < std::chrono::seconds(4)) {
+        return false;
+    }
+    last_vram_replan_ = t;
+    return true;
+}
+
 void ValinorLauncherCore::recompute_plan_locked(bool overwrite_fields) {
     // On Windows, valinor_probe_hw/model/compute_plan live in delay-loaded llama-common.dll.
     // On Linux, valinor-autopilot.cpp is compiled directly into valinor-launcher (no ROCm needed!).
@@ -2413,6 +2615,7 @@ void ValinorLauncherCore::recompute_plan_locked(bool overwrite_fields) {
 #endif
 
     hw_snap_ = valinor_probe_hw();
+    apply_other_vram_locked();
 
     valinor_model_snapshot msnap;
     const std::string eff_draft_path  = (cfg_.draft_path  == "__model_default__") ? "" : cfg_.draft_path;
@@ -2592,9 +2795,41 @@ std::string ValinorLauncherCore::compute_vram_estimate_fingerprint_locked() cons
     return oss.str();
 }
 
+const valinor_gpu_info * ValinorLauncherCore::main_gpu_locked() const {
+    const valinor_gpu_info * best = nullptr;
+    for (const auto & g : hw_snap_.gpus) {
+        if (!g.is_discrete && !g.is_unified) continue;
+        if (!best ||
+            (g.is_discrete && !best->is_discrete) ||
+            (g.is_discrete == best->is_discrete && g.vram_total_mib > best->vram_total_mib)) {
+            best = &g;
+        }
+    }
+    return best;
+}
+
+// The limit is what other apps leave free, and what it would be without them tells the UI whom to blame.
+void ValinorLauncherCore::apply_usable_limit_locked(ValinorVramEstimate & est) const {
+    const valinor_gpu_info * g = main_gpu_locked();
+    est.idle_budget_mib = est.budget_vram_mib;
+    if (!g || g->vram_total_mib <= 1024) {
+        return;
+    }
+    const auto seen = vram_budget_seen_.find(g->kfd_index);
+    est.idle_budget_mib = seen != vram_budget_seen_.end() && seen->second > 0 ? seen->second : g->vram_total_mib - 768;
+    est.other_vram_mib  = g->vram_used_mib;
+    const uint64_t before = est.budget_vram_mib;
+    est.budget_vram_mib = std::max<uint64_t>(1, std::min(est.idle_budget_mib, g->vram_free_mib));
+    // "Does not fit" can also mean "not supported", which more memory does not change
+    if (est.total_vram_mib > 0 && (est.fits || est.total_vram_mib > before)) {
+        est.fits = est.total_vram_mib <= est.budget_vram_mib;
+    }
+}
+
 ValinorVramEstimate ValinorLauncherCore::compute_classic_vram_estimate_locked() const {
     ValinorVramEstimate est;
-    if (cfg_.model_path.empty()) {
+    // Without the file nothing is known about the model, and a guess would read as "it fits".
+    if (cfg_.model_path.empty() || missing_files_.count("model_path")) {
         return est;
     }
 
@@ -2606,15 +2841,7 @@ ValinorVramEstimate ValinorLauncherCore::compute_classic_vram_estimate_locked() 
     // Resolve primary GPU physical VRAM and usable budget
     uint64_t gpu_total = 0;
     uint64_t gpu_budget = 0;
-    const valinor_gpu_info * best_hw = nullptr;
-    for (const auto & g : hw_snap_.gpus) {
-        if (!g.is_discrete && !g.is_unified) continue;
-        if (!best_hw ||
-            (g.is_discrete && !best_hw->is_discrete) ||
-            (g.is_discrete == best_hw->is_discrete && g.vram_total_mib > best_hw->vram_total_mib)) {
-            best_hw = &g;
-        }
-    }
+    const valinor_gpu_info * best_hw = main_gpu_locked();
     if (best_hw) {
         gpu_total = best_hw->vram_total_mib;
         if (best_hw->vram_budget_mib > 0) {
@@ -2641,6 +2868,8 @@ ValinorVramEstimate ValinorLauncherCore::compute_classic_vram_estimate_locked() 
     }
     est.gpu_total_mib   = gpu_total;
     est.budget_vram_mib = gpu_budget;
+    apply_usable_limit_locked(est);
+    gpu_budget = est.budget_vram_mib;
 
     int world = 1;
     if (current_plan_.active && current_plan_.use_tp && !current_plan_.same_gpu_tp) {
@@ -2711,43 +2940,25 @@ ValinorVramEstimate ValinorLauncherCore::compute_classic_vram_estimate_locked() 
     }
     est.weights_mib = weights_per_rank;
 
-    // KV cache estimate per rank (architecture-aware for hybrid DeltaNet/Mamba/MLA models)
-    const uint64_t ctx      = (uint64_t) std::max(512, cfg_.n_ctx);
-    const uint64_t n_layers = current_model_caps_.block_count > 0 ? (uint64_t) current_model_caps_.block_count : 32ULL;
-    const uint64_t n_embd   = current_model_caps_.embedding_length > 0 ? (uint64_t) current_model_caps_.embedding_length : 4096ULL;
-    const std::string arch_l = to_lower_copy(current_model_caps_.arch);
-    uint64_t kv_layers = n_layers;
-    uint64_t kv_dim    = std::clamp<uint64_t>(n_embd / 4ULL, 256ULL, 1024ULL);
-    if (arch_l == "qwen4exp") {
-        // Hybrid Gated-DeltaNet + periodic GQA attention (~1/4 layers hold KV cache, 2 KV heads x 256)
-        kv_layers = std::max<uint64_t>(1ULL, n_layers / 4ULL);
-        kv_dim    = 512ULL;
-    } else if (arch_l == "nemotron_h_moe" || arch_l == "nemotron_h") {
-        // Hybrid Mamba-2 + 6 NoPE GQA attention layers
-        kv_layers = std::min<uint64_t>(n_layers, 6ULL);
-        kv_dim    = 512ULL;
-    } else if (arch_l == "hy_v4_flash" || arch_l == "hy_v4") {
-        // Sparse MLA / SWA compressed latent KV
-        kv_layers = std::max<uint64_t>(1ULL, n_layers / 4ULL);
-        kv_dim    = 576ULL;
-    } else if (arch_l == "muse-glimmer" || arch_l == "muse_glimmer") {
-        kv_layers = n_layers;
-        kv_dim    = 1024ULL; // 8 KV heads x 128 head_dim
-    }
-    const double kv_bpe = kv_type_bytes_per_elem(cfg_.kv_type_k, /*is_k=*/true)
-                        + kv_type_bytes_per_elem(cfg_.kv_type_v, /*is_k=*/false);
-    const double kv_bytes_total = (double) ctx * (double) kv_layers * (double) kv_dim * kv_bpe;
-    uint64_t kv_mib = (uint64_t) std::llround(kv_bytes_total / (double) mib / (double) world);
-    if (current_plan_.kv_host_sparse && current_plan_.kv_host_sparse_mib > 0) {
-        const uint64_t off = (uint64_t) current_plan_.kv_host_sparse_mib / (uint64_t) world;
-        kv_mib = kv_mib > off ? (kv_mib - off) : 0;
-        est.kv_host_sparse = true;
-    } else if (cfg_.kv_host_sparse == "on" && expert_mib == 0) {
-        // Dense model with explicit Host Sparse KV: KV pools reside in pinned host RAM (~1 MiB tables in VRAM)
-        kv_mib = std::min<uint64_t>(kv_mib, 1ULL);
-        est.kv_host_sparse = true;
-    }
-    est.kv_mib = kv_mib;
+    // KV cache estimate per rank (same measured figures as Autopilot, see common/valinor-kv-estimate.h)
+    ValinorKvQuery kq;
+    kq.arch             = current_model_caps_.arch;
+    kq.expert_count     = (uint32_t) current_model_caps_.expert_count;
+    kq.block_count      = (uint32_t) current_model_caps_.block_count;
+    kq.embedding_length = (uint32_t) current_model_caps_.embedding_length;
+    kq.n_ctx            = cfg_.n_ctx;
+    kq.world            = world;
+    kq.parallel         = std::max(1, cfg_.parallel);
+    kq.kv_type_k        = cfg_.kv_type_k;
+    kq.kv_type_v        = cfg_.kv_type_v;
+    kq.auto_v_is_q8     = current_plan_.active && current_plan_.set_kv_q8_q8;
+    kq.native_engine    = effective_engine_locked(cfg_) == "valinor-native";
+    kq.host_sparse      = current_plan_.kv_host_sparse && current_plan_.kv_host_sparse_mib > 0;
+    kq.host_all         = !kq.host_sparse && cfg_.kv_host_sparse == "on" && expert_mib == 0;
+    const ValinorKvEstimate kv = valinor_estimate_kv(kq);
+    est.kv_mib         = kv.vram_mib;
+    est.kv_host_mib    = kv.host_mib;
+    est.kv_host_sparse = kq.host_sparse || kq.host_all;
 
     // Scratch / compute buffer estimate
     const int ub = std::max(512, cfg_.n_ubatch);
@@ -2782,7 +2993,28 @@ ValinorVramEstimate ValinorLauncherCore::compute_classic_vram_estimate_locked() 
     return est;
 }
 
+bool ValinorLauncherCore::refresh_missing_files_locked() {
+    std::map<std::string, std::string> next;
+    const std::pair<const char *, const std::string *> files[] = {
+        { "model_path",  &cfg_.model_path },
+        { "draft_path",  &cfg_.draft_path },
+        { "vocab_path",  &cfg_.vocab_path },
+        { "mmproj_path", &cfg_.mmproj_path },
+    };
+    for (const auto & f : files) {
+        if (f.second->empty() || *f.second == "__model_default__") continue;
+        const std::string name = valinor_missing_model_part(*f.second);
+        if (!name.empty()) next[f.first] = name;
+    }
+    const bool changed = next != missing_files_;
+    missing_files_ = std::move(next);
+    return changed;
+}
+
 void ValinorLauncherCore::schedule_vram_estimate_locked() {
+    if (refresh_missing_files_locked()) {
+        vram_estimate_.fingerprint.clear();
+    }
     if (cfg_.model_path.empty()) {
         vram_estimate_ = ValinorVramEstimate{};
         vram_estimate_target_fp_.clear();
@@ -2795,8 +3027,18 @@ void ValinorLauncherCore::schedule_vram_estimate_locked() {
         return;
     }
 
+    // While the running server has the current settings, show what it was started with, not what would happen now.
+    showing_launched_estimate_ = server_running_.load() && launched_estimate_.available && !compute_diff_locked().requires_restart;
+    if (showing_launched_estimate_) {
+        vram_estimate_             = launched_estimate_;
+        vram_estimate_.fingerprint = fp;
+        vram_estimate_target_fp_   = fp;
+        ++vram_estimate_revision_;
+        return;
+    }
+
     const std::string eff = effective_engine_locked(cfg_);
-    if (eff != "valinor-native") {
+    if (eff != "valinor-native" || missing_files_.count("model_path")) {
         vram_estimate_             = compute_classic_vram_estimate_locked();
         vram_estimate_.fingerprint = fp;
         vram_estimate_.pending     = false;
@@ -2911,6 +3153,7 @@ void ValinorLauncherCore::vram_estimate_loop() {
         if (ok) {
             est.fingerprint = my_fp;
             est.pending     = false;
+            apply_usable_limit_locked(est);
             vram_estimate_  = std::move(est);
         } else {
             // Fallback cleanly to Classic math estimate so UI never sticks on "Updating…"
@@ -3704,9 +3947,12 @@ json ValinorLauncherCore::start_server() {
         if (cfg_.model_path.empty()) {
             return json { { "ok", false }, { "error", "Select a GGUF model before starting the server." } };
         }
+        schedule_vram_estimate_locked(); // looks for the files again, they may have come or gone since the last change
         std::error_code ec;
-        if (!fs::is_regular_file(fs::u8path(cfg_.model_path), ec)) {
-            return json { { "ok", false }, { "error", "Model file does not exist: " + cfg_.model_path } };
+        if (const auto gone = missing_files_.find("model_path"); gone != missing_files_.end()) {
+            return fs::is_regular_file(fs::u8path(cfg_.model_path), ec)
+                ? json { { "ok", false }, { "error", "A part of this model is missing: " + gone->second } }
+                : json { { "ok", false }, { "error", "Model file does not exist: " + cfg_.model_path } };
         }
 
         if (!sync_active_api_key_file_locked()) {
@@ -3727,6 +3973,7 @@ json ValinorLauncherCore::start_server() {
         active_model_loaded_ = false;
         active_loop_count_   = 1;
         ++launch_generation_;
+        launched_estimate_ = vram_estimate_.pending ? ValinorVramEstimate{} : vram_estimate_;
         launched_api_keys_fingerprint_ = api_keys_fingerprint_locked();
         launched_internal_api_key_.clear();
         if (is_api_auth_active_locked()) {
@@ -5346,8 +5593,12 @@ json ValinorLauncherCore::rescan_local_models() {
         local_files_ = std::move(scanned);
         models_scanning_ = false;
         models_revision_++;
-        if (!cfg_.model_path.empty() && !vram_estimate_.pending && vram_estimate_.weights_mib == 0) {
-            vram_estimate_.fingerprint.clear();
+        if (!cfg_.model_path.empty() && !current_model_caps_.probed) {
+            current_model_caps_ = valinor_inspect_gguf_file(cfg_.model_path); // the file may be back
+            if (current_model_caps_.probed) recompute_plan_locked(false);
+        }
+        if (!cfg_.model_path.empty() && !vram_estimate_.pending) {
+            if (vram_estimate_.weights_mib == 0) vram_estimate_.fingerprint.clear();
             schedule_vram_estimate_locked();
         }
     }
@@ -5484,6 +5735,9 @@ static json model_caps_to_json(const ValinorModelCaps & c) {
         { "arch",                        c.arch },
         { "model_name",                  c.model_name },
         { "family_label",                c.family_label },
+        { "type_name",                   c.type_name },
+        { "quant_label",                 c.quant_label },
+        { "quant_detail",                c.quant_detail },
         { "kind",                        c.kind },
         { "block_count",                 c.block_count },
         { "embedding_length",            c.embedding_length },
@@ -5594,6 +5848,7 @@ json ValinorLauncherCore::get_full_state_json_unlocked() const {
         } },
         { "config",         launcher_config_to_json(cfg_) },
         { "model_caps",     model_caps_to_json(current_model_caps_) },
+        { "missing_files",  json(missing_files_) },
         { "default_vocab_path", (!cfg_.draft_path.empty() && cfg_.draft_path != "__model_default__")
                                 ? discover_default_draft_vocab(current_plan_, cfg_.model_path, cfg_.draft_path) : "" },
         { "active_profile", active_profile_ },
@@ -5628,6 +5883,7 @@ json ValinorLauncherCore::get_telemetry_json() {
             { "name",           g.name },
             { "vram_used_mib",  g.vram_used_mib },
             { "vram_total_mib", g.vram_total_mib },
+            { "other_vram_mib", g.other_vram_mib },
             { "vram_pct",       g.vram_pct },
             { "gpu_util_pct",   g.gpu_util_pct },
             { "is_discrete",    g.is_discrete },
@@ -5655,6 +5911,9 @@ json ValinorLauncherCore::get_telemetry_json() {
             { "elapsed_ms",      elapsed_ms },
             { "has_vision",      ar.has_vision },
             { "vision_images",   ar.vision_images },
+            { "client_ip",       ar.client_ip },
+            { "client_name",     ar.client_name },
+            { "api_key_name",    ar.api_key_name },
         });
     }
 
@@ -5672,6 +5931,9 @@ json ValinorLauncherCore::get_telemetry_json() {
             { "draft_mean_len", r.draft_mean_len },
             { "has_vision",     r.has_vision },
             { "vision_images",  r.vision_images },
+            { "client_ip",      r.client_ip },
+            { "client_name",    r.client_name },
+            { "api_key_name",   r.api_key_name },
         });
     }
 

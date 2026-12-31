@@ -1377,6 +1377,10 @@ std::string format_prometheus_metrics(const ServerMetricsSnapshot& m) {
     return oss.str();
 }
 
+nlohmann::json api_key_name_json(const std::string& name) {
+    return (name.empty() || name == "anonymous") ? nlohmann::json(nullptr) : nlohmann::json(name);
+}
+
 nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
     nlohmann::json slots_arr        = nlohmann::json::array();
     nlohmann::json active_slots_arr = nlohmann::json::array();
@@ -1435,6 +1439,7 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
                 {"via",                   s.client_via.empty() ? nlohmann::json(nullptr) : nlohmann::json(s.client_via)},
                 {"site",                  s.client_site.empty() ? nlohmann::json(nullptr) : nlohmann::json(s.client_site)},
                 {"country",               s.client_country.empty() ? nlohmann::json(nullptr) : nlohmann::json(s.client_country)},
+                {"api_key_name",          api_key_name_json(s.api_key_name)},
             });
         }
     }

@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en" data-look="day">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Valinor Launcher</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<script>try{var t=localStorage.getItem('valinor-theme');if(t==='night'||(t==='system'&&matchMedia('(prefers-color-scheme: dark)').matches))document.documentElement.dataset.look='night';}catch(e){}</script>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body data-view="home" data-mode="boot">
+
+<header class="top">
+  <div class="wrap top-in">
+    <span class="mark" aria-label="Valinor Launcher">
+      <svg viewBox="8 8 48 48" aria-hidden="true"><path d="M32 10 L35.8 25.5 L48 16 L38.5 28.2 L54 32 L38.5 35.8 L48 48 L35.8 38.5 L32 54 L28.2 38.5 L16 48 L25.5 35.8 L10 32 L25.5 28.2 L16 16 L28.2 25.5 Z"/><circle cx="32" cy="32" r="3.4"/></svg>
+      <b>Valinor</b>
+    </span>
+    <nav id="nav" aria-label="Main">
+      <button type="button" data-go="home">Home</button>
+      <button type="button" data-go="tuning">Tuning</button>
+      <button type="button" data-go="requests">Requests</button>
+      <button type="button" data-go="log">Log</button>
+      <button type="button" data-go="preferences">Preferences<span class="nav-dot" id="update-dot" hidden title="Update available"></span></button>
+    </nav>
+    <div class="run">
+      <span class="status" id="status" role="status" tabindex="-1"><i></i><span id="status-text">Connecting</span></span>
+      <button type="button" class="btn" id="btn-chat" hidden>Open chat</button>
+      <button type="button" class="btn" id="btn-run" hidden>Stop</button>
+    </div>
+  </div>
+</header>
+
+<div class="strip" id="strip-update" hidden>
+  <div class="wrap strip-in">
+    <span id="strip-update-text"></span>
+    <span class="strip-act">
+      <button type="button" class="btn gold sm" id="btn-strip-update">Update and restart</button>
+      <button type="button" class="link" id="btn-strip-later">Later</button>
+    </span>
+    <span class="strip-prog" id="strip-prog" hidden><i></i></span>
+  </div>
+</div>
+
+<main>
+
+<!-- ============================================================ HOME -->
+<section class="view" id="view-home" aria-label="Home">
+  <div class="sky">
+    <div class="wrap">
+      <div class="setup-line" data-for="stopped error loading live stopping">
+        <button type="button" class="link chev" id="btn-setups" aria-haspopup="dialog" aria-expanded="false">Saved setups</button>
+        <label class="sw" id="home-autopilot"><span>Autopilot</span><input type="checkbox" role="switch" data-cfg="autopilot"></label>
+      </div>
+      <h1 class="sentence" id="sentence"></h1>
+
+      <div class="stage">
+        <!-- Running -->
+        <div class="st st-live" data-for="live">
+          <div class="speed">
+            <div class="hero"><span id="hero-num">–</span><small>tokens/s</small></div>
+            <p class="hero-sub" id="hero-sub">No replies yet</p>
+            <dl class="mini">
+              <div><dt>Prefill</dt><dd id="mini-pp">–</dd></div>
+              <div id="row-draft"><dt>Drafts accepted</dt><dd id="mini-draft">–</dd></div>
+              <div id="row-moe"><dt>Expert cache hits</dt><dd id="mini-moe">–</dd></div>
+            </dl>
+          </div>
+          <div class="chart" id="chart-home"></div>
+        </div>
+
+        <!-- Stopped -->
+        <div class="st st-stop" data-for="stopped stopping">
+          <div class="verdict">
+            <p class="big" id="fit-title">–</p>
+            <p class="sub" id="fit-sub"></p>
+            <div class="fixes" id="fit-fixes"></div>
+          </div>
+          <button type="button" class="btn gold xl" id="btn-start">Start</button>
+        </div>
+
+        <!-- Loading -->
+        <div class="st st-load" data-for="loading">
+          <div class="speed">
+            <div class="hero"><span id="load-num">0.0</span><small>GiB</small></div>
+            <p class="hero-sub" id="load-sub">in GPU memory</p>
+          </div>
+          <div class="tail" id="tail-load" aria-hidden="true"></div>
+        </div>
+
+        <!-- Error -->
+        <div class="st st-err" data-for="error">
+          <div class="verdict">
+            <p class="big" id="err-title">The server stopped</p>
+            <p class="sub" id="err-sub"></p>
+            <div class="fixes" id="err-fixes"></div>
+          </div>
+          <button type="button" class="btn gold xl" id="btn-retry">Try again</button>
+        </div>
+
+        <!-- ROCm missing -->
+        <div class="st st-rocm" data-for="rocm">
+          <div class="verdict">
+            <p class="sub lead" id="rocm-text"></p>
+            <div class="acts" id="rocm-acts">
+              <button type="button" class="btn gold lg" id="btn-rocm-auto">Download ROCm 10.2</button>
+              <button type="button" class="btn lg" data-act="rocm-browse">Choose a folder…</button>
+              <button type="button" class="btn lg" data-act="rocm-recheck">Check again</button>
+              <button type="button" class="link" data-act="rocm-guide">Install guide</button>
+            </div>
+            <div id="rocm-prog" hidden>
+              <div class="hero"><span id="rocm-pct">0</span><small>%</small></div>
+              <p class="hero-sub" id="rocm-prog-text"></p>
+            </div>
+          </div>
+        </div>
+
+        <!-- First run -->
+        <div class="st st-first" data-for="first">
+          <div class="verdict">
+            <p class="sub lead" id="first-sub"></p>
+            <div class="acts">
+              <button type="button" class="btn" data-browse="model_path">Browse for a file…</button>
+              <button type="button" class="btn" data-act="add-folder">Add a folder…</button>
+              <button type="button" class="btn" data-act="rescan">Rescan</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="band" id="band-home"></div>
+  </div>
+
+  <div class="ground">
+    <div class="wrap">
+      <div class="legend" id="legend-home" data-for="stopped stopping"></div>
+
+      <section class="block" data-for="first" aria-label="Models">
+        <div class="files" id="first-list"></div>
+      </section>
+
+      <section class="block" data-for="error">
+        <header class="block-h"><h2>End of the log</h2><button type="button" class="link" data-go="log">Open full log</button></header>
+        <pre class="logtail" id="tail-err"></pre>
+      </section>
+
+      <section class="block" data-for="stopped stopping" id="block-setups">
+        <header class="block-h"><h2>Saved setups</h2></header>
+        <div class="setups" id="setups-home"></div>
+      </section>
+
+      <section class="block" data-for="live loading stopped stopping error rocm" aria-label="Hardware">
+        <div class="hw" id="hw"></div>
+        <p class="wear" id="wear" hidden></p>
+      </section>
+
+      <section class="block" data-for="live">
+        <header class="block-h"><h2>Latest requests</h2><button type="button" class="link" data-go="requests" id="req-more">See all</button></header>
+        <table class="reqs"><thead></thead><tbody id="req-live-home"></tbody><tbody id="req-done-home"></tbody></table>
+      </section>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ TUNING -->
+<section class="view" id="view-tuning" aria-label="Tuning" hidden>
+  <div class="sky sub sticky">
+    <div class="wrap fitline">
+      <p class="fit-one"><b id="fit2-title">–</b> <span id="fit2-sub"></span></p>
+      <p class="fit-parts" id="fit2-parts"></p>
+    </div>
+    <div class="band" id="band-tuning"></div>
+  </div>
+  <div class="ground">
+    <div class="wrap tune">
+      <aside class="side" id="tune-side">
+        <input type="search" id="tune-find" placeholder="Find a setting" aria-label="Find a setting" autocomplete="off" spellcheck="false">
+        <nav id="tune-nav" aria-label="Setting groups"></nav>
+      </aside>
+      <div class="fields" id="tune-fields"></div>
+      <aside class="note" id="tune-note" aria-live="off"></aside>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ REQUESTS -->
+<section class="view" id="view-requests" aria-label="Requests" hidden>
+  <div class="sky sub">
+    <div class="wrap"><div class="chart tall" id="chart-req"></div></div>
+  </div>
+  <div class="ground">
+    <div class="wrap">
+      <p class="empty" id="req-empty" hidden>No requests yet. They show up here as soon as something talks to the server.</p>
+      <table class="reqs" id="req-table"><thead></thead><tbody id="req-live-all"></tbody><tbody id="req-done-all"></tbody></table>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ LOG -->
+<section class="view" id="view-log" aria-label="Log" hidden>
+  <div class="sky sub">
+    <div class="wrap logbar">
+      <h1 class="h1">Server log</h1>
+      <span class="muted" id="log-count">0 lines</span>
+      <span class="grow"></span>
+      <label class="sw"><span>Follow new lines</span><input type="checkbox" role="switch" id="chk-autoscroll" checked></label>
+      <button type="button" class="btn sm" id="btn-log-copy">Copy</button>
+      <button type="button" class="btn sm" id="btn-log-clear">Clear</button>
+    </div>
+  </div>
+  <div class="ground"><div class="log" id="log" tabindex="0" role="log" aria-label="Server output"></div></div>
+</section>
+
+<!-- ============================================================ PREFERENCES -->
+<section class="view" id="view-preferences" aria-label="Preferences" hidden>
+  <div class="sky sub">
+    <div class="wrap"><h1 class="h1" id="pref-title">Look</h1><p class="sub" id="pref-sub"></p></div>
+  </div>
+  <div class="ground">
+    <div class="wrap prefs">
+      <aside class="side">
+        <nav id="pref-nav" aria-label="Preference groups">
+          <button type="button" data-pref="look">Look</button>
+          <button type="button" data-pref="folders">Model folders</button>
+          <button type="button" data-pref="keys">API keys</button>
+          <button type="button" data-pref="updates">Updates</button>
+          <button type="button" data-pref="rocm">ROCm</button>
+          <button type="button" data-pref="engine">Engine and reload</button>
+        </nav>
+      </aside>
+      <div class="pane">
+
+        <div data-pane="look">
+          <div class="looks" id="looks" role="radiogroup" aria-label="Look"></div>
+        </div>
+
+        <div data-pane="folders" hidden>
+          <ul class="rows" id="scan-list"></ul>
+          <form class="inline" id="form-folder">
+            <input type="text" id="new-folder" class="mono" placeholder="Folder that holds .gguf files" aria-label="New folder" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn" id="btn-folder-browse">Browse…</button>
+            <button type="submit" class="btn">Add</button>
+          </form>
+          <p class="help">Subfolders are searched four levels deep. A model split into several files shows up once.</p>
+          <p class="acts"><button type="button" class="btn" data-act="rescan">Rescan now</button><span class="muted" id="scan-count"></span></p>
+        </div>
+
+        <div data-pane="keys" hidden>
+          <label class="sw wide"><span><b>Require an API key</b><small id="ak-state"></small></span><input type="checkbox" role="switch" id="ak-require"></label>
+          <ul class="rows keys" id="ak-list"></ul>
+          <label class="check" id="ak-show-wrap"><input type="checkbox" id="ak-show"><span>Show full keys</span></label>
+          <form id="ak-form" class="ak-form" novalidate>
+            <h2>Add a key</h2>
+            <div class="ak-grid">
+              <label><span>Name</span><input type="text" id="ak-name" maxlength="120" placeholder="Who or what will use it" autocomplete="off"></label>
+              <label><span>Key</span><input type="text" id="ak-key" class="mono" autocomplete="off" spellcheck="false"></label>
+            </div>
+            <p class="acts"><button type="submit" class="btn">Add and copy</button><button type="button" class="link" id="ak-generate">Generate another</button></p>
+          </form>
+          <p class="help">Keys are passed to the server in a file, so they never show up in the command line or the log. Changes work right away, without a restart.</p>
+        </div>
+
+        <div data-pane="updates" hidden>
+          <p class="state-line" id="upd-state"></p>
+          <div class="prog" id="upd-prog" hidden><i></i></div>
+          <p class="acts">
+            <button type="button" class="btn gold" id="btn-upd-apply" hidden>Update and restart</button>
+            <button type="button" class="btn" id="btn-upd-check">Check for updates</button>
+            <button type="button" class="link" id="btn-upd-back">Go back to the previous version</button>
+          </p>
+          <dl class="facts"><div><dt>Installed build</dt><dd class="mono" id="upd-build"></dd></div></dl>
+          <label class="sw wide"><span><b>Check when the launcher starts</b></span><input type="checkbox" role="switch" id="upd-auto"></label>
+          <label class="stack"><span>GitHub repository</span><input type="text" id="upd-repo" class="mono" autocomplete="off" spellcheck="false"></label>
+        </div>
+
+        <div data-pane="rocm" hidden>
+          <p class="state-line" id="rocm2-state"></p>
+          <div class="prog" id="rocm2-prog" hidden><i></i></div>
+          <label class="stack"><span>ROCm folder</span>
+            <span class="inline"><input type="text" id="rocm-dir" class="mono" placeholder="Found automatically" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn" id="btn-rocm2-browse">Browse…</button>
+            <button type="button" class="btn" id="btn-rocm2-use">Use this folder</button></span>
+          </label>
+          <p class="acts">
+            <button type="button" class="btn" id="btn-rocm2-auto">Download ROCm 10.2</button>
+            <button type="button" class="btn" data-act="rocm-recheck">Check again</button>
+            <button type="button" class="link" data-act="rocm-guide">Install guide</button>
+          </p>
+        </div>
+
+        <div data-pane="engine" hidden>
+          <div id="pref-engine"></div>
+          <label class="sw wide"><span><b>Hot reload</b><small>Apply sampling, thinking and kernel changes to a running server without loading the model again. Starts the server with VALINOR_DEV_RECONFIGURE=1.</small></span><input type="checkbox" role="switch" id="set-hot"></label>
+          <div id="wrap-memd" hidden>
+            <label class="sw wide"><span><b>Keep the model in RAM with valinor-memd</b><small>The model stays in memory between restarts, so it is not read from the SSD again.</small></span><input type="checkbox" role="switch" id="set-memd"></label>
+            <label class="stack"><span>valinor-memd socket</span><input type="text" id="set-memd-sock" class="mono" autocomplete="off" spellcheck="false"></label>
+          </div>
+        </div>
+
+        <p class="help foot" id="pref-foot"></p>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+
+<!-- Pending edits, visible on every page -->
+<div class="pending" id="pending" role="region" aria-label="Changes not applied yet" hidden>
+  <div class="wrap pending-in">
+    <p id="pending-text"></p>
+    <button type="button" class="btn gold" id="btn-apply">Apply now</button>
+  </div>
+</div>
+
+<!-- One popover, filled by whichever word was clicked -->
+<div class="pop" id="pop" role="dialog" hidden></div>
+
+<dialog id="dlg" class="dlg" aria-labelledby="dlg-title">
+  <form method="dialog">
+    <h2 id="dlg-title"></h2>
+    <p id="dlg-text"></p>
+    <p class="acts"><button type="submit" value="no" class="btn" autofocus>Cancel</button><button type="submit" value="yes" class="btn danger" id="dlg-yes">Delete</button></p>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script src="/tooltips.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

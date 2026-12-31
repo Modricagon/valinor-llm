@@ -6,6 +6,47 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-31 — New Launcher UI
+
+- **What changed (`tools/valinor-launcher/web/{index.html,style.css,app.js}`):** The launcher has a new UI. A memory panel draws every GPU to scale with the parts of the model inside it, and says before loading whether the settings fit. Next to it are five pages: Overview, Tuning (all settings, replacing the Advanced popup), Requests, Log, and Settings (replacing the Settings popup).
+- **New controls:** discard pending changes, a context slider that ends at the model's own limit, server port and access from other devices, a collapsible memory panel, and a "From" column in the request log.
+- **Default change:** the look follows the system. The six earlier themes are replaced by one light and one dark look, and a saved earlier theme counts as "follow the system".
+- **Detected model names (`tools/valinor-launcher/gguf-scanner.cpp`):** the title shows what the file is, not what it is called. The type and size come from the GGUF identity fields (`general.basename`, `general.name`, `general.size_label`), or from the architecture and the counted weights when those are missing or a hash. The quant is measured on the tensors of all parts: the type that at least 70% of the layer weights use, the declared type plus "mix" when it matches the most common one, or the average bits per weight. `model_caps` gains `type_name`, `quant_label` and `quant_detail`.
+- **The VRAM limit follows other apps:** the limit, the "fits" verdict and Autopilot's plan are made again within about a second when other apps take or free VRAM (4 seconds apart while one is still loading, and for Native). Before, that only happened when a setting changed. The limit is the card's size minus what other apps use. The budget Windows reports is only used for the part it always reserves, because it was seen jumping between 15.1 and 3.1 GiB at constant use.
+- **Our own server is not another app:** its VRAM is read per process on Windows. Changes made while it runs are judged by what is free once it has stopped, and a loaded model keeps the estimate it was started with. On Linux, other apps' use is held at its last value from before the start while a server runs. `vram_estimate` gains `idle_budget_mib` and `other_vram_mib`, and each GPU in telemetry gains `other_vram_mib`.
+- **Missing model files:** when the model file, or any part of a split model, is not on disk, the launcher now says so and gives no memory estimate. Before, it guessed a context size with no weights and could report "Fits". Links whose target is gone count as missing, so this covers cleaned-up Hugging Face caches. The state API gains `missing_files` (setting name to file name), and starting a split model with a missing part is refused with the part's name.
+- **Unchanged:** every launcher setting, API route, profile and saved file works as before.
+- **UI mock (`tools/valinor-launcher/web-mock/`):** a fake backend for working on the UI in a browser without building. It serves the same `web/` files as the binary and is not part of it.
+
+---
+
+## 2026-12-30 — Launcher Classic VRAM Estimate Uses Autopilot's Measured KV Cache Sizes
+
+- **What was wrong (`tools/valinor-launcher/launcher-core.cpp`):** The Classic pre-load estimate kept its own KV cache formula, which disagreed with the sizes Autopilot plans with. `muse-glimmer` was charged for 52 full-length layers with 8 KV heads (the model has 13 full-length layers with 2 heads, plus 39 sliding-window layers of 2,048 tokens), and `nemochonk` fell through to the generic formula. Long contexts that fit were reported as `Exceeds Local VRAM`. `qwen4exp` was too low, because its indexer and recurrent state were left out.
+- **Fix:** Both now use `valinor_kv_rank_mib()` in the new header-only `common/valinor-kv-estimate.h` (header-only because the Windows launcher must be able to estimate before `llama-common.dll` can load). Autopilot's own plans are unchanged.
+
+  | KV cache per GPU, `q8_0` / `q4_0`, 262,144 tokens | 1 GPU before | 1 GPU after | 2 GPUs before | 2 GPUs after |
+  |---|---:|---:|---:|---:|
+  | Muse-Glimmer-1.5-30B | 21.94 GiB | 1.49 GiB | 10.97 GiB | 0.77 GiB |
+  | NemoChonk-Nano-95B | 12.66 GiB | 1.11 GiB | 6.33 GiB | 1.11 GiB |
+  | Nemotron-Labs-Cascade-3-30B | 1.27 GiB | 0.35 GiB | 0.63 GiB | 0.18 GiB |
+  | Qwen4-35B-A3B | 2.11 GiB | 2.76 GiB | 1.05 GiB | 1.74 GiB |
+
+- **KV types:** `q4_0` is now sized as ggml `Q4_0` (18 bytes per 32 values), `q6` counts as `q8_0` on Classic, which is what it falls back to, and `auto` follows Autopilot when it picks `q8_0 / q8_0`. `--parallel` is included.
+- **API:** `vram_estimate` gains `kv_host_mib`, the KV cache kept in system RAM across all GPUs (`0` when there is none, or when the estimate comes from the Native dry run, which does not report it).
+- Other architectures still use the generic formula, and the Native dry-run estimate is unchanged.
+
+---
+
+## 2026-12-30 — Request Log Shows Who Sent Each Request (API Key Name or IP)
+
+- **Servers:** `/api/requests` and the `active_slots` in `/api/snapshot` gain `api_key_name` on both engines (`null` when no key was required). Only the name is recorded, never the key or anything derived from it. It is also kept in the saved request history.
+- **Where the name comes from:** the comment line directly above a key in `--api-key-file`, which `valinor-launcher` already writes. Native already read it; Classic (`tools/server/server-http.cpp`) now does too, by the same rule. Renaming a key applies to new requests without a restart. Keys given with `--api-key` have no name on Classic.
+- **Launcher:** telemetry passes on `client_ip`, `client_name` and `api_key_name` for active and recent requests. Classic's request list is still read from its log, which does not name the sender, so the launcher now also asks `/api/requests` after a request finishes and matches the rows by server process and task id.
+- **Note:** anyone holding a valid key can read these names through the Monitor page or API, as they already could the addresses.
+
+---
+
 ## 2026-12-30 — Valinor Native Developer Preview (`Muse-Glimmer 30B`, 33-Quant Matrix, RDNA 4 Native FP8 WMMA, Smart Disk KV & Launcher/Monitor Upgrades) (`v1.2.0`)
 
 - **Clean-Room Valinor Native Engine (`/valinor/`, Developer Preview — Opt-In in Launcher & `VALINOR_ENGINE=native`):**

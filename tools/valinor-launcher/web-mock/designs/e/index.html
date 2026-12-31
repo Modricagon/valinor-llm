@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Valinor Launcher</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<script>try{var t=localStorage.getItem('valinor-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}</script>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body data-view="run">
+
+<!-- State strip: its fill is the server state -->
+<header id="strip" data-s="off">
+  <svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><path d="M32 4l5 21 16-14-12 17 21 4-21 4 12 17-16-14-5 21-5-21-16 14 12-17L2 32l21-4L11 11l16 14z"/></svg>
+  <strong id="st-word" role="status">Stopped</strong>
+  <span id="st-model" class="cut"></span>
+  <span id="st-sub"></span>
+  <div class="acts">
+    <button type="button" id="b-apply" class="mark-btn" hidden></button>
+    <button type="button" id="b-chat">Open chat</button>
+    <button type="button" id="b-run" class="go">Start</button>
+    <button type="button" id="b-setup" aria-pressed="false">Settings</button>
+  </div>
+</header>
+
+<!-- One line for the plan, or for whatever needs saying -->
+<div id="msg">
+  <span id="msg-text" class="cut"></span>
+  <span id="msg-side"></span>
+  <button type="button" id="b-undo" class="t" hidden>Undo changes</button>
+  <button type="button" id="b-upd-line" class="t" hidden></button>
+  <button type="button" id="b-upd-later" class="t" hidden>Later</button>
+</div>
+
+<!-- SHEET 1: run -->
+<main id="run">
+
+  <section id="cfg" aria-label="What runs, and its settings">
+    <div id="files">
+      <div class="f" data-tip="profile">
+        <label for="prof-sel">Profile</label>
+        <span class="fv" id="prof-view"><select id="prof-sel"></select></span>
+        <span class="fv" id="prof-edit" hidden><input id="prof-name" type="text" maxlength="80" placeholder="Name for this profile" aria-label="Profile name" autocomplete="off" spellcheck="false"></span>
+        <span class="facts">
+          <button type="button" class="t" id="prof-save">Save</button>
+          <button type="button" class="t" id="prof-as">Save as</button>
+          <button type="button" class="t" id="prof-del">Delete</button>
+          <button type="button" class="t" id="prof-reset" title="Reset every setting to safe defaults">Defaults</button>
+        </span>
+      </div>
+      <div class="f" data-tip="model_path" data-f="model_path"></div>
+      <div class="f" data-tip="draft_path" data-f="draft_path"></div>
+      <div class="f" data-tip="vocab_path" data-f="vocab_path"></div>
+      <div class="f" data-tip="mmproj_path" data-f="mmproj_path"></div>
+    </div>
+
+    <div id="est" data-tip="vram_estimate">
+      <div class="f"><b>VRAM estimate</b><span id="est-num"></span><b id="est-word"></b></div>
+      <div id="est-bar" role="img"></div>
+      <div id="est-parts"></div>
+    </div>
+
+    <p id="key"><b>Bold</b> is an exact value, <span>grey</span> is left on automatic.</p>
+    <div id="sheet" tabindex="-1">
+      <div id="colA"></div>
+      <div id="colB"></div>
+    </div>
+  </section>
+
+  <!-- First run: no model chosen -->
+  <section id="pick" hidden aria-labelledby="pick-h">
+    <h1 id="pick-h">Choose a model to run</h1>
+    <p id="pick-sub"></p>
+    <div id="pick-list"></div>
+    <div class="pick-acts">
+      <button type="button" class="b" id="pick-browse">Choose a file…</button>
+      <button type="button" class="b" id="pick-rescan">Scan again</button>
+    </div>
+    <div class="h"><h2>Folders searched</h2></div>
+    <div class="dirs"></div>
+    <div class="pick-acts"><button type="button" class="b" id="pick-add">Add a folder…</button></div>
+  </section>
+
+  <section id="live" aria-label="Speed and hardware">
+    <div id="head">
+      <div id="h-num">
+        <div class="h"><h2>Decode</h2><span id="sky-note"></span></div>
+        <div id="big"><b id="tg">—</b><span id="tg-sub"></span></div>
+        <div id="sky"><svg id="sky-svg" role="img" aria-label="Decode speed of recent requests" preserveAspectRatio="none"></svg><span id="sky-med"></span></div>
+        <div id="trio">
+          <div><b id="pp">—</b><span id="pp-sub" class="fit"></span></div>
+          <div><b id="da">—</b><span id="da-sub" class="fit"></span></div>
+          <div><b id="moe">—</b><span id="moe-sub" class="fit"></span></div>
+        </div>
+      </div>
+      <div id="h-msg" hidden>
+        <h1 id="hm-t"></h1>
+        <p id="hm-p"></p>
+        <div id="hm-bar" class="bar" hidden><i></i></div>
+        <dl id="hm-l"></dl>
+        <div id="hm-a"></div>
+      </div>
+    </div>
+    <div id="hw">
+      <div class="h"><h2>Hardware</h2><span id="hw-note">last 90 seconds</span></div>
+      <div id="hw-rows"></div>
+      <div id="arena" class="fit"></div>
+      <div id="wear" hidden></div>
+    </div>
+  </section>
+
+  <section id="req" aria-label="Requests">
+    <div class="h"><h2>Requests</h2><span id="req-note"></span></div>
+    <div id="req-wrap" tabindex="0">
+      <table>
+        <colgroup><col style="width:21%"><col style="width:11%"><col style="width:15%"><col style="width:12%"><col style="width:17%"><col style="width:14%"><col style="width:10%"></colgroup>
+        <thead><tr><th>Time</th><th>Prompt</th><th>Prefill t/s</th><th>Output</th><th>Decode t/s</th><th>Draft</th><th>Total</th></tr></thead>
+        <tbody id="req-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="log" aria-label="Server output">
+    <div class="h">
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" id="tab-log" aria-selected="true" aria-controls="log-pane">Log</button>
+        <button type="button" role="tab" id="tab-cli" aria-selected="false" aria-controls="cli-pane">Command line</button>
+      </div>
+      <span id="log-note"></span>
+      <label id="follow-l"><input type="checkbox" id="follow" checked> Follow</label>
+      <button type="button" class="t" id="log-copy">Copy</button>
+      <button type="button" class="t" id="log-clear">Clear</button>
+      <button type="button" class="t" id="log-size" aria-expanded="false">Expand</button>
+    </div>
+    <div id="log-pane" role="tabpanel" aria-labelledby="tab-log" tabindex="0"></div>
+    <div id="cli-pane" role="tabpanel" aria-labelledby="tab-cli" tabindex="0" hidden></div>
+    <div id="help" aria-hidden="true"></div>
+  </section>
+</main>
+
+<!-- SHEET 2: settings -->
+<main id="setup" hidden>
+  <div class="scol">
+    <section>
+      <div class="h"><h2>Look</h2></div>
+      <div id="looks" role="radiogroup" aria-label="Look"></div>
+    </section>
+
+    <section>
+      <div class="h"><h2>Model folders</h2><button type="button" class="t" id="dir-rescan">Scan again</button></div>
+      <div class="dirs"></div>
+      <form class="line" id="dir-form">
+        <input type="text" class="box m" id="dir-new" placeholder="Folder that holds .gguf files" aria-label="New model folder" spellcheck="false" autocomplete="off">
+        <button type="button" class="b" id="dir-browse">Browse…</button>
+        <button type="submit" class="b">Add</button>
+      </form>
+      <p class="n">Searched four levels deep. Models split into parts count as one.</p>
+    </section>
+
+    <section>
+      <div class="h"><h2>Engine</h2></div>
+      <div class="r" data-tip="engine_mode"><label for="set-engine">Runs on</label><select id="set-engine"><option value="classic">Classic (llama.cpp)</option><option value="native">Native (developer preview)</option></select></div>
+      <p class="n" id="set-engine-note"></p>
+      <label class="ck"><input type="checkbox" id="set-hot"> Allow changes to apply live, without a restart</label>
+      <div id="memd" hidden>
+        <label class="ck"><input type="checkbox" id="set-memd"> Keep the model in RAM between restarts (valinor-memd)</label>
+        <div class="r"><label for="set-sock">Socket</label><input type="text" class="m" id="set-sock" placeholder="/run/valinor-memd.sock" spellcheck="false"></div>
+      </div>
+    </section>
+
+    <section>
+      <div class="h"><h2>ROCm runtime</h2><b id="rocm-word"></b></div>
+      <p id="rocm-text" class="m"></p>
+      <form class="line" id="rocm-form">
+        <input type="text" class="box m" id="rocm-dir" placeholder="Found automatically. Type a folder to override." aria-label="ROCm folder" spellcheck="false" autocomplete="off">
+        <button type="button" class="b" id="rocm-browse">Browse…</button>
+        <button type="submit" class="b">Use</button>
+      </form>
+      <div class="line">
+        <button type="button" class="b" data-rocm="download">Download ROCm 10.2</button>
+        <button type="button" class="b" data-rocm="recheck">Check again</button>
+        <button type="button" class="b" data-rocm="guide">Install guide</button>
+      </div>
+      <div id="rocm-prog" hidden><div class="bar"><i></i></div><p class="n"></p></div>
+    </section>
+
+    <section>
+      <div class="h"><h2>Updates</h2><b id="upd-word"></b></div>
+      <div class="r"><span>Installed</span><span id="upd-cur" class="m"></span></div>
+      <div class="r"><label for="upd-repo">Repository</label><input type="text" class="m" id="upd-repo" spellcheck="false"></div>
+      <label class="ck"><input type="checkbox" id="upd-auto"> Check when the launcher starts</label>
+      <p id="upd-text"></p>
+      <div id="upd-prog" hidden><div class="bar"><i></i></div></div>
+      <div class="line">
+        <button type="button" class="b" id="upd-check">Check now</button>
+        <button type="button" class="b" id="upd-apply">Download and update</button>
+        <button type="button" class="b" id="upd-back">Go back to the previous version</button>
+      </div>
+    </section>
+  </div>
+
+  <div class="scol">
+    <section>
+      <div class="h"><h2>API keys</h2><b id="ak-word"></b></div>
+      <label class="ck" data-tip="api_keys_require"><input type="checkbox" id="ak-req"> Only answer requests that carry one of these keys</label>
+      <div id="ak-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>Key</th><th>Created</th><th></th></tr></thead>
+          <tbody id="ak-body"></tbody>
+        </table>
+      </div>
+      <label class="ck"><input type="checkbox" id="ak-show"> Show full keys</label>
+      <form id="ak-form" novalidate>
+        <div class="r" data-tip="api_keys_name"><label for="ak-name">New key for</label><input type="text" id="ak-name" maxlength="120" placeholder="Laptop, Cursor, Home Assistant…" autocomplete="off"></div>
+        <div class="r"><label for="ak-key">Key</label><input type="text" id="ak-key" class="m" spellcheck="false" autocomplete="off"></div>
+        <div class="line">
+          <button type="submit" class="b">Add and copy</button>
+          <button type="button" class="b" id="ak-gen">Generate another</button>
+        </div>
+      </form>
+      <p class="n">Changes reach a running server at once. Keys are passed in a file, so they never show up in the command line or the log.</p>
+    </section>
+    <section>
+      <div class="h"><h2>Where things are kept</h2></div>
+      <div class="r"><span>Configuration</span><span class="m cut" id="p-cfg"></span></div>
+      <div class="r"><span>Data</span><span class="m cut" id="p-data"></span></div>
+      <div class="r"><span>Program</span><span class="m cut" id="p-exe"></span></div>
+    </section>
+  </div>
+</main>
+
+<!-- File picker -->
+<div id="picker" hidden>
+  <div class="pk-top">
+    <input type="text" id="pk-q" role="combobox" aria-expanded="true" aria-controls="pk-list" aria-autocomplete="list" autocomplete="off" spellcheck="false">
+    <button type="button" class="t" id="pk-rescan">Scan again</button>
+    <button type="button" class="t" id="pk-browse">Choose a file…</button>
+  </div>
+  <div id="pk-list" role="listbox"></div>
+</div>
+
+<dialog id="ask" aria-labelledby="ask-t">
+  <form method="dialog">
+    <h1 id="ask-t"></h1>
+    <p id="ask-p"></p>
+    <div class="line">
+      <button class="b" value="no" autofocus>Cancel</button>
+      <button class="b danger" value="yes" id="ask-yes"></button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="/tooltips.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -6602,6 +6602,7 @@ TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & 
         r_cancel.t_end     = now_s - 5.0; // t_end < t_start guard + zero-timing cancel
         r_cancel.cancelled = true;
         r_cancel.client    = c_raw;
+        r_cancel.api_key_name = "anonymous"; // no key required => reported as null
         store.record_request(r_cancel);
 
         CompletedRequestRecord r_zeroms{};
@@ -6614,6 +6615,7 @@ TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & 
         r_zeroms.gen_n             = 10u;
         r_zeroms.gen_ms            = 0.0;
         r_zeroms.has_gen_timing    = true;
+        r_zeroms.api_key_name      = "Cursor IDE";
         store.record_request(r_zeroms);
 
         // Trigger retention prune via retention_days update (folds old_rec into rollup!), then test retention_days=0
@@ -6736,6 +6738,15 @@ TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & 
         // Requests, summary & stats across all range options
         const auto reqs_all = store.get_requests(10, -1.0);
         CHECK(reqs_all.size() == 5u);
+        const auto key_name_of = [](const nlohmann::json& rows, const std::string& task) {
+            for (const auto& row : rows) {
+                if (row["task"] == task) return row["api_key_name"];
+            }
+            return nlohmann::json("row not found");
+        };
+        CHECK(key_name_of(reqs_all, "req-zeroms") == "Cursor IDE");
+        CHECK(key_name_of(reqs_all, "req-cancel").is_null());
+        CHECK(key_name_of(reqs_all, "req-1").is_null());
         const auto reqs_cap = store.get_requests(2, -1.0);
         CHECK(reqs_cap.size() == 2u);
         const auto reqs_before = store.get_requests(10, now_s - 6.0);
@@ -6766,6 +6777,8 @@ TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & 
         rcfg_small.max_in_memory_requests = 3u;
         MonitorStore reloaded(rcfg_small);
         CHECK(reloaded.get_requests(10, -1.0).size() == 3u);
+        CHECK(key_name_of(reloaded.get_requests(10, -1.0), "req-zeroms") == "Cursor IDE");
+        CHECK(key_name_of(reloaded.get_requests(10, -1.0), "req-cancel").is_null());
         CHECK(reloaded.live_window_seconds() == 300u);
 
         {
@@ -6924,6 +6937,8 @@ TEST_CASE("Issue #3 Zone 1: Classic MonitorStore Persistence, Stats, Settings & 
         REQUIRE(rq != nullptr);
         CHECK(rq->status == 200);
         CHECK(nlohmann::json::parse(rq->body).size() == 1u);
+        CHECK(nlohmann::json::parse(rq->body)[0]["api_key_name"] == "admin");
+        CHECK(rq->body.find("sk-mon-key") == std::string::npos);
 
         auto sm = cli.Get("/api/summary", auth);
         REQUIRE(sm != nullptr);
@@ -8819,6 +8834,7 @@ TEST_CASE("User Manual Fix #1: Single-token (gen_n <= 1) requests suppress bogus
         CHECK(reqs_r->status == 200);
         const auto reqs_j = nlohmann::json::parse(reqs_r->body);
         REQUIRE(reqs_j.size() == 1u);
+        CHECK(reqs_j[0]["api_key_name"].is_null()); // server without keys
         CHECK(reqs_j[0]["gen_n"].get<uint32_t>() == 1u);
         CHECK(reqs_j[0]["gen_ms"].is_null());
         CHECK(reqs_j[0]["decode_tps"].is_null());

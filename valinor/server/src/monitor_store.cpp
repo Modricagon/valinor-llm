@@ -497,6 +497,7 @@ void MonitorStore::load_from_disk_locked() {
             r.client.via        = j_str(j, "via", {});
             r.client.site       = j_str(j, "site", {});
             r.client.country    = j_str(j, "country", {});
+            r.api_key_name      = j_str(j, "api_key_name", {});
             requests_.push_back(std::move(r));
             if (requests_.size() > cfg_.max_in_memory_requests) {
                 requests_.pop_front();
@@ -539,6 +540,7 @@ void MonitorStore::append_record_disk_locked(const CompletedRequestRecord& r) co
         {"via",               r.client.via},
         {"site",              r.client.site},
         {"country",           r.client.country},
+        {"api_key_name",      r.api_key_name},
     };
     f << line.dump() << '\n';
 }
@@ -807,6 +809,7 @@ nlohmann::json MonitorStore::record_to_json_locked(const CompletedRequestRecord&
         {"via",              r.client.via.empty() ? nlohmann::json(nullptr) : nlohmann::json(r.client.via)},
         {"site",             r.client.site.empty() ? nlohmann::json(nullptr) : nlohmann::json(r.client.site)},
         {"country",          r.client.country.empty() ? nlohmann::json(nullptr) : nlohmann::json(r.client.country)},
+        {"api_key_name",     api_key_name_json(r.api_key_name)},
         {"prefill_tps",      (r.has_prompt_timing && r.prompt_n > 0u && r.prompt_ms > 0.0)
                                  ? nlohmann::json(round_nd(static_cast<double>(r.prompt_n) * 1000.0 / r.prompt_ms, 1))
                                  : nlohmann::json(nullptr)},
