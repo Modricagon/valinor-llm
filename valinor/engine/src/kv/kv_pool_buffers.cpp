@@ -28,14 +28,18 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
     for (uint32_t l = 0u; l < config.n_layers; ++l) {
         const bool          is_swa  = config.is_layer_swa(l);
         const KvBackingMode backing = config.backing_for_layer(l);
-        const uint64_t      k_bytes = config.layer_k_pool_bytes(l);
-        const uint64_t      v_bytes = config.layer_v_pool_bytes(l);
+        const uint64_t      k_bytes     = config.layer_k_pool_bytes(l);
+        const uint64_t      v_bytes     = config.layer_v_pool_bytes(l);
+        const uint64_t      far_k_bytes = config.layer_far_k_pool_bytes(l);
+        const uint64_t      far_v_bytes = config.layer_far_v_pool_bytes(l);
 
-        auto& lp   = out.layers_[l];
-        lp.is_swa  = is_swa;
-        lp.backing = backing;
-        lp.k_bytes = k_bytes;
-        lp.v_bytes = v_bytes;
+        auto& lp       = out.layers_[l];
+        lp.is_swa      = is_swa;
+        lp.backing     = backing;
+        lp.k_bytes     = k_bytes;
+        lp.v_bytes     = v_bytes;
+        lp.far_k_bytes = far_k_bytes;
+        lp.far_v_bytes = far_v_bytes;
 
         if (backing == KvBackingMode::HostMappedSparse) {
             auto ks = arena.alloc_host_sparse_kv(k_bytes);
@@ -44,6 +48,16 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
             if (!vs.ok()) return vs.status();
             lp.k_pool_dev = ks.value().device_ptr;
             lp.v_pool_dev = vs.value().device_ptr;
+            if (far_k_bytes > 0u) {
+                auto fks = arena.alloc_host_sparse_kv(far_k_bytes);
+                if (!fks.ok()) return fks.status();
+                lp.far_k_pool_dev = fks.value().device_ptr;
+            }
+            if (far_v_bytes > 0u) {
+                auto fvs = arena.alloc_host_sparse_kv(far_v_bytes);
+                if (!fvs.ok()) return fvs.status();
+                lp.far_v_pool_dev = fvs.value().device_ptr;
+            }
         } else {
             auto ks = arena.alloc_state_kv(k_bytes);
             if (!ks.ok()) return ks.status();
@@ -51,6 +65,16 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
             if (!vs.ok()) return vs.status();
             lp.k_pool_dev = ks.value().ptr;
             lp.v_pool_dev = vs.value().ptr;
+            if (far_k_bytes > 0u) {
+                auto fks = arena.alloc_state_kv(far_k_bytes);
+                if (!fks.ok()) return fks.status();
+                lp.far_k_pool_dev = fks.value().ptr;
+            }
+            if (far_v_bytes > 0u) {
+                auto fvs = arena.alloc_state_kv(far_v_bytes);
+                if (!fvs.ok()) return fvs.status();
+                lp.far_v_pool_dev = fvs.value().ptr;
+            }
         }
     }
 

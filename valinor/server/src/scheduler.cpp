@@ -601,10 +601,12 @@ ServerScheduler::ServerScheduler(
     std::shared_ptr<void> initial_aux_owner,
     std::shared_ptr<engine::vision::MuseVisionEncoder> initial_vision_encoder,
     MonitorStore* monitor_store,
-    std::shared_ptr<engine::IModalityEncoder> initial_modality_encoder)
+    std::shared_ptr<engine::IModalityEncoder> initial_modality_encoder,
+    std::shared_ptr<engine::hooks::LoraHook> initial_lora_hook)
     : cfg_(std::move(cfg)),
       tokenizer_(std::move(tokenizer)),
       chat_template_(std::move(chat_template)),
+      lora_hook_(std::move(initial_lora_hook)),
       runner_(std::move(runner)),
       vision_encoder_(std::move(initial_vision_encoder)),
       modality_encoder_(vision_encoder_ ? std::static_pointer_cast<engine::IModalityEncoder>(vision_encoder_)
@@ -793,6 +795,7 @@ void ServerScheduler::sync_cached_model_state() {
         cached_mmproj_path_       = cfg_.mmproj_path;
         cached_loop_adapter_path_ = cfg_.loop_adapter_path;
         cached_vision_ref_        = vision_encoder_;
+        cached_lora_ids_          = lora_hook_ ? lora_hook_->registry().list_ids() : std::vector<std::string>{};
         cached_architecture_      = sp.architecture.empty() ? std::string("unknown") : sp.architecture;
         cached_max_ctx_           = sp.max_ctx;
         cached_world_size_        = runner_->world_size();
@@ -809,6 +812,7 @@ void ServerScheduler::sync_cached_model_state() {
         cached_mmproj_path_.clear();
         cached_loop_adapter_path_.clear();
         cached_vision_ref_.reset();
+        cached_lora_ids_.clear();
         cached_architecture_      = "none";
         cached_max_ctx_           = 0u;
         cached_world_size_        = 0u;
@@ -1903,6 +1907,37 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     }
 
     const auto& req = job.req;
+    if (!req.lora_adapters.empty()) {
+        if (!lora_hook_) {
+            (void)core::log_diag_warn(
+                "server",
+                "lora",
+                "Rejected request specifying LoRA adapter(s) because none are registered",
+                "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                    " requested_count=" + std::to_string(req.lora_adapters.size()),
+                "Start valinor-server with --lora <id=path[:scale]> or omit 'lora' from the request.");
+            push_event(
+                job.ch,
+                StreamEvent{StreamEvent::Kind::Error, {}, {},
+                            core::Status::Error(
+                                core::ErrorCode::InvalidArgument,
+                                "unknown LoRA adapter id '" + req.lora_adapters.front().adapter_id +
+                                    "' (no --lora adapters are loaded on this server)")},
+                true);
+            return false;
+        }
+        if (auto vst = lora_hook_->validate_active_adapters(req.lora_adapters); !vst.ok()) {
+            (void)core::log_diag_warn(
+                "server",
+                "lora",
+                "Rejected request with invalid or unknown LoRA adapter",
+                "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
+                    " error=" + vst.to_string(),
+                "Verify every requested LoRA adapter id was registered via --lora <id=path[:scale]>.");
+            push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, vst}, true);
+            return false;
+        }
+    }
     std::vector<int32_t> prompt_tokens;
     std::string          rendered_chat_prompt;
     if (req.is_chat) {
@@ -2246,7 +2281,8 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     const bool server_cache_on =
         (runtime_config_ != nullptr) ? rc.enable_prompt_cache : cfg_.enable_prompt_cache;
     slot.allow_prompt_cache =
-        server_cache_on && slot.req.cache_prompt && !slot.restored_loop && slot.slot_image_spans.empty();
+        server_cache_on && slot.req.cache_prompt && !slot.restored_loop &&
+        slot.slot_image_spans.empty() && slot.req.lora_adapters.empty();
     slot.pending_learned_prefix_tokens = 0u;
     slot.should_park_on_finish         = false;
     slot.stop_pending.clear();
@@ -2497,6 +2533,11 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     // Defense-in-depth (STAGE-C-HIGH-1): release any lingering lazy modality lease when
     // the drafter is evicted so multi-chunk tail restore or overflow staging never hits DynamicPool OOM.
     release_lazy_vision_for_drafter_if_needed();
+
+    if (auto lst = bind_active_lora(slot.req.lora_adapters); !lst.ok()) {
+        fail_slot(slot, lst);
+        return;
+    }
 
     if (!use_bounded_slice && slot.prompt_cursor == 0u) {
         if (drafter_ != nullptr && muse == nullptr && attach_drafter) {
@@ -2753,6 +2794,10 @@ void ServerScheduler::step_decode_slots(
         }
 
         const bool has_grammar = (slot.matcher && slot.matcher->valid());
+        if (auto lst = bind_active_lora(slot.req.lora_adapters); !lst.ok()) {
+            fail_slot(slot, lst);
+            return;
+        }
         ++slot.decode_step_counter;
         engine::SamplingConfig step_samp = slot.req.sampling.base;
         step_samp.rng_counter            = slot.req.sampling.base.rng_counter + slot.decode_step_counter;
@@ -3000,74 +3045,100 @@ void ServerScheduler::step_decode_slots(
     }
 
     if (!gpu_batch_indices.empty()) {
-        std::vector<engine::BatchDecodeItem> items;
-        std::vector<uint32_t>                valid_indices;
-        items.reserve(gpu_batch_indices.size());
-        valid_indices.reserve(gpu_batch_indices.size());
-
+        // Partition GPU-batchable decode slots by identical active LoRA adapter list so each
+        // decode_batch executes with exact per-request LoRA composition (single batch when empty/identical).
+        std::vector<std::vector<uint32_t>> lora_groups;
         for (uint32_t sidx : gpu_batch_indices) {
-            auto& slot = slots_[sidx];
-            const bool has_grammar = (slot.matcher && slot.matcher->valid());
-            std::span<const uint32_t> slot_mask;
-            if (has_grammar && !slot.matcher->is_terminated()) {
-                slot.mask_buf.assign(slot.matcher->bitmask_words(), 0xFFFFFFFFu);
-                auto fm = slot.matcher->fill_next_token_bitmask(slot.mask_buf);
-                if (!fm.ok()) {
-                    fail_slot(slot, fm.status());
-                    continue;
+            const auto& slot_lora = slots_[sidx].req.lora_adapters;
+            bool placed = false;
+            for (auto& grp : lora_groups) {
+                if (slots_[grp.front()].req.lora_adapters == slot_lora) {
+                    grp.push_back(sidx);
+                    placed = true;
+                    break;
                 }
-                slot_mask = slot.mask_buf;
             }
-            ++slot.decode_step_counter;
-            engine::BatchDecodeItem item{};
-            item.seq_id               = slot.seq_id;
-            item.token_id             = slot.cur_tok;
-            item.sampling             = slot.req.sampling.base;
-            item.sampling.rng_counter = slot.req.sampling.base.rng_counter + slot.decode_step_counter;
-            item.grammar_bitmask      = slot_mask;
-            item.history_tokens       = slot.full_history;
-            item.use_prefix_cache     = slot.allow_prompt_cache;
-            items.push_back(item);
-            valid_indices.push_back(sidx);
+            if (!placed) {
+                lora_groups.push_back({sidx});
+            }
         }
 
-        if (!items.empty()) {
-            engine::BatchDecodeRequest breq{};
-            breq.items = items;
-            auto bres = runner_->decode_batch(breq);
-            if (!bres.ok()) {
-                for (uint32_t sidx : valid_indices) {
-                    fail_slot(slots_[sidx], bres.status());
+        for (const auto& grp : lora_groups) {
+            if (auto lst = bind_active_lora(slots_[grp.front()].req.lora_adapters); !lst.ok()) {
+                for (uint32_t sidx : grp) {
+                    fail_slot(slots_[sidx], lst);
                 }
-            } else {
-                const auto& bout = bres.value();
-                for (size_t bi = 0u; bi < valid_indices.size(); ++bi) {
-                    auto& slot = slots_[valid_indices[bi]];
-                    if (bi >= bout.next_tokens.size()) {
-                        fail_slot(slot, core::Status::Error(core::ErrorCode::InternalError, "decode_batch short output"));
+                continue;
+            }
+            std::vector<engine::BatchDecodeItem> items;
+            std::vector<uint32_t>                valid_indices;
+            items.reserve(grp.size());
+            valid_indices.reserve(grp.size());
+
+            for (uint32_t sidx : grp) {
+                auto& slot = slots_[sidx];
+                const bool has_grammar = (slot.matcher && slot.matcher->valid());
+                std::span<const uint32_t> slot_mask;
+                if (has_grammar && !slot.matcher->is_terminated()) {
+                    slot.mask_buf.assign(slot.matcher->bitmask_words(), 0xFFFFFFFFu);
+                    auto fm = slot.matcher->fill_next_token_bitmask(slot.mask_buf);
+                    if (!fm.ok()) {
+                        fail_slot(slot, fm.status());
                         continue;
                     }
-                    const int32_t tok = bout.next_tokens[bi];
-                    if (bi < bout.seq_lens_after.size()) {
-                        slot.seq_len_current = bout.seq_lens_after[bi];
+                    slot_mask = slot.mask_buf;
+                }
+                ++slot.decode_step_counter;
+                engine::BatchDecodeItem item{};
+                item.seq_id               = slot.seq_id;
+                item.token_id             = slot.cur_tok;
+                item.sampling             = slot.req.sampling.base;
+                item.sampling.rng_counter = slot.req.sampling.base.rng_counter + slot.decode_step_counter;
+                item.grammar_bitmask      = slot_mask;
+                item.history_tokens       = slot.full_history;
+                item.use_prefix_cache     = slot.allow_prompt_cache;
+                items.push_back(item);
+                valid_indices.push_back(sidx);
+            }
+
+            if (!items.empty()) {
+                engine::BatchDecodeRequest breq{};
+                breq.items = items;
+                auto bres = runner_->decode_batch(breq);
+                if (!bres.ok()) {
+                    for (uint32_t sidx : valid_indices) {
+                        fail_slot(slots_[sidx], bres.status());
                     }
-                    slot.cur_tok = tok;
-                    slot.full_history.push_back(tok);
-                    bool keep_going = handle_slot_token(slot, tok, nullptr);
-                    const bool has_grammar = (slot.matcher && slot.matcher->valid());
-                    if (keep_going && has_grammar && !slot.matcher->is_terminated()) {
-                        auto acc = slot.matcher->accept_token(tok);
-                        if (!acc.ok()) {
-                            fail_slot(slot, acc.status());
+                } else {
+                    const auto& bout = bres.value();
+                    for (size_t bi = 0u; bi < valid_indices.size(); ++bi) {
+                        auto& slot = slots_[valid_indices[bi]];
+                        if (bi >= bout.next_tokens.size()) {
+                            fail_slot(slot, core::Status::Error(core::ErrorCode::InternalError, "decode_batch short output"));
                             continue;
                         }
-                        if (slot.matcher->is_terminated()) {
-                            slot.stopped_on_grammar = true;
-                            keep_going              = false;
+                        const int32_t tok = bout.next_tokens[bi];
+                        if (bi < bout.seq_lens_after.size()) {
+                            slot.seq_len_current = bout.seq_lens_after[bi];
                         }
-                    }
-                    if (!keep_going) {
-                        finish_slot_ok(slot);
+                        slot.cur_tok = tok;
+                        slot.full_history.push_back(tok);
+                        bool keep_going = handle_slot_token(slot, tok, nullptr);
+                        const bool has_grammar = (slot.matcher && slot.matcher->valid());
+                        if (keep_going && has_grammar && !slot.matcher->is_terminated()) {
+                            auto acc = slot.matcher->accept_token(tok);
+                            if (!acc.ok()) {
+                                fail_slot(slot, acc.status());
+                                continue;
+                            }
+                            if (slot.matcher->is_terminated()) {
+                                slot.stopped_on_grammar = true;
+                                keep_going              = false;
+                            }
+                        }
+                        if (!keep_going) {
+                            finish_slot_ok(slot);
+                        }
                     }
                 }
             }
@@ -3112,9 +3183,12 @@ void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         cached_vision_ref_.reset();
+        cached_lora_ids_.clear();
     }
     vision_encoder_.reset();
     runner_.reset();
+    last_bound_lora_.clear();
+    lora_hook_.reset();
     if (health_guard_) {
         health_guard_->set_baseline_vram_bytes(0u);
     }
@@ -3196,6 +3270,8 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
             "model loader returned null runner (prior_model_state=" + prior_state + ")");
     }
 
+    lora_hook_         = std::move(bundle.lora_hook);
+    last_bound_lora_.clear();
     runner_            = std::move(bundle.runner);
     vision_encoder_    = std::move(bundle.vision_encoder);
     modality_encoder_  = vision_encoder_;
@@ -3267,6 +3343,7 @@ void ServerScheduler::run_bench_on_worker(const engine::bench::BenchConfig& cfg)
         return;
     }
     release_lazy_vision_for_drafter_if_needed();
+    (void)bind_active_lora({});
 
     const engine::vocab::Tokenizer* tok_ptr = tokenizer_.valid() ? &tokenizer_ : nullptr;
     core::Result<engine::bench::BenchReport> res =
@@ -3312,6 +3389,7 @@ void ServerScheduler::run_autotune_on_worker(const engine::bench::AutoTuneConfig
         return;
     }
     release_lazy_vision_for_drafter_if_needed();
+    (void)bind_active_lora({});
 
     engine::bench::AutoTuneConfig cfg = in_cfg;
     if (cfg.model_name.empty()) {
@@ -3962,6 +4040,37 @@ uint32_t ServerScheduler::max_ctx() const noexcept {
 uint32_t ServerScheduler::world_size() const noexcept {
     std::lock_guard<std::mutex> lk(state_mu_);
     return cached_world_size_;
+}
+
+std::vector<std::string> ServerScheduler::registered_lora_ids() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return cached_lora_ids_;
+}
+
+core::Status ServerScheduler::bind_active_lora(std::span<const engine::hooks::ActiveLoraRef> adapters) {
+    if (!lora_hook_) {
+        if (adapters.empty()) {
+            return core::Status::Ok();
+        }
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "unknown LoRA adapter id '" + adapters.front().adapter_id +
+                "' (no --lora adapters are loaded on this server)");
+    }
+    const bool unchanged =
+        (adapters.size() == last_bound_lora_.size()) &&
+        std::equal(adapters.begin(), adapters.end(), last_bound_lora_.begin());
+    if (unchanged) {
+        return core::Status::Ok();
+    }
+    if (auto st = lora_hook_->set_active_adapters(adapters); !st.ok()) {
+        return st;
+    }
+    last_bound_lora_.assign(adapters.begin(), adapters.end());
+    if (runner_) {
+        runner_->reset_graphs();
+    }
+    return core::Status::Ok();
 }
 
 void ServerScheduler::release_lazy_vision_for_drafter_if_needed() noexcept {
