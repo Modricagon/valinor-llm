@@ -97,7 +97,8 @@ double estimate_tight_dense_kv_mib(
     KvDtype kv_k,
     KvDtype kv_v,
     int32_t parallel_slots,
-    bool tight_single_kv = false) noexcept {
+    bool tight_single_kv = false,
+    bool host_sparse = false) noexcept {
     const uint32_t layers = std::max<uint32_t>(1u, model.block_count);
     const uint32_t n_kv_h = std::max<uint32_t>(1u, model.head_count_kv ? model.head_count_kv : 2u);
     const uint32_t head_d = std::max<uint32_t>(64u, model.key_length ? model.key_length : 128u);
@@ -132,6 +133,21 @@ double estimate_tight_dense_kv_mib(
             // swa_base_ring are trimmed immediately after each step/chunk (CAT5-R2-B1).
             total_swa_blks = swa_base_ring * (par + 2u) + swa_extra_ring;
         }
+    }
+    if (host_sparse) {
+        // MuseGlimmerRunner places all KV layer pools in HostMappedSparse pinned host RAM
+        // (total_vram_pool_bytes() == 0); only device block tables + write slots + 64 KiB stay in StateAndKv.
+        const double batch_bt_b =
+            (par > 1u)
+                ? (static_cast<double>(par) * static_cast<double>(full_seq_blks) * 4.0 +
+                   static_cast<double>(par) * static_cast<double>(std::max<uint32_t>(1u, swa_ring_1)) * 4.0)
+                : 0.0;
+        const double kv_tables_b =
+            static_cast<double>(full_seq_blks) * 4.0 +
+            static_cast<double>(std::max<uint32_t>(1u, swa_ring_1)) * 4.0 +
+            static_cast<double>(ub_u32) * 4.0 +
+            batch_bt_b + 65536.0;
+        return std::max(1.0, kv_tables_b / static_cast<double>(kBytesPerMib));
     }
     const double bytes_per_blk =
         16.0 * static_cast<double>(local_kv_h) * static_cast<double>(head_d) *
@@ -346,6 +362,9 @@ double estimate_kv_per_rank_mib(
         return rec_idx + sparse;
     }
     if (model.architecture == "muse-glimmer") {
+        if (host_sparse) {
+            return 1.0;
+        }
         const double head_div = (model.head_count_kv >= static_cast<uint32_t>(world_size)) ? tp_div : 1.0;
         return (1480.0 / head_div) * ctx_scale * ratio + (48.0 / head_div) * par;
     }
@@ -365,6 +384,9 @@ double estimate_kv_per_rank_mib(
         return idx_gdn + (host_sparse ? 0.0 : (sparse_1x / head_div));
     }
     // Generic dense model estimate from GGUF dimensions.
+    if (host_sparse) {
+        return 1.0;
+    }
     const uint32_t layers = std::max<uint32_t>(1u, model.block_count);
     const uint32_t n_kv_h = std::max<uint32_t>(1u, model.head_count_kv ? model.head_count_kv : 8u);
     const uint32_t head_d = std::max<uint32_t>(64u, model.key_length ? model.key_length : 128u);
@@ -378,7 +400,19 @@ double estimate_kv_per_rank_mib(
 int64_t estimate_sparse_kv_host_mib(
     const GgufModelSummary& model,
     int32_t n_ctx,
-    int32_t world_size) noexcept {
+    int32_t world_size,
+    int32_t ubatch = 2048,
+    KvDtype kv_k = KvDtype::Q8,
+    KvDtype kv_v = KvDtype::Q4,
+    int32_t parallel_slots = 1,
+    bool tight_single_kv = false) noexcept {
+    if (!model.is_moe()) {
+        const double per_rank_mib = estimate_tight_dense_kv_mib(
+            model, n_ctx, ubatch, world_size, kv_k, kv_v, parallel_slots, tight_single_kv,
+            /*host_sparse=*/false);
+        return static_cast<int64_t>(std::llround(
+            per_rank_mib * static_cast<double>(std::max<int32_t>(1, world_size))));
+    }
     if (model.architecture != "nemochonk" && model.architecture != "qwen4exp") {
         return 0;
     }
@@ -522,7 +556,7 @@ RankVramZones compute_rank_vram_zones(
                               ? estimate_tight_dense_kv_mib(
                                     model, plan.n_ctx, plan.n_ubatch, plan.world_size,
                                     plan.kv_k_dtype, plan.kv_v_dtype, plan.parallel_slots,
-                                    compact_dense_vram)
+                                    compact_dense_vram, plan.kv_host_sparse)
                               : estimate_kv_per_rank_mib(
                                     model, plan.n_ctx, plan.world_size,
                                     plan.kv_k_dtype, plan.kv_v_dtype, plan.kv_host_sparse, plan.parallel_slots);
@@ -1939,9 +1973,11 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
 
     // 6. Tight-VRAM OOM guard (supports WP 1B.2 DENSE_HOST_STREAM when discrete VRAM is 12+ GiB
     //    or explicitly requested, while still rejecting impossible configurations cleanly).
+    //    Auto kv_host_sparse ALWAYS remains false on dense models; only activate when explicitly forced on.
+    const bool dense_host_sparse = !model.is_moe() && ov.kv_host_sparse.value_or(false);
     constexpr double kDenseMinScratchMib = 192.0;
     const double dense_min_kv_mib =
-        estimate_kv_per_rank_mib(model, 2048, plan.world_size, KvDtype::Q8, KvDtype::Q4, false, 1);
+        estimate_kv_per_rank_mib(model, 2048, plan.world_size, KvDtype::Q8, KvDtype::Q4, dense_host_sparse, 1);
 
     const bool user_forbids_dense_stream = ov.dense_host_stream.has_value() && !*ov.dense_host_stream;
     const bool user_forces_dense_stream =
@@ -2049,9 +2085,17 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
             const int32_t eff_ctx = (model.context_length > 0 && ctx_cand > static_cast<int32_t>(model.context_length))
                                         ? static_cast<int32_t>(model.context_length)
                                         : ctx_cand;
+            if (dense_host_sparse) {
+                const int64_t host_f16_kv_mib = estimate_sparse_kv_host_mib(
+                    model, eff_ctx, plan.world_size, 4096, KvDtype::F16, KvDtype::F16, plan.parallel_slots,
+                    /*tight_single_kv=*/false);
+                if (host_f16_kv_mib + dense_eff_margin_est > static_cast<int64_t>(avail_ram_mib)) {
+                    return -1.0;
+                }
+            }
             const double kv_est = estimate_tight_dense_kv_mib(
                 model, eff_ctx, 4096, plan.world_size, KvDtype::F16, KvDtype::F16, plan.parallel_slots,
-                /*tight_single_kv=*/false);
+                /*tight_single_kv=*/false, dense_host_sparse);
             const double f16_scratch_4k =
                 estimate_allvram_dense_scratch_mib(
                     model, 4096, plan.world_size, plan.parallel_slots, eff_ctx, init_tap_layers) +
@@ -2105,7 +2149,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                                    (min_rank_budget_mib >= 12288) ? 2048 : 1024;
             const double kv_fit_mib = estimate_tight_dense_kv_mib(
                 model, target_ctx_for_fit, fit_ub, plan.world_size, eff_kv_k, eff_kv_v, plan.parallel_slots,
-                /*tight_single_kv=*/false);
+                /*tight_single_kv=*/false, dense_host_sparse);
             const double comfortable_scratch_mib =
                 estimate_allvram_dense_scratch_mib(
                     model, fit_ub, plan.world_size, plan.parallel_slots, target_ctx_for_fit, init_tap_layers) +
@@ -2160,10 +2204,15 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                            static_cast<uint64_t>(std::ceil(c.dyn_pool_mib));
                 };
 
-                auto cand_host_stream_mib = [&](const TightPackCandidate& c, bool dr_on) noexcept -> int64_t {
+                auto cand_host_stream_mib = [&](const TightPackCandidate& c, int32_t cand_ctx, int32_t cand_ub, bool dr_on) noexcept -> int64_t {
                     double h = (host_embed_choice ? embed_mib : 0.0) +
                                static_cast<double>(c.k) * ffn_per_layer_mib +
                                ((dr_on && c.host_fc) ? dflash_fc_mib : 0.0);
+                    if (dense_host_sparse) {
+                        h += static_cast<double>(estimate_sparse_kv_host_mib(
+                            model, cand_ctx, plan.world_size, cand_ub, c.kv_k, eff_kv_v, plan.parallel_slots,
+                            /*tight_single_kv=*/(plan.world_size == 1)));
+                    }
                     return static_cast<int64_t>(std::ceil(h));
                 };
 
@@ -2186,7 +2235,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                         c.host_fc          = dr_on && cand_host_fc;
                         c.kv_mib           = estimate_tight_dense_kv_mib(
                             model, cand_ctx, cand_ub, plan.world_size, cand_k, eff_kv_v, plan.parallel_slots,
-                            /*tight_single_kv=*/(plan.world_size == 1));
+                            /*tight_single_kv=*/(plan.world_size == 1), dense_host_sparse);
                         c.scratch_mib      = scratch_est_mib;
                         c.ext_overhead_mib = ext_ovh_mib;
                         const double draft_mib = dr_on
@@ -2252,24 +2301,24 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                 bool dr_active = (plan.draft_kind != DraftKind::None) && input.drafter.has_value();
                 TightPackCandidate best = solve_best_pack(auto_ctx, ub_est, dr_active);
 
-                auto fits_vram_and_ram = [&](const TightPackCandidate& c, bool dr_on) -> bool {
+                auto fits_vram_and_ram = [&](const TightPackCandidate& c, int32_t cand_ctx, int32_t cand_ub, bool dr_on) -> bool {
                     const bool vram_ok = cand_total_vram_mib(c) <= min_rank_budget_mib;
-                    const bool ram_ok  = (cand_host_stream_mib(c, dr_on) + dense_eff_margin_est <=
+                    const bool ram_ok  = (cand_host_stream_mib(c, cand_ctx, cand_ub, dr_on) + dense_eff_margin_est <=
                                           static_cast<int64_t>(avail_ram_mib));
                     return vram_ok && ram_ok;
                 };
 
                 // If initial DENSE_HOST_STREAM pack overflows VRAM or available host RAM,
                 // progressively step down drafter and/or context/ubatch before rejecting cleanly.
-                if (!ov.overflow_ffn_layers.has_value() && !fits_vram_and_ram(best, dr_active)) {
+                if (!ov.overflow_ffn_layers.has_value() && !fits_vram_and_ram(best, auto_ctx, ub_est, dr_active)) {
                     if (dr_active && !ov.draft_n_max.has_value()) {
                         const TightPackCandidate no_dr = solve_best_pack(auto_ctx, ub_est, false);
                         const bool improves_vram = (cand_total_vram_mib(best) > min_rank_budget_mib) &&
                                                    (cand_total_vram_mib(no_dr) < cand_total_vram_mib(best));
-                        const bool improves_ram  = (cand_host_stream_mib(best, true) + dense_eff_margin_est >
+                        const bool improves_ram  = (cand_host_stream_mib(best, auto_ctx, ub_est, true) + dense_eff_margin_est >
                                                     static_cast<int64_t>(avail_ram_mib)) &&
-                                                   (cand_host_stream_mib(no_dr, false) < cand_host_stream_mib(best, true));
-                        if (fits_vram_and_ram(no_dr, false) || improves_vram || improves_ram) {
+                                                   (cand_host_stream_mib(no_dr, auto_ctx, ub_est, false) < cand_host_stream_mib(best, auto_ctx, ub_est, true));
+                        if (fits_vram_and_ram(no_dr, auto_ctx, ub_est, false) || improves_vram || improves_ram) {
                             plan.warnings.push_back(
                                 "Drafter disabled for DENSE_HOST_STREAM fit (keeps local VRAM <= " +
                                 std::to_string(min_rank_budget_mib) + " MiB and host RAM <= " +
@@ -2281,7 +2330,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                         }
                     }
 
-                    if (!fits_vram_and_ram(best, dr_active)) {
+                    if (!fits_vram_and_ram(best, auto_ctx, ub_est, dr_active)) {
                         struct StepTier {
                             int32_t ctx;
                             int32_t ub;
@@ -2300,7 +2349,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                                                          ? *ov.n_ubatch
                                                          : (ov.n_batch.has_value() ? *ov.n_batch : std::min(ub_est, st.ub));
                             const TightPackCandidate stepped = solve_best_pack(cand_ctx, cand_ub, dr_active);
-                            if (fits_vram_and_ram(stepped, dr_active)) {
+                            if (fits_vram_and_ram(stepped, cand_ctx, cand_ub, dr_active)) {
                                 auto_ctx = cand_ctx;
                                 ub_est   = cand_ub;
                                 best     = stepped;
@@ -2311,7 +2360,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                 }
 
                 const uint64_t final_vram_mib = cand_total_vram_mib(best);
-                const int64_t  final_ram_mib  = cand_host_stream_mib(best, dr_active);
+                const int64_t  final_ram_mib  = cand_host_stream_mib(best, auto_ctx, ub_est, dr_active);
                 const bool     vram_ok        = (final_vram_mib <= min_rank_budget_mib);
                 const bool     ram_ok         = (final_ram_mib + dense_eff_margin_est <= static_cast<int64_t>(avail_ram_mib));
 
@@ -2406,7 +2455,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                     const uint32_t cand_taps = dr_on ? estimate_drafter_tap_layers(plan.draft_kind, input.drafter) : 0u;
                     const double kv_mib = estimate_tight_dense_kv_mib(
                         model, ctx_cand, ub_cand, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots,
-                        /*tight_single_kv=*/false);
+                        /*tight_single_kv=*/false, dense_host_sparse);
                     const double sc_mib =
                         estimate_allvram_dense_scratch_mib(
                             model, ub_cand, plan.world_size, plan.parallel_slots, ctx_cand, cand_taps) +
@@ -2436,7 +2485,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                     const uint32_t dr_taps = estimate_drafter_tap_layers(plan.draft_kind, input.drafter);
                     const uint64_t req_mib = static_cast<uint64_t>(
                         std::ceil(rank_static_dense_at(0u) + draft_rank0_overhead_mib +
-                                  estimate_tight_dense_kv_mib(model, 4096, 512, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots, false) +
+                                  estimate_tight_dense_kv_mib(model, 4096, 512, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots, false, dense_host_sparse) +
                                   estimate_allvram_dense_scratch_mib(model, 512, plan.world_size, plan.parallel_slots, 4096, dr_taps) +
                                   estimate_tp_external_vram_mib(model, 512, plan.world_size, true, plan.tp_draft_shard) +
                                   drv_ovh_mib));
@@ -2499,7 +2548,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                         const uint32_t fail_taps = dr_on ? estimate_drafter_tap_layers(plan.draft_kind, input.drafter) : 0u;
                         const uint64_t w_mib  = static_cast<uint64_t>(std::ceil(rank_static_dense_at(0u)));
                         const uint64_t kv_mib = static_cast<uint64_t>(std::ceil(estimate_tight_dense_kv_mib(
-                            model, 2048, 256, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots, false)));
+                            model, 2048, 256, plan.world_size, auto_kv_k, auto_kv_v, plan.parallel_slots, false, dense_host_sparse)));
                         const uint64_t sc_mib = static_cast<uint64_t>(std::ceil(
                             estimate_allvram_dense_scratch_mib(model, 256, plan.world_size, plan.parallel_slots, 2048, fail_taps) +
                             estimate_tp_external_vram_mib(model, 256, plan.world_size, dr_on, plan.tp_draft_shard) +
@@ -2575,7 +2624,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     bool moe_all_vram = false;
     if (model.is_moe() && plan.world_size == 1 && !plan.is_unified_apu) {
         const double kv_mib = estimate_kv_per_rank_mib(
-            model, plan.n_ctx, 1, plan.kv_k_dtype, plan.kv_v_dtype, false, plan.parallel_slots);
+            model, plan.n_ctx, 1, plan.kv_k_dtype, plan.kv_v_dtype, ov.kv_host_sparse.value_or(false), plan.parallel_slots);
         const double total_vram_needed = dense_mib + moe_mib + kv_mib + draft_rank0_overhead_mib + 1536.0;
         if (total_vram_needed <= static_cast<double>(min_rank_budget_mib)) {
             moe_all_vram = true;
@@ -2649,13 +2698,26 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                     : 0.0))
             : 0.0;
 
+    const int32_t est_dense_ub = ov.n_ubatch.value_or(
+        ov.n_batch.value_or(
+            dense_host_stream_active
+                ? ((dense_stream_ub_chosen > 0) ? dense_stream_ub_chosen : ((min_rank_budget_mib >= 14336) ? 2048 : 1024))
+                : ((dense_tight_ub_cap > 0) ? dense_tight_ub_cap
+                                            : (dense_tight_local_fit ? 512
+                                                                     : ((min_rank_budget_mib >= 18432) ? 4096
+                                                                                                       : ((min_rank_budget_mib >= 12288) ? 2048 : 1024))))));
+    const int64_t sparse_host_mib = estimate_sparse_kv_host_mib(
+        model, plan.n_ctx, plan.world_size, est_dense_ub, plan.kv_k_dtype, plan.kv_v_dtype,
+        plan.parallel_slots, dense_host_stream_active && (plan.world_size == 1));
+
     // --mmproj-lazy-gpu (default ON on discrete GPUs when host RAM comfortably fits; OFF on Strix Halo UMA)
     const int64_t mmproj_mib = static_cast<int64_t>((ov.mmproj_bytes + kBytesPerMib - 1) / kBytesPerMib);
     bool auto_mmproj_lazy = false;
     if (ov.has_mmproj && !plan.is_unified_apu && !is_partial_streaming) {
         const int64_t base_host_mib = model.is_moe()
                                           ? (moe_all_vram ? 0 : static_cast<int64_t>(std::ceil(moe_mib)))
-                                          : static_cast<int64_t>(std::ceil(dense_host_stream_mib));
+                                          : (static_cast<int64_t>(std::ceil(dense_host_stream_mib)) +
+                                             (dense_host_sparse ? sparse_host_mib : 0));
         const int64_t needed = base_host_mib + mmproj_mib + eff_margin + 2048;
         if (needed <= host_avail_after_extras) {
             auto_mmproj_lazy = true;
@@ -2668,9 +2730,8 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         host_avail_after_extras = std::max<int64_t>(0, host_avail_after_extras - mmproj_mib);
     }
 
-    // --kv-host-sparse
+    // --kv-host-sparse (Auto stays false on dense models; explicit --kv-host-sparse activates HostMappedSparse KV)
     bool auto_host_sparse = false;
-    const int64_t sparse_host_mib = estimate_sparse_kv_host_mib(model, plan.n_ctx, plan.world_size);
     if ((model.architecture == "qwen4exp" || model.architecture == "nemochonk") &&
         !plan.is_unified_apu && !is_partial_streaming && sparse_host_mib > 0) {
         const int64_t needed = static_cast<int64_t>(std::ceil(moe_mib)) + sparse_host_mib + eff_margin + 2048;

@@ -135,6 +135,7 @@ struct ValinorVramEstimate {
     int         world_size             = 1;
     int         host_stream_ffn_layers = 0;
     bool        host_embed             = false;
+    bool        kv_host_sparse         = false;
     bool        mmproj_lazy_gpu        = true;
     bool        has_mmproj             = false;
     std::string arena_mode;

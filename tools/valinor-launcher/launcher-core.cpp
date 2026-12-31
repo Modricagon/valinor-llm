@@ -165,7 +165,7 @@ static std::string format_gib_1(uint64_t mib) {
 static std::string format_vram_breakdown_summary(const ValinorVramEstimate & est) {
     std::ostringstream oss;
     oss << "Weights " << format_gib_1(est.weights_mib)
-        << " · KV " << format_gib_1(est.kv_mib)
+        << " · KV " << format_gib_1(est.kv_mib) << (est.kv_host_sparse ? " (host)" : "")
         << " · Scratch " << format_gib_1(est.scratch_mib);
     if (est.dynamic_mib > 0) {
         oss << " · Draft/Pool " << format_gib_1(est.dynamic_mib);
@@ -1043,7 +1043,12 @@ void launcher_config_apply_patch(LauncherConfig & c, const json & j) {
 
     if (c.host.empty()) c.host = "127.0.0.1";
     if (c.port <= 0 || c.port > 65535) c.port = 18480;
-    if (c.cache_disk_mib < 0) c.cache_disk_mib = 0;
+    c.n_ctx          = std::clamp(c.n_ctx, 512, 2097152);
+    c.cache_disk_mib = std::clamp(c.cache_disk_mib, 0, 1048576);
+    c.cache_ram      = std::clamp(c.cache_ram, 0, 1048576);
+    if (c.kv_host_sparse != "auto" && c.kv_host_sparse != "on" && c.kv_host_sparse != "off") {
+        c.kv_host_sparse = "auto";
+    }
     if (c.mmproj_lazy_gpu != "auto" && c.mmproj_lazy_gpu != "on" && c.mmproj_lazy_gpu != "off") {
         c.mmproj_lazy_gpu = "auto";
     }
@@ -1577,6 +1582,7 @@ bool valinor_parse_native_dry_run_vram_estimate(
     est.world_size             = std::max(1, json_int(dry_json, "world_size", 1));
     est.arena_mode             = json_str(dry_json, "host_arena_mode", "");
     est.host_embed             = json_bool(dry_json, "host_embed", false);
+    est.kv_host_sparse         = json_bool(dry_json, "kv_host_sparse", false);
     est.host_stream_ffn_layers = std::max(0, json_int(dry_json, "host_stream_ffn_layers", 0));
     est.mmproj_lazy_gpu        = json_bool(dry_json, "mmproj_lazy_gpu", true);
 
@@ -1644,6 +1650,7 @@ nlohmann::json valinor_vram_estimate_to_json(const ValinorVramEstimate & est) {
         { "world_size",             est.world_size },
         { "host_stream_ffn_layers", est.host_stream_ffn_layers },
         { "host_embed",             est.host_embed },
+        { "kv_host_sparse",         est.kv_host_sparse },
         { "mmproj_lazy_gpu",        est.mmproj_lazy_gpu },
         { "has_mmproj",             est.has_mmproj },
         { "arena_mode",             est.arena_mode },
@@ -2705,7 +2712,7 @@ ValinorVramEstimate ValinorLauncherCore::compute_classic_vram_estimate_locked() 
     est.weights_mib = weights_per_rank;
 
     // KV cache estimate per rank (architecture-aware for hybrid DeltaNet/Mamba/MLA models)
-    const uint64_t ctx      = (uint64_t) std::max(1024, cfg_.n_ctx);
+    const uint64_t ctx      = (uint64_t) std::max(512, cfg_.n_ctx);
     const uint64_t n_layers = current_model_caps_.block_count > 0 ? (uint64_t) current_model_caps_.block_count : 32ULL;
     const uint64_t n_embd   = current_model_caps_.embedding_length > 0 ? (uint64_t) current_model_caps_.embedding_length : 4096ULL;
     const std::string arch_l = to_lower_copy(current_model_caps_.arch);
@@ -2734,6 +2741,11 @@ ValinorVramEstimate ValinorLauncherCore::compute_classic_vram_estimate_locked() 
     if (current_plan_.kv_host_sparse && current_plan_.kv_host_sparse_mib > 0) {
         const uint64_t off = (uint64_t) current_plan_.kv_host_sparse_mib / (uint64_t) world;
         kv_mib = kv_mib > off ? (kv_mib - off) : 0;
+        est.kv_host_sparse = true;
+    } else if (cfg_.kv_host_sparse == "on" && expert_mib == 0) {
+        // Dense model with explicit Host Sparse KV: KV pools reside in pinned host RAM (~1 MiB tables in VRAM)
+        kv_mib = std::min<uint64_t>(kv_mib, 1ULL);
+        est.kv_host_sparse = true;
     }
     est.kv_mib = kv_mib;
 
@@ -3206,6 +3218,11 @@ void valinor_append_native_launch_args(
         args.push_back("--loop-kv-mode");
         args.push_back(c.loop_kv_mode);
     }
+    if (c.kv_host_sparse == "on") {
+        args.push_back("--kv-host-sparse");
+    } else if (c.kv_host_sparse == "off") {
+        args.push_back("--no-kv-host-sparse");
+    }
     if (c.ubatch_fit_nkv == "on") {
         args.push_back("--ubatch-fit-nkv");
     } else if (c.ubatch_fit_nkv == "off") {
@@ -3314,6 +3331,7 @@ void valinor_append_native_launch_args(
             if (tok == "--dense-host-stream" || tok == "--no-dense-host-stream" ||
                 tok == "--host-embed" || tok == "--no-host-embed" ||
                 tok == "--host-drafter-fc" || tok == "--no-host-drafter-fc" ||
+                tok == "--kv-host-sparse" || tok == "--no-kv-host-sparse" ||
                 tok == "--ubatch-fit-nkv" || tok == "--no-ubatch-fit-nkv" ||
                 tok == "--spec-skip-prefill-taps" || tok == "--no-spec-skip-prefill-taps" ||
                 tok == "--no-mmproj-offload" ||

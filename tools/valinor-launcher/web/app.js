@@ -417,6 +417,31 @@
   const isPhaseReady = p => (p === 'Ready (Idle)' || p === 'Ready' || p === 'Prefilling' || p === 'Decoding');
   const normalizeLoopbackUrl = u => String(u || '').replace(/^(https?:\/\/)(?:0\.0\.0\.0|\[::\]|::):/i, '$1127.0.0.1:');
 
+  function parseCtxInput(raw, fallback) {
+    const s = String(raw ?? '').trim().toLowerCase().replace(/[,_\s]+/g, '');
+    if (!s) return fallback;
+    const m = /^(\d+(?:\.\d+)?)(k|ki|kib|m|mi|mib)?$/.exec(s);
+    if (!m) return fallback;
+    const num = Number(m[1]);
+    if (!isFinite(num) || num <= 0) return fallback;
+    const unit = m[2] || '';
+    const mult = unit.startsWith('m') ? 1048576 : (unit.startsWith('k') ? 1024 : 1);
+    return Math.max(512, Math.min(2097152, Math.round(num * mult)));
+  }
+
+  function parseMibInput(raw, fallback) {
+    const s = String(raw ?? '').trim().toLowerCase().replace(/[,_\s]+/g, '');
+    if (!s) return fallback;
+    if (s === 'off' || s === 'none' || s === '0') return 0;
+    const m = /^(\d+(?:\.\d+)?)(g|gb|gib|m|mb|mib)?$/.exec(s);
+    if (!m) return fallback;
+    const num = Number(m[1]);
+    if (!isFinite(num) || num < 0) return fallback;
+    const unit = m[2] || '';
+    const mult = unit.startsWith('g') ? 1024 : 1;
+    return Math.max(0, Math.min(1048576, Math.round(num * mult)));
+  }
+
   /* ---- Pre-Load Estimated VRAM Banner ---- */
   function renderVramEstimate(est) {
     const box = $('vram-est-box');
@@ -498,7 +523,7 @@
     } else {
       const parts = [
         'Weights ' + ((Number(est.weights_mib) || 0) / 1024).toFixed(1) + ' GiB',
-        'KV ' + ((Number(est.kv_mib) || 0) / 1024).toFixed(1) + ' GiB',
+        'KV ' + ((Number(est.kv_mib) || 0) / 1024).toFixed(1) + ' GiB' + (est.kv_host_sparse ? ' (host)' : ''),
         'Scratch ' + ((Number(est.scratch_mib) || 0) / 1024).toFixed(1) + ' GiB'
       ];
       if ((Number(est.dynamic_mib) || 0) > 0) {
@@ -622,8 +647,8 @@
     $('cfg-autopilot').checked = !!c.autopilot;
     $('wrap-ple-ram').hidden = !STATE.plan_has_ple;
     setSelectValue('cfg-ple-ram', c.ple_ram);
-    setSelectValue('cfg-ctx', c.n_ctx);
-    setSelectValue('cfg-cache-disk', c.cache_disk_mib ?? 16384);
+    if (document.activeElement !== $('cfg-ctx')) $('cfg-ctx').value = String(c.n_ctx || 65536);
+    if (document.activeElement !== $('cfg-cache-disk')) $('cfg-cache-disk').value = String(c.cache_disk_mib ?? 16384);
     const isNativeEff = (STATE.effective_engine === 'valinor-native');
     const diskTag = $('tag-cache-disk-mode');
     if (diskTag) {
@@ -635,7 +660,7 @@
     }
     const diskWrap = $('wrap-cache-disk');
     if (diskWrap) diskWrap.classList.toggle('classic-dim', !isNativeEff);
-    setSelectValue('cfg-cache-ram', c.cache_ram);
+    if (document.activeElement !== $('cfg-cache-ram')) $('cfg-cache-ram').value = String(c.cache_ram ?? 0);
     const kvK = c.kv_type_k || 'q8_0';
     const kvV = c.kv_type_v || 'q4_0';
     const syncKvSelect = (selId, val) => {
@@ -1566,9 +1591,34 @@
     // Core Config inputs
     $('cfg-autopilot').addEventListener('change', e => patchConfig({ autopilot: e.target.checked }, { overwrite_safe: e.target.checked }));
     $('cfg-ple-ram').addEventListener('change',   e => patchConfig({ ple_ram: Number(e.target.value) }));
-    $('cfg-ctx').addEventListener('change',        e => patchConfig({ n_ctx: Number(e.target.value) }));
-    $('cfg-cache-disk').addEventListener('change', e => patchConfig({ cache_disk_mib: Number(e.target.value) }));
-    $('cfg-cache-ram').addEventListener('change',  e => patchConfig({ cache_ram: Number(e.target.value) }));
+    const bindFreeNumericField = (id, key, parseFn, getFallback) => {
+      const el = $(id);
+      if (!el) return;
+      let inFlightVal = null;
+      const commit = () => {
+        const fb = getFallback();
+        const parsed = parseFn(el.value, fb);
+        el.value = String(parsed);
+        const cur = (inFlightVal !== null) ? inFlightVal : (STATE && STATE.config ? STATE.config[key] : null);
+        if (cur !== parsed) {
+          inFlightVal = parsed;
+          Promise.resolve(patchConfig({ [key]: parsed })).finally(() => {
+            if (inFlightVal === parsed) inFlightVal = null;
+          });
+        }
+      };
+      el.addEventListener('change', commit);
+      el.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && !e.isComposing) {
+          e.preventDefault();
+          commit();
+          el.blur();
+        }
+      });
+    };
+    bindFreeNumericField('cfg-ctx',        'n_ctx',          parseCtxInput, () => (STATE && STATE.config && STATE.config.n_ctx) || 65536);
+    bindFreeNumericField('cfg-cache-disk', 'cache_disk_mib', parseMibInput, () => (STATE && STATE.config && STATE.config.cache_disk_mib) ?? 16384);
+    bindFreeNumericField('cfg-cache-ram',  'cache_ram',      parseMibInput, () => (STATE && STATE.config && STATE.config.cache_ram) ?? 0);
     $('cfg-kv-k').addEventListener('change',       e => patchConfig({ kv_type_k: e.target.value }));
     $('cfg-kv-v').addEventListener('change',       e => patchConfig({ kv_type_v: e.target.value }));
     $('cfg-topology').addEventListener('change',  e => patchConfig({ topology: Number(e.target.value) }));

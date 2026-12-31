@@ -456,7 +456,7 @@ input.mono{font-family:var(--mono);font-size:12px}
 .vram-est-bar.warn > span{background:var(--pre-g)}
 .vram-est-bar.over > span{background:var(--hot)}
 .vram-est-sub{font-size:11px;color:var(--mute);line-height:1.35;word-break:break-word}
-#wrap-cache-disk.classic-dim select{opacity:.68}
+#wrap-cache-disk.classic-dim select,#wrap-cache-disk.classic-dim input{opacity:.68}
 
 /* Config grid */
 .cfg-top-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px}
@@ -466,7 +466,7 @@ input.mono{font-family:var(--mono);font-size:12px}
 .cfg-field{display:flex;flex-direction:column;gap:4px}
 .cfg-field.span2{grid-column:1 / -1}
 .field-lbl{display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;color:var(--mute)}
-.field-lbl span.name{color:var(--ink)}
+.field-lbl span.name,.field-lbl label.name{color:var(--ink)}
 
 /* Tags & Badges */
 .tag{

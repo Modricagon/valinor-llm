@@ -194,8 +194,10 @@
 
       <div class="cfg-grid">
         <div class="cfg-field">
-          <div class="field-lbl"><span class="name">Context (-c)</span> <span class="tip-q" data-tip="n_ctx" tabindex="0">?</span></div>
-          <select id="cfg-ctx">
+          <div class="field-lbl"><label for="cfg-ctx" class="name">Context (-c)</label> <span class="tip-q" data-tip="n_ctx" tabindex="0">?</span></div>
+          <input type="text" id="cfg-ctx" name="n_ctx" list="ctx-presets" class="mono" inputmode="numeric" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" placeholder="e.g. 65536 or 96k">
+          <datalist id="ctx-presets">
+            <option value="8192">8,192 (8K)</option>
             <option value="16384">16,384 (16K)</option>
             <option value="32768">32,768 (32K)</option>
             <option value="65536">65,536 (64K)</option>
@@ -203,32 +205,34 @@
             <option value="262144">262,144 (256K)</option>
             <option value="524288">524,288 (512K)</option>
             <option value="1048576">1,048,576 (1M)</option>
-          </select>
+          </datalist>
         </div>
 
         <div class="cfg-field" id="wrap-cache-disk">
-          <div class="field-lbl"><span class="name">KV Disk Cache</span> <span class="tag aqua" id="tag-cache-disk-mode" title="Active in Valinor Native engine">Native</span> <span class="tip-q" data-tip="cache_disk" tabindex="0">?</span></div>
-          <select id="cfg-cache-disk">
-            <option value="0">Off (No Disk Offload)</option>
-            <option value="4096">4 GiB (Smart)</option>
-            <option value="8192">8 GiB (Smart)</option>
-            <option value="16384">16 GiB (Smart · Default)</option>
-            <option value="32768">32 GiB (Smart)</option>
-            <option value="65536">64 GiB (Smart)</option>
-          </select>
+          <div class="field-lbl"><label for="cfg-cache-disk" class="name">KV Disk Cache (MiB)</label> <span class="tag aqua" id="tag-cache-disk-mode" title="Active in Valinor Native engine">Native</span> <span class="tip-q" data-tip="cache_disk" tabindex="0">?</span></div>
+          <input type="text" id="cfg-cache-disk" name="cache_disk_mib" list="cache-disk-presets" class="mono" inputmode="numeric" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" placeholder="e.g. 16384 or 16g (0 = Off)">
+          <datalist id="cache-disk-presets">
+            <option value="0">0 (Off)</option>
+            <option value="4096">4,096 (4 GiB)</option>
+            <option value="8192">8,192 (8 GiB)</option>
+            <option value="16384">16,384 (16 GiB · Default)</option>
+            <option value="32768">32,768 (32 GiB)</option>
+            <option value="65536">65,536 (64 GiB)</option>
+          </datalist>
         </div>
 
         <div class="cfg-field">
-          <div class="field-lbl"><span class="name">Cache RAM (MiB)</span> <span class="tip-q" data-tip="cache_ram" tabindex="0">?</span></div>
-          <select id="cfg-cache-ram">
+          <div class="field-lbl"><label for="cfg-cache-ram" class="name">Cache RAM (MiB)</label> <span class="tip-q" data-tip="cache_ram" tabindex="0">?</span></div>
+          <input type="text" id="cfg-cache-ram" name="cache_ram" list="cache-ram-presets" class="mono" inputmode="numeric" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" placeholder="e.g. 4096 or 4g (0 = Off)">
+          <datalist id="cache-ram-presets">
             <option value="0">0 (Off)</option>
-            <option value="1024">1024 (1 GiB)</option>
-            <option value="2048">2048 (2 GiB)</option>
-            <option value="4096">4096 (4 GiB)</option>
-            <option value="8192">8192 (8 GiB)</option>
-            <option value="16384">16384 (16 GiB)</option>
-            <option value="32768">32768 (32 GiB)</option>
-          </select>
+            <option value="1024">1,024 (1 GiB)</option>
+            <option value="2048">2,048 (2 GiB)</option>
+            <option value="4096">4,096 (4 GiB)</option>
+            <option value="8192">8,192 (8 GiB)</option>
+            <option value="16384">16,384 (16 GiB)</option>
+            <option value="32768">32,768 (32 GiB)</option>
+          </datalist>
         </div>
 
         <div class="cfg-field">

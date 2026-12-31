@@ -1178,6 +1178,12 @@ core::Result<ModelLoadSpec> parse_model_load_spec(const nlohmann::json& body) {
         }
         spec.kv_v = body["kv_v"].get<std::string>();
     }
+    if (body.contains("kv_host_sparse") && !body["kv_host_sparse"].is_null()) {
+        if (!body["kv_host_sparse"].is_boolean()) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "kv_host_sparse must be boolean");
+        }
+        spec.kv_host_sparse = body["kv_host_sparse"].get<bool>();
+    }
     if (body.contains("force")) {
         if (!body["force"].is_boolean()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "force must be boolean");

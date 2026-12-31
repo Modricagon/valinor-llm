@@ -145,6 +145,7 @@ struct ModelLoadSpec {
     std::optional<uint32_t>          parallel;
     std::optional<std::string>       kv_k;
     std::optional<std::string>       kv_v;
+    std::optional<bool>              kv_host_sparse;
     std::optional<uint32_t>          idle_unload_sec;
     bool                             force = false;
 };

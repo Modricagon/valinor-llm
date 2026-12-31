@@ -3511,4 +3511,24 @@ TEST_CASE("Round 3 CAT5-R3-B1 / F-R3-TOK-01 / CAT4-R3-02: True O200k Pre-Tokeniz
         CHECK(r_en_cap.value().reasoning_budget_tokens == 512);
         CHECK(r_en_cap.value().chat_input.reasoning_effort == "medium");
     }
+
+    // 3. /api/models/load ModelLoadSpec kv_host_sparse parsing (on, off, omitted, non-bool rejection)
+    {
+        auto s_omitted = parse_model_load_spec({{"model", "muse.gguf"}});
+        REQUIRE(s_omitted.ok());
+        CHECK_FALSE(s_omitted.value().kv_host_sparse.has_value());
+
+        auto s_on = parse_model_load_spec({{"model", "muse.gguf"}, {"kv_host_sparse", true}});
+        REQUIRE(s_on.ok());
+        REQUIRE(s_on.value().kv_host_sparse.has_value());
+        CHECK(*s_on.value().kv_host_sparse == true);
+
+        auto s_off = parse_model_load_spec({{"model", "muse.gguf"}, {"kv_host_sparse", false}});
+        REQUIRE(s_off.ok());
+        REQUIRE(s_off.value().kv_host_sparse.has_value());
+        CHECK(*s_off.value().kv_host_sparse == false);
+
+        auto s_bad = parse_model_load_spec({{"model", "muse.gguf"}, {"kv_host_sparse", "yes"}});
+        CHECK_FALSE(s_bad.ok());
+    }
 }

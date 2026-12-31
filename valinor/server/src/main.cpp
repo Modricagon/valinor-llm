@@ -256,6 +256,7 @@ struct ServerCliOptions {
     std::optional<bool>   wres_fuse;
     std::optional<bool>   moe_shadow_patch;
     std::optional<std::string> monitor_data_dir;
+    std::optional<bool>   kv_host_sparse;
     std::optional<bool>   ubatch_fit_nkv;
     std::optional<bool>   spec_skip_prefill_taps;
     std::optional<uint32_t> spec_prefill_evict;
@@ -360,6 +361,8 @@ void print_usage() {
         << "  --wres-fuse / --no-wres-fuse Toggle tiled-act / residual fusion (default: on)\n"
         << "  --moe-shadow-patch         Enable MoE shadow patch toggle (live-toggleable)\n"
         << "  --monitor-data-dir <path|none> Override Monitor telemetry/JSONL directory ('none' = in-memory)\n"
+        << "  --kv-host-sparse           Place KV cache pools in GPU-mapped pinned host RAM (~1 MiB VRAM)\n"
+        << "  --no-kv-host-sparse        Keep KV cache pools resident in GPU VRAM\n"
         << "  --spec-skip-prefill-taps   Skip non-tail prefill drafter taps\n"
         << "  --no-spec-skip-prefill-taps Disable skipping non-tail prefill drafter taps\n"
         << "  --spec-prefill-evict <N>   Evict drafter lease during prefills >= N tokens\n"
@@ -867,6 +870,10 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             opts.monitor_data_dir = std::string(*v);
+        } else if (arg == "--kv-host-sparse") {
+            opts.kv_host_sparse = true;
+        } else if (arg == "--no-kv-host-sparse") {
+            opts.kv_host_sparse = false;
         } else if (arg == "--spec-skip-prefill-taps") {
             opts.spec_skip_prefill_taps = true;
         } else if (arg == "--no-spec-skip-prefill-taps") {
@@ -1156,6 +1163,7 @@ struct LoadedBundleMeta {
     float    resolved_tree_min_p         = 0.02f;
     bool     resolved_suffix_draft       = true;
     uint32_t resolved_parallel           = 1u;
+    bool     resolved_kv_host_sparse     = false;
     int64_t  resolved_cache_ram_mib      = 0;
     int64_t  resolved_cache_disk_mib     = 16384;
 };
@@ -1350,6 +1358,9 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     uint32_t                 resolved_tp                 = spec.tp.value_or(base_opts.tp_world_size.value_or(0u));
     bool                     resolved_suffix_draft       = base_opts.suffix_draft_override.value_or(true);
     uint32_t                 resolved_suffix_depth       = base_opts.suffix_depth_override.value_or(8u);
+    bool                     resolved_kv_host_sparse     = spec.kv_host_sparse.value_or(
+        base_opts.kv_host_sparse.value_or(
+            env.is_set("VALINOR_KV_HOST_SPARSE") ? env.get_bool("VALINOR_KV_HOST_SPARSE", false) : false));
     bool                     resolved_ubatch_fit_nkv     = base_opts.ubatch_fit_nkv.value_or(false);
     bool                     resolved_skip_prefill_taps  = base_opts.spec_skip_prefill_taps.value_or(false);
     uint32_t                 resolved_spec_prefill_evict = base_opts.spec_prefill_evict.value_or(0u);
@@ -1400,6 +1411,10 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             if (spec_kv_v_core.has_value()) {
                 inp.overrides.kv_v_dtype = *spec_kv_v_core;
                 inp.overrides.src_kv_v   = core::SettingSource::Cli;
+            }
+            if (spec.kv_host_sparse.has_value()) {
+                inp.overrides.kv_host_sparse  = *spec.kv_host_sparse;
+                inp.overrides.src_host_sparse = core::SettingSource::Cli;
             }
             inp.config_dir = base_opts.config_dir.empty() ? core::default_config_dir(env) : base_opts.config_dir;
             if (!draft_path.empty()) {
@@ -1493,6 +1508,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                 if (!base_opts.suffix_depth_override.has_value() && plan.suffix_lookup_depth > 0) {
                     resolved_suffix_depth = static_cast<uint32_t>(plan.suffix_lookup_depth);
                 }
+                resolved_kv_host_sparse = plan.kv_host_sparse;
                 if (!base_opts.ubatch_fit_nkv.has_value()) {
                     resolved_ubatch_fit_nkv = plan.ubatch_fit_nkv;
                 }
@@ -1572,6 +1588,9 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     lcfg.max_parallel_slots        = resolved_parallel;
     lcfg.kv_k_dtype                = resolved_kv_k;
     lcfg.kv_v_dtype                = resolved_kv_v;
+    lcfg.kv_backing                = resolved_kv_host_sparse
+                                         ? engine::runtime::KvBackingMode::HostMappedSparse
+                                         : engine::runtime::KvBackingMode::Vram;
     lcfg.enable_graphs             = !base_opts.no_graphs;
     lcfg.host_embed                = resolved_host_embed;
     lcfg.overflow_ffn_layers       = resolved_overflow_ffn;
@@ -1806,7 +1825,9 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             const uint64_t rank0_static_b = static_cast<uint64_t>(static_cast<double>(dense_b) * w_share * 1.04);
             // Accurately estimate Rank-0 KV + scratch even when --valinor-auto off!
             uint64_t kv_est_b = 512ull * kMiB;
-            if (ms.block_count > 0u && ms.head_count_kv > 0u) {
+            if (lcfg.kv_backing == engine::runtime::KvBackingMode::HostMappedSparse) {
+                kv_est_b = 1ull * kMiB;
+            } else if (ms.block_count > 0u && ms.head_count_kv > 0u) {
                 const uint32_t hd = (ms.key_length > 0u)
                                         ? ms.key_length
                                         : ((ms.embedding_length > 0u && ms.head_count > 0u)
@@ -2039,6 +2060,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         out_meta->resolved_tree_min_p     = resolved_tree_min_p;
         out_meta->resolved_suffix_draft   = resolved_suffix_draft;
         out_meta->resolved_parallel       = resolved_parallel;
+        out_meta->resolved_kv_host_sparse = resolved_kv_host_sparse;
         out_meta->resolved_cache_ram_mib  = resolved_cache_ram_mib;
         out_meta->resolved_cache_disk_mib = resolved_cache_disk_mib;
     }
@@ -2128,6 +2150,8 @@ int main(int argc, char** argv) {
     init_meta.resolved_draft_n_max    = opts.spec_draft_n_max.value_or(15u);
     init_meta.resolved_suffix_draft   = opts.suffix_draft_override.value_or(true);
     init_meta.resolved_parallel       = opts.parallel_slots.value_or(1u);
+    init_meta.resolved_kv_host_sparse = opts.kv_host_sparse.value_or(
+        env.is_set("VALINOR_KV_HOST_SPARSE") ? env.get_bool("VALINOR_KV_HOST_SPARSE", false) : false);
     init_meta.resolved_cache_ram_mib  = opts.cache_ram_mib.value_or(
         env.is_set("VALINOR_CACHE_RAM") ? std::max<int64_t>(0, env.get_int("VALINOR_CACHE_RAM", 0)) : 0);
     init_meta.resolved_cache_disk_mib = opts.cache_disk_mib.value_or(
@@ -2146,6 +2170,7 @@ int main(int argc, char** argv) {
     init_spec.ctx               = opts.n_ctx;
     init_spec.tp                = opts.tp_world_size;
     init_spec.parallel          = opts.parallel_slots;
+    init_spec.kv_host_sparse    = opts.kv_host_sparse;
 
     server::LoadedModelBundle init_bundle{};
     if (!standby_start) {
@@ -2384,6 +2409,7 @@ int main(int argc, char** argv) {
               << " idle_unload_sec=" << opts.idle_unload_sec
               << " decode_deadline_ms=" << resolved_decode_deadline_ms
               << " suffix_draft=" << (init_meta.resolved_suffix_draft ? "on" : "off")
+              << " kv_backing=" << (init_meta.resolved_kv_host_sparse ? "host_sparse" : "vram")
               << " cache_ram_mib=" << (init_snap.cache_ram_budget_bytes / (1024ull * 1024ull))
               << " cache_disk_mib=" << (init_snap.cache_disk_budget_bytes / (1024ull * 1024ull))
               << " cache_prompt=" << (opts.cache_prompt ? "on" : "off")

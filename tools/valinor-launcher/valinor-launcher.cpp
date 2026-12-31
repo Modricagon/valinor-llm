@@ -1476,6 +1476,37 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             launcher_config_apply_patch(c_8g, json { { "cache_disk_mib", 8192 }, { "mmproj_lazy_gpu", "on" } });
             const bool rt_ok = (c_8g.cache_disk_mib == 8192) && (c_8g.mmproj_lazy_gpu == "on");
 
+            // Free-entry arbitrary context & cache values + clamping + kv_host_sparse validation
+            LauncherConfig c_free;
+            launcher_config_apply_patch(c_free, json {
+                { "n_ctx", 98304 },
+                { "cache_disk_mib", 12288 },
+                { "cache_ram", 6144 },
+                { "kv_host_sparse", "on" },
+            });
+            json jfree = launcher_config_to_json(c_free);
+            LauncherConfig c_clamp_lo, c_clamp_hi;
+            launcher_config_apply_patch(c_clamp_lo, json {
+                { "n_ctx", 128 },
+                { "cache_disk_mib", -50 },
+                { "cache_ram", -10 },
+                { "kv_host_sparse", "bogus" },
+            });
+            launcher_config_apply_patch(c_clamp_hi, json {
+                { "n_ctx", 9999999 },
+                { "cache_disk_mib", 5000000 },
+                { "cache_ram", 5000000 },
+            });
+            const bool free_entry_ok =
+                c_free.n_ctx == 98304 && jfree.value("n_ctx", 0) == 98304 &&
+                c_free.cache_disk_mib == 12288 && jfree.value("cache_disk_mib", 0) == 12288 &&
+                c_free.cache_ram == 6144 && jfree.value("cache_ram", 0) == 6144 &&
+                c_free.kv_host_sparse == "on" &&
+                c_clamp_lo.n_ctx == 512 && c_clamp_lo.cache_disk_mib == 0 &&
+                c_clamp_lo.cache_ram == 0 && c_clamp_lo.kv_host_sparse == "auto" &&
+                c_clamp_hi.n_ctx == 2097152 && c_clamp_hi.cache_disk_mib == 1048576 &&
+                c_clamp_hi.cache_ram == 1048576;
+
             auto has_arg = [](const std::vector<std::string> & v, const std::string & flag) {
                 for (const auto & a : v) if (a == flag) return true;
                 return false;
@@ -1497,6 +1528,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             valinor_append_native_launch_args(ca, true, "keys.txt", false, "", args_a, env_a);
             const bool cli_a_ok = has_arg_pair(args_a, "--mmproj", "mmproj.gguf") &&
                                   !has_arg(args_a, "--no-mmproj-lazy-gpu") &&
+                                  !has_arg(args_a, "--kv-host-sparse") &&
+                                  !has_arg(args_a, "--no-kv-host-sparse") &&
                                   has_arg_pair(args_a, "--cache-disk", "16384") &&
                                   !has_arg(args_a, "--no-cache-disk") &&
                                   has_arg_pair(args_a, "--cache-ram", "1024") &&
@@ -1505,6 +1538,33 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                                   has_arg_pair(args_a, "-ctv", "q4") &&
                                   !has_arg(args_a, "-b") &&
                                   !has_arg(args_a, "-ub");
+
+            // Case A3: Native kv_host_sparse="on" / "off" + arbitrary n_ctx/cache_disk/cache_ram in BOTH launch & dry-run!
+            LauncherConfig ca_sparse_on = ca;
+            ca_sparse_on.n_ctx          = 98304;
+            ca_sparse_on.cache_disk_mib = 12288;
+            ca_sparse_on.cache_ram      = 6144;
+            ca_sparse_on.kv_host_sparse = "on";
+            std::vector<std::string> args_sp_on, args_sp_on_dry;
+            std::vector<std::pair<std::string, std::string>> env_sp_on, env_sp_on_dry;
+            valinor_append_native_launch_args(ca_sparse_on, false, "keys.txt", false, "", args_sp_on, env_sp_on, /*dry_run=*/false);
+            valinor_append_native_launch_args(ca_sparse_on, false, "keys.txt", false, "", args_sp_on_dry, env_sp_on_dry, /*dry_run=*/true);
+
+            LauncherConfig ca_sparse_off = ca;
+            ca_sparse_off.kv_host_sparse = "off";
+            std::vector<std::string> args_sp_off, args_sp_off_dry;
+            std::vector<std::pair<std::string, std::string>> env_sp_off, env_sp_off_dry;
+            valinor_append_native_launch_args(ca_sparse_off, false, "keys.txt", false, "", args_sp_off, env_sp_off, /*dry_run=*/false);
+            valinor_append_native_launch_args(ca_sparse_off, false, "keys.txt", false, "", args_sp_off_dry, env_sp_off_dry, /*dry_run=*/true);
+
+            const bool cli_sparse_ok =
+                has_arg(args_sp_on, "--kv-host-sparse") && !has_arg(args_sp_on, "--no-kv-host-sparse") &&
+                has_arg(args_sp_on_dry, "--kv-host-sparse") && !has_arg(args_sp_on_dry, "--no-kv-host-sparse") &&
+                has_arg_pair(args_sp_on, "-c", "98304") && has_arg_pair(args_sp_on_dry, "-c", "98304") &&
+                has_arg_pair(args_sp_on, "--cache-disk", "12288") && has_arg_pair(args_sp_on_dry, "--cache-disk", "12288") &&
+                has_arg_pair(args_sp_on, "--cache-ram", "6144") && has_arg_pair(args_sp_on_dry, "--cache-ram", "6144") &&
+                has_arg(args_sp_off, "--no-kv-host-sparse") && !has_arg(args_sp_off, "--kv-host-sparse") &&
+                has_arg(args_sp_off_dry, "--no-kv-host-sparse") && !has_arg(args_sp_off_dry, "--kv-host-sparse");
 
             // Case A2: q6_0 / q4_0 emits -ctk q6 -ctv q4; auto / auto omits both; auto / q6_0 omits -ctk only!
             LauncherConfig ca_q6 = ca;
@@ -1582,7 +1642,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             cd.loop_start        = 4;
             cd.loop_end          = 12;
             cd.loop_kv_mode      = "per_iter";
-            cd.extra_args        = "--kv-k q8 --no-mmproj-offload --gfx12-tiled-act off --tp-draft-shard off --mlock";
+            cd.extra_args        = "--kv-k q8 --kv-host-sparse --no-mmproj-offload --gfx12-tiled-act off --tp-draft-shard off --mlock";
             std::vector<std::string> args_d_dry;
             std::vector<std::pair<std::string, std::string>> env_d_dry;
             valinor_append_native_launch_args(cd, true, "keys.txt", false, "", args_d_dry, env_d_dry, /*dry_run=*/true);
@@ -1596,6 +1656,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                                   has_arg_pair(args_d_dry, "--loop-end", "12") &&
                                   has_arg_pair(args_d_dry, "--loop-kv-mode", "per_iter") &&
                                   has_arg_pair(args_d_dry, "--kv-k", "q8") &&
+                                  has_arg(args_d_dry, "--kv-host-sparse") &&
                                   has_arg(args_d_dry, "--no-mmproj-offload") &&
                                   has_arg_pair(args_d_dry, "--gfx12-tiled-act", "off") &&
                                   has_arg_pair(args_d_dry, "--tp-draft-shard", "off") &&
@@ -1616,7 +1677,43 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 !valinor_is_native_supported_arch("hy_v4_flash") &&
                 !valinor_is_native_supported_arch("");
 
-            native_cfg_pass = def_ok && ser_ok && miss_ok && kv_mig_ok && rt_ok && cli_a_ok && cli_kv_ok && cli_b_ok && cli_c_ok && cli_d_ok && arch_ok;
+            // HTTP /api/config round-trip with arbitrary n_ctx=98304, cache_disk_mib=12288, cache_ram=6144, kv_host_sparse="on"
+            bool http_free_ok = false;
+            {
+                const json patch_body = {
+                    { "patch", {
+                        { "n_ctx", 98304 },
+                        { "cache_disk_mib", 12288 },
+                        { "cache_ram", 6144 },
+                        { "kv_host_sparse", "on" },
+                    } },
+                    { "recompute", false },
+                };
+                auto r_p   = cli.Post("/api/config", patch_body.dump(), "application/json");
+                auto r_c2  = cli.Get("/api/cli");
+                auto r_ve2 = cli.Get("/api/vram-estimate");
+                if (r_p && r_p->status == 200 && r_c2 && r_c2->status == 200 && r_ve2 && r_ve2->status == 200) {
+                    try {
+                        json pj = json::parse(r_p->body);
+                        json cj = json::parse(r_c2->body);
+                        json vj = json::parse(r_ve2->body);
+                        const std::string cli_s = cj.value("cli", "");
+                        http_free_ok = pj.contains("state") &&
+                                       pj["state"]["config"].value("n_ctx", 0) == 98304 &&
+                                       pj["state"]["config"].value("cache_disk_mib", 0) == 12288 &&
+                                       pj["state"]["config"].value("cache_ram", 0) == 6144 &&
+                                       pj["state"]["config"].value("kv_host_sparse", "") == "on" &&
+                                       cli_s.find("-c 98304") != std::string::npos &&
+                                       cli_s.find("--cache-ram 6144") != std::string::npos &&
+                                       cli_s.find("--kv-host-sparse") != std::string::npos &&
+                                       vj.contains("kv_host_sparse");
+                    } catch (...) {}
+                }
+            }
+
+            native_cfg_pass = def_ok && ser_ok && miss_ok && kv_mig_ok && rt_ok && free_entry_ok &&
+                              cli_a_ok && cli_sparse_ok && cli_kv_ok && cli_b_ok && cli_c_ok && cli_d_ok &&
+                              arch_ok && http_free_ok;
         }
 
         // Verify Issues #3, #4, #5: Native snapshot prefill/decode/last/active_slots/draft clamping & /api/requests
@@ -1942,6 +2039,15 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 html_ui_ok = hb.find("id=\"cfg-kv-k\"") != std::string::npos &&
                              hb.find("id=\"cfg-kv-v\"") != std::string::npos &&
                              hb.find("id=\"cfg-kv-preset\"") == std::string::npos &&
+                             hb.find("id=\"cfg-ctx\"") != std::string::npos &&
+                             hb.find("list=\"ctx-presets\"") != std::string::npos &&
+                             hb.find("<datalist id=\"ctx-presets\">") != std::string::npos &&
+                             hb.find("id=\"cfg-cache-disk\"") != std::string::npos &&
+                             hb.find("list=\"cache-disk-presets\"") != std::string::npos &&
+                             hb.find("<datalist id=\"cache-disk-presets\">") != std::string::npos &&
+                             hb.find("id=\"cfg-cache-ram\"") != std::string::npos &&
+                             hb.find("list=\"cache-ram-presets\"") != std::string::npos &&
+                             hb.find("<datalist id=\"cache-ram-presets\">") != std::string::npos &&
                              hb.find("id=\"req-pager\"") != std::string::npos &&
                              pos_sparse1 != std::string::npos &&
                              pos_sparse2 == std::string::npos &&
@@ -1963,23 +2069,25 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 { "world_size", 1 },
                 { "host_arena_mode", "WIN_PAGE_CACHE" },
                 { "host_embed", true },
+                { "kv_host_sparse", true },
                 { "host_stream_ffn_layers", 4 },
                 { "mmproj_lazy_gpu", true },
                 { "planned_static_weights_mib", 12300 },
-                { "planned_state_kv_mib", 1200 },
+                { "planned_state_kv_mib", 1 },
                 { "planned_scratch_mib", 256 },
                 { "planned_dynamic_pool_mib", 1100 },
                 { "planned_vision_extra_mib", 0 },
-                { "planned_total_vram_mib", 14856 },
+                { "planned_total_vram_mib", 13657 },
                 { "planned_vram_budget_mib", 15400 },
                 { "planned_vram_total_mib", 16304 },
                 { "vram_fits", true },
             };
             const bool e1_ok = valinor_parse_native_dry_run_vram_estimate(dry_full, true, e1) &&
                                e1.available && e1.fits &&
-                               e1.weights_mib == 12300 && e1.kv_mib == 1200 &&
+                               e1.weights_mib == 12300 && e1.kv_mib == 1 && e1.kv_host_sparse &&
+                               e1.summary.find("(host)") != std::string::npos &&
                                e1.scratch_mib == 256 && e1.dynamic_mib == 1100 &&
-                               e1.vision_mib == 0 && e1.total_vram_mib == 14856 &&
+                               e1.vision_mib == 0 && e1.total_vram_mib == 13657 &&
                                e1.budget_vram_mib == 15400 && e1.gpu_total_mib == 16304 &&
                                e1.host_stream_ffn_layers == 4 && e1.host_embed;
 

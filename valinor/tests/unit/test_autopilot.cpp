@@ -3091,3 +3091,159 @@ TEST_CASE("Round 1 Audit Regressions (F-AUTO-01, F-AUTO-02, F-AUTO-04, CAT4-01, 
     }
 }
 
+TEST_CASE("Host Sparse KV on dense Muse-Glimmer: Auto stays off; explicit --kv-host-sparse drops StateAndKv VRAM to ~1 MiB") {
+    auto make_muse_30b = [](uint64_t dense_mib) {
+        GgufModelSummary m = make_muse_q4k();
+        m.embedding_length    = 6656;
+        m.feed_forward_length = 19968;
+        m.head_count          = 32;
+        m.head_count_kv       = 2;
+        m.key_length          = 128;
+        m.sliding_window      = 2048;
+        m.vocab_size          = 202048;
+        m.dense_bytes         = dense_mib * kMiB;
+        m.total_tensor_bytes  = dense_mib * kMiB;
+        m.embed_bytes         = 722ULL * kMiB;
+        m.ffn_dense_bytes     = (dense_mib > 4000ULL) ? ((dense_mib - 3800ULL) * kMiB) : (dense_mib / 2ULL * kMiB);
+        return m;
+    };
+
+    MockEnv empty_env;
+
+    // 1. Auto default on Muse-Glimmer MUST stay kv_host_sparse == false (preserves Gate G1D matrices!)
+    for (int32_t ctx : {65536, 262144}) {
+        AutopilotInput in;
+        in.hw        = make_hw(true, 64, 56, {make_gpu(0, 120001, 16384, 960, 15419)});
+        in.model     = make_muse_30b(14947ULL);
+        in.overrides = parse_user_overrides({"-c", std::to_string(ctx), "-ctk", "q8", "-ctv", "q4"}, empty_env);
+        const auto p_auto = plan_autopilot(in);
+        REQUIRE(p_auto.supported);
+        CHECK_FALSE(p_auto.kv_host_sparse);
+        CHECK(p_auto.src_host_sparse == SettingSource::Autopilot);
+        CHECK(p_auto.planned_state_kv_mib > 250u);
+    }
+
+    // 2. Tight 16 GiB RX 9070 XT (DENSE_HOST_STREAM) at 64K and 256K: --kv-host-sparse drops StateAndKv to ~1 MiB
+    //    AND reduces overflow FFN layers (especially dramatically at 256K!).
+    for (int32_t ctx : {65536, 262144}) {
+        AutopilotInput base;
+        base.hw    = make_hw(true, 64, 56, {make_gpu(0, 120001, 16384, 960, 15419)});
+        base.model = make_muse_30b(14947ULL);
+
+        AutopilotInput in_off = base;
+        in_off.overrides = parse_user_overrides(
+            {"-c", std::to_string(ctx), "-ctk", "q8", "-ctv", "q4", "--no-kv-host-sparse"}, empty_env);
+        const auto p_off = plan_autopilot(in_off);
+        REQUIRE(p_off.supported);
+        CHECK_FALSE(p_off.kv_host_sparse);
+        CHECK(p_off.src_host_sparse == SettingSource::Cli);
+
+        AutopilotInput in_on = base;
+        in_on.overrides = parse_user_overrides(
+            {"-c", std::to_string(ctx), "-ctk", "q8", "-ctv", "q4", "--kv-host-sparse"}, empty_env);
+        const auto p_on = plan_autopilot(in_on);
+        REQUIRE(p_on.supported);
+        CHECK(p_on.kv_host_sparse);
+        CHECK(p_on.src_host_sparse == SettingSource::Cli);
+        CHECK(p_on.planned_state_kv_mib <= 2u);
+        CHECK(p_on.planned_state_kv_mib < p_off.planned_state_kv_mib);
+        CHECK(p_off.planned_state_kv_mib - p_on.planned_state_kv_mib >= (ctx >= 262144 ? 900u : 250u));
+        // Freed KV VRAM reduces total VRAM when K==0 (64K no-draft) and strictly reduces overflow FFN layers at 256K!
+        CHECK(p_on.host_stream_ffn_layers <= p_off.host_stream_ffn_layers);
+        if (ctx >= 262144) {
+            CHECK(p_off.host_stream_ffn_layers > 0u);
+            CHECK(p_on.host_stream_ffn_layers < p_off.host_stream_ffn_layers);
+        } else {
+            CHECK(p_on.planned_total_vram_mib < p_off.planned_total_vram_mib);
+        }
+        // Host RAM accounting reduces auto cache_ram when pinned host KV consumes host headroom
+        CHECK(p_on.cache_ram_mib <= p_off.cache_ram_mib);
+    }
+
+    // 2b. Tight 16 GiB RX 9070 XT + DFlash2 drafter at 64K and 256K: --kv-host-sparse strictly reduces
+    //     overflow FFN layers at BOTH 64K and 256K!
+    for (int32_t ctx : {65536, 262144}) {
+        AutopilotInput base;
+        base.hw      = make_hw(true, 64, 56, {make_gpu(0, 120001, 16384, 960, 15419)});
+        base.model   = make_muse_30b(14947ULL);
+        base.drafter = make_dflash2_draft(1788ULL * kMiB);
+        base.drafter->block_count             = 5;
+        base.drafter->selector_codebook_bytes = 200ULL * kMiB;
+        base.drafter->dflash_fc_bytes         = 119ULL * kMiB;
+
+        AutopilotInput in_off = base;
+        in_off.overrides = parse_user_overrides(
+            {"-c", std::to_string(ctx), "-ctk", "q8", "-ctv", "q4", "--no-kv-host-sparse"}, empty_env);
+        const auto p_off = plan_autopilot(in_off);
+        REQUIRE(p_off.supported);
+
+        AutopilotInput in_on = base;
+        in_on.overrides = parse_user_overrides(
+            {"-c", std::to_string(ctx), "-ctk", "q8", "-ctv", "q4", "--kv-host-sparse"}, empty_env);
+        const auto p_on = plan_autopilot(in_on);
+        REQUIRE(p_on.supported);
+        CHECK(p_on.kv_host_sparse);
+        CHECK(p_on.planned_state_kv_mib <= 2u);
+        CHECK(p_on.host_stream_ffn_layers < p_off.host_stream_ffn_layers);
+    }
+
+    // 3. Smaller dense model fitting in ALL_VRAM (e.g. Ora-2.5bpw ~10.5 GiB on 16 GiB RX 9070 XT) at 64K & 256K:
+    //    --kv-host-sparse drops StateAndKv AND Total VRAM by the full KV pool size!
+    for (int32_t ctx : {65536, 262144}) {
+        AutopilotInput base;
+        base.hw    = make_hw(true, 64, 56, {make_gpu(0, 120001, 16384, 960, 15419)});
+        base.model = make_muse_30b(10500ULL);
+
+        AutopilotInput in_off = base;
+        in_off.overrides = parse_user_overrides(
+            {"-c", std::to_string(ctx), "-ctk", "q8", "-ctv", "q4", "--no-kv-host-sparse"}, empty_env);
+        const auto p_off = plan_autopilot(in_off);
+        REQUIRE(p_off.supported);
+        CHECK(p_off.host_arena_mode == HostArenaMode::AllVram);
+        CHECK_FALSE(p_off.kv_host_sparse);
+
+        AutopilotInput in_on = base;
+        in_on.overrides = parse_user_overrides(
+            {"-c", std::to_string(ctx), "-ctk", "q8", "-ctv", "q4", "--kv-host-sparse"}, empty_env);
+        const auto p_on = plan_autopilot(in_on);
+        REQUIRE(p_on.supported);
+        CHECK(p_on.host_arena_mode == HostArenaMode::AllVram);
+        CHECK(p_on.kv_host_sparse);
+        CHECK(p_on.planned_state_kv_mib <= 2u);
+        CHECK(p_off.planned_state_kv_mib - p_on.planned_state_kv_mib >= (ctx >= 262144 ? 950u : 250u));
+        CHECK(p_off.planned_total_vram_mib - p_on.planned_total_vram_mib >= (ctx >= 262144 ? 950u : 250u));
+    }
+
+    // 4. --valinor-auto off + --kv-host-sparse (and VALINOR_KV_HOST_SPARSE=1 env var) ALSO drops StateAndKv to ~1 MiB!
+    {
+        AutopilotInput in_off;
+        in_off.hw    = make_hw(true, 64, 56, {make_gpu(0, 120001, 16384, 960, 15419)});
+        in_off.model = make_muse_30b(10500ULL);
+        in_off.overrides = parse_user_overrides(
+            {"--valinor-auto", "off", "-c", "262144", "-ctk", "q8", "-ctv", "q4", "--no-kv-host-sparse"}, empty_env);
+        const auto p_off = plan_autopilot(in_off);
+        REQUIRE(p_off.supported);
+        CHECK(p_off.autopilot_disabled);
+        CHECK_FALSE(p_off.kv_host_sparse);
+        CHECK(p_off.planned_state_kv_mib > 950u);
+
+        MockEnv sparse_env;
+        sparse_env.vars["VALINOR_KV_HOST_SPARSE"] = "1";
+        AutopilotInput in_env = in_off;
+        in_env.overrides = parse_user_overrides(
+            {"--valinor-auto", "off", "-c", "262144", "-ctk", "q8", "-ctv", "q4"}, sparse_env);
+        const auto p_env = plan_autopilot(in_env);
+        REQUIRE(p_env.supported);
+        CHECK(p_env.autopilot_disabled);
+        CHECK(p_env.kv_host_sparse);
+        CHECK(p_env.src_host_sparse == SettingSource::Env);
+        CHECK(p_env.planned_state_kv_mib <= 2u);
+        CHECK(p_off.planned_total_vram_mib - p_env.planned_total_vram_mib >= 950u);
+
+        // Verify JSON dry-run output emits kv_host_sparse=true and planned_state_kv_mib <= 2
+        const auto j = nlohmann::json::parse(format_autopilot_plan_json(p_env));
+        CHECK(j.at("kv_host_sparse").get<bool>() == true);
+        CHECK(j.at("planned_state_kv_mib").get<uint64_t>() <= 2u);
+    }
+}
+
