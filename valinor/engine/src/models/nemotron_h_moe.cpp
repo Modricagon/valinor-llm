@@ -3184,8 +3184,20 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                               : 0u;
     const uint64_t next_sq = ++step_seq_;
     const bool use_grammar = compute_logits && !grammar_bitmask.empty();
-    const uint32_t hist_len = compute_logits
-                                  ? std::min<uint32_t>(static_cast<uint32_t>(history_tokens.size()),
+    const bool has_penalties =
+        compute_logits && (sampling.repeat_last_n != 0) &&
+        ((sampling.repeat_penalty != 1.0f) ||
+         (sampling.presence_penalty != 0.0f) ||
+         (sampling.frequency_penalty != 0.0f));
+    std::span<const int32_t> eff_history = history_tokens;
+    if (!has_penalties) {
+        eff_history = {};
+    } else if (sampling.repeat_last_n > 0 &&
+               static_cast<size_t>(sampling.repeat_last_n) < eff_history.size()) {
+        eff_history = eff_history.subspan(eff_history.size() - static_cast<size_t>(sampling.repeat_last_n));
+    }
+    const uint32_t hist_len = has_penalties
+                                  ? std::min<uint32_t>(static_cast<uint32_t>(eff_history.size()),
                                                        ranks_[0].max_history_tokens)
                                   : 0u;
 
@@ -3258,7 +3270,7 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                 if (auto st = stage_copy(rs.grammar_mask_dev, grammar_bitmask.data(), copy_w * sizeof(uint32_t)); !st.ok()) return st;
             }
             if (hist_len > 0u) {
-                const int32_t* h_src = history_tokens.data() + (history_tokens.size() - hist_len);
+                const int32_t* h_src = eff_history.data() + (eff_history.size() - hist_len);
                 if (auto st = stage_copy(rs.history_tokens_dev, h_src, static_cast<size_t>(hist_len) * sizeof(int32_t)); !st.ok()) return st;
             }
 
@@ -3279,6 +3291,10 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
             sp->min_p              = sampling.min_p;
             sp->top_k              = sampling.top_k;
             sp->typical_p          = sampling.typical_p;
+            sp->repeat_penalty     = has_penalties ? sampling.repeat_penalty : 1.0f;
+            sp->presence_penalty   = has_penalties ? sampling.presence_penalty : 0.0f;
+            sp->frequency_penalty  = has_penalties ? sampling.frequency_penalty : 0.0f;
+            sp->history_len        = hist_len;
             sp->rng_seed           = sampling.rng_seed;
             sp->rng_counter        = sampling.rng_counter;
             sp->use_grammar_mask   = use_grammar ? 1u : 0u;
@@ -3289,6 +3305,7 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
             sp->tree_parent_dev    = is_verify ? rs.tree_parent_dev : nullptr;
             sp->tree_mask_dev      = is_verify ? rs.tree_mask_dev : nullptr;
             sp->grammar_mask_dev   = use_grammar ? rs.grammar_mask_dev : nullptr;
+            sp->history_tokens_dev = (hist_len > 0u) ? rs.history_tokens_dev : nullptr;
             sp->mailbox_dev        = mailbox_.device_ptr();
             if (auto ust = rs.step_params.upload_async(strm); !ust.ok()) {
                 return ust;
@@ -3323,7 +3340,6 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
             const uint32_t tag = is_verify ? kGraphTagVerify : kGraphTagDecode1;
             const uint32_t aux = (rec_slot << 8u) | (bucket << 3u) |
                                  (use_grammar ? 4u : 0u) |
-                                 ((hist_len > 0u) ? 2u : 0u) |
                                  (capture_taps ? 1u : 0u);
             const runtime::GraphKey key{tag, T, aux};
             if (auto st = rs.graph_cache.execute_or_capture(
@@ -3351,7 +3367,6 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
         const uint32_t tag = is_verify ? kGraphTagTp2Verify : kGraphTagTp2Decode1;
         const uint32_t aux = (rec_slot << 8u) | (bucket << 3u) |
                              (use_grammar ? 4u : 0u) |
-                             ((hist_len > 0u) ? 2u : 0u) |
                              (capture_taps ? 1u : 0u);
         const runtime::GraphKey key{tag, T, aux};
         const bool fast_hit = graph_eligible &&

@@ -4391,7 +4391,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
         (use_header_tap_bufs ? 16u : 0u);
     const bool profiling          = roofline_profiler_.is_enabled();
     const bool allow_static_graph =
-        use_static_graph && run_lm_head && !has_penalties && !profiling && active_image_embeddings_.empty();
+        use_static_graph && run_lm_head && !profiling && active_image_embeddings_.empty();
     bench::RooflineProfiler* prof_ptr = profiling ? &roofline_profiler_ : nullptr;
 
     const bool use_fused_tp2_p2p =
@@ -4518,6 +4518,10 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             sp->use_grammar_mask   = has_grammar ? 1u : 0u;
             sp->draft_n_nodes      = verify_sample ? n_tree_nodes : 1u;
             sp->typical_p          = sampling.typical_p;
+            sp->repeat_penalty     = has_penalties ? sampling.repeat_penalty : 1.0f;
+            sp->presence_penalty   = has_penalties ? sampling.presence_penalty : 0.0f;
+            sp->frequency_penalty  = has_penalties ? sampling.frequency_penalty : 0.0f;
+            sp->history_len        = (has_penalties && hist_len > 0u) ? hist_len : 0u;
             sp->kv_block_table_dev = rs.kv_pools.full_block_table_dev();
             sp->kv_write_slots_dev = rs.kv_pools.write_slots_dev();
             sp->kv_seq_lens_dev    = nullptr;
@@ -4525,6 +4529,7 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
             sp->tree_parent_dev    = verify_sample ? rs.tree_parent_dev : nullptr;
             sp->tree_mask_dev      = is_tree_verify ? rs.tree_mask_dev : nullptr;
             sp->grammar_mask_dev   = has_grammar ? rs.grammar_mask_dev : nullptr;
+            sp->history_tokens_dev = (has_penalties && hist_len > 0u) ? rs.history_tokens_dev : nullptr;
             sp->mailbox_dev        = mailbox_.device_ptr();
 
             if (auto sp_st = rs.step_params.upload_async(stream); !sp_st.ok()) {

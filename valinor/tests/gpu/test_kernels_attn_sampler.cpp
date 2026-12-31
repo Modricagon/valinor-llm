@@ -1284,6 +1284,13 @@ TEST_CASE("GPU: HIP Graph vs --no-graphs bit-exact equivalence (memcmp == 0) acr
         auto d_dtoks   = upload_vec(dev_id, dtoks);
         auto d_tmask   = upload_vec(dev_id, tmask);
         auto d_gmask   = upload_vec(dev_id, gmask);
+        // Dynamic penalty history tokens (populated when step % 4 == 2 to prove static HIP graphs
+        // captured with zero penalties honor dynamic repeat/presence/frequency penalties & history_len!)
+        const std::vector<int32_t> h_pen_hist = {
+            dtoks[0], dtoks[1], dtoks[2], dtoks[3],
+            dtoks[0], dtoks[0], 0, 1
+        };
+        auto d_pen_hist = upload_vec(dev_id, h_pen_hist);
 
         auto sp = StepParamsBuffer::create(dev_id, true).value();
         auto mb = CoherentMailboxBuffer::create().value();
@@ -1387,6 +1394,11 @@ TEST_CASE("GPU: HIP Graph vs --no-graphs bit-exact equivalence (memcmp == 0) acr
             hp->top_k              = 32;
             hp->top_p              = 0.9f;
             hp->min_p              = 0.05f;
+            const bool pen_on      = ((step % 4u) == 2u);
+            hp->repeat_penalty     = pen_on ? 2.2f : 1.0f;
+            hp->presence_penalty   = pen_on ? 3.0f : 0.0f;
+            hp->frequency_penalty  = pen_on ? 1.5f : 0.0f;
+            hp->history_len        = pen_on ? static_cast<uint32_t>(h_pen_hist.size()) : 0u;
             hp->rng_seed           = 0xABCDEF01ull;
             hp->rng_counter        = step;
             hp->draft_n_nodes      = T;
@@ -1396,6 +1408,7 @@ TEST_CASE("GPU: HIP Graph vs --no-graphs bit-exact equivalence (memcmp == 0) acr
             hp->tree_parent_dev    = d_parents.as<int32_t>();
             hp->tree_mask_dev      = d_tmask.as<uint32_t>();
             hp->grammar_mask_dev   = d_gmask.as<uint32_t>();
+            hp->history_tokens_dev = pen_on ? d_pen_hist.as<int32_t>() : nullptr;
             hp->mailbox_dev        = mb.device_ptr();
             REQUIRE(sp.upload_async(stream).ok());
 
