@@ -6,6 +6,17 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-31 — Valinor Native: LoRA VRAM Accounting & Launcher Memory Bar Color (WP 2.3C)
+
+- **Fast Zone-1 LoRA VRAM estimation & Autopilot accounting (`valinor/engine/src/hooks/lora_hook.cpp`, `valinor/core/src/autopilot.cpp`, `valinor/server/src/main.cpp`):**
+  - Added header-only GGUF tensor-table estimators `estimate_lora_gguf_vram_bytes()` and `estimate_lora_list_vram_bytes()` that compute exact per-rank FP16 LoRA GPU footprint (256-byte aligned `lora_a`/`lora_b` tensors + `max_batch * 256 * sizeof(float)` activation scratch) without reading bulk tensor payloads.
+  - Added `AutopilotInput::lora_weights_bytes` and `AutopilotPlan::planned_lora_mib` (serialized as `"planned_lora_mib"` in `--valinor-auto-dry-run --json` and printed in dry-run text). When `--lora` adapters are configured, Autopilot deducts per-rank LoRA VRAM before sizing MoE resident expert pools / `host_stream_ffn_layers` / `vram_fits` and includes `planned_lora_mib` in `planned_total_vram_mib` (zero-LoRA plans remain bit-identical).
+- **Launcher VRAM bar & reactivity (`tools/valinor-launcher/launcher-core.{h,cpp}`, `web/{style.css,app.js,tooltips.js}`, `valinor-launcher.cpp`):**
+  - Added `lora_mib` to `ValinorVramEstimate` and `/api/vram-estimate` JSON, parsing `"planned_lora_mib"` from Native dry-run (with file-size fallback for Classic estimates), and keeping LoRA add/toggle/remove reactive in the estimate fingerprint.
+  - Added an **Amethyst Violet** (`--lora`: `#9333ea` light / `#a855f7` dark) `LoRA` segment to the Launcher VRAM tower with hover highlighting and click-to-jump directly to the `LoRA` tuning section.
+
+---
+
 ## 2026-12-31 — Valinor Native: Lossless Deterministic-Tree Speculative Verification & UTF-8 Safe Logprobs JSON
 
 - **What changed (`valinor/engine/src/kernels/tp_sampler.hip`, `reference_cpu.cpp`, `spec/tree_builder.cpp`, `spec/suffix_drafter.{hpp,cpp}`):**

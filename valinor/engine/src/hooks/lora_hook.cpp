@@ -237,11 +237,9 @@ std::vector<uint8_t> encode_f32_matrix_for_gguf(
     return out;
 }
 
-#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
 uint64_t align_up_256(uint64_t v) noexcept {
     return (v + 255ull) & ~255ull;
 }
-#endif
 
 } // namespace
 
@@ -703,6 +701,80 @@ core::Result<LoraAdapterWeights> load_lora_adapter_host(
 
     out.spec.content_hash = compute_adapter_content_hash(out);
     return out;
+}
+
+core::Result<uint64_t> estimate_lora_gguf_vram_bytes(
+    const std::filesystem::path& path,
+    const core::IFileSystem* fs) {
+    core::RealFileSystem real_fs;
+    const core::IFileSystem& io = (fs != nullptr) ? *fs : real_fs;
+
+    core::GgufReadOptions opts{};
+    opts.skip_large_arrays      = true;
+    opts.validate_tensor_bounds = true;
+    auto gguf_res = core::read_gguf_file(path, opts, &io);
+    if (!gguf_res.ok()) {
+        return gguf_res.status();
+    }
+    const auto& gguf = gguf_res.value();
+
+    const auto* gen_type = gguf.find_kv("general.type");
+    const auto* adp_type = gguf.find_kv("adapter.type");
+    if (gen_type == nullptr || gen_type->as_string().value_or("") != "adapter" ||
+        adp_type == nullptr || adp_type->as_string().value_or("") != "lora") {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "LoRA GGUF '" + path.string() + "' missing required general.type=='adapter' and adapter.type=='lora'");
+    }
+
+    uint64_t total_bytes  = 0u;
+    uint64_t lora_tensors = 0u;
+    for (const auto& t : gguf.tensors) {
+        if (!t.name.ends_with(".weight.lora_a") && !t.name.ends_with(".weight.lora_b")) {
+            continue;
+        }
+        if (t.n_dims != 2u || t.dims[0] == 0u || t.dims[1] == 0u) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "LoRA GGUF '" + path.string() + "' requires non-empty 2D shape for tensor '" + t.name + "'");
+        }
+        if (t.quant_type != core::GgufQuantType::F16 &&
+            t.quant_type != core::GgufQuantType::F32 &&
+            t.quant_type != core::GgufQuantType::BF16) {
+            return core::Status::Error(
+                core::ErrorCode::UnsupportedFormat,
+                "LoRA GGUF '" + path.string() + "' tensor '" + t.name + "' uses unsupported quant type");
+        }
+        const uint64_t fp16_bytes = t.dims[0] * t.dims[1] * sizeof(uint16_t);
+        total_bytes += align_up_256(fp16_bytes);
+        ++lora_tensors;
+    }
+    if (lora_tensors == 0u) {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "LoRA GGUF '" + path.string() + "' contains zero LoRA tensors");
+    }
+    return std::max<uint64_t>(total_bytes, 256ull);
+}
+
+core::Result<uint64_t> estimate_lora_list_vram_bytes(
+    std::span<const std::filesystem::path> paths,
+    uint32_t max_batch,
+    const core::IFileSystem* fs) {
+    if (paths.empty()) {
+        return uint64_t{0u};
+    }
+    uint64_t total_bytes = 0u;
+    for (const auto& p : paths) {
+        auto one = estimate_lora_gguf_vram_bytes(p, fs);
+        if (!one.ok()) {
+            return one.status();
+        }
+        total_bytes += one.value();
+    }
+    const uint64_t scratch_bytes =
+        static_cast<uint64_t>(std::max<uint32_t>(max_batch, 32u)) * kMaxLoraRank * sizeof(float);
+    return total_bytes + scratch_bytes;
 }
 
 core::Status write_synthetic_lora_gguf(

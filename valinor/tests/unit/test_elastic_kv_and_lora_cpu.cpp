@@ -2338,3 +2338,151 @@ TEST_CASE("WP2.3B: --lora-default CLI parsing, resolver, canonical fingerprints 
               ErrorCode::InvalidArgument); // GPU ranks uninitialized
     }
 }
+
+TEST_CASE("WP 2.3C: estimate_lora_gguf_vram_bytes & list estimator (F32/F16/BF16, token_embd, errors)") {
+    InMemFs fs;
+    auto align256 = [](uint64_t v) -> uint64_t { return (v + 255ull) & ~255ull; };
+
+    // 1. F16, F32, and BF16 LoRA GGUFs with identical shapes (projection + token_embd) must yield
+    //    identical per-rank FP16 weight slab bytes (256 B aligned per tensor), matching LoraHook::init_gpu_ranks().
+    auto make_spec = [](GgufQuantType qt) {
+        SyntheticLoraSpec sp{};
+        sp.name         = "vram-est-lora";
+        sp.architecture = "muse-glimmer";
+        sp.alpha        = 32.0f;
+
+        SyntheticLoraPairSpec q{};
+        q.layer_idx = 0u;
+        q.proj      = ProjectionKind::AttnQ;
+        q.in_dim    = 128u;
+        q.out_dim   = 64u;
+        q.rank      = 16u;
+        q.qtype     = qt;
+        sp.pairs.push_back(q);
+
+        SyntheticLoraPairSpec ffn{};
+        ffn.layer_idx = 1u;
+        ffn.proj      = ProjectionKind::FfnDown;
+        ffn.in_dim    = 96u;
+        ffn.out_dim   = 128u;
+        ffn.rank      = 12u; // intentionally non-256-aligned byte size to verify 256 B alignment
+        ffn.qtype     = qt;
+        sp.pairs.push_back(ffn);
+
+        SyntheticLoraPairSpec emb{};
+        emb.layer_idx = 0u;
+        emb.proj      = ProjectionKind::TokenEmbd;
+        emb.in_dim    = 257u; // vocab_size
+        emb.out_dim   = 128u; // hidden_size
+        emb.rank      = 8u;
+        emb.qtype     = qt;
+        sp.pairs.push_back(emb);
+
+        return sp;
+    };
+
+    const uint64_t expected_one =
+        align256(128ull * 16ull * 2ull) + align256(16ull * 64ull * 2ull) +
+        align256(96ull * 12ull * 2ull) + align256(12ull * 128ull * 2ull) +
+        align256(8ull * 257ull * 2ull) + align256(8ull * 128ull * 2ull);
+
+    REQUIRE(write_synthetic_lora_gguf("mem/lora_f16.gguf", make_spec(GgufQuantType::F16), &fs).ok());
+    REQUIRE(write_synthetic_lora_gguf("mem/lora_f32.gguf", make_spec(GgufQuantType::F32), &fs).ok());
+    REQUIRE(write_synthetic_lora_gguf("mem/lora_bf16.gguf", make_spec(GgufQuantType::BF16), &fs).ok());
+
+    const auto r_f16  = estimate_lora_gguf_vram_bytes("mem/lora_f16.gguf", &fs);
+    const auto r_f32  = estimate_lora_gguf_vram_bytes("mem/lora_f32.gguf", &fs);
+    const auto r_bf16 = estimate_lora_gguf_vram_bytes("mem/lora_bf16.gguf", &fs);
+    REQUIRE(r_f16.ok());
+    REQUIRE(r_f32.ok());
+    REQUIRE(r_bf16.ok());
+    CHECK(r_f16.value() == expected_one);
+    CHECK(r_f32.value() == expected_one);
+    CHECK(r_bf16.value() == expected_one);
+
+    // 2. Multi-adapter list summing + per-rank activation scratch (max(max_batch, 32) * 256 * 4)
+    {
+        const std::vector<std::filesystem::path> empty_list;
+        auto r0 = estimate_lora_list_vram_bytes(empty_list, 2048u, &fs);
+        REQUIRE(r0.ok());
+        CHECK(r0.value() == 0ull);
+
+        const std::vector<std::filesystem::path> two = {"mem/lora_f16.gguf", "mem/lora_f32.gguf"};
+        auto r2 = estimate_lora_list_vram_bytes(two, 2048u, &fs);
+        REQUIRE(r2.ok());
+        CHECK(r2.value() == 2ull * expected_one + 2048ull * kMaxLoraRank * sizeof(float));
+
+        auto r_small_b = estimate_lora_list_vram_bytes(two, 8u, &fs);
+        REQUIRE(r_small_b.ok());
+        CHECK(r_small_b.value() == 2ull * expected_one + 32ull * kMaxLoraRank * sizeof(float));
+
+        const std::vector<std::filesystem::path> with_bad = {"mem/lora_f16.gguf", "mem/missing.gguf"};
+        CHECK_FALSE(estimate_lora_list_vram_bytes(with_bad, 2048u, &fs).ok());
+    }
+
+    // 3. Error & edge branches: missing file, non-adapter metadata, zero LoRA tensors, 1D shape, unsupported quant
+    CHECK_FALSE(estimate_lora_gguf_vram_bytes("mem/does_not_exist.gguf", &fs).ok());
+
+    auto write_raw_gguf = [&](const std::filesystem::path& p,
+                              const std::vector<std::pair<std::string, std::string>>& str_kvs,
+                              const std::vector<std::tuple<std::string, std::vector<uint64_t>, uint32_t, uint64_t>>& tensors) {
+        std::vector<uint8_t> b;
+        auto push_u32 = [&](uint32_t v) {
+            const size_t pos = b.size();
+            b.resize(pos + 4u);
+            std::memcpy(b.data() + pos, &v, 4u);
+        };
+        auto push_u64 = [&](uint64_t v) {
+            const size_t pos = b.size();
+            b.resize(pos + 8u);
+            std::memcpy(b.data() + pos, &v, 8u);
+        };
+        auto push_str = [&](std::string_view s) {
+            push_u64(s.size());
+            b.insert(b.end(), s.begin(), s.end());
+        };
+        push_u32(0x46554747u); // GGUF
+        push_u32(3u);
+        push_u64(tensors.size());
+        push_u64(str_kvs.size());
+        for (const auto& [k, v] : str_kvs) {
+            push_str(k);
+            push_u32(static_cast<uint32_t>(valinor::core::GgufValueType::String));
+            push_str(v);
+        }
+        uint64_t rel_off = 0u;
+        for (const auto& [name, dims, qtype, nbytes] : tensors) {
+            push_str(name);
+            push_u32(static_cast<uint32_t>(dims.size()));
+            for (uint64_t d : dims) push_u64(d);
+            push_u32(qtype);
+            push_u64(rel_off);
+            rel_off += ((nbytes + 31ull) & ~31ull);
+        }
+        while ((b.size() % 32u) != 0u) b.push_back(0u);
+        b.resize(b.size() + static_cast<size_t>(rel_off), 0u);
+        REQUIRE(fs.write_all(p, b).ok());
+    };
+
+    // Missing adapter metadata
+    write_raw_gguf("mem/not_adapter.gguf", {{"general.type", "model"}}, {});
+    CHECK(estimate_lora_gguf_vram_bytes("mem/not_adapter.gguf", &fs).status().code == ErrorCode::CorruptFormat);
+
+    // Adapter metadata present, only non-LoRA tensor (hits continue + zero LoRA tensors)
+    write_raw_gguf("mem/empty_lora.gguf",
+                   {{"general.type", "adapter"}, {"adapter.type", "lora"}},
+                   {{"blk.0.attn_norm.weight", {16u}, static_cast<uint32_t>(GgufQuantType::F16), 32u}});
+    CHECK(estimate_lora_gguf_vram_bytes("mem/empty_lora.gguf", &fs).status().code == ErrorCode::CorruptFormat);
+
+    // 1D LoRA tensor -> CorruptFormat
+    write_raw_gguf("mem/bad_dims_lora.gguf",
+                   {{"general.type", "adapter"}, {"adapter.type", "lora"}},
+                   {{"blk.0.attn_q.weight.lora_a", {16u}, static_cast<uint32_t>(GgufQuantType::F16), 32u}});
+    CHECK(estimate_lora_gguf_vram_bytes("mem/bad_dims_lora.gguf", &fs).status().code == ErrorCode::CorruptFormat);
+
+    // Unsupported quant type (Q4_0) on LoRA tensor -> UnsupportedFormat
+    write_raw_gguf("mem/bad_quant_lora.gguf",
+                   {{"general.type", "adapter"}, {"adapter.type", "lora"}},
+                   {{"blk.0.attn_q.weight.lora_a", {32u, 4u}, static_cast<uint32_t>(GgufQuantType::Q4_0), 72u}});
+    CHECK(estimate_lora_gguf_vram_bytes("mem/bad_quant_lora.gguf", &fs).status().code == ErrorCode::UnsupportedFormat);
+}

@@ -409,7 +409,8 @@ void check_four_invariants(
         plan.planned_state_kv_mib +
         plan.planned_scratch_mib +
         plan.planned_dynamic_pool_mib +
-        plan.planned_vision_extra_mib;
+        plan.planned_vision_extra_mib +
+        plan.planned_lora_mib;
     CHECK(zone_sum == plan.planned_total_vram_mib);
     CHECK(plan.planned_total_vram_mib > 0u);
     CHECK(plan.planned_state_kv_mib > 0u);
@@ -1287,5 +1288,216 @@ TEST_CASE("WP 2.2B Nemotron-H / Cascade-3 Autopilot Matrix: Win11 16 GiB Overflo
         in_tight.overrides.src_host_embed = SettingSource::Cli;
         const auto p_zero = plan_autopilot(in_tight);
         CHECK(p_zero.moe_vram_expert_budget_mib == 0u);
+    }
+}
+
+TEST_CASE("WP 2.3C: LoRA VRAM accounting in Autopilot (0-LoRA parity, MoE shrink, tight dense offload & OOM)") {
+    const auto models = build_models();
+    const auto find_model = [&](std::string_view lbl) -> const GgufModelSummary& {
+        for (const auto& m : models) {
+            if (m.label == lbl) return m.summary;
+        }
+        FAIL("Missing test model: " << lbl);
+        return models.front().summary;
+    };
+
+    GgufModelSummary muse_dflash{};
+    muse_dflash.architecture       = "dflash";
+    muse_dflash.draft_kind         = DraftKind::DFlash2;
+    muse_dflash.block_count        = 5u;
+    muse_dflash.total_tensor_bytes = 1925ULL * kMiB;
+    muse_dflash.dflash_fc_bytes    = 443ULL * kMiB;
+
+    GgufModelSummary c3_dflash{};
+    c3_dflash.architecture       = "dflash";
+    c3_dflash.draft_kind         = DraftKind::DFlash2;
+    c3_dflash.block_count        = 5u;
+    c3_dflash.total_tensor_bytes = 550ULL * kMiB;
+    c3_dflash.dflash_fc_bytes    = 19ULL * kMiB;
+
+    // 1. Zero-LoRA parity & JSON/text schema verification
+    {
+        AutopilotInput in{};
+        in.hw = make_hw(true, 16u, 64u * 1024u, 48u * 1024u, {
+            make_gpu(0, 120001u, 16191u, 640u, 15100u),
+        });
+        in.model              = find_model("llama-8B");
+        in.lora_weights_bytes = 0u;
+        const auto p0 = plan_autopilot(in);
+        REQUIRE(p0.supported);
+        CHECK(p0.planned_lora_mib == 0u);
+        const auto j0 = nlohmann::json::parse(format_autopilot_plan_json(p0));
+        CHECK(j0.at("planned_lora_mib").get<uint64_t>() == 0u);
+        CHECK(j0.at("vram_fits").get<bool>());
+        CHECK(format_autopilot_plan_text(p0).find("LoRA=0 MiB") != std::string::npos);
+
+        // Add 512 MiB LoRA -> planned_lora_mib == 512 and total increases by 512 MiB on ample-headroom 8B model
+        in.lora_weights_bytes = 512ULL * kMiB;
+        const auto p_lora = plan_autopilot(in);
+        REQUIRE(p_lora.supported);
+        CHECK(p_lora.planned_lora_mib == 512u);
+        CHECK(p_lora.planned_total_vram_mib == p0.planned_total_vram_mib + 512u);
+        CHECK(p_lora.planned_total_vram_mib <= p_lora.planned_vram_budget_mib);
+        const auto jl = nlohmann::json::parse(format_autopilot_plan_json(p_lora));
+        CHECK(jl.at("planned_lora_mib").get<uint64_t>() == 512u);
+        CHECK(jl.at("planned_total_vram_mib").get<uint64_t>() == p_lora.planned_total_vram_mib);
+        CHECK(format_autopilot_plan_text(p_lora).find("LoRA=512 MiB") != std::string::npos);
+
+        // --valinor-auto off also records planned_lora_mib cleanly
+        in.overrides.auto_enabled = false;
+        const auto p_manual = plan_autopilot(in);
+        REQUIRE(p_manual.supported);
+        CHECK(p_manual.autopilot_disabled);
+        CHECK(p_manual.planned_lora_mib == 512u);
+        CHECK(p_manual.planned_total_vram_mib ==
+              p_manual.planned_static_weights_mib + p_manual.planned_state_kv_mib +
+              p_manual.planned_scratch_mib + p_manual.planned_dynamic_pool_mib +
+              p_manual.planned_vision_extra_mib + p_manual.planned_lora_mib);
+    }
+
+    // 2. MoE (nemotron_h_moe on Win11 16 GiB RX 9070 XT): 512 MiB LoRA shrinks resident expert budget cleanly
+    {
+        AutopilotInput in{};
+        in.hw = make_hw(true, 16u, 64u * 1024u, 48u * 1024u, {
+            make_gpu(0, 120001u, 16191u, 640u, 15100u),
+        });
+        in.model   = find_model("nemotron-30B-MoE");
+        in.drafter = c3_dflash;
+
+        const auto p_base = plan_autopilot(in);
+        REQUIRE(p_base.supported);
+        CHECK(p_base.planned_lora_mib == 0u);
+        REQUIRE(p_base.moe_vram_expert_budget_mib > 1024u);
+
+        in.lora_weights_bytes = 512ULL * kMiB;
+        const auto p_lora = plan_autopilot(in);
+        REQUIRE(p_lora.supported);
+        CHECK(p_lora.planned_lora_mib == 512u);
+        CHECK(p_lora.moe_vram_expert_budget_mib < p_base.moe_vram_expert_budget_mib);
+        CHECK(p_base.moe_vram_expert_budget_mib - p_lora.moe_vram_expert_budget_mib >= 480u);
+        CHECK(p_lora.planned_total_vram_mib <= p_lora.planned_vram_budget_mib);
+        check_four_invariants(in, p_lora, "win16g-c3-lora-512m");
+    }
+
+    // 3. Tight 16 GiB Dense (Muse-Glimmer 30B Q4_K + DFlash2 on RX 9070 XT):
+    //    512 MiB LoRA increases host_stream_ffn_layers cleanly instead of OOMing!
+    {
+        AutopilotInput in{};
+        in.hw = make_hw(true, 16u, 64u * 1024u, 48u * 1024u, {
+            make_gpu(0, 120001u, 16191u, 640u, 15100u),
+        });
+        in.model   = find_model("muse-INT4-Q4_K");
+        in.drafter = muse_dflash;
+
+        const auto p_base = plan_autopilot(in);
+        REQUIRE(p_base.supported);
+        CHECK(p_base.host_arena_mode == HostArenaMode::DenseHostStream);
+        CHECK(p_base.planned_lora_mib == 0u);
+
+        in.lora_weights_bytes = 512ULL * kMiB;
+        const auto p_lora = plan_autopilot(in);
+        REQUIRE(p_lora.supported);
+        CHECK(p_lora.host_arena_mode == HostArenaMode::DenseHostStream);
+        CHECK(p_lora.planned_lora_mib == 512u);
+        CHECK(p_lora.host_stream_ffn_layers > p_base.host_stream_ffn_layers);
+        CHECK(p_lora.planned_total_vram_mib <= p_lora.planned_vram_budget_mib);
+        CHECK(p_lora.planned_total_vram_mib ==
+              p_lora.planned_static_weights_mib + p_lora.planned_state_kv_mib +
+              p_lora.planned_scratch_mib + p_lora.planned_dynamic_pool_mib +
+              p_lora.planned_vision_extra_mib + p_lora.planned_lora_mib);
+        check_four_invariants(in, p_lora, "win16g-muse-lora-512m");
+    }
+
+    // 4. Tight 16 GiB Dense with --no-dense-host-stream: LoRA pushes over budget -> vram_fits=false / OOM guard
+    {
+        AutopilotInput in{};
+        in.hw = make_hw(true, 16u, 64u * 1024u, 48u * 1024u, {
+            make_gpu(0, 120001u, 16191u, 640u, 15100u),
+        });
+        in.model = find_model("muse-Ora-2.5bpw");
+        in.overrides.dense_host_stream     = false;
+        in.overrides.src_dense_host_stream = SettingSource::Cli;
+        in.overrides.n_ctx                 = 16384;
+        in.overrides.src_ctx               = SettingSource::Cli;
+
+        const auto p_base = plan_autopilot(in);
+        REQUIRE(p_base.supported);
+        const auto j_base = nlohmann::json::parse(format_autopilot_plan_json(p_base));
+        CHECK(j_base.at("vram_fits").get<bool>());
+
+        in.lora_weights_bytes = 2560ULL * kMiB;
+        const auto p_over = plan_autopilot(in);
+        const auto j_over = nlohmann::json::parse(format_autopilot_plan_json(p_over));
+        CHECK(j_over.at("planned_lora_mib").get<uint64_t>() == 2560u);
+        CHECK_FALSE(j_over.at("vram_fits").get<bool>());
+
+        // Massive LoRA triggers clean OOM guard with LoRA= diagnostics
+        in.lora_weights_bytes = 14000ULL * kMiB;
+        const auto p_oom = plan_autopilot(in);
+        CHECK_FALSE(p_oom.supported);
+        CHECK(p_oom.reject_reason.find("LoRA=14000") != std::string::npos);
+    }
+
+    // 5. Dual-GPU TP=2 (2x RX 7900 XT): LoRA is replicated per rank and accounted in planned_total_vram_mib
+    {
+        AutopilotInput in{};
+        in.hw = make_hw(false, 16u, 128u * 1024u, 96u * 1024u, {
+            make_gpu(0, 110000u, 20480u, 384u),
+            make_gpu(1, 110000u, 20480u, 384u),
+        });
+        in.model              = find_model("muse-INT4-Q4_K");
+        in.drafter            = muse_dflash;
+        in.lora_weights_bytes = 512ULL * kMiB;
+        const auto p_tp = plan_autopilot(in);
+        REQUIRE(p_tp.supported);
+        CHECK(p_tp.world_size == 2);
+        CHECK(p_tp.planned_lora_mib == 512u);
+        CHECK(p_tp.planned_total_vram_mib <= p_tp.planned_vram_budget_mib);
+        check_four_invariants(in, p_tp, "lin20-2x-muse-lora-512m");
+    }
+
+    // 6. Quant parity sweep for LoRA accounting across compact/native quant families on nemotron_h_moe
+    {
+        for (GgufQuantType qt : {GgufQuantType::Q2_0, GgufQuantType::Q4_0, GgufQuantType::Q4_1,
+                                 GgufQuantType::MXFP4, GgufQuantType::NVFP4, GgufQuantType::BF16,
+                                 GgufQuantType::F16, GgufQuantType::FP8}) {
+            AutopilotInput in{};
+            in.hw = make_hw(false, 16u, 128u * 1024u, 96u * 1024u, {
+                make_gpu(0, 110000u, 20480u, 128u),
+                make_gpu(1, 110000u, 20480u, 128u),
+            });
+            in.model                       = find_model("nemotron-30B-MoE");
+            in.model.dominant_weight_quant = qt;
+            in.lora_weights_bytes          = 512ULL * kMiB;
+            const auto p_q = plan_autopilot(in);
+            REQUIRE(p_q.supported);
+            CHECK(p_q.planned_lora_mib == 512u);
+            CHECK(p_q.planned_total_vram_mib <= p_q.planned_vram_budget_mib);
+            check_four_invariants(in, p_q, "lin20-2x-c3-lora-quant-parity");
+        }
+    }
+
+    // 7. Tight 16 GiB dense + LoRA with explicit --ubatch-size / --batch-size overrides during step-down
+    {
+        for (bool use_ubatch : {true, false}) {
+            AutopilotInput in{};
+            in.hw = make_hw(true, 16u, 24u * 1024u, 14u * 1024u, {
+                make_gpu(0, 120001u, 16191u, 640u, 15100u),
+            });
+            in.model              = find_model("muse-INT4-Q4_K");
+            in.drafter            = muse_dflash;
+            in.lora_weights_bytes = 512ULL * kMiB;
+            if (use_ubatch) {
+                in.overrides.n_ubatch   = 512;
+                in.overrides.src_ubatch = SettingSource::Cli;
+            } else {
+                in.overrides.n_batch    = 512;
+                in.overrides.src_batch  = SettingSource::Cli;
+            }
+            const auto p_ov = plan_autopilot(in);
+            REQUIRE(p_ov.supported);
+            CHECK(p_ov.planned_lora_mib == 512u);
+            CHECK(p_ov.planned_total_vram_mib <= p_ov.planned_vram_budget_mib);
+        }
     }
 }

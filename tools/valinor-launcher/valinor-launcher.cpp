@@ -1179,6 +1179,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         auto r_upd   = cli.Get("/api/update");
         auto r_tips  = cli.Get("/tooltips.js");
         auto r_js    = cli.Get("/app.js");
+        auto r_css   = cli.Get("/style.css");
         bool isolation_pass = false;
         bool tooltip_pass   = false;
         if (r_sets && r_sets->status == 200 && r_state && r_state->status == 200) {
@@ -2378,9 +2379,10 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             // Verify the web UI has its page anchors, individual K/V selectors, one Host Sparse KV control that is also
             // on the Overview's KV cache row, and the network settings. Rows are built in app.js from its FIELDS table.
             bool html_ui_ok = false;
-            if (r_html && r_html->status == 200 && r_js && r_js->status == 200) {
-                const std::string & hb = r_html->body;
-                const std::string & js = r_js->body;
+            if (r_html && r_html->status == 200 && r_js && r_js->status == 200 && r_css && r_css->status == 200) {
+                const std::string & hb  = r_html->body;
+                const std::string & js  = r_js->body;
+                const std::string & css = r_css->body;
                 const auto count = [](const std::string & s, const std::string & what) {
                     size_t n = 0;
                     for (size_t p = s.find(what); p != std::string::npos; p = s.find(what, p + what.size())) ++n;
@@ -2396,6 +2398,13 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     html_ui_ok = html_ui_ok && count(js, std::string("\n    ") + key + ": { l: ") == 1;
                 }
                 html_ui_ok = html_ui_ok && count(js, "keys: ['kv_type_k', 'kv_type_v', 'kv_host_sparse']") == 1;
+                // WP 2.3C: Verify LoRA VRAM bar segment, CSS custom property, hover rule, and jump wiring
+                html_ui_ok = html_ui_ok &&
+                             css.find("--lora:") != std::string::npos &&
+                             css.find(".towers[data-hot=\"lora\"] .lora") != std::string::npos &&
+                             css.find(".lora { --c: var(--lora); }") != std::string::npos &&
+                             js.find("{ id: 'lora', n: 'LoRA', m: est.lora_mib }") != std::string::npos &&
+                             js.find("lora: 'loras'") != std::string::npos;
             }
 
             native_telem_pass = p1_ok && p2_ok && p3_ok && p4_ok && p4b_null_ok && p4b_gt_ok && p5_ok &&
@@ -2420,7 +2429,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 { "planned_scratch_mib", 256 },
                 { "planned_dynamic_pool_mib", 1100 },
                 { "planned_vision_extra_mib", 0 },
-                { "planned_total_vram_mib", 13657 },
+                { "planned_lora_mib", 320 },
+                { "planned_total_vram_mib", 13977 },
                 { "planned_vram_budget_mib", 15400 },
                 { "planned_vram_total_mib", 16304 },
                 { "vram_fits", true },
@@ -2429,10 +2439,12 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                                e1.available && e1.fits &&
                                e1.weights_mib == 12300 && e1.kv_mib == 1 && e1.kv_host_sparse &&
                                e1.summary.find("(host)") != std::string::npos &&
+                               e1.summary.find("LoRA") != std::string::npos &&
                                e1.scratch_mib == 256 && e1.dynamic_mib == 1100 &&
-                               e1.vision_mib == 0 && e1.total_vram_mib == 13657 &&
+                               e1.vision_mib == 0 && e1.lora_mib == 320 && e1.total_vram_mib == 13977 &&
                                e1.budget_vram_mib == 15400 && e1.gpu_total_mib == 16304 &&
-                               e1.host_stream_ffn_layers == 4 && e1.host_embed;
+                               e1.host_stream_ffn_layers == 4 && e1.host_embed &&
+                               valinor_vram_estimate_to_json(e1).value("lora_mib", 0) == 320;
 
             ValinorVramEstimate e2;
             const json dry_fb = {
@@ -2442,13 +2454,15 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 { "planned_state_kv_mib", 1500 },
                 { "planned_scratch_mib", 300 },
                 { "planned_dynamic_pool_mib", 900 },
+                { "planned_lora_mib", 256 },
                 { "ranks", json::array({ {
                     { "rank", 0 }, { "vram_total_mib", 20464 }, { "vram_free_mib", 19800 }, { "vram_budget_mib", 19500 }
                 } }) },
             };
             const bool e2_ok = valinor_parse_native_dry_run_vram_estimate(dry_fb, false, e2) &&
                                e2.available && e2.fits && e2.world_size == 2 &&
-                               e2.total_vram_mib == 10700 && e2.budget_vram_mib == 19500 &&
+                               e2.lora_mib == 256 &&
+                               e2.total_vram_mib == 10956 && e2.budget_vram_mib == 19500 &&
                                e2.gpu_total_mib == 20464;
 
             ValinorVramEstimate e3;
@@ -2468,7 +2482,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             if (r_vram && r_vram->status == 200) {
                 try {
                     json vj = json::parse(r_vram->body);
-                    vram_ep_ok = vj.is_object() && vj.contains("available") && vj.contains("fits") && vj.contains("total_vram_mib");
+                    vram_ep_ok = vj.is_object() && vj.contains("available") && vj.contains("fits") &&
+                                 vj.contains("total_vram_mib") && vj.contains("lora_mib");
                 } catch (...) {}
             }
 

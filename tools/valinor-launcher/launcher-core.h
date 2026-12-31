@@ -154,6 +154,7 @@ struct ValinorVramEstimate {
     uint64_t    scratch_mib            = 0;
     uint64_t    dynamic_mib            = 0;
     uint64_t    vision_mib             = 0;
+    uint64_t    lora_mib               = 0;
     int         world_size             = 1;
     int         host_stream_ffn_layers = 0;
     bool        host_embed             = false;

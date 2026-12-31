@@ -122,6 +122,20 @@ struct ActiveLoraRef {
     float default_scale = 1.0f,
     const core::IFileSystem* fs = nullptr);
 
+// Fast Zone-1 GGUF header/tensor-table scan (zero bulk tensor data reads) computing exact
+// per-rank GPU FP16 weight slab bytes (256 B aligned per tensor) matching LoraHook::init_gpu_ranks().
+[[nodiscard]] core::Result<uint64_t> estimate_lora_gguf_vram_bytes(
+    const std::filesystem::path& path,
+    const core::IFileSystem* fs = nullptr);
+
+// Computes total per-rank GPU VRAM bytes across a list of LoRA GGUF paths:
+// sums estimate_lora_gguf_vram_bytes() for each adapter plus per-rank activation scratch
+// max(max_batch, 32) * kMaxLoraRank * sizeof(float) when at least 1 adapter is present.
+[[nodiscard]] core::Result<uint64_t> estimate_lora_list_vram_bytes(
+    std::span<const std::filesystem::path> paths,
+    uint32_t max_batch = 2048u,
+    const core::IFileSystem* fs = nullptr);
+
 // Clean-room synthetic LoRA GGUF writer for fast deterministic Layer 1/2/3 tests.
 struct SyntheticLoraPairSpec {
     uint32_t            layer_idx = 0u;

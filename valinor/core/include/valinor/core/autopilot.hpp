@@ -201,6 +201,7 @@ struct AutopilotInput {
     std::optional<TunedProfile>      tuned_profile;
     UserOverrides                    overrides;
     std::filesystem::path            config_dir; // Optional auto-load of tuned-profiles/<sig>.json
+    uint64_t                         lora_weights_bytes = 0; // Per-rank GPU LoRA weights + scratch bytes
 };
 
 struct AutopilotPlan {
@@ -243,7 +244,8 @@ struct AutopilotPlan {
     uint64_t                         planned_scratch_mib         = 0;     // Planned Rank-0 ActivationScratch zone MiB
     uint64_t                         planned_dynamic_pool_mib    = 0;     // Planned Rank-0 DynamicPool zone MiB
     uint64_t                         planned_vision_extra_mib    = 0;     // Planned Rank-0 extra vision DynamicPool MiB
-    uint64_t                         planned_total_vram_mib      = 0;     // Sum of planned Rank-0 VRAM zones + vision extra
+    uint64_t                         planned_lora_mib            = 0;     // Planned per-rank LoRA adapters + scratch MiB
+    uint64_t                         planned_total_vram_mib      = 0;     // Sum of planned Rank-0 VRAM zones + vision extra + LoRA
     uint64_t                         planned_vram_budget_mib     = 0;     // Rank-0 usable local VRAM cap MiB
     uint64_t                         planned_vram_total_mib      = 0;     // Rank-0 physical VRAM total MiB
     int64_t                          arena_margin_mib       = 4096;

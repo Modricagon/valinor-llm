@@ -1086,6 +1086,36 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
     return true;
 }
 
+uint64_t compute_lora_vram_bytes_for_autopilot(
+    const std::vector<engine::hooks::LoraCliSpec>& specs,
+    uint32_t max_batch) {
+    if (specs.empty()) {
+        return 0u;
+    }
+    uint64_t total_bytes    = 0u;
+    size_t   valid_adapters = 0u;
+    for (const auto& ls : specs) {
+        auto est = engine::hooks::estimate_lora_gguf_vram_bytes(ls.path);
+        if (est.ok()) {
+            total_bytes += est.value();
+            ++valid_adapters;
+        } else {
+            (void)core::log_diag_warn(
+                "server",
+                "lora",
+                "Skipping unreadable LoRA GGUF during Autopilot VRAM estimation",
+                "adapter_id=" + ls.id + " path=" + ls.path.string() + " error=" + est.status().to_string(),
+                "Verify --lora <[id=]path[:scale]> points to a readable GGUF LoRA adapter file.");
+        }
+    }
+    if (valid_adapters > 0u) {
+        total_bytes +=
+            static_cast<uint64_t>(std::max<uint32_t>(max_batch, 32u)) *
+            engine::hooks::kMaxLoraRank * sizeof(float);
+    }
+    return total_bytes;
+}
+
 int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::string>& raw_args) {
     if (opts.model_path.empty()) {
         (void)core::log_diag_error(
@@ -1144,6 +1174,11 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
         inp.overrides.has_mmproj   = true;
         inp.overrides.mmproj_bytes = std::filesystem::file_size(opts.mmproj_path, ec);
     }
+    if (!opts.lora_specs.empty()) {
+        const uint32_t est_ub = opts.n_ubatch.value_or(
+            static_cast<uint32_t>(std::max<int32_t>(32, inp.overrides.n_ubatch.value_or(inp.overrides.n_batch.value_or(2048)))));
+        inp.lora_weights_bytes = compute_lora_vram_bytes_for_autopilot(opts.lora_specs, est_ub);
+    }
     inp.overrides.ignore_busy_gpus = inp.overrides.ignore_busy_gpus || opts.ignore_busy_gpus;
 
     auto plan = core::plan_autopilot(inp);
@@ -1153,7 +1188,8 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
             plan.planned_vision_extra_mib = 0u;
             plan.planned_total_vram_mib   =
                 plan.planned_static_weights_mib + plan.planned_state_kv_mib +
-                plan.planned_scratch_mib + plan.planned_dynamic_pool_mib;
+                plan.planned_scratch_mib + plan.planned_dynamic_pool_mib +
+                plan.planned_lora_mib;
         } else {
             auto vis_est        = engine::vision::MuseVisionEncoder::estimate_required_dynamic_pool_bytes(opts.mmproj_path);
             auto vis_stream_est = engine::vision::MuseVisionEncoder::estimate_streaming_dynamic_pool_bytes(opts.mmproj_path);
@@ -1169,7 +1205,7 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
                 const uint64_t existing_r0_dyn = plan.planned_dynamic_pool_mib * kMiB;
                 const uint64_t r0_pre_vision_bytes =
                     (plan.planned_static_weights_mib + plan.planned_state_kv_mib +
-                     plan.planned_scratch_mib) * kMiB + existing_r0_dyn;
+                     plan.planned_scratch_mib + plan.planned_lora_mib) * kMiB + existing_r0_dyn;
 
                 engine::vision::VisionPoolSizingInput vsin{};
                 vsin.full_vram_bytes         = vis_est.value();
@@ -1192,7 +1228,7 @@ int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::s
                 plan.planned_total_vram_mib   =
                     plan.planned_static_weights_mib + plan.planned_state_kv_mib +
                     plan.planned_scratch_mib + plan.planned_dynamic_pool_mib +
-                    plan.planned_vision_extra_mib;
+                    plan.planned_vision_extra_mib + plan.planned_lora_mib;
             }
         }
     }
@@ -1481,6 +1517,11 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             if (!mmproj_path.empty()) {
                 inp.overrides.has_mmproj   = true;
                 inp.overrides.mmproj_bytes = std::filesystem::file_size(mmproj_path, ec);
+            }
+            if (!base_opts.lora_specs.empty()) {
+                const uint32_t est_ub = base_opts.n_ubatch.value_or(
+                    static_cast<uint32_t>(std::max<int32_t>(32, inp.overrides.n_ubatch.value_or(inp.overrides.n_batch.value_or(2048)))));
+                inp.lora_weights_bytes = compute_lora_vram_bytes_for_autopilot(base_opts.lora_specs, est_ub);
             }
             const auto plan = core::plan_autopilot(inp);
             for (const auto& w : plan.warnings) {
@@ -1872,7 +1913,8 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             r0_pre_vision_bytes =
                 (active_plan->planned_static_weights_mib +
                  active_plan->planned_state_kv_mib +
-                 active_plan->planned_scratch_mib) * kMiB + existing_r0_dyn;
+                 active_plan->planned_scratch_mib +
+                 active_plan->planned_lora_mib) * kMiB + existing_r0_dyn;
         } else if (model_summary_res.ok()) {
             const auto& ms = model_summary_res.value();
             uint64_t dense_b = (ms.dense_bytes > 0u) ? ms.dense_bytes : ms.total_tensor_bytes;

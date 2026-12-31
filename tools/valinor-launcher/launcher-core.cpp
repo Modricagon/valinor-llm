@@ -178,6 +178,9 @@ static std::string format_vram_breakdown_summary(const ValinorVramEstimate & est
             oss << " · Vision " << format_gib_1(est.vision_mib);
         }
     }
+    if (est.lora_mib > 0) {
+        oss << " · LoRA " << format_gib_1(est.lora_mib);
+    }
     if (est.host_stream_ffn_layers > 0) {
         oss << " · " << est.host_stream_ffn_layers
             << (est.host_stream_ffn_layers == 1 ? " layer host-streamed" : " layers host-streamed");
@@ -1728,6 +1731,7 @@ bool valinor_parse_native_dry_run_vram_estimate(
     est.scratch_mib = json_u64(dry_json, "planned_scratch_mib", 0);
     est.dynamic_mib = json_u64(dry_json, "planned_dynamic_pool_mib", 0);
     est.vision_mib  = json_u64(dry_json, "planned_vision_extra_mib", 0);
+    est.lora_mib    = json_u64(dry_json, "planned_lora_mib", 0);
 
     uint64_t r0_budget = 0, r0_total = 0, r0_free = 0;
     if (dry_json.contains("ranks") && dry_json["ranks"].is_array() &&
@@ -1748,7 +1752,7 @@ bool valinor_parse_native_dry_run_vram_estimate(
 
     est.total_vram_mib = json_u64(dry_json, "planned_total_vram_mib", 0);
     if (est.total_vram_mib == 0) {
-        est.total_vram_mib = est.weights_mib + est.kv_mib + est.scratch_mib + est.dynamic_mib + est.vision_mib;
+        est.total_vram_mib = est.weights_mib + est.kv_mib + est.scratch_mib + est.dynamic_mib + est.vision_mib + est.lora_mib;
     }
 
     const bool supported           = json_bool(dry_json, "supported", true);
@@ -1819,6 +1823,7 @@ nlohmann::json valinor_vram_estimate_to_json(const ValinorVramEstimate & est) {
         { "scratch_mib",            est.scratch_mib },
         { "dynamic_mib",            est.dynamic_mib },
         { "vision_mib",             est.vision_mib },
+        { "lora_mib",               est.lora_mib },
         { "world_size",             est.world_size },
         { "host_stream_ffn_layers", est.host_stream_ffn_layers },
         { "host_embed",             est.host_embed },
@@ -3078,10 +3083,30 @@ ValinorVramEstimate ValinorLauncherCore::compute_classic_vram_estimate_locked() 
     const int ub = std::max(512, cfg_.n_ubatch);
     est.scratch_mib = (uint64_t) std::clamp(ub / 16, 192, 768);
 
+    // LoRA adapters VRAM (per rank): Native uploads all enabled adapters; Classic loads default_on adapters at startup.
+    const bool native_mode = (effective_engine_locked(cfg_) == "valinor-native");
+    uint64_t lora_bytes = 0;
+    for (const auto & l : cfg_.loras) {
+        if (!l.enabled || l.path.empty()) continue;
+        if (!native_mode && !l.default_on) continue;
+        uint64_t sz = 0;
+        for (const auto & f : local_files_) {
+            if (f.path == l.path && f.total_bytes > 0) {
+                sz = f.total_bytes;
+                break;
+            }
+        }
+        if (sz == 0 && fs::is_regular_file(fs::u8path(l.path), ec)) {
+            sz = (uint64_t) fs::file_size(fs::u8path(l.path), ec);
+        }
+        lora_bytes += sz;
+    }
+    est.lora_mib = (lora_bytes > 0) ? ((lora_bytes + mib - 1) / mib) : 0;
+
     // Dynamic pool (drafter + MoE cache pool / staging)
     uint64_t dyn_mib = draft_mib > 0 ? (draft_mib + 128) : 0;
     if (expert_mib > 0 && current_plan_.add_cpu_moe && gpu_budget > 0) {
-        const uint64_t base_used = est.weights_mib + est.kv_mib + est.scratch_mib + dyn_mib;
+        const uint64_t base_used = est.weights_mib + est.kv_mib + est.scratch_mib + est.lora_mib + dyn_mib;
         const uint64_t reserve   = (uint64_t) std::max(512, current_plan_.cache_reserve_mib);
         if (gpu_budget > base_used + reserve) {
             const uint64_t want_pool = std::min<uint64_t>((expert_mib + (uint64_t) world - 1) / (uint64_t) world,
@@ -3101,7 +3126,7 @@ ValinorVramEstimate ValinorLauncherCore::compute_classic_vram_estimate_locked() 
         est.vision_mib = 0;
     }
 
-    est.total_vram_mib = est.weights_mib + est.kv_mib + est.scratch_mib + est.dynamic_mib + est.vision_mib;
+    est.total_vram_mib = est.weights_mib + est.kv_mib + est.scratch_mib + est.dynamic_mib + est.vision_mib + est.lora_mib;
     est.fits           = (est.budget_vram_mib == 0) || (est.total_vram_mib <= est.budget_vram_mib);
     est.summary        = format_vram_breakdown_summary(est);
     return est;
@@ -5854,10 +5879,33 @@ bool ValinorLauncherCore::run_native_routing_self_test(std::string & report_out)
                                  (sp_c3_c.server_exe.find("llama-server") != std::string::npos);
 
     // 3. Muse-Glimmer in native mode (including with configured LoRAs) -> valinor-server
+    //    Also verify VRAM estimate fingerprint changes on LoRA toggle and fallback counts LoRA MiB!
     core.settings_.engine_mode = "native";
     core.cfg_.model_path       = muse_m;
     core.cfg_.draft_path.clear();
-    core.cfg_.loras            = { LoraEntry{ "coding", (tmp_root / "coding-lora.gguf").u8string(), 0.75, true, true } };
+    const fs::path dummy_lora_file = tmp_root / "coding-lora.gguf";
+    {
+        std::ofstream lofs(dummy_lora_file, std::ios::binary | std::ios::trunc);
+        lofs << "GGUF";
+        lofs.close();
+        fs::resize_file(dummy_lora_file, 64ULL * 1024ULL * 1024ULL, ec);
+    }
+    core.cfg_.loras.clear();
+    const std::string fp_no_lora = core.compute_vram_estimate_fingerprint_locked();
+    const ValinorVramEstimate est_no_lora = core.compute_classic_vram_estimate_locked();
+    core.cfg_.loras            = { LoraEntry{ "coding", dummy_lora_file.u8string(), 0.75, true, true } };
+    const std::string fp_with_lora = core.compute_vram_estimate_fingerprint_locked();
+    const ValinorVramEstimate est_with_lora = core.compute_classic_vram_estimate_locked();
+    core.cfg_.loras[0].enabled = false;
+    const std::string fp_disabled_lora = core.compute_vram_estimate_fingerprint_locked();
+    const ValinorVramEstimate est_disabled_lora = core.compute_classic_vram_estimate_locked();
+    core.cfg_.loras[0].enabled = true;
+    const bool lora_vram_fp_ok = (fp_no_lora != fp_with_lora) &&
+                                 (fp_disabled_lora == fp_no_lora) &&
+                                 (est_no_lora.lora_mib == 0) &&
+                                 (est_with_lora.lora_mib == 64) &&
+                                 (est_with_lora.total_vram_mib == est_no_lora.total_vram_mib + 64) &&
+                                 (est_disabled_lora.lora_mib == 0);
     core.current_model_caps_   = valinor_inspect_gguf_file(muse_m);
     const auto el_muse         = core.evaluate_native_eligibility_locked(core.cfg_);
     const LaunchSpec sp_muse   = core.build_launch_spec_locked(core.cfg_);
@@ -5872,7 +5920,7 @@ bool ValinorLauncherCore::run_native_routing_self_test(std::string & report_out)
     }
     const bool muse_native_ok  = el_muse.eligible && el_muse.addons_supported &&
                                  (core.effective_engine_locked(core.cfg_) == "valinor-native") &&
-                                 muse_has_lora && muse_has_lora_def;
+                                 muse_has_lora && muse_has_lora_def && lora_vram_fp_ok;
     core.cfg_.loras.clear();
 
     // 4. Classic-only Qwen4 MoE in native mode -> locks cleanly to Classic (llama-server)

@@ -52,7 +52,7 @@ window.VALINOR_TOOLTIPS = {
   },
   vram_estimate: {
     title: "Pre-Load Estimated VRAM",
-    eli5: "Calculates how much graphics memory (weights, KV cache, compute scratch, drafter/pool, and vision projector) your selected configuration will reserve on GPU 0 before you click Start Server.",
+    eli5: "Calculates how much graphics memory (weights, KV cache, compute scratch, drafter/pool, vision projector, and LoRA adapters) your selected configuration will reserve on GPU 0 before you click Start Server.",
     good: "Spotting tight 16 GiB fits, host-streamed FFN layers, or oversized context windows before loading a model."
   },
   cache_ram: {
@@ -357,8 +357,8 @@ window.VALINOR_TOOLTIPS = {
   },
   loras: {
     title: "LoRA Adapters (--lora)",
-    eli5: "Small plug-in weight patches (.gguf) that steer a model's style, coding habits, or domain knowledge without swapping the whole base model. Enabled adapters are registered on startup via --lora <id=path[:scale]>.",
-    good: "Attaching one or more GGUF LoRA adapters on Valinor Native (per-request or always-on) or Valinor Classic (always-on). Zero overhead when unused."
+    eli5: "Small plug-in weight patches (.gguf) that steer a model's style, coding habits, or domain knowledge without swapping the whole base model. Enabled adapters upload FP16 weights to each GPU (shown in violet on the VRAM stack) and register via --lora <id=path[:scale]>.",
+    good: "Attaching one or more GGUF LoRA adapters on Valinor Native (per-request or always-on) or Valinor Classic (always-on). Zero compute overhead when inactive."
   },
   lora_default_on: {
     title: "Always-On Default (--lora-default)",

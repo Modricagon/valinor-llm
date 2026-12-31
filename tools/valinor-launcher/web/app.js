@@ -134,7 +134,7 @@
     { id: 'context', part: 'context', t: 'Context', k: ['n_ctx', 'kv_type_k', 'kv_type_v', 'kv_host_sparse', 'cache_ram', 'cache_disk_mib'] },
     { id: 'workspace', part: 'work', t: 'Workspace', k: ['n_batch', 'n_ubatch', 'ubatch_fit_nkv', 'flash_attn', 'threads'] },
     { id: 'vision', part: 'vision', t: 'Vision', k: ['mmproj_path', 'mmproj_lazy_gpu'] },
-    { id: 'loras', t: 'LoRA Adapters', k: ['loras'], loras: true, note: 'Attach one or more GGUF LoRA adapters. Enabled adapters register via --lora for per-request API use; Always-on adapters apply automatically via --lora-default unless a request opts out.' },
+    { id: 'loras', part: 'lora', t: 'LoRA Adapters', k: ['loras'], loras: true, note: 'Attach one or more GGUF LoRA adapters. Enabled adapters register via --lora for per-request API use; Always-on adapters apply automatically via --lora-default unless a request opts out.' },
     { id: 'thinking', t: 'Thinking', k: ['reasoning', 'reasoning_effort', 'reasoning_budget', 'reasoning_preserve'], note: 'Changes here reach a running server without a restart.', show: () => !!(caps().probed && (caps().supports_thinking || caps().supports_reasoning_effort)) },
     { id: 'sampling', t: 'Sampling', k: Object.keys(FIELDS).filter(k => FIELDS[k].samp), note: 'Leave a field empty for the model’s default. Apps can still set their own values per request. Changes reach a running server without a restart.', reset: true },
     { id: 'server', t: 'Server', k: ['host', 'port', 'parallel', 'decode_deadline_ms', 'idle_unload_sec'] },
@@ -189,7 +189,7 @@
       rowHtml({ l: 'Model', keys: ['model_path'], part: 'weights', sq: 'weights', tip: 'model_path', ctl: c('model_path') }),
       rowHtml({ l: 'Drafter', keys: ['draft_path', 'draft_nmax', 'vocab_path'], part: 'pool', sq: 'pool', tip: 'draft_path', ctl: c('draft_path') }),
       rowHtml({ l: 'Vision', keys: ['mmproj_path'], part: 'vision', sq: 'vision', tip: 'mmproj_path', ctl: c('mmproj_path') }),
-      rowHtml({ l: 'LoRA', keys: ['loras'], sq: '', tip: 'loras',
+      rowHtml({ l: 'LoRA', keys: ['loras'], part: 'lora', sq: 'lora', tip: 'loras',
         ctl: '<button type="button" class="pick" id="ov-loras" data-pick="lora-ov" aria-haspopup="listbox" aria-expanded="false"><span class="pn"></span><span class="ps"></span>' + ico('chev') + '</button>' }),
       rowHtml({ l: 'Context', keys: ['n_ctx'], part: 'context', sq: 'context', tip: 'n_ctx', ctl: c('n_ctx') }),
       rowHtml({ l: 'KV cache', keys: ['kv_type_k', 'kv_type_v', 'kv_host_sparse'], part: 'context', sq: 'context', tip: 'kv_preset', many: true,
@@ -683,7 +683,7 @@
   const gpusOf = hw => { const all = (hw && hw.gpus) || [], d = all.filter(g => g.is_discrete); return d.length ? d : all.filter(g => g.is_amd); };
   const shortGpu = n => String(n || 'GPU').replace(/\(TM\)/g, '').replace(/^AMD\s+/, '').replace(/^Radeon\s+/, '').replace(/^(RX|PRO)\s+/, '').trim() || 'GPU';
   const pendingRestart = () => !!(STATE && STATE.diff && STATE.diff.requires_restart);
-  const LABEL_IDS = ['free', 'over', 'limit', 'other', 'vision', 'rest', 'work', 'context', 'pool', 'weights'];
+  const LABEL_IDS = ['free', 'over', 'limit', 'other', 'rest', 'lora', 'vision', 'work', 'context', 'pool', 'weights'];
   let labelEls = null;
 
   function planParts(est) {
@@ -694,7 +694,8 @@
       { id: 'pool', n: moe ? (drafting ? 'Experts, draft' : 'Experts') : 'Drafter', m: est.dynamic_mib },
       { id: 'context', n: 'Context', m: est.kv_mib },
       { id: 'work', n: 'Workspace', m: est.scratch_mib },
-      { id: 'vision', n: 'Vision', m: est.vision_mib }
+      { id: 'vision', n: 'Vision', m: est.vision_mib },
+      { id: 'lora', n: 'LoRA', m: est.lora_mib }
     ];
     const gap = (est.total_vram_mib || 0) - p.reduce((s, x) => s + (x.m || 0), 0);
     if (gap > 64) p.push({ id: 'rest', n: 'Reserve', m: gap });
@@ -1495,7 +1496,7 @@
       else if (t.dataset.goto) goPart(t.dataset.goto);
       else if (t.dataset.first) patch({ model_path: t.dataset.first }).then(() => { $('views').scrollTop = 0; if (!$('btn-start').hidden) $('btn-start').focus({ preventScroll: true }); });
     });
-    const goPart = p => { const m = { weights: 'model', pool: caps().expert_count > 0 ? 'experts' : 'drafter', context: 'context', work: 'workspace', rest: 'workspace', vision: 'vision' }[p]; if (m) goSection(m); };
+    const goPart = p => { const m = { weights: 'model', pool: caps().expert_count > 0 ? 'experts' : 'drafter', context: 'context', work: 'workspace', rest: 'workspace', vision: 'vision', lora: 'loras' }[p]; if (m) goSection(m); };
     /* pointing at a setting lights up the part of the stack it changes */
     const hot = e => { const p = e.target.closest && e.target.closest('[data-part]'), v = p ? p.dataset.part : ''; const el = $('towers'); if (v && el.querySelector('.blk.' + partCls(v)) && (view !== 'tuning' || !p.matches('section'))) el.dataset.hot = v; else delete el.dataset.hot; };
     document.addEventListener('pointerover', hot);
