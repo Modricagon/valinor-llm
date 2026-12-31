@@ -825,10 +825,18 @@ runtime::CoherentMailbox cpu_reference_dfs_reject_sample(
         }
 
         // Speculative DFS tree rejection across direct children of `cur`
+        float init_rem_mass = 1.0f;
+        if (use_exact_lse) {
+            init_rem_mass = 0.0f;
+            for (uint32_t i = 0u; i < kept; ++i) {
+                init_rem_mass += probs[i];
+            }
+        }
         p_res.assign(probs.begin(), probs.begin() + kept);
         bool accepted_child = false;
         if (!tree_parent.empty() && !draft_tokens.empty()) {
             uint32_t child_ord = 0u;
+            float    rem_mass  = init_rem_mass;
             for (uint32_t c = cur + 1u; c < n_nodes; ++c) {
                 if (c >= tree_parent.size() || c >= draft_tokens.size() ||
                     tree_parent[c] != static_cast<int32_t>(cur)) {
@@ -842,14 +850,16 @@ runtime::CoherentMailbox cpu_reference_dfs_reject_sample(
                         break;
                     }
                 }
-                const float p_tok = (match_idx >= 0) ? p_res[static_cast<size_t>(match_idx)] : 0.0f;
-                const float q_tok = (!draft_probs.empty() && c < draft_probs.size() && draft_probs[c] > 0.0f)
-                                        ? draft_probs[c]
-                                        : 1.0f;
-                const float u     = philox_uniform_f32_cpu(cfg.rng_seed, cfg.rng_counter, cur * 32u + child_ord);
+                const float p_tok        = (match_idx >= 0) ? p_res[static_cast<size_t>(match_idx)] : 0.0f;
+                const bool  has_q        = (!draft_probs.empty() && c < draft_probs.size() && draft_probs[c] > 0.0f);
+                const bool  det_proposal = (!has_q) || (draft_probs[c] == 1.0f);
+                const float q_tok        = det_proposal ? 1.0f : draft_probs[c];
+                const float u            = philox_uniform_f32_cpu(cfg.rng_seed, cfg.rng_counter, cur * 32u + child_ord);
                 ++child_ord;
 
-                const float alpha = std::min(1.0f, p_tok / q_tok);
+                const float alpha = det_proposal
+                                        ? ((rem_mass > 0.0f) ? std::min(1.0f, p_tok / rem_mass) : 0.0f)
+                                        : std::min(1.0f, p_tok / q_tok);
                 if (u < alpha) {
                     mb.accepted_tokens[accepted_count] = dtok;
                     mb.accepted_slots[accepted_count]  = static_cast<int32_t>(cur);
@@ -860,7 +870,12 @@ runtime::CoherentMailbox cpu_reference_dfs_reject_sample(
                     break;
                 }
                 if (match_idx >= 0) {
-                    p_res[static_cast<size_t>(match_idx)] = std::max(0.0f, p_tok - q_tok);
+                    if (det_proposal) {
+                        p_res[static_cast<size_t>(match_idx)] = 0.0f;
+                        rem_mass = std::max(0.0f, rem_mass - p_tok);
+                    } else {
+                        p_res[static_cast<size_t>(match_idx)] = std::max(0.0f, p_tok - q_tok);
+                    }
                 }
             }
         }

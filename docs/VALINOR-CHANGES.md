@@ -6,6 +6,16 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-31 — Valinor Native: Lossless Deterministic-Tree Speculative Verification & UTF-8 Safe Logprobs JSON
+
+- **What changed (`valinor/engine/src/kernels/tp_sampler.hip`, `reference_cpu.cpp`, `spec/tree_builder.cpp`, `spec/suffix_drafter.{hpp,cpp}`):**
+  - Deterministic speculative drafters (`DFlash2Drafter` best-first DFS trees and `SuffixDrafter` exact n-gram continuations) now emit point-mass `draft_probs = 1.0f` instead of heuristic/softmax scores `< 1.0f`.
+  - `k_gpu_dfs_reject_sample` and `cpu_reference_dfs_reject_sample` now verify deterministic-tree children (`draft_probs == nullptr` or `draft_probs[c] == 1.0f`) using exact sequential conditional acceptance ($\alpha_j = \min(1, p_j / R)$ with remaining mass $R = 1 - \sum_{i < j} p_i$ and zeroed rejected residual), matching exact target sampling $p(x)$ across arbitrary branching trees with zero greedy collapse on `temp > 0` while preserving `0 B` VGPR spill and GPU/CPU bit-identity.
+- **UTF-8 safe JSON & SSE serialization (`valinor/server/src/http_server.cpp`, `protocol.cpp`):**
+  - Outgoing JSON responses and SSE frames now use `nlohmann::json::error_handler_t::replace` so raw partial-UTF8 byte-fallback tokens in `top_logprobs` or deltas serialize cleanly as U+FFFD instead of throwing `type_error.316` (unlogged HTTP 500 empty body).
+
+---
+
 ## 2026-12-31 — New Launcher UI
 
 - **What changed (`tools/valinor-launcher/web/{index.html,style.css,app.js}`):** The launcher has a new UI. A memory panel draws every GPU to scale with the parts of the model inside it, and says before loading whether the settings fit. Next to it are five pages: Overview, Tuning (all settings, replacing the Advanced popup), Requests, Log, and Settings (replacing the Settings popup).

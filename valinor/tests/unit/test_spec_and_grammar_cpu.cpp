@@ -163,8 +163,7 @@ TEST_CASE("WP1.7 build_dfs_draft_tree: DFS Ordering, Primary Spine 0..k, Tree Ma
         const uint32_t p = static_cast<uint32_t>(tree.parents[i]);
         CHECK(tree.depths[i] == tree.depths[p] + 1u);
         CHECK(tree.tree_masks[i] == (tree.tree_masks[p] | (1u << i)));
-        CHECK(tree.draft_probs[i] > 0.0f);
-        CHECK(tree.draft_probs[i] <= 1.0f);
+        CHECK(tree.draft_probs[i] == doctest::Approx(1.0f));
     }
     // Padded slots n_nodes..15 must be zero-masked
     for (uint32_t i = tree.n_nodes; i < 16u; ++i) {
@@ -302,6 +301,9 @@ TEST_CASE("WP1.7 SuffixDrafter: Exact N-Gram Matching, Longest-Match, Rollback, 
     CHECK(tree.tokens[2] == 78);
     CHECK(tree.tokens[3] == 79);
     CHECK(tree.tokens[4] == 80);
+    for (uint32_t i = 0u; i < tree.n_nodes; ++i) {
+        CHECK(tree.draft_probs[i] == doctest::Approx(1.0f));
+    }
 
     // Virtual trailing anchor (not yet in history) also matches!
     const std::vector<int32_t> p2 = {11, 12, 13, 14, 15, 16, 99, 11, 12};

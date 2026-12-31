@@ -763,6 +763,45 @@ TEST_CASE("ReferenceCPU: m_turn, softcap, qkv_prep, paged_attention, compaction,
             CHECK(mb_typ.accepted_count == 1u);
             CHECK(mb_typ.accepted_tokens[0] == 100);
         }
+
+        // Lossless deterministic-tree stochastic verification (multi-branch tree must preserve exact target probs!)
+        {
+            const float p0 = 0.45f;
+            const float p1 = 0.30f;
+            const float p2 = 0.25f;
+            std::vector<VTopKRow> r_det(3u);
+            r_det[0] = make_row({{10, std::log(p0)}, {20, std::log(p1)}, {30, std::log(p2)}});
+            r_det[1] = make_row({{40, 5.0f}});
+            r_det[2] = make_row({{50, 5.0f}});
+            const std::vector<int32_t> dt_det = {0, 10, 20};
+            const std::vector<int32_t> pa_det = {-1, 0, 0};
+            const std::vector<float>   qp_det = {1.0f, 1.0f, 1.0f};
+
+            for (bool exact_lse : {true, false}) {
+                uint32_t c10 = 0u, c20 = 0u, c30 = 0u;
+                constexpr uint32_t kTrials = 8000u;
+                CpuDfsSampleConfig dcfg{};
+                dcfg.n_nodes     = 3u;
+                dcfg.temperature = 1.0f;
+                dcfg.top_k       = exact_lse ? 0 : 3;
+                dcfg.top_p       = 1.0f;
+                dcfg.min_p       = 0.0f;
+                dcfg.rng_seed    = exact_lse ? 0x20261231ull : 0x20261232ull;
+                for (uint32_t ctr = 0u; ctr < kTrials; ++ctr) {
+                    dcfg.rng_counter = ctr;
+                    const auto mb = cpu_reference_dfs_reject_sample(
+                        r_det, dt_det, pa_det, exact_lse ? std::span<const float>(qp_det) : std::span<const float>{},
+                        {}, dcfg);
+                    REQUIRE(mb.accepted_count >= 1u);
+                    if (mb.accepted_tokens[0] == 10) ++c10;
+                    else if (mb.accepted_tokens[0] == 20) ++c20;
+                    else if (mb.accepted_tokens[0] == 30) ++c30;
+                }
+                CHECK(static_cast<double>(c10) / kTrials == doctest::Approx(p0).epsilon(0.02));
+                CHECK(static_cast<double>(c20) / kTrials == doctest::Approx(p1).epsilon(0.02));
+                CHECK(static_cast<double>(c30) / kTrials == doctest::Approx(p2).epsilon(0.02));
+            }
+        }
     }
 }
 

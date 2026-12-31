@@ -1274,7 +1274,7 @@ nlohmann::json format_openai_responses_json(const InferenceResult& res) {
 }
 
 std::string format_sse_data(const nlohmann::json& payload) {
-    return "data: " + payload.dump() + "\n\n";
+    return "data: " + payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n\n";
 }
 
 std::string format_sse_event(std::string_view event_name, const nlohmann::json& payload) {
@@ -1282,7 +1282,7 @@ std::string format_sse_event(std::string_view event_name, const nlohmann::json& 
     out.append("event: ");
     out.append(event_name);
     out.append("\ndata: ");
-    out.append(payload.dump());
+    out.append(payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
     out.append("\n\n");
     return out;
 }

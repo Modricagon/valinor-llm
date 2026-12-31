@@ -4610,5 +4610,25 @@ TEST_CASE("Cascade-3 XML tool calling: special-token detok, real GGUF Jinja roun
         CHECK(j_tc["choices"][0]["message"]["content"].is_null());
         CHECK(j_tc["choices"][0]["finish_reason"] == "tool_calls");
         REQUIRE(j_tc["choices"][0]["message"]["tool_calls"].size() == 1u);
+
+        // Non-UTF8 byte-fallback tokens in logprobs / SSE MUST serialize cleanly with U+FFFD replacement (zero HTTP 500 throw)
+        InferenceResult lp_res{};
+        lp_res.request_id    = "req_lp_utf8";
+        lp_res.model         = "cascade-3";
+        lp_res.content       = "ok";
+        lp_res.finish_reason = "stop";
+        TokenLogprobEntry tlp{};
+        tlp.token   = "ok";
+        tlp.logprob = -0.1f;
+        tlp.top_alternatives.emplace_back(std::string("\x80\xff", 2u), -1.5f);
+        lp_res.logprobs.push_back(std::move(tlp));
+        const auto j_lp_chat = format_openai_chat_json(lp_res);
+        const std::string sse_data = format_sse_data(j_lp_chat);
+        CHECK(sse_data.find("data: ") == 0u);
+        const std::string sse_ev = format_sse_event("response.completed", j_lp_chat);
+        CHECK(sse_ev.find("event: response.completed\ndata: ") == 0u);
+        const auto parsed_back = nlohmann::json::parse(
+            j_lp_chat.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+        CHECK(parsed_back["choices"][0]["logprobs"]["content"][0]["top_logprobs"][0]["token"] == "\xEF\xBF\xBD\xEF\xBF\xBD");
     }
 }

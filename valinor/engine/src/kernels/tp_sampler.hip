@@ -1258,12 +1258,19 @@ __global__ void k_gpu_dfs_reject_sample(
             const float inv_kept = (sum_kept > 0.0f) ? (1.0f / sum_kept) : 0.0f;
             s_probs[tid]         = pk * inv_kept;
         }
+        const float init_rem_mass = use_exact_lse
+                                        ? block256_sum_det((tid < kept) ? s_probs[tid] : 0.0f, s_wave_f)
+                                        : 1.0f;
         s_pres[tid] = (tid < kept) ? s_probs[tid] : 0.0f;
         __syncthreads();
 
-        // Speculative DFS rejection walk over direct children of `cur`
+        // Speculative DFS rejection walk over direct children of `cur`.
+        // Deterministic tree proposals (draft_probs == nullptr or q == 1.0f) use exact
+        // sequential conditional sampling (alpha_j = p_j / rem_mass) so arbitrary branching
+        // deterministic trees (DFlash2, SuffixDrafter) match the target distribution with 0 bias.
         if (tid == 0u && tree_parent != nullptr && draft_tokens != nullptr) {
             uint32_t child_ord = 0u;
+            float    rem_mass  = init_rem_mass;
             for (uint32_t c = cur + 1u; c < n_nodes; ++c) {
                 if (tree_parent[c] != static_cast<int32_t>(cur)) {
                     continue;
@@ -1276,12 +1283,15 @@ __global__ void k_gpu_dfs_reject_sample(
                         break;
                     }
                 }
-                const float p_tok = (match_idx >= 0) ? s_pres[match_idx] : 0.0f;
-                const float q_tok = (draft_probs != nullptr && draft_probs[c] > 0.0f) ? draft_probs[c] : 1.0f;
-                const float u     = philox_uniform_f32_dev(rng_seed, rng_counter, cur * 32u + child_ord);
+                const float p_tok        = (match_idx >= 0) ? s_pres[match_idx] : 0.0f;
+                const bool  det_proposal = (draft_probs == nullptr) || (draft_probs[c] <= 0.0f) || (draft_probs[c] == 1.0f);
+                const float q_tok        = det_proposal ? 1.0f : draft_probs[c];
+                const float u            = philox_uniform_f32_dev(rng_seed, rng_counter, cur * 32u + child_ord);
                 ++child_ord;
 
-                const float alpha = fminf(1.0f, p_tok / q_tok);
+                const float alpha = det_proposal
+                                        ? ((rem_mass > 0.0f) ? fminf(1.0f, p_tok / rem_mass) : 0.0f)
+                                        : fminf(1.0f, p_tok / q_tok);
                 if (u < alpha) {
                     const uint32_t ac = s_acc_count;
                     s_acc_toks[ac]    = dtok;
@@ -1293,7 +1303,12 @@ __global__ void k_gpu_dfs_reject_sample(
                     break;
                 }
                 if (match_idx >= 0) {
-                    s_pres[match_idx] = fmaxf(0.0f, p_tok - q_tok);
+                    if (det_proposal) {
+                        s_pres[match_idx] = 0.0f;
+                        rem_mass          = fmaxf(0.0f, rem_mass - p_tok);
+                    } else {
+                        s_pres[match_idx] = fmaxf(0.0f, p_tok - q_tok);
+                    }
                 }
             }
         }

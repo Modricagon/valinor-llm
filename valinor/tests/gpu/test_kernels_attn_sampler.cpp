@@ -1202,6 +1202,58 @@ TEST_CASE("GPU: tp_add_peer, grammar bitmask, split-row tp_vtopk (V=202048, 1/2/
         for (uint64_t ctr = 0u; ctr < 6u; ++ctr) {
             verify_case(10u + ctr, 0.85f, 4, 0.92f, 0.05f, 1.25f, 0.2f, 0.1f, 0x1337C0DEull, ctr, true);
         }
+
+        // 5. Deterministic multi-branch tree (draft_probs == 1.0f and nullptr) GPU == CPU exact parity
+        {
+            const std::vector<float> h_det_probs(T, 1.0f);
+            auto d_det_probs = upload_vec(dev_id, h_det_probs);
+            for (bool pass_null : {false, true}) {
+                for (uint64_t ctr = 0u; ctr < 8u; ++ctr) {
+                    const uint64_t seq = (pass_null ? 30u : 20u) + ctr;
+                    DfsSampleParams sp{};
+                    sp.vtopk_dev          = d_rows.as<VTopKRow>();
+                    sp.draft_tokens_dev   = d_dtoks.as<int32_t>();
+                    sp.tree_parent_dev    = d_parents.as<int32_t>();
+                    sp.draft_probs_dev    = pass_null ? nullptr : d_det_probs.as<float>();
+                    sp.mailbox_dev        = mb.device_ptr();
+                    sp.step_seq           = seq;
+                    sp.T                  = T;
+                    sp.n_nodes            = T;
+                    sp.temperature        = pass_null ? 0.9f : 1.0f;
+                    sp.top_k              = pass_null ? 4 : 0;
+                    sp.top_p              = pass_null ? 0.95f : 1.0f;
+                    sp.min_p              = pass_null ? 0.05f : 0.0f;
+                    sp.rng_seed           = 0xBEEF2026ull;
+                    sp.rng_counter        = ctr;
+
+                    REQUIRE(launch_gpu_dfs_reject_sample(stream, sp).ok());
+                    REQUIRE(mb.wait_for_seq(seq, std::chrono::milliseconds(5000), &stream).ok());
+
+                    CpuDfsSampleConfig cfg{};
+                    cfg.step_seq    = seq;
+                    cfg.n_nodes     = T;
+                    cfg.temperature = sp.temperature;
+                    cfg.top_k       = sp.top_k;
+                    cfg.top_p       = sp.top_p;
+                    cfg.min_p       = sp.min_p;
+                    cfg.rng_seed    = sp.rng_seed;
+                    cfg.rng_counter = sp.rng_counter;
+                    const auto ref = cpu_reference_dfs_reject_sample(
+                        h_rows, h_dtoks, h_parents,
+                        pass_null ? std::span<const float>{} : std::span<const float>(h_det_probs),
+                        {}, cfg);
+
+                    const CoherentMailbox* got = mb.host_ptr();
+                    CHECK(got->completed_seq == ref.completed_seq);
+                    CHECK(got->accepted_count == ref.accepted_count);
+                    CHECK(got->next_anchor_id == ref.next_anchor_id);
+                    for (uint32_t i = 0u; i < ref.accepted_count; ++i) {
+                        CHECK(got->accepted_tokens[i] == ref.accepted_tokens[i]);
+                        CHECK(got->accepted_slots[i] == ref.accepted_slots[i]);
+                    }
+                }
+            }
+        }
     }
 }
 
