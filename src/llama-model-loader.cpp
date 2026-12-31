@@ -82,33 +82,6 @@ const char * llama_ftype_name(llama_ftype ftype) {
 
 #undef LLAMA_FTYPE_PREFIX
 
-// return a list of splits for a given path
-// for example, given "<name>-00002-of-00004.gguf", returns list of all 4 splits
-static std::vector<std::string> llama_get_list_splits(const std::string & path, const int idx, const int n_split) {
-    std::vector<std::string> paths;
-    std::string split_prefix;
-    std::vector<char> buf(llama_path_max(), 0);
-
-    {
-        int ret = llama_split_prefix(buf.data(), buf.size(), path.c_str(), idx, n_split);
-        if (!ret) {
-            throw std::runtime_error(format("invalid split file name: %s", path.c_str()));
-        }
-        split_prefix = std::string(buf.data(), ret);
-    }
-
-    if (split_prefix.empty()) {
-        throw std::runtime_error(format("invalid split file: %s", path.c_str()));
-    }
-
-    for (int idx = 0; idx < n_split; ++idx) {
-        int ret = llama_split_path(buf.data(), buf.size(), split_prefix.c_str(), idx, n_split);
-        paths.push_back(std::string(buf.data(), ret));
-    }
-
-    return paths;
-}
-
 namespace GGUFMeta {
     template <typename T, gguf_type gt_, T (*gfun)(const gguf_context *, const int64_t)>
     struct GKV_Base_Type {
@@ -541,6 +514,8 @@ llama_model_loader::llama_model_loader(
         void * set_tensor_data_ud,
         const std::string & fname,
         std::vector<std::string> & splits,
+        const std::vector<std::string> & extras,
+        llama_shard_resolve::backbone_mode backbone_mode,
         FILE * file,
         llama_load_mode load_mode,
         bool check_tensors,
@@ -566,182 +541,81 @@ llama_model_loader::llama_model_loader(
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
 
     if (!fname.empty()) {
-        // Load the main GGUF
-        struct ggml_context * ctx = NULL;
-        struct gguf_init_params params = {
-            /*.no_alloc = */ true,
-            /*.ctx      = */ &ctx,
-        };
+        // Resolve the ordered backbone splits + additional weight files once from metadata.
+        // This owns every GGUF/GGML metadata context (F06) and validates the backbone before
+        // extras are incorporated (F01, F02, F10).
+        auto inv = llama_shard_resolve::resolve(fname, splits, extras, backbone_mode);
+        if (!inv.ok) {
+            throw std::runtime_error(inv.error);
+        }
+        if (inv.files.size() > UINT16_MAX) {
+            throw std::runtime_error("too many model files");
+        }
 
-        metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));
+        // One clear owner for the primary GGUF metadata; primary tensor registration
+        // uses metadata (not the now-empty primary inventory entry) (R02).
+        metadata_ptr = std::move(inv.files[0].gguf);
         metadata = metadata_ptr.get();
         if (metadata == nullptr) {
-            throw std::runtime_error(format("%s: failed to load model from %s", __func__, fname.c_str()));
+            throw std::runtime_error("failed to load primary GGUF metadata");
         }
+        resolved_backbone_paths = inv.logical_backbone_paths();
+        resolved_extra_paths    = inv.extra_paths();
 
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
-        files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
-        file_paths.push_back(fname);
-        contexts.emplace_back(ctx);
-
-        // Save tensors data offset of the main file.
-        // For subsidiary files, `meta` tensor data offset must not be used,
-        // so we build a unified tensors index for weights.
-        for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
-            std::string tensor_name = std::string(cur->name);
-            // make sure there is no duplicated tensor names
-            if (weights_map.find(tensor_name) != weights_map.end()) {
-                throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
+        for (size_t i = 0; i < inv.files.size(); ++i) {
+            auto & fi = inv.files[i];
+            if (fi.skipped) {
+                LLAMA_LOG_INFO("%s: skipping GGUF split %s, per-layer embedding table given separately\n",
+                               __func__, fi.path.c_str());
+                continue;
             }
-            n_elements += ggml_nelements(cur);
-            n_bytes    += ggml_nbytes(cur);
-            weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
-        }
-        auto paths = splits;
-        uint16_t n_split = 0;
-        size_t n_backbone = 1;
-        const std::string kv_split_no = llm_kv(LLM_KV_SPLIT_NO);
-        get_key(llm_kv(LLM_KV_SPLIT_COUNT), n_split, false);
-
-        if (n_split > 1) {
-            uint16_t idx = 0;
-            get_key(kv_split_no, idx);
-            if (idx != 0) {
-                throw std::runtime_error(format("illegal split file idx: %d (file: %s), model must be loaded with the first split", idx, fname.c_str()));
+            // Invariant: every retained file has valid metadata during registration.
+            const gguf_context * ctx_gguf = i == 0 ? metadata : fi.gguf.get();
+            ggml_context * ctx = fi.ctx.get();
+            if (ctx_gguf == nullptr || ctx == nullptr) {
+                throw std::runtime_error(format("missing GGUF/GGML metadata for %s", fi.path.c_str()));
             }
-
-            std::vector<char> prefix(fname.size() + 1, 0);
-            if (paths.empty() || llama_split_prefix(prefix.data(), prefix.size(), fname.c_str(), idx, n_split)) {
-                auto backbone = llama_get_list_splits(fname, idx, n_split);
-                auto file_name = [](const std::string & path) {
-                    return path.substr(path.find_last_of("/\\") + 1);
-                };
-                std::vector<std::string> extras;
-                for (const auto & path : paths) {
-                    auto it = std::find_if(backbone.begin(), backbone.end(), [&](const std::string & b) {
-                        return file_name(b) == file_name(path);
-                    });
-                    if (it != backbone.end()) {
-                        *it = path; // given path wins, splits can be in different dirs
-                    } else {
-                        extras.push_back(path);
-                    }
+            if (fi.extra) {
+                LLAMA_LOG_INFO("%s: appended extra GGUF shard %s%s\n", __func__, fi.path.c_str(),
+                               fi.ple_only ? " (PLE-only)" : "");
+                if (fi.ple_only && fi.compat == llama_shard_resolve::ple_compat::insufficient) {
+                    LLAMA_LOG_WARN("%s: external PLE %s lacks identifying Engram metadata; assuming compatibility\n",
+                                  __func__, fi.path.c_str());
                 }
-                paths = std::move(backbone);
-                paths.insert(paths.end(), extras.begin(), extras.end());
-            } else if (paths.size() != n_split) {
-                throw std::runtime_error(format("invalid split count, given: %zu splits, but expected %d", paths.size(), n_split));
             }
-            n_backbone = n_split;
-        } else if (paths.empty()) {
-            paths.push_back(fname);
-        }
+            files.emplace_back(new llama_file(fi.path.c_str(), "rb", use_direct_io));
+            file_paths.push_back(fi.path);
+            contexts.emplace_back(std::move(fi.ctx));
 
-        if (paths.size() > UINT16_MAX) {
-            throw std::runtime_error("too many model files");
-        }
-        const bool has_extras = paths.size() > n_backbone;
-
-        // special case for PLE-only GGUFs: no need to follow the exact split numbering (allow flexibility)
-        auto is_ple_only = [](const gguf_context * ctx) {
-            return gguf_get_n_tensors(ctx) == 1 && std::strcmp(gguf_get_tensor_name(ctx, 0), "per_layer_token_embd.weight") == 0;
-        };
-        bool skip_shard_order_validation = false;
-        for (size_t idx = n_backbone; idx < paths.size(); idx++) {
-            struct gguf_init_params probe_params = {
-                /*.no_alloc = */ true,
-                /*.ctx      = */ nullptr,
-            };
-            gguf_context_ptr probe { gguf_init_from_file(paths[idx].c_str(), probe_params) };
-            skip_shard_order_validation |= probe && is_ple_only(probe.get());
-        }
-
-        size_t n_skipped = 0;
-        size_t n_backbone_files = 1;
-        int n_backbone_tensors = gguf_get_n_tensors(metadata);
-        for (size_t idx = 1; idx < paths.size(); idx++) {
-            const char * fname_split = paths[idx].c_str();
-            if (skip_shard_order_validation && idx < n_backbone) {
-                FILE * f = ggml_fopen(fname_split, "rb");
-                if (f == nullptr) {
-                    LLAMA_LOG_INFO("%s: GGUF split %s not found, assuming it only holds the per-layer embedding table\n", __func__, fname_split);
-                    n_skipped++;
-                    continue;
-                }
-                fclose(f);
-            }
-            ctx = nullptr; // still owned by contexts, not set by gguf on failure
-            struct gguf_init_params split_params = {
-                /*.no_alloc = */ true,
-                /*.ctx      = */ &ctx,
-            };
-            gguf_context_ptr ctx_gguf { gguf_init_from_file(fname_split, split_params) };
-            if (!ctx_gguf) {
-                throw std::runtime_error(format("%s: failed to load GGUF split from %s", __func__, fname_split));
-            }
-
-            bool allow_override_tensor = false;
-            if (idx < n_backbone) {
-                const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
-                if (kid < 0) {
-                    throw std::runtime_error(format("missing key %s in GGUF split %s", kv_split_no.c_str(), fname_split));
-                }
-                if (gguf_get_kv_type(ctx_gguf.get(), kid) != GGUF_TYPE_UINT16) {
-                    throw std::runtime_error(format("invalid type for %s in GGUF split %s", kv_split_no.c_str(), fname_split));
-                }
-                const uint16_t idx_gguf = gguf_get_val_u16(ctx_gguf.get(), kid);
-                if (idx_gguf != idx) {
-                    throw std::runtime_error(format("invalid split file idx: %d (file: %s), expected %zu", idx_gguf, fname_split, idx));
-                }
-                if (skip_shard_order_validation && is_ple_only(ctx_gguf.get())) {
-                    LLAMA_LOG_INFO("%s: skipping GGUF split %s, per-layer embedding table given separately\n", __func__, fname_split);
-                    n_skipped++;
-                    continue;
-                }
-                n_backbone_tensors += gguf_get_n_tensors(ctx_gguf.get());
-            } else {
-                // an external PLE table replaces the one in the model, if any
-                allow_override_tensor = is_ple_only(ctx_gguf.get());
-                LLAMA_LOG_INFO("%s: appended extra GGUF shard %s\n", __func__, fname_split);
-            }
-
-            files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
-            file_paths.push_back(fname_split);
-            contexts.emplace_back(ctx);
-            if (idx < n_backbone) {
-                n_backbone_files = files.size();
-            }
-
-            // skipped splits are not in files, so idx != file index
+            // skipped splits are not in files, so the physical file index differs from the slot ordinal
             const uint16_t file_idx = files.size() - 1;
             for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
                 const std::string tensor_name = cur->name;
                 auto it = weights_map.find(tensor_name);
                 if (it != weights_map.end()) {
-                    // only override tensors of the model, not of another extra shard
-                    if (!allow_override_tensor || it->second.idx >= n_backbone_files) {
+                    // only a single PLE-only extra may override a backbone tensor
+                    if (!fi.ple_only || it->second.idx >= inv.n_backbone_files) {
                         throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
                     }
-                    LLAMA_LOG_INFO("%s: tensor '%s' overridden by %s\n", __func__, tensor_name.c_str(), fname_split);
+                    LLAMA_LOG_INFO("%s: tensor '%s' overridden by %s\n", __func__, tensor_name.c_str(), fi.path.c_str());
+                    // retain the superseded physical range so prefetch does not fault it in (F03)
+                    discarded[it->second.idx].emplace_back(it->second.offs, it->second.offs + ggml_nbytes(it->second.tensor));
                     n_elements -= ggml_nelements(it->second.tensor);
                     n_bytes    -= ggml_nbytes(it->second.tensor);
                     weights_map.erase(it);
                 }
                 n_elements += ggml_nelements(cur);
                 n_bytes    += ggml_nbytes(cur);
-                weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), file_idx, ctx_gguf.get(), cur));
+                weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), file_idx, ctx_gguf, cur));
             }
         }
 
-        if (n_skipped > 0) {
-            // the external table can only replace one tensor of the numbered set
-            int declared_tensors = 0;
-            get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), declared_tensors);
-            if (n_skipped != 1 || n_backbone_tensors + 1 != declared_tensors) {
-                throw std::runtime_error(format("incomplete model: %zu split(s) skipped, %d of %d tensors found in the split files", n_skipped, n_backbone_tensors, declared_tensors));
-            }
+        if ((int) weights_map.size() != inv.effective_tensors) {
+            throw std::runtime_error(format("corrupted model: %d tensors expected but %zu registered",
+                                            inv.effective_tensors, weights_map.size()));
         }
         if (files.size() > 1) {
             LLAMA_LOG_INFO("%s: additional %zu GGUFs metadata loaded.\n", __func__, files.size() - 1);
@@ -1729,6 +1603,10 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 #endif
             }();
             llama_mmap::ranges no_prefetch = lazy.for_file(idx);
+            const auto it_discarded = discarded.find(idx);
+            if (it_discarded != discarded.end()) {
+                no_prefetch.insert(no_prefetch.end(), it_discarded->second.begin(), it_discarded->second.end());
+            }
             if (experts_direct) {
                 for (const auto & [name, w] : weights_map) {
                     if (w.idx == idx &&

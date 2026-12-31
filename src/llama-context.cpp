@@ -803,7 +803,20 @@ llama_context::llama_context(
                 const char * r1_path = tp_is_mtp ? llama_tp_draft_model_path() : llama_tp_model_path();
                 if (!r1_model) {
                     try {
-                        r1_model.reset(llama_model_load_from_file(r1_path, mp1));
+                        // rank 1 uses rank 0's complete logical backbone inventory (including
+                        // skipped PLE slots) + extras so the resolver repeats the same
+                        // replacement decisions; no process-global shard state (F11, R04).
+                        const std::vector<std::string> * backbone = tp_is_mtp ? nullptr : &model.resolved_backbone_paths;
+                        const std::vector<std::string> * extras   = tp_is_mtp ? nullptr : &model.resolved_extra_paths;
+                        if (tp_is_mtp || (extras->empty() && backbone->size() <= 1)) {
+                            r1_model.reset(llama_model_load_from_file(r1_path, mp1));
+                        } else {
+                            std::vector<const char *> r1_paths, r1_extras;
+                            for (const auto & p : *backbone) r1_paths.push_back(p.c_str());
+                            for (const auto & p : *extras)   r1_extras.push_back(p.c_str());
+                            r1_model.reset(llama_model_load_from_splits_ex(
+                                r1_paths.data(), r1_paths.size(), r1_extras.data(), r1_extras.size(), mp1));
+                        }
                         if (tp_is_mtp && r1_model && g_tp_rank1_model) {
                             if (!llama_model_share_mtp_io(r1_model.get(), g_tp_rank1_model.get())) {
                                 LLAMA_LOG_ERROR("%s: tensor-parallel MTP: llama_model_share_mtp_io failed on rank 1\n", __func__);

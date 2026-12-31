@@ -806,6 +806,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     auto parse_cli_args = [&]() {
         std::set<std::string> seen_args;
+        bool shard_cli_seen = false;
 
         for (int i = 1; i < argc; i++) {
             const std::string arg_prefix = "--";
@@ -829,6 +830,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             bool is_positive = tmp.second;
             if (opt.has_value_from_env()) {
                 fprintf(stderr, "warn: %s environment variable is set, but will be overwritten by command line argument %s\n", opt.env, arg.c_str());
+            }
+            // explicit CLI shard options supersede LLAMA_ARG_SHARD (F07)
+            if (!shard_cli_seen && (arg == "--ple" || arg == "--shard")) {
+                params.model.shards.clear();
+                shard_cli_seen = true;
             }
             try {
                 if (opt.handler_void) {
@@ -1322,54 +1328,6 @@ bool common_arg_utils::is_falsey(const std::string & value) {
 
 bool common_arg_utils::is_autoy(const std::string & value) {
     return value == "auto" || value == "-1";
-}
-
-// Simple CSV parser that handles quoted fields and escaped quotes
-// example:
-//    input:  value1,"value, with, commas","value with ""escaped"" quotes",value4
-//    output: [value1] [value, with, commas] [value with "escaped" quotes] [value4]
-static std::vector<std::string> parse_csv_row(const std::string& input) {
-    std::vector<std::string> fields;
-    std::string field;
-    bool in_quotes = false;
-
-    for (size_t i = 0; i < input.length(); ++i) {
-        char ch = input[i];
-
-        if (ch == '"') {
-            if (!in_quotes) {
-                // start of quoted field (only valid if at beginning of field)
-                if (!field.empty()) {
-                    // quote appeared in middle of unquoted field, treat as literal
-                    field += '"';
-                } else {
-                    in_quotes = true; // start
-                }
-            } else {
-                if (i + 1 < input.length() && input[i + 1] == '"') {
-                    // escaped quote: ""
-                    field += '"';
-                    ++i; // skip the next quote
-                } else {
-                    in_quotes = false; // end
-                }
-            }
-        } else if (ch == ',') {
-            if (in_quotes) {
-                field += ',';
-            } else {
-                fields.push_back(std::move(field));
-                field.clear();
-            }
-        } else {
-            field += ch;
-        }
-    }
-
-    // Add the last field
-    fields.push_back(std::move(field));
-
-    return fields;
 }
 
 common_params_context common_params_parser_init(common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
@@ -3241,8 +3199,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "extra GGUF shards for the model, comma separated; may be given more than once\n"
         "paths may live anywhere, including on different drives; --ple is an alias for --shard",
         [](common_params & params, const std::string & value) {
-            for (const auto & item : string_split<std::string>(value, ',')) {
-                if (!item.empty()) {
+            for (const auto & item : parse_csv_row(value)) {
+                if (!item.empty() && std::find(params.model.shards.begin(), params.model.shards.end(), item) == params.model.shards.end()) {
                     params.model.shards.push_back(item);
                 }
             }
