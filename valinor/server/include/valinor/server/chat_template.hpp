@@ -76,6 +76,7 @@ private:
     bool                  uses_fallback_         = false;
     bool                  is_muse_atem_          = false;
     bool                  has_think_tag_         = false;
+    bool                  has_tool_call_tag_     = false;
     bool                  trims_think_reasoning_ = false;
 };
 

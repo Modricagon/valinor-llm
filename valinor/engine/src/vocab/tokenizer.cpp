@@ -1699,6 +1699,9 @@ std::string Tokenizer::decode_token_bytes(int32_t token_id, bool skip_special) c
     if (tt == TokenType::Control || tt == TokenType::Unused) {
         return skip_special ? std::string{} : raw;
     }
+    if (tt == TokenType::UserDefined) {
+        return raw;
+    }
 
     uint8_t byte_val = 0u;
     if (tt == TokenType::Byte || parse_hex_byte_token(raw, byte_val)) {

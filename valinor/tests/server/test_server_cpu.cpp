@@ -9245,3 +9245,429 @@ TEST_CASE("WP2.2G: Scheduler GenericThink effort levels, multi-turn whitespace t
         std::filesystem::remove_all(dir, ec);
     }
 }
+
+TEST_CASE("Cascade-3 XML tool calling end-to-end across OpenAI Chat, Anthropic Messages, Responses, stop & tool_choice") {
+    const std::string cascade3_tmpl =
+        "{%- if messages[0]['role'] == 'system' %}"
+        "{{- '<|im_start|>system\\n' ~ messages[0]['content'] }}"
+        "{%- set loop_messages = messages[1:] %}"
+        "{%- else %}"
+        "{{- '<|im_start|>system\\n' }}"
+        "{%- set loop_messages = messages %}"
+        "{%- endif %}"
+        "{%- if tools is defined and tools is iterable and tools | length > 0 %}"
+        "{{- '\\n# Tools\\n<tools>' }}"
+        "{%- for t in tools %}"
+        "{%- set fn = t.function if t.function is defined else t %}"
+        "{{- '\\n<function><name>' ~ fn.name ~ '</name></function>' }}"
+        "{%- endfor %}"
+        "{{- '\\n</tools>' }}"
+        "{%- endif %}"
+        "{{- '<|im_end|>\\n' }}"
+        "{%- for m in loop_messages %}"
+        "{%- if m.role == 'assistant' %}"
+        "{%- if m.reasoning_content is defined and m.reasoning_content is string and m.reasoning_content | trim | length > 0 %}"
+        "{%- set c = '<think>' ~ (m.reasoning_content | trim) ~ '</think>' ~ (m.content | default('', true) | string | trim) %}"
+        "{%- else %}"
+        "{%- set c = m.content | default('', true) | string %}"
+        "{%- if '<think>' not in c and '</think>' not in c %}{%- set c = '<think></think>' ~ c %}{%- endif %}"
+        "{%- endif %}"
+        "{{- '<|im_start|>assistant\\n' }}"
+        "{%- if m.tool_calls is defined and m.tool_calls is iterable and m.tool_calls | length > 0 %}"
+        "{{- (c | trim) ~ '\\n' }}"
+        "{%- for tc in m.tool_calls %}"
+        "{%- set f = tc.function if tc.function is defined else tc %}"
+        "{{- '<tool_call>\\n<function=' ~ f.name ~ '>\\n' }}"
+        "{%- if f.arguments is defined %}"
+        "{%- for k, v in f.arguments|items %}"
+        "{{- '<parameter=' ~ k ~ '>\\n' ~ (v | string) ~ '\\n</parameter>\\n' }}"
+        "{%- endfor %}"
+        "{%- endif %}"
+        "{{- '</function>\\n</tool_call>\\n' }}"
+        "{%- endfor %}"
+        "{%- else %}"
+        "{{- (c | trim) }}"
+        "{%- endif %}"
+        "{{- '<|im_end|>\\n' }}"
+        "{%- elif m.role == 'tool' %}"
+        "{{- '<|im_start|>tool\\n<tool_response>\\n' ~ m.content ~ '\\n</tool_response>\\n<|im_end|>\\n' }}"
+        "{%- else %}"
+        "{{- '<|im_start|>' ~ m.role ~ '\\n' ~ m.content ~ '<|im_end|>\\n' }}"
+        "{%- endif %}"
+        "{%- endfor %}"
+        "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n<think>' }}{%- endif %}";
+
+    // Build Tekken-style tokenizer with UserDefined <think>/</think>/<tool_call>/</tool_call>
+    auto make_cascade3_tok = []() {
+        using engine::vocab::PreTokenizerKind;
+        using engine::vocab::Tokenizer;
+        using engine::vocab::TokenizerModel;
+        using engine::vocab::TokenizerSpec;
+        using TokKind = engine::vocab::TokenType;
+        TokenizerSpec spec{};
+        spec.model         = TokenizerModel::ByteBpe;
+        spec.pre_tokenizer = PreTokenizerKind::Tekken;
+        auto push = [&](const std::string& s, TokKind tt) -> int32_t {
+            const int32_t id = static_cast<int32_t>(spec.tokens.size());
+            spec.tokens.push_back(s);
+            spec.token_types.push_back(static_cast<int32_t>(tt));
+            return id;
+        };
+        spec.unk_token_id     = push("<unk>", TokKind::Control);
+        spec.bos_token_id     = push("<s>", TokKind::Control);
+        (void)push("</s>", TokKind::Control);
+        (void)push("<|im_start|>", TokKind::Control);
+        spec.eos_token_id     = push("<|im_end|>", TokKind::Control);
+        (void)push("<think>", TokKind::UserDefined);
+        (void)push("</think>", TokKind::UserDefined);
+        (void)push("<tool_call>", TokKind::UserDefined);
+        (void)push("</tool_call>", TokKind::UserDefined);
+        (void)push("<tool_response>", TokKind::UserDefined);
+        (void)push("</tool_response>", TokKind::UserDefined);
+        for (int b = 0; b < 256; ++b) {
+            const char ch = static_cast<char>(b);
+            (void)push(engine::vocab::gpt2_bytes_to_unicode(std::string_view(&ch, 1u)), TokKind::Normal);
+        }
+        spec.add_bos_token = true;
+        auto r = Tokenizer::from_spec(std::move(spec));
+        REQUIRE(r.ok());
+        return std::move(r.value());
+    };
+
+    const auto tok_ref = make_cascade3_tok();
+    auto enc_c3 = [&](std::string_view text) {
+        auto r = tok_ref.encode(text, engine::vocab::EncodeOptions{false, false, true});
+        REQUIRE(r.ok());
+        return std::move(r.value());
+    };
+
+    auto tmpl_r = ChatTemplateEngine::create(cascade3_tmpl, "<s>", "<|im_end|>");
+    REQUIRE(tmpl_r.ok());
+    REQUIRE(tmpl_r.value().recommended_parser_format() == ParserFormat::GenericThink);
+
+    auto runner = std::make_unique<MockModelRunner>(
+        static_cast<uint32_t>(tok_ref.vocab_size()), 4096u, tok_ref.eos_token_id());
+    runner->set_model_identity("Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL_M", "nemotron_h_moe");
+    MockModelRunner* runner_raw = runner.get();
+
+    RuntimeConfigStore rt_store;
+    RuntimeConfigSnapshot rc{};
+    rc.default_temp        = 0.0f;
+    rc.enable_prompt_cache = true;
+    rt_store.reset(rc);
+
+    SchedulerConfig scfg{};
+    scfg.model_id           = "Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL_M";
+    scfg.num_slots          = 1u;
+    scfg.auto_detect_parser = true;
+    ServerScheduler sched(
+        scfg,
+        std::move(runner),
+        nullptr,
+        make_cascade3_tok(),
+        std::move(tmpl_r.value()),
+        &rt_store);
+    sched.start();
+
+    HttpServerConfig hcfg{};
+    hcfg.host         = "127.0.0.1";
+    hcfg.port         = 0;
+    hcfg.enable_webui = false;
+    ValinorHttpServer http(hcfg, &sched, &rt_store);
+    auto port_r = http.start_async();
+    REQUIRE(port_r.ok());
+
+    httplib::Client cli("127.0.0.1", port_r.value());
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    const nlohmann::json tools_def = nlohmann::json::array({
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "search_files"},
+                {"description", "Search files"},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {
+                        {"path", {{"type", "string"}}},
+                        {"pattern", {{"type", "string"}}},
+                        {"max_results", {{"type", "integer"}}},
+                    }},
+                    {"required", nlohmann::json::array({"path", "pattern"})},
+                }},
+            }},
+        },
+        {
+            {"type", "function"},
+            {"function", {
+                {"name", "read_file"},
+                {"description", "Read file"},
+                {"parameters", {
+                    {"type", "object"},
+                    {"properties", {{"path", {{"type", "string"}}}}},
+                    {"required", nlohmann::json::array({"path"})},
+                }},
+            }},
+        },
+    });
+
+    const std::string live_cascade3_xml =
+        "Let me use search_files.</think>\n"
+        "<tool_call>\n"
+        "<function=search_files>\n"
+        "<parameter=path>\n"
+        "C:\\Users\\Chris\\Documents\\LLM Output\\zombie-wave-survival\n"
+        "</parameter>\n"
+        "<parameter=pattern>\n"
+        "[0-9]+ startWave\n"
+        "</parameter>\n"
+        "<parameter=max_results>\n"
+        "25\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n"
+        "<|im_end|>";
+
+    // 1. OpenAI /v1/chat/completions non-streaming: exact structured tool_calls + content:null + finish_reason:"tool_calls"
+    runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+    const nlohmann::json chat_req{
+        {"model", "Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL_M"},
+        {"messages", nlohmann::json::array({
+            {{"role", "system"}, {"content", "You are a helpful coding assistant."}},
+            {{"role", "user"}, {"content", "Search for startWave."}},
+        })},
+        {"tools", tools_def},
+        {"tool_choice", "auto"},
+        {"temperature", 0.0},
+        {"max_tokens", 256},
+        {"stream", false},
+    };
+    {
+        auto r = cli.Post("/v1/chat/completions", chat_req.dump(), "application/json");
+        REQUIRE(r != nullptr);
+        REQUIRE(r->status == 200);
+        const auto j = nlohmann::json::parse(r->body);
+        CHECK(j["choices"][0]["finish_reason"] == "tool_calls");
+        CHECK(j["choices"][0]["message"]["content"].is_null());
+        CHECK(j["choices"][0]["message"]["reasoning_content"] == "Let me use search_files.");
+        REQUIRE(j["choices"][0]["message"]["tool_calls"].size() == 1u);
+        const auto& tc = j["choices"][0]["message"]["tool_calls"][0];
+        CHECK(tc["id"] == "call_0");
+        CHECK(tc["type"] == "function");
+        CHECK(tc["function"]["name"] == "search_files");
+        const auto args = nlohmann::json::parse(tc["function"]["arguments"].get<std::string>());
+        CHECK(args["path"] == "C:\\Users\\Chris\\Documents\\LLM Output\\zombie-wave-survival");
+        CHECK(args["pattern"] == "[0-9]+ startWave");
+        CHECK(args["max_results"].is_number_integer());
+        CHECK(args["max_results"] == 25);
+
+        // Turn 2 round-trip with assistant reasoning_content + content:null + tool_calls + tool response -> prefix hit!
+        runner_raw->set_scripted_tokens(enc_c3("Got it.</think>\nFound startWave at line 42.<|im_end|>"));
+        nlohmann::json turn2 = chat_req;
+        turn2["messages"].push_back(j["choices"][0]["message"]);
+        turn2["messages"].push_back({
+            {"role", "tool"},
+            {"tool_call_id", "call_0"},
+            {"content", "game.js:42: function startWave() {"},
+        });
+        auto r2 = cli.Post("/v1/chat/completions", turn2.dump(), "application/json");
+        REQUIRE(r2 != nullptr);
+        REQUIRE(r2->status == 200);
+        const auto j2 = nlohmann::json::parse(r2->body);
+        CHECK(j2["choices"][0]["finish_reason"] == "stop");
+        CHECK(j2["choices"][0]["message"]["content"] == "\nFound startWave at line 42.");
+        CHECK(j2["timings"]["cache_n"].get<uint32_t>() >= 16u);
+    }
+
+    // 2. OpenAI /v1/chat/completions SSE streaming: ZERO delta.content leakage, clean delta.tool_calls + finish_reason:"tool_calls"!
+    {
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json stream_req = chat_req;
+        stream_req["stream"] = true;
+        auto rs = cli.Post("/v1/chat/completions", stream_req.dump(), "application/json");
+        REQUIRE(rs != nullptr);
+        REQUIRE(rs->status == 200);
+        const auto frames = parse_sse_json_frames(rs->body);
+        bool saw_content_delta = false;
+        bool saw_tool_delta    = false;
+        std::string final_reason;
+        std::string streamed_reasoning;
+        for (const auto& f : frames) {
+            const auto& ch = f["choices"][0];
+            if (ch["delta"].contains("content")) {
+                saw_content_delta = true;
+            }
+            if (ch["delta"].contains("reasoning_content")) {
+                streamed_reasoning += ch["delta"]["reasoning_content"].get<std::string>();
+            }
+            if (ch["delta"].contains("tool_calls")) {
+                saw_tool_delta = true;
+                CHECK(ch["delta"]["tool_calls"][0]["index"] == 0);
+                CHECK(ch["delta"]["tool_calls"][0]["id"] == "call_0");
+                CHECK(ch["delta"]["tool_calls"][0]["function"]["name"] == "search_files");
+            }
+            if (!ch["finish_reason"].is_null()) {
+                final_reason = ch["finish_reason"].get<std::string>();
+            }
+        }
+        CHECK_FALSE(saw_content_delta);
+        CHECK(saw_tool_delta);
+        CHECK(streamed_reasoning == "Let me use search_files.");
+        CHECK(final_reason == "tool_calls");
+    }
+
+    // 3. Stop sequence at `</tool_call>` and `</function>` + bare `<function=...>` without `<tool_call>`!
+    {
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json stop_tc = chat_req;
+        stop_tc["stop"] = nlohmann::json::array({"</tool_call>"});
+        auto r_st1 = cli.Post("/v1/chat/completions", stop_tc.dump(), "application/json");
+        REQUIRE(r_st1 != nullptr);
+        REQUIRE(r_st1->status == 200);
+        const auto j_st1 = nlohmann::json::parse(r_st1->body);
+        CHECK(j_st1["choices"][0]["finish_reason"] == "tool_calls");
+        REQUIRE(j_st1["choices"][0]["message"]["tool_calls"].size() == 1u);
+
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json stop_fn = chat_req;
+        stop_fn["stop"] = nlohmann::json::array({"</function>"});
+        auto r_st2 = cli.Post("/v1/chat/completions", stop_fn.dump(), "application/json");
+        REQUIRE(r_st2 != nullptr);
+        REQUIRE(r_st2->status == 200);
+        const auto j_st2 = nlohmann::json::parse(r_st2->body);
+        CHECK(j_st2["choices"][0]["finish_reason"] == "tool_calls");
+        REQUIRE(j_st2["choices"][0]["message"]["tool_calls"].size() == 1u);
+
+        // Bare unclosed <function=...> directly from Chris's live Hermes bug report!
+        const std::string bare_xml =
+            "plan</think>\n"
+            "<function=search_files>\n"
+            "<parameter=path>\nC:\\proj\n</parameter>\n"
+            "<parameter=pattern>\nfunction startWave\n</parameter>\n"
+            "<|im_end|>";
+        runner_raw->set_scripted_tokens(enc_c3(bare_xml));
+        auto r_bare = cli.Post("/v1/chat/completions", chat_req.dump(), "application/json");
+        REQUIRE(r_bare != nullptr);
+        REQUIRE(r_bare->status == 200);
+        const auto j_bare = nlohmann::json::parse(r_bare->body);
+        CHECK(j_bare["choices"][0]["finish_reason"] == "tool_calls");
+        CHECK(j_bare["choices"][0]["message"]["content"].is_null());
+        REQUIRE(j_bare["choices"][0]["message"]["tool_calls"].size() == 1u);
+        CHECK(j_bare["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "search_files");
+    }
+
+    // 4. tool_choice: "none" (suppresses tools), "required", and {"type":"function","function":{"name":"search_files"}}
+    {
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json tc_none = chat_req;
+        tc_none["tool_choice"] = "none";
+        auto r_none = cli.Post("/v1/chat/completions", tc_none.dump(), "application/json");
+        REQUIRE(r_none != nullptr);
+        REQUIRE(r_none->status == 200);
+        const auto j_none = nlohmann::json::parse(r_none->body);
+        CHECK(j_none["choices"][0]["finish_reason"] == "stop");
+        CHECK_FALSE(j_none["choices"][0]["message"].contains("tool_calls"));
+
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json tc_req = chat_req;
+        tc_req["tool_choice"] = "required";
+        auto r_req = cli.Post("/v1/chat/completions", tc_req.dump(), "application/json");
+        REQUIRE(r_req != nullptr);
+        REQUIRE(r_req->status == 200);
+        CHECK(nlohmann::json::parse(r_req->body)["choices"][0]["finish_reason"] == "tool_calls");
+
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json tc_named = chat_req;
+        tc_named["tool_choice"] = {{"type", "function"}, {"function", {{"name", "search_files"}}}};
+        auto r_named = cli.Post("/v1/chat/completions", tc_named.dump(), "application/json");
+        REQUIRE(r_named != nullptr);
+        REQUIRE(r_named->status == 200);
+        const auto j_named = nlohmann::json::parse(r_named->body);
+        CHECK(j_named["choices"][0]["finish_reason"] == "tool_calls");
+        CHECK(j_named["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "search_files");
+
+        // Named tool_choice not matching any declared tool falls back cleanly to full tool list
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json tc_unmatched = chat_req;
+        tc_unmatched["tool_choice"] = {{"type", "function"}, {"function", {{"name", "missing_fn"}}}};
+        auto r_unm = cli.Post("/v1/chat/completions", tc_unmatched.dump(), "application/json");
+        REQUIRE(r_unm != nullptr);
+        REQUIRE(r_unm->status == 200);
+        CHECK(nlohmann::json::parse(r_unm->body)["choices"][0]["finish_reason"] == "tool_calls");
+    }
+
+    // 5. Anthropic /v1/messages (non-stream + SSE) & OpenAI /v1/responses (non-stream + SSE) with Cascade-3 XML!
+    {
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        const nlohmann::json anth_req{
+            {"model", "Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL_M"},
+            {"max_tokens", 256},
+            {"temperature", 0.0},
+            {"tools", nlohmann::json::array({
+                {
+                    {"name", "search_files"},
+                    {"description", "Search files"},
+                    {"input_schema", {
+                        {"type", "object"},
+                        {"properties", {
+                            {"path", {{"type", "string"}}},
+                            {"pattern", {{"type", "string"}}},
+                            {"max_results", {{"type", "integer"}}},
+                        }},
+                    }},
+                },
+            })},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Search"}}})},
+            {"stream", false},
+        };
+        auto ra = cli.Post("/v1/messages", anth_req.dump(), "application/json");
+        REQUIRE(ra != nullptr);
+        REQUIRE(ra->status == 200);
+        const auto ja = nlohmann::json::parse(ra->body);
+        CHECK(ja["stop_reason"] == "tool_use");
+        REQUIRE(ja["content"].size() == 2u); // thinking + tool_use (no stray empty text block!)
+        CHECK(ja["content"][0]["type"] == "thinking");
+        CHECK(ja["content"][1]["type"] == "tool_use");
+        CHECK(ja["content"][1]["name"] == "search_files");
+        CHECK(ja["content"][1]["input"]["max_results"] == 25);
+
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json anth_s = anth_req;
+        anth_s["stream"] = true;
+        auto ras = cli.Post("/v1/messages", anth_s.dump(), "application/json");
+        REQUIRE(ras != nullptr);
+        REQUIRE(ras->status == 200);
+        CHECK(ras->body.find("input_json_delta") != std::string::npos);
+        CHECK(ras->body.find("tool_use") != std::string::npos);
+
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        const nlohmann::json resp_req{
+            {"model", "Nemotron-Labs-Cascade-3-30B-A3B-IQ4_NL_M"},
+            {"input", "Search"},
+            {"tools", tools_def},
+            {"max_output_tokens", 256},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto rr = cli.Post("/v1/responses", resp_req.dump(), "application/json");
+        REQUIRE(rr != nullptr);
+        REQUIRE(rr->status == 200);
+        const auto jr = nlohmann::json::parse(rr->body);
+        REQUIRE(jr["output"].size() == 2u); // reasoning + function_call (no stray empty message!)
+        CHECK(jr["output"][0]["type"] == "reasoning");
+        CHECK(jr["output"][1]["type"] == "function_call");
+        CHECK(jr["output"][1]["name"] == "search_files");
+
+        runner_raw->set_scripted_tokens(enc_c3(live_cascade3_xml));
+        nlohmann::json resp_s = resp_req;
+        resp_s["stream"] = true;
+        auto rrs = cli.Post("/v1/responses", resp_s.dump(), "application/json");
+        REQUIRE(rrs != nullptr);
+        REQUIRE(rrs->status == 200);
+        CHECK(rrs->body.find("response.function_call_arguments.done") != std::string::npos);
+    }
+
+    http.stop();
+    sched.stop();
+}

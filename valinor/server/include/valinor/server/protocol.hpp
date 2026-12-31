@@ -69,6 +69,7 @@ struct InferenceRequest {
     std::optional<uint32_t>                    loop_count_override;
     std::vector<engine::hooks::ActiveLoraRef>  lora_adapters;
     std::string                                tool_choice              = "auto";
+    std::string                                tool_choice_name;
 };
 
 using GenerationRequest = InferenceRequest;
@@ -257,6 +258,10 @@ struct ServerMetricsSnapshot {
     std::vector<SlotSnapshot> slots;
     std::optional<engine::bench::RooflineSnapshot> roofline_profile;
 };
+
+// --- Tool Parameter Schema Extraction for StreamingOutputParser ---
+[[nodiscard]] std::shared_ptr<const ToolParamSchemaMap> extract_tool_param_schemas(
+    const nlohmann::ordered_json& tools);
 
 // --- Pure Request Parsers ---
 [[nodiscard]] core::Result<InferenceRequest> parse_openai_completions_request(

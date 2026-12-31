@@ -1985,6 +1985,24 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         if (req.reasoning_budget_tokens == 0) {
             tmpl_in.reasoning_mode = "off";
         }
+        if (req.tool_choice == "none") {
+            tmpl_in.tools = nlohmann::ordered_json();
+        } else if (req.tool_choice == "function" && !req.tool_choice_name.empty() &&
+                   tmpl_in.tools.is_array() && !tmpl_in.tools.empty()) {
+            nlohmann::ordered_json filtered = nlohmann::ordered_json::array();
+            for (const auto& t : tmpl_in.tools) {
+                if (!t.is_object()) continue;
+                const nlohmann::ordered_json* fn =
+                    (t.contains("function") && t["function"].is_object()) ? &t["function"] : &t;
+                if (fn->contains("name") && (*fn)["name"].is_string() &&
+                    (*fn)["name"].get_ref<const std::string&>() == req.tool_choice_name) {
+                    filtered.push_back(t);
+                }
+            }
+            if (!filtered.empty()) {
+                tmpl_in.tools = std::move(filtered);
+            }
+        }
         auto rendered = chat_template_.render(tmpl_in);
         if (!rendered.ok()) {
             (void)core::log_diag_warn(
@@ -2440,7 +2458,16 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
     // are never silently dropped (preserving 100% KV <-> client prefix continuity across turns).
     pcfg.suppress_reasoning_on_budget =
         !(effective_reasoning_budget > 0 && slot.effective_parser_fmt == ParserFormat::GenericThink);
-    slot.parser                  = std::make_unique<StreamingOutputParser>(pcfg);
+    const bool has_tools =
+        slot.req.chat_input.tools.is_array() && !slot.req.chat_input.tools.empty();
+    const bool suppress_tools         = (slot.req.tool_choice == "none");
+    pcfg.suppress_tool_calls          = suppress_tools;
+    pcfg.allow_bare_xml_tool_calls    =
+        (slot.effective_parser_fmt == ParserFormat::GenericThink) && has_tools && !suppress_tools;
+    if (has_tools && !suppress_tools) {
+        pcfg.tool_param_schemas = extract_tool_param_schemas(slot.req.chat_input.tools);
+    }
+    slot.parser                  = std::make_unique<StreamingOutputParser>(std::move(pcfg));
     slot.detok                   = std::make_unique<engine::vocab::StreamingDetokenizer>(&tokenizer_);
     slot.matcher                 = std::move(matcher);
     slot.mask_buf.clear();
@@ -2605,6 +2632,7 @@ void ServerScheduler::try_recover_premature_think_eog(SlotContext& slot, int32_t
         slot.think_close_forced ||
         !slot.parser || !slot.parser->in_reasoning() ||
         !slot.final_res.content.empty() ||
+        !slot.final_res.tool_calls.empty() ||
         slot.effective_max_tokens < slot.final_res.completion_tokens + 16u) {
         return;
     }

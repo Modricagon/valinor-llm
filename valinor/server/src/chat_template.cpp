@@ -494,6 +494,8 @@ core::Result<ChatTemplateEngine> ChatTemplateEngine::create(
         (eng.raw_source_.find("<|start|>assistant to=") != std::string::npos);
     eng.has_think_tag_ =
         (eng.raw_source_.find("<think>") != std::string::npos);
+    eng.has_tool_call_tag_ =
+        (eng.raw_source_.find("<tool_call>") != std::string::npos);
     eng.trims_think_reasoning_ =
         !eng.is_muse_atem_ && eng.has_think_tag_ &&
         ((eng.raw_source_.find("reasoning_content | trim") != std::string::npos) ||
@@ -519,7 +521,7 @@ ParserFormat ChatTemplateEngine::recommended_parser_format() const noexcept {
     if (is_muse_atem_) {
         return ParserFormat::MuseAtem;
     }
-    if (has_think_tag_) {
+    if (has_think_tag_ || has_tool_call_tag_) {
         return ParserFormat::GenericThink;
     }
     return ParserFormat::Plain;

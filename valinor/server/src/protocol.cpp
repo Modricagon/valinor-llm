@@ -365,6 +365,80 @@ core::Result<std::vector<uint8_t>> extract_anthropic_image_bytes(const nlohmann:
         "unsupported anthropic image source type: " + stype);
 }
 
+uint8_t parse_json_schema_type_name(std::string_view t) noexcept {
+    if (t == "string")  return kToolParamTypeString;
+    if (t == "integer") return kToolParamTypeInteger;
+    if (t == "number")  return kToolParamTypeNumber;
+    if (t == "boolean") return kToolParamTypeBoolean;
+    if (t == "array")   return kToolParamTypeArray;
+    if (t == "object")  return kToolParamTypeObject;
+    if (t == "null")    return kToolParamTypeNull;
+    return kToolParamTypeAny;
+}
+
+uint8_t extract_param_type_mask(const nlohmann::ordered_json& prop) noexcept {
+    if (!prop.is_object()) {
+        return kToolParamTypeAny;
+    }
+    uint8_t mask = kToolParamTypeAny;
+    if (prop.contains("type")) {
+        const auto& tv = prop["type"];
+        if (tv.is_string()) {
+            mask |= parse_json_schema_type_name(tv.get_ref<const std::string&>());
+        } else if (tv.is_array()) {
+            for (const auto& item : tv) {
+                if (item.is_string()) {
+                    mask |= parse_json_schema_type_name(item.get_ref<const std::string&>());
+                }
+            }
+        }
+    }
+    for (const char* union_key : {"anyOf", "oneOf"}) {
+        if (prop.contains(union_key) && prop[union_key].is_array()) {
+            for (const auto& branch : prop[union_key]) {
+                if (branch.is_object() && branch.contains("type") && branch["type"].is_string()) {
+                    mask |= parse_json_schema_type_name(branch["type"].get_ref<const std::string&>());
+                }
+            }
+        }
+    }
+    return mask;
+}
+
+void parse_tool_choice_field(const nlohmann::json& tc, InferenceRequest& req) {
+    if (tc.is_string()) {
+        const std::string val = tc.get<std::string>();
+        if (!val.empty()) {
+            req.tool_choice = (val == "any") ? std::string("required") : val;
+            req.tool_choice_name.clear();
+        }
+        return;
+    }
+    if (!tc.is_object()) {
+        return;
+    }
+    const std::string ttype = tc.value("type", std::string{});
+    if (ttype == "none" || ttype == "auto") {
+        req.tool_choice = ttype;
+        req.tool_choice_name.clear();
+    } else if (ttype == "any" || ttype == "required") {
+        req.tool_choice = "required";
+        req.tool_choice_name.clear();
+    } else if (ttype == "function" || ttype == "tool") {
+        std::string name;
+        if (tc.contains("function") && tc["function"].is_object() &&
+            tc["function"].contains("name") && tc["function"]["name"].is_string()) {
+            name = tc["function"]["name"].get<std::string>();
+        } else if (tc.contains("name") && tc["name"].is_string()) {
+            name = tc["name"].get<std::string>();
+        }
+        if (!name.empty()) {
+            req.tool_choice      = "function";
+            req.tool_choice_name = std::move(name);
+        }
+    }
+}
+
 uint32_t parse_optional_max_tokens(
     const nlohmann::json& body,
     std::initializer_list<const char*> keys,
@@ -385,6 +459,42 @@ uint32_t parse_optional_max_tokens(
 }
 
 } // namespace
+
+std::shared_ptr<const ToolParamSchemaMap> extract_tool_param_schemas(
+    const nlohmann::ordered_json& tools) {
+    if (!tools.is_array() || tools.empty()) {
+        return nullptr;
+    }
+    auto schemas = std::make_shared<ToolParamSchemaMap>();
+    for (const auto& entry : tools) {
+        if (!entry.is_object()) {
+            continue;
+        }
+        const nlohmann::ordered_json* fn_obj = &entry;
+        if (entry.contains("function") && entry["function"].is_object()) {
+            fn_obj = &entry["function"];
+        }
+        if (!fn_obj->contains("name") || !(*fn_obj)["name"].is_string()) {
+            continue;
+        }
+        const std::string& fn_name = (*fn_obj)["name"].get_ref<const std::string&>();
+        if (fn_name.empty() || !fn_obj->contains("parameters") || !(*fn_obj)["parameters"].is_object()) {
+            continue;
+        }
+        const auto& params = (*fn_obj)["parameters"];
+        if (!params.contains("properties") || !params["properties"].is_object()) {
+            continue;
+        }
+        auto& pmap = (*schemas)[fn_name];
+        for (auto it = params["properties"].begin(); it != params["properties"].end(); ++it) {
+            const uint8_t mask = extract_param_type_mask(it.value());
+            if (mask != kToolParamTypeAny) {
+                pmap[it.key()] = mask;
+            }
+        }
+    }
+    return schemas->empty() ? nullptr : schemas;
+}
 
 std::string_view model_state_name(ModelState state) noexcept {
     switch (state) {
@@ -534,8 +644,8 @@ core::Result<InferenceRequest> parse_openai_chat_request(
     if (body.contains("tools") && body["tools"].is_array()) {
         req.chat_input.tools = to_ordered(body["tools"]);
     }
-    if (body.contains("tool_choice") && body["tool_choice"].is_string()) {
-        req.tool_choice = body["tool_choice"].get<std::string>();
+    if (body.contains("tool_choice")) {
+        parse_tool_choice_field(body["tool_choice"], req);
     }
     req.max_tokens = parse_optional_max_tokens(body, {"max_completion_tokens", "max_tokens", "n_predict"}, 0u);
 
@@ -721,6 +831,9 @@ core::Result<InferenceRequest> parse_anthropic_messages_request(
         }
         req.chat_input.tools = std::move(tools);
     }
+    if (body.contains("tool_choice")) {
+        parse_tool_choice_field(body["tool_choice"], req);
+    }
 
     // Translate Anthropic `thinking: {"type":"enabled", "budget_tokens": N}`
     if (body.contains("thinking") && body["thinking"].is_object()) {
@@ -809,6 +922,23 @@ core::Result<InferenceRequest> parse_openai_responses_request(
             }
             if (!item.is_object()) continue;
             const std::string itype = item.value("type", std::string("message"));
+            if (itype == "function_call") {
+                msgs.push_back(nlohmann::ordered_json{
+                    {"role", "assistant"},
+                    {"content", nullptr},
+                    {"tool_calls", nlohmann::ordered_json::array({
+                        nlohmann::ordered_json{
+                            {"id", item.value("call_id", std::string("call_0"))},
+                            {"type", "function"},
+                            {"function", {
+                                {"name", item.value("name", std::string{})},
+                                {"arguments", item.value("arguments", std::string("{}"))},
+                            }},
+                        },
+                    })},
+                });
+                continue;
+            }
             if (itype == "function_call_output") {
                 msgs.push_back(nlohmann::ordered_json{
                     {"role", "tool"},
@@ -904,6 +1034,9 @@ core::Result<InferenceRequest> parse_openai_responses_request(
         }
         req.chat_input.tools = std::move(tools);
     }
+    if (body.contains("tool_choice")) {
+        parse_tool_choice_field(body["tool_choice"], req);
+    }
     if (body.contains("text") && body["text"].is_object() && body["text"].contains("format")) {
         if (auto st = parse_response_format_grammar(body["text"]["format"], req); !st.ok()) {
             return st;
@@ -964,7 +1097,9 @@ nlohmann::json format_openai_completions_json(const InferenceResult& res) {
 nlohmann::json format_openai_chat_json(const InferenceResult& res) {
     nlohmann::json msg{
         {"role",    "assistant"},
-        {"content", res.content},
+        {"content", (!res.tool_calls.empty() && res.content.empty())
+                        ? nlohmann::json(nullptr)
+                        : nlohmann::json(res.content)},
     };
     if (!res.reasoning_content.empty()) {
         msg["reasoning_content"] = res.reasoning_content;
