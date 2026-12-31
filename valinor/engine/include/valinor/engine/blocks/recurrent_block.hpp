@@ -166,7 +166,8 @@ public:
         uint32_t seq_id,
         std::span<const int32_t> accepted_slots,
         void* scratch_override = nullptr,
-        size_t scratch_override_bytes = 0u);
+        size_t scratch_override_bytes = 0u,
+        bool clear_spec_tail = true);
 
     // Marks that speculative verify wrote n_nodes into layer's K-tail slab for seq_id.
     [[nodiscard]] core::Status mark_spec_tail_recorded(
@@ -188,6 +189,33 @@ public:
         const runtime::HipStream& stream,
         uint32_t seq_id,
         std::span<const uint8_t> blob);
+
+    // Fast unhashed raw state transfer for in-memory hybrid prefix caching (zero SHA-256 overhead).
+    // Optional pinned staging buffer eliminates pageable-host stalls on GPU D2H/H2D transfers.
+    [[nodiscard]] core::Result<std::vector<uint8_t>> export_seq_state_raw(
+        const runtime::HipStream& stream,
+        uint32_t seq_id,
+        void* pinned_stage = nullptr,
+        uint64_t pinned_stage_bytes = 0u) const;
+    [[nodiscard]] core::Result<std::vector<uint8_t>> export_checkpoint_raw(
+        const runtime::HipStream& stream,
+        uint32_t seq_id,
+        uint32_t slot_id,
+        void* pinned_stage = nullptr,
+        uint64_t pinned_stage_bytes = 0u) const;
+    [[nodiscard]] core::Status import_seq_state_raw(
+        const runtime::HipStream& stream,
+        uint32_t seq_id,
+        std::span<const uint8_t> raw_bytes,
+        void* pinned_stage = nullptr,
+        uint64_t pinned_stage_bytes = 0u);
+    [[nodiscard]] core::Result<std::vector<uint8_t>> export_seq_state_raw(uint32_t seq_id) const;
+    [[nodiscard]] core::Result<std::vector<uint8_t>> export_checkpoint_raw(uint32_t seq_id, uint32_t slot_id) const;
+    [[nodiscard]] core::Status import_seq_state_raw(uint32_t seq_id, std::span<const uint8_t> raw_bytes);
+    [[nodiscard]] core::Result<std::vector<uint8_t>> wrap_raw_state_to_valrec(
+        std::span<const uint8_t> raw_bytes) const;
+    [[nodiscard]] core::Result<std::vector<uint8_t>> unwrap_valrec_to_raw(
+        std::span<const uint8_t> blob) const;
 
     // Direct fixed-address state pointers (HotLoopGuard & static HIP Graph safe).
     [[nodiscard]] float*    layer_conv_state(uint32_t seq_id, uint32_t layer_idx) const noexcept;
@@ -226,7 +254,21 @@ private:
         uint32_t seq_id,
         std::span<const int32_t> accepted_slots,
         void* scratch_override = nullptr,
-        size_t scratch_override_bytes = 0u);
+        size_t scratch_override_bytes = 0u,
+        bool clear_spec_tail = true);
+    [[nodiscard]] core::Result<std::vector<uint8_t>> export_raw_ptr_impl(
+        const runtime::HipStream* stream,
+        const uint8_t* src_ptr,
+        void* pinned_stage,
+        uint64_t pinned_stage_bytes,
+        std::string_view op) const;
+    [[nodiscard]] core::Status import_raw_ptr_impl(
+        const runtime::HipStream* stream,
+        uint32_t seq_id,
+        std::span<const uint8_t> raw_bytes,
+        void* pinned_stage,
+        uint64_t pinned_stage_bytes,
+        std::string_view op);
     [[nodiscard]] core::Result<std::vector<uint8_t>> export_seq_state_impl(
         const runtime::HipStream* stream,
         uint32_t seq_id) const;
@@ -259,9 +301,9 @@ private:
     uint32_t                   spec_tail_owner_seq_ = UINT32_MAX;
     std::vector<RecurrentLayerStaticParams> layer_params_;
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
-    std::array<int32_t, kernels::kMamba2MaxSpecNodes>  host_commit_slots_{};
-    std::vector<kernels::Mamba2CommitTailLayerDesc>    host_commit_descs_;
-    bool                                               commit_descs_dirty_ = true;
+    std::array<std::array<int32_t, kernels::kMamba2MaxSpecNodes>, 2> host_commit_slots_{};
+    std::vector<kernels::Mamba2CommitTailLayerDesc>                   host_commit_descs_;
+    bool                                                              commit_descs_dirty_ = true;
 #endif
     std::array<uint32_t, runtime::kMaxParallelSlots>   host_batched_seq_ids_{};
 };

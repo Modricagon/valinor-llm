@@ -95,6 +95,19 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
     out.swa_bt_dev_      = sbt.value().as<int32_t>();
     out.write_slots_dev_ = ws.value().as<int32_t>();
 
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (arena.device_id() >= 0) {
+        auto dg = runtime::HipDeviceGuard::make(arena.device_id());
+        if (!dg.ok()) return dg.status();
+        hipError_t zerr = hipMemset(out.full_bt_dev_, 0, static_cast<size_t>(full_bt_bytes));
+        if (zerr != hipSuccess) return runtime::hip_error_status(zerr, "KvPoolBuffers: zero full_bt_dev_", arena.device_id());
+        zerr = hipMemset(out.swa_bt_dev_, 0, static_cast<size_t>(swa_bt_bytes));
+        if (zerr != hipSuccess) return runtime::hip_error_status(zerr, "KvPoolBuffers: zero swa_bt_dev_", arena.device_id());
+        zerr = hipMemset(out.write_slots_dev_, 0, static_cast<size_t>(wslots_bytes));
+        if (zerr != hipSuccess) return runtime::hip_error_status(zerr, "KvPoolBuffers: zero write_slots_dev_", arena.device_id());
+    }
+#endif
+
     if (out.max_parallel_slots_ > 1u) {
         const uint64_t bfull_bytes = full_bt_bytes * static_cast<uint64_t>(out.max_parallel_slots_);
         const uint64_t bswa_bytes  = swa_bt_bytes * static_cast<uint64_t>(out.max_parallel_slots_);
@@ -104,6 +117,16 @@ core::Result<KvPoolBuffers> KvPoolBuffers::allocate(
         if (!bsbt.ok()) return bsbt.status();
         out.batch_full_bt_dev_ = bfbt.value().as<int32_t>();
         out.batch_swa_bt_dev_  = bsbt.value().as<int32_t>();
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+        if (arena.device_id() >= 0) {
+            auto dg = runtime::HipDeviceGuard::make(arena.device_id());
+            if (!dg.ok()) return dg.status();
+            hipError_t zerr = hipMemset(out.batch_full_bt_dev_, 0, static_cast<size_t>(bfull_bytes));
+            if (zerr != hipSuccess) return runtime::hip_error_status(zerr, "KvPoolBuffers: zero batch_full_bt_dev_", arena.device_id());
+            zerr = hipMemset(out.batch_swa_bt_dev_, 0, static_cast<size_t>(bswa_bytes));
+            if (zerr != hipSuccess) return runtime::hip_error_status(zerr, "KvPoolBuffers: zero batch_swa_bt_dev_", arena.device_id());
+        }
+#endif
     } else {
         out.batch_full_bt_dev_ = out.full_bt_dev_;
         out.batch_swa_bt_dev_  = out.swa_bt_dev_;

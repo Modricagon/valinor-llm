@@ -430,12 +430,13 @@ core::Status moe_routed_forward_f16_in_f32_out(
             }
         }
 
-        const bool use_fp8_up =
-            g12_dev && (slab_T >= kMoeGfx12Fp8MinTokens) &&
-            (up_ops->moe_up_relu2_f16_gfx12_fp8 != nullptr);
-        // Routed expert hidden activation is squared-ReLU (ReLU^2) with huge intra-row dynamic range;
-        // single per-row FP8 E4M3 scale crushes small activations -> keep exact FP16 WMMA on down_exps!
+        // Routed MoE projections feed squared-ReLU (ReLU^2), which squares any per-expert
+        // single-scale FP8 E4M3 quantization error across all 23 MoE layers (causing >1.3 logit
+        // swings and top-1 flips on multi-turn chat / 2K prompts while being weight-bandwidth
+        // bound at low tokens/expert). Keep exact FP16 WMMA on both up_exps and down_exps!
+        const bool use_fp8_up   = false;
         const bool use_fp8_down = false;
+        (void)g12_dev;
 
         // 3. Gather activations into expert-contiguous order + Grouped Up + ReLU²
         if (use_fp8_up) {

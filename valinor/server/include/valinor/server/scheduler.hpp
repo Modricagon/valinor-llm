@@ -362,6 +362,10 @@ private:
         uint32_t                                           pending_learned_prefix_tokens = 0u;
         bool                                               should_park_on_finish = false;
         bool                                               skip_pre_ttft_header  = false;
+        std::deque<int32_t>                                forced_tokens_queue;
+        int32_t                                            effective_reasoning_budget = -1;
+        bool                                               think_close_forced         = false;
+        bool                                               think_close_started_pop    = false;
         std::string                                        stop_pending;
         ParserFormat                                       effective_parser_fmt = ParserFormat::Plain;
         std::unique_ptr<StreamingOutputParser>             parser;

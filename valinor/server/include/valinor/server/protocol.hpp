@@ -61,7 +61,8 @@ struct InferenceRequest {
     std::vector<std::vector<uint8_t>>          images;
     uint32_t                                   max_tokens               = kUnlimitedMaxTokens;
     engine::spec::ExtendedSamplingConfig       sampling{};
-    bool                                       has_explicit_seed        = false;
+    bool                                       has_explicit_seed             = false;
+    bool                                       has_explicit_reasoning_effort = false;
     std::vector<std::string>                   stop_sequences;
     std::optional<engine::spec::GrammarSpec>   grammar_spec;
     int32_t                                    reasoning_budget_tokens  = -1; // -1=unrestricted, 0=immediate end, >0=cap

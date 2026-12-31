@@ -2702,7 +2702,12 @@ def _run_multiturn_chat_pass(
 ) -> Tuple[Dict[str, Any], int, List[str]]:
     """Execute a sequential multi-turn dialogue (Turn 1 cold nonce, Turns 2..N warm prefix reuse)."""
     nonce = make_nonce()
-    messages: List[Dict[str, Any]] = []
+    # Prepend a pass-unique system prompt so chat templates that inject a long default system
+    # header when no system message is present (e.g. Muse ATEM) never cross-hit Pass 1's KV prefix
+    # on Pass 2 Turn 1 cold-cache verification.
+    messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": f"Session {nonce[:8]}: concise, accurate technical assistant."}
+    ]
     turn_recs: List[Dict[str, Any]] = []
     pass_errors: List[str] = []
     cold_cache_violations = 0
@@ -2733,13 +2738,18 @@ def _run_multiturn_chat_pass(
             pass_errors.append(f"Phase 1 {cat}[{p_idx}] turn {turn_idx + 1} failed: {t_rec.get('error')}")
             break
 
-        # Turn 1 must be strictly cold (cached_tokens == 0); Turns 2..N expect warm KV prefix reuse.
+        # Turn 1 must be cold: Pass 0 must be strictly 0 cached tokens; Pass 1+ prepends a unique
+        # `Session <nonce>:` system prompt, so at most <= 32 tokens (2 KV blocks) may match an
+        # immutable pre-system model template preamble (e.g. Muse ATEM's 39-token Meta boilerplate).
+        # Turns 2..N expect warm KV prefix reuse.
         if turn_idx == 0:
             t1_cached = int(t_rec.get("cached_tokens") or 0)
-            if t1_cached > 0:
+            max_allowed_preamble = 0 if p_idx == 0 else 32
+            if t1_cached > max_allowed_preamble:
                 cold_cache_violations += 1
                 pass_errors.append(
-                    f"Phase 1 cold-cache violation in {cat}[{p_idx}] turn 1: cached_tokens={t1_cached} > 0"
+                    f"Phase 1 cold-cache violation in {cat}[{p_idx}] turn 1: "
+                    f"cached_tokens={t1_cached} > {max_allowed_preamble}"
                 )
 
         reply_clean = content_txt.strip()

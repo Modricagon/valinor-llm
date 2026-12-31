@@ -296,6 +296,39 @@ TEST_CASE("WP2.2A: MoeExpertPointerTable CPU validation, mixed VRAM/host residen
     CHECK(res_all_vram.value().vram_expert_count() == 4u);
     CHECK(res_all_vram.value().host_overflow_expert_count() == 0u);
 
+    // Dynamic residency update (set_expert_device_ptrs) & CPU sync_pointer_table_async
+    {
+        auto mut_res = MoeExpertPointerTable::create_cpu(ups, downs, in_host);
+        REQUIRE(mut_res.ok());
+        auto& mtbl = mut_res.value();
+        // Promote expert 2 from host -> VRAM
+        mtbl.set_expert_ptrs_host(2u, dummy_vram + 10, dummy_vram + 20, /*in_host=*/false);
+        CHECK(mtbl.vram_expert_count() == 3u);
+        CHECK(mtbl.host_overflow_expert_count() == 1u);
+        CHECK(mtbl.expert_in_host_ram()[2] == 0u);
+        // Demote expert 0 from VRAM -> host
+        mtbl.set_expert_ptrs_host(0u, dummy_host + 10, dummy_host + 20, /*in_host=*/true);
+        CHECK(mtbl.vram_expert_count() == 2u);
+        CHECK(mtbl.host_overflow_expert_count() == 2u);
+        CHECK(mtbl.expert_in_host_ram()[0] == 1u);
+        // Same-residency pointer update keeps counts stable
+        mtbl.set_expert_ptrs_host(0u, dummy_host + 12, dummy_host + 22, /*in_host=*/true);
+        CHECK(mtbl.vram_expert_count() == 2u);
+        CHECK(mtbl.host_overflow_expert_count() == 2u);
+        // Out-of-bounds expert_id is a safe no-op
+        mtbl.set_expert_ptrs_host(99u, dummy_vram, dummy_vram, false);
+        CHECK(mtbl.vram_expert_count() == 2u);
+
+        HipStream dummy_stream{};
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+        CHECK_FALSE(mtbl.sync_pointer_table_async(dummy_stream, nullptr).ok());
+#else
+        CHECK(mtbl.sync_pointer_table_async(dummy_stream, nullptr).ok());
+#endif
+        MoeExpertPointerTable empty_tbl{};
+        CHECK_FALSE(empty_tbl.sync_pointer_table_async(dummy_stream, nullptr).ok());
+    }
+
     // FaultInjector OOM check
     ScopedDiagnosticCapture cap(false);
     {

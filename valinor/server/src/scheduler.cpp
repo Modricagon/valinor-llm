@@ -1423,6 +1423,10 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
     slot.pending_learned_prefix_tokens = 0u;
     slot.should_park_on_finish = false;
     slot.skip_pre_ttft_header  = false;
+    slot.forced_tokens_queue.clear();
+    slot.effective_reasoning_budget = -1;
+    slot.think_close_forced         = false;
+    slot.think_close_started_pop    = false;
     slot.stop_pending.clear();
     slot.parser.reset();
     slot.detok.reset();
@@ -1501,7 +1505,6 @@ void ServerScheduler::fail_slot(SlotContext& slot, core::Status err) {
         cached_last_activity_ns_ = last_activity_ns_;
     }
     auto ch = slot.ch;
-    park_slot_kv_on_finish(slot);
     reset_slot_idle(slot);
     if (ch) {
         push_event(ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, std::move(err)}, true);
@@ -1644,10 +1647,37 @@ bool ServerScheduler::handle_slot_token(
 
     const bool skip_special = (slot.effective_parser_fmt == ParserFormat::Plain);
     std::string piece       = slot.detok->push_token(tok_id, skip_special);
-    (void)slot.parser->note_token_generated();
 
+    // Emit the boundary token BEFORE latching reasoning_budget_exceeded_ when budget > 0 so the
+    // N-th reasoning token is never dropped from client reasoning_content (preserving 100% exact
+    // server-KV <-> client-history parity for multi-turn radix prefix caching). For budget == 0,
+    // reasoning_budget_exceeded_ is already latched true at parser construction.
     if (!piece.empty()) {
         feed_slot_stop_holdback(slot, piece, false);
+    }
+    const bool budget_hit = slot.parser->note_token_generated();
+
+    // Enforce positive GenericThink reasoning budgets actively by closing </think>\n into the model state
+    // so the model transitions out of internal thought into its visible final answer (budget == 0 stays passive).
+    if (budget_hit &&
+        slot.effective_reasoning_budget > 0 &&
+        slot.effective_parser_fmt == ParserFormat::GenericThink &&
+        slot.parser->in_reasoning() &&
+        !slot.think_close_forced) {
+        slot.think_close_forced = true;
+        engine::vocab::EncodeOptions close_opts{};
+        close_opts.add_bos       = false;
+        close_opts.add_eos       = false;
+        close_opts.parse_special = true;
+        auto close_enc = tokenizer_.encode("</think>\n", close_opts);
+        if (!close_enc.ok() || close_enc.value().empty()) {
+            close_enc = tokenizer_.encode("</think>", close_opts);
+        }
+        if (close_enc.ok()) {
+            for (int32_t ctok : close_enc.value()) {
+                slot.forced_tokens_queue.push_back(ctok);
+            }
+        }
     }
 
     const double dec_ms = static_cast<double>(now_ns - slot.t_first_ns) / 1e6;
@@ -1789,7 +1819,8 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
         rec.has_prompt_timing = (result.prompt_ms > 0.0 || rec.prompt_n > 0u);
         rec.gen_n             = result.completion_tokens;
         rec.gen_ms            = result.predicted_ms;
-        rec.has_gen_timing    = (result.completion_tokens > 1u && result.predicted_ms > 0.0);
+        rec.has_gen_timing    = (result.completion_tokens > 1u && result.predicted_ms > 0.0) ||
+                                (!was_cancelled && result.completion_tokens == 0u);
         rec.draft_steps          = (tel.spec_steps >= slot.spec_steps_start)
                                        ? (tel.spec_steps - slot.spec_steps_start)
                                        : 0u;
@@ -1824,6 +1855,15 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
 
     if (monitor_store_ != nullptr && monitor_rec.has_value()) {
         monitor_store_->record_request(std::move(*monitor_rec));
+    }
+
+    // Promote block-aligned decoded checkpoints for hybrid recurrent runners AFTER flushing [DONE]
+    // (0 ms added to client completion; skipped on cancelled/failed slots) and BEFORE parking/free!
+    // Cap at `prompt_tokens + completion_tokens` so speculative overshoot past max_tokens / EOS
+    // never promotes unemitted tokens into the radix prefix tree.
+    if (!was_cancelled && runner_) {
+        const uint32_t valid_tokens = prompt_toks + gen_toks;
+        runner_->promote_decoded_prefix(slot.seq_id, valid_tokens);
     }
 
     // Export newly promoted pinned prefixes (and enqueue deferred idle park) BEFORE freeing seq_id!
@@ -1966,27 +2006,72 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         const bool allow_turn_retain =
             rc.enable_prompt_cache && req.cache_prompt && req.images.empty() && !recent_turn_tokens_.empty();
         const RecentTurnTokens* best_turn = nullptr;
+        size_t                  best_text_len = 0u;
+        size_t                  best_tok_cnt  = 0u;
         if (allow_turn_retain) {
+            auto has_control_boundary = [&](size_t pos) -> bool {
+                const size_t rem = rendered_chat_prompt.size() - pos;
+                return rem == 0u ||
+                       (rem >= 2u && rendered_chat_prompt.compare(pos, 2u, "<|") == 0) ||
+                       (rem >= 8u && rendered_chat_prompt.compare(pos, 8u, "</think>") == 0);
+            };
             for (const auto& rec : recent_turn_tokens_) {
                 if (rec.exact_text.size() <= rendered_chat_prompt.size() &&
-                    (best_turn == nullptr || rec.exact_text.size() > best_turn->exact_text.size()) &&
-                    rendered_chat_prompt.compare(0u, rec.exact_text.size(), rec.exact_text) == 0) {
-                    const size_t rem = rendered_chat_prompt.size() - rec.exact_text.size();
-                    if (rem == 0u || (rem >= 2u && rendered_chat_prompt.compare(rec.exact_text.size(), 2u, "<|") == 0)) {
-                        best_turn = &rec;
+                    rec.exact_text.size() > best_text_len &&
+                    rendered_chat_prompt.compare(0u, rec.exact_text.size(), rec.exact_text) == 0 &&
+                    has_control_boundary(rec.exact_text.size())) {
+                    best_turn     = &rec;
+                    best_text_len = rec.exact_text.size();
+                    best_tok_cnt  = rec.exact_tokens.size();
+                    continue;
+                }
+                // Templates like Cascade-3 apply `| trim` to the end of an assistant message, which
+                // can strip 1-2 trailing whitespace tokens right before `<|im_end|>`. Trim trailing
+                // pure-whitespace tokens so multi-turn KV token IDs remain lossless across turns!
+                size_t tlen = rec.exact_text.size();
+                size_t tcnt = rec.exact_tokens.size();
+                uint32_t popped = 0u;
+                while (tcnt > 0u && tlen > 0u && popped < 4u) {
+                    const std::string piece = tokenizer_.decode_token_bytes(rec.exact_tokens[tcnt - 1u], false);
+                    if (piece.empty() || piece.size() > tlen ||
+                        rec.exact_text.compare(tlen - piece.size(), piece.size(), piece) != 0) {
+                        break;
+                    }
+                    bool all_ws = true;
+                    for (unsigned char ch : piece) {
+                        if (ch != ' ' && ch != '\n' && ch != '\r' && ch != '\t') {
+                            all_ws = false;
+                            break;
+                        }
+                    }
+                    if (!all_ws) {
+                        break;
+                    }
+                    tlen -= piece.size();
+                    --tcnt;
+                    ++popped;
+                    if (tlen > best_text_len && tlen <= rendered_chat_prompt.size() &&
+                        rendered_chat_prompt.compare(0u, tlen, rec.exact_text, 0u, tlen) == 0 &&
+                        has_control_boundary(tlen)) {
+                        best_turn     = &rec;
+                        best_text_len = tlen;
+                        best_tok_cnt  = tcnt;
+                        break;
                     }
                 }
             }
         }
         if (best_turn != nullptr) {
-            prompt_tokens = best_turn->exact_tokens;
-            if (best_turn->exact_text.size() < rendered_chat_prompt.size()) {
+            prompt_tokens.assign(
+                best_turn->exact_tokens.begin(),
+                best_turn->exact_tokens.begin() + static_cast<std::ptrdiff_t>(best_tok_cnt));
+            if (best_text_len < rendered_chat_prompt.size()) {
                 engine::vocab::EncodeOptions suf_opts{};
                 suf_opts.add_bos       = false;
                 suf_opts.add_eos       = false;
                 suf_opts.parse_special = true;
                 auto suf_res = tokenizer_.encode(
-                    std::string_view(rendered_chat_prompt).substr(best_turn->exact_text.size()),
+                    std::string_view(rendered_chat_prompt).substr(best_text_len),
                     suf_opts);
                 if (!suf_res.ok()) {
                     (void)core::log_diag_error(
@@ -2285,10 +2370,47 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         slot.slot_image_spans.empty() && slot.req.lora_adapters.empty();
     slot.pending_learned_prefix_tokens = 0u;
     slot.should_park_on_finish         = false;
+    slot.forced_tokens_queue.clear();
+    slot.think_close_forced            = false;
+    slot.think_close_started_pop       = false;
     slot.stop_pending.clear();
     slot.effective_parser_fmt = (slot.req.is_chat && !slot.req.grammar_spec.has_value())
                                     ? parser_format_
                                     : ParserFormat::Plain;
+
+    // For GenericThink models whose GGUF Jinja template ignores `reasoning_effort` (e.g. Cascade-3,
+    // which only supports boolean `enable_thinking`), map `reasoning_effort` to an effective
+    // reasoning token budget when EITHER the client explicitly passes `reasoning_effort` OR
+    // `max_tokens` is large/omitted (>= 4096, preventing greedy temp=0 runaway `<think>` loops up
+    // to max_ctx). Short bounded turns (< 4096) without explicit `reasoning_effort` stay unrestricted.
+    int32_t effective_reasoning_budget = slot.req.reasoning_budget_tokens;
+    if (effective_reasoning_budget < 0 &&
+        slot.req.is_chat &&
+        (slot.req.has_explicit_reasoning_effort || slot.effective_max_tokens >= 4096u) &&
+        slot.effective_parser_fmt == ParserFormat::GenericThink &&
+        !chat_template_.supports_reasoning_effort() &&
+        !slot.req.chat_input.reasoning_effort.empty()) {
+        const std::string& eff = slot.req.chat_input.reasoning_effort;
+        const uint32_t max_tok = slot.effective_max_tokens;
+        auto bounded_cap = [max_tok](uint32_t cap, uint32_t pct) -> int32_t {
+            if (max_tok == 0u) {
+                return static_cast<int32_t>(cap);
+            }
+            const uint32_t share = std::max<uint32_t>(1u, (max_tok * pct) / 100u);
+            return static_cast<int32_t>(std::min<uint32_t>(cap, share));
+        };
+        if (eff == "none") {
+            effective_reasoning_budget = 0;
+        } else if (eff == "minimal") {
+            effective_reasoning_budget = bounded_cap(128u, 25u);
+        } else if (eff == "low") {
+            effective_reasoning_budget = bounded_cap(384u, 45u);
+        } else if (eff == "medium") {
+            effective_reasoning_budget = bounded_cap(1024u, 55u);
+        } else if (eff == "high" && max_tok > 0u) {
+            effective_reasoning_budget = bounded_cap(2048u, 75u);
+        }
+    }
 
     const bool prefilled_user_body =
         slot.req.is_chat &&
@@ -2296,13 +2418,28 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         chat_template_.is_muse_atem() &&
         (slot.req.chat_input.reasoning_mode == "off" ||
          slot.req.chat_input.reasoning_effort == "none" ||
-         slot.req.reasoning_budget_tokens == 0);
-    slot.skip_pre_ttft_header = prefilled_user_body;
+         effective_reasoning_budget == 0);
+    const bool prefilled_think_tag =
+        slot.req.is_chat &&
+        (slot.effective_parser_fmt == ParserFormat::GenericThink) &&
+        ((slot.rendered_prompt_text.size() >= 7u &&
+          slot.rendered_prompt_text.compare(slot.rendered_prompt_text.size() - 7u, 7u, "<think>") == 0) ||
+         (slot.rendered_prompt_text.size() >= 8u &&
+          slot.rendered_prompt_text.compare(slot.rendered_prompt_text.size() - 8u, 8u, "<think>\n") == 0));
+    slot.skip_pre_ttft_header = prefilled_user_body || prefilled_think_tag;
+
+    slot.effective_reasoning_budget = effective_reasoning_budget;
 
     OutputParserConfig pcfg{};
-    pcfg.format                  = slot.effective_parser_fmt;
-    pcfg.reasoning_budget_tokens = slot.req.reasoning_budget_tokens;
-    pcfg.start_in_user_body      = prefilled_user_body;
+    pcfg.format                       = slot.effective_parser_fmt;
+    pcfg.reasoning_budget_tokens      = effective_reasoning_budget;
+    pcfg.start_in_user_body           = prefilled_user_body;
+    pcfg.start_in_think               = prefilled_think_tag;
+    // Keep reasoning deltas lossless when active </think>\n injection enforces a positive
+    // GenericThink budget so trailing speculative tokens from the budget-crossing verify tree
+    // are never silently dropped (preserving 100% KV <-> client prefix continuity across turns).
+    pcfg.suppress_reasoning_on_budget =
+        !(effective_reasoning_budget > 0 && slot.effective_parser_fmt == ParserFormat::GenericThink);
     slot.parser                  = std::make_unique<StreamingOutputParser>(pcfg);
     slot.detok                   = std::make_unique<engine::vocab::StreamingDetokenizer>(&tokenizer_);
     slot.matcher                 = std::move(matcher);
@@ -2679,11 +2816,46 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         }
     }
 
+    // Helper: if a GenericThink chat model emits premature EOG while still inside <think> with zero
+    // visible content emitted and remaining token budget, close </think>\n once so it emits its answer.
+    auto maybe_recover_think_eog = [&](int32_t& tok) {
+        if (!tokenizer_.is_eog(tok, false) ||
+            !slot.req.is_chat ||
+            slot.effective_parser_fmt != ParserFormat::GenericThink ||
+            slot.effective_reasoning_budget == 0 ||
+            slot.think_close_forced ||
+            !slot.parser || !slot.parser->in_reasoning() ||
+            !slot.final_res.content.empty() ||
+            slot.effective_max_tokens < slot.final_res.completion_tokens + 16u) {
+            return;
+        }
+        engine::vocab::EncodeOptions close_opts{};
+        close_opts.add_bos       = false;
+        close_opts.add_eos       = false;
+        close_opts.parse_special = true;
+        auto close_enc = tokenizer_.encode("</think>\n", close_opts);
+        if (!close_enc.ok() || close_enc.value().empty()) {
+            close_enc = tokenizer_.encode("</think>", close_opts);
+        }
+        if (close_enc.ok() && !close_enc.value().empty()) {
+            slot.think_close_forced      = true;
+            slot.think_close_started_pop = true;
+            tok = close_enc.value()[0];
+            for (size_t ci = 1u; ci < close_enc.value().size(); ++ci) {
+                slot.forced_tokens_queue.push_back(close_enc.value()[ci]);
+            }
+        }
+    };
+
     slot.phase = SlotPhase::Decode;
     bool     keep_going = true;
     uint32_t emitted    = 0u;
     for (uint32_t ai = 0u; ai < accepted_count; ++ai) {
-        const int32_t tok = accepted_tokens[ai];
+        int32_t tok = accepted_tokens[ai];
+        if (ai + 1u == accepted_count) {
+            maybe_recover_think_eog(tok);
+            accepted_tokens[ai] = tok;
+        }
         slot.cur_tok      = tok;
         slot.full_history.push_back(tok);
         ++emitted;
@@ -2802,7 +2974,14 @@ void ServerScheduler::step_decode_slots(
         engine::SamplingConfig step_samp = slot.req.sampling.base;
         step_samp.rng_counter            = slot.req.sampling.base.rng_counter + slot.decode_step_counter;
 
+        if (!slot.forced_tokens_queue.empty() && !slot.think_close_started_pop &&
+            slot.parser && !slot.parser->in_reasoning()) {
+            slot.forced_tokens_queue.clear();
+        }
+        const bool has_forced_tok = !slot.forced_tokens_queue.empty();
+
         const bool can_spec =
+            !has_forced_tok &&
             (drafter_ != nullptr) &&
             !slot.use_cpu_fallback &&
             (effective_draft_n_max > 0u) &&
@@ -2871,11 +3050,42 @@ void ServerScheduler::step_decode_slots(
                     fail_slot(slot, sp_res.status());
                     return;
                 }
+                auto maybe_recover_think_eog = [&](int32_t& tok) {
+                    if (!tokenizer_.is_eog(tok, false) ||
+                        !slot.req.is_chat ||
+                        slot.effective_parser_fmt != ParserFormat::GenericThink ||
+                        slot.effective_reasoning_budget == 0 ||
+                        slot.think_close_forced ||
+                        !slot.parser || !slot.parser->in_reasoning() ||
+                        !slot.final_res.content.empty() ||
+                        slot.effective_max_tokens < slot.final_res.completion_tokens + 16u) {
+                        return;
+                    }
+                    engine::vocab::EncodeOptions close_opts{};
+                    close_opts.add_bos       = false;
+                    close_opts.add_eos       = false;
+                    close_opts.parse_special = true;
+                    auto close_enc = tokenizer_.encode("</think>\n", close_opts);
+                    if (!close_enc.ok() || close_enc.value().empty()) {
+                        close_enc = tokenizer_.encode("</think>", close_opts);
+                    }
+                    if (close_enc.ok() && !close_enc.value().empty()) {
+                        slot.think_close_forced      = true;
+                        slot.think_close_started_pop = true;
+                        tok = close_enc.value()[0];
+                        for (size_t ci = 1u; ci < close_enc.value().size(); ++ci) {
+                            slot.forced_tokens_queue.push_back(close_enc.value()[ci]);
+                        }
+                    }
+                };
                 const auto& out = sp_res.value();
                 slot.seq_len_current = out.seq_len_after;
                 bool keep_going = true;
                 for (uint32_t ai = 0u; ai < out.accepted_count; ++ai) {
-                    const int32_t tok = out.accepted_tokens[ai];
+                    int32_t tok = out.accepted_tokens[ai];
+                    if (ai + 1u == out.accepted_count) {
+                        maybe_recover_think_eog(tok);
+                    }
                     slot.cur_tok = tok;
                     slot.full_history.push_back(tok);
                     keep_going = handle_slot_token(slot, tok, nullptr);
@@ -2964,11 +3174,21 @@ void ServerScheduler::step_decode_slots(
             }
             step_mask = slot.mask_buf;
         }
+        const bool keep_drafter_synced =
+            has_forced_tok && is_gpu_runner && drafter_ != nullptr && !slot.use_cpu_fallback &&
+            drafter_owner_seq_id_ == slot.seq_id;
+        if (keep_drafter_synced) {
+            if (auto fst = runner_->flush_deferred_drafter_work(slot.seq_id); !fst.ok()) {
+                fail_slot(slot, fst);
+                return;
+            }
+        }
         engine::ForwardRequest dec{};
         dec.seq_id           = slot.seq_id;
         const int32_t in_tok = slot.cur_tok;
         dec.tokens           = std::span<const int32_t>(&in_tok, 1u);
         dec.sampling         = step_samp;
+        dec.capture_taps     = keep_drafter_synced;
         dec.use_prefix_cache = slot.allow_prompt_cache;
         dec.grammar_bitmask  = step_mask;
         dec.history_tokens   = slot.full_history;
@@ -2978,10 +3198,23 @@ void ServerScheduler::step_decode_slots(
             return;
         }
         slot.seq_len_current = dr.value().seq_len_after;
+        if (keep_drafter_synced) {
+            const auto* strm = runner_->rank_stream_ptr(0u);
+            const auto tptrs = runner_->tap_buffers_dev(0u);
+            if (strm != nullptr && !tptrs.empty()) {
+                const int32_t s0 = 0;
+                (void)drafter_->ingest_taps(
+                    *strm, tptrs.data(), static_cast<uint32_t>(tptrs.size()), 1u, &s0);
+            }
+        }
 
         std::optional<engine::spec::CpuSampleResult> detail;
         int32_t chosen_tok = dr.value().next_token;
-        if (slot.use_cpu_fallback) {
+        if (has_forced_tok) {
+            chosen_tok = slot.forced_tokens_queue.front();
+            slot.forced_tokens_queue.pop_front();
+            slot.think_close_started_pop = true;
+        } else if (slot.use_cpu_fallback) {
             core::Result<std::vector<float>> lg =
                 is_gpu_runner ? runner_->fetch_current_logits_f32(1u) : runner_->get_last_logits_f32();
             if (lg.ok() && !lg.value().empty()) {
@@ -2991,6 +3224,33 @@ void ServerScheduler::step_decode_slots(
                 if (sr.ok()) {
                     detail     = std::move(sr.value());
                     chosen_tok = detail->token_id;
+                }
+            }
+        }
+
+        if (!has_forced_tok &&
+            tokenizer_.is_eog(chosen_tok, false) &&
+            slot.req.is_chat &&
+            slot.effective_parser_fmt == ParserFormat::GenericThink &&
+            slot.effective_reasoning_budget != 0 &&
+            !slot.think_close_forced &&
+            slot.parser && slot.parser->in_reasoning() &&
+            slot.final_res.content.empty() &&
+            slot.effective_max_tokens >= slot.final_res.completion_tokens + 16u) {
+            engine::vocab::EncodeOptions close_opts{};
+            close_opts.add_bos       = false;
+            close_opts.add_eos       = false;
+            close_opts.parse_special = true;
+            auto close_enc = tokenizer_.encode("</think>\n", close_opts);
+            if (!close_enc.ok() || close_enc.value().empty()) {
+                close_enc = tokenizer_.encode("</think>", close_opts);
+            }
+            if (close_enc.ok() && !close_enc.value().empty()) {
+                slot.think_close_forced      = true;
+                slot.think_close_started_pop = true;
+                chosen_tok = close_enc.value()[0];
+                for (size_t ci = 1u; ci < close_enc.value().size(); ++ci) {
+                    slot.forced_tokens_queue.push_back(close_enc.value()[ci]);
                 }
             }
         }
@@ -3117,7 +3377,16 @@ void ServerScheduler::step_decode_slots(
                             fail_slot(slot, core::Status::Error(core::ErrorCode::InternalError, "decode_batch short output"));
                             continue;
                         }
-                        const int32_t tok = bout.next_tokens[bi];
+                        if (!slot.forced_tokens_queue.empty() && !slot.think_close_started_pop &&
+                            slot.parser && !slot.parser->in_reasoning()) {
+                            slot.forced_tokens_queue.clear();
+                        }
+                        int32_t tok = bout.next_tokens[bi];
+                        if (!slot.forced_tokens_queue.empty()) {
+                            tok = slot.forced_tokens_queue.front();
+                            slot.forced_tokens_queue.pop_front();
+                            slot.think_close_started_pop = true;
+                        }
                         if (bi < bout.seq_lens_after.size()) {
                             slot.seq_len_current = bout.seq_lens_after[bi];
                         }

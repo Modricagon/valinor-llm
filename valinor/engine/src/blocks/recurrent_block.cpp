@@ -232,6 +232,7 @@ core::Result<RecurrentStatePool> RecurrentStatePool::create_in_arena(
         return slice_res.status();
     }
 
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     RecurrentStatePool pool{};
     pool.cfg_          = cfg;
     pool.layout_       = lay_res.value();
@@ -251,6 +252,10 @@ core::Result<RecurrentStatePool> RecurrentStatePool::create_in_arena(
         return st;
     }
     return pool;
+#else
+    (void)bound_stream;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "RecurrentStatePool::create_in_arena requires HIP");
+#endif
 }
 
 core::Result<RecurrentStatePool> RecurrentStatePool::create_cpu(
@@ -432,8 +437,13 @@ core::Status RecurrentStatePool::acquire_seq(uint32_t seq_id) {
             core::ErrorCode::InvalidArgument,
             "RecurrentStatePool::acquire_seq: invalid seq_id");
     }
-    seq_active_[seq_id] = 1u;
-    return reset_seq_impl(bound_stream_, seq_id);
+    const uint8_t prev_active = seq_active_[seq_id];
+    seq_active_[seq_id]       = 1u;
+    if (auto st = reset_seq_impl(bound_stream_, seq_id); !st.ok()) {
+        seq_active_[seq_id] = prev_active;
+        return st;
+    }
+    return core::Status::Ok();
 }
 
 core::Status RecurrentStatePool::free_seq(uint32_t seq_id) {
@@ -480,7 +490,8 @@ core::Status RecurrentStatePool::fork_seq_impl(
             core::ErrorCode::InvalidArgument,
             "RecurrentStatePool::fork_seq: dst_seq_id out of range");
     }
-    seq_active_[dst_seq_id] = 1u;
+    const uint8_t prev_active = seq_active_[dst_seq_id];
+    seq_active_[dst_seq_id]   = 1u;
     for (uint32_t slot = 0u; slot < cfg_.max_checkpoints_per_seq; ++slot) {
         ckpt_valid_[static_cast<size_t>(dst_seq_id) * cfg_.max_checkpoints_per_seq + slot] = 0u;
     }
@@ -488,9 +499,14 @@ core::Status RecurrentStatePool::fork_seq_impl(
     if (src_seq_id == dst_seq_id) {
         return core::Status::Ok();
     }
-    return copy_bytes_internal(
-        stream, live_seq_ptr(dst_seq_id), live_seq_ptr(src_seq_id),
-        layout_.seq_state_bytes, "RecurrentStatePool::fork_seq");
+    if (auto st = copy_bytes_internal(
+            stream, live_seq_ptr(dst_seq_id), live_seq_ptr(src_seq_id),
+            layout_.seq_state_bytes, "RecurrentStatePool::fork_seq");
+        !st.ok()) {
+        seq_active_[dst_seq_id] = prev_active;
+        return st;
+    }
+    return core::Status::Ok();
 }
 
 core::Status RecurrentStatePool::fork_seq(uint32_t src_seq_id, uint32_t dst_seq_id) {
@@ -629,7 +645,8 @@ core::Status RecurrentStatePool::commit_accepted_impl(
     uint32_t seq_id,
     std::span<const int32_t> accepted_slots,
     void* scratch_override,
-    size_t scratch_override_bytes) {
+    size_t scratch_override_bytes,
+    bool clear_spec_tail) {
     if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::commit_accepted"); !st.ok()) {
         return st;
     }
@@ -712,7 +729,9 @@ core::Status RecurrentStatePool::commit_accepted_impl(
                 return st;
             }
         }
-        clear_spec_tail_for_seq(seq_id);
+        if (clear_spec_tail) {
+            clear_spec_tail_for_seq(seq_id);
+        }
         return core::Status::Ok();
     }
 
@@ -723,9 +742,10 @@ core::Status RecurrentStatePool::commit_accepted_impl(
             "RecurrentStatePool::commit_accepted: GPU K-tail commit requires a valid HipStream");
     }
 
-    const uint32_t n_acc = static_cast<uint32_t>(accepted_slots.size());
+    const uint32_t n_acc     = static_cast<uint32_t>(accepted_slots.size());
+    const size_t   slot_bank = clear_spec_tail ? 1u : 0u;
     for (uint32_t i = 0u; i < n_acc; ++i) {
-        host_commit_slots_[i] = accepted_slots[i];
+        host_commit_slots_[slot_bank][i] = accepted_slots[i];
     }
 
     auto guard = runtime::HipDeviceGuard::make(stream->device_id());
@@ -735,7 +755,7 @@ core::Status RecurrentStatePool::commit_accepted_impl(
 
     auto* slots_dev = reinterpret_cast<int32_t*>(base_ptr_ + layout_.commit_slots_dev_off);
     hipError_t err  = hipMemcpyAsync(
-        slots_dev, host_commit_slots_.data(), n_acc * sizeof(int32_t),
+        slots_dev, host_commit_slots_[slot_bank].data(), n_acc * sizeof(int32_t),
         hipMemcpyHostToDevice, stream->native_handle());
     if (err != hipSuccess) {
         return runtime::hip_error_status(err, "RecurrentStatePool::commit_accepted: upload slots", stream->device_id());
@@ -791,7 +811,9 @@ core::Status RecurrentStatePool::commit_accepted_impl(
         if (auto st = kernels::launch_mamba2_commit_tail_batched(*stream, bp); !st.ok()) {
             return st;
         }
-        clear_spec_tail_for_seq(seq_id);
+        if (clear_spec_tail) {
+            clear_spec_tail_for_seq(seq_id);
+        }
         return core::Status::Ok();
     }
 
@@ -819,12 +841,15 @@ core::Status RecurrentStatePool::commit_accepted_impl(
         }
     }
 
-    clear_spec_tail_for_seq(seq_id);
+    if (clear_spec_tail) {
+        clear_spec_tail_for_seq(seq_id);
+    }
     return core::Status::Ok();
 #else
     (void)stream;
     (void)scratch_override;
     (void)scratch_override_bytes;
+    (void)clear_spec_tail;
     return core::Status::Error(
         core::ErrorCode::UnsupportedHardware,
         "RecurrentStatePool::commit_accepted GPU K-tail requires VALINOR_ENABLE_HIP=ON");
@@ -834,7 +859,7 @@ core::Status RecurrentStatePool::commit_accepted_impl(
 core::Status RecurrentStatePool::commit_accepted(
     uint32_t seq_id,
     std::span<const int32_t> accepted_slots) {
-    return commit_accepted_impl(bound_stream_, seq_id, accepted_slots, nullptr, 0u);
+    return commit_accepted_impl(bound_stream_, seq_id, accepted_slots, nullptr, 0u, true);
 }
 
 core::Status RecurrentStatePool::commit_accepted_async(
@@ -842,60 +867,222 @@ core::Status RecurrentStatePool::commit_accepted_async(
     uint32_t seq_id,
     std::span<const int32_t> accepted_slots,
     void* scratch_override,
-    size_t scratch_override_bytes) {
-    return commit_accepted_impl(&stream, seq_id, accepted_slots, scratch_override, scratch_override_bytes);
+    size_t scratch_override_bytes,
+    bool clear_spec_tail) {
+    return commit_accepted_impl(&stream, seq_id, accepted_slots, scratch_override, scratch_override_bytes, clear_spec_tail);
 }
 
 // ---------------------------------------------------------------------------
-// Host Serialization (--cache-disk WP 2.2 Integration)
+// Host Serialization (--cache-disk WP 2.2 Integration + Fast Raw In-Memory DMA)
 // ---------------------------------------------------------------------------
 
 uint64_t RecurrentStatePool::serialized_seq_state_bytes() const noexcept {
     return valid() ? (kValrecHeaderBytes + layout_.seq_state_bytes) : 0u;
 }
 
-core::Result<std::vector<uint8_t>> RecurrentStatePool::export_seq_state_impl(
+core::Result<std::vector<uint8_t>> RecurrentStatePool::export_raw_ptr_impl(
     const runtime::HipStream* stream,
-    uint32_t seq_id) const {
-    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::export_seq_state"); !st.ok()) {
+    const uint8_t* src_ptr,
+    void* pinned_stage,
+    uint64_t pinned_stage_bytes,
+    std::string_view op) const {
+    const size_t nbytes = static_cast<size_t>(layout_.seq_state_bytes);
+    std::vector<uint8_t> raw(nbytes);
+    if (!gpu_backed_) {
+        std::memcpy(raw.data(), src_ptr, nbytes);
+        return raw;
+    }
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    const int dev = (stream != nullptr && stream->valid()) ? stream->device_id() : device_id_;
+    auto guard    = runtime::HipDeviceGuard::make(dev);
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const bool use_pinned = (pinned_stage != nullptr && pinned_stage_bytes >= layout_.seq_state_bytes);
+    void*      dst_dma    = use_pinned ? pinned_stage : static_cast<void*>(raw.data());
+    if (stream != nullptr && stream->valid()) {
+        hipError_t err = hipMemcpyAsync(
+            dst_dma, src_ptr, nbytes, hipMemcpyDeviceToHost, stream->native_handle());
+        if (err != hipSuccess) {
+            return runtime::hip_error_status(err, op, dev);
+        }
+        if (auto st = stream->synchronize(); !st.ok()) {
+            return st;
+        }
+    } else {
+        hipError_t err = hipMemcpy(dst_dma, src_ptr, nbytes, hipMemcpyDeviceToHost);
+        if (err != hipSuccess) {
+            return runtime::hip_error_status(err, op, dev);
+        }
+    }
+    if (use_pinned) {
+        std::memcpy(raw.data(), pinned_stage, nbytes);
+    }
+    return raw;
+#else
+    (void)stream;
+    (void)src_ptr;
+    (void)pinned_stage;
+    (void)pinned_stage_bytes;
+    (void)op;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "export_seq_state_raw GPU requires HIP");
+#endif
+}
+
+core::Status RecurrentStatePool::import_raw_ptr_impl(
+    const runtime::HipStream* stream,
+    uint32_t seq_id,
+    std::span<const uint8_t> raw_bytes,
+    void* pinned_stage,
+    uint64_t pinned_stage_bytes,
+    std::string_view op) {
+    if (auto st = validate_active_seq(seq_id, op); !st.ok()) {
         return st;
     }
+    if (raw_bytes.size() != static_cast<size_t>(layout_.seq_state_bytes)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "RecurrentStatePool::import_seq_state_raw: raw byte length mismatch");
+    }
+    clear_spec_tail_for_seq(seq_id);
+    if (!gpu_backed_) {
+        std::memcpy(live_seq_ptr(seq_id), raw_bytes.data(), raw_bytes.size());
+        return core::Status::Ok();
+    }
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    const int dev = (stream != nullptr && stream->valid()) ? stream->device_id() : device_id_;
+    auto guard    = runtime::HipDeviceGuard::make(dev);
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const bool  use_pinned = (pinned_stage != nullptr && pinned_stage_bytes >= layout_.seq_state_bytes);
+    const void* src_dma    = raw_bytes.data();
+    if (use_pinned) {
+        std::memcpy(pinned_stage, raw_bytes.data(), raw_bytes.size());
+        src_dma = pinned_stage;
+    }
+    if (stream != nullptr && stream->valid()) {
+        hipError_t err = hipMemcpyAsync(
+            live_seq_ptr(seq_id), src_dma, raw_bytes.size(),
+            hipMemcpyHostToDevice, stream->native_handle());
+        if (err != hipSuccess) {
+            return runtime::hip_error_status(err, op, dev);
+        }
+        return stream->synchronize();
+    }
+    hipError_t err = hipMemcpy(
+        live_seq_ptr(seq_id), src_dma, raw_bytes.size(), hipMemcpyHostToDevice);
+    if (err != hipSuccess) {
+        return runtime::hip_error_status(err, op, dev);
+    }
+    return core::Status::Ok();
+#else
+    (void)stream;
+    (void)pinned_stage;
+    (void)pinned_stage_bytes;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "import_seq_state_raw GPU requires HIP");
+#endif
+}
 
+core::Result<std::vector<uint8_t>> RecurrentStatePool::export_seq_state_raw(
+    const runtime::HipStream& stream,
+    uint32_t seq_id,
+    void* pinned_stage,
+    uint64_t pinned_stage_bytes) const {
+    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::export_seq_state_raw"); !st.ok()) {
+        return st;
+    }
+    return export_raw_ptr_impl(
+        &stream, live_seq_ptr(seq_id), pinned_stage, pinned_stage_bytes,
+        "RecurrentStatePool::export_seq_state_raw");
+}
+
+core::Result<std::vector<uint8_t>> RecurrentStatePool::export_checkpoint_raw(
+    const runtime::HipStream& stream,
+    uint32_t seq_id,
+    uint32_t slot_id,
+    void* pinned_stage,
+    uint64_t pinned_stage_bytes) const {
+    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::export_checkpoint_raw"); !st.ok()) {
+        return st;
+    }
+    if (slot_id >= cfg_.max_checkpoints_per_seq) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "RecurrentStatePool::export_checkpoint_raw: slot_id out of range");
+    }
+    if (ckpt_valid_[static_cast<size_t>(seq_id) * cfg_.max_checkpoints_per_seq + slot_id] == 0u) {
+        return core::Status::Error(
+            core::ErrorCode::NotFound,
+            "RecurrentStatePool::export_checkpoint_raw: checkpoint slot has not been saved");
+    }
+    return export_raw_ptr_impl(
+        &stream, ckpt_seq_ptr(seq_id, slot_id), pinned_stage, pinned_stage_bytes,
+        "RecurrentStatePool::export_checkpoint_raw");
+}
+
+core::Status RecurrentStatePool::import_seq_state_raw(
+    const runtime::HipStream& stream,
+    uint32_t seq_id,
+    std::span<const uint8_t> raw_bytes,
+    void* pinned_stage,
+    uint64_t pinned_stage_bytes) {
+    return import_raw_ptr_impl(
+        &stream, seq_id, raw_bytes, pinned_stage, pinned_stage_bytes,
+        "RecurrentStatePool::import_seq_state_raw");
+}
+
+core::Result<std::vector<uint8_t>> RecurrentStatePool::export_seq_state_raw(uint32_t seq_id) const {
+    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::export_seq_state_raw"); !st.ok()) {
+        return st;
+    }
+    return export_raw_ptr_impl(
+        bound_stream_, live_seq_ptr(seq_id), nullptr, 0u, "RecurrentStatePool::export_seq_state_raw");
+}
+
+core::Result<std::vector<uint8_t>> RecurrentStatePool::export_checkpoint_raw(
+    uint32_t seq_id,
+    uint32_t slot_id) const {
+    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::export_checkpoint_raw"); !st.ok()) {
+        return st;
+    }
+    if (slot_id >= cfg_.max_checkpoints_per_seq) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "RecurrentStatePool::export_checkpoint_raw: slot_id out of range");
+    }
+    if (ckpt_valid_[static_cast<size_t>(seq_id) * cfg_.max_checkpoints_per_seq + slot_id] == 0u) {
+        return core::Status::Error(
+            core::ErrorCode::NotFound,
+            "RecurrentStatePool::export_checkpoint_raw: checkpoint slot has not been saved");
+    }
+    return export_raw_ptr_impl(
+        bound_stream_, ckpt_seq_ptr(seq_id, slot_id), nullptr, 0u,
+        "RecurrentStatePool::export_checkpoint_raw");
+}
+
+core::Status RecurrentStatePool::import_seq_state_raw(
+    uint32_t seq_id,
+    std::span<const uint8_t> raw_bytes) {
+    return import_raw_ptr_impl(
+        bound_stream_, seq_id, raw_bytes, nullptr, 0u, "RecurrentStatePool::import_seq_state_raw");
+}
+
+core::Result<std::vector<uint8_t>> RecurrentStatePool::wrap_raw_state_to_valrec(
+    std::span<const uint8_t> raw_bytes) const {
+    if (!valid()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "RecurrentStatePool::wrap_raw_state_to_valrec: uninitialized");
+    }
+    if (raw_bytes.size() != static_cast<size_t>(layout_.seq_state_bytes)) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "RecurrentStatePool::wrap_raw_state_to_valrec: raw payload size mismatch");
+    }
     std::vector<uint8_t> blob(static_cast<size_t>(kValrecHeaderBytes + layout_.seq_state_bytes));
     uint8_t* payload = blob.data() + kValrecHeaderBytes;
-
-    if (!gpu_backed_) {
-        std::memcpy(payload, live_seq_ptr(seq_id), static_cast<size_t>(layout_.seq_state_bytes));
-    } else {
-#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
-        const int dev = (stream != nullptr && stream->valid()) ? stream->device_id() : device_id_;
-        auto guard    = runtime::HipDeviceGuard::make(dev);
-        if (!guard.ok()) {
-            return guard.status();
-        }
-        if (stream != nullptr && stream->valid()) {
-            hipError_t err = hipMemcpyAsync(
-                payload, live_seq_ptr(seq_id), static_cast<size_t>(layout_.seq_state_bytes),
-                hipMemcpyDeviceToHost, stream->native_handle());
-            if (err != hipSuccess) {
-                return runtime::hip_error_status(err, "RecurrentStatePool::export_seq_state: hipMemcpyAsync", dev);
-            }
-            if (auto st = stream->synchronize(); !st.ok()) {
-                return st;
-            }
-        } else {
-            hipError_t err = hipMemcpy(
-                payload, live_seq_ptr(seq_id), static_cast<size_t>(layout_.seq_state_bytes),
-                hipMemcpyDeviceToHost);
-            if (err != hipSuccess) {
-                return runtime::hip_error_status(err, "RecurrentStatePool::export_seq_state", dev);
-            }
-        }
-#else
-        (void)stream;
-        return core::Status::Error(core::ErrorCode::UnsupportedHardware, "export_seq_state GPU requires HIP");
-#endif
-    }
+    std::memcpy(payload, raw_bytes.data(), raw_bytes.size());
 
     std::memcpy(blob.data(), kValrecMagic.data(), kValrecMagic.size());
     write_u32_le(blob.data() + 8u, kValrecFormatVersion);
@@ -914,22 +1101,12 @@ core::Result<std::vector<uint8_t>> RecurrentStatePool::export_seq_state_impl(
     return blob;
 }
 
-core::Result<std::vector<uint8_t>> RecurrentStatePool::export_seq_state(uint32_t seq_id) const {
-    return export_seq_state_impl(bound_stream_, seq_id);
-}
-
-core::Result<std::vector<uint8_t>> RecurrentStatePool::export_seq_state(
-    const runtime::HipStream& stream,
-    uint32_t seq_id) const {
-    return export_seq_state_impl(&stream, seq_id);
-}
-
-core::Status RecurrentStatePool::import_seq_state_impl(
-    const runtime::HipStream* stream,
-    uint32_t seq_id,
-    std::span<const uint8_t> blob) {
-    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::import_seq_state"); !st.ok()) {
-        return st;
+core::Result<std::vector<uint8_t>> RecurrentStatePool::unwrap_valrec_to_raw(
+    std::span<const uint8_t> blob) const {
+    if (!valid()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "RecurrentStatePool::unwrap_valrec_to_raw: uninitialized");
     }
     if (blob.size() < kValrecHeaderBytes) {
         core::log_diag_error(
@@ -982,44 +1159,52 @@ core::Status RecurrentStatePool::import_seq_state_impl(
     if (std::memcmp(actual_hash.data(), blob.data() + 48u, actual_hash.size()) != 0) {
         core::log_diag_error(
             "engine", "mamba2", "Recurrent state snapshot SHA-256 verification failed",
-            "seq_id=" + std::to_string(seq_id) + " payload_bytes=" + std::to_string(pay_b),
+            "payload_bytes=" + std::to_string(pay_b),
             "Delete corrupt disk cache file and re-prefill prompt");
         return core::Status::Error(
             core::ErrorCode::CorruptFormat,
             "RecurrentStatePool::import_seq_state: SHA-256 checksum mismatch");
     }
+    return std::vector<uint8_t>(payload_span.begin(), payload_span.end());
+}
 
-    clear_spec_tail_for_seq(seq_id);
-    if (!gpu_backed_) {
-        std::memcpy(live_seq_ptr(seq_id), payload_span.data(), payload_span.size());
-        return core::Status::Ok();
+core::Result<std::vector<uint8_t>> RecurrentStatePool::export_seq_state_impl(
+    const runtime::HipStream* stream,
+    uint32_t seq_id) const {
+    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::export_seq_state"); !st.ok()) {
+        return st;
     }
-#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
-    const int dev = (stream != nullptr && stream->valid()) ? stream->device_id() : device_id_;
-    auto guard    = runtime::HipDeviceGuard::make(dev);
-    if (!guard.ok()) {
-        return guard.status();
+    auto raw = export_raw_ptr_impl(
+        stream, live_seq_ptr(seq_id), nullptr, 0u, "RecurrentStatePool::export_seq_state");
+    if (!raw.ok()) {
+        return raw.status();
     }
-    if (stream != nullptr && stream->valid()) {
-        hipError_t err = hipMemcpyAsync(
-            live_seq_ptr(seq_id), payload_span.data(), payload_span.size(),
-            hipMemcpyHostToDevice, stream->native_handle());
-        if (err != hipSuccess) {
-            return runtime::hip_error_status(err, "RecurrentStatePool::import_seq_state: hipMemcpyAsync", dev);
-        }
-        return stream->synchronize();
+    return wrap_raw_state_to_valrec(raw.value());
+}
+
+core::Result<std::vector<uint8_t>> RecurrentStatePool::export_seq_state(uint32_t seq_id) const {
+    return export_seq_state_impl(bound_stream_, seq_id);
+}
+
+core::Result<std::vector<uint8_t>> RecurrentStatePool::export_seq_state(
+    const runtime::HipStream& stream,
+    uint32_t seq_id) const {
+    return export_seq_state_impl(&stream, seq_id);
+}
+
+core::Status RecurrentStatePool::import_seq_state_impl(
+    const runtime::HipStream* stream,
+    uint32_t seq_id,
+    std::span<const uint8_t> blob) {
+    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::import_seq_state"); !st.ok()) {
+        return st;
     }
-    hipError_t err = hipMemcpy(
-        live_seq_ptr(seq_id), payload_span.data(), payload_span.size(),
-        hipMemcpyHostToDevice);
-    if (err != hipSuccess) {
-        return runtime::hip_error_status(err, "RecurrentStatePool::import_seq_state", dev);
+    auto raw = unwrap_valrec_to_raw(blob);
+    if (!raw.ok()) {
+        return raw.status();
     }
-    return core::Status::Ok();
-#else
-    (void)stream;
-    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "import_seq_state GPU requires HIP");
-#endif
+    return import_raw_ptr_impl(
+        stream, seq_id, raw.value(), nullptr, 0u, "RecurrentStatePool::import_seq_state");
 }
 
 core::Status RecurrentStatePool::import_seq_state(
@@ -1320,6 +1505,7 @@ core::Status RecurrentBlock::forward_local(
             "RecurrentBlock: missing conv_state or ssm_state");
     }
 
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     const uint32_t proj_dim = cfg_.mamba.proj_dim();
     const uint32_t d_inner  = cfg_.mamba.d_inner();
 
@@ -1500,6 +1686,14 @@ core::Status RecurrentBlock::forward_local(
     }
 
     return core::Status::Ok();
+#else
+    (void)stream;
+    (void)tail_conv_f16;
+    (void)tail_dt_f16;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "RecurrentBlock::forward_local requires HIP");
+#endif
 }
 
 core::Status RecurrentBlock::forward_local_batched(
@@ -1570,6 +1764,7 @@ core::Status RecurrentBlock::forward_local_batched(
             "RecurrentBlock::forward_local_batched: missing state pool pointers");
     }
 
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     const uint32_t proj_dim = cfg_.mamba.proj_dim();
     const uint32_t d_inner  = cfg_.mamba.d_inner();
 
@@ -1677,6 +1872,13 @@ core::Status RecurrentBlock::forward_local_batched(
     }
 
     return core::Status::Ok();
+#else
+    (void)stream;
+    (void)stride;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "RecurrentBlock::forward_local_batched requires HIP");
+#endif
 }
 
 core::Status RecurrentBlock::allreduce_output(

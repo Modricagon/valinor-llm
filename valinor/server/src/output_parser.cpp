@@ -277,6 +277,10 @@ StreamingOutputParser::StreamingOutputParser(OutputParserConfig cfg) noexcept
         atem_state_     = AtemState::InBody;
         atem_recipient_ = AtemRecipient::User;
     }
+    if (cfg_.format == ParserFormat::GenericThink && cfg_.start_in_think) {
+        think_state_    = ThinkState::InThink;
+        think_at_start_ = true;
+    }
 }
 
 void StreamingOutputParser::reset() noexcept {
@@ -287,7 +291,10 @@ void StreamingOutputParser::reset() noexcept {
     atem_buf_.clear();
     atem_tool_name_.clear();
     atem_tool_body_.clear();
-    think_state_               = ThinkState::Normal;
+    think_state_               = (cfg_.format == ParserFormat::GenericThink && cfg_.start_in_think)
+                                     ? ThinkState::InThink
+                                     : ThinkState::Normal;
+    think_at_start_            = (cfg_.format == ParserFormat::GenericThink && cfg_.start_in_think);
     think_buf_.clear();
     think_tool_body_.clear();
     next_tool_call_index_      = 0u;
@@ -334,7 +341,7 @@ void StreamingOutputParser::emit_text(
     if (text.empty()) {
         return;
     }
-    if (kind == DeltaKind::Reasoning && reasoning_budget_exceeded_) {
+    if (kind == DeltaKind::Reasoning && reasoning_budget_exceeded_ && cfg_.suppress_reasoning_on_budget) {
         return;
     }
     if (!out.empty() && out.back().kind == kind && out.back().is_commentary == is_commentary) {
@@ -752,6 +759,17 @@ void StreamingOutputParser::feed_generic_think(std::string_view chunk, std::vect
         }
 
         if (think_state_ == ThinkState::InThink) {
+            if (think_at_start_) {
+                if (starts_with(think_buf_, kTagThinkOpen)) {
+                    think_buf_.erase(0u, kTagThinkOpen.size());
+                    think_at_start_ = false;
+                    continue;
+                }
+                if (is_prefix_of(think_buf_, kTagThinkOpen)) {
+                    break;
+                }
+                think_at_start_ = false;
+            }
             const size_t p_close = think_buf_.find(kTagThinkClose);
             if (p_close != std::string::npos) {
                 if (p_close > 0u) {

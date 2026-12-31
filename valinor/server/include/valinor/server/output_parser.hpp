@@ -44,10 +44,12 @@ struct OutputDelta {
 };
 
 struct OutputParserConfig {
-    ParserFormat format                     = ParserFormat::Plain;
-    int32_t      reasoning_budget_tokens    = -1; // -1 = unrestricted, 0 = immediate end, > 0 = max thinking tokens
-    bool         emit_commentary_as_content = true;
-    bool         start_in_user_body         = false; // True when Muse prompt prefilled " to=user<|message|>"
+    ParserFormat format                       = ParserFormat::Plain;
+    int32_t      reasoning_budget_tokens      = -1; // -1 = unrestricted, 0 = immediate end, > 0 = max thinking tokens
+    bool         emit_commentary_as_content   = true;
+    bool         start_in_user_body           = false; // True when Muse prompt prefilled " to=user<|message|>"
+    bool         start_in_think               = false; // True when GenericThink prompt prefilled "<think>"
+    bool         suppress_reasoning_on_budget = true;  // False when scheduler actively closes </think>\n so trailing speculative tokens stay lossless
 };
 
 // Public helper for XML entity decoding (&amp;, &quot;, &#39;, &apos;, &lt;, &gt;, numeric refs).
@@ -116,6 +118,7 @@ private:
 
     // Generic <think> / <tool_call> state
     ThinkState    think_state_     = ThinkState::Normal;
+    bool          think_at_start_  = false;
     std::string   think_buf_;
     std::string   think_tool_body_;
 

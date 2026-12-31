@@ -106,6 +106,7 @@ public:
         bool pin_in_radix = false) override;
     [[nodiscard]] core::Status pin_vram_prefix(std::span<const int32_t> tokens) override;
     [[nodiscard]] core::Status unpin_vram_prefix(std::span<const int32_t> tokens) override;
+    void promote_decoded_prefix(uint32_t seq_id, uint32_t max_valid_tokens = 0u) noexcept override;
 
     [[nodiscard]] const ModelSpec& spec() const noexcept override { return spec_; }
     [[nodiscard]] RunnerTelemetry  telemetry() const noexcept override;
@@ -218,8 +219,9 @@ private:
     };
 
     struct RankState {
-        uint32_t                           rank      = 0u;
-        int                                device_id = 0;
+        uint32_t                           rank             = 0u;
+        int                                device_id        = 0;
+        uint32_t                           device_wgp_count = 0u;
         runtime::RankKvHeadAssignment      kv_assign{};
         blocks::Mamba2TpShard              mamba_shard{};
         runtime::ShardRange                vocab_shard{};
@@ -297,7 +299,11 @@ private:
         uint32_t                           max_history_tokens   = 256u;
         uint32_t                           bitmask_words        = 0u;
         runtime::HipPinnedBuffer           step_staging_pinned_{};
+        runtime::HipPinnedBuffer           compact_slots_pinned_{};
         runtime::HipPinnedBuffer           batch_staging_pinned_{};
+        runtime::HipPinnedBuffer           rec_state_pinned_{};
+        runtime::HipEvent                  meta_upload_done_event{};
+        bool                               meta_upload_pending  = false;
         kernels::VTopKRow*                 vtopk_local_dev      = nullptr;
         runtime::HipPinnedBuffer           vtopk_local_pinned_{};
         runtime::HipPinnedBuffer           vtopk_staging_pinned_{};
@@ -342,6 +348,15 @@ private:
         bool use_prefill_pinned_taps = false,
         uint32_t prefill_tap_row_offset = 0u);
 
+    [[nodiscard]] void* resolve_tap_dst(
+        const RankState& rs,
+        uint32_t layer_idx,
+        uint32_t T,
+        bool capture_taps,
+        bool capture_header_taps,
+        bool use_prefill_pinned_taps,
+        uint32_t prefill_tap_row_offset) const noexcept;
+
     [[nodiscard]] core::Status record_single_gpu_forward(
         RankState& rs,
         runtime::HipStream& stream,
@@ -354,6 +369,7 @@ private:
         uint32_t fa2_splits_override,
         bool is_verify,
         bool compute_logits,
+        bool capture_taps,
         bool capture_header_taps,
         bool use_prefill_pinned_taps,
         uint32_t prefill_tap_row_offset,
@@ -374,6 +390,7 @@ private:
         uint32_t fa2_splits_override,
         bool is_verify,
         bool compute_logits,
+        bool capture_taps,
         bool capture_header_taps,
         bool use_prefill_pinned_taps,
         uint32_t prefill_tap_row_offset,
@@ -391,6 +408,7 @@ private:
         uint32_t pos_base,
         uint32_t n_kv,
         bool compute_logits,
+        bool capture_taps,
         bool capture_header_taps,
         bool use_prefill_pinned_taps,
         uint32_t prefill_tap_row_offset,
@@ -429,9 +447,23 @@ private:
         std::span<const int32_t> accepted_slots);
     [[nodiscard]] core::Status commit_rec_tail_all_ranks(
         uint32_t rec_slot,
+        std::span<const int32_t> accepted_slots,
+        bool clear_spec_tail = true);
+    [[nodiscard]] core::Status save_rec_checkpoint_all_ranks(
+        uint32_t seq_id,
+        uint32_t rec_slot,
+        uint32_t token_len);
+    [[nodiscard]] core::Status commit_rec_tail_and_checkpoint_all_ranks(
+        uint32_t seq_id,
+        uint32_t rec_slot,
+        uint32_t base_len,
         std::span<const int32_t> accepted_slots);
     [[nodiscard]] core::Status snapshot_recurrent_prefix(
         uint32_t rec_slot,
+        std::span<const int32_t> prefix_tokens);
+    [[nodiscard]] core::Status snapshot_recurrent_checkpoint(
+        uint32_t rec_slot,
+        uint32_t ckpt_slot,
         std::span<const int32_t> prefix_tokens);
     void rebuild_kv_fingerprint();
     void clear_pending_taps() noexcept;
@@ -469,11 +501,28 @@ private:
     kv::KvCacheFingerprint                      kv_fingerprint_{};
     runtime::TpWorld                            tp_world_{};
     std::vector<RankState>                      ranks_;
+    void put_recurrent_prefix_cache(std::string key, std::vector<std::vector<uint8_t>> rank_blobs);
+
+    struct RecurrentPrefixEntry {
+        std::vector<std::vector<uint8_t>> rank_blobs;
+        uint64_t                          lru_tick = 0u;
+    };
+
+    struct SeqCheckpointRing {
+        std::array<uint32_t, 2> slot_len{0u, 0u};
+        uint32_t                next_slot = 0u;
+        [[nodiscard]] uint32_t  max_len() const noexcept { return std::max(slot_len[0], slot_len[1]); }
+    };
+
     kv::PagedKvManager                          kv_mgr_{};
     kv::RadixPrefixTree                         prefix_tree_{};
     std::unordered_map<uint32_t, uint32_t>      seq_to_rec_slot_;
-    std::unordered_map<std::string, std::vector<std::vector<uint8_t>>> recurrent_prefix_cache_;
+    std::unordered_map<std::string, RecurrentPrefixEntry> recurrent_prefix_cache_;
+    uint64_t                                    recurrent_prefix_lru_clock_ = 0u;
     std::unordered_map<uint32_t, std::vector<int32_t>> seq_tokens_;
+    std::unordered_map<uint32_t, bool>          seq_allow_prefix_cache_;
+    std::unordered_map<uint32_t, SeqCheckpointRing> seq_ckpt_ring_;
+    std::unordered_map<uint32_t, uint32_t>      seq_last_snap_len_;
 
     // Shared coherent mailboxes & TP VTopK merge buffers
     runtime::CoherentMailboxBuffer              mailbox_{};
@@ -501,8 +550,8 @@ private:
 
     // Runtime configuration & counters
     uint32_t                                    max_batch_               = 512u;
-#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     uint32_t                                    max_lm_t_                = 16u;
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     uint32_t                                    mamba_slab_chunks_       = kernels::kMamba2DefaultSlabChunks;
     uint32_t                                    moe_slab_tokens_         = kernels::kDefaultMoePrefillSlabToks;
     std::vector<uint32_t>                       moe_layer_indices_;

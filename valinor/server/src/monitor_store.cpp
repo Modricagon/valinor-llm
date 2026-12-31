@@ -812,7 +812,9 @@ nlohmann::json MonitorStore::record_to_json_locked(const CompletedRequestRecord&
                                  : nlohmann::json(nullptr)},
         {"decode_tps",       has_valid_decode_timing(r)
                                  ? nlohmann::json(round_nd(static_cast<double>(r.gen_n) * 1000.0 / r.gen_ms, 2))
-                                 : nlohmann::json(nullptr)},
+                                 : ((r.has_gen_timing && r.gen_n == 0u && !r.cancelled)
+                                        ? nlohmann::json(0.0)
+                                        : nlohmann::json(nullptr))},
         {"draft_acceptance", draft_acceptance_or_null(r.draft_accepted, r.draft_generated)},
         {"expert_hit_ratio", ratio_or_null(static_cast<double>(r.expert_hits), static_cast<double>(r.expert_probes), 1.0, 4)},
     };

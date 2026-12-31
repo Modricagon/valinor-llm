@@ -378,7 +378,7 @@ double estimate_nemotron_h_moe_state_kv_mib(
             1.0;
     }
 
-    // 2. Mamba-2 RecurrentStatePool (live + 1 checkpoint per slot + 16-node K-tail spec slab)
+    // 2. Mamba-2 RecurrentStatePool (live + 2 ring checkpoints per slot + 16-node K-tail spec slab)
     const uint32_t d_inner_g  = model.ssm_inner_size ? model.ssm_inner_size : 4096u;
     const uint32_t n_heads_g  = model.ssm_time_step_rank ? model.ssm_time_step_rank : 64u;
     const uint32_t n_groups_g = model.ssm_group_count ? model.ssm_group_count : 8u;
@@ -393,7 +393,7 @@ double estimate_nemotron_h_moe_state_kv_mib(
     const uint64_t ssm_b      = ((static_cast<uint64_t>(local_hd) * ssm_hd * d_state * 4ull) + 255ull) & ~255ull;
     const uint64_t seq_b      = static_cast<uint64_t>(n_mamba) * (conv_b + ssm_b);
     const uint64_t tail_b     = static_cast<uint64_t>(n_mamba) * (16ull * (conv_dim + local_hd) * 2ull + 512ull);
-    const uint64_t rec_total  = seq_b * (2ull * par) + tail_b + (16ull * conv_dim * 4ull) + 65536ull;
+    const uint64_t rec_total  = seq_b * (3ull * par) + tail_b + (16ull * conv_dim * 4ull) + 65536ull;
     const double   rec_mib    = static_cast<double>(rec_total) / static_cast<double>(kBytesPerMib);
 
     return attn_kv_mib + rec_mib;
@@ -467,7 +467,7 @@ double estimate_nemotron_h_moe_scratch_mib(
     // Decode logits + optional drafter tap buffers + metadata
     acts_b += max_lm * vocab * 4.0;
     if (tap_layers > 0u) {
-        const double tap_t = skip_prefill_taps ? max_lm : T;
+        const double tap_t = skip_prefill_taps ? std::max(max_lm, 64.0) : T;
         acts_b += static_cast<double>(tap_layers) * (tap_t + max_lm) * H * 2.0;
     }
     acts_b += 4.0 * static_cast<double>(kBytesPerMib) + static_cast<double>(std::max<int32_t>(1, n_ctx)) * 4.0;
@@ -743,11 +743,13 @@ RankVramZones compute_rank_vram_zones(
     }
     scratch_mib += estimate_tp_external_vram_mib(
         model, plan.n_ubatch, plan.world_size, has_active_drafter, plan.tp_draft_shard);
-    if (model.architecture == "nemotron_h_moe") {
-        // Nemotron-H MoE VramArena already bounds all scratch/metadata buffers tightly; cap
-        // extra runtime code-object overhead to 64 MiB so cap_0 WDDM reserve isn't double-counted.
+    if (model.architecture == "nemotron_h_moe" && !input.hw.is_windows) {
+        // Linux ROCm Nemotron-H MoE VramArena already bounds all scratch/metadata buffers tightly;
+        // keep 64 MiB code-object overhead on Linux so 20 GiB 1x RX 7900 XT stays 100% ALL_VRAM.
         scratch_mib += 64.0;
     } else {
+        // On Windows WDDM + ROCm 10.2, HSA/HIP runtime adds ~340 MiB outside our VramArena;
+        // account for full runtime driver overhead so DXGI peak Local never exceeds budget.
         scratch_mib += estimate_runtime_driver_overhead_mib(
             input.hw.is_windows, plan.is_same_gpu_tp, plan.world_size);
     }
@@ -3325,10 +3327,9 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         }
         plan.moe_vram_expert_budget_mib = 0u;
         const RankVramZones base_z = compute_rank_vram_zones(plan, input, 0u);
-        // cap_0 already reserves WDDM headroom (772 MiB on 16 GiB Win11) and base_z.scratch_mib
-        // already includes estimate_runtime_driver_overhead_mib (320 MiB Win / 128 MiB Linux);
-        // avoid triple-counting reserve so maximum experts fit in VRAM with 0.000 MiB WDDM spill!
-        const uint64_t safety_mib  = hw.is_windows ? 0u : 64u;
+        // Reserve safety headroom below cap_0 so peak DXGI Local Usage stays cleanly under budget
+        // with 0.000 MiB WDDM Shared spill and 0.0 MiB active shared delta on 16 GiB Windows GPUs.
+        const uint64_t safety_mib  = hw.is_windows ? 192u : 64u;
         const uint64_t cap_0       = rank_budget_mib_at(0u);
         const uint64_t non_exp_0   = base_z.static_weights_mib + base_z.state_kv_mib +
                                      base_z.scratch_mib + base_z.dynamic_pool_mib;

@@ -506,6 +506,13 @@ public:
         return core::Status::Ok();
     }
 
+    // Optional post-completion hook called after client [DONE] flush (and before free_seq) so
+    // hybrid recurrent runners can promote block-aligned decoded checkpoints into prefix cache
+    // without adding latency to client completion or caching failed/cancelled sequences.
+    // `max_valid_tokens` (when > 0) caps the promoted prefix length to exclude speculative
+    // overshoot tokens past max_tokens / EOS / stop sequences.
+    virtual void promote_decoded_prefix(uint32_t /*seq_id*/, uint32_t /*max_valid_tokens*/ = 0u) noexcept {}
+
     virtual void release_dense_staging_leases() noexcept {}
 
     [[nodiscard]] virtual const ModelSpec& spec() const noexcept = 0;

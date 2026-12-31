@@ -127,6 +127,7 @@ struct CpuServerStartOptions {
     std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder;
     std::shared_ptr<engine::IModalityEncoder>          modality_encoder;
     ModelLoaderFn                            model_loader;
+    std::string                              chat_template_source;
     std::string                              initial_key_file_content =
         "# Valinor Managed API Keys (open access - authentication disabled)\n";
 };
@@ -170,7 +171,7 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
             drafter          = std::move(md);
         }
 
-        auto tmpl_res = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        auto tmpl_res = ChatTemplateEngine::create(opts.chat_template_source, "<|begin_of_text|>", "<|end_of_text|>");
         REQUIRE(tmpl_res.ok());
         tmpl = std::move(tmpl_res.value());
     }
@@ -195,7 +196,7 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
     scfg.priority_aging_step_ns   = opts.priority_aging_step_ns;
     scfg.enable_grammar_cache     = opts.enable_grammar;
     scfg.enable_prompt_cache      = opts.enable_prompt_cache;
-    scfg.auto_detect_parser       = false;
+    scfg.auto_detect_parser       = !opts.chat_template_source.empty();
     scfg.forced_parser_format     = ParserFormat::MuseAtem;
     scfg.idle_unload_sec          = opts.idle_unload_sec;
     scfg.idle_park_delay_ms       = opts.idle_park_delay_ms;
@@ -8927,5 +8928,159 @@ TEST_CASE("User Manual Fix #1: Single-token (gen_n <= 1) requests suppress bogus
 
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
+    }
+}
+
+TEST_CASE("WP2.2F: Zero-token stop numeric decode_tps=0.0 & fail_slot free_seq recovery (no slot leak)") {
+    CpuServerStartOptions opts{};
+    opts.enable_webui = true;
+    auto srv = start_cpu_server_opts("wp22f_zero_tok_and_fail_recovery", opts);
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // 1. Immediate EOS (0-token completed stop) -> numeric gen_n=0, decode_tps=0.0 in /api/requests!
+    srv->runner_raw->set_scripted_tokens(encode_script("<|end_of_text|>"));
+    const nlohmann::json req0{
+        {"model", "Mock-Muse-CPU"},
+        {"prompt", "Immediate stop probe"},
+        {"max_tokens", 16},
+        {"temperature", 0.0},
+        {"stream", false},
+    };
+    auto r0 = cli.Post("/v1/completions", req0.dump(), "application/json");
+    REQUIRE(r0 != nullptr);
+    CHECK(r0->status == 200);
+    const auto j0 = nlohmann::json::parse(r0->body);
+    CHECK(j0["usage"]["completion_tokens"].get<uint32_t>() == 0u);
+    CHECK(j0["choices"][0]["finish_reason"].get<std::string>() == "stop");
+
+    auto reqs_r = cli.Get("/api/requests?limit=10");
+    REQUIRE(reqs_r != nullptr);
+    CHECK(reqs_r->status == 200);
+    const auto reqs_j = nlohmann::json::parse(reqs_r->body);
+    REQUIRE(reqs_j.size() == 1u);
+    CHECK(reqs_j[0]["gen_n"].get<uint32_t>() == 0u);
+    CHECK(reqs_j[0]["decode_tps"].is_number());
+    CHECK(reqs_j[0]["decode_tps"].get<double>() == doctest::Approx(0.0));
+
+    // 2. Injected decode failure -> fail_slot frees sequence cleanly (never parks corrupt KV, never leaks slot!)
+    srv->runner_raw->set_scripted_tokens(encode_script("hello world<|end_of_text|>"));
+    srv->runner_raw->set_fail_decode(true);
+    const nlohmann::json req_fail{
+        {"model", "Mock-Muse-CPU"},
+        {"prompt", "Decode failure probe"},
+        {"max_tokens", 16},
+        {"temperature", 0.0},
+        {"stream", false},
+    };
+    auto rf = cli.Post("/v1/completions", req_fail.dump(), "application/json");
+    REQUIRE(rf != nullptr);
+    CHECK(rf->status >= 500);
+    srv->runner_raw->set_fail_decode(false);
+
+    // Next request on the same single-slot server must succeed immediately with zero leaked sequence!
+    srv->runner_raw->set_scripted_tokens(encode_script("recovered cleanly<|end_of_text|>"));
+    const nlohmann::json req_ok{
+        {"model", "Mock-Muse-CPU"},
+        {"prompt", "Post-failure recovery probe"},
+        {"max_tokens", 32},
+        {"temperature", 0.0},
+        {"stream", false},
+    };
+    auto rok = cli.Post("/v1/completions", req_ok.dump(), "application/json");
+    REQUIRE(rok != nullptr);
+    CHECK(rok->status == 200);
+    const auto jok = nlohmann::json::parse(rok->body);
+    CHECK(jok["choices"][0]["text"].get<std::string>() == "recovered cleanly");
+}
+
+TEST_CASE("WP2.2F: GenericThink reasoning_effort budget mapping & active </think> close") {
+    CpuServerStartOptions opts{};
+    // Minimal Cascade-3-style GenericThink template: supports enable_thinking & <think>, NOT reasoning_effort
+    opts.chat_template_source =
+        "{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{%- endfor %}"
+        "{%- if add_generation_prompt %}assistant:\n<think>{%- endif %}";
+    auto srv = start_cpu_server_opts("wp22f_generic_think_budget_close", opts);
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // Model scripts 16 thinking tokens without ever emitting </think>, followed by final answer tokens.
+    // With reasoning_effort="minimal" + max_tokens=48 -> budget = min(128, 48*25/100=12) tokens;
+    // scheduler must actively inject </think>\n and allow subsequent tokens to land in visible `content`!
+    std::vector<int32_t> scripted;
+    const auto think_tok = encode_script("x");
+    REQUIRE(!think_tok.empty());
+    for (int i = 0; i < 22; ++i) {
+        scripted.push_back(think_tok.front());
+    }
+    const auto ans_toks = encode_script("final answer<|end_of_text|>");
+    scripted.insert(scripted.end(), ans_toks.begin(), ans_toks.end());
+    srv->runner_raw->set_scripted_tokens(scripted);
+    const nlohmann::json req{
+        {"model", "Mock-Muse-CPU"},
+        {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Solve this"}}})},
+        {"max_tokens", 48},
+        {"reasoning_effort", "minimal"},
+        {"temperature", 0.0},
+        {"stream", false},
+    };
+    auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+    REQUIRE(res != nullptr);
+    REQUIRE(res->status == 200);
+    const auto body = nlohmann::json::parse(res->body);
+    const std::string reasoning = body["choices"][0]["message"].value("reasoning_content", std::string{});
+    const std::string content   = body["choices"][0]["message"].value("content", std::string{});
+    CHECK(reasoning.size() == 12u); // Exact budget=12: zero dropped boundary token!
+    CHECK(!content.empty());
+    CHECK(content.find("final") != std::string::npos);
+
+    // 2. Omitting `reasoning_effort` MUST NOT impose a synthetic budget cap on GenericThink!
+    {
+        std::vector<int32_t> s2;
+        for (int i = 0; i < 20; ++i) s2.push_back(think_tok.front());
+        const auto close_and_ans = encode_script("</think>done<|end_of_text|>");
+        s2.insert(s2.end(), close_and_ans.begin(), close_and_ans.end());
+        srv->runner_raw->set_scripted_tokens(s2);
+        const nlohmann::json req2{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "No effort param"}}})},
+            {"max_tokens", 48},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res2 = cli.Post("/v1/chat/completions", req2.dump(), "application/json");
+        REQUIRE(res2 != nullptr);
+        REQUIRE(res2->status == 200);
+        const auto b2 = nlohmann::json::parse(res2->body);
+        CHECK(b2["choices"][0]["message"].value("reasoning_content", std::string{}).size() == 20u);
+        CHECK(b2["choices"][0]["message"].value("content", std::string{}).find("done") != std::string::npos);
+    }
+
+    // 3. Premature EOG emitted inside <think> with zero content recovers by closing </think>\n!
+    {
+        std::vector<int32_t> s3;
+        for (int i = 0; i < 4; ++i) s3.push_back(think_tok.front());
+        const auto eog_tok = encode_script("<|end_of_text|>");
+        s3.insert(s3.end(), eog_tok.begin(), eog_tok.end());
+        // Padding tokens consumed while forced </think>\n tokens are popped on mock scripted runner
+        for (int i = 0; i < 12; ++i) s3.push_back(think_tok.front());
+        const auto ans_recovered = encode_script("recovered<|end_of_text|>");
+        s3.insert(s3.end(), ans_recovered.begin(), ans_recovered.end());
+        srv->runner_raw->set_scripted_tokens(s3);
+        const nlohmann::json req3{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Premature EOG"}}})},
+            {"max_tokens", 48},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res3 = cli.Post("/v1/chat/completions", req3.dump(), "application/json");
+        REQUIRE(res3 != nullptr);
+        REQUIRE(res3->status == 200);
+        const auto b3 = nlohmann::json::parse(res3->body);
+        CHECK(b3["choices"][0]["message"].value("reasoning_content", std::string{}).size() == 4u);
+        CHECK(b3["choices"][0]["message"].value("content", std::string{}).find("recovered") != std::string::npos);
     }
 }

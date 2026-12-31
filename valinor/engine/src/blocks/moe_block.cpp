@@ -565,9 +565,11 @@ core::Status MoeBlock::forward_local(
         {
             bench::RooflineProfiler::ScopedGpuPhase prof(
                 profiler, stream, bench::Phase::Gemm, weights_.shared_up.total_bytes());
+            // Shared-expert up projection feeds squared-ReLU (ReLU^2) which squares FP8 E4M3 rounding;
+            // keep exact FP16 WMMA on gfx12 so wmma=auto matches wmma=off cleanly across 23 MoE layers.
             if (auto st = kernels::gemm_f16_in_f16_out(
                     stream, weights_.shared_up, x_norm_f16, sh_hid_f16,
-                    T, sh_gemm, sh_gemm_b, false, split_k_override, true, fuse_relu2); !st.ok()) {
+                    T, sh_gemm, sh_gemm_b, false, split_k_override, /*allow_gfx12_fp8=*/false, fuse_relu2); !st.ok()) {
                 return st;
             }
         }

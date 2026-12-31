@@ -2617,8 +2617,12 @@ int main(int argc, char** argv) {
         return all_passed ? 0 : 1;
     }
 
+    // Keep --dump-ref and single --ref-file chunking 100% consistent with --refs batch mode
+    // (use_prefix_cache=false avoids 16-tok snap_target chunk splits distorting parity baselines).
+    const bool single_use_prefix_cache = opts.dump_ref_file.empty() && !opts.parity_check;
     auto gen_res = run_generation(
-        *runner, opts.prompt_ids, opts.max_tokens, sampling, lcfg.capture_full_logits, want_high_level);
+        *runner, opts.prompt_ids, opts.max_tokens, sampling, lcfg.capture_full_logits, want_high_level,
+        single_use_prefix_cache);
     if (!gen_res.ok()) {
         std::cerr << "[valinor-engine] generation failed: " << gen_res.status().to_string() << "\n";
         return 1;

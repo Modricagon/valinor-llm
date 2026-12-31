@@ -3385,6 +3385,42 @@ TEST_CASE("Round 1 F2: Full Live /dev/reconfigure Hot-Reload Parity, ChatTemplat
         CHECK(content == "Direct answer without thought");
     }
 
+    // 3b. WP2.2F: StreamingOutputParser start_in_think (direct Cascade-3 reasoning + redundant <think> stripping)
+    {
+        OutputParserConfig tcfg{};
+        tcfg.format         = ParserFormat::GenericThink;
+        tcfg.start_in_think = true;
+
+        auto run_think_1b = [&](std::string_view stream_txt) {
+            StreamingOutputParser p(tcfg);
+            CHECK(p.in_reasoning());
+            std::string rc, cc;
+            for (char ch : stream_txt) {
+                for (const auto& d : p.feed(std::string_view(&ch, 1u))) {
+                    if (d.kind == DeltaKind::Reasoning) rc += d.text;
+                    if (d.kind == DeltaKind::Content) cc += d.text;
+                }
+            }
+            for (const auto& d : p.finish()) {
+                if (d.kind == DeltaKind::Reasoning) rc += d.text;
+                if (d.kind == DeltaKind::Content) cc += d.text;
+            }
+            return std::pair{rc, cc};
+        };
+
+        const auto [r1, c1] = run_think_1b("step 1\nstep 2</think>Final answer!");
+        CHECK(r1 == "step 1\nstep 2");
+        CHECK(c1 == "Final answer!");
+
+        const auto [r2, c2] = run_think_1b("<think>dup open</think>Clean answer");
+        CHECK(r2 == "dup open");
+        CHECK(c2 == "Clean answer");
+
+        const auto [r3, c3] = run_think_1b("</think>Immediate answer");
+        CHECK(r3.empty());
+        CHECK(c3 == "Immediate answer");
+    }
+
     // 4. Protocol: per-request repeat_last_n / typical_p / seed + Prometheus pinned/unpinned disk counters
     {
         const nlohmann::json body = {
@@ -3785,4 +3821,63 @@ TEST_CASE("Round 3 CAT5-R3-B1 / F-R3-TOK-01 / CAT4-R3-02: True O200k Pre-Tokeniz
         auto s_bad = parse_model_load_spec({{"model", "muse.gguf"}, {"kv_host_sparse", "yes"}});
         CHECK_FALSE(s_bad.ok());
     }
+}
+
+TEST_CASE("WP2.2F: GenericThink chat_template lossless reasoning_content folding preserves radix prefix whitespace") {
+    // Cascade-3 style template that runs `(message.reasoning_content | trim)` when separate
+    // `reasoning_content` is passed, vs preserving exact `<think>...</think>` inside `content`.
+    const std::string cascade3_tmpl =
+        "{%- for message in messages %}"
+        "{%- if message.role == 'assistant' %}"
+        "{%- if message.reasoning_content is defined and message.reasoning_content is string and message.reasoning_content | trim | length > 0 %}"
+        "{%- set content = '<think>' ~ (message.reasoning_content | trim) ~ '</think>' ~ (message.content | default('', true) | string | trim) %}"
+        "{%- else %}"
+        "{%- set content = message.content | default('', true) %}"
+        "{%- if content is string and '<think>' not in content and '</think>' not in content %}"
+        "{%- set content = '<think></think>' ~ content %}"
+        "{%- endif %}"
+        "{%- endif %}"
+        "{{- '<|im_start|>assistant\\n' ~ (content | default('', true) | string | trim) ~ '<|im_end|>\\n' }}"
+        "{%- else %}"
+        "{{- '<|im_start|>' ~ message.role ~ '\\n' ~ message.content ~ '<|im_end|>\\n' }}"
+        "{%- endif %}"
+        "{%- endfor %}"
+        "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n<think>' }}{%- endif %}";
+
+    auto eng_r = ChatTemplateEngine::create(cascade3_tmpl, "", "<|im_end|>");
+    REQUIRE(eng_r.ok());
+    const auto& eng = eng_r.value();
+
+    // 1. Multi-turn with leading/trailing newlines inside reasoning_content & content:
+    //    MUST preserve `<think>\nstep1\n</think>\nFinal answer.` losslessly!
+    ChatTemplateInput in{};
+    in.messages = {
+        {{"role", "user"}, {"content", "Q1"}},
+        {{"role", "assistant"}, {"reasoning_content", "\nstep1\n"}, {"content", "\nFinal answer."}},
+        {{"role", "user"}, {"content", "Q2"}},
+    };
+    in.add_generation_prompt = true;
+    auto r1 = eng.render(in);
+    REQUIRE(r1.ok());
+    CHECK(r1.value().find("<|im_start|>assistant\n<think>\nstep1\n</think>\nFinal answer.<|im_end|>\n") != std::string::npos);
+
+    // 2. Truncated turn (content empty/null, only reasoning_content): still preserves leading `\n`!
+    ChatTemplateInput in_trunc{};
+    in_trunc.messages = {
+        {{"role", "user"}, {"content", "Q1"}},
+        {{"role", "assistant"}, {"reasoning_content", "\npartial thought"}, {"content", ""}},
+        {{"role", "user"}, {"content", "Q2"}},
+    };
+    in_trunc.add_generation_prompt = true;
+    auto r2 = eng.render(in_trunc);
+    REQUIRE(r2.ok());
+    CHECK(r2.value().find("<|im_start|>assistant\n<think>\npartial thought</think><|im_end|>\n") != std::string::npos);
+
+    // 3. reasoning_preserve="off" still strips prior reasoning cleanly!
+    ChatTemplateInput in_strip = in;
+    in_strip.reasoning_preserve = "off";
+    auto r3 = eng.render(in_strip);
+    REQUIRE(r3.ok());
+    CHECK(r3.value().find("step1") == std::string::npos);
+    CHECK(r3.value().find("<think></think>\nFinal answer.") != std::string::npos);
 }

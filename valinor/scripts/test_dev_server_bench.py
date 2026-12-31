@@ -1425,13 +1425,14 @@ class TestDevServerBenchHardening(unittest.TestCase):
             self.assertGreater(chat_rec["turns"][3]["cached_tokens"], chat_rec["turns"][2]["cached_tokens"])
             self.assertEqual(chat_rec["completion_tokens"], sum(t["completion_tokens"] for t in chat_rec["turns"]))
             self.assertEqual(chat_rec["num_collapsed_updates"], sum(t["num_collapsed_updates"] for t in chat_rec["turns"]))
-            # Verify server actually received growing 1 -> 3 -> 5 -> 7 messages with real assistant replies & max_tokens=2048
+            # Verify server actually received growing 2 -> 4 -> 6 -> 8 messages (unique system nonce + user/assistant turns) & max_tokens=2048
             chat_posts = [b for b in cfg.recorded_post_bodies[:4]]
-            self.assertEqual([len(b["messages"]) for b in chat_posts], [1, 3, 5, 7])
+            self.assertEqual([len(b["messages"]) for b in chat_posts], [2, 4, 6, 8])
             self.assertTrue(all(b["max_tokens"] == 2048 for b in chat_posts))
             self.assertTrue(all(b["cache_prompt"] is True for b in chat_posts))
-            self.assertEqual(chat_posts[1]["messages"][1]["role"], "assistant")
-            self.assertTrue(len(chat_posts[1]["messages"][1]["content"]) > 0)
+            self.assertEqual(chat_posts[0]["messages"][0]["role"], "system")
+            self.assertEqual(chat_posts[1]["messages"][2]["role"], "assistant")
+            self.assertTrue(len(chat_posts[1]["messages"][2]["content"]) > 0)
 
             # 18b. --legacy run (NO --max-tokens) -> legacy_bb6 (exact 6 categories, max_tokens=192, content guard NOT enforced)
             cfg.recorded_post_bodies.clear()
@@ -1630,6 +1631,98 @@ class TestDevServerBenchHardening(unittest.TestCase):
         )
         self.assertFalse(res_bad["pass"])
         self.assertFalse(res_bad["invariants"]["request_log_completeness"]["pass"])
+
+    def test_21_multiturn_chat_unique_system_nonce_per_pass(self) -> None:
+        """Every pass of _run_multiturn_chat_pass must prepend a unique system nonce on Turn 1
+        so templates with long default system headers (e.g. Muse ATEM) never cross-hit Pass 1."""
+        seen_turn1_sys: List[str] = []
+
+        class _FakeClient:
+            def post_chat_stream(self, payload: Dict[str, Any], **_kw: Any) -> Dict[str, Any]:
+                msgs = payload["messages"]
+                if len(msgs) == 2:
+                    self.assert_turn1(msgs)
+                    seen_turn1_sys.append(msgs[0]["content"])
+                return {
+                    "ok": True,
+                    "http_status": 200,
+                    "prompt_tokens": 64,
+                    "cached_tokens": 0 if len(msgs) == 2 else 64,
+                    "completion_tokens": 12,
+                    "ttft_ms": 20.0,
+                    "wall_ms": 100.0,
+                    "decode_tps": 120.0,
+                    "client_pp_tps": 1000.0,
+                    "server_pp_tps": 1000.0,
+                    "pp_tps": 1000.0,
+                    "update_p50_ms": 10.0,
+                    "tokens_per_update": 1.0,
+                    "content_text": "Sure, here is the answer.",
+                    "reasoning_text": "",
+                    "commentary_text": "",
+                }
+
+            @staticmethod
+            def assert_turn1(msgs: List[Dict[str, Any]]) -> None:
+                assert msgs[0]["role"] == "system" and msgs[0]["content"].startswith("Session ")
+                assert msgs[1]["role"] == "user"
+
+        cli = _FakeClient()
+        for p_idx in range(2):
+            _rec, violations, errs = dsb._run_multiturn_chat_pass(
+                client=cli,  # type: ignore[arg-type]
+                model="test",
+                cat="chat",
+                pid="chat-1",
+                p_idx=p_idx,
+                turns=["First question", "Second follow-up"],
+                max_tokens=64,
+                temperature=0.0,
+                seed=42,
+                burst_threshold_ms=2.0,
+            )
+            self.assertEqual(violations, 0)
+            self.assertEqual(errs, [])
+        self.assertEqual(len(seen_turn1_sys), 2)
+        self.assertNotEqual(seen_turn1_sys[0], seen_turn1_sys[1])
+
+        # Verify immutable template preamble handling on Turn 1:
+        #   - p_idx=0 must strictly reject any cached_tokens > 0 (even 32)
+        #   - p_idx=1 allows <= 32 (2 KV blocks of immutable pre-system template header)
+        #   - p_idx=1 still strictly rejects cross-pass leaks > 32 (e.g. 64 or 144)
+        class _PreambleClient(_FakeClient):
+            def __init__(self, t1_cached: int) -> None:
+                self._t1_cached = t1_cached
+
+            def post_chat_stream(self, payload: Dict[str, Any], **_kw: Any) -> Dict[str, Any]:
+                rec = super().post_chat_stream(payload, **_kw)
+                if len(payload["messages"]) == 2:
+                    rec["cached_tokens"] = self._t1_cached
+                return rec
+
+        _, v0, e0 = dsb._run_multiturn_chat_pass(
+            client=_PreambleClient(32),  # type: ignore[arg-type]
+            model="test", cat="chat", pid="chat-1", p_idx=0,
+            turns=["Q1"], max_tokens=64, temperature=0.0, seed=42, burst_threshold_ms=2.0,
+        )
+        self.assertEqual(v0, 1)
+        self.assertTrue(any("cold-cache violation" in x for x in e0))
+
+        _, v1_ok, e1_ok = dsb._run_multiturn_chat_pass(
+            client=_PreambleClient(32),  # type: ignore[arg-type]
+            model="test", cat="chat", pid="chat-1", p_idx=1,
+            turns=["Q1"], max_tokens=64, temperature=0.0, seed=42, burst_threshold_ms=2.0,
+        )
+        self.assertEqual(v1_ok, 0)
+        self.assertEqual(e1_ok, [])
+
+        _, v1_bad, e1_bad = dsb._run_multiturn_chat_pass(
+            client=_PreambleClient(64),  # type: ignore[arg-type]
+            model="test", cat="chat", pid="chat-1", p_idx=1,
+            turns=["Q1"], max_tokens=64, temperature=0.0, seed=42, burst_threshold_ms=2.0,
+        )
+        self.assertEqual(v1_bad, 1)
+        self.assertTrue(any("cold-cache violation" in x for x in e1_bad))
 
 
 if __name__ == "__main__":

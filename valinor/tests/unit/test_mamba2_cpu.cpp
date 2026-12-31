@@ -1062,6 +1062,145 @@ TEST_CASE("WP2.1 RecurrentStatePool CPU lifecycle, ISpeculativeState rollback/K-
     CHECK(pool.active_seq_count() == 2u);
     REQUIRE(pool.clear_all_async(dummy_stream).ok());
     CHECK(pool.active_seq_count() == 0u);
+
+    // WP2.2F Defect 1 & 2: Raw unhashed export/import, checkpoint export, VALREC01 wrap/unwrap,
+    // split K-tail commit with clear_spec_tail=false, and max_seqs=1 slot recovery after error!
+    {
+        RecurrentStatePoolConfig scfg{};
+        scfg.mamba                   = cfg;
+        scfg.n_layers                = 2u;
+        scfg.max_seqs                = 1u;
+        scfg.max_checkpoints_per_seq = 1u;
+        scfg.max_spec_nodes          = 16u;
+        scfg.enable_spec_tail        = true;
+        auto sp_res = RecurrentStatePool::create_cpu(scfg);
+        REQUIRE(sp_res.ok());
+        auto& spool = sp_res.value();
+
+        // Slot allocation, simulated failure recovery (must free cleanly so next request succeeds!)
+        auto a0 = spool.allocate_seq();
+        REQUIRE(a0.ok());
+        CHECK(a0.value() == 0u);
+        CHECK(spool.allocate_seq().status().code == ErrorCode::OutOfMemory);
+        spool.layer_conv_state(0u, 0u)[0] = 42.5f;
+        spool.layer_ssm_state(0u, 1u)[0]  = -19.25f;
+        // Simulated failure cleanup frees slot 0
+        REQUIRE(spool.free_seq(0u).ok());
+        CHECK(spool.active_seq_count() == 0u);
+        auto a1 = spool.allocate_seq();
+        REQUIRE(a1.ok());
+        CHECK(a1.value() == 0u);
+        CHECK(spool.layer_conv_state(0u, 0u)[0] == 0.0f);
+        CHECK(spool.layer_ssm_state(0u, 1u)[0] == 0.0f);
+
+        // Raw export / checkpoint export / import + VALREC01 wrap / unwrap
+        spool.layer_conv_state(0u, 0u)[0] = 11.25f;
+        spool.layer_ssm_state(0u, 1u)[0]  = -33.5f;
+        CHECK(spool.export_seq_state_raw(9u).status().code == ErrorCode::InvalidArgument);
+        CHECK(spool.export_seq_state_raw(dummy_stream, 9u).status().code == ErrorCode::InvalidArgument);
+        CHECK(spool.export_checkpoint_raw(9u, 0u).status().code == ErrorCode::InvalidArgument);
+        CHECK(spool.export_checkpoint_raw(0u, 5u).status().code == ErrorCode::InvalidArgument);
+        CHECK(spool.export_checkpoint_raw(0u, 0u).status().code == ErrorCode::NotFound);
+        CHECK(spool.export_checkpoint_raw(dummy_stream, 9u, 0u).status().code == ErrorCode::InvalidArgument);
+        CHECK(spool.export_checkpoint_raw(dummy_stream, 0u, 5u).status().code == ErrorCode::InvalidArgument);
+        CHECK(spool.export_checkpoint_raw(dummy_stream, 0u, 0u).status().code == ErrorCode::NotFound);
+
+        auto raw_live = spool.export_seq_state_raw(0u);
+        REQUIRE(raw_live.ok());
+        CHECK(raw_live.value().size() == spool.layout().seq_state_bytes);
+        auto raw_live_s = spool.export_seq_state_raw(dummy_stream, 0u);
+        REQUIRE(raw_live_s.ok());
+        CHECK(raw_live_s.value() == raw_live.value());
+
+        REQUIRE(spool.save_checkpoint_async(dummy_stream, 0u, 0u).ok());
+        spool.layer_conv_state(0u, 0u)[0] = 999.0f;
+        auto raw_ckpt = spool.export_checkpoint_raw(0u, 0u);
+        REQUIRE(raw_ckpt.ok());
+        CHECK(raw_ckpt.value() == raw_live.value());
+        auto raw_ckpt_s = spool.export_checkpoint_raw(dummy_stream, 0u, 0u);
+        REQUIRE(raw_ckpt_s.ok());
+        CHECK(raw_ckpt_s.value() == raw_live.value());
+
+        // VALREC01 wrap & unwrap round-trip + error branches
+        RecurrentStatePool uninit_wrap{};
+        CHECK(uninit_wrap.wrap_raw_state_to_valrec(raw_live.value()).status().code == ErrorCode::InvalidArgument);
+        CHECK(uninit_wrap.unwrap_valrec_to_raw(blob).status().code == ErrorCode::InvalidArgument);
+        std::vector<uint8_t> bad_raw(4u, 0u);
+        CHECK(spool.wrap_raw_state_to_valrec(bad_raw).status().code == ErrorCode::InvalidArgument);
+        auto wrapped = spool.wrap_raw_state_to_valrec(raw_live.value());
+        REQUIRE(wrapped.ok());
+        auto unwrapped = spool.unwrap_valrec_to_raw(wrapped.value());
+        REQUIRE(unwrapped.ok());
+        CHECK(unwrapped.value() == raw_live.value());
+
+        // Import raw (both overloads) + size mismatch & invalid seq errors
+        CHECK(spool.import_seq_state_raw(9u, raw_live.value()).code == ErrorCode::InvalidArgument);
+        CHECK(spool.import_seq_state_raw(0u, bad_raw).code == ErrorCode::InvalidArgument);
+        REQUIRE(spool.reset_seq(0u).ok());
+        REQUIRE(spool.import_seq_state_raw(0u, raw_live.value()).ok());
+        CHECK(spool.layer_conv_state(0u, 0u)[0] == 11.25f);
+        CHECK(spool.layer_ssm_state(0u, 1u)[0] == -33.5f);
+        REQUIRE(spool.reset_seq(0u).ok());
+        REQUIRE(spool.import_seq_state_raw(dummy_stream, 0u, raw_live.value()).ok());
+        CHECK(spool.layer_conv_state(0u, 0u)[0] == 11.25f);
+
+        // Split K-tail commit with clear_spec_tail=false -> save_checkpoint -> clear_spec_tail=true
+        auto sfx0 = make_tiny_fixture(0x5151u);
+        auto sfx1 = make_tiny_fixture(0x6262u);
+        auto sfx0_mid = sfx0;
+        auto sfx0_end = sfx0;
+        REQUIRE(spool.register_layer_params(0u, {sfx0.conv_w.data(), sfx0.conv_bias.data(), sfx0.A.data(), sfx0.dt_bias.data()}).ok());
+        REQUIRE(spool.register_layer_params(1u, {sfx1.conv_w.data(), sfx1.conv_bias.data(), sfx1.A.data(), sfx1.dt_bias.data()}).ok());
+        std::copy(sfx0.conv_state.begin(), sfx0.conv_state.end(), spool.layer_conv_state(0u, 0u));
+        std::copy(sfx0.ssm_state.begin(), sfx0.ssm_state.end(), spool.layer_ssm_state(0u, 0u));
+        std::copy(sfx1.conv_state.begin(), sfx1.conv_state.end(), spool.layer_conv_state(0u, 1u));
+        std::copy(sfx1.ssm_state.begin(), sfx1.ssm_state.end(), spool.layer_ssm_state(0u, 1u));
+
+        const auto sp0 = make_proj_f16(cfg, 4u, 0x7171u);
+        const auto sp1 = make_proj_f16(cfg, 4u, 0x8282u);
+        std::vector<uint16_t> sy_tmp(4u * cfg.d_inner());
+        const std::array<int32_t, 4> s_chain = {-1, 0, 1, 2};
+        REQUIRE(mamba2_reference_cpu(
+                    cfg, sp0, sfx0.conv_w, sfx0.conv_bias, sfx0.A, sfx0.D, sfx0.dt_bias, sfx0.norm_w,
+                    std::span<float>(spool.layer_conv_state(0u, 0u), static_cast<size_t>(cfg.conv_state_elems())),
+                    std::span<float>(spool.layer_ssm_state(0u, 0u), static_cast<size_t>(cfg.ssm_state_elems())),
+                    sy_tmp, 4u, s_chain, false,
+                    std::span<uint16_t>(spool.layer_spec_tail_conv_f16(0u), 4u * cfg.conv_dim()),
+                    std::span<uint16_t>(spool.layer_spec_tail_dt_f16(0u), 4u * cfg.n_heads)).ok());
+        REQUIRE(mamba2_reference_cpu(
+                    cfg, sp1, sfx1.conv_w, sfx1.conv_bias, sfx1.A, sfx1.D, sfx1.dt_bias, sfx1.norm_w,
+                    std::span<float>(spool.layer_conv_state(0u, 1u), static_cast<size_t>(cfg.conv_state_elems())),
+                    std::span<float>(spool.layer_ssm_state(0u, 1u), static_cast<size_t>(cfg.ssm_state_elems())),
+                    sy_tmp, 4u, s_chain, false,
+                    std::span<uint16_t>(spool.layer_spec_tail_conv_f16(1u), 4u * cfg.conv_dim()),
+                    std::span<uint16_t>(spool.layer_spec_tail_dt_f16(1u), 4u * cfg.n_heads)).ok());
+        REQUIRE(spool.mark_spec_tail_recorded(0u, 0u, 4u).ok());
+        REQUIRE(spool.mark_spec_tail_recorded(0u, 1u, 4u).ok());
+
+        const std::array<int32_t, 2> part_a = {0, 1};
+        const std::array<int32_t, 2> part_b = {2, 3};
+        REQUIRE(spool.commit_accepted_async(dummy_stream, 0u, part_a, nullptr, 0u, /*clear_spec_tail=*/false).ok());
+        CHECK(spool.spec_tail_recorded_nodes(0u, 0u) == 4u); // preserved for second half!
+        REQUIRE(spool.save_checkpoint_async(dummy_stream, 0u, 0u).ok());
+        REQUIRE(spool.commit_accepted_async(dummy_stream, 0u, part_b, nullptr, 0u, /*clear_spec_tail=*/true).ok());
+        CHECK(spool.spec_tail_recorded_nodes(0u, 0u) == 0u); // cleared after second half!
+
+        REQUIRE(mamba2_reference_cpu(
+                    cfg, std::span<const uint16_t>(sp0).subspan(0, 2u * cfg.proj_dim()),
+                    sfx0_mid.conv_w, sfx0_mid.conv_bias, sfx0_mid.A, sfx0_mid.D, sfx0_mid.dt_bias,
+                    sfx0_mid.norm_w, sfx0_mid.conv_state, sfx0_mid.ssm_state,
+                    std::span<uint16_t>(sy_tmp).subspan(0, 2u * cfg.d_inner()), 2u).ok());
+        REQUIRE(mamba2_reference_cpu(
+                    cfg, sp0, sfx0_end.conv_w, sfx0_end.conv_bias, sfx0_end.A, sfx0_end.D, sfx0_end.dt_bias,
+                    sfx0_end.norm_w, sfx0_end.conv_state, sfx0_end.ssm_state, sy_tmp, 4u).ok());
+        CHECK(max_abs_diff_f32_cpu(
+                  std::span<const float>(spool.layer_ssm_state(0u, 0u), sfx0_end.ssm_state.size()),
+                  sfx0_end.ssm_state) <= 1e-5f);
+        REQUIRE(spool.rollback_to_async(dummy_stream, 0u, 0u).ok());
+        CHECK(max_abs_diff_f32_cpu(
+                  std::span<const float>(spool.layer_ssm_state(0u, 0u), sfx0_mid.ssm_state.size()),
+                  sfx0_mid.ssm_state) <= 1e-5f);
+    }
 }
 
 TEST_CASE("WP2.1 RecurrentBlock validation, scratch planners, and host guard paths") {

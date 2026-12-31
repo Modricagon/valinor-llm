@@ -511,6 +511,10 @@ core::Result<InferenceRequest> parse_openai_chat_request(
     req.chat_input.reasoning_mode        = defaults.reasoning;
     req.chat_input.reasoning_preserve    = defaults.reasoning_preserve;
     req.chat_input.reasoning_effort      = body.value("reasoning_effort", defaults.reasoning_effort);
+    if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string() &&
+        !body["reasoning_effort"].get_ref<const std::string&>().empty()) {
+        req.has_explicit_reasoning_effort = true;
+    }
     if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean()) {
         req.chat_input.reasoning_mode = body["enable_thinking"].get<bool>() ? "on" : "off";
     }
@@ -876,6 +880,9 @@ core::Result<InferenceRequest> parse_openai_responses_request(
     if (body.contains("reasoning") && body["reasoning"].is_object()) {
         if (body["reasoning"].contains("effort") && body["reasoning"]["effort"].is_string()) {
             req.chat_input.reasoning_effort = body["reasoning"]["effort"].get<std::string>();
+            if (!req.chat_input.reasoning_effort.empty()) {
+                req.has_explicit_reasoning_effort = true;
+            }
         }
     }
     if (body.contains("tools") && body["tools"].is_array()) {
