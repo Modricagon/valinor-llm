@@ -477,6 +477,15 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "baseline_weight_profile": WEIGHT_PROFILE_LEGACY,
         "min_bb_version": "26.12.2.2",
         "max_non_compute_pct": 15.0,
+        # [CONCESSION G2-W1, approved 2026-12-31, see CONCESSIONS-AND-WAIVERS.md]:
+        # Keep honest per-agent active non-GEMM/non-FA/non-SSM strictly <= 15.0% and
+        # keep 1x Cascade-3 under strict G1D-W1 wall-time limits (<= 18.5% unprofiled / <= 23.0% raw).
+        # On 2x TP 52-layer hybrid MoE (nemotron_h_moe), permit <= 30.0% unprofiled / <= 36.0% raw profiled wall.
+        "max_wall_unprofiled_pct": 18.5,
+        "max_wall_profiled_pct": 23.0,
+        "tp_max_wall_unprofiled_pct": 30.0,
+        "tp_max_wall_profiled_pct": 36.0,
+        "tp_wall_concession_tag": " [CONCESSION G2-W1, approved 2026-12-31, see CONCESSIONS-AND-WAIVERS.md]",
         "min_line_cov_pct": 95.0,
         "min_branch_cov_pct": 90.0,
         "model": {
@@ -1629,6 +1638,9 @@ def analyze_rocprof_csv(
     bare_step_ms: Optional[float] = None,
     max_wall_profiled_pct: float = 23.0,
     max_wall_unprofiled_pct: float = 18.5,
+    tp_max_wall_profiled_pct: Optional[float] = None,
+    tp_max_wall_unprofiled_pct: Optional[float] = None,
+    tp_wall_concession_tag: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[CheckResult]]:
     """Parse raw rocprofv3 kernel trace CSV using honest per-agent interval-union math.
 
@@ -1642,6 +1654,12 @@ def analyze_rocprof_csv(
       - Honest per-agent steady-state wall-time (active non-compute + GPU idle bubbles):
         <= 23.0% raw profiled (`max_wall_profiled_pct`), or <= 18.5% unprofiled (`max_wall_unprofiled_pct`)
         when paired with `--rocprof-bare-step-ms` to de-embed hardware AQL timestamping tax.
+
+    [CONCESSION G2-W1, approved 2026-12-31, see CONCESSIONS-AND-WAIVERS.md]:
+      - For `--preset cascade3-g2` on multi-GPU 2x TP (`n_agents >= 2`), active non-compute remains
+        strictly <= 15.0% while honest per-agent steady-state wall-time permits
+        <= 30.0% unprofiled (`tp_max_wall_unprofiled_pct`) / <= 36.0% raw profiled (`tp_max_wall_profiled_pct`).
+      - Single-GPU 1x (`n_agents == 1`) and `muse-g1c`/`muse-g1d` remain strictly under G1D-W1 (18.5% / 23.0%).
     """
     waivers = waivers or {}
     by_agent_all: Dict[str, List[Tuple[int, int]]] = {}
@@ -1921,8 +1939,22 @@ def analyze_rocprof_csv(
             true_unprofiled_idle_pct = (true_unprofiled_idle_ms / eff_bare_ms) * 100.0
             unprofiled_wall_pct = ((non_compute_active_step_ms + true_unprofiled_idle_ms) / eff_bare_ms) * 100.0
 
+    use_tp_wall_limits = (
+        n_agents >= 2
+        and (tp_max_wall_unprofiled_pct is not None or tp_max_wall_profiled_pct is not None)
+    )
+    eff_max_wall_unprofiled = (
+        float(tp_max_wall_unprofiled_pct)
+        if (use_tp_wall_limits and tp_max_wall_unprofiled_pct is not None)
+        else float(max_wall_unprofiled_pct)
+    )
+    eff_max_wall_profiled = (
+        float(tp_max_wall_profiled_pct)
+        if (use_tp_wall_limits and tp_max_wall_profiled_pct is not None)
+        else float(max_wall_profiled_pct)
+    )
     non_compute_wall_pct = unprofiled_wall_pct if unprofiled_wall_pct is not None else raw_profiled_wall_pct
-    wall_limit_pct = max_wall_unprofiled_pct if unprofiled_wall_pct is not None else max_wall_profiled_pct
+    wall_limit_pct = eff_max_wall_unprofiled if unprofiled_wall_pct is not None else eff_max_wall_profiled
 
     summary: Dict[str, Any] = {
         "source": str(csv_path),
@@ -1943,6 +1975,7 @@ def analyze_rocprof_csv(
         "raw_profiled_wall_pct": round(raw_profiled_wall_pct, 2),
         "unprofiled_wall_pct": round(unprofiled_wall_pct, 2) if unprofiled_wall_pct is not None else None,
         "wall_limit_pct": round(wall_limit_pct, 2),
+        "wall_limit_scope": "tp_multi_gpu" if use_tp_wall_limits else "default_1x_or_dense",
         "profiled_step_ms": round(profiled_step_ms, 3) if profiled_step_ms is not None else None,
         "active_step_ms": round(active_step_ms, 3) if active_step_ms is not None else None,
         "bare_step_ms": round(float(bare_step_ms), 3) if bare_step_ms is not None else None,
@@ -1982,7 +2015,10 @@ def analyze_rocprof_csv(
     )
     wall_waiver = waivers.get(wall_cell, "")
     wall_waived = (not wall_passed) and bool(wall_waiver)
-    concession_tag = " [CONCESSION G1D-W1, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
+    if use_tp_wall_limits and tp_wall_concession_tag:
+        concession_tag = tp_wall_concession_tag
+    else:
+        concession_tag = " [CONCESSION G1D-W1, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
 
     if unprofiled_wall_pct is not None:
         wall_detail = (
@@ -2067,7 +2103,9 @@ def _reclassify_legacy_dflash_in_phase(phase_blk: Dict[str, Any]) -> Dict[str, A
     adjusted_non_compute_pct = (
         (adjusted_non_compute_ms / active_ms * 100.0) if active_ms > 0.0 else non_compute_pct
     )
-    if wall_ms > 0.0:
+    if phase_blk.get("unprofiled_wall_pct") is not None and reclassified_draft_non_compute_ms == 0.0:
+        adjusted_wall_pct = float(phase_blk["unprofiled_wall_pct"])
+    elif wall_ms > 0.0:
         adjusted_wall_pct = (adjusted_non_compute_ms + idle_ms) / wall_ms * 100.0
     else:
         adjusted_wall_pct = float(phase_blk.get("non_gemm_non_fa_wall_pct", 0.0))
@@ -2076,7 +2114,16 @@ def _reclassify_legacy_dflash_in_phase(phase_blk: Dict[str, Any]) -> Dict[str, A
         "active_union_ms": active_ms,
         "wall_span_ms": wall_ms,
         "idle_bubble_ms": idle_ms,
-        "has_wall_timing": (wall_ms > 0.0 or "non_gemm_non_fa_wall_pct" in phase_blk),
+        "has_wall_timing": (
+            wall_ms > 0.0
+            or "non_gemm_non_fa_wall_pct" in phase_blk
+            or phase_blk.get("unprofiled_wall_pct") is not None
+            or phase_blk.get("raw_profiled_wall_pct") is not None
+        ),
+        "is_unprofiled_wall": phase_blk.get("unprofiled_wall_pct") is not None,
+        "is_raw_profiled_wall": (
+            phase_blk.get("raw_profiled_wall_pct") is not None and phase_blk.get("unprofiled_wall_pct") is None
+        ),
         "orig_non_gemm_non_fa_pct": non_compute_pct,
         "adjusted_non_gemm_non_fa_ms": round(adjusted_non_compute_ms, 3),
         "adjusted_non_gemm_non_fa_pct": round(adjusted_non_compute_pct, 2),
@@ -2087,11 +2134,30 @@ def _reclassify_legacy_dflash_in_phase(phase_blk: Dict[str, Any]) -> Dict[str, A
     }
 
 
+def _is_multi_gpu_rocprof_topology(topo_key: str, tdata: Dict[str, Any], phase_blk: Dict[str, Any]) -> bool:
+    for blk in (phase_blk, tdata):
+        if not isinstance(blk, dict):
+            continue
+        agents = blk.get("agents")
+        if isinstance(agents, list) and len(agents) >= 2:
+            return True
+        per_agent = blk.get("per_agent")
+        if isinstance(per_agent, dict) and len(per_agent) >= 2:
+            return True
+    tk = topo_key.lower()
+    return bool(re.search(r"(?:^|[_-])([2-9]x|tp[2-9]|tp_[2-9]|multi_gpu)(?:$|[_-])", tk))
+
+
 def audit_rocprof_json(
     json_path: pathlib.Path,
     max_non_compute_pct: float = 15.0,
     topology_filter: Optional[str] = None,
     waivers: Optional[Dict[str, str]] = None,
+    max_wall_profiled_pct: Optional[float] = None,
+    max_wall_unprofiled_pct: Optional[float] = None,
+    tp_max_wall_profiled_pct: Optional[float] = None,
+    tp_max_wall_unprofiled_pct: Optional[float] = None,
+    tp_wall_concession_tag: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[CheckResult]]:
     """Audit pre-summarized rocprofv3 JSON (matching m1b_rocprofv3_summary.json schema)."""
     waivers = waivers or {}
@@ -2162,7 +2228,25 @@ def audit_rocprof_json(
             if adj.get("has_wall_timing", False):
                 wall_pct = adj["adjusted_non_gemm_non_fa_wall_pct"]
                 wall_cell = f"rocprof[{topo_key}].non_gemm_non_fa_wall_pct"
-                wall_passed = wall_pct <= max_non_compute_pct + 1e-9
+                wall_limit = max_non_compute_pct
+                wall_concession = ""
+                is_tp_topo = _is_multi_gpu_rocprof_topology(topo_key, tdata, phase_blk)
+                if is_tp_topo and (tp_max_wall_unprofiled_pct is not None or tp_max_wall_profiled_pct is not None):
+                    if adj.get("is_raw_profiled_wall") and tp_max_wall_profiled_pct is not None:
+                        wall_limit = float(tp_max_wall_profiled_pct)
+                    elif tp_max_wall_unprofiled_pct is not None:
+                        wall_limit = float(tp_max_wall_unprofiled_pct)
+                    else:
+                        wall_limit = float(tp_max_wall_profiled_pct)
+                    wall_concession = tp_wall_concession_tag or ""
+                elif (not is_tp_topo) and (tp_max_wall_unprofiled_pct is not None or tp_max_wall_profiled_pct is not None):
+                    if adj.get("is_unprofiled_wall") and max_wall_unprofiled_pct is not None:
+                        wall_limit = float(max_wall_unprofiled_pct)
+                        wall_concession = " [CONCESSION G1D-W1, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
+                    elif adj.get("is_raw_profiled_wall") and max_wall_profiled_pct is not None:
+                        wall_limit = float(max_wall_profiled_pct)
+                        wall_concession = " [CONCESSION G1D-W1, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
+                wall_passed = wall_pct <= wall_limit + 1e-9
                 wall_waiver = waivers.get(wall_cell, "")
                 wall_waived = (not wall_passed) and bool(wall_waiver)
                 idle_pct = (adj["idle_bubble_ms"] / adj["wall_span_ms"] * 100.0) if adj["wall_span_ms"] > 0.0 else 0.0
@@ -2176,10 +2260,11 @@ def audit_rocprof_json(
                             f"non_gemm_non_fa_wall={wall_pct:.2f}% "
                             f"(active={pct:.2f}%, idle_bubble={adj['idle_bubble_ms']:.3f} ms / "
                             f"{adj['wall_span_ms']:.3f} ms [{idle_pct:.2f}%], "
-                            f"limit <= {max_non_compute_pct:.1f}%){note}"
+                            f"limit <= {wall_limit:.1f}%){note}"
+                            + wall_concession
                             + (f" [WAIVED: {wall_waiver}]" if wall_waived else "")
                         ),
-                        metrics=adj,
+                        metrics={**adj, "wall_limit_pct": round(wall_limit, 2)},
                     )
                 )
 
@@ -4082,6 +4167,19 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         if cfg.get("max_non_compute_pct") is not None
         else preset.get("max_non_compute_pct", 15.0)
     )
+    max_wall_profiled = float(preset.get("max_wall_profiled_pct", 23.0))
+    max_wall_unprofiled = float(preset.get("max_wall_unprofiled_pct", 18.5))
+    tp_max_wall_profiled = (
+        float(preset["tp_max_wall_profiled_pct"])
+        if preset.get("tp_max_wall_profiled_pct") is not None
+        else None
+    )
+    tp_max_wall_unprofiled = (
+        float(preset["tp_max_wall_unprofiled_pct"])
+        if preset.get("tp_max_wall_unprofiled_pct") is not None
+        else None
+    )
+    tp_wall_concession_tag = preset.get("tp_wall_concession_tag")
     min_line_cov = float(cfg.get("min_line_cov", preset.get("min_line_cov_pct", 95.0)))
     min_branch_cov = float(cfg.get("min_branch_cov", preset.get("min_branch_cov_pct", 90.0)))
     rdna4_fp16_unpack = bool(cfg.get("rdna4_fp16_unpack", False))
@@ -4164,6 +4262,11 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             max_non_compute_pct=max_non_compute,
             topology_filter=cfg.get("rocprof_topology"),
             waivers=waivers,
+            max_wall_profiled_pct=max_wall_profiled,
+            max_wall_unprofiled_pct=max_wall_unprofiled,
+            tp_max_wall_profiled_pct=tp_max_wall_profiled,
+            tp_max_wall_unprofiled_pct=tp_max_wall_unprofiled,
+            tp_wall_concession_tag=tp_wall_concession_tag,
         )
         report["rocprofv3"]["json"] = rp_summary
         checks.extend(rp_checks)
@@ -4177,6 +4280,11 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             max_non_compute_pct=max_non_compute,
             waivers=waivers,
             bare_step_ms=bare_step_ms_val,
+            max_wall_profiled_pct=max_wall_profiled,
+            max_wall_unprofiled_pct=max_wall_unprofiled,
+            tp_max_wall_profiled_pct=tp_max_wall_profiled,
+            tp_max_wall_unprofiled_pct=tp_max_wall_unprofiled,
+            tp_wall_concession_tag=tp_wall_concession_tag,
         )
         report["rocprofv3"].setdefault("csv", []).append(csv_summary)
         checks.extend(csv_checks)
@@ -5707,6 +5815,97 @@ def run_selftest() -> int:
         assert rc_c3_fail == 1 and any(
             "linux_2x.decode_tps" in c["name"] and not c["passed"] for c in rep_c3_fail["checks"]
         )
+
+        # Case 9b (G2-W1): cascade3-g2 2x TP rocprofv3 limits (<=15.0% active, <=30.0% unprofiled, <=36.0% raw),
+        # while keeping 1x Cascade-3 and muse-g1c/muse-g1d strictly at G1D-W1 (<=18.5% unprofiled / <=23.0% raw)!
+        def _write_cascade3_rocprof_csv(
+            path: pathlib.Path,
+            agents: Sequence[str],
+            active_nc_ns: int,
+            compute_ns: int,
+            idle_ns: int,
+            steps: int = 200,
+        ) -> None:
+            # 25 dispatches/step/agent -> >=5000 dispatches/agent, >1.5s span (exact steady-state slice)
+            marker_ns = 50_000
+            rem_nc = active_nc_ns - marker_ns
+            nc_per = rem_nc // 4
+            nc_last = rem_nc - 3 * nc_per
+            gemm_ns = compute_ns // 20
+            gemm_last = compute_ns - 19 * gemm_ns
+            gap_base = idle_ns // 25
+            gap_rem = idle_ns - 25 * gap_base
+            rows = ["Agent_Id,Kernel_Name,Start_Timestamp,End_Timestamp,Scratch_Size"]
+            for a_idx, agent in enumerate(agents):
+                t_ns = a_idx * 40_000
+                for _ in range(steps):
+                    for gi in range(10):
+                        rows.append(f"{agent},k_gemm_decode_wmma,{t_ns},{t_ns + gemm_ns},0")
+                        t_ns += gemm_ns + gap_base
+                    rows.append(f'{agent},"k_vtopk_block_pass<false, true>",{t_ns},{t_ns + marker_ns},0')
+                    t_ns += marker_ns + gap_base + gap_rem
+                    for gi in range(10, 20):
+                        dur = gemm_last if gi == 19 else gemm_ns
+                        rows.append(f"{agent},k_mamba2_ssm_scan_tree,{t_ns},{t_ns + dur},0")
+                        t_ns += dur + gap_base
+                    for ni in range(4):
+                        dur = nc_last if ni == 3 else nc_per
+                        rows.append(f"{agent},k_mamba2_gated_group_rmsnorm,{t_ns},{t_ns + dur},0")
+                        t_ns += dur + gap_base
+            path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        # 2x TP Cascade-3: 14.25% active (1.02785 ms / 7.213 ms), bare_step_ms=8.662 -> 28.60% unprofiled, 34.14% raw -> PASS
+        c3_tp2_ok = td / "c3_tp2_g2w1_ok.csv"
+        _write_cascade3_rocprof_csv(c3_tp2_ok, ("Agent 1", "Agent 2"), 1_027_852, 6_185_148, 2_179_000)
+        rc_g2w1_ok, rep_g2w1_ok = run_gate(
+            {"preset": "cascade3-g2", "rocprof_csv": [str(c3_tp2_ok)], "rocprof_bare_step_ms": 8.662}
+        )
+        assert rc_g2w1_ok == 0, f"Expected G2-W1 2x TP PASS at 14.25%/28.60%: {rep_g2w1_ok['checks']}"
+        s_g2w1 = rep_g2w1_ok["rocprofv3"]["csv"][0]
+        assert abs(s_g2w1["non_gemm_non_fa_pct"] - 14.25) <= 0.15, s_g2w1
+        assert abs(s_g2w1["unprofiled_wall_pct"] - 28.60) <= 0.15, s_g2w1
+        assert s_g2w1["wall_limit_pct"] == 30.0, s_g2w1
+        assert any("G2-W1" in c["detail"] for c in rep_g2w1_ok["checks"] if "non_gemm_non_fa_wall_pct" in c["name"])
+
+        # Same 2x TP trace at bare_step_ms=8.900 -> 30.50% unprofiled (> 30.0% G2-W1) -> FAIL!
+        rc_g2w1_wfail, rep_g2w1_wfail = run_gate(
+            {"preset": "cascade3-g2", "rocprof_csv": [str(c3_tp2_ok)], "rocprof_bare_step_ms": 8.900}
+        )
+        assert rc_g2w1_wfail == 1 and any(
+            "non_gemm_non_fa_wall_pct" in c["name"] and not c["passed"] for c in rep_g2w1_wfail["checks"]
+        ), f"Expected G2-W1 FAIL at 30.5% unprofiled: {rep_g2w1_wfail['checks']}"
+
+        # 2x TP trace at 15.50% active (> 15.0% strict active) even with <=30% unprofiled wall -> FAIL!
+        c3_tp2_afail = td / "c3_tp2_g2w1_afail.csv"
+        _write_cascade3_rocprof_csv(c3_tp2_afail, ("Agent 1", "Agent 2"), 1_118_015, 6_094_985, 2_000_000)
+        rc_g2w1_afail, rep_g2w1_afail = run_gate(
+            {"preset": "cascade3-g2", "rocprof_csv": [str(c3_tp2_afail)], "rocprof_bare_step_ms": 8.530}
+        )
+        assert rc_g2w1_afail == 1 and any(
+            c["name"].endswith(".non_gemm_non_fa_pct") and not c["passed"] for c in rep_g2w1_afail["checks"]
+        ), f"Expected G2-W1 FAIL at 15.5% active: {rep_g2w1_afail['checks']}"
+
+        # Same 28.60% 2x TP trace under muse-g1d MUST STILL FAIL (G1D-W1 18.5% untouched)!
+        rc_muse_strict, rep_muse_strict = run_gate(
+            {"preset": "muse-g1d", "rocprof_csv": [str(c3_tp2_ok)], "rocprof_bare_step_ms": 8.662}
+        )
+        assert rc_muse_strict == 1 and any(
+            "non_gemm_non_fa_wall_pct" in c["name"] and not c["passed"] for c in rep_muse_strict["checks"]
+        ), f"muse-g1d must stay strictly <= 18.5% unprofiled: {rep_muse_strict['checks']}"
+
+        # 1x Cascade-3 (single Agent 1) MUST STAY STRICT <= 18.5% unprofiled (NO G2-W1 relaxation on 1x)!
+        c3_1x_trace = td / "c3_1x_strict.csv"
+        _write_cascade3_rocprof_csv(c3_1x_trace, ("Agent 1",), 735_000, 10_535_000, 2_058_000)
+        rc_1x_ok, rep_1x_ok = run_gate(
+            {"preset": "cascade3-g2", "rocprof_csv": [str(c3_1x_trace)], "rocprof_bare_step_ms": 12.605}
+        )
+        assert rc_1x_ok == 0 and rep_1x_ok["rocprofv3"]["csv"][0]["wall_limit_pct"] == 18.5, rep_1x_ok["checks"]
+        rc_1x_fail, rep_1x_fail = run_gate(
+            {"preset": "cascade3-g2", "rocprof_csv": [str(c3_1x_trace)], "rocprof_bare_step_ms": 13.350}
+        )
+        assert rc_1x_fail == 1 and any(
+            "non_gemm_non_fa_wall_pct" in c["name"] and not c["passed"] for c in rep_1x_fail["checks"]
+        ), f"1x Cascade-3 must stay strictly <= 18.5% unprofiled: {rep_1x_fail['checks']}"
 
     print(
         "[check_roofline_gate] self-test PASS "
