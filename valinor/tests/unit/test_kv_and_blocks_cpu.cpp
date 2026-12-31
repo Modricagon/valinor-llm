@@ -1308,6 +1308,25 @@ TEST_CASE("WP1.6 ModelRegistry & Parity Comparison / Dump I/O (Zone 1 CPU)") {
     REQUIRE(weights.ok());
     REQUIRE(weights.value().size() == 2u);
     CHECK(weights.value()[0] == doctest::Approx(0.6));
+
+    // Multi-ref path CSV parser (--refs)
+    auto paths_single = parse_path_csv("ref_2k.json");
+    REQUIRE(paths_single.ok());
+    REQUIRE(paths_single.value().size() == 1u);
+    CHECK(paths_single.value()[0] == std::filesystem::path("ref_2k.json"));
+
+    auto paths_multi = parse_path_csv(" C:/tmp/ref_2k.json , /dev/shm/ref_8k.json,\tref_32k.vpar ");
+    REQUIRE(paths_multi.ok());
+    REQUIRE(paths_multi.value().size() == 3u);
+    CHECK(paths_multi.value()[0] == std::filesystem::path("C:/tmp/ref_2k.json"));
+    CHECK(paths_multi.value()[1] == std::filesystem::path("/dev/shm/ref_8k.json"));
+    CHECK(paths_multi.value()[2] == std::filesystem::path("ref_32k.vpar"));
+
+    CHECK_FALSE(parse_path_csv("").ok());
+    CHECK_FALSE(parse_path_csv("   ").ok());
+    CHECK_FALSE(parse_path_csv("a.json,,b.json").ok());
+    CHECK_FALSE(parse_path_csv("a.json,").ok());
+    CHECK_FALSE(parse_path_csv(",b.json").ok());
     CHECK(weights.value()[1] == doctest::Approx(0.4));
     CHECK_FALSE(parse_double_csv("").ok());
     CHECK_FALSE(parse_double_csv("0.5,,0.5").ok());

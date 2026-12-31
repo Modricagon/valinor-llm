@@ -647,6 +647,29 @@ TEST_CASE("WP1.6 valinor-engine CLI Round-Trip: --valinor-auto-dry-run & --parit
                                            " --dense-stream-decode mapped" +
                                            " --parity-check --require-logits --ref-file " + quote_arg(dump_path);
         CHECK(run_cli_cmd(cmd_par_mapped) == 0);
+
+        // Rule #2: Multi-ref single-load batch parity mode (--refs p1,p2)
+        const auto dump_path2 = dir / "toy_muse_cli_ref2.json";
+        const std::string cmd_dump2 = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
+                                      " --prompt-ids 5,6,7,8,9,10,11,12 --max-tokens 6 --dump-ref " + quote_arg(dump_path2);
+        REQUIRE(run_cli_cmd(cmd_dump2) == 0);
+        REQUIRE(std::filesystem::exists(dump_path2));
+
+        const std::string refs_csv = dump_path.string() + "," + dump_path2.string();
+        const std::string cmd_batch_ok = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
+                                         " --no-graphs --parity-check --require-logits --refs " + quote_arg(refs_csv);
+        CHECK(run_cli_cmd(cmd_batch_ok) == 0);
+
+        // Verify batch parity fails loudly when one ref in --refs has corrupted tokens
+        auto bad_ref = load_parity_dump(dump_path2);
+        REQUIRE(bad_ref.ok());
+        bad_ref.value().generated_tokens[0] = (bad_ref.value().generated_tokens[0] + 1) % 512;
+        const auto bad_dump_path = dir / "toy_muse_cli_ref_bad.json";
+        REQUIRE(save_parity_dump(bad_dump_path, bad_ref.value()).ok());
+        const std::string bad_refs_csv = dump_path.string() + "," + bad_dump_path.string();
+        const std::string cmd_batch_fail = quote_arg(cli_bin) + " -m " + quote_arg(gguf_path) +
+                                           " --parity-check --refs " + quote_arg(bad_refs_csv);
+        CHECK(run_cli_cmd(cmd_batch_fail) != 0);
     }
 }
 #endif

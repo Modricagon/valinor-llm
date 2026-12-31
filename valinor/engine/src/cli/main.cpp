@@ -171,11 +171,11 @@ struct CliOptions {
     double                  calibrated_read_gbps   = 0.0;
 
     // Parity verification flags
-    bool                  parity_check      = false;
-    std::filesystem::path ref_file;
-    std::string           ref_server_url;
-    std::filesystem::path dump_ref_file;
-    engine::ParityThresholds thresholds{};
+    bool                               parity_check = false;
+    std::vector<std::filesystem::path> ref_files;
+    std::string                        ref_server_url;
+    std::filesystem::path              dump_ref_file;
+    engine::ParityThresholds           thresholds{};
 };
 
 void print_usage() {
@@ -240,7 +240,8 @@ void print_usage() {
         << "  --loop-kv-mode <mode>      shared | per_iter (default: shared)\n"
         << "  --dump-ref <path>          Run greedy decode and save golden parity dump (.json/.bin)\n"
         << "  --parity-check             Run greedy temp=0 parity verifier (exits 0=PASS, 1=FAIL)\n"
-        << "  --ref-file <path>          Golden parity dump file (.json or .bin)\n"
+        << "  --ref-file <path>          Golden parity dump file (.json or .bin; repeatable)\n"
+        << "  --refs <p1,p2,...>         Comma-separated golden parity dumps (single model load batch mode)\n"
         << "  --ref-server <url>         External OpenAI/completion reference server URL\n"
         << "  --max-logit-diff <f>       Max allowed absolute logit difference (default: 0.05)\n"
         << "  --min-cosine <f>           Min allowed logit cosine similarity (default: 0.999)\n"
@@ -567,7 +568,18 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
         } else if (arg == "--ref-file") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            opts.ref_file = std::filesystem::path(*v);
+            opts.ref_files.emplace_back(*v);
+        } else if (arg == "--refs") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto parsed = engine::parse_path_csv(*v);
+            if (!parsed.ok()) {
+                err = "invalid --refs list: " + parsed.status().message;
+                return false;
+            }
+            for (auto& p : parsed.value()) {
+                opts.ref_files.push_back(std::move(p));
+            }
         } else if (arg == "--ref-server") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -1002,7 +1014,8 @@ core::Result<engine::ParitySample> run_generation(
     uint32_t max_tokens,
     const engine::SamplingConfig& sampling,
     bool capture_logits,
-    bool use_muse_high_level) {
+    bool use_muse_high_level,
+    bool use_prefix_cache = true) {
     engine::ParitySample out{};
     out.model_name = runner.spec().model_name;
     out.prompt_tokens.assign(prompt_ids.begin(), prompt_ids.end());
@@ -1015,7 +1028,7 @@ core::Result<engine::ParitySample> run_generation(
             gopts.prompt_tokens    = prompt_ids;
             gopts.max_tokens       = max_tokens;
             gopts.sampling.base    = sampling;
-            gopts.use_prefix_cache = true;
+            gopts.use_prefix_cache = use_prefix_cache;
             gopts.stop_on_eos      = (muse->grammar_matcher() != nullptr);
             if (capture_logits) {
                 // Capture step-0 (prefill) logits on the very first emitted token before any
@@ -1049,7 +1062,7 @@ core::Result<engine::ParitySample> run_generation(
     pre_req.seq_id           = 0u;
     pre_req.tokens           = prompt_ids;
     pre_req.sampling         = sampling;
-    pre_req.use_prefix_cache = true;
+    pre_req.use_prefix_cache = use_prefix_cache;
 
     auto pre_res = runner.prefill(pre_req);
     if (!pre_res.ok()) {
@@ -1078,7 +1091,7 @@ core::Result<engine::ParitySample> run_generation(
         dec_req.seq_id           = 0u;
         dec_req.tokens           = std::span<const int32_t>(&cur_tok, 1u);
         dec_req.sampling         = dec_sampling;
-        dec_req.use_prefix_cache = true;
+        dec_req.use_prefix_cache = use_prefix_cache;
 
         auto dec_res = runner.decode_step(dec_req);
         if (!dec_res.ok()) {
@@ -1587,20 +1600,37 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Load optional reference dump first so we can inherit its prompt_tokens if --prompt-ids omitted
-    std::optional<engine::ParitySample> ref_sample;
-    if (opts.parity_check && !opts.ref_file.empty()) {
-        auto r = engine::load_parity_dump(opts.ref_file);
-        if (!r.ok()) {
-            std::cerr << "[valinor-engine] failed to load --ref-file: " << r.status().to_string() << "\n";
-            return 1;
+    // Load optional reference dump(s) upfront (fail fast before multi-GB model load; single load for --refs batch mode)
+    struct LoadedRef {
+        std::filesystem::path path;
+        engine::ParitySample  sample;
+    };
+    std::vector<LoadedRef> ref_samples;
+    uint32_t               max_ref_needed_ctx = 0u;
+    if (opts.parity_check && !opts.ref_files.empty()) {
+        ref_samples.reserve(opts.ref_files.size());
+        for (const auto& rf : opts.ref_files) {
+            auto r = engine::load_parity_dump(rf);
+            if (!r.ok()) {
+                std::cerr << "[valinor-engine] failed to load ref '" << rf.string()
+                          << "': " << r.status().to_string() << "\n";
+                return 1;
+            }
+            const auto& s = r.value();
+            const uint32_t needed = static_cast<uint32_t>(
+                s.prompt_tokens.size() + s.generated_tokens.size() + 64u);
+            if (needed > max_ref_needed_ctx) {
+                max_ref_needed_ctx = needed;
+            }
+            ref_samples.push_back(LoadedRef{rf, std::move(r.value())});
         }
-        ref_sample = std::move(r.value());
-        if (opts.prompt_ids.empty() && !ref_sample->prompt_tokens.empty()) {
-            opts.prompt_ids = ref_sample->prompt_tokens;
-        }
-        if (!ref_sample->generated_tokens.empty()) {
-            opts.max_tokens = static_cast<uint32_t>(ref_sample->generated_tokens.size());
+        if (ref_samples.size() == 1u) {
+            if (opts.prompt_ids.empty() && !ref_samples[0].sample.prompt_tokens.empty()) {
+                opts.prompt_ids = ref_samples[0].sample.prompt_tokens;
+            }
+            if (!ref_samples[0].sample.generated_tokens.empty()) {
+                opts.max_tokens = static_cast<uint32_t>(ref_samples[0].sample.generated_tokens.size());
+            }
         }
     }
 
@@ -1631,6 +1661,9 @@ int main(int argc, char** argv) {
     engine::EngineLoadConfig lcfg{};
     lcfg.model_path               = opts.model_path;
     lcfg.max_ctx                  = opts.n_ctx.value_or(4096u);
+    if (!opts.n_ctx.has_value() && max_ref_needed_ctx > lcfg.max_ctx) {
+        lcfg.max_ctx = ((max_ref_needed_ctx + 63u) / 64u) * 64u;
+    }
     lcfg.max_prefill_chunk        = opts.n_ubatch.value_or(512u);
     lcfg.kv_k_dtype               = opts.kv_k.value_or(engine::kernels::KvDtype::F16);
     lcfg.kv_v_dtype               = opts.kv_v.value_or(engine::kernels::KvDtype::F16);
@@ -2517,6 +2550,51 @@ int main(int argc, char** argv) {
     sampling.min_p       = opts.min_p;
     sampling.rng_seed    = opts.seed;
 
+    // Multi-ref single-load batch parity mode (--refs p1,p2,... or repeated --ref-file)
+    if (opts.parity_check && ref_samples.size() > 1u) {
+        size_t passed_count = 0u;
+        for (size_t idx = 0u; idx < ref_samples.size(); ++idx) {
+            const auto& item = ref_samples[idx];
+            runner->free_seq(0u);
+            runner->clear_kv();
+            runner->clear_prefix_cache();
+            if (auto* dr = runner->drafter(); dr != nullptr) {
+                dr->reset_state();
+            }
+
+            const std::span<const int32_t> p_ids = !item.sample.prompt_tokens.empty()
+                                                       ? std::span<const int32_t>(item.sample.prompt_tokens)
+                                                       : std::span<const int32_t>(opts.prompt_ids);
+            const uint32_t n_gen = !item.sample.generated_tokens.empty()
+                                       ? static_cast<uint32_t>(item.sample.generated_tokens.size())
+                                       : opts.max_tokens;
+
+            auto gen_res = run_generation(
+                *runner, p_ids, n_gen, sampling, lcfg.capture_full_logits, want_high_level,
+                /*use_prefix_cache=*/false);
+            if (!gen_res.ok()) {
+                std::cerr << "[valinor-engine] generation failed for ref '" << item.path.string()
+                          << "': " << gen_res.status().to_string() << "\n";
+                return 1;
+            }
+            auto cmp = engine::compare_parity(item.sample, gen_res.value(), opts.thresholds);
+            if (!cmp.ok()) {
+                std::cerr << "[valinor-engine] parity comparison error for ref '" << item.path.string()
+                          << "': " << cmp.status().to_string() << "\n";
+                return 1;
+            }
+            std::cout << "[parity-check] [" << (idx + 1u) << "/" << ref_samples.size() << "] "
+                      << item.path.filename().string() << ": " << cmp.value().summary << "\n";
+            if (cmp.value().passed) {
+                ++passed_count;
+            }
+        }
+        const bool all_passed = (passed_count == ref_samples.size());
+        std::cout << "[parity-batch] " << (all_passed ? "PASS" : "FAIL")
+                  << " | passed=" << passed_count << "/" << ref_samples.size() << "\n";
+        return all_passed ? 0 : 1;
+    }
+
     auto gen_res = run_generation(
         *runner, opts.prompt_ids, opts.max_tokens, sampling, lcfg.capture_full_logits, want_high_level);
     if (!gen_res.ok()) {
@@ -2539,21 +2617,22 @@ int main(int argc, char** argv) {
     }
 
     if (opts.parity_check) {
-        if (!ref_sample.has_value()) {
-            if (!opts.ref_server_url.empty()) {
-                auto srv_res = fetch_ref_from_server(opts.ref_server_url, opts.prompt_ids, opts.max_tokens);
-                if (!srv_res.ok()) {
-                    std::cerr << "[valinor-engine] --ref-server failed: " << srv_res.status().to_string() << "\n";
-                    return 1;
-                }
-                ref_sample = std::move(srv_res.value());
-            } else {
-                std::cerr << "[valinor-engine] --parity-check requires --ref-file <path> or --ref-server <url>\n";
-                return 2;
+        std::optional<engine::ParitySample> single_ref;
+        if (!ref_samples.empty()) {
+            single_ref = std::move(ref_samples[0].sample);
+        } else if (!opts.ref_server_url.empty()) {
+            auto srv_res = fetch_ref_from_server(opts.ref_server_url, opts.prompt_ids, opts.max_tokens);
+            if (!srv_res.ok()) {
+                std::cerr << "[valinor-engine] --ref-server failed: " << srv_res.status().to_string() << "\n";
+                return 1;
             }
+            single_ref = std::move(srv_res.value());
+        } else {
+            std::cerr << "[valinor-engine] --parity-check requires --ref-file <path>, --refs <p1,p2,...>, or --ref-server <url>\n";
+            return 2;
         }
 
-        auto cmp = engine::compare_parity(*ref_sample, actual, opts.thresholds);
+        auto cmp = engine::compare_parity(*single_ref, actual, opts.thresholds);
         if (!cmp.ok()) {
             std::cerr << "[valinor-engine] parity comparison error: " << cmp.status().to_string() << "\n";
             return 1;
