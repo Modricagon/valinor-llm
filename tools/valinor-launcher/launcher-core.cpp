@@ -926,6 +926,23 @@ static std::string format_lora_scale(double scale) {
     return s;
 }
 
+// Escape a Classic llama-server CSV argument item (parsed by common/arg.cpp parse_csv_row)
+// only when it contains a comma or double-quote, leaving standard paths unmodified.
+static std::string csv_escape_classic_arg(const std::string & item) {
+    if (item.find_first_of(",\"") == std::string::npos) {
+        return item;
+    }
+    std::string out;
+    out.reserve(item.size() + 2);
+    out.push_back('"');
+    for (char ch : item) {
+        if (ch == '"') out += "\"\"";
+        else out.push_back(ch);
+    }
+    out.push_back('"');
+    return out;
+}
+
 struct ResolvedLoraCli {
     std::string id;
     std::string path;
@@ -3848,15 +3865,25 @@ LaunchSpec ValinorLauncherCore::build_launch_spec_locked(const LauncherConfig & 
         spec.args.push_back(c.mmproj_path);
     }
 
+    std::string classic_loras_csv;
+    std::string classic_loras_scaled_csv;
     for (const auto & lora : resolve_enabled_loras(c.loras)) {
         if (!lora.default_on) continue;
         if (std::fabs(lora.scale - 1.0) >= 1e-6) {
-            spec.args.push_back("--lora-scaled");
-            spec.args.push_back(lora.path + ":" + format_lora_scale(lora.scale));
+            if (!classic_loras_scaled_csv.empty()) classic_loras_scaled_csv.push_back(',');
+            classic_loras_scaled_csv += csv_escape_classic_arg(lora.path + ":" + format_lora_scale(lora.scale));
         } else {
-            spec.args.push_back("--lora");
-            spec.args.push_back(lora.path);
+            if (!classic_loras_csv.empty()) classic_loras_csv.push_back(',');
+            classic_loras_csv += csv_escape_classic_arg(lora.path);
         }
+    }
+    if (!classic_loras_csv.empty()) {
+        spec.args.push_back("--lora");
+        spec.args.push_back(std::move(classic_loras_csv));
+    }
+    if (!classic_loras_scaled_csv.empty()) {
+        spec.args.push_back("--lora-scaled");
+        spec.args.push_back(std::move(classic_loras_scaled_csv));
     }
 
     if (!c.autopilot) {

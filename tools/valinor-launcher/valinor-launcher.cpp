@@ -1930,13 +1930,15 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 lcfg_legacy.loras.empty();
 
             // Verify Native CLI emission (--lora <id>=<path>[:<scale>], --lora-default <id>, dedup, disabled skipped)
+            // Includes C7 regression: Windows drive-letter path C:\Models\lora_win.gguf with scale=0.65 (always-on)
             LauncherConfig lcli;
             lcli.model_path = "muse.gguf";
             lcli.loras = {
-                LoraEntry{ "style", "C:\\loras\\a.gguf", 1.0,  true,  true  },
-                LoraEntry{ "style", "C:\\loras\\b.gguf", 0.8,  true,  true  },
-                LoraEntry{ "",      "C:\\loras\\Style.gguf", 1.25, true, false },
-                LoraEntry{ "skip",  "C:\\loras\\off.gguf", 0.5, false, true },
+                LoraEntry{ "style",   "C:\\loras\\a.gguf",        1.0,  true,  true  },
+                LoraEntry{ "style",   "C:\\loras\\b.gguf",        0.8,  true,  true  },
+                LoraEntry{ "",        "C:\\loras\\Style.gguf",    1.25, true,  false },
+                LoraEntry{ "winlora", "C:\\Models\\lora_win.gguf", 0.65, true,  true  },
+                LoraEntry{ "skip",    "C:\\loras\\off.gguf",      0.5,  false, true  },
             };
             std::vector<std::string> largs, largs_dry;
             std::vector<std::pair<std::string, std::string>> lenv, lenv_dry;
@@ -1960,11 +1962,15 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 has_pair_fn(largs, "--lora-default", "style-2") &&
                 has_pair_fn(largs, "--lora", "style-3=C:\\loras\\Style.gguf:1.25") &&
                 !has_pair_fn(largs, "--lora-default", "style-3") &&
+                has_pair_fn(largs, "--lora", "winlora=C:\\Models\\lora_win.gguf:0.65") &&
+                has_pair_fn(largs, "--lora-default", "winlora") &&
                 !any_contains_fn(largs, "skip=") &&
                 !any_contains_fn(largs, "off.gguf") &&
                 has_pair_fn(largs_dry, "--lora", "style=C:\\loras\\a.gguf") &&
                 has_pair_fn(largs_dry, "--lora-default", "style") &&
-                has_pair_fn(largs_dry, "--lora", "style-2=C:\\loras\\b.gguf:0.8");
+                has_pair_fn(largs_dry, "--lora", "style-2=C:\\loras\\b.gguf:0.8") &&
+                has_pair_fn(largs_dry, "--lora", "winlora=C:\\Models\\lora_win.gguf:0.65") &&
+                has_pair_fn(largs_dry, "--lora-default", "winlora");
 
             // Verify HTTP /api/config + /api/cli round-trip (Classic CLI uses --lora / --lora-scaled for default_on only)
             bool http_cfg_cli_ok = false;
@@ -2015,8 +2021,127 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 (void) cli.Post("/api/config", json({ { "patch", { { "loras", json::array() } } }, { "recompute", false } }).dump(), "application/json");
             }
 
+            // C7 regression: Classic Windows drive-letter scaled LoRA (C:\Models\lora_win.gguf, scale=0.65, always-on)
+            // Verify exact CLI arg emission, CSV batching/escaping for multi-LoRA + comma paths, and real Classic parser round-trip.
+            bool win_classic_lora_ok = false;
+            {
+                auto extract_args_vec = [](const json & j) -> std::vector<std::string> {
+                    std::vector<std::string> out;
+                    if (j.contains("args") && j["args"].is_array()) {
+                        for (const auto & item : j["args"]) {
+                            if (item.is_string()) out.push_back(item.get<std::string>());
+                        }
+                    }
+                    return out;
+                };
+                auto count_flag_fn = [](const std::vector<std::string> & v, const std::string & f) -> size_t {
+                    size_t n = 0;
+                    for (const auto & s : v) if (s == f) ++n;
+                    return n;
+                };
+
+                bool single_win_ok = false;
+                bool multi_win_ok  = false;
+                bool classic_parse_ok = true;
+
+#if defined(_WIN32)
+                using VerifyScaledLoraFn = bool (*)(const char *, int, const char * const *, const float *);
+                using VerifyScaledLoraNegFn = bool (*)(void);
+                VerifyScaledLoraFn verify_scaled_fn = nullptr;
+                VerifyScaledLoraNegFn verify_neg_fn = nullptr;
+                const bool expect_classic_dll = !simulate_no_rocm && (GetModuleHandleW(L"llama-common.dll") != nullptr);
+                if (expect_classic_dll) {
+                    HMODULE h_common = GetModuleHandleW(L"llama-common.dll");
+                    verify_scaled_fn = reinterpret_cast<VerifyScaledLoraFn>(
+                        GetProcAddress(h_common, "valinor_classic_verify_scaled_lora_arg"));
+                    verify_neg_fn = reinterpret_cast<VerifyScaledLoraNegFn>(
+                        GetProcAddress(h_common, "valinor_classic_verify_scaled_lora_negative_cases"));
+                    if (!verify_scaled_fn || !verify_neg_fn) {
+                        classic_parse_ok = false;
+                    }
+                }
+#endif
+
+                // 1) Single Windows drive-letter scaled always-on LoRA
+                {
+                    json pwin = {
+                        { "patch", {
+                            { "loras", json::array({
+                                { { "id", "winlora" }, { "path", "C:\\Models\\lora_win.gguf" }, { "scale", 0.65 }, { "enabled", true }, { "default_on", true } },
+                            }) },
+                        } },
+                        { "recompute", false },
+                    };
+                    auto r_wp = cli.Post("/api/config", pwin.dump(), "application/json");
+                    auto r_wc = cli.Get("/api/cli");
+                    if (r_wp && r_wp->status == 200 && r_wc && r_wc->status == 200) {
+                        try {
+                            json wcj = json::parse(r_wc->body);
+                            const std::string wcs = wcj.value("cli", "");
+                            const auto wargs = extract_args_vec(wcj);
+                            const std::string expected_arg = "C:\\Models\\lora_win.gguf:0.65";
+                            single_win_ok =
+                                count_flag_fn(wargs, "--lora-scaled") == 1 &&
+                                has_pair_fn(wargs, "--lora-scaled", expected_arg) &&
+                                wcs.find("--lora-scaled C:\\Models\\lora_win.gguf:0.65") != std::string::npos;
+#if defined(_WIN32)
+                            if (single_win_ok && verify_scaled_fn) {
+                                const char * exp_paths[1] = { "C:\\Models\\lora_win.gguf" };
+                                const float  exp_scales[1] = { 0.65f };
+                                if (!verify_scaled_fn(expected_arg.c_str(), 1, exp_paths, exp_scales)) {
+                                    classic_parse_ok = false;
+                                }
+                            }
+#endif
+                        } catch (...) {}
+                    }
+                }
+
+                // 2) Multi-adapter + comma-in-path Windows scaled always-on LoRAs
+                {
+                    json pmulti = {
+                        { "patch", {
+                            { "loras", json::array({
+                                { { "id", "winlora" },  { "path", "C:\\Models\\lora_win.gguf" },       { "scale", 0.65 }, { "enabled", true }, { "default_on", true } },
+                                { { "id", "wincomma" }, { "path", "C:\\My,Models\\lora_comma.gguf" },  { "scale", 0.85 }, { "enabled", true }, { "default_on", true } },
+                            }) },
+                        } },
+                        { "recompute", false },
+                    };
+                    auto r_mp = cli.Post("/api/config", pmulti.dump(), "application/json");
+                    auto r_mc = cli.Get("/api/cli");
+                    if (r_mp && r_mp->status == 200 && r_mc && r_mc->status == 200) {
+                        try {
+                            json mcj = json::parse(r_mc->body);
+                            const auto margs = extract_args_vec(mcj);
+                            const std::string expected_multi =
+                                "C:\\Models\\lora_win.gguf:0.65,\"C:\\My,Models\\lora_comma.gguf:0.85\"";
+                            multi_win_ok =
+                                count_flag_fn(margs, "--lora-scaled") == 1 &&
+                                has_pair_fn(margs, "--lora-scaled", expected_multi);
+#if defined(_WIN32)
+                            if (multi_win_ok && classic_parse_ok && verify_scaled_fn && verify_neg_fn) {
+                                const char * exp_paths[2] = {
+                                    "C:\\Models\\lora_win.gguf",
+                                    "C:\\My,Models\\lora_comma.gguf",
+                                };
+                                const float exp_scales[2] = { 0.65f, 0.85f };
+                                if (!verify_scaled_fn(expected_multi.c_str(), 2, exp_paths, exp_scales) ||
+                                    !verify_neg_fn()) {
+                                    classic_parse_ok = false;
+                                }
+                            }
+#endif
+                        } catch (...) {}
+                    }
+                }
+
+                (void) cli.Post("/api/config", json({ { "patch", { { "loras", json::array() } } }, { "recompute", false } }).dump(), "application/json");
+                win_classic_lora_ok = single_win_ok && multi_win_ok && classic_parse_ok;
+            }
+
             lora_ui_pass = inspect_ok && scan_ok && compat_ok && http_scan_ok &&
-                           json_rt_ok && native_cli_ok && http_cfg_cli_ok;
+                           json_rt_ok && native_cli_ok && http_cfg_cli_ok && win_classic_lora_ok;
             lora_report = lora_ui_pass ? "PASS"
                 : ("FAIL(ins=" + std::string(inspect_ok ? "1" : "0") +
                    ",scan=" + (scan_ok ? "1" : "0") +
@@ -2024,7 +2149,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                    ",hscan=" + (http_scan_ok ? "1" : "0") +
                    ",jrt=" + (json_rt_ok ? "1" : "0") +
                    ",ncli=" + (native_cli_ok ? "1" : "0") +
-                   ",hcli=" + (http_cfg_cli_ok ? "1" : "0") + ")");
+                   ",hcli=" + (http_cfg_cli_ok ? "1" : "0") +
+                   ",wcls=" + (win_classic_lora_ok ? "1" : "0") + ")");
         }
 
         // Verify Issues #3, #4, #5: Native snapshot prefill/decode/last/active_slots/draft clamping & /api/requests
