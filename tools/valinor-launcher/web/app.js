@@ -10,6 +10,9 @@
     return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' ' + u[i];
   };
   const fmtTps = v => (typeof v === 'number' && v > 0) ? v.toFixed(1) + ' t/s' : '—';
+  const fmtTpsHtml = v => (typeof v === 'number' && v > 0)
+    ? esc(v.toFixed(1)) + '<span class="k-unit">t/s</span>'
+    : '—';
   const DISK_WRITE_WARN_BPS = 20e6;
   const DISK_WRITE_HIGH_BPS = 50e6;
   const fmtMbs = bps => {
@@ -64,6 +67,12 @@
   let serverTransition = '';
   let peakDiskReadMbs = 200;
   let peakDiskWriteMbs = 100;
+  const REQ_PAGE_SIZE = 16;
+  const REQ_MAX_PAGES = 5;
+  const REQ_MAX_TOTAL = REQ_PAGE_SIZE * REQ_MAX_PAGES;
+  let reqPage = 1;
+  let lastActiveReqs = [];
+  let lastRecentReqs = [];
 
   const HAS_BASE_SELECT = !!(window.CSS && CSS.supports && CSS.supports('appearance', 'base-select'));
   const SELECT_BTN_HTML = HAS_BASE_SELECT ? '<button type="button"><selectedcontent></selectedcontent></button>' : '';
@@ -627,7 +636,25 @@
     const diskWrap = $('wrap-cache-disk');
     if (diskWrap) diskWrap.classList.toggle('classic-dim', !isNativeEff);
     setSelectValue('cfg-cache-ram', c.cache_ram);
-    setSelectValue('cfg-kv-preset', c.kv_preset);
+    const kvK = c.kv_type_k || 'q8_0';
+    const kvV = c.kv_type_v || 'q4_0';
+    const syncKvSelect = (selId, val) => {
+      const sel = $(selId);
+      if (!sel) return;
+      const q6Opt = sel.querySelector('option[value="q6_0"]');
+      if (q6Opt) {
+        q6Opt.disabled = !isNativeEff;
+        q6Opt.title = isNativeEff
+          ? '6-bit quantized KV cache (Valinor Native)'
+          : 'q6 KV cache requires Valinor Native engine (falls back to q8_0 in Classic mode)';
+      }
+      setSelectValue(selId, val);
+      sel.title = (!isNativeEff && val === 'q6_0')
+        ? 'q6 is Native-only; Classic llama-server will fall back to q8_0'
+        : '';
+    };
+    syncKvSelect('cfg-kv-k', kvK);
+    syncKvSelect('cfg-kv-v', kvV);
     setSelectValue('cfg-topology', c.topology);
     setSelectValue('cfg-draft-nmax', c.draft_nmax);
     if (document.activeElement !== $('cfg-host')) $('cfg-host').value = c.host || '127.0.0.1';
@@ -821,9 +848,13 @@
           liveVis.hidden = true;
         }
       }
-      $('kpi-tg').textContent = fmtTps(inf.current_tg_tps);
+      const tgEl = $('kpi-tg');
+      tgEl.innerHTML = fmtTpsHtml(inf.current_tg_tps);
+      tgEl.title = fmtTps(inf.current_tg_tps);
       $('kpi-tg-sub').textContent = inf.is_live_tg ? (inf.live_gen_tokens + ' tok live') : (inf.current_tg_tps > 0 ? 'Last request' : 'Idle');
-      $('kpi-pp').textContent = fmtTps(inf.current_pp_tps);
+      const ppEl = $('kpi-pp');
+      ppEl.innerHTML = fmtTpsHtml(inf.current_pp_tps);
+      ppEl.title = fmtTps(inf.current_pp_tps);
       $('kpi-pp-sub').textContent = inf.is_live_pp ? (Math.round((inf.live_prompt_progress || 0) * 100) + '% prompt') : (inf.current_pp_tps > 0 ? 'Last prompt' : 'Idle');
       const draftPct = Math.max(0, Math.min(100, Number(inf.last_draft_acc_pct) || 0));
       const draftMean = Number(inf.last_draft_mean_len) || 0;
@@ -933,67 +964,111 @@
       renderSpark('sp-vram', hist.vram, '--dec');
       renderSpark('sp-gpu', hist.gpu, '--pre');
 
-      const activeReqs = d.server_running ? (d.active_requests || []) : [];
-      const reqs = d.recent_requests || [];
-      if (activeReqs.length > 0 && reqs.length > 0) {
-        $('req-count').textContent = activeReqs.length + ' active · ' + reqs.length + ' recent';
-      } else if (activeReqs.length > 0) {
-        $('req-count').textContent = activeReqs.length + ' active';
-      } else {
-        $('req-count').textContent = reqs.length + ' request' + (reqs.length === 1 ? '' : 's');
-      }
-      if (activeReqs.length === 0 && reqs.length === 0) {
-        $('req-tbody').innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--mute);padding:20px">No requests yet.</td></tr>';
-      } else {
-        const liveRows = activeReqs.map(r => {
-          const isPre = (r.phase !== 'decode');
-          const phaseTag = '<span class="tag ' + (isPre ? 'pre' : 'dec') + '" title="In-progress request">' +
-            '<span class="live-dot" aria-hidden="true"></span>' + (isPre ? 'Prefill' : 'Decode') + '</span>';
-          const vt = visionTag(r.has_vision, r.vision_images);
-          const timeCell = '<span class="req-time-cell">' + esc(r.timestamp || '—') + phaseTag + vt + '</span>';
-          let promptCell = '<span class="req-mute">…</span>';
-          if (isPre) {
-            if (r.prompt_total > 0) {
-              promptCell = (r.prompt_tokens > 0 ? r.prompt_tokens : 0) + ' / ' + r.prompt_total;
-            } else if (r.prompt_tokens > 0) {
-              const pct = r.prompt_progress > 0 ? ' (' + Math.round(r.prompt_progress * 100) + '%)' : '';
-              promptCell = r.prompt_tokens + pct;
-            }
-          } else {
-            const ptok = r.prompt_tokens > 0 ? r.prompt_tokens : r.prompt_total;
-            promptCell = ptok > 0 ? String(ptok) : '<span class="req-mute">—</span>';
-          }
-          const ppCell = r.pp_tps > 0
-            ? r.pp_tps.toFixed(1) + (r.pp_tps_est ? ' <span class="req-mute">est.</span>' : '')
-            : '<span class="req-mute">' + (isPre ? '…' : '—') + '</span>';
-          const genCell = isPre
-            ? '<span class="req-mute">0</span>'
-            : (r.gen_tokens > 0 ? String(r.gen_tokens) : '<span class="req-mute">…</span>');
-          const tgCell = isPre
-            ? '<span class="req-mute">—</span>'
-            : (r.tg_tps > 0 ? '<span style="color:var(--dec-hi);font-weight:700">' + r.tg_tps.toFixed(1) + '</span>' : '<span class="req-mute">…</span>');
-          const elapsedS = (typeof r.elapsed_ms === 'number' && r.elapsed_ms >= 0) ? (r.elapsed_ms / 1000).toFixed(1) + 's' : '…';
-          return '<tr class="req-live ' + (isPre ? 'prefill' : 'decode') + '"><td>' + timeCell + '</td><td>' + promptCell + '</td><td>' + ppCell + '</td>' +
-            '<td>' + genCell + '</td><td>' + tgCell + '</td><td><span class="req-mute">—</span></td><td>' + elapsedS + '</td></tr>';
-        });
-        const doneRows = reqs.map(r => {
-          const vt = visionTag(r.has_vision, r.vision_images);
-          const timeCell = vt ? '<span class="req-time-cell">' + esc(r.timestamp) + vt + '</span>' : esc(r.timestamp);
-          const ppTxt = (typeof r.pp_tps === 'number' && r.pp_tps > 0) ? r.pp_tps.toFixed(1) : '—';
-          const tgTxt = (typeof r.tg_tps === 'number' && r.tg_tps > 0) ? r.tg_tps.toFixed(1) : '—';
-          const dPct = Math.max(0, Math.min(100, Number(r.draft_acc_pct) || 0));
-          const dMean = Number(r.draft_mean_len) || 0;
-          const draftTxt = r.has_draft
-            ? (dMean > 0 ? (dPct.toFixed(0) + '% (' + dMean.toFixed(1) + ')') : (dPct.toFixed(0) + '%'))
-            : '—';
-          return '<tr><td>' + timeCell + '</td><td>' + r.prompt_tokens + '</td><td>' + ppTxt + '</td>' +
-            '<td>' + r.gen_tokens + '</td><td style="color:var(--dec-hi);font-weight:700">' + tgTxt + '</td>' +
-            '<td>' + draftTxt + '</td>' +
-            '<td>' + ((Number(r.total_ms) || 0) / 1000).toFixed(1) + 's</td></tr>';
-        });
-        $('req-tbody').innerHTML = liveRows.concat(doneRows).join('');
-      }
+      lastActiveReqs = d.server_running ? (d.active_requests || []) : [];
+      lastRecentReqs = (d.recent_requests || []).slice(0, REQ_MAX_TOTAL);
+      renderRecentRequests();
     } catch (_) {}
+  }
+
+  function renderRecentRequests() {
+    const activeReqs = lastActiveReqs || [];
+    const reqs = (lastRecentReqs || []).slice(0, REQ_MAX_TOTAL);
+    if (activeReqs.length > 0 && reqs.length > 0) {
+      $('req-count').textContent = activeReqs.length + ' active · ' + reqs.length + ' recent';
+    } else if (activeReqs.length > 0) {
+      $('req-count').textContent = activeReqs.length + ' active';
+    } else {
+      $('req-count').textContent = reqs.length + ' request' + (reqs.length === 1 ? '' : 's');
+    }
+
+    const pager = $('req-pager');
+    const pagerInfo = $('req-pager-info');
+    const pagerNav = $('req-pager-nav');
+    const totalRows = Math.min(REQ_MAX_TOTAL, activeReqs.length + reqs.length);
+    if (totalRows === 0) {
+      reqPage = 1;
+      $('req-tbody').innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--mute);padding:20px">No requests yet.</td></tr>';
+      if (pager) pager.hidden = true;
+      return;
+    }
+
+    const totalPages = Math.max(1, Math.min(REQ_MAX_PAGES, Math.ceil(totalRows / REQ_PAGE_SIZE)));
+    reqPage = Math.max(1, Math.min(reqPage, totalPages));
+    const startIdx = (reqPage - 1) * REQ_PAGE_SIZE;
+    const endIdx = Math.min(totalRows, startIdx + REQ_PAGE_SIZE);
+
+    const renderLiveRow = r => {
+      const isPre = (r.phase !== 'decode');
+      const phaseTag = '<span class="tag ' + (isPre ? 'pre' : 'dec') + '" title="In-progress request">' +
+        '<span class="live-dot" aria-hidden="true"></span>' + (isPre ? 'Prefill' : 'Decode') + '</span>';
+      const vt = visionTag(r.has_vision, r.vision_images);
+      const timeCell = '<span class="req-time-cell">' + esc(r.timestamp || '—') + phaseTag + vt + '</span>';
+      let promptCell = '<span class="req-mute">…</span>';
+      if (isPre) {
+        if (r.prompt_total > 0) {
+          promptCell = (r.prompt_tokens > 0 ? r.prompt_tokens : 0) + ' / ' + r.prompt_total;
+        } else if (r.prompt_tokens > 0) {
+          const pct = r.prompt_progress > 0 ? ' (' + Math.round(r.prompt_progress * 100) + '%)' : '';
+          promptCell = r.prompt_tokens + pct;
+        }
+      } else {
+        const ptok = r.prompt_tokens > 0 ? r.prompt_tokens : r.prompt_total;
+        promptCell = ptok > 0 ? String(ptok) : '<span class="req-mute">—</span>';
+      }
+      const ppCell = r.pp_tps > 0
+        ? r.pp_tps.toFixed(1) + (r.pp_tps_est ? ' <span class="req-mute">est.</span>' : '')
+        : '<span class="req-mute">' + (isPre ? '…' : '—') + '</span>';
+      const genCell = isPre
+        ? '<span class="req-mute">0</span>'
+        : (r.gen_tokens > 0 ? String(r.gen_tokens) : '<span class="req-mute">…</span>');
+      const tgCell = isPre
+        ? '<span class="req-mute">—</span>'
+        : (r.gen_tokens > 1 && r.tg_tps > 0 ? '<span style="color:var(--dec-hi);font-weight:700">' + r.tg_tps.toFixed(1) + '</span>' : '<span class="req-mute">…</span>');
+      const elapsedS = (typeof r.elapsed_ms === 'number' && r.elapsed_ms >= 0) ? (r.elapsed_ms / 1000).toFixed(1) + 's' : '…';
+      return '<tr class="req-live ' + (isPre ? 'prefill' : 'decode') + '"><td>' + timeCell + '</td><td>' + promptCell + '</td><td>' + ppCell + '</td>' +
+        '<td>' + genCell + '</td><td>' + tgCell + '</td><td><span class="req-mute">—</span></td><td>' + elapsedS + '</td></tr>';
+    };
+
+    const renderDoneRow = r => {
+      const vt = visionTag(r.has_vision, r.vision_images);
+      const timeCell = vt ? '<span class="req-time-cell">' + esc(r.timestamp) + vt + '</span>' : esc(r.timestamp);
+      const ppTxt = (typeof r.pp_tps === 'number' && r.pp_tps > 0) ? r.pp_tps.toFixed(1) : '—';
+      const tgTxt = (r.gen_tokens > 1 && typeof r.tg_tps === 'number' && r.tg_tps > 0) ? r.tg_tps.toFixed(1) : '—';
+      const dPct = Math.max(0, Math.min(100, Number(r.draft_acc_pct) || 0));
+      const dMean = Number(r.draft_mean_len) || 0;
+      const draftTxt = r.has_draft
+        ? (dMean > 0 ? (dPct.toFixed(0) + '% (' + dMean.toFixed(1) + ')') : (dPct.toFixed(0) + '%'))
+        : '—';
+      return '<tr><td>' + timeCell + '</td><td>' + r.prompt_tokens + '</td><td>' + ppTxt + '</td>' +
+        '<td>' + r.gen_tokens + '</td><td style="color:var(--dec-hi);font-weight:700">' + tgTxt + '</td>' +
+        '<td>' + draftTxt + '</td>' +
+        '<td>' + ((Number(r.total_ms) || 0) / 1000).toFixed(1) + 's</td></tr>';
+    };
+
+    const pageHtml = [];
+    for (let idx = startIdx; idx < endIdx; idx++) {
+      if (idx < activeReqs.length) {
+        pageHtml.push(renderLiveRow(activeReqs[idx]));
+      } else {
+        pageHtml.push(renderDoneRow(reqs[idx - activeReqs.length]));
+      }
+    }
+    $('req-tbody').innerHTML = pageHtml.join('');
+
+    if (pager && pagerInfo && pagerNav) {
+      if (totalPages > 1) {
+        pager.hidden = false;
+        pagerInfo.textContent = 'Showing ' + (startIdx + 1) + '–' + endIdx + ' of ' + totalRows;
+        let navHtml = '<button type="button" data-req-page="' + (reqPage - 1) + '"' + (reqPage <= 1 ? ' disabled' : '') + ' aria-label="Previous page">‹ Prev</button>';
+        for (let p = 1; p <= totalPages; p++) {
+          navHtml += '<button type="button" data-req-page="' + p + '"' + (p === reqPage ? ' aria-current="page"' : '') + '>' + p + '</button>';
+        }
+        navHtml += '<button type="button" data-req-page="' + (reqPage + 1) + '"' + (reqPage >= totalPages ? ' disabled' : '') + ' aria-label="Next page">Next ›</button>';
+        pagerNav.innerHTML = navHtml;
+      } else {
+        pager.hidden = true;
+      }
+    }
   }
 
   /* ---- Incremental Server Log Polling ---- */
@@ -1494,8 +1569,17 @@
     $('cfg-ctx').addEventListener('change',        e => patchConfig({ n_ctx: Number(e.target.value) }));
     $('cfg-cache-disk').addEventListener('change', e => patchConfig({ cache_disk_mib: Number(e.target.value) }));
     $('cfg-cache-ram').addEventListener('change',  e => patchConfig({ cache_ram: Number(e.target.value) }));
-    $('cfg-kv-preset').addEventListener('change', e => patchConfig({ kv_preset: e.target.value }));
+    $('cfg-kv-k').addEventListener('change',       e => patchConfig({ kv_type_k: e.target.value }));
+    $('cfg-kv-v').addEventListener('change',       e => patchConfig({ kv_type_v: e.target.value }));
     $('cfg-topology').addEventListener('change',  e => patchConfig({ topology: Number(e.target.value) }));
+    if ($('req-pager-nav')) {
+      $('req-pager-nav').addEventListener('click', e => {
+        const btn = e.target.closest('button[data-req-page]');
+        if (!btn || btn.disabled) return;
+        reqPage = Number(btn.dataset.reqPage) || 1;
+        renderRecentRequests();
+      });
+    }
     $('cfg-draft-nmax').addEventListener('change',e => patchConfig({ draft_nmax: e.target.value }));
     $('cfg-host').addEventListener('change',      e => patchConfig({ host: e.target.value.trim() }, { recompute: false }));
     $('cfg-port').addEventListener('change',      e => patchConfig({ port: Number(e.target.value) || 18480 }, { recompute: false }));

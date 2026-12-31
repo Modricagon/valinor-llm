@@ -32,7 +32,9 @@ struct LauncherConfig {
     int         n_ctx       = 65536;
     int         cache_disk_mib = 16384;      // Valinor Native persistent smart KV disk cache cap in MiB (0 = Off)
     int         cache_ram   = 1024;
-    std::string kv_preset   = "q8_0 / q4_0"; // "q8_0 / q4_0", "q8_0 / q8_0", "f16 / f16"
+    std::string kv_type_k   = "q8_0";        // "auto", "f16", "q8_0", "q6_0", "q4_0"
+    std::string kv_type_v   = "q4_0";        // "auto", "f16", "q8_0", "q6_0", "q4_0"
+    std::string kv_preset   = "q8_0 / q4_0"; // Synchronized legacy alias: "<kv_type_k> / <kv_type_v>"
     int         topology    = 0;             // 0=Auto, 1=Single GPU, 2=Dual-GPU TP=2, 3=Same-GPU TP=2
     std::string draft_nmax  = "Auto";        // "Auto", "7", "5", "4", "0" (hot-reloadable when <= boot n_max)
     std::string host        = "127.0.0.1";

@@ -1647,7 +1647,7 @@ bool ServerScheduler::handle_slot_token(
     }
 
     const double dec_ms = static_cast<double>(now_ns - slot.t_first_ns) / 1e6;
-    if (dec_ms > 0.0 && slot.final_res.completion_tokens > 0u) {
+    if (slot.final_res.completion_tokens > 1u && dec_ms > 0.0) {
         slot.decode_tok_per_s = static_cast<double>(slot.final_res.completion_tokens) * 1000.0 / dec_ms;
     }
     if ((slot.final_res.completion_tokens & 3u) == 1u) {
@@ -1685,6 +1685,8 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
     const int64_t t_end_ns = now_steady_ns(clock_);
     if (slot.t_first_ns == 0) {
         slot.final_res.prompt_ms    = static_cast<double>(t_end_ns - slot.t_start_ns) / 1e6;
+        slot.final_res.predicted_ms = 0.0;
+    } else if (slot.final_res.completion_tokens <= 1u) {
         slot.final_res.predicted_ms = 0.0;
     } else {
         slot.final_res.predicted_ms = static_cast<double>(t_end_ns - slot.t_first_ns) / 1e6;
@@ -1783,7 +1785,7 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
         rec.has_prompt_timing = (result.prompt_ms > 0.0 || rec.prompt_n > 0u);
         rec.gen_n             = result.completion_tokens;
         rec.gen_ms            = result.predicted_ms;
-        rec.has_gen_timing    = (result.completion_tokens > 0u);
+        rec.has_gen_timing    = (result.completion_tokens > 1u && result.predicted_ms > 0.0);
         rec.draft_steps          = (tel.spec_steps >= slot.spec_steps_start)
                                        ? (tel.spec_steps - slot.spec_steps_start)
                                        : 0u;

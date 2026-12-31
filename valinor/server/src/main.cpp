@@ -404,6 +404,18 @@ void print_usage() {
         << "  --prompt-learn-max-pinned <N> Maximum pinned learned prefixes per model (default: 8)\n";
 }
 
+engine::kernels::KvDtype map_core_kv_dtype(core::KvDtype dt) noexcept {
+    switch (dt) {
+        case core::KvDtype::F16: return engine::kernels::KvDtype::F16;
+        case core::KvDtype::Fp8: return engine::kernels::KvDtype::Fp8;
+        case core::KvDtype::Q8:  return engine::kernels::KvDtype::Q8;
+        case core::KvDtype::Q6:  return engine::kernels::KvDtype::Q6;
+        case core::KvDtype::Q5:  return engine::kernels::KvDtype::Q5;
+        case core::KvDtype::Q4:  return engine::kernels::KvDtype::Q4;
+    }
+    return engine::kernels::KvDtype::F16;
+}
+
 bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::string>& raw_args, std::string& err) {
     raw_args.reserve(static_cast<size_t>(argc));
     for (int i = 0; i < argc; ++i) {
@@ -587,21 +599,21 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
         } else if (arg == "--kv-k" || arg == "-ctk" || arg == "--cache-type-k") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            const auto dt = engine::kernels::parse_kv_dtype(*v);
-            if (!engine::kernels::is_valid_kv_dtype(dt)) {
+            const auto dt = core::parse_kv_dtype(*v);
+            if (!dt.has_value()) {
                 err = "invalid --kv-k dtype: " + std::string(*v) + " (expected f16|fp8|q8|q6|q5|q4)";
                 return false;
             }
-            opts.kv_k = dt;
+            opts.kv_k = map_core_kv_dtype(*dt);
         } else if (arg == "--kv-v" || arg == "-ctv" || arg == "--cache-type-v") {
             auto v = require_next(i, arg);
             if (!v) return false;
-            const auto dt = engine::kernels::parse_kv_dtype(*v);
-            if (!engine::kernels::is_valid_kv_dtype(dt)) {
+            const auto dt = core::parse_kv_dtype(*v);
+            if (!dt.has_value()) {
                 err = "invalid --kv-v dtype: " + std::string(*v) + " (expected f16|fp8|q8|q6|q5|q4)";
                 return false;
             }
-            opts.kv_v = dt;
+            opts.kv_v = map_core_kv_dtype(*dt);
         } else if (arg == "--valinor-auto") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -1011,18 +1023,6 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
     return true;
 }
 
-engine::kernels::KvDtype map_core_kv_dtype(core::KvDtype dt) noexcept {
-    switch (dt) {
-        case core::KvDtype::F16: return engine::kernels::KvDtype::F16;
-        case core::KvDtype::Fp8: return engine::kernels::KvDtype::Fp8;
-        case core::KvDtype::Q8:  return engine::kernels::KvDtype::Q8;
-        case core::KvDtype::Q6:  return engine::kernels::KvDtype::Q6;
-        case core::KvDtype::Q5:  return engine::kernels::KvDtype::Q5;
-        case core::KvDtype::Q4:  return engine::kernels::KvDtype::Q4;
-    }
-    return engine::kernels::KvDtype::F16;
-}
-
 int run_autopilot_dry_run(const ServerCliOptions& opts, const std::vector<std::string>& raw_args) {
     if (opts.model_path.empty()) {
         (void)core::log_diag_error(
@@ -1281,21 +1281,25 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         }
     }
 
+    std::optional<core::KvDtype>            spec_kv_k_core;
     std::optional<engine::kernels::KvDtype> spec_kv_k;
     if (spec.kv_k.has_value()) {
-        const auto dt = engine::kernels::parse_kv_dtype(*spec.kv_k);
-        if (!engine::kernels::is_valid_kv_dtype(dt)) {
+        const auto dt = core::parse_kv_dtype(*spec.kv_k);
+        if (!dt.has_value()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "invalid kv_k dtype: " + *spec.kv_k);
         }
-        spec_kv_k = dt;
+        spec_kv_k_core = *dt;
+        spec_kv_k      = map_core_kv_dtype(*dt);
     }
+    std::optional<core::KvDtype>            spec_kv_v_core;
     std::optional<engine::kernels::KvDtype> spec_kv_v;
     if (spec.kv_v.has_value()) {
-        const auto dt = engine::kernels::parse_kv_dtype(*spec.kv_v);
-        if (!engine::kernels::is_valid_kv_dtype(dt)) {
+        const auto dt = core::parse_kv_dtype(*spec.kv_v);
+        if (!dt.has_value()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "invalid kv_v dtype: " + *spec.kv_v);
         }
-        spec_kv_v = dt;
+        spec_kv_v_core = *dt;
+        spec_kv_v      = map_core_kv_dtype(*dt);
     }
 
     const bool has_explicit_ctx  = spec.ctx.has_value() || (is_initial_load && base_opts.n_ctx.has_value());
@@ -1389,6 +1393,14 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             if (spec.ctx.has_value())      inp.overrides.n_ctx          = static_cast<int32_t>(*spec.ctx);
             if (spec.tp.has_value())       inp.overrides.tp_world_size  = static_cast<int32_t>(*spec.tp);
             if (spec.parallel.has_value()) inp.overrides.parallel_slots = static_cast<int32_t>(*spec.parallel);
+            if (spec_kv_k_core.has_value()) {
+                inp.overrides.kv_k_dtype = *spec_kv_k_core;
+                inp.overrides.src_kv_k   = core::SettingSource::Cli;
+            }
+            if (spec_kv_v_core.has_value()) {
+                inp.overrides.kv_v_dtype = *spec_kv_v_core;
+                inp.overrides.src_kv_v   = core::SettingSource::Cli;
+            }
             inp.config_dir = base_opts.config_dir.empty() ? core::default_config_dir(env) : base_opts.config_dir;
             if (!draft_path.empty()) {
                 if (auto dr = core::read_gguf_summary(draft_path); dr.ok()) {

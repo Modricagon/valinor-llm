@@ -94,9 +94,9 @@ struct ValinorLogState {
     // In-progress requests (front = newest)
     std::vector<ValinorActiveRequest> active_requests;
 
-    // Recent completed requests (front = newest, max 50)
+    // Recent completed requests (front = newest, max 80 = 5 pages x 16)
     std::deque<ValinorRequestRecord> recent_requests;
-    static constexpr size_t MAX_RECENT_REQUESTS = 50;
+    static constexpr size_t MAX_RECENT_REQUESTS = 80;
 
     // Pending request accumulator (while slot print_timing lines arrive)
     bool                has_pending = false;

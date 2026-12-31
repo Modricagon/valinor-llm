@@ -8785,3 +8785,147 @@ TEST_CASE("Stage C STAGE-C-HIGH-1 / LOW-1 / LOW-2: Vision-Evicted-Drafter Dynami
         CHECK(run_loop_park_scenario(/*trigger_loop_change=*/true) == 0u);
     }
 }
+
+TEST_CASE("User Manual Fix #1: Single-token (gen_n <= 1) requests suppress bogus decode_tps & protect rollups") {
+    // 1. Live scheduler + HTTP /v1/completions max_tokens=1 produces predicted_ms == 0, has_gen_timing == false,
+    //    decode_tps == null in /api/requests & /api/snapshot, while multi-token requests remain exact!
+    {
+        CpuServerStartOptions opts{};
+        opts.enable_webui = true;
+        auto srv = start_cpu_server_opts("single_tok_decode_tps", opts);
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(30);
+
+        srv->runner_raw->set_scripted_tokens(encode_script("hello world again<|end_of_text|>"));
+
+        const nlohmann::json req1{
+            {"model", "Mock-Muse-CPU"},
+            {"prompt", "Single token probe"},
+            {"max_tokens", 1},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto r1 = cli.Post("/v1/completions", req1.dump(), "application/json");
+        REQUIRE(r1 != nullptr);
+        CHECK(r1->status == 200);
+        const auto j1 = nlohmann::json::parse(r1->body);
+        CHECK(j1["usage"]["completion_tokens"].get<uint32_t>() == 1u);
+        CHECK(j1["timings"]["predicted_ms"].get<double>() == doctest::Approx(0.0));
+        CHECK(j1["timings"]["predicted_per_second"].get<double>() == doctest::Approx(0.0));
+
+        auto reqs_r = cli.Get("/api/requests?limit=10");
+        REQUIRE(reqs_r != nullptr);
+        CHECK(reqs_r->status == 200);
+        const auto reqs_j = nlohmann::json::parse(reqs_r->body);
+        REQUIRE(reqs_j.size() == 1u);
+        CHECK(reqs_j[0]["gen_n"].get<uint32_t>() == 1u);
+        CHECK(reqs_j[0]["gen_ms"].is_null());
+        CHECK(reqs_j[0]["decode_tps"].is_null());
+
+        auto snap_r = cli.Get("/api/snapshot");
+        REQUIRE(snap_r != nullptr);
+        const auto snap_j = nlohmann::json::parse(snap_r->body);
+        REQUIRE(snap_j["last"].is_object());
+        CHECK(snap_j["last"]["gen_n"].get<uint32_t>() == 1u);
+        CHECK(snap_j["last"]["decode_tps"].is_null());
+
+        auto sum_r = cli.Get("/api/summary");
+        REQUIRE(sum_r != nullptr);
+        const auto sum_j = nlohmann::json::parse(sum_r->body);
+        CHECK(sum_j["since_restart"]["requests"].get<int64_t>() == 1);
+        CHECK(sum_j["since_restart"]["decode_tps"].is_null());
+
+        // Follow with a multi-token request (gen_n >= 2) -> valid decode_tps!
+        srv->runner_raw->set_scripted_tokens(encode_script("one two three four<|end_of_text|>"));
+        const nlohmann::json req2{
+            {"model", "Mock-Muse-CPU"},
+            {"prompt", "Multi token reply"},
+            {"max_tokens", 8},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto r2 = cli.Post("/v1/completions", req2.dump(), "application/json");
+        REQUIRE(r2 != nullptr);
+        CHECK(r2->status == 200);
+        const auto j2 = nlohmann::json::parse(r2->body);
+        CHECK(j2["usage"]["completion_tokens"].get<uint32_t>() >= 2u);
+    }
+
+    // 2. Legacy persisted requests.jsonl containing gen_n==1, gen_ms==0.01, has_gen_timing==true
+    //    MUST render decode_tps == null AND MUST NOT pollute /api/summary, /api/stats, or DailyRollup!
+    {
+        struct FixedClock final : public core::IClock {
+            int64_t steady = 1'000'000'000LL;
+            int64_t epoch  = 1'800'000'000'000'000'000LL;
+            int64_t steady_ns() const override { return steady; }
+            int64_t system_epoch_ns() const override { return epoch; }
+        } clk;
+
+        const auto dir = make_temp_dir("single_tok_legacy_jsonl");
+        const double now_s = static_cast<double>(clk.epoch) / 1e9;
+        {
+            std::ofstream rf(dir / "requests.jsonl", std::ios::binary | std::ios::trunc);
+            // Old (> 100d) 1-token row that gets folded into DailyRollup + old valid multi-token row
+            rf << nlohmann::json{
+                {"pid", 42}, {"task", "old-1tok"}, {"t_start", now_s - 100.0 * 86400.0},
+                {"t_end", now_s - 100.0 * 86400.0 + 0.1}, {"model", "Muse"},
+                {"prompt_total", 1024}, {"reused", 0}, {"prompt_n", 1024}, {"prompt_ms", 400.0},
+                {"has_prompt_timing", true}, {"gen_n", 1}, {"gen_ms", 0.01}, {"has_gen_timing", true},
+                {"truncated", false}, {"cancelled", false}, {"client", "127.0.0.1"},
+            }.dump() << "\n";
+            rf << nlohmann::json{
+                {"pid", 42}, {"task", "old-multi"}, {"t_start", now_s - 100.0 * 86400.0 + 10.0},
+                {"t_end", now_s - 100.0 * 86400.0 + 11.0}, {"model", "Muse"},
+                {"prompt_total", 512}, {"reused", 0}, {"prompt_n", 512}, {"prompt_ms", 200.0},
+                {"has_prompt_timing", true}, {"gen_n", 100}, {"gen_ms", 1000.0}, {"has_gen_timing", true},
+                {"truncated", false}, {"cancelled", false}, {"client", "127.0.0.1"},
+            }.dump() << "\n";
+            // Recent legacy 1-token row (would have produced 100000.0 tok/s before fix!)
+            rf << nlohmann::json{
+                {"pid", 42}, {"task", "recent-1tok"}, {"t_start", now_s - 30.0}, {"t_end", now_s - 29.8},
+                {"model", "Muse"}, {"prompt_total", 2048}, {"reused", 0}, {"prompt_n", 2048}, {"prompt_ms", 800.0},
+                {"has_prompt_timing", true}, {"gen_n", 1}, {"gen_ms", 0.01}, {"has_gen_timing", true},
+                {"truncated", false}, {"cancelled", false}, {"client", "127.0.0.1"},
+            }.dump() << "\n";
+            // Recent valid multi-token row (exactly 100.0 tok/s)
+            rf << nlohmann::json{
+                {"pid", 42}, {"task", "recent-multi"}, {"t_start", now_s - 10.0}, {"t_end", now_s - 9.0},
+                {"model", "Muse"}, {"prompt_total", 512}, {"reused", 0}, {"prompt_n", 512}, {"prompt_ms", 200.0},
+                {"has_prompt_timing", true}, {"gen_n", 50}, {"gen_ms", 500.0}, {"has_gen_timing", true},
+                {"truncated", false}, {"cancelled", false}, {"client", "127.0.0.1"},
+            }.dump() << "\n";
+        }
+
+        MonitorStoreConfig mcfg{};
+        mcfg.data_dir = dir;
+        mcfg.pid      = 42;
+        mcfg.clock    = &clk;
+        MonitorStore store(mcfg);
+
+        const auto reqs = store.get_requests(10, -1.0);
+        REQUIRE(reqs.size() == 2u);
+        CHECK(reqs[0]["task"].get<std::string>() == "recent-multi");
+        CHECK(reqs[0]["gen_n"].get<uint32_t>() == 50u);
+        CHECK(reqs[0]["decode_tps"].get<double>() == doctest::Approx(100.0));
+        CHECK(reqs[1]["task"].get<std::string>() == "recent-1tok");
+        CHECK(reqs[1]["gen_n"].get<uint32_t>() == 1u);
+        CHECK(reqs[1]["decode_tps"].is_null());
+
+        const auto sum = store.get_summary();
+        CHECK(sum["since_restart"]["requests"].get<int64_t>() == 2);
+        CHECK(sum["since_restart"]["decode_tps"].get<double>() == doctest::Approx(100.0));
+
+        const auto st_all = store.get_stats("all");
+        // Total generated tokens still includes both 1-token rows (1 + 100 + 1 + 50 = 152)!
+        CHECK(st_all["totals"]["tokens"]["generated"].get<int64_t>() == 152);
+        // Aggregate decode_tps across raw + rolled-up DailyRollup is exact 100.0 (zero 1-token distortion!)
+        CHECK(st_all["totals"]["decode_tps"].get<double>() == doctest::Approx(100.0));
+        // Distribution count excludes the 1-token row (only recent-multi counted in raw perf.decode_tps)
+        CHECK(st_all["perf"]["decode_tps"]["n"].get<int64_t>() == 1);
+        CHECK(st_all["perf"]["decode_tps"]["p50"].get<double>() == doctest::Approx(100.0));
+
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+}

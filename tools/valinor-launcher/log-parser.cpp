@@ -370,13 +370,15 @@ bool ValinorLogState::feed_line(const std::string & line, const std::string & hh
         }
         ar->phase      = "decode";
         ar->gen_tokens = n_gen;
-        if (eff_tg > 0.0) {
+        if (n_gen > 1 && eff_tg > 0.0) {
             ar->tg_tps = eff_tg;
         }
 
         phase           = ValinorServerPhase::DECODING;
         live_gen_tokens = n_gen;
-        current_tg_tps  = eff_tg;
+        if (n_gen > 1 && eff_tg > 0.0) {
+            current_tg_tps = eff_tg;
+        }
         is_live_tg      = true;
         is_live_pp      = false;
         return true;
@@ -488,9 +490,12 @@ bool ValinorLogState::feed_line(const std::string & line, const std::string & hh
                             &ms, &toks, &ms_per_tok, &tps) >= 4) {
                 pending.gen_ms     = ms;
                 pending.gen_tokens = toks;
-                pending.tg_tps     = tps;
-                if (toks > 0 && tps > 0.0) {
+                if (toks > 1 && tps > 0.0) {
+                    pending.tg_tps = tps;
                     current_tg_tps = tps;
+                    is_live_tg     = false;
+                } else {
+                    pending.tg_tps = 0.0;
                     is_live_tg     = false;
                 }
             }

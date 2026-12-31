@@ -63,7 +63,17 @@ window.VALINOR_TOOLTIPS = {
   kv_preset: {
     title: "KV Cache Precision (-ctk / -ctv)",
     eli5: "How tightly the AI compresses its short-term conversation memory. Smaller types fit much longer chats in VRAM with almost zero quality drop.",
-    good: "q8_0 / q4_0 is Valinor's sweet spot for long context; q8_0 / q8_0 or f16 / f16 if you have tons of spare VRAM."
+    good: "q8 / q4 is Valinor's sweet spot for long context; q8 / q6, q6 / q6 (Native), q8 / q8, or f16 / f16 if you have spare VRAM."
+  },
+  kv_type_k: {
+    title: "KV Cache Key Precision (-ctk)",
+    eli5: "Controls how tightly the attention Key (K) vectors in conversation memory are quantized. Keys are slightly more quality-sensitive than Values, so q8 or q6 is usually preferred over q4.",
+    good: "q8 (Recommended) for best quality/VRAM balance, q6 (Valinor Native) to trim extra VRAM on tight 16 GiB GPUs, f16 when VRAM is abundant, or Auto to let Autopilot decide."
+  },
+  kv_type_v: {
+    title: "KV Cache Value Precision (-ctv)",
+    eli5: "Controls how tightly the attention Value (V) vectors in conversation memory are quantized. Values tolerate aggressive compression very well, saving significant VRAM on long chats.",
+    good: "q4 (Recommended) for maximum context fit, q6 (Valinor Native) or q8 for higher precision, f16 when VRAM is abundant, or Auto to let Autopilot decide."
   },
   topology: {
     title: "GPU Topology (Single vs Dual-GPU TP=2)",

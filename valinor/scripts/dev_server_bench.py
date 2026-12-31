@@ -2322,7 +2322,7 @@ def evaluate_phase4c_telemetry(
             if ts is None or te is None or te < ts:
                 log_violations.append(f"requests[{idx}]: invalid t_start={r.get('t_start')!r}, t_end={r.get('t_end')!r}")
             gen_n = _finite_float(r.get("gen_n"))
-            if (gen_n is None or gen_n > 0.0) and _finite_float(r.get("decode_tps")) is None:
+            if (gen_n is None or gen_n > 1.0) and _finite_float(r.get("decode_tps")) is None:
                 log_violations.append(f"requests[{idx}]: null decode_tps (gen_n={r.get('gen_n')!r})")
             prompt_n = _finite_float(r.get("prompt_n"))
             if prompt_n is not None and prompt_n > 0.0 and _finite_float(r.get("prefill_tps")) is None:
@@ -2538,7 +2538,7 @@ def run_phase0_preflight(
         elif server_exe is not None and server_exe.is_file() and model_path is not None:
             # F-AUTO-03: Forward live topology (--tp), context (-c), KV dtypes, mmproj,
             # drafter, and cache flags so Phase 0 dry-run matches the live server 1:1!
-            cmd = [str(server_exe), "--valinor-auto-dry-run", "--json", "--ignore-busy", "-m", str(model_path)]
+            cmd = [str(server_exe), "--valinor-auto-dry-run", "--json", "--ignore-busy", "--monitor-data-dir", "none", "-m", str(model_path)]
             if draft_path is not None:
                 cmd.extend(["-md", str(draft_path)])
             if mmproj_path is not None:
@@ -2567,9 +2567,20 @@ def run_phase0_preflight(
                     cmd.extend(["--cache-disk", str(cache_disk_override)])
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20.0, check=False)
-                if proc.returncode != 0 and "--ignore-busy" in (proc.stderr or ""):
-                    # Fallback for older binaries lacking --ignore-busy
-                    cmd_fallback = [c for c in cmd if c != "--ignore-busy"]
+                if proc.returncode != 0 and ("--ignore-busy" in (proc.stderr or "") or "--monitor-data-dir" in (proc.stderr or "")):
+                    # Fallback for older binaries lacking --ignore-busy or --monitor-data-dir
+                    cmd_fallback: List[str] = []
+                    skip_next = False
+                    for tok in cmd:
+                        if skip_next:
+                            skip_next = False
+                            continue
+                        if tok == "--ignore-busy":
+                            continue
+                        if tok == "--monitor-data-dir":
+                            skip_next = True
+                            continue
+                        cmd_fallback.append(tok)
                     proc = subprocess.run(cmd_fallback, capture_output=True, text=True, timeout=20.0, check=False)
                 if proc.returncode != 0:
                     autopilot_consistency["checked"] = True

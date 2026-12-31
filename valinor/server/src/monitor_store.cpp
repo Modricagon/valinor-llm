@@ -285,6 +285,10 @@ nlohmann::json draft_acceptance_or_null(uint64_t accepted, uint64_t generated) {
     return round_nd(ratio, 4);
 }
 
+bool has_valid_decode_timing(const CompletedRequestRecord& r) noexcept {
+    return r.has_gen_timing && r.gen_n > 1u && r.gen_ms > 0.0;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -308,9 +312,12 @@ void MonitorStore::DailyRollup::accumulate(const CompletedRequestRecord& r) noex
             big_prompt_ms += r.prompt_ms;
         }
     }
-    if (r.has_gen_timing) {
-        gen_n  += r.gen_n;
-        gen_ms += r.gen_ms;
+    if (r.has_gen_timing || r.gen_n > 0u) {
+        gen_n += r.gen_n;
+    }
+    if (has_valid_decode_timing(r)) {
+        gen_timed_n += r.gen_n;
+        gen_ms      += r.gen_ms;
     }
     if (r.draft_generated > 0u && r.draft_accepted <= r.draft_generated) {
         draft_generated += static_cast<int64_t>(r.draft_generated);
@@ -340,6 +347,7 @@ void MonitorStore::DailyRollup::merge(const DailyRollup& o) noexcept {
     big_prompt_n    += o.big_prompt_n;
     big_prompt_ms   += o.big_prompt_ms;
     gen_n           += o.gen_n;
+    gen_timed_n     += o.gen_timed_n;
     gen_ms          += o.gen_ms;
     draft_generated += o.draft_generated;
     draft_accepted  += o.draft_accepted;
@@ -373,7 +381,7 @@ nlohmann::json MonitorStore::DailyRollup::to_stats_json() const {
             {"draft_accepted", draft_accepted},
         }},
         {"reuse_ratio",      ratio_or_null(static_cast<double>(reused), static_cast<double>(prompt_total), 1.0, 4)},
-        {"decode_tps",       ratio_or_null(static_cast<double>(gen_n), gen_ms, 1000.0, 2)},
+        {"decode_tps",       ratio_or_null(static_cast<double>(gen_timed_n), gen_ms, 1000.0, 2)},
         {"prefill_tps",      pre_tps},
         {"prefill_tps_big",  use_big},
         {"draft_acceptance", draft_acceptance_or_null(
@@ -474,7 +482,7 @@ void MonitorStore::load_from_disk_locked() {
             r.has_prompt_timing = j_bool(j, "has_prompt_timing", r.prompt_ms > 0.0);
             r.gen_n             = j_u32(j, "gen_n", 0u);
             r.gen_ms            = j_double(j, "gen_ms", 0.0);
-            r.has_gen_timing    = j_bool(j, "has_gen_timing", r.gen_n > 0u);
+            r.has_gen_timing    = j_bool(j, "has_gen_timing", r.gen_n > 1u && r.gen_ms > 0.0);
             r.draft_generated      = j_u64(j, "draft_generated", 0u);
             r.draft_accepted       = j_u64(j, "draft_accepted", 0u);
             r.draft_steps          = j_u64(j, "draft_steps", 0u);
@@ -781,7 +789,7 @@ nlohmann::json MonitorStore::record_to_json_locked(const CompletedRequestRecord&
         {"reused",           r.reused},
         {"prompt_n",         r.has_prompt_timing ? nlohmann::json(r.prompt_n) : nlohmann::json(nullptr)},
         {"prompt_ms",        r.has_prompt_timing ? nlohmann::json(round_nd(r.prompt_ms, 2)) : nlohmann::json(nullptr)},
-        {"gen_n",            r.has_gen_timing ? nlohmann::json(r.gen_n) : nlohmann::json(nullptr)},
+        {"gen_n",            (r.has_gen_timing || r.gen_n > 0u) ? nlohmann::json(r.gen_n) : nlohmann::json(nullptr)},
         {"gen_ms",           r.has_gen_timing ? nlohmann::json(round_nd(r.gen_ms, 2)) : nlohmann::json(nullptr)},
         {"draft_generated",      r.draft_generated},
         {"draft_accepted",       r.draft_accepted},
@@ -802,7 +810,7 @@ nlohmann::json MonitorStore::record_to_json_locked(const CompletedRequestRecord&
         {"prefill_tps",      (r.has_prompt_timing && r.prompt_n > 0u && r.prompt_ms > 0.0)
                                  ? nlohmann::json(round_nd(static_cast<double>(r.prompt_n) * 1000.0 / r.prompt_ms, 1))
                                  : nlohmann::json(nullptr)},
-        {"decode_tps",       (r.has_gen_timing && r.gen_n > 0u && r.gen_ms > 0.0)
+        {"decode_tps",       has_valid_decode_timing(r)
                                  ? nlohmann::json(round_nd(static_cast<double>(r.gen_n) * 1000.0 / r.gen_ms, 2))
                                  : nlohmann::json(nullptr)},
         {"draft_acceptance", draft_acceptance_or_null(r.draft_accepted, r.draft_generated)},
@@ -1104,7 +1112,7 @@ nlohmann::json MonitorStore::compute_summary_locked(int64_t filter_pid) const {
             continue;
         }
         ++n;
-        if (r.has_gen_timing) {
+        if (has_valid_decode_timing(r)) {
             gen_n  += r.gen_n;
             gen_ms += r.gen_ms;
         }
@@ -1207,7 +1215,7 @@ nlohmann::json MonitorStore::get_stats(std::string_view range_in) const {
         }
         const int h = local_hour_of(r.t_start);
         ++hours[h].requests;
-        if (r.has_gen_timing) {
+        if (r.has_gen_timing || r.gen_n > 0u) {
             hours[h].generated += r.gen_n;
         }
         if (r.t_end >= r.t_start) {
@@ -1216,7 +1224,7 @@ nlohmann::json MonitorStore::get_stats(std::string_view range_in) const {
         if (r.cancelled) {
             continue;
         }
-        if (r.has_gen_timing && r.gen_n >= 1u && r.gen_ms > 0.0) {
+        if (has_valid_decode_timing(r)) {
             decode_v.push_back(static_cast<double>(r.gen_n) * 1000.0 / r.gen_ms);
         }
         if (r.has_prompt_timing && static_cast<int64_t>(r.prompt_n) >= kBigPromptTokens && r.prompt_ms > 0.0) {
@@ -1229,7 +1237,7 @@ nlohmann::json MonitorStore::get_stats(std::string_view range_in) const {
         }
         ptot_v.push_back(static_cast<double>(r.prompt_total));
         if (r.has_prompt_timing) pnew_v.push_back(static_cast<double>(r.prompt_n));
-        if (r.has_gen_timing)    out_v.push_back(static_cast<double>(r.gen_n));
+        if (r.has_gen_timing || r.gen_n > 0u) out_v.push_back(static_cast<double>(r.gen_n));
     }
 
     for (const auto* rr : rolls) {

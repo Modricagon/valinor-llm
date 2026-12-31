@@ -142,6 +142,7 @@ private:
         int64_t     big_prompt_n    = 0;
         double      big_prompt_ms   = 0.0;
         int64_t     gen_n           = 0;
+        int64_t     gen_timed_n     = 0;
         double      gen_ms          = 0.0;
         int64_t     draft_generated = 0;
         int64_t     draft_accepted  = 0;

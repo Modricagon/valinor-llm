@@ -445,9 +445,76 @@ static std::string sanitize_profile_filename(const std::string & name) {
     return out.empty() ? "profile" : out;
 }
 
+static std::string normalize_kv_type(const std::string & raw, const std::string & fallback) {
+    const std::string low = to_lower_copy(trim_copy(raw));
+    if (low == "auto") return "auto";
+    if (low == "f16" || low == "fp16") return "f16";
+    if (low == "q8" || low == "q8_0") return "q8_0";
+    if (low == "q6" || low == "q6_0" || low == "q6_k") return "q6_0";
+    if (low == "q4" || low == "q4_0") return "q4_0";
+    return fallback;
+}
+
+static void parse_legacy_kv_preset(const std::string & preset, std::string & out_k, std::string & out_v) {
+    const std::string trimmed = trim_copy(preset);
+    const std::string low     = to_lower_copy(trimmed);
+    if (low.empty()) return;
+    if (low == "auto") {
+        out_k = "auto";
+        out_v = "auto";
+        return;
+    }
+    const size_t slash = trimmed.find('/');
+    if (slash != std::string::npos) {
+        out_k = normalize_kv_type(trimmed.substr(0, slash), out_k);
+        out_v = normalize_kv_type(trimmed.substr(slash + 1), out_v);
+        return;
+    }
+    const std::string single = normalize_kv_type(trimmed, "");
+    if (!single.empty()) {
+        out_k = single;
+        out_v = single;
+    }
+}
+
+static void sync_kv_preset_from_types(LauncherConfig & c) {
+    c.kv_type_k = normalize_kv_type(c.kv_type_k, "q8_0");
+    c.kv_type_v = normalize_kv_type(c.kv_type_v, "q4_0");
+    c.kv_preset = c.kv_type_k + " / " + c.kv_type_v;
+}
+
+static std::string kv_type_to_native_flag(const std::string & t) {
+    const std::string n = normalize_kv_type(t, "auto");
+    if (n == "f16")  return "f16";
+    if (n == "q8_0") return "q8";
+    if (n == "q6_0") return "q6";
+    if (n == "q4_0") return "q4";
+    return "";
+}
+
+static std::string kv_type_to_classic_flag(const std::string & t) {
+    const std::string n = normalize_kv_type(t, "auto");
+    if (n == "f16")  return "f16";
+    if (n == "q8_0") return "q8_0";
+    if (n == "q6_0") return "q8_0"; // Classic llama-server lacks q6_0 KV; fall back cleanly to q8_0
+    if (n == "q4_0") return "q4_0";
+    return "";
+}
+
+static double kv_type_bytes_per_elem(const std::string & t, bool is_k) {
+    const std::string n = normalize_kv_type(t, "auto");
+    if (n == "f16")  return 2.0;
+    if (n == "q8_0") return 1.0625;
+    if (n == "q6_0") return 0.875;
+    if (n == "q4_0") return 0.625;
+    return is_k ? 1.0625 : 0.625; // auto sum = 1.6875
+}
+
 static void apply_vram_ram_baseline_defaults(LauncherConfig & cfg, uint64_t vram_total_mib, uint64_t vram_free_mib, uint64_t ram_avail_mib) {
     cfg.n_gpu_layers = 99;
-    cfg.kv_preset    = "q8_0 / q4_0";
+    cfg.kv_type_k    = "q8_0";
+    cfg.kv_type_v    = "q4_0";
+    sync_kv_preset_from_types(cfg);
     if (vram_total_mib >= 22000 && vram_free_mib >= 16000) {
         cfg.n_ctx = 131072; cfg.n_batch = 8192; cfg.n_ubatch = 8192;
     } else if (vram_total_mib >= 15000 && vram_free_mib >= 10000) {
@@ -844,7 +911,9 @@ json launcher_config_to_json(const LauncherConfig & c) {
         { "n_ctx",                c.n_ctx },
         { "cache_disk_mib",       c.cache_disk_mib },
         { "cache_ram",            c.cache_ram },
-        { "kv_preset",            c.kv_preset },
+        { "kv_type_k",            c.kv_type_k },
+        { "kv_type_v",            c.kv_type_v },
+        { "kv_preset",            c.kv_type_k + " / " + c.kv_type_v },
         { "topology",             c.topology },
         { "draft_nmax",           c.draft_nmax },
         { "host",                 c.host },
@@ -912,7 +981,17 @@ void launcher_config_apply_patch(LauncherConfig & c, const json & j) {
     gi("n_ctx", c.n_ctx);
     gi("cache_disk_mib", c.cache_disk_mib);
     gi("cache_ram", c.cache_ram);
-    gs("kv_preset", c.kv_preset);
+    {
+        const bool has_k = j.contains("kv_type_k") && j["kv_type_k"].is_string();
+        const bool has_v = j.contains("kv_type_v") && j["kv_type_v"].is_string();
+        const bool has_p = j.contains("kv_preset") && j["kv_preset"].is_string();
+        if (has_p) {
+            parse_legacy_kv_preset(j["kv_preset"].get<std::string>(), c.kv_type_k, c.kv_type_v);
+        }
+        if (has_k) c.kv_type_k = normalize_kv_type(j["kv_type_k"].get<std::string>(), c.kv_type_k);
+        if (has_v) c.kv_type_v = normalize_kv_type(j["kv_type_v"].get<std::string>(), c.kv_type_v);
+        sync_kv_preset_from_types(c);
+    }
     gi("topology", c.topology);
     gs("draft_nmax", c.draft_nmax);
     gs("host", c.host);
@@ -1083,8 +1162,11 @@ bool valinor_apply_snapshot_json(
             const double slot_pp = json_num(slot_j, "prompt_tok_per_s", 0.0);
             if (st == "decode") {
                 any_dec  = true;
-                best_tg  = std::max(best_tg, json_num(slot_j, "decode_tok_per_s", 0.0));
-                best_gen = std::max(best_gen, json_int(slot_j, "generated_tokens", 0));
+                const int sgen = json_int(slot_j, "generated_tokens", 0);
+                best_gen = std::max(best_gen, sgen);
+                if (sgen > 1) {
+                    best_tg = std::max(best_tg, json_num(slot_j, "decode_tok_per_s", 0.0));
+                }
                 if (slot_pp > 0.0) best_pp = std::max(best_pp, slot_pp);
                 best_tok_per_upd = std::max(best_tok_per_upd, json_num(slot_j, "tok_per_upd", 0.0));
                 if (json_bool(slot_j, "vision", false)) any_vis = true;
@@ -1140,7 +1222,7 @@ bool valinor_apply_snapshot_json(
                 }
                 ar.gen_tokens = std::max(0, json_int(slot_j, "decoded", 0));
                 const double dr = json_num(slot_j, "decode_rate", 0.0);
-                if (dr > 0.0) {
+                if (ar.gen_tokens > 1 && dr > 0.0) {
                     ar.tg_tps = dr;
                     best_tg   = std::max(best_tg, dr);
                 }
@@ -1206,8 +1288,10 @@ bool valinor_apply_snapshot_json(
             if (!any_pre && best_pp <= 0.0 && last_pp > 0.0) {
                 log_state.current_pp_tps = last_pp;
             }
+            const bool has_last_gen = last.contains("gen_n") && last["gen_n"].is_number();
+            const int last_gen_n = has_last_gen ? std::max(0, json_int(last, "gen_n", 0)) : -1;
             const double last_tg = json_num(last, "decode_tps", 0.0);
-            if (!any_dec && last_tg > 0.0) {
+            if (!any_dec && last_tg > 0.0 && (!has_last_gen || last_gen_n > 1)) {
                 log_state.current_tg_tps = last_tg;
             }
 
@@ -1329,7 +1413,7 @@ bool valinor_apply_snapshot_json(
                 }
                 if (slot_j.contains("decode_rate") && slot_j["decode_rate"].is_number()) {
                     const double dr = slot_j["decode_rate"].get<double>();
-                    if (dr > 0.0) target->tg_tps = dr;
+                    if (target->gen_tokens > 1 && dr > 0.0) target->tg_tps = dr;
                 }
                 if (slot_j.contains("elapsed_s") && slot_j["elapsed_s"].is_number()) {
                     const double el = slot_j["elapsed_s"].get<double>();
@@ -1410,9 +1494,13 @@ bool valinor_apply_requests_json(
 
         rec.gen_tokens = std::max(0, json_int(r, "gen_n", 0));
         rec.gen_ms     = std::max(0.0, json_num(r, "gen_ms", 0.0));
-        rec.tg_tps     = std::max(0.0, json_num(r, "decode_tps", 0.0));
-        if (rec.tg_tps <= 0.0 && rec.gen_tokens > 0 && rec.gen_ms > 0.0) {
-            rec.tg_tps = (double) rec.gen_tokens * 1000.0 / rec.gen_ms;
+        if (rec.gen_tokens > 1) {
+            rec.tg_tps = std::max(0.0, json_num(r, "decode_tps", 0.0));
+            if (rec.tg_tps <= 0.0 && rec.gen_ms > 0.0) {
+                rec.tg_tps = (double) rec.gen_tokens * 1000.0 / rec.gen_ms;
+            }
+        } else {
+            rec.tg_tps = 0.0;
         }
 
         rec.total_ms = (t_end > t_start && t_start > 0.0)
@@ -1461,7 +1549,7 @@ bool valinor_apply_requests_json(
         if (!log_state.is_live_pp && log_state.current_pp_tps <= 0.0 && newest.pp_tps > 0.0) {
             log_state.current_pp_tps = newest.pp_tps;
         }
-        if (!log_state.is_live_tg && log_state.current_tg_tps <= 0.0 && newest.tg_tps > 0.0) {
+        if (!log_state.is_live_tg && log_state.current_tg_tps <= 0.0 && newest.gen_tokens > 1 && newest.tg_tps > 0.0) {
             log_state.current_tg_tps = newest.tg_tps;
         }
         if (!log_state.has_draft_stats && newest.has_draft) {
@@ -1763,7 +1851,7 @@ void ValinorLauncherCore::telemetry_loop() {
                     (last_req_poll_at == std::chrono::steady_clock::time_point{}) ||
                     (now_tp - last_req_poll_at >= std::chrono::seconds(5));
                 if (need_reqs) {
-                    auto rres = valinor_local_http_request("GET", snap_host, snap_port, "/api/requests?limit=50", "", 1, hdrs);
+                    auto rres = valinor_local_http_request("GET", snap_host, snap_port, "/api/requests?limit=80", "", 1, hdrs);
                     if (rres.ok && !rres.body.empty()) {
                         try {
                             json rarr = json::parse(rres.body);
@@ -2076,6 +2164,8 @@ void ValinorLauncherCore::maybe_import_legacy_win_ini() {
             out.n_ubatch     = (int) GetPrivateProfileIntW(L"Config", L"UBatch", out.n_ubatch, path.c_str());
             out.cache_ram    = (int) GetPrivateProfileIntW(L"Config", L"CacheRam", out.cache_ram, path.c_str());
             out.kv_preset    = rs(L"KvPreset", out.kv_preset);
+            parse_legacy_kv_preset(out.kv_preset, out.kv_type_k, out.kv_type_v);
+            sync_kv_preset_from_types(out);
             out.topology     = (int) GetPrivateProfileIntW(L"Config", L"Topology", out.topology, path.c_str());
             out.ple_ram      = (int) GetPrivateProfileIntW(L"Config", L"PleRam", out.ple_ram, path.c_str());
             out.draft_nmax   = rs(L"DraftNMax", out.draft_nmax);
@@ -2350,6 +2440,15 @@ void ValinorLauncherCore::recompute_plan_locked(bool overwrite_fields) {
     else if (cfg_.topology == 2) { ov.tp_explicit = true; ov.tp_value = true; }
     else if (cfg_.topology == 3) { ov.tp_explicit = true; ov.tp_value = true; ov.tp_same_gpu_explicit = true; }
 
+    if (!overwrite_fields) {
+        const std::string c_ctk = kv_type_to_classic_flag(cfg_.kv_type_k);
+        const std::string c_ctv = kv_type_to_classic_flag(cfg_.kv_type_v);
+        if (!c_ctk.empty()) { ov.ctk_explicit = true; ov.ctk_value = c_ctk; }
+        if (!c_ctv.empty()) { ov.ctv_explicit = true; ov.ctv_value = c_ctv; }
+    }
+    if (cfg_.kv_host_sparse == "on")       { ov.kv_host_sparse_explicit = true; ov.kv_host_sparse_value = true; }
+    else if (cfg_.kv_host_sparse == "off") { ov.kv_host_sparse_explicit = true; ov.kv_host_sparse_value = false; }
+
     if (cfg_.parallel > 0) { ov.parallel_explicit = true; ov.parallel_value = cfg_.parallel; }
     if (cfg_.mmproj_lazy_gpu == "on")       { ov.mmproj_lazy_gpu_explicit = true; ov.mmproj_lazy_gpu_value = true; }
     else if (cfg_.mmproj_lazy_gpu == "off") { ov.mmproj_lazy_gpu_explicit = true; ov.mmproj_lazy_gpu_value = false; }
@@ -2363,7 +2462,9 @@ void ValinorLauncherCore::recompute_plan_locked(bool overwrite_fields) {
             cfg_.n_ubatch     = current_plan_.n_ubatch > 0 ? current_plan_.n_ubatch : cfg_.n_batch;
             cfg_.cache_ram    = current_plan_.cache_ram_mib;
             cfg_.n_gpu_layers = current_plan_.n_gpu_layers >= 0 ? current_plan_.n_gpu_layers : 99;
-            cfg_.kv_preset    = "q8_0 / q4_0";
+            cfg_.kv_type_k    = "q8_0";
+            cfg_.kv_type_v    = "q4_0";
+            sync_kv_preset_from_types(cfg_);
             cfg_.draft_nmax   = current_plan_.spec_n_max > 0 ? std::to_string(current_plan_.spec_n_max) : "Auto";
             if (cfg_.vocab_path.empty() && !eff_draft_path.empty()) {
                 std::string dv = discover_default_draft_vocab(current_plan_, cfg_.model_path, eff_draft_path);
@@ -2461,7 +2562,8 @@ std::string ValinorLauncherCore::compute_vram_estimate_fingerprint_locked() cons
         << "|" << cfg_.draft_nmax
         << "|" << cfg_.mmproj_path
         << "|" << cfg_.n_ctx
-        << "|" << cfg_.kv_preset
+        << "|" << cfg_.kv_type_k
+        << "|" << cfg_.kv_type_v
         << "|" << cfg_.topology
         << "|" << (cfg_.autopilot ? 1 : 0)
         << "|" << cfg_.mmproj_lazy_gpu
@@ -2625,9 +2727,8 @@ ValinorVramEstimate ValinorLauncherCore::compute_classic_vram_estimate_locked() 
         kv_layers = n_layers;
         kv_dim    = 1024ULL; // 8 KV heads x 128 head_dim
     }
-    double kv_bpe = 1.625; // q8_0 / q4_0
-    if (cfg_.kv_preset == "q8_0 / q8_0") kv_bpe = 2.125;
-    else if (cfg_.kv_preset == "f16 / f16") kv_bpe = 4.0;
+    const double kv_bpe = kv_type_bytes_per_elem(cfg_.kv_type_k, /*is_k=*/true)
+                        + kv_type_bytes_per_elem(cfg_.kv_type_v, /*is_k=*/false);
     const double kv_bytes_total = (double) ctx * (double) kv_layers * (double) kv_dim * kv_bpe;
     uint64_t kv_mib = (uint64_t) std::llround(kv_bytes_total / (double) mib / (double) world);
     if (current_plan_.kv_host_sparse && current_plan_.kv_host_sparse_mib > 0) {
@@ -3053,21 +3154,17 @@ void valinor_append_native_launch_args(
         args.push_back("--cache-disk");
         args.push_back(std::to_string(c.cache_disk_mib));
     }
-    // H3: Do NOT unconditionally force -ctk q8 -ctv q4 when Autopilot is enabled and
-    // kv_preset is still at the Classic default ("q8_0 / q4_0" / "Auto"); let Native
-    // Autopilot select f16/f16 on 20+ GiB GPUs and q8/q4 on tight 16 GiB GPUs!
-    if (!c.autopilot) {
-        std::string ctk = "q8", ctv = "q4";
-        if (c.kv_preset == "q8_0 / q8_0") { ctk = "q8"; ctv = "q8"; }
-        else if (c.kv_preset == "f16 / f16") { ctk = "f16"; ctv = "f16"; }
-        args.push_back("-ctk"); args.push_back(ctk);
-        args.push_back("-ctv"); args.push_back(ctv);
-    } else if (c.kv_preset == "q8_0 / q8_0") {
-        args.push_back("-ctk"); args.push_back("q8");
-        args.push_back("-ctv"); args.push_back("q8");
-    } else if (c.kv_preset == "f16 / f16") {
-        args.push_back("-ctk"); args.push_back("f16");
-        args.push_back("-ctv"); args.push_back("f16");
+    // Pass explicit -ctk / -ctv whenever user selects a concrete KV precision (f16/q8/q6/q4);
+    // ONLY omit -ctk or -ctv when that side is explicitly set to "auto" so Native Autopilot decides.
+    const std::string ctk = kv_type_to_native_flag(c.kv_type_k);
+    const std::string ctv = kv_type_to_native_flag(c.kv_type_v);
+    if (!ctk.empty()) {
+        args.push_back("-ctk");
+        args.push_back(ctk);
+    }
+    if (!ctv.empty()) {
+        args.push_back("-ctv");
+        args.push_back(ctv);
     }
 
     if (c.parallel > 0) {
@@ -3340,11 +3437,10 @@ LaunchSpec ValinorLauncherCore::build_launch_spec_locked(const LauncherConfig & 
         spec.args.push_back("-fa");
         spec.args.push_back(c.flash_attn);
     }
-    std::string ctk = "q8_0", ctv = "q4_0";
-    if (c.kv_preset == "q8_0 / q8_0") { ctk = "q8_0"; ctv = "q8_0"; }
-    else if (c.kv_preset == "f16 / f16") { ctk = "f16"; ctv = "f16"; }
-    spec.args.push_back("-ctk"); spec.args.push_back(ctk);
-    spec.args.push_back("-ctv"); spec.args.push_back(ctv);
+    const std::string ctk = kv_type_to_classic_flag(c.kv_type_k);
+    const std::string ctv = kv_type_to_classic_flag(c.kv_type_v);
+    if (!ctk.empty()) { spec.args.push_back("-ctk"); spec.args.push_back(ctk); }
+    if (!ctv.empty()) { spec.args.push_back("-ctv"); spec.args.push_back(ctv); }
 
     // Thinking & Reasoning flags
     if (c.reasoning == "on" || c.reasoning == "off") {
@@ -3492,7 +3588,8 @@ ConfigDiffSummary ValinorLauncherCore::compute_diff_locked() const {
     chk_cold("Context (-c)",      a.n_ctx != b.n_ctx);
     chk_cold("KV Disk Cache",     a.cache_disk_mib != b.cache_disk_mib);
     chk_cold("Cache RAM",         a.cache_ram != b.cache_ram);
-    chk_cold("KV Cache",          a.kv_preset != b.kv_preset);
+    chk_cold("KV Cache K",        a.kv_type_k != b.kv_type_k);
+    chk_cold("KV Cache V",        a.kv_type_v != b.kv_type_v);
     chk_cold("Topology",          a.topology != b.topology);
     chk_cold("Host",              a.host != b.host);
     chk_cold("Port",              a.port != b.port);
@@ -4251,7 +4348,9 @@ json ValinorLauncherCore::reset_safe_defaults() {
     cfg_.ple_ram              = 0;
     cfg_.cache_disk_mib       = 16384;
     cfg_.topology             = 0;
-    cfg_.kv_preset            = "q8_0 / q4_0";
+    cfg_.kv_type_k            = "q8_0";
+    cfg_.kv_type_v            = "q4_0";
+    sync_kv_preset_from_types(cfg_);
     cfg_.draft_nmax           = "Auto";
     cfg_.reasoning            = "auto";
     cfg_.reasoning_effort     = "default";

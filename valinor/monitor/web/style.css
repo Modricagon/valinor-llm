@@ -688,7 +688,7 @@ h2 small{font:400 .85rem var(--sans);color:var(--mute);margin-left:10px}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(clamp(200px,14vw,260px),1fr));gap:var(--gap)}
 .kpi{padding:clamp(16px,1.2vw,22px)}
 .kpi div{font-size:.88rem;color:var(--mute)}
-.kpi b{font-size:clamp(26px,1.5vw + 12px,38px);line-height:1.16;font-weight:750;white-space:nowrap;display:block;overflow:hidden;text-overflow:ellipsis;color:var(--ink-hi);margin-top:4px}
+.kpi b{font-size:clamp(22px,1.35vw + 10px,34px);line-height:1.16;font-weight:750;white-space:nowrap;display:block;overflow:hidden;text-overflow:ellipsis;color:var(--ink-hi);margin-top:4px}
 .kpi b small{font:500 .86rem var(--sans);color:var(--mute);margin-left:5px}
 .kpi p{margin:4px 0 0;font-size:.86rem;color:var(--mute)}
 .scroll{overflow-x:auto}

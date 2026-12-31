@@ -686,9 +686,9 @@ std::optional<KvDtype> parse_kv_dtype(std::string_view name) noexcept {
     };
     static constexpr Entry kTable[] = {
         {"f16", KvDtype::F16}, {"fp16", KvDtype::F16},
-        {"fp8", KvDtype::Fp8}, {"f8_e4m3", KvDtype::Fp8},
+        {"fp8", KvDtype::Fp8}, {"f8_e4m3", KvDtype::Fp8}, {"fp8_e4m3", KvDtype::Fp8}, {"e4m3", KvDtype::Fp8},
         {"q8",  KvDtype::Q8},  {"q8_0", KvDtype::Q8},
-        {"q6",  KvDtype::Q6},  {"q6_k", KvDtype::Q6},
+        {"q6",  KvDtype::Q6},  {"q6_0", KvDtype::Q6}, {"q6_k", KvDtype::Q6},
         {"q5",  KvDtype::Q5},  {"q5_0", KvDtype::Q5},
         {"q4",  KvDtype::Q4},  {"q4_0", KvDtype::Q4},
     };

@@ -523,13 +523,20 @@ input.mono{font-family:var(--mono);font-size:12px}
 .kpi-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:11px}
 .kpi-card{
   background:var(--sunk);border:1px solid var(--line-soft);border-radius:10px;padding:9px 10px;
+  min-width:0;overflow:hidden;
 }
-.kpi-card .k-lbl{font-size:11px;color:var(--mute);font-weight:600}
-.kpi-card .k-val{font-size:20px;font-weight:800;color:var(--ink-hi);line-height:1.15;margin-top:2px;white-space:nowrap}
+.kpi-card .k-lbl{font-size:11px;color:var(--mute);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi-card .k-val{
+  display:flex;align-items:baseline;gap:3px;min-width:0;max-width:100%;
+  font-size:clamp(13px,1.35vw,18px);font-weight:800;font-variant-numeric:tabular-nums;
+  color:var(--ink-hi);line-height:1.15;margin-top:2px;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;
+}
+.kpi-card .k-val .k-unit{font-size:max(10px,0.62em);font-weight:600;color:var(--mute);flex-shrink:0}
 .kpi-card .k-val.dec{color:var(--dec-hi)}
 .kpi-card .k-val.pre{color:var(--pre)}
 .kpi-card .k-val.aqua{color:var(--aqua-ink)}
-.kpi-card .k-sub{font-size:10.5px;color:var(--mute);margin-top:2px}
+.kpi-card .k-sub{font-size:10.5px;color:var(--mute);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 .hw-meters{display:flex;flex-direction:column;gap:9px}
 .meter-row{display:flex;flex-direction:column;gap:4px}
@@ -562,6 +569,20 @@ th:first-child,td:first-child{text-align:left}
 .req-mute{color:var(--mute)}
 tr.req-live.prefill td{background:color-mix(in oklab,var(--pre) 8%,transparent)}
 tr.req-live.decode td{background:color-mix(in oklab,var(--dec) 9%,transparent)}
+.req-pager{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  margin-top:8px;padding-top:8px;border-top:1px solid var(--line-soft);
+  font-size:11.5px;color:var(--mute);
+}
+.req-pager-info{font-variant-numeric:tabular-nums;white-space:nowrap}
+.req-pager-nav{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
+.req-pager-nav button{
+  min-height:24px;height:24px;min-width:26px;padding:0 7px;border-radius:6px;
+  font-size:11.5px;font-weight:650;font-variant-numeric:tabular-nums;
+}
+.req-pager-nav button[aria-current="page"]{
+  border-color:var(--dec);color:var(--dec-hi);background:var(--tab-active-bg);
+}
 
 /* Independent Collapsible Server Output Log Card */
 .log-dock{

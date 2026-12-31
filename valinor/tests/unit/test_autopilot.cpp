@@ -1039,12 +1039,52 @@ TEST_CASE("Autopilot exhaustive CLI/Env parser, enum helpers, rescue nudge, draf
     CHECK(kv_dtype_name(static_cast<KvDtype>(99)) == "q8");
 
     CHECK(parse_kv_dtype("f16").value() == KvDtype::F16);
+    CHECK(parse_kv_dtype("fp16").value() == KvDtype::F16);
     CHECK(parse_kv_dtype("fp8").value() == KvDtype::Fp8);
+    CHECK(parse_kv_dtype("f8_e4m3").value() == KvDtype::Fp8);
+    CHECK(parse_kv_dtype("fp8_e4m3").value() == KvDtype::Fp8);
+    CHECK(parse_kv_dtype("e4m3").value() == KvDtype::Fp8);
+    CHECK(parse_kv_dtype("q8").value() == KvDtype::Q8);
     CHECK(parse_kv_dtype("q8_0").value() == KvDtype::Q8);
     CHECK(parse_kv_dtype("q6").value() == KvDtype::Q6);
+    CHECK(parse_kv_dtype("q6_0").value() == KvDtype::Q6);
+    CHECK(parse_kv_dtype("q6_k").value() == KvDtype::Q6);
+    CHECK(parse_kv_dtype("q5").value() == KvDtype::Q5);
     CHECK(parse_kv_dtype("q5_0").value() == KvDtype::Q5);
+    CHECK(parse_kv_dtype("q4").value() == KvDtype::Q4);
     CHECK(parse_kv_dtype("q4_0").value() == KvDtype::Q4);
     CHECK_FALSE(parse_kv_dtype("invalid_kv").has_value());
+
+    // Monotonic KV VRAM sizing across explicit individual K/V dtypes (f16/f16 > q8/q8 > q8/q6 > q6/q6 > q8/q4 > q4/q4)
+    {
+        auto plan_with_kv = [](const char* k, const char* v) {
+            MockEnv env;
+            AutopilotInput in;
+            in.hw        = make_hw(false, 128, 120, {make_gpu(0, 110000, 24576, 256)});
+            in.model     = make_muse_q4k();
+            in.overrides = parse_user_overrides({"valinor-server", "-c", "65536", "-ctk", k, "-ctv", v}, env);
+            return plan_autopilot(in);
+        };
+        const auto p_f16  = plan_with_kv("f16", "f16");
+        const auto p_q88  = plan_with_kv("q8_0", "q8_0");
+        const auto p_q86  = plan_with_kv("q8_0", "q6_0");
+        const auto p_q66  = plan_with_kv("q6_0", "q6_0");
+        const auto p_q84  = plan_with_kv("q8_0", "q4_0");
+        const auto p_q44  = plan_with_kv("q4_0", "q4_0");
+        REQUIRE(p_f16.supported);
+        REQUIRE(p_q88.supported);
+        REQUIRE(p_q86.supported);
+        REQUIRE(p_q66.supported);
+        REQUIRE(p_q84.supported);
+        REQUIRE(p_q44.supported);
+        CHECK(p_q66.kv_k_dtype == KvDtype::Q6);
+        CHECK(p_q66.kv_v_dtype == KvDtype::Q6);
+        CHECK(p_f16.planned_state_kv_mib > p_q88.planned_state_kv_mib);
+        CHECK(p_q88.planned_state_kv_mib > p_q86.planned_state_kv_mib);
+        CHECK(p_q86.planned_state_kv_mib > p_q66.planned_state_kv_mib);
+        CHECK(p_q66.planned_state_kv_mib > p_q84.planned_state_kv_mib);
+        CHECK(p_q84.planned_state_kv_mib > p_q44.planned_state_kv_mib);
+    }
 
     CHECK(host_arena_mode_name(HostArenaMode::AllVram) == "ALL_VRAM");
     CHECK(host_arena_mode_name(HostArenaMode::DenseHostStream) == "DENSE_HOST_STREAM");

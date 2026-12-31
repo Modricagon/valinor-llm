@@ -232,11 +232,33 @@
         </div>
 
         <div class="cfg-field">
-          <div class="field-lbl"><span class="name">KV Cache</span> <span class="tip-q" data-tip="kv_preset" tabindex="0">?</span></div>
-          <select id="cfg-kv-preset">
-            <option value="q8_0 / q4_0">q8_0 / q4_0 (Recommended)</option>
-            <option value="q8_0 / q8_0">q8_0 / q8_0</option>
-            <option value="f16 / f16">f16 / f16 (Full)</option>
+          <div class="field-lbl"><span class="name">Host Sparse KV</span> <span class="tip-q" data-tip="kv_host_sparse" tabindex="0">?</span></div>
+          <select id="cfg-kv-host-sparse">
+            <option value="auto">Auto</option>
+            <option value="on">Force On</option>
+            <option value="off">Force Off</option>
+          </select>
+        </div>
+
+        <div class="cfg-field">
+          <div class="field-lbl"><span class="name">KV Cache K (-ctk)</span> <span class="tip-q" data-tip="kv_type_k" tabindex="0">?</span></div>
+          <select id="cfg-kv-k">
+            <option value="auto">Auto (Autopilot)</option>
+            <option value="f16">f16 (Full)</option>
+            <option value="q8_0">q8 (Recommended)</option>
+            <option value="q6_0">q6 (Native)</option>
+            <option value="q4_0">q4 (Compact)</option>
+          </select>
+        </div>
+
+        <div class="cfg-field">
+          <div class="field-lbl"><span class="name">KV Cache V (-ctv)</span> <span class="tip-q" data-tip="kv_type_v" tabindex="0">?</span></div>
+          <select id="cfg-kv-v">
+            <option value="auto">Auto (Autopilot)</option>
+            <option value="f16">f16 (Full)</option>
+            <option value="q8_0">q8 (High)</option>
+            <option value="q6_0">q6 (Native)</option>
+            <option value="q4_0">q4 (Recommended)</option>
           </select>
         </div>
 
@@ -413,6 +435,10 @@
           </tbody>
         </table>
       </div>
+      <div class="req-pager" id="req-pager" hidden>
+        <span class="req-pager-info" id="req-pager-info"></span>
+        <nav class="req-pager-nav" id="req-pager-nav" aria-label="Recent requests pages"></nav>
+      </div>
     </section>
   </div>
 
@@ -571,10 +597,6 @@
         <div class="modal-section">
           <h3>Valinor VRAM Reclamation, MoE Cache &amp; Speculative Tuning</h3>
           <div class="cfg-grid">
-            <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Host Sparse KV</span> <span class="tip-q" data-tip="kv_host_sparse" tabindex="0">?</span></div>
-              <select id="cfg-kv-host-sparse"><option value="auto">Auto</option><option value="on">Force On</option><option value="off">Force Off</option></select>
-            </div>
             <div class="cfg-field">
               <div class="field-lbl"><span class="name">Dynamic UBatch (n_kv)</span> <span class="tip-q" data-tip="ubatch_fit_nkv" tabindex="0">?</span></div>
               <select id="cfg-ubatch-fit-nkv"><option value="auto">Auto</option><option value="on">Force On</option><option value="off">Force Off</option></select>

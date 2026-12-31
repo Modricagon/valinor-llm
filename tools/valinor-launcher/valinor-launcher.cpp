@@ -1442,15 +1442,35 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         bool native_cfg_pass = false;
         {
             LauncherConfig def_cfg;
-            const bool def_ok = (def_cfg.mmproj_lazy_gpu == "auto") && (def_cfg.cache_disk_mib == 16384);
+            const bool def_ok = (def_cfg.mmproj_lazy_gpu == "auto") &&
+                                (def_cfg.cache_disk_mib == 16384) &&
+                                (def_cfg.kv_type_k == "q8_0") &&
+                                (def_cfg.kv_type_v == "q4_0") &&
+                                (def_cfg.kv_preset == "q8_0 / q4_0") &&
+                                (ValinorLogState::MAX_RECENT_REQUESTS == 80);
 
             // JSON round-trip + missing key preserves 16384 default + invalid mmproj_lazy_gpu resets to auto
             json jdef = launcher_config_to_json(def_cfg);
             const bool ser_ok = jdef.value("cache_disk_mib", -1) == 16384 &&
-                                jdef.value("mmproj_lazy_gpu", "") == "auto";
+                                jdef.value("mmproj_lazy_gpu", "") == "auto" &&
+                                jdef.value("kv_type_k", "") == "q8_0" &&
+                                jdef.value("kv_type_v", "") == "q4_0" &&
+                                jdef.value("kv_preset", "") == "q8_0 / q4_0";
             LauncherConfig c_miss;
             launcher_config_apply_patch(c_miss, json { { "n_ctx", 32768 }, { "mmproj_lazy_gpu", "invalid_val" } });
             const bool miss_ok = (c_miss.cache_disk_mib == 16384) && (c_miss.mmproj_lazy_gpu == "auto");
+
+            // Legacy kv_preset migration & individual kv_type_k / kv_type_v patching (incl. q6_0 and auto)
+            LauncherConfig c_leg1, c_leg2, c_leg3, c_ind;
+            launcher_config_apply_patch(c_leg1, json { { "kv_preset", "q8_0 / q8_0" } });
+            launcher_config_apply_patch(c_leg2, json { { "kv_preset", "f16 / f16" } });
+            launcher_config_apply_patch(c_leg3, json { { "kv_preset", "auto" } });
+            launcher_config_apply_patch(c_ind,  json { { "kv_type_k", "q6_0" }, { "kv_type_v", "q4_0" } });
+            const bool kv_mig_ok =
+                c_leg1.kv_type_k == "q8_0" && c_leg1.kv_type_v == "q8_0" && c_leg1.kv_preset == "q8_0 / q8_0" &&
+                c_leg2.kv_type_k == "f16"  && c_leg2.kv_type_v == "f16"  && c_leg2.kv_preset == "f16 / f16" &&
+                c_leg3.kv_type_k == "auto" && c_leg3.kv_type_v == "auto" && c_leg3.kv_preset == "auto / auto" &&
+                c_ind.kv_type_k  == "q6_0" && c_ind.kv_type_v  == "q4_0" && c_ind.kv_preset  == "q6_0 / q4_0";
 
             LauncherConfig c_8g;
             launcher_config_apply_patch(c_8g, json { { "cache_disk_mib", 8192 }, { "mmproj_lazy_gpu", "on" } });
@@ -1468,7 +1488,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             };
 
             // Case A: default/auto mmproj_lazy_gpu + default 16384 cache_disk_mib + default 1024 cache_ram
-            //         -> NEVER emits --no-mmproj-lazy-gpu; DOES emit --cache-ram 1024; omits -b/-ub at Autopilot 8192 baseline
+            //         + default q8_0/q4_0 MUST emit -ctk q8 -ctv q4 even with Autopilot ON!
             LauncherConfig ca;
             ca.model_path  = "muse.gguf";
             ca.mmproj_path = "mmproj.gguf";
@@ -1481,8 +1501,39 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                                   !has_arg(args_a, "--no-cache-disk") &&
                                   has_arg_pair(args_a, "--cache-ram", "1024") &&
                                   !has_arg(args_a, "--no-cache-ram") &&
+                                  has_arg_pair(args_a, "-ctk", "q8") &&
+                                  has_arg_pair(args_a, "-ctv", "q4") &&
                                   !has_arg(args_a, "-b") &&
                                   !has_arg(args_a, "-ub");
+
+            // Case A2: q6_0 / q4_0 emits -ctk q6 -ctv q4; auto / auto omits both; auto / q6_0 omits -ctk only!
+            LauncherConfig ca_q6 = ca;
+            ca_q6.kv_type_k = "q6_0";
+            ca_q6.kv_type_v = "q4_0";
+            std::vector<std::string> args_q6;
+            std::vector<std::pair<std::string, std::string>> env_q6;
+            valinor_append_native_launch_args(ca_q6, true, "keys.txt", false, "", args_q6, env_q6, /*dry_run=*/true);
+
+            LauncherConfig ca_auto = ca;
+            ca_auto.kv_type_k = "auto";
+            ca_auto.kv_type_v = "auto";
+            std::vector<std::string> args_auto;
+            std::vector<std::pair<std::string, std::string>> env_auto;
+            valinor_append_native_launch_args(ca_auto, true, "keys.txt", false, "", args_auto, env_auto, /*dry_run=*/true);
+
+            LauncherConfig ca_mix = ca;
+            ca_mix.kv_type_k = "auto";
+            ca_mix.kv_type_v = "q6_0";
+            std::vector<std::string> args_mix;
+            std::vector<std::pair<std::string, std::string>> env_mix;
+            valinor_append_native_launch_args(ca_mix, true, "keys.txt", false, "", args_mix, env_mix, /*dry_run=*/false);
+
+            const bool cli_kv_ok = has_arg_pair(args_q6, "-ctk", "q6") &&
+                                   has_arg_pair(args_q6, "-ctv", "q4") &&
+                                   !has_arg(args_auto, "-ctk") &&
+                                   !has_arg(args_auto, "-ctv") &&
+                                   !has_arg(args_mix, "-ctk") &&
+                                   has_arg_pair(args_mix, "-ctv", "q6");
 
             // Case B: mmproj_lazy_gpu="on" + cache_disk_mib=8192 + cache_ram=4096 + explicit -b/-ub + draft_nmax="0"
             LauncherConfig cb = ca;
@@ -1565,7 +1616,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 !valinor_is_native_supported_arch("hy_v4_flash") &&
                 !valinor_is_native_supported_arch("");
 
-            native_cfg_pass = def_ok && ser_ok && miss_ok && rt_ok && cli_a_ok && cli_b_ok && cli_c_ok && cli_d_ok && arch_ok;
+            native_cfg_pass = def_ok && ser_ok && miss_ok && kv_mig_ok && rt_ok && cli_a_ok && cli_kv_ok && cli_b_ok && cli_c_ok && cli_d_ok && arch_ok;
         }
 
         // Verify Issues #3, #4, #5: Native snapshot prefill/decode/last/active_slots/draft clamping & /api/requests
@@ -1833,7 +1884,73 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                                req_ls.recent_requests[4].draft_acc_pct > 74.9 &&
                                req_ls.recent_requests[4].draft_acc_pct < 75.1;
 
-            native_telem_pass = p1_ok && p2_ok && p3_ok && p4_ok && p4b_null_ok && p4b_gt_ok && p5_ok;
+            // 6. Single-token (gen_n <= 1) requests MUST force tg_tps == 0.0 and NEVER overwrite current_tg_tps!
+            ValinorLogState st_1tok;
+            st_1tok.reset_for_start();
+            st_1tok.current_tg_tps = 115.5;
+            const json reqs_1tok = json::array({
+                {
+                    { "task", 99 },
+                    { "t_start", 1798564300.0 },
+                    { "t_end", 1798564300.5 },
+                    { "prompt_total", 1024 },
+                    { "prompt_n", 1024 },
+                    { "prompt_ms", 400.0 },
+                    { "prefill_tps", 2560.0 },
+                    { "gen_n", 1 },
+                    { "gen_ms", 0.01 },
+                    { "decode_tps", 100000.0 },
+                },
+            });
+            const bool p6_req_ok = valinor_apply_requests_json(reqs_1tok, st_1tok) &&
+                                   st_1tok.recent_requests.size() == 1 &&
+                                   st_1tok.recent_requests[0].gen_tokens == 1 &&
+                                   st_1tok.recent_requests[0].tg_tps == 0.0 &&
+                                   st_1tok.current_tg_tps > 115.0 && st_1tok.current_tg_tps < 116.0;
+            std::string eng_1tok;
+            int loop_1tok = 1;
+            bool loaded_1tok = false;
+            const json snap_1tok_last = {
+                { "engine", "valinor-native" },
+                { "model_loaded", true },
+                { "slots", json::array({ { { "slot_id", 0 }, { "state", "idle" } } }) },
+                { "active_slots", json::array() },
+                { "last", { { "task", 99 }, { "gen_n", 1 }, { "decode_tps", 100000.0 }, { "prefill_tps", 2560.0 } } },
+            };
+            const bool p6_snap_ok = valinor_apply_snapshot_json(snap_1tok_last, "127.0.0.1", 18480, st_1tok, eng_1tok, loop_1tok, loaded_1tok) &&
+                                    st_1tok.current_tg_tps > 115.0 && st_1tok.current_tg_tps < 116.0;
+
+            ValinorLogState lp_1tok;
+            lp_1tok.reset_for_start();
+            lp_1tok.current_tg_tps = 92.4;
+            lp_1tok.feed_line("slot print_timing: id  0 | task 30 | prompt eval time =     400.00 ms /  1024 tokens (    0.39 ms per token,  2560.00 tokens per second)", "12:01:00");
+            lp_1tok.feed_line("slot print_timing: id  0 | task 30 |        eval time =       0.01 ms /     1 tokens (    0.01 ms per token, 100000.00 tokens per second)", "12:01:00");
+            lp_1tok.feed_line("slot      release: id  0 | task 30 | stop processing: n_past = 1025, truncated = 0", "12:01:00");
+            const bool p6_log_ok = lp_1tok.recent_requests.size() == 1 &&
+                                   lp_1tok.recent_requests[0].gen_tokens == 1 &&
+                                   lp_1tok.recent_requests[0].tg_tps == 0.0 &&
+                                   lp_1tok.current_tg_tps > 92.0 && lp_1tok.current_tg_tps < 93.0;
+
+            // Verify HTML exposes individual K/V selectors, req-pager, and single Host Sparse KV on main card
+            bool html_ui_ok = false;
+            if (r_html && r_html->status == 200) {
+                const std::string & hb = r_html->body;
+                const size_t pos_sparse1 = hb.find("id=\"cfg-kv-host-sparse\"");
+                const size_t pos_sparse2 = (pos_sparse1 == std::string::npos) ? std::string::npos
+                                         : hb.find("id=\"cfg-kv-host-sparse\"", pos_sparse1 + 1);
+                const size_t pos_modal   = hb.find("id=\"modal-advanced\"");
+                html_ui_ok = hb.find("id=\"cfg-kv-k\"") != std::string::npos &&
+                             hb.find("id=\"cfg-kv-v\"") != std::string::npos &&
+                             hb.find("id=\"cfg-kv-preset\"") == std::string::npos &&
+                             hb.find("id=\"req-pager\"") != std::string::npos &&
+                             pos_sparse1 != std::string::npos &&
+                             pos_sparse2 == std::string::npos &&
+                             pos_modal != std::string::npos &&
+                             pos_sparse1 < pos_modal;
+            }
+
+            native_telem_pass = p1_ok && p2_ok && p3_ok && p4_ok && p4b_null_ok && p4b_gt_ok && p5_ok &&
+                                p6_req_ok && p6_snap_ok && p6_log_ok && html_ui_ok;
         }
 
         // Verify Issue #2B: Native dry-run JSON parsing into ValinorVramEstimate (full + ranks[0] fallback + reject)

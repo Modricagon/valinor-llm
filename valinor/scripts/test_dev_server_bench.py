@@ -1323,6 +1323,8 @@ class TestDevServerBenchHardening(unittest.TestCase):
             cmd = captured_cmds[0]
             self.assertIn("--parallel", cmd)
             self.assertEqual(cmd[cmd.index("--parallel") + 1], "8")
+            self.assertIn("--monitor-data-dir", cmd)
+            self.assertEqual(cmd[cmd.index("--monitor-data-dir") + 1], "none")
             self.assertEqual(errs, [])
 
             # Default CLI --concurrency is "auto"
@@ -1601,6 +1603,33 @@ class TestDevServerBenchHardening(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
+
+    def test_20_phase4c_single_token_null_decode_tps(self) -> None:
+        """Single-token (gen_n == 1) rows legitimately have decode_tps=None while gen_n > 1 requires finite decode_tps."""
+        snap = {
+            "history": {"prefill": [0.0, 2500.0], "decode": [0.0, 120.0]},
+            "metrics": {"spec": {"drafted": 10, "accepted": 8, "acceptance": 0.8, "steps": 2, "mean_len": 4.0}},
+        }
+        summary = {"since_restart": {"requests": 2, "decode_tps": 120.0, "prefill_tps": 2500.0, "draft_acceptance": 0.8}}
+        rows_ok = [
+            {"t_start": 100.0, "t_end": 100.4, "prompt_n": 1024, "prefill_tps": 2560.0, "gen_n": 1, "decode_tps": None},
+            {"t_start": 101.0, "t_end": 102.0, "prompt_n": 512, "prefill_tps": 2400.0, "gen_n": 20, "decode_tps": 120.0},
+        ]
+        res_ok = dsb.evaluate_phase4c_telemetry(
+            snapshot=snap, requests_rows=rows_ok, summary_doc=summary,
+            expected_completed_requests=2, cold_prefill_peak_tps=2560.0, strict_hardening=True,
+        )
+        self.assertTrue(res_ok["pass"], res_ok["detail"])
+
+        rows_bad = [
+            {"t_start": 100.0, "t_end": 101.0, "prompt_n": 512, "prefill_tps": 2400.0, "gen_n": 10, "decode_tps": None},
+        ]
+        res_bad = dsb.evaluate_phase4c_telemetry(
+            snapshot=snap, requests_rows=rows_bad, summary_doc=summary,
+            expected_completed_requests=1, cold_prefill_peak_tps=2560.0, strict_hardening=True,
+        )
+        self.assertFalse(res_bad["pass"])
+        self.assertFalse(res_bad["invariants"]["request_log_completeness"]["pass"])
 
 
 if __name__ == "__main__":
