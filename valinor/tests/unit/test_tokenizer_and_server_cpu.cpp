@@ -392,6 +392,260 @@ TEST_CASE("WP1.8: Hand-written DFA UTF-8 pre-tokenizer (Inkling2 / Llama3 / Qwen
         for (auto sv : p) joined.append(sv);
         CHECK(joined == text);
     }
+
+    // Tekken V7 (Cascade-3): single-digit \p{N}, no trailing contraction suffix,
+    // optional leading punctuation before letters, trailing [\r\n/]* on punct, whitespace lookahead.
+    {
+        const auto p = pretokenize_dfa(
+            "Don't stop! It's 2026, HTMLParser HTTP 200 OK.\n/foo.bar   baz\n\n",
+            PreTokenizerKind::Tekken);
+        std::string joined;
+        for (auto sv : p) joined.append(sv);
+        CHECK(joined == "Don't stop! It's 2026, HTMLParser HTTP 200 OK.\n/foo.bar   baz\n\n");
+        CHECK(p[0] == "Don");
+        CHECK(p[1] == "'t");
+        CHECK(p[2] == " stop");
+        CHECK(p[3] == "!");
+        CHECK(p[4] == " It");
+        CHECK(p[5] == "'s");
+        CHECK(p[6] == " ");
+        CHECK(p[7] == "2");
+        CHECK(p[8] == "0");
+        CHECK(p[9] == "2");
+        CHECK(p[10] == "6");
+        CHECK(p[11] == ",");
+        CHECK(p[12] == " HTMLParser");
+        CHECK(p[13] == " HTTP");
+        CHECK(p[14] == " ");
+        CHECK(p[15] == "2");
+        CHECK(p[16] == "0");
+        CHECK(p[17] == "0");
+        CHECK(p[18] == " OK");
+        CHECK(p[19] == ".\n/");
+        CHECK(p[20] == "foo");
+        CHECK(p[21] == ".bar");
+        CHECK(p[22] == "  ");
+        CHECK(p[23] == " baz");
+        CHECK(p[24] == "\n\n");
+    }
+
+    // Tekken uppercase contractions, Unicode digits, CJK, combining marks, and space+punct
+    {
+        const std::string text = "DON'T I've \xD9\xA1\xD9\xA2 \xE4\xB8\xAD\xE6\x96\x87 !\xCC\x81! ???\r\n/";
+        const auto p = pretokenize_dfa(text, PreTokenizerKind::Tekken);
+        std::string joined;
+        for (auto sv : p) joined.append(sv);
+        CHECK(joined == text);
+        CHECK(p[0] == "DON");
+        CHECK(p[1] == "'T");
+        CHECK(p[2] == " I");
+        CHECK(p[3] == "'ve");
+        CHECK(p[4] == " ");
+        CHECK(p[5] == "\xD9\xA1"); // U+0661 single digit
+        CHECK(p[6] == "\xD9\xA2"); // U+0662 single digit
+        CHECK(p[7] == " \xE4\xB8\xAD\xE6\x96\x87");
+        CHECK(p[8] == " !\xCC\x81!"); // space + punct+combining-mark run (Branch 4)
+        CHECK(p[9] == " ???\r\n/");
+        CHECK(p.size() == 10u);
+    }
+
+    // Tekken single punct prefix + combining mark (Branch 1) vs multi-punct + combining mark (Branch 4)
+    {
+        const std::string text1 = "!\xCC\x81!";
+        const auto p1 = pretokenize_dfa(text1, PreTokenizerKind::Tekken);
+        REQUIRE(p1.size() == 2u);
+        CHECK(p1[0] == "!\xCC\x81");
+        CHECK(p1[1] == "!");
+
+        const std::string text2 = "!!\xCC\x81!";
+        const auto p2 = pretokenize_dfa(text2, PreTokenizerKind::Tekken);
+        REQUIRE(p2.size() == 1u);
+        CHECK(p2[0] == text2);
+    }
+}
+
+TEST_CASE("WP2.2A: PreTokenizerKind::Tekken GGUF loading & special tokens") {
+    // Construct a minimal in-memory GgufFile with tokenizer.pre = "tekken"
+    // and omitted add_bos_token to exercise the Tekken default add_bos_token=true path.
+    core::GgufFile gguf{};
+    auto put_str = [&](const std::string& k, const std::string& v) {
+        core::GgufValue gv{};
+        gv.type    = core::GgufValueType::String;
+        gv.data    = v;
+        gguf.kv[k] = std::move(gv);
+    };
+    auto put_u32 = [&](const std::string& k, uint32_t v) {
+        core::GgufValue gv{};
+        gv.type    = core::GgufValueType::Uint32;
+        gv.data    = v;
+        gguf.kv[k] = std::move(gv);
+    };
+
+    put_str("tokenizer.model", "gpt2");
+    put_str("tokenizer.pre", "tekken");
+    put_u32("tokenizer.bos_token_id", 1u);
+    put_u32("tokenizer.eos_token_id", 11u);
+    put_u32("tokenizer.unknown_token_id", 0u);
+    put_u32("tokenizer.padding_token_id", 11u);
+
+    core::GgufArray tok_arr{};
+    tok_arr.element_type = core::GgufValueType::String;
+    core::GgufArray tt_arr{};
+    tt_arr.element_type = core::GgufValueType::Int32;
+
+    auto push_tok = [&](const std::string& s, int32_t tt) {
+        core::GgufValue tv{};
+        tv.type = core::GgufValueType::String;
+        tv.data = s;
+        tok_arr.elements.push_back(std::move(tv));
+        core::GgufValue ttv{};
+        ttv.type = core::GgufValueType::Int32;
+        ttv.data = tt;
+        tt_arr.elements.push_back(std::move(ttv));
+    };
+
+    // 0..19: Cascade-3-style control & user-defined specials
+    push_tok("<unk>", 3);
+    push_tok("<s>", 3);
+    push_tok("</s>", 3);
+    push_tok("[INST]", 3);
+    push_tok("[/INST]", 3);
+    push_tok("[AVAILABLE_TOOLS]", 3);
+    push_tok("[/AVAILABLE_TOOLS]", 3);
+    push_tok("[TOOL_RESULTS]", 3);
+    push_tok("[/TOOL_RESULTS]", 3);
+    push_tok("[TOOL_CALLS]", 3);
+    push_tok("<|im_start|>", 3);
+    push_tok("<|im_end|>", 3);
+    push_tok("<think>", 4);
+    push_tok("</think>", 4);
+    push_tok("<tool_call>", 4);
+    push_tok("</tool_call>", 4);
+    push_tok("<tool_response>", 4);
+    push_tok("</tool_response>", 4);
+    push_tok("<SPECIAL_18>", 3);
+    push_tok("<SPECIAL_19>", 3);
+
+    // 20..275: all 256 GPT-2 byte-unicode base tokens
+    for (int b = 0; b < 256; ++b) {
+        const char ch = static_cast<char>(b);
+        push_tok(gpt2_bytes_to_unicode(std::string_view(&ch, 1u)), 1);
+    }
+    // Add a couple of merges
+    push_tok("12", 1);
+    tok_arr.element_count = tok_arr.elements.size();
+    tt_arr.element_count  = tt_arr.elements.size();
+
+    core::GgufArray mg_arr{};
+    mg_arr.element_type = core::GgufValueType::String;
+    {
+        core::GgufValue mv{};
+        mv.type = core::GgufValueType::String;
+        mv.data = std::string("1 2");
+        mg_arr.elements.push_back(std::move(mv));
+    }
+    mg_arr.element_count = mg_arr.elements.size();
+
+    auto put_arr = [&](const std::string& k, core::GgufArray arr) {
+        core::GgufValue gv{};
+        gv.type    = core::GgufValueType::Array;
+        gv.data    = std::move(arr);
+        gguf.kv[k] = std::move(gv);
+    };
+    put_arr("tokenizer.tokens", std::move(tok_arr));
+    put_arr("tokenizer.token_type", std::move(tt_arr));
+    put_arr("tokenizer.merges", std::move(mg_arr));
+
+    auto res = Tokenizer::from_gguf_file(gguf);
+    REQUIRE(res.ok());
+    const Tokenizer& tok = res.value();
+    CHECK(tok.pre_tokenizer() == PreTokenizerKind::Tekken);
+    CHECK(tok.bos_token_id() == 1);
+    CHECK(tok.eos_token_id() == 11);
+    CHECK(tok.default_add_bos());
+    CHECK(tok.is_eog(11, false));
+    CHECK(tok.is_eog(2, false));
+
+    // Even though "1 2" is in merges, Tekken single-digit pre-tokenization MUST keep "1" and "2" separate!
+    auto enc_num = tok.encode("12", EncodeOptions{false, false, false});
+    REQUIRE(enc_num.ok());
+    REQUIRE(enc_num.value().size() == 2u);
+    CHECK(tok.decode(enc_num.value(), false) == "12");
+
+    // Control & UserDefined specials split cleanly around normal text
+    const std::string chat = "<|im_start|>user\nHi <SPECIAL_18><|im_end|>\n<|im_start|>assistant\n<think>42</think>";
+    auto enc_chat = tok.encode_prompt(chat, true);
+    REQUIRE(enc_chat.ok());
+    CHECK(enc_chat.value().front() == 1); // BOS auto-prepended
+    CHECK(enc_chat.value()[1] == 10);     // <|im_start|>
+    CHECK(tok.decode(enc_chat.value(), false) == "<s>" + chat);
+
+    // With parse_special=false, Control tokens stay literal bytes while UserDefined tokens (<think>) still match
+    auto enc_ud = tok.encode("<|im_start|> <think>1</think>", EncodeOptions{false, false, false});
+    REQUIRE(enc_ud.ok());
+    bool has_ctrl_start = false;
+    bool has_ud_think   = false;
+    for (int32_t id : enc_ud.value()) {
+        if (id == 10) has_ctrl_start = true;
+        if (id == 12) has_ud_think = true;
+    }
+    CHECK_FALSE(has_ctrl_start);
+    CHECK(has_ud_think);
+
+    // Optional live GGUF parity check against external reference JSON (env-gated, 0 hardcoded host paths)
+    const char* tekken_gguf_env = std::getenv("VALINOR_TEST_TEKKEN_MODEL_PATH");
+    const char* tekken_ref_env  = std::getenv("VALINOR_TEST_TEKKEN_REF_JSON");
+    if (tekken_gguf_env != nullptr && tekken_gguf_env[0] != '\0' &&
+        std::filesystem::exists(tekken_gguf_env)) {
+        auto real_res = Tokenizer::load_from_gguf_path(tekken_gguf_env);
+        REQUIRE_MESSAGE(real_res.ok(), real_res.status().to_string());
+        const Tokenizer& real_tok = real_res.value();
+        CHECK(real_tok.pre_tokenizer() == PreTokenizerKind::Tekken);
+        CHECK(real_tok.vocab_size() == 131072u);
+        CHECK(real_tok.bos_token_id() == 1);
+        CHECK(real_tok.eos_token_id() == 11);
+
+        if (tekken_ref_env != nullptr && tekken_ref_env[0] != '\0' &&
+            std::filesystem::exists(tekken_ref_env)) {
+            core::RealFileSystem osfs;
+            auto raw_json = osfs.read_all(tekken_ref_env);
+            REQUIRE(raw_json.ok());
+            const std::string js_str(raw_json.value().begin(), raw_json.value().end());
+            const auto cases = nlohmann::json::parse(js_str);
+            REQUIRE(cases.is_array());
+            for (const auto& c : cases) {
+                const std::string name          = c.at("name").get<std::string>();
+                const std::string text          = c.at("text").get<std::string>();
+                const bool        add_special   = c.at("add_special").get<bool>();
+                const bool        parse_special = c.at("parse_special").get<bool>();
+                const auto        expected_ids  = c.at("tokens").get<std::vector<int32_t>>();
+                EncodeOptions eo{};
+                eo.add_bos       = add_special;
+                eo.add_eos       = false;
+                eo.parse_special = parse_special;
+                auto got = real_tok.encode(text, eo);
+                const std::string err_msg = name + ": " + got.status().to_string();
+                REQUIRE_MESSAGE(got.ok(), err_msg);
+                std::string diff_msg = "Tekken token mismatch on case '" + name + "'";
+                if (got.value() != expected_ids) {
+                    diff_msg += " got_len=" + std::to_string(got.value().size()) +
+                                " exp_len=" + std::to_string(expected_ids.size());
+                    const size_t lim = std::min(got.value().size(), expected_ids.size());
+                    for (size_t i = 0; i < lim; ++i) {
+                        if (got.value()[i] != expected_ids[i]) {
+                            diff_msg += " first_diff@" + std::to_string(i) +
+                                        " got=" + std::to_string(got.value()[i]) +
+                                        "('" + std::string(real_tok.token_text(got.value()[i])) + "')" +
+                                        " exp=" + std::to_string(expected_ids[i]) +
+                                        "('" + std::string(real_tok.token_text(expected_ids[i])) + "')";
+                            break;
+                        }
+                    }
+                }
+                CHECK_MESSAGE(got.value() == expected_ids, diff_msg);
+            }
+        }
+    }
 }
 
 TEST_CASE("WP1.8: BPE merge engine, special-token trie, EOG/EOM, and SentencePiece fallback") {

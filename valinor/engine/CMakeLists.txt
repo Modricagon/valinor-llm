@@ -15,6 +15,7 @@ add_library(valinor_engine STATIC
     src/blocks/attention_block.cpp
     src/blocks/dense_ffn_block.cpp
     src/blocks/lm_head_block.cpp
+    src/blocks/moe_block.cpp
     src/blocks/recurrent_block.cpp
     src/model_runner.cpp
     src/parity.cpp
@@ -33,6 +34,7 @@ add_library(valinor_engine STATIC
     src/kernels/kv_layout.cpp
     src/kernels/fused_ops_dispatch.cpp
     src/kernels/mamba2_dispatch.cpp
+    src/kernels/moe_dispatch.cpp
     src/kernels/paged_attention_dispatch.cpp
     src/kernels/tp_sampler_dispatch.cpp
     src/kernels/reference_cpu.cpp
@@ -91,6 +93,7 @@ if(VALINOR_ENABLE_HIP)
         src/kernels/splitk_reduce.hip
         src/kernels/fused_ops.hip
         src/kernels/mamba2.hip
+        src/kernels/moe_kernels.hip
         src/kernels/paged_attention_k_f16.hip
         src/kernels/paged_attention_k_fp8.hip
         src/kernels/paged_attention_k_q8.hip

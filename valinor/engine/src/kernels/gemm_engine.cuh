@@ -4809,6 +4809,12 @@ core::Status launch_trait_preload_module(const runtime::HipStream& stream) {
     return detail_launch::check_hip_launch("k_quant_tu_preload_nop");
 }
 
+} // namespace valinor::engine::kernels::device
+
+#include "moe_engine.cuh"
+
+namespace valinor::engine::kernels::device {
+
 template <typename Trait>
 const detail::QuantKernelOps* make_trait_ops() noexcept {
     static const detail::QuantKernelOps kOps = []() {
@@ -4826,6 +4832,10 @@ const detail::QuantKernelOps* make_trait_ops() noexcept {
         ops.gemm_f16_gfx12_fp8   = &launch_gemm_f16_gfx12_fp8_impl<Trait>;
         ops.swiglu_f16_gfx12_fp8 = &launch_swiglu_f16_gfx12_fp8_impl<Trait>;
         ops.qkvg_f16_gfx12_fp8   = &launch_qkvg_f16_gfx12_fp8_impl<Trait>;
+        ops.moe_up_relu2_f16           = &launch_trait_moe_up_relu2_f16<Trait>;
+        ops.moe_down_f32               = &launch_trait_moe_down_f32<Trait>;
+        ops.moe_up_relu2_f16_gfx12_fp8 = &launch_trait_moe_up_relu2_f16_gfx12_fp8<Trait>;
+        ops.moe_down_f32_gfx12_fp8     = &launch_trait_moe_down_f32_gfx12_fp8<Trait>;
         return ops;
     }();
     return &kOps;

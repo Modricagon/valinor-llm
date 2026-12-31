@@ -22,6 +22,7 @@ add_executable(valinor-test-unit
     unit/test_cache_and_learning.cpp
     unit/test_vision_and_dense_cpu.cpp
     unit/test_mamba2_cpu.cpp
+    unit/test_moe_cpu.cpp
     unit/test_elastic_kv_and_lora_cpu.cpp
 )
 
@@ -269,6 +270,29 @@ if(VALINOR_ENABLE_HIP)
     endif()
 
     # -----------------------------------------------------------------------
+    # Layer 2 — Clean-Room All-33-Quant MoE & MoeBlock GPU Suite (WP 2.2A)
+    # -----------------------------------------------------------------------
+    add_executable(valinor-test-moe
+        gpu/test_moe_gpu.cpp
+    )
+
+    target_link_libraries(valinor-test-moe
+        PRIVATE
+            valinor::engine
+            valinor::core
+            valinor::doctest
+            valinor::build_flags
+    )
+
+    add_test(NAME valinor-test-moe COMMAND valinor-test-moe)
+    set_tests_properties(valinor-test-moe PROPERTIES RESOURCE_LOCK gpu)
+    if(WIN32 AND HIP_BIN_INSTALL_DIR)
+        set_tests_properties(valinor-test-moe PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+        )
+    endif()
+
+    # -----------------------------------------------------------------------
     # Layer 2 — Elastic KV (Near-F16 / Far-Q6/Q4) & Per-Request LoRAHook GPU Suite (M2 WP 2.3)
     # -----------------------------------------------------------------------
     add_executable(valinor-test-elastic-kv-lora
@@ -430,6 +454,7 @@ if(VALINOR_ENABLE_HIP)
             --input "$<TARGET_FILE:valinor-test-kernels-gemm>"
             --input "$<TARGET_FILE:valinor-test-kernels-attn-sampler>"
             --input "$<TARGET_FILE:valinor-test-mamba2>"
+            --input "$<TARGET_FILE:valinor-test-moe>"
             --input "$<TARGET_FILE:valinor-test-elastic-kv-lora>"
             --input "$<TARGET_FILE:valinor-test-e2e>"
             --input "$<TARGET_FILE:valinor-test-spec-e2e>"
