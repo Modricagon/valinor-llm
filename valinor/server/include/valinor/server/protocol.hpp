@@ -323,6 +323,8 @@ struct ServerMetricsSnapshot {
 
 [[nodiscard]] std::string format_prometheus_metrics(const ServerMetricsSnapshot& m);
 [[nodiscard]] nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m);
+// Name of the API key a request used, or null when no key was required.
+[[nodiscard]] nlohmann::json api_key_name_json(const std::string& name);
 [[nodiscard]] nlohmann::json format_error_json(std::string_view error_type, std::string_view message);
 
 } // namespace valinor::server

@@ -1178,6 +1178,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         auto r_sets  = cli.Get("/api/settings");
         auto r_upd   = cli.Get("/api/update");
         auto r_tips  = cli.Get("/tooltips.js");
+        auto r_js    = cli.Get("/app.js");
         bool isolation_pass = false;
         bool tooltip_pass   = false;
         if (r_sets && r_sets->status == 200 && r_state && r_state->status == 200) {
@@ -1803,7 +1804,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     { "cached", 0 }, { "new_total", 512 }, { "new_done", 256 }, { "new_done_est", 256 },
                     { "prefill_rate", 1840.5 }, { "prefill_rate_measured", true },
                     { "decoded", 0 }, { "decode_rate", nullptr },
-                    { "has_vision", true }, { "vision_images", 2 }
+                    { "has_vision", true }, { "vision_images", 2 },
+                    { "client", "192.168.1.24" }, { "client_name", "desk-pc" }, { "api_key_name", "Cursor IDE" }
                 } }) },
                 { "last", nullptr },
             };
@@ -1814,7 +1816,10 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                                nt_ls.active_requests[0].prompt_tokens == 256 &&
                                nt_ls.active_requests[0].prompt_total == 512 &&
                                nt_ls.active_requests[0].has_vision &&
-                               nt_ls.active_requests[0].vision_images == 2;
+                               nt_ls.active_requests[0].vision_images == 2 &&
+                               nt_ls.active_requests[0].client_ip == "192.168.1.24" &&
+                               nt_ls.active_requests[0].client_name == "desk-pc" &&
+                               nt_ls.active_requests[0].api_key_name == "Cursor IDE";
 
             // 2. Fresh state seeing ONLY decode snapshot -> still picks up prompt_tok_per_s!
             ValinorLogState dec_ls;
@@ -1968,6 +1973,9 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     { "draft_mean_len", 4.1 },
                     { "has_vision", true },
                     { "vision_images", 2 },
+                    { "client", "192.168.1.31" },
+                    { "client_name", nullptr },
+                    { "api_key_name", "Home Assistant" },
                 },
                 {
                     { "task", 21 },
@@ -2034,6 +2042,11 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                                req_ls.recent_requests[0].has_vision &&
                                req_ls.recent_requests[0].vision_images == 2 &&
                                req_ls.recent_requests[0].total_ms > 1249.0 &&
+                               req_ls.recent_requests[0].client_ip == "192.168.1.31" &&
+                               req_ls.recent_requests[0].client_name.empty() &&
+                               req_ls.recent_requests[0].api_key_name == "Home Assistant" &&
+                               req_ls.recent_requests[1].api_key_name.empty() &&
+                               req_ls.recent_requests[1].client_ip.empty() &&
                                req_ls.recent_requests[1].prompt_tokens == 512 &&
                                !req_ls.recent_requests[1].has_draft &&
                                req_ls.recent_requests[1].pp_tps == 0.0 &&
@@ -2092,35 +2105,56 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                                    lp_1tok.recent_requests[0].tg_tps == 0.0 &&
                                    lp_1tok.current_tg_tps > 92.0 && lp_1tok.current_tg_tps < 93.0;
 
-            // Verify HTML exposes individual K/V selectors, req-pager, and single Host Sparse KV on main card
+            // 7. Classic: senders come from the monitor and are matched to log records of the same server process only
+            ValinorLogState cl_who;
+            const auto feed_classic = [&cl_who](const std::string & task) {
+                cl_who.feed_line("slot print_timing: id  0 | task " + task + " | prompt eval time =     400.00 ms /  1024 tokens (    0.39 ms per token,  2560.00 tokens per second)", "12:02:00");
+                cl_who.feed_line("slot print_timing: id  0 | task " + task + " |        eval time =     100.00 ms /    10 tokens (   10.00 ms per token,   100.00 tokens per second)", "12:02:00");
+                cl_who.feed_line("slot      release: id  0 | task " + task + " | stop processing: n_past = 1034, truncated = 0", "12:02:00");
+            };
+            cl_who.reset_for_start();
+            feed_classic("7");               // never got a sender in its own run
+            cl_who.reset_for_start();
+            feed_classic("7");
+            feed_classic("14");
+            const json who_rows = json::array({
+                { { "pid", 42 }, { "task", 7 },  { "client", "192.168.1.24" }, { "client_name", nullptr }, { "api_key_name", "Cursor IDE" } },
+                { { "pid", 41 }, { "task", 14 }, { "client", "10.0.0.9" },     { "client_name", nullptr }, { "api_key_name", "Someone else" } },
+            });
+            const bool p7_ok = cl_who.recent_requests.size() == 3 &&
+                               valinor_apply_request_senders_json(who_rows, 42, cl_who) &&
+                               cl_who.recent_requests[0].client_ip.empty() &&
+                               cl_who.recent_requests[1].client_ip == "192.168.1.24" &&
+                               cl_who.recent_requests[1].api_key_name == "Cursor IDE" &&
+                               cl_who.recent_requests[2].client_ip.empty() &&
+                               !valinor_apply_request_senders_json(who_rows, 42, cl_who) &&
+                               !valinor_apply_request_senders_json(who_rows, 0, cl_who);
+
+            // Verify the web UI has its page anchors, individual K/V selectors, one Host Sparse KV control that is also
+            // on the Overview's KV cache row, and the network settings. Rows are built in app.js from its FIELDS table.
             bool html_ui_ok = false;
-            if (r_html && r_html->status == 200) {
+            if (r_html && r_html->status == 200 && r_js && r_js->status == 200) {
                 const std::string & hb = r_html->body;
-                const size_t pos_sparse1 = hb.find("id=\"cfg-kv-host-sparse\"");
-                const size_t pos_sparse2 = (pos_sparse1 == std::string::npos) ? std::string::npos
-                                         : hb.find("id=\"cfg-kv-host-sparse\"", pos_sparse1 + 1);
-                const size_t pos_modal   = hb.find("id=\"modal-advanced\"");
-                html_ui_ok = hb.find("id=\"cfg-kv-k\"") != std::string::npos &&
-                             hb.find("id=\"cfg-kv-v\"") != std::string::npos &&
-                             hb.find("id=\"cfg-kv-preset\"") == std::string::npos &&
-                             hb.find("id=\"cfg-ctx\"") != std::string::npos &&
-                             hb.find("list=\"ctx-presets\"") != std::string::npos &&
-                             hb.find("<datalist id=\"ctx-presets\">") != std::string::npos &&
-                             hb.find("id=\"cfg-cache-disk\"") != std::string::npos &&
-                             hb.find("list=\"cache-disk-presets\"") != std::string::npos &&
-                             hb.find("<datalist id=\"cache-disk-presets\">") != std::string::npos &&
-                             hb.find("id=\"cfg-cache-ram\"") != std::string::npos &&
-                             hb.find("list=\"cache-ram-presets\"") != std::string::npos &&
-                             hb.find("<datalist id=\"cache-ram-presets\">") != std::string::npos &&
-                             hb.find("id=\"req-pager\"") != std::string::npos &&
-                             pos_sparse1 != std::string::npos &&
-                             pos_sparse2 == std::string::npos &&
-                             pos_modal != std::string::npos &&
-                             pos_sparse1 < pos_modal;
+                const std::string & js = r_js->body;
+                const auto count = [](const std::string & s, const std::string & what) {
+                    size_t n = 0;
+                    for (size_t p = s.find(what); p != std::string::npos; p = s.find(what, p + what.size())) ++n;
+                    return n;
+                };
+                html_ui_ok = true;
+                for (const char * id : { "btn-start", "btn-stop", "btn-chat", "btn-apply", "btn-discard", "setup-rows",
+                                         "tune-sheet", "req-host", "log", "net-rows", "ak-list" }) {
+                    html_ui_ok = html_ui_ok && count(hb, std::string("id=\"") + id + "\"") == 1;
+                }
+                for (const char * key : { "model_path", "n_ctx", "kv_type_k", "kv_type_v", "kv_host_sparse", "cache_ram",
+                                          "cache_disk_mib", "host", "port" }) {
+                    html_ui_ok = html_ui_ok && count(js, std::string("\n    ") + key + ": { l: ") == 1;
+                }
+                html_ui_ok = html_ui_ok && count(js, "keys: ['kv_type_k', 'kv_type_v', 'kv_host_sparse']") == 1;
             }
 
             native_telem_pass = p1_ok && p2_ok && p3_ok && p4_ok && p4b_null_ok && p4b_gt_ok && p5_ok &&
-                                p6_req_ok && p6_snap_ok && p6_log_ok && html_ui_ok;
+                                p6_req_ok && p6_snap_ok && p6_log_ok && p7_ok && html_ui_ok;
         }
 
         // Verify Issue #2B: Native dry-run JSON parsing into ValinorVramEstimate (full + ranks[0] fallback + reject)
@@ -2193,7 +2227,117 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 } catch (...) {}
             }
 
-            vram_est_pass = e1_ok && e2_ok && e3_ok && vram_ep_ok;
+            // Classic KV estimate: measured sizes per architecture, KV types, TP=2 and host offload
+            auto kv_est = [](const char * arch, uint32_t experts, int ctx, int world, const char * k = "q8_0", const char * v = "q4_0",
+                             bool host_sparse = false, bool host_all = false, bool native = false) {
+                ValinorKvQuery q;
+                q.arch = arch; q.expert_count = experts; q.block_count = 36; q.embedding_length = 4096; q.n_ctx = ctx; q.world = world;
+                q.kv_type_k = k; q.kv_type_v = v; q.host_sparse = host_sparse; q.host_all = host_all; q.native_engine = native;
+                return valinor_estimate_kv(q);
+            };
+            const int k64 = 65536, k256 = 262144, m1 = 1048576;
+            const bool kv_arch_ok =
+                kv_est("muse-glimmer", 0, k64, 1).vram_mib == 418 && kv_est("muse-glimmer", 0, k256, 1).vram_mib == 1528 &&
+                kv_est("muse-glimmer", 0, m1, 1).vram_mib == 5968 && kv_est("muse-glimmer", 0, m1, 2).vram_mib == 3096 &&
+                kv_est("nemochonk", 512, k256, 1).vram_mib == 1134 && kv_est("nemochonk", 512, k256, 2).vram_mib == 1134 &&
+                kv_est("nemotron_h_moe", 128, k256, 1).vram_mib == 362 && kv_est("hy_v4_flash", 512, k256, 2).vram_mib == 2860 &&
+                kv_est("qwen4exp", 256, k256, 1).vram_mib == 2823 && kv_est("qwen4exp", 256, k256, 2).vram_mib == 1783 &&
+                kv_est("qwen4exp", 512, k256, 2).vram_mib == 2138 && kv_est("qwen3", 0, k64, 1).vram_mib == 3744;
+            const bool kv_type_ok =
+                kv_est("muse-glimmer", 0, k256, 1, "f16", "f16").vram_mib == 3691 &&
+                kv_est("muse-glimmer", 0, k256, 1, "auto", "auto").vram_mib == 1528 &&
+                kv_est("muse-glimmer", 0, k256, 1, "q6_0", "q6_0").vram_mib == kv_est("muse-glimmer", 0, k256, 1, "q8_0", "q8_0").vram_mib &&
+                kv_est("muse-glimmer", 0, k256, 1, "q6_0", "q6_0", false, false, true).vram_mib < kv_est("muse-glimmer", 0, k256, 1, "q8_0", "q8_0").vram_mib;
+            const ValinorKvEstimate h_qwen = kv_est("qwen4exp", 256, m1, 2, "q8_0", "q4_0", true);
+            const ValinorKvEstimate h_nemo = kv_est("nemochonk", 512, k256, 2, "q8_0", "q4_0", true);
+            const ValinorKvEstimate h_muse = kv_est("muse-glimmer", 0, k256, 1, "q8_0", "q4_0", false, true);
+            const bool kv_host_ok = h_qwen.vram_mib == 2972 && h_qwen.host_mib == 8320 && h_nemo.vram_mib == 302 && h_nemo.host_mib == 1664 &&
+                                    h_muse.vram_mib == 1 && h_muse.host_mib == 1527;
+
+            // The limit follows what other apps use, not the budget Windows happens to report
+            bool other_ok = false;
+            {
+                const auto card = [](uint64_t budget) { valinor_gpu_info g{}; g.vram_total_mib = 16191; g.vram_used_mib = 14995; g.vram_budget_mib = budget; g.is_discrete = true; g.render_accessible = true; return g; };
+                uint64_t seen = 0;
+                auto idle = card(15419), low = card(3135), busy = card(15419), part = card(3135);
+                valinor_apply_other_vram(idle, 3, seen);     // nothing else running, although the probe counted our own server
+                valinor_apply_other_vram(low, 3, seen);      // the same moment, with one of Windows' low readings
+                valinor_apply_other_vram(busy, 14995, seen);
+                valinor_apply_other_vram(part, 4000, seen);
+                other_ok = idle.vram_budget_mib == 15419 && idle.is_free && low.vram_budget_mib == 15419 && low.is_free &&
+                           busy.vram_budget_mib == 1196 && busy.vram_free_mib == 1196 && !busy.is_free && part.vram_budget_mib == 12191;
+            }
+
+            // Name and quant come from the metadata and the tensors, never from the file name
+            bool detect_ok = false;
+            {
+                namespace fs = std::filesystem;
+                std::error_code dec;
+                const fs::path dd = self_test_guard.root / "detect";
+                fs::create_directories(dd, dec);
+                using Meta = std::vector<std::pair<std::string, std::string>>;
+                struct T { const char * name; uint32_t type; uint64_t rows; uint64_t row_bytes; }; // 256 values per row
+                const auto make = [&dd](const std::string & file, const Meta & meta, int ftype, const std::vector<T> & ts) {
+                    std::string b;
+                    const auto u32 = [&b](uint32_t v) { b.append((const char *) &v, 4); };
+                    const auto u64 = [&b](uint64_t v) { b.append((const char *) &v, 8); };
+                    const auto str = [&](const std::string & s) { u64(s.size()); b += s; };
+                    b = "GGUF"; u32(3); u64(ts.size()); u64(meta.size() + 1);
+                    for (const auto & kv : meta) {
+                        str(kv.first);
+                        if (kv.first.rfind("split.", 0) == 0) { u32(4); u32((uint32_t) std::stoi(kv.second)); }
+                        else { u32(8); str(kv.second); }
+                    }
+                    str("general.file_type"); u32(4); u32((uint32_t) ftype);
+                    uint64_t at = 0;
+                    for (const auto & t : ts) { str(t.name); u32(2); u64(256); u64(t.rows); u32(t.type); u64(at); at += t.rows * t.row_bytes; }
+                    const uint64_t size = (b.size() + 31) / 32 * 32 + at;
+                    { std::ofstream(dd / file, std::ios::binary) << b; }
+                    std::error_code rec;
+                    fs::resize_file(dd / file, size, rec);
+                    return valinor_inspect_gguf_file((dd / file).u8string());
+                };
+                // A hash for a name and a wrong declared type: architecture, counted size, measured bits
+                const auto a = make("Wrong-Name-Q8_0.gguf", { { "general.architecture", "muse-glimmer" }, { "general.name", "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa" } }, 15,
+                    { { "blk.0.a.weight", 16, 40000, 66 }, { "blk.0.b.weight", 21, 40000, 110 }, { "blk.0.c.weight", 29, 40000, 56 } });
+                // Identity fields, with the size only in the full name
+                const auto b = make("x.gguf", { { "general.architecture", "llama" }, { "general.name", "Some Model 1.5 30B INT4 (Q4_K)" }, { "general.basename", "Some-Model-1.5" } }, 15,
+                    { { "blk.0.a.weight", 12, 80000, 144 }, { "blk.0.b.weight", 14, 8000, 210 } });
+                // A name that still carries the type it was converted from
+                const auto c = make("y.gguf", { { "general.architecture", "llama" }, { "general.name", "Other-Model-30B-A3B-BF16" }, { "general.size_label", "128x2.4B" } }, 2, { { "blk.0.a.weight", 2, 8000, 144 } });
+                // Split model: most weights are in the second part
+                make("s-00002-of-00002.gguf", { { "split.no", "1" }, { "split.count", "2" } }, 0, { { "blk.1.a.weight", 8, 90000, 272 } });
+                const auto d = make("s-00001-of-00002.gguf", { { "general.architecture", "llama" }, { "general.basename", "Tiny" }, { "general.size_label", "Mini" }, { "split.no", "0" }, { "split.count", "2" } }, 7, { { "blk.0.a.weight", 12, 8000, 144 } });
+                // Declared type matches the most common one in a real mix
+                const auto e = make("m.gguf", { { "general.architecture", "llama" }, { "general.name", "n/a" } }, 26,
+                    { { "blk.0.a.weight", 21, 40000, 110 }, { "blk.0.b.weight", 18, 30000, 98 }, { "blk.0.c.weight", 11, 20000, 110 } });
+                detect_ok = a.type_name == "Muse Glimmer 31M" && a.quant_label == "2.4 bpw" && a.quant_detail.find("2.4 bits per weight") != std::string::npos &&
+                            b.type_name == "Some Model 1.5 30B" && b.quant_label == "Q4_K_M" &&
+                            c.type_name == "Other Model 30B-A3B" && c.quant_label == "Q4_0" &&
+                            d.type_name == "Tiny Mini" && d.quant_label == "Q8_0" &&
+                            e.type_name == "Llama 23M" && e.quant_label == "IQ3_S mix";
+                if (!detect_ok) {
+                    for (const auto * x : { &a, &b, &c, &d, &e }) std::fprintf(stderr, "detect: '%s' | '%s' | %s\n", x->type_name.c_str(), x->quant_label.c_str(), x->quant_detail.c_str());
+                }
+            }
+
+            // Missing files: the file itself, a later part of a split model, and nothing missing
+            bool missing_ok = false;
+            {
+                namespace fs = std::filesystem;
+                std::error_code mec;
+                const fs::path md = self_test_guard.root / "missing";
+                fs::create_directories(md, mec);
+                const auto touch = [&md](const char * n) { std::ofstream(md / n, std::ios::binary) << "GGUF"; };
+                const std::string one = (md / "one.gguf").u8string(), split = (md / "big-00001-of-00003.gguf").u8string();
+                const bool none_yet = valinor_missing_model_part(one) == "one.gguf" && valinor_missing_model_part(split) == "big-00001-of-00003.gguf";
+                touch("one.gguf"); touch("big-00001-of-00003.gguf"); touch("big-00003-of-00003.gguf");
+                const bool part_gone = valinor_missing_model_part(one).empty() && valinor_missing_model_part(split) == "big-00002-of-00003.gguf";
+                touch("big-00002-of-00003.gguf");
+                missing_ok = none_yet && part_gone && valinor_missing_model_part(split).empty();
+            }
+
+            vram_est_pass = e1_ok && e2_ok && e3_ok && vram_ep_ok && kv_arch_ok && kv_type_ok && kv_host_ok && missing_ok && detect_ok && other_ok;
         }
 
         // Live loopback mock HTTP server test exercising real telemetry_loop() with ZERO stdout logs

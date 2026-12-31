@@ -1478,6 +1478,9 @@ TEST_CASE("WP1.8: OpenAI, Anthropic, Responses & Control-Plane protocol formatte
     const auto snap_j = format_snapshot_json(ms);
     CHECK(snap_j["engine"] == "valinor-native");
     CHECK(snap_j["slots"][0]["state"] == "decode");
+    CHECK(snap_j["active_slots"][0]["api_key_name"] == "alice");
+    CHECK(api_key_name_json("anonymous").is_null());
+    CHECK(api_key_name_json("").is_null());
     CHECK(format_health_json("toy-muse", "muse-glimmer", 1u)["engine"] == "valinor-native");
     CHECK(format_models_json("toy-muse", "muse-glimmer", 2048u, 100)["data"][0]["owned_by"] == "valinor-native");
 }

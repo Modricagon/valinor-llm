@@ -10,6 +10,9 @@ struct ValinorModelCaps {
     std::string              model_name;                  // general.name
     std::string              family_label;                // Friendly label, e.g. "Qwen4 MoE", "NemoChonk", "DFlash2"
     std::string              kind;                        // "model", "drafter", "mmproj", "vocab"
+    std::string              type_name;                   // What the model is, from its own metadata: "Qwen4 35B-A3B", or architecture and size
+    std::string              quant_label;                 // Measured on its tensors: "Q4_K_M", "IQ3_S mix", "2.5 bpw"
+    std::string              quant_detail;                // "IQ2_XXS 27%, IQ3_S 17%, IQ1_M 16%, 2.5 bits per weight"
     uint32_t                 block_count                 = 0;
     uint32_t                 nextn_predict_layers        = 0;
     uint32_t                 embedding_length            = 0;
@@ -63,6 +66,10 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path);
 
 // Default local directories to scan for GGUFs on this OS
 std::vector<std::string> valinor_default_scan_dirs();
+
+// Name of the first file that is missing for this model, drafter or projector: the file itself, or another part of a
+// split GGUF ("-00001-of-00002.gguf"). Empty when everything is there. A link whose target is gone counts as missing.
+std::string valinor_missing_model_part(const std::string & path);
 
 // Scan directories (depth <= 4) for .gguf models/drafters/mmprojs and draft-vocab .bin files.
 // Multi-shard GGUFs are collapsed into a single entry pointing to shard 1 with combined total_bytes.
