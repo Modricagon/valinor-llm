@@ -8383,6 +8383,12 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_step(
                 tp_world_.stream(0), anchor_token, nullptr, tree_cfg_, tree); !st.ok()) {
             return st;
         }
+        if (tree_cfg_.exclude_draft_token_count > 0u) {
+            const uint32_t exc_n = std::min<uint32_t>(
+                tree_cfg_.exclude_draft_token_count, TreeConfig::kMaxExcludedDraftTokens);
+            tree.prune_excluded_tokens(
+                std::span<const int32_t>(tree_cfg_.exclude_draft_tokens.data(), exc_n));
+        }
     }
 
     // 2. Fast T=1 decode fallback when drafter produced 0 continuations (e.g. always-on

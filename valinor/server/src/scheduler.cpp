@@ -731,6 +731,7 @@ void ServerScheduler::install_active_model_locked_or_worker(
             tcfg.min_p     = rc.tree_min_p;
             tcfg.max_nodes = std::min<uint32_t>(rc.draft_n_max, engine::DraftTree::kMaxNodes);
             tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+            populate_tree_eog_exclusions(tcfg);
             runner_->set_tree_config(tcfg);
             last_applied_tree_n_ = tcfg.max_nodes;
             runner_->set_kernel_toggles(
@@ -2659,6 +2660,17 @@ void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_
     }
 }
 
+void ServerScheduler::populate_tree_eog_exclusions(engine::TreeConfig& tcfg) const {
+    const auto eogs = tokenizer_.eog_token_ids(/*include_eom=*/false);
+    tcfg.exclude_draft_token_count = 0u;
+    for (int32_t id : eogs) {
+        if (tcfg.exclude_draft_token_count >= engine::TreeConfig::kMaxExcludedDraftTokens) {
+            break;
+        }
+        tcfg.exclude_draft_tokens[tcfg.exclude_draft_token_count++] = id;
+    }
+}
+
 void ServerScheduler::try_recover_premature_think_eog(SlotContext& slot, int32_t& tok) {
     if (!tokenizer_.is_eog(tok, false) ||
         !slot.req.is_chat ||
@@ -3106,6 +3118,7 @@ void ServerScheduler::step_decode_slots(
                 tcfg.min_p     = rc.tree_min_p;
                 tcfg.max_nodes = target_nodes;
                 tcfg.pad_to    = (target_nodes <= 7u) ? 8u : engine::DraftTree::kMaxNodes;
+                populate_tree_eog_exclusions(tcfg);
                 runner_->set_tree_config(tcfg);
                 last_applied_tree_n_ = target_nodes;
             }
@@ -3149,10 +3162,15 @@ void ServerScheduler::step_decode_slots(
             tcfg.min_p     = rc.tree_min_p;
             tcfg.max_nodes = target_nodes;
             tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+            populate_tree_eog_exclusions(tcfg);
             const engine::runtime::HipStream dummy_stream{};
             engine::DraftTree tree{};
-            if (drafter_->propose_tree(dummy_stream, slot.cur_tok, nullptr, tcfg, tree).ok() &&
-                tree.n_nodes > 1u) {
+            const bool proposed = drafter_->propose_tree(dummy_stream, slot.cur_tok, nullptr, tcfg, tree).ok();
+            if (proposed && tcfg.exclude_draft_token_count > 0u) {
+                tree.prune_excluded_tokens(
+                    std::span<const int32_t>(tcfg.exclude_draft_tokens.data(), tcfg.exclude_draft_token_count));
+            }
+            if (proposed && tree.n_nodes > 1u) {
                 std::span<const uint32_t> tree_mask;
                 if (has_grammar && !slot.matcher->is_terminated()) {
                     slot.mask_buf.assign(static_cast<size_t>(tree.pad_to) * slot.matcher->bitmask_words(), 0xFFFFFFFFu);
@@ -3171,7 +3189,10 @@ void ServerScheduler::step_decode_slots(
                 uint32_t committed = 0u;
                 bool keep_going    = true;
                 for (uint32_t ai = 0u; ai < vout.accepted_count; ++ai) {
-                    const int32_t tok = vout.accepted_tokens[ai];
+                    int32_t tok = vout.accepted_tokens[ai];
+                    if (ai + 1u == vout.accepted_count) {
+                        try_recover_premature_think_eog(slot, tok);
+                    }
                     slot.cur_tok = tok;
                     slot.full_history.push_back(tok);
                     ++committed;
@@ -3842,6 +3863,7 @@ void ServerScheduler::execute_control(ControlOp& op) {
                 tcfg.min_p     = rc.tree_min_p;
                 tcfg.max_nodes = std::min<uint32_t>(rc.draft_n_max, engine::DraftTree::kMaxNodes);
                 tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+                populate_tree_eog_exclusions(tcfg);
                 runner_->set_tree_config(tcfg);
                 last_applied_tree_n_ = tcfg.max_nodes;
                 std::lock_guard<std::mutex> lk(state_mu_);

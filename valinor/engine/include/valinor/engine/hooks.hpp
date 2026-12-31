@@ -158,10 +158,14 @@ public:
 // 5. Speculative DFS Draft Tree & IDrafter Contract (ADR-0006, WP 1.7 ready)
 // ---------------------------------------------------------------------------
 struct TreeConfig {
+    static constexpr uint32_t kMaxExcludedDraftTokens = 8u;
+
     float    alpha     = 1.0f;
     float    min_p     = 0.0f;
     uint32_t max_nodes = 15u;
     uint32_t pad_to    = 16u;
+    std::array<int32_t, kMaxExcludedDraftTokens> exclude_draft_tokens{};
+    uint32_t exclude_draft_token_count = 0u;
 
     [[nodiscard]] core::Status validate() const;
 };
@@ -186,6 +190,11 @@ struct DraftTree {
     // Populates depths[] and ancestor bitmasks tree_masks[] from parents[0..n_nodes-1].
     // Validates strict DFS topology (root 0 has parent -1, every node i > 0 has 0 <= parents[i] < i).
     [[nodiscard]] core::Status finalize_and_validate();
+
+    // Removes any non-root nodes matching `excluded` along with their subtrees, compacting the
+    // DFS pre-order tree and recomputing depths/tree_masks. Used to keep EOG tokens out of draft
+    // proposals so end-of-turn / premature-think-EOG recovery always runs on the final token.
+    void prune_excluded_tokens(std::span<const int32_t> excluded) noexcept;
 };
 
 class IDrafter {

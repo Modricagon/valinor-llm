@@ -5482,6 +5482,12 @@ core::Result<StepOutput> NemotronHMoeRunner::speculative_step(
     if (auto st = drafter_->propose_tree(tp_world_.stream(0u), anchor_token, nullptr, eff_cfg, tree); !st.ok()) {
         return st;
     }
+    if (eff_cfg.exclude_draft_token_count > 0u) {
+        const uint32_t exc_n = std::min<uint32_t>(
+            eff_cfg.exclude_draft_token_count, TreeConfig::kMaxExcludedDraftTokens);
+        tree.prune_excluded_tokens(
+            std::span<const int32_t>(eff_cfg.exclude_draft_tokens.data(), exc_n));
+    }
     if (tree.n_nodes <= 1u) {
         ForwardRequest dec{};
         dec.seq_id           = seq_id;

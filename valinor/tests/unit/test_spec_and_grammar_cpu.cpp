@@ -1236,3 +1236,72 @@ TEST_CASE("WP 2.2B load_draft_vocab_file: Valid Binary Table & Corrupt/Bounds Re
 
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST_CASE("DraftTree::prune_excluded_tokens prunes EOG nodes & subtrees cleanly") {
+    using valinor::engine::DraftTree;
+
+    // 1. Empty excluded list or root-only tree is a no-op
+    {
+        const std::array<int32_t, 3> ch = {10, 20, 30};
+        DraftTree t = DraftTree::make_chain(ch);
+        t.prune_excluded_tokens({});
+        CHECK(t.n_nodes == 3u);
+
+        const std::array<int32_t, 1> single = {99};
+        DraftTree t1 = DraftTree::make_chain(single);
+        const std::array<int32_t, 1> ex = {99};
+        t1.prune_excluded_tokens(ex);
+        CHECK(t1.n_nodes == 1u);
+        CHECK(t1.tokens[0] == 99);
+    }
+
+    // 2. Non-matching excluded list leaves tree intact
+    {
+        const std::array<int32_t, 4> ch = {10, 20, 30, 40};
+        DraftTree t = DraftTree::make_chain(ch);
+        const std::array<int32_t, 2> ex = {2, 151645};
+        t.prune_excluded_tokens(ex);
+        CHECK(t.n_nodes == 4u);
+        CHECK(t.tokens[3] == 40);
+    }
+
+    // 3. Branching DFS tree: prune mid-chain EOG + descendants while remapping surviving sibling subtree
+    //    0(root=10) -> 1(20) -> 2(EOG=2) -> 3(30)
+    //               -> 4(40) -> 5(50)
+    {
+        DraftTree t{};
+        t.n_nodes = 6u;
+        t.pad_to  = 8u;
+        t.tokens      = {10, 20, 2, 30, 40, 50};
+        t.parents     = {-1, 0,  1,  2,  0,  4};
+        t.draft_probs = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        REQUIRE(t.finalize_and_validate().ok());
+
+        const std::array<int32_t, 1> ex = {2};
+        t.prune_excluded_tokens(ex);
+        CHECK(t.n_nodes == 4u);
+        CHECK(t.tokens[0] == 10);
+        CHECK(t.tokens[1] == 20);
+        CHECK(t.tokens[2] == 40);
+        CHECK(t.tokens[3] == 50);
+        CHECK(t.parents[0] == -1);
+        CHECK(t.parents[1] == 0);
+        CHECK(t.parents[2] == 0);
+        CHECK(t.parents[3] == 2);
+        CHECK(t.depths[3] == 2u);
+        CHECK(t.tree_masks[3] == ((1u << 0u) | (1u << 2u) | (1u << 3u)));
+        CHECK(t.finalize_and_validate().ok());
+    }
+
+    // 4. Root child is EOG -> collapses cleanly to root-only (n_nodes == 1)
+    {
+        const std::array<int32_t, 3> ch = {10, 2, 30};
+        DraftTree t = DraftTree::make_chain(ch);
+        const std::array<int32_t, 1> ex = {2};
+        t.prune_excluded_tokens(ex);
+        CHECK(t.n_nodes == 1u);
+        CHECK(t.tokens[0] == 10);
+        CHECK(t.finalize_and_validate().ok());
+    }
+}
+
