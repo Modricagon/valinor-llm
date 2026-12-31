@@ -1018,7 +1018,7 @@ TEST_CASE("WP2.3B GPU: LoraHook::apply_embedding_delta (TokenEmbd) parity, multi
     uint32_t rng = 0xCAFE5511u;
     std::vector<int32_t> h_toks_full(128u);
     for (uint32_t i = 0u; i < 128u; ++i) {
-        h_toks_full[i] = static_cast<int32_t>(xorshift32(rng) % vocab_size);
+        h_toks_full[i] = static_cast<int32_t>(next_rng(rng) % vocab_size);
     }
     // Include negative and >= vocab_size sentinel IDs to verify safe bounds guard
     h_toks_full[0] = -1;
