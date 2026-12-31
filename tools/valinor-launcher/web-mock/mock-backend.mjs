@@ -67,9 +67,14 @@ const VOCABS = [
   file('vocab', 'NemoChonk-Nano-95B\\nemochonk-en65k.bin', 0.26 * MIB, 'nemochonk', 'Draft Vocab'),
   file('vocab', 'Qwen4-35B-A3B\\en-fr.bin', 0.19 * MIB, 'qwen4exp', 'Draft Vocab', { forPath: 'Qwen4-35B' })
 ];
+const LORAS = [
+  { path: M + 'LoRAs\\muse-glimmer-coding-r16.gguf', filename: 'muse-glimmer-coding-r16.gguf', display_name: 'muse-glimmer-coding-r16', id: 'muse-glimmer-coding-r16', name: 'Muse-Glimmer Coding Helper (r16)', kind: 'lora', arch: 'muse-glimmer', total_bytes: Math.round(48.4 * MIB), size_bytes: Math.round(48.4 * MIB), alpha: 32, has_alpha: true, tensor_count: 416, lora_tensor_count: 416, shard_count: 1, forArch: 'muse-glimmer', caps: caps({ kind: 'lora', arch: 'muse-glimmer', model_name: 'Muse-Glimmer Coding Helper (r16)', family_label: 'LoRA Adapter', lora_alpha: 32, has_lora_alpha: true, tensor_count: 416, lora_tensor_count: 416 }) },
+  { path: M + 'LoRAs\\muse-glimmer-creative-r8.gguf', filename: 'muse-glimmer-creative-r8.gguf', display_name: 'muse-glimmer-creative-r8', id: 'muse-glimmer-creative-r8', name: 'Muse-Glimmer Creative Prose', kind: 'lora', arch: 'muse-glimmer', total_bytes: Math.round(24.1 * MIB), size_bytes: Math.round(24.1 * MIB), alpha: 16, has_alpha: true, tensor_count: 416, lora_tensor_count: 416, shard_count: 1, forArch: 'muse-glimmer', caps: caps({ kind: 'lora', arch: 'muse-glimmer', model_name: 'Muse-Glimmer Creative Prose', family_label: 'LoRA Adapter', lora_alpha: 16, has_lora_alpha: true, tensor_count: 416, lora_tensor_count: 416 }) },
+  { path: M + 'LoRAs\\qwen3-sql-specialist.gguf', filename: 'qwen3-sql-specialist.gguf', display_name: 'qwen3-sql-specialist', id: 'qwen3-sql-specialist', name: 'Qwen3 SQL Specialist', kind: 'lora', arch: 'qwen3', total_bytes: Math.round(19.6 * MIB), size_bytes: Math.round(19.6 * MIB), alpha: 16, has_alpha: true, tensor_count: 288, lora_tensor_count: 288, shard_count: 1, forArch: 'qwen3', caps: caps({ kind: 'lora', arch: 'qwen3', model_name: 'Qwen3 SQL Specialist', family_label: 'LoRA Adapter', lora_alpha: 16, has_lora_alpha: true, tensor_count: 288, lora_tensor_count: 288 }) }
+];
 
 const DEFAULT_CONFIG = {
-  model_path: '', draft_path: '', vocab_path: '', mmproj_path: '', loop_adapter_path: '', autopilot: true, ple_ram: 0,
+  model_path: '', draft_path: '', vocab_path: '', mmproj_path: '', loop_adapter_path: '', loras: [], autopilot: true, ple_ram: 0,
   n_ctx: 65536, cache_disk_mib: 16384, cache_ram: 8192, kv_type_k: 'q8_0', kv_type_v: 'q4_0', topology: 0, draft_nmax: 'Auto',
   host: '127.0.0.1', port: 18480, reasoning: 'auto', reasoning_effort: 'default', reasoning_budget: -1, reasoning_preserve: 'auto',
   n_batch: 4096, n_ubatch: 2048, n_gpu_layers: 99, extra_args: '', flash_attn: 'on', parallel: 0, threads: 0,
@@ -83,7 +88,7 @@ const DEFAULT_CONFIG = {
 
 /* Same field labels and hot/cold split as ValinorLauncherCore::compute_diff_locked() */
 const COLD = {
-  model_path: 'Model', draft_path: 'Drafter', vocab_path: 'Draft Vocab', mmproj_path: 'Vision (mmproj)', loop_adapter_path: 'Loop Adapter',
+  model_path: 'Model', draft_path: 'Drafter', vocab_path: 'Draft Vocab', mmproj_path: 'Vision (mmproj)', loop_adapter_path: 'Loop Adapter', loras: 'LoRA Adapters',
   loop_start: 'Loop Start', loop_end: 'Loop End', loop_kv_mode: 'Loop KV Mode', autopilot: 'Autopilot', ple_ram: 'PLE in RAM',
   n_ctx: 'Context (-c)', cache_disk_mib: 'KV Disk Cache', cache_ram: 'Cache RAM', kv_type_k: 'KV Cache K', kv_type_v: 'KV Cache V',
   topology: 'Topology', host: 'Host', port: 'Port', n_batch: 'Batch (-b)', n_ubatch: 'UBatch (-ub)', n_gpu_layers: 'GPU Layers',
@@ -262,7 +267,10 @@ export function createBackend(opts = {}) {
     if (!S.running || !S.launched) return d;
     const a = S.launched, b = S.cfg;
     if (S.launchedEngine !== effEngine()) d.cold_fields.push('Inference Engine');
-    for (const k in COLD) if (a[k] !== b[k]) d.cold_fields.push(COLD[k]);
+    for (const k in COLD) {
+      const changed = k === 'loras' ? JSON.stringify(a[k] || []) !== JSON.stringify(b[k] || []) : a[k] !== b[k];
+      if (changed) d.cold_fields.push(COLD[k]);
+    }
     if (a.draft_nmax !== b.draft_nmax) {
       const want = Number(b.draft_nmax);
       (a.draft_path && (b.draft_nmax === 'Auto' || (want >= 0 && want <= 7)) ? d.hot_fields : d.cold_fields).push('Draft n_max');
@@ -283,6 +291,22 @@ export function createBackend(opts = {}) {
     if (c.draft_path === '__model_default__') add('--spec-type', 'draft-mtp'); else if (c.draft_path) add('-md', c.draft_path);
     if (c.vocab_path && c.vocab_path !== '__model_default__') add('--spec-draft-vocab', c.vocab_path);
     if (c.mmproj_path && c.mmproj_path !== '__model_default__') add('--mmproj', c.mmproj_path);
+    const usedIds = new Set();
+    for (const l of (c.loras || [])) {
+      if (!l || !l.enabled || !l.path) continue;
+      let baseId = String(l.id || '').replace(/[^a-zA-Z0-9_-]/g, '') || 'lora', id = baseId, n = 2;
+      while (usedIds.has(id)) id = baseId + '-' + n++;
+      usedIds.add(id);
+      const sc = isFinite(Number(l.scale)) ? clamp(Number(l.scale), 0, 100) : 1.0;
+      const scStr = String(Number(sc.toFixed(4)));
+      if (native) {
+        add('--lora', id + '=' + l.path + (Math.abs(sc - 1.0) >= 1e-6 ? ':' + scStr : ''));
+        if (l.default_on) add('--lora-default', id);
+      } else if (l.default_on) {
+        if (Math.abs(sc - 1.0) >= 1e-6) add('--lora-scaled', l.path + ':' + scStr);
+        else add('--lora', l.path);
+      }
+    }
     add('-c', c.n_ctx, '-b', c.n_batch, '-ub', c.n_ubatch, '-ngl', c.n_gpu_layers, '-fa', c.flash_attn);
     if (c.kv_type_k !== 'auto') add('-ctk', c.kv_type_k);
     if (c.kv_type_v !== 'auto') add('-ctv', c.kv_type_v);
@@ -326,7 +350,7 @@ export function createBackend(opts = {}) {
     if (S.running) return { ok: false, error: 'Server is already running.' };
     if (!m) return { ok: false, error: 'Select a model first.' };
     S.launchedEst = vramEstimate();
-    S.running = true; S.error = ''; S.active = []; S.launched = { ...S.cfg }; S.launchedEngine = effEngine();
+    S.running = true; S.error = ''; S.active = []; S.launched = JSON.parse(JSON.stringify(S.cfg)); S.launchedEngine = effEngine();
     S.loadMs = loadMs ?? 2600 + m.gib * 28; S.loadUntil = S.now + S.loadMs; S.lastPp = 0; S.lastTg = 0; S.lastDraft = null; S.moeHit = 0;
     if (!quiet || !S.logs.length) {
       log('[valinor-launcher] starting ' + base(cli().server_exe));
@@ -599,8 +623,14 @@ export function createBackend(opts = {}) {
 
   function models() {
     const m = model(), item = (x, compat) => ({ path: x.path, display_name: x.display_name, folder: x.path.slice(0, x.path.lastIndexOf('\\')), kind: x.kind || 'model', total_bytes: x.total_bytes || Math.round(x.gib * GIB), shard_count: x.shard_count || x.shards || 1, compatible: compat, caps: x.caps });
-    if (S.noModels) return { models: [], drafters: [], mmprojs: [], vocabs: [] };
-    return { models: allModels().map(x => item(x, true)), drafters: DRAFTERS.map(x => item(x, fits(x, m))), mmprojs: MMPROJS.map(x => item(x, fits(x, m))), vocabs: VOCABS.map(x => item(x, fits(x, m))) };
+    if (S.noModels) return { models: [], drafters: [], mmprojs: [], vocabs: [], loras: [] };
+    return {
+      models: allModels().map(x => item(x, true)),
+      drafters: DRAFTERS.map(x => item(x, fits(x, m))),
+      mmprojs: MMPROJS.map(x => item(x, fits(x, m))),
+      vocabs: VOCABS.map(x => item(x, fits(x, m))),
+      loras: LORAS.map(x => ({ ...item(x, !m || !x.arch || x.arch === m.caps.arch), filename: x.filename, id: x.id, name: x.name, arch: x.arch, size_bytes: x.size_bytes, alpha: x.alpha, has_alpha: x.has_alpha, tensor_count: x.tensor_count, lora_tensor_count: x.lora_tensor_count }))
+    };
   }
   const settings = () => ({
     ...S.settings, native_eligibility: eligibility(), rocm_detected_dir: S.rocmOk ? 'C:\\Program Files\\AMD\\ROCm\\10.2' : '', rocm_available: S.rocmOk, rocm_error: S.rocmErr,
@@ -622,7 +652,10 @@ export function createBackend(opts = {}) {
   /* ---- Mutations ---- */
   function patchConfig(patch, recompute, overwriteSafe) {
     const prevModel = S.cfg.model_path, prevDraft = S.cfg.draft_path, DEF = '__model_default__';
-    for (const [k, v] of Object.entries(patch || {})) if (k in DEFAULT_CONFIG && typeof v === typeof DEFAULT_CONFIG[k]) S.cfg[k] = v;
+    for (const [k, v] of Object.entries(patch || {})) {
+      if (k === 'loras' && Array.isArray(v)) S.cfg.loras = v.map(x => ({ ...x }));
+      else if (k in DEFAULT_CONFIG && typeof v === typeof DEFAULT_CONFIG[k]) S.cfg[k] = v;
+    }
     const m = model();
     /* Same order and side effects as ValinorLauncherCore::update_config(): the patch lands first, then a new model resets
        thinking and drops files that do not fit it, then Autopilot overwrites its own fields if the model or drafter changed. */
@@ -670,11 +703,11 @@ export function createBackend(opts = {}) {
       case 'GET /api/logs': { const since = Number(query.since) || 0, lines = S.logs.filter(l => l.seq > since); return { lines, last_seq: lines.length ? lines[lines.length - 1].seq : since, total_kept: S.logs.length }; }
       case 'POST /api/logs/clear': S.logs = []; return { ok: true };
       case 'POST /api/config': patchConfig(b.patch && typeof b.patch === 'object' ? b.patch : b, b.recompute, b.overwrite_safe); return { ok: true, state: state(), models: models() };
-      case 'POST /api/reset-defaults': { const { model_path, draft_path, vocab_path, mmproj_path, host, port } = S.cfg; S.cfg = { ...DEFAULT_CONFIG, model_path, draft_path, vocab_path, mmproj_path, host, port }; S.vramRev++; return { ok: true, state: state() }; }
+      case 'POST /api/reset-defaults': { const { model_path, draft_path, vocab_path, mmproj_path, loras, host, port } = S.cfg; S.cfg = { ...DEFAULT_CONFIG, model_path, draft_path, vocab_path, mmproj_path, loras: JSON.parse(JSON.stringify(loras || [])), host, port }; S.vramRev++; return { ok: true, state: state() }; }
       case 'POST /api/copy-cli': return { ok: true, cli: cli().cli };
       case 'POST /api/models/rescan': S.modelsRev++; return { ok: true, models: models() };
-      case 'POST /api/profiles/save': { const n = String(b.name || '').trim(); if (!n) return { ok: false, error: 'Profile name is empty.' }; S.profiles[n] = { ...S.cfg }; S.activeProfile = n; return { ok: true }; }
-      case 'POST /api/profiles/load': if (!S.profiles[b.name]) return { ok: false, error: 'Profile not found.' }; S.cfg = { ...S.profiles[b.name] }; S.activeProfile = b.name; S.vramRev++; return { ok: true, state: state(), models: models() };
+      case 'POST /api/profiles/save': { const n = String(b.name || '').trim(); if (!n) return { ok: false, error: 'Profile name is empty.' }; S.profiles[n] = JSON.parse(JSON.stringify(S.cfg)); S.activeProfile = n; return { ok: true }; }
+      case 'POST /api/profiles/load': if (!S.profiles[b.name]) return { ok: false, error: 'Profile not found.' }; S.cfg = JSON.parse(JSON.stringify(S.profiles[b.name])); S.activeProfile = b.name; S.vramRev++; return { ok: true, state: state(), models: models() };
       case 'POST /api/profiles/delete': delete S.profiles[b.name]; if (S.activeProfile === b.name) S.activeProfile = ''; return { ok: true };
       case 'POST /api/api-keys/generate': return { ok: true, key: keyRand() };
       case 'POST /api/api-keys/settings': S.requireAuth = !!b.require_auth; return keysOut();
@@ -689,7 +722,7 @@ export function createBackend(opts = {}) {
       case 'POST /api/api-keys/delete': S.keys = S.keys.filter(x => x.id !== b.id); return keysOut();
       case 'POST /api/api-keys/copy': { const k = S.keys.find(x => x.id === b.id); return k ? { ok: true, copied_native: false, name: k.name, key: k.key } : { ok: false, error: 'Key not found.' }; }
       case 'POST /api/settings': for (const k in b) if (k in S.settings) S.settings[k] = b[k]; if ('scan_dirs' in b) { S.modelsRev++; S.noModels = !b.scan_dirs.length; } return { ok: true, settings: settings(), state: state() };
-      case 'POST /api/dialog/file': return { ok: true, path: (b.filter === 'bin' ? VOCABS[1] : /draft/.test(b.title || '') ? (DRAFTERS.find(x => fits(x, model())) || DRAFTERS[0]) : /mmproj/.test(b.title || '') ? MMPROJS[0] : MODELS[2]).path, has_gui: true };
+      case 'POST /api/dialog/file': return { ok: true, path: (b.filter === 'bin' ? VOCABS[1] : b.filter === 'lora' || /lora/i.test(b.title || '') ? (LORAS.find(x => !model() || x.arch === model().caps.arch) || LORAS[0]) : /draft/.test(b.title || '') ? (DRAFTERS.find(x => fits(x, model())) || DRAFTERS[0]) : /mmproj/.test(b.title || '') ? MMPROJS[0] : MODELS[2]).path, has_gui: true };
       case 'POST /api/dialog/folder': return { ok: true, path: 'E:\\More Models', has_gui: true };
       case 'POST /api/open-url': return { ok: true };
       case 'POST /api/server/start': { const r = start(); if (r.ok) S.traffic = 'live'; return r; }

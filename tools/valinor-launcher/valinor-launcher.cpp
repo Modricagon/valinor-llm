@@ -1201,7 +1201,11 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                            tb.find("Llama") != std::string::npos &&
                            tb.find("Qwen2") != std::string::npos &&
                            tb.find("Qwen3") != std::string::npos &&
-                           tb.find("Mistral") != std::string::npos;
+                           tb.find("Mistral") != std::string::npos &&
+                           tb.find("loras:") != std::string::npos &&
+                           tb.find("lora_default_on:") != std::string::npos &&
+                           tb.find("lora_scale:") != std::string::npos &&
+                           tb.find("lora_id:") != std::string::npos;
         }
         bool upd_schema_pass = false;
         if (r_sets && r_sets->status == 200 && r_upd && r_upd->status == 200) {
@@ -1782,6 +1786,246 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                               arch_ok && cat4_r2_08_ok && http_free_ok;
         }
 
+        // Verify Issue #29: LoRA GGUF scanner detection, JSON persistence, CLI emission & dedup
+        bool lora_ui_pass = false;
+        std::string lora_report;
+        {
+            namespace fs = std::filesystem;
+            std::error_code lec;
+            const fs::path lora_dir = self_test_guard.root / "loras_scan";
+            fs::create_directories(lora_dir, lec);
+
+            auto write_lora_gguf = [&](const fs::path & dst,
+                                       const std::string & gen_type,
+                                       const std::string & adp_type,
+                                       const std::string & arch,
+                                       const std::string & name,
+                                       bool has_alpha,
+                                       float alpha_val,
+                                       const std::vector<std::string> & tensor_names) {
+                ToyGgufBinWriter kv;
+                if (!gen_type.empty()) kv.write_kv_string("general.type", gen_type);
+                if (!adp_type.empty()) kv.write_kv_string("adapter.type", adp_type);
+                if (!arch.empty())     kv.write_kv_string("general.architecture", arch);
+                if (!name.empty())     kv.write_kv_string("general.name", name);
+                if (has_alpha)         kv.write_kv_f32("adapter.lora.alpha", alpha_val);
+
+                ToyGgufBinWriter f;
+                f.write_le<uint32_t>(0x46554747u); // "GGUF"
+                f.write_le<uint32_t>(3u);
+                f.write_le<uint64_t>((uint64_t) tensor_names.size());
+                f.write_le<uint64_t>(kv.kv_n);
+                f.buf.insert(f.buf.end(), kv.buf.begin(), kv.buf.end());
+
+                uint64_t off = 0;
+                for (const auto & tn : tensor_names) {
+                    f.write_str(tn);
+                    f.write_le<uint32_t>(2u);
+                    f.write_le<uint64_t>(16u);
+                    f.write_le<uint64_t>(64u);
+                    f.write_le<uint32_t>(1u); // F16
+                    f.write_le<uint64_t>(off);
+                    off += 16u * 64u * 2u;
+                }
+                f.pad_to(32u);
+                const size_t total = f.buf.size() + (size_t) off;
+                f.buf.resize(total, 0u);
+                std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char *>(f.buf.data()), (std::streamsize) f.buf.size());
+            };
+
+            const fs::path lora_full_p = lora_dir / "Muse Coding_v1.gguf";
+            const fs::path lora_meta_p = lora_dir / "Minimal-Meta-LoRA.gguf";
+            write_lora_gguf(lora_full_p, "adapter", "lora", "muse-glimmer", "Muse Coding Adapter", true, 16.0f,
+                { "blk.0.attn_q.weight.lora_a", "blk.0.attn_q.weight.lora_b" });
+            write_lora_gguf(lora_meta_p, "adapter", "lora", "llama", "Minimal Meta LoRA", true, 16.0f, {});
+
+            const ValinorModelCaps lc1 = valinor_inspect_gguf_file(lora_full_p.u8string());
+            const ValinorModelCaps lc2 = valinor_inspect_gguf_file(lora_meta_p.u8string());
+            const bool inspect_ok =
+                lc1.probed && lc1.kind == "lora" && lc1.arch == "muse-glimmer" &&
+                lc1.has_lora_alpha && std::fabs(lc1.lora_alpha - 16.0f) < 1e-4f &&
+                lc1.tensor_count == 2 && lc1.lora_tensor_count == 2 &&
+                lc2.probed && lc2.kind == "lora" && lc2.arch == "llama" &&
+                lc2.has_lora_alpha && std::fabs(lc2.lora_alpha - 16.0f) < 1e-4f;
+
+            // Verify scanner puts LoRAs ONLY in loras (never misclassified into models/drafters/mmprojs/vocabs)
+            const auto scanned = valinor_scan_local_models({ lora_dir.u8string() }, "");
+            size_t scan_loras = 0, scan_other = 0;
+            for (const auto & e : scanned) {
+                if (e.kind == "lora") ++scan_loras;
+                else ++scan_other;
+            }
+            const bool scan_ok = (scan_loras == 2) && (scan_other == 0);
+
+            // Verify compatibility helper (matching vs mismatched arch)
+            ValinorModelCaps muse_caps;
+            muse_caps.probed = true;
+            muse_caps.arch   = "muse-glimmer";
+            const bool compat_ok =
+                valinor_is_lora_compatible(muse_caps, "muse.gguf", lc1, lora_full_p.u8string()) &&
+                !valinor_is_lora_compatible(muse_caps, "muse.gguf", lc2, lora_meta_p.u8string());
+
+            // Verify HTTP /api/models exposes loras[] with rich metadata and does not leak into models[]/drafters[]
+            bool http_scan_ok = false;
+            {
+                auto r_sd = cli.Post("/api/settings", json({ { "scan_dirs", json::array({ lora_dir.u8string() }) } }).dump(), "application/json");
+                auto r_md = cli.Get("/api/models");
+                if (r_sd && r_sd->status == 200 && r_md && r_md->status == 200) {
+                    try {
+                        json mj = json::parse(r_md->body);
+                        bool leaked_into_other = !mj["models"].empty() || !mj["drafters"].empty() || !mj["mmprojs"].empty();
+                        if (mj.contains("vocabs") && mj["vocabs"].is_array()) {
+                            for (const auto & vi : mj["vocabs"]) {
+                                const std::string vp = vi.value("path", "");
+                                if (vp.find("Muse Coding_v1.gguf") != std::string::npos ||
+                                    vp.find("Minimal-Meta-LoRA.gguf") != std::string::npos) {
+                                    leaked_into_other = true;
+                                }
+                            }
+                        }
+                        const bool empty_others = !leaked_into_other;
+                        bool saw_full = false, saw_meta = false;
+                        if (mj.contains("loras") && mj["loras"].is_array() && mj["loras"].size() == 2) {
+                            for (const auto & li : mj["loras"]) {
+                                if (li.value("id", "") == "muse-coding_v1" &&
+                                    li.value("arch", "") == "muse-glimmer" &&
+                                    li.value("name", "") == "Muse Coding Adapter" &&
+                                    li.value("tensor_count", 0u) == 2u &&
+                                    std::fabs(li.value("alpha", 0.0) - 16.0) < 1e-4 &&
+                                    li.value("size_bytes", (uint64_t) 0) > 0) {
+                                    saw_full = true;
+                                }
+                                if (li.value("id", "") == "minimal-meta-lora" &&
+                                    li.value("arch", "") == "llama" &&
+                                    std::fabs(li.value("alpha", 0.0) - 16.0) < 1e-4) {
+                                    saw_meta = true;
+                                }
+                            }
+                        }
+                        http_scan_ok = empty_others && saw_full && saw_meta;
+                    } catch (...) {}
+                }
+                (void) cli.Post("/api/settings", json({ { "scan_dirs", json::array() } }).dump(), "application/json");
+            }
+
+            // Verify LauncherConfig JSON round-trip + legacy config lacking "loras"
+            LauncherConfig lcfg;
+            lcfg.loras = {
+                LoraEntry{ "coding", "C:\\loras\\coding.gguf", 0.8, true, true },
+                LoraEntry{ "style",  "C:\\loras\\style.gguf",  1.0, true, false },
+                LoraEntry{ "off1",   "C:\\loras\\off.gguf",    1.25, false, true },
+            };
+            const json jl = launcher_config_to_json(lcfg);
+            LauncherConfig lcfg_rt;
+            launcher_config_apply_patch(lcfg_rt, jl);
+            LauncherConfig lcfg_legacy;
+            launcher_config_apply_patch(lcfg_legacy, json { { "n_ctx", 32768 } });
+            const bool json_rt_ok =
+                lcfg_rt.loras.size() == 3 &&
+                lcfg_rt.loras[0] == lcfg.loras[0] &&
+                lcfg_rt.loras[1] == lcfg.loras[1] &&
+                lcfg_rt.loras[2] == lcfg.loras[2] &&
+                lcfg_legacy.loras.empty();
+
+            // Verify Native CLI emission (--lora <id>=<path>[:<scale>], --lora-default <id>, dedup, disabled skipped)
+            LauncherConfig lcli;
+            lcli.model_path = "muse.gguf";
+            lcli.loras = {
+                LoraEntry{ "style", "C:\\loras\\a.gguf", 1.0,  true,  true  },
+                LoraEntry{ "style", "C:\\loras\\b.gguf", 0.8,  true,  true  },
+                LoraEntry{ "",      "C:\\loras\\Style.gguf", 1.25, true, false },
+                LoraEntry{ "skip",  "C:\\loras\\off.gguf", 0.5, false, true },
+            };
+            std::vector<std::string> largs, largs_dry;
+            std::vector<std::pair<std::string, std::string>> lenv, lenv_dry;
+            valinor_append_native_launch_args(lcli, false, "", false, "", largs, lenv, /*dry_run=*/false);
+            valinor_append_native_launch_args(lcli, false, "", false, "", largs_dry, lenv_dry, /*dry_run=*/true);
+
+            auto has_pair_fn = [](const std::vector<std::string> & v, const std::string & f, const std::string & val) {
+                for (size_t i = 0; i + 1 < v.size(); ++i) {
+                    if (v[i] == f && v[i + 1] == val) return true;
+                }
+                return false;
+            };
+            auto any_contains_fn = [](const std::vector<std::string> & v, const std::string & sub) {
+                for (const auto & s : v) if (s.find(sub) != std::string::npos) return true;
+                return false;
+            };
+            const bool native_cli_ok =
+                has_pair_fn(largs, "--lora", "style=C:\\loras\\a.gguf") &&
+                has_pair_fn(largs, "--lora-default", "style") &&
+                has_pair_fn(largs, "--lora", "style-2=C:\\loras\\b.gguf:0.8") &&
+                has_pair_fn(largs, "--lora-default", "style-2") &&
+                has_pair_fn(largs, "--lora", "style-3=C:\\loras\\Style.gguf:1.25") &&
+                !has_pair_fn(largs, "--lora-default", "style-3") &&
+                !any_contains_fn(largs, "skip=") &&
+                !any_contains_fn(largs, "off.gguf") &&
+                has_pair_fn(largs_dry, "--lora", "style=C:\\loras\\a.gguf") &&
+                has_pair_fn(largs_dry, "--lora-default", "style") &&
+                has_pair_fn(largs_dry, "--lora", "style-2=C:\\loras\\b.gguf:0.8");
+
+            // Verify HTTP /api/config + /api/cli round-trip (Classic CLI uses --lora / --lora-scaled for default_on only)
+            bool http_cfg_cli_ok = false;
+            {
+                json pbody = {
+                    { "patch", {
+                        { "loras", json::array({
+                            { { "id", "def1" }, { "path", "/models/lora1.gguf" }, { "scale", 1.0 },  { "enabled", true }, { "default_on", true } },
+                            { { "id", "def2" }, { "path", "/models/lora2.gguf" }, { "scale", 0.75 }, { "enabled", true }, { "default_on", true } },
+                            { { "id", "ond" },  { "path", "/models/lora3.gguf" }, { "scale", 0.5 },  { "enabled", true }, { "default_on", false } },
+                        }) },
+                    } },
+                    { "recompute", false },
+                };
+                auto r_lp = cli.Post("/api/config", pbody.dump(), "application/json");
+                auto r_lc = cli.Get("/api/cli");
+                if (r_lp && r_lp->status == 200 && r_lc && r_lc->status == 200) {
+                    try {
+                        json lpj = json::parse(r_lp->body);
+                        json lcj = json::parse(r_lc->body);
+                        const std::string cs = lcj.value("cli", "");
+                        http_cfg_cli_ok =
+                            lpj["state"]["config"]["loras"].is_array() &&
+                            lpj["state"]["config"]["loras"].size() == 3 &&
+                            cs.find("--lora /models/lora1.gguf") != std::string::npos &&
+                            cs.find("--lora-scaled /models/lora2.gguf:0.75") != std::string::npos &&
+                            cs.find("lora3.gguf") == std::string::npos;
+                        // Verify per-profile LoRA persistence (save -> clear -> load -> verify -> delete)
+                        auto r_ps = cli.Post("/api/profiles/save", json({ { "name", "LoRA Profile Test" } }).dump(), "application/json");
+                        auto r_cl = cli.Post("/api/config", json({ { "patch", { { "loras", json::array() } } }, { "recompute", false } }).dump(), "application/json");
+                        auto r_pl = cli.Post("/api/profiles/load", json({ { "name", "LoRA Profile Test" } }).dump(), "application/json");
+                        if (r_ps && r_ps->status == 200 && r_cl && r_cl->status == 200 && r_pl && r_pl->status == 200) {
+                            json plj = json::parse(r_pl->body);
+                            const auto & ploras = plj["state"]["config"]["loras"];
+                            http_cfg_cli_ok = http_cfg_cli_ok &&
+                                plj.value("ok", false) &&
+                                ploras.is_array() && ploras.size() == 3 &&
+                                ploras[0].value("id", "") == "def1" &&
+                                ploras[1].value("id", "") == "def2" &&
+                                std::fabs(ploras[1].value("scale", 0.0) - 0.75) < 1e-4 &&
+                                ploras[2].value("default_on", true) == false;
+                        } else {
+                            http_cfg_cli_ok = false;
+                        }
+                        (void) cli.Post("/api/profiles/delete", json({ { "name", "LoRA Profile Test" } }).dump(), "application/json");
+                    } catch (...) {}
+                }
+                (void) cli.Post("/api/config", json({ { "patch", { { "loras", json::array() } } }, { "recompute", false } }).dump(), "application/json");
+            }
+
+            lora_ui_pass = inspect_ok && scan_ok && compat_ok && http_scan_ok &&
+                           json_rt_ok && native_cli_ok && http_cfg_cli_ok;
+            lora_report = lora_ui_pass ? "PASS"
+                : ("FAIL(ins=" + std::string(inspect_ok ? "1" : "0") +
+                   ",scan=" + (scan_ok ? "1" : "0") +
+                   ",cmp=" + (compat_ok ? "1" : "0") +
+                   ",hscan=" + (http_scan_ok ? "1" : "0") +
+                   ",jrt=" + (json_rt_ok ? "1" : "0") +
+                   ",ncli=" + (native_cli_ok ? "1" : "0") +
+                   ",hcli=" + (http_cfg_cli_ok ? "1" : "0") + ")");
+        }
+
         // Verify Issues #3, #4, #5: Native snapshot prefill/decode/last/active_slots/draft clamping & /api/requests
         bool native_telem_pass = false;
         {
@@ -2148,7 +2392,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     html_ui_ok = html_ui_ok && count(hb, std::string("id=\"") + id + "\"") == 1;
                 }
                 for (const char * key : { "model_path", "n_ctx", "kv_type_k", "kv_type_v", "kv_host_sparse", "cache_ram",
-                                          "cache_disk_mib", "host", "port" }) {
+                                          "cache_disk_mib", "host", "port", "loras" }) {
                     html_ui_ok = html_ui_ok && count(js, std::string("\n    ") + key + ": { l: ") == 1;
                 }
                 html_ui_ok = html_ui_ok && count(js, "keys: ['kv_type_k', 'kv_type_v', 'kv_host_sparse']") == 1;
@@ -2438,9 +2682,9 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     isolation_pass && tooltip_pass &&
                     upd_schema_pass && upd_cmp_pass && upd_hardening_pass &&
                     readiness_pass && live_probe_pass && hot_reload_pass && migration_pass && native_routing_pass &&
-                    native_cfg_pass && native_telem_pass && vram_est_pass &&
+                    native_cfg_pass && lora_ui_pass && native_telem_pass && vram_est_pass &&
                     ak_pass && vis_pass;
-        std::printf("SELF-TEST %s | url=%s | html=%d bytes | isolated=%s | api_keys=%s | vision_log=%s | updater_schema=%s | updater_cmp=%s | updater_hardening=%s | readiness=%s | live_health_probe=%s | hot_reload=%s | legacy_migration=%s | native_routing=%s | native_cfg=%s | native_telem=%s | vram_est=%s | tooltips=%s | state=%s\n",
+        std::printf("SELF-TEST %s | url=%s | html=%d bytes | isolated=%s | api_keys=%s | vision_log=%s | updater_schema=%s | updater_cmp=%s | updater_hardening=%s | readiness=%s | live_health_probe=%s | hot_reload=%s | legacy_migration=%s | native_routing=%s | native_cfg=%s | lora_ui=%s | native_telem=%s | vram_est=%s | tooltips=%s | state=%s\n",
             pass ? "PASS" : "FAIL",
             ui_url.c_str(),
             r_html ? (int) r_html->body.size() : -1,
@@ -2456,6 +2700,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             migration_report.c_str(),
             native_routing_report.c_str(),
             native_cfg_pass ? "PASS" : "FAIL",
+            lora_report.c_str(),
             native_telem_pass ? "PASS" : "FAIL",
             vram_est_pass ? "PASS" : "FAIL",
             tooltip_pass ? "PASS" : "FAIL",

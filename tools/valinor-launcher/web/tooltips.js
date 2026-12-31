@@ -354,5 +354,25 @@ window.VALINOR_TOOLTIPS = {
     eli5: "Starting number for the random dice roll. Using the same seed and prompt gives repeatable outputs; -1 picks a fresh random seed every time.",
     good: "Leave blank (-1) for normal use; set a fixed number like 42 when benchmarking or reproducing a bug. Hot-reloadable live!",
     hot: true
+  },
+  loras: {
+    title: "LoRA Adapters (--lora)",
+    eli5: "Small plug-in weight patches (.gguf) that steer a model's style, coding habits, or domain knowledge without swapping the whole base model. Enabled adapters are registered on startup via --lora <id=path[:scale]>.",
+    good: "Attaching one or more GGUF LoRA adapters on Valinor Native (per-request or always-on) or Valinor Classic (always-on). Zero overhead when unused."
+  },
+  lora_default_on: {
+    title: "Always-On Default (--lora-default)",
+    eli5: "Applies this adapter automatically to every request that omits the \"lora\" field. Individual API requests can still opt out by sending \"lora\": [] or \"lora\": \"none\".",
+    good: "Leaving ON for your primary style/domain adapter, or turning OFF to keep an adapter registered on standby for explicit per-request API activation."
+  },
+  lora_scale: {
+    title: "LoRA Strength Scale (:scale)",
+    eli5: "Multiplies how strongly this LoRA adapter nudges the base model's weights. 1.0 uses the trained strength, 0.5 blends it halfway, 0.0 mutes it, and values above 1.0 amplify the effect.",
+    good: "1.0 (default) to start; 0.5–0.8 when stacking multiple adapters together or toning down an overfit LoRA (slider 0.0–2.0, numeric input up to 10.0)."
+  },
+  lora_id: {
+    title: "LoRA Adapter ID",
+    eli5: "Short unique identifier registered via --lora <id>=<path> so OpenAI API clients can activate or combine this adapter per request with \"lora\": \"<id>\". Duplicate IDs are automatically numbered (-2, -3).",
+    good: "Short memorable names like coding, creative, or sql-helper."
   }
 };

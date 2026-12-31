@@ -30,7 +30,7 @@
 
   /* ================================================================ Data */
   let STATE = null, TELE = null, SETTINGS = null, UPDATE = null;
-  let MODELS = { models: [], drafters: [], mmprojs: [], vocabs: [] };
+  let MODELS = { models: [], drafters: [], mmprojs: [], vocabs: [], loras: [] };
   let KEYS = { keys: [] };
   let LOGS = [];
   let trans = '';            // 'starting' | 'stopping' | 'restarting' while a request is in flight
@@ -85,6 +85,8 @@
     mmproj_path: { l: 'Vision file', flag: '--mmproj', t: 'file', kind: 'mmproj' },
     mmproj_lazy_gpu: { l: 'Load only when needed', flag: '--mmproj-lazy-gpu', t: 'seg', o: AOO },
 
+    loras: { l: 'LoRA adapters', flag: '--lora', t: 'loras' },
+
     reasoning: { l: 'Thinking', flag: '--reasoning', t: 'seg', o: AOO, rc: false, show: () => !!caps().supports_thinking },
     reasoning_effort: { l: 'Reasoning level', flag: '--reasoning-effort', t: 'sel', rc: false, show: () => !!caps().supports_reasoning_effort,
       o: () => [['default', 'Model default']].concat(((caps().reasoning_effort_levels || []).length ? caps().reasoning_effort_levels : ['low', 'medium', 'high']).map(v => [v, v[0].toUpperCase() + v.slice(1)])) },
@@ -132,6 +134,7 @@
     { id: 'context', part: 'context', t: 'Context', k: ['n_ctx', 'kv_type_k', 'kv_type_v', 'kv_host_sparse', 'cache_ram', 'cache_disk_mib'] },
     { id: 'workspace', part: 'work', t: 'Workspace', k: ['n_batch', 'n_ubatch', 'ubatch_fit_nkv', 'flash_attn', 'threads'] },
     { id: 'vision', part: 'vision', t: 'Vision', k: ['mmproj_path', 'mmproj_lazy_gpu'] },
+    { id: 'loras', t: 'LoRA Adapters', k: ['loras'], loras: true, note: 'Attach one or more GGUF LoRA adapters. Enabled adapters register via --lora for per-request API use; Always-on adapters apply automatically via --lora-default unless a request opts out.' },
     { id: 'thinking', t: 'Thinking', k: ['reasoning', 'reasoning_effort', 'reasoning_budget', 'reasoning_preserve'], note: 'Changes here reach a running server without a restart.', show: () => !!(caps().probed && (caps().supports_thinking || caps().supports_reasoning_effort)) },
     { id: 'sampling', t: 'Sampling', k: Object.keys(FIELDS).filter(k => FIELDS[k].samp), note: 'Leave a field empty for the model’s default. Apps can still set their own values per request. Changes reach a running server without a restart.', reset: true },
     { id: 'server', t: 'Server', k: ['host', 'port', 'parallel', 'decode_deadline_ms', 'idle_unload_sec'] },
@@ -143,7 +146,7 @@
 
   /* Names the backend uses in state.diff, mapped back to setting ids */
   const DIFF_KEY = {
-    'Model': 'model_path', 'Drafter': 'draft_path', 'Draft Vocab': 'vocab_path', 'Vision (mmproj)': 'mmproj_path', 'Loop Adapter': 'loop_adapter_path', 'Loop Start': 'loop_start', 'Loop End': 'loop_end',
+    'Model': 'model_path', 'Drafter': 'draft_path', 'Draft Vocab': 'vocab_path', 'Vision (mmproj)': 'mmproj_path', 'Loop Adapter': 'loop_adapter_path', 'LoRA Adapters': 'loras', 'Loop Start': 'loop_start', 'Loop End': 'loop_end',
     'Loop KV Mode': 'loop_kv_mode', 'Autopilot': 'autopilot', 'PLE in RAM': 'ple_ram', 'Context (-c)': 'n_ctx', 'KV Disk Cache': 'cache_disk_mib', 'Cache RAM': 'cache_ram', 'KV Cache K': 'kv_type_k', 'KV Cache V': 'kv_type_v',
     'Topology': 'topology', 'Host': 'host', 'Port': 'port', 'Batch (-b)': 'n_batch', 'UBatch (-ub)': 'n_ubatch', 'GPU Layers': 'n_gpu_layers', 'Extra Args': 'extra_args', 'Flash Attention': 'flash_attn', 'Parallel Slots': 'parallel',
     'CPU Threads': 'threads', 'Host Sparse KV': 'kv_host_sparse', 'Dynamic UBatch': 'ubatch_fit_nkv', 'Spec Prefill Evict': 'spec_prefill_evict', 'Skip Prefill Taps': 'spec_skip_taps', 'Lazy Vision GPU': 'mmproj_lazy_gpu',
@@ -186,6 +189,8 @@
       rowHtml({ l: 'Model', keys: ['model_path'], part: 'weights', sq: 'weights', tip: 'model_path', ctl: c('model_path') }),
       rowHtml({ l: 'Drafter', keys: ['draft_path', 'draft_nmax', 'vocab_path'], part: 'pool', sq: 'pool', tip: 'draft_path', ctl: c('draft_path') }),
       rowHtml({ l: 'Vision', keys: ['mmproj_path'], part: 'vision', sq: 'vision', tip: 'mmproj_path', ctl: c('mmproj_path') }),
+      rowHtml({ l: 'LoRA', keys: ['loras'], sq: '', tip: 'loras',
+        ctl: '<button type="button" class="pick" id="ov-loras" data-pick="lora-ov" aria-haspopup="listbox" aria-expanded="false"><span class="pn"></span><span class="ps"></span>' + ico('chev') + '</button>' }),
       rowHtml({ l: 'Context', keys: ['n_ctx'], part: 'context', sq: 'context', tip: 'n_ctx', ctl: c('n_ctx') }),
       rowHtml({ l: 'KV cache', keys: ['kv_type_k', 'kv_type_v', 'kv_host_sparse'], part: 'context', sq: 'context', tip: 'kv_preset', many: true,
         ctl: '<div class="pair"><span data-help="kv_type_k">Keys</span>' + c('kv_type_k') + '</div><div class="pair"><span data-help="kv_type_v">Values</span>' + c('kv_type_v') + '</div><div class="pair fit"><span data-help="kv_host_sparse">Sparse</span>' + c('kv_host_sparse') + '</div>',
@@ -198,8 +203,21 @@
   function buildTuning() {
     $('tune-index').innerHTML = SECTIONS.map(s => '<button type="button" data-sec="' + s.id + '"' + (s.part ? ' data-part="' + s.part + '"' : '') + '><i class="sq ' + partCls(s.part) + '"></i>' + esc(s.t) + '</button>').join('');
     $('tune-sheet').innerHTML = SECTIONS.map(s => '<section id="sec-' + s.id + '"' + (s.part ? ' data-part="' + s.part + '"' : '') + '><h2>' + (s.part ? '<i class="sq ' + partCls(s.part) + '"></i>' : '') + esc(s.t) +
+      (s.loras ? '<span class="lora-badge" id="lora-summary-badge" data-help="loras"></span>' : '') +
       (s.reset ? '<button type="button" class="btn" data-act="reset-sampling">Clear all</button>' : '') + '</h2>' + (s.note ? '<p class="intro">' + esc(s.note) + '</p>' : '') + (s.why ? '<p class="intro" data-secwhy="' + s.id + '" hidden></p>' : '') +
-      s.k.map(k => { const f = FIELDS[k]; return rowHtml({ l: f.l, flag: f.flag, keys: [k], tip: f.tip || k, stack: f.t === 'file' || f.t === 'ctx' || k === 'extra_args' || k === 'loop_adapter_path', ctl: ctlHtml(k, 'tn') }).replace(/<\/div>$/, '<p class="why" data-why="' + k + '" hidden></p></div>'); }).join('') +
+      (s.loras
+        ? '<div class="lora-panel" data-keys="loras">' +
+            '<div class="lora-bar">' +
+              '<button type="button" class="pick" id="lora-scan-pick" data-pick="lora" aria-haspopup="listbox" aria-expanded="false"><span class="pn"></span><span class="ps"></span>' + ico('chev') + '</button>' +
+              '<button type="button" class="btn" id="btn-lora-browse">Browse .gguf…</button>' +
+            '</div>' +
+            '<form class="inline lora-manual" id="lora-add-form">' +
+              '<input type="text" class="txt mono" id="lora-manual-path" placeholder="Or paste path to a LoRA .gguf file" aria-label="LoRA GGUF file path" autocomplete="off" spellcheck="false">' +
+              '<button type="submit" class="btn solid">Add</button>' +
+            '</form>' +
+            '<div class="lora-list" id="lora-list"></div>' +
+          '</div>'
+        : s.k.map(k => { const f = FIELDS[k]; return rowHtml({ l: f.l, flag: f.flag, keys: [k], tip: f.tip || k, stack: f.t === 'file' || f.t === 'ctx' || k === 'extra_args' || k === 'loop_adapter_path', ctl: ctlHtml(k, 'tn') }).replace(/<\/div>$/, '<p class="why" data-why="' + k + '" hidden></p></div>'); }).join('')) +
       (s.cli ? '<div class="cli-head"><p>Full launch command</p><button type="button" class="btn" data-act="copy-cli">Copy</button></div><div class="cli" id="cli" tabindex="0" aria-label="Full launch command"></div>' : '') + '</section>').join('') + '<p class="none-found" id="find-none" hidden>No setting matches that.</p>';
     $('net-rows').innerHTML = rowHtml({ l: 'Port', keys: ['port'], tip: 'port', ctl: ctlHtml('port', 'app') }) +
       rowHtml({ l: 'Allow other devices on your network', keys: ['host'], tip: 'host', ctl: '<label class="sw"><input type="checkbox" id="net-lan" aria-label="Allow other devices on your network"></label>' });
@@ -247,6 +265,7 @@
     for (const r of $$('[data-only]')) r.hidden = !FIELDS[r.dataset.only].show();
     for (const s of SECTIONS) if (s.show) { const on = s.show(); $('sec-' + s.id).hidden = !on; $('tune-index').querySelector('[data-sec="' + s.id + '"]').hidden = !on; }
     syncPicks();
+    syncLoras();
   }
   const nearest = (stops, v) => stops.reduce((b, s, i) => (Math.abs(Math.log(s / v)) < Math.abs(Math.log(stops[b] / v)) ? i : b), 0);
   const paintRange = r => r.parentNode.style.setProperty('--p', Number(r.max) ? (Number(r.value) / Number(r.max)).toFixed(4) : '0');
@@ -281,12 +300,14 @@
      here whenever nothing is pending. sessionStorage carries them across a page reload. */
   const SNAP = 'valinor-stack-launched';
   let snap = null, saving = 0;
-  const same = (a, b) => String(a ?? '').trim() === String(b ?? '').trim();
+  const same = (a, b) => (Array.isArray(a) || Array.isArray(b) || (a && typeof a === 'object') || (b && typeof b === 'object'))
+    ? JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+    : String(a ?? '').trim() === String(b ?? '').trim();
   const drift = () => Object.keys(snap.config).filter(k => k !== 'kv_preset' && !same(snap.config[k], STATE.config[k]));
   function remember() {
     if (saving || trans) return;
     if (!STATE.server_running) snap = null;
-    else if (!(STATE.diff || {}).has_changes) snap = { config: { ...STATE.config }, engine: STATE.engine_mode, profile: STATE.active_profile || '' };
+    else if (!(STATE.diff || {}).has_changes) snap = { config: JSON.parse(JSON.stringify(STATE.config)), engine: STATE.engine_mode, profile: STATE.active_profile || '' };
     else return;
     try { if (snap) sessionStorage.setItem(SNAP, JSON.stringify(snap)); else sessionStorage.removeItem(SNAP); } catch (_) {}
   }
@@ -351,9 +372,148 @@
 
   /* name of the model's file, or of one of its parts, that is not on disk */
   const goneModel = () => (STATE.missing_files || {}).model_path || '';
+  const normArch = a => { const s = String(a || '').toLowerCase(); return s === 'muse_glimmer' ? 'muse-glimmer' : s; };
+  const sanitizeLoraId = s => String(s || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/-+/g, '-').replace(/^[-_]+|[-_]+$/g, '').slice(0, 64) || 'lora';
+  const cleanLoraUserId = s => String(s || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  const loraScanned = p => (MODELS.loras || []).find(x => x.path === p) || null;
+  const loraArchOf = sc => (sc && (sc.arch || (sc.caps && sc.caps.arch))) || '';
+  const loraArchMismatch = sc => { const la = normArch(loraArchOf(sc)), ma = normArch(caps().arch); return !!(la && ma && la !== ma); };
+  const fmtScale = v => { const n = Number(v); if (!isFinite(n)) return '1'; return String(Number(clamp(n, 0, 100).toFixed(4))); };
+
+  function loraSummary() {
+    const arr = Array.isArray(STATE && STATE.config && STATE.config.loras) ? STATE.config.loras : [];
+    const en = arr.filter(x => x && x.enabled && x.path);
+    const defs = en.filter(x => x.default_on);
+    let warns = 0;
+    for (const l of en) {
+      if ((STATE.missing_files || {})['lora:' + l.path] || loraArchMismatch(loraScanned(l.path))) warns++;
+    }
+    const text = en.length ? en.length + (en.length === 1 ? ' LoRA' : ' LoRAs') + ' · ' + defs.length + ' default'
+      : arr.length ? arr.length + (arr.length === 1 ? ' LoRA (off)' : ' LoRAs (off)') : 'No LoRA adapters';
+    return { total: arr.length, enabled: en.length, defaults: defs.length, warns, text };
+  }
+
+  function nextUniqueLoraId(baseId, arr) {
+    const used = new Set((arr || []).map(x => String(x.id || '').toLowerCase()));
+    let id = baseId || 'lora', n = 2;
+    while (used.has(id.toLowerCase())) id = baseId + '-' + n++;
+    return id;
+  }
+
+  function commitLoras(next) {
+    const clean = (next || []).filter(x => x && String(x.path || '').trim()).map(x => {
+      const p = String(x.path).trim();
+      const id = cleanLoraUserId(x.id) || sanitizeLoraId(base(p).replace(/\.gguf$/i, ''));
+      const sc = isFinite(Number(x.scale)) ? clamp(Number(x.scale), 0, 100) : 1.0;
+      return { id, path: p, scale: Number(sc.toFixed(4)), enabled: x.enabled !== false, default_on: x.default_on !== false };
+    });
+    return patch({ loras: clean }, { recompute: true });
+  }
+
+  function addLora(rawPath, sc) {
+    const p = String(rawPath || '').trim();
+    if (!p) return;
+    const cur = Array.isArray(STATE.config.loras) ? STATE.config.loras.slice() : [];
+    const dup = cur.find(x => x.path === p);
+    if (dup) { toast('LoRA “' + dup.id + '” is already in the list.'); return; }
+    const stem = base(p).replace(/\.gguf$/i, '');
+    const id = nextUniqueLoraId((sc && sc.id) || sanitizeLoraId(stem), cur);
+    cur.push({ id, path: p, scale: 1.0, enabled: true, default_on: true });
+    commitLoras(cur);
+  }
+
+  let loraDrag = false;
+  function syncLoras() {
+    if (!STATE || !STATE.config) return;
+    const arr = Array.isArray(STATE.config.loras) ? STATE.config.loras : [];
+    const scanned = MODELS.loras || [];
+    const sum = loraSummary();
+
+    const ov = $('ov-loras');
+    if (ov) {
+      setText(ov.children[0], sum.text);
+      const ovSub = sum.warns ? (sum.warns === 1 ? '1 warning' : sum.warns + ' warnings')
+        : !arr.length && scanned.length ? scanned.length + ' found' : '';
+      setText(ov.children[1], ovSub);
+      ov.classList.toggle('none', !sum.enabled);
+      ov.classList.toggle('lora-warn', sum.warns > 0);
+      ov.title = arr.length ? arr.map(l => l.id + ' (' + fmtScale(l.scale) + (l.enabled ? (l.default_on ? ', default' : ', on-demand') : ', off') + '): ' + l.path).join('\n') : 'Add or manage GGUF LoRA adapters';
+      ov.setAttribute('aria-label', 'LoRA adapters: ' + sum.text);
+    }
+
+    const badge = $('lora-summary-badge');
+    if (badge) {
+      setText(badge, sum.enabled ? sum.text : arr.length ? sum.text : 'None');
+      badge.classList.toggle('on', sum.enabled > 0);
+    }
+
+    const sp = $('lora-scan-pick');
+    if (sp) {
+      const compatN = scanned.filter(x => !loraArchMismatch(x)).length;
+      setText(sp.children[0], scanned.length ? 'Add from scanned LoRAs (' + scanned.length + ' found)' : 'No scanned LoRAs in model folders');
+      setText(sp.children[1], scanned.length && caps().arch ? compatN + ' match arch' : '');
+      sp.classList.toggle('none', !scanned.length);
+    }
+
+    const host = $('lora-list');
+    if (!host || loraDrag) return;
+    const active = document.activeElement;
+    const editingHere = !!(active && host.contains(active) && active.matches('input.txt'));
+    const sig = JSON.stringify({
+      arr,
+      mArch: caps().arch || '',
+      nat: isNative(),
+      miss: Object.keys(STATE.missing_files || {}).filter(k => k.startsWith('lora:')),
+      sc: scanned.map(x => [x.path, x.arch, x.size_bytes || x.total_bytes, x.alpha, x.has_alpha])
+    });
+    if (host._s === sig) return;
+    if (editingHere && host._struct === JSON.stringify(arr.map(x => [x.path, x.enabled, x.default_on]))) return;
+    host._s = sig;
+    host._struct = JSON.stringify(arr.map(x => [x.path, x.enabled, x.default_on]));
+
+    if (!arr.length) {
+      host.innerHTML = '<p class="empty">No LoRA adapters configured. Pick one from your model folders, browse for a .gguf file, or paste a path above.</p>';
+      return;
+    }
+    const ma = caps().arch || '';
+    host.innerHTML = arr.map((l, i) => {
+      const sc = loraScanned(l.path);
+      const lArch = loraArchOf(sc);
+      const mismatch = loraArchMismatch(sc);
+      const missing = !!(STATE.missing_files || {})['lora:' + l.path];
+      const scaleVal = isFinite(Number(l.scale)) ? clamp(Number(l.scale), 0, 100) : 1.0;
+      const sliderVal = clamp(scaleVal, 0, 2);
+      const pPct = (sliderVal / 2).toFixed(4);
+      const sz = sc ? fmtBytes(sc.size_bytes || sc.total_bytes) : '';
+      const alphaTxt = sc && sc.has_alpha && sc.alpha > 0 ? 'α=' + trim0(Number(sc.alpha).toFixed(1)) : '';
+      const tags = [];
+      if (lArch) tags.push('<span class="lora-tag' + (mismatch ? ' bad' : '') + '" title="Detected LoRA architecture">' + esc(lArch) + '</span>');
+      if (mismatch) tags.push('<span class="lora-tag bad" title="Adapter architecture differs from selected model (' + esc(ma) + ')">Arch mismatch</span>');
+      if (missing) tags.push('<span class="lora-tag bad" title="File was not found on disk">Missing file</span>');
+      if (alphaTxt) tags.push('<span class="lora-tag">' + esc(alphaTxt) + '</span>');
+      if (sz) tags.push('<span class="lora-tag num">' + esc(sz) + '</span>');
+      if (!isNative() && l.enabled && !l.default_on) tags.push('<span class="lora-tag" title="Valinor Classic only loads Always-on adapters at startup">Native only (on-demand)</span>');
+      return '<div class="lora-card' + (l.enabled ? '' : ' off') + '" data-lidx="' + i + '">' +
+        '<div class="lora-top">' +
+          '<label class="sw" data-help="loras"><input type="checkbox" data-la="enabled"' + (l.enabled ? ' checked' : '') + ' aria-label="Enable LoRA ' + esc(l.id) + '"><span>Enabled</span></label>' +
+          '<label class="lora-id-wrap" data-help="lora_id"><span>ID</span><input type="text" class="txt mono lora-id-in" data-la="id" value="' + esc(l.id) + '" placeholder="adapter-id" autocomplete="off" spellcheck="false" aria-label="LoRA adapter ID"></label>' +
+          '<label class="sw" data-help="lora_default_on"><input type="checkbox" data-la="default_on"' + (l.default_on ? ' checked' : '') + (!l.enabled ? ' disabled' : '') + ' aria-label="Always-on default for ' + esc(l.id) + '"><span>Always-on</span></label>' +
+          '<button type="button" class="link lora-rm" data-la="remove" aria-label="Remove LoRA ' + esc(l.id) + '">Remove</button>' +
+        '</div>' +
+        '<div class="lora-scale-row">' +
+          '<span data-help="lora_scale">Scale</span>' +
+          '<div class="slide lora-slide" style="--p:' + pPct + '"><div class="slide-bar"><i></i></div><input type="range" min="0" max="2" step="0.05" value="' + sliderVal.toFixed(2) + '" data-la="scale-range" aria-label="Scale slider for ' + esc(l.id) + '"' + (!l.enabled ? ' disabled' : '') + '></div>' +
+          '<input type="number" class="txt numin lora-scale-num" min="0" max="10" step="0.05" value="' + esc(fmtScale(scaleVal)) + '" data-la="scale-num" aria-label="Scale value for ' + esc(l.id) + '"' + (!l.enabled ? ' disabled' : '') + '>' +
+        '</div>' +
+        '<div class="lora-sub"><span class="lora-path" title="' + esc(l.path) + '">' + esc(l.path) + '</span>' + tags.join('') + '</div>' +
+      '</div>';
+    }).join('');
+  }
+
   function syncPicks() {
     const has = !!STATE.config.model_path;
     for (const b of $$('[data-pick]')) {
+      if (b.dataset.pick === 'lora' || b.dataset.pick === 'lora-ov') continue;
       const kd = KIND[b.dataset.pick], v = STATE.config[kd.key], it = (kd.items() || []).find(x => x.path === v);
       const gone = v && has && (STATE.missing_files || {})[kd.key];
       let name, size = '';
@@ -390,7 +550,57 @@
   const optHtml = (v, name, meta, size, on) => '<button type="button" class="opt" role="option" aria-selected="' + !!on + '" data-v="' + esc(v) + '">' + ico('check') + '<b>' + esc(name) + '</b><span class="s">' + esc(size || '') + '</span>' + (meta ? '<span class="m">' + esc(meta) + '</span>' : '') + '</button>';
   const metaOf = it => [it.caps && it.caps.family_label, it.caps && it.caps.expert_count > 0 && it.caps.expert_count + ' experts', it.shard_count > 1 && it.shard_count + ' files'].filter(Boolean).join(', ');
 
+  function openLoraPicker(btn, isOverview) {
+    const scanned = (MODELS.loras || []).slice().sort((a, b) => Number(loraArchMismatch(a)) - Number(loraArchMismatch(b)) || String(a.name || a.display_name).localeCompare(String(b.name || b.display_name)));
+    const cur = Array.isArray(STATE.config.loras) ? STATE.config.loras : [];
+    const curPaths = new Set(cur.map(x => x.path));
+    let h = '<div class="opts" role="listbox" aria-label="LoRA adapters">';
+    if (isOverview && cur.length) {
+      h += '<p class="lora-sec-h">Configured (' + cur.length + ')</p>';
+      h += cur.map(l => {
+        const sc = loraScanned(l.path), arch = loraArchOf(sc), mis = loraArchMismatch(sc);
+        const badges = [
+          '<span class="lora-tag' + (l.enabled ? ' on' : '') + '">' + (l.enabled ? (l.default_on ? 'Default' : 'On-demand') : 'Disabled') + '</span>',
+          '<span class="lora-tag num">×' + esc(fmtScale(l.scale)) + '</span>',
+          arch ? '<span class="lora-tag' + (mis ? ' bad' : '') + '">' + esc(arch) + '</span>' : '',
+          mis ? '<span class="lora-tag bad">Arch mismatch</span>' : ''
+        ].filter(Boolean).join('');
+        return '<button type="button" class="opt" role="option" aria-selected="true" data-lora-manage="1">' + ico('check') + '<b>' + esc(l.id) + '</b><span class="s">' + esc(base(l.path)) + '</span><span class="tags">' + badges + '</span></button>';
+      }).join('');
+    }
+    if (scanned.length) {
+      if (isOverview) h += '<p class="lora-sec-h">Quick-add scanned LoRA</p>';
+      h += scanned.map(it => {
+        const arch = loraArchOf(it), mis = loraArchMismatch(it), added = curPaths.has(it.path);
+        const badges = [
+          arch ? '<span class="lora-tag' + (mis ? ' bad' : '') + '">' + esc(arch) + '</span>' : '<span class="lora-tag">arch unknown</span>',
+          mis ? '<span class="lora-tag bad">Arch mismatch</span>' : '',
+          it.has_alpha && it.alpha > 0 ? '<span class="lora-tag">α=' + esc(trim0(Number(it.alpha).toFixed(1))) + '</span>' : '',
+          it.tensor_count > 0 ? '<span class="lora-tag num">' + num(it.tensor_count) + ' tensors</span>' : '',
+          added ? '<span class="lora-tag on">Added</span>' : ''
+        ].filter(Boolean).join('');
+        return '<button type="button" class="opt" role="option" aria-selected="' + added + '" data-v="' + esc(it.path) + '">' + ico('check') +
+          '<b>' + esc(it.name || it.display_name || base(it.path)) + '</b><span class="s">' + esc(fmtBytes(it.size_bytes || it.total_bytes)) + '</span>' +
+          '<span class="tags">' + badges + '</span></button>';
+      }).join('');
+    } else {
+      h += '<p class="path" style="font-family:inherit">No LoRA adapter .gguf files found in your model folders.</p>';
+    }
+    h += '</div><div class="pfoot"><button type="button" class="link" data-pact="browse-lora">Browse .gguf…</button>' +
+      (isOverview ? '<button type="button" class="link" data-pact="go-loras">Configure in Tuning…</button>' : '') +
+      '<button type="button" class="link" data-pact="rescan">Rescan folders</button></div>';
+    openPop(btn, h, 460);
+    pop.dataset.kind = isOverview ? 'lora-ov' : 'lora';
+  }
+
+  async function browseLora() {
+    const r = await api('/api/dialog/file', 'POST', { title: 'Select LoRA Adapter (.gguf)', filter: 'lora' });
+    if (r.ok && r.path) addLora(r.path, loraScanned(r.path));
+    else if (!r.has_gui) toast('No file dialog is available here. Paste a file path or add its folder under Settings.', true);
+  }
+
   function openPicker(btn) {
+    if (btn.dataset.pick === 'lora' || btn.dataset.pick === 'lora-ov') return openLoraPicker(btn, btn.dataset.pick === 'lora-ov');
     const kd = KIND[btn.dataset.pick], v = STATE.config[kd.key], items = usable(kd), built = kd.built && kd.built();
     let h = '<div class="opts" role="listbox" aria-label="' + esc(FIELDS[kd.key].l) + '" data-kind="' + btn.dataset.pick + '">';
     if (built) h += optHtml('__model_default__', built, kd === KIND.vocab ? 'Model default, found next to the model' : 'Model default, built into the model file', '', v === '__model_default__');
@@ -411,7 +621,7 @@
   async function rescan() {
     toast('Looking through your model folders…');
     const r = await api('/api/models/rescan', 'POST');
-    if (r.models) { MODELS = r.models; await refresh(); toast(num((MODELS.models || []).length) + ' models found.'); }
+    if (r.models) { MODELS = r.models; await refresh(); const nl = (MODELS.loras || []).length; toast(num((MODELS.models || []).length) + ' models' + (nl ? ', ' + num(nl) + (nl === 1 ? ' LoRA' : ' LoRAs') : '') + ' found.'); }
   }
 
   function openProfiles(btn) {
@@ -436,10 +646,18 @@
       const r = await api('/api/profiles/load', 'POST', { name });
       if (r.models) MODELS = r.models;
       if (r.ok && r.state) { patchNo++; STATE = r.state; render(); toast('Loaded “' + name + '”.'); } else toast(r.error || 'The profile could not be loaded.', true);
+    } else if (o && (kind === 'lora' || kind === 'lora-ov')) {
+      const manage = o.dataset.loraManage;
+      const p = o.dataset.v;
+      closePop(true);
+      if (manage) goSection('loras');
+      else if (p) addLora(p, loraScanned(p));
     } else if (o) { closePop(true); if (o.dataset.v !== STATE.config[KIND[kind].key]) patch({ [KIND[kind].key]: o.dataset.v }); }
     else if (a) {
       const act = a.dataset.pact;
       if (act === 'browse') { closePop(true); browse(kind); }
+      else if (act === 'browse-lora') { closePop(true); browseLora(); }
+      else if (act === 'go-loras') { closePop(false); goSection('loras'); }
       else if (act === 'rescan') { closePop(true); rescan(); }
       else if (act === 'reset') { closePop(true); const r = await api('/api/reset-defaults', 'POST'); if (r.state) { patchNo++; STATE = r.state; render(); toast('Settings are back to safe defaults. Your files are unchanged.'); } }
       else if (act === 'delprof') {
@@ -989,7 +1207,7 @@
         const replanned = d.vram_estimate && d.vram_estimate_revision !== STATE.vram_estimate_revision && !saving;
         if (d.vram_estimate && d.vram_estimate_revision !== STATE.vram_estimate_revision) { STATE.vram_estimate = d.vram_estimate; STATE.vram_estimate_revision = d.vram_estimate_revision; }
       if (typeof d.models_revision === 'number' && d.models_revision !== lastModelsRev) {
-        if (lastModelsRev >= 0) api('/api/models').then(m => { MODELS = m; syncPicks(); renderHero(); }).catch(() => {});
+        if (lastModelsRev >= 0) api('/api/models').then(m => { MODELS = m; syncPicks(); syncLoras(); renderHero(); }).catch(() => {});
         lastModelsRev = d.models_revision;
       }
       gpusOf(d.hw).forEach((g, i) => { const a = loadHist[i] || (loadHist[i] = []); a.push(g.gpu_util_pct || 0); if (a.length > 90) a.shift(); });
@@ -1085,9 +1303,17 @@
     const q = $('find').value.trim().toLowerCase(), T = window.VALINOR_TOOLTIPS || {};
     let any = false;
     for (const s of SECTIONS) {
+      if (s.loras) {
+        const t = T.loras || {};
+        const hay = (s.t + ' --lora --lora-default adapter lora scale default ' + (t.title || '') + ' ' + (t.eli5 || '')).toLowerCase();
+        const ok = !q || hay.includes(q);
+        $('sec-' + s.id).style.display = ok ? '' : 'none';
+        any = any || ok;
+        continue;
+      }
       let hit = false;
       for (const r of $$('#sec-' + s.id + ' .row')) {
-        const k = r.dataset.keys, f = FIELDS[k], t = T[f.tip || k] || {};
+        const k = r.dataset.keys, f = FIELDS[k]; if (!f) continue; const t = T[f.tip || k] || {};
         const ok = !q || (f.l + ' ' + (f.flag || '') + ' ' + s.t + ' ' + (t.title || '') + ' ' + (t.eli5 || '')).toLowerCase().includes(q);
         r.style.display = ok ? '' : 'none'; hit = hit || (ok && !r.hidden);
       }
@@ -1166,7 +1392,7 @@
     for (const r of $$('#looks input')) r.checked = r.value === look;
     $('dirs').innerHTML = (s.scan_dirs || []).map((d, i) => '<li><span class="grow mono" title="' + esc(d) + '">' + esc(d) + '</span><button type="button" class="link" data-rmdir="' + i + '" aria-label="Remove ' + esc(d) + '">Remove</button></li>').join('') || '<li class="empty">No folders yet. Add the one that holds your .gguf files.</li>';
     const n = k => (MODELS[k] || []).length;
-    setText($('dir-count'), num(n('models')) + ' models, ' + n('drafters') + ' drafters, ' + n('mmprojs') + ' vision files, ' + n('vocabs') + ' draft vocabularies');
+    setText($('dir-count'), num(n('models')) + ' models, ' + n('drafters') + ' drafters, ' + n('mmprojs') + ' vision files, ' + n('vocabs') + ' draft vocabularies, ' + n('loras') + ' LoRA adapters');
     $('upd-auto').checked = !!s.auto_check_updates; setInp('upd-repo', s.update_repo);
     setText($('rs-status'), s.rocm_available ? 'ROCm is installed and working.' : s.rocm_error || 'ROCm was not found.');
     setText($('rs-dir'), s.rocm_available ? s.rocm_detected_dir : ''); setInp('rs-path', s.rocm_dir);
@@ -1312,6 +1538,56 @@
     });
 
     $('btn-mem').addEventListener('click', () => setSlim(!slim, true));
+    $('btn-lora-browse').addEventListener('click', browseLora);
+    $('lora-add-form').addEventListener('submit', e => {
+      e.preventDefault();
+      const inp = $('lora-manual-path'), v = inp.value.trim();
+      if (!v) return inp.focus();
+      inp.value = '';
+      addLora(v, loraScanned(v));
+    });
+    const mutateLora = (idx, fn) => {
+      const cur = (STATE.config.loras || []).map(x => ({ ...x }));
+      if (idx < 0 || idx >= cur.length) return;
+      fn(cur, idx);
+      commitLoras(cur);
+    };
+    let loraScaleT = null;
+    $('lora-list').addEventListener('click', e => {
+      const b = e.target.closest('[data-la="remove"]');
+      if (!b) return;
+      const idx = Number(b.closest('.lora-card').dataset.lidx);
+      mutateLora(idx, (cur, i) => cur.splice(i, 1));
+    });
+    $('lora-list').addEventListener('input', e => {
+      const t = e.target, act = t.dataset.la;
+      if (act !== 'scale-range') return;
+      loraDrag = true;
+      const card = t.closest('.lora-card'), idx = Number(card.dataset.lidx), v = Number(t.value);
+      t.parentNode.style.setProperty('--p', (clamp(v, 0, 2) / 2).toFixed(4));
+      const numIn = card.querySelector('[data-la="scale-num"]');
+      if (numIn) numIn.value = fmtScale(v);
+      clearTimeout(loraScaleT);
+      loraScaleT = setTimeout(() => { mutateLora(idx, (cur, i) => { cur[i].scale = v; }); }, 120);
+    });
+    $('lora-list').addEventListener('change', e => {
+      const t = e.target, act = t.dataset.la; if (!act) return;
+      const card = t.closest('.lora-card'), idx = Number(card.dataset.lidx);
+      if (act === 'enabled') mutateLora(idx, (cur, i) => { cur[i].enabled = t.checked; });
+      else if (act === 'default_on') mutateLora(idx, (cur, i) => { cur[i].default_on = t.checked; });
+      else if (act === 'id') mutateLora(idx, (cur, i) => { cur[i].id = cleanLoraUserId(t.value) || sanitizeLoraId(base(cur[i].path).replace(/\.gguf$/i, '')); t.value = cur[i].id; });
+      else if (act === 'scale-range') { clearTimeout(loraScaleT); loraDrag = false; const v = clamp(Number(t.value) || 0, 0, 2); mutateLora(idx, (cur, i) => { cur[i].scale = v; }); }
+      else if (act === 'scale-num') {
+        const raw = Number(t.value), v = isFinite(raw) ? clamp(raw, 0, 10) : 1.0;
+        t.value = fmtScale(v);
+        const rng = card.querySelector('[data-la="scale-range"]');
+        if (rng) { rng.value = clamp(v, 0, 2).toFixed(2); rng.parentNode.style.setProperty('--p', (clamp(v, 0, 2) / 2).toFixed(4)); }
+        mutateLora(idx, (cur, i) => { cur[i].scale = v; });
+      }
+    });
+    $('lora-list').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && e.target.matches('[data-la="id"], [data-la="scale-num"]')) { e.preventDefault(); e.target.blur(); }
+    });
     $('btn-discard').addEventListener('click', discard);
     $('btn-start').addEventListener('click', start); $('btn-stop').addEventListener('click', stop); $('btn-apply').addEventListener('click', apply);
     $('btn-chat').addEventListener('click', () => api('/api/open-url', 'POST', { url: serverUrl() + '/' }));

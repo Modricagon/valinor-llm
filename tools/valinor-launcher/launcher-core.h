@@ -7,6 +7,7 @@
 #include "valinor-autopilot.h"
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -18,6 +19,23 @@
 #include <thread>
 #include <vector>
 
+struct LoraEntry {
+    std::string id;                // Unique adapter id (derived from filename stem if blank)
+    std::string path;              // Absolute path to LoRA .gguf
+    double      scale      = 1.0;  // Finite scale in [0.0, 100.0]
+    bool        enabled    = true; // Register with server (--lora)
+    bool        default_on = true; // Active by default on requests omitting "lora" (--lora-default)
+
+    bool operator==(const LoraEntry & o) const {
+        return id == o.id &&
+               path == o.path &&
+               std::fabs(scale - o.scale) < 1e-6 &&
+               enabled == o.enabled &&
+               default_on == o.default_on;
+    }
+    bool operator!=(const LoraEntry & o) const { return !(*this == o); }
+};
+
 struct LauncherConfig {
     // Files
     std::string model_path;
@@ -25,6 +43,7 @@ struct LauncherConfig {
     std::string vocab_path;
     std::string mmproj_path;
     std::string loop_adapter_path;
+    std::vector<LoraEntry> loras;
 
     // Core settings (main panel)
     bool        autopilot   = true;

@@ -8,8 +8,8 @@ struct ValinorModelCaps {
     bool                     probed                      = false;
     std::string              arch;                        // e.g. "qwen4exp", "nemochonk", "qwen3moe", "dflash", "clip"
     std::string              model_name;                  // general.name
-    std::string              family_label;                // Friendly label, e.g. "Qwen4 MoE", "NemoChonk", "DFlash2"
-    std::string              kind;                        // "model", "drafter", "mmproj", "vocab"
+    std::string              family_label;                // Friendly label, e.g. "Qwen4 MoE", "NemoChonk", "DFlash2", "LoRA Adapter"
+    std::string              kind;                        // "model", "drafter", "mmproj", "vocab", "lora"
     std::string              type_name;                   // What the model is, from its own metadata: "Qwen4 35B-A3B", or architecture and size
     std::string              quant_label;                 // Measured on its tensors: "Q4_K_M", "IQ3_S mix", "2.5 bpw"
     std::string              quant_detail;                // "IQ2_XXS 27%, IQ3_S 17%, IQ1_M 16%, 2.5 bits per weight"
@@ -49,17 +49,44 @@ struct ValinorModelCaps {
     bool                     tensor_quants_checked       = false;
     bool                     native_m1_quants_ok         = false;
     std::vector<std::string> native_unsupported_quants;
+
+    // LoRA adapter metadata (populated when kind == "lora")
+    std::string              general_type;                // general.type (e.g. "adapter")
+    std::string              adapter_type;                // adapter.type (e.g. "lora")
+    float                    lora_alpha                  = 0.0f; // adapter.lora.alpha
+    bool                     has_lora_alpha              = false;
+    uint32_t                 tensor_count                = 0;    // total GGUF tensor count
+    uint32_t                 lora_tensor_count           = 0;    // tensors ending in .lora_a / .lora_b
+};
+
+struct ScannedLora {
+    std::string path;
+    std::string filename;
+    std::string id;                // Sanitized filename stem (lowercase alnum, '-', '_')
+    std::string name;              // general.name or filename stem
+    std::string arch;              // general.architecture
+    uint64_t    size_bytes   = 0;
+    float       alpha        = 0.0f;
+    bool        has_alpha    = false;
+    uint32_t    tensor_count = 0;
+    uint32_t    lora_tensor_count = 0;
 };
 
 struct ValinorLocalFileEntry {
     std::string      path;           // Full path to file (shard 1 for split GGUFs)
     std::string      display_name;   // Friendly filename without shard suffix
     std::string      folder;         // Parent directory name
-    std::string      kind;           // "model", "drafter", "mmproj", "vocab"
+    std::string      kind;           // "model", "drafter", "mmproj", "vocab", "lora"
     uint64_t         total_bytes     = 0;
     int              shard_count     = 1;
     ValinorModelCaps caps;
 };
+
+// Sanitize a filename stem or raw label into a safe lowercase LoRA adapter ID ([a-z0-9_-])
+std::string valinor_sanitize_lora_id(const std::string & raw);
+
+// Extract LoRA display metadata from a scanned local file entry
+ScannedLora valinor_extract_scanned_lora(const ValinorLocalFileEntry & entry);
 
 // Pure C++ GGUF v2/v3 metadata header reader (does NOT require ROCm or llama-common.dll!)
 ValinorModelCaps valinor_inspect_gguf_file(const std::string & path);
@@ -95,3 +122,9 @@ bool valinor_is_vocab_compatible(
     const std::string & model_path,
     const ValinorModelCaps & vocab,
     const std::string & vocab_path);
+
+bool valinor_is_lora_compatible(
+    const ValinorModelCaps & model,
+    const std::string & model_path,
+    const ValinorModelCaps & lora,
+    const std::string & lora_path);

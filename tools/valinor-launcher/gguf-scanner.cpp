@@ -140,6 +140,7 @@ static std::string classify_family_label(const std::string & arch, const std::st
     const std::string a = to_lower_copy(arch);
     const std::string n = to_lower_copy(name);
 
+    if (kind == "lora") return "LoRA Adapter";
     if (kind == "mmproj" || a == "clip") return "Vision Projector";
     if (a == "dflash") return dflash_causal ? "DSpine Drafter" : "DFlash2 Drafter";
     if (a == "dspine2") return "DSpine2 Drafter";
@@ -536,8 +537,13 @@ struct QuantTally {
     std::map<uint32_t, Share> all;    // plus embeddings and output, for the average and the size
 };
 
+static bool ends_with_str(const std::string & s, const char * suffix) {
+    const size_t slen = std::strlen(suffix);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
 // Reads the tensor table that follows the metadata. Sizes come from the offsets, so new tensor types need no table here.
-static bool tally_tensors(BinReader & r, uint64_t n_tensors, uint64_t file_size, uint64_t alignment, QuantTally & tally, std::set<std::string> * unsupported) {
+static bool tally_tensors(BinReader & r, uint64_t n_tensors, uint64_t file_size, uint64_t alignment, QuantTally & tally, std::set<std::string> * unsupported, uint32_t * lora_tensor_count = nullptr) {
     struct Item { uint64_t offset; double elements; uint32_t type; bool block; bool counts; };
     std::vector<Item> items;
     if (n_tensors == 0 || n_tensors > 100000ULL) {
@@ -549,6 +555,9 @@ static bool tally_tensors(BinReader & r, uint64_t n_tensors, uint64_t file_size,
         uint32_t n_dims = 0;
         if (!r.read_str(name, 1024) || !r.read_pod(n_dims) || n_dims > 8) {
             return false;
+        }
+        if (lora_tensor_count && (ends_with_str(name, ".lora_a") || ends_with_str(name, ".lora_b"))) {
+            ++(*lora_tensor_count);
         }
         Item it{ 0, 1.0, 0, false, false };
         for (uint32_t d = 0; d < n_dims; ++d) {
@@ -815,6 +824,7 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
     if (!r.read_pod(n_tensors) || !r.read_pod(n_kv) || n_kv > 100000ULL) {
         return caps;
     }
+    caps.tensor_count = (uint32_t) std::min<uint64_t>(n_tensors, 0xFFFFFFFFULL);
 
     std::string chat_tmpl;
     bool has_clip_vision = false;
@@ -833,6 +843,24 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
 
         if (key == "general.architecture" && vtype == 8) {
             r.read_str(caps.arch, 256);
+        } else if (key == "general.type" && vtype == 8) {
+            r.read_str(caps.general_type, 128);
+        } else if (key == "adapter.type" && vtype == 8) {
+            r.read_str(caps.adapter_type, 128);
+        } else if (key == "adapter.lora.alpha" && (vtype == 6 || vtype == 12 || vtype == 4 || vtype == 5)) {
+            if (vtype == 6) {
+                float v = 0.0f;
+                if (r.read_pod(v) && std::isfinite(v)) { caps.lora_alpha = v; caps.has_lora_alpha = true; }
+            } else if (vtype == 12) {
+                double v = 0.0;
+                if (r.read_pod(v) && std::isfinite(v)) { caps.lora_alpha = (float) v; caps.has_lora_alpha = true; }
+            } else if (vtype == 4) {
+                uint32_t v = 0;
+                if (r.read_pod(v)) { caps.lora_alpha = (float) v; caps.has_lora_alpha = true; }
+            } else {
+                int32_t v = 0;
+                if (r.read_pod(v)) { caps.lora_alpha = (float) v; caps.has_lora_alpha = true; }
+            }
         } else if (key == "general.name" && vtype == 8) {
             r.read_str(caps.model_name, 512);
         } else if (key == "general.basename" && vtype == 8) {
@@ -933,7 +961,7 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
     QuantTally tally;
     if (r.ok) {
         std::set<std::string> unsupported_set;
-        if (tally_tensors(r, n_tensors, (uint64_t) fs::file_size(p, ec), alignment, tally, &unsupported_set)) {
+        if (tally_tensors(r, n_tensors, (uint64_t) fs::file_size(p, ec), alignment, tally, &unsupported_set, &caps.lora_tensor_count)) {
             caps.tensor_quants_checked = true;
             caps.native_unsupported_quants.assign(unsupported_set.begin(), unsupported_set.end());
             caps.native_m1_quants_ok = caps.native_unsupported_quants.empty();
@@ -945,17 +973,30 @@ ValinorModelCaps valinor_inspect_gguf_file(const std::string & path) {
         }
     }
 
+    const std::string arch_low     = to_lower_copy(caps.arch);
+    const std::string gen_type_low = to_lower_copy(caps.general_type);
+    const std::string adp_type_low = to_lower_copy(caps.adapter_type);
+    const bool has_lora_tensors    = (caps.lora_tensor_count > 0);
+    const bool fname_hints_lora    = (fname_low.find("lora") != std::string::npos);
+    const bool arch_hints_lora     = (arch_low.find("lora") != std::string::npos);
+    const bool is_lora =
+        (gen_type_low == "adapter" && (adp_type_low == "lora" || caps.has_lora_alpha || has_lora_tensors)) ||
+        (adp_type_low == "lora" && gen_type_low != "model") ||
+        (has_lora_tensors && (arch_hints_lora || fname_hints_lora || caps.has_lora_alpha));
+
     // Skip standalone tokenizer-only GGUF stubs (e.g. *-vocab.gguf with 1 dummy layer)
-    if (fname_low.find("-vocab.gguf") != std::string::npos ||
-        fname_low.find("_vocab.gguf") != std::string::npos ||
-        (caps.block_count <= 1 && contains_ci(caps.model_name, "vocabulary"))) {
+    if (!is_lora &&
+        (fname_low.find("-vocab.gguf") != std::string::npos ||
+         fname_low.find("_vocab.gguf") != std::string::npos ||
+         (caps.block_count <= 1 && contains_ci(caps.model_name, "vocabulary")))) {
         return caps;
     }
 
     caps.probed = true;
-    const std::string arch_low = to_lower_copy(caps.arch);
 
-    if (arch_low == "clip" || (has_clip_vision && caps.block_count == 0) || fname_low.find("mmproj") != std::string::npos) {
+    if (is_lora) {
+        caps.kind = "lora";
+    } else if (arch_low == "clip" || (has_clip_vision && caps.block_count == 0) || fname_low.find("mmproj") != std::string::npos) {
         caps.kind = "mmproj";
     } else if (arch_low == "dflash" || arch_low == "dspine2" ||
                fname_low.find("dflash") != std::string::npos ||
@@ -1141,11 +1182,11 @@ std::vector<ValinorLocalFileEntry> valinor_scan_local_models(
             }
 
             uint64_t fsz = (uint64_t) fs::file_size(fp, ec);
-            if (ext == ".gguf" && fsz < 1024 * 1024) {
-                continue; // skip tiny corrupt/placeholder files
+            if (ext == ".gguf" && fsz < 64) {
+                continue; // skip empty/corrupt placeholder files
             }
 
-            if (ext == ".gguf") {
+            if (ext == ".gguf" && fsz >= 1024 * 1024) {
                 ShardMatch sm = parse_shard_suffix(fname);
                 if (sm.is_shard && sm.total > 1) {
                     std::string group_key = to_lower_copy((fp.parent_path() / sm.base_key).u8string());
@@ -1171,6 +1212,10 @@ std::vector<ValinorLocalFileEntry> valinor_scan_local_models(
             entry.shard_count  = 1;
             entry.caps         = valinor_inspect_gguf_file(full_str);
             entry.kind         = entry.caps.kind.empty() ? (ext == ".bin" ? "vocab" : "model") : entry.caps.kind;
+            // Small (< 1 MiB) GGUF files are only accepted when verified as LoRA adapters
+            if (ext == ".gguf" && fsz < 1024 * 1024 && entry.kind != "lora") {
+                continue;
+            }
             if (entry.caps.probed) {
                 results.push_back(std::move(entry));
             }
@@ -1358,4 +1403,78 @@ bool valinor_is_vocab_compatible(
         }
     }
     return true;
+}
+
+std::string valinor_sanitize_lora_id(const std::string & raw) {
+    std::string out;
+    out.reserve(raw.size());
+    bool prev_dash = false;
+    for (unsigned char c : raw) {
+        if (std::isalnum(c)) {
+            out.push_back((char) std::tolower(c));
+            prev_dash = false;
+        } else if (c == '_' || c == '-') {
+            if (!out.empty() && !(c == '-' && prev_dash)) {
+                out.push_back((char) c);
+                prev_dash = (c == '-');
+            }
+        } else {
+            if (!out.empty() && !prev_dash) {
+                out.push_back('-');
+                prev_dash = true;
+            }
+        }
+        if (out.size() >= 64) {
+            break;
+        }
+    }
+    while (!out.empty() && (out.back() == '-' || out.back() == '_')) {
+        out.pop_back();
+    }
+    if (out.empty()) {
+        return "lora";
+    }
+    return out;
+}
+
+ScannedLora valinor_extract_scanned_lora(const ValinorLocalFileEntry & entry) {
+    ScannedLora sl;
+    const fs::path p = fs::u8path(entry.path);
+    const std::string fname = p.filename().u8string();
+    const std::string stem  = !entry.display_name.empty() ? entry.display_name : p.stem().u8string();
+    sl.path              = entry.path;
+    sl.filename          = fname;
+    sl.id                = valinor_sanitize_lora_id(stem);
+    sl.name              = (!entry.caps.model_name.empty() && entry.caps.model_name != fname) ? entry.caps.model_name : stem;
+    sl.arch              = entry.caps.arch;
+    sl.size_bytes        = entry.total_bytes;
+    sl.alpha             = entry.caps.lora_alpha;
+    sl.has_alpha         = entry.caps.has_lora_alpha;
+    sl.tensor_count      = entry.caps.tensor_count;
+    sl.lora_tensor_count = entry.caps.lora_tensor_count;
+    return sl;
+}
+
+bool valinor_is_lora_compatible(
+    const ValinorModelCaps & model,
+    const std::string & model_path,
+    const ValinorModelCaps & lora,
+    const std::string & /*lora_path*/) {
+    if (!lora.probed) {
+        return false;
+    }
+    if (!model.probed || model_path.empty()) {
+        return true;
+    }
+    auto canon = [](const std::string & s) {
+        std::string a = to_lower_copy(s);
+        if (a == "muse_glimmer") return std::string("muse-glimmer");
+        return a;
+    };
+    const std::string ma = canon(model.arch);
+    const std::string la = canon(lora.arch);
+    if (ma.empty() || la.empty()) {
+        return true;
+    }
+    return ma == la;
 }

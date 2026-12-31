@@ -273,7 +273,38 @@ select option { background: var(--raise); color: var(--ink); }
 .pick .pn { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pick .ps { color: var(--ink-2); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pick.none .pn { color: var(--ink-2); }
-.pick.gone .ps { color: var(--bad); font-weight: 600; }
+.pick.gone .ps, .pick.lora-warn .ps { color: var(--bad); font-weight: 600; }
+
+/* LoRA Adapters */
+.lora-badge { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 99px; background: var(--ctl); color: var(--ink-2); font: 600 12px/1 var(--text); letter-spacing: 0; }
+.lora-badge.on { background: var(--ink); color: var(--work); }
+.lora-bar { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+.lora-bar .pick { flex: 1 1 0; height: 36px; }
+.lora-bar .btn { height: 36px; }
+.lora-manual { margin-top: 8px; }
+.lora-manual .txt { height: 36px; }
+.lora-manual .btn { height: 36px; }
+.lora-list { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
+.lora-card { background: var(--ctl); border: 1px solid var(--line); border-radius: var(--r); padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.lora-card.off { opacity: .62; }
+.lora-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.lora-top .sw { font-size: 13.5px; }
+.lora-id-wrap { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.lora-id-wrap > span { color: var(--ink-2); font-size: 12.5px; font-weight: 600; }
+.lora-card .lora-id-in { width: 164px; height: 30px; background: var(--work); padding: 0 9px; }
+.lora-rm { margin-left: auto; font-size: 13px; color: var(--ink-2); }
+.lora-rm:hover { color: var(--bad); text-decoration-color: var(--bad); }
+.lora-scale-row { display: flex; align-items: center; gap: 10px; }
+.lora-scale-row > span { color: var(--ink-2); font-size: 13px; min-width: 38px; }
+.lora-slide .slide-bar i { background: var(--weights); }
+.lora-card .lora-scale-num { width: 76px; height: 30px; background: var(--work); text-align: right; flex: none; padding: 0 8px; }
+.lora-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 7px; font-size: 12.5px; color: var(--ink-2); }
+.lora-path { font-family: var(--mono); font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 220px; min-width: 0; }
+.lora-tag { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 4px; background: var(--ctl-2); color: var(--ink-2); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.lora-tag.bad { background: var(--bad-bg); color: var(--bad); }
+.lora-tag.on { background: var(--ink); color: var(--work); }
+.pop .opt .tags { grid-column: 2; display: flex; flex-wrap: wrap; gap: 5px; margin-top: 3px; }
+.pop .lora-sec-h { font: 600 12px/1.3 var(--text); color: var(--ink-2); padding: 6px 10px 3px; text-transform: uppercase; letter-spacing: .04em; }
 
 .seg { display: inline-flex; background: var(--ctl); border-radius: var(--r); padding: 2px; flex: none; }
 .seg label { position: relative; }

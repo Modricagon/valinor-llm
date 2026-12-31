@@ -895,18 +895,90 @@ static bool run_capture_process(
 #endif
 }
 
+static std::string clean_lora_user_id(const std::string & raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (std::isalnum(c) || c == '-' || c == '_') {
+            out.push_back((char) c);
+        }
+        if (out.size() >= 64) {
+            break;
+        }
+    }
+    return out;
+}
+
+static std::string format_lora_scale(double scale) {
+    if (!std::isfinite(scale)) scale = 1.0;
+    scale = std::clamp(scale, 0.0, 100.0);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.4f", scale);
+    std::string s(buf);
+    if (s.find('.') != std::string::npos) {
+        while (!s.empty() && s.back() == '0') s.pop_back();
+        if (!s.empty() && s.back() == '.') s.pop_back();
+    }
+    if (s.empty() || s == "-0") s = "0";
+    return s;
+}
+
+struct ResolvedLoraCli {
+    std::string id;
+    std::string path;
+    double      scale      = 1.0;
+    bool        default_on = true;
+};
+
+static std::vector<ResolvedLoraCli> resolve_enabled_loras(const std::vector<LoraEntry> & loras) {
+    std::vector<ResolvedLoraCli> out;
+    std::set<std::string> used_ids;
+    for (const auto & e : loras) {
+        if (!e.enabled) continue;
+        const std::string p = trim_copy(e.path);
+        if (p.empty()) continue;
+
+        std::string base_id = clean_lora_user_id(e.id);
+        if (base_id.empty()) {
+            base_id = valinor_sanitize_lora_id(fs::u8path(p).stem().u8string());
+        }
+        std::string unique_id = base_id;
+        int suffix = 2;
+        while (!used_ids.insert(unique_id).second) {
+            unique_id = base_id + "-" + std::to_string(suffix++);
+        }
+
+        const double sc = std::isfinite(e.scale) ? std::clamp(e.scale, 0.0, 100.0) : 1.0;
+        out.push_back({ unique_id, p, sc, e.default_on });
+    }
+    return out;
+}
+
 } // namespace
 
 // ============================================================================
 // JSON Serialization for LauncherConfig
 // ============================================================================
 json launcher_config_to_json(const LauncherConfig & c) {
+    json loras_arr = json::array();
+    for (const auto & l : c.loras) {
+        if (trim_copy(l.path).empty()) continue;
+        const double sc = std::isfinite(l.scale) ? std::clamp(l.scale, 0.0, 100.0) : 1.0;
+        loras_arr.push_back({
+            { "id",         l.id },
+            { "path",       l.path },
+            { "scale",      sc },
+            { "enabled",    l.enabled },
+            { "default_on", l.default_on },
+        });
+    }
     return json {
         { "model_path",           c.model_path },
         { "draft_path",           c.draft_path },
         { "vocab_path",           c.vocab_path },
         { "mmproj_path",          c.mmproj_path },
         { "loop_adapter_path",    c.loop_adapter_path },
+        { "loras",                loras_arr },
         { "autopilot",            c.autopilot },
         { "ple_ram",              c.ple_ram },
         { "n_ctx",                c.n_ctx },
@@ -977,6 +1049,35 @@ void launcher_config_apply_patch(LauncherConfig & c, const json & j) {
     gs("vocab_path", c.vocab_path);
     gs("mmproj_path", c.mmproj_path);
     gs("loop_adapter_path", c.loop_adapter_path);
+    if (j.contains("loras") && j["loras"].is_array()) {
+        std::vector<LoraEntry> parsed;
+        for (const auto & item : j["loras"]) {
+            if (!item.is_object()) continue;
+            LoraEntry e;
+            if (item.contains("path") && item["path"].is_string()) {
+                e.path = trim_copy(item["path"].get<std::string>());
+            }
+            if (e.path.empty()) continue;
+            if (item.contains("id") && item["id"].is_string()) {
+                e.id = clean_lora_user_id(item["id"].get<std::string>());
+            }
+            if (e.id.empty()) {
+                e.id = valinor_sanitize_lora_id(fs::u8path(e.path).stem().u8string());
+            }
+            if (item.contains("scale") && item["scale"].is_number()) {
+                const double v = item["scale"].get<double>();
+                e.scale = std::isfinite(v) ? std::clamp(v, 0.0, 100.0) : 1.0;
+            }
+            if (item.contains("enabled") && item["enabled"].is_boolean()) {
+                e.enabled = item["enabled"].get<bool>();
+            }
+            if (item.contains("default_on") && item["default_on"].is_boolean()) {
+                e.default_on = item["default_on"].get<bool>();
+            }
+            parsed.push_back(std::move(e));
+        }
+        c.loras = std::move(parsed);
+    }
     gb("autopilot", c.autopilot);
     gi("ple_ram", c.ple_ram);
     gi("n_ctx", c.n_ctx);
@@ -2801,6 +2902,10 @@ std::string ValinorLauncherCore::compute_vram_estimate_fingerprint_locked() cons
         << "|" << cfg_.loop_end
         << "|" << cfg_.loop_kv_mode
         << "|" << cfg_.extra_args;
+    for (const auto & l : cfg_.loras) {
+        if (!l.enabled || l.path.empty()) continue;
+        oss << "|lora:" << l.id << "=" << l.path << ":" << format_lora_scale(l.scale) << ":" << (l.default_on ? 1 : 0);
+    }
     return oss.str();
 }
 
@@ -3014,6 +3119,11 @@ bool ValinorLauncherCore::refresh_missing_files_locked() {
         if (f.second->empty() || *f.second == "__model_default__") continue;
         const std::string name = valinor_missing_model_part(*f.second);
         if (!name.empty()) next[f.first] = name;
+    }
+    for (const auto & l : cfg_.loras) {
+        if (!l.enabled || l.path.empty()) continue;
+        const std::string name = valinor_missing_model_part(l.path);
+        if (!name.empty()) next["lora:" + l.path] = name;
     }
     const bool changed = next != missing_files_;
     missing_files_ = std::move(next);
@@ -3463,6 +3573,18 @@ void valinor_append_native_launch_args(
         args.push_back("--loop-adapter");
         args.push_back(c.loop_adapter_path);
     }
+    for (const auto & lora : resolve_enabled_loras(c.loras)) {
+        std::string spec = lora.id + "=" + lora.path;
+        if (std::fabs(lora.scale - 1.0) >= 1e-6) {
+            spec += ":" + format_lora_scale(lora.scale);
+        }
+        args.push_back("--lora");
+        args.push_back(spec);
+        if (lora.default_on) {
+            args.push_back("--lora-default");
+            args.push_back(lora.id);
+        }
+    }
     if (c.loop_count >= 1) {
         args.push_back("--loop-count");
         args.push_back(std::to_string(c.loop_count));
@@ -3619,6 +3741,7 @@ void valinor_append_native_launch_args(
                         tok == "--valinor-auto" ||
                         tok == "--loop-adapter" || tok == "--loop-count" || tok == "--loop-max-count" ||
                         tok == "--loop-start" || tok == "--loop-end" || tok == "--loop-kv-mode" ||
+                        tok == "--lora" || tok == "--lora-default" ||
                         tok == "--config-dir") && i + 1 < extra.size()) {
                 args.push_back(tok);
                 args.push_back(extra[++i]);
@@ -3698,6 +3821,17 @@ LaunchSpec ValinorLauncherCore::build_launch_spec_locked(const LauncherConfig & 
     } else if (!c.mmproj_path.empty() && c.mmproj_path != "__model_default__") {
         spec.args.push_back("--mmproj");
         spec.args.push_back(c.mmproj_path);
+    }
+
+    for (const auto & lora : resolve_enabled_loras(c.loras)) {
+        if (!lora.default_on) continue;
+        if (std::fabs(lora.scale - 1.0) >= 1e-6) {
+            spec.args.push_back("--lora-scaled");
+            spec.args.push_back(lora.path + ":" + format_lora_scale(lora.scale));
+        } else {
+            spec.args.push_back("--lora");
+            spec.args.push_back(lora.path);
+        }
     }
 
     if (!c.autopilot) {
@@ -3859,6 +3993,7 @@ ConfigDiffSummary ValinorLauncherCore::compute_diff_locked() const {
     chk_cold("Draft Vocab",       a.vocab_path != b.vocab_path);
     chk_cold("Vision (mmproj)",   a.mmproj_path != b.mmproj_path);
     chk_cold("Loop Adapter",      a.loop_adapter_path != b.loop_adapter_path);
+    chk_cold("LoRA Adapters",     a.loras != b.loras);
     chk_cold("Loop Start",        a.loop_start != b.loop_start);
     chk_cold("Loop End",          a.loop_end != b.loop_end);
     chk_cold("Loop KV Mode",      a.loop_kv_mode != b.loop_kv_mode);
@@ -5718,12 +5853,27 @@ bool ValinorLauncherCore::run_native_routing_self_test(std::string & report_out)
     const bool c3_classic_ok   = (core.effective_engine_locked(core.cfg_) == "classic") &&
                                  (sp_c3_c.server_exe.find("llama-server") != std::string::npos);
 
-    // 3. Muse-Glimmer in native mode -> valinor-server
+    // 3. Muse-Glimmer in native mode (including with configured LoRAs) -> valinor-server
     core.settings_.engine_mode = "native";
     core.cfg_.model_path       = muse_m;
     core.cfg_.draft_path.clear();
+    core.cfg_.loras            = { LoraEntry{ "coding", (tmp_root / "coding-lora.gguf").u8string(), 0.75, true, true } };
     core.current_model_caps_   = valinor_inspect_gguf_file(muse_m);
-    const bool muse_native_ok  = (core.effective_engine_locked(core.cfg_) == "valinor-native");
+    const auto el_muse         = core.evaluate_native_eligibility_locked(core.cfg_);
+    const LaunchSpec sp_muse   = core.build_launch_spec_locked(core.cfg_);
+    bool muse_has_lora = false, muse_has_lora_def = false;
+    for (size_t i = 0; i + 1 < sp_muse.args.size(); ++i) {
+        if (sp_muse.args[i] == "--lora" && sp_muse.args[i + 1].find("coding=") == 0 && sp_muse.args[i + 1].find(":0.75") != std::string::npos) {
+            muse_has_lora = true;
+        }
+        if (sp_muse.args[i] == "--lora-default" && sp_muse.args[i + 1] == "coding") {
+            muse_has_lora_def = true;
+        }
+    }
+    const bool muse_native_ok  = el_muse.eligible && el_muse.addons_supported &&
+                                 (core.effective_engine_locked(core.cfg_) == "valinor-native") &&
+                                 muse_has_lora && muse_has_lora_def;
+    core.cfg_.loras.clear();
 
     // 4. Classic-only Qwen4 MoE in native mode -> locks cleanly to Classic (llama-server)
     core.cfg_.model_path     = qwen4_m;
@@ -5932,6 +6082,10 @@ static json model_caps_to_json(const ValinorModelCaps & c) {
         { "tensor_quants_checked",       c.tensor_quants_checked },
         { "native_m1_quants_ok",         c.native_m1_quants_ok },
         { "native_unsupported_quants",   c.native_unsupported_quants },
+        { "lora_alpha",                  c.lora_alpha },
+        { "has_lora_alpha",              c.has_lora_alpha },
+        { "tensor_count",                c.tensor_count },
+        { "lora_tensor_count",           c.lora_tensor_count },
     };
 }
 
@@ -6207,6 +6361,7 @@ json ValinorLauncherCore::get_models_json_unlocked() const {
     json drafters = json::array();
     json mmprojs  = json::array();
     json vocabs   = json::array();
+    json loras    = json::array();
 
     const bool has_model = !cfg_.model_path.empty() && current_model_caps_.probed;
 
@@ -6218,6 +6373,8 @@ json ValinorLauncherCore::get_models_json_unlocked() const {
             compat = has_model && valinor_is_mmproj_compatible(current_model_caps_, cfg_.model_path, f.caps, f.path);
         } else if (f.kind == "vocab") {
             compat = has_model && valinor_is_vocab_compatible(current_model_caps_, cfg_.model_path, f.caps, f.path);
+        } else if (f.kind == "lora") {
+            compat = valinor_is_lora_compatible(current_model_caps_, cfg_.model_path, f.caps, f.path);
         }
         json item = {
             { "path",         f.path },
@@ -6229,16 +6386,34 @@ json ValinorLauncherCore::get_models_json_unlocked() const {
             { "compatible",   compat },
             { "caps",         model_caps_to_json(f.caps) },
         };
-        if (f.kind == "drafter")     drafters.push_back(std::move(item));
-        else if (f.kind == "mmproj") mmprojs.push_back(std::move(item));
-        else if (f.kind == "vocab")  vocabs.push_back(std::move(item));
-        else                         models.push_back(std::move(item));
+        if (f.kind == "lora") {
+            const ScannedLora sl = valinor_extract_scanned_lora(f);
+            item["filename"]          = sl.filename;
+            item["id"]                = sl.id;
+            item["name"]              = sl.name;
+            item["arch"]              = sl.arch;
+            item["size_bytes"]        = sl.size_bytes;
+            item["alpha"]             = sl.alpha;
+            item["has_alpha"]         = sl.has_alpha;
+            item["tensor_count"]      = sl.tensor_count;
+            item["lora_tensor_count"] = sl.lora_tensor_count;
+            loras.push_back(std::move(item));
+        } else if (f.kind == "drafter") {
+            drafters.push_back(std::move(item));
+        } else if (f.kind == "mmproj") {
+            mmprojs.push_back(std::move(item));
+        } else if (f.kind == "vocab") {
+            vocabs.push_back(std::move(item));
+        } else {
+            models.push_back(std::move(item));
+        }
     }
     return json {
         { "models",   models },
         { "drafters", drafters },
         { "mmprojs",  mmprojs },
         { "vocabs",   vocabs },
+        { "loras",    loras },
     };
 }
 
