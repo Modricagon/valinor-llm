@@ -5597,6 +5597,162 @@ bool ValinorLauncherCore::run_legacy_migration_self_test(std::string & report_ou
     return ok;
 }
 
+bool ValinorLauncherCore::run_native_routing_self_test(std::string & report_out) {
+    std::error_code ec;
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const fs::path tmp_root = fs::temp_directory_path(ec) / ("valinor_routing_selftest_" + std::to_string(now_ms));
+    fs::create_directories(tmp_root, ec);
+
+    struct CleanupGuard {
+        fs::path root;
+        ~CleanupGuard() { std::error_code dec; fs::remove_all(root, dec); }
+    } guard{ tmp_root };
+
+    const fs::path dummy_srv = tmp_root / "valinor-server.exe";
+    {
+        std::ofstream ofs(dummy_srv, std::ios::binary | std::ios::trunc);
+        ofs << "mock-native-server";
+    }
+
+    auto write_gguf = [&](const std::string & filename,
+                          const std::string & arch,
+                          const std::string & name,
+                          uint32_t blocks,
+                          uint32_t embd,
+                          uint32_t experts,
+                          bool causal_dflash,
+                          const std::vector<uint32_t> & target_layers,
+                          const std::vector<uint32_t> & qtypes) -> std::string {
+        std::string b;
+        auto u8  = [&](uint8_t v)  { b.push_back((char) v); };
+        auto u32 = [&](uint32_t v) { b.append((const char *) &v, 4); };
+        auto u64 = [&](uint64_t v) { b.append((const char *) &v, 8); };
+        auto str = [&](const std::string & s) { u64(s.size()); b += s; };
+
+        uint64_t n_kv = 4;
+        if (experts > 0) ++n_kv;
+        if (causal_dflash) ++n_kv;
+        if (!target_layers.empty()) ++n_kv;
+
+        b = "GGUF";
+        u32(3);
+        u64((uint64_t) qtypes.size());
+        u64(n_kv);
+
+        str("general.architecture"); u32(8); str(arch);
+        str("general.name");         u32(8); str(name);
+        str(arch + ".block_count");      u32(4); u32(blocks);
+        str(arch + ".embedding_length"); u32(4); u32(embd);
+        if (experts > 0) {
+            str(arch + ".expert_count"); u32(4); u32(experts);
+        }
+        if (causal_dflash) {
+            str("dflash.attention.causal"); u32(7); u8(1);
+        }
+        if (!target_layers.empty()) {
+            str("dflash.target_layers"); u32(9); u32(4); u64(target_layers.size());
+            for (uint32_t tl : target_layers) u32(tl);
+        }
+
+        uint64_t off = 0;
+        for (size_t i = 0; i < qtypes.size(); ++i) {
+            str("blk.0.w" + std::to_string(i) + ".weight");
+            u32(2); u64(256); u64(64);
+            u32(qtypes[i]);
+            u64(off);
+            off += 4096;
+        }
+        const uint64_t total_sz = ((b.size() + 31) / 32) * 32 + off;
+        const fs::path dst = tmp_root / filename;
+        { std::ofstream ofs(dst, std::ios::binary | std::ios::trunc); ofs.write(b.data(), (std::streamsize) b.size()); }
+        fs::resize_file(dst, total_sz, ec);
+        return dst.u8string();
+    };
+
+    // Synthesize exact Cascade-3 Q4_K_M quant mix (F32=0, Q5_0=6, Q5_1=7, IQ4_NL=20, BF16=30)
+    // + causal DFlash2 Q4_0 drafter, Muse-Glimmer, and Classic-only Qwen4 MoE.
+    const std::string cascade_m = write_gguf(
+        "Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf", "nemotron_h_moe", "Nemotron-Labs-Cascade-3-30B-A3B",
+        52, 2688, 128, false, {}, { 0, 6, 7, 20, 30 });
+    const std::string cascade_d = write_gguf(
+        "dflash2-Cascade-3-30B-A3B-Q4_0.gguf", "dflash", "cascade3-dflash2-hf",
+        5, 2688, 0, true, { 21, 28, 35, 44, 50 }, { 0, 2 });
+    const std::string muse_m = write_gguf(
+        "Muse-Glimmer-1.5-30B-Q4_K.gguf", "muse-glimmer", "Muse-Glimmer-1.5-30B",
+        52, 6656, 0, false, {}, { 0, 12, 14 });
+    const std::string qwen4_m = write_gguf(
+        "Qwen4-35B-A3B-IQ4K.gguf", "qwen4exp", "Qwen4-35B-A3B",
+        41, 2048, 256, false, {}, { 0, 45 });
+
+    const ValinorModelCaps c3_caps = valinor_inspect_gguf_file(cascade_m);
+    const ValinorModelCaps d3_caps = valinor_inspect_gguf_file(cascade_d);
+    const bool draft_compat_ok = valinor_is_drafter_compatible(c3_caps, cascade_m, d3_caps, cascade_d);
+
+    ValinorLauncherCore core;
+    std::lock_guard<std::mutex> lk(core.mu_);
+
+    core.native_server_override_ = dummy_srv.u8string();
+    core.hw_snap_.gpus.clear();
+    valinor_gpu_info g{};
+    g.arch        = VALINOR_GPU_RDNA4;
+    g.is_discrete = true;
+    core.hw_snap_.gpus.push_back(g);
+
+    // 1. Cascade-3 (nemotron_h_moe) + causal DFlash2 MUST be Native-eligible and launch valinor-server in native mode
+    core.cfg_.model_path     = cascade_m;
+    core.cfg_.draft_path     = cascade_d;
+    core.current_model_caps_ = c3_caps;
+    core.settings_.engine_mode = "native";
+    const auto el_c3         = core.evaluate_native_eligibility_locked(core.cfg_);
+    const LaunchSpec sp_c3_n = core.build_launch_spec_locked(core.cfg_);
+    const bool c3_native_ok  = el_c3.eligible && el_c3.binary_present && el_c3.gpu_supported &&
+                               el_c3.model_supported && el_c3.quant_supported && el_c3.addons_supported &&
+                               el_c3.lock_reason.empty() &&
+                               core.effective_engine_locked(core.cfg_) == "valinor-native" &&
+                               sp_c3_n.server_exe == dummy_srv.u8string();
+
+    // 2. Explicit classic mode MUST still honor user choice and launch llama-server
+    core.settings_.engine_mode = "classic";
+    const LaunchSpec sp_c3_c   = core.build_launch_spec_locked(core.cfg_);
+    const bool c3_classic_ok   = (core.effective_engine_locked(core.cfg_) == "classic") &&
+                                 (sp_c3_c.server_exe.find("llama-server") != std::string::npos);
+
+    // 3. Muse-Glimmer in native mode -> valinor-server
+    core.settings_.engine_mode = "native";
+    core.cfg_.model_path       = muse_m;
+    core.cfg_.draft_path.clear();
+    core.current_model_caps_   = valinor_inspect_gguf_file(muse_m);
+    const bool muse_native_ok  = (core.effective_engine_locked(core.cfg_) == "valinor-native");
+
+    // 4. Classic-only Qwen4 MoE in native mode -> locks cleanly to Classic (llama-server)
+    core.cfg_.model_path     = qwen4_m;
+    core.current_model_caps_ = valinor_inspect_gguf_file(qwen4_m);
+    const auto el_q4         = core.evaluate_native_eligibility_locked(core.cfg_);
+    const LaunchSpec sp_q4   = core.build_launch_spec_locked(core.cfg_);
+    const bool q4_lock_ok    = !el_q4.eligible && !el_q4.lock_reason.empty() &&
+                               (core.effective_engine_locked(core.cfg_) == "classic") &&
+                               (sp_q4.server_exe.find("llama-server") != std::string::npos);
+
+    // 5. Missing valinor-server binary -> locks cleanly to Classic even for Cascade-3
+    core.cfg_.model_path         = cascade_m;
+    core.cfg_.draft_path         = cascade_d;
+    core.current_model_caps_     = c3_caps;
+    core.native_server_override_ = (tmp_root / "does-not-exist-valinor-server.exe").u8string();
+    const bool missing_bin_ok    = (core.effective_engine_locked(core.cfg_) == "classic");
+
+    const bool ok = draft_compat_ok && c3_native_ok && c3_classic_ok &&
+                    muse_native_ok && q4_lock_ok && missing_bin_ok;
+    report_out = ok ? "PASS"
+        : ("FAIL(dc=" + std::string(draft_compat_ok ? "1" : "0") +
+           ",c3_nat=" + (c3_native_ok ? "1" : "0") +
+           ",c3_cls=" + (c3_classic_ok ? "1" : "0") +
+           ",muse=" + (muse_native_ok ? "1" : "0") +
+           ",q4_lock=" + (q4_lock_ok ? "1" : "0") +
+           ",nobin=" + (missing_bin_ok ? "1" : "0") + ")");
+    return ok;
+}
+
 json ValinorLauncherCore::rescan_local_models() {
     std::vector<std::string> dirs;
     {

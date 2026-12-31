@@ -32,7 +32,7 @@ const MODELS = [
     sim: { dense: 5.2, expert: 33.7, ple: 0, pp: 3150, tg: 88, tgD: 171 } },
   { path: M + 'Nemotron-Labs-Cascade-3\\Nemotron-Labs-Cascade-3-30B-A3B-Q5_K_M.gguf', display_name: 'Nemotron-Labs-Cascade-3-30B-A3B-Q5_K_M', gib: 22.6, shards: 1,
     caps: caps({ arch: 'nemotron_h_moe', model_name: 'Nemotron Labs Cascade 3 30B A3B', type_name: 'Nemotron Labs Cascade 3 30B-A3B', quant_label: 'Q5_K_M', quant_detail: 'Q5_K 86%, Q6_K 14%, 5.7 bits per weight', family_label: 'Cascade 3', expert_count: 128, block_count: 52, context_length: 1048576, supports_thinking: true }),
-    sim: { dense: 3.8, expert: 18.8, ple: 0, pp: 4210, tg: 132, tgD: 236 } },
+    sim: { dense: 3.8, expert: 18.8, ple: 0, pp: 4210, tg: 132, tgD: 236, native: true } },
   { path: M + 'NemoChonk-Nano-95B\\NemoChonk-Nano-95B-IQ3_XXS.gguf', display_name: 'NemoChonk-Nano-95B-IQ3_XXS', gib: 36.5, shards: 1,
     caps: caps({ arch: 'nemochonk', model_name: 'NemoChonk Nano 95B', type_name: 'NemoChonk Nano 95B-A7B', quant_label: 'IQ3_XXS mix', quant_detail: 'IQ3_XXS 41%, MXFP4 17%, IQ3_S 14%, 3.5 bits per weight', family_label: 'NemoChonk', expert_count: 512, block_count: 40, embedding_length: 3072, context_length: 1048576, has_builtin_drafter: true, builtin_drafter_label: 'Built-in MTP (1L)', supports_thinking: true }),
     sim: { dense: 6.4, expert: 30.1, ple: 0, pp: 1460, tg: 52, tgD: 109 } },
@@ -180,8 +180,8 @@ export function createBackend(opts = {}) {
     return {
       eligible: ok, binary_present: true, gpu_supported: true, model_supported: ok, quant_supported: true, addons_supported: true,
       lock_reason: ok ? '' : !m
-        ? 'Select a supported GGUF model (Muse-Glimmer-1.5, llama, qwen2, qwen3, or mistral) to unlock Valinor Native (Developer Preview).'
-        : "Valinor Native (Developer Preview) currently supports Muse-Glimmer-1.5 and Standard Dense (llama, qwen2, qwen3, mistral) on RDNA 3/4 GPUs (selected model is '" + m.caps.arch + "')."
+        ? 'Select a supported GGUF model (Muse-Glimmer-1.5, Nemotron-H / Cascade-3, llama, qwen2, qwen3, or mistral) to unlock Valinor Native (Developer Preview).'
+        : "Valinor Native (Developer Preview) currently supports Muse-Glimmer-1.5, Nemotron-H / Cascade-3 (nemotron_h_moe), and Standard Dense (llama, qwen2, qwen3, mistral) on RDNA 3/4 GPUs (selected model is '" + m.caps.arch + "')."
     };
   };
   const effEngine = () => (eligibility().eligible && S.settings.engine_mode === 'native' ? 'valinor-native' : 'llama-classic');
