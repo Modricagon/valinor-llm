@@ -1276,6 +1276,7 @@ core::Status RecurrentBlock::forward_local(
                 return st;
             }
         } else {
+            // Keep Mamba-2 W_in in exact FP16 on gfx12 (dt_raw feeds exp(softplus(dt) * A) with A ~ -1752).
             if (auto st = kernels::gemm_f16_in_f16_out(
                     stream,
                     weights_.W_in,
@@ -1285,7 +1286,8 @@ core::Status RecurrentBlock::forward_local(
                     scratch.gemm_scratch,
                     scratch.gemm_bytes,
                     false,
-                    in.split_k_override);
+                    in.split_k_override,
+                    /*allow_gfx12_fp8=*/false);
                 !st.ok()) {
                 return st;
             }
@@ -1411,7 +1413,8 @@ core::Status RecurrentBlock::forward_local(
                     scratch.gemm_scratch,
                     scratch.gemm_bytes,
                     false,
-                    in.split_k_override);
+                    in.split_k_override,
+                    /*allow_gfx12_fp8=*/false);
                 !st.ok()) {
                 return st;
             }

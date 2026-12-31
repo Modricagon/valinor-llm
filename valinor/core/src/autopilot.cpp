@@ -341,6 +341,139 @@ double estimate_drafter_vram_mib(
     return tp_draft_shard ? (total / static_cast<double>(std::max<int32_t>(1, world_size))) : total;
 }
 
+double estimate_nemotron_h_moe_state_kv_mib(
+    const GgufModelSummary& model,
+    int32_t n_ctx,
+    int32_t world_size,
+    KvDtype kv_k,
+    KvDtype kv_v,
+    bool host_sparse,
+    int32_t parallel_slots) noexcept {
+    const uint32_t tp        = static_cast<uint32_t>(std::max<int32_t>(1, world_size));
+    const uint32_t par       = static_cast<uint32_t>(std::max<int32_t>(1, parallel_slots));
+    const uint32_t blocks    = std::max<uint32_t>(1u, model.block_count ? model.block_count : 52u);
+    const uint32_t n_attn    = (model.n_attn_layers > 0u)
+                                   ? model.n_attn_layers
+                                   : std::max<uint32_t>(1u, (blocks * 6u + 26u) / 52u);
+    const uint32_t n_mamba   = (model.n_mamba_layers > 0u)
+                                   ? model.n_mamba_layers
+                                   : std::max<uint32_t>(1u, (blocks * 23u + 26u) / 52u);
+    const uint32_t n_kv_h    = std::max<uint32_t>(1u, model.head_count_kv ? model.head_count_kv : 2u);
+    const uint32_t local_kvh = (n_kv_h >= tp) ? ((n_kv_h + tp - 1u) / tp) : n_kv_h;
+    const uint32_t head_d    = std::max<uint32_t>(64u, model.key_length ? model.key_length : 128u);
+
+    // 1. Attention KV pool (ONLY n_attn layers, NoPE full context)
+    const uint32_t full_seq_blks   = (static_cast<uint32_t>(std::max<int32_t>(16, n_ctx)) + 15u) / 16u + 4u;
+    const uint32_t total_full_blks = (par == 1u)
+                                         ? (full_seq_blks + 32u)
+                                         : std::max<uint32_t>(full_seq_blks + 32u, par * 16u + 32u);
+    double attn_kv_mib = 1.0;
+    if (!host_sparse) {
+        const double bytes_per_blk =
+            16.0 * static_cast<double>(local_kvh) * static_cast<double>(head_d) *
+            (kv_bytes_per_elem(kv_k) + kv_bytes_per_elem(kv_v));
+        attn_kv_mib =
+            (static_cast<double>(n_attn) * static_cast<double>(total_full_blks) * bytes_per_blk) /
+                static_cast<double>(kBytesPerMib) +
+            1.0;
+    }
+
+    // 2. Mamba-2 RecurrentStatePool (live + 1 checkpoint per slot + 16-node K-tail spec slab)
+    const uint32_t d_inner_g  = model.ssm_inner_size ? model.ssm_inner_size : 4096u;
+    const uint32_t n_heads_g  = model.ssm_time_step_rank ? model.ssm_time_step_rank : 64u;
+    const uint32_t n_groups_g = model.ssm_group_count ? model.ssm_group_count : 8u;
+    const uint32_t d_state    = model.ssm_state_size ? model.ssm_state_size : 128u;
+    const uint32_t d_conv     = (model.ssm_conv_kernel >= 2u) ? model.ssm_conv_kernel : 4u;
+    const uint32_t ssm_hd     = (n_heads_g > 0u) ? std::max<uint32_t>(1u, d_inner_g / n_heads_g) : 64u;
+    const uint32_t local_grp  = std::max<uint32_t>(1u, (n_groups_g + tp - 1u) / tp);
+    const uint32_t local_hd   = std::max<uint32_t>(1u, (n_heads_g + tp - 1u) / tp);
+    const uint32_t local_din  = local_hd * ssm_hd;
+    const uint32_t conv_dim   = local_din + 2u * local_grp * d_state;
+    const uint64_t conv_b     = ((static_cast<uint64_t>(d_conv - 1u) * conv_dim * 4ull) + 255ull) & ~255ull;
+    const uint64_t ssm_b      = ((static_cast<uint64_t>(local_hd) * ssm_hd * d_state * 4ull) + 255ull) & ~255ull;
+    const uint64_t seq_b      = static_cast<uint64_t>(n_mamba) * (conv_b + ssm_b);
+    const uint64_t tail_b     = static_cast<uint64_t>(n_mamba) * (16ull * (conv_dim + local_hd) * 2ull + 512ull);
+    const uint64_t rec_total  = seq_b * (2ull * par) + tail_b + (16ull * conv_dim * 4ull) + 65536ull;
+    const double   rec_mib    = static_cast<double>(rec_total) / static_cast<double>(kBytesPerMib);
+
+    return attn_kv_mib + rec_mib;
+}
+
+double estimate_nemotron_h_moe_scratch_mib(
+    const GgufModelSummary& model,
+    int32_t ubatch,
+    int32_t world_size,
+    int32_t parallel_slots,
+    int32_t n_ctx,
+    uint32_t tap_layers,
+    bool skip_prefill_taps) noexcept {
+    const uint32_t tp     = static_cast<uint32_t>(std::max<int32_t>(1, world_size));
+    const double   tp_d   = static_cast<double>(tp);
+    const double   T      = static_cast<double>(std::max<int32_t>(16, ubatch));
+    const double   max_lm = std::max<double>(16.0, static_cast<double>(std::max<int32_t>(1, parallel_slots)));
+    const double   H      = static_cast<double>(model.embedding_length ? model.embedding_length : 2688u);
+    const double   hd     = static_cast<double>(model.key_length ? model.key_length : 128u);
+    const double   Q      = static_cast<double>(model.head_count ? model.head_count : 32u) * hd / tp_d;
+    const double   KV     = static_cast<double>(model.head_count_kv ? model.head_count_kv : 2u) * hd / tp_d;
+    const double   vocab  = static_cast<double>(model.vocab_size ? model.vocab_size : 131072u) / tp_d;
+
+    // Persistent activation buffers
+    double acts_b = T * H * 4.0 + T * H * 2.0 + T * H * 4.0; // residual_f32 + normed_f16 + sublayer_out_f32
+    if (world_size >= 2) {
+        acts_b += T * H * 1.0625; // Q8 prefill staging slab
+    }
+
+    // Aliased sublayer work slab: max(Attention, Mamba-2, MoE)
+    const double fa2_splits = (n_ctx >= 32768) ? 32.0 : ((n_ctx >= 8192) ? 16.0 : 8.0);
+    const double q_heads    = std::max(1.0, static_cast<double>(model.head_count ? model.head_count : 32u) / tp_d);
+    const double attn_work  =
+        T * (3.0 * Q + 2.0 * KV) * 2.0 +
+        max_lm * q_heads * fa2_splits * (hd + 4.0) * 4.0 +
+        T * std::max(H, Q) + 4.0 * static_cast<double>(kBytesPerMib);
+
+    const uint32_t d_inner_g  = model.ssm_inner_size ? model.ssm_inner_size : 4096u;
+    const uint32_t n_heads_g  = model.ssm_time_step_rank ? model.ssm_time_step_rank : 64u;
+    const uint32_t n_groups_g = model.ssm_group_count ? model.ssm_group_count : 8u;
+    const uint32_t d_state    = model.ssm_state_size ? model.ssm_state_size : 128u;
+    const uint32_t ssm_hd     = (n_heads_g > 0u) ? std::max<uint32_t>(1u, d_inner_g / n_heads_g) : 64u;
+    const double   local_grp  = static_cast<double>(std::max<uint32_t>(1u, (n_groups_g + tp - 1u) / tp));
+    const double   local_hd   = static_cast<double>(std::max<uint32_t>(1u, (n_heads_g + tp - 1u) / tp));
+    const double   local_din  = local_hd * static_cast<double>(ssm_hd);
+    const double   conv_dim   = local_din + 2.0 * local_grp * static_cast<double>(d_state);
+    const double   proj_dim   = local_din + conv_dim + local_hd;
+    const double   ssd_toks   = std::min(T, 512.0);
+    const double   ssd_chunks = std::ceil(ssd_toks / 64.0);
+    const double   mamba_work =
+        T * proj_dim * 2.0 +
+        T * local_din * 2.0 +
+        ssd_toks * (conv_dim + local_din + 2.0 * local_hd) * 4.0 +
+        ssd_chunks * local_din * static_cast<double>(d_state) * 4.0 +
+        12.0 * static_cast<double>(kBytesPerMib);
+
+    const double exp_ffn_l = static_cast<double>(
+        model.expert_feed_forward_length ? model.expert_feed_forward_length
+                                         : (model.feed_forward_length ? model.feed_forward_length : 1856u)) / tp_d;
+    const double sh_ffn_l  = static_cast<double>(
+        model.expert_shared_feed_forward_length ? model.expert_shared_feed_forward_length
+                                                : static_cast<uint32_t>(exp_ffn_l * tp_d * 2.0)) / tp_d;
+    const double top_k     = static_cast<double>(model.expert_used_count ? model.expert_used_count : 6u);
+    const double moe_slab  = std::min(T, 1024.0);
+    const double M         = moe_slab * top_k;
+    const double moe_work  =
+        M * H * 4.0 + M * exp_ffn_l * 3.0 + T * sh_ffn_l * 2.0 + 8.0 * static_cast<double>(kBytesPerMib);
+
+    acts_b += std::max({attn_work, mamba_work, moe_work});
+
+    // Decode logits + optional drafter tap buffers + metadata
+    acts_b += max_lm * vocab * 4.0;
+    if (tap_layers > 0u) {
+        const double tap_t = skip_prefill_taps ? max_lm : T;
+        acts_b += static_cast<double>(tap_layers) * (tap_t + max_lm) * H * 2.0;
+    }
+    acts_b += 4.0 * static_cast<double>(kBytesPerMib) + static_cast<double>(std::max<int32_t>(1, n_ctx)) * 4.0;
+    return acts_b / static_cast<double>(kBytesPerMib);
+}
+
 double estimate_kv_per_rank_mib(
     const GgufModelSummary& model,
     int32_t n_ctx,
@@ -369,8 +502,8 @@ double estimate_kv_per_rank_mib(
         return (1480.0 / head_div) * ctx_scale * ratio + (48.0 / head_div) * par;
     }
     if (model.architecture == "nemotron_h_moe") {
-        const double head_div = (model.head_count_kv >= static_cast<uint32_t>(world_size)) ? tp_div : 1.0;
-        return (270.0 / head_div) * ctx_scale * ratio + (92.0 / tp_div) * par;
+        return estimate_nemotron_h_moe_state_kv_mib(
+            model, n_ctx, world_size, kv_k, kv_v, host_sparse, parallel_slots);
     }
     if (model.architecture == "hy_v4_flash") {
         const double k_ratio = kv_bytes_per_elem(kv_k) / kv_bytes_per_elem(KvDtype::Q8);
@@ -531,13 +664,27 @@ RankVramZones compute_rank_vram_zones(
     double static_w_mib = estimate_rank_static_dense_mib(
         dense_mib, embed_mib, ffn_per_layer_mib, plan.world_size, w_share,
         plan.host_embed, plan.host_stream_ffn_layers);
-    if (model.is_moe() && plan.host_arena_mode == HostArenaMode::AllVram) {
+    if (model.architecture == "nemotron_h_moe") {
+        // tile32x256 K-padding on non-256-aligned H=2688 / shared_ffn=3712 (+4.8%) + F32 router weights
+        static_w_mib *= 1.075;
+    }
+    if (model.is_moe()) {
         const double moe_mib = static_cast<double>(model.moe_expert_bytes) / static_cast<double>(kBytesPerMib);
         const double exp_frac =
             (rank_idx < plan.ranks.size() && plan.ranks[rank_idx].expert_pct > 0.0)
                 ? (plan.ranks[rank_idx].expert_pct / 100.0)
                 : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
-        static_w_mib += moe_mib * exp_frac;
+        const double rank_moe_mib = moe_mib * exp_frac;
+        if (plan.host_arena_mode == HostArenaMode::AllVram) {
+            static_w_mib += rank_moe_mib;
+        } else if (model.architecture == "nemotron_h_moe" && plan.moe_vram_expert_budget_mib > 0u) {
+            const double rank_budget_exp =
+                (rank_idx == 0u || plan.ranks.empty() || plan.ranks[0].expert_pct <= 0.0)
+                    ? static_cast<double>(plan.moe_vram_expert_budget_mib)
+                    : (static_cast<double>(plan.moe_vram_expert_budget_mib) *
+                       (exp_frac / (plan.ranks[0].expert_pct / 100.0)));
+            static_w_mib += std::min(rank_moe_mib, rank_budget_exp);
+        }
     }
 
     const bool compact_dense_vram =
@@ -568,6 +715,10 @@ RankVramZones compute_rank_vram_zones(
                              estimate_compact_dense_decode_scratch_mib(model, plan.world_size, plan.parallel_slots, plan.n_ctx))
                           : estimate_allvram_dense_scratch_mib(
                                 model, plan.n_ubatch, plan.world_size, plan.parallel_slots, plan.n_ctx, tap_layers);
+    } else if (model.architecture == "nemotron_h_moe") {
+        scratch_mib = estimate_nemotron_h_moe_scratch_mib(
+            model, plan.n_ubatch, plan.world_size, plan.parallel_slots, plan.n_ctx,
+            has_active_drafter ? tap_layers : 0u, plan.spec_skip_prefill_taps);
     } else {
         scratch_mib = estimate_dense_prefill_slab_mib(
                           model, std::min<int32_t>(plan.n_ubatch, 4096), plan.world_size) +
@@ -2620,14 +2771,48 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
     // 8. Smooth Proportional Free-RAM Sizing (16 GB - 256+ GB, incl. 24/48/80/96/192 GB).
     // (base_margin and min_margin were precomputed above before step 7 so DenseHostStream shares identical margins.)
 
-    // Check if MoE model fits 100% in VRAM (single-GPU all-VRAM MoE fit check).
+    // Check if MoE model fits 100% in VRAM (single-GPU all-VRAM MoE fit check, and multi-GPU TP for nemotron_h_moe).
     bool moe_all_vram = false;
-    if (model.is_moe() && plan.world_size == 1 && !plan.is_unified_apu) {
-        const double kv_mib = estimate_kv_per_rank_mib(
-            model, plan.n_ctx, 1, plan.kv_k_dtype, plan.kv_v_dtype, ov.kv_host_sparse.value_or(false), plan.parallel_slots);
-        const double total_vram_needed = dense_mib + moe_mib + kv_mib + draft_rank0_overhead_mib + 1536.0;
-        if (total_vram_needed <= static_cast<double>(min_rank_budget_mib)) {
-            moe_all_vram = true;
+    if (model.is_moe() && !plan.is_unified_apu) {
+        if (model.architecture == "nemotron_h_moe") {
+            const int32_t est_ub =
+                ov.n_ubatch.value_or(ov.n_batch.value_or((min_rank_budget_mib >= 18432) ? 8192 :
+                                                         ((min_rank_budget_mib >= 12288) ? 4096 : 2048)));
+            const bool has_dr = (plan.draft_kind != DraftKind::None) && input.drafter.has_value();
+            const uint32_t taps = has_dr ? estimate_drafter_tap_layers(plan.draft_kind, input.drafter) : 0u;
+            const double kv_mib = estimate_nemotron_h_moe_state_kv_mib(
+                model, plan.n_ctx, plan.world_size, plan.kv_k_dtype, plan.kv_v_dtype,
+                ov.kv_host_sparse.value_or(false), plan.parallel_slots);
+            const double sc_mib =
+                estimate_nemotron_h_moe_scratch_mib(
+                    model, est_ub, plan.world_size, plan.parallel_slots, plan.n_ctx, taps,
+                    ov.spec_skip_prefill_taps.value_or(false)) +
+                estimate_tp_external_vram_mib(model, est_ub, plan.world_size, has_dr, plan.tp_draft_shard) +
+                estimate_runtime_driver_overhead_mib(hw.is_windows, plan.is_same_gpu_tp, plan.world_size);
+            const double safety_mib = hw.is_windows ? 192.0 : 128.0;
+            bool all_ranks_ok = !plan.ranks.empty();
+            for (size_t r = 0; r < plan.ranks.size(); ++r) {
+                const double exp_frac = (plan.ranks[r].expert_pct > 0.0)
+                                            ? (plan.ranks[r].expert_pct / 100.0)
+                                            : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
+                const bool r_has_dr = has_dr && (r == 0u || plan.tp_draft_shard);
+                const double dr_mib = r_has_dr
+                                          ? (estimate_drafter_vram_mib(input.drafter, plan.world_size, plan.tp_draft_shard, false) + 4.0)
+                                          : 2.0;
+                const double req_r = rank_static_dense_at(r) + moe_mib * exp_frac + kv_mib + sc_mib + dr_mib + safety_mib;
+                if (req_r > static_cast<double>(rank_budget_mib_at(r))) {
+                    all_ranks_ok = false;
+                    break;
+                }
+            }
+            moe_all_vram = all_ranks_ok;
+        } else if (plan.world_size == 1) {
+            const double kv_mib = estimate_kv_per_rank_mib(
+                model, plan.n_ctx, 1, plan.kv_k_dtype, plan.kv_v_dtype, ov.kv_host_sparse.value_or(false), plan.parallel_slots);
+            const double total_vram_needed = dense_mib + moe_mib + kv_mib + draft_rank0_overhead_mib + 1536.0;
+            if (total_vram_needed <= static_cast<double>(min_rank_budget_mib)) {
+                moe_all_vram = true;
+            }
         }
     }
 
@@ -3005,6 +3190,50 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         plan.tp_draft_shard = false;
     }
 
+    // Compute exact per-rank VRAM expert budget for nemotron_h_moe (keeps WDDM Shared spill == 0.000 MiB).
+    auto update_nemotron_moe_vram_budget = [&]() {
+        if (model.architecture != "nemotron_h_moe" || !model.is_moe() || plan.ranks.empty()) {
+            return;
+        }
+        if (ov.host_embed.has_value()) {
+            plan.host_embed     = *ov.host_embed;
+            plan.src_host_embed = ov.src_host_embed;
+        }
+        const double exp_frac_0 =
+            (plan.ranks[0].expert_pct > 0.0)
+                ? (plan.ranks[0].expert_pct / 100.0)
+                : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
+        const uint64_t full_rank0_moe_mib =
+            static_cast<uint64_t>(std::ceil(moe_mib * exp_frac_0));
+        if (plan.host_arena_mode == HostArenaMode::AllVram) {
+            plan.moe_vram_expert_budget_mib = full_rank0_moe_mib;
+            return;
+        }
+        plan.moe_vram_expert_budget_mib = 0u;
+        const RankVramZones base_z = compute_rank_vram_zones(plan, input, 0u);
+        const uint64_t safety_mib  = hw.is_windows ? 320u : 128u;
+        const uint64_t cap_0       = rank_budget_mib_at(0u);
+        uint64_t       non_exp_0   = base_z.static_weights_mib + base_z.state_kv_mib +
+                                     base_z.scratch_mib + base_z.dynamic_pool_mib;
+        // If tight discrete VRAM cannot fit dense+KV+scratch+draft without spilling token_embd,
+        // automatically place token_embd in pinned host RAM when user didn't forbid it and RAM allows.
+        if (!ov.host_embed.has_value() && !plan.host_embed && !plan.is_unified_apu &&
+            cap_0 > 0u && (non_exp_0 + safety_mib > cap_0) &&
+            (static_cast<int64_t>(std::ceil(embed_mib)) + eff_margin <= static_cast<int64_t>(avail_ram_mib))) {
+            plan.host_embed     = true;
+            plan.src_host_embed = SettingSource::Autopilot;
+            const RankVramZones z2 = compute_rank_vram_zones(plan, input, 0u);
+            non_exp_0 = z2.static_weights_mib + z2.state_kv_mib + z2.scratch_mib + z2.dynamic_pool_mib;
+        }
+        if (cap_0 > non_exp_0 + safety_mib) {
+            const uint64_t avail_exp_0 = cap_0 - non_exp_0 - safety_mib;
+            plan.moe_vram_expert_budget_mib = std::min(full_rank0_moe_mib, avail_exp_0);
+        } else {
+            plan.moe_vram_expert_budget_mib = 0u;
+        }
+    };
+    update_nemotron_moe_vram_budget();
+
     populate_planned_vram_breakdown(plan, input, dense_host_stream_active);
 
     // Final per-rank VRAM budget verification (WP-H1 Mandate #1: zero OOM-on-boot plans).
@@ -3038,6 +3267,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                 plan.tp_draft_shard   = false;
                 plan.host_drafter_fc  = false;
                 plan.dynamic_pool_bytes = 0u;
+                update_nemotron_moe_vram_budget();
                 populate_planned_vram_breakdown(plan, input, false);
             }
             if (!all_ranks_within_budget(bad_rank, bad_req, bad_cap)) {
@@ -3048,6 +3278,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                         plan.n_ubatch = ub_c;
                         plan.n_batch  = std::min(plan.n_batch, ub_c);
                         plan.dynamic_pool_bytes = 0u;
+                        update_nemotron_moe_vram_budget();
                         populate_planned_vram_breakdown(plan, input, false);
                         if (all_ranks_within_budget(bad_rank, bad_req, bad_cap)) {
                             break;
@@ -3059,6 +3290,7 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                         if (ctx_c < plan.n_ctx) {
                             plan.n_ctx = ctx_c;
                             plan.dynamic_pool_bytes = 0u;
+                            update_nemotron_moe_vram_budget();
                             populate_planned_vram_breakdown(plan, input, false);
                             if (all_ranks_within_budget(bad_rank, bad_req, bad_cap)) {
                                 break;
@@ -3124,6 +3356,9 @@ std::string format_autopilot_plan_text(const AutopilotPlan& plan) {
             << " host_drafter_fc=" << (plan.host_drafter_fc ? "on" : "off")
             << " overflow_ffn=" << plan.host_stream_ffn_layers
             << " prefill_slab_staging=" << (plan.prefill_slab_decode_staging ? "on" : "off");
+    }
+    if (plan.moe_vram_expert_budget_mib > 0) {
+        oss << " moe_vram_experts=" << plan.moe_vram_expert_budget_mib << " MiB";
     }
     oss << " margin=" << plan.arena_margin_mib << " MiB (" << setting_source_name(plan.src_margin) << ")\n";
     if (plan.planned_total_vram_mib > 0 || plan.planned_static_weights_mib > 0 || plan.planned_dynamic_pool_mib > 0) {
@@ -3202,6 +3437,7 @@ std::string format_autopilot_plan_json(const AutopilotPlan& plan) {
     j["host_drafter_fc"]             = plan.host_drafter_fc;
     j["prefill_slab_decode_staging"] = plan.prefill_slab_decode_staging;
     j["host_stream_ffn_layers"]      = plan.host_stream_ffn_layers;
+    j["moe_vram_expert_budget_mib"]  = plan.moe_vram_expert_budget_mib;
     j["dynamic_pool_bytes"]          = plan.dynamic_pool_bytes;
     j["planned_static_weights_mib"]  = plan.planned_static_weights_mib;
     j["planned_state_kv_mib"]        = plan.planned_state_kv_mib;

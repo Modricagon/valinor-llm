@@ -1035,3 +1035,144 @@ TEST_CASE("WP 1C.4 GGUF summary tracks DFlash2 selector_codebook_bytes and dflas
     CHECK(sum.selector_codebook_bytes == exp_sel);
     CHECK(sum.total_tensor_bytes == exp_fc + exp_sel + exp_attn);
 }
+
+TEST_CASE("WP 2.2B Nemotron-H MoE GGUF summary: per-layer arrays, SSM/MoE metadata, and fallback classification") {
+    TempDirGuard tmp("valinor_test_gguf_nemotron_h_moe");
+    RealFileSystem fs;
+
+    // 1. Tensor-classified 3-layer Nemotron-H MoE (Mamba2 + MoE + Attention) with per-layer arrays
+    {
+        GgufBuilder b(3);
+        b.add_string("general.architecture", "nemotron_h_moe");
+        b.add_string("general.name", "Cascade-3-Test");
+        b.add_scalar<uint32_t>("nemotron_h_moe.block_count", GgufValueType::Uint32, 3u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.embedding_length", GgufValueType::Uint32, 256u);
+        b.add_u32_array("nemotron_h_moe.feed_forward_length", {0u, 256u, 0u});
+        b.add_scalar<uint32_t>("nemotron_h_moe.attention.head_count", GgufValueType::Uint32, 4u);
+        b.add_u32_array("nemotron_h_moe.attention.head_count_kv", {0u, 0u, 2u});
+        b.add_scalar<uint32_t>("nemotron_h_moe.attention.key_length", GgufValueType::Uint32, 64u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.attention.value_length", GgufValueType::Uint32, 64u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.rope.dimension_count", GgufValueType::Uint32, 64u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.expert_count", GgufValueType::Uint32, 8u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.expert_used_count", GgufValueType::Uint32, 2u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.expert_feed_forward_length", GgufValueType::Uint32, 128u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.expert_shared_feed_forward_length", GgufValueType::Uint32, 256u);
+        b.add_bool("nemotron_h_moe.expert_weights_norm", true);
+        b.add_scalar<float>("nemotron_h_moe.expert_weights_scale", GgufValueType::Float32, 2.5f);
+        b.add_scalar<uint32_t>("nemotron_h_moe.ssm.conv_kernel", GgufValueType::Uint32, 4u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.ssm.state_size", GgufValueType::Uint32, 16u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.ssm.group_count", GgufValueType::Uint32, 2u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.ssm.inner_size", GgufValueType::Uint32, 256u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.ssm.time_step_rank", GgufValueType::Uint32, 4u);
+
+        b.add_tensor("token_embd.weight", {256, 64, 1, 1}, GgufQuantType::Q8_0);
+        b.add_tensor("blk.0.ssm_in.weight", {256, 580, 1, 1}, GgufQuantType::Q8_0);
+        b.add_tensor("blk.0.ssm_out.weight", {256, 256, 1, 1}, GgufQuantType::Q8_0);
+        b.add_tensor("blk.1.ffn_up_exps.weight", {256, 128, 8, 1}, GgufQuantType::IQ4_NL);
+        b.add_tensor("blk.1.ffn_down_exps.weight", {128, 256, 8, 1}, GgufQuantType::IQ4_NL);
+        b.add_tensor("blk.1.ffn_up_shexp.weight", {256, 256, 1, 1}, GgufQuantType::Q8_0);
+        b.add_tensor("blk.2.attn_q.weight", {256, 256, 1, 1}, GgufQuantType::Q8_0);
+        b.add_tensor("output.weight", {256, 64, 1, 1}, GgufQuantType::Q8_0);
+
+        const auto p = tmp.dir / "c3_tensors.gguf";
+        REQUIRE(fs.write_all(p, b.build()).ok());
+        auto sum_r = read_gguf_summary(p);
+        REQUIRE(sum_r.ok());
+        const auto& s = sum_r.value();
+        CHECK(s.architecture == "nemotron_h_moe");
+        CHECK(s.block_count == 3u);
+        CHECK(s.n_mamba_layers == 1u);
+        CHECK(s.n_moe_layers == 1u);
+        CHECK(s.n_attn_layers == 1u);
+        CHECK(s.feed_forward_length == 256u);
+        CHECK(s.head_count_kv == 2u);
+        CHECK(s.expert_count == 8u);
+        CHECK(s.expert_used_count == 2u);
+        CHECK(s.expert_feed_forward_length == 128u);
+        CHECK(s.expert_shared_feed_forward_length == 256u);
+        CHECK(s.expert_weights_norm);
+        CHECK(s.expert_weights_scale == doctest::Approx(2.5f));
+        CHECK(s.ssm_conv_kernel == 4u);
+        CHECK(s.ssm_state_size == 16u);
+        CHECK(s.ssm_group_count == 2u);
+        CHECK(s.ssm_inner_size == 256u);
+        CHECK(s.ssm_time_step_rank == 4u);
+        CHECK(s.moe_expert_bytes > 0u);
+        CHECK(s.dense_bytes > s.embed_bytes);
+        CHECK(s.is_moe());
+    }
+
+    // 2. Metadata-array fallback path when per-layer tensors are absent (e.g., stub metadata files)
+    {
+        GgufBuilder b(3);
+        b.add_string("general.architecture", "nemotron_h_moe");
+        b.add_scalar<uint32_t>("nemotron_h_moe.block_count", GgufValueType::Uint32, 6u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.embedding_length", GgufValueType::Uint32, 2688u);
+        b.add_u32_array("nemotron_h_moe.feed_forward_length", {0u, 1856u, 0u, 1856u, 0u, 0u});
+        b.add_u32_array("nemotron_h_moe.attention.head_count_kv", {0u, 0u, 2u, 0u, 0u, 2u});
+        b.add_scalar<uint32_t>("nemotron_h_moe.expert_count", GgufValueType::Uint32, 128u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.ssm.inner_size", GgufValueType::Uint32, 4096u);
+        b.add_tensor("token_embd.weight", {256, 32}, GgufQuantType::Q8_0);
+
+        const auto p = tmp.dir / "c3_fallback.gguf";
+        REQUIRE(fs.write_all(p, b.build()).ok());
+        auto sum_r = read_gguf_summary(p);
+        REQUIRE(sum_r.ok());
+        const auto& s = sum_r.value();
+        CHECK(s.n_attn_layers == 2u);
+        CHECK(s.n_moe_layers == 2u);
+        CHECK(s.n_mamba_layers == 2u);
+        CHECK(s.feed_forward_length == 1856u);
+        CHECK(s.head_count_kv == 2u);
+    }
+
+    // 3. Edge-case coverage: malformed blk.<non-digit>.weight names, empty metadata arrays,
+    //    non-MoE array fallback, and truncated-array skip paths.
+    {
+        GgufBuilder b(3);
+        b.add_string("general.architecture", "nemotron_h_moe");
+        b.add_scalar<uint32_t>("nemotron_h_moe.block_count", GgufValueType::Uint32, 4u);
+        b.add_scalar<uint32_t>("nemotron_h_moe.embedding_length", GgufValueType::Uint32, 256u);
+        b.add_u32_array("nemotron_h_moe.feed_forward_length", {});
+        b.add_u32_array("nemotron_h_moe.attention.head_count_kv", {0u, 2u, 0u, 2u});
+        b.add_tensor("blk.notanum.attn_q.weight", {256, 256}, GgufQuantType::Q8_0);
+        b.add_tensor("blk..attn_q.weight", {256, 256}, GgufQuantType::Q8_0);
+        b.add_tensor("blk.nodot", {256}, GgufQuantType::F32);
+        b.add_tensor("token_embd.weight", {256, 32}, GgufQuantType::Q8_0);
+
+        const auto p = tmp.dir / "c3_edges.gguf";
+        REQUIRE(fs.write_all(p, b.build()).ok());
+        auto sum_r = read_gguf_summary(p);
+        REQUIRE(sum_r.ok());
+        const auto& s = sum_r.value();
+        CHECK(s.n_attn_layers == 2u);
+        CHECK(s.n_moe_layers == 0u);
+        CHECK(s.n_mamba_layers == 0u);
+    }
+
+    // 4. Dense model without blk.* tensors falls back to n_attn_layers == block_count;
+    //    plus ffn_gate_inp-only MoE tensor classification.
+    {
+        GgufBuilder b(3);
+        b.add_string("general.architecture", "llama");
+        b.add_scalar<uint32_t>("llama.block_count", GgufValueType::Uint32, 4u);
+        b.add_scalar<uint32_t>("llama.attention.head_count", GgufValueType::Uint32, 8u);
+        b.add_tensor("token_embd.weight", {64, 32}, GgufQuantType::F16);
+        const auto p = tmp.dir / "dense_fallback.gguf";
+        REQUIRE(fs.write_all(p, b.build()).ok());
+        auto sum_r = read_gguf_summary(p);
+        REQUIRE(sum_r.ok());
+        CHECK(sum_r.value().n_attn_layers == 4u);
+
+        GgufBuilder b2(3);
+        b2.add_string("general.architecture", "nemotron_h_moe");
+        b2.add_scalar<uint32_t>("nemotron_h_moe.block_count", GgufValueType::Uint32, 2u);
+        b2.add_scalar<uint32_t>("nemotron_h_moe.expert_count", GgufValueType::Uint32, 8u);
+        b2.add_tensor("blk.0.ffn_gate_inp.weight", {64, 8}, GgufQuantType::F32);
+        const auto p2 = tmp.dir / "moe_router_only.gguf";
+        REQUIRE(fs.write_all(p2, b2.build()).ok());
+        auto sum_r2 = read_gguf_summary(p2);
+        REQUIRE(sum_r2.ok());
+        CHECK(sum_r2.value().n_moe_layers == 1u);
+    }
+}

@@ -251,6 +251,20 @@ struct GgufModelSummary {
     uint32_t expert_count        = 0;
     uint32_t expert_used_count   = 0;
 
+    // Hybrid / MoE / Recurrent (Mamba-2 / SSM) metadata
+    uint32_t n_attn_layers                    = 0;
+    uint32_t n_moe_layers                     = 0;
+    uint32_t n_mamba_layers                   = 0;
+    uint32_t expert_feed_forward_length       = 0;
+    uint32_t expert_shared_feed_forward_length = 0;
+    bool     expert_weights_norm              = false;
+    double   expert_weights_scale             = 1.0;
+    uint32_t ssm_conv_kernel                  = 0;
+    uint32_t ssm_state_size                   = 0;
+    uint32_t ssm_group_count                  = 0;
+    uint32_t ssm_inner_size                   = 0;
+    uint32_t ssm_time_step_rank               = 0;
+
     // Attention / RoPE / Softcap metadata
     uint32_t sliding_window         = 0;
     double   rope_freq_base         = 0.0;

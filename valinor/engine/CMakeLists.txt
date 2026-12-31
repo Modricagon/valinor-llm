@@ -20,6 +20,7 @@ add_library(valinor_engine STATIC
     src/model_runner.cpp
     src/parity.cpp
     src/models/muse_glimmer.cpp
+    src/models/nemotron_h_moe.cpp
     src/models/standard_dense.cpp
     src/runtime/hip_raii.cpp
     src/runtime/vram_planner.cpp

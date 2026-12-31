@@ -1,6 +1,7 @@
 #include <doctest.h>
 
 #include "valinor/core/gguf.hpp"
+#include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
 #include "valinor/engine/kernels/tp_sampler.hpp"
@@ -16,6 +17,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <vector>
@@ -1181,4 +1184,53 @@ TEST_CASE("WP1.7 Zone 1 Edge Cases: TreeBuilder Tie-Breaks, Suffix Limits, XGram
             CHECK(c_dis_win.value().token_id == 0);
         }
     }
+}
+
+TEST_CASE("WP 2.2B load_draft_vocab_file: Valid Binary Table & Corrupt/Bounds Rejections") {
+    const auto dir = std::filesystem::temp_directory_path() / "valinor_test_draft_vocab_wp22b";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    RealFileSystem io;
+    // 1. Valid int32 binary vocab table
+    {
+        const auto p = dir / "valid_vocab.bin";
+        const std::vector<int32_t> ids = {0, 5, 42, 511};
+        std::vector<uint8_t> raw(ids.size() * sizeof(int32_t));
+        std::memcpy(raw.data(), ids.data(), raw.size());
+        REQUIRE(io.write_all(p, raw).ok());
+
+        auto r = load_draft_vocab_file(p, &io);
+        REQUIRE(r.ok());
+        CHECK(r.value() == ids);
+
+        auto r_def = load_draft_vocab_file(p);
+        REQUIRE(r_def.ok());
+        CHECK(r_def.value() == ids);
+    }
+
+    // 2. Missing file, empty file, misaligned size, negative token ID
+    {
+        CHECK_FALSE(load_draft_vocab_file(dir / "missing.bin", &io).ok());
+
+        const auto p_empty = dir / "empty.bin";
+        const std::vector<uint8_t> empty_bytes;
+        REQUIRE(io.write_all(p_empty, empty_bytes).ok());
+        CHECK_FALSE(load_draft_vocab_file(p_empty, &io).ok());
+
+        const auto p_align = dir / "misaligned.bin";
+        const std::vector<uint8_t> bad_bytes = {1u, 2u, 3u, 4u, 5u};
+        REQUIRE(io.write_all(p_align, bad_bytes).ok());
+        CHECK_FALSE(load_draft_vocab_file(p_align, &io).ok());
+
+        const auto p_neg = dir / "neg.bin";
+        const std::vector<int32_t> neg_ids = {1, -3, 7};
+        std::vector<uint8_t> raw(neg_ids.size() * sizeof(int32_t));
+        std::memcpy(raw.data(), neg_ids.data(), raw.size());
+        REQUIRE(io.write_all(p_neg, raw).ok());
+        CHECK_FALSE(load_draft_vocab_file(p_neg, &io).ok());
+    }
+
+    std::filesystem::remove_all(dir, ec);
 }

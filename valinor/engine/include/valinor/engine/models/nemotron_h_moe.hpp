@@ -1,0 +1,501 @@
+#pragma once
+
+#include "valinor/engine/bench/roofline_profiler.hpp"
+#include "valinor/engine/blocks/attention_block.hpp"
+#include "valinor/engine/blocks/lm_head_block.hpp"
+#include "valinor/engine/blocks/moe_block.hpp"
+#include "valinor/engine/blocks/norm_block.hpp"
+#include "valinor/engine/blocks/recurrent_block.hpp"
+#include "valinor/engine/kv/paged_kv_manager.hpp"
+#include "valinor/engine/kv/radix_prefix_tree.hpp"
+#include "valinor/engine/model_runner.hpp"
+#include "valinor/engine/runtime/graph_cache.hpp"
+#include "valinor/engine/spec/grammar_sampler.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace valinor::engine::models {
+
+// ---------------------------------------------------------------------------
+// NemotronHMoeRunner — Clean-Room Hybrid Mamba-2 + NoPE GQA + ReLU² MoE Runner
+//   Target architecture: "nemotron_h_moe" (Nemotron-Labs-Cascade-3-30B-A3B & 3L slices)
+//   - Composes verified clean-room NormBlock, RecurrentBlock + RecurrentStatePool,
+//     MoeBlock + MoeExpertPointerTable, AttentionBlock + PagedKvManager, LmHeadBlock
+//   - Unified per-expert VRAM + GPU-mapped pinned host overflow (0.000 MiB WDDM spill!)
+//   - Optional sibling moe-cache-ranking*.bin hot-expert VRAM prioritization
+//   - Exact NoPE (RopeMode::None) KV pools allocated ONLY for attention layers
+//   - Static HIP Graph capture for T=1 decode, T=8/16 verify, and B=1..32 decode_batch
+//   - O(1) K-tail speculative commit/rollback on Mamba-2 recurrent states + KV compaction
+//   - Safe hybrid prefix caching & --cache-disk .valkv (Attention KV + VALREC01 states)
+//   - Full arbitrary N-GPU TP support (with BAR1 P2P fused peer-push on TP=2)
+// ---------------------------------------------------------------------------
+class NemotronHMoeRunner final : public IModelRunner {
+public:
+    NemotronHMoeRunner() = default;
+    ~NemotronHMoeRunner() override;
+
+    NemotronHMoeRunner(const NemotronHMoeRunner&)            = delete;
+    NemotronHMoeRunner& operator=(const NemotronHMoeRunner&) = delete;
+
+    [[nodiscard]] core::Status load(const EngineLoadConfig& cfg) override;
+
+    [[nodiscard]] core::Result<StepOutput> prefill(const ForwardRequest& req) override;
+
+    [[nodiscard]] core::Result<PrefillSliceOutput> prefill_slice(const PrefillSliceRequest& req) override;
+
+    [[nodiscard]] core::Result<StepOutput> decode_step(const ForwardRequest& req) override;
+
+    [[nodiscard]] core::Result<BatchDecodeOutput> decode_batch(const BatchDecodeRequest& req) override;
+
+    [[nodiscard]] core::Result<StepOutput> verify_tree(
+        uint32_t seq_id,
+        const DraftTree& tree,
+        const SamplingConfig& sampling,
+        bool capture_taps = false) override;
+
+    [[nodiscard]] core::Result<StepOutput> verify_tree_with_constraints(
+        uint32_t seq_id,
+        const DraftTree& tree,
+        const SamplingConfig& sampling,
+        bool capture_taps,
+        std::span<const uint32_t> grammar_bitmask,
+        std::span<const int32_t> history_tokens) override;
+
+    [[nodiscard]] core::Result<std::vector<float>> get_last_logits_f32() const override;
+
+    [[nodiscard]] core::Result<std::vector<float>> fetch_current_logits_f32(uint32_t T_lm = 1u) override {
+        if (auto st = gather_full_logits_from_ranks(T_lm); !st.ok()) {
+            return st;
+        }
+        return last_logits_f32_;
+    }
+
+    [[nodiscard]] core::Result<SimpleGenerateResult> generate_simple(const SimpleGenerateOptions& opts) override;
+
+    [[nodiscard]] bool is_gpu_runner() const noexcept override { return true; }
+
+    void reset_graphs() noexcept override;
+    void clear_kv() noexcept override;
+    void clear_prefix_cache() noexcept override;
+    void free_seq(uint32_t seq_id) noexcept override;
+    void set_graphs_enabled(bool enabled) noexcept override;
+    void set_kernel_toggles(
+        bool disable_fusion,
+        bool dense_f16,
+        bool wres_fuse,
+        bool moe_shadow_patch) noexcept override;
+
+    // Hybrid KV + VALREC01 snapshot export/import for --cache-ram / --cache-disk.
+    [[nodiscard]] kv::KvCacheFingerprint kv_cache_fingerprint() const override { return kv_fingerprint_; }
+    [[nodiscard]] uint32_t match_vram_prefix_tokens(std::span<const int32_t> tokens) const override;
+    [[nodiscard]] core::Result<kv::KvPrefixSnapshot> export_prefix_kv(
+        uint32_t seq_id,
+        std::span<const int32_t> tokens) override;
+    [[nodiscard]] core::Result<kv::KvPrefixSnapshot> export_prefix_kv_with_swa_floor(
+        uint32_t seq_id,
+        std::span<const int32_t> tokens,
+        uint32_t min_swa_prefix_tokens) override;
+    [[nodiscard]] core::Status import_prefix_kv(
+        const kv::KvPrefixSnapshot& snap,
+        bool pin_in_radix = false) override;
+    [[nodiscard]] core::Status pin_vram_prefix(std::span<const int32_t> tokens) override;
+    [[nodiscard]] core::Status unpin_vram_prefix(std::span<const int32_t> tokens) override;
+
+    [[nodiscard]] const ModelSpec& spec() const noexcept override { return spec_; }
+    [[nodiscard]] RunnerTelemetry  telemetry() const noexcept override;
+    [[nodiscard]] uint32_t         world_size() const noexcept override {
+        return std::max<uint32_t>(1u, static_cast<uint32_t>(ranks_.size()));
+    }
+
+    // Roofline profiler & auto-tune live controls
+    void set_profile_roofline(bool enabled) override;
+    [[nodiscard]] bool                           profile_roofline_enabled() const noexcept override { return roofline_profiler_.is_enabled(); }
+    [[nodiscard]] bench::RooflineProfiler*       roofline_profiler_ptr() noexcept override { return &roofline_profiler_; }
+    void reset_roofline_profile() noexcept override { roofline_profiler_.reset(); }
+    [[nodiscard]] std::optional<bench::RooflineSnapshot> roofline_snapshot() const override {
+        const auto snap = roofline_profiler_.snapshot();
+        if (snap.enabled || snap.total_ms > 0.0) {
+            return snap;
+        }
+        return std::nullopt;
+    }
+
+    void set_gemm_split_k_override(uint32_t split_k) noexcept override;
+    [[nodiscard]] uint32_t gemm_split_k_override() const noexcept override { return gemm_split_k_override_; }
+    void set_tp_q8_prefill_threshold(uint32_t threshold) noexcept override { tp_q8_prefill_threshold_ = threshold; }
+    [[nodiscard]] uint32_t tp_q8_prefill_threshold() const noexcept override { return tp_q8_prefill_threshold_; }
+    [[nodiscard]] uint64_t total_active_weight_bytes() const noexcept override { return total_active_weight_bytes_; }
+    [[nodiscard]] uint64_t layer_weight_bytes() const noexcept override { return layer_weight_bytes_; }
+    [[nodiscard]] uint64_t layer_param_count() const noexcept override { return layer_param_count_; }
+    [[nodiscard]] bool     all_fp8_w_scales_finite() const noexcept override { return all_fp8_w_scales_finite_; }
+    [[nodiscard]] kernels::KvDtype kv_k_dtype() const noexcept override { return load_cfg_.kv_k_dtype; }
+    [[nodiscard]] kernels::KvDtype kv_v_dtype() const noexcept override { return load_cfg_.kv_v_dtype; }
+    [[nodiscard]] double   peak_gddr_bandwidth_gbps() const noexcept override { return roofline_profiler_.peak_gddr_gbps(); }
+    void set_peak_gddr_bandwidth_gbps(double gbps) noexcept override { roofline_profiler_.set_peak_gddr_gbps(gbps); }
+    [[nodiscard]] uint32_t max_parallel_slots() const noexcept override { return max_parallel_slots_; }
+
+    // Speculative decoding, XGrammar & DynamicPool integration
+    void set_drafter(IDrafter* drafter) noexcept override {
+        drafter_ = drafter;
+        clear_pending_taps();
+    }
+    void set_grammar_matcher(spec::GrammarMatcher* grammar) noexcept override { grammar_matcher_ = grammar; }
+    void set_tree_config(const TreeConfig& cfg) noexcept override { tree_cfg_ = cfg; }
+
+    [[nodiscard]] IDrafter*             drafter() const noexcept override { return drafter_; }
+    [[nodiscard]] spec::GrammarMatcher* grammar_matcher() const noexcept override { return grammar_matcher_; }
+    [[nodiscard]] const TreeConfig&     tree_config() const noexcept override { return tree_cfg_; }
+
+    [[nodiscard]] bool can_run_pre_ttft_header_step(uint32_t seq_id) const noexcept override {
+        return has_deferred_drafter_work(seq_id) && !has_pending_header_taps(seq_id);
+    }
+
+    [[nodiscard]] runtime::VramArena*       rank_arena_ptr(uint32_t rank = 0u) noexcept override {
+        return (rank < ranks_.size()) ? &ranks_[rank].arena : nullptr;
+    }
+    [[nodiscard]] const runtime::HipStream* rank_stream_ptr(uint32_t rank = 0u) const noexcept override {
+        return (rank < ranks_.size()) ? &tp_world_.stream(rank) : nullptr;
+    }
+    [[nodiscard]] runtime::TpWorld*         tp_world_ptr() noexcept override { return &tp_world_; }
+    [[nodiscard]] int                       rank_device_id(uint32_t rank) const noexcept override {
+        return (rank < ranks_.size()) ? ranks_[rank].device_id : 0;
+    }
+    [[nodiscard]] kernels::WeightTensor     shared_token_embd_tensor(uint32_t rank = 0u) const noexcept override;
+    [[nodiscard]] kernels::WeightTensor     shared_lm_head_tensor(uint32_t rank = 0u) const noexcept override;
+    [[nodiscard]] uint32_t                  shared_lm_head_vocab_offset(uint32_t rank = 0u) const noexcept override {
+        return (rank < ranks_.size()) ? ranks_[rank].lm_head.config().vocab_offset : 0u;
+    }
+    [[nodiscard]] std::vector<const void*>  tap_buffers_dev(uint32_t rank = 0u) const override;
+    [[nodiscard]] std::vector<const void*>  header_tap_buffers_dev(uint32_t rank = 0u) const override;
+    [[nodiscard]] uint64_t                  prefill_tap_pinned_bytes(uint32_t rank = 0u) const noexcept override {
+        return (rank < ranks_.size() && ranks_[rank].prefill_tap_pinned_.valid())
+                   ? ranks_[rank].prefill_tap_pinned_.size_bytes()
+                   : 0u;
+    }
+
+    [[nodiscard]] core::Status flush_deferred_drafter_work(
+        uint32_t seq_id,
+        bool force_sync = false) override;
+
+    [[nodiscard]] core::Result<StepOutput> speculative_step(
+        uint32_t seq_id,
+        int32_t anchor_token,
+        const SamplingConfig& sampling,
+        std::span<const int32_t> history_tokens = {}) override;
+
+    [[nodiscard]] core::Result<StepOutput> speculative_header_step(
+        uint32_t seq_id,
+        const DraftTree& header_tree,
+        const SamplingConfig& sampling,
+        std::span<const int32_t> history_tokens = {}) override;
+
+private:
+    enum class LayerKind : uint8_t {
+        Mamba2    = 0,
+        Moe       = 1,
+        Attention = 2,
+    };
+
+    struct LayerMeta {
+        LayerKind kind      = LayerKind::Mamba2;
+        uint32_t  sub_index = 0u; // Index in mamba / moe / attn sublayer pool
+    };
+
+    struct RankLayerState {
+        LayerKind                       kind      = LayerKind::Mamba2;
+        uint32_t                        sub_index = 0u;
+        const float*                    pre_norm_w_f32 = nullptr; // blk.<l>.attn_norm.weight
+        blocks::RecurrentBlock          recurrent{};
+        blocks::MoeExpertPointerTable   moe_table{};
+        blocks::MoeBlock                moe{};
+        blocks::AttentionBlock          attn{};
+    };
+
+    struct RankState {
+        uint32_t                           rank      = 0u;
+        int                                device_id = 0;
+        runtime::RankKvHeadAssignment      kv_assign{};
+        blocks::Mamba2TpShard              mamba_shard{};
+        runtime::ShardRange                vocab_shard{};
+        runtime::VramArena                 arena{};
+        kv::KvPoolBuffers                  kv_pools{};
+        blocks::RecurrentStatePool         rec_pool{};
+        runtime::StepParamsBuffer          step_params{};
+        runtime::BatchStepParamsBuffer     batch_step_params{};
+        runtime::GraphCache                graph_cache{};
+
+        // Static weights & pinned host overflow
+        kernels::WeightTensor              W_embd{};
+        const float*                       output_norm_w = nullptr;
+        std::vector<RankLayerState>        layers;
+        blocks::LmHeadBlock                lm_head{};
+        runtime::HipPinnedBuffer           host_moe_pinned_{};
+        uint32_t                           moe_vram_experts = 0u;
+        uint32_t                           moe_host_experts = 0u;
+
+        // ActivationScratch (fixed-address static device pointers)
+        float*                             residual_f32        = nullptr; // [max_batch, H]
+        void*                              h_norm_f16          = nullptr; // [max_batch, H]
+        float*                             sublayer_f32        = nullptr; // [max_batch, H]
+        void*                              local_q8_slab_dev   = nullptr; // Optional TP=2 Q8 prefill staging
+        void*                              sublayer_work_slab  = nullptr; // Aliased max(attn, mamba, moe)
+        size_t                             sublayer_work_bytes = 0u;
+        float*                             logits_f32          = nullptr; // [max_lm_t, vocab_local]
+        void*                              lm_gemm_scratch     = nullptr;
+        size_t                             lm_gemm_scratch_b   = 0u;
+        void*                              vtopk_scratch       = nullptr;
+        size_t                             vtopk_scratch_b     = 0u;
+        uint8_t*                           prefill_x_fp8       = nullptr; // Optional gfx12 fused pre-norm FP8 [max_batch, H]
+        float*                             prefill_sx_tok      = nullptr; // Optional gfx12 fused pre-norm scale [max_batch]
+
+        // Drafter tap buffers
+        std::vector<void*>                 tap_bufs_f16;
+        std::vector<void*>                 header_tap_bufs_f16;
+        runtime::HipPinnedBuffer           prefill_tap_pinned_{};
+        std::vector<void*>                 prefill_tap_bufs_f16;
+
+        // Per-step dynamic metadata buffers + pinned staging
+        int32_t*                           active_tokens_dev  = nullptr;
+        int32_t*                           positions_dev      = nullptr;
+        int32_t*                           tree_parent_dev    = nullptr;
+        float*                             draft_probs_dev    = nullptr;
+        uint32_t*                          tree_mask_dev      = nullptr;
+        uint32_t*                          grammar_mask_dev   = nullptr;
+        int32_t*                           history_tokens_dev = nullptr;
+        int32_t*                           accepted_slots_dev = nullptr;
+        kernels::KvCompactLayerDesc*       kv_compact_descs_dev = nullptr;
+        runtime::BatchSlotSampleMeta*      batch_meta_dev       = nullptr;
+        uint32_t                           max_history_tokens   = 256u;
+        uint32_t                           bitmask_words        = 0u;
+        runtime::HipPinnedBuffer           step_staging_pinned_{};
+        runtime::HipPinnedBuffer           batch_staging_pinned_{};
+        kernels::VTopKRow*                 vtopk_local_dev      = nullptr;
+        runtime::HipPinnedBuffer           vtopk_staging_pinned_{};
+
+        // TP=2 BAR1 P2P buffers
+        float*                             peer_inbox_f32       = nullptr;
+        runtime::HipDeviceBuffer           peer_inbox_buf{};
+        uint64_t*                          peer_signal_dev      = nullptr;
+        runtime::HipDeviceBuffer           peer_signal_buf{};
+        uint32_t*                          local_done_ctr_dev   = nullptr;
+        runtime::HipDeviceBuffer           local_done_ctr_buf{};
+        runtime::HipEvent                  vtopk_ready_event{};
+    };
+
+    // Recurrent slot allocation helpers (maps arbitrary user seq_id <-> RecurrentStatePool slot [0..max_parallel_slots))
+    [[nodiscard]] core::Result<uint32_t> get_or_alloc_rec_slot(uint32_t seq_id);
+    [[nodiscard]] std::optional<uint32_t> find_rec_slot(uint32_t seq_id) const noexcept;
+    [[nodiscard]] core::Status reset_rec_slot_all_ranks(uint32_t rec_slot);
+
+    [[nodiscard]] core::Status execute_cow_copies(std::span<const kv::BlockCopyOp> copies);
+    [[nodiscard]] core::Status execute_forward_batch(
+        uint32_t seq_id,
+        uint32_t rec_slot,
+        std::span<const int32_t> tokens,
+        uint32_t pos_base,
+        uint32_t n_kv_after,
+        std::span<const int32_t> full_bt,
+        std::span<const int32_t> write_slots,
+        std::span<const int32_t> positions,
+        std::span<const int32_t> tree_parents,
+        std::span<const float> draft_probs,
+        std::span<const uint32_t> tree_masks,
+        const SamplingConfig& sampling,
+        bool is_verify,
+        bool capture_taps,
+        std::span<const uint32_t> grammar_bitmask,
+        std::span<const int32_t> history_tokens,
+        uint32_t active_tree_nodes,
+        bool compute_logits,
+        uint32_t forced_lm_rows = 0u,
+        bool capture_header_taps = false,
+        bool use_prefill_pinned_taps = false,
+        uint32_t prefill_tap_row_offset = 0u);
+
+    [[nodiscard]] core::Status record_single_gpu_forward(
+        RankState& rs,
+        runtime::HipStream& stream,
+        uint32_t rec_slot,
+        uint32_t T,
+        uint32_t T_lm,
+        uint32_t pos_base,
+        uint32_t n_kv,
+        uint32_t n_kv_hint,
+        uint32_t fa2_splits_override,
+        bool is_verify,
+        bool compute_logits,
+        bool capture_header_taps,
+        bool use_prefill_pinned_taps,
+        uint32_t prefill_tap_row_offset,
+        const SamplingConfig& sampling,
+        uint32_t active_tree_nodes,
+        uint32_t history_len,
+        bool use_grammar);
+
+    [[nodiscard]] core::Status record_tp2_p2p_rank(
+        uint32_t r,
+        runtime::HipStream& stream,
+        uint32_t rec_slot,
+        uint32_t T,
+        uint32_t T_lm,
+        uint32_t pos_base,
+        uint32_t n_kv,
+        uint32_t n_kv_hint,
+        uint32_t fa2_splits_override,
+        bool is_verify,
+        bool compute_logits,
+        bool capture_header_taps,
+        bool use_prefill_pinned_taps,
+        uint32_t prefill_tap_row_offset,
+        const SamplingConfig& sampling,
+        uint32_t active_tree_nodes,
+        uint32_t history_len,
+        bool use_grammar);
+
+    [[nodiscard]] core::Status record_single_gpu_batched_decode(
+        RankState& rs,
+        runtime::HipStream& stream,
+        uint32_t B,
+        uint32_t max_n_kv_hint,
+        uint32_t fa2_splits_override);
+
+    [[nodiscard]] core::Status record_tp2_p2p_batched_decode_rank(
+        uint32_t r,
+        runtime::HipStream& stream,
+        uint32_t B,
+        uint32_t max_n_kv_hint,
+        uint32_t fa2_splits_override);
+
+    [[nodiscard]] core::Result<StepOutput> verify_tree_with_constraints_impl(
+        uint32_t seq_id,
+        const DraftTree& tree,
+        const SamplingConfig& sampling,
+        bool capture_taps,
+        std::span<const uint32_t> grammar_bitmask,
+        std::span<const int32_t> history_tokens,
+        bool capture_header_taps,
+        bool defer_rec_commit);
+
+    [[nodiscard]] core::Status gather_full_logits_from_ranks(uint32_t T_lm);
+    [[nodiscard]] core::Status compact_kv_tail_all_ranks(
+        uint32_t base_slot,
+        std::span<const int32_t> full_bt,
+        std::span<const int32_t> accepted_slots);
+    [[nodiscard]] core::Status commit_rec_tail_all_ranks(
+        uint32_t rec_slot,
+        std::span<const int32_t> accepted_slots);
+    [[nodiscard]] core::Status snapshot_recurrent_prefix(
+        uint32_t rec_slot,
+        std::span<const int32_t> prefix_tokens);
+    void rebuild_kv_fingerprint();
+    void clear_pending_taps() noexcept;
+
+    [[nodiscard]] bool has_pending_prefill_taps(uint32_t seq_id) const noexcept {
+        return pending_prefill_tap_tokens_ > 0u && pending_prefill_tap_seq_id_ == seq_id;
+    }
+    [[nodiscard]] bool has_pending_header_taps(uint32_t seq_id) const noexcept {
+        return pending_header_tap_count_ > 0u && pending_header_tap_seq_id_ == seq_id;
+    }
+    [[nodiscard]] bool has_deferred_drafter_work(uint32_t seq_id) const noexcept {
+        return has_pending_prefill_taps(seq_id) || pending_drafter_restore_;
+    }
+
+    // Model & runtime state
+    bool                                        loaded_                  = false;
+    EngineLoadConfig                            load_cfg_{};
+    ModelSpec                                   spec_{};
+    kernels::Mamba2Config                       global_mamba_cfg_{};
+    uint32_t                                    n_mamba_layers_          = 0u;
+    uint32_t                                    n_attn_layers_           = 0u;
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    uint32_t                                    n_moe_layers_            = 0u;
+    uint32_t                                    n_experts_               = 0u;
+    uint32_t                                    expert_used_count_       = 0u;
+    uint32_t                                    expert_ffn_              = 0u;
+    uint32_t                                    shared_ffn_              = 0u;
+    bool                                        expert_weights_norm_     = true;
+    float                                       expert_weights_scale_    = 2.5f;
+    std::vector<LayerMeta>                      layer_metas_;
+    runtime::HipPinnedBuffer                    host_embd_pinned_{};
+#endif
+    std::string                                 model_fingerprint_;
+    kv::KvCacheFingerprint                      kv_fingerprint_{};
+    runtime::TpWorld                            tp_world_{};
+    std::vector<RankState>                      ranks_;
+    kv::PagedKvManager                          kv_mgr_{};
+    kv::RadixPrefixTree                         prefix_tree_{};
+    std::unordered_map<uint32_t, uint32_t>      seq_to_rec_slot_;
+    std::unordered_map<std::string, std::vector<std::vector<uint8_t>>> recurrent_prefix_cache_;
+    std::unordered_map<uint32_t, std::vector<int32_t>> seq_tokens_;
+
+    // Shared coherent mailboxes & TP VTopK merge buffers
+    runtime::CoherentMailboxBuffer              mailbox_{};
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    runtime::BatchDecodeMailboxBuffer           batch_mailbox_{};
+    kernels::VTopKRow*                          merged_vtopk_dev_        = nullptr;
+    const kernels::VTopKRow**                   rank_vtopk_ptrs_dev_     = nullptr;
+    runtime::HipPinnedBuffer                    rank_vtopk_ptrs_pinned_{};
+#endif
+
+    // Speculative / Grammar / Profiling hooks
+    IDrafter*                                   drafter_                 = nullptr;
+    spec::GrammarMatcher*                       grammar_matcher_         = nullptr;
+    TreeConfig                                  tree_cfg_{};
+    std::unordered_map<uint32_t, uint32_t>      tap_layer_to_slot_;
+    uint32_t                                    max_tap_tokens_          = 16u;
+    uint32_t                                    pending_prefill_tap_tokens_ = 0u;
+    uint32_t                                    pending_prefill_tap_seq_id_ = 0u;
+    uint32_t                                    pending_header_tap_count_   = 0u;
+    uint32_t                                    pending_header_tap_seq_id_  = 0u;
+    bool                                        pending_drafter_restore_    = false;
+    bool                                        pending_prefill_taps_in_pinned_ = false;
+    std::vector<uint32_t>                       grammar_mask_scratch_;
+    std::vector<float>                          last_logits_f32_;
+
+    // Runtime configuration & counters
+    uint32_t                                    max_batch_               = 512u;
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    uint32_t                                    max_lm_t_                = 16u;
+#endif
+    uint32_t                                    max_parallel_slots_      = 1u;
+    uint32_t                                    gemm_split_k_override_   = 0u;
+    uint32_t                                    tp_q8_prefill_threshold_ = 64u;
+    bool                                        graphs_enabled_          = true;
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    bool                                        tp_p2p_active_           = false;
+#endif
+    bool                                        all_fp8_w_scales_finite_ = true;
+    uint64_t                                    layer_weight_bytes_      = 0u;
+    uint64_t                                    total_active_weight_bytes_ = 0u;
+    uint64_t                                    layer_param_count_       = 0u;
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    std::atomic<uint64_t>                       step_seq_{0u};
+#endif
+
+    // Telemetry counters
+    uint64_t                                    prefill_tokens_total_      = 0u;
+    uint64_t                                    decode_steps_total_        = 0u;
+    uint64_t                                    batched_decode_steps_total_ = 0u;
+    uint64_t                                    prefix_reused_tokens_total_ = 0u;
+    uint64_t                                    spec_steps_                 = 0u;
+    uint64_t                                    spec_accepted_tokens_       = 0u;
+    uint64_t                                    spec_drafted_tokens_        = 0u;
+    uint64_t                                    spec_accepted_draft_tokens_ = 0u;
+    uint64_t                                    spec_spine_accepts_         = 0u;
+    uint64_t                                    spec_side_branch_accepts_   = 0u;
+    uint64_t                                    kv_compact_launches_        = 0u;
+    uint64_t                                    prefill_taps_skipped_chunks_ = 0u;
+    uint64_t                                    ubatch_fit_invocations_     = 0u;
+    uint32_t                                    last_prefill_nkv_bucket_    = 0u;
+    uint32_t                                    last_prefill_fitted_ubatch_ = 0u;
+    uint64_t                                    spec_prefill_evict_cycles_  = 0u;
+    uint64_t                                    hot_loop_violations_        = 0u;
+    bench::RooflineProfiler                     roofline_profiler_{};
+};
+
+} // namespace valinor::engine::models

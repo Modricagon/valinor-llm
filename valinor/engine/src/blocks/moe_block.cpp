@@ -514,9 +514,11 @@ core::Status MoeBlock::forward_local(
         {
             bench::RooflineProfiler::ScopedGpuPhase prof(
                 profiler, stream, bench::Phase::Gemm, weights_.shared_down.total_bytes());
+            // Shared-expert hidden activation is squared-ReLU (ReLU^2) with extreme intra-row dynamic range;
+            // keep full FP16 activations on gfx12 (avoid single-scale FP8 E4M3 quantization underflow).
             if (auto st = kernels::gemm_f16_in_f32_out(
                     stream, weights_.shared_down, sh_hid_f16, out_partial_f32,
-                    T, sh_gemm, sh_gemm_b, false, split_k_override); !st.ok()) {
+                    T, sh_gemm, sh_gemm_b, false, split_k_override, /*allow_gfx12_fp8=*/false); !st.ok()) {
                 return st;
             }
         }

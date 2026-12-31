@@ -1086,3 +1086,206 @@ TEST_CASE("WP-H1 Matrix 4: Regression Guards for Tight-RAM DenseHostStream, Tigh
         }
     }
 }
+
+TEST_CASE("WP 2.2B Nemotron-H / Cascade-3 Autopilot Matrix: Win11 16 GiB Overflow, Linux 20 GiB ALL_VRAM, 2x TP & Rescue") {
+    auto make_c3 = [](uint64_t dense_mib, uint64_t moe_mib, uint64_t emb_mib, GgufQuantType q, uint64_t hash) {
+        GgufModelSummary m{};
+        m.architecture                     = "nemotron_h_moe";
+        m.block_count                      = 52u;
+        m.n_attn_layers                    = 6u;
+        m.n_moe_layers                     = 23u;
+        m.n_mamba_layers                   = 23u;
+        m.embedding_length                 = 2688u;
+        m.feed_forward_length              = 3712u;
+        m.expert_feed_forward_length       = 1856u;
+        m.expert_shared_feed_forward_length = 3712u;
+        m.head_count                       = 32u;
+        m.head_count_kv                    = 2u;
+        m.key_length                       = 128u;
+        m.value_length                     = 128u;
+        m.vocab_size                       = 131072u;
+        m.expert_count                     = 128u;
+        m.expert_used_count                = 6u;
+        m.ssm_conv_kernel                  = 4u;
+        m.ssm_state_size                   = 128u;
+        m.ssm_group_count                  = 8u;
+        m.ssm_inner_size                   = 4096u;
+        m.ssm_time_step_rank               = 64u;
+        m.context_length                   = 262144u;
+        m.dense_bytes                      = dense_mib * kMiB;
+        m.embed_bytes                      = emb_mib * kMiB;
+        m.moe_expert_bytes                 = moe_mib * kMiB;
+        m.total_tensor_bytes               = m.dense_bytes + m.moe_expert_bytes;
+        m.dominant_weight_quant            = q;
+        m.header_hash                      = hash;
+        return m;
+    };
+
+    const GgufModelSummary c3_q3_m    = make_c3(3053u, 13189u, 357u, GgufQuantType::Q3_K,   0xC301ULL);
+    const GgufModelSummary c3_iq4_nl  = make_c3(2257u, 15758u, 295u, GgufQuantType::IQ4_NL, 0xC302ULL);
+    const GgufModelSummary c3_q4_k_m  = make_c3(4219u, 17509u, 672u, GgufQuantType::Q4_K,   0xC303ULL);
+    const GgufModelSummary c3_q8_0    = make_c3(6000u, 28000u, 960u, GgufQuantType::Q8_0,   0xC304ULL);
+
+    GgufModelSummary c3_dflash{};
+    c3_dflash.architecture            = "dflash";
+    c3_dflash.draft_kind              = DraftKind::DSpine; // causal=true DFlash2
+    c3_dflash.block_count             = 5u;
+    c3_dflash.embedding_length        = 2688u;
+    c3_dflash.total_tensor_bytes      = 284ULL * kMiB;
+    c3_dflash.selector_codebook_bytes = 36ULL * kMiB;
+    c3_dflash.dflash_fc_bytes         = 19ULL * kMiB;
+    c3_dflash.header_hash             = 0xC3DFULL;
+
+    // 1. Windows 11 16 GiB RX 9070 XT (15,419 MiB DXGI budget, 64 GiB RAM):
+    //    All 3 real Cascade-3 quants (Q3_M, IQ4_NL_M, Q4_K_M) +/- DFlash2-Q4_0 fit with 0.000 MiB WDDM spill
+    //    and non-zero VRAM resident MoE expert budget!
+    for (const auto& [label, model] : std::vector<std::pair<const char*, GgufModelSummary>>{
+             {"Q3_M", c3_q3_m}, {"IQ4_NL_M", c3_iq4_nl}, {"Q4_K_M", c3_q4_k_m}}) {
+        for (bool with_draft : {false, true}) {
+            AutopilotInput in{};
+            in.hw = make_hw(true, 16u, 64u * 1024u, 48u * 1024u, {
+                make_gpu(0, 120001u, 16191u, 2u, 15419u),
+            });
+            in.model = model;
+            if (with_draft) in.drafter = c3_dflash;
+
+            const auto p = plan_autopilot(in);
+            REQUIRE(p.supported);
+            check_four_invariants(in, p, std::string("win16-c3-") + label + (with_draft ? "-dflash" : ""));
+            CHECK(p.planned_total_vram_mib <= 15419u);
+            CHECK(p.moe_vram_expert_budget_mib > 0u);
+            CHECK(p.planned_total_vram_mib <= p.planned_vram_budget_mib);
+
+            const auto json_str = format_autopilot_plan_json(p);
+            const auto j = nlohmann::json::parse(json_str);
+            CHECK(j.contains("moe_vram_expert_budget_mib"));
+            CHECK(j["moe_vram_expert_budget_mib"].get<uint64_t>() == p.moe_vram_expert_budget_mib);
+            const auto txt = format_autopilot_plan_text(p);
+            CHECK(txt.find("moe_vram_expert") != std::string::npos);
+        }
+    }
+
+    // 2. Linux 1x 20 GiB RX 7900 XT (ALL_VRAM on Q3_M & IQ4_NL_M!)
+    {
+        for (const auto& [label, model] : std::vector<std::pair<const char*, GgufModelSummary>>{
+                 {"Q3_M", c3_q3_m}, {"IQ4_NL_M", c3_iq4_nl}}) {
+            AutopilotInput in{};
+            in.hw = make_hw(false, 16u, 128u * 1024u, 100u * 1024u, {
+                make_gpu(0, 110000u, 20464u, 29u),
+            });
+            in.model   = model;
+            in.drafter = c3_dflash;
+            const auto p = plan_autopilot(in);
+            REQUIRE(p.supported);
+            check_four_invariants(in, p, std::string("lin20-1x-c3-") + label);
+            CHECK(p.host_arena_mode == HostArenaMode::AllVram);
+            CHECK(p.moe_vram_expert_budget_mib > 0u);
+        }
+    }
+
+    // 3. Linux 2x 20 GiB RX 7900 XT TP=2: 100% ALL_VRAM on Q3_M, IQ4_NL_M, Q4_K_M; safe overflow on Q8_0!
+    {
+        for (const auto& [label, model, expect_all_vram] : std::vector<std::tuple<const char*, GgufModelSummary, bool>>{
+                 {"Q3_M", c3_q3_m, true},
+                 {"IQ4_NL_M", c3_iq4_nl, true},
+                 {"Q4_K_M", c3_q4_k_m, true},
+                 {"Q8_0", c3_q8_0, false}}) {
+            AutopilotInput in{};
+            in.hw = make_hw(false, 16u, 128u * 1024u, 100u * 1024u, {
+                make_gpu(0, 110000u, 20464u, 29u),
+                make_gpu(1, 110000u, 20464u, 29u),
+            });
+            in.model   = model;
+            in.drafter = c3_dflash;
+            const auto p = plan_autopilot(in);
+            REQUIRE(p.supported);
+            CHECK(p.world_size == 2);
+            check_four_invariants(in, p, std::string("lin20-2x-c3-") + label);
+            if (expect_all_vram) {
+                CHECK(p.host_arena_mode == HostArenaMode::AllVram);
+            }
+            CHECK(p.moe_vram_expert_budget_mib > 0u);
+        }
+    }
+
+    // 4. Tight 8 GiB GPU + Cascade-3 Q4_K_M / high dense footprint -> exercises host_embed rescue & fallback step-down!
+    {
+        AutopilotInput in{};
+        in.hw = make_hw(true, 16u, 64u * 1024u, 48u * 1024u, {
+            make_gpu(0, 120000u, 8192u, 256u, 7400u),
+        });
+        in.model   = make_c3(4700u, 14000u, 1200u, GgufQuantType::Q4_K, 0xC309ULL);
+        in.drafter = c3_dflash;
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        check_four_invariants(in, p, "win8g-c3-host-embed-rescue");
+        CHECK(p.planned_total_vram_mib <= 7400u);
+    }
+
+    // 5. Strix Halo 64 GiB UMA + Cascade-3 IQ4_NL_M + DFlash2
+    {
+        AutopilotInput in{};
+        in.hw = make_hw(false, 16u, 64u * 1024u, 52u * 1024u, {
+            make_gpu(0, 110501u, 49152u, 512u),
+        });
+        in.model   = c3_iq4_nl;
+        in.drafter = c3_dflash;
+        const auto p = plan_autopilot(in);
+        REQUIRE(p.supported);
+        CHECK(p.is_unified_apu);
+        check_four_invariants(in, p, "strix-halo-64g-c3");
+    }
+
+    // 6. Sparse-metadata nemotron_h_moe defaults (block_count/n_attn/n_mamba/ssm/head fields zero) +
+    //    explicit --host-embed override + ultra-tight VRAM auto-host-embed rescue & zero-budget fallback.
+    {
+        GgufModelSummary minimal_c3{};
+        minimal_c3.architecture     = "nemotron_h_moe";
+        minimal_c3.expert_count     = 128u;
+        minimal_c3.dense_bytes      = 3200ULL * kMiB;
+        minimal_c3.embed_bytes      = 400ULL * kMiB;
+        minimal_c3.moe_expert_bytes = 14000ULL * kMiB;
+        minimal_c3.total_tensor_bytes = minimal_c3.dense_bytes + minimal_c3.moe_expert_bytes;
+        minimal_c3.dominant_weight_quant = GgufQuantType::IQ4_NL;
+        minimal_c3.header_hash      = 0xC310ULL;
+
+        AutopilotInput in{};
+        in.hw = make_hw(false, 16u, 64u * 1024u, 48u * 1024u, {
+            make_gpu(0, 120000u, 16384u, 256u, 15000u),
+        });
+        in.model = minimal_c3;
+        in.overrides.host_embed     = true;
+        in.overrides.src_host_embed = SettingSource::Cli;
+        in.overrides.parallel_slots = 4;
+        in.overrides.src_parallel   = SettingSource::Cli;
+        in.overrides.kv_host_sparse = true;
+        in.overrides.src_host_sparse = SettingSource::Cli;
+        const auto p_min = plan_autopilot(in);
+        REQUIRE(p_min.supported);
+        CHECK(p_min.host_embed);
+        CHECK(p_min.moe_vram_expert_budget_mib > 0u);
+        check_four_invariants(in, p_min, "lin16g-c3-minimal-defaults");
+
+        // Auto host_embed rescue on tight 8 GiB VRAM when dense+KV+scratch+safety > cap_0
+        AutopilotInput in_tight{};
+        in_tight.hw = make_hw(true, 16u, 64u * 1024u, 48u * 1024u, {
+            make_gpu(0, 120000u, 8192u, 256u, 7400u),
+        });
+        in_tight.model   = make_c3(4700u, 14000u, 1500u, GgufQuantType::Q4_K, 0xC311ULL);
+        in_tight.drafter = c3_dflash;
+        in_tight.overrides.n_ctx          = 262144;
+        in_tight.overrides.src_ctx        = SettingSource::Cli;
+        in_tight.overrides.parallel_slots = 14;
+        in_tight.overrides.src_parallel   = SettingSource::Cli;
+        const auto p_tight = plan_autopilot(in_tight);
+        REQUIRE(p_tight.supported);
+        CHECK(p_tight.host_embed);
+        CHECK(p_tight.planned_total_vram_mib <= 7400u);
+
+        // User forbids host_embed on ultra-tight 8 GiB -> budget gracefully clamps to 0 MiB VRAM experts
+        in_tight.overrides.host_embed     = false;
+        in_tight.overrides.src_host_embed = SettingSource::Cli;
+        const auto p_zero = plan_autopilot(in_tight);
+        CHECK(p_zero.moe_vram_expert_budget_mib == 0u);
+    }
+}

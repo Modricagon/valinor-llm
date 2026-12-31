@@ -10,7 +10,7 @@
 #include "valinor/engine/kernels/kv_layout.hpp"
 #include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/model_runner.hpp"
-#include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
 #include "valinor/engine/spec/dflash2_drafter.hpp"
 #include "valinor/engine/spec/suffix_drafter.hpp"
@@ -237,6 +237,7 @@ struct ServerCliOptions {
     std::optional<bool>   suffix_draft_override;
     std::optional<uint32_t> suffix_depth_override;
     std::optional<uint32_t> spec_draft_n_max;
+    std::filesystem::path   spec_draft_vocab_path;
     std::string           reasoning             = "auto";
     std::string           reasoning_preserve    = "auto";
     std::string           reasoning_effort      = "high";
@@ -721,6 +722,10 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
                 return false;
             }
             opts.spec_draft_n_max = parsed;
+        } else if (arg == "--spec-draft-vocab") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.spec_draft_vocab_path = std::filesystem::path(*v);
         } else if (arg == "--reasoning") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -1641,6 +1646,10 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     lcfg.tp_q8_prefill_threshold   = resolved_tp_q8_threshold;
     lcfg.gfx12_native_wmma         = resolved_gfx12_native_wmma;
     lcfg.gfx12_tiled_act           = resolved_gfx12_tiled_act;
+    if (active_plan.has_value() && active_plan->moe_vram_expert_budget_mib > 0u) {
+        lcfg.moe_vram_expert_budget_bytes =
+            active_plan->moe_vram_expert_budget_mib * 1024ull * 1024ull;
+    }
     lcfg.loop_adapter_path         = loop_adapter_path;
     lcfg.loop_start_override       = spec.loop_start;
     lcfg.loop_end_override         = spec.loop_end;
@@ -2002,12 +2011,12 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     std::unique_ptr<engine::IDrafter> active_drafter;
     std::shared_ptr<DrafterAuxOwners> aux_owners;
 
-    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner.get())) {
+    if (runner->is_gpu_runner()) {
         if (resolved_split_k > 0u) {
-            muse->set_gemm_split_k_override(resolved_split_k);
+            runner->set_gemm_split_k_override(resolved_split_k);
         }
         if (base_opts.profile_roofline) {
-            muse->set_profile_roofline(true);
+            runner->set_profile_roofline(true);
         }
         std::unique_ptr<engine::spec::DFlash2Drafter> dflash_owner;
         std::unique_ptr<engine::spec::SuffixDrafter>  suffix_owner;
@@ -2016,33 +2025,46 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             engine::spec::DFlash2LoadConfig dcfg{};
             dcfg.draft_path                = draft_path;
             dcfg.device_id                 = rank0_device_id;
-            dcfg.vram_arena                = &muse->rank_arena(0u);
-            dcfg.shared_token_embd         = muse->shared_token_embd(0u);
-            dcfg.shared_lm_head            = muse->shared_lm_head(0u);
-            if (muse->world_size() >= 2u) {
-                dcfg.tp_lm_head_ranks.reserve(muse->world_size());
-                dcfg.tp_ranks.reserve(muse->world_size());
-                for (uint32_t r = 0u; r < muse->world_size(); ++r) {
+            dcfg.vram_arena                = runner->rank_arena_ptr(0u);
+            dcfg.shared_token_embd         = runner->shared_token_embd_tensor(0u);
+            dcfg.shared_lm_head            = runner->shared_lm_head_tensor(0u);
+            if (!base_opts.spec_draft_vocab_path.empty()) {
+                auto dv_res = engine::spec::load_draft_vocab_file(base_opts.spec_draft_vocab_path);
+                if (!dv_res.ok()) {
+                    (void)core::log_diag_error(
+                        "server",
+                        "drafter",
+                        "Failed loading --spec-draft-vocab file",
+                        "path=" + base_opts.spec_draft_vocab_path.string() + " error=" + dv_res.status().to_string(),
+                        "Verify --spec-draft-vocab points to a valid binary int32 token ID table.");
+                    return dv_res.status();
+                }
+                dcfg.draft_to_target_vocab = std::move(dv_res.value());
+            }
+            if (runner->world_size() >= 2u) {
+                dcfg.tp_lm_head_ranks.reserve(runner->world_size());
+                dcfg.tp_ranks.reserve(runner->world_size());
+                for (uint32_t r = 0u; r < runner->world_size(); ++r) {
                     engine::spec::DFlash2TpLmHeadRank tr{};
-                    tr.device_id    = muse->rank_device_id(r);
-                    tr.W_lm_head    = muse->shared_lm_head(r);
-                    tr.vocab_offset = muse->shared_lm_head_vocab_offset(r);
-                    tr.stream       = &muse->rank_stream(r);
+                    tr.device_id    = runner->rank_device_id(r);
+                    tr.W_lm_head    = runner->shared_lm_head_tensor(r);
+                    tr.vocab_offset = runner->shared_lm_head_vocab_offset(r);
+                    tr.stream       = runner->rank_stream_ptr(r);
                     dcfg.tp_lm_head_ranks.push_back(tr);
 
                     engine::spec::DFlash2TpRankConfig rk{};
                     rk.rank                = r;
-                    rk.device_id           = muse->rank_device_id(r);
-                    rk.vram_arena          = &muse->rank_arena(r);
-                    rk.shared_token_embd   = muse->shared_token_embd(r);
-                    rk.shared_lm_head      = muse->shared_lm_head(r);
-                    rk.vocab_offset        = muse->shared_lm_head_vocab_offset(r);
-                    rk.stream              = &muse->rank_stream(r);
-                    rk.tap_bufs_dev        = muse->tap_buffers_dev(r);
-                    rk.header_tap_bufs_dev = muse->header_tap_buffers_dev(r);
+                    rk.device_id           = runner->rank_device_id(r);
+                    rk.vram_arena          = runner->rank_arena_ptr(r);
+                    rk.shared_token_embd   = runner->shared_token_embd_tensor(r);
+                    rk.shared_lm_head      = runner->shared_lm_head_tensor(r);
+                    rk.vocab_offset        = runner->shared_lm_head_vocab_offset(r);
+                    rk.stream              = runner->rank_stream_ptr(r);
+                    rk.tap_bufs_dev        = runner->tap_buffers_dev(r);
+                    rk.header_tap_bufs_dev = runner->header_tap_buffers_dev(r);
                     dcfg.tp_ranks.push_back(std::move(rk));
                 }
-                dcfg.tp_world      = &muse->tp_world();
+                dcfg.tp_world      = runner->tp_world_ptr();
                 dcfg.tp_shard_body = use_tp_draft_shard;
             }
             dcfg.lm_logit_scale            = 1.0f;
@@ -2051,9 +2073,9 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
             dcfg.enable_graphs             = !base_opts.no_graphs;
             dcfg.host_fc_weight            = eff_host_drafter_fc;
             dcfg.max_ingest_tokens         = draft_max_ingest;
-            if (eff_host_drafter_fc && muse->decode_staging_slab_dev(0u) != nullptr) {
-                dcfg.fc_stage_vram_ptr   = muse->decode_staging_slab_dev(0u);
-                dcfg.fc_stage_vram_bytes = muse->decode_staging_slab_bytes(0u);
+            if (eff_host_drafter_fc && runner->decode_staging_slab_dev(0u) != nullptr) {
+                dcfg.fc_stage_vram_ptr   = runner->decode_staging_slab_dev(0u);
+                dcfg.fc_stage_vram_bytes = runner->decode_staging_slab_bytes(0u);
             }
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP && !defined(_WIN32)
             // Promote selector codebooks (~395 MiB) into VRAM ONLY when the target fits natively
@@ -2078,8 +2100,8 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
                     "Verify the drafter GGUF matches the target model and VRAM budget, or omit -md.");
                 return st;
             }
-            if (lcfg.host_embed || lcfg.overflow_ffn_layers > 0u) {
-                const auto& vt = muse->rank_arena(0u).telemetry();
+            if ((lcfg.host_embed || lcfg.overflow_ffn_layers > 0u) && runner->rank_arena_ptr(0u) != nullptr) {
+                const auto& vt = runner->rank_arena_ptr(0u)->telemetry();
                 const auto  ds = df->stats();
                 const double m = 1.0 / (1024.0 * 1024.0);
                 std::cerr << "[valinor-server] DENSE_HOST_STREAM: K=" << lcfg.overflow_ffn_layers
@@ -2123,8 +2145,9 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         // Eager vision GPU lease (only when --no-mmproj-lazy-gpu fits VRAM) runs AFTER drafter loads
         // so DFlash2 always claims its DynamicPool first without load-order contention.
         if (vision_encoder && !resolved_lazy_effective && base_opts.mmproj_offload &&
-            muse->world_size() >= 1u && muse->rank_arena(0u).device_id() >= 0) {
-            if (auto lst = vision_encoder->acquire_gpu_lease(muse->rank_arena(0u)); !lst.ok()) {
+            runner->world_size() >= 1u && runner->rank_arena_ptr(0u) != nullptr &&
+            runner->rank_arena_ptr(0u)->device_id() >= 0) {
+            if (auto lst = vision_encoder->acquire_gpu_lease(*runner->rank_arena_ptr(0u)); !lst.ok()) {
                 (void)core::log_diag_warn(
                     "server",
                     "vision",

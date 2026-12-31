@@ -405,7 +405,8 @@ core::Status gemm_f16_in_f32_out(
     void* scratch,
     size_t scratch_bytes,
     bool accumulate,
-    uint32_t split_k_override) {
+    uint32_t split_k_override,
+    bool allow_gfx12_fp8) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     uint32_t split_k = 1u;
     if (auto st = validate_single_gemm_args(
@@ -420,7 +421,7 @@ core::Status gemm_f16_in_f32_out(
     if (ops == nullptr || ops->gemm_f32 == nullptr) {
         return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_f16_in_f32_out: quant not compiled");
     }
-    if (split_k == 1u && scratch != nullptr && ops->gemm_f32_gfx12_fp8 != nullptr &&
+    if (allow_gfx12_fp8 && split_k == 1u && scratch != nullptr && ops->gemm_f32_gfx12_fp8 != nullptr &&
         can_use_gfx12_native_prefill(
             W.quant, W.rows, W.cols, T, scratch_bytes,
             is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
@@ -441,7 +442,7 @@ core::Status gemm_f16_in_f32_out(
     return core::Status::Ok();
 #else
     (void)stream; (void)W; (void)x_f16; (void)y_f32; (void)T;
-    (void)scratch; (void)scratch_bytes; (void)accumulate; (void)split_k_override;
+    (void)scratch; (void)scratch_bytes; (void)accumulate; (void)split_k_override; (void)allow_gfx12_fp8;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_f16_in_f32_out requires VALINOR_ENABLE_HIP=ON");
 #endif
 }
@@ -710,7 +711,8 @@ core::Status gemm_f16_in_f16_out(
     void* scratch,
     size_t scratch_bytes,
     bool accumulate,
-    uint32_t split_k_override) {
+    uint32_t split_k_override,
+    bool allow_gfx12_fp8) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     uint32_t split_k = 1u;
     if (auto st = validate_single_gemm_args(
@@ -725,7 +727,7 @@ core::Status gemm_f16_in_f16_out(
     if (ops == nullptr || ops->gemm_f16 == nullptr) {
         return core::Status::Error(core::ErrorCode::UnsupportedFormat, "gemm_f16_in_f16_out: quant not compiled");
     }
-    if (split_k == 1u && scratch != nullptr && ops->gemm_f16_gfx12_fp8 != nullptr &&
+    if (allow_gfx12_fp8 && split_k == 1u && scratch != nullptr && ops->gemm_f16_gfx12_fp8 != nullptr &&
         can_use_gfx12_native_prefill(
             W.quant, W.rows, W.cols, T, scratch_bytes,
             is_gfx12_native_wmma_enabled(), is_device_gfx12(stream.device_id()))) {
@@ -746,7 +748,7 @@ core::Status gemm_f16_in_f16_out(
     return core::Status::Ok();
 #else
     (void)stream; (void)W; (void)x_f16; (void)y_f16; (void)T;
-    (void)scratch; (void)scratch_bytes; (void)accumulate; (void)split_k_override;
+    (void)scratch; (void)scratch_bytes; (void)accumulate; (void)split_k_override; (void)allow_gfx12_fp8;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "gemm_f16_in_f16_out requires VALINOR_ENABLE_HIP=ON");
 #endif
 }

@@ -991,19 +991,49 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
         }
         return false;
     };
+    auto read_u32_or_array_max = [&](std::string_view key, uint32_t& out, bool& was_array, uint32_t& nonzero_cnt) {
+        was_array   = false;
+        nonzero_cnt = 0u;
+        if (const auto* v = model.find_kv(key)) {
+            if (auto u = v->as_uint(); u.has_value()) {
+                out = static_cast<uint32_t>(std::min<uint64_t>(*u, std::numeric_limits<uint32_t>::max()));
+                return true;
+            }
+            if (const auto* arr = v->as_array(); arr != nullptr && !arr->elements.empty()) {
+                was_array = true;
+                uint32_t max_v = 0u;
+                for (const auto& elem : arr->elements) {
+                    if (auto u = elem.as_uint(); u.has_value() && *u > 0u) {
+                        const uint32_t val =
+                            static_cast<uint32_t>(std::min<uint64_t>(*u, std::numeric_limits<uint32_t>::max()));
+                        max_v = std::max(max_v, val);
+                        ++nonzero_cnt;
+                    }
+                }
+                out = max_v;
+                return true;
+            }
+        }
+        return false;
+    };
 
     read_str("general.architecture", s.architecture);
     read_str("general.name", s.model_name);
     read_str("general.type", s.general_type);
     read_u32("general.file_type", s.file_type);
 
+    bool     ffn_was_array     = false;
+    uint32_t ffn_array_nonzero = 0u;
+    bool     kv_was_array      = false;
+    uint32_t kv_array_nonzero  = 0u;
+
     if (!s.architecture.empty()) {
         const std::string p = s.architecture + ".";
         read_u32(p + "block_count", s.block_count);
         read_u32(p + "embedding_length", s.embedding_length);
-        read_u32(p + "feed_forward_length", s.feed_forward_length);
+        read_u32_or_array_max(p + "feed_forward_length", s.feed_forward_length, ffn_was_array, ffn_array_nonzero);
         read_u32(p + "attention.head_count", s.head_count);
-        if (!read_u32(p + "attention.head_count_kv", s.head_count_kv)) {
+        if (!read_u32_or_array_max(p + "attention.head_count_kv", s.head_count_kv, kv_was_array, kv_array_nonzero)) {
             s.head_count_kv = s.head_count;
         }
         read_u32(p + "attention.key_length", s.key_length);
@@ -1012,6 +1042,15 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
         read_u32(p + "vocab_size", s.vocab_size);
         read_u32(p + "expert_count", s.expert_count);
         read_u32(p + "expert_used_count", s.expert_used_count);
+        read_u32(p + "expert_feed_forward_length", s.expert_feed_forward_length);
+        read_u32(p + "expert_shared_feed_forward_length", s.expert_shared_feed_forward_length);
+        read_bool(p + "expert_weights_norm", s.expert_weights_norm);
+        read_f64(p + "expert_weights_scale", s.expert_weights_scale);
+        read_u32(p + "ssm.conv_kernel", s.ssm_conv_kernel);
+        read_u32(p + "ssm.state_size", s.ssm_state_size);
+        read_u32(p + "ssm.group_count", s.ssm_group_count);
+        read_u32(p + "ssm.inner_size", s.ssm_inner_size);
+        read_u32(p + "ssm.time_step_rank", s.ssm_time_step_rank);
 
         read_u32(p + "attention.sliding_window", s.sliding_window);
         read_f64(p + "rope.freq_base", s.rope_freq_base);
@@ -1164,6 +1203,9 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
 
     // Tensor accounting & quant histogram
     std::set<GgufQuantType> dropped_set;
+    std::set<uint32_t>      attn_layer_set;
+    std::set<uint32_t>      moe_layer_set;
+    std::set<uint32_t>      mamba_layer_set;
     uint64_t best_weight_bytes = 0;
 
     for (const auto& t : model.tensors) {
@@ -1176,6 +1218,34 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
             dropped_set.insert(t.quant_type);
         } else if (qi.support == QuantSupportClass::Unknown) {
             s.has_unknown_quant = true;
+        }
+
+        // Per-layer sublayer classification from tensor names ("blk.<L>.<suffix>").
+        if (t.name.rfind("blk.", 0u) == 0u) {
+            const size_t dot2 = t.name.find('.', 4u);
+            if (dot2 != std::string::npos && dot2 > 4u) {
+                uint32_t layer_idx = 0u;
+                bool     digits_ok = true;
+                for (size_t i = 4u; i < dot2; ++i) {
+                    const char c = t.name[i];
+                    if (c < '0' || c > '9') {
+                        digits_ok = false;
+                        break;
+                    }
+                    layer_idx = layer_idx * 10u + static_cast<uint32_t>(c - '0');
+                }
+                if (digits_ok) {
+                    const std::string_view suffix(t.name.data() + dot2 + 1u, t.name.size() - (dot2 + 1u));
+                    if (suffix.rfind("attn_q", 0u) == 0u) {
+                        attn_layer_set.insert(layer_idx);
+                    } else if (suffix.rfind("ssm_in", 0u) == 0u) {
+                        mamba_layer_set.insert(layer_idx);
+                    } else if (suffix.rfind("ffn_gate_inp", 0u) == 0u ||
+                               suffix.rfind("ffn_up_exps", 0u) == 0u) {
+                        moe_layer_set.insert(layer_idx);
+                    }
+                }
+            }
         }
 
         // Infer vocab size from token_embd.weight or output.weight if KV omitted it.
@@ -1205,6 +1275,20 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
                 s.q4k_dense_bytes += t.byte_size;
             }
         }
+    }
+
+    if (!attn_layer_set.empty() || !moe_layer_set.empty() || !mamba_layer_set.empty()) {
+        s.n_attn_layers  = static_cast<uint32_t>(attn_layer_set.size());
+        s.n_moe_layers   = static_cast<uint32_t>(moe_layer_set.size());
+        s.n_mamba_layers = static_cast<uint32_t>(mamba_layer_set.size());
+    } else if (kv_was_array || ffn_was_array) {
+        s.n_attn_layers = kv_array_nonzero;
+        s.n_moe_layers  = (s.expert_count > 0u) ? ffn_array_nonzero : 0u;
+        if (s.ssm_inner_size > 0u && s.block_count > s.n_attn_layers + s.n_moe_layers) {
+            s.n_mamba_layers = s.block_count - s.n_attn_layers - s.n_moe_layers;
+        }
+    } else if (s.block_count > 0u && s.head_count > 0u && s.ssm_inner_size == 0u) {
+        s.n_attn_layers = s.block_count;
     }
 
     for (const auto& [qt, bytes] : s.quant_byte_counts) {

@@ -10,7 +10,7 @@
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
 #include "valinor/engine/model_runner.hpp"
-#include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/parity.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
 #include "valinor/engine/spec/dflash2_drafter.hpp"
@@ -125,6 +125,8 @@ struct CliOptions {
     // Speculative decoding & XGrammar flags (WP 1.7)
     bool                  suffix_draft          = false;
     uint32_t              spec_draft_n_max      = 15u;
+    bool                  spec_draft_n_max_explicit = false;
+    std::filesystem::path spec_draft_vocab_path;
     float                 tree_alpha            = 0.7f;
     float                 tree_min_p            = 0.02f;
     uint32_t              suffix_depth          = 8u;
@@ -189,6 +191,7 @@ void print_usage() {
         << "  -md, --draft-model <path>  Optional DFlash2 drafter GGUF\n"
         << "  --suffix-draft             Enable always-on zero-VRAM suffix/n-gram drafter\n"
         << "  --spec-draft-n-max <N>     Max draft tree nodes (1..15, default: 15)\n"
+        << "  --spec-draft-vocab <path>  Optional binary draft-to-target vocab ID table (.bin)\n"
         << "  --tree-alpha <f>           Speculative DFS tree depth discount alpha (default: 0.7)\n"
         << "  --tree-min-p <f>           Speculative DFS tree min-p pruning threshold (default: 0.02)\n"
         << "  --spec-prefill-evict <N>   Evict drafter DynamicPool lease during prefills >= N tokens\n"
@@ -605,7 +608,12 @@ bool parse_args(int argc, char** argv, CliOptions& opts, std::vector<std::string
             if (!v) return false;
             uint32_t val = 0u;
             if (!try_parse_u32(*v, arg, val)) return false;
-            opts.spec_draft_n_max = val;
+            opts.spec_draft_n_max          = val;
+            opts.spec_draft_n_max_explicit = true;
+        } else if (arg == "--spec-draft-vocab") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            opts.spec_draft_vocab_path = std::filesystem::path(*v);
         } else if (arg == "--tree-alpha") {
             auto v = require_next(i, arg);
             if (!v) return false;
@@ -1020,42 +1028,39 @@ core::Result<engine::ParitySample> run_generation(
     out.model_name = runner.spec().model_name;
     out.prompt_tokens.assign(prompt_ids.begin(), prompt_ids.end());
 
-    if (use_muse_high_level) {
-        auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(&runner);
-        if (muse != nullptr) {
-            engine::models::MuseGlimmerRunner::GenerateOptions gopts{};
-            gopts.seq_id           = 0u;
-            gopts.prompt_tokens    = prompt_ids;
-            gopts.max_tokens       = max_tokens;
-            gopts.sampling.base    = sampling;
-            gopts.use_prefix_cache = use_prefix_cache;
-            gopts.stop_on_eos      = (muse->grammar_matcher() != nullptr);
-            if (capture_logits) {
-                // Capture step-0 (prefill) logits on the very first emitted token before any
-                // speculative verify_tree / decode_step overwrites last_logits_f32_!
-                gopts.on_token = [&](int32_t, const engine::spec::CpuSampleResult*) -> bool {
-                    if (out.first_step_logits.empty()) {
-                        auto lg = runner.get_last_logits_f32();
-                        if (lg.ok()) {
-                            out.first_step_logits = std::move(lg.value());
-                        }
+    if (use_muse_high_level && runner.is_gpu_runner()) {
+        engine::IModelRunner::SimpleGenerateOptions gopts{};
+        gopts.seq_id           = 0u;
+        gopts.prompt_tokens    = prompt_ids;
+        gopts.max_tokens       = max_tokens;
+        gopts.sampling         = sampling;
+        gopts.use_prefix_cache = use_prefix_cache;
+        gopts.stop_on_eos      = (runner.grammar_matcher() != nullptr);
+        if (capture_logits) {
+            // Capture step-0 (prefill) logits on the very first emitted token before any
+            // speculative verify_tree / decode_step overwrites last_logits_f32_!
+            gopts.on_token = [&](int32_t) -> bool {
+                if (out.first_step_logits.empty()) {
+                    auto lg = runner.get_last_logits_f32();
+                    if (lg.ok()) {
+                        out.first_step_logits = std::move(lg.value());
                     }
-                    return true;
-                };
-            }
-            auto gr = muse->generate(gopts);
-            if (!gr.ok()) {
-                return gr.status();
-            }
-            out.generated_tokens = std::move(gr.value().tokens);
-            if (capture_logits && out.first_step_logits.empty()) {
-                auto lg = runner.get_last_logits_f32();
-                if (lg.ok()) {
-                    out.first_step_logits = std::move(lg.value());
                 }
-            }
-            return out;
+                return true;
+            };
         }
+        auto gr = runner.generate_simple(gopts);
+        if (!gr.ok()) {
+            return gr.status();
+        }
+        out.generated_tokens = std::move(gr.value().tokens);
+        if (capture_logits && out.first_step_logits.empty()) {
+            auto lg = runner.get_last_logits_f32();
+            if (lg.ok()) {
+                out.first_step_logits = std::move(lg.value());
+            }
+        }
+        return out;
     }
 
     engine::ForwardRequest pre_req{};
@@ -1807,6 +1812,13 @@ int main(int argc, char** argv) {
                 if (!opts.overflow_ffn_layers.has_value()) {
                     lcfg.overflow_ffn_layers = plan.host_stream_ffn_layers;
                 }
+                if (plan.moe_vram_expert_budget_mib > 0u) {
+                    lcfg.moe_vram_expert_budget_bytes =
+                        plan.moe_vram_expert_budget_mib * 1024ull * 1024ull;
+                }
+                if (!opts.spec_draft_n_max_explicit && plan.draft_n_max > 0) {
+                    opts.spec_draft_n_max = static_cast<uint32_t>(plan.draft_n_max);
+                }
                 if (!opts.ubatch_fit_nkv.has_value()) {
                     lcfg.ubatch_fit_nkv = plan.ubatch_fit_nkv;
                 }
@@ -2049,42 +2061,50 @@ int main(int argc, char** argv) {
     std::unique_ptr<engine::spec::GrammarCompilerCache> grammar_cache;
     std::unique_ptr<engine::spec::GrammarMatcher>       grammar_matcher;
 
-    auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner.get());
     const bool want_high_level = (!opts.draft_path.empty() || opts.suffix_draft || !opts.json_schema_arg.empty());
 
-    if (muse != nullptr) {
+    if (runner->is_gpu_runner()) {
         if (!opts.draft_path.empty()) {
             dflash_drafter = std::make_unique<engine::spec::DFlash2Drafter>();
             engine::spec::DFlash2LoadConfig dcfg{};
             dcfg.draft_path                = opts.draft_path;
             dcfg.device_id                 = device_id;
-            dcfg.vram_arena                = &muse->rank_arena(0u);
-            dcfg.shared_token_embd         = muse->shared_token_embd(0u);
-            dcfg.shared_lm_head            = muse->shared_lm_head(0u);
-            if (muse->world_size() >= 2u) {
-                dcfg.tp_lm_head_ranks.reserve(muse->world_size());
-                dcfg.tp_ranks.reserve(muse->world_size());
-                for (uint32_t r = 0u; r < muse->world_size(); ++r) {
+            dcfg.vram_arena                = runner->rank_arena_ptr(0u);
+            dcfg.shared_token_embd         = runner->shared_token_embd_tensor(0u);
+            dcfg.shared_lm_head            = runner->shared_lm_head_tensor(0u);
+            if (!opts.spec_draft_vocab_path.empty()) {
+                auto dv_res = engine::spec::load_draft_vocab_file(opts.spec_draft_vocab_path);
+                if (!dv_res.ok()) {
+                    std::cerr << "[valinor-engine] --spec-draft-vocab load failed: "
+                              << dv_res.status().to_string() << "\n";
+                    return 1;
+                }
+                dcfg.draft_to_target_vocab = std::move(dv_res.value());
+            }
+            if (runner->world_size() >= 2u) {
+                dcfg.tp_lm_head_ranks.reserve(runner->world_size());
+                dcfg.tp_ranks.reserve(runner->world_size());
+                for (uint32_t r = 0u; r < runner->world_size(); ++r) {
                     engine::spec::DFlash2TpLmHeadRank tr{};
-                    tr.device_id    = muse->rank_device_id(r);
-                    tr.W_lm_head    = muse->shared_lm_head(r);
-                    tr.vocab_offset = muse->shared_lm_head_vocab_offset(r);
-                    tr.stream       = &muse->rank_stream(r);
+                    tr.device_id    = runner->rank_device_id(r);
+                    tr.W_lm_head    = runner->shared_lm_head_tensor(r);
+                    tr.vocab_offset = runner->shared_lm_head_vocab_offset(r);
+                    tr.stream       = runner->rank_stream_ptr(r);
                     dcfg.tp_lm_head_ranks.push_back(tr);
 
                     engine::spec::DFlash2TpRankConfig rk{};
                     rk.rank                = r;
-                    rk.device_id           = muse->rank_device_id(r);
-                    rk.vram_arena          = &muse->rank_arena(r);
-                    rk.shared_token_embd   = muse->shared_token_embd(r);
-                    rk.shared_lm_head      = muse->shared_lm_head(r);
-                    rk.vocab_offset        = muse->shared_lm_head_vocab_offset(r);
-                    rk.stream              = &muse->rank_stream(r);
-                    rk.tap_bufs_dev        = muse->tap_buffers_dev(r);
-                    rk.header_tap_bufs_dev = muse->header_tap_buffers_dev(r);
+                    rk.device_id           = runner->rank_device_id(r);
+                    rk.vram_arena          = runner->rank_arena_ptr(r);
+                    rk.shared_token_embd   = runner->shared_token_embd_tensor(r);
+                    rk.shared_lm_head      = runner->shared_lm_head_tensor(r);
+                    rk.vocab_offset        = runner->shared_lm_head_vocab_offset(r);
+                    rk.stream              = runner->rank_stream_ptr(r);
+                    rk.tap_bufs_dev        = runner->tap_buffers_dev(r);
+                    rk.header_tap_bufs_dev = runner->header_tap_buffers_dev(r);
                     dcfg.tp_ranks.push_back(std::move(rk));
                 }
-                dcfg.tp_world      = &muse->tp_world();
+                dcfg.tp_world      = runner->tp_world_ptr();
                 dcfg.tp_shard_body = use_tp_draft_shard;
             }
             // DFlash2 applies the raw shared lm_head projection without target logit_scale/softcap,
@@ -2095,9 +2115,9 @@ int main(int argc, char** argv) {
             dcfg.enable_graphs             = !opts.no_graphs;
             dcfg.host_fc_weight            = eff_host_drafter_fc;
             dcfg.max_ingest_tokens         = draft_max_ingest;
-            if (eff_host_drafter_fc && muse->decode_staging_slab_dev(0u) != nullptr) {
-                dcfg.fc_stage_vram_ptr   = muse->decode_staging_slab_dev(0u);
-                dcfg.fc_stage_vram_bytes = muse->decode_staging_slab_bytes(0u);
+            if (eff_host_drafter_fc && runner->decode_staging_slab_dev(0u) != nullptr) {
+                dcfg.fc_stage_vram_ptr   = runner->decode_staging_slab_dev(0u);
+                dcfg.fc_stage_vram_bytes = runner->decode_staging_slab_bytes(0u);
             }
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP && !defined(_WIN32)
             // Promote selector codebooks (~395 MiB) into VRAM ONLY when the target fits natively
@@ -2117,16 +2137,16 @@ int main(int argc, char** argv) {
                 std::cerr << "[valinor-engine] DFlash2 load failed: " << st.to_string() << "\n";
                 return 1;
             }
-            if (lcfg.host_embed || lcfg.overflow_ffn_layers > 0u) {
-                const auto& vt = muse->rank_arena(0u).telemetry();
+            if ((lcfg.host_embed || lcfg.overflow_ffn_layers > 0u) && runner->rank_arena_ptr(0u) != nullptr) {
+                const auto& vt = runner->rank_arena_ptr(0u)->telemetry();
                 const auto  ds = dflash_drafter->stats();
                 const double m = 1.0 / (1024.0 * 1024.0);
                 std::cerr << "[valinor-engine] VRAM Zones (rank 0): Static="
                           << (static_cast<double>(vt.static_weights.capacity_bytes) * m) << " MiB"
                           << " StateAndKv=" << (static_cast<double>(vt.state_and_kv.capacity_bytes) * m) << " MiB"
                           << " Scratch=" << (static_cast<double>(vt.activation_scratch.capacity_bytes) * m) << " MiB"
-                          << " (prefill_slab=" << (static_cast<double>(muse->decode_staging_slab_bytes(0u)) * m) << " MiB"
-                          << ", host_taps=" << (static_cast<double>(muse->prefill_tap_pinned_bytes(0u)) * m) << " MiB)"
+                          << " (prefill_slab=" << (static_cast<double>(runner->decode_staging_slab_bytes(0u)) * m) << " MiB"
+                          << ", host_taps=" << (static_cast<double>(runner->prefill_tap_pinned_bytes(0u)) * m) << " MiB)"
                           << " DynamicPool=" << (static_cast<double>(vt.dynamic_pool.capacity_bytes) * m) << " MiB"
                           << " (dflash_vram=" << (static_cast<double>(dflash_drafter->resident_vram_bytes()) * m) << " MiB"
                           << ", dflash_host_fc=" << (static_cast<double>(ds.host_fc_bytes) * m) << " MiB)"
@@ -2147,26 +2167,26 @@ int main(int argc, char** argv) {
         if (dflash_drafter && suffix_drafter) {
             composite_drafter = std::make_unique<engine::spec::CompositeDrafter>(
                 suffix_drafter.get(), dflash_drafter.get());
-            muse->set_drafter(composite_drafter.get());
+            runner->set_drafter(composite_drafter.get());
         } else if (dflash_drafter) {
-            muse->set_drafter(dflash_drafter.get());
+            runner->set_drafter(dflash_drafter.get());
         } else if (suffix_drafter && opts.suffix_draft) {
-            muse->set_drafter(suffix_drafter.get());
+            runner->set_drafter(suffix_drafter.get());
         }
 
         if (opts.gemm_split_k > 0u) {
-            muse->set_gemm_split_k_override(opts.gemm_split_k);
+            runner->set_gemm_split_k_override(opts.gemm_split_k);
         }
         if (opts.profile_roofline) {
-            muse->set_profile_roofline(true);
+            runner->set_profile_roofline(true);
         }
 
         engine::TreeConfig tcfg{};
         tcfg.alpha     = opts.tree_alpha;
         tcfg.min_p     = opts.tree_min_p;
         tcfg.max_nodes = std::clamp<uint32_t>(opts.spec_draft_n_max, 1u, engine::DraftTree::kMaxNodes);
-        tcfg.pad_to    = engine::DraftTree::kMaxNodes;
-        muse->set_tree_config(tcfg);
+        tcfg.pad_to    = (tcfg.max_nodes <= 7u) ? 8u : engine::DraftTree::kMaxNodes;
+        runner->set_tree_config(tcfg);
 
         if (!opts.json_schema_arg.empty()) {
             auto vocab_res = load_vocab_tokens_from_gguf(opts.model_path);
@@ -2178,7 +2198,7 @@ int main(int argc, char** argv) {
             auto cache_res = engine::spec::GrammarCompilerCache::create(
                 vocab_res.value(),
                 engine::spec::GrammarVocabKind::Raw,
-                {muse->spec().eos_token_id});
+                {runner->spec().eos_token_id});
             if (!cache_res.ok()) {
                 std::cerr << "[valinor-engine] XGrammar init failed: " << cache_res.status().to_string() << "\n";
                 return 1;
@@ -2191,13 +2211,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
             grammar_matcher = std::make_unique<engine::spec::GrammarMatcher>(std::move(m_res.value()));
-            muse->set_grammar_matcher(grammar_matcher.get());
+            runner->set_grammar_matcher(grammar_matcher.get());
         }
     }
 
     if (opts.run_auto_tune) {
-        if (muse == nullptr) {
-            std::cerr << "[valinor-engine] --auto-tune currently requires MuseGlimmerRunner\n";
+        if (!runner->is_gpu_runner()) {
+            std::cerr << "[valinor-engine] --auto-tune requires a GPU IModelRunner\n";
             return 1;
         }
         core::RealEnvProvider env;
@@ -2226,9 +2246,9 @@ int main(int argc, char** argv) {
         acfg.hardware_signature     = hw_sig;
         acfg.model_header_hash      = model_hash;
         acfg.drafter_header_hash    = drafter_hash;
-        acfg.model_name             = muse->spec().model_name;
-        acfg.world_size             = muse->world_size();
-        acfg.has_drafter            = (muse->drafter() != nullptr);
+        acfg.model_name             = runner->spec().model_name;
+        acfg.world_size             = runner->world_size();
+        acfg.has_drafter            = (runner->drafter() != nullptr);
         acfg.drafter_n_layers       = dflash_drafter ? dflash_drafter->spec().n_layers : 0u;
         acfg.has_suffix_drafter     = (suffix_drafter != nullptr && (composite_drafter != nullptr || opts.suffix_draft));
         acfg.quick_mode             = opts.auto_tune_quick;
@@ -2240,19 +2260,19 @@ int main(int argc, char** argv) {
         acfg.baseline.tree_min_p    = static_cast<double>(opts.tree_min_p);
         acfg.baseline.suffix_lookup_depth = static_cast<int32_t>(opts.suffix_depth);
         acfg.baseline.gemm_split_k            = static_cast<int32_t>(opts.gemm_split_k);
-        acfg.baseline.tp_q8_prefill_threshold = static_cast<int32_t>(muse->tp_q8_prefill_threshold());
+        acfg.baseline.tp_q8_prefill_threshold = static_cast<int32_t>(runner->tp_q8_prefill_threshold());
         acfg.baseline.tp_draft_shard          = dflash_drafter ? dflash_drafter->is_tp_sharded() : false;
         acfg.baseline.shard_weights           = lcfg.world.shard_weights();
 
         auto eval_fn = engine::bench::make_live_runner_evaluator(
-            *muse, tok_opt ? &(*tok_opt) : nullptr, suffix_drafter.get(), composite_drafter.get(), acfg);
+            *runner, tok_opt ? &(*tok_opt) : nullptr, suffix_drafter.get(), composite_drafter.get(), acfg);
         auto at_res = engine::bench::run_auto_tune(acfg, eval_fn);
         if (!at_res.ok()) {
             std::cerr << "[valinor-engine] --auto-tune failed: " << at_res.status().to_string() << "\n";
             return 1;
         }
         engine::bench::apply_candidate_live(
-            *muse, suffix_drafter.get(), composite_drafter.get(), at_res.value().winner.candidate);
+            *runner, suffix_drafter.get(), composite_drafter.get(), at_res.value().winner.candidate);
         std::cout << engine::bench::format_auto_tune_report_text(at_res.value());
         if (!opts.auto_tune_json_path.empty()) {
             core::RealFileSystem io;

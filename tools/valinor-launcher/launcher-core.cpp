@@ -2463,29 +2463,38 @@ void ValinorLauncherCore::recompute_plan_locked(bool overwrite_fields) {
     current_plan_ = valinor_compute_plan(hw_snap_, msnap, ov);
 
     if (overwrite_fields) {
-        if (current_plan_.active) {
-            cfg_.n_ctx        = current_plan_.n_ctx > 0 ? current_plan_.n_ctx : 65536;
-            cfg_.n_batch      = current_plan_.n_batch > 0 ? current_plan_.n_batch : 8192;
-            cfg_.n_ubatch     = current_plan_.n_ubatch > 0 ? current_plan_.n_ubatch : cfg_.n_batch;
-            cfg_.cache_ram    = current_plan_.cache_ram_mib;
-            cfg_.n_gpu_layers = current_plan_.n_gpu_layers >= 0 ? current_plan_.n_gpu_layers : 99;
-            cfg_.kv_type_k    = "q8_0";
-            cfg_.kv_type_v    = "q4_0";
-            sync_kv_preset_from_types(cfg_);
-            cfg_.draft_nmax   = current_plan_.spec_n_max > 0 ? std::to_string(current_plan_.spec_n_max) : "Auto";
-            if (cfg_.vocab_path.empty() && !eff_draft_path.empty()) {
-                std::string dv = discover_default_draft_vocab(current_plan_, cfg_.model_path, eff_draft_path);
-                if (!dv.empty()) cfg_.vocab_path = "__model_default__";
-            }
-        } else {
-            uint64_t best_free = 0, best_tot = 0;
-            for (const auto & g : hw_snap_.gpus) {
-                if ((g.is_discrete || g.is_unified) && g.vram_free_mib > best_free) {
-                    best_free = g.vram_free_mib;
-                    best_tot  = g.vram_total_mib;
+        // CAT4-R2-08: When running Valinor Native with Autopilot enabled, do not let
+        // Classic valinor_compute_plan(...) overwrite Native Autopilot sizing fields
+        // (n_ctx, n_batch, n_ubatch, cache_ram, kv_type_k, kv_type_v).
+        const bool native_autopilot = (settings_.engine_mode == "native" && cfg_.autopilot);
+        if (!native_autopilot) {
+            if (current_plan_.active) {
+                cfg_.n_ctx        = current_plan_.n_ctx > 0 ? current_plan_.n_ctx : 65536;
+                cfg_.n_batch      = current_plan_.n_batch > 0 ? current_plan_.n_batch : 8192;
+                cfg_.n_ubatch     = current_plan_.n_ubatch > 0 ? current_plan_.n_ubatch : cfg_.n_batch;
+                cfg_.cache_ram    = current_plan_.cache_ram_mib;
+                cfg_.n_gpu_layers = current_plan_.n_gpu_layers >= 0 ? current_plan_.n_gpu_layers : 99;
+                cfg_.kv_type_k    = "q8_0";
+                cfg_.kv_type_v    = "q4_0";
+                sync_kv_preset_from_types(cfg_);
+                cfg_.draft_nmax   = current_plan_.spec_n_max > 0 ? std::to_string(current_plan_.spec_n_max) : "Auto";
+                if (cfg_.vocab_path.empty() && !eff_draft_path.empty()) {
+                    std::string dv = discover_default_draft_vocab(current_plan_, cfg_.model_path, eff_draft_path);
+                    if (!dv.empty()) cfg_.vocab_path = "__model_default__";
                 }
+            } else {
+                uint64_t best_free = 0, best_tot = 0;
+                for (const auto & g : hw_snap_.gpus) {
+                    if ((g.is_discrete || g.is_unified) && g.vram_free_mib > best_free) {
+                        best_free = g.vram_free_mib;
+                        best_tot  = g.vram_total_mib;
+                    }
+                }
+                apply_vram_ram_baseline_defaults(cfg_, best_tot, best_free, hw_snap_.ram_avail_mib);
             }
-            apply_vram_ram_baseline_defaults(cfg_, best_tot, best_free, hw_snap_.ram_avail_mib);
+        } else if (current_plan_.active && cfg_.vocab_path.empty() && !eff_draft_path.empty()) {
+            std::string dv = discover_default_draft_vocab(current_plan_, cfg_.model_path, eff_draft_path);
+            if (!dv.empty()) cfg_.vocab_path = "__model_default__";
         }
     }
 }
@@ -2929,6 +2938,7 @@ void ValinorLauncherCore::vram_estimate_loop() {
 bool valinor_is_native_supported_arch(const std::string & arch) {
     const std::string a = to_lower_copy(trim_copy(arch));
     return a == "muse-glimmer" || a == "muse_glimmer" ||
+           a == "nemotron_h_moe" ||
            a == "llama" || a == "qwen2" || a == "qwen3" || a == "mistral";
 }
 
@@ -3039,9 +3049,13 @@ NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(
     if (el.addons_supported && !c.draft_path.empty() && c.draft_path != "__model_default__") {
         ValinorModelCaps dc = valinor_inspect_gguf_file(c.draft_path);
         const std::string darch = to_lower_copy(dc.arch);
-        if (!dc.probed || darch != "dflash" || dc.dflash_causal) {
+        const bool is_cascade3_arch = (arch_low == "nemotron_h_moe");
+        const bool dflash_ok = dc.probed && darch == "dflash" && (!dc.dflash_causal || is_cascade3_arch);
+        if (!dflash_ok) {
             el.addons_supported = false;
-            addon_reason = "Valinor Native M1 currently supports non-causal DFlash2 drafters only. Using Valinor Classic.";
+            addon_reason = dc.dflash_causal
+                ? "Causal DFlash2 drafters in Valinor Native are currently supported for Nemotron-H / Cascade-3 (nemotron_h_moe). Using Valinor Classic."
+                : "Valinor Native currently supports DFlash2 drafters only. Using Valinor Classic.";
         } else if (!dc.tensor_quants_checked || !dc.native_m1_quants_ok) {
             el.addons_supported = false;
             std::string dqlist;
@@ -3068,9 +3082,9 @@ NativeEngineEligibility ValinorLauncherCore::evaluate_native_eligibility_locked(
                 el.lock_reason = "Valinor Native (Developer Preview) requires a compatible AMD RDNA 3/4 (gfx11/gfx12) GPU. Using Valinor Classic.";
             }
         } else if (!has_model) {
-            el.lock_reason = "Select a supported GGUF model (Muse-Glimmer-1.5, llama, qwen2, qwen3, or mistral; all 33 active GGUF quants supported) to unlock Valinor Native (Developer Preview).";
+            el.lock_reason = "Select a supported GGUF model (Muse-Glimmer-1.5, Nemotron-H / Cascade-3, llama, qwen2, qwen3, or mistral; all 33 active GGUF quants supported) to unlock Valinor Native (Developer Preview).";
         } else if (!el.model_supported) {
-            el.lock_reason = "Valinor Native (Developer Preview) currently supports Muse-Glimmer-1.5 and Standard Dense (llama, qwen2, qwen3, mistral) on RDNA 3/4 GPUs (selected model is '" +
+            el.lock_reason = "Valinor Native (Developer Preview) currently supports Muse-Glimmer-1.5, Nemotron-H / Cascade-3 (nemotron_h_moe), and Standard Dense (llama, qwen2, qwen3, mistral) on RDNA 3/4 GPUs (selected model is '" +
                              (current_model_caps_.arch.empty() ? "unknown" : current_model_caps_.arch) + "'). Using Valinor Classic.";
         } else if (!el.quant_supported) {
             std::string qlist;
@@ -3117,6 +3131,10 @@ void valinor_append_native_launch_args(
     if (!c.draft_path.empty() && c.draft_path != "__model_default__") {
         args.push_back("-md");
         args.push_back(c.draft_path);
+        if (!c.vocab_path.empty() && c.vocab_path != "__model_default__") {
+            args.push_back("--spec-draft-vocab");
+            args.push_back(c.vocab_path);
+        }
         if (c.draft_nmax != "Auto" && !c.draft_nmax.empty()) {
             int dn = std::atoi(c.draft_nmax.c_str());
             if (dn >= 0) {
@@ -3344,7 +3362,7 @@ void valinor_append_native_launch_args(
                 tok == "--suffix-draft" || tok == "--no-suffix-draft") {
                 args.push_back(tok);
             } else if ((tok == "--overflow-ffn-layers" || tok == "--spec-prefill-evict" ||
-                        tok == "--spec-draft-n-max" ||
+                        tok == "--spec-draft-n-max" || tok == "--spec-draft-vocab" ||
                         tok == "--kv-k" || tok == "-ctk" || tok == "--cache-type-k" ||
                         tok == "--kv-v" || tok == "-ctv" || tok == "--cache-type-v" ||
                         tok == "--tp" || tok == "--tp-q8-prefill-threshold" || tok == "--tp-draft-shard" ||

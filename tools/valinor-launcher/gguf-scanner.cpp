@@ -139,6 +139,7 @@ static std::string classify_family_label(const std::string & arch, const std::st
     if (a == "dflash") return dflash_causal ? "DSpine Drafter" : "DFlash2 Drafter";
     if (a == "dspine2") return "DSpine2 Drafter";
     if (a == "qwen4exp" || a == "qwen4") return "Qwen4 MoE";
+    if (a == "nemotron_h_moe" || a == "nemotron_h" || n.find("cascade-3") != std::string::npos) return "Cascade-3 / Nemotron-H";
     if (a == "nemochonk" || n.find("nemochonk") != std::string::npos) return "NemoChonk";
     if (a == "muse_glimmer" || a == "muse-glimmer" || n.find("muse") != std::string::npos || n.find("glimmer") != std::string::npos) return "Muse-Glimmer";
     if (a == "qwen3moe" || a == "qwen3next" || a == "qwen35moe") return "Qwen3 MoE";
@@ -300,6 +301,7 @@ static std::string extract_gen_tag(const std::string & raw) {
     const std::string t = normalize_tag_text(raw);
     auto has = [&](const char * pat) { return t.find(pat) != std::string::npos; };
     if (has("nemochonk")) return "nemochonk";
+    if (has("cascade 3") || has("cascade3") || has("nemotron")) return "nemotron_h";
     if (has("muse glimmer") || has("glimmer")) return "muse_glimmer";
     if (has("qwen4") || has("qwen 4")) return "qwen4";
     if (has("qwen3.8") || has("qwen 3.8") || has("q38")) return "qwen3.8";
@@ -335,6 +337,7 @@ static bool gen_tags_compatible(const std::string & model_tag, const std::string
     std::string mtag = model_tag;
     if (mtag.empty()) {
         if (model_arch == "nemochonk") mtag = "nemochonk";
+        else if (model_arch == "nemotron_h_moe" || model_arch == "nemotron_h") mtag = "nemotron_h";
         else if (model_arch == "qwen4exp") mtag = "qwen4";
         else if (model_arch == "qwen35" || model_arch == "qwen35moe") mtag = "qwen3.5";
         else if (model_arch == "qwen3" || model_arch == "qwen3moe" || model_arch == "qwen3next") mtag = "qwen3";

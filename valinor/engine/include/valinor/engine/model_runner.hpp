@@ -5,6 +5,7 @@
 #include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
+#include "valinor/engine/kernels/weight_tensor.hpp"
 #include "valinor/engine/kv/kv_snapshot.hpp"
 #include "valinor/engine/runtime/step_params.hpp"
 #include "valinor/engine/runtime/tp_world.hpp"
@@ -22,6 +23,10 @@
 #include <vector>
 
 namespace valinor::engine {
+
+namespace spec {
+class GrammarMatcher;
+}
 
 // ---------------------------------------------------------------------------
 // Architecture-Agnostic Model Specification & Load/Forward Contracts (ADR-0004, ADR-0008)
@@ -118,6 +123,8 @@ struct EngineLoadConfig {
     uint32_t              tp_q8_prefill_threshold    = 64u;   // >=N tokens uses symmetric Q8 prefill AllReduce (0 = disabled)
     bool                  gfx12_native_wmma          = false; // RDNA 4 (gfx12) native OCP FP8 WMMA prefill fast path (T >= 128)
     bool                  gfx12_tiled_act            = false; // RDNA 4 (gfx12) contiguous-tiled x_fp8 activation layout (WP 1D.2)
+    uint64_t              moe_vram_expert_budget_bytes = 0u;  // 0 => auto/all-VRAM; >0 => per-rank VRAM cap for MoE experts before host overflow
+    std::filesystem::path moe_ranking_path;                   // Optional sibling moe-cache-ranking*.bin for hot-expert VRAM prioritization
 };
 
 struct ImageEmbeddingSpan {
@@ -243,6 +250,8 @@ struct RunnerTelemetry {
     uint32_t                           last_prefill_nkv_bucket   = 0;
     uint32_t                           last_prefill_fitted_ubatch = 0;
     uint64_t                           spec_prefill_evict_cycles = 0;
+    uint32_t                           moe_vram_experts          = 0;
+    uint32_t                           moe_host_experts          = 0;
     runtime::TpAllReduceStats          tp_allreduce{};
     std::vector<runtime::VramTelemetry> rank_vram;
 
@@ -340,6 +349,55 @@ public:
     }
 
     [[nodiscard]] virtual core::Result<std::vector<float>> get_last_logits_f32() const = 0;
+
+    // On-demand full-vocab logit gather (e.g. per-slot CpuFallbackSampler).
+    [[nodiscard]] virtual core::Result<std::vector<float>> fetch_current_logits_f32(uint32_t /*T_lm*/ = 1u) {
+        return get_last_logits_f32();
+    }
+
+    struct SimpleGenerateOptions {
+        uint32_t                     seq_id           = 0u;
+        std::span<const int32_t>     prompt_tokens;
+        uint32_t                     max_tokens       = 16u;
+        SamplingConfig               sampling{};
+        bool                         use_prefix_cache = true;
+        bool                         stop_on_eos      = false;
+        std::function<bool(int32_t)> on_token;
+    };
+
+    struct SimpleGenerateResult {
+        std::vector<int32_t> tokens;
+        uint32_t             prefix_matched_tokens = 0u;
+        uint32_t             prefilled_tokens      = 0u;
+        bool                 stopped_on_grammar    = false;
+        bool                 stopped_on_eos        = false;
+        bool                 stopped_by_callback   = false;
+    };
+
+    // High-level generation hook supporting drafter + grammar + prefix caching (overridden by GPU runners).
+    [[nodiscard]] virtual core::Result<SimpleGenerateResult> generate_simple(const SimpleGenerateOptions& /*opts*/) {
+        return core::Status::Error(core::ErrorCode::UnsupportedHardware, "generate_simple not implemented");
+    }
+
+    // Architecture-agnostic GPU runner control & drafter attachment hooks
+    [[nodiscard]] virtual bool is_gpu_runner() const noexcept { return false; }
+    virtual void set_grammar_matcher(spec::GrammarMatcher* /*grammar*/) noexcept {}
+    [[nodiscard]] virtual spec::GrammarMatcher* grammar_matcher() const noexcept { return nullptr; }
+    virtual void set_gemm_split_k_override(uint32_t /*split_k*/) noexcept {}
+    [[nodiscard]] virtual uint32_t gemm_split_k_override() const noexcept { return 0u; }
+    virtual void set_tp_q8_prefill_threshold(uint32_t /*threshold*/) noexcept {}
+    [[nodiscard]] virtual uint32_t tp_q8_prefill_threshold() const noexcept { return 64u; }
+    [[nodiscard]] virtual runtime::VramArena* rank_arena_ptr(uint32_t /*rank*/ = 0u) noexcept { return nullptr; }
+    [[nodiscard]] virtual const runtime::HipStream* rank_stream_ptr(uint32_t /*rank*/ = 0u) const noexcept { return nullptr; }
+    [[nodiscard]] virtual runtime::TpWorld* tp_world_ptr() noexcept { return nullptr; }
+    [[nodiscard]] virtual kernels::WeightTensor shared_token_embd_tensor(uint32_t /*rank*/ = 0u) const noexcept { return {}; }
+    [[nodiscard]] virtual kernels::WeightTensor shared_lm_head_tensor(uint32_t /*rank*/ = 0u) const noexcept { return {}; }
+    [[nodiscard]] virtual uint32_t shared_lm_head_vocab_offset(uint32_t /*rank*/ = 0u) const noexcept { return 0u; }
+    [[nodiscard]] virtual std::vector<const void*> tap_buffers_dev(uint32_t /*rank*/ = 0u) const { return {}; }
+    [[nodiscard]] virtual std::vector<const void*> header_tap_buffers_dev(uint32_t /*rank*/ = 0u) const { return {}; }
+    [[nodiscard]] virtual void* decode_staging_slab_dev(uint32_t /*rank*/ = 0u) const noexcept { return nullptr; }
+    [[nodiscard]] virtual uint64_t decode_staging_slab_bytes(uint32_t /*rank*/ = 0u) const noexcept { return 0u; }
+    [[nodiscard]] virtual uint64_t prefill_tap_pinned_bytes(uint32_t /*rank*/ = 0u) const noexcept { return 0u; }
 
     virtual void reset_graphs() noexcept = 0;
     virtual void clear_kv() noexcept = 0;
@@ -490,5 +548,8 @@ private:
 
 // Factory for the generic standard dense runner ("llama", "qwen2", "qwen3", "mistral").
 [[nodiscard]] std::unique_ptr<IModelRunner> make_standard_dense_runner();
+
+// Factory for the Nemotron-H / Cascade-3 hybrid Mamba-2 + NoPE GQA + ReLU² MoE runner ("nemotron_h_moe").
+[[nodiscard]] std::unique_ptr<IModelRunner> make_nemotron_h_moe_runner();
 
 } // namespace valinor::engine

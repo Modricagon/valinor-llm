@@ -186,6 +186,11 @@ core::Status KvPrefixSnapshot::validate() const {
             core::ErrorCode::InvalidArgument,
             "KvPrefixSnapshot: rank_payloads size mismatch with world_size");
     }
+    if (!rank_recurrent_payloads.empty() && rank_recurrent_payloads.size() != fingerprint.world_size) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "KvPrefixSnapshot: rank_recurrent_payloads size mismatch with world_size");
+    }
     return core::Status::Ok();
 }
 
@@ -193,6 +198,9 @@ uint64_t KvPrefixSnapshot::payload_bytes() const noexcept {
     uint64_t sum = 0u;
     for (const auto& rp : rank_payloads) {
         sum += static_cast<uint64_t>(rp.size());
+    }
+    for (const auto& rr : rank_recurrent_payloads) {
+        sum += static_cast<uint64_t>(rr.size());
     }
     return sum;
 }
@@ -231,12 +239,19 @@ core::Result<std::vector<uint8_t>> serialize_valkv(
         return st;
     }
 
-    // Compute payload total size and SHA-256 over concatenated rank payloads.
+    // Compute payload total size and SHA-256 over concatenated rank payloads (+ optional recurrent payloads).
+    const bool has_recurrent = !snap.rank_recurrent_payloads.empty();
     uint64_t total_payload = 0u;
     core::Sha256 payload_hasher;
     for (const auto& rp : snap.rank_payloads) {
         total_payload += static_cast<uint64_t>(rp.size());
         payload_hasher.update(rp);
+    }
+    if (has_recurrent) {
+        for (const auto& rr : snap.rank_recurrent_payloads) {
+            total_payload += static_cast<uint64_t>(rr.size());
+            payload_hasher.update(rr);
+        }
     }
     const core::Sha256Digest payload_sha = payload_hasher.finalize();
 
@@ -248,7 +263,7 @@ core::Result<std::vector<uint8_t>> serialize_valkv(
         snap.fingerprint.architecture.size() +
         snap.fingerprint.tp_shard_hash.size() +
         snap.tokens.size() * sizeof(int32_t) +
-        snap.rank_payloads.size() * sizeof(uint64_t);
+        snap.rank_payloads.size() * sizeof(uint64_t) * (has_recurrent ? 2u : 1u);
     out.reserve(est_header + static_cast<size_t>(total_payload));
 
     // [0..8) magic
@@ -259,8 +274,10 @@ core::Result<std::vector<uint8_t>> serialize_valkv(
     append_u32_le(out, 0u);
     // [16..24) payload_bytes
     append_u64_le(out, total_payload);
-    // [24..28) pinned_flag
-    append_u32_le(out, pinned ? 1u : 0u);
+    // [24..28) flags (bit 0 = pinned, bit 1 = has_recurrent_state)
+    const uint32_t flags = (pinned ? kValkvFlagPinned : 0u) |
+                           (has_recurrent ? kValkvFlagHasRecurrentState : 0u);
+    append_u32_le(out, flags);
     // [28..32) header_crc32 placeholder
     append_u32_le(out, 0u);
     // [32..40) last_access_unix_s
@@ -294,15 +311,25 @@ core::Result<std::vector<uint8_t>> serialize_valkv(
     for (const auto& rp : snap.rank_payloads) {
         append_u64_le(out, static_cast<uint64_t>(rp.size()));
     }
+    if (has_recurrent) {
+        for (const auto& rr : snap.rank_recurrent_payloads) {
+            append_u64_le(out, static_cast<uint64_t>(rr.size()));
+        }
+    }
 
     const uint32_t header_bytes = static_cast<uint32_t>(out.size());
     write_u32_le_at(out, 12u, header_bytes);
     const uint32_t hdr_crc = compute_header_crc32(std::span<const uint8_t>(out.data(), header_bytes));
     write_u32_le_at(out, 28u, hdr_crc);
 
-    // Payload: concatenated rank blobs
+    // Payload: concatenated rank blobs (+ optional recurrent state blobs)
     for (const auto& rp : snap.rank_payloads) {
         out.insert(out.end(), rp.begin(), rp.end());
+    }
+    if (has_recurrent) {
+        for (const auto& rr : snap.rank_recurrent_payloads) {
+            out.insert(out.end(), rr.begin(), rr.end());
+        }
     }
     return out;
 }
@@ -349,11 +376,12 @@ core::Result<ValkvHeaderInfo> parse_valkv_header(
     }
 
     ValkvHeaderInfo info{};
-    info.version            = version;
-    info.header_bytes       = header_bytes;
-    info.payload_bytes      = payload_bytes;
-    info.pinned             = (pinned_flag & 1u) != 0u;
-    info.last_access_unix_s = static_cast<int64_t>(last_acc_u64);
+    info.version             = version;
+    info.header_bytes        = header_bytes;
+    info.payload_bytes       = payload_bytes;
+    info.pinned              = (pinned_flag & kValkvFlagPinned) != 0u;
+    info.has_recurrent_state = (pinned_flag & kValkvFlagHasRecurrentState) != 0u;
+    info.last_access_unix_s  = static_cast<int64_t>(last_acc_u64);
     std::memcpy(info.sha256_payload.data(), data.data() + 40u, info.sha256_payload.size());
 
     ByteReader hr{data.subspan(0u, header_bytes), kValkvPreambleBytes};
@@ -417,6 +445,18 @@ core::Result<ValkvHeaderInfo> parse_valkv_header(
         info.rank_payload_sizes[r] = rsz;
         sum_ranks += rsz;
     }
+    if (info.has_recurrent_state) {
+        info.rank_recurrent_payload_sizes.resize(info.fingerprint.world_size);
+        for (uint32_t r = 0u; r < info.fingerprint.world_size; ++r) {
+            uint64_t rsz = 0u;
+            hr.read_u64_le(rsz);
+            if (!hr.ok || rsz > payload_bytes || sum_ranks > payload_bytes - rsz) {
+                return core::Status::Error(core::ErrorCode::CorruptFormat, "valkv: recurrent payload sizes invalid");
+            }
+            info.rank_recurrent_payload_sizes[r] = rsz;
+            sum_ranks += rsz;
+        }
+    }
     if (sum_ranks != payload_bytes || hr.pos != header_bytes) {
         return core::Status::Error(core::ErrorCode::CorruptFormat, "valkv: header trailing bytes or rank sum mismatch");
     }
@@ -460,6 +500,16 @@ core::Result<KvPrefixSnapshot> deserialize_valkv(
             payload_span.begin() + static_cast<std::ptrdiff_t>(off),
             payload_span.begin() + static_cast<std::ptrdiff_t>(off + rsz));
         off += rsz;
+    }
+    if (hdr.has_recurrent_state) {
+        snap.rank_recurrent_payloads.resize(hdr.fingerprint.world_size);
+        for (uint32_t r = 0u; r < hdr.fingerprint.world_size; ++r) {
+            const size_t rsz = static_cast<size_t>(hdr.rank_recurrent_payload_sizes[r]);
+            snap.rank_recurrent_payloads[r].assign(
+                payload_span.begin() + static_cast<std::ptrdiff_t>(off),
+                payload_span.begin() + static_cast<std::ptrdiff_t>(off + rsz));
+            off += rsz;
+        }
     }
 
     if (out_header != nullptr) {

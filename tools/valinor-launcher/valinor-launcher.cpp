@@ -1693,6 +1693,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             const bool arch_ok =
                 valinor_is_native_supported_arch("muse-glimmer") &&
                 valinor_is_native_supported_arch("muse_glimmer") &&
+                valinor_is_native_supported_arch("nemotron_h_moe") &&
                 valinor_is_native_supported_arch("llama") &&
                 valinor_is_native_supported_arch("qwen2") &&
                 valinor_is_native_supported_arch("qwen3") &&
@@ -1701,6 +1702,44 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 !valinor_is_native_supported_arch("nemochonk") &&
                 !valinor_is_native_supported_arch("hy_v4_flash") &&
                 !valinor_is_native_supported_arch("");
+
+            // CAT4-R2-08: In Native + Autopilot mode, overwrite_safe / model switch MUST NOT
+            // let Classic valinor_compute_plan overwrite n_ctx, n_batch, n_ubatch, cache_ram,
+            // kv_type_k, or kv_type_v.
+            bool cat4_r2_08_ok = false;
+            {
+                const json set_nat = { { "engine_mode", "native" } };
+                auto r_s = cli.Post("/api/settings", set_nat.dump(), "application/json");
+                const json set_cfg = {
+                    { "patch", {
+                        { "autopilot", true },
+                        { "n_ctx", 98304 },
+                        { "n_batch", 4096 },
+                        { "n_ubatch", 2048 },
+                        { "cache_ram", 6144 },
+                        { "kv_type_k", "auto" },
+                        { "kv_type_v", "q6_0" },
+                    } },
+                    { "recompute", true },
+                    { "overwrite_safe", true },
+                };
+                auto r_c = cli.Post("/api/config", set_cfg.dump(), "application/json");
+                if (r_s && r_s->status == 200 && r_c && r_c->status == 200) {
+                    try {
+                        json cj = json::parse(r_c->body);
+                        const auto & cfg_j = cj["state"]["config"];
+                        cat4_r2_08_ok = cfg_j.value("n_ctx", 0) == 98304 &&
+                                        cfg_j.value("n_batch", 0) == 4096 &&
+                                        cfg_j.value("n_ubatch", 0) == 2048 &&
+                                        cfg_j.value("cache_ram", -1) == 6144 &&
+                                        cfg_j.value("kv_type_k", "") == "auto" &&
+                                        cfg_j.value("kv_type_v", "") == "q6_0";
+                    } catch (...) {}
+                }
+                // Restore classic mode so later tests see baseline state
+                const json set_cls = { { "engine_mode", "classic" } };
+                (void) cli.Post("/api/settings", set_cls.dump(), "application/json");
+            }
 
             // HTTP /api/config round-trip with arbitrary n_ctx=98304, cache_disk_mib=12288, cache_ram=6144, kv_host_sparse="on"
             bool http_free_ok = false;
@@ -1738,7 +1777,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
 
             native_cfg_pass = def_ok && ser_ok && miss_ok && kv_mig_ok && rt_ok && free_entry_ok &&
                               cli_a_ok && cli_sparse_ok && cli_kv_ok && cli_b_ok && cli_c_ok && cli_d_ok &&
-                              arch_ok && http_free_ok;
+                              arch_ok && cat4_r2_08_ok && http_free_ok;
         }
 
         // Verify Issues #3, #4, #5: Native snapshot prefill/decode/last/active_slots/draft clamping & /api/requests

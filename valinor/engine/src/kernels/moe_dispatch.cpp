@@ -412,9 +412,9 @@ core::Status moe_routed_forward_f16_in_f32_out(
         const bool use_fp8_up =
             g12_dev && (slab_T >= kMoeGfx12Fp8MinTokens) &&
             (up_ops->moe_up_relu2_f16_gfx12_fp8 != nullptr);
-        const bool use_fp8_down =
-            g12_dev && (slab_T >= kMoeGfx12Fp8MinTokens) &&
-            (down_ops->moe_down_f32_gfx12_fp8 != nullptr);
+        // Routed expert hidden activation is squared-ReLU (ReLU^2) with huge intra-row dynamic range;
+        // single per-row FP8 E4M3 scale crushes small activations -> keep exact FP16 WMMA on down_exps!
+        const bool use_fp8_down = false;
 
         // 3. Gather activations into expert-contiguous order + Grouped Up + ReLU²
         if (use_fp8_up) {

@@ -236,6 +236,7 @@ struct AutopilotPlan {
     bool                             host_drafter_fc             = false; // Place DFlash2 fc.weight in mapped pinned host RAM + tail prefetch
     bool                             prefill_slab_decode_staging = false; // Reuse idle prefill_slab as decode Staging Slot 0 (WP 1C.4)
     uint32_t                         host_stream_ffn_layers      = 0;     // Overflow FFN layers for DenseHostStream
+    uint64_t                         moe_vram_expert_budget_mib  = 0;     // Per-rank VRAM budget for resident MoE experts
     uint64_t                         dynamic_pool_bytes          = 0;     // Planned DynamicPool size (drafter + staging)
     uint64_t                         planned_static_weights_mib  = 0;     // Planned Rank-0 StaticWeights zone MiB
     uint64_t                         planned_state_kv_mib        = 0;     // Planned Rank-0 StateAndKv zone MiB

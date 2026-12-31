@@ -1,7 +1,7 @@
 #include "valinor/server/scheduler.hpp"
 
 #include "valinor/core/diagnostics.hpp"
-#include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -1369,9 +1369,9 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
         cached_loop_config_       = runner_->spec().loop_config;
         cached_loop_count_active_ = runner_->spec().loop_config.loop_count;
     }
-    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
-        if (slot.matcher && muse->grammar_matcher() == slot.matcher.get()) {
-            muse->set_grammar_matcher(nullptr);
+    if (runner_ && runner_->is_gpu_runner()) {
+        if (slot.matcher && runner_->grammar_matcher() == slot.matcher.get()) {
+            runner_->set_grammar_matcher(nullptr);
         }
     }
     if (runner_) {
@@ -2062,11 +2062,11 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         }
         engine::runtime::VramArena*        arena0  = nullptr;
         const engine::runtime::HipStream*  stream0 = nullptr;
-        auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
-        if (vision_encoder_->config().offload_to_gpu && muse != nullptr &&
-            muse->world_size() >= 1u && muse->rank_arena(0u).device_id() >= 0) {
-            arena0  = &muse->rank_arena(0u);
-            stream0 = &muse->rank_stream(0u);
+        if (vision_encoder_->config().offload_to_gpu && runner_ && runner_->is_gpu_runner() &&
+            runner_->world_size() >= 1u && runner_->rank_arena_ptr(0u) != nullptr &&
+            runner_->rank_arena_ptr(0u)->device_id() >= 0) {
+            arena0  = runner_->rank_arena_ptr(0u);
+            stream0 = runner_->rank_stream_ptr(0u);
         }
         bool any_vision_cache_miss = false;
         for (const auto& img_bytes : req.images) {
@@ -2490,7 +2490,7 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     const bool attach_drafter =
         solo_slot && !use_bounded_slice && (drafter_ != nullptr) && draft_enabled_now &&
         !slot.use_cpu_fallback && (slot.effective_max_tokens > 1u);
-    auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
+    const bool is_gpu_runner = (runner_ != nullptr) && runner_->is_gpu_runner();
 
     bool     completed   = false;
     int32_t  first_tok   = -1;
@@ -2540,7 +2540,7 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     }
 
     if (!use_bounded_slice && slot.prompt_cursor == 0u) {
-        if (drafter_ != nullptr && muse == nullptr && attach_drafter) {
+        if (drafter_ != nullptr && !is_gpu_runner && attach_drafter) {
             drafter_->reset_state();
             (void)drafter_->observe_prompt(slot.prompt_tokens_vec);
         }
@@ -2649,7 +2649,7 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     int32_t chosen_tok = first_tok;
     if (slot.use_cpu_fallback) {
         core::Result<std::vector<float>> lg =
-            (muse != nullptr) ? muse->fetch_current_logits_f32(1u) : runner_->get_last_logits_f32();
+            is_gpu_runner ? runner_->fetch_current_logits_f32(1u) : runner_->get_last_logits_f32();
         if (lg.ok() && !lg.value().empty()) {
             auto ext             = slot.req.sampling;
             ext.base.rng_counter = slot.req.sampling.base.rng_counter;
@@ -2780,7 +2780,7 @@ void ServerScheduler::step_decode_slots(
         return;
     }
 
-    auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get());
+    const bool is_gpu_runner = (runner_ != nullptr) && runner_->is_gpu_runner();
     const uint32_t max_ctx_limit = runner_->spec().max_ctx;
 
     // Solo decode fast path: preserves 100% of single-slot DFlash2 / Suffix speculative speed!
@@ -2858,15 +2858,15 @@ void ServerScheduler::step_decode_slots(
                 tcfg.alpha     = rc.tree_alpha;
                 tcfg.min_p     = rc.tree_min_p;
                 tcfg.max_nodes = target_nodes;
-                tcfg.pad_to    = engine::DraftTree::kMaxNodes;
+                tcfg.pad_to    = (target_nodes <= 7u) ? 8u : engine::DraftTree::kMaxNodes;
                 runner_->set_tree_config(tcfg);
                 last_applied_tree_n_ = target_nodes;
             }
 
-            if (muse != nullptr) {
-                muse->set_grammar_matcher(has_grammar ? slot.matcher.get() : nullptr);
-                auto sp_res = muse->speculative_step(slot.seq_id, slot.cur_tok, step_samp, slot.full_history);
-                muse->set_grammar_matcher(nullptr);
+            if (is_gpu_runner) {
+                runner_->set_grammar_matcher(has_grammar ? slot.matcher.get() : nullptr);
+                auto sp_res = runner_->speculative_step(slot.seq_id, slot.cur_tok, step_samp, slot.full_history);
+                runner_->set_grammar_matcher(nullptr);
                 if (!sp_res.ok()) {
                     fail_slot(slot, sp_res.status());
                     return;
@@ -2983,7 +2983,7 @@ void ServerScheduler::step_decode_slots(
         int32_t chosen_tok = dr.value().next_token;
         if (slot.use_cpu_fallback) {
             core::Result<std::vector<float>> lg =
-                (muse != nullptr) ? muse->fetch_current_logits_f32(1u) : runner_->get_last_logits_f32();
+                is_gpu_runner ? runner_->fetch_current_logits_f32(1u) : runner_->get_last_logits_f32();
             if (lg.ok() && !lg.value().empty()) {
                 auto ext             = slot.req.sampling;
                 ext.base.rng_counter = step_samp.rng_counter;
@@ -3348,8 +3348,8 @@ void ServerScheduler::run_bench_on_worker(const engine::bench::BenchConfig& cfg)
     const engine::vocab::Tokenizer* tok_ptr = tokenizer_.valid() ? &tokenizer_ : nullptr;
     core::Result<engine::bench::BenchReport> res =
         core::Status::Error(core::ErrorCode::InternalError, "bench uninitialized");
-    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
-        res = engine::bench::run_benchmark(*muse, tok_ptr, cfg);
+    if (runner_->is_gpu_runner()) {
+        res = engine::bench::run_benchmark(*runner_, tok_ptr, cfg);
     } else {
         res = run_generic_runner_benchmark(*runner_, tok_ptr, cfg, clock_);
     }
@@ -3411,13 +3411,13 @@ void ServerScheduler::run_autotune_on_worker(const engine::bench::AutoTuneConfig
     core::Result<engine::bench::AutoTuneReport> res =
         core::Status::Error(core::ErrorCode::InternalError, "auto-tune uninitialized");
 
-    if (auto* muse = dynamic_cast<engine::models::MuseGlimmerRunner*>(runner_.get())) {
+    if (runner_->is_gpu_runner()) {
         auto eval = engine::bench::make_live_runner_evaluator(
-            *muse, tok_ptr, suffix_drafter, comp_drafter, cfg);
+            *runner_, tok_ptr, suffix_drafter, comp_drafter, cfg);
         res = engine::bench::run_auto_tune(cfg, eval);
         if (res.ok()) {
             engine::bench::apply_candidate_live(
-                *muse, suffix_drafter, comp_drafter, res.value().winner.candidate);
+                *runner_, suffix_drafter, comp_drafter, res.value().winner.candidate);
         }
     } else {
         if (cfg.grid_gemm_split_k.empty()) {

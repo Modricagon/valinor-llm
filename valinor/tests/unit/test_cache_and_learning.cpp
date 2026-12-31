@@ -2737,3 +2737,61 @@ TEST_CASE("Track 1 Issues #7a, #7b & #8: Tiered Zero-SSD-Storm Lifecycle, Ancest
         std::filesystem::remove_all(dir, ec);
     }
 }
+
+TEST_CASE("WP 2.2B Hybrid .valkv Recurrent State (VALREC01) Serialization, Streaming Verify & Error Branches") {
+    const auto fp = make_test_fp(2u, 0u, valinor::engine::kernels::KvDtype::Q8, valinor::engine::kernels::KvDtype::Q4, "cascade3-hybrid");
+    auto snap = make_test_snap(fp, make_token_vec(200, 64u), 2048u, 0u, 0u);
+    snap.rank_recurrent_payloads.resize(2u);
+    for (uint32_t r = 0u; r < 2u; ++r) {
+        snap.rank_recurrent_payloads[r].resize(128u + r * 32u);
+        for (size_t i = 0u; i < snap.rank_recurrent_payloads[r].size(); ++i) {
+            snap.rank_recurrent_payloads[r][i] = static_cast<uint8_t>((i * 19u + r * 53u + 7u) & 0xFFu);
+        }
+    }
+    REQUIRE(snap.validate().ok());
+    CHECK(snap.payload_bytes() == 2u * 2048u + 128u + 160u);
+
+    auto bin_r = serialize_valkv(snap, /*pinned=*/true, /*last_access=*/1770001234LL);
+    REQUIRE(bin_r.ok());
+    const auto& bin = bin_r.value();
+
+    ValkvHeaderInfo hdr{};
+    auto dec = deserialize_valkv(bin, &fp, &hdr);
+    REQUIRE(dec.ok());
+    CHECK(hdr.pinned);
+    CHECK(hdr.has_recurrent_state);
+    REQUIRE(hdr.rank_recurrent_payload_sizes.size() == 2u);
+    CHECK(hdr.rank_recurrent_payload_sizes[0] == 128u);
+    CHECK(hdr.rank_recurrent_payload_sizes[1] == 160u);
+    CHECK(dec.value().rank_payloads == snap.rank_payloads);
+    CHECK(dec.value().rank_recurrent_payloads == snap.rank_recurrent_payloads);
+
+    // File streaming verification & read round-trip
+    {
+        const auto dir  = make_clean_temp_dir("valkv_hybrid_rec");
+        const auto path = dir / "hybrid.valkv";
+        RealFileSystem fs;
+        REQUIRE(fs.write_all(path, bin).ok());
+        auto vf = verify_valkv_file(path, &fp);
+        REQUIRE(vf.ok());
+        CHECK(vf.value().has_recurrent_state);
+        CHECK(vf.value().rank_recurrent_payload_sizes == hdr.rank_recurrent_payload_sizes);
+        auto rf = read_valkv_file(path, &fp);
+        REQUIRE(rf.ok());
+        CHECK(rf.value().rank_recurrent_payloads == snap.rank_recurrent_payloads);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // Validation & corruption error branches
+    {
+        KvPrefixSnapshot bad = snap;
+        bad.rank_recurrent_payloads.pop_back(); // size != world_size
+        CHECK_FALSE(bad.validate().ok());
+
+        // Flip a byte inside recurrent payload -> SHA-256 mismatch
+        auto corrupt_rec = bin;
+        corrupt_rec.back() ^= 0x3Cu;
+        CHECK(deserialize_valkv(corrupt_rec, &fp).error_code() == ErrorCode::CorruptFormat);
+    }
+}
