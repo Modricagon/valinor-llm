@@ -8004,30 +8004,11 @@ core::Result<StepOutput> MuseGlimmerRunner::speculative_header_step(
         return st;
     }
 
-    // Defense-in-depth (LOW-R2-1): ensure every parent's sibling draft_probs form a valid
-    // sub-distribution (sum <= 1.0f) under temperature > 0 so Leviathan-Chen rejection sampling
-    // remains mathematically exact for any multi-sibling fallback header tree.
-    if (sampling.temperature > 0.0f && validated.n_nodes > 1u) {
-        for (uint32_t p = 0u; p < validated.n_nodes; ++p) {
-            uint32_t sib_count = 0u;
-            float    sib_sum   = 0.0f;
-            for (uint32_t c = p + 1u; c < validated.n_nodes; ++c) {
-                if (validated.parents[c] == static_cast<int32_t>(p)) {
-                    ++sib_count;
-                    sib_sum += (validated.draft_probs[c] > 0.0f) ? validated.draft_probs[c] : 1.0f;
-                }
-            }
-            if (sib_count > 1u && sib_sum > 1.0f + 1e-5f) {
-                const float inv = 1.0f / sib_sum;
-                for (uint32_t c = p + 1u; c < validated.n_nodes; ++c) {
-                    if (validated.parents[c] == static_cast<int32_t>(p)) {
-                        const float raw_q = (validated.draft_probs[c] > 0.0f) ? validated.draft_probs[c] : 1.0f;
-                        validated.draft_probs[c] = raw_q * inv;
-                    }
-                }
-            }
-        }
-    }
+    // Defense-in-depth (M1): pre-TTFT header candidate trees are deterministic candidate sets
+    // (not stochastic samples from q). Enforce point-mass 1.0f on all nodes so
+    // k_gpu_dfs_reject_sample / cpu_reference_dfs_reject_sample execute exact lossless sequential
+    // conditional verification (alpha_j = p_j / rem_mass) under temperature > 0.
+    validated.draft_probs.fill(1.0f);
 
     runtime::HotLoopGuard hot_guard;
 

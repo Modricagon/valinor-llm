@@ -7,6 +7,7 @@
 #include "valinor/core/health_guard.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
+#include "valinor/engine/kernels/reference_cpu.hpp"
 #include "valinor/engine/spec/suffix_drafter.hpp"
 #include "valinor/engine/vision/muse_vision.hpp"
 #include "valinor/server/api_keys.hpp"
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -5290,7 +5292,6 @@ TEST_CASE("Server CPU: Pre-TTFT hidden-header probing, DFS trie, and zero-drafte
             CHECK(static_cast<uint32_t>(tree.parents[i]) < i);
             child_counts[static_cast<size_t>(tree.parents[i])] += 1u;
         }
-        std::array<float, engine::DraftTree::kMaxNodes> child_prob_sums{};
         bool saw_multi_sibling = false;
         for (uint32_t i = 1u; i < tree.n_nodes; ++i) {
             const uint32_t p = static_cast<uint32_t>(tree.parents[i]);
@@ -5298,15 +5299,11 @@ TEST_CASE("Server CPU: Pre-TTFT hidden-header probing, DFS trie, and zero-drafte
             if (n_sib > 1u) {
                 saw_multi_sibling = true;
             }
-            CHECK(tree.draft_probs[i] == doctest::Approx(1.0f / static_cast<float>(n_sib)));
-            child_prob_sums[p] += tree.draft_probs[i];
+            // M1: deterministic pre-TTFT header trees must emit point-mass 1.0f (never 1/n)
+            // so k_gpu_dfs_reject_sample executes exact sequential conditional verification at temp > 0.
+            CHECK(tree.draft_probs[i] == doctest::Approx(1.0f));
         }
         CHECK(saw_multi_sibling);
-        for (uint32_t p = 0u; p < tree.n_nodes; ++p) {
-            if (child_counts[p] > 0u) {
-                CHECK(child_prob_sums[p] == doctest::Approx(1.0f));
-            }
-        }
 
         // Non-matching anchor returns a single-root tree (n_nodes == 1 -> skipped by scheduler)
         const auto miss_tree = build_pre_ttft_header_tree(999999, muse_cands, 8u);
@@ -10011,4 +10008,400 @@ TEST_CASE("WP2.3B: deferred idle-park and cross-LoRA pinned prefix eviction") {
     sched.stop();
     CHECK(conv_cache->stats().ram_entries >= 1u);
     std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST_CASE("M2 Audit C4: 2-slot concurrent Cascade-3 decode_batch premature-think-EOG recovery") {
+    CpuServerStartOptions opts{};
+    opts.num_slots = 2u;
+    // Cascade-3-style GenericThink template starting inside <think>
+    opts.chat_template_source =
+        "{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{%- endfor %}"
+        "{%- if add_generation_prompt %}assistant:\n<think>{%- endif %}";
+    auto srv = start_cpu_server_opts("m2_c4_concurrent_think_eog", opts);
+
+    // Scripted sequence:
+    //   - 3 thinking tokens ("t", "h", "i")
+    //   - premature EOG (<|end_of_text|>) emitted while still inside <think> during B=2 decode_batch()
+    //   - padding tokens consumed while scheduler forces remaining tokens of "</think>\n"
+    //   - visible content "recovered_batch_reply" followed by final EOG
+    const auto close_toks = encode_script("</think>\n");
+    REQUIRE(close_toks.size() >= 2u);
+    std::vector<int32_t> scripted = encode_script("thi<|end_of_text|>");
+    const auto pad_tok = encode_script("p");
+    REQUIRE(!pad_tok.empty());
+    for (size_t i = 1u; i < close_toks.size(); ++i) {
+        scripted.push_back(pad_tok.front());
+    }
+    const auto tail = encode_script("recovered_batch_reply<|end_of_text|>");
+    scripted.insert(scripted.end(), tail.begin(), tail.end());
+    srv->runner_raw->set_scripted_tokens(scripted);
+
+    // Deterministic barrier: hold Slot 0 inside prefill() until Slot 1 is enqueued so the worker
+    // is guaranteed to admit Slot 1 on the next tick and decode both slots together in decode_batch()!
+    std::mutex              bar_mu;
+    std::condition_variable bar_cv;
+    bool                    slot0_in_prefill = false;
+    bool                    slot1_submitted  = false;
+    std::atomic<uint32_t>   prefill_calls{0u};
+    srv->runner_raw->set_prefill_hook([&]() {
+        if (prefill_calls.fetch_add(1u, std::memory_order_acq_rel) == 0u) {
+            std::unique_lock<std::mutex> lk(bar_mu);
+            slot0_in_prefill = true;
+            bar_cv.notify_all();
+            bar_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return slot1_submitted; });
+        }
+    });
+
+    auto make_chat_req = [](const std::string& req_id, const std::string& prompt) {
+        InferenceRequest req{};
+        req.request_id = req_id;
+        req.is_chat    = true;
+        req.stream     = false;
+        req.max_tokens = 64u;
+        req.sampling.base.temperature = 0.0f;
+        req.chat_input.messages = nlohmann::json::array({{{"role", "user"}, {"content", prompt}}});
+        req.chat_input.add_generation_prompt = true;
+        return req;
+    };
+
+    auto h0 = srv->scheduler->submit(make_chat_req("c4-slot0", "First concurrent chat"));
+    {
+        std::unique_lock<std::mutex> lk(bar_mu);
+        REQUIRE(bar_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return slot0_in_prefill; }));
+    }
+    auto h1 = srv->scheduler->submit(make_chat_req("c4-slot1", "Second concurrent chat"));
+    {
+        std::lock_guard<std::mutex> lk(bar_mu);
+        slot1_submitted = true;
+    }
+    bar_cv.notify_all();
+
+    auto r0 = h0.wait_for_result();
+    auto r1 = h1.wait_for_result();
+    REQUIRE(r0.ok());
+    REQUIRE(r1.ok());
+
+    // Prove both slots actually ran together through decode_batch() (B=2)
+    CHECK(srv->runner_raw->decode_batch_calls.load() >= 1u);
+    CHECK(srv->runner_raw->max_batch_seen.load() == 2u);
+
+    // Slot 0 hit premature EOG inside decode_batch() while Slot 1 was concurrently decoding:
+    // BEFORE C4 fix, r0.value().content was ""! AFTER C4 fix, both slots recover via </think>\n!
+    INFO("slot0 reasoning='" << r0.value().reasoning_content << "' content='" << r0.value().content << "'");
+    INFO("slot1 reasoning='" << r1.value().reasoning_content << "' content='" << r1.value().content << "'");
+    CHECK(r0.value().reasoning_content == "thi");
+    CHECK(r0.value().content.size() > 0u);
+    CHECK(r0.value().content.find("recovered_batch_reply") != std::string::npos);
+    CHECK(r1.value().reasoning_content == "thi");
+    CHECK(r1.value().content.size() > 0u);
+    CHECK(r1.value().content.find("recovered_batch_reply") != std::string::npos);
+}
+
+TEST_CASE("M2 Audit M1: Pre-TTFT deterministic header tree emits point-mass 1.0f probs for temp > 0") {
+    // 1. Multi-sibling synthetic header tree (anchor 10 with 3 siblings 20, 21, 22)
+    PreTtftHeaderCandidates cands{};
+    cands.sequences.push_back({10, 20, 40});
+    cands.sequences.push_back({10, 21, 41});
+    cands.sequences.push_back({10, 22, 42});
+
+    const auto tree = build_pre_ttft_header_tree(10, cands, engine::DraftTree::kMaxNodes);
+    REQUIRE(tree.n_nodes == 7u);
+    for (uint32_t i = 0u; i < tree.n_nodes; ++i) {
+        INFO("node=" << i << " parent=" << tree.parents[i] << " draft_prob=" << tree.draft_probs[i]);
+        CHECK(tree.draft_probs[i] == doctest::Approx(1.0f));
+    }
+
+    // 2. Verify exact unbiased stochastic sampling at temp=1.0 via cpu_reference_dfs_reject_sample:
+    //    8 equiprobable target tokens {20, 21, 22, 30, 31, 32, 33, 34} -> true p(any sibling) = 3/8 = 0.375.
+    //    Heuristic 1/3 sibling probs inflated acceptance to ~0.756; point-mass 1.0f achieves exact ~0.375.
+    std::vector<engine::kernels::VTopKRow> rows(tree.n_nodes);
+    for (uint32_t n = 0u; n < tree.n_nodes; ++n) {
+        rows[n].k = 8u;
+        const std::array<int32_t, 8> tids{20, 21, 22, 30, 31, 32, 33, 34};
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            rows[n].ids[j]    = tids[j];
+            rows[n].logits[j] = 0.0f;
+        }
+        rows[n].lse = std::log(8.0f);
+    }
+
+    uint32_t first_tok_in_siblings = 0u;
+    uint32_t first_tok_is_sib0     = 0u;
+    constexpr uint32_t kTrials     = 2000u;
+    for (uint32_t t = 0u; t < kTrials; ++t) {
+        engine::kernels::CpuDfsSampleConfig scfg{};
+        scfg.step_seq    = 1u;
+        scfg.n_nodes     = tree.n_nodes;
+        scfg.temperature = 1.0f;
+        scfg.top_p       = 1.0f;
+        scfg.rng_seed    = 0xCAFEBABE12340000ULL + t;
+        scfg.rng_counter = 1u;
+        const auto mb = engine::kernels::cpu_reference_dfs_reject_sample(
+            rows,
+            std::span<const int32_t>(tree.tokens.data(), tree.n_nodes),
+            std::span<const int32_t>(tree.parents.data(), tree.n_nodes),
+            std::span<const float>(tree.draft_probs.data(), tree.n_nodes),
+            {},
+            scfg);
+        REQUIRE(mb.accepted_count >= 1u);
+        const int32_t tok0 = mb.accepted_tokens[0];
+        if (tok0 == 20 || tok0 == 21 || tok0 == 22) {
+            ++first_tok_in_siblings;
+        }
+        if (tok0 == 20) {
+            ++first_tok_is_sib0;
+        }
+    }
+    const double p_any_sib = static_cast<double>(first_tok_in_siblings) / static_cast<double>(kTrials);
+    const double p_sib0    = static_cast<double>(first_tok_is_sib0) / static_cast<double>(kTrials);
+    INFO("p_any_sib=" << p_any_sib << " (expected 0.375), p_sib0=" << p_sib0 << " (expected 0.125)");
+    CHECK(p_any_sib == doctest::Approx(0.375).epsilon(0.035));
+    CHECK(p_sib0 == doctest::Approx(0.125).epsilon(0.025));
+}
+
+TEST_CASE("M2 Audit H7: Scheduler worker exception guard catches exceptions, logs diagnostics, fails affected slot cleanly, and keeps serving") {
+    // 1. Live HTTP test: throwing std::runtime_error AND non-std exception inside prefill hook
+    //    must NEVER terminate the server; returns HTTP 500 cleanly, emits structured diagnostic,
+    //    and serves the very next request with HTTP 200!
+    {
+        CpuServerStartOptions opts{};
+        opts.num_slots = 1u;
+        opts.model_loader = [](const ModelLoadSpec&) -> core::Result<LoadedModelBundle> {
+            throw std::runtime_error("injected loader exception");
+        };
+        auto srv = start_cpu_server_opts("m2_h7_http_exception_guard", opts);
+        srv->runner_raw->set_scripted_tokens(encode_script("alive after exception<|end_of_text|>"));
+
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(30);
+
+        std::atomic<uint32_t> call_idx{0u};
+        srv->runner_raw->set_prefill_hook([&]() {
+            const uint32_t n = call_idx.fetch_add(1u, std::memory_order_acq_rel);
+            if (n == 0u) {
+                throw std::runtime_error("injected prefill boom");
+            }
+            if (n == 1u) {
+                throw 42; // Non-std::exception path
+            }
+        });
+
+        const nlohmann::json req_body{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "trigger fault"}}})},
+            {"max_tokens", 32},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+
+        // 1a. std::exception inside prefill -> HTTP 500 + structured [scheduler] ERROR log
+        {
+            core::ScopedDiagnosticCapture cap;
+            auto r1 = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+            REQUIRE(r1 != nullptr);
+            CHECK(r1->status == 500);
+            CHECK(r1->body.find("injected prefill boom") != std::string::npos);
+            bool saw_sched_err = false;
+            for (const auto& line : cap.lines()) {
+                if (line.find("[valinor-server] ERROR [scheduler]") != std::string::npos &&
+                    line.find("injected prefill boom") != std::string::npos) {
+                    saw_sched_err = true;
+                }
+            }
+            CHECK(saw_sched_err);
+        }
+
+        // 1b. Non-std::exception inside prefill -> HTTP 500 + structured [scheduler] ERROR log
+        {
+            core::ScopedDiagnosticCapture cap;
+            auto r2 = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+            REQUIRE(r2 != nullptr);
+            CHECK(r2->status == 500);
+            CHECK(r2->body.find("unknown non-std exception") != std::string::npos);
+            bool saw_unknown_err = false;
+            for (const auto& line : cap.lines()) {
+                if (line.find("[valinor-server] ERROR [scheduler]") != std::string::npos &&
+                    line.find("unknown non-std exception") != std::string::npos) {
+                    saw_unknown_err = true;
+                }
+            }
+            CHECK(saw_unknown_err);
+        }
+
+        // 1c. Next request succeeds cleanly with HTTP 200 -> scheduler worker stayed alive & no slot leaked!
+        {
+            auto r3 = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+            REQUIRE(r3 != nullptr);
+            REQUIRE(r3->status == 200);
+            const auto j3 = nlohmann::json::parse(r3->body);
+            CHECK(j3["choices"][0]["message"]["content"].get<std::string>() == "alive after exception");
+            CHECK_FALSE(srv->scheduler->is_busy());
+        }
+
+        // 1d. Exception inside ControlOp (load_model) completes control op with InternalError (never hangs!)
+        {
+            ModelLoadSpec spec{};
+            spec.model_path = "dummy.gguf";
+            spec.force      = true;
+            auto lst = srv->scheduler->load_model(spec);
+            CHECK_FALSE(lst.ok());
+            CHECK(lst.code == core::ErrorCode::InternalError);
+            CHECK(lst.message.find("injected loader exception") != std::string::npos);
+        }
+    }
+
+    // 2. Decode-step & admission-step exception guard using a throwing IModelRunner wrapper
+    {
+        class ThrowingDecodeAndAdmitRunner final : public engine::IModelRunner {
+        public:
+            explicit ThrowingDecodeAndAdmitRunner(uint32_t vocab_sz, int32_t eos_id)
+                : inner_(vocab_sz, 2048u, eos_id) {
+                engine::LoopConfig lc{};
+                lc.loop_count     = 1u;
+                lc.max_loop_count = 4u;
+                lc.loop_start     = 0u;
+                lc.loop_end       = 2u;
+                inner_.set_loop_config(lc);
+            }
+            void set_scripted_tokens(std::vector<int32_t> toks) { inner_.set_scripted_tokens(std::move(toks)); }
+            void set_throw_on_decode(bool v) noexcept { throw_decode_.store(v, std::memory_order_release); }
+            void set_throw_on_set_loop(bool v) noexcept { throw_set_loop_.store(v, std::memory_order_release); }
+
+            core::Status load(const engine::EngineLoadConfig& cfg) override { return inner_.load(cfg); }
+            core::Result<engine::StepOutput> prefill(const engine::ForwardRequest& req) override {
+                return inner_.prefill(req);
+            }
+            core::Result<engine::StepOutput> decode_step(const engine::ForwardRequest& req) override {
+                if (throw_decode_.exchange(false, std::memory_order_acq_rel)) {
+                    throw std::runtime_error("injected decode boom");
+                }
+                return inner_.decode_step(req);
+            }
+            core::Result<engine::StepOutput> verify_tree(
+                uint32_t seq_id, const engine::DraftTree& tree, const engine::SamplingConfig& s, bool ct) override {
+                return inner_.verify_tree(seq_id, tree, s, ct);
+            }
+            core::Result<std::vector<float>> get_last_logits_f32() const override {
+                return inner_.get_last_logits_f32();
+            }
+            core::Status set_loop_count(uint32_t lc) override {
+                if (throw_set_loop_.exchange(false, std::memory_order_acq_rel)) {
+                    throw std::runtime_error("injected admit loop boom");
+                }
+                return inner_.set_loop_count(lc);
+            }
+            void reset_graphs() noexcept override { inner_.reset_graphs(); }
+            void clear_kv() noexcept override { inner_.clear_kv(); }
+            void free_seq(uint32_t seq_id) noexcept override { inner_.free_seq(seq_id); }
+            void set_graphs_enabled(bool enabled) noexcept override { inner_.set_graphs_enabled(enabled); }
+            const engine::ModelSpec& spec() const noexcept override { return inner_.spec(); }
+            engine::RunnerTelemetry telemetry() const noexcept override { return inner_.telemetry(); }
+            uint32_t world_size() const noexcept override { return inner_.world_size(); }
+            engine::kv::KvCacheFingerprint kv_cache_fingerprint() const override {
+                return inner_.kv_cache_fingerprint();
+            }
+
+        private:
+            MockModelRunner   inner_;
+            std::atomic<bool> throw_decode_{false};
+            std::atomic<bool> throw_set_loop_{false};
+        };
+
+        class ThrowingClock final : public core::IClock {
+        public:
+            void arm_throw_on_epoch_call(uint32_t target_call) noexcept {
+                epoch_calls_.store(0u, std::memory_order_release);
+                throw_on_epoch_.store(target_call, std::memory_order_release);
+            }
+            int64_t steady_ns() const override { return real_.steady_ns(); }
+            int64_t system_epoch_ns() const override {
+                const uint32_t n = epoch_calls_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                const uint32_t target = throw_on_epoch_.load(std::memory_order_acquire);
+                if (target != 0u && n == target) {
+                    throw_on_epoch_.store(0u, std::memory_order_release);
+                    throw std::runtime_error("injected post-assign clock boom");
+                }
+                return real_.system_epoch_ns();
+            }
+
+        private:
+            core::RealClock               real_{};
+            mutable std::atomic<uint32_t> epoch_calls_{0u};
+            mutable std::atomic<uint32_t> throw_on_epoch_{0u};
+        };
+
+        ThrowingClock clk;
+        auto tok = make_cpu_server_tokenizer();
+        auto tmpl_res = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl_res.ok());
+        auto runner = std::make_unique<ThrowingDecodeAndAdmitRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), tok.eos_token_id());
+        auto* raw = runner.get();
+        raw->set_scripted_tokens(encode_script("hello world<|end_of_text|>"));
+
+        RuntimeConfigStore rcs;
+        SchedulerConfig scfg{};
+        scfg.model_id  = "H7DecodeAdmitTest";
+        scfg.num_slots = 2u;
+        ServerScheduler sched(
+            scfg, std::move(runner), nullptr, std::move(tok), std::move(tmpl_res.value()), &rcs, &clk);
+        sched.start();
+
+        // 2a. Throw inside decode_step -> fails slot cleanly with InternalError, worker stays alive
+        raw->set_throw_on_decode(true);
+        {
+            InferenceRequest req{};
+            req.request_id = "h7-decode-throw";
+            req.is_chat    = false;
+            req.raw_prompt = "hi";
+            req.max_tokens = 16u;
+            auto res = sched.submit(std::move(req)).wait_for_result();
+            REQUIRE_FALSE(res.ok());
+            CHECK(res.error_code() == core::ErrorCode::InternalError);
+            CHECK(res.status().message.find("injected decode boom") != std::string::npos);
+        }
+
+        // 2b. Throw inside try_start_slot BEFORE slot.ch is moved -> picked.ch receives InternalError (never hangs!)
+        raw->set_throw_on_set_loop(true);
+        {
+            InferenceRequest req{};
+            req.request_id          = "h7-admit-throw";
+            req.is_chat             = false;
+            req.raw_prompt          = "hi";
+            req.max_tokens          = 16u;
+            req.loop_count_override = 2u;
+            auto res = sched.submit(std::move(req)).wait_for_result();
+            REQUIRE_FALSE(res.ok());
+            CHECK(res.error_code() == core::ErrorCode::InternalError);
+        }
+
+        // 2c. Throw inside try_start_slot AFTER slot.phase=Prefill & slot.ch=move(job.ch):
+        //     admit_queued_jobs sees picked.ch==null, rethrows, worker_loop sweeps active slots & fails slot 0 cleanly!
+        clk.arm_throw_on_epoch_call(2u);
+        {
+            InferenceRequest req{};
+            req.request_id = "h7-post-assign-throw";
+            req.is_chat    = false;
+            req.raw_prompt = "hi";
+            req.max_tokens = 16u;
+            auto res = sched.submit(std::move(req)).wait_for_result();
+            REQUIRE_FALSE(res.ok());
+            CHECK(res.error_code() == core::ErrorCode::InternalError);
+            CHECK(res.status().message.find("injected post-assign clock boom") != std::string::npos);
+        }
+
+        // 2d. Subsequent normal request succeeds cleanly!
+        {
+            InferenceRequest req{};
+            req.request_id = "h7-after-recover";
+            req.is_chat    = false;
+            req.raw_prompt = "hi";
+            req.max_tokens = 16u;
+            auto res = sched.submit(std::move(req)).wait_for_result();
+            REQUIRE(res.ok());
+            CHECK(res.value().content == "hello world");
+        }
+        sched.stop();
+    }
 }

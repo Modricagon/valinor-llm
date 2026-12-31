@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <utility>
 
@@ -412,18 +413,18 @@ engine::DraftTree build_pre_ttft_header_tree(
     tree.draft_probs.fill(1.0f);
 
     uint32_t out_n = 0u;
-    auto emit_dfs = [&](auto& self, uint32_t trie_idx, int32_t parent_slot, float node_prob) -> void {
+    auto emit_dfs = [&](auto& self, uint32_t trie_idx, int32_t parent_slot) -> void {
         const uint32_t my_slot = out_n++;
         tree.tokens[my_slot]      = trie[trie_idx].tok;
         tree.parents[my_slot]     = parent_slot;
-        tree.draft_probs[my_slot] = node_prob;
-        const size_t n_children = trie[trie_idx].children.size();
-        const float child_prob  = (n_children > 1u) ? (1.0f / static_cast<float>(n_children)) : 1.0f;
+        // Pre-TTFT header trees are deterministic candidate sets (not stochastic samples from q);
+        // point-mass 1.0f activates exact lossless sequential tree verification on temp > 0.
+        tree.draft_probs[my_slot] = 1.0f;
         for (uint32_t child : trie[trie_idx].children) {
-            self(self, child, static_cast<int32_t>(my_slot), child_prob);
+            self(self, child, static_cast<int32_t>(my_slot));
         }
     };
-    emit_dfs(emit_dfs, 0u, -1, 1.0f);
+    emit_dfs(emit_dfs, 0u, -1);
 
     tree.n_nodes = out_n;
     tree.pad_to  = std::clamp<uint32_t>(pad_to, out_n, engine::DraftTree::kMaxNodes);
@@ -2652,10 +2653,23 @@ void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_
             break;
         }
 
-        if (try_start_slot(*idle_slot, picked, eff_rc)) {
-            if (idle_slot->restored_loop) {
-                active_has_loop_override = true;
+        try {
+            if (try_start_slot(*idle_slot, picked, eff_rc)) {
+                if (idle_slot->restored_loop) {
+                    active_has_loop_override = true;
+                }
             }
+        } catch (...) {
+            if (picked.ch) {
+                push_event(
+                    picked.ch,
+                    StreamEvent{StreamEvent::Kind::Error, {}, {},
+                                core::Status::Error(
+                                    core::ErrorCode::InternalError,
+                                    "scheduler worker exception during request admission")},
+                    true);
+            }
+            throw;
         }
     }
 }
@@ -3419,11 +3433,14 @@ void ServerScheduler::step_decode_slots(
                             slot.parser && !slot.parser->in_reasoning()) {
                             slot.forced_tokens_queue.clear();
                         }
+                        const bool has_forced_tok = !slot.forced_tokens_queue.empty();
                         int32_t tok = bout.next_tokens[bi];
-                        if (!slot.forced_tokens_queue.empty()) {
+                        if (has_forced_tok) {
                             tok = slot.forced_tokens_queue.front();
                             slot.forced_tokens_queue.pop_front();
                             slot.think_close_started_pop = true;
+                        } else {
+                            try_recover_premature_think_eog(slot, tok);
                         }
                         if (bi < bout.seq_lens_after.size()) {
                             slot.seq_len_current = bout.seq_lens_after[bi];
@@ -3928,241 +3945,289 @@ void ServerScheduler::worker_loop() {
     ULONG stack_guarantee = 65536u;
     (void)SetThreadStackGuarantee(&stack_guarantee);
 #endif
+    auto handle_worker_exception = [&](
+        const std::string& ex_what,
+        const std::vector<uint32_t>& target_slots,
+        const std::shared_ptr<ControlOp>& active_ctrl) {
+        if (runner_) {
+            runner_->set_grammar_matcher(nullptr);
+        }
+        (void)core::log_diag_error(
+            "server",
+            "scheduler",
+            "Unhandled exception in scheduler worker loop",
+            "active_slots=" + std::to_string(count_active_slots()) + " error=" + ex_what,
+            "Affected request(s) were failed cleanly and the scheduler remains running; inspect model/template/parser state.");
+        const auto err = core::Status::Error(
+            core::ErrorCode::InternalError,
+            "scheduler worker exception: " + ex_what);
+        if (active_ctrl) {
+            std::lock_guard<std::mutex> dlk(active_ctrl->done_mu);
+            active_ctrl->status = err;
+            active_ctrl->done   = true;
+            active_ctrl->done_cv.notify_all();
+        }
+        if (!target_slots.empty()) {
+            for (uint32_t sidx : target_slots) {
+                if (slots_[sidx].phase != SlotPhase::Idle) {
+                    fail_slot(slots_[sidx], err);
+                }
+            }
+        } else {
+            for (auto& s : slots_) {
+                if (s.phase != SlotPhase::Idle) {
+                    fail_slot(s, err);
+                }
+            }
+        }
+    };
+
     while (true) {
         std::shared_ptr<ControlOp> ctrl;
-        bool block_new_admissions = false;
-        const bool has_active = (count_active_slots() > 0u);
-        const auto rc_pre = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
+        std::vector<uint32_t>      executing_slots;
+        try {
+            bool block_new_admissions = false;
+            const bool has_active = (count_active_slots() > 0u);
+            const auto rc_pre = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
 
-        // Evaluate deferred idle conversation KV parking (runs ONLY after idle_park_delay_ms
-        // with zero active slots and zero queued requests — eliminating active-turn D2H stalls!)
-        if (!has_active && !pending_idle_parks_.empty()) {
-            flush_pending_idle_parks(/*force_all=*/false);
-        }
+            // Evaluate deferred idle conversation KV parking (runs ONLY after idle_park_delay_ms
+            // with zero active slots and zero queued requests — eliminating active-turn D2H stalls!)
+            if (!has_active && !pending_idle_parks_.empty()) {
+                flush_pending_idle_parks(/*force_all=*/false);
+            }
 
-        // Evaluate lazy Vision GPU TTL whenever all slots are idle (releases VRAM back to 0 MiB!)
-        if (!has_active && vision_encoder_ != nullptr && vision_encoder_->loaded() &&
-            vision_encoder_->config().lazy_gpu && vision_encoder_->is_gpu_resident()) {
-            (void)vision_encoder_->tick_ttl(clock_);
-        }
+            // Evaluate lazy Vision GPU TTL whenever all slots are idle (releases VRAM back to 0 MiB!)
+            if (!has_active && vision_encoder_ != nullptr && vision_encoder_->loaded() &&
+                vision_encoder_->config().lazy_gpu && vision_encoder_->is_gpu_resident()) {
+                (void)vision_encoder_->tick_ttl(clock_);
+            }
 
-        // Evaluate Idle Unload TTL whenever model is loaded and all slots are idle
-        if (!has_active && runner_ != nullptr && rc_pre.idle_unload_sec > 0u) {
-            const int64_t now_ns  = now_steady_ns(clock_);
-            const int64_t ttl_ns  = static_cast<int64_t>(rc_pre.idle_unload_sec) * 1'000'000'000LL;
-            const int64_t idle_ns = (now_ns > last_activity_ns_) ? (now_ns - last_activity_ns_) : 0LL;
-            if (idle_ns >= ttl_ns) {
-                bool has_pending_work = false;
-                {
-                    std::lock_guard<std::mutex> lk(queue_mu_);
-                    has_pending_work = stop_requested_ || !control_queue_.empty() || !job_queue_.empty();
-                }
-                if (!has_pending_work) {
-                    unload_model_on_worker(/*force=*/false, /*is_idle_unload=*/true);
-                    continue;
+            // Evaluate Idle Unload TTL whenever model is loaded and all slots are idle
+            if (!has_active && runner_ != nullptr && rc_pre.idle_unload_sec > 0u) {
+                const int64_t now_ns  = now_steady_ns(clock_);
+                const int64_t ttl_ns  = static_cast<int64_t>(rc_pre.idle_unload_sec) * 1'000'000'000LL;
+                const int64_t idle_ns = (now_ns > last_activity_ns_) ? (now_ns - last_activity_ns_) : 0LL;
+                if (idle_ns >= ttl_ns) {
+                    bool has_pending_work = false;
+                    {
+                        std::lock_guard<std::mutex> lk(queue_mu_);
+                        has_pending_work = stop_requested_ || !control_queue_.empty() || !job_queue_.empty();
+                    }
+                    if (!has_pending_work) {
+                        unload_model_on_worker(/*force=*/false, /*is_idle_unload=*/true);
+                        continue;
+                    }
                 }
             }
-        }
 
-        {
-            std::unique_lock<std::mutex> lk(queue_mu_);
-            if (!has_active) {
-                const bool idle_timer_armed = (runner_ != nullptr && rc_pre.idle_unload_sec > 0u);
-                const bool vision_ttl_armed =
-                    (vision_encoder_ != nullptr && vision_encoder_->loaded() &&
-                     vision_encoder_->config().lazy_gpu && vision_encoder_->is_gpu_resident());
-                const bool idle_park_armed  = !pending_idle_parks_.empty();
-                if (idle_timer_armed || vision_ttl_armed || idle_park_armed) {
-                    int64_t wait_ms = 100LL;
-                    if (idle_timer_armed) {
-                        const int64_t now_ns  = now_steady_ns(clock_);
-                        const int64_t ttl_ns  = static_cast<int64_t>(rc_pre.idle_unload_sec) * 1'000'000'000LL;
-                        const int64_t rem_ns  = std::max<int64_t>(0LL, ttl_ns - std::max<int64_t>(0LL, now_ns - last_activity_ns_));
-                        wait_ms = std::clamp<int64_t>(rem_ns / 1'000'000LL, 10LL, 250LL);
+            {
+                std::unique_lock<std::mutex> lk(queue_mu_);
+                if (!has_active) {
+                    const bool idle_timer_armed = (runner_ != nullptr && rc_pre.idle_unload_sec > 0u);
+                    const bool vision_ttl_armed =
+                        (vision_encoder_ != nullptr && vision_encoder_->loaded() &&
+                         vision_encoder_->config().lazy_gpu && vision_encoder_->is_gpu_resident());
+                    const bool idle_park_armed  = !pending_idle_parks_.empty();
+                    if (idle_timer_armed || vision_ttl_armed || idle_park_armed) {
+                        int64_t wait_ms = 100LL;
+                        if (idle_timer_armed) {
+                            const int64_t now_ns  = now_steady_ns(clock_);
+                            const int64_t ttl_ns  = static_cast<int64_t>(rc_pre.idle_unload_sec) * 1'000'000'000LL;
+                            const int64_t rem_ns  = std::max<int64_t>(0LL, ttl_ns - std::max<int64_t>(0LL, now_ns - last_activity_ns_));
+                            wait_ms = std::clamp<int64_t>(rem_ns / 1'000'000LL, 10LL, 250LL);
+                        }
+                        if (vision_ttl_armed) {
+                            wait_ms = std::min<int64_t>(wait_ms, 100LL);
+                        }
+                        if (idle_park_armed) {
+                            const int64_t now_ns = now_steady_ns(clock_);
+                            const int64_t rem_ns = std::max<int64_t>(0LL, next_idle_park_due_ns() - now_ns);
+                            wait_ms = std::min<int64_t>(wait_ms, std::clamp<int64_t>((rem_ns + 999'999LL) / 1'000'000LL, 5LL, 100LL));
+                        }
+                        queue_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
+                            return stop_requested_ || idle_check_requested_ || !control_queue_.empty() || !job_queue_.empty();
+                        });
+                    } else {
+                        queue_cv_.wait(lk, [&]() {
+                            return stop_requested_ || idle_check_requested_ || !control_queue_.empty() || !job_queue_.empty();
+                        });
                     }
-                    if (vision_ttl_armed) {
-                        wait_ms = std::min<int64_t>(wait_ms, 100LL);
-                    }
-                    if (idle_park_armed) {
-                        const int64_t now_ns = now_steady_ns(clock_);
-                        const int64_t rem_ns = std::max<int64_t>(0LL, next_idle_park_due_ns() - now_ns);
-                        wait_ms = std::min<int64_t>(wait_ms, std::clamp<int64_t>((rem_ns + 999'999LL) / 1'000'000LL, 5LL, 100LL));
-                    }
-                    queue_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
-                        return stop_requested_ || idle_check_requested_ || !control_queue_.empty() || !job_queue_.empty();
-                    });
-                } else {
-                    queue_cv_.wait(lk, [&]() {
-                        return stop_requested_ || idle_check_requested_ || !control_queue_.empty() || !job_queue_.empty();
-                    });
+                    idle_check_requested_ = false;
                 }
-                idle_check_requested_ = false;
+                if (!control_queue_.empty()) {
+                    const auto& front = control_queue_.front();
+                    const bool is_lifecycle = (front->kind == ControlOp::Kind::LoadModel) ||
+                                              (front->kind == ControlOp::Kind::UnloadModel);
+                    const bool is_exclusive = (front->kind == ControlOp::Kind::RunBench) ||
+                                              (front->kind == ControlOp::Kind::RunAutoTune);
+                    const bool destructive  = is_lifecycle ||
+                                              is_exclusive ||
+                                              front->actions.clear_kv ||
+                                              front->actions.loop_count_changed;
+                    if (destructive) {
+                        block_new_admissions = true;
+                    }
+                    if (!has_active || !destructive || (is_lifecycle && front->force)) {
+                        ctrl = std::move(control_queue_.front());
+                        control_queue_.pop_front();
+                    }
+                }
+                if (stop_requested_ && !ctrl && !has_active && job_queue_.empty()) {
+                    lk.unlock();
+                    flush_pending_idle_parks(/*force_all=*/true);
+                    break;
+                }
             }
-            if (!control_queue_.empty()) {
-                const auto& front = control_queue_.front();
-                const bool is_lifecycle = (front->kind == ControlOp::Kind::LoadModel) ||
-                                          (front->kind == ControlOp::Kind::UnloadModel);
-                const bool is_exclusive = (front->kind == ControlOp::Kind::RunBench) ||
-                                          (front->kind == ControlOp::Kind::RunAutoTune);
-                const bool destructive  = is_lifecycle ||
-                                          is_exclusive ||
-                                          front->actions.clear_kv ||
-                                          front->actions.loop_count_changed;
-                if (destructive) {
-                    block_new_admissions = true;
-                }
-                if (!has_active || !destructive || (is_lifecycle && front->force)) {
-                    ctrl = std::move(control_queue_.front());
-                    control_queue_.pop_front();
-                }
+
+            if (ctrl) {
+                execute_control(*ctrl);
+                continue;
             }
-            if (stop_requested_ && !ctrl && !has_active && job_queue_.empty()) {
-                lk.unlock();
+
+            if (stop_requested_) {
+                for (auto& s : slots_) {
+                    if (s.phase != SlotPhase::Idle) {
+                        fail_slot(s, core::Status::Error(core::ErrorCode::InternalError, "server shutting down"));
+                    }
+                }
                 flush_pending_idle_parks(/*force_all=*/true);
                 break;
             }
-        }
 
-        if (ctrl) {
-            execute_control(*ctrl);
-            continue;
-        }
+            const auto rc = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
 
-        if (stop_requested_) {
+            // 1. Evaluate Thermal & VRAM SystemHealthGuard
+            core::HealthDecision health_dec{};
+            health_dec.max_active_slots = cfg_.num_slots;
+            health_dec.draft_n_max_cap  = rc.draft_n_max;
+            if (health_guard_) {
+                health_dec = health_guard_->evaluate(cfg_.num_slots, rc.draft_n_max);
+                std::lock_guard<std::mutex> lk(state_mu_);
+                cached_health_ = health_dec;
+            }
+
+            // 2. Admit highest-priority eligible queued jobs into idle slots (paused while draining for hot-swap/control)
+            if (!block_new_admissions) {
+                admit_queued_jobs(rc, health_dec.max_active_slots);
+            }
+
+            // 3. Classify active slots into Prefill vs Decode (reaping cancelled slots immediately)
+            std::vector<uint32_t> prefill_indices;
+            std::vector<uint32_t> decode_indices;
+            prefill_indices.reserve(slots_.size());
+            decode_indices.reserve(slots_.size());
+
             for (auto& s : slots_) {
-                if (s.phase != SlotPhase::Idle) {
-                    fail_slot(s, core::Status::Error(core::ErrorCode::InternalError, "server shutting down"));
+                if (s.phase == SlotPhase::Idle) {
+                    continue;
+                }
+                if (!s.ch || s.ch->cancelled.load(std::memory_order_acquire)) {
+                    record_cancelled_slot(s);
+                    reset_slot_idle(s);
+                    continue;
+                }
+                if (s.phase == SlotPhase::Prefill) {
+                    prefill_indices.push_back(s.slot_id);
+                } else {
+                    decode_indices.push_back(s.slot_id);
                 }
             }
-            flush_pending_idle_parks(/*force_all=*/true);
-            break;
-        }
 
-        const auto rc = (runtime_config_ != nullptr) ? runtime_config_->snapshot() : RuntimeConfigSnapshot{};
-
-        // 1. Evaluate Thermal & VRAM SystemHealthGuard
-        core::HealthDecision health_dec{};
-        health_dec.max_active_slots = cfg_.num_slots;
-        health_dec.draft_n_max_cap  = rc.draft_n_max;
-        if (health_guard_) {
-            health_dec = health_guard_->evaluate(cfg_.num_slots, rc.draft_n_max);
-            std::lock_guard<std::mutex> lk(state_mu_);
-            cached_health_ = health_dec;
-        }
-
-        // 2. Admit highest-priority eligible queued jobs into idle slots (paused while draining for hot-swap/control)
-        if (!block_new_admissions) {
-            admit_queued_jobs(rc, health_dec.max_active_slots);
-        }
-
-        // 3. Classify active slots into Prefill vs Decode (reaping cancelled slots immediately)
-        std::vector<uint32_t> prefill_indices;
-        std::vector<uint32_t> decode_indices;
-        prefill_indices.reserve(slots_.size());
-        decode_indices.reserve(slots_.size());
-
-        for (auto& s : slots_) {
-            if (s.phase == SlotPhase::Idle) {
+            if (prefill_indices.empty() && decode_indices.empty()) {
                 continue;
             }
-            if (!s.ch || s.ch->cancelled.load(std::memory_order_acquire)) {
-                record_cancelled_slot(s);
-                reset_slot_idle(s);
-                continue;
+
+            // 4. Chunked Prefill + Decode Interleaving (--decode-deadline-ms)
+            if (!prefill_indices.empty()) {
+                const bool has_decoding      = !decode_indices.empty();
+                const uint32_t deadline_ms   = rc.decode_deadline_ms;
+                const int64_t  deadline_ns   = static_cast<int64_t>(deadline_ms) * 1'000'000LL;
+                const int64_t  now_ns        = now_steady_ns(clock_);
+                const bool     deadline_past = has_decoding && (deadline_ms > 0u) &&
+                                               (last_decode_tick_ns_ > 0) &&
+                                               ((now_ns - last_decode_tick_ns_) >= deadline_ns);
+
+                if (!deadline_past) {
+                    const uint32_t p_slot_id = prefill_indices[prefill_rr_cursor_ % prefill_indices.size()];
+                    ++prefill_rr_cursor_;
+                    const bool use_bounded_slice = has_decoding && (deadline_ms > 0u);
+                    const uint32_t eff_slice = use_bounded_slice
+                                                   ? compute_interleave_prefill_chunk(
+                                                         cfg_.interleave_prefill_chunk, deadline_ms)
+                                                   : cfg_.interleave_prefill_chunk;
+                    if (use_bounded_slice) {
+                        std::lock_guard<std::mutex> lk(state_mu_);
+                        ++prefill_interleaves_total_;
+                    }
+                    executing_slots.assign(1u, p_slot_id);
+                    step_prefill_slot(slots_[p_slot_id], use_bounded_slice, eff_slice);
+                    executing_slots.clear();
+                    last_activity_ns_ = now_steady_ns(clock_);
+                }
             }
-            if (s.phase == SlotPhase::Prefill) {
-                prefill_indices.push_back(s.slot_id);
-            } else {
-                decode_indices.push_back(s.slot_id);
-            }
-        }
 
-        if (prefill_indices.empty() && decode_indices.empty()) {
-            continue;
-        }
-
-        // 4. Chunked Prefill + Decode Interleaving (--decode-deadline-ms)
-        if (!prefill_indices.empty()) {
-            const bool has_decoding      = !decode_indices.empty();
-            const uint32_t deadline_ms   = rc.decode_deadline_ms;
-            const int64_t  deadline_ns   = static_cast<int64_t>(deadline_ms) * 1'000'000LL;
-            const int64_t  now_ns        = now_steady_ns(clock_);
-            const bool     deadline_past = has_decoding && (deadline_ms > 0u) &&
-                                           (last_decode_tick_ns_ > 0) &&
-                                           ((now_ns - last_decode_tick_ns_) >= deadline_ns);
-
-            if (!deadline_past) {
-                const uint32_t p_slot_id = prefill_indices[prefill_rr_cursor_ % prefill_indices.size()];
-                ++prefill_rr_cursor_;
-                const bool use_bounded_slice = has_decoding && (deadline_ms > 0u);
-                const uint32_t eff_slice = use_bounded_slice
-                                               ? compute_interleave_prefill_chunk(
-                                                     cfg_.interleave_prefill_chunk, deadline_ms)
-                                               : cfg_.interleave_prefill_chunk;
-                if (use_bounded_slice) {
+            // 5. Re-collect decode slots (includes any slot that just finished prefill OR wait: if a slot
+            //    just finished prefill and emitted its first token, existing decode slots still need their tick!)
+            if (!decode_indices.empty()) {
+                std::vector<uint32_t> active_decode;
+                active_decode.reserve(decode_indices.size());
+                for (uint32_t sidx : decode_indices) {
+                    if (slots_[sidx].phase == SlotPhase::Decode) {
+                        active_decode.push_back(sidx);
+                    }
+                }
+                const uint32_t eff_n_max = compute_adaptive_draft_n_max(
+                    rc.draft_n_max,
+                    static_cast<uint32_t>(active_decode.size()),
+                    health_dec.draft_n_max_cap,
+                    cfg_.adaptive_draft_curve);
+                {
                     std::lock_guard<std::mutex> lk(state_mu_);
-                    ++prefill_interleaves_total_;
+                    active_draft_n_max_ = eff_n_max;
                 }
-                step_prefill_slot(slots_[p_slot_id], use_bounded_slice, eff_slice);
-                last_activity_ns_ = now_steady_ns(clock_);
+                if (!active_decode.empty()) {
+                    executing_slots = active_decode;
+                    step_decode_slots(active_decode, rc, eff_n_max);
+                    executing_slots.clear();
+                    last_decode_tick_ns_ = now_steady_ns(clock_);
+                    last_activity_ns_    = last_decode_tick_ns_;
+                    refresh_cached_telemetry();
+                }
+            } else {
+                // Update active_draft_n_max telemetry cleanly even while only prefilling
+                const uint32_t n_dec_after = [&]() {
+                    uint32_t c = 0u;
+                    for (const auto& s : slots_) {
+                        if (s.phase == SlotPhase::Decode) ++c;
+                    }
+                    return c;
+                }();
+                const uint32_t eff_n_max = compute_adaptive_draft_n_max(
+                    rc.draft_n_max,
+                    std::max<uint32_t>(1u, n_dec_after),
+                    health_dec.draft_n_max_cap,
+                    cfg_.adaptive_draft_curve);
+                {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    active_draft_n_max_ = eff_n_max;
+                }
+                if (n_dec_after > 0u) {
+                    last_decode_tick_ns_ = now_steady_ns(clock_);
+                }
             }
-        }
 
-        // 5. Re-collect decode slots (includes any slot that just finished prefill OR wait: if a slot
-        //    just finished prefill and emitted its first token, existing decode slots still need their tick!)
-        if (!decode_indices.empty()) {
-            std::vector<uint32_t> active_decode;
-            active_decode.reserve(decode_indices.size());
-            for (uint32_t sidx : decode_indices) {
-                if (slots_[sidx].phase == SlotPhase::Decode) {
-                    active_decode.push_back(sidx);
-                }
+            // 6. Optional thermal/VRAM critical cool-down pacing (interruptible on stop)
+            if (health_dec.cooldown_ms > 0u) {
+                std::unique_lock<std::mutex> lk(queue_mu_);
+                queue_cv_.wait_for(
+                    lk,
+                    std::chrono::milliseconds(health_dec.cooldown_ms),
+                    [&]() { return stop_requested_; });
             }
-            const uint32_t eff_n_max = compute_adaptive_draft_n_max(
-                rc.draft_n_max,
-                static_cast<uint32_t>(active_decode.size()),
-                health_dec.draft_n_max_cap,
-                cfg_.adaptive_draft_curve);
-            {
-                std::lock_guard<std::mutex> lk(state_mu_);
-                active_draft_n_max_ = eff_n_max;
-            }
-            if (!active_decode.empty()) {
-                step_decode_slots(active_decode, rc, eff_n_max);
-                last_decode_tick_ns_ = now_steady_ns(clock_);
-                last_activity_ns_    = last_decode_tick_ns_;
-                refresh_cached_telemetry();
-            }
-        } else {
-            // Update active_draft_n_max telemetry cleanly even while only prefilling
-            const uint32_t n_dec_after = [&]() {
-                uint32_t c = 0u;
-                for (const auto& s : slots_) {
-                    if (s.phase == SlotPhase::Decode) ++c;
-                }
-                return c;
-            }();
-            const uint32_t eff_n_max = compute_adaptive_draft_n_max(
-                rc.draft_n_max,
-                std::max<uint32_t>(1u, n_dec_after),
-                health_dec.draft_n_max_cap,
-                cfg_.adaptive_draft_curve);
-            {
-                std::lock_guard<std::mutex> lk(state_mu_);
-                active_draft_n_max_ = eff_n_max;
-            }
-            if (n_dec_after > 0u) {
-                last_decode_tick_ns_ = now_steady_ns(clock_);
-            }
-        }
-
-        // 6. Optional thermal/VRAM critical cool-down pacing (interruptible on stop)
-        if (health_dec.cooldown_ms > 0u) {
-            std::unique_lock<std::mutex> lk(queue_mu_);
-            queue_cv_.wait_for(
-                lk,
-                std::chrono::milliseconds(health_dec.cooldown_ms),
-                [&]() { return stop_requested_; });
+        } catch (const std::exception& ex) {
+            handle_worker_exception(ex.what(), executing_slots, ctrl);
+        } catch (...) {
+            handle_worker_exception("unknown non-std exception", executing_slots, ctrl);
         }
     }
 }
