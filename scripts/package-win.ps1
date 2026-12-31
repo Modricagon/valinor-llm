@@ -64,8 +64,12 @@ if (-not $RocmPath) {
     if ($env:ROCM_PATH -and (Test-Path $env:ROCM_PATH)) {
         $RocmPath = $env:ROCM_PATH
     } else {
-        $hint = 'C:\Users\Chris\StrataBuild\q4lite\saatvik-viniak-Strata-8edd104\.rocm-win\Lib\site-packages\_rocm_sdk_devel'
-        if (Test-Path $hint) { $RocmPath = $hint }
+        foreach ($hint in @(
+            "$env:LOCALAPPDATA\Valinor\rocm-10.2",
+            'C:\Users\Chris\StrataBuild\q4lite\saatvik-viniak-Strata-8edd104\.rocm-win\Lib\site-packages\_rocm_sdk_devel'
+        )) {
+            if ($hint -and (Test-Path $hint)) { $RocmPath = $hint; break }
+        }
     }
 }
 
@@ -138,10 +142,14 @@ if errorlevel 1 exit /b 1
 
     if (-not $SkipNative -and $HasNativeTree) {
         Write-Host "==> Building standalone Valinor Native (valinor-server.exe + valinor-engine.exe)..."
+        $NativePathPrefix = "$RocmPath\bin;$RocmPath\lib\llvm\bin;$(Split-Path $NinjaExe)"
+        if ($GitExe) {
+            $NativePathPrefix = "$(Split-Path $GitExe);$NativePathPrefix"
+        }
         $NativeBatch = @"
 @echo off
 call "$VcVars" >nul
-set "PATH=$RocmPath\bin;$RocmPath\lib\llvm\bin;$(Split-Path $NinjaExe);%PATH%"
+set "PATH=$NativePathPrefix;%PATH%"
 "$CmakeExe" -S "$NativeSourceDir" -B "$FullNativeBuildDir" -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DVALINOR_ENABLE_HIP=ON ^

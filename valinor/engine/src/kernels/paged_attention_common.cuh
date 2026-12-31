@@ -1599,7 +1599,7 @@ __device__ __forceinline__ void run_paged_fa2_prefill_wmma_128x32_body(
                     const uint32_t kv_t      = my_kv0 + ltok;
                     const bool     tok_valid = my_valid && (interior || ((kv_t >= tile_kv_start) && (kv_t < tile_kv_end)));
                     if (tok_valid) {
-                        #pragma unroll
+                        #pragma unroll 1
                         for (uint32_t sb = 0u; sb < kNSub; ++sb) {
                             const uint32_t d = (sb << 5u) + lane;
                             smem.main.k_lds[lds_t0 + dt][d] =
@@ -1662,7 +1662,7 @@ __device__ __forceinline__ void run_paged_fa2_prefill_wmma_128x32_body(
                         smem.main.vt_lds[d0 + 0u][lds_t0 + dt] = h2[0];
                         smem.main.vt_lds[d0 + 1u][lds_t0 + dt] = h2[1];
                     } else if (tok_valid) {
-                        #pragma unroll
+                        #pragma unroll 1
                         for (uint32_t sb = 0u; sb < kNSub; ++sb) {
                             const uint32_t d = (sb << 5u) + lane;
                             smem.main.vt_lds[d][lds_t0 + dt] =
@@ -1679,7 +1679,7 @@ __device__ __forceinline__ void run_paged_fa2_prefill_wmma_128x32_body(
         }
         lds_barrier();
 
-        // 3. S0 = Q @ K[0..15]^T, S1 = Q @ K[16..31]^T (ZERO ds_load for Q; split loops keep live kf minimal!)
+        // 3. S0 = Q @ K[0..15]^T, S1 = Q @ K[16..31]^T (ZERO ds_load for Q; 1-deep kf + GFX11 sched_barrier bounds VGPRs!)
         Float8 s_acc0 = wmma_zero_acc();
         {
             WmmaFragAB kf = wmma_load_frag_lds(&smem.main.k_lds[0][0], kQStride, lane);
@@ -1690,6 +1690,9 @@ __device__ __forceinline__ void run_paged_fa2_prefill_wmma_128x32_body(
                     kf = wmma_load_frag_lds(&smem.main.k_lds[0][(db + 1u) * 16u], kQStride, lane);
                 }
                 s_acc0 = wmma_f32_16x16x16_f16(q_reg[db], kf_cur, s_acc0);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
             }
         }
         Float8 s_acc1 = wmma_zero_acc();
@@ -1702,6 +1705,9 @@ __device__ __forceinline__ void run_paged_fa2_prefill_wmma_128x32_body(
                     kf = wmma_load_frag_lds(&smem.main.k_lds[16][(db + 1u) * 16u], kQStride, lane);
                 }
                 s_acc1 = wmma_f32_16x16x16_f16(q_reg[db], kf_cur, s_acc1);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
             }
         }
 
@@ -1800,7 +1806,7 @@ __device__ __forceinline__ void run_paged_fa2_prefill_wmma_128x32_body(
         }
         wave_lds_fence();
 
-        // 5. Direct FA2 accumulation: O += P0 @ V0 + P1 @ V1 (ZERO pv temp VGPRs, ZERO post-WMMA FMAs!)
+        // 5. Direct FA2 accumulation: O += P0 @ V0 + P1 @ V1 (ZERO pv temp VGPRs, 1-deep vf + GFX11 sched_barrier!)
         {
             const WmmaFragAB pf0 = wmma_load_frag_lds(&smem.main.p_lds[w_t0][0], kPStride, lane);
             WmmaFragAB vf = wmma_load_frag_lds(&smem.main.vt_lds[0][0], kPStride, lane);
@@ -1811,6 +1817,9 @@ __device__ __forceinline__ void run_paged_fa2_prefill_wmma_128x32_body(
                     vf = wmma_load_frag_lds(&smem.main.vt_lds[(db + 1u) * 16u][0], kPStride, lane);
                 }
                 o_acc[db] = wmma_f32_16x16x16_f16(pf0, vf_cur, o_acc[db]);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
             }
         }
         {
@@ -1823,6 +1832,9 @@ __device__ __forceinline__ void run_paged_fa2_prefill_wmma_128x32_body(
                     vf = wmma_load_frag_lds(&smem.main.vt_lds[(db + 1u) * 16u][16], kPStride, lane);
                 }
                 o_acc[db] = wmma_f32_16x16x16_f16(pf1, vf_cur, o_acc[db]);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+                __builtin_amdgcn_sched_barrier(0);
+#endif
             }
         }
         lds_barrier();
@@ -2428,7 +2440,7 @@ __global__ void k_paged_fa2_decode_wmma_gqa(
                                   (blk_kv0 >= tile_kv_start_hi) &&
                                   (blk_kv0 + 32u <= tile_kv_end_lo);
 
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__GFX11__)
+#if defined(__GFX12__) || defined(__GFX11__)
         constexpr bool kUseFastCompactGqa = (HEAD_DIM == 128u);
 #else
         constexpr bool kUseFastCompactGqa = false;
