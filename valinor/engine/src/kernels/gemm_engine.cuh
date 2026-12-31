@@ -4053,17 +4053,10 @@ core::Status launch_trait_gemm(
     const uint32_t n_row_tiles = W.tile_rows_count();
     const uint32_t n_col_tiles = W.tile_cols_count();
 
-    if (T == 1u) {
-        hipLaunchKernelGGL(
-            (k_gemm_decode_t1<Trait, OutT>),
-            dim3(n_row_tiles, split_k),
-            dim3(128u),
-            0,
-            stream.native_handle(),
-            w_ptr, x_ptr, y_out, scratch_partials,
-            W.rows, W.cols, n_col_tiles, split_k, accumulate, silu_gate_mul);
-        return detail_launch::check_hip_launch("k_gemm_decode_t1");
-    }
+    // Unified T = 1..16 Register-Direct Wave32 WMMA decode path:
+    //   - Guarantees bit-exact row-0 parity between T=1 (no-draft) and T=2..16 (DFlash2 verify)
+    //     across every dense projection (same decode_half16_f16, WMMA, split-K, and reduction order).
+    //   - Unlocks NT streaming, 1-sb prefetch, LDS-LUT, and tuned 2w/4w/8w dispatch at T=1!
     if (T <= 16u) {
         const bool aligned_k256 = ((W.cols & 255u) == 0u);
         const bool aligned_k32  =
@@ -4338,17 +4331,6 @@ core::Status launch_trait_swiglu_f16(
         p_up = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(scratch_partials) + one_bytes);
     }
 
-    if (T == 1u) {
-        hipLaunchKernelGGL(
-            (k_swiglu_decode_t1<Trait>),
-            dim3(n_row_tiles, split_k),
-            dim3(128u),
-            0,
-            stream.native_handle(),
-            wg_ptr, wu_ptr, x_ptr, y_ptr, p_gate, p_up,
-            W_gate.rows, W_gate.cols, n_col_tiles, split_k);
-        return detail_launch::check_hip_launch("k_swiglu_decode_t1");
-    }
     if (T <= 16u) {
         const bool aligned_k256 = ((W_gate.cols & 255u) == 0u);
         const bool aligned_k32  =
@@ -4488,16 +4470,6 @@ core::Status launch_trait_qkvg_f16(
         return guard.status();
     }
     const auto* x_ptr = static_cast<const _Float16*>(x_f16);
-    if (pack.T == 1u) {
-        hipLaunchKernelGGL(
-            (k_qkvg_decode_t1<Trait>),
-            dim3(pack.total_row_tiles, pack.split_k),
-            dim3(128u),
-            0,
-            stream.native_handle(),
-            pack, x_ptr);
-        return detail_launch::check_hip_launch("k_qkvg_decode_t1");
-    }
     if (pack.T <= 16u) {
         const bool aligned_k256 = ((pack.K & 255u) == 0u);
         const bool aligned_k32  =
@@ -4717,19 +4689,6 @@ core::Status launch_trait_gemm_f32_peer_f16(
     auto*       peer_f16       = static_cast<uint16_t*>(peer.peer_dst_f16);
     const uint32_t n_row_tiles = W.tile_rows_count();
     const uint32_t n_col_tiles = W.tile_cols_count();
-
-    if (T == 1u) {
-        hipLaunchKernelGGL(
-            (k_gemm_decode_t1_peer_f16<Trait>),
-            dim3(n_row_tiles, 1u),
-            dim3(128u),
-            0,
-            stream.native_handle(),
-            w_ptr, x_ptr, y_f32, W.rows, W.cols, n_col_tiles,
-            peer_f16, peer.local_done_counter, peer.peer_signal_dev,
-            peer.step_params_dev, peer.phase_id, peer.local_also_f16);
-        return detail_launch::check_hip_launch("k_gemm_decode_t1_peer_f16");
-    }
 
     if (T > 16u) {
         const uint32_t grid_x = (W.rows + 63u) / 64u;

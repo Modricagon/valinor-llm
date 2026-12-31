@@ -302,12 +302,13 @@ uint32_t select_gemm_split_k(
     }
 
     const uint32_t n_row_tiles = static_cast<uint32_t>(align_up_32(N) / kTileRows);
-    const uint32_t target_wgs  = (T == 1u) ? 256u : ((n_row_tiles <= 32u) ? 256u : 128u);
-    const uint32_t min_k_tiles = (T >= 2u && n_row_tiles <= 32u && n_col_tiles >= 16u) ? 2u : kMinKTilesPerSplit;
+    const uint32_t target_wgs  = (n_row_tiles <= 32u) ? 256u : 128u;
+    const uint32_t min_k_tiles = (n_row_tiles <= 32u && n_col_tiles >= 16u) ? 2u : kMinKTilesPerSplit;
     // For medium-N matrices (e.g. DFlash2 BF16 conv_proj rt=52, N=1664, and Cascade-3
     // Mamba2 W_out / Attn W_o / shared_down rt=84, ct=8..15), split_k=1 avoids split-K
-    // reduce launch/scratch overhead AND unlocks fused peer_f16 on TP=2!
-    if (T >= 2u && n_row_tiles > 32u && n_row_tiles < target_wgs && n_col_tiles >= 8u) {
+    // reduce launch/scratch overhead, unlocks fused peer_f16 on TP=2, and keeps T=1
+    // numerically bit-exact with T=2..16 speculative verification!
+    if (n_row_tiles > 32u && n_row_tiles < target_wgs && n_col_tiles >= 8u) {
         return 1u;
     }
     if (n_row_tiles >= target_wgs || n_col_tiles < (kMinKTilesPerSplit * 2u)) {

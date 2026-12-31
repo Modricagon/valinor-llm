@@ -48,6 +48,7 @@ struct MoeGroupedSchedule {
     const uint32_t* sorted_pair_idx       = nullptr; // Optional [M] pair index for gather-free decode UP (T <= 16)
     uint32_t        max_m_tiles           = 0u;      // Static grid.y bound (100% HIP Graph capturable)
     uint32_t        row_tile_stride_bytes = 0u;      // 0 => default n_col_tiles * kTileBytes; else compact row-tile stride
+    uint32_t        tile_bm               = 64u;     // Active M-tile height (16 decode/verify, 64/128 prefill)
 };
 
 // Per-quant homogeneous kernel entry-point table (registered by each quants/<name>.hip TU).

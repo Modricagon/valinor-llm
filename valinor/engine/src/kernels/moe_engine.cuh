@@ -442,10 +442,12 @@ __global__ void k_moe_grouped_prefill_fp16(
     const uint32_t*    __restrict__ tile_expert_id,
     const uint32_t*    __restrict__ tile_m_start,
     const uint32_t*    __restrict__ tile_m_count,
+    const uint32_t*    __restrict__ sorted_pair_idx,
     const _Float16*    __restrict__ x_sorted_f16,
     OutT*              __restrict__ y_sorted,
     uint32_t N,
     uint32_t K,
+    uint32_t top_k,
     uint32_t n_row_tiles,
     uint32_t n_col_tiles,
     uint32_t row_tile_stride_bytes) {
@@ -488,14 +490,19 @@ __global__ void k_moe_grouped_prefill_fp16(
 
     const auto*     w_data = static_cast<const uint8_t*>(expert_ptrs[expert_id]);
     const uint8_t*  w_base = valid_rt ? (w_data + static_cast<size_t>(dec_rt) * static_cast<size_t>(row_tile_stride_bytes)) : nullptr;
-    const _Float16* x_tile = x_sorted_f16 + static_cast<size_t>(m_start) * K;
     OutT*           y_tile = y_sorted + static_cast<size_t>(m_start) * N;
 
-    const bool fast_k8 = ((K & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(x_tile) & 15u) == 0u);
+    const bool fast_k8 = ((K & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(x_sorted_f16) & 15u) == 0u);
     const bool valid_x0 = (x_r0 < m_cnt);
     const bool valid_x1 = (x_r1 < m_cnt);
-    const _Float16* x_ptr0 = valid_x0 ? (x_tile + static_cast<size_t>(x_r0) * K) : nullptr;
-    const _Float16* x_ptr1 = valid_x1 ? (x_tile + static_cast<size_t>(x_r1) * K) : nullptr;
+    const uint32_t x_row_idx0 = valid_x0
+        ? ((sorted_pair_idx != nullptr) ? (sorted_pair_idx[m_start + x_r0] / top_k) : (m_start + x_r0))
+        : 0u;
+    const uint32_t x_row_idx1 = valid_x1
+        ? ((sorted_pair_idx != nullptr) ? (sorted_pair_idx[m_start + x_r1] / top_k) : (m_start + x_r1))
+        : 0u;
+    const _Float16* x_ptr0 = valid_x0 ? (x_sorted_f16 + static_cast<size_t>(x_row_idx0) * K) : nullptr;
+    const _Float16* x_ptr1 = valid_x1 ? (x_sorted_f16 + static_cast<size_t>(x_row_idx1) * K) : nullptr;
 
     auto load_x8_vec = [&](const _Float16* xp, uint32_t k_sb) -> uint4 {
         if (xp == nullptr) {
@@ -647,6 +654,283 @@ __global__ void k_moe_grouped_prefill_fp16(
             const size_t base1 = static_cast<size_t>(lt1) * N;
             if (row0 < N) moe_store_elem<OutT, kRelu2>(y_tile, base1 + row0, acc10[i]);
             if (row1 < N) moe_store_elem<OutT, kRelu2>(y_tile, base1 + row1, acc11[i]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3b. High-Throughput Grouped FP16 WMMA Prefill Kernel (BM=128, BN=128, BK=32)
+//     - Grid: (ceil(N/128), max_m_tiles), Block: 256 (8 waves), ONLY 20 KiB LDS!
+//     - Fits experts with <= 128 routed tokens into a SINGLE M-tile -> cuts
+//       GDDR6 + PCIe expert weight reads & dequant ALU nearly in HALF vs BM=64!
+//     - Software-prefetched uint4 X + HasRawPrefetch16 W across all 16 WMMAs
+//       with ping-pong B fragments (exact same 20 KiB / 0 B spill layout as
+//       run_gemm_prefill_wmma_128x128_body across ALL 33 Tier-A quants!).
+// ---------------------------------------------------------------------------
+template <typename Trait, bool kRelu2, typename OutT>
+__launch_bounds__(256)
+__global__ void k_moe_grouped_prefill_fp16_128x128(
+    const void* const* __restrict__ expert_ptrs,
+    const uint32_t*    __restrict__ tile_count_dev,
+    const uint32_t*    __restrict__ tile_expert_id,
+    const uint32_t*    __restrict__ tile_m_start,
+    const uint32_t*    __restrict__ tile_m_count,
+    const uint32_t*    __restrict__ sorted_pair_idx,
+    const _Float16*    __restrict__ x_sorted_f16,
+    OutT*              __restrict__ y_sorted,
+    uint32_t N,
+    uint32_t K,
+    uint32_t top_k,
+    uint32_t n_row_tiles,
+    uint32_t n_col_tiles,
+    uint32_t row_tile_stride_bytes) {
+    (void)n_col_tiles;
+    const uint32_t tile_idx = blockIdx.y;
+    if (tile_idx >= tile_count_dev[0]) {
+        return;
+    }
+    const uint32_t m_cnt    = tile_m_count[tile_idx];
+    const uint32_t total_sb = (K + 31u) >> 5u;
+    if (m_cnt == 0u || total_sb == 0u) {
+        return;
+    }
+
+    __shared__ _Float16 lds_x[128][40];
+    __shared__ _Float16 lds_w[128][40];
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t wave_id = tid >> 5u; // 0..7
+    const uint32_t lane    = tid & 31u; // 0..31
+    const uint32_t wave_m  = wave_id >> 1u; // 0..3: tokens 0..31, 32..63, 64..95, 96..127
+    const uint32_t wave_n  = wave_id & 1u;  // 0..1: rows   0..63, 64..127
+
+    const uint32_t pref_n_tile  = blockIdx.x;
+    const uint32_t r_base       = pref_n_tile * 128u;
+    const uint32_t rt_idx       = wave_id >> 1u; // 0..3: 4 row tiles = 128 output rows
+    const uint32_t dec_rt       = pref_n_tile * 4u + rt_idx;
+    const bool     valid_dec_rt = (dec_rt < n_row_tiles);
+    const uint32_t tile_row     = (wave_id & 1u) * 16u + (lane >> 1u); // 0..31
+    const uint32_t col_half     = lane & 1u;                            // 0..1 (16 cols)
+    const uint32_t lds_w_row    = rt_idx * 32u + tile_row;
+    const uint32_t lds_w_col    = col_half * 16u;
+
+    const uint32_t x_r0  = tid >> 2u;       // 0..63
+    const uint32_t x_r1  = x_r0 + 64u;      // 64..127
+    const uint32_t x_col = (tid & 3u) * 8u; // 0, 8, 16, 24
+
+    const uint32_t expert_id = tile_expert_id[tile_idx];
+    const uint32_t m_start   = tile_m_start[tile_idx];
+
+    const auto*     w_data = static_cast<const uint8_t*>(expert_ptrs[expert_id]);
+    const uint8_t*  w_base = valid_dec_rt ? (w_data + static_cast<size_t>(dec_rt) * static_cast<size_t>(row_tile_stride_bytes)) : nullptr;
+    OutT*           y_tile = y_sorted + static_cast<size_t>(m_start) * N;
+
+    const bool fast_k8 = ((K & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(x_sorted_f16) & 15u) == 0u);
+    const uint32_t x_row_idx0 = (x_r0 < m_cnt)
+        ? ((sorted_pair_idx != nullptr) ? (sorted_pair_idx[m_start + x_r0] / top_k) : (m_start + x_r0))
+        : 0u;
+    const uint32_t x_row_idx1 = (x_r1 < m_cnt)
+        ? ((sorted_pair_idx != nullptr) ? (sorted_pair_idx[m_start + x_r1] / top_k) : (m_start + x_r1))
+        : 0u;
+    const _Float16* x_ptr0 = (x_r0 < m_cnt) ? (x_sorted_f16 + static_cast<size_t>(x_row_idx0) * K) : nullptr;
+    const _Float16* x_ptr1 = (x_r1 < m_cnt) ? (x_sorted_f16 + static_cast<size_t>(x_row_idx1) * K) : nullptr;
+
+    auto load_x8_vec = [&](const _Float16* xp, uint32_t k_sb) -> uint4 {
+        if (xp == nullptr) {
+            return make_uint4(0u, 0u, 0u, 0u);
+        }
+        const uint32_t gk = k_sb + x_col;
+        if (fast_k8 && gk + 8u <= K) {
+            return *reinterpret_cast<const uint4*>(xp + gk);
+        }
+        _Float16 tmp[8];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            tmp[i] = (gk + i < K) ? xp[gk + i] : static_cast<_Float16>(0.0f);
+        }
+        uint4 v{};
+        __builtin_memcpy(&v, tmp, 16u);
+        return v;
+    };
+
+    Float8 acc00 = wmma_zero_acc();
+    Float8 acc01 = wmma_zero_acc();
+    Float8 acc02 = wmma_zero_acc();
+    Float8 acc03 = wmma_zero_acc();
+    Float8 acc10 = wmma_zero_acc();
+    Float8 acc11 = wmma_zero_acc();
+    Float8 acc12 = wmma_zero_acc();
+    Float8 acc13 = wmma_zero_acc();
+
+    const bool wave_has_m0 = (wave_m * 32u < m_cnt);
+    const bool wave_has_m1 = (wave_m * 32u + 16u < m_cnt);
+    constexpr bool kHasRawPrefetch = HasRawPrefetch16<Trait>;
+
+    // Prologue: prefetch subblock 0
+    uint4 xv0 = load_x8_vec(x_ptr0, 0u);
+    uint4 xv1 = load_x8_vec(x_ptr1, 0u);
+    const uint8_t* dec_tile_ptr = w_base;
+    typename Trait::TileHeader hdr{};
+    typename TraitRaw16OrEmpty<Trait>::type raw_w{};
+    uint4 wv0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 wv1 = make_uint4(0u, 0u, 0u, 0u);
+    if (valid_dec_rt) {
+        hdr = Trait::load_header(dec_tile_ptr, tile_row);
+        if constexpr (kHasRawPrefetch) {
+            raw_w = Trait::prefetch_raw_16(dec_tile_ptr, tile_row, col_half);
+        } else {
+            _Float16 w16[16];
+            Trait::decode_16_f16(dec_tile_ptr, hdr, tile_row, col_half, w16);
+            __builtin_memcpy(&wv0, w16, 16u);
+            __builtin_memcpy(&wv1, w16 + 8u, 16u);
+        }
+    }
+
+    #pragma unroll 1
+    for (uint32_t sb_abs = 0u; sb_abs < total_sb; ++sb_abs) {
+        const uint32_t cur_sb     = sb_abs & 7u;
+        const uint32_t nxt_sb_abs = sb_abs + 1u;
+        const bool     has_next   = (nxt_sb_abs < total_sb);
+        const uint32_t nxt_sb     = nxt_sb_abs & 7u;
+
+        *reinterpret_cast<uint4*>(&lds_x[x_r0][x_col]) = xv0;
+        *reinterpret_cast<uint4*>(&lds_x[x_r1][x_col]) = xv1;
+        if constexpr (kHasRawPrefetch) {
+            if (valid_dec_rt) {
+                _Float16 w16[16];
+                Trait::decode_raw_16_f16(raw_w, hdr, cur_sb * 2u + col_half, w16);
+                uint4 tv0{}, tv1{};
+                __builtin_memcpy(&tv0, w16, 16u);
+                __builtin_memcpy(&tv1, w16 + 8u, 16u);
+                *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = tv0;
+                *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = tv1;
+            } else {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = z;
+                *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = z;
+            }
+        } else {
+            *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col])      = wv0;
+            *reinterpret_cast<uint4*>(&lds_w[lds_w_row][lds_w_col + 8u]) = wv1;
+        }
+        lds_barrier();
+
+        // Prefetch NEXT X and NEXT raw W payload BEFORE all 16 WMMAs (hides GDDR6 & PCIe latency!)
+        if (has_next) {
+            const uint32_t k_next = nxt_sb_abs * 32u;
+            xv0 = load_x8_vec(x_ptr0, k_next);
+            xv1 = load_x8_vec(x_ptr1, k_next);
+            if constexpr (kHasRawPrefetch) {
+                if (valid_dec_rt) {
+                    if (nxt_sb == 0u) {
+                        dec_tile_ptr = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
+                        hdr          = Trait::load_header(dec_tile_ptr, tile_row);
+                    }
+                    raw_w = Trait::prefetch_raw_16(dec_tile_ptr, tile_row, nxt_sb * 2u + col_half);
+                }
+            }
+        }
+
+        // First 8 WMMAs (ks = 0) with ping-pong B fragments
+        if (wave_has_m0) {
+            const WmmaFragAB a0 = wmma_load_frag_lds(&lds_x[wave_m * 32u][0u], 40u, lane);
+            WmmaFragAB       b0 = wmma_load_frag_lds(&lds_w[wave_n * 64u + 0u][0u], 40u, lane);
+            WmmaFragAB       b1 = wmma_load_frag_lds(&lds_w[wave_n * 64u + 16u][0u], 40u, lane);
+            if (wave_has_m1) {
+                const WmmaFragAB a1 = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][0u], 40u, lane);
+                acc00 = wmma_f32_16x16x16_f16(a0, b0, acc00);
+                acc10 = wmma_f32_16x16x16_f16(a1, b0, acc10);
+                b0    = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][0u], 40u, lane);
+                acc01 = wmma_f32_16x16x16_f16(a0, b1, acc01);
+                acc11 = wmma_f32_16x16x16_f16(a1, b1, acc11);
+                b1    = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][0u], 40u, lane);
+                acc02 = wmma_f32_16x16x16_f16(a0, b0, acc02);
+                acc12 = wmma_f32_16x16x16_f16(a1, b0, acc12);
+                acc03 = wmma_f32_16x16x16_f16(a0, b1, acc03);
+                acc13 = wmma_f32_16x16x16_f16(a1, b1, acc13);
+            } else {
+                acc00 = wmma_f32_16x16x16_f16(a0, b0, acc00);
+                b0    = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][0u], 40u, lane);
+                acc01 = wmma_f32_16x16x16_f16(a0, b1, acc01);
+                b1    = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][0u], 40u, lane);
+                acc02 = wmma_f32_16x16x16_f16(a0, b0, acc02);
+                acc03 = wmma_f32_16x16x16_f16(a0, b1, acc03);
+            }
+        }
+
+        // Decode NEXT W chunk interleaved between ks=0 and ks=1 WMMAs for non-raw-prefetch traits
+        if constexpr (!kHasRawPrefetch) {
+            if (has_next && valid_dec_rt) {
+                if (nxt_sb == 0u) {
+                    dec_tile_ptr = w_base + static_cast<size_t>(nxt_sb_abs >> 3u) * Trait::kTileBytes;
+                    hdr          = Trait::load_header(dec_tile_ptr, tile_row);
+                }
+                _Float16 w16[16];
+                Trait::decode_16_f16(dec_tile_ptr, hdr, tile_row, nxt_sb * 2u + col_half, w16);
+                __builtin_memcpy(&wv0, w16, 16u);
+                __builtin_memcpy(&wv1, w16 + 8u, 16u);
+            }
+        }
+
+        // Second 8 WMMAs (ks = 1) with ping-pong B fragments
+        if (wave_has_m0) {
+            const WmmaFragAB a0 = wmma_load_frag_lds(&lds_x[wave_m * 32u][16u], 40u, lane);
+            WmmaFragAB       b0 = wmma_load_frag_lds(&lds_w[wave_n * 64u + 0u][16u], 40u, lane);
+            WmmaFragAB       b1 = wmma_load_frag_lds(&lds_w[wave_n * 64u + 16u][16u], 40u, lane);
+            if (wave_has_m1) {
+                const WmmaFragAB a1 = wmma_load_frag_lds(&lds_x[wave_m * 32u + 16u][16u], 40u, lane);
+                acc00 = wmma_f32_16x16x16_f16(a0, b0, acc00);
+                acc10 = wmma_f32_16x16x16_f16(a1, b0, acc10);
+                b0    = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][16u], 40u, lane);
+                acc01 = wmma_f32_16x16x16_f16(a0, b1, acc01);
+                acc11 = wmma_f32_16x16x16_f16(a1, b1, acc11);
+                b1    = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][16u], 40u, lane);
+                acc02 = wmma_f32_16x16x16_f16(a0, b0, acc02);
+                acc12 = wmma_f32_16x16x16_f16(a1, b0, acc12);
+                acc03 = wmma_f32_16x16x16_f16(a0, b1, acc03);
+                acc13 = wmma_f32_16x16x16_f16(a1, b1, acc13);
+            } else {
+                acc00 = wmma_f32_16x16x16_f16(a0, b0, acc00);
+                b0    = wmma_load_frag_lds(&lds_w[wave_n * 64u + 32u][16u], 40u, lane);
+                acc01 = wmma_f32_16x16x16_f16(a0, b1, acc01);
+                b1    = wmma_load_frag_lds(&lds_w[wave_n * 64u + 48u][16u], 40u, lane);
+                acc02 = wmma_f32_16x16x16_f16(a0, b0, acc02);
+                acc03 = wmma_f32_16x16x16_f16(a0, b1, acc03);
+            }
+        }
+        lds_barrier();
+    }
+
+    if (!wave_has_m0) {
+        return;
+    }
+
+    const uint32_t col  = wmma_out_col(lane);
+    const uint32_t row0 = r_base + wave_n * 64u + col;
+    const uint32_t row1 = row0 + 16u;
+    const uint32_t row2 = row0 + 32u;
+    const uint32_t row3 = row0 + 48u;
+    const uint32_t t0_b = wave_m * 32u;
+    const uint32_t t1_b = t0_b + 16u;
+
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t rm  = wmma_out_row(lane, i);
+        const uint32_t lt0 = t0_b + rm;
+        const uint32_t lt1 = t1_b + rm;
+        if (lt0 < m_cnt) {
+            const size_t base0 = static_cast<size_t>(lt0) * N;
+            if (row0 < N) moe_store_elem<OutT, kRelu2>(y_tile, base0 + row0, acc00[i]);
+            if (row1 < N) moe_store_elem<OutT, kRelu2>(y_tile, base0 + row1, acc01[i]);
+            if (row2 < N) moe_store_elem<OutT, kRelu2>(y_tile, base0 + row2, acc02[i]);
+            if (row3 < N) moe_store_elem<OutT, kRelu2>(y_tile, base0 + row3, acc03[i]);
+        }
+        if (wave_has_m1 && lt1 < m_cnt) {
+            const size_t base1 = static_cast<size_t>(lt1) * N;
+            if (row0 < N) moe_store_elem<OutT, kRelu2>(y_tile, base1 + row0, acc10[i]);
+            if (row1 < N) moe_store_elem<OutT, kRelu2>(y_tile, base1 + row1, acc11[i]);
+            if (row2 < N) moe_store_elem<OutT, kRelu2>(y_tile, base1 + row2, acc12[i]);
+            if (row3 < N) moe_store_elem<OutT, kRelu2>(y_tile, base1 + row3, acc13[i]);
         }
     }
 }
@@ -926,6 +1210,19 @@ core::Status launch_trait_moe_up_relu2_f16(
             x_ptr, y_ptr, N_local, K, top_k, n_col_tiles, row_stride);
         return detail_launch::check_hip_launch("k_moe_grouped_decode_wmma_up_relu2");
     }
+    if (sched.tile_bm == 128u) {
+        const uint32_t grid_x = (N_local + 127u) / 128u;
+        hipLaunchKernelGGL(
+            (k_moe_grouped_prefill_fp16_128x128<Trait, true, uint16_t>),
+            dim3(grid_x, sched.max_m_tiles),
+            dim3(256u),
+            0,
+            stream.native_handle(),
+            expert_ptrs_dev, sched.tile_count_dev, sched.tile_expert_id,
+            sched.tile_m_start, sched.tile_m_count, sched.sorted_pair_idx,
+            x_ptr, y_ptr, N_local, K, top_k, n_row_tiles, n_col_tiles, row_stride);
+        return detail_launch::check_hip_launch("k_moe_grouped_prefill_fp16_128x128_up_relu2");
+    }
     const uint32_t grid_x = (N_local + 63u) / 64u;
     hipLaunchKernelGGL(
         (k_moe_grouped_prefill_fp16<Trait, true, uint16_t>),
@@ -934,7 +1231,8 @@ core::Status launch_trait_moe_up_relu2_f16(
         0,
         stream.native_handle(),
         expert_ptrs_dev, sched.tile_count_dev, sched.tile_expert_id,
-        sched.tile_m_start, sched.tile_m_count, x_ptr, y_ptr, N_local, K, n_row_tiles, n_col_tiles, row_stride);
+        sched.tile_m_start, sched.tile_m_count, sched.sorted_pair_idx,
+        x_ptr, y_ptr, N_local, K, top_k, n_row_tiles, n_col_tiles, row_stride);
     return detail_launch::check_hip_launch("k_moe_grouped_prefill_fp16_up_relu2");
 }
 
@@ -983,6 +1281,19 @@ core::Status launch_trait_moe_down_f32(
             x_ptr, down_f32, N_out, K_local, top_k, n_col_tiles, row_stride);
         return detail_launch::check_hip_launch("k_moe_grouped_decode_wmma_down");
     }
+    if (sched.tile_bm == 128u) {
+        const uint32_t grid_x = (N_out + 127u) / 128u;
+        hipLaunchKernelGGL(
+            (k_moe_grouped_prefill_fp16_128x128<Trait, false, float>),
+            dim3(grid_x, sched.max_m_tiles),
+            dim3(256u),
+            0,
+            stream.native_handle(),
+            expert_ptrs_dev, sched.tile_count_dev, sched.tile_expert_id,
+            sched.tile_m_start, sched.tile_m_count, static_cast<const uint32_t*>(nullptr),
+            x_ptr, down_f32, N_out, K_local, top_k, n_row_tiles, n_col_tiles, row_stride);
+        return detail_launch::check_hip_launch("k_moe_grouped_prefill_fp16_128x128_down");
+    }
     const uint32_t grid_x = (N_out + 63u) / 64u;
     hipLaunchKernelGGL(
         (k_moe_grouped_prefill_fp16<Trait, false, float>),
@@ -991,7 +1302,8 @@ core::Status launch_trait_moe_down_f32(
         0,
         stream.native_handle(),
         expert_ptrs_dev, sched.tile_count_dev, sched.tile_expert_id,
-        sched.tile_m_start, sched.tile_m_count, x_ptr, down_f32, N_out, K_local, n_row_tiles, n_col_tiles, row_stride);
+        sched.tile_m_start, sched.tile_m_count, static_cast<const uint32_t*>(nullptr),
+        x_ptr, down_f32, N_out, K_local, top_k, n_row_tiles, n_col_tiles, row_stride);
     return detail_launch::check_hip_launch("k_moe_grouped_prefill_fp16_down");
 }
 

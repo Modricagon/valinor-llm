@@ -2597,6 +2597,35 @@ void ServerScheduler::admit_queued_jobs(const RuntimeConfigSnapshot& rc, uint32_
     }
 }
 
+void ServerScheduler::try_recover_premature_think_eog(SlotContext& slot, int32_t& tok) {
+    if (!tokenizer_.is_eog(tok, false) ||
+        !slot.req.is_chat ||
+        slot.effective_parser_fmt != ParserFormat::GenericThink ||
+        slot.effective_reasoning_budget == 0 ||
+        slot.think_close_forced ||
+        !slot.parser || !slot.parser->in_reasoning() ||
+        !slot.final_res.content.empty() ||
+        slot.effective_max_tokens < slot.final_res.completion_tokens + 16u) {
+        return;
+    }
+    engine::vocab::EncodeOptions close_opts{};
+    close_opts.add_bos       = false;
+    close_opts.add_eos       = false;
+    close_opts.parse_special = true;
+    auto close_enc = tokenizer_.encode("</think>\n", close_opts);
+    if (!close_enc.ok() || close_enc.value().empty()) {
+        close_enc = tokenizer_.encode("</think>", close_opts);
+    }
+    if (close_enc.ok() && !close_enc.value().empty()) {
+        slot.think_close_forced      = true;
+        slot.think_close_started_pop = true;
+        tok = close_enc.value()[0];
+        for (size_t ci = 1u; ci < close_enc.value().size(); ++ci) {
+            slot.forced_tokens_queue.push_back(close_enc.value()[ci]);
+        }
+    }
+}
+
 void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slice, uint32_t slice_tokens) {
     if (!slot.ch || slot.ch->cancelled.load(std::memory_order_acquire)) {
         record_cancelled_slot(slot);
@@ -2816,44 +2845,13 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         }
     }
 
-    // Helper: if a GenericThink chat model emits premature EOG while still inside <think> with zero
-    // visible content emitted and remaining token budget, close </think>\n once so it emits its answer.
-    auto maybe_recover_think_eog = [&](int32_t& tok) {
-        if (!tokenizer_.is_eog(tok, false) ||
-            !slot.req.is_chat ||
-            slot.effective_parser_fmt != ParserFormat::GenericThink ||
-            slot.effective_reasoning_budget == 0 ||
-            slot.think_close_forced ||
-            !slot.parser || !slot.parser->in_reasoning() ||
-            !slot.final_res.content.empty() ||
-            slot.effective_max_tokens < slot.final_res.completion_tokens + 16u) {
-            return;
-        }
-        engine::vocab::EncodeOptions close_opts{};
-        close_opts.add_bos       = false;
-        close_opts.add_eos       = false;
-        close_opts.parse_special = true;
-        auto close_enc = tokenizer_.encode("</think>\n", close_opts);
-        if (!close_enc.ok() || close_enc.value().empty()) {
-            close_enc = tokenizer_.encode("</think>", close_opts);
-        }
-        if (close_enc.ok() && !close_enc.value().empty()) {
-            slot.think_close_forced      = true;
-            slot.think_close_started_pop = true;
-            tok = close_enc.value()[0];
-            for (size_t ci = 1u; ci < close_enc.value().size(); ++ci) {
-                slot.forced_tokens_queue.push_back(close_enc.value()[ci]);
-            }
-        }
-    };
-
     slot.phase = SlotPhase::Decode;
     bool     keep_going = true;
     uint32_t emitted    = 0u;
     for (uint32_t ai = 0u; ai < accepted_count; ++ai) {
         int32_t tok = accepted_tokens[ai];
         if (ai + 1u == accepted_count) {
-            maybe_recover_think_eog(tok);
+            try_recover_premature_think_eog(slot, tok);
             accepted_tokens[ai] = tok;
         }
         slot.cur_tok      = tok;
@@ -3050,41 +3048,13 @@ void ServerScheduler::step_decode_slots(
                     fail_slot(slot, sp_res.status());
                     return;
                 }
-                auto maybe_recover_think_eog = [&](int32_t& tok) {
-                    if (!tokenizer_.is_eog(tok, false) ||
-                        !slot.req.is_chat ||
-                        slot.effective_parser_fmt != ParserFormat::GenericThink ||
-                        slot.effective_reasoning_budget == 0 ||
-                        slot.think_close_forced ||
-                        !slot.parser || !slot.parser->in_reasoning() ||
-                        !slot.final_res.content.empty() ||
-                        slot.effective_max_tokens < slot.final_res.completion_tokens + 16u) {
-                        return;
-                    }
-                    engine::vocab::EncodeOptions close_opts{};
-                    close_opts.add_bos       = false;
-                    close_opts.add_eos       = false;
-                    close_opts.parse_special = true;
-                    auto close_enc = tokenizer_.encode("</think>\n", close_opts);
-                    if (!close_enc.ok() || close_enc.value().empty()) {
-                        close_enc = tokenizer_.encode("</think>", close_opts);
-                    }
-                    if (close_enc.ok() && !close_enc.value().empty()) {
-                        slot.think_close_forced      = true;
-                        slot.think_close_started_pop = true;
-                        tok = close_enc.value()[0];
-                        for (size_t ci = 1u; ci < close_enc.value().size(); ++ci) {
-                            slot.forced_tokens_queue.push_back(close_enc.value()[ci]);
-                        }
-                    }
-                };
                 const auto& out = sp_res.value();
                 slot.seq_len_current = out.seq_len_after;
                 bool keep_going = true;
                 for (uint32_t ai = 0u; ai < out.accepted_count; ++ai) {
                     int32_t tok = out.accepted_tokens[ai];
                     if (ai + 1u == out.accepted_count) {
-                        maybe_recover_think_eog(tok);
+                        try_recover_premature_think_eog(slot, tok);
                     }
                     slot.cur_tok = tok;
                     slot.full_history.push_back(tok);
@@ -3228,31 +3198,8 @@ void ServerScheduler::step_decode_slots(
             }
         }
 
-        if (!has_forced_tok &&
-            tokenizer_.is_eog(chosen_tok, false) &&
-            slot.req.is_chat &&
-            slot.effective_parser_fmt == ParserFormat::GenericThink &&
-            slot.effective_reasoning_budget != 0 &&
-            !slot.think_close_forced &&
-            slot.parser && slot.parser->in_reasoning() &&
-            slot.final_res.content.empty() &&
-            slot.effective_max_tokens >= slot.final_res.completion_tokens + 16u) {
-            engine::vocab::EncodeOptions close_opts{};
-            close_opts.add_bos       = false;
-            close_opts.add_eos       = false;
-            close_opts.parse_special = true;
-            auto close_enc = tokenizer_.encode("</think>\n", close_opts);
-            if (!close_enc.ok() || close_enc.value().empty()) {
-                close_enc = tokenizer_.encode("</think>", close_opts);
-            }
-            if (close_enc.ok() && !close_enc.value().empty()) {
-                slot.think_close_forced      = true;
-                slot.think_close_started_pop = true;
-                chosen_tok = close_enc.value()[0];
-                for (size_t ci = 1u; ci < close_enc.value().size(); ++ci) {
-                    slot.forced_tokens_queue.push_back(close_enc.value()[ci]);
-                }
-            }
+        if (!has_forced_tok) {
+            try_recover_premature_think_eog(slot, chosen_tok);
         }
 
         slot.cur_tok = chosen_tok;

@@ -3327,9 +3327,11 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         }
         plan.moe_vram_expert_budget_mib = 0u;
         const RankVramZones base_z = compute_rank_vram_zones(plan, input, 0u);
-        // Reserve safety headroom below cap_0 so peak DXGI Local Usage stays cleanly under budget
-        // with 0.000 MiB WDDM Shared spill and 0.0 MiB active shared delta on 16 GiB Windows GPUs.
-        const uint64_t safety_mib  = hw.is_windows ? 192u : 64u;
+        // cap_0 already reserves WDDM headroom (772 MiB on 16 GiB Win11) and base_z.scratch_mib
+        // already includes full runtime driver overhead (320 MiB Win11 / 64 MiB Linux); keep a
+        // uniform 64 MiB safety margin so peak DXGI Local stays >= 115 MiB under budget with
+        // 0.000 MiB WDDM Shared spill while keeping maximum MoE experts VRAM-resident.
+        const uint64_t safety_mib  = 64u;
         const uint64_t cap_0       = rank_budget_mib_at(0u);
         const uint64_t non_exp_0   = base_z.static_weights_mib + base_z.state_kv_mib +
                                      base_z.scratch_mib + base_z.dynamic_pool_mib;

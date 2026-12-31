@@ -436,6 +436,7 @@ private:
         SlotContext& slot,
         int32_t tok_id,
         const engine::spec::CpuSampleResult* cpu_detail);
+    void try_recover_premature_think_eog(SlotContext& slot, int32_t& tok);
     void dispatch_slot_deltas(SlotContext& slot, std::vector<OutputDelta>&& deltas);
     void feed_slot_stop_holdback(SlotContext& slot, std::string_view piece, bool is_final_flush);
     void finish_slot_ok(SlotContext& slot);

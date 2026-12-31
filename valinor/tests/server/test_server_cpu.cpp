@@ -9100,3 +9100,148 @@ TEST_CASE("WP2.2F: GenericThink reasoning_effort budget mapping & active </think
         CHECK(b3["choices"][0]["message"].value("content", std::string{}).find("recovered") != std::string::npos);
     }
 }
+
+TEST_CASE("WP2.2G: Scheduler GenericThink effort levels, multi-turn whitespace trim & api_key_name JSON") {
+    // 1. All GenericThink reasoning_effort budget mappings (none, low, medium, high, implicit >=4096)
+    {
+        CpuServerStartOptions opts{};
+        opts.attach_drafter = true;
+        opts.chat_template_source =
+            "{%- for m in messages %}{{ m.role }}: {{ m.content | trim }}<|im_end|>\n{%- endfor %}"
+            "{%- if add_generation_prompt %}assistant:\n<think>{%- endif %}";
+        auto srv = start_cpu_server_opts("wp22g_efforts_and_ws_trim", opts);
+        httplib::Client cli("127.0.0.1", srv->port);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(30);
+
+        const auto think_tok = encode_script("x");
+        REQUIRE(!think_tok.empty());
+
+        for (const char* effort : {"none", "low", "medium", "high"}) {
+            std::vector<int32_t> s;
+            for (int i = 0; i < 6; ++i) s.push_back(think_tok.front());
+            const auto tail = encode_script("</think>ok<|end_of_text|>");
+            s.insert(s.end(), tail.begin(), tail.end());
+            srv->runner_raw->set_scripted_tokens(s);
+            const nlohmann::json req{
+                {"model", "Mock-Muse-CPU"},
+                {"messages", nlohmann::json::array({{{"role", "user"}, {"content", std::string("effort=") + effort}}})},
+                {"max_tokens", 32},
+                {"reasoning_effort", effort},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            REQUIRE(r != nullptr);
+            CHECK(r->status == 200);
+        }
+
+        // Large max_tokens >= 4096 without explicit reasoning_effort also resolves budget cleanly
+        {
+            const auto tail = encode_script("a</think>done<|end_of_text|>");
+            srv->runner_raw->set_scripted_tokens(tail);
+            const nlohmann::json req{
+                {"model", "Mock-Muse-CPU"},
+                {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "large budget"}}})},
+                {"max_tokens", 4096},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            REQUIRE(r != nullptr);
+            CHECK(r->status == 200);
+        }
+
+        // Multi-turn trailing whitespace trim retention (Turn 1 emits trailing " \n", Turn 2 template trims before <|im_end|>)
+        {
+            srv->runner_raw->set_scripted_tokens(encode_script("</think>reply \n<|end_of_text|>"));
+            const nlohmann::json turn1{
+                {"model", "Mock-Muse-CPU"},
+                {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "hello"}}})},
+                {"max_tokens", 32},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r1 = cli.Post("/v1/chat/completions", turn1.dump(), "application/json");
+            REQUIRE(r1 != nullptr);
+            REQUIRE(r1->status == 200);
+
+            srv->runner_raw->set_scripted_tokens(encode_script("</think>second<|end_of_text|>"));
+            const nlohmann::json turn2{
+                {"model", "Mock-Muse-CPU"},
+                {"messages", nlohmann::json::array({
+                    {{"role", "user"}, {"content", "hello"}},
+                    {{"role", "assistant"}, {"content", "reply"}},
+                    {{"role", "user"}, {"content", "follow up"}},
+                })},
+                {"max_tokens", 32},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r2 = cli.Post("/v1/chat/completions", turn2.dump(), "application/json");
+            REQUIRE(r2 != nullptr);
+            CHECK(r2->status == 200);
+        }
+
+        // Speculative close-tag natural exit clears queued forced </think> before pop starts
+        {
+            std::vector<int32_t> s;
+            for (int i = 0; i < 4; ++i) s.push_back(think_tok.front());
+            const auto natural = encode_script("</think>natural<|end_of_text|>");
+            s.insert(s.end(), natural.begin(), natural.end());
+            srv->runner_raw->set_scripted_tokens(s);
+            srv->drafter_raw->set_draft_chain(std::vector<int32_t>(s.begin() + 1, s.end()));
+            srv->drafter_raw->set_enabled(true);
+            const nlohmann::json req{
+                {"model", "Mock-Muse-CPU"},
+                {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "spec close"}}})},
+                {"max_tokens", 16},
+                {"reasoning_effort", "minimal"},
+                {"temperature", 0.0},
+                {"stream", false},
+            };
+            auto r = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            REQUIRE(r != nullptr);
+            CHECK(r->status == 200);
+            srv->drafter_raw->set_enabled(false);
+        }
+    }
+
+    // 2. api_key_name_json + MonitorStore disk round-trip with api_key_name
+    {
+        CHECK(api_key_name_json("").is_null());
+        CHECK(api_key_name_json("anonymous").is_null());
+        CHECK(api_key_name_json("ci-bot").get<std::string>() == "ci-bot");
+
+        const auto dir = std::filesystem::temp_directory_path() / "valinor_wp22g_apikey_store";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        {
+            MonitorStoreConfig mcfg{};
+            mcfg.data_dir = dir;
+            MonitorStore store(mcfg);
+            CompletedRequestRecord rec{};
+            rec.task_id      = "req-ak-1";
+            rec.t_start      = 1798700000.0;
+            rec.t_end        = 1798700001.0;
+            rec.model        = "Cascade-3";
+            rec.api_key_name = "ops-sender";
+            rec.prompt_n     = 16u;
+            rec.gen_n        = 8u;
+            rec.prompt_ms    = 4.0;
+            rec.gen_ms       = 40.0;
+            rec.has_prompt_timing = true;
+            rec.has_gen_timing    = true;
+            store.record_request(rec);
+        }
+        {
+            MonitorStoreConfig mcfg{};
+            mcfg.data_dir = dir;
+            MonitorStore reloaded(mcfg);
+            const auto arr = reloaded.get_requests(10, -1.0);
+            REQUIRE(arr.size() == 1u);
+            CHECK(arr[0]["api_key_name"].get<std::string>() == "ops-sender");
+        }
+        std::filesystem::remove_all(dir, ec);
+    }
+}

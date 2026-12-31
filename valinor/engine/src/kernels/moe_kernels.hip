@@ -1693,9 +1693,12 @@ core::Status hip_launch_moe_scatter_weighted_reduce(
     }
     const uint32_t grid_h = (H + kMoeAuxThreads - 1u) / kMoeAuxThreads;
     if (peer_push_f16 != nullptr && peer_push_f16->peer_dst_f16 != nullptr) {
+        // Keep T <= 16 on 1D grid (grid_h WGs looping over t=0..T-1) so only grid_h (~11) WGs
+        // execute __threadfence_system() + atomic completion vs grid_h*T (~168) BAR1 fence stalls,
+        // while still emitting coalesced 128-bit uint4 BAR1 peer writes!
         const uint32_t grid_t = (T <= 16u) ? 1u : T;
         hipLaunchKernelGGL(
-            (k_moe_scatter_weighted_reduce_peer_f16<256u>),
+            (k_moe_scatter_weighted_reduce_peer_f16<kMoeAuxThreads>),
             dim3(grid_h, grid_t),
             dim3(kMoeAuxThreads),
             0,

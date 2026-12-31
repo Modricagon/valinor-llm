@@ -175,9 +175,11 @@ TEST_CASE("WP2.2A: MoE scratch layout planner (decode, verify, prefill, multi-bl
     CHECK(lay512.n_bucket_blocks == 2u); // ceil(3072 / 2048) == 2
     CHECK(lay512.io_alias_off > lay512.block_hist_off);
 
-    // Slab clamping for T=2048 and max_slab_tokens=0 default
+    // Slab clamping for T=2048 (M=6144 >= E*32=4096 -> BM=128 tiles) and max_slab_tokens=0 default
     const auto lay2048 = plan_moe_scratch(dcfg, 2048u);
     const auto lay1024 = plan_moe_scratch(dcfg, 1024u);
+    CHECK(lay1024.tile_bm == 128u);
+    CHECK(lay2048.tile_bm == 128u);
     CHECK(lay2048.slab_tokens == 1024u);
     CHECK(lay2048.total_bytes == lay1024.total_bytes);
 

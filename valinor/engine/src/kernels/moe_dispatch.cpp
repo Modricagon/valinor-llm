@@ -110,7 +110,9 @@ MoeScratchLayout plan_moe_scratch(const MoeDispatchConfig& cfg, uint32_t T) noex
     const uint32_t E            = cfg.n_experts;
     const uint32_t H            = cfg.hidden_size;
     const uint32_t N            = cfg.expert_ffn_local;
-    const uint32_t tile_bm      = (slab_T <= 16u) ? 16u : 64u;
+    // Use BM=128 grouped prefill tiles once average routed tokens/expert >= 32 (e.g. T >= 683 on E=128,K=6)
+    // so experts with <= 128 tokens fit in a single M-tile (nearly halving GDDR6 + PCIe expert weight reads!).
+    const uint32_t tile_bm      = (slab_T <= 16u) ? 16u : ((M >= E * 32u) ? 128u : 64u);
     const uint32_t max_tiles    = std::min(M, E + (M + tile_bm - 1u) / tile_bm);
     const uint32_t n_blocks     = (M > kMoeBucketChunkPairs)
                                       ? ((M + kMoeBucketChunkPairs - 1u) / kMoeBucketChunkPairs)
@@ -397,6 +399,7 @@ core::Status moe_routed_forward_f16_in_f32_out(
         sched.tile_m_count          = tile_m_count;
         sched.max_m_tiles           = lay.max_m_tiles;
         sched.row_tile_stride_bytes = experts.up_row_tile_stride;
+        sched.tile_bm               = lay.tile_bm;
 
         if (slab_T == 1u) {
             // Ultra-low-latency T = 1 direct indexed path (skips bucketing & gather completely!)
@@ -453,9 +456,10 @@ core::Status moe_routed_forward_f16_in_f32_out(
                     x_fp8, sx_srt, inter_f16, cfg.expert_ffn_local, cfg.hidden_size, H_pad32); !st.ok()) {
                 return st;
             }
-        } else if (slab_T <= 16u) {
-            // Decode/verify gather-free UP: index slab_x [T, H] directly via sorted_pair_idx[s] / top_k!
-            // Eliminates 23 k_moe_gather_f16 kernel launches/step AND shrinks X L2 footprint by top_k (6x)!
+        } else {
+            // Gather-free UP across ALL T (decode, verify, and FP16 prefill): index slab_x [T, H] directly
+            // via sorted_pair_idx[s] / top_k! Eliminates 23 k_moe_gather_f16 launches/chunk AND shrinks
+            // X cache footprint by top_k (6x, fitting inside 64/80 MiB MALL/IC!).
             sched.sorted_pair_idx = sorted_pair_idx;
             if (auto st = up_ops->moe_up_relu2_f16(
                     stream, experts.up_ptrs_dev, topk_ids, sched,
@@ -463,18 +467,6 @@ core::Status moe_routed_forward_f16_in_f32_out(
                 return st;
             }
             sched.sorted_pair_idx = nullptr;
-        } else {
-            void* x_sorted_f16 = io_alias;
-            if (auto st = detail::hip_launch_moe_gather_f16(
-                    stream, slab_x, sorted_pair_idx, x_sorted_f16,
-                    M, cfg.top_k, cfg.hidden_size); !st.ok()) {
-                return st;
-            }
-            if (auto st = up_ops->moe_up_relu2_f16(
-                    stream, experts.up_ptrs_dev, topk_ids, sched,
-                    x_sorted_f16, inter_f16, slab_T, cfg.top_k, cfg.expert_ffn_local, cfg.hidden_size); !st.ok()) {
-                return st;
-            }
         }
 
         // 4. Grouped Down projection (reuses io_alias as down_sorted_f32!)

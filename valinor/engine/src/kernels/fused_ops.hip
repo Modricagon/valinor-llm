@@ -2161,7 +2161,7 @@ core::Status hip_launch_m_turn(
                 core::ErrorCode::UnsupportedHardware,
                 "launch_m_turn: fused FP8 output requires RDNA4 (gfx12) GPU");
         }
-        const bool tiled_fp8 = is_gfx12_tiled_act_enabled();
+        const bool tiled_fp8 = is_gfx12_tiled_act_enabled() && ((params.H & 255u) == 0u);
         if (tiled_fp8) {
             if ((params.H & 31u) != 0u) {
                 return core::Status::Error(
