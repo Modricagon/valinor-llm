@@ -6,6 +6,19 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-30 — Valinor Native Developer Preview (`Muse-Glimmer 30B`, 33-Quant Matrix, RDNA 4 Native FP8 WMMA, Smart Disk KV & Launcher/Monitor Upgrades) (`v1.2.0`)
+
+- **Clean-Room Valinor Native Engine (`/valinor/`, Developer Preview — Opt-In in Launcher & `VALINOR_ENGINE=native`):**
+  - Clean-room C++20 + direct `amdhip64` Wave32 inference engine (`valinor-server`, `valinor-engine`) targeting AMD RDNA 3 (`gfx11-generic`) and RDNA 4 (`gfx12-generic`) with zero `llama.cpp`/`ggml` code or third-party math libraries (`rocBLAS`/`hipBLAS`/`MIOpen`/`RCCL` absent).
+  - Full `muse-glimmer` (`Muse-Glimmer-1.5-30B` + Vision `--mmproj` with lazy GPU residency/TTL & SHA-256 embedding cache) and generic dense (`llama`/`qwen2`/`mistral`) support, plus native looping models/adapters (`--loop-adapter`, `--loop-count`), zero-restart model hot-swap (`/api/models/load`, `/unload`, `--idle-unload-sec`), and GPU `XGrammar` structured JSON output.
+  - **All 33 Active Tier-A Quant Formats** (`Q2_K`..`Q8_0`, `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`, `IQ1_S`..`IQ6_K`, `IQ4_KS` [type 48], `MXFP4`, `NVFP4`, `FP8`, `BF16`, `F16`) verified across 36 real-weight slices (`36/36 PASS`, `0.000 MiB` sustained WDDM spill, `0 B` VGPR spill, `0` `VALUTransUseHazard` ISA hazards).
+  - **RDNA 4 (`gfx12`) Native OCP FP8 WMMA Prefill & Contiguous-Tile Activation Layout (`M1D`):** Eliminates RDNA 4 L0/L2 stride aliasing (`+118–128%` at `K=16384`, `--gfx12-tiled-act auto|on|off`), lifting 16 GiB RX 9070 XT `Muse Q4_K + DFlash2` (`K=6` `DENSE_HOST_STREAM`, `0.000 MiB` WDDM Shared spill) to **`161.1 t/s`** Official BetterBench decode (`+141.9%` vs Classic) and **`2,844 / 2,856 / 2,803 / 2,668 t/s`** cold prefill (`2k/8k/16k/32k`, `+54–59%` vs Classic).
+  - **Multi-GPU Tensor Parallel (`TP=2`) & Smart Serving:** Q8-quantized pipelined prefill AllReduce (`T >= 64`), TP-sharded multi-layer `DFlash2` (`n_layers >= 3`), zero-VRAM suffix drafter, multi-slot continuous batching (`--parallel 1..32`, `--decode-deadline-ms`), tiered VRAM/RAM/persistent `.valkv` Disk KV caching (`--cache-disk`, System Prompt Learning & startup pre-warm), and `--kv-host-sparse` host-mapped KV offload (`StateAndKv -> ~1 MiB`). On CT 121 `2× RX 7900 XT TP=2`, `Muse Q4_K + DFlash2` reaches **`289.9 t/s` Official BetterBench / `324.3 t/s` Tier-2** decode (`+34%` vs Classic), **`2,438 / 2,406 / 2,356 / 2,276 t/s`** prefill (`+18–26%`), and **`377.8 t/s`** `-np 8` aggregate concurrency.
+  - **Unified Classic Monitor WebUI & Desktop Launcher Upgrades (`tools/valinor-launcher/`, `valinor/monitor/`):** Migrated Valinor's Monitor & Chat WebUI into Native `valinor-server`, added pre-load `--valinor-auto-dry-run` VRAM estimation banner, individual **KV Cache K / V** selectors with `q6` Native support, main-card **KV Disk Cache** and **Host Sparse KV** controls, free-entry `<datalist>` inputs for Context/Cache RAM/Disk Cache, full `14+2` live `/dev/reconfigure` hot-reload parity, updater downgrade guard, accurate uncached prefill & `gen_n <= 1` `decode_tps: null` telemetry, responsive 4-digit prefill KPI sizing, and `16×5` Recent Requests pagination.
+  - **Validated Dual-Host Gate G1D Sign-Off (`8e66d10af`):** `0` compiler warnings, `30/30` CTest `< 60s` both rigs (`44.7s` Win / `35.2s` Linux), `22/22` `ASan+UBSan+LSan` & `TSan` clean, Zone-1 `llvm-cov` `97.54%/91.02%` Win & `97.38%/90.83%` Linux (`0` `LCOV_EXCL`), `151/151` Tier-2 dev-proxy roofline gate PASS, `0` firewall/portability/error-logging/ecosystem-sync violations.
+
+---
+
 ## 2026-12-26 — Prefill Pinned-Metadata Staging, `moe-cache` Sync/Trim/Arena-Elision Hardening & Ungated-F16 Graph Guard (`v1.1.10`)
 
 - **Double-Buffered Pinned Metadata Staging & Sync-Before-Free/Overwrite in Ungated F16 Prefill (`ggml/src/ggml-cuda/moe-cache-nemochonk.cu`, `ggml/src/ggml-cuda/moe-f16.cu`):**
