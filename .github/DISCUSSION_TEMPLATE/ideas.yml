@@ -1,0 +1,41 @@
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Got an idea, rough prototype, or "what if we tried X?" thought? Share it here! Half-baked ideas and AI-assisted brainstorming are genuinely welcome.
+
+        - Note: Valinor is transitioning to the clean-room **Valinor Native** engine (`/valinor/`). For engine proposals, we prioritize clean-room design (no code copied from `llama.cpp`, `Avalon`, `Strata`, or any other engine), equal performance across all 33 active Tier-A quants, and real-world agentic/long-context speed over synthetic benchmarks.
+        - *(Only the main idea box is required—or post in **General** for completely free-form chat.)*
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Idea Area
+      multiple: true
+      options:
+        - New Model Architecture or Drafter
+        - Quantization / Kernel / Roofline Performance
+        - Serving, Caching, Concurrency, or OpenAI API
+        - Autopilot & Hardware Support
+        - Desktop Launcher, Monitor WebUI, or Updater
+        - Community / Docs / Benchmarking
+        - Other (describe below)
+    validations:
+      required: false
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your Idea
+      description: Describe what you have in mind and why it would be cool or useful.
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Rough Sketch, References, or Trade-Offs (Optional)
+      description: Links to papers, HF models, benchmarks, or early experiments—anything that helps spark discussion.
+    validations:
+      required: false

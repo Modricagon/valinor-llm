@@ -1,0 +1,81 @@
+name: Desktop Launcher, Updater & Monitor WebUI Bug
+description: Report an issue with the Valinor Launcher app, headless Web UI, built-in Monitor & Chat UI, GGUF scanner, or auto-updater/installer.
+title: "[Launcher/UI Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a Launcher, Monitor, or Updater issue! Screenshots, short logs, and AI-assisted repros are all welcome.
+
+        - **Privacy reminder:** Please redact any API keys from `launcher.json` or logs before posting.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      multiple: true
+      options:
+        - Desktop Launcher GUI (WebView2 / WebKitGTK)
+        - Headless Launcher Web UI (`--headless`)
+        - Built-In Monitor & Chat WebUI (`/`, `/api/snapshot`, `/api/requests`)
+        - Auto-Updater / Installer (`valinor-updater`, `.exe` / `.run` / `install.sh`)
+        - GGUF Scanner / Auto-Discovery / Pre-Load VRAM Estimator
+        - Hot-Reload Settings (`/dev/reconfigure`)
+        - API Keys / Auth / Profiles
+        - Themes / Accessibility / Layout
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: engine_mode
+    attributes:
+      label: Selected Engine Mode
+      options:
+        - Valinor Native (`valinor-server`)
+        - Valinor Classic (`llama-server`)
+        - Both / Not engine-specific
+        - Other / Not sure (describe below)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Valinor Version / Install Type
+      placeholder: "e.g. v1.2.0 Windows Setup installer, Linux .run installer, portable zip, or source commit"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS, Browser / WebView & Theme
+      placeholder: "e.g. Windows 11 24H2 (WebView2), Classic theme — or Ubuntu 24.04 + Firefox 134, Dark Purple theme"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened & steps to reproduce?
+      description: Tell us what you clicked or configured, what happened, and what you expected. Feel free to drag-and-drop screenshots directly into this box.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, Browser Console Errors, or Sanitized State
+      description: Optional — paste any Launcher console output, browser DevTools errors, `/api/snapshot` JSON, sanitized `launcher.json` snippet (no API keys!), or `valinor-launcher --self-test` output.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything Else / Free-Form Notes
+    validations:
+      required: false

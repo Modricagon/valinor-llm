@@ -1,0 +1,78 @@
+name: Feature, Model Architecture or Quant Request
+description: Request a new model architecture, speculative drafter, quantization format, serving/Autopilot capability, or Launcher/Monitor feature.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for sharing an idea! If you'd like to brainstorm loosely first, [Discussions → Ideas](https://github.com/chaples55/valinor-llm/discussions/categories/ideas) is also open—and AI-assisted proposals or prototype PRs are always welcome.
+
+        - Note: Valinor is actively transitioning from legacy `llama.cpp` to the clean-room **Valinor Native** engine (`/valinor/`). New features and model architectures generally target Valinor Native first.
+
+  - type: dropdown
+    id: request_type
+    attributes:
+      label: Request Type
+      multiple: true
+      options:
+        - New Model Architecture
+        - New Speculative Drafter
+        - New Quantization Format
+        - Engine / Serving / API Capability (e.g. LoRA, grammar, caching)
+        - Autopilot / Hardware SKU Support
+        - Desktop Launcher / Monitor WebUI / Updater UX
+        - Architecture / Refactor / Tooling
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target_engine
+    attributes:
+      label: Target Engine
+      options:
+        - Valinor Native (`/valinor/` — recommended for new work)
+        - Desktop Launcher / Monitor / Packaging
+        - Valinor Classic (`llama-server` — legacy)
+        - Both / Not sure
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Motivation
+      description: What would you like Valinor to do, and why would it be useful?
+    validations:
+      required: true
+
+  - type: textarea
+    id: model_details
+    attributes:
+      label: Model / Quant / Hardware Details (If Applicable)
+      description: Links to Hugging Face repos, GGUF architecture string (`general.architecture`), quant wire types, drafter checkpoints, or target GPU/RAM setup.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: contribution_interest
+    attributes:
+      label: Are You Interested in Contributing a PR?
+      description: No pressure at all—just helps us coordinate! (Note that PRs to `/valinor/` must follow the clean-room firewall and ecosystem sync checks in `CONTRIBUTING.md`.)
+      options:
+        - Just suggesting the idea for now
+        - Happy to help test on my hardware
+        - Yes — planning to open a PR (human or AI-assisted)
+        - Other (describe below)
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Possible Implementation / Free-Form Notes
+      description: Optional — share rough designs, references, or anything else that helps.
+    validations:
+      required: false
