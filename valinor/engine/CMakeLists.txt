@@ -4,8 +4,10 @@
 
 add_library(valinor_engine STATIC
     src/hooks.cpp
+    src/hooks/lora_hook.cpp
     src/loop_adapter.cpp
     src/kv/paged_kv_manager.cpp
+    src/kv/elastic_kv.cpp
     src/kv/kv_pool_buffers.cpp
     src/kv/kv_snapshot.cpp
     src/kv/radix_prefix_tree.cpp
@@ -93,6 +95,8 @@ if(VALINOR_ENABLE_HIP)
         src/kernels/paged_attention_k_q5.hip
         src/kernels/paged_attention_k_q4.hip
         src/kernels/paged_attention_aux.hip
+        src/kernels/elastic_kv_kernels.hip
+        src/hooks/lora_kernels.hip
         src/kernels/tp_sampler.hip
         src/spec/dflash2_kernels.hip
         src/vision/muse_vision_kernels.hip

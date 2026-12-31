@@ -21,6 +21,7 @@ add_executable(valinor-test-unit
     unit/test_concurrency_and_guards.cpp
     unit/test_cache_and_learning.cpp
     unit/test_vision_and_dense_cpu.cpp
+    unit/test_elastic_kv_and_lora_cpu.cpp
 )
 
 target_link_libraries(valinor-test-unit
@@ -244,6 +245,29 @@ if(VALINOR_ENABLE_HIP)
     endif()
 
     # -----------------------------------------------------------------------
+    # Layer 2 — Elastic KV (Near-F16 / Far-Q6/Q4) & Per-Request LoRAHook GPU Suite (M2 WP 2.3)
+    # -----------------------------------------------------------------------
+    add_executable(valinor-test-elastic-kv-lora
+        gpu/test_elastic_kv_and_lora_gpu.cpp
+    )
+
+    target_link_libraries(valinor-test-elastic-kv-lora
+        PRIVATE
+            valinor::engine
+            valinor::core
+            valinor::doctest
+            valinor::build_flags
+    )
+
+    add_test(NAME valinor-test-elastic-kv-lora COMMAND valinor-test-elastic-kv-lora)
+    set_tests_properties(valinor-test-elastic-kv-lora PROPERTIES RESOURCE_LOCK gpu)
+    if(WIN32 AND HIP_BIN_INSTALL_DIR)
+        set_tests_properties(valinor-test-elastic-kv-lora PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${HIP_BIN_INSTALL_DIR}"
+        )
+    endif()
+
+    # -----------------------------------------------------------------------
     # Layer 3 — Synthetic 2 MiB Toy-Model End-to-End Suite (WP 1.6)
     # -----------------------------------------------------------------------
     add_executable(valinor-test-e2e
@@ -381,6 +405,7 @@ if(VALINOR_ENABLE_HIP)
             --input "$<TARGET_FILE:valinor-test-runtime>"
             --input "$<TARGET_FILE:valinor-test-kernels-gemm>"
             --input "$<TARGET_FILE:valinor-test-kernels-attn-sampler>"
+            --input "$<TARGET_FILE:valinor-test-elastic-kv-lora>"
             --input "$<TARGET_FILE:valinor-test-e2e>"
             --input "$<TARGET_FILE:valinor-test-spec-e2e>"
             --input "$<TARGET_FILE:valinor-test-server>"

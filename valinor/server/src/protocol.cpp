@@ -1,5 +1,6 @@
 #include "valinor/server/protocol.hpp"
 
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/engine/vision/image_preprocess.hpp"
 
 #include <algorithm>
@@ -151,6 +152,103 @@ core::Status parse_common_sampling(
                     if (!s.empty()) req.stop_sequences.push_back(s);
                 }
             }
+        }
+    }
+    if (body.contains("lora") && !body["lora"].is_null()) {
+        const auto& lj = body["lora"];
+        if (lj.is_string()) {
+            const std::string id = lj.get<std::string>();
+            if (id.empty()) {
+                (void)core::log_diag_warn(
+                    "server",
+                    "lora",
+                    "Rejected request with empty string 'lora' adapter id",
+                    "field=lora value=\"\"",
+                    "Provide a non-empty registered LoRA adapter id or omit the 'lora' field.");
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    "lora adapter id must be a non-empty string");
+            }
+            req.lora_adapters.push_back(engine::hooks::ActiveLoraRef{id, 1.0f});
+        } else if (lj.is_array()) {
+            req.lora_adapters.reserve(lj.size());
+            for (size_t idx = 0u; idx < lj.size(); ++idx) {
+                const auto& elem = lj[idx];
+                if (!elem.is_object()) {
+                    (void)core::log_diag_warn(
+                        "server",
+                        "lora",
+                        "Rejected malformed element in 'lora' array",
+                        "field=lora[" + std::to_string(idx) + "] expected=object",
+                        "Use {\"id\": \"<adapter>\", \"scale\": 1.0} objects inside the 'lora' array.");
+                    return core::Status::Error(
+                        core::ErrorCode::InvalidArgument,
+                        "lora[" + std::to_string(idx) + "] must be a JSON object with string 'id'");
+                }
+                if (!elem.contains("id") || !elem["id"].is_string()) {
+                    (void)core::log_diag_warn(
+                        "server",
+                        "lora",
+                        "Rejected 'lora' entry missing string 'id'",
+                        "field=lora[" + std::to_string(idx) + "].id",
+                        "Specify a non-empty string 'id' for each entry in 'lora'.");
+                    return core::Status::Error(
+                        core::ErrorCode::InvalidArgument,
+                        "lora[" + std::to_string(idx) + "] missing required string field 'id'");
+                }
+                const std::string id = elem["id"].get<std::string>();
+                if (id.empty()) {
+                    (void)core::log_diag_warn(
+                        "server",
+                        "lora",
+                        "Rejected 'lora' entry with empty 'id'",
+                        "field=lora[" + std::to_string(idx) + "].id value=\"\"",
+                        "Specify a non-empty registered LoRA adapter id.");
+                    return core::Status::Error(
+                        core::ErrorCode::InvalidArgument,
+                        "lora[" + std::to_string(idx) + "].id must be non-empty");
+                }
+                float scale = 1.0f;
+                if (elem.contains("scale") && !elem["scale"].is_null()) {
+                    if (!elem["scale"].is_number()) {
+                        (void)core::log_diag_warn(
+                            "server",
+                            "lora",
+                            "Rejected 'lora' entry with non-numeric 'scale'",
+                            "field=lora[" + std::to_string(idx) + "].scale id=" + id,
+                            "Provide a finite numeric 'scale' in [0, 100] or omit it to default to 1.0.");
+                        return core::Status::Error(
+                            core::ErrorCode::InvalidArgument,
+                            "lora[" + std::to_string(idx) + "].scale must be a finite number in [0, 100]");
+                    }
+                    const double sd = elem["scale"].get<double>();
+                    if (!std::isfinite(sd) || sd < 0.0 ||
+                        sd > static_cast<double>(engine::hooks::kMaxLoraScale)) {
+                        (void)core::log_diag_warn(
+                            "server",
+                            "lora",
+                            "Rejected 'lora' entry with out-of-range 'scale'",
+                            "field=lora[" + std::to_string(idx) + "].scale id=" + id +
+                                " scale=" + std::to_string(sd),
+                            "Use a finite LoRA scale in [0, 100].");
+                        return core::Status::Error(
+                            core::ErrorCode::InvalidArgument,
+                            "lora[" + std::to_string(idx) + "].scale must be finite and in [0, 100]");
+                    }
+                    scale = static_cast<float>(sd);
+                }
+                req.lora_adapters.push_back(engine::hooks::ActiveLoraRef{id, scale});
+            }
+        } else {
+            (void)core::log_diag_warn(
+                "server",
+                "lora",
+                "Rejected request with invalid 'lora' field type",
+                "field=lora expected=string_or_array",
+                "Pass 'lora' as a single adapter id string or an array of {\"id\", \"scale\"} objects.");
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "lora must be a string adapter id or an array of {\"id\", \"scale\"} objects");
         }
     }
     return core::Status::Ok();

@@ -111,6 +111,10 @@ std::string_view projection_kind_name(ProjectionKind kind) noexcept {
         case ProjectionKind::FfnUp:    return "ffn_up";
         case ProjectionKind::FfnDown:  return "ffn_down";
         case ProjectionKind::LmHead:   return "lm_head";
+        case ProjectionKind::SsmIn:    return "ssm_in";
+        case ProjectionKind::SsmOut:   return "ssm_out";
+        case ProjectionKind::MoeUp:    return "ffn_up_shexp";
+        case ProjectionKind::MoeDown:  return "ffn_down_shexp";
     }
     return "unknown";
 }

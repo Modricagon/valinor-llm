@@ -6,6 +6,7 @@
 #include "valinor/engine/bench/auto_tuner.hpp"
 #include "valinor/engine/bench/bench_runner.hpp"
 #include "valinor/engine/hooks.hpp"
+#include "valinor/engine/hooks/lora_hook.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
 #include "valinor/engine/vision/muse_vision.hpp"
@@ -146,6 +147,7 @@ struct AutoTuneJobStatus {
 };
 
 struct LoadedModelBundle {
+    std::shared_ptr<engine::hooks::LoraHook>          lora_hook; // Destroyed AFTER runner (runner holds non-owning ILoRAHook*)
     std::unique_ptr<engine::IModelRunner>             runner;
     std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder; // Destroyed BEFORE runner!
     std::unique_ptr<engine::IDrafter>                 drafter;
@@ -268,7 +270,8 @@ public:
         std::shared_ptr<void> initial_aux_owner = nullptr,
         std::shared_ptr<engine::vision::MuseVisionEncoder> initial_vision_encoder = nullptr,
         MonitorStore* monitor_store = nullptr,
-        std::shared_ptr<engine::IModalityEncoder> initial_modality_encoder = nullptr);
+        std::shared_ptr<engine::IModalityEncoder> initial_modality_encoder = nullptr,
+        std::shared_ptr<engine::hooks::LoraHook> initial_lora_hook = nullptr);
 
     ~ServerScheduler();
 
@@ -307,6 +310,7 @@ public:
     [[nodiscard]] uint32_t    max_ctx() const noexcept;
     [[nodiscard]] uint32_t    world_size() const noexcept;
     [[nodiscard]] uint32_t    num_slots() const noexcept { return static_cast<uint32_t>(slots_.size()); }
+    [[nodiscard]] std::vector<std::string> registered_lora_ids() const;
 
 private:
     struct SlotContext {
@@ -439,12 +443,15 @@ private:
     void update_slot_snapshot(const SlotContext& slot);
     void refresh_cached_telemetry();
     void release_lazy_vision_for_drafter_if_needed() noexcept;
+    [[nodiscard]] core::Status bind_active_lora(std::span<const engine::hooks::ActiveLoraRef> adapters);
 
     SchedulerConfig                           cfg_{};
-    // Strict member destruction order: drafter_ -> aux_owner_ -> modality_encoder_ -> vision_encoder_ -> runner_ -> grammar_cache_ -> tokenizer_
+    // Strict member destruction order: drafter_ -> aux_owner_ -> modality_encoder_ -> vision_encoder_ -> runner_ -> lora_hook_ -> grammar_cache_ -> tokenizer_
     engine::vocab::Tokenizer                           tokenizer_;
     ChatTemplateEngine                                 chat_template_;
     engine::spec::GrammarCompilerCache                 grammar_cache_;
+    std::shared_ptr<engine::hooks::LoraHook>           lora_hook_;
+    std::vector<engine::hooks::ActiveLoraRef>          last_bound_lora_;
     std::unique_ptr<engine::IModelRunner>              runner_;
     std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder_;
     std::shared_ptr<engine::IModalityEncoder>          modality_encoder_;
@@ -508,6 +515,7 @@ private:
     std::string                               cached_mmproj_path_;
     std::string                               cached_loop_adapter_path_;
     std::shared_ptr<engine::vision::MuseVisionEncoder> cached_vision_ref_;
+    std::vector<std::string>                  cached_lora_ids_;
     BenchJobStatus                            bench_status_{};
     AutoTuneJobStatus                         autotune_status_{};
     std::string                               cached_architecture_       = "none";

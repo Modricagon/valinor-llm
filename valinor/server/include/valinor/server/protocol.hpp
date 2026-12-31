@@ -4,6 +4,7 @@
 #include "valinor/core/result.hpp"
 #include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/hooks.hpp"
+#include "valinor/engine/hooks/lora_hook.hpp"
 #include "valinor/engine/spec/grammar_sampler.hpp"
 #include "valinor/server/api_keys.hpp"
 #include "valinor/server/chat_template.hpp"
@@ -65,8 +66,11 @@ struct InferenceRequest {
     std::optional<engine::spec::GrammarSpec>   grammar_spec;
     int32_t                                    reasoning_budget_tokens  = -1; // -1=unrestricted, 0=immediate end, >0=cap
     std::optional<uint32_t>                    loop_count_override;
+    std::vector<engine::hooks::ActiveLoraRef>  lora_adapters;
     std::string                                tool_choice              = "auto";
 };
+
+using GenerationRequest = InferenceRequest;
 
 struct TokenLogprobEntry {
     std::string token;

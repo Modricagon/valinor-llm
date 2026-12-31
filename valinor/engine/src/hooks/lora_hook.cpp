@@ -1,0 +1,1047 @@
+#include "valinor/engine/hooks/lora_hook.hpp"
+
+#include "valinor/core/diagnostics.hpp"
+#include "valinor/engine/kernels/quant_repack.hpp"
+#include "valinor/engine/runtime/vram_allocator.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <unordered_set>
+
+namespace valinor::engine::hooks {
+
+namespace {
+
+constexpr uint32_t kGgufMagicLE   = 0x46554747u; // "GGUF"
+constexpr uint32_t kGgufVersion3  = 3u;
+constexpr uint32_t kGgufAlignment = 32u;
+
+uint64_t splitmix64_lora(uint64_t& state) noexcept {
+    uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+float rand_lora_f32(uint64_t& state, float stddev) noexcept {
+    float s = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t u = static_cast<uint32_t>(splitmix64_lora(state) >> 40);
+        s += (static_cast<float>(u) * (1.0f / 16777216.0f)) - 0.5f;
+    }
+    return s * (stddev * 1.7320508f);
+}
+
+std::optional<ProjectionKind> map_proj_suffix(std::string_view p) noexcept {
+    if (p == "attn_q")         return ProjectionKind::AttnQ;
+    if (p == "attn_k")         return ProjectionKind::AttnK;
+    if (p == "attn_v")         return ProjectionKind::AttnV;
+    if (p == "attn_gate")      return ProjectionKind::AttnGate;
+    if (p == "attn_output")    return ProjectionKind::AttnO;
+    if (p == "ffn_gate")       return ProjectionKind::FfnGate;
+    if (p == "ffn_up")         return ProjectionKind::FfnUp;
+    if (p == "ffn_down")       return ProjectionKind::FfnDown;
+    if (p == "ssm_in")         return ProjectionKind::SsmIn;
+    if (p == "ssm_out")        return ProjectionKind::SsmOut;
+    if (p == "ffn_up_shexp")   return ProjectionKind::MoeUp;
+    if (p == "ffn_down_shexp") return ProjectionKind::MoeDown;
+    return std::nullopt;
+}
+
+std::string lora_tensor_name_for(uint32_t layer_idx, ProjectionKind proj, bool is_b) {
+    const std::string_view suffix = is_b ? ".weight.lora_b" : ".weight.lora_a";
+    if (proj == ProjectionKind::LmHead) {
+        return std::string("output") + std::string(suffix);
+    }
+    return "blk." + std::to_string(layer_idx) + "." +
+           std::string(projection_kind_name(proj)) + std::string(suffix);
+}
+
+core::Result<std::vector<uint16_t>> decode_lora_tensor_to_f16(
+    const core::GgufTensorInfo& info,
+    std::span<const uint8_t> raw) {
+    const uint64_t elem_count = info.dims[0] * info.dims[1];
+    std::vector<uint16_t> out(static_cast<size_t>(elem_count));
+
+    if (info.quant_type == core::GgufQuantType::F16) {
+        if (raw.size() < elem_count * 2u) {
+            return core::Status::Error(core::ErrorCode::CorruptFormat, "LoRA F16 tensor truncated: " + info.name);
+        }
+        std::memcpy(out.data(), raw.data(), static_cast<size_t>(elem_count * 2u));
+        return out;
+    }
+    if (info.quant_type == core::GgufQuantType::F32) {
+        if (raw.size() < elem_count * 4u) {
+            return core::Status::Error(core::ErrorCode::CorruptFormat, "LoRA F32 tensor truncated: " + info.name);
+        }
+        for (size_t i = 0u; i < static_cast<size_t>(elem_count); ++i) {
+            float v = 0.0f;
+            std::memcpy(&v, raw.data() + i * 4u, sizeof(float));
+            out[i] = kernels::f32_to_f16(v);
+        }
+        return out;
+    }
+    if (info.quant_type == core::GgufQuantType::BF16) {
+        if (raw.size() < elem_count * 2u) {
+            return core::Status::Error(core::ErrorCode::CorruptFormat, "LoRA BF16 tensor truncated: " + info.name);
+        }
+        for (size_t i = 0u; i < static_cast<size_t>(elem_count); ++i) {
+            uint16_t bf = 0u;
+            std::memcpy(&bf, raw.data() + i * 2u, sizeof(uint16_t));
+            out[i] = kernels::f32_to_f16(kernels::bf16_to_f32(bf));
+        }
+        return out;
+    }
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedFormat,
+        "LoRA tensor '" + info.name + "' uses unsupported quant type '" +
+            std::string(core::get_quant_type_info(info.quant_type).name) +
+            "' (expected F32, F16, or BF16)");
+}
+
+class GgufBinaryWriter {
+public:
+    template <typename T>
+    void write_le(T v) {
+        const size_t pos = buf_.size();
+        buf_.resize(pos + sizeof(T));
+        std::memcpy(buf_.data() + pos, &v, sizeof(T));
+    }
+
+    void write_string(std::string_view s) {
+        write_le<uint64_t>(s.size());
+        buf_.insert(buf_.end(), s.begin(), s.end());
+    }
+
+    void write_kv_string(std::string_view k, std::string_view v) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(core::GgufValueType::String));
+        write_string(v);
+        ++kv_count_;
+    }
+
+    void write_kv_u32(std::string_view k, uint32_t v) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(core::GgufValueType::Uint32));
+        write_le<uint32_t>(v);
+        ++kv_count_;
+    }
+
+    void write_kv_f32(std::string_view k, float v) {
+        write_string(k);
+        write_le<uint32_t>(static_cast<uint32_t>(core::GgufValueType::Float32));
+        write_le<float>(v);
+        ++kv_count_;
+    }
+
+    void pad_to(size_t align) {
+        const size_t rem = buf_.size() % align;
+        if (rem != 0u) {
+            buf_.resize(buf_.size() + (align - rem), 0u);
+        }
+    }
+
+    void append_bytes(std::span<const uint8_t> data) {
+        buf_.insert(buf_.end(), data.begin(), data.end());
+    }
+
+    std::vector<uint8_t>& bytes() noexcept { return buf_; }
+    uint64_t              kv_count() const noexcept { return kv_count_; }
+
+private:
+    std::vector<uint8_t> buf_;
+    uint64_t             kv_count_ = 0u;
+};
+
+std::vector<uint8_t> encode_f32_matrix_for_gguf(
+    core::GgufQuantType qtype,
+    std::span<const float> vals) {
+    std::vector<uint8_t> out;
+    if (qtype == core::GgufQuantType::F32) {
+        out.resize(vals.size() * sizeof(float));
+        std::memcpy(out.data(), vals.data(), out.size());
+        return out;
+    }
+    out.resize(vals.size() * sizeof(uint16_t));
+    for (size_t i = 0u; i < vals.size(); ++i) {
+        const uint16_t bits = (qtype == core::GgufQuantType::BF16)
+                                  ? kernels::f32_to_bf16(vals[i])
+                                  : kernels::f32_to_f16(vals[i]);
+        std::memcpy(out.data() + i * sizeof(uint16_t), &bits, sizeof(uint16_t));
+    }
+    return out;
+}
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+uint64_t align_up_256(uint64_t v) noexcept {
+    return (v + 255ull) & ~255ull;
+}
+#endif
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Pure Zone 1 Parsers
+// ---------------------------------------------------------------------------
+std::optional<ParsedLoraTensorName> parse_lora_tensor_name(std::string_view name) noexcept {
+    constexpr std::string_view kSuffixA = ".weight.lora_a";
+    constexpr std::string_view kSuffixB = ".weight.lora_b";
+
+    bool is_b = false;
+    std::string_view stem;
+    if (name.ends_with(kSuffixA)) {
+        is_b = false;
+        stem = name.substr(0u, name.size() - kSuffixA.size());
+    } else if (name.ends_with(kSuffixB)) {
+        is_b = true;
+        stem = name.substr(0u, name.size() - kSuffixB.size());
+    } else {
+        return std::nullopt;
+    }
+
+    if (stem == "output") {
+        return ParsedLoraTensorName{0u, ProjectionKind::LmHead, is_b};
+    }
+
+    constexpr std::string_view kBlkPrefix = "blk.";
+    if (!stem.starts_with(kBlkPrefix)) {
+        return std::nullopt;
+    }
+    stem.remove_prefix(kBlkPrefix.size());
+    const size_t dot = stem.find('.');
+    if (dot == std::string_view::npos || dot == 0u || dot + 1u >= stem.size()) {
+        return std::nullopt;
+    }
+
+    const std::string_view layer_str = stem.substr(0u, dot);
+    uint32_t layer_idx = 0u;
+    for (char c : layer_str) {
+        if (c < '0' || c > '9') {
+            return std::nullopt;
+        }
+        const uint32_t digit = static_cast<uint32_t>(c - '0');
+        if (layer_idx > (65535u - digit) / 10u) {
+            return std::nullopt;
+        }
+        layer_idx = layer_idx * 10u + digit;
+    }
+
+    const auto proj = map_proj_suffix(stem.substr(dot + 1u));
+    if (!proj.has_value()) {
+        return std::nullopt;
+    }
+    return ParsedLoraTensorName{layer_idx, *proj, is_b};
+}
+
+core::Result<LoraCliSpec> parse_lora_cli_spec(std::string_view raw) {
+    const size_t eq = raw.find('=');
+    if (eq == std::string_view::npos || eq == 0u || eq + 1u >= raw.size()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "invalid --lora spec '" + std::string(raw) + "' (expected <id=path[:scale]>)");
+    }
+
+    LoraCliSpec out{};
+    out.id = std::string(raw.substr(0u, eq));
+    std::string_view rhs = raw.substr(eq + 1u);
+
+    // Parse optional trailing :scale while preserving Windows drive letters (e.g. C:\path\adapter.gguf).
+    const size_t last_colon = rhs.rfind(':');
+    const bool is_win_drive_colon =
+        (last_colon == 1u) &&
+        ((rhs[0] >= 'A' && rhs[0] <= 'Z') || (rhs[0] >= 'a' && rhs[0] <= 'z'));
+    if (last_colon != std::string_view::npos && !is_win_drive_colon) {
+        const std::string_view tail = rhs.substr(last_colon + 1u);
+        const bool tail_has_sep = (tail.find('/') != std::string_view::npos) ||
+                                  (tail.find('\\') != std::string_view::npos);
+        if (!tail_has_sep) {
+            if (tail.empty()) {
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    "empty LoRA scale after ':' in --lora spec '" + std::string(raw) + "'");
+            }
+            try {
+                size_t idx = 0u;
+                const std::string tail_s(tail);
+                const float parsed = std::stof(tail_s, &idx);
+                if (idx != tail_s.size() || !std::isfinite(parsed) || parsed < 0.0f || parsed > kMaxLoraScale) {
+                    return core::Status::Error(
+                        core::ErrorCode::InvalidArgument,
+                        "invalid LoRA scale '" + tail_s + "' in --lora spec (expected finite scale in [0, 100])");
+                }
+                out.scale = parsed;
+                rhs = rhs.substr(0u, last_colon);
+            } catch (const std::exception& ex) {
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    "invalid LoRA scale '" + std::string(tail) + "' in --lora spec: " + std::string(ex.what()));
+            }
+        }
+    }
+
+    if (rhs.empty()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "empty LoRA path in --lora spec '" + std::string(raw) + "'");
+    }
+    out.path = std::filesystem::path(rhs);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// LoraAdapterWeights
+// ---------------------------------------------------------------------------
+const LoraTensorPairHost* LoraAdapterWeights::find(uint32_t layer_idx, ProjectionKind proj) const noexcept {
+    auto it = pairs.find(LoraKey{layer_idx, proj});
+    return (it == pairs.end()) ? nullptr : &it->second;
+}
+
+float LoraAdapterWeights::effective_scale(uint32_t rank, float request_scale) const noexcept {
+    if (rank == 0u) {
+        return 0.0f;
+    }
+    const float alpha_eff = (spec.alpha > 0.0f) ? spec.alpha : static_cast<float>(rank);
+    return request_scale * (alpha_eff / static_cast<float>(rank));
+}
+
+// ---------------------------------------------------------------------------
+// Clean-Room GGUF LoRA Loader & Synthetic Writer
+// ---------------------------------------------------------------------------
+core::Result<LoraAdapterWeights> load_lora_adapter_host(
+    const std::filesystem::path& path,
+    std::string adapter_id,
+    float default_scale,
+    const core::IFileSystem* fs) {
+    if (!std::isfinite(default_scale) || default_scale < 0.0f || default_scale > kMaxLoraScale) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "load_lora_adapter_host: default_scale must be finite and in [0, 100]");
+    }
+
+    core::RealFileSystem real_fs;
+    const core::IFileSystem& io = (fs != nullptr) ? *fs : real_fs;
+
+    auto gguf_res = core::read_gguf_file(path, {}, &io);
+    if (!gguf_res.ok()) {
+        return gguf_res.status();
+    }
+    const auto& gguf = gguf_res.value();
+
+    const auto* gen_type = gguf.find_kv("general.type");
+    if (gen_type == nullptr || gen_type->as_string().value_or("") != "adapter") {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "LoRA GGUF '" + path.string() + "' missing required general.type == 'adapter'");
+    }
+    const auto* adp_type = gguf.find_kv("adapter.type");
+    if (adp_type == nullptr || adp_type->as_string().value_or("") != "lora") {
+        return core::Status::Error(
+            core::ErrorCode::UnsupportedFormat,
+            "Adapter GGUF '" + path.string() + "' missing required adapter.type == 'lora'");
+    }
+
+    float alpha = 0.0f;
+    if (const auto* av = gguf.find_kv("adapter.lora.alpha"); av != nullptr) {
+        const auto d = av->as_double();
+        if (!d.has_value() || !std::isfinite(*d) || *d <= 0.0) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "LoRA GGUF '" + path.string() + "' has invalid adapter.lora.alpha (must be finite and > 0)");
+        }
+        alpha = static_cast<float>(*d);
+    }
+
+    struct RawPairRefs {
+        const core::GgufTensorInfo* a = nullptr;
+        const core::GgufTensorInfo* b = nullptr;
+    };
+    std::unordered_map<LoraKey, RawPairRefs, LoraKeyHash> raw_pairs;
+
+    for (const auto& t : gguf.tensors) {
+        const auto parsed = parse_lora_tensor_name(t.name);
+        if (!parsed.has_value()) {
+            if (t.name.ends_with(".lora_a") || t.name.ends_with(".lora_b")) {
+                return core::Status::Error(
+                    core::ErrorCode::UnsupportedFormat,
+                    "LoRA GGUF '" + path.string() + "' contains unrecognized LoRA tensor name: " + t.name);
+            }
+            continue;
+        }
+        const LoraKey key{parsed->layer_idx, parsed->proj};
+        auto& ref = raw_pairs[key];
+        if (parsed->is_b) {
+            ref.b = &t;
+        } else {
+            ref.a = &t;
+        }
+    }
+
+    if (raw_pairs.empty()) {
+        return core::Status::Error(
+            core::ErrorCode::CorruptFormat,
+            "LoRA GGUF '" + path.string() + "' contains zero LoRA tensor pairs");
+    }
+
+    LoraAdapterWeights out{};
+    out.spec.id            = adapter_id.empty() ? path.stem().string() : std::move(adapter_id);
+    out.spec.path          = path;
+    out.spec.alpha         = alpha;
+    out.spec.default_scale = default_scale;
+    if (const auto* nm = gguf.find_kv("general.name"); nm != nullptr) {
+        out.spec.name = std::string(nm->as_string().value_or(""));
+    }
+    if (const auto* ar = gguf.find_kv("general.architecture"); ar != nullptr) {
+        out.spec.architecture = std::string(ar->as_string().value_or(""));
+    }
+
+    for (const auto& [key, ref] : raw_pairs) {
+        if (ref.a == nullptr || ref.b == nullptr) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "LoRA GGUF '" + path.string() + "' has unpaired lora_a/lora_b at layer " +
+                    std::to_string(key.layer_idx) + " (" + std::string(projection_kind_name(key.proj)) + ")");
+        }
+        if (ref.a->n_dims != 2u || ref.b->n_dims != 2u) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "LoRA GGUF '" + path.string() + "' requires 2D lora_a/lora_b tensors");
+        }
+        const uint64_t in_dim   = ref.a->dims[0];
+        const uint64_t rank_a   = ref.a->dims[1];
+        const uint64_t rank_b   = ref.b->dims[0];
+        const uint64_t out_dim  = ref.b->dims[1];
+        if (in_dim == 0u || out_dim == 0u || rank_a == 0u || rank_a != rank_b || rank_a > kMaxLoraRank) {
+            return core::Status::Error(
+                core::ErrorCode::CorruptFormat,
+                "LoRA GGUF '" + path.string() + "' invalid LoRA tensor shapes at layer " +
+                    std::to_string(key.layer_idx) + " (" + std::string(projection_kind_name(key.proj)) +
+                    ": A=[" + std::to_string(in_dim) + "," + std::to_string(rank_a) +
+                    "], B=[" + std::to_string(rank_b) + "," + std::to_string(out_dim) + "])");
+        }
+
+        auto raw_a = io.read_range(path, ref.a->file_offset, static_cast<size_t>(ref.a->byte_size));
+        if (!raw_a.ok()) {
+            return raw_a.status();
+        }
+        auto raw_b = io.read_range(path, ref.b->file_offset, static_cast<size_t>(ref.b->byte_size));
+        if (!raw_b.ok()) {
+            return raw_b.status();
+        }
+
+        auto a_f16 = decode_lora_tensor_to_f16(*ref.a, raw_a.value());
+        if (!a_f16.ok()) {
+            return a_f16.status();
+        }
+        auto b_f16 = decode_lora_tensor_to_f16(*ref.b, raw_b.value());
+        if (!b_f16.ok()) {
+            return b_f16.status();
+        }
+
+        LoraTensorPairHost pair{};
+        pair.layer_idx = key.layer_idx;
+        pair.proj      = key.proj;
+        pair.in_dim    = static_cast<uint32_t>(in_dim);
+        pair.out_dim   = static_cast<uint32_t>(out_dim);
+        pair.rank      = static_cast<uint32_t>(rank_a);
+        pair.a_f16     = std::move(a_f16.value());
+        pair.b_f16     = std::move(b_f16.value());
+
+        out.spec.max_rank          = std::max(out.spec.max_rank, pair.rank);
+        out.spec.total_fp16_bytes += static_cast<uint64_t>(pair.a_f16.size() + pair.b_f16.size()) * sizeof(uint16_t);
+        out.pairs.emplace(key, std::move(pair));
+    }
+
+    return out;
+}
+
+core::Status write_synthetic_lora_gguf(
+    const std::filesystem::path& path,
+    const SyntheticLoraSpec& spec,
+    const core::IFileSystem* fs) {
+    if (spec.pairs.empty()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "write_synthetic_lora_gguf: pairs must be non-empty");
+    }
+
+    struct StagedTensor {
+        std::string           name;
+        std::array<uint64_t, 2> dims{};
+        core::GgufQuantType   qtype      = core::GgufQuantType::F16;
+        std::vector<uint8_t>  data;
+        uint64_t              rel_offset = 0u;
+    };
+
+    std::vector<StagedTensor> tensors;
+    tensors.reserve(spec.pairs.size() * 2u);
+    uint64_t rng = spec.seed ? spec.seed : 1ull;
+
+    for (const auto& p : spec.pairs) {
+        if (p.in_dim == 0u || p.out_dim == 0u || p.rank == 0u || p.rank > kMaxLoraRank) {
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "write_synthetic_lora_gguf: invalid pair dimensions");
+        }
+        if (p.qtype != core::GgufQuantType::F32 &&
+            p.qtype != core::GgufQuantType::F16 &&
+            p.qtype != core::GgufQuantType::BF16) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "write_synthetic_lora_gguf: qtype must be F32, F16, or BF16");
+        }
+
+        const size_t a_elems = static_cast<size_t>(p.rank) * p.in_dim;
+        const size_t b_elems = static_cast<size_t>(p.out_dim) * p.rank;
+
+        std::vector<float> a_vals;
+        if (!p.a_f32.empty()) {
+            if (p.a_f32.size() != a_elems) {
+                return core::Status::Error(core::ErrorCode::InvalidArgument, "write_synthetic_lora_gguf: a_f32 size mismatch");
+            }
+            a_vals = p.a_f32;
+        } else {
+            a_vals.resize(a_elems);
+            const float std_a = 0.5f / std::sqrt(static_cast<float>(p.in_dim));
+            for (float& v : a_vals) {
+                v = rand_lora_f32(rng, std_a);
+            }
+        }
+
+        std::vector<float> b_vals;
+        if (!p.b_f32.empty()) {
+            if (p.b_f32.size() != b_elems) {
+                return core::Status::Error(core::ErrorCode::InvalidArgument, "write_synthetic_lora_gguf: b_f32 size mismatch");
+            }
+            b_vals = p.b_f32;
+        } else {
+            b_vals.resize(b_elems);
+            const float std_b = 0.5f / std::sqrt(static_cast<float>(p.rank));
+            for (float& v : b_vals) {
+                v = rand_lora_f32(rng, std_b);
+            }
+        }
+
+        StagedTensor ta{};
+        ta.name  = lora_tensor_name_for(p.layer_idx, p.proj, false);
+        ta.dims  = {p.in_dim, p.rank}; // GGUF [ne0=in_dim, ne1=rank] -> C++ row-major [rank, in_dim]
+        ta.qtype = p.qtype;
+        ta.data  = encode_f32_matrix_for_gguf(p.qtype, a_vals);
+        tensors.push_back(std::move(ta));
+
+        StagedTensor tb{};
+        tb.name  = lora_tensor_name_for(p.layer_idx, p.proj, true);
+        tb.dims  = {p.rank, p.out_dim}; // GGUF [ne0=rank, ne1=out_dim] -> C++ row-major [out_dim, rank]
+        tb.qtype = p.qtype;
+        tb.data  = encode_f32_matrix_for_gguf(p.qtype, b_vals);
+        tensors.push_back(std::move(tb));
+    }
+
+    uint64_t rel_cursor = 0u;
+    for (auto& t : tensors) {
+        const uint64_t rem = rel_cursor % kGgufAlignment;
+        if (rem != 0u) {
+            rel_cursor += (kGgufAlignment - rem);
+        }
+        t.rel_offset = rel_cursor;
+        rel_cursor  += t.data.size();
+    }
+
+    GgufBinaryWriter kv;
+    kv.write_kv_string("general.type", "adapter");
+    kv.write_kv_string("adapter.type", "lora");
+    kv.write_kv_u32("general.alignment", kGgufAlignment);
+    if (!spec.architecture.empty()) {
+        kv.write_kv_string("general.architecture", spec.architecture);
+    }
+    if (!spec.name.empty()) {
+        kv.write_kv_string("general.name", spec.name);
+    }
+    if (spec.alpha > 0.0f) {
+        kv.write_kv_f32("adapter.lora.alpha", spec.alpha);
+    }
+
+    GgufBinaryWriter file;
+    file.write_le<uint32_t>(kGgufMagicLE);
+    file.write_le<uint32_t>(kGgufVersion3);
+    file.write_le<uint64_t>(tensors.size());
+    file.write_le<uint64_t>(kv.kv_count());
+    file.append_bytes(kv.bytes());
+
+    for (const auto& t : tensors) {
+        file.write_string(t.name);
+        file.write_le<uint32_t>(2u);
+        file.write_le<uint64_t>(t.dims[0]);
+        file.write_le<uint64_t>(t.dims[1]);
+        file.write_le<uint32_t>(static_cast<uint32_t>(t.qtype));
+        file.write_le<uint64_t>(t.rel_offset);
+    }
+
+    file.pad_to(kGgufAlignment);
+    const size_t data_base = file.bytes().size();
+    file.bytes().resize(data_base + static_cast<size_t>(rel_cursor), 0u);
+    for (const auto& t : tensors) {
+        std::memcpy(file.bytes().data() + data_base + t.rel_offset, t.data.data(), t.data.size());
+    }
+
+    core::RealFileSystem real_fs;
+    const core::IFileSystem& io = (fs != nullptr) ? *fs : real_fs;
+    return io.write_all(path, file.bytes());
+}
+
+// ---------------------------------------------------------------------------
+// LoraRegistry
+// ---------------------------------------------------------------------------
+core::Status LoraRegistry::register_adapter(LoraAdapterWeights adapter) {
+    if (adapter.spec.id.empty()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "LoraRegistry: adapter id must be non-empty");
+    }
+    if (adapter.pairs.empty()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "LoraRegistry: adapter has zero tensor pairs");
+    }
+    if (adapters_.find(adapter.spec.id) != adapters_.end()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraRegistry: duplicate adapter id '" + adapter.spec.id + "'");
+    }
+    adapters_.emplace(adapter.spec.id, std::move(adapter));
+    return core::Status::Ok();
+}
+
+core::Status LoraRegistry::load_from_gguf(
+    const std::filesystem::path& path,
+    std::string adapter_id,
+    float default_scale,
+    const core::IFileSystem* fs) {
+    auto loaded = load_lora_adapter_host(path, std::move(adapter_id), default_scale, fs);
+    if (!loaded.ok()) {
+        return loaded.status();
+    }
+    return register_adapter(std::move(loaded.value()));
+}
+
+bool LoraRegistry::unregister_adapter(std::string_view adapter_id) noexcept {
+    auto it = adapters_.find(std::string(adapter_id));
+    if (it == adapters_.end()) {
+        return false;
+    }
+    adapters_.erase(it);
+    return true;
+}
+
+void LoraRegistry::clear() noexcept {
+    adapters_.clear();
+}
+
+bool LoraRegistry::has_adapter(std::string_view adapter_id) const noexcept {
+    return adapters_.find(std::string(adapter_id)) != adapters_.end();
+}
+
+const LoraAdapterWeights* LoraRegistry::find(std::string_view adapter_id) const noexcept {
+    auto it = adapters_.find(std::string(adapter_id));
+    return (it == adapters_.end()) ? nullptr : &it->second;
+}
+
+std::vector<std::string> LoraRegistry::list_ids() const {
+    std::vector<std::string> ids;
+    ids.reserve(adapters_.size());
+    for (const auto& [k, v] : adapters_) {
+        (void)v;
+        ids.push_back(k);
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+uint32_t LoraRegistry::max_rank() const noexcept {
+    uint32_t m = 0u;
+    for (const auto& [k, v] : adapters_) {
+        (void)k;
+        m = std::max(m, v.spec.max_rank);
+    }
+    return m;
+}
+
+core::Status LoraRegistry::validate_active_adapters(std::span<const ActiveLoraRef> active) const {
+    for (const auto& ref : active) {
+        if (ref.adapter_id.empty()) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "LoRA adapter id must be non-empty");
+        }
+        if (!std::isfinite(ref.scale) || ref.scale < 0.0f || ref.scale > kMaxLoraScale) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "LoRA adapter '" + ref.adapter_id + "' has invalid scale (expected finite value in [0, 100])");
+        }
+        if (!has_adapter(ref.adapter_id)) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "unknown LoRA adapter id '" + ref.adapter_id + "' (register via --lora id=path[:scale])");
+        }
+    }
+    return core::Status::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// Pure CPU Reference (FP64 Accumulation)
+// ---------------------------------------------------------------------------
+core::Status lora_reference_cpu(
+    const LoraRegistry& registry,
+    std::span<const ActiveLoraRef> active,
+    uint32_t layer_idx,
+    ProjectionKind proj,
+    std::span<const uint16_t> input_f16,
+    std::span<float> output_f32,
+    std::span<uint16_t> output_f16,
+    uint32_t T,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t out_row_offset) {
+    if (auto st = registry.validate_active_adapters(active); !st.ok()) {
+        return st;
+    }
+    if (active.empty() || T == 0u || out_dim == 0u) {
+        return core::Status::Ok();
+    }
+    const size_t need_in  = static_cast<size_t>(T) * in_dim;
+    const size_t need_out = static_cast<size_t>(T) * out_dim;
+    if (input_f16.size() < need_in) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "lora_reference_cpu: input_f16 too small");
+    }
+    if (!output_f32.empty() && output_f32.size() < need_out) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "lora_reference_cpu: output_f32 too small");
+    }
+    if (!output_f16.empty() && output_f16.size() < need_out) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "lora_reference_cpu: output_f16 too small");
+    }
+
+    for (const auto& ref : active) {
+        const auto* adapter = registry.find(ref.adapter_id);
+        const auto* pair    = adapter->find(layer_idx, proj);
+        if (pair == nullptr) {
+            continue;
+        }
+        const double eff_scale = static_cast<double>(adapter->effective_scale(pair->rank, ref.scale));
+        if (eff_scale == 0.0) {
+            continue;
+        }
+        if (pair->in_dim != in_dim || static_cast<uint64_t>(out_row_offset) + out_dim > pair->out_dim) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "lora_reference_cpu: shape mismatch for adapter '" + ref.adapter_id + "'");
+        }
+
+        std::vector<double> mid(static_cast<size_t>(T) * pair->rank, 0.0);
+        for (uint32_t t = 0u; t < T; ++t) {
+            const uint16_t* x_row = input_f16.data() + static_cast<size_t>(t) * in_dim;
+            for (uint32_t r = 0u; r < pair->rank; ++r) {
+                const uint16_t* a_row = pair->a_f16.data() + static_cast<size_t>(r) * in_dim;
+                double acc = 0.0;
+                for (uint32_t k = 0u; k < in_dim; ++k) {
+                    acc += static_cast<double>(kernels::f16_to_f32(x_row[k])) *
+                           static_cast<double>(kernels::f16_to_f32(a_row[k]));
+                }
+                mid[static_cast<size_t>(t) * pair->rank + r] = acc;
+            }
+        }
+
+        for (uint32_t t = 0u; t < T; ++t) {
+            const double* m_row = mid.data() + static_cast<size_t>(t) * pair->rank;
+            for (uint32_t o = 0u; o < out_dim; ++o) {
+                const uint16_t* b_row =
+                    pair->b_f16.data() + static_cast<size_t>(out_row_offset + o) * pair->rank;
+                double acc = 0.0;
+                for (uint32_t r = 0u; r < pair->rank; ++r) {
+                    acc += m_row[r] * static_cast<double>(kernels::f16_to_f32(b_row[r]));
+                }
+                const double delta = acc * eff_scale;
+                const size_t idx   = static_cast<size_t>(t) * out_dim + o;
+                if (!output_f32.empty()) {
+                    output_f32[idx] = static_cast<float>(static_cast<double>(output_f32[idx]) + delta);
+                }
+                if (!output_f16.empty()) {
+                    const double cur = static_cast<double>(kernels::f16_to_f32(output_f16[idx]));
+                    output_f16[idx]  = kernels::f32_to_f16(static_cast<float>(cur + delta));
+                }
+            }
+        }
+    }
+
+    return core::Status::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// LoraAdapterGpu & LoraHook
+// ---------------------------------------------------------------------------
+const LoraTensorPairGpu* LoraAdapterGpu::find(uint32_t layer_idx, ProjectionKind proj) const noexcept {
+    auto it = pairs.find(LoraKey{layer_idx, proj});
+    return (it == pairs.end()) ? nullptr : &it->second;
+}
+
+core::Status LoraHook::upload_adapter_to_rank(RankGpuState& rs, const LoraAdapterWeights& host) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    uint64_t total_bytes = 0u;
+    struct SlicePlan {
+        LoraKey  key{};
+        uint64_t a_off   = 0u;
+        uint64_t b_off   = 0u;
+        uint32_t in_dim  = 0u;
+        uint32_t out_dim = 0u;
+        uint32_t rank    = 0u;
+    };
+    std::vector<SlicePlan> plan;
+    plan.reserve(host.pairs.size());
+
+    for (const auto& [key, p] : host.pairs) {
+        SlicePlan sp{};
+        sp.key     = key;
+        sp.in_dim  = p.in_dim;
+        sp.out_dim = p.out_dim;
+        sp.rank    = p.rank;
+        sp.a_off   = total_bytes;
+        total_bytes += align_up_256(static_cast<uint64_t>(p.a_f16.size()) * sizeof(uint16_t));
+        sp.b_off   = total_bytes;
+        total_bytes += align_up_256(static_cast<uint64_t>(p.b_f16.size()) * sizeof(uint16_t));
+        plan.push_back(sp);
+    }
+
+    auto buf_res = runtime::HipDeviceBuffer::allocate(
+        std::max<size_t>(static_cast<size_t>(total_bytes), 256u), rs.device_id);
+    if (!buf_res.ok()) {
+        return buf_res.status();
+    }
+
+    LoraAdapterGpu gpu{};
+    gpu.spec        = host.spec;
+    gpu.device_id   = rs.device_id;
+    gpu.weight_slab = std::move(buf_res.value());
+
+    uint8_t* base = gpu.weight_slab.as<uint8_t>();
+    for (const auto& sp : plan) {
+        const auto& p = host.pairs.at(sp.key);
+        const size_t a_bytes = p.a_f16.size() * sizeof(uint16_t);
+        const size_t b_bytes = p.b_f16.size() * sizeof(uint16_t);
+        if (auto st = gpu.weight_slab.copy_from_host(p.a_f16.data(), a_bytes, static_cast<size_t>(sp.a_off)); !st.ok()) {
+            return st;
+        }
+        if (auto st = gpu.weight_slab.copy_from_host(p.b_f16.data(), b_bytes, static_cast<size_t>(sp.b_off)); !st.ok()) {
+            return st;
+        }
+        LoraTensorPairGpu gp{};
+        gp.in_dim    = sp.in_dim;
+        gp.out_dim   = sp.out_dim;
+        gp.rank      = sp.rank;
+        gp.a_f16_dev = base + sp.a_off;
+        gp.b_f16_dev = base + sp.b_off;
+        gpu.pairs.emplace(sp.key, gp);
+    }
+
+    rs.adapters[host.spec.id] = std::move(gpu);
+    return core::Status::Ok();
+#else
+    (void)rs;
+    (void)host;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "LoraHook GPU upload requires HIP");
+#endif
+}
+
+core::Status LoraHook::init_gpu_ranks(
+    std::span<const int> rank_device_ids,
+    uint32_t max_T,
+    uint32_t max_rank_override) {
+    if (rank_device_ids.empty() || max_T == 0u) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "LoraHook::init_gpu_ranks: invalid rank list or max_T");
+    }
+    const uint32_t eff_max_rank = std::max<uint32_t>(
+        std::max<uint32_t>(registry_.max_rank(), max_rank_override), 16u);
+    if (eff_max_rank > kMaxLoraRank) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraHook::init_gpu_ranks: max_rank exceeds kMaxLoraRank (256)");
+    }
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    std::vector<RankGpuState> new_ranks;
+    new_ranks.resize(rank_device_ids.size());
+    const size_t scratch_bytes =
+        std::max<size_t>(static_cast<size_t>(max_T) * eff_max_rank * sizeof(float), 256u);
+
+    const auto ids = registry_.list_ids();
+    for (size_t r = 0u; r < rank_device_ids.size(); ++r) {
+        auto& rs     = new_ranks[r];
+        rs.device_id = rank_device_ids[r];
+        auto sbuf    = runtime::HipDeviceBuffer::allocate(scratch_bytes, rs.device_id);
+        if (!sbuf.ok()) {
+            return sbuf.status();
+        }
+        rs.scratch_f32 = std::move(sbuf.value());
+
+        for (const auto& id : ids) {
+            const auto* host = registry_.find(id);
+            if (host == nullptr) {
+                continue;
+            }
+            if (auto st = upload_adapter_to_rank(rs, *host); !st.ok()) {
+                return st;
+            }
+        }
+    }
+
+    rank_states_ = std::move(new_ranks);
+    max_T_       = max_T;
+    max_rank_    = eff_max_rank;
+    return core::Status::Ok();
+#else
+    (void)eff_max_rank;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "LoraHook::init_gpu_ranks requires HIP");
+#endif
+}
+
+core::Status LoraHook::upload_adapter_to_gpu(std::string_view adapter_id) {
+    const auto* host = registry_.find(adapter_id);
+    if (host == nullptr) {
+        return core::Status::Error(
+            core::ErrorCode::NotFound,
+            "LoraHook::upload_adapter_to_gpu: unknown adapter '" + std::string(adapter_id) + "'");
+    }
+    if (rank_states_.empty()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraHook::upload_adapter_to_gpu: GPU ranks not initialized");
+    }
+    if (host->spec.max_rank > max_rank_) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraHook::upload_adapter_to_gpu: adapter max_rank exceeds pre-allocated scratch max_rank");
+    }
+    for (auto& rs : rank_states_) {
+        if (auto st = upload_adapter_to_rank(rs, *host); !st.ok()) {
+            return st;
+        }
+    }
+    return core::Status::Ok();
+}
+
+core::Status LoraHook::set_active_adapters(std::span<const ActiveLoraRef> active) {
+    if (active.empty()) {
+        clear_active_adapters();
+        return core::Status::Ok();
+    }
+    if (auto st = registry_.validate_active_adapters(active); !st.ok()) {
+        return st;
+    }
+    active_refs_.assign(active.begin(), active.end());
+    resolved_active_.clear();
+    resolved_active_.reserve(active.size());
+    for (const auto& ref : active) {
+        resolved_active_.push_back(ResolvedActiveEntry{ref.adapter_id, ref.scale});
+    }
+    return core::Status::Ok();
+}
+
+void LoraHook::clear_active_adapters() noexcept {
+    active_refs_.clear();
+    resolved_active_.clear();
+}
+
+core::Status LoraHook::apply_delta(
+    const runtime::HipStream& stream,
+    uint32_t rank,
+    uint32_t layer_idx,
+    ProjectionKind proj,
+    const void* input_f16,
+    void* output_buf,
+    bool output_is_f32,
+    uint32_t T,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t out_row_offset) {
+    // Immediate zero-cost no-op when no active adapters are bound.
+    if (resolved_active_.empty() || T == 0u || out_dim == 0u) {
+        return core::Status::Ok();
+    }
+    if (input_f16 == nullptr || output_buf == nullptr) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "LoraHook::apply_delta: null input/output buffer");
+    }
+    if (rank >= rank_states_.size()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "LoraHook::apply_delta: rank out of range or GPU uninitialized");
+    }
+    if (T > max_T_) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraHook::apply_delta: T (" + std::to_string(T) + ") exceeds pre-allocated scratch max_T (" +
+                std::to_string(max_T_) + ")");
+    }
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    auto& rs = rank_states_[rank];
+    float* mid_scratch = rs.scratch_f32.as<float>();
+
+    for (const auto& act : resolved_active_) {
+        auto it = rs.adapters.find(act.adapter_id);
+        if (it == rs.adapters.end()) {
+            return core::Status::Error(
+                core::ErrorCode::NotFound,
+                "LoraHook::apply_delta: adapter '" + act.adapter_id + "' not uploaded to rank " + std::to_string(rank));
+        }
+        const auto& gpu_adp = it->second;
+        const auto* pair    = gpu_adp.find(layer_idx, proj);
+        if (pair == nullptr) {
+            continue;
+        }
+        const float alpha_eff = (gpu_adp.spec.alpha > 0.0f) ? gpu_adp.spec.alpha : static_cast<float>(pair->rank);
+        const float eff_scale = act.scale * (alpha_eff / static_cast<float>(pair->rank));
+        if (eff_scale == 0.0f) {
+            continue;
+        }
+        if (pair->in_dim != in_dim || static_cast<uint64_t>(out_row_offset) + out_dim > pair->out_dim) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "LoraHook::apply_delta: shape mismatch on adapter '" + act.adapter_id + "' layer " +
+                    std::to_string(layer_idx) + " (" + std::string(projection_kind_name(proj)) +
+                    "): expected in=" + std::to_string(pair->in_dim) + " out>=" +
+                    std::to_string(out_row_offset + out_dim) + ", got in=" + std::to_string(in_dim) +
+                    " adapter_out=" + std::to_string(pair->out_dim));
+        }
+        if (pair->rank > max_rank_) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "LoraHook::apply_delta: adapter rank exceeds scratch max_rank");
+        }
+
+        LoraProjAParams pa{};
+        pa.input_f16 = input_f16;
+        pa.a_f16     = pair->a_f16_dev;
+        pa.mid_f32   = mid_scratch;
+        pa.T         = T;
+        pa.in_dim    = in_dim;
+        pa.rank      = pair->rank;
+        if (auto st = detail::hip_launch_lora_proj_a(stream, pa); !st.ok()) {
+            return st;
+        }
+
+        LoraProjBAddParams pb{};
+        pb.mid_f32        = mid_scratch;
+        pb.b_f16          = pair->b_f16_dev;
+        pb.output_buf     = output_buf;
+        pb.output_is_f32  = output_is_f32;
+        pb.T              = T;
+        pb.rank           = pair->rank;
+        pb.out_dim        = out_dim;
+        pb.out_row_offset = out_row_offset;
+        pb.eff_scale      = eff_scale;
+        if (auto st = detail::hip_launch_lora_proj_b_add(stream, pb); !st.ok()) {
+            return st;
+        }
+    }
+    return core::Status::Ok();
+#else
+    (void)stream;
+    (void)layer_idx;
+    (void)proj;
+    (void)output_is_f32;
+    (void)in_dim;
+    (void)out_row_offset;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "LoraHook::apply_delta requires HIP");
+#endif
+}
+
+} // namespace valinor::engine::hooks

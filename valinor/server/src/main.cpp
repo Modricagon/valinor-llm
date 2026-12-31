@@ -6,7 +6,9 @@
 #include "valinor/core/log.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/hooks.hpp"
+#include "valinor/engine/hooks/lora_hook.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
+#include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/models/muse_glimmer.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
@@ -293,6 +295,9 @@ struct ServerCliOptions {
     uint32_t              prompt_learn_min_tokens = 256u;
     uint32_t              prompt_learn_min_hits   = 2u;
     uint32_t              prompt_learn_max_pinned = 8u;
+    std::vector<engine::hooks::LoraCliSpec> lora_specs;
+    bool                  elastic_kv              = false;
+    uint32_t              elastic_kv_near_tokens  = 1024u;
 };
 
 void print_usage() {
@@ -319,6 +324,10 @@ void print_usage() {
         << "  -c, --ctx-size <N>         Context window size\n"
         << "  --kv-k, -ctk <dtype>       K cache dtype: f16|fp8|q8|q6|q5|q4\n"
         << "  --kv-v, -ctv <dtype>       V cache dtype: f16|fp8|q8|q6|q5|q4\n"
+        << "  --elastic-kv               Enable Elastic KV near-F16 / far-Q6/Q4 precision tiering under VRAM pressure\n"
+        << "  --no-elastic-kv            Disable Elastic KV precision tiering (default: off)\n"
+        << "  --elastic-kv-near <N>      Recent near-window tokens kept in high precision (multiple of 16, default: 1024)\n"
+        << "  --lora <id=path[:scale]>   Register a GGUF LoRA adapter for per-request activation (repeatable)\n"
         << "  --valinor-auto <on|off>    Enable or disable Autopilot (default: on)\n"
         << "  --valinor-auto-dry-run     Print Autopilot hardware/memory plan and exit\n"
         << "  --ignore-busy              Treat busy GPUs as idle during --valinor-auto-dry-run estimation\n"
@@ -1022,6 +1031,37 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
             auto v = require_next(i, arg);
             if (!v) return false;
             if (!parse_u32(arg, *v, opts.prompt_learn_max_pinned)) return false;
+        } else if (arg == "--lora") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto parsed = engine::hooks::parse_lora_cli_spec(*v);
+            if (!parsed.ok()) {
+                err = parsed.status().message;
+                return false;
+            }
+            for (const auto& existing : opts.lora_specs) {
+                if (existing.id == parsed.value().id) {
+                    err = "duplicate --lora adapter id '" + parsed.value().id + "'";
+                    return false;
+                }
+            }
+            opts.lora_specs.push_back(std::move(parsed.value()));
+        } else if (arg == "--elastic-kv") {
+            opts.elastic_kv = true;
+        } else if (arg == "--no-elastic-kv") {
+            opts.elastic_kv = false;
+        } else if (arg == "--elastic-kv-near") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            uint32_t parsed = 0u;
+            if (!parse_u32(arg, *v, parsed) || parsed == 0u ||
+                (parsed % engine::kernels::kKvBlockSize) != 0u) {
+                err = "invalid --elastic-kv-near '" + std::string(*v) +
+                      "' (expected positive multiple of " + std::to_string(engine::kernels::kKvBlockSize) + ")";
+                return false;
+            }
+            opts.elastic_kv             = true;
+            opts.elastic_kv_near_tokens = parsed;
         } else {
             err = "unrecognized option: " + std::string(arg);
             return false;
@@ -1889,6 +1929,47 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         lcfg.rank0_dynamic_pool_extra_bytes += vis_extra;
     }
 
+    // 3a. Optional per-request LoRA adapter registry & static GPU upload (--lora <id=path[:scale]>)
+    //     When no --lora flags are supplied, lcfg.lora_hook stays nullptr (0% hot-path overhead).
+    std::shared_ptr<engine::hooks::LoraHook> lora_hook;
+    if (!base_opts.lora_specs.empty()) {
+        auto lh = std::make_shared<engine::hooks::LoraHook>();
+        for (const auto& ls : base_opts.lora_specs) {
+            if (auto lst = lh->registry().load_from_gguf(ls.path, ls.id, ls.scale); !lst.ok()) {
+                (void)core::log_diag_error(
+                    "server",
+                    "lora",
+                    "Failed loading LoRA adapter GGUF",
+                    "adapter_id=" + ls.id + " path=" + ls.path.string() + " error=" + lst.to_string(),
+                    "Verify --lora <id=path[:scale]> points to a valid GGUF LoRA adapter file.");
+                return lst;
+            }
+        }
+        std::vector<int> rank_devs;
+        if (!lcfg.world.ranks.empty()) {
+            rank_devs.reserve(lcfg.world.ranks.size());
+            for (const auto& r : lcfg.world.ranks) {
+                rank_devs.push_back(r.device_id);
+            }
+        } else {
+            rank_devs.push_back(rank0_device_id);
+        }
+        const uint32_t max_lora_T = std::max<uint32_t>(
+            lcfg.max_prefill_chunk,
+            std::max<uint32_t>(lcfg.max_parallel_slots, 32u));
+        if (auto ist = lh->init_gpu_ranks(rank_devs, max_lora_T); !ist.ok()) {
+            (void)core::log_diag_error(
+                "server",
+                "lora",
+                "Failed uploading LoRA adapters to GPU",
+                "adapters=" + std::to_string(base_opts.lora_specs.size()) + " error=" + ist.to_string(),
+                "Verify GPU VRAM headroom and ROCm device availability, then retry.");
+            return ist;
+        }
+        lcfg.lora_hook = lh.get();
+        lora_hook      = std::move(lh);
+    }
+
     if (auto st = runner->load(lcfg); !st.ok()) {
         return st;
     }
@@ -2072,6 +2153,7 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     bundle.mmproj_path       = mmproj_path.string();
     bundle.loop_adapter_path = loop_adapter_path.string();
     bundle.load_options      = spec;
+    bundle.lora_hook         = std::move(lora_hook);
     bundle.runner            = std::move(runner);
     bundle.vision_encoder    = std::move(vision_encoder);
     bundle.aux_owner         = std::move(aux_owners);
@@ -2119,6 +2201,21 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
     const ScopedWinTimerPeriod win_timer_guard(1u);
 #endif
+
+    if (opts.elastic_kv) {
+        engine::kv::ElasticKvConfig ekcfg{};
+        ekcfg.enabled            = true;
+        ekcfg.near_window_tokens = opts.elastic_kv_near_tokens;
+        if (auto est = ekcfg.validate(); !est.ok()) {
+            (void)core::log_diag_error(
+                "server",
+                "elastic-kv",
+                "Invalid Elastic KV configuration",
+                est.to_string(),
+                "Check --elastic-kv-near (positive multiple of 16) and KV cache flags.");
+            return 2;
+        }
+    }
 
     const bool standby_start = opts.no_initial_model || (opts.allow_unloaded && opts.model_path.empty());
     if (!standby_start && opts.model_path.empty()) {
@@ -2362,7 +2459,9 @@ int main(int argc, char** argv) {
         std::move(model_loader),
         std::move(init_bundle.aux_owner),
         std::move(init_bundle.vision_encoder),
-        &monitor_store);
+        &monitor_store,
+        nullptr,
+        std::move(init_bundle.lora_hook));
     scheduler.start();
 
     server::HttpServerConfig hcfg{};
@@ -2410,6 +2509,8 @@ int main(int argc, char** argv) {
               << " decode_deadline_ms=" << resolved_decode_deadline_ms
               << " suffix_draft=" << (init_meta.resolved_suffix_draft ? "on" : "off")
               << " kv_backing=" << (init_meta.resolved_kv_host_sparse ? "host_sparse" : "vram")
+              << " elastic_kv=" << (opts.elastic_kv ? ("on(near=" + std::to_string(opts.elastic_kv_near_tokens) + ")") : "off")
+              << " lora_adapters=" << opts.lora_specs.size()
               << " cache_ram_mib=" << (init_snap.cache_ram_budget_bytes / (1024ull * 1024ull))
               << " cache_disk_mib=" << (init_snap.cache_disk_budget_bytes / (1024ull * 1024ull))
               << " cache_prompt=" << (opts.cache_prompt ? "on" : "off")

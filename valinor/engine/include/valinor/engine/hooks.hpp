@@ -80,6 +80,10 @@ enum class ProjectionKind : uint8_t {
     FfnUp    = 6,
     FfnDown  = 7,
     LmHead   = 8,
+    SsmIn    = 9,
+    SsmOut   = 10,
+    MoeUp    = 11,
+    MoeDown  = 12,
 };
 
 [[nodiscard]] std::string_view projection_kind_name(ProjectionKind kind) noexcept;
