@@ -1995,21 +1995,41 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         lcfg.rank0_dynamic_pool_extra_bytes += vis_extra;
     }
 
-    // 3a. Optional per-request LoRA adapter registry & static GPU upload (--lora <id=path[:scale]>)
+    // 3a. Optional per-request LoRA adapter registry & host validation (--lora <id=path[:scale]>).
+    //     Host loading & architecture validation (M8) run fail-fast BEFORE reading model weights;
+    //     GPU upload runs right AFTER runner->load() so multi-GPU TP shard plans (C1, including
+    //     row-parallel A-column slicing and Mamba-2 5-span gathered SsmIn) match the loaded runner!
     //     When no --lora flags are supplied, lcfg.lora_hook stays nullptr (0% hot-path overhead).
     std::shared_ptr<engine::hooks::LoraHook> lora_hook;
+    const std::string expected_model_arch =
+        model_summary_res.ok() ? model_summary_res.value().architecture : std::string{};
     if (!base_opts.lora_specs.empty()) {
         auto lh = std::make_shared<engine::hooks::LoraHook>();
         for (const auto& ls : base_opts.lora_specs) {
-            if (auto lst = lh->registry().load_from_gguf(ls.path, ls.id, ls.scale); !lst.ok()) {
+            if (auto lst = lh->registry().load_from_gguf(
+                    ls.path, ls.id, ls.scale, nullptr, expected_model_arch); !lst.ok()) {
                 (void)core::log_diag_error(
                     "server",
                     "lora",
                     "Failed loading LoRA adapter GGUF",
                     "adapter_id=" + ls.id + " path=" + ls.path.string() + " error=" + lst.to_string(),
-                    "Verify --lora <id=path[:scale]> points to a valid GGUF LoRA adapter file.");
+                    "Verify --lora <id=path[:scale]> points to a valid GGUF LoRA adapter matching the model architecture.");
                 return lst;
             }
+        }
+        lcfg.lora_hook = lh.get();
+        lora_hook      = std::move(lh);
+    }
+
+    if (auto st = runner->load(lcfg); !st.ok()) {
+        return st;
+    }
+
+    // 3a-post. Finalize LoRA architecture check against loaded runner spec (M8) and upload
+    //          per-rank TP-sharded LoRA weights using the runner's exact shard layout (C1).
+    if (lora_hook != nullptr) {
+        if (auto ast = lora_hook->validate_against_model_arch(runner->spec().architecture); !ast.ok()) {
+            return ast;
         }
         std::vector<int> rank_devs;
         if (!lcfg.world.ranks.empty()) {
@@ -2023,21 +2043,22 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
         const uint32_t max_lora_T = std::max<uint32_t>(
             lcfg.max_prefill_chunk,
             std::max<uint32_t>(lcfg.max_parallel_slots, 32u));
-        if (auto ist = lh->init_gpu_ranks(rank_devs, max_lora_T); !ist.ok()) {
+        const auto shard_plan = runner->build_lora_tp_shard_plan();
+        const engine::LoraTpShardPlan* plan_ptr =
+            (!shard_plan.empty() && shard_plan.world_size() == static_cast<uint32_t>(rank_devs.size()))
+                ? &shard_plan
+                : nullptr;
+        if (auto ist = lora_hook->init_gpu_ranks(rank_devs, max_lora_T, 0u, plan_ptr); !ist.ok()) {
             (void)core::log_diag_error(
                 "server",
                 "lora",
                 "Failed uploading LoRA adapters to GPU",
-                "adapters=" + std::to_string(base_opts.lora_specs.size()) + " error=" + ist.to_string(),
-                "Verify GPU VRAM headroom and ROCm device availability, then retry.");
+                "adapters=" + std::to_string(base_opts.lora_specs.size()) +
+                    " world_size=" + std::to_string(rank_devs.size()) +
+                    " error=" + ist.to_string(),
+                "Verify GPU VRAM headroom, TP shard layout, and ROCm device availability, then retry.");
             return ist;
         }
-        lcfg.lora_hook = lh.get();
-        lora_hook      = std::move(lh);
-    }
-
-    if (auto st = runner->load(lcfg); !st.ok()) {
-        return st;
     }
 
     // 3b. Optional clean-room Muse Vision Encoder (--mmproj, --mmproj-lazy-gpu, --mmproj-gpu-ttl)

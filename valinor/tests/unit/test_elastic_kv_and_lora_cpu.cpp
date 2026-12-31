@@ -3,13 +3,18 @@
 #include "valinor/core/diagnostics.hpp"
 #include "valinor/core/fault_injector.hpp"
 #include "valinor/core/sys_interfaces.hpp"
+#include "valinor/engine/blocks/dense_ffn_block.hpp"
+#include "valinor/engine/blocks/recurrent_block.hpp"
 #include "valinor/engine/hooks.hpp"
 #include "valinor/engine/hooks/lora_hook.hpp"
+#include "valinor/engine/kernels/fused_ops.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
 #include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/kv/paged_kv_manager.hpp"
 #include "valinor/engine/model_runner.hpp"
+#include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/models/nemotron_h_moe.hpp"
 #include "valinor/engine/vocab/tokenizer.hpp"
 #include "valinor/server/chat_template.hpp"
 #include "valinor/server/protocol.hpp"
@@ -2485,4 +2490,900 @@ TEST_CASE("WP 2.3C: estimate_lora_gguf_vram_bytes & list estimator (F32/F16/BF16
                    {{"general.type", "adapter"}, {"adapter.type", "lora"}},
                    {{"blk.0.attn_q.weight.lora_a", {32u, 4u}, static_cast<uint32_t>(GgufQuantType::Q4_0), 72u}});
     CHECK(estimate_lora_gguf_vram_bytes("mem/bad_quant_lora.gguf", &fs).status().code == ErrorCode::UnsupportedFormat);
+}
+
+// ===========================================================================
+// 9. M2 Audit C1: TP=2 LoRA Sharding Equivalence Across All 14 Projection Kinds
+//    (Row-parallel A-col slicing, 5-span gathered Mamba-2 SsmIn, Contiguous
+//     col-parallel B-row slicing, Replicated TokenEmbd, & Multi-GPU Safety Guards)
+// ===========================================================================
+TEST_CASE("M2 Audit C1: TP=2 LoRA sharding equivalence across all 14 projection kinds & safety guards") {
+    using namespace valinor::engine::blocks;
+    using namespace valinor::engine::models;
+    using namespace valinor::engine::runtime;
+
+    InMemFs fs;
+    constexpr uint32_t kT          = 5u;
+    constexpr uint32_t kH          = 32u;
+    constexpr uint32_t kHeadDim    = 8u;
+    constexpr uint32_t kNHeadQ     = 4u;  // q_dim = 32
+    constexpr uint32_t kNHeadKv    = 2u;  // kv_dim = 16
+    constexpr uint32_t kQDim       = kNHeadQ * kHeadDim;
+    constexpr uint32_t kKvDim      = kNHeadKv * kHeadDim;
+    constexpr uint32_t kFfnSize    = 64u;
+    constexpr uint32_t kSharedFfn  = 32u;
+    constexpr uint32_t kVocab      = 48u;
+    constexpr uint32_t kRank1      = 4u;
+    constexpr uint32_t kRank2      = 2u;
+
+    Mamba2Config mcfg{};
+    mcfg.d_model  = kH;
+    mcfg.n_heads  = 4u;
+    mcfg.head_dim = 8u; // d_inner = 32
+    mcfg.n_groups = 2u;
+    mcfg.d_state  = 16u; // bc = 32
+    mcfg.d_conv   = 4u;
+    const uint32_t kDInner  = mcfg.d_inner();  // 32
+    const uint32_t kProjDim = mcfg.proj_dim(); // 32+32+32+32+4 = 132
+
+    auto mshards_res = compute_mamba2_tp_shards(mcfg, 2u);
+    REQUIRE(mshards_res.ok());
+    const auto& mshards = mshards_res.value();
+    REQUIRE(mshards.size() == 2u);
+
+    // Verify compute_mamba2_ssm_in_row_spans: exact 5 spans per rank, disjoint union covers [0, kProjDim)
+    auto spans0_res = compute_mamba2_ssm_in_row_spans(mcfg, mshards[0]);
+    auto spans1_res = compute_mamba2_ssm_in_row_spans(mcfg, mshards[1]);
+    REQUIRE(spans0_res.ok());
+    REQUIRE(spans1_res.ok());
+    REQUIRE(spans0_res.value().size() == 5u);
+    REQUIRE(spans1_res.value().size() == 5u);
+    {
+        std::vector<uint32_t> cover(kProjDim, 0u);
+        for (const auto& s : spans0_res.value()) {
+            for (uint32_t i = s.start; i < s.start + s.count; ++i) ++cover[i];
+        }
+        for (const auto& s : spans1_res.value()) {
+            for (uint32_t i = s.start; i < s.start + s.count; ++i) ++cover[i];
+        }
+        for (uint32_t c : cover) {
+            CHECK(c == 1u);
+        }
+        // Error branches for compute_mamba2_ssm_in_row_spans
+        Mamba2Config bad_mcfg = mcfg;
+        bad_mcfg.d_model      = 0u;
+        CHECK_FALSE(compute_mamba2_ssm_in_row_spans(bad_mcfg, mshards[0]).ok());
+        Mamba2TpShard bad_sh = mshards[0];
+        bad_sh.d_inner_start = kDInner;
+        CHECK_FALSE(compute_mamba2_ssm_in_row_spans(mcfg, bad_sh).ok());
+        bad_sh               = mshards[0];
+        bad_sh.group_start   = mcfg.n_groups;
+        CHECK_FALSE(compute_mamba2_ssm_in_row_spans(mcfg, bad_sh).ok());
+        bad_sh               = mshards[0];
+        bad_sh.head_start    = mcfg.n_heads;
+        CHECK_FALSE(compute_mamba2_ssm_in_row_spans(mcfg, bad_sh).ok());
+    }
+
+    // Build Dense (asymmetric FFN 48/16 & vocab 32/16) and NemotronHMoe (per-layer MoE override) TP=2 plans
+    const std::array<DenseRankShardGeometry, 2> dense_geom = {{
+        DenseRankShardGeometry{0, RankKvHeadAssignment{0u, 0u, 2u, 0u, 1u, 1u, false}, ShardRange{0u, 48u}, ShardRange{0u, 32u}},
+        DenseRankShardGeometry{1, RankKvHeadAssignment{1u, 2u, 2u, 1u, 1u, 1u, false}, ShardRange{48u, 64u}, ShardRange{32u, 48u}},
+    }};
+    const LoraTpShardPlan dense_plan = build_dense_lora_tp_shard_plan(dense_geom, kHeadDim);
+    REQUIRE(dense_plan.world_size() == 2u);
+    CHECK_FALSE(dense_plan.empty());
+
+    const std::array<NemotronRankShardGeometry, 2> nemo_geom = {{
+        NemotronRankShardGeometry{
+            0, RankKvHeadAssignment{0u, 0u, 2u, 0u, 1u, 1u, false}, mshards[0], ShardRange{0u, 32u},
+            {NemotronSharedFfnLayerShard{1u, 0u, 16u}, NemotronSharedFfnLayerShard{3u, 0u, 24u}}},
+        NemotronRankShardGeometry{
+            1, RankKvHeadAssignment{1u, 2u, 2u, 1u, 1u, 1u, false}, mshards[1], ShardRange{32u, 48u},
+            {NemotronSharedFfnLayerShard{1u, 16u, 16u}, NemotronSharedFfnLayerShard{3u, 24u, 8u}}},
+    }};
+    const LoraTpShardPlan nemo_plan = build_nemotron_h_moe_lora_tp_shard_plan(nemo_geom, kHeadDim, &mcfg);
+    REQUIRE(nemo_plan.world_size() == 2u);
+
+    // Check layer override update & unloaded runner defaults
+    {
+        LoraRankShardPlan tmp = nemo_plan.ranks[0];
+        tmp.add_layer_override(1u, ProjectionKind::MoeUp, LoraProjectionShard::make_col_parallel_contiguous(0u, 12u));
+        REQUIRE(tmp.find(1u, ProjectionKind::MoeUp) != nullptr);
+        CHECK(tmp.find(1u, ProjectionKind::MoeUp)->total_b_rows() == 12u);
+
+        auto muse_r = make_muse_glimmer_runner();
+        auto nemo_r = make_nemotron_h_moe_runner();
+        CHECK(muse_r->build_lora_tp_shard_plan().empty());
+        CHECK(nemo_r->build_lora_tp_shard_plan().empty());
+        // Base IModelRunner default returns empty
+        const LoraTpShardPlan no_mamba_plan = build_nemotron_h_moe_lora_tp_shard_plan(nemo_geom, kHeadDim, nullptr);
+        CHECK(no_mamba_plan.ranks[0].find(0u, ProjectionKind::SsmIn) == nullptr);
+    }
+
+    // Build two adapters covering ALL 14 ProjectionKinds (incl. layer 3 MoE override)
+    auto make_all_proj_spec = [&](uint32_t r, uint64_t seed, float alpha) {
+        SyntheticLoraSpec sp{};
+        sp.architecture = "nemotron_h_moe";
+        sp.alpha        = alpha;
+        sp.seed         = seed;
+        sp.pairs        = {
+            SyntheticLoraPairSpec{0u, ProjectionKind::AttnQ,     kH,         kQDim,      r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::AttnK,     kH,         kKvDim,     r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::AttnV,     kH,         kKvDim,     r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::AttnGate,  kH,         kQDim,      r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::AttnO,     kQDim,      kH,         r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::FfnGate,   kH,         kFfnSize,   r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::FfnUp,     kH,         kFfnSize,   r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::FfnDown,   kFfnSize,   kH,         r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::SsmIn,     kH,         kProjDim,   r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::SsmOut,    kDInner,    kH,         r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{1u, ProjectionKind::MoeUp,     kH,         kSharedFfn, r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{1u, ProjectionKind::MoeDown,   kSharedFfn, kH,         r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{3u, ProjectionKind::MoeUp,     kH,         kSharedFfn, r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{3u, ProjectionKind::MoeDown,   kSharedFfn, kH,         r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::LmHead,    kH,         kVocab,     r, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::TokenEmbd, kVocab,     kH,         r, GgufQuantType::F16, {}, {}},
+        };
+        return sp;
+    };
+    REQUIRE(write_synthetic_lora_gguf("mem/c1_a1.gguf", make_all_proj_spec(kRank1, 0xC101ULL, 8.0f), &fs).ok());
+    REQUIRE(write_synthetic_lora_gguf("mem/c1_a2.gguf", make_all_proj_spec(kRank2, 0xC102ULL, 4.0f), &fs).ok());
+
+    LoraRegistry reg;
+    REQUIRE(reg.load_from_gguf("mem/c1_a1.gguf", "a1", 0.75f, &fs).ok());
+    REQUIRE(reg.load_from_gguf("mem/c1_a2.gguf", "a2", 0.40f, &fs).ok());
+    const std::array<ActiveLoraRef, 3> active = {
+        ActiveLoraRef{"a1", 0.75f, false},
+        ActiveLoraRef{"a2", 1.0f, true},  // uses default_scale = 0.40
+        ActiveLoraRef{"a1", 0.0f, false}, // zero-scale no-op
+    };
+
+    auto make_x_f16 = [](uint32_t rows, uint32_t cols, uint32_t seed) {
+        std::vector<uint16_t> x(static_cast<size_t>(rows) * cols);
+        for (size_t i = 0u; i < x.size(); ++i) {
+            const float v = 0.6f * std::sin(static_cast<float>(i + seed * 19u) * 0.17f);
+            x[i] = f32_to_f16(v);
+        }
+        return x;
+    };
+    auto slice_cols = [](const std::vector<uint16_t>& x, uint32_t T, uint32_t full_in, uint32_t c0, uint32_t cnt) {
+        std::vector<uint16_t> sub(static_cast<size_t>(T) * cnt);
+        for (uint32_t t = 0u; t < T; ++t) {
+            std::memcpy(sub.data() + static_cast<size_t>(t) * cnt,
+                        x.data() + static_cast<size_t>(t) * full_in + c0,
+                        static_cast<size_t>(cnt) * sizeof(uint16_t));
+        }
+        return sub;
+    };
+
+    // 1. Row-parallel projections (AttnO, FfnDown, SsmOut, MoeDown@1, MoeDown@3):
+    //    partial_rank0 + partial_rank1 MUST equal TP=1 output!
+    auto check_row_parallel = [&](const LoraTpShardPlan& plan, uint32_t layer, ProjectionKind pk,
+                                  uint32_t full_in, uint32_t col0_start, uint32_t col0_cnt,
+                                  uint32_t col1_start, uint32_t col1_cnt) {
+        const auto x_full = make_x_f16(kT, full_in, static_cast<uint32_t>(pk) + layer * 13u);
+        const auto x_r0   = slice_cols(x_full, kT, full_in, col0_start, col0_cnt);
+        const auto x_r1   = slice_cols(x_full, kT, full_in, col1_start, col1_cnt);
+
+        // Unsharded path (reproducing pre-fix C1 bug) fails on rank-0 local in_dim!
+        std::vector<float> bad_r0(kT * kH, 0.0f);
+        CHECK_FALSE(lora_reference_cpu(reg, active, layer, pk, x_r0, bad_r0, {}, kT, col0_cnt, kH, 0u).ok());
+
+        // TP=1 reference
+        std::vector<float> ref_tp1(kT * kH, 0.0f);
+        REQUIRE(lora_reference_cpu(reg, active, layer, pk, x_full, ref_tp1, {}, kT, full_in, kH, 0u).ok());
+
+        // TP=2 sharded rank 0 + rank 1 -> AllReduce sum
+        std::vector<float> p0(kT * kH, 0.0f);
+        std::vector<float> p1(kT * kH, 0.0f);
+        REQUIRE(lora_sharded_reference_cpu(
+            reg, active, &plan.ranks[0], 2u, layer, pk, x_r0, p0, {}, kT, col0_cnt, kH, 0u).ok());
+        REQUIRE(lora_sharded_reference_cpu(
+            reg, active, &plan.ranks[1], 2u, layer, pk, x_r1, p1, {}, kT, col1_cnt, kH, 0u).ok());
+
+        float max_err = 0.0f;
+        float max_mag = 0.0f;
+        for (size_t i = 0u; i < ref_tp1.size(); ++i) {
+            const float sum_tp2 = p0[i] + p1[i];
+            max_err = std::max(max_err, std::fabs(sum_tp2 - ref_tp1[i]));
+            max_mag = std::max(max_mag, std::fabs(ref_tp1[i]));
+        }
+        CHECK(max_mag > 1e-3f);
+        CHECK_MESSAGE(max_err < 1e-5f, "Row-parallel TP=2 mismatch for " << projection_kind_name(pk) << ": " << max_err);
+    };
+
+    check_row_parallel(dense_plan, 0u, ProjectionKind::AttnO,   kQDim,      0u, 16u, 16u, 16u);
+    check_row_parallel(dense_plan, 0u, ProjectionKind::FfnDown, kFfnSize,   0u, 48u, 48u, 16u);
+    check_row_parallel(nemo_plan,  0u, ProjectionKind::SsmOut,  kDInner,    0u, 16u, 16u, 16u);
+    check_row_parallel(nemo_plan,  1u, ProjectionKind::MoeDown, kSharedFfn, 0u, 16u, 16u, 16u);
+    check_row_parallel(nemo_plan,  3u, ProjectionKind::MoeDown, kSharedFfn, 0u, 24u, 24u, 8u);
+
+    // 2. Gathered col-parallel SsmIn (5 spans [z_r, x_r, B_r, C_r, dt_r]):
+    {
+        const auto x_full = make_x_f16(kT, kH, 99u);
+        std::vector<float> ref_tp1(kT * kProjDim, 0.0f);
+        REQUIRE(lora_reference_cpu(reg, active, 0u, ProjectionKind::SsmIn, x_full, ref_tp1, {}, kT, kH, kProjDim, 0u).ok());
+
+        // Pre-fix bug reproduction: unsharded call with out_row_offset=0 returns Ok() with WRONG rows!
+        std::vector<float> buggy_r0(kT * mshards[0].proj_dim_local, 0.0f);
+        REQUIRE(lora_reference_cpu(
+            reg, active, 0u, ProjectionKind::SsmIn, x_full, buggy_r0, {}, kT, kH, mshards[0].proj_dim_local, 0u).ok());
+
+        // Fixed TP=2 gathered SsmIn on both ranks (FP32 + FP16 outputs)
+        std::vector<float>    y_r0(kT * mshards[0].proj_dim_local, 0.0f);
+        std::vector<float>    y_r1(kT * mshards[1].proj_dim_local, 0.0f);
+        std::vector<uint16_t> y_r0_f16(kT * mshards[0].proj_dim_local, 0u);
+        REQUIRE(lora_sharded_reference_cpu(
+            reg, active, &nemo_plan.ranks[0], 2u, 0u, ProjectionKind::SsmIn,
+            x_full, y_r0, y_r0_f16, kT, kH, mshards[0].proj_dim_local, 0u).ok());
+        REQUIRE(lora_sharded_reference_cpu(
+            reg, active, &nemo_plan.ranks[1], 2u, 0u, ProjectionKind::SsmIn,
+            x_full, y_r1, {}, kT, kH, mshards[1].proj_dim_local, 0u).ok());
+
+        // Confirm pre-fix unsharded output actually differed substantially from gathered rank-0 output
+        float buggy_diff = 0.0f;
+        for (size_t i = 0u; i < y_r0.size(); ++i) {
+            buggy_diff = std::max(buggy_diff, std::fabs(buggy_r0[i] - y_r0[i]));
+        }
+        CHECK(buggy_diff > 1e-2f);
+
+        // Scatter rank 0 and rank 1 gathered outputs back to global [kT, kProjDim] and compare to TP=1!
+        std::vector<float> scattered(kT * kProjDim, -999.0f);
+        auto scatter_rank = [&](const std::vector<float>& yr, uint32_t local_dim, const std::vector<LoraIndexSpan>& spans) {
+            for (uint32_t t = 0u; t < kT; ++t) {
+                uint32_t src_off = 0u;
+                for (const auto& sp : spans) {
+                    for (uint32_t k = 0u; k < sp.count; ++k) {
+                        scattered[t * kProjDim + sp.start + k] = yr[t * local_dim + src_off + k];
+                    }
+                    src_off += sp.count;
+                }
+            }
+        };
+        scatter_rank(y_r0, mshards[0].proj_dim_local, spans0_res.value());
+        scatter_rank(y_r1, mshards[1].proj_dim_local, spans1_res.value());
+
+        float max_err = 0.0f;
+        for (size_t i = 0u; i < ref_tp1.size(); ++i) {
+            max_err = std::max(max_err, std::fabs(scattered[i] - ref_tp1[i]));
+        }
+        CHECK_MESSAGE(max_err < 1e-5f, "Gathered SsmIn TP=2 vs TP=1 max_err=" << max_err);
+        for (size_t i = 0u; i < y_r0.size(); ++i) {
+            CHECK(std::fabs(f16_to_f32(y_r0_f16[i]) - y_r0[i]) <= 2e-3f);
+        }
+    }
+
+    // 3. Contiguous col-parallel projections (AttnQ/K/V/Gate, FfnGate/Up, MoeUp@1/3, LmHead):
+    auto check_col_parallel = [&](const LoraTpShardPlan& plan, uint32_t layer, ProjectionKind pk,
+                                  uint32_t full_out, uint32_t off0, uint32_t cnt0,
+                                  uint32_t off1, uint32_t cnt1) {
+        const auto x_full = make_x_f16(kT, kH, 200u + static_cast<uint32_t>(pk) + layer * 7u);
+        std::vector<float> ref_tp1(kT * full_out, 0.0f);
+        REQUIRE(lora_reference_cpu(reg, active, layer, pk, x_full, ref_tp1, {}, kT, kH, full_out, 0u).ok());
+
+        std::vector<float> y0(kT * cnt0, 0.0f);
+        std::vector<float> y1(kT * cnt1, 0.0f);
+        REQUIRE(lora_sharded_reference_cpu(
+            reg, active, &plan.ranks[0], 2u, layer, pk, x_full, y0, {}, kT, kH, cnt0, off0).ok());
+        REQUIRE(lora_sharded_reference_cpu(
+            reg, active, &plan.ranks[1], 2u, layer, pk, x_full, y1, {}, kT, kH, cnt1, off1).ok());
+
+        float max_err = 0.0f;
+        for (uint32_t t = 0u; t < kT; ++t) {
+            for (uint32_t o = 0u; o < cnt0; ++o) {
+                max_err = std::max(max_err, std::fabs(y0[t * cnt0 + o] - ref_tp1[t * full_out + off0 + o]));
+            }
+            for (uint32_t o = 0u; o < cnt1; ++o) {
+                max_err = std::max(max_err, std::fabs(y1[t * cnt1 + o] - ref_tp1[t * full_out + off1 + o]));
+            }
+        }
+        CHECK_MESSAGE(max_err < 1e-5f, "Col-parallel TP=2 mismatch for " << projection_kind_name(pk) << ": " << max_err);
+    };
+
+    check_col_parallel(dense_plan, 0u, ProjectionKind::AttnQ,    kQDim,      0u, 16u, 16u, 16u);
+    check_col_parallel(dense_plan, 0u, ProjectionKind::AttnK,    kKvDim,     0u, 8u,  8u,  8u);
+    check_col_parallel(dense_plan, 0u, ProjectionKind::AttnV,    kKvDim,     0u, 8u,  8u,  8u);
+    check_col_parallel(dense_plan, 0u, ProjectionKind::AttnGate, kQDim,      0u, 16u, 16u, 16u);
+    check_col_parallel(dense_plan, 0u, ProjectionKind::FfnGate,  kFfnSize,   0u, 48u, 48u, 16u);
+    check_col_parallel(dense_plan, 0u, ProjectionKind::FfnUp,    kFfnSize,   0u, 48u, 48u, 16u);
+    check_col_parallel(nemo_plan,  1u, ProjectionKind::MoeUp,    kSharedFfn, 0u, 16u, 16u, 16u);
+    check_col_parallel(nemo_plan,  3u, ProjectionKind::MoeUp,    kSharedFfn, 0u, 24u, 24u, 8u);
+    check_col_parallel(dense_plan, 0u, ProjectionKind::LmHead,   kVocab,     0u, 32u, 32u, 16u);
+
+    // 4. TokenEmbd stays replicated across all TP ranks
+    {
+        const auto* te_pair = reg.find("a1")->find(0u, ProjectionKind::TokenEmbd);
+        REQUIRE(te_pair != nullptr);
+        auto sh0 = slice_lora_pair_for_rank(*te_pair, &dense_plan.ranks[0], 2u);
+        auto sh1 = slice_lora_pair_for_rank(*te_pair, &dense_plan.ranks[1], 2u);
+        REQUIRE(sh0.ok());
+        REQUIRE(sh1.ok());
+        CHECK(sh0.value().in_dim == kVocab);
+        CHECK(sh0.value().out_dim == kH);
+        CHECK(sh0.value().a_f16 == te_pair->a_f16);
+        CHECK(sh1.value().b_f16 == te_pair->b_f16);
+    }
+
+    // 5. Safety guards: multi-GPU upload without shard plan refuses AttnO/FfnDown/SsmIn/SsmOut/MoeDown,
+    //    allows TokenEmbd & AttnQ, and catches OOB slices / bad offsets!
+    {
+        CHECK(projection_requires_tp_shard_plan(ProjectionKind::AttnO));
+        CHECK(projection_requires_tp_shard_plan(ProjectionKind::FfnDown));
+        CHECK(projection_requires_tp_shard_plan(ProjectionKind::SsmIn));
+        CHECK(projection_requires_tp_shard_plan(ProjectionKind::SsmOut));
+        CHECK(projection_requires_tp_shard_plan(ProjectionKind::MoeDown));
+        CHECK_FALSE(projection_requires_tp_shard_plan(ProjectionKind::AttnQ));
+        CHECK_FALSE(projection_requires_tp_shard_plan(ProjectionKind::TokenEmbd));
+        CHECK_FALSE(projection_requires_tp_shard_plan(static_cast<ProjectionKind>(99)));
+
+        // LoraHook::init_gpu_ranks with world_size=2 and NO shard plan refuses adapter with SsmIn/AttnO/etc.
+        {
+            valinor::core::ScopedDiagnosticCapture cap;
+            LoraHook hook;
+            REQUIRE(hook.registry().load_from_gguf("mem/c1_a1.gguf", "a1", 1.0f, &fs).ok());
+            const std::array<int, 2> devs2 = {0, 1};
+            auto st_no_plan = hook.init_gpu_ranks(devs2, 16u, 0u, nullptr);
+            CHECK(st_no_plan.code == ErrorCode::InvalidArgument);
+            CHECK(cap.count() >= 1u);
+
+            // Wrong shard_plan world_size rejected
+            LoraTpShardPlan bad_ws_plan;
+            bad_ws_plan.ranks.push_back(dense_plan.ranks[0]);
+            CHECK(hook.init_gpu_ranks(devs2, 16u, 0u, &bad_ws_plan).code == ErrorCode::InvalidArgument);
+        }
+
+        // TokenEmbd-only & AttnQ-only adapters are allowed on world_size=2 without shard plan (hit UnsupportedHardware on CPU)
+        {
+            SyntheticLoraSpec te_only{};
+            te_only.pairs = {
+                SyntheticLoraPairSpec{0u, ProjectionKind::TokenEmbd, kVocab, kH, 2u, GgufQuantType::F16, {}, {}},
+                SyntheticLoraPairSpec{0u, ProjectionKind::AttnQ, kH, kQDim, 2u, GgufQuantType::F16, {}, {}},
+            };
+            REQUIRE(write_synthetic_lora_gguf("mem/c1_te_q.gguf", te_only, &fs).ok());
+            LoraHook hook;
+            REQUIRE(hook.registry().load_from_gguf("mem/c1_te_q.gguf", "teq", 1.0f, &fs).ok());
+            const std::array<int, 2> devs2 = {0, 1};
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+            CHECK(hook.init_gpu_ranks(devs2, 16u, 0u, nullptr).code == ErrorCode::UnsupportedHardware);
+#endif
+        }
+
+        // slice_lora_pair_for_rank error & idle-rank branches
+        {
+            LoraTensorPairHost bad_pair = *reg.find("a1")->find(0u, ProjectionKind::AttnO);
+            bad_pair.rank               = 0u;
+            CHECK_FALSE(slice_lora_pair_for_rank(bad_pair, &dense_plan.ranks[0], 2u).ok());
+            bad_pair.rank = kMaxLoraRank + 1u;
+            CHECK_FALSE(slice_lora_pair_for_rank(bad_pair, &dense_plan.ranks[0], 2u).ok());
+            bad_pair = *reg.find("a1")->find(0u, ProjectionKind::AttnO);
+            bad_pair.a_f16.pop_back();
+            CHECK_FALSE(slice_lora_pair_for_rank(bad_pair, &dense_plan.ranks[0], 2u).ok());
+
+            const auto& good_o = *reg.find("a1")->find(0u, ProjectionKind::AttnO);
+            const auto& good_q = *reg.find("a1")->find(0u, ProjectionKind::AttnQ);
+            {
+                valinor::core::ScopedDiagnosticCapture cap;
+                LoraRankShardPlan oob_plan{};
+                oob_plan.set_default(ProjectionKind::AttnO, LoraProjectionShard::make_row_parallel(20u, 32u));
+                oob_plan.set_default(ProjectionKind::AttnQ, LoraProjectionShard::make_col_parallel_contiguous(20u, 32u));
+                CHECK_FALSE(slice_lora_pair_for_rank(good_o, &oob_plan, 2u).ok());
+                CHECK_FALSE(slice_lora_pair_for_rank(good_q, &oob_plan, 2u).ok());
+                CHECK(cap.count() >= 2u);
+            }
+
+            // Idle rank (0 local cols / 0 local rows)
+            LoraRankShardPlan idle_plan{};
+            idle_plan.set_default(ProjectionKind::AttnO, LoraProjectionShard::make_row_parallel(kQDim, 0u));
+            idle_plan.set_default(ProjectionKind::AttnQ, LoraProjectionShard::make_col_parallel_contiguous(kQDim, 0u));
+            auto sh_idle_o = slice_lora_pair_for_rank(good_o, &idle_plan, 2u);
+            auto sh_idle_q = slice_lora_pair_for_rank(good_q, &idle_plan, 2u);
+            REQUIRE(sh_idle_o.ok());
+            REQUIRE(sh_idle_q.ok());
+            CHECK(sh_idle_o.value().in_dim == 0u);
+            CHECK(sh_idle_q.value().out_dim == 0u);
+
+            // lora_sharded_reference_cpu edge cases & error propagation
+            const auto x_one = make_x_f16(1u, kH, 1u);
+            std::vector<float> y_one(kQDim, 0.0f);
+            std::vector<uint16_t> y_one_f16(kQDim, 0u);
+            const std::array<ActiveLoraRef, 1> bad_act = {ActiveLoraRef{"missing", 1.0f}};
+            CHECK_FALSE(lora_sharded_reference_cpu(reg, bad_act, &dense_plan.ranks[0], 2u, 0u, ProjectionKind::AttnQ, x_one, y_one, {}, 1u, kH, 16u, 0u).ok());
+            CHECK(lora_sharded_reference_cpu(reg, {}, &dense_plan.ranks[0], 2u, 0u, ProjectionKind::AttnQ, x_one, y_one, {}, 1u, kH, 16u, 0u).ok());
+            CHECK(lora_sharded_reference_cpu(reg, active, &dense_plan.ranks[0], 2u, 0u, ProjectionKind::AttnQ, x_one, y_one, {}, 0u, kH, 16u, 0u).ok());
+            CHECK_FALSE(lora_sharded_reference_cpu(reg, active, &dense_plan.ranks[0], 2u, 0u, ProjectionKind::AttnQ, {}, y_one, {}, 1u, kH, 16u, 0u).ok());
+            CHECK_FALSE(lora_sharded_reference_cpu(reg, active, &dense_plan.ranks[0], 2u, 0u, ProjectionKind::AttnQ, x_one, std::span<float>(y_one.data(), 1u), {}, 1u, kH, 16u, 0u).ok());
+            CHECK_FALSE(lora_sharded_reference_cpu(reg, active, &dense_plan.ranks[0], 2u, 0u, ProjectionKind::AttnQ, x_one, {}, std::span<uint16_t>(y_one_f16.data(), 1u), 1u, kH, 16u, 0u).ok());
+            // Missing pair at layer 99 -> no-op
+            CHECK(lora_sharded_reference_cpu(reg, active, &dense_plan.ranks[0], 2u, 99u, ProjectionKind::AttnQ, x_one, y_one, {}, 1u, kH, 16u, 0u).ok());
+            // Idle rank -> clean no-op
+            CHECK(lora_sharded_reference_cpu(reg, active, &idle_plan, 2u, 0u, ProjectionKind::AttnQ, x_one, y_one, {}, 1u, kH, 16u, 0u).ok());
+            // Missing shard plan on world_size=2 for SsmIn -> error
+            {
+                valinor::core::ScopedDiagnosticCapture cap;
+                CHECK_FALSE(lora_sharded_reference_cpu(reg, active, nullptr, 2u, 0u, ProjectionKind::SsmIn, x_one, y_one, {}, 1u, kH, 16u, 0u).ok());
+            }
+            // Offset error propagation
+            CHECK_FALSE(lora_sharded_reference_cpu(reg, active, &dense_plan.ranks[1], 2u, 0u, ProjectionKind::AttnQ, x_one, y_one, {}, 1u, kH, 16u, 0u).ok());
+        }
+
+        // resolve_lora_apply_b_row_offset all branches
+        CHECK_FALSE(resolve_lora_apply_b_row_offset(16u, 32u, 0u, false, 8u, 32u, 0u, "a", 0u, ProjectionKind::AttnQ).ok());
+        CHECK_FALSE(resolve_lora_apply_b_row_offset(16u, 66u, 0u, true, 16u, 66u, 4u, "a", 0u, ProjectionKind::SsmIn).ok());
+        CHECK_FALSE(resolve_lora_apply_b_row_offset(16u, 66u, 0u, true, 16u, 60u, 0u, "a", 0u, ProjectionKind::SsmIn).ok());
+        CHECK(resolve_lora_apply_b_row_offset(16u, 66u, 0u, true, 16u, 66u, 0u, "a", 0u, ProjectionKind::SsmIn).value() == 0u);
+        CHECK_FALSE(resolve_lora_apply_b_row_offset(16u, 16u, 16u, false, 16u, 16u, 8u, "a", 0u, ProjectionKind::AttnQ).ok());
+        CHECK_FALSE(resolve_lora_apply_b_row_offset(16u, 16u, 16u, false, 16u, 20u, 16u, "a", 0u, ProjectionKind::AttnQ).ok());
+        CHECK(resolve_lora_apply_b_row_offset(16u, 16u, 16u, false, 16u, 16u, 16u, "a", 0u, ProjectionKind::AttnQ).value() == 0u);
+    }
+}
+
+// ===========================================================================
+// 10. M2 Audit C3: DenseFfnBlock FfnGate / FfnUp LoRA Hook, Scratch Planner,
+//     & Merged-Weight CPU Parity (T=1 & T=4, TP=1 & TP=2)
+// ===========================================================================
+TEST_CASE("M2 Audit C3: DenseFfnBlock FfnGate/FfnUp LoRA has_active_pair, scratch plan & merged-weight parity") {
+    using namespace valinor::engine::blocks;
+    using namespace valinor::engine::models;
+    using namespace valinor::engine::runtime;
+
+    InMemFs fs;
+    constexpr uint32_t kH     = 32u;
+    constexpr uint32_t kFfn   = 64u;
+    constexpr uint32_t kRank  = 4u;
+    constexpr float    kAlpha = 8.0f;
+    constexpr float    kScale = 0.8f;
+
+    SyntheticLoraSpec gate_only{};
+    gate_only.alpha = kAlpha;
+    gate_only.seed  = 0xC301ULL;
+    gate_only.pairs = {SyntheticLoraPairSpec{0u, ProjectionKind::FfnGate, kH, kFfn, kRank, GgufQuantType::F16, {}, {}}};
+    REQUIRE(write_synthetic_lora_gguf("mem/c3_gate.gguf", gate_only, &fs).ok());
+
+    SyntheticLoraSpec up_only{};
+    up_only.alpha = kAlpha;
+    up_only.seed  = 0xC302ULL;
+    up_only.pairs = {SyntheticLoraPairSpec{0u, ProjectionKind::FfnUp, kH, kFfn, kRank, GgufQuantType::F16, {}, {}}};
+    REQUIRE(write_synthetic_lora_gguf("mem/c3_up.gguf", up_only, &fs).ok());
+
+    SyntheticLoraSpec full_ffn{};
+    full_ffn.alpha = kAlpha;
+    full_ffn.seed  = 0xC303ULL;
+    full_ffn.pairs = {
+        SyntheticLoraPairSpec{0u, ProjectionKind::FfnGate, kH,   kFfn, kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::FfnUp,   kH,   kFfn, kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::FfnDown, kFfn, kH,   kRank, GgufQuantType::F16, {}, {}},
+    };
+    REQUIRE(write_synthetic_lora_gguf("mem/c3_full.gguf", full_ffn, &fs).ok());
+
+    LoraHook hook;
+    REQUIRE(hook.registry().load_from_gguf("mem/c3_gate.gguf", "gate_only", 1.0f, &fs).ok());
+    REQUIRE(hook.registry().load_from_gguf("mem/c3_up.gguf", "up_only", 1.0f, &fs).ok());
+    REQUIRE(hook.registry().load_from_gguf("mem/c3_full.gguf", "full_ffn", 1.0f, &fs).ok());
+
+    // 1. has_active_pair & ffn_up_scratch_f16 checks
+    CHECK_FALSE(hook.has_active_pair(0u, ProjectionKind::FfnGate));
+    CHECK_FALSE(hook.has_active_pair(0u, ProjectionKind::FfnUp));
+    CHECK(hook.ffn_up_scratch_f16(0u, 1u, kFfn) == nullptr);
+
+    const std::array<ActiveLoraRef, 1> act_zero = {ActiveLoraRef{"full_ffn", 0.0f}};
+    REQUIRE(hook.set_active_adapters(act_zero).ok());
+    CHECK_FALSE(hook.has_active_pair(0u, ProjectionKind::FfnGate));
+    CHECK_FALSE(hook.has_active_pair(0u, ProjectionKind::FfnUp));
+
+    const std::array<ActiveLoraRef, 1> act_gate = {ActiveLoraRef{"gate_only", kScale}};
+    REQUIRE(hook.set_active_adapters(act_gate).ok());
+    CHECK(hook.has_active_pair(0u, ProjectionKind::FfnGate));
+    CHECK_FALSE(hook.has_active_pair(0u, ProjectionKind::FfnUp));
+    CHECK_FALSE(hook.has_active_pair(1u, ProjectionKind::FfnGate));
+
+    const std::array<ActiveLoraRef, 1> act_up = {ActiveLoraRef{"up_only", kScale}};
+    REQUIRE(hook.set_active_adapters(act_up).ok());
+    CHECK_FALSE(hook.has_active_pair(0u, ProjectionKind::FfnGate));
+    CHECK(hook.has_active_pair(0u, ProjectionKind::FfnUp));
+
+    // 2. plan_dense_ffn_lora_swiglu_scratch + DenseFfnBlock CPU validation branches
+    {
+        struct ScratchProvidingHook final : public ILoRAHook {
+            void* buf = nullptr;
+            bool  has_g = true;
+            bool  has_u = false;
+            bool has_active_pair(uint32_t, ProjectionKind p) const noexcept override {
+                return (p == ProjectionKind::FfnGate && has_g) || (p == ProjectionKind::FfnUp && has_u);
+            }
+            void* ffn_up_scratch_f16(uint32_t, uint32_t, uint32_t) const noexcept override { return buf; }
+            Status apply_delta(const HipStream&, uint32_t, uint32_t, ProjectionKind,
+                               const void*, void*, bool, uint32_t, uint32_t, uint32_t, uint32_t) override {
+                return Status::Ok();
+            }
+            Status apply_embedding_delta(const HipStream&, const int32_t*, uint32_t, float*, uint32_t, uint32_t) override {
+                return Status::Ok();
+            }
+            Status apply_embedding_delta_host(std::span<const int32_t>, std::span<float>, uint32_t, uint32_t) override {
+                return Status::Ok();
+            }
+        };
+
+        DenseFfnConfig cfg{0u, 0u, 256u, 256u, 0u};
+        std::vector<uint8_t> hook_buf(4096u, 0u);
+        std::vector<uint8_t> gs_buf(65536u, 0u);
+        ScratchProvidingHook sh{};
+        sh.buf = hook_buf.data();
+
+        // Invalid dims (hidden_size == 0, ffn_local_size == 0, T == 0)
+        DenseFfnConfig bad_cfg = cfg;
+        bad_cfg.hidden_size    = 0u;
+        CHECK_FALSE(plan_dense_ffn_lora_swiglu_scratch(bad_cfg, 1u, 0u, gs_buf.data(), gs_buf.size(), &sh).ok());
+        DenseFfnConfig bad_ffn_cfg = cfg;
+        bad_ffn_cfg.ffn_local_size = 0u;
+        CHECK_FALSE(plan_dense_ffn_lora_swiglu_scratch(bad_ffn_cfg, 1u, 0u, gs_buf.data(), gs_buf.size(), &sh).ok());
+        CHECK_FALSE(plan_dense_ffn_lora_swiglu_scratch(cfg, 0u, 0u, gs_buf.data(), gs_buf.size(), &sh).ok());
+
+        // Hook-provided scratch (incl. K=2048 split-K where min_gemm > 0!)
+        auto p_hook = plan_dense_ffn_lora_swiglu_scratch(cfg, 1u, 0u, gs_buf.data(), gs_buf.size(), &sh);
+        REQUIRE(p_hook.ok());
+        CHECK(p_hook.value().used_hook_scratch);
+        CHECK(p_hook.value().up_buf_f16 == hook_buf.data());
+        DenseFfnConfig splitk_cfg{0u, 0u, 2048u, 256u, 0u};
+        const size_t min_g = gemm_required_scratch_bytes(splitk_cfg.ffn_local_size, splitk_cfg.hidden_size, 1u, 2u);
+        REQUIRE(min_g > 0u);
+        CHECK_FALSE(plan_dense_ffn_lora_swiglu_scratch(splitk_cfg, 1u, 2u, nullptr, min_g, &sh).ok());
+        CHECK_FALSE(plan_dense_ffn_lora_swiglu_scratch(splitk_cfg, 1u, 2u, gs_buf.data(), min_g - 1u, &sh).ok());
+        CHECK(plan_dense_ffn_lora_swiglu_scratch(splitk_cfg, 1u, 2u, gs_buf.data(), gs_buf.size(), &sh).ok());
+
+        // Fallback carving from gemm_scratch (null, undersized, exact fit, and with remainder)
+        sh.buf = nullptr;
+        {
+            valinor::core::ScopedDiagnosticCapture cap;
+            CHECK(plan_dense_ffn_lora_swiglu_scratch(cfg, 1u, 0u, nullptr, gs_buf.size(), &sh).error_code() == ErrorCode::OutOfMemory);
+        }
+        auto p_carve = plan_dense_ffn_lora_swiglu_scratch(cfg, 1u, 0u, gs_buf.data(), gs_buf.size(), &sh);
+        REQUIRE(p_carve.ok());
+        CHECK_FALSE(p_carve.value().used_hook_scratch);
+        CHECK(p_carve.value().up_buf_f16 == gs_buf.data());
+
+        // Exact fit with rem == 0 (for T=32 prefill where split_k==1 so min_gemm==0)
+        const size_t exact_up = ((32u * 256u * 2u + 255u) & ~size_t{255u});
+        auto p_exact = plan_dense_ffn_lora_swiglu_scratch(cfg, 32u, 0u, gs_buf.data(), exact_up, nullptr);
+        REQUIRE(p_exact.ok());
+        CHECK(p_exact.value().sub_gemm_scratch == nullptr);
+        CHECK(p_exact.value().sub_gemm_scratch_bytes == 0u);
+
+        // Insufficient scratch -> OOM + diagnostic
+        {
+            valinor::core::ScopedDiagnosticCapture cap;
+            auto p_oom = plan_dense_ffn_lora_swiglu_scratch(cfg, 1u, 0u, gs_buf.data(), 16u, &sh);
+            CHECK(p_oom.error_code() == ErrorCode::OutOfMemory);
+            CHECK(cap.count() >= 1u);
+        }
+
+        // Default ILoRAHook base implementations + out-of-range LoraRankShardPlan ProjectionKind
+        {
+            struct MinimalHook final : public ILoRAHook {
+                Status apply_delta(const HipStream&, uint32_t, uint32_t, ProjectionKind,
+                                   const void*, void*, bool, uint32_t, uint32_t, uint32_t, uint32_t) override {
+                    return Status::Ok();
+                }
+                Status apply_embedding_delta(const HipStream&, const int32_t*, uint32_t, float*, uint32_t, uint32_t) override {
+                    return Status::Ok();
+                }
+                Status apply_embedding_delta_host(std::span<const int32_t>, std::span<float>, uint32_t, uint32_t) override {
+                    return Status::Ok();
+                }
+            } min_hook;
+            CHECK_FALSE(min_hook.has_active_pair(0u, ProjectionKind::FfnGate));
+            CHECK(min_hook.ffn_up_scratch_f16(0u, 1u, 256u) == nullptr);
+            CHECK(min_hook.validate_against_model_arch("muse-glimmer").ok());
+
+            LoraRankShardPlan rp{};
+            rp.set_default(static_cast<ProjectionKind>(99), LoraProjectionShard::make_row_parallel(0u, 8u));
+            CHECK(rp.find(0u, static_cast<ProjectionKind>(99)) == nullptr);
+        }
+
+        // DenseFfnBlock full validation & CPU dispatch coverage
+        const void* dummy_ptr = gs_buf.data();
+        DenseFfnWeights fw{};
+        fw.W_gate = WeightTensor::make_repacked(dummy_ptr, 256u, 256u, QuantId::Q4_K);
+        fw.W_up   = WeightTensor::make_repacked(dummy_ptr, 256u, 256u, QuantId::Q4_K);
+        fw.W_down = WeightTensor::make_repacked(dummy_ptr, 256u, 256u, QuantId::Q4_K);
+        DenseFfnBlock fb(cfg, fw);
+        HipStream dummy_s{};
+        float out_dummy = 0.0f;
+        const WeightTensor inv_wt{};
+        WeightTensor bad_rows = fw.W_gate; bad_rows.rows = 64u;
+        WeightTensor bad_cols = fw.W_gate; bad_cols.cols = 64u;
+
+        // Invalid weights in validate() (invalid, bad rows, bad cols for each of W_gate/W_up/W_down)
+        CHECK_FALSE(DenseFfnBlock(cfg, DenseFfnWeights{inv_wt,   fw.W_up,   fw.W_down}).validate().ok());
+        CHECK_FALSE(DenseFfnBlock(cfg, DenseFfnWeights{bad_rows, fw.W_up,   fw.W_down}).validate().ok());
+        CHECK_FALSE(DenseFfnBlock(cfg, DenseFfnWeights{bad_cols, fw.W_up,   fw.W_down}).validate().ok());
+        CHECK_FALSE(DenseFfnBlock(cfg, DenseFfnWeights{fw.W_gate, inv_wt,   fw.W_down}).validate().ok());
+        CHECK_FALSE(DenseFfnBlock(cfg, DenseFfnWeights{fw.W_gate, bad_rows, fw.W_down}).validate().ok());
+        CHECK_FALSE(DenseFfnBlock(cfg, DenseFfnWeights{fw.W_gate, bad_cols, fw.W_down}).validate().ok());
+        CHECK_FALSE(DenseFfnBlock(cfg, DenseFfnWeights{fw.W_gate, fw.W_up,  inv_wt}).validate().ok());
+        CHECK_FALSE(DenseFfnBlock(cfg, DenseFfnWeights{fw.W_gate, fw.W_up,  bad_rows}).validate().ok());
+        CHECK_FALSE(DenseFfnBlock(cfg, DenseFfnWeights{fw.W_gate, fw.W_up,  bad_cols}).validate().ok());
+
+        // Idle rank (ffn_local_size == 0)
+        DenseFfnConfig idle_cfg = cfg;
+        idle_cfg.ffn_local_size = 0u;
+        DenseFfnBlock idle_fb(idle_cfg, {});
+        CHECK(idle_fb.validate().ok());
+        CHECK(idle_fb.required_gemm_scratch_bytes(4u) == 0u);
+        CHECK(idle_fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, fw.W_up, dummy_ptr, gs_buf.data(), 1u, nullptr, 0u).ok());
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+        CHECK(idle_fb.forward_local(dummy_s, dummy_ptr, gs_buf.data(), &out_dummy, 1u, nullptr, 0u).code == ErrorCode::UnsupportedHardware);
+        CHECK(idle_fb.forward_local(dummy_s, dummy_ptr, gs_buf.data(), &out_dummy, 1u, nullptr, 0u, nullptr, 0u, nullptr, nullptr, nullptr, gs_buf.data(), gs_buf.size()).code == ErrorCode::UnsupportedHardware);
+#endif
+        CHECK(idle_fb.forward_local(dummy_s, dummy_ptr, gs_buf.data(), &out_dummy, 0u, nullptr, 0u).ok());
+
+        // Error branches on forward_swiglu_with_weights / forward_down_with_weights / forward_local_with_weights
+        DenseFfnBlock bad_h_fb(bad_cfg, fw);
+        CHECK_FALSE(bad_h_fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, fw.W_up, dummy_ptr, gs_buf.data(), 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(bad_h_fb.forward_down_with_weights(dummy_s, fw.W_down, dummy_ptr, &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(bad_h_fb.forward_local(dummy_s, dummy_ptr, gs_buf.data(), &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+
+        CHECK_FALSE(fb.forward_swiglu_with_weights(dummy_s, inv_wt,   fw.W_up, dummy_ptr, gs_buf.data(), 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_swiglu_with_weights(dummy_s, bad_rows, fw.W_up, dummy_ptr, gs_buf.data(), 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_swiglu_with_weights(dummy_s, bad_cols, fw.W_up, dummy_ptr, gs_buf.data(), 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, inv_wt,   dummy_ptr, gs_buf.data(), 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, bad_rows, dummy_ptr, gs_buf.data(), 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, bad_cols, dummy_ptr, gs_buf.data(), 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK(fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, fw.W_up, dummy_ptr, gs_buf.data(), 0u, gs_buf.data(), gs_buf.size()).ok());
+
+        CHECK_FALSE(fb.forward_down_with_weights(dummy_s, inv_wt,   dummy_ptr, &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_down_with_weights(dummy_s, bad_rows, dummy_ptr, &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_down_with_weights(dummy_s, bad_cols, dummy_ptr, &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK(fb.forward_down_with_weights(dummy_s, fw.W_down, dummy_ptr, &out_dummy, 0u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_down_with_weights(dummy_s, fw.W_down, dummy_ptr, nullptr, 1u, gs_buf.data(), gs_buf.size()).ok());
+
+        CHECK_FALSE(fb.forward_local_with_weights(dummy_s, DenseFfnWeights{inv_wt,   fw.W_up,   fw.W_down}, dummy_ptr, gs_buf.data(), &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_local_with_weights(dummy_s, DenseFfnWeights{bad_rows, fw.W_up,   fw.W_down}, dummy_ptr, gs_buf.data(), &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_local_with_weights(dummy_s, DenseFfnWeights{bad_cols, fw.W_up,   fw.W_down}, dummy_ptr, gs_buf.data(), &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_local_with_weights(dummy_s, DenseFfnWeights{fw.W_gate, inv_wt,   fw.W_down}, dummy_ptr, gs_buf.data(), &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_local_with_weights(dummy_s, DenseFfnWeights{fw.W_gate, bad_rows, fw.W_down}, dummy_ptr, gs_buf.data(), &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_local_with_weights(dummy_s, DenseFfnWeights{fw.W_gate, bad_cols, fw.W_down}, dummy_ptr, gs_buf.data(), &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_local_with_weights(dummy_s, DenseFfnWeights{fw.W_gate, fw.W_up,  inv_wt},   dummy_ptr, gs_buf.data(), &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_local_with_weights(dummy_s, DenseFfnWeights{fw.W_gate, fw.W_up,  bad_rows}, dummy_ptr, gs_buf.data(), &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_local_with_weights(dummy_s, DenseFfnWeights{fw.W_gate, fw.W_up,  bad_cols}, dummy_ptr, gs_buf.data(), &out_dummy, 1u, gs_buf.data(), gs_buf.size()).ok());
+        CHECK_FALSE(fb.forward_local(dummy_s, dummy_ptr, gs_buf.data(), nullptr, 1u, gs_buf.data(), gs_buf.size()).ok());
+
+        // Active FfnGate/FfnUp LoRA checks: gate-only, up-only, both-off non-null hook, null buffers, scratch OOM
+        CHECK_FALSE(fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, fw.W_up, nullptr, gs_buf.data(), 1u, gs_buf.data(), gs_buf.size(), 0u, nullptr, nullptr, nullptr, &sh).ok());
+        CHECK_FALSE(fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, fw.W_up, dummy_ptr, nullptr, 1u, gs_buf.data(), gs_buf.size(), 0u, nullptr, nullptr, nullptr, &sh).ok());
+        {
+            valinor::core::ScopedDiagnosticCapture cap;
+            CHECK(fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, fw.W_up, dummy_ptr, gs_buf.data(), 1u, gs_buf.data(), 16u, 0u, nullptr, nullptr, nullptr, &sh).code == ErrorCode::OutOfMemory);
+        }
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+        CHECK(fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, fw.W_up, dummy_ptr, gs_buf.data(), 1u, gs_buf.data(), gs_buf.size(), 0u, nullptr, nullptr, nullptr, &sh).code == ErrorCode::UnsupportedHardware);
+        sh.has_g = false; sh.has_u = true;
+        CHECK(fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, fw.W_up, dummy_ptr, gs_buf.data(), 1u, gs_buf.data(), gs_buf.size(), 0u, nullptr, nullptr, nullptr, &sh).code == ErrorCode::UnsupportedHardware);
+        sh.has_g = false; sh.has_u = false;
+        CHECK(fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, fw.W_up, dummy_ptr, gs_buf.data(), 1u, gs_buf.data(), gs_buf.size(), 0u, nullptr, nullptr, nullptr, &sh).code == ErrorCode::UnsupportedHardware);
+        CHECK(fb.forward_swiglu_with_weights(dummy_s, fw.W_gate, fw.W_up, dummy_ptr, gs_buf.data(), 1u, gs_buf.data(), gs_buf.size(), 0u, nullptr, nullptr, nullptr, nullptr).code == ErrorCode::UnsupportedHardware);
+        CHECK(fb.forward_down_with_weights(dummy_s, fw.W_down, dummy_ptr, &out_dummy, 1u, gs_buf.data(), gs_buf.size()).code == ErrorCode::UnsupportedHardware);
+        sh.has_g = true;
+        CHECK(fb.forward_local(dummy_s, dummy_ptr, gs_buf.data(), &out_dummy, 1u, gs_buf.data(), gs_buf.size(), &sh).code == ErrorCode::UnsupportedHardware);
+        CHECK(launch_swiglu_mul_f16(dummy_s, gs_buf.data(), hook_buf.data(), 16u).code == ErrorCode::UnsupportedHardware);
+#endif
+        TpWorld tp_single;
+        std::array<float*, 1> parts = {&out_dummy};
+        CHECK(DenseFfnBlock::allreduce_output(tp_single, parts, 1u, 256u).ok());
+        const WorldConfig w2 = WorldConfig::same_gpu_virtual_world(0, 2u);
+        TpWorldOptions tp_opts{};
+        tp_opts.max_allreduce_bytes = 64u * 1024u;
+        tp_opts.enable_p2p          = false;
+        auto tp2_res = TpWorld::create(w2, tp_opts);
+        if (tp2_res.ok()) {
+            std::vector<float> ar0(64u * 32u, 1.0f);
+            std::vector<float> ar1(64u * 32u, 2.0f);
+            std::array<float*, 2> ar_ptrs = {ar0.data(), ar1.data()};
+            CHECK(DenseFfnBlock::allreduce_output(tp2_res.value(), ar_ptrs, 0u, 32u).ok());
+            CHECK(DenseFfnBlock::allreduce_output(tp2_res.value(), ar_ptrs, 1u, 0u).ok());
+            (void)DenseFfnBlock::allreduce_output(tp2_res.value(), ar_ptrs, 1u, 32u, 64u);
+            (void)DenseFfnBlock::allreduce_output(tp2_res.value(), ar_ptrs, 64u, 32u, 64u);
+        }
+    }
+
+    // 3. Exact CPU merged-weight parity for FfnGate-only, FfnUp-only, and FfnGate+FfnUp+FfnDown
+    //    across T=1 (decode) and T=4 (prefill) on BOTH TP=1 and TP=2!
+    auto gen_w = [](uint32_t rows, uint32_t cols, uint32_t seed) {
+        std::vector<float> w(static_cast<size_t>(rows) * cols);
+        for (size_t i = 0u; i < w.size(); ++i) {
+            w[i] = 0.25f * std::sin(static_cast<float>(i * 3u + seed * 11u) * 0.09f);
+        }
+        return w;
+    };
+    const auto w_gate_base = gen_w(kFfn, kH, 1u);
+    const auto w_up_base   = gen_w(kFfn, kH, 2u);
+    const auto w_down_base = gen_w(kH, kFfn, 3u);
+
+    auto matmul_f16_in = [](const std::vector<float>& W, const std::vector<uint16_t>& X,
+                            uint32_t T, uint32_t out_d, uint32_t in_d, uint32_t row0 = 0u, uint32_t col0 = 0u, uint32_t full_in = 0u) {
+        const uint32_t stride_in = (full_in > 0u) ? full_in : in_d;
+        std::vector<float> Y(static_cast<size_t>(T) * out_d, 0.0f);
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t o = 0u; o < out_d; ++o) {
+                double acc = 0.0;
+                for (uint32_t k = 0u; k < in_d; ++k) {
+                    acc += static_cast<double>(W[(row0 + o) * stride_in + (col0 + k)]) *
+                           static_cast<double>(f16_to_f32(X[t * in_d + k]));
+                }
+                Y[t * out_d + o] = static_cast<float>(acc);
+            }
+        }
+        return Y;
+    };
+    auto to_f16 = [](const std::vector<float>& v) {
+        std::vector<uint16_t> out(v.size());
+        for (size_t i = 0u; i < v.size(); ++i) out[i] = f32_to_f16(v[i]);
+        return out;
+    };
+    auto merge_w = [&](const std::vector<float>& W, const std::string& adp_id, ProjectionKind pk,
+                       uint32_t out_d, uint32_t in_d) {
+        std::vector<float> out = W;
+        const auto* adp = hook.registry().find(adp_id);
+        const auto* pr  = adp ? adp->find(0u, pk) : nullptr;
+        if (pr == nullptr) return out;
+        const double eff = static_cast<double>(adp->effective_scale(pr->rank, kScale));
+        for (uint32_t r = 0u; r < out_d; ++r) {
+            for (uint32_t c = 0u; c < in_d; ++c) {
+                double d = 0.0;
+                for (uint32_t k = 0u; k < pr->rank; ++k) {
+                    d += static_cast<double>(f16_to_f32(pr->b_f16[r * pr->rank + k])) *
+                         static_cast<double>(f16_to_f32(pr->a_f16[k * in_d + c]));
+                }
+                out[r * in_d + c] += static_cast<float>(eff * d);
+            }
+        }
+        return out;
+    };
+
+    const std::array<DenseRankShardGeometry, 2> tp2_geom = {{
+        DenseRankShardGeometry{0, RankKvHeadAssignment{0u, 0u, 2u, 0u, 1u, 1u, false}, ShardRange{0u, 40u}, ShardRange{0u, 24u}},
+        DenseRankShardGeometry{1, RankKvHeadAssignment{1u, 2u, 2u, 1u, 1u, 1u, false}, ShardRange{40u, 64u}, ShardRange{24u, 48u}},
+    }};
+    const LoraTpShardPlan tp2_plan = build_dense_lora_tp_shard_plan(tp2_geom, 8u);
+
+    const std::array<std::string, 3> cases = {"gate_only", "up_only", "full_ffn"};
+    for (const auto& adp_id : cases) {
+        const std::array<ActiveLoraRef, 1> act = {ActiveLoraRef{adp_id, kScale}};
+        const auto wg_m = merge_w(w_gate_base, adp_id, ProjectionKind::FfnGate, kFfn, kH);
+        const auto wu_m = merge_w(w_up_base,   adp_id, ProjectionKind::FfnUp,   kFfn, kH);
+        const auto wd_m = merge_w(w_down_base, adp_id, ProjectionKind::FfnDown, kH,   kFfn);
+
+        for (uint32_t T : std::array<uint32_t, 2>{1u, 4u}) {
+            std::vector<uint16_t> x(static_cast<size_t>(T) * kH);
+            for (size_t i = 0u; i < x.size(); ++i) {
+                x[i] = f32_to_f16(0.7f * std::cos(static_cast<float>(i + T * 17u) * 0.13f));
+            }
+
+            // Base (no LoRA) output
+            auto g_base = to_f16(matmul_f16_in(w_gate_base, x, T, kFfn, kH));
+            auto u_base = to_f16(matmul_f16_in(w_up_base,   x, T, kFfn, kH));
+            swiglu_mul_f16_cpu(g_base, u_base);
+            const auto y_base = matmul_f16_in(w_down_base, g_base, T, kH, kFfn);
+
+            // Merged-weight reference output
+            auto g_m = to_f16(matmul_f16_in(wg_m, x, T, kFfn, kH));
+            auto u_m = to_f16(matmul_f16_in(wu_m, x, T, kFfn, kH));
+            swiglu_mul_f16_cpu(g_m, u_m);
+            const auto y_merged = matmul_f16_in(wd_m, g_m, T, kH, kFfn);
+
+            // Split Gate/Up + LoRA TP=1 path (exact DenseFfnBlock algorithm)
+            auto g_l1 = to_f16(matmul_f16_in(w_gate_base, x, T, kFfn, kH));
+            auto u_l1 = to_f16(matmul_f16_in(w_up_base,   x, T, kFfn, kH));
+            REQUIRE(lora_reference_cpu(hook.registry(), act, 0u, ProjectionKind::FfnGate, x, {}, g_l1, T, kH, kFfn, 0u).ok());
+            REQUIRE(lora_reference_cpu(hook.registry(), act, 0u, ProjectionKind::FfnUp,   x, {}, u_l1, T, kH, kFfn, 0u).ok());
+            swiglu_mul_f16_cpu(g_l1, u_l1);
+            auto y_l1 = matmul_f16_in(w_down_base, g_l1, T, kH, kFfn);
+            REQUIRE(lora_reference_cpu(hook.registry(), act, 0u, ProjectionKind::FfnDown, g_l1, y_l1, {}, T, kFfn, kH, 0u).ok());
+
+            // Split Gate/Up + LoRA TP=2 path (rank 0 [0..40) + rank 1 [40..64) -> AllReduce)
+            auto run_tp2_rank = [&](uint32_t r, uint32_t f0, uint32_t fn) {
+                auto gr = to_f16(matmul_f16_in(w_gate_base, x, T, fn, kH, f0, 0u, kH));
+                auto ur = to_f16(matmul_f16_in(w_up_base,   x, T, fn, kH, f0, 0u, kH));
+                REQUIRE(lora_sharded_reference_cpu(hook.registry(), act, &tp2_plan.ranks[r], 2u, 0u, ProjectionKind::FfnGate, x, {}, gr, T, kH, fn, f0).ok());
+                REQUIRE(lora_sharded_reference_cpu(hook.registry(), act, &tp2_plan.ranks[r], 2u, 0u, ProjectionKind::FfnUp,   x, {}, ur, T, kH, fn, f0).ok());
+                swiglu_mul_f16_cpu(gr, ur);
+                auto yr = matmul_f16_in(w_down_base, gr, T, kH, fn, 0u, f0, kFfn);
+                REQUIRE(lora_sharded_reference_cpu(hook.registry(), act, &tp2_plan.ranks[r], 2u, 0u, ProjectionKind::FfnDown, gr, yr, {}, T, fn, kH, 0u).ok());
+                return yr;
+            };
+            const auto yr0 = run_tp2_rank(0u, 0u,  40u);
+            const auto yr1 = run_tp2_rank(1u, 40u, 24u);
+
+            float diff_vs_base   = 0.0f;
+            float diff_vs_merged = 0.0f;
+            float diff_tp2_tp1   = 0.0f;
+            for (size_t i = 0u; i < y_merged.size(); ++i) {
+                const float y_l2 = yr0[i] + yr1[i];
+                diff_vs_base   = std::max(diff_vs_base,   std::fabs(y_l1[i] - y_base[i]));
+                diff_vs_merged = std::max(diff_vs_merged, std::fabs(y_l1[i] - y_merged[i]));
+                diff_tp2_tp1   = std::max(diff_tp2_tp1,   std::fabs(y_l2 - y_l1[i]));
+            }
+            CHECK_MESSAGE(diff_vs_base > 0.02f, "C3 LoRA must change output for " << adp_id << " T=" << T);
+            CHECK_MESSAGE(diff_vs_merged < 1.5e-2f, "C3 LoRA vs merged for " << adp_id << " T=" << T << " err=" << diff_vs_merged);
+            CHECK_MESSAGE(diff_tp2_tp1 < 1e-4f, "C3 TP=2 vs TP=1 for " << adp_id << " T=" << T << " err=" << diff_tp2_tp1);
+        }
+    }
+}
+
+// ===========================================================================
+// 11. M2 Audit M8: LoRA general.architecture Validation Against Model Arch
+// ===========================================================================
+TEST_CASE("M2 Audit M8: LoRA general.architecture validation (match, case-insensitive, empty allowed, mismatch rejected)") {
+    InMemFs fs;
+    auto write_arch_lora = [&](const std::filesystem::path& p, const std::string& arch) {
+        SyntheticLoraSpec sp{};
+        sp.name         = "arch-test";
+        sp.architecture = arch;
+        sp.alpha        = 8.0f;
+        sp.pairs        = {SyntheticLoraPairSpec{0u, ProjectionKind::AttnQ, 16u, 16u, 4u, GgufQuantType::F16, {}, {}}};
+        REQUIRE(write_synthetic_lora_gguf(p, sp, &fs).ok());
+    };
+
+    write_arch_lora("mem/m8_muse.gguf", "muse-glimmer");
+    write_arch_lora("mem/m8_muse_upper.gguf", "Muse-Glimmer");
+    write_arch_lora("mem/m8_empty.gguf", "");
+    write_arch_lora("mem/m8_qwen3.gguf", "qwen3");
+    write_arch_lora("mem/m8_nemo.gguf", "nemotron_h_moe");
+
+    // Direct helper tests
+    LoraAdapterSpec s_muse{};
+    s_muse.id           = "m";
+    s_muse.architecture = "muse-glimmer";
+    CHECK(validate_lora_adapter_arch(s_muse, "muse-glimmer").ok());
+    CHECK(validate_lora_adapter_arch(s_muse, "MUSE-GLIMMER").ok());
+    CHECK(validate_lora_adapter_arch(s_muse, "").ok());
+
+    LoraAdapterSpec s_empty{};
+    s_empty.id           = "legacy";
+    s_empty.architecture = "";
+    CHECK(validate_lora_adapter_arch(s_empty, "muse-glimmer").ok());
+
+    // Mismatch rejected with actionable log_diag_error
+    {
+        valinor::core::ScopedDiagnosticCapture cap;
+        LoraAdapterSpec s_bad{};
+        s_bad.id           = "qwen3_adp";
+        s_bad.architecture = "qwen3";
+        s_bad.path         = "mem/m8_qwen3.gguf";
+        auto st = validate_lora_adapter_arch(s_bad, "muse-glimmer");
+        CHECK(st.code == ErrorCode::InvalidArgument);
+        CHECK(st.message.find("arch_mismatch") != std::string::npos);
+        CHECK(st.message.find("qwen3") != std::string::npos);
+        CHECK(st.message.find("muse-glimmer") != std::string::npos);
+        REQUIRE(cap.count() >= 1u);
+        CHECK(cap.lines().back().find("arch_mismatch") != std::string::npos);
+        CHECK(cap.lines().back().find("Fix:") != std::string::npos);
+    }
+
+    // LoraRegistry::load_from_gguf with expected_model_arch
+    LoraRegistry reg;
+    REQUIRE(reg.load_from_gguf("mem/m8_muse.gguf", "good1", 1.0f, &fs, "muse-glimmer").ok());
+    REQUIRE(reg.load_from_gguf("mem/m8_muse_upper.gguf", "good2", 1.0f, &fs, "muse-glimmer").ok());
+    REQUIRE(reg.load_from_gguf("mem/m8_empty.gguf", "legacy_empty", 1.0f, &fs, "muse-glimmer").ok());
+    {
+        valinor::core::ScopedDiagnosticCapture cap;
+        auto st_bad = reg.load_from_gguf("mem/m8_qwen3.gguf", "bad_arch", 1.0f, &fs, "muse-glimmer");
+        CHECK(st_bad.code == ErrorCode::InvalidArgument);
+        CHECK_FALSE(reg.has_adapter("bad_arch"));
+        CHECK(cap.count() >= 1u);
+    }
+    CHECK(reg.validate_against_model_arch("muse-glimmer").ok());
+    CHECK(reg.validate_against_model_arch("").ok());
+
+    // LoraRegistry::validate_against_model_arch catches post-load mismatch (via LoraHook override too)
+    LoraHook hook;
+    REQUIRE(hook.registry().load_from_gguf("mem/m8_empty.gguf", "legacy", 1.0f, &fs).ok());
+    REQUIRE(hook.registry().load_from_gguf("mem/m8_nemo.gguf", "nemo", 1.0f, &fs).ok());
+    CHECK(hook.validate_against_model_arch("nemotron_h_moe").ok());
+    {
+        valinor::core::ScopedDiagnosticCapture cap;
+        auto st = hook.validate_against_model_arch("muse-glimmer");
+        CHECK(st.code == ErrorCode::InvalidArgument);
+        CHECK(st.message.find("arch_mismatch") != std::string::npos);
+        CHECK(cap.count() >= 1u);
+    }
 }

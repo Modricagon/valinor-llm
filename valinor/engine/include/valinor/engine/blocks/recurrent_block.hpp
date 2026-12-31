@@ -51,6 +51,12 @@ struct Mamba2TpShard {
     const kernels::Mamba2Config& global_cfg,
     uint32_t world_size);
 
+// Pure Zone 1 helper returning the exact 5 global row spans [z_r, x_r, B_r, C_r, dt_r]
+// gathered by TP rank `shard` from global `ssm_in` ([proj_dim_g, d_model]).
+[[nodiscard]] core::Result<std::vector<LoraIndexSpan>> compute_mamba2_ssm_in_row_spans(
+    const kernels::Mamba2Config& global_cfg,
+    const Mamba2TpShard& shard);
+
 // ---------------------------------------------------------------------------
 // RecurrentStatePool — Fixed-Address Upfront Arena Pool Implementing ISpeculativeState
 //   - Single contiguous VramArena::StateAndKv slab (zero mid-loop hipMalloc!)

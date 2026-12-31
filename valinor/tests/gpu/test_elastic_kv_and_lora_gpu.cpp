@@ -4,11 +4,14 @@
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/blocks/attention_block.hpp"
 #include "valinor/engine/blocks/dense_ffn_block.hpp"
+#include "valinor/engine/blocks/recurrent_block.hpp"
 #include "valinor/engine/hooks/lora_hook.hpp"
 #include "valinor/engine/kernels/kv_layout.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
 #include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/kv/paged_kv_manager.hpp"
+#include "valinor/engine/models/muse_glimmer.hpp"
+#include "valinor/engine/models/nemotron_h_moe.hpp"
 #include "valinor/engine/runtime/graph_cache.hpp"
 #include "valinor/engine/runtime/hip_raii.hpp"
 #include "valinor/engine/runtime/step_params.hpp"
@@ -759,18 +762,20 @@ TEST_CASE("WP2.3 GPU: Live AttentionBlock & DenseFfnBlock with active LoraHook m
     const auto w_fup_base   = gen_mat(ffn_dim, H);
     const auto w_fdown_base = gen_mat(H, ffn_dim);
 
-    // Build synthetic LoRA for AttnQ, AttnK, AttnV, AttnGate, AttnO, and FfnDown
+    // Build synthetic LoRA for AttnQ, AttnK, AttnV, AttnGate, AttnO, FfnGate, FfnUp, and FfnDown (C3!)
     GpuTestMemFs fs;
     SyntheticLoraSpec lspec{};
     lspec.alpha = alpha;
     lspec.seed  = 0x42424242ULL;
     lspec.pairs = {
-        SyntheticLoraPairSpec{0u, ProjectionKind::AttnQ,    H,       q_dim,  rank, GgufQuantType::F16, {}, {}},
-        SyntheticLoraPairSpec{0u, ProjectionKind::AttnK,    H,       kv_dim, rank, GgufQuantType::F16, {}, {}},
-        SyntheticLoraPairSpec{0u, ProjectionKind::AttnV,    H,       kv_dim, rank, GgufQuantType::F16, {}, {}},
-        SyntheticLoraPairSpec{0u, ProjectionKind::AttnGate, H,       q_dim,  rank, GgufQuantType::F16, {}, {}},
-        SyntheticLoraPairSpec{0u, ProjectionKind::AttnO,    q_dim,   H,      rank, GgufQuantType::F16, {}, {}},
-        SyntheticLoraPairSpec{0u, ProjectionKind::FfnDown,  ffn_dim, H,      rank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::AttnQ,    H,       q_dim,   rank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::AttnK,    H,       kv_dim,  rank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::AttnV,    H,       kv_dim,  rank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::AttnGate, H,       q_dim,   rank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::AttnO,    q_dim,   H,       rank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::FfnGate,  H,       ffn_dim, rank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::FfnUp,    H,       ffn_dim, rank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::FfnDown,  ffn_dim, H,       rank, GgufQuantType::F16, {}, {}},
     };
     REQUIRE(write_synthetic_lora_gguf("mem/block_lora.gguf", lspec, &fs).ok());
 
@@ -807,11 +812,16 @@ TEST_CASE("WP2.3 GPU: Live AttentionBlock & DenseFfnBlock with active LoraHook m
     for (auto& v : h_x) v = f32_to_f16(rand_f32(rng, 0.7f));
     auto d_x = upload_vec(dev_id, h_x);
 
-    // --- Part 4A: DenseFfnBlock live forward with LoraHook vs merged W_down ---
+    // --- Part 4A: DenseFfnBlock live forward with LoraHook (FfnGate + FfnUp + FfnDown) vs merged weights ---
+    //     Tests both T=1 (decode) and T=4 (prefill), plus HotLoopGuard (0 mid-loop hipMalloc)!
     {
-        auto m_gate       = make_f16_weight(dev_id, ffn_dim, H, w_fgate_base);
-        auto m_up         = make_f16_weight(dev_id, ffn_dim, H, w_fup_base);
+        auto m_gate_base  = make_f16_weight(dev_id, ffn_dim, H, w_fgate_base);
+        auto m_up_base    = make_f16_weight(dev_id, ffn_dim, H, w_fup_base);
         auto m_down_base  = make_f16_weight(dev_id, H, ffn_dim, w_fdown_base);
+        auto m_gate_merge = make_f16_weight(dev_id, ffn_dim, H,
+            merge_lora_into_weight(w_fgate_base, ffn_dim, H, ProjectionKind::FfnGate));
+        auto m_up_merge   = make_f16_weight(dev_id, ffn_dim, H,
+            merge_lora_into_weight(w_fup_base, ffn_dim, H, ProjectionKind::FfnUp));
         auto m_down_merge = make_f16_weight(dev_id, H, ffn_dim,
             merge_lora_into_weight(w_fdown_base, H, ffn_dim, ProjectionKind::FfnDown));
 
@@ -822,8 +832,8 @@ TEST_CASE("WP2.3 GPU: Live AttentionBlock & DenseFfnBlock with active LoraHook m
         fcfg.ffn_local_size = ffn_dim;
         fcfg.ffn_row_offset = 0u;
 
-        DenseFfnBlock blk_base(fcfg, DenseFfnWeights{m_gate.tensor, m_up.tensor, m_down_base.tensor});
-        DenseFfnBlock blk_merge(fcfg, DenseFfnWeights{m_gate.tensor, m_up.tensor, m_down_merge.tensor});
+        DenseFfnBlock blk_base(fcfg, DenseFfnWeights{m_gate_base.tensor, m_up_base.tensor, m_down_base.tensor});
+        DenseFfnBlock blk_merge(fcfg, DenseFfnWeights{m_gate_merge.tensor, m_up_merge.tensor, m_down_merge.tensor});
         REQUIRE(blk_base.validate().ok());
         REQUIRE(blk_merge.validate().ok());
 
@@ -832,24 +842,39 @@ TEST_CASE("WP2.3 GPU: Live AttentionBlock & DenseFfnBlock with active LoraHook m
         auto d_hidden  = HipDeviceBuffer::allocate(T * ffn_dim * sizeof(uint16_t), dev_id);
         auto d_out_l   = HipDeviceBuffer::allocate(T * H * sizeof(float), dev_id);
         auto d_out_m   = HipDeviceBuffer::allocate(T * H * sizeof(float), dev_id);
+        auto d_out_b   = HipDeviceBuffer::allocate(T * H * sizeof(float), dev_id);
         REQUIRE(d_scratch.ok());
         REQUIRE(d_hidden.ok());
         REQUIRE(d_out_l.ok());
         REQUIRE(d_out_m.ok());
+        REQUIRE(d_out_b.ok());
 
-        REQUIRE(blk_base.forward_local(
-            stream, d_x.data(), d_hidden.value().data(), static_cast<float*>(d_out_l.value().data()),
-            T, d_scratch.value().data(), scratch_b, &hook).ok());
-        REQUIRE(blk_merge.forward_local(
-            stream, d_x.data(), d_hidden.value().data(), static_cast<float*>(d_out_m.value().data()),
-            T, d_scratch.value().data(), scratch_b, nullptr).ok());
-        REQUIRE(stream.synchronize().ok());
+        for (uint32_t cur_T : std::array<uint32_t, 2>{1u, T}) {
+            {
+                HotLoopGuard guard;
+                REQUIRE(blk_base.forward_local(
+                    stream, d_x.data(), d_hidden.value().data(), static_cast<float*>(d_out_l.value().data()),
+                    cur_T, d_scratch.value().data(), scratch_b, &hook).ok());
+                REQUIRE(stream.synchronize().ok());
+                CHECK(guard.violation_count() == 0u);
+            }
+            REQUIRE(blk_merge.forward_local(
+                stream, d_x.data(), d_hidden.value().data(), static_cast<float*>(d_out_m.value().data()),
+                cur_T, d_scratch.value().data(), scratch_b, nullptr).ok());
+            REQUIRE(blk_base.forward_local(
+                stream, d_x.data(), d_hidden.value().data(), static_cast<float*>(d_out_b.value().data()),
+                cur_T, d_scratch.value().data(), scratch_b, nullptr).ok());
+            REQUIRE(stream.synchronize().ok());
 
-        const auto h_lora  = download_vec<float>(d_out_l.value(), T * H);
-        const auto h_merge = download_vec<float>(d_out_m.value(), T * H);
-        const float diff = max_abs_diff_f32(h_lora, h_merge);
-        CHECK_MESSAGE(diff <= 2e-3f, "DenseFfnBlock LoRA vs merged max_abs_err=" << diff);
-        CHECK(cosine_similarity(h_lora, h_merge) >= 0.9999);
+            const auto h_lora  = download_vec<float>(d_out_l.value(), cur_T * H);
+            const auto h_merge = download_vec<float>(d_out_m.value(), cur_T * H);
+            const auto h_base  = download_vec<float>(d_out_b.value(), cur_T * H);
+            const float diff   = max_abs_diff_f32(h_lora, h_merge);
+            const float shift  = max_abs_diff_f32(h_lora, h_base);
+            CHECK_MESSAGE(shift > 0.02f, "DenseFfnBlock FfnGate/Up/Down LoRA must alter output at T=" << cur_T);
+            CHECK_MESSAGE(diff <= 3e-3f, "DenseFfnBlock LoRA vs merged T=" << cur_T << " max_abs_err=" << diff);
+            CHECK(cosine_similarity(h_lora, h_merge) >= 0.9999);
+        }
     }
 
     // --- Part 4B: AttentionBlock live forward with LoraHook (AttnQ/K/V/Gate/O) vs merged weights ---
@@ -1119,5 +1144,333 @@ TEST_CASE("WP2.3B GPU: LoraHook::apply_embedding_delta (TokenEmbd) parity, multi
         CHECK_MESSAGE(
             std::memcmp(h_eager.data(), h_graph.data(), h_eager.size() * sizeof(float)) == 0,
             "max_abs_diff=" << max_abs_diff_f32(h_eager, h_graph));
+    }
+}
+
+// ===========================================================================
+// 6. M2 Audit C1 + C3 GPU: TP=2 Virtual-Rank Sharded LoRA Equivalence
+//    (All Sharded Projection Kinds incl. 5-Span Gathered SsmIn, Row-Parallel
+//     AttnO/SsmOut/FfnDown/MoeDown, Contiguous Col-Parallel, & TP=2 DenseFfnBlock)
+// ===========================================================================
+TEST_CASE("M2 Audit C1+C3 GPU: TP=2 virtual-rank LoRA matches TP=1 across all projection kinds & DenseFfnBlock") {
+    using namespace valinor::engine::models;
+
+    const int dev_id = pick_gpu_device();
+    auto stream_res = HipStream::create(dev_id);
+    REQUIRE(stream_res.ok());
+    auto& stream = stream_res.value();
+
+    constexpr uint32_t kT         = 8u;
+    constexpr uint32_t kH         = 256u;
+    constexpr uint32_t kHeadDim   = 64u;
+    constexpr uint32_t kNHeadQ    = 4u;  // q_dim = 256
+    constexpr uint32_t kNHeadKv   = 2u;  // kv_dim = 128
+    constexpr uint32_t kQDim      = kNHeadQ * kHeadDim;
+    constexpr uint32_t kKvDim     = kNHeadKv * kHeadDim;
+    constexpr uint32_t kFfn       = 512u;
+    constexpr uint32_t kSharedFfn = 256u;
+    constexpr uint32_t kVocab     = 512u;
+    constexpr uint32_t kRank      = 16u;
+    constexpr float    kAlpha     = 32.0f;
+    constexpr float    kScale     = 0.75f;
+
+    Mamba2Config mcfg{};
+    mcfg.d_model  = kH;
+    mcfg.n_heads  = 8u;
+    mcfg.head_dim = 32u; // d_inner = 256
+    mcfg.n_groups = 2u;
+    mcfg.d_state  = 64u; // bc = 128
+    mcfg.d_conv   = 4u;
+    const uint32_t kDInner  = mcfg.d_inner();
+    const uint32_t kProjDim = mcfg.proj_dim();
+
+    auto mshards_res = compute_mamba2_tp_shards(mcfg, 2u);
+    REQUIRE(mshards_res.ok());
+    const auto& mshards = mshards_res.value();
+    auto spans0_res = compute_mamba2_ssm_in_row_spans(mcfg, mshards[0]);
+    auto spans1_res = compute_mamba2_ssm_in_row_spans(mcfg, mshards[1]);
+    REQUIRE(spans0_res.ok());
+    REQUIRE(spans1_res.ok());
+
+    const std::array<DenseRankShardGeometry, 2> dense_geom = {{
+        DenseRankShardGeometry{dev_id, RankKvHeadAssignment{0u, 0u, 2u, 0u, 1u, 1u, false}, ShardRange{0u, 256u}, ShardRange{0u, 256u}},
+        DenseRankShardGeometry{dev_id, RankKvHeadAssignment{1u, 2u, 2u, 1u, 1u, 1u, false}, ShardRange{256u, 512u}, ShardRange{256u, 512u}},
+    }};
+    const LoraTpShardPlan dense_plan = build_dense_lora_tp_shard_plan(dense_geom, kHeadDim);
+
+    const std::array<NemotronRankShardGeometry, 2> nemo_geom = {{
+        NemotronRankShardGeometry{
+            dev_id, RankKvHeadAssignment{0u, 0u, 2u, 0u, 1u, 1u, false}, mshards[0], ShardRange{0u, 256u},
+            {NemotronSharedFfnLayerShard{1u, 0u, 128u}}},
+        NemotronRankShardGeometry{
+            dev_id, RankKvHeadAssignment{1u, 2u, 2u, 1u, 1u, 1u, false}, mshards[1], ShardRange{256u, 512u},
+            {NemotronSharedFfnLayerShard{1u, 128u, 128u}}},
+    }};
+    const LoraTpShardPlan nemo_plan = build_nemotron_h_moe_lora_tp_shard_plan(nemo_geom, kHeadDim, &mcfg);
+
+    // Combine dense + nemotron shard defaults into one unified test plan covering all 14 projection kinds
+    LoraTpShardPlan full_plan = nemo_plan;
+    for (uint32_t r = 0u; r < 2u; ++r) {
+        full_plan.ranks[r].set_default(ProjectionKind::AttnGate, *dense_plan.ranks[r].find(0u, ProjectionKind::AttnGate));
+        full_plan.ranks[r].set_default(ProjectionKind::FfnGate,  *dense_plan.ranks[r].find(0u, ProjectionKind::FfnGate));
+        full_plan.ranks[r].set_default(ProjectionKind::FfnUp,    *dense_plan.ranks[r].find(0u, ProjectionKind::FfnUp));
+        full_plan.ranks[r].set_default(ProjectionKind::FfnDown,  *dense_plan.ranks[r].find(0u, ProjectionKind::FfnDown));
+    }
+
+    GpuTestMemFs fs;
+    SyntheticLoraSpec lspec{};
+    lspec.architecture = "nemotron_h_moe";
+    lspec.alpha        = kAlpha;
+    lspec.seed         = 0x79207920ULL;
+    lspec.pairs        = {
+        SyntheticLoraPairSpec{0u, ProjectionKind::AttnQ,    kH,         kQDim,      kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::AttnK,    kH,         kKvDim,     kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::AttnV,    kH,         kKvDim,     kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::AttnGate, kH,         kQDim,      kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::AttnO,    kQDim,      kH,         kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::FfnGate,  kH,         kFfn,       kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::FfnUp,    kH,         kFfn,       kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::FfnDown,  kFfn,       kH,         kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::SsmIn,    kH,         kProjDim,   kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::SsmOut,   kDInner,    kH,         kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{1u, ProjectionKind::MoeUp,    kH,         kSharedFfn, kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{1u, ProjectionKind::MoeDown,  kSharedFfn, kH,         kRank, GgufQuantType::F16, {}, {}},
+        SyntheticLoraPairSpec{0u, ProjectionKind::LmHead,   kH,         kVocab,     kRank, GgufQuantType::F16, {}, {}},
+    };
+    REQUIRE(write_synthetic_lora_gguf("mem/tp2_gpu_lora.gguf", lspec, &fs).ok());
+
+    LoraHook hook_tp1;
+    LoraHook hook_tp2;
+    REQUIRE(hook_tp1.registry().load_from_gguf("mem/tp2_gpu_lora.gguf", "tp", 1.0f, &fs).ok());
+    REQUIRE(hook_tp2.registry().load_from_gguf("mem/tp2_gpu_lora.gguf", "tp", 1.0f, &fs).ok());
+
+    const std::array<int, 1> dev1 = {dev_id};
+    const std::array<int, 2> dev2 = {dev_id, dev_id};
+    REQUIRE(hook_tp1.init_gpu_ranks(dev1, 32u).ok());
+    // Refuses TP=2 without shard plan
+    CHECK(hook_tp2.init_gpu_ranks(dev2, 32u, 0u, nullptr).code == ErrorCode::InvalidArgument);
+    // Succeeds with shard plan
+    REQUIRE(hook_tp2.init_gpu_ranks(dev2, 32u, 0u, &full_plan).ok());
+
+    const std::array<ActiveLoraRef, 1> active = {ActiveLoraRef{"tp", kScale}};
+    REQUIRE(hook_tp1.set_active_adapters(active).ok());
+    REQUIRE(hook_tp2.set_active_adapters(active).ok());
+
+    uint32_t rng = 0x55443322u;
+    auto gen_f16 = [&](uint32_t n) {
+        std::vector<uint16_t> v(n);
+        for (auto& e : v) e = f32_to_f16(rand_f32(rng, 0.7f));
+        return v;
+    };
+    auto slice_cols_f16 = [](const std::vector<uint16_t>& x, uint32_t T, uint32_t full_in, uint32_t c0, uint32_t cnt) {
+        std::vector<uint16_t> out(static_cast<size_t>(T) * cnt);
+        for (uint32_t t = 0u; t < T; ++t) {
+            std::memcpy(out.data() + static_cast<size_t>(t) * cnt,
+                        x.data() + static_cast<size_t>(t) * full_in + c0,
+                        static_cast<size_t>(cnt) * sizeof(uint16_t));
+        }
+        return out;
+    };
+
+    // 6a. Row-parallel GPU TP=2 vs TP=1: AttnO, FfnDown, SsmOut, MoeDown
+    auto verify_row_parallel_gpu = [&](uint32_t layer, ProjectionKind pk, uint32_t full_in, uint32_t half_in) {
+        const auto h_x  = gen_f16(kT * full_in);
+        const auto h_x0 = slice_cols_f16(h_x, kT, full_in, 0u, half_in);
+        const auto h_x1 = slice_cols_f16(h_x, kT, full_in, half_in, full_in - half_in);
+
+        auto d_x  = upload_vec(dev_id, h_x);
+        auto d_x0 = upload_vec(dev_id, h_x0);
+        auto d_x1 = upload_vec(dev_id, h_x1);
+
+        const std::vector<float> zeros(kT * kH, 0.0f);
+        auto d_y1 = upload_vec(dev_id, zeros);
+        auto d_p0 = upload_vec(dev_id, zeros);
+        auto d_p1 = upload_vec(dev_id, zeros);
+
+        {
+            HotLoopGuard guard;
+            REQUIRE(hook_tp1.apply_delta(stream, 0u, layer, pk, d_x.data(), d_y1.data(), true, kT, full_in, kH, 0u).ok());
+            REQUIRE(hook_tp2.apply_delta(stream, 0u, layer, pk, d_x0.data(), d_p0.data(), true, kT, half_in, kH, 0u).ok());
+            REQUIRE(hook_tp2.apply_delta(stream, 1u, layer, pk, d_x1.data(), d_p1.data(), true, kT, full_in - half_in, kH, 0u).ok());
+            REQUIRE(stream.synchronize().ok());
+            CHECK(guard.violation_count() == 0u);
+        }
+
+        const auto h_y1 = download_vec<float>(d_y1, kT * kH);
+        const auto h_p0 = download_vec<float>(d_p0, kT * kH);
+        const auto h_p1 = download_vec<float>(d_p1, kT * kH);
+        std::vector<float> h_tp2(kT * kH);
+        for (size_t i = 0u; i < h_tp2.size(); ++i) h_tp2[i] = h_p0[i] + h_p1[i];
+        const float err = max_abs_diff_f32(h_y1, h_tp2);
+        CHECK_MESSAGE(err <= 1e-3f, "GPU row-parallel TP=2 vs TP=1 " << projection_kind_name(pk) << " err=" << err);
+    };
+
+    verify_row_parallel_gpu(0u, ProjectionKind::AttnO,   kQDim,      kQDim / 2u);
+    verify_row_parallel_gpu(0u, ProjectionKind::FfnDown, kFfn,       kFfn / 2u);
+    verify_row_parallel_gpu(0u, ProjectionKind::SsmOut,  kDInner,    kDInner / 2u);
+    verify_row_parallel_gpu(1u, ProjectionKind::MoeDown, kSharedFfn, kSharedFfn / 2u);
+
+    // 6b. Gathered 5-span SsmIn GPU TP=2 vs TP=1 + HIP Graph bit-identity
+    {
+        const auto h_x = gen_f16(kT * kH);
+        auto d_x = upload_vec(dev_id, h_x);
+
+        const std::vector<float> z_full(kT * kProjDim, 0.0f);
+        const std::vector<float> z_r0(kT * mshards[0].proj_dim_local, 0.0f);
+        const std::vector<float> z_r1(kT * mshards[1].proj_dim_local, 0.0f);
+        auto d_y1   = upload_vec(dev_id, z_full);
+        auto d_y2_0 = upload_vec(dev_id, z_r0);
+        auto d_y2_1 = upload_vec(dev_id, z_r1);
+
+        {
+            HotLoopGuard guard;
+            REQUIRE(hook_tp1.apply_delta(stream, 0u, 0u, ProjectionKind::SsmIn, d_x.data(), d_y1.data(), true, kT, kH, kProjDim, 0u).ok());
+            REQUIRE(hook_tp2.apply_delta(stream, 0u, 0u, ProjectionKind::SsmIn, d_x.data(), d_y2_0.data(), true, kT, kH, mshards[0].proj_dim_local, 0u).ok());
+            REQUIRE(hook_tp2.apply_delta(stream, 1u, 0u, ProjectionKind::SsmIn, d_x.data(), d_y2_1.data(), true, kT, kH, mshards[1].proj_dim_local, 0u).ok());
+            REQUIRE(stream.synchronize().ok());
+            CHECK(guard.violation_count() == 0u);
+        }
+
+        const auto h_y1   = download_vec<float>(d_y1, kT * kProjDim);
+        const auto h_y2_0 = download_vec<float>(d_y2_0, kT * mshards[0].proj_dim_local);
+        const auto h_y2_1 = download_vec<float>(d_y2_1, kT * mshards[1].proj_dim_local);
+
+        std::vector<float> h_scat(kT * kProjDim, -999.0f);
+        auto scatter = [&](const std::vector<float>& yr, uint32_t ldim, const std::vector<LoraIndexSpan>& spans) {
+            for (uint32_t t = 0u; t < kT; ++t) {
+                uint32_t off = 0u;
+                for (const auto& sp : spans) {
+                    for (uint32_t k = 0u; k < sp.count; ++k) {
+                        h_scat[t * kProjDim + sp.start + k] = yr[t * ldim + off + k];
+                    }
+                    off += sp.count;
+                }
+            }
+        };
+        scatter(h_y2_0, mshards[0].proj_dim_local, spans0_res.value());
+        scatter(h_y2_1, mshards[1].proj_dim_local, spans1_res.value());
+        const float err = max_abs_diff_f32(h_y1, h_scat);
+        CHECK_MESSAGE(err <= 1e-3f, "GPU gathered SsmIn TP=2 vs TP=1 err=" << err);
+
+        // HIP Graph replay bit-identity for TP=2 SsmIn rank 0
+        auto d_graph = upload_vec(dev_id, z_r0);
+        GraphCache gc;
+        const GraphKey gk{0xC155u, kT, 0u};
+        REQUIRE(gc.execute_or_capture(gk, stream, [&](HipStream& s) {
+            return hook_tp2.apply_delta(s, 0u, 0u, ProjectionKind::SsmIn, d_x.data(), d_graph.data(), true, kT, kH, mshards[0].proj_dim_local, 0u);
+        }).ok());
+        REQUIRE(stream.synchronize().ok());
+        const auto h_g = download_vec<float>(d_graph, kT * mshards[0].proj_dim_local);
+        CHECK(std::memcmp(h_y2_0.data(), h_g.data(), h_y2_0.size() * sizeof(float)) == 0);
+    }
+
+    // 6c. Contiguous col-parallel GPU TP=2 vs TP=1: AttnQ/K/V/Gate, FfnGate/Up, MoeUp, LmHead
+    auto verify_col_parallel_gpu = [&](uint32_t layer, ProjectionKind pk, uint32_t full_out, uint32_t half_out) {
+        const auto h_x = gen_f16(kT * kH);
+        auto d_x = upload_vec(dev_id, h_x);
+        const std::vector<float> z_full(kT * full_out, 0.0f);
+        const std::vector<float> z_half(kT * half_out, 0.0f);
+        auto d_y1   = upload_vec(dev_id, z_full);
+        auto d_y2_0 = upload_vec(dev_id, z_half);
+        auto d_y2_1 = upload_vec(dev_id, z_half);
+
+        REQUIRE(hook_tp1.apply_delta(stream, 0u, layer, pk, d_x.data(), d_y1.data(), true, kT, kH, full_out, 0u).ok());
+        REQUIRE(hook_tp2.apply_delta(stream, 0u, layer, pk, d_x.data(), d_y2_0.data(), true, kT, kH, half_out, 0u).ok());
+        REQUIRE(hook_tp2.apply_delta(stream, 1u, layer, pk, d_x.data(), d_y2_1.data(), true, kT, kH, half_out, half_out).ok());
+        REQUIRE(stream.synchronize().ok());
+
+        const auto h_y1   = download_vec<float>(d_y1, kT * full_out);
+        const auto h_y2_0 = download_vec<float>(d_y2_0, kT * half_out);
+        const auto h_y2_1 = download_vec<float>(d_y2_1, kT * half_out);
+        std::vector<float> h_cat(kT * full_out);
+        for (uint32_t t = 0u; t < kT; ++t) {
+            std::memcpy(h_cat.data() + t * full_out, h_y2_0.data() + t * half_out, half_out * sizeof(float));
+            std::memcpy(h_cat.data() + t * full_out + half_out, h_y2_1.data() + t * half_out, half_out * sizeof(float));
+        }
+        const float err = max_abs_diff_f32(h_y1, h_cat);
+        CHECK_MESSAGE(err <= 1e-3f, "GPU col-parallel TP=2 vs TP=1 " << projection_kind_name(pk) << " err=" << err);
+    };
+
+    verify_col_parallel_gpu(0u, ProjectionKind::AttnQ,    kQDim,      kQDim / 2u);
+    verify_col_parallel_gpu(0u, ProjectionKind::AttnK,    kKvDim,     kKvDim / 2u);
+    verify_col_parallel_gpu(0u, ProjectionKind::AttnV,    kKvDim,     kKvDim / 2u);
+    verify_col_parallel_gpu(0u, ProjectionKind::AttnGate, kQDim,      kQDim / 2u);
+    verify_col_parallel_gpu(0u, ProjectionKind::FfnGate,  kFfn,       kFfn / 2u);
+    verify_col_parallel_gpu(0u, ProjectionKind::FfnUp,    kFfn,       kFfn / 2u);
+    verify_col_parallel_gpu(1u, ProjectionKind::MoeUp,    kSharedFfn, kSharedFfn / 2u);
+    verify_col_parallel_gpu(0u, ProjectionKind::LmHead,   kVocab,     kVocab / 2u);
+
+    // 6d. End-to-end TP=2 DenseFfnBlock with FfnGate + FfnUp + FfnDown LoRA vs TP=1 DenseFfnBlock!
+    {
+        auto gen_mat = [&](uint32_t rows, uint32_t cols) {
+            std::vector<float> m(static_cast<size_t>(rows) * cols);
+            for (auto& v : m) v = rand_f32(rng, 0.15f);
+            return m;
+        };
+        const auto wg = gen_mat(kFfn, kH);
+        const auto wu = gen_mat(kFfn, kH);
+        const auto wd = gen_mat(kH, kFfn);
+
+        auto slice_rows = [](const std::vector<float>& m, uint32_t r0, uint32_t cnt, uint32_t cols) {
+            return std::vector<float>(m.begin() + static_cast<std::ptrdiff_t>(r0 * cols),
+                                      m.begin() + static_cast<std::ptrdiff_t>((r0 + cnt) * cols));
+        };
+        auto slice_cols_f32 = [](const std::vector<float>& m, uint32_t rows, uint32_t full_c, uint32_t c0, uint32_t cnt) {
+            std::vector<float> out(static_cast<size_t>(rows) * cnt);
+            for (uint32_t r = 0u; r < rows; ++r) {
+                std::memcpy(out.data() + static_cast<size_t>(r) * cnt,
+                            m.data() + static_cast<size_t>(r) * full_c + c0,
+                            static_cast<size_t>(cnt) * sizeof(float));
+            }
+            return out;
+        };
+
+        const uint32_t half_f = kFfn / 2u;
+        auto mg_full = make_f16_weight(dev_id, kFfn, kH, wg);
+        auto mu_full = make_f16_weight(dev_id, kFfn, kH, wu);
+        auto md_full = make_f16_weight(dev_id, kH, kFfn, wd);
+
+        auto mg_r0 = make_f16_weight(dev_id, half_f, kH, slice_rows(wg, 0u, half_f, kH));
+        auto mu_r0 = make_f16_weight(dev_id, half_f, kH, slice_rows(wu, 0u, half_f, kH));
+        auto md_r0 = make_f16_weight(dev_id, kH, half_f, slice_cols_f32(wd, kH, kFfn, 0u, half_f));
+
+        auto mg_r1 = make_f16_weight(dev_id, half_f, kH, slice_rows(wg, half_f, half_f, kH));
+        auto mu_r1 = make_f16_weight(dev_id, half_f, kH, slice_rows(wu, half_f, half_f, kH));
+        auto md_r1 = make_f16_weight(dev_id, kH, half_f, slice_cols_f32(wd, kH, kFfn, half_f, half_f));
+
+        DenseFfnBlock b_tp1(DenseFfnConfig{0u, 0u, kH, kFfn, 0u}, DenseFfnWeights{mg_full.tensor, mu_full.tensor, md_full.tensor});
+        DenseFfnBlock b_r0(DenseFfnConfig{0u, 0u, kH, half_f, 0u}, DenseFfnWeights{mg_r0.tensor, mu_r0.tensor, md_r0.tensor});
+        DenseFfnBlock b_r1(DenseFfnConfig{0u, 1u, kH, half_f, half_f}, DenseFfnWeights{mg_r1.tensor, mu_r1.tensor, md_r1.tensor});
+        REQUIRE(b_tp1.validate().ok());
+        REQUIRE(b_r0.validate().ok());
+        REQUIRE(b_r1.validate().ok());
+
+        const auto h_x = gen_f16(kT * kH);
+        auto d_x       = upload_vec(dev_id, h_x);
+        const size_t sb = std::max<size_t>(b_tp1.required_gemm_scratch_bytes(kT), 256u);
+        auto d_scr  = HipDeviceBuffer::allocate(sb, dev_id);
+        auto d_hid  = HipDeviceBuffer::allocate(kT * kFfn * sizeof(uint16_t), dev_id);
+        auto d_y1   = HipDeviceBuffer::allocate(kT * kH * sizeof(float), dev_id);
+        auto d_p0   = HipDeviceBuffer::allocate(kT * kH * sizeof(float), dev_id);
+        auto d_p1   = HipDeviceBuffer::allocate(kT * kH * sizeof(float), dev_id);
+        REQUIRE(d_scr.ok()); REQUIRE(d_hid.ok()); REQUIRE(d_y1.ok()); REQUIRE(d_p0.ok()); REQUIRE(d_p1.ok());
+
+        {
+            HotLoopGuard guard;
+            REQUIRE(b_tp1.forward_local(stream, d_x.data(), d_hid.value().data(), static_cast<float*>(d_y1.value().data()), kT, d_scr.value().data(), sb, &hook_tp1).ok());
+            REQUIRE(b_r0.forward_local(stream, d_x.data(), d_hid.value().data(), static_cast<float*>(d_p0.value().data()), kT, d_scr.value().data(), sb, &hook_tp2).ok());
+            REQUIRE(b_r1.forward_local(stream, d_x.data(), d_hid.value().data(), static_cast<float*>(d_p1.value().data()), kT, d_scr.value().data(), sb, &hook_tp2).ok());
+            REQUIRE(stream.synchronize().ok());
+            CHECK(guard.violation_count() == 0u);
+        }
+
+        const auto h_y1 = download_vec<float>(d_y1.value(), kT * kH);
+        const auto h_p0 = download_vec<float>(d_p0.value(), kT * kH);
+        const auto h_p1 = download_vec<float>(d_p1.value(), kT * kH);
+        std::vector<float> h_tp2(kT * kH);
+        for (size_t i = 0u; i < h_tp2.size(); ++i) h_tp2[i] = h_p0[i] + h_p1[i];
+        const float err = max_abs_diff_f32(h_y1, h_tp2);
+        CHECK_MESSAGE(err <= 2e-3f, "GPU TP=2 DenseFfnBlock (FfnGate+Up+Down LoRA) vs TP=1 err=" << err);
+        CHECK(cosine_similarity(h_y1, h_tp2) >= 0.9999);
     }
 }

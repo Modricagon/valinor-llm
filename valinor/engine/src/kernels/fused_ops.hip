@@ -2945,9 +2945,51 @@ core::Status hip_launch_loop_iter_condition(
 }
 
 namespace {
+__launch_bounds__(256)
+__global__ void k_swiglu_mul_f16(
+    uint16_t* __restrict__ gate_inout_f16,
+    const uint16_t* __restrict__ up_f16,
+    uint64_t count) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * 256ull;
+    for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * 256ull + threadIdx.x;
+         idx < count;
+         idx += stride) {
+        const float g      = kv_u16_f16_to_f32(gate_inout_f16[idx]);
+        const float u      = kv_u16_f16_to_f32(up_f16[idx]);
+        const float silu_g = g / (1.0f + expf(-g));
+        gate_inout_f16[idx] = kv_f32_to_u16_f16(silu_g * u);
+    }
+}
+
 __launch_bounds__(32)
 __global__ void k_fused_ops_preload_nop() {}
 } // namespace
+
+core::Status hip_launch_swiglu_mul_f16(
+    const runtime::HipStream& stream,
+    void* gate_inout_f16,
+    const void* up_f16,
+    uint64_t count) {
+    if (count == 0u) {
+        return core::Status::Ok();
+    }
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const uint64_t blocks = (count + 255ull) >> 8u;
+    const uint32_t grid_x = static_cast<uint32_t>((blocks > 65535ull) ? 65535ull : blocks);
+    hipLaunchKernelGGL(
+        k_swiglu_mul_f16,
+        dim3(grid_x, 1u, 1u),
+        dim3(256u, 1u, 1u),
+        0,
+        stream.native_handle(),
+        static_cast<uint16_t*>(gate_inout_f16),
+        static_cast<const uint16_t*>(up_f16),
+        count);
+    return check_hip_launch("k_swiglu_mul_f16");
+}
 
 core::Status hip_preload_fused_ops_module(const runtime::HipStream& stream) {
     auto guard = runtime::HipDeviceGuard::make(stream.device_id());

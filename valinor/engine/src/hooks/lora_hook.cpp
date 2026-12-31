@@ -910,6 +910,249 @@ core::Status write_synthetic_lora_gguf(
 }
 
 // ---------------------------------------------------------------------------
+// M8: Architecture Validation & C1: TP LoRA Weight Sharding Helpers (Zone 1)
+// ---------------------------------------------------------------------------
+core::Status validate_lora_adapter_arch(
+    const LoraAdapterSpec& spec,
+    std::string_view model_arch) {
+    if (model_arch.empty() || spec.architecture.empty()) {
+        return core::Status::Ok();
+    }
+    if (to_lower_ascii_lora(spec.architecture) != to_lower_ascii_lora(model_arch)) {
+        (void)core::log_diag_error(
+            "engine",
+            "lora",
+            "LoRA adapter architecture mismatch",
+            "code=arch_mismatch adapter_id=" + spec.id +
+                " adapter_arch=" + spec.architecture +
+                " model_arch=" + std::string(model_arch) +
+                " path=" + spec.path.string(),
+            "Load a LoRA adapter trained for '" + std::string(model_arch) +
+                "' or remove --lora " + spec.id + ".");
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoRA adapter '" + spec.id + "' architecture '" + spec.architecture +
+                "' does not match loaded model architecture '" + std::string(model_arch) +
+                "' (arch_mismatch)");
+    }
+    return core::Status::Ok();
+}
+
+bool projection_requires_tp_shard_plan(ProjectionKind proj) noexcept {
+    switch (proj) {
+        case ProjectionKind::AttnO:
+        case ProjectionKind::FfnDown:
+        case ProjectionKind::SsmIn:
+        case ProjectionKind::SsmOut:
+        case ProjectionKind::MoeDown:
+            return true;
+        case ProjectionKind::AttnQ:
+        case ProjectionKind::AttnK:
+        case ProjectionKind::AttnV:
+        case ProjectionKind::AttnGate:
+        case ProjectionKind::FfnGate:
+        case ProjectionKind::FfnUp:
+        case ProjectionKind::LmHead:
+        case ProjectionKind::MoeUp:
+        case ProjectionKind::TokenEmbd:
+            return false;
+    }
+    return false;
+}
+
+core::Result<LoraTensorPairShardHost> slice_lora_pair_for_rank(
+    const LoraTensorPairHost& pair,
+    const LoraRankShardPlan* rank_plan,
+    uint32_t world_size) {
+    if (pair.rank == 0u || pair.rank > kMaxLoraRank) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "slice_lora_pair_for_rank: invalid rank " + std::to_string(pair.rank));
+    }
+    const size_t expected_a = static_cast<size_t>(pair.rank) * pair.in_dim;
+    const size_t expected_b = static_cast<size_t>(pair.out_dim) * pair.rank;
+    if (pair.a_f16.size() != expected_a || pair.b_f16.size() != expected_b) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "slice_lora_pair_for_rank: host matrix buffer size mismatch at layer " +
+                std::to_string(pair.layer_idx) + " (" + std::string(projection_kind_name(pair.proj)) + ")");
+    }
+
+    LoraTensorPairShardHost out{};
+    out.layer_idx = pair.layer_idx;
+    out.proj      = pair.proj;
+    out.rank      = pair.rank;
+
+    // TokenEmbd is always replicated across all TP ranks (full residual [T, hidden_size]).
+    if (pair.proj == ProjectionKind::TokenEmbd) {
+        out.in_dim  = pair.in_dim;
+        out.out_dim = pair.out_dim;
+        out.a_f16   = pair.a_f16;
+        out.b_f16   = pair.b_f16;
+        return out;
+    }
+
+    const LoraProjectionShard* sp =
+        (rank_plan != nullptr) ? rank_plan->find(pair.layer_idx, pair.proj) : nullptr;
+    if (sp == nullptr) {
+        if (world_size > 1u && projection_requires_tp_shard_plan(pair.proj)) {
+            (void)core::log_diag_error(
+                "engine",
+                "lora",
+                "Missing TP shard descriptor for multi-GPU LoRA projection",
+                "layer=" + std::to_string(pair.layer_idx) +
+                    " proj=" + std::string(projection_kind_name(pair.proj)) +
+                    " world_size=" + std::to_string(world_size) +
+                    " has_rank_plan=" + std::string(rank_plan != nullptr ? "true" : "false"),
+                "Supply runner->build_lora_tp_shard_plan() to LoraHook::init_gpu_ranks() after runner->load().");
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "slice_lora_pair_for_rank: projection '" + std::string(projection_kind_name(pair.proj)) +
+                    "' at layer " + std::to_string(pair.layer_idx) +
+                    " requires a TP shard plan when world_size > 1");
+        }
+        out.in_dim  = pair.in_dim;
+        out.out_dim = pair.out_dim;
+        out.a_f16   = pair.a_f16;
+        out.b_f16   = pair.b_f16;
+        return out;
+    }
+
+    // Slice A columns [a_col_start, a_col_start + a_col_count) for row-parallel projections.
+    if (sp->a_col_sharded) {
+        if (static_cast<uint64_t>(sp->a_col_start) + sp->a_col_count > pair.in_dim) {
+            (void)core::log_diag_error(
+                "engine",
+                "lora",
+                "LoRA TP A-column shard exceeds adapter input dimension",
+                "layer=" + std::to_string(pair.layer_idx) +
+                    " proj=" + std::string(projection_kind_name(pair.proj)) +
+                    " a_col_start=" + std::to_string(sp->a_col_start) +
+                    " a_col_count=" + std::to_string(sp->a_col_count) +
+                    " adapter_in_dim=" + std::to_string(pair.in_dim),
+                "Verify the LoRA adapter dimensions match the loaded model.");
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "slice_lora_pair_for_rank: A-column slice out of bounds at layer " +
+                    std::to_string(pair.layer_idx) + " (" + std::string(projection_kind_name(pair.proj)) + ")");
+        }
+        out.in_dim = sp->a_col_count;
+        out.a_f16.resize(static_cast<size_t>(pair.rank) * sp->a_col_count);
+        if (sp->a_col_count > 0u) {
+            for (uint32_t r = 0u; r < pair.rank; ++r) {
+                std::memcpy(
+                    out.a_f16.data() + static_cast<size_t>(r) * sp->a_col_count,
+                    pair.a_f16.data() + static_cast<size_t>(r) * pair.in_dim + sp->a_col_start,
+                    static_cast<size_t>(sp->a_col_count) * sizeof(uint16_t));
+            }
+        }
+    } else {
+        out.in_dim = pair.in_dim;
+        out.a_f16  = pair.a_f16;
+    }
+
+    // Slice or gather B rows for column-parallel projections (contiguous or multi-span SsmIn).
+    if (sp->b_row_sharded) {
+        uint64_t total_rows = 0u;
+        for (const auto& span : sp->b_row_spans) {
+            if (static_cast<uint64_t>(span.start) + span.count > pair.out_dim) {
+                (void)core::log_diag_error(
+                    "engine",
+                    "lora",
+                    "LoRA TP B-row shard exceeds adapter output dimension",
+                    "layer=" + std::to_string(pair.layer_idx) +
+                        " proj=" + std::string(projection_kind_name(pair.proj)) +
+                        " span_start=" + std::to_string(span.start) +
+                        " span_count=" + std::to_string(span.count) +
+                        " adapter_out_dim=" + std::to_string(pair.out_dim),
+                    "Verify the LoRA adapter dimensions match the loaded model.");
+                return core::Status::Error(
+                    core::ErrorCode::InvalidArgument,
+                    "slice_lora_pair_for_rank: B-row slice out of bounds at layer " +
+                        std::to_string(pair.layer_idx) + " (" + std::string(projection_kind_name(pair.proj)) + ")");
+            }
+            total_rows += span.count;
+        }
+        out.out_dim = static_cast<uint32_t>(total_rows);
+        out.b_f16.resize(static_cast<size_t>(total_rows) * pair.rank);
+        size_t dst_row = 0u;
+        for (const auto& span : sp->b_row_spans) {
+            if (span.count == 0u) {
+                continue;
+            }
+            std::memcpy(
+                out.b_f16.data() + dst_row * pair.rank,
+                pair.b_f16.data() + static_cast<size_t>(span.start) * pair.rank,
+                static_cast<size_t>(span.count) * pair.rank * sizeof(uint16_t));
+            dst_row += span.count;
+        }
+        out.b_is_presliced        = true;
+        out.b_is_gathered         = sp->b_is_gathered || (sp->b_row_spans.size() > 1u);
+        out.expected_out_row_base = (!out.b_is_gathered && sp->b_row_spans.size() == 1u)
+                                        ? sp->b_row_spans[0].start
+                                        : 0u;
+    } else {
+        out.out_dim               = pair.out_dim;
+        out.b_f16                 = pair.b_f16;
+        out.b_is_presliced        = false;
+        out.b_is_gathered         = false;
+        out.expected_out_row_base = 0u;
+    }
+
+    return out;
+}
+
+core::Result<uint32_t> resolve_lora_apply_b_row_offset(
+    uint32_t pair_in_dim,
+    uint32_t pair_out_dim,
+    uint32_t expected_out_row_base,
+    bool b_is_gathered,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t out_row_offset,
+    std::string_view adapter_id,
+    uint32_t layer_idx,
+    ProjectionKind proj) {
+    if (pair_in_dim != in_dim) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraHook::apply_delta: input shape mismatch on adapter '" + std::string(adapter_id) +
+                "' layer " + std::to_string(layer_idx) + " (" + std::string(projection_kind_name(proj)) +
+                "): expected in=" + std::to_string(pair_in_dim) + ", got in=" + std::to_string(in_dim));
+    }
+    if (b_is_gathered) {
+        if (out_row_offset != 0u || out_dim != pair_out_dim) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "LoraHook::apply_delta: gathered output shape mismatch on adapter '" + std::string(adapter_id) +
+                    "' layer " + std::to_string(layer_idx) + " (" + std::string(projection_kind_name(proj)) +
+                    "): expected out_row_offset=0 out=" + std::to_string(pair_out_dim) +
+                    ", got out_row_offset=" + std::to_string(out_row_offset) +
+                    " out=" + std::to_string(out_dim));
+        }
+        return uint32_t{0u};
+    }
+    if (out_row_offset < expected_out_row_base) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraHook::apply_delta: out_row_offset below sharded base on adapter '" + std::string(adapter_id) +
+                "' layer " + std::to_string(layer_idx) + " (" + std::string(projection_kind_name(proj)) +
+                "): base=" + std::to_string(expected_out_row_base) +
+                ", got out_row_offset=" + std::to_string(out_row_offset));
+    }
+    const uint32_t local_off = out_row_offset - expected_out_row_base;
+    if (static_cast<uint64_t>(local_off) + out_dim > pair_out_dim) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraHook::apply_delta: output shape mismatch on adapter '" + std::string(adapter_id) +
+                "' layer " + std::to_string(layer_idx) + " (" + std::string(projection_kind_name(proj)) +
+                "): local_off+out=" + std::to_string(static_cast<uint64_t>(local_off) + out_dim) +
+                " exceeds local adapter_out=" + std::to_string(pair_out_dim));
+    }
+    return local_off;
+}
+
+// ---------------------------------------------------------------------------
 // LoraRegistry
 // ---------------------------------------------------------------------------
 core::Status LoraRegistry::register_adapter(LoraAdapterWeights adapter) {
@@ -935,10 +1178,16 @@ core::Status LoraRegistry::load_from_gguf(
     const std::filesystem::path& path,
     std::string adapter_id,
     float default_scale,
-    const core::IFileSystem* fs) {
+    const core::IFileSystem* fs,
+    std::string_view expected_model_arch) {
     auto loaded = load_lora_adapter_host(path, std::move(adapter_id), default_scale, fs);
     if (!loaded.ok()) {
         return loaded.status();
+    }
+    if (!expected_model_arch.empty()) {
+        if (auto st = validate_lora_adapter_arch(loaded.value().spec, expected_model_arch); !st.ok()) {
+            return st;
+        }
     }
     return register_adapter(std::move(loaded.value()));
 }
@@ -983,6 +1232,21 @@ uint32_t LoraRegistry::max_rank() const noexcept {
         m = std::max(m, v.spec.max_rank);
     }
     return m;
+}
+
+core::Status LoraRegistry::validate_against_model_arch(std::string_view model_arch) const {
+    if (model_arch.empty()) {
+        return core::Status::Ok();
+    }
+    const auto ids = list_ids();
+    for (const auto& id : ids) {
+        if (const auto* adp = find(id); adp != nullptr) {
+            if (auto st = validate_lora_adapter_arch(adp->spec, model_arch); !st.ok()) {
+                return st;
+            }
+        }
+    }
+    return core::Status::Ok();
 }
 
 core::Status LoraRegistry::validate_active_adapters(std::span<const ActiveLoraRef> active) const {
@@ -1198,6 +1462,104 @@ core::Status lora_reference_cpu(
     return core::Status::Ok();
 }
 
+core::Status lora_sharded_reference_cpu(
+    const LoraRegistry& registry,
+    std::span<const ActiveLoraRef> active,
+    const LoraRankShardPlan* rank_plan,
+    uint32_t world_size,
+    uint32_t layer_idx,
+    ProjectionKind proj,
+    std::span<const uint16_t> input_f16,
+    std::span<float> output_f32,
+    std::span<uint16_t> output_f16,
+    uint32_t T,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t out_row_offset) {
+    if (auto st = registry.validate_active_adapters(active); !st.ok()) {
+        return st;
+    }
+    if (active.empty() || T == 0u || out_dim == 0u || in_dim == 0u) {
+        return core::Status::Ok();
+    }
+    const size_t need_in  = static_cast<size_t>(T) * in_dim;
+    const size_t need_out = static_cast<size_t>(T) * out_dim;
+    if (input_f16.size() < need_in) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "lora_sharded_reference_cpu: input_f16 too small");
+    }
+    if (!output_f32.empty() && output_f32.size() < need_out) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "lora_sharded_reference_cpu: output_f32 too small");
+    }
+    if (!output_f16.empty() && output_f16.size() < need_out) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "lora_sharded_reference_cpu: output_f16 too small");
+    }
+
+    for (const auto& ref : active) {
+        const auto* adapter = registry.find(ref.adapter_id);
+        const auto* pair    = adapter->find(layer_idx, proj);
+        if (pair == nullptr) {
+            continue;
+        }
+        const float  req_scale = ref.use_default_scale ? adapter->spec.default_scale : ref.scale;
+        const double eff_scale = static_cast<double>(adapter->effective_scale(pair->rank, req_scale));
+        if (eff_scale == 0.0) {
+            continue;
+        }
+        auto sh_res = slice_lora_pair_for_rank(*pair, rank_plan, world_size);
+        if (!sh_res.ok()) {
+            return sh_res.status();
+        }
+        const auto& sh = sh_res.value();
+        if (sh.in_dim == 0u || sh.out_dim == 0u) {
+            continue;
+        }
+        auto off_res = resolve_lora_apply_b_row_offset(
+            sh.in_dim, sh.out_dim, sh.expected_out_row_base, sh.b_is_gathered,
+            in_dim, out_dim, out_row_offset, ref.adapter_id, layer_idx, proj);
+        if (!off_res.ok()) {
+            return off_res.status();
+        }
+        const uint32_t local_b_off = off_res.value();
+
+        std::vector<double> mid(static_cast<size_t>(T) * sh.rank, 0.0);
+        for (uint32_t t = 0u; t < T; ++t) {
+            const uint16_t* x_row = input_f16.data() + static_cast<size_t>(t) * in_dim;
+            for (uint32_t r = 0u; r < sh.rank; ++r) {
+                const uint16_t* a_row = sh.a_f16.data() + static_cast<size_t>(r) * in_dim;
+                double acc = 0.0;
+                for (uint32_t k = 0u; k < in_dim; ++k) {
+                    acc += static_cast<double>(kernels::f16_to_f32(x_row[k])) *
+                           static_cast<double>(kernels::f16_to_f32(a_row[k]));
+                }
+                mid[static_cast<size_t>(t) * sh.rank + r] = acc;
+            }
+        }
+
+        for (uint32_t t = 0u; t < T; ++t) {
+            const double* m_row = mid.data() + static_cast<size_t>(t) * sh.rank;
+            for (uint32_t o = 0u; o < out_dim; ++o) {
+                const uint16_t* b_row =
+                    sh.b_f16.data() + static_cast<size_t>(local_b_off + o) * sh.rank;
+                double acc = 0.0;
+                for (uint32_t r = 0u; r < sh.rank; ++r) {
+                    acc += m_row[r] * static_cast<double>(kernels::f16_to_f32(b_row[r]));
+                }
+                const double delta = acc * eff_scale;
+                const size_t idx   = static_cast<size_t>(t) * out_dim + o;
+                if (!output_f32.empty()) {
+                    output_f32[idx] = static_cast<float>(static_cast<double>(output_f32[idx]) + delta);
+                }
+                if (!output_f16.empty()) {
+                    const double cur = static_cast<double>(kernels::f16_to_f32(output_f16[idx]));
+                    output_f16[idx]  = kernels::f32_to_f16(static_cast<float>(cur + delta));
+                }
+            }
+        }
+    }
+
+    return core::Status::Ok();
+}
+
 core::Status lora_embedding_reference_cpu(
     const LoraRegistry& registry,
     std::span<const ActiveLoraRef> active,
@@ -1267,31 +1629,51 @@ const LoraTensorPairGpu* LoraAdapterGpu::find(uint32_t layer_idx, ProjectionKind
     return (it == pairs.end()) ? nullptr : &it->second;
 }
 
-core::Status LoraHook::upload_adapter_to_rank(RankGpuState& rs, const LoraAdapterWeights& host) {
+core::Status LoraHook::upload_adapter_to_rank(
+    RankGpuState& rs,
+    const LoraAdapterWeights& host,
+    const LoraRankShardPlan* rank_plan,
+    uint32_t world_size) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     uint64_t total_bytes = 0u;
     struct SlicePlan {
-        LoraKey  key{};
-        uint64_t a_off   = 0u;
-        uint64_t b_off   = 0u;
-        uint32_t in_dim  = 0u;
-        uint32_t out_dim = 0u;
-        uint32_t rank    = 0u;
+        LoraKey                 key{};
+        uint64_t                a_off = 0u;
+        uint64_t                b_off = 0u;
+        LoraTensorPairShardHost sharded{};
     };
     std::vector<SlicePlan> plan;
     plan.reserve(host.pairs.size());
+    uint32_t needed_ffn_up_out = 0u;
 
     for (const auto& [key, p] : host.pairs) {
+        auto sh_res = slice_lora_pair_for_rank(p, rank_plan, world_size);
+        if (!sh_res.ok()) {
+            return sh_res.status();
+        }
+        auto sh = std::move(sh_res.value());
+        if ((key.proj == ProjectionKind::FfnGate || key.proj == ProjectionKind::FfnUp) && sh.out_dim > 0u) {
+            needed_ffn_up_out = std::max(needed_ffn_up_out, sh.out_dim);
+        }
         SlicePlan sp{};
         sp.key     = key;
-        sp.in_dim  = p.in_dim;
-        sp.out_dim = p.out_dim;
-        sp.rank    = p.rank;
         sp.a_off   = total_bytes;
-        total_bytes += align_up_256(static_cast<uint64_t>(p.a_f16.size()) * sizeof(uint16_t));
+        total_bytes += align_up_256(static_cast<uint64_t>(sh.a_f16.size()) * sizeof(uint16_t));
         sp.b_off   = total_bytes;
-        total_bytes += align_up_256(static_cast<uint64_t>(p.b_f16.size()) * sizeof(uint16_t));
-        plan.push_back(sp);
+        total_bytes += align_up_256(static_cast<uint64_t>(sh.b_f16.size()) * sizeof(uint16_t));
+        sp.sharded = std::move(sh);
+        plan.push_back(std::move(sp));
+    }
+
+    if (needed_ffn_up_out > rs.ffn_up_scratch_max_out && max_T_ > 0u) {
+        const size_t ffn_up_bytes = std::max<size_t>(
+            static_cast<size_t>(max_T_) * needed_ffn_up_out * sizeof(uint16_t), 256u);
+        auto fbuf = runtime::HipDeviceBuffer::allocate(ffn_up_bytes, rs.device_id);
+        if (!fbuf.ok()) {
+            return fbuf.status();
+        }
+        rs.ffn_up_scratch_f16     = std::move(fbuf.value());
+        rs.ffn_up_scratch_max_out = needed_ffn_up_out;
     }
 
     auto buf_res = runtime::HipDeviceBuffer::allocate(
@@ -1307,21 +1689,28 @@ core::Status LoraHook::upload_adapter_to_rank(RankGpuState& rs, const LoraAdapte
 
     uint8_t* base = gpu.weight_slab.as<uint8_t>();
     for (const auto& sp : plan) {
-        const auto& p = host.pairs.at(sp.key);
-        const size_t a_bytes = p.a_f16.size() * sizeof(uint16_t);
-        const size_t b_bytes = p.b_f16.size() * sizeof(uint16_t);
-        if (auto st = gpu.weight_slab.copy_from_host(p.a_f16.data(), a_bytes, static_cast<size_t>(sp.a_off)); !st.ok()) {
-            return st;
+        const auto& sh = sp.sharded;
+        const size_t a_bytes = sh.a_f16.size() * sizeof(uint16_t);
+        const size_t b_bytes = sh.b_f16.size() * sizeof(uint16_t);
+        if (a_bytes > 0u) {
+            if (auto st = gpu.weight_slab.copy_from_host(sh.a_f16.data(), a_bytes, static_cast<size_t>(sp.a_off)); !st.ok()) {
+                return st;
+            }
         }
-        if (auto st = gpu.weight_slab.copy_from_host(p.b_f16.data(), b_bytes, static_cast<size_t>(sp.b_off)); !st.ok()) {
-            return st;
+        if (b_bytes > 0u) {
+            if (auto st = gpu.weight_slab.copy_from_host(sh.b_f16.data(), b_bytes, static_cast<size_t>(sp.b_off)); !st.ok()) {
+                return st;
+            }
         }
         LoraTensorPairGpu gp{};
-        gp.in_dim    = sp.in_dim;
-        gp.out_dim   = sp.out_dim;
-        gp.rank      = sp.rank;
-        gp.a_f16_dev = base + sp.a_off;
-        gp.b_f16_dev = base + sp.b_off;
+        gp.in_dim                = sh.in_dim;
+        gp.out_dim               = sh.out_dim;
+        gp.rank                  = sh.rank;
+        gp.a_f16_dev             = (a_bytes > 0u) ? (base + sp.a_off) : nullptr;
+        gp.b_f16_dev             = (b_bytes > 0u) ? (base + sp.b_off) : nullptr;
+        gp.expected_out_row_base = sh.expected_out_row_base;
+        gp.b_is_presliced        = sh.b_is_presliced;
+        gp.b_is_gathered         = sh.b_is_gathered;
         gpu.pairs.emplace(sp.key, gp);
     }
 
@@ -1330,6 +1719,8 @@ core::Status LoraHook::upload_adapter_to_rank(RankGpuState& rs, const LoraAdapte
 #else
     (void)rs;
     (void)host;
+    (void)rank_plan;
+    (void)world_size;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "LoraHook GPU upload requires HIP");
 #endif
 }
@@ -1337,9 +1728,17 @@ core::Status LoraHook::upload_adapter_to_rank(RankGpuState& rs, const LoraAdapte
 core::Status LoraHook::init_gpu_ranks(
     std::span<const int> rank_device_ids,
     uint32_t max_T,
-    uint32_t max_rank_override) {
+    uint32_t max_rank_override,
+    const LoraTpShardPlan* shard_plan) {
     if (rank_device_ids.empty() || max_T == 0u) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "LoraHook::init_gpu_ranks: invalid rank list or max_T");
+    }
+    const uint32_t ws = static_cast<uint32_t>(rank_device_ids.size());
+    if (shard_plan != nullptr && shard_plan->world_size() != ws) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraHook::init_gpu_ranks: shard_plan world_size (" + std::to_string(shard_plan->world_size()) +
+                ") does not match rank_device_ids size (" + std::to_string(ws) + ")");
     }
     const uint32_t eff_max_rank = std::max<uint32_t>(
         std::max<uint32_t>(registry_.max_rank(), max_rank_override), 16u);
@@ -1349,36 +1748,63 @@ core::Status LoraHook::init_gpu_ranks(
             "LoraHook::init_gpu_ranks: max_rank exceeds kMaxLoraRank (256)");
     }
 
+    // Fail-fast TP shard validation across all registered adapters on every rank BEFORE GPU allocation.
+    const auto ids = registry_.list_ids();
+    for (uint32_t r = 0u; r < ws; ++r) {
+        const LoraRankShardPlan* rp = (shard_plan != nullptr) ? &shard_plan->ranks[r] : nullptr;
+        for (const auto& id : ids) {
+            const auto* host = registry_.find(id);
+            if (host == nullptr) {
+                continue;
+            }
+            for (const auto& [key, p] : host->pairs) {
+                (void)key;
+                if (auto st = slice_lora_pair_for_rank(p, rp, ws); !st.ok()) {
+                    return st.status();
+                }
+            }
+        }
+    }
+
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     std::vector<RankGpuState> new_ranks;
     new_ranks.resize(rank_device_ids.size());
     const size_t scratch_bytes =
         std::max<size_t>(static_cast<size_t>(max_T) * eff_max_rank * sizeof(float), 256u);
 
-    const auto ids = registry_.list_ids();
+    const uint32_t prev_max_T = max_T_;
+    max_T_                    = max_T;
     for (size_t r = 0u; r < rank_device_ids.size(); ++r) {
         auto& rs     = new_ranks[r];
         rs.device_id = rank_device_ids[r];
         auto sbuf    = runtime::HipDeviceBuffer::allocate(scratch_bytes, rs.device_id);
         if (!sbuf.ok()) {
+            max_T_ = prev_max_T;
             return sbuf.status();
         }
         rs.scratch_f32 = std::move(sbuf.value());
 
+        const LoraRankShardPlan* rp = (shard_plan != nullptr) ? &shard_plan->ranks[r] : nullptr;
         for (const auto& id : ids) {
             const auto* host = registry_.find(id);
             if (host == nullptr) {
                 continue;
             }
-            if (auto st = upload_adapter_to_rank(rs, *host); !st.ok()) {
+            if (auto st = upload_adapter_to_rank(rs, *host, rp, ws); !st.ok()) {
+                max_T_ = prev_max_T;
                 return st;
             }
         }
     }
 
     rank_states_ = std::move(new_ranks);
-    max_T_       = max_T;
-    max_rank_    = eff_max_rank;
+    if (shard_plan != nullptr) {
+        shard_plan_ = *shard_plan;
+    } else {
+        shard_plan_.reset();
+    }
+    max_T_    = max_T;
+    max_rank_ = eff_max_rank;
     return core::Status::Ok();
 #else
     (void)eff_max_rank;
@@ -1403,12 +1829,49 @@ core::Status LoraHook::upload_adapter_to_gpu(std::string_view adapter_id) {
             core::ErrorCode::InvalidArgument,
             "LoraHook::upload_adapter_to_gpu: adapter max_rank exceeds pre-allocated scratch max_rank");
     }
-    for (auto& rs : rank_states_) {
-        if (auto st = upload_adapter_to_rank(rs, *host); !st.ok()) {
+    const uint32_t ws = static_cast<uint32_t>(rank_states_.size());
+    for (uint32_t r = 0u; r < ws; ++r) {
+        const LoraRankShardPlan* rp =
+            (shard_plan_.has_value() && r < shard_plan_->ranks.size()) ? &shard_plan_->ranks[r] : nullptr;
+        if (auto st = upload_adapter_to_rank(rank_states_[r], *host, rp, ws); !st.ok()) {
             return st;
         }
     }
     return core::Status::Ok();
+}
+
+bool LoraHook::has_active_pair(uint32_t layer_idx, ProjectionKind proj) const noexcept {
+    if (resolved_active_.empty()) {
+        return false;
+    }
+    for (const auto& act : resolved_active_) {
+        if (act.scale <= 0.0f) {
+            continue;
+        }
+        const auto* host = registry_.find(act.adapter_id);
+        if (host != nullptr && host->find(layer_idx, proj) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void* LoraHook::ffn_up_scratch_f16(
+    uint32_t rank,
+    uint32_t T,
+    uint32_t ffn_local_size) const noexcept {
+    if (rank >= rank_states_.size() || T == 0u || T > max_T_ || ffn_local_size == 0u) {
+        return nullptr;
+    }
+    const auto& rs = rank_states_[rank];
+    if (!rs.ffn_up_scratch_f16.valid()) {
+        return nullptr;
+    }
+    const uint64_t need_bytes = static_cast<uint64_t>(T) * ffn_local_size * sizeof(uint16_t);
+    if (need_bytes > rs.ffn_up_scratch_f16.size_bytes()) {
+        return nullptr;
+    }
+    return rs.ffn_up_scratch_f16.data();
 }
 
 core::Status LoraHook::set_active_adapters(std::span<const ActiveLoraRef> active) {
@@ -1454,7 +1917,7 @@ core::Status LoraHook::apply_delta(
     uint32_t out_dim,
     uint32_t out_row_offset) {
     // Immediate zero-cost no-op when no active adapters are bound.
-    if (resolved_active_.empty() || T == 0u || out_dim == 0u) {
+    if (resolved_active_.empty() || T == 0u || out_dim == 0u || in_dim == 0u) {
         return core::Status::Ok();
     }
     if (input_f16 == nullptr || output_buf == nullptr) {
@@ -1491,15 +1954,16 @@ core::Status LoraHook::apply_delta(
         if (eff_scale == 0.0f) {
             continue;
         }
-        if (pair->in_dim != in_dim || static_cast<uint64_t>(out_row_offset) + out_dim > pair->out_dim) {
-            return core::Status::Error(
-                core::ErrorCode::InvalidArgument,
-                "LoraHook::apply_delta: shape mismatch on adapter '" + act.adapter_id + "' layer " +
-                    std::to_string(layer_idx) + " (" + std::string(projection_kind_name(proj)) +
-                    "): expected in=" + std::to_string(pair->in_dim) + " out>=" +
-                    std::to_string(out_row_offset + out_dim) + ", got in=" + std::to_string(in_dim) +
-                    " adapter_out=" + std::to_string(pair->out_dim));
+        if (pair->in_dim == 0u || pair->out_dim == 0u) {
+            continue;
         }
+        auto off_res = resolve_lora_apply_b_row_offset(
+            pair->in_dim, pair->out_dim, pair->expected_out_row_base, pair->b_is_gathered,
+            in_dim, out_dim, out_row_offset, act.adapter_id, layer_idx, proj);
+        if (!off_res.ok()) {
+            return off_res.status();
+        }
+        const uint32_t local_b_off = off_res.value();
         if (pair->rank > max_rank_) {
             return core::Status::Error(
                 core::ErrorCode::InvalidArgument,
@@ -1525,7 +1989,7 @@ core::Status LoraHook::apply_delta(
         pb.T              = T;
         pb.rank           = pair->rank;
         pb.out_dim        = out_dim;
-        pb.out_row_offset = out_row_offset;
+        pb.out_row_offset = local_b_off;
         pb.eff_scale      = eff_scale;
         if (auto st = detail::hip_launch_lora_proj_b_add(stream, pb); !st.ok()) {
             return st;

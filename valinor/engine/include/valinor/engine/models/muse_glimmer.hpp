@@ -119,6 +119,7 @@ public:
 
     [[nodiscard]] const ModelSpec& spec() const noexcept override { return spec_; }
     [[nodiscard]] const LoopAdapter& loop_adapter() const noexcept { return loop_adapter_; }
+    [[nodiscard]] LoraTpShardPlan build_lora_tp_shard_plan() const override;
     [[nodiscard]] RunnerTelemetry  telemetry() const noexcept override;
     [[nodiscard]] uint32_t         world_size() const noexcept override {
         return std::max<uint32_t>(1u, static_cast<uint32_t>(ranks_.size()));
@@ -768,5 +769,17 @@ private:
     uint32_t                                    grammar_mask_words_   = 0u;
 #endif
 };
+
+// Pure Zone 1 helper building per-rank LoRA TP shard plan for dense models (MuseGlimmer / StandardDense).
+struct DenseRankShardGeometry {
+    int                           device_id = 0;
+    runtime::RankKvHeadAssignment kv_assign{};
+    runtime::ShardRange           ffn_shard{};
+    runtime::ShardRange           vocab_shard{};
+};
+
+[[nodiscard]] LoraTpShardPlan build_dense_lora_tp_shard_plan(
+    std::span<const DenseRankShardGeometry> ranks,
+    uint32_t head_dim);
 
 } // namespace valinor::engine::models

@@ -4083,7 +4083,8 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
             if (auto sst = ov_layer.ffn.forward_swiglu_with_weights(
                     stream, w_gate, w_up, ov_fuse_swiglu ? nullptr : sv.h_norm_f16, sv.ffn_hidden_f16, T,
                     sv.ffn_swiglu_gs, sv.ffn_swiglu_gs_b, gemm_split_k_override_, prof,
-                    ov_fuse_swiglu ? fused_x_fp8 : nullptr, ov_fuse_swiglu ? fused_sx_tok : nullptr); !sst.ok()) {
+                    ov_fuse_swiglu ? fused_x_fp8 : nullptr, ov_fuse_swiglu ? fused_sx_tok : nullptr,
+                    load_cfg_.lora_hook); !sst.ok()) {
                 return sst;
             }
             // Phase B: release tail buffer after SwiGLU, stage W_down, then run VRAM-speed W_down
@@ -4114,7 +4115,8 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
                     stream, meta.mapped_weights.W_gate, meta.mapped_weights.W_up,
                     ov_fuse_swiglu ? nullptr : sv.h_norm_f16, sv.ffn_hidden_f16, T,
                     sv.ffn_swiglu_gs, sv.ffn_swiglu_gs_b, gemm_split_k_override_, prof,
-                    ov_fuse_swiglu ? fused_x_fp8 : nullptr, ov_fuse_swiglu ? fused_sx_tok : nullptr); !sst.ok()) {
+                    ov_fuse_swiglu ? fused_x_fp8 : nullptr, ov_fuse_swiglu ? fused_sx_tok : nullptr,
+                    load_cfg_.lora_hook); !sst.ok()) {
                 return sst;
             }
             if (auto ws = stream.wait(rs.dma_done_events_[0]); !ws.ok()) {
@@ -9647,6 +9649,52 @@ const kernels::WeightTensor& MuseGlimmerRunner::shared_lm_head(uint32_t rank) co
 
 const kernels::WeightTensor& MuseGlimmerRunner::shared_token_embd(uint32_t rank) const noexcept {
     return ranks_.at(rank).W_embd;
+}
+
+LoraTpShardPlan build_dense_lora_tp_shard_plan(
+    std::span<const DenseRankShardGeometry> ranks,
+    uint32_t head_dim) {
+    LoraTpShardPlan plan{};
+    plan.ranks.reserve(ranks.size());
+    for (size_t r = 0u; r < ranks.size(); ++r) {
+        const auto& g = ranks[r];
+        LoraRankShardPlan rp{};
+        rp.rank      = static_cast<uint32_t>(r);
+        rp.device_id = g.device_id;
+
+        const uint32_t q_start  = g.kv_assign.q_head_start * head_dim;
+        const uint32_t q_local  = g.kv_assign.q_head_count * head_dim;
+        const uint32_t kv_start = g.kv_assign.kv_head_start * head_dim;
+        const uint32_t kv_local = g.kv_assign.kv_head_count * head_dim;
+        const uint32_t f_start  = static_cast<uint32_t>(g.ffn_shard.start);
+        const uint32_t f_local  = static_cast<uint32_t>(g.ffn_shard.count());
+        const uint32_t v_start  = static_cast<uint32_t>(g.vocab_shard.start);
+        const uint32_t v_local  = static_cast<uint32_t>(g.vocab_shard.count());
+
+        rp.set_default(ProjectionKind::AttnQ,    LoraProjectionShard::make_col_parallel_contiguous(q_start, q_local));
+        rp.set_default(ProjectionKind::AttnK,    LoraProjectionShard::make_col_parallel_contiguous(kv_start, kv_local));
+        rp.set_default(ProjectionKind::AttnV,    LoraProjectionShard::make_col_parallel_contiguous(kv_start, kv_local));
+        rp.set_default(ProjectionKind::AttnGate, LoraProjectionShard::make_col_parallel_contiguous(q_start, q_local));
+        rp.set_default(ProjectionKind::AttnO,    LoraProjectionShard::make_row_parallel(q_start, q_local));
+        rp.set_default(ProjectionKind::FfnGate,  LoraProjectionShard::make_col_parallel_contiguous(f_start, f_local));
+        rp.set_default(ProjectionKind::FfnUp,    LoraProjectionShard::make_col_parallel_contiguous(f_start, f_local));
+        rp.set_default(ProjectionKind::FfnDown,  LoraProjectionShard::make_row_parallel(f_start, f_local));
+        rp.set_default(ProjectionKind::LmHead,   LoraProjectionShard::make_col_parallel_contiguous(v_start, v_local));
+        plan.ranks.push_back(std::move(rp));
+    }
+    return plan;
+}
+
+LoraTpShardPlan MuseGlimmerRunner::build_lora_tp_shard_plan() const {
+    if (!loaded_ || ranks_.empty()) {
+        return LoraTpShardPlan{};
+    }
+    std::vector<DenseRankShardGeometry> geom;
+    geom.reserve(ranks_.size());
+    for (const auto& rs : ranks_) {
+        geom.push_back(DenseRankShardGeometry{rs.device_id, rs.kv_assign, rs.ffn_shard, rs.vocab_shard});
+    }
+    return build_dense_lora_tp_shard_plan(geom, spec_.head_dim);
 }
 
 } // namespace valinor::engine::models

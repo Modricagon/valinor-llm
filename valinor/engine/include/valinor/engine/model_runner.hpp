@@ -517,6 +517,12 @@ public:
 
     virtual void release_dense_staging_leases() noexcept {}
 
+    // Builds per-rank TP shard descriptors for LoRA adapter upload (populated after load()).
+    // Returns an empty plan on CPU/mock runners or unloaded runners.
+    [[nodiscard]] virtual LoraTpShardPlan build_lora_tp_shard_plan() const {
+        return LoraTpShardPlan{};
+    }
+
     [[nodiscard]] virtual const ModelSpec& spec() const noexcept = 0;
     [[nodiscard]] virtual RunnerTelemetry  telemetry() const noexcept = 0;
     [[nodiscard]] virtual uint32_t         world_size() const noexcept { return 1u; }

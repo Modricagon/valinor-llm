@@ -200,6 +200,7 @@ public:
     void promote_decoded_prefix(uint32_t seq_id, uint32_t max_valid_tokens = 0u) noexcept override;
 
     [[nodiscard]] const ModelSpec& spec() const noexcept override { return spec_; }
+    [[nodiscard]] LoraTpShardPlan  build_lora_tp_shard_plan() const override;
     [[nodiscard]] RunnerTelemetry  telemetry() const noexcept override;
     [[nodiscard]] uint32_t         world_size() const noexcept override {
         return std::max<uint32_t>(1u, static_cast<uint32_t>(ranks_.size()));
@@ -684,5 +685,26 @@ private:
     uint64_t                                    hot_loop_violations_        = 0u;
     bench::RooflineProfiler                     roofline_profiler_{};
 };
+
+// Pure Zone 1 helper building per-rank LoRA TP shard plan for NemotronHMoeRunner
+// (Attention Q/K/V/O, Mamba-2 5-span gathered SsmIn + row-parallel SsmOut, MoE shared-expert Up/Down, LmHead).
+struct NemotronSharedFfnLayerShard {
+    uint32_t layer_idx        = 0u;
+    uint32_t shared_ffn_start = 0u;
+    uint32_t shared_ffn_local = 0u;
+};
+
+struct NemotronRankShardGeometry {
+    int                                      device_id = 0;
+    runtime::RankKvHeadAssignment            kv_assign{};
+    blocks::Mamba2TpShard                    mamba_shard{};
+    runtime::ShardRange                      vocab_shard{};
+    std::vector<NemotronSharedFfnLayerShard> shared_ffn_layers;
+};
+
+[[nodiscard]] LoraTpShardPlan build_nemotron_h_moe_lora_tp_shard_plan(
+    std::span<const NemotronRankShardGeometry> ranks,
+    uint32_t head_dim,
+    const kernels::Mamba2Config* global_mamba_cfg_opt = nullptr);
 
 } // namespace valinor::engine::models

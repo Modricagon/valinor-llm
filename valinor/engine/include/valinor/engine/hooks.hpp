@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace valinor::engine {
 
@@ -87,11 +88,146 @@ enum class ProjectionKind : uint8_t {
     TokenEmbd = 13,
 };
 
+inline constexpr size_t kProjectionKindCount = 14u;
+
 [[nodiscard]] std::string_view projection_kind_name(ProjectionKind kind) noexcept;
+
+// Contiguous global index span [start, start + count) for TP LoRA weight slicing/gathering.
+struct LoraIndexSpan {
+    uint32_t start = 0u;
+    uint32_t count = 0u;
+
+    bool operator==(const LoraIndexSpan&) const noexcept = default;
+};
+
+// Describes how a single (layer_idx, ProjectionKind) LoRA weight pair is sharded on one TP rank:
+//   - Row-parallel (AttnO, FfnDown, SsmOut, MoeDown): A columns sliced to [a_col_start, +a_col_count).
+//   - Col-parallel contiguous (AttnQ/K/V/Gate, FfnGate/Up, MoeUp, LmHead): B rows sliced to 1 span.
+//   - Col-parallel gathered (Mamba-2 SsmIn): B rows gathered across 5 spans [z_r, x_r, B_r, C_r, dt_r].
+struct LoraProjectionShard {
+    bool                       a_col_sharded = false;
+    uint32_t                   a_col_start   = 0u;
+    uint32_t                   a_col_count   = 0u;
+    bool                       b_row_sharded = false;
+    bool                       b_is_gathered = false;
+    std::vector<LoraIndexSpan> b_row_spans;
+
+    [[nodiscard]] static LoraProjectionShard make_col_parallel_contiguous(
+        uint32_t out_row_start,
+        uint32_t out_row_count) {
+        LoraProjectionShard s{};
+        s.b_row_sharded = true;
+        s.b_is_gathered = false;
+        s.b_row_spans.push_back(LoraIndexSpan{out_row_start, out_row_count});
+        return s;
+    }
+
+    [[nodiscard]] static LoraProjectionShard make_col_parallel_gathered(
+        std::vector<LoraIndexSpan> spans) {
+        LoraProjectionShard s{};
+        s.b_row_sharded = true;
+        s.b_is_gathered = true;
+        s.b_row_spans   = std::move(spans);
+        return s;
+    }
+
+    [[nodiscard]] static LoraProjectionShard make_row_parallel(
+        uint32_t in_col_start,
+        uint32_t in_col_count) {
+        LoraProjectionShard s{};
+        s.a_col_sharded = true;
+        s.a_col_start   = in_col_start;
+        s.a_col_count   = in_col_count;
+        return s;
+    }
+
+    [[nodiscard]] uint32_t total_b_rows() const noexcept {
+        uint32_t sum = 0u;
+        for (const auto& sp : b_row_spans) {
+            sum += sp.count;
+        }
+        return sum;
+    }
+};
+
+struct LoraLayerShardOverride {
+    uint32_t            layer_idx = 0u;
+    ProjectionKind      proj      = ProjectionKind::AttnQ;
+    LoraProjectionShard shard{};
+};
+
+struct LoraRankShardPlan {
+    uint32_t                                                      rank      = 0u;
+    int                                                           device_id = 0;
+    std::array<std::optional<LoraProjectionShard>, kProjectionKindCount> defaults{};
+    std::vector<LoraLayerShardOverride>                           layer_overrides;
+
+    void set_default(ProjectionKind proj, LoraProjectionShard shard) {
+        const size_t idx = static_cast<size_t>(proj);
+        if (idx < defaults.size()) {
+            defaults[idx] = std::move(shard);
+        }
+    }
+
+    void add_layer_override(uint32_t layer_idx, ProjectionKind proj, LoraProjectionShard shard) {
+        for (auto& ov : layer_overrides) {
+            if (ov.layer_idx == layer_idx && ov.proj == proj) {
+                ov.shard = std::move(shard);
+                return;
+            }
+        }
+        layer_overrides.push_back(LoraLayerShardOverride{layer_idx, proj, std::move(shard)});
+    }
+
+    [[nodiscard]] const LoraProjectionShard* find(uint32_t layer_idx, ProjectionKind proj) const noexcept {
+        for (const auto& ov : layer_overrides) {
+            if (ov.layer_idx == layer_idx && ov.proj == proj) {
+                return &ov.shard;
+            }
+        }
+        const size_t idx = static_cast<size_t>(proj);
+        if (idx < defaults.size() && defaults[idx].has_value()) {
+            return &(*defaults[idx]);
+        }
+        return nullptr;
+    }
+};
+
+struct LoraTpShardPlan {
+    std::vector<LoraRankShardPlan> ranks;
+
+    [[nodiscard]] uint32_t world_size() const noexcept {
+        return static_cast<uint32_t>(ranks.size());
+    }
+    [[nodiscard]] bool empty() const noexcept { return ranks.empty(); }
+};
 
 class ILoRAHook {
 public:
     virtual ~ILoRAHook() = default;
+
+    // Fast O(1)-when-inactive query: returns true iff at least one currently active adapter
+    // (with non-zero effective scale) contains a weight pair for (layer_idx, proj).
+    [[nodiscard]] virtual bool has_active_pair(
+        uint32_t /*layer_idx*/,
+        ProjectionKind /*proj*/) const noexcept {
+        return false;
+    }
+
+    // Optional static per-rank FP16 scratch [max_T, max_ffn_local] pre-allocated at load time
+    // for split FfnGate/FfnUp LoRA paths (nullptr when unavailable; zero mid-loop hipMalloc).
+    [[nodiscard]] virtual void* ffn_up_scratch_f16(
+        uint32_t /*rank*/,
+        uint32_t /*T*/,
+        uint32_t /*ffn_local_size*/) const noexcept {
+        return nullptr;
+    }
+
+    // Validates registered adapters against the loaded model architecture (M8).
+    [[nodiscard]] virtual core::Status validate_against_model_arch(
+        std::string_view /*model_arch*/) const {
+        return core::Status::Ok();
+    }
 
     // Accumulates low-rank delta directly into output_buf ([T, out_dim], FP32 if output_is_f32 else FP16).
     [[nodiscard]] virtual core::Status apply_delta(

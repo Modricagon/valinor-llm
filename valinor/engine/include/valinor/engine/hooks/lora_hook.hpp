@@ -161,6 +161,50 @@ struct SyntheticLoraSpec {
     const SyntheticLoraSpec& spec,
     const core::IFileSystem* fs = nullptr);
 
+// Validates a single LoRA adapter's `general.architecture` against the loaded model architecture (M8).
+// Empty adapter or model architecture is allowed for legacy/minimal adapters; explicit mismatches
+// emit an actionable `log_diag_error` (arch_mismatch) and return `ErrorCode::InvalidArgument`.
+[[nodiscard]] core::Status validate_lora_adapter_arch(
+    const LoraAdapterSpec& spec,
+    std::string_view model_arch);
+
+// Returns true for projections that require an explicit TP shard plan when world_size > 1:
+// row-parallel projections (AttnO, FfnDown, SsmOut, MoeDown) and gathered col-parallel (SsmIn).
+[[nodiscard]] bool projection_requires_tp_shard_plan(ProjectionKind proj) noexcept;
+
+struct LoraTensorPairShardHost {
+    uint32_t              layer_idx             = 0u;
+    ProjectionKind        proj                  = ProjectionKind::AttnQ;
+    uint32_t              in_dim                = 0u; // Local A column count
+    uint32_t              out_dim               = 0u; // Local B row count
+    uint32_t              rank                  = 0u;
+    uint32_t              expected_out_row_base = 0u; // Global row base for contiguous B slice (0 if unsharded/gathered)
+    bool                  b_is_presliced        = false;
+    bool                  b_is_gathered         = false;
+    std::vector<uint16_t> a_f16; // Local [rank, in_dim] FP16 (or [vocab_size, rank] for TokenEmbd)
+    std::vector<uint16_t> b_f16; // Local [out_dim, rank] FP16
+};
+
+// Pure Zone 1 host weight slicer/gatherer used by BOTH GPU rank upload and CPU TP equivalence tests.
+[[nodiscard]] core::Result<LoraTensorPairShardHost> slice_lora_pair_for_rank(
+    const LoraTensorPairHost& pair,
+    const LoraRankShardPlan* rank_plan,
+    uint32_t world_size);
+
+// Pure Zone 1 apply_delta dimension & row-offset validator/translator shared by CPU and GPU paths.
+// Returns the translated local B row offset to index into `b_f16_dev`.
+[[nodiscard]] core::Result<uint32_t> resolve_lora_apply_b_row_offset(
+    uint32_t pair_in_dim,
+    uint32_t pair_out_dim,
+    uint32_t expected_out_row_base,
+    bool b_is_gathered,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t out_row_offset,
+    std::string_view adapter_id,
+    uint32_t layer_idx,
+    ProjectionKind proj);
+
 // ---------------------------------------------------------------------------
 // LoraRegistry — Named Host Adapter Store & Request Validator (Zone 1)
 // ---------------------------------------------------------------------------
@@ -173,7 +217,8 @@ public:
         const std::filesystem::path& path,
         std::string adapter_id = {},
         float default_scale = 1.0f,
-        const core::IFileSystem* fs = nullptr);
+        const core::IFileSystem* fs = nullptr,
+        std::string_view expected_model_arch = {});
     bool unregister_adapter(std::string_view adapter_id) noexcept;
     void clear() noexcept;
 
@@ -183,6 +228,9 @@ public:
     [[nodiscard]] uint32_t                  max_rank() const noexcept;
     [[nodiscard]] size_t                    size() const noexcept { return adapters_.size(); }
     [[nodiscard]] bool                      empty() const noexcept { return adapters_.empty(); }
+
+    // Validates every registered adapter's general.architecture against `model_arch` (M8).
+    [[nodiscard]] core::Status validate_against_model_arch(std::string_view model_arch) const;
 
     // Validates that every ActiveLoraRef references a registered adapter with finite scale in [0, kMaxLoraScale].
     [[nodiscard]] core::Status validate_active_adapters(std::span<const ActiveLoraRef> active) const;
@@ -225,15 +273,35 @@ private:
     uint32_t hidden_size,
     uint32_t vocab_size);
 
+// Exact FP64-accumulated CPU reference executing the sharded TP rank path
+// (slice_lora_pair_for_rank + resolve_lora_apply_b_row_offset + local A/B matmul).
+[[nodiscard]] core::Status lora_sharded_reference_cpu(
+    const LoraRegistry& registry,
+    std::span<const ActiveLoraRef> active,
+    const LoraRankShardPlan* rank_plan,
+    uint32_t world_size,
+    uint32_t layer_idx,
+    ProjectionKind proj,
+    std::span<const uint16_t> input_f16,
+    std::span<float> output_f32,
+    std::span<uint16_t> output_f16,
+    uint32_t T,
+    uint32_t in_dim,
+    uint32_t out_dim,
+    uint32_t out_row_offset = 0u);
+
 // ---------------------------------------------------------------------------
 // LoraAdapterGpu — Per-Rank Static RAII GPU Resident Weights
 // ---------------------------------------------------------------------------
 struct LoraTensorPairGpu {
-    uint32_t    in_dim    = 0u;
-    uint32_t    out_dim   = 0u;
-    uint32_t    rank      = 0u;
-    const void* a_f16_dev = nullptr; // [rank, in_dim] FP16
-    const void* b_f16_dev = nullptr; // [out_dim, rank] FP16
+    uint32_t    in_dim                = 0u;
+    uint32_t    out_dim               = 0u;
+    uint32_t    rank                  = 0u;
+    const void* a_f16_dev             = nullptr; // [rank, in_dim] FP16
+    const void* b_f16_dev             = nullptr; // [out_dim, rank] FP16
+    uint32_t    expected_out_row_base = 0u;      // Global row base represented by b_f16_dev[0]
+    bool        b_is_presliced        = false;
+    bool        b_is_gathered         = false;
 };
 
 struct LoraAdapterGpu {
@@ -261,12 +329,16 @@ public:
     [[nodiscard]] LoraRegistry&       registry() noexcept { return registry_; }
     [[nodiscard]] const LoraRegistry& registry() const noexcept { return registry_; }
 
-    // Allocates per-rank static intermediate scratch [max_T, max_rank] FP32 and uploads all
+    // Allocates per-rank static intermediate scratch [max_T, max_rank] FP32 (plus static FP16
+    // FfnUp scratch only when any registered adapter targets FfnGate/FfnUp) and uploads all
     // currently registered adapters to each TP rank's GPU (ONCE at load time; 0 mid-loop hipMalloc!).
+    // When `rank_device_ids.size() > 1`, `shard_plan` supplies per-rank A-column and B-row
+    // slice/gather descriptors from `runner->build_lora_tp_shard_plan()`.
     [[nodiscard]] core::Status init_gpu_ranks(
         std::span<const int> rank_device_ids,
         uint32_t max_T,
-        uint32_t max_rank_override = 0u);
+        uint32_t max_rank_override = 0u,
+        const LoraTpShardPlan* shard_plan = nullptr);
 
     // Uploads a newly registered adapter onto already-initialized GPU ranks (outside HotLoopGuard).
     [[nodiscard]] core::Status upload_adapter_to_gpu(std::string_view adapter_id);
@@ -279,6 +351,17 @@ public:
     [[nodiscard]] core::Status validate_active_adapters(std::span<const ActiveLoraRef> active) const {
         return registry_.validate_active_adapters(active);
     }
+
+    [[nodiscard]] core::Status validate_against_model_arch(std::string_view model_arch) const override {
+        return registry_.validate_against_model_arch(model_arch);
+    }
+
+    [[nodiscard]] bool has_active_pair(uint32_t layer_idx, ProjectionKind proj) const noexcept override;
+
+    [[nodiscard]] void* ffn_up_scratch_f16(
+        uint32_t rank,
+        uint32_t T,
+        uint32_t ffn_local_size) const noexcept override;
 
     [[nodiscard]] std::span<const ActiveLoraRef> active_adapters() const noexcept { return active_refs_; }
     [[nodiscard]] bool                           has_active_adapters() const noexcept { return !active_refs_.empty(); }
@@ -319,7 +402,9 @@ public:
 private:
     struct RankGpuState {
         int                      device_id = -1;
-        runtime::HipDeviceBuffer scratch_f32; // Static [max_T, max_rank] FP32
+        runtime::HipDeviceBuffer scratch_f32;        // Static [max_T, max_rank] FP32
+        runtime::HipDeviceBuffer ffn_up_scratch_f16; // Optional static [max_T, max_ffn_local] FP16 for FfnGate/FfnUp LoRA
+        uint32_t                 ffn_up_scratch_max_out = 0u;
         std::unordered_map<std::string, LoraAdapterGpu> adapters;
     };
 
@@ -328,9 +413,14 @@ private:
         float       scale = 1.0f;
     };
 
-    [[nodiscard]] core::Status upload_adapter_to_rank(RankGpuState& rs, const LoraAdapterWeights& host);
+    [[nodiscard]] core::Status upload_adapter_to_rank(
+        RankGpuState& rs,
+        const LoraAdapterWeights& host,
+        const LoraRankShardPlan* rank_plan,
+        uint32_t world_size);
 
     LoraRegistry                     registry_{};
+    std::optional<LoraTpShardPlan>   shard_plan_;
     std::vector<RankGpuState>        rank_states_;
     std::vector<ActiveLoraRef>       active_refs_;
     std::vector<ResolvedActiveEntry> resolved_active_;

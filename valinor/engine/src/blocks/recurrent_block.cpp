@@ -107,6 +107,33 @@ core::Result<std::vector<Mamba2TpShard>> compute_mamba2_tp_shards(
     return shards;
 }
 
+core::Result<std::vector<LoraIndexSpan>> compute_mamba2_ssm_in_row_spans(
+    const kernels::Mamba2Config& global_cfg,
+    const Mamba2TpShard& shard) {
+    if (auto st = global_cfg.validate(); !st.ok()) {
+        return st;
+    }
+    const uint32_t d_in_g = global_cfg.d_inner();
+    const uint32_t d_st   = global_cfg.d_state;
+    const uint32_t bc_g   = global_cfg.n_groups * d_st;
+    if (static_cast<uint64_t>(shard.d_inner_start) + shard.d_inner_local > d_in_g ||
+        static_cast<uint64_t>(shard.group_start) + shard.n_groups_local > global_cfg.n_groups ||
+        static_cast<uint64_t>(shard.head_start) + shard.n_heads_local > global_cfg.n_heads) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "compute_mamba2_ssm_in_row_spans: Mamba2TpShard exceeds global Mamba2Config bounds");
+    }
+    // Exact 5 gathered row slices [z_r, x_r, B_r, C_r, dt_r] matching NemotronHMoeRunner::load():
+    std::vector<LoraIndexSpan> spans;
+    spans.reserve(5u);
+    spans.push_back(LoraIndexSpan{shard.d_inner_start, shard.d_inner_local});                             // z_r
+    spans.push_back(LoraIndexSpan{d_in_g + shard.d_inner_start, shard.d_inner_local});                    // x_r
+    spans.push_back(LoraIndexSpan{2u * d_in_g + shard.group_start * d_st, shard.n_groups_local * d_st});  // B_r
+    spans.push_back(LoraIndexSpan{2u * d_in_g + bc_g + shard.group_start * d_st, shard.n_groups_local * d_st}); // C_r
+    spans.push_back(LoraIndexSpan{2u * d_in_g + 2u * bc_g + shard.head_start, shard.n_heads_local});      // dt_r
+    return spans;
+}
+
 // ---------------------------------------------------------------------------
 // RecurrentStatePoolConfig & Layout Planner
 // ---------------------------------------------------------------------------

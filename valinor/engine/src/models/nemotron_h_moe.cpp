@@ -6244,6 +6244,85 @@ RunnerTelemetry NemotronHMoeRunner::telemetry() const noexcept {
     return t;
 }
 
+LoraTpShardPlan build_nemotron_h_moe_lora_tp_shard_plan(
+    std::span<const NemotronRankShardGeometry> ranks,
+    uint32_t head_dim,
+    const kernels::Mamba2Config* global_mamba_cfg_opt) {
+    LoraTpShardPlan plan{};
+    plan.ranks.reserve(ranks.size());
+    for (size_t r = 0u; r < ranks.size(); ++r) {
+        const auto& g = ranks[r];
+        LoraRankShardPlan rp{};
+        rp.rank      = static_cast<uint32_t>(r);
+        rp.device_id = g.device_id;
+
+        const uint32_t q_start  = g.kv_assign.q_head_start * head_dim;
+        const uint32_t q_local  = g.kv_assign.q_head_count * head_dim;
+        const uint32_t kv_start = g.kv_assign.kv_head_start * head_dim;
+        const uint32_t kv_local = g.kv_assign.kv_head_count * head_dim;
+        const uint32_t v_start  = static_cast<uint32_t>(g.vocab_shard.start);
+        const uint32_t v_local  = static_cast<uint32_t>(g.vocab_shard.count());
+
+        rp.set_default(ProjectionKind::AttnQ,  LoraProjectionShard::make_col_parallel_contiguous(q_start, q_local));
+        rp.set_default(ProjectionKind::AttnK,  LoraProjectionShard::make_col_parallel_contiguous(kv_start, kv_local));
+        rp.set_default(ProjectionKind::AttnV,  LoraProjectionShard::make_col_parallel_contiguous(kv_start, kv_local));
+        rp.set_default(ProjectionKind::AttnO,  LoraProjectionShard::make_row_parallel(q_start, q_local));
+        rp.set_default(ProjectionKind::LmHead, LoraProjectionShard::make_col_parallel_contiguous(v_start, v_local));
+
+        if (global_mamba_cfg_opt != nullptr) {
+            auto spans_res = blocks::compute_mamba2_ssm_in_row_spans(*global_mamba_cfg_opt, g.mamba_shard);
+            if (spans_res.ok()) {
+                rp.set_default(
+                    ProjectionKind::SsmIn,
+                    LoraProjectionShard::make_col_parallel_gathered(std::move(spans_res.value())));
+            }
+            rp.set_default(
+                ProjectionKind::SsmOut,
+                LoraProjectionShard::make_row_parallel(g.mamba_shard.d_inner_start, g.mamba_shard.d_inner_local));
+        }
+
+        bool set_moe_default = false;
+        for (const auto& ml : g.shared_ffn_layers) {
+            auto up_sh = LoraProjectionShard::make_col_parallel_contiguous(ml.shared_ffn_start, ml.shared_ffn_local);
+            auto dn_sh = LoraProjectionShard::make_row_parallel(ml.shared_ffn_start, ml.shared_ffn_local);
+            if (!set_moe_default) {
+                rp.set_default(ProjectionKind::MoeUp, up_sh);
+                rp.set_default(ProjectionKind::MoeDown, dn_sh);
+                set_moe_default = true;
+            }
+            rp.add_layer_override(ml.layer_idx, ProjectionKind::MoeUp, std::move(up_sh));
+            rp.add_layer_override(ml.layer_idx, ProjectionKind::MoeDown, std::move(dn_sh));
+        }
+        plan.ranks.push_back(std::move(rp));
+    }
+    return plan;
+}
+
+LoraTpShardPlan NemotronHMoeRunner::build_lora_tp_shard_plan() const {
+    if (!loaded_ || ranks_.empty()) {
+        return LoraTpShardPlan{};
+    }
+    std::vector<NemotronRankShardGeometry> geom;
+    geom.reserve(ranks_.size());
+    for (const auto& rs : ranks_) {
+        NemotronRankShardGeometry g{};
+        g.device_id   = rs.device_id;
+        g.kv_assign   = rs.kv_assign;
+        g.mamba_shard = rs.mamba_shard;
+        g.vocab_shard = rs.vocab_shard;
+        for (uint32_t l = 0u; l < rs.layers.size(); ++l) {
+            if (rs.layers[l].kind == LayerKind::Moe && rs.layers[l].moe.has_shared_expert()) {
+                const auto& mc = rs.layers[l].moe.config();
+                g.shared_ffn_layers.push_back(NemotronSharedFfnLayerShard{
+                    l, mc.shared_ffn_row_offset, mc.shared_ffn_local});
+            }
+        }
+        geom.push_back(std::move(g));
+    }
+    const kernels::Mamba2Config* mamba_opt = (n_mamba_layers_ > 0u) ? &global_mamba_cfg_ : nullptr;
+    return build_nemotron_h_moe_lora_tp_shard_plan(geom, spec_.head_dim, mamba_opt);
+}
+
 } // namespace valinor::engine::models
 
 namespace valinor::engine {
