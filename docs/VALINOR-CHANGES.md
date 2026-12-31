@@ -19,6 +19,12 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-28 — Launcher `--autostart` Using the Last Saved Configuration
+
+- Added `valinor-launcher --autostart` to start `llama-server` with the persisted current profile/configuration. Autostart refuses to run when no `launcher.json` or legacy Windows `launcher.ini` exists, so first-time use must select a model through the normal launcher flow first.
+
+---
+
 ## 2026-12-26 — Prefill Pinned-Metadata Staging, `moe-cache` Sync/Trim/Arena-Elision Hardening & Ungated-F16 Graph Guard (`v1.1.10`)
 
 - **Double-Buffered Pinned Metadata Staging & Sync-Before-Free/Overwrite in Ungated F16 Prefill (`ggml/src/ggml-cuda/moe-cache-nemochonk.cu`, `ggml/src/ggml-cuda/moe-f16.cu`):**
