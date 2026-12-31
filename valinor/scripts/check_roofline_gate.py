@@ -470,6 +470,89 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             },
         },
     },
+    "cascade3-g2": {
+        "description": "Gate G2 — Nemotron-Labs-Cascade-3-30B-A3B (IQ4_NL_M / Q3_M / Q8_0) + DFlash2 (ADR-0011)",
+        "arch": "nemotron_h_moe",
+        "is_moe": True,
+        "baseline_weight_profile": WEIGHT_PROFILE_LEGACY,
+        "min_bb_version": "26.12.2.2",
+        "max_non_compute_pct": 15.0,
+        "min_line_cov_pct": 95.0,
+        "min_branch_cov_pct": 90.0,
+        "model": {
+            "target_active_weight_bytes": 2_843_589_632,
+            "draft_gguf_bytes": 306_000_000,
+            "total_spec_weight_bytes": 7_000_000_000,
+            "prefill_linear_flops_per_tok": 5_750_000_000,
+            "prefill_attn_flops_per_tok_at_2048": 200_000_000,
+        },
+        "hw_cal_defaults": {
+            "linux_1x": {
+                "sustained_read_gbps": 782.64,
+                "wmma_tflops": 87.09,
+                "arch": "gfx1100",
+            },
+            "win_1x": {
+                "sustained_read_gbps": 615.86,
+                "pcie_h2d_gbps": 52.57,
+                "wmma_tflops": 195.0,
+                "arch": "gfx1201",
+            },
+        },
+        # Legacy Valinor v1.1.2 authoritative Cascade-3 BetterBench baselines (docs/DETAILED-BENCHMARKS.md)
+        "legacy_baseline": {
+            "linux_1x": {
+                "decode_tps": 231.1,
+                "p99_ms": 20.2,
+                "ttft_ms": 77.0,
+                "prefill_2k": 5214.0,
+                "prefill_8k": 5334.0,
+                "prefill_16k": 5447.0,
+                "prefill_32k": 4995.0,
+            },
+            "linux_2x": {
+                "decode_tps": 284.3,
+                "p99_ms": 17.4,
+                "ttft_ms": 67.0,
+                "prefill_2k": 6247.0,
+                "prefill_8k": 6529.0,
+                "prefill_16k": 6839.0,
+                "prefill_32k": 6377.0,
+                "np8_tps": 682.9,
+            },
+            "win_1x": {
+                "decode_tps": 184.6,
+                "p99_ms": 23.4,
+                "ttft_ms": 198.0,
+                "prefill_2k": 3597.0,
+                "prefill_8k": 6233.0,
+                "prefill_16k": 6332.0,
+                "prefill_32k": 6532.0,
+            },
+        },
+        "self_baseline": {},
+        # Hard Milestone Gate G2 targets (MASTER-IMPLEMENTATION-PLAN-V2.md §6)
+        "hard_targets": {
+            "linux_1x": {
+                "decode_tps": 235.0,
+                "prefill_2k": 5200.0,
+                "prefill_8k": 5200.0,
+                "prefill_16k": 5200.0,
+                "prefill_32k": 5200.0,
+            },
+            "linux_2x": {
+                "decode_tps": 285.0,
+                "prefill_2k": 6500.0,
+                "prefill_8k": 6500.0,
+                "prefill_16k": 6500.0,
+                "prefill_32k": 6500.0,
+                "np8_tps": 685.0,
+            },
+            "win_1x": {
+                "decode_tps": 185.0,
+            },
+        },
+    },
 }
 
 
@@ -480,6 +563,8 @@ ZONE1_EXCLUDED_DIRS: Set[str] = {"third_party", "_deps", ".git", "__pycache__", 
 ZONE2_ENGINE_SUBSTRINGS: Tuple[str, ...] = (
     "muse_glimmer.cpp",
     "muse_glimmer.hpp",
+    "nemotron_h_moe.cpp",
+    "nemotron_h_moe.hpp",
     "dflash2_drafter.cpp",
     "dflash2_drafter.hpp",
     "attention_block.cpp",
@@ -1507,12 +1592,26 @@ def classify_rocprof_kernel(kernel_name: str) -> Tuple[str, Optional[str]]:
     ):
         return "P2P_AllReduce", None
 
-    # 3. FlashAttention / MLA / QSA kernels
+    # 3. FlashAttention / MLA / QSA sequence-mixing kernels
     if any(tok in low for tok in ("fa2", "fattn", "paged_attention", "flash_attn", "flashattention", "mla_", "qsa_")):
         return "FA2", None
 
-    # 4. GEMM / WMMA / SwiGLU / QKVG / SplitK compute kernels
-    if any(tok in low for tok in ("gemm", "swiglu", "qkvg", "wmma", "splitk", "matmul", "mmvq", "mmq")):
+    # 3b. Mamba-2 SSM sequence-mixing compute kernels (M2 analog of FA2; excludes standalone RMSNorms)
+    if any(
+        tok in low
+        for tok in (
+            "ssm_scan",
+            "mamba2_ssd",
+            "ssd_chunk",
+            "conv1d_tree",
+            "conv1d_prefill",
+            "conv1d_commit_tail",
+        )
+    ):
+        return "SSM", None
+
+    # 4. GEMM / WMMA / SwiGLU / QKVG / MoE-Router-GEMM / SplitK compute kernels
+    if any(tok in low for tok in ("gemm", "swiglu", "qkvg", "wmma", "splitk", "matmul", "mmvq", "mmq", "moe_router_logits")):
         return "GEMM", None
 
     # 5. Fused boundary M-turn & QKV prep kernels
@@ -1611,7 +1710,7 @@ def analyze_rocprof_csv(
             by_agent_cats.setdefault(agent, {}).setdefault(cat, []).append((s_ns, e_ns))
             if draft_sub:
                 by_agent_draft_sub.setdefault(agent, {}).setdefault(draft_sub, []).append((s_ns, e_ns))
-            if cat in ("GEMM", "FA2") or draft_sub == "DraftCompute":
+            if cat in ("GEMM", "FA2", "SSM") or draft_sub == "DraftCompute":
                 by_agent_compute.setdefault(agent, []).append((s_ns, e_ns))
             klow = kname.lower()
             if "dfs_reject_sample" in klow or "k_sample_" in klow:
@@ -1637,6 +1736,7 @@ def analyze_rocprof_csv(
     cat_union_ns: Dict[str, int] = {
         "GEMM": 0,
         "FA2": 0,
+        "SSM": 0,
         "Draft": 0,
         "M_Turn": 0,
         "P2P_AllReduce": 0,
@@ -1657,7 +1757,7 @@ def analyze_rocprof_csv(
     # so every agent is sliced on the exact same steady-state wall clock boundaries.
     all_infer_starts: List[int] = []
     for agent in by_agent_all:
-        for icat in ("GEMM", "FA2"):
+        for icat in ("GEMM", "FA2", "SSM"):
             c_ivs = by_agent_cats.get(agent, {}).get(icat, [])
             if c_ivs:
                 all_infer_starts.append(min(s for s, _ in c_ivs))
@@ -1710,7 +1810,7 @@ def analyze_rocprof_csv(
             agent_embed_counts.append(sum(1 for s in by_agent_embed_starts.get(agent, []) if steady_lo <= s < steady_hi))
         else:
             infer_starts = []
-            for icat in ("GEMM", "FA2"):
+            for icat in ("GEMM", "FA2", "SSM"):
                 c_ivs = by_agent_cats.get(agent, {}).get(icat, [])
                 if c_ivs:
                     infer_starts.append(min(s for s, _ in c_ivs))
@@ -4302,14 +4402,15 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
                 )
             )
 
-    # Calibrated Roofline: 1x Linux VRAM-bound decode (>= 75%) & RDNA3 FP16 WMMA prefill (>= 65%)
+    # Calibrated Roofline: dense fixed-weight/fixed-FLOP checks (M1 Muse) vs MoE telemetry + WDDM spill (M2+)
+    is_moe_preset = bool(preset.get("is_moe", False))
     cal_roof_blk = (
         rocprof_json_doc.get("calibrated_roofline_efficiency", {}).get("1x_rx7900xt_engine", {})
         if isinstance(rocprof_json_doc, dict)
         else {}
     )
     t1_l1 = tier1_metrics.get("linux_1x")
-    if "linux_1x" in topo_metrics or t1_l1 or (cal_roof_blk and not dev_proxy):
+    if (not is_moe_preset) and ("linux_1x" in topo_metrics or t1_l1 or (cal_roof_blk and not dev_proxy)):
         sustained_read = float(hw_linux.get("sustained_read_gbps", 782.64))
         total_bytes = float(model_cfg.get("total_spec_weight_bytes", 16_795_044_256))
         if t1_l1 and float(t1_l1.get("engine_bench_unprofiled_step_p50_ms") or 0.0) > 0.0:
@@ -4366,7 +4467,7 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         )
 
     # Calibrated Roofline: 1x Windows RDNA4 prefill WMMA (>= 65% native / >= 48% if --rdna4-fp16-unpack)
-    if "win_1x" in topo_metrics and "prefill_2k" in topo_metrics["win_1x"]:
+    if (not is_moe_preset) and "win_1x" in topo_metrics and "prefill_2k" in topo_metrics["win_1x"]:
         win_wmma_ceil = float(hw_win.get("wmma_tflops", 195.0))
         flops_per_tok = float(model_cfg.get("prefill_linear_flops_per_tok", 47_492_104_192)) + float(
             model_cfg.get("prefill_attn_flops_per_tok_at_2048", 872_415_232)
@@ -4394,8 +4495,38 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
             )
         )
 
-    # Windows PerfMon + DENSE_HOST_STREAM dual-ceiling roofline
-    if cfg.get("win_perfmon"):
+    # Windows PerfMon + DENSE_HOST_STREAM dual-ceiling roofline (or MoE WDDM 0 MiB spill + DXGI LocalBudget)
+    if is_moe_preset:
+        win_raw_doc = dev_proxy_raw.get("win_1x")
+        if isinstance(win_raw_doc, dict):
+            vtel = win_raw_doc.get("os_vram_telemetry", {}) if isinstance(win_raw_doc.get("os_vram_telemetry"), dict) else {}
+            spill_raw = vtel.get("wddm_shared_spill_mib")
+            spill_mib = float(spill_raw) if spill_raw is not None else -1.0
+            peak_loc = float(vtel.get("peak_local_mib") or vtel.get("peak_dedicated_mib") or 0.0)
+            dxgi_bud = float(vtel.get("dxgi_local_budget_mib") or 0.0)
+            checks.append(
+                CheckResult(
+                    name="win_1x.wddm_shared_spill",
+                    passed=(0.0 <= spill_mib <= 0.1),
+                    detail=(
+                        f"wddm_shared_spill_mib={spill_mib:.3f} MiB (required <= 0.1 MiB; MoE Tier 2 os_vram_telemetry)"
+                        if spill_raw is not None
+                        else "os_vram_telemetry.wddm_shared_spill_mib missing in Tier 2 win_1x artifact"
+                    ),
+                )
+            )
+            if dxgi_bud > 0.0:
+                checks.append(
+                    CheckResult(
+                        name="win_1x.dxgi_local_budget",
+                        passed=(peak_loc > 0.0 and peak_loc < dxgi_bud),
+                        detail=(
+                            f"peak_local_usage={peak_loc:.2f} MiB < dxgi_local_budget={dxgi_bud:.2f} MiB "
+                            f"(headroom={dxgi_bud - peak_loc:.2f} MiB; MoE Tier 2 os_vram_telemetry)"
+                        ),
+                    )
+                )
+    elif cfg.get("win_perfmon"):
         win_pf_summary, win_pf_checks = audit_win_perfmon_and_roofline(
             pathlib.Path(cfg["win_perfmon"]),
             topo_metrics.get("win_1x"),
@@ -5546,6 +5677,36 @@ def run_selftest() -> int:
         # Comparing agentic_v1 report against legacy_bb6 preset muse-g1d MUST FAIL loudly
         rc_ag_mis, rep_ag_mis = run_gate({"preset": "muse-g1d", "dev_proxy": True, "bb_win_1x": str(t2_agentic)})
         assert rc_ag_mis == 1 and any(c["name"] == "win_1x.weight_profile_mismatch" and not c["passed"] for c in rep_ag_mis["checks"])
+
+        # Case 9: M2 Cascade-3 (cascade3-g2) classifier & preset verification
+        assert classify_rocprof_kernel("k_mamba2_ssm_scan_tree") == ("SSM", None)
+        assert classify_rocprof_kernel("k_mamba2_conv1d_tree") == ("SSM", None)
+        assert classify_rocprof_kernel("k_moe_router_logits_vec4_t8_4w") == ("GEMM", None)
+        # Norms MUST remain honest non-compute even in M2
+        assert classify_rocprof_kernel("k_mamba2_gated_group_rmsnorm") == ("Norm_Elementwise_Other", None)
+        assert "cascade3-g2" in PRESETS and PRESETS["cascade3-g2"]["is_moe"] is True
+        bb_c3_l2 = td / "bb_c3_l2.json"
+        _make_synthetic_bb_json(
+            bb_c3_l2,
+            decode_tps=340.0,
+            step_ms=9.0,
+            ttft_ms=55.0,
+            prefill_by_depth={2048: 9200.0, 8192: 9500.0, 16384: 9300.0, 32768: 8900.0},
+        )
+        rc_c3_ok, rep_c3_ok = run_gate({"preset": "cascade3-g2", "bb_linux_2x": str(bb_c3_l2)})
+        assert rc_c3_ok == 0, f"Expected cascade3-g2 PASS: {[c for c in rep_c3_ok['checks'] if not c['passed']]}"
+        bb_c3_l2_slow = td / "bb_c3_l2_slow.json"
+        _make_synthetic_bb_json(
+            bb_c3_l2_slow,
+            decode_tps=270.0,
+            step_ms=11.0,
+            ttft_ms=60.0,
+            prefill_by_depth={2048: 9200.0, 8192: 9500.0, 16384: 9300.0, 32768: 8900.0},
+        )
+        rc_c3_fail, rep_c3_fail = run_gate({"preset": "cascade3-g2", "bb_linux_2x": str(bb_c3_l2_slow)})
+        assert rc_c3_fail == 1 and any(
+            "linux_2x.decode_tps" in c["name"] and not c["passed"] for c in rep_c3_fail["checks"]
+        )
 
     print(
         "[check_roofline_gate] self-test PASS "
