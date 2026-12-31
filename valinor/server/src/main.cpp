@@ -296,7 +296,8 @@ struct ServerCliOptions {
     uint32_t              prompt_learn_min_tokens = 256u;
     uint32_t              prompt_learn_min_hits   = 2u;
     uint32_t              prompt_learn_max_pinned = 8u;
-    std::vector<engine::hooks::LoraCliSpec> lora_specs;
+    std::vector<engine::hooks::LoraCliSpec>        lora_specs;
+    std::vector<engine::hooks::LoraDefaultCliSpec> lora_default_specs;
     bool                  elastic_kv              = false;
     uint32_t              elastic_kv_near_tokens  = 1024u;
 };
@@ -328,7 +329,8 @@ void print_usage() {
         << "  --elastic-kv               Enable Elastic KV near-F16 / far-Q6/Q4 precision tiering under VRAM pressure\n"
         << "  --no-elastic-kv            Disable Elastic KV precision tiering (default: off)\n"
         << "  --elastic-kv-near <N>      Recent near-window tokens kept in high precision (multiple of 16, default: 1024)\n"
-        << "  --lora <id=path[:scale]>   Register a GGUF LoRA adapter for per-request activation (repeatable)\n"
+        << "  --lora <[id=]path[:scale]> Register a GGUF LoRA adapter (bare path derives id from filename; repeatable)\n"
+        << "  --lora-default <spec>      Activate a registered LoRA by default: <id>, <id>:<scale>, or 'all' (repeatable)\n"
         << "  --valinor-auto <on|off>    Enable or disable Autopilot (default: on)\n"
         << "  --valinor-auto-dry-run     Print Autopilot hardware/memory plan and exit\n"
         << "  --ignore-busy              Treat busy GPUs as idle during --valinor-auto-dry-run estimation\n"
@@ -1051,6 +1053,15 @@ bool parse_args(int argc, char** argv, ServerCliOptions& opts, std::vector<std::
                 }
             }
             opts.lora_specs.push_back(std::move(parsed.value()));
+        } else if (arg == "--lora-default") {
+            auto v = require_next(i, arg);
+            if (!v) return false;
+            auto parsed = engine::hooks::parse_lora_default_cli_spec(*v);
+            if (!parsed.ok()) {
+                err = parsed.status().message;
+                return false;
+            }
+            opts.lora_default_specs.push_back(std::move(parsed.value()));
         } else if (arg == "--elastic-kv") {
             opts.elastic_kv = true;
         } else if (arg == "--no-elastic-kv") {
@@ -2244,6 +2255,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!opts.lora_default_specs.empty()) {
+        auto def_check = engine::hooks::resolve_default_lora_cli_specs(opts.lora_specs, opts.lora_default_specs);
+        if (!def_check.ok()) {
+            return 2;
+        }
+    }
+
     const bool standby_start = opts.no_initial_model || (opts.allow_unloaded && opts.model_path.empty());
     if (!standby_start && opts.model_path.empty()) {
         (void)core::log_diag_error(
@@ -2443,6 +2461,17 @@ int main(int argc, char** argv) {
     scfg.enable_prompt_cache    = opts.cache_prompt;
     scfg.idle_unload_sec        = opts.idle_unload_sec;
     scfg.auto_reload_on_request = opts.auto_reload_on_request;
+    if (!opts.lora_default_specs.empty()) {
+        auto resolved_defaults = init_bundle.lora_hook
+                                     ? engine::hooks::resolve_default_lora_specs(
+                                           init_bundle.lora_hook->registry(), opts.lora_default_specs)
+                                     : engine::hooks::resolve_default_lora_cli_specs(
+                                           opts.lora_specs, opts.lora_default_specs);
+        if (!resolved_defaults.ok()) {
+            return 1;
+        }
+        scfg.default_lora_adapters = std::move(resolved_defaults.value());
+    }
 
     // Classic Monitor Telemetry & Request History Store (shared by scheduler & HTTP server)
     // CAT4-06: Honor --monitor-data-dir, VALINOR_MONITOR_DATA_DIR, AND --config-dir isolation
@@ -2538,6 +2567,17 @@ int main(int argc, char** argv) {
               << " kv_backing=" << (init_meta.resolved_kv_host_sparse ? "host_sparse" : "vram")
               << " elastic_kv=" << (opts.elastic_kv ? ("on(near=" + std::to_string(opts.elastic_kv_near_tokens) + ")") : "off")
               << " lora_adapters=" << opts.lora_specs.size()
+              << " lora_defaults=" << [&]() {
+                     if (scfg.default_lora_adapters.empty()) {
+                         return std::string("none");
+                     }
+                     std::string s;
+                     for (size_t i = 0u; i < scfg.default_lora_adapters.size(); ++i) {
+                         if (i > 0u) s.push_back(',');
+                         s += scfg.default_lora_adapters[i].adapter_id;
+                     }
+                     return s;
+                 }()
               << " cache_ram_mib=" << (init_snap.cache_ram_budget_bytes / (1024ull * 1024ull))
               << " cache_disk_mib=" << (init_snap.cache_disk_budget_bytes / (1024ull * 1024ull))
               << " cache_prompt=" << (opts.cache_prompt ? "on" : "off")

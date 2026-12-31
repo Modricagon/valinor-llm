@@ -67,6 +67,7 @@ struct InferenceRequest {
     std::optional<engine::spec::GrammarSpec>   grammar_spec;
     int32_t                                    reasoning_budget_tokens  = -1; // -1=unrestricted, 0=immediate end, >0=cap
     std::optional<uint32_t>                    loop_count_override;
+    bool                                       lora_explicit            = false;
     std::vector<engine::hooks::ActiveLoraRef>  lora_adapters;
     std::string                                tool_choice              = "auto";
     std::string                                tool_choice_name;

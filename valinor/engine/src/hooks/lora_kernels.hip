@@ -135,6 +135,49 @@ __global__ void k_lora_proj_b_add(
     }
 }
 
+// ---------------------------------------------------------------------------
+// k_lora_embed_add_f32:
+//   residual[t, h] += eff_scale * sum_{k=0}^{rank-1} B[h, k] * A[token_ids[t], k]
+//   Grid: (ceil(hidden_size / 128), T, 1), Block: (128, 1, 1) (4 Wave32s, 0 atomics, 0 B spill)
+// ---------------------------------------------------------------------------
+__launch_bounds__(kLoraThreads)
+__global__ void k_lora_embed_add_f32(
+    const int32_t* __restrict__ token_ids,
+    const uint16_t* __restrict__ a_f16,
+    const uint16_t* __restrict__ b_f16,
+    float* __restrict__ residual_f32,
+    uint32_t rank,
+    uint32_t hidden_size,
+    uint32_t vocab_size,
+    float eff_scale) {
+    __shared__ float s_a[kMaxLoraRank];
+
+    const uint32_t t      = blockIdx.y;
+    const int32_t  tok_id = token_ids[t];
+    if (tok_id < 0 || static_cast<uint32_t>(tok_id) >= vocab_size) {
+        return;
+    }
+
+    const uint32_t  tid   = threadIdx.x;
+    const uint32_t  h     = blockIdx.x * kLoraThreads + tid;
+    const uint16_t* a_row = a_f16 + static_cast<size_t>(tok_id) * rank;
+    for (uint32_t k = tid; k < rank; k += kLoraThreads) {
+        s_a[k] = kv_u16_f16_to_f32(a_row[k]);
+    }
+    __syncthreads();
+
+    if (h >= hidden_size) {
+        return;
+    }
+
+    const uint16_t* b_row = b_f16 + static_cast<size_t>(h) * rank;
+    float acc = 0.0f;
+    for (uint32_t k = 0u; k < rank; ++k) {
+        acc = fmaf(kv_u16_f16_to_f32(b_row[k]), s_a[k], acc);
+    }
+    residual_f32[static_cast<size_t>(t) * hidden_size + h] += acc * eff_scale;
+}
+
 } // namespace
 
 core::Status hip_launch_lora_proj_a(
@@ -195,6 +238,44 @@ core::Status hip_launch_lora_proj_b_add(
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
         return runtime::hip_error_status(err, "k_lora_proj_b_add", stream.device_id());
+    }
+    return core::Status::Ok();
+}
+
+core::Status hip_launch_lora_embed_add_f32(
+    const runtime::HipStream& stream,
+    const LoraEmbedAddParams& params) {
+    if (params.T == 0u || params.rank == 0u || params.hidden_size == 0u || params.vocab_size == 0u) {
+        return core::Status::Ok();
+    }
+    if (params.rank > kMaxLoraRank) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "hip_launch_lora_embed_add_f32: rank exceeds kMaxLoraRank (256)");
+    }
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+
+    const uint32_t grid_x = (params.hidden_size + kLoraThreads - 1u) / kLoraThreads;
+    hipLaunchKernelGGL(
+        k_lora_embed_add_f32,
+        dim3(grid_x, params.T, 1u),
+        dim3(kLoraThreads, 1u, 1u),
+        0,
+        stream.native_handle(),
+        params.token_ids,
+        static_cast<const uint16_t*>(params.a_f16),
+        static_cast<const uint16_t*>(params.b_f16),
+        params.residual_f32,
+        params.rank,
+        params.hidden_size,
+        params.vocab_size,
+        params.eff_scale);
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        return runtime::hip_error_status(err, "k_lora_embed_add_f32", stream.device_id());
     }
     return core::Status::Ok();
 }

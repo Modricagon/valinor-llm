@@ -1,5 +1,6 @@
 #include <doctest.h>
 
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/core/fault_injector.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/hooks.hpp"
@@ -704,15 +705,16 @@ TEST_CASE("WP2.3: LoRA tensor name parser, CLI spec parser, synthetic GGUF write
     CHECK(projection_kind_name(ProjectionKind::SsmOut) == "ssm_out");
     CHECK(projection_kind_name(ProjectionKind::MoeUp) == "ffn_up_shexp");
     CHECK(projection_kind_name(ProjectionKind::MoeDown) == "ffn_down_shexp");
+    CHECK(projection_kind_name(ProjectionKind::TokenEmbd) == "token_embd");
 
-    // Valid tensor names across all 13 ProjectionKinds
+    // Valid tensor names across all 14 ProjectionKinds
     struct NameCase {
         const char*    name;
         uint32_t       layer;
         ProjectionKind proj;
         bool           is_b;
     };
-    const std::array<NameCase, 14> cases = {{
+    const std::array<NameCase, 16> cases = {{
         {"blk.0.attn_q.weight.lora_a", 0u, ProjectionKind::AttnQ, false},
         {"blk.0.attn_q.weight.lora_b", 0u, ProjectionKind::AttnQ, true},
         {"blk.3.attn_k.weight.lora_a", 3u, ProjectionKind::AttnK, false},
@@ -727,6 +729,8 @@ TEST_CASE("WP2.3: LoRA tensor name parser, CLI spec parser, synthetic GGUF write
         {"blk.14.ffn_up_shexp.weight.lora_a", 14u, ProjectionKind::MoeUp, false},
         {"blk.14.ffn_down_shexp.weight.lora_b", 14u, ProjectionKind::MoeDown, true},
         {"output.weight.lora_b", 0u, ProjectionKind::LmHead, true},
+        {"token_embd.weight.lora_a", 0u, ProjectionKind::TokenEmbd, false},
+        {"token_embd.weight.lora_b", 0u, ProjectionKind::TokenEmbd, true},
     }};
     for (const auto& c : cases) {
         const auto p = parse_lora_tensor_name(c.name);
@@ -742,10 +746,10 @@ TEST_CASE("WP2.3: LoRA tensor name parser, CLI spec parser, synthetic GGUF write
     CHECK_FALSE(parse_lora_tensor_name("blk.abc.attn_q.weight.lora_a").has_value());
     CHECK_FALSE(parse_lora_tensor_name("blk..attn_q.weight.lora_a").has_value());
     CHECK_FALSE(parse_lora_tensor_name("blk.0.unknown_proj.weight.lora_a").has_value());
-    CHECK_FALSE(parse_lora_tensor_name("token_embd.weight.lora_a").has_value());
+    CHECK_FALSE(parse_lora_tensor_name("token_embd_extra.weight.lora_a").has_value());
     CHECK_FALSE(parse_lora_tensor_name("blk.999999999999.attn_q.weight.lora_a").has_value());
 
-    // CLI spec parser (Unix, Windows drive letter, with & without scale, error cases)
+    // CLI spec parser (id=path[:scale] AND bare path[:scale], Unix + Windows drive letters)
     {
         auto r1 = parse_lora_cli_spec("code=/models/code-lora.gguf");
         REQUIRE(r1.ok());
@@ -765,7 +769,30 @@ TEST_CASE("WP2.3: LoRA tensor name parser, CLI spec parser, synthetic GGUF write
         CHECK(r3.value().path == std::filesystem::path("C:\\adapters\\my.gguf"));
         CHECK(r3.value().scale == doctest::Approx(1.0f));
 
-        CHECK_FALSE(parse_lora_cli_spec("no_equals_sign").ok());
+        // Bare path[:scale] derives id from filename stem (Windows drive-letter safe!)
+        auto r4 = parse_lora_cli_spec("C:\\models\\my-lora.gguf:0.8");
+        REQUIRE(r4.ok());
+        CHECK(r4.value().id == "my-lora");
+        CHECK(r4.value().path == std::filesystem::path("C:\\models\\my-lora.gguf"));
+        CHECK(r4.value().scale == doctest::Approx(0.8f));
+
+        auto r5 = parse_lora_cli_spec("C:\\models\\plain-lora.gguf");
+        REQUIRE(r5.ok());
+        CHECK(r5.value().id == "plain-lora");
+        CHECK(r5.value().path == std::filesystem::path("C:\\models\\plain-lora.gguf"));
+        CHECK(r5.value().scale == doctest::Approx(1.0f));
+
+        auto r6 = parse_lora_cli_spec("/models/runs/r=16/ablit.gguf:0.65");
+        REQUIRE(r6.ok());
+        CHECK(r6.value().id == "ablit");
+        CHECK(r6.value().path == std::filesystem::path("/models/runs/r=16/ablit.gguf"));
+        CHECK(r6.value().scale == doctest::Approx(0.65f));
+
+        CHECK_FALSE(parse_lora_cli_spec("").ok());
+        CHECK_FALSE(parse_lora_cli_spec("/").ok());
+        CHECK_FALSE(parse_lora_cli_spec(".").ok());
+        CHECK_FALSE(parse_lora_cli_spec("..").ok());
+        CHECK_FALSE(parse_lora_cli_spec("C:\\models\\").ok());
         CHECK_FALSE(parse_lora_cli_spec("=path.gguf").ok());
         CHECK_FALSE(parse_lora_cli_spec("id=").ok());
         CHECK_FALSE(parse_lora_cli_spec("id=path.gguf:").ok());
@@ -1837,5 +1864,477 @@ TEST_CASE("WP2.3: Exhaustive Zone 1 branch coverage for elastic_kv.cpp and lora_
         CHECK_FALSE(hook.apply_delta(dummy_s, 0u, 0u, ProjectionKind::AttnQ, nullptr, y_f32.data(), true, 1u, 4u, 4u, 0u).ok()); // null input
         CHECK_FALSE(hook.apply_delta(dummy_s, 0u, 0u, ProjectionKind::AttnQ, x_in.data(), nullptr, true, 1u, 4u, 4u, 0u).ok()); // null output
         CHECK_FALSE(hook.apply_delta(dummy_s, 0u, 0u, ProjectionKind::AttnQ, x_in.data(), y_f32.data(), true, 1u, 4u, 4u, 0u).ok()); // rank OOB
+    }
+}
+
+// ===========================================================================
+// 8. WP 2.3B: Pillar 1 TokenEmbd LoRA + Pillar 2 Defaults/Opt-Out + Pillar 3 Fingerprints
+// ===========================================================================
+TEST_CASE("WP2.3B: TokenEmbd LoRA GGUF, CPU math, apply_embedding_delta_host & shape checks") {
+    InMemFs fs;
+    constexpr uint32_t kVocab  = 5u;
+    constexpr uint32_t kHidden = 4u;
+    constexpr uint32_t kRank   = 2u;
+
+    // Adapter 1 (F32): A [vocab=5, rank=2], B [hidden=4, rank=2], alpha=4.0 (alpha/rank = 2.0)
+    SyntheticLoraSpec s1{};
+    s1.name         = "Embed-LoRA-F32";
+    s1.architecture = "muse-glimmer";
+    s1.alpha        = 4.0f;
+    SyntheticLoraPairSpec p1{};
+    p1.layer_idx = 0u;
+    p1.proj      = ProjectionKind::TokenEmbd;
+    p1.in_dim    = kVocab;
+    p1.out_dim   = kHidden;
+    p1.rank      = kRank;
+    p1.qtype     = GgufQuantType::F32;
+    p1.a_f32     = {
+        1.0f,  0.5f,   // tok 0
+        -0.5f, 1.0f,   // tok 1
+        0.25f, -0.25f, // tok 2
+        2.0f,  0.0f,   // tok 3
+        0.0f,  -1.5f,  // tok 4
+    };
+    p1.b_f32     = {
+        1.0f,  0.0f,   // h 0
+        0.0f,  1.0f,   // h 1
+        0.5f, -0.5f,   // h 2
+        -1.0f, 0.25f,  // h 3
+    };
+    s1.pairs = {p1};
+    REQUIRE(write_synthetic_lora_gguf("mem/emb_f32.gguf", s1, &fs).ok());
+
+    // Adapter 2 (BF16) and Adapter 3 (F16)
+    SyntheticLoraSpec s2 = s1;
+    s2.name              = "Embed-LoRA-BF16";
+    s2.alpha             = 2.0f; // alpha/rank = 1.0
+    s2.pairs[0].qtype    = GgufQuantType::BF16;
+    s2.pairs[0].a_f32    = {
+        0.5f, -0.5f,
+        1.0f,  0.25f,
+        -1.0f, 0.5f,
+        0.25f, 0.75f,
+        -0.5f, 0.0f,
+    };
+    REQUIRE(write_synthetic_lora_gguf("mem/emb_bf16.gguf", s2, &fs).ok());
+
+    SyntheticLoraSpec s3 = s1;
+    s3.name              = "Embed-LoRA-F16";
+    s3.pairs[0].qtype    = GgufQuantType::F16;
+    REQUIRE(write_synthetic_lora_gguf("mem/emb_f16.gguf", s3, &fs).ok());
+
+    // Adapter 4 (no TokenEmbd pair, only AttnQ)
+    SyntheticLoraSpec s4{};
+    s4.alpha = 4.0f;
+    s4.pairs = {SyntheticLoraPairSpec{0u, ProjectionKind::AttnQ, 4u, 4u, 2u, GgufQuantType::F16, {}, {}}};
+    REQUIRE(write_synthetic_lora_gguf("mem/no_emb.gguf", s4, &fs).ok());
+
+    LoraHook hook;
+    REQUIRE(hook.registry().load_from_gguf("mem/emb_f32.gguf", "e1", 0.5f, &fs).ok());
+    REQUIRE(hook.registry().load_from_gguf("mem/emb_bf16.gguf", "e2", 1.0f, &fs).ok());
+    REQUIRE(hook.registry().load_from_gguf("mem/emb_f16.gguf", "e3", 1.0f, &fs).ok());
+    REQUIRE(hook.registry().load_from_gguf("mem/no_emb.gguf", "noemb", 1.0f, &fs).ok());
+
+    const auto* e1_pair = hook.registry().find("e1")->find(0u, ProjectionKind::TokenEmbd);
+    REQUIRE(e1_pair != nullptr);
+    CHECK(e1_pair->in_dim == kVocab);
+    CHECK(e1_pair->out_dim == kHidden);
+    CHECK(e1_pair->rank == kRank);
+    CHECK(hook.registry().find("e1")->spec.content_hash != 0ull);
+
+    // Exact math check for e1 (default_scale=0.5, alpha=4, rank=2 => eff_scale = 0.5 * 4/2 = 1.0)
+    // Include valid tokens (0, 3) and out-of-range tokens (-1, 99)
+    const std::array<int32_t, 4> toks = {0, 3, -1, 99};
+    std::vector<float> res1(toks.size() * kHidden, 10.0f);
+    const std::array<ActiveLoraRef, 1> ref1_def = {ActiveLoraRef{"e1", 1.0f, /*use_default_scale=*/true}};
+    REQUIRE(lora_embedding_reference_cpu(hook.registry(), ref1_def, toks, res1, kHidden, kVocab).ok());
+
+    // tok=0: A=[1.0, 0.5], B rows: [1,0], [0,1], [0.5,-0.5], [-1,0.25] -> dot=[1.0, 0.5, 0.25, -0.875]
+    CHECK(res1[0] == doctest::Approx(11.0f));
+    CHECK(res1[1] == doctest::Approx(10.5f));
+    CHECK(res1[2] == doctest::Approx(10.25f));
+    CHECK(res1[3] == doctest::Approx(9.125f));
+    // tok=3: A=[2.0, 0.0] -> dot=[2.0, 0.0, 1.0, -2.0]
+    CHECK(res1[4] == doctest::Approx(12.0f));
+    CHECK(res1[5] == doctest::Approx(10.0f));
+    CHECK(res1[6] == doctest::Approx(11.0f));
+    CHECK(res1[7] == doctest::Approx(8.0f));
+    // Out-of-range tokens (-1, 99) untouched!
+    for (size_t i = 8u; i < res1.size(); ++i) {
+        CHECK(res1[i] == doctest::Approx(10.0f));
+    }
+
+    // Multi-adapter linear composition: e1 + e2 == delta(e1) + delta(e2)
+    std::vector<float> d1(toks.size() * kHidden, 0.0f);
+    std::vector<float> d2(toks.size() * kHidden, 0.0f);
+    std::vector<float> d_both(toks.size() * kHidden, 0.0f);
+    const std::array<ActiveLoraRef, 1> r1 = {ActiveLoraRef{"e1", 0.5f}};
+    const std::array<ActiveLoraRef, 1> r2 = {ActiveLoraRef{"e2", 0.75f}};
+    const std::array<ActiveLoraRef, 2> r12 = {r1[0], r2[0]};
+    REQUIRE(lora_embedding_reference_cpu(hook.registry(), r1, toks, d1, kHidden, kVocab).ok());
+    REQUIRE(lora_embedding_reference_cpu(hook.registry(), r2, toks, d2, kHidden, kVocab).ok());
+    REQUIRE(lora_embedding_reference_cpu(hook.registry(), r12, toks, d_both, kHidden, kVocab).ok());
+    for (size_t i = 0u; i < d_both.size(); ++i) {
+        CHECK(d_both[i] == doctest::Approx(d1[i] + d2[i]).epsilon(1e-5f));
+    }
+
+    // Zero-scale & adapter-without-TokenEmbd are clean no-ops
+    std::vector<float> untouched(toks.size() * kHidden, 3.5f);
+    const std::array<ActiveLoraRef, 2> noop_refs = {ActiveLoraRef{"e1", 0.0f}, ActiveLoraRef{"noemb", 1.0f}};
+    REQUIRE(lora_embedding_reference_cpu(hook.registry(), noop_refs, toks, untouched, kHidden, kVocab).ok());
+    for (float v : untouched) {
+        CHECK(v == doctest::Approx(3.5f));
+    }
+
+    // LoraHook::apply_embedding_delta_host & apply_embedding_delta validation branches
+    valinor::engine::runtime::HipStream dummy_s{};
+    std::vector<float> host_out(toks.size() * kHidden, 0.0f);
+    CHECK(hook.apply_embedding_delta_host(toks, host_out, kHidden, kVocab).ok()); // inactive no-op
+    CHECK(hook.apply_embedding_delta(dummy_s, nullptr, 0u, nullptr, kHidden, kVocab).ok()); // inactive no-op
+
+    REQUIRE(hook.set_active_adapters(ref1_def).ok()); // resolves default_scale=0.5!
+    REQUIRE(hook.active_adapters().size() == 1u);
+    CHECK(hook.active_adapters()[0].scale == doctest::Approx(0.5f));
+    CHECK_FALSE(hook.active_adapters()[0].use_default_scale);
+
+    REQUIRE(hook.apply_embedding_delta_host(toks, host_out, kHidden, kVocab).ok());
+    for (size_t i = 0u; i < host_out.size(); ++i) {
+        CHECK(host_out[i] == doctest::Approx(d1[i]).epsilon(1e-5f));
+    }
+    // Edge errors on lora_embedding_reference_cpu & apply_embedding_delta
+    CHECK(lora_embedding_reference_cpu(hook.registry(), {}, toks, host_out, kHidden, kVocab).ok());
+    CHECK(lora_embedding_reference_cpu(hook.registry(), r1, {}, host_out, kHidden, kVocab).ok());
+    CHECK(lora_embedding_reference_cpu(hook.registry(), r1, toks, host_out, 0u, kVocab).ok());
+    CHECK_FALSE(lora_embedding_reference_cpu(hook.registry(), r1, toks, host_out, kHidden, 0u).ok());
+    CHECK_FALSE(lora_embedding_reference_cpu(hook.registry(), r1, toks, std::span<float>(host_out.data(), 2u), kHidden, kVocab).ok());
+    CHECK_FALSE(lora_embedding_reference_cpu(hook.registry(), r1, toks, host_out, kHidden + 1u, kVocab).ok());
+    const std::array<ActiveLoraRef, 1> unknown_r = {ActiveLoraRef{"unknown", 1.0f}};
+    CHECK_FALSE(lora_embedding_reference_cpu(hook.registry(), unknown_r, toks, host_out, kHidden, kVocab).ok());
+
+    CHECK(hook.apply_embedding_delta(dummy_s, toks.data(), 0u, host_out.data(), kHidden, kVocab).ok());
+    CHECK(hook.apply_embedding_delta(dummy_s, toks.data(), 2u, host_out.data(), 0u, kVocab).ok());
+    CHECK_FALSE(hook.apply_embedding_delta(dummy_s, nullptr, 2u, host_out.data(), kHidden, kVocab).ok());
+    CHECK_FALSE(hook.apply_embedding_delta(dummy_s, toks.data(), 2u, nullptr, kHidden, kVocab).ok());
+    CHECK_FALSE(hook.apply_embedding_delta(dummy_s, toks.data(), 2u, host_out.data(), kHidden, 0u).ok());
+    CHECK_FALSE(hook.apply_embedding_delta(dummy_s, toks.data(), 2u, host_out.data(), kHidden, kVocab).ok()); // GPU ranks uninitialized
+
+    // Mismatched rank on token_embd GGUF rejected with structured log_diag_error
+    {
+        auto raw_ok = fs.read_all("mem/emb_f16.gguf");
+        REQUIRE(raw_ok.ok());
+        // Build minimal corrupt GGUF with token_embd.weight.lora_a [ne0=2, ne1=5] and lora_b [ne0=3, ne1=4]
+        std::vector<uint8_t> buf;
+        auto w_le = [&](auto v) {
+            const size_t p = buf.size();
+            buf.resize(p + sizeof(v));
+            std::memcpy(buf.data() + p, &v, sizeof(v));
+        };
+        auto w_str = [&](std::string_view s) {
+            w_le(static_cast<uint64_t>(s.size()));
+            buf.insert(buf.end(), s.begin(), s.end());
+        };
+        w_le(uint32_t{0x46554747u}); // GGUF
+        w_le(uint32_t{3u});          // v3
+        w_le(uint64_t{2u});          // 2 tensors
+        w_le(uint64_t{2u});          // 2 kv
+        w_str("general.type"); w_le(static_cast<uint32_t>(valinor::core::GgufValueType::String)); w_str("adapter");
+        w_str("adapter.type"); w_le(static_cast<uint32_t>(valinor::core::GgufValueType::String)); w_str("lora");
+        w_str("token_embd.weight.lora_a"); w_le(uint32_t{2u}); w_le(uint64_t{2u}); w_le(uint64_t{5u}); w_le(static_cast<uint32_t>(GgufQuantType::F16)); w_le(uint64_t{0u});
+        w_str("token_embd.weight.lora_b"); w_le(uint32_t{2u}); w_le(uint64_t{3u}); w_le(uint64_t{4u}); w_le(static_cast<uint32_t>(GgufQuantType::F16)); w_le(uint64_t{32u});
+        while ((buf.size() % 32u) != 0u) buf.push_back(0u);
+        buf.resize(buf.size() + 64u, 0u);
+        REQUIRE(fs.write_all("mem/emb_bad_rank.gguf", buf).ok());
+
+        valinor::core::ScopedDiagnosticCapture cap;
+        auto bad_r = load_lora_adapter_host("mem/emb_bad_rank.gguf", "bad_emb", 1.0f, &fs);
+        CHECK_FALSE(bad_r.ok());
+        CHECK(bad_r.error_code() == ErrorCode::CorruptFormat);
+        CHECK(cap.count() >= 1u);
+    }
+}
+
+TEST_CASE("WP2.3B: --lora-default CLI parsing, resolver, canonical fingerprints & protocol opt-out") {
+    // 1. parse_lora_default_cli_spec
+    {
+        auto d1 = parse_lora_default_cli_spec("ablit");
+        REQUIRE(d1.ok());
+        CHECK(d1.value().id == "ablit");
+        CHECK_FALSE(d1.value().has_explicit_scale);
+        CHECK_FALSE(d1.value().is_all);
+
+        auto d2 = parse_lora_default_cli_spec("ablit:0.6");
+        REQUIRE(d2.ok());
+        CHECK(d2.value().id == "ablit");
+        CHECK(d2.value().has_explicit_scale);
+        CHECK(d2.value().scale == doctest::Approx(0.6f));
+        CHECK_FALSE(d2.value().is_all);
+
+        auto d3 = parse_lora_default_cli_spec("ALL");
+        REQUIRE(d3.ok());
+        CHECK(d3.value().is_all);
+
+        CHECK_FALSE(parse_lora_default_cli_spec("").ok());
+        CHECK_FALSE(parse_lora_default_cli_spec(":0.5").ok());
+        CHECK_FALSE(parse_lora_default_cli_spec("ablit:").ok());
+        CHECK_FALSE(parse_lora_default_cli_spec("all:0.5").ok());
+        CHECK_FALSE(parse_lora_default_cli_spec("ablit:-0.1").ok());
+        CHECK_FALSE(parse_lora_default_cli_spec("ablit:150.0").ok());
+        CHECK_FALSE(parse_lora_default_cli_spec("ablit:nan").ok());
+        CHECK_FALSE(parse_lora_default_cli_spec("ablit:xyz").ok());
+    }
+
+    // 2. resolve_default_lora_cli_specs & resolve_default_lora_specs
+    {
+        valinor::core::ScopedDiagnosticCapture cap;
+        const std::vector<LoraCliSpec> cli_specs = {
+            LoraCliSpec{"zeta", "mem/z.gguf", 0.4f},
+            LoraCliSpec{"alpha", "mem/a.gguf", 0.8f},
+        };
+        const std::vector<LoraDefaultCliSpec> empty_defs;
+        auto r_empty = resolve_default_lora_cli_specs(cli_specs, empty_defs);
+        REQUIRE(r_empty.ok());
+        CHECK(r_empty.value().empty());
+
+        const std::vector<LoraDefaultCliSpec> def_all = {parse_lora_default_cli_spec("all").value()};
+        CHECK_FALSE(resolve_default_lora_cli_specs({}, def_all).ok()); // no --lora configured
+
+        auto r_all = resolve_default_lora_cli_specs(cli_specs, def_all);
+        REQUIRE(r_all.ok());
+        REQUIRE(r_all.value().size() == 2u);
+        CHECK(r_all.value()[0].adapter_id == "alpha");
+        CHECK(r_all.value()[0].scale == doctest::Approx(0.8f));
+        CHECK(r_all.value()[1].adapter_id == "zeta");
+        CHECK(r_all.value()[1].scale == doctest::Approx(0.4f));
+
+        // Explicit scale override + duplicate upsert
+        const std::vector<LoraDefaultCliSpec> def_ovr = {
+            parse_lora_default_cli_spec("all").value(),
+            parse_lora_default_cli_spec("alpha:0.25").value(),
+            parse_lora_default_cli_spec("zeta").value(),
+        };
+        auto r_ovr = resolve_default_lora_cli_specs(cli_specs, def_ovr);
+        REQUIRE(r_ovr.ok());
+        REQUIRE(r_ovr.value().size() == 2u);
+        CHECK(r_ovr.value()[0].scale == doctest::Approx(0.25f));
+        CHECK(r_ovr.value()[1].scale == doctest::Approx(0.4f));
+
+        const std::vector<LoraDefaultCliSpec> def_bad = {parse_lora_default_cli_spec("ghost").value()};
+        CHECK_FALSE(resolve_default_lora_cli_specs(cli_specs, def_bad).ok());
+        CHECK(cap.count() >= 2u);
+    }
+
+    // 3. LoraRegistry::compute_lora_fingerprint & resolve_default_lora_specs
+    {
+        InMemFs fs;
+        SyntheticLoraSpec sa{};
+        sa.alpha = 8.0f;
+        sa.seed  = 1111ull;
+        sa.pairs = {SyntheticLoraPairSpec{0u, ProjectionKind::AttnQ, 8u, 8u, 2u, GgufQuantType::F16, {}, {}}};
+        REQUIRE(write_synthetic_lora_gguf("mem/fa.gguf", sa, &fs).ok());
+
+        SyntheticLoraSpec sb = sa;
+        sb.seed = 2222ull;
+        REQUIRE(write_synthetic_lora_gguf("mem/fb.gguf", sb, &fs).ok());
+
+        LoraRegistry reg;
+        const std::vector<LoraDefaultCliSpec> def_a = {parse_lora_default_cli_spec("a").value()};
+        {
+            valinor::core::ScopedDiagnosticCapture cap;
+            CHECK_FALSE(resolve_default_lora_specs(reg, def_a).ok()); // empty registry
+        }
+        REQUIRE(reg.load_from_gguf("mem/fa.gguf", "a", 0.75f, &fs).ok());
+        REQUIRE(reg.load_from_gguf("mem/fb.gguf", "b", 0.50f, &fs).ok());
+
+        auto res_empty = resolve_default_lora_specs(reg, {});
+        REQUIRE(res_empty.ok());
+        CHECK(res_empty.value().empty());
+
+        const std::vector<LoraDefaultCliSpec> def_mix = {
+            parse_lora_default_cli_spec("all").value(),
+            parse_lora_default_cli_spec("b:0.9").value(),
+        };
+        auto res_mix = resolve_default_lora_specs(reg, def_mix);
+        REQUIRE(res_mix.ok());
+        REQUIRE(res_mix.value().size() == 2u);
+        CHECK(res_mix.value()[0].adapter_id == "a");
+        CHECK(res_mix.value()[0].scale == doctest::Approx(0.75f));
+        CHECK(res_mix.value()[1].adapter_id == "b");
+        CHECK(res_mix.value()[1].scale == doctest::Approx(0.9f));
+
+        {
+            valinor::core::ScopedDiagnosticCapture cap;
+            const std::vector<LoraDefaultCliSpec> def_unk = {parse_lora_default_cli_spec("nope").value()};
+            CHECK_FALSE(resolve_default_lora_specs(reg, def_unk).ok());
+            CHECK(cap.count() >= 1u);
+        }
+
+        // Fingerprint invariants
+        CHECK(reg.compute_lora_fingerprint({}) == 0ull);
+        const std::array<ActiveLoraRef, 2> zeros = {ActiveLoraRef{"a", 0.0f}, ActiveLoraRef{"", 1.0f}};
+        CHECK(reg.compute_lora_fingerprint(zeros) == 0ull);
+
+        const std::array<ActiveLoraRef, 1> a_def  = {ActiveLoraRef{"a", 1.0f, true}};
+        const std::array<ActiveLoraRef, 1> a_075  = {ActiveLoraRef{"a", 0.75f, false}};
+        const std::array<ActiveLoraRef, 1> a_050  = {ActiveLoraRef{"a", 0.50f, false}};
+        const std::array<ActiveLoraRef, 2> a_dup  = {ActiveLoraRef{"a", 0.25f}, ActiveLoraRef{"a", 0.50f}};
+        const std::array<ActiveLoraRef, 2> ab_1   = {ActiveLoraRef{"a", 0.75f}, ActiveLoraRef{"b", 0.50f}};
+        const std::array<ActiveLoraRef, 2> ba_1   = {ActiveLoraRef{"b", 0.50f}, ActiveLoraRef{"a", 0.75f}};
+
+        const uint64_t fp_a075 = reg.compute_lora_fingerprint(a_075);
+        CHECK(fp_a075 != 0ull);
+        CHECK(reg.compute_lora_fingerprint(a_def) == fp_a075);
+        CHECK(reg.compute_lora_fingerprint(a_dup) == fp_a075);
+        CHECK(reg.compute_lora_fingerprint(a_050) != fp_a075);
+        CHECK(reg.compute_lora_fingerprint(ab_1) == reg.compute_lora_fingerprint(ba_1));
+        CHECK(reg.compute_lora_fingerprint(ab_1) != fp_a075);
+
+        // Same ID with different weights MUST produce a different content_hash & fingerprint!
+        LoraRegistry reg2;
+        REQUIRE(reg2.load_from_gguf("mem/fb.gguf", "a", 0.75f, &fs).ok());
+        CHECK(reg2.compute_lora_fingerprint(a_075) != fp_a075);
+
+        // Manual register_adapter with content_hash==0 auto-computes non-zero content_hash
+        auto manual_w = load_lora_adapter_host("mem/fa.gguf", "manual", 1.0f, &fs);
+        REQUIRE(manual_w.ok());
+        manual_w.value().spec.content_hash = 0ull;
+        REQUIRE(reg2.register_adapter(std::move(manual_w.value())).ok());
+        CHECK(reg2.find("manual")->spec.content_hash != 0ull);
+    }
+
+    // 4. Protocol parsing across all 4 endpoints: omitted/null vs []/"none" opt-out vs default-scale flag
+    {
+        RuntimeConfigSnapshot rc{};
+
+        // Omitted & null => lora_explicit == false
+        auto r_omit = parse_openai_chat_request(
+            nlohmann::json{{"model", "m"}, {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "hi"}}})}},
+            rc, "m");
+        REQUIRE(r_omit.ok());
+        CHECK_FALSE(r_omit.value().lora_explicit);
+        CHECK(r_omit.value().lora_adapters.empty());
+
+        auto r_null = parse_openai_completions_request(
+            nlohmann::json{{"model", "m"}, {"prompt", "hi"}, {"lora", nullptr}}, rc, "m");
+        REQUIRE(r_null.ok());
+        CHECK_FALSE(r_null.value().lora_explicit);
+
+        // Explicit opt-out: "none" (case-insensitive) & []
+        auto r_none = parse_anthropic_messages_request(
+            nlohmann::json{{"model", "m"}, {"max_tokens", 8},
+                           {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "hi"}}})},
+                           {"lora", "NoNe"}},
+            rc, "m");
+        REQUIRE(r_none.ok());
+        CHECK(r_none.value().lora_explicit);
+        CHECK(r_none.value().lora_adapters.empty());
+
+        auto r_arr0 = parse_openai_responses_request(
+            nlohmann::json{{"model", "m"}, {"input", "hi"}, {"lora", nlohmann::json::array()}}, rc, "m");
+        REQUIRE(r_arr0.ok());
+        CHECK(r_arr0.value().lora_explicit);
+        CHECK(r_arr0.value().lora_adapters.empty());
+
+        // String form & object without scale set use_default_scale = true
+        auto r_str = parse_openai_responses_request(
+            nlohmann::json{{"model", "m"}, {"input", "hi"}, {"lora", "ablit"}}, rc, "m");
+        REQUIRE(r_str.ok());
+        CHECK(r_str.value().lora_explicit);
+        REQUIRE(r_str.value().lora_adapters.size() == 1u);
+        CHECK(r_str.value().lora_adapters[0].adapter_id == "ablit");
+        CHECK(r_str.value().lora_adapters[0].use_default_scale);
+
+        auto r_obj = parse_openai_chat_request(
+            nlohmann::json{{"model", "m"},
+                           {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "hi"}}})},
+                           {"lora", nlohmann::json::array({{{"id", "a"}}, {{"id", "b"}, {"scale", 0.5}}})}},
+            rc, "m");
+        REQUIRE(r_obj.ok());
+        CHECK(r_obj.value().lora_explicit);
+        REQUIRE(r_obj.value().lora_adapters.size() == 2u);
+        CHECK(r_obj.value().lora_adapters[0].use_default_scale);
+        CHECK_FALSE(r_obj.value().lora_adapters[1].use_default_scale);
+        CHECK(r_obj.value().lora_adapters[1].scale == doctest::Approx(0.5f));
+    }
+
+    // 5. Additional edge coverage: compute_lora_fingerprint NaN/negative/unknown,
+    //    lora_reference_cpu use_default_scale, lora_embedding_reference_cpu shape errors,
+    //    and LoraHook::apply_embedding_delta CPU validation + empty/zero host guards.
+    {
+        InMemFs fs;
+        SyntheticLoraSpec sp{};
+        sp.alpha = 4.0f;
+        SyntheticLoraPairSpec lp{};
+        lp.layer_idx = 0u;
+        lp.proj      = ProjectionKind::AttnQ;
+        lp.in_dim    = 4u;
+        lp.out_dim   = 4u;
+        lp.rank      = 2u;
+        lp.qtype     = GgufQuantType::F16;
+        lp.a_f32.assign(8u, 0.5f);
+        lp.b_f32.assign(8u, 0.25f);
+        sp.pairs.push_back(lp);
+
+        SyntheticLoraPairSpec ep{};
+        ep.layer_idx = 0u;
+        ep.proj      = ProjectionKind::TokenEmbd;
+        ep.in_dim    = 5u;
+        ep.out_dim   = 4u;
+        ep.rank      = 2u;
+        ep.qtype     = GgufQuantType::F16;
+        ep.a_f32.assign(10u, 0.5f);
+        ep.b_f32.assign(8u, 0.25f);
+        sp.pairs.push_back(ep);
+
+        REQUIRE(write_synthetic_lora_gguf("mem/edge_lora.gguf", sp, &fs).ok());
+        auto w = load_lora_adapter_host("mem/edge_lora.gguf", "edge", 0.5f, &fs);
+        REQUIRE(w.ok());
+
+        LoraHook hook;
+        REQUIRE(hook.registry().register_adapter(std::move(w.value())).ok());
+
+        // Non-finite, negative, and unknown adapter IDs in compute_lora_fingerprint
+        const std::vector<ActiveLoraRef> weird_refs = {
+            ActiveLoraRef{"edge", std::numeric_limits<float>::quiet_NaN(), false},
+            ActiveLoraRef{"edge", -1.0f, false},
+            ActiveLoraRef{"ghost_id", 1.0f, true},
+        };
+        CHECK(hook.registry().compute_lora_fingerprint(weird_refs) != 0ull);
+        const std::vector<ActiveLoraRef> only_bad = {
+            ActiveLoraRef{"edge", std::numeric_limits<float>::quiet_NaN(), false},
+            ActiveLoraRef{"edge", -0.5f, false},
+        };
+        CHECK(hook.registry().compute_lora_fingerprint(only_bad) == 0ull);
+
+        // lora_reference_cpu with use_default_scale = true
+        std::vector<uint16_t> x_f16(4u, f32_to_f16(1.0f));
+        std::vector<float> y_def(4u, 0.0f);
+        const std::vector<ActiveLoraRef> ref_def = {ActiveLoraRef{"edge", 99.0f, true}};
+        REQUIRE(lora_reference_cpu(
+                    hook.registry(), ref_def, 0u, ProjectionKind::AttnQ,
+                    x_f16, y_def, {}, 1u, 4u, 4u, 0u).ok());
+        CHECK(y_def[0] > 0.0f);
+
+        // lora_embedding_reference_cpu shape mismatch (vocab mismatch + hidden mismatch)
+        const std::vector<int32_t> tids = {0};
+        std::vector<float> res(8u, 0.0f);
+        CHECK_FALSE(lora_embedding_reference_cpu(
+                        hook.registry(), ref_def, tids, res, 4u, 99u).ok());
+        CHECK_FALSE(lora_embedding_reference_cpu(
+                        hook.registry(), ref_def, tids, res, 8u, 5u).ok());
+
+        // LoraHook::apply_embedding_delta_host empty/zero early returns + CPU apply_embedding_delta validation
+        REQUIRE(hook.set_active_adapters(ref_def).ok());
+        CHECK(hook.apply_embedding_delta_host({}, res, 4u, 5u).ok());
+        CHECK(hook.apply_embedding_delta_host(tids, res, 0u, 5u).ok());
+        valinor::engine::runtime::HipStream dummy_stream;
+        int32_t dummy_tid = 0;
+        float dummy_res   = 0.0f;
+        CHECK(hook.apply_embedding_delta(dummy_stream, &dummy_tid, 0u, &dummy_res, 4u, 5u).ok());
+        CHECK(hook.apply_embedding_delta(dummy_stream, nullptr, 1u, &dummy_res, 4u, 5u).code ==
+              ErrorCode::InvalidArgument);
+        CHECK(hook.apply_embedding_delta(dummy_stream, &dummy_tid, 1u, &dummy_res, 4u, 0u).code ==
+              ErrorCode::InvalidArgument);
+        CHECK(hook.apply_embedding_delta(dummy_stream, &dummy_tid, 1u, &dummy_res, 4u, 5u).code ==
+              ErrorCode::InvalidArgument); // GPU ranks uninitialized
     }
 }

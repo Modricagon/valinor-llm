@@ -4,6 +4,7 @@
 #include "valinor/engine/vision/image_preprocess.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <initializer_list>
 #include <limits>
@@ -155,6 +156,7 @@ core::Status parse_common_sampling(
         }
     }
     if (body.contains("lora") && !body["lora"].is_null()) {
+        req.lora_explicit = true;
         const auto& lj = body["lora"];
         if (lj.is_string()) {
             const std::string id = lj.get<std::string>();
@@ -164,12 +166,19 @@ core::Status parse_common_sampling(
                     "lora",
                     "Rejected request with empty string 'lora' adapter id",
                     "field=lora value=\"\"",
-                    "Provide a non-empty registered LoRA adapter id or omit the 'lora' field.");
+                    "Provide a non-empty registered LoRA adapter id, 'none' to opt out, or omit the 'lora' field.");
                 return core::Status::Error(
                     core::ErrorCode::InvalidArgument,
                     "lora adapter id must be a non-empty string");
             }
-            req.lora_adapters.push_back(engine::hooks::ActiveLoraRef{id, 1.0f});
+            std::string id_lower;
+            id_lower.reserve(id.size());
+            for (unsigned char c : id) {
+                id_lower.push_back(static_cast<char>(std::tolower(c)));
+            }
+            if (id_lower != "none") {
+                req.lora_adapters.push_back(engine::hooks::ActiveLoraRef{id, 1.0f, /*use_default_scale=*/true});
+            }
         } else if (lj.is_array()) {
             req.lora_adapters.reserve(lj.size());
             for (size_t idx = 0u; idx < lj.size(); ++idx) {
@@ -209,6 +218,7 @@ core::Status parse_common_sampling(
                         "lora[" + std::to_string(idx) + "].id must be non-empty");
                 }
                 float scale = 1.0f;
+                bool  use_default_scale = true;
                 if (elem.contains("scale") && !elem["scale"].is_null()) {
                     if (!elem["scale"].is_number()) {
                         (void)core::log_diag_warn(
@@ -216,7 +226,7 @@ core::Status parse_common_sampling(
                             "lora",
                             "Rejected 'lora' entry with non-numeric 'scale'",
                             "field=lora[" + std::to_string(idx) + "].scale id=" + id,
-                            "Provide a finite numeric 'scale' in [0, 100] or omit it to default to 1.0.");
+                            "Provide a finite numeric 'scale' in [0, 100] or omit it to use the adapter's default scale.");
                         return core::Status::Error(
                             core::ErrorCode::InvalidArgument,
                             "lora[" + std::to_string(idx) + "].scale must be a finite number in [0, 100]");
@@ -235,9 +245,10 @@ core::Status parse_common_sampling(
                             core::ErrorCode::InvalidArgument,
                             "lora[" + std::to_string(idx) + "].scale must be finite and in [0, 100]");
                     }
-                    scale = static_cast<float>(sd);
+                    scale             = static_cast<float>(sd);
+                    use_default_scale = false;
                 }
-                req.lora_adapters.push_back(engine::hooks::ActiveLoraRef{id, scale});
+                req.lora_adapters.push_back(engine::hooks::ActiveLoraRef{id, scale, use_default_scale});
             }
         } else {
             (void)core::log_diag_warn(
@@ -245,7 +256,7 @@ core::Status parse_common_sampling(
                 "lora",
                 "Rejected request with invalid 'lora' field type",
                 "field=lora expected=string_or_array",
-                "Pass 'lora' as a single adapter id string or an array of {\"id\", \"scale\"} objects.");
+                "Pass 'lora' as a single adapter id string ('none' to opt out) or an array of {\"id\", \"scale\"} objects.");
             return core::Status::Error(
                 core::ErrorCode::InvalidArgument,
                 "lora must be a string adapter id or an array of {\"id\", \"scale\"} objects");

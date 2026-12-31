@@ -119,6 +119,21 @@ uint32_t compute_header_crc32(std::span<const uint8_t> hdr) noexcept {
 // ---------------------------------------------------------------------------
 // KvCacheFingerprint
 // ---------------------------------------------------------------------------
+bool KvCacheFingerprint::matches_base_layout(const KvCacheFingerprint& other) const noexcept {
+    return model_fingerprint == other.model_fingerprint &&
+           architecture == other.architecture &&
+           n_layers == other.n_layers &&
+           n_head_kv == other.n_head_kv &&
+           head_dim == other.head_dim &&
+           block_size == other.block_size &&
+           swa_window == other.swa_window &&
+           kv_k_dtype == other.kv_k_dtype &&
+           kv_v_dtype == other.kv_v_dtype &&
+           world_size == other.world_size &&
+           tp_shard_hash == other.tp_shard_hash &&
+           cache_format_version == other.cache_format_version;
+}
+
 bool KvCacheFingerprint::is_valid() const noexcept {
     return !model_fingerprint.empty() &&
            !architecture.empty() &&
@@ -151,6 +166,10 @@ std::string KvCacheFingerprint::fingerprint_hash() const {
     h.update_u32_le(static_cast<uint32_t>(tp_shard_hash.size()));
     h.update(tp_shard_hash);
     h.update_u32_le(cache_format_version);
+    if (lora_fingerprint != 0ull) {
+        h.update_u8(0x4Cu);
+        h.update_u64_le(lora_fingerprint);
+    }
     return h.hex();
 }
 
@@ -241,6 +260,7 @@ core::Result<std::vector<uint8_t>> serialize_valkv(
 
     // Compute payload total size and SHA-256 over concatenated rank payloads (+ optional recurrent payloads).
     const bool has_recurrent = !snap.rank_recurrent_payloads.empty();
+    const bool has_lora_fp   = (snap.fingerprint.lora_fingerprint != 0ull);
     uint64_t total_payload = 0u;
     core::Sha256 payload_hasher;
     for (const auto& rp : snap.rank_payloads) {
@@ -274,9 +294,10 @@ core::Result<std::vector<uint8_t>> serialize_valkv(
     append_u32_le(out, 0u);
     // [16..24) payload_bytes
     append_u64_le(out, total_payload);
-    // [24..28) flags (bit 0 = pinned, bit 1 = has_recurrent_state)
+    // [24..28) flags (bit 0 = pinned, bit 1 = has_recurrent_state, bit 2 = has_lora_fingerprint)
     const uint32_t flags = (pinned ? kValkvFlagPinned : 0u) |
-                           (has_recurrent ? kValkvFlagHasRecurrentState : 0u);
+                           (has_recurrent ? kValkvFlagHasRecurrentState : 0u) |
+                           (has_lora_fp ? kValkvFlagHasLoraFingerprint : 0u);
     append_u32_le(out, flags);
     // [28..32) header_crc32 placeholder
     append_u32_le(out, 0u);
@@ -315,6 +336,9 @@ core::Result<std::vector<uint8_t>> serialize_valkv(
         for (const auto& rr : snap.rank_recurrent_payloads) {
             append_u64_le(out, static_cast<uint64_t>(rr.size()));
         }
+    }
+    if (has_lora_fp) {
+        append_u64_le(out, snap.fingerprint.lora_fingerprint);
     }
 
     const uint32_t header_bytes = static_cast<uint32_t>(out.size());
@@ -455,6 +479,12 @@ core::Result<ValkvHeaderInfo> parse_valkv_header(
             }
             info.rank_recurrent_payload_sizes[r] = rsz;
             sum_ranks += rsz;
+        }
+    }
+    if ((pinned_flag & kValkvFlagHasLoraFingerprint) != 0u) {
+        hr.read_u64_le(info.fingerprint.lora_fingerprint);
+        if (!hr.ok || info.fingerprint.lora_fingerprint == 0ull) {
+            return core::Status::Error(core::ErrorCode::CorruptFormat, "valkv: invalid lora_fingerprint field");
         }
     }
     if (sum_ranks != payload_bytes || hr.pos != header_bytes) {

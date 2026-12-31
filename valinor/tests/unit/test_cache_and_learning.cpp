@@ -2795,3 +2795,164 @@ TEST_CASE("WP 2.2B Hybrid .valkv Recurrent State (VALREC01) Serialization, Strea
         CHECK(deserialize_valkv(corrupt_rec, &fp).error_code() == ErrorCode::CorruptFormat);
     }
 }
+
+TEST_CASE("WP2.3B: LoRA-keyed KvCacheFingerprint, .valkv round-trip, RAM/Disk/Learner isolation") {
+    const auto dir = make_clean_temp_dir("wp23b_lora_cache");
+    const auto base_fp = make_test_fp(1u, 0u);
+    auto fp_a = base_fp;
+    fp_a.lora_fingerprint = 0x1122334455667788ULL;
+    auto fp_b = base_fp;
+    fp_b.lora_fingerprint = 0xAABBCCDDEEFF0011ULL;
+
+    CHECK(base_fp.matches_base_layout(fp_a));
+    CHECK(fp_a.matches_base_layout(fp_b));
+    CHECK(base_fp != fp_a);
+    CHECK(base_fp.fingerprint_hash() != fp_a.fingerprint_hash());
+    CHECK(fp_a.fingerprint_hash() != fp_b.fingerprint_hash());
+    {
+        auto diff_arch = base_fp;
+        diff_arch.architecture = "other";
+        CHECK_FALSE(base_fp.matches_base_layout(diff_arch));
+    }
+
+    const auto toks = make_token_vec(700, 64u);
+    const auto snap_base = make_test_snap(base_fp, toks, 128u);
+    const auto snap_a    = make_test_snap(fp_a, toks, 128u);
+    const auto snap_b    = make_test_snap(fp_b, toks, 128u);
+    CHECK(snap_base.prefix_key_hex() != snap_a.prefix_key_hex());
+    CHECK(snap_a.prefix_key_hex() != snap_b.prefix_key_hex());
+
+    // 1. .valkv binary serialization preserves legacy flag=0 for base & flag bit 2 for LoRA
+    {
+        auto b_base = serialize_valkv(snap_base, false, 1770001000LL);
+        auto b_a    = serialize_valkv(snap_a, true, 1770001001LL);
+        REQUIRE(b_base.ok());
+        REQUIRE(b_a.ok());
+        CHECK(b_a.value().size() == b_base.value().size() + 8u);
+
+        ValkvHeaderInfo hb{}, ha{};
+        auto dec_base = deserialize_valkv(b_base.value(), &base_fp, &hb);
+        auto dec_a    = deserialize_valkv(b_a.value(), &fp_a, &ha);
+        REQUIRE(dec_base.ok());
+        REQUIRE(dec_a.ok());
+        CHECK(hb.fingerprint.lora_fingerprint == 0ull);
+        CHECK(ha.fingerprint.lora_fingerprint == fp_a.lora_fingerprint);
+        CHECK(dec_a.value().fingerprint == fp_a);
+
+        // Cross-LoRA fingerprint mismatch rejected cleanly
+        CHECK(deserialize_valkv(b_a.value(), &base_fp).error_code() == ErrorCode::InvalidArgument);
+        CHECK(deserialize_valkv(b_a.value(), &fp_b).error_code() == ErrorCode::InvalidArgument);
+
+        // Corrupt header: kValkvFlagHasLoraFingerprint set with 0 lora_fingerprint rejected
+        auto bad_lora = b_a.value();
+        const uint32_t hdr_bytes =
+            static_cast<uint32_t>(bad_lora[12]) | (static_cast<uint32_t>(bad_lora[13]) << 8u) |
+            (static_cast<uint32_t>(bad_lora[14]) << 16u) | (static_cast<uint32_t>(bad_lora[15]) << 24u);
+        for (size_t i = 0u; i < 8u; ++i) {
+            bad_lora[hdr_bytes - 8u + i] = 0u;
+        }
+        const uint32_t c0 = crc32_ieee(std::span<const uint8_t>(bad_lora.data(), 28u), 0u);
+        const uint32_t c1 = crc32_ieee(std::span<const uint8_t>(bad_lora.data() + 32u, hdr_bytes - 32u), c0);
+        bad_lora[28] = static_cast<uint8_t>(c1 & 0xFFu);
+        bad_lora[29] = static_cast<uint8_t>((c1 >> 8u) & 0xFFu);
+        bad_lora[30] = static_cast<uint8_t>((c1 >> 16u) & 0xFFu);
+        bad_lora[31] = static_cast<uint8_t>((c1 >> 24u) & 0xFFu);
+        CHECK(parse_valkv_header(bad_lora, bad_lora.size()).error_code() == ErrorCode::CorruptFormat);
+    }
+
+    // 2. RamKvCachePool isolation & same-fingerprint-only ancestor replacement
+    {
+        RamKvCachePool pool(1024ull * 1024ull);
+        const auto short_toks = make_token_vec(700, 32u);
+        const auto long_toks  = make_token_vec(700, 64u);
+        const auto query_toks = make_token_vec(700, 80u);
+
+        REQUIRE(pool.put(make_test_snap(base_fp, short_toks, 128u), false));
+        REQUIRE(pool.put(make_test_snap(fp_a, long_toks, 128u), false));
+        // LoRA-A long snapshot MUST NOT replace Base short ancestor!
+        CHECK(pool.entry_count() == 2u);
+
+        auto hit_base = pool.lookup_best(query_toks, 0u, 0u, 0ull);
+        REQUIRE(hit_base.has_value());
+        CHECK(hit_base->usable_tokens == 32u);
+        CHECK(hit_base->snapshot.fingerprint.lora_fingerprint == 0ull);
+
+        auto hit_a = pool.lookup_best(query_toks, 0u, 0u, fp_a.lora_fingerprint);
+        REQUIRE(hit_a.has_value());
+        CHECK(hit_a->usable_tokens == 64u);
+        CHECK(hit_a->snapshot.fingerprint.lora_fingerprint == fp_a.lora_fingerprint);
+
+        CHECK_FALSE(pool.lookup_best(query_toks, 0u, 0u, fp_b.lora_fingerprint).has_value());
+    }
+
+    // 3. ConversationCacheManager (RAM + Disk + PromptLearner) restart & cross-LoRA isolation
+    {
+        FakeClock clk;
+        ConversationCacheConfig ccfg{};
+        ccfg.ram_budget_bytes        = 16ull * 1024ull * 1024ull;
+        ccfg.disk_enabled            = true;
+        ccfg.disk_budget_bytes       = 32ull * 1024ull * 1024ull;
+        ccfg.disk_dir                = dir / "kv";
+        ccfg.prompt_learn_enabled    = true;
+        ccfg.learned_prefixes_path   = dir / "learned.json";
+        ccfg.prompt_learn_min_tokens = 32u;
+        ccfg.prompt_learn_min_hits   = 2u;
+        ccfg.prompt_learn_max_pinned = 4u;
+
+        const auto p_base_1 = make_token_vec(800, 48u);
+        const auto p_a_1    = make_token_vec(800, 48u); // identical tokens, different LoRA!
+        const auto q_toks   = make_token_vec(800, 64u);
+
+        {
+            ConversationCacheManager mgr(ccfg, &clk);
+            REQUIRE(mgr.initialize(base_fp).ok());
+            mgr.start();
+
+            // Observe prompt twice under Base -> promotes under Base only (NOT LoRA-A!)
+            auto d_b1 = mgr.observe_prompt(p_base_1, false, 0ull);
+            CHECK_FALSE(d_b1.should_promote_pin);
+            auto d_a1 = mgr.observe_prompt(p_a_1, false, fp_a.lora_fingerprint);
+            CHECK_FALSE(d_a1.should_promote_pin); // Isolated recent_prompts ring!
+
+            auto d_a2 = mgr.observe_prompt(p_a_1, false, fp_a.lora_fingerprint);
+            CHECK(d_a2.should_promote_pin);
+            CHECK(d_a2.promote_prefix_tokens == 48u);
+
+            // Park snapshots under Base and LoRA-A
+            mgr.park_snapshot(make_test_snap(base_fp, p_base_1, 128u), false);
+            mgr.park_snapshot(make_test_snap(fp_a, p_a_1, 128u), true);
+            CHECK(mgr.has_exact_prefix(p_base_1, 0ull));
+            CHECK_FALSE(mgr.has_pinned_prefix(p_base_1, 0ull));
+            CHECK(mgr.has_pinned_prefix(p_a_1, fp_a.lora_fingerprint));
+            CHECK_FALSE(mgr.has_exact_prefix(p_a_1, fp_b.lora_fingerprint));
+
+            REQUIRE(mgr.flush_to_disk(5000u));
+            mgr.stop();
+        }
+
+        // Restart from disk: BOTH base and LoRA-A .valkv files MUST survive and remain isolated!
+        {
+            ConversationCacheConfig ccfg_disk_only = ccfg;
+            ccfg_disk_only.ram_budget_bytes = 0u;
+            ConversationCacheManager mgr2(ccfg_disk_only, &clk);
+            REQUIRE(mgr2.initialize(base_fp).ok());
+            CHECK(mgr2.stats().disk_entries == 2u);
+            CHECK(mgr2.stats().disk_incompatible_skipped_total == 0u);
+            CHECK(mgr2.stats().learned_prefixes_pinned == 1u);
+
+            auto hit_base = mgr2.lookup_best_prefix(q_toks, 0u, 0ull);
+            REQUIRE(hit_base.has_value());
+            CHECK(hit_base->snapshot.fingerprint.lora_fingerprint == 0ull);
+
+            auto hit_a = mgr2.lookup_best_prefix(q_toks, 0u, fp_a.lora_fingerprint);
+            REQUIRE(hit_a.has_value());
+            CHECK(hit_a->snapshot.fingerprint.lora_fingerprint == fp_a.lora_fingerprint);
+            CHECK(hit_a->pinned);
+
+            CHECK_FALSE(mgr2.lookup_best_prefix(q_toks, 0u, fp_b.lora_fingerprint).has_value());
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

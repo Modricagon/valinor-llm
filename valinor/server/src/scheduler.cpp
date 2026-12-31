@@ -828,16 +828,21 @@ void ServerScheduler::enqueue_pending_idle_park(
     std::vector<int32_t> tokens,
     uint32_t l_full,
     uint32_t l_prompt,
-    bool pinned) {
+    bool pinned,
+    uint64_t lora_fingerprint) {
     if (l_full < engine::kernels::kKvBlockSize || tokens.size() < l_full) {
         return;
     }
     tokens.resize(l_full);
 
-    // Replace any earlier pending snapshot that is superseded by this one so rapid multi-turn
-    // sessions (Turn 1 -> 2 -> 3 -> 4 -> 5) never queue duplicate exports. Never drop a queued
-    // pinned learned-prefix snapshot when enqueueing a newer unpinned turn!
+    // Replace any earlier pending snapshot in the SAME LoRA namespace that is superseded by this one
+    // so rapid multi-turn sessions (Turn 1 -> 2 -> 3 -> 4 -> 5) never queue duplicate exports.
+    // Never drop a queued pinned learned-prefix snapshot when enqueueing a newer unpinned turn!
     for (auto it = pending_idle_parks_.begin(); it != pending_idle_parks_.end();) {
+        if (it->lora_fingerprint != lora_fingerprint) {
+            ++it;
+            continue;
+        }
         if (pinned) {
             if (it->pinned && it->tokens == tokens) {
                 it = pending_idle_parks_.erase(it);
@@ -865,12 +870,13 @@ void ServerScheduler::enqueue_pending_idle_park(
     }
 
     PendingIdlePark p{};
-    p.tokens      = std::move(tokens);
-    p.l_full      = l_full;
-    p.l_prompt    = l_prompt;
-    p.ready_at_ns = now_steady_ns(clock_) +
-                    static_cast<int64_t>(cfg_.idle_park_delay_ms) * 1'000'000LL;
-    p.pinned      = pinned;
+    p.tokens           = std::move(tokens);
+    p.l_full           = l_full;
+    p.l_prompt         = l_prompt;
+    p.ready_at_ns      = now_steady_ns(clock_) +
+                         static_cast<int64_t>(cfg_.idle_park_delay_ms) * 1'000'000LL;
+    p.pinned           = pinned;
+    p.lora_fingerprint = lora_fingerprint;
     pending_idle_parks_.push_back(std::move(p));
 }
 
@@ -893,6 +899,7 @@ void ServerScheduler::flush_pending_idle_parks(bool force_all) {
     }
 
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
+    const uint64_t saved_runner_lora_fp = runner_->active_lora_fingerprint();
 
     while (!pending_idle_parks_.empty()) {
         if (!force_all) {
@@ -914,9 +921,10 @@ void ServerScheduler::flush_pending_idle_parks(bool force_all) {
         PendingIdlePark item = std::move(pending_idle_parks_.front());
         pending_idle_parks_.erase(pending_idle_parks_.begin());
 
+        runner_->set_active_lora_fingerprint(item.lora_fingerprint);
         const std::span<const int32_t> full_span(item.tokens.data(), item.l_full);
         if (item.pinned) {
-            if (!cache_manager_->has_pinned_prefix(full_span)) {
+            if (!cache_manager_->has_pinned_prefix(full_span, item.lora_fingerprint)) {
                 if (auto snap = runner_->export_prefix_kv(0u, full_span); snap.ok()) {
                     cache_manager_->park_snapshot(std::move(snap.value()), /*pinned=*/true);
                 } else if (snap.error_code() == core::ErrorCode::NotFound) {
@@ -935,7 +943,7 @@ void ServerScheduler::flush_pending_idle_parks(bool force_all) {
                         "Prefix remains tracked in metadata and will re-export on future promotion.");
                 }
             }
-        } else if (!cache_manager_->has_exact_prefix(full_span)) {
+        } else if (!cache_manager_->has_exact_prefix(full_span, item.lora_fingerprint)) {
             const uint32_t swa_floor =
                 (item.l_prompt >= kBs && item.l_prompt < item.l_full) ? item.l_prompt : 0u;
             if (auto snap = runner_->export_prefix_kv_with_swa_floor(0u, full_span, swa_floor);
@@ -944,6 +952,7 @@ void ServerScheduler::flush_pending_idle_parks(bool force_all) {
             }
         }
     }
+    runner_->set_active_lora_fingerprint(saved_runner_lora_fp);
 }
 
 void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
@@ -954,6 +963,9 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
     }
     // Flush deferred learned-prefixes.json writes cleanly AFTER [DONE] (outside TTFT!)
     cache_manager_->flush_learned_prefixes();
+
+    const uint64_t saved_runner_lora_fp = runner_->active_lora_fingerprint();
+    runner_->set_active_lora_fingerprint(slot.lora_fingerprint);
 
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
 
@@ -967,7 +979,7 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
         slot.pending_learned_prefix_tokens <= slot.prompt_tokens_vec.size()) {
         const std::span<const int32_t> pspan(
             slot.prompt_tokens_vec.data(), slot.pending_learned_prefix_tokens);
-        if (!cache_manager_->has_pinned_prefix(pspan)) {
+        if (!cache_manager_->has_pinned_prefix(pspan, slot.lora_fingerprint)) {
             const bool immediate_pinned_export =
                 (cfg_.idle_park_delay_ms == 0u) ||
                 (runner_->telemetry().overflow_ffn_layer_count > 0u);
@@ -999,7 +1011,8 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
                         slot.prompt_tokens_vec,
                         slot.pending_learned_prefix_tokens,
                         slot.pending_learned_prefix_tokens,
-                        /*pinned=*/true);
+                        /*pinned=*/true,
+                        slot.lora_fingerprint);
                 }
             }
         }
@@ -1018,7 +1031,7 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
     if (l_full >= kBs && l_full != promoted_tokens) {
         if (cfg_.idle_park_delay_ms == 0u) {
             const std::span<const int32_t> full_span(slot.full_history.data(), l_full);
-            if (!cache_manager_->has_exact_prefix(full_span)) {
+            if (!cache_manager_->has_exact_prefix(full_span, slot.lora_fingerprint)) {
                 const uint32_t swa_floor = (l_prompt >= kBs && l_prompt < l_full) ? l_prompt : 0u;
                 if (auto snap = runner_->export_prefix_kv_with_swa_floor(slot.seq_id, full_span, swa_floor);
                     snap.ok()) {
@@ -1026,9 +1039,10 @@ void ServerScheduler::park_slot_kv_on_finish(SlotContext& slot) {
                 }
             }
         } else {
-            enqueue_pending_idle_park(slot.full_history, l_full, l_prompt);
+            enqueue_pending_idle_park(slot.full_history, l_full, l_prompt, /*pinned=*/false, slot.lora_fingerprint);
         }
     }
+    runner_->set_active_lora_fingerprint(saved_runner_lora_fp);
 }
 
 ServerScheduler::~ServerScheduler() {
@@ -1420,6 +1434,7 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
     slot.has_emitted_visible_sse = false;
     slot.restored_loop        = false;
     slot.allow_prompt_cache   = true;
+    slot.lora_fingerprint     = 0ull;
     slot.pending_learned_prefix_tokens = 0u;
     slot.should_park_on_finish = false;
     slot.skip_pre_ttft_header  = false;
@@ -1862,8 +1877,15 @@ void ServerScheduler::finish_slot_ok(SlotContext& slot) {
     // Cap at `prompt_tokens + completion_tokens` so speculative overshoot past max_tokens / EOS
     // never promotes unemitted tokens into the radix prefix tree.
     if (!was_cancelled && runner_) {
+        const uint64_t saved_fp = runner_->active_lora_fingerprint();
+        if (saved_fp != slot.lora_fingerprint) {
+            runner_->set_active_lora_fingerprint(slot.lora_fingerprint);
+        }
         const uint32_t valid_tokens = prompt_toks + gen_toks;
         runner_->promote_decoded_prefix(slot.seq_id, valid_tokens);
+        if (saved_fp != slot.lora_fingerprint) {
+            runner_->set_active_lora_fingerprint(saved_fp);
+        }
     }
 
     // Export newly promoted pinned prefixes (and enqueue deferred idle park) BEFORE freeing seq_id!
@@ -1946,7 +1968,11 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         return false;
     }
 
-    const auto& req = job.req;
+    auto& req = job.req;
+    if (!req.lora_explicit && !cfg_.default_lora_adapters.empty()) {
+        req.lora_adapters = cfg_.default_lora_adapters;
+    }
+    uint64_t slot_lora_fp = 0ull;
     if (!req.lora_adapters.empty()) {
         if (!lora_hook_) {
             (void)core::log_diag_warn(
@@ -1955,7 +1981,7 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
                 "Rejected request specifying LoRA adapter(s) because none are registered",
                 "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
                     " requested_count=" + std::to_string(req.lora_adapters.size()),
-                "Start valinor-server with --lora <id=path[:scale]> or omit 'lora' from the request.");
+                "Start valinor-server with --lora <[id=]path[:scale]> or omit 'lora' from the request.");
             push_event(
                 job.ch,
                 StreamEvent{StreamEvent::Kind::Error, {}, {},
@@ -1973,10 +1999,18 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
                 "Rejected request with invalid or unknown LoRA adapter",
                 "request_id=" + req.request_id + " slot=" + std::to_string(slot.slot_id) +
                     " error=" + vst.to_string(),
-                "Verify every requested LoRA adapter id was registered via --lora <id=path[:scale]>.");
+                "Verify every requested LoRA adapter id was registered via --lora <[id=]path[:scale]>.");
             push_event(job.ch, StreamEvent{StreamEvent::Kind::Error, {}, {}, vst}, true);
             return false;
         }
+        for (auto& ref : req.lora_adapters) {
+            if (ref.use_default_scale) {
+                const auto* adp = lora_hook_->registry().find(ref.adapter_id);
+                ref.scale             = adp->spec.default_scale;
+                ref.use_default_scale = false;
+            }
+        }
+        slot_lora_fp = lora_hook_->registry().compute_lora_fingerprint(req.lora_adapters);
     }
     std::vector<int32_t> prompt_tokens;
     std::string          rendered_chat_prompt;
@@ -2385,7 +2419,8 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
         (runtime_config_ != nullptr) ? rc.enable_prompt_cache : cfg_.enable_prompt_cache;
     slot.allow_prompt_cache =
         server_cache_on && slot.req.cache_prompt && !slot.restored_loop &&
-        slot.slot_image_spans.empty() && slot.req.lora_adapters.empty();
+        slot.slot_image_spans.empty();
+    slot.lora_fingerprint              = slot_lora_fp;
     slot.pending_learned_prefix_tokens = 0u;
     slot.should_park_on_finish         = false;
     slot.forced_tokens_queue.clear();
@@ -2691,6 +2726,13 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     uint32_t matched_tok = 0u;
     uint32_t seq_after   = 0u;
 
+    // Bind active LoRA + runner LoRA cache namespace BEFORE probing VRAM/RAM/Disk prefix caches
+    // so prefix lookups, imports, and prefill all execute in the exact active LoRA namespace!
+    if (auto lst = bind_active_lora(slot.req.lora_adapters); !lst.ok()) {
+        fail_slot(slot, lst);
+        return;
+    }
+
     // Tier 2 (RAM) -> Tier 3 (Disk) KV prefix restoration BEFORE prefill runs!
     // Skip KV prefix restoration when prompt caching is disabled (--no-cache-prompt / cache_prompt: false),
     // when a per-request custom loop_count override is active, OR when multimodal images are present.
@@ -2704,7 +2746,8 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         if (should_import_external_prefix(vram_matched, max_usable)) {
             const uint32_t min_usable_floor =
                 vram_matched + kDefaultMinExternalPrefixImportGain - 1u;
-            if (auto restored = cache_manager_->lookup_best_prefix(slot.prompt_tokens_vec, min_usable_floor);
+            if (auto restored = cache_manager_->lookup_best_prefix(
+                    slot.prompt_tokens_vec, min_usable_floor, slot.lora_fingerprint);
                 restored.has_value() &&
                 should_import_external_prefix(vram_matched, restored->usable_tokens)) {
                 (void)runner_->import_prefix_kv(restored->snapshot, restored->pinned);
@@ -2727,11 +2770,6 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     // Defense-in-depth (STAGE-C-HIGH-1): release any lingering lazy modality lease when
     // the drafter is evicted so multi-chunk tail restore or overflow staging never hits DynamicPool OOM.
     release_lazy_vision_for_drafter_if_needed();
-
-    if (auto lst = bind_active_lora(slot.req.lora_adapters); !lst.ok()) {
-        fail_slot(slot, lst);
-        return;
-    }
 
     if (!use_bounded_slice && slot.prompt_cursor == 0u) {
         if (drafter_ != nullptr && !is_gpu_runner && attach_drafter) {
@@ -2931,12 +2969,16 @@ void ServerScheduler::on_slot_prefill_complete(SlotContext& slot) {
 
     // 1. Pure-CPU shared system-prompt learning & VRAM Radix pin metadata (ZERO GPU D2H inside TTFT!)
     const auto learn = cache_manager_->observe_prompt(
-        slot.prompt_tokens_vec, slot.req.has_ephemeral_cache_hint);
-    for (const auto& [old_key, old_toks] : learn.unpinned_evictions) {
+        slot.prompt_tokens_vec, slot.req.has_ephemeral_cache_hint, slot.lora_fingerprint);
+    for (size_t ei = 0u; ei < learn.unpinned_evictions.size(); ++ei) {
+        const auto& [old_key, old_toks] = learn.unpinned_evictions[ei];
+        const uint64_t ev_lora_fp       = learn.unpinned_eviction_lora_fingerprints[ei];
+        runner_->set_active_lora_fingerprint(ev_lora_fp);
         (void)runner_->unpin_vram_prefix(old_toks);
+        runner_->set_active_lora_fingerprint(slot.lora_fingerprint);
         cache_manager_->unpin_prefix_key(old_key);
         for (auto pit = pending_idle_parks_.begin(); pit != pending_idle_parks_.end();) {
-            if (pit->pinned && pit->tokens == old_toks) {
+            if (pit->pinned && pit->lora_fingerprint == ev_lora_fp && pit->tokens == old_toks) {
                 pit = pending_idle_parks_.erase(pit);
             } else {
                 ++pit;
@@ -2948,7 +2990,7 @@ void ServerScheduler::on_slot_prefill_complete(SlotContext& slot) {
         learn.promote_prefix_tokens <= slot.prompt_tokens_vec.size()) {
         const std::span<const int32_t> pspan(slot.prompt_tokens_vec.data(), learn.promote_prefix_tokens);
         if (learn.should_promote_pin ||
-            (learn.matched_pinned_prefix && !cache_manager_->has_pinned_prefix(pspan))) {
+            (learn.matched_pinned_prefix && !cache_manager_->has_pinned_prefix(pspan, slot.lora_fingerprint))) {
             const uint32_t swa_window = std::max(
                 runner_->spec().swa_window, runner_->kv_cache_fingerprint().swa_window);
             bool swa_tail_resident = true;
@@ -3432,6 +3474,7 @@ void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
     vision_encoder_.reset();
     runner_.reset();
     last_bound_lora_.clear();
+    last_bound_lora_fp_ = 0ull;
     lora_hook_.reset();
     if (health_guard_) {
         health_guard_->set_baseline_vram_bytes(0u);
@@ -3514,9 +3557,10 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
             "model loader returned null runner (prior_model_state=" + prior_state + ")");
     }
 
-    lora_hook_         = std::move(bundle.lora_hook);
+    lora_hook_          = std::move(bundle.lora_hook);
     last_bound_lora_.clear();
-    runner_            = std::move(bundle.runner);
+    last_bound_lora_fp_ = 0ull;
+    runner_             = std::move(bundle.runner);
     vision_encoder_    = std::move(bundle.vision_encoder);
     modality_encoder_  = vision_encoder_;
     modality_lazy_gpu_ = vision_encoder_ ? vision_encoder_->config().lazy_gpu : true;
@@ -4294,6 +4338,10 @@ std::vector<std::string> ServerScheduler::registered_lora_ids() const {
 core::Status ServerScheduler::bind_active_lora(std::span<const engine::hooks::ActiveLoraRef> adapters) {
     if (!lora_hook_) {
         if (adapters.empty()) {
+            last_bound_lora_fp_ = 0ull;
+            if (runner_) {
+                runner_->set_active_lora_fingerprint(0ull);
+            }
             return core::Status::Ok();
         }
         return core::Status::Error(
@@ -4301,17 +4349,24 @@ core::Status ServerScheduler::bind_active_lora(std::span<const engine::hooks::Ac
             "unknown LoRA adapter id '" + adapters.front().adapter_id +
                 "' (no --lora adapters are loaded on this server)");
     }
+    const uint64_t next_fp = lora_hook_->registry().compute_lora_fingerprint(adapters);
     const bool unchanged =
         (adapters.size() == last_bound_lora_.size()) &&
-        std::equal(adapters.begin(), adapters.end(), last_bound_lora_.begin());
+        std::equal(adapters.begin(), adapters.end(), last_bound_lora_.begin()) &&
+        (last_bound_lora_fp_ == next_fp);
     if (unchanged) {
+        if (runner_) {
+            runner_->set_active_lora_fingerprint(next_fp);
+        }
         return core::Status::Ok();
     }
     if (auto st = lora_hook_->set_active_adapters(adapters); !st.ok()) {
         return st;
     }
     last_bound_lora_.assign(adapters.begin(), adapters.end());
+    last_bound_lora_fp_ = next_fp;
     if (runner_) {
+        runner_->set_active_lora_fingerprint(next_fp);
         runner_->reset_graphs();
     }
     return core::Status::Ok();

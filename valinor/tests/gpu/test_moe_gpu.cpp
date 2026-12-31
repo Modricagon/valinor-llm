@@ -1219,6 +1219,14 @@ TEST_CASE("WP2.2A GPU: Mixed VRAM + Pinned Host Overflow bit-exact, TP=2 960/896
                 calls.push_back(Call{rank, layer_idx, proj, out_is_f32, T, in_dim, out_dim, out_row_offset});
                 return Status::Ok();
             }
+            Status apply_embedding_delta(
+                const HipStream&, const int32_t*, uint32_t, float*, uint32_t, uint32_t) override {
+                return Status::Ok();
+            }
+            Status apply_embedding_delta_host(
+                std::span<const int32_t>, std::span<float>, uint32_t, uint32_t) override {
+                return Status::Ok();
+            }
         };
 
         const uint32_t H = 128u;

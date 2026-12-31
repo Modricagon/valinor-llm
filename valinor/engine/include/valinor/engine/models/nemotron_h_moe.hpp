@@ -92,6 +92,12 @@ public:
         bool moe_shadow_patch) noexcept override;
 
     // Hybrid KV + VALREC01 snapshot export/import for --cache-ram / --cache-disk.
+    void set_active_lora_fingerprint(uint64_t fingerprint) noexcept override {
+        active_lora_fingerprint_         = fingerprint;
+        kv_fingerprint_.lora_fingerprint = fingerprint;
+        prefix_tree_.set_active_namespace(fingerprint);
+    }
+    [[nodiscard]] uint64_t active_lora_fingerprint() const noexcept override { return active_lora_fingerprint_; }
     [[nodiscard]] kv::KvCacheFingerprint kv_cache_fingerprint() const override { return kv_fingerprint_; }
     [[nodiscard]] uint32_t match_vram_prefix_tokens(std::span<const int32_t> tokens) const override;
     [[nodiscard]] core::Result<kv::KvPrefixSnapshot> export_prefix_kv(
@@ -499,6 +505,7 @@ private:
 #endif
     std::string                                 model_fingerprint_;
     kv::KvCacheFingerprint                      kv_fingerprint_{};
+    uint64_t                                    active_lora_fingerprint_ = 0ull;
     runtime::TpWorld                            tp_world_{};
     std::vector<RankState>                      ranks_;
     void put_recurrent_prefix_cache(std::string key, std::vector<std::vector<uint8_t>> rank_blobs);

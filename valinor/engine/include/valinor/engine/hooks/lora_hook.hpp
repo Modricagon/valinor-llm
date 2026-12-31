@@ -35,8 +35,8 @@ struct ParsedLoraTensorName {
 
 // Pure Zone 1 GGUF LoRA tensor name parser:
 // Supports blk.<L>.{attn_q,attn_k,attn_v,attn_gate,attn_output,ffn_gate,ffn_up,ffn_down,
-//                   ssm_in,ssm_out,ffn_up_shexp,ffn_down_shexp}.weight.lora_{a,b}
-// and output.weight.lora_{a,b} (LmHead).
+//                   ssm_in,ssm_out,ffn_up_shexp,ffn_down_shexp}.weight.lora_{a,b},
+// output.weight.lora_{a,b} (LmHead), and token_embd.weight.lora_{a,b} (TokenEmbd).
 [[nodiscard]] std::optional<ParsedLoraTensorName> parse_lora_tensor_name(std::string_view name) noexcept;
 
 struct LoraCliSpec {
@@ -45,8 +45,19 @@ struct LoraCliSpec {
     float                 scale = 1.0f;
 };
 
-// Pure Zone 1 CLI parser for `--lora <id=path[:scale]>` (Windows drive-letter safe!).
+// Pure Zone 1 CLI parser for `--lora <[id=]path[:scale]>` (Windows drive-letter safe!).
+// When `<id=>` is omitted, derives canonical adapter id from the filename stem.
 [[nodiscard]] core::Result<LoraCliSpec> parse_lora_cli_spec(std::string_view raw);
+
+struct LoraDefaultCliSpec {
+    std::string id;
+    float       scale              = 1.0f;
+    bool        has_explicit_scale = false;
+    bool        is_all             = false;
+};
+
+// Pure Zone 1 CLI parser for `--lora-default <id|id:scale|all>`.
+[[nodiscard]] core::Result<LoraDefaultCliSpec> parse_lora_default_cli_spec(std::string_view raw);
 
 struct LoraKey {
     uint32_t       layer_idx = 0u;
@@ -64,11 +75,11 @@ struct LoraKeyHash {
 struct LoraTensorPairHost {
     uint32_t              layer_idx = 0u;
     ProjectionKind        proj      = ProjectionKind::AttnQ;
-    uint32_t              in_dim    = 0u;
-    uint32_t              out_dim   = 0u;
+    uint32_t              in_dim    = 0u; // vocab_size for TokenEmbd
+    uint32_t              out_dim   = 0u; // hidden_size for TokenEmbd
     uint32_t              rank      = 0u;
-    std::vector<uint16_t> a_f16; // Row-major [rank, in_dim] FP16
-    std::vector<uint16_t> b_f16; // Row-major [out_dim, rank] FP16
+    std::vector<uint16_t> a_f16; // Row-major [rank, in_dim] FP16 (or [vocab_size, rank] for TokenEmbd)
+    std::vector<uint16_t> b_f16; // Row-major [out_dim, rank] FP16 (or [hidden_size, rank] for TokenEmbd)
 };
 
 struct LoraAdapterSpec {
@@ -80,6 +91,7 @@ struct LoraAdapterSpec {
     float                 default_scale    = 1.0f;
     uint32_t              max_rank         = 0u;
     uint64_t              total_fp16_bytes = 0u;
+    uint64_t              content_hash     = 0u; // Deterministic SHA-256-derived hash over loaded weights
 };
 
 struct LoraAdapterWeights {
@@ -92,10 +104,16 @@ struct LoraAdapterWeights {
 
 struct ActiveLoraRef {
     std::string adapter_id;
-    float       scale = 1.0f;
+    float       scale             = 1.0f;
+    bool        use_default_scale = false;
 
     bool operator==(const ActiveLoraRef&) const noexcept = default;
 };
+
+// Pure Zone 1 validator/resolver for startup `--lora` + `--lora-default` CLI specs (fail-fast before model load).
+[[nodiscard]] core::Result<std::vector<ActiveLoraRef>> resolve_default_lora_cli_specs(
+    std::span<const LoraCliSpec> lora_specs,
+    std::span<const LoraDefaultCliSpec> default_specs);
 
 // Clean-room GGUF LoRA parser (supports F32, F16, BF16 LoRA tensors -> aligned FP16 host weights).
 [[nodiscard]] core::Result<LoraAdapterWeights> load_lora_adapter_host(
@@ -155,9 +173,18 @@ public:
     // Validates that every ActiveLoraRef references a registered adapter with finite scale in [0, kMaxLoraScale].
     [[nodiscard]] core::Status validate_active_adapters(std::span<const ActiveLoraRef> active) const;
 
+    // Canonical deterministic 64-bit fingerprint over active (adapter_id, content_hash, scale).
+    // CRITICAL INVARIANT: empty active list or all-zero scales ALWAYS returns 0ull (base-model parity).
+    [[nodiscard]] uint64_t compute_lora_fingerprint(std::span<const ActiveLoraRef> active) const noexcept;
+
 private:
     std::unordered_map<std::string, LoraAdapterWeights> adapters_;
 };
+
+// Resolves `--lora-default` specs against a populated LoraRegistry (fails fast on unknown adapter IDs).
+[[nodiscard]] core::Result<std::vector<ActiveLoraRef>> resolve_default_lora_specs(
+    const LoraRegistry& registry,
+    std::span<const LoraDefaultCliSpec> default_specs);
 
 // Exact FP64-accumulated CPU reference for linear multi-adapter LoRA composition + TP row slicing.
 // Accumulates into `output_f32` (if non-empty) and/or `output_f16` (if non-empty).
@@ -173,6 +200,16 @@ private:
     uint32_t in_dim,
     uint32_t out_dim,
     uint32_t out_row_offset = 0u);
+
+// Exact FP64-accumulated CPU reference for linear multi-adapter TokenEmbd LoRA composition.
+// Accumulates delta into `residual_f32` ([T, hidden_size], FP32); out-of-range token IDs are skipped safely.
+[[nodiscard]] core::Status lora_embedding_reference_cpu(
+    const LoraRegistry& registry,
+    std::span<const ActiveLoraRef> active,
+    std::span<const int32_t> token_ids,
+    std::span<float> residual_f32,
+    uint32_t hidden_size,
+    uint32_t vocab_size);
 
 // ---------------------------------------------------------------------------
 // LoraAdapterGpu — Per-Rank Static RAII GPU Resident Weights
@@ -249,6 +286,22 @@ public:
         uint32_t out_dim,
         uint32_t out_row_offset) override;
 
+    // ILoRAHook override: accumulates token_embd LoRA delta into residual_f32_dev ([T, hidden_size], FP32).
+    [[nodiscard]] core::Status apply_embedding_delta(
+        const runtime::HipStream& stream,
+        const int32_t* token_ids_dev,
+        uint32_t T,
+        float* residual_f32_dev,
+        uint32_t hidden_size,
+        uint32_t vocab_size) override;
+
+    // ILoRAHook override: accumulates token_embd LoRA delta on host into residual_f32 ([T, hidden_size], FP32).
+    [[nodiscard]] core::Status apply_embedding_delta_host(
+        std::span<const int32_t> token_ids,
+        std::span<float> residual_f32,
+        uint32_t hidden_size,
+        uint32_t vocab_size) override;
+
 private:
     struct RankGpuState {
         int                      device_id = -1;
@@ -295,6 +348,18 @@ struct LoraProjBAddParams {
     float        eff_scale      = 1.0f;
 };
 
+struct LoraEmbedAddParams {
+    const int32_t* token_ids    = nullptr; // [T] int32 device token IDs
+    const void*    a_f16        = nullptr; // [vocab_size, rank] FP16
+    const void*    b_f16        = nullptr; // [hidden_size, rank] FP16
+    float*         residual_f32 = nullptr; // [T, hidden_size] FP32
+    uint32_t       T            = 0u;
+    uint32_t       rank         = 0u;
+    uint32_t       hidden_size  = 0u;
+    uint32_t       vocab_size   = 0u;
+    float          eff_scale    = 1.0f;
+};
+
 namespace detail {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
 [[nodiscard]] core::Status hip_launch_lora_proj_a(
@@ -304,6 +369,10 @@ namespace detail {
 [[nodiscard]] core::Status hip_launch_lora_proj_b_add(
     const runtime::HipStream& stream,
     const LoraProjBAddParams& params);
+
+[[nodiscard]] core::Status hip_launch_lora_embed_add_f32(
+    const runtime::HipStream& stream,
+    const LoraEmbedAddParams& params);
 #endif
 } // namespace detail
 

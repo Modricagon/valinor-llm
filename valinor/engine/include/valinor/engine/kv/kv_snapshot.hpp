@@ -18,6 +18,7 @@ inline constexpr uint32_t         kValkvFormatVersion          = 1u;
 inline constexpr size_t           kValkvPreambleBytes          = 72u;
 inline constexpr uint32_t         kValkvFlagPinned             = 1u;
 inline constexpr uint32_t         kValkvFlagHasRecurrentState  = 2u;
+inline constexpr uint32_t         kValkvFlagHasLoraFingerprint = 4u;
 
 // ---------------------------------------------------------------------------
 // KvCacheFingerprint — Cryptographic Identity of a Model + KV + TP Layout
@@ -36,8 +37,10 @@ struct KvCacheFingerprint {
     uint32_t         world_size           = 1u;
     std::string      tp_shard_hash;
     uint32_t         cache_format_version = kValkvFormatVersion;
+    uint64_t         lora_fingerprint     = 0ull; // 0ull => base model (no active LoRA; 100% legacy .valkv parity)
 
     [[nodiscard]] bool operator==(const KvCacheFingerprint&) const noexcept = default;
+    [[nodiscard]] bool matches_base_layout(const KvCacheFingerprint& other) const noexcept;
     [[nodiscard]] bool is_valid() const noexcept;
     [[nodiscard]] std::string fingerprint_hash() const;
 };

@@ -2221,6 +2221,7 @@ void NemotronHMoeRunner::rebuild_kv_fingerprint() {
     kv_fingerprint_.kv_v_dtype           = load_cfg_.kv_v_dtype;
     kv_fingerprint_.world_size           = world_size();
     kv_fingerprint_.cache_format_version = kv::kValkvFormatVersion;
+    kv_fingerprint_.lora_fingerprint     = active_lora_fingerprint_;
     core::Sha256 sh;
     sh.update_u32_le(world_size());
     sh.update_u32_le(n_mamba_layers_);
@@ -2409,6 +2410,12 @@ core::Status NemotronHMoeRunner::record_single_gpu_forward(
         if (auto st = kernels::embed_lookup_repacked(
                 stream, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !st.ok()) {
             return st;
+        }
+        if (load_cfg_.lora_hook != nullptr) {
+            if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                    stream, rs.active_tokens_dev, T, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                return lst;
+            }
         }
     }
 
@@ -2656,6 +2663,12 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
     if (auto st = kernels::embed_lookup_repacked(
             stream, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !st.ok()) {
         return st;
+    }
+    if (load_cfg_.lora_hook != nullptr) {
+        if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                stream, rs.active_tokens_dev, T, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+            return lst;
+        }
     }
     {
         kernels::MTurnParams mt0{};
@@ -2919,6 +2932,12 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_prefill_rank(
         if (auto st = kernels::embed_lookup_repacked(
                 stream, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !st.ok()) {
             return st;
+        }
+        if (load_cfg_.lora_hook != nullptr) {
+            if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                    stream, rs.active_tokens_dev, T, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                return lst;
+            }
         }
     }
     {
@@ -3471,6 +3490,12 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                 if (auto est = kernels::embed_lookup_repacked(
                         strm, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !est.ok()) {
                     return est;
+                }
+                if (load_cfg_.lora_hook != nullptr) {
+                    if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                            strm, rs.active_tokens_dev, T, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                        return lst;
+                    }
                 }
                 kernels::MTurnParams mt0{};
                 mt0.residual_f32   = rs.residual_f32;
@@ -4433,6 +4458,12 @@ core::Status NemotronHMoeRunner::record_single_gpu_batched_decode(
             stream, rs.W_embd, rs.active_tokens_dev, B, rs.residual_f32, 1.0f); !st.ok()) {
         return st;
     }
+    if (load_cfg_.lora_hook != nullptr) {
+        if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                stream, rs.active_tokens_dev, B, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+            return lst;
+        }
+    }
     {
         kernels::MTurnParams mt0{};
         mt0.residual_f32   = rs.residual_f32;
@@ -4573,6 +4604,12 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_batched_decode_rank(
     if (auto st = kernels::embed_lookup_repacked(
             stream, rs.W_embd, rs.active_tokens_dev, B, rs.residual_f32, 1.0f); !st.ok()) {
         return st;
+    }
+    if (load_cfg_.lora_hook != nullptr) {
+        if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                stream, rs.active_tokens_dev, B, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+            return lst;
+        }
     }
     {
         kernels::MTurnParams mt0{};
@@ -5050,6 +5087,10 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                     if (!dg.ok()) return dg.status();
                     if (auto est = kernels::embed_lookup_repacked(
                             strm, rs.W_embd, rs.active_tokens_dev, B, rs.residual_f32, 1.0f); !est.ok()) return est;
+                    if (load_cfg_.lora_hook != nullptr) {
+                        if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                                strm, rs.active_tokens_dev, B, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) return lst;
+                    }
                     kernels::MTurnParams mt0{};
                     mt0.residual_f32   = rs.residual_f32;
                     mt0.pre_norm_w_f32 = rs.layers[0].pre_norm_w_f32;

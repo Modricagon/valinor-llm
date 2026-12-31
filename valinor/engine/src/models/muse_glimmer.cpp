@@ -2610,6 +2610,12 @@ core::Status MuseGlimmerRunner::record_single_gpu_forward(
                 stream, rs.W_embd, rs.active_tokens_dev, T, sv.residual_f32, 1.0f); !st.ok()) {
             return st;
         }
+        if (load_cfg_.lora_hook != nullptr) {
+            if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                    stream, rs.active_tokens_dev, T, sv.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                return lst;
+            }
+        }
         if (auto st = inject_image_embeddings_after_lookup(rs, stream, T, sv.residual_f32); !st.ok()) {
             return st;
         }
@@ -3339,6 +3345,12 @@ core::Status MuseGlimmerRunner::execute_single_gpu_staged_forward(
                         st, rs.W_embd, rs.active_tokens_dev, T, sv.residual_f32, 1.0f); !e.ok()) {
                     return e;
                 }
+                if (load_cfg_.lora_hook != nullptr) {
+                    if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                            st, rs.active_tokens_dev, T, sv.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                        return lst;
+                    }
+                }
                 if (auto vi = inject_image_embeddings_after_lookup(rs, st, T, sv.residual_f32); !vi.ok()) {
                     return vi;
                 }
@@ -3989,6 +4001,12 @@ core::Status MuseGlimmerRunner::execute_single_gpu_tail_staged_prefill(
                 if (auto e = kernels::embed_lookup_repacked(
                         stream, rs.W_embd, rs.active_tokens_dev, T, sv.residual_f32, 1.0f); !e.ok()) {
                     return e;
+                }
+                if (load_cfg_.lora_hook != nullptr) {
+                    if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                            stream, rs.active_tokens_dev, T, sv.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                        return lst;
+                    }
                 }
                 if (auto vi = inject_image_embeddings_after_lookup(rs, stream, T, sv.residual_f32); !vi.ok()) {
                     return vi;
@@ -4695,6 +4713,12 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                 st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
                             return e;
                         }
+                        if (load_cfg_.lora_hook != nullptr) {
+                            if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                                    st, rs.active_tokens_dev, T, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                                return lst;
+                            }
+                        }
                         if (auto n = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
                                 st, rs.residual_f32, nullptr, rs.h_norm_f16, T, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm()); !n.ok()) {
                             return n;
@@ -4973,6 +4997,12 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             if (auto e = kernels::embed_lookup_repacked(
                                     st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
                                 return e;
+                            }
+                            if (load_cfg_.lora_hook != nullptr) {
+                                if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                                        st, rs.active_tokens_dev, T, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                                    return lst;
+                                }
                             }
                             if (auto vi = inject_image_embeddings_after_lookup(rs, st, T); !vi.ok()) {
                                 return vi;
@@ -5345,6 +5375,12 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                             if (auto e = kernels::embed_lookup_repacked(
                                     st, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
                                 return e;
+                            }
+                            if (load_cfg_.lora_hook != nullptr) {
+                                if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                                        st, rs.active_tokens_dev, T, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                                    return lst;
+                                }
                             }
                             if (auto vi = inject_image_embeddings_after_lookup(rs, st, T); !vi.ok()) {
                                 return vi;
@@ -5726,6 +5762,12 @@ core::Status MuseGlimmerRunner::execute_forward_batch(
                                 s, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !e.ok()) {
                             return e;
                         }
+                        if (load_cfg_.lora_hook != nullptr) {
+                            if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                                    s, rs.active_tokens_dev, T, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                                return lst;
+                            }
+                        }
                         if (auto vi = inject_image_embeddings_after_lookup(rs, s, T); !vi.ok()) {
                             return vi;
                         }
@@ -6074,6 +6116,12 @@ core::Status MuseGlimmerRunner::record_single_gpu_batch_decode(
         if (auto st = kernels::embed_lookup_repacked(
                 stream, rs.W_embd, rs.active_tokens_dev, B, rs.residual_f32, 1.0f); !st.ok()) {
             return st;
+        }
+        if (load_cfg_.lora_hook != nullptr) {
+            if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                    stream, rs.active_tokens_dev, B, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                return lst;
+            }
         }
     }
 
@@ -7213,6 +7261,12 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                                 st, rs.W_embd, rs.active_tokens_dev, B, rs.residual_f32, 1.0f); !e.ok()) {
                             return e;
                         }
+                        if (load_cfg_.lora_hook != nullptr) {
+                            if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                                    st, rs.active_tokens_dev, B, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                                return lst;
+                            }
+                        }
                         if (auto n = rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
                                 st, rs.residual_f32, nullptr, rs.h_norm_f16, B, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm()); !n.ok()) {
                             return n;
@@ -7430,6 +7484,12 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                                     st, rs.W_embd, rs.active_tokens_dev, B, rs.residual_f32, 1.0f); !e.ok()) {
                                 rollback_kv(); return e;
                             }
+                            if (load_cfg_.lora_hook != nullptr) {
+                                if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                                        st, rs.active_tokens_dev, B, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                                    rollback_kv(); return lst;
+                                }
+                            }
                             if (auto n = rs.layers[step.layer_idx].pre_attn_norm.forward_m_turn(
                                     st, rs.residual_f32, nullptr, rs.h_norm_f16, B, sp_dev, nullptr, nullptr, false, uses_muse_embed_norm()); !n.ok()) {
                                 rollback_kv(); return n;
@@ -7590,6 +7650,12 @@ core::Result<BatchDecodeOutput> MuseGlimmerRunner::decode_batch(const BatchDecod
                     if (auto e = kernels::embed_lookup_repacked(
                             strm, rs.W_embd, rs.active_tokens_dev, B, rs.residual_f32, 1.0f); !e.ok()) {
                         return e;
+                    }
+                    if (load_cfg_.lora_hook != nullptr) {
+                        if (auto lst = load_cfg_.lora_hook->apply_embedding_delta(
+                                strm, rs.active_tokens_dev, B, rs.residual_f32, spec_.hidden_size, spec_.vocab_size); !lst.ok()) {
+                            return lst;
+                        }
                     }
                     return rs.layers[schedule_[0].layer_idx].pre_attn_norm.forward_m_turn(
                         strm, rs.residual_f32, nullptr, rs.h_norm_f16, B,
@@ -8948,6 +9014,7 @@ void MuseGlimmerRunner::rebuild_kv_fingerprint() {
     fp.kv_v_dtype           = kv_manager_.config().v_dtype;
     fp.world_size           = std::max<uint32_t>(1u, static_cast<uint32_t>(ranks_.size()));
     fp.cache_format_version = kv::kValkvFormatVersion;
+    fp.lora_fingerprint     = active_lora_fingerprint_;
 
     core::Sha256 th;
     th.update_u32_le(fp.world_size);

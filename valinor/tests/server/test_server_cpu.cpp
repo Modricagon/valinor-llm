@@ -9671,3 +9671,344 @@ TEST_CASE("Cascade-3 XML tool calling end-to-end across OpenAI Chat, Anthropic M
     http.stop();
     sched.stop();
 }
+
+TEST_CASE("WP2.3B Server CPU E2E: Startup --lora-default, Opt-Out, Default-Scale & LoRA-Keyed Multi-Turn Cache Isolation") {
+    using namespace valinor::engine::hooks;
+    using valinor::core::GgufQuantType;
+    using valinor::engine::ProjectionKind;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "valinor_wp23b_server_e2e";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // Build two distinct synthetic LoRAs (including TokenEmbd) on disk
+    const auto path_ablit = tmp_dir / "ablit.gguf";
+    const auto path_style = tmp_dir / "style.gguf";
+    {
+        SyntheticLoraSpec s_ablit{};
+        s_ablit.name  = "Ablit-LoRA";
+        s_ablit.alpha = 8.0f;
+        s_ablit.seed  = 0xAA11ull;
+        s_ablit.pairs = {
+            SyntheticLoraPairSpec{0u, ProjectionKind::TokenEmbd, 32u, 16u, 4u, GgufQuantType::F16, {}, {}},
+            SyntheticLoraPairSpec{0u, ProjectionKind::AttnQ, 16u, 16u, 4u, GgufQuantType::F16, {}, {}},
+        };
+        REQUIRE(write_synthetic_lora_gguf(path_ablit, s_ablit).ok());
+
+        SyntheticLoraSpec s_style = s_ablit;
+        s_style.name              = "Style-LoRA";
+        s_style.seed              = 0xBB22ull;
+        REQUIRE(write_synthetic_lora_gguf(path_style, s_style).ok());
+    }
+
+    auto lora_hook = std::make_shared<LoraHook>();
+    REQUIRE(lora_hook->registry().load_from_gguf(path_ablit, "ablit", 0.75f).ok());
+    REQUIRE(lora_hook->registry().load_from_gguf(path_style, "style", 0.40f).ok());
+
+    const auto tok = make_cpu_server_tokenizer();
+    auto runner = std::make_unique<MockModelRunner>(
+        static_cast<uint32_t>(tok.vocab_size()), 4096u, tok.eos_token_id());
+    runner->set_model_identity("WP23B-LoRA-TestModel", "muse-glimmer");
+    MockModelRunner* runner_raw = runner.get();
+
+    // Script short reply "hello" + EOS
+    auto reply_toks = tok.encode("hello", engine::vocab::EncodeOptions{false, false, false});
+    REQUIRE(reply_toks.ok());
+    reply_toks.value().push_back(tok.eos_token_id());
+
+    ConversationCacheConfig ccfg{};
+    ccfg.ram_budget_bytes        = 32ull * 1024ull * 1024ull;
+    ccfg.disk_enabled            = true;
+    ccfg.disk_budget_bytes       = 64ull * 1024ull * 1024ull;
+    ccfg.disk_dir                = tmp_dir / "kv_disk";
+    ccfg.prompt_learn_enabled    = true;
+    ccfg.learned_prefixes_path   = tmp_dir / "learned.json";
+    ccfg.prompt_learn_min_tokens = 32u;
+    ccfg.prompt_learn_min_hits   = 2u;
+    ccfg.prompt_learn_max_pinned = 4u;
+    auto conv_cache = std::make_shared<ConversationCacheManager>(ccfg);
+    REQUIRE(conv_cache->initialize(runner_raw->kv_cache_fingerprint()).ok());
+
+    RuntimeConfigStore rt_store;
+    RuntimeConfigSnapshot rc{};
+    rc.default_temp        = 0.0f;
+    rc.enable_prompt_cache = true;
+    rt_store.reset(rc);
+
+    auto tmpl_r = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+    REQUIRE(tmpl_r.ok());
+
+    // Configure startup --lora-default ablit (at default_scale=0.75)
+    const std::array<LoraDefaultCliSpec, 1> def_cli = {parse_lora_default_cli_spec("ablit").value()};
+    auto resolved_defaults = resolve_default_lora_specs(lora_hook->registry(), def_cli);
+    REQUIRE(resolved_defaults.ok());
+
+    SchedulerConfig scfg{};
+    scfg.model_id              = "WP23B-LoRA-TestModel";
+    scfg.num_slots             = 2u;
+    scfg.enable_prompt_cache   = true;
+    scfg.idle_park_delay_ms    = 0u; // Immediate post-completion parking for deterministic RAM/Disk verification
+    scfg.default_lora_adapters = std::move(resolved_defaults.value());
+
+    ServerScheduler sched(
+        scfg,
+        std::move(runner),
+        nullptr,
+        make_cpu_server_tokenizer(),
+        std::move(tmpl_r.value()),
+        &rt_store,
+        nullptr,
+        nullptr,
+        nullptr,
+        conv_cache,
+        {},
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        lora_hook);
+    sched.start();
+
+    HttpServerConfig hcfg{};
+    hcfg.host         = "127.0.0.1";
+    hcfg.port         = 0;
+    hcfg.enable_webui = false;
+    ValinorHttpServer http(hcfg, &sched, &rt_store);
+    auto port_r = http.start_async();
+    REQUIRE(port_r.ok());
+
+    httplib::Client cli("127.0.0.1", port_r.value());
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // Long (>320 tokens) shared prompt so both VRAM & RAM/Disk (>256 token import floor) trigger cleanly
+    std::string long_sys;
+    for (int i = 0; i < 40; ++i) {
+        long_sys += "You are a helpful deterministic Valinor Native assistant handling LoRA cache tests. ";
+    }
+    const std::string prompt_t1 = long_sys + "Question one.";
+    const std::string prompt_t2 = long_sys + "Question two.";
+
+    auto post_comp = [&](const nlohmann::json& extra) -> nlohmann::json {
+        runner_raw->set_scripted_tokens(reply_toks.value());
+        nlohmann::json body = {
+            {"model", "WP23B-LoRA-TestModel"},
+            {"prompt", prompt_t1},
+            {"max_tokens", 8},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        for (auto it = extra.begin(); it != extra.end(); ++it) {
+            body[it.key()] = it.value();
+        }
+        auto res = cli.Post("/v1/completions", body.dump(), "application/json");
+        REQUIRE(res != nullptr);
+        REQUIRE(res->status == 200);
+        return nlohmann::json::parse(res->body);
+    };
+
+    // 1. Omitted "lora" activates startup default (ablit@0.75), cold miss on turn 1
+    const auto j1 = post_comp(nlohmann::json::object());
+    CHECK(j1["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() == 0u);
+    REQUIRE(lora_hook->active_adapters().size() == 1u);
+    CHECK(lora_hook->active_adapters()[0].adapter_id == "ablit");
+    CHECK(lora_hook->active_adapters()[0].scale == doctest::Approx(0.75f));
+    const uint64_t fp_ablit_075 = lora_hook->registry().compute_lora_fingerprint(lora_hook->active_adapters());
+    CHECK(fp_ablit_075 != 0ull);
+    CHECK(runner_raw->active_lora_fingerprint() == fp_ablit_075);
+
+    // 2. Turn 2 with "lora": null also uses startup default AND hits VRAM LoRA prefix cache!
+    const auto j2 = post_comp(nlohmann::json{{"prompt", prompt_t2}, {"lora", nullptr}});
+    const uint32_t hit_t2 = j2["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>();
+    CHECK(hit_t2 >= 256u);
+    CHECK(lora_hook->active_adapters().size() == 1u);
+    CHECK(lora_hook->active_adapters()[0].adapter_id == "ablit");
+
+    // 3. Clear VRAM prefix cache -> Turn 3 with default LoRA restores from RAM/Disk cache!
+    runner_raw->clear_prefix_cache();
+    const auto j3 = post_comp(nlohmann::json{{"prompt", long_sys + "Question three."}});
+    CHECK(j3["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() >= 256u);
+    CHECK(conv_cache->stats().ram_hits_total >= 1u);
+
+    // 4. Explicit opt-out via "lora": [] runs BASE model with ZERO cross-contamination!
+    const auto j_base_1 = post_comp(nlohmann::json{{"lora", nlohmann::json::array()}});
+    CHECK(j_base_1["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() == 0u);
+    CHECK(lora_hook->active_adapters().empty());
+    CHECK(runner_raw->active_lora_fingerprint() == 0ull);
+
+    // 5. Explicit opt-out via "lora": "NONE" reuses BASE cache (not ablit!)
+    const auto j_base_2 = post_comp(nlohmann::json{{"prompt", prompt_t2}, {"lora", "NONE"}});
+    CHECK(j_base_2["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() >= 256u);
+    CHECK(lora_hook->active_adapters().empty());
+
+    // 6. Per-request override "lora": "style" resolves style's registered default_scale (0.40) & isolates cache!
+    const auto j_style_1 = post_comp(nlohmann::json{{"lora", "style"}});
+    CHECK(j_style_1["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() == 0u);
+    REQUIRE(lora_hook->active_adapters().size() == 1u);
+    CHECK(lora_hook->active_adapters()[0].adapter_id == "style");
+    CHECK(lora_hook->active_adapters()[0].scale == doctest::Approx(0.40f));
+
+    const auto j_style_2 = post_comp(nlohmann::json{{"prompt", prompt_t2}, {"lora", "style"}});
+    CHECK(j_style_2["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() >= 256u);
+
+    // 7. Same adapter "ablit" at DIFFERENT explicit scale (1.2) MUST miss ablit@0.75 cache, then hit on turn 2!
+    const nlohmann::json ablit_12 = nlohmann::json::array({{{"id", "ablit"}, {"scale", 1.2}}});
+    const auto j_scale_1 = post_comp(nlohmann::json{{"lora", ablit_12}});
+    CHECK(j_scale_1["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() == 0u);
+    REQUIRE(lora_hook->active_adapters().size() == 1u);
+    CHECK(lora_hook->active_adapters()[0].scale == doctest::Approx(1.2f));
+
+    const auto j_scale_2 = post_comp(nlohmann::json{{"prompt", prompt_t2}, {"lora", ablit_12}});
+    CHECK(j_scale_2["usage"]["prompt_tokens_details"]["cached_tokens"].get<uint32_t>() >= 256u);
+
+    // 8. Anthropic /v1/messages & OpenAI /v1/responses honor default LoRA + "none" opt-out!
+    {
+        runner_raw->set_scripted_tokens(reply_toks.value());
+        nlohmann::json anth = {
+            {"model", "WP23B-LoRA-TestModel"},
+            {"max_tokens", 8},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "hello"}}})},
+        };
+        auto ra = cli.Post("/v1/messages", anth.dump(), "application/json");
+        REQUIRE(ra != nullptr);
+        REQUIRE(ra->status == 200);
+        REQUIRE(lora_hook->active_adapters().size() == 1u);
+        CHECK(lora_hook->active_adapters()[0].adapter_id == "ablit");
+
+        runner_raw->set_scripted_tokens(reply_toks.value());
+        nlohmann::json resp = {
+            {"model", "WP23B-LoRA-TestModel"},
+            {"input", "hello"},
+            {"max_output_tokens", 8},
+            {"lora", "none"},
+        };
+        auto rr = cli.Post("/v1/responses", resp.dump(), "application/json");
+        REQUIRE(rr != nullptr);
+        REQUIRE(rr->status == 200);
+        CHECK(lora_hook->active_adapters().empty());
+    }
+
+    http.stop();
+    sched.stop();
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST_CASE("WP2.3B: deferred idle-park and cross-LoRA pinned prefix eviction") {
+    using namespace valinor::engine::hooks;
+    using valinor::core::GgufQuantType;
+    using valinor::engine::ProjectionKind;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "valinor_wp23b_deferred_lora_evict";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    const auto path_la = tmp_dir / "la.gguf";
+    const auto path_lb = tmp_dir / "lb.gguf";
+    {
+        SyntheticLoraSpec sp{};
+        sp.name  = "LA";
+        sp.alpha = 4.0f;
+        sp.seed  = 0x1111ull;
+        sp.pairs = {SyntheticLoraPairSpec{0u, ProjectionKind::TokenEmbd, 32u, 16u, 2u, GgufQuantType::F16, {}, {}}};
+        REQUIRE(write_synthetic_lora_gguf(path_la, sp).ok());
+        sp.name = "LB";
+        sp.seed = 0x2222ull;
+        REQUIRE(write_synthetic_lora_gguf(path_lb, sp).ok());
+    }
+
+    auto lora_hook = std::make_shared<LoraHook>();
+    REQUIRE(lora_hook->registry().load_from_gguf(path_la, "la", 1.0f).ok());
+    REQUIRE(lora_hook->registry().load_from_gguf(path_lb, "lb", 1.0f).ok());
+
+    const auto tok = make_cpu_server_tokenizer();
+    auto runner = std::make_unique<MockModelRunner>(
+        static_cast<uint32_t>(tok.vocab_size()), 4096u, tok.eos_token_id());
+    runner->set_model_identity("WP23B-Deferred", "muse-glimmer");
+    MockModelRunner* runner_raw = runner.get();
+
+    auto reply_toks = tok.encode("ok", engine::vocab::EncodeOptions{false, false, false});
+    REQUIRE(reply_toks.ok());
+    reply_toks.value().push_back(tok.eos_token_id());
+
+    ConversationCacheConfig ccfg{};
+    ccfg.ram_budget_bytes        = 64ull * 1024ull * 1024ull;
+    ccfg.disk_enabled            = true;
+    ccfg.disk_dir                = tmp_dir / "kv";
+    ccfg.disk_budget_bytes       = 64ull * 1024ull * 1024ull;
+    ccfg.prompt_learn_enabled    = true;
+    ccfg.learned_prefixes_path   = tmp_dir / "learned.json";
+    ccfg.prompt_learn_min_hits   = 2u;
+    ccfg.prompt_learn_min_tokens = 32u;
+    ccfg.prompt_learn_max_pinned = 1u; // Forces cross-LoRA eviction when LoRA-B promotes!
+    auto conv_cache = std::make_shared<ConversationCacheManager>(ccfg);
+    REQUIRE(conv_cache->initialize(runner_raw->kv_cache_fingerprint()).ok());
+
+    RuntimeConfigStore rt_store;
+    RuntimeConfigSnapshot rc{};
+    rc.default_temp        = 0.0f;
+    rc.enable_prompt_cache = true;
+    rt_store.reset(rc);
+
+    auto tmpl_r = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+    REQUIRE(tmpl_r.ok());
+
+    SchedulerConfig scfg{};
+    scfg.model_id            = "WP23B-Deferred";
+    scfg.num_slots           = 2u;
+    scfg.enable_prompt_cache = true;
+    scfg.idle_park_delay_ms  = 60000u; // Keep queued in pending_idle_parks_ until stop() flushes!
+
+    ServerScheduler sched(
+        scfg, std::move(runner), nullptr, make_cpu_server_tokenizer(), std::move(tmpl_r.value()),
+        &rt_store, nullptr, nullptr, nullptr, conv_cache, {}, nullptr, nullptr, nullptr, nullptr, lora_hook);
+    sched.start();
+
+    HttpServerConfig hcfg{};
+    hcfg.host         = "127.0.0.1";
+    hcfg.port         = 0;
+    hcfg.enable_webui = false;
+    ValinorHttpServer http(hcfg, &sched, &rt_store);
+    auto port_r = http.start_async();
+    REQUIRE(port_r.ok());
+    httplib::Client cli("127.0.0.1", port_r.value());
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    std::string sys_a, sys_b;
+    for (int i = 0; i < 12; ++i) {
+        sys_a += "Alpha system prompt prefix for LoRA A pinning test. ";
+        sys_b += "Bravo different prompt prefix for LoRA B eviction test. ";
+    }
+    auto send = [&](const std::string& prompt, const nlohmann::json& lora) {
+        runner_raw->set_scripted_tokens(reply_toks.value());
+        nlohmann::json body = {
+            {"model", "WP23B-Deferred"},
+            {"prompt", prompt},
+            {"max_tokens", 4},
+            {"temperature", 0.0},
+            {"stream", false},
+            {"lora", lora},
+        };
+        auto r = cli.Post("/v1/completions", body.dump(), "application/json");
+        REQUIRE(r != nullptr);
+        REQUIRE(r->status == 200);
+    };
+
+    // 1. Two requests under LoRA-A promote & enqueue pinned sys_a in pending_idle_parks_ (fpA)
+    send(sys_a + "one", "la");
+    send(sys_a + "two", "la");
+    // 2. Third request under LoRA-A hits already-pinned sys_a (exercises matched_pinned_prefix + same-LoRA dedup)
+    send(sys_a + "three", "la");
+    // 3. Two requests under LoRA-B enqueue in pending_idle_parks_ alongside fpA (exercises cross-LoRA skip
+    //    in enqueue_pending_idle_park) AND promote sys_b, evicting pinned sys_a across LoRA namespaces!
+    send(sys_b + "one", "lb");
+    send(sys_b + "two", "lb");
+
+    // 4. Stopping scheduler flushes all remaining pending_idle_parks_ across LoRA namespaces
+    http.stop();
+    sched.stop();
+    CHECK(conv_cache->stats().ram_entries >= 1u);
+    std::filesystem::remove_all(tmp_dir, ec);
+}

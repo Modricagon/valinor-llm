@@ -473,6 +473,8 @@ public:
     }
 
     // Block-level KV snapshot export/import for --cache-ram, --cache-disk & prompt learning (WP 1B.4).
+    virtual void set_active_lora_fingerprint(uint64_t /*fingerprint*/) noexcept {}
+    [[nodiscard]] virtual uint64_t active_lora_fingerprint() const noexcept { return 0ull; }
     [[nodiscard]] virtual kv::KvCacheFingerprint kv_cache_fingerprint() const {
         return kv::KvCacheFingerprint{};
     }

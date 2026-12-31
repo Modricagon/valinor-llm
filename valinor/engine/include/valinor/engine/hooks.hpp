@@ -71,19 +71,20 @@ struct LoopConfig {
 //    Zero cost when pointer is nullptr.
 // ---------------------------------------------------------------------------
 enum class ProjectionKind : uint8_t {
-    AttnQ    = 0,
-    AttnK    = 1,
-    AttnV    = 2,
-    AttnGate = 3,
-    AttnO    = 4,
-    FfnGate  = 5,
-    FfnUp    = 6,
-    FfnDown  = 7,
-    LmHead   = 8,
-    SsmIn    = 9,
-    SsmOut   = 10,
-    MoeUp    = 11,
-    MoeDown  = 12,
+    AttnQ     = 0,
+    AttnK     = 1,
+    AttnV     = 2,
+    AttnGate  = 3,
+    AttnO     = 4,
+    FfnGate   = 5,
+    FfnUp     = 6,
+    FfnDown   = 7,
+    LmHead    = 8,
+    SsmIn     = 9,
+    SsmOut    = 10,
+    MoeUp     = 11,
+    MoeDown   = 12,
+    TokenEmbd = 13,
 };
 
 [[nodiscard]] std::string_view projection_kind_name(ProjectionKind kind) noexcept;
@@ -105,6 +106,23 @@ public:
         uint32_t in_dim,
         uint32_t out_dim,
         uint32_t out_row_offset) = 0;
+
+    // Accumulates token_embd LoRA delta directly into residual_f32_dev ([T, hidden_size], FP32).
+    [[nodiscard]] virtual core::Status apply_embedding_delta(
+        const runtime::HipStream& stream,
+        const int32_t* token_ids_dev,
+        uint32_t T,
+        float* residual_f32_dev,
+        uint32_t hidden_size,
+        uint32_t vocab_size) = 0;
+
+    // Accumulates token_embd LoRA delta on host into residual_f32 ([T, hidden_size], FP32)
+    // for CPU / host_embed lookup paths and Zone-1 verification.
+    [[nodiscard]] virtual core::Status apply_embedding_delta_host(
+        std::span<const int32_t> token_ids,
+        std::span<float> residual_f32,
+        uint32_t hidden_size,
+        uint32_t vocab_size) = 0;
 };
 
 // ---------------------------------------------------------------------------

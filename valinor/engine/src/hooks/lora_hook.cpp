@@ -1,13 +1,16 @@
 #include "valinor/engine/hooks/lora_hook.hpp"
 
 #include "valinor/core/diagnostics.hpp"
+#include "valinor/core/sha256.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
 #include "valinor/engine/runtime/vram_allocator.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <unordered_set>
 
 namespace valinor::engine::hooks {
@@ -55,8 +58,68 @@ std::string lora_tensor_name_for(uint32_t layer_idx, ProjectionKind proj, bool i
     if (proj == ProjectionKind::LmHead) {
         return std::string("output") + std::string(suffix);
     }
+    if (proj == ProjectionKind::TokenEmbd) {
+        return std::string("token_embd") + std::string(suffix);
+    }
     return "blk." + std::to_string(layer_idx) + "." +
            std::string(projection_kind_name(proj)) + std::string(suffix);
+}
+
+std::string to_lower_ascii_lora(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+uint64_t digest_prefix_u64_le(const core::Sha256Digest& d) noexcept {
+    uint64_t v = 0ull;
+    for (int i = 0; i < 8; ++i) {
+        v |= static_cast<uint64_t>(d[static_cast<size_t>(i)]) << (i * 8);
+    }
+    return v;
+}
+
+uint64_t compute_adapter_content_hash(const LoraAdapterWeights& adp) noexcept {
+    core::Sha256 h;
+    h.update("VALINOR_LORA_CONTENT_V1");
+    float alpha_norm = (adp.spec.alpha == 0.0f) ? 0.0f : adp.spec.alpha;
+    uint32_t alpha_bits = 0u;
+    std::memcpy(&alpha_bits, &alpha_norm, sizeof(uint32_t));
+    h.update_u32_le(alpha_bits);
+
+    std::vector<LoraKey> keys;
+    keys.reserve(adp.pairs.size());
+    for (const auto& [k, p] : adp.pairs) {
+        (void)p;
+        keys.push_back(k);
+    }
+    std::sort(keys.begin(), keys.end(), [](const LoraKey& a, const LoraKey& b) {
+        if (a.layer_idx != b.layer_idx) {
+            return a.layer_idx < b.layer_idx;
+        }
+        return static_cast<uint8_t>(a.proj) < static_cast<uint8_t>(b.proj);
+    });
+
+    h.update_u32_le(static_cast<uint32_t>(keys.size()));
+    for (const auto& k : keys) {
+        const auto& p = adp.pairs.at(k);
+        h.update_u32_le(p.layer_idx);
+        h.update_u8(static_cast<uint8_t>(p.proj));
+        h.update_u32_le(p.in_dim);
+        h.update_u32_le(p.out_dim);
+        h.update_u32_le(p.rank);
+        if (!p.a_f16.empty()) {
+            h.update(p.a_f16.data(), p.a_f16.size() * sizeof(uint16_t));
+        }
+        if (!p.b_f16.empty()) {
+            h.update(p.b_f16.data(), p.b_f16.size() * sizeof(uint16_t));
+        }
+    }
+    const uint64_t v = digest_prefix_u64_le(h.finalize());
+    return (v == 0ull) ? 1ull : v;
 }
 
 core::Result<std::vector<uint16_t>> decode_lora_tensor_to_f16(
@@ -204,6 +267,9 @@ std::optional<ParsedLoraTensorName> parse_lora_tensor_name(std::string_view name
     if (stem == "output") {
         return ParsedLoraTensorName{0u, ProjectionKind::LmHead, is_b};
     }
+    if (stem == "token_embd") {
+        return ParsedLoraTensorName{0u, ProjectionKind::TokenEmbd, is_b};
+    }
 
     constexpr std::string_view kBlkPrefix = "blk.";
     if (!stem.starts_with(kBlkPrefix)) {
@@ -236,16 +302,27 @@ std::optional<ParsedLoraTensorName> parse_lora_tensor_name(std::string_view name
 }
 
 core::Result<LoraCliSpec> parse_lora_cli_spec(std::string_view raw) {
-    const size_t eq = raw.find('=');
-    if (eq == std::string_view::npos || eq == 0u || eq + 1u >= raw.size()) {
+    if (raw.empty()) {
         return core::Status::Error(
             core::ErrorCode::InvalidArgument,
-            "invalid --lora spec '" + std::string(raw) + "' (expected <id=path[:scale]>)");
+            "invalid --lora spec '' (expected <[id=]path[:scale]>)");
     }
 
     LoraCliSpec out{};
-    out.id = std::string(raw.substr(0u, eq));
-    std::string_view rhs = raw.substr(eq + 1u);
+    std::string_view rhs = raw;
+    const size_t eq = raw.find('=');
+    const bool has_explicit_id =
+        (eq != std::string_view::npos) &&
+        (raw.substr(0u, eq).find_first_of("/\\:") == std::string_view::npos);
+    if (has_explicit_id) {
+        if (eq == 0u || eq + 1u >= raw.size()) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "invalid --lora spec '" + std::string(raw) + "' (expected <[id=]path[:scale]>)");
+        }
+        out.id = std::string(raw.substr(0u, eq));
+        rhs    = raw.substr(eq + 1u);
+    }
 
     // Parse optional trailing :scale while preserving Windows drive letters (e.g. C:\path\adapter.gguf).
     const size_t last_colon = rhs.rfind(':');
@@ -287,6 +364,144 @@ core::Result<LoraCliSpec> parse_lora_cli_spec(std::string_view raw) {
             "empty LoRA path in --lora spec '" + std::string(raw) + "'");
     }
     out.path = std::filesystem::path(rhs);
+    if (out.id.empty()) {
+        const std::string stem = out.path.stem().string();
+        if (stem.empty() || stem == "." || stem == "..") {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "could not derive adapter id from --lora path '" + std::string(rhs) +
+                    "' (specify explicit <id=path[:scale]>)");
+        }
+        out.id = stem;
+    }
+    return out;
+}
+
+core::Result<LoraDefaultCliSpec> parse_lora_default_cli_spec(std::string_view raw) {
+    if (raw.empty()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "empty --lora-default spec (expected <id>, <id>:<scale>, or 'all')");
+    }
+    if (to_lower_ascii_lora(raw) == "all") {
+        LoraDefaultCliSpec out{};
+        out.id                 = "all";
+        out.scale              = 1.0f;
+        out.has_explicit_scale = false;
+        out.is_all             = true;
+        return out;
+    }
+
+    LoraDefaultCliSpec out{};
+    const size_t colon = raw.rfind(':');
+    if (colon == std::string_view::npos) {
+        out.id                 = std::string(raw);
+        out.scale              = 1.0f;
+        out.has_explicit_scale = false;
+        out.is_all             = false;
+        return out;
+    }
+
+    const std::string_view id_part   = raw.substr(0u, colon);
+    const std::string_view scale_str = raw.substr(colon + 1u);
+    if (id_part.empty()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "missing adapter id before ':' in --lora-default spec '" + std::string(raw) + "'");
+    }
+    if (scale_str.empty()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "empty scale after ':' in --lora-default spec '" + std::string(raw) + "'");
+    }
+    if (to_lower_ascii_lora(id_part) == "all") {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "invalid --lora-default spec '" + std::string(raw) +
+                "' ('all' uses each adapter's configured default scale; pass 'all' without ':scale')");
+    }
+    try {
+        size_t idx = 0u;
+        const std::string s_copy(scale_str);
+        const float parsed = std::stof(s_copy, &idx);
+        if (idx != s_copy.size() || !std::isfinite(parsed) || parsed < 0.0f || parsed > kMaxLoraScale) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "invalid LoRA default scale '" + s_copy + "' (expected finite scale in [0, 100])");
+        }
+        out.id                 = std::string(id_part);
+        out.scale              = parsed;
+        out.has_explicit_scale = true;
+        out.is_all             = false;
+        return out;
+    } catch (const std::exception& ex) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "invalid LoRA default scale '" + std::string(scale_str) + "': " + std::string(ex.what()));
+    }
+}
+
+core::Result<std::vector<ActiveLoraRef>> resolve_default_lora_cli_specs(
+    std::span<const LoraCliSpec> lora_specs,
+    std::span<const LoraDefaultCliSpec> default_specs) {
+    std::vector<ActiveLoraRef> out;
+    if (default_specs.empty()) {
+        return out;
+    }
+    if (lora_specs.empty()) {
+        (void)core::log_diag_error(
+            "server",
+            "lora",
+            "--lora-default specified without any --lora adapters",
+            "lora_defaults=" + std::to_string(default_specs.size()) + " loaded_adapters=0",
+            "Register at least one adapter via --lora <[id=]path[:scale]> before passing --lora-default.");
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "--lora-default requires at least one --lora adapter to be configured");
+    }
+
+    std::unordered_map<std::string, float> by_id;
+    std::vector<std::string>               sorted_ids;
+    sorted_ids.reserve(lora_specs.size());
+    for (const auto& ls : lora_specs) {
+        by_id[ls.id] = ls.scale;
+        sorted_ids.push_back(ls.id);
+    }
+    std::sort(sorted_ids.begin(), sorted_ids.end());
+
+    auto upsert = [&out](const std::string& id, float scale) {
+        for (auto& existing : out) {
+            if (existing.adapter_id == id) {
+                existing.scale             = scale;
+                existing.use_default_scale = false;
+                return;
+            }
+        }
+        out.push_back(ActiveLoraRef{id, scale, false});
+    };
+
+    for (const auto& d : default_specs) {
+        if (d.is_all) {
+            for (const auto& id : sorted_ids) {
+                upsert(id, by_id.at(id));
+            }
+            continue;
+        }
+        auto it = by_id.find(d.id);
+        if (it == by_id.end()) {
+            (void)core::log_diag_error(
+                "server",
+                "lora",
+                "Unknown LoRA adapter id referenced by --lora-default",
+                "adapter_id=" + d.id + " loaded_adapters=" + std::to_string(lora_specs.size()),
+                "Register '" + d.id + "' via --lora " + d.id + "=<path[:scale]> or fix --lora-default.");
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "unknown LoRA adapter id '" + d.id + "' in --lora-default");
+        }
+        const float eff_scale = d.has_explicit_scale ? d.scale : it->second;
+        upsert(d.id, eff_scale);
+    }
     return out;
 }
 
@@ -408,17 +623,45 @@ core::Result<LoraAdapterWeights> load_lora_adapter_host(
                 core::ErrorCode::CorruptFormat,
                 "LoRA GGUF '" + path.string() + "' requires 2D lora_a/lora_b tensors");
         }
-        const uint64_t in_dim   = ref.a->dims[0];
-        const uint64_t rank_a   = ref.a->dims[1];
-        const uint64_t rank_b   = ref.b->dims[0];
-        const uint64_t out_dim  = ref.b->dims[1];
+        uint64_t in_dim  = 0u;
+        uint64_t rank_a  = 0u;
+        uint64_t rank_b  = 0u;
+        uint64_t out_dim = 0u;
+        if (key.proj == ProjectionKind::TokenEmbd) {
+            // token_embd.weight.lora_a: GGUF [ne0=rank, ne1=vocab_size] -> row-major [vocab_size, rank]
+            // token_embd.weight.lora_b: GGUF [ne0=rank, ne1=hidden_size] -> row-major [hidden_size, rank]
+            rank_a  = ref.a->dims[0];
+            in_dim  = ref.a->dims[1];
+            rank_b  = ref.b->dims[0];
+            out_dim = ref.b->dims[1];
+        } else {
+            // Standard linear projection:
+            // lora_a: GGUF [ne0=in_dim, ne1=rank] -> row-major [rank, in_dim]
+            // lora_b: GGUF [ne0=rank, ne1=out_dim] -> row-major [out_dim, rank]
+            in_dim  = ref.a->dims[0];
+            rank_a  = ref.a->dims[1];
+            rank_b  = ref.b->dims[0];
+            out_dim = ref.b->dims[1];
+        }
         if (in_dim == 0u || out_dim == 0u || rank_a == 0u || rank_a != rank_b || rank_a > kMaxLoraRank) {
+            const std::string shape_desc =
+                "path=" + path.string() +
+                " layer=" + std::to_string(key.layer_idx) +
+                " proj=" + std::string(projection_kind_name(key.proj)) +
+                " a_dims=[" + std::to_string(ref.a->dims[0]) + "," + std::to_string(ref.a->dims[1]) + "]" +
+                " b_dims=[" + std::to_string(ref.b->dims[0]) + "," + std::to_string(ref.b->dims[1]) + "]";
+            (void)core::log_diag_error(
+                "engine",
+                "lora",
+                "Invalid LoRA tensor shape or mismatched rank",
+                shape_desc,
+                "Verify lora_a and lora_b share a positive rank <= 256 (for token_embd: A=[rank,vocab], B=[rank,hidden]).");
             return core::Status::Error(
                 core::ErrorCode::CorruptFormat,
                 "LoRA GGUF '" + path.string() + "' invalid LoRA tensor shapes at layer " +
                     std::to_string(key.layer_idx) + " (" + std::string(projection_kind_name(key.proj)) +
-                    ": A=[" + std::to_string(in_dim) + "," + std::to_string(rank_a) +
-                    "], B=[" + std::to_string(rank_b) + "," + std::to_string(out_dim) + "])");
+                    ": A=[" + std::to_string(ref.a->dims[0]) + "," + std::to_string(ref.a->dims[1]) +
+                    "], B=[" + std::to_string(ref.b->dims[0]) + "," + std::to_string(ref.b->dims[1]) + "])");
         }
 
         auto raw_a = io.read_range(path, ref.a->file_offset, static_cast<size_t>(ref.a->byte_size));
@@ -453,6 +696,7 @@ core::Result<LoraAdapterWeights> load_lora_adapter_host(
         out.pairs.emplace(key, std::move(pair));
     }
 
+    out.spec.content_hash = compute_adapter_content_hash(out);
     return out;
 }
 
@@ -521,7 +765,9 @@ core::Status write_synthetic_lora_gguf(
 
         StagedTensor ta{};
         ta.name  = lora_tensor_name_for(p.layer_idx, p.proj, false);
-        ta.dims  = {p.in_dim, p.rank}; // GGUF [ne0=in_dim, ne1=rank] -> C++ row-major [rank, in_dim]
+        ta.dims  = (p.proj == ProjectionKind::TokenEmbd)
+                       ? std::array<uint64_t, 2>{p.rank, p.in_dim} // GGUF [ne0=rank, ne1=vocab_size] -> [vocab_size, rank]
+                       : std::array<uint64_t, 2>{p.in_dim, p.rank}; // GGUF [ne0=in_dim, ne1=rank] -> [rank, in_dim]
         ta.qtype = p.qtype;
         ta.data  = encode_f32_matrix_for_gguf(p.qtype, a_vals);
         tensors.push_back(std::move(ta));
@@ -601,6 +847,9 @@ core::Status LoraRegistry::register_adapter(LoraAdapterWeights adapter) {
             core::ErrorCode::InvalidArgument,
             "LoraRegistry: duplicate adapter id '" + adapter.spec.id + "'");
     }
+    if (adapter.spec.content_hash == 0ull) {
+        adapter.spec.content_hash = compute_adapter_content_hash(adapter);
+    }
     adapters_.emplace(adapter.spec.id, std::move(adapter));
     return core::Status::Ok();
 }
@@ -674,10 +923,113 @@ core::Status LoraRegistry::validate_active_adapters(std::span<const ActiveLoraRe
         if (!has_adapter(ref.adapter_id)) {
             return core::Status::Error(
                 core::ErrorCode::InvalidArgument,
-                "unknown LoRA adapter id '" + ref.adapter_id + "' (register via --lora id=path[:scale])");
+                "unknown LoRA adapter id '" + ref.adapter_id + "' (register via --lora [id=]path[:scale])");
         }
     }
     return core::Status::Ok();
+}
+
+uint64_t LoraRegistry::compute_lora_fingerprint(std::span<const ActiveLoraRef> active) const noexcept {
+    if (active.empty()) {
+        return 0ull;
+    }
+
+    // Canonicalize: ignore non-positive / non-finite scales, combine duplicate IDs linearly, sort by adapter_id.
+    std::map<std::string, double> combined;
+    for (const auto& ref : active) {
+        if (ref.adapter_id.empty()) {
+            continue;
+        }
+        float s = ref.scale;
+        if (ref.use_default_scale) {
+            if (const auto* adp = find(ref.adapter_id); adp != nullptr) {
+                s = adp->spec.default_scale;
+            }
+        }
+        if (!std::isfinite(s) || s <= 0.0f) {
+            continue;
+        }
+        combined[ref.adapter_id] += static_cast<double>(s);
+    }
+    if (combined.empty()) {
+        return 0ull;
+    }
+
+    core::Sha256 h;
+    h.update("VALINOR_LORA_FP_V1");
+    h.update_u32_le(static_cast<uint32_t>(combined.size()));
+    for (const auto& [id, scale_sum] : combined) {
+        h.update_u32_le(static_cast<uint32_t>(id.size()));
+        h.update(id);
+        const auto* adp = find(id);
+        const uint64_t content_hash = (adp != nullptr) ? adp->spec.content_hash : 0ull;
+        h.update_u64_le(content_hash);
+        const float sf = static_cast<float>(scale_sum);
+        uint32_t sbits = 0u;
+        std::memcpy(&sbits, &sf, sizeof(uint32_t));
+        h.update_u32_le(sbits);
+    }
+
+    const uint64_t fp = digest_prefix_u64_le(h.finalize());
+    return (fp == 0ull) ? 1ull : fp;
+}
+
+core::Result<std::vector<ActiveLoraRef>> resolve_default_lora_specs(
+    const LoraRegistry& registry,
+    std::span<const LoraDefaultCliSpec> default_specs) {
+    std::vector<ActiveLoraRef> out;
+    if (default_specs.empty()) {
+        return out;
+    }
+    if (registry.empty()) {
+        (void)core::log_diag_error(
+            "server",
+            "lora",
+            "--lora-default specified but no LoRA adapters are registered",
+            "lora_defaults=" + std::to_string(default_specs.size()) + " registered_adapters=0",
+            "Load at least one adapter via --lora <[id=]path[:scale]> before passing --lora-default.");
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "--lora-default requires at least one registered --lora adapter");
+    }
+
+    const auto sorted_ids = registry.list_ids();
+    auto upsert = [&out](const std::string& id, float scale) {
+        for (auto& existing : out) {
+            if (existing.adapter_id == id) {
+                existing.scale             = scale;
+                existing.use_default_scale = false;
+                return;
+            }
+        }
+        out.push_back(ActiveLoraRef{id, scale, false});
+    };
+
+    for (const auto& d : default_specs) {
+        if (d.is_all) {
+            for (const auto& id : sorted_ids) {
+                if (const auto* adp = registry.find(id); adp != nullptr) {
+                    upsert(id, adp->spec.default_scale);
+                }
+            }
+            continue;
+        }
+        const auto* adp = registry.find(d.id);
+        if (adp == nullptr) {
+            (void)core::log_diag_error(
+                "server",
+                "lora",
+                "Unknown LoRA adapter id referenced by --lora-default",
+                "adapter_id=" + d.id + " registered_adapters=" + std::to_string(registry.size()),
+                "Register '" + d.id + "' via --lora " + d.id + "=<path[:scale]> or fix --lora-default.");
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "unknown LoRA adapter id '" + d.id + "' in --lora-default");
+        }
+        const float eff_scale = d.has_explicit_scale ? d.scale : adp->spec.default_scale;
+        upsert(d.id, eff_scale);
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -719,7 +1071,8 @@ core::Status lora_reference_cpu(
         if (pair == nullptr) {
             continue;
         }
-        const double eff_scale = static_cast<double>(adapter->effective_scale(pair->rank, ref.scale));
+        const float req_scale = ref.use_default_scale ? adapter->spec.default_scale : ref.scale;
+        const double eff_scale = static_cast<double>(adapter->effective_scale(pair->rank, req_scale));
         if (eff_scale == 0.0) {
             continue;
         }
@@ -768,9 +1121,70 @@ core::Status lora_reference_cpu(
     return core::Status::Ok();
 }
 
-// ---------------------------------------------------------------------------
-// LoraAdapterGpu & LoraHook
-// ---------------------------------------------------------------------------
+core::Status lora_embedding_reference_cpu(
+    const LoraRegistry& registry,
+    std::span<const ActiveLoraRef> active,
+    std::span<const int32_t> token_ids,
+    std::span<float> residual_f32,
+    uint32_t hidden_size,
+    uint32_t vocab_size) {
+    if (auto st = registry.validate_active_adapters(active); !st.ok()) {
+        return st;
+    }
+    if (active.empty() || token_ids.empty() || hidden_size == 0u) {
+        return core::Status::Ok();
+    }
+    if (vocab_size == 0u) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "lora_embedding_reference_cpu: vocab_size must be > 0");
+    }
+    const size_t T = token_ids.size();
+    const size_t need_out = T * static_cast<size_t>(hidden_size);
+    if (residual_f32.size() < need_out) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "lora_embedding_reference_cpu: residual_f32 too small");
+    }
+
+    for (const auto& ref : active) {
+        const auto* adapter = registry.find(ref.adapter_id);
+        const auto* pair    = adapter->find(0u, ProjectionKind::TokenEmbd);
+        if (pair == nullptr) {
+            continue;
+        }
+        const float req_scale = ref.use_default_scale ? adapter->spec.default_scale : ref.scale;
+        const double eff_scale = static_cast<double>(adapter->effective_scale(pair->rank, req_scale));
+        if (eff_scale == 0.0) {
+            continue;
+        }
+        if (pair->in_dim != vocab_size || pair->out_dim != hidden_size) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "lora_embedding_reference_cpu: shape mismatch for adapter '" + ref.adapter_id +
+                    "' (expected vocab=" + std::to_string(vocab_size) +
+                    " hidden=" + std::to_string(hidden_size) +
+                    ", got vocab=" + std::to_string(pair->in_dim) +
+                    " hidden=" + std::to_string(pair->out_dim) + ")");
+        }
+
+        const uint32_t rank = pair->rank;
+        for (size_t t = 0u; t < T; ++t) {
+            const int32_t tid = token_ids[t];
+            if (tid < 0 || static_cast<uint32_t>(tid) >= vocab_size) {
+                continue;
+            }
+            const uint16_t* a_row = pair->a_f16.data() + static_cast<size_t>(tid) * rank;
+            for (uint32_t h = 0u; h < hidden_size; ++h) {
+                const uint16_t* b_row = pair->b_f16.data() + static_cast<size_t>(h) * rank;
+                double acc = 0.0;
+                for (uint32_t k = 0u; k < rank; ++k) {
+                    acc += static_cast<double>(kernels::f16_to_f32(b_row[k])) *
+                           static_cast<double>(kernels::f16_to_f32(a_row[k]));
+                }
+                const size_t idx = t * static_cast<size_t>(hidden_size) + h;
+                residual_f32[idx] = static_cast<float>(static_cast<double>(residual_f32[idx]) + acc * eff_scale);
+            }
+        }
+    }
+    return core::Status::Ok();
+}
 const LoraTensorPairGpu* LoraAdapterGpu::find(uint32_t layer_idx, ProjectionKind proj) const noexcept {
     auto it = pairs.find(LoraKey{layer_idx, proj});
     return (it == pairs.end()) ? nullptr : &it->second;
@@ -928,11 +1342,19 @@ core::Status LoraHook::set_active_adapters(std::span<const ActiveLoraRef> active
     if (auto st = registry_.validate_active_adapters(active); !st.ok()) {
         return st;
     }
-    active_refs_.assign(active.begin(), active.end());
+    active_refs_.clear();
+    active_refs_.reserve(active.size());
     resolved_active_.clear();
     resolved_active_.reserve(active.size());
     for (const auto& ref : active) {
-        resolved_active_.push_back(ResolvedActiveEntry{ref.adapter_id, ref.scale});
+        float eff_scale = ref.scale;
+        if (ref.use_default_scale) {
+            if (const auto* adp = registry_.find(ref.adapter_id); adp != nullptr) {
+                eff_scale = adp->spec.default_scale;
+            }
+        }
+        active_refs_.push_back(ActiveLoraRef{ref.adapter_id, eff_scale, false});
+        resolved_active_.push_back(ResolvedActiveEntry{ref.adapter_id, eff_scale});
     }
     return core::Status::Ok();
 }
@@ -1042,6 +1464,124 @@ core::Status LoraHook::apply_delta(
     (void)out_row_offset;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "LoraHook::apply_delta requires HIP");
 #endif
+}
+
+core::Status LoraHook::apply_embedding_delta(
+    const runtime::HipStream& stream,
+    const int32_t* token_ids_dev,
+    uint32_t T,
+    float* residual_f32_dev,
+    uint32_t hidden_size,
+    uint32_t vocab_size) {
+    // Immediate zero-cost no-op when no active adapters are bound.
+    if (resolved_active_.empty() || T == 0u || hidden_size == 0u) {
+        return core::Status::Ok();
+    }
+    if (token_ids_dev == nullptr || residual_f32_dev == nullptr) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraHook::apply_embedding_delta: null token_ids or residual buffer");
+    }
+    if (vocab_size == 0u) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraHook::apply_embedding_delta: vocab_size must be > 0");
+    }
+    if (rank_states_.empty()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraHook::apply_embedding_delta: GPU ranks uninitialized");
+    }
+
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    RankGpuState* rs = nullptr;
+    const int dev_id = stream.device_id();
+    if (dev_id < 0) {
+        rs = &rank_states_[0];
+    } else {
+        for (auto& cand : rank_states_) {
+            if (cand.device_id == dev_id) {
+                rs = &cand;
+                break;
+            }
+        }
+    }
+    if (rs == nullptr) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "LoraHook::apply_embedding_delta: no initialized LoRA rank state for device " +
+                std::to_string(dev_id));
+    }
+
+    for (const auto& act : resolved_active_) {
+        auto it = rs->adapters.find(act.adapter_id);
+        if (it == rs->adapters.end()) {
+            return core::Status::Error(
+                core::ErrorCode::NotFound,
+                "LoraHook::apply_embedding_delta: adapter '" + act.adapter_id +
+                    "' not uploaded to device " + std::to_string(rs->device_id));
+        }
+        const auto& gpu_adp = it->second;
+        const auto* pair    = gpu_adp.find(0u, ProjectionKind::TokenEmbd);
+        if (pair == nullptr) {
+            continue;
+        }
+        const float alpha_eff = (gpu_adp.spec.alpha > 0.0f) ? gpu_adp.spec.alpha : static_cast<float>(pair->rank);
+        const float eff_scale = act.scale * (alpha_eff / static_cast<float>(pair->rank));
+        if (eff_scale == 0.0f) {
+            continue;
+        }
+        if (pair->in_dim != vocab_size || pair->out_dim != hidden_size) {
+            (void)core::log_diag_error(
+                "engine",
+                "lora",
+                "TokenEmbd LoRA shape mismatch against loaded model",
+                "adapter_id=" + act.adapter_id +
+                    " expected_vocab=" + std::to_string(vocab_size) +
+                    " expected_hidden=" + std::to_string(hidden_size) +
+                    " adapter_vocab=" + std::to_string(pair->in_dim) +
+                    " adapter_hidden=" + std::to_string(pair->out_dim),
+                "Verify the LoRA adapter was trained for this model's vocabulary size and hidden dimension.");
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "LoraHook::apply_embedding_delta: shape mismatch on adapter '" + act.adapter_id + "'");
+        }
+        if (pair->rank > kMaxLoraRank) {
+            return core::Status::Error(
+                core::ErrorCode::InvalidArgument,
+                "LoraHook::apply_embedding_delta: adapter rank exceeds kMaxLoraRank");
+        }
+
+        LoraEmbedAddParams ep{};
+        ep.token_ids    = token_ids_dev;
+        ep.a_f16        = pair->a_f16_dev;
+        ep.b_f16        = pair->b_f16_dev;
+        ep.residual_f32 = residual_f32_dev;
+        ep.T            = T;
+        ep.rank         = pair->rank;
+        ep.hidden_size  = hidden_size;
+        ep.vocab_size   = vocab_size;
+        ep.eff_scale    = eff_scale;
+        if (auto st = detail::hip_launch_lora_embed_add_f32(stream, ep); !st.ok()) {
+            return st;
+        }
+    }
+    return core::Status::Ok();
+#else
+    (void)stream;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "LoraHook::apply_embedding_delta requires HIP");
+#endif
+}
+
+core::Status LoraHook::apply_embedding_delta_host(
+    std::span<const int32_t> token_ids,
+    std::span<float> residual_f32,
+    uint32_t hidden_size,
+    uint32_t vocab_size) {
+    if (resolved_active_.empty() || token_ids.empty() || hidden_size == 0u) {
+        return core::Status::Ok();
+    }
+    return lora_embedding_reference_cpu(registry_, active_refs_, token_ids, residual_f32, hidden_size, vocab_size);
 }
 
 } // namespace valinor::engine::hooks

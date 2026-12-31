@@ -247,6 +247,7 @@ TEST_CASE("WP1.5 Day-1 hooks: LoopConfig, ProjectionKind, TreeConfig, DraftTree"
     CHECK(projection_kind_name(ProjectionKind::FfnUp) == "ffn_up");
     CHECK(projection_kind_name(ProjectionKind::FfnDown) == "ffn_down");
     CHECK(projection_kind_name(ProjectionKind::LmHead) == "lm_head");
+    CHECK(projection_kind_name(ProjectionKind::TokenEmbd) == "token_embd");
     CHECK(projection_kind_name(static_cast<ProjectionKind>(99)) == "unknown");
 
     // TreeConfig validation
@@ -2469,5 +2470,167 @@ TEST_CASE("Round 3 F-R3-KV-01A / F-R3-TOK-01: SWA free_seq logical LRU order & n
         REQUIRE(tree.unpin_prefix(p2032).ok());
         REQUIRE(mgr.free_seq(1u).ok());
         CHECK(mgr.check_invariants());
+    }
+}
+
+TEST_CASE("WP2.3B: RadixPrefixTree multi-namespace LoRA isolation & shared LRU/pin eviction") {
+    constexpr uint32_t kBs = valinor::engine::kernels::kKvBlockSize;
+    PagedKvConfig cfg{};
+    cfg.n_layers          = 2u;
+    cfg.n_head_kv         = 2u;
+    cfg.head_dim          = 64u;
+    cfg.total_full_blocks = 12u;
+    cfg.total_swa_blocks  = 0u;
+    cfg.layer_is_swa      = {false, false};
+
+    auto mgr_res = PagedKvManager::create(cfg);
+    REQUIRE(mgr_res.ok());
+    auto& mgr = mgr_res.value();
+
+    RadixPrefixTree tree(&mgr);
+    CHECK(tree.active_namespace() == 0ull);
+
+    const std::vector<int32_t> toks = [&]() {
+        std::vector<int32_t> v(2u * kBs);
+        for (size_t i = 0u; i < v.size(); ++i) v[i] = static_cast<int32_t>(100 + i);
+        return v;
+    }();
+
+    // Allocate distinct physical KV blocks for Base (ns=0), LoRA-A (ns=0xAAA1), LoRA-B (ns=0xBBB2)
+    REQUIRE(mgr.allocate_slots(1u, 2u * kBs).ok());
+    REQUIRE(mgr.allocate_slots(2u, 2u * kBs).ok());
+    REQUIRE(mgr.allocate_slots(3u, 2u * kBs).ok());
+    const auto bt_base  = mgr.full_block_table(1u);
+    const auto bt_loraA = mgr.full_block_table(2u);
+    const auto bt_loraB = mgr.full_block_table(3u);
+
+    tree.set_active_namespace(0ull);
+    REQUIRE(tree.insert_prefix(toks, bt_base).ok());
+
+    constexpr uint64_t kNsA = 0xAAA1ull;
+    constexpr uint64_t kNsB = 0xBBB2ull;
+    constexpr uint64_t kNsC = 0xCCC3ull;
+
+    // Unseen namespace must return 0 match and fail pin cleanly (zero cross-hit with base!)
+    tree.set_active_namespace(kNsA);
+    CHECK(tree.active_namespace() == kNsA);
+    CHECK(tree.peek_prefix_match_tokens(toks) == 0u);
+    CHECK(tree.match_prefix(toks).matched_tokens == 0u);
+    CHECK_FALSE(tree.pin_prefix(toks).ok());
+    CHECK_FALSE(tree.is_prefix_pinned(toks));
+
+    // Insert same tokens under LoRA-A and LoRA-B
+    REQUIRE(tree.insert_prefix(toks, bt_loraA).ok());
+    tree.set_active_namespace(kNsB);
+    REQUIRE(tree.insert_prefix(toks, bt_loraB).ok());
+    CHECK(tree.cached_block_count() == 6u);
+
+    // Verify exact namespace-isolated matches
+    tree.set_active_namespace(0ull);
+    auto m_base = tree.match_prefix(toks);
+    CHECK(m_base.matched_tokens == 2u * kBs);
+    CHECK(m_base.full_block_ids == std::vector<int32_t>(bt_base.begin(), bt_base.end()));
+
+    tree.set_active_namespace(kNsA);
+    auto m_a = tree.match_prefix(toks);
+    CHECK(m_a.matched_tokens == 2u * kBs);
+    CHECK(m_a.full_block_ids == std::vector<int32_t>(bt_loraA.begin(), bt_loraA.end()));
+    CHECK(tree.peek_prefix_match_tokens(toks) == 2u * kBs);
+
+    tree.set_active_namespace(kNsB);
+    auto m_b = tree.match_prefix(toks);
+    CHECK(m_b.matched_tokens == 2u * kBs);
+    CHECK(m_b.full_block_ids == std::vector<int32_t>(bt_loraB.begin(), bt_loraB.end()));
+
+    // Unseen namespace C still returns 0
+    tree.set_active_namespace(kNsC);
+    CHECK(tree.peek_prefix_match_tokens(toks) == 0u);
+    CHECK(tree.match_prefix(toks).matched_tokens == 0u);
+
+    // Release active seq refs so blocks become evictable/unpinnable across namespaces
+    REQUIRE(mgr.free_seq(1u).ok());
+    REQUIRE(mgr.free_seq(2u).ok());
+    REQUIRE(mgr.free_seq(3u).ok());
+
+    // Pin LoRA-A prefix, verify global unpin_oldest_unreferenced_prefix finds it even when active ns is kNsC
+    tree.set_active_namespace(kNsA);
+    REQUIRE(tree.pin_prefix(toks).ok());
+    CHECK(tree.pinned_prefix_count() == 1u);
+    CHECK(tree.is_prefix_pinned(toks));
+
+    tree.set_active_namespace(kNsC);
+    CHECK(tree.unpin_oldest_unreferenced_prefix());
+    CHECK(tree.pinned_prefix_count() == 0u);
+
+    // Global LRU eviction evicts across ALL namespaces (base was touched earliest -> evicted first!)
+    CHECK(tree.evict_lru_blocks(2u) == 2u);
+    CHECK(tree.cached_block_count() == 4u);
+    tree.set_active_namespace(0ull);
+    CHECK(tree.peek_prefix_match_tokens(toks) == 0u);
+    tree.set_active_namespace(kNsA);
+    CHECK(tree.peek_prefix_match_tokens(toks) == 2u * kBs);
+
+    tree.clear();
+    CHECK(tree.cached_block_count() == 0u);
+    CHECK(mgr.check_invariants());
+
+    // KvCacheFingerprint::matches_base_layout field-by-field coverage + corrupt zero lora_fingerprint .valkv
+    {
+        KvCacheFingerprint fp{};
+        fp.model_fingerprint    = "m1";
+        fp.architecture         = "muse-glimmer";
+        fp.n_layers             = 2u;
+        fp.n_head_kv            = 2u;
+        fp.head_dim             = 64u;
+        fp.block_size           = 16u;
+        fp.swa_window           = 0u;
+        fp.kv_k_dtype           = kernels::KvDtype::F16;
+        fp.kv_v_dtype           = kernels::KvDtype::F16;
+        fp.world_size           = 1u;
+        fp.tp_shard_hash        = "s0";
+        fp.cache_format_version = kValkvFormatVersion;
+        fp.lora_fingerprint     = 0x123456789ABCDEF0ull;
+
+        auto diff_check = [&](auto mutator) {
+            KvCacheFingerprint b = fp;
+            mutator(b);
+            CHECK_FALSE(fp.matches_base_layout(b));
+        };
+        diff_check([](KvCacheFingerprint& b) { b.model_fingerprint = "m2"; });
+        diff_check([](KvCacheFingerprint& b) { b.architecture = "other"; });
+        diff_check([](KvCacheFingerprint& b) { b.n_layers = 4u; });
+        diff_check([](KvCacheFingerprint& b) { b.n_head_kv = 4u; });
+        diff_check([](KvCacheFingerprint& b) { b.head_dim = 128u; });
+        diff_check([](KvCacheFingerprint& b) { b.block_size = 32u; });
+        diff_check([](KvCacheFingerprint& b) { b.swa_window = 2048u; });
+        diff_check([](KvCacheFingerprint& b) { b.kv_k_dtype = kernels::KvDtype::Q8; });
+        diff_check([](KvCacheFingerprint& b) { b.kv_v_dtype = kernels::KvDtype::Q8; });
+        diff_check([](KvCacheFingerprint& b) { b.world_size = 2u; });
+        diff_check([](KvCacheFingerprint& b) { b.tp_shard_hash = "s1"; });
+        diff_check([](KvCacheFingerprint& b) { b.cache_format_version = 999u; });
+
+        // Serialize a LoRA snapshot, then zero the trailing 8-byte lora_fingerprint in header -> must fail
+        KvPrefixSnapshot snap{};
+        snap.fingerprint     = fp;
+        snap.tokens          = make_seq_tokens(100, 16u);
+        snap.num_full_blocks = 1u;
+        snap.num_swa_blocks  = 0u;
+        const size_t blk_b =
+            (kernels::kv_block_bytes(fp.kv_k_dtype, fp.n_head_kv, fp.head_dim) +
+             kernels::kv_block_bytes(fp.kv_v_dtype, fp.n_head_kv, fp.head_dim)) *
+            fp.n_layers;
+        snap.rank_payloads.resize(1u);
+        snap.rank_payloads[0].assign(blk_b, 0x11u);
+        auto ser = serialize_valkv(snap, /*pinned=*/false, 1770000000LL);
+        REQUIRE(ser.ok());
+        auto bytes = ser.value();
+        // Header length is at offset 12 (u32 LE); last 8 bytes of header are lora_fingerprint
+        uint32_t hdr_len = 0u;
+        std::memcpy(&hdr_len, bytes.data() + 12u, sizeof(uint32_t));
+        REQUIRE(hdr_len >= 8u);
+        std::memset(bytes.data() + hdr_len - 8u, 0, 8u);
+        auto bad_hdr = parse_valkv_header(bytes, static_cast<uint64_t>(bytes.size()));
+        CHECK_FALSE(bad_hdr.ok());
+        CHECK(bad_hdr.error_code() == ErrorCode::CorruptFormat);
     }
 }

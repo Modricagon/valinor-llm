@@ -183,6 +183,7 @@ struct SchedulerConfig {
     uint32_t           idle_unload_sec          = 0u;
     bool               auto_reload_on_request   = true;
     uint32_t           idle_park_delay_ms       = 2000u; // Deferred idle D2H KV park delay (0 = immediate)
+    std::vector<engine::hooks::ActiveLoraRef> default_lora_adapters; // Startup --lora-default adapters
 };
 
 struct PreTtftHeaderCandidates {
@@ -359,6 +360,7 @@ private:
         bool                                               restored_loop        = false;
         uint32_t                                           restored_loop_base   = 1u;
         bool                                               allow_prompt_cache   = true;
+        uint64_t                                           lora_fingerprint     = 0ull;
         uint32_t                                           pending_learned_prefix_tokens = 0u;
         bool                                               should_park_on_finish = false;
         bool                                               skip_pre_ttft_header  = false;
@@ -419,7 +421,12 @@ private:
         bool sync_cache_manager);
     void rebuild_grammar_cache_for_tokenizer();
     void park_slot_kv_on_finish(SlotContext& slot);
-    void enqueue_pending_idle_park(std::vector<int32_t> tokens, uint32_t l_full, uint32_t l_prompt, bool pinned = false);
+    void enqueue_pending_idle_park(
+        std::vector<int32_t> tokens,
+        uint32_t l_full,
+        uint32_t l_prompt,
+        bool pinned = false,
+        uint64_t lora_fingerprint = 0ull);
     [[nodiscard]] int64_t next_idle_park_due_ns() const noexcept;
     void flush_pending_idle_parks(bool force_all);
     void sync_cached_model_state();
@@ -457,6 +464,7 @@ private:
     engine::spec::GrammarCompilerCache                 grammar_cache_;
     std::shared_ptr<engine::hooks::LoraHook>           lora_hook_;
     std::vector<engine::hooks::ActiveLoraRef>          last_bound_lora_;
+    uint64_t                                           last_bound_lora_fp_ = 0ull;
     std::unique_ptr<engine::IModelRunner>              runner_;
     std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder_;
     std::shared_ptr<engine::IModalityEncoder>          modality_encoder_;
@@ -475,10 +483,11 @@ private:
 
     struct PendingIdlePark {
         std::vector<int32_t> tokens;
-        uint32_t             l_full      = 0u;
-        uint32_t             l_prompt    = 0u;
-        int64_t              ready_at_ns = 0;
-        bool                 pinned      = false;
+        uint32_t             l_full           = 0u;
+        uint32_t             l_prompt         = 0u;
+        int64_t              ready_at_ns      = 0;
+        bool                 pinned           = false;
+        uint64_t             lora_fingerprint = 0ull;
     };
 
     struct RecentTurnTokens {

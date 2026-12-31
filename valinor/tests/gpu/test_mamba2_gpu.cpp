@@ -1388,6 +1388,14 @@ TEST_CASE("GPU: RecurrentBlock forward_local_batched, speculative K-tail via sta
             ++calls;
             return Status::Ok();
         }
+        Status apply_embedding_delta(
+            const HipStream&, const int32_t*, uint32_t, float*, uint32_t, uint32_t) override {
+            return Status::Ok();
+        }
+        Status apply_embedding_delta_host(
+            std::span<const int32_t>, std::span<float>, uint32_t, uint32_t) override {
+            return Status::Ok();
+        }
     } lora_hook;
 
     RecurrentBatchedForwardInputs bin{};
