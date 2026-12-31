@@ -365,14 +365,19 @@ core::Result<LoraCliSpec> parse_lora_cli_spec(std::string_view raw) {
     }
     out.path = std::filesystem::path(rhs);
     if (out.id.empty()) {
-        const std::string stem = out.path.stem().string();
-        if (stem.empty() || stem == "." || stem == "..") {
+        const size_t sep = rhs.find_last_of("/\\");
+        const std::string_view fname =
+            (sep == std::string_view::npos) ? rhs : rhs.substr(sep + 1u);
+        const size_t dot = fname.rfind('.');
+        const std::string_view stem_sv =
+            (dot != std::string_view::npos && dot > 0u) ? fname.substr(0u, dot) : fname;
+        if (stem_sv.empty() || stem_sv == "." || stem_sv == "..") {
             return core::Status::Error(
                 core::ErrorCode::InvalidArgument,
                 "could not derive adapter id from --lora path '" + std::string(rhs) +
                     "' (specify explicit <id=path[:scale]>)");
         }
-        out.id = stem;
+        out.id = std::string(stem_sv);
     }
     return out;
 }

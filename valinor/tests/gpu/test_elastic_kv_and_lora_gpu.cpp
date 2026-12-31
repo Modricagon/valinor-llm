@@ -971,3 +971,150 @@ TEST_CASE("WP2.3 GPU: Live AttentionBlock & DenseFfnBlock with active LoraHook m
         CHECK(cosine_similarity(h_lora, h_merge) >= 0.9999);
     }
 }
+
+// ===========================================================================
+// 5. WP 2.3B GPU: TokenEmbd LoRA (k_lora_embed_add_f32) Exhaustive Rank/T,
+//    Multi-Adapter Composition, Out-of-Range Token Safety, Zero/Empty No-Op,
+//    HotLoopGuard & HIP Graph Bit-Exact Replay
+// ===========================================================================
+TEST_CASE("WP2.3B GPU: LoraHook::apply_embedding_delta (TokenEmbd) parity, multi-adapter, bounds & Graph") {
+    const int dev_id = pick_gpu_device();
+    auto stream_res = HipStream::create(dev_id);
+    REQUIRE(stream_res.ok());
+    auto& stream = stream_res.value();
+
+    GpuTestMemFs fs;
+    constexpr uint32_t vocab_size  = 1024u;
+    constexpr uint32_t hidden_size = 384u;
+    const std::array<uint32_t, 5> ranks  = {1u, 4u, 16u, 64u, 128u};
+    const std::array<uint32_t, 4> t_vals = {1u, 8u, 32u, 128u};
+
+    LoraHook hook;
+    for (uint32_t r : ranks) {
+        SyntheticLoraSpec s1{};
+        s1.alpha = static_cast<float>(r * 2u);
+        s1.seed  = 0xE100ULL + r;
+        s1.pairs = {
+            SyntheticLoraPairSpec{0u, ProjectionKind::TokenEmbd, vocab_size, hidden_size, r, GgufQuantType::F16, {}, {}},
+        };
+        const std::filesystem::path p1 = "mem/emb_lora1_r" + std::to_string(r) + ".gguf";
+        REQUIRE(write_synthetic_lora_gguf(p1, s1, &fs).ok());
+        REQUIRE(hook.registry().load_from_gguf(p1, "e1_r" + std::to_string(r), 1.0f, &fs).ok());
+
+        SyntheticLoraSpec s2{};
+        s2.alpha = static_cast<float>(r);
+        s2.seed  = 0xE900ULL + r;
+        s2.pairs = {
+            SyntheticLoraPairSpec{0u, ProjectionKind::TokenEmbd, vocab_size, hidden_size, r, GgufQuantType::BF16, {}, {}},
+        };
+        const std::filesystem::path p2 = "mem/emb_lora2_r" + std::to_string(r) + ".gguf";
+        REQUIRE(write_synthetic_lora_gguf(p2, s2, &fs).ok());
+        REQUIRE(hook.registry().load_from_gguf(p2, "e2_r" + std::to_string(r), 0.5f, &fs).ok());
+    }
+
+    const std::array<int, 1> dev_ids = {dev_id};
+    REQUIRE(hook.init_gpu_ranks(dev_ids, 128u).ok());
+
+    uint32_t rng = 0xCAFE5511u;
+    std::vector<int32_t> h_toks_full(128u);
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        h_toks_full[i] = static_cast<int32_t>(xorshift32(rng) % vocab_size);
+    }
+    // Include negative and >= vocab_size sentinel IDs to verify safe bounds guard
+    h_toks_full[0] = -1;
+    h_toks_full[3] = static_cast<int32_t>(vocab_size + 7u);
+
+    std::vector<float> h_res_base(128u * hidden_size);
+    for (float& v : h_res_base) {
+        v = rand_f32(rng, 0.5f);
+    }
+    auto d_toks  = upload_vec(dev_id, h_toks_full);
+    auto d_res   = HipDeviceBuffer::allocate(128u * hidden_size * sizeof(float), dev_id);
+    auto d_graph = HipDeviceBuffer::allocate(128u * hidden_size * sizeof(float), dev_id);
+    REQUIRE(d_res.ok());
+    REQUIRE(d_graph.ok());
+
+    // 5a. Empty & zero-scale no-op leaves residual untouched
+    {
+        REQUIRE(d_res.value().copy_from_host(h_res_base.data(), 16u * hidden_size * sizeof(float)).ok());
+        hook.clear_active_adapters();
+        REQUIRE(hook.apply_embedding_delta(
+            stream, static_cast<const int32_t*>(d_toks.data()), 16u,
+            static_cast<float*>(d_res.value().data()), hidden_size, vocab_size).ok());
+        const std::array<ActiveLoraRef, 1> zero_ref = {ActiveLoraRef{"e1_r16", 0.0f}};
+        REQUIRE(hook.set_active_adapters(zero_ref).ok());
+        REQUIRE(hook.apply_embedding_delta(
+            stream, static_cast<const int32_t*>(d_toks.data()), 16u,
+            static_cast<float*>(d_res.value().data()), hidden_size, vocab_size).ok());
+        REQUIRE(stream.synchronize().ok());
+        const auto got = download_vec<float>(d_res.value(), 16u * hidden_size);
+        CHECK(std::memcmp(got.data(), h_res_base.data(), got.size() * sizeof(float)) == 0);
+    }
+
+    // 5b. Multi-adapter GPU vs FP64 CPU reference parity across ranks & T + HotLoopGuard
+    for (uint32_t r : ranks) {
+        const std::array<ActiveLoraRef, 2> active = {
+            ActiveLoraRef{"e1_r" + std::to_string(r), 0.8f},
+            ActiveLoraRef{"e2_r" + std::to_string(r), 0.35f},
+        };
+        REQUIRE(hook.set_active_adapters(active).ok());
+
+        for (uint32_t T : t_vals) {
+            std::vector<float> ref(h_res_base.begin(), h_res_base.begin() + static_cast<std::ptrdiff_t>(T * hidden_size));
+            REQUIRE(lora_embedding_reference_cpu(
+                hook.registry(), active,
+                std::span<const int32_t>(h_toks_full.data(), T),
+                ref, hidden_size, vocab_size).ok());
+
+            REQUIRE(d_res.value().copy_from_host(h_res_base.data(), static_cast<size_t>(T) * hidden_size * sizeof(float)).ok());
+            {
+                HotLoopGuard guard;
+                REQUIRE(hook.apply_embedding_delta(
+                    stream, static_cast<const int32_t*>(d_toks.data()), T,
+                    static_cast<float*>(d_res.value().data()), hidden_size, vocab_size).ok());
+                REQUIRE(stream.synchronize().ok());
+                CHECK(guard.violation_count() == 0u);
+            }
+            const auto got = download_vec<float>(d_res.value(), static_cast<size_t>(T) * hidden_size);
+            const float diff = max_abs_diff_f32(ref, got);
+            CHECK_MESSAGE(diff <= 2e-3f, "TokenEmbd GPU vs CPU r=" << r << " T=" << T << " max_abs_err=" << diff);
+            // Out-of-range token row 0 (-1) must remain bit-identical to base residual
+            CHECK(std::memcmp(got.data(), h_res_base.data(), hidden_size * sizeof(float)) == 0);
+        }
+    }
+
+    // 5c. Static HIP Graph capture & replay bit-exact equivalence
+    {
+        const std::array<ActiveLoraRef, 2> active = {
+            ActiveLoraRef{"e1_r16", 0.9f},
+            ActiveLoraRef{"e2_r16", 0.6f},
+        };
+        REQUIRE(hook.set_active_adapters(active).ok());
+        constexpr uint32_t T = 32u;
+        REQUIRE(d_res.value().copy_from_host(h_res_base.data(), T * hidden_size * sizeof(float)).ok());
+        REQUIRE(hook.apply_embedding_delta(
+            stream, static_cast<const int32_t*>(d_toks.data()), T,
+            static_cast<float*>(d_res.value().data()), hidden_size, vocab_size).ok());
+        REQUIRE(stream.synchronize().ok());
+        const auto h_eager = download_vec<float>(d_res.value(), T * hidden_size);
+
+        GraphCache gcache;
+        const GraphKey gkey{0xE1B0u, T, 16u};
+        REQUIRE(d_graph.value().copy_from_host(h_res_base.data(), T * hidden_size * sizeof(float)).ok());
+        REQUIRE(gcache.execute_or_capture(gkey, stream, [&](HipStream& s) {
+            return hook.apply_embedding_delta(
+                s, static_cast<const int32_t*>(d_toks.data()), T,
+                static_cast<float*>(d_graph.value().data()), hidden_size, vocab_size);
+        }).ok());
+        REQUIRE(d_graph.value().copy_from_host(h_res_base.data(), T * hidden_size * sizeof(float)).ok());
+        REQUIRE(gcache.execute_or_capture(gkey, stream, [&](HipStream& s) {
+            return hook.apply_embedding_delta(
+                s, static_cast<const int32_t*>(d_toks.data()), T,
+                static_cast<float*>(d_graph.value().data()), hidden_size, vocab_size);
+        }).ok());
+        CHECK(gcache.stats().hits == 1u);
+        REQUIRE(stream.synchronize().ok());
+        const auto h_graph = download_vec<float>(d_graph.value(), T * hidden_size);
+        CHECK(std::memcmp(h_eager.data(), h_graph.data(), h_eager.size() * sizeof(float)) == 0);
+    }
+}
