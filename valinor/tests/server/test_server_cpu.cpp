@@ -3,6 +3,7 @@
 
 #include "server/mock_runner.hpp"
 
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/core/health_guard.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
@@ -124,6 +125,7 @@ struct CpuServerStartOptions {
     std::shared_ptr<core::SystemHealthGuard> health_guard;
     std::shared_ptr<ConversationCacheManager> conversation_cache;
     std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder;
+    std::shared_ptr<engine::IModalityEncoder>          modality_encoder;
     ModelLoaderFn                            model_loader;
     std::string                              initial_key_file_content =
         "# Valinor Managed API Keys (open access - authentication disabled)\n";
@@ -213,7 +215,8 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
         opts.model_loader,
         nullptr,
         opts.vision_encoder,
-        srv->monitor_store.get());
+        srv->monitor_store.get(),
+        opts.modality_encoder);
     srv->scheduler->start();
 
     HttpServerConfig hcfg{};
@@ -8278,10 +8281,507 @@ TEST_CASE("Round 4 F-R4-CACHE-01 / CAT4-R4-02 / CAT3-R4-HIGH-3: Sub-256 RAM/Disk
         // 3b. Evicted drafter -> scheduler skips pre-token-0 blocking restore flush!
         REQUIRE(srv->drafter_raw->evict_for_prefill().ok());
         REQUIRE(srv->drafter_raw->is_evicted());
-        srv->runner_raw->set_scripted_tokens(encode_str("hello world<|end_of_text|>"));
+        srv->runner_raw->set_scripted_tokens(encode_script("hello world<|end_of_text|>"));
         auto r_ev = cli.Post("/v1/completions", req_multi.dump(), "application/json");
         REQUIRE(r_ev != nullptr);
         REQUIRE(r_ev->status == 200);
         CHECK(srv->runner_raw->flush_deferred_drafter_calls.load() == 1u);
+    }
+}
+
+TEST_CASE("Stage C STAGE-C-HIGH-1 / LOW-1 / LOW-2: Vision-Evicted-Drafter DynamicPool Guard, OOM Routing & Loop Park Hygiene") {
+    struct StageCFakeEncoder final : public engine::IModalityEncoder {
+        std::atomic<bool> resident{false};
+        std::atomic<int>  acquire_calls{0};
+        std::atomic<int>  release_calls{0};
+        core::ErrorCode   first_err = core::ErrorCode::Ok;
+        core::ErrorCode   retry_err = core::ErrorCode::Ok;
+
+        core::Status acquire_gpu_lease(engine::runtime::VramArena&) override {
+            const int n = acquire_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+            const auto ec = (n == 1) ? first_err : retry_err;
+            if (ec == core::ErrorCode::Ok) {
+                resident.store(true, std::memory_order_release);
+                return core::Status::Ok();
+            }
+            return core::Status::Error(ec, "fake acquire failure");
+        }
+        void release_gpu_lease() noexcept override {
+            release_calls.fetch_add(1, std::memory_order_acq_rel);
+            resident.store(false, std::memory_order_release);
+        }
+        bool     is_gpu_resident() const noexcept override { return resident.load(std::memory_order_acquire); }
+        uint64_t required_vram_bytes() const noexcept override { return 1024u; }
+    };
+
+    struct StageCCountingDrafter final : public engine::IDrafter {
+        std::atomic<bool> evicted{false};
+        bool              fail_restore  = false;
+        std::atomic<int>  evict_calls{0};
+        std::atomic<int>  restore_calls{0};
+        std::atomic<int>  propose_calls{0};
+        std::atomic<bool> saw_vision_resident_on_propose{false};
+        StageCFakeEncoder* collision_watch = nullptr;
+        std::vector<int32_t> draft_chain;
+
+        std::span<const uint32_t> target_tap_layers() const noexcept override { return {}; }
+        core::Status propose_tree(
+            const engine::runtime::HipStream&,
+            int32_t anchor_token,
+            const void*,
+            const engine::TreeConfig& cfg,
+            engine::DraftTree& out_tree) override {
+            propose_calls.fetch_add(1, std::memory_order_acq_rel);
+            if (evicted.load(std::memory_order_acquire)) {
+                if (collision_watch != nullptr && collision_watch->is_gpu_resident()) {
+                    saw_vision_resident_on_propose.store(true, std::memory_order_release);
+                    return core::Status::Error(
+                        core::ErrorCode::OutOfMemory,
+                        "DynamicPoolLedger exhausted (strict budget cap enforced)");
+                }
+                restore_calls.fetch_add(1, std::memory_order_acq_rel);
+                evicted.store(false, std::memory_order_release);
+            }
+            std::vector<int32_t> chain;
+            chain.push_back(anchor_token);
+            const uint32_t max_add = (cfg.max_nodes > 1u) ? (cfg.max_nodes - 1u) : 0u;
+            const size_t   n_add   = std::min<size_t>(draft_chain.size(), max_add);
+            for (size_t i = 0u; i < n_add; ++i) {
+                chain.push_back(draft_chain[i]);
+            }
+            std::vector<float> probs(chain.size(), 0.9f);
+            probs[0] = 1.0f;
+            out_tree = engine::DraftTree::make_chain(chain, probs, cfg.pad_to);
+            return out_tree.finalize_and_validate();
+        }
+        core::Status commit_accepted(std::span<const int32_t>, std::span<const int32_t>) override {
+            return core::Status::Ok();
+        }
+        core::Status evict_for_prefill() override {
+            evict_calls.fetch_add(1, std::memory_order_acq_rel);
+            evicted.store(true, std::memory_order_release);
+            return core::Status::Ok();
+        }
+        core::Status restore_after_prefill(const engine::runtime::HipStream&, engine::runtime::VramArena&) override {
+            restore_calls.fetch_add(1, std::memory_order_acq_rel);
+            if (fail_restore) {
+                return core::Status::Error(
+                    core::ErrorCode::OutOfMemory,
+                    "DynamicPoolLedger exhausted (strict budget cap enforced)");
+            }
+            evicted.store(false, std::memory_order_release);
+            return core::Status::Ok();
+        }
+        bool is_evicted() const noexcept override { return evicted.load(std::memory_order_acquire); }
+    };
+
+    engine::runtime::VramArena arena;
+    engine::runtime::HipStream stream;
+
+    // 1a. STAGE-C-HIGH-1 Fix Part A: df.evicted == true + enc.first_err == Ok ->
+    //     acquires GPU lease without re-evicting drafter AND releases vision lease on scope exit
+    //     while keeping deferred drafter restore lazy (restore_calls == 0)!
+    {
+        StageCFakeEncoder enc;
+        StageCCountingDrafter df;
+        df.evicted.store(true);
+        {
+            ScopedVisionLeaseGuard g(&enc, &df, &arena, &stream);
+            CHECK(g.acquired_gpu_lease());
+            CHECK_FALSE(g.evicted_drafter());
+            CHECK(enc.is_gpu_resident());
+            CHECK(enc.acquire_calls.load() == 1);
+            CHECK(df.evict_calls.load() == 0);
+        }
+        CHECK_FALSE(enc.is_gpu_resident());
+        CHECK(enc.release_calls.load() == 1);
+        CHECK(df.is_evicted());
+        CHECK(df.restore_calls.load() == 0);
+    }
+
+    // 1b. STAGE-C-HIGH-1 Fix Part A: df.evicted == true + enc ALREADY resident on entry ->
+    //     uses GPU lease and unconditionally releases it on scope exit so DynamicPool is 100% free!
+    {
+        StageCFakeEncoder enc;
+        enc.resident.store(true);
+        StageCCountingDrafter df;
+        df.evicted.store(true);
+        {
+            ScopedVisionLeaseGuard g(&enc, &df, &arena, &stream);
+            CHECK(g.acquired_gpu_lease());
+            CHECK_FALSE(g.evicted_drafter());
+            CHECK(enc.acquire_calls.load() == 0);
+        }
+        CHECK_FALSE(enc.is_gpu_resident());
+        CHECK(enc.release_calls.load() == 1);
+        CHECK(df.is_evicted());
+        CHECK(df.restore_calls.load() == 0);
+    }
+
+    // 1c. STAGE-C-HIGH-1 Fix Part A: df.evicted == true + first OOM from lingering dense staging ->
+    //     release_staging_cb frees DynamicPool, retry succeeds, AND scope exit releases vision lease!
+    {
+        StageCFakeEncoder enc;
+        enc.first_err = core::ErrorCode::OutOfMemory;
+        enc.retry_err = core::ErrorCode::Ok;
+        StageCCountingDrafter df;
+        df.evicted.store(true);
+        int staging_releases = 0;
+        {
+            ScopedVisionLeaseGuard g(&enc, &df, &arena, &stream, [&]() { ++staging_releases; });
+            CHECK(staging_releases == 1);
+            CHECK(g.acquired_gpu_lease());
+            CHECK_FALSE(g.evicted_drafter());
+            CHECK(enc.is_gpu_resident());
+            CHECK(enc.acquire_calls.load() == 2);
+            CHECK(df.evict_calls.load() == 0);
+        }
+        CHECK_FALSE(enc.is_gpu_resident());
+        CHECK(enc.release_calls.load() == 1);
+        CHECK(df.restore_calls.load() == 0);
+
+        // Retry still OOMs after staging release -> clean CPU ViT fallback, no spurious release
+        StageCFakeEncoder enc_fail;
+        enc_fail.first_err = core::ErrorCode::OutOfMemory;
+        enc_fail.retry_err = core::ErrorCode::OutOfMemory;
+        int staging_releases2 = 0;
+        {
+            ScopedVisionLeaseGuard g2(&enc_fail, &df, &arena, &stream, [&]() { ++staging_releases2; });
+            CHECK(staging_releases2 == 1);
+            CHECK_FALSE(g2.acquired_gpu_lease());
+            CHECK_FALSE(g2.evicted_drafter());
+        }
+        CHECK(enc_fail.release_calls.load() == 0);
+    }
+
+    // 1d. Restore failure warning branch in ~ScopedVisionLeaseGuard when evicted_drafter_ == true
+    {
+        StageCFakeEncoder enc;
+        enc.first_err = core::ErrorCode::OutOfMemory;
+        enc.retry_err = core::ErrorCode::Ok;
+        StageCCountingDrafter df;
+        df.fail_restore = true;
+        {
+            ScopedVisionLeaseGuard g(&enc, &df, &arena, &stream);
+            CHECK(g.acquired_gpu_lease());
+            CHECK(g.evicted_drafter());
+        }
+        CHECK_FALSE(enc.is_gpu_resident());
+        CHECK(enc.release_calls.load() == 1);
+        CHECK(df.restore_calls.load() == 1);
+    }
+
+    // 2. STAGE-C-HIGH-1 Fix Part B: pure policy release_vision_lease_if_drafter_evicted() all branches
+    {
+        StageCFakeEncoder enc;
+        StageCCountingDrafter df;
+        enc.resident.store(true);
+
+        CHECK_FALSE(release_vision_lease_if_drafter_evicted(&enc, true, nullptr));
+        CHECK(enc.is_gpu_resident());
+
+        df.evicted.store(false);
+        CHECK_FALSE(release_vision_lease_if_drafter_evicted(&enc, true, &df));
+        CHECK(enc.is_gpu_resident());
+
+        df.evicted.store(true);
+        CHECK_FALSE(release_vision_lease_if_drafter_evicted(nullptr, true, &df));
+        CHECK_FALSE(release_vision_lease_if_drafter_evicted(&enc, /*lazy_gpu=*/false, &df));
+        CHECK(enc.is_gpu_resident());
+
+        enc.resident.store(false);
+        CHECK_FALSE(release_vision_lease_if_drafter_evicted(&enc, true, &df));
+
+        enc.resident.store(true);
+        CHECK(release_vision_lease_if_drafter_evicted(&enc, true, &df));
+        CHECK_FALSE(enc.is_gpu_resident());
+        CHECK(enc.release_calls.load() == 1);
+    }
+
+    // 3. STAGE-C-HIGH-1 Fix Part B: Full ServerScheduler + HTTP defense-in-depth regression test!
+    //    Evicted drafter + lingering resident lazy vision lease -> prefill() & speculative decode
+    //    both release the vision lease BEFORE drafter restore -> HTTP 200, 0 OOM, subsequent text-only OK!
+    {
+        auto tok = make_cpu_server_tokenizer();
+        const uint32_t vocab_sz = static_cast<uint32_t>(tok.vocab_size());
+        const int32_t  eos_id   = tok.eos_token_id();
+        auto tmpl_res = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl_res.ok());
+
+        auto runner = std::make_unique<MockModelRunner>(vocab_sz, 2048u, eos_id);
+        MockModelRunner* runner_raw = runner.get();
+
+        auto enc = std::make_shared<StageCFakeEncoder>();
+        auto df  = std::make_unique<StageCCountingDrafter>();
+        StageCCountingDrafter* df_raw = df.get();
+        df_raw->collision_watch = enc.get();
+        df_raw->draft_chain     = encode_script("hello world ");
+
+        RuntimeConfigStore rstore;
+        RuntimeConfigSnapshot rc{};
+        rc.default_temp        = 0.0f;
+        rc.draft_n_max         = 8u;
+        rc.enable_prompt_cache = true;
+        rstore.reset(rc);
+
+        SchedulerConfig scfg{};
+        scfg.model_id             = "Mock-StageC-Defense";
+        scfg.num_slots            = 1u;
+        scfg.auto_detect_parser   = false;
+        scfg.forced_parser_format = ParserFormat::MuseAtem;
+
+        ServerScheduler sched(
+            scfg,
+            std::move(runner),
+            std::move(df),
+            std::move(tok),
+            std::move(tmpl_res.value()),
+            &rstore,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            {},
+            nullptr,
+            nullptr,
+            nullptr,
+            enc);
+        sched.start();
+
+        HttpServerConfig hcfg{};
+        hcfg.host         = "127.0.0.1";
+        hcfg.port         = 0;
+        hcfg.http_threads = 4u;
+        hcfg.enable_webui = false;
+        ValinorHttpServer http(hcfg, &sched, &rstore, nullptr, nullptr, nullptr);
+        auto port_res = http.start_async();
+        REQUIRE(port_res.ok());
+
+        httplib::Client cli("127.0.0.1", port_res.value());
+        cli.set_read_timeout(30);
+
+        // 3a. Lingering resident lazy vision lease + already-evicted drafter entering prefill()
+        enc->resident.store(true, std::memory_order_release);
+        REQUIRE(df_raw->evict_for_prefill().ok());
+        std::atomic<bool> vision_resident_at_prefill{true};
+        runner_raw->set_prefill_hook([&]() {
+            vision_resident_at_prefill.store(enc->is_gpu_resident(), std::memory_order_release);
+        });
+        runner_raw->set_scripted_tokens(encode_script("hello world<|end_of_text|>"));
+
+        const nlohmann::json text_req{
+            {"model", "Mock-StageC-Defense"},
+            {"prompt", "text prompt after evicted drafter and lingering vision"},
+            {"max_tokens", 16},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto r1 = cli.Post("/v1/completions", text_req.dump(), "application/json");
+        REQUIRE(r1 != nullptr);
+        CHECK(r1->status == 200);
+        CHECK_FALSE(vision_resident_at_prefill.load());
+        CHECK_FALSE(enc->is_gpu_resident());
+        CHECK(enc->release_calls.load() == 1);
+        CHECK_FALSE(df_raw->saw_vision_resident_on_propose.load());
+        CHECK_FALSE(df_raw->is_evicted());
+
+        // 3b. Simulate long prefill evicting drafter while lazy vision lease lingers into step_decode_slots():
+        //     step_decode_slots() MUST release lazy vision BEFORE speculative propose/restore!
+        runner_raw->set_prefill_hook([&]() {
+            (void)df_raw->evict_for_prefill();
+            enc->resident.store(true, std::memory_order_release);
+        });
+        runner_raw->set_scripted_tokens(encode_script("hello world<|end_of_text|>"));
+        auto r2 = cli.Post("/v1/completions", text_req.dump(), "application/json");
+        REQUIRE(r2 != nullptr);
+        CHECK(r2->status == 200);
+        CHECK_FALSE(enc->is_gpu_resident());
+        CHECK(enc->release_calls.load() == 2);
+        CHECK_FALSE(df_raw->saw_vision_resident_on_propose.load());
+        CHECK_FALSE(df_raw->is_evicted());
+        CHECK(df_raw->propose_calls.load() >= 2);
+
+        // 3c. Immediate subsequent solo text-only request inside 30s TTL window -> HTTP 200, 0 OOM!
+        runner_raw->set_prefill_hook(nullptr);
+        runner_raw->set_scripted_tokens(encode_script("hello world<|end_of_text|>"));
+        auto r3 = cli.Post("/v1/completions", text_req.dump(), "application/json");
+        REQUIRE(r3 != nullptr);
+        CHECK(r3->status == 200);
+        CHECK_FALSE(enc->is_gpu_resident());
+
+        http.stop();
+        sched.stop();
+    }
+
+    // 4. STAGE-C-LOW-1: Accurate OutOfMemory diagnostic routing in fail_slot()
+    //    (DynamicPool & max_ctx must NOT mislabel as "KV / SWA physical block pool exhausted"!)
+    {
+        const auto d1 = classify_slot_oom_diagnostic("DynamicPoolLedger exhausted (strict budget cap enforced)");
+        CHECK(d1.subsystem == "dynamic-pool");
+        CHECK(d1.summary.find("DynamicPool") != std::string_view::npos);
+        CHECK(d1.summary.find("KV / SWA") == std::string_view::npos);
+
+        CHECK(classify_slot_oom_diagnostic("dynamic pool fragmented").subsystem == "dynamic-pool");
+        CHECK(classify_slot_oom_diagnostic("drafter restore failed").subsystem == "dynamic-pool");
+        CHECK(classify_slot_oom_diagnostic("vision lease contention").subsystem == "dynamic-pool");
+
+        const auto d2 = classify_slot_oom_diagnostic("speculative_header_step: sequence exceeded max_ctx");
+        CHECK(d2.subsystem == "context");
+        CHECK(d2.summary.find("max_ctx") != std::string_view::npos);
+        CHECK(d2.summary.find("KV / SWA") == std::string_view::npos);
+
+        CHECK(classify_slot_oom_diagnostic("sequence exceeded context length").subsystem == "context");
+
+        const auto d3 = classify_slot_oom_diagnostic("KvBlockAllocator exhausted");
+        CHECK(d3.subsystem == "kv-pool");
+        CHECK(d3.summary == "KV / SWA physical block pool exhausted");
+
+        // End-to-end fail_slot() diagnostic log capture via a minimal OOM-message runner
+        class OomMessageRunner final : public engine::IModelRunner {
+        public:
+            explicit OomMessageRunner(uint32_t vocab_sz, int32_t eos_id)
+                : inner_(vocab_sz, 2048u, eos_id) {}
+            void set_oom_message(std::string msg) {
+                std::lock_guard<std::mutex> lk(mu_);
+                oom_msg_ = std::move(msg);
+            }
+            core::Status load(const engine::EngineLoadConfig& cfg) override { return inner_.load(cfg); }
+            core::Result<engine::StepOutput> prefill(const engine::ForwardRequest&) override {
+                std::lock_guard<std::mutex> lk(mu_);
+                return core::Status::Error(core::ErrorCode::OutOfMemory, oom_msg_);
+            }
+            core::Result<engine::StepOutput> decode_step(const engine::ForwardRequest& req) override {
+                return inner_.decode_step(req);
+            }
+            core::Result<engine::StepOutput> verify_tree(
+                uint32_t seq_id, const engine::DraftTree& tree, const engine::SamplingConfig& s, bool ct) override {
+                return inner_.verify_tree(seq_id, tree, s, ct);
+            }
+            core::Result<std::vector<float>> get_last_logits_f32() const override {
+                return inner_.get_last_logits_f32();
+            }
+            void reset_graphs() noexcept override { inner_.reset_graphs(); }
+            void clear_kv() noexcept override { inner_.clear_kv(); }
+            void free_seq(uint32_t seq_id) noexcept override { inner_.free_seq(seq_id); }
+            void set_graphs_enabled(bool enabled) noexcept override { inner_.set_graphs_enabled(enabled); }
+            const engine::ModelSpec& spec() const noexcept override { return inner_.spec(); }
+            engine::RunnerTelemetry telemetry() const noexcept override { return inner_.telemetry(); }
+            uint32_t world_size() const noexcept override { return inner_.world_size(); }
+            engine::kv::KvCacheFingerprint kv_cache_fingerprint() const override {
+                return inner_.kv_cache_fingerprint();
+            }
+
+        private:
+            MockModelRunner    inner_;
+            mutable std::mutex mu_;
+            std::string        oom_msg_;
+        };
+
+        auto tok = make_cpu_server_tokenizer();
+        auto tmpl_res = ChatTemplateEngine::create("", "<|begin_of_text|>", "<|end_of_text|>");
+        REQUIRE(tmpl_res.ok());
+        auto oom_runner = std::make_unique<OomMessageRunner>(
+            static_cast<uint32_t>(tok.vocab_size()), tok.eos_token_id());
+        OomMessageRunner* oom_raw = oom_runner.get();
+        RuntimeConfigStore rstore;
+        SchedulerConfig scfg{};
+        scfg.model_id  = "OomRouteTest";
+        scfg.num_slots = 1u;
+        ServerScheduler sched(
+            scfg, std::move(oom_runner), nullptr, std::move(tok), std::move(tmpl_res.value()), &rstore);
+        sched.start();
+
+        auto run_and_capture_logs = [&](const std::string& msg) -> std::string {
+            oom_raw->set_oom_message(msg);
+            core::ScopedDiagnosticCapture cap;
+            InferenceRequest req{};
+            req.request_id = "oom-route";
+            req.is_chat    = false;
+            req.raw_prompt = "hello";
+            req.max_tokens = 4u;
+            auto res = sched.submit(std::move(req)).wait_for_result();
+            REQUIRE_FALSE(res.ok());
+            CHECK(res.error_code() == core::ErrorCode::OutOfMemory);
+            std::string joined;
+            for (const auto& l : cap.lines()) {
+                joined += l;
+                joined += '\n';
+            }
+            return joined;
+        };
+
+        const std::string dyn_logs = run_and_capture_logs(
+            "DynamicPoolLedger exhausted (strict budget cap enforced)");
+        CHECK(dyn_logs.find("[valinor-server] ERROR [dynamic-pool]") != std::string::npos);
+        CHECK(dyn_logs.find("KV / SWA physical block pool exhausted") == std::string::npos);
+
+        const std::string ctx_logs = run_and_capture_logs(
+            "speculative_header_step: sequence exceeded max_ctx");
+        CHECK(ctx_logs.find("[valinor-server] ERROR [context]") != std::string::npos);
+        CHECK(ctx_logs.find("KV / SWA physical block pool exhausted") == std::string::npos);
+
+        const std::string kv_logs = run_and_capture_logs("KvBlockAllocator exhausted");
+        CHECK(kv_logs.find("[valinor-server] ERROR [kv-pool]") != std::string::npos);
+        CHECK(kv_logs.find("KV / SWA physical block pool exhausted") != std::string::npos);
+
+        sched.stop();
+    }
+
+    // 5. STAGE-C-LOW-2: execute_control() clears pending_idle_parks_ on successful loop_count_changed
+    {
+        auto run_loop_park_scenario = [&](bool trigger_loop_change) -> uint64_t {
+            ConversationCacheConfig ccfg{};
+            ccfg.ram_budget_bytes     = 4u * 1024u * 1024u;
+            ccfg.ram_oom_margin_bytes = 0u;
+            ccfg.disk_enabled         = false;
+            ccfg.prompt_learn_enabled = false;
+            auto cm = std::make_shared<ConversationCacheManager>(ccfg);
+
+            CpuServerStartOptions opts{};
+            opts.idle_park_delay_ms = 60000u; // Hold pending_idle_parks_ until shutdown flush or clear!
+            opts.conversation_cache = cm;
+            auto srv = start_cpu_server_opts(
+                trigger_loop_change ? "stage_c_low2_clear" : "stage_c_low2_ctrl", opts);
+
+            engine::LoopConfig lcfg{};
+            lcfg.loop_start     = 0u;
+            lcfg.loop_end       = 2u;
+            lcfg.loop_count     = 1u;
+            lcfg.max_loop_count = 4u;
+            lcfg.kv_mode        = engine::LoopKvMode::Shared;
+            srv->runner_raw->set_loop_config(lcfg);
+            srv->runner_raw->set_scripted_tokens(encode_script("ok<|end_of_text|>"));
+
+            InferenceRequest req{};
+            req.protocol   = ApiProtocol::OpenAiCompletions;
+            req.is_chat    = false;
+            req.raw_prompt = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi";
+            req.max_tokens = 4u;
+            req.sampling.base.temperature = 0.0f;
+            auto res = srv->scheduler->submit(std::move(req)).wait_for_result();
+            REQUIRE(res.ok());
+            CHECK(srv->runner_raw->export_prefix_calls.load() == 0u);
+
+            if (trigger_loop_change) {
+                auto snap = srv->runtime_store.snapshot();
+                snap.loop_count = 2u;
+                srv->runtime_store.reset(snap);
+                ReconfigureActions act{};
+                act.loop_count_changed = true;
+                REQUIRE(srv->scheduler->apply_reconfigure(act).ok());
+                CHECK(srv->runner_raw->loop_count.load() == 2u);
+            }
+
+            // stop() forces flush_pending_idle_parks(true) on any remaining entries
+            srv->http->stop();
+            srv->scheduler->stop();
+            CHECK(srv->runner_raw->export_prefix_failed_calls.load() == 0u);
+            return srv->runner_raw->export_prefix_calls.load();
+        };
+
+        // Control: without loop_count_changed, pending_idle_parks_ flushes 1 snapshot on shutdown
+        CHECK(run_loop_park_scenario(/*trigger_loop_change=*/false) == 1u);
+        // Fix: loop_count_changed clears stale pending_idle_parks_ so 0 stale exports occur on shutdown!
+        CHECK(run_loop_park_scenario(/*trigger_loop_change=*/true) == 0u);
     }
 }

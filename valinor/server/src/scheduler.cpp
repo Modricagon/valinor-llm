@@ -486,23 +486,35 @@ ScopedVisionLeaseGuard::ScopedVisionLeaseGuard(
     if (encoder_ == nullptr || arena_ == nullptr) {
         return;
     }
+    const bool drafter_already_evicted = (drafter_ != nullptr && drafter_->is_evicted());
     if (encoder_->is_gpu_resident()) {
-        gpu_ready_ = true;
+        gpu_ready_       = true;
+        release_on_exit_ = drafter_already_evicted;
         return;
     }
     auto st = encoder_->acquire_gpu_lease(*arena_);
     if (st.ok()) {
-        gpu_ready_ = true;
+        gpu_ready_       = true;
+        release_on_exit_ = drafter_already_evicted;
         return;
     }
-    if (st.code == core::ErrorCode::OutOfMemory && drafter_ != nullptr && !drafter_->is_evicted()) {
-        if (release_staging_cb) {
+    if (st.code == core::ErrorCode::OutOfMemory) {
+        if (drafter_ != nullptr && !drafter_already_evicted) {
+            if (release_staging_cb) {
+                release_staging_cb();
+            }
+            if (drafter_->evict_for_prefill().ok()) {
+                evicted_drafter_ = true;
+                st = encoder_->acquire_gpu_lease(*arena_);
+                gpu_ready_ = st.ok();
+            }
+        } else if (release_staging_cb) {
             release_staging_cb();
-        }
-        if (drafter_->evict_for_prefill().ok()) {
-            evicted_drafter_ = true;
             st = encoder_->acquire_gpu_lease(*arena_);
-            gpu_ready_ = st.ok();
+            if (st.ok()) {
+                gpu_ready_       = true;
+                release_on_exit_ = drafter_already_evicted;
+            }
         }
     }
     if (!gpu_ready_) {
@@ -517,19 +529,58 @@ ScopedVisionLeaseGuard::ScopedVisionLeaseGuard(
 }
 
 ScopedVisionLeaseGuard::~ScopedVisionLeaseGuard() noexcept {
-    if (evicted_drafter_) {
+    if (evicted_drafter_ || release_on_exit_) {
         encoder_->release_gpu_lease();
-        if (stream_ != nullptr) {
-            if (auto st = drafter_->restore_after_prefill(*stream_, *arena_); !st.ok()) {
-                (void)core::log_diag_warn(
-                    "server",
-                    "vision",
-                    "Failed to restore evicted drafter after vision GPU lease release",
-                    "error=" + st.to_string(),
-                    "Check GPU VRAM headroom / ROCm health or restart the server with --mmproj-lazy-gpu.");
-            }
+    }
+    if (evicted_drafter_ && stream_ != nullptr) {
+        if (auto st = drafter_->restore_after_prefill(*stream_, *arena_); !st.ok()) {
+            (void)core::log_diag_warn(
+                "server",
+                "vision",
+                "Failed to restore evicted drafter after vision GPU lease release",
+                "error=" + st.to_string(),
+                "Check GPU VRAM headroom / ROCm health or restart the server with --mmproj-lazy-gpu.");
         }
     }
+}
+
+bool release_vision_lease_if_drafter_evicted(
+    engine::IModalityEncoder* encoder,
+    bool encoder_lazy_gpu,
+    const engine::IDrafter* drafter) noexcept {
+    if (drafter != nullptr && drafter->is_evicted() &&
+        encoder != nullptr && encoder_lazy_gpu && encoder->is_gpu_resident()) {
+        encoder->release_gpu_lease();
+        return true;
+    }
+    return false;
+}
+
+OomDiagnosticRoute classify_slot_oom_diagnostic(std::string_view err_msg) noexcept {
+    const bool is_dyn_pool =
+        (err_msg.find("DynamicPool") != std::string_view::npos) ||
+        (err_msg.find("dynamic pool") != std::string_view::npos) ||
+        (err_msg.find("drafter") != std::string_view::npos) ||
+        (err_msg.find("vision") != std::string_view::npos);
+    if (is_dyn_pool) {
+        return OomDiagnosticRoute{
+            "dynamic-pool",
+            "DynamicPool VRAM lease exhausted",
+            "Enable --mmproj-lazy-gpu, reduce --ctx-size (-c), or retry after active requests finish."};
+    }
+    const bool is_max_ctx =
+        (err_msg.find("max_ctx") != std::string_view::npos) ||
+        (err_msg.find("context length") != std::string_view::npos);
+    if (is_max_ctx) {
+        return OomDiagnosticRoute{
+            "context",
+            "Sequence exceeded configured max_ctx limit",
+            "Shorten the prompt / max_tokens or restart valinor-server with a larger --ctx-size (-c)."};
+    }
+    return OomDiagnosticRoute{
+        "kv-pool",
+        "KV / SWA physical block pool exhausted",
+        "Retry after active requests finish, or reduce --ctx-size (-c) / --parallel (-np) / use -ctk q8 -ctv q4."};
 }
 
 // ---------------------------------------------------------------------------
@@ -549,12 +600,16 @@ ServerScheduler::ServerScheduler(
     ModelLoaderFn model_loader,
     std::shared_ptr<void> initial_aux_owner,
     std::shared_ptr<engine::vision::MuseVisionEncoder> initial_vision_encoder,
-    MonitorStore* monitor_store)
+    MonitorStore* monitor_store,
+    std::shared_ptr<engine::IModalityEncoder> initial_modality_encoder)
     : cfg_(std::move(cfg)),
       tokenizer_(std::move(tokenizer)),
       chat_template_(std::move(chat_template)),
       runner_(std::move(runner)),
       vision_encoder_(std::move(initial_vision_encoder)),
+      modality_encoder_(vision_encoder_ ? std::static_pointer_cast<engine::IModalityEncoder>(vision_encoder_)
+                                        : std::move(initial_modality_encoder)),
+      modality_lazy_gpu_(vision_encoder_ ? vision_encoder_->config().lazy_gpu : true),
       aux_owner_(std::move(initial_aux_owner)),
       drafter_(std::move(drafter)),
       model_loader_(std::move(model_loader)),
@@ -1389,6 +1444,7 @@ void ServerScheduler::fail_slot(SlotContext& slot, core::Status err) {
     if (err.code == core::ErrorCode::OutOfMemory) {
         const auto tel = runner_ ? runner_->telemetry() : engine::RunnerTelemetry{};
         const uint32_t swa_win = runner_ ? runner_->kv_cache_fingerprint().swa_window : 0u;
+        const auto route = classify_slot_oom_diagnostic(err.message);
         const std::string ctx =
             "slot=" + std::to_string(sid) +
             " request_id=" + req_id +
@@ -1399,10 +1455,10 @@ void ServerScheduler::fail_slot(SlotContext& slot, core::Status err) {
             " detail=" + err.to_string();
         (void)core::log_diag_error(
             "server",
-            "kv-pool",
-            "KV / SWA physical block pool exhausted",
+            route.subsystem,
+            route.summary,
             ctx,
-            "Retry after active requests finish, or reduce --ctx-size (-c) / --parallel (-np) / use -ctk q8 -ctv q4.");
+            route.fix_hint);
     } else if (err.code == core::ErrorCode::Cancelled) {
         (void)core::log_diag_info(
             "server",
@@ -2436,6 +2492,10 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
     uint32_t accepted_count = 0u;
     std::array<int32_t, engine::runtime::CoherentMailbox::kMaxAcceptedTokens> accepted_tokens{};
 
+    // Defense-in-depth (STAGE-C-HIGH-1): release any lingering lazy modality lease when
+    // the drafter is evicted so multi-chunk tail restore or overflow staging never hits DynamicPool OOM.
+    release_lazy_vision_for_drafter_if_needed();
+
     if (!use_bounded_slice && slot.prompt_cursor == 0u) {
         if (drafter_ != nullptr && muse == nullptr && attach_drafter) {
             drafter_->reset_state();
@@ -2703,6 +2763,10 @@ void ServerScheduler::step_decode_slots(
             (max_ctx_limit == 0u || slot.seq_len_current + engine::DraftTree::kMaxNodes <= max_ctx_limit);
 
         if (can_spec) {
+            // Defense-in-depth (STAGE-C-HIGH-1): guarantee no lingering lazy vision TTL lease
+            // collides with deferred drafter_->restore_after_prefill() inside speculative_step().
+            release_lazy_vision_for_drafter_if_needed();
+
             // Pre-TTFT zero-drafter hidden-header fast path:
             // When the parser suppressed initial channel-header token(s) (0 visible SSE deltas
             // emitted yet) and the runner has deferred drafter restore / prompt-tail tap work,
@@ -3038,9 +3102,11 @@ void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
     }
     drafter_.reset();
     aux_owner_.reset();
-    if (vision_encoder_) {
-        vision_encoder_->release_gpu_lease();
+    if (modality_encoder_) {
+        modality_encoder_->release_gpu_lease();
     }
+    modality_encoder_.reset();
+    modality_lazy_gpu_ = true;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         cached_vision_ref_.reset();
@@ -3128,10 +3194,12 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
             "model loader returned null runner (prior_model_state=" + prior_state + ")");
     }
 
-    runner_         = std::move(bundle.runner);
-    vision_encoder_ = std::move(bundle.vision_encoder);
-    aux_owner_      = std::move(bundle.aux_owner);
-    drafter_        = std::move(bundle.drafter);
+    runner_            = std::move(bundle.runner);
+    vision_encoder_    = std::move(bundle.vision_encoder);
+    modality_encoder_  = vision_encoder_;
+    modality_lazy_gpu_ = vision_encoder_ ? vision_encoder_->config().lazy_gpu : true;
+    aux_owner_         = std::move(bundle.aux_owner);
+    drafter_           = std::move(bundle.drafter);
     tokenizer_      = std::move(bundle.tokenizer);
     chat_template_  = std::move(bundle.chat_template);
 
@@ -3196,6 +3264,7 @@ void ServerScheduler::run_bench_on_worker(const engine::bench::BenchConfig& cfg)
         bench_status_.error = "model_unloaded: no model is currently loaded";
         return;
     }
+    release_lazy_vision_for_drafter_if_needed();
 
     const engine::vocab::Tokenizer* tok_ptr = tokenizer_.valid() ? &tokenizer_ : nullptr;
     core::Result<engine::bench::BenchReport> res =
@@ -3240,6 +3309,7 @@ void ServerScheduler::run_autotune_on_worker(const engine::bench::AutoTuneConfig
         autotune_status_.error = "model_unloaded: no model is currently loaded";
         return;
     }
+    release_lazy_vision_for_drafter_if_needed();
 
     engine::bench::AutoTuneConfig cfg = in_cfg;
     if (cfg.model_name.empty()) {
@@ -3418,6 +3488,7 @@ void ServerScheduler::execute_control(ControlOp& op) {
                         runtime_config_->set_loop_count_silent(prev_lc);
                     }
                 } else {
+                    pending_idle_parks_.clear();
                     if (cache_manager_ != nullptr) {
                         (void)cache_manager_->initialize(runner_->kv_cache_fingerprint());
                     }
@@ -3889,6 +3960,11 @@ uint32_t ServerScheduler::max_ctx() const noexcept {
 uint32_t ServerScheduler::world_size() const noexcept {
     std::lock_guard<std::mutex> lk(state_mu_);
     return cached_world_size_;
+}
+
+void ServerScheduler::release_lazy_vision_for_drafter_if_needed() noexcept {
+    (void)release_vision_lease_if_drafter_evicted(
+        modality_encoder_.get(), modality_lazy_gpu_, drafter_.get());
 }
 
 } // namespace valinor::server

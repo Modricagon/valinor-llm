@@ -204,7 +204,9 @@ struct PreTtftHeaderCandidates {
 // Acquires `encoder->acquire_gpu_lease(*arena)` and, on OutOfMemory when a resident
 // drafter occupies DynamicPool (e.g. 16 GiB GPU with DFlash2), temporarily releases
 // optional dense staging and evicts the drafter, then releases vision & restores the
-// drafter unconditionally on scope exit.
+// drafter unconditionally on scope exit. When a drafter is already evicted on entry
+// (e.g. after a >= spec_prefill_evict_tokens prompt), always releases the vision lease
+// on scope exit so DynamicPool stays free for deferred drafter restoration!
 class ScopedVisionLeaseGuard {
 public:
     ScopedVisionLeaseGuard(
@@ -229,7 +231,25 @@ private:
     const engine::runtime::HipStream* stream_          = nullptr;
     bool                              gpu_ready_       = false;
     bool                              evicted_drafter_ = false;
+    bool                              release_on_exit_ = false;
 };
+
+// Pure Zone 1 defense-in-depth policy:
+// Releases a lingering lazy GPU modality lease before prefill / speculative_step
+// whenever an evicted drafter may need DynamicPool to restore or stage overflow layers.
+[[nodiscard]] bool release_vision_lease_if_drafter_evicted(
+    engine::IModalityEncoder* encoder,
+    bool encoder_lazy_gpu,
+    const engine::IDrafter* drafter) noexcept;
+
+struct OomDiagnosticRoute {
+    std::string_view subsystem;
+    std::string_view summary;
+    std::string_view fix_hint;
+};
+
+// Pure Zone 1 OutOfMemory diagnostic router for ServerScheduler::fail_slot().
+[[nodiscard]] OomDiagnosticRoute classify_slot_oom_diagnostic(std::string_view err_msg) noexcept;
 
 class ServerScheduler {
 public:
@@ -247,7 +267,8 @@ public:
         ModelLoaderFn model_loader = {},
         std::shared_ptr<void> initial_aux_owner = nullptr,
         std::shared_ptr<engine::vision::MuseVisionEncoder> initial_vision_encoder = nullptr,
-        MonitorStore* monitor_store = nullptr);
+        MonitorStore* monitor_store = nullptr,
+        std::shared_ptr<engine::IModalityEncoder> initial_modality_encoder = nullptr);
 
     ~ServerScheduler();
 
@@ -417,16 +438,19 @@ private:
     void push_event(const std::shared_ptr<JobHandle::Channel>& ch, StreamEvent ev, bool close_after);
     void update_slot_snapshot(const SlotContext& slot);
     void refresh_cached_telemetry();
+    void release_lazy_vision_for_drafter_if_needed() noexcept;
 
     SchedulerConfig                           cfg_{};
-    // Strict member destruction order: drafter_ -> aux_owner_ -> vision_encoder_ -> runner_ -> grammar_cache_ -> tokenizer_
-    engine::vocab::Tokenizer                          tokenizer_;
-    ChatTemplateEngine                                chat_template_;
-    engine::spec::GrammarCompilerCache                grammar_cache_;
-    std::unique_ptr<engine::IModelRunner>             runner_;
+    // Strict member destruction order: drafter_ -> aux_owner_ -> modality_encoder_ -> vision_encoder_ -> runner_ -> grammar_cache_ -> tokenizer_
+    engine::vocab::Tokenizer                           tokenizer_;
+    ChatTemplateEngine                                 chat_template_;
+    engine::spec::GrammarCompilerCache                 grammar_cache_;
+    std::unique_ptr<engine::IModelRunner>              runner_;
     std::shared_ptr<engine::vision::MuseVisionEncoder> vision_encoder_;
-    std::shared_ptr<void>                             aux_owner_;
-    std::unique_ptr<engine::IDrafter>                 drafter_;
+    std::shared_ptr<engine::IModalityEncoder>          modality_encoder_;
+    bool                                               modality_lazy_gpu_ = true;
+    std::shared_ptr<void>                              aux_owner_;
+    std::unique_ptr<engine::IDrafter>                  drafter_;
     ModelLoaderFn                             model_loader_;
     RuntimeConfigStore*                       runtime_config_ = nullptr;
     const core::IClock*                       clock_          = nullptr;
