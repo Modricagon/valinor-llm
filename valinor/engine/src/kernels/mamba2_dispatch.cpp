@@ -431,6 +431,43 @@ core::Status launch_mamba2_commit_tail(
 #endif
 }
 
+core::Status launch_mamba2_commit_tail_batched(
+    const runtime::HipStream& stream,
+    const Mamba2CommitTailBatchedParams& params) {
+    if (auto st = params.cfg.validate(); !st.ok()) {
+        return st;
+    }
+    if (params.n_layers == 0u || params.n_accepted == 0u) {
+        return core::Status::Ok();
+    }
+    if (params.n_accepted > kMamba2MaxSpecNodes || params.layers_dev == nullptr ||
+        params.accepted_slots_dev == nullptr) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "launch_mamba2_commit_tail_batched: invalid n_accepted or null descriptor/slots pointer");
+    }
+    const size_t per_layer_b = mamba2_commit_tail_required_scratch_bytes(params.cfg, params.n_accepted);
+    const size_t req_scratch = static_cast<size_t>(params.n_layers) * per_layer_b;
+    if (params.conv_out_scratch == nullptr || params.conv_out_scratch_bytes < req_scratch) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "launch_mamba2_commit_tail_batched: insufficient conv_out_scratch buffer");
+    }
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "launch_mamba2_commit_tail_batched: invalid HipStream");
+    }
+    return detail::hip_launch_mamba2_commit_tail_batched(stream, params);
+#else
+    (void)stream;
+    return core::Status::Error(
+        core::ErrorCode::UnsupportedHardware,
+        "launch_mamba2_commit_tail_batched requires VALINOR_ENABLE_HIP=ON");
+#endif
+}
+
 core::Status preload_mamba2_module(const runtime::HipStream& stream) {
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     if (!stream.valid()) {

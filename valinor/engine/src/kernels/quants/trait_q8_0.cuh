@@ -143,6 +143,9 @@ struct TraitQ8_0 {
         float acc = 0.0f;
         #pragma unroll 1
         for (uint32_t sb = 0; sb < 8u; ++sb) {
+            if (k_tile_base + sb * 32u >= K) {
+                break;
+            }
             const float d = get_sb_scale(h, sb);
             float sum_qx = 0.0f;
             #pragma unroll

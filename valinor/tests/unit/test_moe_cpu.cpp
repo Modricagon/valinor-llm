@@ -1,6 +1,7 @@
 #include <doctest.h>
 
 #include "valinor/core/diagnostics.hpp"
+#include "valinor/core/dynamic_expert_cache.hpp"
 #include "valinor/core/fault_injector.hpp"
 #include "valinor/engine/blocks/moe_block.hpp"
 #include "valinor/engine/kernels/moe_kernels.hpp"
@@ -163,11 +164,11 @@ TEST_CASE("WP2.2A: MoE scratch layout planner (decode, verify, prefill, multi-bl
     CHECK(lay8.max_m_tiles <= 48u);
     CHECK(lay8.total_bytes > lay1.total_bytes);
 
-    // Prefill T=64 (enables FP8 inter buffer) & T=512 (M=3072 > 2048 -> multi-block bucketing!)
+    // Prefill T=64 (zero-sized inter_fp8; FP8 uses io_alias_off) & T=512 (M=3072 > 2048 -> multi-block bucketing!)
     const auto lay64 = plan_moe_scratch(dcfg, 64u);
     CHECK(lay64.tile_bm == 64u);
     CHECK(lay64.n_bucket_blocks == 0u);
-    CHECK(lay64.sx_inter_off > lay64.inter_fp8_off);
+    CHECK(lay64.sx_inter_off == lay64.inter_fp8_off);
 
     const auto lay512 = plan_moe_scratch(dcfg, 512u);
     CHECK(lay512.tile_bm == 64u);
@@ -714,4 +715,256 @@ TEST_CASE("WP2.2A: MoeBlock validation, scratch sizing, and Zone 1 dispatch guar
     CHECK_FALSE(MoeExpertPointerTable::create_in_arena(empty_arena, invalid_stream, {}, {}).ok());
     CHECK_FALSE(MoeExpertPointerTable::create_in_arena(empty_arena, invalid_stream, ups, downs).ok());
     (void)preload_moe_kernels_module(invalid_stream);
+}
+
+TEST_CASE("WP2.2P: DynamicExpertCache placement, LFU+LRU promotion, pin guard, decay & stats") {
+    // 1. plan_initial_placement error & boundary branches
+    std::vector<uint32_t>              slots;
+    std::vector<std::vector<uint32_t>> init_exps;
+    const uint64_t                     pair_b[2] = {1000u, 2000u};
+    const uint64_t                     zero_b[2] = {1000u, 0u};
+    CHECK_FALSE(DynamicExpertCache::plan_initial_placement(0u, 4u, pair_b, 0u, {}, slots, init_exps).ok());
+    CHECK_FALSE(DynamicExpertCache::plan_initial_placement(2u, 0u, pair_b, 0u, {}, slots, init_exps).ok());
+    CHECK_FALSE(DynamicExpertCache::plan_initial_placement(2u, 4u, std::span<const uint64_t>(pair_b, 1u), 0u, {}, slots, init_exps).ok());
+    CHECK_FALSE(DynamicExpertCache::plan_initial_placement(2u, 4u, zero_b, 0u, {}, slots, init_exps).ok());
+
+    // Unlimited (budget == 0) and budget >= full -> ALL VRAM
+    REQUIRE(DynamicExpertCache::plan_initial_placement(2u, 4u, pair_b, 0u, {}, slots, init_exps).ok());
+    CHECK(slots == std::vector<uint32_t>{4u, 4u});
+    CHECK(init_exps[0].size() == 4u);
+    REQUIRE(DynamicExpertCache::plan_initial_placement(2u, 4u, pair_b, 20000u, {}, slots, init_exps).ok());
+    CHECK(slots == std::vector<uint32_t>{4u, 4u});
+
+    // Partial budget with priority order + duplicate/OOB priority entries + round-robin fill
+    const std::pair<uint32_t, uint32_t> prio[] = {
+        {0u, 3u}, {0u, 3u}, {99u, 0u}, {0u, 99u}, {1u, 2u},
+    };
+    // Budget = 5000: (0,3)=1000, (1,2)=2000 -> 3000 used; round-robin adds (0,0)=1000, (0,1)=1000 -> 5000 used
+    REQUIRE(DynamicExpertCache::plan_initial_placement(2u, 4u, pair_b, 5000u, prio, slots, init_exps).ok());
+    CHECK(slots[0] == 3u);
+    CHECK(slots[1] == 1u);
+    CHECK(init_exps[0][0] == 3u);
+    CHECK(init_exps[1][0] == 2u);
+
+    // Tight budget = 500 -> 0 experts fit anywhere (tests early break when !placed_any)
+    REQUIRE(DynamicExpertCache::plan_initial_placement(2u, 4u, pair_b, 500u, {}, slots, init_exps).ok());
+    CHECK(slots == std::vector<uint32_t>{0u, 0u});
+
+    // 2. DynamicExpertCache::initialize validation & edge branches
+    DynamicExpertCache cache;
+    CHECK_FALSE(cache.initialized());
+    CHECK(cache.expert_vram_slot(0u, 0u) == -1);
+    CHECK(cache.slot_resident_expert(0u, 0u) == -1);
+    CHECK(cache.layer_vram_slots(0u) == 0u);
+    CHECK(cache.stats().hit_rate_pct == doctest::Approx(100.0));
+    std::vector<ExpertSwapOp> swaps;
+    cache.record_step_and_plan({}, swaps);
+    CHECK(swaps.empty());
+
+    DynamicExpertCacheConfig bad_cfg{};
+    CHECK_FALSE(cache.initialize(bad_cfg, {}).ok());
+    bad_cfg.n_layers         = 2u;
+    bad_cfg.n_experts        = 4u;
+    bad_cfg.layer_vram_slots = {5u, 2u}; // > n_experts
+    CHECK_FALSE(cache.initialize(bad_cfg, {}).ok());
+    bad_cfg.layer_vram_slots = {2u, 2u};
+    CHECK_FALSE(cache.initialize(bad_cfg, {{0u}}).ok()); // wrong initial_vram_experts outer size
+
+    // Valid init with partial explicit initial list + duplicates + OOB + auto-fill ascending
+    DynamicExpertCacheConfig cfg{};
+    cfg.n_layers                = 2u;
+    cfg.n_experts               = 6u;
+    cfg.layer_vram_slots        = {3u, 2u};
+    cfg.max_promotions_per_step = 2u;
+    cfg.decay_interval_steps    = 4u;
+    cfg.min_admit_freq          = 1u;
+    std::vector<std::vector<uint32_t>> init_list = {
+        {5u, 5u, 99u, 4u}, // fills slots 0=5, 1=4, then auto-fills slot 2=0
+        {1u, 2u, 3u},      // truncated to 2 slots: 0=1, 1=2
+    };
+    REQUIRE(cache.initialize(cfg, init_list).ok());
+    CHECK(cache.initialized());
+    CHECK(cache.n_layers() == 2u);
+    CHECK(cache.n_experts() == 6u);
+    CHECK(cache.layer_vram_slots(0u) == 3u);
+    CHECK(cache.layer_vram_slots(1u) == 2u);
+    CHECK(cache.layer_vram_slots(99u) == 0u);
+    CHECK(cache.expert_vram_slot(0u, 5u) == 0);
+    CHECK(cache.expert_vram_slot(0u, 4u) == 1);
+    CHECK(cache.expert_vram_slot(0u, 0u) == 2);
+    CHECK(cache.expert_vram_slot(0u, 3u) == -1);
+    CHECK(cache.expert_vram_slot(0u, 99u) == -1);
+    CHECK(cache.slot_resident_expert(0u, 0u) == 5);
+    CHECK(cache.slot_resident_expert(0u, 99u) == -1);
+
+    // 3. Same-step pin guard: if all VRAM residents in layer 1 are active in cur_step,
+    //    missed host expert cannot evict any of them!
+    const int32_t l0_s1[] = {-1, 99, 5, 4, 0}; // OOB ignored, all 3 VRAM slots active
+    const int32_t l1_s1[] = {1, 2, 4};         // both VRAM slots (1,2) active + host miss (4)
+    std::span<const int32_t> spans1[2] = {l0_s1, l1_s1};
+    cache.record_step_and_plan(spans1, swaps);
+    CHECK(swaps.empty()); // all slots pinned in layer 1!
+    CHECK(cache.stats().vram_hits == 5u);
+    CHECK(cache.stats().host_misses == 1u);
+
+    // 4. Next step: layer 0 has cold resident (0 was active at step 1, freq=1; 5,4 freq=2).
+    //    Hit expert 4 twice more in layer 1 so freq=3 > victim 2 (freq=2) -> strictly beats victim!
+    //    And in layer 0, hit expert 3 twice so freq=2 > victim 0 (freq=1) -> strictly beats victim!
+    const int32_t l0_s2a[] = {5, 4, 3, 3}; // 3 gets freq=1 (<= victim 0 freq=1, not yet cold)
+    const int32_t l1_s2a[] = {1, 4};       // 4 gets freq=2 (== victim 2 freq=2, not yet strictly >)
+    std::span<const int32_t> spans2a[2] = {l0_s2a, l1_s2a};
+    cache.record_step_and_plan(spans2a, swaps);
+    CHECK(swaps.empty()); // Anti-thrash guard holds!
+    const int32_t l0_s2[] = {5, 4, 3}; // 3 gets freq=2 > victim 0 (freq=1) -> admitted!
+    const int32_t l1_s2[] = {1, 4};    // 4 gets freq=3 > victim 2 (freq=2) -> admitted!
+    std::span<const int32_t> spans2[2] = {l0_s2, l1_s2};
+    cache.record_step_and_plan(spans2, swaps);
+    REQUIRE(swaps.size() == 2u);
+    // Highest-freq miss (layer 1 expert 4, freq=3) sorted before layer 0 expert 3 (freq=2)
+    CHECK(swaps[0].layer_idx == 1u);
+    CHECK(swaps[0].promote_expert == 4u);
+    CHECK(swaps[0].evict_expert == 2u);
+    CHECK(cache.expert_vram_slot(1u, 4u) >= 0);
+    CHECK(cache.expert_vram_slot(1u, 2u) == -1);
+    CHECK(swaps[1].layer_idx == 0u);
+    CHECK(swaps[1].promote_expert == 3u);
+    CHECK(swaps[1].evict_expert == 0u);
+    CHECK(cache.expert_vram_slot(0u, 3u) >= 0);
+    CHECK(cache.expert_vram_slot(0u, 0u) == -1);
+
+    // 5. Periodic frequency decay triggers at step 4 (decay_interval_steps == 4) and
+    //    cold-victim promotion triggers once a resident has been idle for > 48 steps!
+    for (int step = 0; step < 50; ++step) {
+        const int32_t a0[] = {5, 4};
+        const int32_t a1[] = {1, 4};
+        std::span<const int32_t> sp[2] = {a0, a1};
+        cache.record_step_and_plan(sp, swaps);
+    }
+    const int32_t l0_cold[] = {5, 4, 1}; // expert 1 (freq=1) vs cold slot-2 resident -> admitted via victim_cold!
+    const int32_t l1_cold[] = {1, 4};
+    std::span<const int32_t> sp_cold[2] = {l0_cold, l1_cold};
+    cache.record_step_and_plan(sp_cold, swaps);
+    CHECK(swaps.size() == 1u);
+    CHECK(swaps[0].promote_expert == 1u);
+
+    const auto st = cache.stats();
+    CHECK(st.total_lookups > 0u);
+    CHECK(st.promotions_total >= 3u);
+    CHECK(st.total_vram_slots == 5u);
+    CHECK(st.total_host_experts == 7u);
+    CHECK(st.hit_rate_pct > 50.0);
+
+    // 6. Test admission rejection, tie-breaking, promotion cap, decay=0, 0-slot & full-slot layers, reset_stats
+    DynamicExpertCacheConfig cfg2{};
+    cfg2.n_layers                = 3u;
+    cfg2.n_experts               = 6u;
+    cfg2.layer_vram_slots        = {3u, 0u, 6u}; // partial, 0-slot host-only, full VRAM
+    cfg2.max_promotions_per_step = 1u;
+    cfg2.decay_interval_steps    = 0u; // decay disabled
+    cfg2.min_admit_freq          = 2u; // require 2 steps before admitting
+    REQUIRE(cache.initialize(cfg2, {}).ok());
+    // Step 1: warm up VRAM residents {0,1,2} in layer 0 at different frequencies/timestamps
+    //   slot 0 (e=0): freq=3, last=3; slot 1 (e=1): freq=2, last=2; slot 2 (e=2): freq=2, last=1
+    const int32_t w1_0[] = {0, 1, 2};
+    const int32_t w1_1[] = {0}; // 0-slot layer -> miss ignored
+    const int32_t w1_2[] = {5}; // full-slot layer -> always hit
+    std::span<const int32_t> wsp1[3] = {w1_0, w1_1, w1_2};
+    cache.record_step_and_plan(wsp1, swaps);
+    CHECK(swaps.empty());
+    const int32_t w2_0[] = {0, 1};
+    std::span<const int32_t> wsp2[3] = {w2_0, w1_1, w1_2};
+    cache.record_step_and_plan(wsp2, swaps);
+    const int32_t w3_0[] = {0, 3}; // miss e=3 (freq=1 < min_admit_freq=2) -> not admitted yet
+    std::span<const int32_t> wsp3[3] = {w3_0, w1_1, w1_2};
+    cache.record_step_and_plan(wsp3, swaps);
+    CHECK(swaps.empty());
+    // Step 4: warm e=0,1,2 so min victim freq is 2 (recent), miss e=4 (freq=1) & e=5 (freq=1)
+    // Lower min_admit_freq to test admission rejection (mc.freq=1 < best_vic_freq=2, not cold!)
+    cfg2.min_admit_freq = 1u;
+    REQUIRE(cache.initialize(cfg2, {{0u, 1u, 2u}, {}, {}}).ok());
+    // Make 0,1,2 all freq=3 at step 1..2 (0: step 1,2; 1: step 1,2; 2: step 1,2)
+    cache.record_step_and_plan(wsp1, swaps);
+    cache.record_step_and_plan(wsp1, swaps);
+    // Now step 3: miss e=3 (freq=1) & e=4 (freq=1) while only e=0 active -> victims 1 & 2 have freq=3 > 1, recent -> rejected!
+    const int32_t rej_0[] = {0, 4, 3}; // tests equal-freq expert_id tie-break + admission guard reject!
+    std::span<const int32_t> rsp[3] = {rej_0, w1_1, w1_2};
+    cache.record_step_and_plan(rsp, swaps);
+    CHECK(swaps.empty());
+    // Test cross-layer tie-break & max_promotions_per_step cap (cap=1 with 2 equal-freq misses in different layers)
+    cfg2.n_layers                = 2u;
+    cfg2.layer_vram_slots        = {2u, 2u};
+    cfg2.max_promotions_per_step = 1u;
+    REQUIRE(cache.initialize(cfg2, {}).ok());
+    const int32_t t_l0[] = {4, 5}; // 2 misses in layer 0
+    const int32_t t_l1[] = {3};    // 1 miss in layer 1
+    std::span<const int32_t> tsp[2] = {t_l0, t_l1};
+    cache.record_step_and_plan(tsp, swaps);
+    CHECK(swaps.size() == 1u); // capped at max_promotions_per_step == 1!
+
+    cfg.max_promotions_per_step = 0u;
+    REQUIRE(cache.initialize(cfg, {}).ok());
+    const int32_t m0[] = {5};
+    const int32_t m1[] = {5};
+    std::span<const int32_t> sp0[2] = {m0, m1};
+    cache.record_step_and_plan(sp0, swaps);
+    CHECK(swaps.empty());
+    cache.reset_stats();
+    CHECK(cache.stats().total_lookups == 0u);
+    CHECK(cache.stats().promotions_total == 0u);
+    CHECK(cache.stats().hit_rate_pct == doctest::Approx(100.0));
+}
+
+TEST_CASE("WP2.2P: Compact-tail repacking byte sizing, repack_gguf_rows_compact & WeightTensor stride") {
+    // Subblock-linear QK <= 64 quants support compact tail; QK == 256 K-quants fall back cleanly
+    CHECK(quant_supports_compact_tail(QuantId::IQ4_NL));
+    CHECK(quant_supports_compact_tail(QuantId::Q2_0));
+    CHECK(quant_supports_compact_tail(QuantId::Q8_0));
+    CHECK(quant_supports_compact_tail(QuantId::BF16));
+    CHECK(quant_supports_compact_tail(QuantId::MXFP4));
+    CHECK_FALSE(quant_supports_compact_tail(QuantId::Q4_K));
+    CHECK_FALSE(quant_supports_compact_tail(QuantId::Q3_K));
+
+    // Verify exact VRAM savings on Cascade-3 dims (H=2688, expert_ffn=1856) for IQ4_NL & Q2_0
+    const uint64_t iq4_up_full = repacked_matrix_bytes(QuantId::IQ4_NL, 1856u, 2688u);
+    const uint64_t iq4_up_comp = repacked_compact_matrix_bytes(QuantId::IQ4_NL, 1856u, 2688u);
+    const uint64_t iq4_dn_full = repacked_matrix_bytes(QuantId::IQ4_NL, 2688u, 1856u);
+    const uint64_t iq4_dn_comp = repacked_compact_matrix_bytes(QuantId::IQ4_NL, 2688u, 1856u);
+    CHECK(iq4_up_comp < iq4_up_full);
+    CHECK(iq4_dn_comp < iq4_dn_full);
+    // Q4_K (QK==256) compact bytes == standard bytes
+    CHECK(repacked_compact_matrix_bytes(QuantId::Q4_K, 1856u, 2688u) ==
+          repacked_matrix_bytes(QuantId::Q4_K, 1856u, 2688u));
+
+    // Verify WeightTensor::make_repacked_compact sets compact layout and exact stride
+    const auto wt_c = WeightTensor::make_repacked_compact(reinterpret_cast<const void*>(0x1000), 64u, 320u, QuantId::Q8_0);
+    CHECK(wt_c.layout == WeightLayout::RdnaTile32x256CompactTail);
+    CHECK(wt_c.effective_row_tile_stride() == repacked_row_tile_bytes(QuantId::Q8_0, 320u));
+    CHECK(wt_c.total_bytes() == repacked_compact_matrix_bytes(QuantId::Q8_0, 64u, 320u));
+
+    // Verify repack_gguf_rows_compact produces finite fp8_w_scale and matches full-tile prefix bytes
+    const uint32_t rows = 32u;
+    const uint32_t cols = 320u; // 1 full 256-col tile + 64-col compact tail (2 subblocks)
+    const uint32_t bs   = gguf_quant_block_size(QuantId::Q8_0);
+    const uint32_t bb   = gguf_quant_block_bytes(QuantId::Q8_0);
+    std::vector<uint8_t> raw(static_cast<size_t>(rows) * (cols / bs) * bb, 0u);
+    // Populate non-zero deterministic bytes so fp8_w_scale is exercised
+    for (size_t i = 0u; i < raw.size(); i += bb) {
+        raw[i]     = 0x00u;
+        raw[i + 1] = 0x3Cu; // f16 1.0
+        for (size_t j = 2u; j < bb; ++j) {
+            raw[i + j] = static_cast<uint8_t>((j % 7u) + 1u);
+        }
+    }
+    std::vector<uint8_t> dst_full(static_cast<size_t>(repacked_matrix_bytes(QuantId::Q8_0, rows, cols)), 0u);
+    std::vector<uint8_t> dst_comp(static_cast<size_t>(repacked_compact_matrix_bytes(QuantId::Q8_0, rows, cols)), 0u);
+    REQUIRE(repack_gguf_rows_to_tile32x256(QuantId::Q8_0, raw, 0u, rows, cols, dst_full).ok());
+    float w_scale = 0.0f;
+    REQUIRE(repack_gguf_rows_compact(QuantId::Q8_0, raw, 0u, rows, cols, dst_comp, &w_scale).ok());
+    CHECK(std::isfinite(w_scale));
+    CHECK(w_scale > 0.0f);
+    // First full 256-col tile must be byte-for-byte identical, and tail tile prefix identical
+    CHECK(std::memcmp(dst_full.data(), dst_comp.data(), dst_comp.size()) == 0);
+    // Error branch: undersized dst buffer rejected
+    std::vector<uint8_t> tiny(16u, 0u);
+    CHECK_FALSE(repack_gguf_rows_compact(QuantId::Q8_0, raw, 0u, rows, cols, tiny, nullptr).ok());
 }

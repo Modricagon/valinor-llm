@@ -1,5 +1,6 @@
 #pragma once
 
+#include "valinor/core/dynamic_expert_cache.hpp"
 #include "valinor/engine/bench/roofline_profiler.hpp"
 #include "valinor/engine/blocks/attention_block.hpp"
 #include "valinor/engine/blocks/lm_head_block.hpp"
@@ -238,6 +239,21 @@ private:
         uint32_t                           moe_vram_experts = 0u;
         uint32_t                           moe_host_experts = 0u;
 
+        // Clean-room dynamic VRAM expert cache (active only when moe_host_experts > 0 and full pinned shadow fits)
+        bool                               dynamic_moe_cache_active = false;
+        core::DynamicExpertCache           dynamic_moe_cache{};
+        std::vector<uint64_t>              moe_up_expert_bytes;
+        std::vector<uint64_t>              moe_dn_expert_bytes;
+        std::vector<std::vector<void*>>       moe_vram_slot_up_dev;
+        std::vector<std::vector<void*>>       moe_vram_slot_dn_dev;
+        std::vector<std::vector<const void*>> moe_host_up_host;
+        std::vector<std::vector<const void*>> moe_host_dn_host;
+        std::vector<std::vector<const void*>> moe_host_up_dev;
+        std::vector<std::vector<const void*>> moe_host_dn_dev;
+        runtime::HipPinnedBuffer           router_ids_mirror_pinned_{};
+        runtime::HipPinnedBuffer           moe_ptr_stage_pinned_{};
+        uint32_t                           router_mirror_max_t = 0u;
+
         // ActivationScratch (fixed-address static device pointers)
         float*                             residual_f32        = nullptr; // [max_batch, H]
         void*                              h_norm_f16          = nullptr; // [max_batch, H]
@@ -260,6 +276,14 @@ private:
         std::vector<void*>                 prefill_tap_bufs_f16;
 
         // Per-step dynamic metadata buffers + pinned staging
+        // Contiguous verify metadata block [active_tokens, positions, tree_parents, draft_probs, tree_masks]
+        // allows a single hipMemcpyAsync per decode/verify step (eliminating 5-7 copyBuffer calls/step!).
+        uint8_t*                           step_meta_block_dev = nullptr;
+        size_t                             off_positions_b     = 0u;
+        size_t                             off_tree_parent_b   = 0u;
+        size_t                             off_draft_probs_b   = 0u;
+        size_t                             off_tree_mask_b     = 0u;
+        size_t                             verify_pack_bytes   = 0u;
         int32_t*                           active_tokens_dev  = nullptr;
         int32_t*                           positions_dev      = nullptr;
         int32_t*                           tree_parent_dev    = nullptr;
@@ -275,11 +299,12 @@ private:
         runtime::HipPinnedBuffer           step_staging_pinned_{};
         runtime::HipPinnedBuffer           batch_staging_pinned_{};
         kernels::VTopKRow*                 vtopk_local_dev      = nullptr;
+        runtime::HipPinnedBuffer           vtopk_local_pinned_{};
         runtime::HipPinnedBuffer           vtopk_staging_pinned_{};
 
-        // TP=2 BAR1 P2P buffers
-        float*                             peer_inbox_f32       = nullptr;
-        runtime::HipDeviceBuffer           peer_inbox_buf{};
+        // TP=2 BAR1 P2P buffers (uncached VRAM + double-buffered inbox to eliminate L2 deadlock & WAR race!)
+        std::array<float*, 2>              peer_inbox_f32{nullptr, nullptr};
+        std::array<runtime::HipDeviceBuffer, 2> peer_inbox_buf{};
         uint64_t*                          peer_signal_dev      = nullptr;
         runtime::HipDeviceBuffer           peer_signal_buf{};
         uint32_t*                          local_done_ctr_dev   = nullptr;
@@ -357,6 +382,22 @@ private:
         uint32_t history_len,
         bool use_grammar);
 
+    [[nodiscard]] core::Status record_tp2_p2p_prefill_rank(
+        uint32_t r,
+        runtime::HipStream& stream,
+        uint32_t rec_slot,
+        uint32_t T,
+        uint32_t T_lm,
+        uint32_t pos_base,
+        uint32_t n_kv,
+        bool compute_logits,
+        bool capture_header_taps,
+        bool use_prefill_pinned_taps,
+        uint32_t prefill_tap_row_offset,
+        const SamplingConfig& sampling,
+        uint32_t history_len,
+        bool use_grammar);
+
     [[nodiscard]] core::Status record_single_gpu_batched_decode(
         RankState& rs,
         runtime::HipStream& stream,
@@ -394,6 +435,7 @@ private:
         std::span<const int32_t> prefix_tokens);
     void rebuild_kv_fingerprint();
     void clear_pending_taps() noexcept;
+    void update_dynamic_expert_caches_async(uint32_t n_tokens);
 
     [[nodiscard]] bool has_pending_prefill_taps(uint32_t seq_id) const noexcept {
         return pending_prefill_tap_tokens_ > 0u && pending_prefill_tap_seq_id_ == seq_id;
@@ -461,6 +503,9 @@ private:
     uint32_t                                    max_batch_               = 512u;
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     uint32_t                                    max_lm_t_                = 16u;
+    uint32_t                                    mamba_slab_chunks_       = kernels::kMamba2DefaultSlabChunks;
+    uint32_t                                    moe_slab_tokens_         = kernels::kDefaultMoePrefillSlabToks;
+    std::vector<uint32_t>                       moe_layer_indices_;
 #endif
     uint32_t                                    max_parallel_slots_      = 1u;
     uint32_t                                    gemm_split_k_override_   = 0u;

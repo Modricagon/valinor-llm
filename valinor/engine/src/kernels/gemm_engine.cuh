@@ -100,8 +100,13 @@ __device__ __forceinline__ void store_elem<uint16_t>(
     bool accumulate,
     bool silu_gate_mul) {
     if (silu_gate_mul) {
-        const float g = u16_f16_to_f32(dst[idx]);
-        dst[idx] = f32_to_u16_f16(silu_fast_f32(g) * val);
+        if (accumulate) {
+            const float r = (val > 0.0f) ? (val * val) : 0.0f;
+            dst[idx] = f32_to_u16_f16(r);
+        } else {
+            const float g = u16_f16_to_f32(dst[idx]);
+            dst[idx] = f32_to_u16_f16(silu_fast_f32(g) * val);
+        }
     } else if (accumulate) {
         dst[idx] = f32_to_u16_f16(val + u16_f16_to_f32(dst[idx]));
     } else {
@@ -504,16 +509,23 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
         const uint32_t full_kt_end = kt_end - rem_kt;
         #pragma unroll 1
         for (uint32_t kt = kt_begin + wave_id; kt < full_kt_end; kt += kWaves) {
+            const uint32_t k_tile = kt * kTileCols;
+            if (k_tile >= K) {
+                break;
+            }
             const uint8_t* tile_ptr = row_tile_base + static_cast<size_t>(kt) * Trait::kTileBytes;
             const auto raw_hdr = Trait::load_raw_header_nt(tile_ptr, lane);
             auto       cur_qs  = Trait::load_raw_chunk32_nt(tile_ptr, lane, 0u);
             const typename Trait::TileHeader hdr = Trait::unpack_header(raw_hdr);
-            const uint32_t k_tile = kt * kTileCols;
 
             #pragma unroll 1
             for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                const uint32_t k_sb = k_tile + sb * 32u;
+                if (k_sb >= K) {
+                    break;
+                }
                 const typename Trait::Chunk32 c = Trait::make_chunk32(cur_qs, hdr, sb);
-                if (sb < 7u) {
+                if (sb < 7u && (k_sb + 32u < K)) {
                     cur_qs = Trait::load_raw_chunk32_nt(tile_ptr, lane, sb + 1u);
                 }
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
@@ -521,14 +533,21 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
                     __builtin_amdgcn_sched_barrier(0);
                 }
 #endif
-                const uint32_t k_sb = k_tile + sb * 32u;
                 wmma_accum_chunk32_decode<Trait, kAlignedK>(
                     c, x_row, K, k_sb, fast_k16, lane, lds_lut, acc_top, acc_bot);
             }
         }
         if constexpr (kWaves > 2u) {
             if (rem_kt > 0u) {
-                const uint32_t total_rem_sb = rem_kt * 8u;
+                const uint32_t valid_sb_end = (split_idx + 1u == split_k)
+                    ? ((K + 31u) >> 5u)
+                    : (kt_end * 8u);
+                const uint32_t full_sb_end  = full_kt_end * 8u;
+                const uint32_t raw_rem_sb   = rem_kt * 8u;
+                const uint32_t total_rem_sb =
+                    (valid_sb_end <= full_sb_end)
+                        ? 0u
+                        : ((valid_sb_end - full_sb_end < raw_rem_sb) ? (valid_sb_end - full_sb_end) : raw_rem_sb);
                 const uint32_t rsb_begin    = (wave_id * total_rem_sb) / kWaves;
                 const uint32_t rsb_end      = ((wave_id + 1u) * total_rem_sb) / kWaves;
                 uint32_t       cur_kt       = ~0u;
@@ -536,8 +555,12 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
                 typename Trait::TileHeader hdr{};
                 #pragma unroll 1
                 for (uint32_t rsb = rsb_begin; rsb < rsb_end; ++rsb) {
-                    const uint32_t kt = full_kt_end + (rsb >> 3u);
-                    const uint32_t sb = rsb & 7u;
+                    const uint32_t kt   = full_kt_end + (rsb >> 3u);
+                    const uint32_t sb   = rsb & 7u;
+                    const uint32_t k_sb = kt * kTileCols + sb * 32u;
+                    if (k_sb >= K) {
+                        break;
+                    }
                     if (kt != cur_kt) {
                         cur_kt   = kt;
                         tile_ptr = row_tile_base + static_cast<size_t>(kt) * Trait::kTileBytes;
@@ -545,7 +568,7 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
                     }
                     const typename Trait::Chunk32 c = Trait::load_chunk32_nt(tile_ptr, hdr, lane, sb);
                     wmma_accum_chunk32_decode<Trait, kAlignedK>(
-                        c, x_row, K, kt * kTileCols + sb * 32u, fast_k16, lane, lds_lut, acc_top, acc_bot);
+                        c, x_row, K, k_sb, fast_k16, lane, lds_lut, acc_top, acc_bot);
                 }
             }
         }
@@ -555,6 +578,10 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
         const uint32_t full_kt_end = kt_end - rem_kt;
         #pragma unroll 1
         for (uint32_t kt = kt_begin + wave_id; kt < full_kt_end; kt += kWaves) {
+            const uint32_t k_tile = kt * kTileCols;
+            if (k_tile >= K) {
+                break;
+            }
             const uint8_t* tile_ptr = row_tile_base + static_cast<size_t>(kt) * Trait::kTileBytes;
             typename Trait::TileHeader hdr;
             if constexpr (kUseNT && HasNonTemporalDecode<Trait>) {
@@ -562,17 +589,19 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
             } else {
                 hdr = Trait::load_header(tile_ptr, lane);
             }
-            const uint32_t k_tile = kt * kTileCols;
 
             #pragma unroll 1
             for (uint32_t sb = 0u; sb < 8u; ++sb) {
+                const uint32_t k_sb = k_tile + sb * 32u;
+                if (k_sb >= K) {
+                    break;
+                }
                 typename Trait::Chunk32 c;
                 if constexpr (kUseNT && HasNonTemporalDecode<Trait>) {
                     c = Trait::load_chunk32_nt(tile_ptr, hdr, lane, sb);
                 } else {
                     c = Trait::load_chunk32(tile_ptr, hdr, lane, sb);
                 }
-                const uint32_t k_sb = k_tile + sb * 32u;
                 wmma_accum_chunk32_decode<Trait, kAlignedK>(
                     c, x_row, K, k_sb, fast_k16, lane, lds_lut, acc_top, acc_bot);
             }
@@ -581,7 +610,15 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
         // omitted at kWaves == 2u to halve I-cache footprint on 2-wave LM head!
         if constexpr (kWaves > 2u) {
             if (rem_kt > 0u) {
-                const uint32_t total_rem_sb = rem_kt * 8u;
+                const uint32_t valid_sb_end = (split_idx + 1u == split_k)
+                    ? ((K + 31u) >> 5u)
+                    : (kt_end * 8u);
+                const uint32_t full_sb_end  = full_kt_end * 8u;
+                const uint32_t raw_rem_sb   = rem_kt * 8u;
+                const uint32_t total_rem_sb =
+                    (valid_sb_end <= full_sb_end)
+                        ? 0u
+                        : ((valid_sb_end - full_sb_end < raw_rem_sb) ? (valid_sb_end - full_sb_end) : raw_rem_sb);
                 const uint32_t rsb_begin    = (wave_id * total_rem_sb) / kWaves;
                 const uint32_t rsb_end      = ((wave_id + 1u) * total_rem_sb) / kWaves;
                 uint32_t       cur_kt       = ~0u;
@@ -589,8 +626,12 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
                 typename Trait::TileHeader hdr{};
                 #pragma unroll 1
                 for (uint32_t rsb = rsb_begin; rsb < rsb_end; ++rsb) {
-                    const uint32_t kt = full_kt_end + (rsb >> 3u);
-                    const uint32_t sb = rsb & 7u;
+                    const uint32_t kt   = full_kt_end + (rsb >> 3u);
+                    const uint32_t sb   = rsb & 7u;
+                    const uint32_t k_sb = kt * kTileCols + sb * 32u;
+                    if (k_sb >= K) {
+                        break;
+                    }
                     if (kt != cur_kt) {
                         cur_kt   = kt;
                         tile_ptr = row_tile_base + static_cast<size_t>(kt) * Trait::kTileBytes;
@@ -606,7 +647,6 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
                     } else {
                         c = Trait::load_chunk32(tile_ptr, hdr, lane, sb);
                     }
-                    const uint32_t k_sb = kt * kTileCols + sb * 32u;
                     wmma_accum_chunk32_decode<Trait, kAlignedK>(
                         c, x_row, K, k_sb, fast_k16, lane, lds_lut, acc_top, acc_bot);
                 }
@@ -1676,7 +1716,7 @@ __device__ __forceinline__ void run_gemm_prefill_wmma_128x128_body(
     const uint32_t x_col   = (threadIdx.x & 3u) * 8u; // 0, 8, 16, 24
 
     const bool full_m    = (t_base + 128u <= T) && ((K & 7u) == 0u);
-    const bool fast_k256 = (T > 0u) && ((K & 255u) == 0u) && (n_col_tiles > 0u);
+    const bool fast_k32  = (T > 0u) && ((K & 31u) == 0u) && (n_col_tiles > 0u);
     const bool wave_has_m0 = (t_base + wave_m * 32u < T);
 
     const bool     in_kernel_split = std::is_same_v<OutT, float> && (split_mid_ct > 0u) && (split_mid_ct < n_col_tiles);
@@ -1699,13 +1739,13 @@ __device__ __forceinline__ void run_gemm_prefill_wmma_128x128_body(
         Float8 acc12 = wmma_zero_acc();
         Float8 acc13 = wmma_zero_acc();
 
-        if (fast_k256 && pass_ct_lo < pass_ct_hi) {
+        if (fast_k32 && pass_ct_lo < pass_ct_hi && pass_ct_lo * kTileCols < K) {
             constexpr bool kHasRawPrefetch = HasRawPrefetch16<Trait>;
             const uint32_t  t_row0    = (t_base + x_row_g < T) ? (t_base + x_row_g) : (T - 1u);
             const uint32_t  t_row1    = (t_base + x_row_g + 64u < T) ? (t_base + x_row_g + 64u) : (T - 1u);
             const _Float16* x_base0   = x_f16 + static_cast<size_t>(t_row0) * K + x_col;
             const _Float16* x_base1   = x_f16 + static_cast<size_t>(t_row1) * K + x_col;
-            const uint32_t  k_end_lim = pass_ct_hi * kTileCols;
+            const uint32_t  k_end_lim = (pass_ct_hi * kTileCols < K) ? (pass_ct_hi * kTileCols) : K;
             uint4 xv0 = *reinterpret_cast<const uint4*>(x_base0 + pass_ct_lo * kTileCols);
             uint4 xv1 = *reinterpret_cast<const uint4*>(x_base1 + pass_ct_lo * kTileCols);
 
@@ -1730,8 +1770,13 @@ __device__ __forceinline__ void run_gemm_prefill_wmma_128x128_body(
             }
 
             for (uint32_t ct = pass_ct_lo; ct < pass_ct_hi; ++ct) {
+                const uint32_t ct_k0 = ct * kTileCols;
+                if (ct_k0 >= k_end_lim) {
+                    break;
+                }
+                const uint32_t sb_lim = (ct_k0 + kTileCols <= k_end_lim) ? 8u : ((k_end_lim - ct_k0) >> 5u);
                 #pragma unroll 1
-                for (uint32_t sb = 0; sb < 8u; ++sb) {
+                for (uint32_t sb = 0u; sb < sb_lim; ++sb) {
                     *reinterpret_cast<uint4*>(&lds_x[x_row_g][x_col])       = xv0;
                     *reinterpret_cast<uint4*>(&lds_x[x_row_g + 64u][x_col]) = xv1;
                     if constexpr (kHasRawPrefetch) {
@@ -2824,8 +2869,11 @@ __global__ void k_swiglu_decode_wmma(
 
     #pragma unroll 1
     for (uint32_t kt = kt_begin + sub_w; kt < full_kt_end; kt += kWavesHalf) {
+        const uint32_t k_tile = kt * kTileCols;
+        if (k_tile >= K) {
+            break;
+        }
         const uint8_t* tile_ptr = w_base + static_cast<size_t>(kt) * Trait::kTileBytes;
-        const uint32_t k_tile   = kt * kTileCols;
         typename Trait::TileHeader hdr;
         if constexpr (HasNonTemporalDecode<Trait>) {
             hdr = Trait::load_header_nt(tile_ptr, lane);
@@ -2834,20 +2882,31 @@ __global__ void k_swiglu_decode_wmma(
         }
         #pragma unroll 1
         for (uint32_t sb = 0u; sb < 8u; ++sb) {
+            const uint32_t k_sb = k_tile + sb * 32u;
+            if (k_sb >= K) {
+                break;
+            }
             typename Trait::Chunk32 c;
             if constexpr (HasNonTemporalDecode<Trait>) {
                 c = Trait::load_chunk32_nt(tile_ptr, hdr, lane, sb);
             } else {
                 c = Trait::load_chunk32(tile_ptr, hdr, lane, sb);
             }
-            const uint32_t k_sb = k_tile + sb * 32u;
             wmma_accum_chunk32_decode<Trait, kAlignedK, kUseLdsLutSwiglu<Trait>>(
                 c, x_row, K, k_sb, fast_k16, lane, lds_lut_ptr, acc_top, acc_bot);
         }
     }
     if constexpr (kWavesHalf > 2u) {
         if (rem_kt > 0u) {
-            const uint32_t total_rem_sb = rem_kt * 8u;
+            const uint32_t valid_sb_end = (split_idx + 1u == split_k)
+                ? ((K + 31u) >> 5u)
+                : (kt_end * 8u);
+            const uint32_t full_sb_end  = full_kt_end * 8u;
+            const uint32_t raw_rem_sb   = rem_kt * 8u;
+            const uint32_t total_rem_sb =
+                (valid_sb_end <= full_sb_end)
+                    ? 0u
+                    : ((valid_sb_end - full_sb_end < raw_rem_sb) ? (valid_sb_end - full_sb_end) : raw_rem_sb);
             const uint32_t rsb_begin    = (sub_w * total_rem_sb) / kWavesHalf;
             const uint32_t rsb_end      = ((sub_w + 1u) * total_rem_sb) / kWavesHalf;
             uint32_t       cur_kt       = ~0u;
@@ -2855,8 +2914,12 @@ __global__ void k_swiglu_decode_wmma(
             typename Trait::TileHeader hdr{};
             #pragma unroll 1
             for (uint32_t rsb = rsb_begin; rsb < rsb_end; ++rsb) {
-                const uint32_t kt = full_kt_end + (rsb >> 3u);
-                const uint32_t sb = rsb & 7u;
+                const uint32_t kt   = full_kt_end + (rsb >> 3u);
+                const uint32_t sb   = rsb & 7u;
+                const uint32_t k_sb = kt * kTileCols + sb * 32u;
+                if (k_sb >= K) {
+                    break;
+                }
                 if (kt != cur_kt) {
                     cur_kt   = kt;
                     tile_ptr = w_base + static_cast<size_t>(kt) * Trait::kTileBytes;
@@ -2872,7 +2935,6 @@ __global__ void k_swiglu_decode_wmma(
                 } else {
                     c = Trait::load_chunk32(tile_ptr, hdr, lane, sb);
                 }
-                const uint32_t k_sb = kt * kTileCols + sb * 32u;
                 wmma_accum_chunk32_decode<Trait, kAlignedK, kUseLdsLutSwiglu<Trait>>(
                     c, x_row, K, k_sb, fast_k16, lane, lds_lut_ptr, acc_top, acc_bot);
             }
@@ -4003,10 +4065,12 @@ core::Status launch_trait_gemm(
         return detail_launch::check_hip_launch("k_gemm_decode_t1");
     }
     if (T <= 16u) {
-        const bool aligned_k = ((W.cols & 255u) == 0u);
-        const bool is_gfx12  = detail_launch::is_device_gfx12_cached(stream.device_id());
+        const bool aligned_k256 = ((W.cols & 255u) == 0u);
+        const bool aligned_k32  =
+            ((W.cols & 31u) == 0u) && ((reinterpret_cast<uintptr_t>(x_f16) & 15u) == 0u);
+        const bool is_gfx12     = detail_launch::is_device_gfx12_cached(stream.device_id());
         if constexpr (HasNonTemporalDecode<Trait>) {
-            if (aligned_k) {
+            if (aligned_k32) {
                 if (split_k == 1u && n_row_tiles >= 1024u) {
                     if (is_gfx12) {
                         // RDNA 4 (gfx12, 64 CUs): 4w cached (128 threads, 8 KiB LDS) hits 602 GB/s
@@ -4021,7 +4085,7 @@ core::Status launch_trait_gemm(
                             W.rows, W.cols, T, n_col_tiles, split_k, accumulate, silu_gate_mul);
                         return detail_launch::check_hip_launch("k_gemm_decode_wmma_4w_g12");
                     }
-                    // Large-N LM head (202k vocab): 2w (64 threads, 4 KiB LDS) + normal cacheable loads
+                    // Large-N LM head (131k-202k vocab): 2w (64 threads, 4 KiB LDS) + normal cacheable loads
                     // lets RDNA3 L2/Infinity Cache coalesce partial lines!
                     hipLaunchKernelGGL(
                         (k_gemm_decode_wmma<Trait, OutT, true, 2u, false, false>),
@@ -4058,7 +4122,7 @@ core::Status launch_trait_gemm(
                 // On RDNA 3 (gfx11), short-K non-multiple-of-8 matrices (e.g. Square ct=26) avoid
                 // rem_kt wave divergence via 8w_subblk, while long-K W_down (ct=39/78) stays on
                 // 8w_nt (1x NT header load per K-tile instead of 8x across 78 K-tiles, CAT3-R3-HIGH-2!).
-                if (!is_gfx12 && split_k == 1u && n_row_tiles <= max_8w_rt &&
+                if (aligned_k256 && !is_gfx12 && split_k == 1u && n_row_tiles <= max_8w_rt &&
                     n_col_tiles >= 16u && n_col_tiles <= 32u &&
                     ((n_col_tiles & 7u) != 0u)) {
                     hipLaunchKernelGGL(
@@ -4080,7 +4144,7 @@ core::Status launch_trait_gemm(
                     ((sizeof(typename Trait::TileHeader) + sizeof(typename Trait::Chunk32)) <= 48u) &&
                     (TraitLdsLutWords<Trait>::value * 4u <= 8192u);
                 if constexpr (kFitsDualRt4w) {
-                    if (is_gfx12 && split_k == 1u && ((n_row_tiles & 1u) == 0u) &&
+                    if (aligned_k256 && is_gfx12 && split_k == 1u && ((n_row_tiles & 1u) == 0u) &&
                         n_row_tiles >= 256u && n_col_tiles >= 16u) {
                         hipLaunchKernelGGL(
                             (k_gemm_decode_wmma_2rt<Trait, OutT, 4u>),
@@ -4112,9 +4176,9 @@ core::Status launch_trait_gemm(
                         return detail_launch::check_hip_launch("k_gemm_decode_wmma_8w_nt_lut");
                     }
                 }
-                constexpr uint32_t kMin8wCt = 16u;
-                if (split_k == 1u && n_row_tiles <= max_8w_rt && n_col_tiles >= kMin8wCt) {
-                    // Wide/medium-K matrices (W_down 1x ct=78 & TP2 ct=39, W_o 1x ct=16, W_fc ct=130):
+                const uint32_t min_8w_ct = (n_row_tiles <= 128u) ? 8u : 16u;
+                if (split_k == 1u && n_row_tiles <= max_8w_rt && n_col_tiles >= min_8w_ct) {
+                    // Wide/medium-K matrices (W_down 1x ct=78 & TP2 ct=39, W_o 1x ct=16, shared_up/down ct=11..15):
                     // On RDNA 3: 8w (256t, 8 KiB compact LDS -> 336 WGs/wave) + 1-sb prefetch saturates GDDR6!
                     // On RDNA 4 (64 CUs): rt > 128 runs 4w_nt (8 KiB LDS -> 8 WGs/WGP), small rt <= 128 keeps 8w_nt!
                     hipLaunchKernelGGL(
@@ -4128,7 +4192,7 @@ core::Status launch_trait_gemm(
                     return detail_launch::check_hip_launch("k_gemm_decode_wmma_8w_nt");
                 }
             }
-            if (aligned_k) {
+            if (aligned_k32) {
                 hipLaunchKernelGGL(
                     (k_gemm_decode_wmma<Trait, OutT, true, 4u, true, true>),
                     dim3(n_row_tiles, split_k),
@@ -4149,7 +4213,7 @@ core::Status launch_trait_gemm(
             }
             return detail_launch::check_hip_launch("k_gemm_decode_wmma");
         }
-        if (aligned_k) {
+        if (aligned_k32) {
             hipLaunchKernelGGL(
                 (k_gemm_decode_wmma<Trait, OutT, true, 4u, false>),
                 dim3(n_row_tiles, split_k),
@@ -4286,24 +4350,25 @@ core::Status launch_trait_swiglu_f16(
         return detail_launch::check_hip_launch("k_swiglu_decode_t1");
     }
     if (T <= 16u) {
-        const bool aligned_k = ((W_gate.cols & 255u) == 0u);
-        if (aligned_k) {
+        const bool aligned_k256 = ((W_gate.cols & 255u) == 0u);
+        const bool aligned_k32  =
+            ((W_gate.cols & 31u) == 0u) && ((reinterpret_cast<uintptr_t>(x_f16) & 15u) == 0u);
+        if (aligned_k32) {
             const bool is_gfx12 = detail_launch::is_device_gfx12_cached(stream.device_id());
             if (split_k == 1u && n_col_tiles >= 8u) {
                 // Equal-citizenship RDNA 3 + RDNA 4 fused SwiGLU decode:
                 //   - gfx12 (4-VGPR Half8 frags): compact-state traits run shared-X 4w NT (128t, 16 KiB LDS),
                 //     wider-state traits run subblock-balanced 4w/half (256t, 16 KiB LDS).
-                //   - gfx11 (8-VGPR Half16 frags): LDS-LUT & sub-4-bit traits run subblock-balanced 4w/half
-                //     (256t, 80-97 VGPRs -> 32 waves/WGP, 2x faster cooperative LUT init, 0% rem_kt imbalance!),
-                //     while >= 4-bit register-direct traits (Q4_K..Q8_0, BF16/F16, IQ4_KS/XS) run lean 2w/half
-                //     (128t, 8 KiB LDS -> 95.5% VRAM BW on Q4_K with 2x smaller LDS reduction epilogue!).
+                //   - gfx11 (8-VGPR Half16 frags): LDS-LUT, sub-4-bit, & small-N (rt <= 128) traits run
+                //     subblock-balanced 4w/half (256t, 0% rem_kt imbalance!), while large-N >= 4-bit
+                //     register-direct traits run lean 2w/half (128t, 8 KiB LDS -> 95.5% VRAM BW on Q4_K).
                 constexpr bool kFitsSharedXRegs =
                     (sizeof(typename Trait::TileHeader) + sizeof(typename Trait::Chunk32)) <= 48u;
                 constexpr bool kUse4wSwigluGfx11 =
                     (HasLdsLut<Trait> || Prefer4wSwigluGfx11<Trait> || (Trait::kPayloadBytes < 4096u)) &&
                     !Prefer2wSwigluGfx11<Trait>;
                 if constexpr (kFitsSharedXRegs) {
-                    if (is_gfx12) {
+                    if (aligned_k256 && is_gfx12) {
                         hipLaunchKernelGGL(
                             (k_swiglu_decode_wmma_shared_x<Trait, 4u>),
                             dim3(n_row_tiles, 1u),
@@ -4315,7 +4380,7 @@ core::Status launch_trait_swiglu_f16(
                         return detail_launch::check_hip_launch("k_swiglu_decode_wmma_shared_x_4w");
                     }
                 }
-                if (is_gfx12 || kUse4wSwigluGfx11) {
+                if (is_gfx12 || kUse4wSwigluGfx11 || (n_row_tiles <= 128u)) {
                     hipLaunchKernelGGL(
                         (k_swiglu_decode_wmma<Trait, true, 4u>),
                         dim3(n_row_tiles, split_k),
@@ -4434,8 +4499,10 @@ core::Status launch_trait_qkvg_f16(
         return detail_launch::check_hip_launch("k_qkvg_decode_t1");
     }
     if (pack.T <= 16u) {
-        const bool aligned_k = ((pack.K & 255u) == 0u);
-        const bool is_gfx12  = detail_launch::is_device_gfx12_cached(stream.device_id());
+        const bool aligned_k256 = ((pack.K & 255u) == 0u);
+        const bool aligned_k32  =
+            ((pack.K & 31u) == 0u) && ((reinterpret_cast<uintptr_t>(x_f16) & 15u) == 0u);
+        const bool is_gfx12     = detail_launch::is_device_gfx12_cached(stream.device_id());
         if constexpr (HasNonTemporalDecode<Trait>) {
             // Small-N / split-group QKVG (rt <= 160, e.g. mixed-quant QKVG rt=144 & TP=2 QKVG rt=144):
             //   - RDNA 4 (gfx12) >=4-bit non-LDS-LUT traits (Q4_K/Q5_K/etc., kPayloadBytes >= 4096):
@@ -4446,7 +4513,7 @@ core::Status launch_trait_qkvg_f16(
             constexpr uint32_t kMaxQkvgSubblkRt = 160u;
             constexpr bool kGfx12UsesLdsLut = HasLdsLut<Trait> && !LdsLutGfx11Only<Trait>;
             if constexpr (!kGfx12UsesLdsLut && (Trait::kPayloadBytes >= 4096u)) {
-                if (is_gfx12 && aligned_k && pack.split_k == 1u && pack.total_row_tiles <= kMaxQkvgSubblkRt && pack.n_col_tiles >= 16u) {
+                if (is_gfx12 && aligned_k256 && pack.split_k == 1u && pack.total_row_tiles <= kMaxQkvgSubblkRt && pack.n_col_tiles >= 16u) {
                     hipLaunchKernelGGL(
                         (k_qkvg_decode_wmma_4w_subblk<Trait, true>),
                         dim3(pack.total_row_tiles, 1u),
@@ -4457,7 +4524,7 @@ core::Status launch_trait_qkvg_f16(
                     return detail_launch::check_hip_launch("k_qkvg_decode_wmma_4w_subblk");
                 }
             }
-            if (aligned_k && pack.split_k == 1u && pack.total_row_tiles <= kMaxQkvgSubblkRt && pack.n_col_tiles >= 16u) {
+            if (aligned_k256 && pack.split_k == 1u && pack.total_row_tiles <= kMaxQkvgSubblkRt && pack.n_col_tiles >= 16u) {
                 hipLaunchKernelGGL(
                     (k_qkvg_decode_wmma_8w_subblk<Trait, true>),
                     dim3(pack.total_row_tiles, 1u),
@@ -4474,8 +4541,8 @@ core::Status launch_trait_qkvg_f16(
             //     and 6w_nt's 210+78 two-wave tail!).
             //   - Sub-4-bit 1x QKVG (160 < rt <= 320): 6w_nt (192t, 1x NT header/K-tile) keeps Gate B <= +8%!
             if constexpr (Trait::kPayloadBytes >= 4096u) {
-                if (!is_gfx12 && aligned_k && pack.split_k == 1u &&
-                    pack.total_row_tiles <= 320u && pack.n_col_tiles >= 16u) {
+                if (!is_gfx12 && aligned_k32 && pack.split_k == 1u &&
+                    pack.total_row_tiles <= 320u && pack.n_col_tiles >= 8u) {
                     hipLaunchKernelGGL(
                         (k_qkvg_decode_wmma<Trait, true, 4u, true, true>),
                         dim3(pack.total_row_tiles, pack.split_k),
@@ -4486,7 +4553,7 @@ core::Status launch_trait_qkvg_f16(
                     return detail_launch::check_hip_launch("k_qkvg_decode_wmma_4w_nt_pref");
                 }
             }
-            if (!is_gfx12 && aligned_k && pack.split_k == 1u && pack.total_row_tiles <= 320u && pack.n_col_tiles >= 16u) {
+            if (!is_gfx12 && aligned_k32 && pack.split_k == 1u && pack.total_row_tiles <= 320u && pack.n_col_tiles >= 16u) {
                 hipLaunchKernelGGL(
                     (k_qkvg_decode_wmma<Trait, true, 6u, true>),
                     dim3(pack.total_row_tiles, pack.split_k),
@@ -4496,7 +4563,7 @@ core::Status launch_trait_qkvg_f16(
                     pack, x_ptr);
                 return detail_launch::check_hip_launch("k_qkvg_decode_wmma_6w_nt");
             }
-            if (aligned_k) {
+            if (aligned_k32) {
                 if (is_gfx12) {
                     hipLaunchKernelGGL(
                         (k_qkvg_decode_wmma<Trait, true, 4u, true, true>),
@@ -4526,7 +4593,7 @@ core::Status launch_trait_qkvg_f16(
             }
             return detail_launch::check_hip_launch("k_qkvg_decode_wmma");
         }
-        if (aligned_k) {
+        if (aligned_k32) {
             hipLaunchKernelGGL(
                 (k_qkvg_decode_wmma<Trait, true, 4u, false>),
                 dim3(pack.total_row_tiles, pack.split_k),
@@ -4679,9 +4746,10 @@ core::Status launch_trait_gemm_f32_peer_f16(
         return detail_launch::check_hip_launch("k_gemm_prefill_wmma_peer_f16");
     }
 
-    const bool aligned_k = ((W.cols & 255u) == 0u);
+    const bool aligned_k32 =
+        ((W.cols & 31u) == 0u) && ((reinterpret_cast<uintptr_t>(x_f16) & 15u) == 0u);
     if constexpr (HasNonTemporalDecode<Trait>) {
-        if (aligned_k && n_row_tiles <= 256u && n_col_tiles >= 16u) {
+        if (aligned_k32 && n_row_tiles <= 256u && n_col_tiles >= 7u) {
             hipLaunchKernelGGL(
                 (k_gemm_decode_wmma_peer_f16<Trait, true, 8u, true, true>),
                 dim3(n_row_tiles, 1u),
@@ -4693,7 +4761,7 @@ core::Status launch_trait_gemm_f32_peer_f16(
                 peer.step_params_dev, peer.phase_id, peer.local_also_f16);
             return detail_launch::check_hip_launch("k_gemm_decode_wmma_peer_f16_8w");
         }
-        if (aligned_k) {
+        if (aligned_k32) {
             hipLaunchKernelGGL(
                 (k_gemm_decode_wmma_peer_f16<Trait, true, 4u, true>),
                 dim3(n_row_tiles, 1u),
@@ -4716,7 +4784,7 @@ core::Status launch_trait_gemm_f32_peer_f16(
         }
         return detail_launch::check_hip_launch("k_gemm_decode_wmma_peer_f16");
     }
-    if (aligned_k) {
+    if (aligned_k32) {
         hipLaunchKernelGGL(
             (k_gemm_decode_wmma_peer_f16<Trait, true, 4u, false>),
             dim3(n_row_tiles, 1u),

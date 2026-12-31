@@ -41,11 +41,13 @@ struct QkvgLaunchPack {
 };
 
 struct MoeGroupedSchedule {
-    const uint32_t* tile_count_dev = nullptr; // [1] active tile count <= max_m_tiles
-    const uint32_t* tile_expert_id = nullptr; // [max_m_tiles]
-    const uint32_t* tile_m_start   = nullptr; // [max_m_tiles]
-    const uint32_t* tile_m_count   = nullptr; // [max_m_tiles]
-    uint32_t        max_m_tiles    = 0u;      // Static grid.y bound (100% HIP Graph capturable)
+    const uint32_t* tile_count_dev        = nullptr; // [1] active tile count <= max_m_tiles
+    const uint32_t* tile_expert_id        = nullptr; // [max_m_tiles]
+    const uint32_t* tile_m_start          = nullptr; // [max_m_tiles]
+    const uint32_t* tile_m_count          = nullptr; // [max_m_tiles]
+    const uint32_t* sorted_pair_idx       = nullptr; // Optional [M] pair index for gather-free decode UP (T <= 16)
+    uint32_t        max_m_tiles           = 0u;      // Static grid.y bound (100% HIP Graph capturable)
+    uint32_t        row_tile_stride_bytes = 0u;      // 0 => default n_col_tiles * kTileBytes; else compact row-tile stride
 };
 
 // Per-quant homogeneous kernel entry-point table (registered by each quants/<name>.hip TU).
@@ -267,7 +269,34 @@ struct QuantKernelOps {
     float weight_scale,
     float* logits_scratch_f32,
     int32_t* topk_ids_out,
-    float* topk_weights_out);
+    float* topk_weights_out,
+    int32_t* mirror_ids_out = nullptr);
+
+[[nodiscard]] core::Status hip_launch_moe_router_topk_and_bucket(
+    const runtime::HipStream& stream,
+    const void* x_norm_f16,
+    const float* router_w_f32,
+    const float* router_bias_f32,
+    uint32_t T,
+    uint32_t H,
+    uint32_t E,
+    uint32_t K,
+    uint32_t tile_bm,
+    uint32_t activation_kind,
+    bool normalize_weights,
+    float weight_scale,
+    float* logits_scratch_f32,
+    int32_t* topk_ids_out,
+    float* topk_weights_out,
+    int32_t* mirror_ids_out,
+    uint32_t* expert_counts_dev,
+    uint32_t* expert_offsets_dev,
+    uint32_t* sorted_pair_idx_dev,
+    uint32_t* pair_to_sorted_dev,
+    uint32_t* tile_count_dev,
+    uint32_t* tile_expert_id_dev,
+    uint32_t* tile_m_start_dev,
+    uint32_t* tile_m_count_dev);
 
 [[nodiscard]] core::Status hip_launch_moe_bucket_tokens(
     const runtime::HipStream& stream,
@@ -324,7 +353,8 @@ struct QuantKernelOps {
     uint32_t T,
     uint32_t top_k,
     uint32_t H,
-    bool accumulate_out);
+    bool accumulate_out,
+    const GemmPeerPushF16* peer_push_f16 = nullptr);
 
 [[nodiscard]] core::Status hip_launch_relu2_inplace_f16(
     const runtime::HipStream& stream,

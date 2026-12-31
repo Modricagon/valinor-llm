@@ -430,6 +430,31 @@ TEST_CASE("WP2.1 Mamba-2 launcher host validation guards (Zone 1)") {
     { auto t = cp_good; t.scratch_bytes = 16u;          CHECK(launch_mamba2_commit_tail(invalid_stream, t).code == ErrorCode::InvalidArgument); }
     CHECK_FALSE(launch_mamba2_commit_tail(invalid_stream, cp_good).ok());
 
+    // 5. launch_mamba2_commit_tail_batched
+    Mamba2CommitTailBatchedParams cbp{};
+    CHECK(launch_mamba2_commit_tail_batched(invalid_stream, cbp).code == ErrorCode::InvalidArgument);
+    cbp.cfg = cfg;
+    cbp.n_layers = 0u;
+    cbp.n_accepted = 2u;
+    CHECK(launch_mamba2_commit_tail_batched(invalid_stream, cbp).ok());
+    cbp.n_layers = 2u;
+    cbp.n_accepted = 0u;
+    CHECK(launch_mamba2_commit_tail_batched(invalid_stream, cbp).ok());
+    cbp.n_accepted = 17u;
+    CHECK(launch_mamba2_commit_tail_batched(invalid_stream, cbp).code == ErrorCode::InvalidArgument);
+    cbp.n_accepted = 2u;
+    Mamba2CommitTailLayerDesc dummy_desc{};
+    Mamba2CommitTailBatchedParams cbp_good = cbp;
+    cbp_good.layers_dev              = &dummy_desc;
+    cbp_good.accepted_slots_dev      = dummy_i32;
+    cbp_good.conv_out_scratch        = dummy_buf;
+    cbp_good.conv_out_scratch_bytes  = sizeof(dummy_buf);
+    { auto t = cbp_good; t.layers_dev = nullptr;             CHECK(launch_mamba2_commit_tail_batched(invalid_stream, t).code == ErrorCode::InvalidArgument); }
+    { auto t = cbp_good; t.accepted_slots_dev = nullptr;     CHECK(launch_mamba2_commit_tail_batched(invalid_stream, t).code == ErrorCode::InvalidArgument); }
+    { auto t = cbp_good; t.conv_out_scratch = nullptr;       CHECK(launch_mamba2_commit_tail_batched(invalid_stream, t).code == ErrorCode::InvalidArgument); }
+    { auto t = cbp_good; t.conv_out_scratch_bytes = 16u;     CHECK(launch_mamba2_commit_tail_batched(invalid_stream, t).code == ErrorCode::InvalidArgument); }
+    CHECK_FALSE(launch_mamba2_commit_tail_batched(invalid_stream, cbp_good).ok());
+
     CHECK_FALSE(preload_mamba2_module(invalid_stream).ok());
 }
 

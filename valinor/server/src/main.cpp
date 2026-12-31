@@ -1646,9 +1646,13 @@ core::Result<server::LoadedModelBundle> load_native_model_bundle(
     lcfg.tp_q8_prefill_threshold   = resolved_tp_q8_threshold;
     lcfg.gfx12_native_wmma         = resolved_gfx12_native_wmma;
     lcfg.gfx12_tiled_act           = resolved_gfx12_tiled_act;
-    if (active_plan.has_value() && active_plan->moe_vram_expert_budget_mib > 0u) {
-        lcfg.moe_vram_expert_budget_bytes =
-            active_plan->moe_vram_expert_budget_mib * 1024ull * 1024ull;
+    if (active_plan.has_value()) {
+        if (active_plan->host_arena_mode == core::HostArenaMode::AllVram) {
+            lcfg.moe_vram_expert_budget_bytes = 0u; // Unlimited ALL-VRAM placement (zero accidental spill)
+        } else if (active_plan->moe_vram_expert_budget_mib > 0u) {
+            lcfg.moe_vram_expert_budget_bytes =
+                active_plan->moe_vram_expert_budget_mib * 1024ull * 1024ull;
+        }
     }
     lcfg.loop_adapter_path         = loop_adapter_path;
     lcfg.loop_start_override       = spec.loop_start;

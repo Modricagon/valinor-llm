@@ -92,6 +92,13 @@ public:
     [[nodiscard]] const std::vector<kernels::WeightTensor>& down_weights() const noexcept { return down_weights_; }
     [[nodiscard]] const std::vector<uint8_t>& expert_in_host_ram() const noexcept { return expert_in_host_ram_; }
 
+    // Updates a single expert's host-tracked device pointers (for DynamicExpertCache promotion/eviction)
+    // and uploads the updated pointer arrays in-place onto `stream` without reallocating or invalidating HIP Graphs!
+    void set_expert_ptrs_host(uint32_t expert_id, const void* up_dev_ptr, const void* down_dev_ptr, bool in_host) noexcept;
+    [[nodiscard]] core::Status sync_pointer_table_async(
+        const runtime::HipStream& stream,
+        void* pinned_stage_2e_ptrs = nullptr) const;
+
 private:
     kernels::MoeExpertDeviceTable      dev_table_{};
     std::vector<kernels::WeightTensor> up_weights_;
@@ -172,7 +179,8 @@ public:
         uint32_t split_k_override = 0u,
         bench::RooflineProfiler* profiler = nullptr,
         const kernels::GemmPeerPushF16* peer_push_f16 = nullptr,
-        const kernels::GemmPeerPushQ8* peer_push_q8 = nullptr) const;
+        const kernels::GemmPeerPushQ8* peer_push_q8 = nullptr,
+        int32_t* router_ids_mirror_dev = nullptr) const;
 
     [[nodiscard]] static core::Status allreduce_output(
         runtime::TpWorld& tp_world,

@@ -89,6 +89,7 @@ struct RecurrentStatePoolLayout {
     uint64_t commit_scratch_bytes   = 0u;
     uint64_t commit_slots_dev_off   = 0u; // Device int32_t[max_spec_nodes]
     uint64_t batched_seq_ids_off    = 0u; // Device uint32_t[max_seqs]
+    uint64_t commit_layer_descs_off = 0u; // Device Mamba2CommitTailLayerDesc[n_layers]
     uint64_t total_vram_bytes       = 0u;
 };
 
@@ -163,7 +164,9 @@ public:
     [[nodiscard]] core::Status commit_accepted_async(
         const runtime::HipStream& stream,
         uint32_t seq_id,
-        std::span<const int32_t> accepted_slots);
+        std::span<const int32_t> accepted_slots,
+        void* scratch_override = nullptr,
+        size_t scratch_override_bytes = 0u);
 
     // Marks that speculative verify wrote n_nodes into layer's K-tail slab for seq_id.
     [[nodiscard]] core::Status mark_spec_tail_recorded(
@@ -221,7 +224,9 @@ private:
     [[nodiscard]] core::Status commit_accepted_impl(
         const runtime::HipStream* stream,
         uint32_t seq_id,
-        std::span<const int32_t> accepted_slots);
+        std::span<const int32_t> accepted_slots,
+        void* scratch_override = nullptr,
+        size_t scratch_override_bytes = 0u);
     [[nodiscard]] core::Result<std::vector<uint8_t>> export_seq_state_impl(
         const runtime::HipStream* stream,
         uint32_t seq_id) const;
@@ -255,6 +260,8 @@ private:
     std::vector<RecurrentLayerStaticParams> layer_params_;
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     std::array<int32_t, kernels::kMamba2MaxSpecNodes>  host_commit_slots_{};
+    std::vector<kernels::Mamba2CommitTailLayerDesc>    host_commit_descs_;
+    bool                                               commit_descs_dirty_ = true;
 #endif
     std::array<uint32_t, runtime::kMaxParallelSlots>   host_batched_seq_ids_{};
 };

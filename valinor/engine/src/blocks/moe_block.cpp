@@ -251,12 +251,79 @@ core::Result<MoeExpertPointerTable> MoeExpertPointerTable::create_cpu(
     tbl.dev_table_.down_ptrs_dev      = tbl.host_down_ptrs_.data();
     tbl.dev_table_.up_fp8_scales_dev  = tbl.host_up_scales_.data();
     tbl.dev_table_.down_fp8_scales_dev = tbl.host_down_scales_.data();
-    tbl.dev_table_.n_experts          = static_cast<uint32_t>(E);
-    tbl.dev_table_.expert_ffn_local   = up_experts[0].rows;
-    tbl.dev_table_.hidden_size        = up_experts[0].cols;
-    tbl.dev_table_.up_quant           = up_experts[0].quant;
-    tbl.dev_table_.down_quant         = down_experts[0].quant;
+    tbl.dev_table_.n_experts            = static_cast<uint32_t>(E);
+    tbl.dev_table_.expert_ffn_local     = up_experts[0].rows;
+    tbl.dev_table_.hidden_size          = up_experts[0].cols;
+    tbl.dev_table_.up_row_tile_stride   = up_experts[0].effective_row_tile_stride();
+    tbl.dev_table_.down_row_tile_stride = down_experts[0].effective_row_tile_stride();
+    tbl.dev_table_.up_quant             = up_experts[0].quant;
+    tbl.dev_table_.down_quant           = down_experts[0].quant;
     return tbl;
+}
+
+void MoeExpertPointerTable::set_expert_ptrs_host(
+    uint32_t expert_id,
+    const void* up_dev_ptr,
+    const void* down_dev_ptr,
+    bool in_host) noexcept {
+    if (expert_id >= host_up_ptrs_.size()) {
+        return;
+    }
+    const bool was_host = (expert_in_host_ram_[expert_id] != 0u);
+    if (was_host != in_host) {
+        expert_in_host_ram_[expert_id] = in_host ? uint8_t{1} : uint8_t{0};
+        if (in_host) {
+            if (vram_count_ > 0u) --vram_count_;
+            ++host_count_;
+        } else {
+            if (host_count_ > 0u) --host_count_;
+            ++vram_count_;
+        }
+    }
+    host_up_ptrs_[expert_id]   = up_dev_ptr;
+    host_down_ptrs_[expert_id] = down_dev_ptr;
+}
+
+core::Status MoeExpertPointerTable::sync_pointer_table_async(
+    const runtime::HipStream& stream,
+    void* pinned_stage_2e_ptrs) const {
+    if (!valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "MoeExpertPointerTable::sync_pointer_table_async: invalid table");
+    }
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (!stream.valid()) {
+        return core::Status::Error(core::ErrorCode::InvalidArgument, "MoeExpertPointerTable::sync_pointer_table_async: invalid stream");
+    }
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+    const size_t ptr_bytes = host_up_ptrs_.size() * sizeof(const void*);
+    const void*  src_up    = host_up_ptrs_.data();
+    const void*  src_dn    = host_down_ptrs_.data();
+    if (pinned_stage_2e_ptrs != nullptr) {
+        auto* p = static_cast<uint8_t*>(pinned_stage_2e_ptrs);
+        std::memcpy(p, host_up_ptrs_.data(), ptr_bytes);
+        std::memcpy(p + ptr_bytes, host_down_ptrs_.data(), ptr_bytes);
+        src_up = p;
+        src_dn = p + ptr_bytes;
+    }
+    void* dst_up = const_cast<void*>(static_cast<const void*>(dev_table_.up_ptrs_dev));
+    void* dst_dn = const_cast<void*>(static_cast<const void*>(dev_table_.down_ptrs_dev));
+    hipError_t err = hipMemcpyAsync(dst_up, src_up, ptr_bytes, hipMemcpyHostToDevice, stream.native_handle());
+    if (err != hipSuccess) {
+        return runtime::hip_error_status(err, "MoeExpertPointerTable: sync up_ptrs H2D", stream.device_id());
+    }
+    err = hipMemcpyAsync(dst_dn, src_dn, ptr_bytes, hipMemcpyHostToDevice, stream.native_handle());
+    if (err != hipSuccess) {
+        return runtime::hip_error_status(err, "MoeExpertPointerTable: sync down_ptrs H2D", stream.device_id());
+    }
+    return core::Status::Ok();
+#else
+    (void)stream;
+    (void)pinned_stage_2e_ptrs;
+    return core::Status::Ok();
+#endif
 }
 
 core::Result<MoeExpertPointerTable> MoeExpertPointerTable::create_in_arena(
@@ -439,7 +506,8 @@ core::Status MoeBlock::forward_local(
     uint32_t split_k_override,
     bench::RooflineProfiler* profiler,
     const kernels::GemmPeerPushF16* peer_push_f16,
-    const kernels::GemmPeerPushQ8* peer_push_q8) const {
+    const kernels::GemmPeerPushQ8* peer_push_q8,
+    int32_t* router_ids_mirror_dev) const {
     if (auto st = validate(); !st.ok()) {
         return st;
     }
@@ -490,12 +558,16 @@ core::Status MoeBlock::forward_local(
         void* const  sh_gemm    = base_ptr + sh_hid_b;
         const size_t sh_gemm_b  = scratch_bytes - sh_hid_b;
 
+        const bool fuse_relu2 =
+            (lora_hook == nullptr) && (T <= 16u) &&
+            (kernels::select_gemm_split_k(
+                 weights_.shared_up.rows, weights_.shared_up.cols, T, split_k_override) == 1u);
         {
             bench::RooflineProfiler::ScopedGpuPhase prof(
                 profiler, stream, bench::Phase::Gemm, weights_.shared_up.total_bytes());
             if (auto st = kernels::gemm_f16_in_f16_out(
                     stream, weights_.shared_up, x_norm_f16, sh_hid_f16,
-                    T, sh_gemm, sh_gemm_b, false, split_k_override); !st.ok()) {
+                    T, sh_gemm, sh_gemm_b, false, split_k_override, true, fuse_relu2); !st.ok()) {
                 return st;
             }
         }
@@ -507,9 +579,11 @@ core::Status MoeBlock::forward_local(
                 return st;
             }
         }
-        if (auto st = kernels::launch_relu2_inplace_f16(
-                stream, sh_hid_f16, static_cast<uint64_t>(T) * cfg_.shared_ffn_local); !st.ok()) {
-            return st;
+        if (!fuse_relu2) {
+            if (auto st = kernels::launch_relu2_inplace_f16(
+                    stream, sh_hid_f16, static_cast<uint64_t>(T) * cfg_.shared_ffn_local); !st.ok()) {
+                return st;
+            }
         }
         {
             bench::RooflineProfiler::ScopedGpuPhase prof(
@@ -532,14 +606,28 @@ core::Status MoeBlock::forward_local(
         }
     }
 
-    // 2. Routed MoE Experts: router -> bucket -> Up+ReLU² -> Down -> weighted scatter-reduce
+    // 2. Routed MoE Experts: router -> bucket -> Up+ReLU² -> Down -> weighted scatter-reduce (+ optional fused BAR1 FP16 peer push!)
+    const uint32_t eff_max_slab =
+        (cfg_.max_slab_tokens == 0u) ? kernels::kDefaultMoePrefillSlabToks : cfg_.max_slab_tokens;
+    const bool fuse_routed_peer_f16 =
+        has_routed_work() &&
+        (peer_push_f16 != nullptr) &&
+        (peer_push_f16->peer_dst_f16 != nullptr) &&
+        (T <= eff_max_slab);
+
     if (has_routed_work()) {
         const uint64_t active_experts = std::min<uint64_t>(
             cfg_.n_experts, static_cast<uint64_t>(T) * cfg_.top_k);
         const uint64_t up_exp_bytes =
-            kernels::repacked_matrix_bytes(cfg_.expert_up_quant, cfg_.expert_ffn_local, cfg_.hidden_size);
+            (weights_.experts.up_row_tile_stride > 0u)
+                ? (static_cast<uint64_t>(kernels::align_up_32(cfg_.expert_ffn_local) / kernels::kTileRows) *
+                   weights_.experts.up_row_tile_stride)
+                : kernels::repacked_matrix_bytes(cfg_.expert_up_quant, cfg_.expert_ffn_local, cfg_.hidden_size);
         const uint64_t dn_exp_bytes =
-            kernels::repacked_matrix_bytes(cfg_.expert_down_quant, cfg_.hidden_size, cfg_.expert_ffn_local);
+            (weights_.experts.down_row_tile_stride > 0u)
+                ? (static_cast<uint64_t>(kernels::align_up_32(cfg_.hidden_size) / kernels::kTileRows) *
+                   weights_.experts.down_row_tile_stride)
+                : kernels::repacked_matrix_bytes(cfg_.expert_down_quant, cfg_.hidden_size, cfg_.expert_ffn_local);
         const uint64_t routed_bytes = active_experts * (up_exp_bytes + dn_exp_bytes);
 
         bench::RooflineProfiler::ScopedGpuPhase prof(
@@ -555,14 +643,16 @@ core::Status MoeBlock::forward_local(
                 T,
                 scratch_dev,
                 scratch_bytes,
-                /*accumulate_out=*/has_shared_expert()); !st.ok()) {
+                /*accumulate_out=*/has_shared_expert(),
+                router_ids_mirror_dev,
+                fuse_routed_peer_f16 ? peer_push_f16 : nullptr); !st.ok()) {
             return st;
         }
     }
 
-    // 3. Optional TP=2 BAR1 Peer Push (FP16 decode or symmetric Q8 prefill)
+    // 3. Optional TP=2 BAR1 Peer Push (FP16 decode fallback when not fused, or symmetric Q8 prefill)
     const uint64_t out_elems = static_cast<uint64_t>(T) * cfg_.hidden_size;
-    if (peer_push_f16 != nullptr && peer_push_f16->peer_dst_f16 != nullptr) {
+    if (!fuse_routed_peer_f16 && peer_push_f16 != nullptr && peer_push_f16->peer_dst_f16 != nullptr) {
         if (peer_push_f16->peer_signal_dev != nullptr &&
             peer_push_f16->local_done_counter != nullptr &&
             peer_push_f16->step_params_dev != nullptr) {
@@ -605,6 +695,7 @@ core::Status MoeBlock::forward_local(
     (void)profiler;
     (void)peer_push_f16;
     (void)peer_push_q8;
+    (void)router_ids_mirror_dev;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "MoeBlock::forward_local requires HIP");
 #endif
 }

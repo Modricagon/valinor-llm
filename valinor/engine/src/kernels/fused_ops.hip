@@ -1803,6 +1803,9 @@ __global__ void k_qkv_prep_4w128(
 
     const uint32_t d0 = lane * 4u;
     if (head_work < n_head_q) {
+        if (q_norm_w_f32 == nullptr && q_bias_f32 == nullptr && rope_mode_u32 == 2u && q_out_f16 == q_in_f16) {
+            return;
+        }
         const uint32_t h_q       = head_work;
         const size_t   base      = (static_cast<size_t>(t) * n_head_q + h_q) * 128u;
         const uint2    raw       = reinterpret_cast<const uint2*>(q_in_f16 + base)[lane];
@@ -1835,6 +1838,25 @@ __global__ void k_qkv_prep_4w128(
         const uint32_t h_kv  = head_work - n_head_q;
         const size_t   base  = (static_cast<size_t>(t) * n_head_kv + h_kv) * 128u;
         const KvDtype  ktype = static_cast<KvDtype>(k_dtype_u32);
+        uint8_t* k_head_base = k_pool + kv_head_base_offset_dev(ktype, n_head_kv, 128u, phys_blk, h_kv);
+        if (k_norm_w_f32 == nullptr && rope_mode_u32 == 2u) {
+            // NoPE + no K-RMSNorm: bypass LDS completely (direct vectorized copy or quantize like V!)
+            if (ktype == KvDtype::F16 && k_bias_f32 == nullptr) {
+                reinterpret_cast<uint2*>(k_head_base + static_cast<size_t>(tok_in_blk) * 256u)[lane] =
+                    reinterpret_cast<const uint2*>(k_in_f16 + base)[lane];
+            } else {
+                #pragma unroll
+                for (uint32_t sb = 0u; sb < 4u; ++sb) {
+                    const uint32_t d = (sb << 5u) + lane;
+                    float k_val = kv_u16_f16_to_f32(k_in_f16[base + d]);
+                    if (k_bias_f32 != nullptr) {
+                        k_val += k_bias_f32[static_cast<size_t>(h_kv) * 128u + d];
+                    }
+                    kv_quantize_subblock_wave32_dev(ktype, k_head_base, 128u, tok_in_blk, sb, lane, k_val);
+                }
+            }
+            return;
+        }
         const uint2    raw   = reinterpret_cast<const uint2*>(k_in_f16 + base)[lane];
         float v0 = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.x & 0xFFFFu));
         float v1 = kv_u16_f16_to_f32(static_cast<uint16_t>(raw.x >> 16u));
@@ -1846,7 +1868,6 @@ __global__ void k_qkv_prep_4w128(
         }
         smem[d0 + 0u] = v0; smem[d0 + 1u] = v1; smem[d0 + 2u] = v2; smem[d0 + 3u] = v3;
         apply_norm_and_rope_128(k_norm_w_f32);
-        uint8_t* k_head_base = k_pool + kv_head_base_offset_dev(ktype, n_head_kv, 128u, phys_blk, h_kv);
         if (ktype == KvDtype::F16) {
             reinterpret_cast<uint2*>(k_head_base + static_cast<size_t>(tok_in_blk) * 256u)[lane] =
                 pack_f32x4_to_u16x4(smem[d0 + 0u], smem[d0 + 1u], smem[d0 + 2u], smem[d0 + 3u]);

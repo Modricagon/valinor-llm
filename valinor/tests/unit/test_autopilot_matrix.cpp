@@ -1183,13 +1183,13 @@ TEST_CASE("WP 2.2B Nemotron-H / Cascade-3 Autopilot Matrix: Win11 16 GiB Overflo
         }
     }
 
-    // 3. Linux 2x 20 GiB RX 7900 XT TP=2: 100% ALL_VRAM on Q3_M, IQ4_NL_M, Q4_K_M; safe overflow on Q8_0!
+    // 3. Linux 2x 20 GiB RX 7900 XT TP=2: 100% ALL_VRAM on Q3_M, IQ4_NL_M, Q4_K_M, AND Q8_0!
     {
         for (const auto& [label, model, expect_all_vram] : std::vector<std::tuple<const char*, GgufModelSummary, bool>>{
                  {"Q3_M", c3_q3_m, true},
                  {"IQ4_NL_M", c3_iq4_nl, true},
                  {"Q4_K_M", c3_q4_k_m, true},
-                 {"Q8_0", c3_q8_0, false}}) {
+                 {"Q8_0", c3_q8_0, true}}) {
             AutopilotInput in{};
             in.hw = make_hw(false, 16u, 128u * 1024u, 100u * 1024u, {
                 make_gpu(0, 110000u, 20464u, 29u),

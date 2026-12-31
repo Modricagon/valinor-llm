@@ -189,6 +189,12 @@ core::Result<RecurrentStatePoolLayout> compute_recurrent_state_pool_layout(
     lay.batched_seq_ids_off = cursor;
     cursor += align_up_256_u64(static_cast<uint64_t>(cfg.max_seqs) * sizeof(uint32_t));
 
+    lay.commit_layer_descs_off = cursor;
+    if (cfg.enable_spec_tail) {
+        cursor += align_up_256_u64(
+            static_cast<uint64_t>(cfg.n_layers) * sizeof(kernels::Mamba2CommitTailLayerDesc));
+    }
+
     lay.total_vram_bytes = cursor;
     return lay;
 }
@@ -295,6 +301,9 @@ core::Status RecurrentStatePool::register_layer_params(
             "RecurrentStatePool::register_layer_params: conv_w_f32 and A_f32 must be non-null");
     }
     layer_params_[layer_idx] = params;
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    commit_descs_dirty_ = true;
+#endif
     return core::Status::Ok();
 }
 
@@ -618,7 +627,9 @@ void RecurrentStatePool::clear_spec_tail_for_seq(uint32_t seq_id) noexcept {
 core::Status RecurrentStatePool::commit_accepted_impl(
     const runtime::HipStream* stream,
     uint32_t seq_id,
-    std::span<const int32_t> accepted_slots) {
+    std::span<const int32_t> accepted_slots,
+    void* scratch_override,
+    size_t scratch_override_bytes) {
     if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::commit_accepted"); !st.ok()) {
         return st;
     }
@@ -730,6 +741,60 @@ core::Status RecurrentStatePool::commit_accepted_impl(
         return runtime::hip_error_status(err, "RecurrentStatePool::commit_accepted: upload slots", stream->device_id());
     }
 
+    const size_t per_layer_b = kernels::mamba2_commit_tail_required_scratch_bytes(cfg_.mamba, n_acc);
+    const size_t batch_req_b = static_cast<size_t>(cfg_.n_layers) * per_layer_b;
+    bool all_layers_recorded = (cfg_.n_layers > 1u);
+    if (all_layers_recorded) {
+        for (uint32_t l = 0u; l < cfg_.n_layers; ++l) {
+            if (spec_tail_nodes_[l] == 0u) {
+                all_layers_recorded = false;
+                break;
+            }
+        }
+    }
+
+    if (all_layers_recorded && scratch_override != nullptr && scratch_override_bytes >= batch_req_b) {
+        auto* descs_dev = reinterpret_cast<kernels::Mamba2CommitTailLayerDesc*>(
+            base_ptr_ + layout_.commit_layer_descs_off);
+        if (commit_descs_dirty_) {
+            host_commit_descs_.resize(cfg_.n_layers);
+            for (uint32_t l = 0u; l < cfg_.n_layers; ++l) {
+                auto& d              = host_commit_descs_[l];
+                d.spec_tail_conv_f16 = layer_spec_tail_conv_f16(l);
+                d.spec_tail_dt_f16   = layer_spec_tail_dt_f16(l);
+                d.conv_w_f32         = layer_params_[l].conv_w_f32;
+                d.conv_bias_f32      = layer_params_[l].conv_bias_f32;
+                d.A_f32              = layer_params_[l].A_f32;
+                d.dt_bias_f32        = layer_params_[l].dt_bias_f32;
+                d.conv_state_base_f32 = layer_conv_pool_base(l);
+                d.ssm_state_base_f32  = layer_ssm_pool_base(l);
+            }
+            err = hipMemcpyAsync(
+                descs_dev, host_commit_descs_.data(),
+                static_cast<size_t>(cfg_.n_layers) * sizeof(kernels::Mamba2CommitTailLayerDesc),
+                hipMemcpyHostToDevice, stream->native_handle());
+            if (err != hipSuccess) {
+                return runtime::hip_error_status(err, "RecurrentStatePool::commit_accepted: upload descs", stream->device_id());
+            }
+            commit_descs_dirty_ = false;
+        }
+        kernels::Mamba2CommitTailBatchedParams bp{};
+        bp.cfg                     = cfg_.mamba;
+        bp.layers_dev              = descs_dev;
+        bp.accepted_slots_dev      = slots_dev;
+        bp.conv_out_scratch        = scratch_override;
+        bp.conv_out_scratch_bytes  = scratch_override_bytes;
+        bp.state_seq_stride_floats = seq_state_stride_floats();
+        bp.seq_id                  = seq_id;
+        bp.n_layers                = cfg_.n_layers;
+        bp.n_accepted              = n_acc;
+        if (auto st = kernels::launch_mamba2_commit_tail_batched(*stream, bp); !st.ok()) {
+            return st;
+        }
+        clear_spec_tail_for_seq(seq_id);
+        return core::Status::Ok();
+    }
+
     void* const commit_scratch = base_ptr_ + layout_.commit_scratch_off;
     for (uint32_t l = 0u; l < cfg_.n_layers; ++l) {
         if (spec_tail_nodes_[l] == 0u) {
@@ -758,6 +823,8 @@ core::Status RecurrentStatePool::commit_accepted_impl(
     return core::Status::Ok();
 #else
     (void)stream;
+    (void)scratch_override;
+    (void)scratch_override_bytes;
     return core::Status::Error(
         core::ErrorCode::UnsupportedHardware,
         "RecurrentStatePool::commit_accepted GPU K-tail requires VALINOR_ENABLE_HIP=ON");
@@ -767,14 +834,16 @@ core::Status RecurrentStatePool::commit_accepted_impl(
 core::Status RecurrentStatePool::commit_accepted(
     uint32_t seq_id,
     std::span<const int32_t> accepted_slots) {
-    return commit_accepted_impl(bound_stream_, seq_id, accepted_slots);
+    return commit_accepted_impl(bound_stream_, seq_id, accepted_slots, nullptr, 0u);
 }
 
 core::Status RecurrentStatePool::commit_accepted_async(
     const runtime::HipStream& stream,
     uint32_t seq_id,
-    std::span<const int32_t> accepted_slots) {
-    return commit_accepted_impl(&stream, seq_id, accepted_slots);
+    std::span<const int32_t> accepted_slots,
+    void* scratch_override,
+    size_t scratch_override_bytes) {
+    return commit_accepted_impl(&stream, seq_id, accepted_slots, scratch_override, scratch_override_bytes);
 }
 
 // ---------------------------------------------------------------------------

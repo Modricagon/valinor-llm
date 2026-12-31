@@ -10,6 +10,8 @@
 
 namespace valinor::engine::kernels {
 
+struct GemmPeerPushF16;
+
 inline constexpr uint32_t kMaxMoeExperts             = 1024u;
 inline constexpr uint32_t kMaxMoeTopK                = 16u;
 inline constexpr uint32_t kDefaultMoePrefillSlabToks = 1024u;
@@ -49,15 +51,17 @@ struct MoeDispatchConfig {
 // Each pointer independently addresses EITHER VramArena::StaticWeights OR GPU-mapped
 // HipPinnedBuffer::device_ptr() (0.000 MiB WDDM spill, 100% static HIP Graph capturable!).
 struct MoeExpertDeviceTable {
-    const void* const* up_ptrs_dev        = nullptr; // [n_experts] device array of Tile32x256 pointers
-    const void* const* down_ptrs_dev      = nullptr; // [n_experts] device array of Tile32x256 pointers
-    const float*       up_fp8_scales_dev  = nullptr; // Optional [n_experts] per-expert FP8 weight pre-scales
-    const float*       down_fp8_scales_dev = nullptr; // Optional [n_experts] per-expert FP8 weight pre-scales
-    uint32_t           n_experts          = 0u;
-    uint32_t           expert_ffn_local   = 0u;
-    uint32_t           hidden_size        = 0u;
-    QuantId            up_quant           = QuantId::Unknown;
-    QuantId            down_quant         = QuantId::Unknown;
+    const void* const* up_ptrs_dev          = nullptr; // [n_experts] device array of Tile32x256 pointers
+    const void* const* down_ptrs_dev        = nullptr; // [n_experts] device array of Tile32x256 pointers
+    const float*       up_fp8_scales_dev    = nullptr; // Optional [n_experts] per-expert FP8 weight pre-scales
+    const float*       down_fp8_scales_dev  = nullptr; // Optional [n_experts] per-expert FP8 weight pre-scales
+    uint32_t           n_experts            = 0u;
+    uint32_t           expert_ffn_local     = 0u;
+    uint32_t           hidden_size          = 0u;
+    uint32_t           up_row_tile_stride   = 0u;      // 0 => full padded stride; else compact tail row-tile stride
+    uint32_t           down_row_tile_stride = 0u;      // 0 => full padded stride; else compact tail row-tile stride
+    QuantId            up_quant             = QuantId::Unknown;
+    QuantId            down_quant           = QuantId::Unknown;
 
     [[nodiscard]] bool valid() const noexcept {
         return up_ptrs_dev != nullptr && down_ptrs_dev != nullptr &&
@@ -136,7 +140,9 @@ struct MoeScratchLayout {
     uint32_t T,
     void* scratch_dev,
     size_t scratch_bytes,
-    bool accumulate_out = false);
+    bool accumulate_out = false,
+    int32_t* router_ids_mirror_dev = nullptr,
+    const GemmPeerPushF16* peer_push_f16 = nullptr);
 
 // Pre-loads the moe_kernels HIP code object onto stream.device_id() during model load.
 [[nodiscard]] core::Status preload_moe_kernels_module(const runtime::HipStream& stream);

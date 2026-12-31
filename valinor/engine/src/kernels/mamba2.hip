@@ -314,13 +314,13 @@ void k_mamba2_ssm_scan_step(
     uint32_t head_dim,
     uint32_t d_state,
     uint32_t n_groups,
+    uint32_t heads_per_group,
     uint32_t d_inner,
     uint32_t conv_dim,
     uint32_t proj_dim,
     uint32_t update_state) {
-    const uint32_t p_blocks = (head_dim + kM2Waves4 - 1u) / kM2Waves4;
-    const uint32_t h        = blockIdx.x / p_blocks;
-    const uint32_t p_base   = (blockIdx.x % p_blocks) * kM2Waves4;
+    const uint32_t p_base = blockIdx.x * kM2Waves4;
+    const uint32_t h      = blockIdx.y;
     if (h >= n_heads) {
         return;
     }
@@ -350,12 +350,48 @@ void k_mamba2_ssm_scan_step(
         return;
     }
 
-    const uint32_t heads_per_group = n_heads / n_groups;
-    const uint32_t g               = h / heads_per_group;
-    const uint32_t hp              = h * head_dim + p;
-    const size_t   state_row_off   = static_cast<size_t>(hp) * d_state;
-    const size_t   b_col_base      = static_cast<size_t>(d_inner) + static_cast<size_t>(g) * d_state;
-    const size_t   c_col_base      = b_col_base + static_cast<size_t>(n_groups) * d_state;
+    uint32_t g = 0u;
+    for (uint32_t acc = heads_per_group; acc <= h; acc += heads_per_group) {
+        ++g;
+    }
+    const uint32_t hp            = h * head_dim + p;
+    const size_t   state_row_off = static_cast<size_t>(hp) * d_state;
+    const size_t   b_col_base    = static_cast<size_t>(d_inner) + static_cast<size_t>(g) * d_state;
+    const size_t   c_col_base    = b_col_base + static_cast<size_t>(n_groups) * d_state;
+    const bool     vec4_ok       =
+        (d_state == 128u) && ((d_inner & 3u) == 0u) && ((conv_dim & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(ssm_state_f32) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(conv_out_f32) & 15u) == 0u);
+
+    if (vec4_ok) {
+        const float D_h = D_f32[h];
+        auto*       s4p = reinterpret_cast<float4*>(ssm_state_f32 + state_row_off);
+        float4      sv  = s4p[lane];
+        for (uint32_t t = 0u; t < T; ++t) {
+            const size_t c_row = static_cast<size_t>(t) * conv_dim;
+            const float  x_t   = conv_out_f32[c_row + hp];
+            const float  dx_t  = s_dt[t] * x_t;
+            const float  dA_t  = s_dA[t];
+            const float4 bv    = reinterpret_cast<const float4*>(conv_out_f32 + c_row + b_col_base)[lane];
+            const float4 cv    = reinterpret_cast<const float4*>(conv_out_f32 + c_row + c_col_base)[lane];
+            sv.x = fmaf(dA_t, sv.x, dx_t * bv.x);
+            sv.y = fmaf(dA_t, sv.y, dx_t * bv.y);
+            sv.z = fmaf(dA_t, sv.z, dx_t * bv.z);
+            sv.w = fmaf(dA_t, sv.w, dx_t * bv.w);
+            const float acc = fmaf(
+                sv.x, cv.x,
+                fmaf(sv.y, cv.y,
+                     fmaf(sv.z, cv.z, sv.w * cv.w)));
+            const float y_tot = wave32_sum(acc);
+            if (lane == 0u) {
+                y_pre_norm_f32[static_cast<size_t>(t) * d_inner + hp] = fmaf(D_h, x_t, y_tot);
+            }
+        }
+        if (update_state != 0u) {
+            s4p[lane] = sv;
+        }
+        return;
+    }
 
     if (T == 1u) {
         const float dt_0 = s_dt[0];
@@ -413,6 +449,7 @@ void k_mamba2_ssm_scan_step(
 // 4. Fused SSM Scan for Arbitrary DFS Speculative Trees (T <= 16)
 //    - Uses 8 KiB conflict-free LDS s_tree[4][16][32] -> ZERO extra VRAM & 0 B spill!
 //    - Reads ssm_state anchor ONCE, verifies all T tree nodes in one pass!
+//    - Linear chain fast path uses coalesced 128-bit float4 loads + 0-div 2D grid!
 // ---------------------------------------------------------------------------
 __global__ __launch_bounds__(kM2Threads128)
 void k_mamba2_ssm_scan_tree(
@@ -429,13 +466,13 @@ void k_mamba2_ssm_scan_tree(
     uint32_t head_dim,
     uint32_t d_state,
     uint32_t n_groups,
+    uint32_t heads_per_group,
     uint32_t d_inner,
     uint32_t conv_dim,
     uint32_t proj_dim,
     uint32_t update_state) {
-    const uint32_t p_blocks = (head_dim + kM2Waves4 - 1u) / kM2Waves4;
-    const uint32_t h        = blockIdx.x / p_blocks;
-    const uint32_t p_base   = (blockIdx.x % p_blocks) * kM2Waves4;
+    const uint32_t p_base = blockIdx.x * kM2Waves4;
+    const uint32_t h      = blockIdx.y;
     if (h >= n_heads) {
         return;
     }
@@ -444,11 +481,18 @@ void k_mamba2_ssm_scan_tree(
     const uint32_t lane    = threadIdx.x & 31u;
     const uint32_t p       = p_base + wave_id;
 
-    __shared__ int32_t s_parents[kMamba2MaxSpecNodes];
-    __shared__ float   s_dt[kMamba2MaxSpecNodes];
-    __shared__ float   s_dA[kMamba2MaxSpecNodes];
-    __shared__ float   s_y[kM2Waves4][kMamba2MaxSpecNodes];
-    __shared__ float   s_tree[kM2Waves4][kMamba2MaxSpecNodes][32];
+    union TreeLds {
+        float  scalar[kM2Waves4][kMamba2MaxSpecNodes][32];
+        float4 vec4[kM2Waves4][4][32];
+    };
+    __shared__ int32_t  s_parents[kMamba2MaxSpecNodes];
+    __shared__ float    s_dt[kMamba2MaxSpecNodes];
+    __shared__ float    s_dA[kMamba2MaxSpecNodes];
+    __shared__ float    s_y[kM2Waves4][kMamba2MaxSpecNodes];
+    __shared__ TreeLds  s_tree;
+    __shared__ int8_t   s_branch_slot[kMamba2MaxSpecNodes];
+    __shared__ uint32_t s_is_linear;
+    __shared__ uint32_t s_num_branch_slots;
 
     if (threadIdx.x < T) {
         s_parents[threadIdx.x] = tree_parents_dev[threadIdx.x];
@@ -463,17 +507,120 @@ void k_mamba2_ssm_scan_tree(
         s_y[wave_id][lane] = 0.0f;
     }
     __syncthreads();
+    if (threadIdx.x == 0u) {
+        uint32_t lin     = 1u;
+        uint32_t n_slots = 0u;
+        for (uint32_t t = 0u; t < T; ++t) {
+            s_branch_slot[t] = -1;
+        }
+        for (uint32_t t = 0u; t < T; ++t) {
+            const int32_t par = s_parents[t];
+            if (par != static_cast<int32_t>(t) - 1) {
+                lin = 0u;
+                if (par >= 0 && par < static_cast<int32_t>(T) && s_branch_slot[par] < 0) {
+                    if (n_slots < 4u) {
+                        s_branch_slot[par] = static_cast<int8_t>(n_slots);
+                    }
+                    ++n_slots;
+                }
+            }
+        }
+        s_is_linear        = lin;
+        s_num_branch_slots = n_slots;
+    }
+    __syncthreads();
 
     if (p >= head_dim) {
         return;
     }
 
-    const uint32_t heads_per_group = n_heads / n_groups;
-    const uint32_t g               = h / heads_per_group;
-    const uint32_t hp              = h * head_dim + p;
-    const size_t   state_row_off   = static_cast<size_t>(hp) * d_state;
-    const size_t   b_col_base      = static_cast<size_t>(d_inner) + static_cast<size_t>(g) * d_state;
-    const size_t   c_col_base      = b_col_base + static_cast<size_t>(n_groups) * d_state;
+    uint32_t g = 0u;
+    for (uint32_t acc = heads_per_group; acc <= h; acc += heads_per_group) {
+        ++g;
+    }
+    const uint32_t hp            = h * head_dim + p;
+    const size_t   state_row_off = static_cast<size_t>(hp) * d_state;
+    const size_t   b_col_base    = static_cast<size_t>(d_inner) + static_cast<size_t>(g) * d_state;
+    const size_t   c_col_base    = b_col_base + static_cast<size_t>(n_groups) * d_state;
+    const bool     vec4_align_ok =
+        (d_state == 128u) && ((d_inner & 3u) == 0u) && ((conv_dim & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(ssm_state_f32) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(conv_out_f32) & 15u) == 0u);
+
+    // Fast coalesced float4 register-direct path for linear speculative chains at d_state == 128
+    if (vec4_align_ok && (s_is_linear != 0u)) {
+        const float D_h = D_f32[h];
+        auto*       s4p = reinterpret_cast<float4*>(ssm_state_f32 + state_row_off);
+        float4      sv  = s4p[lane];
+        for (uint32_t t = 0u; t < T; ++t) {
+            const size_t c_row = static_cast<size_t>(t) * conv_dim;
+            const float  x_t   = conv_out_f32[c_row + hp];
+            const float  dx_t  = s_dt[t] * x_t;
+            const float  dA_t  = s_dA[t];
+            const float4 bv    = reinterpret_cast<const float4*>(conv_out_f32 + c_row + b_col_base)[lane];
+            const float4 cv    = reinterpret_cast<const float4*>(conv_out_f32 + c_row + c_col_base)[lane];
+            sv.x = fmaf(dA_t, sv.x, dx_t * bv.x);
+            sv.y = fmaf(dA_t, sv.y, dx_t * bv.y);
+            sv.z = fmaf(dA_t, sv.z, dx_t * bv.z);
+            sv.w = fmaf(dA_t, sv.w, dx_t * bv.w);
+            const float acc = fmaf(
+                sv.x, cv.x,
+                fmaf(sv.y, cv.y,
+                     fmaf(sv.z, cv.z, sv.w * cv.w)));
+            const float y_tot = wave32_sum(acc);
+            if (lane == 0u) {
+                y_pre_norm_f32[static_cast<size_t>(t) * d_inner + hp] = fmaf(D_h, x_t, y_tot);
+            }
+        }
+        if (update_state != 0u) {
+            s4p[lane] = sv;
+        }
+        return;
+    }
+
+    // Fast 1-pass coalesced float4 path for branching DFS speculative trees (T <= 16, <= 4 branch points, d_state == 128):
+    // 8 KiB LDS -> 7 WGs/WGP (2.3x occupancy!), register-direct sv on linear edges (0 LDS ops on 7/8 tokens)!
+    if (vec4_align_ok && (s_num_branch_slots <= 4u)) {
+        const float  D_h      = D_f32[h];
+        auto*        s4p      = reinterpret_cast<float4*>(ssm_state_f32 + state_row_off);
+        const float4 s_anchor = s4p[lane];
+        float4       sv       = s_anchor;
+        for (uint32_t t = 0u; t < T; ++t) {
+            const int32_t par    = s_parents[t];
+            float4        s_prev = sv;
+            if (par < 0) {
+                s_prev = s_anchor;
+            } else if (par != static_cast<int32_t>(t) - 1) {
+                s_prev = s_tree.vec4[wave_id][s_branch_slot[par]][lane];
+            }
+            const size_t c_row = static_cast<size_t>(t) * conv_dim;
+            const float  x_t   = conv_out_f32[c_row + hp];
+            const float  dx_t  = s_dt[t] * x_t;
+            const float  dA_t  = s_dA[t];
+            const float4 bv    = reinterpret_cast<const float4*>(conv_out_f32 + c_row + b_col_base)[lane];
+            const float4 cv    = reinterpret_cast<const float4*>(conv_out_f32 + c_row + c_col_base)[lane];
+            sv.x = fmaf(dA_t, s_prev.x, dx_t * bv.x);
+            sv.y = fmaf(dA_t, s_prev.y, dx_t * bv.y);
+            sv.z = fmaf(dA_t, s_prev.z, dx_t * bv.z);
+            sv.w = fmaf(dA_t, s_prev.w, dx_t * bv.w);
+            const int8_t bslot = s_branch_slot[t];
+            if (bslot >= 0) {
+                s_tree.vec4[wave_id][bslot][lane] = sv;
+            }
+            const float acc = fmaf(
+                sv.x, cv.x,
+                fmaf(sv.y, cv.y,
+                     fmaf(sv.z, cv.z, sv.w * cv.w)));
+            const float y_tot = wave32_sum(acc);
+            if (lane == 0u) {
+                y_pre_norm_f32[static_cast<size_t>(t) * d_inner + hp] = fmaf(D_h, x_t, y_tot);
+            }
+        }
+        if (update_state != 0u) {
+            s4p[lane] = sv;
+        }
+        return;
+    }
 
     for (uint32_t n_base = 0u; n_base < d_state; n_base += 32u) {
         const uint32_t n        = n_base + lane;
@@ -482,13 +629,13 @@ void k_mamba2_ssm_scan_tree(
 
         for (uint32_t t = 0u; t < T; ++t) {
             const int32_t par    = s_parents[t];
-            const float   s_prev = (par < 0) ? s_anchor : s_tree[wave_id][par][lane];
+            const float   s_prev = (par < 0) ? s_anchor : s_tree.scalar[wave_id][par][lane];
             const size_t  c_row  = static_cast<size_t>(t) * conv_dim;
             const float   x_t    = conv_out_f32[c_row + hp];
             const float   b_tn   = valid ? conv_out_f32[c_row + b_col_base + n] : 0.0f;
             const float   c_tn   = valid ? conv_out_f32[c_row + c_col_base + n] : 0.0f;
             const float   s_cur  = fmaf(s_dA[t], s_prev, (s_dt[t] * b_tn) * x_t);
-            s_tree[wave_id][t][lane] = s_cur;
+            s_tree.scalar[wave_id][t][lane] = s_cur;
             const float contrib = wave32_sum(valid ? (s_cur * c_tn) : 0.0f);
             if (lane == 0u) {
                 s_y[wave_id][t] += contrib;
@@ -496,7 +643,7 @@ void k_mamba2_ssm_scan_tree(
         }
 
         if (update_state != 0u && valid) {
-            ssm_state_f32[state_row_off + n] = s_tree[wave_id][T - 1u][lane];
+            ssm_state_f32[state_row_off + n] = s_tree.scalar[wave_id][T - 1u][lane];
         }
     }
 
@@ -710,12 +857,11 @@ void k_mamba2_ssm_scan_commit_tail(
     uint32_t n_heads,
     uint32_t head_dim,
     uint32_t d_state,
-    uint32_t n_groups,
+    uint32_t heads_per_group,
     uint32_t d_inner,
     uint32_t conv_dim) {
-    const uint32_t p_blocks = (head_dim + kM2Waves4 - 1u) / kM2Waves4;
-    const uint32_t h        = blockIdx.x / p_blocks;
-    const uint32_t p_base   = (blockIdx.x % p_blocks) * kM2Waves4;
+    const uint32_t p_base = blockIdx.x * kM2Waves4;
+    const uint32_t h      = blockIdx.y;
     if (h >= n_heads) {
         return;
     }
@@ -741,11 +887,35 @@ void k_mamba2_ssm_scan_commit_tail(
         return;
     }
 
-    const uint32_t heads_per_group = n_heads / n_groups;
-    const uint32_t g               = h / heads_per_group;
-    const uint32_t hp              = h * head_dim + p;
-    const size_t   state_row_off   = static_cast<size_t>(hp) * d_state;
-    const size_t   b_col_base      = static_cast<size_t>(d_inner) + static_cast<size_t>(g) * d_state;
+    uint32_t g = 0u;
+    for (uint32_t acc = heads_per_group; acc <= h; acc += heads_per_group) {
+        ++g;
+    }
+    const uint32_t hp            = h * head_dim + p;
+    const size_t   state_row_off = static_cast<size_t>(hp) * d_state;
+    const size_t   b_col_base    = static_cast<size_t>(d_inner) + static_cast<size_t>(g) * d_state;
+    const bool     vec4_ok       =
+        (d_state == 128u) && ((d_inner & 3u) == 0u) && ((conv_dim & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(ssm_state_f32) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(conv_out_f32) & 15u) == 0u);
+
+    if (vec4_ok) {
+        auto*  s4p = reinterpret_cast<float4*>(ssm_state_f32 + state_row_off);
+        float4 sv  = s4p[lane];
+        for (uint32_t j = 0u; j < n_accepted; ++j) {
+            const size_t c_row = static_cast<size_t>(j) * conv_dim;
+            const float  x_j   = conv_out_f32[c_row + hp];
+            const float  dx_j  = s_dt[j] * x_j;
+            const float  dA_j  = s_dA[j];
+            const float4 bv    = reinterpret_cast<const float4*>(conv_out_f32 + c_row + b_col_base)[lane];
+            sv.x = fmaf(dA_j, sv.x, dx_j * bv.x);
+            sv.y = fmaf(dA_j, sv.y, dx_j * bv.y);
+            sv.z = fmaf(dA_j, sv.z, dx_j * bv.z);
+            sv.w = fmaf(dA_j, sv.w, dx_j * bv.w);
+        }
+        s4p[lane] = sv;
+        return;
+    }
 
     for (uint32_t n = lane; n < d_state; n += 32u) {
         float s = ssm_state_f32[state_row_off + n];
@@ -756,6 +926,159 @@ void k_mamba2_ssm_scan_commit_tail(
             s = fmaf(s_dA[j], s, (s_dt[j] * b_jn) * x_j);
         }
         ssm_state_f32[state_row_off + n] = s;
+    }
+}
+
+// Batched all-layer K-tail speculative commit replay (46 launches -> 2 launches, 0 extra VRAM!).
+__global__ __launch_bounds__(kM2Threads256)
+void k_mamba2_conv1d_commit_tail_batched(
+    const Mamba2CommitTailLayerDesc* __restrict__ layers_dev,
+    const int32_t* __restrict__ accepted_slots_dev,
+    float* __restrict__ conv_out_base_f32,
+    uint64_t layer_conv_out_stride_floats,
+    uint64_t state_seq_stride_floats,
+    uint32_t seq_id,
+    uint32_t n_layers,
+    uint32_t n_accepted,
+    uint32_t conv_dim,
+    uint32_t d_conv) {
+    __shared__ int32_t s_slots[kMamba2MaxSpecNodes];
+    if (threadIdx.x < n_accepted) {
+        s_slots[threadIdx.x] = accepted_slots_dev[threadIdx.x];
+    }
+    __syncthreads();
+
+    const uint32_t c = blockIdx.x * kM2Threads256 + threadIdx.x;
+    const uint32_t l = blockIdx.y;
+    if (c >= conv_dim || l >= n_layers) {
+        return;
+    }
+
+    const Mamba2CommitTailLayerDesc desc = layers_dev[l];
+    float* conv_state = desc.conv_state_base_f32 + static_cast<uint64_t>(seq_id) * state_seq_stride_floats;
+    float* conv_out   = conv_out_base_f32 + static_cast<uint64_t>(l) * layer_conv_out_stride_floats;
+
+    const uint32_t conv_hist = d_conv - 1u;
+    const size_t   w_off     = static_cast<size_t>(c) * d_conv;
+    const float    bias      = (desc.conv_bias_f32 != nullptr) ? desc.conv_bias_f32[c] : 0.0f;
+
+    for (uint32_t j = 0u; j < n_accepted; ++j) {
+        float acc = bias;
+        for (int32_t k = static_cast<int32_t>(d_conv) - 1; k >= 0; --k) {
+            const uint32_t lag = (d_conv - 1u) - static_cast<uint32_t>(k);
+            float xk = 0.0f;
+            if (lag <= j) {
+                const uint32_t slot = static_cast<uint32_t>(s_slots[j - lag]);
+                xk = kv_u16_f16_to_f32(desc.spec_tail_conv_f16[static_cast<size_t>(slot) * conv_dim + c]);
+            } else {
+                const uint32_t s_idx = conv_hist - (lag - j);
+                xk = conv_state[static_cast<size_t>(s_idx) * conv_dim + c];
+            }
+            acc = fmaf(desc.conv_w_f32[w_off + static_cast<uint32_t>(k)], xk, acc);
+        }
+        conv_out[static_cast<size_t>(j) * conv_dim + c] = m2_silu_f32(acc);
+    }
+
+    for (uint32_t k = 0u; k < conv_hist; ++k) {
+        const int32_t pos = static_cast<int32_t>(n_accepted) - static_cast<int32_t>(conv_hist) +
+                            static_cast<int32_t>(k);
+        float v = 0.0f;
+        if (pos >= 0) {
+            const uint32_t slot = static_cast<uint32_t>(s_slots[pos]);
+            v = kv_u16_f16_to_f32(desc.spec_tail_conv_f16[static_cast<size_t>(slot) * conv_dim + c]);
+        } else {
+            v = conv_state[static_cast<size_t>(k + n_accepted) * conv_dim + c];
+        }
+        conv_state[static_cast<size_t>(k) * conv_dim + c] = v;
+    }
+}
+
+__global__ __launch_bounds__(kM2Threads128)
+void k_mamba2_ssm_scan_commit_tail_batched(
+    const Mamba2CommitTailLayerDesc* __restrict__ layers_dev,
+    const int32_t* __restrict__ accepted_slots_dev,
+    const float* __restrict__ conv_out_base_f32,
+    uint64_t layer_conv_out_stride_floats,
+    uint64_t state_seq_stride_floats,
+    uint32_t seq_id,
+    uint32_t n_layers,
+    uint32_t n_accepted,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    uint32_t d_state,
+    uint32_t heads_per_group,
+    uint32_t d_inner,
+    uint32_t conv_dim) {
+    const uint32_t p_base = blockIdx.x * kM2Waves4;
+    const uint32_t h      = blockIdx.y;
+    const uint32_t l      = blockIdx.z;
+    if (h >= n_heads || l >= n_layers) {
+        return;
+    }
+
+    const Mamba2CommitTailLayerDesc desc = layers_dev[l];
+    const uint32_t wave_id = threadIdx.x >> 5u;
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t p       = p_base + wave_id;
+
+    __shared__ float s_dt[kMamba2MaxSpecNodes];
+    __shared__ float s_dA[kMamba2MaxSpecNodes];
+
+    if (threadIdx.x < n_accepted) {
+        const uint32_t slot   = static_cast<uint32_t>(accepted_slots_dev[threadIdx.x]);
+        const float    dt_raw = kv_u16_f16_to_f32(desc.spec_tail_dt_f16[static_cast<size_t>(slot) * n_heads + h]);
+        const float    dt_b   = (desc.dt_bias_f32 != nullptr) ? desc.dt_bias_f32[h] : 0.0f;
+        const float    dt_v   = m2_softplus_f32(dt_raw + dt_b);
+        s_dt[threadIdx.x]     = dt_v;
+        s_dA[threadIdx.x]     = m2_safe_exp_f32(dt_v * desc.A_f32[h]);
+    }
+    __syncthreads();
+
+    if (p >= head_dim) {
+        return;
+    }
+
+    uint32_t g = 0u;
+    for (uint32_t acc = heads_per_group; acc <= h; acc += heads_per_group) {
+        ++g;
+    }
+    float*       ssm_state = desc.ssm_state_base_f32 + static_cast<uint64_t>(seq_id) * state_seq_stride_floats;
+    const float* conv_out  = conv_out_base_f32 + static_cast<uint64_t>(l) * layer_conv_out_stride_floats;
+    const uint32_t hp            = h * head_dim + p;
+    const size_t   state_row_off = static_cast<size_t>(hp) * d_state;
+    const size_t   b_col_base    = static_cast<size_t>(d_inner) + static_cast<size_t>(g) * d_state;
+    const bool     vec4_ok       =
+        (d_state == 128u) && ((d_inner & 3u) == 0u) && ((conv_dim & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(ssm_state) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(conv_out) & 15u) == 0u);
+
+    if (vec4_ok) {
+        auto*  s4p = reinterpret_cast<float4*>(ssm_state + state_row_off);
+        float4 sv  = s4p[lane];
+        for (uint32_t j = 0u; j < n_accepted; ++j) {
+            const size_t c_row = static_cast<size_t>(j) * conv_dim;
+            const float  x_j   = conv_out[c_row + hp];
+            const float  dx_j  = s_dt[j] * x_j;
+            const float  dA_j  = s_dA[j];
+            const float4 bv    = reinterpret_cast<const float4*>(conv_out + c_row + b_col_base)[lane];
+            sv.x = fmaf(dA_j, sv.x, dx_j * bv.x);
+            sv.y = fmaf(dA_j, sv.y, dx_j * bv.y);
+            sv.z = fmaf(dA_j, sv.z, dx_j * bv.z);
+            sv.w = fmaf(dA_j, sv.w, dx_j * bv.w);
+        }
+        s4p[lane] = sv;
+        return;
+    }
+
+    for (uint32_t n = lane; n < d_state; n += 32u) {
+        float s = ssm_state[state_row_off + n];
+        for (uint32_t j = 0u; j < n_accepted; ++j) {
+            const size_t c_row = static_cast<size_t>(j) * conv_dim;
+            const float  x_j   = conv_out[c_row + hp];
+            const float  b_jn  = conv_out[c_row + b_col_base + n];
+            s = fmaf(s_dA[j], s, (s_dt[j] * b_jn) * x_j);
+        }
+        ssm_state[state_row_off + n] = s;
     }
 }
 
@@ -871,13 +1194,12 @@ void k_mamba2_ssd_chunk_state(
     uint32_t n_heads,
     uint32_t head_dim,
     uint32_t d_state,
-    uint32_t n_groups,
+    uint32_t heads_per_group,
     uint32_t d_inner,
     uint32_t conv_dim) {
-    const uint32_t p_blocks  = (head_dim + kM2Waves8 - 1u) / kM2Waves8;
-    const uint32_t h         = blockIdx.x / p_blocks;
-    const uint32_t p_base    = (blockIdx.x % p_blocks) * kM2Waves8;
+    const uint32_t p_base    = blockIdx.x * kM2Waves8;
     const uint32_t chunk_idx = blockIdx.y;
+    const uint32_t h         = blockIdx.z;
     const uint32_t t0        = chunk_idx * kMamba2SsdChunkSize;
     if (h >= n_heads || t0 >= slab_T) {
         return;
@@ -890,7 +1212,7 @@ void k_mamba2_ssd_chunk_state(
     __shared__ float s_a[kMamba2SsdChunkSize];
     __shared__ float s_decay_dt[kMamba2SsdChunkSize];
     __shared__ float s_x[kM2Waves8][kMamba2SsdChunkSize + 1u]; // +1 avoids bank conflicts
-    __shared__ float s_b[16u][33u];
+    __shared__ float s_b[16u][129u]; // Full 128-wide B tile -> 4x fewer barriers at d_state=128
 
     if (tid < L) {
         const uint32_t t = t0 + tid;
@@ -919,12 +1241,79 @@ void k_mamba2_ssd_chunk_state(
     }
     __syncthreads();
 
-    const uint32_t heads_per_group = n_heads / n_groups;
-    const uint32_t g               = h / heads_per_group;
+    // Scalar subtraction loop avoids LLVM gfx1100 integer-division v_rcp_f32 -> v_dual_mul_f32 TRANS hazard
+    uint32_t g = 0u;
+    for (uint32_t acc = heads_per_group; acc <= h; acc += heads_per_group) {
+        ++g;
+    }
     const size_t   b_col_base      = static_cast<size_t>(d_inner) + static_cast<size_t>(g) * d_state;
     const size_t   chunk_stride    = static_cast<size_t>(n_heads) * head_dim * d_state;
     const size_t   out_row_base    = static_cast<size_t>(chunk_idx) * chunk_stride +
                                      static_cast<size_t>(h * head_dim + p_my) * d_state;
+
+    if (d_state == 128u) {
+        const bool vec4_ok = ((conv_dim & 3u) == 0u) && ((b_col_base & 3u) == 0u);
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+        for (uint32_t s_base = 0u; s_base < L; s_base += 16u) {
+            const uint32_t s_len = min(16u, L - s_base);
+            if (vec4_ok) {
+                for (uint32_t idx4 = tid; idx4 < 16u * 32u; idx4 += kM2Threads256) {
+                    const uint32_t ls  = idx4 >> 5u;
+                    const uint32_t ln4 = idx4 & 31u;
+                    const uint32_t ln  = ln4 << 2u;
+                    if (ls < s_len) {
+                        const uint32_t s_idx = s_base + ls;
+                        const float    dec   = s_decay_dt[s_idx];
+                        const float4   bv    = *reinterpret_cast<const float4*>(
+                            conv_out_f32 + static_cast<size_t>(t0 + s_idx) * conv_dim + b_col_base + ln);
+                        s_b[ls][ln + 0u] = bv.x * dec;
+                        s_b[ls][ln + 1u] = bv.y * dec;
+                        s_b[ls][ln + 2u] = bv.z * dec;
+                        s_b[ls][ln + 3u] = bv.w * dec;
+                    } else {
+                        s_b[ls][ln + 0u] = 0.0f;
+                        s_b[ls][ln + 1u] = 0.0f;
+                        s_b[ls][ln + 2u] = 0.0f;
+                        s_b[ls][ln + 3u] = 0.0f;
+                    }
+                }
+            } else {
+                for (uint32_t idx = tid; idx < 16u * 128u; idx += kM2Threads256) {
+                    const uint32_t ls = idx >> 7u;
+                    const uint32_t ln = idx & 127u;
+                    float bv = 0.0f;
+                    if (ls < s_len) {
+                        const uint32_t s_idx = s_base + ls;
+                        bv = conv_out_f32[static_cast<size_t>(t0 + s_idx) * conv_dim + b_col_base + ln] *
+                             s_decay_dt[s_idx];
+                    }
+                    s_b[ls][ln] = bv;
+                }
+            }
+            __syncthreads();
+
+            if (p_my < head_dim) {
+                for (uint32_t ls = 0u; ls < s_len; ++ls) {
+                    const float xv = s_x[wave_id][s_base + ls];
+                    acc0 = fmaf(xv, s_b[ls][lane],       acc0);
+                    acc1 = fmaf(xv, s_b[ls][lane + 32u], acc1);
+                    acc2 = fmaf(xv, s_b[ls][lane + 64u], acc2);
+                    acc3 = fmaf(xv, s_b[ls][lane + 96u], acc3);
+                }
+            }
+            __syncthreads();
+        }
+        if (p_my < head_dim) {
+            chunk_states_f32[out_row_base + lane]       = acc0;
+            chunk_states_f32[out_row_base + lane + 32u] = acc1;
+            chunk_states_f32[out_row_base + lane + 64u] = acc2;
+            chunk_states_f32[out_row_base + lane + 96u] = acc3;
+        }
+        return;
+    }
 
     for (uint32_t n_base = 0u; n_base < d_state; n_base += 32u) {
         const uint32_t n   = n_base + lane;
@@ -1038,6 +1427,7 @@ void k_mamba2_ssd_chunk_output(
     uint32_t head_dim,
     uint32_t d_state,
     uint32_t n_groups,
+    uint32_t heads_per_group,
     uint32_t d_inner,
     uint32_t conv_dim) {
     const uint32_t h         = blockIdx.x;
@@ -1051,8 +1441,11 @@ void k_mamba2_ssd_chunk_output(
     const uint32_t wave_id = tid >> 5u;
     const uint32_t lane    = tid & 31u;
 
-    const uint32_t heads_per_group = n_heads / n_groups;
-    const uint32_t g               = h / heads_per_group;
+    // Scalar subtraction loop avoids LLVM gfx1100 integer-division v_rcp_f32 -> v_dual_mul_f32 TRANS hazard
+    uint32_t g = 0u;
+    for (uint32_t acc = heads_per_group; acc <= h; acc += heads_per_group) {
+        ++g;
+    }
     const size_t   b_col_base      = static_cast<size_t>(d_inner) + static_cast<size_t>(g) * d_state;
     const size_t   c_col_base      = b_col_base + static_cast<size_t>(n_groups) * d_state;
     const size_t   chunk_stride    = static_cast<size_t>(n_heads) * head_dim * d_state;
@@ -1062,9 +1455,9 @@ void k_mamba2_ssd_chunk_output(
     const float    D_h             = D_f32[h];
 
     // Total LDS = 16640 + 4352 + 4352 + 768 = 26112 B (25.5 KiB)
-    __shared__ float s_M[kMamba2SsdChunkSize][kMamba2SsdChunkSize + 1u]; // Also aliased as s_Y[64][33] in Phase C
+    __shared__ float s_M[kMamba2SsdChunkSize][kMamba2SsdChunkSize + 1u];
     __shared__ float s_C[kMamba2SsdChunkSize][17u];
-    __shared__ float s_B[kMamba2SsdChunkSize][17u]; // Also aliased as s_X_lo/s_H in Phases B/C
+    __shared__ float s_B[kMamba2SsdChunkSize][17u]; // Aliased as s_X_hi / s_H in fused Phase B+C
     __shared__ float s_a[kMamba2SsdChunkSize];
     __shared__ float s_dt[kMamba2SsdChunkSize];
     __shared__ float s_prefix_decay[kMamba2SsdChunkSize];
@@ -1073,15 +1466,6 @@ void k_mamba2_ssd_chunk_output(
         const uint32_t t = t0 + tid;
         s_a[tid]         = a_f32[static_cast<size_t>(t) * n_heads + h];
         s_dt[tid]        = dt_f32[static_cast<size_t>(t) * n_heads + h];
-    }
-    // Zero-init s_M lower triangle
-    for (uint32_t l = wave_id; l < L; l += kM2Waves8) {
-        if (lane < L) {
-            s_M[l][lane] = 0.0f;
-        }
-        if (lane + 32u < L) {
-            s_M[l][lane + 32u] = 0.0f;
-        }
     }
     __syncthreads();
 
@@ -1094,44 +1478,110 @@ void k_mamba2_ssd_chunk_output(
         }
     }
 
-    // Phase A: Accumulate CB[l, s] = sum_n C[l, n] * B[s, n] for 0 <= s <= l < L
+    const bool vec4_bc = ((conv_dim & 3u) == 0u) && ((d_state & 3u) == 0u) &&
+                         ((b_col_base & 3u) == 0u) && ((c_col_base & 3u) == 0u);
+
+    // Phase A: Register-blocked CB[l, s] = sum_n C[l, n] * B[s, n] for 0 <= s <= l < L.
+    // Each wave handles 8 interleaved rows l_k = wave_id + k*8 (k = 0..7) in 12 scalar VGPRs:
+    //   m0_0..m0_7 for s0 = lane (0..31), and m1_4..m1_7 for s1 = lane + 32 (only l >= 32 can have s1 <= l!).
+    // Zero LDS read-modify-write of s_M inside the d_state loop, 8x LDS reuse of s_B, 0 B spill!
+    const uint32_t l0 = wave_id +  0u;
+    const uint32_t l1 = wave_id +  8u;
+    const uint32_t l2 = wave_id + 16u;
+    const uint32_t l3 = wave_id + 24u;
+    const uint32_t l4 = wave_id + 32u;
+    const uint32_t l5 = wave_id + 40u;
+    const uint32_t l6 = wave_id + 48u;
+    const uint32_t l7 = wave_id + 56u;
+    const uint32_t s1 = lane + 32u;
+
+    float m0_0 = 0.0f, m0_1 = 0.0f, m0_2 = 0.0f, m0_3 = 0.0f;
+    float m0_4 = 0.0f, m0_5 = 0.0f, m0_6 = 0.0f, m0_7 = 0.0f;
+    float m1_4 = 0.0f, m1_5 = 0.0f, m1_6 = 0.0f, m1_7 = 0.0f;
+
     for (uint32_t n_base = 0u; n_base < d_state; n_base += 16u) {
         const uint32_t n_len = min(16u, d_state - n_base);
-        for (uint32_t idx = tid; idx < L * 16u; idx += kM2Threads256) {
-            const uint32_t row = idx >> 4u;
-            const uint32_t k   = idx & 15u;
-            if (k < n_len) {
-                const size_t c_row = static_cast<size_t>(t0 + row) * conv_dim;
-                s_C[row][k]        = conv_out_f32[c_row + c_col_base + n_base + k];
-                s_B[row][k]        = conv_out_f32[c_row + b_col_base + n_base + k];
-            } else {
-                s_C[row][k] = 0.0f;
-                s_B[row][k] = 0.0f;
+        if (vec4_bc && n_len == 16u) {
+            for (uint32_t idx4 = tid; idx4 < L * 4u; idx4 += kM2Threads256) {
+                const uint32_t row = idx4 >> 2u;
+                const uint32_t k4  = (idx4 & 3u) << 2u;
+                const size_t   c_row = static_cast<size_t>(t0 + row) * conv_dim;
+                const float4   cv    = *reinterpret_cast<const float4*>(conv_out_f32 + c_row + c_col_base + n_base + k4);
+                const float4   bv    = *reinterpret_cast<const float4*>(conv_out_f32 + c_row + b_col_base + n_base + k4);
+                s_C[row][k4 + 0u] = cv.x; s_C[row][k4 + 1u] = cv.y; s_C[row][k4 + 2u] = cv.z; s_C[row][k4 + 3u] = cv.w;
+                s_B[row][k4 + 0u] = bv.x; s_B[row][k4 + 1u] = bv.y; s_B[row][k4 + 2u] = bv.z; s_B[row][k4 + 3u] = bv.w;
+            }
+        } else {
+            for (uint32_t idx = tid; idx < L * 16u; idx += kM2Threads256) {
+                const uint32_t row = idx >> 4u;
+                const uint32_t k   = idx & 15u;
+                if (k < n_len) {
+                    const size_t c_row = static_cast<size_t>(t0 + row) * conv_dim;
+                    s_C[row][k]        = conv_out_f32[c_row + c_col_base + n_base + k];
+                    s_B[row][k]        = conv_out_f32[c_row + b_col_base + n_base + k];
+                } else {
+                    s_C[row][k] = 0.0f;
+                    s_B[row][k] = 0.0f;
+                }
             }
         }
         __syncthreads();
 
-        for (uint32_t l = wave_id; l < L; l += kM2Waves8) {
-            if (lane <= l) {
-                float dot0 = 0.0f;
-                #pragma unroll
-                for (uint32_t k = 0u; k < 16u; ++k) {
-                    dot0 = fmaf(s_C[l][k], s_B[lane][k], dot0);
+        if (lane < L) {
+            #pragma unroll
+            for (uint32_t k = 0u; k < 16u; ++k) {
+                const float b0 = s_B[lane][k];
+                if (l0 < L && lane <= l0) m0_0 = fmaf(s_C[l0][k], b0, m0_0);
+                if (l1 < L && lane <= l1) m0_1 = fmaf(s_C[l1][k], b0, m0_1);
+                if (l2 < L && lane <= l2) m0_2 = fmaf(s_C[l2][k], b0, m0_2);
+                if (l3 < L && lane <= l3) m0_3 = fmaf(s_C[l3][k], b0, m0_3);
+                if (l4 < L) {
+                    const float c4 = s_C[l4][k];
+                    m0_4 = fmaf(c4, b0, m0_4);
+                    if (s1 <= l4) m1_4 = fmaf(c4, s_B[s1][k], m1_4);
                 }
-                s_M[l][lane] += dot0;
-            }
-            const uint32_t s1 = lane + 32u;
-            if (s1 <= l) {
-                float dot1 = 0.0f;
-                #pragma unroll
-                for (uint32_t k = 0u; k < 16u; ++k) {
-                    dot1 = fmaf(s_C[l][k], s_B[s1][k], dot1);
+                if (l5 < L) {
+                    const float c5 = s_C[l5][k];
+                    m0_5 = fmaf(c5, b0, m0_5);
+                    if (s1 <= l5) m1_5 = fmaf(c5, s_B[s1][k], m1_5);
                 }
-                s_M[l][s1] += dot1;
+                if (l6 < L) {
+                    const float c6 = s_C[l6][k];
+                    m0_6 = fmaf(c6, b0, m0_6);
+                    if (s1 <= l6) m1_6 = fmaf(c6, s_B[s1][k], m1_6);
+                }
+                if (l7 < L) {
+                    const float c7 = s_C[l7][k];
+                    m0_7 = fmaf(c7, b0, m0_7);
+                    if (s1 <= l7) m1_7 = fmaf(c7, s_B[s1][k], m1_7);
+                }
             }
         }
         __syncthreads();
     }
+
+    // Store lower triangle into s_M ONCE
+    if (l0 < L && lane <= l0) s_M[l0][lane] = m0_0;
+    if (l1 < L && lane <= l1) s_M[l1][lane] = m0_1;
+    if (l2 < L && lane <= l2) s_M[l2][lane] = m0_2;
+    if (l3 < L && lane <= l3) s_M[l3][lane] = m0_3;
+    if (l4 < L) {
+        if (lane < L)  s_M[l4][lane] = m0_4;
+        if (s1 <= l4)  s_M[l4][s1]   = m1_4;
+    }
+    if (l5 < L) {
+        if (lane < L)  s_M[l5][lane] = m0_5;
+        if (s1 <= l5)  s_M[l5][s1]   = m1_5;
+    }
+    if (l6 < L) {
+        if (lane < L)  s_M[l6][lane] = m0_6;
+        if (s1 <= l6)  s_M[l6][s1]   = m1_6;
+    }
+    if (l7 < L) {
+        if (lane < L)  s_M[l7][lane] = m0_7;
+        if (s1 <= l7)  s_M[l7][s1]   = m1_7;
+    }
+    __syncthreads();
 
     // Apply causal subtraction-free segsum decay L_mat[l, s] * dt[s] in parallel (1 thread per row l!)
     if (tid < L) {
@@ -1145,95 +1595,148 @@ void k_mamba2_ssd_chunk_output(
     }
     __syncthreads();
 
-    // Phase B: Intra-chunk output y_intra[l, p] = sum_{s=0..l} s_M[l][s] * x[s, p] + D_h * x[l, p]
-    // Reuse s_C (cols 0..15) and s_B (cols 16..31) to hold a 64 x 32 tile of x[s, p_base..p_base+31]!
+    // Fused Phase B (intra-chunk) + Phase C (inter-chunk) in registers per p_base tile!
+    // Keeps s_M read-only, accumulates y_intra[0..7] and y_inter[0..7] in VGPRs ->
+    // ZERO global read-back of y_pre_norm_f32, 8x LDS reuse of x and H_in, 0 B spill!
+    const bool vec4_x = ((conv_dim & 3u) == 0u) && ((head_dim & 3u) == 0u);
+    const bool vec4_h = ((d_state & 3u) == 0u);
     for (uint32_t p_base = 0u; p_base < head_dim; p_base += 32u) {
-        for (uint32_t idx = tid; idx < L * 32u; idx += kM2Threads256) {
-            const uint32_t row = idx >> 5u;
-            const uint32_t dp  = idx & 31u;
-            const uint32_t p   = p_base + dp;
-            const float    xv  = (p < head_dim)
-                                     ? conv_out_f32[static_cast<size_t>(t0 + row) * conv_dim + h * head_dim + p]
-                                     : 0.0f;
-            if (dp < 16u) {
-                s_C[row][dp] = xv;
-            } else {
-                s_B[row][dp - 16u] = xv;
-            }
-        }
-        __syncthreads();
-
-        const uint32_t p = p_base + lane;
-        if (p < head_dim) {
-            for (uint32_t l = wave_id; l < L; l += kM2Waves8) {
-                const float x_l = (lane < 16u) ? s_C[l][lane] : s_B[l][lane - 16u];
-                float acc       = D_h * x_l;
-                if (lane < 16u) {
-                    for (uint32_t s = 0u; s <= l; ++s) {
-                        acc = fmaf(s_M[l][s], s_C[s][lane], acc);
-                    }
+        // Load x[0..L-1, p_base..p_base+31] into s_C (cols 0..15) and s_B (cols 16..31)
+        if (vec4_x && (p_base + 32u <= head_dim)) {
+            for (uint32_t idx4 = tid; idx4 < L * 8u; idx4 += kM2Threads256) {
+                const uint32_t row = idx4 >> 3u;
+                const uint32_t dp  = (idx4 & 7u) << 2u;
+                const float4   xv  = *reinterpret_cast<const float4*>(
+                    conv_out_f32 + static_cast<size_t>(t0 + row) * conv_dim + h * head_dim + p_base + dp);
+                if (dp < 16u) {
+                    s_C[row][dp + 0u] = xv.x; s_C[row][dp + 1u] = xv.y; s_C[row][dp + 2u] = xv.z; s_C[row][dp + 3u] = xv.w;
                 } else {
-                    const uint32_t lp = lane - 16u;
-                    for (uint32_t s = 0u; s <= l; ++s) {
-                        acc = fmaf(s_M[l][s], s_B[s][lp], acc);
-                    }
+                    const uint32_t lp = dp - 16u;
+                    s_B[row][lp + 0u] = xv.x; s_B[row][lp + 1u] = xv.y; s_B[row][lp + 2u] = xv.z; s_B[row][lp + 3u] = xv.w;
                 }
-                y_pre_norm_f32[static_cast<size_t>(t0 + l) * d_inner + h * head_dim + p] = acc;
+            }
+        } else {
+            for (uint32_t idx = tid; idx < L * 32u; idx += kM2Threads256) {
+                const uint32_t row = idx >> 5u;
+                const uint32_t dp  = idx & 31u;
+                const uint32_t p   = p_base + dp;
+                const float    xv  = (p < head_dim)
+                                         ? conv_out_f32[static_cast<size_t>(t0 + row) * conv_dim + h * head_dim + p]
+                                         : 0.0f;
+                if (dp < 16u) {
+                    s_C[row][dp] = xv;
+                } else {
+                    s_B[row][dp - 16u] = xv;
+                }
             }
         }
         __syncthreads();
-    }
 
-    // Phase C: Inter-chunk contribution y_inter[l, p] = decay_from_start[l] * sum_n H_in[c, h, p, n] * C[l, n]
-    // s_M is now dead -> reuse s_M[l][lane] as accumulator s_Y[l][lane] (64 x 32)!
-    // Reuse s_C[64][17] for C_tile and s_B[0..31][17] for H_tile!
-    for (uint32_t p_base = 0u; p_base < head_dim; p_base += 32u) {
-        for (uint32_t l = wave_id; l < L; l += kM2Waves8) {
-            s_M[l][lane] = 0.0f;
+        const uint32_t p       = p_base + lane;
+        const bool     p_valid = (p < head_dim);
+        float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
+        float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
+        if (p_valid) {
+            auto load_x = [&](uint32_t row) __attribute__((always_inline)) -> float {
+                return (lane < 16u) ? s_C[row][lane] : s_B[row][lane - 16u];
+            };
+            if (l0 < L) y0 = D_h * load_x(l0);
+            if (l1 < L) y1 = D_h * load_x(l1);
+            if (l2 < L) y2 = D_h * load_x(l2);
+            if (l3 < L) y3 = D_h * load_x(l3);
+            if (l4 < L) y4 = D_h * load_x(l4);
+            if (l5 < L) y5 = D_h * load_x(l5);
+            if (l6 < L) y6 = D_h * load_x(l6);
+            if (l7 < L) y7 = D_h * load_x(l7);
+            for (uint32_t s = 0u; s < L; ++s) {
+                const float xs = load_x(s);
+                if (l0 < L && s <= l0) y0 = fmaf(s_M[l0][s], xs, y0);
+                if (l1 < L && s <= l1) y1 = fmaf(s_M[l1][s], xs, y1);
+                if (l2 < L && s <= l2) y2 = fmaf(s_M[l2][s], xs, y2);
+                if (l3 < L && s <= l3) y3 = fmaf(s_M[l3][s], xs, y3);
+                if (l4 < L && s <= l4) y4 = fmaf(s_M[l4][s], xs, y4);
+                if (l5 < L && s <= l5) y5 = fmaf(s_M[l5][s], xs, y5);
+                if (l6 < L && s <= l6) y6 = fmaf(s_M[l6][s], xs, y6);
+                if (l7 < L && s <= l7) y7 = fmaf(s_M[l7][s], xs, y7);
+            }
         }
         __syncthreads();
 
+        // Phase C: Inter-chunk contribution accumulated directly into z0..z7 VGPRs!
+        float z0 = 0.0f, z1 = 0.0f, z2 = 0.0f, z3 = 0.0f;
+        float z4 = 0.0f, z5 = 0.0f, z6 = 0.0f, z7 = 0.0f;
         for (uint32_t n_base = 0u; n_base < d_state; n_base += 16u) {
             const uint32_t n_len = min(16u, d_state - n_base);
-            // Load C_tile [L, 16] into s_C
-            for (uint32_t idx = tid; idx < L * 16u; idx += kM2Threads256) {
-                const uint32_t row = idx >> 4u;
-                const uint32_t k   = idx & 15u;
-                s_C[row][k] = (k < n_len)
-                                  ? conv_out_f32[static_cast<size_t>(t0 + row) * conv_dim +
-                                                 c_col_base + n_base + k]
-                                  : 0.0f;
+            if (vec4_bc && n_len == 16u) {
+                for (uint32_t idx4 = tid; idx4 < L * 4u; idx4 += kM2Threads256) {
+                    const uint32_t row = idx4 >> 2u;
+                    const uint32_t k4  = (idx4 & 3u) << 2u;
+                    const float4   cv  = *reinterpret_cast<const float4*>(
+                        conv_out_f32 + static_cast<size_t>(t0 + row) * conv_dim + c_col_base + n_base + k4);
+                    s_C[row][k4 + 0u] = cv.x; s_C[row][k4 + 1u] = cv.y; s_C[row][k4 + 2u] = cv.z; s_C[row][k4 + 3u] = cv.w;
+                }
+            } else {
+                for (uint32_t idx = tid; idx < L * 16u; idx += kM2Threads256) {
+                    const uint32_t row = idx >> 4u;
+                    const uint32_t k   = idx & 15u;
+                    s_C[row][k] = (k < n_len)
+                                      ? conv_out_f32[static_cast<size_t>(t0 + row) * conv_dim +
+                                                     c_col_base + n_base + k]
+                                      : 0.0f;
+                }
             }
-            // Load H_tile [32, 16] into s_B[0..31][0..15]
-            for (uint32_t idx = tid; idx < 32u * 16u; idx += kM2Threads256) {
-                const uint32_t dp = idx >> 4u;
-                const uint32_t k  = idx & 15u;
-                const uint32_t p  = p_base + dp;
-                s_B[dp][k] = (p < head_dim && k < n_len)
-                                 ? H_in_head[static_cast<size_t>(p) * d_state + n_base + k]
-                                 : 0.0f;
+            if (vec4_h && n_len == 16u) {
+                if (tid < 32u * 4u) {
+                    const uint32_t dp = tid >> 2u;
+                    const uint32_t k4 = (tid & 3u) << 2u;
+                    const uint32_t pp = p_base + dp;
+                    if (pp < head_dim) {
+                        const float4 hv = *reinterpret_cast<const float4*>(
+                            H_in_head + static_cast<size_t>(pp) * d_state + n_base + k4);
+                        s_B[dp][k4 + 0u] = hv.x; s_B[dp][k4 + 1u] = hv.y; s_B[dp][k4 + 2u] = hv.z; s_B[dp][k4 + 3u] = hv.w;
+                    } else {
+                        s_B[dp][k4 + 0u] = 0.0f; s_B[dp][k4 + 1u] = 0.0f; s_B[dp][k4 + 2u] = 0.0f; s_B[dp][k4 + 3u] = 0.0f;
+                    }
+                }
+            } else {
+                for (uint32_t idx = tid; idx < 32u * 16u; idx += kM2Threads256) {
+                    const uint32_t dp = idx >> 4u;
+                    const uint32_t k  = idx & 15u;
+                    const uint32_t pp = p_base + dp;
+                    s_B[dp][k] = (pp < head_dim && k < n_len)
+                                     ? H_in_head[static_cast<size_t>(pp) * d_state + n_base + k]
+                                     : 0.0f;
+                }
             }
             __syncthreads();
 
-            if ((p_base + lane) < head_dim) {
-                for (uint32_t l = wave_id; l < L; l += kM2Waves8) {
-                    float dot = 0.0f;
-                    #pragma unroll
-                    for (uint32_t k = 0u; k < 16u; ++k) {
-                        dot = fmaf(s_B[lane][k], s_C[l][k], dot);
-                    }
-                    s_M[l][lane] += dot;
+            if (p_valid) {
+                #pragma unroll
+                for (uint32_t k = 0u; k < 16u; ++k) {
+                    const float hb = s_B[lane][k];
+                    if (l0 < L) z0 = fmaf(hb, s_C[l0][k], z0);
+                    if (l1 < L) z1 = fmaf(hb, s_C[l1][k], z1);
+                    if (l2 < L) z2 = fmaf(hb, s_C[l2][k], z2);
+                    if (l3 < L) z3 = fmaf(hb, s_C[l3][k], z3);
+                    if (l4 < L) z4 = fmaf(hb, s_C[l4][k], z4);
+                    if (l5 < L) z5 = fmaf(hb, s_C[l5][k], z5);
+                    if (l6 < L) z6 = fmaf(hb, s_C[l6][k], z6);
+                    if (l7 < L) z7 = fmaf(hb, s_C[l7][k], z7);
                 }
             }
             __syncthreads();
         }
 
-        const uint32_t p = p_base + lane;
-        if (p < head_dim) {
-            for (uint32_t l = wave_id; l < L; l += kM2Waves8) {
-                const size_t y_idx = static_cast<size_t>(t0 + l) * d_inner + h * head_dim + p;
-                y_pre_norm_f32[y_idx] = fmaf(s_prefix_decay[l], s_M[l][lane], y_pre_norm_f32[y_idx]);
-            }
+        if (p_valid) {
+            const size_t col_off = static_cast<size_t>(h * head_dim + p);
+            if (l0 < L) y_pre_norm_f32[static_cast<size_t>(t0 + l0) * d_inner + col_off] = fmaf(s_prefix_decay[l0], z0, y0);
+            if (l1 < L) y_pre_norm_f32[static_cast<size_t>(t0 + l1) * d_inner + col_off] = fmaf(s_prefix_decay[l1], z1, y1);
+            if (l2 < L) y_pre_norm_f32[static_cast<size_t>(t0 + l2) * d_inner + col_off] = fmaf(s_prefix_decay[l2], z2, y2);
+            if (l3 < L) y_pre_norm_f32[static_cast<size_t>(t0 + l3) * d_inner + col_off] = fmaf(s_prefix_decay[l3], z3, y3);
+            if (l4 < L) y_pre_norm_f32[static_cast<size_t>(t0 + l4) * d_inner + col_off] = fmaf(s_prefix_decay[l4], z4, y4);
+            if (l5 < L) y_pre_norm_f32[static_cast<size_t>(t0 + l5) * d_inner + col_off] = fmaf(s_prefix_decay[l5], z5, y5);
+            if (l6 < L) y_pre_norm_f32[static_cast<size_t>(t0 + l6) * d_inner + col_off] = fmaf(s_prefix_decay[l6], z6, y6);
+            if (l7 < L) y_pre_norm_f32[static_cast<size_t>(t0 + l7) * d_inner + col_off] = fmaf(s_prefix_decay[l7], z7, y7);
         }
         __syncthreads();
     }
@@ -1354,9 +1857,9 @@ core::Status hip_launch_mamba2_decode_step(
     auto*       out_u16  = static_cast<uint16_t*>(params.y_norm_f16);
     const hipStream_t s  = stream.native_handle();
 
-    const uint32_t conv_grid_x = (conv_dim + kM2Threads256 - 1u) / kM2Threads256;
-    const uint32_t p_blocks    = (cfg.head_dim + kM2Waves4 - 1u) / kM2Waves4;
-    const uint32_t ssm_grid_x  = cfg.n_heads * p_blocks;
+    const uint32_t conv_grid_x     = (conv_dim + kM2Threads256 - 1u) / kM2Threads256;
+    const uint32_t p_blocks        = (cfg.head_dim + kM2Waves4 - 1u) / kM2Waves4;
+    const uint32_t heads_per_group = std::max<uint32_t>(1u, cfg.n_heads / std::max<uint32_t>(1u, cfg.n_groups));
 
     if (params.tree_parents_dev != nullptr) {
         hipLaunchKernelGGL(
@@ -1389,12 +1892,12 @@ core::Status hip_launch_mamba2_decode_step(
 
         hipLaunchKernelGGL(
             k_mamba2_ssm_scan_tree,
-            dim3(ssm_grid_x, 1u, 1u),
+            dim3(p_blocks, cfg.n_heads, 1u),
             dim3(kM2Threads128, 1u, 1u),
             0u, s,
             proj_u16, conv_out_f32, params.A_f32, params.D_f32, params.dt_bias_f32,
             params.tree_parents_dev, params.ssm_state_f32, y_pre_f32,
-            params.T, cfg.n_heads, cfg.head_dim, cfg.d_state, cfg.n_groups,
+            params.T, cfg.n_heads, cfg.head_dim, cfg.d_state, cfg.n_groups, heads_per_group,
             d_inner, conv_dim, proj_dim, params.update_state ? 1u : 0u);
         err = hipGetLastError();
         if (err != hipSuccess) {
@@ -1429,12 +1932,12 @@ core::Status hip_launch_mamba2_decode_step(
 
         hipLaunchKernelGGL(
             k_mamba2_ssm_scan_step,
-            dim3(ssm_grid_x, 1u, 1u),
+            dim3(p_blocks, cfg.n_heads, 1u),
             dim3(kM2Threads128, 1u, 1u),
             0u, s,
             proj_u16, conv_out_f32, params.A_f32, params.D_f32, params.dt_bias_f32,
             params.ssm_state_f32, y_pre_f32,
-            params.T, cfg.n_heads, cfg.head_dim, cfg.d_state, cfg.n_groups,
+            params.T, cfg.n_heads, cfg.head_dim, cfg.d_state, cfg.n_groups, heads_per_group,
             d_inner, conv_dim, proj_dim, params.update_state ? 1u : 0u);
         err = hipGetLastError();
         if (err != hipSuccess) {
@@ -1602,14 +2105,15 @@ core::Status hip_launch_mamba2_prefill_ssd(
             return runtime::hip_error_status(err, "k_mamba2_conv_state_shift", stream.device_id());
         }
 
-        // Pass 1: Chunk-local state H_local[c, h, p, n]
+        // Pass 1: Chunk-local state H_local[c, h, p, n] (3D grid eliminates runtime div -> 0 ISA hazards on gfx1100)
+        const uint32_t heads_per_group = std::max<uint32_t>(1u, cfg.n_heads / std::max<uint32_t>(1u, cfg.n_groups));
         hipLaunchKernelGGL(
             k_mamba2_ssd_chunk_state,
-            dim3(cfg.n_heads * p_blocks8, n_chunks, 1u),
+            dim3(p_blocks8, n_chunks, cfg.n_heads),
             dim3(kM2Threads256, 1u, 1u),
             0u, s,
             conv_out_f32, dt_f32, a_f32, chunk_states_f32,
-            slab_T, cfg.n_heads, cfg.head_dim, cfg.d_state, cfg.n_groups,
+            slab_T, cfg.n_heads, cfg.head_dim, cfg.d_state, heads_per_group,
             d_inner, conv_dim);
         err = hipGetLastError();
         if (err != hipSuccess) {
@@ -1636,7 +2140,7 @@ core::Status hip_launch_mamba2_prefill_ssd(
             dim3(kM2Threads256, 1u, 1u),
             0u, s,
             conv_out_f32, dt_f32, a_f32, params.D_f32, chunk_states_f32, y_pre_f32,
-            slab_T, cfg.n_heads, cfg.head_dim, cfg.d_state, cfg.n_groups,
+            slab_T, cfg.n_heads, cfg.head_dim, cfg.d_state, cfg.n_groups, heads_per_group,
             d_inner, conv_dim);
         err = hipGetLastError();
         if (err != hipSuccess) {
@@ -1690,21 +2194,69 @@ core::Status hip_launch_mamba2_commit_tail(
         return runtime::hip_error_status(err, "k_mamba2_conv1d_commit_tail", stream.device_id());
     }
 
-    const uint32_t p_blocks   = (cfg.head_dim + kM2Waves4 - 1u) / kM2Waves4;
-    const uint32_t ssm_grid_x = cfg.n_heads * p_blocks;
+    const uint32_t p_blocks        = (cfg.head_dim + kM2Waves4 - 1u) / kM2Waves4;
+    const uint32_t heads_per_group = std::max<uint32_t>(1u, cfg.n_heads / std::max<uint32_t>(1u, cfg.n_groups));
     hipLaunchKernelGGL(
         k_mamba2_ssm_scan_commit_tail,
-        dim3(ssm_grid_x, 1u, 1u),
+        dim3(p_blocks, cfg.n_heads, 1u),
         dim3(kM2Threads128, 1u, 1u),
         0u, s,
         params.spec_tail_dt_f16, params.accepted_slots_dev,
         conv_out, params.A_f32, params.dt_bias_f32,
         params.ssm_state_f32,
-        params.n_accepted, cfg.n_heads, cfg.head_dim, cfg.d_state, cfg.n_groups,
+        params.n_accepted, cfg.n_heads, cfg.head_dim, cfg.d_state, heads_per_group,
         d_inner, conv_dim);
     err = hipGetLastError();
     if (err != hipSuccess) {
         return runtime::hip_error_status(err, "k_mamba2_ssm_scan_commit_tail", stream.device_id());
+    }
+    return core::Status::Ok();
+}
+
+core::Status hip_launch_mamba2_commit_tail_batched(
+    const runtime::HipStream& stream,
+    const Mamba2CommitTailBatchedParams& params) {
+    auto guard = runtime::HipDeviceGuard::make(stream.device_id());
+    if (!guard.ok()) {
+        return guard.status();
+    }
+
+    const auto&       cfg           = params.cfg;
+    const uint32_t    d_inner       = cfg.d_inner();
+    const uint32_t    conv_dim      = cfg.conv_dim();
+    const uint64_t    per_layer_b   = mamba2_commit_tail_required_scratch_bytes(cfg, params.n_accepted);
+    const uint64_t    layer_stride  = per_layer_b / sizeof(float);
+    auto*             conv_out_base = static_cast<float*>(params.conv_out_scratch);
+    const hipStream_t s             = stream.native_handle();
+
+    const uint32_t conv_grid_x = (conv_dim + kM2Threads256 - 1u) / kM2Threads256;
+    hipLaunchKernelGGL(
+        k_mamba2_conv1d_commit_tail_batched,
+        dim3(conv_grid_x, params.n_layers, 1u),
+        dim3(kM2Threads256, 1u, 1u),
+        0u, s,
+        params.layers_dev, params.accepted_slots_dev,
+        conv_out_base, layer_stride, params.state_seq_stride_floats,
+        params.seq_id, params.n_layers, params.n_accepted, conv_dim, cfg.d_conv);
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        return runtime::hip_error_status(err, "k_mamba2_conv1d_commit_tail_batched", stream.device_id());
+    }
+
+    const uint32_t p_blocks        = (cfg.head_dim + kM2Waves4 - 1u) / kM2Waves4;
+    const uint32_t heads_per_group = std::max<uint32_t>(1u, cfg.n_heads / std::max<uint32_t>(1u, cfg.n_groups));
+    hipLaunchKernelGGL(
+        k_mamba2_ssm_scan_commit_tail_batched,
+        dim3(p_blocks, cfg.n_heads, params.n_layers),
+        dim3(kM2Threads128, 1u, 1u),
+        0u, s,
+        params.layers_dev, params.accepted_slots_dev,
+        conv_out_base, layer_stride, params.state_seq_stride_floats,
+        params.seq_id, params.n_layers, params.n_accepted,
+        cfg.n_heads, cfg.head_dim, cfg.d_state, heads_per_group, d_inner, conv_dim);
+    err = hipGetLastError();
+    if (err != hipSuccess) {
+        return runtime::hip_error_status(err, "k_mamba2_ssm_scan_commit_tail_batched", stream.device_id());
     }
     return core::Status::Ok();
 }

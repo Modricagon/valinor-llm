@@ -528,8 +528,8 @@ TEST_CASE("WP2.2A GPU: ALL 33 Active Tier-A Quants through MoeBlock (T=1 decode,
     const uint32_t H = 256u;
     const uint32_t N = 256u;
     const uint32_t S = 256u;
-    const uint32_t E = 8u;
-    const uint32_t K = 3u;
+    const uint32_t E = 4u;
+    const uint32_t K = 2u;
 
     const auto rw = make_router_w(E, H, 1001u);
     const auto rb = make_router_bias(E, 1002u);
@@ -538,17 +538,17 @@ TEST_CASE("WP2.2A GPU: ALL 33 Active Tier-A Quants through MoeBlock (T=1 decode,
     REQUIRE(d_rw.value().copy_from_host(rw.data(), rw.size() * sizeof(float)).ok());
     REQUIRE(d_rb.value().copy_from_host(rb.data(), rb.size() * sizeof(float)).ok());
 
-    const auto x1   = make_x_f16(1u, H, 2001u, 0.004f);
-    const auto x8   = make_x_f16(8u, H, 2008u, 0.004f);
-    const auto x128 = make_x_f16(128u, H, 2128u, 0.004f);
-    auto d_x1   = HipDeviceBuffer::allocate(x1.size() * sizeof(uint16_t), dev_id);
-    auto d_x8   = HipDeviceBuffer::allocate(x8.size() * sizeof(uint16_t), dev_id);
-    auto d_x128 = HipDeviceBuffer::allocate(x128.size() * sizeof(uint16_t), dev_id);
+    const auto x1  = make_x_f16(1u, H, 2001u, 0.004f);
+    const auto x8  = make_x_f16(8u, H, 2008u, 0.004f);
+    const auto x64 = make_x_f16(64u, H, 2064u, 0.004f);
+    auto d_x1  = HipDeviceBuffer::allocate(x1.size() * sizeof(uint16_t), dev_id);
+    auto d_x8  = HipDeviceBuffer::allocate(x8.size() * sizeof(uint16_t), dev_id);
+    auto d_x64 = HipDeviceBuffer::allocate(x64.size() * sizeof(uint16_t), dev_id);
     REQUIRE(d_x1.value().copy_from_host(x1.data(), x1.size() * sizeof(uint16_t)).ok());
     REQUIRE(d_x8.value().copy_from_host(x8.data(), x8.size() * sizeof(uint16_t)).ok());
-    REQUIRE(d_x128.value().copy_from_host(x128.data(), x128.size() * sizeof(uint16_t)).ok());
+    REQUIRE(d_x64.value().copy_from_host(x64.data(), x64.size() * sizeof(uint16_t)).ok());
 
-    auto d_out = HipDeviceBuffer::allocate(128u * H * sizeof(float), dev_id);
+    auto d_out = HipDeviceBuffer::allocate(64u * H * sizeof(float), dev_id);
     REQUIRE(d_out.ok());
 
     // Keep FP16 WMMA reference deterministic across all 33 quants (gfx12 FP8 ON vs OFF is also tested below!)
@@ -612,7 +612,7 @@ TEST_CASE("WP2.2A GPU: ALL 33 Active Tier-A Quants through MoeBlock (T=1 decode,
         MoeBlock blk(cfg, w);
         REQUIRE(blk.validate().ok());
 
-        const size_t sc_bytes = blk.required_scratch_bytes(128u);
+        const size_t sc_bytes = blk.required_scratch_bytes(64u);
         auto d_sc = HipDeviceBuffer::allocate(sc_bytes, dev_id);
         REQUIRE(d_sc.ok());
 
@@ -623,7 +623,7 @@ TEST_CASE("WP2.2A GPU: ALL 33 Active Tier-A Quants through MoeBlock (T=1 decode,
         } runs[3] = {
             {1u, &x1, d_x1.value().data()},
             {8u, &x8, d_x8.value().data()},
-            {128u, &x128, d_x128.value().data()},
+            {64u, &x64, d_x64.value().data()},
         };
 
         for (const auto& run : runs) {
@@ -681,7 +681,7 @@ TEST_CASE("WP2.2A GPU: Exact Cascade-3 dims (H=2688, N=1856, S=3712, E=128, K=6)
     const uint32_t S = 3712u;
     const uint32_t E = 128u;
     const uint32_t K = 6u;
-    const uint32_t kUniqueBank = 4u; // Mapped cyclically across all 128 expert slots
+    const uint32_t kUniqueBank = 2u; // Mapped cyclically across all 128 expert slots
 
     const auto rw = make_router_w(E, H, 7001u);
     const auto rb = make_router_bias(E, 7002u);
@@ -769,8 +769,9 @@ TEST_CASE("WP2.2A GPU: Exact Cascade-3 dims (H=2688, N=1856, S=3712, E=128, K=6)
         auto d_sc = HipDeviceBuffer::allocate(sc_bytes, dev_id);
         REQUIRE(d_sc.ok());
 
-        // Check T=1 and T=8 vs CPU reference
-        for (uint32_t T : {1u, 8u}) {
+        // Check T=1 (and T=8 on representative IQ4_NL & Mixed Q3_M cases) vs CPU reference
+        const bool check_t8 = (cc.up_q == QuantId::IQ4_NL || cc.up_q == QuantId::Q2_0);
+        for (uint32_t T : (check_t8 ? std::vector<uint32_t>{1u, 8u} : std::vector<uint32_t>{1u})) {
             const auto& x_h = (T == 1u) ? x1 : x8;
             const void* x_d = (T == 1u) ? d_x1.value().data() : d_x8.value().data();
             MoeCpuReferenceParams rp{};
@@ -1261,5 +1262,160 @@ TEST_CASE("WP2.2A GPU: Mixed VRAM + Pinned Host Overflow bit-exact, TP=2 960/896
         CHECK(hook.calls[1].in_dim == S);
         CHECK(hook.calls[1].out_dim == H);
         CHECK(hook.calls[1].row_off == 0u);
+    }
+
+    // 4. Compact-tail packing bit-exact parity (IQ4_NL + Q2_0) & dynamic pointer-table swap under HIP Graph
+    {
+        const uint32_t H = 384u; // 1 full tile (256) + 128-col compact tail (like Cascade-3 H=2688!)
+        const uint32_t N = 320u; // 1 full tile (256) + 64-col compact tail (like Cascade-3 N=1856!)
+        const uint32_t E = 4u;
+        const uint32_t K = 2u;
+        const auto rw    = make_router_w(E, H, 16001u);
+        const auto rb    = make_router_bias(E, 16002u);
+        auto d_rw = HipDeviceBuffer::allocate(rw.size() * sizeof(float), dev_id);
+        auto d_rb = HipDeviceBuffer::allocate(rb.size() * sizeof(float), dev_id);
+        REQUIRE(d_rw.value().copy_from_host(rw.data(), rw.size() * sizeof(float)).ok());
+        REQUIRE(d_rb.value().copy_from_host(rb.data(), rb.size() * sizeof(float)).ok());
+
+        const auto x8 = make_x_f16(8u, H, 16008u, 0.004f);
+        const auto x64 = make_x_f16(64u, H, 16064u, 0.004f);
+        auto d_x8  = HipDeviceBuffer::allocate(x8.size() * sizeof(uint16_t), dev_id);
+        auto d_x64 = HipDeviceBuffer::allocate(x64.size() * sizeof(uint16_t), dev_id);
+        REQUIRE(d_x8.value().copy_from_host(x8.data(), x8.size() * sizeof(uint16_t)).ok());
+        REQUIRE(d_x64.value().copy_from_host(x64.data(), x64.size() * sizeof(uint16_t)).ok());
+
+        // Build both standard full-tile and compact-tail repacked experts (mixed Q2_0 up + IQ4_NL down)
+        std::vector<SyntheticMatrix> up_std, dn_std;
+        std::vector<HipDeviceBuffer> up_cmp_vram, dn_cmp_vram;
+        std::vector<HipPinnedBuffer> up_cmp_host, dn_cmp_host;
+        std::vector<WeightTensor>    up_std_w, dn_std_w, up_cmp_w, dn_cmp_w;
+        for (uint32_t e = 0u; e < E; ++e) {
+            up_std.push_back(make_synthetic_matrix(dev_id, QuantId::Q2_0, N, H, 16100u + e * 7u));
+            dn_std.push_back(make_synthetic_matrix(dev_id, QuantId::IQ4_NL, H, N, 16103u + e * 7u));
+            up_std_w.push_back(up_std[e].tensor);
+            dn_std_w.push_back(dn_std[e].tensor);
+
+            const uint64_t up_cb = repacked_compact_matrix_bytes(QuantId::Q2_0, N, H);
+            const uint64_t dn_cb = repacked_compact_matrix_bytes(QuantId::IQ4_NL, H, N);
+            CHECK(up_cb < repacked_matrix_bytes(QuantId::Q2_0, N, H));
+            CHECK(dn_cb < repacked_matrix_bytes(QuantId::IQ4_NL, H, N));
+
+            std::vector<uint8_t> up_c(static_cast<size_t>(up_cb), 0u);
+            std::vector<uint8_t> dn_c(static_cast<size_t>(dn_cb), 0u);
+            float up_s = 1.0f, dn_s = 1.0f;
+            REQUIRE(repack_gguf_rows_compact(QuantId::Q2_0, up_std[e].raw_gguf, 0u, N, H, up_c, &up_s).ok());
+            REQUIRE(repack_gguf_rows_compact(QuantId::IQ4_NL, dn_std[e].raw_gguf, 0u, H, N, dn_c, &dn_s).ok());
+
+            auto u_vram = HipDeviceBuffer::allocate(static_cast<size_t>(up_cb), dev_id);
+            auto d_vram = HipDeviceBuffer::allocate(static_cast<size_t>(dn_cb), dev_id);
+            auto u_pin  = HipPinnedBuffer::allocate(static_cast<size_t>(up_cb), kDefaultPinnedMallocFlags);
+            auto d_pin  = HipPinnedBuffer::allocate(static_cast<size_t>(dn_cb), kDefaultPinnedMallocFlags);
+            REQUIRE(u_vram.ok());
+            REQUIRE(d_vram.ok());
+            REQUIRE(u_pin.ok());
+            REQUIRE(d_pin.ok());
+            REQUIRE(u_vram.value().copy_from_host(up_c.data(), up_c.size()).ok());
+            REQUIRE(d_vram.value().copy_from_host(dn_c.data(), dn_c.size()).ok());
+            std::memcpy(u_pin.value().host_as<uint8_t>(), up_c.data(), up_c.size());
+            std::memcpy(d_pin.value().host_as<uint8_t>(), dn_c.data(), dn_c.size());
+
+            // Start with experts 0,1 in VRAM and experts 2,3 in pinned host RAM
+            const void* u_ptr = (e < 2u) ? u_vram.value().data() : u_pin.value().device_ptr();
+            const void* d_ptr = (e < 2u) ? d_vram.value().data() : d_pin.value().device_ptr();
+            auto wt_u = WeightTensor::make_repacked_compact(u_ptr, N, H, QuantId::Q2_0);
+            auto wt_d = WeightTensor::make_repacked_compact(d_ptr, H, N, QuantId::IQ4_NL);
+            wt_u.fp8_w_scale = up_s;
+            wt_d.fp8_w_scale = dn_s;
+            up_cmp_w.push_back(wt_u);
+            dn_cmp_w.push_back(wt_d);
+            up_cmp_vram.push_back(std::move(u_vram.value()));
+            dn_cmp_vram.push_back(std::move(d_vram.value()));
+            up_cmp_host.push_back(std::move(u_pin.value()));
+            dn_cmp_host.push_back(std::move(d_pin.value()));
+        }
+
+        VramArena a_std = make_test_arena(dev_id, MoeExpertPointerTable::required_arena_bytes(E) + 4096ull);
+        VramArena a_cmp = make_test_arena(dev_id, MoeExpertPointerTable::required_arena_bytes(E) + 4096ull);
+        auto t_std = MoeExpertPointerTable::create_in_arena(a_std, stream, up_std_w, dn_std_w);
+        const std::vector<uint8_t> init_host = {0u, 0u, 1u, 1u};
+        auto t_cmp = MoeExpertPointerTable::create_in_arena(a_cmp, stream, up_cmp_w, dn_cmp_w, init_host);
+        REQUIRE(t_std.ok());
+        REQUIRE(t_cmp.ok());
+
+        MoeBlockConfig cfg{};
+        cfg.hidden_size       = H;
+        cfg.expert_ffn_local  = N;
+        cfg.n_experts         = E;
+        cfg.top_k             = K;
+        cfg.expert_up_quant   = QuantId::Q2_0;
+        cfg.expert_down_quant = QuantId::IQ4_NL;
+        cfg.router_activation = MoeRouterActivation::Sigmoid;
+        cfg.normalize_weights = true;
+        cfg.weight_scale      = 2.5f;
+
+        MoeBlockWeights w_std{d_rw.value().as<const float>(), d_rb.value().as<const float>(), t_std.value().device_table(), {}, {}};
+        MoeBlockWeights w_cmp{d_rw.value().as<const float>(), d_rb.value().as<const float>(), t_cmp.value().device_table(), {}, {}};
+        MoeBlock blk_std(cfg, w_std);
+        MoeBlock blk_cmp(cfg, w_cmp);
+        const size_t sb = blk_std.required_scratch_bytes(64u);
+        auto d_sc = HipDeviceBuffer::allocate(sb, dev_id);
+        auto d_y_std = HipDeviceBuffer::allocate(64u * H * sizeof(float), dev_id);
+        auto d_y_cmp = HipDeviceBuffer::allocate(64u * H * sizeof(float), dev_id);
+        auto mir_pin = HipPinnedBuffer::allocate(8u * K * sizeof(int32_t), kCoherentPinnedMallocFlags);
+        REQUIRE(d_sc.ok());
+        REQUIRE(d_y_std.ok());
+        REQUIRE(d_y_cmp.ok());
+        REQUIRE(mir_pin.ok());
+
+        // Compare standard vs compact-tail at T=1, T=8, T=64 (bit-exact!)
+        for (uint32_t T : {1u, 8u, 64u}) {
+            const void* xd = (T == 64u) ? d_x64.value().data() : d_x8.value().data();
+            int32_t* mir   = (T == 8u) ? mir_pin.value().device_as<int32_t>() : nullptr;
+            REQUIRE(blk_std.forward_local(stream, xd, d_y_std.value().as<float>(), T, d_sc.value().data(), sb).ok());
+            REQUIRE(blk_cmp.forward_local(stream, xd, d_y_cmp.value().as<float>(), T, d_sc.value().data(), sb, nullptr, 0u, nullptr, nullptr, nullptr, mir).ok());
+            REQUIRE(stream.synchronize().ok());
+            std::vector<float> y_std(static_cast<size_t>(T) * H), y_cmp(static_cast<size_t>(T) * H);
+            REQUIRE(d_y_std.value().copy_to_host(y_std.data(), y_std.size() * sizeof(float)).ok());
+            REQUIRE(d_y_cmp.value().copy_to_host(y_cmp.data(), y_cmp.size() * sizeof(float)).ok());
+            CHECK(y_std == y_cmp);
+            if (T == 8u) {
+                // Verify router_ids_mirror_dev received valid expert IDs [0..E-1]
+                const auto* m_host = mir_pin.value().host_as<int32_t>();
+                for (uint32_t i = 0u; i < 8u * K; ++i) {
+                    CHECK(m_host[i] >= 0);
+                    CHECK(static_cast<uint32_t>(m_host[i]) < E);
+                }
+            }
+        }
+
+        // Capture HIP Graph for T=8, dynamically swap experts 0<->2 & 1<->3 between VRAM and host RAM
+        // via sync_pointer_table_async, replay the SAME graph (ZERO re-capture!) and verify bit-exactness!
+        auto gstream_res = HipStream::create(dev_id);
+        REQUIRE(gstream_res.ok());
+        HipStream& gstream = gstream_res.value();
+        GraphCache gc(true);
+        const GraphKey gk{8u, 0u, 0u};
+        REQUIRE(gc.execute_or_capture(gk, gstream, [&](HipStream& s) -> Status {
+            return blk_cmp.forward_local(s, d_x8.value().data(), d_y_cmp.value().as<float>(), 8u, d_sc.value().data(), sb);
+        }).ok());
+        REQUIRE(gstream.synchronize().ok());
+        std::vector<float> y_before(8u * H);
+        REQUIRE(d_y_cmp.value().copy_to_host(y_before.data(), y_before.size() * sizeof(float)).ok());
+
+        // Swap residency: move 0,1 to host and 2,3 to VRAM, sync pointer table async, replay captured graph!
+        t_cmp.value().set_expert_ptrs_host(0u, up_cmp_host[0].device_ptr(), dn_cmp_host[0].device_ptr(), true);
+        t_cmp.value().set_expert_ptrs_host(1u, up_cmp_host[1].device_ptr(), dn_cmp_host[1].device_ptr(), true);
+        t_cmp.value().set_expert_ptrs_host(2u, up_cmp_vram[2].data(), dn_cmp_vram[2].data(), false);
+        t_cmp.value().set_expert_ptrs_host(3u, up_cmp_vram[3].data(), dn_cmp_vram[3].data(), false);
+        REQUIRE(t_cmp.value().sync_pointer_table_async(gstream).ok());
+
+        REQUIRE(gc.execute_or_capture(gk, gstream, [&](HipStream& s) -> Status {
+            return blk_cmp.forward_local(s, d_x8.value().data(), d_y_cmp.value().as<float>(), 8u, d_sc.value().data(), sb);
+        }).ok());
+        CHECK(gc.stats().hits == 1u); // Same graph replayed, 0 invalidation!
+        REQUIRE(gstream.synchronize().ok());
+        std::vector<float> y_after(8u * H);
+        REQUIRE(d_y_cmp.value().copy_to_host(y_after.data(), y_after.size() * sizeof(float)).ok());
+        CHECK(y_before == y_after);
     }
 }

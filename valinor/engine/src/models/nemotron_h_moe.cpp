@@ -52,6 +52,7 @@ constexpr uint32_t kGraphTagVerify     = 2u;
 constexpr uint32_t kGraphTagBatchDec   = 3u;
 constexpr uint32_t kGraphTagTp2Decode1 = 4u;
 constexpr uint32_t kGraphTagTp2Verify  = 5u;
+constexpr uint32_t kGraphTagTp2BatchDec = 6u;
 
 inline uint32_t n_kv_bucket_for_graph(uint32_t n_kv) noexcept {
     if (n_kv <= 256u) return 0u;
@@ -382,6 +383,24 @@ core::Status upload_bytes_to_device(
 } // namespace
 
 NemotronHMoeRunner::~NemotronHMoeRunner() {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (loaded_ && !ranks_.empty() && ranks_[0].dynamic_moe_cache_active) {
+        const auto st = ranks_[0].dynamic_moe_cache.stats();
+        if (st.total_lookups > 0u) {
+            const std::string ctx =
+                "hit_rate_pct=" + std::to_string(st.hit_rate_pct) +
+                " vram_hits=" + std::to_string(st.vram_hits) +
+                " host_misses=" + std::to_string(st.host_misses) +
+                " promotions=" + std::to_string(st.promotions_total) +
+                " steps=" + std::to_string(st.steps_recorded) +
+                " vram_slots=" + std::to_string(st.total_vram_slots) +
+                " host_experts=" + std::to_string(st.total_host_experts);
+            (void)core::log_diag_info(
+                "engine", "nemotron_h_moe", "DynamicExpertCache session summary", ctx,
+                "No action required; telemetry for adaptive VRAM expert cache hit rate.");
+        }
+    }
+#endif
     if (loaded_) {
         (void)tp_world_.synchronize_all();
     }
@@ -395,6 +414,82 @@ void NemotronHMoeRunner::clear_pending_taps() noexcept {
     pending_header_tap_seq_id_      = 0u;
     pending_drafter_restore_        = false;
     pending_prefill_taps_in_pinned_ = false;
+}
+
+void NemotronHMoeRunner::update_dynamic_expert_caches_async(uint32_t n_tokens) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (n_tokens == 0u || n_moe_layers_ == 0u) {
+        return;
+    }
+    const size_t n_ids = static_cast<size_t>(n_tokens) * expert_used_count_;
+    std::vector<std::span<const int32_t>> layer_spans(n_moe_layers_);
+    std::vector<core::ExpertSwapOp>       swaps;
+    std::vector<uint8_t>                  dirty_layer(n_moe_layers_, 0u);
+
+    for (uint32_t r = 0u; r < ranks_.size(); ++r) {
+        auto& rs = ranks_[r];
+        if (!rs.dynamic_moe_cache_active || n_tokens > rs.router_mirror_max_t ||
+            !rs.router_ids_mirror_pinned_.valid()) {
+            continue;
+        }
+        auto dg = runtime::HipDeviceGuard::make(rs.device_id);
+        if (!dg.ok()) {
+            continue;
+        }
+        auto& strm = tp_world_.stream(r);
+        const auto* mirror_host   = rs.router_ids_mirror_pinned_.host_as<int32_t>();
+        const size_t layer_stride = static_cast<size_t>(rs.router_mirror_max_t) * expert_used_count_;
+        for (uint32_t m = 0u; m < n_moe_layers_; ++m) {
+            layer_spans[m] = std::span<const int32_t>(
+                mirror_host + static_cast<size_t>(m) * layer_stride, n_ids);
+        }
+        rs.dynamic_moe_cache.record_step_and_plan(layer_spans, swaps);
+        if (swaps.empty()) {
+            continue;
+        }
+        std::fill(dirty_layer.begin(), dirty_layer.end(), 0u);
+        for (const auto& sw : swaps) {
+            const uint32_t m = sw.layer_idx;
+            if (m >= n_moe_layers_ || sw.vram_slot >= rs.moe_vram_slot_up_dev[m].size() ||
+                sw.promote_expert >= n_experts_ || sw.evict_expert >= n_experts_) {
+                continue;
+            }
+            void* vram_up       = rs.moe_vram_slot_up_dev[m][sw.vram_slot];
+            void* vram_dn       = rs.moe_vram_slot_dn_dev[m][sw.vram_slot];
+            const void* src_up  = rs.moe_host_up_host[m][sw.promote_expert];
+            const void* src_dn  = rs.moe_host_dn_host[m][sw.promote_expert];
+            const void* ev_up_d = rs.moe_host_up_dev[m][sw.evict_expert];
+            const void* ev_dn_d = rs.moe_host_dn_dev[m][sw.evict_expert];
+            if (!vram_up || !vram_dn || !src_up || !src_dn || !ev_up_d || !ev_dn_d) {
+                continue;
+            }
+            const uint32_t l_idx = moe_layer_indices_[m];
+            auto& tbl            = rs.layers[l_idx].moe_table;
+            const size_t up_b    = static_cast<size_t>(rs.moe_up_expert_bytes[m]);
+            const size_t dn_b    = static_cast<size_t>(rs.moe_dn_expert_bytes[m]);
+            (void)hipMemcpyAsync(vram_up, src_up, up_b, hipMemcpyHostToDevice, strm.native_handle());
+            (void)hipMemcpyAsync(vram_dn, src_dn, dn_b, hipMemcpyHostToDevice, strm.native_handle());
+            (void)tbl.set_expert_ptrs_host(sw.evict_expert, ev_up_d, ev_dn_d, /*in_host=*/true);
+            (void)tbl.set_expert_ptrs_host(sw.promote_expert, vram_up, vram_dn, /*in_host=*/false);
+            dirty_layer[m] = 1u;
+        }
+        const size_t ptr_stage_layer_b = static_cast<size_t>(2u) * n_experts_ * sizeof(const void*);
+        uint8_t* ptr_stage_base = rs.moe_ptr_stage_pinned_.valid()
+            ? rs.moe_ptr_stage_pinned_.host_as<uint8_t>()
+            : nullptr;
+        for (uint32_t m = 0u; m < n_moe_layers_; ++m) {
+            if (dirty_layer[m] != 0u) {
+                const uint32_t l_idx = moe_layer_indices_[m];
+                void* stage_ptr      = (ptr_stage_base != nullptr)
+                    ? static_cast<void*>(ptr_stage_base + static_cast<size_t>(m) * ptr_stage_layer_b)
+                    : nullptr;
+                (void)rs.layers[l_idx].moe_table.sync_pointer_table_async(strm, stage_ptr);
+            }
+        }
+    }
+#else
+    (void)n_tokens;
+#endif
 }
 
 core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
@@ -455,6 +550,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
     // 1. Classify every layer from GGUF tensors (Mamba2 / Moe / Attention).
     layer_metas_.clear();
     layer_metas_.resize(n_layers);
+    moe_layer_indices_.clear();
     n_mamba_layers_ = 0u;
     n_moe_layers_   = 0u;
     n_attn_layers_  = 0u;
@@ -464,6 +560,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         } else if (gguf.find_tensor(make_layer_name(l, "ffn_gate_inp.weight")) != nullptr ||
                    gguf.find_tensor(make_layer_name(l, "ffn_up_exps.weight")) != nullptr) {
             layer_metas_[l] = {LayerKind::Moe, n_moe_layers_++};
+            moe_layer_indices_.push_back(l);
         } else if (gguf.find_tensor(make_layer_name(l, "attn_q.weight")) != nullptr) {
             layer_metas_[l] = {LayerKind::Attention, n_attn_layers_++};
         } else {
@@ -478,6 +575,11 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
     max_parallel_slots_      = std::clamp<uint32_t>(cfg.max_parallel_slots, 1u, runtime::kMaxParallelSlots);
     max_lm_t_                = std::max<uint32_t>(DraftTree::kMaxNodes, max_parallel_slots_);
     max_batch_               = std::max<uint32_t>(max_lm_t_, cfg.max_prefill_chunk);
+    // Mamba-2 SSD streams in 4-chunk (256-tok) slabs with zero extra weight reads (-130 MiB scratch),
+    // while MoE keeps full 2048-tok single-slab batching so every expert (incl. host-overflow!)
+    // is read ONCE per 2048-tok prefill chunk with maximum WMMA M_e saturation!
+    mamba_slab_chunks_       = (max_batch_ <= 2048u) ? 4u : kernels::kMamba2DefaultSlabChunks;
+    moe_slab_tokens_         = std::min<uint32_t>(max_batch_, 2048u);
     graphs_enabled_          = cfg.enable_graphs;
     tp_q8_prefill_threshold_ = cfg.tp_q8_prefill_threshold;
 
@@ -728,6 +830,8 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
     // Per-rank expert placement plan: [rank][moe_layer][expert] = 0 (VRAM) or 1 (host pinned)
     std::vector<std::vector<std::vector<uint8_t>>> rank_exp_in_host(
         ws, std::vector<std::vector<uint8_t>>(n_moe_layers_, std::vector<uint8_t>(n_experts_, 0u)));
+    std::vector<std::vector<uint8_t>> rank_layer_is_dynamic(
+        ws, std::vector<uint8_t>(n_moe_layers_, 0u));
     std::vector<uint64_t> rank_host_moe_bytes(ws, 0ull);
     std::vector<uint64_t> rank_vram_moe_bytes(ws, 0ull);
 
@@ -740,19 +844,21 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         rs.vocab_shard = vocab_shards[r];
         rs.layers.resize(n_layers);
 
-        // Compute per-expert repacked bytes on rank r and assign VRAM vs pinned host
-        uint64_t total_moe_bytes_r = 0ull;
+        // Compute per-expert compact-tail repacked bytes on rank r and assign VRAM vs pinned host
         std::vector<uint64_t> exp_pair_bytes(n_moe_layers_, 0ull);
+        rs.moe_up_expert_bytes.assign(n_moe_layers_, 0ull);
+        rs.moe_dn_expert_bytes.assign(n_moe_layers_, 0ull);
         for (uint32_t m = 0u; m < n_moe_layers_; ++m) {
             const auto& ms = moe_layer_shards[m][r];
             const kernels::QuantId dn_eff_q = effective_col_slice_quant(
                 moe_dn_quants[m], ms.expert_ffn_offset, ms.expert_ffn_local);
             const uint64_t up_b = align_up_256(
-                kernels::repacked_matrix_bytes(moe_up_quants[m], ms.expert_ffn_local, H));
+                kernels::repacked_compact_matrix_bytes(moe_up_quants[m], ms.expert_ffn_local, H));
             const uint64_t dn_b = align_up_256(
-                kernels::repacked_matrix_bytes(dn_eff_q, H, ms.expert_ffn_local));
+                kernels::repacked_compact_matrix_bytes(dn_eff_q, H, ms.expert_ffn_local));
+            rs.moe_up_expert_bytes[m] = up_b;
+            rs.moe_dn_expert_bytes[m] = dn_b;
             exp_pair_bytes[m] = up_b + dn_b;
-            total_moe_bytes_r += exp_pair_bytes[m] * static_cast<uint64_t>(n_experts_);
             used_quants.insert(moe_up_quants[m]);
             used_quants.insert(dn_eff_q);
             if (moe_has_shexp[m]) {
@@ -763,29 +869,47 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         }
 
         const uint64_t budget_r = cfg.moe_vram_expert_budget_bytes;
-        const bool all_in_vram = (budget_r == 0ull) || (total_moe_bytes_r <= budget_r);
+        std::vector<uint32_t>              layer_vram_slots;
+        std::vector<std::vector<uint32_t>> initial_vram_experts;
+        if (auto pst = core::DynamicExpertCache::plan_initial_placement(
+                n_moe_layers_, n_experts_, exp_pair_bytes, budget_r, expert_priority,
+                layer_vram_slots, initial_vram_experts); !pst.ok()) {
+            return pst;
+        }
         uint64_t vram_acc = 0ull;
         uint64_t host_acc = 0ull;
-        if (all_in_vram) {
-            vram_acc = total_moe_bytes_r;
-            rs.moe_vram_experts = n_moe_layers_ * n_experts_;
-            rs.moe_host_experts = 0u;
-        } else {
-            for (const auto& [m, e] : expert_priority) {
-                const uint64_t eb = exp_pair_bytes[m];
-                if (vram_acc + eb <= budget_r) {
+        rs.moe_vram_experts = 0u;
+        rs.moe_host_experts = 0u;
+        for (uint32_t m = 0u; m < n_moe_layers_; ++m) {
+            std::fill(rank_exp_in_host[r][m].begin(), rank_exp_in_host[r][m].end(), 1u);
+            for (uint32_t e : initial_vram_experts[m]) {
+                if (e < n_experts_) {
                     rank_exp_in_host[r][m][e] = 0u;
-                    vram_acc += eb;
-                    ++rs.moe_vram_experts;
-                } else {
-                    rank_exp_in_host[r][m][e] = 1u;
-                    host_acc += eb;
-                    ++rs.moe_host_experts;
                 }
             }
+            const uint32_t vc = layer_vram_slots[m];
+            const uint32_t hc = n_experts_ - vc;
+            rs.moe_vram_experts += vc;
+            rs.moe_host_experts += hc;
+            vram_acc += static_cast<uint64_t>(vc) * exp_pair_bytes[m];
+            host_acc += static_cast<uint64_t>(hc) * exp_pair_bytes[m];
         }
         rank_vram_moe_bytes[r] = vram_acc;
         rank_host_moe_bytes[r] = host_acc;
+
+        // Compute dynamic-cache full-shadow pinned backing bytes for partially-resident layers
+        uint64_t dyn_shadow_bytes = 0ull;
+        bool any_partial_layer    = false;
+        for (uint32_t m = 0u; m < n_moe_layers_; ++m) {
+            const uint32_t vc = layer_vram_slots[m];
+            if (vc > 0u && vc < n_experts_) {
+                any_partial_layer = true;
+                rank_layer_is_dynamic[r][m] = 1u;
+                dyn_shadow_bytes += exp_pair_bytes[m] * static_cast<uint64_t>(n_experts_);
+            } else if (vc == 0u) {
+                dyn_shadow_bytes += exp_pair_bytes[m] * static_cast<uint64_t>(n_experts_);
+            }
+        }
 
         // Calculate exact StaticWeights bytes for rank r
         uint64_t static_b = 0ull;
@@ -943,7 +1067,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                 kernels::gfx12_act_fp8_required_bytes(T_max, lcfg_m.d_inner()),
             }));
             const size_t m_op_b  = align_up_256_sz(std::max(
-                kernels::mamba2_required_scratch_bytes(lcfg_m, T_max, kernels::kMamba2DefaultSlabChunks),
+                kernels::mamba2_required_scratch_bytes(lcfg_m, T_max, mamba_slab_chunks_),
                 kernels::mamba2_batched_required_scratch_bytes(lcfg_m, max_parallel_slots_)));
             mamba_work_b = proj_b + yn_b + m_gm_b + m_op_b + 4096u;
         }
@@ -963,6 +1087,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             mc.expert_up_quant   = moe_up_quants[m];
             mc.expert_down_quant = effective_col_slice_quant(
                 moe_dn_quants[m], ms.expert_ffn_offset, ms.expert_ffn_local);
+            mc.max_slab_tokens   = moe_slab_tokens_;
             blocks::MoeBlock dummy(mc, {});
             moe_work_b = std::max(moe_work_b, align_up_256_sz(dummy.required_scratch_bytes(T_max, 4u)));
         }
@@ -1041,15 +1166,69 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         }
         rs.arena = std::move(arena_res.value());
 
-        // Allocate pinned host MoE overflow buffer if needed
+        // Allocate pinned host MoE overflow buffer (+ optional full-shadow backing for DynamicExpertCache)
         if (host_acc > 0ull) {
-            auto hm_res = runtime::HipPinnedBuffer::allocate(
-                static_cast<size_t>(align_up_256(host_acc)),
-                runtime::kDefaultPinnedMallocFlags);
-            if (!hm_res.ok()) {
-                return hm_res.status();
+            bool dyn_ok = false;
+            if (any_partial_layer && dyn_shadow_bytes > host_acc) {
+                auto hm_dyn = runtime::HipPinnedBuffer::allocate(
+                    static_cast<size_t>(align_up_256(dyn_shadow_bytes)),
+                    runtime::kDefaultPinnedMallocFlags);
+                if (hm_dyn.ok()) {
+                    const uint32_t mirror_t = std::max<uint32_t>(DraftTree::kMaxNodes, max_parallel_slots_);
+                    const size_t mirror_b =
+                        static_cast<size_t>(n_moe_layers_) * mirror_t * expert_used_count_ * sizeof(int32_t);
+                    auto mir_res = runtime::HipPinnedBuffer::allocate(
+                        align_up_256_sz(mirror_b), runtime::kCoherentPinnedMallocFlags);
+                    if (mir_res.ok()) {
+                        rs.host_moe_pinned_          = std::move(hm_dyn.value());
+                        rs.router_ids_mirror_pinned_ = std::move(mir_res.value());
+                        rs.router_mirror_max_t       = mirror_t;
+                        const size_t ptr_stage_b =
+                            static_cast<size_t>(n_moe_layers_) * 2u * n_experts_ * sizeof(const void*);
+                        auto pstg_res = runtime::HipPinnedBuffer::allocate(
+                            align_up_256_sz(ptr_stage_b), runtime::kDefaultPinnedMallocFlags);
+                        if (pstg_res.ok()) {
+                            rs.moe_ptr_stage_pinned_ = std::move(pstg_res.value());
+                        }
+                        rs.dynamic_moe_cache_active  = true;
+                        rs.moe_vram_slot_up_dev.assign(n_moe_layers_, {});
+                        rs.moe_vram_slot_dn_dev.assign(n_moe_layers_, {});
+                        for (uint32_t m = 0u; m < n_moe_layers_; ++m) {
+                            if (rank_layer_is_dynamic[r][m] != 0u) {
+                                rs.moe_vram_slot_up_dev[m].assign(layer_vram_slots[m], nullptr);
+                                rs.moe_vram_slot_dn_dev[m].assign(layer_vram_slots[m], nullptr);
+                            }
+                        }
+                        rs.moe_host_up_host.assign(n_moe_layers_, std::vector<const void*>(n_experts_, nullptr));
+                        rs.moe_host_dn_host.assign(n_moe_layers_, std::vector<const void*>(n_experts_, nullptr));
+                        rs.moe_host_up_dev.assign(n_moe_layers_, std::vector<const void*>(n_experts_, nullptr));
+                        rs.moe_host_dn_dev.assign(n_moe_layers_, std::vector<const void*>(n_experts_, nullptr));
+                        core::DynamicExpertCacheConfig dcc{};
+                        dcc.n_layers                = n_moe_layers_;
+                        dcc.n_experts               = n_experts_;
+                        dcc.layer_vram_slots        = layer_vram_slots;
+                        dcc.max_promotions_per_step = 4u;
+                        dcc.decay_interval_steps    = 256u;
+                        dcc.min_admit_freq          = 2u;
+                        if (auto dst = rs.dynamic_moe_cache.initialize(dcc, initial_vram_experts); dst.ok()) {
+                            dyn_ok = true;
+                        } else {
+                            rs.dynamic_moe_cache_active = false;
+                        }
+                    }
+                }
             }
-            rs.host_moe_pinned_ = std::move(hm_res.value());
+            if (!dyn_ok) {
+                std::fill(rank_layer_is_dynamic[r].begin(), rank_layer_is_dynamic[r].end(), 0u);
+                rs.dynamic_moe_cache_active = false;
+                auto hm_res = runtime::HipPinnedBuffer::allocate(
+                    static_cast<size_t>(align_up_256(host_acc)),
+                    runtime::kDefaultPinnedMallocFlags);
+                if (!hm_res.ok()) {
+                    return hm_res.status();
+                }
+                rs.host_moe_pinned_ = std::move(hm_res.value());
+            }
         }
 
         // Allocate KvPoolBuffers & RecurrentStatePool in StateAndKv
@@ -1145,27 +1324,34 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             }
         }
 
-        // Metadata device buffers
-        auto p_tok  = alloc_sc(static_cast<uint64_t>(T_max) * sizeof(int32_t));
-        auto p_pos  = alloc_sc(static_cast<uint64_t>(T_max) * sizeof(int32_t));
-        auto p_par  = alloc_sc(static_cast<uint64_t>(DraftTree::kMaxNodes) * sizeof(int32_t));
-        auto p_dpr  = alloc_sc(static_cast<uint64_t>(DraftTree::kMaxNodes) * sizeof(float));
-        auto p_tmk  = alloc_sc(static_cast<uint64_t>(DraftTree::kMaxNodes) * sizeof(uint32_t));
+        // Metadata device buffers (contiguous verify block for 1-call H2D packing!)
+        const size_t sz_tok_b = align_up_256_sz(static_cast<size_t>(T_max) * sizeof(int32_t));
+        const size_t sz_pos_b = align_up_256_sz(static_cast<size_t>(T_max) * sizeof(int32_t));
+        const size_t sz_par_b = align_up_256_sz(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(int32_t));
+        const size_t sz_dpr_b = align_up_256_sz(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(float));
+        const size_t sz_tmk_b = align_up_256_sz(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(uint32_t));
+        const size_t meta_blk_b = sz_tok_b + sz_pos_b + sz_par_b + sz_dpr_b + sz_tmk_b;
+        auto p_mblk = alloc_sc(meta_blk_b);
         auto p_gmk  = alloc_sc(static_cast<uint64_t>(max_lm_t_) * bm_words * sizeof(uint32_t));
         auto p_his  = alloc_sc(static_cast<uint64_t>(rs.max_history_tokens) * max_parallel_slots_ * sizeof(int32_t));
         auto p_acc  = alloc_sc(static_cast<uint64_t>(DraftTree::kMaxNodes) * sizeof(int32_t));
         auto p_kcd  = alloc_sc(static_cast<uint64_t>(std::max<uint32_t>(1u, n_attn_layers_)) * sizeof(kernels::KvCompactLayerDesc));
         auto p_bmt  = alloc_sc(static_cast<uint64_t>(max_parallel_slots_) * sizeof(runtime::BatchSlotSampleMeta));
         auto p_vtl  = alloc_sc(static_cast<uint64_t>(max_lm_t_) * sizeof(kernels::VTopKRow));
-        if (!p_tok.ok() || !p_pos.ok() || !p_par.ok() || !p_dpr.ok() || !p_tmk.ok() ||
-            !p_gmk.ok() || !p_his.ok() || !p_acc.ok() || !p_kcd.ok() || !p_bmt.ok() || !p_vtl.ok()) {
+        if (!p_mblk.ok() || !p_gmk.ok() || !p_his.ok() || !p_acc.ok() || !p_kcd.ok() || !p_bmt.ok() || !p_vtl.ok()) {
             return core::Status::Error(core::ErrorCode::OutOfMemory, "NemotronHMoeRunner: metadata alloc failed");
         }
-        rs.active_tokens_dev    = static_cast<int32_t*>(p_tok.value());
-        rs.positions_dev        = static_cast<int32_t*>(p_pos.value());
-        rs.tree_parent_dev      = static_cast<int32_t*>(p_par.value());
-        rs.draft_probs_dev      = static_cast<float*>(p_dpr.value());
-        rs.tree_mask_dev        = static_cast<uint32_t*>(p_tmk.value());
+        rs.step_meta_block_dev  = static_cast<uint8_t*>(p_mblk.value());
+        rs.off_positions_b      = sz_tok_b;
+        rs.off_tree_parent_b    = sz_tok_b + sz_pos_b;
+        rs.off_draft_probs_b    = sz_tok_b + sz_pos_b + sz_par_b;
+        rs.off_tree_mask_b      = sz_tok_b + sz_pos_b + sz_par_b + sz_dpr_b;
+        rs.verify_pack_bytes    = meta_blk_b;
+        rs.active_tokens_dev    = reinterpret_cast<int32_t*>(rs.step_meta_block_dev);
+        rs.positions_dev        = reinterpret_cast<int32_t*>(rs.step_meta_block_dev + rs.off_positions_b);
+        rs.tree_parent_dev      = reinterpret_cast<int32_t*>(rs.step_meta_block_dev + rs.off_tree_parent_b);
+        rs.draft_probs_dev      = reinterpret_cast<float*>(rs.step_meta_block_dev + rs.off_draft_probs_b);
+        rs.tree_mask_dev        = reinterpret_cast<uint32_t*>(rs.step_meta_block_dev + rs.off_tree_mask_b);
         rs.grammar_mask_dev     = static_cast<uint32_t*>(p_gmk.value());
         rs.history_tokens_dev   = static_cast<int32_t*>(p_his.value());
         rs.accepted_slots_dev   = static_cast<int32_t*>(p_acc.value());
@@ -1183,10 +1369,8 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
 
         // Pinned staging buffers for zero-sync metadata upload
         const size_t step_stage_bytes =
-            align_up_256_sz(static_cast<size_t>(T_max) * sizeof(int32_t)) * 2u +
-            align_up_256_sz(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(int32_t)) * 2u +
-            align_up_256_sz(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(float)) +
-            align_up_256_sz(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(uint32_t)) +
+            meta_blk_b +
+            align_up_256_sz(static_cast<size_t>(DraftTree::kMaxNodes) * sizeof(int32_t)) +
             align_up_256_sz(static_cast<size_t>(max_lm_t_) * bm_words * sizeof(uint32_t)) +
             align_up_256_sz(static_cast<size_t>(rs.max_history_tokens) * max_parallel_slots_ * sizeof(int32_t));
         auto ss_res = runtime::HipPinnedBuffer::allocate(step_stage_bytes, runtime::kDefaultPinnedMallocFlags);
@@ -1201,11 +1385,15 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
         rs.batch_staging_pinned_ = std::move(bs_res.value());
 
         if (ws >= 2u) {
-            auto vs_res = runtime::HipPinnedBuffer::allocate(
+            // Coherent GPU-mapped pinned VTopK buffer guarantees zero BAR1 L2 coherency hazards
+            // and eliminates D2H copy on both physical P2P and coherent-host TP!
+            auto vl_res = runtime::HipPinnedBuffer::allocate(
                 static_cast<size_t>(max_lm_t_) * sizeof(kernels::VTopKRow),
-                runtime::kDefaultPinnedMallocFlags);
-            if (!vs_res.ok()) return vs_res.status();
-            rs.vtopk_staging_pinned_ = std::move(vs_res.value());
+                runtime::kCoherentPinnedMallocFlags);
+            if (!vl_res.ok()) return vl_res.status();
+            rs.vtopk_local_pinned_ = std::move(vl_res.value());
+            rs.vtopk_local_dev     = rs.vtopk_local_pinned_.device_as<kernels::VTopKRow>();
+
             auto ev_res = runtime::HipEvent::create(rs.device_id);
             if (!ev_res.ok()) return ev_res.status();
             rs.vtopk_ready_event = std::move(ev_res.value());
@@ -1229,19 +1417,29 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             }
         }
 
-        // Allocate TP=2 BAR1 P2P peer inbox + uncached signal buffers
+        // Allocate TP=2 BAR1 P2P double-buffered peer inbox + uncached signal buffers.
+        // CRITICAL: Must pass /*uncached=*/true (hipDeviceMallocUncached) so RDNA3/RDNA4 L2/MALL
+        // never caches cross-GPU BAR1 writes/signals (prevents CoherentMailbox spin-wait deadlock!).
         if (tp_p2p_active_) {
-            auto pib = runtime::HipDeviceBuffer::allocate(
-                static_cast<size_t>(T_max) * H * sizeof(float), rs.device_id);
-            auto psb = runtime::HipDeviceBuffer::allocate(256u, rs.device_id);
-            auto lcb = runtime::HipDeviceBuffer::allocate(256u, rs.device_id);
-            if (!pib.ok() || !psb.ok() || !lcb.ok()) {
-                return core::Status::Error(core::ErrorCode::OutOfMemory, "NemotronHMoeRunner: P2P buffer alloc failed");
+            const size_t q8_inbox_b = static_cast<size_t>(
+                runtime::compute_tp_q8_slab_layout(static_cast<uint64_t>(T_max) * H).total_bytes);
+            const size_t inbox_bytes = std::max<size_t>(
+                static_cast<size_t>(T_max) * H * sizeof(float), q8_inbox_b);
+            for (uint32_t b = 0u; b < 2u; ++b) {
+                auto pib = runtime::HipDeviceBuffer::allocate(inbox_bytes, rs.device_id, /*uncached=*/true);
+                if (!pib.ok()) {
+                    return core::Status::Error(core::ErrorCode::OutOfMemory, "NemotronHMoeRunner: P2P inbox alloc failed");
+                }
+                rs.peer_inbox_buf[b] = std::move(pib.value());
+                rs.peer_inbox_f32[b] = rs.peer_inbox_buf[b].as<float>();
             }
-            rs.peer_inbox_buf     = std::move(pib.value());
+            auto psb = runtime::HipDeviceBuffer::allocate(256u, rs.device_id, /*uncached=*/true);
+            auto lcb = runtime::HipDeviceBuffer::allocate(256u, rs.device_id, /*uncached=*/true);
+            if (!psb.ok() || !lcb.ok()) {
+                return core::Status::Error(core::ErrorCode::OutOfMemory, "NemotronHMoeRunner: P2P signal buffer alloc failed");
+            }
             rs.peer_signal_buf    = std::move(psb.value());
             rs.local_done_ctr_buf = std::move(lcb.value());
-            rs.peer_inbox_f32     = rs.peer_inbox_buf.as<float>();
             rs.peer_signal_dev    = rs.peer_signal_buf.as<uint64_t>();
             rs.local_done_ctr_dev = rs.local_done_ctr_buf.as<uint32_t>();
             auto dg = runtime::HipDeviceGuard::make(rs.device_id);
@@ -1255,14 +1453,12 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
     {
         auto p_pin = runtime::HipPinnedBuffer::allocate(
             static_cast<size_t>(ws) * sizeof(const kernels::VTopKRow*),
-            runtime::kDefaultPinnedMallocFlags);
+            runtime::kCoherentPinnedMallocFlags);
         if (!p_pin.ok()) return p_pin.status();
         rank_vtopk_ptrs_pinned_ = std::move(p_pin.value());
         auto* ptrs = rank_vtopk_ptrs_pinned_.host_as<const kernels::VTopKRow*>();
         for (uint32_t r = 0u; r < ws; ++r) {
-            ptrs[r] = (r == 0u || tp_p2p_active_)
-                          ? ranks_[r].vtopk_local_dev
-                          : ranks_[r].vtopk_staging_pinned_.device_as<const kernels::VTopKRow>();
+            ptrs[r] = ranks_[r].vtopk_local_dev;
         }
         if (auto st = upload_bytes_to_device(
                 ranks_[0].device_id, rank_vtopk_ptrs_dev_, ptrs,
@@ -1556,7 +1752,9 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                 sp_rec.dt_bias_f32   = rw.dt_bias_f32;
                 if (auto st = rs.rec_pool.register_layer_params(sub_i, sp_rec); !st.ok()) return st;
             }
-            active_weight_bytes_acc += t_in->byte_size + t_outm->byte_size;
+            for (uint32_t r = 0u; r < ws; ++r) {
+                active_weight_bytes_acc += w_in_ranks[r].total_bytes() + w_out_ranks[r].total_bytes();
+            }
             param_count_acc += static_cast<uint64_t>(H) * (global_mamba_cfg_.proj_dim() + global_mamba_cfg_.d_inner());
         } else if (kind == LayerKind::Moe) {
             const uint32_t m = sub_i;
@@ -1624,7 +1822,9 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                         }
                     }
                 }
-                active_weight_bytes_acc += t_shu->byte_size + t_shd->byte_size;
+                for (uint32_t r = 0u; r < ws; ++r) {
+                    active_weight_bytes_acc += sh_up_ranks[r].total_bytes() + sh_dn_ranks[r].total_bytes();
+                }
                 param_count_acc += 2ull * static_cast<uint64_t>(H) * shared_ffn_;
             }
 
@@ -1637,27 +1837,39 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             std::vector<std::vector<kernels::WeightTensor>> rank_up_wts(ws, std::vector<kernels::WeightTensor>(n_experts_));
             std::vector<std::vector<kernels::WeightTensor>> rank_dn_wts(ws, std::vector<kernels::WeightTensor>(n_experts_));
 
-            // Read up_exps once for this layer
+            // Read up_exps once for this layer (trait-driven compact tail packing saves ~1.0-1.2 GiB!)
             if (auto st = read_gguf_tensor_raw(gguf, io, *t_up, raw_buf); !st.ok()) return st;
             for (uint32_t r = 0u; r < ws; ++r) {
                 auto& rs       = ranks_[r];
                 const auto& ms = moe_layer_shards[m][r];
-                const uint64_t up_rb = kernels::repacked_matrix_bytes(up_q, ms.expert_ffn_local, H);
+                const bool dyn_m = rs.dynamic_moe_cache_active && (rank_layer_is_dynamic[r][m] != 0u);
+                const uint64_t up_rb = kernels::repacked_compact_matrix_bytes(up_q, ms.expert_ffn_local, H);
                 repack_buf.resize(static_cast<size_t>(up_rb));
                 for (uint32_t e = 0u; e < n_experts_; ++e) {
                     const auto exp_span = std::span<const uint8_t>(
                         raw_buf.data() + static_cast<size_t>(e) * up_exp_raw_b, up_exp_raw_b);
-                    if (auto st = kernels::repack_gguf_rows_to_tile32x256(
+                    float w_scale = 1.0f;
+                    if (auto st = kernels::repack_gguf_rows_compact(
                             up_q, exp_span, ms.expert_ffn_offset,
-                            ms.expert_ffn_offset + ms.expert_ffn_local, H, repack_buf); !st.ok()) {
+                            ms.expert_ffn_offset + ms.expert_ffn_local, H, repack_buf, &w_scale); !st.ok()) {
                         return st;
                     }
-                    const float w_scale = kernels::compute_tile32x256_fp8_w_scale(
-                        up_q, repack_buf, ms.expert_ffn_local, H);
                     if (!std::isfinite(w_scale) || w_scale <= 0.0f) {
                         all_fp8_w_scales_finite_ = false;
                     }
-                    const void* dev_ptr = nullptr;
+                    const void* host_dev_ptr = nullptr;
+                    if (dyn_m || rank_exp_in_host[r][m][e] != 0u) {
+                        const uint64_t off = rank_host_moe_cursor[r];
+                        rank_host_moe_cursor[r] += align_up_256(up_rb);
+                        auto* h_dst = rs.host_moe_pinned_.host_as<uint8_t>() + off;
+                        std::memcpy(h_dst, repack_buf.data(), static_cast<size_t>(up_rb));
+                        host_dev_ptr = rs.host_moe_pinned_.device_as<uint8_t>() + off;
+                        if (dyn_m) {
+                            rs.moe_host_up_host[m][e] = h_dst;
+                            rs.moe_host_up_dev[m][e]  = host_dev_ptr;
+                        }
+                    }
+                    const void* dev_ptr = host_dev_ptr;
                     if (rank_exp_in_host[r][m][e] == 0u) {
                         auto d_res = rs.arena.alloc_static_weight(align_up_256(up_rb), kAlign256);
                         if (!d_res.ok()) return d_res.status();
@@ -1665,26 +1877,28 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                             return st;
                         }
                         dev_ptr = d_res.value().ptr;
-                    } else {
-                        const uint64_t off = rank_host_moe_cursor[r];
-                        rank_host_moe_cursor[r] += align_up_256(up_rb);
-                        std::memcpy(rs.host_moe_pinned_.host_as<uint8_t>() + off, repack_buf.data(), static_cast<size_t>(up_rb));
-                        dev_ptr = rs.host_moe_pinned_.device_as<uint8_t>() + off;
+                        if (dyn_m) {
+                            const int32_t slot = rs.dynamic_moe_cache.expert_vram_slot(m, e);
+                            if (slot >= 0 && static_cast<size_t>(slot) < rs.moe_vram_slot_up_dev[m].size()) {
+                                rs.moe_vram_slot_up_dev[m][static_cast<size_t>(slot)] = d_res.value().ptr;
+                            }
+                        }
                     }
-                    auto wt = kernels::WeightTensor::make_repacked(dev_ptr, ms.expert_ffn_local, H, up_q);
+                    auto wt = kernels::WeightTensor::make_repacked_compact(dev_ptr, ms.expert_ffn_local, H, up_q);
                     wt.fp8_w_scale = (std::isfinite(w_scale) && w_scale > 0.0f) ? w_scale : 1.0f;
                     rank_up_wts[r][e] = wt;
                 }
             }
 
-            // Read down_exps once for this layer
+            // Read down_exps once for this layer (trait-driven compact tail packing)
             if (auto st = read_gguf_tensor_raw(gguf, io, *t_dn, raw_buf); !st.ok()) return st;
             for (uint32_t r = 0u; r < ws; ++r) {
                 auto& rs       = ranks_[r];
                 const auto& ms = moe_layer_shards[m][r];
+                const bool dyn_m = rs.dynamic_moe_cache_active && (rank_layer_is_dynamic[r][m] != 0u);
                 const kernels::QuantId dn_eff_q = effective_col_slice_quant(
                     dn_q, ms.expert_ffn_offset, ms.expert_ffn_local);
-                const uint64_t dn_rb = kernels::repacked_matrix_bytes(dn_eff_q, H, ms.expert_ffn_local);
+                const uint64_t dn_rb = kernels::repacked_compact_matrix_bytes(dn_eff_q, H, ms.expert_ffn_local);
                 repack_buf.resize(static_cast<size_t>(dn_rb));
                 for (uint32_t e = 0u; e < n_experts_; ++e) {
                     const auto exp_span = std::span<const uint8_t>(
@@ -1699,16 +1913,27 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                         }
                         src_for_repack = slice_buf;
                     }
-                    if (auto st = kernels::repack_gguf_rows_to_tile32x256(
-                            dn_eff_q, src_for_repack, 0u, H, ms.expert_ffn_local, repack_buf); !st.ok()) {
+                    float w_scale = 1.0f;
+                    if (auto st = kernels::repack_gguf_rows_compact(
+                            dn_eff_q, src_for_repack, 0u, H, ms.expert_ffn_local, repack_buf, &w_scale); !st.ok()) {
                         return st;
                     }
-                    const float w_scale = kernels::compute_tile32x256_fp8_w_scale(
-                        dn_eff_q, repack_buf, H, ms.expert_ffn_local);
                     if (!std::isfinite(w_scale) || w_scale <= 0.0f) {
                         all_fp8_w_scales_finite_ = false;
                     }
-                    const void* dev_ptr = nullptr;
+                    const void* host_dev_ptr = nullptr;
+                    if (dyn_m || rank_exp_in_host[r][m][e] != 0u) {
+                        const uint64_t off = rank_host_moe_cursor[r];
+                        rank_host_moe_cursor[r] += align_up_256(dn_rb);
+                        auto* h_dst = rs.host_moe_pinned_.host_as<uint8_t>() + off;
+                        std::memcpy(h_dst, repack_buf.data(), static_cast<size_t>(dn_rb));
+                        host_dev_ptr = rs.host_moe_pinned_.device_as<uint8_t>() + off;
+                        if (dyn_m) {
+                            rs.moe_host_dn_host[m][e] = h_dst;
+                            rs.moe_host_dn_dev[m][e]  = host_dev_ptr;
+                        }
+                    }
+                    const void* dev_ptr = host_dev_ptr;
                     if (rank_exp_in_host[r][m][e] == 0u) {
                         auto d_res = rs.arena.alloc_static_weight(align_up_256(dn_rb), kAlign256);
                         if (!d_res.ok()) return d_res.status();
@@ -1716,13 +1941,14 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                             return st;
                         }
                         dev_ptr = d_res.value().ptr;
-                    } else {
-                        const uint64_t off = rank_host_moe_cursor[r];
-                        rank_host_moe_cursor[r] += align_up_256(dn_rb);
-                        std::memcpy(rs.host_moe_pinned_.host_as<uint8_t>() + off, repack_buf.data(), static_cast<size_t>(dn_rb));
-                        dev_ptr = rs.host_moe_pinned_.device_as<uint8_t>() + off;
+                        if (dyn_m) {
+                            const int32_t slot = rs.dynamic_moe_cache.expert_vram_slot(m, e);
+                            if (slot >= 0 && static_cast<size_t>(slot) < rs.moe_vram_slot_dn_dev[m].size()) {
+                                rs.moe_vram_slot_dn_dev[m][static_cast<size_t>(slot)] = d_res.value().ptr;
+                            }
+                        }
                     }
-                    auto wt = kernels::WeightTensor::make_repacked(dev_ptr, H, ms.expert_ffn_local, dn_eff_q);
+                    auto wt = kernels::WeightTensor::make_repacked_compact(dev_ptr, H, ms.expert_ffn_local, dn_eff_q);
                     wt.fp8_w_scale = (std::isfinite(w_scale) && w_scale > 0.0f) ? w_scale : 1.0f;
                     rank_dn_wts[r][e] = wt;
                 }
@@ -1748,7 +1974,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                 mc.router_activation     = kernels::MoeRouterActivation::Sigmoid;
                 mc.normalize_weights     = expert_weights_norm_;
                 mc.weight_scale          = expert_weights_scale_;
-                mc.max_slab_tokens       = kernels::kDefaultMoePrefillSlabToks;
+                mc.max_slab_tokens       = moe_slab_tokens_;
 
                 blocks::MoeBlockWeights mw{};
                 mw.router_w_f32    = rtr_w_dev[r];
@@ -1759,8 +1985,16 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                 rs.layers[l].moe   = blocks::MoeBlock(mc, mw);
                 if (auto st = rs.layers[l].moe.validate(); !st.ok()) return st;
             }
-            // Active routed bytes per single token = top_k / n_experts of layer expert bytes
-            active_weight_bytes_acc += (t_up->byte_size + t_dn->byte_size) * expert_used_count_ / n_experts_;
+            // Active routed bytes per single token = router + top_k / n_experts of repacked expert bytes across all ranks
+            uint64_t layer_exp_repacked_total = 0ull;
+            for (uint32_t r = 0u; r < ws; ++r) {
+                layer_exp_repacked_total +=
+                    static_cast<uint64_t>(n_experts_) *
+                    (rank_up_wts[r][0].total_bytes() + rank_dn_wts[r][0].total_bytes());
+            }
+            active_weight_bytes_acc +=
+                static_cast<uint64_t>(n_experts_) * H * sizeof(float) +
+                (layer_exp_repacked_total * expert_used_count_) / std::max<uint32_t>(1u, n_experts_);
             param_count_acc += 2ull * static_cast<uint64_t>(expert_used_count_) * H * expert_ffn_;
         } else {
             // Attention layer (NoPE GQA)
@@ -1847,7 +2081,11 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
                 ranks_[r].layers[l].attn = blocks::AttentionBlock(ac, aw_ranks[r]);
                 if (auto st = ranks_[r].layers[l].attn.validate(); !st.ok()) return st;
             }
-            active_weight_bytes_acc += t_q->byte_size + t_k->byte_size + t_v->byte_size + t_o->byte_size;
+            for (uint32_t r = 0u; r < ws; ++r) {
+                active_weight_bytes_acc +=
+                    aw_ranks[r].W_q.total_bytes() + aw_ranks[r].W_k.total_bytes() +
+                    aw_ranks[r].W_v.total_bytes() + aw_ranks[r].W_o.total_bytes();
+            }
             param_count_acc += 2ull * static_cast<uint64_t>(H) * (spec_.n_head_q + spec_.n_head_kv) * spec_.head_dim;
         }
     }
@@ -1873,9 +2111,29 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
     }
     if (auto st = tp_world_.synchronize_all(); !st.ok()) return st;
 
+    uint64_t lm_head_repacked_total = 0ull;
+    for (uint32_t r = 0u; r < ws; ++r) {
+        lm_head_repacked_total += ranks_[r].lm_head.weights().W_lm_head.total_bytes();
+    }
     layer_weight_bytes_        = (n_layers > 0u) ? (active_weight_bytes_acc / n_layers) : 0ull;
-    total_active_weight_bytes_ = active_weight_bytes_acc + t_out->byte_size;
+    total_active_weight_bytes_ = active_weight_bytes_acc + lm_head_repacked_total;
     layer_param_count_         = (n_layers > 0u) ? (param_count_acc / n_layers) : 0ull;
+
+    // Configure RooflineProfiler aggregate GDDR bandwidth & pre-allocate GPU timing events if active
+    {
+        double total_peak_bw = 0.0;
+        for (const auto& rinfo : tp_world_.config().ranks) {
+            total_peak_bw += (rinfo.bandwidth_gbps > 0.0) ? rinfo.bandwidth_gbps : 640.0;
+        }
+        if (total_peak_bw <= 0.0) {
+            total_peak_bw = 640.0;
+        }
+        roofline_profiler_.set_peak_gddr_gbps(total_peak_bw);
+        if (roofline_profiler_.is_enabled() && !ranks_.empty()) {
+            const size_t needed_events = static_cast<size_t>(n_layers) * 8u + 64u;
+            (void)roofline_profiler_.reserve_gpu_events(needed_events, ranks_[0].device_id);
+        }
+    }
 
     if (!ranks_.empty()) {
         const auto& r0 = ranks_[0];
@@ -1890,6 +2148,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             " dyn_mib=" + std::to_string(vt.dynamic_pool.capacity_bytes >> 20u) +
             " moe_vram_experts=" + std::to_string(r0.moe_vram_experts) +
             " moe_host_experts=" + std::to_string(r0.moe_host_experts) +
+            " dynamic_moe_cache=" + std::string(r0.dynamic_moe_cache_active ? "1" : "0") +
             " host_moe_pinned_mib=" + std::to_string(host_pin_mib);
         (void)core::log_diag_info(
             "engine", "nemotron_h_moe",
@@ -2130,7 +2389,7 @@ core::Status NemotronHMoeRunner::record_single_gpu_forward(
             rfi.tree_parents_dev = is_verify ? rs.tree_parent_dev : nullptr;
             rfi.update_state     = !is_verify;
             rfi.record_spec_tail = is_verify;
-            rfi.max_slab_chunks  = kernels::kMamba2DefaultSlabChunks;
+            rfi.max_slab_chunks  = mamba_slab_chunks_;
             rfi.split_k_override = gemm_split_k_override_;
             rfi.lora_hook        = load_cfg_.lora_hook;
             rfi.profiler         = &roofline_profiler_;
@@ -2142,10 +2401,17 @@ core::Status NemotronHMoeRunner::record_single_gpu_forward(
                 return st;
             }
         } else if (layer.kind == LayerKind::Moe) {
+            int32_t* mirror_dev =
+                (rs.dynamic_moe_cache_active && T <= rs.router_mirror_max_t &&
+                 rs.router_ids_mirror_pinned_.valid())
+                    ? (rs.router_ids_mirror_pinned_.device_as<int32_t>() +
+                       static_cast<size_t>(layer.sub_index) * rs.router_mirror_max_t * expert_used_count_)
+                    : nullptr;
             if (auto st = layer.moe.forward_local(
                     stream, rs.h_norm_f16, rs.sublayer_f32, T,
                     rs.sublayer_work_slab, rs.sublayer_work_bytes,
-                    load_cfg_.lora_hook, gemm_split_k_override_, &roofline_profiler_); !st.ok()) {
+                    load_cfg_.lora_hook, gemm_split_k_override_, &roofline_profiler_,
+                    nullptr, nullptr, mirror_dev); !st.ok()) {
                 return st;
             }
         } else {
@@ -2346,8 +2612,9 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
     for (uint32_t l = 0u; l < n_layers; ++l) {
         auto& layer = rs.layers[l];
         const uint32_t phase_id = l + 1u;
+        const uint32_t ib       = phase_id & 1u;
         kernels::GemmPeerPushF16 pp{};
-        pp.peer_dst_f16       = peer.peer_inbox_f32;
+        pp.peer_dst_f16       = peer.peer_inbox_f32[ib];
         pp.local_done_counter = rs.local_done_ctr_dev;
         pp.peer_signal_dev    = peer.peer_signal_dev;
         pp.step_params_dev    = sp_dev;
@@ -2355,6 +2622,7 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
         pp.local_also_f16     = false;
 
         const bool use_fused_pp = (load_cfg_.lora_hook == nullptr);
+        bool local_is_f16       = false;
         if (layer.kind == LayerKind::Mamba2) {
             const auto& mcfg = layer.recurrent.config().mamba;
             const size_t proj_b = align_up_256_sz(static_cast<size_t>(T) * mcfg.proj_dim() * sizeof(uint16_t));
@@ -2364,6 +2632,11 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
             blocks::RecurrentScratchBuffers rsb{
                 base, base + proj_b, base + proj_b + yn_b, gm_b,
                 base + proj_b + yn_b + gm_b, rs.sublayer_work_bytes - (proj_b + yn_b + gm_b)};
+            const bool can_fuse_m = use_fused_pp &&
+                                    kernels::can_fuse_gemm_peer_push_f16(
+                                        H, mcfg.d_inner(), T, false, gemm_split_k_override_);
+            pp.local_also_f16 = can_fuse_m;
+            local_is_f16      = can_fuse_m;
             blocks::RecurrentForwardInputs rfi{};
             rfi.x_norm_f16       = rs.h_norm_f16;
             rfi.out_partial_f32  = rs.sublayer_f32;
@@ -2373,7 +2646,7 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
             rfi.tree_parents_dev = is_verify ? rs.tree_parent_dev : nullptr;
             rfi.update_state     = !is_verify;
             rfi.record_spec_tail = is_verify;
-            rfi.max_slab_chunks  = kernels::kMamba2DefaultSlabChunks;
+            rfi.max_slab_chunks  = mamba_slab_chunks_;
             rfi.split_k_override = gemm_split_k_override_;
             rfi.lora_hook        = load_cfg_.lora_hook;
             rfi.profiler         = (r == 0u) ? &roofline_profiler_ : nullptr;
@@ -2381,17 +2654,23 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
             if (auto st = layer.recurrent.forward_local(stream, rfi, rsb); !st.ok()) return st;
             if (!use_fused_pp) {
                 if (auto st = kernels::launch_push_peer_and_signal_f32_to_f16(
-                        stream, rs.sublayer_f32, peer.peer_inbox_f32, static_cast<uint64_t>(T) * H,
+                        stream, rs.sublayer_f32, peer.peer_inbox_f32[ib], static_cast<uint64_t>(T) * H,
                         rs.local_done_ctr_dev, peer.peer_signal_dev, sp_dev, phase_id); !st.ok()) {
                     return st;
                 }
             }
         } else if (layer.kind == LayerKind::Moe) {
+            int32_t* mirror_dev =
+                (rs.dynamic_moe_cache_active && T <= rs.router_mirror_max_t &&
+                 rs.router_ids_mirror_pinned_.valid())
+                    ? (rs.router_ids_mirror_pinned_.device_as<int32_t>() +
+                       static_cast<size_t>(layer.sub_index) * rs.router_mirror_max_t * expert_used_count_)
+                    : nullptr;
             if (auto st = layer.moe.forward_local(
                     stream, rs.h_norm_f16, rs.sublayer_f32, T,
                     rs.sublayer_work_slab, rs.sublayer_work_bytes,
                     load_cfg_.lora_hook, gemm_split_k_override_,
-                    (r == 0u) ? &roofline_profiler_ : nullptr, &pp); !st.ok()) {
+                    (r == 0u) ? &roofline_profiler_ : nullptr, &pp, nullptr, mirror_dev); !st.ok()) {
                 return st;
             }
         } else {
@@ -2412,6 +2691,12 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
             asb.gemm_bytes   = gm_b;
             asb.fa2_scratch  = base + q_b + k_b + v_b + ao_b + gm_b;
             asb.fa2_bytes    = rs.sublayer_work_bytes - (q_b + k_b + v_b + ao_b + gm_b);
+
+            const bool can_fuse_a = use_fused_pp &&
+                                    kernels::can_fuse_gemm_peer_push_f16(
+                                        H, q_dim, T, false, gemm_split_k_override_);
+            pp.local_also_f16 = can_fuse_a;
+            local_is_f16      = can_fuse_a;
 
             const auto& lp = rs.kv_pools.layer(layer.sub_index);
             blocks::AttentionForwardInputs afi{};
@@ -2436,7 +2721,7 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
             if (auto st = layer.attn.forward_local(stream, afi, asb); !st.ok()) return st;
             if (!use_fused_pp) {
                 if (auto st = kernels::launch_push_peer_and_signal_f32_to_f16(
-                        stream, rs.sublayer_f32, peer.peer_inbox_f32, static_cast<uint64_t>(T) * H,
+                        stream, rs.sublayer_f32, peer.peer_inbox_f32[ib], static_cast<uint64_t>(T) * H,
                         rs.local_done_ctr_dev, peer.peer_signal_dev, sp_dev, phase_id); !st.ok()) {
                     return st;
                 }
@@ -2458,17 +2743,18 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
 
         const bool is_last = (l + 1u == n_layers);
         kernels::MTurnParams mt{};
-        mt.residual_f32     = rs.residual_f32;
-        mt.delta_f32        = rs.sublayer_f32;
-        mt.delta_peer_f16   = rs.peer_inbox_f32;
-        mt.peer_first_order = (r == 1u); // Deterministic r0 + r1 sum order!
-        mt.wait_signal_dev  = rs.peer_signal_dev;
-        mt.wait_phase_id    = phase_id;
-        mt.tap_out_f16      = tap_dst;
-        mt.step_params_dev  = sp_dev;
-        mt.T                = T;
-        mt.H                = H;
-        mt.rms_eps          = spec_.rms_eps;
+        mt.residual_f32       = rs.residual_f32;
+        mt.delta_f32          = rs.sublayer_f32;
+        mt.delta_peer_f16     = rs.peer_inbox_f32[ib];
+        mt.local_delta_is_f16 = local_is_f16;
+        mt.peer_first_order   = (r == 1u); // Deterministic r0 + r1 sum order!
+        mt.wait_signal_dev    = rs.peer_signal_dev;
+        mt.wait_phase_id      = phase_id;
+        mt.tap_out_f16        = tap_dst;
+        mt.step_params_dev    = sp_dev;
+        mt.T                  = T;
+        mt.H                  = H;
+        mt.rms_eps            = spec_.rms_eps;
         if (!is_last) {
             mt.pre_norm_w_f32 = rs.layers[l + 1u].pre_norm_w_f32;
             mt.norm_out_f16   = rs.h_norm_f16;
@@ -2522,6 +2808,283 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
     dsp.mailbox_dev        = mailbox_.device_ptr();
     dsp.T                  = T_lm;
     dsp.n_nodes            = is_verify ? active_tree_nodes : 1u;
+    dsp.history_len        = history_len;
+    dsp.temperature        = sampling.temperature;
+    dsp.top_k              = sampling.top_k;
+    dsp.top_p              = sampling.top_p;
+    dsp.min_p              = sampling.min_p;
+    dsp.typical_p          = sampling.typical_p;
+    dsp.repeat_penalty     = sampling.repeat_penalty;
+    dsp.presence_penalty   = sampling.presence_penalty;
+    dsp.frequency_penalty  = sampling.frequency_penalty;
+    dsp.rng_seed           = sampling.rng_seed;
+    dsp.rng_counter        = sampling.rng_counter;
+    return blocks::LmHeadBlock::merge_ranks_and_sample(
+        stream, rank_vtopk_ptrs_dev_, 2u, merged_vtopk_dev_, dsp);
+#endif
+}
+
+core::Status NemotronHMoeRunner::record_tp2_p2p_prefill_rank(
+    uint32_t r,
+    runtime::HipStream& stream,
+    uint32_t rec_slot,
+    uint32_t T,
+    uint32_t T_lm,
+    uint32_t pos_base,
+    uint32_t n_kv,
+    bool compute_logits,
+    bool capture_header_taps,
+    bool use_prefill_pinned_taps,
+    uint32_t prefill_tap_row_offset,
+    const SamplingConfig& sampling,
+    uint32_t history_len,
+    bool use_grammar) {
+#if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
+    (void)r; (void)stream; (void)rec_slot; (void)T; (void)T_lm; (void)pos_base; (void)n_kv;
+    (void)compute_logits; (void)capture_header_taps; (void)use_prefill_pinned_taps;
+    (void)prefill_tap_row_offset; (void)sampling; (void)history_len; (void)use_grammar;
+    return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
+#else
+    auto& rs   = ranks_[r];
+    auto& peer = ranks_[1u - r];
+    const uint32_t H = spec_.hidden_size;
+    const runtime::StepParams* sp_dev = rs.step_params.device_ptr();
+    const uint64_t tp_elems = static_cast<uint64_t>(T) * H;
+    const bool use_tp_q8    = runtime::should_use_tp_q8_allreduce(2u, T, tp_q8_prefill_threshold_);
+    const auto q8_layout    = runtime::compute_tp_q8_slab_layout(tp_elems);
+    auto q8_q_ptr = [&](void* base) noexcept -> int8_t* {
+        return reinterpret_cast<int8_t*>(static_cast<uint8_t*>(base) + q8_layout.quants_offset);
+    };
+    auto q8_s_ptr = [&](void* base) noexcept -> uint16_t* {
+        return reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(base) + q8_layout.scales_offset);
+    };
+
+    {
+        bench::RooflineProfiler::ScopedGpuPhase prof(
+            (r == 0u) ? &roofline_profiler_ : nullptr, stream, bench::Phase::Other,
+            static_cast<uint64_t>(T) * H * sizeof(float));
+        if (auto st = kernels::embed_lookup_repacked(
+                stream, rs.W_embd, rs.active_tokens_dev, T, rs.residual_f32, 1.0f); !st.ok()) {
+            return st;
+        }
+    }
+    {
+        kernels::MTurnParams mt0{};
+        mt0.residual_f32   = rs.residual_f32;
+        mt0.pre_norm_w_f32 = rs.layers[0].pre_norm_w_f32;
+        mt0.norm_out_f16   = rs.h_norm_f16;
+        mt0.T              = T;
+        mt0.H              = H;
+        mt0.rms_eps        = spec_.rms_eps;
+        if (auto st = kernels::launch_m_turn(stream, mt0); !st.ok()) {
+            return st;
+        }
+    }
+
+    const uint32_t n_layers = spec_.n_layers;
+    const bool use_fused_pp = (load_cfg_.lora_hook == nullptr);
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        auto& layer = rs.layers[l];
+        const uint32_t phase_id = l + 1u;
+        const uint32_t ib       = phase_id & 1u;
+
+        kernels::GemmPeerPushQ8  qp8{};
+        kernels::GemmPeerPushF16 pp{};
+        if (use_tp_q8) {
+            qp8.local_dst_q        = q8_q_ptr(rs.local_q8_slab_dev);
+            qp8.local_dst_scales   = q8_s_ptr(rs.local_q8_slab_dev);
+            qp8.peer_dst_q         = q8_q_ptr(peer.peer_inbox_f32[ib]);
+            qp8.peer_dst_scales    = q8_s_ptr(peer.peer_inbox_f32[ib]);
+            qp8.local_done_counter = rs.local_done_ctr_dev;
+            qp8.peer_signal_dev    = peer.peer_signal_dev;
+            qp8.step_params_dev    = sp_dev;
+            qp8.phase_id           = phase_id;
+        } else {
+            pp.peer_dst_f16       = peer.peer_inbox_f32[ib];
+            pp.local_done_counter = rs.local_done_ctr_dev;
+            pp.peer_signal_dev    = peer.peer_signal_dev;
+            pp.step_params_dev    = sp_dev;
+            pp.phase_id           = phase_id;
+            pp.local_also_f16     = false;
+        }
+
+        if (layer.kind == LayerKind::Mamba2) {
+            const auto& mcfg = layer.recurrent.config().mamba;
+            const size_t proj_b = align_up_256_sz(static_cast<size_t>(T) * mcfg.proj_dim() * sizeof(uint16_t));
+            const size_t yn_b   = align_up_256_sz(static_cast<size_t>(T) * mcfg.d_inner() * sizeof(uint16_t));
+            const size_t gm_b   = align_up_256_sz(layer.recurrent.required_gemm_scratch_bytes(T, gemm_split_k_override_));
+            auto* base          = static_cast<uint8_t*>(rs.sublayer_work_slab);
+            blocks::RecurrentScratchBuffers rsb{
+                base, base + proj_b, base + proj_b + yn_b, gm_b,
+                base + proj_b + yn_b + gm_b, rs.sublayer_work_bytes - (proj_b + yn_b + gm_b)};
+            blocks::RecurrentForwardInputs rfi{};
+            rfi.x_norm_f16       = rs.h_norm_f16;
+            rfi.out_partial_f32  = rs.sublayer_f32;
+            rfi.state_pool       = &rs.rec_pool;
+            rfi.seq_id           = rec_slot;
+            rfi.T                = T;
+            rfi.update_state     = true;
+            rfi.record_spec_tail = false;
+            rfi.max_slab_chunks  = mamba_slab_chunks_;
+            rfi.split_k_override = gemm_split_k_override_;
+            rfi.lora_hook        = load_cfg_.lora_hook;
+            rfi.profiler         = (r == 0u) ? &roofline_profiler_ : nullptr;
+            if (use_fused_pp) {
+                if (use_tp_q8) rfi.peer_push_q8 = &qp8;
+                else           rfi.peer_push_f16 = &pp;
+            }
+            if (auto st = layer.recurrent.forward_local(stream, rfi, rsb); !st.ok()) return st;
+        } else if (layer.kind == LayerKind::Moe) {
+            if (auto st = layer.moe.forward_local(
+                    stream, rs.h_norm_f16, rs.sublayer_f32, T,
+                    rs.sublayer_work_slab, rs.sublayer_work_bytes,
+                    load_cfg_.lora_hook, gemm_split_k_override_,
+                    (r == 0u) ? &roofline_profiler_ : nullptr,
+                    use_tp_q8 ? nullptr : &pp,
+                    use_tp_q8 ? &qp8 : nullptr); !st.ok()) {
+                return st;
+            }
+        } else {
+            const uint32_t q_dim  = rs.kv_assign.q_head_count * spec_.head_dim;
+            const uint32_t kv_dim = rs.kv_assign.kv_head_count * spec_.head_dim;
+            const size_t q_b  = align_up_256_sz(static_cast<size_t>(T) * q_dim * sizeof(uint16_t));
+            const size_t k_b  = align_up_256_sz(static_cast<size_t>(T) * kv_dim * sizeof(uint16_t));
+            const size_t v_b  = align_up_256_sz(static_cast<size_t>(T) * kv_dim * sizeof(uint16_t));
+            const size_t ao_b = align_up_256_sz(static_cast<size_t>(T) * q_dim * sizeof(uint16_t));
+            const size_t gm_b = align_up_256_sz(layer.attn.required_gemm_scratch_bytes(T, gemm_split_k_override_));
+            auto* base        = static_cast<uint8_t*>(rs.sublayer_work_slab);
+            blocks::AttentionScratchBuffers asb{};
+            asb.q_f16        = base;
+            asb.k_f16        = base + q_b;
+            asb.v_f16        = base + q_b + k_b;
+            asb.attn_out_f16 = base + q_b + k_b + v_b;
+            asb.gemm_scratch = base + q_b + k_b + v_b + ao_b;
+            asb.gemm_bytes   = gm_b;
+            asb.fa2_scratch  = base + q_b + k_b + v_b + ao_b + gm_b;
+            asb.fa2_bytes    = rs.sublayer_work_bytes - (q_b + k_b + v_b + ao_b + gm_b);
+            const auto& lp   = rs.kv_pools.layer(layer.sub_index);
+            blocks::AttentionForwardInputs afi{};
+            afi.x_norm_f16       = rs.h_norm_f16;
+            afi.out_partial_f32  = rs.sublayer_f32;
+            afi.k_pool_dev       = lp.k_pool_dev;
+            afi.v_pool_dev       = lp.v_pool_dev;
+            afi.step_params_dev  = sp_dev;
+            afi.block_table_dev  = rs.kv_pools.full_block_table_dev();
+            afi.write_slots_dev  = rs.kv_pools.write_slots_dev();
+            afi.T                = T;
+            afi.n_kv             = n_kv;
+            afi.pos_base         = pos_base;
+            afi.max_n_kv_hint    = n_kv;
+            afi.split_k_override = gemm_split_k_override_;
+            afi.lora_hook        = load_cfg_.lora_hook;
+            afi.profiler         = (r == 0u) ? &roofline_profiler_ : nullptr;
+            if (use_fused_pp) {
+                if (use_tp_q8) afi.peer_push_q8 = &qp8;
+                else           afi.peer_push_f16 = &pp;
+            }
+            if (auto st = layer.attn.forward_local(stream, afi, asb); !st.ok()) return st;
+        }
+
+        if (!use_fused_pp && layer.kind != LayerKind::Moe) {
+            if (use_tp_q8) {
+                kernels::PushPeerQ8Params qp{};
+                qp.src_f32          = rs.sublayer_f32;
+                qp.local_dst_q      = qp8.local_dst_q;
+                qp.local_dst_scales = qp8.local_dst_scales;
+                qp.peer_dst_q       = qp8.peer_dst_q;
+                qp.peer_dst_scales  = qp8.peer_dst_scales;
+                qp.count            = tp_elems;
+                if (auto st = kernels::launch_push_peer_q8(stream, qp); !st.ok()) return st;
+                if (auto st = kernels::launch_signal_peer_u64(stream, peer.peer_signal_dev, sp_dev, phase_id); !st.ok()) return st;
+            } else {
+                if (auto st = kernels::launch_push_peer_and_signal_f32_to_f16(
+                        stream, rs.sublayer_f32, peer.peer_inbox_f32[ib], tp_elems,
+                        rs.local_done_ctr_dev, peer.peer_signal_dev, sp_dev, phase_id); !st.ok()) {
+                    return st;
+                }
+            }
+        }
+
+        void* tap_dst = nullptr;
+        if (auto it = tap_layer_to_slot_.find(l); it != tap_layer_to_slot_.end()) {
+            const uint32_t slot = it->second;
+            if (capture_header_taps && slot < rs.header_tap_bufs_f16.size()) {
+                tap_dst = rs.header_tap_bufs_f16[slot];
+            } else if (use_prefill_pinned_taps && slot < rs.prefill_tap_bufs_f16.size()) {
+                tap_dst = static_cast<uint8_t*>(rs.prefill_tap_bufs_f16[slot]) +
+                          static_cast<size_t>(prefill_tap_row_offset) * H * sizeof(uint16_t);
+            } else if (slot < rs.tap_bufs_f16.size()) {
+                tap_dst = rs.tap_bufs_f16[slot];
+            }
+        }
+
+        const bool is_last = (l + 1u == n_layers);
+        kernels::MTurnParams mt{};
+        mt.residual_f32     = rs.residual_f32;
+        mt.delta_f32        = use_tp_q8 ? nullptr : rs.sublayer_f32;
+        mt.delta_peer_f16   = use_tp_q8 ? nullptr : rs.peer_inbox_f32[ib];
+        mt.delta_local_q8        = use_tp_q8 ? q8_q_ptr(rs.local_q8_slab_dev) : nullptr;
+        mt.delta_local_q8_scales = use_tp_q8 ? q8_s_ptr(rs.local_q8_slab_dev) : nullptr;
+        mt.delta_peer_q8         = use_tp_q8 ? q8_q_ptr(rs.peer_inbox_f32[ib]) : nullptr;
+        mt.delta_peer_q8_scales  = use_tp_q8 ? q8_s_ptr(rs.peer_inbox_f32[ib]) : nullptr;
+        mt.peer_first_order = (r == 1u);
+        mt.wait_signal_dev  = rs.peer_signal_dev;
+        mt.wait_phase_id    = phase_id;
+        mt.tap_out_f16      = tap_dst;
+        mt.step_params_dev  = sp_dev;
+        mt.T                = T;
+        mt.H                = H;
+        mt.rms_eps          = spec_.rms_eps;
+        if (!is_last) {
+            mt.pre_norm_w_f32 = rs.layers[l + 1u].pre_norm_w_f32;
+            mt.norm_out_f16   = rs.h_norm_f16;
+        } else if (compute_logits && T_lm == T) {
+            mt.pre_norm_w_f32 = rs.output_norm_w;
+            mt.norm_out_f16   = rs.h_norm_f16;
+        }
+        if (auto st = kernels::launch_m_turn(stream, mt); !st.ok()) return st;
+    }
+
+    if (!compute_logits) {
+        return core::Status::Ok();
+    }
+
+    const uint32_t lm_start = T - T_lm;
+    blocks::LmHeadLocalInputs lhi{};
+    lhi.residual_f32           = rs.residual_f32 + static_cast<size_t>(lm_start) * H;
+    lhi.norm_f16_buf           = static_cast<uint8_t*>(rs.h_norm_f16) +
+                                 static_cast<size_t>(lm_start) * H * sizeof(uint16_t);
+    lhi.logits_local_f32       = rs.logits_f32;
+    lhi.vtopk_local_dev        = rs.vtopk_local_dev;
+    lhi.gemm_scratch           = rs.lm_gemm_scratch;
+    lhi.gemm_scratch_bytes     = rs.lm_gemm_scratch_b;
+    lhi.vtopk_scratch          = rs.vtopk_scratch;
+    lhi.vtopk_scratch_bytes    = rs.vtopk_scratch_b;
+    lhi.step_params_dev        = sp_dev;
+    lhi.grammar_bitmask_dev    = use_grammar ? rs.grammar_mask_dev : nullptr;
+    lhi.bitmask_stride_words   = use_grammar ? rs.bitmask_words : 0u;
+    lhi.T                      = T_lm;
+    lhi.skip_norm              = (T_lm == T);
+    lhi.preserve_scaled_logits = load_cfg_.capture_full_logits;
+    lhi.split_k_override       = gemm_split_k_override_;
+    lhi.lora_hook              = load_cfg_.lora_hook;
+    lhi.profiler               = (r == 0u) ? &roofline_profiler_ : nullptr;
+    if (auto st = rs.lm_head.forward_local_logits_and_vtopk(stream, lhi); !st.ok()) return st;
+
+    const uint32_t vtopk_phase = n_layers + 1u;
+    if (r == 1u) {
+        return kernels::launch_signal_peer_u64(stream, peer.peer_signal_dev, sp_dev, vtopk_phase);
+    }
+    if (auto st = kernels::launch_wait_peer_signal_u64(stream, rs.peer_signal_dev, sp_dev, vtopk_phase); !st.ok()) {
+        return st;
+    }
+    kernels::DfsSampleParams dsp{};
+    dsp.vtopk_dev          = merged_vtopk_dev_;
+    dsp.history_tokens_dev = (history_len > 0u) ? rs.history_tokens_dev : nullptr;
+    dsp.step_params_dev    = sp_dev;
+    dsp.mailbox_dev        = mailbox_.device_ptr();
+    dsp.T                  = T_lm;
+    dsp.n_nodes            = 1u;
     dsp.history_len        = history_len;
     dsp.temperature        = sampling.temperature;
     dsp.top_k              = sampling.top_k;
@@ -2597,7 +3160,37 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
             }
 
             auto* stage = rs.step_staging_pinned_.host_as<uint8_t>();
-            size_t soff = 0u;
+            // Pack [active_tokens, positions, tree_parents, draft_probs, tree_masks] into ONE contiguous H2D copy!
+            if (is_verify) {
+                std::memcpy(stage, tokens.data(), tokens.size() * sizeof(int32_t));
+                if (!positions.empty()) {
+                    std::memcpy(stage + rs.off_positions_b, positions.data(), positions.size() * sizeof(int32_t));
+                }
+                if (!tree_parents.empty()) {
+                    std::memcpy(stage + rs.off_tree_parent_b, tree_parents.data(), tree_parents.size() * sizeof(int32_t));
+                }
+                if (!draft_probs.empty()) {
+                    std::memcpy(stage + rs.off_draft_probs_b, draft_probs.data(), draft_probs.size() * sizeof(float));
+                }
+                if (!tree_masks.empty()) {
+                    std::memcpy(stage + rs.off_tree_mask_b, tree_masks.data(), tree_masks.size() * sizeof(uint32_t));
+                }
+                const hipError_t err = hipMemcpyAsync(
+                    rs.step_meta_block_dev, stage, rs.verify_pack_bytes,
+                    hipMemcpyHostToDevice, strm.native_handle());
+                if (err != hipSuccess) {
+                    return runtime::hip_error_status(err, "NemotronHMoeRunner: verify meta pack H2D", rs.device_id);
+                }
+            } else {
+                const size_t tb = tokens.size() * sizeof(int32_t);
+                std::memcpy(stage, tokens.data(), tb);
+                const hipError_t err = hipMemcpyAsync(
+                    rs.active_tokens_dev, stage, tb, hipMemcpyHostToDevice, strm.native_handle());
+                if (err != hipSuccess) {
+                    return runtime::hip_error_status(err, "NemotronHMoeRunner: active_tokens H2D", rs.device_id);
+                }
+            }
+            size_t soff = rs.verify_pack_bytes;
             auto stage_copy = [&](void* dst_dev, const void* src, size_t bytes) -> core::Status {
                 if (bytes == 0u) return core::Status::Ok();
                 std::memcpy(stage + soff, src, bytes);
@@ -2609,22 +3202,6 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                 }
                 return core::Status::Ok();
             };
-
-            if (auto st = stage_copy(rs.active_tokens_dev, tokens.data(), tokens.size() * sizeof(int32_t)); !st.ok()) return st;
-            if (is_verify) {
-                if (!positions.empty()) {
-                    if (auto st = stage_copy(rs.positions_dev, positions.data(), positions.size() * sizeof(int32_t)); !st.ok()) return st;
-                }
-                if (!tree_parents.empty()) {
-                    if (auto st = stage_copy(rs.tree_parent_dev, tree_parents.data(), tree_parents.size() * sizeof(int32_t)); !st.ok()) return st;
-                }
-                if (!draft_probs.empty()) {
-                    if (auto st = stage_copy(rs.draft_probs_dev, draft_probs.data(), draft_probs.size() * sizeof(float)); !st.ok()) return st;
-                }
-                if (!tree_masks.empty()) {
-                    if (auto st = stage_copy(rs.tree_mask_dev, tree_masks.data(), tree_masks.size() * sizeof(uint32_t)); !st.ok()) return st;
-                }
-            }
             if (use_grammar) {
                 const size_t max_w = static_cast<size_t>(T_lm) * rs.bitmask_words;
                 const size_t copy_w = std::min(grammar_bitmask.size(), max_w);
@@ -2788,8 +3365,23 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                 return st;
             }
         }
+    } else if (tp_p2p_active_ && !tp_world_.config().same_gpu_virtual) {
+        // 3b. Physical TP=2 BAR1-signaled Prefill (T > 16): single parallel_for_ranks pass, 0 host barriers!
+        if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+                auto& strm = tp_world_.stream(r);
+                auto  dg   = runtime::HipDeviceGuard::make(ranks_[r].device_id);
+                if (!dg.ok()) return dg.status();
+                auto rst = record_tp2_p2p_prefill_rank(
+                    r, strm, rec_slot, T, T_lm, pos_base, n_kv_after,
+                    compute_logits, capture_header_taps, use_prefill_pinned_taps,
+                    prefill_tap_row_offset, sampling, hist_len, use_grammar);
+                strm.flush();
+                return rst;
+            }); !st.ok()) {
+            return st;
+        }
     } else {
-        // 4. General N-GPU TP path (supports --tp-same-gpu, Windows multi-GPU, prefill T > 16, & Q8 AllReduce)
+        // 4. General N-GPU TP path (supports --tp-same-gpu, Windows multi-GPU, & Q8 AllReduce)
         const uint32_t H = spec_.hidden_size;
         std::vector<float*> partial_ptrs(ws, nullptr);
         for (uint32_t r = 0u; r < ws; ++r) {
@@ -2843,18 +3435,25 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                         rfi.tree_parents_dev = is_verify ? rs.tree_parent_dev : nullptr;
                         rfi.update_state     = !is_verify;
                         rfi.record_spec_tail = is_verify;
-                        rfi.max_slab_chunks  = kernels::kMamba2DefaultSlabChunks;
+                        rfi.max_slab_chunks  = mamba_slab_chunks_;
                         rfi.split_k_override = gemm_split_k_override_;
                         rfi.lora_hook        = load_cfg_.lora_hook;
                         rfi.profiler         = (r == 0u) ? &roofline_profiler_ : nullptr;
                         return layer.recurrent.forward_local(strm, rfi, rsb);
                     }
                     if (layer.kind == LayerKind::Moe) {
+                        int32_t* mirror_dev =
+                            (rs.dynamic_moe_cache_active && T <= rs.router_mirror_max_t &&
+                             rs.router_ids_mirror_pinned_.valid())
+                                ? (rs.router_ids_mirror_pinned_.device_as<int32_t>() +
+                                   static_cast<size_t>(layer.sub_index) * rs.router_mirror_max_t * expert_used_count_)
+                                : nullptr;
                         return layer.moe.forward_local(
                             strm, rs.h_norm_f16, rs.sublayer_f32, T,
                             rs.sublayer_work_slab, rs.sublayer_work_bytes,
                             load_cfg_.lora_hook, gemm_split_k_override_,
-                            (r == 0u) ? &roofline_profiler_ : nullptr);
+                            (r == 0u) ? &roofline_profiler_ : nullptr,
+                            nullptr, nullptr, mirror_dev);
                     }
                     const uint32_t q_dim  = rs.kv_assign.q_head_count * spec_.head_dim;
                     const uint32_t kv_dim = rs.kv_assign.kv_head_count * spec_.head_dim;
@@ -2967,17 +3566,6 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                     lhi.lora_hook              = load_cfg_.lora_hook;
                     lhi.profiler               = (r == 0u) ? &roofline_profiler_ : nullptr;
                     if (auto lst = rs.lm_head.forward_local_logits_and_vtopk(strm, lhi); !lst.ok()) return lst;
-                    if (r > 0u && !tp_p2p_active_) {
-                        const hipError_t cerr = hipMemcpyAsync(
-                            rs.vtopk_staging_pinned_.host_ptr(),
-                            rs.vtopk_local_dev,
-                            static_cast<size_t>(T_lm) * sizeof(kernels::VTopKRow),
-                            hipMemcpyDeviceToHost,
-                            strm.native_handle());
-                        if (cerr != hipSuccess) {
-                            return runtime::hip_error_status(cerr, "NemotronHMoeRunner: vtopk D2H", rs.device_id);
-                        }
-                    }
                     return rs.vtopk_ready_event.record(strm);
                 }); !st.ok()) {
                 return st;
@@ -3025,6 +3613,10 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                 next_sq, std::chrono::milliseconds(60000), &tp_world_.stream(0u)); !st.ok()) {
             return st;
         }
+        update_dynamic_expert_caches_async(T);
+        if (roofline_profiler_.is_enabled()) {
+            roofline_profiler_.flush_gpu_events();
+        }
         if (load_cfg_.capture_full_logits) {
             if (auto st = gather_full_logits_from_ranks(T_lm); !st.ok()) {
                 return st;
@@ -3033,6 +3625,9 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
     } else {
         if (auto st = tp_world_.synchronize_all(); !st.ok()) {
             return st;
+        }
+        if (roofline_profiler_.is_enabled()) {
+            roofline_profiler_.flush_gpu_events();
         }
     }
     return core::Status::Ok();
@@ -3122,7 +3717,8 @@ core::Status NemotronHMoeRunner::commit_rec_tail_all_ranks(
     }
     return tp_world_.parallel_for_ranks([&](uint32_t r) {
         return ranks_[r].rec_pool.commit_accepted_async(
-            tp_world_.stream(r), rec_slot, accepted_slots);
+            tp_world_.stream(r), rec_slot, accepted_slots,
+            ranks_[r].sublayer_work_slab, ranks_[r].sublayer_work_bytes);
     });
 }
 
@@ -3596,10 +4192,17 @@ core::Status NemotronHMoeRunner::record_single_gpu_batched_decode(
             rbi.profiler         = &roofline_profiler_;
             if (auto st = layer.recurrent.forward_local_batched(stream, rbi, rsb); !st.ok()) return st;
         } else if (layer.kind == LayerKind::Moe) {
+            int32_t* mirror_dev =
+                (rs.dynamic_moe_cache_active && B <= rs.router_mirror_max_t &&
+                 rs.router_ids_mirror_pinned_.valid())
+                    ? (rs.router_ids_mirror_pinned_.device_as<int32_t>() +
+                       static_cast<size_t>(layer.sub_index) * rs.router_mirror_max_t * expert_used_count_)
+                    : nullptr;
             if (auto st = layer.moe.forward_local(
                     stream, rs.h_norm_f16, rs.sublayer_f32, B,
                     rs.sublayer_work_slab, rs.sublayer_work_bytes,
-                    load_cfg_.lora_hook, gemm_split_k_override_, &roofline_profiler_); !st.ok()) {
+                    load_cfg_.lora_hook, gemm_split_k_override_, &roofline_profiler_,
+                    nullptr, nullptr, mirror_dev); !st.ok()) {
                 return st;
             }
         } else {
@@ -3686,9 +4289,185 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_batched_decode_rank(
     (void)r; (void)stream; (void)B; (void)max_n_kv_hint; (void)fa2_splits_override;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
 #else
-    // Reuse non-P2P path via TpWorld allreduce inside decode_batch for multi-rank simplicity & bit-exactness
-    (void)r; (void)stream; (void)B; (void)max_n_kv_hint; (void)fa2_splits_override;
-    return core::Status::Ok();
+    auto& rs   = ranks_[r];
+    auto& peer = ranks_[1u - r];
+    const uint32_t H = spec_.hidden_size;
+    const runtime::StepParams*      sp_dev  = rs.step_params.device_ptr();
+    const runtime::BatchStepParams* bsp_dev = rs.batch_step_params.device_ptr();
+
+    if (auto st = kernels::embed_lookup_repacked(
+            stream, rs.W_embd, rs.active_tokens_dev, B, rs.residual_f32, 1.0f); !st.ok()) {
+        return st;
+    }
+    {
+        kernels::MTurnParams mt0{};
+        mt0.residual_f32   = rs.residual_f32;
+        mt0.pre_norm_w_f32 = rs.layers[0].pre_norm_w_f32;
+        mt0.norm_out_f16   = rs.h_norm_f16;
+        mt0.T              = B;
+        mt0.H              = H;
+        mt0.rms_eps        = spec_.rms_eps;
+        if (auto st = kernels::launch_m_turn(stream, mt0); !st.ok()) return st;
+    }
+
+    const uint32_t n_layers = spec_.n_layers;
+    const bool use_fused_pp = (load_cfg_.lora_hook == nullptr);
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        auto& layer = rs.layers[l];
+        const uint32_t phase_id = l + 1u;
+        const uint32_t ib       = phase_id & 1u;
+        kernels::GemmPeerPushF16 pp{};
+        pp.peer_dst_f16       = peer.peer_inbox_f32[ib];
+        pp.local_done_counter = rs.local_done_ctr_dev;
+        pp.peer_signal_dev    = peer.peer_signal_dev;
+        pp.step_params_dev    = sp_dev;
+        pp.phase_id           = phase_id;
+        pp.local_also_f16     = false;
+        bool local_is_f16     = false;
+
+        if (layer.kind == LayerKind::Mamba2) {
+            const auto& mcfg = layer.recurrent.config().mamba;
+            const size_t proj_b = align_up_256_sz(static_cast<size_t>(B) * mcfg.proj_dim() * sizeof(uint16_t));
+            const size_t yn_b   = align_up_256_sz(static_cast<size_t>(B) * mcfg.d_inner() * sizeof(uint16_t));
+            const size_t gm_b   = align_up_256_sz(layer.recurrent.required_gemm_scratch_bytes(B, gemm_split_k_override_));
+            auto* base          = static_cast<uint8_t*>(rs.sublayer_work_slab);
+            blocks::RecurrentScratchBuffers rsb{
+                base, base + proj_b, base + proj_b + yn_b, gm_b,
+                base + proj_b + yn_b + gm_b, rs.sublayer_work_bytes - (proj_b + yn_b + gm_b)};
+            const bool can_fuse_m = use_fused_pp &&
+                                    kernels::can_fuse_gemm_peer_push_f16(
+                                        H, mcfg.d_inner(), B, false, gemm_split_k_override_);
+            pp.local_also_f16 = can_fuse_m;
+            local_is_f16      = can_fuse_m;
+            blocks::RecurrentBatchedForwardInputs rbi{};
+            rbi.x_norm_f16       = rs.h_norm_f16;
+            rbi.out_partial_f32  = rs.sublayer_f32;
+            rbi.seq_ids_dev      = rs.rec_pool.batched_seq_ids_dev();
+            rbi.state_pool       = &rs.rec_pool;
+            rbi.B                = B;
+            rbi.split_k_override = gemm_split_k_override_;
+            rbi.lora_hook        = load_cfg_.lora_hook;
+            rbi.profiler         = (r == 0u) ? &roofline_profiler_ : nullptr;
+            rbi.peer_push_f16    = use_fused_pp ? &pp : nullptr;
+            if (auto st = layer.recurrent.forward_local_batched(stream, rbi, rsb); !st.ok()) return st;
+            if (!use_fused_pp) {
+                if (auto st = kernels::launch_push_peer_and_signal_f32_to_f16(
+                        stream, rs.sublayer_f32, peer.peer_inbox_f32[ib], static_cast<uint64_t>(B) * H,
+                        rs.local_done_ctr_dev, peer.peer_signal_dev, sp_dev, phase_id); !st.ok()) {
+                    return st;
+                }
+            }
+        } else if (layer.kind == LayerKind::Moe) {
+            int32_t* mirror_dev =
+                (rs.dynamic_moe_cache_active && B <= rs.router_mirror_max_t &&
+                 rs.router_ids_mirror_pinned_.valid())
+                    ? (rs.router_ids_mirror_pinned_.device_as<int32_t>() +
+                       static_cast<size_t>(layer.sub_index) * rs.router_mirror_max_t * expert_used_count_)
+                    : nullptr;
+            if (auto st = layer.moe.forward_local(
+                    stream, rs.h_norm_f16, rs.sublayer_f32, B,
+                    rs.sublayer_work_slab, rs.sublayer_work_bytes,
+                    load_cfg_.lora_hook, gemm_split_k_override_,
+                    (r == 0u) ? &roofline_profiler_ : nullptr, &pp, nullptr, mirror_dev); !st.ok()) {
+                return st;
+            }
+        } else {
+            const uint32_t q_dim  = rs.kv_assign.q_head_count * spec_.head_dim;
+            const uint32_t kv_dim = rs.kv_assign.kv_head_count * spec_.head_dim;
+            const size_t q_b  = align_up_256_sz(static_cast<size_t>(B) * q_dim * sizeof(uint16_t));
+            const size_t k_b  = align_up_256_sz(static_cast<size_t>(B) * kv_dim * sizeof(uint16_t));
+            const size_t v_b  = align_up_256_sz(static_cast<size_t>(B) * kv_dim * sizeof(uint16_t));
+            const size_t ao_b = align_up_256_sz(static_cast<size_t>(B) * q_dim * sizeof(uint16_t));
+            const size_t gm_b = align_up_256_sz(layer.attn.required_gemm_scratch_bytes(B, gemm_split_k_override_));
+            auto* base        = static_cast<uint8_t*>(rs.sublayer_work_slab);
+            blocks::AttentionScratchBuffers asb{};
+            asb.q_f16        = base;
+            asb.k_f16        = base + q_b;
+            asb.v_f16        = base + q_b + k_b;
+            asb.attn_out_f16 = base + q_b + k_b + v_b;
+            asb.gemm_scratch = base + q_b + k_b + v_b + ao_b;
+            asb.gemm_bytes   = gm_b;
+            asb.fa2_scratch  = base + q_b + k_b + v_b + ao_b + gm_b;
+            asb.fa2_bytes    = rs.sublayer_work_bytes - (q_b + k_b + v_b + ao_b + gm_b);
+            const bool can_fuse_a = use_fused_pp &&
+                                    kernels::can_fuse_gemm_peer_push_f16(
+                                        H, q_dim, B, false, gemm_split_k_override_);
+            pp.local_also_f16 = can_fuse_a;
+            local_is_f16      = can_fuse_a;
+            const auto& lp = rs.kv_pools.layer(layer.sub_index);
+            blocks::AttentionBatchedForwardInputs abi{};
+            abi.x_norm_f16          = rs.h_norm_f16;
+            abi.out_partial_f32     = rs.sublayer_f32;
+            abi.k_pool_dev          = lp.k_pool_dev;
+            abi.v_pool_dev          = lp.v_pool_dev;
+            abi.batch_params_dev    = bsp_dev;
+            abi.B                   = B;
+            abi.max_n_kv_hint       = max_n_kv_hint;
+            abi.split_k_override    = gemm_split_k_override_;
+            abi.fa2_splits_override = fa2_splits_override;
+            abi.lora_hook           = load_cfg_.lora_hook;
+            abi.profiler            = (r == 0u) ? &roofline_profiler_ : nullptr;
+            abi.peer_push_f16       = use_fused_pp ? &pp : nullptr;
+            if (auto st = layer.attn.forward_local_batched(stream, abi, asb); !st.ok()) return st;
+            if (!use_fused_pp) {
+                if (auto st = kernels::launch_push_peer_and_signal_f32_to_f16(
+                        stream, rs.sublayer_f32, peer.peer_inbox_f32[ib], static_cast<uint64_t>(B) * H,
+                        rs.local_done_ctr_dev, peer.peer_signal_dev, sp_dev, phase_id); !st.ok()) {
+                    return st;
+                }
+            }
+        }
+
+        const bool is_last = (l + 1u == n_layers);
+        kernels::MTurnParams mt{};
+        mt.residual_f32       = rs.residual_f32;
+        mt.delta_f32          = rs.sublayer_f32;
+        mt.delta_peer_f16     = rs.peer_inbox_f32[ib];
+        mt.local_delta_is_f16 = local_is_f16;
+        mt.peer_first_order   = (r == 1u);
+        mt.wait_signal_dev    = rs.peer_signal_dev;
+        mt.wait_phase_id      = phase_id;
+        mt.step_params_dev    = sp_dev;
+        mt.T                  = B;
+        mt.H                  = H;
+        mt.rms_eps            = spec_.rms_eps;
+        mt.pre_norm_w_f32     = is_last ? rs.output_norm_w : rs.layers[l + 1u].pre_norm_w_f32;
+        mt.norm_out_f16       = rs.h_norm_f16;
+        if (auto st = kernels::launch_m_turn(stream, mt); !st.ok()) return st;
+    }
+
+    blocks::LmHeadLocalInputs lhi{};
+    lhi.residual_f32           = rs.residual_f32;
+    lhi.norm_f16_buf           = rs.h_norm_f16;
+    lhi.logits_local_f32       = rs.logits_f32;
+    lhi.vtopk_local_dev        = rs.vtopk_local_dev;
+    lhi.gemm_scratch           = rs.lm_gemm_scratch;
+    lhi.gemm_scratch_bytes     = rs.lm_gemm_scratch_b;
+    lhi.vtopk_scratch          = rs.vtopk_scratch;
+    lhi.vtopk_scratch_bytes    = rs.vtopk_scratch_b;
+    lhi.batch_params_dev       = bsp_dev;
+    lhi.T                      = B;
+    lhi.skip_norm              = true;
+    lhi.preserve_scaled_logits = false;
+    lhi.split_k_override       = gemm_split_k_override_;
+    lhi.lora_hook              = load_cfg_.lora_hook;
+    lhi.profiler               = (r == 0u) ? &roofline_profiler_ : nullptr;
+    if (auto st = rs.lm_head.forward_local_logits_and_vtopk(stream, lhi); !st.ok()) return st;
+
+    const uint32_t vtopk_phase = n_layers + 1u;
+    if (r == 1u) {
+        return kernels::launch_signal_peer_u64(stream, peer.peer_signal_dev, sp_dev, vtopk_phase);
+    }
+    if (auto st = kernels::launch_wait_peer_signal_u64(stream, rs.peer_signal_dev, sp_dev, vtopk_phase); !st.ok()) {
+        return st;
+    }
+    kernels::BatchSampleParams bsp{};
+    bsp.vtopk_dev        = merged_vtopk_dev_;
+    bsp.batch_params_dev = bsp_dev;
+    bsp.mailbox_dev      = batch_mailbox_.device_ptr();
+    bsp.B                = B;
+    return blocks::LmHeadBlock::merge_ranks_and_sample_batch(
+        stream, rank_vtopk_ptrs_dev_, 2u, merged_vtopk_dev_, bsp);
 #endif
 }
 
@@ -3871,6 +4650,10 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
             bsp->history_tokens_dev    = packed_hist.empty() ? nullptr : rs.history_tokens_dev;
             bsp->grammar_masks_dev     = packed_gram.empty() ? nullptr : rs.grammar_mask_dev;
             bsp->mailbox_dev           = batch_mailbox_.device_ptr();
+            if (tp_p2p_active_) {
+                rs.step_params.host_ptr()->step_seq = next_sq;
+                if (auto sst = rs.step_params.upload_async(strm); !sst.ok()) return sst;
+            }
             return rs.batch_step_params.upload_async(strm);
         }); !st.ok()) {
         return st;
@@ -3898,6 +4681,76 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                 }
             }
             strm.flush();
+        } else if (tp_p2p_active_ && B <= DraftTree::kMaxNodes) {
+            // Physical TP=2 BAR1 P2P batched decode with whole-model static HIP Graph capture!
+            const bool graph_ok = graphs_enabled_ && (load_cfg_.lora_hook == nullptr) && !roofline_profiler_.is_enabled();
+            const runtime::GraphKey key{kGraphTagTp2BatchDec, B, bucket};
+            const bool fast_hit = graph_ok &&
+                                  ranks_[0].graph_cache.contains(key) &&
+                                  ranks_[1].graph_cache.contains(key);
+            if (fast_hit) {
+                if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+                        auto& strm = tp_world_.stream(r);
+                        auto  dg   = runtime::HipDeviceGuard::make(ranks_[r].device_id);
+                        if (!dg.ok()) return dg.status();
+                        if (auto gst = ranks_[r].graph_cache.launch_cached(key, strm); !gst.ok()) return gst;
+                        strm.flush();
+                        return core::Status::Ok();
+                    }); !st.ok()) {
+                    hot_loop_violations_ += guard.violation_count();
+                    return st;
+                }
+            } else if (graph_ok) {
+                auto cap_fn = [&](uint32_t r) -> core::Status {
+                    auto& strm = tp_world_.stream(r);
+                    auto  dg   = runtime::HipDeviceGuard::make(ranks_[r].device_id);
+                    if (!dg.ok()) return dg.status();
+                    return ranks_[r].graph_cache.capture_if_missing(
+                        key, strm, [&](runtime::HipStream& s) {
+                            return record_tp2_p2p_batched_decode_rank(r, s, B, n_kv_hint, fa2_splits);
+                        });
+                };
+                const bool ok_cap = tp_world_.config().same_gpu_virtual
+                                        ? (cap_fn(0u).ok() && cap_fn(1u).ok())
+                                        : tp_world_.parallel_for_ranks(cap_fn).ok();
+                if (ok_cap) {
+                    if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+                            auto& strm = tp_world_.stream(r);
+                            auto  dg   = runtime::HipDeviceGuard::make(ranks_[r].device_id);
+                            if (!dg.ok()) return dg.status();
+                            if (auto gst = ranks_[r].graph_cache.launch_cached(key, strm); !gst.ok()) return gst;
+                            strm.flush();
+                            return core::Status::Ok();
+                        }); !st.ok()) {
+                        hot_loop_violations_ += guard.violation_count();
+                        return st;
+                    }
+                } else {
+                    if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+                            auto& strm = tp_world_.stream(r);
+                            auto  dg   = runtime::HipDeviceGuard::make(ranks_[r].device_id);
+                            if (!dg.ok()) return dg.status();
+                            auto rst = record_tp2_p2p_batched_decode_rank(r, strm, B, n_kv_hint, fa2_splits);
+                            strm.flush();
+                            return rst;
+                        }); !st.ok()) {
+                        hot_loop_violations_ += guard.violation_count();
+                        return st;
+                    }
+                }
+            } else {
+                if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
+                        auto& strm = tp_world_.stream(r);
+                        auto  dg   = runtime::HipDeviceGuard::make(ranks_[r].device_id);
+                        if (!dg.ok()) return dg.status();
+                        auto rst = record_tp2_p2p_batched_decode_rank(r, strm, B, n_kv_hint, fa2_splits);
+                        strm.flush();
+                        return rst;
+                    }); !st.ok()) {
+                    hot_loop_violations_ += guard.violation_count();
+                    return st;
+                }
+            }
         } else {
             // Multi-rank batched decode via TpWorld AllReduce
             const uint32_t H = spec_.hidden_size;
@@ -4036,13 +4889,6 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                     lhi.split_k_override     = gemm_split_k_override_;
                     lhi.lora_hook            = load_cfg_.lora_hook;
                     if (auto lst = rs.lm_head.forward_local_logits_and_vtopk(strm, lhi); !lst.ok()) return lst;
-                    if (r > 0u && !tp_p2p_active_) {
-                        const hipError_t cerr = hipMemcpyAsync(
-                            rs.vtopk_staging_pinned_.host_ptr(), rs.vtopk_local_dev,
-                            static_cast<size_t>(B) * sizeof(kernels::VTopKRow),
-                            hipMemcpyDeviceToHost, strm.native_handle());
-                        if (cerr != hipSuccess) return runtime::hip_error_status(cerr, "decode_batch: vtopk D2H", rs.device_id);
-                    }
                     return rs.vtopk_ready_event.record(strm);
                 }); !st.ok()) {
                 hot_loop_violations_ += guard.violation_count();
@@ -4071,6 +4917,10 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
             next_sq, std::chrono::milliseconds(60000), &tp_world_.stream(0u));
         hot_loop_violations_ += guard.violation_count();
         if (!wst.ok()) return wst;
+        update_dynamic_expert_caches_async(B);
+        if (roofline_profiler_.is_enabled()) {
+            roofline_profiler_.flush_gpu_events();
+        }
     }
 
     ++batched_decode_steps_total_;
@@ -4846,6 +5696,12 @@ void NemotronHMoeRunner::set_kernel_toggles(
     bool /*moe_shadow_patch*/) noexcept {}
 
 void NemotronHMoeRunner::set_profile_roofline(bool enabled) {
+#if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
+    if (enabled && !ranks_.empty()) {
+        const size_t needed_events = static_cast<size_t>(std::max<uint32_t>(1u, spec_.n_layers)) * 8u + 64u;
+        (void)roofline_profiler_.reserve_gpu_events(needed_events, ranks_[0].device_id);
+    }
+#endif
     roofline_profiler_.set_enabled(enabled);
     if (enabled) {
         reset_graphs();

@@ -1812,7 +1812,9 @@ int main(int argc, char** argv) {
                 if (!opts.overflow_ffn_layers.has_value()) {
                     lcfg.overflow_ffn_layers = plan.host_stream_ffn_layers;
                 }
-                if (plan.moe_vram_expert_budget_mib > 0u) {
+                if (plan.host_arena_mode == core::HostArenaMode::AllVram) {
+                    lcfg.moe_vram_expert_budget_bytes = 0u; // Unlimited ALL-VRAM placement (zero accidental spill)
+                } else if (plan.moe_vram_expert_budget_mib > 0u) {
                     lcfg.moe_vram_expert_budget_bytes =
                         plan.moe_vram_expert_budget_mib * 1024ull * 1024ull;
                 }

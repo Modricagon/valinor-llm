@@ -222,6 +222,30 @@ struct Mamba2CommitTailParams {
     uint32_t        n_accepted         = 0u;      // 1..16
 };
 
+// Per-layer static descriptor for batched all-layer speculative commit replay (46 launches -> 2!).
+struct Mamba2CommitTailLayerDesc {
+    const uint16_t* spec_tail_conv_f16  = nullptr; // [recorded_T, conv_dim] FP16
+    const uint16_t* spec_tail_dt_f16    = nullptr; // [recorded_T, n_heads] FP16
+    const float*    conv_w_f32          = nullptr; // [conv_dim, d_conv] FP32
+    const float*    conv_bias_f32       = nullptr; // Optional [conv_dim] FP32
+    const float*    A_f32               = nullptr; // [n_heads] FP32
+    const float*    dt_bias_f32         = nullptr; // Optional [n_heads] FP32
+    float*          conv_state_base_f32 = nullptr; // Seq-0 conv_state base for this layer
+    float*          ssm_state_base_f32  = nullptr; // Seq-0 ssm_state base for this layer
+};
+
+struct Mamba2CommitTailBatchedParams {
+    Mamba2Config                     cfg{};
+    const Mamba2CommitTailLayerDesc* layers_dev              = nullptr; // [n_layers] device descriptors
+    const int32_t*                   accepted_slots_dev      = nullptr; // [n_accepted] device slot indices
+    void*                            conv_out_scratch        = nullptr; // >= n_layers * align256(n_acc * conv_dim * 4)
+    size_t                           conv_out_scratch_bytes  = 0u;
+    uint64_t                         state_seq_stride_floats = 0u;      // Float stride between sequence slots
+    uint32_t                         seq_id                  = 0u;
+    uint32_t                         n_layers                = 0u;
+    uint32_t                         n_accepted              = 0u;      // 1..16
+};
+
 // ---------------------------------------------------------------------------
 // GPU Kernel Launchers (validated host wrappers in mamba2_dispatch.cpp)
 // ---------------------------------------------------------------------------
@@ -240,6 +264,10 @@ struct Mamba2CommitTailParams {
 [[nodiscard]] core::Status launch_mamba2_commit_tail(
     const runtime::HipStream& stream,
     const Mamba2CommitTailParams& params);
+
+[[nodiscard]] core::Status launch_mamba2_commit_tail_batched(
+    const runtime::HipStream& stream,
+    const Mamba2CommitTailBatchedParams& params);
 
 [[nodiscard]] core::Status preload_mamba2_module(const runtime::HipStream& stream);
 
@@ -297,6 +325,10 @@ namespace detail {
 [[nodiscard]] core::Status hip_launch_mamba2_commit_tail(
     const runtime::HipStream& stream,
     const Mamba2CommitTailParams& params);
+
+[[nodiscard]] core::Status hip_launch_mamba2_commit_tail_batched(
+    const runtime::HipStream& stream,
+    const Mamba2CommitTailBatchedParams& params);
 
 [[nodiscard]] core::Status hip_preload_mamba2_module(
     const runtime::HipStream& stream);

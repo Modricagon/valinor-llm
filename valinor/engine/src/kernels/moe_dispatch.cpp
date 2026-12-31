@@ -156,15 +156,10 @@ MoeScratchLayout plan_moe_scratch(const MoeDispatchConfig& cfg, uint32_t T) noex
     lay.io_alias_off        = alloc(io_alias_bytes);
     lay.x_sorted_sx_rel_off = x_fp8_bytes;
 
-    // Persistent UP -> DOWN intermediate buffer (+ gfx12 FP8 activation quantization scratch for prefill)
+    // Persistent UP -> DOWN intermediate buffer (down_exps always uses exact FP16 WMMA due to ReLU^2 range)
     lay.inter_f16_off = alloc(static_cast<size_t>(M) * N * sizeof(uint16_t));
-    if (slab_T >= kMoeGfx12Fp8MinTokens) {
-        lay.inter_fp8_off = alloc(static_cast<size_t>(M) * align_up_32_u32(N));
-        lay.sx_inter_off  = alloc(static_cast<size_t>(M) * sizeof(float));
-    } else {
-        lay.inter_fp8_off = cur;
-        lay.sx_inter_off  = cur;
-    }
+    lay.inter_fp8_off = cur;
+    lay.sx_inter_off  = cur;
 
     lay.total_bytes = cur;
     return lay;
@@ -264,7 +259,9 @@ core::Status moe_routed_forward_f16_in_f32_out(
     uint32_t T,
     void* scratch_dev,
     size_t scratch_bytes,
-    bool accumulate_out) {
+    bool accumulate_out,
+    int32_t* router_ids_mirror_dev,
+    const GemmPeerPushF16* peer_push_f16) {
     if (auto st = validate_moe_dispatch_config(cfg); !st.ok()) {
         return st;
     }
@@ -363,22 +360,43 @@ core::Status moe_routed_forward_f16_in_f32_out(
         const void* slab_x   = x_bytes + static_cast<size_t>(t_off) * cfg.hidden_size * sizeof(uint16_t);
         float*      slab_out = out_partial_f32 + static_cast<size_t>(t_off) * cfg.hidden_size;
 
-        // 1. Router: logits + deterministic top-K selection (0 atomics, 0 CPU sync)
-        if (auto st = detail::hip_launch_moe_router_topk(
-                stream, slab_x, router_w_f32, router_bias_f32,
-                slab_T, cfg.hidden_size, cfg.n_experts, cfg.top_k,
-                static_cast<uint32_t>(cfg.router_activation),
-                cfg.normalize_weights, cfg.weight_scale,
-                logits_f32, topk_ids, topk_weights); !st.ok()) {
-            return st;
+        // 1. Router + optional fused zero-atomic bucketing for decode/verify (T in [2..16], E <= 256, M <= 256)
+        int32_t* mirror_ptr = (router_ids_mirror_dev != nullptr && t_off == 0u && slab_T <= 32u)
+                                  ? router_ids_mirror_dev
+                                  : nullptr;
+        const bool fuse_topk_bucket =
+            (slab_T >= 2u && slab_T <= 16u && cfg.n_experts <= 256u && cfg.top_k <= 16u && M <= 256u);
+        const GemmPeerPushF16* slab_peer_f16 = (T <= eff_max_slab) ? peer_push_f16 : nullptr;
+
+        if (fuse_topk_bucket) {
+            if (auto st = detail::hip_launch_moe_router_topk_and_bucket(
+                    stream, slab_x, router_w_f32, router_bias_f32,
+                    slab_T, cfg.hidden_size, cfg.n_experts, cfg.top_k, lay.tile_bm,
+                    static_cast<uint32_t>(cfg.router_activation),
+                    cfg.normalize_weights, cfg.weight_scale,
+                    logits_f32, topk_ids, topk_weights, mirror_ptr,
+                    expert_counts, expert_offsets, sorted_pair_idx, pair_to_sorted,
+                    tile_count_dev, tile_expert_id, tile_m_start, tile_m_count); !st.ok()) {
+                return st;
+            }
+        } else {
+            if (auto st = detail::hip_launch_moe_router_topk(
+                    stream, slab_x, router_w_f32, router_bias_f32,
+                    slab_T, cfg.hidden_size, cfg.n_experts, cfg.top_k,
+                    static_cast<uint32_t>(cfg.router_activation),
+                    cfg.normalize_weights, cfg.weight_scale,
+                    logits_f32, topk_ids, topk_weights, mirror_ptr); !st.ok()) {
+                return st;
+            }
         }
 
         detail::MoeGroupedSchedule sched{};
-        sched.tile_count_dev = tile_count_dev;
-        sched.tile_expert_id = tile_expert_id;
-        sched.tile_m_start   = tile_m_start;
-        sched.tile_m_count   = tile_m_count;
-        sched.max_m_tiles    = lay.max_m_tiles;
+        sched.tile_count_dev        = tile_count_dev;
+        sched.tile_expert_id        = tile_expert_id;
+        sched.tile_m_start          = tile_m_start;
+        sched.tile_m_count          = tile_m_count;
+        sched.max_m_tiles           = lay.max_m_tiles;
+        sched.row_tile_stride_bytes = experts.up_row_tile_stride;
 
         if (slab_T == 1u) {
             // Ultra-low-latency T = 1 direct indexed path (skips bucketing & gather completely!)
@@ -387,6 +405,7 @@ core::Status moe_routed_forward_f16_in_f32_out(
                     slab_x, inter_f16, 1u, cfg.top_k, cfg.expert_ffn_local, cfg.hidden_size); !st.ok()) {
                 return st;
             }
+            sched.row_tile_stride_bytes = experts.down_row_tile_stride;
             auto* down_f32 = reinterpret_cast<float*>(io_alias);
             if (auto st = down_ops->moe_down_f32(
                     stream, experts.down_ptrs_dev, topk_ids, sched,
@@ -395,18 +414,20 @@ core::Status moe_routed_forward_f16_in_f32_out(
             }
             if (auto st = detail::hip_launch_moe_scatter_weighted_reduce(
                     stream, down_f32, nullptr, topk_weights, slab_out,
-                    1u, cfg.top_k, cfg.hidden_size, accumulate_out); !st.ok()) {
+                    1u, cfg.top_k, cfg.hidden_size, accumulate_out, slab_peer_f16); !st.ok()) {
                 return st;
             }
             continue;
         }
 
-        // 2. Zero-atomic GPU expert bucketing & dynamic tile schedule generation
-        if (auto st = detail::hip_launch_moe_bucket_tokens(
-                stream, topk_ids, M, cfg.n_experts, lay.tile_bm, lay.n_bucket_blocks,
-                block_hist, expert_counts, expert_offsets, sorted_pair_idx, pair_to_sorted,
-                tile_count_dev, tile_expert_id, tile_m_start, tile_m_count); !st.ok()) {
-            return st;
+        // 2. Zero-atomic GPU expert bucketing & dynamic tile schedule generation (when not fused above)
+        if (!fuse_topk_bucket) {
+            if (auto st = detail::hip_launch_moe_bucket_tokens(
+                    stream, topk_ids, M, cfg.n_experts, lay.tile_bm, lay.n_bucket_blocks,
+                    block_hist, expert_counts, expert_offsets, sorted_pair_idx, pair_to_sorted,
+                    tile_count_dev, tile_expert_id, tile_m_start, tile_m_count); !st.ok()) {
+                return st;
+            }
         }
 
         const bool use_fp8_up =
@@ -431,6 +452,16 @@ core::Status moe_routed_forward_f16_in_f32_out(
                     x_fp8, sx_srt, inter_f16, cfg.expert_ffn_local, cfg.hidden_size, H_pad32); !st.ok()) {
                 return st;
             }
+        } else if (slab_T <= 16u) {
+            // Decode/verify gather-free UP: index slab_x [T, H] directly via sorted_pair_idx[s] / top_k!
+            // Eliminates 23 k_moe_gather_f16 kernel launches/step AND shrinks X L2 footprint by top_k (6x)!
+            sched.sorted_pair_idx = sorted_pair_idx;
+            if (auto st = up_ops->moe_up_relu2_f16(
+                    stream, experts.up_ptrs_dev, topk_ids, sched,
+                    slab_x, inter_f16, slab_T, cfg.top_k, cfg.expert_ffn_local, cfg.hidden_size); !st.ok()) {
+                return st;
+            }
+            sched.sorted_pair_idx = nullptr;
         } else {
             void* x_sorted_f16 = io_alias;
             if (auto st = detail::hip_launch_moe_gather_f16(
@@ -446,6 +477,7 @@ core::Status moe_routed_forward_f16_in_f32_out(
         }
 
         // 4. Grouped Down projection (reuses io_alias as down_sorted_f32!)
+        sched.row_tile_stride_bytes = experts.down_row_tile_stride;
         auto* down_sorted_f32 = reinterpret_cast<float*>(io_alias);
         if (use_fp8_down) {
             const uint32_t N_pad32 = align_up_32_u32(cfg.expert_ffn_local);
@@ -467,10 +499,10 @@ core::Status moe_routed_forward_f16_in_f32_out(
             }
         }
 
-        // 5. Deterministic weighted scatter-reduce (zero atomicAdd!)
+        // 5. Deterministic weighted scatter-reduce (zero atomicAdd!, optional fused BAR1 FP16 peer push + signal)
         if (auto st = detail::hip_launch_moe_scatter_weighted_reduce(
                 stream, down_sorted_f32, pair_to_sorted, topk_weights, slab_out,
-                slab_T, cfg.top_k, cfg.hidden_size, accumulate_out); !st.ok()) {
+                slab_T, cfg.top_k, cfg.hidden_size, accumulate_out, slab_peer_f16); !st.ok()) {
             return st;
         }
     }
@@ -479,6 +511,8 @@ core::Status moe_routed_forward_f16_in_f32_out(
     (void)stream;
     (void)router_bias_f32;
     (void)accumulate_out;
+    (void)router_ids_mirror_dev;
+    (void)peer_push_f16;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "moe_routed_forward requires HIP");
 #endif
 }

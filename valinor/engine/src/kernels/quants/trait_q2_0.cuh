@@ -128,6 +128,9 @@ struct TraitQ2_0 {
         float acc = 0.0f;
         #pragma unroll 1
         for (uint32_t sb = 0; sb < 8u; ++sb) {
+            if (k_tile_base + sb * 32u >= K) {
+                break;
+            }
             const float d  = get_b64_scale(h, sb >> 1u);
             const uint2 qs = payload[sb * 32u + lane];
             const uint32_t words[2] = {qs.x, qs.y};
