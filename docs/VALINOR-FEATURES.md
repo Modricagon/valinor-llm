@@ -130,10 +130,11 @@ LLAMA_TP=1 ./build/bin/llama-server \
   --fit on -ngl 99
 ```
 
-- `--ple` and `--shard` are aliases for the same repeatable CSV-parsed option (`LLAMA_ARG_SHARD` sets the default; explicit CLI wins). Quote fields containing commas.
+- `--ple` and `--shard` are aliases for the same repeatable CSV-parsed option (`LLAMA_ARG_SHARD` sets the default; explicit CLI wins). The inline `--ple=VALUE` form is equivalent (split on the first `=`). Quote fields containing commas.
 - Works with omitted numbered PLE shards, embedded PLE shards being overridden, alternate quantisations, custom-named ordered splits (`llama_model_load_from_splits`), and splits spread across drives.
 - The replacement table keeps the existing `TENSOR_READ_LAZY` host-backed path; superseded embedded bytes are excluded from prefetch rather than copied into RAM.
 - Backbone tensor-count validation remains strict; duplicate PLE tables or contradictory Engram metadata fail clearly. Stripped tables lack identifying metadata and emit a compatibility warning.
+- Engram metadata comparisons are width-agnostic for integers (`u32` 7 equals `i64` 7) and exact for strings; a single-file backbone (`split.count` = 1) may omit `split.no`.
 - This is specific to HY4.1 Flash's Engram table loading. The external DFly2.1 draft model uses `-md` (speculative decoding) and is never treated as a target shard; vision projectors use `--mmproj`.
 
 ## 5. `IQ4_KS` Quantization

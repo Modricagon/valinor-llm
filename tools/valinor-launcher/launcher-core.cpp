@@ -24,6 +24,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <psapi.h>
+#include <shellapi.h> // CommandLineToArgvW (not declared by WIN32_LEAN_AND_MEAN headers)
 #include <shlobj.h>
 #else
 #include <dlfcn.h>
@@ -400,13 +401,28 @@ static fs::path get_active_api_key_file_path() {
 
 static std::string quote_cli_arg(const std::string & arg) {
     if (arg.empty()) return "\"\"";
-    if (arg.find_first_of(" \t\"") == std::string::npos) return arg;
-    std::string out = "\"";
+    if (arg.find_first_of(" \"\t") == std::string::npos) return arg;
+    // Windows argv: double backslashes before a quote, adding one more for a
+    // literal quote. Elsewhere preserve them. On POSIX this is for display only.
+    std::string out;
+    out.reserve(arg.size() + 16);
+    out.push_back('"');
+    size_t backslashes = 0;
     for (char c : arg) {
-        if (c == '"') out += "\\\"";
-        else out += c;
+        if (c == '\\') {
+            ++backslashes; // buffered: emission depends on the next char
+        } else if (c == '"') {
+            out.append(2 * backslashes + 1, '\\');
+            out.push_back('"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, '\\'); // run not followed by a quote: verbatim
+            out.push_back(c);
+            backslashes = 0;
+        }
     }
-    out += "\"";
+    out.append(2 * backslashes, '\\'); // trailing run precedes the closing quote
+    out.push_back('"');
     return out;
 }
 
@@ -454,7 +470,7 @@ static std::string csv_quote_shard(const std::string & val) {
 
 // Re-encode a CLI-parsed --ple/--shard value into CSV: only commas that were inside
 // CLI quotes become literal characters inside a CSV field, while unquoted commas stay
-// separate fields (R08). Both planning and execution consume this canonical form.
+// separate fields. Both planning and execution consume this canonical form.
 static std::string shard_value_to_csv(const extra_arg_token & tok) {
     std::vector<std::string> fields;
     std::string cur;
@@ -484,7 +500,11 @@ static std::vector<std::string> parse_extra_args(const std::string & raw) {
         const auto & a = tokens[i];
         if (a.text == "--ple" || a.text == "--shard") {
             canonical.push_back(a.text);
-            if (i + 1 < tokens.size()) {
+            // Consume the next token only when it is a real value: a missing
+            // value or a following flag must not be swallowed. The bare flag
+            // reaches the server, which rejects it ("expected value for
+            // argument") instead of silently consuming the next token.
+            if (i + 1 < tokens.size() && !tokens[i + 1].text.empty() && tokens[i + 1].text[0] != '-') {
                 canonical.push_back(shard_value_to_csv(tokens[++i]));
             }
         } else if (a.text.rfind("--ple=", 0) == 0 || a.text.rfind("--shard=", 0) == 0) {
@@ -494,7 +514,12 @@ static std::vector<std::string> parse_extra_args(const std::string & raw) {
             if (a.quoted.size() > pos + 1) {
                 val.quoted.assign(a.quoted.begin() + pos + 1, a.quoted.end());
             }
-            canonical.push_back(a.text.substr(0, pos + 1) + shard_value_to_csv(val));
+            // Normalize --ple=VAL/--shard=VAL into two tokens (flag + CSV
+            // value, first '=' split only) so the server parses them
+            // identically to the separate form. An empty value emits an empty
+            // token, which the server rejects like a missing value.
+            canonical.push_back(a.text.substr(0, pos));
+            canonical.push_back(shard_value_to_csv(val));
         } else {
             canonical.push_back(a.text);
         }
@@ -3402,13 +3427,14 @@ void valinor_append_native_launch_args(
         (void) memd_socket;
 #endif
         if (!c.extra_args.empty()) {
-            split_extra_args(c.extra_args, args);
+            const auto parsed_extra = parse_extra_args(c.extra_args);
+            args.insert(args.end(), parsed_extra.begin(), parsed_extra.end());
         }
     } else if (!c.extra_args.empty()) {
         // Forward all recognized dry-run-safe / VRAM-affecting Native CLI flags from extra_args
         // so dry-run stays 1:1 with launch while skipping Classic-only flags that would fail parsing.
         std::vector<std::string> extra;
-        split_extra_args(c.extra_args, extra);
+        extra = parse_extra_args(c.extra_args);
         for (size_t i = 0; i < extra.size(); ++i) {
             const std::string & tok = extra[i];
             if (tok == "--dense-host-stream" || tok == "--no-dense-host-stream" ||
@@ -5413,6 +5439,109 @@ bool ValinorLauncherCore::run_legacy_migration_self_test(std::string & report_ou
         : ("FAIL(v1_auto=" + std::string(c1_ok ? "1" : "0") +
            ",v2_off=" + (c2_ok ? "1" : "0") +
            ",v1_manual=" + (c3_ok ? "1" : "0") + ")");
+    return ok;
+}
+
+bool ValinorLauncherCore::run_arg_parsing_self_test(std::string & report_out) {
+    const auto eq = [](const std::vector<std::string> & got, const std::vector<std::string> & want) {
+        return got == want;
+    };
+
+    // Coverage through the production parser: --ple/--shard separate form and
+    // equals form must emit exact canonical tokens (flag + CSV value). Unquoted
+    // commas stay field separators; commas inside CLI quotes become literal
+    // characters of one field (re-quoted in the CSV value).
+    const bool ple_sep_ok =
+        eq(parse_extra_args("--ple a.gguf,b.gguf"), { "--ple", "a.gguf,b.gguf" }) &&
+        eq(parse_extra_args("--ple \"a,b.gguf\""), { "--ple", "\"a,b.gguf\"" }) &&
+        eq(parse_extra_args("--ple"), { "--ple" }) &&
+        eq(parse_extra_args("--ple --foo"), { "--ple", "--foo" });
+    const bool ple_eq_ok =
+        eq(parse_extra_args("--ple=a.gguf,b.gguf"), { "--ple", "a.gguf,b.gguf" }) &&
+        eq(parse_extra_args("--ple=\"a,b\""), { "--ple", "\"a,b\"" }) &&
+        // Empty value emits an empty token, which the server rejects like a
+        // missing value (never silently treated as "no value given").
+        eq(parse_extra_args("--ple="), { "--ple", "" }) &&
+        eq(parse_extra_args("--shard=a.gguf,b.gguf"), { "--shard", "a.gguf,b.gguf" });
+    const bool delim_ok = eq(parse_extra_args("--ple\ta.gguf"), { "--ple", "a.gguf" });
+    const bool passthru_ok = eq(parse_extra_args(""), {}) &&
+                             eq(parse_extra_args("--foo bar"), { "--foo", "bar" });
+    const bool winpath_ok =
+        eq(parse_extra_args("--ple \"C:\\Models\\a,b.gguf\""), { "--ple", "\"C:\\Models\\a,b.gguf\"" });
+
+    // Decoded CSV paths: one quoted-comma token decodes to a single quoted
+    // field; an unquoted comma decodes to two separate fields.
+    extra_arg_token tok_quoted;
+    tok_quoted.text   = "a,b";
+    tok_quoted.quoted = { false, true, true };
+    extra_arg_token tok_plain;
+    tok_plain.text    = "a,b";
+    const bool csv_ok = shard_value_to_csv(tok_quoted) == "\"a,b\"" &&
+                        shard_value_to_csv(tok_plain) == "a,b";
+
+    // quote_cli_arg static contract (all platforms): empty -> "", args without
+    // space/tab/quote pass through untouched, others get wrapped in quotes;
+    // embedded quote (k=0) -> 1 backslash + quote; k=1 run before embedded
+    // quote -> 3 backslashes + literal quote; trailing k run before the closing
+    // quote -> 2k backslashes (parses back to k and closes the quote).
+    const bool qrt_ok =
+        quote_cli_arg("") == "\"\"" &&
+        quote_cli_arg("plain.gguf") == "plain.gguf" &&
+        quote_cli_arg("a b") == "\"a b\"" &&
+        quote_cli_arg("a\"b") == "\"a\\\"b\"" &&
+        quote_cli_arg("a\\\"") == std::string("\"a") + "\\\\\\" + "\"\"" &&
+        quote_cli_arg("a b\\") == std::string("\"a b") + "\\\\" + "\"";
+
+#if defined(_WIN32)
+    // CommandLineToArgvW treats argv[0] as the executable name. Prepend a dummy
+    // executable so every test argument follows the ordinary quoting rules.
+    const auto rt = [](const std::vector<std::string> & args) {
+        std::ostringstream oss;
+        oss << quote_cli_arg("exe");
+        for (const auto & arg : args) {
+            oss << ' ' << quote_cli_arg(arg);
+        }
+        const std::wstring wcmd = to_wide(oss.str());
+        int argc = 0;
+        LPWSTR * wargv = CommandLineToArgvW(wcmd.c_str(), &argc);
+        if (!wargv) return false;
+        if (argc < 2) { LocalFree(wargv); return false; }
+        std::vector<std::string> got;
+        for (int i = 1; i < argc; ++i) {
+            std::string s;
+            for (const wchar_t * p = wargv[i]; *p; ++p) s.push_back((char)*p); // ASCII-only test inputs
+            got.push_back(s);
+        }
+        LocalFree(wargv);
+        return got == args;
+    };
+    const bool qwin_ok =
+        rt({ "--ple", "a b" }) &&      // space survives inside quotes
+        rt({ "a\"b" }) &&              // embedded quote (k=0)
+        rt({ "a\\\"" }) &&             // 1 backslash run before quote -> 3 + quote
+        rt({ "a\\\\\"" }) &&           // 2 backslash run before quote -> 5 + quote
+        rt({ "a\\\\\\\"" }) &&         // 3 backslash run before quote -> 7 + quote
+        rt({ "a\\" }) &&               // trailing slash, unquoted, preserved
+        rt({ "a\\ b" }) &&             // slash + space inside quotes, preserved
+        rt({ "a b\\" }) &&             // trailing slash before closing quote -> 2 + quote
+        rt({ "a\\", "b" });            // joined: unquoted trailing slash + next arg
+    const std::string qwin_state = qwin_ok ? "1" : "0";
+#else
+    const bool qwin_ok = true; // CommandLineToArgvW round trip is Windows-only
+    const std::string qwin_state = "skip";
+#endif
+
+    const bool ok = ple_sep_ok && ple_eq_ok && delim_ok && passthru_ok &&
+                    winpath_ok && csv_ok && qrt_ok && qwin_ok;
+    report_out = ok ? "PASS"
+        : ("FAIL(ple_sep=" + std::string(ple_sep_ok ? "1" : "0") +
+           ",ple_eq=" + (ple_eq_ok ? "1" : "0") +
+           ",delim=" + (delim_ok ? "1" : "0") +
+           ",passthru=" + (passthru_ok ? "1" : "0") +
+           ",winpath=" + (winpath_ok ? "1" : "0") +
+           ",csv=" + (csv_ok ? "1" : "0") +
+           ",qrt=" + (qrt_ok ? "1" : "0") +
+           ",qwin=" + qwin_state + ")");
     return ok;
 }
 

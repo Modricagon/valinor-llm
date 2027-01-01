@@ -567,12 +567,17 @@ static void parse_model_shard_args(int argc, char ** argv, std::vector<std::stri
                 continue;
             }
             if (!shard_cli_seen) {
-                shards.clear(); // explicit CLI supersedes LLAMA_ARG_SHARD (F07)
+                shards.clear(); // explicit CLI supersedes LLAMA_ARG_SHARD
                 shard_cli_seen = true;
             }
             if (arg.size() > flen) {
-                append_model_shards(arg.substr(flen + 1), shards);
-            } else if (i + 1 < argc && argv[i + 1]) {
+                // Match arg.cpp:879: empty or flag-like inline values are not
+                // consumed as shard names (the main parser rejects them).
+                const std::string val = arg.substr(flen + 1);
+                if (!val.empty() && val[0] != '-') {
+                    append_model_shards(val, shards);
+                }
+            } else if (i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') {
                 append_model_shards(argv[++i], shards);
             }
             break;
@@ -1082,7 +1087,7 @@ valinor_model_snapshot valinor_probe_model(const std::string & model_path, const
         return m;
     }
 
-    // Use the same metadata-only shard resolver as the loader/fit/TP (F04, F10).
+    // Use the same metadata-only shard resolver as the loader/fit/TP.
     // A failed resolution leaves probed == false instead of reporting an incomplete estimate.
     const std::vector<std::string> empty_backbone;
     auto inv = llama_shard_resolve::resolve(model_path, empty_backbone,

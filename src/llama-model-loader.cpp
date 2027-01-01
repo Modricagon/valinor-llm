@@ -542,8 +542,8 @@ llama_model_loader::llama_model_loader(
 
     if (!fname.empty()) {
         // Resolve the ordered backbone splits + additional weight files once from metadata.
-        // This owns every GGUF/GGML metadata context (F06) and validates the backbone before
-        // extras are incorporated (F01, F02, F10).
+        // This owns every GGUF/GGML metadata context and validates the backbone before
+        // extras are incorporated.
         auto inv = llama_shard_resolve::resolve(fname, splits, extras, backbone_mode);
         if (!inv.ok) {
             throw std::runtime_error(inv.error);
@@ -553,7 +553,7 @@ llama_model_loader::llama_model_loader(
         }
 
         // One clear owner for the primary GGUF metadata; primary tensor registration
-        // uses metadata (not the now-empty primary inventory entry) (R02).
+        // uses metadata (not the now-empty primary inventory entry).
         metadata_ptr = std::move(inv.files[0].gguf);
         metadata = metadata_ptr.get();
         if (metadata == nullptr) {
@@ -601,7 +601,7 @@ llama_model_loader::llama_model_loader(
                         throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
                     }
                     LLAMA_LOG_INFO("%s: tensor '%s' overridden by %s\n", __func__, tensor_name.c_str(), fi.path.c_str());
-                    // retain the superseded physical range so prefetch does not fault it in (F03)
+                    // retain the superseded physical range so prefetch does not fault it in
                     discarded[it->second.idx].emplace_back(it->second.offs, it->second.offs + ggml_nbytes(it->second.tensor));
                     n_elements -= ggml_nelements(it->second.tensor);
                     n_bytes    -= ggml_nbytes(it->second.tensor);

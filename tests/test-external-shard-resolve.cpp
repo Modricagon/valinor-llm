@@ -2,12 +2,17 @@
 #include "../src/llama-model-loader.h"
 #include "arg.h"
 #include "common.h"
+#include "log.h"
+#include "preset.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -27,7 +32,10 @@ namespace fs = std::filesystem;
     } \
 } while (0)
 
-// Unique directory per invocation so concurrent runs cannot delete each other's fixtures (R12).
+// Windows DLLs do not export llama_model_loader. Only direct registration checks
+// are guarded; resolver, public API and CLI checks still run on shared builds.
+
+// Unique directory per invocation so concurrent runs cannot delete each other's fixtures.
 struct fixture_dir {
     fs::path dir;
     fixture_dir() {
@@ -50,18 +58,21 @@ struct fixture_dir {
         std::error_code ec;
         fs::remove_all(dir, ec);
     }
-    std::string path(const std::string & name) const { return (dir / name).string(); }
+    // GGML expects UTF-8 even when the Windows system code page differs.
+    std::string path(const std::string & name) const { return (dir / fs::u8path(name)).u8string(); }
 };
 
 struct kv_fixture {
     std::vector<std::pair<std::string, uint32_t>> u32;
     std::vector<std::pair<std::string, std::string>> str;
+    std::vector<std::pair<std::string, int64_t>> i64;
     std::vector<std::pair<std::string, std::vector<uint64_t>>> arr_u64;
     std::vector<std::pair<std::string, std::vector<uint32_t>>> arr_u32;
+    std::vector<std::pair<std::string, std::vector<int64_t>>> arr_i64;
 };
 
 // Writes real tensor data so both the resolver and the production loader registration
-// path can consume the fixture. Failures throw instead of disappearing under NDEBUG (R09).
+// path can consume the fixture. Failures throw instead of disappearing under NDEBUG.
 static void write_gguf(
         const std::string & path,
         const std::vector<std::pair<std::string, int64_t>> & tensors,
@@ -85,12 +96,19 @@ static void write_gguf(
     for (const auto & [k, v] : kv.str) {
         gguf_set_val_str(ctx, k.c_str(), v.c_str());
     }
+    for (const auto & [k, v] : kv.i64) {
+        gguf_set_val_i64(ctx, k.c_str(), v);
+    }
     for (const auto & [k, values] : kv.arr_u64) {
         if (values.size() == 1) gguf_set_val_u64(ctx, k.c_str(), values[0]);
         else if (!values.empty()) gguf_set_arr_data(ctx, k.c_str(), GGUF_TYPE_UINT64, values.data(), values.size());
     }
     for (const auto & [k, values] : kv.arr_u32) {
         if (!values.empty()) gguf_set_arr_data(ctx, k.c_str(), GGUF_TYPE_UINT32, values.data(), values.size());
+    }
+    for (const auto & [k, values] : kv.arr_i64) {
+        if (values.size() == 1) gguf_set_val_i64(ctx, k.c_str(), values[0]);
+        else if (!values.empty()) gguf_set_arr_data(ctx, k.c_str(), GGUF_TYPE_INT64, values.data(), values.size());
     }
     ggml_init_params gp = { 16 * 1024 * 1024, nullptr, /*no_alloc=*/false };
     ggml_context * gctx = ggml_init(gp);
@@ -103,7 +121,7 @@ static void write_gguf(
     const bool wrote = gguf_write_to_file(ctx, path.c_str(), /*only_meta=*/false);
     ggml_free(gctx);
     gguf_free(ctx);
-    if (!wrote) throw std::runtime_error(format("failed to write GGUF fixture: %s", path.c_str()));
+    if (!wrote) throw std::runtime_error("failed to write GGUF fixture: " + path);
 }
 
 struct log_capture {
@@ -130,7 +148,8 @@ static bool check_loader_registration(const fixture_dir & fx) {
     std::vector<std::string> no_backbone;
 
     // Single-file backbone with an embedded PLE replaced by a stripped external PLE.
-    // Exercises the real loader's primary ownership transfer and tensor registration (R01.1, R02).
+    // Exercises the real loader's primary ownership transfer and tensor registration.
+#if !defined(_WIN32) || !defined(LLAMA_SHARED)
     {
         const std::string base = fx.path("single.gguf");
         const std::string ext  = fx.path("external-ple.gguf");
@@ -150,8 +169,9 @@ static bool check_loader_registration(const fixture_dir & fx) {
         CHECK(ml.resolved_backbone_paths == std::vector<std::string>({base}));
         CHECK(ml.resolved_extra_paths == std::vector<std::string>({ext}));
     }
+#endif
 
-    // Three logical backbone splits with the middle PLE-only slot superseded (R04).
+    // Three logical backbone splits with the middle PLE-only slot superseded.
     {
         const std::string s1  = fx.path("HY4.1-00001-of-00003.gguf");
         const std::string s2  = fx.path("HY4.1-00002-of-00003.gguf");
@@ -170,6 +190,7 @@ static bool check_loader_registration(const fixture_dir & fx) {
         CHECK(inv0.logical_backbone_paths() == std::vector<std::string>({s1, s2, s3}));
         CHECK(inv0.backbone_paths() == std::vector<std::string>({s1, s3}));
 
+#if !defined(_WIN32) || !defined(LLAMA_SHARED)
         std::vector<std::string> extras = {ext};
         llama_model_loader ml(nullptr, nullptr, nullptr, s1, no_backbone, extras,
                               llama_shard_resolve::backbone_mode::auto_discover,
@@ -178,6 +199,7 @@ static bool check_loader_registration(const fixture_dir & fx) {
         CHECK(ml.get_weight("blk.0.ffn_up_exps.weight")->idx == 1);
         CHECK(ml.get_weight(ple.c_str())->idx == 2);
         CHECK(ml.resolved_backbone_paths == inv0.logical_backbone_paths());
+#endif
 
         // Rank 1 passes the complete logical inventory; the resolver must make the same decisions.
         const auto logical = inv0.logical_backbone_paths();
@@ -190,7 +212,7 @@ static bool check_loader_registration(const fixture_dir & fx) {
     }
 
     // Three logical splits where the numbered PLE shard is entirely absent and
-    // supplied by an external replacement (S10).
+    // supplied by an external replacement.
     {
         const std::string s1  = fx.path("omitted-00001-of-00003.gguf");
         const std::string s2  = fx.path("omitted-00002-of-00003.gguf");
@@ -210,6 +232,7 @@ static bool check_loader_registration(const fixture_dir & fx) {
         CHECK(inv0.backbone_paths() == std::vector<std::string>({s1, s3}));
         CHECK(inv0.extra_paths() == std::vector<std::string>({ext}));
 
+#if !defined(_WIN32) || !defined(LLAMA_SHARED)
         std::vector<std::string> extras = {ext};
         llama_model_loader ml(nullptr, nullptr, nullptr, s1, no_backbone, extras,
                               llama_shard_resolve::backbone_mode::auto_discover,
@@ -222,6 +245,7 @@ static bool check_loader_registration(const fixture_dir & fx) {
         CHECK(ml.discarded.empty());
         CHECK(ml.resolved_backbone_paths == inv0.logical_backbone_paths());
         CHECK(ml.resolved_extra_paths == inv0.extra_paths());
+#endif
 
         // Rank 1 passes the complete logical inventory including the absent slot.
         const auto logical = inv0.logical_backbone_paths();
@@ -284,13 +308,13 @@ static bool check_public_and_common_entry_points(const fixture_dir & fx) {
         CHECK(!llama_shard_resolve::resolve(c1, {c1}, {ext},
                                             llama_shard_resolve::backbone_mode::explicit_ordered).ok);
 
-        // Invalid pointer/count combinations fail cleanly (R11).
+        // Invalid pointer/count combinations fail cleanly.
         CHECK(llama_model_load_from_file_ex(nullptr, &c_ext, 1, params) == nullptr);
         CHECK(llama_model_load_from_file_ex(c_s1, nullptr, 1, params) == nullptr);
         CHECK(llama_model_load_from_splits_ex(nullptr, 1, &c_ext, 1, params) == nullptr);
         CHECK(llama_model_load_from_splits_ex(&c_s1, 1, nullptr, 1, params) == nullptr);
 
-        // Individual null entries inside otherwise valid arrays fail cleanly (S07).
+        // Individual null entries inside otherwise valid arrays fail cleanly.
         const char * null_ext[2] = { c_ext, nullptr };
         const char * null_paths[2] = { c_s1, nullptr };
         logs.clear();
@@ -314,18 +338,19 @@ static bool check_validation(const fixture_dir & fx) {
     const std::vector<std::string> no_backbone;
     const auto auto_mode = llama_shard_resolve::backbone_mode::auto_discover;
 
-    // Embedded PLE + one missing unrelated numbered tensor + external PLE must fail (R07.B).
+    // Embedded PLE + one missing unrelated numbered tensor + external PLE must fail.
     {
         const std::string s1  = fx.path("guard-00001-of-00002.gguf");
         const std::string s2  = fx.path("guard-00002-of-00002.gguf");
         const std::string ext = fx.path("guard-ple.gguf");
         write_gguf(s1, {{"tok_embd.weight", 8}, {ple, 16}}, 2, 0, 3);
         write_gguf(ext, {{ple, 16}});
-        std::remove(s2.c_str());
+        // The second split must be missing, not merely unreadable.
+        CHECK(!fs::exists(fs::u8path(s2)));
         CHECK(!llama_shard_resolve::resolve(s1, no_backbone, {ext}, auto_mode).ok);
     }
 
-    // Missing declared tensor count on a multi-split model must fail (R07.A).
+    // Missing declared tensor count on a multi-split model must fail.
     {
         const std::string s1  = fx.path("count-00001-of-00002.gguf");
         const std::string s2  = fx.path("count-00002-of-00002.gguf");
@@ -336,7 +361,7 @@ static bool check_validation(const fixture_dir & fx) {
         CHECK(inv.error.find("split.tensors.count") != std::string::npos);
     }
 
-    // Split identity of an existing PLE-only shard is validated before skipping (R07.C).
+    // Split identity of an existing PLE-only shard is validated before skipping.
     {
         const std::string s1  = fx.path("ident-00001-of-00002.gguf");
         const std::string s2  = fx.path("ident-00002-of-00002.gguf");
@@ -349,13 +374,43 @@ static bool check_validation(const fixture_dir & fx) {
         CHECK(inv.error.find("invalid split file idx") != std::string::npos);
     }
 
-    // Malformed split filename returns a structured failure instead of throwing (R10).
+    // Malformed split filename returns a structured failure instead of throwing.
     {
         const std::string bad = fx.path("not-a-split.gguf");
         write_gguf(bad, {{"tok_embd.weight", 8}}, 2, 0, 2);
         auto inv = llama_shard_resolve::resolve(bad, no_backbone, {}, auto_mode);
         CHECK(!inv.ok);
         CHECK(inv.error.find("invalid split file name") != std::string::npos);
+    }
+
+    // split.count==1 accepts absent or zero split.no (single-file
+    // GGUFs omit split.no); a present nonzero split.no stays illegal.
+    {
+        const std::string absent = fx.path("count1-absent.gguf");
+        kv_fixture absent_kv;
+        absent_kv.u32.push_back({"split.count", 1}); // split_count arg 0 -> no split.no written
+        write_gguf(absent, {{ple, 16}}, 0, 0, -1, absent_kv);
+        CHECK(llama_shard_resolve::resolve(absent, no_backbone, {}, auto_mode).ok);
+
+        const std::string zero = fx.path("count1-zero.gguf");
+        write_gguf(zero, {{ple, 16}}, 1, 0, -1);
+        CHECK(llama_shard_resolve::resolve(zero, no_backbone, {}, auto_mode).ok);
+
+        const std::string nonzero = fx.path("count1-nonzero.gguf");
+        write_gguf(nonzero, {{ple, 16}}, 1, 1, -1);
+        auto inv = llama_shard_resolve::resolve(nonzero, no_backbone, {}, auto_mode);
+        CHECK(!inv.ok);
+        CHECK(inv.error.find("illegal split file idx") != std::string::npos);
+
+        // Present but malformed split.no must stay rejected for split.count==1.
+        const std::string bad_no = fx.path("count1-bad-no.gguf");
+        kv_fixture bad_kv;
+        bad_kv.u32.push_back({"split.count", 1});
+        bad_kv.str.push_back({"split.no", "1"});
+        write_gguf(bad_no, {{ple, 16}}, 0, 0, -1, bad_kv);
+        auto bad_inv = llama_shard_resolve::resolve(bad_no, no_backbone, {}, auto_mode);
+        CHECK(!bad_inv.ok);
+        CHECK(bad_inv.error.find("invalid split.no type") != std::string::npos);
     }
     return true;
 }
@@ -406,15 +461,26 @@ static bool check_metadata_compat(const fixture_dir & fx) {
     write_gguf(bad_offsets, {{ple, 16}}, 0, 0, -1, offsets_kv);
     CHECK(!llama_shard_resolve::resolve(base, no_backbone, {bad_offsets}, auto_mode).ok);
 
-    // Different array element widths are compared safely without out-of-bounds reads (R06).
+    // Cross-width array elements compare by meaningful value
+    // (u32 {3,7,11} == u64 {3,7,11}) with per-side strides, no out-of-bounds reads.
     kv_fixture width_kv;
     width_kv.u32.push_back({pad_key, 2});
     width_kv.arr_u32.push_back({offsets_key, {3, 7, 11}});
     write_gguf(bad_width, {{ple, 16}}, 0, 0, -1, width_kv);
-    CHECK(!llama_shard_resolve::resolve(base, no_backbone, {bad_width}, auto_mode).ok);
+    auto width_inv = llama_shard_resolve::resolve(base, no_backbone, {bad_width}, auto_mode);
+    CHECK(width_inv.ok);
+    CHECK(width_inv.files.back().compat == llama_shard_resolve::ple_compat::verified);
+
+    // Same widths, differing value across the width boundary still contradicts.
+    const std::string bad_width_val = fx.path("meta-bad-width-val.gguf");
+    kv_fixture width_val_kv;
+    width_val_kv.u32.push_back({pad_key, 2});
+    width_val_kv.arr_u32.push_back({offsets_key, {3, 8, 11}});
+    write_gguf(bad_width_val, {{ple, 16}}, 0, 0, -1, width_val_kv);
+    CHECK(!llama_shard_resolve::resolve(base, no_backbone, {bad_width_val}, auto_mode).ok);
 
     // Non-string general.architecture in the external table is rejected before the
-    // string accessor is called (S06).
+    // string accessor is called.
     {
         const std::string bad_arch = fx.path("meta-bad-arch.gguf");
         gguf_context * ctx = gguf_init_empty();
@@ -435,18 +501,269 @@ static bool check_metadata_compat(const fixture_dir & fx) {
     return true;
 }
 
+// Minimal scalar assertions: cross-width integer equality by value,
+// mixed string/numeric rejected, length mismatch rejected. Classification semantics
+// (verified/contradictory/insufficient) are unchanged outside the chosen equality.
+static bool check_cross_width_scalar_equality(const fixture_dir & fx) {
+    const std::string ple = llama_shard_resolve::PLE_TENSOR;
+    const std::vector<std::string> no_backbone;
+    const auto auto_mode = llama_shard_resolve::backbone_mode::auto_discover;
+    const std::string pad_key = "hy_v4_flash.engram.pad_token_id";
+
+    // i64 7 vs u32 7: equal across widths -> verified.
+    {
+        const std::string a = fx.path("cw-u32-7.gguf");
+        const std::string b = fx.path("cw-i64-7.gguf");
+        kv_fixture ka; ka.u32.push_back({pad_key, 7});
+        kv_fixture kb; kb.i64.push_back({pad_key, 7});
+        write_gguf(a, {{ple, 16}}, 0, 0, -1, ka);
+        write_gguf(b, {{ple, 16}}, 0, 0, -1, kb);
+        auto inv = llama_shard_resolve::resolve(a, no_backbone, {b}, auto_mode);
+        CHECK(inv.ok);
+        CHECK(inv.files.back().compat == llama_shard_resolve::ple_compat::verified);
+    }
+
+    // i64 -1 vs u64 max: distinct signed values, compared without wrap -> contradictory.
+    {
+        const std::string a = fx.path("cw-i64-neg1.gguf");
+        const std::string b = fx.path("cw-u64-max.gguf");
+        kv_fixture ka; ka.i64.push_back({pad_key, -1});
+        kv_fixture kb; kb.arr_u64.push_back({pad_key, {std::numeric_limits<uint64_t>::max()}});
+        write_gguf(a, {{ple, 16}}, 0, 0, -1, ka);
+        write_gguf(b, {{ple, 16}}, 0, 0, -1, kb);
+        CHECK(!llama_shard_resolve::resolve(a, no_backbone, {b}, auto_mode).ok);
+    }
+
+    // String "2" vs u32 2: mixed representation -> contradictory.
+    {
+        const std::string a = fx.path("cw-str-2.gguf");
+        const std::string b = fx.path("cw-u32-2.gguf");
+        kv_fixture ka; ka.str.push_back({pad_key, "2"});
+        kv_fixture kb; kb.u32.push_back({pad_key, 2});
+        write_gguf(a, {{ple, 16}}, 0, 0, -1, ka);
+        write_gguf(b, {{ple, 16}}, 0, 0, -1, kb);
+        CHECK(!llama_shard_resolve::resolve(a, no_backbone, {b}, auto_mode).ok);
+    }
+
+    // u64 {3,7} vs u64 {3,7,11}: unequal lengths -> contradictory.
+    {
+        const std::string a = fx.path("cw-len-2.gguf");
+        const std::string b = fx.path("cw-len-3.gguf");
+        kv_fixture ka; ka.arr_u64.push_back({pad_key, {3, 7}});
+        kv_fixture kb; kb.arr_u64.push_back({pad_key, {3, 7, 11}});
+        write_gguf(a, {{ple, 16}}, 0, 0, -1, ka);
+        write_gguf(b, {{ple, 16}}, 0, 0, -1, kb);
+        CHECK(!llama_shard_resolve::resolve(a, no_backbone, {b}, auto_mode).ok);
+    }
+
+    // Empty arrays with incompatible element types must not compare equal.
+    {
+        gguf_context * a = gguf_init_empty();
+        gguf_context * b = gguf_init_empty();
+        CHECK(a && b);
+        gguf_set_arr_str(a, pad_key.c_str(), nullptr, 0);
+        gguf_set_arr_data(b, pad_key.c_str(), GGUF_TYPE_UINT64, nullptr, 0);
+        const int ka = gguf_find_key(a, pad_key.c_str());
+        const int kb = gguf_find_key(b, pad_key.c_str());
+        CHECK(ka >= 0 && kb >= 0);
+        CHECK(!llama_shard_resolve::same_array_value(a, ka, b, kb));
+        CHECK(llama_shard_resolve::same_array_value(b, kb, b, kb));
+        gguf_free(a);
+        gguf_free(b);
+    }
+    return true;
+}
+
+// Env mutation is portable — common_set_env routes through _putenv_s
+// on Windows and setenv/unsetenv elsewhere (common/common.cpp:1036-1046, declared
+// in common/common.h) — and the RAII guard restores the previous value on EVERY
+// exit path, including CHECK failures, so repeated invocations on Windows and Linux
+// stay isolated. common_get_env reads an unset variable as empty, and common_set_env
+// with an empty value unsets on both platforms.
+struct env_guard {
+    std::string key;
+    std::string prev;
+    explicit env_guard(const std::string & k) : key(k), prev(common_get_env(k)) {}
+    ~env_guard() { common_set_env(key, prev); }
+    env_guard(const env_guard &) = delete;
+    env_guard & operator=(const env_guard &) = delete;
+};
+
+// CLI precedence coverage on every platform (was POSIX-only under
+// #ifndef _WIN32 with setenv/unsetenv). Env-only, override and repeat cases; the
+// fixture directory is unique per invocation (pid + timestamp + counter) so concurrent
+// runs cannot interfere.
 static bool check_cli_precedence() {
-#ifndef _WIN32
-    setenv("LLAMA_ARG_SHARD", "/env/A.gguf,/env/B.gguf", 1);
-    common_params p;
-    std::vector<std::string> argv = {"server", "--ple", "\"/drive,one/table.gguf\",/drive/two/extra.gguf"};
-    std::vector<char *> c_argv;
-    for (auto & a : argv) c_argv.push_back(a.data());
-    const bool parsed = common_params_parse((int) argv.size(), c_argv.data(), p, LLAMA_EXAMPLE_SERVER);
-    unsetenv("LLAMA_ARG_SHARD");
-    CHECK(parsed);
-    CHECK(p.model.shards == std::vector<std::string>({"/drive,one/table.gguf", "/drive/two/extra.gguf"}));
-#endif
+    env_guard g("LLAMA_ARG_SHARD");
+
+    // Env-only: no CLI shard argument -> shards come from LLAMA_ARG_SHARD alone.
+    common_set_env("LLAMA_ARG_SHARD", "/env/A.gguf,/env/B.gguf");
+    {
+        common_params p;
+        std::vector<std::string> argv = {"server"};
+        std::vector<char *> c_argv;
+        for (auto & a : argv) c_argv.push_back(a.data());
+        CHECK(common_params_parse((int) argv.size(), c_argv.data(), p, LLAMA_EXAMPLE_SERVER));
+        CHECK(p.model.shards == std::vector<std::string>({"/env/A.gguf", "/env/B.gguf"}));
+    }
+
+    // Override: an explicit CLI --ple supersedes LLAMA_ARG_SHARD (arg.cpp:853-857).
+    {
+        common_params p;
+        std::vector<std::string> argv = {"server", "--ple", "\"/drive,one/table.gguf\",/drive/two/extra.gguf"};
+        std::vector<char *> c_argv;
+        for (auto & a : argv) c_argv.push_back(a.data());
+        CHECK(common_params_parse((int) argv.size(), c_argv.data(), p, LLAMA_EXAMPLE_SERVER));
+        CHECK(p.model.shards == std::vector<std::string>({"/drive,one/table.gguf", "/drive/two/extra.gguf"}));
+    }
+
+    // Repeat: a second invocation sees the same env-only result — no state leaks from
+    // the override case into the next parse, and the env is untouched after this scope.
+    {
+        common_params p;
+        std::vector<std::string> argv = {"server"};
+        std::vector<char *> c_argv;
+        for (auto & a : argv) c_argv.push_back(a.data());
+        CHECK(common_params_parse((int) argv.size(), c_argv.data(), p, LLAMA_EXAMPLE_SERVER));
+        CHECK(p.model.shards == std::vector<std::string>({"/env/A.gguf", "/env/B.gguf"}));
+    }
+    return true;
+}
+
+// Non-ASCII paths work end-to-end. Existing non-ASCII splits resolve
+// (fs::u8path-wrapped exists() + ggml_fopen UTF-8 open); a missing non-ASCII numbered
+// PLE slot takes the superseded skip path; a missing non-ASCII primary fails
+// structurally instead of throwing. On Linux u8path is an identity transform, so the
+// same assertions hold unchanged.
+static bool check_non_ascii_paths(const fixture_dir & fx) {
+    const std::string ple = llama_shard_resolve::PLE_TENSOR;
+    const std::vector<std::string> no_backbone;
+    const auto auto_mode = llama_shard_resolve::backbone_mode::auto_discover;
+
+    // Existing non-ASCII backbone (UTF-8 a-umlaut/o-umlaut in the file names).
+    {
+        const std::string s1 = fx.path("uni-\xc3\xa4\xc3\xb6-00001-of-00002.gguf");
+        const std::string s2 = fx.path("uni-\xc3\xa4\xc3\xb6-00002-of-00002.gguf");
+        write_gguf(s1, {{"tok_embd.weight", 8}}, 2, 0, 2);
+        write_gguf(s2, {{"blk.0.ffn_up_exps.weight", 16}}, 2, 1, 0);
+        auto inv = llama_shard_resolve::resolve(s1, no_backbone, {}, auto_mode);
+        CHECK(inv.ok);
+        CHECK(inv.n_backbone_files == 2 && inv.n_skipped == 0);
+        CHECK(inv.backbone_paths() == std::vector<std::string>({s1, s2}));
+    }
+
+    // Missing non-ASCII numbered PLE slot superseded by an external replacement.
+    {
+        const std::string s1  = fx.path("omitted-\xc3\xa4-00001-of-00003.gguf");
+        const std::string s2  = fx.path("omitted-\xc3\xa4-00002-of-00003.gguf");
+        const std::string s3  = fx.path("omitted-\xc3\xa4-00003-of-00003.gguf");
+        const std::string ext = fx.path("omitted-\xc3\xa4-ple.gguf");
+        write_gguf(s1, {{"tok_embd.weight", 8}}, 3, 0, 3);
+        // s2 is intentionally never created (the absent numbered PLE slot).
+        write_gguf(s3, {{"blk.0.ffn_up_exps.weight", 16}}, 3, 2, 0);
+        write_gguf(ext, {{ple, 16}});
+        auto inv = llama_shard_resolve::resolve(s1, no_backbone, {ext}, auto_mode);
+        CHECK(inv.ok);
+        CHECK(inv.n_skipped == 1 && inv.n_backbone_files == 2);
+        CHECK(inv.logical_backbone_paths() == std::vector<std::string>({s1, s2, s3}));
+        CHECK(inv.backbone_paths() == std::vector<std::string>({s1, s3}));
+    }
+
+    // Missing non-ASCII primary fails structurally, never throws.
+    {
+        const std::string missing = fx.path("missing-\xc3\xa4.gguf");
+        auto inv = llama_shard_resolve::resolve(missing, no_backbone, {}, auto_mode);
+        CHECK(!inv.ok);
+    }
+    return true;
+}
+
+// Inline --ple=VALUE / --shard=VALUE consistency between the main CLI parser, the
+// server's preset conversion path, and warning suppression on repeated flags.
+static bool check_inline_shard_cli(const fixture_dir & fx) {
+    env_guard g("LLAMA_ARG_SHARD");
+    common_set_env("LLAMA_ARG_SHARD", "");
+
+    // The owning string vector must stay alive for the whole parse: c_argv only
+    // holds pointers into its elements (same pattern as check_cli_precedence()).
+    const auto to_c_argv = [](std::vector<std::string> & args) {
+        std::vector<char *> c_argv;
+        for (auto & a : args) c_argv.push_back(a.data());
+        return c_argv;
+    };
+
+    // Inline values keep underscores and embedded '='; separate and inline forms mix.
+    {
+        common_params p;
+        std::vector<std::string> args = {"server", "--ple=/models/my_table=bf16.gguf",
+                                         "--shard=/drive/a.gguf,/drive/b.gguf"};
+        auto c_argv = to_c_argv(args);
+        CHECK(common_params_parse((int) c_argv.size(), c_argv.data(), p, LLAMA_EXAMPLE_SERVER));
+        CHECK(p.model.shards == std::vector<std::string>({"/models/my_table=bf16.gguf",
+                                                         "/drive/a.gguf", "/drive/b.gguf"}));
+    }
+    // Empty and flag-like inline values must be rejected like separate-form values.
+    {
+        common_params p;
+        std::vector<std::string> args = {"server", "--ple=--foo"};
+        auto c_argv = to_c_argv(args);
+        CHECK(!common_params_parse((int) c_argv.size(), c_argv.data(), p, LLAMA_EXAMPLE_SERVER));
+    }
+    {
+        common_params p;
+        std::vector<std::string> args = {"server", "--ple="};
+        auto c_argv = to_c_argv(args);
+        CHECK(!common_params_parse((int) c_argv.size(), c_argv.data(), p, LLAMA_EXAMPLE_SERVER));
+    }
+
+    // LOG_WRN goes through common_log_main() (common/log.h), NOT llama_log_set().
+    // Redirect common_log to a fixture file, flush before reading, restore on exit.
+    struct common_log_file_guard {
+        explicit common_log_file_guard(const std::string & path) {
+            common_log_set_file(common_log_main(), path.c_str());
+        }
+        ~common_log_file_guard() {
+            common_log_flush(common_log_main());
+            common_log_set_file(common_log_main(), nullptr);
+        }
+    };
+    const auto read_log = [](const std::string & path) {
+        std::ifstream in(fs::u8path(path));
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+
+    // Repeated --ple/--shard accumulate (deduped) without the misleading DEPRECATED warning.
+    {
+        const std::string log_path = fx.path("cli-warn.log");
+        common_log_file_guard guard(log_path);
+        // Positive control proves the capture actually observes common_log warnings.
+        common_log_add(common_log_main(), GGML_LOG_LEVEL_WARN, "capture-probe\n");
+        common_log_flush(common_log_main());
+        CHECK(read_log(log_path).find("capture-probe") != std::string::npos);
+
+        common_params p;
+        std::vector<std::string> args = {"server", "--ple", "/drive/a.gguf", "--shard=/drive/b.gguf",
+                                         "--ple", "/drive/a.gguf"};
+        auto c_argv = to_c_argv(args);
+        CHECK(common_params_parse((int) c_argv.size(), c_argv.data(), p, LLAMA_EXAMPLE_SERVER));
+        CHECK(p.model.shards == std::vector<std::string>({"/drive/a.gguf", "/drive/b.gguf"}));
+        common_log_flush(common_log_main());
+        CHECK(read_log(log_path).find("DEPRECATED") == std::string::npos);
+    }
+
+    // Router/preset conversion (common_params_to_map via load_from_args) accepts inline
+    // shards and accumulates repeated/mixed aliases into one CSV option.
+    {
+        common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
+        std::vector<std::string> args = {"server", "--ple=/models/my_table=bf16.gguf",
+                                         "--ple", "/drive/other.gguf",
+                                         "--shard=\"/drive/a,b.gguf\""};
+        auto c_argv = to_c_argv(args);
+        common_preset preset = ctx.load_from_args((int) c_argv.size(), c_argv.data());
+        std::string shards;
+        CHECK(preset.get_option("LLAMA_ARG_SHARD", shards));
+        CHECK(shards == "/models/my_table=bf16.gguf,/drive/other.gguf,\"/drive/a,b.gguf\"");
+    }
     return true;
 }
 
@@ -457,7 +774,10 @@ int main(void) {
             !check_public_and_common_entry_points(fx) ||
             !check_validation(fx) ||
             !check_metadata_compat(fx) ||
-            !check_cli_precedence()) {
+            !check_cross_width_scalar_equality(fx) ||
+            !check_non_ascii_paths(fx) ||
+            !check_cli_precedence() ||
+            !check_inline_shard_cli(fx)) {
             return 1;
         }
         printf("test-external-shard-resolve: all tests OK\n");

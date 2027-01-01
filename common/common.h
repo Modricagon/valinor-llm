@@ -330,16 +330,6 @@ struct common_params_model {
         return extra;
     }
 
-    std::vector<std::string> get_paths() const {
-        std::vector<std::string> paths = { path };
-        for (const auto & shard : shards) {
-            if (std::find(paths.begin(), paths.end(), shard) == paths.end()) {
-                paths.push_back(shard);
-            }
-        }
-        return paths;
-    }
-
     std::string get_name() const {
         if (!hf_repo.empty()) {
             return hf_repo;
@@ -1133,7 +1123,7 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
-// Load the primary model together with its --ple/--shard extra GGUF files (F09).
+// Load the primary model together with its --ple/--shard extra GGUF files.
 llama_model * common_load_model(const std::string & path_model,
                                 const std::vector<std::string> & extra_paths,
                                 struct llama_model_params params);

@@ -4,13 +4,10 @@
 // shards (--ple/--shard). Shared by the loader, fit probes, Autopilot and TP rank 1
 // so every consumer sees the same deterministic file inventory.
 
-#include "llama.h"
-#include "llama-impl.h"
-#include "llama-arch.h"
-#include "llama-mmap.h"
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -24,6 +21,26 @@
 namespace llama_shard_resolve {
 
 static constexpr const char * PLE_TENSOR = "per_layer_token_embd.weight";
+
+// Self-contained formatting helper: the launcher must not acquire llama-impl's
+// internal libllama format() symbol.
+inline std::string format_shard(const char * fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    va_list args_copy;
+    va_copy(args_copy, args);
+    const int n = std::vsnprintf(nullptr, 0, fmt, args_copy);
+    va_end(args_copy);
+    if (n < 0) {
+        va_end(args);
+        return std::string();
+    }
+    std::vector<char> buf(static_cast<size_t>(n) + 1);
+    std::vsnprintf(buf.data(), buf.size(), fmt, args);
+    va_end(args);
+    return std::string(buf.data(), static_cast<size_t>(n));
+}
+
 
 // Automatic discovery from the primary file's split.count/split.no vs. an explicitly
 // complete ordered backbone split list (custom naming).
@@ -45,31 +62,35 @@ inline bool is_ple_only(const gguf_context * ctx) {
            std::strcmp(gguf_get_tensor_name(ctx, 0), PLE_TENSOR) == 0;
 }
 
-// Returns false (with a diagnostic) instead of throwing for malformed split names (R10).
+inline std::string split_file_name(const std::string & prefix, int split_no, int split_count) {
+    return format_shard("%s-%05d-of-%05d.gguf", prefix.c_str(), split_no + 1, split_count);
+}
+
+// Returns false (with a diagnostic) instead of throwing for malformed split names.
 inline bool get_list_splits(const std::string & path, int idx, int n_split,
                             std::vector<std::string> & paths, std::string & error) {
-    std::vector<char> buf(llama_path_max(), 0);
-    if (buf.empty()) {
-        error = format("invalid split file name: %s", path.c_str());
+    if (idx < 0 || n_split <= 0) {
+        error = format_shard("invalid split file name: %s", path.c_str());
         return false;
     }
-    // llama_split_prefix returns the prefix length excluding the null terminator,
-    // and may return that length even when its destination buffer was too small.
-    const int32_t len = llama_split_prefix(buf.data(), buf.size(), path.c_str(), idx, n_split);
-    if (len <= 0 || static_cast<size_t>(len) >= buf.size() || buf[static_cast<size_t>(len)] != '\0') {
-        error = format("invalid split file name: %s", path.c_str());
+
+    const std::string suffix = split_file_name(std::string(), idx, n_split);
+    if (path.size() <= suffix.size() ||
+        path.compare(path.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        error = format_shard("invalid split file name: %s", path.c_str());
         return false;
     }
-    const std::string prefix(buf.data(), static_cast<size_t>(len));
+
+    const std::string prefix = path.substr(0, path.size() - suffix.size());
+    if (prefix.empty()) {
+        error = format_shard("invalid split file name: %s", path.c_str());
+        return false;
+    }
+
     paths.clear();
-    paths.reserve(n_split);
+    paths.reserve(static_cast<size_t>(n_split));
     for (int i = 0; i < n_split; ++i) {
-        const int32_t n = llama_split_path(buf.data(), buf.size(), prefix.c_str(), i, n_split);
-        if (n <= 0 || static_cast<size_t>(n) >= buf.size()) {
-            error = format("invalid split file name: %s", path.c_str());
-            return false;
-        }
-        paths.emplace_back(buf.data(), static_cast<size_t>(n));
+        paths.push_back(split_file_name(prefix, i, n_split));
     }
     return true;
 }
@@ -137,7 +158,7 @@ struct inventory {
         return out;
     }
 
-    // Complete logical backbone inventory including skipped slots (R04): TP rank 1
+    // Complete logical backbone inventory including skipped slots: TP rank 1
     // receives these paths so it applies the same replacement decisions as rank 0.
     std::vector<std::string> logical_backbone_paths() const {
         std::vector<std::string> out;
@@ -163,23 +184,23 @@ inline file_info open_file(const std::string & path, const char * what, inventor
     const gguf_init_params gp = { /*.no_alloc = */ true, /*.ctx = */ &ctx };
     fi.gguf.reset(gguf_init_from_file(path.c_str(), gp));
     if (!fi.gguf) {
-        inv.fail(format("failed to load GGUF %s from %s", what, path.c_str()));
+        inv.fail(format_shard("failed to load GGUF %s from %s", what, path.c_str()));
         return fi;
     }
-    if (ctx != nullptr) fi.ctx.reset(ctx); // RAII ownership right away (F06)
+    if (ctx != nullptr) fi.ctx.reset(ctx); // RAII ownership right away
     fi.n_tensors   = gguf_get_n_tensors(fi.gguf.get());
     fi.ple_only    = is_ple_only(fi.gguf.get());
     int64_t val = 0;
     if (read_int_value(fi.gguf.get(), "split.count", val)) {
         if (val < 0 || val > UINT16_MAX) {
-            inv.fail(format("invalid split.count in %s: %lld", path.c_str(), (long long) val));
+            inv.fail(format_shard("invalid split.count in %s: %lld", path.c_str(), (long long) val));
             return fi;
         }
         fi.split_count = (uint16_t) val;
     }
     if (read_int_value(fi.gguf.get(), "split.no", val)) {
         if (val < 0 || val > UINT16_MAX) {
-            inv.fail(format("invalid split.no in %s: %lld", path.c_str(), (long long) val));
+            inv.fail(format_shard("invalid split.no in %s: %lld", path.c_str(), (long long) val));
             return fi;
         }
         fi.split_no = (uint16_t) val;
@@ -191,7 +212,7 @@ inline file_info open_file(const std::string & path, const char * what, inventor
     return fi;
 }
 
-// --- Bounded, type-safe GGUF metadata comparison (R06) ---
+// --- Bounded, type-safe GGUF metadata comparison ---
 
 inline bool is_supported_scalar_type(enum gguf_type t) {
     switch (t) {
@@ -274,6 +295,13 @@ inline double read_float_scalar(enum gguf_type t, const void * data, size_t i) {
     return 0.0;
 }
 
+// Signed -> negative+magnitude without wrap (INT64_MIN safe); shared by the
+// array and KV scalar readers so both compare with identical semantics.
+inline int_scalar make_int_scalar(int64_t v) {
+    if (v < 0) return { true, (uint64_t) (-(v + 1)) + 1 };
+    return { false, (uint64_t) v };
+}
+
 inline bool scalar_equal(enum gguf_type ta, const void * da, size_t ia,
                          enum gguf_type tb, const void * db, size_t ib) {
     if (is_integral_gguf_type(ta) && is_integral_gguf_type(tb)) {
@@ -288,29 +316,53 @@ inline bool scalar_equal(enum gguf_type ta, const void * da, size_t ia,
     return false;
 }
 
+// Read one scalar KV with its OWN type's accessor (the gguf scalar accessors
+// assert ne==1 and reinterpret raw bytes, so the accessor must match the type).
+inline bool read_kv_int_scalar(const gguf_context * ctx, int kid, enum gguf_type t, int_scalar & out) {
+    switch (t) {
+        case GGUF_TYPE_BOOL:   out = { false, (uint64_t) gguf_get_val_bool(ctx, kid) }; return true;
+        case GGUF_TYPE_UINT8:  out = { false, (uint64_t) gguf_get_val_u8(ctx, kid) };   return true;
+        case GGUF_TYPE_INT8:   out = make_int_scalar(gguf_get_val_i8(ctx, kid));  return true;
+        case GGUF_TYPE_UINT16: out = { false, (uint64_t) gguf_get_val_u16(ctx, kid) }; return true;
+        case GGUF_TYPE_INT16:  out = make_int_scalar(gguf_get_val_i16(ctx, kid)); return true;
+        case GGUF_TYPE_UINT32: out = { false, (uint64_t) gguf_get_val_u32(ctx, kid) }; return true;
+        case GGUF_TYPE_INT32:  out = make_int_scalar(gguf_get_val_i32(ctx, kid)); return true;
+        case GGUF_TYPE_UINT64: out = { false, gguf_get_val_u64(ctx, kid) };        return true;
+        case GGUF_TYPE_INT64:  out = make_int_scalar(gguf_get_val_i64(ctx, kid)); return true;
+        default: return false;
+    }
+}
+
+inline bool read_kv_float(const gguf_context * ctx, int kid, enum gguf_type t, double & out) {
+    if (t == GGUF_TYPE_FLOAT32) { out = gguf_get_val_f32(ctx, kid); return true; }
+    if (t == GGUF_TYPE_FLOAT64) { out = gguf_get_val_f64(ctx, kid); return true; }
+    return false;
+}
+
+// Meaningful integer equality ACROSS widths is allowed
+// (u32 7 == i64 7, i64 -1 != u64 max) via per-side wrap-free sign+magnitude reads;
+// strings stay exact, mixed string/numeric and float/integral remain rejected.
 inline bool same_kv_value(const gguf_context * a, int ka, const gguf_context * b, int kb) {
     const enum gguf_type ta = gguf_get_kv_type(a, ka);
     const enum gguf_type tb = gguf_get_kv_type(b, kb);
-    if (!is_supported_scalar_type(ta) || ta != tb) return false;
-    if (ta == GGUF_TYPE_STRING) {
+    if (!is_supported_scalar_type(ta) || !is_supported_scalar_type(tb)) return false;
+    if (ta == GGUF_TYPE_STRING || tb == GGUF_TYPE_STRING) {
+        if (ta != GGUF_TYPE_STRING || tb != GGUF_TYPE_STRING) return false;
         const char * sa = gguf_get_val_str(a, ka);
         const char * sb = gguf_get_val_str(b, kb);
         return std::string(sa ? sa : "") == std::string(sb ? sb : "");
     }
-    switch (ta) {
-        case GGUF_TYPE_BOOL:    { const bool     va = gguf_get_val_bool(a, ka), vb = gguf_get_val_bool(b, kb);    return scalar_equal(ta, &va, 0, tb, &vb, 0); }
-        case GGUF_TYPE_UINT8:   { const uint8_t  va = gguf_get_val_u8(a, ka),   vb = gguf_get_val_u8(b, kb);      return scalar_equal(ta, &va, 0, tb, &vb, 0); }
-        case GGUF_TYPE_INT8:    { const int8_t   va = gguf_get_val_i8(a, ka),   vb = gguf_get_val_i8(b, kb);      return scalar_equal(ta, &va, 0, tb, &vb, 0); }
-        case GGUF_TYPE_UINT16:  { const uint16_t va = gguf_get_val_u16(a, ka),  vb = gguf_get_val_u16(b, kb);     return scalar_equal(ta, &va, 0, tb, &vb, 0); }
-        case GGUF_TYPE_INT16:   { const int16_t  va = gguf_get_val_i16(a, ka),  vb = gguf_get_val_i16(b, kb);     return scalar_equal(ta, &va, 0, tb, &vb, 0); }
-        case GGUF_TYPE_UINT32:  { const uint32_t va = gguf_get_val_u32(a, ka),  vb = gguf_get_val_u32(b, kb);     return scalar_equal(ta, &va, 0, tb, &vb, 0); }
-        case GGUF_TYPE_INT32:   { const int32_t  va = gguf_get_val_i32(a, ka),  vb = gguf_get_val_i32(b, kb);     return scalar_equal(ta, &va, 0, tb, &vb, 0); }
-        case GGUF_TYPE_UINT64:  { const uint64_t va = gguf_get_val_u64(a, ka),  vb = gguf_get_val_u64(b, kb);     return scalar_equal(ta, &va, 0, tb, &vb, 0); }
-        case GGUF_TYPE_INT64:   { const int64_t  va = gguf_get_val_i64(a, ka),  vb = gguf_get_val_i64(b, kb);     return scalar_equal(ta, &va, 0, tb, &vb, 0); }
-        case GGUF_TYPE_FLOAT32: { const float    va = gguf_get_val_f32(a, ka),  vb = gguf_get_val_f32(b, kb);     return scalar_equal(ta, &va, 0, tb, &vb, 0); }
-        case GGUF_TYPE_FLOAT64: { const double   va = gguf_get_val_f64(a, ka),  vb = gguf_get_val_f64(b, kb);     return scalar_equal(ta, &va, 0, tb, &vb, 0); }
-        default: return false;
+    if (is_integral_gguf_type(ta) && is_integral_gguf_type(tb)) {
+        int_scalar va{}, vb{};
+        if (!read_kv_int_scalar(a, ka, ta, va) || !read_kv_int_scalar(b, kb, tb, vb)) return false;
+        return va.negative == vb.negative && va.magnitude == vb.magnitude;
     }
+    if (is_float_gguf_type(ta) && is_float_gguf_type(tb)) {
+        double va = 0.0, vb = 0.0;
+        if (!read_kv_float(a, ka, ta, va) || !read_kv_float(b, kb, tb, vb)) return false;
+        return va == vb;
+    }
+    return false; // mixed integral/float representations are not compared.
 }
 
 inline bool same_array_value(const gguf_context * a, int ka, const gguf_context * b, int kb) {
@@ -319,7 +371,14 @@ inline bool same_array_value(const gguf_context * a, int ka, const gguf_context 
     if (na != nb) return false;
     const enum gguf_type at = gguf_get_arr_type(a, ka);
     const enum gguf_type bt = gguf_get_arr_type(b, kb);
-    if (!is_supported_scalar_type(at) || at != bt) return false;
+    if (!is_supported_scalar_type(at) || !is_supported_scalar_type(bt)) return false;
+    // Validate element-type compatibility even for empty arrays: an empty string
+    // array and an empty integer array must not compare equal.
+    if (at == GGUF_TYPE_STRING || bt == GGUF_TYPE_STRING) {
+        if (at != GGUF_TYPE_STRING || bt != GGUF_TYPE_STRING) return false; // mixed string/numeric arrays
+    } else if (is_integral_gguf_type(at) != is_integral_gguf_type(bt)) {
+        return false; // integral vs float arrays are incompatible
+    }
     if (na == 0) return true;
     if (at == GGUF_TYPE_STRING) {
         for (size_t i = 0; i < na; ++i) {
@@ -329,6 +388,8 @@ inline bool same_array_value(const gguf_context * a, int ka, const gguf_context 
         }
         return true;
     }
+    // Numeric arrays: each side is read through its own type/stride (gguf_get_arr_data
+    // is type-matched), so cross-width element equality via scalar_equal is safe.
     const void * da = gguf_get_arr_data(a, ka);
     const void * db = gguf_get_arr_data(b, kb);
     if (da == nullptr || db == nullptr) return false;
@@ -338,22 +399,23 @@ inline bool same_array_value(const gguf_context * a, int ka, const gguf_context 
     return true;
 }
 
-// Compare identifying Engram metadata using the architecture-prefixed keys from
-// llama-arch.cpp, always generated from the backbone architecture (R05).
+// Compare identifying Engram metadata using architecture-prefixed keys, always
+// generated from the backbone architecture. These suffixes match the
+// LLM_KV_NAMES entries in llama-arch.cpp without pulling in llama-arch.h.
 inline ple_compat ple_metadata_compat(const gguf_context * backbone, const gguf_context * table) {
-    static const llm_kv engram_keys[] = {
-        LLM_KV_EMBEDDING_LENGTH_PER_LAYER,
-        LLM_KV_PLE_LAYERS,
-        LLM_KV_PLE_NGRAM_SIZE,
-        LLM_KV_PLE_HEADS_PER_NGRAM,
-        LLM_KV_PLE_CONV_KERNEL,
-        LLM_KV_PLE_LAYER_MULTIPLIERS,
-        LLM_KV_PLE_HEAD_OFFSETS,
-        LLM_KV_PLE_HEAD_VOCAB_SIZES,
-        LLM_KV_PLE_EOS_TOKEN_ID,
-        LLM_KV_PLE_IMAGE_TOKEN_ID,
-        LLM_KV_ENGRAM_PAD_TOKEN_ID,
-        LLM_KV_ENGRAM_TOKEN_MAP,
+    static const char * const engram_key_suffixes[] = {
+        ".embedding_length_per_layer_input",
+        ".ple.layers",
+        ".ple.ngram_size",
+        ".ple.heads_per_ngram",
+        ".ple.conv_kernel",
+        ".ple.layer_multipliers",
+        ".ple.head_offsets",
+        ".ple.head_vocab_sizes",
+        ".ple.eos_token_id",
+        ".ple.image_token_id",
+        ".engram.pad_token_id",
+        ".engram.token_map",
     };
 
     const int arch_kid = backbone != nullptr ? gguf_find_key(backbone, "general.architecture") : -1;
@@ -375,29 +437,9 @@ inline ple_compat ple_metadata_compat(const gguf_context * backbone, const gguf_
     }
 
     std::vector<std::string> keys;
-    const llm_arch arch = llm_arch_from_string(arch_str);
-    if (arch != LLM_ARCH_UNKNOWN) {
-        const LLM_KV kv(arch);
-        keys.reserve(std::size(engram_keys));
-        for (llm_kv k : engram_keys) {
-            keys.push_back(kv(k));
-        }
-    } else {
-        // Fallback for an architecture string not present in LLM_ARCH_NAMES.
-        keys = {
-            std::string(arch_str) + ".embedding_length_per_layer_input",
-            std::string(arch_str) + ".ple.layers",
-            std::string(arch_str) + ".ple.ngram_size",
-            std::string(arch_str) + ".ple.heads_per_ngram",
-            std::string(arch_str) + ".ple.conv_kernel",
-            std::string(arch_str) + ".ple.layer_multipliers",
-            std::string(arch_str) + ".ple.head_offsets",
-            std::string(arch_str) + ".ple.head_vocab_sizes",
-            std::string(arch_str) + ".ple.eos_token_id",
-            std::string(arch_str) + ".ple.image_token_id",
-            std::string(arch_str) + ".engram.pad_token_id",
-            std::string(arch_str) + ".engram.token_map",
-        };
+    keys.reserve(std::size(engram_key_suffixes));
+    for (const char * suffix : engram_key_suffixes) {
+        keys.emplace_back(std::string(arch_str) + suffix);
     }
 
     int checked = 0;
@@ -441,7 +483,7 @@ inline inventory resolve(const std::string & primary,
     int64_t split_val = 0;
     const bool has_split_count = read_int_value(slots[0].gguf.get(), "split.count", split_val);
     if (has_split_count && (split_val < 0 || split_val > UINT16_MAX)) {
-        inv.fail(format("invalid split.count in %s: %lld", primary.c_str(), (long long) split_val));
+        inv.fail(format_shard("invalid split.count in %s: %lld", primary.c_str(), (long long) split_val));
         return inv;
     }
     const uint16_t n_split = has_split_count ? (uint16_t) split_val : 0;
@@ -451,14 +493,14 @@ inline inventory resolve(const std::string & primary,
     if (n_split > 1) {
         int64_t no = 0;
         if (!read_int_value(slots[0].gguf.get(), "split.no", no) || no != 0) {
-            inv.fail(format("illegal split file idx: %lld (file: %s), model must be loaded with the first split",
+            inv.fail(format_shard("illegal split file idx: %lld (file: %s), model must be loaded with the first split",
                             (long long) no, primary.c_str()));
             return inv;
         }
         int64_t declared = 0;
         if (!read_int_value(slots[0].gguf.get(), "split.tensors.count", declared) ||
             declared <= 0 || declared > std::numeric_limits<int>::max()) {
-            inv.fail(format("missing or invalid split.tensors.count in %s (required for multi-split models)",
+            inv.fail(format_shard("missing or invalid split.tensors.count in %s (required for multi-split models)",
                             primary.c_str()));
             return inv;
         }
@@ -466,10 +508,20 @@ inline inventory resolve(const std::string & primary,
     } else {
         inv.declared_tensors = slots[0].n_tensors;
         if (n_split == 1) {
-            int64_t no = 0;
-            if (!read_int_value(slots[0].gguf.get(), "split.no", no) || no != 0) {
-                inv.fail(format("illegal split file idx: %lld (file: %s)", (long long) no, primary.c_str()));
-                return inv;
+            // split.count==1 tolerates an absent or zero split.no
+            // (single-file GGUFs commonly omit split.no); a present nonzero OR
+            // non-integer split.no is illegal. Multi-split strictness above is unchanged.
+            const gguf_context * gguf = slots[0].gguf.get();
+            if (gguf_find_key(gguf, "split.no") >= 0) {
+                int64_t no = 0;
+                if (!read_int_value(gguf, "split.no", no)) {
+                    inv.fail(format_shard("invalid split.no type in %s (expected integer)", primary.c_str()));
+                    return inv;
+                }
+                if (no != 0) {
+                    inv.fail(format_shard("illegal split file idx: %lld (file: %s)", (long long) no, primary.c_str()));
+                    return inv;
+                }
             }
         }
     }
@@ -485,12 +537,12 @@ inline inventory resolve(const std::string & primary,
                 return inv;
             }
             if (backbone.empty() || backbone[0] != primary) {
-                inv.fail(format("invalid split file: %s", primary.c_str()));
+                inv.fail(format_shard("invalid split file: %s", primary.c_str()));
                 return inv;
             }
         } else {
             if (ordered_backbone.size() != (size_t) n_split) {
-                inv.fail(format("invalid split count, given: %zu splits, but expected %d",
+                inv.fail(format_shard("invalid split count, given: %zu splits, but expected %d",
                                 ordered_backbone.size(), n_split));
                 return inv;
             }
@@ -498,7 +550,7 @@ inline inventory resolve(const std::string & primary,
         }
     } else {
         if (mode == backbone_mode::explicit_ordered && ordered_backbone.size() != 1) {
-            inv.fail(format("invalid split count, given: %zu splits, but expected 1", ordered_backbone.size()));
+            inv.fail(format_shard("invalid split count, given: %zu splits, but expected 1", ordered_backbone.size()));
             return inv;
         }
         backbone.push_back(primary);
@@ -506,7 +558,7 @@ inline inventory resolve(const std::string & primary,
     for (size_t i = 0; i < backbone.size(); ++i) {
         for (size_t j = 0; j < i; ++j) {
             if (backbone[i] == backbone[j]) {
-                inv.fail(format("duplicate backbone file: %s", backbone[i].c_str()));
+                inv.fail(format_shard("duplicate backbone file: %s", backbone[i].c_str()));
                 return inv;
             }
         }
@@ -518,18 +570,18 @@ inline inventory resolve(const std::string & primary,
     for (const auto & path : extras) {
         if (path.empty()) continue;
         if (path == primary || std::find(backbone.begin(), backbone.end(), path) != backbone.end()) {
-            inv.fail(format("extra shard %s duplicates a backbone file", path.c_str()));
+            inv.fail(format_shard("extra shard %s duplicates a backbone file", path.c_str()));
             return inv;
         }
         if (std::find(seen_extras.begin(), seen_extras.end(), path) != seen_extras.end()) {
-            inv.fail(format("duplicate extra shard: %s", path.c_str()));
+            inv.fail(format_shard("duplicate extra shard: %s", path.c_str()));
             return inv;
         }
         seen_extras.push_back(path);
         file_info fi = open_file(path, "extra GGUF shard", inv);
         if (!inv.ok) return inv;
         if (!fi.arch.empty() && !slots[0].arch.empty() && fi.arch != slots[0].arch) {
-            inv.fail(format("incompatible architecture '%s' in extra shard %s (model: '%s')",
+            inv.fail(format_shard("incompatible architecture '%s' in extra shard %s (model: '%s')",
                             fi.arch.c_str(), path.c_str(), slots[0].arch.c_str()));
             return inv;
         }
@@ -540,7 +592,7 @@ inline inventory resolve(const std::string & primary,
             }
             fi.compat = ple_metadata_compat(slots[0].gguf.get(), fi.gguf.get());
             if (fi.compat == ple_compat::contradictory) {
-                inv.fail(format("external PLE %s has contradictory Engram metadata", path.c_str()));
+                inv.fail(format_shard("external PLE %s has contradictory Engram metadata", path.c_str()));
                 return inv;
             }
         }
@@ -556,10 +608,11 @@ inline inventory resolve(const std::string & primary,
         // Distinguish a genuinely missing file (only possible for a superseded
         // standalone PLE shard) from an unreadable/corrupt one. std::filesystem::exists
         // clears ec for a genuinely absent file and sets it for access/I/O errors.
+        // Match ggml_fopen's UTF-8 path handling on Windows.
         std::error_code ec;
-        const bool exists = std::filesystem::exists(path, ec);
+        const bool exists = std::filesystem::exists(std::filesystem::u8path(path), ec);
         if (ec) {
-            inv.fail(format("failed to access GGUF split %s: %s", path.c_str(), ec.message().c_str()));
+            inv.fail(format_shard("failed to access GGUF split %s: %s", path.c_str(), ec.message().c_str()));
             return inv;
         }
         if (n_ext_ple > 0 && !exists) {
@@ -573,15 +626,15 @@ inline inventory resolve(const std::string & primary,
         }
         file_info fi = open_file(path, "GGUF split", inv);
         if (!inv.ok) return inv;
-        // Validate split identity of existing numbered files before skipping them (R07.C).
+        // Validate split identity of existing numbered files before skipping them.
         if (n_split > 1) {
             if (fi.split_count != n_split) {
-                inv.fail(format("split.count mismatch in %s: %d (expected %d)", path.c_str(), fi.split_count, n_split));
+                inv.fail(format_shard("split.count mismatch in %s: %d (expected %d)", path.c_str(), fi.split_count, n_split));
                 return inv;
             }
             int64_t no = 0;
             if (!read_int_value(fi.gguf.get(), "split.no", no) || no != idx) {
-                inv.fail(format("invalid split file idx: %lld (file: %s), expected %d",
+                inv.fail(format_shard("invalid split file idx: %lld (file: %s), expected %d",
                                 (long long) no, path.c_str(), idx));
                 return inv;
             }
@@ -617,19 +670,19 @@ inline inventory resolve(const std::string & primary,
         inv.fail("invalid model: tensor is duplicated in the backbone");
         return inv;
     }
-    // Declared tensor count is strictly required and always > 0 (R07.A).
+    // Declared tensor count is strictly required and always > 0.
     if (inv.backbone_tensors != inv.declared_tensors - (int) inv.n_skipped) {
-        inv.fail(format("incomplete model: %d backbone tensors found, expected %d (%zu split(s) skipped)",
+        inv.fail(format_shard("incomplete model: %d backbone tensors found, expected %d (%zu split(s) skipped)",
                         inv.backbone_tensors, inv.declared_tensors - (int) inv.n_skipped, inv.n_skipped));
         return inv;
     }
     const bool backbone_has_ple = std::binary_search(backbone_names.begin(), backbone_names.end(), PLE_TENSOR);
     if (inv.n_skipped > 0) {
         // A missing numbered split cannot conceal an unrelated tensor when an external
-        // PLE also overrides an already-present embedded backbone PLE (R07.B).
+        // PLE also overrides an already-present embedded backbone PLE.
         if (inv.n_skipped != 1 || inv.n_external_ple != 1 ||
             inv.declared_tensors - inv.backbone_tensors != 1 || backbone_has_ple) {
-            inv.fail(format("incomplete model: %zu split(s) skipped, %d of %d tensors found in the backbone",
+            inv.fail(format_shard("incomplete model: %zu split(s) skipped, %d of %d tensors found in the backbone",
                             inv.n_skipped, inv.backbone_tensors, inv.declared_tensors));
             return inv;
         }
@@ -643,12 +696,12 @@ inline inventory resolve(const std::string & primary,
         for (ggml_tensor * t = ggml_get_first_tensor(fi.ctx.get()); t; t = ggml_get_next_tensor(fi.ctx.get(), t)) {
             const std::string name = t->name;
             if (std::find(extra_names.begin(), extra_names.end(), name) != extra_names.end()) {
-                inv.fail(format("invalid model: tensor '%s' is duplicated across extra shards", name.c_str()));
+                inv.fail(format_shard("invalid model: tensor '%s' is duplicated across extra shards", name.c_str()));
                 return inv;
             }
             if (std::binary_search(backbone_names.begin(), backbone_names.end(), name)) {
                 if (!fi.ple_only || name != PLE_TENSOR || inv.n_overridden > 0) {
-                    inv.fail(format("invalid model: tensor '%s' is duplicated", name.c_str()));
+                    inv.fail(format_shard("invalid model: tensor '%s' is duplicated", name.c_str()));
                     return inv;
                 }
                 inv.n_overridden++;

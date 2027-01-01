@@ -136,10 +136,10 @@ struct llama_model_loader {
         std::set<std::string>                  tensors;
     } lazy;
 
-    // physical byte ranges of tensors superseded by an external PLE: excluded from prefetch (F03)
+    // physical byte ranges of tensors superseded by an external PLE: excluded from prefetch
     std::map<uint32_t, llama_mmap::ranges> discarded;
 
-    // deterministic resolved file inventory, shared with TP rank 1 (F11)
+    // deterministic resolved file inventory, shared with TP rank 1
     std::vector<std::string> resolved_backbone_paths;
     std::vector<std::string> resolved_extra_paths;
 

@@ -222,6 +222,7 @@ public:
         std::mutex & payloads_mu,
         std::string & report_out);
     static bool run_legacy_migration_self_test(std::string & report_out);
+    static bool run_arg_parsing_self_test(std::string & report_out);
 
     // Local GGUF auto-discovery
     nlohmann::json rescan_local_models();
