@@ -256,6 +256,12 @@ struct ServerMetricsSnapshot {
     uint64_t                  vision_cache_used_bytes          = 0u;
     uint64_t                  vision_cache_budget_bytes        = 0u;
 
+    // Elastic KV dynamic far-tier compression telemetry (M2 Audit C5)
+    uint64_t                  elastic_kv_blocks_downquantized  = 0u;
+    uint64_t                  elastic_kv_bytes_saved           = 0u;
+    uint64_t                  elastic_kv_active_far_blocks     = 0u;
+    uint64_t                  elastic_kv_pressure_events       = 0u;
+
     std::vector<SlotSnapshot> slots;
     std::optional<engine::bench::RooflineSnapshot> roofline_profile;
 };

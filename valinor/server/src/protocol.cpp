@@ -1709,7 +1709,15 @@ std::string format_prometheus_metrics(const ServerMetricsSnapshot& m) {
         << "# TYPE valinor_vision_gpu_resident_bytes gauge\n"
         << "valinor_vision_gpu_resident_bytes " << m.vision_gpu_resident_bytes << "\n"
         << "# TYPE valinor_vision_gpu_leases_total counter\n"
-        << "valinor_vision_gpu_leases_total " << m.vision_gpu_leases_total << "\n";
+        << "valinor_vision_gpu_leases_total " << m.vision_gpu_leases_total << "\n"
+        << "# TYPE valinor_elastic_kv_blocks_downquantized_total counter\n"
+        << "valinor_elastic_kv_blocks_downquantized_total " << m.elastic_kv_blocks_downquantized << "\n"
+        << "# TYPE valinor_elastic_kv_bytes_saved gauge\n"
+        << "valinor_elastic_kv_bytes_saved " << m.elastic_kv_bytes_saved << "\n"
+        << "# TYPE valinor_elastic_kv_active_far_blocks gauge\n"
+        << "valinor_elastic_kv_active_far_blocks " << m.elastic_kv_active_far_blocks << "\n"
+        << "# TYPE valinor_elastic_kv_pressure_events_total counter\n"
+        << "valinor_elastic_kv_pressure_events_total " << m.elastic_kv_pressure_events << "\n";
     return oss.str();
 }
 
@@ -1838,8 +1846,12 @@ nlohmann::json format_snapshot_json(const ServerMetricsSnapshot& m) {
         {"vision_cache_used_bytes",         m.vision_cache_used_bytes},
         {"vision_cache_budget_bytes",       m.vision_cache_budget_bytes},
         {"kv_blocks_used",                  m.kv_blocks_used},
-        {"kv_blocks_total",            m.kv_blocks_total},
-        {"slots",                      std::move(slots_arr)},
+        {"kv_blocks_total",                 m.kv_blocks_total},
+        {"elastic_kv_blocks_downquantized", m.elastic_kv_blocks_downquantized},
+        {"elastic_kv_bytes_saved",          m.elastic_kv_bytes_saved},
+        {"elastic_kv_active_far_blocks",    m.elastic_kv_active_far_blocks},
+        {"elastic_kv_pressure_events",      m.elastic_kv_pressure_events},
+        {"slots",                           std::move(slots_arr)},
     };
     if (m.roofline_profile.has_value()) {
         out["roofline_profile"] = nlohmann::json::parse(

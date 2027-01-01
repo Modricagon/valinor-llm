@@ -4477,11 +4477,15 @@ ServerMetricsSnapshot ServerScheduler::metrics_snapshot() const {
         m.batched_decode_steps_total = (tel.batched_decode_steps_total >= batched_decode_offset_)
                                            ? (tel.batched_decode_steps_total - batched_decode_offset_)
                                            : tel.batched_decode_steps_total;
-        m.kv_blocks_used         = tel.kv_blocks_used;
-        m.kv_blocks_total        = tel.kv_blocks_total;
-        m.prompt_cache_hits      = tel.prompt_cache_hits;
-        m.prompt_cache_entries   = tel.prompt_cache_entries;
-        m.prompt_cache_evictions = tel.prompt_cache_evictions;
+        m.kv_blocks_used                 = tel.kv_blocks_used;
+        m.kv_blocks_total                = tel.kv_blocks_total;
+        m.prompt_cache_hits              = tel.prompt_cache_hits;
+        m.prompt_cache_entries           = tel.prompt_cache_entries;
+        m.prompt_cache_evictions         = tel.prompt_cache_evictions;
+        m.elastic_kv_blocks_downquantized = tel.elastic_kv_blocks_downquantized;
+        m.elastic_kv_bytes_saved          = tel.elastic_kv_bytes_saved;
+        m.elastic_kv_active_far_blocks    = tel.elastic_kv_active_far_blocks;
+        m.elastic_kv_pressure_events      = tel.elastic_kv_pressure_events;
         if (m.model_loaded) {
             for (const auto& rv : tel.rank_vram) {
                 m.vram_used_bytes  += rv.total_vram_used_bytes;

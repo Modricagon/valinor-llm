@@ -504,32 +504,34 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
     if constexpr (kUseRawPrefetchSB) {
         // 1-subblock software prefetch + balanced subblock remainder: overlaps next subblock's
         // 512B DRAM load across h=0 and h=1 WMMAs with 0% K-tile remainder wave imbalance!
-        const uint32_t n_kt        = kt_end - kt_begin;
-        const uint32_t rem_kt      = (kWaves > 2u) ? (n_kt % kWaves) : 0u;
-        const uint32_t full_kt_end = kt_end - rem_kt;
+        // For kWaves > 2, restrict the main 8-subblock loop to guaranteed-complete 256-col tiles
+        // (kt < K/256) so ZERO inner-loop K-tail branches exist for ANY K (Muse 4096/12288 AND
+        // Cascade-3 2688/3712/1856), while the balanced remainder loop handles all tail subblocks.
+        const uint32_t full_k_tiles = K >> 8u;
+        const uint32_t safe_end     = (kt_end < full_k_tiles) ? kt_end : full_k_tiles;
+        const uint32_t n_safe_kt    = (safe_end > kt_begin) ? (safe_end - kt_begin) : 0u;
+        const uint32_t full_kt_end  =
+            (kWaves > 2u) ? (kt_begin + (n_safe_kt - (n_safe_kt % kWaves))) : kt_end;
         #pragma unroll 1
         for (uint32_t kt = kt_begin + wave_id; kt < full_kt_end; kt += kWaves) {
             const uint32_t k_tile = kt * kTileCols;
-            if constexpr (!kAlignedK) {
+            if constexpr (kWaves <= 2u) {
                 if (k_tile >= K) {
                     break;
                 }
             }
+            const uint32_t sb_lim =
+                (kWaves <= 2u && (k_tile + kTileCols > K)) ? ((K - k_tile + 31u) >> 5u) : 8u;
             const uint8_t* tile_ptr = row_tile_base + static_cast<size_t>(kt) * Trait::kTileBytes;
             const auto raw_hdr = Trait::load_raw_header_nt(tile_ptr, lane);
             auto       cur_qs  = Trait::load_raw_chunk32_nt(tile_ptr, lane, 0u);
             const typename Trait::TileHeader hdr = Trait::unpack_header(raw_hdr);
 
             #pragma unroll 1
-            for (uint32_t sb = 0u; sb < 8u; ++sb) {
+            for (uint32_t sb = 0u; sb < sb_lim; ++sb) {
                 const uint32_t k_sb = k_tile + sb * 32u;
-                if constexpr (!kAlignedK) {
-                    if (k_sb >= K) {
-                        break;
-                    }
-                }
                 const typename Trait::Chunk32 c = Trait::make_chunk32(cur_qs, hdr, sb);
-                if (sb < 7u && (kAlignedK || (k_sb + 32u < K))) {
+                if (sb + 1u < sb_lim) {
                     cur_qs = Trait::load_raw_chunk32_nt(tile_ptr, lane, sb + 1u);
                 }
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
@@ -542,19 +544,11 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
             }
         }
         if constexpr (kWaves > 2u) {
-            if (rem_kt > 0u) {
-                const uint32_t raw_rem_sb = rem_kt * 8u;
-                uint32_t       total_rem_sb = raw_rem_sb;
-                if constexpr (!kAlignedK) {
-                    const uint32_t valid_sb_end = (split_idx + 1u == split_k)
-                        ? ((K + 31u) >> 5u)
-                        : (kt_end * 8u);
-                    const uint32_t full_sb_end = full_kt_end * 8u;
-                    total_rem_sb =
-                        (valid_sb_end <= full_sb_end)
-                            ? 0u
-                            : ((valid_sb_end - full_sb_end < raw_rem_sb) ? (valid_sb_end - full_sb_end) : raw_rem_sb);
-                }
+            const uint32_t max_valid_sb = (K + 31u) >> 5u;
+            const uint32_t end_sb       = (kt_end * 8u < max_valid_sb) ? (kt_end * 8u) : max_valid_sb;
+            const uint32_t full_sb_end  = full_kt_end * 8u;
+            const uint32_t total_rem_sb = (end_sb > full_sb_end) ? (end_sb - full_sb_end) : 0u;
+            if (total_rem_sb > 0u) {
                 const uint32_t rsb_begin    = (wave_id * total_rem_sb) / kWaves;
                 const uint32_t rsb_end      = ((wave_id + 1u) * total_rem_sb) / kWaves;
                 uint32_t       cur_kt       = ~0u;
@@ -565,11 +559,6 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
                     const uint32_t kt   = full_kt_end + (rsb >> 3u);
                     const uint32_t sb   = rsb & 7u;
                     const uint32_t k_sb = kt * kTileCols + sb * 32u;
-                    if constexpr (!kAlignedK) {
-                        if (k_sb >= K) {
-                            break;
-                        }
-                    }
                     if (kt != cur_kt) {
                         cur_kt   = kt;
                         tile_ptr = row_tile_base + static_cast<size_t>(kt) * Trait::kTileBytes;
@@ -582,17 +571,21 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
             }
         }
     } else {
-        const uint32_t n_kt        = kt_end - kt_begin;
-        const uint32_t rem_kt      = (kWaves > 2u) ? (n_kt % kWaves) : 0u;
-        const uint32_t full_kt_end = kt_end - rem_kt;
+        const uint32_t full_k_tiles = K >> 8u;
+        const uint32_t safe_end     = (kt_end < full_k_tiles) ? kt_end : full_k_tiles;
+        const uint32_t n_safe_kt    = (safe_end > kt_begin) ? (safe_end - kt_begin) : 0u;
+        const uint32_t full_kt_end  =
+            (kWaves > 2u) ? (kt_begin + (n_safe_kt - (n_safe_kt % kWaves))) : kt_end;
         #pragma unroll 1
         for (uint32_t kt = kt_begin + wave_id; kt < full_kt_end; kt += kWaves) {
             const uint32_t k_tile = kt * kTileCols;
-            if constexpr (!kAlignedK) {
+            if constexpr (kWaves <= 2u) {
                 if (k_tile >= K) {
                     break;
                 }
             }
+            const uint32_t sb_lim =
+                (kWaves <= 2u && (k_tile + kTileCols > K)) ? ((K - k_tile + 31u) >> 5u) : 8u;
             const uint8_t* tile_ptr = row_tile_base + static_cast<size_t>(kt) * Trait::kTileBytes;
             typename Trait::TileHeader hdr;
             if constexpr (kUseNT && HasNonTemporalDecode<Trait>) {
@@ -602,13 +595,8 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
             }
 
             #pragma unroll 1
-            for (uint32_t sb = 0u; sb < 8u; ++sb) {
+            for (uint32_t sb = 0u; sb < sb_lim; ++sb) {
                 const uint32_t k_sb = k_tile + sb * 32u;
-                if constexpr (!kAlignedK) {
-                    if (k_sb >= K) {
-                        break;
-                    }
-                }
                 typename Trait::Chunk32 c;
                 if constexpr (kUseNT && HasNonTemporalDecode<Trait>) {
                     c = Trait::load_chunk32_nt(tile_ptr, hdr, lane, sb);
@@ -619,22 +607,14 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
                     c, x_row, K, k_sb, fast_k16, lane, lds_lut, acc_top, acc_bot);
             }
         }
-        // Balance any remainder K-tiles (n_kt % kWaves) across ALL kWaves at subblock granularity:
-        // omitted at kWaves == 2u to halve I-cache footprint on 2-wave LM head!
+        // Balance any remainder K-tiles (plus partial final tile when K % 256 != 0) across ALL
+        // kWaves at subblock granularity; omitted at kWaves == 2u to halve I-cache on 2w LM head.
         if constexpr (kWaves > 2u) {
-            if (rem_kt > 0u) {
-                const uint32_t raw_rem_sb   = rem_kt * 8u;
-                uint32_t       total_rem_sb = raw_rem_sb;
-                if constexpr (!kAlignedK) {
-                    const uint32_t valid_sb_end = (split_idx + 1u == split_k)
-                        ? ((K + 31u) >> 5u)
-                        : (kt_end * 8u);
-                    const uint32_t full_sb_end = full_kt_end * 8u;
-                    total_rem_sb =
-                        (valid_sb_end <= full_sb_end)
-                            ? 0u
-                            : ((valid_sb_end - full_sb_end < raw_rem_sb) ? (valid_sb_end - full_sb_end) : raw_rem_sb);
-                }
+            const uint32_t max_valid_sb = (K + 31u) >> 5u;
+            const uint32_t end_sb       = (kt_end * 8u < max_valid_sb) ? (kt_end * 8u) : max_valid_sb;
+            const uint32_t full_sb_end  = full_kt_end * 8u;
+            const uint32_t total_rem_sb = (end_sb > full_sb_end) ? (end_sb - full_sb_end) : 0u;
+            if (total_rem_sb > 0u) {
                 const uint32_t rsb_begin    = (wave_id * total_rem_sb) / kWaves;
                 const uint32_t rsb_end      = ((wave_id + 1u) * total_rem_sb) / kWaves;
                 uint32_t       cur_kt       = ~0u;
@@ -645,11 +625,6 @@ __device__ __forceinline__ void run_gemm_decode_wmma_body(
                     const uint32_t kt   = full_kt_end + (rsb >> 3u);
                     const uint32_t sb   = rsb & 7u;
                     const uint32_t k_sb = kt * kTileCols + sb * 32u;
-                    if constexpr (!kAlignedK) {
-                        if (k_sb >= K) {
-                            break;
-                        }
-                    }
                     if (kt != cur_kt) {
                         cur_kt   = kt;
                         tile_ptr = row_tile_base + static_cast<size_t>(kt) * Trait::kTileBytes;
@@ -2876,9 +2851,11 @@ __global__ void k_swiglu_decode_wmma(
     Float8 acc_top = wmma_zero_acc();
     Float8 acc_bot = wmma_zero_acc();
 
-    const uint32_t n_kt        = kt_end - kt_begin;
-    const uint32_t rem_kt      = (kWavesHalf > 2u) ? (n_kt % kWavesHalf) : 0u;
-    const uint32_t full_kt_end = kt_end - rem_kt;
+    const uint32_t full_k_tiles = K >> 8u;
+    const uint32_t safe_end     = (kt_end < full_k_tiles) ? kt_end : full_k_tiles;
+    const uint32_t n_safe_kt    = (safe_end > kt_begin) ? (safe_end - kt_begin) : 0u;
+    const uint32_t full_kt_end  =
+        (kWavesHalf > 2u) ? (kt_begin + (n_safe_kt - (n_safe_kt % kWavesHalf))) : kt_end;
 
     const uint32_t* lds_lut_ptr = nullptr;
     if constexpr (kUseLdsLutSwiglu<Trait>) {
@@ -2888,11 +2865,13 @@ __global__ void k_swiglu_decode_wmma(
     #pragma unroll 1
     for (uint32_t kt = kt_begin + sub_w; kt < full_kt_end; kt += kWavesHalf) {
         const uint32_t k_tile = kt * kTileCols;
-        if constexpr (!kAlignedK) {
+        if constexpr (kWavesHalf <= 2u) {
             if (k_tile >= K) {
                 break;
             }
         }
+        const uint32_t sb_lim =
+            (kWavesHalf <= 2u && (k_tile + kTileCols > K)) ? ((K - k_tile + 31u) >> 5u) : 8u;
         const uint8_t* tile_ptr = w_base + static_cast<size_t>(kt) * Trait::kTileBytes;
         typename Trait::TileHeader hdr;
         if constexpr (HasNonTemporalDecode<Trait>) {
@@ -2901,13 +2880,8 @@ __global__ void k_swiglu_decode_wmma(
             hdr = Trait::load_header(tile_ptr, lane);
         }
         #pragma unroll 1
-        for (uint32_t sb = 0u; sb < 8u; ++sb) {
+        for (uint32_t sb = 0u; sb < sb_lim; ++sb) {
             const uint32_t k_sb = k_tile + sb * 32u;
-            if constexpr (!kAlignedK) {
-                if (k_sb >= K) {
-                    break;
-                }
-            }
             typename Trait::Chunk32 c;
             if constexpr (HasNonTemporalDecode<Trait>) {
                 c = Trait::load_chunk32_nt(tile_ptr, hdr, lane, sb);
@@ -2919,19 +2893,11 @@ __global__ void k_swiglu_decode_wmma(
         }
     }
     if constexpr (kWavesHalf > 2u) {
-        if (rem_kt > 0u) {
-            const uint32_t raw_rem_sb   = rem_kt * 8u;
-            uint32_t       total_rem_sb = raw_rem_sb;
-            if constexpr (!kAlignedK) {
-                const uint32_t valid_sb_end = (split_idx + 1u == split_k)
-                    ? ((K + 31u) >> 5u)
-                    : (kt_end * 8u);
-                const uint32_t full_sb_end = full_kt_end * 8u;
-                total_rem_sb =
-                    (valid_sb_end <= full_sb_end)
-                        ? 0u
-                        : ((valid_sb_end - full_sb_end < raw_rem_sb) ? (valid_sb_end - full_sb_end) : raw_rem_sb);
-            }
+        const uint32_t max_valid_sb = (K + 31u) >> 5u;
+        const uint32_t end_sb       = (kt_end * 8u < max_valid_sb) ? (kt_end * 8u) : max_valid_sb;
+        const uint32_t full_sb_end  = full_kt_end * 8u;
+        const uint32_t total_rem_sb = (end_sb > full_sb_end) ? (end_sb - full_sb_end) : 0u;
+        if (total_rem_sb > 0u) {
             const uint32_t rsb_begin    = (sub_w * total_rem_sb) / kWavesHalf;
             const uint32_t rsb_end      = ((sub_w + 1u) * total_rem_sb) / kWavesHalf;
             uint32_t       cur_kt       = ~0u;
@@ -2942,11 +2908,6 @@ __global__ void k_swiglu_decode_wmma(
                 const uint32_t kt   = full_kt_end + (rsb >> 3u);
                 const uint32_t sb   = rsb & 7u;
                 const uint32_t k_sb = kt * kTileCols + sb * 32u;
-                if constexpr (!kAlignedK) {
-                    if (k_sb >= K) {
-                        break;
-                    }
-                }
                 if (kt != cur_kt) {
                     cur_kt   = kt;
                     tile_ptr = w_base + static_cast<size_t>(kt) * Trait::kTileBytes;
