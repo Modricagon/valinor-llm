@@ -1,27 +1,31 @@
 name: Close inactive issues
+
 on:
   schedule:
     - cron: "42 0 * * *"
+  workflow_dispatch:
 
-cache-mode: none
 permissions:
   contents: read
 
 jobs:
-  close-issues:
-    runs-on: ubuntu-slim
+  stale:
+    runs-on: ubuntu-latest
     permissions:
       issues: write
       pull-requests: write
     steps:
       - uses: actions/stale@v10
         with:
-          exempt-issue-labels: "refactoring,help wanted,good first issue,research 🔬,bug,roadmap,security"
-          days-before-issue-stale: 30
+          exempt-issue-labels: "bug,enhancement,documentation,help wanted,good first issue"
+          days-before-issue-stale: 45
           days-before-issue-close: 14
           stale-issue-label: "stale"
-          close-issue-message: "This issue was closed because it has been inactive for 14 days since being marked as stale."
+          stale-issue-message: >-
+            This issue has been quiet for 45 days. If you're still running into this or want to keep the discussion going, drop a quick comment so it stays open!
+          close-issue-message: >-
+            Closing after 14 days without follow-up to keep the tracker tidy—feel free to comment or reopen anytime if this is still relevant.
           days-before-pr-stale: -1
           days-before-pr-close: -1
-          operations-per-run: 10000
+          operations-per-run: 100
           repo-token: ${{ secrets.GITHUB_TOKEN }}

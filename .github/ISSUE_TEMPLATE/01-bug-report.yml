@@ -1,0 +1,128 @@
+name: Engine / Runtime Bug Report
+description: Report a crash, hang, OOM, garbled output, Vision/TP issue, or unexpected behavior in Valinor Native or Classic.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Valinor! Even partial repros are helpful—and AI-assisted bug reports or debugging notes are completely welcome.
+
+        - Running `--valinor-auto-dry-run --json --ignore-busy` gives us your GPU topology, VRAM/RAM tier, and resolved Autopilot settings in < 1 second.
+        - **Privacy reminder:** Please remove any API keys or tokens before pasting logs or config files.
+
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Engine & Subsystem
+      description: Which engine and area(s) are affected? Select all that apply.
+      multiple: true
+      options:
+        - Valinor Native (valinor-server / valinor-engine)
+        - Valinor Classic (llama-server — legacy)
+        - Autopilot / VRAM & RAM Sizing
+        - Speculative Decoding (DFlash2 / DFly2.1 / DSpine / MTP)
+        - Vision (--mmproj)
+        - Multi-GPU Tensor Parallel (TP=2+)
+        - KV Cache (VRAM / RAM / Disk .valkv / Host Sparse)
+        - Quantization / Mixed-Quant GGUF
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Valinor Version / Commit
+      description: Release tag (e.g. v1.2.0) or `git rev-parse --short HEAD` if built from source.
+      placeholder: "e.g. v1.2.0 (Native Preview) or commit abfb108f3"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      multiple: true
+      options:
+        - Windows 11
+        - Linux (bare metal / VM)
+        - Linux (LXC / Docker container)
+        - Windows 10
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware & ROCm / Driver Version
+      description: GPU(s) + VRAM (and gfx target if known), system RAM, CPU, and ROCm / Adrenalin / kernel version.
+      placeholder: "e.g. 1x RX 9070 XT 16 GiB (gfx1201), 64 GiB DDR5, Win11, ROCm 10.2 — or 2x RX 7900 XT, 128 GiB, Ubuntu 24.04"
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model, Quantization & Companion Files
+      description: Include the exact GGUF filename/quant (especially mixed-quant recipes like UD-*, GSQ-RCO, Ora) plus any drafter (`-md`) or `--mmproj`.
+      placeholder: "e.g. Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf + dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf + mmproj-Q8_0.gguf"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened & how to reproduce?
+      description: Describe the crash, hang, OOM, garbled text, or unexpected behavior and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact Launch Command (or Launcher Settings)
+      description: Include any CLI flags or environment variables you passed (scrub API keys).
+      render: bash
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: isolation
+    attributes:
+      label: Optional Isolation Checks (Helpful, Not Required)
+      description: If you tried any of these kill switches or workarounds, check the ones you tested and note the outcome below.
+      options:
+        - label: Tested with `--no-graphs` (HIP Graphs disabled)
+        - label: Tested with `--gfx12-native-wmma off` (RDNA 4 FP8 WMMA disabled)
+        - label: Tested with `--tp-draft-shard off` (TP draft sharding disabled)
+        - label: Tested with `--valinor-auto off` (Autopilot disabled)
+        - label: Reproduced without drafter (`-md`) or without Vision (`--mmproj`)
+        - label: Other isolation test / not tested yet (describe in logs/notes below)
+
+  - type: textarea
+    id: dry_run
+    attributes:
+      label: Autopilot Dry-Run Output
+      description: "Paste the output of `valinor-server --valinor-auto-dry-run --json --ignore-busy -m <model> [-md <draft>] [--mmproj <mmproj>]` (or `llama-server --valinor-auto-dry-run -m <model>` for Classic)."
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Startup & Failure Logs
+      description: Include `[valinor-<comp>]` diagnostic lines, `[valinor-auto]` / `[moe-cache]` startup output, and the last ~50 lines before the failure (or attach long logs as a file). Please scrub any API keys!
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything Else / Free-Form Notes
+      description: Optional — add `/api/snapshot` JSON, `dmesg` / `rocm-smi` / Task Manager WDDM Shared GPU memory observations, or links to Hugging Face GGUFs.
+    validations:
+      required: false

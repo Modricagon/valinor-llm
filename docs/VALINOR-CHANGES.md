@@ -6,7 +6,22 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
-## 2027-01-01 — Valinor Native M2 Gate G2 Final Hardening, Control-Plane Security & Cascade-3 Zero-Split Prefill
+## 2027-01-01 — Valinor `v1.3.0` — Native Cascade-3 30B-A3B (`nemotron_h_moe`), Full LoRA Support, Elastic KV, Redesigned Launcher UI & Control-Plane Hardening (`v1.3.0`)
+
+- **Valinor Native Milestone M2 (`nemotron_h_moe` — `Nemotron-Labs-Cascade-3-30B-A3B`):**
+  - Full clean-room C++20/HIP Wave32 support for hybrid **Mamba-2 (`RecurrentBlock`, subtraction-free chunked SSD prefill + DFS tree verify) + 128-expert ReLU² MoE (`MoeBlock` across all 33 Tier-A quants + compact tail packing + `DynamicExpertCache`) + NoPE GQA + `DFlash2` + `TP=2` BAR1 P2P** with `Tekken` pre-tokenizer, Hermes XML tool-call parsing, uncapped default thinking, dynamic `StepParams` penalties in static HIP Graphs, lossless deterministic-tree `temp > 0` speculative verification, zero-split prefill with in-layer Mamba-2 checkpointing, and bounded recycled snapshot pool.
+  - **Official Tier-3 BetterBench `v26.12.2.2 --quick` (`81/81` Gate G2 PASS, `0` waived):**
+    - **CT 121 `2× RX 7900 XT TP=2` (`IQ4_NL_M`):** **`389.1 t/s`** decode (`+36.9%` vs Classic), `p99 = 9.44 ms`, **`45.3 ms`** cold TTFT, **`9,580 / 10,398 / 10,250 / 9,708 / 8,678 t/s`** prefill (`+50–59%`), **`729.9 t/s`** `-np 8` (`p99 = 38.6 ms`).
+    - **CT 121 `1× RX 7900 XT` (`IQ4_NL_M`):** **`268.1 t/s`** decode (`+16.0%`), `p99 = 13.61 ms`, **`72.1 ms`** cold TTFT, **`5,339 / 6,357 / 6,356 / 6,027 / 5,393 t/s`** prefill (`+2.4–20.7%`).
+    - **Win11 `1× RX 9070 XT 16 GiB` (`Q3_M` / `IQ4_NL_M`):** **`213.6 / 193.8 t/s`** decode (`+15.7% / +16.3%`), **`80.4 / 88.9 ms`** cold TTFT (`-59% / -67%`), **`5,522–7,107 / 5,029–6,582 t/s`** prefill (`+6–71%`), **`0.000 MiB` WDDM Shared spill**.
+  - Verified across **`38/38` Cascade-3 3-layer** and **`36/36` Muse-Glimmer 2-layer** quant slices (`0.000 MiB` spill), `34/34` GPU CTest both rigs, `22/22` ASan/TSan clean, `97.30%/90.95%` (Win11) & `97.16%/90.81%` (Linux) Zone-1 `llvm-cov` (`0` `LCOV_EXCL`), and `0 B` VGPR spill.
+- **Full LoRA Support (Issue #29) & Elastic KV (`--elastic-kv`):**
+  - Always-on `--lora-default` + per-request override/opt-out, LoRA-keyed multi-tier prefix/RAM/Disk KV cache reuse across turns, `token_embd` + `FfnGate`/`FfnUp` + attention/SSM/MoE projections, TP=2 sharded LoRA (`LoraTpShardPlan` incl. 5-slice `ssm_in` + row-parallel), architecture guard, GGUF LoRA scanner, Launcher LoRA UI, and Amethyst Violet VRAM bar segment.
+  - Wired `--elastic-kv` `DualTierPool` end-to-end into `MuseGlimmerRunner`, `NemotronHMoeRunner`, Autopilot VRAM budgeting, pin reclaim, `/api/snapshot`, and `/metrics`.
+- **Redesigned Launcher UI, New Sword Icon & Control-Plane Security Hardening:**
+  - Merged `feat/launcher-facelift` (live GPU VRAM tower panel, 5-page UI, detected model names, live other-app VRAM tracking, two-tone green Valinor sword icon across Windows/Linux/web) and hardened server (`/api/models/load` path confinement & zero-downtime preflight, `/metrics` auth & restricted CORS) and launcher (256-bit constant-time UI token, strict Host/Origin/CSRF guards, updater allowlist & traversal/command-injection hardening, Monitor `chat.js` XSS/CSP).
+
+### Detailed M2 Gate G2 Hardening & Cascade-3 Zero-Split Prefill Notes (`88b9f239d`)
 
 - **Cascade-3 Zero-Split Prefill, In-Layer Mamba-2 Checkpointing & Recycled Snapshot Pool (`valinor/engine/{include,src}/blocks/recurrent_block.*`, `models/nemotron_h_moe.*`, `server/src/scheduler.cpp`):**
   - Eliminated `--cache-prompt` `snap_target` prefill splitting (which read 18 GB of MoE weights twice per cold prompt) and unrecycled 48 MiB `std::vector` `mmap` page-fault stalls by adding zero-extra-GEMM in-layer Mamba-2 mid-prefill checkpointing (`save_layer_checkpoint_async` inside `RecurrentBlock::forward_local`), pinning checkpoint slot 0 to `prompt_end` (preserving 99%+ prefix cache hits even when `<think>` is stripped on Turn 2), recycling host recurrent snapshot buffers via a bounded `recurrent_blob_freelist_` (`4×` lower untracked RAM: `1.5 GiB → 384 MiB`), and clamping solo speculative `target_nodes` to `remaining_toks` while preserving fixed `pad_to` HIP Graph reuse.

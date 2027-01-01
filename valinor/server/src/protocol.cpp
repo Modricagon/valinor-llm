@@ -4,6 +4,7 @@
 #include "valinor/core/gguf.hpp"
 #include "valinor/engine/model_runner.hpp"
 #include "valinor/engine/vision/image_preprocess.hpp"
+#include "valinor/engine/vocab/tokenizer.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -51,6 +52,13 @@ core::Status read_optional_string_field(
     }
     out = obj[key].get<std::string>();
     return core::Status::Ok();
+}
+
+std::string sanitize_utf8_token(std::string_view raw) {
+    engine::vocab::StreamingDetokenizer detok{};
+    std::string out = detok.push_bytes(raw);
+    out += detok.flush();
+    return out;
 }
 
 void apply_default_sampling(
@@ -1184,11 +1192,15 @@ nlohmann::json format_openai_completions_json(const InferenceResult& res) {
         nlohmann::json token_lps  = nlohmann::json::array();
         nlohmann::json top_lps    = nlohmann::json::array();
         for (const auto& lp : res.logprobs) {
-            tokens.push_back(lp.token);
+            tokens.push_back(sanitize_utf8_token(lp.token));
             token_lps.push_back(lp.logprob);
             nlohmann::json top_map = nlohmann::json::object();
             for (const auto& [alt_tok, alt_lp] : lp.top_alternatives) {
-                top_map[alt_tok] = alt_lp;
+                const std::string key = sanitize_utf8_token(alt_tok);
+                const auto it         = top_map.find(key);
+                if (it == top_map.end() || alt_lp > it->get<float>()) {
+                    top_map[key] = alt_lp;
+                }
             }
             top_lps.push_back(std::move(top_map));
         }
@@ -1255,10 +1267,13 @@ nlohmann::json format_openai_chat_json(const InferenceResult& res) {
         for (const auto& lp : res.logprobs) {
             nlohmann::json alts = nlohmann::json::array();
             for (const auto& [alt_tok, alt_lp] : lp.top_alternatives) {
-                alts.push_back(nlohmann::json{{"token", alt_tok}, {"logprob", alt_lp}});
+                alts.push_back(nlohmann::json{
+                    {"token",   sanitize_utf8_token(alt_tok)},
+                    {"logprob", alt_lp},
+                });
             }
             lp_arr.push_back(nlohmann::json{
-                {"token",        lp.token},
+                {"token",        sanitize_utf8_token(lp.token)},
                 {"logprob",      lp.logprob},
                 {"top_logprobs", std::move(alts)},
             });

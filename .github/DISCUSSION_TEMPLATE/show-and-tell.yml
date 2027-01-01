@@ -1,0 +1,68 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Show off your rig's benchmarks, custom quant recipes, Launcher setups, scripts, or anything cool you built with Valinor!
+
+        - **Submitting a Hardware Report?** Sharing your GPU/RAM/PCIe/CPU + decode/prefill numbers here (or via PR to [docs/HARDWARE-REPORTS.md](https://github.com/chaples55/valinor-llm/blob/main/docs/HARDWARE-REPORTS.md)) directly helps tune Autopilot for more hardware tiers.
+        - **Only the main description is required**—skip any benchmark fields that don't apply!
+
+  - type: dropdown
+    id: post_type
+    attributes:
+      label: What Are You Sharing?
+      options:
+        - Hardware & Benchmark Report (for docs/HARDWARE-REPORTS.md)
+        - Custom Quant Recipe or Model/Drafter Setup
+        - Tooling, Integration, Theme, or Workflow
+        - Other (free-form — describe below)
+    validations:
+      required: false
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Show & Tell / Overview
+      description: Share your results, setup, observations, screenshots, or links.
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware Config (For Benchmark / Hardware Reports)
+      description: GPU(s) + VRAM + `gfx` target, host RAM capacity & speed, PCIe gen/lanes, CPU, OS, and ROCm version.
+      placeholder: "e.g. 2x RX 9060 XT 16+16 GiB TP=2 (gfx1200), 64 GiB DDR5-6000, PCIe 4.0 x8/x8, Ryzen 9 9950X, Ubuntu 24.04, ROCm 10.2"
+    validations:
+      required: false
+
+  - type: input
+    id: software
+    attributes:
+      label: Engine, Version & Model / Quant / Drafter (Optional)
+      placeholder: "e.g. Valinor Native v1.2.0 — Muse-Glimmer-1.5-30B Ora-2.5bpw + DFlash2 Q4_K"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: benchmark_tier
+    attributes:
+      label: Benchmark Provenance (If Sharing Numbers)
+      description: Helps keep dev-proxy numbers cleanly separated from official BetterBench tables.
+      options:
+        - Official `BetterBench --quick` (Tier 3)
+        - Live Server Dev-Proxy (`valinor/scripts/dev_server_bench.py`, Tier 2)
+        - Built-in Engine (`valinor-engine --bench-quick` / `--bench-quants`, Tier 1)
+        - Real-World / Server Timings / Custom Script
+        - Not a benchmark post
+        - Other (describe below)
+    validations:
+      required: false
+
+  - type: textarea
+    id: metrics
+    attributes:
+      label: Decode, Prefill & Memory Numbers (Optional)
+      description: Weighted/peak decode t/s, prefill t/s (`2k / 8k / 16k / 32k`), concurrency (`-np`), WDDM shared spill (Windows), or `--valinor-auto-dry-run` output.
+    validations:
+      required: false

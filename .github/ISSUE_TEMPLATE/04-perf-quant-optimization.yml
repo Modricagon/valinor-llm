@@ -1,0 +1,89 @@
+name: Performance, Kernel, Quant or Hardware Optimization
+description: Propose or report a GPU kernel optimization, 33-quant parity improvement, RDNA SKU tuning, roofline gap, or latency/throughput regression.
+title: "[Perf]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We love performance work—from roofline analysis and single-kernel ideas to full PRs, whether human-written or AI-assisted!
+
+        **Valinor Native (`/valinor/`) performance principles:**
+        - **Profile-First:** Ground proposals in measured bottlenecks (`--bench-quick --profile-roofline`, `--bench-quants`, `dev_server_bench.py`, or `rocprofv3`).
+        - **Equal-Citizenship Quant Parity:** Avoid single-quant speed hacks (`if (quant == Q4_K)`); optimizations should apply cleanly across all 33 active Tier-A quants.
+        - **Anti-Benchmaxxing:** Keep thresholds smooth and physically grounded—never trade away `temp > 0`, `T=1`, `-np 8` concurrency, `32K+` long-context decode, `0.0 MiB` WDDM spill, or `0 B` VGPR spill for synthetic numbers.
+        - **Clean-Room Firewall:** Code under `/valinor/` must be written clean-room (zero code copied from `llama.cpp`, `Avalon`, `Strata`, or any other engine).
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Optimization Area
+      multiple: true
+      options:
+        - HIP Kernel / GEMM / Attention Roofline
+        - Quantization Parity (33-Quant Matrix / Mixed-Quant)
+        - Specific AMD GPU SKU / Architecture (RDNA 3 / 3.5 / 4)
+        - Multi-GPU Tensor Parallel (TP=2+)
+        - Long-Context Decode / Concurrency / KV Cache Hygiene
+        - Speculative Decoding (DFlash2 / DFly2.1 / Suffix / MTP)
+        - Host Streaming / PCIe / WDDM Zero-Spill
+        - Valinor Classic (Legacy)
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware, OS & ROCm Version
+      placeholder: "e.g. 1x RX 7600 XT 16 GiB (gfx1102), 64 GiB DDR5, Linux ROCm 10.2"
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model, Quant(s) & Drafter Tested
+      placeholder: "e.g. Muse-Glimmer-1.5-30B Q4_K + Ora-2.5bpw + DFlash2"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: provenance
+    attributes:
+      label: Measurement / Benchmark Provenance Tier
+      description: Please label where your numbers come from so we never mix dev-proxy benchmarks with official BetterBench results.
+      options:
+        - Tier 1 — Built-in engine (`valinor-engine --bench-quick` / `--bench-quants`)
+        - Tier 2 — Live server dev-proxy (`valinor/scripts/dev_server_bench.py`)
+        - Tier 3 — Official `BetterBench --quick`
+        - Profiler trace (`rocprofv3` / `--profile-roofline`)
+        - Theoretical / Idea (no numbers yet — totally fine!)
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: textarea
+    id: baseline
+    attributes:
+      label: Measured Baseline, Bottleneck & Proposal
+      description: Share your before/after measurements (or profile findings), target bottleneck, and proposed approach.
+    validations:
+      required: true
+
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Trade-Offs, Kill Switches & Verification Plan
+      description: Optional — note any expected impact on other quants, `T=1` / `temp > 0` / `-np 8` / `32K+` decode, VGPR usage, or WDDM VRAM budget.
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Profiler / Benchmark Output
+      description: Optional — paste `--profile-roofline`, `--bench-quants`, `dev_server_bench.py`, or `rocprofv3` output.
+      render: text
+    validations:
+      required: false

@@ -177,7 +177,20 @@ if [ -n "$OBJDUMP_BIN" ]; then
         esac
         "$OBJDUMP_BIN" -d --no-show-raw-insn "$bin" > "$TMP_DIS" 2>/dev/null
         if [ -n "$BAN_RE" ]; then
-            HITS="$(grep -E -m 3 "$BAN_RE" "$TMP_DIS" || true)"
+            if [ "$bname" = "valinor-server" ] || [ "$bname" = "valinor-engine" ]; then
+                # Allow third-party nlohmann::json v3.12+ CPUID-guarded vector_utf8_run_avx2 helper
+                # (matches valinor/scripts/check_cpu_portability.py DISASM_THIRDPARTY_CPUID_FN_RE).
+                HITS="$(awk '
+                    /^Disassembly of section / { skip = 0; next }
+                    /^[0-9a-fA-F]+ <.*>:$/ {
+                        l = tolower($0)
+                        skip = (l ~ /(nlohmann|json_abi).*(_avx2|_avx512)/ || l ~ /(_avx2|_avx512).*(nlohmann|json_abi)/)
+                    }
+                    !skip { print }
+                ' "$TMP_DIS" | grep -E -m 3 "$BAN_RE" || true)"
+            else
+                HITS="$(grep -E -m 3 "$BAN_RE" "$TMP_DIS" || true)"
+            fi
             if [ -n "$HITS" ]; then
                 echo "ERROR: staged binary $bname violated $TIER ISA boundary:" >&2
                 echo "$HITS" >&2
