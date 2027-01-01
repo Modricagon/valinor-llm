@@ -4024,9 +4024,10 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
         }
     }
 
-    seq_allow_prefix_cache_[req.seq_id] = req.use_prefix_cache;
-    seq_ckpt_ring_[req.seq_id]          = SeqCheckpointRing{};
-    seq_last_snap_len_[req.seq_id]      = matched_tokens;
+    seq_allow_prefix_cache_[req.seq_id]     = req.use_prefix_cache;
+    seq_ckpt_ring_[req.seq_id]              = SeqCheckpointRing{};
+    seq_last_snap_len_[req.seq_id]          = matched_tokens;
+    seq_initial_matched_tokens_[req.seq_id] = matched_tokens;
 
     const uint32_t n_new = total_n - matched_tokens;
     const bool want_taps = req.capture_taps && (drafter_ != nullptr) && !tap_layer_to_slot_.empty();
@@ -4253,6 +4254,31 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
     return out;
 }
 
+PrefillSliceSnapshotPolicy plan_prefill_slice_snapshot_policy(
+    bool     use_prefix_cache,
+    uint32_t total_n,
+    uint32_t matched_tokens,
+    uint32_t max_slice_tokens,
+    uint32_t n_mamba_layers) noexcept {
+    PrefillSliceSnapshotPolicy out{};
+    if (!use_prefix_cache || total_n <= kernels::kKvBlockSize) {
+        return out;
+    }
+    const uint32_t n_new      = (total_n > matched_tokens) ? (total_n - matched_tokens) : 0u;
+    const uint32_t raw_target = ((total_n - 1u) / kernels::kKvBlockSize) * kernels::kKvBlockSize;
+    const uint32_t eff_target = (raw_target > matched_tokens) ? raw_target : 0u;
+    if (n_mamba_layers == 0u || n_new >= 512u) {
+        out.snap_target   = eff_target;
+        out.sync_snapshot = true;
+        return out;
+    }
+    if (max_slice_tokens == 0u) {
+        out.snap_target = eff_target;
+    }
+    out.sync_snapshot = false;
+    return out;
+}
+
 core::Result<PrefillSliceOutput> NemotronHMoeRunner::prefill_slice(const PrefillSliceRequest& req) {
     if (!loaded_) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "NemotronHMoeRunner not loaded");
@@ -4289,9 +4315,10 @@ core::Result<PrefillSliceOutput> NemotronHMoeRunner::prefill_slice(const Prefill
         return out;
     }
 
-    uint32_t matched_tokens = 0u;
-    uint32_t cursor         = req.cursor;
-    uint32_t rec_slot       = 0u;
+    uint32_t matched_tokens  = 0u;
+    uint32_t initial_matched = 0u;
+    uint32_t cursor          = req.cursor;
+    uint32_t rec_slot        = 0u;
     if (cursor == 0u) {
         free_seq(req.seq_id);
         auto rr = get_or_alloc_rec_slot(req.seq_id);
@@ -4334,21 +4361,29 @@ core::Result<PrefillSliceOutput> NemotronHMoeRunner::prefill_slice(const Prefill
                 max_k -= kernels::kKvBlockSize;
             }
         }
-        seq_allow_prefix_cache_[req.seq_id] = req.use_prefix_cache;
-        seq_ckpt_ring_[req.seq_id]          = SeqCheckpointRing{};
-        seq_last_snap_len_[req.seq_id]      = matched_tokens;
+        seq_allow_prefix_cache_[req.seq_id]     = req.use_prefix_cache;
+        seq_ckpt_ring_[req.seq_id]              = SeqCheckpointRing{};
+        seq_last_snap_len_[req.seq_id]          = matched_tokens;
+        seq_initial_matched_tokens_[req.seq_id] = matched_tokens;
+        initial_matched                         = matched_tokens;
     } else {
         auto rs_opt = find_rec_slot(req.seq_id);
         if (!rs_opt.has_value()) {
             return core::Status::Error(core::ErrorCode::InvalidArgument, "NemotronHMoeRunner::prefill_slice: unknown seq_id");
         }
-        rec_slot = *rs_opt;
+        rec_slot           = *rs_opt;
+        const auto init_it = seq_initial_matched_tokens_.find(req.seq_id);
+        initial_matched    = (init_it != seq_initial_matched_tokens_.end()) ? init_it->second : 0u;
     }
 
-    const uint32_t target_end  = std::min<uint32_t>(total_n, cursor + slice_max);
-    const uint32_t snap_target = req.use_prefix_cache
-                                     ? (((total_n - 1u) / kernels::kKvBlockSize) * kernels::kKvBlockSize)
-                                     : 0u;
+    const uint32_t target_end = std::min<uint32_t>(total_n, cursor + slice_max);
+    const PrefillSliceSnapshotPolicy snap_policy = plan_prefill_slice_snapshot_policy(
+        req.use_prefix_cache,
+        total_n,
+        initial_matched,
+        req.max_slice_tokens,
+        n_mamba_layers_);
+    const uint32_t snap_target = snap_policy.snap_target;
     uint32_t prefilled_now     = 0u;
     while (cursor < target_end) {
         uint32_t chunk = std::min<uint32_t>(max_batch_, target_end - cursor);
@@ -4372,11 +4407,23 @@ core::Result<PrefillSliceOutput> NemotronHMoeRunner::prefill_slice(const Prefill
         }
         cursor        += chunk;
         prefilled_now += chunk;
-        if (snap_target > 0u && cursor == snap_target) {
-            if (snapshot_recurrent_prefix(rec_slot, req.full_prompt_tokens.subspan(0u, snap_target)).ok()) {
-                (void)prefix_tree_.insert_prefix(
-                    req.full_prompt_tokens.subspan(0u, snap_target), kv_mgr_.full_block_table(req.seq_id));
-                seq_last_snap_len_[req.seq_id] = snap_target;
+        if (snap_policy.sync_snapshot) {
+            if (snap_target > 0u && cursor == snap_target) {
+                if (snapshot_recurrent_prefix(rec_slot, req.full_prompt_tokens.subspan(0u, snap_target)).ok()) {
+                    (void)prefix_tree_.insert_prefix(
+                        req.full_prompt_tokens.subspan(0u, snap_target), kv_mgr_.full_block_table(req.seq_id));
+                    seq_last_snap_len_[req.seq_id] = snap_target;
+                }
+            }
+        } else if (req.use_prefix_cache) {
+            const auto snap_it       = seq_last_snap_len_.find(req.seq_id);
+            const uint32_t last_snap = (snap_it != seq_last_snap_len_.end()) ? snap_it->second : 0u;
+            if (should_save_recurrent_block_checkpoint(
+                    n_mamba_layers_, req.use_prefix_cache, cursor,
+                    seq_ckpt_ring_[req.seq_id].max_len(), last_snap)) {
+                if (auto st = save_rec_checkpoint_all_ranks(req.seq_id, rec_slot, cursor); !st.ok()) {
+                    return st;
+                }
             }
         }
     }
@@ -4391,9 +4438,19 @@ core::Result<PrefillSliceOutput> NemotronHMoeRunner::prefill_slice(const Prefill
     if (out.completed) {
         seq_tokens_[req.seq_id].assign(req.full_prompt_tokens.begin(), req.full_prompt_tokens.end());
         if (req.use_prefix_cache && total_n >= kernels::kKvBlockSize && (total_n % kernels::kKvBlockSize) == 0u) {
-            if (snapshot_recurrent_prefix(rec_slot, req.full_prompt_tokens).ok()) {
-                (void)prefix_tree_.insert_prefix(req.full_prompt_tokens, kv_mgr_.full_block_table(req.seq_id));
-                seq_last_snap_len_[req.seq_id] = total_n;
+            if (snap_policy.sync_snapshot || n_mamba_layers_ == 0u) {
+                if (snapshot_recurrent_prefix(rec_slot, req.full_prompt_tokens).ok()) {
+                    (void)prefix_tree_.insert_prefix(req.full_prompt_tokens, kv_mgr_.full_block_table(req.seq_id));
+                    seq_last_snap_len_[req.seq_id] = total_n;
+                }
+            } else {
+                const auto snap_it       = seq_last_snap_len_.find(req.seq_id);
+                const uint32_t last_snap = (snap_it != seq_last_snap_len_.end()) ? snap_it->second : 0u;
+                if (should_save_recurrent_block_checkpoint(
+                        n_mamba_layers_, req.use_prefix_cache, total_n,
+                        seq_ckpt_ring_[req.seq_id].max_len(), last_snap)) {
+                    (void)save_rec_checkpoint_all_ranks(req.seq_id, rec_slot, total_n);
+                }
             }
         }
         const auto* mb         = mailbox_.host_ptr();
@@ -6094,6 +6151,7 @@ void NemotronHMoeRunner::clear_kv() noexcept {
     seq_allow_prefix_cache_.clear();
     seq_ckpt_ring_.clear();
     seq_last_snap_len_.clear();
+    seq_initial_matched_tokens_.clear();
     for (uint32_t r = 0u; r < world_size(); ++r) {
         ranks_[r].meta_upload_pending = false;
         if (n_mamba_layers_ > 0u) {
@@ -6115,6 +6173,7 @@ void NemotronHMoeRunner::free_seq(uint32_t seq_id) noexcept {
     seq_allow_prefix_cache_.erase(seq_id);
     seq_ckpt_ring_.erase(seq_id);
     seq_last_snap_len_.erase(seq_id);
+    seq_initial_matched_tokens_.erase(seq_id);
     if (auto it = seq_to_rec_slot_.find(seq_id); it != seq_to_rec_slot_.end()) {
         const uint32_t slot = it->second;
         for (uint32_t r = 0u; r < world_size(); ++r) {

@@ -107,6 +107,18 @@ struct PenaltyHistorySlice {
     return new_seq_len > max_existing_ckpt_len && new_seq_len > last_snap_len;
 }
 
+struct PrefillSliceSnapshotPolicy {
+    uint32_t snap_target   = 0u;
+    bool     sync_snapshot = false; // true => synchronous host snapshot_recurrent_prefix; false => async VRAM checkpoint on natural block boundaries
+};
+
+[[nodiscard]] PrefillSliceSnapshotPolicy plan_prefill_slice_snapshot_policy(
+    bool     use_prefix_cache,
+    uint32_t total_n,
+    uint32_t matched_tokens,
+    uint32_t max_slice_tokens,
+    uint32_t n_mamba_layers) noexcept;
+
 // ---------------------------------------------------------------------------
 // NemotronHMoeRunner — Clean-Room Hybrid Mamba-2 + NoPE GQA + ReLU² MoE Runner
 //   Target architecture: "nemotron_h_moe" (Nemotron-Labs-Cascade-3-30B-A3B & 3L slices)
@@ -617,6 +629,7 @@ private:
     std::unordered_map<uint32_t, bool>          seq_allow_prefix_cache_;
     std::unordered_map<uint32_t, SeqCheckpointRing> seq_ckpt_ring_;
     std::unordered_map<uint32_t, uint32_t>      seq_last_snap_len_;
+    std::unordered_map<uint32_t, uint32_t>      seq_initial_matched_tokens_;
 
     // Shared coherent mailboxes & TP VTopK merge buffers
     runtime::CoherentMailboxBuffer              mailbox_{};

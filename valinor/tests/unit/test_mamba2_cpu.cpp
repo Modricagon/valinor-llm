@@ -1509,3 +1509,84 @@ TEST_CASE("M2 Lane B Zone-1: Cascade-3 eviction action planner, repeat_last_n wi
     CHECK(should_save_recurrent_block_checkpoint(23u, true, 32u, 16u, 16u));
     CHECK(should_save_recurrent_block_checkpoint(23u, true, 48u, 32u, 16u));
 }
+
+TEST_CASE("M2 Lane E3 Zone-1: plan_prefill_slice_snapshot_policy interleaved snapshot guard") {
+    using namespace valinor::engine::models;
+
+    // 1. Bounded interleaved short prompt (total_n=124, matched=0, max_slice=64, mamba=23):
+    //    must NOT split slice at snap_target or run sync both-rank D2H snapshot!
+    {
+        const auto p = plan_prefill_slice_snapshot_policy(true, 124u, 0u, 64u, 23u);
+        CHECK(p.snap_target == 0u);
+        CHECK_FALSE(p.sync_snapshot);
+    }
+
+    // 2. Bounded interleaved short continuation delta on a long prompt
+    //    (total_n=4096, matched=3968, max_slice=64, mamba=23 -> n_new=128 < 512):
+    //    must NOT split slice or stall decode with sync D2H snapshot!
+    {
+        const auto p = plan_prefill_slice_snapshot_policy(true, 4096u, 3968u, 64u, 23u);
+        CHECK(p.snap_target == 0u);
+        CHECK_FALSE(p.sync_snapshot);
+    }
+
+    // 3. Bounded interleaved long cold prompt (total_n=2048, matched=0, max_slice=64, mamba=23):
+    //    n_new=2048 >= 512 preserves full prefix caching via sync snapshot at 2032.
+    {
+        const auto p = plan_prefill_slice_snapshot_policy(true, 2048u, 0u, 64u, 23u);
+        CHECK(p.snap_target == 2032u);
+        CHECK(p.sync_snapshot);
+    }
+
+    // 4. Exact 511 vs 512 token threshold on bounded Mamba-2 slice (mirrors prefill() invariant)
+    {
+        const auto below = plan_prefill_slice_snapshot_policy(true, 511u, 0u, 64u, 23u);
+        CHECK(below.snap_target == 0u);
+        CHECK_FALSE(below.sync_snapshot);
+
+        const auto at = plan_prefill_slice_snapshot_policy(true, 512u, 0u, 64u, 23u);
+        CHECK(at.snap_target == 496u);
+        CHECK(at.sync_snapshot);
+    }
+
+    // 5. Unbounded short Mamba-2 slice (max_slice=0, n_new < 512):
+    //    aligns to snap_target like prefill() while keeping async VRAM checkpoint (sync_snapshot=false)
+    {
+        const auto unbounded = plan_prefill_slice_snapshot_policy(true, 124u, 0u, 0u, 23u);
+        CHECK(unbounded.snap_target == 112u);
+        CHECK_FALSE(unbounded.sync_snapshot);
+    }
+
+    // 6. Attention-only model (n_mamba_layers=0, total_n=124): zero recurrent D2H cost -> sync_snapshot=true
+    {
+        const auto attn_only = plan_prefill_slice_snapshot_policy(true, 124u, 0u, 64u, 0u);
+        CHECK(attn_only.snap_target == 112u);
+        CHECK(attn_only.sync_snapshot);
+    }
+
+    // 7. Prefix already matched up to or past raw snap_target (eff_target == 0) & matched >= total_n clamp
+    {
+        const auto already_snapped = plan_prefill_slice_snapshot_policy(true, 124u, 112u, 64u, 0u);
+        CHECK(already_snapped.snap_target == 0u);
+        CHECK(already_snapped.sync_snapshot);
+
+        const auto clamped = plan_prefill_slice_snapshot_policy(true, 124u, 256u, 0u, 23u);
+        CHECK(clamped.snap_target == 0u);
+        CHECK_FALSE(clamped.sync_snapshot);
+    }
+
+    // 8. Prefix cache disabled and tiny prompts (total_n <= kKvBlockSize)
+    {
+        const auto disabled = plan_prefill_slice_snapshot_policy(false, 2048u, 0u, 64u, 23u);
+        CHECK(disabled.snap_target == 0u);
+        CHECK_FALSE(disabled.sync_snapshot);
+
+        const auto tiny_16 = plan_prefill_slice_snapshot_policy(true, 16u, 0u, 64u, 23u);
+        CHECK(tiny_16.snap_target == 0u);
+        CHECK_FALSE(tiny_16.sync_snapshot);
+
+        const auto tiny_12 = plan_prefill_slice_snapshot_policy(true, 12u, 0u, 64u, 0u);
+        CHECK(tiny_12.snap_target == 0u);
+        CHECK_FALSE(tiny_12.sync_snapshot);
+    }
+}
