@@ -698,6 +698,18 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
     if (auto st = cfg.elastic_kv.validate(); !st.ok()) {
         return st;
     }
+    if (cfg.elastic_kv.enabled && cfg.elastic_kv.mode == kv::ElasticKvMode::InPlace) {
+        (void)core::log_diag_error(
+            "engine",
+            "elastic-kv",
+            "ElasticKvMode::InPlace is not supported by MuseGlimmerRunner",
+            "mode=in_place near_k=" + std::string(kernels::kv_dtype_name(cfg.kv_k_dtype)) +
+                " near_v=" + std::string(kernels::kv_dtype_name(cfg.kv_v_dtype)),
+            "Use ElasticKvMode::DualTierPool (default for --elastic-kv).");
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "MuseGlimmerRunner::load: ElasticKvMode::InPlace is not supported; use ElasticKvMode::DualTierPool");
+    }
     if (cfg.elastic_kv.enabled &&
         (cfg.elastic_kv.near_k_dtype != cfg.kv_k_dtype || cfg.elastic_kv.near_v_dtype != cfg.kv_v_dtype)) {
         return core::Status::Error(
@@ -2300,7 +2312,7 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         }
     }
 
-    // Compute deterministic SHA-256 model fingerprint from GGUF metadata & tensor directory
+    // Compute deterministic SHA-256 model fingerprint from GGUF metadata, all shard hashes & tensor directory (M5 / CAT3-R5-M3)
     {
         core::Sha256 mh;
         mh.update_u64_le(summary.header_hash);
@@ -2314,7 +2326,9 @@ core::Status MuseGlimmerRunner::load(const EngineLoadConfig& cfg) {
         mh.update_u32_le(summary.head_count);
         mh.update_u32_le(summary.head_count_kv);
         mh.update_u32_le(summary.vocab_size);
+        mh.update_u32_le(static_cast<uint32_t>(gguf.shards.size()));
         for (const auto& shard : gguf.shards) {
+            mh.update_u64_le(shard.header_hash);
             mh.update_u64_le(shard.file_size);
             mh.update_u64_le(static_cast<uint64_t>(shard.tensors.size()));
             const size_t n_sample = std::min<size_t>(shard.tensors.size(), 64u);

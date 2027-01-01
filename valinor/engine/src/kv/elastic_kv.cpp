@@ -530,8 +530,25 @@ core::Result<std::vector<ElasticDownquantOp>> ElasticKvController::plan_downquan
 core::Status ElasticKvController::commit_downquant_batch(
     PagedKvManager& mgr,
     std::span<const ElasticDownquantOp> ops) {
-    for (const auto& op : ops) {
+    auto release_unconsumed_far = [&](size_t start_idx) noexcept {
+        for (size_t j = start_idx; j < ops.size(); ++j) {
+            const auto& rem = ops[j];
+            if (!rem.in_place && rem.dst_block >= 0 &&
+                mgr.far_block_ref_count(rem.dst_block) == 1u) {
+                (void)mgr.release_far_block(rem.dst_block);
+            }
+        }
+        const float util = current_near_utilization(mgr);
+        if (stats_.under_pressure && util <= cfg_.pressure_target_ratio) {
+            stats_.under_pressure = false;
+        }
+        refresh_active_counts(mgr);
+    };
+
+    for (size_t i = 0u; i < ops.size(); ++i) {
+        const auto& op = ops[i];
         if (op.src_block < 0 || static_cast<size_t>(op.src_block) >= near_states_.size()) {
+            release_unconsumed_far(i);
             return core::Status::Error(
                 core::ErrorCode::InvalidArgument,
                 "ElasticKvController::commit_downquant_batch: src_block out of range");
@@ -543,6 +560,7 @@ core::Status ElasticKvController::commit_downquant_batch(
             st.migrations += 1u;
         } else {
             if (auto st = mgr.migrate_full_block_to_far(op.src_block, op.dst_block); !st.ok()) {
+                release_unconsumed_far(i);
                 return st;
             }
             auto& nst      = near_states_[static_cast<size_t>(op.src_block)];

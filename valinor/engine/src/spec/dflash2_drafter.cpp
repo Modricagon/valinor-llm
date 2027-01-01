@@ -5297,28 +5297,50 @@ core::Status DFlash2Drafter::restore_after_prefill(
             ws_leases[r] = std::move(wsl_res.value());
         }
 
+        auto rollback_tp_ptrs = [&](uint32_t submitted_ranks) {
+            for (uint32_t rr = 0u; rr < submitted_ranks; ++rr) {
+                if (rr == 0u) {
+                    (void)stream.synchronize();
+                } else if (tp_ranks_[rr].stream != nullptr) {
+                    (void)tp_ranks_[rr].stream->synchronize();
+                }
+            }
+            for (auto& rk : tp_ranks_) {
+                bind_tp_rank_weight_pointers(rk, nullptr);
+                bind_tp_rank_workspace_pointers(rk, nullptr);
+            }
+        };
+
         for (uint32_t r = 0u; r < tp_world_size_; ++r) {
             auto& rk = tp_ranks_[r];
-            rk.weights_lease   = std::move(w_leases[r]);
-            rk.workspace_lease = std::move(ws_leases[r]);
             const runtime::HipStream& r_strm = (r == 0u) ? stream : *rk.stream;
             auto dg = runtime::HipDeviceGuard::make(rk.device_id);
-            if (!dg.ok()) return dg.status();
+            if (!dg.ok()) {
+                rollback_tp_ptrs(r);
+                return dg.status();
+            }
             hipError_t err = hipMemcpyAsync(
-                rk.weights_lease.data(),
+                w_leases[r].data(),
                 rk.weights_shadow_pinned.host_ptr(),
                 static_cast<size_t>(rk.weights_slab_bytes),
                 hipMemcpyHostToDevice,
                 r_strm.native_handle());
             if (err != hipSuccess) {
+                rollback_tp_ptrs(r);
                 return runtime::hip_error_status(err, "DFlash2Drafter::restore_after_prefill: hipMemcpyAsync(tp)", r_strm.device_id());
             }
-            bind_tp_rank_weight_pointers(rk, rk.weights_lease.as<uint8_t>());
-            bind_tp_rank_workspace_pointers(rk, rk.workspace_lease.as<uint8_t>());
+            bind_tp_rank_weight_pointers(rk, w_leases[r].as<uint8_t>());
+            bind_tp_rank_workspace_pointers(rk, ws_leases[r].as<uint8_t>());
             if (auto st = init_tp_rank_static_tables(rk, &r_strm); !st.ok()) {
+                rollback_tp_ptrs(r + 1u);
                 return st;
             }
             rk.graph_cache.clear();
+        }
+        // Commit leases to member fields ONLY after all rank transfers & table init succeed (CAT3-R5-L1).
+        for (uint32_t r = 0u; r < tp_world_size_; ++r) {
+            tp_ranks_[r].weights_lease   = std::move(w_leases[r]);
+            tp_ranks_[r].workspace_lease = std::move(ws_leases[r]);
         }
         ctx_len_ = 0u;
         evicted_ = false;
@@ -5339,6 +5361,7 @@ core::Status DFlash2Drafter::restore_after_prefill(
     if (!wl_res.ok()) {
         return wl_res.status();
     }
+    runtime::DynamicLease w_lease = std::move(wl_res.value());
 
     runtime::LeaseRequest ws_req{};
     ws_req.owner_kind = runtime::LeaseOwnerKind::DrafterWeights;
@@ -5348,13 +5371,9 @@ core::Status DFlash2Drafter::restore_after_prefill(
     ws_req.evictable  = true;
     auto wsl_res = arena.try_lease_dynamic(ws_req);
     if (!wsl_res.ok()) {
-        wl_res.value().release();
         return wsl_res.status();
     }
-
-    weights_lease_   = std::move(wl_res.value());
-    workspace_lease_ = std::move(wsl_res.value());
-    active_arena_    = &arena;
+    runtime::DynamicLease ws_lease = std::move(wsl_res.value());
 
     // Bulk H2D async restore of repacked weights from pinned host shadow!
     {
@@ -5363,7 +5382,7 @@ core::Status DFlash2Drafter::restore_after_prefill(
             return guard.status();
         }
         hipError_t err = hipMemcpyAsync(
-            weights_lease_.data(),
+            w_lease.data(),
             weights_shadow_pinned_.host_ptr(),
             static_cast<size_t>(weights_slab_bytes_),
             hipMemcpyHostToDevice,
@@ -5373,11 +5392,18 @@ core::Status DFlash2Drafter::restore_after_prefill(
         }
     }
 
-    bind_weight_pointers(weights_lease_.as<uint8_t>());
-    bind_workspace_pointers(workspace_lease_.as<uint8_t>());
+    bind_weight_pointers(w_lease.as<uint8_t>());
+    bind_workspace_pointers(ws_lease.as<uint8_t>());
     if (auto st = init_workspace_static_tables(&stream); !st.ok()) {
+        (void)stream.synchronize();
+        bind_weight_pointers(nullptr);
+        bind_workspace_pointers(nullptr);
         return st;
     }
+    // Commit leases and arena ONLY after all H2D transfers & table init succeed (CAT3-R5-L1).
+    weights_lease_   = std::move(w_lease);
+    workspace_lease_ = std::move(ws_lease);
+    active_arena_    = &arena;
     graph_cache_.clear();
     ctx_len_ = 0u;
     evicted_ = false;

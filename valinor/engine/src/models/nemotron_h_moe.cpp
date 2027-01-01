@@ -502,6 +502,18 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
     if (auto st = cfg.elastic_kv.validate(); !st.ok()) {
         return st;
     }
+    if (cfg.elastic_kv.enabled && cfg.elastic_kv.mode == kv::ElasticKvMode::InPlace) {
+        (void)core::log_diag_error(
+            "engine",
+            "elastic-kv",
+            "ElasticKvMode::InPlace is not supported by NemotronHMoeRunner",
+            "mode=in_place near_k=" + std::string(kernels::kv_dtype_name(cfg.kv_k_dtype)) +
+                " near_v=" + std::string(kernels::kv_dtype_name(cfg.kv_v_dtype)),
+            "Use ElasticKvMode::DualTierPool (default for --elastic-kv).");
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "NemotronHMoeRunner::load: ElasticKvMode::InPlace is not supported; use ElasticKvMode::DualTierPool");
+    }
     if (cfg.elastic_kv.enabled &&
         (cfg.elastic_kv.near_k_dtype != cfg.kv_k_dtype || cfg.elastic_kv.near_v_dtype != cfg.kv_v_dtype)) {
         return core::Status::Error(
@@ -913,6 +925,7 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             }
         }
 
+        // UINT64_MAX => unlimited ALL-VRAM; 0 => 0 VRAM experts (100% pinned host RAM); >0 => per-rank cap (CAT3-R5-H2)
         const uint64_t budget_r = cfg.moe_vram_expert_budget_bytes;
         std::vector<uint32_t>              layer_vram_slots;
         std::vector<std::vector<uint32_t>> initial_vram_experts;
@@ -2272,14 +2285,21 @@ core::Status NemotronHMoeRunner::load(const EngineLoadConfig& cfg) {
             "No action required; verify rank0_arena_mib fits within planned_vram_budget_mib.");
     }
 
-    // Build model fingerprint & KV fingerprint
+    // Build model fingerprint & KV fingerprint across ALL shards (M5 / CAT3-R5-M3)
     {
         core::Sha256 h;
         h.update(spec_.architecture);
         h.update_u64_le(sum.header_hash);
+        h.update_u64_le(sum.total_tensor_bytes);
         h.update_u32_le(n_layers);
         h.update_u32_le(H);
         h.update_u32_le(V);
+        h.update_u32_le(static_cast<uint32_t>(gguf.shards.size()));
+        for (const auto& shard : gguf.shards) {
+            h.update_u64_le(shard.header_hash);
+            h.update_u64_le(shard.file_size);
+            h.update_u64_le(static_cast<uint64_t>(shard.tensors.size()));
+        }
         model_fingerprint_ = h.hex();
         rebuild_kv_fingerprint();
     }
@@ -2484,6 +2504,39 @@ core::Status NemotronHMoeRunner::maybe_run_elastic_kv_downquant() {
     return core::Status::Error(
         core::ErrorCode::UnsupportedHardware, "Elastic KV downquant requires VALINOR_ENABLE_HIP=ON");
 #endif
+}
+
+core::Result<kv::SlotAllocationResult> NemotronHMoeRunner::allocate_slots_with_pin_reclaim(
+    uint32_t seq_id,
+    uint32_t n_tokens) {
+    if (elastic_kv_ctrl_.enabled()) {
+        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
+            return dq;
+        }
+    }
+    auto alloc = kv_mgr_.allocate_slots(seq_id, n_tokens);
+    if (alloc.ok() || alloc.error_code() != core::ErrorCode::OutOfMemory) {
+        return alloc;
+    }
+    bool logged = false;
+    while (prefix_tree_.unpin_oldest_unreferenced_prefix()) {
+        if (!logged) {
+            (void)core::log_diag_warn(
+                "engine",
+                "nemotron_h_moe",
+                "KV pool OOM allocating slots; reclaiming unreferenced pinned VRAM prefix(es)",
+                "seq_id=" + std::to_string(seq_id) +
+                    " n_tokens=" + std::to_string(n_tokens) +
+                    " remaining_pinned_full=" + std::to_string(kv_mgr_.pinned_full_blocks()),
+                "Increase --ctx-size or reduce pinned system prompts if KV pressure persists.");
+            logged = true;
+        }
+        alloc = kv_mgr_.allocate_slots(seq_id, n_tokens);
+        if (alloc.ok() || alloc.error_code() != core::ErrorCode::OutOfMemory) {
+            return alloc;
+        }
+    }
+    return alloc;
 }
 
 void* NemotronHMoeRunner::resolve_tap_dst(
@@ -4336,7 +4389,7 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
             ++prefill_taps_skipped_chunks_;
         }
 
-        auto alloc_res = kv_mgr_.allocate_slots(req.seq_id, chunk);
+        auto alloc_res = allocate_slots_with_pin_reclaim(req.seq_id, chunk);
         if (!alloc_res.ok()) return alloc_res.status();
         const auto& alloc = alloc_res.value();
         if (auto st = execute_cow_copies(alloc.cow_copies); !st.ok()) return st;
@@ -4601,7 +4654,7 @@ core::Result<PrefillSliceOutput> NemotronHMoeRunner::prefill_slice(const Prefill
             chunk = kv::compute_elastic_kv_prefill_chunk(chunk, avail_near);
         }
         const bool is_final  = (cursor + chunk == total_n);
-        auto alloc_res       = kv_mgr_.allocate_slots(req.seq_id, chunk);
+        auto alloc_res       = allocate_slots_with_pin_reclaim(req.seq_id, chunk);
         if (!alloc_res.ok()) return alloc_res.status();
         const auto& alloc = alloc_res.value();
         if (auto st = execute_cow_copies(alloc.cow_copies); !st.ok()) return st;
@@ -4688,12 +4741,7 @@ core::Result<StepOutput> NemotronHMoeRunner::decode_step(const ForwardRequest& r
     if (!rec_res.ok()) return rec_res.status();
     const uint32_t rec_slot = rec_res.value();
 
-    if (elastic_kv_ctrl_.enabled()) {
-        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
-            return dq;
-        }
-    }
-    auto alloc_res = kv_mgr_.allocate_slots(req.seq_id, 1u);
+    auto alloc_res = allocate_slots_with_pin_reclaim(req.seq_id, 1u);
     if (!alloc_res.ok()) return alloc_res.status();
     const auto& alloc = alloc_res.value();
     if (auto st = execute_cow_copies(alloc.cow_copies); !st.ok()) return st;
@@ -4705,7 +4753,7 @@ core::Result<StepOutput> NemotronHMoeRunner::decode_step(const ForwardRequest& r
             alloc.full_block_table, alloc.write_slots, {}, {}, {}, {},
             req.sampling, /*is_verify=*/false, req.capture_taps,
             req.grammar_bitmask, req.history_tokens, 1u, /*compute_logits=*/true);
-        hot_loop_violations_ += guard.violation_count();
+        hot_loop_violations_ = guard.violation_count();
         if (!st.ok()) return st;
     }
 
@@ -5152,12 +5200,7 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
         if (!rr.ok()) return rr.status();
         rec_slots[b] = rr.value();
 
-        if (elastic_kv_ctrl_.enabled()) {
-            if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
-                return dq;
-            }
-        }
-        auto alloc_res = kv_mgr_.allocate_slots(item.seq_id, 1u);
+        auto alloc_res = allocate_slots_with_pin_reclaim(item.seq_id, 1u);
         if (!alloc_res.ok()) return alloc_res.status();
         const auto& alloc = alloc_res.value();
         if (auto st = execute_cow_copies(alloc.cow_copies); !st.ok()) return st;
@@ -5324,12 +5367,12 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                         key, strm, [&](runtime::HipStream& s) {
                             return record_single_gpu_batched_decode(rs, s, B, n_kv_hint, fa2_splits);
                         }); !st.ok()) {
-                    hot_loop_violations_ += guard.violation_count();
+                    hot_loop_violations_ = guard.violation_count();
                     return st;
                 }
             } else {
                 if (auto st = record_single_gpu_batched_decode(rs, strm, B, n_kv_hint, fa2_splits); !st.ok()) {
-                    hot_loop_violations_ += guard.violation_count();
+                    hot_loop_violations_ = guard.violation_count();
                     return st;
                 }
             }
@@ -5350,7 +5393,7 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                         strm.flush();
                         return core::Status::Ok();
                     }); !st.ok()) {
-                    hot_loop_violations_ += guard.violation_count();
+                    hot_loop_violations_ = guard.violation_count();
                     return st;
                 }
             } else if (graph_ok) {
@@ -5375,7 +5418,7 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                             strm.flush();
                             return core::Status::Ok();
                         }); !st.ok()) {
-                        hot_loop_violations_ += guard.violation_count();
+                        hot_loop_violations_ = guard.violation_count();
                         return st;
                     }
                 } else {
@@ -5387,7 +5430,7 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                             strm.flush();
                             return rst;
                         }); !st.ok()) {
-                        hot_loop_violations_ += guard.violation_count();
+                        hot_loop_violations_ = guard.violation_count();
                         return st;
                     }
                 }
@@ -5400,7 +5443,7 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                         strm.flush();
                         return rst;
                     }); !st.ok()) {
-                    hot_loop_violations_ += guard.violation_count();
+                    hot_loop_violations_ = guard.violation_count();
                     return st;
                 }
             }
@@ -5430,7 +5473,7 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                     mt0.rms_eps        = spec_.rms_eps;
                     return kernels::launch_m_turn(strm, mt0);
                 }); !st.ok()) {
-                hot_loop_violations_ += guard.violation_count();
+                hot_loop_violations_ = guard.violation_count();
                 return st;
             }
 
@@ -5502,11 +5545,11 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                         abi.far_v_dtype         = load_cfg_.elastic_kv.far_v_dtype;
                         return layer.attn.forward_local_batched(strm, abi, asb);
                     }); !st.ok()) {
-                    hot_loop_violations_ += guard.violation_count();
+                    hot_loop_violations_ = guard.violation_count();
                     return st;
                 }
                 if (auto st = blocks::MoeBlock::allreduce_output(tp_world_, partial_ptrs, B, H, 0u); !st.ok()) {
-                    hot_loop_violations_ += guard.violation_count();
+                    hot_loop_violations_ = guard.violation_count();
                     return st;
                 }
                 if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
@@ -5525,7 +5568,7 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                         mt.rms_eps        = spec_.rms_eps;
                         return kernels::launch_m_turn(strm, mt);
                     }); !st.ok()) {
-                    hot_loop_violations_ += guard.violation_count();
+                    hot_loop_violations_ = guard.violation_count();
                     return st;
                 }
             }
@@ -5552,7 +5595,7 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
                     if (auto lst = rs.lm_head.forward_local_logits_and_vtopk(strm, lhi); !lst.ok()) return lst;
                     return rs.vtopk_ready_event.record(strm);
                 }); !st.ok()) {
-                hot_loop_violations_ += guard.violation_count();
+                hot_loop_violations_ = guard.violation_count();
                 return st;
             }
             auto& s0 = tp_world_.stream(0u);
@@ -5568,7 +5611,7 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
             bsp.B                = B;
             if (auto st = blocks::LmHeadBlock::merge_ranks_and_sample_batch(
                     s0, rank_vtopk_ptrs_dev_, ws, merged_vtopk_dev_, bsp); !st.ok()) {
-                hot_loop_violations_ += guard.violation_count();
+                hot_loop_violations_ = guard.violation_count();
                 return st;
             }
             s0.flush();
@@ -5576,7 +5619,7 @@ core::Result<BatchDecodeOutput> NemotronHMoeRunner::decode_batch(const BatchDeco
 
         auto wst = batch_mailbox_.wait_for_seq(
             next_sq, std::chrono::milliseconds(60000), &tp_world_.stream(0u));
-        hot_loop_violations_ += guard.violation_count();
+        hot_loop_violations_ = guard.violation_count();
         if (!wst.ok()) return wst;
         update_dynamic_expert_caches_async(B);
         if (roofline_profiler_.is_enabled()) {
@@ -5653,13 +5696,8 @@ core::Result<StepOutput> NemotronHMoeRunner::verify_tree_with_constraints_impl(
     if (!rec_res.ok()) return rec_res.status();
     const uint32_t rec_slot = rec_res.value();
 
-    if (elastic_kv_ctrl_.enabled()) {
-        if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
-            return dq;
-        }
-    }
     const uint32_t base_len = kv_mgr_.seq_len(seq_id);
-    auto alloc_res          = kv_mgr_.allocate_slots(seq_id, T_pad);
+    auto alloc_res          = allocate_slots_with_pin_reclaim(seq_id, T_pad);
     if (!alloc_res.ok()) return alloc_res.status();
     const auto& alloc = alloc_res.value();
     if (auto st = execute_cow_copies(alloc.cow_copies); !st.ok()) return st;
@@ -5698,7 +5736,7 @@ core::Result<StepOutput> NemotronHMoeRunner::verify_tree_with_constraints_impl(
             sampling, /*is_verify=*/true, capture_taps,
             grammar_bitmask, history_tokens, n_nodes, /*compute_logits=*/true,
             T_pad, capture_header_taps);
-        hot_loop_violations_ += guard.violation_count();
+        hot_loop_violations_ = guard.violation_count();
         if (!st.ok()) {
             (void)kv_mgr_.truncate_seq(seq_id, base_len);
             return st;
@@ -6288,8 +6326,32 @@ core::Status NemotronHMoeRunner::import_prefix_kv(const kv::KvPrefixSnapshot& sn
             (void)kv_mgr_.release_block(bid);
         }
     };
+    bool reclaim_logged = false;
+    auto acquire_with_reclaim = [&]() -> core::Result<int32_t> {
+        auto blk = kv_mgr_.acquire_block();
+        if (blk.ok() || blk.error_code() != core::ErrorCode::OutOfMemory) {
+            return blk;
+        }
+        while (prefix_tree_.unpin_oldest_unreferenced_prefix()) {
+            if (!reclaim_logged) {
+                (void)core::log_diag_warn(
+                    "engine",
+                    "nemotron_h_moe",
+                    "KV pool OOM in import_prefix_kv; reclaiming unreferenced pinned VRAM prefix(es)",
+                    "num_full_blocks=" + std::to_string(n_blks) +
+                        " remaining_pinned_full=" + std::to_string(kv_mgr_.pinned_full_blocks()),
+                    "Increase --ctx-size or reduce pinned system prompts if KV pressure persists.");
+                reclaim_logged = true;
+            }
+            blk = kv_mgr_.acquire_block();
+            if (blk.ok() || blk.error_code() != core::ErrorCode::OutOfMemory) {
+                return blk;
+            }
+        }
+        return blk;
+    };
     for (uint32_t bi = 0u; bi < n_blks; ++bi) {
-        auto b_res = kv_mgr_.acquire_block();
+        auto b_res = acquire_with_reclaim();
         if (!b_res.ok()) {
             rollback_acquired();
             return b_res.status();

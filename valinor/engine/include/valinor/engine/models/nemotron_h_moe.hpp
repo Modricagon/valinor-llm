@@ -436,6 +436,9 @@ private:
 
     [[nodiscard]] core::Status execute_cow_copies(std::span<const kv::BlockCopyOp> copies);
     [[nodiscard]] core::Status maybe_run_elastic_kv_downquant();
+    [[nodiscard]] core::Result<kv::SlotAllocationResult> allocate_slots_with_pin_reclaim(
+        uint32_t seq_id,
+        uint32_t n_tokens);
     [[nodiscard]] core::Status execute_forward_batch(
         uint32_t seq_id,
         uint32_t rec_slot,
