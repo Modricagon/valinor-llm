@@ -26,7 +26,7 @@ Lightweight, native desktop configurator, live telemetry monitor, and self-updat
 ## CLI Options
 
 ```bash
-valinor-launcher --headless --ui-host 0.0.0.0 --ui-port 18479
+valinor-launcher --headless --ui-host 0.0.0.0 --ui-port 18479 --ui-token <secret>
 valinor-launcher --autostart
 valinor-launcher --check-update
 valinor-launcher --update
@@ -34,4 +34,6 @@ valinor-launcher --rollback
 valinor-launcher --self-test
 ```
 
-`--autostart` starts `llama-server` with the last saved profile/configuration. It refuses to run before the launcher has a saved configuration; on first use, open the launcher normally and select a model first.
+- `--ui-token <token>` (or env `VALINOR_LAUNCHER_UI_TOKEN`): Sets the UI control-plane access token sent via `X-Valinor-Ui-Token` or `Authorization: Bearer <token>`. When omitted, a fresh 256-bit cryptographically random per-launch token is generated automatically (embedded seamlessly for local loopback desktop sessions, and printed once to stdout for remote `--headless --ui-host 0.0.0.0` operators without embedding the secret in unauthenticated HTML).
+- `--update-repo <owner/repo>`: Explicit CLI opt-in to allowlist an alternate GitHub repository for self-updates (by default locked to `chaples55/valinor-llm`; HTTP `POST /api/settings` cannot point the updater at arbitrary repositories).
+- `--autostart` starts `llama-server` with the last saved profile/configuration. It refuses to run before the launcher has a saved configuration; on first use, open the launcher normally and select a model first.

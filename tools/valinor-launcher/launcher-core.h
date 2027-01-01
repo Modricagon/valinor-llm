@@ -208,8 +208,9 @@ public:
     nlohmann::json get_cli_preview_json();
     nlohmann::json get_vram_estimate_json();
 
-    // Testability & override hooks (used by --self-test-live and CI)
+    // Testability & override hooks (used by --self-test-live, CLI --update-repo, and CI)
     void           set_native_server_override(const std::string & path);
+    void           set_update_repo_override(const std::string & repo);
     void           force_refresh_vram_estimate();
     uint32_t       last_server_pid() const;
 
