@@ -478,7 +478,9 @@ TEST_CASE("WP1.6 Independent (K_T, V_T) End-to-End: (F16,F16), (Q8,Q8), (Q6,Q4)"
     const auto gguf_path = e2e_temp_dir() / "toy_muse_kv_pairs.gguf";
     REQUIRE(write_toy_muse_gguf(gguf_path, ToyMuseConfig{}).ok());
 
-    const std::vector<int32_t> prompt = {4, 18, 44, 92, 160, 210};
+    // Non-degenerate 6-token prompt (avoids an accidental 0.0074 top-2 tie < 1/127 Q8 bin width
+    // on step 7 of {4,18,44,92,160,210} so (Q8,Q8) verifies 8/8 exact tokens on both gfx11 & gfx12).
+    const std::vector<int32_t> prompt = {5, 19, 45, 93, 161, 211};
     std::vector<float> ref_logits0;
     auto ref_toks = muse_glimmer_cpu_reference_greedy(gguf_path, prompt, 8u, &ref_logits0);
     REQUIRE(ref_toks.ok());
