@@ -2482,7 +2482,13 @@ void ValinorLauncherCore::load_persisted_state() {
             }
             if (s.contains("rocm_dir") && s["rocm_dir"].is_string()) settings_.rocm_dir = s["rocm_dir"].get<std::string>();
             if (s.contains("update_repo") && s["update_repo"].is_string() && !s["update_repo"].get<std::string>().empty()) {
-                settings_.update_repo = s["update_repo"].get<std::string>();
+                const std::string loaded_repo = trim_copy(s["update_repo"].get<std::string>());
+                if (valinor_is_trusted_update_repo(loaded_repo)) {
+                    settings_.update_repo = loaded_repo;
+                } else {
+                    settings_.update_repo = "chaples55/valinor-llm";
+                    append_log_locked("[launcher] Ignored untrusted persisted update_repo \"" + loaded_repo + "\"; locked to chaples55/valinor-llm (use --update-repo on CLI to override).");
+                }
             }
             if (s.contains("auto_check_updates") && s["auto_check_updates"].is_boolean()) {
                 settings_.auto_check_updates = s["auto_check_updates"].get<bool>();
@@ -3354,6 +3360,14 @@ bool valinor_is_pid_running(uint32_t pid) {
 void ValinorLauncherCore::set_native_server_override(const std::string & path) {
     std::lock_guard<std::mutex> lk(mu_);
     native_server_override_ = path;
+}
+
+void ValinorLauncherCore::set_update_repo_override(const std::string & repo) {
+    const std::string trimmed = trim_copy(repo);
+    if (!valinor_is_valid_github_repo_slug(trimmed)) return;
+    valinor_set_allowed_update_repo_override(trimmed);
+    std::lock_guard<std::mutex> lk(mu_);
+    settings_.update_repo = trimmed;
 }
 
 void ValinorLauncherCore::force_refresh_vram_estimate() {
@@ -4877,7 +4891,12 @@ json ValinorLauncherCore::update_settings(const json & patch) {
             settings_.rocm_dir = patch["rocm_dir"].get<std::string>();
             need_rocm = true;
         }
-        if (patch.contains("update_repo") && patch["update_repo"].is_string()) settings_.update_repo = patch["update_repo"].get<std::string>();
+        if (patch.contains("update_repo") && patch["update_repo"].is_string()) {
+            const std::string cand = trim_copy(patch["update_repo"].get<std::string>());
+            if (valinor_is_trusted_update_repo(cand)) {
+                settings_.update_repo = cand;
+            }
+        }
         if (patch.contains("auto_check_updates") && patch["auto_check_updates"].is_boolean()) settings_.auto_check_updates = patch["auto_check_updates"].get<bool>();
         if (patch.contains("enable_hot_reload") && patch["enable_hot_reload"].is_boolean()) settings_.enable_hot_reload = patch["enable_hot_reload"].get<bool>();
         if (patch.contains("log_collapsed") && patch["log_collapsed"].is_boolean()) settings_.log_collapsed = patch["log_collapsed"].get<bool>();
@@ -6035,11 +6054,17 @@ json ValinorLauncherCore::recheck_rocm() {
 }
 
 json ValinorLauncherCore::start_therock_download(const std::string & gpu_family) {
+    if (!gpu_family.empty() && !valinor_is_allowed_rocm_family(gpu_family)) {
+        return json { { "ok", false }, { "error", "Invalid gpu_family (expected gfx103X, gfx110X, or gfx120X)." } };
+    }
+    const std::string fam = gpu_family.empty() ? detected_rocm_family() : gpu_family;
+    if (!valinor_is_allowed_rocm_family(fam)) {
+        return json { { "ok", false }, { "error", "Invalid detected gpu_family (expected gfx103X, gfx110X, or gfx120X)." } };
+    }
     if (rocm_dl_busy_.exchange(true)) {
         return json { { "ok", false }, { "error", "ROCm download is already in progress." } };
     }
     if (rocm_dl_thread_.joinable()) rocm_dl_thread_.join();
-    std::string fam = gpu_family.empty() ? detected_rocm_family() : gpu_family;
     cancel_dl_.store(false);
     rocm_dl_thread_ = std::thread([this, fam]() {
         std::string installed_dir, err;

@@ -7,7 +7,9 @@
 #include <cpp-httplib/httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -18,6 +20,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -36,6 +39,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <shellapi.h>
 #endif
 
@@ -65,10 +69,353 @@ static json parse_body_or_empty(const httplib::Request & req) {
     }
 }
 
-static void register_routes(httplib::Server & svr, ValinorLauncherCore & core) {
+struct UiSecurityConfig {
+    std::string token;
+    bool        bound_to_loopback = true;
+    bool        headless          = false;
+    int         bound_port        = 0;
+};
+
+static std::string sec_trim_ascii(const std::string & s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+static std::string sec_to_lower(std::string s) {
+    for (char & c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+static std::string generate_ui_session_token() {
+    static constexpr char kHex[] = "0123456789abcdef";
+    unsigned char raw[32] = {};
+    bool ok = false;
+#if defined(_WIN32)
+    ok = (BCryptGenRandom(nullptr, raw, static_cast<ULONG>(sizeof(raw)), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+#else
+    std::ifstream urand("/dev/urandom", std::ios::binary);
+    if (urand) {
+        urand.read(reinterpret_cast<char *>(raw), static_cast<std::streamsize>(sizeof(raw)));
+        ok = (urand.gcount() == static_cast<std::streamsize>(sizeof(raw)));
+    }
+#endif
+    if (!ok) {
+        std::random_device rd;
+        for (size_t i = 0; i < sizeof(raw); ++i) {
+            raw[i] = static_cast<unsigned char>(rd() & 0xFFu);
+        }
+    }
+    std::string out;
+    out.reserve(sizeof(raw) * 2);
+    for (unsigned char b : raw) {
+        out.push_back(kHex[(b >> 4) & 0xFu]);
+        out.push_back(kHex[b & 0xFu]);
+    }
+    return out;
+}
+
+static std::string sanitize_user_ui_token(const std::string & raw) {
+    const std::string s = sec_trim_ascii(raw);
+    if (s.empty()) return "";
+    for (unsigned char c : s) {
+        if (c < 0x20u || c == 0x7Fu) return "";
+    }
+    return s;
+}
+
+static bool constant_time_equals(const std::string & a, const std::string & b) {
+    if (a.empty() || b.empty()) return false;
+    const size_t max_len = std::max(a.size(), b.size());
+    volatile unsigned char diff = (a.size() == b.size()) ? 0u : 1u;
+    for (size_t i = 0; i < max_len; ++i) {
+        const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0u;
+        const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0u;
+        diff = static_cast<unsigned char>(diff | static_cast<unsigned char>(ca ^ cb));
+    }
+    return diff == 0u;
+}
+
+static bool is_ipv4_loopback(const std::string & s) {
+    // Strictly 4 dotted decimal octets: 127.x.y.z (each 0..255, digits only)
+    int parts = 0;
+    size_t pos = 0;
+    while (pos <= s.size() && parts < 4) {
+        const size_t dot = s.find('.', pos);
+        const std::string seg = (dot == std::string::npos) ? s.substr(pos) : s.substr(pos, dot - pos);
+        if (seg.empty() || seg.size() > 3) return false;
+        int val = 0;
+        for (char c : seg) {
+            if (c < '0' || c > '9') return false;
+            val = val * 10 + (c - '0');
+        }
+        if (val < 0 || val > 255) return false;
+        if (parts == 0 && val != 127) return false;
+        ++parts;
+        if (dot == std::string::npos) {
+            pos = s.size() + 1;
+        } else {
+            pos = dot + 1;
+            if (pos == s.size()) return false; // trailing dot
+        }
+    }
+    return parts == 4 && pos > s.size();
+}
+
+static bool is_loopback_host_name(const std::string & host_lower) {
+    if (host_lower == "localhost" || host_lower == "::1" || host_lower == "[::1]") {
+        return true;
+    }
+    return is_ipv4_loopback(host_lower);
+}
+
+static bool is_loopback_bind_host(const std::string & raw_host) {
+    const std::string h = sec_to_lower(sec_trim_ascii(raw_host));
+    return h.empty() || is_loopback_host_name(h);
+}
+
+static bool is_loopback_peer_addr(const std::string & raw_addr) {
+    std::string a = sec_to_lower(sec_trim_ascii(raw_addr));
+    if (a.size() >= 2 && a.front() == '[' && a.back() == ']') {
+        a = a.substr(1, a.size() - 2);
+    }
+    if (a.rfind("::ffff:", 0) == 0) {
+        a = a.substr(7);
+    }
+    return a == "::1" || is_ipv4_loopback(a);
+}
+
+static bool parse_host_authority(
+    const std::string & raw_authority,
+    std::string & out_host_lower,
+    bool & out_has_port,
+    int & out_port) {
+    out_host_lower.clear();
+    out_has_port = false;
+    out_port     = 0;
+    const std::string s = sec_trim_ascii(raw_authority);
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (c <= 0x20u || c == 0x7Fu || c == '/' || c == '?' || c == '#' || c == '@') {
+            return false;
+        }
+    }
+    std::string host_part;
+    std::string port_part;
+    if (s.front() == '[') {
+        const size_t close = s.find(']');
+        if (close == std::string::npos || close == 1) return false;
+        host_part = s.substr(1, close - 1);
+        if (close + 1 < s.size()) {
+            if (s[close + 1] != ':') return false;
+            port_part = s.substr(close + 2);
+            if (port_part.empty()) return false;
+        }
+    } else {
+        const size_t colon = s.find(':');
+        if (colon != std::string::npos) {
+            if (s.find(':', colon + 1) != std::string::npos) return false; // unbracketed IPv6
+            host_part = s.substr(0, colon);
+            port_part = s.substr(colon + 1);
+            if (port_part.empty()) return false;
+        } else {
+            host_part = s;
+        }
+    }
+    if (host_part.empty()) return false;
+    if (!port_part.empty()) {
+        if (port_part.size() > 5) return false;
+        int p = 0;
+        for (char c : port_part) {
+            if (c < '0' || c > '9') return false;
+            p = p * 10 + (c - '0');
+        }
+        if (p < 1 || p > 65535) return false;
+        out_has_port = true;
+        out_port     = p;
+    }
+    out_host_lower = sec_to_lower(host_part);
+    return true;
+}
+
+static bool is_valid_loopback_host_header(const std::string & host_hdr, int bound_port) {
+    std::string host_lower;
+    bool has_port = false;
+    int port = 0;
+    if (!parse_host_authority(host_hdr, host_lower, has_port, port)) {
+        return false;
+    }
+    if (!is_loopback_host_name(host_lower)) {
+        return false;
+    }
+    if (has_port && bound_port > 0 && port != bound_port) {
+        return false;
+    }
+    return true;
+}
+
+static bool is_same_origin_header(
+    const std::string & origin_hdr,
+    const std::string & host_hdr,
+    bool bound_to_loopback,
+    int bound_port) {
+    const std::string orig = sec_trim_ascii(origin_hdr);
+    if (orig.empty() || sec_to_lower(orig) == "null") return false;
+    const size_t sep = orig.find("://");
+    if (sep == std::string::npos) return false;
+    const std::string scheme = sec_to_lower(orig.substr(0, sep));
+    if (scheme != "http") return false; // Launcher UI serves plain HTTP only
+    const std::string orig_auth = orig.substr(sep + 3);
+    std::string orig_host;
+    bool orig_has_port = false;
+    int orig_port = 0;
+    if (!parse_host_authority(orig_auth, orig_host, orig_has_port, orig_port)) {
+        return false;
+    }
+    const int orig_eff_port = orig_has_port ? orig_port : 80;
+
+    std::string req_host;
+    bool req_has_port = false;
+    int req_port = 0;
+    if (!parse_host_authority(host_hdr, req_host, req_has_port, req_port)) {
+        return false;
+    }
+    const int req_eff_port = req_has_port ? req_port : 80;
+
+    if (orig_host != req_host || orig_eff_port != req_eff_port) {
+        return false;
+    }
+    if (bound_to_loopback) {
+        if (!is_loopback_host_name(orig_host)) return false;
+        if (bound_port > 0 && orig_eff_port != bound_port) return false;
+    }
+    return true;
+}
+
+static bool is_json_content_type(const std::string & ct_hdr) {
+    const size_t semi = ct_hdr.find(';');
+    const std::string media = sec_to_lower(sec_trim_ascii(semi == std::string::npos ? ct_hdr : ct_hdr.substr(0, semi)));
+    return media == "application/json";
+}
+
+static std::string extract_presented_ui_token(const httplib::Request & req) {
+    const std::string xtok = sec_trim_ascii(req.get_header_value("X-Valinor-Ui-Token"));
+    if (!xtok.empty()) return xtok;
+    const std::string auth = sec_trim_ascii(req.get_header_value("Authorization"));
+    if (auth.size() > 7) {
+        const std::string pfx = sec_to_lower(auth.substr(0, 7));
+        if (pfx == "bearer ") {
+            return sec_trim_ascii(auth.substr(7));
+        }
+    }
+    return "";
+}
+
+static std::string html_escape_attr(const std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+            case '&':  out += "&amp;"; break;
+            case '<':  out += "&lt;"; break;
+            case '>':  out += "&gt;"; break;
+            case '"':  out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+            default:   out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+static std::string inject_ui_token_meta(const std::string & html, const std::string & token) {
+    const std::string meta = "<meta name=\"valinor-ui-token\" content=\"" + html_escape_attr(token) + "\">\n";
+    size_t pos = html.find("<head>");
+    if (pos != std::string::npos) {
+        pos += 6;
+        if (pos < html.size() && html[pos] == '\r') ++pos;
+        if (pos < html.size() && html[pos] == '\n') ++pos;
+        std::string out;
+        out.reserve(html.size() + meta.size());
+        out.append(html, 0, pos);
+        out.append(meta);
+        out.append(html, pos, std::string::npos);
+        return out;
+    }
+    return meta + html;
+}
+
+static void register_routes(httplib::Server & svr, ValinorLauncherCore & core, const UiSecurityConfig & sec) {
+    // Pre-routing security middleware (CAT4-R5-H2):
+    //   1. Security headers on all responses (zero ACAO: *)
+    //   2. Strict loopback Host validation (defeats DNS rebinding)
+    //   3. Strict same-origin Origin & Sec-Fetch-Site validation (defeats cross-origin CSRF)
+    //   4. Constant-time UI session token required on EVERY /api/* route (GET & POST)
+    //   5. Strict Content-Type: application/json on mutating /api/* routes (defeats form/simple-POST CSRF)
+    svr.set_pre_routing_handler([sec](const httplib::Request & req, httplib::Response & res) {
+        res.set_header("X-Content-Type-Options", "nosniff");
+        res.set_header("X-Frame-Options", "DENY");
+        res.set_header("Referrer-Policy", "no-referrer");
+
+        const std::string host_hdr = req.get_header_value("Host");
+        if (sec.bound_to_loopback && !is_valid_loopback_host_header(host_hdr, sec.bound_port)) {
+            send_json(res, { { "ok", false }, { "error", "Forbidden: invalid Host header" } }, 403);
+            return httplib::Server::HandlerResponse::Handled;
+        }
+
+        if (req.has_header("Origin")) {
+            const std::string origin_hdr = req.get_header_value("Origin");
+            if (!is_same_origin_header(origin_hdr, host_hdr, sec.bound_to_loopback, sec.bound_port)) {
+                send_json(res, { { "ok", false }, { "error", "Forbidden: cross-origin request rejected" } }, 403);
+                return httplib::Server::HandlerResponse::Handled;
+            }
+        }
+
+        const bool is_api = (req.path == "/api" || req.path.rfind("/api/", 0) == 0);
+        if (is_api) {
+            if (req.has_header("Sec-Fetch-Site")) {
+                const std::string sfs = sec_to_lower(sec_trim_ascii(req.get_header_value("Sec-Fetch-Site")));
+                if (sfs == "cross-site") {
+                    send_json(res, { { "ok", false }, { "error", "Forbidden: cross-site API request rejected" } }, 403);
+                    return httplib::Server::HandlerResponse::Handled;
+                }
+            }
+
+            const std::string presented = extract_presented_ui_token(req);
+            if (!constant_time_equals(presented, sec.token)) {
+                res.set_header("WWW-Authenticate", "Bearer realm=\"Valinor Launcher\"");
+                send_json(res, {
+                    { "ok", false },
+                    { "error", "Unauthorized: missing or invalid UI access token" },
+                    { "auth_required", true },
+                }, 401);
+                return httplib::Server::HandlerResponse::Handled;
+            }
+
+            const bool is_mutating =
+                req.method == "POST" || req.method == "PUT" ||
+                req.method == "DELETE" || req.method == "PATCH";
+            if (is_mutating) {
+                const bool has_ct = req.has_header("Content-Type");
+                if (!req.body.empty() || has_ct) {
+                    if (!is_json_content_type(req.get_header_value("Content-Type"))) {
+                        send_json(res, {
+                            { "ok", false },
+                            { "error", "Unsupported Media Type: Content-Type must be application/json" },
+                        }, 415);
+                        return httplib::Server::HandlerResponse::Handled;
+                    }
+                }
+            }
+        }
+
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
+
     // Embedded static web UI assets
     svr.Get(R"(^/(|index\.html|style\.css|app\.js|tooltips\.js|favicon\.svg)$)",
-        [](const httplib::Request & req, httplib::Response & res) {
+        [sec](const httplib::Request & req, httplib::Response & res) {
             const auto * a = valinor_launcher_find_asset(req.path.c_str());
             if (!a) {
                 res.status = 404;
@@ -76,6 +423,25 @@ static void register_routes(httplib::Server & svr, ValinorLauncherCore & core) {
                 return;
             }
             res.set_header("Cache-Control", "no-store");
+            res.set_header("X-Content-Type-Options", "nosniff");
+            const bool is_root_html = (req.path == "/" || req.path == "/index.html");
+            if (is_root_html) {
+                // Embed the per-launch UI session token ONLY for unproxied local loopback sessions.
+                // Headless non-loopback binds (--headless --ui-host 0.0.0.0) NEVER leak the token in HTML;
+                // remote callers authenticate via X-Valinor-Ui-Token / Authorization: Bearer <token>.
+                const bool allow_inject =
+                    (sec.bound_to_loopback || !sec.headless) &&
+                    is_loopback_peer_addr(req.remote_addr) &&
+                    is_valid_loopback_host_header(req.get_header_value("Host"), sec.bound_port) &&
+                    !req.has_header("X-Forwarded-For") &&
+                    !req.has_header("Forwarded");
+                std::string html(reinterpret_cast<const char *>(a->data), a->size);
+                if (allow_inject) {
+                    html = inject_ui_token_meta(html, sec.token);
+                }
+                res.set_content(html, a->content_type);
+                return;
+            }
             res.set_content(reinterpret_cast<const char *>(a->data), a->size, a->content_type);
         });
 
@@ -183,6 +549,16 @@ static void register_routes(httplib::Server & svr, ValinorLauncherCore & core) {
 
     svr.Post("/api/settings", [&](const httplib::Request & req, httplib::Response & res) {
         json b = parse_body_or_empty(req);
+        if (b.contains("update_repo")) {
+            if (!b["update_repo"].is_string() ||
+                !valinor_is_trusted_update_repo(b["update_repo"].get<std::string>())) {
+                send_json(res, {
+                    { "ok", false },
+                    { "error", "Forbidden: update_repo is locked to trusted repositories (chaples55/valinor-llm). Use --update-repo on CLI to override." },
+                }, 403);
+                return;
+            }
+        }
         send_json(res, { { "ok", true }, { "settings", core.update_settings(b) }, { "state", core.get_full_state_json() } });
     });
 
@@ -226,7 +602,15 @@ static void register_routes(httplib::Server & svr, ValinorLauncherCore & core) {
     });
     svr.Post("/api/rocm/download", [&](const httplib::Request & req, httplib::Response & res) {
         json b = parse_body_or_empty(req);
-        send_json(res, core.start_therock_download(b.value("gpu_family", "")));
+        const std::string fam = b.value("gpu_family", "");
+        if (!fam.empty() && !valinor_is_allowed_rocm_family(fam)) {
+            send_json(res, {
+                { "ok", false },
+                { "error", "Invalid gpu_family (expected gfx103X, gfx110X, or gfx120X)." },
+            }, 400);
+            return;
+        }
+        send_json(res, core.start_therock_download(fam));
     });
 
     // Self-Updater & Rollback
@@ -611,13 +995,18 @@ static int run_self_test_live(const std::string & server_bin_arg, const std::str
     core.init(/*simulate_no_rocm=*/false);
 
     httplib::Server svr;
-    register_routes(svr, core);
     const int ui_port = svr.bind_to_any_port("127.0.0.1");
     if (ui_port <= 0) {
         core.shutdown();
         std::printf("SELF-TEST-LIVE FAIL | step=setup | failed to bind launcher loopback port\n");
         return 1;
     }
+    UiSecurityConfig live_sec;
+    live_sec.token             = generate_ui_session_token();
+    live_sec.bound_to_loopback = true;
+    live_sec.headless          = false;
+    live_sec.bound_port        = ui_port;
+    register_routes(svr, core, live_sec);
     std::thread http_thread([&]() { svr.listen_after_bind(); });
 
     auto cleanup = [&]() {
@@ -646,6 +1035,7 @@ static int run_self_test_live(const std::string & server_bin_arg, const std::str
     };
 
     httplib::Client cli("127.0.0.1", ui_port);
+    cli.set_default_headers({ { "X-Valinor-Ui-Token", live_sec.token } });
     cli.set_connection_timeout(5);
     cli.set_read_timeout(30);
 
@@ -946,6 +1336,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
     int         ui_port   = 0; // 0 = ephemeral guaranteed-free port
     bool        has_ui_host = false;
     bool        has_ui_port = false;
+    std::string ui_token_cli;
+    std::string update_repo_cli;
     std::string test_model;
     std::string server_bin;
 
@@ -963,6 +1355,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         else if (a == "--rollback")                         cli_rollback = true;
         else if ((a == "--ui-host" || a == "--bind") && i + 1 < args.size()) { ui_host = args[++i]; has_ui_host = true; }
         else if (a == "--ui-port" && i + 1 < args.size())   { ui_port = std::atoi(args[++i].c_str()); has_ui_port = true; }
+        else if (a == "--ui-token" && i + 1 < args.size())  { ui_token_cli = args[++i]; }
+        else if (a == "--update-repo" && i + 1 < args.size()) { update_repo_cli = args[++i]; }
         else if (a == "--model" && i + 1 < args.size())     test_model = args[++i];
         else if (a == "--server-bin" && i + 1 < args.size()) server_bin = args[++i];
         else if (a == "--help" || a == "-h") {
@@ -973,6 +1367,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 "  --autostart             Start llama-server with the last saved configuration\n"
                 "  --ui-host <ip>          Bind UI server address (default: 127.0.0.1)\n"
                 "  --ui-port <port>        Bind UI server port (default: auto/ephemeral)\n"
+                "  --ui-token <token>      UI control-plane auth token (or env VALINOR_LAUNCHER_UI_TOKEN)\n"
+                "  --update-repo <o/r>     Allowlist and use custom GitHub owner/repo for updates\n"
                 "  --open-browser          Open default browser in headless mode\n"
                 "  --version               Print build version and commit SHA\n"
                 "  --check-update          Check GitHub Releases for a newer version\n"
@@ -986,6 +1382,14 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 valinor_build_git_short_sha().c_str(), valinor_build_date().c_str());
             return 0;
         }
+    }
+
+    if (!update_repo_cli.empty()) {
+        if (!valinor_is_valid_github_repo_slug(update_repo_cli)) {
+            std::fprintf(stderr, "[valinor-launcher] Invalid --update-repo value (expected GitHub owner/repo slug)\n");
+            return 1;
+        }
+        valinor_set_allowed_update_repo_override(update_repo_cli);
     }
 
     // Preserve runtime headless/UI-bind flags across self-update & rollback relaunch (CAT4-09)
@@ -1019,6 +1423,9 @@ static int run_launcher_main(const std::vector<std::string> & args) {
     if (cli_check_update || cli_update || cli_rollback) {
         ValinorLauncherCore core;
         core.init(simulate_no_rocm);
+        if (!update_repo_cli.empty()) {
+            core.set_update_repo_override(update_repo_cli);
+        }
         if (cli_rollback) {
             auto r = core.trigger_rollback();
             std::printf("%s\n", r.dump(2).c_str());
@@ -1129,6 +1536,9 @@ static int run_launcher_main(const std::vector<std::string> & args) {
 
     ValinorLauncherCore core;
     core.init(simulate_no_rocm);
+    if (!update_repo_cli.empty()) {
+        core.set_update_repo_override(update_repo_cli);
+    }
 
     if (autostart) {
         json started = core.start_server();
@@ -1140,8 +1550,22 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         std::fprintf(stderr, "[valinor-launcher] Autostarted llama-server with the last saved configuration.\n");
     }
 
+    // Resolve UI session token: --ui-token > VALINOR_LAUNCHER_UI_TOKEN > cryptographically random 256-bit hex token
+    bool ui_token_from_user = false;
+    std::string ui_session_token = sanitize_user_ui_token(ui_token_cli);
+    if (!ui_session_token.empty()) {
+        ui_token_from_user = true;
+    } else if (const char * env_tok = std::getenv("VALINOR_LAUNCHER_UI_TOKEN"); env_tok && env_tok[0]) {
+        ui_session_token = sanitize_user_ui_token(env_tok);
+        if (!ui_session_token.empty()) {
+            ui_token_from_user = true;
+        }
+    }
+    if (ui_session_token.empty()) {
+        ui_session_token = generate_ui_session_token();
+    }
+
     httplib::Server svr;
-    register_routes(svr, core);
 
     int bound_port = ui_port;
     if (bound_port == 0) {
@@ -1154,6 +1578,25 @@ static int run_launcher_main(const std::vector<std::string> & args) {
     if (bound_port <= 0) {
         std::fprintf(stderr, "[valinor-launcher] Failed to bind local UI HTTP server on %s\n", ui_host.c_str());
         return 1;
+    }
+
+    UiSecurityConfig sec_cfg;
+    sec_cfg.token             = ui_session_token;
+    sec_cfg.bound_to_loopback = is_loopback_bind_host(ui_host);
+    sec_cfg.headless          = headless;
+    sec_cfg.bound_port        = bound_port;
+    register_routes(svr, core, sec_cfg);
+
+    if (!sec_cfg.bound_to_loopback && !self_test) {
+        if (ui_token_from_user) {
+            std::printf("[valinor-launcher] UI listening on http://%s:%d/ (non-loopback; using configured UI access token)\n",
+                ui_host.c_str(), bound_port);
+        } else {
+            std::printf("[valinor-launcher] UI listening on http://%s:%d/ (non-loopback)\n"
+                        "[valinor-launcher] UI access token (X-Valinor-Ui-Token / Bearer): %s\n",
+                ui_host.c_str(), bound_port, sec_cfg.token.c_str());
+        }
+        std::fflush(stdout);
     }
 
     std::thread http_thread([&svr]() {
@@ -1169,6 +1612,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             core.update_config({ { "model_path", test_model } }, true, true);
         }
         httplib::Client cli(url_host, bound_port);
+        cli.set_default_headers({ { "X-Valinor-Ui-Token", sec_cfg.token } });
         auto r_html  = cli.Get("/");
         auto r_state = cli.Get("/api/state");
         auto r_telem = cli.Get("/api/telemetry");
@@ -2814,6 +3258,186 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             }
         }
 
+        // Verify CAT4-R5-H2: HTTP control-plane auth, Origin/CSRF/Host/Content-Type hardening,
+        // update_repo allowlist, asset_filename & gpu_family path traversal rejection, and PowerShell escaping.
+        bool sec_pass = false;
+        std::string sec_report;
+        {
+            httplib::Client unauth_cli(url_host, bound_port);
+            const std::string valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+            // 1. Loopback GET / injects meta token & security headers; unauthenticated /api/* returns 401; Bearer works
+            const bool html_meta_ok =
+                r_html && r_html->status == 200 &&
+                r_html->get_header_value("X-Content-Type-Options") == "nosniff" &&
+                r_html->get_header_value("Cache-Control") == "no-store" &&
+                r_html->get_header_value("Access-Control-Allow-Origin").empty() &&
+                r_html->body.find("<meta name=\"valinor-ui-token\" content=\"" + sec_cfg.token + "\">") != std::string::npos;
+
+            auto r_unauth_keys = unauth_cli.Get("/api/api-keys");
+            auto r_unauth_set  = unauth_cli.Post("/api/settings", "{\"theme\":\"night\"}", "application/json");
+            auto r_unauth_copy = unauth_cli.Post("/api/api-keys/copy", "{\"id\":\"k_0\"}", "application/json");
+            auto r_bad_tok     = unauth_cli.Get("/api/api-keys", httplib::Headers{ { "X-Valinor-Ui-Token", "wrong-token" } });
+            auto r_bearer_ok   = unauth_cli.Get("/api/api-keys", httplib::Headers{ { "Authorization", "Bearer " + sec_cfg.token } });
+            const bool auth_ok =
+                html_meta_ok &&
+                r_unauth_keys && r_unauth_keys->status == 401 &&
+                r_unauth_set  && r_unauth_set->status  == 401 &&
+                r_unauth_copy && r_unauth_copy->status == 401 &&
+                r_bad_tok     && r_bad_tok->status     == 401 &&
+                r_bearer_ok   && r_bearer_ok->status   == 200;
+
+            // 2. Cross-origin Origin -> 403 (even with valid token); same-origin Origin -> 200
+            auto r_evil_orig_get = cli.Get("/api/api-keys", httplib::Headers{ { "Origin", "https://evil.example" } });
+            auto r_evil_orig_post = cli.Post("/api/settings", httplib::Headers{ { "Origin", "https://evil.example" } }, "{\"theme\":\"day\"}", "application/json");
+            auto r_null_orig = cli.Post("/api/settings", httplib::Headers{ { "Origin", "null" } }, "{\"theme\":\"day\"}", "application/json");
+            auto r_port_orig = cli.Post("/api/settings", httplib::Headers{ { "Origin", "http://127.0.0.1:1" } }, "{\"theme\":\"day\"}", "application/json");
+            auto r_sfs_cross = cli.Get("/api/api-keys", httplib::Headers{ { "Sec-Fetch-Site", "cross-site" } });
+            auto r_same_orig = cli.Get("/api/api-keys", httplib::Headers{ { "Origin", "http://" + url_host + ":" + std::to_string(bound_port) } });
+            const bool origin_ok =
+                r_evil_orig_get  && r_evil_orig_get->status  == 403 &&
+                r_evil_orig_post && r_evil_orig_post->status == 403 &&
+                r_null_orig      && r_null_orig->status      == 403 &&
+                r_port_orig      && r_port_orig->status      == 403 &&
+                r_sfs_cross      && r_sfs_cross->status      == 403 &&
+                r_same_orig      && r_same_orig->status      == 200;
+
+            // 3. Wrong Content-Type on mutating routes -> 415; application/json; charset=utf-8 -> 200
+            auto r_ct_plain = cli.Post("/api/settings", "{\"theme\":\"day\"}", "text/plain");
+            auto r_ct_form  = cli.Post("/api/settings", "theme=day", "application/x-www-form-urlencoded");
+            auto r_ct_json  = cli.Post("/api/settings", "{\"auto_check_updates\":false}", "application/json; charset=utf-8");
+            const bool ct_ok =
+                r_ct_plain && r_ct_plain->status == 415 &&
+                r_ct_form  && r_ct_form->status  == 415 &&
+                r_ct_json  && r_ct_json->status  == 200;
+
+            // 4. Non-loopback Host (DNS rebinding) on loopback server -> 403
+            auto r_host_root = unauth_cli.Get("/", httplib::Headers{ { "Host", "evil.example" } });
+            auto r_host_api  = cli.Get("/api/state", httplib::Headers{ { "Host", "evil.example:" + std::to_string(bound_port) } });
+            auto r_host_sub  = cli.Get("/api/state", httplib::Headers{ { "Host", "localhost.evil.example" } });
+            const bool host_ok =
+                r_host_root && r_host_root->status == 403 &&
+                r_host_api  && r_host_api->status  == 403 &&
+                r_host_sub  && r_host_sub->status  == 403;
+
+            // 5. update_repo locked to allowlist via HTTP POST /api/settings AND updater.cpp defense-in-depth
+            auto r_repo_evil = cli.Post("/api/settings", "{\"update_repo\":\"attacker/evil\"}", "application/json");
+            auto r_repo_chk  = cli.Get("/api/settings");
+            std::string persisted_repo;
+            if (r_repo_chk && r_repo_chk->status == 200) {
+                try { persisted_repo = json::parse(r_repo_chk->body).value("update_repo", ""); } catch (...) {}
+            }
+            const ValinorUpdateInfo evil_chk = valinor_check_for_update("attacker/evil");
+            ValinorUpdateInfo evil_apply_info;
+            evil_apply_info.repo           = "attacker/evil";
+            evil_apply_info.asset_filename = "valinor-win.zip";
+            evil_apply_info.asset_url      = "https://github.com/attacker/evil/releases/download/v1/valinor-win.zip";
+            evil_apply_info.asset_sha256   = valid_sha;
+            bool evil_should_exit = false;
+            std::string evil_apply_err;
+            const bool evil_apply_rejected = !valinor_download_and_apply_update(
+                evil_apply_info, nullptr, nullptr, nullptr, evil_should_exit, evil_apply_err) && !evil_should_exit;
+            const bool repo_ok =
+                r_repo_evil && (r_repo_evil->status == 400 || r_repo_evil->status == 403) &&
+                persisted_repo == "chaples55/valinor-llm" &&
+                valinor_is_trusted_update_repo("chaples55/valinor-llm") &&
+                !valinor_is_trusted_update_repo("attacker/evil") &&
+                !valinor_is_trusted_update_repo("../evil") &&
+                !valinor_is_trusted_update_repo("") &&
+                !evil_chk.update_available && !evil_chk.error.empty() &&
+                evil_apply_rejected;
+
+            // 6. Updater asset_filename path traversal rejected
+            ValinorUpdateInfo trav_info1;
+            trav_info1.repo           = "chaples55/valinor-llm";
+            trav_info1.asset_filename = "../evil.exe";
+            trav_info1.asset_url      = "https://github.com/chaples55/valinor-llm/releases/download/v1/pkg.zip";
+            trav_info1.asset_sha256   = valid_sha;
+            ValinorUpdateInfo trav_info2 = trav_info1;
+            trav_info2.asset_filename = "foo/bar.zip";
+            bool trav_exit = false;
+            std::string trav_err1, trav_err2;
+            const bool fname_ok =
+                valinor_is_safe_asset_filename("valinor-win-x64-hip-v2027.01.01.zip") &&
+                !valinor_is_safe_asset_filename("") &&
+                !valinor_is_safe_asset_filename("../evil.exe") &&
+                !valinor_is_safe_asset_filename("foo/bar.zip") &&
+                !valinor_is_safe_asset_filename("foo\\bar.zip") &&
+                !valinor_is_safe_asset_filename("C:evil.zip") &&
+                !valinor_is_safe_asset_filename("..") &&
+                !valinor_download_and_apply_update(trav_info1, nullptr, nullptr, nullptr, trav_exit, trav_err1) && !trav_exit &&
+                !valinor_download_and_apply_update(trav_info2, nullptr, nullptr, nullptr, trav_exit, trav_err2) && !trav_exit;
+
+            // 7. ROCm downloader gpu_family traversal rejected (both C++ helper & HTTP API)
+            std::string rocm_inst_dir, rocm_trav_err;
+            const bool rocm_cpp_rej = !valinor_download_and_extract_therock(
+                "../../evil", "", nullptr, nullptr, rocm_inst_dir, rocm_trav_err) && !rocm_trav_err.empty();
+            auto r_rocm_http = cli.Post("/api/rocm/download", "{\"gpu_family\":\"../../evil\"}", "application/json");
+            const bool rocm_ok =
+                valinor_is_allowed_rocm_family("gfx103X") &&
+                valinor_is_allowed_rocm_family("gfx110X") &&
+                valinor_is_allowed_rocm_family("gfx120X") &&
+                !valinor_is_allowed_rocm_family("../../evil") &&
+                !valinor_is_allowed_rocm_family("gfx110X/../evil") &&
+                rocm_cpp_rej &&
+                r_rocm_http && r_rocm_http->status == 400;
+
+            // 8. PowerShell single-quote escaping helper (O'Brien -> O''Brien; reject CR/LF/NUL)
+            std::string ps_esc, ps_script, ps_bad;
+            std::string with_nul = "C:\\Users\\a";
+            with_nul.push_back('\0');
+            with_nul += "b.zip";
+            const bool ps_ok =
+                valinor_escape_ps_single_quoted("C:\\Users\\O'Brien\\pkg.zip", ps_esc) &&
+                ps_esc == "C:\\Users\\O''Brien\\pkg.zip" &&
+                valinor_build_ps_expand_archive_script("C:\\Users\\O'Brien\\pkg.zip", "C:\\Users\\O'Brien\\app.new", ps_script) &&
+                ps_script == "Expand-Archive -Force -LiteralPath 'C:\\Users\\O''Brien\\pkg.zip' -DestinationPath 'C:\\Users\\O''Brien\\app.new'" &&
+                !valinor_escape_ps_single_quoted("C:\\bad\npath.zip", ps_bad) &&
+                !valinor_escape_ps_single_quoted("C:\\bad\rpath.zip", ps_bad) &&
+                !valinor_escape_ps_single_quoted(with_nul, ps_bad);
+
+            // 9. Headless non-loopback mode MUST NOT embed UI token in unauthenticated GET /
+            bool lan_no_leak_ok = false;
+            {
+                httplib::Server lan_svr;
+                const int lan_port = lan_svr.bind_to_any_port("127.0.0.1");
+                if (lan_port > 0) {
+                    UiSecurityConfig lan_sec;
+                    lan_sec.token             = generate_ui_session_token();
+                    lan_sec.bound_to_loopback = false;
+                    lan_sec.headless          = true;
+                    lan_sec.bound_port        = lan_port;
+                    register_routes(lan_svr, core, lan_sec);
+                    std::thread lan_thr([&lan_svr]() { lan_svr.listen_after_bind(); });
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                    httplib::Client lan_cli("127.0.0.1", lan_port);
+                    auto r_lan_html   = lan_cli.Get("/");
+                    auto r_lan_unauth = lan_cli.Get("/api/api-keys");
+                    auto r_lan_auth   = lan_cli.Get("/api/api-keys", httplib::Headers{ { "Authorization", "Bearer " + lan_sec.token } });
+                    lan_no_leak_ok =
+                        r_lan_html && r_lan_html->status == 200 &&
+                        r_lan_html->body.find("valinor-ui-token") == std::string::npos &&
+                        r_lan_html->body.find(lan_sec.token) == std::string::npos &&
+                        r_lan_unauth && r_lan_unauth->status == 401 &&
+                        r_lan_auth && r_lan_auth->status == 200;
+                    lan_svr.stop();
+                    if (lan_thr.joinable()) lan_thr.join();
+                }
+            }
+
+            sec_pass = auth_ok && origin_ok && ct_ok && host_ok && repo_ok && fname_ok && rocm_ok && ps_ok && lan_no_leak_ok;
+            sec_report = sec_pass ? "PASS"
+                : ("FAIL(auth=" + std::string(auth_ok ? "1" : "0") +
+                   ",orig=" + (origin_ok ? "1" : "0") +
+                   ",ct=" + (ct_ok ? "1" : "0") +
+                   ",host=" + (host_ok ? "1" : "0") +
+                   ",repo=" + (repo_ok ? "1" : "0") +
+                   ",fname=" + (fname_ok ? "1" : "0") +
+                   ",rocm=" + (rocm_ok ? "1" : "0") +
+                   ",ps=" + (ps_ok ? "1" : "0") +
+                   ",lan=" + (lan_no_leak_ok ? "1" : "0") + ")");
+        }
+
         bool pass = r_html && r_html->status == 200 &&
                     r_state && r_state->status == 200 &&
                     r_telem && r_telem->status == 200 &&
@@ -2824,8 +3448,8 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     upd_schema_pass && upd_cmp_pass && upd_hardening_pass &&
                     readiness_pass && live_probe_pass && hot_reload_pass && migration_pass && native_routing_pass &&
                     native_cfg_pass && lora_ui_pass && native_telem_pass && vram_est_pass &&
-                    ak_pass && vis_pass;
-        std::printf("SELF-TEST %s | url=%s | html=%d bytes | isolated=%s | api_keys=%s | vision_log=%s | updater_schema=%s | updater_cmp=%s | updater_hardening=%s | readiness=%s | live_health_probe=%s | hot_reload=%s | legacy_migration=%s | native_routing=%s | native_cfg=%s | lora_ui=%s | native_telem=%s | vram_est=%s | tooltips=%s | state=%s\n",
+                    ak_pass && vis_pass && sec_pass;
+        std::printf("SELF-TEST %s | url=%s | html=%d bytes | isolated=%s | api_keys=%s | vision_log=%s | updater_schema=%s | updater_cmp=%s | updater_hardening=%s | readiness=%s | live_health_probe=%s | hot_reload=%s | legacy_migration=%s | native_routing=%s | native_cfg=%s | lora_ui=%s | native_telem=%s | vram_est=%s | tooltips=%s | security=%s | state=%s\n",
             pass ? "PASS" : "FAIL",
             ui_url.c_str(),
             r_html ? (int) r_html->body.size() : -1,
@@ -2845,6 +3469,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             native_telem_pass ? "PASS" : "FAIL",
             vram_est_pass ? "PASS" : "FAIL",
             tooltip_pass ? "PASS" : "FAIL",
+            sec_report.c_str(),
             r_state ? r_state->body.substr(0, 320).c_str() : "ERR");
         svr.stop();
         if (http_thread.joinable()) http_thread.join();
@@ -2935,7 +3560,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     for (size_t i = 1; i < args.size(); ++i) {
         if (args[i] == "--self-test" || args[i] == "--self-test-live" || args[i] == "--version" || args[i] == "-v" ||
             args[i] == "--check-update" || args[i] == "--update" || args[i] == "--rollback" ||
-            args[i] == "--headless" || args[i] == "--help" || args[i] == "-h") {
+            args[i] == "--headless" || args[i] == "--web" || args[i] == "--update-repo" ||
+            args[i] == "--help" || args[i] == "-h") {
             const bool out_redir = bind_redirected_std_stream(STD_OUTPUT_HANDLE, 1, stdout);
             const bool err_redir = bind_redirected_std_stream(STD_ERROR_HANDLE, 2, stderr);
             if ((!out_redir || !err_redir) && AttachConsole(ATTACH_PARENT_PROCESS)) {

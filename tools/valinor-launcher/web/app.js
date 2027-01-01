@@ -22,10 +22,86 @@
   const list = a => (a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1]);
   const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+  const UI_TOKEN_STORE = 'valinor-ui-token';
+  function readInitialUiToken() {
+    const meta = document.querySelector('meta[name="valinor-ui-token"]');
+    if (meta && meta.content) return meta.content.trim();
+    try { return (sessionStorage.getItem(UI_TOKEN_STORE) || '').trim(); } catch (_) { return ''; }
+  }
+  let uiToken = readInitialUiToken();
+  function setUiToken(tok) {
+    uiToken = String(tok || '').trim();
+    try {
+      if (uiToken) sessionStorage.setItem(UI_TOKEN_STORE, uiToken);
+      else sessionStorage.removeItem(UI_TOKEN_STORE);
+    } catch (_) {}
+  }
+  let uiAuthPromise = null;
+  function promptUiToken(message) {
+    if (uiAuthPromise) return uiAuthPromise;
+    uiAuthPromise = new Promise(resolve => {
+      document.documentElement.removeAttribute('data-boot');
+      let dlg = $('dlg-ui-token');
+      if (!dlg) {
+        dlg = document.createElement('dialog');
+        dlg.className = 'dialog';
+        dlg.id = 'dlg-ui-token';
+        dlg.setAttribute('aria-labelledby', 'dlg-ui-token-t');
+        dlg.innerHTML =
+          '<form method="dialog" id="dlg-ui-token-f">' +
+            '<h2 id="dlg-ui-token-t">Valinor Launcher Authentication</h2>' +
+            '<p id="dlg-ui-token-m"></p>' +
+            '<div class="stackf" style="margin:12px 0"><label for="dlg-ui-token-in">UI Access Token</label>' +
+            '<input type="password" class="txt mono" id="dlg-ui-token-in" autocomplete="off" spellcheck="false" required></div>' +
+            '<div class="acts"><button type="submit" class="btn big solid" value="ok">Unlock</button></div>' +
+          '</form>';
+        document.body.appendChild(dlg);
+      }
+      setText($('dlg-ui-token-m'), message || 'Enter the UI access token printed by valinor-launcher on startup (or set via --ui-token).');
+      const inp = $('dlg-ui-token-in');
+      inp.value = '';
+      const onClose = () => {
+        dlg.removeEventListener('close', onClose);
+        const val = dlg.returnValue === 'ok' ? inp.value.trim() : '';
+        if (val) setUiToken(val);
+        uiAuthPromise = null;
+        resolve(!!val);
+      };
+      dlg.addEventListener('close', onClose);
+      dlg.returnValue = '';
+      if (!dlg.open) dlg.showModal();
+      inp.focus();
+    });
+    return uiAuthPromise;
+  }
+
   async function api(url, method = 'GET', body = null) {
-    const o = { method, headers: {} };
-    if (body !== null) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(body); }
-    return (await fetch(url, o)).json();
+    const send = () => {
+      const o = { method, headers: {} };
+      if (uiToken) o.headers['X-Valinor-Ui-Token'] = uiToken;
+      if (method !== 'GET' && method !== 'HEAD') {
+        o.headers['Content-Type'] = 'application/json';
+        o.body = JSON.stringify(body !== null ? body : {});
+      }
+      return fetch(url, o);
+    };
+    let res = await send();
+    if (res.status === 401) {
+      const ok = await promptUiToken('Enter the UI access token printed by valinor-launcher on startup (or set via --ui-token).');
+      if (!ok) throw new Error('Authentication required');
+      res = await send();
+      if (res.status === 401) {
+        setUiToken('');
+        const ok2 = await promptUiToken('Invalid UI access token. Please check the token and try again.');
+        if (!ok2) throw new Error('Authentication failed');
+        res = await send();
+      }
+    }
+    const data = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }));
+    if (!res.ok && data && typeof data === 'object' && data.ok === undefined) {
+      data.ok = false;
+    }
+    return data;
   }
 
   /* ================================================================ Data */
@@ -1429,9 +1505,15 @@
   }
   async function saveSettings(p, msg) {
     const r = await api('/api/settings', 'POST', p);
+    if (r.ok === false) {
+      toast(r.error || 'That setting could not be saved.', true);
+      if (view === 'app') renderApp();
+      return r;
+    }
     if (r.settings) SETTINGS = r.settings;
     if (r.state) STATE = r.state;
     render(); if (view === 'app') renderApp(); if (msg) toast(msg);
+    return r;
   }
 
   /* ================================================================ Actions */
