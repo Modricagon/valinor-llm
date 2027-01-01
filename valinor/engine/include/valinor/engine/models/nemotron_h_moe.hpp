@@ -461,7 +461,9 @@ private:
         uint32_t forced_lm_rows = 0u,
         bool capture_header_taps = false,
         bool use_prefill_pinned_taps = false,
-        uint32_t prefill_tap_row_offset = 0u);
+        uint32_t prefill_tap_row_offset = 0u,
+        uint32_t mid_rec_ckpt_offset = 0u,
+        uint32_t mid_rec_ckpt_slot = UINT32_MAX);
 
     [[nodiscard]] void* resolve_tap_dst(
         const RankState& rs,
@@ -491,7 +493,9 @@ private:
         const SamplingConfig& sampling,
         uint32_t active_tree_nodes,
         uint32_t history_len,
-        bool use_grammar);
+        bool use_grammar,
+        uint32_t mid_rec_ckpt_offset = 0u,
+        uint32_t mid_rec_ckpt_slot = UINT32_MAX);
 
     [[nodiscard]] core::Status record_tp2_p2p_rank(
         uint32_t r,
@@ -512,7 +516,9 @@ private:
         const SamplingConfig& sampling,
         uint32_t active_tree_nodes,
         uint32_t history_len,
-        bool use_grammar);
+        bool use_grammar,
+        uint32_t mid_rec_ckpt_offset = 0u,
+        uint32_t mid_rec_ckpt_slot = UINT32_MAX);
 
     [[nodiscard]] core::Status record_tp2_p2p_prefill_rank(
         uint32_t r,
@@ -529,7 +535,9 @@ private:
         uint32_t prefill_tap_row_offset,
         const SamplingConfig& sampling,
         uint32_t history_len,
-        bool use_grammar);
+        bool use_grammar,
+        uint32_t mid_rec_ckpt_offset = 0u,
+        uint32_t mid_rec_ckpt_slot = UINT32_MAX);
 
     [[nodiscard]] core::Status record_single_gpu_batched_decode(
         RankState& rs,
@@ -567,12 +575,14 @@ private:
     [[nodiscard]] core::Status save_rec_checkpoint_all_ranks(
         uint32_t seq_id,
         uint32_t rec_slot,
-        uint32_t token_len);
+        uint32_t token_len,
+        bool pin_prompt_slot = false);
     [[nodiscard]] core::Status commit_rec_tail_and_checkpoint_all_ranks(
         uint32_t seq_id,
         uint32_t rec_slot,
         uint32_t base_len,
-        std::span<const int32_t> accepted_slots);
+        std::span<const int32_t> accepted_slots,
+        uint32_t max_ckpt_acc = UINT32_MAX);
     [[nodiscard]] core::Status snapshot_recurrent_prefix(
         uint32_t rec_slot,
         std::span<const int32_t> prefix_tokens);
@@ -618,6 +628,11 @@ private:
     uint64_t                                    active_lora_fingerprint_ = 0ull;
     runtime::TpWorld                            tp_world_{};
     std::vector<RankState>                      ranks_;
+    [[nodiscard]] size_t max_recurrent_snapshots() const noexcept {
+        return std::max<size_t>(8u, static_cast<size_t>(max_parallel_slots_) * 2u);
+    }
+    [[nodiscard]] std::vector<std::vector<uint8_t>> acquire_recurrent_blob_set(const std::string& key);
+    void recycle_recurrent_blob_set(std::vector<std::vector<uint8_t>> rank_blobs) noexcept;
     void put_recurrent_prefix_cache(std::string key, std::vector<std::vector<uint8_t>> rank_blobs);
 
     struct RecurrentPrefixEntry {
@@ -626,8 +641,9 @@ private:
     };
 
     struct SeqCheckpointRing {
-        std::array<uint32_t, 2> slot_len{0u, 0u};
-        uint32_t                next_slot = 0u;
+        std::array<uint32_t, 2> slot_len{0u, 0u}; // slot 0 = prompt_end (when pinned); slot 1 = decode checkpoint
+        uint32_t                next_slot          = 0u;
+        bool                    prompt_slot_pinned = false;
         [[nodiscard]] uint32_t  max_len() const noexcept { return std::max(slot_len[0], slot_len[1]); }
     };
 
@@ -636,6 +652,7 @@ private:
     kv::RadixPrefixTree                         prefix_tree_{};
     std::unordered_map<uint32_t, uint32_t>      seq_to_rec_slot_;
     std::unordered_map<std::string, RecurrentPrefixEntry> recurrent_prefix_cache_;
+    std::vector<std::vector<std::vector<uint8_t>>>        recurrent_blob_freelist_;
     uint64_t                                    recurrent_prefix_lru_clock_ = 0u;
     std::unordered_map<uint32_t, std::vector<int32_t>> seq_tokens_;
     std::unordered_map<uint32_t, bool>          seq_allow_prefix_cache_;

@@ -410,6 +410,8 @@ NemotronHMoeRunner::~NemotronHMoeRunner() {
     if (loaded_) {
         (void)tp_world_.synchronize_all();
     }
+    recurrent_prefix_cache_.clear();
+    recurrent_blob_freelist_.clear();
     ranks_.clear();
 }
 
@@ -2591,12 +2593,15 @@ core::Status NemotronHMoeRunner::record_single_gpu_forward(
     const SamplingConfig& sampling,
     uint32_t active_tree_nodes,
     uint32_t history_len,
-    bool use_grammar) {
+    bool use_grammar,
+    uint32_t mid_rec_ckpt_offset,
+    uint32_t mid_rec_ckpt_slot) {
 #if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
     (void)rs; (void)stream; (void)rec_slot; (void)T; (void)T_lm; (void)pos_base; (void)n_kv; (void)n_kv_hint;
     (void)fa2_splits_override; (void)is_verify; (void)compute_logits;
     (void)capture_taps; (void)capture_header_taps; (void)use_prefill_pinned_taps; (void)prefill_tap_row_offset;
     (void)sampling; (void)active_tree_nodes; (void)history_len; (void)use_grammar;
+    (void)mid_rec_ckpt_offset; (void)mid_rec_ckpt_slot;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
 #else
     const uint32_t H = spec_.hidden_size;
@@ -2698,6 +2703,8 @@ core::Status NemotronHMoeRunner::record_single_gpu_forward(
             rfi.split_k_override = gemm_split_k_override_;
             rfi.lora_hook        = load_cfg_.lora_hook;
             rfi.profiler         = &roofline_profiler_;
+            rfi.mid_checkpoint_tokens = mid_rec_ckpt_offset;
+            rfi.mid_checkpoint_slot   = mid_rec_ckpt_slot;
             if (fuse_cur) {
                 rfi.x_fp8_prequant  = rs.prefill_x_fp8;
                 rfi.sx_tok_prequant = rs.prefill_sx_tok;
@@ -2878,12 +2885,15 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
     const SamplingConfig& sampling,
     uint32_t active_tree_nodes,
     uint32_t history_len,
-    bool use_grammar) {
+    bool use_grammar,
+    uint32_t mid_rec_ckpt_offset,
+    uint32_t mid_rec_ckpt_slot) {
 #if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
     (void)r; (void)stream; (void)rec_slot; (void)T; (void)T_lm; (void)pos_base; (void)n_kv; (void)n_kv_hint;
     (void)fa2_splits_override; (void)is_verify; (void)compute_logits;
     (void)capture_taps; (void)capture_header_taps; (void)use_prefill_pinned_taps; (void)prefill_tap_row_offset;
     (void)sampling; (void)active_tree_nodes; (void)history_len; (void)use_grammar;
+    (void)mid_rec_ckpt_offset; (void)mid_rec_ckpt_slot;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
 #else
     auto& rs   = ranks_[r];
@@ -2957,6 +2967,8 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_rank(
             rfi.lora_hook        = load_cfg_.lora_hook;
             rfi.profiler         = (r == 0u) ? &roofline_profiler_ : nullptr;
             rfi.peer_push_f16    = use_fused_pp ? &pp : nullptr;
+            rfi.mid_checkpoint_tokens = mid_rec_ckpt_offset;
+            rfi.mid_checkpoint_slot   = mid_rec_ckpt_slot;
             if (auto st = layer.recurrent.forward_local(stream, rfi, rsb); !st.ok()) return st;
             if (!use_fused_pp) {
                 if (auto st = kernels::launch_push_peer_and_signal_f32_to_f16(
@@ -3139,11 +3151,14 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_prefill_rank(
     uint32_t prefill_tap_row_offset,
     const SamplingConfig& sampling,
     uint32_t history_len,
-    bool use_grammar) {
+    bool use_grammar,
+    uint32_t mid_rec_ckpt_offset,
+    uint32_t mid_rec_ckpt_slot) {
 #if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
     (void)r; (void)stream; (void)rec_slot; (void)T; (void)T_lm; (void)pos_base; (void)n_kv;
     (void)compute_logits; (void)capture_taps; (void)capture_header_taps; (void)use_prefill_pinned_taps;
     (void)prefill_tap_row_offset; (void)sampling; (void)history_len; (void)use_grammar;
+    (void)mid_rec_ckpt_offset; (void)mid_rec_ckpt_slot;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
 #else
     auto& rs   = ranks_[r];
@@ -3236,6 +3251,8 @@ core::Status NemotronHMoeRunner::record_tp2_p2p_prefill_rank(
             rfi.split_k_override = gemm_split_k_override_;
             rfi.lora_hook        = load_cfg_.lora_hook;
             rfi.profiler         = (r == 0u) ? &roofline_profiler_ : nullptr;
+            rfi.mid_checkpoint_tokens = mid_rec_ckpt_offset;
+            rfi.mid_checkpoint_slot   = mid_rec_ckpt_slot;
             if (use_fused_pp) {
                 if (use_tp_q8) rfi.peer_push_q8 = &qp8;
                 else           rfi.peer_push_f16 = &pp;
@@ -3424,7 +3441,9 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
     uint32_t forced_lm_rows,
     bool capture_header_taps,
     bool use_prefill_pinned_taps,
-    uint32_t prefill_tap_row_offset) {
+    uint32_t prefill_tap_row_offset,
+    uint32_t mid_rec_ckpt_offset,
+    uint32_t mid_rec_ckpt_slot) {
 #if !defined(VALINOR_HAS_HIP) || !VALINOR_HAS_HIP
     (void)seq_id; (void)rec_slot; (void)tokens; (void)pos_base; (void)n_kv_after;
     (void)full_bt; (void)write_slots; (void)positions; (void)tree_parents;
@@ -3432,6 +3451,7 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
     (void)capture_taps; (void)grammar_bitmask; (void)history_tokens;
     (void)active_tree_nodes; (void)compute_logits; (void)forced_lm_rows;
     (void)capture_header_taps; (void)use_prefill_pinned_taps; (void)prefill_tap_row_offset;
+    (void)mid_rec_ckpt_offset; (void)mid_rec_ckpt_slot;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "HIP disabled");
 #else
     const uint32_t ws   = world_size();
@@ -3572,7 +3592,8 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                                             ranks_[0].device_wgp_count)
                                       : 1u;
     const bool graph_eligible   = graphs_enabled_ && compute_logits && !capture_header_taps &&
-                                  !use_prefill_pinned_taps && (load_cfg_.lora_hook == nullptr) &&
+                                  !use_prefill_pinned_taps && (mid_rec_ckpt_offset == 0u) &&
+                                  (load_cfg_.lora_hook == nullptr) &&
                                   !roofline_profiler_.is_enabled() &&
                                   ((!is_verify && T == 1u) || (is_verify && T <= DraftTree::kMaxNodes));
 
@@ -3601,7 +3622,8 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                     compute_logits ? n_kv_hint : n_kv_after,
                     (T == 1u || is_verify) ? fa2_splits : 0u,
                     is_verify, compute_logits, capture_taps, capture_header_taps, use_prefill_pinned_taps,
-                    prefill_tap_row_offset, sampling, active_tree_nodes, hist_len, use_grammar); !st.ok()) {
+                    prefill_tap_row_offset, sampling, active_tree_nodes, hist_len, use_grammar,
+                    mid_rec_ckpt_offset, mid_rec_ckpt_slot); !st.ok()) {
                 return st;
             }
         }
@@ -3677,7 +3699,8 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                     auto rst = record_tp2_p2p_rank(
                         r, strm, rec_slot, T, T_lm, pos_base, n_kv_after, n_kv_hint, fa2_splits, is_verify,
                         compute_logits, capture_taps, capture_header_taps, use_prefill_pinned_taps,
-                        prefill_tap_row_offset, sampling, active_tree_nodes, hist_len, use_grammar);
+                        prefill_tap_row_offset, sampling, active_tree_nodes, hist_len, use_grammar,
+                        mid_rec_ckpt_offset, mid_rec_ckpt_slot);
                     strm.flush();
                     return rst;
                 }); !st.ok()) {
@@ -3693,7 +3716,8 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                 auto rst = record_tp2_p2p_prefill_rank(
                     r, strm, rec_slot, T, T_lm, pos_base, n_kv_after,
                     compute_logits, capture_taps, capture_header_taps, use_prefill_pinned_taps,
-                    prefill_tap_row_offset, sampling, hist_len, use_grammar);
+                    prefill_tap_row_offset, sampling, hist_len, use_grammar,
+                    mid_rec_ckpt_offset, mid_rec_ckpt_slot);
                 strm.flush();
                 return rst;
             }); !st.ok()) {
@@ -3764,6 +3788,8 @@ core::Status NemotronHMoeRunner::execute_forward_batch(
                         rfi.split_k_override = gemm_split_k_override_;
                         rfi.lora_hook        = load_cfg_.lora_hook;
                         rfi.profiler         = (r == 0u) ? &roofline_profiler_ : nullptr;
+                        rfi.mid_checkpoint_tokens = mid_rec_ckpt_offset;
+                        rfi.mid_checkpoint_slot   = mid_rec_ckpt_slot;
                         return layer.recurrent.forward_local(strm, rfi, rsb);
                     }
                     if (layer.kind == LayerKind::Moe) {
@@ -4078,12 +4104,13 @@ core::Status NemotronHMoeRunner::commit_rec_tail_all_ranks(
 core::Status NemotronHMoeRunner::save_rec_checkpoint_all_ranks(
     uint32_t seq_id,
     uint32_t rec_slot,
-    uint32_t token_len) {
+    uint32_t token_len,
+    bool pin_prompt_slot) {
     if (n_mamba_layers_ == 0u) {
         return core::Status::Ok();
     }
     auto& ring = seq_ckpt_ring_[seq_id];
-    const uint32_t ckpt_slot = ring.next_slot & 1u;
+    const uint32_t ckpt_slot = pin_prompt_slot ? 0u : (ring.prompt_slot_pinned ? 1u : (ring.next_slot & 1u));
     if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) {
             return ranks_[r].rec_pool.save_checkpoint_async(tp_world_.stream(r), rec_slot, ckpt_slot);
         });
@@ -4091,7 +4118,12 @@ core::Status NemotronHMoeRunner::save_rec_checkpoint_all_ranks(
         return st;
     }
     ring.slot_len[ckpt_slot] = token_len;
-    ring.next_slot           = ckpt_slot ^ 1u;
+    if (pin_prompt_slot) {
+        ring.prompt_slot_pinned = true;
+        ring.next_slot          = 1u;
+    } else if (!ring.prompt_slot_pinned) {
+        ring.next_slot = ckpt_slot ^ 1u;
+    }
     return core::Status::Ok();
 }
 
@@ -4099,15 +4131,17 @@ core::Status NemotronHMoeRunner::commit_rec_tail_and_checkpoint_all_ranks(
     uint32_t seq_id,
     uint32_t rec_slot,
     uint32_t base_len,
-    std::span<const int32_t> accepted_slots) {
+    std::span<const int32_t> accepted_slots,
+    uint32_t max_ckpt_acc) {
     if (n_mamba_layers_ == 0u || accepted_slots.empty()) {
         return core::Status::Ok();
     }
     const auto allow_it = seq_allow_prefix_cache_.find(seq_id);
     const bool allow_pc = (allow_it != seq_allow_prefix_cache_.end()) && allow_it->second;
     const uint32_t acc  = static_cast<uint32_t>(accepted_slots.size());
-    const uint32_t new_len    = base_len + acc;
-    const uint32_t k_boundary = (new_len / kernels::kKvBlockSize) * kernels::kKvBlockSize;
+    const uint32_t ckpt_acc   = std::min(acc, max_ckpt_acc);
+    const uint32_t ckpt_limit = base_len + ckpt_acc;
+    const uint32_t k_boundary = (ckpt_limit / kernels::kKvBlockSize) * kernels::kKvBlockSize;
     const uint32_t prev_ckpt  = seq_ckpt_ring_[seq_id].max_len();
     if (allow_pc && k_boundary > base_len && k_boundary > prev_ckpt) {
         const uint32_t first_n = k_boundary - base_len;
@@ -4129,23 +4163,65 @@ core::Status NemotronHMoeRunner::commit_rec_tail_and_checkpoint_all_ranks(
     return commit_rec_tail_all_ranks(rec_slot, accepted_slots, /*clear_spec_tail=*/true);
 }
 
-void NemotronHMoeRunner::put_recurrent_prefix_cache(
-    std::string key,
-    std::vector<std::vector<uint8_t>> rank_blobs) {
-    constexpr size_t kMaxRecurrentSnapshots = 32u;
-    auto existing = recurrent_prefix_cache_.find(key);
-    if (existing != recurrent_prefix_cache_.end()) {
-        existing->second.rank_blobs = std::move(rank_blobs);
-        existing->second.lru_tick   = ++recurrent_prefix_lru_clock_;
+void NemotronHMoeRunner::recycle_recurrent_blob_set(
+    std::vector<std::vector<uint8_t>> rank_blobs) noexcept {
+    if (rank_blobs.empty()) {
         return;
     }
-    while (recurrent_prefix_cache_.size() >= kMaxRecurrentSnapshots) {
+    if (recurrent_blob_freelist_.size() < max_recurrent_snapshots()) {
+        recurrent_blob_freelist_.push_back(std::move(rank_blobs));
+    }
+}
+
+std::vector<std::vector<uint8_t>> NemotronHMoeRunner::acquire_recurrent_blob_set(const std::string& key) {
+    const size_t ws = world_size();
+    if (auto existing = recurrent_prefix_cache_.find(key); existing != recurrent_prefix_cache_.end()) {
+        auto blobs = std::move(existing->second.rank_blobs);
+        recurrent_prefix_cache_.erase(existing);
+        blobs.resize(ws);
+        return blobs;
+    }
+    if (!recurrent_blob_freelist_.empty()) {
+        auto blobs = std::move(recurrent_blob_freelist_.back());
+        recurrent_blob_freelist_.pop_back();
+        blobs.resize(ws);
+        return blobs;
+    }
+    const size_t cap = max_recurrent_snapshots();
+    if (recurrent_prefix_cache_.size() >= cap && !recurrent_prefix_cache_.empty()) {
         auto victim = recurrent_prefix_cache_.begin();
         for (auto it = recurrent_prefix_cache_.begin(); it != recurrent_prefix_cache_.end(); ++it) {
             if (it->second.lru_tick < victim->second.lru_tick) {
                 victim = it;
             }
         }
+        auto blobs = std::move(victim->second.rank_blobs);
+        recurrent_prefix_cache_.erase(victim);
+        blobs.resize(ws);
+        return blobs;
+    }
+    return std::vector<std::vector<uint8_t>>(ws);
+}
+
+void NemotronHMoeRunner::put_recurrent_prefix_cache(
+    std::string key,
+    std::vector<std::vector<uint8_t>> rank_blobs) {
+    const size_t cap = max_recurrent_snapshots();
+    auto existing = recurrent_prefix_cache_.find(key);
+    if (existing != recurrent_prefix_cache_.end()) {
+        recycle_recurrent_blob_set(std::move(existing->second.rank_blobs));
+        existing->second.rank_blobs = std::move(rank_blobs);
+        existing->second.lru_tick   = ++recurrent_prefix_lru_clock_;
+        return;
+    }
+    while (recurrent_prefix_cache_.size() >= cap) {
+        auto victim = recurrent_prefix_cache_.begin();
+        for (auto it = recurrent_prefix_cache_.begin(); it != recurrent_prefix_cache_.end(); ++it) {
+            if (it->second.lru_tick < victim->second.lru_tick) {
+                victim = it;
+            }
+        }
+        recycle_recurrent_blob_set(std::move(victim->second.rank_blobs));
         recurrent_prefix_cache_.erase(victim);
     }
     RecurrentPrefixEntry entry{};
@@ -4161,19 +4237,18 @@ core::Status NemotronHMoeRunner::snapshot_recurrent_prefix(
         (prefix_tokens.size() % kernels::kKvBlockSize) != 0u) {
         return core::Status::Ok();
     }
-    std::vector<std::vector<uint8_t>> blobs(world_size());
+    std::string key = kv::KvPrefixSnapshot::compute_prefix_key_hex(kv_fingerprint_, prefix_tokens);
+    std::vector<std::vector<uint8_t>> blobs = acquire_recurrent_blob_set(key);
     if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
             auto& rs = ranks_[r];
             void* stage = rs.rec_state_pinned_.valid() ? rs.rec_state_pinned_.host_ptr() : nullptr;
             const uint64_t stage_b = rs.rec_state_pinned_.valid() ? rs.rec_state_pinned_.size_bytes() : 0u;
-            auto ex = rs.rec_pool.export_seq_state_raw(tp_world_.stream(r), rec_slot, stage, stage_b);
-            if (!ex.ok()) return ex.status();
-            blobs[r] = std::move(ex.value());
-            return core::Status::Ok();
+            return rs.rec_pool.export_seq_state_raw_into(
+                tp_world_.stream(r), rec_slot, stage, stage_b, blobs[r]);
         }); !st.ok()) {
+        recycle_recurrent_blob_set(std::move(blobs));
         return st;
     }
-    std::string key = kv::KvPrefixSnapshot::compute_prefix_key_hex(kv_fingerprint_, prefix_tokens);
     put_recurrent_prefix_cache(std::move(key), std::move(blobs));
     return core::Status::Ok();
 }
@@ -4186,19 +4261,18 @@ core::Status NemotronHMoeRunner::snapshot_recurrent_checkpoint(
         (prefix_tokens.size() % kernels::kKvBlockSize) != 0u) {
         return core::Status::Ok();
     }
-    std::vector<std::vector<uint8_t>> blobs(world_size());
+    std::string key = kv::KvPrefixSnapshot::compute_prefix_key_hex(kv_fingerprint_, prefix_tokens);
+    std::vector<std::vector<uint8_t>> blobs = acquire_recurrent_blob_set(key);
     if (auto st = tp_world_.parallel_for_ranks([&](uint32_t r) -> core::Status {
             auto& rs = ranks_[r];
             void* stage = rs.rec_state_pinned_.valid() ? rs.rec_state_pinned_.host_ptr() : nullptr;
             const uint64_t stage_b = rs.rec_state_pinned_.valid() ? rs.rec_state_pinned_.size_bytes() : 0u;
-            auto ex = rs.rec_pool.export_checkpoint_raw(tp_world_.stream(r), rec_slot, ckpt_slot, stage, stage_b);
-            if (!ex.ok()) return ex.status();
-            blobs[r] = std::move(ex.value());
-            return core::Status::Ok();
+            return rs.rec_pool.export_checkpoint_raw_into(
+                tp_world_.stream(r), rec_slot, ckpt_slot, stage, stage_b, blobs[r]);
         }); !st.ok()) {
+        recycle_recurrent_blob_set(std::move(blobs));
         return st;
     }
-    std::string key = kv::KvPrefixSnapshot::compute_prefix_key_hex(kv_fingerprint_, prefix_tokens);
     put_recurrent_prefix_cache(std::move(key), std::move(blobs));
     return core::Status::Ok();
 }
@@ -4310,10 +4384,17 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
         }
     }
 
-    // Determine exact block-aligned prefix snapshot target so future turns get O(1) prefix reuse
-    const uint32_t snap_target = req.use_prefix_cache
-                                     ? (((total_n - 1u) / kernels::kKvBlockSize) * kernels::kKvBlockSize)
-                                     : 0u;
+    // Unified prefix snapshot policy (shared with prefill_slice):
+    //   - Hybrid Mamba-2 (n_mamba_layers > 0): never split prompts into an extra (1..15)-token
+    //     forward pass or stall TTFT with synchronous host D2H copies; capture 0.06 ms async
+    //     in-VRAM checkpoints on natural 16-token boundaries and promote after [DONE].
+    const PrefillSliceSnapshotPolicy snap_policy = plan_prefill_slice_snapshot_policy(
+        req.use_prefix_cache,
+        total_n,
+        matched_tokens,
+        /*max_slice_tokens=*/0u,
+        n_mamba_layers_);
+    const uint32_t snap_target = snap_policy.snap_target;
 
     const bool use_pinned_tap_pool = evicted_for_prefill && !ranks_[0].prefill_tap_bufs_f16.empty();
     const uint32_t tap_tail_cap = want_taps
@@ -4395,6 +4476,15 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
         if (auto st = execute_cow_copies(alloc.cow_copies); !st.ok()) return st;
 
         const bool use_pinned_taps = do_tap_chunk && use_pinned_tap_pool;
+        const uint32_t prompt_snap =
+            (req.use_prefix_cache && n_mamba_layers_ > 0u && total_n >= kernels::kKvBlockSize)
+                ? ((total_n / kernels::kKvBlockSize) * kernels::kKvBlockSize)
+                : 0u;
+        const bool do_mid_rec_ckpt =
+            (prompt_snap > matched_tokens) && (cursor < prompt_snap) && (cursor + chunk > prompt_snap);
+        const uint32_t mid_rec_off  = do_mid_rec_ckpt ? (prompt_snap - cursor) : 0u;
+        const uint32_t mid_rec_slot = do_mid_rec_ckpt ? 0u : UINT32_MAX;
+
         if (auto st = execute_forward_batch(
                 req.seq_id,
                 rec_slot,
@@ -4414,8 +4504,20 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
                 /*forced_lm_rows=*/0u,
                 /*capture_header_taps=*/false,
                 /*use_prefill_pinned_taps=*/use_pinned_taps,
-                /*prefill_tap_row_offset=*/use_pinned_taps ? tap_pin_cursor : 0u); !st.ok()) {
+                /*prefill_tap_row_offset=*/use_pinned_taps ? tap_pin_cursor : 0u,
+                /*mid_rec_ckpt_offset=*/mid_rec_off,
+                /*mid_rec_ckpt_slot=*/mid_rec_slot); !st.ok()) {
             return st;
+        }
+
+        if (do_mid_rec_ckpt) {
+            for (uint32_t r = 0u; r < world_size(); ++r) {
+                (void)ranks_[r].rec_pool.mark_checkpoint_valid(rec_slot, mid_rec_slot);
+            }
+            auto& ring              = seq_ckpt_ring_[req.seq_id];
+            ring.slot_len[0]        = prompt_snap;
+            ring.prompt_slot_pinned = true;
+            ring.next_slot          = 1u;
         }
 
         cursor        += chunk;
@@ -4427,20 +4529,28 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
             }
         }
 
-        // Snapshot exact Attention KV + Mamba-2 state at snap_target:
-        //   - Cold/large prefills (n_new >= 512): export synchronously into host recurrent_prefix_cache_ immediately.
-        //   - Warm short-delta turns (n_new < 512): save async in-VRAM checkpoint (0.06 ms, ZERO host sync!)
-        //     and defer D2H export until promote_decoded_prefix() after [DONE] so warm TTFT has ZERO stall!
-        if (snap_target > matched_tokens && cursor == snap_target) {
-            if (n_new >= 512u || n_mamba_layers_ == 0u) {
+        // Record Attention KV + Mamba-2 state without stalling hybrid TTFT:
+        //   - Pure attention (sync_snapshot=true): insert block-aligned prefix into radix tree.
+        //   - Hybrid Mamba-2 (sync_snapshot=false): save async in-VRAM checkpoint (0.06 ms, ZERO host sync!)
+        //     on natural 16-token boundaries and defer host D2H export until promote_decoded_prefix() after [DONE].
+        if (snap_policy.sync_snapshot) {
+            if (snap_target > matched_tokens && cursor == snap_target) {
                 if (auto st = snapshot_recurrent_prefix(rec_slot, req.tokens.subspan(0u, snap_target)); !st.ok()) {
                     return st;
                 }
                 (void)prefix_tree_.insert_prefix(
                     req.tokens.subspan(0u, snap_target), kv_mgr_.full_block_table(req.seq_id));
                 seq_last_snap_len_[req.seq_id] = snap_target;
-            } else {
-                if (auto st = save_rec_checkpoint_all_ranks(req.seq_id, rec_slot, snap_target); !st.ok()) {
+            }
+        } else if (req.use_prefix_cache) {
+            const auto snap_it       = seq_last_snap_len_.find(req.seq_id);
+            const uint32_t last_snap = (snap_it != seq_last_snap_len_.end()) ? snap_it->second : 0u;
+            if (should_save_recurrent_block_checkpoint(
+                    n_mamba_layers_, req.use_prefix_cache, cursor,
+                    seq_ckpt_ring_[req.seq_id].max_len(), last_snap)) {
+                const bool is_prompt_end_snap = (prompt_snap > 0u && cursor == prompt_snap);
+                if (auto st = save_rec_checkpoint_all_ranks(
+                        req.seq_id, rec_slot, cursor, is_prompt_end_snap); !st.ok()) {
                     return st;
                 }
             }
@@ -4473,15 +4583,21 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
         }
     }
 
-    // If prompt length itself is block-aligned, also snapshot (or async-checkpoint on warm turns) full prompt
+    // If prompt length itself is block-aligned, record it without duplicating natural-boundary checkpoints
     if (req.use_prefix_cache && total_n >= kernels::kKvBlockSize && (total_n % kernels::kKvBlockSize) == 0u) {
-        if (n_new >= 512u || n_mamba_layers_ == 0u) {
+        if (snap_policy.sync_snapshot || n_mamba_layers_ == 0u) {
             if (snapshot_recurrent_prefix(rec_slot, req.tokens).ok()) {
                 (void)prefix_tree_.insert_prefix(req.tokens, kv_mgr_.full_block_table(req.seq_id));
                 seq_last_snap_len_[req.seq_id] = total_n;
             }
         } else {
-            (void)save_rec_checkpoint_all_ranks(req.seq_id, rec_slot, total_n);
+            const auto snap_it       = seq_last_snap_len_.find(req.seq_id);
+            const uint32_t last_snap = (snap_it != seq_last_snap_len_.end()) ? snap_it->second : 0u;
+            if (should_save_recurrent_block_checkpoint(
+                    n_mamba_layers_, req.use_prefix_cache, total_n,
+                    seq_ckpt_ring_[req.seq_id].max_len(), last_snap)) {
+                (void)save_rec_checkpoint_all_ranks(req.seq_id, rec_slot, total_n);
+            }
         }
     }
 
@@ -4516,21 +4632,22 @@ PrefillSliceSnapshotPolicy plan_prefill_slice_snapshot_policy(
     uint32_t matched_tokens,
     uint32_t max_slice_tokens,
     uint32_t n_mamba_layers) noexcept {
+    (void)max_slice_tokens;
     PrefillSliceSnapshotPolicy out{};
     if (!use_prefix_cache || total_n <= kernels::kKvBlockSize) {
         return out;
     }
-    const uint32_t n_new      = (total_n > matched_tokens) ? (total_n - matched_tokens) : 0u;
-    const uint32_t raw_target = ((total_n - 1u) / kernels::kKvBlockSize) * kernels::kKvBlockSize;
-    const uint32_t eff_target = (raw_target > matched_tokens) ? raw_target : 0u;
-    if (n_mamba_layers == 0u || n_new >= 512u) {
+    if (n_mamba_layers == 0u) {
+        const uint32_t raw_target = ((total_n - 1u) / kernels::kKvBlockSize) * kernels::kKvBlockSize;
+        const uint32_t eff_target = (raw_target > matched_tokens) ? raw_target : 0u;
         out.snap_target   = eff_target;
         out.sync_snapshot = true;
         return out;
     }
-    if (max_slice_tokens == 0u) {
-        out.snap_target = eff_target;
-    }
+    // Hybrid Mamba-2 models never split prompts into an extra (1..15)-token forward pass or
+    // stall TTFT with synchronous host D2H copies; async 0.06 ms in-VRAM checkpoints are taken
+    // on natural 16-token chunk/decode boundaries and promoted after [DONE] into recycled buffers.
+    out.snap_target   = 0u;
     out.sync_snapshot = false;
     return out;
 }
@@ -4659,14 +4776,32 @@ core::Result<PrefillSliceOutput> NemotronHMoeRunner::prefill_slice(const Prefill
         const auto& alloc = alloc_res.value();
         if (auto st = execute_cow_copies(alloc.cow_copies); !st.ok()) return st;
 
+        const uint32_t prompt_snap =
+            (req.use_prefix_cache && n_mamba_layers_ > 0u && total_n >= kernels::kKvBlockSize)
+                ? ((total_n / kernels::kKvBlockSize) * kernels::kKvBlockSize)
+                : 0u;
+        const bool do_mid_rec_ckpt =
+            (prompt_snap > initial_matched) && (cursor < prompt_snap) && (cursor + chunk > prompt_snap);
+        const uint32_t mid_rec_off  = do_mid_rec_ckpt ? (prompt_snap - cursor) : 0u;
+        const uint32_t mid_rec_slot = do_mid_rec_ckpt ? 0u : UINT32_MAX;
+
         if (auto st = execute_forward_batch(
                 req.seq_id, rec_slot, req.full_prompt_tokens.subspan(cursor, chunk),
                 alloc.start_pos, alloc.new_len, alloc.full_block_table, alloc.write_slots,
                 {}, {}, {}, {}, req.sampling, false, false,
                 is_final ? req.grammar_bitmask : std::span<const uint32_t>{},
                 is_final ? req.history_tokens : std::span<const int32_t>{},
-                1u, is_final); !st.ok()) {
+                1u, is_final, 0u, false, false, 0u, mid_rec_off, mid_rec_slot); !st.ok()) {
             return st;
+        }
+        if (do_mid_rec_ckpt) {
+            for (uint32_t r = 0u; r < world_size(); ++r) {
+                (void)ranks_[r].rec_pool.mark_checkpoint_valid(rec_slot, mid_rec_slot);
+            }
+            auto& ring              = seq_ckpt_ring_[req.seq_id];
+            ring.slot_len[0]        = prompt_snap;
+            ring.prompt_slot_pinned = true;
+            ring.next_slot          = 1u;
         }
         cursor        += chunk;
         prefilled_now += chunk;
@@ -4689,7 +4824,9 @@ core::Result<PrefillSliceOutput> NemotronHMoeRunner::prefill_slice(const Prefill
             if (should_save_recurrent_block_checkpoint(
                     n_mamba_layers_, req.use_prefix_cache, cursor,
                     seq_ckpt_ring_[req.seq_id].max_len(), last_snap)) {
-                if (auto st = save_rec_checkpoint_all_ranks(req.seq_id, rec_slot, cursor); !st.ok()) {
+                const bool is_prompt_end_snap = (prompt_snap > 0u && cursor == prompt_snap);
+                if (auto st = save_rec_checkpoint_all_ranks(
+                        req.seq_id, rec_slot, cursor, is_prompt_end_snap); !st.ok()) {
                     return st;
                 }
             }
@@ -5778,7 +5915,17 @@ core::Result<StepOutput> NemotronHMoeRunner::verify_tree_with_constraints_impl(
     }
 
     if (!defer_rec_commit) {
-        if (auto st = commit_rec_tail_and_checkpoint_all_ranks(seq_id, rec_slot, base_len, acc_slots_span); !st.ok()) {
+        uint32_t ckpt_valid_acc = acc;
+        if (spec_.eos_token_id >= 0) {
+            for (uint32_t i = 0u; i < acc; ++i) {
+                if (out.accepted_tokens[i] == spec_.eos_token_id) {
+                    ckpt_valid_acc = i + 1u;
+                    break;
+                }
+            }
+        }
+        if (auto st = commit_rec_tail_and_checkpoint_all_ranks(
+                seq_id, rec_slot, base_len, acc_slots_span, ckpt_valid_acc); !st.ok()) {
             return st;
         }
         for (uint32_t i = 0u; i < acc; ++i) {
@@ -6445,42 +6592,58 @@ void NemotronHMoeRunner::promote_decoded_prefix(uint32_t seq_id, uint32_t max_va
     const auto snap_it = seq_last_snap_len_.find(seq_id);
     const uint32_t last_snap = (snap_it != seq_last_snap_len_.end()) ? snap_it->second : 0u;
 
-    // Pick the largest block-aligned checkpoint in the 2-slot ring that does not exceed
-    // `max_valid_tokens` (excluding speculative overshoot past max_tokens / EOS / stop).
-    uint32_t ckpt_len  = 0u;
-    uint32_t ckpt_slot = 0u;
+    // Promote all distinct valid block-aligned checkpoints in ascending length order:
+    //   1. slot 0 (prefill prompt_end, preserving stripped-reasoning multi-turn hits)
+    //   2. slot 1 (decode checkpoint <= max_valid_tokens, kept overshoot-free via scheduler remaining-token clamp & EOS guard)
+    struct CkptCand {
+        uint32_t len  = 0u;
+        uint32_t slot = 0u;
+    };
+    auto is_valid_len = [&](uint32_t len) noexcept -> bool {
+        return len >= kernels::kKvBlockSize &&
+               (len % kernels::kKvBlockSize) == 0u &&
+               len > last_snap &&
+               (max_valid_tokens == 0u || len <= max_valid_tokens);
+    };
+    std::array<CkptCand, 2> cands{};
+    size_t n_cands = 0u;
     for (uint32_t s = 0u; s < 2u; ++s) {
         const uint32_t len = ring_it->second.slot_len[s];
-        if (len >= kernels::kKvBlockSize &&
-            (len % kernels::kKvBlockSize) == 0u &&
-            len > last_snap &&
-            (max_valid_tokens == 0u || len <= max_valid_tokens) &&
-            len > ckpt_len) {
-            ckpt_len  = len;
-            ckpt_slot = s;
+        if (is_valid_len(len)) {
+            cands[n_cands++] = CkptCand{len, s};
         }
     }
-    if (ckpt_len == 0u) {
+    if (n_cands == 0u) {
         return;
+    }
+    if (n_cands == 2u && cands[0].len > cands[1].len) {
+        std::swap(cands[0], cands[1]);
     }
     const auto rec_opt = find_rec_slot(seq_id);
     const auto tok_it  = seq_tokens_.find(seq_id);
-    if (!rec_opt.has_value() || tok_it == seq_tokens_.end() || tok_it->second.size() < ckpt_len) {
+    if (!rec_opt.has_value() || tok_it == seq_tokens_.end() || !kv_mgr_.has_seq(seq_id)) {
         return;
     }
-    if (!kv_mgr_.has_seq(seq_id) || kv_mgr_.seq_len(seq_id) < ckpt_len) {
-        return;
-    }
-    const uint32_t n_blks = ckpt_len / kernels::kKvBlockSize;
-    const auto bt = kv_mgr_.full_block_table(seq_id);
-    if (bt.size() < n_blks) {
-        return;
-    }
-    const std::span<const int32_t> pref_toks(tok_it->second.data(), ckpt_len);
-    const std::span<const int32_t> pref_blks(bt.data(), n_blks);
-    if (snapshot_recurrent_checkpoint(*rec_opt, ckpt_slot, pref_toks).ok()) {
-        (void)prefix_tree_.insert_prefix(pref_toks, pref_blks);
-        seq_last_snap_len_[seq_id] = ckpt_len;
+    const uint32_t cur_kv_len = kv_mgr_.seq_len(seq_id);
+    const auto bt             = kv_mgr_.full_block_table(seq_id);
+    uint32_t promoted_max     = last_snap;
+    for (size_t ci = 0u; ci < n_cands; ++ci) {
+        const uint32_t ckpt_len  = cands[ci].len;
+        const uint32_t ckpt_slot = cands[ci].slot;
+        if (ckpt_len <= promoted_max || tok_it->second.size() < ckpt_len || cur_kv_len < ckpt_len) {
+            continue;
+        }
+        const uint32_t n_blks = ckpt_len / kernels::kKvBlockSize;
+        if (bt.size() < n_blks) {
+            continue;
+        }
+        const std::span<const int32_t> pref_toks(tok_it->second.data(), ckpt_len);
+        const std::span<const int32_t> pref_blks(bt.data(), n_blks);
+        if (snapshot_recurrent_checkpoint(*rec_opt, ckpt_slot, pref_toks).ok()) {
+            (void)prefix_tree_.insert_prefix(pref_toks, pref_blks);
+            promoted_max               = ckpt_len;
+            seq_last_snap_len_[seq_id] = ckpt_len;
+        }
     }
 }
 
@@ -6496,6 +6659,9 @@ void NemotronHMoeRunner::clear_kv() noexcept {
     prefix_tree_.clear();
     kv_mgr_.reset_all();
     elastic_kv_ctrl_.reset_all();
+    for (auto& kv : recurrent_prefix_cache_) {
+        recycle_recurrent_blob_set(std::move(kv.second.rank_blobs));
+    }
     recurrent_prefix_cache_.clear();
     seq_tokens_.clear();
     seq_to_rec_slot_.clear();
@@ -6514,6 +6680,9 @@ void NemotronHMoeRunner::clear_kv() noexcept {
 
 void NemotronHMoeRunner::clear_prefix_cache() noexcept {
     prefix_tree_.clear();
+    for (auto& kv : recurrent_prefix_cache_) {
+        recycle_recurrent_blob_set(std::move(kv.second.rank_blobs));
+    }
     recurrent_prefix_cache_.clear();
 }
 

@@ -601,6 +601,43 @@ core::Status RecurrentStatePool::save_checkpoint_async(
     return save_checkpoint_impl(&stream, seq_id, slot_id);
 }
 
+core::Status RecurrentStatePool::save_layer_checkpoint_async(
+    const runtime::HipStream& stream,
+    uint32_t seq_id,
+    uint32_t slot_id,
+    uint32_t layer_idx) {
+    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::save_layer_checkpoint"); !st.ok()) {
+        return st;
+    }
+    if (slot_id >= cfg_.max_checkpoints_per_seq || layer_idx >= cfg_.n_layers) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "RecurrentStatePool::save_layer_checkpoint: slot_id or layer_idx out of range");
+    }
+    const uint64_t off = static_cast<uint64_t>(layer_idx) * layout_.layer_state_bytes;
+    return copy_bytes_internal(
+        &stream,
+        ckpt_seq_ptr(seq_id, slot_id) + off,
+        live_seq_ptr(seq_id) + off,
+        layout_.layer_state_bytes,
+        "RecurrentStatePool::save_layer_checkpoint");
+}
+
+core::Status RecurrentStatePool::mark_checkpoint_valid(
+    uint32_t seq_id,
+    uint32_t slot_id) {
+    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::mark_checkpoint_valid"); !st.ok()) {
+        return st;
+    }
+    if (slot_id >= cfg_.max_checkpoints_per_seq) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "RecurrentStatePool::mark_checkpoint_valid: slot_id out of range");
+    }
+    ckpt_valid_[static_cast<size_t>(seq_id) * cfg_.max_checkpoints_per_seq + slot_id] = 1u;
+    return core::Status::Ok();
+}
+
 core::Status RecurrentStatePool::rollback_to_impl(
     const runtime::HipStream* stream,
     uint32_t seq_id,
@@ -907,17 +944,20 @@ uint64_t RecurrentStatePool::serialized_seq_state_bytes() const noexcept {
     return valid() ? (kValrecHeaderBytes + layout_.seq_state_bytes) : 0u;
 }
 
-core::Result<std::vector<uint8_t>> RecurrentStatePool::export_raw_ptr_impl(
+core::Status RecurrentStatePool::export_raw_ptr_into_impl(
     const runtime::HipStream* stream,
     const uint8_t* src_ptr,
     void* pinned_stage,
     uint64_t pinned_stage_bytes,
-    std::string_view op) const {
+    std::string_view op,
+    std::vector<uint8_t>& out) const {
     const size_t nbytes = static_cast<size_t>(layout_.seq_state_bytes);
-    std::vector<uint8_t> raw(nbytes);
+    if (out.size() != nbytes) {
+        out.resize(nbytes);
+    }
     if (!gpu_backed_) {
-        std::memcpy(raw.data(), src_ptr, nbytes);
-        return raw;
+        std::memcpy(out.data(), src_ptr, nbytes);
+        return core::Status::Ok();
     }
 #if defined(VALINOR_HAS_HIP) && VALINOR_HAS_HIP
     const int dev = (stream != nullptr && stream->valid()) ? stream->device_id() : device_id_;
@@ -926,7 +966,7 @@ core::Result<std::vector<uint8_t>> RecurrentStatePool::export_raw_ptr_impl(
         return guard.status();
     }
     const bool use_pinned = (pinned_stage != nullptr && pinned_stage_bytes >= layout_.seq_state_bytes);
-    void*      dst_dma    = use_pinned ? pinned_stage : static_cast<void*>(raw.data());
+    void*      dst_dma    = use_pinned ? pinned_stage : static_cast<void*>(out.data());
     if (stream != nullptr && stream->valid()) {
         hipError_t err = hipMemcpyAsync(
             dst_dma, src_ptr, nbytes, hipMemcpyDeviceToHost, stream->native_handle());
@@ -943,9 +983,9 @@ core::Result<std::vector<uint8_t>> RecurrentStatePool::export_raw_ptr_impl(
         }
     }
     if (use_pinned) {
-        std::memcpy(raw.data(), pinned_stage, nbytes);
+        std::memcpy(out.data(), pinned_stage, nbytes);
     }
-    return raw;
+    return core::Status::Ok();
 #else
     (void)stream;
     (void)src_ptr;
@@ -954,6 +994,21 @@ core::Result<std::vector<uint8_t>> RecurrentStatePool::export_raw_ptr_impl(
     (void)op;
     return core::Status::Error(core::ErrorCode::UnsupportedHardware, "export_seq_state_raw GPU requires HIP");
 #endif
+}
+
+core::Result<std::vector<uint8_t>> RecurrentStatePool::export_raw_ptr_impl(
+    const runtime::HipStream* stream,
+    const uint8_t* src_ptr,
+    void* pinned_stage,
+    uint64_t pinned_stage_bytes,
+    std::string_view op) const {
+    std::vector<uint8_t> raw;
+    if (auto st = export_raw_ptr_into_impl(
+            stream, src_ptr, pinned_stage, pinned_stage_bytes, op, raw);
+        !st.ok()) {
+        return st;
+    }
+    return raw;
 }
 
 core::Status RecurrentStatePool::import_raw_ptr_impl(
@@ -1046,6 +1101,78 @@ core::Result<std::vector<uint8_t>> RecurrentStatePool::export_checkpoint_raw(
     return export_raw_ptr_impl(
         &stream, ckpt_seq_ptr(seq_id, slot_id), pinned_stage, pinned_stage_bytes,
         "RecurrentStatePool::export_checkpoint_raw");
+}
+
+core::Status RecurrentStatePool::export_seq_state_raw_into(
+    const runtime::HipStream& stream,
+    uint32_t seq_id,
+    void* pinned_stage,
+    uint64_t pinned_stage_bytes,
+    std::vector<uint8_t>& out) const {
+    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::export_seq_state_raw_into"); !st.ok()) {
+        return st;
+    }
+    return export_raw_ptr_into_impl(
+        &stream, live_seq_ptr(seq_id), pinned_stage, pinned_stage_bytes,
+        "RecurrentStatePool::export_seq_state_raw_into", out);
+}
+
+core::Status RecurrentStatePool::export_checkpoint_raw_into(
+    const runtime::HipStream& stream,
+    uint32_t seq_id,
+    uint32_t slot_id,
+    void* pinned_stage,
+    uint64_t pinned_stage_bytes,
+    std::vector<uint8_t>& out) const {
+    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::export_checkpoint_raw_into"); !st.ok()) {
+        return st;
+    }
+    if (slot_id >= cfg_.max_checkpoints_per_seq) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "RecurrentStatePool::export_checkpoint_raw_into: slot_id out of range");
+    }
+    if (ckpt_valid_[static_cast<size_t>(seq_id) * cfg_.max_checkpoints_per_seq + slot_id] == 0u) {
+        return core::Status::Error(
+            core::ErrorCode::NotFound,
+            "RecurrentStatePool::export_checkpoint_raw_into: checkpoint slot has not been saved");
+    }
+    return export_raw_ptr_into_impl(
+        &stream, ckpt_seq_ptr(seq_id, slot_id), pinned_stage, pinned_stage_bytes,
+        "RecurrentStatePool::export_checkpoint_raw_into", out);
+}
+
+core::Status RecurrentStatePool::export_seq_state_raw_into(
+    uint32_t seq_id,
+    std::vector<uint8_t>& out) const {
+    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::export_seq_state_raw_into"); !st.ok()) {
+        return st;
+    }
+    return export_raw_ptr_into_impl(
+        bound_stream_, live_seq_ptr(seq_id), nullptr, 0u,
+        "RecurrentStatePool::export_seq_state_raw_into", out);
+}
+
+core::Status RecurrentStatePool::export_checkpoint_raw_into(
+    uint32_t seq_id,
+    uint32_t slot_id,
+    std::vector<uint8_t>& out) const {
+    if (auto st = validate_active_seq(seq_id, "RecurrentStatePool::export_checkpoint_raw_into"); !st.ok()) {
+        return st;
+    }
+    if (slot_id >= cfg_.max_checkpoints_per_seq) {
+        return core::Status::Error(
+            core::ErrorCode::InvalidArgument,
+            "RecurrentStatePool::export_checkpoint_raw_into: slot_id out of range");
+    }
+    if (ckpt_valid_[static_cast<size_t>(seq_id) * cfg_.max_checkpoints_per_seq + slot_id] == 0u) {
+        return core::Status::Error(
+            core::ErrorCode::NotFound,
+            "RecurrentStatePool::export_checkpoint_raw_into: checkpoint slot has not been saved");
+    }
+    return export_raw_ptr_into_impl(
+        bound_stream_, ckpt_seq_ptr(seq_id, slot_id), nullptr, 0u,
+        "RecurrentStatePool::export_checkpoint_raw_into", out);
 }
 
 core::Status RecurrentStatePool::import_seq_state_raw(
@@ -1586,51 +1713,60 @@ core::Status RecurrentBlock::forward_local(
     }
 
     // 2. Mamba-2 selective state-space core (Step / DFS Tree vs Chunked SSD Prefill)
+    //    Supports zero-extra-GEMM in-layer recurrent checkpointing when 0 < mid_checkpoint_tokens < T.
     {
         const uint64_t state_rw_bytes = 2ull * (cfg_.mamba.conv_state_bytes() + cfg_.mamba.ssm_state_bytes());
         bench::RooflineProfiler::ScopedGpuPhase prof(in.profiler, stream, bench::Phase::Attention, state_rw_bytes);
 
-        const bool use_step =
-            (!in.force_ssd_prefill && in.T <= kernels::kMamba2MaxSpecNodes) ||
-            (in.tree_parents_dev != nullptr) ||
-            !in.update_state ||
-            in.record_spec_tail;
+        auto run_mamba_segment = [&](uint32_t row_off, uint32_t seg_t, bool allow_spec_tail) -> core::Status {
+            const bool use_step =
+                (!in.force_ssd_prefill && seg_t <= kernels::kMamba2MaxSpecNodes) ||
+                (in.tree_parents_dev != nullptr) ||
+                !in.update_state ||
+                (allow_spec_tail && in.record_spec_tail);
 
-        if (use_step) {
-            kernels::Mamba2StepParams sp{};
-            sp.cfg                = cfg_.mamba;
-            sp.proj_f16           = scratch.proj_f16;
-            sp.conv_w_f32         = weights_.conv_w_f32;
-            sp.conv_bias_f32      = weights_.conv_bias_f32;
-            sp.A_f32              = weights_.A_f32;
-            sp.D_f32              = weights_.D_f32;
-            sp.dt_bias_f32        = weights_.dt_bias_f32;
-            sp.norm_w_f32         = weights_.norm_w_f32;
-            sp.conv_state_f32     = conv_state;
-            sp.ssm_state_f32      = ssm_state;
-            sp.y_norm_f16         = scratch.y_norm_f16;
-            sp.scratch            = scratch.mamba_scratch;
-            sp.scratch_bytes      = scratch.mamba_bytes;
-            sp.T                  = in.T;
-            sp.tree_parents_dev   = in.tree_parents_dev;
-            sp.update_state       = in.update_state;
-            sp.spec_tail_conv_f16 = tail_conv_f16;
-            sp.spec_tail_dt_f16   = tail_dt_f16;
+            auto* proj_seg = static_cast<uint16_t*>(scratch.proj_f16) +
+                             static_cast<size_t>(row_off) * cfg_.mamba.proj_dim();
+            auto* y_seg = static_cast<uint16_t*>(scratch.y_norm_f16) +
+                          static_cast<size_t>(row_off) * cfg_.mamba.d_inner();
 
-            if (auto st = kernels::launch_mamba2_decode_step(stream, sp); !st.ok()) {
-                return st;
-            }
-            if (in.record_spec_tail && in.state_pool != nullptr) {
-                if (auto st = in.state_pool->mark_spec_tail_recorded(
-                        in.seq_id, cfg_.recurrent_layer_idx, in.T);
-                    !st.ok()) {
+            if (use_step) {
+                kernels::Mamba2StepParams sp{};
+                sp.cfg                = cfg_.mamba;
+                sp.proj_f16           = proj_seg;
+                sp.conv_w_f32         = weights_.conv_w_f32;
+                sp.conv_bias_f32      = weights_.conv_bias_f32;
+                sp.A_f32              = weights_.A_f32;
+                sp.D_f32              = weights_.D_f32;
+                sp.dt_bias_f32        = weights_.dt_bias_f32;
+                sp.norm_w_f32         = weights_.norm_w_f32;
+                sp.conv_state_f32     = conv_state;
+                sp.ssm_state_f32      = ssm_state;
+                sp.y_norm_f16         = y_seg;
+                sp.scratch            = scratch.mamba_scratch;
+                sp.scratch_bytes      = scratch.mamba_bytes;
+                sp.T                  = seg_t;
+                sp.tree_parents_dev   = in.tree_parents_dev;
+                sp.update_state       = in.update_state;
+                sp.spec_tail_conv_f16 = allow_spec_tail ? tail_conv_f16 : nullptr;
+                sp.spec_tail_dt_f16   = allow_spec_tail ? tail_dt_f16 : nullptr;
+
+                if (auto st = kernels::launch_mamba2_decode_step(stream, sp); !st.ok()) {
                     return st;
                 }
+                if (allow_spec_tail && in.record_spec_tail && in.state_pool != nullptr) {
+                    if (auto st = in.state_pool->mark_spec_tail_recorded(
+                            in.seq_id, cfg_.recurrent_layer_idx, seg_t);
+                        !st.ok()) {
+                        return st;
+                    }
+                }
+                return core::Status::Ok();
             }
-        } else {
+
             kernels::Mamba2PrefillParams pp{};
             pp.cfg             = cfg_.mamba;
-            pp.proj_f16        = scratch.proj_f16;
+            pp.proj_f16        = proj_seg;
             pp.conv_w_f32      = weights_.conv_w_f32;
             pp.conv_bias_f32   = weights_.conv_bias_f32;
             pp.A_f32           = weights_.A_f32;
@@ -1639,13 +1775,40 @@ core::Status RecurrentBlock::forward_local(
             pp.norm_w_f32      = weights_.norm_w_f32;
             pp.conv_state_f32  = conv_state;
             pp.ssm_state_f32   = ssm_state;
-            pp.y_norm_f16      = scratch.y_norm_f16;
+            pp.y_norm_f16      = y_seg;
             pp.scratch         = scratch.mamba_scratch;
             pp.scratch_bytes   = scratch.mamba_bytes;
-            pp.T               = in.T;
+            pp.T               = seg_t;
             pp.max_slab_chunks = in.max_slab_chunks;
 
-            if (auto st = kernels::launch_mamba2_prefill_ssd(stream, pp); !st.ok()) {
+            return kernels::launch_mamba2_prefill_ssd(stream, pp);
+        };
+
+        const bool do_mid_ckpt =
+            (in.mid_checkpoint_tokens > 0u) &&
+            (in.mid_checkpoint_tokens < in.T) &&
+            (in.state_pool != nullptr) &&
+            (in.mid_checkpoint_slot != UINT32_MAX) &&
+            in.update_state &&
+            (in.tree_parents_dev == nullptr) &&
+            !in.record_spec_tail;
+
+        if (do_mid_ckpt) {
+            if (auto st = run_mamba_segment(0u, in.mid_checkpoint_tokens, false); !st.ok()) {
+                return st;
+            }
+            if (auto st = in.state_pool->save_layer_checkpoint_async(
+                    stream, in.seq_id, in.mid_checkpoint_slot, cfg_.recurrent_layer_idx);
+                !st.ok()) {
+                return st;
+            }
+            if (auto st = run_mamba_segment(
+                    in.mid_checkpoint_tokens, in.T - in.mid_checkpoint_tokens, false);
+                !st.ok()) {
+                return st;
+            }
+        } else {
+            if (auto st = run_mamba_segment(0u, in.T, true); !st.ok()) {
                 return st;
             }
         }

@@ -1510,74 +1510,43 @@ TEST_CASE("M2 Lane B Zone-1: Cascade-3 eviction action planner, repeat_last_n wi
     CHECK(should_save_recurrent_block_checkpoint(23u, true, 48u, 32u, 16u));
 }
 
-TEST_CASE("M2 Lane E3 Zone-1: plan_prefill_slice_snapshot_policy interleaved snapshot guard") {
+TEST_CASE("M2 Lane E3 Zone-1: plan_prefill_slice_snapshot_policy unified zero-split hybrid snapshot policy") {
     using namespace valinor::engine::models;
 
-    // 1. Bounded interleaved short prompt (total_n=124, matched=0, max_slice=64, mamba=23):
-    //    must NOT split slice at snap_target or run sync both-rank D2H snapshot!
-    {
-        const auto p = plan_prefill_slice_snapshot_policy(true, 124u, 0u, 64u, 23u);
-        CHECK(p.snap_target == 0u);
-        CHECK_FALSE(p.sync_snapshot);
-    }
+    // 1. Hybrid Mamba-2 (n_mamba_layers > 0): never splits prompts at snap_target or stalls TTFT
+    //    with sync host D2H copies across short, continuation, bounded, or unbounded cold prompts.
+    for (uint32_t max_slice : {0u, 64u, 256u}) {
+        const auto short_p = plan_prefill_slice_snapshot_policy(true, 124u, 0u, max_slice, 23u);
+        CHECK(short_p.snap_target == 0u);
+        CHECK_FALSE(short_p.sync_snapshot);
 
-    // 2. Bounded interleaved short continuation delta on a long prompt
-    //    (total_n=4096, matched=3968, max_slice=64, mamba=23 -> n_new=128 < 512):
-    //    must NOT split slice or stall decode with sync D2H snapshot!
-    {
-        const auto p = plan_prefill_slice_snapshot_policy(true, 4096u, 3968u, 64u, 23u);
-        CHECK(p.snap_target == 0u);
-        CHECK_FALSE(p.sync_snapshot);
-    }
+        const auto cont_p = plan_prefill_slice_snapshot_policy(true, 4096u, 3968u, max_slice, 23u);
+        CHECK(cont_p.snap_target == 0u);
+        CHECK_FALSE(cont_p.sync_snapshot);
 
-    // 3. Bounded interleaved long cold prompt (total_n=2048, matched=0, max_slice=64, mamba=23):
-    //    n_new=2048 >= 512 preserves full prefix caching via sync snapshot at 2032.
-    {
-        const auto p = plan_prefill_slice_snapshot_policy(true, 2048u, 0u, 64u, 23u);
-        CHECK(p.snap_target == 2032u);
-        CHECK(p.sync_snapshot);
-    }
+        const auto long_p = plan_prefill_slice_snapshot_policy(true, 2048u, 0u, max_slice, 23u);
+        CHECK(long_p.snap_target == 0u);
+        CHECK_FALSE(long_p.sync_snapshot);
 
-    // 4. Exact 511 vs 512 token threshold on bounded Mamba-2 slice (mirrors prefill() invariant)
-    {
-        const auto below = plan_prefill_slice_snapshot_policy(true, 511u, 0u, 64u, 23u);
-        CHECK(below.snap_target == 0u);
-        CHECK_FALSE(below.sync_snapshot);
-
-        const auto at = plan_prefill_slice_snapshot_policy(true, 512u, 0u, 64u, 23u);
-        CHECK(at.snap_target == 496u);
-        CHECK(at.sync_snapshot);
-    }
-
-    // 5. Unbounded short Mamba-2 slice (max_slice=0, n_new < 512):
-    //    aligns to snap_target like prefill() while keeping async VRAM checkpoint (sync_snapshot=false)
-    {
-        const auto unbounded = plan_prefill_slice_snapshot_policy(true, 124u, 0u, 0u, 23u);
-        CHECK(unbounded.snap_target == 112u);
-        CHECK_FALSE(unbounded.sync_snapshot);
-    }
-
-    // 6. Attention-only model (n_mamba_layers=0, total_n=124): zero recurrent D2H cost -> sync_snapshot=true
-    {
-        const auto attn_only = plan_prefill_slice_snapshot_policy(true, 124u, 0u, 64u, 0u);
-        CHECK(attn_only.snap_target == 112u);
-        CHECK(attn_only.sync_snapshot);
-    }
-
-    // 7. Prefix already matched up to or past raw snap_target (eff_target == 0) & matched >= total_n clamp
-    {
-        const auto already_snapped = plan_prefill_slice_snapshot_policy(true, 124u, 112u, 64u, 0u);
-        CHECK(already_snapped.snap_target == 0u);
-        CHECK(already_snapped.sync_snapshot);
-
-        const auto clamped = plan_prefill_slice_snapshot_policy(true, 124u, 256u, 0u, 23u);
+        const auto clamped = plan_prefill_slice_snapshot_policy(true, 124u, 256u, max_slice, 23u);
         CHECK(clamped.snap_target == 0u);
         CHECK_FALSE(clamped.sync_snapshot);
     }
 
-    // 8. Prefix cache disabled and tiny prompts (total_n <= kKvBlockSize)
+    // 2. Attention-only model (n_mamba_layers == 0): zero recurrent D2H cost -> sync_snapshot=true
     {
-        const auto disabled = plan_prefill_slice_snapshot_policy(false, 2048u, 0u, 64u, 23u);
+        const auto attn_only = plan_prefill_slice_snapshot_policy(true, 124u, 0u, 64u, 0u);
+        CHECK(attn_only.snap_target == 112u);
+        CHECK(attn_only.sync_snapshot);
+
+        const auto already_snapped = plan_prefill_slice_snapshot_policy(true, 124u, 112u, 64u, 0u);
+        CHECK(already_snapped.snap_target == 0u);
+        CHECK(already_snapped.sync_snapshot);
+    }
+
+    // 3. Prefix cache disabled and tiny prompts (total_n <= kKvBlockSize)
+    {
+        const auto disabled = plan_prefill_slice_snapshot_policy(false, 2048u, 0u, 64u, 0u);
         CHECK(disabled.snap_target == 0u);
         CHECK_FALSE(disabled.sync_snapshot);
 
@@ -1589,4 +1558,82 @@ TEST_CASE("M2 Lane E3 Zone-1: plan_prefill_slice_snapshot_policy interleaved sna
         CHECK(tiny_12.snap_target == 0u);
         CHECK_FALSE(tiny_12.sync_snapshot);
     }
+}
+
+TEST_CASE("M2 Zone-1: RecurrentStatePool export_*_raw_into reuses pre-sized host buffer without realloc") {
+    using namespace valinor::engine::blocks;
+    using namespace valinor::engine::kernels;
+
+    RecurrentStatePoolConfig cfg{};
+    cfg.mamba                   = make_tiny_cfg();
+    cfg.n_layers                = 2u;
+    cfg.max_seqs                = 2u;
+    cfg.max_checkpoints_per_seq = 2u;
+    cfg.max_spec_nodes          = 16u;
+    cfg.enable_spec_tail        = true;
+
+    auto pool_r = RecurrentStatePool::create_cpu(cfg);
+    REQUIRE(pool_r.ok());
+    auto& pool = pool_r.value();
+    auto a0 = pool.allocate_seq();
+    REQUIRE(a0.ok());
+    REQUIRE(a0.value() == 0u);
+
+    valinor::engine::runtime::HipStream dummy_stream{};
+    float* s0 = pool.layer_ssm_state(0u, 0u);
+    REQUIRE(s0 != nullptr);
+    s0[0] = 3.25f;
+    s0[1] = -1.50f;
+    REQUIRE(pool.save_checkpoint_async(dummy_stream, 0u, 0u).ok());
+
+    // First export into empty vector sizes it once.
+    std::vector<uint8_t> reused;
+    REQUIRE(pool.export_seq_state_raw_into(0u, reused).ok());
+    CHECK(reused.size() == static_cast<size_t>(pool.layout().seq_state_bytes));
+    const uint8_t* ptr_after_first = reused.data();
+
+    // Mutate state and export checkpoint into the exact same pre-sized buffer -> zero reallocation.
+    s0[0] = 99.0f;
+    REQUIRE(pool.export_checkpoint_raw_into(0u, 0u, reused).ok());
+    CHECK(reused.data() == ptr_after_first);
+
+    auto expected_ckpt = pool.export_checkpoint_raw(0u, 0u);
+    REQUIRE(expected_ckpt.ok());
+    CHECK(reused == expected_ckpt.value());
+
+    // Error paths: inactive seq, out-of-range checkpoint slot, and unsaved checkpoint slot (both overloads).
+    CHECK_FALSE(pool.export_seq_state_raw_into(1u, reused).ok());
+    CHECK_FALSE(pool.export_checkpoint_raw_into(1u, 0u, reused).ok());
+    CHECK_FALSE(pool.export_checkpoint_raw_into(0u, 2u, reused).ok());
+    CHECK_FALSE(pool.export_checkpoint_raw_into(0u, 1u, reused).ok());
+    CHECK_FALSE(pool.export_seq_state_raw_into(dummy_stream, 1u, nullptr, 0u, reused).ok());
+    CHECK_FALSE(pool.export_checkpoint_raw_into(dummy_stream, 1u, 0u, nullptr, 0u, reused).ok());
+    CHECK_FALSE(pool.export_checkpoint_raw_into(dummy_stream, 0u, 2u, nullptr, 0u, reused).ok());
+    CHECK_FALSE(pool.export_checkpoint_raw_into(dummy_stream, 0u, 1u, nullptr, 0u, reused).ok());
+    REQUIRE(pool.export_seq_state_raw_into(dummy_stream, 0u, nullptr, 0u, reused).ok());
+    CHECK(reused.data() == ptr_after_first);
+    REQUIRE(pool.export_checkpoint_raw_into(dummy_stream, 0u, 0u, nullptr, 0u, reused).ok());
+    CHECK(reused.data() == ptr_after_first);
+    CHECK(reused == expected_ckpt.value());
+
+    // Per-layer incremental checkpoint save + mark_checkpoint_valid (in-layer mid-prefill path)
+    float* s1 = pool.layer_ssm_state(0u, 1u);
+    REQUIRE(s1 != nullptr);
+    s0[0] = 7.5f;
+    s1[0] = -4.25f;
+    CHECK_FALSE(pool.save_layer_checkpoint_async(dummy_stream, 1u, 1u, 0u).ok());
+    CHECK_FALSE(pool.save_layer_checkpoint_async(dummy_stream, 0u, 2u, 0u).ok());
+    CHECK_FALSE(pool.save_layer_checkpoint_async(dummy_stream, 0u, 1u, 2u).ok());
+    CHECK_FALSE(pool.mark_checkpoint_valid(1u, 1u).ok());
+    CHECK_FALSE(pool.mark_checkpoint_valid(0u, 2u).ok());
+    REQUIRE(pool.save_layer_checkpoint_async(dummy_stream, 0u, 1u, 0u).ok());
+    REQUIRE(pool.save_layer_checkpoint_async(dummy_stream, 0u, 1u, 1u).ok());
+    REQUIRE(pool.mark_checkpoint_valid(0u, 1u).ok());
+    CHECK(pool.has_checkpoint(0u, 1u));
+    auto live_now = pool.export_seq_state_raw(0u);
+    REQUIRE(live_now.ok());
+    s0[0] = 123.0f;
+    s1[0] = -123.0f;
+    REQUIRE(pool.export_checkpoint_raw_into(0u, 1u, reused).ok());
+    CHECK(reused == live_now.value());
 }

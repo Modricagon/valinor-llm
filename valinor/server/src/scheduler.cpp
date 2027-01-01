@@ -3166,6 +3166,7 @@ void ServerScheduler::step_decode_slots(
             (drafter_ != nullptr) &&
             !slot.use_cpu_fallback &&
             (effective_draft_n_max > 0u) &&
+            (slot.generated_tokens + 1u < slot.effective_max_tokens) &&
             (drafter_owner_seq_id_ == slot.seq_id) &&
             (max_ctx_limit == 0u || slot.seq_len_current + engine::DraftTree::kMaxNodes <= max_ctx_limit);
 
@@ -3211,14 +3212,15 @@ void ServerScheduler::step_decode_slots(
                 }
             }
 
+            const uint32_t remaining_toks = slot.effective_max_tokens - slot.generated_tokens;
             const uint32_t target_nodes = std::clamp<uint32_t>(
-                effective_draft_n_max, 1u, engine::DraftTree::kMaxNodes);
+                std::min(effective_draft_n_max, remaining_toks), 1u, engine::DraftTree::kMaxNodes);
             if (target_nodes != last_applied_tree_n_) {
                 engine::TreeConfig tcfg{};
                 tcfg.alpha     = rc.tree_alpha;
                 tcfg.min_p     = rc.tree_min_p;
                 tcfg.max_nodes = target_nodes;
-                tcfg.pad_to    = (target_nodes <= 7u) ? 8u : engine::DraftTree::kMaxNodes;
+                tcfg.pad_to    = (effective_draft_n_max <= 7u) ? 8u : engine::DraftTree::kMaxNodes;
                 populate_tree_eog_exclusions(tcfg);
                 runner_->set_tree_config(tcfg);
                 last_applied_tree_n_ = target_nodes;

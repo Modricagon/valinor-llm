@@ -163,6 +163,14 @@ public:
         const runtime::HipStream& stream,
         uint32_t seq_id,
         uint32_t slot_id);
+    [[nodiscard]] core::Status save_layer_checkpoint_async(
+        const runtime::HipStream& stream,
+        uint32_t seq_id,
+        uint32_t slot_id,
+        uint32_t layer_idx);
+    [[nodiscard]] core::Status mark_checkpoint_valid(
+        uint32_t seq_id,
+        uint32_t slot_id);
     [[nodiscard]] core::Status rollback_to_async(
         const runtime::HipStream& stream,
         uint32_t seq_id,
@@ -209,6 +217,26 @@ public:
         uint32_t slot_id,
         void* pinned_stage = nullptr,
         uint64_t pinned_stage_bytes = 0u) const;
+    [[nodiscard]] core::Status export_seq_state_raw_into(
+        const runtime::HipStream& stream,
+        uint32_t seq_id,
+        void* pinned_stage,
+        uint64_t pinned_stage_bytes,
+        std::vector<uint8_t>& out) const;
+    [[nodiscard]] core::Status export_checkpoint_raw_into(
+        const runtime::HipStream& stream,
+        uint32_t seq_id,
+        uint32_t slot_id,
+        void* pinned_stage,
+        uint64_t pinned_stage_bytes,
+        std::vector<uint8_t>& out) const;
+    [[nodiscard]] core::Status export_seq_state_raw_into(
+        uint32_t seq_id,
+        std::vector<uint8_t>& out) const;
+    [[nodiscard]] core::Status export_checkpoint_raw_into(
+        uint32_t seq_id,
+        uint32_t slot_id,
+        std::vector<uint8_t>& out) const;
     [[nodiscard]] core::Status import_seq_state_raw(
         const runtime::HipStream& stream,
         uint32_t seq_id,
@@ -262,6 +290,13 @@ private:
         void* scratch_override = nullptr,
         size_t scratch_override_bytes = 0u,
         bool clear_spec_tail = true);
+    [[nodiscard]] core::Status export_raw_ptr_into_impl(
+        const runtime::HipStream* stream,
+        const uint8_t* src_ptr,
+        void* pinned_stage,
+        uint64_t pinned_stage_bytes,
+        std::string_view op,
+        std::vector<uint8_t>& out) const;
     [[nodiscard]] core::Result<std::vector<uint8_t>> export_raw_ptr_impl(
         const runtime::HipStream* stream,
         const uint8_t* src_ptr,
@@ -381,6 +416,8 @@ struct RecurrentForwardInputs {
     const kernels::GemmPeerPushQ8*  peer_push_q8     = nullptr; // Optional fused W_out BAR1 Q8 push
     const uint8_t*                  x_fp8_prequant   = nullptr; // Optional pre-quantized [T, d_model] OCP FP8
     const float*                    sx_tok_prequant  = nullptr; // Optional [T] FP8 per-token scale
+    uint32_t                        mid_checkpoint_tokens = 0u; // If 0 < K < T: save layer state into mid_checkpoint_slot after token K
+    uint32_t                        mid_checkpoint_slot   = UINT32_MAX;
 };
 
 struct RecurrentBatchedForwardInputs {
