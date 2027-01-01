@@ -113,6 +113,7 @@ struct CpuServerStartOptions {
     bool                                     dev_reconfigure_enabled  = false;
     bool                                     enable_webui             = true;
     uint32_t                                 num_slots                = 1u;
+    uint32_t                                 max_ctx                  = 2048u;
     uint32_t                                 decode_deadline_ms       = 0u;
     uint32_t                                 interleave_prefill_chunk = 256u;
     uint32_t                                 idle_unload_sec          = 0u;
@@ -161,7 +162,7 @@ std::unique_ptr<CpuTestServer> start_cpu_server_opts(
         const uint32_t vocab_sz = static_cast<uint32_t>(tok.vocab_size());
         const int32_t  eos_id   = tok.eos_token_id();
 
-        runner = std::make_unique<MockModelRunner>(vocab_sz, 2048u, eos_id);
+        runner = std::make_unique<MockModelRunner>(vocab_sz, opts.max_ctx, eos_id);
         if (opts.hidden_size_override > 0u) {
             runner->set_hidden_size(opts.hidden_size_override);
         }
@@ -9100,7 +9101,7 @@ TEST_CASE("WP2.2F: GenericThink reasoning_effort budget mapping & active </think
 }
 
 TEST_CASE("WP2.2G: Scheduler GenericThink effort levels, multi-turn whitespace trim & api_key_name JSON") {
-    // 1. All GenericThink reasoning_effort budget mappings (none, low, medium, high, implicit >=4096)
+    // 1. All GenericThink reasoning_effort budget mappings (none, low, medium, high) and uncapped default >=4096
     {
         CpuServerStartOptions opts{};
         opts.attach_drafter = true;
@@ -9134,7 +9135,7 @@ TEST_CASE("WP2.2G: Scheduler GenericThink effort levels, multi-turn whitespace t
             CHECK(r->status == 200);
         }
 
-        // Large max_tokens >= 4096 without explicit reasoning_effort also resolves budget cleanly
+        // Large max_tokens >= 4096 without explicit reasoning_effort stays uncapped (no silent budget)
         {
             const auto tail = encode_script("a</think>done<|end_of_text|>");
             srv->runner_raw->set_scripted_tokens(tail);
@@ -10559,5 +10560,181 @@ TEST_CASE("M2 Audit E4: ServerScheduler logs health-guard WARN/INFO on throttle 
         CHECK(rn->status == 200);
         CHECK(count_matching(cap.lines(), "[valinor-server] INFO [health-guard]") == 1u);
         CHECK(count_matching(cap.lines(), "critical -> normal") == 1u);
+    }
+}
+
+TEST_CASE("M2 Audit M3: Cascade-3 GenericThink stays uncapped by default and enforces explicit effort/budget caps") {
+    CpuServerStartOptions opts{};
+    opts.max_ctx                 = 8192u;
+    opts.dev_reconfigure_enabled = true;
+    // Cascade-3-style GenericThink template: supports enable_thinking & <think>, NOT reasoning_effort
+    opts.chat_template_source =
+        "{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{%- endfor %}"
+        "{%- if add_generation_prompt %}assistant:\n<think>{%- endif %}";
+    auto srv = start_cpu_server_opts("m2_m3_cascade3_uncapped_thinking", opts);
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    const auto think_tok = encode_script("x");
+    REQUIRE(think_tok.size() == 1u);
+    const auto close_toks = encode_script("</think>\n");
+    REQUIRE(!close_toks.empty());
+
+    // 1a. max_tokens omitted (resolves to max_allowed_gen > 4096) with NO explicit reasoning_effort
+    //     or reasoning_budget MUST remain uncapped (effective_reasoning_budget == -1) and NOT inject
+    //     </think> at 2048 tokens!
+    {
+        std::vector<int32_t> s;
+        s.reserve(2250u);
+        for (int i = 0; i < 2200; ++i) {
+            s.push_back(think_tok.front());
+        }
+        const auto tail = encode_script("</think>uncapped omitted<|end_of_text|>");
+        s.insert(s.end(), tail.begin(), tail.end());
+        srv->runner_raw->set_scripted_tokens(s);
+
+        const nlohmann::json req{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Deep reasoning omitted max"}}})},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        REQUIRE(res != nullptr);
+        REQUIRE(res->status == 200);
+        const auto body = nlohmann::json::parse(res->body);
+        const std::string reasoning = body["choices"][0]["message"].value("reasoning_content", std::string{});
+        const std::string content   = body["choices"][0]["message"].value("content", std::string{});
+        CHECK(reasoning.size() == 2200u);
+        CHECK(content.find("uncapped omitted") != std::string::npos);
+        CHECK(content.find("</think>") == std::string::npos);
+    }
+
+    // 1b. Explicit large max_tokens >= 4096 with NO explicit reasoning_effort or reasoning_budget
+    //     MUST also remain uncapped!
+    {
+        std::vector<int32_t> s;
+        s.reserve(2250u);
+        for (int i = 0; i < 2200; ++i) {
+            s.push_back(think_tok.front());
+        }
+        const auto tail = encode_script("</think>uncapped large<|end_of_text|>");
+        s.insert(s.end(), tail.begin(), tail.end());
+        srv->runner_raw->set_scripted_tokens(s);
+
+        const nlohmann::json req{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Deep reasoning large max"}}})},
+            {"max_tokens", 6000},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        REQUIRE(res != nullptr);
+        REQUIRE(res->status == 200);
+        const auto body = nlohmann::json::parse(res->body);
+        const std::string reasoning = body["choices"][0]["message"].value("reasoning_content", std::string{});
+        const std::string content   = body["choices"][0]["message"].value("content", std::string{});
+        CHECK(reasoning.size() == 2200u);
+        CHECK(content.find("uncapped large") != std::string::npos);
+        CHECK(content.find("</think>") == std::string::npos);
+    }
+
+    // 2. Explicit reasoning_effort ("low", "medium", "high") STILL enforces mapped budget caps
+    //    and actively injects </think>\n cleanly!
+    struct EffortExpectation {
+        const char* effort;
+        size_t      expected_cap;
+    };
+    const EffortExpectation cases[] = {
+        {"low", 384u},
+        {"medium", 1024u},
+        {"high", 2048u},
+    };
+    for (const auto& tc : cases) {
+        std::vector<int32_t> s;
+        s.reserve(tc.expected_cap + close_toks.size() + 32u);
+        for (size_t i = 0; i < tc.expected_cap + close_toks.size(); ++i) {
+            s.push_back(think_tok.front());
+        }
+        const auto tail = encode_script(std::string("effort_") + tc.effort + "_ok<|end_of_text|>");
+        s.insert(s.end(), tail.begin(), tail.end());
+        srv->runner_raw->set_scripted_tokens(s);
+
+        const nlohmann::json req{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", std::string("Explicit ") + tc.effort}}})},
+            {"max_tokens", 6000},
+            {"reasoning_effort", tc.effort},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        REQUIRE(res != nullptr);
+        REQUIRE(res->status == 200);
+        const auto body = nlohmann::json::parse(res->body);
+        const std::string reasoning = body["choices"][0]["message"].value("reasoning_content", std::string{});
+        const std::string content   = body["choices"][0]["message"].value("content", std::string{});
+        CHECK(reasoning.size() == tc.expected_cap);
+        CHECK(content.find(std::string("effort_") + tc.effort + "_ok") != std::string::npos);
+    }
+
+    // 3a. Explicit per-request reasoning_budget STILL enforces that exact budget cleanly!
+    {
+        constexpr size_t kReqBudget = 15u;
+        std::vector<int32_t> s;
+        for (size_t i = 0; i < kReqBudget + close_toks.size(); ++i) {
+            s.push_back(think_tok.front());
+        }
+        const auto tail = encode_script("req_budget_ok<|end_of_text|>");
+        s.insert(s.end(), tail.begin(), tail.end());
+        srv->runner_raw->set_scripted_tokens(s);
+
+        const nlohmann::json req{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Explicit req budget"}}})},
+            {"max_tokens", 6000},
+            {"reasoning_budget", static_cast<int>(kReqBudget)},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        REQUIRE(res != nullptr);
+        REQUIRE(res->status == 200);
+        const auto body = nlohmann::json::parse(res->body);
+        const std::string reasoning = body["choices"][0]["message"].value("reasoning_content", std::string{});
+        const std::string content   = body["choices"][0]["message"].value("content", std::string{});
+        CHECK(reasoning.size() == kReqBudget);
+        CHECK(content.find("req_budget_ok") != std::string::npos);
+    }
+
+    // 3b. Server default --reasoning-budget (via runtime config) STILL enforces that exact budget cleanly!
+    {
+        constexpr size_t kSrvBudget = 20u;
+        REQUIRE(srv->runtime_store.apply_json({{"reasoning_budget", static_cast<int>(kSrvBudget)}}).ok());
+        std::vector<int32_t> s;
+        for (size_t i = 0; i < kSrvBudget + close_toks.size(); ++i) {
+            s.push_back(think_tok.front());
+        }
+        const auto tail = encode_script("srv_budget_ok<|end_of_text|>");
+        s.insert(s.end(), tail.begin(), tail.end());
+        srv->runner_raw->set_scripted_tokens(s);
+
+        const nlohmann::json req{
+            {"model", "Mock-Muse-CPU"},
+            {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "Server default budget"}}})},
+            {"temperature", 0.0},
+            {"stream", false},
+        };
+        auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        REQUIRE(res != nullptr);
+        REQUIRE(res->status == 200);
+        const auto body = nlohmann::json::parse(res->body);
+        const std::string reasoning = body["choices"][0]["message"].value("reasoning_content", std::string{});
+        const std::string content   = body["choices"][0]["message"].value("content", std::string{});
+        CHECK(reasoning.size() == kSrvBudget);
+        CHECK(content.find("srv_budget_ok") != std::string::npos);
+        REQUIRE(srv->runtime_store.apply_json({{"reasoning_budget", -1}}).ok());
     }
 }

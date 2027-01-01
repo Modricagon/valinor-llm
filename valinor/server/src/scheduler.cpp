@@ -2435,14 +2435,13 @@ bool ServerScheduler::try_start_slot(SlotContext& slot, QueuedJob& job, const Ru
                                     : ParserFormat::Plain;
 
     // For GenericThink models whose GGUF Jinja template ignores `reasoning_effort` (e.g. Cascade-3,
-    // which only supports boolean `enable_thinking`), map `reasoning_effort` to an effective
-    // reasoning token budget when EITHER the client explicitly passes `reasoning_effort` OR
-    // `max_tokens` is large/omitted (>= 4096, preventing greedy temp=0 runaway `<think>` loops up
-    // to max_ctx). Short bounded turns (< 4096) without explicit `reasoning_effort` stay unrestricted.
+    // which only supports boolean `enable_thinking`), leave thinking uncapped
+    // (`effective_reasoning_budget == -1`) by default unless the client explicitly passes
+    // `reasoning_effort` or `reasoning_budget` (or server `--reasoning-budget` is configured).
     int32_t effective_reasoning_budget = slot.req.reasoning_budget_tokens;
     if (effective_reasoning_budget < 0 &&
         slot.req.is_chat &&
-        (slot.req.has_explicit_reasoning_effort || slot.effective_max_tokens >= 4096u) &&
+        slot.req.has_explicit_reasoning_effort &&
         slot.effective_parser_fmt == ParserFormat::GenericThink &&
         !chat_template_.supports_reasoning_effort() &&
         !slot.req.chat_input.reasoning_effort.empty()) {
