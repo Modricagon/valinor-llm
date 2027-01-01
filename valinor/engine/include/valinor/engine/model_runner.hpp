@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -124,7 +125,7 @@ struct EngineLoadConfig {
     uint32_t              tp_q8_prefill_threshold    = 64u;   // >=N tokens uses symmetric Q8 prefill AllReduce (0 = disabled)
     bool                  gfx12_native_wmma          = false; // RDNA 4 (gfx12) native OCP FP8 WMMA prefill fast path (T >= 128)
     bool                  gfx12_tiled_act            = false; // RDNA 4 (gfx12) contiguous-tiled x_fp8 activation layout (WP 1D.2)
-    uint64_t              moe_vram_expert_budget_bytes = 0u;  // 0 => auto/all-VRAM; >0 => per-rank VRAM cap for MoE experts before host overflow
+    uint64_t              moe_vram_expert_budget_bytes = std::numeric_limits<uint64_t>::max(); // UINT64_MAX => unlimited ALL-VRAM; 0 => 0 VRAM experts (100% host RAM); >0 => per-rank VRAM cap
     std::filesystem::path moe_ranking_path;                   // Optional sibling moe-cache-ranking*.bin for hot-expert VRAM prioritization
     kv::ElasticKvConfig   elastic_kv{};                       // Opt-in near/far KV precision tiering (default enabled = false, 0 overhead)
 };

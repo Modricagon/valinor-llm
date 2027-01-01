@@ -11,6 +11,7 @@
 #include "valinor/engine/kernels/paged_attention.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
 #include "valinor/engine/kernels/tp_sampler.hpp"
+#include "valinor/engine/kv/elastic_kv.hpp"
 #include "valinor/engine/kv/paged_kv_manager.hpp"
 #include "valinor/engine/kv/radix_prefix_tree.hpp"
 #include "valinor/engine/loop_adapter.hpp"
@@ -2632,5 +2633,274 @@ TEST_CASE("WP2.3B: RadixPrefixTree multi-namespace LoRA isolation & shared LRU/p
         auto bad_hdr = parse_valkv_header(bytes, static_cast<uint64_t>(bytes.size()));
         CHECK_FALSE(bad_hdr.ok());
         CHECK(bad_hdr.error_code() == ErrorCode::CorruptFormat);
+    }
+}
+
+TEST_CASE("CAT3-R5 Stage-B Remediation: H2 budget sentinel, M2 InPlace reject & far-block rollback, M4 RadixPrefixTree pruning") {
+    constexpr uint32_t kBs = valinor::engine::kernels::kKvBlockSize;
+
+    // 1. CAT3-R5-H2: EngineLoadConfig::moe_vram_expert_budget_bytes defaults to UINT64_MAX (unlimited ALL-VRAM),
+    //    unambiguously distinct from 0 (0 bytes VRAM experts = 100% host RAM).
+    {
+        EngineLoadConfig def_cfg{};
+        CHECK(def_cfg.moe_vram_expert_budget_bytes == std::numeric_limits<uint64_t>::max());
+    }
+
+    // 2. CAT3-R5-M2 / CAT1-MED-1: Both MuseGlimmerRunner::load() and NemotronHMoeRunner::load()
+    //    loudly reject unwired ElasticKvMode::InPlace with InvalidArgument.
+    {
+        auto inp_res = make_elastic_kv_config(
+            valinor::engine::kernels::KvDtype::F16,
+            valinor::engine::kernels::KvDtype::F16,
+            64u,
+            ElasticKvMode::InPlace);
+        REQUIRE(inp_res.ok());
+
+        EngineLoadConfig cfg{};
+        cfg.kv_k_dtype = valinor::engine::kernels::KvDtype::F16;
+        cfg.kv_v_dtype = valinor::engine::kernels::KvDtype::F16;
+        cfg.elastic_kv = inp_res.value();
+
+        auto muse = make_muse_glimmer_runner();
+        REQUIRE(muse != nullptr);
+        const auto st_muse = muse->load(cfg);
+        CHECK_FALSE(st_muse.ok());
+        CHECK(st_muse.code == ErrorCode::InvalidArgument);
+        CHECK(st_muse.message.find("DualTierPool") != std::string::npos);
+
+        auto c3 = make_nemotron_h_moe_runner();
+        REQUIRE(c3 != nullptr);
+        const auto st_c3 = c3->load(cfg);
+        CHECK_FALSE(st_c3.ok());
+        CHECK(st_c3.code == ErrorCode::InvalidArgument);
+        CHECK(st_c3.message.find("DualTierPool") != std::string::npos);
+    }
+
+    // 3. CAT3-R5-M2: ElasticKvController::commit_downquant_batch() leaks ZERO far blocks on
+    //    mid-batch migrate_full_block_to_far() failure, OOB src_block failure, or shared far block.
+    {
+        PagedKvConfig kv_cfg{};
+        kv_cfg.n_layers              = 2u;
+        kv_cfg.n_head_kv             = 2u;
+        kv_cfg.head_dim              = 64u;
+        kv_cfg.k_dtype               = valinor::engine::kernels::KvDtype::F16;
+        kv_cfg.v_dtype               = valinor::engine::kernels::KvDtype::F16;
+        kv_cfg.total_full_blocks     = 8u;
+        kv_cfg.total_far_full_blocks = 6u;
+        kv_cfg.far_k_dtype           = valinor::engine::kernels::KvDtype::Q6;
+        kv_cfg.far_v_dtype           = valinor::engine::kernels::KvDtype::Q4;
+        kv_cfg.layer_is_swa          = {false, false};
+
+        auto mgr_res = PagedKvManager::create(kv_cfg);
+        REQUIRE(mgr_res.ok());
+        auto& mgr = mgr_res.value();
+
+        ElasticKvConfig ecfg{};
+        ecfg.enabled                = true;
+        ecfg.mode                   = ElasticKvMode::DualTierPool;
+        ecfg.near_k_dtype           = valinor::engine::kernels::KvDtype::F16;
+        ecfg.near_v_dtype           = valinor::engine::kernels::KvDtype::F16;
+        ecfg.far_k_dtype            = valinor::engine::kernels::KvDtype::Q6;
+        ecfg.far_v_dtype            = valinor::engine::kernels::KvDtype::Q4;
+        ecfg.near_window_tokens     = kBs;
+        ecfg.pressure_trigger_ratio = 0.75f;
+        ecfg.pressure_target_ratio  = 0.25f;
+
+        auto ctrl_res = ElasticKvController::create(ecfg, kv_cfg.total_full_blocks, 2u, 2u, 64u);
+        REQUIRE(ctrl_res.ok());
+        auto& ctrl = ctrl_res.value();
+
+        // Fill 7/8 near blocks (87.5% >= 75%) -> 5 eligible blocks planned to reach 2/8 (25%)
+        REQUIRE(mgr.allocate_slots(1u, 7u * kBs).ok());
+        auto batch_res = ctrl.plan_downquant_batch(mgr);
+        REQUIRE(batch_res.ok());
+        auto ops = std::move(batch_res.value());
+        REQUIRE(ops.size() >= 3u);
+        const uint32_t free_far_after_plan = mgr.free_far_full_blocks();
+        CHECK(free_far_after_plan == kv_cfg.total_far_full_blocks - static_cast<uint32_t>(ops.size()));
+
+        // Force mid-batch failure at index 1 by pinning ops[1].src_block after planning
+        REQUIRE(mgr.pin_block(ops[1].src_block).ok());
+        const auto commit_st = ctrl.commit_downquant_batch(mgr, ops);
+        CHECK_FALSE(commit_st.ok());
+
+        // Index 0 migrated cleanly; indices [1..n-1] MUST be returned to far_full_free_ (0 leaked far blocks!)
+        CHECK_FALSE(mgr.is_far_block_free(ops[0].dst_block));
+        CHECK(mgr.far_block_ref_count(ops[0].dst_block) == 1u);
+        for (size_t k = 1u; k < ops.size(); ++k) {
+            CHECK(mgr.is_far_block_free(ops[k].dst_block));
+        }
+        CHECK(mgr.free_far_full_blocks() == kv_cfg.total_far_full_blocks - 1u);
+        CHECK(mgr.check_invariants());
+        REQUIRE(mgr.unpin_block(ops[1].src_block).ok());
+
+        // Also test OOB src_block failure at index 0 -> releases ALL acquired far blocks!
+        auto f0 = mgr.acquire_far_block();
+        auto f1 = mgr.acquire_far_block();
+        REQUIRE(f0.ok());
+        REQUIRE(f1.ok());
+        const uint32_t free_before_oob = mgr.free_far_full_blocks();
+        std::vector<ElasticDownquantOp> bad_ops(2u);
+        bad_ops[0].src_block = -1;
+        bad_ops[0].dst_block = f0.value();
+        bad_ops[0].in_place  = false;
+        bad_ops[1].src_block = ops[1].src_block;
+        bad_ops[1].dst_block = f1.value();
+        bad_ops[1].in_place  = false;
+        CHECK_FALSE(ctrl.commit_downquant_batch(mgr, bad_ops).ok());
+        CHECK(mgr.is_far_block_free(f0.value()));
+        CHECK(mgr.is_far_block_free(f1.value()));
+        CHECK(mgr.free_far_full_blocks() == free_before_oob + 2u);
+        CHECK(mgr.check_invariants());
+
+        // Also test already-shared far block (active_refs == 2) at failing index: never corrupts its refcount
+        // while still releasing subsequent freshly-acquired far blocks!
+        REQUIRE(mgr.retain_far_block(ops[0].dst_block).ok());
+        CHECK(mgr.far_block_ref_count(ops[0].dst_block) == 2u);
+        auto f_tail = mgr.acquire_far_block();
+        REQUIRE(f_tail.ok());
+        std::vector<ElasticDownquantOp> shared_fail_ops(2u);
+        shared_fail_ops[0].src_block = ops[1].src_block;
+        shared_fail_ops[0].dst_block = ops[0].dst_block; // ref == 2 -> migrate rejects without touching it
+        shared_fail_ops[0].in_place  = false;
+        shared_fail_ops[1].src_block = ops[2].src_block;
+        shared_fail_ops[1].dst_block = f_tail.value();
+        shared_fail_ops[1].in_place  = false;
+        CHECK_FALSE(ctrl.commit_downquant_batch(mgr, shared_fail_ops).ok());
+        CHECK(mgr.far_block_ref_count(ops[0].dst_block) == 2u);
+        CHECK(mgr.is_far_block_free(f_tail.value()));
+        REQUIRE(mgr.release_far_block(ops[0].dst_block).ok());
+        REQUIRE(mgr.free_seq(1u).ok());
+        CHECK(mgr.free_far_full_blocks() == kv_cfg.total_far_full_blocks);
+        CHECK(mgr.check_invariants());
+    }
+
+    // 4. CAT3-R5-M4 (L2): RadixPrefixTree prunes empty non-default LoRA namespace roots on eviction,
+    //    failed/far inserts, and bounds idle namespaces via soft cap.
+    {
+        // 4a. Insert & evict 100 distinct LoRA namespaces -> roots_.size() returns to 1 (default root only)!
+        PagedKvConfig cfg{};
+        cfg.n_layers          = 2u;
+        cfg.n_head_kv         = 2u;
+        cfg.head_dim          = 64u;
+        cfg.total_full_blocks = 128u;
+        cfg.layer_is_swa      = {false, false};
+        auto mgr_res          = PagedKvManager::create(cfg);
+        REQUIRE(mgr_res.ok());
+        auto& mgr = mgr_res.value();
+
+        RadixPrefixTree tree(&mgr);
+        CHECK(tree.namespace_count() == 1u);
+
+        for (uint64_t ns = 1ull; ns <= 100ull; ++ns) {
+            const auto toks = make_seq_tokens(static_cast<int32_t>(ns * 100ull), kBs);
+            auto a = mgr.allocate_slots(static_cast<uint32_t>(ns), kBs);
+            REQUIRE(a.ok());
+            tree.set_active_namespace(ns);
+            REQUIRE(tree.insert_prefix(toks, a.value().full_block_table).ok());
+            REQUIRE(mgr.free_seq(static_cast<uint32_t>(ns)).ok());
+        }
+        CHECK(tree.cached_block_count() == 100u);
+        CHECK(tree.namespace_count() == 101u);
+
+        const uint32_t evicted = tree.evict_lru_blocks(100u);
+        CHECK(evicted == 100u);
+        CHECK(tree.cached_block_count() == 0u);
+        CHECK(tree.namespace_count() == 1u); // Default namespace 0 only!
+        CHECK(mgr.check_invariants());
+
+        // 4b. Failed insert (free block) & far-encoded block insert on unseen namespaces leave zero empty roots!
+        const auto dummy_toks = make_seq_tokens(90000, kBs);
+        tree.set_active_namespace(0xDEAD0001ull);
+        const std::array<int32_t, 1> far_ids = {encode_far_block_id(0)};
+        CHECK(tree.insert_prefix(dummy_toks, far_ids).ok());
+        CHECK(tree.namespace_count() == 1u);
+
+        tree.set_active_namespace(0xDEAD0002ull);
+        const std::array<int32_t, 1> free_ids = {0};
+        CHECK_FALSE(tree.insert_prefix(dummy_toks, free_ids).ok());
+        CHECK(tree.namespace_count() == 1u);
+
+        // 4c. Pool-pressure eviction (on_block_evicted) across 100 distinct LoRA namespaces on a 4-block pool
+        PagedKvConfig tiny_cfg = cfg;
+        tiny_cfg.total_full_blocks = 4u;
+        auto tmgr_res = PagedKvManager::create(tiny_cfg);
+        REQUIRE(tmgr_res.ok());
+        auto& tmgr = tmgr_res.value();
+        RadixPrefixTree ttree(&tmgr);
+        for (uint64_t ns = 1001ull; ns <= 1100ull; ++ns) {
+            const auto toks = make_seq_tokens(static_cast<int32_t>(ns * 32ull), kBs);
+            auto a = tmgr.allocate_slots(1u, kBs);
+            REQUIRE(a.ok());
+            ttree.set_active_namespace(ns);
+            REQUIRE(ttree.insert_prefix(toks, a.value().full_block_table).ok());
+            REQUIRE(tmgr.free_seq(1u).ok());
+            CHECK(ttree.namespace_count() <= 5u);
+        }
+        // Drain all 4 blocks -> evicts all cached namespaces via on_block_evicted -> back to 1!
+        std::vector<int32_t> held;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            auto b = tmgr.acquire_block();
+            REQUIRE(b.ok());
+            held.push_back(b.value());
+        }
+        CHECK(ttree.cached_block_count() == 0u);
+        CHECK(ttree.namespace_count() == 1u);
+        for (int32_t b : held) {
+            REQUIRE(tmgr.release_block(b).ok());
+        }
+        CHECK(tmgr.check_invariants());
+
+        // 4d. Soft namespace cap (kMaxNamespaces) evicts oldest idle namespace while protecting pinned
+        //     and actively-referenced namespaces!
+        {
+            PagedKvConfig cap_cfg = cfg;
+            cap_cfg.total_full_blocks = static_cast<uint32_t>(RadixPrefixTree::kMaxNamespaces) + 40u;
+            auto cmgr_res = PagedKvManager::create(cap_cfg);
+            REQUIRE(cmgr_res.ok());
+            auto& cmgr = cmgr_res.value();
+            RadixPrefixTree cap_tree(&cmgr);
+
+            // ns = 1: pinned (unreferenced) -> must survive cap eviction
+            const auto pinned_toks = make_seq_tokens(1, kBs);
+            auto a_pin = cmgr.allocate_slots(1u, kBs);
+            REQUIRE(a_pin.ok());
+            cap_tree.set_active_namespace(1ull);
+            REQUIRE(cap_tree.insert_prefix(pinned_toks, a_pin.value().full_block_table).ok());
+            REQUIRE(cmgr.free_seq(1u).ok());
+            REQUIRE(cap_tree.pin_prefix(pinned_toks).ok());
+
+            // ns = 2: actively referenced (seq 2 still live) -> must survive cap eviction
+            const auto active_toks = make_seq_tokens(200, kBs);
+            auto a_act = cmgr.allocate_slots(2u, kBs);
+            REQUIRE(a_act.ok());
+            cap_tree.set_active_namespace(2ull);
+            REQUIRE(cap_tree.insert_prefix(active_toks, a_act.value().full_block_table).ok());
+
+            // ns = 3..total_ns: idle cached namespaces -> exceed kMaxNamespaces and trigger eviction of oldest idle (ns = 3)
+            const uint64_t total_ns = static_cast<uint64_t>(RadixPrefixTree::kMaxNamespaces) + 20ull;
+            for (uint64_t ns = 3ull; ns <= total_ns; ++ns) {
+                const auto toks = make_seq_tokens(static_cast<int32_t>(ns * 64ull), kBs);
+                auto a = cmgr.allocate_slots(3u, kBs);
+                REQUIRE(a.ok());
+                cap_tree.set_active_namespace(ns);
+                REQUIRE(cap_tree.insert_prefix(toks, a.value().full_block_table).ok());
+                REQUIRE(cmgr.free_seq(3u).ok());
+            }
+            CHECK(cap_tree.namespace_count() <= RadixPrefixTree::kMaxNamespaces);
+            cap_tree.set_active_namespace(1ull);
+            CHECK(cap_tree.peek_prefix_match_tokens(pinned_toks) == kBs);
+            cap_tree.set_active_namespace(2ull);
+            CHECK(cap_tree.peek_prefix_match_tokens(active_toks) == kBs);
+            cap_tree.set_active_namespace(3ull);
+            CHECK(cap_tree.peek_prefix_match_tokens(make_seq_tokens(3 * 64, kBs)) == 0u);
+            cap_tree.set_active_namespace(total_ns);
+            CHECK(cap_tree.peek_prefix_match_tokens(make_seq_tokens(static_cast<int32_t>(total_ns * 64ull), kBs)) == kBs);
+
+            REQUIRE(cmgr.free_seq(2u).ok());
+            cap_tree.clear();
+            CHECK(cap_tree.namespace_count() == 1u);
+            CHECK(cmgr.check_invariants());
+        }
     }
 }
