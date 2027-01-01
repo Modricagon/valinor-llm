@@ -3536,7 +3536,8 @@ def audit_bench_quants_json(
 
     gate_a_ok = len(gate_a_fails) == 0
     jitter_suffix = (
-        f" (within --allow-gate-a-jitter-us={jitter_us:.1f}: {', '.join(gate_a_jitter_notes)})"
+        f" (within --allow-gate-a-jitter-us={jitter_us:.1f}: {', '.join(gate_a_jitter_notes)}) "
+        f"[CONCESSION G2-W3, approved 2026-12-31, see CONCESSIONS-AND-WAIVERS.md]"
         if (gate_a_ok and gate_a_jitter_notes)
         else ""
     )
