@@ -7542,13 +7542,15 @@ TEST_CASE("Round 2 F-R2-CONC-01 / F-R2-CONC-02 / CAT5-R2-B3 / CAT5-R2-B4 / CAT4-
     CHECK(compute_interleave_prefill_chunk(128u, 25u) == 32u);
     CHECK(compute_interleave_prefill_chunk(128u, 10u) == 16u);
     CHECK(compute_interleave_prefill_chunk(8u, 50u) == 8u);
-    // Closed-loop measured latency adaptation (deadband [55%, 72%] of 50 ms = [27.5, 36.0 ms])
-    CHECK(compute_interleave_prefill_chunk(128u, 50u, 20.0, 64u) == 80u);  // < 55% -> step up +16
-    CHECK(compute_interleave_prefill_chunk(128u, 50u, 10.0, 128u) == 128u); // clamped at 128
-    CHECK(compute_interleave_prefill_chunk(128u, 50u, 32.0, 64u) == 64u);  // inside deadband -> hold
-    CHECK(compute_interleave_prefill_chunk(128u, 50u, 45.0, 64u) == 32u);  // > 72% -> scale down
-    CHECK(compute_interleave_prefill_chunk(128u, 50u, 37.0, 64u) == 48u);  // > 72% slight over -> -16 min step
-    CHECK(compute_interleave_prefill_chunk(128u, 50u, 80.0, 16u) == 16u);  // floored at 16
+    // Closed-loop measured latency adaptation (decode-aware slice_budget_ms)
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 0.0, 0u, 13.0) == 128u);  // fast decode (<=35% deadline) -> 128
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 0.0, 0u, 20.0) == 64u);   // slower decode (>35% deadline) -> 64
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 30.0, 64u, 9.0) == 96u);  // <90% of 38ms budget -> +32
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 10.0, 128u, 9.0) == 128u);// clamped at 128
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 36.0, 64u, 9.0) == 64u);  // inside [90%,105%] deadband -> hold
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 80.0, 64u, 9.0) == 16u);  // steep over budget -> scale down
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 41.0, 64u, 9.0) == 48u);  // >105% slight over -> -16 min step
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 80.0, 16u, 9.0) == 16u);  // floored at 16
     CHECK(compute_interleave_prefill_chunk(128u, 50u, std::numeric_limits<double>::quiet_NaN(), 64u) == 64u);
     CHECK(compute_interleave_prefill_chunk(128u, 50u, 20.0, 8u) == 64u);   // <16 tok tail ignored -> fallback
     // Shortest-Remaining-Prefill-First (SRPF) + anti-starvation aging

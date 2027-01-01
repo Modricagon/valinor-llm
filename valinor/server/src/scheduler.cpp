@@ -290,32 +290,47 @@ uint32_t compute_interleave_prefill_chunk(
     uint32_t configured_chunk,
     uint32_t decode_deadline_ms,
     double last_slice_ms,
-    uint32_t last_slice_tokens) noexcept {
+    uint32_t last_slice_tokens,
+    double last_decode_ms) noexcept {
     const uint32_t base = (configured_chunk > 0u) ? configured_chunk : 128u;
     if (decode_deadline_ms == 0u) {
         return base;
     }
-    // Conservative cold-start fallback: ~64 tok @ 50 ms, snapped to 16-token KV blocks.
+    const double deadline_d = static_cast<double>(decode_deadline_ms);
+    const bool   has_decode = (last_decode_ms > 0.0) && std::isfinite(last_decode_ms);
+    // Remaining budget inside decode_deadline_ms after accounting for the interleaved decode step + 3 ms slack.
+    const double hi_budget       = std::max(1.0, deadline_d * 0.85);
+    const double lo_budget       = std::min(8.0, hi_budget);
+    const double slice_budget_ms = has_decode
+                                       ? std::clamp(deadline_d - last_decode_ms - 3.0, lo_budget, hi_budget)
+                                       : (deadline_d * 0.72);
+    // Conservative cold-start fallback when no bounded slice has been timed yet:
+    //   - Without decode telemetry: exact ~64 tok @ 50 ms
+    //   - With fast decode telemetry (e.g. <= 35% of deadline leaving >= 65% for prefill): start at 128 tok
     if (!(last_slice_ms > 0.0) || !std::isfinite(last_slice_ms) || last_slice_tokens < 16u) {
+        if (has_decode && last_decode_ms <= deadline_d * 0.35) {
+            const uint64_t scaled = (static_cast<uint64_t>(decode_deadline_ms) * 128ULL) / 50ULL;
+            const uint32_t snapped = static_cast<uint32_t>(std::clamp<uint64_t>(scaled & ~15ULL, 16ULL, 128ULL));
+            return std::min<uint32_t>(base, snapped);
+        }
         const uint64_t scaled  = (static_cast<uint64_t>(decode_deadline_ms) * 64ULL) / 50ULL;
         const uint32_t snapped = static_cast<uint32_t>(std::clamp<uint64_t>(scaled & ~15ULL, 16ULL, 128ULL));
         return std::min<uint32_t>(base, snapped);
     }
 
-    // Closed-loop hysteresis control against actual bounded-slice duration:
-    //   - Target slice latency: 65% of decode_deadline_ms (leaving 35% for batched decode + jitter)
-    //   - Hysteresis deadband:  [55%, 72%] holds current chunk size steady (zero oscillation)
+    // Closed-loop hysteresis control against actual bounded-slice duration vs slice_budget_ms:
+    //   - < 90% of slice_budget_ms: grow smoothly (+32 tok up to 128)
+    //   - > 105% of slice_budget_ms: shrink proportionally to fit inside slice_budget_ms
+    //   - [90%, 105%] deadband: hold steady (zero oscillation)
     const uint32_t cur_snapped = std::clamp<uint32_t>(last_slice_tokens & ~15u, 16u, 128u);
-    const double   deadline_d  = static_cast<double>(decode_deadline_ms);
-    if (last_slice_ms < deadline_d * 0.55) {
-        const uint32_t grown = std::min<uint32_t>(128u, cur_snapped + 16u);
+    if (last_slice_ms < slice_budget_ms * 0.90) {
+        const uint32_t grown = std::min<uint32_t>(128u, cur_snapped + 32u);
         return std::min<uint32_t>(base, grown);
     }
-    if (last_slice_ms > deadline_d * 0.72) {
-        const double   target_ms = deadline_d * 0.65;
-        const double   scaled    = std::clamp(static_cast<double>(cur_snapped) * (target_ms / last_slice_ms), 16.0, 128.0);
-        uint32_t       shrunk    = static_cast<uint32_t>(static_cast<uint64_t>(scaled) & ~15ULL);
-        shrunk                   = std::clamp<uint32_t>(shrunk, 16u, 128u);
+    if (last_slice_ms > slice_budget_ms * 1.05) {
+        const double   scaled = std::clamp(static_cast<double>(cur_snapped) * (slice_budget_ms / last_slice_ms), 16.0, 128.0);
+        uint32_t       shrunk = static_cast<uint32_t>(static_cast<uint64_t>(scaled) & ~15ULL);
+        shrunk                = std::clamp<uint32_t>(shrunk, 16u, 128u);
         if (shrunk >= cur_snapped && cur_snapped > 16u) {
             shrunk = cur_snapped - 16u;
         }
@@ -3566,6 +3581,7 @@ void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
     last_applied_tree_n_          = 0u;
     ema_interleave_slice_ms_      = 0.0;
     last_interleave_slice_tokens_ = 0u;
+    ema_decode_step_ms_           = 0.0;
     if (runner_) {
         runner_->set_drafter(nullptr);
     }
@@ -3670,6 +3686,7 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
     lora_hook_                    = std::move(bundle.lora_hook);
     ema_interleave_slice_ms_      = 0.0;
     last_interleave_slice_tokens_ = 0u;
+    ema_decode_step_ms_           = 0.0;
     last_bound_lora_.clear();
     last_bound_lora_fp_ = 0ull;
     runner_             = std::move(bundle.runner);
@@ -4281,7 +4298,8 @@ void ServerScheduler::worker_loop() {
                                                          cfg_.interleave_prefill_chunk,
                                                          deadline_ms,
                                                          ema_interleave_slice_ms_,
-                                                         last_interleave_slice_tokens_)
+                                                         last_interleave_slice_tokens_,
+                                                         ema_decode_step_ms_)
                                                    : cfg_.interleave_prefill_chunk;
                     if (use_bounded_slice) {
                         std::lock_guard<std::mutex> lk(state_mu_);
@@ -4314,11 +4332,18 @@ void ServerScheduler::worker_loop() {
                     active_draft_n_max_ = eff_n_max;
                 }
                 if (!active_decode.empty()) {
+                    const int64_t t_dec_start_ns = now_steady_ns(clock_);
                     executing_slots = active_decode;
                     step_decode_slots(active_decode, rc, eff_n_max);
                     executing_slots.clear();
                     last_decode_tick_ns_ = now_steady_ns(clock_);
                     last_activity_ns_    = last_decode_tick_ns_;
+                    const double dec_ms  = static_cast<double>(last_decode_tick_ns_ - t_dec_start_ns) / 1e6;
+                    if (dec_ms >= 0.5) {
+                        ema_decode_step_ms_ = (ema_decode_step_ms_ <= 0.0)
+                                                  ? dec_ms
+                                                  : (0.7 * ema_decode_step_ms_ + 0.3 * dec_ms);
+                    }
                     refresh_cached_telemetry();
                 }
             } else {

@@ -66,7 +66,8 @@ struct QueueCandidateInfo {
     uint32_t configured_chunk,
     uint32_t decode_deadline_ms,
     double last_slice_ms = 0.0,
-    uint32_t last_slice_tokens = 0u) noexcept;
+    uint32_t last_slice_tokens = 0u,
+    double last_decode_ms = 0.0) noexcept;
 
 struct PrefillCandidateInfo {
     uint32_t remaining_tokens = 0u;
@@ -77,7 +78,7 @@ struct PrefillCandidateInfo {
 // Shortest-Remaining-Prefill-First (SRPF) selector with deterministic anti-starvation aging.
 [[nodiscard]] size_t select_next_prefill_slot_index(
     std::span<const PrefillCandidateInfo> candidates,
-    uint32_t max_deferrals = 4u) noexcept;
+    uint32_t max_deferrals = 8u) noexcept;
 
 // ---------------------------------------------------------------------------
 // Continuous-Batching Slot-Indexed ServerScheduler (ADR-0007, ADR-0009, TSan-Clean)
@@ -526,6 +527,7 @@ private:
     uint32_t                                  prefill_rr_cursor_            = 0u;
     double                                    ema_interleave_slice_ms_      = 0.0;
     uint32_t                                  last_interleave_slice_tokens_ = 0u;
+    double                                    ema_decode_step_ms_           = 0.0;
     int64_t                                   last_decode_tick_ns_          = 0;
     core::ThrottleLevel                       last_logged_throttle_level_ = core::ThrottleLevel::Normal;
 
