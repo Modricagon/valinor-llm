@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <limits>
 #include <utility>
@@ -4102,8 +4103,42 @@ void ServerScheduler::worker_loop() {
             health_dec.draft_n_max_cap  = rc.draft_n_max;
             if (health_guard_) {
                 health_dec = health_guard_->evaluate(cfg_.num_slots, rc.draft_n_max);
-                std::lock_guard<std::mutex> lk(state_mu_);
-                cached_health_ = health_dec;
+                {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    cached_health_ = health_dec;
+                }
+                if (health_dec.level != last_logged_throttle_level_) {
+                    const std::string_view prev_name = core::throttle_level_name(last_logged_throttle_level_);
+                    const std::string_view next_name = core::throttle_level_name(health_dec.level);
+                    char ctx_buf[256];
+                    std::snprintf(
+                        ctx_buf,
+                        sizeof(ctx_buf),
+                        "transition=%.*s -> %.*s max_temp_c=%.1f vram_pressure_ratio=%.3f max_active_slots=%u draft_n_max_cap=%u",
+                        static_cast<int>(prev_name.size()),
+                        prev_name.data(),
+                        static_cast<int>(next_name.size()),
+                        next_name.data(),
+                        health_dec.last_reading.max_temp_c,
+                        health_dec.last_reading.vram_pressure_ratio,
+                        static_cast<unsigned>(health_dec.max_active_slots),
+                        static_cast<unsigned>(health_dec.draft_n_max_cap));
+                    if (health_dec.level == core::ThrottleLevel::Normal) {
+                        (void)core::log_diag_info(
+                            "server",
+                            "health-guard",
+                            "SystemHealthGuard recovered to normal",
+                            ctx_buf);
+                    } else {
+                        (void)core::log_diag_warn(
+                            "server",
+                            "health-guard",
+                            "SystemHealthGuard throttle level changed",
+                            ctx_buf,
+                            "Check GPU cooling/fan curve or VRAM budget, or override with --thermal-soft-c / --thermal-hard-c / --no-health-guard.");
+                    }
+                    last_logged_throttle_level_ = health_dec.level;
+                }
             }
 
             // 2. Admit highest-priority eligible queued jobs into idle slots (paused while draining for hot-swap/control)

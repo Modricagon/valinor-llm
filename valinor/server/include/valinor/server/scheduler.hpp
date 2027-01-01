@@ -507,8 +507,9 @@ private:
     std::vector<SlotContext>                  slots_;
     uint32_t                                  drafter_owner_seq_id_  = 0u;
     uint32_t                                  last_applied_tree_n_   = 0u;
-    uint32_t                                  prefill_rr_cursor_     = 0u;
-    int64_t                                   last_decode_tick_ns_   = 0;
+    uint32_t                                  prefill_rr_cursor_          = 0u;
+    int64_t                                   last_decode_tick_ns_        = 0;
+    core::ThrottleLevel                       last_logged_throttle_level_ = core::ThrottleLevel::Normal;
 
     mutable std::mutex                        queue_mu_;
     std::condition_variable                   queue_cv_;

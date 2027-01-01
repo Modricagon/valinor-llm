@@ -1640,14 +1640,15 @@ TEST_CASE("WP1B.3: --decode-deadline-ms Prefill/Decode Interleaving, SystemHealt
 
     // 2. SystemHealthGuard Warm & Critical transitions reflected in /metrics & /api/snapshot
     {
-        sensor->set(90.0, 0.50); // Warm!
+        sensor->set(90.0, 0.50); // Thermal-only Warm!
         auto rw = cli.Post("/v1/completions", R"({"prompt":"warm","max_tokens":4})", "application/json");
         REQUIRE(rw != nullptr);
         CHECK(rw->status == 200);
         auto snap_w = nlohmann::json::parse(cli.Get("/api/snapshot")->body);
         CHECK(snap_w["throttle_state"] == "warm");
         CHECK(snap_w["thermal_throttle_active"] == true);
-        CHECK(snap_w["active_draft_n_max"].get<uint32_t>() <= 4u);
+        // M2 E4: thermal-only Warm preserves draft_n_max (only VRAM Warm halves it)
+        CHECK(snap_w["active_draft_n_max"].get<uint32_t>() == 8u);
 
         sensor->set(97.0, 0.50); // Critical!
         auto rc = cli.Post("/v1/completions", R"({"prompt":"crit","max_tokens":4})", "application/json");
@@ -10403,5 +10404,160 @@ TEST_CASE("M2 Audit H7: Scheduler worker exception guard catches exceptions, log
             CHECK(res.value().content == "hello world");
         }
         sched.stop();
+    }
+}
+
+TEST_CASE("M2 Audit E4: ServerScheduler logs health-guard WARN/INFO on throttle transitions without steady-state spam") {
+    struct MutableHealthSensor final : public core::IHealthSensor {
+        std::mutex          mu;
+        core::HealthReading reading{72.0, true, 0.50, true, 8000u, 16000u};
+        core::Result<core::HealthReading> read() override {
+            std::lock_guard<std::mutex> lk(mu);
+            return reading;
+        }
+        void set_temp(double temp_c) {
+            std::lock_guard<std::mutex> lk(mu);
+            reading.max_temp_c = temp_c;
+        }
+    };
+
+    auto sensor = std::make_shared<MutableHealthSensor>();
+    core::HealthGuardConfig hcfg{};
+    hcfg.enabled              = true;
+    hcfg.thermal_soft_c       = 92.0;
+    hcfg.thermal_hard_c       = 98.0;
+    hcfg.thermal_hysteresis_c = 5.0;
+    hcfg.critical_cooldown_ms = 1u;
+    hcfg.poll_interval_ms     = 0u;
+    auto guard = std::make_shared<core::SystemHealthGuard>(hcfg, sensor);
+
+    CpuServerStartOptions opts{};
+    opts.num_slots           = 4u;
+    opts.attach_drafter      = true;
+    opts.enable_prompt_cache = false;
+    opts.idle_park_delay_ms  = 0u;
+    opts.health_guard        = guard;
+    auto srv = start_cpu_server_opts("m2_e4_health_diag", opts);
+    srv->runner_raw->set_scripted_tokens(encode_script(" to=user<|message|>ok<|eot|>"));
+
+    httplib::Client cli("127.0.0.1", srv->port);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+
+    // Warm up one Normal request first so startup state is settled at Normal.
+    {
+        auto r0 = cli.Post("/v1/completions", R"({"prompt":"init","max_tokens":2})", "application/json");
+        REQUIRE(r0 != nullptr);
+        CHECK(r0->status == 200);
+    }
+
+    auto count_matching = [](const std::vector<std::string>& lines, const std::string& needle) {
+        size_t n = 0u;
+        for (const auto& line : lines) {
+            if (line.find(needle) != std::string::npos) {
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    core::ScopedDiagnosticCapture cap;
+
+    // 1. Steady Normal -> zero health-guard diagnostics emitted
+    {
+        auto r = cli.Post("/v1/completions", R"({"prompt":"steady_normal","max_tokens":2})", "application/json");
+        REQUIRE(r != nullptr);
+        CHECK(r->status == 200);
+        CHECK(count_matching(cap.lines(), "[health-guard]") == 0u);
+    }
+
+    // 2. Normal -> Warm (thermal-only): emits exactly ONE WARN across multiple requests while steady at Warm!
+    {
+        cap.clear();
+        sensor->set_temp(93.0);
+        auto r1 = cli.Post("/v1/completions", R"({"prompt":"warm1","max_tokens":4})", "application/json");
+        REQUIRE(r1 != nullptr);
+        CHECK(r1->status == 200);
+        auto r2 = cli.Post("/v1/completions", R"({"prompt":"warm2","max_tokens":4})", "application/json");
+        REQUIRE(r2 != nullptr);
+        CHECK(r2->status == 200);
+
+        const auto lines = cap.lines();
+        CHECK(count_matching(lines, "[valinor-server] WARN [health-guard]") == 1u);
+        CHECK(count_matching(lines, "[valinor-server] INFO [health-guard]") == 0u);
+        bool saw_details = false;
+        for (const auto& line : lines) {
+            if (line.find("[valinor-server] WARN [health-guard]") != std::string::npos &&
+                line.find("normal -> warm") != std::string::npos &&
+                line.find("max_temp_c=93.0") != std::string::npos &&
+                line.find("vram_pressure_ratio=") != std::string::npos &&
+                line.find("max_active_slots=2") != std::string::npos &&
+                line.find("draft_n_max_cap=8") != std::string::npos &&
+                line.find("Fix:") != std::string::npos) {
+                saw_details = true;
+            }
+        }
+        CHECK(saw_details);
+
+        auto snap_w = nlohmann::json::parse(cli.Get("/api/snapshot")->body);
+        CHECK(snap_w["throttle_state"] == "warm");
+        CHECK(snap_w["active_draft_n_max"].get<uint32_t>() == 8u);
+    }
+
+    // 3. Warm -> Normal recovery: emits exactly ONE INFO across multiple steady Normal requests!
+    {
+        cap.clear();
+        sensor->set_temp(72.0);
+        auto r1 = cli.Post("/v1/completions", R"({"prompt":"cool1","max_tokens":4})", "application/json");
+        REQUIRE(r1 != nullptr);
+        CHECK(r1->status == 200);
+        auto r2 = cli.Post("/v1/completions", R"({"prompt":"cool2","max_tokens":4})", "application/json");
+        REQUIRE(r2 != nullptr);
+        CHECK(r2->status == 200);
+
+        const auto lines = cap.lines();
+        CHECK(count_matching(lines, "[valinor-server] INFO [health-guard]") == 1u);
+        CHECK(count_matching(lines, "[valinor-server] WARN [health-guard]") == 0u);
+        bool saw_recovery = false;
+        for (const auto& line : lines) {
+            if (line.find("[valinor-server] INFO [health-guard]") != std::string::npos &&
+                line.find("warm -> normal") != std::string::npos &&
+                line.find("max_temp_c=72.0") != std::string::npos &&
+                line.find("max_active_slots=4") != std::string::npos &&
+                line.find("draft_n_max_cap=8") != std::string::npos) {
+                saw_recovery = true;
+            }
+        }
+        CHECK(saw_recovery);
+    }
+
+    // 4. Normal -> Critical -> Normal transitions also emit WARN then INFO
+    {
+        cap.clear();
+        sensor->set_temp(99.0);
+        auto rc = cli.Post("/v1/completions", R"({"prompt":"crit1","max_tokens":4})", "application/json");
+        REQUIRE(rc != nullptr);
+        CHECK(rc->status == 200);
+
+        const auto lines = cap.lines();
+        CHECK(count_matching(lines, "[valinor-server] WARN [health-guard]") == 1u);
+        bool saw_crit = false;
+        for (const auto& line : lines) {
+            if (line.find("[valinor-server] WARN [health-guard]") != std::string::npos &&
+                line.find("normal -> critical") != std::string::npos &&
+                line.find("max_active_slots=1") != std::string::npos &&
+                line.find("draft_n_max_cap=0") != std::string::npos) {
+                saw_crit = true;
+            }
+        }
+        CHECK(saw_crit);
+
+        cap.clear();
+        sensor->set_temp(72.0);
+        auto rn = cli.Post("/v1/completions", R"({"prompt":"norm_after_crit","max_tokens":4})", "application/json");
+        REQUIRE(rn != nullptr);
+        CHECK(rn->status == 200);
+        CHECK(count_matching(cap.lines(), "[valinor-server] INFO [health-guard]") == 1u);
+        CHECK(count_matching(cap.lines(), "critical -> normal") == 1u);
     }
 }
