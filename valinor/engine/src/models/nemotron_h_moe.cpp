@@ -4325,8 +4325,7 @@ core::Result<StepOutput> NemotronHMoeRunner::prefill(const ForwardRequest& req) 
             if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
                 return dq;
             }
-            const uint32_t avail_near =
-                kv_mgr_.stats().free_full_blocks + kv_mgr_.reclaimable_full_blocks();
+            const uint32_t avail_near = kv_mgr_.reclaimable_full_blocks();
             chunk = kv::compute_elastic_kv_prefill_chunk(chunk, avail_near);
         }
 
@@ -4598,8 +4597,7 @@ core::Result<PrefillSliceOutput> NemotronHMoeRunner::prefill_slice(const Prefill
             if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
                 return dq;
             }
-            const uint32_t avail_near =
-                kv_mgr_.stats().free_full_blocks + kv_mgr_.reclaimable_full_blocks();
+            const uint32_t avail_near = kv_mgr_.reclaimable_full_blocks();
             chunk = kv::compute_elastic_kv_prefill_chunk(chunk, avail_near);
         }
         const bool is_final  = (cursor + chunk == total_n);

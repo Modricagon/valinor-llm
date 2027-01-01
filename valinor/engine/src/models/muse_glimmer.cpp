@@ -6659,8 +6659,7 @@ core::Result<StepOutput> MuseGlimmerRunner::prefill(const ForwardRequest& req) {
             if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
                 return dq;
             }
-            const uint32_t avail_near =
-                kv_manager_.stats().free_full_blocks + kv_manager_.reclaimable_full_blocks();
+            const uint32_t avail_near = kv_manager_.reclaimable_full_blocks();
             req_chunk = kv::compute_elastic_kv_prefill_chunk(req_chunk, avail_near);
         }
         const uint32_t chunk         = kv_manager_.config().max_safe_prefill_chunk(cursor, req_chunk);
@@ -6965,8 +6964,7 @@ core::Result<PrefillSliceOutput> MuseGlimmerRunner::prefill_slice(const PrefillS
             if (auto dq = maybe_run_elastic_kv_downquant(); !dq.ok()) {
                 return dq;
             }
-            const uint32_t avail_near =
-                kv_manager_.stats().free_full_blocks + kv_manager_.reclaimable_full_blocks();
+            const uint32_t avail_near = kv_manager_.reclaimable_full_blocks();
             req_chunk = kv::compute_elastic_kv_prefill_chunk(req_chunk, avail_near);
         }
         const uint32_t chunk = kv_manager_.config().max_safe_prefill_chunk(cursor, req_chunk);

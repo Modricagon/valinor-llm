@@ -60,9 +60,24 @@ struct QueueCandidateInfo {
     int64_t aging_step_ns = 5'000'000'000LL) noexcept;
 
 // Dynamic prefill chunk cap when interleaving with active decode slots under --decode-deadline-ms.
+// Closed-loop hysteresis controller: uses conservative ~64 tok @ 50 ms when unmeasured, and adapts
+// smoothly in 16-token KV-block steps based on observed full-slice latency vs decode_deadline_ms.
 [[nodiscard]] uint32_t compute_interleave_prefill_chunk(
     uint32_t configured_chunk,
-    uint32_t decode_deadline_ms) noexcept;
+    uint32_t decode_deadline_ms,
+    double last_slice_ms = 0.0,
+    uint32_t last_slice_tokens = 0u) noexcept;
+
+struct PrefillCandidateInfo {
+    uint32_t remaining_tokens = 0u;
+    uint32_t deferred_turns   = 0u;
+    int64_t  t_start_ns       = 0;
+};
+
+// Shortest-Remaining-Prefill-First (SRPF) selector with deterministic anti-starvation aging.
+[[nodiscard]] size_t select_next_prefill_slot_index(
+    std::span<const PrefillCandidateInfo> candidates,
+    uint32_t max_deferrals = 4u) noexcept;
 
 // ---------------------------------------------------------------------------
 // Continuous-Batching Slot-Indexed ServerScheduler (ADR-0007, ADR-0009, TSan-Clean)
@@ -345,8 +360,9 @@ private:
         std::vector<int32_t>                               raw_generated_tokens;
         std::vector<std::shared_ptr<const engine::vision::CachedVisionEmbedding>> slot_vision_embeds;
         std::vector<engine::ImageEmbeddingSpan>            slot_image_spans;
-        uint32_t                                           prompt_cursor        = 0u;
-        uint32_t                                           effective_max_tokens = 0u;
+        uint32_t                                           prompt_cursor          = 0u;
+        uint32_t                                           prefill_deferred_turns = 0u;
+        uint32_t                                           effective_max_tokens   = 0u;
         uint32_t                                           seq_len_current      = 0u;
         std::vector<int32_t>                               full_history;
         int32_t                                            cur_tok              = -1;
@@ -507,8 +523,10 @@ private:
     std::vector<SlotContext>                  slots_;
     uint32_t                                  drafter_owner_seq_id_  = 0u;
     uint32_t                                  last_applied_tree_n_   = 0u;
-    uint32_t                                  prefill_rr_cursor_          = 0u;
-    int64_t                                   last_decode_tick_ns_        = 0;
+    uint32_t                                  prefill_rr_cursor_            = 0u;
+    double                                    ema_interleave_slice_ms_      = 0.0;
+    uint32_t                                  last_interleave_slice_tokens_ = 0u;
+    int64_t                                   last_decode_tick_ns_          = 0;
     core::ThrottleLevel                       last_logged_throttle_level_ = core::ThrottleLevel::Normal;
 
     mutable std::mutex                        queue_mu_;

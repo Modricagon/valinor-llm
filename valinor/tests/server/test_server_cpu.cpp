@@ -7532,7 +7532,8 @@ TEST_CASE("Round 1 CAT5-H2: ServerScheduler flushes deferred drafter work strict
 }
 
 TEST_CASE("Round 2 F-R2-CONC-01 / F-R2-CONC-02 / CAT5-R2-B3 / CAT5-R2-B4 / CAT4-R2-01 / F-R2-SEH-01 regressions") {
-    // 1. CAT5-R2-B4: compute_interleave_prefill_chunk honors decode_deadline_ms (~64 tok @ 50 ms)
+    // 1. CAT5-R2-B4 + E3: compute_interleave_prefill_chunk honors decode_deadline_ms (~64 tok @ 50 ms)
+    //    and adapts smoothly via closed-loop hysteresis when actual slice duration is measured.
     CHECK(compute_interleave_prefill_chunk(0u, 0u) == 128u);
     CHECK(compute_interleave_prefill_chunk(128u, 0u) == 128u);
     CHECK(compute_interleave_prefill_chunk(128u, 50u) == 64u);
@@ -7541,6 +7542,36 @@ TEST_CASE("Round 2 F-R2-CONC-01 / F-R2-CONC-02 / CAT5-R2-B3 / CAT5-R2-B4 / CAT4-
     CHECK(compute_interleave_prefill_chunk(128u, 25u) == 32u);
     CHECK(compute_interleave_prefill_chunk(128u, 10u) == 16u);
     CHECK(compute_interleave_prefill_chunk(8u, 50u) == 8u);
+    // Closed-loop measured latency adaptation (deadband [55%, 72%] of 50 ms = [27.5, 36.0 ms])
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 20.0, 64u) == 80u);  // < 55% -> step up +16
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 10.0, 128u) == 128u); // clamped at 128
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 32.0, 64u) == 64u);  // inside deadband -> hold
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 45.0, 64u) == 32u);  // > 72% -> scale down
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 37.0, 64u) == 48u);  // > 72% slight over -> -16 min step
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 80.0, 16u) == 16u);  // floored at 16
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, std::numeric_limits<double>::quiet_NaN(), 64u) == 64u);
+    CHECK(compute_interleave_prefill_chunk(128u, 50u, 20.0, 8u) == 64u);   // <16 tok tail ignored -> fallback
+    // Shortest-Remaining-Prefill-First (SRPF) + anti-starvation aging
+    CHECK(select_next_prefill_slot_index({}) == 0u);
+    {
+        const std::array<PrefillCandidateInfo, 3> srpf = {{
+            PrefillCandidateInfo{256u, 0u, 100LL},
+            PrefillCandidateInfo{64u,  0u, 300LL},
+            PrefillCandidateInfo{64u,  0u, 200LL},
+        }};
+        CHECK(select_next_prefill_slot_index(srpf) == 2u); // Shortest remaining (64), FIFO tie-break (200 < 300)
+        const std::array<PrefillCandidateInfo, 3> aged = {{
+            PrefillCandidateInfo{256u, 4u, 100LL},
+            PrefillCandidateInfo{32u,  0u, 200LL},
+            PrefillCandidateInfo{128u, 5u, 300LL},
+        }};
+        CHECK(select_next_prefill_slot_index(aged, 4u) == 2u); // Aged highest deferrals (5 > 4)
+        const std::array<PrefillCandidateInfo, 2> aged_tie = {{
+            PrefillCandidateInfo{256u, 4u, 300LL},
+            PrefillCandidateInfo{128u, 4u, 100LL},
+        }};
+        CHECK(select_next_prefill_slot_index(aged_tie, 4u) == 1u); // Aged tie-break by earliest t_start_ns
+    }
 
     // 2. F-R2-CONC-01 / CAT5-R2-B3: PendingIdlePark MUST gate on true continuous idle time
     //    (now_ns - last_activity_ns_ >= idle_park_delay_ms), NOT stale enqueue ready_at_ns!

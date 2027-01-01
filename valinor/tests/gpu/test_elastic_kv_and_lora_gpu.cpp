@@ -1608,7 +1608,7 @@ std::vector<std::string> make_c5_vocab(uint32_t V) {
     return tok;
 }
 
-Status write_c5_toy_muse_gguf(const std::filesystem::path& path) {
+Status write_c5_toy_muse_gguf(const std::filesystem::path& path, uint32_t context_length = 256u) {
     constexpr uint32_t H = 256u, FFN = 512u, n_hq = 4u, n_hkv = 2u, D = 64u, V = 256u, n_layers = 2u;
     constexpr uint32_t Q_DIM = n_hq * D, K_DIM = n_hkv * D;
     uint32_t rng = 0xC5A10001u;
@@ -1671,7 +1671,7 @@ Status write_c5_toy_muse_gguf(const std::filesystem::path& path) {
     kv.write_kv_f32("muse-glimmer.logit_scale", 1.0f);
     kv.write_kv_f32("muse-glimmer.final_logit_softcapping", 30.0f);
     kv.write_kv_u32("muse-glimmer.vocab_size", V);
-    kv.write_kv_u32("muse-glimmer.context_length", 256u);
+    kv.write_kv_u32("muse-glimmer.context_length", context_length);
     kv.write_kv_string("tokenizer.model", "gpt2");
     kv.write_kv_string("tokenizer.pre", "inkling2");
     kv.write_kv_string_array("tokenizer.tokens", make_c5_vocab(V));
@@ -1896,6 +1896,68 @@ TEST_CASE("M2 Audit C5 GPU E2E: Toy MuseGlimmerRunner with --elastic-kv downquan
     REQUIRE(ek_graph_logits.size() == ek_nograph_logits.size());
     CHECK(std::memcmp(ek_graph_logits.data(), ek_nograph_logits.data(),
                       ek_graph_logits.size() * sizeof(float)) == 0);
+
+    // 4. Regression for C5 near-pool free-block double-count:
+    //    max_ctx=2048, near_window_tokens=128 (15 near full blocks), 380-token prompt (> 15 blocks)
+    //    MUST chunk prefill and downquantize mid-prefill with ZERO OutOfMemory!
+    {
+        const auto gguf_long = dir / "toy_muse_c5_elastic_2048.gguf";
+        REQUIRE_MESSAGE(write_c5_toy_muse_gguf(gguf_long, 2048u).ok(), "failed writing 2048 toy muse gguf");
+
+        std::vector<int32_t> long_prompt(380u);
+        for (uint32_t i = 0u; i < 380u; ++i) {
+            long_prompt[i] = static_cast<int32_t>(2u + ((i * 31u + 11u) % 250u));
+        }
+
+        auto long_base = make_muse_glimmer_runner();
+        EngineLoadConfig lcfg{};
+        lcfg.model_path          = gguf_long;
+        lcfg.world               = WorldConfig::single_gpu(dev_id, arch);
+        lcfg.max_ctx             = 2048u;
+        lcfg.max_prefill_chunk   = 512u;
+        lcfg.kv_k_dtype          = KvDtype::F16;
+        lcfg.kv_v_dtype          = KvDtype::F16;
+        lcfg.enable_graphs       = true;
+        lcfg.capture_full_logits = true;
+        REQUIRE_MESSAGE(long_base->load(lcfg).ok(), "long baseline Muse load failed");
+
+        auto long_ek = make_muse_glimmer_runner();
+        EngineLoadConfig lek_cfg = lcfg;
+        lek_cfg.elastic_kv = make_elastic_kv_config(KvDtype::F16, KvDtype::F16, 128u).value();
+        REQUIRE_MESSAGE(long_ek->load(lek_cfg).ok(), "long elastic Muse load failed");
+
+        SamplingConfig greedy{};
+        greedy.temperature = 0.0f;
+        ForwardRequest pre{};
+        pre.seq_id           = 0u;
+        pre.tokens           = long_prompt;
+        pre.sampling         = greedy;
+        pre.use_prefix_cache = false;
+
+        auto pb = long_base->prefill(pre);
+        REQUIRE_MESSAGE(pb.ok(), pb.status().to_string());
+        auto pe = long_ek->prefill(pre);
+        REQUIRE_MESSAGE(pe.ok(), pe.status().to_string());
+
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            ForwardRequest dec{};
+            dec.seq_id           = 0u;
+            dec.tokens           = std::span<const int32_t>(&dec_inputs[s], 1u);
+            dec.sampling         = greedy;
+            dec.use_prefix_cache = false;
+            REQUIRE_MESSAGE(long_base->decode_step(dec).ok(), "long base decode failed");
+            REQUIRE_MESSAGE(long_ek->decode_step(dec).ok(), "long elastic decode failed");
+        }
+        const auto tel = long_ek->telemetry();
+        CHECK(tel.elastic_kv_blocks_downquantized > 0u);
+        CHECK(tel.elastic_kv_active_far_blocks > 0u);
+        auto lb = long_base->get_last_logits_f32();
+        auto le = long_ek->get_last_logits_f32();
+        REQUIRE(lb.ok());
+        REQUIRE(le.ok());
+        const double lcos = cosine_similarity(lb.value(), le.value());
+        CHECK_MESSAGE(lcos >= 0.99, "Muse 380-tok near=128 Elastic KV cosine=" << lcos);
+    }
 }
 
 TEST_CASE("M2 Audit C5 GPU E2E: Toy NemotronHMoeRunner with --elastic-kv downquant, logit cosine >= 0.99, Graph==NoGraph & Zero HotLoop Violations") {

@@ -4846,6 +4846,24 @@ TEST_CASE("M2 Audit Lane E (M2): XML tool nesting literal </parameter></function
             CHECK(args["content"] == "<function=search_files>\n<parameter=path>\n/src\n</parameter>\n</function>");
         }
 
+        // 2a-iv-b. Wrapped `<tool_call><function=write_file>` containing literal `</parameter>\n</function>` followed by non-boundary text
+        const std::string wrapped_literal_close =
+            "<tool_call>\n"
+            "<function=write_file>\n"
+            "<parameter=content>\n"
+            "abc</parameter>\n</function>def\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\nTail.";
+        for (size_t step : {size_t{1}, size_t{3}, size_t{7}, wrapped_literal_close.size()}) {
+            const auto out = run_chunks(cfg, wrapped_literal_close, step);
+            CHECK(out.content == "\nTail.");
+            REQUIRE(out.calls.size() == 1u);
+            CHECK(out.calls[0].name == "write_file");
+            const auto args = nlohmann::ordered_json::parse(out.calls[0].arguments);
+            CHECK(args["content"] == "abc</parameter>\n</function>def");
+        }
+
         // 2a-v. Missing `</parameter>` inside `<tool_call>` before `</function></tool_call>` must NOT swallow later text!
         const std::string unclosed_param_call =
             "<tool_call>\n<function=search_files>\n<parameter=path>\n/tmp\n</function>\n</tool_call>\nAfter text.";

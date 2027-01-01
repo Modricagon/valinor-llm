@@ -288,16 +288,73 @@ uint32_t compute_adaptive_draft_n_max(
 
 uint32_t compute_interleave_prefill_chunk(
     uint32_t configured_chunk,
-    uint32_t decode_deadline_ms) noexcept {
+    uint32_t decode_deadline_ms,
+    double last_slice_ms,
+    uint32_t last_slice_tokens) noexcept {
     const uint32_t base = (configured_chunk > 0u) ? configured_chunk : 128u;
     if (decode_deadline_ms == 0u) {
         return base;
     }
-    // Scale prefill slice to stay inside decode_deadline_ms (~64 tok @ 50 ms, <= 128 tok max),
-    // snapped to a KV block multiple (16 tokens) for clean BM=64/128 tile alignment.
-    const uint64_t scaled  = (static_cast<uint64_t>(decode_deadline_ms) * 64ULL) / 50ULL;
-    const uint32_t snapped = static_cast<uint32_t>(std::clamp<uint64_t>(scaled & ~15ULL, 16ULL, 128ULL));
-    return std::min<uint32_t>(base, snapped);
+    // Conservative cold-start fallback: ~64 tok @ 50 ms, snapped to 16-token KV blocks.
+    if (!(last_slice_ms > 0.0) || !std::isfinite(last_slice_ms) || last_slice_tokens < 16u) {
+        const uint64_t scaled  = (static_cast<uint64_t>(decode_deadline_ms) * 64ULL) / 50ULL;
+        const uint32_t snapped = static_cast<uint32_t>(std::clamp<uint64_t>(scaled & ~15ULL, 16ULL, 128ULL));
+        return std::min<uint32_t>(base, snapped);
+    }
+
+    // Closed-loop hysteresis control against actual bounded-slice duration:
+    //   - Target slice latency: 65% of decode_deadline_ms (leaving 35% for batched decode + jitter)
+    //   - Hysteresis deadband:  [55%, 72%] holds current chunk size steady (zero oscillation)
+    const uint32_t cur_snapped = std::clamp<uint32_t>(last_slice_tokens & ~15u, 16u, 128u);
+    const double   deadline_d  = static_cast<double>(decode_deadline_ms);
+    if (last_slice_ms < deadline_d * 0.55) {
+        const uint32_t grown = std::min<uint32_t>(128u, cur_snapped + 16u);
+        return std::min<uint32_t>(base, grown);
+    }
+    if (last_slice_ms > deadline_d * 0.72) {
+        const double   target_ms = deadline_d * 0.65;
+        const double   scaled    = std::clamp(static_cast<double>(cur_snapped) * (target_ms / last_slice_ms), 16.0, 128.0);
+        uint32_t       shrunk    = static_cast<uint32_t>(static_cast<uint64_t>(scaled) & ~15ULL);
+        shrunk                   = std::clamp<uint32_t>(shrunk, 16u, 128u);
+        if (shrunk >= cur_snapped && cur_snapped > 16u) {
+            shrunk = cur_snapped - 16u;
+        }
+        return std::min<uint32_t>(base, shrunk);
+    }
+    return std::min<uint32_t>(base, cur_snapped);
+}
+
+size_t select_next_prefill_slot_index(
+    std::span<const PrefillCandidateInfo> candidates,
+    uint32_t max_deferrals) noexcept {
+    if (candidates.empty()) {
+        return 0u;
+    }
+    size_t best_idx = 0u;
+    for (size_t i = 1u; i < candidates.size(); ++i) {
+        const auto& c    = candidates[i];
+        const auto& best = candidates[best_idx];
+        const bool  c_aged    = (max_deferrals > 0u) && (c.deferred_turns >= max_deferrals);
+        const bool  best_aged = (max_deferrals > 0u) && (best.deferred_turns >= max_deferrals);
+        if (c_aged != best_aged) {
+            if (c_aged) {
+                best_idx = i;
+            }
+            continue;
+        }
+        if (c_aged && best_aged) {
+            if (c.deferred_turns > best.deferred_turns ||
+                (c.deferred_turns == best.deferred_turns && c.t_start_ns < best.t_start_ns)) {
+                best_idx = i;
+            }
+            continue;
+        }
+        if (c.remaining_tokens < best.remaining_tokens ||
+            (c.remaining_tokens == best.remaining_tokens && c.t_start_ns < best.t_start_ns)) {
+            best_idx = i;
+        }
+    }
+    return best_idx;
 }
 
 size_t select_next_queued_job_index(
@@ -1423,8 +1480,9 @@ void ServerScheduler::reset_slot_idle(SlotContext& slot) {
     slot.raw_generated_tokens.clear();
     slot.slot_image_spans.clear();
     slot.slot_vision_embeds.clear();
-    slot.prompt_cursor        = 0u;
-    slot.effective_max_tokens = 0u;
+    slot.prompt_cursor          = 0u;
+    slot.prefill_deferred_turns = 0u;
+    slot.effective_max_tokens   = 0u;
     slot.seq_len_current      = 0u;
     slot.full_history.clear();
     slot.cur_tok              = -1;
@@ -2854,10 +2912,22 @@ void ServerScheduler::step_prefill_slot(SlotContext& slot, bool use_bounded_slic
         sreq.image_embeddings          = slot.slot_image_spans;
         sreq.speculative_header_tokens = fused_hdr_span;
 
+        const int64_t t_slice_start_ns = now_steady_ns(clock_);
         auto sres = runner_->prefill_slice(sreq);
         if (!sres.ok()) {
             fail_slot(slot, sres.status());
             return;
+        }
+        if (use_bounded_slice && slice_tokens >= 16u && sres.value().prefilled_tokens >= slice_tokens) {
+            const double slice_ms = static_cast<double>(now_steady_ns(clock_) - t_slice_start_ns) / 1e6;
+            if (slice_ms >= 0.5) {
+                if (last_interleave_slice_tokens_ == slice_tokens && ema_interleave_slice_ms_ > 0.0) {
+                    ema_interleave_slice_ms_ = 0.5 * ema_interleave_slice_ms_ + 0.5 * slice_ms;
+                } else {
+                    ema_interleave_slice_ms_ = slice_ms;
+                }
+                last_interleave_slice_tokens_ = slice_tokens;
+            }
         }
         completed             = sres.value().completed;
         first_tok             = sres.value().next_token;
@@ -3492,8 +3562,10 @@ void ServerScheduler::unload_model_on_worker(bool force, bool is_idle_unload) {
     }
 
     // Strict reverse-dependency destruction: 100% GPU VRAM released (0 MiB leaked)
-    drafter_owner_seq_id_ = 0u;
-    last_applied_tree_n_  = 0u;
+    drafter_owner_seq_id_         = 0u;
+    last_applied_tree_n_          = 0u;
+    ema_interleave_slice_ms_      = 0.0;
+    last_interleave_slice_tokens_ = 0u;
     if (runner_) {
         runner_->set_drafter(nullptr);
     }
@@ -3595,7 +3667,9 @@ core::Status ServerScheduler::load_model_on_worker(const ModelLoadSpec& spec, bo
             "model loader returned null runner (prior_model_state=" + prior_state + ")");
     }
 
-    lora_hook_          = std::move(bundle.lora_hook);
+    lora_hook_                    = std::move(bundle.lora_hook);
+    ema_interleave_slice_ms_      = 0.0;
+    last_interleave_slice_tokens_ = 0u;
     last_bound_lora_.clear();
     last_bound_lora_fp_ = 0ull;
     runner_             = std::move(bundle.runner);
@@ -4182,12 +4256,32 @@ void ServerScheduler::worker_loop() {
                                                ((now_ns - last_decode_tick_ns_) >= deadline_ns);
 
                 if (!deadline_past) {
-                    const uint32_t p_slot_id = prefill_indices[prefill_rr_cursor_ % prefill_indices.size()];
+                    std::vector<PrefillCandidateInfo> p_cands;
+                    p_cands.reserve(prefill_indices.size());
+                    for (uint32_t sidx : prefill_indices) {
+                        const auto& s = slots_[sidx];
+                        const uint32_t total_len = static_cast<uint32_t>(s.prompt_tokens_vec.size());
+                        const uint32_t rem = (total_len > s.prompt_cursor) ? (total_len - s.prompt_cursor) : 0u;
+                        p_cands.push_back(PrefillCandidateInfo{rem, s.prefill_deferred_turns, s.t_start_ns});
+                    }
+                    const size_t chosen_pos = select_next_prefill_slot_index(p_cands);
+                    const uint32_t p_slot_id = prefill_indices[chosen_pos];
+                    for (size_t i = 0u; i < prefill_indices.size(); ++i) {
+                        auto& s = slots_[prefill_indices[i]];
+                        if (i == chosen_pos) {
+                            s.prefill_deferred_turns = 0u;
+                        } else {
+                            ++s.prefill_deferred_turns;
+                        }
+                    }
                     ++prefill_rr_cursor_;
                     const bool use_bounded_slice = has_decoding && (deadline_ms > 0u);
                     const uint32_t eff_slice = use_bounded_slice
                                                    ? compute_interleave_prefill_chunk(
-                                                         cfg_.interleave_prefill_chunk, deadline_ms)
+                                                         cfg_.interleave_prefill_chunk,
+                                                         deadline_ms,
+                                                         ema_interleave_slice_ms_,
+                                                         last_interleave_slice_tokens_)
                                                    : cfg_.interleave_prefill_chunk;
                     if (use_bounded_slice) {
                         std::lock_guard<std::mutex> lk(state_mu_);
