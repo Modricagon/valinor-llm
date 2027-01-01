@@ -548,13 +548,16 @@ core::Result<KvPrefixSnapshot> deserialize_valkv(
     return snap;
 }
 
-core::Result<ValkvHeaderInfo> verify_valkv_file(
+namespace {
+
+core::Result<ValkvHeaderInfo> read_valkv_header_impl(
     const std::filesystem::path& path,
-    const KvCacheFingerprint* expected_fp) {
+    const KvCacheFingerprint* expected_fp,
+    std::ifstream& ifs) {
     if (auto fault = core::FaultInjector::instance().check(core::kFaultIoReadFail); !fault.ok()) {
         return fault;
     }
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    ifs.open(path, std::ios::binary | std::ios::ate);
     if (!ifs) {
         return core::Status::Error(core::ErrorCode::NotFound, "valkv: failed to open " + path.string());
     }
@@ -601,6 +604,27 @@ core::Result<ValkvHeaderInfo> verify_valkv_file(
             core::ErrorCode::InvalidArgument,
             "valkv: fingerprint mismatch (different model, KV dtype, or TP layout)");
     }
+    return hdr;
+}
+
+} // namespace
+
+core::Result<ValkvHeaderInfo> read_valkv_header_file(
+    const std::filesystem::path& path,
+    const KvCacheFingerprint* expected_fp) {
+    std::ifstream ifs;
+    return read_valkv_header_impl(path, expected_fp, ifs);
+}
+
+core::Result<ValkvHeaderInfo> verify_valkv_file(
+    const std::filesystem::path& path,
+    const KvCacheFingerprint* expected_fp) {
+    std::ifstream ifs;
+    auto hdr_res = read_valkv_header_impl(path, expected_fp, ifs);
+    if (!hdr_res.ok()) {
+        return hdr_res.status();
+    }
+    auto hdr = std::move(hdr_res.value());
 
     // Stream payload in 64 KiB chunks to verify SHA-256 with O(1) RAM overhead!
     std::array<uint8_t, 65536> chunk{};

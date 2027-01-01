@@ -102,8 +102,16 @@ struct ValkvHeaderInfo {
     const KvCacheFingerprint* expected_fp = nullptr,
     ValkvHeaderInfo* out_header = nullptr);
 
-// Streaming startup verification: checks magic, version, header CRC-32, exact file length,
-// full payload SHA-256 (in 64 KiB chunks, O(1) RAM!), and optional expected_fp equality.
+// Fast startup header-only verification: reads ONLY preamble + variable header (O(header_bytes)),
+// checks magic, version, header CRC-32, exact file length == header + payload, and optional
+// expected_fp equality — without reading or hashing the multi-hundred-MiB payload.
+// Full cryptographic payload SHA-256 verification runs lazily on read via read_valkv_file().
+[[nodiscard]] core::Result<ValkvHeaderInfo> read_valkv_header_file(
+    const std::filesystem::path& path,
+    const KvCacheFingerprint* expected_fp = nullptr);
+
+// Full streaming verification: checks magic, version, header CRC-32, exact file length,
+// optional expected_fp equality, and full payload SHA-256 (in 64 KiB chunks, O(1) RAM).
 [[nodiscard]] core::Result<ValkvHeaderInfo> verify_valkv_file(
     const std::filesystem::path& path,
     const KvCacheFingerprint* expected_fp = nullptr);

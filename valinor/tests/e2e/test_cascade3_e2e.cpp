@@ -2,6 +2,7 @@
 #include <doctest.h>
 
 #include "toy_gguf_gen.hpp"
+#include "valinor/core/diagnostics.hpp"
 #include "valinor/core/gguf.hpp"
 #include "valinor/core/sys_interfaces.hpp"
 #include "valinor/engine/hooks.hpp"
@@ -1158,4 +1159,118 @@ TEST_CASE("M2-M4 Toy Cascade-3: Batched Decode Saves Recurrent Prefix Checkpoint
     runner->free_seq(1u);
     CHECK(runner->match_vram_prefix_tokens(turn2_a) == 0u);
     CHECK(runner->match_vram_prefix_tokens(turn2_b) == 0u);
+}
+
+// ===========================================================================
+// 10. v1.3.1 Regression: Parallel Batch Repack & 1-Free-Slot DynamicExpertCache Swap Parity
+// ===========================================================================
+TEST_CASE("v1.3.1 Toy Cascade-3: Parallel Batch Repack & 1-Free-Slot DynamicExpertCache Swap Parity (1x & TP=2)") {
+    GpuArch arch = GpuArch::Unknown;
+    const int dev = pick_gpu_device(arch);
+    const auto gguf_path = c3_temp_dir() / "toy_c3_v131_dyn_swap.gguf";
+
+    // 64 experts spans 2 parallel kExpertBatch=32 chunks and exercises multi-step 4-DMA
+    // 1-free-slot-per-layer DynamicExpertCache promotions & evictions!
+    ToyCascade3Config tcfg{};
+    tcfg.moe_n_experts = 64u;
+    tcfg.moe_top_k     = 4u;
+    tcfg.mixed_quants  = true;
+    tcfg.seed          = 0xCA5C1310ULL;
+    REQUIRE(write_toy_cascade3_gguf(gguf_path, tcfg).ok());
+
+    const std::vector<int32_t> prompt_a = {3, 11, 29, 53, 89, 131, 197, 251};
+    const std::vector<int32_t> prompt_b = {7, 23, 61, 107, 163, 229, 311, 409};
+
+    // Baseline 100%-VRAM 1x runner
+    auto r_vram = make_nemotron_h_moe_runner();
+    EngineLoadConfig lcfg_vram{};
+    lcfg_vram.model_path          = gguf_path;
+    lcfg_vram.world               = WorldConfig::single_gpu(dev, arch);
+    lcfg_vram.max_ctx             = 256u;
+    lcfg_vram.kv_k_dtype          = KernelsKvDtype::F16;
+    lcfg_vram.kv_v_dtype          = KernelsKvDtype::F16;
+    lcfg_vram.enable_graphs       = true;
+    lcfg_vram.capture_full_logits = true;
+    REQUIRE(r_vram->load(lcfg_vram).ok());
+    CHECK(r_vram->telemetry().moe_vram_experts == 64u);
+    CHECK(r_vram->telemetry().moe_host_experts == 0u);
+
+    const auto base_a = run_greedy(*r_vram, 0u, prompt_a, 24u);
+    r_vram->clear_kv();
+    const auto base_b = run_greedy(*r_vram, 0u, prompt_b, 24u);
+    r_vram.reset();
+
+    // 1x Partial-VRAM + DynamicExpertCache runner (~50% VRAM / ~50% host pinned + 1 free swap slot)
+    {
+        valinor::core::ScopedDiagnosticCapture cap;
+        auto r_dyn = make_nemotron_h_moe_runner();
+        EngineLoadConfig lcfg_dyn = lcfg_vram;
+        lcfg_dyn.moe_vram_expert_budget_bytes = 1536ULL * 1024ULL; // ~1.5 MiB -> partial split across 64 experts
+        REQUIRE(r_dyn->load(lcfg_dyn).ok());
+
+        const auto tel = r_dyn->telemetry();
+        CHECK(tel.moe_vram_experts > 0u);
+        CHECK(tel.moe_host_experts > 0u);
+        CHECK(tel.moe_vram_experts + tel.moe_host_experts == 64u);
+
+        HotLoopGuard::reset_violation_count();
+        const auto dyn_a = run_greedy(*r_dyn, 0u, prompt_a, 24u);
+        r_dyn->clear_kv();
+        const auto dyn_b = run_greedy(*r_dyn, 0u, prompt_b, 24u);
+
+        CHECK(dyn_a.tokens == base_a.tokens);
+        CHECK(dyn_b.tokens == base_b.tokens);
+        CHECK(dyn_a.telemetry.hot_loop_violations == 0u);
+        CHECK(dyn_b.telemetry.hot_loop_violations == 0u);
+
+        REQUIRE(dyn_a.last_logits.size() == base_a.last_logits.size());
+        float max_diff_a = 0.0f;
+        float max_diff_b = 0.0f;
+        for (size_t i = 0u; i < base_a.last_logits.size(); ++i) {
+            max_diff_a = std::max(max_diff_a, std::fabs(dyn_a.last_logits[i] - base_a.last_logits[i]));
+            max_diff_b = std::max(max_diff_b, std::fabs(dyn_b.last_logits[i] - base_b.last_logits[i]));
+        }
+        CHECK(max_diff_a < 1e-4f);
+        CHECK(max_diff_b < 1e-4f);
+
+        // Destroy runner to emit DynamicExpertCache session summary and verify real promotions happened!
+        r_dyn.reset();
+        bool saw_dyn_summary = false;
+        bool saw_promotions  = false;
+        bool saw_dma_warn    = false;
+        for (const auto& rec : cap.records()) {
+            if (rec.what.find("DynamicExpertCache session summary") != std::string::npos) {
+                saw_dyn_summary = true;
+                if (rec.context.find("promotions=0 ") == std::string::npos) {
+                    saw_promotions = true;
+                }
+            }
+            if (rec.what.find("DynamicExpertCache async swap DMA failed") != std::string::npos) {
+                saw_dma_warn = true;
+            }
+        }
+        CHECK(saw_dyn_summary);
+        CHECK(saw_promotions);
+        CHECK_FALSE(saw_dma_warn);
+    }
+
+    // Virtual TP=2 partial-VRAM + DynamicExpertCache (exercises multi-threaded col-sliced down_exps!)
+    {
+        auto r_tp2 = make_nemotron_h_moe_runner();
+        EngineLoadConfig lcfg_tp2 = lcfg_vram;
+        lcfg_tp2.world = WorldConfig::same_gpu_virtual_world(dev, 2u, arch);
+        lcfg_tp2.moe_vram_expert_budget_bytes = 768ULL * 1024ULL;
+        REQUIRE(r_tp2->load(lcfg_tp2).ok());
+        CHECK(r_tp2->telemetry().moe_vram_experts > 0u);
+        CHECK(r_tp2->telemetry().moe_host_experts > 0u);
+
+        const auto tp_a = run_greedy(*r_tp2, 0u, prompt_a, 24u);
+        ParitySample s1{"c3-v131-1x", prompt_a, base_a.tokens, base_a.first_logits};
+        ParitySample s2{"c3-v131-tp2", prompt_a, tp_a.tokens, tp_a.first_logits};
+        auto cmp = compare_parity(s1, s2, ParityThresholds{0.05f, 0.9999, true});
+        REQUIRE_MESSAGE(cmp.ok(), cmp.status().to_string());
+        INFO(cmp.value().summary);
+        CHECK(cmp.value().passed);
+        CHECK(tp_a.tokens == base_a.tokens);
+    }
 }

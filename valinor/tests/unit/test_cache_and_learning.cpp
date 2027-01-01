@@ -664,13 +664,19 @@ TEST_CASE("WP1B.4 Tier 3 DiskKvCacheStore: 15% Free-Disk Clamp, Async Write/Flus
         RealFileSystem fs;
         // Stale .tmp file -> auto-removed on startup
         REQUIRE(fs.write_all(dir / "stale.valkv.tmp", std::vector<uint8_t>{1, 2, 3}).ok());
-        // Truncated .valkv
+        // Truncated .valkv (rejected immediately at startup)
         REQUIRE(fs.write_all(dir / "trunc.valkv", std::vector<uint8_t>{'V', 'A', 'L'}).ok());
-        // Corrupt SHA-256 .valkv
-        auto bad_sha = bin_s1;
+        // Corrupt header CRC-32 .valkv (rejected immediately at startup without reading payload)
+        auto bad_hdr = bin_s1;
+        bad_hdr[28] ^= 0x55u;
+        REQUIRE(fs.write_all(dir / "badhdr.valkv", bad_hdr).ok());
+        // Corrupt payload SHA-256 .valkv (distinct tokens; valid header -> indexed at startup,
+        // rejected lazily on read with SHA-256 verification and automatic index eviction!)
+        const auto bad_snap = make_test_snap(fp, make_token_vec(800, 32u), 1024u);
+        auto bad_sha = serialize_valkv(bad_snap, false, 900).value();
         bad_sha.back() ^= 0xAAu;
         REQUIRE(fs.write_all(dir / "badsha.valkv", bad_sha).ok());
-        // Mismatched model fingerprint .valkv
+        // Mismatched model fingerprint .valkv (skipped quietly at startup without reading payload)
         const auto other_fp   = make_test_fp(1u, 0u, valinor::engine::kernels::KvDtype::Q8, valinor::engine::kernels::KvDtype::Q4, "different-model");
         const auto other_snap = make_test_snap(other_fp, make_token_vec(900, 32u), 1024u);
         REQUIRE(fs.write_all(dir / "othermodel.valkv", serialize_valkv(other_snap, false, 1000).value()).ok());
@@ -681,7 +687,7 @@ TEST_CASE("WP1B.4 Tier 3 DiskKvCacheStore: 15% Free-Disk Clamp, Async Write/Flus
 
         DiskKvCacheConfig dcfg{};
         dcfg.enabled           = true;
-        dcfg.budget_bytes      = one_file_b * 2u + 128u; // Fits exactly 2 files!
+        dcfg.budget_bytes      = one_file_b * 3u + 128u; // Fits s1, s2, and badsha so lazy SHA check fires!
         dcfg.max_free_fraction = 1.0;
         dcfg.dir               = dir;
 
@@ -689,7 +695,7 @@ TEST_CASE("WP1B.4 Tier 3 DiskKvCacheStore: 15% Free-Disk Clamp, Async Write/Flus
         {
             valinor::core::ScopedDiagnosticCapture cap;
             REQUIRE(store.initialize(fp).ok());
-            CHECK(store.corrupt_skipped_total() == 2u);      // trunc + badsha ONLY
+            CHECK(store.corrupt_skipped_total() == 2u);      // trunc + badhdr at startup
             CHECK(store.incompatible_skipped_total() == 2u); // othermodel + otherkv (quiet INFO!)
             size_t warn_count = 0u;
             size_t info_fp_count = 0u;
@@ -707,9 +713,17 @@ TEST_CASE("WP1B.4 Tier 3 DiskKvCacheStore: 15% Free-Disk Clamp, Async Write/Flus
             CHECK(warn_count == 2u);
             CHECK(info_fp_count == 1u);
         }
-        CHECK(store.entry_count() == 2u); // s1 + s2 survived!
+        CHECK(store.entry_count() == 3u); // s1 + s2 + badsha (header-valid)
         CHECK_FALSE(std::filesystem::exists(dir / "stale.valkv.tmp"));
 
+        // Lazy payload SHA-256 verification catches badsha on lookup, evicts it, and returns nullopt!
+        CHECK_FALSE(store.lookup_and_load(make_token_vec(800, 40u), 0u).has_value());
+        CHECK(store.corrupt_skipped_total() == 3u);
+        CHECK(store.entry_count() == 2u); // s1 + s2 remain!
+        CHECK(read_valkv_header_file(dir / "othermodel.valkv", &fp).error_code() == ErrorCode::InvalidArgument);
+        CHECK(read_valkv_header_file(dir / "othermodel.valkv", nullptr).ok());
+
+        // Tighten budget to 2 files for eviction test below (or enqueue s3 + s4)
         // Lookup s1 from disk across restart -> exact match!
         auto hit = store.lookup_and_load(make_token_vec(100, 40u), 0u);
         REQUIRE(hit.has_value());
@@ -719,12 +733,16 @@ TEST_CASE("WP1B.4 Tier 3 DiskKvCacheStore: 15% Free-Disk Clamp, Async Write/Flus
         CHECK(hit->snapshot.rank_payloads == s1.rank_payloads);
         CHECK(store.hits_total() == 1u);
 
-        // Enqueue s3 (sync fallback since start() not called) -> MUST evict unpinned s2, keep pinned s1!
+        // Enqueue s3 (fits in 3-file budget) and s4 (evicts unpinned s2, keeps pinned s1!)
+        const auto s4 = make_test_snap(fp, make_token_vec(400, 32u), 1024u);
         clk.advance_sec(5);
         store.enqueue_write(s3, /*pinned=*/false);
+        clk.advance_sec(5);
+        store.enqueue_write(s4, /*pinned=*/false);
         CHECK(store.has_key(s1.prefix_key_hex()));
         CHECK_FALSE(store.has_key(s2.prefix_key_hex()));
         CHECK(store.has_key(s3.prefix_key_hex()));
+        CHECK(store.has_key(s4.prefix_key_hex()));
         CHECK(store.evictions_total() == 1u);
 
         // set_pinned updates disk header
@@ -734,7 +752,7 @@ TEST_CASE("WP1B.4 Tier 3 DiskKvCacheStore: 15% Free-Disk Clamp, Async Write/Flus
         // Corrupt s3 on disk AFTER startup scan -> lookup_and_load & load_by_key recover cleanly!
         std::filesystem::remove(dir / (s3.prefix_key_hex() + ".valkv"));
         CHECK_FALSE(store.lookup_and_load(make_token_vec(300, 40u), 0u).has_value());
-        CHECK(store.corrupt_skipped_total() == 3u);
+        CHECK(store.corrupt_skipped_total() == 4u);
 
         CHECK_FALSE(store.load_by_key("missing").ok());
         auto s1_by_key = store.load_by_key(s1.prefix_key_hex());
@@ -766,6 +784,65 @@ TEST_CASE("WP1B.4 Tier 3 DiskKvCacheStore: 15% Free-Disk Clamp, Async Write/Flus
         CHECK_FALSE(disabled.load_by_key(s1.prefix_key_hex()).ok());
         disabled.stop();
     }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("v1.3.1 read_valkv_header_file: Header-Only Validation, Error Paths & Lazy Payload SHA-256") {
+    const auto dir = make_clean_temp_dir("valkv_header_only");
+    const auto fp  = make_test_fp(1u, 0u);
+    const auto other_fp = make_test_fp(1u, 0u, valinor::engine::kernels::KvDtype::F16,
+                                       valinor::engine::kernels::KvDtype::F16, "other-model");
+    RealFileSystem fs;
+
+    // 1. Valid multi-megabyte .valkv file with corrupted last payload byte:
+    //    read_valkv_header_file() succeeds in O(header_bytes) without touching payload;
+    //    verify_valkv_file() streams payload and catches SHA-256 corruption.
+    const auto snap = make_test_snap(fp, make_token_vec(1200, 64u), 2u * 1024u * 1024u);
+    auto bin = serialize_valkv(snap, /*pinned=*/true, 1770009999LL).value();
+    const auto good_path = dir / "large_good.valkv";
+    REQUIRE(fs.write_all(good_path, bin).ok());
+
+    auto hdr_ok = read_valkv_header_file(good_path, &fp);
+    REQUIRE(hdr_ok.ok());
+    CHECK(hdr_ok.value().pinned);
+    CHECK(hdr_ok.value().payload_bytes == 2u * 1024u * 1024u);
+    CHECK(hdr_ok.value().tokens == snap.tokens);
+    CHECK(read_valkv_header_file(good_path, &other_fp).error_code() == ErrorCode::InvalidArgument);
+    CHECK(verify_valkv_file(good_path, &fp).ok());
+
+    auto bad_payload = bin;
+    bad_payload.back() ^= 0x5Au;
+    const auto bad_payload_path = dir / "large_bad_payload.valkv";
+    REQUIRE(fs.write_all(bad_payload_path, bad_payload).ok());
+    CHECK(read_valkv_header_file(bad_payload_path, &fp).ok());
+    CHECK(verify_valkv_file(bad_payload_path, &fp).error_code() == ErrorCode::CorruptFormat);
+
+    // 2. Error paths: missing file, FaultInjector IO read fail, < preamble, bad magic, invalid header_bytes
+    CHECK(read_valkv_header_file(dir / "does_not_exist.valkv", nullptr).error_code() == ErrorCode::NotFound);
+    {
+        ScopedFault rf(kFaultIoReadFail, Status::Error(ErrorCode::IoError, "injected read fault"));
+        CHECK(read_valkv_header_file(good_path, nullptr).error_code() == ErrorCode::IoError);
+    }
+    const auto tiny_path = dir / "tiny.valkv";
+    REQUIRE(fs.write_all(tiny_path, std::vector<uint8_t>{'V', 'A', 'L', 'K'}).ok());
+    CHECK(read_valkv_header_file(tiny_path, nullptr).error_code() == ErrorCode::CorruptFormat);
+
+    auto bad_magic = bin;
+    bad_magic[0] = 'X';
+    const auto bad_magic_path = dir / "bad_magic.valkv";
+    REQUIRE(fs.write_all(bad_magic_path, bad_magic).ok());
+    CHECK(read_valkv_header_file(bad_magic_path, nullptr).error_code() == ErrorCode::CorruptFormat);
+
+    auto bad_hdr_len = bin;
+    bad_hdr_len[12] = 0xFFu;
+    bad_hdr_len[13] = 0xFFu;
+    bad_hdr_len[14] = 0xFFu;
+    bad_hdr_len[15] = 0x7Fu;
+    const auto bad_hdr_len_path = dir / "bad_hdr_len.valkv";
+    REQUIRE(fs.write_all(bad_hdr_len_path, bad_hdr_len).ok());
+    CHECK(read_valkv_header_file(bad_hdr_len_path, nullptr).error_code() == ErrorCode::CorruptFormat);
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

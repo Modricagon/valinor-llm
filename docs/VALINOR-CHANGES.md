@@ -6,6 +6,22 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2027-01-01 — Valinor `v1.3.1` — Startup-Load Speedup & Pagefile-Flush Hotfix (`.valkv` Header-Only Scan, 1-Free-Slot Dynamic Expert Swap & Parallel Batched MoE Loader)
+
+- **Header-Only `.valkv` Startup Indexing (`valinor/engine/{include,src}/kv/kv_snapshot.{hpp,cpp}`, `valinor/server/src/conversation_cache.cpp`):**
+  - Added `read_valkv_header_file()` (reads and validates only the `~512 B–2 KiB` `.valkv` preamble, CRC-32 header checksum, payload length, and optional fingerprint — zero bulk payload reads) and switched `DiskKvCacheStore::initialize()` to use it on startup instead of `verify_valkv_file()`.
+  - Full streaming SHA-256 payload verification remains strictly enforced lazily on cache hit (`read_valkv_file()` / `deserialize_valkv()`), with automatic eviction and recompute fallback on corruption. Eliminates `~17+ GB` of redundant startup disk reads (`~50–70 s → < 15 ms` on 146-file `.valkv` caches).
+- **1-Free-Slot-Per-Layer `DynamicExpertCache` Pool (`valinor/engine/{include,src}/models/nemotron_h_moe.{hpp,cpp}`):**
+  - Eliminated the redundant `~10+ GiB` full-model pinned host shadow allocation (`dyn_shadow_bytes` duplicating all VRAM-resident experts in page-locked RAM) on partially-resident MoE configurations (e.g., 16 GiB RX 9070 XT loading Cascade-3 `Q3_M`/`IQ4_NL_M`).
+  - `host_moe_pinned_` now allocates strictly `host_acc` (host-overflow experts only) plus **1 free swap slot per partially-resident MoE layer** (`~106 MiB` total across 23 layers, cutting Windows pinned host allocation from `~13.5 GiB → ~3.6 GiB` and eliminating startup `pagefile.sys` thrashing / high disk-write bursts).
+  - `update_dynamic_expert_caches_async()` executes stream-ordered 4-DMA swaps (`D2H evicted -> free`, `H2D promoted -> VRAM`, recycling the promoted expert's old pinned slot as the new free slot), with defensive disable-on-DMA-error protection.
+- **Direct-I/O `ShardStreamReader`, Multi-Threaded MoE Repack & Batched H2D Slab Uploads (`valinor/engine/src/models/nemotron_h_moe.cpp`):**
+  - Replaced ~270 per-tensor `std::ifstream` open/close cycles (~350 MB/s under Windows UCRT `filebuf` + File Cache pressure) with a persistent OS-level `ShardStreamReader`: Win32 `CreateFileW(FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN)` + `16 MiB` page-aligned `ReadFile` bounce buffer (`3.1–4.1 GB/s`, zero OS page-cache bloat, automatic buffered fallback) on Windows, and persistent `O_RDONLY` fd + `pread()` + `POSIX_FADV_SEQUENTIAL` on Linux.
+  - Parallelized per-layer routed MoE expert repacking across up to `min(8, hardware_concurrency)` threads in bounded 32-expert chunks (repacking host experts directly into `host_moe_pinned_` with zero extra copy, and VRAM experts into a compact contiguous staging buffer uploaded via batched H2D transfers into one contiguous VRAM slab per layer — cutting `~4,400` synchronous per-expert `hipMemcpy` calls down to `~184`).
+  - **Measured Win11 RX 9070 XT 16 GiB cold NVMe load (`+ DFlash2 Q4_0`):** `IQ4_NL_M` (`18.9 GB`) `moe_read_ms` `45,410 ms → 5,760 ms` (**`13.88 s`** total cold startup, `0 MiB` `pagefile.sys` delta); `Q3_M` (`17.0 GB`) **`17.43 s`** total cold startup, `host_moe_pinned_mib` `~13,500 → 2,622 MiB`, `0 MiB` `pagefile.sys` delta.
+
+---
+
 ## 2027-01-01 — Valinor `v1.3.0` — Native Cascade-3 30B-A3B (`nemotron_h_moe`), Full LoRA Support, Elastic KV, Redesigned Launcher UI & Control-Plane Hardening (`v1.3.0`)
 
 - **Valinor Native Milestone M2 (`nemotron_h_moe` — `Nemotron-Labs-Cascade-3-30B-A3B`):**

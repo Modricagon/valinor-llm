@@ -531,7 +531,10 @@ core::Status DiskKvCacheStore::initialize(const engine::kv::KvCacheFingerprint& 
             continue;
         }
 
-        auto ver = engine::kv::verify_valkv_file(p, nullptr);
+        // Startup scan verifies only magic, header CRC-32, exact file length, and fingerprint
+        // in O(header_bytes) without reading or SHA-256 hashing multi-GiB payloads of cached
+        // or other-model .valkv files (full payload SHA-256 is verified lazily in read_valkv_file()).
+        auto ver = engine::kv::read_valkv_header_file(p, nullptr);
         if (!ver.ok()) {
             ++corrupt_skipped;
             (void)core::log_diag_warn(

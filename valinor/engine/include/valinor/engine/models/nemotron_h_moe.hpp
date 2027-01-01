@@ -346,17 +346,22 @@ private:
         uint32_t                           moe_vram_experts = 0u;
         uint32_t                           moe_host_experts = 0u;
 
-        // Clean-room dynamic VRAM expert cache (active only when moe_host_experts > 0 and full pinned shadow fits)
+        // Clean-room dynamic VRAM expert cache (exact host_acc + 1 swap slot/layer pinned pool;
+        // avoids locking a full duplicate shadow copy of VRAM-resident experts on tight-RAM hosts!)
         bool                               dynamic_moe_cache_active = false;
         core::DynamicExpertCache           dynamic_moe_cache{};
         std::vector<uint64_t>              moe_up_expert_bytes;
         std::vector<uint64_t>              moe_dn_expert_bytes;
         std::vector<std::vector<void*>>       moe_vram_slot_up_dev;
         std::vector<std::vector<void*>>       moe_vram_slot_dn_dev;
-        std::vector<std::vector<const void*>> moe_host_up_host;
-        std::vector<std::vector<const void*>> moe_host_dn_host;
+        std::vector<std::vector<void*>>       moe_host_up_host;
+        std::vector<std::vector<void*>>       moe_host_dn_host;
         std::vector<std::vector<const void*>> moe_host_up_dev;
         std::vector<std::vector<const void*>> moe_host_dn_dev;
+        std::vector<void*>                    moe_swap_free_up_host;
+        std::vector<void*>                    moe_swap_free_dn_host;
+        std::vector<const void*>              moe_swap_free_up_dev;
+        std::vector<const void*>              moe_swap_free_dn_dev;
         runtime::HipPinnedBuffer           router_ids_mirror_pinned_{};
         runtime::HipPinnedBuffer           moe_ptr_stage_pinned_{};
         uint32_t                           router_mirror_max_t = 0u;
