@@ -6,6 +6,24 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-31 — Valinor Native M2 Audit Hardening, TP=2 LoRA Sharding, Elastic KV Wiring & Thermal/Concurrency Fixes
+
+- **TP=2+ LoRA Sharding, `FfnGate`/`FfnUp` SwiGLU LoRA & Architecture Guard (`valinor/engine/{include,src}/hooks/lora_hook.*`, `blocks/dense_ffn_block.*`, `blocks/recurrent_block.*`, `kernels/fused_ops.*`, `models/{muse_glimmer,nemotron_h_moe}.*`, `server/src/main.cpp`):**
+  - Added `LoraTpShardPlan` and `IModelRunner::build_lora_tp_shard_plan()` (binding GPU LoRA uploads after `runner->load()`): slices row-parallel (`attn_output`, `ffn_down`, `ssm_out`, `ffn_down_shexp`) `lora_a` columns per rank, packs the exact 5 gathered Mamba-2 `ssm_in` row slices (`z`, `x`, `B`, `C`, `dt`) per rank, validates contiguous col-parallel offsets (`attn_q/k/v/gate`, `ffn_gate/up`, `ffn_up_shexp`, `output`), and fails fast with actionable diagnostics if a multi-GPU shard plan is missing.
+  - Wired `ProjectionKind::FfnGate` & `FfnUp` LoRA inside `DenseFfnBlock::forward_swiglu_with_weights()` via Wave32 zero-spill `k_swiglu_mul_f16` across all 33 Tier-A quants (`0.000 ms` overhead / `0 B` scratch when inactive).
+  - Validated LoRA `general.architecture` against the loaded model architecture (rejecting explicit mismatches with `arch_mismatch` while allowing empty/legacy adapters).
+- **`--elastic-kv` Runtime Wiring (`valinor/engine/{include,src}/kv/elastic_kv.*`, `kernels/elastic_kv_kernels.hip`, `blocks/attention_block.*`, `models/{muse_glimmer,nemotron_h_moe}.*`, `server/src/main.cpp`):**
+  - Wired `ElasticKvConfig` / `ElasticKvController`, dual-tier far pools (`Q6`/`Q4`), `RadixPrefixTree` eviction hooks, static per-rank pair staging (zero mid-loop `hipMalloc`), TP=2 straddling GQA + batched mixed-tier attention (`k_elastic_kv_paged_attention_decode_batched`), and `RunnerTelemetry` downquant counters into both `MuseGlimmerRunner` and `NemotronHMoeRunner` (`0 B` / `0.000 ms` overhead when `--elastic-kv` is off).
+- **Cascade-3 Runner, Scheduler, Parser & Thermal/Concurrency Hardening:**
+  - **Drafter recovery & batched decode (`nemotron_h_moe.cpp`):** Fixed evicted-drafter recovery when long prompts abort before first speculative step (`pending_drafter_restore_ || drafter_->is_evicted()`), honored `repeat_last_n` in `decode_batch()`, added recurrent block checkpoints in `decode_batch()`, and guarded bounded `< 512`-token interleaved slices in `prefill_slice()` with async VRAM checkpoints (`-np 8` `p99` & throughput recovery).
+  - **Scheduler & default thinking (`scheduler.cpp`):** Added `DraftTree::prune_excluded_tokens()` + `decode_batch` premature-think-EOG recovery, caught worker-loop exceptions with structured HTTP 500 failure instead of process termination, fixed Muse pre-TTFT header-tree sibling probabilities to point-mass `1.0f`, and left Cascade-3 `GenericThink` thinking uncapped by default unless explicit `reasoning_effort` or `reasoning_budget` is provided.
+  - **Thermal HealthGuard (`health_guard.{hpp,cpp}`, `scheduler.cpp`):** Preserved `draft_n_max_cap` on thermal-only `ThrottleLevel::Warm` (halving `draft_n_max` only under VRAM pressure or `Critical`), raised AMD RDNA `junction`/`hotspot` normalization offset to `-24°C`, and logged `ThrottleLevel` state transitions via structured diagnostics.
+  - **Parser, Protocol & Classic Windows Launcher (`output_parser.cpp`, `protocol.cpp`, `common/arg.cpp`, `tools/valinor-launcher/launcher-core.cpp`):** Replaced invalid Unicode surrogate entities with U+FFFD, added XML nesting depth analysis + declared-tool filtering for `<function=...>`, returned HTTP 400 on wrong JSON field types, and fixed Classic `parse_scaled_fname` (`rfind(':')`) + Launcher CSV escaping so Windows `C:\...` scaled LoRA paths start cleanly.
+- **Verification & Gate Tooling (`check_roofline_gate.py`, `dev_server_bench.py`, `test_muse_e2e.cpp`, `reference_cpu.*`):**
+  - Encoded `G2-W1` `2× TP` `rocprofv3` wall-time ceilings (`<= 15%` active / `<= 30%` unprofiled / `<= 36%` raw), added `cascade3-g2-iq4nlm` (`win_1x >= 170.0`) & `cascade3-g2-q8` (`G2-N1`) presets + `G2-W4` MoE roofline attribution, restored strict `0` cold-cache on multi-turn chat Pass 1+ via `POST /dev/reconfigure {"clear_kv": true}`, and restored `(Q8, Q8)` exact-token parity `true` using FP16-WMMA reference input rounding.
+
+---
+
 ## 2026-12-31 — Valinor Native: LoRA VRAM Accounting & Launcher Memory Bar Color (WP 2.3C)
 
 - **Fast Zone-1 LoRA VRAM estimation & Autopilot accounting (`valinor/engine/src/hooks/lora_hook.cpp`, `valinor/core/src/autopilot.cpp`, `valinor/server/src/main.cpp`):**
