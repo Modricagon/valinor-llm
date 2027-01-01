@@ -918,4 +918,46 @@ runtime::CoherentMailbox cpu_reference_dfs_reject_sample(
     return mb;
 }
 
+void cpu_reference_round_fp16_inplace(std::span<double> vec) noexcept {
+    for (double& v : vec) {
+        v = static_cast<double>(f16_to_f32(f32_to_f16(static_cast<float>(v))));
+    }
+}
+
+void cpu_reference_matvec_f64(
+    std::span<const float> weights_row_major,
+    std::span<const double> x_in,
+    std::span<double> y_out,
+    uint32_t N,
+    uint32_t K,
+    bool fp16_wmma_input_rounding) noexcept {
+    if (N == 0u || K == 0u ||
+        weights_row_major.size() < static_cast<size_t>(N) * K ||
+        x_in.size() < K ||
+        y_out.size() < N) {
+        return;
+    }
+    if (!fp16_wmma_input_rounding) {
+        for (uint32_t n = 0u; n < N; ++n) {
+            const float* row = weights_row_major.data() + static_cast<size_t>(n) * K;
+            double acc = 0.0;
+            for (uint32_t k = 0u; k < K; ++k) {
+                acc += static_cast<double>(row[k]) * x_in[k];
+            }
+            y_out[n] = acc;
+        }
+        return;
+    }
+    for (uint32_t n = 0u; n < N; ++n) {
+        const float* row = weights_row_major.data() + static_cast<size_t>(n) * K;
+        double acc = 0.0;
+        for (uint32_t k = 0u; k < K; ++k) {
+            const double wk = static_cast<double>(f16_to_f32(f32_to_f16(row[k])));
+            const double xk = static_cast<double>(f16_to_f32(f32_to_f16(static_cast<float>(x_in[k]))));
+            acc += wk * xk;
+        }
+        y_out[n] = acc;
+    }
+}
+
 } // namespace valinor::engine::kernels

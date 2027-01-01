@@ -1634,6 +1634,139 @@ class TestCheckRooflineGateHardening(unittest.TestCase):
                 {c["name"] for c in rep_j_fail["checks"] if not c["passed"]},
             )
 
+    def test_m7_1b_cascade3_quant_presets_and_g2_w4_moe_roofline_note(self) -> None:
+        """M7-1b: cascade3-g2 (Win11 Q3_M >=185), cascade3-g2-iq4nlm (Win11 IQ4_NL_M >=170 & Linux 2x >=285),
+        cascade3-g2-q8 (G2-N1 <=2% vs legacy Q8_0 without 4-bit 285 floor + hardening gates), and G2-W4 tag."""
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+
+            # 1. cascade3-g2 enforces win_1x >= 185.0 (Q3_M): 186.0 PASS, 183.0 FAIL
+            win_186 = p / "t2_win_q3m_186.json"
+            _make_synthetic_dev_proxy_json(
+                win_186, decode_tps=186.0, step_ms=15.0, ttft_ms=180.0,
+                prefill_by_depth={1656: 5800.0, 6024: 7100.0, 11984: 7100.0, 23648: 6900.0},
+                wddm_spill_mib=0.0, peak_local_mib=15268.0, dxgi_budget_mib=15419.46,
+            )
+            rc_q3_ok, rep_q3_ok = crg.run_gate(
+                {"preset": "cascade3-g2", "dev_proxy": True, "bb_win_1x": str(win_186)}
+            )
+            self.assertEqual(rc_q3_ok, 0, [c for c in rep_q3_ok["checks"] if not c["passed"]])
+            self.assertTrue(rep_q3_ok["roofline"].get("moe_dense_roofline_skipped"))
+            self.assertIn("[CONCESSION G2-W4, approved 2026-12-31", rep_q3_ok["roofline"].get("moe_roofline_note", ""))
+            moe_chks = [c for c in rep_q3_ok["checks"] if c["name"] == "moe.roofline_scope"]
+            self.assertEqual(len(moe_chks), 1)
+            self.assertTrue(moe_chks[0]["passed"])
+            self.assertIn("[CONCESSION G2-W4, approved 2026-12-31", moe_chks[0]["detail"])
+
+            win_183 = p / "t2_win_q3m_183.json"
+            _make_synthetic_dev_proxy_json(
+                win_183, decode_tps=183.0, step_ms=15.2, ttft_ms=180.0,
+                prefill_by_depth={1656: 5800.0, 6024: 7100.0, 11984: 7100.0, 23648: 6900.0},
+                wddm_spill_mib=0.0, peak_local_mib=15268.0, dxgi_budget_mib=15419.46,
+            )
+            rc_q3_fail, rep_q3_fail = crg.run_gate(
+                {"preset": "cascade3-g2", "dev_proxy": True, "bb_win_1x": str(win_183)}
+            )
+            self.assertEqual(rc_q3_fail, 1)
+            self.assertIn("target.win_1x.decode_tps", {c["name"] for c in rep_q3_fail["checks"] if not c["passed"]})
+
+            # 2. cascade3-g2-iq4nlm enforces win_1x >= 170.0 (172 PASS, 168 FAIL) and linux_2x >= 285.0
+            win_172 = p / "t2_win_iq4_172.json"
+            _make_synthetic_dev_proxy_json(
+                win_172, decode_tps=172.0, step_ms=16.0, ttft_ms=220.0,
+                prefill_by_depth={1656: 5000.0, 6024: 6450.0, 11984: 6450.0, 23648: 6300.0},
+                wddm_spill_mib=0.0, peak_local_mib=15304.0, dxgi_budget_mib=15419.46,
+            )
+            l2_290 = p / "t2_l2_iq4_290.json"
+            _make_synthetic_dev_proxy_json(
+                l2_290, decode_tps=290.0, step_ms=9.5, ttft_ms=58.0,
+                prefill_by_depth={1656: 8900.0, 6024: 9800.0, 11984: 9800.0, 23648: 9400.0},
+                wddm_spill_mib=None, world_size=2,
+            )
+            rc_iq_ok, rep_iq_ok = crg.run_gate(
+                {
+                    "preset": "cascade3-g2-iq4nlm",
+                    "dev_proxy": True,
+                    "bb_win_1x": str(win_172),
+                    "bb_linux_2x": str(l2_290),
+                }
+            )
+            self.assertEqual(rc_iq_ok, 0, [c for c in rep_iq_ok["checks"] if not c["passed"]])
+            self.assertIn("CONCESSION G2-W4", rep_iq_ok["roofline"].get("moe_roofline_note", ""))
+
+            win_168 = p / "t2_win_iq4_168.json"
+            _make_synthetic_dev_proxy_json(
+                win_168, decode_tps=168.0, step_ms=16.4, ttft_ms=220.0,
+                prefill_by_depth={1656: 5000.0, 6024: 6450.0, 11984: 6450.0, 23648: 6300.0},
+                wddm_spill_mib=0.0, peak_local_mib=15304.0, dxgi_budget_mib=15419.46,
+            )
+            rc_iq_wfail, rep_iq_wfail = crg.run_gate(
+                {"preset": "cascade3-g2-iq4nlm", "dev_proxy": True, "bb_win_1x": str(win_168)}
+            )
+            self.assertEqual(rc_iq_wfail, 1)
+            self.assertIn("target.win_1x.decode_tps", {c["name"] for c in rep_iq_wfail["checks"] if not c["passed"]})
+
+            l2_280 = p / "t2_l2_iq4_280.json"
+            _make_synthetic_dev_proxy_json(
+                l2_280, decode_tps=280.0, step_ms=9.8, ttft_ms=58.0,
+                prefill_by_depth={1656: 8900.0, 6024: 9800.0, 11984: 9800.0, 23648: 9400.0},
+                wddm_spill_mib=None, world_size=2,
+            )
+            rc_iq_l2fail, rep_iq_l2fail = crg.run_gate(
+                {"preset": "cascade3-g2-iq4nlm", "dev_proxy": True, "bb_linux_2x": str(l2_280)}
+            )
+            self.assertEqual(rc_iq_l2fail, 1)
+            self.assertIn("target.linux_2x.decode_tps", {c["name"] for c in rep_iq_l2fail["checks"] if not c["passed"]})
+
+            # 3. cascade3-g2-q8 (G2-N1): 222 t/s Q8_0 PASSES (not compared against 4-bit 285 floor),
+            #    while >2% regression vs legacy Q8_0 (218.1 -> 210.0) FAILS and hardening violations FAIL!
+            l2_q8_ok = p / "t2_l2_q8_ok.json"
+            _make_synthetic_dev_proxy_json(
+                l2_q8_ok, decode_tps=222.0, step_ms=13.0, ttft_ms=68.0,
+                prefill_by_depth={1656: 6300.0, 6024: 6700.0, 11984: 6900.0, 23648: 6500.0},
+                wddm_spill_mib=None, world_size=2,
+            )
+            rc_q8_ok, rep_q8_ok = crg.run_gate(
+                {"preset": "cascade3-g2-q8", "dev_proxy": True, "bb_linux_2x": str(l2_q8_ok)}
+            )
+            self.assertEqual(rc_q8_ok, 0, [c for c in rep_q8_ok["checks"] if not c["passed"]])
+            self.assertNotIn("target.linux_2x.decode_tps", {c["name"] for c in rep_q8_ok["checks"]})
+            leg_q8_chk = [c for c in rep_q8_ok["checks"] if c["name"] == "legacy.linux_2x.decode_tps"][0]
+            self.assertIn("G2-N1", leg_q8_chk["detail"])
+            self.assertIn("CONCESSION G2-W4", rep_q8_ok["roofline"].get("moe_roofline_note", ""))
+
+            l2_q8_slow = p / "t2_l2_q8_slow.json"
+            _make_synthetic_dev_proxy_json(
+                l2_q8_slow, decode_tps=210.0, step_ms=13.8, ttft_ms=68.0,
+                prefill_by_depth={1656: 6300.0, 6024: 6700.0, 11984: 6900.0, 23648: 6500.0},
+                wddm_spill_mib=None, world_size=2,
+            )
+            rc_q8_slow, rep_q8_slow = crg.run_gate(
+                {"preset": "cascade3-g2-q8", "dev_proxy": True, "bb_linux_2x": str(l2_q8_slow)}
+            )
+            self.assertEqual(rc_q8_slow, 1)
+            self.assertIn("legacy.linux_2x.decode_tps", {c["name"] for c in rep_q8_slow["checks"] if not c["passed"]})
+
+            l2_q8_hard_fail = p / "t2_l2_q8_hard_fail.json"
+            _make_synthetic_dev_proxy_json(
+                l2_q8_hard_fail, decode_tps=222.0, step_ms=13.0, ttft_ms=68.0,
+                prefill_by_depth={1656: 6300.0, 6024: 6700.0, 11984: 6900.0, 23648: 6500.0},
+                cached_tokens_phase1=32, wddm_spill_mib=None, world_size=2,
+            )
+            rc_q8_hf, rep_q8_hf = crg.run_gate(
+                {"preset": "cascade3-g2-q8", "dev_proxy": True, "bb_linux_2x": str(l2_q8_hard_fail)}
+            )
+            self.assertEqual(rc_q8_hf, 1)
+            self.assertIn("linux_2x.cold_cache_hygiene", {c["name"] for c in rep_q8_hf["checks"] if not c["passed"]})
+
+            # CLI --preset supports both cascade3-g2-iq4nlm and cascade3-g2-q8 cleanly
+            rc_cli, out_cli, _ = self._run_cli(
+                ["--preset", "cascade3-g2-q8", "--dev-proxy", "--bb-linux-2x", str(l2_q8_ok)]
+            )
+            self.assertEqual(rc_cli, 0)
+            self.assertIn("CONCESSION G2-W4", out_cli)
+            self.assertIn("G2-N1", out_cli)
+
 
 if __name__ == "__main__":
     unittest.main()

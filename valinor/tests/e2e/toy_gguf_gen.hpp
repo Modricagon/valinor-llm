@@ -148,15 +148,18 @@ struct ToyMuseMmprojConfig {
 // Pure C++20 FP64-accumulated CPU reference forward pass reading exact quantized weights
 // directly from the GGUF file (verifying end-to-end GPU output against ground truth).
 // Optional (kv_k_dtype, kv_v_dtype) simulates exact split-scale KV cache quantization round-trip.
+// Optional fp16_wmma_input_rounding rounds GEMM operands and FP16 intermediate buffers to IEEE
+// binary16, matching the unified T=1..16 Wave32 FP16-input WMMA GPU contract.
 [[nodiscard]] core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
     const std::filesystem::path& gguf_path,
     std::span<const int32_t> tokens,
     const std::optional<engine::LoopConfig>& loop_override = std::nullopt,
     engine::kernels::KvDtype kv_k_dtype = engine::kernels::KvDtype::Unknown,
     engine::kernels::KvDtype kv_v_dtype = engine::kernels::KvDtype::Unknown,
-    const engine::LoopAdapter* loop_adapter = nullptr);
+    const engine::LoopAdapter* loop_adapter = nullptr,
+    bool fp16_wmma_input_rounding = false);
 
-// Autoregressive greedy decode using the exact FP64 CPU reference.
+// Autoregressive greedy decode using the exact FP64 CPU reference (with optional FP16-WMMA rounding).
 [[nodiscard]] core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
     const std::filesystem::path& gguf_path,
     std::span<const int32_t> prompt_tokens,
@@ -165,7 +168,8 @@ struct ToyMuseMmprojConfig {
     const std::optional<engine::LoopConfig>& loop_override = std::nullopt,
     engine::kernels::KvDtype kv_k_dtype = engine::kernels::KvDtype::Unknown,
     engine::kernels::KvDtype kv_v_dtype = engine::kernels::KvDtype::Unknown,
-    const engine::LoopAdapter* loop_adapter = nullptr);
+    const engine::LoopAdapter* loop_adapter = nullptr,
+    bool fp16_wmma_input_rounding = false);
 
 // Clean-room GGUF v3 binary writer emitting a ~1 MiB 3-layer toy nemotron_h_moe (Mamba2 + MoE + NoPE Attn).
 [[nodiscard]] core::Status write_toy_cascade3_gguf(

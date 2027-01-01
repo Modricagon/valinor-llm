@@ -493,12 +493,10 @@ TEST_CASE("WP1.6 Independent (K_T, V_T) End-to-End: (F16,F16), (Q8,Q8), (Q6,Q4)"
     };
     const std::vector<KvPair> pairs = {
         {EngineKvDtype::F16, EngineKvDtype::F16, 0.05f, 0.999, true},
-        // 8-bit quantized KV with unified FP16-WMMA T=1..16 decode can cross a single 1/127 bin
-        // threshold on a near-tied synthetic logit vs the FP64 CPU ref while holding max_diff<=0.05,
-        // cosine>=0.999, exact argmax, and bit-exact Graph==NoGraph equivalence.
-        {EngineKvDtype::Q8,  EngineKvDtype::Q8,  0.05f, 0.999, false},
-        // 4-bit V quantization has 1/15 (~6.7%) bin step; 1e-4 FP16 vs FP64 activation boundary
-        // differences can cross a single 4-bit bin threshold while preserving cosine > 0.998 & argmax.
+        // M7-3: Unified T=1..16 Wave32 FP16-input WMMA parity restored via fp16_wmma_input_rounding=true.
+        {EngineKvDtype::Q8,  EngineKvDtype::Q8,  0.05f, 0.999, true},
+        // 4-bit V quantization has 1/15 (~6.7%) bin step; tiny activation boundary differences
+        // can cross a single 4-bit bin threshold while preserving cosine > 0.998 & exact argmax.
         {EngineKvDtype::Q6,  EngineKvDtype::Q4,  0.25f, 0.998, false},
     };
 
@@ -506,10 +504,11 @@ TEST_CASE("WP1.6 Independent (K_T, V_T) End-to-End: (F16,F16), (Q8,Q8), (Q6,Q4)"
         CAPTURE(valinor::engine::kernels::kv_dtype_name(pair.k));
         CAPTURE(valinor::engine::kernels::kv_dtype_name(pair.v));
 
-        // Exact quantized-KV CPU reference for (pair.k, pair.v)
+        // Exact quantized-KV CPU reference with FP16-input WMMA operand rounding matching GPU T=1..16
         std::vector<float> qref_logits0;
         auto qref_toks = muse_glimmer_cpu_reference_greedy(
-            gguf_path, prompt, 8u, &qref_logits0, std::nullopt, pair.k, pair.v);
+            gguf_path, prompt, 8u, &qref_logits0, std::nullopt, pair.k, pair.v,
+            /*loop_adapter=*/nullptr, /*fp16_wmma_input_rounding=*/true);
         REQUIRE_MESSAGE(qref_toks.ok(), qref_toks.status().to_string());
 
         auto runner = make_muse_glimmer_runner();

@@ -51,6 +51,7 @@ Stdlib-only Python 3 CLI enforcing Milestone Gate G1C -> G5 criteria:
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import dataclasses
 import json
@@ -471,7 +472,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         },
     },
     "cascade3-g2": {
-        "description": "Gate G2 — Nemotron-Labs-Cascade-3-30B-A3B (IQ4_NL_M / Q3_M / Q8_0) + DFlash2 (ADR-0011)",
+        "description": "Gate G2 — Nemotron-Labs-Cascade-3-30B-A3B (Linux 1x/2x IQ4_NL_M; Win11 Q3_M >= 185 t/s) + DFlash2 (ADR-0011)",
         "arch": "nemotron_h_moe",
         "is_moe": True,
         "baseline_weight_profile": WEIGHT_PROFILE_LEGACY,
@@ -563,6 +564,72 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         },
     },
 }
+
+
+def _register_derived_cascade3_presets() -> None:
+    """Register quant-specific Cascade-3 Gate G2 presets derived from cascade3-g2.
+
+    - cascade3-g2-iq4nlm: Win11 RX 9070 XT IQ4_NL_M >= 170.0 t/s (legacy v1.1.2 IQ4_NL_M 166.6 t/s)
+      while keeping Linux 1x/2x IQ4_NL_M targets (>= 235 / >= 285 t/s) unchanged.
+    - cascade3-g2-q8 (G2-N1): Q8_0 gated <= 2% vs legacy v1.1.2 Q8_0 (218.1 t/s on 2x TP, 107.2 t/s
+      on 1x Linux) without imposing the 4-bit IQ4_NL_M 285.0 t/s floor, while enforcing all
+      hardening, rocprofv3 (G2-W1), and MoE roofline (G2-W4) gates.
+    """
+    iq4nlm = copy.deepcopy(PRESETS["cascade3-g2"])
+    iq4nlm["description"] = (
+        "Gate G2 — Nemotron-Labs-Cascade-3-30B-A3B "
+        "(IQ4_NL_M: Win11 >= 170 t/s, Linux 2x >= 285 t/s) + DFlash2 (ADR-0011)"
+    )
+    iq4nlm["quant_variant"] = "iq4_nl_m"
+    # Authoritative Legacy Valinor v1.1.2 Win11 IQ4_NL_M + DFlash2 baseline (docs/DETAILED-BENCHMARKS.md)
+    iq4nlm["legacy_baseline"]["win_1x"] = {
+        "decode_tps": 166.6,
+        "p99_ms": 26.3,
+        "ttft_ms": 270.0,
+        "prefill_2k": 2941.0,
+        "prefill_8k": 5186.0,
+        "prefill_16k": 5799.0,
+        "prefill_32k": 6078.0,
+    }
+    iq4nlm["hard_targets"]["win_1x"] = {
+        "decode_tps": 170.0,
+    }
+    PRESETS["cascade3-g2-iq4nlm"] = iq4nlm
+
+    q8 = copy.deepcopy(PRESETS["cascade3-g2"])
+    q8["description"] = (
+        "Gate G2 — Nemotron-Labs-Cascade-3-30B-A3B "
+        "(Q8_0: <=2% vs legacy Q8_0 without 4-bit 285 t/s floor; G2-N1) + DFlash2 (ADR-0011)"
+    )
+    q8["quant_variant"] = "q8_0"
+    q8["legacy_decode_note"] = " [G2-N1: Q8_0 gated <=2% vs legacy Q8_0; 4-bit IQ4_NL_M 285.0 t/s floor N/A]"
+    # Authoritative Legacy Valinor v1.1.2 Q8_0 + DFlash2 baselines (docs/DETAILED-BENCHMARKS.md)
+    q8["legacy_baseline"] = {
+        "linux_1x": {
+            "decode_tps": 107.2,
+            "p99_ms": 42.1,
+            "ttft_ms": 792.0,
+            "prefill_2k": 1364.0,
+            "prefill_8k": 3139.0,
+            "prefill_16k": 3292.0,
+            "prefill_32k": 3597.0,
+        },
+        "linux_2x": {
+            "decode_tps": 218.1,
+            "p99_ms": 20.6,
+            "ttft_ms": 75.0,
+            "prefill_2k": 6086.0,
+            "prefill_8k": 6506.0,
+            "prefill_16k": 6777.0,
+            "prefill_32k": 6273.0,
+        },
+    }
+    # G2-N1: 8-bit Q8_0 is not gated against 4-bit IQ4_NL_M / Q3_M decode floors.
+    q8["hard_targets"] = {}
+    PRESETS["cascade3-g2-q8"] = q8
+
+
+_register_derived_cascade3_presets()
 
 
 # Exact Zone 1 pure host library scope (matching valinor/CMakeLists.txt & Gate G1/G1B llvm-cov)
@@ -4457,6 +4524,8 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
                 )
                 if preset_name == "muse-g1d" and topo_key == "linux_1x" and mkey in ("cold_ttft_ms", "warm_ttft_ms"):
                     cr.detail += " [CONCESSION G1D-W2, approved 2026-12-30, see CONCESSIONS-AND-WAIVERS.md]"
+                if mkey == "decode_tps" and preset.get("legacy_decode_note"):
+                    cr.detail += str(preset["legacy_decode_note"])
                 checks.append(cr)
             if (not (is_weighted and "self" in blocked_modes)) and (mkey in self_base.get(topo_key, {})):
                 self_ref = float(self_base[topo_key][mkey])
@@ -4518,6 +4587,26 @@ def run_gate(cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         else {}
     )
     t1_l1 = tier1_metrics.get("linux_1x")
+    if is_moe_preset and (topo_metrics or tier1_metrics or cal_roof_blk):
+        # [CONCESSION G2-W4, approved 2026-12-31, see CONCESSIONS-AND-WAIVERS.md]:
+        # Sparse MoE routed active-expert weight/FLOP footprints vary per token, so dense
+        # fixed-weight/fixed-FLOP roofline floors are skipped and replaced by rocprofv3 overhead
+        # (<=15% active), WDDM 0 MiB spill / DXGI LocalBudget, and <=2% legacy / hard-target gates.
+        moe_roofline_note = (
+            f"Dense fixed-weight/fixed-FLOP roofline floors skipped for sparse MoE preset "
+            f"'{preset_name}' (routed active-expert footprint varies per token; "
+            f"enforced via rocprofv3 overhead, WDDM 0 MiB spill, and <=2% legacy / hard-target gates) "
+            f"[CONCESSION G2-W4, approved 2026-12-31, see CONCESSIONS-AND-WAIVERS.md]"
+        )
+        report["roofline"]["moe_dense_roofline_skipped"] = True
+        report["roofline"]["moe_roofline_note"] = moe_roofline_note
+        checks.append(
+            CheckResult(
+                name="moe.roofline_scope",
+                passed=True,
+                detail=moe_roofline_note,
+            )
+        )
     if (not is_moe_preset) and ("linux_1x" in topo_metrics or t1_l1 or (cal_roof_blk and not dev_proxy)):
         sustained_read = float(hw_linux.get("sustained_read_gbps", 782.64))
         total_bytes = float(model_cfg.get("total_spec_weight_bytes", 16_795_044_256))
@@ -5906,6 +5995,85 @@ def run_selftest() -> int:
         assert rc_1x_fail == 1 and any(
             "non_gemm_non_fa_wall_pct" in c["name"] and not c["passed"] for c in rep_1x_fail["checks"]
         ), f"1x Cascade-3 must stay strictly <= 18.5% unprofiled: {rep_1x_fail['checks']}"
+
+        # Case 9c (M7-1b): cascade3-g2 (Win11 Q3_M >= 185), cascade3-g2-iq4nlm (Win11 IQ4_NL_M >= 170,
+        # Linux 2x >= 285), cascade3-g2-q8 (G2-N1 <=2% vs legacy Q8_0 without 4-bit 285 floor), & G2-W4 tag
+        assert "cascade3-g2-iq4nlm" in PRESETS and PRESETS["cascade3-g2-iq4nlm"]["is_moe"] is True
+        assert "cascade3-g2-q8" in PRESETS and PRESETS["cascade3-g2-q8"]["is_moe"] is True
+        assert "G2-W4" in rep_c3_ok["roofline"].get("moe_roofline_note", "")
+        assert any(
+            c["name"] == "moe.roofline_scope" and c["passed"] and "CONCESSION G2-W4" in c["detail"]
+            for c in rep_c3_ok["checks"]
+        ), f"Expected G2-W4 MoE roofline note on cascade3-g2: {rep_c3_ok['checks']}"
+
+        # cascade3-g2 enforces win_1x >= 185.0 (Q3_M): 186.0 PASS, 183.0 FAIL
+        bb_c3_win_186 = td / "bb_c3_win_186.json"
+        _make_synthetic_bb_json(
+            bb_c3_win_186, decode_tps=186.0, step_ms=14.0, ttft_ms=180.0,
+            prefill_by_depth={2048: 5800.0, 8192: 7100.0, 16384: 7100.0, 32768: 6900.0},
+        )
+        rc_w186, rep_w186 = run_gate({"preset": "cascade3-g2", "bb_win_1x": str(bb_c3_win_186)})
+        assert rc_w186 == 0, f"Expected cascade3-g2 win_1x 186 PASS: {[c for c in rep_w186['checks'] if not c['passed']]}"
+        bb_c3_win_183 = td / "bb_c3_win_183.json"
+        _make_synthetic_bb_json(
+            bb_c3_win_183, decode_tps=183.0, step_ms=14.2, ttft_ms=180.0,
+            prefill_by_depth={2048: 5800.0, 8192: 7100.0, 16384: 7100.0, 32768: 6900.0},
+        )
+        rc_w183, rep_w183 = run_gate({"preset": "cascade3-g2", "bb_win_1x": str(bb_c3_win_183)})
+        assert rc_w183 == 1 and any(
+            c["name"] == "target.win_1x.decode_tps" and not c["passed"] for c in rep_w183["checks"]
+        ), f"Expected cascade3-g2 win_1x 183 FAIL (<185): {rep_w183['checks']}"
+
+        # cascade3-g2-iq4nlm enforces win_1x >= 170.0 (172 PASS, 168 FAIL) and linux_2x >= 285.0
+        bb_c3_win_172 = td / "bb_c3_win_172.json"
+        _make_synthetic_bb_json(
+            bb_c3_win_172, decode_tps=172.0, step_ms=16.0, ttft_ms=220.0,
+            prefill_by_depth={2048: 5000.0, 8192: 6450.0, 16384: 6450.0, 32768: 6300.0},
+        )
+        rc_iq_ok, rep_iq_ok = run_gate(
+            {"preset": "cascade3-g2-iq4nlm", "bb_win_1x": str(bb_c3_win_172), "bb_linux_2x": str(bb_c3_l2)}
+        )
+        assert rc_iq_ok == 0, f"Expected cascade3-g2-iq4nlm PASS at 172/340: {[c for c in rep_iq_ok['checks'] if not c['passed']]}"
+        assert "CONCESSION G2-W4" in rep_iq_ok["roofline"].get("moe_roofline_note", "")
+
+        bb_c3_win_168 = td / "bb_c3_win_168.json"
+        _make_synthetic_bb_json(
+            bb_c3_win_168, decode_tps=168.0, step_ms=16.4, ttft_ms=220.0,
+            prefill_by_depth={2048: 5000.0, 8192: 6450.0, 16384: 6450.0, 32768: 6300.0},
+        )
+        rc_iq_fail, rep_iq_fail = run_gate({"preset": "cascade3-g2-iq4nlm", "bb_win_1x": str(bb_c3_win_168)})
+        assert rc_iq_fail == 1 and any(
+            c["name"] == "target.win_1x.decode_tps" and not c["passed"] for c in rep_iq_fail["checks"]
+        ), f"Expected cascade3-g2-iq4nlm win_1x 168 FAIL (<170): {rep_iq_fail['checks']}"
+
+        rc_iq_l2_fail, rep_iq_l2_fail = run_gate({"preset": "cascade3-g2-iq4nlm", "bb_linux_2x": str(bb_c3_l2_slow)})
+        assert rc_iq_l2_fail == 1 and any(
+            c["name"] == "target.linux_2x.decode_tps" and not c["passed"] for c in rep_iq_l2_fail["checks"]
+        ), f"Expected cascade3-g2-iq4nlm linux_2x 270 FAIL (<285): {rep_iq_l2_fail['checks']}"
+
+        # cascade3-g2-q8 (G2-N1): 220 t/s Q8_0 on linux_2x PASSES (no 4-bit 285 floor),
+        # while 210 t/s (>2% below 218.1 legacy Q8_0) FAILS legacy.linux_2x.decode_tps!
+        bb_c3_q8_ok = td / "bb_c3_q8_ok.json"
+        _make_synthetic_bb_json(
+            bb_c3_q8_ok, decode_tps=220.0, step_ms=13.0, ttft_ms=68.0,
+            prefill_by_depth={2048: 6300.0, 8192: 6700.0, 16384: 6900.0, 32768: 6500.0},
+        )
+        rc_q8_ok, rep_q8_ok = run_gate({"preset": "cascade3-g2-q8", "bb_linux_2x": str(bb_c3_q8_ok)})
+        assert rc_q8_ok == 0, f"Expected cascade3-g2-q8 220 t/s PASS: {[c for c in rep_q8_ok['checks'] if not c['passed']]}"
+        assert "CONCESSION G2-W4" in rep_q8_ok["roofline"].get("moe_roofline_note", "")
+        assert any(
+            c["name"] == "legacy.linux_2x.decode_tps" and "G2-N1" in c["detail"] for c in rep_q8_ok["checks"]
+        )
+
+        bb_c3_q8_slow = td / "bb_c3_q8_slow.json"
+        _make_synthetic_bb_json(
+            bb_c3_q8_slow, decode_tps=210.0, step_ms=13.8, ttft_ms=68.0,
+            prefill_by_depth={2048: 6300.0, 8192: 6700.0, 16384: 6900.0, 32768: 6500.0},
+        )
+        rc_q8_fail, rep_q8_fail = run_gate({"preset": "cascade3-g2-q8", "bb_linux_2x": str(bb_c3_q8_slow)})
+        assert rc_q8_fail == 1 and any(
+            c["name"] == "legacy.linux_2x.decode_tps" and not c["passed"] for c in rep_q8_fail["checks"]
+        ), f"Expected cascade3-g2-q8 210 t/s FAIL vs 218.1 legacy Q8_0: {rep_q8_fail['checks']}"
 
     print(
         "[check_roofline_gate] self-test PASS "

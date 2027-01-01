@@ -1633,13 +1633,26 @@ class TestDevServerBenchHardening(unittest.TestCase):
         self.assertFalse(res_bad["invariants"]["request_log_completeness"]["pass"])
 
     def test_21_multiturn_chat_unique_system_nonce_per_pass(self) -> None:
-        """Every pass of _run_multiturn_chat_pass must prepend a unique system nonce on Turn 1
-        so templates with long default system headers (e.g. Muse ATEM) never cross-hit Pass 1."""
+        """M7-2: Every pass of _run_multiturn_chat_pass must prepend a unique system nonce on Turn 1,
+        request KV isolation (POST /dev/reconfigure {"clear_kv": true}) before Pass 1+ Turn 1,
+        and strictly enforce cached_tokens == 0 on Turn 1 for ALL passes (p_idx >= 0)."""
         seen_turn1_sys: List[str] = []
+        call_log: List[Tuple[str, Any]] = []
 
         class _FakeClient:
+            def __init__(self, reconf_status: int = 200) -> None:
+                self._reconf_status = reconf_status
+
+            def post_json(
+                self, path: str, payload: Dict[str, Any], timeout: Optional[float] = None
+            ) -> Tuple[int, Optional[Dict[str, Any]], str]:
+                _ = timeout
+                call_log.append(("post_json", (path, dict(payload))))
+                return self._reconf_status, {"status": "ok"} if self._reconf_status == 200 else None, ""
+
             def post_chat_stream(self, payload: Dict[str, Any], **_kw: Any) -> Dict[str, Any]:
                 msgs = payload["messages"]
+                call_log.append(("post_chat_stream", len(msgs)))
                 if len(msgs) == 2:
                     self.assert_turn1(msgs)
                     seen_turn1_sys.append(msgs[0]["content"])
@@ -1667,31 +1680,72 @@ class TestDevServerBenchHardening(unittest.TestCase):
                 assert msgs[0]["role"] == "system" and msgs[0]["content"].startswith("Session ")
                 assert msgs[1]["role"] == "user"
 
-        cli = _FakeClient()
-        for p_idx in range(2):
-            _rec, violations, errs = dsb._run_multiturn_chat_pass(
-                client=cli,  # type: ignore[arg-type]
-                model="test",
-                cat="chat",
-                pid="chat-1",
-                p_idx=p_idx,
-                turns=["First question", "Second follow-up"],
-                max_tokens=64,
-                temperature=0.0,
-                seed=42,
-                burst_threshold_ms=2.0,
-            )
-            self.assertEqual(violations, 0)
-            self.assertEqual(errs, [])
+        cli = _FakeClient(reconf_status=200)
+        rec0, violations0, errs0 = dsb._run_multiturn_chat_pass(
+            client=cli,  # type: ignore[arg-type]
+            model="test",
+            cat="chat",
+            pid="chat-1",
+            p_idx=0,
+            turns=["First question", "Second follow-up"],
+            max_tokens=64,
+            temperature=0.0,
+            seed=42,
+            burst_threshold_ms=2.0,
+        )
+        self.assertEqual(violations0, 0)
+        self.assertEqual(errs0, [])
+        self.assertFalse(rec0["kv_clear_attempted"])
+        self.assertIsNone(rec0["kv_clear_http_status"])
+        # Pass 0 MUST NOT call POST /dev/reconfigure
+        self.assertEqual([c[0] for c in call_log], ["post_chat_stream", "post_chat_stream"])
+
+        call_log.clear()
+        rec1, violations1, errs1 = dsb._run_multiturn_chat_pass(
+            client=cli,  # type: ignore[arg-type]
+            model="test",
+            cat="chat",
+            pid="chat-1",
+            p_idx=1,
+            turns=["First question", "Second follow-up"],
+            max_tokens=64,
+            temperature=0.0,
+            seed=42,
+            burst_threshold_ms=2.0,
+        )
+        self.assertEqual(violations1, 0)
+        self.assertEqual(errs1, [])
+        self.assertTrue(rec1["kv_clear_attempted"])
+        self.assertEqual(rec1["kv_clear_http_status"], 200)
+        self.assertTrue(rec1["kv_clear_ok"])
+        # Pass 1 MUST call POST /dev/reconfigure {"clear_kv": True} strictly BEFORE Turn 1!
+        self.assertEqual(call_log[0], ("post_json", ("/dev/reconfigure", {"clear_kv": True})))
+        self.assertEqual(call_log[1], ("post_chat_stream", 2))
+        self.assertEqual(call_log[2], ("post_chat_stream", 4))
         self.assertEqual(len(seen_turn1_sys), 2)
         self.assertNotEqual(seen_turn1_sys[0], seen_turn1_sys[1])
 
-        # Verify immutable template preamble handling on Turn 1:
-        #   - p_idx=0 must strictly reject any cached_tokens > 0 (even 32)
-        #   - p_idx=1 allows <= 32 (2 KV blocks of immutable pre-system template header)
-        #   - p_idx=1 still strictly rejects cross-pass leaks > 32 (e.g. 64 or 144)
-        class _PreambleClient(_FakeClient):
-            def __init__(self, t1_cached: int) -> None:
+        # Graceful fallback when targeting an external server without --enable-dev-reconfigure (403/404):
+        # Pass 1 still succeeds cleanly when Turn 1 returns cached_tokens == 0.
+        for status_code in (403, 404):
+            rec_ext, v_ext, e_ext = dsb._run_multiturn_chat_pass(
+                client=_FakeClient(reconf_status=status_code),  # type: ignore[arg-type]
+                model="test", cat="chat", pid="chat-1", p_idx=1,
+                turns=["Q1", "Q2"], max_tokens=64, temperature=0.0, seed=42, burst_threshold_ms=2.0,
+            )
+            self.assertEqual(v_ext, 0)
+            self.assertEqual(e_ext, [])
+            self.assertTrue(rec_ext["kv_clear_attempted"])
+            self.assertEqual(rec_ext["kv_clear_http_status"], status_code)
+            self.assertFalse(rec_ext["kv_clear_ok"])
+
+        # Strict 0 cold-cache enforcement on Turn 1 for ALL passes (p_idx == 0 AND p_idx >= 1):
+        #   - p_idx=0 with cached_tokens=32 -> FAIL
+        #   - p_idx=1 with cached_tokens=32 -> NOW STRICTLY FAILS (no silent <=32 preamble carve-out!)
+        #   - p_idx=1 with cached_tokens=1 -> FAIL
+        class _LeakingClient(_FakeClient):
+            def __init__(self, t1_cached: int, reconf_status: int = 200) -> None:
+                super().__init__(reconf_status=reconf_status)
                 self._t1_cached = t1_cached
 
             def post_chat_stream(self, payload: Dict[str, Any], **_kw: Any) -> Dict[str, Any]:
@@ -1701,28 +1755,87 @@ class TestDevServerBenchHardening(unittest.TestCase):
                 return rec
 
         _, v0, e0 = dsb._run_multiturn_chat_pass(
-            client=_PreambleClient(32),  # type: ignore[arg-type]
+            client=_LeakingClient(32),  # type: ignore[arg-type]
             model="test", cat="chat", pid="chat-1", p_idx=0,
             turns=["Q1"], max_tokens=64, temperature=0.0, seed=42, burst_threshold_ms=2.0,
         )
         self.assertEqual(v0, 1)
-        self.assertTrue(any("cold-cache violation" in x for x in e0))
+        self.assertTrue(any("cold-cache violation" in x and "> 0" in x for x in e0))
 
-        _, v1_ok, e1_ok = dsb._run_multiturn_chat_pass(
-            client=_PreambleClient(32),  # type: ignore[arg-type]
+        _, v1_32, e1_32 = dsb._run_multiturn_chat_pass(
+            client=_LeakingClient(32, reconf_status=200),  # type: ignore[arg-type]
             model="test", cat="chat", pid="chat-1", p_idx=1,
             turns=["Q1"], max_tokens=64, temperature=0.0, seed=42, burst_threshold_ms=2.0,
         )
-        self.assertEqual(v1_ok, 0)
-        self.assertEqual(e1_ok, [])
+        self.assertEqual(v1_32, 1)
+        self.assertTrue(any("cold-cache violation" in x and "cached_tokens=32 > 0" in x for x in e1_32))
 
-        _, v1_bad, e1_bad = dsb._run_multiturn_chat_pass(
-            client=_PreambleClient(64),  # type: ignore[arg-type]
+        _, v1_403, e1_403 = dsb._run_multiturn_chat_pass(
+            client=_LeakingClient(32, reconf_status=403),  # type: ignore[arg-type]
             model="test", cat="chat", pid="chat-1", p_idx=1,
             turns=["Q1"], max_tokens=64, temperature=0.0, seed=42, burst_threshold_ms=2.0,
         )
-        self.assertEqual(v1_bad, 1)
-        self.assertTrue(any("cold-cache violation" in x for x in e1_bad))
+        self.assertEqual(v1_403, 1)
+        self.assertTrue(any("--enable-dev-reconfigure" in x and "HTTP 403" in x for x in e1_403))
+
+        _, v1_1, e1_1 = dsb._run_multiturn_chat_pass(
+            client=_LeakingClient(1, reconf_status=200),  # type: ignore[arg-type]
+            model="test", cat="chat", pid="chat-1", p_idx=1,
+            turns=["Q1"], max_tokens=64, temperature=0.0, seed=42, burst_threshold_ms=2.0,
+        )
+        self.assertEqual(v1_1, 1)
+        self.assertTrue(any("cached_tokens=1 > 0" in x for x in e1_1))
+
+    def test_22_http_client_post_json_real_loopback(self) -> None:
+        """Verify HttpClient.post_json handles 200, 403, and 404 JSON responses cleanly."""
+        import http.server
+        import threading
+
+        received: List[Tuple[str, Dict[str, Any]]] = []
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                _ = (fmt, args)
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                received.append((self.path, body))
+                if self.path == "/dev/reconfigure":
+                    code = 200 if body.get("clear_kv") else 403
+                    resp = {"status": "ok"} if code == 200 else {"error": "feature_disabled"}
+                else:
+                    code = 404
+                    resp = {"error": "not_found"}
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            host, port = srv.server_address
+            cli = dsb.HttpClient(f"http://{host}:{port}", timeout=5.0)
+            st200, d200, err200 = cli.post_json("/dev/reconfigure", {"clear_kv": True})
+            self.assertEqual(st200, 200)
+            self.assertEqual(d200, {"status": "ok"})
+            self.assertEqual(err200, "")
+
+            st403, d403, _ = cli.post_json("/dev/reconfigure", {"clear_kv": False})
+            self.assertEqual(st403, 403)
+            self.assertEqual(d403, {"error": "feature_disabled"})
+
+            st404, d404, _ = cli.post_json("/missing", {"x": 1})
+            self.assertEqual(st404, 404)
+            self.assertEqual(d404, {"error": "not_found"})
+            self.assertEqual(received[0], ("/dev/reconfigure", {"clear_kv": True}))
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

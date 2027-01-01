@@ -5,6 +5,7 @@
 #include "valinor/engine/kernels/mamba2.hpp"
 #include "valinor/engine/kernels/moe_kernels.hpp"
 #include "valinor/engine/kernels/quant_repack.hpp"
+#include "valinor/engine/kernels/reference_cpu.hpp"
 
 #include <algorithm>
 #include <array>
@@ -442,15 +443,18 @@ void apply_interleaved_rope_f64(double* vec, uint32_t rope_dim, uint32_t pos, do
     }
 }
 
-void matvec_f64(const float* W, const double* x, double* y, uint32_t N, uint32_t K) noexcept {
-    for (uint32_t n = 0u; n < N; ++n) {
-        const float* row = W + static_cast<size_t>(n) * K;
-        double acc = 0.0;
-        for (uint32_t k = 0u; k < K; ++k) {
-            acc += static_cast<double>(row[k]) * x[k];
-        }
-        y[n] = acc;
-    }
+void matvec_f64(
+    const float* W,
+    const double* x,
+    double* y,
+    uint32_t N,
+    uint32_t K,
+    bool fp16_wmma_input_rounding = false) noexcept {
+    cpu_reference_matvec_f64(
+        std::span<const float>(W, static_cast<size_t>(N) * K),
+        std::span<const double>(x, K),
+        std::span<double>(y, N),
+        N, K, fp16_wmma_input_rounding);
 }
 
 core::Result<std::vector<float>> load_matrix_f32_cpu(
@@ -859,7 +863,8 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
     const std::optional<engine::LoopConfig>& loop_override,
     engine::kernels::KvDtype kv_k_dtype,
     engine::kernels::KvDtype kv_v_dtype,
-    const engine::LoopAdapter* loop_adapter) {
+    const engine::LoopAdapter* loop_adapter,
+    bool fp16_wmma_input_rounding) {
     if (tokens.empty()) {
         return Status::Error(ErrorCode::InvalidArgument, "CPU reference requires non-empty tokens");
     }
@@ -1084,11 +1089,19 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
             }
 
             rmsnorm_f64(res.data(), lw.attn_norm.data(), norm.data(), H, eps);
-            matvec_f64(lw.Wq.data(), norm.data(), q_chunk[pos].data(), n_hq * D, H);
-            matvec_f64(lw.Wk.data(), norm.data(), k.data(), n_hkv * D, H);
-            matvec_f64(lw.Wv.data(), norm.data(), v.data(), n_hkv * D, H);
+            matvec_f64(lw.Wq.data(), norm.data(), q_chunk[pos].data(), n_hq * D, H, fp16_wmma_input_rounding);
+            matvec_f64(lw.Wk.data(), norm.data(), k.data(), n_hkv * D, H, fp16_wmma_input_rounding);
+            matvec_f64(lw.Wv.data(), norm.data(), v.data(), n_hkv * D, H, fp16_wmma_input_rounding);
             if (lw.has_gate) {
-                matvec_f64(lw.Wgate.data(), norm.data(), gate_chunk[pos].data(), n_hq * D, H);
+                matvec_f64(lw.Wgate.data(), norm.data(), gate_chunk[pos].data(), n_hq * D, H, fp16_wmma_input_rounding);
+            }
+            if (fp16_wmma_input_rounding) {
+                cpu_reference_round_fp16_inplace(q_chunk[pos]);
+                cpu_reference_round_fp16_inplace(k);
+                cpu_reference_round_fp16_inplace(v);
+                if (lw.has_gate) {
+                    cpu_reference_round_fp16_inplace(gate_chunk[pos]);
+                }
             }
 
             for (uint32_t h = 0u; h < n_hq; ++h) {
@@ -1096,6 +1109,9 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
                 if (is_swa) {
                     apply_interleaved_rope_f64(q_chunk[pos].data() + h * D, rope_dim, pos, cur_fb);
                 }
+            }
+            if (fp16_wmma_input_rounding) {
+                cpu_reference_round_fp16_inplace(q_chunk[pos]);
             }
             for (uint32_t h = 0u; h < n_hkv; ++h) {
                 rmsnorm_f64(k.data() + h * D, lw.k_norm.data(), k.data() + h * D, D, eps);
@@ -1105,7 +1121,10 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
                 const size_t off = (static_cast<size_t>(pos) * n_hkv + h) * D;
                 if (is_valid_kv_dtype(kv_k_dtype)) {
                     std::vector<float> kf(D), kdq(D);
-                    for (uint32_t d = 0u; d < D; ++d) kf[d] = f16_to_f32(f32_to_f16(static_cast<float>(k[h * D + d])));
+                    for (uint32_t d = 0u; d < D; ++d) {
+                        const float kv_val = static_cast<float>(k[h * D + d]);
+                        kf[d] = fp16_wmma_input_rounding ? kv_val : f16_to_f32(f32_to_f16(kv_val));
+                    }
                     std::vector<uint8_t> tmp(static_cast<size_t>(kv_block_bytes(kv_k_dtype, 1u, D)), 0u);
                     (void)kv_quantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, kf, tmp);
                     (void)kv_dequantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, tmp, kdq);
@@ -1170,21 +1189,21 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
                 }
             }
 
-            matvec_f64(lw.Wo.data(), attn_out.data(), sub.data(), H, n_hq * D);
+            matvec_f64(lw.Wo.data(), attn_out.data(), sub.data(), H, n_hq * D, fp16_wmma_input_rounding);
             rmsnorm_f64(sub.data(), lw.post_attn_norm.data(), sub_norm.data(), H, eps);
             for (uint32_t i = 0u; i < H; ++i) {
                 res[i] += sub_norm[i];
             }
 
             rmsnorm_f64(res.data(), lw.ffn_norm.data(), norm.data(), H, eps);
-            matvec_f64(lw.Wfg.data(), norm.data(), ffn_g.data(), FFN, H);
-            matvec_f64(lw.Wfu.data(), norm.data(), ffn_u.data(), FFN, H);
+            matvec_f64(lw.Wfg.data(), norm.data(), ffn_g.data(), FFN, H, fp16_wmma_input_rounding);
+            matvec_f64(lw.Wfu.data(), norm.data(), ffn_u.data(), FFN, H, fp16_wmma_input_rounding);
             for (uint32_t i = 0u; i < FFN; ++i) {
                 const double g = ffn_g[i];
                 const double silu = g / (1.0 + std::exp(-g));
                 ffn_h[i] = silu * ffn_u[i];
             }
-            matvec_f64(lw.Wfd.data(), ffn_h.data(), sub.data(), H, FFN);
+            matvec_f64(lw.Wfd.data(), ffn_h.data(), sub.data(), H, FFN, fp16_wmma_input_rounding);
             rmsnorm_f64(sub.data(), lw.post_ffw_norm.data(), sub_norm.data(), H, eps);
             for (uint32_t i = 0u; i < H; ++i) {
                 res[i] += sub_norm[i];
@@ -1194,7 +1213,7 @@ core::Result<CpuReferenceOutput> muse_glimmer_cpu_reference_forward(
 
     for (uint32_t pos = 0u; pos < T; ++pos) {
         rmsnorm_f64(res_all[pos].data(), out_norm_r.value().data(), norm.data(), H, eps);
-        matvec_f64(W_lm_r.value().data(), norm.data(), logits.data(), V, H);
+        matvec_f64(W_lm_r.value().data(), norm.data(), logits.data(), V, H, fp16_wmma_input_rounding);
 
         int32_t best_id = 0;
         float   best_v  = -std::numeric_limits<float>::infinity();
@@ -1228,7 +1247,8 @@ core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
     const std::optional<engine::LoopConfig>& loop_override,
     engine::kernels::KvDtype kv_k_dtype,
     engine::kernels::KvDtype kv_v_dtype,
-    const engine::LoopAdapter* loop_adapter) {
+    const engine::LoopAdapter* loop_adapter,
+    bool fp16_wmma_input_rounding) {
     if (prompt_tokens.empty()) {
         return Status::Error(ErrorCode::InvalidArgument, "CPU greedy reference requires non-empty prompt");
     }
@@ -1451,17 +1471,28 @@ core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
                 }
 
                 rmsnorm_f64(res.data(), lw.attn_norm.data(), norm.data(), H, eps);
-                matvec_f64(lw.Wq.data(), norm.data(), q_chunk[ci].data(), n_hq * D, H);
-                matvec_f64(lw.Wk.data(), norm.data(), k.data(), n_hkv * D, H);
-                matvec_f64(lw.Wv.data(), norm.data(), v.data(), n_hkv * D, H);
+                matvec_f64(lw.Wq.data(), norm.data(), q_chunk[ci].data(), n_hq * D, H, fp16_wmma_input_rounding);
+                matvec_f64(lw.Wk.data(), norm.data(), k.data(), n_hkv * D, H, fp16_wmma_input_rounding);
+                matvec_f64(lw.Wv.data(), norm.data(), v.data(), n_hkv * D, H, fp16_wmma_input_rounding);
                 if (lw.has_gate) {
-                    matvec_f64(lw.Wgate.data(), norm.data(), gate_chunk[ci].data(), n_hq * D, H);
+                    matvec_f64(lw.Wgate.data(), norm.data(), gate_chunk[ci].data(), n_hq * D, H, fp16_wmma_input_rounding);
+                }
+                if (fp16_wmma_input_rounding) {
+                    cpu_reference_round_fp16_inplace(q_chunk[ci]);
+                    cpu_reference_round_fp16_inplace(k);
+                    cpu_reference_round_fp16_inplace(v);
+                    if (lw.has_gate) {
+                        cpu_reference_round_fp16_inplace(gate_chunk[ci]);
+                    }
                 }
                 for (uint32_t h = 0u; h < n_hq; ++h) {
                     rmsnorm_f64(q_chunk[ci].data() + h * D, lw.q_norm.data(), q_chunk[ci].data() + h * D, D, eps);
                     if (is_swa) {
                         apply_interleaved_rope_f64(q_chunk[ci].data() + h * D, rope_dim, pos, cur_fb);
                     }
+                }
+                if (fp16_wmma_input_rounding) {
+                    cpu_reference_round_fp16_inplace(q_chunk[ci]);
                 }
                 for (uint32_t h = 0u; h < n_hkv; ++h) {
                     rmsnorm_f64(k.data() + h * D, lw.k_norm.data(), k.data() + h * D, D, eps);
@@ -1471,7 +1502,10 @@ core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
                     const size_t off = (static_cast<size_t>(pos) * n_hkv + h) * D;
                     if (is_valid_kv_dtype(kv_k_dtype)) {
                         std::vector<float> kf(D), kdq(D);
-                        for (uint32_t d = 0u; d < D; ++d) kf[d] = f16_to_f32(f32_to_f16(static_cast<float>(k[h * D + d])));
+                        for (uint32_t d = 0u; d < D; ++d) {
+                            const float kv_val = static_cast<float>(k[h * D + d]);
+                            kf[d] = fp16_wmma_input_rounding ? kv_val : f16_to_f32(f32_to_f16(kv_val));
+                        }
                         std::vector<uint8_t> tmp(static_cast<size_t>(kv_block_bytes(kv_k_dtype, 1u, D)), 0u);
                         (void)kv_quantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, kf, tmp);
                         (void)kv_dequantize_vec_cpu(kv_k_dtype, 1u, D, 0u, 0u, 0u, tmp, kdq);
@@ -1536,21 +1570,21 @@ core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
                     }
                 }
 
-                matvec_f64(lw.Wo.data(), attn_out.data(), sub.data(), H, n_hq * D);
+                matvec_f64(lw.Wo.data(), attn_out.data(), sub.data(), H, n_hq * D, fp16_wmma_input_rounding);
                 rmsnorm_f64(sub.data(), lw.post_attn_norm.data(), sub_norm.data(), H, eps);
                 for (uint32_t i = 0u; i < H; ++i) {
                     res[i] += sub_norm[i];
                 }
 
                 rmsnorm_f64(res.data(), lw.ffn_norm.data(), norm.data(), H, eps);
-                matvec_f64(lw.Wfg.data(), norm.data(), ffn_g.data(), FFN, H);
-                matvec_f64(lw.Wfu.data(), norm.data(), ffn_u.data(), FFN, H);
+                matvec_f64(lw.Wfg.data(), norm.data(), ffn_g.data(), FFN, H, fp16_wmma_input_rounding);
+                matvec_f64(lw.Wfu.data(), norm.data(), ffn_u.data(), FFN, H, fp16_wmma_input_rounding);
                 for (uint32_t i = 0u; i < FFN; ++i) {
                     const double g = ffn_g[i];
                     const double silu = g / (1.0 + std::exp(-g));
                     ffn_h[i] = silu * ffn_u[i];
                 }
-                matvec_f64(lw.Wfd.data(), ffn_h.data(), sub.data(), H, FFN);
+                matvec_f64(lw.Wfd.data(), ffn_h.data(), sub.data(), H, FFN, fp16_wmma_input_rounding);
                 rmsnorm_f64(sub.data(), lw.post_ffw_norm.data(), sub_norm.data(), H, eps);
                 for (uint32_t i = 0u; i < H; ++i) {
                     res[i] += sub_norm[i];
@@ -1559,7 +1593,7 @@ core::Result<std::vector<int32_t>> muse_glimmer_cpu_reference_greedy(
         }
 
         rmsnorm_f64(res_all.back().data(), out_norm_r.value().data(), norm.data(), H, eps);
-        matvec_f64(W_lm_r.value().data(), norm.data(), logits.data(), V, H);
+        matvec_f64(W_lm_r.value().data(), norm.data(), logits.data(), V, H, fp16_wmma_input_rounding);
         int32_t best_id = 0;
         float   best_v  = -std::numeric_limits<float>::infinity();
         if (out_last_logits != nullptr) {

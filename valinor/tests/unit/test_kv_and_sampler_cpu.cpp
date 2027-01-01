@@ -824,3 +824,62 @@ TEST_CASE("Kernels Dispatch: CPU-only builds return UnsupportedHardware cleanly"
         CHECK(launch_gpu_dfs_reject_sample(dummy_stream, DfsSampleParams{}).code == ErrorCode::UnsupportedHardware);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 6. FP16-Input WMMA Reference Matvec & Rounding Helper (M7-3 Zone 1)
+// ---------------------------------------------------------------------------
+TEST_CASE("ReferenceCPU: cpu_reference_matvec_f64 exact vs FP16-WMMA rounding and bounds guards") {
+    // 1. Exact IEEE FP16 round-trip helper on sub-ULP values + empty span
+    std::vector<double> empty_v;
+    cpu_reference_round_fp16_inplace(empty_v);
+    CHECK(empty_v.empty());
+
+    std::vector<double> vals = {1.0001, -0.3333333, 0.0, 2.5};
+    cpu_reference_round_fp16_inplace(vals);
+    CHECK(vals[0] == static_cast<double>(f16_to_f32(f32_to_f16(1.0001f))));
+    CHECK(vals[1] == static_cast<double>(f16_to_f32(f32_to_f16(-0.3333333f))));
+    CHECK(vals[2] == 0.0);
+    CHECK(vals[3] == 2.5);
+    // 1.0001 rounds strictly to 1.0 in IEEE binary16 (ULP at 1.0 is 2^-10 = 9.765625e-4)
+    CHECK(vals[0] == 1.0);
+
+    // 2. Compare fp16_wmma_input_rounding=false (FP64 exact) vs true (f16(W) * f16(x))
+    const std::vector<float>  W = {1.0003f, -0.3333333f, 0.777777f,
+                                   -1.2504f, 0.6666667f, 0.123456f};
+    const std::vector<double> x = {1.0004, -0.6666667, 0.3333333};
+    std::vector<double> y_exact(2u, -99.0);
+    std::vector<double> y_wmma(2u, -99.0);
+
+    cpu_reference_matvec_f64(W, x, y_exact, 2u, 3u, false);
+    cpu_reference_matvec_f64(W, x, y_wmma,  2u, 3u, true);
+
+    for (uint32_t n = 0u; n < 2u; ++n) {
+        double exp_exact = 0.0;
+        double exp_wmma  = 0.0;
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            const float  wf = W[static_cast<size_t>(n) * 3u + k];
+            const double xd = x[k];
+            exp_exact += static_cast<double>(wf) * xd;
+            exp_wmma  += static_cast<double>(f16_to_f32(f32_to_f16(wf))) *
+                         static_cast<double>(f16_to_f32(f32_to_f16(static_cast<float>(xd))));
+        }
+        CHECK(y_exact[n] == doctest::Approx(exp_exact).epsilon(1e-12));
+        CHECK(y_wmma[n]  == doctest::Approx(exp_wmma).epsilon(1e-12));
+        // Must differ subtly when sub-FP16 mantissa bits are present
+        CHECK(y_exact[n] != y_wmma[n]);
+        CHECK(std::abs(y_exact[n] - y_wmma[n]) < 2e-3);
+    }
+
+    // 3. Bounds/empty no-op guards (covers every short-circuit branch cleanly)
+    std::vector<double> sentinel = {42.0, 43.0};
+    cpu_reference_matvec_f64(W, x, sentinel, 0u, 3u, false);
+    CHECK(sentinel[0] == 42.0);
+    cpu_reference_matvec_f64(W, x, sentinel, 2u, 0u, true);
+    CHECK(sentinel[0] == 42.0);
+    cpu_reference_matvec_f64(std::span<const float>(W.data(), 5u), x, sentinel, 2u, 3u, true);
+    CHECK(sentinel[0] == 42.0);
+    cpu_reference_matvec_f64(W, std::span<const double>(x.data(), 2u), sentinel, 2u, 3u, true);
+    CHECK(sentinel[0] == 42.0);
+    cpu_reference_matvec_f64(W, x, std::span<double>(sentinel.data(), 1u), 2u, 3u, true);
+    CHECK(sentinel[0] == 42.0);
+}
