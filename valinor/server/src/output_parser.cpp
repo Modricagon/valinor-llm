@@ -1348,6 +1348,13 @@ void StreamingOutputParser::feed_generic_think(std::string_view chunk, std::vect
         }
 
         // ThinkState::InBareXmlFunc
+        // Note on bare-vs-wrapped XML nesting (CAT4-R5-M3):
+        //   - Balanced nested `<function=...>...</function>` and embedded literal `</function>` inside
+        //     an open parameter are preserved via `still_nested` (`st.func_depth > 1 || st.param_depth > 0`).
+        //   - Unbalanced literal `</parameter>\n</function>` inside a parameter payload requires an outer
+        //     `<tool_call>...</tool_call>` wrapper (`ThinkState::InTool`) because in 1-byte bare streaming
+        //     a bare `</parameter>\n</function>` is byte-for-byte indistinguishable from a completed bare
+        //     tool call followed by trailing assistant prose (e.g. `</function>\nDone.`).
         const size_t p_close = think_buf_.find(kTagFuncClose);
         if (p_close != std::string::npos) {
             think_tool_body_.append(think_buf_.data(), p_close);

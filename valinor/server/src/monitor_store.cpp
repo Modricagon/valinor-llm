@@ -542,7 +542,7 @@ void MonitorStore::append_record_disk_locked(const CompletedRequestRecord& r) co
         {"country",           r.client.country},
         {"api_key_name",      r.api_key_name},
     };
-    f << line.dump() << '\n';
+    f << line.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
 }
 
 void MonitorStore::save_settings_disk_locked() const {
@@ -563,7 +563,7 @@ void MonitorStore::save_settings_disk_locked() const {
         {"client_names",    settings_.client_names},
         {"proxies",         settings_.proxies},
     };
-    f << j.dump(2) << '\n';
+    f << j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
 }
 
 void MonitorStore::resize_window_locked(uint32_t new_window_s) {

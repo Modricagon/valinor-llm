@@ -1085,10 +1085,12 @@ SystemPromptLearner::SystemPromptLearner(
     : cfg_(std::move(cfg)),
       clock_(clock) {
     constexpr uint32_t kBs = engine::kernels::kKvBlockSize;
-    cfg_.min_tokens  = (std::max<uint32_t>(cfg_.min_tokens, kBs) / kBs) * kBs;
-    cfg_.min_hits    = std::max<uint32_t>(cfg_.min_hits, 1u);
-    cfg_.max_pinned  = std::max<uint32_t>(cfg_.max_pinned, 1u);
-    cfg_.history_cap = std::max<size_t>(cfg_.history_cap, 1u);
+    cfg_.min_tokens           = (std::max<uint32_t>(cfg_.min_tokens, kBs) / kBs) * kBs;
+    cfg_.min_hits             = std::max<uint32_t>(cfg_.min_hits, 1u);
+    cfg_.max_pinned           = std::max<uint32_t>(cfg_.max_pinned, 1u);
+    cfg_.history_cap          = std::max<size_t>(cfg_.history_cap, 1u);
+    cfg_.max_lora_namespaces  = std::max<size_t>(cfg_.max_lora_namespaces, 1u);
+    cfg_.max_unpinned_records = std::max<size_t>(cfg_.max_unpinned_records, 1u);
 }
 
 SystemPromptLearner::~SystemPromptLearner() {
@@ -1107,6 +1109,7 @@ core::Status SystemPromptLearner::load(const engine::kv::KvCacheFingerprint& fp)
     records_.clear();
     other_records_.clear();
     recent_prompts_by_lora_.clear();
+    observe_tick_ = 0u;
     dirty_       = false;
     last_save_s_ = now_epoch_s();
 
@@ -1180,6 +1183,9 @@ core::Status SystemPromptLearner::load(const engine::kv::KvCacheFingerprint& fp)
             other_records_.push_back(std::move(rec));
         }
     }
+    if (enforce_max_unpinned_locked("")) {
+        dirty_ = true;
+    }
     return core::Status::Ok();
 }
 
@@ -1206,6 +1212,70 @@ void SystemPromptLearner::enforce_max_pinned_locked(
         out_unpinned.emplace_back(oldest->prefix_key_hex, oldest->tokens);
         out_unpinned_lora_fps.push_back(oldest->lora_fingerprint);
     }
+    (void)enforce_max_unpinned_locked(protect_key);
+}
+
+void SystemPromptLearner::enforce_max_lora_namespaces_locked(uint64_t protect_lora_fp) {
+    while (recent_prompts_by_lora_.size() > cfg_.max_lora_namespaces) {
+        auto victim = recent_prompts_by_lora_.end();
+        for (auto it = recent_prompts_by_lora_.begin(); it != recent_prompts_by_lora_.end(); ++it) {
+            if (it->first == protect_lora_fp || it->first == 0ull) {
+                continue;
+            }
+            if (victim == recent_prompts_by_lora_.end() ||
+                it->second.last_tick < victim->second.last_tick) {
+                victim = it;
+            }
+        }
+        if (victim == recent_prompts_by_lora_.end()) {
+            // Fallback only if max_lora_namespaces==1 and both base (0) and a non-base namespace exist
+            for (auto it = recent_prompts_by_lora_.begin(); it != recent_prompts_by_lora_.end(); ++it) {
+                if (it->first == protect_lora_fp) {
+                    continue;
+                }
+                if (victim == recent_prompts_by_lora_.end() ||
+                    it->second.last_tick < victim->second.last_tick) {
+                    victim = it;
+                }
+            }
+        }
+        if (victim == recent_prompts_by_lora_.end()) {
+            break;
+        }
+        recent_prompts_by_lora_.erase(victim);
+    }
+}
+
+bool SystemPromptLearner::enforce_max_unpinned_locked(const std::string& protect_key) {
+    bool evicted_any = false;
+    while (true) {
+        size_t unpinned_now = 0u;
+        auto victim = records_.end();
+        for (auto it = records_.begin(); it != records_.end(); ++it) {
+            if (it->second.pinned) {
+                continue;
+            }
+            ++unpinned_now;
+            if (it->first == protect_key) {
+                continue;
+            }
+            if (victim == records_.end() ||
+                it->second.hit_count < victim->second.hit_count ||
+                (it->second.hit_count == victim->second.hit_count &&
+                 it->second.last_seen_s < victim->second.last_seen_s) ||
+                (it->second.hit_count == victim->second.hit_count &&
+                 it->second.last_seen_s == victim->second.last_seen_s &&
+                 it->first < victim->first)) {
+                victim = it;
+            }
+        }
+        if (unpinned_now <= cfg_.max_unpinned_records || victim == records_.end()) {
+            break;
+        }
+        records_.erase(victim);
+        evicted_any = true;
+    }
+    return evicted_any;
 }
 
 PromptLearnDecision SystemPromptLearner::observe_prompt(
@@ -1273,9 +1343,13 @@ PromptLearnDecision SystemPromptLearner::observe_prompt(
         auto [it, _]          = records_.emplace(key, std::move(rec));
         structural_change     = true;
         maybe_promote(it->second);
+        (void)enforce_max_unpinned_locked(key);
     };
 
-    auto& recent_prompts = recent_prompts_by_lora_[lora_fingerprint];
+    auto& lora_bucket      = recent_prompts_by_lora_[lora_fingerprint];
+    lora_bucket.last_tick  = ++observe_tick_;
+    enforce_max_lora_namespaces_locked(lora_fingerprint);
+    auto& recent_prompts   = lora_bucket.prompts;
     if (best_match != nullptr) {
         ++best_match->hit_count;
         best_match->last_seen_s = now_s;
@@ -1429,6 +1503,23 @@ uint64_t SystemPromptLearner::tracked_count() const noexcept {
     return static_cast<uint64_t>(records_.size());
 }
 
+size_t SystemPromptLearner::lora_namespace_count() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return recent_prompts_by_lora_.size();
+}
+
+size_t SystemPromptLearner::unpinned_count() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t n = 0u;
+    for (const auto& [k, rec] : records_) {
+        (void)k;
+        if (!rec.pinned) {
+            ++n;
+        }
+    }
+    return n;
+}
+
 // ---------------------------------------------------------------------------
 // ConversationCacheManager
 // ---------------------------------------------------------------------------
@@ -1458,6 +1549,8 @@ ConversationCacheManager::ConversationCacheManager(
               cfg_.prompt_learn_min_hits,
               cfg_.prompt_learn_max_pinned,
               cfg_.prompt_learn_history_cap,
+              cfg_.prompt_learn_max_lora_namespaces,
+              cfg_.prompt_learn_max_unpinned_records,
           },
           clock) {}
 

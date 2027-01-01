@@ -66,6 +66,8 @@ struct ConversationCacheConfig {
     uint32_t              prompt_learn_min_hits    = 2u;
     uint32_t              prompt_learn_max_pinned  = 8u;
     size_t                prompt_learn_history_cap = 64u;
+    size_t                prompt_learn_max_lora_namespaces = 64u;
+    size_t                prompt_learn_max_unpinned_records = 256u;
 };
 
 struct ConversationCacheStats {
@@ -321,12 +323,14 @@ private:
 //   - Preserves records across models & restarts; atomic JSON persistence
 // ---------------------------------------------------------------------------
 struct PromptLearnerConfig {
-    bool                  enabled     = true;
+    bool                  enabled             = true;
     std::filesystem::path store_path;
-    uint32_t              min_tokens  = 256u;
-    uint32_t              min_hits    = 2u;
-    uint32_t              max_pinned  = 8u;
-    size_t                history_cap = 64u;
+    uint32_t              min_tokens          = 256u;
+    uint32_t              min_hits            = 2u;
+    uint32_t              max_pinned          = 8u;
+    size_t                history_cap         = 64u;
+    size_t                max_lora_namespaces = 64u;
+    size_t                max_unpinned_records = 256u;
 };
 
 struct LearnedPrefixRecord {
@@ -375,12 +379,21 @@ public:
     [[nodiscard]] uint64_t pinned_count() const noexcept;
     [[nodiscard]] uint64_t hits_total() const noexcept;
     [[nodiscard]] uint64_t tracked_count() const noexcept;
+    [[nodiscard]] size_t   lora_namespace_count() const noexcept;
+    [[nodiscard]] size_t   unpinned_count() const noexcept;
 
 private:
+    struct LoraHistoryBucket {
+        std::deque<std::vector<int32_t>> prompts;
+        uint64_t                         last_tick = 0u;
+    };
+
     void enforce_max_pinned_locked(
         const std::string& protect_key,
         std::vector<std::pair<std::string, std::vector<int32_t>>>& out_unpinned,
         std::vector<uint64_t>& out_unpinned_lora_fps);
+    void enforce_max_lora_namespaces_locked(uint64_t protect_lora_fp);
+    bool enforce_max_unpinned_locked(const std::string& protect_key);
     [[nodiscard]] core::Status save_locked() const;
     [[nodiscard]] int64_t      now_epoch_s() const;
 
@@ -389,9 +402,10 @@ private:
     engine::kv::KvCacheFingerprint                       fp_{};
     std::string                                          fp_hash_;
 
-    mutable std::mutex                                             mu_;
-    std::unordered_map<uint64_t, std::deque<std::vector<int32_t>>> recent_prompts_by_lora_;
-    std::unordered_map<std::string, LearnedPrefixRecord>           records_;       // Current model/fp records (base + LoRA)
+    mutable std::mutex                                   mu_;
+    std::unordered_map<uint64_t, LoraHistoryBucket>      recent_prompts_by_lora_;
+    uint64_t                                             observe_tick_ = 0u;
+    std::unordered_map<std::string, LearnedPrefixRecord> records_;       // Current model/fp records (base + LoRA)
     std::vector<LearnedPrefixRecord>                               other_records_; // Preserved records from other models
     uint64_t                                             hits_total_  = 0u;
     mutable bool                                         dirty_       = false;
