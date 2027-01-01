@@ -636,6 +636,59 @@ double estimate_rank_static_dense_mib(
     return std::max(0.0, (resident_dense - repl_embed) * w_share + repl_embed);
 }
 
+// Runtime nemotron_h_moe shards Mamba-2, Attention, and shared experts uniformly across TP ranks
+// (1 / world_size); only output.weight (vocab_shards) uses calibrated shard_weights. Never scale
+// a smaller rank's dense weights below 1 / world_size, while still charging a larger rank's vocab share.
+double estimate_nemotron_rank_static_dense_mib(
+    double dense_mib,
+    double embed_mib,
+    int32_t world_size,
+    double raw_w_share,
+    bool host_embed) noexcept {
+    const double uniform_share = 1.0 / static_cast<double>(std::max<int32_t>(1, world_size));
+    const double resident_dense = host_embed ? std::max(0.0, dense_mib - embed_mib) : dense_mib;
+    if (world_size <= 1) {
+        return resident_dense;
+    }
+    const double repl_embed      = !host_embed ? std::min(resident_dense, embed_mib) : 0.0;
+    const double sharded_dense   = std::max(0.0, resident_dense - repl_embed);
+    const double vocab_out_mib   = std::min(sharded_dense, embed_mib);
+    const double uniform_dense   = std::max(0.0, sharded_dense - vocab_out_mib);
+    const double vocab_share     = std::max(uniform_share, raw_w_share);
+    return std::max(0.0, uniform_dense * uniform_share + vocab_out_mib * vocab_share + repl_embed);
+}
+
+// Exact runtime per-rank MoE FFN fraction matching blocks::compute_moe_tp_shards() (uniform block
+// split across TP ranks, independent of mixed-VRAM expert_pct asymmetry; e.g. Cascade-3 1856 ->
+// Rank 0 = 960/1856 = 51.72%, Rank 1 = 896/1856 = 48.28%).
+double nemotron_h_moe_rank_moe_frac(
+    const GgufModelSummary& model,
+    int32_t world_size,
+    size_t rank_idx) noexcept {
+    if (world_size <= 1) {
+        return 1.0;
+    }
+    const uint32_t ws = static_cast<uint32_t>(world_size);
+    const uint32_t eff_exp_ffn =
+        (model.expert_feed_forward_length > 0u)
+            ? model.expert_feed_forward_length
+            : ((model.feed_forward_length > 0u) ? model.feed_forward_length : 1856u);
+    const uint32_t q_blk = std::max<uint32_t>(1u, get_quant_type_info(model.dominant_weight_quant).block_size);
+    uint32_t base_align  = std::lcm(64u, q_blk);
+    if ((eff_exp_ffn % base_align) != 0u) {
+        base_align = ((eff_exp_ffn % 64u) == 0u) ? 64u : 1u;
+    }
+    uint32_t eff_align = base_align;
+    if (base_align == 64u && (eff_exp_ffn % 128u) == 0u && (eff_exp_ffn / 128u) >= ws) {
+        eff_align = 128u;
+    }
+    const uint32_t n_blocks  = eff_exp_ffn / eff_align;
+    const uint32_t base_blk  = n_blocks / ws;
+    const uint32_t rem_blk   = n_blocks % ws;
+    const uint32_t local_dim = (base_blk + (rank_idx < rem_blk ? 1u : 0u)) * eff_align;
+    return static_cast<double>(local_dim) / static_cast<double>(eff_exp_ffn);
+}
+
 struct RankVramZones {
     uint64_t static_weights_mib = 0u;
     uint64_t state_kv_mib       = 0u;
@@ -665,13 +718,14 @@ RankVramZones compute_rank_vram_zones(
             ? plan.ranks[rank_idx].shard_weight
             : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
 
-    double static_w_mib = estimate_rank_static_dense_mib(
-        dense_mib, embed_mib, ffn_per_layer_mib, plan.world_size, w_share,
-        plan.host_embed, plan.host_stream_ffn_layers);
-    if (model.architecture == "nemotron_h_moe") {
-        // tile32x256 K-padding on non-256-aligned H=2688 / shared_ffn=3712 (+4.8%) + F32 router weights
-        static_w_mib *= 1.075;
-    }
+    double static_w_mib =
+        (model.architecture == "nemotron_h_moe")
+            ? (estimate_nemotron_rank_static_dense_mib(
+                   dense_mib, embed_mib, plan.world_size, w_share, plan.host_embed) *
+               1.075)
+            : estimate_rank_static_dense_mib(
+                  dense_mib, embed_mib, ffn_per_layer_mib, plan.world_size, w_share,
+                  plan.host_embed, plan.host_stream_ffn_layers);
     if (model.is_moe()) {
         const double moe_mib = static_cast<double>(model.moe_expert_bytes) / static_cast<double>(kBytesPerMib);
         // Compact tail packing keeps QK <= 64 MoE overhead ~1.5% vs ~8% for QK == 256 on non-256 dims.
@@ -689,22 +743,17 @@ RankVramZones compute_rank_vram_zones(
         const double moe_pack_mult =
             (model.architecture == "nemotron_h_moe") ? (compact_q ? 1.018 : 1.080) : 1.0;
         const double exp_frac =
-            (rank_idx < plan.ranks.size() && plan.ranks[rank_idx].expert_pct > 0.0)
-                ? (plan.ranks[rank_idx].expert_pct / 100.0)
-                : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
-        // Account for uneven Cascade-3 TP=2 960/896 shard (rank 0 holds 51.7% of expert_ffn).
-        const double shard_skew =
-            (model.architecture == "nemotron_h_moe" && plan.world_size == 2 && rank_idx == 0u) ? 1.035 : 1.0;
-        const double rank_moe_mib = moe_mib * exp_frac * moe_pack_mult * shard_skew;
+            (model.architecture == "nemotron_h_moe")
+                ? nemotron_h_moe_rank_moe_frac(model, plan.world_size, rank_idx)
+                : ((rank_idx < plan.ranks.size() && plan.ranks[rank_idx].expert_pct > 0.0)
+                       ? (plan.ranks[rank_idx].expert_pct / 100.0)
+                       : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size))));
+        const double rank_moe_mib = moe_mib * exp_frac * moe_pack_mult;
         if (plan.host_arena_mode == HostArenaMode::AllVram) {
             static_w_mib += rank_moe_mib;
         } else if (model.architecture == "nemotron_h_moe" && plan.moe_vram_expert_budget_mib > 0u) {
-            const double rank_budget_exp =
-                (rank_idx == 0u || plan.ranks.empty() || plan.ranks[0].expert_pct <= 0.0)
-                    ? static_cast<double>(plan.moe_vram_expert_budget_mib)
-                    : (static_cast<double>(plan.moe_vram_expert_budget_mib) *
-                       (exp_frac / (plan.ranks[0].expert_pct / 100.0)));
-            static_w_mib += std::min(rank_moe_mib, rank_budget_exp);
+            // Runtime passes cfg.moe_vram_expert_budget_bytes identically to every TP rank.
+            static_w_mib += std::min(rank_moe_mib, static_cast<double>(plan.moe_vram_expert_budget_mib));
         }
     }
 
@@ -747,16 +796,10 @@ RankVramZones compute_rank_vram_zones(
     }
     scratch_mib += estimate_tp_external_vram_mib(
         model, plan.n_ubatch, plan.world_size, has_active_drafter, plan.tp_draft_shard);
-    if (model.architecture == "nemotron_h_moe" && !input.hw.is_windows) {
-        // Linux ROCm Nemotron-H MoE VramArena already bounds all scratch/metadata buffers tightly;
-        // keep 64 MiB code-object overhead on Linux so 20 GiB 1x RX 7900 XT stays 100% ALL_VRAM.
-        scratch_mib += 64.0;
-    } else {
-        // On Windows WDDM + ROCm 10.2, HSA/HIP runtime adds ~340 MiB outside our VramArena;
-        // account for full runtime driver overhead so DXGI peak Local never exceeds budget.
-        scratch_mib += estimate_runtime_driver_overhead_mib(
-            input.hw.is_windows, plan.is_same_gpu_tp, plan.world_size);
-    }
+    // Account for consistent ROCm/HIP runtime + code-object driver overhead (~350 MiB Win / ~340 MiB Linux)
+    // aligned with check_all_ranks_fit() so dry-run & runtime budgets match across all architectures.
+    scratch_mib += estimate_runtime_driver_overhead_mib(
+        input.hw.is_windows, plan.is_same_gpu_tp, plan.world_size);
 
     const bool rank_hosts_drafter =
         has_active_drafter && (rank_idx == 0u || plan.tp_draft_shard);
@@ -1814,6 +1857,16 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
         }
         plan.notes.push_back("Valinor Autopilot disabled via user override");
         populate_planned_vram_breakdown(plan, input, /*dense_host_stream_zones_populated=*/false);
+        plan.all_ranks_within_budget = true;
+        for (size_t r = 0; r < plan.ranks.size(); ++r) {
+            const uint64_t cap = effective_rank_vram_budget_mib(plan.ranks[r], hw.is_windows, ov.ignore_busy_gpus);
+            const uint64_t req = (r == 0u) ? plan.planned_total_vram_mib
+                                           : estimate_rank_total_vram_mib(plan, input, r);
+            if (cap > 0u && req > cap) {
+                plan.all_ranks_within_budget = false;
+                break;
+            }
+        }
         return plan;
     }
 
@@ -2858,20 +2911,16 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                     const double w_share = (plan.ranks[r].shard_weight > 0.0)
                                                ? plan.ranks[r].shard_weight
                                                : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
-                    const double dense_r = estimate_rank_static_dense_mib(
-                        dense_mib, embed_mib, ffn_per_layer_mib, plan.world_size, w_share,
-                        try_host_embed, 0u) * 1.075;
-                    const double exp_frac = (plan.ranks[r].expert_pct > 0.0)
-                                                ? (plan.ranks[r].expert_pct / 100.0)
-                                                : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
-                    const double skew = (plan.world_size == 2 && r == 0u) ? 1.035 : 1.0;
+                    const double dense_r = estimate_nemotron_rank_static_dense_mib(
+                        dense_mib, embed_mib, plan.world_size, w_share, try_host_embed) * 1.075;
+                    const double exp_frac = nemotron_h_moe_rank_moe_frac(model, plan.world_size, r);
                     const bool r_has_dr = has_dr && (r == 0u || plan.tp_draft_shard);
                     const double dr_mib = r_has_dr
                                               ? (estimate_drafter_vram_mib(
                                                      input.drafter, plan.world_size, plan.tp_draft_shard,
                                                      try_host_fc && plan.world_size == 1) + 4.0)
                                               : 2.0;
-                    const double req_r = dense_r + lora_mib_d + moe_mib * exp_frac * moe_pack_mult * skew +
+                    const double req_r = dense_r + lora_mib_d + moe_mib * exp_frac * moe_pack_mult +
                                          kv_mib + sc_mib + dr_mib + safety_mib;
                     if (req_r > static_cast<double>(rank_budget_mib_at(r))) {
                         return false;
@@ -3318,15 +3367,15 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
              model.dominant_weight_quant == GgufQuantType::F16 ||
              model.dominant_weight_quant == GgufQuantType::FP8);
         const double moe_pack_mult = compact_q ? 1.018 : 1.080;
-        const double exp_frac_0 =
-            (plan.ranks[0].expert_pct > 0.0)
-                ? (plan.ranks[0].expert_pct / 100.0)
-                : (1.0 / static_cast<double>(std::max<int32_t>(1, plan.world_size)));
-        const double skew_0 = (plan.world_size == 2) ? 1.035 : 1.0;
-        const uint64_t full_rank0_moe_mib =
-            static_cast<uint64_t>(std::ceil(moe_mib * exp_frac_0 * moe_pack_mult * skew_0));
+        uint64_t max_rank_moe_mib = 0u;
+        for (size_t r = 0; r < plan.ranks.size(); ++r) {
+            const double exp_frac_r = nemotron_h_moe_rank_moe_frac(model, plan.world_size, r);
+            const uint64_t rank_full_mib =
+                static_cast<uint64_t>(std::ceil(moe_mib * exp_frac_r * moe_pack_mult));
+            max_rank_moe_mib = std::max(max_rank_moe_mib, rank_full_mib);
+        }
         if (plan.host_arena_mode == HostArenaMode::AllVram) {
-            plan.moe_vram_expert_budget_mib = full_rank0_moe_mib;
+            plan.moe_vram_expert_budget_mib = max_rank_moe_mib;
             return;
         }
         // Whenever full experts don't fit 100% in VRAM on tight discrete GPUs, offload token_embd (-393 MiB)
@@ -3343,47 +3392,48 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
             plan.src_host_drafter_fc = SettingSource::Autopilot;
         }
         plan.moe_vram_expert_budget_mib = 0u;
-        const RankVramZones base_z = compute_rank_vram_zones(plan, input, 0u);
-        // cap_0 already reserves WDDM headroom (772 MiB on 16 GiB Win11) and base_z.scratch_mib
-        // already includes full runtime driver overhead (320 MiB Win11 / 64 MiB Linux); keep a
-        // uniform 64 MiB safety margin so peak DXGI Local stays >= 115 MiB under budget with
-        // 0.000 MiB WDDM Shared spill while keeping maximum MoE experts VRAM-resident.
-        const uint64_t safety_mib  = 64u;
-        const uint64_t cap_0       = rank_budget_mib_at(0u);
-        const uint64_t non_exp_0   = base_z.static_weights_mib + base_z.state_kv_mib +
-                                     base_z.scratch_mib + base_z.dynamic_pool_mib + lora_mib;
-        if (cap_0 > non_exp_0 + safety_mib) {
-            const uint64_t avail_exp_0 = cap_0 - non_exp_0 - safety_mib;
-            plan.moe_vram_expert_budget_mib = std::min(full_rank0_moe_mib, avail_exp_0);
-        } else {
-            plan.moe_vram_expert_budget_mib = 0u;
+        // Size the shared per-rank expert VRAM budget from min_r(avail_exp_r) across ALL active TP ranks
+        // because runtime passes cfg.moe_vram_expert_budget_bytes identically to every rank.
+        // cap_r already reserves WDDM headroom on Windows and base_z.scratch_mib includes full runtime
+        // driver overhead (350 MiB Win11 / 340 MiB Linux); keep a 64 MiB safety margin per rank.
+        const uint64_t safety_mib = 64u;
+        uint64_t min_avail_exp_mib = max_rank_moe_mib;
+        for (size_t r = 0; r < plan.ranks.size(); ++r) {
+            const RankVramZones base_z = compute_rank_vram_zones(plan, input, r);
+            const uint64_t cap_r       = rank_budget_mib_at(r);
+            const uint64_t non_exp_r   = base_z.static_weights_mib + base_z.state_kv_mib +
+                                         base_z.scratch_mib + base_z.dynamic_pool_mib + lora_mib;
+            const uint64_t avail_exp_r =
+                (cap_r > non_exp_r + safety_mib) ? (cap_r - non_exp_r - safety_mib) : 0u;
+            min_avail_exp_mib = std::min(min_avail_exp_mib, avail_exp_r);
         }
+        plan.moe_vram_expert_budget_mib = min_avail_exp_mib;
     };
     update_nemotron_moe_vram_budget();
 
     populate_planned_vram_breakdown(plan, input, dense_host_stream_active);
 
     // Final per-rank VRAM budget verification (WP-H1 Mandate #1: zero OOM-on-boot plans).
+    auto all_ranks_within_budget = [&](size_t& bad_rank, uint64_t& bad_req, uint64_t& bad_cap) -> bool {
+        for (size_t r = 0; r < plan.ranks.size(); ++r) {
+            const uint64_t cap = rank_budget_mib_at(r);
+            const uint64_t req = (r == 0u) ? plan.planned_total_vram_mib
+                                           : estimate_rank_total_vram_mib(plan, input, r);
+            if (cap > 0u && req > cap) {
+                bad_rank = r;
+                bad_req  = req;
+                bad_cap  = cap;
+                return false;
+            }
+        }
+        return true;
+    };
+
+    size_t   bad_rank = 0u;
+    uint64_t bad_req  = 0u;
+    uint64_t bad_cap  = 0u;
     if (!user_forbids_dense_stream && !ov.n_ctx.has_value() && !ov.n_ubatch.has_value() &&
         !ov.overflow_ffn_layers.has_value()) {
-        auto all_ranks_within_budget = [&](size_t& bad_rank, uint64_t& bad_req, uint64_t& bad_cap) -> bool {
-            for (size_t r = 0; r < plan.ranks.size(); ++r) {
-                const uint64_t cap = rank_budget_mib_at(r);
-                const uint64_t req = (r == 0u) ? plan.planned_total_vram_mib
-                                               : estimate_rank_total_vram_mib(plan, input, r);
-                if (cap > 0u && req > cap) {
-                    bad_rank = r;
-                    bad_req  = req;
-                    bad_cap  = cap;
-                    return false;
-                }
-            }
-            return true;
-        };
-
-        size_t   bad_rank = 0u;
-        uint64_t bad_req  = 0u;
-        uint64_t bad_cap  = 0u;
         if (!all_ranks_within_budget(bad_rank, bad_req, bad_cap) && !dense_host_stream_active) {
             if (plan.draft_kind != DraftKind::None && !ov.draft_n_max.has_value()) {
                 plan.warnings.push_back(
@@ -3428,7 +3478,8 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
             }
         }
 
-        if (!all_ranks_within_budget(bad_rank, bad_req, bad_cap)) {
+        plan.all_ranks_within_budget = all_ranks_within_budget(bad_rank, bad_req, bad_cap);
+        if (!plan.all_ranks_within_budget) {
             plan.supported     = false;
             plan.reject_reason = "OOM guard: Rank " + std::to_string(bad_rank) + " on " +
                                  rank_gpu_label(bad_rank) + " requires " + std::to_string(bad_req) +
@@ -3440,6 +3491,31 @@ AutopilotPlan plan_autopilot(const AutopilotInput& input, const IFileSystem* fs_
                                  " + Vision=" + std::to_string(plan.planned_vision_extra_mib) +
                                  " + LoRA=" + std::to_string(plan.planned_lora_mib) +
                                  " MiB); Fix: enable --dense-host-stream, lower --ctx-size / -ctk q8 -ctv q4, disable -md, or use a smaller quant";
+        }
+    } else {
+        // User supplied explicit sizing overrides (--ctx-size / --ubatch-size / --overflow-ffn-layers /
+        // --no-dense-host-stream): honor the overrides while still computing & reporting exact per-rank fit.
+        plan.all_ranks_within_budget = all_ranks_within_budget(bad_rank, bad_req, bad_cap);
+        if (!plan.all_ranks_within_budget) {
+            const RankVramZones bad_z =
+                (bad_rank == 0u)
+                    ? RankVramZones{plan.planned_static_weights_mib,
+                                    plan.planned_state_kv_mib,
+                                    plan.planned_scratch_mib,
+                                    plan.planned_dynamic_pool_mib}
+                    : compute_rank_vram_zones(plan, input, bad_rank);
+            const uint64_t bad_vis = (bad_rank == 0u) ? plan.planned_vision_extra_mib : 0u;
+            plan.warnings.push_back(
+                "vram_over_budget: user override causes Rank " + std::to_string(bad_rank) +
+                " on " + rank_gpu_label(bad_rank) + " to require " + std::to_string(bad_req) +
+                " MiB vs " + std::to_string(bad_cap) +
+                " MiB budget (Weights=" + std::to_string(bad_z.static_weights_mib) +
+                " + KV=" + std::to_string(bad_z.state_kv_mib) +
+                " + Scratch=" + std::to_string(bad_z.scratch_mib) +
+                " + Draft=" + std::to_string(bad_z.dynamic_pool_mib) +
+                " + Vision=" + std::to_string(bad_vis) +
+                " + LoRA=" + std::to_string(plan.planned_lora_mib) +
+                " MiB); Fix: relax --ctx-size / --ubatch-size / --overflow-ffn-layers, enable --dense-host-stream, disable -md, or use a smaller quant");
         }
     }
     return plan;
@@ -3496,7 +3572,8 @@ std::string format_autopilot_plan_text(const AutopilotPlan& plan) {
                                         plan.planned_scratch_mib + plan.planned_dynamic_pool_mib +
                                         plan.planned_vision_extra_mib + plan.planned_lora_mib);
         const bool vram_fits =
-            plan.supported && (plan.planned_vram_budget_mib == 0 || total_z <= plan.planned_vram_budget_mib);
+            plan.supported && plan.all_ranks_within_budget &&
+            (plan.planned_vram_budget_mib == 0 || total_z <= plan.planned_vram_budget_mib);
         oss << "VRAM Zones:   StaticWeights=" << plan.planned_static_weights_mib
             << " MiB, StateAndKv=" << plan.planned_state_kv_mib
             << " MiB, Scratch=" << plan.planned_scratch_mib
@@ -3578,7 +3655,7 @@ std::string format_autopilot_plan_json(const AutopilotPlan& plan) {
     j["planned_vram_budget_mib"]     = plan.planned_vram_budget_mib;
     j["planned_vram_total_mib"]      = plan.planned_vram_total_mib;
     j["vram_fits"]                   =
-        (plan.supported &&
+        (plan.supported && plan.all_ranks_within_budget &&
          (plan.planned_vram_budget_mib == 0u || plan.planned_total_vram_mib <= plan.planned_vram_budget_mib));
     j["arena_margin_mib"]    = plan.arena_margin_mib;
     j["vram_reserve_mib"]    = plan.vram_reserve_mib;

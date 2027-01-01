@@ -99,8 +99,9 @@ public:
                 if (!res.ok()) {
                     return res.status();
                 }
-                buf_     = std::move(res.value());
-                buf_pos_ = 0;
+                buf_          = std::move(res.value());
+                buf_file_off_ = pos_;
+                buf_pos_      = 0;
                 if (buf_.empty()) {
                     return Status::Error(
                         ErrorCode::CorruptFormat,
@@ -188,14 +189,26 @@ public:
         return skip_bytes(len);
     }
 
+    Result<std::vector<uint8_t>> sample_range(uint64_t off, size_t len) const {
+        if (!buf_.empty() && off >= buf_file_off_ &&
+            off <= buf_file_off_ + buf_.size() &&
+            len <= (buf_file_off_ + buf_.size()) - off) {
+            const size_t rel = static_cast<size_t>(off - buf_file_off_);
+            return std::vector<uint8_t>(buf_.begin() + static_cast<ptrdiff_t>(rel),
+                                        buf_.begin() + static_cast<ptrdiff_t>(rel + len));
+        }
+        return fs_.read_range(path_, off, len);
+    }
+
 private:
     const IFileSystem&    fs_;
     std::filesystem::path path_;
-    uint64_t              file_size_ = 0;
-    uint64_t              pos_       = 0;
+    uint64_t              file_size_    = 0;
+    uint64_t              pos_          = 0;
     std::vector<uint8_t>  buf_;
-    size_t                buf_pos_   = 0;
-    uint64_t              hash_      = 14695981039346656037ULL;
+    uint64_t              buf_file_off_ = 0;
+    size_t                buf_pos_      = 0;
+    uint64_t              hash_         = 14695981039346656037ULL;
 };
 
 Result<GgufValueType> parse_value_type(uint32_t raw) {
@@ -815,7 +828,6 @@ Result<GgufFile> read_gguf_file(
         return Status::Error(ErrorCode::Overflow, "GGUF data_offset overflow");
     }
     out.data_offset = aligned_pos & ~align_mask;
-    out.header_hash = cur.header_hash();
 
     if (options.validate_tensor_bounds && out.data_offset > file_size) {
         return Status::Error(
@@ -824,6 +836,51 @@ Result<GgufFile> read_gguf_file(
                 ") exceeds file size (" + std::to_string(file_size) +
                 ") at byte offset " + std::to_string(cur.pos()) + " in " + path.string());
     }
+
+    // Mix file size and deterministic sampled tensor-data bytes into header_hash so
+    // identical-header GGUFs with modified weights invalidate KV snapshots & tuned profiles.
+    uint64_t content_hash = cur.header_hash();
+    {
+        uint8_t sz_le[8]{};
+        std::memcpy(sz_le, &file_size, sizeof(sz_le));
+        content_hash = fnv1a_64(std::span<const uint8_t>(sz_le, sizeof(sz_le)), content_hash);
+    }
+    if (file_size > out.data_offset) {
+        constexpr uint64_t kSampleWindow = 4096ULL;
+        const uint64_t data_bytes = file_size - out.data_offset;
+        auto mix_sample = [&](uint64_t sample_off, uint64_t sample_len) -> Status {
+            uint8_t off_le[8]{};
+            std::memcpy(off_le, &sample_off, sizeof(off_le));
+            content_hash = fnv1a_64(std::span<const uint8_t>(off_le, sizeof(off_le)), content_hash);
+            auto sr = cur.sample_range(sample_off, static_cast<size_t>(sample_len));
+            if (!sr.ok()) {
+                return sr.status();
+            }
+            if (!sr.value().empty()) {
+                content_hash = fnv1a_64(
+                    std::span<const uint8_t>(sr.value().data(), sr.value().size()), content_hash);
+            }
+            return Status::Ok();
+        };
+        if (data_bytes <= 3ULL * kSampleWindow) {
+            if (Status st = mix_sample(out.data_offset, data_bytes); !st.ok()) {
+                return st;
+            }
+        } else {
+            const uint64_t mid_off = out.data_offset + (data_bytes - kSampleWindow) / 2ULL;
+            const uint64_t end_off = file_size - kSampleWindow;
+            if (Status st = mix_sample(out.data_offset, kSampleWindow); !st.ok()) {
+                return st;
+            }
+            if (Status st = mix_sample(mid_off, kSampleWindow); !st.ok()) {
+                return st;
+            }
+            if (Status st = mix_sample(end_off, kSampleWindow); !st.ok()) {
+                return st;
+            }
+        }
+    }
+    out.header_hash = content_hash;
 
     for (auto& t : out.tensors) {
         uint64_t abs_off = 0;
@@ -952,7 +1009,13 @@ GgufModelSummary summarize_gguf_model(const GgufShardedModel& model) {
         s.gguf_version      = model.shards[0].version;
         s.primary_file_size = model.shards[0].file_size;
         s.primary_mtime_ns  = model.shards[0].mtime_ns;
-        s.header_hash       = model.shards[0].header_hash;
+        uint64_t combined_hash = model.shards[0].header_hash;
+        for (size_t i = 1; i < model.shards.size(); ++i) {
+            uint8_t sh_le[8]{};
+            std::memcpy(sh_le, &model.shards[i].header_hash, sizeof(sh_le));
+            combined_hash = fnv1a_64(std::span<const uint8_t>(sh_le, sizeof(sh_le)), combined_hash);
+        }
+        s.header_hash       = combined_hash;
     }
 
     auto read_str = [&](std::string_view key, std::string& out) {

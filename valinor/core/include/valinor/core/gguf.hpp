@@ -186,7 +186,7 @@ struct GgufFile {
     uint64_t                                          file_size    = 0;
     int64_t                                           mtime_ns     = 0;
     uint64_t                                          data_offset  = 0;
-    uint64_t                                          header_hash  = 0;
+    uint64_t                                          header_hash  = 0; // FNV-1a over header, tensor table, file_size & sampled weight bytes
     std::unordered_map<std::string, GgufValue>        kv;
     std::vector<GgufTensorInfo>                       tensors;
     std::unordered_map<std::string, size_t>           tensor_index;
@@ -309,7 +309,7 @@ struct GgufModelSummary {
 
     uint64_t primary_file_size  = 0;
     int64_t  primary_mtime_ns   = 0;
-    uint64_t header_hash        = 0;
+    uint64_t header_hash        = 0; // Combined content-sensitive hash across all shard header_hash values
 
     [[nodiscard]] bool is_moe() const noexcept { return expert_count > 0 || moe_expert_bytes > 0; }
     [[nodiscard]] bool has_dropped_legacy_quants() const noexcept { return !dropped_legacy_quants.empty(); }

@@ -2492,6 +2492,85 @@ TEST_CASE("WP 2.3C: estimate_lora_gguf_vram_bytes & list estimator (F32/F16/BF16
                    {{"general.type", "adapter"}, {"adapter.type", "lora"}},
                    {{"blk.0.attn_q.weight.lora_a", {32u, 4u}, static_cast<uint32_t>(GgufQuantType::Q4_0), 72u}});
     CHECK(estimate_lora_gguf_vram_bytes("mem/bad_quant_lora.gguf", &fs).status().code == ErrorCode::UnsupportedFormat);
+
+    // 4. CAT3-R5-M1: FfnGate / FfnUp adapters MUST include exact ffn_up_scratch_f16 bytes
+    //    (max_T * max_ffn_up_out * sizeof(uint16_t), matching LoraHook::upload_adapter_to_rank()!).
+    {
+        auto make_mlp_spec = [](ProjectionKind proj, uint32_t in_dim, uint32_t out_dim, uint32_t rank) {
+            SyntheticLoraSpec sp{};
+            sp.name         = "mlp-scratch-lora";
+            sp.architecture = "muse-glimmer";
+            sp.alpha        = 16.0f;
+            SyntheticLoraPairSpec p{};
+            p.layer_idx = 0u;
+            p.proj      = proj;
+            p.in_dim    = in_dim;
+            p.out_dim   = out_dim;
+            p.rank      = rank;
+            p.qtype     = GgufQuantType::F16;
+            sp.pairs.push_back(p);
+            return sp;
+        };
+
+        // FfnGate adapter (out_dim = 512) -> weight slab + 2048 * 512 * 2 ffn_up_scratch_f16
+        REQUIRE(write_synthetic_lora_gguf(
+                    "mem/lora_ffn_gate.gguf", make_mlp_spec(ProjectionKind::FfnGate, 256u, 512u, 16u), &fs)
+                    .ok());
+        const uint64_t gate_weights = align256(256ull * 16ull * 2ull) + align256(16ull * 512ull * 2ull);
+        const uint64_t gate_scratch_2k = 2048ull * 512ull * sizeof(uint16_t);
+        const auto r_gate = estimate_lora_gguf_vram_bytes("mem/lora_ffn_gate.gguf", &fs);
+        REQUIRE(r_gate.ok());
+        CHECK(r_gate.value() == gate_weights + gate_scratch_2k);
+
+        // FfnUp adapter with larger out_dim = 1024 -> weight slab + 2048 * 1024 * 2 ffn_up_scratch_f16
+        REQUIRE(write_synthetic_lora_gguf(
+                    "mem/lora_ffn_up.gguf", make_mlp_spec(ProjectionKind::FfnUp, 256u, 1024u, 8u), &fs)
+                    .ok());
+        const uint64_t up_weights = align256(256ull * 8ull * 2ull) + align256(8ull * 1024ull * 2ull);
+        const uint64_t up_scratch_2k = 2048ull * 1024ull * sizeof(uint16_t);
+        const auto r_up = estimate_lora_gguf_vram_bytes("mem/lora_ffn_up.gguf", &fs);
+        REQUIRE(r_up.ok());
+        CHECK(r_up.value() == up_weights + up_scratch_2k);
+
+        // Muse 30B-scale FfnUp header (out_dim = 19968) via raw GGUF -> exact +78 MiB (81,788,928 B) at T=2048
+        const uint64_t muse_in  = 6656ull;
+        const uint64_t muse_out = 19968ull;
+        const uint64_t muse_r   = 16ull;
+        write_raw_gguf("mem/lora_muse_ffn_up.gguf",
+                       {{"general.type", "adapter"}, {"adapter.type", "lora"}},
+                       {
+                           {"blk.0.ffn_up.weight.lora_a", {muse_in, muse_r},
+                            static_cast<uint32_t>(GgufQuantType::F16), muse_in * muse_r * 2ull},
+                           {"blk.0.ffn_up.weight.lora_b", {muse_r, muse_out},
+                            static_cast<uint32_t>(GgufQuantType::F16), muse_r * muse_out * 2ull},
+                       });
+        const uint64_t muse_weights = align256(muse_in * muse_r * 2ull) + align256(muse_r * muse_out * 2ull);
+        const uint64_t muse_scratch_2k = 2048ull * muse_out * sizeof(uint16_t); // 81,788,928 B = 78.000 MiB
+        CHECK(muse_scratch_2k == 78ull * 1024ull * 1024ull);
+        const auto r_muse = estimate_lora_gguf_vram_bytes("mem/lora_muse_ffn_up.gguf", &fs);
+        REQUIRE(r_muse.ok());
+        CHECK(r_muse.value() == muse_weights + muse_scratch_2k);
+
+        // List estimator shares ONE ffn_up_scratch_f16 sized to max(max_batch, 32) * global_max_ffn_up_out * 2
+        const std::vector<std::filesystem::path> mlp_list = {
+            "mem/lora_ffn_gate.gguf", "mem/lora_ffn_up.gguf", "mem/lora_f16.gguf"};
+        const auto r_list_4k = estimate_lora_list_vram_bytes(mlp_list, 4096u, &fs);
+        REQUIRE(r_list_4k.ok());
+        const uint64_t expected_list_4k =
+            gate_weights + up_weights + expected_one +
+            4096ull * kMaxLoraRank * sizeof(float) +
+            4096ull * 1024ull * sizeof(uint16_t);
+        CHECK(r_list_4k.value() == expected_list_4k);
+
+        // Small max_batch clamps eff_max_t to 32
+        const auto r_list_small = estimate_lora_list_vram_bytes(mlp_list, 8u, &fs);
+        REQUIRE(r_list_small.ok());
+        const uint64_t expected_list_32 =
+            gate_weights + up_weights + expected_one +
+            32ull * kMaxLoraRank * sizeof(float) +
+            32ull * 1024ull * sizeof(uint16_t);
+        CHECK(r_list_small.value() == expected_list_32);
+    }
 }
 
 // ===========================================================================

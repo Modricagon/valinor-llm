@@ -4,11 +4,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <utility>
 #include <vector>
 
 namespace valinor::core {
+
+// Explicit sentinel for unlimited ALL-VRAM MoE expert placement.
+// Distinct from 0 bytes, which strictly requests 0 VRAM experts (100% host RAM).
+inline constexpr uint64_t kUnlimitedMoeVramBudget = std::numeric_limits<uint64_t>::max();
 
 // ---------------------------------------------------------------------------
 // DynamicExpertCache — Clean-Room Zone-1 Adaptive LFU+LRU VRAM Expert Cache
@@ -64,6 +69,8 @@ public:
 
     // Helper: distributes a byte budget across layers given per-layer expert pair bytes
     // and optional global priority order `(layer_idx, expert_id)`.
+    // Pass `kUnlimitedMoeVramBudget` for unlimited ALL-VRAM placement; pass `0` for
+    // strictly 0 VRAM experts (100% host-RAM placement).
     // Produces both `out_layer_vram_slots` and `out_initial_vram_experts`.
     [[nodiscard]] static core::Status plan_initial_placement(
         uint32_t n_layers,

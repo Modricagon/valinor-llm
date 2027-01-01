@@ -1,5 +1,6 @@
 #include <doctest.h>
 
+#include "valinor/core/autopilot.hpp"
 #include "valinor/core/diagnostics.hpp"
 #include "valinor/core/dynamic_expert_cache.hpp"
 #include "valinor/core/fault_injector.hpp"
@@ -763,12 +764,25 @@ TEST_CASE("WP2.2P: DynamicExpertCache placement, LFU+LRU promotion, pin guard, d
     CHECK_FALSE(DynamicExpertCache::plan_initial_placement(2u, 4u, std::span<const uint64_t>(pair_b, 1u), 0u, {}, slots, init_exps).ok());
     CHECK_FALSE(DynamicExpertCache::plan_initial_placement(2u, 4u, zero_b, 0u, {}, slots, init_exps).ok());
 
-    // Unlimited (budget == 0) and budget >= full -> ALL VRAM
-    REQUIRE(DynamicExpertCache::plan_initial_placement(2u, 4u, pair_b, 0u, {}, slots, init_exps).ok());
+    // Unlimited sentinel (kUnlimitedMoeVramBudget) and budget >= full -> ALL VRAM
+    CHECK(kUnlimitedMoeVramBudget == std::numeric_limits<uint64_t>::max());
+    REQUIRE(DynamicExpertCache::plan_initial_placement(2u, 4u, pair_b, kUnlimitedMoeVramBudget, {}, slots, init_exps).ok());
     CHECK(slots == std::vector<uint32_t>{4u, 4u});
     CHECK(init_exps[0].size() == 4u);
+    CHECK(init_exps[1].size() == 4u);
     REQUIRE(DynamicExpertCache::plan_initial_placement(2u, 4u, pair_b, 20000u, {}, slots, init_exps).ok());
     CHECK(slots == std::vector<uint32_t>{4u, 4u});
+
+    // Explicit 0-byte budget (CAT3-R5-H2) -> strictly 0 VRAM experts (100% host RAM), even with priority_order!
+    const std::pair<uint32_t, uint32_t> zero_prio[] = {{0u, 0u}, {1u, 1u}};
+    REQUIRE(DynamicExpertCache::plan_initial_placement(2u, 4u, pair_b, 0u, {}, slots, init_exps).ok());
+    CHECK(slots == std::vector<uint32_t>{0u, 0u});
+    CHECK(init_exps[0].empty());
+    CHECK(init_exps[1].empty());
+    REQUIRE(DynamicExpertCache::plan_initial_placement(2u, 4u, pair_b, 0u, zero_prio, slots, init_exps).ok());
+    CHECK(slots == std::vector<uint32_t>{0u, 0u});
+    CHECK(init_exps[0].empty());
+    CHECK(init_exps[1].empty());
 
     // Partial budget with priority order + duplicate/OOB priority entries + round-robin fill
     const std::pair<uint32_t, uint32_t> prio[] = {
@@ -1002,4 +1016,104 @@ TEST_CASE("WP2.2P: Compact-tail repacking byte sizing, repack_gguf_rows_compact 
     // Error branch: undersized dst buffer rejected
     std::vector<uint8_t> tiny(16u, 0u);
     CHECK_FALSE(repack_gguf_rows_compact(QuantId::Q8_0, raw, 0u, rows, cols, tiny, nullptr).ok());
+}
+
+TEST_CASE("CAT3-R5-H1: Autopilot vs compute_moe_tp_shards() uniform TP=2 parity on mixed-VRAM nemotron_h_moe") {
+    // Verify compute_moe_tp_shards() splits Cascade-3 expert_ffn=1856 uniformly (960 / 896),
+    // independent of VRAM asymmetry, and Autopilot sizes mixed-VRAM 24G+16G plans to match.
+    const uint32_t col_align = compute_moe_min_col_align(
+        QuantId::Q8_0, QuantId::Q8_0, QuantId::Q8_0, QuantId::Q8_0);
+    auto shards_res = compute_moe_tp_shards(1856u, 3712u, 2u, col_align);
+    REQUIRE(shards_res.ok());
+    const auto& shards = shards_res.value();
+    REQUIRE(shards.size() == 2u);
+    CHECK(shards[0].expert_ffn_local == 960u);
+    CHECK(shards[1].expert_ffn_local == 896u);
+    const double r0_frac = static_cast<double>(shards[0].expert_ffn_local) / 1856.0;
+    const double r1_frac = static_cast<double>(shards[1].expert_ffn_local) / 1856.0;
+    CHECK(r0_frac == doctest::Approx(960.0 / 1856.0));
+    CHECK(r1_frac == doctest::Approx(896.0 / 1856.0));
+
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    auto make_gpu = [](int idx, uint64_t total_mib) {
+        GpuDeviceInfo g{};
+        g.device_index       = idx;
+        g.rocm_ordinal       = idx;
+        g.gfx_target_version = 110000u;
+        g.arch               = GpuArch::Gfx11;
+        g.vram_total_mib     = total_mib;
+        g.vram_used_mib      = 384u;
+        g.vram_free_mib      = total_mib - 384u;
+        g.render_accessible  = true;
+        g.is_discrete        = true;
+        g.is_free            = true;
+        return g;
+    };
+
+    GgufModelSummary c3_q8{};
+    c3_q8.architecture                      = "nemotron_h_moe";
+    c3_q8.block_count                       = 52u;
+    c3_q8.n_attn_layers                     = 6u;
+    c3_q8.n_moe_layers                      = 23u;
+    c3_q8.n_mamba_layers                    = 23u;
+    c3_q8.embedding_length                  = 2688u;
+    c3_q8.feed_forward_length               = 3712u;
+    c3_q8.expert_feed_forward_length        = 1856u;
+    c3_q8.expert_shared_feed_forward_length = 3712u;
+    c3_q8.head_count                        = 32u;
+    c3_q8.head_count_kv                     = 2u;
+    c3_q8.key_length                        = 128u;
+    c3_q8.value_length                      = 128u;
+    c3_q8.vocab_size                        = 131072u;
+    c3_q8.expert_count                      = 128u;
+    c3_q8.expert_used_count                 = 6u;
+    c3_q8.ssm_conv_kernel                   = 4u;
+    c3_q8.ssm_state_size                    = 128u;
+    c3_q8.ssm_group_count                   = 8u;
+    c3_q8.ssm_inner_size                    = 4096u;
+    c3_q8.ssm_time_step_rank                = 64u;
+    c3_q8.context_length                    = 262144u;
+    c3_q8.dense_bytes                       = 6000ULL * kMiB;
+    c3_q8.embed_bytes                       = 960ULL * kMiB;
+    c3_q8.moe_expert_bytes                  = 30000ULL * kMiB;
+    c3_q8.total_tensor_bytes                = c3_q8.dense_bytes + c3_q8.moe_expert_bytes;
+    c3_q8.dominant_weight_quant             = GgufQuantType::Q8_0;
+    c3_q8.header_hash                       = 0xCA99ULL;
+
+    AutopilotInput in{};
+    in.hw.probed        = true;
+    in.hw.is_windows    = false;
+    in.hw.cpu_cores     = 16u;
+    in.hw.ram_total_mib = 128u * 1024u;
+    in.hw.ram_avail_mib = 112u * 1024u;
+    in.hw.gpus          = {make_gpu(0, 24576u), make_gpu(1, 16384u)};
+    in.model            = c3_q8;
+
+    const auto plan = plan_autopilot(in);
+    REQUIRE(plan.supported);
+    REQUIRE(plan.world_size == 2);
+    CHECK(plan.all_ranks_within_budget);
+    // True uniform Rank-1 MoE footprint (~14,744 MiB) + dense + KV + scratch exceeds 16 GiB Rank 1 ->
+    // Autopilot MUST NOT approve ALL_VRAM, and MUST bound shared moe_vram_expert_budget_mib to Rank 1!
+    const double true_r1_moe_mib = 30000.0 * r1_frac * 1.018;
+    CHECK(plan.host_arena_mode != HostArenaMode::AllVram);
+    CHECK(plan.moe_vram_expert_budget_mib > 0u);
+    CHECK(static_cast<double>(plan.moe_vram_expert_budget_mib) < true_r1_moe_mib);
+    CHECK(plan.moe_vram_expert_budget_mib <= plan.ranks[1].vram_free_mib - 3000u);
+
+    // And feeding plan.moe_vram_expert_budget_mib * 1 MiB into DynamicExpertCache::plan_initial_placement
+    // for Rank 1's exact expert_ffn_local=896 pair bytes must strictly respect Rank 1's VRAM cap!
+    const uint64_t up_b_r1 = (repacked_compact_matrix_bytes(QuantId::Q8_0, shards[1].expert_ffn_local, 2688u) + 255ull) & ~255ull;
+    const uint64_t dn_b_r1 = (repacked_compact_matrix_bytes(QuantId::Q8_0, 2688u, shards[1].expert_ffn_local) + 255ull) & ~255ull;
+    const std::vector<uint64_t> pair_b_r1(23u, up_b_r1 + dn_b_r1);
+    std::vector<uint32_t> slots_r1;
+    std::vector<std::vector<uint32_t>> init_r1;
+    const uint64_t budget_bytes = plan.moe_vram_expert_budget_mib * kMiB;
+    REQUIRE(DynamicExpertCache::plan_initial_placement(23u, 128u, pair_b_r1, budget_bytes, {}, slots_r1, init_r1).ok());
+    uint64_t placed_bytes_r1 = 0u;
+    for (uint32_t m = 0u; m < 23u; ++m) {
+        placed_bytes_r1 += static_cast<uint64_t>(slots_r1[m]) * pair_b_r1[m];
+    }
+    CHECK(placed_bytes_r1 > 0u);
+    CHECK(placed_bytes_r1 <= budget_bytes);
 }

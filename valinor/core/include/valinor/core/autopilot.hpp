@@ -248,6 +248,7 @@ struct AutopilotPlan {
     uint64_t                         planned_total_vram_mib      = 0;     // Sum of planned Rank-0 VRAM zones + vision extra + LoRA
     uint64_t                         planned_vram_budget_mib     = 0;     // Rank-0 usable local VRAM cap MiB
     uint64_t                         planned_vram_total_mib      = 0;     // Rank-0 physical VRAM total MiB
+    bool                             all_ranks_within_budget     = true;  // True iff every active rank fits its local VRAM budget
     int64_t                          arena_margin_mib       = 4096;
     int64_t                          vram_reserve_mib     = 768;
     int64_t                          oom_spare_mib        = 512;

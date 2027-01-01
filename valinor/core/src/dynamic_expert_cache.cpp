@@ -33,8 +33,13 @@ core::Status DynamicExpertCache::plan_initial_placement(
         total_all_bytes += layer_pair_bytes[m] * static_cast<uint64_t>(n_experts);
     }
 
-    // Unlimited (0) or budget >= full model -> place all experts in VRAM.
-    if (vram_budget_bytes == 0u || vram_budget_bytes >= total_all_bytes) {
+    // Explicit 0-byte budget -> strictly 0 VRAM experts (100% host-RAM placement).
+    if (vram_budget_bytes == 0u) {
+        return core::Status::Ok();
+    }
+
+    // Unlimited sentinel (kUnlimitedMoeVramBudget) or budget >= full model -> place all experts in VRAM.
+    if (vram_budget_bytes == kUnlimitedMoeVramBudget || vram_budget_bytes >= total_all_bytes) {
         for (uint32_t m = 0u; m < n_layers; ++m) {
             out_layer_vram_slots[m] = n_experts;
             out_initial_vram_experts[m].resize(n_experts);

@@ -1176,3 +1176,131 @@ TEST_CASE("WP 2.2B Nemotron-H MoE GGUF summary: per-layer arrays, SSM/MoE metada
         CHECK(sum_r2.value().n_moe_layers == 1u);
     }
 }
+
+TEST_CASE("CAT3-R5-M3 / M5: GgufFile::header_hash() and GgufModelSummary::header_hash are tensor-data-sensitive") {
+    TempDirGuard tmp("valinor_test_gguf_m5_weight_hash");
+    RealFileSystem fs;
+
+    // 1. Small GGUF (tensor data <= 12 KiB): identical headers/shapes/types with 1-byte flip in weights -> distinct hash
+    {
+        GgufBuilder b(3);
+        b.add_string("general.architecture", "muse-glimmer");
+        b.add_string("general.name", "M5-Small-Weight-Hash");
+        b.add_tensor("blk.0.attn_q.weight", {256, 8}, GgufQuantType::Q4_K); // 1152 bytes
+
+        auto bytes_a = b.build();
+        auto bytes_b = bytes_a;
+        const auto pa = tmp.dir / "small_a.gguf";
+        const auto pb = tmp.dir / "small_b.gguf";
+        REQUIRE(fs.write_all(pa, bytes_a).ok());
+
+        auto ga1 = read_gguf_file(pa);
+        auto ga2 = read_gguf_file(pa);
+        REQUIRE(ga1.ok());
+        REQUIRE(ga2.ok());
+        CHECK(ga1.value().header_hash == ga2.value().header_hash); // Deterministic
+
+        // Flip 1 byte inside tensor weight data (after data_offset)
+        REQUIRE(ga1.value().data_offset + 128u < bytes_b.size());
+        bytes_b[static_cast<size_t>(ga1.value().data_offset + 128u)] ^= 0x01u;
+        REQUIRE(fs.write_all(pb, bytes_b).ok());
+
+        auto gb = read_gguf_file(pb);
+        REQUIRE(gb.ok());
+        CHECK(ga1.value().data_offset == gb.value().data_offset);
+        CHECK(ga1.value().file_size == gb.value().file_size);
+        CHECK(ga1.value().header_hash != gb.value().header_hash);
+
+        // Fault injection during uncached small-data sample read (alignment=65536 puts data_offset past 64 KiB buffer)
+        {
+            GgufBuilder ba(3);
+            ba.add_string("general.architecture", "muse-glimmer");
+            ba.add_scalar<uint32_t>("general.alignment", GgufValueType::Uint32, 65536u);
+            ba.add_tensor("blk.0.attn_q.weight", {256, 8}, GgufQuantType::Q4_K);
+            const auto pa_big_align = tmp.dir / "small_align64k.gguf";
+            REQUIRE(fs.write_all(pa_big_align, ba.build(65536u)).ok());
+            ScopedFault sample_fail(kFaultIoReadFail, Status::Error(ErrorCode::IoError, "sample read fail"), false, 3, 1);
+            CHECK_FALSE(read_gguf_file(pa_big_align).ok());
+        }
+    }
+
+    // 2. Large GGUF (tensor data > 12 KiB = 3 * 4 KiB): 1-byte flip at start, midpoint, or end -> all distinct hashes!
+    {
+        GgufBuilder b(3);
+        b.add_string("general.architecture", "nemotron_h_moe");
+        b.add_string("general.name", "M5-Large-Weight-Hash");
+        b.add_scalar<uint32_t>("general.alignment", GgufValueType::Uint32, 65536u);
+        b.add_tensor("blk.0.ffn_up_exps.weight", {256, 64, 4}, GgufQuantType::F16); // 128 KiB tensor data
+
+        const auto base_bytes = b.build(65536u);
+        const auto p_base     = tmp.dir / "large_base.gguf";
+        REQUIRE(fs.write_all(p_base, base_bytes).ok());
+        auto g_base = read_gguf_file(p_base);
+        REQUIRE(g_base.ok());
+        const uint64_t data_off   = g_base.value().data_offset;
+        const uint64_t data_bytes = g_base.value().file_size - data_off;
+        REQUIRE(data_bytes > 3ULL * 4096ULL);
+
+        auto flip_at = [&](const std::string& fname, uint64_t abs_offset) -> uint64_t {
+            auto copy = base_bytes;
+            REQUIRE(abs_offset < copy.size());
+            copy[static_cast<size_t>(abs_offset)] ^= 0x80u;
+            const auto p = tmp.dir / fname;
+            REQUIRE(fs.write_all(p, copy).ok());
+            auto r = read_gguf_file(p);
+            REQUIRE(r.ok());
+            return r.value().header_hash;
+        };
+
+        const uint64_t h_base  = g_base.value().header_hash;
+        const uint64_t h_start = flip_at("large_flip_start.gguf", data_off + 17u);
+        const uint64_t h_mid   = flip_at("large_flip_mid.gguf", data_off + data_bytes / 2u);
+        const uint64_t h_end   = flip_at("large_flip_end.gguf", g_base.value().file_size - 9u);
+
+        CHECK(h_start != h_base);
+        CHECK(h_mid != h_base);
+        CHECK(h_end != h_base);
+        CHECK(h_start != h_mid);
+        CHECK(h_start != h_end);
+        CHECK(h_mid != h_end);
+
+        // Fault injection on each of the 3 sample windows (start, mid, end) returns clean I/O error
+        // Calls: 0=file_size, 1=mtime_ns, 2=header read_range, 3=start sample, 4=mid sample, 5=end sample
+        for (uint32_t skip : {3u, 4u, 5u}) {
+            ScopedFault sf(kFaultIoReadFail, Status::Error(ErrorCode::IoError, "large sample fail"), false, skip, 1);
+            CHECK_FALSE(read_gguf_file(p_base).ok());
+        }
+    }
+
+    // 3. Multi-shard GGUF: 1-byte weight flip in shard 2 updates summarize_gguf_model().header_hash!
+    {
+        GgufBuilder s1(3);
+        s1.add_string("general.architecture", "nemotron_h_moe");
+        s1.add_scalar<uint32_t>("split.no", GgufValueType::Uint32, 0u);
+        s1.add_scalar<uint32_t>("split.count", GgufValueType::Uint32, 2u);
+        s1.add_tensor("token_embd.weight", {256, 4}, GgufQuantType::Q8_0);
+
+        GgufBuilder s2(3);
+        s2.add_scalar<uint32_t>("split.no", GgufValueType::Uint32, 1u);
+        s2.add_scalar<uint32_t>("split.count", GgufValueType::Uint32, 2u);
+        s2.add_tensor("blk.0.ffn_up_exps.weight", {256, 8}, GgufQuantType::IQ4_NL);
+
+        const auto p1 = tmp.dir / "m5shard-00001-of-00002.gguf";
+        const auto p2 = tmp.dir / "m5shard-00002-of-00002.gguf";
+        const auto s2_bytes = s2.build();
+        REQUIRE(fs.write_all(p1, s1.build()).ok());
+        REQUIRE(fs.write_all(p2, s2_bytes).ok());
+
+        auto sum_before = read_gguf_summary(p1);
+        REQUIRE(sum_before.ok());
+
+        // Flip 1 weight byte in shard 2 while keeping shard 1 byte-for-byte identical
+        auto s2_flipped = s2_bytes;
+        s2_flipped.back() ^= 0x42u;
+        REQUIRE(fs.write_all(p2, s2_flipped).ok());
+
+        auto sum_after = read_gguf_summary(p1);
+        REQUIRE(sum_after.ok());
+        CHECK(sum_before.value().header_hash != sum_after.value().header_hash);
+    }
+}

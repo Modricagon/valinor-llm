@@ -703,7 +703,14 @@ core::Result<LoraAdapterWeights> load_lora_adapter_host(
     return out;
 }
 
-core::Result<uint64_t> estimate_lora_gguf_vram_bytes(
+namespace {
+
+struct LoraGgufVramEstimate {
+    uint64_t weight_slab_bytes = 0u;
+    uint64_t max_ffn_up_out    = 0u; // Max out_dim across FfnGate/FfnUp lora_b tensors (0 if absent)
+};
+
+core::Result<LoraGgufVramEstimate> scan_lora_gguf_vram_estimate(
     const std::filesystem::path& path,
     const core::IFileSystem* fs) {
     core::RealFileSystem real_fs;
@@ -727,8 +734,9 @@ core::Result<uint64_t> estimate_lora_gguf_vram_bytes(
             "LoRA GGUF '" + path.string() + "' missing required general.type=='adapter' and adapter.type=='lora'");
     }
 
-    uint64_t total_bytes  = 0u;
-    uint64_t lora_tensors = 0u;
+    uint64_t total_bytes    = 0u;
+    uint64_t lora_tensors   = 0u;
+    uint64_t max_ffn_up_out = 0u;
     for (const auto& t : gguf.tensors) {
         if (!t.name.ends_with(".weight.lora_a") && !t.name.ends_with(".weight.lora_b")) {
             continue;
@@ -748,13 +756,42 @@ core::Result<uint64_t> estimate_lora_gguf_vram_bytes(
         const uint64_t fp16_bytes = t.dims[0] * t.dims[1] * sizeof(uint16_t);
         total_bytes += align_up_256(fp16_bytes);
         ++lora_tensors;
+
+        const auto parsed = parse_lora_tensor_name(t.name);
+        if (parsed.has_value() && parsed->is_b &&
+            (parsed->proj == ProjectionKind::FfnGate || parsed->proj == ProjectionKind::FfnUp)) {
+            max_ffn_up_out = std::max<uint64_t>(max_ffn_up_out, t.dims[1]);
+        }
     }
     if (lora_tensors == 0u) {
         return core::Status::Error(
             core::ErrorCode::CorruptFormat,
             "LoRA GGUF '" + path.string() + "' contains zero LoRA tensors");
     }
-    return std::max<uint64_t>(total_bytes, 256ull);
+    return LoraGgufVramEstimate{std::max<uint64_t>(total_bytes, 256ull), max_ffn_up_out};
+}
+
+constexpr uint64_t compute_ffn_up_scratch_f16_bytes(uint64_t max_T, uint64_t max_ffn_up_out) noexcept {
+    if (max_ffn_up_out == 0u || max_T == 0u) {
+        return 0ull;
+    }
+    return std::max<uint64_t>(max_T * max_ffn_up_out * sizeof(uint16_t), 256ull);
+}
+
+} // namespace
+
+core::Result<uint64_t> estimate_lora_gguf_vram_bytes(
+    const std::filesystem::path& path,
+    const core::IFileSystem* fs) {
+    auto est = scan_lora_gguf_vram_estimate(path, fs);
+    if (!est.ok()) {
+        return est.status();
+    }
+    // Include ffn_up_scratch_f16 (max_T * max_ffn_up_out * sizeof(uint16_t)) matching
+    // LoraHook::upload_adapter_to_rank() whenever any adapter tensor targets FfnGate or FfnUp.
+    constexpr uint64_t kDefaultEstimateMaxT = 2048ull;
+    return est.value().weight_slab_bytes +
+           compute_ffn_up_scratch_f16_bytes(kDefaultEstimateMaxT, est.value().max_ffn_up_out);
 }
 
 core::Result<uint64_t> estimate_lora_list_vram_bytes(
@@ -764,17 +801,20 @@ core::Result<uint64_t> estimate_lora_list_vram_bytes(
     if (paths.empty()) {
         return uint64_t{0u};
     }
-    uint64_t total_bytes = 0u;
+    uint64_t total_bytes    = 0u;
+    uint64_t max_ffn_up_out = 0u;
     for (const auto& p : paths) {
-        auto one = estimate_lora_gguf_vram_bytes(p, fs);
+        auto one = scan_lora_gguf_vram_estimate(p, fs);
         if (!one.ok()) {
             return one.status();
         }
-        total_bytes += one.value();
+        total_bytes    += one.value().weight_slab_bytes;
+        max_ffn_up_out  = std::max(max_ffn_up_out, one.value().max_ffn_up_out);
     }
-    const uint64_t scratch_bytes =
-        static_cast<uint64_t>(std::max<uint32_t>(max_batch, 32u)) * kMaxLoraRank * sizeof(float);
-    return total_bytes + scratch_bytes;
+    const uint64_t eff_max_t = static_cast<uint64_t>(std::max<uint32_t>(max_batch, 32u));
+    const uint64_t mid_scratch_bytes = eff_max_t * kMaxLoraRank * sizeof(float);
+    const uint64_t ffn_up_scratch_bytes = compute_ffn_up_scratch_f16_bytes(eff_max_t, max_ffn_up_out);
+    return total_bytes + mid_scratch_bytes + ffn_up_scratch_bytes;
 }
 
 core::Status write_synthetic_lora_gguf(
