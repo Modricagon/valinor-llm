@@ -1,0 +1,92 @@
+name: Build & Packaging Bug
+description: Report a compile, link, CMake, ROCm/HIP, or release-packaging error when building Valinor from source.
+title: "[Build]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a build issue! Before opening a ticket, please check [docs/BUILD-IT-YOURSELF.md](https://github.com/chaples55/valinor-llm/blob/main/docs/BUILD-IT-YOURSELF.md) and confirm the failure persists in a clean build directory.
+
+        - On Linux with distro HIP headers in `/usr/include/hip`, make sure `-isystem $ROCM_PATH/include` is set when building with a custom ROCm 10.2 tarball.
+        - AI-assisted build diagnostics are welcome.
+
+  - type: dropdown
+    id: target
+    attributes:
+      label: Build Target
+      multiple: true
+      options:
+        - Valinor Native (`/valinor/` — `valinor-server`, `valinor-engine`, tests)
+        - Valinor Launcher (`tools/valinor-launcher/`)
+        - Valinor Classic (`llama-server`, legacy `ggml`)
+        - Release Packaging / Installers (`scripts/package-*.ps1/.sh`)
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: Git Commit / Branch
+      placeholder: "e.g. main @ abfb108f3"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux
+        - Windows 11 / 10
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: toolchain
+    attributes:
+      label: GPU Runtime & Compiler Toolchain
+      multiple: true
+      options:
+        - ROCm 10.2 (TheRock tarball / wheels)
+        - ROCm 7.x (system `/opt/rocm`)
+        - CPU-only (`VALINOR_ENABLE_HIP=OFF`)
+        - MSVC / Clang on Windows
+        - NVIDIA CUDA (Classic legacy)
+        - Other (describe below)
+    validations:
+      required: true
+
+  - type: input
+    id: arch
+    attributes:
+      label: Target GPU (`VALINOR_GPU_TARGETS` / `AMDGPU_TARGETS`) & Host CPU
+      placeholder: "e.g. gfx1201 on Ryzen 9 8945HX, or gfx11-generic;gfx12-generic on Threadripper 2920X"
+    validations:
+      required: false
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact Configure & Build Commands
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Compiler / CMake Error Output
+      description: Paste the relevant error lines (or attach a full build log file).
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything Else / Free-Form Notes
+    validations:
+      required: false

@@ -1,0 +1,47 @@
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Welcome! No question is too basic—ask away about Valinor Native, Valinor Classic, Desktop Launcher setup, ROCm 10.2, Autopilot overrides, models, drafters, or vision.
+        *(All fields below except your question are optional; for completely free-form chat, feel free to post in **General**.)*
+
+  - type: textarea
+    id: question
+    attributes:
+      label: What's your question?
+      description: Explain what you're trying to do or understand.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Topic / Component
+      multiple: true
+      options:
+        - Valinor Native (`valinor-server` / `valinor-engine`)
+        - Valinor Classic (`llama-server`)
+        - Desktop Launcher / Headless UI / Monitor
+        - Models, Quants, Drafters, Engram / PLE, or Vision (`--mmproj`)
+        - ROCm / GPU / Multi-GPU TP / Linux or Windows Setup
+        - Building from Source / Contributing
+        - Other (describe below)
+    validations:
+      required: false
+
+  - type: input
+    id: setup
+    attributes:
+      label: Your Hardware, OS & Model (Optional)
+      placeholder: "e.g. RX 9070 XT 16 GiB, 64 GiB RAM, Windows 11, Muse-Glimmer-1.5-30B Q4_K"
+    validations:
+      required: false
+
+  - type: textarea
+    id: tried
+    attributes:
+      label: What You've Tried / Dry-Run Output (Optional)
+      description: Paste any command, `--valinor-auto-dry-run` output, or logs that might give context (scrub any API keys).
+    validations:
+      required: false
